@@ -1,5 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "expression/jit_internal.hpp"
+#include "expression/lamb_ssa.hpp"
+#include "expression/lamb_ssa_codegen.hpp"
 
 #ifdef __clang__
 #pragma clang diagnostic push
@@ -67,42 +69,54 @@ size_t JitSortStrideBytes(JitSortKeyKind kind) noexcept {
   return 0;
 }
 
-// Big-endian byte order of a host integer, for any lane width.
-Val* EmitBigEndian(IrUnit& u, Val* v) {
-  if (std::endian::native == std::endian::big ||
-      v->getType()->getScalarSizeInBits() <= 8U) {
-    return v;
-  }
-  return u.b.CreateCall(u.Intrinsic(Intr::bswap, {v->getType()}), {v});
+// ---------------------------------------------------------------------------
+// Unified LambSSA Builders for K15 Sort & Top-N Fence Kernels
+// ---------------------------------------------------------------------------
+
+SsaValueId EmitBigEndianSsa(LambSsaBuilder& b, SsaValueId v) {
+  const SsaType ty = b.Program().insts[v].type;
+  if constexpr (std::endian::native == std::endian::big) return v;
+  if (ty.ScalarBits() <= 8U) return v;
+  return b.ByteSwap(v);
 }
 
-// Order-preserving unsigned image of a 64-bit cell (scalar or `<W x i64>`):
-// comparing images as unsigned integers follows the key's SQL order. NaN sorts
-// first and -0.0 equals +0.0.
-Val* EmitSortable64(IrUnit& u, JitSortKeyKind kind, Val* raw) {
-  Val* sign = LaneC(raw, uint64_t{1} << 63U);
+// Order-preserving unsigned image of a 64-bit cell (scalar or <W x i64>).
+// NaN sorts first and -0.0 equals +0.0.
+SsaValueId EmitSortable64Ssa(LambSsaBuilder& b, JitSortKeyKind kind,
+                             SsaValueId raw) {
+  const uint8_t w = b.Program().insts[raw].type.lanes;
   if (kind == JitSortKeyKind::kUint64) return raw;
-  if (kind != JitSortKeyKind::kDouble) return u.Xor(raw, sign);
-  Val* zero = LaneC(raw, 0);
-  Val* exp = LaneC(raw, 0x7ff0000000000000ULL);
-  Val* is_nan =
-      u.And(u.Eq(u.And(raw, exp), exp),
-            u.Ne(u.And(raw, LaneC(raw, 0x000fffffffffffffULL)), zero));
-  Val* bits = u.Sel(u.Eq(raw, sign), zero, raw);
-  Val* flip = u.Sel(u.Slt(bits, zero), LaneC(raw, ~uint64_t{0}), sign);
-  return u.Sel(is_nan, zero, u.Xor(bits, flip));
-}
-// `image`, or its complement for a descending key.
-Val* EmitSortDirection(IrUnit& u, Val* image, Val* ascending) {
-  return u.Sel(ascending, image, u.Not(image));
+  const SsaValueId sign =
+      b.ConstI64(static_cast<int64_t>(uint64_t{1} << 63U), w);
+  if (kind != JitSortKeyKind::kDouble) return b.Xor(raw, sign);
+  const SsaValueId zero = b.ConstI64(0, w);
+  const SsaValueId exp_m = b.ConstI64(0x7ff0000000000000LL, w);
+  const SsaValueId frac_m = b.ConstI64(0x000fffffffffffffLL, w);
+  const SsaValueId is_nan =
+      b.And(b.ICmp(SsaCmpPred::kEq, b.And(raw, exp_m), exp_m),
+            b.ICmp(SsaCmpPred::kNe, b.And(raw, frac_m), zero));
+  const SsaValueId bits =
+      b.Select(b.ICmp(SsaCmpPred::kEq, raw, sign), zero, raw);
+  const SsaValueId flip =
+      b.Select(b.ICmp(SsaCmpPred::kSLt, bits, zero), b.ConstI64(-1LL, w), sign);
+  return b.Select(is_nan, zero, b.Xor(bits, flip));
 }
 
-// The words of a fixed-width cell that compare in sequence.
+SsaValueId EmitSortDirectionSsa(LambSsaBuilder& b, SsaValueId image,
+                                SsaValueId ascending,
+                                optional<bool> const_asc = std::nullopt) {
+  if (const_asc.has_value()) {
+    return *const_asc ? image : b.Not(image);
+  }
+  return b.Select(ascending, image, b.Not(image));
+}
+
 struct SortWord {
   uint32_t offset;
   JitSortKeyKind order;
   bool is_i32{false};
 };
+
 span<const SortWord> SortWordsOf(JitSortKeyKind kind) {
   using enum JitSortKeyKind;
   static_assert(offsetof(TimestampValue, seconds) == 0 &&
@@ -141,72 +155,64 @@ span<const SortWord> SortWordsOf(JitSortKeyKind kind) {
   }
   return {};
 }
-Val* EmitSortWord(IrUnit& u, const SortWord& w, Val* cell) {
-  Val* p = IGep(u, u.i8, cell, u.I64(w.offset));
-  Val* v = u.Load(w.is_i32 ? u.i32 : u.i64, p, 1);
-  return w.is_i32 ? v : EmitSortable64(u, w.order, v);
+
+SsaValueId EmitSortWordSsa(LambSsaBuilder& b, const SortWord& w,
+                           SsaValueId cell) {
+  const SsaValueId p =
+      w.offset == 0 ? cell : b.Gep(cell, b.ConstI64(w.offset), 1);
+  const SsaValueId v = b.Load(p, w.is_i32 ? SsaType::U32() : SsaType::I64(), 1);
+  return w.is_i32 ? v : EmitSortable64Ssa(b, w.order, v);
 }
 
-// Encoded key bytes leave through one sink: written big-endian to `dst` (when
-// present and `write_cond` holds) and compared with the same bytes of `fence`.
-// The comparison state is an i8: 0 equal so far, 1 less, 2 greater.
-struct SortKeySink {
-  IrUnit& u;
-  LFn* fn;
-  Val* dst;
-  Val* write_cond;  // nullptr: always
-  Val* fence;       // nullptr: no comparison
+struct SortKeySinkSsa {
+  LambSsaBuilder& b;
+  SsaValueId dst;
+  SsaValueId write_cond;  // kInvalidSsaValue => always write
+  SsaValueId fence;       // kInvalidSsaValue => no comparison
 
-  Val* Put(Val* v, Val* off, Val* state) const {
-    Val* store = write_cond != nullptr ? write_cond : BTrue(u);
-    BB* write = u.BB(fn, "sk.st");
-    BB* written = u.BB(fn, "sk.sc");
-    CBr(u, store, write, written);
-    SetIP(u, write);
-    u.b.CreateAlignedStore(EmitBigEndian(u, v), IGep(u, u.i8, dst, off),
-                           llvm::Align(1));
-    Br(u, written);
-    SetIP(u, written);
-    if (fence == nullptr) return state;
-    Val* f =
-        EmitBigEndian(u, u.Load(v->getType(), IGep(u, u.i8, fence, off), 1));
-    Val* cmp =
-        u.Sel(u.Ult(v, f), I8(u, 1), u.Sel(u.Ult(f, v), I8(u, 2), I8(u, 0)));
-    return u.Sel(u.Eq(state, I8(u, 0)), cmp, state);
+  SsaValueId Put(SsaValueId v, SsaValueId off, SsaValueId state) const {
+    const SsaValueId be = EmitBigEndianSsa(b, v);
+    const SsaValueId dp = b.Gep(dst, off, 1);
+    if (write_cond == kInvalidSsaValue) {
+      b.Store(dp, be, 1);
+    } else {
+      auto ih = b.BeginIf("sk.st", write_cond);
+      b.Store(dp, be, 1);
+      b.EndIf(ih);
+    }
+    if (fence == kInvalidSsaValue) return state;
+    const SsaType vty = b.Program().insts[v].type;
+    const SsaValueId f =
+        EmitBigEndianSsa(b, b.Load(b.Gep(fence, off, 1), vty, 1));
+    const SsaValueId c0 = b.ConstU8(0);
+    const SsaValueId cmp =
+        b.Select(b.ICmp(SsaCmpPred::kULt, v, f), b.ConstU8(1),
+                 b.Select(b.ICmp(SsaCmpPred::kULt, f, v), b.ConstU8(2), c0));
+    return b.Select(b.ICmp(SsaCmpPred::kEq, state, c0), cmp, state);
   }
 };
-struct SortKeyStepState {
-  Val* state;   // see `SortKeySink`
-  Val* row_tb;  // i8: this key was truncated, so equal encodings may differ
-};
-template <typename T, typename F>
-SortKeyStepState EmitSortStepIf(IrUnit& u, LFn* fn, Val* cond, const char* tag,
-                                T&& then_fn, F&& else_fn) {
-  if (const auto* c = llvm::dyn_cast<llvm::ConstantInt>(cond))
-    return c->isOne() ? then_fn() : else_fn();
-  BB* tb = u.BB(fn, string(tag) + ".t");
-  BB* fb = u.BB(fn, string(tag) + ".f");
-  BB* done = u.BB(fn, string(tag) + ".m");
-  CBr(u, cond, tb, fb);
-  SetIP(u, tb);
-  const SortKeyStepState t = then_fn();
-  BB* t_end = CurBB(u);
-  Br(u, done);
-  SetIP(u, fb);
-  const SortKeyStepState f = else_fn();
-  BB* f_end = CurBB(u);
-  Br(u, done);
-  SetIP(u, done);
-  return {u.Phi2(u.i8, t.state, t_end, f.state, f_end),
-          u.Phi2(u.i8, t.row_tb, t_end, f.row_tb, f_end)};
-}
 
-// One key's encoding parameters: constants when the keys are unrolled, loads
-// from the key table when one body serves every key.
-struct SortKeyIr {
+struct SortKeyStepStateSsa {
+  SsaValueId state;   // u8: 0 equal, 1 less, 2 greater
+  SsaValueId row_tb;  // u8: truncated / embedded NUL tiebreak flag
+};
+
+struct SortKeyIrSsa {
   optional<JitSortKeyKind> fixed_kind;
-  Val *index, *kind, *ascending, *nulls_first, *nullable;
-  Val *payload, *stride, *null_bit, *row_off, *key_off;
+  optional<uint64_t> fixed_payload;
+  optional<bool> fixed_asc;
+  optional<bool> fixed_nullable;
+  optional<size_t> fixed_index;
+  SsaValueId index{kInvalidSsaValue};
+  SsaValueId kind{kInvalidSsaValue};
+  SsaValueId ascending{kInvalidSsaValue};
+  SsaValueId nulls_first{kInvalidSsaValue};
+  SsaValueId nullable{kInvalidSsaValue};
+  SsaValueId payload{kInvalidSsaValue};
+  SsaValueId stride{kInvalidSsaValue};
+  SsaValueId null_bit{kInvalidSsaValue};
+  SsaValueId row_off{kInvalidSsaValue};
+  SsaValueId key_off{kInvalidSsaValue};
 
   static constexpr size_t kFields = 9;
   static array<uint32_t, kFields> Encode(const JitSortKeySpec& s,
@@ -222,693 +228,886 @@ struct SortKeyIr {
         static_cast<uint32_t>(s.row_byte_offset),
         static_cast<uint32_t>(key_off)};
   }
-  template <typename Get>
-  static SortKeyIr From(IrUnit& u, optional<JitSortKeyKind> kind, Val* k,
-                        Get&& get) {
-    auto flag = [&](size_t i) { return u.Ne(get(i), u.I64(0)); };
-    return {kind,   k,      get(0), flag(1), flag(2), flag(3),
-            get(4), get(5), get(6), get(7),  get(8)};
+
+  static SortKeyIrSsa Fixed(LambSsaBuilder& b, size_t k,
+                            const JitSortKeySpec& s, size_t key_off) {
+    const auto enc = Encode(s, key_off);
+    return {
+        .fixed_kind = s.kind,
+        .fixed_payload = enc[4],
+        .fixed_asc = s.ascending,
+        .fixed_nullable = s.nullable,
+        .fixed_index = k,
+        .index = b.ConstI64(static_cast<int64_t>(k)),
+        .kind = b.ConstI64(enc[0]),
+        .ascending = b.ConstBool(s.ascending),
+        .nulls_first = b.ConstBool(s.nulls_first),
+        .nullable = b.ConstBool(s.nullable),
+        .payload = b.ConstI64(enc[4]),
+        .stride = b.ConstI64(enc[5]),
+        .null_bit = b.ConstI64(enc[6]),
+        .row_off = b.ConstI64(enc[7]),
+        .key_off = b.ConstI64(enc[8]),
+    };
+  }
+
+  static SortKeyIrSsa FromTable(LambSsaBuilder& b, SsaValueId table_ptr,
+                                SsaValueId k) {
+    const SsaValueId row = b.Gep(table_ptr, k, kFields * sizeof(uint32_t));
+    auto get = [&](size_t i) {
+      return b.ZExt(
+          b.LoadAt(row, b.ConstI64(static_cast<int64_t>(i)), SsaType::U32(), 4),
+          SsaType::I64());
+    };
+    const SsaValueId c0 = b.ConstI64(0);
+    auto flag = [&](size_t i) { return b.ICmp(SsaCmpPred::kNe, get(i), c0); };
+    SortKeyIrSsa out{};
+    out.index = k;
+    out.kind = get(0);
+    out.ascending = flag(1);
+    out.nulls_first = flag(2);
+    out.nullable = flag(3);
+    out.payload = get(4);
+    out.stride = get(5);
+    out.null_bit = get(6);
+    out.row_off = get(7);
+    out.key_off = get(8);
+    return out;
   }
 };
 
-// Encodes `key` (never reading `cell` when `is_null`) through `sink`.
-SortKeyStepState EmitSortKey(const SortKeySink& sink, const SortKeyIr& key,
-                             Val* cell, Val* is_null, SortKeyStepState st,
-                             bool track_tb) {
+SortKeyStepStateSsa EmitSortKeySsa(const SortKeySinkSsa& sink,
+                                   const SortKeyIrSsa& key, SsaValueId cell,
+                                   SsaValueId is_null, SortKeyStepStateSsa st,
+                                   bool track_tb) {
   using enum JitSortKeyKind;
   static_assert(offsetof(StringSlice, length) == 0 &&
                 offsetof(StringSlice, prefix) == 4 &&
                 offsetof(StringSlice, tail) == 8 && sizeof(StringSlice) == 16);
-  IrUnit& u = sink.u;
-  LFn* fn = sink.fn;
-  const auto* fixed_payload = llvm::dyn_cast<llvm::ConstantInt>(key.payload);
+  LambSsaBuilder& b = sink.b;
+  const SsaValueId c0 = b.ConstI64(0);
   auto is_kind = [&](JitSortKeyKind k) {
-    return u.Eq(key.kind, u.I64(U64(k)));
+    return b.ICmp(SsaCmpPred::kEq, key.kind,
+                  b.ConstI64(static_cast<int64_t>(k)));
   };
-  Val* is_var = u.Or(is_kind(kVarChar), is_kind(kBytes));
-  st = EmitSortStepIf(
-      u, fn, key.nullable, "sk.tag",
-      [&]() -> SortKeyStepState {
-        Val* tag = u.Sel(is_null, u.Sel(key.nulls_first, I8(u, 0), I8(u, 2)),
-                         I8(u, 1));
-        return {sink.Put(tag, key.key_off, st.state), st.row_tb};
-      },
-      [&] { return st; });
-  Val* off = u.Add(key.key_off, u.Z64(key.nullable));
-  auto bytes = [&](const char* tag, SortKeyStepState init, auto&& step) {
-    const auto res = u.ForLoop(
-        fn, u.I64(0), key.payload, u.I64(1), {init.state, init.row_tb}, nullptr,
-        tag,
-        [&](Val* b, const auto& s) -> vector<Val*> {
-          const SortKeyStepState n = step(b, SortKeyStepState{s[0], s[1]});
-          return {n.state, n.row_tb};
-        },
-        /*nuw_step=*/true);
-    return SortKeyStepState{res[0], res[1]};
+  const SsaValueId is_var = key.fixed_kind.has_value()
+                                ? b.ConstBool(*key.fixed_kind == kVarChar ||
+                                              *key.fixed_kind == kBytes)
+                                : b.Or(is_kind(kVarChar), is_kind(kBytes));
+
+  auto put_null_tag = [&]() -> SortKeyStepStateSsa {
+    const SsaValueId tag =
+        b.Select(is_null, b.Select(key.nulls_first, b.ConstU8(0), b.ConstU8(2)),
+                 b.ConstU8(1));
+    return {sink.Put(tag, key.key_off, st.state), st.row_tb};
   };
-  auto put_null = [&]() -> SortKeyStepState {
-    Val* pad =
-        u.Sel(u.And(is_var, u.Not(key.ascending)), I8(u, 0xff), I8(u, 0));
-    if (fixed_payload == nullptr) {
-      return bytes("sk.np", st, [&](Val* b, SortKeyStepState s) {
-        return SortKeyStepState{sink.Put(pad, u.Add(off, b), s.state),
-                                s.row_tb};
+  if (key.fixed_nullable.has_value()) {
+    if (*key.fixed_nullable) st = put_null_tag();
+  } else {
+    auto ih = b.BeginIf("sk.tag", key.nullable,
+                        std::array{SsaType::U8(), SsaType::U8()});
+    const auto nt = put_null_tag();
+    b.BeginElse(ih, std::array{nt.state, nt.row_tb});
+    const auto out = b.EndIf(ih, std::array{st.state, st.row_tb});
+    st = {out[0], out[1]};
+  }
+
+  const SsaValueId off =
+      key.fixed_nullable.has_value()
+          ? (*key.fixed_nullable
+                 ? b.Add(key.key_off, b.ConstI64(1), SsaCheckMode::kNuw)
+                 : key.key_off)
+          : b.Add(key.key_off, b.ZExt(key.nullable, SsaType::I64()),
+                  SsaCheckMode::kNuw);
+
+  auto byte_loop = [&](const char* tag, SortKeyStepStateSsa init,
+                       auto&& step) -> SortKeyStepStateSsa {
+    auto lh =
+        b.BeginLoop(SsaRegionKind::kLoopVec, tag, c0, key.payload,
+                    std::array{init.state, init.row_tb}, 1, 0, 0, true, true);
+    const SortKeyStepStateSsa n = step(lh.iv, {lh.carried[0], lh.carried[1]});
+    const auto out = b.EndLoop(lh, std::array{n.state, n.row_tb});
+    return {out[0], out[1]};
+  };
+
+  auto put_null = [&]() -> SortKeyStepStateSsa {
+    const SsaValueId pad = b.Select(b.And(is_var, b.Not(key.ascending)),
+                                    b.ConstU8(0xff), b.ConstU8(0));
+    if (!key.fixed_payload.has_value()) {
+      return byte_loop("sk.np", st, [&](SsaValueId bi, SortKeyStepStateSsa s) {
+        return SortKeyStepStateSsa{
+            sink.Put(pad, b.Add(off, bi, SsaCheckMode::kNuw), s.state),
+            s.row_tb};
       });
     }
-    SortKeyStepState s = st;
-    const uint64_t n = fixed_payload->getZExtValue();
+    SortKeyStepStateSsa s = st;
+    const uint64_t n = *key.fixed_payload;
     for (uint64_t pos = 0; pos < n;) {
       const uint64_t w = std::min<uint64_t>(8U, std::bit_floor(n - pos));
-      s.state =
-          sink.Put(SExt(u, pad, u.b.getIntNTy(static_cast<unsigned>(w * 8U))),
-                   u.Add(off, u.I64(pos)), s.state);
+      const SsaType wty = w == 1U   ? SsaType::U8()
+                          : w == 2U ? SsaType::U16()
+                          : w == 4U ? SsaType::U32()
+                                    : SsaType::U64();
+      const SsaValueId val = w == 1U ? pad : b.SExt(pad, wty);
+      s.state = sink.Put(val, b.Add(off, b.ConstI64(static_cast<int64_t>(pos))),
+                         s.state);
       pos += w;
     }
     return s;
   };
-  auto put_words = [&](JitSortKeyKind kind) -> SortKeyStepState {
-    SortKeyStepState s = st;
+
+  auto put_words = [&](JitSortKeyKind kind) -> SortKeyStepStateSsa {
+    SortKeyStepStateSsa s = st;
     for (const SortWord& w : SortWordsOf(kind)) {
-      s.state = sink.Put(
-          EmitSortDirection(u, EmitSortWord(u, w, cell), key.ascending),
-          u.Add(off, u.I64(w.offset)), s.state);
+      const SsaValueId dir = EmitSortDirectionSsa(
+          b, EmitSortWordSsa(b, w, cell), key.ascending, key.fixed_asc);
+      s.state = sink.Put(dir, b.Add(off, b.ConstI64(w.offset)), s.state);
     }
     return s;
   };
-  auto put_string = [&]() -> SortKeyStepState {
-    Val* len = u.Z64(u.Load(u.i32, cell, 1));
-    SortKeyStepState s = st;
-    if (track_tb) s.row_tb = u.Or(s.row_tb, u.Z8(u.Ult(key.payload, len)));
-    if (fixed_payload != nullptr && fixed_payload->isZero()) return s;
-    Val* data = u.IfElse(
-        u.Ule(len, u.I64(StringSlice::kInlineLimit)), "sk.sp",
-        [&]() -> Val* { return IGep(u, u.i8, cell, u.I64(4)); },
-        [&]() -> Val* {
-          return u.Load(u.ptr, IGep(u, u.i8, cell, u.I64(8)), 1);
-        });
-    // Bytes [0, 12) are readable for inline (zero-padded) and heap strings
-    // alike.
-    const bool readable =
-        fixed_payload != nullptr &&
-        fixed_payload->getZExtValue() <= StringSlice::kInlineLimit;
-    // A byte loop avoids unrolling nested compare/tie-break diamonds.
-    return bytes("sk.sl", s, [&](Val* b, SortKeyStepState n) {
-      auto load = [&]() -> Val* {
-        return u.Load(u.i8, IGep(u, u.i8, data, b), 1);
-      };
-      Val* in_range = u.Ult(b, len);
-      Val* ch = readable ? load()
-                         : u.IfElse(in_range, "sk.sb", load,
-                                    [&]() -> Val* { return I8(u, 0); });
-      if (track_tb) {
-        // An embedded NUL is indistinguishable from the padding.
-        n.row_tb = u.Or(n.row_tb, u.Z8(u.And(in_range, u.Eq(ch, I8(u, 0)))));
+
+  auto put_string = [&]() -> SortKeyStepStateSsa {
+    const SsaValueId len =
+        b.ZExt(b.Load(cell, SsaType::U32(), 1), SsaType::I64());
+    SortKeyStepStateSsa s = st;
+    if (track_tb) {
+      s.row_tb = b.Or(
+          s.row_tb,
+          b.ZExt(b.ICmp(SsaCmpPred::kULt, key.payload, len), SsaType::U8()));
+    }
+    if (key.fixed_payload.has_value() && *key.fixed_payload == 0U) return s;
+    const uint8_t cell_alias = b.Program().insts[cell].type.alias_set;
+    auto ih_sp = b.BeginIf(
+        "sk.sp",
+        b.ICmp(SsaCmpPred::kULe, len, b.ConstI64(StringSlice::kInlineLimit)),
+        std::array{SsaType::Ptr(cell_alias)});
+    const SsaValueId inl_p = b.Gep(cell, b.ConstI64(4), 1);
+    b.BeginElse(ih_sp, std::array{inl_p});
+    const SsaValueId ext_p =
+        b.Load(b.Gep(cell, b.ConstI64(8), 1), SsaType::Ptr(cell_alias), 1);
+    const SsaValueId data = b.EndIf(ih_sp, std::array{ext_p})[0];
+
+    const bool readable = key.fixed_payload.has_value() &&
+                          *key.fixed_payload <= StringSlice::kInlineLimit;
+    return byte_loop("sk.sl", s, [&](SsaValueId bi, SortKeyStepStateSsa n) {
+      const SsaValueId in_range = b.ICmp(SsaCmpPred::kULt, bi, len);
+      SsaValueId ch = kInvalidSsaValue;
+      if (readable) {
+        ch = b.Load(b.Gep(data, bi, 1), SsaType::U8(), 1);
+      } else {
+        auto ih_sb = b.BeginIf("sk.sb", in_range, std::array{SsaType::U8()});
+        const SsaValueId lv = b.Load(b.Gep(data, bi, 1), SsaType::U8(), 1);
+        b.BeginElse(ih_sb, std::array{lv});
+        ch = b.EndIf(ih_sb, std::array{b.ConstU8(0)})[0];
       }
-      n.state = sink.Put(EmitSortDirection(u, ch, key.ascending), u.Add(off, b),
-                         n.state);
+      if (track_tb) {
+        n.row_tb = b.Or(
+            n.row_tb,
+            b.ZExt(b.And(in_range, b.ICmp(SsaCmpPred::kEq, ch, b.ConstU8(0))),
+                   SsaType::U8()));
+      }
+      n.state =
+          sink.Put(EmitSortDirectionSsa(b, ch, key.ascending, key.fixed_asc),
+                   b.Add(off, bi, SsaCheckMode::kNuw), n.state);
       return n;
     });
   };
-  auto put_value = [&](JitSortKeyKind kind) {
+
+  auto put_value = [&](JitSortKeyKind kind) -> SortKeyStepStateSsa {
     return kind == kVarChar || kind == kBytes ? put_string() : put_words(kind);
   };
+
   if (key.fixed_kind == kNull) return st;
-  return EmitSortStepIf(
-      u, fn, is_null, "sk.v", put_null, [&]() -> SortKeyStepState {
-        if (key.fixed_kind) return put_value(*key.fixed_kind);
-        // One arm per distinct encoding.
-        static constexpr array<JitSortKeyKind, 11> kKinds{
-            kInt64,    kDate,      kTime,     kDec64,   kUint64, kDouble,
-            kDatetime, kTimestamp, kInterval, kVarChar, kBytes};
-        static constexpr array<size_t, 6> kArmEnd{4, 5, 6, 8, 9, 11};
-        BB* done = u.BB(fn, "sk.swd");
-        auto* state = llvm::PHINode::Create(u.i8, 8, "sk.sst", done);
-        auto* tb = llvm::PHINode::Create(u.i8, 8, "sk.stb", done);
-        auto* sw = u.b.CreateSwitch(key.kind, done, kKinds.size());
-        state->addIncoming(st.state, CurBB(u));
-        tb->addIncoming(st.row_tb, CurBB(u));
-        size_t k = 0;
-        for (const size_t end : kArmEnd) {
-          BB* arm = u.BB(fn, "sk.arm");
-          SetIP(u, arm);
-          const JitSortKeyKind kind = kKinds[k];
-          for (; k < end; ++k) sw->addCase(u.I64(U64(kKinds[k])), arm);
-          const SortKeyStepState s = put_value(kind);
-          state->addIncoming(s.state, CurBB(u));
-          tb->addIncoming(s.row_tb, CurBB(u));
-          Br(u, done);
-        }
-        SetIP(u, done);
-        return {state, tb};
-      });
+
+  auto ih_v =
+      b.BeginIf("sk.v", is_null, std::array{SsaType::U8(), SsaType::U8()});
+  const auto null_s = put_null();
+  b.BeginElse(ih_v, std::array{null_s.state, null_s.row_tb});
+
+  SortKeyStepStateSsa val_s = st;
+  if (key.fixed_kind.has_value()) {
+    val_s = put_value(*key.fixed_kind);
+  } else {
+    // 6-way dispatch across distinct encodings for table-driven 3+ key mode.
+    const SsaValueId is_i64 = b.Or(b.Or(is_kind(kInt64), is_kind(kDate)),
+                                   b.Or(is_kind(kTime), is_kind(kDec64)));
+    auto ih0 =
+        b.BeginIf("sk.k0", is_i64, std::array{SsaType::U8(), SsaType::U8()});
+    const auto r0 = put_words(kInt64);
+    b.BeginElse(ih0, std::array{r0.state, r0.row_tb});
+
+    auto ih1 = b.BeginIf("sk.k1", is_kind(kUint64),
+                         std::array{SsaType::U8(), SsaType::U8()});
+    const auto r1 = put_words(kUint64);
+    b.BeginElse(ih1, std::array{r1.state, r1.row_tb});
+
+    auto ih2 = b.BeginIf("sk.k2", is_kind(kDouble),
+                         std::array{SsaType::U8(), SsaType::U8()});
+    const auto r2 = put_words(kDouble);
+    b.BeginElse(ih2, std::array{r2.state, r2.row_tb});
+
+    auto ih3 = b.BeginIf("sk.k3", b.Or(is_kind(kDatetime), is_kind(kTimestamp)),
+                         std::array{SsaType::U8(), SsaType::U8()});
+    const auto r3 = put_words(kTimestamp);
+    b.BeginElse(ih3, std::array{r3.state, r3.row_tb});
+
+    auto ih4 = b.BeginIf("sk.k4", is_kind(kInterval),
+                         std::array{SsaType::U8(), SsaType::U8()});
+    const auto r4 = put_words(kInterval);
+    b.BeginElse(ih4, std::array{r4.state, r4.row_tb});
+
+    auto ih5 =
+        b.BeginIf("sk.k5", is_var, std::array{SsaType::U8(), SsaType::U8()});
+    const auto r5 = put_string();
+    b.BeginElse(ih5, std::array{r5.state, r5.row_tb});
+    const auto o5 = b.EndIf(ih5, std::array{st.state, st.row_tb});
+    const auto o4 = b.EndIf(ih4, o5);
+    const auto o3 = b.EndIf(ih3, o4);
+    const auto o2 = b.EndIf(ih2, o3);
+    const auto o1 = b.EndIf(ih1, o2);
+    const auto o0 = b.EndIf(ih0, o1);
+    val_s = {o0[0], o0[1]};
+  }
+  const auto merged = b.EndIf(ih_v, std::array{val_s.state, val_s.row_tb});
+  return {merged[0], merged[1]};
 }
 
 bool IsSimdFixed8SortKey(const JitSortKeySpec& spec) noexcept {
   return !spec.nullable && SortWordsOf(spec.kind).size() == 1U;
 }
-}  // namespace
 
-namespace jit_detail {
-bool CodegenBuilder::EmitSortStage(
+// Builds `tinylamb_sort_cmp_rows(lhs, rhs) -> i32` via `LambSsaProgram`.
+LambSsaProgram BuildSortCompareRowsSsa(span<const JitSortKeySpec> keys) {
+  LambSsaBuilder b("tinylamb_sort_cmp_rows", SsaType::I32(),
+                   "tinylamb.sort_cmp");
+  const SsaValueId lhs = b.AddParam(SsaParam{
+      .name = "lhs",
+      .type = SsaType::Ptr(),
+      .readonly = true,
+      .nocapture = true,
+  });
+  const SsaValueId rhs = b.AddParam(SsaParam{
+      .name = "rhs",
+      .type = SsaType::Ptr(),
+      .readonly = true,
+      .nocapture = true,
+  });
+  const uint32_t memcmp_spec = b.AddCallSpec(SsaExternalCallSpec{
+      .name = "TinylambMemcmp",
+      .fallback_name = "",
+      .ret_type = SsaType::I32(),
+      .arg_types = {SsaType::Ptr(), SsaType::Ptr(), SsaType::I64()},
+      .readonly = true,
+      .no_sync_no_free = true,
+      .readonly_args = {0, 1},
+  });
+
+  const SsaValueId c_zero32 = b.ConstI32(0);
+  const SsaValueId c_neg1 = b.ConstI32(-1);
+  const SsaValueId c_pos1 = b.ConstI32(1);
+  auto decide = [&](SsaValueId differ, SsaValueId less, bool forward) {
+    auto ih = b.BeginIf("sc.diff", differ);
+    b.Return(forward ? b.Select(less, c_neg1, c_pos1)
+                     : b.Select(less, c_pos1, c_neg1));
+    b.EndIf(ih);
+  };
+
+  auto ih_same = b.BeginIf("sc.same", b.ICmp(SsaCmpPred::kEq, lhs, rhs));
+  b.Return(c_zero32);
+  b.EndIf(ih_same);
+
+  for (const JitSortKeySpec& spec : keys) {
+    if (spec.kind == JitSortKeyKind::kNull) continue;
+    auto emit_key_values = [&]() {
+      auto at = [&](SsaValueId row, uint64_t off) {
+        const uint64_t total = spec.row_byte_offset + off;
+        return total == 0 ? row : b.Gep(row, b.ConstI64(total), 1);
+      };
+      auto compare = [&](SsaValueId av, SsaValueId bv) {
+        decide(b.ICmp(SsaCmpPred::kNe, av, bv),
+               b.ICmp(SsaCmpPred::kULt, av, bv), spec.ascending);
+      };
+      for (const SortWord& w : SortWordsOf(spec.kind)) {
+        compare(EmitSortWordSsa(b, w, at(lhs, 0)),
+                EmitSortWordSsa(b, w, at(rhs, 0)));
+      }
+      if (spec.kind == JitSortKeyKind::kVarChar ||
+          spec.kind == JitSortKeyKind::kBytes) {
+        const SsaValueId ll = b.Load(at(lhs, 0), SsaType::U32(), 1);
+        const SsaValueId lr = b.Load(at(rhs, 0), SsaType::U32(), 1);
+        auto big = [&](SsaType ty, SsaValueId row, uint64_t off) {
+          return EmitBigEndianSsa(b, b.Load(at(row, off), ty, 1));
+        };
+        compare(big(SsaType::U32(), lhs, 4), big(SsaType::U32(), rhs, 4));
+        const SsaValueId inl_lim =
+            b.ConstI(SsaType::U32(), StringSlice::kInlineLimit);
+        auto is_inl = [&](SsaValueId len) {
+          return b.ICmp(SsaCmpPred::kULe, len, inl_lim);
+        };
+        auto ih_inl = b.BeginIf("sc.inl", b.And(is_inl(ll), is_inl(lr)));
+        compare(big(SsaType::U64(), lhs, 8), big(SsaType::U64(), rhs, 8));
+        b.BeginElse(ih_inl);
+        const SsaValueId common =
+            b.Select(b.ICmp(SsaCmpPred::kULe, ll, lr), ll, lr);
+        auto ih_mc = b.BeginIf(
+            "sc.mc",
+            b.ICmp(SsaCmpPred::kULt, b.ConstI(SsaType::U32(), 4), common));
+        auto data = [&](SsaValueId row, SsaValueId len) {
+          auto ih_d =
+              b.BeginIf("sc.d", is_inl(len), std::array{SsaType::Ptr()});
+          b.BeginElse(ih_d, std::array{at(row, 4)});
+          const SsaValueId ext = b.Load(at(row, 8), SsaType::Ptr(), 1);
+          const SsaValueId p = b.EndIf(ih_d, std::array{ext})[0];
+          return b.Gep(p, b.ConstI64(4), 1);
+        };
+        const SsaValueId dl = data(lhs, ll);
+        const SsaValueId dr = data(rhs, lr);
+        const SsaValueId mc = b.CallBc(
+            memcmp_spec,
+            std::array{dl, dr,
+                       b.ZExt(b.Sub(common, b.ConstI(SsaType::U32(), 4)),
+                              SsaType::I64())});
+        decide(b.ICmp(SsaCmpPred::kNe, mc, c_zero32),
+               b.ICmp(SsaCmpPred::kSLt, mc, c_zero32), spec.ascending);
+        b.EndIf(ih_mc);
+        b.EndIf(ih_inl);
+        compare(ll, lr);
+      }
+    };
+
+    if (spec.nullable) {
+      auto is_null = [&](SsaValueId row) {
+        const SsaValueId byte =
+            b.Load(b.Gep(row, b.ConstI64(spec.null_bit_index >> 3U), 1),
+                   SsaType::U8(), 1);
+        return b.Trunc(b.LShr(b.ZExt(byte, SsaType::I64()),
+                              b.ConstI64(spec.null_bit_index & 7U)),
+                       SsaType::Bool());
+      };
+      const SsaValueId nl = is_null(lhs);
+      const SsaValueId nr = is_null(rhs);
+      decide(b.ICmp(SsaCmpPred::kNe, nl, nr), nl, spec.nulls_first);
+      auto ih_bv = b.BeginIf("sc.bv", b.Not(nl));
+      emit_key_values();
+      b.EndIf(ih_bv);
+    } else {
+      emit_key_values();
+    }
+  }
+  b.Return(c_zero32);
+  return std::move(b).Finish();
+}
+
+// Builds `kNormCols` / `kNormRows` / `kFenceCols` / `kCmpRows` as a unified
+// `LambSsaProgram`.
+optional<LambSsaProgram> BuildSortStageSsa(
     span<const JitSortKeySpec> keys, const SortKeyLayout& layout,
-    JitInt64Kernels::Impl::SortStageVariant variant, JitCompileTier tier) {
+    JitInt64Kernels::Impl::SortStageVariant variant, uint8_t simd_w,
+    uint16_t prefer_vec_width) {
   using enum JitInt64Kernels::Impl::SortStageVariant;
   using Desc = JitInt64Kernels::Impl::SortColDesc;
-  if (!layout.Valid() || keys.size() != layout.key_count) return false;
-  if (variant == kCmpRows) return EmitSortCompareRows(keys);
+  if (!layout.Valid() || keys.size() != layout.key_count) return std::nullopt;
+  if (variant == kCmpRows) {
+    auto p = BuildSortCompareRowsSsa(keys);
+    p.prefer_vec_width = prefer_vec_width;
+    return p;
+  }
+
   const bool from_rows = variant == kNormRows;
   const bool fencing = variant == kFenceCols;
-  auto* null_ptr = llvm::ConstantPointerNull::get(u.b.getPtrTy());
-
-  // Up to 2 keys unroll into the row body; 3+ share one out-of-line body over
-  // a constant key table (matching `columns_of`'s 2-key hoist cap).
   const bool table_driven = keys.size() >= 3U;
-  llvm::GlobalVariable* table = nullptr;
-  if (table_driven) {
-    vector<llvm::Constant*> rows;
-    for (size_t k = 0; k < keys.size(); ++k) {
-      const auto enc = SortKeyIr::Encode(keys[k], layout.offsets[k]);
-      rows.push_back(llvm::ConstantDataArray::get(*u.ctx, enc));
-    }
-    auto* ty = llvm::ArrayType::get(rows[0]->getType(), rows.size());
-    table = new llvm::GlobalVariable(
-        *u.mod, ty, /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
-        llvm::ConstantArray::get(ty, rows), "tinylamb_sort_keys");
-    table->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-  }
-  auto fixed_key = [&](size_t k) {
-    const auto enc = SortKeyIr::Encode(keys[k], layout.offsets[k]);
-    return SortKeyIr::From(u, keys[k].kind, u.I64(k),
-                           [&](size_t i) -> Val* { return u.I64(enc[i]); });
-  };
-  auto table_key = [&](Val* k) {
-    Val* row = IGep(u, u.i32, table, u.Mul(k, u.I64(SortKeyIr::kFields)));
-    return SortKeyIr::From(u, std::nullopt, k, [&](size_t i) -> Val* {
-      return u.Z64(u.LoadAt(u.i32, row, u.I64(i), alignof(uint32_t), true));
-    });
-  };
 
-  // Where one function's cells come from: a row pointer, or `desc`'s columns.
-  // At most two keys keep their column pointers in registers.
-  struct Source {
-    Val* row{nullptr};
-    Val *desc{nullptr}, *val_arr{nullptr}, *null_arr{nullptr};
-    Val *const_mask{nullptr}, *const_null_mask{nullptr};
-    vector<Val*> vals{}, nulls{};
+  struct SourceSsa {
+    SsaValueId row{kInvalidSsaValue};
+    SsaValueId desc{kInvalidSsaValue};
+    SsaValueId val_arr{kInvalidSsaValue};
+    SsaValueId null_arr{kInvalidSsaValue};
+    SsaValueId const_mask{kInvalidSsaValue};
+    SsaValueId const_null_mask{kInvalidSsaValue};
+    vector<SsaValueId> vals;
+    vector<SsaValueId> nulls;
   };
-  auto columns_of = [&](Val* desc) {
-    Source src{.desc = desc};
-    src.val_arr = DescField(desc, &Desc::col_vals);
-    src.null_arr = DescField(desc, &Desc::col_nulls);
-    src.const_mask = DescField(desc, &Desc::const_mask);
-    src.const_null_mask = DescField(desc, &Desc::const_null_mask);
+  auto columns_of = [&](LambSsaBuilder& b, SsaValueId desc) {
+    SourceSsa src{};
+    src.desc = desc;
+    src.val_arr = b.DescLoad(desc, offsetof(Desc, col_vals), SsaType::Ptr());
+    src.null_arr = b.DescLoad(desc, offsetof(Desc, col_nulls), SsaType::Ptr());
+    src.const_mask =
+        b.DescLoad(desc, offsetof(Desc, const_mask), SsaType::I64());
+    src.const_null_mask =
+        b.DescLoad(desc, offsetof(Desc, const_null_mask), SsaType::I64());
     if (keys.size() > 2U) return src;
     for (size_t k = 0; k < keys.size(); ++k) {
-      src.vals.push_back(u.LoadAt(u.ptr, src.val_arr, u.I64(k), 8));
-      src.nulls.push_back(keys[k].nullable
-                              ? u.IfElse(
-                                    IsNullP(u, src.null_arr), "sk.hn",
-                                    [&]() -> Val* { return null_ptr; },
-                                    [&]() -> Val* {
-                                      return u.LoadAt(u.ptr, src.null_arr,
-                                                      u.I64(k), 8);
-                                    })
-                              : null_ptr);
+      const SsaValueId ki = b.ConstI64(static_cast<int64_t>(k));
+      src.vals.push_back(b.LoadAt(src.val_arr, ki, SsaType::Ptr(), 8));
+      if (keys[k].nullable) {
+        auto ih = b.BeginIf("sk.hn", b.IsNullPtr(src.null_arr),
+                            std::array{SsaType::Ptr()});
+        b.BeginElse(ih, std::array{b.ConstNullPtr()});
+        const SsaValueId np = b.LoadAt(src.null_arr, ki, SsaType::Ptr(), 8);
+        src.nulls.push_back(b.EndIf(ih, std::array{np})[0]);
+      } else {
+        src.nulls.push_back(b.ConstNullPtr());
+      }
     }
     return src;
   };
-  // `(cell, is_null)` of `key` in physical row `phys`.
-  auto resolve = [&](const Source& src, const SortKeyIr& key, Val* phys,
-                     Val* row_null) -> pair<Val*, Val*> {
-    Val* untyped = u.Eq(key.kind, u.I64(U64(JitSortKeyKind::kNull)));
-    Val* maybe_null = u.And(key.nullable, u.Not(untyped));
-    if (src.row != nullptr) {
-      Val* bit_null = u.IfElse(
-          maybe_null, "sk.rn",
-          [&]() -> Val* {
-            Val* byte = u.Load(
-                u.i8, IGep(u, u.i8, src.row, u.LShr(key.null_bit, u.I64(3))),
-                1);
-            return Trunc(u, u.LShr(u.Z64(byte), u.And(key.null_bit, u.I64(7))),
-                         u.i1);
-          },
-          [&]() -> Val* { return BFalse(u); });
-      return {Gep(u, u.i8, src.row, key.row_off), u.Or(untyped, bit_null)};
+
+  auto resolve = [&](LambSsaBuilder& b, const SourceSsa& src,
+                     const SortKeyIrSsa& key, SsaValueId phys,
+                     SsaValueId row_null) -> pair<SsaValueId, SsaValueId> {
+    const SsaValueId untyped =
+        key.fixed_kind.has_value()
+            ? b.ConstBool(*key.fixed_kind == JitSortKeyKind::kNull)
+            : b.ICmp(SsaCmpPred::kEq, key.kind,
+                     b.ConstI64(static_cast<int64_t>(JitSortKeyKind::kNull)));
+    const SsaValueId maybe_null = b.And(key.nullable, b.Not(untyped));
+    if (src.row != kInvalidSsaValue) {
+      SsaValueId bit_null = b.ConstBool(false);
+      if (!key.fixed_nullable.has_value() || *key.fixed_nullable) {
+        auto ih = b.BeginIf("sk.rn", maybe_null, std::array{SsaType::Bool()});
+        const SsaValueId byte =
+            b.Load(b.Gep(src.row, b.LShr(key.null_bit, b.ConstI64(3)), 1),
+                   SsaType::U8(), 1);
+        const SsaValueId bv =
+            b.Trunc(b.LShr(b.ZExt(byte, SsaType::I64()),
+                           b.And(key.null_bit, b.ConstI64(7))),
+                    SsaType::Bool());
+        b.BeginElse(ih, std::array{bv});
+        bit_null = b.EndIf(ih, std::array{b.ConstBool(false)})[0];
+      }
+      return {b.Gep(src.row, key.row_off, 1), b.Or(untyped, bit_null)};
     }
-    auto flag = [&](Val* mask) {
-      return Trunc(u, u.LShr(mask, key.index), u.i1);
+    auto flag = [&](SsaValueId mask) {
+      return b.Trunc(b.LShr(mask, key.index), SsaType::Bool());
     };
-    const auto* fixed = llvm::dyn_cast<llvm::ConstantInt>(key.index);
-    const bool hoisted = fixed != nullptr && !src.vals.empty();
-    Val* is_const = flag(src.const_mask);
-    Val* flat_null = u.IfElse(
-        u.And(maybe_null, u.Not(u.Or(row_null, is_const))), "sk.cn",
-        [&]() -> Val* {
-          Val* bm = nullptr;
-          if (hoisted) {
-            bm = src.nulls[fixed->getZExtValue()];
-          } else {
-            bm = u.IfElse(
-                IsNullP(u, src.null_arr), "sk.cna",
-                [&]() -> Val* { return null_ptr; },
-                [&]() -> Val* {
-                  return u.LoadAt(u.ptr, src.null_arr, key.index, 8);
-                });
-          }
-          return EmitLaneNulls(1U, bm, phys, /*maybe_absent=*/true);
-        },
-        [&]() -> Val* { return BFalse(u); });
-    Val* is_null =
-        u.Or(u.Or(untyped, row_null),
-             u.Or(flat_null, u.And(is_const, flag(src.const_null_mask))));
-    Val* base = u.IfElse(
-        untyped, "sk.cb", [&]() -> Val* { return null_ptr; },
-        [&]() -> Val* {
-          return hoisted ? src.vals[fixed->getZExtValue()]
-                         : u.LoadAt(u.ptr, src.val_arr, key.index, 8);
-        });
-    Val* off =
-        u.Sel(u.Or(is_const, is_null), u.I64(0), u.Mul(phys, key.stride));
-    return {Gep(u, u.i8, base, off), is_null};
-  };
-  auto step_key = [&](LFn* fn, const Source& src, const SortKeyIr& key,
-                      Val* phys, Val* row_null, Val* dst, Val* fence,
-                      SortKeyStepState st) {
-    const auto [cell, is_null] = resolve(src, key, phys, row_null);
-    const SortKeySink sink{u, fn, dst, fencing ? IsNotNullP(u, dst) : nullptr,
-                           fence};
-    return EmitSortKey(sink, key, cell, is_null, st, layout.has_variable_len);
-  };
-  auto private_fn = [&](const char* name, llvm::ArrayRef<Ty*> args,
-                        bool preserve_most = false) {
-    LFn* fn = u.CreateFn(u.i64, args, name, LFn::PrivateLinkage,
-                         /*noalias=*/{}, /*readonly=*/{0}, /*writeonly=*/{1},
-                         /*nocapture=*/{0, 1});
-    fn->addFnAttr(Attr::NoUnwind);
-    fn->addFnAttr(Attr::WillReturn);
-    fn->addFnAttr(Attr::NoInline);
-#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
-    if (preserve_most && tier != JitCompileTier::kTierD) {
-      fn->setCallingConv(llvm::CallingConv::PreserveMost);
+    const bool hoisted = key.fixed_index.has_value() && !src.vals.empty();
+    const SsaValueId is_const = flag(src.const_mask);
+    auto ih_cn =
+        b.BeginIf("sk.cn", b.And(maybe_null, b.Not(b.Or(row_null, is_const))),
+                  std::array{SsaType::Bool()});
+    SsaValueId bm = kInvalidSsaValue;
+    if (hoisted) {
+      bm = src.nulls[*key.fixed_index];
+    } else {
+      auto ih_cna = b.BeginIf("sk.cna", b.IsNullPtr(src.null_arr),
+                              std::array{SsaType::Ptr()});
+      b.BeginElse(ih_cna, std::array{b.ConstNullPtr()});
+      const SsaValueId lp =
+          b.LoadAt(src.null_arr, key.index, SsaType::Ptr(), 8);
+      bm = b.EndIf(ih_cna, std::array{lp})[0];
     }
-#else
-    (void)preserve_most;
-    (void)tier;
-#endif
-    u.Entry(fn);
-    return fn;
+    const SsaValueId nb = b.LoadBit(bm, phys, 1, /*maybe_absent=*/true);
+    b.BeginElse(ih_cn, std::array{nb});
+    const SsaValueId flat_null =
+        b.EndIf(ih_cn, std::array{b.ConstBool(false)})[0];
+    const SsaValueId is_null =
+        b.Or(b.Or(untyped, row_null),
+             b.Or(flat_null, b.And(is_const, flag(src.const_null_mask))));
+    SsaValueId base = kInvalidSsaValue;
+    if (key.fixed_kind.has_value() &&
+        *key.fixed_kind != JitSortKeyKind::kNull) {
+      base = hoisted ? src.vals[*key.fixed_index]
+                     : b.LoadAt(src.val_arr, key.index, SsaType::Ptr(), 8);
+    } else {
+      auto ih_cb = b.BeginIf("sk.cb", untyped, std::array{SsaType::Ptr()});
+      b.BeginElse(ih_cb, std::array{b.ConstNullPtr()});
+      const SsaValueId bp =
+          hoisted ? src.vals[*key.fixed_index]
+                  : b.LoadAt(src.val_arr, key.index, SsaType::Ptr(), 8);
+      base = b.EndIf(ih_cb, std::array{bp})[0];
+    }
+    const SsaValueId off = b.Select(b.Or(is_const, is_null), b.ConstI64(0),
+                                    b.Mul(phys, key.stride));
+    return {b.Gep(base, off, 1), is_null};
   };
-  // Table-driven step: `(row or desc, dst, phys, k | row_null << 32 |
-  // tb << 33 | state << 34)` -> `state | tb << 8`. Out of line so its registers
-  // never compete with the row loop's.
-  LFn* key_fn = nullptr;
+
+  auto step_key = [&](LambSsaBuilder& b, const SourceSsa& src,
+                      const SortKeyIrSsa& key, SsaValueId phys,
+                      SsaValueId row_null, SsaValueId dst, SsaValueId fence,
+                      SortKeyStepStateSsa st) {
+    const auto [cell, is_null] = resolve(b, src, key, phys, row_null);
+    const SortKeySinkSsa sink{
+        b, dst, fencing ? b.IsNotNullPtr(dst) : kInvalidSsaValue, fence};
+    return EmitSortKeySsa(sink, key, cell, is_null, st,
+                          layout.has_variable_len);
+  };
+
+  // Prepare top-level builder.
+  const char* fn_name = fencing     ? "tinylamb_sort_fence_cols"
+                        : from_rows ? "tinylamb_sort_norm_rows"
+                                    : "tinylamb_sort_norm_cols";
+  LambSsaBuilder b(fn_name, SsaType::I64(), "tinylamb.sort_stage");
+  b.Program().prefer_vec_width = prefer_vec_width;
+
+  // Constant key table for 3+ keys (shared with internal helpers).
+  uint32_t table_idx = 0;
   if (table_driven) {
-    key_fn = private_fn("tinylamb_sort_enc_key", {u.ptr, u.ptr, u.i64, u.i64},
-                        /*preserve_most=*/true);
-    Val* packed = key_fn->getArg(3);
-    auto bits = [&](uint64_t shift, uint64_t mask) {
-      return u.And(u.LShr(packed, u.I64(shift)), u.I64(mask));
-    };
-    const Source src = from_rows ? Source{.row = key_fn->getArg(0)}
-                                 : columns_of(key_fn->getArg(0));
-    const auto st = step_key(
-        key_fn, src, table_key(bits(0, UINT32_MAX)), key_fn->getArg(2),
-        u.Ne(bits(32, 1), u.I64(0)), key_fn->getArg(1),
-        fencing ? DescField(key_fn->getArg(0), &Desc::fence_key) : nullptr,
-        {Trunc(u, bits(34, 3), u.i8), Trunc(u, bits(33, 1), u.i8)});
-    Ret(u, u.Or(u.Z64(st.state), u.Shl(u.Z64(st.row_tb), u.I64(8))));
+    vector<uint32_t> words;
+    words.reserve(keys.size() * SortKeyIrSsa::kFields);
+    for (size_t k = 0; k < keys.size(); ++k) {
+      const auto enc = SortKeyIrSsa::Encode(keys[k], layout.offsets[k]);
+      words.insert(words.end(), enc.begin(), enc.end());
+    }
+    table_idx = b.AddConstTable("tinylamb_sort_keys", std::move(words));
   }
-  // Encodes one row. `after_key(k, state)` may leave the function early.
-  auto encode_row = [&](LFn* fn, const Source& src, Val* phys, Val* row_null,
-                        Val* dst, Val* fence, Val* tb0,
-                        auto&& after_key) -> SortKeyStepState {
-    SortKeyStepState st{I8(u, 0), tb0};
+
+  // Helper 0 (3+ keys): `tinylamb_sort_enc_key(row|desc, dst, phys, packed)`.
+  uint32_t key_fn_idx = UINT32_MAX;
+  if (table_driven) {
+    LambSsaBuilder hb("tinylamb_sort_enc_key", SsaType::I64(),
+                      "tinylamb.sort_key");
+    hb.Program().is_internal = true;
+    hb.Program().no_inline = true;
+    hb.Program().preserve_most = true;
+    const SsaValueId p0 = hb.AddParam(SsaParam{
+        .name = "src",
+        .type = SsaType::Ptr(),
+        .readonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId p1 = hb.AddParam(SsaParam{
+        .name = "dst",
+        .type = SsaType::Ptr(),
+        .writeonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId p2 =
+        hb.AddParam(SsaParam{.name = "phys", .type = SsaType::I64()});
+    const SsaValueId packed =
+        hb.AddParam(SsaParam{.name = "packed", .type = SsaType::I64()});
+    auto bits = [&](uint64_t shift, uint64_t mask) {
+      return hb.And(hb.LShr(packed, hb.ConstI64(static_cast<int64_t>(shift))),
+                    hb.ConstI64(static_cast<int64_t>(mask)));
+    };
+    SourceSsa src{};
+    if (from_rows) {
+      src.row = p0;
+    } else {
+      src = columns_of(hb, p0);
+    }
+    const SsaValueId tbl = hb.ConstTablePtr(table_idx);
+    const SortKeyIrSsa kir =
+        SortKeyIrSsa::FromTable(hb, tbl, bits(0, UINT32_MAX));
+    const SsaValueId fence =
+        fencing ? hb.DescLoad(p0, offsetof(Desc, fence_key), SsaType::Ptr())
+                : kInvalidSsaValue;
+    const auto st = step_key(
+        hb, src, kir, p2, hb.ICmp(SsaCmpPred::kNe, bits(32, 1), hb.ConstI64(0)),
+        p1, fence,
+        {hb.Trunc(bits(34, 3), SsaType::U8()),
+         hb.Trunc(bits(33, 1), SsaType::U8())});
+    hb.Return(
+        hb.Or(hb.ZExt(st.state, SsaType::I64()),
+              hb.Shl(hb.ZExt(st.row_tb, SsaType::I64()), hb.ConstI64(8))));
+    key_fn_idx = b.AddHelper(std::move(hb).Finish());
+  }
+
+  // Encodes one row with optional early-exit callback (used by fence mode).
+  auto encode_row = [&](LambSsaBuilder& eb, const SourceSsa& src,
+                        SsaValueId phys, SsaValueId row_null, SsaValueId dst,
+                        SsaValueId fence, SsaValueId tb0,
+                        auto&& after_key) -> SortKeyStepStateSsa {
+    SortKeyStepStateSsa st{eb.ConstU8(0), tb0};
     if (!table_driven) {
       for (size_t k = 0; k < keys.size(); ++k) {
-        st = step_key(fn, src, fixed_key(k), phys, row_null, dst, fence, st);
+        st = step_key(eb, src,
+                      SortKeyIrSsa::Fixed(eb, k, keys[k], layout.offsets[k]),
+                      phys, row_null, dst, fence, st);
         if (k + 1U < keys.size()) after_key(st);
       }
       return st;
     }
-    const auto res = EmitLoopRegion<1U>(
-        fn, u.I64(0), u.I64(keys.size()), {st.state, st.row_tb}, "sk.k",
-        [&](Val* k, const auto& s) -> vector<Val*> {
-          Val* packed = u.Or(u.Or(k, u.Shl(u.Z64(row_null), u.I64(32))),
-                             u.Or(u.Shl(u.Z64(s[1]), u.I64(33)),
-                                  u.Shl(u.Z64(s[0]), u.I64(34))));
-          auto* call = u.b.CreateCall(
-              key_fn, {src.row ? src.row : src.desc, dst, phys, packed});
-          call->setCallingConv(key_fn->getCallingConv());
-          Val* r = call;
-          const SortKeyStepState n{Trunc(u, r, u.i8),
-                                   Trunc(u, u.LShr(r, u.I64(8)), u.i8)};
-          after_key(n);
-          return {n.state, n.row_tb};
-        });
-    return {res[0], res[1]};
+    auto kl =
+        eb.BeginLoop(SsaRegionKind::kLoopVec, "sk.k", eb.ConstI64(0),
+                     eb.ConstI64(static_cast<int64_t>(keys.size())),
+                     std::array{st.state, st.row_tb}, 1, 0, 0, true, true);
+    const SsaValueId packed = eb.Or(
+        eb.Or(kl.iv,
+              eb.Shl(eb.ZExt(row_null, SsaType::I64()), eb.ConstI64(32))),
+        eb.Or(eb.Shl(eb.ZExt(kl.carried[1], SsaType::I64()), eb.ConstI64(33)),
+              eb.Shl(eb.ZExt(kl.carried[0], SsaType::I64()), eb.ConstI64(34))));
+    const SsaValueId r = eb.CallInternal(
+        key_fn_idx,
+        std::array{src.row != kInvalidSsaValue ? src.row : src.desc, dst, phys,
+                   packed},
+        SsaType::I64());
+    const SortKeyStepStateSsa n{
+        eb.Trunc(r, SsaType::U8()),
+        eb.Trunc(eb.LShr(r, eb.ConstI64(8)), SsaType::U8())};
+    after_key(n);
+    const auto out = eb.EndLoop(kl, std::array{n.state, n.row_tb});
+    return {out[0], out[1]};
   };
 
-  const auto feats = TryGetHostTargetFeaturesLE();
-  const unsigned w = feats ? SimdLaneWidth64(*feats) : 1U;
-  const bool simd = w >= 2U && keys.size() == 1U && layout.key_width == 8U &&
-                    IsSimdFixed8SortKey(keys[0]);
-  auto image_of = [&](Val* raw) {
-    return EmitSortDirection(u, EmitSortable64(u, keys[0].kind, raw),
-                             u.b.getInt1(keys[0].ascending));
+  struct FenceSsa {
+    SsaValueId key{kInvalidSsaValue};
+    SsaValueId strict{kInvalidSsaValue};
+    SsaValueId need_rest{kInvalidSsaValue};
   };
-  auto open = [&](const char* name, bool has_tb_out) {
-    LFn* fn = has_tb_out ? u.CreateFn(u.i64, {u.i64, u.ptr, u.ptr, u.ptr}, name,
-                                      LFn::ExternalLinkage, /*noalias=*/{2, 3},
-                                      /*readonly=*/{1}, /*writeonly=*/{2, 3},
-                                      /*nocapture=*/{1, 2, 3})
-                         : u.CreateFn(u.i64, {u.i64, u.ptr, u.ptr}, name,
-                                      LFn::ExternalLinkage, /*noalias=*/{2},
-                                      /*readonly=*/{1}, /*writeonly=*/{2},
-                                      /*nocapture=*/{1, 2});
-    fn->addFnAttr(Attr::NoUnwind);
-    fn->addFnAttr(Attr::WillReturn);
-    fn->addParamAttr(0, Attr::NoUndef);
-    if (!from_rows)
-      SetParamNonNullAlignDeref(fn, 1, alignof(void*), sizeof(Desc));
-    return fn;
+  auto fence_of = [&](LambSsaBuilder& eb, SsaValueId desc) {
+    const SsaValueId flags =
+        eb.DescLoad(desc, offsetof(Desc, flags), SsaType::I64());
+    const SsaValueId c0 = eb.ConstI64(0);
+    return FenceSsa{
+        eb.DescLoad(desc, offsetof(Desc, fence_key), SsaType::Ptr()),
+        eb.ICmp(SsaCmpPred::kNe, eb.And(flags, eb.ConstI64(1)), c0),
+        eb.ICmp(SsaCmpPred::kNe, eb.And(flags, eb.ConstI64(2)), c0),
+    };
   };
-  // `(phys, row_null)` of input row `i`.
-  auto physical = [&](Val* selection, Val* i) -> pair<Val*, Val*> {
-    Val* phys = u.IfElse(
-        IsNullP(u, selection), "sk.sel", [&]() -> Val* { return i; },
-        [&]() -> Val* { return u.Z64(u.LoadAt(u.i32, selection, i, 4)); });
-    return {phys, u.And(IsNotNullP(u, selection),
-                        u.Eq(phys, u.I64(uint64_t{kNullRowIndex})))};
+
+  // Helper 1 (fencing with >=2 keys): `tinylamb_sort_fence_row` -> `keep |
+  // (tb<<1)`.
+  uint32_t row_fn_idx = UINT32_MAX;
+  if (fencing && keys.size() >= 2U) {
+    LambSsaBuilder rb("tinylamb_sort_fence_row", SsaType::I64(),
+                      "tinylamb.sort_fence_row");
+    rb.Program().is_internal = true;
+    rb.Program().no_inline = true;
+    rb.Program().preserve_most = true;
+    const SsaValueId p_desc = rb.AddParam(SsaParam{
+        .name = "desc",
+        .type = SsaType::Ptr(),
+        .align = alignof(void*),
+        .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
+        .nonnull = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId p_dst = rb.AddParam(SsaParam{
+        .name = "dst",
+        .type = SsaType::Ptr(),
+        .writeonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId p_phys =
+        rb.AddParam(SsaParam{.name = "phys", .type = SsaType::I64()});
+    const SsaValueId p_rnull =
+        rb.AddParam(SsaParam{.name = "row_null", .type = SsaType::I64()});
+    const SourceSsa src = columns_of(rb, p_desc);
+    const FenceSsa fence = fence_of(rb, p_desc);
+    const SsaValueId rnull_b =
+        rb.ICmp(SsaCmpPred::kNe, p_rnull, rb.ConstI64(0));
+    const SsaValueId c_zero = rb.ConstI64(0);
+    const auto st = encode_row(
+        rb, src, p_phys, rnull_b, p_dst, fence.key, rb.ConstU8(0),
+        [&](const SortKeyStepStateSsa& s) {
+          auto ih_gt = rb.BeginIf(
+              "sf.gt", rb.ICmp(SsaCmpPred::kEq, s.state, rb.ConstU8(2)));
+          rb.Return(c_zero);
+          rb.EndIf(ih_gt);
+          auto ih_acc = rb.BeginIf(
+              "sf.ea", rb.And(rb.ICmp(SsaCmpPred::kEq, s.state, rb.ConstU8(1)),
+                              rb.Not(fence.need_rest)));
+          rb.Return(
+              rb.Or(rb.ConstI64(1),
+                    rb.Shl(rb.ZExt(s.row_tb, SsaType::I64()), rb.ConstI64(1))));
+          rb.EndIf(ih_acc);
+        });
+    const SsaValueId before = rb.Select(
+        fence.strict, rb.ICmp(SsaCmpPred::kEq, st.state, rb.ConstU8(1)),
+        rb.ICmp(SsaCmpPred::kNe, st.state, rb.ConstU8(2)));
+    const SsaValueId acc_val =
+        rb.Or(rb.ConstI64(1),
+              rb.Shl(rb.ZExt(st.row_tb, SsaType::I64()), rb.ConstI64(1)));
+    rb.Return(rb.Select(before, acc_val, c_zero));
+    row_fn_idx = b.AddHelper(std::move(rb).Finish());
+  }
+
+  // Main entry parameters.
+  const SsaValueId count = b.AddParam(
+      SsaParam{.name = "count", .type = SsaType::I64(), .no_undef = true});
+  const SsaValueId in = b.AddParam(SsaParam{
+      .name = from_rows ? "row_ptrs" : "desc",
+      .type = SsaType::Ptr(),
+      .align = from_rows ? 0U : static_cast<uint32_t>(alignof(void*)),
+      .deref_bytes = from_rows ? 0U : static_cast<uint32_t>(sizeof(Desc)),
+      .nonnull = !from_rows,
+      .readonly = true,
+      .nocapture = true,
+  });
+  const SsaValueId out2 = b.AddParam(SsaParam{
+      .name = fencing ? "out_rows" : "out_keys",
+      .type = SsaType::Ptr(),
+      .noalias = true,
+      .writeonly = true,
+      .nocapture = true,
+  });
+  const SsaValueId out_tb = fencing ? b.AddParam(SsaParam{
+                                          .name = "out_tb",
+                                          .type = SsaType::Ptr(),
+                                          .noalias = true,
+                                          .writeonly = true,
+                                          .nocapture = true,
+                                      })
+                                    : kInvalidSsaValue;
+
+  const SsaValueId c_zero = b.ConstI64(0);
+  const bool simd = simd_w >= 2U && keys.size() == 1U &&
+                    layout.key_width == 8U && IsSimdFixed8SortKey(keys[0]);
+  auto image_of = [&](SsaValueId raw) {
+    const SsaValueId img = EmitSortable64Ssa(b, keys[0].kind, raw);
+    return keys[0].ascending ? img : b.Not(img);
   };
-  // Runs `body(vec_end)` when the only column is dense, returning the first
-  // scalar row and `body`'s result (or `init`).
-  auto dense_prefix = [&](LFn* fn, Val* count, Val* dense, Val* init,
-                          auto&& body) -> pair<Val*, Val*> {
-    BB* pre = CurBB(u);
-    BB* vec = u.BB(fn, "sk.vec");
-    BB* rest = u.BB(fn, "sk.rest");
-    CBr(u, dense, vec, rest);
-    SetIP(u, vec);
-    Val* vec_end = u.And(count, u.I64(~uint64_t{w - 1U}));
-    Val* r = body(vec_end);
-    BB* vec_done = CurBB(u);
-    Br(u, rest);
-    SetIP(u, rest);
-    return {u.Phi2(u.i64, u.I64(0), pre, vec_end, vec_done),
-            u.Phi2(u.i64, init, pre, r, vec_done)};
+  auto physical = [&](SsaValueId selection,
+                      SsaValueId i) -> pair<SsaValueId, SsaValueId> {
+    const SsaValueId has_sel = b.IsNotNullPtr(selection);
+    auto ih = b.BeginIf("sk.sel", has_sel, std::array{SsaType::I64()});
+    const SsaValueId sr =
+        b.ZExt(b.LoadAt(selection, i, SsaType::U32(), 4), SsaType::I64());
+    b.BeginElse(ih, std::array{sr});
+    const SsaValueId phys = b.EndIf(ih, std::array{i})[0];
+    return {phys,
+            b.And(has_sel,
+                  b.ICmp(SsaCmpPred::kEq, phys,
+                         b.ConstI64(static_cast<int64_t>(kNullRowIndex))))};
   };
-  auto dense_column = [&](Val* desc) {
-    return u.And(IsNullP(u, DescField(desc, &Desc::selection)),
-                 u.Eq(DescField(desc, &Desc::const_mask), u.I64(0)));
-  };
-  auto store_images = [&](Val* image, Val* out_keys, Val* i) {
-    u.b.CreateAlignedStore(EmitBigEndian(u, image), IGep(u, u.i64, out_keys, i),
-                           llvm::Align(1));
+  auto dense_column = [&](SsaValueId desc) {
+    return b.And(
+        b.IsNullPtr(
+            b.DescLoad(desc, offsetof(Desc, selection), SsaType::Ptr())),
+        b.ICmp(SsaCmpPred::kEq,
+               b.DescLoad(desc, offsetof(Desc, const_mask), SsaType::I64()),
+               c_zero));
   };
 
   if (!fencing) {
-    // tinylamb_sort_norm_{cols,rows}(count, desc | row_ptrs, out_keys) ->
-    // needs_tiebreak, or UINT64_MAX on a null row pointer.
-    LFn* fn =
-        open(from_rows ? "tinylamb_sort_norm_rows" : "tinylamb_sort_norm_cols",
-             /*has_tb_out=*/false);
-    u.Entry(fn);
-    Val *count = fn->getArg(0), *in = fn->getArg(1), *out_keys = fn->getArg(2);
-    BB* bad_row = from_rows ? u.BB(fn, "snr.nullrow") : nullptr;
-    auto require_row = [&](Val* missing) {
-      EmitBailIf(fn, missing, bad_row, "snr.ok");
-    };
-    const Source cols = from_rows ? Source{} : columns_of(in);
-    Val* start = u.I64(0);
+    const SourceSsa cols = from_rows ? SourceSsa{} : columns_of(b, in);
+    SsaValueId start = c_zero;
     if (simd) {
-      start =
-          dense_prefix(
-              fn, count, from_rows ? BTrue(u) : dense_column(in), u.I64(0),
-              [&](Val* vec_end) -> Val* {
-                EmitLoopRegion(
-                    w, fn, u.I64(0), vec_end, {}, "sn.simd",
-                    [&](Val* i, const auto&) -> vector<Val*> {
-                      Val* raw = nullptr;
-                      if (from_rows) {
-                        // L7: warm the row two groups ahead.
-                        Val* q = u.Add(i, u.I64(w + 8U));
-                        EmitPrefetch(u,
-                                     u.LoadAt(u.ptr, in,
-                                              u.Sel(u.Ult(q, count), q, i), 8),
-                                     false);
-                        Val* rows = EmitLaneLoad(w, u.ptr, in, i);
-                        require_row(OrRed(u, IsNullP(u, rows)));
-                        raw = llvm::PoisonValue::get(VecTy(u.i64, w));
-                        for (unsigned k = 0; k < w; ++k) {
-                          Val* cell = Gep(
-                              u, u.i8, u.b.CreateExtractElement(rows, u.I64(k)),
-                              u.I64(keys[0].row_byte_offset));
-                          raw = u.b.CreateInsertElement(
-                              raw, u.Load(u.i64, cell, 1), u.I64(k));
-                        }
-                      } else {
-                        raw = EmitLaneLoad(w, u.i64, cols.vals[0], i);
-                      }
-                      store_images(image_of(raw), out_keys, i);
-                      return {};
-                    });
-                return u.I64(0);
-              })
-              .first;
-    }
-    const auto res = EmitLoopRegion<1U>(
-        fn, start, count, {I8(u, 0)}, "sn",
-        [&](Val* i, const auto& s) -> vector<Val*> {
-          Source src = cols;
-          Val *phys = i, *row_null = BFalse(u);
-          if (from_rows) {
-            src.row = u.LoadAt(u.ptr, in, i, 8);
-            require_row(IsNullP(u, src.row));
-          } else {
-            std::tie(phys, row_null) =
-                physical(DescField(in, &Desc::selection), i);
-          }
-          Val* dst = Gep(u, u.i8, out_keys, u.Mul(i, u.I64(layout.key_width)));
-          return {encode_row(fn, src, phys, row_null, dst, nullptr, s[0],
-                             [](const SortKeyStepState&) {})
-                      .row_tb};
-        });
-    Ret(u, u.Z64(res[0]));
-    if (bad_row != nullptr) {
-      SetIP(u, bad_row);
-      Ret(u, u.I64(UINT64_MAX));
-    }
-    return true;
-  }
-
-  // tinylamb_sort_fence_cols(count, desc, out_rows, out_needs_tb) -> out_n:
-  // keeps the rows whose encoded key sorts before `fence_key`.
-  // `emit_fence_row` returns through (keep, tb): inline for one key, otherwise
-  // out of line so the row loop's state never competes with the key encoder's
-  // registers.
-  struct Fence {
-    Val *key, *strict, *need_rest;
-  };
-  auto fence_of = [&](Val* desc) {
-    Val* flags = DescField(desc, &Desc::flags);
-    return Fence{DescField(desc, &Desc::fence_key),
-                 u.Ne(u.And(flags, u.I64(1)), u.I64(0)),
-                 u.Ne(u.And(flags, u.I64(2)), u.I64(0))};
-  };
-  auto emit_fence_row = [&](LFn* fn, const Source& src, const Fence& fence,
-                            Val* dst, Val* phys,
-                            Val* row_null) -> pair<Val*, Val*> {
-    BB* accept = u.BB(fn, "sf.acc");
-    BB* done = u.BB(fn, "sf.done");
-    auto* tb = llvm::PHINode::Create(u.i8, 0, "sf.tb", accept);
-    auto* keep = llvm::PHINode::Create(u.i1, 0, "sf.keep", done);
-    const SortKeyStepState st = encode_row(
-        fn, src, phys, row_null, dst, fence.key, I8(u, 0),
-        [&](const SortKeyStepState& s) {
-          // Later keys cannot change a decided comparison.
-          BB* undecided = u.BB(fn, "sf.nr");
-          BB* next = u.BB(fn, "sf.k");
-          keep->addIncoming(BFalse(u), CurBB(u));
-          CBr(u, u.Eq(s.state, I8(u, 2)), done, undecided);
-          SetIP(u, undecided);
-          tb->addIncoming(s.row_tb, undecided);
-          CBr(u, u.And(u.Eq(s.state, I8(u, 1)), u.Not(fence.need_rest)), accept,
-              next);
-          SetIP(u, next);
-        });
-    Val* before =
-        u.Sel(fence.strict, u.Eq(st.state, I8(u, 1)), u.Ne(st.state, I8(u, 2)));
-    tb->addIncoming(st.row_tb, CurBB(u));
-    keep->addIncoming(BFalse(u), CurBB(u));
-    CBr(u, before, accept, done);
-    SetIP(u, accept);
-    keep->addIncoming(BTrue(u), accept);
-    Br(u, done);
-    SetIP(u, done);
-    auto* out_tb = u.b.CreatePHI(u.i8, 4, "sf.otb");
-    for (BB* from : keep->blocks())
-      out_tb->addIncoming(from == accept ? static_cast<Val*>(tb) : I8(u, 0),
-                          from);
-    return {keep, out_tb};
-  };
-  LFn* row_fn = nullptr;
-  if (keys.size() >= 2U) {
-    row_fn = private_fn("tinylamb_sort_fence_row", {u.ptr, u.ptr, u.i64, u.i64},
-                        /*preserve_most=*/true);
-    SetParamNonNullAlignDeref(row_fn, 0, alignof(void*), sizeof(Desc));
-    const auto [keep, tb] =
-        emit_fence_row(row_fn, columns_of(row_fn->getArg(0)),
-                       fence_of(row_fn->getArg(0)), row_fn->getArg(1),
-                       row_fn->getArg(2), u.Ne(row_fn->getArg(3), u.I64(0)));
-    Ret(u, u.Or(u.Z64(keep), u.Shl(u.Z64(tb), u.I64(1))));
-  }
-  LFn* fn = open("tinylamb_sort_fence_cols", /*has_tb_out=*/true);
-  u.Entry(fn);
-  Val *count = fn->getArg(0), *desc = fn->getArg(1);
-  Val *out_rows = fn->getArg(2), *out_tb = fn->getArg(3);
-  Val* selection = DescField(desc, &Desc::selection);
-  Val* out_keys = DescField(desc, &Desc::out_keys);
-  const Source cols = row_fn == nullptr ? columns_of(desc) : Source{};
-  const Fence fence = row_fn == nullptr ? fence_of(desc) : Fence{};
-  Val *start = u.I64(0), *n0 = u.I64(0);
-  if (simd) {
-    std::tie(start, n0) = dense_prefix(
-        fn, count, dense_column(desc), u.I64(0), [&](Val* vec_end) -> Val* {
-          Val* bound =
-              Splat(u, w, EmitBigEndian(u, u.Load(u.i64, fence.key, 1)));
-          return EmitLoopRegion(
-              w, fn, u.I64(0), vec_end, {u.I64(0)}, "sf.simd",
-              [&](Val* i, const auto& s) -> vector<Val*> {
-                Val* image = image_of(EmitLaneLoad(w, u.i64, cols.vals[0], i));
-                Val* keep = u.Sel(fence.strict, u.Ult(image, bound),
-                                  u.Ule(image, bound));
-                EmitIfThen(u, IsNotNullP(u, out_keys), "sf.wk", [&] {
-                  EmitCompressStore(u, fn, EmitBigEndian(u, image), out_keys,
-                                    s[0], keep, w, /*is_64=*/true, *feats);
-                });
-                return {
-                    EmitAppendRows(u, fn, keep, i, out_rows, s[0], w, *feats)};
-              })[0];
-        });
-  }
-  const auto res = EmitLoopRegion<1U>(
-      fn, start, count, {n0, I8(u, 0)}, "sf",
-      [&](Val* i, const auto& s) -> vector<Val*> {
-        const auto [phys, row_null] = physical(selection, i);
-        Val* dst =
-            u.Sel(IsNullP(u, out_keys), null_ptr,
-                  Gep(u, u.i8, out_keys, u.Mul(s[0], u.I64(layout.key_width))));
-        Val *keep = nullptr, *tb = nullptr;
-        if (row_fn != nullptr) {
-          auto* call =
-              u.b.CreateCall(row_fn, {desc, dst, phys, u.Z64(row_null)});
-          call->setCallingConv(row_fn->getCallingConv());
-          Val* r = call;
-          keep = Trunc(u, r, u.i1);
-          tb = Trunc(u, u.LShr(r, u.I64(1)), u.i8);
-        } else {
-          std::tie(keep, tb) =
-              emit_fence_row(fn, cols, fence, dst, phys, row_null);
+      const SsaValueId dense = from_rows ? b.ConstBool(true) : dense_column(in);
+      auto ih_vec = b.BeginIf("sk.vec", dense, std::array{SsaType::I64()});
+      const SsaValueId vec_end =
+          b.And(count, b.ConstI64(~static_cast<int64_t>(simd_w - 1U)));
+      auto vl = b.BeginLoop(SsaRegionKind::kLoopVec, "sn.simd", c_zero, vec_end,
+                            {}, simd_w, 0, 0, true, true);
+      SsaValueId raw = kInvalidSsaValue;
+      if (from_rows) {
+        const SsaValueId q =
+            b.Add(vl.iv, b.ConstI64(static_cast<int64_t>(simd_w + 8U)));
+        const SsaValueId pf_i =
+            b.Select(b.ICmp(SsaCmpPred::kULt, q, count), q, vl.iv);
+        b.Prefetch(b.LoadAt(in, pf_i, SsaType::Ptr(), 8), false, 1);
+        const SsaValueId rows_v =
+            b.LoadAt(in, vl.iv, SsaType::Ptr().WithLanes(simd_w), 8);
+        auto ih_nr = b.BeginIf("snr.ok", b.ReduceOr(b.IsNullPtr(rows_v)), {},
+                               SsaBranchHint::kUnlikely);
+        b.Return(b.ConstI64(-1LL));
+        b.EndIf(ih_nr);
+        raw = b.ConstI64(0, simd_w);
+        for (uint32_t lane = 0; lane < simd_w; ++lane) {
+          const SsaValueId rp = b.ExtractLane(rows_v, lane, SsaType::Ptr());
+          const SsaValueId cell =
+              keys[0].row_byte_offset == 0
+                  ? rp
+                  : b.Gep(rp, b.ConstI64(keys[0].row_byte_offset), 1);
+          raw = b.InsertLane(raw, b.Load(cell, SsaType::I64(), 1), lane);
         }
-        Val* n = EmitAppendPair(fn, keep, u.i32, i, out_rows, nullptr, nullptr,
-                                /*build_optional=*/false, s[0]);
-        return {n, u.Or(s[1], tb)};
-      });
-  u.b.CreateAlignedStore(res[1], out_tb, llvm::Align(1));
-  Ret(u, res[0]);
-  return true;
-}
+      } else {
+        raw = b.LoadAt(cols.vals[0], vl.iv, SsaType::I64(simd_w), 8);
+      }
+      b.StoreAt(out2, vl.iv, EmitBigEndianSsa(b, image_of(raw)), 1);
+      (void)b.EndLoop(vl, {});
+      b.BeginElse(ih_vec, std::array{vec_end});
+      start = b.EndIf(ih_vec, std::array{c_zero})[0];
+    }
 
-// tinylamb_sort_cmp_rows(lhs, rhs) -> int32_t (-1, 0, +1) over two row
-// pointers.
-bool CodegenBuilder::EmitSortCompareRows(span<const JitSortKeySpec> keys) {
-  LFn* fn = u.CreateFn(u.i32, {u.ptr, u.ptr}, "tinylamb_sort_cmp_rows",
-                       LFn::ExternalLinkage, /*noalias=*/{},
-                       /*readonly=*/{0, 1}, /*writeonly=*/{},
-                       /*nocapture=*/{0, 1});
-  fn->addFnAttr(Attr::NoUnwind);
-  fn->addFnAttr(Attr::WillReturn);
-  u.Entry(fn);
-  Val *lhs = fn->getArg(0), *rhs = fn->getArg(1);
-  // Returns `less ? -1 : 1` (mirrored when `!forward`) once `differ` holds.
-  auto decide = [&](Val* differ, Val* less, bool forward) {
-    EmitIfThen(u, differ, "sc.diff", [&] {
-      Val *neg = u.I32(~uint32_t{0}), *pos = u.I32(1);
-      Ret(u, forward ? u.Sel(less, neg, pos) : u.Sel(less, pos, neg));
-    });
-  };
-  EmitIfThen(u, u.Eq(lhs, rhs), "sc.same", [&] { Ret(u, u.I32(0)); });
-  for (const JitSortKeySpec& spec : keys) {
-    if (spec.kind == JitSortKeyKind::kNull) continue;
-    BB* next = u.BB(fn, "sc.k");
-    if (spec.nullable) {
-      auto is_null = [&](Val* row) {
-        Val* byte = u.Load(
-            u.i8, IGep(u, u.i8, row, u.I64(spec.null_bit_index >> 3U)), 1);
-        return Trunc(u, u.LShr(u.Z64(byte), u.I64(spec.null_bit_index & 7U)),
-                     u.i1);
-      };
-      Val *nl = is_null(lhs), *nr = is_null(rhs);
-      decide(u.Ne(nl, nr), nl, spec.nulls_first);
-      BB* values = u.BB(fn, "sc.bv");
-      CBr(u, nl, next, values);
-      SetIP(u, values);
+    auto sl = b.BeginLoop(SsaRegionKind::kLoopVec, "sn", start, count,
+                          std::array{b.ConstU8(0)}, 1, 0, 0, true, true);
+    SourceSsa src = cols;
+    SsaValueId phys = sl.iv;
+    SsaValueId row_null = b.ConstBool(false);
+    if (from_rows) {
+      src.row = b.LoadAt(in, sl.iv, SsaType::Ptr(), 8);
+      auto ih_nr = b.BeginIf("snr.ok", b.IsNullPtr(src.row), {},
+                             SsaBranchHint::kUnlikely);
+      b.Return(b.ConstI64(-1LL));
+      b.EndIf(ih_nr);
+    } else {
+      std::tie(phys, row_null) = physical(
+          b.DescLoad(in, offsetof(Desc, selection), SsaType::Ptr()), sl.iv);
     }
-    auto at = [&](Val* row, uint64_t off) {
-      return IGep(u, u.i8, row, u.I64(spec.row_byte_offset + off));
-    };
-    auto compare = [&](Val* a, Val* b) {
-      decide(u.Ne(a, b), u.Ult(a, b), spec.ascending);
-    };
-    for (const SortWord& w : SortWordsOf(spec.kind)) {
-      compare(EmitSortWord(u, w, at(lhs, 0)), EmitSortWord(u, w, at(rhs, 0)));
-    }
-    if (spec.kind == JitSortKeyKind::kVarChar ||
-        spec.kind == JitSortKeyKind::kBytes) {
-      Val *ll = u.Load(u.i32, at(lhs, 0), 1),
-          *lr = u.Load(u.i32, at(rhs, 0), 1);
-      auto big = [&](Ty* ty, Val* row, uint64_t off) {
-        return EmitBigEndian(u, u.Load(ty, at(row, off), 1));
-      };
-      compare(big(u.i32, lhs, 4), big(u.i32, rhs, 4));
-      // Equal prefixes: inline strings differ in their zero-padded tail or in
-      // length; others compare their remaining common bytes.
-      BB* tail = u.BB(fn, "sc.inl");
-      BB* heap = u.BB(fn, "sc.ext");
-      BB* bytes = u.BB(fn, "sc.mc");
-      BB* length = u.BB(fn, "sc.len");
-      auto is_inline = [&](Val* len) {
-        return u.Ule(len, u.I32(StringSlice::kInlineLimit));
-      };
-      CBr(u, u.And(is_inline(ll), is_inline(lr)), tail, heap);
-      SetIP(u, tail);
-      compare(big(u.i64, lhs, 8), big(u.i64, rhs, 8));
-      Br(u, length);
-      SetIP(u, heap);
-      Val* common = u.Sel(u.Ule(ll, lr), ll, lr);
-      CBr(u, u.Ult(u.I32(4), common), bytes, length);
-      SetIP(u, bytes);
-      auto data = [&](Val* row, Val* len) {
-        Val* p = u.IfElse(
-            is_inline(len), "sc.d", [&]() -> Val* { return at(row, 4); },
-            [&]() -> Val* { return u.Load(u.ptr, at(row, 8), 1); });
-        return IGep(u, u.i8, p, u.I64(4));
-      };
-      Val *dl = data(lhs, ll), *dr = data(rhs, lr);
-      Val* mc = EmitMemcmp(u, dl, dr, u.Z64(u.Sub(common, u.I32(4))));
-      decide(u.Ne(mc, u.I32(0)), u.Slt(mc, u.I32(0)), spec.ascending);
-      Br(u, length);
-      SetIP(u, length);
-      compare(ll, lr);
-    }
-    Br(u, next);
-    SetIP(u, next);
+    const SsaValueId dst = b.Gep(out2, sl.iv, layout.key_width);
+    const auto st =
+        encode_row(b, src, phys, row_null, dst, kInvalidSsaValue, sl.carried[0],
+                   [](const SortKeyStepStateSsa&) {});
+    const auto res = b.EndLoop(sl, std::array{st.row_tb});
+    b.Return(b.ZExt(res[0], SsaType::I64()));
+    return std::move(b).Finish();
   }
-  Ret(u, u.I32(0));
-  return true;
+
+  // `kFenceCols`: Top-N fence filter over columnar sort keys.
+  const SsaValueId selection =
+      b.DescLoad(in, offsetof(Desc, selection), SsaType::Ptr());
+  const SsaValueId out_keys =
+      b.DescLoad(in, offsetof(Desc, out_keys), SsaType::Ptr());
+  const SourceSsa cols =
+      row_fn_idx == UINT32_MAX ? columns_of(b, in) : SourceSsa{};
+  const FenceSsa fence =
+      row_fn_idx == UINT32_MAX ? fence_of(b, in) : FenceSsa{};
+  SsaValueId start = c_zero;
+  SsaValueId n0 = c_zero;
+  if (simd) {
+    auto ih_vec = b.BeginIf("sk.vec", dense_column(in),
+                            std::array{SsaType::I64(), SsaType::I64()});
+    const SsaValueId vec_end =
+        b.And(count, b.ConstI64(~static_cast<int64_t>(simd_w - 1U)));
+    const SsaValueId bound = b.Splat(
+        EmitBigEndianSsa(b, b.Load(fence.key, SsaType::I64(), 1)), simd_w);
+    auto vl = b.BeginLoop(SsaRegionKind::kLoopVec, "sf.simd", c_zero, vec_end,
+                          std::array{c_zero}, simd_w, 0, 0, true, true);
+    const SsaValueId image =
+        image_of(b.LoadAt(cols.vals[0], vl.iv, SsaType::I64(simd_w), 8));
+    const SsaValueId keep =
+        b.Select(fence.strict, b.ICmp(SsaCmpPred::kULt, image, bound),
+                 b.ICmp(SsaCmpPred::kULe, image, bound));
+    auto ih_wk = b.BeginIf("sf.wk", b.IsNotNullPtr(out_keys));
+    (void)b.CompressStore(out_keys, vl.carried[0], EmitBigEndianSsa(b, image),
+                          keep);
+    b.EndIf(ih_wk);
+    const SsaValueId next_n = b.CompressStore(
+        out2, vl.carried[0], b.Iota(vl.iv, SsaType::U32(simd_w)), keep);
+    const auto v_out = b.EndLoop(vl, std::array{next_n});
+    b.BeginElse(ih_vec, std::array{vec_end, v_out[0]});
+    const auto d_out = b.EndIf(ih_vec, std::array{c_zero, c_zero});
+    start = d_out[0];
+    n0 = d_out[1];
+  }
+
+  auto sl = b.BeginLoop(SsaRegionKind::kLoopVec, "sf", start, count,
+                        std::array{n0, b.ConstU8(0)}, 1, 0, 0, true, true);
+  const auto [phys, row_null] = physical(selection, sl.iv);
+  const SsaValueId dst =
+      b.Select(b.IsNullPtr(out_keys), b.ConstNullPtr(),
+               b.Gep(out_keys, sl.carried[0], layout.key_width));
+  SsaValueId keep = kInvalidSsaValue;
+  SsaValueId tb = kInvalidSsaValue;
+  if (row_fn_idx != UINT32_MAX) {
+    const SsaValueId r = b.CallInternal(
+        row_fn_idx, std::array{in, dst, phys, b.ZExt(row_null, SsaType::I64())},
+        SsaType::I64());
+    keep = b.Trunc(r, SsaType::Bool());
+    tb = b.Trunc(b.LShr(r, b.ConstI64(1)), SsaType::U8());
+  } else {
+    const auto st = encode_row(b, cols, phys, row_null, dst, fence.key,
+                               b.ConstU8(0), [](const SortKeyStepStateSsa&) {});
+    keep =
+        b.Select(fence.strict, b.ICmp(SsaCmpPred::kEq, st.state, b.ConstU8(1)),
+                 b.ICmp(SsaCmpPred::kNe, st.state, b.ConstU8(2)));
+    tb = b.Select(keep, st.row_tb, b.ConstU8(0));
+  }
+  auto ih_ap = b.BeginIf("sf.ap", keep, std::array{SsaType::I64()});
+  b.StoreAt(out2, sl.carried[0], b.Trunc(sl.iv, SsaType::U32()), 4);
+  b.BeginElse(ih_ap, std::array{b.Add(sl.carried[0], b.ConstI64(1),
+                                      SsaCheckMode::kNuw)});
+  const SsaValueId next_n = b.EndIf(ih_ap, std::array{sl.carried[0]})[0];
+  const auto res = b.EndLoop(sl, std::array{next_n, b.Or(sl.carried[1], tb)});
+  b.Store(out_tb, res[1], 1);
+  b.Return(res[0]);
+  return std::move(b).Finish();
 }
 
-}  // namespace jit_detail
+}  // namespace
 
 optional<JitInt64Kernels> JitInt64Kernels::LookupSortStage(
     span<const JitSortKeySpec> keys) {
@@ -937,7 +1136,7 @@ void* JitInt64Kernels::Impl::EnsureSortVariant(SortStageVariant v) noexcept {
       /*block_if_busy=*/true, /*check_budget_cancel=*/true,
       [&]() -> CompiledSlotResult<void*> {
         auto compile_sort = [&]() -> CompiledModPtr {
-          IrUnit u("tinylamb_sort_stage");
+          InitializeLlvm();
           array<JitSortKeySpec, kMaxSortStageKeys> col_keys{};
           const JitSortKeySpec* key_ptr = sort_specs.data();
           if (is_col_variant) {
@@ -948,12 +1147,18 @@ void* JitInt64Kernels::Impl::EnsureSortVariant(SortStageVariant v) noexcept {
             }
             key_ptr = col_keys.data();
           }
-          if (!CodegenBuilder(u).EmitSortStage({key_ptr, sort_layout.key_count},
-                                               sort_layout, v, tier)) {
-            return nullptr;
-          }
-          ApplyPreferVectorWidth(*u.mod, tier, sort_prefer_w);
-          return u.Compile("tinylamb_sort_stage", tier);
+          const auto feats = tier != JitCompileTier::kTierD
+                                 ? TryGetHostTargetFeaturesLE()
+                                 : std::nullopt;
+          const uint8_t simd_w = static_cast<uint8_t>(
+              feats ? SimdLaneWidth64(*feats, sort_prefer_w) : 1U);
+          auto prog = BuildSortStageSsa({key_ptr, sort_layout.key_count},
+                                        sort_layout, v, simd_w, sort_prefer_w);
+          if (!prog) return nullptr;
+          LambSsaOptOptions opt;
+          opt.target_vec_lanes_64 = simd_w;
+          opt.enable_micro_buffer = false;
+          return CompileLambSsaProgram(*prog, tier, "tinylamb_sort_stage", opt);
         };
         const bool use_col_cache =
             is_col_variant && !sort_col_cache_key.empty();
@@ -1211,14 +1416,14 @@ struct WinNavDesc {
 struct WinFixedRowsDesc {
   const uint64_t* vals;
   const uint64_t* nulls;
-  const uint32_t* order_p;
-  uint64_t* out_bits;
+  const uint32_t* order_rows;  // order_p ? order_p + rel_lo : nullptr
+  uint64_t* out_rows;          // order_p ? out_bits : out_bits + rel_lo
   uint64_t* out_nulls;
+  WindowFixedRowsState* state;
   uint64_t m;
-  uint64_t rel_lo;
-  uint64_t rel_hi;
-  int64_t start_delta;
-  int64_t end_delta;
+  uint64_t rows;
+  int64_t lo_base;
+  int64_t frame_span;
 };
 struct WinScanDesc {
   const uint64_t* vals;
@@ -1291,12 +1496,1712 @@ constexpr array<const char*, kWinSlotCount> kWinKernelTags{
     "tinylamb_window_rows_avg",
     "tinylamb_window_rows_avg_null"};
 
+// ---------------------------------------------------------------------------
+// Unified LambSSA Builder for All 17 Window Stage Kernels
+// ---------------------------------------------------------------------------
+
+optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
+                                              uint8_t frame_slot,
+                                              uint8_t simd_w) {
+  using enum JitWindowStage::Kernel;
+
+  auto order_at = [](LambSsaBuilder& b, SsaValueId order, SsaValueId i) {
+    return b.ZExt(b.LoadAt(order, i, SsaType::U32(), 4), SsaType::I64());
+  };
+
+  auto emit_clamp_i64 = [](LambSsaBuilder& b, SsaValueId x, SsaValueId hi) {
+    const SsaValueId c0 = b.ConstI64(0);
+    const SsaValueId non_neg = b.Select(b.ICmp(SsaCmpPred::kSLt, x, c0), c0, x);
+    // Order `hi < non_neg ? hi : non_neg` -> `smin(hi, smax(x, 0))` to match
+    // LLVM SCEV/IndVarSimplify canonical form and avoid duplicate clamps.
+    return b.Select(b.ICmp(SsaCmpPred::kSLt, hi, non_neg), hi, non_neg);
+  };
+
+  // Flat single-level loop accumulating per-row `i1` bits in an SSA `i64`
+  // word and flushing each 64-bit word (or final partial word, zero-padded)
+  // once with zero read-modify-write. `get_out_mask` is evaluated inside the
+  // 1-in-64 `kUnlikely` flush block so `out_nulls` never occupies a register
+  // across the hot loop.
+  auto emit_bitmask_loop_lazy =
+      [](LambSsaBuilder& b, SsaValueId start, SsaValueId end,
+         auto&& get_out_mask, SsaValueId out_word_base,
+         span<const SsaValueId> inits, const string& tag, auto&& row_fn,
+         bool inline_tail_flush = false) -> vector<SsaValueId> {
+    const SsaValueId c0 = b.ConstI64(0);
+    const SsaValueId c1 = b.ConstI64(1);
+    const SsaValueId c63 = b.ConstI64(63);
+    const SsaValueId c6 = b.ConstI64(6);
+    const SsaValueId count = b.Sub(end, start);
+    vector<SsaValueId> loop_inits;
+    loop_inits.reserve(inits.size() + 1U);
+    loop_inits.push_back(c0);
+    loop_inits.insert(loop_inits.end(), inits.begin(), inits.end());
+    auto lh = b.BeginLoop(SsaRegionKind::kLoopVec, tag, c0, count, loop_inits,
+                          1, 0, 0, true, true);
+    vector<SsaValueId> cur_st(lh.carried.begin() + 1, lh.carried.end());
+    auto [bit, nxt_st] =
+        row_fn(b.Add(start, lh.iv, SsaCheckMode::kNuw), cur_st);
+    const SsaValueId bpos = b.And(lh.iv, c63);
+    const SsaValueId w1 =
+        b.Or(lh.carried[0], b.Shl(b.ZExt(bit, SsaType::I64()), bpos));
+    SsaValueId flush = b.ICmp(SsaCmpPred::kEq, bpos, c63);
+    if (inline_tail_flush) {
+      flush = b.Or(flush, b.ICmp(SsaCmpPred::kEq,
+                                 b.Add(lh.iv, c1, SsaCheckMode::kNuw), count));
+    }
+    auto ih_fl = b.BeginIf(tag + ".fl", flush, {}, SsaBranchHint::kUnlikely);
+    b.StoreAt(get_out_mask(),
+              b.Add(out_word_base, b.LShr(lh.iv, c6), SsaCheckMode::kNuw), w1,
+              8);
+    b.EndIf(ih_fl);
+    vector<SsaValueId> next_st;
+    next_st.reserve(nxt_st.size() + 1U);
+    next_st.push_back(b.Select(flush, c0, w1));
+    next_st.insert(next_st.end(), nxt_st.begin(), nxt_st.end());
+    const auto res = b.EndLoop(lh, next_st);
+    if (!inline_tail_flush) {
+      // Flush trailing partial word (< 64 rows) once after the loop so the hot
+      // loop never checks `iv + 1 == count` twice.
+      auto ih_tail = b.BeginIf(tag + ".flt",
+                               b.ICmp(SsaCmpPred::kNe, b.And(count, c63), c0));
+      b.StoreAt(get_out_mask(),
+                b.Add(out_word_base, b.LShr(count, c6), SsaCheckMode::kNuw),
+                res[0], 8);
+      b.EndIf(ih_tail);
+    }
+    return vector<SsaValueId>(res.begin() + 1, res.end());
+  };
+  auto emit_bitmask_loop = [&](LambSsaBuilder& b, SsaValueId start,
+                               SsaValueId end, SsaValueId out_mask,
+                               SsaValueId out_word_base,
+                               span<const SsaValueId> inits, const string& tag,
+                               auto&& row_fn) -> vector<SsaValueId> {
+    return emit_bitmask_loop_lazy(
+        b, start, end, [&] { return out_mask; }, out_word_base, inits, tag,
+        std::forward<decltype(row_fn)>(row_fn));
+  };
+
+  if (kernel == kBoundary) {
+    using Desc = WinBoundaryDesc;
+    LambSsaBuilder b(kWinBoundarySym, SsaType::Void(), "tinylamb.win_boundary");
+    const uint8_t a_desc = b.AddAliasDomain("desc", /*readonly=*/true);
+    const uint8_t a_in = b.AddAliasDomain("in", /*readonly=*/true);
+    const uint8_t a_out = b.AddAliasDomain("out_mask", /*readonly=*/false);
+    const SsaValueId darg = b.AddParam(SsaParam{
+        .name = "desc",
+        .type = SsaType::Ptr(a_desc),
+        .align = alignof(void*),
+        .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
+        .nonnull = true,
+        .noalias = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId keys =
+        b.DescLoad(darg, offsetof(Desc, keys), SsaType::Ptr(a_in));
+    const SsaValueId order =
+        b.DescLoad(darg, offsetof(Desc, order), SsaType::Ptr(a_in));
+    const SsaValueId n = b.DescLoad(darg, offsetof(Desc, n), SsaType::I64());
+    const SsaValueId stride =
+        b.DescLoad(darg, offsetof(Desc, stride), SsaType::I64());
+    const SsaValueId width =
+        b.DescLoad(darg, offsetof(Desc, cmp_width), SsaType::I64());
+    const SsaValueId out_mask =
+        b.DescLoad(darg, offsetof(Desc, out_mask), SsaType::Ptr(a_out));
+    const SsaValueId c0 = b.ConstI64(0);
+    const SsaValueId c1 = b.ConstI64(1);
+    const SsaValueId unordered = b.IsNullPtr(order);
+
+    auto ih_skip = b.BeginIf("win.skip", b.ICmp(SsaCmpPred::kEq, n, c0), {},
+                             SsaBranchHint::kUnlikely);
+    b.Return();
+    b.EndIf(ih_skip);
+
+    auto key_ptr = [&](SsaValueId i) {
+      auto ih = b.BeginIf("wb.ord", unordered, std::array{SsaType::I64()});
+      b.BeginElse(ih, std::array{i});
+      const SsaValueId row = b.EndIf(ih, std::array{order_at(b, order, i)})[0];
+      return b.Gep(keys, b.Mul(row, stride), 1);
+    };
+
+    auto scan = [&](const string& tag, auto&& key_of, auto&& differs) {
+      const SsaValueId init_k = key_of(key_ptr(c0));
+      (void)emit_bitmask_loop(
+          b, c0, n, out_mask, c0, std::array{init_k}, tag,
+          [&](SsaValueId i, const vector<SsaValueId>& prev)
+              -> pair<SsaValueId, vector<SsaValueId>> {
+            const SsaValueId q = b.Add(i, b.ConstI64(12));
+            b.Prefetch(key_ptr(b.Select(b.ICmp(SsaCmpPred::kULt, q, n), q, i)),
+                       false, 1);
+            const SsaValueId cur = key_of(key_ptr(i));
+            const SsaValueId bit =
+                b.Or(b.ICmp(SsaCmpPred::kEq, i, c0), differs(prev[0], cur));
+            return {bit, {cur}};
+          });
+      b.Return();
+    };
+
+    // cmp_width == 0
+    auto ih_w0 = b.BeginIf("wb.cw0", b.ICmp(SsaCmpPred::kEq, width, c0));
+    {
+      b.StoreAt(out_mask, c0, c1, 8);
+      const SsaValueId nwords = b.LShr(b.Add(n, b.ConstI64(63)), b.ConstI64(6));
+      auto zl = b.BeginLoop(SsaRegionKind::kLoopVec, "wb.z", c1, nwords, {}, 1,
+                            0, 0, true, false);
+      b.StoreAt(out_mask, zl.iv, c0, 8);
+      (void)b.EndLoop(zl, {});
+      b.Return();
+    }
+    b.EndIf(ih_w0);
+
+    // cmp_width == 8
+    auto ih_w8 =
+        b.BeginIf("wb.w8", b.ICmp(SsaCmpPred::kEq, width, b.ConstI64(8)));
+    {
+      if (simd_w >= 2U && (64U % simd_w) == 0U) {
+        auto ih_dir = b.BeginIf(
+            "wb.w8dir",
+            b.And(unordered, b.ICmp(SsaCmpPred::kEq, stride, b.ConstI64(8))));
+        {
+          const SsaValueId c64 = b.ConstI64(64);
+          const SsaValueId w0_end =
+              b.Select(b.ICmp(SsaCmpPred::kULt, n, c64), n, c64);
+          const SsaValueId k0 = b.LoadAt(keys, c0, SsaType::I64(), 8);
+          (void)emit_bitmask_loop(
+              b, c0, w0_end, out_mask, c0, std::array{k0}, "wb.dv0",
+              [&](SsaValueId i, const vector<SsaValueId>& prev)
+                  -> pair<SsaValueId, vector<SsaValueId>> {
+                const SsaValueId cur = b.LoadAt(keys, i, SsaType::I64(), 8);
+                return {b.Or(b.ICmp(SsaCmpPred::kEq, i, c0),
+                             b.ICmp(SsaCmpPred::kNe, prev[0], cur)),
+                        {cur}};
+              });
+          const SsaValueId full_end = b.And(n, b.ConstI64(~int64_t{63}));
+          auto wl = b.BeginLoop(SsaRegionKind::kLoopWord64, "wb.dv8", c64,
+                                full_end, {}, 1, 0, 0, true, true);
+          SsaValueId word = c0;
+          for (uint32_t k = 0; k < 64U; k += simd_w) {
+            const SsaValueId pos =
+                k == 0U ? wl.iv
+                        : b.Add(wl.iv, b.ConstI64(k), SsaCheckMode::kNuw);
+            const SsaValueId prev_v =
+                b.LoadAt(keys, b.Sub(pos, c1), SsaType::I64(simd_w), 8);
+            const SsaValueId cur_v =
+                b.LoadAt(keys, pos, SsaType::I64(simd_w), 8);
+            const SsaValueId cmp = b.ICmp(SsaCmpPred::kNe, prev_v, cur_v);
+            const SsaValueId lbits = b.BitMask(cmp, SsaType::I64());
+            word = k == 0U ? lbits : b.Or(word, b.Shl(lbits, b.ConstI64(k)));
+          }
+          b.StoreAt(out_mask, b.LShr(wl.iv, b.ConstI64(6)), word, 8);
+          (void)b.EndLoop(wl, {});
+
+          const SsaValueId tail_start =
+              b.Select(b.ICmp(SsaCmpPred::kUGt, n, c64), full_end, n);
+          auto ih_t =
+              b.BeginIf("wb.dvt_go", b.ICmp(SsaCmpPred::kULt, tail_start, n));
+          const SsaValueId tprev =
+              b.LoadAt(keys, b.Sub(tail_start, c1), SsaType::I64(), 8);
+          (void)emit_bitmask_loop(
+              b, tail_start, n, out_mask, b.LShr(tail_start, b.ConstI64(6)),
+              std::array{tprev}, "wb.dvt",
+              [&](SsaValueId i, const vector<SsaValueId>& prev)
+                  -> pair<SsaValueId, vector<SsaValueId>> {
+                const SsaValueId cur = b.LoadAt(keys, i, SsaType::I64(), 8);
+                return {b.ICmp(SsaCmpPred::kNe, prev[0], cur), {cur}};
+              });
+          b.EndIf(ih_t);
+          b.Return();
+        }
+        b.EndIf(ih_dir);
+      }
+      scan(
+          "wb.t8", [&](SsaValueId p) { return b.Load(p, SsaType::I64(), 1); },
+          [&](SsaValueId av, SsaValueId bv) {
+            return b.ICmp(SsaCmpPred::kNe, av, bv);
+          });
+    }
+    b.EndIf(ih_w8);
+
+    // cmp_width == 16
+    auto ih_w16 =
+        b.BeginIf("wb.w16", b.ICmp(SsaCmpPred::kEq, width, b.ConstI64(16)));
+    {
+      scan(
+          "wb.l16", [&](SsaValueId p) { return b.Load(p, SsaType::U8(16), 1); },
+          [&](SsaValueId av, SsaValueId bv) {
+            return b.ReduceOr(b.ICmp(SsaCmpPred::kNe, av, bv));
+          });
+    }
+    b.EndIf(ih_w16);
+
+    // General cmp_width.
+    scan(
+        "wbg", [](SsaValueId p) { return p; },
+        [&](SsaValueId pa, SsaValueId pb) {
+          auto diff_u = [&](SsaType ty, SsaValueId off) {
+            const SsaValueId va = b.Load(b.Gep(pa, off, 1), ty, 1);
+            const SsaValueId vb = b.Load(b.Gep(pb, off, 1), ty, 1);
+            const SsaValueId x = b.Xor(va, vb);
+            return ty.ScalarBits() < 64U ? b.ZExt(x, SsaType::I64()) : x;
+          };
+          auto ih_lt8 =
+              b.BeginIf("kn", b.ICmp(SsaCmpPred::kULt, width, b.ConstI64(8)),
+                        std::array{SsaType::I64()});
+          {
+            auto bl = b.BeginLoop(SsaRegionKind::kLoopVec, "kn.b", c0, width,
+                                  std::array{c0}, 1, 0, 0, true, true);
+            const auto bo = b.EndLoop(
+                bl,
+                std::array{b.Or(bl.carried[0], diff_u(SsaType::U8(), bl.iv))});
+            b.BeginElse(ih_lt8, std::array{bo[0]});
+          }
+          {
+            const SsaValueId last = b.Sub(width, b.ConstI64(8));
+            const SsaValueId init_d = diff_u(SsaType::I64(), last);
+            auto wl = b.BeginWhile("kn.v", std::array{c0, init_d});
+            b.BreakIf(b.ICmp(SsaCmpPred::kUGe, wl.carried[0], last),
+                      std::array{wl.carried[0], wl.carried[1]});
+            const SsaValueId nd =
+                b.Or(wl.carried[1], diff_u(SsaType::I64(), wl.carried[0]));
+            const auto vo = b.EndLoop(
+                wl, std::array{
+                        b.Add(wl.carried[0], b.ConstI64(8), SsaCheckMode::kNuw),
+                        nd});
+            const auto bits = b.EndIf(ih_lt8, std::array{vo[1]})[0];
+            return b.ICmp(SsaCmpPred::kNe, bits, c0);
+          }
+        });
+    b.Return();
+    return std::move(b).Finish();
+  }
+
+  if (kernel == kRank) {
+    using Desc = WinRankDesc;
+    using State = WindowRankState;
+    LambSsaBuilder b(kWinRankSym, SsaType::Void(), "tinylamb.win_rank");
+    const uint8_t a_desc = b.AddAliasDomain("desc", /*readonly=*/true);
+    const uint8_t a_st = b.AddAliasDomain("state", /*readonly=*/false);
+    const uint8_t a_in = b.AddAliasDomain("in", /*readonly=*/true);
+    const uint8_t a_out = b.AddAliasDomain("out_ints", /*readonly=*/false);
+    const SsaValueId darg = b.AddParam(SsaParam{
+        .name = "desc",
+        .type = SsaType::Ptr(a_desc),
+        .align = alignof(void*),
+        .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
+        .nonnull = true,
+        .noalias = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId st = b.AddParam(SsaParam{
+        .name = "state",
+        .type = SsaType::Ptr(a_st),
+        .align = alignof(void*),
+        .deref_bytes = static_cast<uint32_t>(sizeof(State)),
+        .nonnull = true,
+        .noalias = true,
+        .nocapture = true,
+    });
+    const SsaValueId order =
+        b.DescLoad(darg, offsetof(Desc, order), SsaType::Ptr(a_in));
+    const SsaValueId part_mask =
+        b.DescLoad(darg, offsetof(Desc, part_mask), SsaType::Ptr(a_in));
+    const SsaValueId peer_mask =
+        b.DescLoad(darg, offsetof(Desc, peer_mask), SsaType::Ptr(a_in));
+    const SsaValueId lo = b.DescLoad(darg, offsetof(Desc, lo), SsaType::I64());
+    const SsaValueId hi = b.DescLoad(darg, offsetof(Desc, hi), SsaType::I64());
+    const SsaValueId flags =
+        b.DescLoad(darg, offsetof(Desc, mode_flags), SsaType::I64());
+    const SsaValueId out_ints =
+        b.DescLoad(darg, offsetof(Desc, out_ints), SsaType::Ptr(a_out));
+    const SsaValueId c0 = b.ConstI64(0);
+    const SsaValueId c1 = b.ConstI64(1);
+    const SsaValueId c2 = b.ConstI64(2);
+
+    auto ih_skip = b.BeginIf("win.skip", b.ICmp(SsaCmpPred::kUGe, lo, hi), {},
+                             SsaBranchHint::kUnlikely);
+    b.Return();
+    b.EndIf(ih_skip);
+
+    const SsaValueId mode = b.And(flags, b.ConstI64(3));
+    const SsaValueId whole =
+        b.Load(b.Gep(st, b.ConstI64(offsetof(State, whole_val)), 1),
+               SsaType::I64(), 8);
+    const SsaValueId resumed =
+        b.ICmp(SsaCmpPred::kNe, b.And(flags, b.ConstI64(256)), c0);
+    const SsaValueId base0 = b.Load(
+        b.Gep(st, b.ConstI64(offsetof(State, base)), 1), SsaType::I64(), 8);
+    const SsaValueId head0 = b.Load(
+        b.Gep(st, b.ConstI64(offsetof(State, head)), 1), SsaType::I64(), 8);
+    const SsaValueId dense0 = b.Load(
+        b.Gep(st, b.ConstI64(offsetof(State, dense)), 1), SsaType::I64(), 8);
+
+    auto rl =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "wr", lo, hi,
+                    std::array{base0, head0, dense0}, 1, 0, 0, true, false);
+    const SsaValueId fresh =
+        b.Not(b.And(resumed, b.ICmp(SsaCmpPred::kEq, rl.iv, lo)));
+    const SsaValueId is_part =
+        b.And(fresh, b.LoadBit(part_mask, rl.iv, 1, /*maybe_absent=*/true));
+    const SsaValueId is_peer =
+        b.And(fresh, b.LoadBit(peer_mask, rl.iv, 1, /*maybe_absent=*/true));
+    const SsaValueId base = b.Select(is_part, rl.iv, rl.carried[0]);
+    const SsaValueId head =
+        b.Select(b.Or(is_part, is_peer), rl.iv, rl.carried[1]);
+    const SsaValueId dense = b.Select(
+        is_part, c1, b.Add(rl.carried[2], b.ZExt(is_peer, SsaType::I64())));
+    const SsaValueId number = b.Add(b.Sub(rl.iv, base), c1);
+    const SsaValueId rank = b.Add(b.Sub(head, base), c1);
+    const SsaValueId value =
+        b.Select(b.ICmp(SsaCmpPred::kULt, mode, c2),
+                 b.Select(b.ICmp(SsaCmpPred::kEq, mode, c0), number, rank),
+                 b.Select(b.ICmp(SsaCmpPred::kEq, mode, c2), dense, whole));
+    b.StoreAt(out_ints, order_at(b, order, rl.iv), value, 8);
+    const auto res = b.EndLoop(rl, std::array{base, head, dense});
+
+    b.Store(b.Gep(st, b.ConstI64(offsetof(State, base)), 1), res[0], 8);
+    b.Store(b.Gep(st, b.ConstI64(offsetof(State, head)), 1), res[1], 8);
+    b.Store(b.Gep(st, b.ConstI64(offsetof(State, dense)), 1), res[2], 8);
+    b.Return();
+    return std::move(b).Finish();
+  }
+
+  if (kernel == kNav) {
+    using Desc = WinNavDesc;
+    LambSsaBuilder b(kWinNavSym, SsaType::Void(), "tinylamb.win_nav");
+    const uint8_t a_desc = b.AddAliasDomain("desc", /*readonly=*/true);
+    const uint8_t a_rp = b.AddAliasDomain("row_ptrs", /*readonly=*/true);
+    const uint8_t a_ord = b.AddAliasDomain("order", /*readonly=*/true);
+    const uint8_t a_row = b.AddAliasDomain("row", /*readonly=*/true);
+    const uint8_t a_ob = b.AddAliasDomain("out_bits", /*readonly=*/false);
+    const uint8_t a_on = b.AddAliasDomain("out_nulls", /*readonly=*/false);
+    // Keep `deref_bytes = 0` so `darg` stays live in 1 register and cold
+    // descriptor fields reload from L1-hot `desc` instead of spilling to %rsp.
+    const SsaValueId darg = b.AddParam(SsaParam{
+        .name = "desc",
+        .type = SsaType::Ptr(a_desc),
+        .align = alignof(void*),
+        .deref_bytes = 0U,
+        .nonnull = true,
+        .noalias = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId lo = b.DescLoad(darg, offsetof(Desc, lo), SsaType::I64());
+    const SsaValueId hi = b.DescLoad(darg, offsetof(Desc, hi), SsaType::I64());
+    const SsaValueId c0 = b.ConstI64(0);
+
+    auto ih_skip = b.BeginIf("win.skip", b.ICmp(SsaCmpPred::kUGe, lo, hi), {},
+                             SsaBranchHint::kUnlikely);
+    b.Return();
+    b.EndIf(ih_skip);
+
+    const SsaValueId order =
+        b.DescLoad(darg, offsetof(Desc, order), SsaType::Ptr(a_ord));
+    const SsaValueId out_bits =
+        b.DescLoad(darg, offsetof(Desc, out_bits), SsaType::Ptr(a_ob));
+    const SsaValueId flags =
+        b.DescLoad(darg, offsetof(Desc, flags), SsaType::I64());
+    const SsaValueId is_lag =
+        b.ICmp(SsaCmpPred::kNe, b.And(flags, b.ConstI64(1)), c0);
+
+    (void)emit_bitmask_loop_lazy(
+        b, lo, hi,
+        [&] {
+          return b.DescLoad(darg, offsetof(Desc, out_nulls),
+                            SsaType::Ptr(a_on));
+        },
+        c0, {}, "wn",
+        [&](SsaValueId i,
+            const vector<SsaValueId>&) -> pair<SsaValueId, vector<SsaValueId>> {
+          const SsaValueId dist =
+              b.DescLoad(darg, offsetof(Desc, nav_offset), SsaType::I64());
+          const SsaValueId in_def =
+              b.Select(is_lag,
+                       b.ICmp(SsaCmpPred::kULt,
+                              b.Sub(i, b.DescLoad(darg, offsetof(Desc, base),
+                                                  SsaType::I64())),
+                              dist),
+                       b.ICmp(SsaCmpPred::kULe,
+                              b.Sub(b.DescLoad(darg, offsetof(Desc, part_end),
+                                               SsaType::I64()),
+                                    i),
+                              dist));
+          auto ih = b.BeginIf("wn.d", in_def,
+                              std::array{SsaType::I64(), SsaType::Bool()});
+          const SsaValueId def_null =
+              b.ICmp(SsaCmpPred::kNe, b.And(flags, b.ConstI64(2)), c0);
+          const SsaValueId dv = b.Select(
+              def_null, c0,
+              b.DescLoad(darg, offsetof(Desc, default_bits), SsaType::I64()));
+          b.BeginElse(ih, std::array{dv, def_null});
+          const SsaValueId src_i =
+              b.Select(is_lag, b.Sub(i, dist), b.Add(i, dist));
+          const SsaValueId row_ptrs =
+              b.DescLoad(darg, offsetof(Desc, row_ptrs), SsaType::Ptr(a_rp));
+          const SsaValueId row = b.LoadAt(row_ptrs, order_at(b, order, src_i),
+                                          SsaType::Ptr(a_row), 8);
+          const SsaValueId nbit =
+              b.DescLoad(darg, offsetof(Desc, null_bit_idx), SsaType::I64());
+          const SsaValueId nb = b.Load(
+              b.Gep(row, b.LShr(nbit, b.ConstI64(3)), 1), SsaType::U8(), 1);
+          const SsaValueId nmask = b.Trunc(
+              b.Shl(b.ConstI64(1), b.And(nbit, b.ConstI64(7))), SsaType::U8());
+          const SsaValueId rn =
+              b.ICmp(SsaCmpPred::kNe, b.And(nb, nmask), b.ConstU8(0));
+          const SsaValueId col_off =
+              b.DescLoad(darg, offsetof(Desc, col_off), SsaType::I64());
+          const SsaValueId rv = b.Select(
+              rn, c0, b.Load(b.Gep(row, col_off, 1), SsaType::I64(), 1));
+          const auto out = b.EndIf(ih, std::array{rv, rn});
+          b.StoreAt(out_bits, order_at(b, order, i), out[0], 8);
+          return {out[1], {}};
+        });
+    b.Return();
+    return std::move(b).Finish();
+  }
+
+  if (kernel == kDoubleScan || kernel == kDabaExtremum) {
+    using Desc = WinScanDesc;
+    if (frame_slot >= 4U) return std::nullopt;
+    const bool is_dbl_scan = kernel == kDoubleScan;
+    const bool is_bounded = frame_slot == 3U;
+    const bool is_range = frame_slot == 1U;
+    const char* sym = kWinKernelSyms[(is_dbl_scan ? 4U : 8U) + frame_slot];
+
+    LambSsaBuilder b(sym, SsaType::I64(),
+                     is_dbl_scan ? "tinylamb.win_double" : "tinylamb.win_daba");
+    const uint8_t a_desc = b.AddAliasDomain("desc", /*readonly=*/true);
+    const uint8_t a_st = b.AddAliasDomain("state", /*readonly=*/false);
+    const uint8_t a_in = b.AddAliasDomain("in", /*readonly=*/true);
+    const uint8_t a_ob = b.AddAliasDomain("out_bits", /*readonly=*/false);
+    const uint8_t a_on = b.AddAliasDomain("out_nulls", /*readonly=*/false);
+    const uint8_t a_exact =
+        is_dbl_scan ? b.AddAliasDomain("exact", /*readonly=*/false, true) : 0U;
+
+    auto register_exact_specs = [&](LambSsaBuilder& eb, uint8_t exact_dom) {
+      const uint32_t cold_add = eb.AddCallSpec(SsaExternalCallSpec{
+          .name = "TinylambExactAddBits",
+          .fallback_name = "",
+          .ret_type = SsaType::I64(),
+          .arg_types = {SsaType::Ptr(exact_dom), SsaType::I64(),
+                        SsaType::I64()},
+          .preserve_most = true,
+          .readonly = false,
+          .no_sync_no_free = false,
+          .alias_group = exact_dom,
+          .readonly_args = {},
+      });
+      const uint32_t round_sp = eb.AddCallSpec(SsaExternalCallSpec{
+          .name = "TinylambExactRoundBits",
+          .fallback_name = "",
+          .ret_type = SsaType::I64(),
+          .arg_types = {SsaType::Ptr(exact_dom)},
+          .preserve_most = true,
+          .readonly = true,
+          .no_sync_no_free = false,
+          .alias_group = exact_dom,
+          .readonly_args = {0},
+      });
+      return std::pair{cold_add, round_sp};
+    };
+
+    // Builds the outlined `noinline` `preserve_most` peer-group scanner for
+    // `frame_slot == 1` (`kRangeUnbounded`) returning `{packed_end_tag, fbits}`
+    // where `tag = packed & 3` (`0`=oom, `1`=bail, `2`=null, `3`=ok) and
+    // `peer_end = packed >> 2`. Isolating the TwoSum / ExactF64Sum / peer scan
+    // loop from the outer bitmask-and-scatter loop keeps both under 5% %rsp.
+    uint32_t peer_helper_idx = UINT32_MAX;
+    if (is_range) {
+      LambSsaBuilder pb(
+          is_dbl_scan ? "ws.dbl.peer" : "ws.daba.peer", SsaType::I64(),
+          is_dbl_scan ? "tinylamb.win_double.peer" : "tinylamb.win_daba.peer");
+      pb.Program().return_type2 = SsaType::I64();
+      pb.Program().is_internal = true;
+      pb.Program().no_inline = true;
+      pb.Program().preserve_most = true;
+      const uint8_t pa_desc = pb.AddAliasDomain("desc", true);
+      const uint8_t pa_st = pb.AddAliasDomain("state", false);
+      const uint8_t pa_in = pb.AddAliasDomain("in", true);
+      const uint8_t pa_exact =
+          is_dbl_scan ? pb.AddAliasDomain("exact", false, true) : 0U;
+
+      uint32_t p_cold_add = 0, p_round = 0;
+      if (is_dbl_scan) {
+        std::tie(p_cold_add, p_round) = register_exact_specs(pb, pa_exact);
+      }
+
+      const SsaValueId pdarg = pb.AddParam(SsaParam{
+          .name = "desc",
+          .type = SsaType::Ptr(pa_desc),
+          .align = alignof(void*),
+          .deref_bytes = 0U,
+          .nonnull = true,
+          .noalias = true,
+          .readonly = true,
+          .nocapture = true,
+      });
+      const SsaValueId pst = pb.AddParam(SsaParam{
+          .name = "state",
+          .type = SsaType::Ptr(pa_st),
+          .align = alignof(void*),
+          .deref_bytes = 0U,
+          .nonnull = true,
+          .noalias = true,
+          .nocapture = true,
+      });
+      const SsaValueId prel =
+          pb.AddParam(SsaParam{.name = "rel", .type = SsaType::I64()});
+
+      const SsaValueId pc0 = pb.ConstI64(0);
+      const SsaValueId pc1 = pb.ConstI64(1);
+      const SsaValueId pc2 = pb.ConstI64(2);
+      const SsaValueId p_vals =
+          pb.DescLoad(pdarg, offsetof(Desc, vals), SsaType::Ptr(pa_in));
+      const SsaValueId p_nulls =
+          pb.DescLoad(pdarg, offsetof(Desc, nulls), SsaType::Ptr(pa_in));
+      const SsaValueId p_rhi =
+          pb.DescLoad(pdarg, offsetof(Desc, rel_hi), SsaType::I64());
+      const SsaValueId p_mf =
+          pb.DescLoad(pdarg, offsetof(Desc, mode_flags), SsaType::I64());
+      const SsaValueId p_sub = pb.And(pb.LShr(p_mf, pc2), pb.ConstI64(3));
+      const SsaValueId p_is_avg = is_dbl_scan
+                                      ? pb.ICmp(SsaCmpPred::kNe, p_sub, pc0)
+                                      : pb.ConstBool(false);
+      const SsaValueId p_ext_dbl = is_dbl_scan
+                                       ? pb.ConstBool(false)
+                                       : pb.ICmp(SsaCmpPred::kUGe, p_sub, pc2);
+      const SsaValueId p_ext_max =
+          is_dbl_scan ? pb.ConstBool(false)
+                      : pb.ICmp(SsaCmpPred::kNe, pb.And(p_sub, pc1), pc0);
+
+      auto ld_pst = [&](uint32_t d_off, uint32_t e_off) {
+        return pb.Load(pb.Gep(pst, pb.ConstI64(is_dbl_scan ? d_off : e_off), 1),
+                       SsaType::I64(), 8);
+      };
+      auto st_pst = [&](SsaValueId v, uint32_t d_off, uint32_t e_off) {
+        pb.Store(pb.Gep(pst, pb.ConstI64(is_dbl_scan ? d_off : e_off), 1), v,
+                 8);
+      };
+
+      const SsaValueId p_dflags =
+          is_dbl_scan ? ld_pst(offsetof(WindowDoubleState, flags), 0)
+                      : kInvalidSsaValue;
+      const SsaValueId p_allow_ts =
+          is_dbl_scan ? pb.ICmp(SsaCmpPred::kNe, pb.And(p_dflags, pc1), pc0)
+                      : pb.ConstBool(false);
+      const SsaValueId p_init_ex =
+          is_dbl_scan ? pb.ICmp(SsaCmpPred::kNe, pb.And(p_dflags, pc2), pc0)
+                      : pb.ConstBool(false);
+      const SsaValueId p_init_av = ld_pst(offsetof(WindowDoubleState, sum_bits),
+                                          offsetof(WindowDabaState, ext_bits));
+      const SsaValueId p_init_ac = ld_pst(offsetof(WindowDoubleState, cnt),
+                                          offsetof(WindowDabaState, has_val));
+      auto p_ld_exact = [&] {
+        return pb.Load(
+            pb.Gep(pst, pb.ConstI64(offsetof(WindowDoubleState, exact_sum)), 1),
+            SsaType::Ptr(pa_exact), 8);
+      };
+      auto p_call_exact = [&](SsaValueId bits) {
+        const SsaValueId ok =
+            pb.CallCold(p_cold_add, std::array{p_ld_exact(), bits, pc1});
+        auto ih = pb.BeginIf("ws.poom", pb.ICmp(SsaCmpPred::kEq, ok, pc0), {},
+                             SsaBranchHint::kUnlikely);
+        pb.Return2(pc0, pc0);
+        pb.EndIf(ih);
+      };
+
+      auto pw = pb.BeginWhile(
+          "ws.ph", std::array{prel, p_init_av, p_init_ac, p_init_ex});
+      const SsaValueId valid =
+          pb.Not(pb.LoadBit(p_nulls, pw.carried[0], 1, /*maybe_absent=*/true));
+      auto ih_lv = pb.BeginIf("ws.lv", valid, std::array{SsaType::I64()});
+      const SsaValueId raw =
+          pb.LoadAt(p_vals, pw.carried[0], SsaType::I64(), 8);
+      if (!is_dbl_scan) {
+        auto ih_nan = pb.BeginIf(
+            "ws.ok",
+            pb.And(p_ext_dbl, pb.IsNaN(pb.BitCast(raw, SsaType::F64()))), {},
+            SsaBranchHint::kUnlikely);
+        pb.Return2(pc1, pc0);
+        pb.EndIf(ih_nan);
+      }
+      pb.BeginElse(ih_lv, std::array{raw});
+      const SsaValueId ev = pb.EndIf(ih_lv, std::array{pc0})[0];
+
+      SsaValueId nav = pw.carried[1];
+      SsaValueId nac = pw.carried[2];
+      SsaValueId nex = pw.carried[3];
+      if (!is_dbl_scan) {
+        auto ih_v = pb.BeginIf("ws.v", valid,
+                               std::array{SsaType::I64(), SsaType::I64()},
+                               SsaBranchHint::kLikely);
+        auto ih_ed =
+            pb.BeginIf("ws.ed", p_ext_dbl, std::array{SsaType::Bool()});
+        const SsaValueId cf = pb.BitCast(ev, SsaType::F64());
+        const SsaValueId rf = pb.BitCast(nav, SsaType::F64());
+        const SsaValueId fb =
+            pb.Select(p_ext_max, pb.FCmp(SsaCmpPred::kOGt, cf, rf),
+                      pb.FCmp(SsaCmpPred::kOLt, cf, rf));
+        pb.BeginElse(ih_ed, std::array{fb});
+        const SsaValueId ib =
+            pb.Select(p_ext_max, pb.ICmp(SsaCmpPred::kSGt, ev, nav),
+                      pb.ICmp(SsaCmpPred::kSLt, ev, nav));
+        const SsaValueId bet = pb.EndIf(ih_ed, std::array{ib})[0];
+        const SsaValueId take = pb.Or(pb.ICmp(SsaCmpPred::kEq, nac, pc0), bet);
+        pb.BeginElse(ih_v, std::array{pb.Select(take, ev, nav), pc1});
+        const auto vo = pb.EndIf(ih_v, std::array{nav, nac});
+        nav = vo[0];
+        nac = vo[1];
+      } else {
+        auto ih_v = pb.BeginIf(
+            "ws.v", valid,
+            std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
+            SsaBranchHint::kLikely);
+        const SsaValueId ac1 = pb.Add(nac, pc1);
+        auto ih_ex = pb.BeginIf(
+            "ws.ex", nex,
+            std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
+            SsaBranchHint::kUnlikely);
+        p_call_exact(ev);
+        pb.BeginElse(ih_ex, std::array{nav, ac1, pb.ConstBool(true)});
+        const SsaValueId is_first = pb.ICmp(SsaCmpPred::kEq, nac, pc0);
+        const SsaValueId ts = pb.TwoSumAdd(pb.BitCast(nav, SsaType::F64()),
+                                           pb.BitCast(ev, SsaType::F64()));
+        const SsaValueId ts_ok = pb.RegionResult(ts, 1, SsaType::Bool());
+        const SsaValueId nb = pb.Select(is_first, ev, ts);
+        const SsaValueId ok =
+            pb.And(p_allow_ts, pb.Select(is_first, pb.IsFinite(ev), ts_ok));
+        auto ih_ts = pb.BeginIf(
+            "ws.ts", ok,
+            std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
+            SsaBranchHint::kLikely);
+        pb.BeginElse(ih_ts, std::array{nb, ac1, pb.ConstBool(false)});
+        auto ih_sd = pb.BeginIf("ws.sd", pb.Not(is_first));
+        p_call_exact(nav);
+        pb.EndIf(ih_sd);
+        p_call_exact(ev);
+        const auto ts_out =
+            pb.EndIf(ih_ts, std::array{pc0, ac1, pb.ConstBool(true)});
+        const auto ex_out = pb.EndIf(ih_ex, ts_out);
+        pb.BeginElse(ih_v, ex_out);
+        const auto v_out = pb.EndIf(ih_v, std::array{nav, nac, nex});
+        nav = v_out[0];
+        nac = v_out[1];
+        nex = v_out[2];
+      }
+
+      const SsaValueId pi1 = pb.Add(pw.carried[0], pc1);
+      pb.BreakIf(pb.ICmp(SsaCmpPred::kUGe, pi1, p_rhi),
+                 std::array{pi1, nav, nac, nex});
+      const SsaValueId pm =
+          pb.DescLoad(pdarg, offsetof(Desc, peer_mask), SsaType::Ptr(pa_in));
+      auto ih_pm =
+          pb.BeginIf("ws.pm", pb.IsNotNullPtr(pm), std::array{SsaType::Bool()});
+      const SsaValueId pbase =
+          pb.DescLoad(pdarg, offsetof(Desc, peer_base), SsaType::I64());
+      const SsaValueId pm_b = pb.LoadBit(pm, pb.Add(pbase, pi1), 1, false);
+      pb.BeginElse(ih_pm, std::array{pm_b});
+      const SsaValueId is_start =
+          pb.EndIf(ih_pm, std::array{pb.ConstBool(false)})[0];
+      pb.BreakIf(is_start, std::array{pi1, nav, nac, nex});
+      const auto p_out = pb.EndLoop(pw, std::array{pi1, nav, nac, nex});
+
+      st_pst(p_out[0], offsetof(WindowDoubleState, win_hi),
+             offsetof(WindowDabaState, win_hi));
+      st_pst(p_out[2], offsetof(WindowDoubleState, cnt),
+             offsetof(WindowDabaState, has_val));
+      st_pst(p_out[1], offsetof(WindowDoubleState, sum_bits),
+             offsetof(WindowDabaState, ext_bits));
+      if (is_dbl_scan) {
+        const SsaValueId nf = pb.Or(pb.And(p_dflags, pb.ConstI64(~int64_t{2})),
+                                    pb.Select(p_out[3], pc2, pc0));
+        st_pst(nf, offsetof(WindowDoubleState, flags), 0);
+      }
+
+      const SsaValueId nl = pb.ICmp(SsaCmpPred::kEq, p_out[2], pc0);
+      SsaValueId fbits = pc0;
+      if (!is_dbl_scan) {
+        fbits = pb.Select(nl, pc0, p_out[1]);
+      } else {
+        auto ih_fn = pb.BeginIf("ws.fn", nl, std::array{SsaType::I64()});
+        pb.BeginElse(ih_fn, std::array{pc0});
+        auto ih_fr = pb.BeginIf("ws.fr", p_out[3], std::array{SsaType::I64()},
+                                SsaBranchHint::kUnlikely);
+        const SsaValueId rb = pb.CallCold(p_round, std::array{p_ld_exact()});
+        pb.BeginElse(ih_fr, std::array{rb});
+        const SsaValueId sb = pb.EndIf(ih_fr, std::array{p_out[1]})[0];
+        auto ih_fa = pb.BeginIf("ws.fa", p_is_avg, std::array{SsaType::I64()});
+        const SsaValueId avg_b =
+            pb.BitCast(pb.FDiv(pb.BitCast(sb, SsaType::F64()),
+                               pb.UIToFP(p_out[2], SsaType::F64())),
+                       SsaType::I64());
+        pb.BeginElse(ih_fa, std::array{avg_b});
+        const SsaValueId res_b = pb.EndIf(ih_fa, std::array{sb})[0];
+        fbits = pb.EndIf(ih_fn, std::array{res_b})[0];
+      }
+      const SsaValueId tag = pb.Select(nl, pc2, pb.ConstI64(3));
+      pb.Return2(pb.Or(pb.Shl(p_out[0], pc2), tag), fbits);
+      peer_helper_idx = b.AddHelper(std::move(pb).Finish());
+    }
+
+    // Builds the outlined `noinline` `preserve_most` DABA step helper for
+    // `frame_slot == 3` (`kRowsBounded`) returning `{abits, atag}` (`0`=bail,
+    // `1`=null, `2`=ok) so outer loop registers never spill across `ws.push` /
+    // `ws.pop`.
+    uint32_t step_helper_idx = UINT32_MAX;
+    if (is_bounded) {
+      LambSsaBuilder sb(
+          is_dbl_scan ? "ws.dbl.step" : "ws.daba.step", SsaType::I64(),
+          is_dbl_scan ? "tinylamb.win_double.step" : "tinylamb.win_daba.step");
+      sb.Program().return_type2 = SsaType::I64();
+      sb.Program().is_internal = true;
+      sb.Program().no_inline = true;
+      sb.Program().preserve_most = true;
+      const uint8_t sa_desc = sb.AddAliasDomain("desc", true);
+      const uint8_t sa_st = sb.AddAliasDomain("state", false);
+      const uint8_t sa_in = sb.AddAliasDomain("in", true);
+      const uint8_t sa_front = sb.AddAliasDomain("front", false);
+      const uint8_t sa_back = sb.AddAliasDomain("back", false);
+
+      const SsaValueId sdarg = sb.AddParam(SsaParam{
+          .name = "desc",
+          .type = SsaType::Ptr(sa_desc),
+          .readonly = true,
+          .nocapture = true,
+      });
+      const SsaValueId sst = sb.AddParam(SsaParam{
+          .name = "state",
+          .type = SsaType::Ptr(sa_st),
+          .noalias = true,
+          .nocapture = true,
+      });
+      const SsaValueId swlo =
+          sb.AddParam(SsaParam{.name = "wlo", .type = SsaType::I64()});
+      const SsaValueId swhi =
+          sb.AddParam(SsaParam{.name = "whi", .type = SsaType::I64()});
+
+      const SsaValueId sc0 = sb.ConstI64(0);
+      const SsaValueId sc1 = sb.ConstI64(1);
+      const SsaValueId sc2 = sb.ConstI64(2);
+      auto ld_sst = [&](uint32_t d_off, uint32_t e_off) {
+        return sb.Load(sb.Gep(sst, sb.ConstI64(is_dbl_scan ? d_off : e_off), 1),
+                       SsaType::I64(), 8);
+      };
+      auto st_sst = [&](SsaValueId v, uint32_t d_off, uint32_t e_off) {
+        sb.Store(sb.Gep(sst, sb.ConstI64(is_dbl_scan ? d_off : e_off), 1), v,
+                 8);
+      };
+      auto require_s = [&](SsaValueId ok) {
+        auto ih =
+            sb.BeginIf("ws.sbail", sb.Not(ok), {}, SsaBranchHint::kUnlikely);
+        sb.Return2(sc0, sc0);
+        sb.EndIf(ih);
+      };
+      auto load_slot = [&](SsaValueId arr,
+                           SsaValueId idx) -> pair<SsaValueId, SsaValueId> {
+        const SsaValueId sp = sb.Gep(arr, idx, sizeof(WindowRingSlot));
+        const SsaValueId v = sb.Load(sp, SsaType::I64(), 8);
+        const SsaValueId c =
+            sb.Load(sb.Gep(sp, sb.ConstI64(8), 1), SsaType::I64(), 8);
+        return {v, c};
+      };
+      auto store_slot = [&](SsaValueId arr, SsaValueId idx, SsaValueId v,
+                            SsaValueId c) {
+        const SsaValueId sp = sb.Gep(arr, idx, sizeof(WindowRingSlot));
+        sb.Store(sp, v, 8);
+        sb.Store(sb.Gep(sp, sb.ConstI64(8), 1), c, 8);
+      };
+
+      const SsaValueId prev_hi = ld_sst(offsetof(WindowDoubleState, win_hi),
+                                        offsetof(WindowDabaState, win_hi));
+      auto ih_jmp =
+          sb.BeginIf("ws.jmp", sb.ICmp(SsaCmpPred::kULt, prev_hi, swlo));
+      st_sst(swlo, offsetof(WindowDoubleState, win_lo),
+             offsetof(WindowDabaState, win_lo));
+      st_sst(swlo, offsetof(WindowDoubleState, win_hi),
+             offsetof(WindowDabaState, win_hi));
+      st_sst(sc0, offsetof(WindowDoubleState, front_len),
+             offsetof(WindowDabaState, front_len));
+      st_sst(sc0, offsetof(WindowDoubleState, back_len),
+             offsetof(WindowDabaState, back_len));
+      st_sst(sc0, offsetof(WindowDoubleState, back_sum_bits),
+             offsetof(WindowDabaState, back_bits));
+      st_sst(sc0, offsetof(WindowDoubleState, back_cnt),
+             offsetof(WindowDabaState, has_back));
+      sb.EndIf(ih_jmp);
+
+      const SsaValueId hi0 = ld_sst(offsetof(WindowDoubleState, win_hi),
+                                    offsetof(WindowDabaState, win_hi));
+      const SsaValueId bl0 = ld_sst(offsetof(WindowDoubleState, back_len),
+                                    offsetof(WindowDabaState, back_len));
+      const SsaValueId bv0 = ld_sst(offsetof(WindowDoubleState, back_sum_bits),
+                                    offsetof(WindowDabaState, back_bits));
+      const SsaValueId bc0 = ld_sst(offsetof(WindowDoubleState, back_cnt),
+                                    offsetof(WindowDabaState, has_back));
+
+      const SsaValueId s_vals =
+          sb.DescLoad(sdarg, offsetof(Desc, vals), SsaType::Ptr(sa_in));
+      const SsaValueId s_nulls =
+          sb.DescLoad(sdarg, offsetof(Desc, nulls), SsaType::Ptr(sa_in));
+      const SsaValueId push_back =
+          sb.DescLoad(sdarg, offsetof(Desc, back), SsaType::Ptr(sa_back));
+      const SsaValueId subk =
+          is_dbl_scan
+              ? kInvalidSsaValue
+              : sb.And(sb.LShr(sb.DescLoad(sdarg, offsetof(Desc, mode_flags),
+                                           SsaType::I64()),
+                               sc2),
+                       sb.ConstI64(3));
+      const SsaValueId ext_dbl =
+          is_dbl_scan ? kInvalidSsaValue : sb.ICmp(SsaCmpPred::kUGe, subk, sc2);
+      const SsaValueId ext_max =
+          is_dbl_scan ? kInvalidSsaValue
+                      : sb.ICmp(SsaCmpPred::kNe, sb.And(subk, sc1), sc0);
+
+      auto ext_better = [&](SsaValueId cand, SsaValueId cur) {
+        const SsaValueId ib =
+            sb.Select(ext_max, sb.ICmp(SsaCmpPred::kSGt, cand, cur),
+                      sb.ICmp(SsaCmpPred::kSLt, cand, cur));
+        const SsaValueId cf = sb.BitCast(cand, SsaType::F64());
+        const SsaValueId rf = sb.BitCast(cur, SsaType::F64());
+        const SsaValueId fb =
+            sb.Select(ext_max, sb.FCmp(SsaCmpPred::kOGt, cf, rf),
+                      sb.FCmp(SsaCmpPred::kOLt, cf, rf));
+        return sb.Select(ext_dbl, fb, ib);
+      };
+      auto get_allow_ts = [&]() {
+        return sb.ICmp(
+            SsaCmpPred::kNe,
+            sb.And(ld_sst(offsetof(WindowDoubleState, flags), 0), sc1), sc0);
+      };
+      auto merge_lr = [&](SsaValueId av, SsaValueId ac, SsaValueId bv,
+                          SsaValueId bc) -> pair<SsaValueId, SsaValueId> {
+        const SsaValueId a_emp = sb.ICmp(SsaCmpPred::kEq, ac, sc0);
+        const SsaValueId b_emp = sb.ICmp(SsaCmpPred::kEq, bc, sc0);
+        if (!is_dbl_scan) {
+          const SsaValueId take_b =
+              sb.Or(a_emp, sb.And(sb.Not(b_emp), ext_better(bv, av)));
+          return {sb.Select(take_b, bv, av), sb.Or(ac, bc)};
+        }
+        const SsaValueId one_v = sb.Select(a_emp, bv, av);
+        const SsaValueId one_c = sb.Select(a_emp, bc, ac);
+        auto ih = sb.BeginIf("ws.mb", sb.Or(a_emp, b_emp),
+                             std::array{SsaType::I64(), SsaType::I64()});
+        sb.BeginElse(ih, std::array{one_v, one_c});
+        const SsaValueId ts = sb.TwoSumAdd(sb.BitCast(av, SsaType::F64()),
+                                           sb.BitCast(bv, SsaType::F64()));
+        const SsaValueId ok = sb.RegionResult(ts, 1, SsaType::Bool());
+        require_s(sb.And(get_allow_ts(), ok));
+        const auto m_out = sb.EndIf(ih, std::array{ts, sb.Add(ac, bc)});
+        return {m_out[0], m_out[1]};
+      };
+
+      // `ws.push`: `[hi0, swhi)`
+      auto pl = sb.BeginLoop(SsaRegionKind::kLoopVec, "ws.push", hi0, swhi,
+                             std::array{bl0, bv0, bc0}, 1, 0, 0, true, true);
+      const SsaValueId valid =
+          sb.Not(sb.LoadBit(s_nulls, pl.iv, 1, /*maybe_absent=*/true));
+      auto ih_lv = sb.BeginIf("ws.lv", valid, std::array{SsaType::I64()});
+      const SsaValueId raw = sb.LoadAt(s_vals, pl.iv, SsaType::I64(), 8);
+      if (!is_dbl_scan) {
+        const SsaValueId is_nan =
+            sb.And(ext_dbl, sb.IsNaN(sb.BitCast(raw, SsaType::F64())));
+        require_s(sb.Not(is_nan));
+      } else {
+        require_s(sb.And(get_allow_ts(), sb.IsFinite(raw)));
+      }
+      sb.BeginElse(ih_lv, std::array{raw});
+      const SsaValueId ev = sb.EndIf(ih_lv, std::array{sc0})[0];
+      const SsaValueId ec = sb.ZExt(valid, SsaType::I64());
+      store_slot(push_back, pl.carried[0], ev, ec);
+      const auto [nbv, nbc] = merge_lr(pl.carried[1], pl.carried[2], ev, ec);
+      const auto pushed =
+          sb.EndLoop(pl, std::array{sb.Add(pl.carried[0], sc1), nbv, nbc});
+      st_sst(swhi, offsetof(WindowDoubleState, win_hi),
+             offsetof(WindowDabaState, win_hi));
+
+      // `ws.pop`: `[lo0, swlo)`
+      const SsaValueId lo0 = ld_sst(offsetof(WindowDoubleState, win_lo),
+                                    offsetof(WindowDabaState, win_lo));
+      const SsaValueId fl0 = ld_sst(offsetof(WindowDoubleState, front_len),
+                                    offsetof(WindowDabaState, front_len));
+      const SsaValueId pop_back =
+          sb.DescLoad(sdarg, offsetof(Desc, back), SsaType::Ptr(sa_back));
+      const SsaValueId b_front =
+          sb.DescLoad(sdarg, offsetof(Desc, front), SsaType::Ptr(sa_front));
+      auto popl = sb.BeginLoop(SsaRegionKind::kLoopVec, "ws.pop", lo0, swlo,
+                               std::array{fl0, pushed[0], pushed[1], pushed[2]},
+                               1, 0, 0, true, true);
+      auto ih_flp =
+          sb.BeginIf("ws.flp", sb.ICmp(SsaCmpPred::kEq, popl.carried[0], sc0),
+                     std::array{SsaType::I64(), SsaType::I64(), SsaType::I64(),
+                                SsaType::I64()});
+      {
+        auto flw = sb.BeginWhile("ws.fh", std::array{sc0, popl.carried[1]});
+        sb.BreakIf(sb.ICmp(SsaCmpPred::kEq, flw.carried[1], sc0),
+                   std::array{flw.carried[0], flw.carried[1]});
+        const SsaValueId fbl1 = sb.Sub(flw.carried[1], sc1);
+        const auto [cv, cc] = load_slot(pop_back, fbl1);
+        auto ih_fm =
+            sb.BeginIf("ws.fmg", sb.ICmp(SsaCmpPred::kNe, flw.carried[0], sc0),
+                       std::array{SsaType::I64(), SsaType::I64()});
+        const auto [fv, fc] = load_slot(b_front, sb.Sub(flw.carried[0], sc1));
+        const auto [mv, mc] = merge_lr(cv, cc, fv, fc);
+        sb.BeginElse(ih_fm, std::array{mv, mc});
+        const auto sv_sc = sb.EndIf(ih_fm, std::array{cv, cc});
+        store_slot(b_front, flw.carried[0], sv_sc[0], sv_sc[1]);
+        const auto f_out =
+            sb.EndLoop(flw, std::array{sb.Add(flw.carried[0], sc1), fbl1});
+        sb.BeginElse(ih_flp, std::array{f_out[0], sc0, sc0, sc0});
+      }
+      const auto aft_flp =
+          sb.EndIf(ih_flp, std::array{popl.carried[0], popl.carried[1],
+                                      popl.carried[2], popl.carried[3]});
+      const auto popped =
+          sb.EndLoop(popl, std::array{sb.Sub(aft_flp[0], sc1), aft_flp[1],
+                                      aft_flp[2], aft_flp[3]});
+
+      st_sst(swlo, offsetof(WindowDoubleState, win_lo),
+             offsetof(WindowDabaState, win_lo));
+      st_sst(popped[0], offsetof(WindowDoubleState, front_len),
+             offsetof(WindowDabaState, front_len));
+      st_sst(popped[1], offsetof(WindowDoubleState, back_len),
+             offsetof(WindowDabaState, back_len));
+      st_sst(popped[2], offsetof(WindowDoubleState, back_sum_bits),
+             offsetof(WindowDabaState, back_bits));
+      st_sst(popped[3], offsetof(WindowDoubleState, back_cnt),
+             offsetof(WindowDabaState, has_back));
+
+      auto ih_qf = sb.BeginIf("ws.qf", sb.ICmp(SsaCmpPred::kNe, popped[0], sc0),
+                              std::array{SsaType::I64(), SsaType::I64()});
+      const auto [fv, fc] = load_slot(b_front, sb.Sub(popped[0], sc1));
+      const auto [mv, mc] = merge_lr(fv, fc, popped[2], popped[3]);
+      sb.BeginElse(ih_qf, std::array{mv, mc});
+      const auto q_out = sb.EndIf(ih_qf, std::array{popped[2], popped[3]});
+
+      const SsaValueId q_null = sb.ICmp(SsaCmpPred::kEq, q_out[1], sc0);
+      SsaValueId abits = sc0;
+      if (!is_dbl_scan) {
+        abits = sb.Select(q_null, sc0, q_out[0]);
+      } else {
+        auto ih_fn = sb.BeginIf("ws.fn", q_null, std::array{SsaType::I64()});
+        sb.BeginElse(ih_fn, std::array{sc0});
+        const SsaValueId is_avg_s = sb.ICmp(
+            SsaCmpPred::kNe,
+            sb.And(sb.LShr(sb.DescLoad(sdarg, offsetof(Desc, mode_flags),
+                                       SsaType::I64()),
+                           sc2),
+                   sb.ConstI64(3)),
+            sc0);
+        auto ih_fa = sb.BeginIf("ws.fa", is_avg_s, std::array{SsaType::I64()});
+        const SsaValueId avg_b =
+            sb.BitCast(sb.FDiv(sb.BitCast(q_out[0], SsaType::F64()),
+                               sb.UIToFP(q_out[1], SsaType::F64())),
+                       SsaType::I64());
+        sb.BeginElse(ih_fa, std::array{avg_b});
+        const auto fa_out = sb.EndIf(ih_fa, std::array{q_out[0]});
+        abits = sb.EndIf(ih_fn, std::array{fa_out[0]})[0];
+      }
+      sb.Return2(abits, sb.Select(q_null, sc1, sc2));
+      step_helper_idx = b.AddHelper(std::move(sb).Finish());
+    }
+
+    const SsaValueId darg = b.AddParam(SsaParam{
+        .name = "desc",
+        .type = SsaType::Ptr(a_desc),
+        .align = alignof(void*),
+        .deref_bytes = 0U,
+        .nonnull = true,
+        .noalias = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId st = b.AddParam(SsaParam{
+        .name = "state",
+        .type = SsaType::Ptr(a_st),
+        .align = alignof(void*),
+        .deref_bytes = 0U,
+        .nonnull = true,
+        .noalias = true,
+        .nocapture = true,
+    });
+
+    uint32_t cold_add_sp = 0, round_sp = 0;
+    if (is_dbl_scan && !is_bounded && !is_range) {
+      std::tie(cold_add_sp, round_sp) = register_exact_specs(b, a_exact);
+    }
+
+    const SsaValueId c0 = b.ConstI64(0);
+    const SsaValueId c1 = b.ConstI64(1);
+    const SsaValueId c2 = b.ConstI64(2);
+    auto ld_out_nulls = [&] {
+      return b.DescLoad(darg, offsetof(Desc, out_nulls), SsaType::Ptr(a_on));
+    };
+    const SsaValueId rel_lo =
+        b.DescLoad(darg, offsetof(Desc, rel_lo), SsaType::I64());
+    const SsaValueId rel_hi =
+        b.DescLoad(darg, offsetof(Desc, rel_hi), SsaType::I64());
+
+    if (is_range) {
+      // Frame 1: kRangeUnbounded — outer bitmask/scatter loop calling the
+      // outlined `preserve_most` peer-group scanner once per peer group.
+      (void)emit_bitmask_loop_lazy(
+          b, rel_lo, rel_hi, ld_out_nulls, c0,
+          std::array{rel_lo, c0, b.ConstBool(true)}, "ws.rg",
+          [&](SsaValueId rel, const vector<SsaValueId>& s)
+              -> pair<SsaValueId, vector<SsaValueId>> {
+            auto ih_p = b.BeginIf(
+                "ws.pg", b.ICmp(SsaCmpPred::kEq, rel, s[0]),
+                std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()});
+            const SsaValueId packed =
+                b.CallInternal(peer_helper_idx, std::array{darg, st, rel});
+            const SsaValueId fbits = b.RegionResult(packed, 1, SsaType::I64());
+            const SsaValueId tag = b.And(packed, b.ConstI64(3));
+            auto ih_err =
+                b.BeginIf("ws.perr", b.ICmp(SsaCmpPred::kULt, tag, c2), {},
+                          SsaBranchHint::kUnlikely);
+            b.Return(b.Select(b.ICmp(SsaCmpPred::kEq, tag, c0),
+                              b.ConstI64(-1LL), c0));
+            b.EndIf(ih_err);
+            const SsaValueId pend = b.LShr(packed, c2);
+            const SsaValueId fnl = b.ICmp(SsaCmpPred::kEq, tag, c2);
+            b.BeginElse(ih_p, std::array{pend, fbits, fnl});
+            const auto j = b.EndIf(ih_p, std::array{s[0], s[1], s[2]});
+            const SsaValueId op =
+                b.DescLoad(darg, offsetof(Desc, order_p), SsaType::Ptr(a_in));
+            auto ih_o = b.BeginIf("ws.o", b.IsNotNullPtr(op),
+                                  std::array{SsaType::I64()});
+            b.BeginElse(ih_o, std::array{order_at(b, op, rel)});
+            const SsaValueId dst = b.EndIf(ih_o, std::array{rel})[0];
+            b.StoreAt(
+                b.DescLoad(darg, offsetof(Desc, out_bits), SsaType::Ptr(a_ob)),
+                dst, j[1], 8);
+            return {j[2], {j[0], j[1], j[2]}};
+          });
+      b.Return(c1);
+      return std::move(b).Finish();
+    }
+
+    if (is_bounded) {
+      (void)emit_bitmask_loop_lazy(
+          b, rel_lo, rel_hi, ld_out_nulls, c0, {}, "ws.rb",
+          [&](SsaValueId rel, const vector<SsaValueId>&)
+              -> pair<SsaValueId, vector<SsaValueId>> {
+            const SsaValueId sd =
+                b.DescLoad(darg, offsetof(Desc, start_delta), SsaType::I64());
+            const SsaValueId ed =
+                b.DescLoad(darg, offsetof(Desc, end_delta), SsaType::I64());
+            const SsaValueId m_val =
+                b.DescLoad(darg, offsetof(Desc, m), SsaType::I64());
+            const SsaValueId wlo = emit_clamp_i64(b, b.Add(rel, sd), m_val);
+            const SsaValueId whi =
+                emit_clamp_i64(b, b.Add(b.Add(rel, ed), c1), m_val);
+            auto ih = b.BeginIf("ws.da", b.ICmp(SsaCmpPred::kULt, wlo, whi),
+                                std::array{SsaType::I64(), SsaType::Bool()});
+            const SsaValueId c_res =
+                b.CallInternal(step_helper_idx, std::array{darg, st, wlo, whi});
+            const SsaValueId atag = b.RegionResult(c_res, 1, SsaType::I64());
+            auto ih_b = b.BeginIf("ws.ok", b.ICmp(SsaCmpPred::kEq, atag, c0),
+                                  {}, SsaBranchHint::kUnlikely);
+            b.Return(c0);
+            b.EndIf(ih_b);
+            b.BeginElse(ih,
+                        std::array{c_res, b.ICmp(SsaCmpPred::kEq, atag, c1)});
+            const auto out = b.EndIf(ih, std::array{c0, b.ConstBool(true)});
+            const SsaValueId op =
+                b.DescLoad(darg, offsetof(Desc, order_p), SsaType::Ptr(a_in));
+            auto ih_o = b.BeginIf("ws.o", b.IsNotNullPtr(op),
+                                  std::array{SsaType::I64()});
+            b.BeginElse(ih_o, std::array{order_at(b, op, rel)});
+            const SsaValueId dst = b.EndIf(ih_o, std::array{rel})[0];
+            b.StoreAt(
+                b.DescLoad(darg, offsetof(Desc, out_bits), SsaType::Ptr(a_ob)),
+                dst, out[0], 8);
+            return {out[1], {}};
+          });
+      b.Return(c1);
+      return std::move(b).Finish();
+    }
+
+    // Frames 0 (`kRowsUnbounded`), 1 (`kRangeUnbounded`), 2
+    // (`kWholePartition`). Load only hot loop pointers up front; reload cold
+    // descriptor/state fields on demand so `darg` stays in 1 register with
+    // minimal %rsp spills.
+    const SsaValueId vals =
+        b.DescLoad(darg, offsetof(Desc, vals), SsaType::Ptr(a_in));
+    const SsaValueId nulls =
+        b.DescLoad(darg, offsetof(Desc, nulls), SsaType::Ptr(a_in));
+    const SsaValueId mf =
+        b.DescLoad(darg, offsetof(Desc, mode_flags), SsaType::I64());
+    const SsaValueId subkind = b.And(b.LShr(mf, c2), b.ConstI64(3));
+
+    const SsaValueId is_avg =
+        is_dbl_scan ? b.ICmp(SsaCmpPred::kNe, subkind, c0) : b.ConstBool(false);
+    const SsaValueId ext_dbl = is_dbl_scan
+                                   ? b.ConstBool(false)
+                                   : b.ICmp(SsaCmpPred::kUGe, subkind, c2);
+    const SsaValueId ext_max =
+        is_dbl_scan ? b.ConstBool(false)
+                    : b.ICmp(SsaCmpPred::kNe, b.And(subkind, c1), c0);
+
+    auto ld_st = [&](uint32_t d_off, uint32_t e_off) {
+      return b.Load(b.Gep(st, b.ConstI64(is_dbl_scan ? d_off : e_off), 1),
+                    SsaType::I64(), 8);
+    };
+    auto st_st = [&](SsaValueId v, uint32_t d_off, uint32_t e_off) {
+      b.Store(b.Gep(st, b.ConstI64(is_dbl_scan ? d_off : e_off), 1), v, 8);
+    };
+
+    const SsaValueId dflags = is_dbl_scan
+                                  ? ld_st(offsetof(WindowDoubleState, flags), 0)
+                                  : kInvalidSsaValue;
+    const SsaValueId allow_ts =
+        is_dbl_scan ? b.ICmp(SsaCmpPred::kNe, b.And(dflags, c1), c0)
+                    : b.ConstBool(false);
+    const SsaValueId init_exact =
+        is_dbl_scan ? b.ICmp(SsaCmpPred::kNe, b.And(dflags, c2), c0)
+                    : b.ConstBool(false);
+    auto ld_exact_ptr = [&] {
+      return b.Load(
+          b.Gep(st, b.ConstI64(offsetof(WindowDoubleState, exact_sum)), 1),
+          SsaType::Ptr(a_exact), 8);
+    };
+    const SsaValueId init_a_val = ld_st(offsetof(WindowDoubleState, sum_bits),
+                                        offsetof(WindowDabaState, ext_bits));
+    const SsaValueId init_a_cnt = ld_st(offsetof(WindowDoubleState, cnt),
+                                        offsetof(WindowDabaState, has_val));
+
+    auto store_out_val = [&](SsaValueId rel, SsaValueId val) {
+      const SsaValueId op =
+          b.DescLoad(darg, offsetof(Desc, order_p), SsaType::Ptr(a_in));
+      auto ih =
+          b.BeginIf("ws.o", b.IsNotNullPtr(op), std::array{SsaType::I64()});
+      b.BeginElse(ih, std::array{order_at(b, op, rel)});
+      const SsaValueId dst = b.EndIf(ih, std::array{rel})[0];
+      b.StoreAt(b.DescLoad(darg, offsetof(Desc, out_bits), SsaType::Ptr(a_ob)),
+                dst, val, 8);
+    };
+    auto read_elem = [&](SsaValueId idx) -> pair<SsaValueId, SsaValueId> {
+      const SsaValueId valid =
+          b.Not(b.LoadBit(nulls, idx, 1, /*maybe_absent=*/true));
+      auto ih = b.BeginIf("ws.lv", valid, std::array{SsaType::I64()});
+      const SsaValueId raw = b.LoadAt(vals, idx, SsaType::I64(), 8);
+      if (!is_dbl_scan) {
+        auto ih_nan = b.BeginIf(
+            "ws.ok", b.And(ext_dbl, b.IsNaN(b.BitCast(raw, SsaType::F64()))),
+            {}, SsaBranchHint::kUnlikely);
+        b.Return(c0);
+        b.EndIf(ih_nan);
+      }
+      b.BeginElse(ih, std::array{raw});
+      const SsaValueId v = b.EndIf(ih, std::array{c0})[0];
+      return {v, b.ZExt(valid, SsaType::I64())};
+    };
+    auto ext_better = [&](SsaValueId cand, SsaValueId cur) {
+      auto ih_ed = b.BeginIf("ws.ed", ext_dbl, std::array{SsaType::Bool()});
+      const SsaValueId cf = b.BitCast(cand, SsaType::F64());
+      const SsaValueId rf = b.BitCast(cur, SsaType::F64());
+      const SsaValueId fb = b.Select(ext_max, b.FCmp(SsaCmpPred::kOGt, cf, rf),
+                                     b.FCmp(SsaCmpPred::kOLt, cf, rf));
+      b.BeginElse(ih_ed, std::array{fb});
+      const SsaValueId ib =
+          b.Select(ext_max, b.ICmp(SsaCmpPred::kSGt, cand, cur),
+                   b.ICmp(SsaCmpPred::kSLt, cand, cur));
+      return b.EndIf(ih_ed, std::array{ib})[0];
+    };
+    auto call_exact_cold = [&](SsaValueId bits) {
+      const SsaValueId ok =
+          b.CallCold(cold_add_sp, std::array{ld_exact_ptr(), bits, c1});
+      auto ih = b.BeginIf("ws.oom", b.ICmp(SsaCmpPred::kEq, ok, c0), {},
+                          SsaBranchHint::kUnlikely);
+      b.Return(b.ConstI64(-1LL));
+      b.EndIf(ih);
+    };
+    auto absorb_prefix = [&](SsaValueId av, SsaValueId ac, SsaValueId ex,
+                             SsaValueId ev,
+                             SsaValueId ec) -> array<SsaValueId, 3> {
+      const SsaValueId valid = b.ICmp(SsaCmpPred::kNe, ec, c0);
+      if (!is_dbl_scan) {
+        auto ih_v =
+            b.BeginIf("ws.v", valid, std::array{SsaType::I64(), SsaType::I64()},
+                      SsaBranchHint::kLikely);
+        const SsaValueId take =
+            b.Or(b.ICmp(SsaCmpPred::kEq, ac, c0), ext_better(ev, av));
+        b.BeginElse(ih_v, std::array{b.Select(take, ev, av), c1});
+        const auto vo = b.EndIf(ih_v, std::array{av, ac});
+        return {vo[0], vo[1], ex};
+      }
+      auto ih_v =
+          b.BeginIf("ws.v", valid,
+                    std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
+                    SsaBranchHint::kLikely);
+      const SsaValueId ac1 = b.Add(ac, c1);
+      auto ih_ex =
+          b.BeginIf("ws.ex", ex,
+                    std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
+                    SsaBranchHint::kUnlikely);
+      {
+        // Cold `preserve_most` call keeps TwoSum hot loop spill-free.
+        call_exact_cold(ev);
+        b.BeginElse(ih_ex, std::array{av, ac1, b.ConstBool(true)});
+      }
+      {
+        const SsaValueId is_first = b.ICmp(SsaCmpPred::kEq, ac, c0);
+        const SsaValueId ts = b.TwoSumAdd(b.BitCast(av, SsaType::F64()),
+                                          b.BitCast(ev, SsaType::F64()));
+        const SsaValueId ts_ok = b.RegionResult(ts, 1, SsaType::Bool());
+        const SsaValueId nb = b.Select(is_first, ev, ts);
+        const SsaValueId ok =
+            b.And(allow_ts, b.Select(is_first, b.IsFinite(ev), ts_ok));
+        auto ih_ts = b.BeginIf(
+            "ws.ts", ok,
+            std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()},
+            SsaBranchHint::kLikely);
+        b.BeginElse(ih_ts, std::array{nb, ac1, b.ConstBool(false)});
+        auto ih_sd = b.BeginIf("ws.sd", b.Not(is_first));
+        call_exact_cold(av);
+        b.EndIf(ih_sd);
+        call_exact_cold(ev);
+        const auto ts_out =
+            b.EndIf(ih_ts, std::array{c0, ac1, b.ConstBool(true)});
+        const auto ex_out = b.EndIf(ih_ex, ts_out);
+        b.BeginElse(ih_v, ex_out);
+      }
+      const auto v_out = b.EndIf(ih_v, std::array{av, ac, ex});
+      return {v_out[0], v_out[1], v_out[2]};
+    };
+
+    auto finalize_val = [&](SsaValueId av, SsaValueId ac,
+                            SsaValueId ex) -> pair<SsaValueId, SsaValueId> {
+      const SsaValueId nl = b.ICmp(SsaCmpPred::kEq, ac, c0);
+      if (!is_dbl_scan) return {b.Select(nl, c0, av), nl};
+      auto ih_fn = b.BeginIf("ws.fn", nl, std::array{SsaType::I64()});
+      b.BeginElse(ih_fn, std::array{c0});
+      auto ih_fr = b.BeginIf("ws.fr", ex, std::array{SsaType::I64()},
+                             SsaBranchHint::kUnlikely);
+      const SsaValueId rb = b.CallCold(round_sp, std::array{ld_exact_ptr()});
+      b.BeginElse(ih_fr, std::array{rb});
+      const SsaValueId sb = b.EndIf(ih_fr, std::array{av})[0];
+      auto ih_fa = b.BeginIf("ws.fa", is_avg, std::array{SsaType::I64()});
+      const SsaValueId avg_b = b.BitCast(
+          b.FDiv(b.BitCast(sb, SsaType::F64()), b.UIToFP(ac, SsaType::F64())),
+          SsaType::I64());
+      b.BeginElse(ih_fa, std::array{avg_b});
+      const SsaValueId res_b = b.EndIf(ih_fa, std::array{sb})[0];
+      const SsaValueId bits = b.EndIf(ih_fn, std::array{res_b})[0];
+      return {bits, nl};
+    };
+
+    auto store_state = [&](SsaValueId whi, SsaValueId av, SsaValueId ac,
+                           SsaValueId ex) {
+      st_st(whi, offsetof(WindowDoubleState, win_hi),
+            offsetof(WindowDabaState, win_hi));
+      st_st(ac, offsetof(WindowDoubleState, cnt),
+            offsetof(WindowDabaState, has_val));
+      st_st(av, offsetof(WindowDoubleState, sum_bits),
+            offsetof(WindowDabaState, ext_bits));
+      if (is_dbl_scan) {
+        const SsaValueId nf =
+            b.Or(b.And(dflags, b.ConstI64(~int64_t{2})), b.Select(ex, c2, c0));
+        st_st(nf, offsetof(WindowDoubleState, flags), 0);
+      }
+    };
+
+    if (frame_slot == 0U) {
+      // Frame 0: kRowsUnbounded.
+      const auto r = emit_bitmask_loop_lazy(
+          b, rel_lo, rel_hi, ld_out_nulls, c0,
+          std::array{init_a_val, init_a_cnt, init_exact}, "ws.ru",
+          [&](SsaValueId rel, const vector<SsaValueId>& s)
+              -> pair<SsaValueId, vector<SsaValueId>> {
+            const auto [ev, ec] = read_elem(rel);
+            const auto ns = absorb_prefix(s[0], s[1], s[2], ev, ec);
+            const auto [bits, nl] = finalize_val(ns[0], ns[1], ns[2]);
+            store_out_val(rel, bits);
+            return {nl, {ns[0], ns[1], ns[2]}};
+          });
+      store_state(rel_hi, r[0], r[1], r[2]);
+      b.Return(c1);
+    } else {
+      // Frame 2: kWholePartition.
+      // When `peer_mask != nullptr`, treats `peer_mask` as a partition-boundary
+      // mask and sweeps ALL partitions in `[rel_lo, rel_hi)` in a single call
+      // (TwoSum / DABA inline fast path, returning 0 to fall back to per-part
+      // ExactF64Sum only on rare TwoSum promotion).
+      const SsaValueId pm_w =
+          b.DescLoad(darg, offsetof(Desc, peer_mask), SsaType::Ptr(a_in));
+      auto ih_mp = b.BeginIf("ws.mp", b.IsNotNullPtr(pm_w), {},
+                             SsaBranchHint::kUnlikely);
+      {
+        (void)emit_bitmask_loop_lazy(
+            b, rel_lo, rel_hi, ld_out_nulls, c0,
+            std::array{rel_lo, c0, b.ConstBool(true)}, "ws.wmp",
+            [&](SsaValueId rel, const vector<SsaValueId>& s)
+                -> pair<SsaValueId, vector<SsaValueId>> {
+              auto ih_p = b.BeginIf(
+                  "ws.mpg", b.ICmp(SsaCmpPred::kEq, rel, s[0]),
+                  std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool()});
+              {
+                auto pw = b.BeginWhile("ws.mph", std::array{rel, c0, c0});
+                const auto [ev, ec] = read_elem(pw.carried[0]);
+                const SsaValueId valid = b.ICmp(SsaCmpPred::kNe, ec, c0);
+                SsaValueId nav = pw.carried[1];
+                SsaValueId nac = pw.carried[2];
+                if (!is_dbl_scan) {
+                  auto ih_v =
+                      b.BeginIf("ws.mpv", valid,
+                                std::array{SsaType::I64(), SsaType::I64()});
+                  const SsaValueId take = b.Or(b.ICmp(SsaCmpPred::kEq, nac, c0),
+                                               ext_better(ev, nav));
+                  b.BeginElse(ih_v, std::array{b.Select(take, ev, nav), c1});
+                  const auto vo = b.EndIf(ih_v, std::array{nav, nac});
+                  nav = vo[0];
+                  nac = vo[1];
+                } else {
+                  auto ih_v =
+                      b.BeginIf("ws.mpv", valid,
+                                std::array{SsaType::I64(), SsaType::I64()});
+                  const SsaValueId is_first = b.ICmp(SsaCmpPred::kEq, nac, c0);
+                  const SsaValueId ts =
+                      b.TwoSumAdd(b.BitCast(nav, SsaType::F64()),
+                                  b.BitCast(ev, SsaType::F64()));
+                  const SsaValueId ts_ok =
+                      b.RegionResult(ts, 1, SsaType::Bool());
+                  const SsaValueId ok = b.And(
+                      allow_ts, b.Select(is_first, b.IsFinite(ev), ts_ok));
+                  auto ih_ok = b.BeginIf("ws.mpok", b.Not(ok), {},
+                                         SsaBranchHint::kUnlikely);
+                  b.Return(c0);
+                  b.EndIf(ih_ok);
+                  b.BeginElse(ih_v, std::array{b.Select(is_first, ev, ts),
+                                               b.Add(nac, c1)});
+                  const auto vo = b.EndIf(ih_v, std::array{nav, nac});
+                  nav = vo[0];
+                  nac = vo[1];
+                }
+                const SsaValueId pi1 = b.Add(pw.carried[0], c1);
+                b.BreakIf(b.ICmp(SsaCmpPred::kUGe, pi1, rel_hi),
+                          std::array{pi1, nav, nac});
+                const SsaValueId pb =
+                    b.DescLoad(darg, offsetof(Desc, peer_base), SsaType::I64());
+                const SsaValueId is_next =
+                    b.LoadBit(pm_w, b.Add(pb, pi1), 1, false);
+                b.BreakIf(is_next, std::array{pi1, nav, nac});
+                const auto p_out = b.EndLoop(pw, std::array{pi1, nav, nac});
+                const auto [fbits, fnl] =
+                    finalize_val(p_out[1], p_out[2], b.ConstBool(false));
+                b.BeginElse(ih_p, std::array{p_out[0], fbits, fnl});
+              }
+              const auto j = b.EndIf(ih_p, std::array{s[0], s[1], s[2]});
+              store_out_val(rel, j[1]);
+              return {j[2], {j[0], j[1], j[2]}};
+            });
+        b.Return(c1);
+      }
+      b.EndIf(ih_mp);
+
+      // Single-partition kWholePartition (exact ExactF64Sum supported).
+      const SsaValueId init_whi = ld_st(offsetof(WindowDoubleState, win_hi),
+                                        offsetof(WindowDabaState, win_hi));
+      auto ih_acc =
+          b.BeginIf("ws.wa", b.ICmp(SsaCmpPred::kULt, init_whi, rel_hi),
+                    std::array{SsaType::I64(), SsaType::I64(), SsaType::Bool(),
+                               SsaType::I64()});
+      {
+        const SsaValueId from = b.Select(
+            b.ICmp(SsaCmpPred::kULt, init_whi, rel_lo), rel_lo, init_whi);
+        auto al = b.BeginLoop(SsaRegionKind::kLoopVec, "ws.wal", from, rel_hi,
+                              std::array{init_a_val, init_a_cnt, init_exact}, 1,
+                              0, 0, true, true);
+        const auto [ev, ec] = read_elem(al.iv);
+        const auto ns =
+            absorb_prefix(al.carried[0], al.carried[1], al.carried[2], ev, ec);
+        const auto ar = b.EndLoop(al, std::array{ns[0], ns[1], ns[2]});
+        b.BeginElse(ih_acc, std::array{ar[0], ar[1], ar[2], rel_hi});
+      }
+      const auto acc_out = b.EndIf(
+          ih_acc, std::array{init_a_val, init_a_cnt, init_exact, init_whi});
+      store_state(acc_out[3], acc_out[0], acc_out[1], acc_out[2]);
+      const SsaValueId out_bits_w =
+          b.DescLoad(darg, offsetof(Desc, out_bits), SsaType::Ptr(a_ob));
+      auto ih_we = b.BeginIf("ws.we", b.IsNotNullPtr(out_bits_w));
+      {
+        const auto [fbits, fnl] =
+            finalize_val(acc_out[0], acc_out[1], acc_out[2]);
+        (void)emit_bitmask_loop_lazy(
+            b, rel_lo, rel_hi, ld_out_nulls, c0, {}, "ws.wel",
+            [&](SsaValueId rel, const vector<SsaValueId>&)
+                -> pair<SsaValueId, vector<SsaValueId>> {
+              store_out_val(rel, fbits);
+              return {fnl, {}};
+            });
+      }
+      b.EndIf(ih_we);
+      b.Return(c1);
+    }
+    return std::move(b).Finish();
+  }
+
+  if (kernel != kFixedRows) return std::nullopt;
+  // Slots 3, 12..16: `tinylamb_win_rows_*` columnar O(1) add/sub in exact i128.
+  using Desc = WinFixedRowsDesc;
+  using State = WindowFixedRowsState;
+  const bool has_nulls = (frame_slot & 1U) != 0U;
+  const auto kind = static_cast<WindowFixedRowsKind>(frame_slot >> 1U);
+  const bool reads_value = kind != WindowFixedRowsKind::kCountCol;
+  LambSsaBuilder b(kWinKernelSyms[WinRowsSlot(kind, has_nulls)], SsaType::I64(),
+                   "tinylamb.win_rows");
+  // Emits one complete `kFixedRows` function body specialized on `ordered`
+  // (`order_p != nullptr` vs direct `out_bits[rel_lo + row]`). Splitting the
+  // rare direct path into a `noinline` tail-called helper keeps both loops
+  // spill-light (< 6% %rsp) with zero per-row call overhead.
+  auto emit_fixed_rows_fn = [&](LambSsaBuilder& eb, bool ordered,
+                                uint32_t direct_fn_idx) {
+    const uint8_t ea_desc = eb.AddAliasDomain("desc", /*readonly=*/true);
+    const uint8_t ea_st = eb.AddAliasDomain("state", /*readonly=*/false);
+    const uint8_t ea_in = eb.AddAliasDomain("in", /*readonly=*/true);
+    const uint8_t ea_ob = eb.AddAliasDomain("out_bits", /*readonly=*/false);
+    const uint8_t ea_on = eb.AddAliasDomain("out_nulls", /*readonly=*/false);
+    const SsaValueId edarg = eb.AddParam(SsaParam{
+        .name = "desc",
+        .type = SsaType::Ptr(ea_desc),
+        .align = alignof(void*),
+        .deref_bytes = 0U,
+        .nonnull = true,
+        .noalias = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+    const SsaValueId order_rows_p =
+        ordered ? eb.DescLoad(edarg, offsetof(Desc, order_rows),
+                              SsaType::Ptr(ea_in))
+                : kInvalidSsaValue;
+    if (ordered && direct_fn_idx != UINT32_MAX) {
+      auto ih_dir = eb.BeginIf("wrr.dir", eb.IsNullPtr(order_rows_p), {},
+                               SsaBranchHint::kUnlikely);
+      eb.Return(eb.CallInternal(direct_fn_idx, std::array{edarg}));
+      eb.EndIf(ih_dir);
+    }
+
+    const SsaValueId ec0 = eb.ConstI64(0);
+    const SsaValueId ec1 = eb.ConstI64(1);
+    const SsaValueId rows =
+        eb.DescLoad(edarg, offsetof(Desc, rows), SsaType::I64());
+    if (!reads_value) {
+      const SsaValueId nwords =
+          eb.LShr(eb.Add(rows, eb.ConstI64(63)), eb.ConstI64(6));
+      const SsaValueId on_p =
+          eb.DescLoad(edarg, offsetof(Desc, out_nulls), SsaType::Ptr(ea_on));
+      auto zl = eb.BeginLoop(SsaRegionKind::kLoopVec, "wrr.zn", ec0, nwords, {},
+                             1, 0, 0, true, false);
+      eb.StoreAt(on_p, zl.iv, ec0, 8);
+      (void)eb.EndLoop(zl, {});
+    }
+    const SsaValueId lo_base =
+        eb.DescLoad(edarg, offsetof(Desc, lo_base), SsaType::I64());
+    const SsaValueId vals =
+        reads_value
+            ? eb.DescLoad(edarg, offsetof(Desc, vals), SsaType::Ptr(ea_in))
+            : kInvalidSsaValue;
+    const SsaValueId nulls =
+        has_nulls
+            ? eb.DescLoad(edarg, offsetof(Desc, nulls), SsaType::Ptr(ea_in))
+            : kInvalidSsaValue;
+
+    const SsaValueId est_in =
+        eb.DescLoad(edarg, offsetof(Desc, state), SsaType::Ptr(ea_st));
+    const SsaValueId init_wlo =
+        eb.Load(eb.Gep(est_in, eb.ConstI64(offsetof(State, win_lo)), 1),
+                SsaType::I64(), 8);
+    const SsaValueId init_whi =
+        eb.Load(eb.Gep(est_in, eb.ConstI64(offsetof(State, win_hi)), 1),
+                SsaType::I64(), 8);
+
+    auto body = [&](SsaValueId row, const vector<SsaValueId>& s)
+        -> pair<SsaValueId, vector<SsaValueId>> {
+      const SsaValueId cur_lo = s[0];
+      const SsaValueId prev_lo = s[1];
+      const SsaValueId prev_hi = s[2];
+      // Load cold descriptor fields inside the loop (with `deref_bytes = 0` on
+      // `edarg`) so LICM keeps `edarg` pinned in 1 register and loads directly
+      // from `desc` instead of spilling 5 scalars to `(%rsp)`.
+      const SsaValueId m_val =
+          eb.DescLoad(edarg, offsetof(Desc, m), SsaType::I64());
+      const SsaValueId frame_span =
+          eb.DescLoad(edarg, offsetof(Desc, frame_span), SsaType::I64());
+      const SsaValueId wlo = emit_clamp_i64(eb, cur_lo, m_val);
+      // Caller guarantees `sd <= ed` (`frame_span >= 1`), so `whi >= wlo`.
+      const SsaValueId whi =
+          emit_clamp_i64(eb, eb.Add(cur_lo, frame_span), m_val);
+      SsaValueId cnt = eb.Sub(whi, wlo);
+      SsaValueId sum = kInvalidSsaValue;
+      if (has_nulls || reads_value) {
+        const SsaValueId jump = eb.ICmp(SsaCmpPred::kULt, prev_hi, wlo);
+        const SsaValueId lo0 = eb.Select(jump, wlo, prev_lo);
+        const SsaValueId hi0 = eb.Select(jump, wlo, prev_hi);
+        vector<SsaValueId> acc;
+        for (size_t k = 3; k < s.size(); ++k) {
+          const SsaType kty = eb.Program().insts[s[k]].type;
+          acc.push_back(eb.Select(jump, eb.ConstI(kty, 0), s[k]));
+        }
+        auto slide = [&](SsaValueId lo, SsaValueId hi,
+                         const vector<SsaValueId>& init, bool is_add,
+                         const char* tag) {
+          auto step = [&](SsaValueId x, SsaValueId delta) {
+            return is_add ? eb.Add(x, delta) : eb.Sub(x, delta);
+          };
+          auto sl = eb.BeginLoop(SsaRegionKind::kLoopVec, tag, lo, hi, init, 1,
+                                 0, 0, true, true);
+          vector<SsaValueId> next;
+          SsaValueId valid = kInvalidSsaValue;
+          if (has_nulls) {
+            valid = eb.Not(eb.LoadBit(nulls, sl.iv, 1, false));
+            next.push_back(step(sl.carried[0], eb.ZExt(valid, SsaType::I64())));
+          }
+          if (reads_value) {
+            SsaValueId v = kInvalidSsaValue;
+            if (valid == kInvalidSsaValue) {
+              v = eb.LoadAt(vals, sl.iv, SsaType::I64(), 8);
+            } else {
+              auto ih_lv =
+                  eb.BeginIf("wrr.lv", valid, std::array{SsaType::I64()});
+              eb.BeginElse(
+                  ih_lv, std::array{eb.LoadAt(vals, sl.iv, SsaType::I64(), 8)});
+              v = eb.EndIf(ih_lv, std::array{ec0})[0];
+            }
+            next.push_back(
+                step(sl.carried[next.size()], eb.SExt(v, SsaType::I128())));
+          }
+          return eb.EndLoop(sl, next);
+        };
+        const auto added = slide(hi0, whi, acc, true, "wrr.add");
+        const auto after = slide(lo0, wlo, added, false, "wrr.sub");
+        if (has_nulls) cnt = after[0];
+        if (reads_value) sum = after.back();
+      }
+      SsaValueId is_null = eb.ConstBool(false);
+      SsaValueId value = cnt;
+      if (reads_value) {
+        is_null = eb.ICmp(SsaCmpPred::kEq, cnt, ec0);
+        const SsaValueId sum64 = eb.Trunc(sum, SsaType::I64());
+        if (kind == WindowFixedRowsKind::kSumInt) {
+          auto ih_ok = eb.BeginIf(
+              "wrr.ok",
+              eb.ICmp(SsaCmpPred::kNe, eb.SExt(sum64, SsaType::I128()), sum),
+              {}, SsaBranchHint::kUnlikely);
+          eb.Return(ec0);
+          eb.EndIf(ih_ok);
+          value = sum64;
+        } else {
+          // Single-branch exact check for `sum in [-2^53, +2^53]`:
+          // `hi_diff == 0` iff `sext(sum64) == sum`, and
+          // `((|sum64| - (sum64 != 0)) >> 53) == 0` iff `|sum64| <= 2^53`.
+          // Zero 64-bit `movabs` bounds and a single `wrr.ok` branch.
+          const SsaValueId sum_hi = eb.Trunc(
+              eb.LShr(sum, eb.ConstI(SsaType::I128(), 64)), SsaType::I64());
+          const SsaValueId sign = eb.AShr(sum64, eb.ConstI64(63));
+          const SsaValueId hi_diff = eb.Xor(sum_hi, sign);
+          const SsaValueId mag = eb.Sub(eb.Xor(sum64, sign), sign);
+          const SsaValueId nz =
+              eb.ZExt(eb.ICmp(SsaCmpPred::kNe, sum64, ec0), SsaType::I64());
+          const SsaValueId mag_hi = eb.LShr(eb.Sub(mag, nz), eb.ConstI64(53));
+          auto ih_ok = eb.BeginIf(
+              "wrr.ok", eb.ICmp(SsaCmpPred::kNe, eb.Or(hi_diff, mag_hi), ec0),
+              {}, SsaBranchHint::kUnlikely);
+          eb.Return(ec0);
+          eb.EndIf(ih_ok);
+          const SsaValueId avg = eb.FDiv(eb.SIToFP(sum64, SsaType::F64()),
+                                         eb.SIToFP(cnt, SsaType::F64()));
+          value = eb.Select(is_null, ec0, eb.BitCast(avg, SsaType::I64()));
+        }
+      }
+      vector<SsaValueId> now{eb.Add(cur_lo, ec1), wlo, whi};
+      if (has_nulls) now.push_back(cnt);
+      if (reads_value) now.push_back(sum);
+      const SsaValueId dst =
+          ordered ? order_at(eb,
+                             eb.DescLoad(edarg, offsetof(Desc, order_rows),
+                                         SsaType::Ptr(ea_in)),
+                             row)
+                  : row;
+      eb.StoreAt(
+          eb.DescLoad(edarg, offsetof(Desc, out_rows), SsaType::Ptr(ea_ob)),
+          dst, value, 8);
+      return {is_null, now};
+    };
+
+    vector<SsaValueId> inits{lo_base, init_wlo, init_whi};
+    if (has_nulls) {
+      inits.push_back(
+          eb.Load(eb.Gep(est_in, eb.ConstI64(offsetof(State, cnt)), 1),
+                  SsaType::I64(), 8));
+    }
+    if (reads_value) {
+      const SsaValueId slo =
+          eb.Load(eb.Gep(est_in, eb.ConstI64(offsetof(State, sum_lo)), 1),
+                  SsaType::I64(), 8);
+      const SsaValueId shi =
+          eb.Load(eb.Gep(est_in, eb.ConstI64(offsetof(State, sum_hi)), 1),
+                  SsaType::I64(), 8);
+      const SsaValueId sum128 = eb.Or(eb.ZExt(slo, SsaType::I128()),
+                                      eb.Shl(eb.ZExt(shi, SsaType::I128()),
+                                             eb.ConstI(SsaType::I128(), 64)));
+      inits.push_back(sum128);
+    }
+    const size_t sum_at = has_nulls ? 4U : 3U;
+
+    vector<SsaValueId> res;
+    if (!reads_value) {
+      auto rl = eb.BeginLoop(SsaRegionKind::kLoopVec, "wrr", ec0, rows, inits,
+                             1, 0, 0, true, true);
+      auto [nl, nxt] = body(rl.iv, rl.carried);
+      (void)nl;
+      res = eb.EndLoop(rl, nxt);
+    } else {
+      res = emit_bitmask_loop_lazy(
+          eb, ec0, rows,
+          [&] {
+            return eb.DescLoad(edarg, offsetof(Desc, out_nulls),
+                               SsaType::Ptr(ea_on));
+          },
+          ec0, inits, "wrr", body, /*inline_tail_flush=*/true);
+    }
+
+    const SsaValueId est_out =
+        eb.DescLoad(edarg, offsetof(Desc, state), SsaType::Ptr(ea_st));
+    eb.Store(eb.Gep(est_out, eb.ConstI64(offsetof(State, win_lo)), 1), res[1],
+             8);
+    eb.Store(eb.Gep(est_out, eb.ConstI64(offsetof(State, win_hi)), 1), res[2],
+             8);
+    eb.Store(eb.Gep(est_out, eb.ConstI64(offsetof(State, cnt)), 1),
+             has_nulls ? res[3] : eb.Sub(res[2], res[1]), 8);
+    if (reads_value) {
+      const SsaValueId slo = eb.Trunc(res[sum_at], SsaType::I64());
+      const SsaValueId shi = eb.Trunc(
+          eb.LShr(res[sum_at], eb.ConstI(SsaType::I128(), 64)), SsaType::I64());
+      eb.Store(eb.Gep(est_out, eb.ConstI64(offsetof(State, sum_lo)), 1), slo,
+               8);
+      eb.Store(eb.Gep(est_out, eb.ConstI64(offsetof(State, sum_hi)), 1), shi,
+               8);
+    }
+    eb.Return(ec1);
+  };
+
+  LambSsaBuilder db("wrr.direct", SsaType::I64(), "tinylamb.win_rows.direct");
+  db.Program().is_internal = true;
+  db.Program().no_inline = true;
+  emit_fixed_rows_fn(db, /*ordered=*/false, UINT32_MAX);
+  const uint32_t direct_fn_idx = b.AddHelper(std::move(db).Finish());
+
+  emit_fixed_rows_fn(b, /*ordered=*/true, direct_fn_idx);
+  return std::move(b).Finish();
+}
+
 CompiledModPtr EmitWindowKernelModule(uint8_t slot, JitCompileTier tier) {
   if (slot >= kWinSlotCount) return nullptr;
   InitializeLlvm();
   const char* tag = kWinKernelTags[slot];
-  IrUnit u(tag);
-  CodegenBuilder cb(u);
   using K = JitWindowStage::Kernel;
   const K kernel = slot < 4U    ? static_cast<K>(slot)
                    : slot < 8U  ? K::kDoubleScan
@@ -1305,10 +3210,17 @@ CompiledModPtr EmitWindowKernelModule(uint8_t slot, JitCompileTier tier) {
   const auto frame_slot = static_cast<uint8_t>(slot < 4U    ? 0U
                                                : slot < 12U ? (slot - 4U) & 3U
                                                             : slot - 11U);
-  if (!cb.EmitWindowKernel(kernel, tier, frame_slot)) return nullptr;
-  return u.Compile(tag, tier,
-                   kernel == K::kBoundary ? JitPipelineShape::kExplicitVec
-                                          : JitPipelineShape::kScalar);
+  const auto feats = tier != JitCompileTier::kTierD
+                         ? TryGetHostTargetFeaturesLE()
+                         : std::nullopt;
+  const uint8_t simd_w =
+      static_cast<uint8_t>(feats ? SimdLaneWidth64(*feats) : 1U);
+  auto prog = BuildWindowKernelSsa(kernel, frame_slot, simd_w);
+  if (!prog) return nullptr;
+  LambSsaOptOptions opt;
+  opt.target_vec_lanes_64 = simd_w;
+  opt.enable_micro_buffer = false;
+  return CompileLambSsaProgram(*prog, tier, tag, opt);
 }
 
 LazyKernelFamily& WindowKernels() {
@@ -1333,1145 +3245,6 @@ void* AcquireWindowKernel(JitWindowStage::Kernel kernel,
 }
 }  // namespace
 
-namespace jit_detail {
-bool CodegenBuilder::EmitWindowKernel(JitWindowStage::Kernel kernel,
-                                      JitCompileTier tier, uint8_t frame_slot) {
-  using enum JitWindowStage::Kernel;
-  auto load8 = [&](Ty* ty, Val* base, Val* off) {
-    return u.b.CreateAlignedLoad(ty, IGep(u, u.i8, base, off), llvm::Align(1));
-  };
-  auto order_at = [&](Val* order, Val* i) -> Val* {
-    return u.Z64(u.LoadAt(u.i32, order, i, alignof(uint32_t)));
-  };
-  // Runs the rest of the function only when `cond` holds.
-  auto return_unless = [&](LFn* /*fn*/, Val* cond) {
-    EmitIfThen(
-        u, u.Not(cond), "win.skip", [&] { u.b.CreateRetVoid(); },
-        u.UnlikelyWeights());
-  };
-  // Flat single-level loop that accumulates per-row `i1` bits in an SSA `i64`
-  // register and flushes each 64-bit word (or final partial word, zero-padded
-  // in high bits) once with zero load-modify-store.
-  auto emit_bitmask_loop = [&](LFn* fn, Val* start, Val* end, Val* out_mask,
-                               Val* out_word_base, llvm::ArrayRef<Val*> inits,
-                               const string& tag,
-                               auto&& row_fn) -> vector<Val*> {
-    Val* count = u.Sub(end, start);
-    vector<Val*> loop_inits;
-    loop_inits.reserve(inits.size() + 1U);
-    loop_inits.push_back(u.I64(0));
-    loop_inits.insert(loop_inits.end(), inits.begin(), inits.end());
-    const auto res = EmitLoopRegion<1U>(
-        fn, u.I64(0), count, loop_inits, tag,
-        [&](Val* k, const auto& st) -> vector<Val*> {
-          vector<Val*> cur_st(st.begin() + 1, st.end());
-          auto [bit, nxt_st] = row_fn(u.Add(start, k), cur_st);
-          Val* bpos = u.And(k, u.I64(63));
-          Val* w1 = u.Or(st[0], u.Shl(u.Z64(bit), bpos));
-          Val* k1 = u.b.CreateAdd(k, u.I64(1), "", true);
-          Val* flush = u.Or(u.Eq(bpos, u.I64(63)), u.Eq(k1, count));
-          EmitIfThen(
-              u, flush, (tag + ".fl").c_str(),
-              [&] {
-                u.StoreAt(u.i64, w1, out_mask,
-                          u.Add(out_word_base, u.LShr(k, u.I64(6))),
-                          alignof(uint64_t), true);
-              },
-              u.UnlikelyWeights());
-          vector<Val*> out_st;
-          out_st.reserve(nxt_st.size() + 1U);
-          out_st.push_back(u.Sel(flush, u.I64(0), w1));
-          out_st.insert(out_st.end(), nxt_st.begin(), nxt_st.end());
-          return out_st;
-        },
-        /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-    return vector<Val*>(res.begin() + 1, res.end());
-  };
-
-  if (kernel == kBoundary) {
-    // tinylamb_win_boundary_mask(desc): Word64 bitmask, bit[0] = 1,
-    // bit[i] = (key[i] != key[i - 1]).
-    using Desc = WinBoundaryDesc;
-    LFn* fn = OpenDescFn(u.void_ty, kWinBoundarySym, sizeof(Desc), tier);
-    Val* darg = fn->getArg(0);
-    auto field = [&](auto Desc::* m) { return DescField(darg, m); };
-    Val* keys = field(&Desc::keys);
-    Val* order = field(&Desc::order);
-    Val* n = field(&Desc::n);
-    Val* stride = field(&Desc::stride);
-    Val* width = field(&Desc::cmp_width);
-    Val* out_mask = field(&Desc::out_mask);
-    Val* unordered = IsNullP(u, order);
-    return_unless(fn, u.Ne(n, u.I64(0)));
-    auto key_ptr = [&](Val* i) -> Val* {
-      Val* row = u.IfElse(
-          unordered, "wb.ord", [&]() -> Val* { return i; },
-          [&]() -> Val* { return order_at(order, i); });
-      return Gep(u, u.i8, keys, u.Mul(row, stride));
-    };
-    BB* done = u.BB(fn, "wb.done");
-    auto scan = [&](const string& tag, auto&& key_of, auto&& differs) {
-      Val* init_k = key_of(key_ptr(u.I64(0)));
-      emit_bitmask_loop(
-          fn, u.I64(0), n, out_mask, u.I64(0), {init_k}, tag,
-          [&](Val* i, const vector<Val*>& prev) -> pair<Val*, vector<Val*>> {
-            Val* q = u.Add(i, u.I64(12));
-            EmitPrefetch(u, key_ptr(u.Sel(u.Ult(q, n), q, i)), false);
-            Val* cur = key_of(key_ptr(i));
-            Val* bit = u.Or(u.Eq(i, u.I64(0)), differs(prev[0], cur));
-            return {bit, {cur}};
-          });
-      Br(u, done);
-    };
-    auto as_word = [&](Val* p) -> Val* {
-      return u.b.CreateAlignedLoad(u.i64, p, llvm::Align(1));
-    };
-    auto as_ptr = [](Val* p) -> Val* { return p; };
-    auto ne = [&](Val* a, Val* b) -> Val* { return u.Ne(a, b); };
-    BB* zero_bb = u.BB(fn, "wb.cw0");
-    BB* word_bb = u.BB(fn, "wb.w8");
-    BB* pair_bb = u.BB(fn, "wb.w16");
-    BB* any_bb = u.BB(fn, "wb.gen");
-    auto* sw = u.b.CreateSwitch(width, any_bb, 3);
-    sw->addCase(u.I64(0), zero_bb);
-    sw->addCase(u.I64(8), word_bb);
-    sw->addCase(u.I64(16), pair_bb);
-
-    SetIP(u, zero_bb);
-    u.StoreAt(u.i64, u.I64(1), out_mask, u.I64(0), alignof(uint64_t), true);
-    Val* nwords = u.LShr(u.Add(n, u.I64(63)), u.I64(6));
-    EmitLoopRegion<1U>(fn, u.I64(1), nwords, {}, "wb.z",
-                       [&](Val* wi, const auto&) -> vector<Val*> {
-                         u.StoreAt(u.i64, u.I64(0), out_mask, wi,
-                                   alignof(uint64_t), true);
-                         return {};
-                       });
-    Br(u, done);
-
-    SetIP(u, word_bb);
-    const auto feats = TryGetHostTargetFeaturesLE();
-    const unsigned w = feats ? SimdLaneWidth64(*feats) : 1U;
-    if (w >= 2U && (64U % w) == 0U) {
-      BB* dense = u.BB(fn, "wb.w8dir");
-      BB* rows = u.BB(fn, "wb.w8t");
-      CBr(u, u.And(unordered, u.Eq(stride, u.I64(8))), dense, rows);
-      SetIP(u, dense);
-      Val* w0_end = u.Sel(u.Ult(n, u.I64(64)), n, u.I64(64));
-      Val* k0 = u.LoadAt(u.i64, keys, u.I64(0), alignof(uint64_t), true);
-      emit_bitmask_loop(
-          fn, u.I64(0), w0_end, out_mask, u.I64(0), {k0}, "wb.dv0",
-          [&](Val* i, const vector<Val*>& prev) -> pair<Val*, vector<Val*>> {
-            Val* cur = u.LoadAt(u.i64, keys, i, alignof(uint64_t), true);
-            return {u.Or(u.Eq(i, u.I64(0)), u.Ne(prev[0], cur)), {cur}};
-          });
-      Val* full_end = u.And(n, u.I64(~uint64_t{63}));
-      Ty* bits_ty = u.b.getIntNTy(w);
-      EmitWord64LoopRegion(
-          fn, u.I64(64), full_end, {}, "wb.dv8",
-          [&](Val* blk, Val* word_idx, const auto&) -> vector<Val*> {
-            Val* word = u.I64(0);
-            for (unsigned k = 0; k < 64U; k += w) {
-              Val* pos = u.Add(blk, u.I64(k));
-              Val* cmp =
-                  u.Ne(EmitLaneLoad(w, u.i64, keys, u.Sub(pos, u.I64(1))),
-                       EmitLaneLoad(w, u.i64, keys, pos));
-              Val* lane_bits = u.Z64(BCast(u, cmp, bits_ty));
-              word =
-                  k == 0U ? lane_bits : u.Or(word, u.Shl(lane_bits, u.I64(k)));
-            }
-            u.StoreAt(u.i64, word, out_mask, word_idx, alignof(uint64_t), true);
-            return {};
-          });
-      Val* tail_start = u.Sel(u.b.CreateICmpUGT(n, u.I64(64)), full_end, n);
-      BB* tail_bb = u.BB(fn, "wb.dvt_go");
-      CBr(u, u.Ult(tail_start, n), tail_bb, done);
-      SetIP(u, tail_bb);
-      Val* tprev = u.LoadAt(u.i64, keys, u.Sub(tail_start, u.I64(1)),
-                            alignof(uint64_t), true);
-      emit_bitmask_loop(
-          fn, tail_start, n, out_mask, u.LShr(tail_start, u.I64(6)), {tprev},
-          "wb.dvt",
-          [&](Val* i, const vector<Val*>& prev) -> pair<Val*, vector<Val*>> {
-            Val* cur = u.LoadAt(u.i64, keys, i, alignof(uint64_t), true);
-            return {u.Ne(prev[0], cur), {cur}};
-          });
-      Br(u, done);
-      SetIP(u, rows);
-    }
-    scan("wb.t8", as_word, ne);
-
-    SetIP(u, pair_bb);
-    auto* v16i8 = VecTy(u.i8, 16U);
-    scan(
-        "wb.l16",
-        [&](Val* p) -> Val* {
-          return u.b.CreateAlignedLoad(v16i8, p, llvm::Align(1));
-        },
-        [&](Val* a, Val* b) { return OrRed(u, u.Ne(a, b)); });
-
-    SetIP(u, any_bb);
-    scan("wbg", as_ptr, [&](Val* a, Val* b) -> Val* {
-      auto diff = [&](Ty* ty, Val* off) -> Val* {
-        return u.Z64(u.Xor(load8(ty, a, off), load8(ty, b, off)));
-      };
-      auto fold = [&](unsigned step, Ty* ty, Val* end, Val* init) {
-        return EmitLoopRegion(
-            step, fn, u.I64(0), end, {init}, step == 1U ? "kn.b" : "kn.v",
-            [&](Val* off, const auto& acc) -> vector<Val*> {
-              return {u.Or(acc[0], diff(ty, off))};
-            },
-            /*nuw_step=*/true, /*disable_vec_unroll=*/true)[0];
-      };
-      Val* bits = u.IfElse(
-          u.Ult(width, u.I64(8)), "kn",
-          [&]() -> Val* { return fold(1U, u.i8, width, u.I64(0)); },
-          [&]() -> Val* {
-            Val* last = u.Sub(width, u.I64(8));
-            return fold(8U, u.i64, last, diff(u.i64, last));
-          });
-      return u.Ne(bits, u.I64(0));
-    });
-
-    SetIP(u, done);
-    u.b.CreateRetVoid();
-    if (tier != JitCompileTier::kTierD) {
-      TagDisjointMemOps(
-          fn, "tinylamb.win_boundary",
-          {{"desc", {darg}}, {"in", {keys, order}}, {"out_mask", {out_mask}}});
-    }
-    return true;
-  }
-
-  if (kernel == kRank) {
-    // tinylamb_win_rank(desc, state): branchless ROW_NUMBER / RANK /
-    // DENSE_RANK / whole-partition COUNT(*) over Word64 boundary masks (never
-    // emits NULLs).
-    using Desc = WinRankDesc;
-    using State = WindowRankState;
-    LFn* fn =
-        OpenDescFn(u.void_ty, kWinRankSym, sizeof(Desc), tier, sizeof(State));
-    Val* darg = fn->getArg(0);
-    auto field = [&](auto Desc::* m) { return DescField(darg, m); };
-    Val* st = fn->getArg(1);
-    Val* order = field(&Desc::order);
-    Val* part_mask = field(&Desc::part_mask);
-    Val* peer_mask = field(&Desc::peer_mask);
-    Val* lo = field(&Desc::lo);
-    Val* hi = field(&Desc::hi);
-    Val* flags = field(&Desc::mode_flags);
-    Val* out_ints = field(&Desc::out_ints);
-    return_unless(fn, u.Ult(lo, hi));
-    Val* mode = u.And(flags, u.I64(3));
-    Val* whole = DescField(st, &State::whole_val);
-    Val* resumed = u.Ne(u.And(flags, u.I64(256)), u.I64(0));
-    const auto res = EmitLoopRegion<1U>(
-        fn, lo, hi,
-        {DescField(st, &State::base), DescField(st, &State::head),
-         DescField(st, &State::dense)},
-        "wr", [&](Val* i, const auto& s) -> vector<Val*> {
-          Val* fresh = u.Not(u.And(resumed, u.Eq(i, lo)));
-          Val* is_part = u.And(
-              fresh, EmitLaneNulls(1U, part_mask, i, /*maybe_absent=*/true));
-          Val* is_peer = u.And(
-              fresh, EmitLaneNulls(1U, peer_mask, i, /*maybe_absent=*/true));
-          Val* base = u.Sel(is_part, i, s[0]);
-          Val* head = u.Sel(u.Or(is_part, is_peer), i, s[1]);
-          Val* dense = u.Sel(is_part, u.I64(1), u.Add(s[2], u.Z64(is_peer)));
-          Val* number = u.Add(u.Sub(i, base), u.I64(1));
-          Val* rank = u.Add(u.Sub(head, base), u.I64(1));
-          Val* value = u.Sel(u.Ult(mode, u.I64(2)),
-                             u.Sel(u.Eq(mode, u.I64(0)), number, rank),
-                             u.Sel(u.Eq(mode, u.I64(2)), dense, whole));
-          u.StoreAt(u.i64, value, out_ints, order_at(order, i), 8);
-          return {base, head, dense};
-        });
-    u.Store(res[0], FieldPtr(st, &State::base));
-    u.Store(res[1], FieldPtr(st, &State::head));
-    u.Store(res[2], FieldPtr(st, &State::dense));
-    u.b.CreateRetVoid();
-    if (tier != JitCompileTier::kTierD) {
-      TagDisjointMemOps(fn, "tinylamb.win_rank",
-                        {{"desc", {darg}},
-                         {"state", {st}},
-                         {"in", {order, part_mask, peer_mask}},
-                         {"out_ints", {out_ints}}});
-    }
-    return true;
-  }
-
-  struct Column {
-    Val* offset;
-    Val* null_byte;
-    Val* null_mask;
-  };
-  auto column = [&](Val* offset, Val* null_bit) -> Column {
-    return {offset, u.LShr(null_bit, u.I64(3)),
-            Trunc(u, u.Shl(u.I64(1), u.And(null_bit, u.I64(7))), u.i8)};
-  };
-  auto is_null_row = [&](const Column& c, Val* row) {
-    return u.Ne(u.And(load8(u.i8, row, c.null_byte), c.null_mask), I8(u, 0));
-  };
-
-  if (kernel == kNav) {
-    // tinylamb_win_nav(desc): LAG/LEAD with chunk-local Word64 `out_nulls`.
-    using Desc = WinNavDesc;
-    LFn* fn = OpenDescFn(u.void_ty, kWinNavSym, sizeof(Desc), tier);
-    Val* darg = fn->getArg(0);
-    auto field = [&](auto Desc::* m) { return DescField(darg, m); };
-    Val* row_ptrs = field(&Desc::row_ptrs);
-    Val* order = field(&Desc::order);
-    const Column col =
-        column(field(&Desc::col_off), field(&Desc::null_bit_idx));
-    Val* base = field(&Desc::base);
-    Val* part_end = field(&Desc::part_end);
-    Val* lo = field(&Desc::lo);
-    Val* hi = field(&Desc::hi);
-    Val* distance = field(&Desc::nav_offset);
-    Val* flags = field(&Desc::flags);
-    Val* def_bits = field(&Desc::default_bits);
-    Val* out_bits = field(&Desc::out_bits);
-    Val* out_nulls = field(&Desc::out_nulls);
-    return_unless(fn, u.Ult(lo, hi));
-    Val* is_lag = u.Ne(u.And(flags, u.I64(1)), u.I64(0));
-    Val* def_null = u.Ne(u.And(flags, u.I64(2)), u.I64(0));
-    Val* loaded_row = nullptr;
-    emit_bitmask_loop(
-        fn, lo, hi, out_nulls, u.I64(0), {}, "wn",
-        [&](Val* i, const vector<Val*>&) -> pair<Val*, vector<Val*>> {
-          Val* in_def = u.Sel(is_lag, u.Ult(u.Sub(i, base), distance),
-                              u.Ule(u.Sub(part_end, i), distance));
-          BB* b_def = u.BB(fn, "wn.d");
-          BB* b_in = u.BB(fn, "wn.i");
-          BB* b_j = u.BB(fn, "wn.j");
-          CBr(u, in_def, b_def, b_in);
-          SetIP(u, b_def);
-          Val* dv = u.Sel(def_null, u.I64(0), def_bits);
-          Br(u, b_j);
-          SetIP(u, b_in);
-          Val* src_i = u.Sel(is_lag, u.Sub(i, distance), u.Add(i, distance));
-          Val* row = u.LoadAt(u.ptr, row_ptrs, order_at(order, src_i), 8);
-          loaded_row = row;
-          Val* rn = is_null_row(col, row);
-          Val* rv = u.Sel(rn, u.I64(0), load8(u.i64, row, col.offset));
-          Br(u, b_j);
-          SetIP(u, b_j);
-          Val* bits = u.Phi2(u.i64, dv, b_def, rv, b_in);
-          Val* nl = u.Phi2(u.i1, def_null, b_def, rn, b_in);
-          u.StoreAt(u.i64, bits, out_bits, order_at(order, i), 8);
-          return {nl, {}};
-        });
-    u.b.CreateRetVoid();
-    if (tier != JitCompileTier::kTierD) {
-      TagDisjointMemOps(fn, "tinylamb.win_nav",
-                        {{"desc", {darg}},
-                         {"row_ptrs", {row_ptrs}},
-                         {"order", {order}},
-                         {"row", {loaded_row}},
-                         {"out_bits", {out_bits}},
-                         {"out_nulls", {out_nulls}}});
-    }
-    return true;
-  }
-
-  if (kernel == kDoubleScan || kernel == kDabaExtremum) {
-    // P2-3: unified 4-frame compiled scan (`kRowsUnbounded`, `kRangeUnbounded`,
-    // `kWholePartition`, `kRowsBounded` DABA Two-Stack) for:
-    //  - `kDoubleScan`: SUM/AVG(DOUBLE) via Knuth TwoSum + lazy `ExactF64Sum`
-    //    (modes 0/1/2) or TwoSum-only DABA with bailout (mode 3). Returns
-    //    UINT64_MAX on `ExactF64Sum` OOM, 0 on TwoSum bailout, 1 on success.
-    //  - `kDabaExtremum`: MIN/MAX(INT64/DOUBLE) with strict ordered compares
-    //    preserving leftmost -0.0/+0.0; returns 0 on DOUBLE NaN, 1 on success.
-    using Desc = WinScanDesc;
-    if (frame_slot >= 4U) return false;
-    const bool is_dbl_scan = kernel == kDoubleScan;
-    const bool is_bounded = frame_slot == 3U;
-    const bool is_range = frame_slot == 1U;
-    const size_t st_bytes =
-        is_dbl_scan ? sizeof(WindowDoubleState) : sizeof(WindowDabaState);
-    const char* sym = kWinKernelSyms[(is_dbl_scan ? 4U : 8U) + frame_slot];
-    LFn* fn = OpenDescFn(u.i64, sym, is_bounded ? 0U : sizeof(Desc), tier,
-                         st_bytes, /*deref_state=*/!is_bounded);
-    Val* darg = fn->getArg(0);
-    Val* st = fn->getArg(1);
-    auto field = [&](auto Desc::* m) { return DescField(darg, m); };
-    vector<const Val*> in_bases, front_bases, back_bases, out_bits_bases;
-    auto push_v = [](Val* v, vector<const Val*>& dst) -> Val* {
-      if (v != nullptr) dst.push_back(v);
-      return v;
-    };
-    Val* vals = is_bounded ? nullptr : push_v(field(&Desc::vals), in_bases);
-    Val* nulls = is_bounded ? nullptr : push_v(field(&Desc::nulls), in_bases);
-    Val* order_p =
-        is_bounded ? nullptr : push_v(field(&Desc::order_p), in_bases);
-    Val* peer_mask =
-        is_range ? push_v(field(&Desc::peer_mask), in_bases) : nullptr;
-    Val* out_bits =
-        is_bounded ? nullptr : push_v(field(&Desc::out_bits), out_bits_bases);
-    Val* out_nulls = field(&Desc::out_nulls);
-    Val* peer_base = is_range ? field(&Desc::peer_base) : nullptr;
-    Val* rel_lo = field(&Desc::rel_lo);
-    Val* rel_hi = field(&Desc::rel_hi);
-    auto ld_vals = [&]() -> Val* {
-      return vals ? vals : push_v(field(&Desc::vals), in_bases);
-    };
-    auto ld_nulls = [&]() -> Val* {
-      return nulls ? nulls : push_v(field(&Desc::nulls), in_bases);
-    };
-    auto ld_order_p = [&]() -> Val* {
-      return order_p ? order_p : push_v(field(&Desc::order_p), in_bases);
-    };
-    auto ld_front = [&]() -> Val* {
-      return push_v(field(&Desc::front), front_bases);
-    };
-    auto ld_back = [&]() -> Val* {
-      return push_v(field(&Desc::back), back_bases);
-    };
-    auto ld_out_bits = [&]() -> Val* {
-      return out_bits ? out_bits
-                      : push_v(field(&Desc::out_bits), out_bits_bases);
-    };
-    Val* mf = is_bounded ? nullptr : field(&Desc::mode_flags);
-    auto ld_subkind = [&]() -> Val* {
-      Val* mfv = mf ? mf : field(&Desc::mode_flags);
-      return u.And(u.LShr(mfv, u.I64(2)), u.I64(3));
-    };
-    Val* subkind = is_bounded ? nullptr : ld_subkind();
-    Val* has_order = order_p ? IsNotNullP(u, order_p) : nullptr;
-    Val* has_peer = is_range ? IsNotNullP(u, peer_mask) : nullptr;
-    Ty* f64 = u.b.getDoubleTy();
-
-    // `kDoubleScan` state pointers/flags; `kDabaExtremum` kind flags.
-    Val* is_avg =
-        (!is_dbl_scan || is_bounded) ? nullptr : u.Ne(subkind, u.I64(0));
-    Val* ext_is_dbl =
-        (is_dbl_scan || is_bounded) ? nullptr : Uge(u, subkind, u.I64(2));
-    Val* ext_is_max = (is_dbl_scan || is_bounded)
-                          ? nullptr
-                          : u.Ne(u.And(subkind, u.I64(1)), u.I64(0));
-    Val* dflags = (is_dbl_scan && !is_bounded)
-                      ? DescField(st, &WindowDoubleState::flags)
-                      : static_cast<Val*>(nullptr);
-    Val* allow_ts = (is_dbl_scan && !is_bounded)
-                        ? u.Ne(u.And(dflags, u.I64(1)), u.I64(0))
-                        : static_cast<Val*>(nullptr);
-    Val* init_exact = (is_dbl_scan && !is_bounded)
-                          ? u.Ne(u.And(dflags, u.I64(2)), u.I64(0))
-                          : BFalse(u);
-    auto get_is_avg = [&]() -> Val* {
-      if (!is_dbl_scan) return BFalse(u);
-      return is_avg ? is_avg : u.Ne(ld_subkind(), u.I64(0));
-    };
-    auto get_allow_ts = [&]() -> Val* {
-      if (!is_dbl_scan) return BFalse(u);
-      return allow_ts ? allow_ts
-                      : u.Ne(u.And(DescField(st, &WindowDoubleState::flags),
-                                   u.I64(1)),
-                             u.I64(0));
-    };
-    Val* exact_ptr = (is_dbl_scan && !is_bounded)
-                         ? DescField(st, &WindowDoubleState::exact_sum)
-                         : static_cast<Val*>(nullptr);
-    Val* init_whi =
-        frame_slot != 2U
-            ? static_cast<Val*>(nullptr)
-            : (is_dbl_scan ? DescField(st, &WindowDoubleState::win_hi)
-                           : DescField(st, &WindowDabaState::win_hi));
-    Val* init_a_val =
-        is_bounded ? static_cast<Val*>(nullptr)
-                   : (is_dbl_scan ? DescField(st, &WindowDoubleState::sum_bits)
-                                  : DescField(st, &WindowDabaState::ext_bits));
-    Val* init_a_cnt =
-        is_bounded ? static_cast<Val*>(nullptr)
-                   : (is_dbl_scan ? DescField(st, &WindowDoubleState::cnt)
-                                  : DescField(st, &WindowDabaState::has_val));
-
-    const bool needs_bail = !is_dbl_scan || is_bounded;
-    BB* bail = needs_bail ? u.BB(fn, "ws.bail") : nullptr;
-    auto require = [&](Val* ok) { EmitBailIf(fn, u.Not(ok), bail, "ws.ok"); };
-    auto dst_of = [&](Val* rel) -> Val* {
-      Val* op = ld_order_p();
-      Val* ho = has_order ? has_order : IsNotNullP(u, op);
-      return u.IfElse(
-          ho, "ws.o", [&]() -> Val* { return order_at(op, rel); },
-          [&]() -> Val* { return rel; });
-    };
-    auto clamp_m = [&](Val* x, Val* m_val) {
-      return EmitClampI64(u, x, m_val);
-    };
-    auto read_elem = [&](Val* idx) -> pair<Val*, Val*> {
-      Val* valid =
-          u.Not(EmitLaneNulls(1U, ld_nulls(), idx, /*maybe_absent=*/true));
-      Val* v = u.IfElse(
-          valid, "ws.lv",
-          [&]() -> Val* {
-            Val* raw = u.LoadAt(u.i64, ld_vals(), idx, alignof(uint64_t), true);
-            if (!is_dbl_scan) {
-              Val* f = BCast(u, raw, f64);
-              Val* nan = u.And(ext_is_dbl, u.b.CreateFCmpUNO(f, f));
-              require(u.Not(nan));
-            }
-            return raw;
-          },
-          [&]() -> Val* { return u.I64(0); });
-      return {v, u.Z64(valid)};
-    };
-    auto round_exact = [&]() -> Val* {
-      const auto rmem = HelperMemoryEffects(MR::Ref, MR::Ref, MR::Ref);
-      auto* callee = u.DeclareHelper("TinylambExactRoundBits", u.i64, {u.ptr},
-                                     rmem, {0}, {}, false, true);
-      return u.b.CreateCall(callee, {exact_ptr});
-    };
-    // Absorbs one element `(ev, ec)` into monoid `(av, ac, ex)` for modes
-    // 0/1/2.
-    auto call_exact_add = [&](Val* bits) {
-      Val* ok = EmitCallExactAddBits(u, exact_ptr, bits);
-      EmitIfThen(
-          u, u.Eq(ok, u.I64(0)), "ws.oom", [&] { Ret(u, u.I64(UINT64_MAX)); },
-          u.UnlikelyWeights());
-    };
-    auto ext_better = [&](Val* cand, Val* cur) -> Val* {
-      Val* ib = u.Sel(ext_is_max, u.Sgt(cand, cur), u.Slt(cand, cur));
-      Val* fb =
-          u.Sel(ext_is_max,
-                u.b.CreateFCmpOGT(BCast(u, cand, f64), BCast(u, cur, f64)),
-                u.b.CreateFCmpOLT(BCast(u, cand, f64), BCast(u, cur, f64)));
-      return u.Sel(ext_is_dbl, fb, ib);
-    };
-    auto ld_st = [&](auto dm, auto em) -> Val* {
-      return is_dbl_scan ? DescField(st, dm) : DescField(st, em);
-    };
-    auto st_st = [&](Val* v, auto dm, auto em) {
-      u.Store(v, is_dbl_scan ? FieldPtr(st, dm) : FieldPtr(st, em));
-    };
-    auto absorb_prefix = [&](Val* av, Val* ac, Val* ex, Val* ev,
-                             Val* ec) -> vector<Val*> {
-      Val* valid = u.Ne(ec, u.I64(0));
-      if (!is_dbl_scan) {
-        Val* take = u.And(valid, u.Or(u.Eq(ac, u.I64(0)), ext_better(ev, av)));
-        return {u.Sel(take, ev, av), u.Or(ac, ec), ex};
-      }
-      BB* pre = CurBB(u);
-      BB* on_v = u.BB(fn, "ws.v");
-      BB* on_ex = u.BB(fn, "ws.ex");
-      BB* on_ts = u.BB(fn, "ws.ts");
-      BB* on_pr = u.BB(fn, "ws.pr");
-      BB* on_seed = u.BB(fn, "ws.sd");
-      BB* on_pr2 = u.BB(fn, "ws.pr2");
-      BB* done_b = u.BB(fn, "ws.vd");
-      CBr(u, valid, on_v, done_b, u.LikelyWeights());
-      SetIP(u, on_v);
-      Val* ac1 = u.Add(ac, u.I64(1));
-      CBr(u, ex, on_ex, on_ts, u.UnlikelyWeights());
-      SetIP(u, on_ex);
-      EmitExactAdd(u, fn, exact_ptr, ev, BTrue(u));
-      BB* ex_end = CurBB(u);
-      Br(u, done_b);
-      SetIP(u, on_ts);
-      auto [nb, ok] = EmitInlineSumStep(u, av, ev, u.Eq(ac, u.I64(0)));
-      CBr(u, u.And(allow_ts, ok), done_b, on_pr, u.LikelyWeights());
-      SetIP(u, on_pr);
-      CBr(u, u.Ne(ac, u.I64(0)), on_seed, on_pr2);
-      SetIP(u, on_seed);
-      call_exact_add(av);
-      Br(u, on_pr2);
-      SetIP(u, on_pr2);
-      call_exact_add(ev);
-      BB* pr_end = CurBB(u);
-      Br(u, done_b);
-      SetIP(u, done_b);
-      Val* rv = EmitPhi(
-          u, u.i64, {{av, pre}, {av, ex_end}, {nb, on_ts}, {u.I64(0), pr_end}});
-      Val* rc = EmitPhi(
-          u, u.i64, {{ac, pre}, {ac1, ex_end}, {ac1, on_ts}, {ac1, pr_end}});
-      Val* rex = EmitPhi(u, u.i1,
-                         {{ex, pre},
-                          {BTrue(u), ex_end},
-                          {BFalse(u), on_ts},
-                          {BTrue(u), pr_end}});
-      return {rv, rc, rex};
-    };
-    // Finalizes `(av, ac, ex)` into `(bits, is_null)`.
-    auto finalize_val = [&](Val* av, Val* ac, Val* ex) -> pair<Val*, Val*> {
-      Val* nl = u.Eq(ac, u.I64(0));
-      if (!is_dbl_scan) return {u.Sel(nl, u.I64(0), av), nl};
-      Val* bits = u.IfElse(
-          nl, "ws.fn", [&]() -> Val* { return u.I64(0); },
-          [&]() -> Val* {
-            Val* sb = is_bounded ? av
-                                 : u.IfElse(
-                                       ex, "ws.fr",
-                                       [&]() -> Val* { return round_exact(); },
-                                       [&]() -> Val* { return av; });
-            return u.IfElse(
-                get_is_avg(), "ws.fa",
-                [&]() -> Val* {
-                  return BCast(u,
-                               u.b.CreateFDiv(BCast(u, sb, f64),
-                                              u.b.CreateUIToFP(ac, f64)),
-                               u.i64);
-                },
-                [&]() -> Val* { return sb; });
-          });
-      return {bits, nl};
-    };
-    // Left-to-right monoid merge for DABA (`a` is earlier/left, `b` is later).
-    auto merge_lr = [&](Val* av, Val* ac, Val* bv,
-                        Val* bc) -> pair<Val*, Val*> {
-      Val* a_emp = u.Eq(ac, u.I64(0));
-      Val* b_emp = u.Eq(bc, u.I64(0));
-      if (!is_dbl_scan) {
-        Val* take_b = u.Or(a_emp, u.And(u.Not(b_emp), ext_better(bv, av)));
-        return {u.Sel(take_b, bv, av), u.Or(ac, bc)};
-      }
-      BB* pre = CurBB(u);
-      BB* both = u.BB(fn, "ws.mb");
-      BB* join = u.BB(fn, "ws.mj");
-      Val* one_v = u.Sel(a_emp, bv, av);
-      Val* one_c = u.Sel(a_emp, bc, ac);
-      CBr(u, u.Or(a_emp, b_emp), join, both);
-      SetIP(u, both);
-      auto [nb, ok] = EmitInlineSumStep(u, av, bv, BFalse(u));
-      require(u.And(get_allow_ts(), ok));
-      Val* nc = u.Add(ac, bc);
-      BB* both_end = CurBB(u);
-      Br(u, join);
-      SetIP(u, join);
-      Val* rv = u.Phi2(u.i64, one_v, pre, nb, both_end);
-      Val* rc = u.Phi2(u.i64, one_c, pre, nc, both_end);
-      return {rv, rc};
-    };
-
-    auto store_state = [&](Val* whi, Val* av, Val* ac, Val* ex) {
-      st_st(whi, &WindowDoubleState::win_hi, &WindowDabaState::win_hi);
-      st_st(ac, &WindowDoubleState::cnt, &WindowDabaState::has_val);
-      st_st(av, &WindowDoubleState::sum_bits, &WindowDabaState::ext_bits);
-      if (is_dbl_scan) {
-        Val* nf = u.Or(u.And(dflags, u.I64(~uint64_t{2})),
-                       u.Sel(ex, u.I64(2), u.I64(0)));
-        u.Store(nf, FieldPtr(st, &WindowDoubleState::flags));
-      }
-    };
-
-    if (frame_slot == 0U) {
-      // Frame 0: kRowsUnbounded (ROWS UNBOUNDED PRECEDING TO CURRENT ROW).
-      const auto r = emit_bitmask_loop(
-          fn, rel_lo, rel_hi, out_nulls, u.I64(0),
-          {init_a_val, init_a_cnt, init_exact}, "ws.ru",
-          [&](Val* rel, const vector<Val*>& s) -> pair<Val*, vector<Val*>> {
-            auto [ev, ec] = read_elem(rel);
-            auto ns = absorb_prefix(s[0], s[1], s[2], ev, ec);
-            auto [bits, nl] = finalize_val(ns[0], ns[1], ns[2]);
-            u.StoreAt(u.i64, bits, out_bits, dst_of(rel), alignof(uint64_t),
-                      true);
-            return {nl, ns};
-          });
-      store_state(rel_hi, r[0], r[1], r[2]);
-      Ret(u, u.I64(1));
-    } else if (frame_slot == 1U) {
-      // Frame 1: kRangeUnbounded (peer-aligned [rel_lo, rel_hi), single
-      // do-while so `absorb_prefix` is emitted only once).
-      const auto r = emit_bitmask_loop(
-          fn, rel_lo, rel_hi, out_nulls, u.I64(0),
-          {init_a_val, init_a_cnt, init_exact, rel_lo, u.I64(0), BTrue(u)},
-          "ws.rg",
-          [&](Val* rel, const vector<Val*>& s) -> pair<Val*, vector<Val*>> {
-            BB* pre = CurBB(u);
-            BB* phdr = u.BB(fn, "ws.ph");
-            BB* pchk = u.BB(fn, "ws.pc");
-            BB* pfin = u.BB(fn, "ws.pf");
-            BB* join = u.BB(fn, "ws.pj");
-            CBr(u, u.Eq(rel, s[3]), phdr, join);
-            SetIP(u, phdr);
-            auto* pi = u.b.CreatePHI(u.i64, 2);
-            auto* pav = u.b.CreatePHI(u.i64, 2);
-            auto* pac = u.b.CreatePHI(u.i64, 2);
-            auto* pex = u.b.CreatePHI(u.i1, 2);
-            pi->addIncoming(rel, pre);
-            pav->addIncoming(s[0], pre);
-            pac->addIncoming(s[1], pre);
-            pex->addIncoming(s[2], pre);
-            auto [evp, ecp] = read_elem(pi);
-            auto sp = absorb_prefix(pav, pac, pex, evp, ecp);
-            Val* pi1 = u.Add(pi, u.I64(1));
-            CBr(u, u.Ult(pi1, rel_hi), pchk, pfin);
-            SetIP(u, pchk);
-            Val* is_start = u.IfElse(
-                has_peer, "ws.pm",
-                [&]() -> Val* {
-                  return EmitLaneNulls(1U, peer_mask, u.Add(peer_base, pi1),
-                                       false);
-                },
-                [&]() -> Val* { return BFalse(u); });
-            BB* pchk_end = CurBB(u);
-            pi->addIncoming(pi1, pchk_end);
-            pav->addIncoming(sp[0], pchk_end);
-            pac->addIncoming(sp[1], pchk_end);
-            pex->addIncoming(sp[2], pchk_end);
-            CBr(u, is_start, pfin, phdr);
-            SetIP(u, pfin);
-            auto [fbits, fnl] = finalize_val(sp[0], sp[1], sp[2]);
-            BB* pfin_end = CurBB(u);
-            Br(u, join);
-            SetIP(u, join);
-            Val* nav = u.Phi2(u.i64, s[0], pre, sp[0], pfin_end);
-            Val* nac = u.Phi2(u.i64, s[1], pre, sp[1], pfin_end);
-            Val* nex = u.Phi2(u.i1, s[2], pre, sp[2], pfin_end);
-            Val* nph = u.Phi2(u.i64, s[3], pre, pi1, pfin_end);
-            Val* cb = u.Phi2(u.i64, s[4], pre, fbits, pfin_end);
-            Val* cn = u.Phi2(u.i1, s[5], pre, fnl, pfin_end);
-            u.StoreAt(u.i64, cb, out_bits, dst_of(rel), alignof(uint64_t),
-                      true);
-            return {cn, {nav, nac, nex, nph, cb, cn}};
-          });
-      store_state(rel_hi, r[0], r[1], r[2]);
-      Ret(u, u.I64(1));
-    } else if (frame_slot == 2U) {
-      // Frame 2: kWholePartition (accumulate when `win_hi < rel_hi`, emit when
-      // `out_bits != nullptr`).
-      BB* pre = CurBB(u);
-      BB* acc_bb = u.BB(fn, "ws.wa");
-      BB* after_acc = u.BB(fn, "ws.wae");
-      CBr(u, u.Ult(init_whi, rel_hi), acc_bb, after_acc);
-      SetIP(u, acc_bb);
-      const auto ar = EmitLoopRegion<1U>(
-          fn, u.Sel(u.Ult(init_whi, rel_lo), rel_lo, init_whi), rel_hi,
-          {init_a_val, init_a_cnt, init_exact}, "ws.wal",
-          [&](Val* rel, const auto& s) -> vector<Val*> {
-            auto [ev, ec] = read_elem(rel);
-            return absorb_prefix(s[0], s[1], s[2], ev, ec);
-          },
-          /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-      BB* acc_end = CurBB(u);
-      Br(u, after_acc);
-      SetIP(u, after_acc);
-      Val* av = u.Phi2(u.i64, init_a_val, pre, ar[0], acc_end);
-      Val* ac = u.Phi2(u.i64, init_a_cnt, pre, ar[1], acc_end);
-      Val* ex = u.Phi2(u.i1, init_exact, pre, ar[2], acc_end);
-      Val* nwhi = u.Phi2(u.i64, init_whi, pre, rel_hi, acc_end);
-      store_state(nwhi, av, ac, ex);
-      EmitIfThen(u, IsNotNullP(u, out_bits), "ws.we", [&] {
-        auto [fbits, fnl] = finalize_val(av, ac, ex);
-        emit_bitmask_loop(
-            fn, rel_lo, rel_hi, out_nulls, u.I64(0), {}, "ws.wel",
-            [&](Val* rel, const vector<Val*>&) -> pair<Val*, vector<Val*>> {
-              u.StoreAt(u.i64, fbits, out_bits, dst_of(rel), alignof(uint64_t),
-                        true);
-              return {fnl, {}};
-            });
-      });
-      Ret(u, u.I64(1));
-    } else {
-      // Frame 3: kRowsBounded (DABA Two-Stack sliding window over
-      // `WindowRingSlot`). Keep the 6 window cursor/stack-top fields in the
-      // L1-hot `st` struct across outer iterations and load `start_delta`/
-      // `end_delta` on demand instead of pinning 20+ values live in GPRs.
-      auto load_slot = [&](Val* arr, Val* idx) -> pair<Val*, Val*> {
-        Val* sp = EmitRecord16(u, arr, idx);
-        return {DescField(sp, &WindowRingSlot::val),
-                DescField(sp, &WindowRingSlot::nn)};
-      };
-      auto store_slot = [&](Val* arr, Val* idx, Val* v, Val* c) {
-        Val* sp = EmitRecord16(u, arr, idx);
-        u.Store(v, FieldPtr(sp, &WindowRingSlot::val));
-        u.Store(c, FieldPtr(sp, &WindowRingSlot::nn));
-      };
-      // Outline the active DABA step (`wlo < whi`) into a `noinline` internal
-      // helper returning `{bits, tag}` (`0`=bail, `1`=null, `2`=ok) so the
-      // outer row loop does not spill its induction/bound/descriptor state
-      // across `ws.push` and `ws.pop`, and the step does not carry `rel`.
-      Ty* step_ret_ty =
-          llvm::StructType::get(*u.ctx, {u.i64, u.i64}, /*isPacked=*/false);
-      auto pack_step = [&](Val* bits, Val* tag) {
-        Val* s0 =
-            u.b.CreateInsertValue(llvm::PoisonValue::get(step_ret_ty), bits, 0);
-        return u.b.CreateInsertValue(s0, tag, 1);
-      };
-      LFn* step_fn = u.CreateFn(step_ret_ty, {u.ptr, u.ptr, u.i64, u.i64},
-                                is_dbl_scan ? "ws.dbl.step" : "ws.daba.step");
-      step_fn->setLinkage(llvm::GlobalValue::InternalLinkage);
-      const llvm::CallingConv::ID step_cc =
-#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
-          tier != JitCompileTier::kTierD ? llvm::CallingConv::PreserveMost
-                                         : llvm::CallingConv::Fast;
-#else
-          llvm::CallingConv::Fast;
-#endif
-      step_fn->setCallingConv(step_cc);
-      step_fn->addFnAttr(Attr::NoInline);
-      step_fn->addFnAttr(Attr::NoUnwind);
-      step_fn->addFnAttr(Attr::WillReturn);
-      if (tier != JitCompileTier::kTierD) {
-        AddNoCaptureParamAttr(step_fn, 0U);
-        step_fn->addParamAttr(0U, Attr::ReadOnly);
-        AddNoCaptureParamAttr(step_fn, 1U);
-        step_fn->addParamAttr(1U, Attr::NoAlias);
-      }
-      {
-        BB* saved_bb = CurBB(u);
-        LFn* saved_fn = fn;
-        BB* saved_bail = bail;
-        Val *saved_darg = darg, *saved_st = st;
-        vector<const Val*> saved_in, saved_front, saved_back, saved_out;
-        in_bases.swap(saved_in);
-        front_bases.swap(saved_front);
-        back_bases.swap(saved_back);
-        out_bits_bases.swap(saved_out);
-        fn = step_fn;
-        darg = step_fn->getArg(0);
-        st = step_fn->getArg(1);
-        Val* swlo = step_fn->getArg(2);
-        Val* swhi = step_fn->getArg(3);
-        u.Entry(step_fn);
-        bail = u.BB(step_fn, "ws.sbail");
-        Val* prev_hi =
-            ld_st(&WindowDoubleState::win_hi, &WindowDabaState::win_hi);
-        EmitIfThen(u, u.Ult(prev_hi, swlo), "ws.jmp", [&] {
-          st_st(swlo, &WindowDoubleState::win_lo, &WindowDabaState::win_lo);
-          st_st(swlo, &WindowDoubleState::win_hi, &WindowDabaState::win_hi);
-          st_st(u.I64(0), &WindowDoubleState::front_len,
-                &WindowDabaState::front_len);
-          st_st(u.I64(0), &WindowDoubleState::back_len,
-                &WindowDabaState::back_len);
-          st_st(u.I64(0), &WindowDoubleState::back_sum_bits,
-                &WindowDabaState::back_bits);
-          st_st(u.I64(0), &WindowDoubleState::back_cnt,
-                &WindowDabaState::has_back);
-        });
-        Val* hi0 = ld_st(&WindowDoubleState::win_hi, &WindowDabaState::win_hi);
-        Val* bl0 =
-            ld_st(&WindowDoubleState::back_len, &WindowDabaState::back_len);
-        Val* bv0 = ld_st(&WindowDoubleState::back_sum_bits,
-                         &WindowDabaState::back_bits);
-        Val* bc0 =
-            ld_st(&WindowDoubleState::back_cnt, &WindowDabaState::has_back);
-        // Scope `vals`/`nulls`/`back`/`front` and mode flags to their
-        // respective sub-loops without carrying `lo0`/`fl0` across `ws.push`.
-        vals = push_v(field(&Desc::vals), in_bases);
-        nulls = push_v(field(&Desc::nulls), in_bases);
-        Val* push_back = ld_back();
-        Val* p_sub = is_dbl_scan ? nullptr : ld_subkind();
-        ext_is_dbl = is_dbl_scan ? nullptr : Uge(u, p_sub, u.I64(2));
-        ext_is_max =
-            is_dbl_scan ? nullptr : u.Ne(u.And(p_sub, u.I64(1)), u.I64(0));
-        const auto pushed = EmitLoopRegion<1U>(
-            fn, hi0, swhi, {bl0, bv0, bc0}, "ws.push",
-            [&](Val* idx, const auto& ps) -> vector<Val*> {
-              auto [ev, ec] = read_elem(idx);
-              if (is_dbl_scan) {
-                Val* ok_fin =
-                    u.Or(u.Eq(ec, u.I64(0)),
-                         u.And(get_allow_ts(), EmitIsFiniteBits(u, ev)));
-                require(ok_fin);
-              }
-              store_slot(push_back, ps[0], ev, ec);
-              auto [nbv, nbc] = merge_lr(ps[1], ps[2], ev, ec);
-              return {u.Add(ps[0], u.I64(1)), nbv, nbc};
-            },
-            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-        st_st(swhi, &WindowDoubleState::win_hi, &WindowDabaState::win_hi);
-        vals = nullptr;
-        nulls = nullptr;
-        Val* lo0 = ld_st(&WindowDoubleState::win_lo, &WindowDabaState::win_lo);
-        Val* fl0 =
-            ld_st(&WindowDoubleState::front_len, &WindowDabaState::front_len);
-        Val* pop_back = ld_back();
-        Val* b_front = ld_front();
-        const auto popped = EmitLoopRegion<1U>(
-            fn, lo0, swlo, {fl0, pushed[0], pushed[1], pushed[2]}, "ws.pop",
-            [&](Val*, const auto& ps) -> vector<Val*> {
-              BB* pp = CurBB(u);
-              BB* flip_h = u.BB(fn, "ws.fh");
-              BB* flip_b = u.BB(fn, "ws.fb");
-              BB* flip_d = u.BB(fn, "ws.fd");
-              CBr(u, u.Eq(ps[0], u.I64(0)), flip_h, flip_d);
-              SetIP(u, flip_h);
-              auto* ffl = u.b.CreatePHI(u.i64, 2);
-              auto* fbl = u.b.CreatePHI(u.i64, 2);
-              ffl->addIncoming(u.I64(0), pp);
-              fbl->addIncoming(ps[1], pp);
-              CBr(u, u.Ne(fbl, u.I64(0)), flip_b, flip_d);
-              SetIP(u, flip_b);
-              Val* fbl1 = u.Sub(fbl, u.I64(1));
-              auto [cv, cc] = load_slot(pop_back, fbl1);
-              BB* fm_go = u.BB(fn, "ws.fmg");
-              BB* fm_j = u.BB(fn, "ws.fmj");
-              BB* fm_pre = CurBB(u);
-              CBr(u, u.Ne(ffl, u.I64(0)), fm_go, fm_j);
-              SetIP(u, fm_go);
-              auto [fv, fc] = load_slot(b_front, u.Sub(ffl, u.I64(1)));
-              auto [mv, mc] = merge_lr(cv, cc, fv, fc);
-              BB* fm_end = CurBB(u);
-              Br(u, fm_j);
-              SetIP(u, fm_j);
-              Val* sv = u.Phi2(u.i64, cv, fm_pre, mv, fm_end);
-              Val* sc = u.Phi2(u.i64, cc, fm_pre, mc, fm_end);
-              store_slot(b_front, ffl, sv, sc);
-              ffl->addIncoming(u.Add(ffl, u.I64(1)), fm_j);
-              fbl->addIncoming(fbl1, fm_j);
-              Br(u, flip_h);
-              SetIP(u, flip_d);
-              Val* nfl = u.Phi2(u.i64, ps[0], pp, ffl, flip_h);
-              Val* nbl = u.Phi2(u.i64, ps[1], pp, u.I64(0), flip_h);
-              Val* nbv = u.Phi2(u.i64, ps[2], pp, u.I64(0), flip_h);
-              Val* nbc = u.Phi2(u.i64, ps[3], pp, u.I64(0), flip_h);
-              return {u.Sub(nfl, u.I64(1)), nbl, nbv, nbc};
-            },
-            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-        st_st(swlo, &WindowDoubleState::win_lo, &WindowDabaState::win_lo);
-        st_st(popped[0], &WindowDoubleState::front_len,
-              &WindowDabaState::front_len);
-        st_st(popped[1], &WindowDoubleState::back_len,
-              &WindowDabaState::back_len);
-        st_st(popped[2], &WindowDoubleState::back_sum_bits,
-              &WindowDabaState::back_bits);
-        st_st(popped[3], &WindowDoubleState::back_cnt,
-              &WindowDabaState::has_back);
-        BB* qp = CurBB(u);
-        BB* qf = u.BB(fn, "ws.qf");
-        BB* qj = u.BB(fn, "ws.qj");
-        CBr(u, u.Ne(popped[0], u.I64(0)), qf, qj);
-        SetIP(u, qf);
-        auto [fv, fc] = load_slot(b_front, u.Sub(popped[0], u.I64(1)));
-        auto [mv, mc] = merge_lr(fv, fc, popped[2], popped[3]);
-        BB* qf_end = CurBB(u);
-        Br(u, qj);
-        SetIP(u, qj);
-        allow_ts = nullptr;
-        ext_is_dbl = nullptr;
-        ext_is_max = nullptr;
-        Val* qv = u.Phi2(u.i64, popped[2], qp, mv, qf_end);
-        Val* qc = u.Phi2(u.i64, popped[3], qp, mc, qf_end);
-        auto [abits, anl] = finalize_val(qv, qc, BFalse(u));
-        Ret(u, pack_step(abits, u.Sel(anl, u.I64(1), u.I64(2))));
-        SetIP(u, bail);
-        Ret(u, pack_step(u.I64(0), u.I64(0)));
-        if (tier != JitCompileTier::kTierD) {
-          TagDisjointMemOps(step_fn,
-                            is_dbl_scan ? "tinylamb.win_double.step"
-                                        : "tinylamb.win_daba.step",
-                            {{"desc", {darg}},
-                             {"state", {st}},
-                             {"in", std::move(in_bases)},
-                             {"front", std::move(front_bases)},
-                             {"back", std::move(back_bases)}});
-        }
-        fn = saved_fn;
-        bail = saved_bail;
-        darg = saved_darg;
-        st = saved_st;
-        in_bases.swap(saved_in);
-        front_bases.swap(saved_front);
-        back_bases.swap(saved_back);
-        out_bits_bases.swap(saved_out);
-        SetIP(u, saved_bb);
-      }
-      (void)emit_bitmask_loop(
-          fn, rel_lo, rel_hi, out_nulls, u.I64(0), {}, "ws.rb",
-          [&](Val* rel, const vector<Val*>&) -> pair<Val*, vector<Val*>> {
-            Val* sd = field(&Desc::start_delta);
-            Val* ed = field(&Desc::end_delta);
-            Val* m_val = field(&Desc::m);
-            Val* wlo = clamp_m(u.Add(rel, sd), m_val);
-            Val* whi = clamp_m(u.Add(u.Add(rel, ed), u.I64(1)), m_val);
-            BB* b_emp = CurBB(u);
-            BB* b_act = u.BB(fn, "ws.da");
-            BB* b_j = u.BB(fn, "ws.dj");
-            CBr(u, u.Ult(wlo, whi), b_act, b_j);
-            SetIP(u, b_act);
-            auto* call = u.b.CreateCall(step_fn, {darg, st, wlo, whi});
-            call->setCallingConv(step_cc);
-            Val* abits = Ev(u, call, 0);
-            Val* atag = Ev(u, call, 1);
-            require(u.Ne(atag, u.I64(0)));
-            Val* anl = u.Eq(atag, u.I64(1));
-            BB* b_act_end = CurBB(u);
-            Br(u, b_j);
-            SetIP(u, b_j);
-            Val* bits = u.Phi2(u.i64, u.I64(0), b_emp, abits, b_act_end);
-            Val* nl = u.Phi2(u.i1, BTrue(u), b_emp, anl, b_act_end);
-            u.StoreAt(u.i64, bits, ld_out_bits(), dst_of(rel),
-                      alignof(uint64_t), true);
-            return {nl, {}};
-          });
-      Ret(u, u.I64(1));
-    }
-
-    if (needs_bail) {
-      SetIP(u, bail);
-      Ret(u, u.I64(0));
-    }
-    if (tier != JitCompileTier::kTierD) {
-      vector<AliasGroup> groups{{"desc", {darg}},
-                                {"state", {st}},
-                                {"in", std::move(in_bases)},
-                                {"front", std::move(front_bases)},
-                                {"back", std::move(back_bases)},
-                                {"out_bits", std::move(out_bits_bases)},
-                                {"out_nulls", {out_nulls}}};
-      if (is_dbl_scan) groups.push_back({"exact", {exact_ptr}});
-      TagDisjointMemOps(
-          fn, is_dbl_scan ? "tinylamb.win_double" : "tinylamb.win_daba", groups,
-          is_dbl_scan ? optional<size_t>{7} : std::nullopt);
-    }
-    return true;
-  }
-
-  if (kernel != kFixedRows) return false;
-  // tinylamb_win_rows_*(desc, state) -> 1 ok / 0 bail: columnar O(1)
-  // add/sub over arbitrary fixed ROWS frames in exact `i128` (no ring buffer or
-  // row-pointer chasing), writing chunk-local Word64 `out_nulls`.
-  using Desc = WinFixedRowsDesc;
-  using State = WindowFixedRowsState;
-  // One slot per aggregate and NULL-ness, so a query compiles only its own row
-  // loop and that loop keeps only its own columns and accumulators live.
-  // Without NULLs the count is the frame width: COUNT needs no slide loop at
-  // all and SUM/AVG slide only the value.
-  const bool has_nulls = (frame_slot & 1U) != 0U;
-  const auto kind = static_cast<WindowFixedRowsKind>(frame_slot >> 1U);
-  const bool reads_value = kind != WindowFixedRowsKind::kCountCol;
-  LFn* fn = OpenDescFn(u.i64, kWinKernelSyms[WinRowsSlot(kind, has_nulls)],
-                       sizeof(Desc), tier, sizeof(State));
-  Val* darg = fn->getArg(0);
-  auto field = [&](auto Desc::* m) { return DescField(darg, m); };
-  Val* st = fn->getArg(1);
-  Val* m = field(&Desc::m);
-  Val* rel_lo = field(&Desc::rel_lo);
-  // Fold `rel_lo` into the frame deltas and output pointers so the row loop
-  // steps one zero-based index. Each delta is folded right where it is loaded
-  // so its unfolded value never occupies a register of its own.
-  Val* lo_base = u.Add(rel_lo, field(&Desc::start_delta));
-  Val* hi_base = u.Add(u.Add(rel_lo, field(&Desc::end_delta)), u.I64(1));
-  Val* rows = u.Sub(field(&Desc::rel_hi), rel_lo);
-  Val* order_p = field(&Desc::order_p);
-  Val* has_order = IsNotNullP(u, order_p);
-  Val* order_rows = Gep(u, u.i32, order_p, u.Sel(has_order, rel_lo, u.I64(0)));
-  Val* out_bits = field(&Desc::out_bits);
-  Val* out_rows = Gep(u, u.i64, out_bits, u.Sel(has_order, u.I64(0), rel_lo));
-  Val* out_nulls = field(&Desc::out_nulls);
-  Val* vals = reads_value ? field(&Desc::vals) : nullptr;
-  Val* nulls = has_nulls ? field(&Desc::nulls) : nullptr;
-  BB* bail = u.BB(fn, "wrr.bail");
-  auto require = [&](Val* ok) { EmitBailIf(fn, u.Not(ok), bail, "wrr.ok"); };
-  auto clamp_m = [&](Val* x) { return EmitClampI64(u, x, m); };
-  Val* win_lo0 = DescField(st, &State::win_lo);
-  Val* win_hi0 = DescField(st, &State::win_hi);
-  vector<Val*> inits{win_lo0, win_hi0};
-  if (has_nulls) inits.push_back(DescField(st, &State::cnt));
-  if (reads_value) {
-    inits.push_back(EmitPackI128(u, DescField(st, &State::sum_lo),
-                                 DescField(st, &State::sum_hi)));
-  }
-  const size_t sum_at = has_nulls ? 3U : 2U;
-  const auto res = emit_bitmask_loop(
-      fn, u.I64(0), rows, out_nulls, u.I64(0), inits, "wrr",
-      [&](Val* row, const vector<Val*>& s) -> pair<Val*, vector<Val*>> {
-        Val* wlo = clamp_m(u.Add(row, lo_base));
-        // An empty frame is a zero-width window at `wlo`, which both slides
-        // drain to {0, 0}, so every row takes the same path.
-        Val* whi = clamp_m(u.Add(row, hi_base));
-        whi = u.Sel(u.Ult(whi, wlo), wlo, whi);
-        // Running {count, sum}: rows entering at the head, then leaving at
-        // the tail. A gap past the previous frame restarts from empty.
-        Val* cnt = u.Sub(whi, wlo);
-        Val* sum = nullptr;
-        if (has_nulls || reads_value) {
-          Val* jump = u.Ult(s[1], wlo);
-          Val* lo0 = u.Sel(jump, wlo, s[0]);
-          Val* hi0 = u.Sel(jump, wlo, s[1]);
-          vector<Val*> acc;
-          for (size_t k = 2; k < s.size(); ++k)
-            acc.push_back(u.Sel(jump, CInt(s[k]->getType(), 0), s[k]));
-          auto slide = [&](Val* lo, Val* hi, const vector<Val*>& init,
-                           bool is_add, const char* tag) {
-            auto step = [&](Val* x, Val* delta) {
-              return is_add ? u.Add(x, delta) : u.Sub(x, delta);
-            };
-            return EmitLoopRegion<1U>(
-                fn, lo, hi, init, tag,
-                [&](Val* idx, const auto& a) -> vector<Val*> {
-                  vector<Val*> next;
-                  Val* valid = nullptr;
-                  if (has_nulls) {
-                    valid = u.Not(IsNull(nulls, idx));
-                    next.push_back(step(a[0], u.Z64(valid)));
-                  }
-                  if (reads_value) {
-                    auto load = [&]() -> Val* {
-                      return u.LoadAt(u.i64, vals, idx, alignof(uint64_t),
-                                      true);
-                    };
-                    Val* v = valid == nullptr
-                                 ? load()
-                                 : u.IfElse(valid, "wrr.lv", load,
-                                            [&]() -> Val* { return u.I64(0); });
-                    next.push_back(step(a[next.size()], SExt(u, v, u.i128)));
-                  }
-                  return next;
-                },
-                /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-          };
-          const auto added = slide(hi0, whi, acc, true, "wrr.add");
-          const auto after = slide(lo0, wlo, added, false, "wrr.sub");
-          if (has_nulls) cnt = after[0];
-          if (reads_value) sum = after.back();
-        }
-        Val* is_null = BFalse(u);
-        Val* value = cnt;
-        if (reads_value) {
-          is_null = u.Eq(cnt, u.I64(0));
-          Val* sum64 = Trunc(u, sum, u.i64);
-          if (kind == WindowFixedRowsKind::kSumInt) {
-            require(u.Eq(SExt(u, sum64, u.i128), sum));
-            value = sum64;  // 0 when no row is valid.
-          } else {
-            const auto limit = [&](int64_t v) {
-              return llvm::ConstantInt::getSigned(u.i128, v);
-            };
-            require(u.And(u.b.CreateICmpSGE(sum, limit(-(int64_t{1} << 53))),
-                          u.b.CreateICmpSLE(sum, limit(int64_t{1} << 53))));
-            Ty* f64 = u.b.getDoubleTy();
-            Val* avg = u.b.CreateFDiv(u.b.CreateSIToFP(sum64, f64),
-                                      u.b.CreateSIToFP(cnt, f64));
-            value = u.Sel(is_null, u.I64(0), BCast(u, avg, u.i64));
-          }
-        }
-        vector<Val*> now{wlo, whi};
-        if (has_nulls) now.push_back(cnt);
-        if (reads_value) now.push_back(sum);
-        Val* dst = u.IfElse(
-            IsNotNullP(u, order_rows), "wrr.o",
-            [&]() -> Val* { return order_at(order_rows, row); },
-            [&]() -> Val* { return row; });
-        u.StoreAt(u.i64, value, out_rows, dst, alignof(uint64_t), true);
-        return {is_null, now};
-      });
-  u.Store(res[0], FieldPtr(st, &State::win_lo));
-  u.Store(res[1], FieldPtr(st, &State::win_hi));
-  u.Store(has_nulls ? res[2] : u.Sub(res[1], res[0]),
-          FieldPtr(st, &State::cnt));
-  if (reads_value) {
-    const auto [slo, shi] = EmitUnpackI128(u, res[sum_at]);
-    u.Store(slo, FieldPtr(st, &State::sum_lo));
-    u.Store(shi, FieldPtr(st, &State::sum_hi));
-  }
-  Ret(u, u.I64(1));
-  SetIP(u, bail);
-  Ret(u, u.I64(0));
-  if (tier != JitCompileTier::kTierD) {
-    vector<const Val*> in_bases{order_p};
-    if (reads_value) in_bases.push_back(vals);
-    if (has_nulls) in_bases.push_back(nulls);
-    TagDisjointMemOps(fn, "tinylamb.win_rows",
-                      {{"desc", {darg}},
-                       {"state", {st}},
-                       {"in", in_bases},
-                       {"out_bits", {out_bits}},
-                       {"out_nulls", {out_nulls}}});
-  }
-  return true;
-}
-
-}  // namespace jit_detail
 optional<JitWindowStage> JitWindowStage::Acquire() noexcept {
   if (!JitInt64Kernels::Available() || IsJitProcessExiting()) {
     return std::nullopt;
@@ -2683,18 +3456,52 @@ bool JitWindowStage::EvalFixedRowsInvertible(
   const int64_t lim = static_cast<int64_t>(m) + 1;
   const int64_t sd = std::clamp(start_delta, -lim, lim);
   const int64_t ed = std::clamp(end_delta, -lim, lim);
+  if (ed < sd) {
+    // Degenerate empty frame (`start_delta > end_delta`): every row yields 0
+    // for COUNT or NULL for SUM/AVG.
+    const bool reads_val = kind != WindowFixedRowsKind::kCountCol;
+    const size_t count = rel_hi - rel_lo;
+    for (size_t i = 0; i < count; ++i) {
+      const size_t rel = rel_lo + i;
+      out_bits[order_p != nullptr ? order_p[rel] : rel] = 0;
+    }
+    const size_t nwords = (count + 63U) / 64U;
+    if (!reads_val) {
+      std::fill_n(out_nulls, nwords, uint64_t{0});
+    } else {
+      for (size_t w = 0; w < nwords; ++w) {
+        const size_t rem = count - w * 64U;
+        out_nulls[w] = rem >= 64U ? ~uint64_t{0} : ((uint64_t{1} << rem) - 1U);
+      }
+    }
+    const size_t last_wlo =
+        ClampIndex64(static_cast<int64_t>(rel_hi - 1U) + sd, m);
+    state->win_lo = last_wlo;
+    state->win_hi = last_wlo;
+    state->cnt = 0;
+    state->sum_lo = 0;
+    state->sum_hi = 0;
+    return true;
+  }
 #ifdef TINYLAMB_HAS_LLVM
   if (U64(kind) <= 2ULL) {
     CompiledModPtr pin;
-    if (auto fixed_rows =
-            reinterpret_cast<DescStateRetFn>(AcquireWindowKernelSlot(
-                WinRowsSlot(kind, nulls != nullptr), &pin))) {
+    if (auto fixed_rows = reinterpret_cast<DescRetFn>(AcquireWindowKernelSlot(
+            WinRowsSlot(kind, nulls != nullptr), &pin))) {
       pin->RecordExecution(rel_hi - rel_lo);
       const WinFixedRowsDesc desc{
-          vals,   nulls,       order_p,     out_bits, out_nulls,
-          U64(m), U64(rel_lo), U64(rel_hi), sd,       ed,
+          vals,
+          nulls,
+          order_p != nullptr ? order_p + rel_lo : nullptr,
+          order_p != nullptr ? out_bits : out_bits + rel_lo,
+          out_nulls,
+          state,
+          U64(m),
+          U64(rel_hi - rel_lo),
+          static_cast<int64_t>(rel_lo) + sd,
+          (ed + 1) - sd,
       };
-      return CallJit(fixed_rows, &desc, static_cast<void*>(state)) != 0ULL;
+      return CallJit(fixed_rows, &desc) != 0ULL;
     }
   }
 #endif
@@ -2829,6 +3636,38 @@ bool EvalWindowScanCommon(uint8_t slot_base, uint64_t mode_extra,
   };
   const size_t count = rel_hi - rel_lo;
   if (eff == WindowFrameMode::kWholePartition) {
+    if (peer_mask != nullptr) {
+      if (out_bits == nullptr) return false;
+      if (!ops.allow_bounded()) return false;
+      size_t part_hi = rel_lo;
+      uint64_t cb = 0;
+      bool cn = true;
+      for (size_t wb = 0; wb < count; wb += 64U) {
+        const size_t wlen = std::min<size_t>(64U, count - wb);
+        uint64_t nw = 0;
+        for (size_t b = 0; b < wlen; ++b) {
+          const size_t rel = rel_lo + wb + b;
+          if (rel == part_hi) {
+            uint64_t av = 0, ac = 0;
+            size_t p = rel;
+            while (true) {
+              uint64_t ev = 0, ec = 0;
+              if (!ops.read_el(p, &ev, &ec)) return false;
+              if (!ops.merge(av, ac, ev, ec, &av, &ac)) return false;
+              ++p;
+              if (p >= rel_hi || BitmapBit(peer_mask, peer_base + p)) break;
+            }
+            part_hi = p;
+            cb = ops.fin_bounded(av, ac);
+            cn = (ac == 0);
+          }
+          write_row(rel, cb);
+          if (cn) nw |= (uint64_t{1} << b);
+        }
+        out_nulls[wb >> 6U] = nw;
+      }
+      return true;
+    }
     if (state->win_hi < rel_hi) {
       for (size_t i = std::max(rel_lo, static_cast<size_t>(state->win_hi));
            i < rel_hi; ++i) {
@@ -2972,12 +3811,14 @@ bool JitWindowStage::EvalDoubleScan(
   struct Ops {
     decltype(exact)& ex;
     bool &allow, &is_ex;
+    bool is_multi_part;
     uint64_t &cnt, &sb;
     const uint64_t *vals, *nulls;
     decltype(fin) fin_fn;
     decltype(try_add_exact) add_ex;
     bool precheck(WindowFrameMode fr, WindowDoubleState* st) const noexcept {
-      if (fr != WindowFrameMode::kRowsBounded && st->exact_sum == nullptr) {
+      if (fr != WindowFrameMode::kRowsBounded && !is_multi_part &&
+          st->exact_sum == nullptr) {
         return false;
       }
       if (!ExactF64Sum::CanUseTwoSum()) st->flags &= ~uint64_t{1};
@@ -3052,12 +3893,13 @@ bool JitWindowStage::EvalDoubleScan(
       return fin_fn(qv, qc, false);
     }
   };
-  return EvalWindowScanCommon(4U, is_avg ? uint64_t{4} : uint64_t{0}, frame,
-                              vals, nulls, order_p, peer_mask, peer_base, m,
-                              start_delta, end_delta, rel_lo, rel_hi, front,
-                              back, state, out_bits, out_nulls, out_oom,
-                              Ops{exact, allow_ts, is_exact, cnt, sum_bits,
-                                  vals, nulls, fin, try_add_exact});
+  return EvalWindowScanCommon(
+      4U, is_avg ? uint64_t{4} : uint64_t{0}, frame, vals, nulls, order_p,
+      peer_mask, peer_base, m, start_delta, end_delta, rel_lo, rel_hi, front,
+      back, state, out_bits, out_nulls, out_oom,
+      Ops{exact, allow_ts, is_exact,
+          frame == WindowFrameMode::kWholePartition && peer_mask != nullptr,
+          cnt, sum_bits, vals, nulls, fin, try_add_exact});
 }
 
 bool JitWindowStage::EvalDabaExtremum(

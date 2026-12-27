@@ -145,31 +145,91 @@ void AttachLoopMetadata(IrUnit& u, llvm::Instruction* latch_br,
 
 class LambSsaEmitter {
  public:
-  LambSsaEmitter(IrUnit& unit, const LambSsaProgram& program,
-                 JitCompileTier compile_tier)
+  LambSsaEmitter(
+      IrUnit& unit, const LambSsaProgram& program, JitCompileTier compile_tier,
+      const std::vector<llvm::GlobalVariable*>* shared_const_tables = nullptr,
+      const std::vector<llvm::Function*>* shared_helpers = nullptr)
       : u(unit),
         prog(program),
         tier(compile_tier),
         vals(program.insts.size(), nullptr),
-        extra_results(program.insts.size()) {}
+        extra_results(program.insts.size()),
+        ext_const_tables(shared_const_tables),
+        ext_helpers(shared_helpers) {}
 
-  bool Emit() {
-    if (!VerifyLambSsa(prog).ok()) return false;
+  llvm::Function* EmitFunction() {
+    if (ext_const_tables == nullptr && ext_helpers == nullptr &&
+        !VerifyLambSsa(prog).ok()) {
+      return nullptr;
+    }
+
+    // Emit module-private constant tables first (shared with internal helpers).
+    const size_t total_ct =
+        (ext_const_tables != nullptr ? ext_const_tables->size() : 0U) +
+        prog.const_tables.size();
+    const_table_gvs.reserve(total_ct);
+    if (ext_const_tables != nullptr) {
+      const_table_gvs.insert(const_table_gvs.end(), ext_const_tables->begin(),
+                             ext_const_tables->end());
+    }
+    for (const SsaConstTable& ct : prog.const_tables) {
+      llvm::Constant* init = llvm::ConstantDataArray::get(*u.ctx, ct.words);
+      auto* gv = new llvm::GlobalVariable(
+          *u.mod, init->getType(), /*isConstant=*/true,
+          llvm::GlobalValue::PrivateLinkage, init, ct.name);
+      gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      const_table_gvs.push_back(gv);
+    }
+
+    // Emit module-internal helpers before the entry function so `kCallInternal`
+    // resolves them directly in the same module.
+    const size_t total_helpers =
+        (ext_helpers != nullptr ? ext_helpers->size() : 0U) +
+        prog.helpers.size();
+    helper_fns.reserve(total_helpers);
+    if (ext_helpers != nullptr) {
+      helper_fns.insert(helper_fns.end(), ext_helpers->begin(),
+                        ext_helpers->end());
+    }
+    for (const LambSsaProgram& hp : prog.helpers) {
+      LambSsaEmitter sub(u, hp, tier, &const_table_gvs, &helper_fns);
+      llvm::Function* hfn = sub.EmitFunction();
+      if (hfn == nullptr) return nullptr;
+      helper_fns.push_back(hfn);
+    }
 
     std::vector<llvm::Type*> param_tys;
     param_tys.reserve(prog.params.size());
     for (const auto& p : prog.params) {
       param_tys.push_back(ToLlvmType(u, p.type));
     }
-    llvm::Type* ret_ty = ToLlvmType(u, prog.return_type);
-    fn = u.CreateFn(ret_ty, param_tys, prog.fn_name,
-                    llvm::Function::ExternalLinkage);
+    llvm::Type* ret_ty = prog.return_type2.kind != SsaScalarKind::kVoid
+                             ? static_cast<llvm::Type*>(llvm::StructType::get(
+                                   *u.ctx,
+                                   {ToLlvmType(u, prog.return_type),
+                                    ToLlvmType(u, prog.return_type2)},
+                                   /*isPacked=*/false))
+                             : ToLlvmType(u, prog.return_type);
+    const auto linkage = prog.is_internal ? llvm::Function::InternalLinkage
+                                          : llvm::Function::ExternalLinkage;
+    fn = u.CreateFn(ret_ty, param_tys, prog.fn_name, linkage);
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::WillReturn);
+    if (prog.no_inline) fn->addFnAttr(llvm::Attribute::NoInline);
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
+    if (prog.preserve_most && tier != JitCompileTier::kTierD) {
+      fn->setCallingConv(llvm::CallingConv::PreserveMost);
+    } else if (prog.is_internal) {
+      fn->setCallingConv(llvm::CallingConv::Fast);
+    }
+#else
+    if (prog.is_internal) fn->setCallingConv(llvm::CallingConv::Fast);
+#endif
 
     if (tier != JitCompileTier::kTierD) {
       for (unsigned i = 0; i < prog.params.size(); ++i) {
         const SsaParam& p = prog.params[i];
+        if (p.no_undef) fn->addParamAttr(i, llvm::Attribute::NoUndef);
         if (p.type.kind != SsaScalarKind::kPtr) continue;
         if (p.nocapture) AddNoCaptureParamAttr(fn, i);
         if (p.noalias) fn->addParamAttr(i, llvm::Attribute::NoAlias);
@@ -223,8 +283,10 @@ class LambSsaEmitter {
         u.b.CreateRet(llvm::Constant::getNullValue(ret_ty));
       }
     }
-    return true;
+    return fn;
   }
+
+  bool Emit() { return EmitFunction() != nullptr; }
 
  private:
   struct LoopBreakTarget {
@@ -303,13 +365,18 @@ class LambSsaEmitter {
         case SsaOp::kConstInt: {
           llvm::Type* scalar_ty = ToLlvmScalarType(u, inst.type.kind);
           const unsigned bits = inst.type.ScalarBits();
-          uint64_t raw = static_cast<uint64_t>(inst.imm);
-          if (bits > 0U && bits < 64U) {
-            raw &= (uint64_t{1} << bits) - 1ULL;
+          llvm::Value* c = nullptr;
+          if (bits == 128U) {
+            c = llvm::ConstantInt::getSigned(scalar_ty, inst.imm);
+          } else {
+            uint64_t raw = static_cast<uint64_t>(inst.imm);
+            if (bits > 0U && bits < 64U) {
+              raw &= (uint64_t{1} << bits) - 1ULL;
+            }
+            c = llvm::ConstantInt::get(
+                scalar_ty, raw,
+                /*isSigned=*/!inst.type.IsUnsigned() && bits >= 64U);
           }
-          llvm::Value* c = llvm::ConstantInt::get(
-              scalar_ty, raw,
-              /*isSigned=*/!inst.type.IsUnsigned() && bits >= 64U);
           vals[id] = inst.type.lanes > 1 ? Splat(u, inst.type.lanes, c) : c;
           break;
         }
@@ -510,13 +577,16 @@ class LambSsaEmitter {
           EmitPrefetch(u, V(ptr_id), for_write, locality);
           break;
         }
-        case SsaOp::kIsNullPtr:
-          vals[id] = u.Eq(V(prog.Operand(id, 0)),
-                          llvm::ConstantPointerNull::get(u.b.getPtrTy()));
+        case SsaOp::kIsNullPtr: {
+          llvm::Value* p = V(prog.Operand(id, 0));
+          vals[id] = u.Eq(p, llvm::Constant::getNullValue(p->getType()));
           break;
-        case SsaOp::kIsNotNullPtr:
-          vals[id] = IsNotNullP(u, V(prog.Operand(id, 0)));
+        }
+        case SsaOp::kIsNotNullPtr: {
+          llvm::Value* p = V(prog.Operand(id, 0));
+          vals[id] = u.Ne(p, llvm::Constant::getNullValue(p->getType()));
           break;
+        }
 
         // --- ALU ---
         case SsaOp::kAdd: {
@@ -723,6 +793,10 @@ class LambSsaEmitter {
           break;
         case SsaOp::kSIToFP:
           vals[id] = u.b.CreateSIToFP(V(prog.Operand(id, 0)),
+                                      ToLlvmType(u, inst.type));
+          break;
+        case SsaOp::kUIToFP:
+          vals[id] = u.b.CreateUIToFP(V(prog.Operand(id, 0)),
                                       ToLlvmType(u, inst.type));
           break;
         case SsaOp::kFPToSI:
@@ -953,10 +1027,19 @@ class LambSsaEmitter {
               spec.readonly
                   ? HelperMemoryEffects(MR::Ref, MR::NoModRef, MR::NoModRef)
                   : HelperMemoryEffects(MR::ModRef, MR::ModRef, MR::ModRef);
+          const bool use_bc = inst.op == SsaOp::kCallBc &&
+                              HasRuntimeBitcode() &&
+                              tier != JitCompileTier::kTierD;
+          const std::string_view sym_name =
+              (!use_bc && !spec.fallback_name.empty())
+                  ? std::string_view(spec.fallback_name)
+                  : std::string_view(spec.name);
+          std::vector<unsigned> ro_args(spec.readonly_args.begin(),
+                                        spec.readonly_args.end());
           auto* callee = u.DeclareHelper(
-              spec.name, ToLlvmType(u, spec.ret_type), atys, mem, {}, {},
+              sym_name, ToLlvmType(u, spec.ret_type), atys, mem, ro_args, {},
               spec.no_sync_no_free,
-              inst.op == SsaOp::kCallCold && spec.preserve_most);
+              (inst.op == SsaOp::kCallCold || !use_bc) && spec.preserve_most);
           std::vector<llvm::Value*> args;
           args.reserve(inst.op_count);
           for (uint32_t k = 0; k < inst.op_count; ++k) {
@@ -974,9 +1057,39 @@ class LambSsaEmitter {
           }
           break;
         }
+        case SsaOp::kCallInternal: {
+          llvm::Function* callee = helper_fns[inst.aux];
+          std::vector<llvm::Value*> args;
+          args.reserve(inst.op_count);
+          for (uint32_t k = 0; k < inst.op_count; ++k) {
+            args.push_back(V(prog.Operand(id, k)));
+          }
+          auto* call = u.b.CreateCall(callee, args);
+          call->setCallingConv(callee->getCallingConv());
+          if (callee->getReturnType()->isStructTy()) {
+            llvm::Value* v0 = u.b.CreateExtractValue(call, 0);
+            llvm::Value* v1 = u.b.CreateExtractValue(call, 1);
+            vals[id] = v0;
+            extra_results[id] = {v0, v1};
+          } else if (!callee->getReturnType()->isVoidTy()) {
+            vals[id] = call;
+          }
+          break;
+        }
+        case SsaOp::kConstTablePtr:
+          vals[id] = const_table_gvs[inst.aux];
+          break;
         case SsaOp::kReturn: {
-          if (inst.op_count == 0U ||
-              prog.return_type.kind == SsaScalarKind::kVoid) {
+          if (prog.return_type2.kind != SsaScalarKind::kVoid &&
+              inst.op_count >= 2U) {
+            llvm::Type* sty = fn->getReturnType();
+            llvm::Value* s0 = u.b.CreateInsertValue(llvm::PoisonValue::get(sty),
+                                                    V(prog.Operand(id, 0)), 0);
+            llvm::Value* s1 =
+                u.b.CreateInsertValue(s0, V(prog.Operand(id, 1)), 1);
+            u.b.CreateRet(s1);
+          } else if (inst.op_count == 0U ||
+                     prog.return_type.kind == SsaScalarKind::kVoid) {
             u.b.CreateRetVoid();
           } else {
             u.b.CreateRet(V(prog.Operand(id, 0)));
@@ -1340,6 +1453,10 @@ class LambSsaEmitter {
   std::vector<llvm::Value*> vals;
   std::vector<std::vector<llvm::Value*>> extra_results;
   std::unordered_map<uint8_t, CodegenBuilder::AliasTag> alias_tags;
+  const std::vector<llvm::GlobalVariable*>* ext_const_tables{nullptr};
+  const std::vector<llvm::Function*>* ext_helpers{nullptr};
+  std::vector<llvm::GlobalVariable*> const_table_gvs;
+  std::vector<llvm::Function*> helper_fns;
 };
 
 }  // namespace
@@ -1366,6 +1483,9 @@ std::shared_ptr<const jit_detail::CompiledModuleHandle> CompileLambSsaProgram(
 
   jit_detail::IrUnit u(prog.fn_name);
   if (!EmitLambSsaToLlvm(u, prog, tier)) return nullptr;
+  if (prog.prefer_vec_width > 0U) {
+    jit_detail::ApplyPreferVectorWidth(*u.mod, tier, prog.prefer_vec_width);
+  }
   const auto shape = prog.is_explicit_simd
                          ? jit_detail::JitPipelineShape::kExplicitVec
                          : jit_detail::JitPipelineShape::kScalar;

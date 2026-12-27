@@ -603,14 +603,14 @@ inline constexpr llvm::StringLiteral kTierAVecPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
     "loop-mssa(loop-rotate,licm,simple-loop-unswitch<nontrivial>,licm),"
-    "simplifycfg,loop(loop-deletion,indvars,loop-idiom),"
+    "simplifycfg,loop(loop-idiom,loop-deletion),"
     "sccp,correlated-propagation,constraint-elimination,gvn,"
     "dse,bdce,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierAScalarPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
     "loop-mssa(loop-rotate,licm,simple-loop-unswitch<nontrivial>,licm),"
-    "simplifycfg,loop(loop-deletion,indvars,loop-idiom),"
+    "simplifycfg,loop(loop-idiom,loop-deletion),"
     "sccp,correlated-propagation,constraint-elimination,gvn,"
     "slp-vectorizer,loop-unroll,"
     "instcombine<no-verify-fixpoint>,dse,bdce,adce,simplifycfg)";

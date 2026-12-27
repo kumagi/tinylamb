@@ -2296,8 +2296,7 @@ void* JitInt64Kernels::Impl::EnsureGroupAggVariant(
           }
           ApplyPreferVectorWidth(*u.mod, tier, group_agg_prefer_w);
           return u.Compile("tinylamb_group_agg", tier,
-                           info.uses_simd ? JitPipelineShape::kExplicitVec
-                                          : JitPipelineShape::kScalar);
+                           JitPipelineShape::kExplicitVec);
         };
         bool exec_hit = false;
         CompiledModPtr handle =

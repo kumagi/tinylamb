@@ -292,6 +292,7 @@ enum class SsaOp : uint8_t {
   kZExt,
   kTrunc,
   kSIToFP,
+  kUIToFP,
   kFPToSI,
   kBitCast,
   kSplat,        // Broadcast scalar `op[0]` to `type.lanes`.
@@ -322,19 +323,23 @@ enum class SsaOp : uint8_t {
 
   // --- Structured Control, Regions, Errors, Runtime Calls ---
   kRegion,  // Executes `sub_region` (`Loop*` or `If`), yielding `results`.
-  kRegionResult,  // Secondary result `aux` of a multi-result `kRegion`
-                  // (`op[0]`).
-  kYield,         // Terminates current region with `operands` as loop-next /
-                  // if-result.
-  kBreakIf,       // Early exit from `kLoopWhile` / `kLoopVec`: `op[0]=cond`,
-                  // `op[1..]=yields`.
-  kErrorAccum,    // `op[0] | (op[1] & op[2])` (err_acc | (active & lane_err)).
-  kErrorBarrier,  // `op[0]=err_flag`, `op[1]=bail_ret_val`, `aux=BarrierMode`.
-  kGuardAssume,   // `llvm.assume(op[0])`.
-  kCallBc,    // Call embedded bitcode helper `symbols[aux]` (inlined at Tier
-              // A/B).
-  kCallCold,  // Call external `preserve_most` + `cold` helper `symbols[aux]`.
-  kReturn,    // Function return `op[0]` (or void if 0 operands).
+  kRegionResult,   // Secondary result `aux` of a multi-result `kRegion`
+                   // (`op[0]`).
+  kYield,          // Terminates current region with `operands` as loop-next /
+                   // if-result.
+  kBreakIf,        // Early exit from `kLoopWhile` / `kLoopVec`: `op[0]=cond`,
+                   // `op[1..]=yields`.
+  kErrorAccum,     // `op[0] | (op[1] & op[2])` (err_acc | (active & lane_err)).
+  kErrorBarrier,   // `op[0]=err_flag`, `op[1]=bail_ret_val`, `aux=BarrierMode`.
+  kGuardAssume,    // `llvm.assume(op[0])`.
+  kCallBc,         // Call embedded bitcode helper `symbols[aux]` (inlined at
+                   // Tier A/B).
+  kCallCold,       // Call external `preserve_most` + `cold` helper
+                   // `symbols[aux]`.
+  kCallInternal,   // Call module-internal helper `helpers[aux]`.
+  kConstTablePtr,  // Address of module-private constant u32 table
+                   // `const_tables[aux]`.
+  kReturn,         // Function return `op[0]` (or `{op[0], op[1]}` / void).
 };
 
 enum class SsaRegionKind : uint8_t {
@@ -367,6 +372,7 @@ struct SsaParam {
   bool readonly{false};
   bool writeonly{false};
   bool nocapture{true};
+  bool no_undef{false};
   bool operator==(const SsaParam&) const = default;
 };
 
@@ -424,6 +430,7 @@ struct SsaRegion {
 
 struct SsaExternalCallSpec {
   std::string name;
+  std::string fallback_name;  // Used when `.bc` is unavailable or on Tier D.
   SsaType ret_type;
   std::vector<SsaType> arg_types;
   bool is_bc{false};
@@ -431,17 +438,32 @@ struct SsaExternalCallSpec {
   bool readonly{false};
   bool no_sync_no_free{true};
   uint8_t alias_group{0};  // Alias domain affected by this call (0 = none).
+  std::vector<uint8_t> readonly_args;
   bool operator==(const SsaExternalCallSpec&) const = default;
+};
+
+struct SsaConstTable {
+  std::string name;
+  std::vector<uint32_t> words;
+  uint8_t alias_set{0};
+  bool operator==(const SsaConstTable&) const = default;
 };
 
 struct LambSsaProgram {
   std::string fn_name;
   std::string alias_domain_name;
   SsaType return_type{SsaType::Void()};
+  SsaType return_type2{SsaType::Void()};  // Non-void => `{ret1, ret2}` struct.
   bool is_explicit_simd{false};  // Selects Tier A-Vec vs Tier A-Scalar.
+  bool is_internal{false};       // InternalLinkage helper inside a module.
+  bool no_inline{false};
+  bool preserve_most{false};
+  uint16_t prefer_vec_width{0};
   std::vector<SsaParam> params;
   std::vector<SsaAliasDomain> alias_domains;
   std::vector<SsaExternalCallSpec> call_specs;
+  std::vector<SsaConstTable> const_tables;
+  std::vector<LambSsaProgram> helpers;
   std::vector<SsaInst> insts;
   std::vector<SsaValueId> operand_pool;
   std::vector<SsaRegion> regions;
@@ -482,6 +504,13 @@ class LambSsaBuilder {
 
   // Registers an external `.bc` or cold helper call signature.
   uint32_t AddCallSpec(SsaExternalCallSpec spec);
+
+  // Registers a module-private constant u32 table and returns its index.
+  uint32_t AddConstTable(std::string name, std::vector<uint32_t> words,
+                         uint8_t alias_set = 0);
+
+  // Registers an internal helper function inside this module.
+  uint32_t AddHelper(LambSsaProgram helper);
 
   [[nodiscard]] SsaRegionId CurrentRegion() const noexcept { return cur_reg_; }
   void SetRegion(SsaRegionId r) noexcept { cur_reg_ = r; }
@@ -544,9 +573,18 @@ class LambSsaBuilder {
   SsaValueId ZExt(SsaValueId a, SsaType dst);
   SsaValueId SExt(SsaValueId a, SsaType dst);
   SsaValueId Trunc(SsaValueId a, SsaType dst);
+  SsaValueId SIToFP(SsaValueId a, SsaType dst);
+  SsaValueId UIToFP(SsaValueId a, SsaType dst);
   SsaValueId BitCast(SsaValueId a, SsaType dst);
+  SsaValueId FDiv(SsaValueId a, SsaValueId b);
+  SsaValueId ByteSwap(SsaValueId a);
+  SsaValueId IsFinite(SsaValueId a);
+  SsaValueId IsNaN(SsaValueId a);
   SsaValueId Splat(SsaValueId scalar, uint8_t lanes);
   SsaValueId Iota(SsaValueId base, SsaType vec_ty);
+  SsaValueId ExtractLane(SsaValueId vec, uint32_t lane, SsaType elem_ty);
+  SsaValueId InsertLane(SsaValueId vec, SsaValueId elem, uint32_t lane);
+  SsaValueId BitMask(SsaValueId mask_vec, SsaType dst);
   SsaValueId Cttz(SsaValueId x, bool is_zero_undef = true);
   SsaValueId Blsr(SsaValueId x);
   SsaValueId SwissTagMatch16(SsaValueId ctrl16, SsaValueId tag16);
@@ -554,10 +592,15 @@ class LambSsaBuilder {
   SsaValueId ReduceAnd(SsaValueId vec);
   SsaValueId HashInt64(SsaValueId key);
   SsaValueId HashCombine64(SsaValueId h1, SsaValueId h2);
+  SsaValueId TwoSumAdd(SsaValueId a_f64, SsaValueId b_f64);
+  SsaValueId RegionResult(SsaValueId primary_id, uint32_t idx, SsaType ty);
   SsaValueId CompressStore(SsaValueId dst, SsaValueId cursor, SsaValueId vec,
                            SsaValueId mask);
   SsaValueId CallBc(uint32_t spec_id, std::span<const SsaValueId> args);
   SsaValueId CallCold(uint32_t spec_id, std::span<const SsaValueId> args);
+  SsaValueId CallInternal(uint32_t helper_idx, std::span<const SsaValueId> args,
+                          SsaType ret_ty = SsaType::Void());
+  SsaValueId ConstTablePtr(uint32_t table_idx, uint8_t alias_set = 0);
 
   // Structured region builders:
   // Creates a counted loop `[begin, end)` with step `lanes` and loop-carried
@@ -615,6 +658,7 @@ class LambSsaBuilder {
   void Yield(std::span<const SsaValueId> vals = {});
   void BreakIf(SsaValueId cond, std::span<const SsaValueId> yields = {});
   void Return(SsaValueId val = kInvalidSsaValue);
+  void Return2(SsaValueId v0, SsaValueId v1);
 
   [[nodiscard]] LambSsaProgram& Program() noexcept { return prog_; }
   [[nodiscard]] const LambSsaProgram& Program() const noexcept { return prog_; }

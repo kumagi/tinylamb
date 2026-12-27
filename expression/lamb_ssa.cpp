@@ -29,6 +29,7 @@ bool SsaInst::HasSideEffect() const noexcept {
     case SsaOp::kGuardAssume:
     case SsaOp::kCallBc:
     case SsaOp::kCallCold:
+    case SsaOp::kCallInternal:
     case SsaOp::kReturn:
       return true;
     default:
@@ -89,6 +90,25 @@ SsaValueId LambSsaBuilder::AddParam(SsaParam param) {
 uint32_t LambSsaBuilder::AddCallSpec(SsaExternalCallSpec spec) {
   const auto id = static_cast<uint32_t>(prog_.call_specs.size());
   prog_.call_specs.push_back(std::move(spec));
+  return id;
+}
+
+uint32_t LambSsaBuilder::AddConstTable(std::string name,
+                                       std::vector<uint32_t> words,
+                                       uint8_t alias_set) {
+  const auto id = static_cast<uint32_t>(prog_.const_tables.size());
+  prog_.const_tables.push_back(SsaConstTable{
+      .name = std::move(name),
+      .words = std::move(words),
+      .alias_set = alias_set,
+  });
+  return id;
+}
+
+uint32_t LambSsaBuilder::AddHelper(LambSsaProgram helper) {
+  helper.is_internal = true;
+  const auto id = static_cast<uint32_t>(prog_.helpers.size());
+  prog_.helpers.push_back(std::move(helper));
   return id;
 }
 
@@ -181,12 +201,14 @@ SsaValueId LambSsaBuilder::LoadBit(SsaValueId bm_ptr, SsaValueId row, uint8_t w,
 
 SsaValueId LambSsaBuilder::IsNullPtr(SsaValueId ptr) {
   const std::array<SsaValueId, 1> ops{ptr};
-  return Emit(SsaOp::kIsNullPtr, SsaType::Bool(), ops);
+  return Emit(SsaOp::kIsNullPtr, SsaType::Bool(prog_.insts[ptr].type.lanes),
+              ops);
 }
 
 SsaValueId LambSsaBuilder::IsNotNullPtr(SsaValueId ptr) {
   const std::array<SsaValueId, 1> ops{ptr};
-  return Emit(SsaOp::kIsNotNullPtr, SsaType::Bool(), ops);
+  return Emit(SsaOp::kIsNotNullPtr, SsaType::Bool(prog_.insts[ptr].type.lanes),
+              ops);
 }
 
 void LambSsaBuilder::Prefetch(SsaValueId ptr, bool for_write,
@@ -279,9 +301,39 @@ SsaValueId LambSsaBuilder::Trunc(SsaValueId a, SsaType dst) {
   return Emit(SsaOp::kTrunc, dst, ops);
 }
 
+SsaValueId LambSsaBuilder::SIToFP(SsaValueId a, SsaType dst) {
+  const std::array<SsaValueId, 1> ops{a};
+  return Emit(SsaOp::kSIToFP, dst, ops);
+}
+
+SsaValueId LambSsaBuilder::UIToFP(SsaValueId a, SsaType dst) {
+  const std::array<SsaValueId, 1> ops{a};
+  return Emit(SsaOp::kUIToFP, dst, ops);
+}
+
 SsaValueId LambSsaBuilder::BitCast(SsaValueId a, SsaType dst) {
   const std::array<SsaValueId, 1> ops{a};
   return Emit(SsaOp::kBitCast, dst, ops);
+}
+
+SsaValueId LambSsaBuilder::FDiv(SsaValueId a, SsaValueId b) {
+  const std::array<SsaValueId, 2> ops{a, b};
+  return Emit(SsaOp::kFDiv, prog_.insts[a].type, ops);
+}
+
+SsaValueId LambSsaBuilder::ByteSwap(SsaValueId a) {
+  const std::array<SsaValueId, 1> ops{a};
+  return Emit(SsaOp::kByteSwap, prog_.insts[a].type, ops);
+}
+
+SsaValueId LambSsaBuilder::IsFinite(SsaValueId a) {
+  const std::array<SsaValueId, 1> ops{a};
+  return Emit(SsaOp::kIsFinite, SsaType::Bool(prog_.insts[a].type.lanes), ops);
+}
+
+SsaValueId LambSsaBuilder::IsNaN(SsaValueId a) {
+  const std::array<SsaValueId, 1> ops{a};
+  return Emit(SsaOp::kIsNaN, SsaType::Bool(prog_.insts[a].type.lanes), ops);
 }
 
 SsaValueId LambSsaBuilder::Splat(SsaValueId scalar, uint8_t lanes) {
@@ -292,6 +344,23 @@ SsaValueId LambSsaBuilder::Splat(SsaValueId scalar, uint8_t lanes) {
 SsaValueId LambSsaBuilder::Iota(SsaValueId base, SsaType vec_ty) {
   const std::array<SsaValueId, 1> ops{base};
   return Emit(SsaOp::kIota, vec_ty, ops);
+}
+
+SsaValueId LambSsaBuilder::ExtractLane(SsaValueId vec, uint32_t lane,
+                                       SsaType elem_ty) {
+  const std::array<SsaValueId, 1> ops{vec};
+  return Emit(SsaOp::kExtractLane, elem_ty, ops, 0, lane);
+}
+
+SsaValueId LambSsaBuilder::InsertLane(SsaValueId vec, SsaValueId elem,
+                                      uint32_t lane) {
+  const std::array<SsaValueId, 2> ops{vec, elem};
+  return Emit(SsaOp::kInsertLane, prog_.insts[vec].type, ops, 0, lane);
+}
+
+SsaValueId LambSsaBuilder::BitMask(SsaValueId mask_vec, SsaType dst) {
+  const std::array<SsaValueId, 1> ops{mask_vec};
+  return Emit(SsaOp::kBitMask, dst, ops);
 }
 
 SsaValueId LambSsaBuilder::Cttz(SsaValueId x, bool is_zero_undef) {
@@ -330,6 +399,18 @@ SsaValueId LambSsaBuilder::HashCombine64(SsaValueId h1, SsaValueId h2) {
   return Emit(SsaOp::kHashCombine64, prog_.insts[h1].type, ops);
 }
 
+SsaValueId LambSsaBuilder::TwoSumAdd(SsaValueId a_f64, SsaValueId b_f64) {
+  const std::array<SsaValueId, 2> ops{a_f64, b_f64};
+  return Emit(SsaOp::kTwoSumAdd, SsaType::I64(prog_.insts[a_f64].type.lanes),
+              ops);
+}
+
+SsaValueId LambSsaBuilder::RegionResult(SsaValueId primary_id, uint32_t idx,
+                                        SsaType ty) {
+  const std::array<SsaValueId, 1> ops{primary_id};
+  return Emit(SsaOp::kRegionResult, ty, ops, 0, idx);
+}
+
 SsaValueId LambSsaBuilder::CompressStore(SsaValueId dst, SsaValueId cursor,
                                          SsaValueId vec, SsaValueId mask) {
   const std::array<SsaValueId, 4> ops{dst, cursor, vec, mask};
@@ -346,6 +427,24 @@ SsaValueId LambSsaBuilder::CallCold(uint32_t spec_id,
                                     std::span<const SsaValueId> args) {
   return Emit(SsaOp::kCallCold, prog_.call_specs[spec_id].ret_type, args, 0,
               spec_id);
+}
+
+SsaValueId LambSsaBuilder::CallInternal(uint32_t helper_idx,
+                                        std::span<const SsaValueId> args,
+                                        SsaType ret_ty) {
+  const SsaType rty =
+      (ret_ty.kind == SsaScalarKind::kVoid && helper_idx < prog_.helpers.size())
+          ? prog_.helpers[helper_idx].return_type
+          : ret_ty;
+  return Emit(SsaOp::kCallInternal, rty, args, 0, helper_idx);
+}
+
+SsaValueId LambSsaBuilder::ConstTablePtr(uint32_t table_idx,
+                                         uint8_t alias_set) {
+  const uint8_t a = (alias_set == 0 && table_idx < prog_.const_tables.size())
+                        ? prog_.const_tables[table_idx].alias_set
+                        : alias_set;
+  return Emit(SsaOp::kConstTablePtr, SsaType::Ptr(a), {}, 0, table_idx);
 }
 
 LambSsaBuilder::LoopHandle LambSsaBuilder::BeginLoop(
@@ -559,11 +658,18 @@ void LambSsaBuilder::Return(SsaValueId val) {
   }
 }
 
+void LambSsaBuilder::Return2(SsaValueId v0, SsaValueId v1) {
+  const std::array<SsaValueId, 2> ops{v0, v1};
+  (void)Emit(SsaOp::kReturn, SsaType::Void(), ops);
+}
+
 // ---------------------------------------------------------------------------
 // VerifyLambSsa
 // ---------------------------------------------------------------------------
 
-Status VerifyLambSsa(const LambSsaProgram& prog) {
+namespace {
+Status VerifyLambSsaImpl(const LambSsaProgram& prog, size_t shared_const_tables,
+                         size_t shared_helpers) {
   if (prog.fn_name.empty()) {
     return StatusError(Status::kInvalidArgument,
                        "LambSSA: empty function name");
@@ -572,6 +678,9 @@ Status VerifyLambSsa(const LambSsaProgram& prog) {
     return StatusError(Status::kInvalidArgument,
                        "LambSSA: invalid entry region");
   }
+  const size_t total_const_tables =
+      shared_const_tables + prog.const_tables.size();
+  const size_t total_helpers = shared_helpers + prog.helpers.size();
   // Verify alias domain IDs are unique and non-zero.
   std::unordered_set<uint8_t> seen_alias;
   for (const auto& d : prog.alias_domains) {
@@ -690,6 +799,16 @@ Status VerifyLambSsa(const LambSsaProgram& prog) {
         return StatusError(Status::kInvalidArgument,
                            "LambSSA: call spec index out of bounds");
       }
+      if (inst.op == SsaOp::kCallInternal && inst.aux >= total_helpers) {
+        cleanup();
+        return StatusError(Status::kInvalidArgument,
+                           "LambSSA: internal helper index out of bounds");
+      }
+      if (inst.op == SsaOp::kConstTablePtr && inst.aux >= total_const_tables) {
+        cleanup();
+        return StatusError(Status::kInvalidArgument,
+                           "LambSSA: const table index out of bounds");
+      }
       if (inst.op == SsaOp::kRegion) {
         if (auto st = self(self, inst.sub_region); !st.ok()) {
           cleanup();
@@ -727,7 +846,19 @@ Status VerifyLambSsa(const LambSsaProgram& prog) {
     return Status::kSuccess;
   };
 
+  for (size_t hi = 0; hi < prog.helpers.size(); ++hi) {
+    if (auto st = VerifyLambSsaImpl(prog.helpers[hi], total_const_tables,
+                                    shared_helpers + hi);
+        !st.ok()) {
+      return st;
+    }
+  }
   return verify_region(verify_region, prog.entry_region);
+}
+}  // namespace
+
+Status VerifyLambSsa(const LambSsaProgram& prog) {
+  return VerifyLambSsaImpl(prog, 0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1727,6 +1858,8 @@ const char* OpName(SsaOp op) noexcept {
       return "trunc";
     case SsaOp::kSIToFP:
       return "sitofp";
+    case SsaOp::kUIToFP:
+      return "uitofp";
     case SsaOp::kFPToSI:
       return "fptosi";
     case SsaOp::kBitCast:
@@ -1783,6 +1916,10 @@ const char* OpName(SsaOp op) noexcept {
       return "call.bc";
     case SsaOp::kCallCold:
       return "call.cold";
+    case SsaOp::kCallInternal:
+      return "call.internal";
+    case SsaOp::kConstTablePtr:
+      return "const.table";
     case SsaOp::kReturn:
       return "ret";
   }
@@ -1795,13 +1932,17 @@ StatusOr<LambSsaOptStats> OptimizeLambSsa(LambSsaProgram& prog,
                                           const LambSsaOptOptions& opts) {
   if (auto st = VerifyLambSsa(prog); !st.ok()) return st;
   LambSsaOptStats stats;
-  if (opts.enable_lattice_fold) RunLatticeFoldPass(prog, stats);
-  if (opts.enable_gvn_dce) RunGvnDcePass(prog, stats);
-  if (opts.enable_licm) RunLicmPass(prog, stats);
-  if (opts.enable_micro_buffer) RunMicroBufferPass(prog, opts, stats);
-  if (opts.enable_amac_lower) RunAmacPrepPass(prog, stats);
-  if (opts.enable_error_sink) RunErrorSinkPass(prog, stats);
-  if (opts.enable_gvn_dce) RunGvnDcePass(prog, stats);
+  auto opt_one = [&](LambSsaProgram& p) {
+    if (opts.enable_lattice_fold) RunLatticeFoldPass(p, stats);
+    if (opts.enable_gvn_dce) RunGvnDcePass(p, stats);
+    if (opts.enable_licm) RunLicmPass(p, stats);
+    if (opts.enable_micro_buffer) RunMicroBufferPass(p, opts, stats);
+    if (opts.enable_amac_lower) RunAmacPrepPass(p, stats);
+    if (opts.enable_error_sink) RunErrorSinkPass(p, stats);
+    if (opts.enable_gvn_dce) RunGvnDcePass(p, stats);
+  };
+  for (auto& helper : prog.helpers) opt_one(helper);
+  opt_one(prog);
   if (auto st = VerifyLambSsa(prog); !st.ok()) return st;
   return stats;
 }

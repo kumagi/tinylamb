@@ -1699,11 +1699,6 @@ class CodegenBuilder {
                              Val* dense_key_nulls, Val* dense_base,
                              Val* dense_span, Val* dense_null_gid,
                              Val* tile_gids);
-  bool EmitSortStage(span<const JitSortKeySpec> keys,
-                     const SortKeyLayout& layout,
-                     JitInt64Kernels::Impl::SortStageVariant variant,
-                     JitCompileTier tier = JitCompileTier::kTierA);
-  bool EmitSortCompareRows(span<const JitSortKeySpec> keys);
   // Opens a kernel over a read-only descriptor and, when `state_bytes > 0`, a
   // disjoint read-modify-write state record.
   LFn* OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
@@ -1716,8 +1711,6 @@ class CodegenBuilder {
                       Val* build, Val* build_out, bool build_optional, Val* n);
   bool EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
                               JitCompileTier tier);
-  bool EmitWindowKernel(JitWindowStage::Kernel kernel, JitCompileTier tier,
-                        uint8_t frame_slot = 0);
   bool EmitEncodedStage(const LambScalar& program,
                         span<const StageProgram::EncodedReadSpec> read_specs,
                         bool is_filter, string_view fn_name,

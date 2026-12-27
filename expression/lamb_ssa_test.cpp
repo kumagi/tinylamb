@@ -335,10 +335,12 @@ TEST(LambSsaTest, BitcodeRuntimeInliningSliceEq) {
 
   const uint32_t spec_eq = b.AddCallSpec(SsaExternalCallSpec{
       .name = "TinylambBcSliceEq",
+      .fallback_name = "",
       .ret_type = SsaType::U64(),
       .arg_types = {SsaType::Ptr(), SsaType::Ptr()},
       .is_bc = true,
       .readonly = true,
+      .readonly_args = {},
   });
 
   const SsaValueId zero = b.ConstI64(0);
@@ -458,6 +460,46 @@ TEST(LambSsaTest, ExplicitSimdCompressStoreParity) {
   ASSERT_FALSE(ll.empty());
   EXPECT_NE(ll.find("<4 x i64>"), std::string::npos);
   EXPECT_NE(ll.find("llvm.loop.estimated_trip_count"), std::string::npos);
+}
+
+TEST(LambSsaTest, InternalHelperConstTableAndReturn2) {
+  LambSsaBuilder b("pair_lookup", SsaType::I64(), "pair_lookup");
+  const uint32_t tbl_idx =
+      b.AddConstTable("scale_tbl", std::vector<uint32_t>{3U, 7U, 11U, 19U});
+
+  LambSsaBuilder hb("scale_pair", SsaType::I64(), "scale_pair");
+  hb.Program().return_type2 = SsaType::I64();
+  hb.Program().is_internal = true;
+  hb.Program().no_inline = true;
+  hb.Program().preserve_most = true;
+  const SsaValueId h_idx =
+      hb.AddParam(SsaParam{.name = "idx", .type = SsaType::I64()});
+  const SsaValueId h_val =
+      hb.AddParam(SsaParam{.name = "val", .type = SsaType::I64()});
+  const SsaValueId tp = hb.ConstTablePtr(tbl_idx);
+  const SsaValueId factor =
+      hb.ZExt(hb.LoadAt(tp, h_idx, SsaType::U32(), 4), SsaType::I64());
+  hb.Return2(hb.Mul(h_val, factor), hb.Add(h_val, factor));
+  const uint32_t h_fn = b.AddHelper(std::move(hb).Finish());
+
+  const SsaValueId p_idx =
+      b.AddParam(SsaParam{.name = "idx", .type = SsaType::I64()});
+  const SsaValueId p_val =
+      b.AddParam(SsaParam{.name = "val", .type = SsaType::I64()});
+  const SsaValueId r0 = b.CallInternal(h_fn, std::array{p_idx, p_val});
+  const SsaValueId r1 = b.RegionResult(r0, 1, SsaType::I64());
+  b.Return(b.Add(r0, r1));
+
+  auto mod = CompileLambSsaModule(
+      std::move(b).Finish(), jit_detail::JitCompileTier::kTierA, "pair_tbl");
+  ASSERT_TRUE(mod.Valid());
+  using Fn = int64_t (*)(int64_t, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("pair_lookup"));
+  ASSERT_NE(fn, nullptr);
+
+  EXPECT_EQ(fn(0, 10), 30 + 13);
+  EXPECT_EQ(fn(2, 5), 55 + 16);
+  EXPECT_EQ(fn(3, 4), 76 + 23);
 }
 
 }  // namespace
