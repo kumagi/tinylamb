@@ -1814,5 +1814,102 @@ TEST_F(WindowCoEvalTest, K6LagLeadSinglePartitionParallelAndGroupsValidation) {
   }
 }
 
+TEST_F(WindowCoEvalTest, ParallelRankingTopKMergesSortKeyOrderDomains) {
+  const Schema input_schema(
+      "t", {Column("id", ValueType::kInt64), Column("k", ValueType::kVarChar)});
+  const Schema output_schema =
+      input_schema + Schema("", {Column("rn", ValueType::kInt64)});
+  auto w = std::make_shared<WindowFunctionCallExpression>();
+  w->function = "ROW_NUMBER";
+  w->order_by.push_back(
+      WindowOrderTerm{.expression = ColumnValueExp("k"), .ascending = true});
+  const std::vector<NamedExpression> outputs{{"rn", w}};
+
+  auto run_two_workers = [&](const std::vector<Row>& w0_rows,
+                             const std::vector<Row>& w1_rows, size_t limit,
+                             bool always_spill, bool spill_w0_after_consume) {
+    auto& mb = ProcessMemoryBudget::Global();
+    const bool prev_spill = mb.AlwaysSpillEnabled();
+    mb.SetTestAlwaysSpill(always_spill);
+    struct Guard {
+      ProcessMemoryBudget& mb;
+      bool prev_spill;
+      ~Guard() { mb.SetTestAlwaysSpill(prev_spill); }
+    } guard{mb, prev_spill};
+
+    QueryMemoryCoordinator coord(nullptr);
+    auto grant_or = coord.AcquireGrant(size_t{64} << 20);
+    EXPECT_TRUE(grant_or.HasValue());
+    OocQueryMetrics metrics;
+    PipelineContext ctx(context_.get(), std::move(grant_or.Value()), 2);
+    OocQueryScope scope(&metrics, &ctx.grant);
+    ctx.permitted_dop = 2;
+    OocWindowSink sink(input_schema, output_schema, outputs,
+                       /*preserve_input_order=*/false,
+                       /*spill_capable_plan=*/true, size_t{64} << 20);
+    EXPECT_TRUE(sink.TryEnableRankingLimit(0, limit));
+    Status st = sink.Init(&ctx, 2);
+    if (!st.ok()) return st;
+
+    auto feed = [&](size_t worker_id, const std::vector<Row>& rows) -> Status {
+      if (rows.empty()) return Status::kSuccess;
+      DataChunk chunk(input_schema, rows.size());
+      for (const Row& r : rows) chunk.Append(r);
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView tile;
+      RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+      return sink.ConsumeTile(&ctx, worker_id, tile);
+    };
+
+    st = feed(0, w0_rows);
+    if (!st.ok()) return st;
+    if (spill_w0_after_consume) {
+      st = sink.OnSpillRequested(&ctx, 0);
+      if (!st.ok()) return st;
+    }
+    st = feed(1, w1_rows);
+    if (!st.ok()) return st;
+    st = sink.Combine(&ctx);
+    if (!st.ok()) return st;
+    return sink.Finalize(&ctx).GetStatus();
+  };
+
+  const Value bin_a = Value("a").WithCollation(1);
+  const Value bin_b = Value("b").WithCollation(1);
+  const Value ci_z = Value("z").WithCollation(2);
+  const Value ci_a = Value("a").WithCollation(2);
+  const Value raw_a = Value("a");
+  const Value raw_b = Value("b");
+
+  const std::vector<Row> w0_bin{Row({Value(int64_t{1}), bin_a}),
+                                Row({Value(int64_t{2}), bin_b})};
+  const std::vector<Row> w1_ci{Row({Value(int64_t{3}), ci_z})};
+  const std::vector<Row> w0_raw{Row({Value(int64_t{1}), raw_a}),
+                                Row({Value(int64_t{2}), raw_b})};
+  const std::vector<Row> w0_ci{Row({Value(int64_t{1}), ci_a})};
+  const std::vector<Row> w1_bin{Row({Value(int64_t{2}), bin_b})};
+  const std::vector<Row> w1_null{Row({Value(int64_t{2}), Value()})};
+
+  // Resident and spill both reject binary vs und:ci, even when the und:ci row
+  // loses to worker 0's limit=1 bound.
+  EXPECT_EQ(run_two_workers(w0_bin, w1_ci, 1, false, false).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(run_two_workers(w0_bin, w1_ci, 1, true, false).GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(run_two_workers(w0_bin, w1_ci, 1, false, true).GetCode(),
+            StatusCode::kInvalidArgument);
+  // Untagged columnar VARCHAR observes kBinary, so mixing with und:ci fails.
+  EXPECT_EQ(run_two_workers(w0_raw, w1_ci, 1, false, false).GetCode(),
+            StatusCode::kInvalidArgument);
+  // limit=0 still observes and rejects conflicting worker domains.
+  EXPECT_EQ(run_two_workers(w0_bin, w1_ci, 0, false, false).GetCode(),
+            StatusCode::kInvalidArgument);
+
+  EXPECT_EQ(run_two_workers(w0_bin, w1_bin, 1, false, false), Status::kSuccess);
+  EXPECT_EQ(run_two_workers(w0_raw, w1_bin, 1, false, false), Status::kSuccess);
+  EXPECT_EQ(run_two_workers(w0_ci, {}, 1, false, false), Status::kSuccess);
+  EXPECT_EQ(run_two_workers(w0_ci, w1_null, 1, false, false), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb

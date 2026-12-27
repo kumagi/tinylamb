@@ -163,6 +163,11 @@ class ExternalSorter {
   [[nodiscard]] std::span<const SortKeyOrder> KeyOrders() const noexcept {
     return key_orders_;
   }
+  // Merges pre-observed collation domains into `key_orders_` starting at
+  // `offset` (e.g. when draining a bounded Top-K state that already evicted
+  // earlier rows).
+  [[nodiscard]] Status MergeKeyOrders(std::span<const SortKeyOrder> orders,
+                                      size_t offset = 0);
 
  private:
   struct MergeStream {

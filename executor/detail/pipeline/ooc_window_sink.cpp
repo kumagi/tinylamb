@@ -6579,6 +6579,8 @@ Status DrainTopKStateToSorter(
                        ctx, input_schema, base_cols, group, budget_bytes,
                        ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
   if (*topk_state != nullptr) {
+    RETURN_IF_FAIL(local_sorter->MergeKeyOrders((*topk_state)->order_specs,
+                                                group.partition_by.size()));
     RETURN_IF_FAIL((*topk_state)->DrainToSorter(ctx, local_sorter.get()));
     topk_state->reset();
   }
@@ -8912,6 +8914,30 @@ Status OocWindowSink::ConsumeRankingTopKState(
     }
   }
   const uint32_t n = input.Size();
+  if (st->use_columnar) {
+    for (size_t t = 0; t < st->order_specs.size(); ++t) {
+      const slot_t oslot = grp.order_slots[t];
+      if (oslot >= input.ColumnCount()) {
+        continue;
+      }
+      const auto& cb = st->store.cols[oslot];
+      if (cb.type != VT::kVarChar) {
+        continue;
+      }
+      const TileColumnView& cv = input.Col(oslot);
+      if (cv.logical_type != VT::kVarChar || cv.IsAllNull()) {
+        continue;
+      }
+      // CanConsumeTile guaranteed uniform non-JSON collation across `cv`.
+      for (uint32_t r = 0; r < n; ++r) {
+        const uint32_t pr = input.MapRow(r);
+        if (pr != kNullRowIndex && !cv.IsNullPhysical(pr)) {
+          RETURN_IF_FAIL(st->order_specs[t].Observe(cv.ValueAtPhysical(pr)));
+          break;
+        }
+      }
+    }
+  }
   const TileColumnView* fast_part_col = nullptr;
   const int64_t* fast_part_flat_i64 = nullptr;
   bool fast_part_all_null = false;
@@ -8966,7 +8992,9 @@ Status OocWindowSink::ConsumeRankingTopKState(
     const TileColumnView& ocol = input.Col(oslot);
     if (ocol.phys_rows != input.PhysicalSize() || ocol.is_heterogeneous ||
         ocol.encoding == TileEncoding::kRowRef ||
-        (!st->use_columnar && ocol.logical_type == VT::kVarChar)) {
+        (!st->use_columnar && (ocol.logical_type == VT::kVarChar ||
+                               ocol.logical_type == VT::kStruct ||
+                               ocol.logical_type == VT::kArray))) {
       chunk_fast_order_compare = false;
       break;
     }
@@ -9101,18 +9129,6 @@ Status OocWindowSink::ConsumeRankingTopKState(
     }
 
     if (st->use_columnar) {
-      for (size_t t = 0; t < st->order_specs.size(); ++t) {
-        const slot_t oslot = grp.order_slots[t];
-        const auto& cb = st->store.cols[oslot];
-        if (cb.type == VT::kVarChar &&
-            (st->order_specs[t].KeyCollation() != Collation::kNone ||
-             cb.collation != Collation::kNone) &&
-            phys_r != kNullRowIndex &&
-            !input.Col(oslot).IsNullPhysical(phys_r)) {
-          RETURN_IF_FAIL(st->order_specs[t].Observe(
-              input.Col(oslot).ValueAtPhysical(phys_r)));
-        }
-      }
       if (st->limit == 0) {
         continue;
       }
@@ -12376,6 +12392,37 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
     }
   }
 
+  const size_t p_count = groups_[0].partition_by.size();
+  const size_t o_count = groups_[0].order_by.size();
+  std::vector<SortKeyOrder> merged_order_specs;
+  merged_order_specs.reserve(o_count);
+  for (const WindowOrderTerm& t : groups_[0].order_by) {
+    merged_order_specs.emplace_back(t.ascending, t.nulls_first,
+                                    CollationOfExpression(t.expression));
+  }
+  for (const auto& w : topk_workers_) {
+    if (w == nullptr) {
+      continue;
+    }
+    if (w->stage0_sorter != nullptr) {
+      const std::span<const SortKeyOrder> sk = w->stage0_sorter->KeyOrders();
+      if (sk.size() < p_count + o_count) {
+        return StatusError(SC::kCorrupt,
+                           "window sorter key count smaller than group");
+      }
+      for (size_t t = 0; t < o_count; ++t) {
+        RETURN_IF_FAIL(merged_order_specs[t].Merge(sk[p_count + t]));
+      }
+    }
+    if (w->topk_state != nullptr &&
+        w->topk_state->order_specs.size() == o_count) {
+      for (size_t t = 0; t < o_count; ++t) {
+        RETURN_IF_FAIL(
+            merged_order_specs[t].Merge(w->topk_state->order_specs[t]));
+      }
+    }
+  }
+
   auto drain_worker_into_sorter = [&](RankingTopKWorker* w,
                                       ExternalSorter* dst) -> Status {
     if (w == nullptr) {
@@ -12416,6 +12463,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
         std::unique_ptr<ExternalSorter>, merged_sorter,
         MakeWindowGroupSorter(ctx, input_schema_, base_cols, groups_[0],
                               budget_bytes_, always_spill));
+    RETURN_IF_FAIL(merged_sorter->MergeKeyOrders(merged_order_specs, p_count));
     for (auto& w : topk_workers_) {
       RETURN_IF_FAIL(drain_worker_into_sorter(w.get(), merged_sorter.get()));
       w.reset();
@@ -12445,6 +12493,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
 
   if (topk_state_ != nullptr) {
     RankingTopKState* st = topk_state_.get();
+    st->order_specs = std::move(merged_order_specs);
     const SpecGroup& grp = *st->group;
     const bool allow_dense_part =
         (in_mem_budget_ == 0 || in_mem_budget_ >= (size_t{64} << 10));
@@ -12540,16 +12589,6 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
                 continue;
               }
             }
-            for (size_t t = 0; t < st->order_specs.size(); ++t) {
-              const slot_t oslot = grp.order_slots[t];
-              const auto& cb = src_st->store.cols[oslot];
-              if (cb.type == VT::kVarChar && cb.is_null[cand.col_slot] == 0 &&
-                  (st->order_specs[t].KeyCollation() != Collation::kNone ||
-                   cb.collation != Collation::kNone)) {
-                RETURN_IF_FAIL(st->order_specs[t].Observe(
-                    src_st->store.ReadValue(cand.col_slot, oslot)));
-              }
-            }
             uint32_t new_slot = 0;
             size_t new_str_bytes = 0;
             bool copied = st->store.CopySlotFrom(
@@ -12581,10 +12620,6 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
             cand.row_bytes = EstimateRowMemoryBytes(cand.full_row) +
                              sizeof(RankingTopKState::Entry) - sizeof(Row);
             st->StampFastKey0(&cand);
-          }
-          for (size_t t = 0; t < st->order_specs.size(); ++t) {
-            RETURN_IF_FAIL(st->order_specs[t].Observe(
-                KeyAt(cand.full_row, grp.order_slots[t])));
           }
           RankingTopKState::PartHeap* dst_ph =
               st->ResolvePartForRow(cand.full_row, allow_dense_part);

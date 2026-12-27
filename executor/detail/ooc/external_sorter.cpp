@@ -2069,6 +2069,23 @@ void ExternalSorter::Reset() noexcept {
   op_budget_cache_.ReleaseAll();
 }
 
+Status ExternalSorter::MergeKeyOrders(std::span<const SortKeyOrder> orders,
+                                      size_t offset) {
+  if (offset > key_orders_.size() ||
+      orders.size() > key_orders_.size() - offset) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "sort key count mismatch when merging domains");
+  }
+  for (size_t i = 0; i < orders.size(); ++i) {
+    if (options_.keys[offset + i].ignore_collation_tags ||
+        options_.keys[offset + i].fold_ci_values) {
+      continue;
+    }
+    RETURN_IF_FAIL(key_orders_[offset + i].Merge(orders[i]));
+  }
+  return Status::kSuccess;
+}
+
 Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
                                       SpillSegmentId* seg_out) {
   RETURN_IF_FAIL(CheckStoreAlive(options_.spill_store, spill_store_alive_));
