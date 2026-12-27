@@ -4416,7 +4416,7 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
     CodegenBuilder(unit).EmitStage(
         progs, flt, {}, {}, r.links, r.decimal_spans, r.stage_ir, v_simd_w,
         r.use_opt_facts, nullptr, {}, sv, nullptr, eff_wp, flt_opt, eff_p_opts,
-        {}, false, shape_specs, 0ULL, false, false, false, r.decimal_outputs);
+        shape_specs, 0ULL, false, false, false, r.decimal_outputs);
     ApplyPreferVectorWidth(*unit.mod, v_tier, r.prefer_vector_width);
     return unit.Compile(dump_tag, v_tier);
   };
@@ -4619,10 +4619,6 @@ JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
     ReduceVariant var, bool two_limb, bool block_if_busy) noexcept {
   if (!recipe || !is_reduce) return nullptr;
   const size_t slot = ReduceSlot(var, two_limb);
-  using SV = CodegenBuilder::StageVariant;
-  static constexpr array<SV, kReduceVariantCount> kStageVars{
-      SV::kReduceDenseHot, SV::kReduceDenseWarm, SV::kReduceSelHot,
-      SV::kReduceSelWarm, SV::kReduceGen};
   return EnsureCompiledSlot(
       reduce_fns[slot], reduce_failed_epoch[slot], reduce_jits[slot],
       variant_mu_, block_if_busy, /*check_budget_cancel=*/false,
@@ -4635,14 +4631,19 @@ JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
         const span<const StageOptResult> p_opts =
             r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
                             : span<const StageOptResult>{};
-        IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(
-            r.program_ptrs, flt, {}, {}, r.links, {}, r.stage_ir,
-            var == ReduceVariant::kGen ? 0U : simd_width, r.use_opt_facts,
-            nullptr, {}, kStageVars[static_cast<size_t>(var)], nullptr,
-            r.wp_all_unchecked, flt_opt, p_opts, r.reduce_aggs, two_limb);
-        ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
-        auto handle = unit.Compile(sym, tier);
+        const StageReduceConfig cfg{
+            .variant = var,
+            .sym_name = sym,
+            .simd_width = var == ReduceVariant::kGen
+                              ? uint8_t{0}
+                              : static_cast<uint8_t>(simd_width),
+            .two_limb = two_limb,
+        };
+        LambSsaProgram prog = BuildReduceStageSsa(
+            r.program_ptrs, flt, r.stage_ir, r.use_opt_facts,
+            r.wp_all_unchecked, flt_opt, p_opts, r.reduce_aggs, cfg);
+        prog.prefer_vec_width = r.prefer_vector_width;
+        auto handle = CompileLambSsaProgram(prog, tier, sym);
         if (!handle) return {};
         ReduceFn fn = handle->Lookup<ReduceFn>(sym);
         if (!fn) return {nullptr, {}, 0, true};

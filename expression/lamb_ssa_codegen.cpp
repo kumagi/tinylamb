@@ -657,11 +657,14 @@ class LambSsaEmitter {
           const SsaValueId mask_id = prog.Operand(id, 3);
           llvm::Value* cursor = V(cur_id);
           const SsaType vty = prog.insts[vec_id].type;
-          if (vty.ElemBytes() == 2U) {
+          const bool exact_bounds = (inst.flags & 1U) != 0U;
+          if (exact_bounds || vty.ElemBytes() == 2U) {
             llvm::Value* dst_ptr = u.b.CreateInBoundsGEP(
                 ToLlvmScalarType(u, vty.kind), V(dst_id), cursor);
             auto* cs = u.b.CreateMaskedCompressStore(
-                V(vec_id), dst_ptr, llvm::Align(alignof(uint16_t)), V(mask_id));
+                V(vec_id), dst_ptr,
+                llvm::Align(std::max<uint32_t>(vty.ElemBytes(), 1U)),
+                V(mask_id));
             TagMemOp(cs, prog.insts[dst_id].type.alias_set);
           } else {
             EmitCompressStore(u, fn, V(vec_id), V(dst_id), cursor, V(mask_id),
@@ -1024,9 +1027,19 @@ class LambSsaEmitter {
           vals[id] = u.b.CreateFPToSI(V(prog.Operand(id, 0)),
                                       ToLlvmType(u, inst.type));
           break;
-        case SsaOp::kBitCast:
-          vals[id] = BCast(u, V(prog.Operand(id, 0)), ToLlvmType(u, inst.type));
+        case SsaOp::kBitCast: {
+          llvm::Value* v = V(prog.Operand(id, 0));
+          llvm::Type* dst = ToLlvmType(u, inst.type);
+          if (inst.type.kind == SsaScalarKind::kBool && inst.type.lanes > 1U &&
+              v->getType()->isIntegerTy()) {
+            llvm::Type* mask_int_ty = u.b.getIntNTy(inst.type.lanes);
+            if (v->getType() != mask_int_ty) {
+              v = u.b.CreateTruncOrBitCast(v, mask_int_ty);
+            }
+          }
+          vals[id] = BCast(u, v, dst);
           break;
+        }
         case SsaOp::kSplat:
           vals[id] = Splat(u, inst.type.lanes, V(prog.Operand(id, 0)));
           break;
@@ -1252,8 +1265,13 @@ class LambSsaEmitter {
               u, w, V(prog.Operand(id, 0)), V(prog.Operand(id, 1)),
               V(prog.Operand(id, 2)), st_in, two_limb, split_oow);
           vals[id] = st_out.l0;
-          extra_results[id] = {st_out.l0,   st_out.l1,  st_out.l2,
-                               st_out.seen, st_out.nnz, st_out.oow};
+          extra_results[id] = {
+              st_out.l0,
+              st_out.l1,
+              st_out.l2 != nullptr ? st_out.l2 : V(prog.Operand(id, 5)),
+              st_out.seen,
+              st_out.nnz,
+              st_out.oow};
           break;
         }
         case SsaOp::kTwoSumAdd: {

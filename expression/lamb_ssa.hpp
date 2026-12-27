@@ -706,7 +706,7 @@ class LambSsaBuilder {
                                                   SsaValueId b_f64);
   SsaValueId RegionResult(SsaValueId primary_id, uint32_t idx, SsaType ty);
   SsaValueId CompressStore(SsaValueId dst, SsaValueId cursor, SsaValueId vec,
-                           SsaValueId mask);
+                           SsaValueId mask, bool exact_bounds = false);
   SsaValueId CallBc(uint32_t spec_id, std::span<const SsaValueId> args);
   SsaValueId CallCold(uint32_t spec_id, std::span<const SsaValueId> args);
   std::pair<SsaValueId, SsaValueId> CallCold2(uint32_t spec_id,

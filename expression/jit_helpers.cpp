@@ -1174,17 +1174,6 @@ SsaLane EmitCaseLut(IrUnit& u, const LambScalar::CaseLutView& h,
   return {out_v, out_n, false};
 }
 
-Val* EmitHorizontalSum128(IrUnit& u, Val* lo, Val* hi, unsigned width) {
-  auto at = [&](Val* v, unsigned k) {
-    return width > 1U ? u.b.CreateExtractElement(v, u.I64(k)) : v;
-  };
-  Val* sum = CInt(u.i128, 0);
-  for (unsigned k = 0; k < width; ++k) {
-    sum = u.Add(sum, EmitPackI128(u, at(lo, k), at(hi, k), /*sext_hi=*/true));
-  }
-  return sum;
-}
-
 Val* EmitHorizontalExtreme(IrUnit& u, JitStageAggKind kind, Val* v,
                            unsigned width) {
   auto at = [&](unsigned k) {

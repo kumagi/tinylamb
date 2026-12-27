@@ -753,9 +753,12 @@ SsaValueId LambSsaBuilder::RegionResult(SsaValueId primary_id, uint32_t idx,
 }
 
 SsaValueId LambSsaBuilder::CompressStore(SsaValueId dst, SsaValueId cursor,
-                                         SsaValueId vec, SsaValueId mask) {
+                                         SsaValueId vec, SsaValueId mask,
+                                         bool exact_bounds) {
   const std::array<SsaValueId, 4> ops{dst, cursor, vec, mask};
-  return Emit(SsaOp::kCompressStore, prog_.insts[cursor].type, ops);
+  return Emit(SsaOp::kCompressStore, prog_.insts[cursor].type, ops, 0, 0,
+              SsaCheckMode::kWrap, SsaCmpPred::kEq, SsaBranchHint::kNone,
+              exact_bounds ? uint8_t{1} : uint8_t{0});
 }
 
 SsaValueId LambSsaBuilder::CallBc(uint32_t spec_id,

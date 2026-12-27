@@ -167,7 +167,6 @@ void CodegenBuilder::EmitStage(
     LFn* precreated_outer, bool wp_all_unchecked,
     const StageOptResult* precomputed_filter_opt,
     span<const StageOptResult> precomputed_proj_opts,
-    span<const StageAggBinding> reduce_aggs, bool reduce_two_limb,
     span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs,
     uint64_t only_roots_mask, bool escape_has_selection,
     bool escape_assume_nonnull, bool escape_elide_nulls,
@@ -183,17 +182,6 @@ void CodegenBuilder::EmitStage(
     return std::nullopt;
   };
   const bool packed = !layouts.empty();
-  const bool is_reduce = !reduce_aggs.empty();
-  const bool is_any_agg = is_reduce;
-  const bool is_reduce_dense_hot = variant == StageVariant::kReduceDenseHot;
-  const bool is_reduce_dense_warm = variant == StageVariant::kReduceDenseWarm;
-  const bool is_reduce_sel_hot = variant == StageVariant::kReduceSelHot;
-  const bool is_reduce_sel_warm = variant == StageVariant::kReduceSelWarm;
-  const bool is_reduce_gen = variant == StageVariant::kReduceGen;
-  const bool is_reduce_sel_simd = is_reduce_sel_hot || is_reduce_sel_warm;
-  const bool is_reduce_simd =
-      is_reduce_dense_hot || is_reduce_dense_warm || is_reduce_sel_simd;
-  const bool reduce_assume_nn = is_reduce_dense_hot || is_reduce_sel_hot;
   const bool is_single_hot = variant == StageVariant::kSingleHot;
   const bool is_single_warm = variant == StageVariant::kSingleWarm;
   const bool is_single_gen = variant == StageVariant::kSingleGen;
@@ -202,13 +190,13 @@ void CodegenBuilder::EmitStage(
   const size_t filter_offset = filter ? 1U : 0U;
   const size_t output_count = StageOutputCount(programs);
   const StageRegionExecPlan region_plan =
-      is_escape_region
-          ? StageRegionExecPlan{}
-          : BuildStageRegionExecPlan(stage_ir, filter, programs, decimal_inputs,
-                                     /*allow_speculative_slice=*/!is_any_agg,
-                                     is_any_agg, packed, decimal_outputs);
+      is_escape_region ? StageRegionExecPlan{}
+                       : BuildStageRegionExecPlan(
+                             stage_ir, filter, programs, decimal_inputs,
+                             /*allow_speculative_slice=*/true,
+                             /*is_reduce=*/false, packed, decimal_outputs);
   const bool use_call_escape_split = !is_escape_region && !packed &&
-                                     !is_any_agg && simd_width >= 2U &&
+                                     simd_width >= 2U &&
                                      region_plan.has_call_escape;
   const bool restrict_proj0 =
       (is_escape_region && only_roots_mask != 0ULL && programs.size() == 1U) ||
@@ -280,9 +268,7 @@ void CodegenBuilder::EmitStage(
                                   });
   };
   vector<unsigned> outer_nc;
-  if (is_reduce) {
-    outer_nc = {0};
-  } else if (packed) {
+  if (packed) {
     outer_nc = {0, 3};
     if (!has_slice_literal(filter)) outer_nc.push_back(1);
   } else {
@@ -291,21 +277,7 @@ void CodegenBuilder::EmitStage(
   }
   LFn* outer = precreated_outer;
   if (outer == nullptr) {
-    if (is_reduce) {
-      using RV = JitInt64Kernels::Impl::ReduceVariant;
-      const RV rv =
-          is_reduce_dense_hot
-              ? RV::kDenseHot
-              : (is_reduce_dense_warm
-                     ? RV::kDenseWarm
-                     : (is_reduce_sel_hot
-                            ? RV::kSelHot
-                            : (is_reduce_sel_warm ? RV::kSelWarm : RV::kGen)));
-      const char* rsym =
-          JitInt64Kernels::Impl::ReduceSymName(rv, reduce_two_limb);
-      outer = u.CreateFn(u.i64, {u.ptr, u.i64, u.i64}, rsym,
-                         LFn::ExternalLinkage, {0}, {0}, {}, outer_nc);
-    } else if (packed) {
+    if (packed) {
       outer = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr},
                          "tinylamb_scalar_stage", LFn::ExternalLinkage, {3},
                          {0, 1}, {3}, outer_nc);
@@ -434,15 +406,13 @@ void CodegenBuilder::EmitStage(
   // via `inputs_base` instead of hoisting many pointers into `entry` and
   // spilling them to `(%rsp)`.
   const bool defer_in_ptrs =
-      (is_reduce && total_in_cols >= 6U) ||
-      (!is_any_agg && !packed && simd_width == 0 &&
-       (total_in_cols >= 5U || (any_call && total_in_cols >= 2U) ||
-        (filter != nullptr && output_count >= 2U)));
+      !packed && simd_width == 0 &&
+      (total_in_cols >= 5U || (any_call && total_in_cols >= 2U) ||
+       (filter != nullptr && output_count >= 2U));
   // Hoist Input {values, nulls} descriptors once in the outer entry block when
   // they fit in GPRs, or record `inputs_base` + `col_idx` for deferred loads.
   const bool hoist_nonnull_inputs =
-      is_single_hot || (is_escape_region && escape_assume_nonnull) ||
-      reduce_assume_nn;
+      is_single_hot || (is_escape_region && escape_assume_nonnull);
   auto load_inputs = [&](const LambScalar& program, Val* inputs_ptr,
                          span<const uint32_t> sources,
                          span<const LambScalar::DecimalInput> dec_specs,
@@ -481,54 +451,29 @@ void CodegenBuilder::EmitStage(
     }
     return cols;
   };
-  using ReduceDesc = JitInt64Kernels::Impl::ReduceExecDesc;
-  using ReduceK5bOut = JitInt64Kernels::Impl::ReduceK5bOut;
   Val* count_arg = is_packed_edge ? outer->getArg(3) : outer->getArg(2);
-  Val* start_arg = (is_packed_edge || is_reduce)
-                       ? outer->getArg(is_packed_edge ? 2 : 1)
-                       : nullptr;
+  Val* start_arg = is_packed_edge ? outer->getArg(2) : nullptr;
   Val* init_cursor_arg = is_packed_edge ? outer->getArg(4) : nullptr;
   LFn* packed_edge_fn = nullptr;
   LFn* escape_fn = nullptr;
   bool escape_elide_nulls_for_child = false;
-  Val* reduce_desc = is_reduce ? outer->getArg(0) : nullptr;
-  auto load_byte_off = [&](Val* base, Ty* ty, size_t off) -> llvm::LoadInst* {
-    return u.Load(ty, IGep(u, u.i8, base, u.I64(off)));
-  };
-  auto load_rdesc_raw = [&](Ty* ty, size_t off) {
-    return load_byte_off(reduce_desc, ty, off);
-  };
   Val* selection_arg =
-      (is_reduce && (is_reduce_sel_simd || is_reduce_gen))
-          ? static_cast<Val*>(
-                load_rdesc_raw(u.ptr, offsetof(ReduceDesc, selection)))
-          : ((!packed &&
-              (is_single_gen || (is_escape_region && escape_has_selection)))
-                 ? static_cast<Val*>(outer->getArg(1))
-                 : nullptr);
-  Val* logical_rows_arg =
-      is_any_agg
-          ? nullptr
-          : (is_packed_edge
-                 ? static_cast<Val*>(outer->getArg(5))
-                 : (filter ? static_cast<Val*>(outer->getArg(packed ? 3 : 5))
-                           : nullptr));
-  Val* arena_arg =
-      (!is_any_agg && !packed && any_call) ? outer->getArg(6) : nullptr;
-  Val* filter_literals =
-      (filter && filter->RequiredBindings().query)
-          ? (is_reduce ? static_cast<Val*>(load_rdesc_raw(
-                             u.ptr, offsetof(ReduceDesc, filter_literals)))
-                       : static_cast<Val*>(outer->getArg(packed ? 1 : 4)))
+      (!packed && (is_single_gen || (is_escape_region && escape_has_selection)))
+          ? static_cast<Val*>(outer->getArg(1))
           : nullptr;
+  Val* logical_rows_arg =
+      is_packed_edge
+          ? static_cast<Val*>(outer->getArg(5))
+          : (filter ? static_cast<Val*>(outer->getArg(packed ? 3 : 5))
+                    : nullptr);
+  Val* arena_arg = (!packed && any_call) ? outer->getArg(6) : nullptr;
+  Val* filter_literals = (filter && filter->RequiredBindings().query)
+                             ? static_cast<Val*>(outer->getArg(packed ? 1 : 4))
+                             : nullptr;
   auto filter_cols =
-      (filter && !packed && (!is_reduce || filter->RequiredBindings().row))
-          ? load_inputs(*filter,
-                        is_reduce
-                            ? static_cast<Val*>(load_rdesc_raw(
-                                  u.ptr, offsetof(ReduceDesc, filter_inputs)))
-                            : static_cast<Val*>(outer->getArg(3)),
-                        {}, frame_decimals(0))
+      (filter && !packed)
+          ? load_inputs(*filter, static_cast<Val*>(outer->getArg(3)), {},
+                        frame_decimals(0))
           : vector<InputBinding>{};
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
@@ -556,46 +501,11 @@ void CodegenBuilder::EmitStage(
   vector<Binding> bindings;
   // Defer output descriptor pointer loads when a scalar stage has enough
   // outputs to spill them into `(%rsp)` if hoisted in `entry`.
-  const bool defer_out_ptrs = !is_any_agg && !packed && simd_width == 0 &&
+  const bool defer_out_ptrs = !packed && simd_width == 0 &&
                               ((any_call && !active_out_slots.empty()) ||
                                active_out_slots.size() >= 4U);
-  Val* reduce_expr_in_arr = nullptr;
-  Val* reduce_expr_lit_arr = nullptr;
-  if (is_any_agg) {
-    bool any_er = false;
-    bool any_el = false;
-    for (size_t i = 0; i < programs.size(); ++i) {
-      const auto req = programs[i]->RequiredBindings();
-      any_er |= req.row;
-      any_el |= req.query;
-    }
-    if (any_er) {
-      reduce_expr_in_arr =
-          load_rdesc_raw(u.ptr, offsetof(ReduceDesc, expr_inputs));
-    }
-    if (any_el) {
-      reduce_expr_lit_arr =
-          load_rdesc_raw(u.ptr, offsetof(ReduceDesc, expr_literals));
-    }
-  }
   bindings.reserve(output_count);
   for (size_t i = 0; i < output_count; ++i) {
-    if (is_any_agg) {
-      if (i >= programs.size()) {
-        bindings.push_back({.output_idx = i});
-        continue;
-      }
-      const auto req = programs[i]->RequiredBindings();
-      Val* ei =
-          req.row ? u.LoadAt(u.ptr, reduce_expr_in_arr, u.I64(i)) : nullptr;
-      auto cols = req.row ? load_inputs(*programs[i], ei, {}, {})
-                          : vector<InputBinding>{};
-      Val* literals =
-          req.query ? u.LoadAt(u.ptr, reduce_expr_lit_arr, u.I64(i)) : nullptr;
-      bindings.push_back(
-          {.cols = std::move(cols), .literals = literals, .output_idx = i});
-      continue;
-    }
     auto field = [&](size_t slot) {
       return u.LoadAt(u.ptr, outer->getArg(0), u.I64(4 * i + slot));
     };
@@ -717,43 +627,21 @@ void CodegenBuilder::EmitStage(
   const bool has_s8_derived =
       prog_has_s8_derived(filter) ||
       std::any_of(programs.begin(), programs.end(), prog_has_s8_derived);
-  const bool s8_hoist = !is_escape_region && !is_any_agg && !packed &&
-                        use_opt_facts && has_s8_derived;
+  const bool s8_hoist =
+      !is_escape_region && !packed && use_opt_facts && has_s8_derived;
   const bool derived_err_free = s8_hoist && (is_single_hot || is_single_warm);
   const bool dm_normal_only = derived_err_free && simd_width >= 2U;
-
-  AggStateLayout reduce_layout;
-  bool reduce_any_sum_double = false;
-  bool reduce_all_sum_double = is_any_agg;
-  if (is_any_agg) {
-    using enum JitStageAggKind;
-    vector<JitGroupAggSpec> specs;
-    specs.reserve(reduce_aggs.size());
-    for (const auto& a : reduce_aggs) {
-      specs.push_back(a.spec);
-      if (a.spec.kind == kSumDouble) {
-        reduce_any_sum_double = true;
-      } else {
-        reduce_all_sum_double = false;
-      }
-    }
-    reduce_layout = AggStateLayout::Build(specs);
-  }
 
   // M11: attach proven nonnull/align/dereferenceable directly to `outer`'s
   // ExternalLinkage parameters (never to internal helpers where DAE/inlining
   // could drop them). RunStage and RunPackedSelection return early on
   // count == 0 and validate these pointers at the boundary.
-  if (is_reduce) outer->addParamAttr(1, Attr::NoUndef);
   outer->addParamAttr(2, Attr::NoUndef);
   if (outer->hasExternalLinkage()) {
     using jit_detail::SetParamNonNullAlignDeref;
     const auto filter_req =
         filter ? filter->RequiredBindings() : LambScalar::Bindings{};
-    if (is_reduce) {
-      SetParamNonNullAlignDeref(outer, 0, alignof(ReduceDesc),
-                                sizeof(ReduceDesc));
-    } else if (packed) {
+    if (packed) {
       if (!layouts.empty()) {
         SetParamNonNullAlignDeref(outer, 0, alignof(Column),
                                   sizeof(Column) * layouts.size());
@@ -808,10 +696,8 @@ void CodegenBuilder::EmitStage(
   // scope).
   LFn* fn = outer;
   if (!any_call) {
-    const auto me = is_reduce ? HelperMemoryEffects(MR::Ref, MR::ModRef)
-                              : HelperMemoryEffects(
-                                    filter ? MR::ModRef : MR::Ref,
-                                    output_count > 0 ? MR::ModRef : MR::Ref);
+    const auto me = HelperMemoryEffects(
+        filter ? MR::ModRef : MR::Ref, output_count > 0 ? MR::ModRef : MR::Ref);
     SetFunctionMemoryEffects(fn, me);
     fn->addFnAttr(Attr::NoSync);
     fn->addFnAttr(Attr::NoFree);
@@ -823,7 +709,6 @@ void CodegenBuilder::EmitStage(
   llvm::MDNode* in_and_out_md = nullptr;
   llvm::MDNode* arena_scope_md = nullptr;
   AliasTag rows_alias{};
-  AliasTag reduce_state_alias{};
   {
     // Group 0 is the inputs, then every output, then the arena.
     vector<string> names{"in"};
@@ -839,7 +724,6 @@ void CodegenBuilder::EmitStage(
         add("out.null." + Str(i), &bindings[i].null_alias);
     }
     if (logical_rows_arg) add("out.rows", &rows_alias);
-    if (is_reduce) add("reduce.state", &reduce_state_alias);
     const size_t outs = names.size() - 1U;
     AliasTag arena_alias{};
     if (arena_arg) add("arena", &arena_alias);
@@ -941,7 +825,7 @@ void CodegenBuilder::EmitStage(
     }
   };
   const bool defer_num_lits =
-      !is_any_agg && !packed && simd_width == 0 && any_call && defer_in_ptrs;
+      !packed && simd_width == 0 && any_call && defer_in_ptrs;
   vector<Val*> filter_imm_str_globals;
   vector<HoistedNumLit> filter_hoisted_num_lits;
   if (filter) {
@@ -975,8 +859,8 @@ void CodegenBuilder::EmitStage(
   // delegate to PreserveMost runtime helpers instead.
   const bool inline_like_desc = total_likes <= 1U && output_count <= 1U;
   const bool inline_str_cmp = total_str_cmps <= 2U;
-  const bool defer_div_magic = !is_any_agg && !packed && simd_width == 0 &&
-                               filter != nullptr && defer_in_ptrs;
+  const bool defer_div_magic =
+      !packed && simd_width == 0 && filter != nullptr && defer_in_ptrs;
   auto unpack_div_magic = [&](Val* lits, uint64_t off) -> DerivedBinding {
     Val* w0 = load_in(u.i64, lits, u.I64(off));
     Val* w1 = load_in(u.i64, lits, u.I64(off + 1));
@@ -1268,7 +1152,7 @@ void CodegenBuilder::EmitStage(
                    ins.arity == 2;
           });
       const bool can_defer_num_leaf =
-          err_io == nullptr && !is_any_agg && defer_num_lits &&
+          err_io == nullptr && defer_num_lits &&
           std::ranges::any_of(program.code, [](const auto& ins) {
             return ins.kind == LK::kInput && ins.type == VT::kNumeric;
           });
@@ -1955,9 +1839,9 @@ void CodegenBuilder::EmitStage(
           BB* fast_end = CurBB(u);
           CBr(u, fast_ok, join_bb, fb_bb, u.LikelyWeights());
 
-          bool deopt_num_fb =
-              is_num_arith && (is_single_hot || is_single_warm) &&
-              !is_any_agg && !filter && !packed && !is_escape_region;
+          bool deopt_num_fb = is_num_arith &&
+                              (is_single_hot || is_single_warm) && !filter &&
+                              !packed && !is_escape_region;
           if (deopt_num_fb) {
             size_t num_arith_ops = 0;
             for (size_t i = 0; i < program.code.size(); ++i) {
@@ -4316,8 +4200,8 @@ void CodegenBuilder::EmitStage(
                                /*nuw_step=*/true, /*disable_vec_unroll=*/false);
       } else if (filter && !packed && is_dense && start_arg == nullptr &&
                  !is_escape_region && !invariant_filter && !programs.empty() &&
-                 !is_any_agg && active_out_slots.size() >= 3U &&
-                 use_opt_facts && !reuse && !filter->NeedsArena() &&
+                 active_out_slots.size() >= 3U && use_opt_facts && !reuse &&
+                 !filter->NeedsArena() &&
                  std::ranges::all_of(
                      programs,
                      [](const LambScalar* p) { return !p->NeedsArena(); }) &&
@@ -4409,631 +4293,6 @@ void CodegenBuilder::EmitStage(
       flush_pending_tail(out_count, span<Val* const>(end).subspan(nw_base));
     }
     Ret(u, out_count);
-  };
-  // Ungrouped reduce (L9) for any lane width: folds one region of `W`-lane
-  // groups into registers and, only after the error barrier, commits every
-  // aggregate to its state once. `lanes` evaluates frames and direct inputs of
-  // a group: `open`, `filter`, `frame`, `root`, `direct`.
-  struct ReduceGroup {
-    Val* idx{};   // Input ordinal of the first lane.
-    Val* rows{};  // Physical rows when selected (null: contiguous from `idx`).
-    Val* live{};  // Lanes observed so far (null: all W).
-  };
-  struct ReduceLaneHooks {
-    std::function<ReduceGroup(Val*)> open;
-    std::function<pair<Val*, Val*>(const ReduceGroup&)> filter;
-    std::function<Val*(size_t, const ReduceGroup&)> frame;
-    std::function<SsaLane(size_t, uint32_t)> root;
-    std::function<SsaLane(size_t, const ReduceGroup&, bool)> direct;
-    std::function<Val*(size_t)> window;
-  };
-  auto emit_reduce = [&](unsigned W, const string& tag, auto&& lanes) {
-    using enum JitStageAggKind;
-    const size_t na = reduce_aggs.size();
-    const bool vec = W > 1U;
-    auto* f64_ty = u.b.getDoubleTy();
-    auto* i128_ty = u.b.getInt128Ty();
-    auto lane_ty = [&](Ty* t) -> Ty* { return vec ? VecTy(t, W) : t; };
-    auto ci = [&](uint64_t v) -> Val* { return CInt(lane_ty(u.i64), v); };
-    Val* no_lane = llvm::ConstantInt::getFalse(lane_ty(u.i1));
-    auto lane_bits = [&](Val* mask) -> Val* {
-      return vec ? u.Z64(BCast(u, mask, u.b.getIntNTy(W))) : u.Z64(mask);
-    };
-    auto lane_count = [&](Val* mask) -> Val* {
-      return EmitLaneCount(u, mask, W);
-    };
-    auto sum_lanes = [&](Val* v) -> Val* {
-      return vec ? static_cast<Val*>(u.b.CreateAddReduce(v)) : v;
-    };
-    auto r_byte = [&](Val* base, uint32_t off) -> Val* {
-      return off == 0 ? base : IGep(u, u.i8, base, u.I64(off));
-    };
-    auto load_rdesc = [&](Ty* ty, size_t off) -> Val* {
-      auto* ld = u.Load(ty, IGep(u, u.i8, reduce_desc, u.I64(off)));
-      TagAlias(ld, in_scope_md, in_noalias_md);
-      return ld;
-    };
-    auto r_load = [&](Ty* ty, Val* ptr) -> Val* {
-      auto* ld = u.Load(ty, ptr);
-      TagAlias(ld, reduce_state_alias.scope, reduce_state_alias.noalias);
-      return ld;
-    };
-    auto r_store = [&](Val* v, Val* ptr, unsigned align = 0) {
-      auto* st = u.b.CreateStore(v, ptr);
-      if (align > 0) st->setAlignment(llvm::Align(align));
-      TagAlias(st, reduce_state_alias.scope, reduce_state_alias.noalias);
-    };
-    auto r_bit_ptr = [&](Val* rec, uint16_t bit) {
-      return r_byte(rec, reduce_layout.non_empty_offset +
-                             (static_cast<uint32_t>(bit >> 6) * 8U));
-    };
-    auto r_set_bit = [&](Val* rec, uint16_t bit, Val* cond) {
-      Val* p = r_bit_ptr(rec, bit);
-      r_store(u.Or(r_load(u.i64, p),
-                   u.Sel(cond, u.I64(uint64_t{1} << (bit & 63U)), u.I64(0))),
-              p);
-    };
-    // Adds `add[a]` to every COUNT of the state (exiting on overflow before
-    // anything is published) and returns the new values.
-    auto checked_counts = [&](Val* st_ptr, span<Val* const> add, BB* bail_bb) {
-      vector<Val*> out(na, nullptr);
-      for (size_t a = 0; a < na; ++a) {
-        const auto& f = reduce_layout.fields[a];
-        if (!f.has_count) continue;
-        Val* c0 = r_load(u.i64, r_byte(st_ptr, f.count_offset));
-        auto [nc, ovf] = EmitOvf(u, Intr::sadd_with_overflow, c0, add[a]);
-        out[a] = nc;
-        EmitBailIf(fn, ovf, bail_bb, "r.cok");
-      }
-      return out;
-    };
-    auto commit_count = [&](size_t a, Val* st_ptr, Val* new_cnt, Val* any) {
-      const auto& f = reduce_layout.fields[a];
-      if (f.has_count) {
-        r_store(new_cnt, r_byte(st_ptr, f.count_offset));
-      } else if (f.needs_non_empty_bit) {
-        r_set_bit(st_ptr, f.non_empty_bit, any);
-      }
-    };
-    // P0-2a: an unfiltered COUNT(*)-only reduce needs no row loop.
-    if (!filter && programs.empty() && !reduce_aggs.empty() &&
-        std::ranges::all_of(reduce_aggs, [](const StageAggBinding& ab) {
-          return ab.spec.kind == kCountStar;
-        })) {
-      Val* total = u.Sel(u.Ult(start_arg, count_arg),
-                         u.Sub(count_arg, start_arg), u.I64(0));
-      Val* st_ptr = load_rdesc(u.ptr, offsetof(ReduceDesc, state_buf));
-      const auto new_cnt =
-          checked_counts(st_ptr, vector<Val*>(na, total), overflow);
-      for (size_t a = 0; a < na; ++a)
-        commit_count(a, st_ptr, new_cnt[a], u.Ne(total, u.I64(0)));
-      Ret(u, total);
-      return;
-    }
-    // Loop state [0] packs one error bit plus seen/wseen/wnnz per aggregate
-    // (na <= kMaxReduceStageAggs == 16 => 49 bits) into a single accumulator:
-    // on AVX-512 each update is one masked `vporq`, with no loop-carried
-    // k-masks and no i1 GPR pressure across the cold out-of-window blocks.
-    static_assert(1U + 3U * kMaxReduceStageAggs <= 64U);
-    constexpr uint64_t kErrBit = uint64_t{1};
-    auto flag_bit = [](size_t a, unsigned which) constexpr -> uint64_t {
-      return uint64_t{1} << (1U + 3U * a + which);
-    };
-    constexpr unsigned kSeen = 0;
-    constexpr unsigned kWinSeen = 1;
-    constexpr unsigned kWinNnz = 2;
-    auto set_flag = [&](Val* flags, Val* cond, uint64_t mask) -> Val* {
-      return cond == no_lane ? flags
-                             : u.Sel(cond, u.Or(flags, ci(mask)), flags);
-    };
-    struct SlotInfo {
-      bool needs_cnt{false};
-      bool needs_seen{false};
-      size_t cnt_ord{0};
-      size_t s0{0};
-    };
-    vector<SlotInfo> sinfo(na);
-    size_t num_cnts = 0;
-    for (size_t a = 0; a < na; ++a) {
-      const auto& ab = reduce_aggs[a];
-      const auto& f = reduce_layout.fields[a];
-      const bool may_null =
-          ab.expr_index != StageAggBinding::kDirectInput || ab.spec.nullable;
-      const bool is_minmax =
-          ab.spec.kind == kMinInt64 || ab.spec.kind == kMaxInt64 ||
-          ab.spec.kind == kMinDouble || ab.spec.kind == kMaxDouble;
-      auto& si = sinfo[a];
-      si.needs_cnt = f.has_count && ab.spec.kind != kCountStar && may_null;
-      if (si.needs_cnt) si.cnt_ord = num_cnts++;
-      si.needs_seen =
-          !f.has_count && (f.needs_non_empty_bit || is_minmax) && may_null;
-    }
-    // Each tile holds <= kWindowMaxRows (1024) rows, so four 16-bit non-null
-    // counters share one GPR without carry.
-    static_assert(ExactF64Sum::kWindowMaxRows <= 0xFFFFU);
-    vector<Val*> zero{ci(0)};
-    const size_t matched_slot = zero.size();
-    if (filter) zero.push_back(u.I64(0));
-    const size_t cnt_base = zero.size();
-    zero.insert(zero.end(), (num_cnts + 3U) / 4U, u.I64(0));
-    for (size_t a = 0; a < na; ++a) {
-      const auto kind = reduce_aggs[a].spec.kind;
-      sinfo[a].s0 = zero.size();
-      if (kind == kSumInt64 || kind == kSumDouble) {
-        // SUM(INT64): 128-bit lo/hi. SUM(DOUBLE): two or three K5b limbs.
-        const size_t limbs =
-            kind == kSumDouble && !reduce_two_limb ? size_t{3} : size_t{2};
-        zero.insert(zero.end(), limbs, ci(0));
-      } else if (kind == kMinInt64 || kind == kMaxInt64) {
-        zero.push_back(ci(U64(kind == kMinInt64 ? kI64Max : kI64Min)));
-      } else if (kind == kMinDouble || kind == kMaxDouble) {
-        const double inf = std::numeric_limits<double>::infinity();
-        zero.push_back(llvm::ConstantFP::get(lane_ty(f64_ty),
-                                             kind == kMinDouble ? inf : -inf));
-      }
-    }
-    auto cnt_shift = [](size_t ord) { return uint64_t{(ord & 3U) * 16U}; };
-    const size_t first_acc = cnt_base + (num_cnts + 3U) / 4U;
-    const vector<vector<size_t>> reduce_chunks = [&] {
-      if (filter != nullptr || is_reduce_sel_simd || !vec ||
-          !reduce_any_sum_double || na < 5U) {
-        return vector<vector<size_t>>{};
-      }
-      auto agg_ptr_cost = [&](size_t a) -> size_t {
-        const auto& ab = reduce_aggs[a];
-        if (ab.expr_index != StageAggBinding::kDirectInput) {
-          const auto& ep = *programs[ab.expr_index];
-          return std::max<size_t>(
-              size_t{1}, ep.num_inputs * size_t{reduce_assume_nn ? 1U : 2U});
-        }
-        return size_t{ab.spec.nullable && !reduce_assume_nn &&
-                      ab.spec.kind != kCountStar} +
-               size_t{ab.spec.kind != kCountStar && ab.spec.kind != kCountExpr};
-      };
-      return PlanAggPointerChunks(na, 4U, agg_ptr_cost, [&](size_t a) {
-        return reduce_aggs[a].spec.kind == kSumDouble &&
-               reduce_aggs[a].expr_index != StageAggBinding::kDirectInput;
-      });
-    }();
-    const bool split_reduce = reduce_chunks.size() > 1U;
-    Val* saved_miss_cnt = nullptr;
-    BB* reduce_err_bb = overflow;
-    if (split_reduce) {
-      Val* mb0 = load_rdesc(u.ptr, offsetof(ReduceDesc, miss_buf));
-      saved_miss_cnt = u.IfElse(
-          IsNotNullP(u, mb0), "r.mb0",
-          [&]() -> Val* {
-            return r_load(u.i32, r_byte(mb0, offsetof(ExactF64MissBuf, count)));
-          },
-          [&]() -> Val* { return u.I32(0); });
-      reduce_err_bb = u.BB(fn, "r.err");
-    }
-    // Appends the out-of-window lanes of a SUM(DOUBLE) to the miss buffer. All
-    // inline (no calls), so live ZMM accumulators are never clobbered.
-    auto append_oow = [&](size_t a, Val* bits, Val* oow) {
-      Val* mask = lane_bits(oow);
-      EmitIfThen(
-          u, u.Ne(mask, u.I64(0)), "k5b.oow",
-          [&] {
-            Val* added = vec ? static_cast<Val*>(u.b.CreateCall(
-                                   u.Intrinsic(Intr::ctpop, {u.i64}), {mask}))
-                             : u.I64(1);
-            Val* mb = load_rdesc(u.ptr, offsetof(ReduceDesc, miss_buf));
-            EmitBailIf(fn, IsNullP(u, mb), reduce_err_bb, "k5b.chk");
-            Val* cnt = u.Z64(
-                r_load(u.i32, r_byte(mb, offsetof(ExactF64MissBuf, count))));
-            Val* cap = u.Z64(
-                r_load(u.i32, r_byte(mb, offsetof(ExactF64MissBuf, capacity))));
-            Val* need = u.b.CreateAdd(cnt, added, "", true, false);
-            EmitBailIf(fn, u.Ult(cap, need), reduce_err_bb, "k5b.wr");
-            Val* bp =
-                r_load(u.ptr, r_byte(mb, offsetof(ExactF64MissBuf, bits)));
-            if (vec) {
-              auto* cs_bits = u.b.CreateMaskedCompressStore(
-                  bits, IGep(u, u.i64, bp, cnt), llvm::Align(alignof(uint64_t)),
-                  oow);
-              TagAlias(cs_bits, reduce_state_alias.scope,
-                       reduce_state_alias.noalias);
-              Val* ap =
-                  r_load(u.ptr, r_byte(mb, offsetof(ExactF64MissBuf, agg_idx)));
-              Val* a_vec = llvm::ConstantVector::getSplat(
-                  llvm::ElementCount::getFixed(W),
-                  u.b.getInt16(static_cast<uint16_t>(a)));
-              auto* cs_agg = u.b.CreateMaskedCompressStore(
-                  a_vec, IGep(u, u.b.getInt16Ty(), ap, cnt),
-                  llvm::Align(alignof(uint16_t)), oow);
-              TagAlias(cs_agg, reduce_state_alias.scope,
-                       reduce_state_alias.noalias);
-            } else {
-              r_store(bits, IGep(u, u.i64, bp, cnt));
-              Val* ap =
-                  r_load(u.ptr, r_byte(mb, offsetof(ExactF64MissBuf, agg_idx)));
-              r_store(u.b.getInt16(static_cast<uint16_t>(a)),
-                      IGep(u, u.b.getInt16Ty(), ap, cnt));
-            }
-            r_store(Trunc(u, need, u.i32),
-                    r_byte(load_rdesc(u.ptr, offsetof(ReduceDesc, miss_buf)),
-                           offsetof(ExactF64MissBuf, count)));
-          },
-          u.UnlikelyWeights());
-    };
-
-    vector<Val*> cur;
-    vector<Val*> at_filter;
-    ReduceGroup g;
-    BB* pre_agg = nullptr;
-    BB* done_agg = nullptr;
-    auto fold = [&](size_t a) {
-      const auto& ab = reduce_aggs[a];
-      const auto& si = sinfo[a];
-      const auto kind = ab.spec.kind;
-      if (kind == kCountStar) return;
-      SsaLane x;
-      if (ab.expr_index == StageAggBinding::kDirectInput) {
-        x = lanes.direct(a, g, kind != kCountExpr);
-      } else {
-        const auto& prog = *programs[ab.expr_index];
-        x = lanes.root(ab.expr_index,
-                       prog.outputs.empty()
-                           ? static_cast<uint32_t>(prog.code.size() - 1U)
-                           : prog.outputs[ab.root_index]);
-      }
-      Val* act = u.Not(x.is_null);
-      if (g.live != nullptr) act = LAnd(u, g.live, act);
-      Val** acc = &cur[std::min(si.s0, cur.size() - 1U)];
-      switch (kind) {
-        case kCountStar:
-        case kCountExpr:
-          break;
-        case kSumInt64: {
-          Val* lo = u.Sel(act, x.bits, ci(0));
-          Val* sum = u.Add(acc[0], lo);
-          Val* carry = LaneZ(u, u.Ult(sum, acc[0]), sum);
-          acc[1] = u.Add(u.Add(acc[1], AShr(u, lo, ci(63))), carry);
-          acc[0] = sum;
-          break;
-        }
-        case kMinInt64:
-        case kMaxInt64: {
-          Val* better =
-              kind == kMinInt64 ? u.Slt(x.bits, acc[0]) : u.Sgt(x.bits, acc[0]);
-          acc[0] = u.Sel(LAnd(u, act, better), x.bits, acc[0]);
-          break;
-        }
-        case kMinDouble:
-        case kMaxDouble: {
-          Val* f = BCast(u, x.bits, lane_ty(f64_ty));
-          cur[0] =
-              set_flag(cur[0], LAnd(u, act, u.b.CreateFCmpUNO(f, f)), kErrBit);
-          Val* better = kind == kMinDouble ? u.b.CreateFCmpOLT(f, acc[0])
-                                           : u.b.CreateFCmpOGT(f, acc[0]);
-          acc[0] = u.Sel(LAnd(u, act, better), f, acc[0]);
-          break;
-        }
-        case kSumDouble: {
-          const auto step = EmitK5bWindowStep(
-              u, W, x.bits, act, lanes.window(a),
-              {acc[0], acc[1], reduce_two_limb ? nullptr : acc[2], no_lane,
-               no_lane, nullptr},
-              reduce_two_limb, /*split_oow=*/true);
-          acc[0] = step.l0;
-          acc[1] = step.l1;
-          if (!reduce_two_limb) acc[2] = step.l2;
-          cur[0] = set_flag(cur[0], step.seen, flag_bit(a, kWinSeen));
-          cur[0] = set_flag(cur[0], step.nnz, flag_bit(a, kWinNnz));
-          append_oow(a, x.bits, step.oow);
-          break;
-        }
-      }
-      if (si.needs_cnt) {
-        Val*& word = cur[cnt_base + (si.cnt_ord >> 2U)];
-        word = u.b.CreateAdd(
-            word, u.Shl(lane_count(act), u.I64(cnt_shift(si.cnt_ord))), "",
-            true, false);
-      }
-      if (si.needs_seen) cur[0] = set_flag(cur[0], act, flag_bit(a, kSeen));
-    };
-    const size_t filter_off = filter ? 1U : 0U;
-    // P1-2(a): the predicate mask feeds the masked aggregate updates directly
-    // (no selection vector, no gathers); all-false groups skip them. Any error
-    // latches kErrBit and the caller replays the batch.
-    vector<Val*> res;
-    if (split_reduce) {
-      res = zero;
-      for (size_t ci_idx = 0; ci_idx < reduce_chunks.size(); ++ci_idx) {
-        const auto& chunk = reduce_chunks[ci_idx];
-        if (std::ranges::all_of(chunk, [&](size_t a) {
-              return reduce_aggs[a].spec.kind == kCountStar;
-            })) {
-          // `kCountStar` adds `count - start` directly without a row loop;
-          // emitting a loop for it would create a dead empty loop at G5.
-          continue;
-        }
-        vector<uint8_t> in_chunk(na, 0U);
-        vector<uint8_t> need_expr(programs.size(), 0U);
-        vector<uint8_t> slot_used(zero.size(), 0U);
-        slot_used[0] = 1U;
-        for (const size_t a : chunk) {
-          in_chunk[a] = 1U;
-          if (reduce_aggs[a].expr_index != StageAggBinding::kDirectInput) {
-            need_expr[reduce_aggs[a].expr_index] = 1U;
-          }
-          if (sinfo[a].needs_cnt) {
-            slot_used[cnt_base + (sinfo[a].cnt_ord >> 2U)] = 1U;
-          }
-          const size_t end_s = (a + 1U < na) ? sinfo[a + 1U].s0 : zero.size();
-          for (size_t s = sinfo[a].s0; s < end_s; ++s) slot_used[s] = 1U;
-        }
-        vector<size_t> active_slots;
-        vector<Val*> c_init;
-        for (size_t s = 0; s < zero.size(); ++s) {
-          if (slot_used[s]) {
-            active_slots.push_back(s);
-            c_init.push_back(zero[s]);
-          }
-        }
-        vector<StageProgram::Op> c_ops;
-        for (const auto& op : stage_ir.ops) {
-          if (op.kind == StageProgram::OpKind::kProject &&
-              op.scalar_id < need_expr.size() && need_expr[op.scalar_id]) {
-            c_ops.push_back(op);
-          } else if (op.kind == StageProgram::OpKind::kAggUpdate &&
-                     op.scalar_id < in_chunk.size() && in_chunk[op.scalar_id]) {
-            c_ops.push_back(op);
-          }
-        }
-        if (c_ops.empty()) continue;
-        vector<Val*> c_res = EmitRegion(
-            W, fn, c_ops, start_arg, count_arg, c_init,
-            tag + ".c" + Str(ci_idx),
-            RegionHooks{
-                .begin = [&](RegionValueEnv& env) {
-                  cur = zero;
-                  for (size_t k = 0; k < active_slots.size(); ++k) {
-                    cur[active_slots[k]] = env.state[k];
-                  }
-                  g = lanes.open(env.lane);
-                  done_agg = nullptr;
-                },
-                .project = [&](const StageProgram::Op& op, RegionValueEnv&) {
-                  Val* err = lanes.frame(op.scalar_id, g);
-                  if (err != no_lane) cur[0] = set_flag(cur[0], err, kErrBit);
-                },
-                .agg_update = [&](const StageProgram::Op& op, RegionValueEnv&) {
-                  fold(op.scalar_id);
-                },
-                .end = [&](RegionValueEnv&) {
-                  vector<Val*> out(active_slots.size());
-                  for (size_t k = 0; k < active_slots.size(); ++k) {
-                    out[k] = cur[active_slots[k]];
-                  }
-                  return out;
-                },
-            });
-        for (size_t k = 0; k < active_slots.size(); ++k) {
-          const size_t s = active_slots[k];
-          if (s == 0U) {
-            res[0] = u.Or(res[0], c_res[k]);
-          } else if (s >= cnt_base && s < first_acc) {
-            res[s] = u.Add(res[s], c_res[k]);
-          } else {
-            res[s] = c_res[k];
-          }
-        }
-        Val* c_flags = OrRed(u, c_res[0]);
-        EmitBailIf(fn, u.Ne(u.And(c_flags, u.I64(kErrBit)), u.I64(0)),
-                   reduce_err_bb, "r.cokc");
-      }
-      BB* after_split = CurBB(u);
-      SetIP(u, reduce_err_bb);
-      Val* mbe = load_rdesc(u.ptr, offsetof(ReduceDesc, miss_buf));
-      EmitIfThen(u, IsNotNullP(u, mbe), "r.mbr", [&] {
-        r_store(saved_miss_cnt, r_byte(mbe, offsetof(ExactF64MissBuf, count)));
-      });
-      Br(u, overflow);
-      SetIP(u, after_split);
-    } else {
-      res = EmitRegion(
-          W, fn, stage_ir, 0, static_cast<uint32_t>(stage_ir.ops.size()),
-          start_arg, count_arg, zero, tag,
-          RegionHooks{
-              .begin = [&](RegionValueEnv& env) {
-                cur = std::move(env.state);
-                g = lanes.open(env.lane);
-                done_agg = nullptr;
-              },
-              .filter = [&](const StageProgram::Op&, RegionValueEnv&) {
-                auto [pass, err] = lanes.filter(g);
-                if (g.live != nullptr) {
-                  pass = u.Sel(g.live, pass, no_lane);
-                  err = u.Sel(g.live, err, no_lane);
-                }
-                if (err != no_lane) {
-                  cur[0] = set_flag(cur[0], err, kErrBit);
-                  pass = u.Sel(err, no_lane, pass);
-                }
-                cur[matched_slot] = u.b.CreateAdd(
-                    cur[matched_slot], lane_count(pass), "", true, false);
-                g.live = pass;
-                at_filter = cur;
-                pre_agg = CurBB(u);
-                BB* do_agg = u.BB(fn, tag + ".agg");
-                done_agg = u.BB(fn, tag + ".next");
-                CBr(u, u.Ne(lane_bits(pass), u.I64(0)), do_agg, done_agg);
-                SetIP(u, do_agg);
-              },
-              .project = [&](const StageProgram::Op& op, RegionValueEnv&) {
-                Val* err = lanes.frame(op.scalar_id - filter_off, g);
-                if (err == no_lane) return;
-                if (g.live != nullptr) err = LAnd(u, g.live, err);
-                cur[0] = set_flag(cur[0], err, kErrBit);
-              },
-              .agg_update = [&](const StageProgram::Op& op, RegionValueEnv&) {
-                fold(op.scalar_id);
-              },
-              .end = [&](RegionValueEnv&) {
-                if (done_agg == nullptr) return cur;
-                BB* agg_end = CurBB(u);
-                Br(u, done_agg);
-                SetIP(u, done_agg);
-                for (size_t k = 0; k < cur.size(); ++k) {
-                  if (cur[k] == at_filter[k]) continue;
-                  cur[k] = u.Phi2(cur[k]->getType(), at_filter[k], pre_agg,
-                                  cur[k], agg_end);
-                }
-                return cur;
-              },
-          });
-    }
-
-    // Error barrier, then publication.
-    Val* flags = vec ? static_cast<Val*>(OrRed(u, res[0])) : res[0];
-    auto flag_set = [&](uint64_t mask) {
-      return u.Ne(u.And(flags, u.I64(mask)), u.I64(0));
-    };
-    EmitBailIf(fn, flag_set(kErrBit), reduce_err_bb, "r.ok");
-    Val* matched = filter ? res[matched_slot] : u.Sub(count_arg, start_arg);
-    vector<Val*> add_cnt(na, matched);
-    vector<Val*> new_cnt(na, nullptr);
-    bool any_has_count = false;
-    bool any_state_touch = !reduce_all_sum_double;
-    for (size_t a = 0; a < na; ++a) {
-      const auto& f = reduce_layout.fields[a];
-      any_has_count |= f.has_count;
-      any_state_touch |= f.has_count || f.needs_non_empty_bit;
-      if (sinfo[a].needs_cnt) {
-        const size_t ord = sinfo[a].cnt_ord;
-        add_cnt[a] =
-            u.And(u.LShr(res[cnt_base + (ord >> 2U)], u.I64(cnt_shift(ord))),
-                  u.I64(0xFFFFU));
-      }
-    }
-    Val* st_ptr = any_state_touch
-                      ? load_rdesc(u.ptr, offsetof(ReduceDesc, state_buf))
-                      : nullptr;
-    if (any_has_count && !reduce_all_sum_double) {
-      new_cnt = checked_counts(st_ptr, add_cnt, reduce_err_bb);
-    } else if (any_has_count) {
-      // SUM(DOUBLE)-only stages may run without a state buffer.
-      BB* pre = CurBB(u);
-      BB* chk = u.BB(fn, "r.cst");
-      BB* skip = u.BB(fn, "r.cst.d");
-      CBr(u, IsNotNullP(u, st_ptr), chk, skip);
-      SetIP(u, chk);
-      new_cnt = checked_counts(st_ptr, add_cnt, reduce_err_bb);
-      BB* chk_end = CurBB(u);
-      Br(u, skip);
-      SetIP(u, skip);
-      for (Val*& c : new_cnt) {
-        if (c != nullptr) c = u.Phi2(u.i64, c, chk_end, u.I64(0), pre);
-      }
-    }
-    Val* ko_base = reduce_any_sum_double
-                       ? load_rdesc(u.ptr, offsetof(ReduceDesc, k5b_out))
-                       : nullptr;
-    for (size_t a = 0; a < na; ++a) {
-      const auto kind = reduce_aggs[a].spec.kind;
-      const auto& f = reduce_layout.fields[a];
-      const size_t s0 = sinfo[a].s0;
-      auto any_valid = [&]() -> Val* {
-        if (f.has_count) return u.Ne(add_cnt[a], u.I64(0));
-        if (sinfo[a].needs_seen) return flag_set(flag_bit(a, kSeen));
-        return u.Ne(matched, u.I64(0));
-      };
-      // True iff earlier batches already fed this state.
-      auto prior_valid = [&]() -> Val* {
-        if (f.has_count) {
-          return u.Ne(r_load(u.i64, r_byte(st_ptr, f.count_offset)), u.I64(0));
-        }
-        return u.Ne(u.And(r_load(u.i64, r_bit_ptr(st_ptr, f.non_empty_bit)),
-                          u.I64(uint64_t{1} << (f.non_empty_bit & 63U))),
-                    u.I64(0));
-      };
-      switch (kind) {
-        case kCountStar:
-        case kCountExpr:
-          commit_count(a, st_ptr, new_cnt[a], BTrue(u));
-          break;
-        case kSumInt64: {
-          Val* sum = EmitHorizontalSum128(u, res[s0], res[s0 + 1], W);
-          Val* lo_p = r_byte(st_ptr, f.value_offset);
-          Val* hi_p = r_byte(st_ptr, f.high_offset);
-          Val* prior = EmitPackI128(u, r_load(u.i64, lo_p), r_load(u.i64, hi_p),
-                                    /*sext_hi=*/true);
-          Val* tot = u.Add(u.Sel(prior_valid(), prior, CInt(i128_ty, 0)), sum);
-          const auto [tlo, thi] = EmitUnpackI128(u, tot);
-          r_store(tlo, lo_p);
-          r_store(thi, hi_p);
-          commit_count(a, st_ptr, new_cnt[a], any_valid());
-          break;
-        }
-        case kMinInt64:
-        case kMaxInt64:
-        case kMinDouble:
-        case kMaxDouble: {
-          const bool is_min = kind == kMinInt64 || kind == kMinDouble;
-          const bool is_fp = kind == kMinDouble || kind == kMaxDouble;
-          Val* best = EmitHorizontalExtreme(u, kind, res[s0], W);
-          Val* any = any_valid();
-          Val* p = r_byte(st_ptr, f.value_offset);
-          Val* prior = r_load(u.i64, p);
-          Val* prior_v = is_fp ? BCast(u, prior, f64_ty) : prior;
-          Val* better =
-              is_fp ? (is_min ? u.b.CreateFCmpOLT(best, prior_v)
-                              : u.b.CreateFCmpOGT(best, prior_v))
-                    : (is_min ? u.Slt(best, prior_v) : u.Sgt(best, prior_v));
-          Val* take = LAnd(u, any, LOr(u, u.Not(prior_valid()), better));
-          r_store(u.Sel(take, is_fp ? BCast(u, best, u.i64) : best, prior), p);
-          commit_count(a, st_ptr, new_cnt[a], any);
-          break;
-        }
-        case kSumDouble: {
-          if (f.has_count || f.needs_non_empty_bit) {
-            Val* any = any_valid();
-            EmitIfThen(
-                u, reduce_all_sum_double ? IsNotNullP(u, st_ptr) : BTrue(u),
-                "r.ms", [&] { commit_count(a, st_ptr, new_cnt[a], any); });
-          }
-          Val* ko =
-              r_byte(ko_base, static_cast<uint32_t>(a * sizeof(ReduceK5bOut)));
-          Val* kflg = u.Sel(flag_set(flag_bit(a, kWinSeen)),
-                            u.Sel(flag_set(flag_bit(a, kWinNnz)),
-                                  u.I64(ExactF64Sum::kFlagSeen |
-                                        ExactF64Sum::kFlagNonNegativeZero),
-                                  u.I64(ExactF64Sum::kFlagSeen)),
-                            u.I64(0));
-          r_store(sum_lanes(res[s0]), r_byte(ko, offsetof(ReduceK5bOut, l0)));
-          r_store(sum_lanes(res[s0 + 1]),
-                  r_byte(ko, offsetof(ReduceK5bOut, l1)));
-          r_store(reduce_two_limb ? static_cast<Val*>(u.I64(0))
-                                  : sum_lanes(res[s0 + 2]),
-                  r_byte(ko, offsetof(ReduceK5bOut, l2)));
-          r_store(kflg, r_byte(ko, offsetof(ReduceK5bOut, flags)));
-          break;
-        }
-      }
-    }
-    Ret(u, matched);
-  };
-  // Per-aggregate fields of the reduce descriptor.
-  auto load_reduce_field = [&](Ty* ty, size_t off) -> Val* {
-    auto* ld = u.Load(ty, IGep(u, u.i8, reduce_desc, u.I64(off)));
-    TagAlias(ld, in_scope_md, in_noalias_md);
-    return ld;
-  };
-  auto load_dvals = [&](size_t a) {
-    return load_reduce_field(u.ptr,
-                             offsetof(ReduceDesc, dvals) + a * sizeof(void*));
-  };
-  auto load_dnulls = [&](size_t a) {
-    return load_reduce_field(u.ptr,
-                             offsetof(ReduceDesc, dnulls) + a * sizeof(void*));
-  };
-  auto load_window = [&](size_t a) -> Val* {
-    return SExt(u,
-                load_reduce_field(
-                    u.i32, offsetof(ReduceDesc, w0) + a * sizeof(int32_t)),
-                u.i64);
   };
   // M1 explicit fixed-width SIMD (<W x T>, W ∈ {2,4,8} divisor of 64) with
   // L10 Word64MaskSkip per 64-row block. Routes through Tier A with
@@ -7647,107 +6906,6 @@ void CodegenBuilder::EmitStage(
       return;
     }
 
-    if (is_reduce) {
-      const size_t na = reduce_aggs.size();
-      // G1: hoist invariant direct-input pointers, null bitmaps, and K5b `w0`
-      // shifts into the preheader while they fit comfortably in GPRs. The
-      // all-nonnull version is a separate variant (`reduce_assume_nn`).
-      const bool hoist_ptrs = !defer_in_ptrs && na <= 6U &&
-                              !(filter == nullptr && !is_reduce_sel_simd &&
-                                reduce_any_sum_double && na >= 5U);
-      const bool hoist_w0 =
-          hoist_ptrs ||
-          std::ranges::count_if(reduce_aggs, [](const StageAggBinding& ab) {
-            return ab.spec.kind == Agg::kSumDouble;
-          }) <= 4;
-      vector<Val*> dvals(na, nullptr);
-      vector<Val*> dnulls(na, nullptr);
-      vector<Val*> w0(na, nullptr);
-      for (size_t a = 0; a < na; ++a) {
-        const auto& ab = reduce_aggs[a];
-        if (hoist_ptrs && ab.expr_index == StageAggBinding::kDirectInput) {
-          if (ab.spec.nullable && !reduce_assume_nn) dnulls[a] = load_dnulls(a);
-          if (ab.spec.kind != Agg::kCountStar &&
-              ab.spec.kind != Agg::kCountExpr) {
-            dvals[a] = load_dvals(a);
-          }
-        }
-        if (hoist_w0 && ab.spec.kind == Agg::kSumDouble) w0[a] = load_window(a);
-      }
-      const std::unordered_map<Val*, Val*> no_bm_words;
-      vector<vector<VecChecked>> evals(programs.size());
-      auto run_frame = [&](const LambScalar& prog,
-                           span<const InputBinding> cols, Val* literals,
-                           const DerivedMap& derived,
-                           const StageOptResult& facts,
-                           const SimdSliceFrame& slices, const ReduceGroup& g,
-                           Val** err) {
-        Val* e = vi1(false);
-        Val* r = vi1(false);
-        auto vals =
-            eval_vec(prog, cols, literals, derived, no_bm_words, g.idx,
-                     u.And(g.idx, u.I64(63)), /*all_nn=*/reduce_assume_nn, &e,
-                     &r, use_opt_facts ? &facts : nullptr, {}, {}, {}, nullptr,
-                     slices.has_slice ? &slices : nullptr, alignof(int64_t),
-                     g.rows, g.rows != nullptr ? g.live : nullptr);
-        *err = is_i1_false(e) && is_i1_false(r) ? vi1(false) : u.Or(e, r);
-        return vals;
-      };
-      ReduceLaneHooks lanes{
-          .open = [&](Val* idx) -> ReduceGroup {
-            if (!is_reduce_sel_simd) return {.idx = idx};
-            auto [rows, live, _] =
-                load_selected_rows(selection_arg, idx, count_arg,
-                                   {in_scope_md, in_noalias_md}, "rsel");
-            return {.idx = idx, .rows = rows, .live = live};
-          },
-          .filter = [&](const ReduceGroup& g) -> pair<Val*, Val*> {
-            Val* err = nullptr;
-            const auto vals =
-                run_frame(*filter, filter_cols, filter_literals, filter_derived,
-                          filter_opt, filter_slice_frame, g, &err);
-            const auto& t = vals.back().value;
-            return {LAnd(u, u.Not(t.is_null), u.Ne(as_i64(t), vi64(0))), err};
-          },
-          .frame = [&](size_t e, const ReduceGroup& g) -> Val* {
-            Val* err = nullptr;
-            evals[e] = run_frame(*programs[e], bindings[e].cols,
-                                 bindings[e].literals, bindings[e].derived,
-                                 proj_opts[e], proj_slice_frames[e], g, &err);
-            return err;
-          },
-          .root = [&](size_t e, uint32_t id) -> SsaLane {
-            const auto& v = evals[e][id].value;
-            return {as_i64(v), v.is_null};
-          },
-          .direct = [&](size_t a, const ReduceGroup& g,
-                        bool want_bits) -> SsaLane {
-            SsaLane x{vi64(0), vi1(false)};
-            Val* live = g.live != nullptr ? g.live : vi1(true);
-            if (reduce_aggs[a].spec.nullable && !reduce_assume_nn) {
-              Val* bm = dnulls[a] != nullptr ? dnulls[a] : load_dnulls(a);
-              x.is_null = g.rows != nullptr ? gather_bm_at(bm, g.rows, live)
-                                            : load_bm_slice_at(bm, g.idx);
-            }
-            if (!want_bits) return x;
-            Val* dv = dvals[a] != nullptr ? dvals[a] : load_dvals(a);
-            if (g.rows != nullptr) {
-              x.bits = gather_vec_lane(/*flt=*/false, dv, g.rows, live);
-            } else {
-              x.bits = load_vec_lane(/*flt=*/false, dv, g.idx);
-              TagAlias(llvm::cast<llvm::Instruction>(x.bits), in_scope_md,
-                       in_noalias_md);
-            }
-            return x;
-          },
-          .window = [&](size_t a) {
-            return w0[a] != nullptr ? w0[a] : load_window(a);
-          },
-      };
-      emit_reduce(W, filter && !is_reduce_sel_simd ? "rflt" : "r.vec", lanes);
-      return;
-    }
-
     // Main 64-row Word64MaskSkip block loop (single post-loop error exit).
     // L17 + C9 + M9 + S7: full 64-row SIMD body with `<W x i1>` error/replay
     // accumulators deferred to loop exit (and omitted entirely when every
@@ -8743,61 +7901,6 @@ void CodegenBuilder::EmitStage(
     emit_loop(selection_arg, escape_assume_nonnull, "stage_escape");
   } else if (is_packed_edge) {
     emit_loop(nullptr, /*assume_nonnull=*/false, "packed.edge");
-  } else if (is_reduce && is_reduce_simd && simd_width >= 2U) {
-    emit_simd_dense();
-  } else if (is_reduce) {
-    vector<vector<Checked>> evals(programs.size());
-    ReduceLaneHooks lanes{
-        .open = [&](Val* idx) -> ReduceGroup {
-          Val* sel = load_reduce_field(u.ptr, offsetof(ReduceDesc, selection));
-          return {.idx = idx,
-                  .rows = u.IfElse(
-                      IsNotNullP(u, sel), "rs.l",
-                      [&]() -> Val* {
-                        return u.Z64(load_in(u.i32, sel, idx, true));
-                      },
-                      [&]() -> Val* { return idx; })};
-        },
-        .filter = [&](const ReduceGroup& g) -> pair<Val*, Val*> {
-          Val* err = BFalse(u);
-          const auto vals = evaluate(
-              *filter, filter_cols, filter_literals, filter_derived,
-              filter_imm_str_globals, filter_hoisted_num_lits, g.rows,
-              filter_cache, {}, nullptr, nullptr, {}, {}, nullptr, &err,
-              /*dense_inbounds=*/false, false,
-              use_opt_facts ? &filter_opt : nullptr);
-          const auto& t = vals.back().value;
-          return {LAnd(u, u.Not(t.is_null), u.Ne(t.bits, u.I64(0))), err};
-        },
-        .frame = [&](size_t e, const ReduceGroup& g) -> Val* {
-          Val* err = BFalse(u);
-          const auto& out = bindings[e];
-          evals[e] = evaluate(*programs[e], out.cols, out.literals, out.derived,
-                              out.imm_str_globals, out.hoisted_num_lits, g.rows,
-                              precomputed[e], {}, nullptr, nullptr, {}, {},
-                              nullptr, &err,
-                              /*dense_inbounds=*/false, false,
-                              use_opt_facts ? &proj_opts[e] : nullptr);
-          return err;
-        },
-        .root = [&](size_t e, uint32_t id) { return evals[e][id].value; },
-        .direct = [&](size_t a, const ReduceGroup& g,
-                      bool want_bits) -> SsaLane {
-          SsaLane x{u.I64(0), BFalse(u)};
-          if (reduce_aggs[a].spec.nullable) {
-            Val* bm = load_dnulls(a);
-            x.is_null = u.IfElse(
-                IsNullP(u, bm), "rsn.0", [&]() -> Val* { return BFalse(u); },
-                [&]() -> Val* {
-                  return IsNull(bm, g.rows, in_scope_md, in_noalias_md, true);
-                });
-          }
-          if (want_bits) x.bits = load_in(u.i64, load_dvals(a), g.rows, true);
-          return x;
-        },
-        .window = load_window,
-    };
-    emit_reduce(1U, "rs.row", lanes);
   } else if (packed && simd_width >= 2U) {
     emit_simd_dense();
   } else if (packed) {
@@ -8821,12 +7924,9 @@ void CodegenBuilder::EmitStage(
     };
     add_in(selection_arg);
     add_in(filter_literals);
-    add_in(reduce_desc);
-    add_in(reduce_expr_in_arr);
-    add_in(reduce_expr_lit_arr);
     if (packed) {
       add_in(outer->getArg(0));
-    } else if (filter && !is_reduce) {
+    } else if (filter) {
       add_in(outer->getArg(3));
     }
     for (const auto& c : filter_cols) {
@@ -8867,14 +7967,14 @@ void CodegenBuilder::EmitStage(
         (!decimal_inputs.empty() && filter_offset < decimal_inputs.size())
             ? decimal_inputs.subspan(filter_offset)
             : LambScalar::DecimalInputs{};
-    EmitStage(
-        programs, nullptr, {}, {}, empty_links, escape_decimals, stage_ir,
-        /*simd_width=*/0, use_opt_facts, nullptr, {},
-        StageVariant::kEscapeRegion, escape_fn, false, nullptr,
-        precomputed_proj_opts, {}, false, {}, region_plan.escape_root_mask,
-        /*escape_has_selection=*/filter != nullptr,
-        /*escape_assume_nonnull=*/is_single_hot,
-        /*escape_elide_nulls=*/escape_elide_nulls_for_child, decimal_outputs);
+    EmitStage(programs, nullptr, {}, {}, empty_links, escape_decimals, stage_ir,
+              /*simd_width=*/0, use_opt_facts, nullptr, {},
+              StageVariant::kEscapeRegion, escape_fn, false, nullptr,
+              precomputed_proj_opts, {}, region_plan.escape_root_mask,
+              /*escape_has_selection=*/filter != nullptr,
+              /*escape_assume_nonnull=*/is_single_hot,
+              /*escape_elide_nulls=*/escape_elide_nulls_for_child,
+              decimal_outputs);
   }
 }
 

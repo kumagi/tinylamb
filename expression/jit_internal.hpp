@@ -1328,7 +1328,6 @@ inline Val* EmitLaneCount(IrUnit& u, Val* mask, unsigned width) {
   return u.Z64(u.b.CreateCall(u.Intrinsic(Intr::ctpop, {mt}),
                               {u.b.CreateBitCast(mask, mt)}));
 }
-Val* EmitHorizontalSum128(IrUnit& u, Val* lo, Val* hi, unsigned width);
 Val* EmitHorizontalExtreme(IrUnit& u, JitStageAggKind kind, Val* v,
                            unsigned width);
 size_t PromoteWpAllUnchecked(const LambScalar& program, StageOptResult* opt);
@@ -1755,6 +1754,21 @@ LambSsaProgram BuildFusedGroupAggSsa(
     span<const StageOptResult> precomputed_proj_opts,
     span<const StageAggBinding> reduce_aggs, const StageGroupedConfig& grouped);
 
+struct StageReduceConfig {
+  JitInt64Kernels::Impl::ReduceVariant variant{
+      JitInt64Kernels::Impl::ReduceVariant::kGen};
+  const char* sym_name{"tinylamb_reduce_stage_gen"};
+  uint8_t simd_width{0};
+  bool two_limb{false};
+};
+
+LambSsaProgram BuildReduceStageSsa(
+    span<const LambScalar* const> programs, const LambScalar* filter,
+    const StageProgram& stage_ir, bool use_opt_facts, bool wp_all_unchecked,
+    const StageOptResult* precomputed_filter_opt,
+    span<const StageOptResult> precomputed_proj_opts,
+    span<const StageAggBinding> reduce_aggs, const StageReduceConfig& cfg);
+
 class CodegenBuilder {
  public:
   enum class StageVariant : uint8_t {
@@ -1763,11 +1777,6 @@ class CodegenBuilder {
     kSingleWarm = 3,
     kSingleGen = 4,
     kPackedEdge = 5,
-    kReduceDenseHot = 6,
-    kReduceDenseWarm = 7,
-    kReduceSelHot = 8,
-    kReduceSelWarm = 9,
-    kReduceGen = 10,
     kEscapeRegion = 11,
   };
 
@@ -1808,8 +1817,6 @@ class CodegenBuilder {
       LFn* precreated_outer = nullptr, bool wp_all_unchecked = false,
       const StageOptResult* precomputed_filter_opt = nullptr,
       span<const StageOptResult> precomputed_proj_opts = {},
-      span<const StageAggBinding> reduce_aggs = {},
-      bool reduce_two_limb = false,
       span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs = {},
       uint64_t only_roots_mask = 0ULL, bool escape_has_selection = false,
       bool escape_assume_nonnull = false, bool escape_elide_nulls = false,
