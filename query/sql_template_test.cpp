@@ -13,9 +13,14 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "common/value_type.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/interval_expression.hpp"
@@ -25,6 +30,8 @@
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/plan_cache.hpp"
+#include "query/sql_engine.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/vector.hpp"
@@ -1450,6 +1457,178 @@ TEST(SqlTemplateTest, NativeTemporalLiteralFormattingAndBinding) {
   for (const Value& bad : {ts, dt, tm, iv}) {
     EXPECT_FALSE(BindStatementLiterals(str_stmt, {bad}).HasValue());
   }
+}
+
+TEST(SqlTemplateTest, DecimalAndNumericCastTypeParamsStayStructural) {
+  const SqlTemplate dec_15_4 = ExtractSqlTemplate(
+      "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+  const SqlTemplate dec_15_4_b = ExtractSqlTemplate(
+      "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 2;");
+  const SqlTemplate dec_15_2 = ExtractSqlTemplate(
+      "SELECT CAST(x AS DECIMAL(15, 2)) FROM t WHERE a = 1;");
+  const SqlTemplate dec_15 =
+      ExtractSqlTemplate("SELECT CAST(x AS DECIMAL(15)) FROM t WHERE a = 1;");
+  const SqlTemplate dec_bare =
+      ExtractSqlTemplate("SELECT CAST(x AS DECIMAL) FROM t WHERE a = 1;");
+  const SqlTemplate num_15_4 = ExtractSqlTemplate(
+      "SELECT CAST(x AS NUMERIC(15, 4)) FROM t WHERE a = 1;");
+  const SqlTemplate safe_dec = ExtractSqlTemplate(
+      "SELECT SAFE_CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+  const SqlTemplate expr_dec = ExtractSqlTemplate(
+      "SELECT CAST(x + 1 AS DECIMAL(15, 4)) FROM t WHERE a = 2;");
+
+  for (const SqlTemplate* tpl : {&dec_15_4, &dec_15_4_b, &dec_15_2, &dec_15,
+                                 &dec_bare, &num_15_4, &safe_dec}) {
+    EXPECT_TRUE(tpl->templatable) << tpl->fingerprint;
+    ASSERT_EQ(tpl->parameters.size(), 1U) << tpl->fingerprint;
+  }
+  EXPECT_EQ(dec_15_4.fingerprint,
+            "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 0;");
+  EXPECT_EQ(dec_15_4.fingerprint, dec_15_4_b.fingerprint);
+  EXPECT_NE(dec_15_4.fingerprint, dec_15_2.fingerprint);
+  EXPECT_NE(dec_15_4.fingerprint, dec_15.fingerprint);
+  EXPECT_NE(dec_15_4.fingerprint, dec_bare.fingerprint);
+  EXPECT_NE(dec_15_4.fingerprint, num_15_4.fingerprint);
+  EXPECT_EQ(dec_15_2.fingerprint,
+            "SELECT CAST(x AS DECIMAL(15, 2)) FROM t WHERE a = 0;");
+  EXPECT_EQ(num_15_4.fingerprint,
+            "SELECT CAST(x AS NUMERIC(15, 4)) FROM t WHERE a = 0;");
+  EXPECT_TRUE(expr_dec.templatable);
+  EXPECT_EQ(expr_dec.parameters, (std::vector<Value>{Value(1), Value(2)}));
+
+  // Typed literals, BIGNUMERIC/BIGDECIMAL, malformed type params, and direct
+  // numeric-literal casts (which the AST visitor keeps as StrConst to retain
+  // exact decimal text and unary sign) must remain non-templatable.
+  for (std::string_view sql : {
+           "SELECT NUMERIC '1.23';",
+           "SELECT DECIMAL '1.23' FROM t WHERE a = 1;",
+           "SELECT BIGNUMERIC '1.23';",
+           "SELECT BIGDECIMAL '1.23';",
+           "SELECT CAST(x AS BIGNUMERIC(15, 4)) FROM t WHERE a = 1;",
+           "SELECT CAST(x AS BIGDECIMAL) FROM t WHERE a = 1;",
+           "SELECT CAST(1.23 AS DECIMAL(15, 4));",
+           "SELECT CAST(-1.23 AS DECIMAL(15, 4));",
+           "SELECT CAST((-(5)) AS NUMERIC(10, 2));",
+           "SELECT CAST(123 AS DECIMAL(15, 4));",
+           "SELECT SAFE_CAST(1.5 AS DECIMAL(10, 2));",
+           "SELECT CAST(1.23 /* c */ AS DECIMAL(15, 4));",
+           "SELECT CAST(x AS DECIMAL(-5, 2)) FROM t WHERE a = 1;",
+           "SELECT CAST(x AS DECIMAL(15, 4, 2)) FROM t WHERE a = 1;",
+           "SELECT CAST(x AS ARRAY<DECIMAL(15, 4)>) FROM t WHERE a = 1;",
+           "CREATE TABLE dt (x DECIMAL(15, 4));",
+       }) {
+    EXPECT_FALSE(ExtractSqlTemplate(sql).templatable) << sql;
+  }
+
+  auto exp_ok = ExpandDollarParameters(
+      "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = $1;", {Value(7)});
+  ASSERT_TRUE(exp_ok.HasValue()) << exp_ok.GetStatus();
+  EXPECT_TRUE(exp_ok.Value().templatable);
+  EXPECT_EQ(exp_ok.Value().fingerprint,
+            "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 0;");
+  EXPECT_EQ(exp_ok.Value().expanded_sql,
+            "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 7;");
+
+  auto exp_lit = ExpandDollarParameters("SELECT CAST($1 AS DECIMAL(15, 4));",
+                                        {Value(1.25)});
+  ASSERT_TRUE(exp_lit.HasValue()) << exp_lit.GetStatus();
+  EXPECT_FALSE(exp_lit.Value().templatable);
+
+  auto exp_param_scale = ExpandDollarParameters(
+      "SELECT CAST(x AS DECIMAL(15, $1)) FROM t WHERE a = 1;", {Value(4)});
+  ASSERT_TRUE(exp_param_scale.HasValue()) << exp_param_scale.GetStatus();
+  EXPECT_FALSE(exp_param_scale.Value().templatable);
+  EXPECT_EQ(exp_param_scale.Value().expanded_sql,
+            "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  auto parsed =
+      ParseSql("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+  ASSERT_NE(parsed, nullptr);
+  auto rebound_or = BindStatementLiterals(*parsed, {Value(9)});
+  ASSERT_TRUE(rebound_or.HasValue()) << rebound_or.GetStatus();
+  const auto& rebound =
+      dynamic_cast<const SelectStatement&>(*rebound_or.Value());
+  ASSERT_EQ(rebound.SelectList().size(), 1U);
+  ASSERT_EQ(rebound.SelectList()[0].expression->Type(), TypeTag::kCastExp);
+  EXPECT_EQ(
+      rebound.SelectList()[0].expression->AsCastExpression().TargetTypeName(),
+      "DECIMAL(15, 4)");
+  EXPECT_EQ(rebound.WhereClause()->ToString(), "(a = 9)");
+
+  auto db_or = Database::Create("sql_template_decimal-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  const auto cleanup = [&] { db->DeleteAll(); };
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  auto exec_ok = [&](std::string_view sql) {
+    auto res = engine.Execute(ctx, sql);
+    ASSERT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    auto q = res.MoveValue();
+    (void)q.Collect();
+    ASSERT_EQ(q.GetStatus(), Status::kSuccess) << sql << ": " << q.GetStatus();
+  };
+  exec_ok("CREATE TABLE t (a INT64, x FLOAT64);");
+  exec_ok("INSERT INTO t VALUES (1, 1.23456), (2, 2.34567);");
+  ASSERT_SUCCESS(ctx.PreCommit());
+  ctx = db->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  const auto run_one = [&](std::string_view sql) -> Value {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    if (!res.HasValue()) {
+      return {};
+    }
+    auto rows = res.MoveValue().Collect();
+    EXPECT_EQ(rows.size(), 1U);
+    return rows.empty() ? Value{} : rows[0][0];
+  };
+  const uint64_t fills_before = PlanCacheStats().template_fills.load();
+  const Value v1 =
+      run_one("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+  EXPECT_EQ(v1.AsString(), "1.2346");
+  EXPECT_GT(PlanCacheStats().template_fills.load(), fills_before);
+
+  // Exact repeat replays from PlanCache; a different literal safely hits the
+  // template cache (SlotizeLiterals keeps CAST plans exact-parameter only) and
+  // its subsequent repeat replays from PlanCache.
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  const uint64_t thits_before = PlanCacheStats().template_hits.load();
+  const uint64_t mm_before = PlanCacheStats().parameter_mismatches.load();
+  EXPECT_EQ(run_one("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;")
+                .AsString(),
+            "1.2346");
+  const uint64_t replays_after_a1 = PlanCacheStats().replays.load();
+  EXPECT_GT(replays_after_a1, replays_before);
+
+  EXPECT_EQ(run_one("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 2;")
+                .AsString(),
+            "2.3457");
+  EXPECT_GT(PlanCacheStats().template_hits.load(), thits_before);
+  EXPECT_GT(PlanCacheStats().parameter_mismatches.load(), mm_before);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_after_a1);
+
+  EXPECT_EQ(run_one("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 2;")
+                .AsString(),
+            "2.3457");
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_after_a1);
+
+  const uint64_t replays_before_s2 = PlanCacheStats().replays.load();
+  EXPECT_EQ(run_one("SELECT CAST(x AS DECIMAL(15, 2)) FROM t WHERE a = 1;")
+                .AsString(),
+            "1.23");
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before_s2);
+
+  // Direct numeric-literal negative cast keeps its sign (not templatable).
+  EXPECT_EQ(run_one("SELECT CAST(-1.23 AS DECIMAL(15, 4));").AsString(),
+            "-1.23");
+  cleanup();
 }
 
 }  // namespace

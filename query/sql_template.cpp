@@ -536,6 +536,11 @@ struct SqlScanner {
   size_t i{0};
   size_t last_non_trivia_end{0};
   bool at_stmt_start{true};
+  // Tracks `(CAST|SAFE_CAST) '('+ ['+'|'-']* (number|$param) ')'* AS` so
+  // direct numeric-literal casts to DECIMAL/NUMERIC (which the AST visitor
+  // stores as StrConst to keep exact decimal text and unary sign) stay out of
+  // the template cache.
+  uint8_t dec_cast_stage{0};
 
   void EmitRaw(SV sv) {
     if (dollar_params != nullptr) {
@@ -660,6 +665,54 @@ struct SqlScanner {
       dst->append(lit);
     }
     i = last_non_trivia_end = end;
+    dec_cast_stage = (dec_cast_stage == 2 || dec_cast_stage == 3) ? 4 : 0;
+    return true;
+  }
+
+  // Consumes optional `(p[, s])` precision/scale digits after `AS DECIMAL` /
+  // `AS NUMERIC` verbatim into the fingerprint without creating parameter
+  // slots.
+  bool TryConsumeDecimalTypeParams() {
+    size_t p = i;
+    const auto skip_ws = [&] {
+      while (p < sql.size() && IsSpace(sql[p])) {
+        ++p;
+      }
+    };
+    const auto read_digits = [&] {
+      const size_t d0 = p;
+      while (p < sql.size() && IsDigit(sql[p])) {
+        ++p;
+      }
+      return p > d0;
+    };
+    skip_ws();
+    if (p < sql.size() && sql[p] == ')') {
+      return true;
+    }
+    if (p >= sql.size() || sql[p] != '(') {
+      return false;
+    }
+    ++p;
+    skip_ws();
+    if (!read_digits()) {
+      return false;
+    }
+    skip_ws();
+    if (p < sql.size() && sql[p] == ',') {
+      ++p;
+      skip_ws();
+      if (!read_digits()) {
+        return false;
+      }
+      skip_ws();
+    }
+    if (p >= sql.size() || sql[p] != ')') {
+      return false;
+    }
+    ++p;
+    Emit(sql.substr(i, p - i));
+    i = p;
     return true;
   }
 
@@ -744,6 +797,7 @@ struct SqlScanner {
                            ? Value::Bytes(std::move(literal))
                            : Value(std::move(literal));
     AppendInline(std::move(inline_val), "'?'");
+    dec_cast_stage = 0;
   }
 
   Status ScanWord(bool was_stmt_start) {
@@ -763,6 +817,15 @@ struct SqlScanner {
       }
       up = {up_buf.data(), raw.size()};
     }
+    const bool after_lit_as = (dec_cast_stage == 5);
+    const bool after_as = EndsWithKeyword(last_non_trivia_end, "AS");
+    if (up == "CAST" || up == "SAFE_CAST") {
+      dec_cast_stage = 1;
+    } else if (up == "AS") {
+      dec_cast_stage = (dec_cast_stage == 4) ? 5 : 0;
+    } else {
+      dec_cast_stage = 0;
+    }
     Emit(up == "ASSERT_ROWS_MODIFIED" ? up : raw);
     if (up == "FETCH") {
       EmitSpaces();
@@ -776,8 +839,12 @@ struct SqlScanner {
                up == "ASSERT_ROWS_MODIFIED") {
       RETURN_IF_FAIL(
           ConsumeStructuralArg(up != "ASSERT_ROWS_MODIFIED", up == "INTERVAL"));
-    } else if (up == "TRUE" || up == "FALSE" || up == "NUMERIC" ||
-               up == "DECIMAL" || up == "BIGNUMERIC" || up == "BIGDECIMAL" ||
+    } else if (up == "NUMERIC" || up == "DECIMAL") {
+      if (after_lit_as || !after_as || !TryConsumeDecimalTypeParams()) {
+        out.templatable = false;
+      }
+    } else if (up == "TRUE" || up == "FALSE" || up == "BIGNUMERIC" ||
+               up == "BIGDECIMAL" ||
                (was_stmt_start && (up == "CREATE" || up == "DROP"))) {
       out.templatable = false;
     }
@@ -796,6 +863,7 @@ struct SqlScanner {
         out.templatable = false;
         Emit(sql.substr(i, h - i));
         i = last_non_trivia_end = h;
+        dec_cast_stage = 0;
         return;
       }
     }
@@ -823,6 +891,7 @@ struct SqlScanner {
       out.fingerprint.append(token);
     }
     last_non_trivia_end = i;
+    dec_cast_stage = (dec_cast_stage == 2 || dec_cast_stage == 3) ? 4 : 0;
   }
 
   StatusOr<ParameterizedTemplatePlan> Run() {
@@ -862,6 +931,7 @@ struct SqlScanner {
         AdvanceQuoted(ch, false);
         Emit(sql.substr(start, i - start));
         last_non_trivia_end = i;
+        dec_cast_stage = 0;
         continue;
       }
       if (ch == '$') {
@@ -876,6 +946,7 @@ struct SqlScanner {
                            d_end, std::min(close, sql.size()) - d_end))),
                        "'?'");
           i = last_non_trivia_end = next_i;
+          dec_cast_stage = 0;
           continue;
         }
         ASSIGN_OR_RETURN(bool, handled, TryConsumeDollarParam(true));
@@ -893,6 +964,17 @@ struct SqlScanner {
         continue;
       }
       at_stmt_start = (ch == ';');
+      if (ch == '(') {
+        dec_cast_stage = (dec_cast_stage == 1 || dec_cast_stage == 2) ? 2
+                         : (dec_cast_stage == 3)                      ? 3
+                                                                      : 0;
+      } else if (ch == '+' || ch == '-') {
+        dec_cast_stage = (dec_cast_stage == 2 || dec_cast_stage == 3) ? 3 : 0;
+      } else if (ch == ')') {
+        dec_cast_stage = (dec_cast_stage == 4) ? 4 : 0;
+      } else {
+        dec_cast_stage = 0;
+      }
       Emit(sql.substr(i++, 1));
       last_non_trivia_end = i;
     }
