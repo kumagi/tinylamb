@@ -2294,14 +2294,24 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
     case HighOp::kReduce: {
       const auto& spec = *n.ReduceSpec();
       const Schema& in_schema = code[src].schema;
-      const bool retain =
-          std::ranges::any_of(spec.outputs, [&](const auto& col) {
-            if (!col.expression ||
-                col.expression->Type() != TypeTag::kAggregateExp)
-              return false;
-            return !OocGroupAggSink::IsBoundedAggregate(
-                col.expression->AsAggregateExpression(), in_schema);
-          });
+      bool has_collection_retain = false;
+      bool has_distinct_retain = false;
+      for (const auto& col : spec.outputs) {
+        if (!col.expression || col.expression->Type() != TypeTag::kAggregateExp)
+          continue;
+        const auto& agg = col.expression->AsAggregateExpression();
+        if (OocGroupAggSink::IsBoundedAggregate(agg, in_schema)) continue;
+        const auto t = agg.GetType();
+        if (agg.Distinct() && !agg.HasInnerGroupBy() &&
+            !agg.NeedsGroupContext() &&
+            (t == AggregationType::kCount || t == AggregationType::kSum ||
+             t == AggregationType::kAvg)) {
+          has_distinct_retain = true;
+        } else {
+          has_collection_retain = true;
+        }
+      }
+      const bool retain = has_collection_retain || has_distinct_retain;
       if (spec.groups.empty() && !retain) return 0;
       const size_t width = n.schema.ColumnCount();
       const size_t access = in.access_rows.value_or(0);
@@ -2309,41 +2319,127 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       constexpr size_t kPerWorkerFloor = size_t{2} << 20;
       const size_t groups = out.rows.value_or(0);
       size_t est = EstimateRowSetMemoryBytes(groups, width, 64);
+      const bool unreliable_src = HasUnreliableBuildCardinality(high, src);
+      const bool reliable_groups =
+          !in.KnownEmpty() && out.rows.has_value() &&
+          out.basis != LambCardinality::Basis::kUnknown && !unreliable_src;
+      const size_t groups_upper =
+          reliable_groups
+              ? std::max<size_t>(
+                    1, rows > 0
+                           ? std::min(std::max(groups, spec.group_domain), rows)
+                           : std::max(groups, spec.group_domain))
+              : std::max(groups, std::max(rows, access));
+      size_t group_table_est = est;
       // Worker-local buffers and merging still need space when the expected
       // number of distinct keys is very small, without reserving O(input_rows)
       // for low-NDV GROUP BY (MA-10, XC-09b).
       if (!in.KnownEmpty()) {
-        const bool reliable_groups =
-            out.rows.has_value() &&
-            out.basis != LambCardinality::Basis::kUnknown &&
-            !HasUnreliableBuildCardinality(high, src);
-        const size_t groups_upper =
-            reliable_groups
-                ? std::max<size_t>(
-                      1,
-                      rows > 0
-                          ? std::min(std::max(groups, spec.group_domain), rows)
-                          : std::max(groups, spec.group_domain))
-                : std::max(groups, std::max(rows, access));
         const size_t row_bytes =
             EstimateRowSetMemoryBytes(1, std::max<size_t>(1, width), 64);
         const size_t dop = std::max<size_t>(
             1, ParallelWorkerCount(std::max<size_t>(1, rows / 4096)));
         if (reliable_groups) {
-          est = std::max(est, SaturatingMul(groups_upper, row_bytes));
+          group_table_est =
+              std::max(group_table_est, SaturatingMul(groups_upper, row_bytes));
         } else {
           // Avoid 4-19x over-reservation on unreliable cardinality (NA-3);
           // TryGrow expands from this initial estimate if needed.
-          est =
-              std::max(est, EstimateRowSetMemoryBytes(groups_upper, width, 24));
+          group_table_est =
+              std::max(group_table_est,
+                       EstimateRowSetMemoryBytes(groups_upper, width, 24));
         }
-        est = std::max(est, std::max(kMinReduceFloor,
-                                     SaturatingMul(dop, kPerWorkerFloor)));
+        est = std::max(
+            group_table_est,
+            std::max(kMinReduceFloor, SaturatingMul(dop, kPerWorkerFloor)));
       }
-      if (retain) {
+      if (has_collection_retain) {
         est = std::max(est, SaturatingMul(bytes(src, 128), 4));
         est = std::max(est, SaturatingMul(std::max(rows, access / 2),
                                           SaturatingMul(cols, 128)));
+      } else if (has_distinct_retain && !in.KnownEmpty()) {
+        // Size pure DISTINCT aggregates from their actual distinct-input
+        // columns and estimated NDV (instead of all scan columns * access/2),
+        // keeping 4x headroom for B_op/2 spill thresholds and worker merge.
+        const bool reliable_input =
+            in.rows.has_value() &&
+            in.basis != LambCardinality::Basis::kUnknown && !unreliable_src;
+        const size_t row_upper = reliable_input ? rows : std::max(rows, access);
+        auto resolve_scan_ndv = [&](size_t slot) -> std::optional<size_t> {
+          size_t cur = src;
+          while (true) {
+            const auto& op = code[cur];
+            if (op.op == HighOp::kFilter) {
+              if (op.inputs.empty()) return std::nullopt;
+              cur = op.inputs.front().producer;
+              continue;
+            }
+            if (op.op == HighOp::kAlias) {
+              if (op.inputs.empty()) return std::nullopt;
+              const size_t parent = op.inputs.front().producer;
+              if (code[parent].schema.ColumnCount() != op.schema.ColumnCount())
+                return std::nullopt;
+              cur = parent;
+              continue;
+            }
+            if (op.op == HighOp::kMap) {
+              if (op.inputs.empty() || slot >= op.columns.size())
+                return std::nullopt;
+              const size_t parent = op.inputs.front().producer;
+              auto mapped = high_detail::ResolveColumnExprOffset(
+                  code[parent].schema, op.columns[slot].expression);
+              if (!mapped) return std::nullopt;
+              slot = *mapped;
+              cur = parent;
+              continue;
+            }
+            if ((op.op == HighOp::kScan || op.op == HighOp::kIndexScan ||
+                 op.op == HighOp::kIndexOnlyScan) &&
+                op.Scan() && op.Scan()->stats_measured &&
+                slot < op.Scan()->column_ndv.size() &&
+                op.Scan()->column_ndv[slot] > 0) {
+              return op.Scan()->column_ndv[slot];
+            }
+            return std::nullopt;
+          }
+        };
+        auto distinct_entry_bytes = [](const Column& c) -> size_t {
+          if (c.Type() == ValueType::kDouble) return 32;
+          if ((c.Type() == ValueType::kInt64 && !c.IsUnsigned()) ||
+              c.Type() == ValueType::kDate || c.Type() == ValueType::kTime) {
+            return 40;
+          }
+          return EstimateRowSetMemoryBytes(1, 1, 64);
+        };
+        size_t distinct_bytes = 0;
+        for (const auto& col : spec.outputs) {
+          if (!col.expression ||
+              col.expression->Type() != TypeTag::kAggregateExp)
+            continue;
+          const auto& agg = col.expression->AsAggregateExpression();
+          if (!agg.Distinct() ||
+              OocGroupAggSink::IsBoundedAggregate(agg, in_schema))
+            continue;
+          const auto slot =
+              high_detail::ResolveColumnExprOffset(in_schema, agg.Child());
+          const size_t entry_bytes =
+              slot ? distinct_entry_bytes(in_schema.GetColumn(*slot))
+                   : EstimateRowSetMemoryBytes(1, 1, 64);
+          size_t items = row_upper;
+          if (slot && reliable_input) {
+            if (const auto ndv = resolve_scan_ndv(*slot)) {
+              if (spec.groups.empty()) {
+                items = std::min(items, *ndv);
+              } else if (reliable_groups) {
+                items = std::min(items, SaturatingMul(groups_upper, *ndv));
+              }
+            }
+          }
+          distinct_bytes =
+              SaturatingAdd(distinct_bytes, SaturatingMul(items, entry_bytes));
+        }
+        est = std::max(est, SaturatingAdd(group_table_est,
+                                          SaturatingMul(distinct_bytes, 4)));
       } else if (spec.having && rows) {
         // HAVING filters after construction of the group table.
         est = std::max(est, EstimateRowSetMemoryBytes(

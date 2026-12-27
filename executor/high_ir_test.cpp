@@ -15922,6 +15922,89 @@ TEST(HighProgramTest, ReduceWorkingSetBoundsSmallGroupsNotInputRows) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(HighProgramTest, DistinctReduceWorkingSetUsesDistinctColumnAndNdv) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("distinct_ws_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "t", {Column("q", ValueType::kInt64), Column("p", ValueType::kDouble),
+            Column("c", ValueType::kDouble), Column("w", ValueType::kDouble)});
+  {
+    auto tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+
+  auto hs = std::make_shared<HighScan>();
+  hs->table = &tbl;
+  hs->schema = sc;
+  hs->stats_rows = 300000;
+  hs->stats_measured = true;
+  hs->generation = tbl.LayoutGeneration();
+  hs->column_ndv = {100, 10000, 5000, 5000};
+  LambOp scan;
+  scan.op = HighOp::kScan;
+  scan.schema = sc;
+  scan.planned_rows = 300000;
+  scan.access_rows = 300000;
+  scan.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+
+  LambOp filter;
+  filter.op = HighOp::kFilter;
+  filter.schema = sc;
+  filter.planned_rows = 75000;
+  filter.access_rows = 300000;
+  filter.inputs = {{0, {}, {}}};
+  filter.predicate =
+      BinaryExpressionExp(ColumnValueExp("t.q"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{10})));
+
+  auto make_reduce = [&](Expression agg_expr, ValueType out_type,
+                         size_t filter_rows) {
+    LambOp f = filter;
+    f.planned_rows = filter_rows;
+    auto rspec = std::make_shared<LambReduceSpec>();
+    rspec->outputs.emplace_back("out", std::move(agg_expr));
+    LambOp reduce;
+    reduce.op = HighOp::kReduce;
+    reduce.schema = Schema("g", {Column("out", out_type)});
+    reduce.planned_rows = 1;
+    reduce.inputs = {{1, {}, {}}};
+    reduce.attrs = std::shared_ptr<const LambReduceSpec>(std::move(rspec));
+    const HighProgram prog({scan, f, reduce});
+    EXPECT_TRUE(prog.GetStatus().ok()) << prog.GetStatus().GetMessage();
+    return prog.Instructions().back().working_set_bytes;
+  };
+
+  const ScopedEnvVar one_t("TINYLAMB_MAX_THREADS", "1");
+  const size_t ws_distinct =
+      make_reduce(std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                        ColumnValueExp("t.p"),
+                                                        /*distinct=*/true),
+                  ValueType::kInt64, 75000);
+  const size_t ws_array = make_reduce(
+      AggregateExpressionExp(AggregationType::kArrayAgg, ColumnValueExp("t.p")),
+      ValueType::kArray, 75000);
+  // Bounded by column_ndv (10k * 32 * 4 = 1.28 MB) -> 4 MiB floor instead of
+  // 75k * 4 cols * 128 * 4 (~115 MB) charged for full-row collection aggs.
+  EXPECT_EQ(ws_distinct, size_t{4} << 20);
+  EXPECT_GT(ws_array, size_t{64} << 20);
+
+  // Even for an expression without direct column NDV, DISTINCT only scales by
+  // its own input rows and single entry width, not access/2 * all cols.
+  const size_t ws_expr = make_reduce(
+      std::make_shared<AggregateExpression>(
+          AggregationType::kCount,
+          BinaryExpressionExp(ColumnValueExp("t.p"), BinaryOperation::kAdd,
+                              ConstantValueExp(Value(1.0))),
+          /*distinct=*/true),
+      ValueType::kInt64, 1);
+  EXPECT_EQ(ws_expr, size_t{4} << 20);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
   if (!StageEvalEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
