@@ -7489,6 +7489,7 @@ double EstimateColumnConjuncts(const TableStatistics& table,
   }
   std::vector<Value> neq_vals;
   std::vector<const GroupedAtom*> other_non_range;
+  bool require_non_null = false;
   other_non_range.reserve(non_range.size());
   for (const GroupedAtom* o : non_range) {
     if (o->atom.operation == BinaryOperation::kNotEquals) {
@@ -7497,12 +7498,17 @@ double EstimateColumnConjuncts(const TableStatistics& table,
       }
       if (IsDoubleNaN(o->atom.value)) {
         // col != NaN is TRUE for every non-null row (incl. NaN).
+        require_non_null = true;
         continue;
       }
       const CoercedBound cb = CoerceBound(
           o->atom.value, stats.Type(), is_unsigned, BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kValue) {
         neq_vals.push_back(std::move(cb.value));
+      } else if (cb.kind == CoercedBound::Kind::kAlwaysFalse) {
+        // e.g. col != <nested NaN> or out-of-domain literal is TRUE for every
+        // non-null row and UNKNOWN for NULL.
+        require_non_null = true;
       } else if (cb.kind == CoercedBound::Kind::kUnknown) {
         other_non_range.push_back(o);
       }
@@ -7512,7 +7518,7 @@ double EstimateColumnConjuncts(const TableStatistics& table,
   }
   double sel = 1.0;
   const double nn = Dbl(stats.NonNullCount());
-  if (any_range || !neq_vals.empty()) {
+  if (any_range || require_non_null || !neq_vals.empty()) {
     if (table.Rows() == 0 || stats.NonNullCount() == 0) {
       return 0.0;
     }

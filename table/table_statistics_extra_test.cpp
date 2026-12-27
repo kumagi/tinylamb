@@ -7951,4 +7951,109 @@ TEST(StatsV9CollectionTest,
   EXPECT_NEAR(ts4.EstimateSelectivity(sc4, mixed) * 4000.0, 1000.0, 1.0);
 }
 
+TEST(StatsV9CollectionTest,
+     MultiNotEqualsNaNAndNestedNaNConjunctsExcludeNulls) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Value nan_sb = Value::Struct({{"f", Value(nan)}, {"c", Value("B")}});
+  const Value nan_sc = Value::Struct({{"f", Value(nan)}, {"c", Value("C")}});
+  const Value one_sb = Value::Struct({{"f", Value(1.0)}, {"c", Value("B")}});
+  const Value nan_a1 = Value::Array({Value(nan), Value(1.0)}, "DOUBLE");
+  const Value nan_a2 = Value::Array({Value(nan), Value(2.0)}, "DOUBLE");
+  const Value null_val;
+
+  Column s_col("s", ValueType::kStruct);
+  ASSERT_SUCCESS(s_col.SetNestedColumns(
+      {Column("f", ValueType::kDouble), Column("c", ValueType::kVarChar)}));
+  Column a_col("a", ValueType::kArray);
+  ASSERT_SUCCESS(a_col.SetNestedColumns({Column("", ValueType::kDouble)}));
+  const Schema sc("t_nan_conj", {Column("id", ValueType::kInt64), s_col, a_col,
+                                 Column("f", ValueType::kDouble)});
+  const Expression se = ColumnValueExp(ColumnName("t_nan_conj", "s"));
+  const Expression ae = ColumnValueExp(ColumnName("t_nan_conj", "a"));
+  const Expression fe = ColumnValueExp(ColumnName("t_nan_conj", "f"));
+
+  for (const size_t nn : {size_t{10}, size_t{500}, size_t{0}, size_t{1000}}) {
+    const size_t total = 1000;
+    const size_t nulls = total - nn;
+    const ColumnStats id_cs = ColumnStats::FromRawParts(
+        ValueType::kInt64, total, 0, total, {}, {{Value(int64_t{1}), 1}},
+        {{Value(static_cast<int64_t>(total)), 1}}, {}, 1.0);
+    const ColumnStats s_cs =
+        nn == 0 ? ColumnStats::FromRawParts(ValueType::kStruct, 0, nulls, 0, {},
+                                            {}, {}, {}, 0.0)
+                : ColumnStats::FromRawParts(ValueType::kStruct, nn, nulls, 1,
+                                            {}, {{nan_sb, nn}}, {{nan_sb, nn}},
+                                            {{nan_sb, nn}}, 0.0);
+    const ColumnStats a_cs =
+        nn == 0 ? ColumnStats::FromRawParts(ValueType::kArray, 0, nulls, 0, {},
+                                            {}, {}, {}, 0.0)
+                : ColumnStats::FromRawParts(ValueType::kArray, nn, nulls, 1, {},
+                                            {{nan_a1, nn}}, {{nan_a1, nn}},
+                                            {{nan_a1, nn}}, 0.0);
+    const ColumnStats f_cs =
+        nn == 0 ? ColumnStats::FromRawParts(ValueType::kDouble, 0, nulls, 0, {},
+                                            {}, {}, {}, 0.0)
+                : ColumnStats::FromRawParts(
+                      ValueType::kDouble, nn, nulls, 1, {}, {{Value(nan), nn}},
+                      {{Value(nan), nn}}, {{Value(nan), nn}}, 0.0);
+    TableStatistics ts(sc);
+    ts.Assign(total, {id_cs, s_cs, a_cs, f_cs}, /*layout_generation=*/0,
+              /*is_measured=*/true);
+
+    const Expression multi_s =
+        And(BinaryExpressionExp(se, BinaryOperation::kNotEquals,
+                                ConstantValueExp(nan_sb)),
+            BinaryExpressionExp(se, BinaryOperation::kNotEquals,
+                                ConstantValueExp(nan_sc)));
+    EXPECT_NEAR(ts.EstimateSelectivity(sc, multi_s) * total,
+                static_cast<double>(nn), 0.5);
+
+    const Expression multi_a =
+        And(BinaryExpressionExp(ae, BinaryOperation::kNotEquals,
+                                ConstantValueExp(nan_a1)),
+            BinaryExpressionExp(ae, BinaryOperation::kNotEquals,
+                                ConstantValueExp(nan_a2)));
+    EXPECT_NEAR(ts.EstimateSelectivity(sc, multi_a) * total,
+                static_cast<double>(nn), 0.5);
+
+    // Distinct stringified forms keep both scalar != NaN atoms in the conjunct.
+    const Expression multi_f =
+        And(BinaryExpressionExp(fe, BinaryOperation::kNotEquals,
+                                ConstantValueExp(Value(nan))),
+            BinaryExpressionExp(ConstantValueExp(Value(nan)),
+                                BinaryOperation::kNotEquals, fe));
+    EXPECT_NEAR(ts.EstimateSelectivity(sc, multi_f) * total,
+                static_cast<double>(nn), 0.5);
+
+    // != NULL inside a conjunct stays 0.0.
+    const Expression with_null =
+        And(BinaryExpressionExp(se, BinaryOperation::kNotEquals,
+                                ConstantValueExp(nan_sb)),
+            BinaryExpressionExp(se, BinaryOperation::kNotEquals,
+                                ConstantValueExp(null_val)));
+    EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(sc, with_null), 0.0);
+
+    // NOT IN (nested NaN) excludes NULLs; IN (nested NaN) is 0.0.
+    const Expression in_nan = InExpressionExp(se, {ConstantValueExp(nan_sb)});
+    EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(sc, in_nan), 0.0);
+    EXPECT_NEAR(ts.EstimateSelectivity(
+                    sc, UnaryExpressionExp(in_nan, UnaryOperation::kNot)) *
+                    total,
+                static_cast<double>(nn), 0.5);
+
+    // Mixed nested NaN + non-NaN literal IN/NOT IN.
+    const Expression in_mix = InExpressionExp(
+        se, {ConstantValueExp(nan_sb), ConstantValueExp(one_sb)});
+    EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(sc, in_mix),
+                     nn == 0 ? 0.0 : (1.0 / static_cast<double>(total)));
+    EXPECT_DOUBLE_EQ(
+        ts.EstimateSelectivity(
+            sc, UnaryExpressionExp(
+                    InExpressionExp(se, {ConstantValueExp(nan_sb),
+                                         ConstantValueExp(null_val)}),
+                    UnaryOperation::kNot)),
+        0.0);
+  }
+}
+
 }  // namespace tinylamb
