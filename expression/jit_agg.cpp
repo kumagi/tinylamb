@@ -3321,132 +3321,6 @@ template <typename SpecAt, typename W0Fn>
   return w0 >= 0 ? U64(w0) : 31ULL;
 }
 
-// 2-phase row-atomic exact fallback for low/mid-NDV SoA tiles (inline-lazy
-// promotion prefix, dense miss tiles, K5b OOW / NaN / Int64-overflow tiles).
-// Returns processed row count in `[0, max_rows]`, or `SIZE_MAX` on OOM.
-[[nodiscard]] size_t RunGroupedAggExactRowFallback(
-    const AggStateLayout& layout, span<const JitGroupAggSpec> specs,
-    const JitInt64Kernels::GroupedAggStageArgs& args, size_t start_pos,
-    size_t max_rows, bool is_dense_key, uint64_t eff_span,
-    uint32_t eff_miss_cap) noexcept {
-  const size_t na = specs.size();
-  array<double, 32> cand_f{};
-  array<uint8_t, 32> row_valid{};
-  array<uint8_t, 32> row_is_exact{};
-  for (size_t k = 0; k < max_rows; ++k) {
-    const size_t idx = start_pos + k;
-    const size_t row = args.offset + idx;
-    uint32_t gid = 0;
-    if (is_dense_key) {
-      if (BitmapBit(args.dense_key_nulls, row)) {
-        gid = args.dense_null_gid;
-      } else {
-        const uint64_t koff = U64(args.dense_keys[row]) - U64(args.dense_base);
-        gid = koff < eff_span ? args.dense_gids[koff] : UINT32_MAX;
-      }
-      if (gid == UINT32_MAX) {
-        if (idx <= UINT16_MAX && eff_miss_cap > 0 &&
-            *args.miss_count < eff_miss_cap) {
-          args.miss_rows[(*args.miss_count)++] = static_cast<uint16_t>(idx);
-          continue;
-        }
-        return k;
-      }
-    } else {
-      gid = args.gids[idx];
-    }
-    uint8_t* rec = args.state_buf + size_t{gid} * layout.record_bytes;
-    // Phase 1: validate all fallible transitions before mutating `rec`.
-    for (size_t a = 0; a < na; ++a) {
-      const auto& spec = specs[a];
-      const auto& f = layout.fields[a];
-      const bool valid = !(spec.nullable && spec.kind != Agg::kCountStar &&
-                           BitmapBit(args.col_nulls[a], row));
-      row_valid[a] = valid ? 1U : 0U;
-      if (!valid) continue;
-      int64_t cnt = 0;
-      if (f.has_count) {
-        cnt = AggStateLayout::LoadI64(rec, f.count_offset);
-        if (cnt == std::numeric_limits<int64_t>::max()) return k;
-      }
-      if (IsDec64SumSpec(spec)) {
-        if (args.col_scales == nullptr) return k;
-        const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
-        if (tag != 0U && (tag != kAggKindDec64 ||
-                          rec[f.scale_offset] != args.col_scales[a])) {
-          return k;
-        }
-        const platform::Int128 prior = tag == kAggKindDec64
-                                           ? AggStateLayout::LoadInt128(rec, f)
-                                           : platform::Int128{0};
-        platform::Int128 next = 0;
-        if (__builtin_add_overflow(
-                prior, static_cast<platform::Int128>(args.col_vals[a][row]),
-                &next) ||
-            AbsInt128(next) >= kNumericUnscaledBound128) {
-          return k;
-        }
-      } else if (AggStateLayout::IsDoubleExtreme(spec.kind)) {
-        if (AggFieldSawNan(layout, f, rec) ||
-            std::isnan(std::bit_cast<double>(args.col_vals[a][row]))) {
-          return k;
-        }
-      } else if (spec.kind == Agg::kSumDouble) {
-        const bool is_exact = AggFieldIsExact(layout, f, spec, rec);
-        row_is_exact[a] = is_exact ? 1U : 0U;
-        if (!is_exact) {
-          const bool is_empty = AggFieldIsEmpty(
-              layout, f, rec, static_cast<uint64_t>(cnt), /*have_count=*/true);
-          const double x = std::bit_cast<double>(args.col_vals[a][row]);
-          const double cur = std::bit_cast<double>(
-              AggStateLayout::LoadI64(rec, f.value_offset));
-          const double sum = cur + x;
-          const double bb = sum - cur;
-          const double err = (cur - (sum - bb)) + (x - bb);
-          const double cand = is_empty ? x : sum;
-          if (!std::isfinite(cand) || (!is_empty && err != 0.0)) return k;
-          cand_f[a] = cand;
-        }
-      }
-    }
-    // Phase 2: commit all validated updates for row `idx`.
-    for (size_t a = 0; a < na; ++a) {
-      if (row_valid[a] == 0U) continue;
-      const auto& spec = specs[a];
-      const auto& f = layout.fields[a];
-      int64_t old_cnt = 0;
-      if (f.has_count) {
-        old_cnt = AggStateLayout::LoadI64(rec, f.count_offset);
-        AggStateLayout::StoreI64(rec, f.count_offset, old_cnt + 1);
-      }
-      if (!ReadsAggValue(spec.kind)) continue;
-      const bool first = AggFieldIsEmpty(
-          layout, f, rec, static_cast<uint64_t>(old_cnt), /*have_count=*/true);
-      if (spec.kind == Agg::kSumDouble) {
-        if (row_is_exact[a] != 0U) {
-          ExactF64Sum* dst = nullptr;
-          std::memcpy(&dst, rec + f.value_offset, sizeof(dst));
-          if (dst == nullptr || ExactF64Sum::TryAddBits(
-                                    dst, U64(args.col_vals[a][row]), 1) == 0) {
-            return SIZE_MAX;
-          }
-          AggFieldMarkNonEmpty(layout, f, rec);
-        } else {
-          AggFieldStoreInlineSum(layout, f, rec,
-                                 std::bit_cast<int64_t>(cand_f[a]));
-        }
-        continue;
-      }
-      AggFieldMergeSumOrExtreme(f, spec.kind, rec, first,
-                                args.col_vals[a][row]);
-      if (IsDec64SumSpec(spec) && first)
-        rec[f.scale_offset] = args.col_scales[a];
-      AggFieldMarkSeen(layout, f, spec.meta_kind_byte, rec, first);
-    }
-  }
-  return max_rows;
-}
-#ifdef TINYLAMB_HAS_LLVM
 void AggFieldPromoteExact(const AggStateLayout& layout, const AggFieldLayout& f,
                           uint8_t* rec, ExactF64Sum* dst) noexcept {
   std::memcpy(rec + f.value_offset, &dst, sizeof(dst));
@@ -3464,7 +3338,225 @@ void AggFieldPromoteExact(const AggStateLayout& layout, const AggFieldLayout& f,
     AggStateLayout::ClearBit(rec, layout.nan_offset, f.nan_bit);
   }
 }
-#endif
+
+enum class RowApplyResult : uint8_t { kApplied, kBail, kOom };
+
+// 2-phase row-atomic update for a single logical row `idx` in `[0, args.count)`
+// (respecting `args.mapping` and `spec.logical`). When `args.alloc_exact_sums`
+// is non-null, lazily promotes `kSumDouble` fields needing `ExactF64Sum`
+// (inexact TwoSum or non-finite input) in one all-or-nothing callback before
+// mutating `rec`. When `require_promotion` is true, returns `kBail` without
+// mutating `rec` if no `kSumDouble` field needed promotion.
+[[nodiscard]] RowApplyResult ApplyGroupedAggRow(
+    const AggStateLayout& layout, span<const JitGroupAggSpec> specs,
+    const JitInt64Kernels::GroupedAggStageArgs& args, size_t idx,
+    bool is_dense_key, uint64_t eff_span, uint32_t eff_miss_cap,
+    uint32_t fixed_gid, bool require_promotion,
+    bool* promoted_any = nullptr) noexcept {
+  const size_t logical_row = args.offset + idx;
+  const size_t phys_row =
+      args.mapping != nullptr ? size_t{args.mapping[logical_row]} : logical_row;
+  uint32_t gid = fixed_gid;
+  if (gid == UINT32_MAX) {
+    if (is_dense_key) {
+      if (BitmapBit(args.dense_key_nulls, phys_row)) {
+        gid = args.dense_null_gid;
+      } else {
+        const uint64_t koff =
+            U64(args.dense_keys[phys_row]) - U64(args.dense_base);
+        gid = koff < eff_span ? args.dense_gids[koff] : UINT32_MAX;
+      }
+      if (gid == UINT32_MAX) {
+        if (!require_promotion && idx <= UINT16_MAX && eff_miss_cap > 0 &&
+            args.miss_count != nullptr && *args.miss_count < eff_miss_cap) {
+          args.miss_rows[(*args.miss_count)++] = static_cast<uint16_t>(idx);
+          return RowApplyResult::kApplied;
+        }
+        return RowApplyResult::kBail;
+      }
+    } else {
+      gid = args.gids != nullptr ? args.gids[idx] : 0U;
+    }
+  }
+  const size_t na = specs.size();
+  // Uninitialized stack scratch; Phase 1 writes every active `[0, na)` /
+  // `[0, need_promote)` slot before Phase 1.5/2 reads it (avoids ~900 B of
+  // per-row zeroing on narrow aggregate lists).
+  array<double, 32> cand_f;
+  array<uint8_t, 32> row_valid;
+  array<uint8_t, 32> row_is_exact;
+  array<uint8_t, 32> row_promote;
+  array<uint8_t, 32> row_was_empty;
+  array<uint8_t, 32> promote_list;
+  size_t need_promote = 0;
+  uint8_t* rec = args.state_buf + size_t{gid} * layout.record_bytes;
+  // Phase 1: validate all fallible transitions before mutating `rec`.
+  for (size_t a = 0; a < na; ++a) {
+    const auto& spec = specs[a];
+    const auto& f = layout.fields[a];
+    const size_t row = spec.logical ? logical_row : phys_row;
+    const uint64_t* nulls =
+        args.col_nulls != nullptr ? args.col_nulls[a] : nullptr;
+    const bool valid = !(spec.nullable && spec.kind != Agg::kCountStar &&
+                         BitmapBit(nulls, row));
+    row_valid[a] = valid ? 1U : 0U;
+    if (!valid) continue;
+    int64_t cnt = 0;
+    if (f.has_count) {
+      cnt = AggStateLayout::LoadI64(rec, f.count_offset);
+      if (cnt == std::numeric_limits<int64_t>::max()) {
+        return RowApplyResult::kBail;
+      }
+    }
+    if (IsDec64SumSpec(spec)) {
+      if (args.col_scales == nullptr) return RowApplyResult::kBail;
+      const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
+      if (tag != 0U &&
+          (tag != kAggKindDec64 || rec[f.scale_offset] != args.col_scales[a])) {
+        return RowApplyResult::kBail;
+      }
+      const platform::Int128 prior = tag == kAggKindDec64
+                                         ? AggStateLayout::LoadInt128(rec, f)
+                                         : platform::Int128{0};
+      platform::Int128 next = 0;
+      if (__builtin_add_overflow(
+              prior, static_cast<platform::Int128>(args.col_vals[a][row]),
+              &next) ||
+          AbsInt128(next) >= kNumericUnscaledBound128) {
+        return RowApplyResult::kBail;
+      }
+    } else if (AggStateLayout::IsDoubleExtreme(spec.kind)) {
+      if (f.has_tag && spec.meta_kind_byte != 0U) {
+        const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
+        if (tag != 0U && tag != spec.meta_kind_byte) {
+          return RowApplyResult::kBail;
+        }
+      }
+      if (AggFieldSawNan(layout, f, rec) ||
+          std::isnan(std::bit_cast<double>(args.col_vals[a][row]))) {
+        return RowApplyResult::kBail;
+      }
+    } else if (spec.kind == Agg::kSumDouble) {
+      if (f.has_tag) {
+        const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
+        if (tag != 0U && tag != 3U && tag != 5U) return RowApplyResult::kBail;
+      }
+      const bool is_exact = AggFieldIsExact(layout, f, spec, rec);
+      row_is_exact[a] = is_exact ? 1U : 0U;
+      if (!is_exact) {
+        const bool is_empty = AggFieldIsEmpty(
+            layout, f, rec, static_cast<uint64_t>(cnt), /*have_count=*/true);
+        const double x = std::bit_cast<double>(args.col_vals[a][row]);
+        const double cur =
+            std::bit_cast<double>(AggStateLayout::LoadI64(rec, f.value_offset));
+        const double sum = cur + x;
+        const double bb = sum - cur;
+        const double err = (cur - (sum - bb)) + (x - bb);
+        const double cand = is_empty ? x : sum;
+        if (std::isfinite(cand) && (is_empty || err == 0.0)) {
+          row_promote[a] = 0U;
+          cand_f[a] = cand;
+        } else {
+          if (args.alloc_exact_sums == nullptr) return RowApplyResult::kBail;
+          row_promote[a] = 1U;
+          row_was_empty[a] = is_empty ? 1U : 0U;
+          promote_list[need_promote++] = static_cast<uint8_t>(a);
+        }
+      }
+    } else if (ReadsAggValue(spec.kind) && f.has_tag &&
+               spec.meta_kind_byte != 0U) {
+      const uint8_t tag = rec[f.tag_offset] & kAggKindMask;
+      if (tag != 0U && tag != spec.meta_kind_byte) {
+        return RowApplyResult::kBail;
+      }
+    }
+  }
+  if (require_promotion && need_promote == 0U) return RowApplyResult::kBail;
+  // Phase 1.5: allocate and seed promoted ExactF64Sum slots before mutating.
+  array<ExactF64Sum*, 32> fresh;
+  if (need_promote > 0U) {
+    if (!args.alloc_exact_sums(args.alloc_exact_sums_ctx, need_promote,
+                               fresh.data())) {
+      return RowApplyResult::kBail;
+    }
+    for (size_t p = 0; p < need_promote; ++p) {
+      if (fresh[p] == nullptr) return RowApplyResult::kBail;
+    }
+    for (size_t p = 0; p < need_promote; ++p) {
+      const size_t a = promote_list[p];
+      const auto& f = layout.fields[a];
+      const size_t row = specs[a].logical ? logical_row : phys_row;
+      if (row_was_empty[a] == 0U) {
+        const uint64_t prior_bits =
+            U64(AggStateLayout::LoadI64(rec, f.value_offset));
+        if (ExactF64Sum::TryAddBits(fresh[p], prior_bits, 1) == 0) {
+          return RowApplyResult::kOom;
+        }
+      }
+      if (ExactF64Sum::TryAddBits(fresh[p], U64(args.col_vals[a][row]), 1) ==
+          0) {
+        return RowApplyResult::kOom;
+      }
+    }
+  }
+  // Phase 2: commit all validated updates for row `idx`.
+  size_t promote_idx = 0;
+  for (size_t a = 0; a < na; ++a) {
+    if (row_valid[a] == 0U) continue;
+    const auto& spec = specs[a];
+    const auto& f = layout.fields[a];
+    const size_t row = spec.logical ? logical_row : phys_row;
+    int64_t old_cnt = 0;
+    if (f.has_count) {
+      old_cnt = AggStateLayout::LoadI64(rec, f.count_offset);
+      AggStateLayout::StoreI64(rec, f.count_offset, old_cnt + 1);
+    }
+    if (!ReadsAggValue(spec.kind)) continue;
+    const bool first = AggFieldIsEmpty(
+        layout, f, rec, static_cast<uint64_t>(old_cnt), /*have_count=*/true);
+    if (spec.kind == Agg::kSumDouble) {
+      if (row_is_exact[a] != 0U) {
+        ExactF64Sum* dst = nullptr;
+        std::memcpy(&dst, rec + f.value_offset, sizeof(dst));
+        if (dst == nullptr ||
+            ExactF64Sum::TryAddBits(dst, U64(args.col_vals[a][row]), 1) == 0) {
+          return RowApplyResult::kOom;
+        }
+        AggFieldMarkNonEmpty(layout, f, rec);
+      } else if (row_promote[a] != 0U) {
+        AggFieldPromoteExact(layout, f, rec, fresh[promote_idx++]);
+        if (promoted_any != nullptr) *promoted_any = true;
+      } else {
+        AggFieldStoreInlineSum(layout, f, rec,
+                               std::bit_cast<int64_t>(cand_f[a]));
+      }
+      continue;
+    }
+    AggFieldMergeSumOrExtreme(f, spec.kind, rec, first, args.col_vals[a][row]);
+    if (IsDec64SumSpec(spec) && first) rec[f.scale_offset] = args.col_scales[a];
+    AggFieldMarkSeen(layout, f, spec.meta_kind_byte, rec, first);
+  }
+  return RowApplyResult::kApplied;
+}
+
+// 2-phase row-atomic exact fallback for low/mid-NDV SoA tiles (inline-lazy
+// promotion prefix, dense miss tiles, K5b OOW / NaN / Int64-overflow tiles).
+// Returns processed row count in `[0, max_rows]`, or `SIZE_MAX` on OOM.
+[[nodiscard]] size_t RunGroupedAggExactRowFallback(
+    const AggStateLayout& layout, span<const JitGroupAggSpec> specs,
+    const JitInt64Kernels::GroupedAggStageArgs& args, size_t start_pos,
+    size_t max_rows, bool is_dense_key, uint64_t eff_span,
+    uint32_t eff_miss_cap, bool* promoted_any = nullptr) noexcept {
+  for (size_t k = 0; k < max_rows; ++k) {
+    const RowApplyResult res =
+        ApplyGroupedAggRow(layout, specs, args, start_pos + k, is_dense_key,
+                           eff_span, eff_miss_cap, /*fixed_gid=*/UINT32_MAX,
+                           /*require_promotion=*/false, promoted_any);
+    if (res == RowApplyResult::kOom) return SIZE_MAX;
+    if (res == RowApplyResult::kBail) return k;
+  }
+  return max_rows;
+}
 
 }  // namespace
 
@@ -3564,13 +3656,17 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       const uint32_t inline_mask = insp.inline_mask;
       if (can_soa && any_mixed_lazy) {
         // Transiently mixed inline/exact groups (e.g. first ~6 rows while
-        // promoting to ExactF64Sum*): handle one bounded slice via exact row
-        // fallback without compiling `kExec` / `kDense`.
+        // promoting to ExactF64Sum*): handle via exact row fallback without
+        // compiling `kExec` / `kDense`. When `alloc_exact_sums` is supplied,
+        // promote inline and cover the entire batch in one call.
         reset_miss();
-        return RunGroupedAggExactRowFallback(
-            layout, specs, args, 0,
-            std::min<size_t>(args.count, Impl::kSoaTileRows), is_dense_req,
-            eff_span, eff_miss_cap);
+        const size_t fb_limit =
+            args.alloc_exact_sums != nullptr
+                ? args.count
+                : std::min<size_t>(args.count, Impl::kSoaTileRows);
+        return RunGroupedAggExactRowFallback(layout, specs, args, 0, fb_limit,
+                                             is_dense_req, eff_span,
+                                             eff_miss_cap);
       }
       if (can_soa) {
         reset_miss();
@@ -3581,6 +3677,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
           auto& mask_slot =
               is_dense_req ? impl_->dense_soa_inl_mask : impl_->soa_inl_mask;
           uint32_t compiled_mask = mask_slot.load(kAcq);
+          bool probe_promoted = false;
           if (compiled_mask == 0U) {
             // Probe up to 64 rows before compiling `kSoaInl`: non-exact decimal
             // inputs fail TwoSum within a few rows and promote to
@@ -3589,23 +3686,52 @@ size_t JitInt64Kernels::RunGroupedAggStage(
             const size_t probe_len = std::min<size_t>(args.count, 64U);
             const size_t probe_done = RunGroupedAggExactRowFallback(
                 layout, specs, args, 0, probe_len, is_dense_req, eff_span,
-                eff_miss_cap);
+                eff_miss_cap, &probe_promoted);
             if (probe_done == SIZE_MAX) return SIZE_MAX;
             if (probe_done < probe_len || probe_done == args.count) {
               return probe_done;
             }
-            compiled_mask = CasInlineMask(mask_slot, inline_mask);
             pos = probe_done;
+            if (probe_promoted) {
+              // At least one group promoted to ExactF64Sum*; do not latch
+              // `kSoaInl`. If all groups are now exact, enter K5b `kSoa`.
+              const SoaInspectResult post = InspectSoaGroupStates(
+                  layout, specs.size(),
+                  [&](size_t a) -> const auto& { return specs[a]; },
+                  args.state_buf, num_groups, args.count - pos, args.col_scales,
+                  /*check_tags=*/false,
+                  [&](size_t a) {
+                    return PickSoaW0(
+                        args.col_vals[a],
+                        specs[a].nullable && args.col_nulls != nullptr
+                            ? args.col_nulls[a]
+                            : nullptr,
+                        args.offset + pos, args.count - pos);
+                  },
+                  w0_arr.data());
+              if (post.can_soa && !post.any_mixed_lazy &&
+                  post.inline_mask == 0U) {
+                target_inl_mask = 0;
+              } else {
+                use_row_fallback = true;
+              }
+            } else {
+              compiled_mask = CasInlineMask(mask_slot, inline_mask);
+            }
           }
-          if (compiled_mask != inline_mask) {
-            use_row_fallback = true;
-          } else {
-            target_inl_mask = compiled_mask;
+          if (!probe_promoted) {
+            if (compiled_mask != inline_mask) {
+              use_row_fallback = true;
+            } else {
+              target_inl_mask = compiled_mask;
+            }
           }
         }
         if (use_row_fallback) {
           const size_t fb_len =
-              std::min<size_t>(args.count - pos, Impl::kSoaTileRows);
+              args.alloc_exact_sums != nullptr
+                  ? (args.count - pos)
+                  : std::min<size_t>(args.count - pos, Impl::kSoaTileRows);
           const size_t fb = RunGroupedAggExactRowFallback(
               layout, specs, args, pos, fb_len, is_dense_req, eff_span,
               eff_miss_cap);
@@ -3655,12 +3781,25 @@ size_t JitInt64Kernels::RunGroupedAggStage(
             // Exact replay of the failing tile (dense miss, K5b OOW,
             // TwoSum promotion, NaN, or i64 overflow).
             const size_t fb_len = chunk - static_cast<size_t>(done);
+            bool fb_promoted = false;
             const size_t fb = RunGroupedAggExactRowFallback(
                 layout, specs, args, pos, fb_len, is_dense_req, eff_span,
-                eff_miss_cap);
+                eff_miss_cap, &fb_promoted);
             if (fb == SIZE_MAX) return SIZE_MAX;
             pos += fb;
             if (fb < fb_len) return pos;
+            if (fb_promoted && target_inl_mask != 0U) {
+              // `kSoaInl` requires every group to remain inline; finish the
+              // rest of the batch via exact row fallback.
+              break;
+            }
+          }
+          if (pos < args.count) {
+            const size_t rem = RunGroupedAggExactRowFallback(
+                layout, specs, args, pos, args.count - pos, is_dense_req,
+                eff_span, eff_miss_cap);
+            if (rem == SIZE_MAX) return SIZE_MAX;
+            pos += rem;
           }
           return pos;
         }
@@ -3732,7 +3871,12 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       // through `miss_rows` like an unseen key so the tile continues past it.
       // DOUBLE MIN/MAX keep the first-seen zero sign and must stay in row
       // order; the per-tile cap bounds how long a group waits for promotion.
+      // When `alloc_exact_sums` is supplied, promote in place in exact row
+      // order instead of deferring promotions into `miss_rows`.
+      const bool promote_inline =
+          num_lazy > 0U && args.alloc_exact_sums != nullptr;
       const bool defer_fallback =
+          !promote_inline &&
           std::ranges::none_of(specs, [](const JitGroupAggSpec& s) {
             return AggStateLayout::IsDoubleExtreme(s.kind);
           });
@@ -3829,6 +3973,18 @@ size_t JitInt64Kernels::RunGroupedAggStage(
           for (size_t f = queued; f < fallback[0]; ++f)
             fallback[1U + f] = tile_orig[run_begin + fallback[1U + f]];
           if (d == len) continue;
+          if (promote_inline) {
+            const RowApplyResult res = ApplyGroupedAggRow(
+                layout, specs, args, tile_orig[done_hits],
+                /*is_dense_key=*/false, /*eff_span=*/0ULL, /*eff_miss_cap=*/0U,
+                /*fixed_gid=*/tile_gids[done_hits], /*require_promotion=*/true);
+            if (res == RowApplyResult::kOom) return SIZE_MAX;
+            if (res == RowApplyResult::kApplied) {
+              ++done_hits;
+              continue;
+            }
+            break;
+          }
           if (fallback[0] == Impl::kMaxFallbackRows) break;
           fallback[++fallback[0]] = tile_orig[done_hits++];
         }
@@ -3855,25 +4011,76 @@ size_t JitInt64Kernels::RunGroupedAggStage(
     }
     reset_miss();
     record_exec(Impl::GroupAggVariant::kDense, args.count);
-    const Impl::GroupAggDenseDesc desc{
-        .values = args.col_vals,
-        .nulls = args.col_nulls,
-        .mapping = args.mapping,
-        .weights = nullptr,
-        .offset = U64(args.offset),
-        .flags = 0,
-        .dense_keys = args.dense_keys,
-        .dense_key_nulls = args.dense_key_nulls,
-        .dense_base = args.dense_base,
-        .dense_span = eff_span,
-        .dense_null_gid = uint64_t{args.dense_null_gid},
-        .miss_rows = eff_miss_cap > 0 ? args.miss_rows : nullptr,
-        .miss_count = eff_miss_cap > 0 ? args.miss_count : nullptr,
-        .miss_cap = uint64_t{eff_miss_cap},
-        .col_scales = args.col_scales,
-    };
-    return static_cast<size_t>(CallJit(dense_fn, args.dense_gids,
-                                       U64(args.count), &desc, args.state_buf));
+    if (num_lazy == 0U || args.alloc_exact_sums == nullptr) {
+      const Impl::GroupAggDenseDesc desc{
+          .values = args.col_vals,
+          .nulls = args.col_nulls,
+          .mapping = args.mapping,
+          .weights = nullptr,
+          .offset = U64(args.offset),
+          .flags = 0,
+          .dense_keys = args.dense_keys,
+          .dense_key_nulls = args.dense_key_nulls,
+          .dense_base = args.dense_base,
+          .dense_span = eff_span,
+          .dense_null_gid = uint64_t{args.dense_null_gid},
+          .miss_rows = eff_miss_cap > 0 ? args.miss_rows : nullptr,
+          .miss_count = eff_miss_cap > 0 ? args.miss_count : nullptr,
+          .miss_cap = uint64_t{eff_miss_cap},
+          .col_scales = args.col_scales,
+      };
+      return static_cast<size_t>(CallJit(
+          dense_fn, args.dense_gids, U64(args.count), &desc, args.state_buf));
+    }
+    size_t pos = 0;
+    uint32_t total_miss = 0;
+    while (pos < args.count) {
+      const bool can_record_miss = eff_miss_cap > 0 && pos <= UINT16_MAX;
+      const size_t chunk = can_record_miss
+                               ? std::min<size_t>(args.count - pos,
+                                                  size_t{UINT16_MAX} + 1U - pos)
+                               : (args.count - pos);
+      uint32_t iter_miss = 0;
+      const Impl::GroupAggDenseDesc desc{
+          .values = args.col_vals,
+          .nulls = args.col_nulls,
+          .mapping = args.mapping,
+          .weights = nullptr,
+          .offset = U64(args.offset + pos),
+          .flags = 0,
+          .dense_keys = args.dense_keys,
+          .dense_key_nulls = args.dense_key_nulls,
+          .dense_base = args.dense_base,
+          .dense_span = eff_span,
+          .dense_null_gid = uint64_t{args.dense_null_gid},
+          .miss_rows =
+              can_record_miss ? (args.miss_rows + total_miss) : nullptr,
+          .miss_count = can_record_miss ? &iter_miss : nullptr,
+          .miss_cap =
+              can_record_miss ? uint64_t{eff_miss_cap - total_miss} : 0ULL,
+          .col_scales = args.col_scales,
+      };
+      const uint64_t d =
+          CallJit(dense_fn, args.dense_gids, U64(chunk), &desc, args.state_buf);
+      if (d == UINT64_MAX) return SIZE_MAX;
+      for (uint32_t m = 0; m < iter_miss; ++m) {
+        args.miss_rows[total_miss + m] =
+            static_cast<uint16_t>(size_t{args.miss_rows[total_miss + m]} + pos);
+      }
+      total_miss += iter_miss;
+      if (args.miss_count != nullptr) *args.miss_count = total_miss;
+      pos += static_cast<size_t>(d);
+      if (d < chunk) {
+        const RowApplyResult res = ApplyGroupedAggRow(
+            layout, specs, args, pos, /*is_dense_key=*/true, eff_span,
+            /*eff_miss_cap=*/0U, /*fixed_gid=*/UINT32_MAX,
+            /*require_promotion=*/true);
+        if (res == RowApplyResult::kOom) return SIZE_MAX;
+        if (res != RowApplyResult::kApplied) return pos;
+        ++pos;
+      }
+    }
+    return pos;
   }
   if (impl_->tier == JitCompileTier::kTierD &&
       !CheckGroupAggDisjoint(impl_->group_agg_layout, specs, args.gids,
@@ -3902,6 +4109,19 @@ size_t JitInt64Kernels::RunGroupedAggStage(
   }
   alignas(64) array<uint64_t, Impl::kLazyUndoBufWords> undo_buf;
   uint64_t* const undo_ptr = need_undo ? undo_buf.data() : nullptr;
+  const bool can_promote_inline = num_lazy > 0U &&
+                                  args.alloc_exact_sums != nullptr &&
+                                  args.multiplicities == nullptr;
+  auto try_promote_row = [&](Impl::GroupAggVariant var,
+                             size_t idx) noexcept -> RowApplyResult {
+    if (!can_promote_inline || var == Impl::GroupAggVariant::kSingle) {
+      return RowApplyResult::kBail;
+    }
+    return ApplyGroupedAggRow(layout, specs, args, idx, /*is_dense_key=*/false,
+                              /*eff_span=*/0ULL, /*eff_miss_cap=*/0U,
+                              /*fixed_gid=*/UINT32_MAX,
+                              /*require_promotion=*/true);
+  };
   auto run_non_dense = [&](Impl::GroupAggFn f, Impl::GroupAggVariant var,
                            size_t start, size_t total) -> uint64_t {
     if (undo_ptr == nullptr || (var != Impl::GroupAggVariant::kExec &&
@@ -3913,9 +4133,9 @@ size_t JitInt64Kernels::RunGroupedAggStage(
                              var == Impl::GroupAggVariant::kGen &&
                              num_lazy > Impl::kMaxTileLazySums;
       size_t pos = 0;
-      while (true) {
+      while (pos < total) {
         const size_t chunk =
-            zero_gids ? std::min(total - pos, kZeroGids.size()) : total;
+            zero_gids ? std::min(total - pos, kZeroGids.size()) : (total - pos);
         const Impl::GroupAggDesc d{args.col_vals,
                                    args.col_nulls,
                                    args.mapping,
@@ -3926,13 +4146,19 @@ size_t JitInt64Kernels::RunGroupedAggStage(
                                    nullptr,
                                    nullptr};
         const uint32_t* g = zero_gids              ? kZeroGids.data()
-                            : args.gids != nullptr ? args.gids + start
+                            : args.gids != nullptr ? (args.gids + start + pos)
                                                    : nullptr;
         const uint64_t cd = CallJit(f, g, U64(chunk), &d, args.state_buf);
         if (cd == UINT64_MAX) return cd;
         pos += static_cast<size_t>(cd);
-        if (cd < chunk || pos >= total) return U64(pos);
+        if (cd < chunk) {
+          const RowApplyResult res = try_promote_row(var, start + pos);
+          if (res == RowApplyResult::kOom) return UINT64_MAX;
+          if (res != RowApplyResult::kApplied) return U64(pos);
+          ++pos;
+        }
       }
+      return U64(pos);
     }
     size_t pos = 0;
     while (pos < total) {
@@ -3951,7 +4177,12 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       const uint64_t cd = call_undo_tile(f, var, g, chunk, d);
       if (cd == UINT64_MAX) return UINT64_MAX;
       pos += static_cast<size_t>(cd);
-      if (cd < chunk) break;
+      if (cd < chunk) {
+        const RowApplyResult res = try_promote_row(var, start + pos);
+        if (res == RowApplyResult::kOom) return UINT64_MAX;
+        if (res != RowApplyResult::kApplied) break;
+        ++pos;
+      }
     }
     return U64(pos);
   };

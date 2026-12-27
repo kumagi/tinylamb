@@ -287,7 +287,12 @@ class JitInt64Kernels {
   // In both modes, returns `ret` in `[0, count]` (`< count` means row `ret`
   // needs scalar fallback — e.g. count overflow, `TwoSum` promotion, `NaN`, or
   // full `miss_rows` — with hits in `[0, ret)` applied and `[ret, count)`
-  // untouched), or `SIZE_MAX` on `ExactF64Sum` allocation failure.
+  // untouched), or `SIZE_MAX` on `ExactF64Sum` allocation failure. When
+  // `alloc_exact_sums` is non-null, lazy `SUM(DOUBLE)` promotions (inexact
+  // TwoSum or non-finite inputs) are allocated via that callback and committed
+  // in place so execution continues through the batch without bouncing to
+  // scalar replay on every promoted group (returning `false` leaves the row
+  // untouched and stops at `ret = i` for caller fallback/spill).
   struct GroupedAggStageArgs {
     const uint32_t* gids{nullptr};
     const int64_t* dense_keys{nullptr};
@@ -309,6 +314,11 @@ class JitInt64Kernels {
     GroupedAggEncoding encoding{GroupedAggEncoding::kExpanded};
     size_t state_bytes{0};
     size_t count{0};
+    // Optional all-or-nothing grant-billed allocator for caller-owned
+    // `ExactF64Sum` storage (matching `FusedGroupedAggArgs::alloc_exact_sums`).
+    bool (*alloc_exact_sums)(void* ctx, size_t count,
+                             ExactF64Sum** out) noexcept {nullptr};
+    void* alloc_exact_sums_ctx{nullptr};
   };
 
   // Compiles / looks up a unified grouped (`ng > 0`) `StageProgram` kernel
