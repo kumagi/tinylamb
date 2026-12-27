@@ -1977,6 +1977,15 @@ struct CompactLeafAccess {
       const std::shared_ptr<const StateBindings>& layout, size_t budget_bytes,
       bool partial_mode, bool compact_only, bool has_collection_agg,
       bool has_distinct_state_agg);
+
+  static std::shared_ptr<PipelineSource> MakeStreamingSource(
+      std::shared_ptr<const StateBindings> compact_layout,
+      std::unique_ptr<OocGroupAggSink::CompactState> compact,
+      std::vector<Expression> aggregate_owners,
+      std::vector<const AggregateExpression*> aggregates, Schema output_schema,
+      size_t total_groups, uint64_t observed_bytes, std::string label,
+      std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache,
+      std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard);
 };
 
 namespace {
@@ -10344,6 +10353,205 @@ std::unique_ptr<CompactLeafMerger> CompactLeafAccess::TryMake(
   return std::make_unique<CompactLeafMergerImpl>(
       ng, output_schema, out_aggs, physical_aggs, std::move(bindings),
       AggStateLayout::Build(specs), budget_bytes);
+}
+
+std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingSource(
+    std::shared_ptr<const StateBindings> compact_layout,
+    std::unique_ptr<OocGroupAggSink::CompactState> compact,
+    std::vector<Expression> aggregate_owners,
+    std::vector<const AggregateExpression*> aggregates, Schema output_schema,
+    size_t total_groups, uint64_t observed_bytes, std::string label,
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache,
+    std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard) {
+  class CompactStateSource final : public PipelineSource {
+   public:
+    using CS = OocGroupAggSink::CompactState;
+
+    CompactStateSource(
+        std::shared_ptr<const StateBindings> layout, std::unique_ptr<CS> state,
+        std::vector<Expression> agg_owners,
+        std::vector<const AggregateExpression*> aggs, Schema schema,
+        size_t total, uint64_t observed, std::string lbl,
+        std::optional<QueryMemoryGrant::LocalBatchCache> cache,
+        std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard)
+        : compact_layout_(std::move(layout)),
+          compact_(std::move(state)),
+          aggregate_owners_(std::move(agg_owners)),
+          aggregates_(std::move(aggs)),
+          output_schema_(std::move(schema)),
+          total_groups_(compact_ ? std::min(total, compact_->Size()) : 0),
+          observed_bytes_(observed),
+          label_(std::move(lbl)),
+          grant_cache_(std::move(cache)),
+          consumer_guard_(std::move(guard)) {
+      if (total_groups_ == 0) {
+        ReleaseResources();
+      }
+    }
+
+    ~CompactStateSource() override { ReleaseResources(); }
+
+    StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena,
+                            TileView* out, size_t max_rows) override {
+      out->Reset();
+      if (max_rows == 0) {
+        return false;
+      }
+      if (!compact_ || cursor_ >= total_groups_) {
+        ReleaseResources();
+        return false;
+      }
+      const size_t take = std::min<size_t>(
+          {max_rows, kDefaultVectorSize, total_groups_ - cursor_});
+      RETURN_IF_FAIL(EmitRange(ctx, arena, cursor_, take, out));
+      cursor_ += take;
+      if (cursor_ >= total_groups_) {
+        ReleaseResources();
+      }
+      return true;
+    }
+
+    [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+      return true;
+    }
+
+    Status OpenParallel(PipelineContext* /*ctx*/,
+                        size_t worker_count) override {
+      const size_t wcount = std::max<size_t>(1, worker_count);
+      RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+        worker_finished_ = std::make_unique<std::atomic<uint8_t>[]>(wcount);
+        return Status::kSuccess;
+      }));
+      for (size_t w = 0; w < wcount; ++w) {
+        worker_finished_[w].store(0, std::memory_order_relaxed);
+      }
+      parallel_worker_count_ = wcount;
+      finished_workers_.store(0, std::memory_order_relaxed);
+      next_group_.store(cursor_, std::memory_order_relaxed);
+      return Status::kSuccess;
+    }
+
+    StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                    TileArena& arena, TileView* out,
+                                    size_t max_rows) override {
+      out->Reset();
+      if (max_rows == 0) {
+        return false;
+      }
+      if (worker_id >= parallel_worker_count_ || !worker_finished_) {
+        return StatusError(SC::kInvalidArgument,
+                           "CompactStateSource worker_id out of range");
+      }
+      if (worker_finished_[worker_id].load(std::memory_order_acquire) != 0) {
+        return false;
+      }
+      if (next_group_.load(std::memory_order_relaxed) >= total_groups_) {
+        ReleaseParallelWorker(worker_id);
+        return false;
+      }
+      const size_t step = std::min<size_t>(max_rows, kDefaultVectorSize);
+      const size_t base =
+          next_group_.fetch_add(step, std::memory_order_relaxed);
+      if (base >= total_groups_) {
+        ReleaseParallelWorker(worker_id);
+        return false;
+      }
+      const size_t take = std::min<size_t>(step, total_groups_ - base);
+      RETURN_IF_FAIL(EmitRange(ctx, arena, base, take, out));
+      return true;
+    }
+
+    void ReleaseParallelWorker(size_t worker_id) noexcept override {
+      if (worker_id < parallel_worker_count_ && worker_finished_ &&
+          worker_finished_[worker_id].exchange(1, std::memory_order_acq_rel) ==
+              0) {
+        if (finished_workers_.fetch_add(1, std::memory_order_acq_rel) + 1 >=
+            parallel_worker_count_) {
+          ReleaseResources();
+        }
+      }
+    }
+
+    [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+        const noexcept override {
+      return total_groups_;
+    }
+
+    [[nodiscard]] std::optional<uint64_t> ObservedStateBytes()
+        const noexcept override {
+      return observed_bytes_;
+    }
+
+    [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+        PipelineContext* /*ctx*/) override {
+      return total_groups_ == 0
+                 ? size_t{1}
+                 : std::max<size_t>(1,
+                                    (total_groups_ + kDefaultVectorSize - 1) /
+                                        kDefaultVectorSize);
+    }
+
+    [[nodiscard]] std::string Describe() const override { return label_; }
+
+   private:
+    Status EmitRange(PipelineContext* ctx, TileArena& arena, size_t base,
+                     size_t take, TileView* out) const {
+      std::array<uint32_t, kDefaultVectorSize> gids{};
+      for (size_t i = 0; i < take; ++i) {
+        gids[i] = static_cast<uint32_t>(base + i);
+      }
+      const auto mark = arena.Mark();
+      std::vector<TileView> chunks;
+      chunks.reserve(1);
+      const Status st = compact_->EmitChunkForGids(
+          ctx, aggregates_, output_schema_,
+          std::span<const uint32_t>(gids.data(), take), &chunks, &arena);
+      if (!st.ok()) {
+        arena.Rewind(mark);
+        return st;
+      }
+      if (chunks.empty()) {
+        arena.Rewind(mark);
+        return StatusError(SC::kCorrupt, "compact source emitted empty chunk");
+      }
+      *out = std::move(chunks[0]);
+      return Status::kSuccess;
+    }
+
+    void ReleaseResources() noexcept {
+      compact_.reset();
+      compact_layout_.reset();
+      if (grant_cache_.has_value()) {
+        grant_cache_->ReleaseAll();
+        grant_cache_.reset();
+      }
+      consumer_guard_.reset();
+    }
+
+    // `compact_` holds a reference into `compact_layout_`; destroy `compact_`
+    // first.
+    std::shared_ptr<const StateBindings> compact_layout_;
+    std::unique_ptr<CS> compact_;
+    std::vector<Expression> aggregate_owners_;
+    std::vector<const AggregateExpression*> aggregates_;
+    Schema output_schema_;
+    size_t total_groups_{0};
+    uint64_t observed_bytes_{0};
+    std::string label_;
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+    std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
+    size_t cursor_{0};
+    size_t parallel_worker_count_{0};
+    std::atomic<size_t> next_group_{0};
+    std::atomic<size_t> finished_workers_{0};
+    std::unique_ptr<std::atomic<uint8_t>[]> worker_finished_;
+  };
+
+  return std::make_shared<CompactStateSource>(
+      std::move(compact_layout), std::move(compact),
+      std::move(aggregate_owners), std::move(aggregates),
+      std::move(output_schema), total_groups, observed_bytes, std::move(label),
+      std::move(grant_cache), std::move(consumer_guard));
 }
 
 // --- OocGroupAggSink ---
@@ -20790,8 +20998,35 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   }
   if (!partition_.Partitioned()) {
     if (compact_active_ && compact_ != nullptr) {
-      if (!ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
-          compact_->ng + compact_->na == output_schema_.ColumnCount()) {
+      // Release unused pre-charged ExactF64Sum/WideNumericSum slots and the
+      // now-dead probe hash/dense index before admitting or streaming output.
+      (void)TrimUnusedSumStorage();
+      {
+        const size_t idx_bytes =
+            compact_->buckets.size() * CompactState::kBucketEntryBytes +
+            compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
+        compact_->dense_active = false;
+        std::vector<CompactState::BucketEntry>().swap(compact_->buckets);
+        std::vector<uint32_t>().swap(compact_->dense_gids);
+        if (idx_bytes > 0) {
+          size_t rel = std::min(mem_bytes_, idx_bytes);
+          if (grant_cache_.has_value()) {
+            rel = std::min(rel, grant_cache_->HeldBytes());
+          }
+          if (rel > 0) {
+            ReleaseMemBytes(rel);
+            if (grant_cache_.has_value()) {
+              grant_cache_->Release(rel);
+              grant_cache_->FlushUnusedCache();
+            }
+          }
+        }
+      }
+      const bool always_spill =
+          ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+      const bool schema_matches =
+          compact_->ng + compact_->na == output_schema_.ColumnCount();
+      if (!always_spill && schema_matches) {
         HighTopKHint direct_hint;
         size_t direct_offset = 0;
         size_t direct_limit = 0;
@@ -20956,6 +21191,121 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           return finish_chunk_source(out_count, mem_bytes_,
                                      std::move(out_chunks));
         }
+        // When `compact_` itself fits within `budget_bytes_` (just not
+        // alongside a full upfront copy of its output tiles), stream finished
+        // chunks directly from the immutable `CompactState` without doubling
+        // memory or spilling.
+        const bool spill_requested =
+            ctx != nullptr && ctx->grant.SpillRequested();
+        if (!spill_requested && !having_predicate_ &&
+            (budget_bytes_ == 0 || mem_bytes_ <= budget_bytes_)) {
+          const size_t total_stream =
+              output_limit_.has_value()
+                  ? std::min(compact_->Size(), *output_limit_)
+                  : compact_->Size();
+          RETURN_IF_FAIL(compact_->CheckAllGroupSumOverflows(ctx, aggregates_));
+          const auto stream_out_bytes =
+              CompactState::ChunkOutputBytes(output_schema_, total_stream, 1) +
+              compact_->str_arena.size();
+          const uint64_t observed = std::max<uint64_t>(
+              mem_bytes_,
+              static_cast<uint64_t>(std::min<platform::UInt128>(
+                  stream_out_bytes, std::numeric_limits<uint64_t>::max())));
+          if (grant_cache_.has_value()) {
+            grant_cache_->FlushUnusedCache();
+          }
+          output_groups_ = std::make_shared<std::atomic<size_t>>(total_stream);
+          finalized_ = true;
+          auto owned_compact = std::move(compact_);
+          compact_active_ = false;
+          agg_table_.reset();
+          ResetInt64KeyIndex();
+          ResetAllMemBytes();
+          auto out_guard = std::move(consumer_guard_);
+          consumer_guard_.reset();
+          auto out_cache = std::move(grant_cache_);
+          grant_cache_.reset();
+          return CompactLeafAccess::MakeStreamingSource(
+              compact_layout_, std::move(owned_compact), aggregate_owners_,
+              aggregates_, output_schema_, total_stream, observed,
+              label_ + "Output", std::move(out_cache), std::move(out_guard));
+        }
+      }
+      if (ctx != nullptr && schema_matches && !group_keys_.empty()) {
+        const size_t num_groups = compact_->Size();
+        if (output_limit_.has_value() && *output_limit_ < num_groups) {
+          RETURN_IF_FAIL(compact_->CheckAllGroupSumOverflows(ctx, aggregates_));
+        }
+        SpillableStore::Options sopts;
+        sopts.spill_store = &ctx->spill_store;
+        sopts.memory_budget_bytes = budget_bytes_;
+        sopts.grant = &ctx->grant;
+        sopts.force_spill = true;
+        auto ready_store = std::make_unique<SpillableStore>(sopts);
+        TileArena batch_arena = MakePipelineWireArena();
+        std::array<uint32_t, kDefaultVectorSize> gids_buf{};
+        size_t out_count = 0;
+        size_t total_true_bytes = 0;
+        const size_t scan_limit =
+            (!having_predicate_ && output_limit_.has_value())
+                ? std::min(num_groups, *output_limit_)
+                : num_groups;
+        for (size_t base = 0; base < scan_limit; base += kDefaultVectorSize) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+          if (having_predicate_ && output_limit_.has_value() &&
+              out_count >= *output_limit_) {
+            break;
+          }
+          const size_t count =
+              std::min<size_t>(kDefaultVectorSize, scan_limit - base);
+          for (size_t i = 0; i < count; ++i) {
+            gids_buf[i] = static_cast<uint32_t>(base + i);
+          }
+          batch_arena.Reset();
+          std::vector<TileView> batch_chunks;
+          batch_chunks.reserve(1);
+          RETURN_IF_FAIL(compact_->EmitChunkForGids(
+              ctx, aggregates_, output_schema_,
+              std::span<const uint32_t>(gids_buf.data(), count), &batch_chunks,
+              &batch_arena));
+          size_t batch_count = count;
+          if (having_predicate_) {
+            const std::optional<size_t> rem =
+                output_limit_.has_value()
+                    ? std::optional<size_t>(*output_limit_ - out_count)
+                    : std::nullopt;
+            RETURN_IF_FAIL(FilterChunksByHaving(
+                ctx, having_predicate_, having_conjuncts_, output_schema_, rem,
+                &batch_chunks, &batch_count));
+          }
+          for (const TileView& tc : batch_chunks) {
+            if (tc.Empty()) {
+              continue;
+            }
+            total_true_bytes = SaturatingAddBytes(total_true_bytes,
+                                                  EstimateTileMemoryBytes(tc));
+            RETURN_IF_FAIL(ready_store->AppendTile(tc));
+          }
+          out_count += batch_count;
+        }
+        RETURN_IF_FAIL(ready_store->Seal());
+        RETURN_IF_FAIL(ready_store->ResetCursor());
+        output_groups_ = std::make_shared<std::atomic<size_t>>(out_count);
+        finalized_ = true;
+        compact_.reset();
+        compact_active_ = false;
+        agg_table_.reset();
+        ResetInt64KeyIndex();
+        ResetAllMemBytes();
+        if (grant_cache_.has_value()) {
+          grant_cache_->ReleaseAll();
+          grant_cache_.reset();
+        }
+        consumer_guard_.reset();
+        return WrapWithObservedBytes(
+            std::make_shared<SpillableStoreSource>(std::move(ready_store),
+                                                   label_ + "Output"),
+            total_true_bytes);
       }
       return FinalizeBufferedOutput(
           ctx, mem_bytes_, compact_->Size(),
