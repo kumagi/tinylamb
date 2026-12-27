@@ -273,6 +273,16 @@ class
   }
   [[nodiscard]] uint64_t DynamicBypassSavedProbes() const noexcept;
   [[nodiscard]] double ObservedPassRate() const noexcept;
+  // Counts `n` rows skipped before FilterBatch (e.g. block-level all-NULL or
+  // RejectRange pruning) in the adaptive sample window. Does not update
+  // RejectedRows(); callers pair it with RecordRejected(n).
+  void RecordSampleRejectedBatch(uint64_t n) const noexcept {
+    if (n == 0 || adaptive_mode_.load(std::memory_order_acquire) !=
+                      Mode(AdaptiveMode::kSampling)) {
+      return;
+    }
+    RecordSampleRejectedBatchSlow(n);
+  }
 
   [[nodiscard]] bool Reject(int64_t key) const noexcept {
     if (reject_all_) [[unlikely]] {
@@ -562,6 +572,9 @@ class
   }
   void InitSampleSlot(ThreadSampleSlot& slot, uint64_t gid) const noexcept;
   void FlushSampleSlot(ThreadSampleSlot& slot) const noexcept;
+  void FlushSampleDelta(uint64_t dp, uint64_t dpass,
+                        ThreadSampleSlot& slot) const noexcept;
+  void RecordSampleRejectedBatchSlow(uint64_t n) const noexcept;
   void RecordBypassSavedProbe() const noexcept {
     const uint64_t gid = bypass_group_id_.load(std::memory_order_acquire);
     if (gid == 0) [[unlikely]] {

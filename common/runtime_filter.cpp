@@ -620,13 +620,8 @@ void RuntimeFilterGroup::InitSampleSlot(ThreadSampleSlot& slot,
   slot.next_flush = ClampSampleBatch(win > glob ? (win - glob) : 1ULL);
 }
 
-void RuntimeFilterGroup::FlushSampleSlot(
-    ThreadSampleSlot& slot) const noexcept {
-  const uint32_t dp = std::exchange(slot.probed, 0);
-  const uint32_t dpass = std::exchange(slot.passed, 0);
-  if (dp == 0) {
-    return;
-  }
+void RuntimeFilterGroup::FlushSampleDelta(
+    uint64_t dp, uint64_t dpass, ThreadSampleSlot& slot) const noexcept {
   const uint64_t probed = adaptive_probed_.fetch_add(dp, kRlx) + dp;
   const uint64_t passed =
       dpass > 0 ? (adaptive_passed_.fetch_add(dpass, kRlx) + dpass)
@@ -645,6 +640,37 @@ void RuntimeFilterGroup::FlushSampleSlot(
     return;
   }
   slot.next_flush = ClampSampleBatch(win - probed);
+}
+
+void RuntimeFilterGroup::FlushSampleSlot(
+    ThreadSampleSlot& slot) const noexcept {
+  const uint32_t dp = std::exchange(slot.probed, 0);
+  const uint32_t dpass = std::exchange(slot.passed, 0);
+  if (dp == 0) {
+    return;
+  }
+  FlushSampleDelta(dp, dpass, slot);
+}
+
+void RuntimeFilterGroup::RecordSampleRejectedBatchSlow(
+    uint64_t n) const noexcept {
+  const uint64_t gid = bypass_group_id_.load(kAcq);
+  if (gid == 0) [[unlikely]] {
+    return;
+  }
+  auto& slot =
+      ThreadSlots<ThreadSampleSlot,
+                  kThreadSampleSlots>()[gid & (kThreadSampleSlots - 1)];
+  if (slot.group_id != gid) [[unlikely]] {
+    InitSampleSlot(slot, gid);
+  }
+  if (slot.probed < slot.next_flush && n < slot.next_flush - slot.probed) {
+    slot.probed += static_cast<uint32_t>(n);
+    return;
+  }
+  const uint64_t dp = static_cast<uint64_t>(std::exchange(slot.probed, 0)) + n;
+  const uint64_t dpass = std::exchange(slot.passed, 0);
+  FlushSampleDelta(dp, dpass, slot);
 }
 
 bool RuntimeFilterGroup::RejectRange(int64_t min_key,

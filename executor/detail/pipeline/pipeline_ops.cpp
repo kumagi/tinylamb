@@ -9866,6 +9866,7 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
                                &hi) &&
            rf.group->RejectRange(lo, hi))) {
         rf.group->RecordRejected(slice_rows);
+        rf.group->RecordSampleRejectedBatch(slice_rows);
         return true;
       }
     }

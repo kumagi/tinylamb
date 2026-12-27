@@ -914,6 +914,71 @@ TEST(RuntimeFilterTest,
   EXPECT_NEAR(bypass_group->ObservedPassRate(), 1.0, 1e-9);
 }
 
+TEST(RuntimeFilterTest,
+     RecordSampleRejectedBatchTransitionsActiveWithoutBypassOrDoubleCount) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 100; ++k) {
+    builder.Observe(k);
+  }
+  const auto group = builder.Build();
+  ASSERT_NE(group, nullptr);
+  group->EnableDynamicBypass(/*sample_window=*/2048,
+                             /*max_useful_pass_rate=*/0.80);
+
+  // Small pre-FilterBatch rejections batch in TLS and flush cleanly without
+  // mutating RejectedRows().
+  group->RecordSampleRejectedBatch(0);
+  group->RecordSampleRejectedBatch(32);
+  EXPECT_NEAR(group->ObservedPassRate(), 0.0, 1e-9);
+  EXPECT_EQ(group->RejectedRows(), 0U);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  // Large block-level rejection flushes prior TLS sample + batch and crosses
+  // the 2,048-row window into kActive (0% pass rate).
+  group->RecordRejected(2016);
+  group->RecordSampleRejectedBatch(2016);
+  EXPECT_EQ(group->RejectedRows(), 2016U);
+  EXPECT_NEAR(group->ObservedPassRate(), 0.0, 1e-9);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  // A subsequent 2,048-row block where every row passes must not trip kBypassed
+  // because sampling already finalized at kActive.
+  std::vector<int64_t> keys(2048, 42);
+  std::vector<uint32_t> sel;
+  group->FilterBatch(keys.data(), nullptr, keys.size(), /*first=*/true, &sel);
+  EXPECT_EQ(sel.size(), 2048U);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+  EXPECT_NEAR(group->ObservedPassRate(), 0.0, 1e-9);
+  EXPECT_EQ(group->DynamicBypassSavedProbes(), 0U);
+  EXPECT_EQ(group->RejectedRows(), 2016U);
+}
+
+TEST(RuntimeFilterTest,
+     RecordSampleRejectedBatchFlushesPriorPassedTlsWithoutDropping) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 100; ++k) {
+    builder.Observe(k);
+  }
+  const auto group = builder.Build();
+  ASSERT_NE(group, nullptr);
+  group->EnableDynamicBypass(/*sample_window=*/100,
+                             /*max_useful_pass_rate=*/0.50);
+
+  // 60 passing rows sit unflushed in TLS (< 64 flush stride).
+  std::vector<int64_t> keys(60, 42);
+  std::vector<uint32_t> sel;
+  group->FilterBatch(keys.data(), nullptr, keys.size(), /*first=*/true, &sel);
+  EXPECT_EQ(sel.size(), 60U);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  // A 40-row rejected batch completes the 100-row window with 60/100 = 60% >
+  // 50%, so the unflushed TLS passes must be preserved and trip kBypassed.
+  group->RecordSampleRejectedBatch(40);
+  EXPECT_TRUE(group->IsDynamicallyBypassed());
+  EXPECT_NEAR(group->ObservedPassRate(), 0.60, 1e-9);
+  EXPECT_EQ(group->RejectedRows(), 0U);
+}
+
 TEST(RuntimeFilterTest, BudgetedSplitBlockBloomMergeOrGrantAndSaturation) {
   QueryMemoryCoordinator coordinator(&ProcessMemoryBudget::Global());
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
