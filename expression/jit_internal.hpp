@@ -2082,12 +2082,17 @@ class CodegenBuilder {
     return u.Z64(ld);
   }
 
+  // With `rotate`, the bit is found without `physical & 63`, which scalar loops
+  // short of registers would otherwise keep live between their NULL tests.
   Val* IsNull(Val* bitmap, Val* physical, llvm::MDNode* scope = nullptr,
-              llvm::MDNode* noalias = nullptr, bool inbounds = false) {
+              llvm::MDNode* noalias = nullptr, bool inbounds = false,
+              bool rotate = false) {
     auto* word =
         u.LoadAt(u.i64, bitmap, u.LShr(physical, u.I64(6)), 0, inbounds);
     TagAlias(word, scope, noalias);
-    auto* bit = u.LShr(word, u.And(physical, u.I64(63)));
+    Val* bit = rotate ? u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
+                                       {word, word, physical})
+                      : u.LShr(word, u.And(physical, u.I64(63)));
     return u.b.CreateTrunc(bit, u.i1);
   }
 

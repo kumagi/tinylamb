@@ -16371,9 +16371,9 @@ TEST(JitTest, IsomorphicCallRootsShareOneSlice) {
 }
 
 // Three call roots share a slice even when their pointers fit the call-free
-// budget, and a slice reading two columns or more parks its pointers in memory
-// instead of keeping them live across the calls.
-TEST(JitTest, NarrowCallRootsShareOneSliceWithParkedPointers) {
+// budget. The slice reads them from the caller's descriptors, never from a copy
+// on the caller's stack.
+TEST(JitTest, NarrowCallRootsShareOneSliceWithoutStackScratch) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
@@ -16487,14 +16487,91 @@ TEST(JitTest, NarrowCallRootsShareOneSliceWithParkedPointers) {
       const auto slice =
           ExtractIrFunction(pres[0], "tinylamb_scalar_stage_slice");
       EXPECT_FALSE(slice.empty());
-      if (nullable) {
-        EXPECT_NE(slice.find("load volatile ptr"), std::string::npos);
-      }
+      EXPECT_EQ(slice.find("volatile"), std::string::npos);
+      EXPECT_EQ(pres[0].find("alloca"), std::string::npos);
       const auto outer =
           ExtractIrFunction(pres[0], nullable ? "tinylamb_scalar_stage_warm"
                                               : "tinylamb_scalar_stage");
       EXPECT_EQ(outer.find("@TinylambFixedBuiltin"), std::string::npos);
       EXPECT_EQ(outer.find("@TinylambConcat3"), std::string::npos);
+    }
+  }
+}
+
+// Shared slices bail out at the first failed helper call instead of carrying
+// its status, unless the expression itself handles errors.
+TEST(JitTest, SharedSliceBailsOnUnhandledHelperErrorOnly) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using VT = ValueType;
+  using SF = ScalarFunctionId;
+  constexpr size_t kN = 70;
+  constexpr uint32_t kRoots = 3;
+  std::array<std::array<StringSlice, kN>, kRoots> cols{};
+  for (auto& col : cols) col.fill(StringSlice::MakeInline("abc"));
+  // REPEAT rejects a negative count.
+  std::array<int64_t, kN> counts{};
+  for (size_t i = 0; i < kN; ++i)
+    counts[i] = i == 65 ? -1 : static_cast<int64_t>(i % 5);
+  const std::array<uint64_t, 2> nulls{uint64_t{1} << 7U, 0};
+  const LambScalar::Input in[kRoots + 1] = {{cols[0].data(), nulls.data()},
+                                            {cols[1].data(), nullptr},
+                                            {cols[2].data(), nulls.data()},
+                                            {counts.data(), nullptr}};
+
+  for (const bool handled : {false, true}) {
+    SCOPED_TRACE(handled);
+    LambScalar prog;
+    for (uint32_t c = 0; c < kRoots; ++c)
+      prog.code.push_back({kInput, c, 0, {}, VT::kVarChar});
+    prog.code.push_back({kInput, kRoots, 0, {}, VT::kInt64});
+    for (uint32_t c = 0; c < kRoots; ++c) {
+      auto id = static_cast<uint32_t>(prog.code.size());
+      prog.code.push_back(
+          {kCallBuiltin, c, kRoots, {}, VT::kVarChar, {}, SF::kRepeat, 2});
+      if (handled) {
+        prog.code.push_back({kNullIfError, id, 0, {}, VT::kVarChar});
+        ++id;
+      }
+      prog.outputs.push_back(id);
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+    const LambScalar* projs[] = {&prog};
+    struct Result {
+      std::array<std::array<int64_t, kN>, kRoots> vals{};
+      std::array<std::array<uint64_t, 2>, kRoots> nulls{};
+      std::array<LambScalar::Output, kRoots> outs{};
+      LambStageArena arena;
+    };
+    Result got, want;
+    for (Result* r : {&got, &want}) {
+      for (size_t o = 0; o < kRoots; ++o) {
+        r->outs[o] = {o == 0 ? in : nullptr, nullptr, r->vals[o].data(),
+                      r->nulls[o].data()};
+      }
+    }
+    IrDumpCapture dump;
+    const auto kernel = JitInt64Kernels::CompileStage(projs);
+    ASSERT_TRUE(kernel);
+
+    const uint64_t rows = kernel->RunStage(got.outs, nullptr, kN, nullptr,
+                                           nullptr, nullptr, &got.arena);
+    const uint64_t want_rows =
+        RunStageTierC0(projs, nullptr, want.outs, nullptr, 0, kN, nullptr,
+                       nullptr, nullptr, &want.arena);
+
+    EXPECT_EQ(rows, want_rows);
+    EXPECT_EQ(want_rows, handled ? kN : UINT64_MAX);
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_warm-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_FALSE(
+        ExtractIrFunction(pres[0], "tinylamb_scalar_stage_slice").empty());
+    if (want_rows != kN) continue;
+    for (size_t o = 0; o < kRoots; ++o) {
+      EXPECT_EQ(got.nulls[o][0], want.nulls[o][0]) << o;
+      EXPECT_EQ(got.nulls[o][1] & 0x3FU, want.nulls[o][1] & 0x3FU) << o;
     }
   }
 }

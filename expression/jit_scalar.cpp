@@ -155,22 +155,6 @@ vector<IsomorphicRoots> GroupIsomorphicRoots(const LambScalar& prog,
   });
   return classes;
 }
-// Replaces every use of the entry-block load `ld` in another block by its own
-// copy next to that use. The copies are volatile so that LICM and GVN leave
-// them there, so `ld` must read memory that nothing writes after it.
-void SinkLoadToUses(llvm::LoadInst* ld) {
-  for (llvm::Use& use : llvm::make_early_inc_range(ld->uses())) {
-    auto* user = llvm::cast<llvm::Instruction>(use.getUser());
-    if (user->getParent() == ld->getParent()) continue;
-    llvm::Instruction* at = user;
-    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(user))
-      at = phi->getIncomingBlock(use)->getTerminator();
-    auto* copy = llvm::cast<llvm::LoadInst>(ld->clone());
-    copy->setVolatile(true);
-    copy->insertBefore(at->getIterator());
-    use.set(copy);
-  }
-}
 }  // namespace
 
 void CodegenBuilder::EmitStage(
@@ -579,6 +563,9 @@ void CodegenBuilder::EmitStage(
     vector<HoistedNumLit> hoisted_num_lits;
     AliasTag val_alias{}, null_alias{};
     size_t output_idx{};
+    // `LambScalar::Output` to read `values` / `nulls` from when they are null
+    // (null: `outputs[output_idx]`).
+    Val* desc{};
   };
   vector<Binding> bindings;
   // Defer output descriptor pointer loads when a scalar stage has enough
@@ -940,12 +927,10 @@ void CodegenBuilder::EmitStage(
     }
   }
   Val* arena_val = arena_arg ? arena_arg : static_cast<Val*>(null_ptr);
-  // Run-time `literals` words of re-bound frame slots (shared root slices).
-  std::unordered_map<uint32_t, Val*> literal_words;
-  auto literal_word = [&](uint32_t slot) -> Val* {
-    const auto it = literal_words.find(slot);
-    return it != literal_words.end() ? it->second : u.I64(slot);
-  };
+  // Scalar and slice literals already read before the loop, by frame slot
+  // (shared root slices).
+  std::unordered_map<uint32_t, Val*> literal_bits;
+  bool in_shared_slice = false;
   vector<const Val*> deferred_in_ptrs;
   auto load_in = [&](Ty* ty, Val* base, Val* idx, bool inbounds = false) {
     auto* ld = u.LoadAt(ty, base, idx, 0, inbounds);
@@ -1297,6 +1282,32 @@ void CodegenBuilder::EmitStage(
              (meta.empty() || !meta[operand].NeedsSliceDesc());
     };
     Val* runtime_failure = BFalse(u);
+    // A shared slice returns at once instead of keeping failures live across
+    // the row's other calls. That is also right for the SQL error of a branch
+    // not taken, which the replay ignores, but would replay every batch of an
+    // expression that expects errors.
+    const bool bail_early = in_shared_slice && hoist.empty();
+    const bool bail_errors =
+        bail_early && std::ranges::none_of(program.code, [](const auto& inst) {
+          return LambScalar::HandlesError(inst.kind);
+        });
+    auto note_runtime_failure = [&](Val* bad) {
+      if (bail_early) {
+        EmitBailIf(fn, bad, overflow, "rt.ok");
+      } else {
+        runtime_failure = u.Or(runtime_failure, bad);
+      }
+    };
+    // Handles status `code` of a helper call (1: SQL error, 2: fatal) and
+    // returns what remains for `failed`.
+    auto note_call_status = [&](Val* code, Val* child_failed) -> Val* {
+      if (bail_errors) {
+        note_runtime_failure(u.Ult(u.Sub(code, u.I64(1)), u.I64(2)));
+        return child_failed;
+      }
+      note_runtime_failure(u.Eq(code, u.I64(2)));
+      return u.Or(child_failed, u.Eq(code, u.I64(1)));
+    };
     // Side-effect-free replay requests (e.g. deferred kDivMagicI64 err_tag)
     // still bypass IFERROR/ISERROR via `failed`, without blocking S6 post-loop
     // error sinking like fatal arena/OOM `runtime_failure` does.
@@ -2105,7 +2116,7 @@ void CodegenBuilder::EmitStage(
             mark_arena_dirty(dirty_phi);
           }
 
-          runtime_failure = u.Or(runtime_failure, u.Eq(c_phi, u.I64(2)));
+          note_runtime_failure(u.Eq(c_phi, u.I64(2)));
           failed = u.Or(child_failed, u.Eq(c_phi, u.I64(1)));
           value = {b_phi, u.Eq(c_phi, u.I64(3)), false};
           if (is_num_cmp && LambScalar::IsDistinct(inst.op)) {
@@ -2169,7 +2180,7 @@ void CodegenBuilder::EmitStage(
           value = {Ev(u, res, 0), u.Eq(code, u.I64(3)),
                    inst.type == VT::kDouble};
         }
-        runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
+        note_runtime_failure(u.Eq(code, u.I64(2)));
         failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
         if (inst.kind == kNullIf) apply_nullif();
         note_uncaught(id, failed);
@@ -2230,6 +2241,12 @@ void CodegenBuilder::EmitStage(
                          col_rows[inst.lhs] != nullptr)
                             ? col_rows[inst.lhs]
                             : physical;
+          // Compute the address before the NULL test, which would otherwise
+          // give each of its successors a copy to keep live across the calls.
+          Val* slice_ptr = LambScalar::SliceInput(inst.type)
+                               ? Gep(u, u.i8, data,
+                                     u.Mul(in_row, u.I64(sizeof(StringSlice))))
+                               : nullptr;
           Val* missing =
               assume_nonnull
                   ? static_cast<Val*>(BFalse(u))
@@ -2243,7 +2260,8 @@ void CodegenBuilder::EmitStage(
                                [&] { return BFalse(u); },
                                [&] {
                                  return IsNull(bitmap, in_row, in_scope_md,
-                                               all_out_md, dense_inbounds);
+                                               all_out_md, dense_inbounds,
+                                               /*rotate=*/in_shared_slice);
                                }));
           if (inst.type == VT::kNumeric) {
             const auto& col = cols[inst.lhs];
@@ -2293,9 +2311,7 @@ void CodegenBuilder::EmitStage(
             // before resolving the input NULL and control-flow masks.
             static_assert(sizeof(StringSlice) == 16 &&
                           offsetof(StringSlice, length) == 0);
-            value = {
-                Gep(u, u.i8, data, u.Mul(in_row, u.I64(sizeof(StringSlice)))),
-                missing};
+            value = {slice_ptr, missing};
             break;
           }
           if (assume_nonnull && inst.type == VT::kDouble && use_opt_facts &&
@@ -2380,11 +2396,16 @@ void CodegenBuilder::EmitStage(
             value = {u.I64(0), bad_active, false};
             break;
           }
+          const auto lit_it =
+              is_imm ? literal_bits.end() : literal_bits.find(inst.lhs);
+          Val* hoisted_lit =
+              lit_it != literal_bits.end() ? lit_it->second : nullptr;
           if (LambScalar::SliceInput(inst.type)) {
-            Val* body =
-                is_imm ? imm_str_globals[id]
-                       : Gep(u, u.i64, literals,
-                             load_in(u.i64, literals, literal_word(inst.lhs)));
+            Val* body = is_imm ? static_cast<Val*>(imm_str_globals[id])
+                        : hoisted_lit != nullptr
+                            ? hoisted_lit
+                            : Gep(u, u.i64, literals,
+                                  load_in(u.i64, literals, u.I64(inst.lhs)));
             value = {body, BFalse(u)};
             if (!meta.empty() && meta[id].NeedsSliceDesc()) {
               auto* active = call_active(value.is_null, failed);
@@ -2404,14 +2425,16 @@ void CodegenBuilder::EmitStage(
                   },
                   [&] { return null_ptr; });
               auto* absent = IsNullP(u, slice);
-              runtime_failure = u.Or(runtime_failure, u.And(active, absent));
+              note_runtime_failure(u.And(active, absent));
               value = {slice, absent};
             }
             break;
           }
           Val* bits = is_imm ? static_cast<Val*>(u.I64(std::bit_cast<uint64_t>(
                                    program.imm_words[inst.lhs])))
-                             : load_in(u.i64, literals, literal_word(inst.lhs));
+                      : hoisted_lit != nullptr
+                          ? hoisted_lit
+                          : load_in(u.i64, literals, u.I64(inst.lhs));
           value = {bits, BFalse(u), inst.type == VT::kDouble};
           break;
         }
@@ -2467,7 +2490,7 @@ void CodegenBuilder::EmitStage(
             } else {
               value = {Ev(u, res, 0), out_null, inst.type == VT::kDouble};
             }
-            runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
+            note_runtime_failure(u.Eq(code, u.I64(2)));
             auto* invalid = u.Eq(code, u.I64(1));
             if (inst.kind == kSafeCast)
               value.is_null = u.Or(value.is_null, invalid);
@@ -2521,10 +2544,15 @@ void CodegenBuilder::EmitStage(
               inst.arity == 3 ? program.CallArg(id, 2) : 0U;
           auto finish_ptr_res = [&](Val* res, Val* child_f) {
             Val* code = Ev(u, res, 1);
-            runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
-            failed = u.Or(child_f, u.Eq(code, u.I64(1)));
+            failed = note_call_status(code, child_f);
+            Val* ptr = Ev(u, res, 0);
+            if (bail_errors) {
+              // Of the statuses left, 0 has a non-null result and 3 none.
+              value = {ptr, IsNullP(u, ptr)};
+              return;
+            }
             Val* absent = u.Ne(code, u.I64(0));
-            value = {u.Sel(absent, null_ptr, Ev(u, res, 0)), absent};
+            value = {u.Sel(absent, null_ptr, ptr), absent};
           };
           auto call_concat3 = [&](uint32_t i0, uint32_t i1,
                                   uint32_t i2) -> Val* {
@@ -2699,8 +2727,7 @@ void CodegenBuilder::EmitStage(
                 },
                 [&] { return word_res_const(3); });
             auto* code = Ev(u, res, 1);
-            runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
-            failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
+            failed = note_call_status(code, child_failed);
             value = {Ev(u, res, 0), u.Ne(code, u.I64(0)),
                      inst.type == VT::kDouble};
           };
@@ -2929,7 +2956,7 @@ void CodegenBuilder::EmitStage(
               },
               [&] { return u.I64(UINT64_MAX); });
           if (!derived_err_free) {
-            runtime_failure = u.Or(runtime_failure, u.Eq(hit, u.I64(2)));
+            note_runtime_failure(u.Eq(hit, u.I64(2)));
           }
           value = {u.Z64(u.Eq(hit, u.I64(1))), u.Eq(hit, u.I64(UINT64_MAX))};
           failed = child.failed;
@@ -3244,8 +3271,13 @@ void CodegenBuilder::EmitStage(
               // Direct bytewise comparison is total and only returns 0 or 1.
               failed = child_failed;
             } else {
-              runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
-              failed = u.Or(child_failed, u.Eq(result, u.I64(3)));
+              // Only LIKE can fail with a SQL error (3).
+              const bool total =
+                  IsComparison(compare) && !LambScalar::IsLike(compare);
+              note_runtime_failure(total ? u.Ult(u.I64(1), result)
+                                         : u.Eq(result, u.I64(2)));
+              failed = total ? child_failed
+                             : u.Or(child_failed, u.Eq(result, u.I64(3)));
             }
             value = distinct ? EmitDistinctSsa(u, inst.op, lhs, rhs,
                                                u.Eq(result, u.I64(1)))
@@ -3495,19 +3527,19 @@ void CodegenBuilder::EmitStage(
     packed_edge_fn->addFnAttr(Attr::WillReturn);
     return packed_edge_fn;
   };
-  auto get_out_values = [&](const Binding& dest) -> Val* {
-    if (dest.values != nullptr) return dest.values;
-    auto* ld =
-        u.LoadAt(u.ptr, outer->getArg(0), u.I64(4 * dest.output_idx + 2));
+  auto load_out_word = [&](const Binding& dest, size_t word) -> Val* {
+    auto* ld = dest.desc != nullptr
+                   ? u.LoadAt(u.ptr, dest.desc, u.I64(word))
+                   : u.LoadAt(u.ptr, outer->getArg(0),
+                              u.I64(4 * dest.output_idx + word));
     TagAlias(ld, in_scope_md, all_out_md);
     return ld;
   };
+  auto get_out_values = [&](const Binding& dest) -> Val* {
+    return dest.values != nullptr ? dest.values : load_out_word(dest, 2);
+  };
   auto get_out_nulls = [&](const Binding& dest) -> Val* {
-    if (dest.nulls != nullptr) return dest.nulls;
-    auto* ld =
-        u.LoadAt(u.ptr, outer->getArg(0), u.I64(4 * dest.output_idx + 3));
-    TagAlias(ld, in_scope_md, all_out_md);
-    return ld;
+    return dest.nulls != nullptr ? dest.nulls : load_out_word(dest, 3);
   };
   // C9: write-only u64 register accumulation for output null bitmaps (zero
   // per-row/per-vector bitmap loads or RMW branches; 1 store per 64 rows).
@@ -3516,14 +3548,18 @@ void CodegenBuilder::EmitStage(
                          alignof(uint64_t), /*inbounds=*/true);
     TagAlias(st, dest.null_alias.scope, dest.null_alias.noalias);
   };
+  // When set, the per-row flush also fires on the last row, so the loop needs
+  // no separate tail flush. Bits then enter the word from the top, which needs
+  // no bit offset to stay live across the row, and the flush aligns them.
+  Val* null_flush_end = nullptr;
   auto append_null_bit = [&](Val* cur_word, Val* is_null,
                              Val* bit_off) -> Val* {
     if (is_null == BFalse(u)) return cur_word;
-    return u.Or(cur_word, u.Shl(u.Z64(is_null), bit_off));
+    Val* bit = u.Z64(is_null);
+    if (null_flush_end != nullptr)
+      return u.Or(u.LShr(cur_word, u.I64(1)), u.Shl(bit, u.I64(63)));
+    return u.Or(cur_word, u.Shl(bit, bit_off));
   };
-  // When set, the per-row flush also fires on the last row, so the loop needs
-  // no separate tail flush (and no second use of the NULL-bitmap pointer).
-  Val* null_flush_end = nullptr;
   auto flush_pending_if_full = [&](Val* cur_pos, Val* bo, vector<Val*>& nw,
                                    span<const size_t> slots = {}) {
     if (nw.empty()) return;
@@ -3532,16 +3568,23 @@ void CodegenBuilder::EmitStage(
     BB* pre = CurBB(u);
     BB* fl = u.BB(fn, "nw.flush");
     BB* dn = u.BB(fn, "nw.cont");
-    Val* flush = u.Eq(bo, u.I64(63));
+    Val* flush = nullptr;
     if (null_flush_end != nullptr) {
-      flush = u.Or(flush, Uge(u, u.b.CreateAdd(cur_pos, u.I64(1), "", true),
-                              null_flush_end));
+      Val* next = u.b.CreateAdd(cur_pos, u.I64(1), "", true);
+      flush = u.Or(u.Eq(u.And(next, u.I64(63)), u.I64(0)),
+                   Uge(u, next, null_flush_end));
+    } else {
+      flush = u.Eq(bo, u.I64(63));
     }
     CBr(u, flush, fl, dn, u.UnlikelyWeights());
     SetIP(u, fl);
     Val* wi = u.LShr(cur_pos, u.I64(6));
-    for (size_t k = 0; k < nw.size(); ++k)
-      store_null_word(nw[k], bindings[out_slots[k]], wi);
+    for (size_t k = 0; k < nw.size(); ++k) {
+      Val* word = null_flush_end == nullptr
+                      ? nw[k]
+                      : u.LShr(nw[k], u.And(u.Not(cur_pos), u.I64(63)));
+      store_null_word(word, bindings[out_slots[k]], wi);
+    }
     Br(u, dn);
     SetIP(u, dn);
     for (size_t k = 0; k < nw.size(); ++k)
@@ -4118,10 +4161,11 @@ void CodegenBuilder::EmitStage(
           }
           return cur_err;
         };
-        // Emits `slice(parked, outputs, words, rows, literals, arena) ->
-        // failed` for `c.roots[0]` with every output, column, and literal word
-        // read from `words`, and calls it once per root. `parked` is scratch
-        // memory for pointers that would otherwise be spilled.
+        // Emits `slice(output, rows, arena, [literals], [words], columns...) ->
+        // rows (0 on failure)` for `c.roots[0]` and calls it once per root. Few
+        // registers survive the helper calls, so the loop keeps one pointer per
+        // column and output, to its read-only descriptor, instead of a values
+        // and a NULL-bitmap pointer each. Literals are read before the loop.
         auto emit_shared = [&](const IsomorphicRoots& c) {
           const LambScalar& prog = *programs[0];
           const size_t rep = c.roots[0];
@@ -4136,10 +4180,10 @@ void CodegenBuilder::EmitStage(
             }
             return std::nullopt;
           };
-          // Row k: output word, input words, then {slot, header} per literal.
+          // Row k: output word, column words, then {slot, header} per literal.
           vector<uint64_t> words;
           for (size_t k = 0; k < c.roots.size(); ++k) {
-            words.push_back(4U * c.roots[k] + 2U);
+            words.push_back(4U * c.roots[k]);
             for (const auto& [from, to] : c.leaves[k].inputs)
               words.push_back(uint64_t{2} * to);
             for (const auto& [from, to] : c.leaves[k].literals) {
@@ -4154,17 +4198,36 @@ void CodegenBuilder::EmitStage(
               if (words[k * stride + j] != words[j]) return false;
             return true;
           };
-          LFn* slice =
-              u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.ptr},
-                         "tinylamb_scalar_stage_slice", LFn::InternalLinkage,
-                         {0, 5}, {1, 2, 4}, {}, {0});
+          auto varies = [&](size_t lo, size_t hi) {
+            for (size_t j = lo; j < hi; ++j)
+              if (!shared_word(j)) return true;
+            return false;
+          };
+          // Columns are passed one by one when the roots read different ones
+          // and all arguments fit in registers, else as their common array.
+          constexpr size_t kMaxRegArgs = 6;
+          const size_t cols_end = 1U + c.leaves[0].inputs.size();
+          const bool literal_words = varies(cols_end, stride);
+          const size_t fixed_args = 3U + size_t{frame.literals != nullptr};
+          const bool pass_cols =
+              varies(1U, cols_end) &&
+              fixed_args + size_t{literal_words} + cols_end - 1U <= kMaxRegArgs;
+          const bool pass_words =
+              literal_words || (!pass_cols && varies(1U, cols_end));
+          const size_t col_arg = fixed_args + size_t{pass_words};
+          vector<Ty*> arg_tys(
+              col_arg + (pass_cols ? cols_end - 1U : size_t{cols_end > 1U}),
+              u.ptr);
+          arg_tys[1] = u.i64;
+          vector<unsigned> readonly_args{0};
+          for (unsigned i = 3; i < arg_tys.size(); ++i)
+            readonly_args.push_back(i);
+          LFn* slice = u.CreateFn(u.i64, arg_tys, "tinylamb_scalar_stage_slice",
+                                  LFn::InternalLinkage, {2}, readonly_args);
           slice->addFnAttr(Attr::NoInline);
           slice->addFnAttr(Attr::NoUnwind);
           slice->addFnAttr(Attr::WillReturn);
-          Val* driver_literals =
-              frame.literals ? frame.literals : static_cast<Val*>(null_ptr);
           Val* driver_arena = arena_val;
-          size_t num_parked = 0;
           {
             const auto saved_ip = u.b.saveIP();
             LFn* const saved_fn = std::exchange(fn, slice);
@@ -4174,52 +4237,22 @@ void CodegenBuilder::EmitStage(
             u.Entry(slice);
             BB* const saved_overflow =
                 std::exchange(overflow, u.BB(slice, "overflow"));
-            Val* outs = slice->getArg(1);
-            // Pointers the loop holds: `{data, bitmap}` per input, `{values,
-            // nulls}`, the literals and their headers, and the arena.
-            size_t pointers =
-                c.leaves[0].inputs.size() * (assume_nonnull ? 1U : 2U) +
-                (carry_nw ? 2U : 1U) + 1U;
-            if (frame.literals) ++pointers;
-            for (const auto& [slot, unused] : c.leaves[0].literals)
-              pointers += size_t{header_word(slot).has_value()};
-            // When they do not fit beside the values the calls keep live, store
-            // them once and read each where it is used, instead of spilling and
-            // restoring them all per row.
-            constexpr size_t kMaxHeldPointers = 7;
-            const bool parks = pointers > kMaxHeldPointers;
-            vector<llvm::LoadInst*> parked;
-            auto park = [&](Val* v) -> Val* {
-              if (!parks || llvm::isa<llvm::Constant>(v)) return v;
-              Val* idx = u.I64(parked.size());
-              TagAlias(u.StoreAt(v->getType(), v, slice->getArg(0), idx),
-                       in_scope_md, all_out_md);
-              parked.push_back(llvm::cast<llvm::LoadInst>(
-                  load_in(v->getType(), slice->getArg(0), idx)));
-              return parked.back();
-            };
-            arena_val = park(slice->getArg(5));
+            in_shared_slice = true;
+            arena_val = slice->getArg(2);
             auto word_at = [&](size_t j) -> Val* {
               if (shared_word(j)) return u.I64(words[j]);
-              return load_in(u.i64, slice->getArg(2), u.I64(j));
-            };
-            auto out_ptr = [&](Val* word) -> Val* {
-              auto* ld = u.LoadAt(u.ptr, outs, word);
-              TagAlias(ld, in_scope_md, all_out_md);
-              return ld;
+              return load_in(u.i64, slice->getArg(fixed_args), u.I64(j));
             };
             size_t j = 1;
-            if (!c.leaves[0].inputs.empty()) {
-              Val* inputs = out_ptr(u.I64(0));
-              for (const auto& [slot, unused] : c.leaves[0].inputs) {
-                Val* word = word_at(j++);
-                InputBinding& col = frame.cols[slot];
-                col.data = park(load_in(u.ptr, inputs, word));
-                col.bitmap =
-                    assume_nonnull
-                        ? nullptr
-                        : park(load_in(u.ptr, inputs, u.Add(word, u.I64(1))));
-              }
+            for (const auto& [slot, unused] : c.leaves[0].inputs) {
+              InputBinding& col = frame.cols[slot];
+              col.data = col.bitmap = nullptr;
+              col.inputs_base =
+                  pass_cols ? static_cast<Val*>(slice->getArg(col_arg + j - 1U))
+                            : Gep(u, u.ptr, slice->getArg(col_arg), word_at(j));
+              col.col_idx = 0;
+              col.out_slot = SIZE_MAX;
+              ++j;
             }
             vector<MultiRootProjGroup> body(1);
             body[0].roots.push_back(rep);
@@ -4227,35 +4260,40 @@ void CodegenBuilder::EmitStage(
                                   span<const uint32_t>(&prog.outputs[rep], 1),
                                   false, &body[0].needed);
             if (frame.literals) {
-              frame.literals = park(slice->getArg(4));
+              frame.literals = slice->getArg(3);
               frame.derived = init_derived(prog, frame.literals);
             }
             for (const auto& [slot, unused] : c.leaves[0].literals) {
-              literal_words[slot] = park(word_at(j));
+              Val* bits = load_in(u.i64, frame.literals, word_at(j));
+              const bool is_slice = std::ranges::any_of(
+                  prog.code, [slot = slot](const LambScalar::Inst& inst) {
+                    return inst.kind == LK::kFrameSlot && inst.lhs == slot &&
+                           LambScalar::SliceInput(inst.type);
+                  });
+              literal_bits[slot] =
+                  is_slice ? Gep(u, u.i64, frame.literals, bits) : bits;
               if (header_word(slot)) {
                 frame.derived[LambScalar::DerivedUseKey(
                     LambScalar::DerivedKind::kSliceHeader8, slot)] = {
-                    park(Gep(u, u.i64, slice->getArg(4), word_at(j + 1U))),
+                    Gep(u, u.i64, frame.literals, word_at(j + 1U)),
                     frame.literals};
               }
               j += 2U;
             }
             precomputed[0] =
                 precompute(prog, frame.literals, &proj_opts[0], body[0].needed);
-            Val* out_word = word_at(0);
-            bindings[rep].values = park(out_ptr(out_word));
-            if (carry_nw)
-              bindings[rep].nulls = park(out_ptr(u.Add(out_word, u.I64(1))));
-            null_flush_end = slice->getArg(3);
-            Val* failed = run_slices(u.I64(0), slice->getArg(3),
+            bindings[rep].values = bindings[rep].nulls = nullptr;
+            bindings[rep].desc = slice->getArg(0);
+            null_flush_end = slice->getArg(1);
+            Val* failed = run_slices(u.I64(0), slice->getArg(1),
                                      sink_errors ? BFalse(u) : nullptr, body);
-            Ret(u, sink_errors ? u.Z64(failed) : u.I64(0));
+            Val* rows = slice->getArg(1);
+            Ret(u, sink_errors ? u.Sel(failed, u.I64(0), rows) : rows);
             SetIP(u, overflow);
-            Ret(u, u.I64(1));
-            for (llvm::LoadInst* ld : parked) SinkLoadToUses(ld);
-            num_parked = parked.size();
+            Ret(u, u.I64(0));
             null_flush_end = nullptr;
-            literal_words.clear();
+            in_shared_slice = false;
+            literal_bits.clear();
             precomputed[0] = saved_consts;
             bindings[rep] = saved_out;
             frame = saved_frame;
@@ -4265,21 +4303,31 @@ void CodegenBuilder::EmitStage(
             u.b.restoreIP(saved_ip);
           }
           Val* table = EmitConstArrayGlobal<uint64_t>(u, "l19.roots", words);
-          Val* scratch = null_ptr;
-          if (num_parked > 0U) {
-            scratch =
-                llvm::IRBuilder<>(&fn->getEntryBlock(),
-                                  fn->getEntryBlock().begin())
-                    .CreateAlloca(llvm::ArrayType::get(u.i64, num_parked));
+          Val* columns_arr = nullptr;
+          if (cols_end > 1U) {
+            auto* ld = u.Load(u.ptr, outer->getArg(0));
+            TagAlias(ld, in_scope_md, all_out_md);
+            columns_arr = ld;
           }
           EmitLoopRegion<1U>(
               fn, u.I64(0), u.I64(c.roots.size()), {}, tag + ".iso",
               [&](Val* k, const auto&) -> vector<Val*> {
-                Val* bad = u.b.CreateCall(
-                    slice, {scratch, outer->getArg(0),
-                            Gep(u, u.i64, table, u.Mul(k, u.I64(stride))),
-                            total_rows, driver_literals, driver_arena});
-                EmitBailIf(fn, u.Ne(bad, u.I64(0)), overflow, "iso.ok");
+                Val* row = Gep(u, u.i64, table, u.Mul(k, u.I64(stride)));
+                auto word = [&](size_t j) {
+                  return load_in(u.i64, row, u.I64(j));
+                };
+                vector<Val*> args{Gep(u, u.ptr, outer->getArg(0), word(0)),
+                                  total_rows, driver_arena};
+                if (frame.literals) args.push_back(frame.literals);
+                if (pass_words) args.push_back(row);
+                if (pass_cols) {
+                  for (size_t j = 1; j < cols_end; ++j)
+                    args.push_back(Gep(u, u.ptr, columns_arr, word(j)));
+                } else if (columns_arr != nullptr) {
+                  args.push_back(columns_arr);
+                }
+                Val* done = u.b.CreateCall(slice, args);
+                EmitBailIf(fn, u.Ne(done, total_rows), overflow, "iso.ok");
                 return {};
               },
               /*nuw_step=*/true, /*disable_vec_unroll=*/true);
