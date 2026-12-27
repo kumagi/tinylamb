@@ -27534,5 +27534,455 @@ TEST(PipelineP3bTest,
   }
 }
 
+TEST(PipelineP3bTest, CompactDenseTwoKeyActivatesHandlesNullsBoundsAndDemotes) {
+  const Schema in_sc(
+      "t", {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  const Schema out_sc(
+      "g", {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+            Column("c", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  const auto make_aggs = []() {
+    return std::vector<Expression>{
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")),
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))};
+  };
+  const auto make_keys = []() {
+    return std::vector<Expression>{ColumnValueExp("k0"), ColumnValueExp("k1")};
+  };
+  using Key = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
+  using Acc = std::pair<int64_t, int64_t>;
+  auto drain_into = [&](PipelineSource& src, PipelineContext& ctx,
+                        std::map<Key, Acc>* got) {
+    got->clear();
+    ASSERT_SUCCESS(src.Open(&ctx));
+    for (;;) {
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(src, &ctx, &out, 129));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        const Row row = out.RowAt(r);
+        Key key{
+            row[0].IsNull() ? std::nullopt : std::optional(row[0].AsInt64()),
+            row[1].IsNull() ? std::nullopt : std::optional(row[1].AsInt64())};
+        auto [it, inserted] =
+            got->emplace(key, Acc{row[2].AsInt64(), row[3].AsInt64()});
+        EXPECT_TRUE(inserted);
+      }
+    }
+  };
+
+  // 1. Activation, all 4 NULL combinations, selection vector with duplicates,
+  //    all-NULL follow-up chunk, JIT on/off, and ALWAYS_SPILL parity.
+  for (const bool disable_jit : {false, true}) {
+    for (const bool always_spill : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "disable_jit=" << disable_jit
+                                      << " always_spill=" << always_spill);
+      std::optional<ScopedEnvVar> jit_guard;
+      if (disable_jit) {
+        jit_guard.emplace("TINYLAMB_DISABLE_STAGE_JIT", "1");
+      }
+      const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+      const TestKnobsGuard knobs(0, always_spill);
+      QueryMemoryCoordinator coord(nullptr);
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            coord.AcquireGrant(size_t{16} << 20));
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+      OocGroupAggSink sink(in_sc, make_keys(), make_aggs(), out_sc);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+      std::map<Key, Acc> expected;
+      auto record = [&](std::optional<int64_t> k0, std::optional<int64_t> k1,
+                        int64_t v) {
+        auto& acc = expected[{k0, k1}];
+        acc.first += 1;
+        acc.second += v;
+      };
+
+      DataChunk c1(in_sc, 512);
+      for (int64_t i = 0; i < 400; ++i) {
+        const std::optional<int64_t> k0 =
+            (i % 7 == 0) ? std::nullopt : std::optional((i % 20) + 1);
+        const std::optional<int64_t> k1 =
+            (i % 11 == 0) ? std::nullopt : std::optional(i % 10);
+        const int64_t v = i + 3;
+        c1.Append(Row(
+            {k0 ? Value(*k0) : Value(), k1 ? Value(*k1) : Value(), Value(v)}));
+        record(k0, k1, v);
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, c1));
+      EXPECT_EQ(sink.CompactDenseActiveForTest(), !always_spill);
+
+      // Selected chunk with duplicate physical rows and NULLs.
+      DataChunk c2(in_sc, 16);
+      c2.Append(
+          Row({Value(int64_t{5}), Value(int64_t{3}), Value(int64_t{10})}));
+      c2.Append(Row({Value(), Value(int64_t{4}), Value(int64_t{20})}));
+      c2.Append(Row({Value(int64_t{6}), Value(), Value(int64_t{30})}));
+      c2.Append(Row({Value(), Value(), Value(int64_t{40})}));
+      std::vector<uint32_t> sel = {0, 0, 1, 2, 3, 3, 0};
+      for (uint32_t idx : sel) {
+        const Row r = c2.RowAt(idx);
+        record(r[0].IsNull() ? std::nullopt : std::optional(r[0].AsInt64()),
+               r[1].IsNull() ? std::nullopt : std::optional(r[1].AsInt64()),
+               r[2].AsInt64());
+      }
+      c2.SetSelection(sel);
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, c2));
+      EXPECT_EQ(sink.CompactDenseActiveForTest(), !always_spill);
+
+      // Follow-up chunk where k0 is all NULL, then both NULL.
+      DataChunk c3(in_sc, 8);
+      for (int64_t i = 0; i < 4; ++i) {
+        c3.Append(Row({Value(), Value(i), Value(int64_t{100 + i})}));
+        record(std::nullopt, i, 100 + i);
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, c3));
+      DataChunk c4(in_sc, 4);
+      c4.Append(Row({Value(), Value(), Value(int64_t{7})}));
+      record(std::nullopt, std::nullopt, 7);
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, c4));
+
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      std::map<Key, Acc> got;
+      drain_into(*src, ctx, &got);
+      EXPECT_EQ(got, expected);
+      src.reset();
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      if (always_spill) {
+        EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+      }
+    }
+  }
+
+  // 2. H2O-scale 400 x 100 = 40,000 span activates dense mode.
+  {
+    const TestKnobsGuard knobs(0, false);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{16} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocGroupAggSink sink(in_sc, make_keys(), make_aggs(), out_sc);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk ch(in_sc, 1024);
+    std::map<Key, Acc> expected;
+    for (int64_t i = 0; i < 1024; ++i) {
+      const int64_t k0 = (i % 400) + 1;
+      const int64_t k1 = i % 100;
+      ch.Append(Row({Value(k0), Value(k1), Value(int64_t{1})}));
+      auto& acc = expected[{k0, k1}];
+      acc.first += 1;
+      acc.second += 1;
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+    EXPECT_TRUE(sink.CompactDenseActiveForTest());
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    std::map<Key, Acc> got;
+    drain_into(*src, ctx, &got);
+    EXPECT_EQ(got, expected);
+    src.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 3. INT64_MIN / INT64_MAX boundary: no wraparound collision, clean demotion.
+  {
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    const TestKnobsGuard knobs(0, false);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{8} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocGroupAggSink sink(in_sc, make_keys(), make_aggs(), out_sc);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk c1(in_sc, 8);
+    c1.Append(Row({Value(kMin), Value(kMax), Value(int64_t{11})}));
+    c1.Append(Row({Value(kMin + 2), Value(kMax - 2), Value(int64_t{13})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, c1));
+    EXPECT_TRUE(sink.CompactDenseActiveForTest());
+
+    DataChunk c2(in_sc, 8);
+    c2.Append(Row({Value(kMax), Value(kMin), Value(int64_t{17})}));
+    c2.Append(Row({Value(kMin), Value(kMax), Value(int64_t{19})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, c2));
+    EXPECT_FALSE(sink.CompactDenseActiveForTest());
+
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    std::map<Key, Acc> got;
+    drain_into(*src, ctx, &got);
+    const std::map<Key, Acc> expected = {
+        {{kMin, kMax}, {2, 30}},
+        {{kMin + 2, kMax - 2}, {1, 13}},
+        {{kMax, kMin}, {1, 17}},
+    };
+    EXPECT_EQ(got, expected);
+    src.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 4. Out-of-bounds with NULL on the other key triggers dynamic demotion.
+  for (const bool null_first : {false, true}) {
+    SCOPED_TRACE(null_first);
+    const TestKnobsGuard knobs(0, false);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{8} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocGroupAggSink sink(in_sc, make_keys(), make_aggs(), out_sc);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk c1(in_sc, 8);
+    c1.Append(Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{5})}));
+    c1.Append(Row({Value(int64_t{3}), Value(int64_t{4}), Value(int64_t{6})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, c1));
+    EXPECT_TRUE(sink.CompactDenseActiveForTest());
+
+    DataChunk c2(in_sc, 4);
+    if (null_first) {
+      c2.Append(Row({Value(), Value(int64_t{1000000}), Value(int64_t{9})}));
+    } else {
+      c2.Append(Row({Value(int64_t{-1000000}), Value(), Value(int64_t{9})}));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, c2));
+    EXPECT_FALSE(sink.CompactDenseActiveForTest());
+
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    std::map<Key, Acc> got;
+    drain_into(*src, ctx, &got);
+    EXPECT_EQ(got.size(), 3U);
+    src.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 5. Span exceeding cap (including INT64_MIN..INT64_MAX overflow) stays hash.
+  {
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    const TestKnobsGuard knobs(0, false);
+    for (const auto [lo0, hi0, lo1, hi1] :
+         std::array<std::array<int64_t, 4>, 2>{
+             {{0, 999, 0, 999}, {kMin, kMax, kMin, kMax}}}) {
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+      OocGroupAggSink sink(in_sc, make_keys(), make_aggs(), out_sc);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      DataChunk ch(in_sc, 4);
+      ch.Append(Row({Value(lo0), Value(lo1), Value(int64_t{1})}));
+      ch.Append(Row({Value(hi0), Value(hi1), Value(int64_t{2})}));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+      EXPECT_FALSE(sink.CompactDenseActiveForTest());
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      std::map<Key, Acc> got;
+      drain_into(*src, ctx, &got);
+      EXPECT_EQ(got.size(), 2U);
+    }
+  }
+
+  // 6. Tight budget rejects large dense table cleanly and keeps parity.
+  {
+    const TestKnobsGuard knobs(size_t{64} << 10, false);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{64} << 10));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocGroupAggSink sink(in_sc, make_keys(), make_aggs(), out_sc);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk ch(in_sc, 4);
+    ch.Append(Row({Value(int64_t{0}), Value(int64_t{0}), Value(int64_t{1})}));
+    ch.Append(
+        Row({Value(int64_t{399}), Value(int64_t{99}), Value(int64_t{2})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+    EXPECT_FALSE(sink.CompactDenseActiveForTest());
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    std::map<Key, Acc> got;
+    drain_into(*src, ctx, &got);
+    EXPECT_EQ(got.size(), 2U);
+    src.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 7. DOUBLE (-0.0 / +0.0 / NaN), UINT64, and collated VARCHAR stay off dense.
+  {
+    const TestKnobsGuard knobs(0, false);
+    const Schema dsc(
+        "t", {Column("k0", ValueType::kDouble), Column("k1", ValueType::kInt64),
+              Column("v", ValueType::kInt64)});
+    const Schema dout(
+        "g", {Column("k0", ValueType::kDouble), Column("k1", ValueType::kInt64),
+              Column("c", ValueType::kInt64)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(dsc, make_keys(),
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kCount, ColumnValueExp("*"))},
+                         dout);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk ch(dsc, 4);
+    ch.Append(Row({Value(-0.0), Value(int64_t{1}), Value(int64_t{1})}));
+    ch.Append(Row({Value(0.0), Value(int64_t{1}), Value(int64_t{2})}));
+    ch.Append(Row({Value(std::numeric_limits<double>::quiet_NaN()),
+                   Value(int64_t{1}), Value(int64_t{3})}));
+    ch.Append(Row({Value(std::numeric_limits<double>::quiet_NaN()),
+                   Value(int64_t{1}), Value(int64_t{4})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+    EXPECT_FALSE(sink.CompactDenseActiveForTest());
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 8));
+    ASSERT_TRUE(more);
+    EXPECT_EQ(out.Size(), 2U);
+    EXPECT_EQ(out.RowAt(0)[2].AsInt64(), 2);
+    EXPECT_EQ(out.RowAt(1)[2].AsInt64(), 2);
+  }
+  {
+    const TestKnobsGuard knobs(0, false);
+    Column u0("k0", ValueType::kInt64);
+    u0.SetUnsigned(true);
+    const Schema usc("t", {u0, Column("k1", ValueType::kInt64)});
+    const Schema uout("g", {u0, Column("k1", ValueType::kInt64),
+                            Column("c", ValueType::kInt64)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(usc, make_keys(),
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kCount, ColumnValueExp("*"))},
+                         uout);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk ch(usc, 4);
+    ch.Append(Row({Value(int64_t{1}).WithUnsigned(), Value(int64_t{2})}));
+    ch.Append(Row({Value(int64_t{-1}).WithUnsigned(), Value(int64_t{2})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+    EXPECT_FALSE(sink.CompactDenseActiveForTest());
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 8));
+    ASSERT_TRUE(more);
+    EXPECT_EQ(out.Size(), 2U);
+  }
+  {
+    const TestKnobsGuard knobs(0, false);
+    constexpr uint8_t kCi = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    Column s0("k0", ValueType::kVarChar);
+    s0.SetCollation(kCi);
+    const Schema ssc("t", {s0, Column("k1", ValueType::kInt64)});
+    const Schema sout("g", {s0, Column("k1", ValueType::kInt64),
+                            Column("c", ValueType::kInt64)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(ssc, make_keys(),
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kCount, ColumnValueExp("*"))},
+                         sout);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk ch(ssc, 4);
+    ch.Append(Row({Value("Aa").WithCollation(kCi), Value(int64_t{1})}));
+    ch.Append(Row({Value("aA").WithCollation(kCi), Value(int64_t{1})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+    EXPECT_FALSE(sink.CompactDenseActiveForTest());
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 8));
+    ASSERT_TRUE(more);
+    EXPECT_EQ(out.Size(), 1U);
+    EXPECT_EQ(out.RowAt(0)[2].AsInt64(), 2);
+  }
+
+  // 8. Output limit stop with ng==2 dense keys keeps exact count.
+  {
+    const TestKnobsGuard knobs(0, false);
+    const Schema lout(
+        "g", {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+              Column("c", ValueType::kInt64)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(in_sc, make_keys(),
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kCount, ColumnValueExp("*"))},
+                         lout);
+    sink.SetOutputLimit(5);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk ch(in_sc, 64);
+    for (int64_t i = 0; i < 40; ++i) {
+      ch.Append(Row({Value(i % 10), Value(i / 10), Value(int64_t{1})}));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+    EXPECT_TRUE(sink.CompactDenseActiveForTest());
+    DataChunk oob(in_sc, 4);
+    oob.Append(Row(
+        {Value(int64_t{999999}), Value(int64_t{999999}), Value(int64_t{1})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, oob));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    DataChunk out;
+    size_t count = 0;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 16));
+      if (!more) break;
+      count += out.Size();
+    }
+    EXPECT_EQ(count, 5U);
+  }
+
+  // 9. Multi-worker merge across matching and shifted/out-of-domain 2-key
+  //    dense tables (both serial TryMergeGroup and parallel radix merge).
+  for (const int64_t k0_cnt : {int64_t{32}, int64_t{128}}) {
+    SCOPED_TRACE(k0_cnt);
+    const TestKnobsGuard knobs(0, false);
+    constexpr size_t kWorkers = 4;
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{32} << 20));
+    PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+    OocGroupAggSink sink(in_sc, make_keys(), make_aggs(), out_sc);
+    ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+    std::map<Key, Acc> expected;
+    for (size_t w = 0; w < kWorkers; ++w) {
+      DataChunk ch(in_sc, 1024);
+      const int64_t offset = (w == kWorkers - 1) ? 50000 : 0;
+      for (int64_t i = 0; i < k0_cnt * 16; ++i) {
+        const std::optional<int64_t> k0 =
+            (i % 29 == 0) ? std::nullopt : std::optional((i % k0_cnt) + offset);
+        const std::optional<int64_t> k1 =
+            (i % 31 == 0) ? std::nullopt : std::optional((i / k0_cnt) % 16);
+        const int64_t v = static_cast<int64_t>(w) + 1;
+        ch.Append(Row(
+            {k0 ? Value(*k0) : Value(), k1 ? Value(*k1) : Value(), Value(v)}));
+        auto& acc = expected[{k0, k1}];
+        acc.first += 1;
+        acc.second += v;
+        if (ch.Size() == 1024 || i + 1 == k0_cnt * 16) {
+          ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, w, ch));
+          ch.Reset(in_sc, 1024);
+        }
+      }
+      EXPECT_TRUE(sink.CompactDenseActiveForTest(w));
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    std::map<Key, Acc> got;
+    drain_into(*src, ctx, &got);
+    EXPECT_EQ(got, expected);
+    src.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

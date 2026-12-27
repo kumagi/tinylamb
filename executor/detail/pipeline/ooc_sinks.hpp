@@ -575,6 +575,8 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] bool CompactCapableForTest() const noexcept {
     return compact_capable_;
   }
+  [[nodiscard]] bool CompactDenseActiveForTest(
+      size_t worker_id = 0) const noexcept;
   [[nodiscard]] uint64_t SurrogateFastRows() const noexcept {
     return surrogate_fast_rows_;
   }

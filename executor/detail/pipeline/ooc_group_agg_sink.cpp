@@ -5542,7 +5542,9 @@ struct OocGroupAggSink::CompactState {
   static constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
   static constexpr uint64_t kMinDenseSpan = 256;
   static constexpr uint64_t kMaxDenseSpan = 16384;
+  static constexpr uint64_t kMaxDenseSpan2 = 65536;
   static_assert(PipelineGroupTable::FitsGroupIds(kMaxDenseSpan, 1));  // NULL
+  static_assert(PipelineGroupTable::FitsGroupIds(kMaxDenseSpan2, 1));
   static constexpr size_t kDenseSlotBytes = sizeof(uint32_t);
   struct BucketEntry {
     uint32_t gid{kEmptyBucket};
@@ -6515,12 +6517,21 @@ struct OocGroupAggSink::CompactState {
     return total;
   }
 
-  void Reset() noexcept {
-    num_groups = 0;
+  void ResetDense() noexcept {
     dense_active = false;
     dense_base = 0;
+    dense_base1 = 0;
     dense_span = 0;
+    dense_span0 = 0;
+    dense_span1 = 0;
+    dense_stride1 = 0;
     dense_null_gid = kEmptyBucket;
+    std::vector<uint32_t>().swap(dense_gids);
+  }
+
+  void Reset() noexcept {
+    num_groups = 0;
+    ResetDense();
     has_varchar_key = false;
     has_varchar_agg = false;
     agg_str_arena_bytes = 0;
@@ -6537,7 +6548,6 @@ struct OocGroupAggSink::CompactState {
     dict2_size1 = 0;
     dict2_valid = false;
     std::vector<uint32_t>().swap(dict2_pair_to_gid);
-    std::vector<uint32_t>().swap(dense_gids);
     std::vector<int64_t>().swap(keys);
     std::vector<uint16_t>().swap(key_nulls);
     std::vector<uint64_t>().swap(key_hashes);
@@ -6586,42 +6596,175 @@ struct OocGroupAggSink::CompactState {
       }
     }
     dense_gids.assign(span, kEmptyBucket);
+    dense_base1 = 0;
     dense_span = span;
+    dense_span0 = span;
+    dense_span1 = 0;
+    dense_stride1 = 0;
     dense_null_gid = kEmptyBucket;
     dense_active = true;
     return true;
   }
 
-  [[nodiscard]] uint32_t DenseFind(int64_t key, uint16_t null_mask,
-                                   bool* in_domain) const noexcept {
-    if (null_mask != 0U) {
-      *in_domain = true;
-      return dense_null_gid;
+  // Plan bounded 2-key dense axes with one trailing NULL coordinate per axis
+  // so `(s0 + 1) * (s1 + 1) <= min(max_slots, kMaxDenseSpan2)`.
+  [[nodiscard]] static bool PlanDense2(int64_t lo0, int64_t hi0, int64_t lo1,
+                                       int64_t hi1, size_t max_slots,
+                                       int64_t* base0_out, size_t* span0_out,
+                                       int64_t* base1_out,
+                                       size_t* span1_out) noexcept {
+    const size_t cap = std::min<size_t>(max_slots, kMaxDenseSpan2);
+    if (cap < 4 || lo0 > hi0 || lo1 > hi1) {
+      return false;
     }
-    if (key >= dense_base) {
-      const uint64_t off =
-          static_cast<uint64_t>(key) - static_cast<uint64_t>(dense_base);
-      if (off < dense_span) {
-        *in_domain = true;
-        return dense_gids[static_cast<size_t>(off)];
+    const uint64_t diff0 =
+        static_cast<uint64_t>(hi0) - static_cast<uint64_t>(lo0);
+    const uint64_t diff1 =
+        static_cast<uint64_t>(hi1) - static_cast<uint64_t>(lo1);
+    const uint64_t max_axis = static_cast<uint64_t>(cap / 2 - 1);
+    if (diff0 >= max_axis || diff1 >= max_axis) {
+      return false;
+    }
+    const size_t obs0 = static_cast<size_t>(diff0) + 1;
+    const size_t obs1 = static_cast<size_t>(diff1) + 1;
+    if (obs0 + 1 > cap / (obs1 + 1)) {
+      return false;
+    }
+    size_t best0 = obs0;
+    size_t best1 = obs1;
+    constexpr std::array<std::pair<size_t, size_t>, 4> kPadRatios = {
+        {{1, 2}, {1, 4}, {1, 8}, {0, 1}}};
+    for (const auto [num, den] : kPadRatios) {
+      const size_t pad0 =
+          num == 0 ? size_t{0} : std::max<size_t>((obs0 * num) / den, 8);
+      const size_t pad1 =
+          num == 0 ? size_t{0} : std::max<size_t>((obs1 * num) / den, 8);
+      const size_t s0 = obs0 + pad0;
+      const size_t s1 = obs1 + pad1;
+      if (s0 + 1 <= cap / (s1 + 1)) {
+        best0 = s0;
+        best1 = s1;
+        break;
       }
     }
-    *in_domain = false;
-    return kEmptyBucket;
+    auto anchor_axis = [](int64_t lo, int64_t hi, size_t obs,
+                          size_t s) noexcept -> int64_t {
+      if (lo >= 0 && std::cmp_less(hi, s)) {
+        return int64_t{0};
+      }
+      const uint64_t pad_lo = static_cast<uint64_t>(s - obs) / 4;
+      const uint64_t avail_below =
+          static_cast<uint64_t>(lo) -
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+      const uint64_t shift_lo = std::min(pad_lo, avail_below);
+      return static_cast<int64_t>(static_cast<uint64_t>(lo) - shift_lo);
+    };
+    *base0_out = anchor_axis(lo0, hi0, obs0, best0);
+    *span0_out = best0;
+    *base1_out = anchor_axis(lo1, hi1, obs1, best1);
+    *span1_out = best1;
+    return true;
   }
 
-  uint32_t DenseInsertInDomain(int64_t key, uint16_t null_mask) {
+  bool TryActivateDense2(int64_t base0, size_t span0, int64_t base1,
+                         size_t span1) {
+    if (ng != 2 || num_groups != 0 || dense_active || !buckets.empty() ||
+        span0 == 0 || span1 == 0 || span0 >= kMaxDenseSpan2 ||
+        span1 >= kMaxDenseSpan2 || (span0 + 1) > kMaxDenseSpan2 / (span1 + 1)) {
+      return false;
+    }
+    const size_t stride1 = span1 + 1;
+    const size_t total_span = (span0 + 1) * stride1;
+    dense_gids.assign(total_span, kEmptyBucket);
+    dense_base = base0;
+    dense_base1 = base1;
+    dense_span = total_span;
+    dense_span0 = span0;
+    dense_span1 = span1;
+    dense_stride1 = stride1;
+    dense_null_gid = kEmptyBucket;
+    dense_active = true;
+    return true;
+  }
+
+  [[nodiscard]] uint32_t DenseFind(const int64_t* kvals, uint16_t null_mask,
+                                   bool* in_domain) const noexcept {
+    if (ng == 1) {
+      if (null_mask != 0U) {
+        *in_domain = true;
+        return dense_null_gid;
+      }
+      if (kvals[0] >= dense_base) {
+        const uint64_t off =
+            static_cast<uint64_t>(kvals[0]) - static_cast<uint64_t>(dense_base);
+        if (off < dense_span) {
+          *in_domain = true;
+          return dense_gids[static_cast<size_t>(off)];
+        }
+      }
+      *in_domain = false;
+      return kEmptyBucket;
+    }
+    size_t i0 = dense_span0;
+    if ((null_mask & 1U) == 0U) {
+      if (kvals[0] < dense_base) {
+        *in_domain = false;
+        return kEmptyBucket;
+      }
+      const uint64_t off0 =
+          static_cast<uint64_t>(kvals[0]) - static_cast<uint64_t>(dense_base);
+      if (off0 >= dense_span0) {
+        *in_domain = false;
+        return kEmptyBucket;
+      }
+      i0 = static_cast<size_t>(off0);
+    }
+    size_t i1 = dense_span1;
+    if ((null_mask & 2U) == 0U) {
+      if (kvals[1] < dense_base1) {
+        *in_domain = false;
+        return kEmptyBucket;
+      }
+      const uint64_t off1 =
+          static_cast<uint64_t>(kvals[1]) - static_cast<uint64_t>(dense_base1);
+      if (off1 >= dense_span1) {
+        *in_domain = false;
+        return kEmptyBucket;
+      }
+      i1 = static_cast<size_t>(off1);
+    }
+    *in_domain = true;
+    return dense_gids[i0 * dense_stride1 + i1];
+  }
+
+  uint32_t DenseInsertInDomain(const int64_t* kvals, uint16_t null_mask) {
     const auto gid = static_cast<uint32_t>(num_groups++);
-    keys.push_back(key);
+    for (size_t i = 0; i < ng; ++i) {
+      keys.push_back(kvals[i]);
+    }
     key_nulls.push_back(null_mask);
-    key_hashes.push_back(MixKey(&key, null_mask, 1));
+    key_hashes.push_back(MixKey(kvals, null_mask, ng));
     ResizeGroups(num_groups);
-    if (null_mask != 0U) {
-      dense_null_gid = gid;
+    if (ng == 1) {
+      if (null_mask != 0U) {
+        dense_null_gid = gid;
+      } else {
+        const auto off = static_cast<size_t>(static_cast<uint64_t>(kvals[0]) -
+                                             static_cast<uint64_t>(dense_base));
+        dense_gids[off] = gid;
+      }
     } else {
-      const auto off = static_cast<size_t>(static_cast<uint64_t>(key) -
-                                           static_cast<uint64_t>(dense_base));
-      dense_gids[off] = gid;
+      const size_t i0 =
+          (null_mask & 1U) != 0U
+              ? dense_span0
+              : static_cast<size_t>(static_cast<uint64_t>(kvals[0]) -
+                                    static_cast<uint64_t>(dense_base));
+      const size_t i1 =
+          (null_mask & 2U) != 0U
+              ? dense_span1
+              : static_cast<size_t>(static_cast<uint64_t>(kvals[1]) -
+                                    static_cast<uint64_t>(dense_base1));
+      dense_gids[i0 * dense_stride1 + i1] = gid;
     }
     return gid;
   }
@@ -6631,11 +6774,7 @@ struct OocGroupAggSink::CompactState {
       return 0;
     }
     const size_t freed = dense_gids.size() * kDenseSlotBytes;
-    dense_active = false;
-    dense_base = 0;
-    dense_span = 0;
-    dense_null_gid = kEmptyBucket;
-    std::vector<uint32_t>().swap(dense_gids);
+    ResetDense();
     ReserveGroups(num_groups + extra_reserve);
     return freed;
   }
@@ -6853,16 +6992,16 @@ struct OocGroupAggSink::CompactState {
   uint32_t FindOrInsert(const int64_t* kvals, uint16_t null_mask,
                         bool* inserted,
                         const std::string_view* strs = nullptr) {
-    if (dense_active && ng == 1) {
+    if (dense_active) {
       bool in_domain = false;
-      const uint32_t existing = DenseFind(kvals[0], null_mask, &in_domain);
+      const uint32_t existing = DenseFind(kvals, null_mask, &in_domain);
       if (existing != kEmptyBucket) {
         *inserted = false;
         return existing;
       }
       if (in_domain) {
         *inserted = true;
-        return DenseInsertInDomain(kvals[0], null_mask);
+        return DenseInsertInDomain(kvals, null_mask);
       }
       DemoteDenseToHash(/*extra_reserve=*/1);
     }
@@ -7511,9 +7650,8 @@ struct OocGroupAggSink::CompactState {
     const auto mask = other.key_nulls[src_gid];
     const auto hash = other.key_hashes[src_gid];
     bool in_domain = false;
-    const auto hit = dense_active
-                         ? Lookup{0, DenseFind(key[0], mask, &in_domain)}
-                         : Locate(key, mask, hash, strings);
+    const auto hit = dense_active ? Lookup{0, DenseFind(key, mask, &in_domain)}
+                                  : Locate(key, mask, hash, strings);
     uint32_t dst = hit.gid;
     if (dst == kEmptyBucket) {
       const bool demote = dense_active && !in_domain;
@@ -7525,7 +7663,7 @@ struct OocGroupAggSink::CompactState {
       const size_t released = dense_gids.size() * kDenseSlotBytes;
       if (!reserve(growth, demote ? released : 0)) return false;
       if (in_domain) {
-        dst = DenseInsertInDomain(key[0], mask);
+        dst = DenseInsertInDomain(key, mask);
       } else {
         size_t bucket = hit.bucket;
         if (demote) {
@@ -9953,7 +10091,11 @@ struct OocGroupAggSink::CompactState {
   size_t agg_str_arena_bytes{0};
   size_t charged_agg_str_arena_bytes{0};
   int64_t dense_base{0};
+  int64_t dense_base1{0};
   size_t dense_span{0};
+  size_t dense_span0{0};
+  size_t dense_span1{0};
+  size_t dense_stride1{0};
   uint32_t dense_null_gid{kEmptyBucket};
   std::vector<uint32_t> dense_gids;
   std::vector<int64_t> keys;
@@ -12525,6 +12667,18 @@ void OocGroupAggSink::SetGroupEstimate(size_t domain, size_t rows) {
   input_rows_estimate_ = rows;
 }
 
+bool OocGroupAggSink::CompactDenseActiveForTest(
+    size_t worker_id) const noexcept {
+  if (!workers_.empty()) {
+    return worker_id < workers_.size() && workers_[worker_id] != nullptr &&
+           workers_[worker_id]->compact_active_ &&
+           workers_[worker_id]->compact_ != nullptr &&
+           workers_[worker_id]->compact_->dense_active;
+  }
+  return worker_id == 0 && compact_active_ && compact_ != nullptr &&
+         compact_->dense_active;
+}
+
 namespace {
 
 constexpr size_t kMaxRadixParts = 64;
@@ -13198,6 +13352,16 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
   // switching to agg_table_ (whose IDs and int64 index are separate).
   ReleaseSurrogateState();
   if (compact_ == nullptr || compact_->Empty()) {
+    if (compact_ != nullptr && compact_->dense_active) {
+      const size_t dense_bytes =
+          compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
+      const size_t rel = std::min(mem_bytes_, dense_bytes);
+      ReleaseMemBytes(rel);
+      if (grant_cache_.has_value()) {
+        grant_cache_->Release(std::min(rel, grant_cache_->HeldBytes()));
+      }
+      compact_->ResetDense();
+    }
     if (dict2_charged_bytes_ > 0) {
       ReleaseMemBytes(dict2_charged_bytes_);
       if (grant_cache_.has_value()) {
@@ -13289,6 +13453,9 @@ Status OocGroupAggSink::FlushCompactInto(RecursivePartitioner* target) {
     }
   };
   if (compact_ == nullptr || compact_->Empty()) {
+    if (compact_ != nullptr) {
+      compact_->Reset();
+    }
     release_mem();
     return Status::kSuccess;
   }
@@ -15377,6 +15544,45 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
     return finish_consumed();
   };
 
+  if (compact_active_ && compact_ != nullptr && !compact_->Empty() &&
+      compact_->dense_active && ng == 2U && compact_->num_groups <= 256U &&
+      !compact_->has_varchar_key && !partition_.Partitioned()) {
+    const size_t hash_bytes =
+        CompactState::HashCapacityForGroups(compact_->num_groups) *
+        CompactState::kBucketEntryBytes;
+    const size_t dense_bytes =
+        compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
+    const size_t net_add =
+        hash_bytes > dense_bytes ? (hash_bytes - dense_bytes) : 0;
+    const size_t excess =
+        dense_bytes > hash_bytes ? (dense_bytes - hash_bytes) : 0;
+    const bool budget_ok = net_add == 0 || budget_bytes_ == 0 ||
+                           !WillAddExceed(mem_bytes_, net_add, budget_bytes_);
+    const bool reserved =
+        budget_ok && (!grant_cache_.has_value() || net_add == 0 ||
+                      grant_cache_->Reserve(net_add));
+    if (reserved) {
+      RETURN_IF_FAIL(RunAllocSafeWithRollback(
+          [&]() -> Status {
+            compact_->DemoteDenseToHash(0);
+            return Status::kSuccess;
+          },
+          [&]() noexcept {
+            if (net_add > 0 && grant_cache_.has_value()) {
+              grant_cache_->Release(net_add);
+            }
+          }));
+      if (excess > 0) {
+        ReleaseMemBytes(std::min(mem_bytes_, excess));
+        if (grant_cache_.has_value()) {
+          grant_cache_->Release(std::min(excess, grant_cache_->HeldBytes()));
+        }
+      } else if (net_add > 0) {
+        ChargeMemBytes(net_add);
+        ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+      }
+    }
+  }
   if (!compact_active_ || compact_ == nullptr || compact_->Empty() ||
       compact_->num_groups > 256U || compact_->has_varchar_key ||
       partition_.Partitioned() ||
@@ -16047,6 +16253,45 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
   auto bail_or_drain = [&]() -> Status {
     return start > 0 ? drain_rest() : Status::kSuccess;
   };
+  if (compact_active_ && compact_ != nullptr && !compact_->Empty() &&
+      compact_->dense_active && ng == 2U && compact_->num_groups <= 256U &&
+      !compact_->has_varchar_key && !partition_.Partitioned()) {
+    const size_t hash_bytes =
+        CompactState::HashCapacityForGroups(compact_->num_groups) *
+        CompactState::kBucketEntryBytes;
+    const size_t dense_bytes =
+        compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
+    const size_t net_add =
+        hash_bytes > dense_bytes ? (hash_bytes - dense_bytes) : 0;
+    const size_t excess =
+        dense_bytes > hash_bytes ? (dense_bytes - hash_bytes) : 0;
+    const bool budget_ok = net_add == 0 || budget_bytes_ == 0 ||
+                           !WillAddExceed(mem_bytes_, net_add, budget_bytes_);
+    const bool reserved =
+        budget_ok && (!grant_cache_.has_value() || net_add == 0 ||
+                      grant_cache_->Reserve(net_add));
+    if (reserved) {
+      RETURN_IF_FAIL(RunAllocSafeWithRollback(
+          [&]() -> Status {
+            compact_->DemoteDenseToHash(0);
+            return Status::kSuccess;
+          },
+          [&]() noexcept {
+            if (net_add > 0 && grant_cache_.has_value()) {
+              grant_cache_->Release(net_add);
+            }
+          }));
+      if (excess > 0) {
+        ReleaseMemBytes(std::min(mem_bytes_, excess));
+        if (grant_cache_.has_value()) {
+          grant_cache_->Release(std::min(excess, grant_cache_->HeldBytes()));
+        }
+      } else if (net_add > 0) {
+        ChargeMemBytes(net_add);
+        ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+      }
+    }
+  }
   if (!compact_active_ || compact_ == nullptr || compact_->Empty() ||
       compact_->num_groups > 256U || compact_->has_varchar_key ||
       partition_.Partitioned() ||
@@ -16946,6 +17191,120 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           break;
         }
         span >>= 1;
+      }
+    }
+  } else if (ng == 2 && !in_fused_map_drain_ && !compact_->dense_active &&
+             !compact_->has_varchar_key && !bypass_preagg_now &&
+             chunk_key_types[0] != VT::kVarChar &&
+             chunk_key_types[0] != VT::kDouble &&
+             chunk_key_types[0] != VT::kNull &&
+             chunk_key_types[1] != VT::kVarChar &&
+             chunk_key_types[1] != VT::kDouble &&
+             chunk_key_types[1] != VT::kNull && key_ptrs[0] != nullptr &&
+             key_ptrs[1] != nullptr && key_dbl_ptrs[0] == nullptr &&
+             key_dbl_ptrs[1] == nullptr && compact_->Empty() &&
+             compact_->buckets.empty() && !partition_.Partitioned() &&
+             !always_spill && !key_all_null[0] && !key_all_null[1] &&
+             active_rows > 0) {
+    bool found0 = false;
+    bool found1 = false;
+    int64_t lo0 = 0;
+    int64_t hi0 = 0;
+    int64_t lo1 = 0;
+    int64_t hi1 = 0;
+    const int64_t* kp0 = key_ptrs[0];
+    const int64_t* kp1 = key_ptrs[1];
+    const bool hn0 = key_has_nulls[0];
+    const bool hn1 = key_has_nulls[1];
+    for (size_t idx = 0; idx < active_rows; ++idx) {
+      const size_t phys_r = rows[idx];
+      if (!hn0 || !key_is_null(0, phys_r)) {
+        const int64_t v = kp0[phys_r];
+        if (!found0) {
+          lo0 = hi0 = v;
+          found0 = true;
+        } else {
+          if (v < lo0) lo0 = v;
+          if (v > hi0) hi0 = v;
+        }
+      }
+      if (!hn1 || !key_is_null(1, phys_r)) {
+        const int64_t v = kp1[phys_r];
+        if (!found1) {
+          lo1 = hi1 = v;
+          found1 = true;
+        } else {
+          if (v < lo1) lo1 = v;
+          if (v > hi1) hi1 = v;
+        }
+      }
+    }
+    if (found0 && found1) {
+      size_t max_slots = CompactState::kMaxDenseSpan2;
+      auto fits_budget = [&](size_t slots) noexcept -> bool {
+        const size_t bytes = slots * CompactState::kDenseSlotBytes;
+        const bool local_ok = budget_bytes_ == 0 ||
+                              !WillAddExceed(mem_bytes_, bytes, budget_bytes_);
+        const bool shared_ok = !partition_.Shared() ||
+                               partition_.Limit() == 0 ||
+                               !WillAddExceed(partition_.TotalWith(mem_bytes_),
+                                              bytes, partition_.Limit());
+        return local_ok && shared_ok;
+      };
+      while (max_slots >= 4 && !fits_budget(max_slots)) {
+        max_slots >>= 1;
+      }
+      int64_t zlo0 = lo0;
+      int64_t zhi0 = hi0;
+      int64_t zlo1 = lo1;
+      int64_t zhi1 = hi1;
+      auto widen_with_zm = [&](size_t k, int64_t* lo, int64_t* hi) noexcept {
+        if (!group_key_slots_[k].has_value() ||
+            chunk_key_types[k] != VT::kInt64) {
+          return;
+        }
+        const ZoneMap* zm = input.ZoneMapAt(*group_key_slots_[k]);
+        if (zm == nullptr || !zm->Minimum().has_value() ||
+            !zm->Maximum().has_value() || zm->Minimum()->type != VT::kInt64 ||
+            zm->Maximum()->type != VT::kInt64 || zm->Minimum()->IsUnsigned() ||
+            zm->Maximum()->IsUnsigned()) {
+          return;
+        }
+        *lo = std::min(*lo, zm->Minimum()->AsInt64());
+        *hi = std::max(*hi, zm->Maximum()->AsInt64());
+      };
+      widen_with_zm(0, &zlo0, &zhi0);
+      widen_with_zm(1, &zlo1, &zhi1);
+      int64_t b0 = 0;
+      int64_t b1 = 0;
+      size_t s0 = 0;
+      size_t s1 = 0;
+      if (max_slots >= 4 &&
+          (CompactState::PlanDense2(zlo0, zhi0, zlo1, zhi1, max_slots, &b0, &s0,
+                                    &b1, &s1) ||
+           CompactState::PlanDense2(lo0, hi0, lo1, hi1, max_slots, &b0, &s0,
+                                    &b1, &s1))) {
+        const size_t total_span = (s0 + 1) * (s1 + 1);
+        const size_t dense_bytes = total_span * CompactState::kDenseSlotBytes;
+        if (!grant_cache_.has_value() || grant_cache_->Reserve(dense_bytes)) {
+          bool activated = false;
+          const Status alloc_st = RunAllocSafeWithRollback(
+              [&]() -> Status {
+                activated = compact_->TryActivateDense2(b0, s0, b1, s1);
+                return Status::kSuccess;
+              },
+              [&]() noexcept {
+                if (grant_cache_.has_value()) {
+                  grant_cache_->Release(dense_bytes);
+                }
+              });
+          if (alloc_st.ok() && activated) {
+            ChargeMemBytes(dense_bytes);
+            ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+          } else if (alloc_st.ok() && grant_cache_.has_value()) {
+            grant_cache_->Release(dense_bytes);
+          }
+        }
       }
     }
   }
@@ -18367,9 +18726,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     bool grant_exhausted = false;
     bool inserted_new_group = false;
     bool flushed_this_row = false;
-    if (compact_->dense_active && ng == 1) {
+    if (compact_->dense_active) {
       bool in_domain = false;
-      gid = compact_->DenseFind(kvals[0], null_mask, &in_domain);
+      gid = compact_->DenseFind(kvals.data(), null_mask, &in_domain);
       if (gid == CompactState::kEmptyBucket) {
         inserted_new_group = true;
         auto insert_fresh = [&]() {
@@ -18381,7 +18740,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               group_cost, /*excess_release=*/0, /*key_bytes=*/0,
               &grant_exhausted, &flushed_this_row,
               [&]() {
-                gid = compact_->DenseInsertInDomain(kvals[0], null_mask);
+                gid = compact_->DenseInsertInDomain(kvals.data(), null_mask);
               },
               insert_fresh));
         } else {
@@ -18881,9 +19240,15 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         const size_t i = tile_start + p * step;
         const size_t r0 = rows[i];
         const size_t r1 = rows[i + 1];
-        const bool n0 = key_has_nulls[0] && key_is_null(0, r0);
-        const bool n1 = key_has_nulls[0] && key_is_null(0, r1);
-        bool eq = (n0 == n1) && (n0 || key_ptrs[0][r0] == key_ptrs[0][r1]);
+        bool eq = true;
+        for (size_t k = 0; k < ng; ++k) {
+          const bool n0 = key_has_nulls[k] && key_is_null(k, r0);
+          const bool n1 = key_has_nulls[k] && key_is_null(k, r1);
+          if (n0 != n1 || (!n0 && key_ptrs[k][r0] != key_ptrs[k][r1])) {
+            eq = false;
+            break;
+          }
+        }
         if (eq && r0 != r1) {
           for (const size_t a : updates) {
             const auto& v = compact_agg_views_[a];
@@ -18925,11 +19290,15 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       return hits >= needed;
     };
     const bool can_dense_one_pass =
-        agg_batch_start == tile_start && ng == 1 && compact_->dense_active &&
-        !use_varchar_keys && !group_limit_stop && multiplicities.empty() &&
-        width > 0 && !key_all_null[0] && key_ptrs[0] != nullptr &&
-        key_dbl_ptrs[0] == nullptr &&
+        agg_batch_start == tile_start && (ng == 1 || ng == 2) &&
+        compact_->dense_active && !use_varchar_keys && !group_limit_stop &&
+        multiplicities.empty() && width > 0 && !key_all_null[0] &&
+        key_ptrs[0] != nullptr && key_dbl_ptrs[0] == nullptr &&
         (!key_has_nulls[0] || key_null_bms[0].size() >= (phys_n + 63) / 64) &&
+        (ng == 1 || (phys_n <= kDefaultVectorSize && !key_all_null[1] &&
+                     key_ptrs[1] != nullptr && key_dbl_ptrs[1] == nullptr &&
+                     (!key_has_nulls[1] ||
+                      key_null_bms[1].size() >= (phys_n + 63) / 64))) &&
         !prefer_run_folding();
     if (can_dense_one_pass) {
       auto insert_and_apply_one_row = [&](size_t idx) -> Status {
@@ -18940,8 +19309,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         bool in_domain = false;
         uint64_t khash = 0;
         CompactState::Lookup loc{};
-        if (compact_->dense_active && ng == 1) {
-          gid = compact_->DenseFind(kvals[0], null_mask, &in_domain);
+        if (compact_->dense_active) {
+          gid = compact_->DenseFind(kvals.data(), null_mask, &in_domain);
         } else {
           khash = CompactState::MixKey(kvals.data(), null_mask, ng);
           loc = compact_->Locate(kvals.data(), null_mask, khash, nullptr);
@@ -18961,7 +19330,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           };
           size_t initial_delta = 0;
           size_t excess_release = 0;
-          if (compact_->dense_active && ng == 1) {
+          if (compact_->dense_active) {
             if (in_domain) {
               initial_delta = group_cost;
             } else {
@@ -19010,9 +19379,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                 if (flushed) {
                   bool dummy = false;
                   gid = compact_->FindOrInsert(kvals.data(), null_mask, &dummy);
-                } else if (compact_->dense_active && ng == 1) {
+                } else if (compact_->dense_active) {
                   if (in_domain) {
-                    gid = compact_->DenseInsertInDomain(kvals[0], null_mask);
+                    gid =
+                        compact_->DenseInsertInDomain(kvals.data(), null_mask);
                   } else {
                     compact_->DemoteDenseToHash(/*extra_reserve=*/1);
                     bool dummy = false;
@@ -19084,6 +19454,78 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           std::array<uint16_t, kDefaultVectorSize> stack_miss_buf;
           constexpr uint32_t kMissCap =
               static_cast<uint32_t>(kDefaultVectorSize);
+          std::array<int64_t, kDefaultVectorSize> packed_dense_keys;
+          const int64_t* jit_dense_keys = key_ptrs[0];
+          const uint64_t* jit_dense_nulls =
+              key_has_nulls[0] ? key_null_bms[0].data() : nullptr;
+          int64_t jit_dense_base = compact_->dense_base;
+          if (ng == 2) {
+            const int64_t* kp0 = key_ptrs[0];
+            const int64_t* kp1 = key_ptrs[1];
+            const int64_t b0 = compact_->dense_base;
+            const int64_t b1 = compact_->dense_base1;
+            const uint64_t b0_u = static_cast<uint64_t>(b0);
+            const uint64_t b1_u = static_cast<uint64_t>(b1);
+            const uint64_t s0 = compact_->dense_span0;
+            const uint64_t s1 = compact_->dense_span1;
+            const uint64_t stride1 = compact_->dense_stride1;
+            const bool hn0 = key_has_nulls[0];
+            const bool hn1 = key_has_nulls[1];
+            if (!hn0 && !hn1) {
+              if (rows.indices == nullptr) {
+                for (size_t i = pos; i < active_rows; ++i) {
+                  const int64_t k0 = kp0[i];
+                  const int64_t k1 = kp1[i];
+                  const uint64_t o0 = static_cast<uint64_t>(k0) - b0_u;
+                  const uint64_t o1 = static_cast<uint64_t>(k1) - b1_u;
+                  const bool ok =
+                      (k0 >= b0) & (k1 >= b1) & (o0 < s0) & (o1 < s1);
+                  packed_dense_keys[i] =
+                      ok ? static_cast<int64_t>(o0 * stride1 + o1)
+                         : int64_t{-1};
+                }
+              } else {
+                for (size_t i = pos; i < active_rows; ++i) {
+                  const size_t pr = rows.indices[i];
+                  const int64_t k0 = kp0[pr];
+                  const int64_t k1 = kp1[pr];
+                  const uint64_t o0 = static_cast<uint64_t>(k0) - b0_u;
+                  const uint64_t o1 = static_cast<uint64_t>(k1) - b1_u;
+                  const bool ok =
+                      (k0 >= b0) & (k1 >= b1) & (o0 < s0) & (o1 < s1);
+                  packed_dense_keys[pr] =
+                      ok ? static_cast<int64_t>(o0 * stride1 + o1)
+                         : int64_t{-1};
+                }
+              }
+            } else {
+              for (size_t i = pos; i < active_rows; ++i) {
+                const size_t pr = rows[i];
+                const bool n0 = hn0 && key_is_null(0, pr);
+                const bool n1 = hn1 && key_is_null(1, pr);
+                uint64_t i0 = s0;
+                bool ok = true;
+                if (!n0) {
+                  const int64_t k0 = kp0[pr];
+                  const uint64_t o0 = static_cast<uint64_t>(k0) - b0_u;
+                  ok = (k0 >= b0) && (o0 < s0);
+                  i0 = o0;
+                }
+                uint64_t i1 = s1;
+                if (ok && !n1) {
+                  const int64_t k1 = kp1[pr];
+                  const uint64_t o1 = static_cast<uint64_t>(k1) - b1_u;
+                  ok = (k1 >= b1) && (o1 < s1);
+                  i1 = o1;
+                }
+                packed_dense_keys[pr] =
+                    ok ? static_cast<int64_t>(i0 * stride1 + i1) : int64_t{-1};
+              }
+            }
+            jit_dense_keys = packed_dense_keys.data();
+            jit_dense_nulls = nullptr;
+            jit_dense_base = 0;
+          }
           while (pos < active_rows && compact_->dense_active &&
                  compact_->num_groups > 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -19095,15 +19537,15 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                     : compact_->Size() * rec_bytes;
             uint32_t miss_count = 0;
             JitInt64Kernels::GroupedAggStageArgs args{};
-            args.dense_keys = key_ptrs[0];
-            args.dense_key_nulls =
-                key_has_nulls[0] ? key_null_bms[0].data() : nullptr;
+            args.dense_keys = jit_dense_keys;
+            args.dense_key_nulls = jit_dense_nulls;
             args.dense_gids = compact_->dense_gids.empty()
                                   ? nullptr
                                   : compact_->dense_gids.data();
-            args.dense_base = compact_->dense_base;
+            args.dense_base = jit_dense_base;
             args.dense_span = compact_->dense_gids.size();
-            args.dense_null_gid = compact_->dense_null_gid;
+            args.dense_null_gid =
+                ng == 1 ? compact_->dense_null_gid : CompactState::kEmptyBucket;
             args.miss_rows = stack_miss_buf.data();
             args.miss_cap = kMissCap;
             args.miss_count = &miss_count;
@@ -19139,6 +19581,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           tile_start = pos;
           agg_batch_start = pos;
           has_last_i64_key = false;
+          has_last_pair_key = false;
           if (tile_start >= active_rows) {
             break;
           }
@@ -19178,9 +19621,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           continue;
         }
         uint32_t gid = CompactState::kEmptyBucket;
-        if (compact_->dense_active && ng == 1) {
+        if (compact_->dense_active) {
           bool in_domain = false;
-          gid = compact_->DenseFind(kvals[0], null_mask, &in_domain);
+          gid = compact_->DenseFind(kvals.data(), null_mask, &in_domain);
         } else {
           const bool has_arena_str = extra_str_bytes > 0;
           if (ng == 2 && !has_arena_str && has_last_pair_key &&
@@ -19280,9 +19723,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if (!large_any_str_tile && group_limit_stop &&
             !partition_.Partitioned() && compact_->Size() >= *output_limit_) {
           uint32_t gid = CompactState::kEmptyBucket;
-          if (compact_->dense_active && ng == 1) {
+          if (compact_->dense_active) {
             bool in_domain = false;
-            gid = compact_->DenseFind(kvals[0], null_mask, &in_domain);
+            gid = compact_->DenseFind(kvals.data(), null_mask, &in_domain);
           } else {
             const bool has_arena_str = extra_str_bytes > 0;
             const uint64_t khash =
@@ -20608,9 +21051,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           const size_t idx_bytes =
               w.compact_->buckets.size() * CompactState::kBucketEntryBytes +
               w.compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
-          w.compact_->dense_active = false;
+          w.compact_->ResetDense();
           std::vector<CompactState::BucketEntry>().swap(w.compact_->buckets);
-          std::vector<uint32_t>().swap(w.compact_->dense_gids);
           if (idx_bytes == 0) return size_t{0};
           size_t rel = std::min(w.mem_bytes_, idx_bytes);
           if (w.grant_cache_.has_value()) {
@@ -21308,10 +21750,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                         RETURN_IF_FAIL(merge_slice(ai));
                       }
                     }
-                    local->dense_active = false;
+                    local->ResetDense();
                     std::vector<CompactState::BucketEntry>().swap(
                         local->buckets);
-                    std::vector<uint32_t>().swap(local->dense_gids);
                     RETURN_IF_FAIL(
                         local->CheckAllGroupSumOverflows(ctx, aggregates_));
                     part_states[p] = std::move(local);
@@ -22609,9 +23050,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         const size_t idx_bytes =
             compact_->buckets.size() * CompactState::kBucketEntryBytes +
             compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
-        compact_->dense_active = false;
+        compact_->ResetDense();
         std::vector<CompactState::BucketEntry>().swap(compact_->buckets);
-        std::vector<uint32_t>().swap(compact_->dense_gids);
         if (idx_bytes > 0) {
           size_t rel = std::min(mem_bytes_, idx_bytes);
           if (grant_cache_.has_value()) {
