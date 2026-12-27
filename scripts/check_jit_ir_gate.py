@@ -253,6 +253,10 @@ _LOAD_INST_RE = re.compile(
     r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*load\s+(?!volatile\b)(?!atomic\b)"
     r"[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b"
 )
+_ALLOCA_DEF_RE = re.compile(r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*alloca\b", re.M)
+_HELPER_CALL_ARGS_RE = re.compile(r"\bcall\b[^\n@]*@Tinylamb\w+\(([^\n]*)\)")
+_SSA_NAME_RE = re.compile(r"%[A-Za-z0-9_.$]+")
+_LOAD_VOLATILE_RE = re.compile(r"=\s*load\s+volatile\b")
 _GEP_CONST_RE = re.compile(
     r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*"
     r"[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)((?:,\s*i\d+\s+-?\d+)+)\s*$"
@@ -458,59 +462,13 @@ def _split_basic_blocks(body: str) -> list[tuple[str, list[str]]]:
   return blocks
 
 
-def _count_hot_loop_invariant_reloads(hdr: str, body: str) -> int:
-  """Count loop-invariant loads from readonly/unwritten bases inside hot loops.
-
-  Detects descriptor/column-pointer/literal reloads inside hot backedge loops
-  (e.g. `gep %desc, <const>` + `load`) while skipping cold OOW/miss/slow blocks
-  and ignoring loads whose base is written inside the loop or lacks a readonly
-  root.
-  """
-  blocks = _split_basic_blocks(body)
+def _find_hot_loops(
+    blocks: list[tuple[str, list[str]]],
+) -> tuple[list[tuple[int, int, set[int]]], dict[int, set[int]]]:
+  """Return `(header, latch, blocks)` of every non-cold natural loop + dominators."""
   if not blocks:
-    return 0
+    return [], {}
   label_to_idx = {lbl: idx for idx, (lbl, _) in enumerate(blocks)}
-  lp = hdr.find("(")
-  rp = hdr.rfind(")")
-  param_str = hdr[lp + 1:rp] if (lp >= 0 and rp > lp) else ""
-  readonly_roots: set[str] = set(_READONLY_PARAM_RE.findall(param_str))
-
-  # Track constant-offset GEP chains and loads rooted in readonly params across
-  # the whole function so we know which pointers cannot alias mutable state.
-  gep_parent: dict[str, str] = {}
-  load_src: dict[str, str] = {}
-  for _lbl, lines in blocks:
-    for ln in lines:
-      gm = _GEP_CONST_RE.match(ln)
-      if gm:
-        gep_parent[gm.group(1)] = gm.group(2)
-        continue
-      lm = _LOAD_INST_RE.match(ln)
-      if lm:
-        load_src[lm.group(1)] = lm.group(2)
-
-  def _root_ptr(var: str) -> str:
-    seen: set[str] = set()
-    cur = var
-    while cur in gep_parent and cur not in seen:
-      seen.add(cur)
-      cur = gep_parent[cur]
-    return cur
-
-  def _is_readonly_chain(var: str) -> bool:
-    seen: set[str] = set()
-    cur = var
-    while cur not in seen:
-      seen.add(cur)
-      r = _root_ptr(cur)
-      if r in readonly_roots:
-        return True
-      if r in load_src:
-        cur = load_src[r]
-        continue
-      break
-    return False
-
   # Build CFG edges (stripping `;` comments so `; preds = ...` never creates
   # phantom edges) and compute exact dominators so backedges are exact
   # regardless of LLVM's basic-block layout order.
@@ -564,7 +522,6 @@ def _count_hot_loop_invariant_reloads(hdr: str, body: str) -> int:
   ]
 
   loops_with_latch: list[tuple[int, int, set[int]]] = []
-  loop_headers: set[int] = set()
   for latch, header in backedges:
     if _COLD_LOOP_BB_RE.match(blocks[header][0]):
       continue
@@ -579,10 +536,95 @@ def _count_hot_loop_invariant_reloads(hdr: str, body: str) -> int:
           lset.add(p)
           work.append(p)
     loops_with_latch.append((header, latch, lset))
-    loop_headers.add(header)
 
+  return loops_with_latch, dom
+
+
+def _count_stack_scratch(body: str) -> int:
+  """Count a function's allocas except operand arrays of runtime helpers.
+
+  `TinylambConcatN` takes its operands as a stack array by contract. Any other
+  stack memory holds what registers should.
+  """
+  operands: set[str] = set()
+  for args in _HELPER_CALL_ARGS_RE.findall(body):
+    operands.update(_SSA_NAME_RE.findall(args))
+  return sum(v not in operands for v in _ALLOCA_DEF_RE.findall(body))
+
+
+def _count_hot_loop_volatile_loads(body: str) -> int:
+  """Count `load volatile` in the non-cold blocks of a function's hot loops.
+
+  They are exempt from the invariant-reload rule (volatile pins a load where
+  only some rows need it), so they are reported on their own.
+  """
+  blocks = _split_basic_blocks(body)
+  loops, _dom = _find_hot_loops(blocks)
+  hot: set[int] = set().union(*(lset for _h, _l, lset in loops))
+  return sum(
+      bool(_LOAD_VOLATILE_RE.search(ln.split(";", 1)[0]))
+      for idx in hot
+      if not _COLD_LOOP_BB_RE.match(blocks[idx][0])
+      for ln in blocks[idx][1]
+  )
+
+
+def _count_hot_loop_invariant_reloads(hdr: str, body: str) -> int:
+  """Count loop-invariant loads from readonly/unwritten bases inside hot loops.
+
+  Detects descriptor/column-pointer/literal reloads inside hot backedge loops
+  (e.g. `gep %desc, <const>` + `load`) while skipping cold OOW/miss/slow blocks
+  and ignoring loads whose base is written inside the loop or lacks a readonly
+  root.
+  """
+  blocks = _split_basic_blocks(body)
+  if not blocks:
+    return 0
+  lp = hdr.find("(")
+  rp = hdr.rfind(")")
+  param_str = hdr[lp + 1:rp] if (lp >= 0 and rp > lp) else ""
+  readonly_roots: set[str] = set(_READONLY_PARAM_RE.findall(param_str))
+
+  # Track constant-offset GEP chains and loads rooted in readonly params across
+  # the whole function so we know which pointers cannot alias mutable state.
+  gep_parent: dict[str, str] = {}
+  load_src: dict[str, str] = {}
+  for _lbl, lines in blocks:
+    for ln in lines:
+      gm = _GEP_CONST_RE.match(ln)
+      if gm:
+        gep_parent[gm.group(1)] = gm.group(2)
+        continue
+      lm = _LOAD_INST_RE.match(ln)
+      if lm:
+        load_src[lm.group(1)] = lm.group(2)
+
+  def _root_ptr(var: str) -> str:
+    seen: set[str] = set()
+    cur = var
+    while cur in gep_parent and cur not in seen:
+      seen.add(cur)
+      cur = gep_parent[cur]
+    return cur
+
+  def _is_readonly_chain(var: str) -> bool:
+    seen: set[str] = set()
+    cur = var
+    while cur not in seen:
+      seen.add(cur)
+      r = _root_ptr(cur)
+      if r in readonly_roots:
+        return True
+      if r in load_src:
+        cur = load_src[r]
+        continue
+      break
+    return False
+
+  loops_with_latch, dom = _find_hot_loops(blocks)
   if not loops_with_latch:
     return 0
+  loop_headers = {header for header, _latch, _lset in loops_with_latch}
 
   counted: set[tuple[int, str]] = set()
   for header, latch, lset in loops_with_latch:
@@ -1077,6 +1119,8 @@ def parse_ir_module(
   # updates are aggregate-state RMW, not output null-bitmap RMW.
   null_rmw_hot = 0
   hot_alloca_post = 0
+  hot_loop_volatile_loads = 0
+  stack_scratch = 0
   hot_calls_post = 0
   hot_loop_invariant_reloads = 0
   not_null_memset_count = 0
@@ -1099,6 +1143,9 @@ def parse_ir_module(
   non_align_ptrtoint_fns: list[str] = []
   for fn_name, _hdr, body in _iter_ir_functions_with_header(post_ir):
     defined_fns += 1
+    # `_warm` / `_gen` kernels loop over rows too, so no suffix is exempt.
+    hot_loop_volatile_loads += _count_hot_loop_volatile_loads(body)
+    stack_scratch += _count_stack_scratch(body)
     fn_dead_loops = _count_dead_empty_loops(body)
     if fn_dead_loops > 0:
       dead_empty_loops += fn_dead_loops
@@ -1237,6 +1284,8 @@ def parse_ir_module(
       "ptrtoint_post": len(_PTRTOINT_RE.findall(post_ir)),
       "alloca_post": len(_ALLOCA_RE.findall(post_ir)),
       "hot_alloca_post": hot_alloca_post,
+      "hot_loop_volatile_loads": hot_loop_volatile_loads,
+      "stack_scratch": stack_scratch,
       "hot_calls_post": hot_calls_post,
       "zero_call_unvec_scalar_stage": int(
           tag == "tinylamb_scalar_stage" and not post_vec and hot_calls_post == 0
@@ -1789,6 +1838,7 @@ def analyze_dump_dir(
   dead_empty_loops_by_kind: Counter[str] = Counter()
   dead_empty_loop_fns: list[str] = []
   scalar_stage_non_align_ptrtoint_fns: list[str] = []
+  scalar_stage_alloca_mods: list[str] = []
   has_avx512f = False
   target_cpu = ""
   hot_fns: list[dict[str, Any]] = []
@@ -1861,6 +1911,11 @@ def analyze_dump_dir(
     totals["alloca_post"] += ir_m["alloca_post"]
     if not is_tier_d:
       totals["hot_non_tier_d_alloca"] += ir_m["hot_alloca_post"]
+      totals["non_tier_d_alloca"] += ir_m["alloca_post"]
+      totals["hot_loop_volatile_loads"] += ir_m["hot_loop_volatile_loads"]
+      if ir_m["stack_scratch"] > 0 and _classify_module_kind(tag) == "scalar_stage":
+        totals["scalar_stage_alloca"] += ir_m["stack_scratch"]
+        scalar_stage_alloca_mods.append(stem)
     totals["zero_call_unvec_scalar_stage_modules"] += ir_m[
         "zero_call_unvec_scalar_stage"
     ]
@@ -2160,12 +2215,15 @@ def analyze_dump_dir(
       "dead_empty_loops_by_kind": dict(sorted(dead_empty_loops_by_kind.items())),
       "dead_empty_loop_fns": dead_empty_loop_fns,
       "scalar_stage_non_align_ptrtoint_fns": scalar_stage_non_align_ptrtoint_fns,
+      "scalar_stage_alloca_mods": scalar_stage_alloca_mods,
       "totals": {
           k: totals[k]
           for k in (
               "modules", "pre_modules", "vec_files", "fmf_violations",
               "inttoptr_pre", "inttoptr_post", "ptrtoint_pre", "ptrtoint_post",
               "alloca_post", "hot_non_tier_d_alloca",
+              "non_tier_d_alloca", "scalar_stage_alloca",
+              "hot_loop_volatile_loads",
               "zero_call_unvec_scalar_stage_modules",
               "duplicate_post_modules",
               "with_overflow_post", "masked_io_post",
@@ -2688,6 +2746,16 @@ def evaluate_gate(
                 f"{limit_ms:.2f}ms "
                 f"(per-module compile latency exceeded budget at {gate})"
             )
+      # Stack scratch passed to a slice is spilling that the `(%rsp)` ratio
+      # cannot see, whatever the suffix of the function that owns it.
+      ss_alloca = int(t.get("scalar_stage_alloca", 0))
+      if ss_alloca > 0:
+        mods_s = _format_fn_list(c.get("scalar_stage_alloca_mods") or [])
+        failures.append(
+            f"[{label}] scalar_stage alloca_post={ss_alloca} "
+            f"(must be 0 in non-Tier-D modules at {gate}, except operand "
+            f"arrays of runtime helpers{mods_s})"
+        )
       non_align_pti = int(t.get("scalar_stage_non_align_ptrtoint", 0))
       pti_fns_s = _format_fn_list(
           c.get("scalar_stage_non_align_ptrtoint_fns") or []
@@ -3005,6 +3073,9 @@ def format_summary(report: dict[str, Any]) -> str:
         f"ltext={t['ltext_files']} movabs_reloc={t['movabs_relocs']} "
         f"rsp={rsp} idiv={t['idiv']} vpcompress={t['vpcompress']} "
         f"no_licm={t.get('no_licm_fn_count', 0)} "
+        f"alloca={t.get('non_tier_d_alloca', 0)}"
+        f"(ss={t.get('scalar_stage_alloca', 0)}) "
+        f"vol_loads={t.get('hot_loop_volatile_loads', 0)} "
         f"inv_reload={t.get('hot_loop_invariant_reloads_stage', t.get('hot_loop_invariant_reloads', 0))}/"
         f"{t.get('hot_loop_invariant_reloads', 0)} "
         f"nn_memset={t.get('not_null_memset_count', 0)} "

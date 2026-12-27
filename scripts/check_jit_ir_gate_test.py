@@ -2479,6 +2479,121 @@ ga.loop.b:
     self.assertEqual(f_85_g1, [])
     self.assertTrue(any("hot_85" in e and "< 8.00%" in e for e in f_85_g1_custom))
 
+  def test_scalar_stage_alloca_and_hot_loop_volatile_loads(self):
+    slice_ir = (
+        "define i64 @tinylamb_scalar_stage_warm(ptr %0) {\n"
+        "entry:\n"
+        "  %s = alloca [12 x i64], align 8\n"
+        "  %r = call i64 @tinylamb_scalar_stage_slice(ptr %s)\n"
+        "  ret i64 %r\n"
+        "}\n"
+        "define internal i64 @tinylamb_scalar_stage_slice(ptr %0) {\n"
+        "entry:\n"
+        "  %e = load volatile ptr, ptr %0, align 8\n"
+        "  br label %loop\n"
+        "loop:                         ; preds = %loop, %entry\n"
+        "  %i = phi i64 [ 0, %entry ], [ %n, %loop ]\n"
+        "  %a = load volatile ptr, ptr %0, align 8\n"
+        "  %b = load volatile ptr, ptr %0, align 8  ; load volatile\n"
+        "  %n = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %n, 64\n"
+        "  br i1 %c, label %loop, label %done\n"
+        "done:\n"
+        "  %z = load volatile i64, ptr %0, align 8\n"
+        "  ret i64 %z\n"
+        "}\n"
+    )
+    concat_ir = (
+        "define i64 @tinylamb_scalar_stage(ptr %0) {\n"
+        "  %7 = alloca [5 x ptr], align 8\n"
+        "  %8 = call preserve_mostcc { ptr, i64 } @TinylambConcatN(ptr %0, "
+        "i32 5, ptr nonnull @lf, ptr nonnull %7), !noalias !9\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    lazy_ir = (
+        "define i64 @tinylamb_group_agg_exec(ptr %0) {\n"
+        "entry:\n"
+        "  br label %ga.ul\n"
+        "ga.ul:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %n, %ga.ul.n ]\n"
+        "  %p = load volatile ptr, ptr %0, align 8\n"
+        "  br i1 true, label %ga.ul.n, label %reject\n"
+        "reject:\n"
+        "  %q = load volatile i64, ptr %0, align 8\n"
+        "  br label %ga.ul.n\n"
+        "ga.ul.n:\n"
+        "  %n = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %n, 64\n"
+        "  br i1 %c, label %ga.ul, label %done\n"
+        "done:\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    me_ok = {"total": 0, "unjustified": 0}
+
+    def _analyze(tag: str, ir: str, tier: str) -> dict:
+      with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / f"{tag}-0.ll").write_text(ir, encoding="utf-8")
+        (d / "jit_stats-1.json").write_text(
+            json.dumps({
+                "schema": 1,
+                "kernels": [{
+                    "name": f"{tag}-0", "tag": tag, "tier": tier,
+                    "compiled": 1, "executed": 1, "rows": 64,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        return jg.analyze_dump_dir("sql", d, objdump_bin=None)
+
+    warm = _analyze("tinylamb_scalar_stage_warm", slice_ir, "B")
+    warm_d = _analyze("tinylamb_scalar_stage_warm", slice_ir, "D")
+    concat = _analyze("tinylamb_scalar_stage", concat_ir, "B")
+    agg = _analyze("tinylamb_group_agg", lazy_ir, "A")
+    f_warm, notes = jg.evaluate_gate("G5", {"sql": warm}, me_ok)
+    f_warm_g4, _ = jg.evaluate_gate("G4", {"sql": warm}, me_ok)
+    f_warm_d, _ = jg.evaluate_gate("G5", {"sql": warm_d}, me_ok)
+    f_concat, _ = jg.evaluate_gate("G5", {"sql": concat}, me_ok)
+    f_agg, _ = jg.evaluate_gate("G5", {"sql": agg}, me_ok)
+    summary = jg.format_summary({
+        "gate": "G5",
+        "ok": not f_warm,
+        "corpora": {"sql": warm},
+        "notes": notes,
+        "failures": f_warm,
+    })
+
+    # The scratch is counted although `_warm` is not a hot suffix, and only the
+    # two loads the loop repeats are.
+    self.assertEqual(warm["totals"]["non_tier_d_alloca"], 1)
+    self.assertEqual(warm["totals"]["scalar_stage_alloca"], 1)
+    self.assertEqual(warm["totals"]["hot_loop_volatile_loads"], 2)
+    self.assertEqual(
+        warm["scalar_stage_alloca_mods"], ["tinylamb_scalar_stage_warm-0"]
+    )
+    self.assertTrue(
+        any(
+            "scalar_stage alloca_post=1" in e
+            and "tinylamb_scalar_stage_warm-0" in e
+            for e in f_warm
+        )
+    )
+    self.assertIn("alloca=1(ss=1) vol_loads=2 ", summary)
+    self.assertFalse(any("alloca_post" in e for e in f_warm_g4))
+    # The operand array of a runtime helper is reported, not rejected.
+    self.assertEqual(concat["totals"]["non_tier_d_alloca"], 1)
+    self.assertEqual(concat["totals"]["scalar_stage_alloca"], 0)
+    self.assertFalse(any("alloca_post" in e for e in f_concat))
+    # Tier D keeps its allocas: `mem2reg` alone does not remove them all.
+    self.assertEqual(warm_d["totals"]["alloca_post"], 1)
+    self.assertEqual(warm_d["totals"]["scalar_stage_alloca"], 0)
+    self.assertFalse(any("alloca_post" in e for e in f_warm_d))
+    # Descriptor reads of row-atomic lazy sums are reported, not rejected.
+    self.assertEqual(agg["totals"]["hot_loop_volatile_loads"], 1)
+    self.assertFalse(any("volatile" in e or "alloca" in e for e in f_agg))
+
 
 if __name__ == "__main__":
   unittest.main()
