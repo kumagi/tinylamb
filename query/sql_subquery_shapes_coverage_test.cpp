@@ -1564,4 +1564,74 @@ TEST_F(SqlPipeInputTest, SetOperationsAcceptAnyInput) {
       {Row({Value(4), Value(1111)})});
 }
 
+TEST_F(SqlPipeInputTest, JoinUsingAfterWhereGateWorksAndRepeatedStillFails) {
+  Query("CREATE TABLE x (id INT64, xv INT64)");
+  Query("CREATE TABLE y (yk INT64, yv INT64)");
+  Query("CREATE TABLE z (zk INT64, zv INT64)");
+  Query("CREATE TABLE w (id INT64, wv INT64)");
+  Query("INSERT INTO x VALUES (1, 10), (2, 20)");
+  Query("INSERT INTO y VALUES (1, 100)");
+  Query("INSERT INTO z VALUES (2, 200), (3, 300)");
+  Query("INSERT INTO w VALUES (2, 22), (3, 33)");
+
+  // Valid non-duplicate USING joins after `can_insert_where_gate` succeed
+  // without leaking `$pipe_w` or firing the repeated-column error.
+  ExpectRows(
+      "FROM x |> LEFT JOIN y ON x.id = y.yk |> WHERE y.yv IS NULL "
+      "|> RIGHT JOIN z ON x.id = z.zk |> JOIN w USING (id)",
+      {Row({Value(2), Value(20), Value(), Value(), Value(2), Value(200),
+            Value(22)})});
+  ExpectRows(
+      "FROM x |> LEFT JOIN y ON x.id = y.yk |> WHERE y.yv IS NULL "
+      "|> RIGHT JOIN z ON x.id = z.zk |> RIGHT JOIN w USING (id) "
+      "|> ORDER BY id",
+      {Row({Value(2), Value(20), Value(), Value(), Value(2), Value(200),
+            Value(22)}),
+       Row({Value(3), Value(), Value(), Value(), Value(), Value(),
+            Value(33)})});
+  Query("CREATE TABLE u (uk INT64, uv INT64)");
+  Query("INSERT INTO u VALUES (2, 7)");
+  ExpectRows(
+      "FROM x |> LEFT JOIN y ON x.id = y.yk |> WHERE y.yv IS NULL "
+      "|> RIGHT JOIN z ON x.id = z.zk |> JOIN u ON z.zk = u.uk "
+      "|> WHERE u.uv > 0 |> RIGHT JOIN w USING (id) |> ORDER BY id",
+      {Row({Value(2), Value(20), Value(), Value(), Value(2), Value(200),
+            Value(2), Value(7), Value(22)}),
+       Row({Value(3), Value(), Value(), Value(), Value(), Value(), Value(),
+            Value(), Value(33)})});
+  ExpectRows(
+      "FROM x |> LEFT JOIN y ON x.id = y.yk |> WHERE y.yv IS NULL "
+      "|> RIGHT JOIN z ON x.id = z.zk |> JOIN w ON z.zk = w.id "
+      "|> SELECT x.xv, y.yv, z.zv, w.wv |> ORDER BY zv",
+      {Row({Value(20), Value(), Value(200), Value(22)}),
+       Row({Value(), Value(), Value(300), Value(33)})});
+
+  // Pipe JOIN USING over repeated column names stays rejected (immediately
+  // after WrapPipeInput, after an intermediate ON join, and after a gate).
+  Query("CREATE TABLE ra (id INT64, v INT64, w INT64)");
+  Query("CREATE TABLE rb (id INT64, x INT64)");
+  Query("CREATE TABLE rc (id INT64, x INT64)");
+  Query("INSERT INTO ra VALUES (1, 10, 20)");
+  Query("INSERT INTO rb VALUES (1, 10)");
+  Query("INSERT INTO rc VALUES (1, 10)");
+  for (const std::string& bad : {
+           std::string("FROM ra |> SELECT ra.id, ra.v AS x, ra.w AS x |> AS p "
+                       "|> JOIN rb USING (x)"),
+           std::string("FROM ra |> SELECT ra.id, ra.v AS x, ra.w AS x |> AS p "
+                       "|> JOIN rb ON p.id = rb.id |> JOIN rc USING (x)"),
+           std::string(
+               "FROM ra |> SELECT ra.id, ra.v AS x, ra.w AS x |> AS p "
+               "|> JOIN rb ON p.id = rb.id |> WHERE rb.x > 0 "
+               "|> RIGHT JOIN rc ON rb.id = rc.id |> JOIN w USING (id)"),
+       }) {
+    SCOPED_TRACE(bad);
+    const StatusOr<QueryResult> res = engine_->Execute(*context_, bad);
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_NE(
+        engine_->LastError().find("pipe JOIN USING over repeated column names"),
+        std::string::npos)
+        << engine_->LastError();
+  }
+}
+
 }  // namespace tinylamb

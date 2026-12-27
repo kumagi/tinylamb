@@ -1983,6 +1983,9 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
   // True when a synthetic one-row INNER JOIN gate carries a pre-RIGHT/FULL
   // WHERE clause and must stay hidden from bare `* EXCEPT/REPLACE`.
   bool has_hidden_source = false;
+  // True when WrapPipeInput expanded the SELECT list via SeparateRepeatedNames
+  // (as opposed to expanding `*` to `rel.*` solely to hide `$pipe_w`).
+  bool separated_repeated_names = false;
   // User-visible range variables of `stmt`'s FROM clause when `bare_output`.
   StrVec in_names;
   if (bare_output) {
@@ -1992,8 +1995,8 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
   const auto is_open = [&] {
     return pending_alias.empty() && bare_output && !HasRowLimit(*stmt);
   };
-  const auto wrap_input = [&](StrVec* next_names,
-                              bool force_synthetic = false) {
+  const auto wrap_input = [&](StrVec* next_names, bool force_synthetic = false,
+                              bool* next_separated = nullptr) {
     const bool has_pending = !pending_alias.empty();
     const bool one_table =
         !force_synthetic && bare_output && stmt->Sources().size() == 1 &&
@@ -2009,7 +2012,12 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
         next_names->clear();
       }
     }
-    return WrapPipeInput(stmt, alias);
+    SelectPtr wrapper = WrapPipeInput(stmt, alias);
+    if (next_separated != nullptr) {
+      *next_separated = !wrapper->SelectList().empty() &&
+                        !IsPlainStar(wrapper->SelectList().front());
+    }
+    return wrapper;
   };
   for (const auto& c : query.children) {
     if (!c->kind.starts_with("Pipe")) {
@@ -2019,6 +2027,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
     SelectPtr w;
     StrVec next_names;
     bool wrapped = false;
+    bool next_separated = false;
     if (p.kind == "PipeAs") {
       const Node* alias = p.Child("Alias");
       const Node* id =
@@ -2037,7 +2046,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       if (is_open()) {
         w = stmt;
       } else {
-        w = wrap_input(&next_names);
+        w = wrap_input(&next_names, false, &next_separated);
         wrapped = true;
       }
       if (w->WhereClause()) {
@@ -2064,21 +2073,10 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
           plain && std::ranges::all_of(stmt->OrderBy(), [](const auto& term) {
             return ReadsOnlyQualifiedColumns(term.expression);
           });
-      const bool has_bare_star_mod =
-          has_hidden_source &&
-          std::ranges::any_of(items, [](const NamedExpression& item) {
-            return item.star_modifiers != nullptr &&
-                   item.expression != nullptr &&
-                   item.expression->Type() == TypeTag::kColumnValue &&
-                   item.expression->AsColumnValue()
-                       .GetColumnName()
-                       .schema.empty();
-          });
-      if (is_open() && !has_bare_star_mod &&
-          (stmt->OrderBy().empty() || keeps_order)) {
+      if (is_open() && (stmt->OrderBy().empty() || keeps_order)) {
         w = stmt;
       } else {
-        w = wrap_input(&next_names);
+        w = wrap_input(&next_names, false, &next_separated);
         wrapped = true;
       }
       w->SetDistinct(distinct);
@@ -2094,6 +2092,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       w->SetSelectList(std::move(projected));
       bare_output = false;
       has_hidden_source = false;
+      separated_repeated_names = false;
       in_names.clear();
       next_names.clear();
       wrapped = false;
@@ -2122,7 +2121,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       if (is_open()) {
         w = stmt;
       } else {
-        w = wrap_input(&next_names);
+        w = wrap_input(&next_names, false, &next_separated);
         wrapped = true;
       }
       w->SetOrderBy(std::move(terms));
@@ -2131,7 +2130,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
           const Node*, lo,
           ReqChildAst(p, "LimitOffset", "pipe LIMIT without a clause"));
       if (HasRowLimit(*stmt)) {
-        w = wrap_input(&next_names);
+        w = wrap_input(&next_names, false, &next_separated);
         wrapped = true;
       } else {
         w = stmt;
@@ -2220,12 +2219,15 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
               [](const ColumnName& c) { return c.schema.empty(); });
       const bool right_or_full =
           join_type == JoinType::kRight || join_type == JoinType::kFull;
+      const bool must_wrap_for_using =
+          has_hidden_source && !separated_repeated_names && uc != nullptr;
       // WHERE commutes with a join that keeps the rows of its left side.
       const bool keeps_where =
-          !has_where || (!right_or_full && qualified_where);
+          !must_wrap_for_using &&
+          (!has_where || (!right_or_full && qualified_where));
       const auto can_fold_into_tail = [&] {
-        if (!has_where || !right_or_full || !qualified_where ||
-            stmt->Sources().size() < 2) {
+        if (must_wrap_for_using || !has_where || !right_or_full ||
+            !qualified_where || stmt->Sources().size() < 2) {
           return false;
         }
         const SelectSource& tail = stmt->Sources().back();
@@ -2293,7 +2295,8 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
         has_hidden_source = true;
         w = stmt;
       } else {
-        w = wrap_input(&next_names, name_taken && pending_alias.empty());
+        w = wrap_input(&next_names, name_taken && pending_alias.empty(),
+                       &next_separated);
         wrapped = true;
       }
       Expression cond;
@@ -2337,8 +2340,10 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       }
       ASSIGN_OR_RETURN(SelectSource, rhs_src,
                        VisitTableSource(*rhs, join_type, std::move(cond)));
+      const bool is_separated =
+          wrapped ? next_separated : separated_repeated_names;
       if (!IsPlainStar(w->SelectList().front())) {
-        if (!ucols.empty()) {
+        if (!ucols.empty() && is_separated) {
           return AstStatus(
               "pipe JOIN USING over repeated column names is not supported; "
               "alias them first");
@@ -2356,6 +2361,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       if (wrapped) {
         bare_output = true;
         has_hidden_source = false;
+        separated_repeated_names = next_separated;
         in_names = std::move(next_names);
         wrapped = false;
       }
@@ -2384,6 +2390,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
       pending_alias.clear();
       bare_output = false;
       has_hidden_source = false;
+      separated_repeated_names = false;
       in_names.clear();
     } else if (In(p.kind, {"PipeDrop", "PipeRename", "PipeSet", "PipeExtend",
                            "PipeCall", "PipePivot", "PipeTablesample"})) {
@@ -2395,6 +2402,7 @@ StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
     if (wrapped) {
       bare_output = true;
       has_hidden_source = false;
+      separated_repeated_names = next_separated;
       in_names = std::move(next_names);
     }
     stmt = std::move(w);
