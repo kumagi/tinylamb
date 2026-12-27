@@ -257,6 +257,7 @@ enum class SsaOp : uint8_t {
   kUDiv,
   kURem,
   kNeg,
+  kAbs,
   kAnd,
   kOr,
   kXor,
@@ -439,13 +440,16 @@ struct SsaExternalCallSpec {
   bool no_sync_no_free{true};
   uint8_t alias_group{0};  // Alias domain affected by this call (0 = none).
   std::vector<uint8_t> readonly_args;
+  std::vector<uint8_t> nonnull_args;
   bool operator==(const SsaExternalCallSpec&) const = default;
 };
 
 struct SsaConstTable {
   std::string name;
   std::vector<uint32_t> words;
+  std::vector<uint64_t> words64;
   uint8_t alias_set{0};
+  bool is_mutable{false};
   bool operator==(const SsaConstTable&) const = default;
 };
 
@@ -458,6 +462,11 @@ struct LambSsaProgram {
   bool is_internal{false};       // InternalLinkage helper inside a module.
   bool no_inline{false};
   bool preserve_most{false};
+  bool disable_loop_vec{false};
+  bool no_sync_no_free{false};
+  // 0 = default; 1..4 = HelperMemoryEffects(Arg=ModRef, Other={Ref|ModRef},
+  // Inaccessible={NoModRef|ModRef}) matching OpenGroupAggFn.
+  uint8_t fn_mem_mode{0};
   uint16_t prefer_vec_width{0};
   std::vector<SsaParam> params;
   std::vector<SsaAliasDomain> alias_domains;
@@ -505,9 +514,11 @@ class LambSsaBuilder {
   // Registers an external `.bc` or cold helper call signature.
   uint32_t AddCallSpec(SsaExternalCallSpec spec);
 
-  // Registers a module-private constant u32 table and returns its index.
+  // Registers a module-private constant u32 or u64 table and returns its index.
   uint32_t AddConstTable(std::string name, std::vector<uint32_t> words,
                          uint8_t alias_set = 0);
+  uint32_t AddConstTable64(std::string name, std::vector<uint64_t> words,
+                           uint8_t alias_set = 0, bool is_mutable = false);
 
   // Registers an internal helper function inside this module.
   uint32_t AddHelper(LambSsaProgram helper);
@@ -540,16 +551,21 @@ class LambSsaBuilder {
     return Emit(SsaOp::kConstNullPtr, SsaType::Ptr(alias));
   }
   SsaValueId AllocaScratch(SsaType elem_ty, uint32_t count, uint8_t alias_set);
-  SsaValueId DescLoad(SsaValueId desc_ptr, uint32_t byte_off, SsaType ty);
-  SsaValueId Gep(SsaValueId base, SsaValueId index, uint32_t stride_bytes);
-  SsaValueId Load(SsaValueId ptr, SsaType ty, uint32_t align = 0);
+  SsaValueId DescLoad(SsaValueId desc_ptr, uint32_t byte_off, SsaType ty,
+                      bool is_volatile = false);
+  SsaValueId Gep(SsaValueId base, SsaValueId index, uint32_t stride_bytes,
+                 bool non_inbounds_freeze = false);
+  SsaValueId Load(SsaValueId ptr, SsaType ty, uint32_t align = 0,
+                  bool is_volatile = false);
   SsaValueId LoadAt(SsaValueId base, SsaValueId index, SsaType ty,
-                    uint32_t align = 0);
+                    uint32_t align = 0, bool is_volatile = false);
   void Store(SsaValueId ptr, SsaValueId val, uint32_t align = 0);
   void StoreAt(SsaValueId base, SsaValueId index, SsaValueId val,
                uint32_t align = 0);
   SsaValueId LoadBit(SsaValueId bm_ptr, SsaValueId row, uint8_t w = 1,
-                     bool maybe_absent = false);
+                     bool maybe_absent = false, bool rotate = false);
+  SsaValueId Gather(SsaValueId base, SsaValueId idx, SsaValueId mask,
+                    SsaValueId pass_thru, SsaType out_ty);
   SsaValueId IsNullPtr(SsaValueId ptr);
   SsaValueId IsNotNullPtr(SsaValueId ptr);
   void Prefetch(SsaValueId ptr, bool for_write = false, uint8_t locality = 1);
@@ -563,6 +579,7 @@ class LambSsaBuilder {
   SsaValueId SDiv(SsaValueId a, SsaValueId b);
   SsaValueId SRem(SsaValueId a, SsaValueId b);
   SsaValueId Neg(SsaValueId a);
+  SsaValueId Abs(SsaValueId a);
   SsaValueId And(SsaValueId a, SsaValueId b);
   SsaValueId Or(SsaValueId a, SsaValueId b);
   SsaValueId Xor(SsaValueId a, SsaValueId b);
@@ -596,6 +613,7 @@ class LambSsaBuilder {
   SsaValueId ExtractLane(SsaValueId vec, uint32_t lane, SsaType elem_ty);
   SsaValueId InsertLane(SsaValueId vec, SsaValueId elem, uint32_t lane);
   SsaValueId BitMask(SsaValueId mask_vec, SsaType dst);
+  SsaValueId Popcnt(SsaValueId x);
   SsaValueId Cttz(SsaValueId x, bool is_zero_undef = true);
   SsaValueId Blsr(SsaValueId x);
   SsaValueId SwissTagMatch16(SsaValueId ctrl16, SsaValueId tag16);
@@ -610,11 +628,19 @@ class LambSsaBuilder {
   SsaValueId ForBpUnpack(SsaValueId packed, SsaValueId row, SsaValueId base,
                          SsaValueId stride, uint8_t bit_width, bool fastlanes,
                          bool msb_first, SsaType out_ty);
+  SsaValueId ReduceAdd(SsaValueId vec);
   SsaValueId ReduceOr(SsaValueId vec);
   SsaValueId ReduceAnd(SsaValueId vec);
   SsaValueId HashInt64(SsaValueId key);
   SsaValueId HashCombine64(SsaValueId h1, SsaValueId h2);
+  std::array<SsaValueId, 6> ExactF64WinStep(SsaValueId bits, SsaValueId keep,
+                                            SsaValueId w0,
+                                            const std::array<SsaValueId, 6>& st,
+                                            bool two_limb = false,
+                                            bool split_oow = false);
   SsaValueId TwoSumAdd(SsaValueId a_f64, SsaValueId b_f64);
+  std::pair<SsaValueId, SsaValueId> TwoSumAddPair(SsaValueId a_f64,
+                                                  SsaValueId b_f64);
   SsaValueId RegionResult(SsaValueId primary_id, uint32_t idx, SsaType ty);
   SsaValueId CompressStore(SsaValueId dst, SsaValueId cursor, SsaValueId vec,
                            SsaValueId mask);

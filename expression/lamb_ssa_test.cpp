@@ -341,6 +341,7 @@ TEST(LambSsaTest, BitcodeRuntimeInliningSliceEq) {
       .is_bc = true,
       .readonly = true,
       .readonly_args = {},
+      .nonnull_args = {},
   });
 
   const SsaValueId zero = b.ConstI64(0);

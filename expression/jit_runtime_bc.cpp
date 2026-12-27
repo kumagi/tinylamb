@@ -88,44 +88,38 @@ TINYLAMB_BC_HOT uint64_t TinylambBcExactAddBits(tinylamb::ExactF64Sum* dst,
                                                 uint64_t valid) noexcept {
   if (!valid) return 1;
   auto* raw = reinterpret_cast<ExactF64SumRaw*>(dst);
-  const uint64_t exp = (bits >> 52U) & 0x7FFULL;
-  const uint64_t frac = bits & ((uint64_t{1} << 52U) - 1ULL);
-  const bool negative = (bits >> 63U) != 0ULL;
-  if (exp == 0x7FFULL) [[unlikely]] {
-    const uint8_t tag =
-        frac != 0ULL ? uint8_t{1} : (negative ? uint8_t{4} : uint8_t{2});
-    raw->flags |= static_cast<uint8_t>(tinylamb::ExactF64Sum::kFlagSeen | tag);
+  const uint64_t shift = ((bits >> 52U) & 0x7FFULL) - 1ULL;
+  const uint64_t word = shift >> 5U;
+  const uint64_t base = static_cast<uint64_t>(static_cast<uint8_t>(raw->base));
+  const uint64_t last = static_cast<uint64_t>(static_cast<uint8_t>(raw->last));
+  const uint32_t pending = raw->pending;
+  // Normal in-window fast path (1 branch; empty window has base == 255).
+  if (shift < 2046ULL && word >= base && word <= last &&
+      pending + 1U < tinylamb::ExactF64Sum::Layout::carry) [[likely]] {
+    raw->pending = pending + 1U;
+    raw->flags |= tinylamb::ExactF64Sum::Layout::finite;
+    int64_t* l = (raw->wide_digits != nullptr ? raw->wide_digits : raw->local) +
+                 (word - base);
+    const uint64_t m =
+        (bits & ((uint64_t{1} << 52U) - 1ULL)) | (uint64_t{1} << 52U);
+    const int64_t sign_mask = static_cast<int64_t>(bits) >> 63U;
+    const int64_t signed_m = (static_cast<int64_t>(m) ^ sign_mask) - sign_mask;
+    const uint64_t off = shift & 31ULL;
+    l[0] += static_cast<int64_t>(
+        static_cast<uint32_t>(static_cast<uint64_t>(signed_m) << off));
+    l[1] += signed_m >> (32U - off);
     return 1;
   }
-  if ((bits << 1U) == 0ULL) [[unlikely]] {
+  if ((bits << 1U) == 0ULL) {
     const uint8_t zf =
-        negative
+        static_cast<int64_t>(bits) < 0
             ? tinylamb::ExactF64Sum::kFlagSeen
             : static_cast<uint8_t>(tinylamb::ExactF64Sum::kFlagSeen |
                                    tinylamb::ExactF64Sum::kFlagNonNegativeZero);
     raw->flags |= zf;
     return 1;
   }
-  const uint64_t shift = exp == 0ULL ? 0ULL : exp - 1ULL;
-  const int64_t k = static_cast<int64_t>(shift >> 5U);
-  const int64_t base = static_cast<int64_t>(raw->base);
-  const int64_t last = static_cast<int64_t>(raw->last);
-  const uint32_t pending = raw->pending;
-  if (k < base || k > last ||
-      pending + 1U >= tinylamb::ExactF64Sum::Layout::carry) [[unlikely]] {
-    return TinylambExactAddBits(dst, bits, 1);
-  }
-  raw->flags |= tinylamb::ExactF64Sum::Layout::finite;
-  const uint64_t off = shift & 31ULL;
-  const int64_t m = static_cast<int64_t>(frac | (uint64_t{exp != 0ULL} << 52U));
-  const int64_t signed_m = negative ? -m : m;
-  int64_t* digits = raw->wide_digits != nullptr ? raw->wide_digits : raw->local;
-  int64_t* l = digits + (k - base);
-  l[0] += static_cast<int64_t>(
-      static_cast<uint32_t>(static_cast<uint64_t>(signed_m) << off));
-  l[1] += signed_m >> (32U - off);
-  raw->pending = pending + 1U;
-  return 1;
+  return TinylambExactAddBits(dst, bits, 1);
 }
 
 TINYLAMB_BC_HOT uint64_t TinylambBcExactAddWindow3(tinylamb::ExactF64Sum* dst,

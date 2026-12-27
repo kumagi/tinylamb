@@ -5242,7 +5242,7 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
     const auto weighted_fn =
         ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec_weighted_cold");
     if (!weighted_fn.empty()) {
-      saw_twosum |= ga_pre[i].find("twosum.p1:") != std::string::npos;
+      saw_twosum |= ga_pre[i].find("twosum.p1") != std::string::npos;
       continue;
     }
     EXPECT_NE(ga_pre[i].find("@llvm.prefetch"), std::string::npos)
@@ -12181,7 +12181,7 @@ TEST(JitTest, UnifiedGroupedAggStageDenseKeyAndL11MissRows) {
     ASSERT_FALSE(exec_fn.empty());
     ASSERT_FALSE(dense_fn.empty());
     EXPECT_EQ(exec_fn.find("llvm.licm.disable"), std::string::npos);
-    EXPECT_NE(dense_fn.find("dk.miss:"), std::string::npos);
+    EXPECT_NE(dense_fn.find("dk.miss"), std::string::npos);
     EXPECT_NE(dense_fn.find("dk.mst:"), std::string::npos);
   }
 
@@ -13561,16 +13561,21 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   const double zvals[] = {-0.0, -0.0, -0.0, 0.0, 0.0, -0.0};
   const int64_t* zcv[] = {reinterpret_cast<const int64_t*>(zvals)};
   ASSERT_EQ(RunGroupAgg(ke, zgids, 6, zcv, nullptr, es.data()), 6U);
-  const auto ga_pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
-  ASSERT_EQ(ga_pres.size(), 1U);
-  bool saw_exact_zero = false;
-  for (const auto& blk : ParseIrBlocks(ga_pres[0])) {
-    if (blk.label.starts_with("exact.zero")) {
-      saw_exact_zero = true;
-      EXPECT_EQ(blk.body.find("@TinylambExactAddBits("), std::string::npos);
+  const auto ga_opts = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+  ASSERT_EQ(ga_opts.size(), 1U);
+  // TinylambBcExactAddBits is inlined and handles ±0.0 inline (masking off
+  // the sign bit and updating flags without calling @TinylambExactAddBits).
+  EXPECT_EQ(ga_opts[0].find("@TinylambBcExactAddBits("), std::string::npos);
+  bool saw_inline_zero = false;
+  for (const auto& blk : ParseIrBlocks(ga_opts[0])) {
+    if ((blk.body.find("9223372036854775807") != std::string::npos ||
+         blk.body.find("shl i64") != std::string::npos) &&
+        blk.body.find("icmp eq i64") != std::string::npos &&
+        blk.body.find("@TinylambExactAddBits(") == std::string::npos) {
+      saw_inline_zero = true;
     }
   }
-  EXPECT_TRUE(saw_exact_zero);
+  EXPECT_TRUE(saw_inline_zero);
   EXPECT_TRUE(std::signbit(sums[0].Round()));
   EXPECT_FALSE(std::signbit(sums[1].Round()));
   EXPECT_FALSE(std::signbit(sums[2].Round()));

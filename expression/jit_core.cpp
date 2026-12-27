@@ -592,19 +592,18 @@ CachedEnvByte g_prefer_vector_width_env{"TINYLAMB_JIT_PREFER_VECTOR_WIDTH",
 
 #ifdef TINYLAMB_HAS_LLVM
 // Lean middle-end pipelines for Tier A (M5/M11/A7-1):
-//  - `kTierAVecPipeline` (explicit-SIMD kernels): links/inlines any `.bc`
-//    helpers, runs reassociate + LICM + unswitch + loop-deletion + indvars +
-//    sccp + correlated-propagation + constraint-elimination + gvn + dse +
-//    bdce + adce without LoopVectorize or SLPVectorize.
-//  - `kTierAScalarPipeline` (scalar-loop kernels such as HtProbe, non-SoA
-//    GroupAgg, Window, AMAC): extends `kTierAVecPipeline` with SLP
-//    vectorization and bounded loop unrolling.
+//  - `kTierAVecPipeline` (explicit-SIMD & grouped-agg kernels): links/inlines
+//    any `.bc` helpers, runs reassociate + unswitch + LICM + loop-deletion +
+//    sccp + correlated-propagation + constraint-elimination + dse + bdce +
+//    adce without LoopVectorize, SLPVectorize, or GVN LoadPRE (which hoists
+//    intentionally deferred cold-branch loads into preheaders and causes GPR
+//    spills).
 inline constexpr llvm::StringLiteral kTierAVecPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
-    "loop-mssa(loop-rotate,licm,simple-loop-unswitch<nontrivial>,licm),"
+    "loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm),"
     "simplifycfg,loop(loop-idiom,loop-deletion),"
-    "sccp,correlated-propagation,constraint-elimination,gvn,"
+    "sccp,correlated-propagation,constraint-elimination,"
     "dse,bdce,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierAScalarPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"

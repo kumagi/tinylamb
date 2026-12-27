@@ -500,6 +500,7 @@ LambSsaProgram BuildSortCompareRowsSsa(span<const JitSortKeySpec> keys) {
       .readonly = true,
       .no_sync_no_free = true,
       .readonly_args = {0, 1},
+      .nonnull_args = {},
   });
 
   const SsaValueId c_zero32 = b.ConstI32(0);
@@ -1991,6 +1992,7 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
           .no_sync_no_free = false,
           .alias_group = exact_dom,
           .readonly_args = {},
+          .nonnull_args = {},
       });
       const uint32_t round_sp = eb.AddCallSpec(SsaExternalCallSpec{
           .name = "TinylambExactRoundBits",
@@ -2002,6 +2004,7 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
           .no_sync_no_free = false,
           .alias_group = exact_dom,
           .readonly_args = {0},
+          .nonnull_args = {},
       });
       return std::pair{cold_add, round_sp};
     };

@@ -173,10 +173,13 @@ class LambSsaEmitter {
                              ext_const_tables->end());
     }
     for (const SsaConstTable& ct : prog.const_tables) {
-      llvm::Constant* init = llvm::ConstantDataArray::get(*u.ctx, ct.words);
+      llvm::Constant* init =
+          !ct.words64.empty() ? llvm::ConstantDataArray::get(*u.ctx, ct.words64)
+                              : llvm::ConstantDataArray::get(*u.ctx, ct.words);
       auto* gv = new llvm::GlobalVariable(
-          *u.mod, init->getType(), /*isConstant=*/true,
+          *u.mod, init->getType(), /*isConstant=*/!ct.is_mutable,
           llvm::GlobalValue::PrivateLinkage, init, ct.name);
+      gv->setAlignment(llvm::Align(!ct.words64.empty() ? 8U : 4U));
       gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
       const_table_gvs.push_back(gv);
     }
@@ -251,6 +254,20 @@ class LambSsaEmitter {
           }
         }
       }
+      if (prog.fn_mem_mode != 0U) {
+        const bool other_writes =
+            prog.fn_mem_mode == 2U || prog.fn_mem_mode == 4U;
+        const bool prefetches =
+            prog.fn_mem_mode == 3U || prog.fn_mem_mode == 4U;
+        SetFunctionMemoryEffects(
+            fn,
+            HelperMemoryEffects(MR::ModRef, other_writes ? MR::ModRef : MR::Ref,
+                                prefetches ? MR::ModRef : MR::NoModRef));
+      }
+      if (prog.no_sync_no_free) {
+        fn->addFnAttr(llvm::Attribute::NoSync);
+        fn->addFnAttr(llvm::Attribute::NoFree);
+      }
       BuildAliasTags();
     }
 
@@ -282,6 +299,9 @@ class LambSsaEmitter {
       } else {
         u.b.CreateRet(llvm::Constant::getNullValue(ret_ty));
       }
+    }
+    if (prog.disable_loop_vec) {
+      DisableFnLoopVectorization(*fn);
     }
     return fn;
   }
@@ -397,6 +417,7 @@ class LambSsaEmitter {
           auto* ld = u.b.CreateAlignedLoad(
               lty, ptr,
               llvm::Align(std::max<uint32_t>(inst.type.ElemBytes(), 1U)));
+          if ((inst.flags & 1U) != 0U) ld->setVolatile(true);
           TagMemOp(ld, prog.insts[desc_id].type.alias_set);
           vals[id] = ld;
           break;
@@ -408,7 +429,11 @@ class LambSsaEmitter {
               inst.imm == 1
                   ? V(idx_id)
                   : u.Mul(V(idx_id), u.I64(static_cast<uint64_t>(inst.imm)));
-          vals[id] = u.b.CreateInBoundsGEP(u.i8, V(base_id), off);
+          if ((inst.flags & 1U) != 0U) {
+            vals[id] = u.b.CreateFreeze(u.b.CreateGEP(u.i8, V(base_id), off));
+          } else {
+            vals[id] = u.b.CreateInBoundsGEP(u.i8, V(base_id), off);
+          }
           break;
         }
         case SsaOp::kLoad: {
@@ -418,6 +443,7 @@ class LambSsaEmitter {
               inst.aux != 0 ? inst.aux
                             : std::max<uint32_t>(inst.type.ElemBytes(), 1U);
           auto* ld = u.b.CreateAlignedLoad(lty, V(ptr_id), llvm::Align(align));
+          if ((inst.flags & 1U) != 0U) ld->setVolatile(true);
           TagMemOp(ld, prog.insts[ptr_id].type.alias_set);
           vals[id] = ld;
           break;
@@ -433,6 +459,7 @@ class LambSsaEmitter {
               inst.aux != 0 ? inst.aux
                             : std::max<uint32_t>(inst.type.ElemBytes(), 1U);
           auto* ld = u.b.CreateAlignedLoad(lty, elem_ptr, llvm::Align(align));
+          if ((inst.flags & 1U) != 0U) ld->setVolatile(true);
           TagMemOp(ld, prog.insts[base_id].type.alias_set);
           vals[id] = ld;
           break;
@@ -469,10 +496,21 @@ class LambSsaEmitter {
           const SsaValueId bm_id = prog.Operand(id, 0);
           const SsaValueId row_id = prog.Operand(id, 1);
           const bool maybe_absent = (inst.aux & 1U) != 0U;
+          const bool rotate = (inst.aux & 2U) != 0U;
+          const uint8_t bm_alias = prog.insts[bm_id].type.alias_set;
+          if (inst.type.lanes == 1U && !maybe_absent && rotate) {
+            llvm::Value* row_v = V(row_id);
+            auto* word =
+                u.LoadAt(u.i64, V(bm_id), u.LShr(row_v, u.I64(6)), 8, false);
+            TagMemOp(word, bm_alias);
+            llvm::Value* bit = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
+                                              {word, word, row_v});
+            vals[id] = Trunc(u, bit, u.i1);
+            break;
+          }
           CodegenBuilder cb(u);
           llvm::Value* bits = cb.EmitLaneNulls(inst.type.lanes, V(bm_id),
                                                V(row_id), maybe_absent);
-          const uint8_t bm_alias = prog.insts[bm_id].type.alias_set;
           if (bm_alias != 0U && tier != JitCompileTier::kTierD) {
             if (auto* bb = u.b.GetInsertBlock()) {
               for (auto it = bb->rbegin(); it != bb->rend(); ++it) {
@@ -682,6 +720,12 @@ class LambSsaEmitter {
         case SsaOp::kNeg:
           vals[id] = u.b.CreateNeg(V(prog.Operand(id, 0)));
           break;
+        case SsaOp::kAbs: {
+          llvm::Value* x = V(prog.Operand(id, 0));
+          vals[id] = u.b.CreateCall(u.Intrinsic(Intr::abs, {x->getType()}),
+                                    {x, BFalse(u)});
+          break;
+        }
         case SsaOp::kAnd:
           vals[id] = u.And(V(prog.Operand(id, 0)), V(prog.Operand(id, 1)));
           break;
@@ -1138,9 +1182,11 @@ class LambSsaEmitter {
                   : std::string_view(spec.name);
           std::vector<unsigned> ro_args(spec.readonly_args.begin(),
                                         spec.readonly_args.end());
+          std::vector<unsigned> nn_args(spec.nonnull_args.begin(),
+                                        spec.nonnull_args.end());
           auto* callee = u.DeclareHelper(
-              sym_name, ToLlvmType(u, spec.ret_type), atys, mem, ro_args, {},
-              spec.no_sync_no_free,
+              sym_name, ToLlvmType(u, spec.ret_type), atys, mem, ro_args,
+              nn_args, spec.no_sync_no_free,
               (inst.op == SsaOp::kCallCold || !use_bc) && spec.preserve_most);
           std::vector<llvm::Value*> args;
           args.reserve(inst.op_count);
@@ -1219,11 +1265,10 @@ class LambSsaEmitter {
       case SsaRegionKind::kIf: {
         llvm::Value* cond = V(reg.loop_begin);
         auto* pre_bb = u.b.GetInsertBlock();
-        auto* then_bb = u.BB(fn, reg.tag + ".t");
-        auto* else_bb = reg.else_region != kInvalidSsaRegion
-                            ? u.BB(fn, reg.tag + ".e")
-                            : nullptr;
-        auto* merge_bb = u.BB(fn, reg.tag + ".m");
+        const bool has_else = reg.else_region != kInvalidSsaRegion;
+        auto* then_bb = u.BB(fn, has_else ? reg.tag + ".t" : reg.tag);
+        auto* else_bb = has_else ? u.BB(fn, reg.tag + ".e") : nullptr;
+        auto* merge_bb = u.BB(fn, has_else ? reg.tag + ".m" : reg.tag + ".d");
         CBr(u, cond, then_bb, else_bb ? else_bb : merge_bb,
             BranchWeightsFor(reg.branch_hint));
 
@@ -1342,7 +1387,7 @@ class LambSsaEmitter {
 
       case SsaRegionKind::kLoopWhile: {
         auto* pre_bb = u.b.GetInsertBlock();
-        auto* hdr_bb = u.BB(fn, reg.tag + ".wh");
+        auto* hdr_bb = u.BB(fn, reg.tag);
         auto* exit_bb = u.BB(fn, reg.tag + ".wx");
         Br(u, hdr_bb);
 

@@ -1660,55 +1660,8 @@ class CodegenBuilder {
     kReduceGen = 10,
     kEscapeRegion = 11,
   };
-  enum class GroupAggMode : uint8_t {
-    kEntry = 0,
-    kSingle = 1,
-    kGen = 2,
-    kWeighted = 3,
-    kDenseKey = 4,
-    kSoa = 5,
-    kSoaInl = 6,
-    kDenseSoa = 7,
-    kDenseSoaInl = 8,
-  };
 
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
-  bool EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
-                           string_view fn_name, unsigned simd_width = 0,
-                           GroupAggMode mode = GroupAggMode::kEntry,
-                           uint32_t soa_inline_mask = 0);
-  bool EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
-                         const AggStateLayout& layout, string_view fn_name,
-                         unsigned simd_width, uint32_t inline_mask,
-                         bool is_dense_key);
-  bool EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
-                          const AggStateLayout& layout, string_view fn_name,
-                          unsigned simd_width);
-  Val* EmitRowAtomicLazySums(span<const JitGroupAggSpec> specs,
-                             const AggStateLayout& layout,
-                             span<const size_t> lazy, Val* count, Val* gid_base,
-                             bool is_entry, bool has_fallback,
-                             vector<const Val*>* in_bases,
-                             vector<const Val*>* miss_bases);
-  LFn* OpenGroupAggFn(string_view name, size_t desc_bytes,
-                      const AggStateLayout& layout, bool has_exact_sum,
-                      bool other_writes, bool prefetches);
-  // Maps `count` keys from row `offset` to `tile_gids`; false on any miss.
-  Val* EmitDenseKeyUpsertHit(unsigned W, LFn* fn, Val* count, Val* offset,
-                             Val* dense_gids, Val* dense_keys,
-                             Val* dense_key_nulls, Val* dense_base,
-                             Val* dense_span, Val* dense_null_gid,
-                             Val* tile_gids);
-  // Opens a kernel over a read-only descriptor and, when `state_bytes > 0`, a
-  // disjoint read-modify-write state record.
-  LFn* OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
-                  JitCompileTier tier, size_t state_bytes = 0,
-                  bool deref_state = true);
-  // Appends (`row`, `build`) at cursor `n` when `keep`; returns the next
-  // cursor. `build_out` is nullptr for no build column, and may be null at run
-  // time when `build_optional`.
-  Val* EmitAppendPair(LFn* fn, Val* keep, Ty* row_ty, Val* row, Val* rows_out,
-                      Val* build, Val* build_out, bool build_optional, Val* n);
   struct StageGroupedConfig {
     span<const JitInt64Kernels::StageGroupKeyBinding> keys;
     const char* sym_name{"tinylamb_group_agg_fused"};
@@ -1760,15 +1713,6 @@ class CodegenBuilder {
     }
     return chunks;
   }
-  void EmitSoaInitLoop(LFn* fn, Val* num_groups, Val* soa_buf, Val* state_buf,
-                       const AggStateLayout& layout,
-                       span<const JitGroupAggSpec> specs,
-                       span<const SoaAggSlot> slots, size_t stride, unsigned W);
-  void EmitSoaCommitLoop(LFn* fn, Val* num_groups, Val* soa_buf, Val* state_buf,
-                         const AggStateLayout& layout,
-                         span<const JitGroupAggSpec> specs,
-                         span<const SoaAggSlot> slots, size_t stride,
-                         Val* w0_per_agg, Val* col_scales_ptr, BB* oom_bb);
   void EmitStage(
       span<const LambScalar* const> programs, const LambScalar* filter,
       span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
@@ -2580,9 +2524,6 @@ Val* EmitByteAlignedCodes(IrUnit& u, Val* base, Val* row, uint8_t bits,
                           llvm::MDNode* noalias = nullptr);
 Val* EmitBitPackedCode(IrUnit& u, Val* base, Val* row, uint8_t bits,
                        bool msb_first);
-Val* EmitForBpLanes(IrUnit& u, const StageProgram::EncodedReadSpec& spec,
-                    Val* data, Val* ref, Val* stride, Val* row, unsigned width,
-                    Ty* elem);
 // Shape of one lane group of `EmitFrameLanes`.
 struct LaneShape {
   unsigned width{1};
@@ -2739,31 +2680,6 @@ K5bWindowState EmitK5bWindowStep(IrUnit& u, unsigned W, Val* bits, Val* keep,
                                  bool two_limb, bool split_oow);
 K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
                                   Val* w0_i64, const K5bWindowState& st);
-void EmitExactAddWindow(IrUnit& u, LFn* fn, Val* dst, Val* w0, Val* l0, Val* l1,
-                        Val* l2, Val* flags, BB* oom_bb);
-template <typename ReplayFn>
-void EmitK5bWindow3Commit(IrUnit& u, LFn* fn, Val* dst, Val* w0_i64,
-                          const K5bWindowState& s, BB* oom_bb,
-                          ReplayFn&& emit_replay,
-                          BB* replay_exit_bb = nullptr) {
-  Val* flags =
-      u.Or(u.Sel(s.seen, u.I32(ExactF64Sum::kFlagSeen), u.I32(0)),
-           u.Sel(s.nnz, u.I32(ExactF64Sum::kFlagNonNegativeZero), u.I32(0)));
-  BB* oow_bb = u.BB(fn, "k5b.oow");
-  BB* chk_seen = u.BB(fn, "k5b.seen");
-  BB* win_bb = u.BB(fn, "k5b.win");
-  BB* done_bb = u.BB(fn, "k5b.done");
-  CBr(u, s.oow, oow_bb, chk_seen, u.UnlikelyWeights());
-  SetIP(u, oow_bb);
-  emit_replay();
-  Br(u, replay_exit_bb != nullptr ? replay_exit_bb : done_bb);
-  SetIP(u, chk_seen);
-  CBr(u, s.seen, win_bb, done_bb);
-  SetIP(u, win_bb);
-  EmitExactAddWindow(u, fn, dst, w0_i64, s.l0, s.l1, s.l2, flags, oom_bb);
-  Br(u, done_bb);
-  SetIP(u, done_bb);
-}
 Val* EmitExtremeBetter(IrUnit& u, JitStageAggKind kind, Val* a, Val* b);
 Val* EmitIsFiniteBits(IrUnit& u, Val* bits);
 Val* EmitIsInfBits(IrUnit& u, Val* bits);
@@ -2772,159 +2688,7 @@ pair<Val*, Val*> EmitInlineSumStep(IrUnit& u, Val* cur, Val* x,
 Val* EmitHashInt64(IrUnit& u, Val* k);
 Val* EmitHashCombine64(IrUnit& u, Val* h1, Val* h2);
 Val* EmitRecord16(IrUnit& u, Val* base, Val* index, uint64_t off = 0);
-void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid);
-llvm::CallInst* EmitCallExactAddBits(IrUnit& u, Val* state, Val* bits,
-                                     bool cold = false);
 void EmitPrefetch(IrUnit& u, Val* p, bool for_write, unsigned locality = 1);
-// Field accessors of one packed aggregate record (`AggStateLayout`).
-struct AggRecordIr {
-  IrUnit& u;
-  const AggStateLayout& layout;
-  Val* rec;
-
-  Val* At(uint32_t off) const { return Gep(u, u.i8, rec, u.I64(off)); }
-  Val* Load64(uint32_t off) const { return u.Load(u.i64, At(off)); }
-  Val* Bit(uint32_t base, uint16_t bit) const {
-    return u.Ne(
-        u.And(Load64(base + uint32_t{bit} / 64U * 8U), u.I64(BitOf(bit))),
-        u.I64(0));
-  }
-  Val* Tag(const AggFieldLayout& f) const {
-    return f.has_tag ? u.Load(u.i8, At(f.tag_offset)) : nullptr;
-  }
-  Val* TagIs(Val* tag, uint8_t kind) const {
-    return u.Eq(u.And(tag, I8(u, kAggKindMask)), I8(u, kind));
-  }
-  Val* Empty(const AggFieldLayout& f, Val* tag, Val* count) const {
-    if (tag != nullptr) return TagIs(tag, 0);
-    if (f.has_count) return u.Eq(count, u.I64(0));
-    return u.Not(Bit(layout.non_empty_offset, f.non_empty_bit));
-  }
-  Val* IsExact(const AggFieldLayout& f, Val* tag) const {
-    return tag != nullptr ? TagIs(tag, 5)
-                          : Bit(layout.exact_offset, f.exact_bit);
-  }
-  Val* SawNan(const AggFieldLayout& f, Val* tag) const {
-    if (f.has_nan_bit) return Bit(layout.nan_offset, f.nan_bit);
-    return tag != nullptr ? TagIs(tag, 4) : static_cast<Val*>(BFalse(u));
-  }
-  void MarkNonEmpty(const AggFieldLayout& f, Val* cond) const {
-    if (!f.needs_non_empty_bit) return;
-    Val* p = At(layout.non_empty_offset + uint32_t{f.non_empty_bit} / 64U * 8U);
-    u.Store(u.Or(u.Load(u.i64, p),
-                 u.Sel(cond, u.I64(BitOf(f.non_empty_bit)), u.I64(0))),
-            p);
-  }
-  void MarkSeen(const AggFieldLayout& f, uint8_t kind, Val* tag, Val* first,
-                Val* cond) const {
-    if (tag != nullptr && kind != 0U) {
-      u.Store(u.Sel(u.And(cond, first), I8(u, kind), tag), At(f.tag_offset));
-    } else {
-      MarkNonEmpty(f, cond);
-    }
-  }
-  void StoreInlineSum(const AggFieldLayout& f, Val* bits) const {
-    u.Store(bits, At(f.value_offset));
-    if (f.has_tag) {
-      u.Store(I8(u, 3), At(f.tag_offset));
-    } else {
-      MarkNonEmpty(f, BTrue(u));
-    }
-  }
-  Val* Load128(const AggFieldLayout& f) const {
-    return u.Or(
-        u.b.CreateShl(u.b.CreateZExt(Load64(f.high_offset), u.i128), 64),
-        u.b.CreateZExt(Load64(f.value_offset), u.i128));
-  }
-  void Store128(const AggFieldLayout& f, Val* total) const {
-    u.Store(u.b.CreateTrunc(total, u.i64), At(f.value_offset));
-    u.Store(u.b.CreateTrunc(u.b.CreateLShr(total, 64), u.i64),
-            At(f.high_offset));
-  }
-  void StoreSumOrExtreme(const AggFieldLayout& f, const JitGroupAggSpec& spec,
-                         Val* raw_or_delta, Val* valid, Val* tag, Val* first,
-                         Val* scale_i8 = nullptr, bool is_delta128 = false,
-                         Val* weight = nullptr) const {
-    const bool cond = valid != nullptr;
-    if (spec.kind == Agg::kSumInt64) {
-      Val* prior = Load128(f);
-      Val* delta =
-          is_delta128 ? raw_or_delta : u.b.CreateSExt(raw_or_delta, u.i128);
-      if (weight != nullptr) {
-        delta = u.Mul(delta, u.b.CreateZExt(weight, u.i128));
-      }
-      Val* base = u.Sel(first, llvm::ConstantInt::get(u.i128, 0), prior);
-      Val* sum = u.Add(base, delta);
-      Store128(f, cond ? u.Sel(valid, sum, prior) : sum);
-      if (scale_i8 != nullptr) {
-        Val* set_sc = cond ? u.And(valid, first) : first;
-        u.Store(u.Sel(set_sc, scale_i8, u.Load(u.i8, At(f.scale_offset))),
-                At(f.scale_offset));
-      }
-    } else if (IsAggExtreme(spec.kind)) {
-      Val* old = Load64(f.value_offset);
-      Val* better = EmitExtremeBetter(u, spec.kind, raw_or_delta, old);
-      Val* take =
-          cond ? u.b.CreateLogicalAnd(valid, u.b.CreateLogicalOr(first, better))
-               : u.Or(first, better);
-      u.Store(u.Sel(take, raw_or_delta, old), At(f.value_offset));
-    }
-    MarkSeen(f, spec.meta_kind_byte, tag, first,
-             cond ? valid : static_cast<Val*>(BTrue(u)));
-  }
-
- private:
-  static uint64_t BitOf(uint16_t bit) { return uint64_t{1} << (bit & 63U); }
-};
-// Per-aggregate column pointers behind a group-agg descriptor whose words 0
-// and 1 are the value and NULL-bitmap pointer arrays. `Hoist` loads them once;
-// otherwise every use reloads them, which keeps wide aggregate lists from
-// spilling pointers.
-struct AggColumnsIr {
-  IrUnit& u;
-  Val* desc;
-  span<const JitGroupAggSpec> specs;
-  vector<const Val*>& in_bases;
-  vector<Val*> val{}, null{};
-  // Load pointers where they are asked for: volatile keeps LICM from hoisting
-  // those of every aggregate out of an outer loop at once.
-  bool cold{false};
-
-  Val* Elem(uint64_t word, size_t a, Ty* ty) const {
-    auto* arr = u.LoadAt(u.ptr, desc, u.I64(word));
-    in_bases.push_back(arr);
-    auto* v = u.LoadAt(ty, arr, u.I64(a));
-    arr->setVolatile(cold);
-    v->setVolatile(cold);
-    if (ty == u.ptr) in_bases.push_back(v);
-    return v;
-  }
-  [[nodiscard]] bool HasNulls(size_t a) const {
-    return specs[a].nullable && specs[a].kind != Agg::kCountStar;
-  }
-  void Hoist() {
-    val.assign(specs.size(), nullptr);
-    null.assign(specs.size(), nullptr);
-    for (size_t a = 0; a < specs.size(); ++a) {
-      if (HasNulls(a)) null[a] = Elem(1, a, u.ptr);
-      if (ReadsAggValue(specs[a].kind)) val[a] = Elem(0, a, u.ptr);
-    }
-  }
-  void HoistSubset(span<const size_t> indices) {
-    val.assign(specs.size(), nullptr);
-    null.assign(specs.size(), nullptr);
-    for (const size_t a : indices) {
-      if (HasNulls(a)) null[a] = Elem(1, a, u.ptr);
-      if (ReadsAggValue(specs[a].kind)) val[a] = Elem(0, a, u.ptr);
-    }
-  }
-  Val* Values(size_t a) const {
-    return (val.empty() || val[a] == nullptr) ? Elem(0, a, u.ptr) : val[a];
-  }
-  Val* Nulls(size_t a) const {
-    return (null.empty() || null[a] == nullptr) ? Elem(1, a, u.ptr) : null[a];
-  }
-};
 
 }  // namespace jit_detail
 #endif  // TINYLAMB_HAS_LLVM

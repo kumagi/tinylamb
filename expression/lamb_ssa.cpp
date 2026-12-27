@@ -102,7 +102,23 @@ uint32_t LambSsaBuilder::AddConstTable(std::string name,
   prog_.const_tables.push_back(SsaConstTable{
       .name = std::move(name),
       .words = std::move(words),
+      .words64 = {},
       .alias_set = alias_set,
+      .is_mutable = false,
+  });
+  return id;
+}
+
+uint32_t LambSsaBuilder::AddConstTable64(std::string name,
+                                         std::vector<uint64_t> words,
+                                         uint8_t alias_set, bool is_mutable) {
+  const auto id = static_cast<uint32_t>(prog_.const_tables.size());
+  prog_.const_tables.push_back(SsaConstTable{
+      .name = std::move(name),
+      .words = {},
+      .words64 = std::move(words),
+      .alias_set = alias_set,
+      .is_mutable = is_mutable,
   });
   return id;
 }
@@ -156,27 +172,37 @@ SsaValueId LambSsaBuilder::AllocaScratch(SsaType elem_ty, uint32_t count,
 }
 
 SsaValueId LambSsaBuilder::DescLoad(SsaValueId desc_ptr, uint32_t byte_off,
-                                    SsaType ty) {
+                                    SsaType ty, bool is_volatile) {
   const std::array<SsaValueId, 1> ops{desc_ptr};
-  return Emit(SsaOp::kDescLoad, ty, ops, static_cast<int64_t>(byte_off));
+  return Emit(SsaOp::kDescLoad, ty, ops, static_cast<int64_t>(byte_off), 0,
+              SsaCheckMode::kWrap, SsaCmpPred::kEq, SsaBranchHint::kNone,
+              is_volatile ? uint8_t{1} : uint8_t{0});
 }
 
 SsaValueId LambSsaBuilder::Gep(SsaValueId base, SsaValueId index,
-                               uint32_t stride_bytes) {
+                               uint32_t stride_bytes,
+                               bool non_inbounds_freeze) {
   const std::array<SsaValueId, 2> ops{base, index};
   return Emit(SsaOp::kGep, prog_.insts[base].type, ops,
-              static_cast<int64_t>(stride_bytes));
+              static_cast<int64_t>(stride_bytes), 0, SsaCheckMode::kWrap,
+              SsaCmpPred::kEq, SsaBranchHint::kNone,
+              non_inbounds_freeze ? uint8_t{1} : uint8_t{0});
 }
 
-SsaValueId LambSsaBuilder::Load(SsaValueId ptr, SsaType ty, uint32_t align) {
+SsaValueId LambSsaBuilder::Load(SsaValueId ptr, SsaType ty, uint32_t align,
+                                bool is_volatile) {
   const std::array<SsaValueId, 1> ops{ptr};
-  return Emit(SsaOp::kLoad, ty, ops, 0, align != 0 ? align : ty.ElemBytes());
+  return Emit(SsaOp::kLoad, ty, ops, 0, align != 0 ? align : ty.ElemBytes(),
+              SsaCheckMode::kWrap, SsaCmpPred::kEq, SsaBranchHint::kNone,
+              is_volatile ? uint8_t{1} : uint8_t{0});
 }
 
 SsaValueId LambSsaBuilder::LoadAt(SsaValueId base, SsaValueId index, SsaType ty,
-                                  uint32_t align) {
+                                  uint32_t align, bool is_volatile) {
   const std::array<SsaValueId, 2> ops{base, index};
-  return Emit(SsaOp::kLoadAt, ty, ops, 0, align != 0 ? align : ty.ElemBytes());
+  return Emit(SsaOp::kLoadAt, ty, ops, 0, align != 0 ? align : ty.ElemBytes(),
+              SsaCheckMode::kWrap, SsaCmpPred::kEq, SsaBranchHint::kNone,
+              is_volatile ? uint8_t{1} : uint8_t{0});
 }
 
 void LambSsaBuilder::Store(SsaValueId ptr, SsaValueId val, uint32_t align) {
@@ -195,10 +221,17 @@ void LambSsaBuilder::StoreAt(SsaValueId base, SsaValueId index, SsaValueId val,
 }
 
 SsaValueId LambSsaBuilder::LoadBit(SsaValueId bm_ptr, SsaValueId row, uint8_t w,
-                                   bool maybe_absent) {
+                                   bool maybe_absent, bool rotate) {
   const std::array<SsaValueId, 2> ops{bm_ptr, row};
   return Emit(SsaOp::kLoadBit, SsaType::Bool(w), ops, 0,
-              maybe_absent ? 1U : 0U);
+              (maybe_absent ? 1U : 0U) | (rotate ? 2U : 0U));
+}
+
+SsaValueId LambSsaBuilder::Gather(SsaValueId base, SsaValueId idx,
+                                  SsaValueId mask, SsaValueId pass_thru,
+                                  SsaType out_ty) {
+  const std::array<SsaValueId, 4> ops{base, idx, mask, pass_thru};
+  return Emit(SsaOp::kGather, out_ty, ops);
 }
 
 SsaValueId LambSsaBuilder::IsNullPtr(SsaValueId ptr) {
@@ -249,6 +282,11 @@ SsaValueId LambSsaBuilder::SRem(SsaValueId a, SsaValueId b) {
 SsaValueId LambSsaBuilder::Neg(SsaValueId a) {
   const std::array<SsaValueId, 1> ops{a};
   return Emit(SsaOp::kNeg, prog_.insts[a].type, ops);
+}
+
+SsaValueId LambSsaBuilder::Abs(SsaValueId a) {
+  const std::array<SsaValueId, 1> ops{a};
+  return Emit(SsaOp::kAbs, prog_.insts[a].type, ops);
 }
 
 SsaValueId LambSsaBuilder::And(SsaValueId a, SsaValueId b) {
@@ -422,6 +460,11 @@ SsaValueId LambSsaBuilder::BitMask(SsaValueId mask_vec, SsaType dst) {
   return Emit(SsaOp::kBitMask, dst, ops);
 }
 
+SsaValueId LambSsaBuilder::Popcnt(SsaValueId x) {
+  const std::array<SsaValueId, 1> ops{x};
+  return Emit(SsaOp::kPopcnt, prog_.insts[x].type, ops);
+}
+
 SsaValueId LambSsaBuilder::Cttz(SsaValueId x, bool is_zero_undef) {
   const std::array<SsaValueId, 1> ops{x};
   return Emit(SsaOp::kCttz, prog_.insts[x].type, ops, is_zero_undef ? 1 : 0);
@@ -471,6 +514,11 @@ SsaValueId LambSsaBuilder::ForBpUnpack(SsaValueId packed, SsaValueId row,
               flags);
 }
 
+SsaValueId LambSsaBuilder::ReduceAdd(SsaValueId vec) {
+  const std::array<SsaValueId, 1> ops{vec};
+  return Emit(SsaOp::kReduceAdd, prog_.insts[vec].type.Scalar(), ops);
+}
+
 SsaValueId LambSsaBuilder::ReduceOr(SsaValueId vec) {
   const std::array<SsaValueId, 1> ops{vec};
   return Emit(SsaOp::kReduceOr, prog_.insts[vec].type.Scalar(), ops);
@@ -491,10 +539,37 @@ SsaValueId LambSsaBuilder::HashCombine64(SsaValueId h1, SsaValueId h2) {
   return Emit(SsaOp::kHashCombine64, prog_.insts[h1].type, ops);
 }
 
+std::array<SsaValueId, 6> LambSsaBuilder::ExactF64WinStep(
+    SsaValueId bits, SsaValueId keep, SsaValueId w0,
+    const std::array<SsaValueId, 6>& st, bool two_limb, bool split_oow) {
+  const uint8_t w = prog_.insts[bits].type.lanes;
+  const std::array<SsaValueId, 9> ops{bits,  keep,  w0,    st[0], st[1],
+                                      st[2], st[3], st[4], st[5]};
+  const uint32_t aux = (two_limb ? 1U : 0U) | (split_oow ? 2U : 0U);
+  const SsaValueId l0 =
+      Emit(SsaOp::kExactF64WinStep, SsaType::I64(w), ops, 0, aux);
+  const SsaType i64w = SsaType::I64(w);
+  const SsaType b1w = SsaType::Bool(w);
+  return {l0,
+          RegionResult(l0, 1, i64w),
+          RegionResult(l0, 2, i64w),
+          RegionResult(l0, 3, b1w),
+          RegionResult(l0, 4, b1w),
+          RegionResult(l0, 5, b1w)};
+}
+
 SsaValueId LambSsaBuilder::TwoSumAdd(SsaValueId a_f64, SsaValueId b_f64) {
   const std::array<SsaValueId, 2> ops{a_f64, b_f64};
   return Emit(SsaOp::kTwoSumAdd, SsaType::I64(prog_.insts[a_f64].type.lanes),
               ops);
+}
+
+std::pair<SsaValueId, SsaValueId> LambSsaBuilder::TwoSumAddPair(
+    SsaValueId a_f64, SsaValueId b_f64) {
+  const SsaValueId bits = TwoSumAdd(a_f64, b_f64);
+  const SsaValueId ok =
+      RegionResult(bits, 1, SsaType::Bool(prog_.insts[a_f64].type.lanes));
+  return {bits, ok};
 }
 
 SsaValueId LambSsaBuilder::RegionResult(SsaValueId primary_id, uint32_t idx,
@@ -1216,9 +1291,15 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
     if (inst.op == SsaOp::kArg || inst.op == SsaOp::kRegionArg ||
         inst.op == SsaOp::kAllocaScratch ||
         inst.op == SsaOp::kFastLanesUnpack || inst.op == SsaOp::kTwoSumAdd ||
-        inst.op == SsaOp::kRegionResult || inst.op == SsaOp::kSDiv ||
-        inst.op == SsaOp::kSRem || inst.op == SsaOp::kUDiv ||
-        inst.op == SsaOp::kURem || inst.HasSideEffect()) {
+        inst.op == SsaOp::kExactF64WinStep || inst.op == SsaOp::kRegionResult ||
+        inst.op == SsaOp::kSDiv || inst.op == SsaOp::kSRem ||
+        inst.op == SsaOp::kUDiv || inst.op == SsaOp::kURem ||
+        inst.HasSideEffect()) {
+      return false;
+    }
+    if ((inst.op == SsaOp::kLoad || inst.op == SsaOp::kLoadAt ||
+         inst.op == SsaOp::kDescLoad) &&
+        (inst.flags & 1U) != 0U) {
       return false;
     }
     if (inst.op == SsaOp::kLoad || inst.op == SsaOp::kLoadAt ||
@@ -1906,6 +1987,8 @@ const char* OpName(SsaOp op) noexcept {
       return "urem";
     case SsaOp::kNeg:
       return "neg";
+    case SsaOp::kAbs:
+      return "abs";
     case SsaOp::kAnd:
       return "and";
     case SsaOp::kOr:
