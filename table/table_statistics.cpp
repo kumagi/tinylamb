@@ -399,7 +399,8 @@ uint64_t HashFullValue(const Value& value,
     }
     case ValueType::kArray: {
       uint64_t h = HashCombine64(0x4152525900000001ULL,
-                                 StatsHashBytes64(value.ArrayElementSqlType()));
+                                 StatsHashBytes64(CanonicalArrayElementType(
+                                     value.ArrayElementSqlType())));
       h = HashCombine64(h, U64(value.ArrayElements().size()));
       for (const Value& elem : value.ArrayElements()) {
         h = HashCombine64(h, HashFullValue(elem));
@@ -12395,8 +12396,10 @@ uint64_t StatsHashValueV9(const Value& value, uint8_t collation,
       const auto& elems = value.ArrayElements();
       std::vector<uint8_t> packed(20 + (elems.size() * 8));
       std::memcpy(packed.data(), buf.data(), 4);
-      StoreLe64(packed.data() + 4,
-                StatsHash64V9(value.ArrayElementSqlType(), seed));
+      StoreLe64(
+          packed.data() + 4,
+          StatsHash64V9(CanonicalArrayElementType(value.ArrayElementSqlType()),
+                        seed));
       StoreLe64(packed.data() + 12, static_cast<uint64_t>(elems.size()));
       for (size_t i = 0; i < elems.size(); ++i) {
         StoreLe64(packed.data() + 20 + (i * 8),

@@ -8056,4 +8056,76 @@ TEST(StatsV9CollectionTest,
   }
 }
 
+TEST(StatsV9CollectionTest,
+     CanonicalArrayElementTypeHashesMatchAcrossStructAndNestedTypes) {
+  const Value s1 =
+      Value::Struct({{"x", Value(int64_t{1})}, {"y", Value(int64_t{2})}});
+  const Value s2 =
+      Value::Struct({{"p", Value(int64_t{1})}, {"q", Value(int64_t{2})}});
+  const Value a_xy = Value::Array({s1}, "STRUCT<x INT64, y INT64>");
+  const Value a_pq = Value::Array({s2}, "STRUCT<p INT64, q INT64>");
+  const Value a_bare = Value::Array({s1}, "STRUCT");
+  const Value nested_xy =
+      Value::Array({a_xy}, "ARRAY<STRUCT<x INT64, y INT64>>");
+  const Value nested_pq =
+      Value::Array({a_pq}, "ARRAY<STRUCT<p INT64, q INT64>>");
+
+  EXPECT_EQ(a_xy.ArrayElementSqlType(), "STRUCT<x INT64, y INT64>");
+  EXPECT_EQ(CanonicalArrayElementType(a_xy.ArrayElementSqlType()), "STRUCT");
+  EXPECT_EQ(CanonicalArrayElementType(nested_xy.ArrayElementSqlType()),
+            "ARRAY<STRUCT>");
+  EXPECT_EQ(StatsHashValueV9(a_xy, 0, kMcvHashSeed),
+            StatsHashValueV9(a_pq, 0, kMcvHashSeed));
+  EXPECT_EQ(StatsHashValueV9(a_xy, 0, kMcvHashSeed),
+            StatsHashValueV9(a_bare, 0, kMcvHashSeed));
+  EXPECT_EQ(StatsHashValueV9(nested_xy, 0, kMcvHashSeed),
+            StatsHashValueV9(nested_pq, 0, kMcvHashSeed));
+
+  const Schema sc("t_arr_struct_case", {Column("k", ValueType::kInt64)});
+  const Expression k_col = ColumnValueExp(ColumnName("t_arr_struct_case", "k"));
+  const Expression when_cond = BinaryExpressionExp(
+      k_col, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0})));
+  const Expression case_expr = CaseExpressionExp(
+      {{when_cond, ArrayExpressionExp({ConstantValueExp(s1)},
+                                      "STRUCT<x INT64, y INT64>")}},
+      ArrayExpressionExp({ConstantValueExp(s2)}, "STRUCT<p INT64, q INT64>"));
+  const std::optional<std::string> expr_key =
+      TableStatistics::CanonicalizeExpressionKey(sc, case_expr);
+  ASSERT_TRUE(expr_key.has_value());
+
+  const std::string path = "arr_struct_case_stats_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 100; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i % 2)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  AnalyzeOptions opts;
+  opts.ext_stats_defs.push_back(ExtendedStatDefinition{
+      .stat_name = "st_case_arr_struct",
+      .table_canonical = "t_arr_struct_case",
+      .kinds_mask = kExtStatKindAll,
+      .col_names = {},
+      .expr_defs = {ExpressionStatDef{
+          .expr_sql = "CASE WHEN k = 0 THEN ARRAY<STRUCT<x INT64, y "
+                      "INT64>>[STRUCT(1, 2)] ELSE [STRUCT(1 AS p, 2 AS q)] END",
+          .canonical_key = *expr_key,
+          .ref_cols = {"k"},
+          .compiled_expr = case_expr}}});
+
+  TransactionContext ctx = db->BeginContext();
+  ASSERT_SUCCESS(db->RefreshStatistics(ctx, "t_arr_struct_case", opts));
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                        db->GetStatistics(ctx, "t_arr_struct_case"));
+  const ColumnStats* es = st.FindExpressionStats(sc, case_expr);
+  ASSERT_NE(es, nullptr);
+  EXPECT_EQ(es->Distinct(), 1U);
+  const std::array<Expression, 1> grp = {case_expr};
+  EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp), 1.0, 0.01);
+}
+
 }  // namespace tinylamb

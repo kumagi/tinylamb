@@ -552,50 +552,6 @@ void AppendStructFieldJson(std::string& out, const Value& field) {
   }
 }
 
-std::string CanonicalArrayElementType(SV raw, size_t depth = 0) {
-  const SV type = TrimAsciiWhitespace(raw);
-  if (type.empty() || depth >= Value::kMaxArrayNestingDepth) {
-    return std::string(type);
-  }
-  if (IdentifierEquals(type.substr(0, 6), "ARRAY<") && type.back() == '>') {
-    return "ARRAY<" +
-           CanonicalArrayElementType(type.substr(6, type.size() - 7),
-                                     depth + 1) +
-           ">";
-  }
-  // Value::Struct carries no field schema and Value NULLs are untyped, so
-  // arrays of structs with NULL fields (or ARRAY_AGG) may carry bare "STRUCT"
-  // while typed columns carry "STRUCT<...>". Folding every STRUCT<...> to
-  // "STRUCT" keeps equality, hashing, ordering, and memcomparable/join-key
-  // encoding transitive and consistent; ArrayElementSqlType() retains the raw
-  // spelling for display and serialization.
-  if (IdentifierEquals(type.substr(0, 7), "STRUCT<") && type.back() == '>') {
-    return "STRUCT";
-  }
-  const std::string bare =
-      AsciiToUpper(TrimAsciiWhitespace(type.substr(0, type.find('('))));
-  static constexpr std::array<std::pair<SV, const char*>, 12> kAliases = {{
-      {"DOUBLE", "FLOAT64"},
-      {"DOUBLE PRECISION", "FLOAT64"},
-      {"FLOAT", "FLOAT64"},
-      {"FLOAT64", "FLOAT64"},
-      {"REAL", "FLOAT64"},
-      {"BIGINT", "INT64"},
-      {"INTEGER", "INT64"},
-      {"INT", "INT64"},
-      {"INT64", "INT64"},
-      {"VARCHAR", "STRING"},
-      {"TEXT", "STRING"},
-      {"STRING", "STRING"},
-  }};
-  for (const auto& [k, v] : kAliases) {
-    if (bare == k) {
-      return v;
-    }
-  }
-  return AsciiToUpper(type);
-}
-
 std::optional<Numeric128> ToNumericForCmp(const Value& v) noexcept {
   if (v.type == VT::kNumeric) {
     return v.value.numeric_value;
@@ -1275,6 +1231,51 @@ uint64_t HashDoubleCanonical(double d) noexcept {
 }
 
 }  // namespace
+
+std::string CanonicalArrayElementType(std::string_view raw, size_t depth) {
+  const std::string_view type = TrimAsciiWhitespace(raw);
+  if (type.empty() || depth >= Value::kMaxArrayNestingDepth) {
+    return std::string(type);
+  }
+  if (IdentifierEquals(type.substr(0, 6), "ARRAY<") && type.back() == '>') {
+    return "ARRAY<" +
+           CanonicalArrayElementType(type.substr(6, type.size() - 7),
+                                     depth + 1) +
+           ">";
+  }
+  // Value::Struct carries no field schema and Value NULLs are untyped, so
+  // arrays of structs with NULL fields (or ARRAY_AGG) may carry bare "STRUCT"
+  // while typed columns carry "STRUCT<...>". Folding every STRUCT<...> to
+  // "STRUCT" keeps equality, hashing, ordering, and memcomparable/join-key
+  // encoding transitive and consistent; ArrayElementSqlType() retains the raw
+  // spelling for display and serialization.
+  if (IdentifierEquals(type.substr(0, 7), "STRUCT<") && type.back() == '>') {
+    return "STRUCT";
+  }
+  const std::string bare =
+      AsciiToUpper(TrimAsciiWhitespace(type.substr(0, type.find('('))));
+  static constexpr std::array<std::pair<std::string_view, const char*>, 12>
+      kAliases = {{
+          {"DOUBLE", "FLOAT64"},
+          {"DOUBLE PRECISION", "FLOAT64"},
+          {"FLOAT", "FLOAT64"},
+          {"FLOAT64", "FLOAT64"},
+          {"REAL", "FLOAT64"},
+          {"BIGINT", "INT64"},
+          {"INTEGER", "INT64"},
+          {"INT", "INT64"},
+          {"INT64", "INT64"},
+          {"VARCHAR", "STRING"},
+          {"TEXT", "STRING"},
+          {"STRING", "STRING"},
+      }};
+  for (const auto& [k, v] : kAliases) {
+    if (bare == k) {
+      return v;
+    }
+  }
+  return AsciiToUpper(type);
+}
 
 size_t OwnedValuePayload::RetainedHeapBytes() const noexcept {
   if (payload_ == nullptr) {
