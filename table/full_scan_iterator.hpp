@@ -357,6 +357,8 @@ class FullScanIterator : public IteratorBase {
   friend class FullScan;
   friend class
       FullScanIteratorTest_EqualityComparesVarcharAndCompositeRuntimeFilters_Test;
+  friend class
+      FullScanIteratorTest_LSTableBatchedSliceFilterMatchesPerRowOracleAndFallback_Test;
   FullScanIterator(
       const Table* table, Transaction* txn,
       std::optional<std::vector<slot_t>> projection = std::nullopt,
@@ -442,6 +444,15 @@ class FullScanIterator : public IteratorBase {
   [[nodiscard]] bool AllRequiredLSTableColumnsPresent(
       const LSTableStore& store) const;
   void RefreshLSTableStoreForFilterColumns();
+  enum class LSTableSliceFilterResult : uint8_t {
+    kSelection,
+    kAllMatched,
+    kFallbackPerRow,
+  };
+  static constexpr size_t kLSTableFilterChunk = 2048;
+  void ClearLSTableMatchCache() const noexcept;
+  [[nodiscard]] LSTableSliceFilterResult FilterLSTableSlice(
+      uint32_t r0, size_t slice_len, std::vector<uint32_t>* out_sel) noexcept;
   [[nodiscard]] bool LSTableRowMatches(uint32_t row) const noexcept;
   [[nodiscard]] bool LSTableBlockAllRowsMatch(
       const LSTablePageBlock& blk) const noexcept;
@@ -485,6 +496,10 @@ class FullScanIterator : public IteratorBase {
   size_t lstable_page_cursor_{0};
   uint32_t lstable_row_cursor_{0};
   mutable bool lstable_row_materialized_{true};
+  mutable size_t lstable_match_block_idx_{SIZE_MAX};
+  mutable uint32_t lstable_match_scanned_end_{0};
+  mutable size_t lstable_match_cursor_{0};
+  mutable std::vector<uint32_t> lstable_match_rows_;
   mutable size_t lstable_lazy_block_idx_{SIZE_MAX};
   mutable std::vector<const LSTableColumnBlock*> lstable_lazy_cols_;
   QueryMemoryGrant* scan_grant_{nullptr};

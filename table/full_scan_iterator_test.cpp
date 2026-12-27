@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -2394,6 +2395,610 @@ TEST_F(FullScanIteratorTest,
   EXPECT_TRUE(excl.IsValid());
   excl.PageUnlock();
   ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+namespace {
+
+std::shared_ptr<RuntimeFilterGroup> MakeExactRf(std::vector<int64_t> keys,
+                                                bool with_dense = true) {
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  std::vector<std::unique_ptr<RuntimeFilter>> parts;
+  parts.push_back(std::make_unique<ExactSetRuntimeFilter>(keys, true));
+  return std::make_shared<RuntimeFilterGroup>(std::move(parts),
+                                              with_dense ? &keys : nullptr);
+}
+
+std::shared_ptr<RuntimeFilterGroup> MakeMinMaxRf(int64_t lo, int64_t hi) {
+  std::vector<std::unique_ptr<RuntimeFilter>> parts;
+  parts.push_back(std::make_unique<MinMaxRuntimeFilter>(lo, hi, 1));
+  return std::make_shared<RuntimeFilterGroup>(std::move(parts));
+}
+
+std::shared_ptr<RuntimeFilterGroup> MakeBlockedBloomRf(
+    const std::vector<int64_t>& keys) {
+  std::vector<std::unique_ptr<RuntimeFilter>> parts;
+  parts.push_back(BlockedBloomRuntimeFilter::BuildFromKeys(keys, keys.size()));
+  return std::make_shared<RuntimeFilterGroup>(std::move(parts));
+}
+
+std::shared_ptr<RuntimeFilterGroup> MakeClassicBloomRf(
+    const std::vector<int64_t>& keys) {
+  const size_t bits =
+      std::max<size_t>(64, BloomRuntimeFilter::BitsForKeys(keys.size()));
+  std::vector<uint64_t> words((bits + 63) / 64, 0);
+  const size_t mask = bits - 1;
+  for (int64_t k : keys) {
+    for (unsigned p = 0; p < BloomRuntimeFilter::kHashProbes; ++p) {
+      const size_t b =
+          static_cast<size_t>(BloomRuntimeFilter::Hash(k, p)) & mask;
+      words[b >> 6U] |= (uint64_t{1} << (b & 63U));
+    }
+  }
+  std::vector<std::unique_ptr<RuntimeFilter>> parts;
+  parts.push_back(std::make_unique<BloomRuntimeFilter>(std::move(words), bits,
+                                                       keys.size()));
+  return std::make_shared<RuntimeFilterGroup>(std::move(parts));
+}
+
+std::shared_ptr<RuntimeFilterGroup> MakeRejectAllRf() {
+  std::vector<std::unique_ptr<RuntimeFilter>> parts;
+  parts.push_back(std::make_unique<RejectAllRuntimeFilter>());
+  return std::make_shared<RuntimeFilterGroup>(std::move(parts));
+}
+
+std::vector<int64_t> DrainIntIds(
+    Iterator* it, size_t max_rows, bool prefer_columnar = false,
+    bool capture_positions = false,
+    std::vector<RowPosition>* positions = nullptr) {
+  std::vector<int64_t> out;
+  TypedCellBatch batch;
+  batch.prefer_columnar = prefer_columnar;
+  batch.capture_positions = capture_positions;
+  while (const size_t n = it->DecodeNextTypedBatch(&batch, max_rows)) {
+    for (size_t i = 0; i < n; ++i) {
+      if (batch.columnar_layout) {
+        out.push_back(batch.col_cells[0][i]);
+      } else {
+        out.push_back(batch.cells[i * batch.stride]);
+      }
+    }
+    if (capture_positions && positions != nullptr) {
+      positions->insert(positions->end(), batch.positions.begin(),
+                        batch.positions.end());
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(FullScanIteratorTest,
+       LSTableBatchedSliceFilterMatchesPerRowOracleAndFallback) {
+  constexpr int64_t kRows = 2600;
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema(
+        "BatchOracleTbl",
+        {Column("id", ValueType::kInt64), Column("k1", ValueType::kInt64),
+         Column("k2", ValueType::kInt64), Column("tag", ValueType::kVarChar),
+         Column("d", ValueType::kDate), Column("t", ValueType::kTime),
+         Column("dbl", ValueType::kDouble)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "BatchOracleTbl"));
+    const std::array<const char*, 5> tags = {"Alpha", "alpha", "BETA", "",
+                                             "gAmMa"};
+    for (int64_t i = 0; i < kRows; ++i) {
+      const Value k1 = (i % 7 == 0) ? Value() : Value(i % 500);
+      const Value k2 = (i % 11 == 0) ? Value() : Value((i * 3) % 120);
+      const Value tag =
+          (i % 13 == 0) ? Value() : Value(tags[static_cast<size_t>(i % 5)]);
+      const Value d =
+          (i % 17 == 0) ? Value() : Value::DateFromDays(10000 + (i % 90));
+      const Value t = Value::TimeFromNanos((i % 24) * 3'600'000'000'000LL);
+      const double dv =
+          (i % 3 == 0) ? -0.0
+                       : (i % 3 == 1 ? std::numeric_limits<double>::quiet_NaN()
+                                     : static_cast<double>(i));
+      ASSERT_SUCCESS(
+          table
+              .Insert(setup.txn_, Row({Value(i), k1, k2, tag, d, t, Value(dv)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "BatchOracleTbl"));
+  const auto store = BuildLSTableStore(reader.txn_, table);
+  ASSERT_NE(store, nullptr);
+  ASSERT_FALSE(store->blocks.empty());
+
+  std::vector<int64_t> k1_keys;
+  for (int64_t k = 0; k < 500; k += 2) {
+    k1_keys.push_back(k);
+  }
+  std::vector<int64_t> k2_keys = {0, 6, 12, 18, 24, 30, 60, 90};
+  const std::vector<IntegerPeekCompare> peeks = {
+      {4, BinaryOperation::kGreaterThanEquals, 10020},
+      {4, BinaryOperation::kLessThan, 10080},
+      {5, BinaryOperation::kNotEquals, 0},
+  };
+
+  auto run_oracle = [&](FullScanIterator& oracle_it, uint32_t row_count) {
+    std::vector<uint32_t> expected;
+    for (uint32_t r = 0; r < row_count; ++r) {
+      if (oracle_it.LSTableRowMatches(r)) {
+        expected.push_back(r);
+      }
+    }
+    return expected;
+  };
+
+  for (bool ci : {false, true}) {
+    SCOPED_TRACE(ci);
+    StringRuntimeFilterBuilder vb(ci);
+    vb.Observe("ALPHA");
+    vb.Observe("");
+    const auto vrf_batch = vb.Build();
+    const auto vrf_oracle = vb.Build();
+
+    StringRuntimeFilterBuilder cb(true);
+    for (int64_t k = 0; k < 500; k += 4) {
+      std::string buf;
+      AppendTupleKeyInt64(&buf, k);
+      AppendTupleKeyString(&buf, "alpha", true);
+      cb.Observe(buf);
+    }
+    const auto crf_batch = cb.Build();
+    const auto crf_oracle = cb.Build();
+
+    const auto rf1_b = MakeExactRf(k1_keys);
+    const auto rf1_o = MakeExactRf(k1_keys);
+    const auto rf2_b = MakeBlockedBloomRf(k2_keys);
+    const auto rf2_o = MakeBlockedBloomRf(k2_keys);
+    const auto rf3_b = MakeClassicBloomRf(k2_keys);
+    const auto rf3_o = MakeClassicBloomRf(k2_keys);
+
+    TableScanOptions opts_b;
+    opts_b.key_column = 1;
+    opts_b.peek_compares = &peeks;
+    TableScanOptions opts_o = opts_b;
+
+    FullScanIterator it_b(&table, &reader.txn_, opts_b.projection, nullptr,
+                          opts_b.key_column, opts_b.peek_compares, false, true,
+                          rf1_b.get(), ValueType::kInt64);
+    FullScanIterator it_o(&table, &reader.txn_, opts_o.projection, nullptr,
+                          opts_o.key_column, opts_o.peek_compares, false, true,
+                          rf1_o.get(), ValueType::kInt64);
+    it_b.AddExtraRuntimeFilter(rf2_b.get(), 2, ValueType::kInt64);
+    it_o.AddExtraRuntimeFilter(rf2_o.get(), 2, ValueType::kInt64);
+    it_b.AddExtraRuntimeFilter(rf3_b.get(), 2, ValueType::kInt64);
+    it_o.AddExtraRuntimeFilter(rf3_o.get(), 2, ValueType::kInt64);
+    it_b.AddVarcharRuntimeFilter(vrf_batch.get(), 3);
+    it_o.AddVarcharRuntimeFilter(vrf_oracle.get(), 3);
+    it_b.AddCompositeRuntimeFilter(crf_batch.get(), {1, 3}, {0, 1});
+    it_o.AddCompositeRuntimeFilter(crf_oracle.get(), {1, 3}, {0, 1});
+
+    it_b.FlushRuntimeFilterRejections();
+    it_o.FlushRuntimeFilterRejections();
+    const uint64_t b1_start = rf1_b->RejectedRows();
+    const uint64_t o1_start = rf1_o->RejectedRows();
+    const uint64_t b2_start = rf2_b->RejectedRows();
+    const uint64_t o2_start = rf2_o->RejectedRows();
+    const uint64_t bv_start = vrf_batch->RejectedRows();
+    const uint64_t ov_start = vrf_oracle->RejectedRows();
+    const uint64_t bc_start = crf_batch->RejectedRows();
+    const uint64_t oc_start = crf_oracle->RejectedRows();
+
+    std::vector<uint32_t> sel;
+    for (size_t bi = 0; bi < store->blocks.size(); ++bi) {
+      ASSERT_TRUE(it_b.ResolveLSTableFilterColumns(bi));
+      ASSERT_TRUE(it_o.ResolveLSTableFilterColumns(bi));
+      const uint32_t rc = store->blocks[bi].row_count;
+      const std::vector<uint32_t> expected = run_oracle(it_o, rc);
+      std::vector<uint32_t> actual;
+      for (uint32_t r0 = 0; r0 < rc; r0 += 333) {
+        const size_t len = std::min<size_t>(333, rc - r0);
+        const auto res = it_b.FilterLSTableSlice(r0, len, &sel);
+        ASSERT_EQ(res, FullScanIterator::LSTableSliceFilterResult::kSelection);
+        for (uint32_t off : sel) {
+          actual.push_back(r0 + off);
+        }
+      }
+      EXPECT_EQ(actual, expected);
+    }
+
+    it_b.FlushRuntimeFilterRejections();
+    it_o.FlushRuntimeFilterRejections();
+    EXPECT_EQ(rf1_b->RejectedRows() - b1_start,
+              rf1_o->RejectedRows() - o1_start);
+    EXPECT_EQ(rf2_b->RejectedRows() - b2_start,
+              rf2_o->RejectedRows() - o2_start);
+    EXPECT_EQ(vrf_batch->RejectedRows() - bv_start,
+              vrf_oracle->RejectedRows() - ov_start);
+    EXPECT_EQ(crf_batch->RejectedRows() - bc_start,
+              crf_oracle->RejectedRows() - oc_start);
+  }
+
+  const auto rf_fb = MakeExactRf(k1_keys);
+  FullScanIterator it_fb(&table, &reader.txn_, std::nullopt, nullptr, 1,
+                         nullptr, false, true, rf_fb.get(), ValueType::kInt64);
+  ASSERT_TRUE(it_fb.ResolveLSTableFilterColumns(0));
+  it_fb.FlushRuntimeFilterRejections();
+  const uint64_t before_fb = rf_fb->RejectedRows();
+  std::vector<uint32_t> fb_sel;
+
+  EXPECT_EQ(it_fb.FilterLSTableSlice(
+                0, FullScanIterator::kLSTableFilterChunk + 1, &fb_sel),
+            FullScanIterator::LSTableSliceFilterResult::kFallbackPerRow);
+  LSTableColumnBlock short_null_col = *it_fb.lstable_lazy_cols_[1];
+  short_null_col.has_null = true;
+  short_null_col.nulls.clear();
+  short_null_col.nulls_view = {};
+  it_fb.lstable_lazy_cols_[1] = &short_null_col;
+  EXPECT_EQ(it_fb.FilterLSTableSlice(0, 4, &fb_sel),
+            FullScanIterator::LSTableSliceFilterResult::kFallbackPerRow);
+  it_fb.FlushRuntimeFilterRejections();
+  EXPECT_EQ(rf_fb->RejectedRows(), before_fb);
+
+  const auto rej_prim = MakeRejectAllRf();
+  const auto rej_extra = MakeRejectAllRf();
+  const auto pass_all = MakeMinMaxRf(0, 1000);
+  FullScanIterator it_rp(&table, &reader.txn_, std::nullopt, nullptr, 1,
+                         nullptr, false, true, rej_prim.get(),
+                         ValueType::kInt64);
+  FullScanIterator it_re(&table, &reader.txn_, std::nullopt, nullptr, 1,
+                         nullptr, false, true, pass_all.get(),
+                         ValueType::kInt64);
+  it_re.AddExtraRuntimeFilter(rej_extra.get(), 2, ValueType::kInt64);
+  // Restore valid block 0 column pointers via direct resolution on fresh iters.
+  if (it_rp.lstable_store_ != nullptr && it_re.lstable_store_ != nullptr) {
+    ASSERT_TRUE(it_rp.ResolveLSTableFilterColumns(0));
+    ASSERT_TRUE(it_re.ResolveLSTableFilterColumns(0));
+    const uint32_t rc0 = std::min<uint32_t>(store->blocks[0].row_count, 50);
+    size_t k1_non_null = 0;
+    for (uint32_t r = 0; r < rc0; ++r) {
+      if (!it_rp.lstable_lazy_cols_[1]->IsNull(r)) {
+        ++k1_non_null;
+      }
+    }
+    EXPECT_EQ(it_rp.FilterLSTableSlice(0, rc0, &fb_sel),
+              FullScanIterator::LSTableSliceFilterResult::kSelection);
+    EXPECT_TRUE(fb_sel.empty());
+    it_rp.FlushRuntimeFilterRejections();
+    EXPECT_EQ(rej_prim->RejectedRows(), k1_non_null);
+
+    EXPECT_EQ(it_re.FilterLSTableSlice(0, rc0, &fb_sel),
+              FullScanIterator::LSTableSliceFilterResult::kSelection);
+    EXPECT_TRUE(fb_sel.empty());
+    it_re.FlushRuntimeFilterRejections();
+    // Extra RejectAll counts every surviving row (including NULLs in k2).
+    EXPECT_EQ(rej_extra->RejectedRows(), k1_non_null);
+  }
+
+  const auto bypass_null = MakeMinMaxRf(0, 1000);
+  bypass_null->EnableDynamicBypass(/*sample_window=*/8,
+                                   /*max_useful_pass_rate=*/0.80);
+  FullScanIterator it_bn(&table, &reader.txn_, std::nullopt, nullptr, 1,
+                         nullptr, false, true, bypass_null.get(),
+                         ValueType::kInt64);
+  ASSERT_TRUE(it_bn.ResolveLSTableFilterColumns(0));
+  const uint32_t rc0 = std::min<uint32_t>(store->blocks[0].row_count, 60);
+  size_t k1_nn = 0;
+  for (uint32_t r = 0; r < rc0; ++r) {
+    if (!it_bn.lstable_lazy_cols_[1]->IsNull(r)) {
+      ++k1_nn;
+    }
+  }
+  EXPECT_EQ(it_bn.FilterLSTableSlice(0, rc0, &fb_sel),
+            FullScanIterator::LSTableSliceFilterResult::kSelection);
+  EXPECT_EQ(fb_sel.size(), k1_nn);
+  EXPECT_TRUE(bypass_null->IsDynamicallyBypassed());
+  const uint64_t saved_before = bypass_null->DynamicBypassSavedProbes();
+  EXPECT_EQ(it_bn.FilterLSTableSlice(0, rc0, &fb_sel),
+            FullScanIterator::LSTableSliceFilterResult::kSelection);
+  EXPECT_EQ(fb_sel.size(), k1_nn);
+  EXPECT_EQ(bypass_null->DynamicBypassSavedProbes() - saved_before, k1_nn);
+  it_bn.FlushRuntimeFilterRejections();
+  EXPECT_EQ(bypass_null->RejectedRows(), 0U);
+
+  const auto rf_double = MakeMinMaxRf(0, 20);
+  TableScanOptions opts_d;
+  opts_d.projection = std::vector<slot_t>{0, 6};
+  opts_d.key_column = 0;
+  opts_d.runtime_filter = rf_double.get();
+  opts_d.runtime_filter_type = ValueType::kInt64;
+  Iterator dit = table.BeginFullScan(reader.txn_, opts_d);
+  TypedCellBatch dbatch;
+  size_t neg_zero = 0;
+  size_t nan_count = 0;
+  while (const size_t n = dit.DecodeNextTypedBatch(&dbatch, 5)) {
+    for (size_t i = 0; i < n; ++i) {
+      const double dv =
+          std::bit_cast<double>(dbatch.cells[(i * dbatch.stride) + 1]);
+      neg_zero += static_cast<size_t>(dv == 0.0 && std::signbit(dv));
+      nan_count += static_cast<size_t>(std::isnan(dv));
+    }
+  }
+  EXPECT_EQ(neg_zero, 7U);
+  EXPECT_EQ(nan_count, 7U);
+
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST_F(FullScanIteratorTest,
+       LSTableBatchedFilterUnsignedPeeksNullCountersAndRejectAll) {
+  {
+    auto setup = db_->BeginContext();
+    Column ucol("u", ValueType::kInt64);
+    ucol.SetUnsigned(true);
+    const Schema schema("UnsignedBatchTbl",
+                        {Column("id", ValueType::kInt64), std::move(ucol),
+                         Column("s", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table,
+                          db_->GetTable(setup, "UnsignedBatchTbl"));
+    const std::array<int64_t, 5> uvals = {
+        0, 5, 100, std::numeric_limits<int64_t>::max(),
+        static_cast<int64_t>(std::numeric_limits<uint64_t>::max())};
+    for (size_t i = 0; i < 40; ++i) {
+      Value uv;
+      if (i % 4 != 0) {
+        uv = Value(uvals[i % uvals.size()]);
+        uv.SetUnsigned();
+      }
+      const Value sv = (i % 5 == 0) ? Value() : Value(static_cast<int64_t>(i));
+      ASSERT_SUCCESS(
+          table
+              .Insert(setup.txn_, Row({Value(static_cast<int64_t>(i)), uv, sv}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table,
+                        db_->GetTable(reader, "UnsignedBatchTbl"));
+  ASSERT_NE(BuildLSTableStore(reader.txn_, table), nullptr);
+
+  const std::vector<IntegerPeekCompare> peek_gt_neg{
+      {1, BinaryOperation::kGreaterThan, -1}};
+  const std::vector<IntegerPeekCompare> peek_lt_neg{
+      {1, BinaryOperation::kLessThan, -1}};
+  const std::vector<IntegerPeekCompare> peek_gt_100{
+      {1, BinaryOperation::kGreaterThan, 100}};
+
+  for (const auto* peeks : {&peek_gt_neg, &peek_lt_neg, &peek_gt_100}) {
+    TableScanOptions opts;
+    opts.projection = std::vector<slot_t>{0};
+    opts.peek_compares = peeks;
+    Iterator it = table.BeginFullScan(reader.txn_, opts);
+    const std::vector<int64_t> ids = DrainIntIds(&it, 7);
+    if (peeks == &peek_gt_neg) {
+      EXPECT_EQ(ids.size(), 30U);
+    } else if (peeks == &peek_lt_neg) {
+      EXPECT_TRUE(ids.empty());
+    } else {
+      EXPECT_EQ(ids.size(), 12U);
+    }
+  }
+
+  const auto rf_prim_rej = MakeRejectAllRf();
+  const auto rf_extra_rej = MakeRejectAllRf();
+  const auto rf_prim_all = MakeMinMaxRf(0, 1000);
+  {
+    TableScanOptions opts;
+    opts.projection = std::vector<slot_t>{0};
+    opts.key_column = 2;
+    opts.runtime_filter = rf_prim_rej.get();
+    opts.runtime_filter_type = ValueType::kInt64;
+    Iterator it = table.BeginFullScan(reader.txn_, opts);
+    EXPECT_TRUE(DrainIntIds(&it, 16).empty());
+    // Primary RF skips NULLs (8 of 40) and rejects 32 non-NULL rows (block
+    // zone map may prune the block before row-level counting if RejectAll).
+    EXPECT_TRUE(rf_prim_rej->RejectedRows() == 0U ||
+                rf_prim_rej->RejectedRows() == 32U);
+  }
+  {
+    TableScanOptions opts;
+    opts.projection = std::vector<slot_t>{0};
+    opts.key_column = 2;
+    opts.runtime_filter = rf_prim_all.get();
+    opts.runtime_filter_type = ValueType::kInt64;
+    Iterator it = table.BeginFullScan(reader.txn_, opts);
+    it.AddExtraRuntimeFilter(rf_extra_rej.get(), 1, ValueType::kInt64);
+    EXPECT_TRUE(DrainIntIds(&it, 16).empty());
+  }
+
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST_F(FullScanIteratorTest,
+       LSTableBatchedFilterEncodedTlcsConstForDynamicBypassAndReseek) {
+  constexpr int64_t kRows = 2500;
+  {
+    auto setup = db_->BeginContext();
+    Column ci_col("ci", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema schema(
+        "EncodedTlcsBatchTbl",
+        {Column("id", ValueType::kInt64), Column("const_c", ValueType::kInt64),
+         Column("for_c", ValueType::kInt64),
+         Column("const_s", ValueType::kVarChar), std::move(ci_col),
+         Column("raw_s", ValueType::kVarChar)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table,
+                          db_->GetTable(setup, "EncodedTlcsBatchTbl"));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          table
+              .Insert(setup.txn_,
+                      Row({Value(i), Value(int64_t{42}),
+                           Value(int64_t{10000 + (i % 500)}), Value("SAME"),
+                           Value((i % 2 == 0) ? "MiXeD" : "OTHER"),
+                           Value("unique_row_payload_" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  {
+    auto comp = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(comp, "EncodedTlcsBatchTbl"));
+    ASSERT_SUCCESS(comp.PreCommit());
+  }
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table,
+                        db_->GetTable(reader, "EncodedTlcsBatchTbl"));
+  ASSERT_NE(BuildLSTableStore(reader.txn_, table), nullptr);
+
+  std::vector<int64_t> all_for_keys;
+  for (int64_t k = 10000; k < 10500; ++k) {
+    all_for_keys.push_back(k);
+  }
+  const auto bypass_rf = MakeExactRf(all_for_keys);
+  bypass_rf->EnableDynamicBypass(/*sample_window=*/128,
+                                 /*max_useful_pass_rate=*/0.80);
+
+  StringRuntimeFilterBuilder ci_builder(/*case_insensitive=*/true);
+  ci_builder.Observe("mixed");
+  const auto ci_rf = ci_builder.Build();
+
+  StringRuntimeFilterBuilder const_builder(/*case_insensitive=*/false);
+  const_builder.Observe("SAME");
+  const auto const_rf = const_builder.Build();
+
+  const std::vector<IntegerPeekCompare> peeks{
+      {1, BinaryOperation::kEquals, 42}};
+  TableScanOptions opts;
+  opts.projection = std::vector<slot_t>{0};
+  opts.key_column = 2;
+  opts.runtime_filter = bypass_rf.get();
+  opts.runtime_filter_type = ValueType::kInt64;
+  opts.peek_compares = &peeks;
+
+  std::vector<RowPosition> ref_positions;
+  Iterator ref_it = table.BeginFullScan(reader.txn_, opts);
+  ref_it.AddVarcharRuntimeFilter(ci_rf.get(), 4);
+  ref_it.AddVarcharRuntimeFilter(const_rf.get(), 3);
+  const std::vector<int64_t> ref_ids =
+      DrainIntIds(&ref_it, 4096, false, true, &ref_positions);
+  EXPECT_EQ(ref_ids.size(), static_cast<size_t>(kRows / 2));
+  EXPECT_TRUE(bypass_rf->IsDynamicallyBypassed());
+  EXPECT_GT(bypass_rf->DynamicBypassSavedProbes(), 0U);
+  EXPECT_EQ(bypass_rf->RejectedRows(), 0U);
+
+  for (size_t batch_sz : {size_t{1}, size_t{7}, size_t{64}, size_t{1024}}) {
+    for (bool col_layout : {false, true}) {
+      for (bool cap_pos : {false, true}) {
+        const auto rf = MakeExactRf(all_for_keys);
+        TableScanOptions o = opts;
+        o.runtime_filter = rf.get();
+        Iterator it = table.BeginFullScan(reader.txn_, o);
+        it.AddVarcharRuntimeFilter(ci_rf.get(), 4);
+        it.AddVarcharRuntimeFilter(const_rf.get(), 3);
+        std::vector<RowPosition> pos;
+        const std::vector<int64_t> ids =
+            DrainIntIds(&it, batch_sz, col_layout, cap_pos, &pos);
+        EXPECT_EQ(ids, ref_ids);
+        if (cap_pos) {
+          EXPECT_EQ(pos, ref_positions);
+        }
+      }
+    }
+  }
+
+  std::unordered_set<int64_t> kf = {10, 20, 30, 2047, 2048, 2499};
+  TableScanOptions kf_opts;
+  kf_opts.projection = std::vector<slot_t>{0};
+  kf_opts.key_column = 0;
+  kf_opts.key_filter = &kf;
+  Iterator kf_it = table.BeginFullScan(reader.txn_, kf_opts);
+  EXPECT_EQ(DrainIntIds(&kf_it, 2),
+            (std::vector<int64_t>{10, 20, 30, 2047, 2048, 2499}));
+
+  const auto rf_a = MakeExactRf({2, 4, 6, 8, 10, 12});
+  const auto rf_b = MakeExactRf({8, 12, 14});
+  TableScanOptions rs_opts;
+  rs_opts.projection = std::vector<slot_t>{0};
+  rs_opts.key_column = 0;
+  rs_opts.runtime_filter = rf_a.get();
+  rs_opts.runtime_filter_type = ValueType::kInt64;
+  Iterator rs_it = table.BeginFullScan(reader.txn_, rs_opts);
+  TypedCellBatch b;
+  ASSERT_EQ(rs_it.DecodeNextTypedBatch(&b, 2), 2U);
+  EXPECT_EQ(b.cells[0], 2);
+  EXPECT_EQ(b.cells[1], 4);
+  rs_it.SetRuntimeFilter(rf_b.get(), 0, ValueType::kInt64);
+  ASSERT_TRUE(rs_it.IsValid());
+  EXPECT_EQ((*rs_it)[0].AsInt64(), 8);
+  ++rs_it;
+  ASSERT_TRUE(rs_it.IsValid());
+  EXPECT_EQ((*rs_it)[0].AsInt64(), 12);
+  ++rs_it;
+  EXPECT_EQ((*rs_it)[0].AsInt64(), 14);
+  ++rs_it;
+  EXPECT_FALSE(rs_it.IsValid());
+
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST_F(FullScanIteratorTest,
+       LSTableBatchedFilterRespectsMvccVisibilityForUncommittedAndDeletedRows) {
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema("MvccBatchTbl", {Column("id", ValueType::kInt64),
+                                         Column("v", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "MvccBatchTbl"));
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(setup.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  {
+    auto warm = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(warm, "MvccBatchTbl"));
+    ASSERT_NE(BuildLSTableStore(warm.txn_, table), nullptr);
+    ASSERT_SUCCESS(warm.Abort());
+  }
+
+  auto writer = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, wtable, db_->GetTable(writer, "MvccBatchTbl"));
+  ASSERT_TRUE(
+      wtable.Insert(writer.txn_, Row({Value(int64_t{6}), Value(int64_t{6})}))
+          .HasValue());
+  Iterator find_it = wtable.BeginFullScan(writer.txn_);
+  RowPosition del_pos;
+  while (find_it.IsValid()) {
+    if ((*find_it)[0].AsInt64() == 4) {
+      del_pos = find_it.Position();
+      break;
+    }
+    ++find_it;
+  }
+  ASSERT_TRUE(del_pos.IsValid());
+  ASSERT_SUCCESS(wtable.Delete(writer.txn_, del_pos));
+
+  const auto rf = MakeExactRf({2, 4, 6});
+  TableScanOptions opts;
+  opts.projection = std::vector<slot_t>{0};
+  opts.key_column = 0;
+  opts.runtime_filter = rf.get();
+  opts.runtime_filter_type = ValueType::kInt64;
+
+  auto ro = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, rtable, db_->GetTable(ro, "MvccBatchTbl"));
+  Iterator rit = rtable.BeginFullScan(ro.txn_, opts);
+  EXPECT_EQ(DrainIntIds(&rit, 16), (std::vector<int64_t>{2, 4, 6}));
+
+  Iterator wit = wtable.BeginFullScan(writer.txn_, opts);
+  EXPECT_EQ(DrainIntIds(&wit, 16), (std::vector<int64_t>{2, 6, 6}));
+
+  ASSERT_SUCCESS(ro.Abort());
+  ASSERT_SUCCESS(writer.Abort());
 }
 
 }  // namespace tinylamb
