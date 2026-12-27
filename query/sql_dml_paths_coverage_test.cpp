@@ -2455,6 +2455,87 @@ TEST_F(UnnestStructFieldTest, DeclaredFieldTypingSetOpWideningAndEmptyCtasMv) {
   EXPECT_EQ(mv_rows[0][2], Value("ok"));
 }
 
+TEST_F(UnnestStructFieldTest,
+       UnnamedArraySelectAsStructAndUnknownShapeStructUnnest) {
+  Query("CREATE TABLE t3 (id INT64, items ARRAY<STRUCT<k INT64, v INT64>>)");
+  Query(
+      "INSERT INTO t3 VALUES "
+      "(1, [STRUCT(7 AS k, 8 AS v), STRUCT(9 AS k, 10 AS v)])");
+  Query("CREATE TABLE t_src (a INT64, b INT64)");
+  Query("INSERT INTO t_src VALUES (1, 10), (2, 20)");
+
+  ExpectAll({
+      // ARRAY(SELECT AS STRUCT ...): 1-col, multi-col, WITH OFFSET, WHERE,
+      // UNION ALL.
+      {"SELECT * FROM UNNEST(ARRAY(SELECT AS STRUCT 7 AS k, 8 AS v))", "7,8"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT AS STRUCT 7 AS k))", "7"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT AS STRUCT 7 AS k, 8 AS v)) "
+       "WITH OFFSET AS o",
+       "7,8,0"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT AS STRUCT a AS k, b AS v "
+       "FROM t_src WHERE a > 1))",
+       "2,20"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT AS STRUCT 7 AS k, 8 AS v "
+       "UNION ALL SELECT AS STRUCT 9 AS k, 10 AS v)) ORDER BY 1",
+       "7,8;9,10"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT AS STRUCT 7 AS k, 8 AS v "
+       "UNION ALL SELECT 9, 10)) ORDER BY 1",
+       "7,8;9,10"},
+      // ARRAY_REVERSE / ARRAY_SLICE over struct arrays (unnamed & with `unnest`
+      // qualifier).
+      {"SELECT * FROM UNNEST(ARRAY_REVERSE([STRUCT(7 AS k, 8 AS v)]))", "7,8"},
+      {"SELECT t3.id, `unnest`.k, `unnest`.v FROM t3, "
+       "UNNEST(ARRAY_REVERSE(t3.items))",
+       "1,9,10;1,7,8"},
+      {"SELECT t3.id, u.k, u.v FROM t3, UNNEST(ARRAY_SLICE(t3.items, 1, 1)) "
+       "AS u",
+       "1,7,8"},
+      {"SELECT t3.id, u.k, u.v FROM t3, UNNEST(ARRAY_SLICE(t3.items, 2, 2)) "
+       "AS u",
+       "1,9,10"},
+      // Scalar unnamed UNNESTs remain intact.
+      {"SELECT * FROM UNNEST(ARRAY(SELECT 1))", "1"},
+      {"SELECT * FROM UNNEST(ARRAY_REVERSE([10, 20]))", "20;10"},
+      // Genuinely unknown-shape unnamed struct UNNEST (mismatched IF branches):
+      // `unnest`.k / `unnest`.v read the struct element, never NULL!
+      {"SELECT `unnest`.k, `unnest`.v FROM UNNEST(IF(TRUE, "
+       "[STRUCT(7 AS k, 8 AS v)], [STRUCT(9 AS x)]))",
+       "7,8"},
+      {"SELECT `unnest`.k, o FROM UNNEST(IF(TRUE, "
+       "[STRUCT(7 AS k, 8 AS v), STRUCT(11 AS k, 12 AS v)], "
+       "[STRUCT(9 AS x)])) WITH OFFSET AS o ORDER BY o",
+       "7,0;11,1"},
+  });
+
+  // SELECT * over ARRAY_SLICE(t3.items, 1, 1) expands struct fields [k, v].
+  const std::vector<Row> slice_star =
+      Query("SELECT * FROM t3, UNNEST(ARRAY_SLICE(t3.items, 1, 1))");
+  ASSERT_EQ(slice_star.size(), 1U);
+  ASSERT_EQ(slice_star[0].Count(), 4U);
+  EXPECT_EQ(slice_star[0][0], Value(1));
+  EXPECT_EQ(slice_star[0][2], Value(7));
+  EXPECT_EQ(slice_star[0][3], Value(8));
+
+  // Unnamed fields in ARRAY(SELECT AS STRUCT 7, 8) and genuinely unknown-shape
+  // SELECT * return the actual STRUCT element, never NULL.
+  const std::vector<Row> unnamed_as_struct =
+      Query("SELECT * FROM UNNEST(ARRAY(SELECT AS STRUCT 7, 8))");
+  ASSERT_EQ(unnamed_as_struct.size(), 1U);
+  ASSERT_EQ(unnamed_as_struct[0][0].type, ValueType::kStruct);
+  ASSERT_EQ(unnamed_as_struct[0][0].StructFields().size(), 2U);
+  EXPECT_EQ(unnamed_as_struct[0][0].StructFields()[0].second, Value(7));
+  EXPECT_EQ(unnamed_as_struct[0][0].StructFields()[1].second, Value(8));
+
+  const std::vector<Row> unknown_star = Query(
+      "SELECT * FROM UNNEST(IF(TRUE, [STRUCT(7 AS k, 8 AS v)], "
+      "[STRUCT(9 AS x)])) WITH OFFSET AS o");
+  ASSERT_EQ(unknown_star.size(), 1U);
+  ASSERT_EQ(unknown_star[0][0].type, ValueType::kStruct);
+  EXPECT_EQ(unknown_star[0][0].StructFields()[0].second, Value(7));
+  EXPECT_EQ(unknown_star[0][0].StructFields()[1].second, Value(8));
+  EXPECT_EQ(unknown_star[0][1], Value(0));
+}
+
 TEST_F(ParenthesizedJoinScopeTest, UsingRejectsColumnsEitherSideLacks) {
   ExpectAll({
       {"SELECT * FROM a JOIN t USING (id)", "1,10"},

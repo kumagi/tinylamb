@@ -294,6 +294,30 @@ TEST(UnnestExecutorSlotIsolationTest,
   EXPECT_TRUE(null_batch.RowAt(0)[0].IsNull());
   EXPECT_EQ(null_batch.RowAt(0)[1], Value(0));
 
+  // Unnamed unknown-shape struct UNNEST (`alias == "unnest"`, planned schema
+  // `[unnest]` or `[unnest, o]`) synthesizes the STRUCT element rather than
+  // NULL even when UnnestStructElements omits `keep_element` (including a
+  // 1-field struct whose field happens to be named "unnest").
+  for (const Value& test_arr : {
+           arr,
+           Value::Array({Value::Struct({{"unnest", Value(77)}})},
+                        "STRUCT<unnest INT64>"),
+       }) {
+    auto u_child =
+        std::make_shared<ConstantExecutor>(std::vector<Row>{Row({})});
+    const Schema unnamed_plan(
+        "unnest", {Column(ColumnName("unnest", "unnest"), ValueType::kNull),
+                   Column(ColumnName("unnest", "o"), ValueType::kInt64)});
+    UnnestExecutor u_exec(tx, Schema(), u_child, ConstantValueExp(test_arr),
+                          "unnest", "o", /*left_outer=*/false, unnamed_plan);
+    DataChunk u_batch;
+    ASSERT_EQ(u_exec.NextBatch(&u_batch), test_arr.ArrayElements().size());
+    for (size_t i = 0; i < test_arr.ArrayElements().size(); ++i) {
+      EXPECT_EQ(u_batch.RowAt(i)[0], test_arr.ArrayElements()[i]);
+      EXPECT_EQ(u_batch.RowAt(i)[1], Value(static_cast<int64_t>(i)));
+    }
+  }
+
   ASSERT_SUCCESS(tx.Abort());
   db->DeleteAll();
 }
