@@ -2150,6 +2150,90 @@ TEST_F(UnnestStructFieldTest,
   }
 }
 
+TEST_F(UnnestStructFieldTest,
+       NestedStructDottedPathsPreserveCollidingVisibleColumns) {
+  Query(
+      "CREATE TABLE tn2 (id INT64, "
+      "items ARRAY<STRUCT<sub STRUCT<k INT64, v STRING>, id INT64>>)");
+  Query(
+      "INSERT INTO tn2 VALUES "
+      "(1, [STRUCT(STRUCT(20 AS k, 'b' AS v) AS sub, 100 AS id), "
+      "     STRUCT(STRUCT(10 AS k, 'a' AS v) AS sub, 200 AS id)]), "
+      "(2, [STRUCT(CAST(NULL AS STRUCT<k INT64, v STRING>) AS sub, "
+      "     300 AS id)])");
+  Query(
+      "CREATE TABLE tn3 (id INT64, "
+      "items ARRAY<STRUCT<a STRUCT<b STRUCT<c INT64>>, id INT64>>)");
+  Query(
+      "INSERT INTO tn3 VALUES "
+      "(1, [STRUCT(STRUCT(STRUCT(42 AS c) AS b) AS a, 10 AS id), "
+      "     STRUCT(STRUCT(STRUCT(7 AS c) AS b) AS a, 20 AS id)])");
+
+  ExpectAll({
+      // Hidden ORDER BY with colliding alias `AS k` and `WITH OFFSET AS k/v`.
+      {"SELECT u.sub.k, tn2.id AS k FROM tn2, UNNEST(tn2.items) AS u "
+       "ORDER BY u.id",
+       "20,1;10,1;NULL,2"},
+      {"SELECT u.sub.k, k FROM tn2, UNNEST(tn2.items) AS u WITH OFFSET AS k "
+       "ORDER BY tn2.id, k",
+       "20,0;10,1;NULL,0"},
+      // DISTINCT and LIMIT over hidden ORDER BY.
+      {"SELECT DISTINCT u.sub.k, tn2.id AS k FROM tn2, UNNEST(tn2.items) AS u "
+       "ORDER BY u.id",
+       "20,1;10,1;NULL,2"},
+      {"SELECT u.sub.k, tn2.id AS k FROM tn2, UNNEST(tn2.items) AS u "
+       "ORDER BY u.id LIMIT 2",
+       "20,1;10,1"},
+      // Derived tables keep both colliding columns and expose trailing name.
+      {"SELECT * FROM (SELECT u.sub.k, tn2.id AS k FROM tn2, "
+       "UNNEST(tn2.items) AS u ORDER BY u.id) q",
+       "20,1;10,1;NULL,2"},
+      {"SELECT k FROM (SELECT u.sub.k FROM tn2, UNNEST(tn2.items) AS u) q "
+       "ORDER BY k NULLS LAST",
+       "10;20;NULL"},
+      // Duplicate dotted field projection with hidden ORDER BY.
+      {"SELECT u.sub.k, u.sub.k FROM tn2, UNNEST(tn2.items) AS u "
+       "ORDER BY u.id",
+       "20,20;10,10;NULL,NULL"},
+      // GROUP BY dotted path and derived table over grouped dotted path.
+      {"SELECT u.sub.k, tn2.id AS k, COUNT(*) FROM tn2, UNNEST(tn2.items) AS u "
+       "GROUP BY u.sub.k, tn2.id ORDER BY 1 NULLS LAST",
+       "10,1,1;20,1,1;NULL,2,1"},
+      {"SELECT k, cnt FROM (SELECT u.sub.k, COUNT(*) AS cnt FROM tn2, "
+       "UNNEST(tn2.items) AS u GROUP BY u.sub.k) q ORDER BY k NULLS LAST",
+       "10,1;20,1;NULL,1"},
+      // 3-level nested path u.a.b.c with colliding alias and offset.
+      {"SELECT u.a.b.c, tn3.id AS c FROM tn3, UNNEST(tn3.items) AS u "
+       "ORDER BY u.id",
+       "42,1;7,1"},
+      {"SELECT u.a.b.c, c FROM tn3, UNNEST(tn3.items) AS u WITH OFFSET AS c "
+       "ORDER BY tn3.id, c",
+       "42,0;7,1"},
+      // Explicit dotted alias colliding with unqualified column in hidden sort.
+      {"SELECT tn2.id AS `sub.k`, tn2.id + 10 AS k FROM tn2, "
+       "UNNEST(tn2.items) AS u ORDER BY u.id",
+       "1,11;1,11;2,12"},
+      {"SELECT * FROM (SELECT tn2.id AS `sub.k`, tn2.id + 10 AS k FROM tn2, "
+       "UNNEST(tn2.items) AS u ORDER BY u.id) q",
+       "1,11;1,11;2,12"},
+  });
+
+  // String field + colliding WITH OFFSET AS v.
+  const std::vector<Row> v_rows = Query(
+      "SELECT u.sub.k, u.sub.v, v FROM tn2, UNNEST(tn2.items) AS u "
+      "WITH OFFSET AS v ORDER BY tn2.id, v");
+  ASSERT_EQ(v_rows.size(), 3U);
+  EXPECT_EQ(v_rows[0][0], Value(20));
+  EXPECT_EQ(v_rows[0][1], Value("b"));
+  EXPECT_EQ(v_rows[0][2], Value(0));
+  EXPECT_EQ(v_rows[1][0], Value(10));
+  EXPECT_EQ(v_rows[1][1], Value("a"));
+  EXPECT_EQ(v_rows[1][2], Value(1));
+  EXPECT_TRUE(v_rows[2][0].IsNull());
+  EXPECT_TRUE(v_rows[2][1].IsNull());
+  EXPECT_EQ(v_rows[2][2], Value(0));
+}
+
 TEST_F(ParenthesizedJoinScopeTest, UsingRejectsColumnsEitherSideLacks) {
   ExpectAll({
       {"SELECT * FROM a JOIN t USING (id)", "1,10"},
