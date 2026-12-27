@@ -61,10 +61,11 @@ TEST(FastLanesBitpackTest, AllBitWidths1To64SimdMatchesScalarAndGather) {
     }
 
     for (const uint64_t base_u :
-         {static_cast<uint64_t>(int64_t{-1000000}),
+         {uint64_t{0}, static_cast<uint64_t>(int64_t{-1000000}),
           static_cast<uint64_t>(std::numeric_limits<int64_t>::min()),
           static_cast<uint64_t>(std::numeric_limits<int64_t>::max())}) {
-      for (const uint64_t stride : {uint64_t{1}, uint64_t{7}}) {
+      for (const uint64_t stride :
+           {uint64_t{0}, uint64_t{1}, uint64_t{7}, (uint64_t{1} << 33U) | 5U}) {
         fastlanes::UnpackTile1024ForI64(packed.data(), bw, base_u, stride,
                                         simd_out.data());
         fastlanes::UnpackTile1024ForI64Scalar(packed.data(), bw, base_u, stride,
@@ -86,6 +87,42 @@ TEST(FastLanesBitpackTest, AllBitWidths1To64SimdMatchesScalarAndGather) {
                 deltas[i])
           << "gather bw=" << bw << " i=" << i;
     }
+  }
+}
+
+TEST(FastLanesBitpackTest, DispatchedUnpackHandlesInvalidWidthsAndUnaligned) {
+  std::array<int64_t, fastlanes::kTileSize + 1U> simd_buf{};
+  std::array<int64_t, fastlanes::kTileSize + 1U> scalar_buf{};
+  simd_buf.fill(0x123456789ABCDEFLL);
+  scalar_buf.fill(0x123456789ABCDEFLL);
+
+  fastlanes::UnpackTile1024ForI64(nullptr, 0U, 99ULL, 1ULL, simd_buf.data());
+  fastlanes::UnpackTile1024ForI64(nullptr, 65U, 99ULL, 1ULL, simd_buf.data());
+  fastlanes::UnpackTile1024ForI64Scalar(nullptr, 0U, 99ULL, 1ULL,
+                                        scalar_buf.data());
+  fastlanes::UnpackTile1024ForI64Scalar(nullptr, 65U, 99ULL, 1ULL,
+                                        scalar_buf.data());
+  EXPECT_EQ(simd_buf, scalar_buf);
+
+  std::array<uint64_t, fastlanes::kTileSize> deltas{};
+  for (uint32_t bw : {1U, 7U, 13U, 31U, 32U, 33U, 49U, 63U, 64U}) {
+    const uint64_t mask =
+        (bw == 64U) ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1ULL);
+    for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
+      const uint64_t pat = (i % 4U == 0U)   ? 0ULL
+                           : (i % 4U == 1U) ? 0x5555555555555555ULL
+                           : (i % 4U == 2U) ? 0xAAAAAAAAAAAAAAAAULL
+                                            : (uint64_t{1} << (i % bw));
+      deltas[i] = pat & mask;
+    }
+    std::vector<uint8_t> packed(fastlanes::TileByteSize(bw) + 3U, 0xEEU);
+    fastlanes::PackTile1024U64(deltas.data(), bw, packed.data() + 3U);
+
+    fastlanes::UnpackTile1024ForI64(packed.data() + 3U, bw, 42ULL, 3ULL,
+                                    simd_buf.data() + 1U);
+    fastlanes::UnpackTile1024ForI64Scalar(packed.data() + 3U, bw, 42ULL, 3ULL,
+                                          scalar_buf.data() + 1U);
+    ASSERT_EQ(simd_buf, scalar_buf) << "bw=" << bw;
   }
 }
 
