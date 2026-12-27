@@ -1634,4 +1634,111 @@ TEST_F(SqlPipeInputTest, JoinUsingAfterWhereGateWorksAndRepeatedStillFails) {
   }
 }
 
+TEST_F(SqlSubqueryShapesCoverageTest,
+       IndexOnlyScanPreservesBinaryCollationTag) {
+  auto run_status = [&](const std::string& sql, std::string* err_out) {
+    StatusOr<QueryResult> res = engine_->Execute(*context_, sql);
+    if (!res.HasValue()) {
+      *err_out = engine_->LastError();
+      return res.GetStatus();
+    }
+    QueryResult qr = res.MoveValue();
+    (void)qr.Collect();
+    if (!qr.GetStatus().ok()) {
+      *err_out = qr.GetStatus().GetMessage();
+    }
+    return qr.GetStatus();
+  };
+  auto explain_text = [&](const std::string& sql) {
+    const auto rows = Query("EXPLAIN " + sql);
+    std::string text;
+    for (const Row& r : rows) {
+      if (!text.empty()) {
+        text += "\n";
+      }
+      text += r[0].AsString();
+    }
+    return text;
+  };
+
+  Query("CREATE TABLE b_bin (id INT64, k STRING COLLATE 'binary')");
+  Query("CREATE TABLE b_ci (id INT64, k STRING COLLATE 'und:ci')");
+  Query("CREATE TABLE b_none (id INT64, k STRING)");
+  Query("INSERT INTO b_bin VALUES (1, 'A'), (2, 'a'), (3, NULL)");
+  Query("INSERT INTO b_ci VALUES (1, 'A'), (2, 'a'), (3, NULL)");
+  Query("INSERT INTO b_none VALUES (1, 'A'), (2, 'a'), (3, NULL)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  const std::string q_join = "SELECT b.k FROM b_bin b JOIN b_ci c ON b.k = c.k";
+  const std::string q_in =
+      "SELECT k FROM b_ci WHERE k IN (SELECT k FROM b_bin)";
+  const std::string q_union =
+      "SELECT k FROM b_bin UNION ALL SELECT k FROM b_ci ORDER BY k";
+
+  std::string err_no_idx[3];
+  ASSERT_FALSE(run_status(q_join, &err_no_idx[0]).ok());
+  ASSERT_FALSE(run_status(q_in, &err_no_idx[1]).ok());
+  ASSERT_FALSE(run_status(q_union, &err_no_idx[2]).ok());
+
+  Query("CREATE INDEX idx_bin ON b_bin (k)");
+  Query("CREATE INDEX idx_ci ON b_ci (k)");
+  Query("CREATE INDEX idx_none ON b_none (k)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  EXPECT_NE(explain_text(q_join).find("IndexOnlyScan"), std::string::npos)
+      << explain_text(q_join);
+
+  std::string err_idx[3];
+  EXPECT_FALSE(run_status(q_join, &err_idx[0]).ok());
+  EXPECT_FALSE(run_status(q_in, &err_idx[1]).ok());
+  EXPECT_FALSE(run_status(q_union, &err_idx[2]).ok());
+  EXPECT_NE(err_idx[0].find("Collation conflict"), std::string::npos)
+      << err_idx[0];
+  EXPECT_NE(err_idx[1].find("Collation conflict"), std::string::npos)
+      << err_idx[1];
+  EXPECT_NE(err_idx[2].find("incompatible collations"), std::string::npos)
+      << err_idx[2];
+
+  // NULL, untagged, and `und:ci` keys must not be mis-tagged as `binary`.
+  const auto null_rows = Query("SELECT k FROM b_bin WHERE k IS NULL");
+  ASSERT_EQ(null_rows.size(), 1U);
+  EXPECT_TRUE(null_rows[0][0].IsNull());
+  EXPECT_EQ(null_rows[0][0].Collation(), 0U);
+  EXPECT_EQ(Query("SELECT n.k FROM b_none n JOIN b_ci c ON n.k = c.k").size(),
+            4U);
+  EXPECT_EQ(Query("SELECT k FROM b_ci WHERE k = 'A'").size(), 2U);
+
+  // Composite indexes `(k, id)` and `(id, k)` preserve `binary` only on `k`.
+  Query("CREATE TABLE b_comp1 (k STRING COLLATE 'binary', id INT64)");
+  Query("CREATE TABLE b_comp2 (id INT64, k STRING COLLATE 'binary')");
+  Query("INSERT INTO b_comp1 VALUES ('A', 1), ('a', 2), (NULL, 3)");
+  Query("INSERT INTO b_comp2 VALUES (1, 'A'), (2, 'a'), (3, NULL)");
+  Query("CREATE INDEX idx_comp1 ON b_comp1 (k, id)");
+  Query("CREATE INDEX idx_comp2 ON b_comp2 (id, k)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  for (const std::string& q : {
+           std::string("SELECT b.k FROM b_comp1 b JOIN b_ci c ON b.k = c.k"),
+           std::string("SELECT b.k FROM b_comp2 b JOIN b_ci c ON b.k = c.k"),
+       }) {
+    SCOPED_TRACE(q);
+    EXPECT_NE(explain_text(q).find("IndexOnlyScan"), std::string::npos)
+        << explain_text(q);
+    std::string err;
+    EXPECT_FALSE(run_status(q, &err).ok());
+    EXPECT_NE(err.find("Collation conflict"), std::string::npos) << err;
+  }
+
+  // Uncommitted insert installs a page version chain, forcing `iter_->GetKey()`
+  // fallback in IndexOnlyScan instead of TryReadIndexOnly.
+  Query("INSERT INTO b_bin VALUES (4, 'B')");
+  std::string err_fallback;
+  EXPECT_FALSE(run_status(q_join, &err_fallback).ok());
+  EXPECT_NE(err_fallback.find("Collation conflict"), std::string::npos)
+      << err_fallback;
+}
+
 }  // namespace tinylamb
