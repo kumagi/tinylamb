@@ -1,14 +1,19 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/unnest.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
@@ -69,24 +74,108 @@ Status CoerceElementsToDeclaredType(Value* array_val) {
   return Status::kSuccess;
 }
 
-// Re-projects unnested rows onto `plan_schema` by column name so per-row
-// NULL-vs-struct decoding cannot cause width mismatches.
+bool MatchesUnnestSlot(std::string_view name, std::string_view base,
+                       std::string_view suffix) {
+  if (IdentifierEquals(name, base)) {
+    return true;
+  }
+  if (name.size() < base.size() + suffix.size() ||
+      !IdentifierEquals(name.substr(0, base.size()), base) ||
+      !IdentifierEquals(name.substr(base.size(), suffix.size()), suffix)) {
+    return false;
+  }
+  const std::string_view tail = name.substr(base.size() + suffix.size());
+  return std::ranges::all_of(
+      tail, [](unsigned char ch) { return std::isdigit(ch) != 0; });
+}
+
+struct UnnestSlotPositions {
+  std::optional<size_t> element;
+  std::optional<size_t> offset;
+};
+
+UnnestSlotPositions LocateUnnestSlots(const Schema& schema,
+                                      std::string_view elem_alias,
+                                      std::string_view offset_alias,
+                                      bool from_relation) {
+  UnnestSlotPositions pos;
+  const size_t n = schema.ColumnCount();
+  if (n == 0) {
+    return pos;
+  }
+  if (!offset_alias.empty() &&
+      (from_relation || MatchesUnnestSlot(schema.GetColumn(n - 1).Name().name,
+                                          offset_alias, "$offset"))) {
+    pos.offset = n - 1;
+  }
+  const size_t values = pos.offset ? *pos.offset : n;
+  if (values == 0) {
+    return pos;
+  }
+  if (values == 1) {
+    if (MatchesUnnestSlot(schema.GetColumn(0).Name().name, elem_alias,
+                          "$elem")) {
+      pos.element = 0;
+    }
+    return pos;
+  }
+  const bool keep_element = !elem_alias.empty() && elem_alias != "unnest";
+  if (!keep_element) {
+    return pos;
+  }
+  // UnnestProtoElements emits the element first followed by dotted fields;
+  // UnnestStructElements emits fields first followed by the element (before any
+  // offset).
+  bool is_proto = IdentifierEquals(schema.GetColumn(0).Name().name, elem_alias);
+  for (size_t i = 1; is_proto && i < values; ++i) {
+    const std::string_view cname = schema.GetColumn(i).Name().name;
+    is_proto = cname.size() > elem_alias.size() + 1 &&
+               cname[elem_alias.size()] == '.' &&
+               IdentifierEquals(cname.substr(0, elem_alias.size()), elem_alias);
+  }
+  if (is_proto) {
+    pos.element = 0;
+  } else if (MatchesUnnestSlot(schema.GetColumn(values - 1).Name().name,
+                               elem_alias, "$elem")) {
+    pos.element = values - 1;
+  }
+  return pos;
+}
+
+// Re-projects unnested rows onto `plan_schema` by column name, while matching
+// the element and WITH OFFSET slots by positional role so a struct field with a
+// matching name never overwrites either slot.
 std::vector<Row> AlignRowsToSchema(const Schema& plan_schema,
                                    const Schema& rel_schema,
-                                   std::vector<Row> rows) {
-  std::vector<Column> columns;
-  columns.reserve(rel_schema.ColumnCount());
-  for (size_t i = 0; i < rel_schema.ColumnCount(); ++i) {
-    columns.emplace_back(
-        ColumnName(plan_schema.Name(), rel_schema.GetColumn(i).Name().name),
-        rel_schema.GetColumn(i).Type());
-  }
-  const Schema qualified(plan_schema.Name(), std::move(columns));
+                                   std::vector<Row> rows,
+                                   std::string_view elem_alias,
+                                   std::string_view offset_alias) {
+  const UnnestSlotPositions plan_slots = LocateUnnestSlots(
+      plan_schema, elem_alias, offset_alias, /*from_relation=*/false);
+  const UnnestSlotPositions rel_slots = LocateUnnestSlots(
+      rel_schema, elem_alias, offset_alias, /*from_relation=*/true);
   std::vector<int> offsets;
   offsets.reserve(plan_schema.ColumnCount());
   bool identity = plan_schema.ColumnCount() == rel_schema.ColumnCount();
   for (size_t i = 0; i < plan_schema.ColumnCount(); ++i) {
-    const int offset = qualified.Offset(plan_schema.GetColumn(i).Name());
+    int offset = -1;
+    if (plan_slots.offset && i == *plan_slots.offset) {
+      offset = rel_slots.offset ? static_cast<int>(*rel_slots.offset) : -1;
+    } else if (plan_slots.element && i == *plan_slots.element) {
+      offset = rel_slots.element ? static_cast<int>(*rel_slots.element) : -1;
+    } else {
+      const std::string_view target = plan_schema.GetColumn(i).Name().name;
+      for (size_t j = 0; j < rel_schema.ColumnCount(); ++j) {
+        if ((rel_slots.offset && j == *rel_slots.offset) ||
+            (rel_slots.element && j == *rel_slots.element)) {
+          continue;
+        }
+        if (IdentifierEquals(rel_schema.GetColumn(j).Name().name, target)) {
+          offset = static_cast<int>(j);
+          break;
+        }
+      }
+    }
     if (offset < 0 || std::cmp_not_equal(offset, i)) {
       identity = false;
     }
@@ -195,7 +284,8 @@ bool UnnestExecutor::NextRow(Row* dst, RowPosition* rp) {
     }
     current_unnested_rows_ =
         output_schema_.ColumnCount() > 0
-            ? AlignRowsToSchema(output_schema_, rel.schema, std::move(unnested))
+            ? AlignRowsToSchema(output_schema_, rel.schema, std::move(unnested),
+                                source.alias, source.offset_alias)
             : std::move(unnested);
     if (current_unnested_rows_.empty() && left_outer_) {
       // Width is size_t (not slot_t) so schemas wider than 65535 columns don't

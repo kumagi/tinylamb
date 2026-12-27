@@ -2318,12 +2318,27 @@ Relation UnnestStructElements(const SelectSource& source, const Str& col_name,
   for (const auto& [fname, ftype] : fields) {
     cols.emplace_back(fname, ftype);
   }
+  const auto unique_slot = [&](const Str& base, SV suffix) {
+    const auto taken = [&](SV candidate) {
+      return rg::any_of(cols, [&](const Column& c) {
+        return IdentifierEquals(c.Name().name, candidate);
+      });
+    };
+    if (!taken(base)) {
+      return base;
+    }
+    Str slot = base + Str(suffix);
+    for (size_t n = 2; taken(slot); ++n) {
+      slot = base + Str(suffix) + std::to_string(n);
+    }
+    return slot;
+  };
   if (keep_element) {
-    cols.emplace_back(col_name,
+    cols.emplace_back(unique_slot(col_name, "$elem"),
                       elem_type == VT::kStruct ? VT::kStruct : VT::kVarChar);
   }
   if (!source.offset_alias.empty()) {
-    cols.emplace_back(source.offset_alias, VT::kInt64);
+    cols.emplace_back(unique_slot(source.offset_alias, "$offset"), VT::kInt64);
   }
   result.schema = Schema("", std::move(cols));
   for (size_t r = 0; r < parsed_rows.size(); ++r) {

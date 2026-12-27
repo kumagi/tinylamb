@@ -1302,6 +1302,155 @@ TEST_F(UnnestStructFieldTest, StarExpandsStructElementsIntoFields) {
   });
 }
 
+TEST_F(UnnestStructFieldTest, AliasAndOffsetCollideWithStructFields) {
+  Query("CREATE TABLE t3 (id INT64, items ARRAY<STRUCT<k INT64, v INT64>>)");
+  Query(
+      "INSERT INTO t3 VALUES "
+      "(1, [STRUCT(7 AS k, 8 AS v), STRUCT(9 AS k, 10 AS v)]), "
+      "(2, []), "
+      "(3, NULL)");
+
+  ExpectAll({
+      // Pattern 1: LEFT JOIN ... ON with alias matching a struct field.
+      {"SELECT t3.id, k.k, k.v FROM t3 LEFT JOIN UNNEST(t3.items) AS k "
+       "ON k.v > 0 WHERE t3.id = 1 ORDER BY k.k",
+       "1,7,8;1,9,10"},
+      {"SELECT t3.id, k.k, k.v FROM t3 LEFT JOIN UNNEST(t3.items) AS k "
+       "ON k.k > 7 ORDER BY t3.id, k.k",
+       "1,9,10;2,NULL,NULL;3,NULL,NULL"},
+      {"SELECT t3.id, k.k, k.v FROM t3 LEFT JOIN UNNEST(t3.items) AS k "
+       "ON k.v > 99 WHERE t3.id = 1",
+       "1,NULL,NULL"},
+      // Pattern 2: LEFT JOIN ... ON with WITH OFFSET matching a struct field.
+      {"SELECT t3.id, u.k, u.v, v FROM t3 LEFT JOIN UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ON v = 0 WHERE t3.id = 1",
+       "1,7,8,0"},
+      {"SELECT t3.id, u.k, u.v, v FROM t3 LEFT JOIN UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ON u.v = 10 WHERE t3.id = 1",
+       "1,9,10,1"},
+      {"SELECT t3.id, u.k, u.v, v FROM t3 LEFT JOIN UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ON v = 99 WHERE t3.id = 1",
+       "1,NULL,NULL,NULL"},
+      // Both alias and WITH OFFSET collide simultaneously (and case-folded).
+      {"SELECT t3.id, k.k, k.v, v FROM t3 LEFT JOIN UNNEST(t3.items) AS K "
+       "WITH OFFSET AS V ON k.k = 9 AND v = 1 WHERE t3.id = 1",
+       "1,9,10,1"},
+      // Pattern 3: comma join and INNER JOIN with alias/offset collisions.
+      {"SELECT t3.id, k.k, k.v FROM t3, UNNEST(t3.items) AS k ORDER BY k.k",
+       "1,7,8;1,9,10"},
+      {"SELECT t3.id, u.k, u.v, v FROM t3, UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ORDER BY 4",
+       "1,7,8,0;1,9,10,1"},
+      {"SELECT t3.id, u.k, v FROM t3, UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ORDER BY v",
+       "1,7,0;1,9,1"},
+      {"SELECT t3.id, k.k, k.v, v FROM t3, UNNEST(t3.items) AS k "
+       "WITH OFFSET AS v WHERE k.k = 7 AND v = 0",
+       "1,7,8,0"},
+      {"SELECT t3.id, SUM(k.k), SUM(k.v) FROM t3, UNNEST(t3.items) AS k "
+       "GROUP BY t3.id",
+       "1,16,18"},
+      {"SELECT t3.id, SUM(u.v), SUM(v) FROM t3, UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v GROUP BY t3.id",
+       "1,18,1"},
+      {"SELECT t3.id, k.k, ROW_NUMBER() OVER (ORDER BY k.k DESC) AS rn "
+       "FROM t3, UNNEST(t3.items) AS k ORDER BY rn",
+       "1,9,1;1,7,2"},
+      {"SELECT t3.id, u.v, v, ROW_NUMBER() OVER (ORDER BY v DESC) AS rn "
+       "FROM t3, UNNEST(t3.items) AS u WITH OFFSET AS v ORDER BY rn",
+       "1,10,1,1;1,8,0,2"},
+      // Pattern 4: constant array (standalone and joined/lifted).
+      {"SELECT k.k, k.v FROM UNNEST([STRUCT(7 AS k, 8 AS v), "
+       "STRUCT(9 AS k, 10 AS v)]) AS k ORDER BY k.k",
+       "7,8;9,10"},
+      {"SELECT u.k, u.v, v FROM UNNEST([STRUCT(7 AS k, 8 AS v), "
+       "STRUCT(9 AS k, 10 AS v)]) AS u WITH OFFSET AS v ORDER BY 3",
+       "7,8,0;9,10,1"},
+      {"SELECT k.k, k.v, v FROM UNNEST([STRUCT(7 AS k, 8 AS v)]) AS k "
+       "WITH OFFSET AS v",
+       "7,8,0"},
+      {"SELECT t3.id, k.k, k.v FROM t3 LEFT JOIN "
+       "UNNEST([STRUCT(7 AS k, 8 AS v)]) AS k ON k.v > 0 "
+       "WHERE t3.id = 1",
+       "1,7,8"},
+      {"SELECT t3.id, u.k, u.v, v FROM t3 LEFT JOIN "
+       "UNNEST([STRUCT(7 AS k, 8 AS v), STRUCT(9 AS k, 10 AS v)]) AS u "
+       "WITH OFFSET AS v ON v = 0 WHERE t3.id = 1",
+       "1,7,8,0"},
+      {"SELECT t3.id, u.k, u.v, v FROM t3 LEFT JOIN "
+       "UNNEST([STRUCT(7 AS k, 8 AS v), STRUCT(9 AS k, 10 AS v)]) AS u "
+       "WITH OFFSET AS v ON u.v = 10 WHERE t3.id = 1",
+       "1,9,10,1"},
+      // Pattern 5: SELECT * and SELECT k.* / u.* and EXCEPT/REPLACE.
+      {"SELECT * FROM UNNEST([STRUCT(7 AS k, 8 AS v)]) AS k", "7,8"},
+      {"SELECT k.* FROM UNNEST([STRUCT(7 AS k, 8 AS v)]) AS k", "7,8"},
+      {"SELECT * FROM UNNEST([STRUCT(7 AS k, 8 AS v)]) AS u WITH OFFSET AS v",
+       "7,8,0"},
+      {"SELECT * EXCEPT (v) FROM UNNEST([STRUCT(7 AS k, 8 AS v)]) AS u "
+       "WITH OFFSET AS v",
+       "7"},
+      {"SELECT * REPLACE (99 AS v) FROM UNNEST([STRUCT(7 AS k, 8 AS v)]) AS u "
+       "WITH OFFSET AS v",
+       "7,99,99"},
+      {"SELECT * EXCEPT (items) FROM t3, UNNEST(t3.items) AS k ORDER BY k",
+       "1,7,8;1,9,10"},
+      {"SELECT t3.id, k.* FROM t3, UNNEST(t3.items) AS k ORDER BY k.k",
+       "1,7,8;1,9,10"},
+      {"SELECT t3.id, k.* FROM t3 LEFT JOIN UNNEST(t3.items) AS k ON k.v > 0 "
+       "WHERE t3.id = 1 ORDER BY k.k",
+       "1,7,8;1,9,10"},
+      {"SELECT * EXCEPT (items) FROM t3, UNNEST(t3.items) AS u "
+       "WITH OFFSET AS v ORDER BY v",
+       "1,7,8,0;1,9,10,1"},
+      {"SELECT t3.id, k.* FROM t3, UNNEST(t3.items) AS k WITH OFFSET AS v "
+       "ORDER BY v",
+       "1,7,8,0;1,9,10,1"},
+      {"SELECT * EXCEPT (items) FROM t3 LEFT JOIN "
+       "UNNEST([STRUCT(7 AS k, 8 AS v)]) AS u WITH OFFSET AS v ON v = 0 "
+       "WHERE t3.id = 1",
+       "1,7,8,0"},
+      {"SELECT k.* REPLACE (k.k + 1 AS k) FROM t3, UNNEST(t3.items) AS k "
+       "ORDER BY 1",
+       "8,8;10,10"},
+      {"SELECT * EXCEPT (items) FROM f JOIN t3 USING (id), UNNEST(t3.items) "
+       "AS u WITH OFFSET AS v ORDER BY v",
+       "1,7,8,0;1,9,10,1"},
+  });
+
+  // Output column names never leak internal $elem / $offset slot suffixes.
+  SqlEngine engine(*database_);
+  for (const auto& [sql, expected_names] :
+       std::vector<std::pair<std::string, std::vector<std::string>>>{
+           {"SELECT * FROM UNNEST([STRUCT(7 AS k, 8 AS v)]) AS u "
+            "WITH OFFSET AS v",
+            {"k", "v", "v"}},
+           {"SELECT * EXCEPT (items) FROM t3, UNNEST(t3.items) AS u "
+            "WITH OFFSET AS v ORDER BY v",
+            {"id", "k", "v", "v"}},
+       }) {
+    RunSql(&engine, context_.get(), sql);
+    EXPECT_EQ(engine.ResultColumnNames(), expected_names) << sql;
+  }
+
+  // A bare name shared with another FROM relation remains ambiguous even when
+  // the UNNEST element or offset slot is isolated internally.
+  Query(
+      "CREATE TABLE t3_dup (k INT64, v INT64, "
+      "items ARRAY<STRUCT<k INT64, v INT64>>)");
+  Query("INSERT INTO t3_dup VALUES (1, 2, [STRUCT(7 AS k, 8 AS v)])");
+  for (const std::string& sql : {
+           "SELECT k FROM t3_dup, UNNEST(t3_dup.items) AS k",
+           "SELECT v FROM t3_dup, UNNEST(t3_dup.items) AS u WITH OFFSET AS v",
+           "SELECT v FROM t3_dup LEFT JOIN "
+           "UNNEST([STRUCT(7 AS k, 8 AS v)]) AS u WITH OFFSET AS v ON v = 0",
+       }) {
+    const auto res = engine.Execute(*context_, sql);
+    ASSERT_FALSE(res.HasValue()) << sql;
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kAmbiguousQuery)
+        << sql << ": " << res.GetStatus().GetMessage();
+  }
+}
+
 TEST_F(ParenthesizedJoinScopeTest, UsingRejectsColumnsEitherSideLacks) {
   ExpectAll({
       {"SELECT * FROM a JOIN t USING (id)", "1,10"},
