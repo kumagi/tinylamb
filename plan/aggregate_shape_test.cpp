@@ -1733,4 +1733,359 @@ TEST_F(AggregateShapeTest, EagerAggStarJoinSumAvgExactnessAndOocSpill) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST_F(AggregateShapeTest, EagerAggTwoSidedSqlParityOverflowNullsAndSpill) {
+  TransactionContext setup = database_->BeginContext();
+  SqlEngine engine(*database_);
+  auto run_status = [&](TransactionContext& ctx, const std::string& sql,
+                        std::vector<Row>* out) -> Status {
+    StatusOr<Executor> exec = engine.Prepare(ctx, sql);
+    if (!exec.HasValue()) return exec.GetStatus();
+    Row row;
+    while (exec.Value()->Next(&row, nullptr)) {
+      out->push_back(row);
+      row = Row();
+    }
+    return exec.Value()->GetStatus();
+  };
+  auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    std::vector<Row> out;
+    const Status st = run_status(ctx, sql, &out);
+    EXPECT_EQ(st, Status::kSuccess) << sql << " -> " << engine.LastError();
+    return out;
+  };
+  auto explain_of = [&](TransactionContext& ctx, const std::string& sql) {
+    std::string text;
+    for (const Row& r : run(ctx, "EXPLAIN " + sql)) {
+      text += r[0].AsString() + "\n";
+    }
+    return text;
+  };
+
+  (void)run(setup,
+            "CREATE TABLE ea2_x (g INT64, k INT64, vi INT64, vd FLOAT64);");
+  (void)run(setup,
+            "CREATE TABLE ea2_y (g INT64, k INT64, vi INT64, vd FLOAT64);");
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, xt, database_->GetTable(setup, "ea2_x"));
+    ASSIGN_OR_ASSERT_FAIL(Table, yt, database_->GetTable(setup, "ea2_y"));
+    // Group 1: cancelling INT64_MAX (k=1) and -INT64_MAX (k=2), plus 1e308 /
+    // -1e308 / 1.0 cancellation, each replicated across many y rows so naive
+    // INT64 sum * cnt or naive DOUBLE sum would overflow.
+    ASSERT_SUCCESS(
+        xt.Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{1}),
+                                   Value(INT64_MAX), Value(1e308)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        xt.Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{1}),
+                                   Value(int64_t{0}), Value(1.0)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        xt.Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{2}),
+                                   Value(-INT64_MAX), Value(-1e308)}))
+            .GetStatus());
+    // Group 2: all-NULL vi on x, -0.0 on vd.
+    for (int i = 0; i < 40; ++i) {
+      ASSERT_SUCCESS(
+          xt.Insert(setup.txn_, Row({Value(int64_t{2}), Value(int64_t{3}),
+                                     Value(), Value(-0.0)}))
+              .GetStatus());
+    }
+    // Group 3: heavy duplicate fan-out (200 x rows on k=4) so CBO chooses
+    // two-sided eager aggregation, plus NULL join keys and an unmatched
+    // overflowing key k=999 that must never fail the query.
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          xt.Insert(setup.txn_, Row({Value(int64_t{3}), Value(int64_t{4}),
+                                     Value(int64_t{5}), Value(2.0)}))
+              .GetStatus());
+    }
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(
+          xt.Insert(setup.txn_, Row({Value(int64_t{3}), Value(),
+                                     Value(INT64_MAX), Value(1e308)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          xt.Insert(setup.txn_, Row({Value(int64_t{99}), Value(int64_t{999}),
+                                     Value(INT64_MAX), Value(1e308)}))
+              .GetStatus());
+    }
+    // y side: 50 rows for each matched key k in {1, 2, 3, 4}, plus NULL keys.
+    for (int64_t k = 1; k <= 4; ++k) {
+      for (int i = 0; i < 50; ++i) {
+        ASSERT_SUCCESS(
+            yt.Insert(setup.txn_, Row({Value(k % 2), Value(k), Value(k * 10),
+                                       Value(static_cast<double>(k))}))
+                .GetStatus());
+      }
+    }
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(yt.Insert(setup.txn_, Row({Value(int64_t{0}), Value(),
+                                                Value(int64_t{7}), Value(7.0)}))
+                         .GetStatus());
+    }
+  }
+  (void)run(setup, "CREATE TABLE ea2_u1 (k INT64, g INT64, v INT64);");
+  (void)run(setup, "CREATE TABLE ea2_u2 (k INT64, g INT64, v INT64);");
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, u1, database_->GetTable(setup, "ea2_u1"));
+    ASSIGN_OR_ASSERT_FAIL(Table, u2, database_->GetTable(setup, "ea2_u2"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          u1.Insert(setup.txn_, Row({Value(i), Value(i % 5), Value(i)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          u2.Insert(setup.txn_, Row({Value(i), Value(i % 5), Value(i * 2)}))
+              .GetStatus());
+    }
+  }
+  (void)run(setup, "ANALYZE TABLE ea2_x;");
+  (void)run(setup, "ANALYZE TABLE ea2_y;");
+  (void)run(setup, "ANALYZE TABLE ea2_u1;");
+  (void)run(setup, "ANALYZE TABLE ea2_u2;");
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  const std::string grouped_sql =
+      "SELECT x.g, SUM(x.vi), SUM(y.vi), SUM(x.vd), AVG(y.vd), COUNT(*), "
+      "COUNT(x.vi), MIN(x.vi), MAX(y.vi) "
+      "FROM ea2_x x JOIN ea2_y y ON x.k = y.k GROUP BY x.g ORDER BY x.g;";
+  const std::string unique_sql =
+      "SELECT a.g, SUM(a.v), SUM(b.v) FROM ea2_u1 a JOIN ea2_u2 b "
+      "ON a.k = b.k GROUP BY a.g ORDER BY a.g;";
+  const std::string same_col_sql =
+      "SELECT x.g AS xg, y.g AS yg, SUM(x.vi), SUM(y.vi) "
+      "FROM ea2_x x JOIN ea2_y y ON x.k = y.k WHERE x.k IN (3, 4) "
+      "GROUP BY x.g, y.g ORDER BY xg, yg;";
+  const std::string empty_grouped_sql =
+      "SELECT x.g, SUM(x.vi), COUNT(*) FROM ea2_x x JOIN ea2_y y "
+      "ON x.k = y.k WHERE x.k = -1 GROUP BY x.g;";
+  const std::string empty_ungrouped_sql =
+      "SELECT SUM(x.vi), SUM(y.vi), COUNT(*), COUNT(x.vi), MIN(x.vi) "
+      "FROM ea2_x x JOIN ea2_y y ON x.k = y.k WHERE x.k = -1;";
+  const std::string overflow_sql =
+      "SELECT x.g, SUM(x.vi), SUM(y.vi) FROM ea2_x x JOIN ea2_y y "
+      "ON x.k = y.k WHERE x.k = 1 GROUP BY x.g;";
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const std::string plan_text = explain_of(ro, grouped_sql);
+  const std::string unique_plan = explain_of(ro, unique_sql);
+  const auto mem_rows = run(ro, grouped_sql);
+  const auto cached_rows = run(ro, grouped_sql);
+  std::vector<Row> spill_rows;
+  {
+    struct AlwaysSpillGuard {
+      bool prev{ProcessMemoryBudget::Global().AlwaysSpillEnabled()};
+      AlwaysSpillGuard() {
+        ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+      }
+      ~AlwaysSpillGuard() {
+        ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev);
+      }
+    } spill_guard;
+    spill_rows = run(ro, grouped_sql);
+  }
+  const auto same_col_rows = run(ro, same_col_sql);
+  const auto empty_grouped = run(ro, empty_grouped_sql);
+  const auto empty_ungrouped = run(ro, empty_ungrouped_sql);
+  std::vector<Row> ov_rows;
+  const Status ov_status = run_status(ro, overflow_sql, &ov_rows);
+
+  EXPECT_NE(plan_text.find("__scale_partial_sum"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(unique_plan.find("__scale_partial_sum"), std::string::npos)
+      << unique_plan;
+  for (const auto& rows : {mem_rows, cached_rows, spill_rows}) {
+    ASSERT_EQ(rows.size(), 3U);
+    // Group 1: k=1 (2 x rows * 50 y rows = 100) + k=2 (1 * 50 = 50) = 150 rows.
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{0}));
+    EXPECT_EQ(rows[0][2], Value(int64_t{100 * 10 + 50 * 20}));
+    EXPECT_DOUBLE_EQ(rows[0][3].AsDouble(), 50.0);
+    EXPECT_DOUBLE_EQ(rows[0][4].AsDouble(), 200.0 / 150.0);
+    EXPECT_EQ(rows[0][5], Value(int64_t{150}));
+    EXPECT_EQ(rows[0][6], Value(int64_t{150}));
+    EXPECT_EQ(rows[0][7], Value(-INT64_MAX));
+    EXPECT_EQ(rows[0][8], Value(int64_t{20}));
+    // Group 2: k=3 (40 * 50 = 2000 rows), all-NULL x.vi, -0.0 x.vd.
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+    EXPECT_TRUE(rows[1][1].IsNull());
+    EXPECT_EQ(rows[1][2], Value(int64_t{2000 * 30}));
+    EXPECT_EQ(rows[1][3].AsDouble(), 0.0);
+    EXPECT_TRUE(std::signbit(rows[1][3].AsDouble()));
+    EXPECT_DOUBLE_EQ(rows[1][4].AsDouble(), 3.0);
+    EXPECT_EQ(rows[1][5], Value(int64_t{2000}));
+    EXPECT_EQ(rows[1][6], Value(int64_t{0}));
+    EXPECT_TRUE(rows[1][7].IsNull());
+    EXPECT_EQ(rows[1][8], Value(int64_t{30}));
+    // Group 3: k=4 (200 * 50 = 10000 rows).
+    EXPECT_EQ(rows[2][0], Value(int64_t{3}));
+    EXPECT_EQ(rows[2][1], Value(int64_t{50000}));
+    EXPECT_EQ(rows[2][2], Value(int64_t{400000}));
+    EXPECT_DOUBLE_EQ(rows[2][3].AsDouble(), 20000.0);
+    EXPECT_DOUBLE_EQ(rows[2][4].AsDouble(), 4.0);
+    EXPECT_EQ(rows[2][5], Value(int64_t{10000}));
+    EXPECT_EQ(rows[2][6], Value(int64_t{10000}));
+    EXPECT_EQ(rows[2][7], Value(int64_t{5}));
+    EXPECT_EQ(rows[2][8], Value(int64_t{40}));
+  }
+  ASSERT_EQ(same_col_rows.size(), 2U);
+  EXPECT_EQ(same_col_rows[0][0], Value(int64_t{2}));
+  EXPECT_EQ(same_col_rows[0][1], Value(int64_t{1}));
+  EXPECT_TRUE(same_col_rows[0][2].IsNull());
+  EXPECT_EQ(same_col_rows[0][3], Value(int64_t{60000}));
+  EXPECT_EQ(same_col_rows[1][0], Value(int64_t{3}));
+  EXPECT_EQ(same_col_rows[1][1], Value(int64_t{0}));
+  EXPECT_EQ(same_col_rows[1][2], Value(int64_t{50000}));
+  EXPECT_EQ(same_col_rows[1][3], Value(int64_t{400000}));
+  EXPECT_TRUE(empty_grouped.empty());
+  ASSERT_EQ(empty_ungrouped.size(), 1U);
+  EXPECT_TRUE(empty_ungrouped[0][0].IsNull());
+  EXPECT_TRUE(empty_ungrouped[0][1].IsNull());
+  EXPECT_EQ(empty_ungrouped[0][2], Value(int64_t{0}));
+  EXPECT_EQ(empty_ungrouped[0][3], Value(int64_t{0}));
+  EXPECT_TRUE(empty_ungrouped[0][4].IsNull());
+  EXPECT_NE(ov_status, Status::kSuccess);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST_F(AggregateShapeTest, EagerAggTwoSidedSqlTypesCollationAndHaving) {
+  TransactionContext setup = database_->BeginContext();
+  SqlEngine engine(*database_);
+  auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    std::vector<Row> out;
+    StatusOr<Executor> exec = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(exec.HasValue()) << sql << " -> " << engine.LastError();
+    if (!exec.HasValue()) return out;
+    Row row;
+    while (exec.Value()->Next(&row, nullptr)) {
+      out.push_back(row);
+      row = Row();
+    }
+    EXPECT_EQ(exec.Value()->GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+  auto explain_of = [&](TransactionContext& ctx, const std::string& sql) {
+    std::string text;
+    for (const Row& r : run(ctx, "EXPLAIN " + sql)) {
+      text += r[0].AsString() + "\n";
+    }
+    return text;
+  };
+
+  (void)run(setup,
+            "CREATE TABLE ea2_tx (g INT64, k INT64, kd FLOAT64, "
+            "vu UINT64, vn NUMERIC, vi INT64, vd FLOAT64);");
+  (void)run(setup,
+            "CREATE TABLE ea2_ty (k INT64, kd FLOAT64, vu UINT64, "
+            "vn NUMERIC, vi INT64);");
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, xt, database_->GetTable(setup, "ea2_tx"));
+    ASSIGN_OR_ASSERT_FAIL(Table, yt, database_->GetTable(setup, "ea2_ty"));
+    const auto n_quarter = Numeric128::Parse("0.25");
+    ASSERT_TRUE(n_quarter.HasValue());
+    const auto n_half = Numeric128::Parse("0.50");
+    ASSERT_TRUE(n_half.HasValue());
+    const double nan_v = std::numeric_limits<double>::quiet_NaN();
+    const double inf_v = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < 60; ++i) {
+      const double kd = (i % 2 == 0) ? -0.0 : 0.0;
+      ASSERT_SUCCESS(
+          xt.Insert(setup.txn_,
+                    Row({Value(int64_t{1}), Value(int64_t{1}), Value(kd),
+                         Value(int64_t{3}).WithUnsigned(),
+                         Value::Numeric(n_quarter.Value()), Value(int64_t{2}),
+                         Value(i == 0 ? inf_v : 1.0)}))
+              .GetStatus());
+    }
+    // Single-match group (weight == 1 exercises Borrow fast path).
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_SUCCESS(
+          xt.Insert(setup.txn_,
+                    Row({Value(int64_t{2}), Value(int64_t{2}), Value(nan_v),
+                         Value(int64_t{7}).WithUnsigned(),
+                         Value::Numeric(n_half.Value()), Value(int64_t{10}),
+                         Value(2.0)}))
+              .GetStatus());
+    }
+    for (int i = 0; i < 40; ++i) {
+      ASSERT_SUCCESS(
+          yt.Insert(setup.txn_,
+                    Row({Value(int64_t{1}), Value(0.0),
+                         Value(int64_t{5}).WithUnsigned(),
+                         Value::Numeric(n_half.Value()), Value(int64_t{4})}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(yt.Insert(setup.txn_, Row({Value(int64_t{2}), Value(nan_v),
+                                              Value(int64_t{11}).WithUnsigned(),
+                                              Value::Numeric(n_quarter.Value()),
+                                              Value(int64_t{9})}))
+                       .GetStatus());
+  }
+  (void)run(setup, "ANALYZE TABLE ea2_tx;");
+  (void)run(setup, "ANALYZE TABLE ea2_ty;");
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  const std::string types_sql =
+      "SELECT x.g, SUM(x.vu), SUM(y.vu), SUM(x.vn), SUM(y.vn), "
+      "AVG(x.vi), SUM(x.vd), COUNT(*) "
+      "FROM ea2_tx x JOIN ea2_ty y ON x.k = y.k "
+      "GROUP BY x.g ORDER BY x.g;";
+  const std::string dbl_key_sql =
+      "SELECT SUM(x.vi), SUM(y.vi), COUNT(*) "
+      "FROM ea2_tx x JOIN ea2_ty y ON x.kd = y.kd;";
+  const std::string having_sql =
+      "SELECT x.g, SUM(x.vi), SUM(y.vi) "
+      "FROM ea2_tx x JOIN ea2_ty y ON x.k = y.k "
+      "GROUP BY x.g HAVING COUNT(*) > 100 ORDER BY x.g;";
+  const std::string self_join_sql =
+      "SELECT a.g, SUM(a.vi), SUM(b.vi) "
+      "FROM ea2_tx a JOIN ea2_tx b ON a.k = b.k "
+      "GROUP BY a.g ORDER BY a.g;";
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const std::string types_plan = explain_of(ro, types_sql);
+  const auto t_rows = run(ro, types_sql);
+  const auto d_rows = run(ro, dbl_key_sql);
+  const auto h_rows = run(ro, having_sql);
+  const auto s_rows = run(ro, self_join_sql);
+
+  EXPECT_NE(types_plan.find("__scale_partial_sum"), std::string::npos)
+      << types_plan;
+  ASSERT_EQ(t_rows.size(), 2U);
+  EXPECT_EQ(t_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(t_rows[0][1], Value(int64_t{60 * 40 * 3}).WithUnsigned());
+  EXPECT_EQ(t_rows[0][2], Value(int64_t{60 * 40 * 5}).WithUnsigned());
+  EXPECT_EQ(t_rows[0][3], Value::Numeric(Numeric128::Parse("600.00").Value()));
+  EXPECT_EQ(t_rows[0][4], Value::Numeric(Numeric128::Parse("1200.00").Value()));
+  EXPECT_DOUBLE_EQ(t_rows[0][5].AsDouble(), 2.0);
+  EXPECT_TRUE(std::isinf(t_rows[0][6].AsDouble()) &&
+              t_rows[0][6].AsDouble() > 0.0);
+  EXPECT_EQ(t_rows[0][7], Value(int64_t{2400}));
+  EXPECT_EQ(t_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(t_rows[1][1], Value(int64_t{21}).WithUnsigned());
+  EXPECT_EQ(t_rows[1][2], Value(int64_t{33}).WithUnsigned());
+  EXPECT_DOUBLE_EQ(t_rows[1][5].AsDouble(), 10.0);
+  EXPECT_DOUBLE_EQ(t_rows[1][6].AsDouble(), 6.0);
+  EXPECT_EQ(t_rows[1][7], Value(int64_t{3}));
+
+  // NaN = NaN does not match; -0.0 and +0.0 both match +0.0 (60 * 40 = 2400).
+  ASSERT_EQ(d_rows.size(), 1U);
+  EXPECT_EQ(d_rows[0][0], Value(int64_t{2400 * 2}));
+  EXPECT_EQ(d_rows[0][1], Value(int64_t{2400 * 4}));
+  EXPECT_EQ(d_rows[0][2], Value(int64_t{2400}));
+
+  ASSERT_EQ(h_rows.size(), 1U);
+  EXPECT_EQ(h_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(h_rows[0][1], Value(int64_t{4800}));
+  EXPECT_EQ(h_rows[0][2], Value(int64_t{9600}));
+
+  ASSERT_EQ(s_rows.size(), 2U);
+  EXPECT_EQ(s_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(s_rows[0][1], Value(int64_t{60 * 60 * 2}));
+  EXPECT_EQ(s_rows[0][2], Value(int64_t{60 * 60 * 2}));
+  EXPECT_EQ(s_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(s_rows[1][1], Value(int64_t{3 * 3 * 10}));
+  EXPECT_EQ(s_rows[1][2], Value(int64_t{3 * 3 * 10}));
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace tinylamb

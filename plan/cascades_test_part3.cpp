@@ -4494,6 +4494,272 @@ TEST(CascadesTest, EagerAggInnerJoinCrossTableGroupByWithNonUniquePartner) {
   EXPECT_FALSE(pre_has_rg);
 }
 
+TEST(CascadesTest, EagerAggTwoSidedInnerJoinOffersScaledPreAggAndGuards) {
+  auto ci_col = [](const char* n) {
+    Column c(n, ValueType::kVarChar);
+    c.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    return c;
+  };
+  auto u64_col = [](const char* n) {
+    Column c(n, ValueType::kInt64);
+    c.SetUnsigned(true);
+    return c;
+  };
+  struct InspectResult {
+    bool has_two_sided{false};
+    bool has_scale_proj{false};
+    bool has_scale_fn{false};
+    bool has_outer_coalesce{false};
+  };
+  auto run_case = [&](std::vector<Expression> gkeys,
+                      std::vector<NamedExpression> targets,
+                      Expression join_pred,
+                      LogicalOperator join_op = LogicalOperator::kJoin,
+                      bool both_pk = false,
+                      std::optional<Expression> having = std::nullopt) {
+    Memo memo;
+    (void)memo.Build({"x", "y"});
+    Column xk("k", ValueType::kInt64);
+    Column yk("k", ValueType::kInt64);
+    if (both_pk) {
+      xk = Column("k", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+      yk = Column("k", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    }
+    memo.SetTableSchemas(
+        {{"x", Schema("x", {xk, Column("g", ValueType::kInt64),
+                            Column("v1", ValueType::kInt64),
+                            Column("kd", ValueType::kDouble), ci_col("sc"),
+                            Column("sb", ValueType::kVarChar), u64_col("vu")})},
+         {"y",
+          Schema("y", {yk, Column("g", ValueType::kInt64),
+                       Column("v2", ValueType::kInt64),
+                       Column("kd", ValueType::kDouble), ci_col("sc"),
+                       Column("sb", ValueType::kVarChar), u64_col("vu")})}});
+    const GroupId gx = memo.EnsureGroup({"x"});
+    const GroupId gy = memo.EnsureGroup({"y"});
+    const GroupId jg = memo.EnsureDerivedGroup({"x", "y"}, "j");
+    memo.AddExpression(jg, LogicalExpression{.operation = join_op,
+                                             .children = {gx, gy},
+                                             .predicate = std::move(join_pred),
+                                             .join_type = 0});
+    const GroupId root = memo.EnsureDerivedGroup({"x", "y"}, "agg");
+    memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kAggregation,
+                                .children = {jg},
+                                .predicate = std::move(having),
+                                .target_list = std::move(targets),
+                                .grouping_sets = std::move(gkeys)});
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(root);
+
+    const Memo& m = search.GetMemo();
+    InspectResult res;
+    auto check_agg_input = [&](GroupId gid) {
+      const Group& cg = m.Get(gid);
+      if (cg.tag.starts_with("eager_scale_proj:")) {
+        res.has_scale_proj = true;
+        for (const LogicalExpression& pe : cg.expressions) {
+          if (pe.operation != LogicalOperator::kProjection ||
+              pe.children.size() != 1) {
+            continue;
+          }
+          for (const NamedExpression& pt : pe.target_list) {
+            if (pt.expression &&
+                pt.expression->ToString().find("__scale_partial_sum") !=
+                    std::string::npos) {
+              res.has_scale_fn = true;
+            }
+          }
+          for (const LogicalExpression& je :
+               m.Get(pe.children[0]).expressions) {
+            if (je.operation == LogicalOperator::kJoin &&
+                je.children.size() == 2 &&
+                m.Get(je.children[0]).tag.starts_with("eager_pre_agg:") &&
+                m.Get(je.children[1]).tag.starts_with("eager_pre_agg:")) {
+              res.has_two_sided = true;
+            }
+          }
+        }
+      } else if (cg.tag.starts_with("eager_agg_join:")) {
+        for (const LogicalExpression& je : cg.expressions) {
+          if (je.operation == LogicalOperator::kJoin &&
+              je.children.size() == 2 &&
+              m.Get(je.children[0]).tag.starts_with("eager_pre_agg:") &&
+              m.Get(je.children[1]).tag.starts_with("eager_pre_agg:")) {
+            res.has_two_sided = true;
+          }
+        }
+      }
+    };
+    for (const LogicalExpression& e : m.Get(root).expressions) {
+      if (e.operation == LogicalOperator::kAggregation &&
+          e.children.size() == 1) {
+        check_agg_input(e.children[0]);
+      } else if (e.operation == LogicalOperator::kProjection &&
+                 e.children.size() == 1 &&
+                 m.Get(e.children[0]).tag.starts_with("eager_final_agg:")) {
+        for (const NamedExpression& t : e.target_list) {
+          if (t.expression &&
+              t.expression->ToString().find("coalesce") != std::string::npos) {
+            res.has_outer_coalesce = true;
+          }
+        }
+        for (const LogicalExpression& fe : m.Get(e.children[0]).expressions) {
+          if (fe.operation == LogicalOperator::kAggregation &&
+              fe.children.size() == 1) {
+            check_agg_input(fe.children[0]);
+          }
+        }
+      }
+    }
+    return res;
+  };
+  const Expression eq_k = BinaryExpressionExp(
+      ColumnValueExp("x.k"), BinaryOperation::kEquals, ColumnValueExp("y.k"));
+
+  const auto both_sum = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("g", ColumnValueExp("x.g")),
+       NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2"))),
+       NamedExpression(
+           "n", AggregateExpressionExp(AggregationType::kCount, nullptr)),
+       NamedExpression("mn", AggregateExpressionExp(AggregationType::kMin,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k);
+  const auto one_sum_mn = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("g", ColumnValueExp("x.g")),
+       NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1")))},
+      eq_k);
+  const auto pure_minmax = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("g", ColumnValueExp("x.g")),
+       NamedExpression("mn", AggregateExpressionExp(AggregationType::kMin,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("mx", AggregateExpressionExp(AggregationType::kMax,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k);
+  const auto ungrouped = run_case(
+      {},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2"))),
+       NamedExpression(
+           "n", AggregateExpressionExp(AggregationType::kCount, nullptr))},
+      eq_k);
+  const auto cross_expr = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("s", AggregateExpressionExp(
+                                AggregationType::kSum,
+                                BinaryExpressionExp(ColumnValueExp("x.v1"),
+                                                    BinaryOperation::kAdd,
+                                                    ColumnValueExp("y.v2"))))},
+      eq_k);
+  const auto dist_agg = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("s", AggregateExpressionExp(AggregationType::kSum,
+                                                   ColumnValueExp("x.v1"),
+                                                   /*distinct=*/true))},
+      eq_k);
+  const auto non_equi = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      BinaryExpressionExp(ColumnValueExp("x.k"), BinaryOperation::kLessThan,
+                          ColumnValueExp("y.k")));
+  const auto outer_join = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k, LogicalOperator::kOuterJoin);
+  const auto unique_both = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k, LogicalOperator::kJoin, /*both_pk=*/true);
+  const auto with_having = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k, LogicalOperator::kJoin, false,
+      BinaryExpressionExp(ColumnValueExp("sx"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0))));
+  const auto mixed_type = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      BinaryExpressionExp(ColumnValueExp("x.k"), BinaryOperation::kEquals,
+                          ColumnValueExp("y.kd")));
+  const auto mixed_coll = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      BinaryExpressionExp(ColumnValueExp("x.sc"), BinaryOperation::kEquals,
+                          ColumnValueExp("y.sb")));
+  const auto same_ci_coll = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      BinaryExpressionExp(ColumnValueExp("x.sc"), BinaryOperation::kEquals,
+                          ColumnValueExp("y.sc")));
+  const auto u64_minmax = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("mn", AggregateExpressionExp(AggregationType::kMin,
+                                                    ColumnValueExp("x.vu"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k);
+  const auto ci_minmax = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("mn", AggregateExpressionExp(AggregationType::kMin,
+                                                    ColumnValueExp("x.sc"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k);
+
+  EXPECT_TRUE(both_sum.has_two_sided);
+  EXPECT_TRUE(both_sum.has_scale_proj);
+  EXPECT_TRUE(both_sum.has_scale_fn);
+  EXPECT_FALSE(both_sum.has_outer_coalesce);
+  EXPECT_TRUE(one_sum_mn.has_two_sided);
+  EXPECT_TRUE(one_sum_mn.has_scale_fn);
+  EXPECT_TRUE(pure_minmax.has_two_sided);
+  EXPECT_FALSE(pure_minmax.has_scale_proj);
+  EXPECT_TRUE(ungrouped.has_two_sided);
+  EXPECT_TRUE(ungrouped.has_outer_coalesce);
+  EXPECT_TRUE(same_ci_coll.has_two_sided);
+  EXPECT_FALSE(cross_expr.has_two_sided);
+  EXPECT_FALSE(dist_agg.has_two_sided);
+  EXPECT_FALSE(non_equi.has_two_sided);
+  EXPECT_FALSE(outer_join.has_two_sided);
+  EXPECT_FALSE(unique_both.has_two_sided);
+  EXPECT_FALSE(with_having.has_two_sided);
+  EXPECT_FALSE(mixed_type.has_two_sided);
+  EXPECT_FALSE(mixed_coll.has_two_sided);
+  EXPECT_FALSE(u64_minmax.has_two_sided);
+  EXPECT_FALSE(ci_minmax.has_two_sided);
+}
+
 TEST(CascadesTest, CloneAggregatePreservesPartialMode) {
   for (PartialAggMode mode :
        {PartialAggMode::kNone, PartialAggMode::kPartial,
