@@ -228,6 +228,277 @@ void ResetTileBuilderForRow(TileBuilder& builder, TileArena& arena,
   }
 }
 
+Status TryCoerceColumnInPlace(TileView* tile, size_t c, TileArena& arena,
+                              const Schema& output_schema,
+                              ValueType target_type) {
+  const TileColumnView& col = tile->Col(c);
+  const uint32_t phys_rows = tile->PhysicalSize();
+
+  // 1. Untyped NULL column adopts its resolved target type in O(1).
+  if (col.logical_type == ValueType::kNull && !col.is_heterogeneous &&
+      target_type != ValueType::kNull) {
+    bool is_unsigned = false;
+    bool is_bool = false;
+    bool is_vector = false;
+    uint8_t precision = 0;
+    uint8_t scale = kUnspecifiedDecimalScale;
+    DecimalLayout dl = DecimalLayout::kNone;
+    Collation coll = Collation::kNone;
+    if (c < output_schema.ColumnCount()) {
+      const Column& sc = output_schema.GetColumn(c);
+      is_unsigned = target_type == ValueType::kInt64 && sc.IsUnsigned();
+      if (sc.Type() == target_type) {
+        is_bool = sc.IsBool();
+        is_vector = sc.IsVector();
+        precision = sc.NumericPrecision();
+        dl = DeclaredDecimalLayout(sc, &scale);
+        if (target_type == ValueType::kVarChar) {
+          coll = static_cast<Collation>(sc.GetCollation());
+        }
+      }
+    }
+    const PhysType pt =
+        is_vector ? PhysType{.kind = PhysTypeKind::kBoxedValue}
+                  : PhysType::FromLogical(target_type, is_unsigned, dl, scale);
+    ASSIGN_OR_RETURN(TileColumnView, typed,
+                     TileColumnView::MakeConstNull(target_type, pt, phys_rows,
+                                                   arena, col.repr.alias_set));
+    typed.collation = coll;
+    typed.precision = precision;
+    typed.is_bool = is_bool;
+    typed.is_heterogeneous = is_vector;
+    tile->SetColumn(c, typed);
+    return Status::kSuccess;
+  }
+
+  if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef) {
+    return Status::kSuccess;
+  }
+
+  // 2. INT64 -> DOUBLE widening (zero-boxing; O(1) for kConst / all-NULL).
+  if (col.logical_type == ValueType::kInt64 &&
+      target_type == ValueType::kDouble) {
+    const PhysType pt = PhysType::FromLogical(ValueType::kDouble);
+    if (col.IsAllNull()) {
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstNull(ValueType::kDouble, pt, phys_rows,
+                                        arena, col.repr.alias_set));
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    if (col.encoding == TileEncoding::kConst) {
+      const Value v = col.ValueAtPhysical(0);
+      const double d =
+          v.IsUnsigned()
+              ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+              : static_cast<double>(v.value.int_value);
+      ASSIGN_OR_RETURN(TileColumnView, widened,
+                       TileColumnView::MakeConstValue(
+                           Value(d), phys_rows, arena, col.repr.alias_set));
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    TileColumnWriter::Options opts;
+    opts.alias_set = col.repr.alias_set;
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, w,
+        TileColumnWriter::BeginFlat(arena, ValueType::kDouble, pt, phys_rows,
+                                    col.HasNulls(), opts));
+    ScopeExit abort_w([&]() noexcept { w.Abort(); });
+    if (col.HasNulls()) {
+      std::memcpy(w.NullBitmap(), col.null_bm,
+                  TileNullWords(phys_rows) * sizeof(uint64_t));
+    }
+    auto* dst = w.DataAs<double>();
+    if (col.encoding == TileEncoding::kFlat &&
+        col.phys_type.kind == PhysTypeKind::kI64) {
+      const auto* src = col.As<int64_t>();
+      if (col.IsUnsigned()) {
+        for (uint32_t r = 0; r < phys_rows; ++r) {
+          dst[r] = static_cast<double>(static_cast<uint64_t>(src[r]));
+        }
+      } else {
+        for (uint32_t r = 0; r < phys_rows; ++r) {
+          dst[r] = static_cast<double>(src[r]);
+        }
+      }
+    } else {
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        if (col.IsNullPhysical(r)) {
+          dst[r] = 0.0;
+          continue;
+        }
+        const Value v = col.ValueAtPhysical(r);
+        dst[r] =
+            v.IsUnsigned()
+                ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+                : static_cast<double>(v.value.int_value);
+      }
+    }
+    abort_w.Release();
+    tile->SetColumn(c, w.Commit(phys_rows, col.null_count));
+    return Status::kSuccess;
+  }
+
+  // 3. NUMERIC -> DOUBLE widening (zero-boxing; O(1) for kConst / all-NULL).
+  if (col.logical_type == ValueType::kNumeric &&
+      target_type == ValueType::kDouble) {
+    const PhysType pt = PhysType::FromLogical(ValueType::kDouble);
+    if (col.IsAllNull()) {
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstNull(ValueType::kDouble, pt, phys_rows,
+                                        arena, col.repr.alias_set));
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    if (col.encoding == TileEncoding::kConst) {
+      const Value v = col.ValueAtPhysical(0);
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstValue(Value(v.AsNumeric().ToDouble()),
+                                         phys_rows, arena, col.repr.alias_set));
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    TileColumnWriter::Options opts;
+    opts.alias_set = col.repr.alias_set;
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, w,
+        TileColumnWriter::BeginFlat(arena, ValueType::kDouble, pt, phys_rows,
+                                    col.HasNulls(), opts));
+    ScopeExit abort_w([&]() noexcept { w.Abort(); });
+    if (col.HasNulls()) {
+      std::memcpy(w.NullBitmap(), col.null_bm,
+                  TileNullWords(phys_rows) * sizeof(uint64_t));
+    }
+    auto* dst = w.DataAs<double>();
+    if (col.encoding == TileEncoding::kFlat &&
+        col.phys_type.kind == PhysTypeKind::kDec64) {
+      const auto* src = col.As<int64_t>();
+      const uint8_t scale = col.Scale();
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        dst[r] = col.IsNullPhysical(r)
+                     ? 0.0
+                     : Decimal64ToNumeric(src[r], scale).ToDouble();
+      }
+    } else if (col.encoding == TileEncoding::kFlat &&
+               col.phys_type.kind == PhysTypeKind::kDec128) {
+      const auto* src = col.As<Decimal128Bits>();
+      const uint8_t scale = col.Scale();
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        dst[r] =
+            col.IsNullPhysical(r) ? 0.0 : src[r].ToNumeric(scale).ToDouble();
+      }
+    } else {
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        dst[r] = col.IsNullPhysical(r)
+                     ? 0.0
+                     : col.ValueAtPhysical(r).AsNumeric().ToDouble();
+      }
+    }
+    abort_w.Release();
+    tile->SetColumn(c, w.Commit(phys_rows, col.null_count));
+    return Status::kSuccess;
+  }
+
+  // 4. INT64 -> NUMERIC widening (Dec128 scale 0 holds all INT64 & UINT64).
+  if (col.logical_type == ValueType::kInt64 &&
+      target_type == ValueType::kNumeric) {
+    uint8_t precision = 0;
+    if (c < output_schema.ColumnCount() &&
+        output_schema.GetColumn(c).Type() == ValueType::kNumeric) {
+      precision = output_schema.GetColumn(c).NumericPrecision();
+    }
+    const PhysType pt = PhysType::FromLogical(ValueType::kNumeric, false,
+                                              DecimalLayout::kDec128, 0);
+    if (col.IsAllNull()) {
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstNull(ValueType::kNumeric, pt, phys_rows,
+                                        arena, col.repr.alias_set));
+      widened.precision = precision;
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    if (col.encoding == TileEncoding::kConst) {
+      const Value v = col.ValueAtPhysical(0);
+      const Numeric128 n =
+          v.IsUnsigned()
+              ? Numeric128::FromUint64(static_cast<uint64_t>(v.value.int_value))
+              : Numeric128::FromInt64(v.value.int_value);
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstValue(Value::Numeric(n), phys_rows, arena,
+                                         col.repr.alias_set));
+      widened.precision = precision;
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    TileColumnWriter::Options opts;
+    opts.precision = precision;
+    opts.alias_set = col.repr.alias_set;
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, w,
+        TileColumnWriter::BeginFlat(arena, ValueType::kNumeric, pt, phys_rows,
+                                    col.HasNulls(), opts));
+    ScopeExit abort_w([&]() noexcept { w.Abort(); });
+    if (col.HasNulls()) {
+      std::memcpy(w.NullBitmap(), col.null_bm,
+                  TileNullWords(phys_rows) * sizeof(uint64_t));
+    }
+    auto* dst = w.DataAs<Decimal128Bits>();
+    if (col.encoding == TileEncoding::kFlat &&
+        col.phys_type.kind == PhysTypeKind::kI64) {
+      const auto* src = col.As<int64_t>();
+      if (col.IsUnsigned()) {
+        for (uint32_t r = 0; r < phys_rows; ++r) {
+          dst[r] = Decimal128Bits{static_cast<uint64_t>(src[r]), int64_t{0}};
+        }
+      } else {
+        for (uint32_t r = 0; r < phys_rows; ++r) {
+          dst[r] = Decimal128Bits::FromInt64(src[r]);
+        }
+      }
+    } else {
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        if (col.IsNullPhysical(r)) {
+          dst[r] = Decimal128Bits{};
+          continue;
+        }
+        const Value v = col.ValueAtPhysical(r);
+        dst[r] = v.IsUnsigned()
+                     ? Decimal128Bits{static_cast<uint64_t>(v.value.int_value),
+                                      int64_t{0}}
+                     : Decimal128Bits::FromInt64(v.value.int_value);
+      }
+    }
+    abort_w.Release();
+    tile->SetColumn(c, w.Commit(phys_rows, col.null_count));
+    return Status::kSuccess;
+  }
+
+  // 5. VARCHAR collation adoption on non-boxed string columns in O(1).
+  if (col.logical_type == ValueType::kVarChar &&
+      (target_type == ValueType::kNull || target_type == ValueType::kVarChar) &&
+      !col.is_json && !col.has_mixed_collation &&
+      col.collation == Collation::kNone &&
+      col.phys_type.kind == PhysTypeKind::kSlice16 &&
+      c < output_schema.ColumnCount() &&
+      output_schema.GetColumn(c).GetCollation() != 0) {
+    TileColumnView tagged = col;
+    tagged.collation =
+        static_cast<Collation>(output_schema.GetColumn(c).GetCollation());
+    if (tagged.encoding == TileEncoding::kDict &&
+        tagged.collation == Collation::kCaseInsensitive) {
+      tagged.meta.dict.ordered = false;
+    }
+    tile->SetColumn(c, tagged);
+  }
+  return Status::kSuccess;
+}
+
 Status CoerceTileToSchema(TileView* tile, TileArena& arena,
                           const Schema& output_schema, const TypeVec& types) {
   if (tile->Empty()) {
@@ -236,46 +507,13 @@ Status CoerceTileToSchema(TileView* tile, TileArena& arena,
   if (tile->ColumnCount() != types.size()) {
     return InvalidArg(kColCountErr);
   }
-  // An untyped NULL column can adopt its resolved type without boxing
-  // the other columns or changing physical row indices and selections.
+  // Widen compatible scalar columns (NULL, INT64->DOUBLE/NUMERIC,
+  // NUMERIC->DOUBLE) and adopt VARCHAR collation in-place without boxing
+  // sibling columns or changing physical row indices and selections.
   bool needs_values = false;
   for (size_t c = 0; c < types.size(); ++c) {
-    const TileColumnView& col = tile->Col(c);
-    if (col.logical_type == ValueType::kNull && !col.is_heterogeneous &&
-        types[c] != ValueType::kNull) {
-      bool is_unsigned = false;
-      bool is_bool = false;
-      bool is_vector = false;
-      uint8_t precision = 0;
-      uint8_t scale = kUnspecifiedDecimalScale;
-      DecimalLayout dl = DecimalLayout::kNone;
-      Collation coll = Collation::kNone;
-      if (c < output_schema.ColumnCount()) {
-        const Column& sc = output_schema.GetColumn(c);
-        is_unsigned = types[c] == ValueType::kInt64 && sc.IsUnsigned();
-        if (sc.Type() == types[c]) {
-          is_bool = sc.IsBool();
-          is_vector = sc.IsVector();
-          precision = sc.NumericPrecision();
-          dl = DeclaredDecimalLayout(sc, &scale);
-          if (types[c] == ValueType::kVarChar) {
-            coll = static_cast<Collation>(sc.GetCollation());
-          }
-        }
-      }
-      const PhysType pt =
-          is_vector ? PhysType{.kind = PhysTypeKind::kBoxedValue}
-                    : PhysType::FromLogical(types[c], is_unsigned, dl, scale);
-      ASSIGN_OR_RETURN(
-          TileColumnView, typed,
-          TileColumnView::MakeConstNull(types[c], pt, tile->PhysicalSize(),
-                                        arena, col.repr.alias_set));
-      typed.collation = coll;
-      typed.precision = precision;
-      typed.is_bool = is_bool;
-      typed.is_heterogeneous = is_vector;
-      tile->SetColumn(c, typed);
-    }
+    RETURN_IF_FAIL(
+        TryCoerceColumnInPlace(tile, c, arena, output_schema, types[c]));
     const TileColumnView& cur = tile->Col(c);
     const bool struct_as_varchar = cur.logical_type == ValueType::kStruct &&
                                    types[c] == ValueType::kVarChar &&

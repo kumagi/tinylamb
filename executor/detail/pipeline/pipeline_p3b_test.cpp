@@ -7623,5 +7623,231 @@ TEST(PipelineP3bTest, GroupAggTopKHintAllowsJoinPartitionChainUnderPressure) {
   }
 }
 
+TEST(PipelineP3bTest, OocConcatSourceColumnarInPlaceWideningAndCollation) {
+  // Verify zero-boxing columnar widening in CoerceTileToSchema across
+  // INT64->DOUBLE (kConst stays kConst, kFlat signed/unsigned, NULLs),
+  // NUMERIC->DOUBLE, INT64->NUMERIC (including INT64_MIN / UINT64_MAX), and
+  // VARCHAR collation adoption (including kDict ordered-flag clearing).
+  {
+    class SingleTileSource final : public PipelineSource {
+     public:
+      SingleTileSource(TileView tile, std::shared_ptr<TileArena> owner)
+          : tile_(std::move(tile)), owner_(std::move(owner)) {}
+      Status Open(PipelineContext*) override {
+        emitted_ = false;
+        return Status::kSuccess;
+      }
+      StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView* out,
+                              size_t) override {
+        if (emitted_) return false;
+        emitted_ = true;
+        *out = tile_;
+        return true;
+      }
+      std::string Describe() const override { return "SingleTileSource"; }
+
+     private:
+      TileView tile_;
+      std::shared_ptr<TileArena> owner_;
+      bool emitted_{false};
+    };
+
+    auto src_arena = std::make_shared<TileArena>();
+    const uint32_t n = 4;
+    // Col 0: kConst INT64 = 0 (like `0 AS return_amt` in UNION ALL)
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnView, c_const_i64,
+        TileColumnView::MakeConstValue(Value(int64_t{0}), n, *src_arena));
+    // Col 1: kFlat signed INT64 with a NULL at physical row 1
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnWriter, w_i64,
+        TileColumnWriter::BeginFlat(*src_arena, ValueType::kInt64,
+                                    PhysType::FromLogical(ValueType::kInt64), n,
+                                    true));
+    w_i64.DataAs<int64_t>()[0] = -42;
+    w_i64.DataAs<int64_t>()[1] = 0;
+    w_i64.DataAs<int64_t>()[2] = std::numeric_limits<int64_t>::min();
+    w_i64.DataAs<int64_t>()[3] = 7;
+    w_i64.NullBitmap()[0] = uint64_t{1} << 1U;
+    TileColumnView c_flat_i64 = w_i64.Commit(n, 1);
+
+    // Col 2: kFlat unsigned INT64 with UINT64_MAX
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnWriter, w_u64,
+        TileColumnWriter::BeginFlat(
+            *src_arena, ValueType::kInt64,
+            PhysType::FromLogical(ValueType::kInt64, /*is_unsigned=*/true), n,
+            false));
+    w_u64.DataAs<int64_t>()[0] = static_cast<int64_t>(UINT64_MAX);
+    w_u64.DataAs<int64_t>()[1] = 10;
+    w_u64.DataAs<int64_t>()[2] = 0;
+    w_u64.DataAs<int64_t>()[3] = 99;
+    TileColumnView c_flat_u64 = w_u64.Commit(n, 0);
+
+    // Col 3: kFlat NUMERIC (Dec64, scale 2) with NULL at row 2
+    ASSIGN_OR_ASSERT_FAIL(TileColumnWriter, w_num,
+                          TileColumnWriter::BeginFlat(
+                              *src_arena, ValueType::kNumeric,
+                              PhysType::FromLogical(ValueType::kNumeric, false,
+                                                    DecimalLayout::kDec64, 2),
+                              n, true));
+    w_num.DataAs<int64_t>()[0] = 12345;
+    w_num.DataAs<int64_t>()[1] = -50;
+    w_num.DataAs<int64_t>()[2] = 0;
+    w_num.DataAs<int64_t>()[3] = 100;
+    w_num.NullBitmap()[0] = uint64_t{1} << 2U;
+    TileColumnView c_flat_num = w_num.Commit(n, 1);
+
+    // Col 4: kDict VARCHAR (ordered=true, no collation; adopting und:ci must
+    // clear meta.dict.ordered so TileColumnView invariants hold)
+    ASSIGN_OR_ASSERT_FAIL(StringSlice*, dict_vals,
+                          src_arena->AllocTypedPadded<StringSlice>(3));
+    dict_vals[0] = StringSlice::MakeInline("Alpha");
+    dict_vals[1] = StringSlice::MakeInline("GAMMA");
+    dict_vals[2] = StringSlice::MakeInline("beta");
+    ASSIGN_OR_ASSERT_FAIL(uint8_t*, dict_codes,
+                          src_arena->AllocTypedPadded<uint8_t>(n));
+    dict_codes[0] = 0;
+    dict_codes[1] = 2;
+    dict_codes[2] = 1;
+    dict_codes[3] = 0;
+    TileColumnView c_dict_str;
+    c_dict_str.data = dict_codes;
+    c_dict_str.phys_rows = n;
+    c_dict_str.logical_type = ValueType::kVarChar;
+    c_dict_str.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+    c_dict_str.encoding = TileEncoding::kDict;
+    c_dict_str.repr = {
+        .alias_set = ReprFacts::kUnknownAliasSet,
+        .alignment = static_cast<uint32_t>(kTileAlignBytes),
+        .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+        .slice_zero_padded = true};
+    c_dict_str.meta.dict = TileDictMeta{.values = dict_vals,
+                                        .dict_size = 3,
+                                        .code_bytes = 1,
+                                        .ordered = true,
+                                        .ascii_only = true};
+
+    TileView tile;
+    tile.SetColumns(
+        n, {c_const_i64, c_flat_i64, c_flat_u64, c_flat_num, c_dict_str});
+    ASSERT_TRUE(tile.Valid());
+
+    Schema in_schema(
+        "in", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+               Column("u", ValueType::kInt64), Column("n", ValueType::kNumeric),
+               Column("s", ValueType::kVarChar)});
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Schema out_schema("out", {Column("a", ValueType::kDouble),
+                              Column("b", ValueType::kNumeric),
+                              Column("u", ValueType::kNumeric),
+                              Column("n", ValueType::kDouble), ci_col});
+
+    OocConcatSource concat(
+        {{.source = std::make_shared<SingleTileSource>(tile, src_arena),
+          .operators = {},
+          .schema = in_schema,
+          .provably_null_cols = {}},
+         {.source = std::make_shared<RowVectorSource>(std::vector<Row>{}),
+          .operators = {},
+          .schema = out_schema,
+          .provably_null_cols = {}}},
+        out_schema);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 64 * 1024, {});
+    ASSERT_EQ(concat.Open(&ctx), Status::kSuccess);
+    TileArena out_arena;
+    TileView out_tile;
+    auto got = concat.NextTile(&ctx, out_arena, &out_tile, 16);
+    ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+    ASSERT_TRUE(got.Value());
+    ASSERT_TRUE(out_tile.Valid());
+    // Zero-boxing proof: kConst stays kConst, kDict stays kDict with ordered=0!
+    EXPECT_EQ(out_tile.Size(), 4U);
+    EXPECT_EQ(out_tile.Col(0).encoding, TileEncoding::kConst);
+    EXPECT_EQ(out_tile.Col(0).logical_type, ValueType::kDouble);
+    EXPECT_EQ(out_tile.Col(1).logical_type, ValueType::kNumeric);
+    EXPECT_EQ(out_tile.Col(1).phys_type.kind, PhysTypeKind::kDec128);
+    EXPECT_EQ(out_tile.Col(2).logical_type, ValueType::kNumeric);
+    EXPECT_EQ(out_tile.Col(2).phys_type.kind, PhysTypeKind::kDec128);
+    EXPECT_EQ(out_tile.Col(3).logical_type, ValueType::kDouble);
+    EXPECT_EQ(out_tile.Col(4).encoding, TileEncoding::kDict);
+    EXPECT_EQ(out_tile.Col(4).collation, Collation::kCaseInsensitive);
+    EXPECT_FALSE(out_tile.Col(4).meta.dict.ordered);
+
+    EXPECT_DOUBLE_EQ(out_tile.ValueAt(0, 0).value.double_value, 0.0);
+    EXPECT_EQ(out_tile.ValueAt(1, 0).AsNumeric(), Numeric128::FromInt64(-42));
+    EXPECT_TRUE(out_tile.ValueAt(1, 1).IsNull());
+    EXPECT_EQ(out_tile.ValueAt(1, 2).AsNumeric(),
+              Numeric128::FromInt64(std::numeric_limits<int64_t>::min()));
+    EXPECT_EQ(out_tile.ValueAt(1, 3).AsNumeric(), Numeric128::FromInt64(7));
+    EXPECT_EQ(out_tile.ValueAt(2, 0).AsNumeric(),
+              Numeric128::FromUint64(UINT64_MAX));
+    EXPECT_DOUBLE_EQ(out_tile.ValueAt(3, 0).value.double_value, 123.45);
+    EXPECT_DOUBLE_EQ(out_tile.ValueAt(3, 1).value.double_value, -0.50);
+    EXPECT_TRUE(out_tile.ValueAt(3, 2).IsNull());
+    EXPECT_DOUBLE_EQ(out_tile.ValueAt(3, 3).value.double_value, 1.0);
+    EXPECT_EQ(out_tile.ValueAt(4, 0).Collation(),
+              static_cast<uint8_t>(Collation::kCaseInsensitive));
+    EXPECT_EQ(out_tile.ValueAt(4, 0).AsStringView(), "Alpha");
+  }
+
+  // SQL E2E parity across resident and forced-spill modes for UNION ALL
+  // widening (INT64->DOUBLE, NUMERIC->DOUBLE, INT64->NUMERIC, und:ci).
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_coerce_sql_" + RandomString()));
+  SqlEngine eng(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* ddl :
+         {"CREATE TABLE ci (id INT64, v INT64, d DOUBLE, n NUMERIC(12, 2), "
+          "s STRING COLLATE 'und:ci', p STRING)",
+          "INSERT INTO ci VALUES "
+          "(1, 10, 1.5, NUMERIC '2.25', 'Foo', 'foo'), "
+          "(2, NULL, NULL, NULL, 'BAR', 'bar'), "
+          "(3, -9223372036854775808, 3.0, NUMERIC '-0.50', 'Baz', 'BAZ')"}) {
+      auto res = eng.Execute(ctx, ddl);
+      ASSERT_TRUE(res.HasValue()) << ddl << ": " << eng.LastError();
+      (void)res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << ddl;
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  const std::vector<std::string> sqls = {
+      "SELECT id, d, 0 AS z FROM ci UNION ALL SELECT id, v, d FROM ci "
+      "ORDER BY id, d, z",
+      "SELECT id, d FROM ci UNION ALL SELECT id, n FROM ci ORDER BY id, d",
+      "SELECT id, n FROM ci UNION ALL SELECT id, v FROM ci ORDER BY id, n",
+      "SELECT s, COUNT(*) FROM (SELECT s FROM ci UNION ALL SELECT p FROM ci) "
+      "GROUP BY s ORDER BY s",
+  };
+  auto run_all = [&](bool always_spill) {
+    TestKnobsGuard guard(always_spill ? (64ULL << 10) : 0ULL, always_spill);
+    TransactionContext ctx = db->BeginContext();
+    std::vector<std::vector<Row>> out;
+    for (const std::string& sql : sqls) {
+      auto res = eng.Execute(ctx, sql);
+      EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+      if (!res.HasValue()) {
+        out.emplace_back();
+        continue;
+      }
+      out.push_back(res.Value().Collect());
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return out;
+  };
+  const auto resident = run_all(false);
+  const auto spilled = run_all(true);
+  ASSERT_EQ(resident.size(), sqls.size());
+  EXPECT_EQ(spilled, resident);
+  ASSERT_EQ(resident[3].size(), 3U);
+  for (const Row& r : resident[3]) {
+    EXPECT_EQ(r[1], Value(int64_t{2}));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
