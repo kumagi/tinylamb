@@ -1170,12 +1170,13 @@ class ProjectOp final : public PipelineOperator {
       size_t index;
       bool owned{false};
     };
+    struct ConstSlot {};
     std::optional<LambProjectionStage::Bound> dag;
     std::shared_ptr<const LambProjectionStage> tile_stage;
     std::vector<LambTileCall> owned_tile_calls;
     StageProgram stage_program;
-    using Output =
-        std::variant<size_t, Root, TileCall, LambProjectionStage::Bound>;
+    using Output = std::variant<size_t, Root, TileCall, ConstSlot,
+                                LambProjectionStage::Bound>;
     std::vector<Output> outputs;
     size_t bound_count{};
     bool wide{};

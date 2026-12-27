@@ -1911,5 +1911,180 @@ TEST_F(WindowCoEvalTest, ParallelRankingTopKMergesSortKeyOrderDomains) {
   EXPECT_EQ(run_two_workers(w0_ci, w1_null, 1, false, false), Status::kSuccess);
 }
 
+TEST_F(WindowCoEvalTest, MultiPartitionHoistAndSingleVarCharRankingTopK) {
+  constexpr size_t kPartitions = 600;
+  constexpr size_t kRowsPerPart = 9;
+  constexpr size_t kRows = kPartitions * kRowsPerPart;
+  const Schema input_schema(
+      "mp", {Column("id", ValueType::kInt64), Column("g", ValueType::kInt64),
+             Column("ts", ValueType::kInt64), Column("v", ValueType::kInt64),
+             Column("d", ValueType::kDouble)});
+  std::vector<Row> rows;
+  rows.reserve(kRows);
+  for (size_t p = 0; p < kPartitions; ++p) {
+    for (size_t j = 0; j < kRowsPerPart; ++j) {
+      const size_t id = p * kRowsPerPart + j;
+      const int64_t ts = static_cast<int64_t>(j / 2);
+      const Value v =
+          (j == 4 && (p % 3 == 0))
+              ? Value()
+              : Value(static_cast<int64_t>((p * 7 + j * 13) % 97) - 40);
+      Value d;
+      if (p == 123 && j == 0) {
+        d = Value(1e16);
+      } else if (p == 123 && j == 1) {
+        d = Value(1.0);
+      } else if (p == 123 && j == 2) {
+        d = Value(-1e16);
+      } else if (j == 3 && (p % 5 == 0)) {
+        d = Value();
+      } else {
+        d = Value(static_cast<double>((p % 11) * 3 + j) * 0.25);
+      }
+      rows.emplace_back(Row({Value(static_cast<int64_t>(id)),
+                             Value(static_cast<int64_t>(p)), Value(ts), v, d}));
+    }
+  }
+
+  const std::vector<NamedExpression> outputs{
+      {"rn", MakeWindow("ROW_NUMBER", "", true, false)},
+      {"rk", MakeWindow("RANK", "", true, false)},
+      {"drk", MakeWindow("DENSE_RANK", "", true, false)},
+      {"sum_d", MakeWindow("SUM", "d", false, false)},
+      {"avg_d", MakeWindow("AVG", "d", false, false)},
+      {"min_d", MakeWindow("MIN", "d", false, false)},
+      {"max_v", MakeWindow("MAX", "v", false, false)},
+  };
+  Schema output_schema = input_schema;
+  std::vector<const WindowFunctionCallExpression*> ptrs;
+  for (const auto& out : outputs) {
+    ptrs.push_back(&out.expression->AsWindowFunctionCallExpression());
+    const ValueType vt =
+        (out.name == "sum_d" || out.name == "avg_d" || out.name == "min_d")
+            ? ValueType::kDouble
+            : ValueType::kInt64;
+    output_schema = output_schema + Schema("", {Column(out.name, vt)});
+  }
+
+  std::vector<std::vector<Value>> ref_cols;
+  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, input_schema, nullptr, {}, &ref_cols, true));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, par_rows,
+      RunOocWindowSink(*context_, input_schema, output_schema, outputs, rows,
+                       /*dop=*/4, size_t{64} << 20, /*always_spill=*/false));
+
+  ASSERT_EQ(par_rows.size(), kRows);
+  for (size_t r = 0; r < kRows; ++r) {
+    for (size_t c = 0; c < outputs.size(); ++c) {
+      ExpectValueBitExact(par_rows[r][input_schema.ColumnCount() + c],
+                          ref_cols[c][r],
+                          "r=" + std::to_string(r) + " c=" + std::to_string(c));
+    }
+  }
+
+  // Single-VARCHAR-partition RankingTopK with NULL partition + ties at dop=2.
+  const Schema vc_in("vc", {Column("cat", ValueType::kVarChar),
+                            Column("v", ValueType::kDouble)});
+  const Schema vc_out = vc_in + Schema("", {Column("rk", ValueType::kInt64)});
+  std::vector<NamedExpression> vc_exprs{
+      {"rk", WindowFunctionCallExp(
+                 "RANK", {}, {ColumnValueExp("cat")},
+                 {WindowOrderTerm{ColumnValueExp("v"), false, false}})}};
+  std::vector<Row> w0_rows{
+      Row({Value("books"), Value(30.0)}), Row({Value("books"), Value(20.0)}),
+      Row({Value("books"), Value(20.0)}), Row({Value("books"), Value(10.0)}),
+      Row({Value(), Value(50.0)}),
+  };
+  std::vector<Row> w1_rows{
+      Row({Value("music"), Value(90.0)}), Row({Value("music"), Value(80.0)}),
+      Row({Value("music"), Value(70.0)}), Row({Value(), Value(40.0)}),
+      Row({Value(), Value(30.0)}),
+  };
+
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{64} << 20));
+  OocQueryMetrics metrics;
+  PipelineContext ctx(context_.get(), std::move(grant), 2);
+  OocQueryScope scope(&metrics, &ctx.grant);
+  ctx.permitted_dop = 2;
+  OocWindowSink sink(vc_in, vc_out, vc_exprs, /*preserve_input_order=*/false,
+                     /*spill_capable_plan=*/true, size_t{64} << 20);
+  ASSERT_TRUE(sink.TryEnableRankingLimit(0, 2));
+  ASSERT_SUCCESS(sink.Init(&ctx, 2));
+
+  auto feed_vc = [&](size_t wi, const std::vector<Row>& in) -> Status {
+    DataChunk chunk(vc_in, in.size());
+    for (const Row& r : in) chunk.Append(r);
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+    return sink.ConsumeTile(&ctx, wi, tile);
+  };
+  ASSERT_SUCCESS(feed_vc(0, w0_rows));
+  ASSERT_SUCCESS(feed_vc(1, w1_rows));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  TileArena out_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  std::vector<Row> got;
+  while (true) {
+    TileView tile;
+    ASSIGN_OR_ASSERT_FAIL(bool, has,
+                          src->NextTile(&ctx, out_arena, &tile, 1024));
+    if (!has) break;
+    for (uint32_t r = 0; r < tile.Size(); ++r) got.push_back(tile.RowAt(r));
+  }
+
+  // Consume+Combine+Finalize incurred 0 row conversions; only test readout did.
+  EXPECT_EQ(metrics.Snapshot().row_conversions, got.size());
+  // books: 30(1), 20(2), 20(2) [3 rows]; music: 90(1), 80(2) [2 rows];
+  // NULL: 50(1), 40(2) [2 rows] -> 7 rows total.
+  EXPECT_EQ(got.size(), 7U);
+}
+
+TEST_F(WindowCoEvalTest, ProjectOpConstSlotZeroRowConversions) {
+  const Schema in_schema(
+      "p", {Column("a", ValueType::kInt64), Column("b", ValueType::kVarChar)});
+  const std::vector<NamedExpression> exprs{
+      {"a", ColumnValueExp("a")},
+      {"c_null", ConstantValueExp(Value())},
+      {"c_str", ConstantValueExp(Value("store channel"))},
+      {"b", ColumnValueExp("b")},
+  };
+  ProjectOp op(exprs, in_schema);
+  DataChunk chunk(in_schema, 4);
+  chunk.Append(Row({Value(int64_t{10}), Value("x")}));
+  chunk.Append(Row({Value(int64_t{20}), Value("y")}));
+  chunk.Append(Row({Value(int64_t{30}), Value()}));
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView in_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(chunk, arena, &in_tile));
+
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{8} << 20));
+  OocQueryMetrics metrics;
+  PipelineContext ctx(context_.get(), std::move(grant), 1);
+  OocQueryScope scope(&metrics, &ctx.grant);
+  ASSERT_SUCCESS(op.Open(&ctx));
+  TileView out_tile;
+  bool exhausted = false;
+  ASSERT_SUCCESS(op.ProcessTile(&ctx, in_tile, arena, &out_tile, &exhausted));
+
+  EXPECT_EQ(metrics.Snapshot().row_conversions, 0U);
+  ASSERT_EQ(out_tile.Size(), 3U);
+  ASSERT_EQ(out_tile.ColumnCount(), 4U);
+  EXPECT_EQ(out_tile.Col(1).encoding, TileEncoding::kConst);
+  EXPECT_TRUE(out_tile.Col(1).IsAllNull());
+  EXPECT_NE(out_tile.Col(2).encoding, TileEncoding::kRowRef);
+  EXPECT_EQ(out_tile.ValueAt(2, 0), Value("store channel"));
+  EXPECT_EQ(out_tile.ValueAt(2, 2), Value("store channel"));
+  EXPECT_EQ(out_tile.ValueAt(0, 1), Value(int64_t{20}));
+  EXPECT_TRUE(out_tile.ValueAt(3, 2).IsNull());
+}
+
 }  // namespace
 }  // namespace tinylamb

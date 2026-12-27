@@ -16327,6 +16327,10 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
             continue;
           }
         }
+        if (expr && expr->Type() == TypeTag::kConstantValue) {
+          outputs.emplace_back(SharedCompiledProject::ConstSlot{});
+          continue;
+        }
         outputs.clear();
         compiled->tile_stage.reset();
         compiled->owned_tile_calls.clear();
@@ -16741,6 +16745,22 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const TileView& input,
         cols[i] = src;
       }
       keep_input_pins = true;
+      continue;
+    }
+    if (std::holds_alternative<SharedCompiledProject::ConstSlot>(binding)) {
+      if (!expressions_[i].expression ||
+          expressions_[i].expression->Type() != TypeTag::kConstantValue) {
+        return StatusError(StatusCode::kCorrupt,
+                           "invalid compiled constant projection slot");
+      }
+      // Read live ConstantValue::GetValue() so PlanCache ParameterSlot rebinds
+      // are always reflected in O(1) const-encoded columns.
+      ASSIGN_OR_RETURN(
+          TileColumnView, cv,
+          TileColumnView::MakeConstValue(
+              expressions_[i].expression->AsConstantValue().GetValue(), n,
+              out_arena));
+      cols[i] = cv;
       continue;
     }
     if (const auto* root = std::get_if<SharedCompiledProject::Root>(&binding)) {
