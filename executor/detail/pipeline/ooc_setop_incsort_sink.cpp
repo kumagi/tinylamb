@@ -1521,6 +1521,7 @@ Status OocConcatSource::Open(PipelineContext* ctx) {
   opened_ = true;
   active_idx_ = 0;
   cur_child_eof_ = false;
+  seen_non_null_varchar_.clear();
   return inputs_.empty()
              ? Status::kSuccess
              : OpenStreamChain(ctx, inputs_[0].source, inputs_[0].operators);
@@ -1552,13 +1553,23 @@ StatusOr<bool> OocConcatSource::NextTile(PipelineContext* ctx, TileArena& arena,
           arena.Rewind(mark);
           return InvalidArg(kColCountErr);
         }
+        if (seen_non_null_varchar_.size() != common_types_.size()) {
+          seen_non_null_varchar_.assign(common_types_.size(), 0);
+        }
         for (size_t c = 0; c < common_types_.size(); ++c) {
           const TileColumnView& col = batch.Col(c);
           const ValueType bt = col.logical_type;
-          if (bt != ValueType::kNull &&
-              (common_types_[c] == ValueType::kNull ||
-               (common_types_[c] == ValueType::kVarChar &&
-                bt == ValueType::kStruct && !col.is_heterogeneous))) {
+          if (bt == ValueType::kNull) {
+            continue;
+          }
+          if (common_types_[c] == ValueType::kNull) {
+            common_types_[c] = bt;
+          } else if (common_types_[c] == ValueType::kVarChar &&
+                     bt == ValueType::kStruct && !col.is_heterogeneous) {
+            if (seen_non_null_varchar_[c] != 0) {
+              arena.Rewind(mark);
+              return InvalidArg("set operation value cannot be coerced");
+            }
             common_types_[c] = bt;
           }
         }
@@ -1567,6 +1578,31 @@ StatusOr<bool> OocConcatSource::NextTile(PipelineContext* ctx, TileArena& arena,
             !st.ok()) {
           arena.Rewind(mark);
           return st;
+        }
+        for (size_t c = 0; c < common_types_.size(); ++c) {
+          if (common_types_[c] != ValueType::kVarChar ||
+              seen_non_null_varchar_[c] != 0) {
+            continue;
+          }
+          const TileColumnView& col = batch.Col(c);
+          if (col.logical_type != ValueType::kVarChar || col.IsAllNull()) {
+            continue;
+          }
+          if (!col.HasNulls() && !batch.HasSelection() &&
+              !col.is_heterogeneous) {
+            seen_non_null_varchar_[c] = 1;
+            continue;
+          }
+          for (uint32_t r = 0; r < batch.Size(); ++r) {
+            if (batch.IsNull(c, r)) {
+              continue;
+            }
+            if (!col.is_heterogeneous ||
+                batch.ValueAt(c, r).type == ValueType::kVarChar) {
+              seen_non_null_varchar_[c] = 1;
+              break;
+            }
+          }
         }
         *out = std::move(batch);
         return true;

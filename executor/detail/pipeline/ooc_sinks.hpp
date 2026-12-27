@@ -2264,6 +2264,7 @@ class OocConcatSource final : public PipelineSource {
   std::vector<OocSetOpInputStream> inputs_;
   Schema output_schema_;
   std::vector<ValueType> common_types_;
+  std::vector<uint8_t> seen_non_null_varchar_;
   Status common_type_status_{Status::kSuccess};
   size_t active_idx_{0};
   bool opened_{false};

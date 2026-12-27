@@ -25998,5 +25998,89 @@ TEST(PipelineP3bTest, SetOpPreservesStructValuesAcrossConcatMergeAndDistinct) {
   }
 }
 
+TEST(PipelineP3bTest, SetOpRejectsVarCharToStructAfterNonNullVarChar) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_c7_p1_3_" + RandomString()));
+  SqlEngine eng(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* ddl :
+         {"CREATE TABLE p_vc_mix (id INT64, s STRING)",
+          "INSERT INTO p_vc_mix SELECT id, IF(id = 1, 'x', NULL) "
+          "FROM UNNEST(GENERATE_ARRAY(1, 2048)) AS id"}) {
+      auto res = eng.Execute(ctx, ddl);
+      ASSERT_TRUE(res.HasValue()) << ddl << ": " << eng.LastError();
+      (void)res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << ddl;
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spill" : "resident");
+    const ScopedEnvVar always_spill("TINYLAMB_ALWAYS_SPILL", spill ? "1" : "0");
+    const TestKnobsGuard guard(spill ? 4096U : (size_t{64} << 20), spill);
+    TransactionContext ctx = db->BeginContext();
+
+    for (const std::string& bad : {
+             // Branch order A (STRUCT first).
+             std::string("SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s UNION ALL SELECT 'not_a_struct' AS s"),
+             // Branch order B (STRING first).
+             std::string("SELECT 'not_a_struct' AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+             // NULL then non-NULL STRING then STRUCT.
+             std::string("SELECT NULL AS s UNION ALL SELECT 'x' AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+             std::string("SELECT CAST(NULL AS STRING) AS s UNION ALL "
+                         "SELECT 'x' AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+             // Multi-tile branch: non-NULL STRING in tile 0, NULLs in tile 1.
+             std::string("SELECT s FROM p_vc_mix UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+         }) {
+      SCOPED_TRACE(bad);
+      auto res = eng.Execute(ctx, bad);
+      Status st = res.GetStatus();
+      if (res.HasValue()) {
+        (void)res.Value().Collect();
+        st = res.Value().GetStatus();
+      }
+      EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument)
+          << bad << ": " << st;
+      EXPECT_NE(st.GetMessage().find("set operation value cannot be coerced"),
+                std::string::npos)
+          << bad << ": " << st;
+    }
+
+    // NULL-only branch before conditional STRUCT stays valid.
+    for (const std::string& ok_sql : {
+             std::string("SELECT NULL AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+             std::string("SELECT CAST(NULL AS STRING) AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+         }) {
+      SCOPED_TRACE(ok_sql);
+      auto res = eng.Execute(ctx, ok_sql);
+      ASSERT_TRUE(res.HasValue()) << ok_sql << ": " << eng.LastError();
+      auto rows = res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << ok_sql;
+      ASSERT_EQ(rows.size(), 2U);
+      const size_t s_idx = rows[0][0].IsNull() ? 1U : 0U;
+      EXPECT_TRUE(rows[1U - s_idx][0].IsNull());
+      ASSERT_EQ(rows[s_idx][0].type, ValueType::kStruct);
+      EXPECT_EQ(rows[s_idx][0].StructFields()[0].second.AsStringView(), "a");
+    }
+
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
