@@ -40,6 +40,7 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3b_test.hpp"
+#include "executor/detail/work_table_index.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/index_only_scan.hpp"
 #include "executor/pipeline_lowering.hpp"
@@ -2524,7 +2525,8 @@ TEST(PipelineP3bTest, OocSetOpHandlesMixedCollationAndSpillsOnTightFinalize) {
   const auto rows = DrainExecutor(&exec);
 
   ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
-  EXPECT_EQ(rows.size(), 2U);
+  // Untagged "Beta" is no peer of und:ci "beta", as in DISTINCT and GROUP BY.
+  EXPECT_EQ(rows.size(), 3U);
 }
 
 TEST(PipelineP3bTest, OocGroupAggSkewEnforcesBudgetForApproxAndCollectionAggs) {
@@ -2709,7 +2711,9 @@ TEST(PipelineP3bTest,
   ASSERT_TRUE(retry_or.HasValue()) << retry_or.GetStatus();
   const auto rows = retry_or.Value().Collect();
   ASSERT_EQ(retry_or.Value().GetStatus(), Status::kSuccess);
-  ASSERT_EQ(rows.size(), 2U);
+  // Untagged 'Abc' is no peer of und:ci 'ABC' under per-value
+  // CanonicalDistinctValue (C6-P0-7), matching DISTINCT and GROUP BY.
+  ASSERT_EQ(rows.size(), 3U);
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
@@ -25757,6 +25761,584 @@ TEST(PipelineP3bTest, DistinctAndGroupByPreserveCollateRepresentativeBytes) {
           << "got unexpected/lowercased row after demotion: " << s;
     }
   }
+}
+
+TEST(PipelineP3bTest, RecursiveCteUnionDistinctPreservesUntaggedMixedCase) {
+  const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const auto bin = static_cast<uint8_t>(Collation::kBinary);
+
+  relational_detail::WorkTableIndex idx;
+  EXPECT_TRUE(idx.Insert(Row({Value("x").WithCollation(ci)})));
+  EXPECT_TRUE(idx.Insert(Row({Value("X")})));
+  EXPECT_FALSE(idx.Insert(Row({Value("X").WithCollation(ci)})));
+  EXPECT_FALSE(idx.Insert(Row({Value("X").WithCollation(bin)})));
+  EXPECT_EQ(idx.size(), 2U);
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_c6_p0_7_" + RandomString()));
+  SqlEngine eng(*db);
+  for (const auto& [budget, spill] :
+       {std::pair<size_t, bool>{size_t{64} << 20, false},
+        std::pair<size_t, bool>{size_t{16} << 10, false},
+        std::pair<size_t, bool>{size_t{16} << 10, true}}) {
+    SCOPED_TRACE(std::string("budget=") + std::to_string(budget) +
+                 (spill ? " spill" : " resident"));
+    const TestKnobsGuard guard(budget, spill);
+    TransactionContext ctx = db->BeginContext();
+    const auto collect = [&](const std::string& sql) {
+      auto res = eng.Execute(ctx, sql);
+      EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+      std::vector<std::string> out;
+      if (!res.HasValue()) {
+        return out;
+      }
+      for (const Row& r : res.Value().Collect()) {
+        out.push_back(r[0].IsNull() ? "<null>"
+                                    : std::string(r[0].AsStringView()));
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+      std::ranges::sort(out);
+      return out;
+    };
+
+    // Untagged 'X' is distinct from und:ci 'x' (CanonicalDistinctValue).
+    EXPECT_EQ(collect("WITH RECURSIVE r AS ("
+                      "SELECT COLLATE('x', 'und:ci') AS v "
+                      "UNION DISTINCT "
+                      "SELECT 'X' AS v FROM r WHERE v = 'x'"
+                      ") SELECT v FROM r"),
+              (std::vector<std::string>{"X", "x"}));
+
+    // Uniform und:ci collapses and terminates cleanly, keeping display case.
+    EXPECT_EQ(collect("WITH RECURSIVE r AS ("
+                      "SELECT COLLATE('X', 'und:ci') AS v "
+                      "UNION DISTINCT "
+                      "SELECT COLLATE('x', 'und:ci') AS v FROM r WHERE v = 'x'"
+                      ") SELECT v FROM r"),
+              (std::vector<std::string>{"X"}));
+
+    // Nested STRUCT keeps untagged 'X' separate from und:ci 'x'.
+    EXPECT_EQ(collect("WITH RECURSIVE r AS ("
+                      "SELECT STRUCT(COLLATE('x', 'und:ci') AS c) AS v, 0 AS k "
+                      "UNION DISTINCT "
+                      "SELECT STRUCT('X' AS c) AS v, 0 AS k FROM r "
+                      "WHERE v.c = 'x'"
+                      ") SELECT v.c FROM r"),
+              (std::vector<std::string>{"X", "x"}));
+
+    // Multi-round mixed-tag expansion crossing the resident->spill boundary.
+    const auto wide = collect(
+        "WITH RECURSIVE r AS ("
+        "SELECT 0 AS n, COLLATE('x', 'und:ci') AS v "
+        "UNION DISTINCT "
+        "SELECT n + 1, COLLATE('x', 'und:ci') FROM r WHERE n < 250 "
+        "UNION DISTINCT "
+        "SELECT n, 'X' FROM r WHERE n = 0"
+        ") SELECT v FROM r");
+    EXPECT_EQ(wide.size(), 252U);
+
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+  }
+}
+
+TEST(PipelineP3bTest, SetOpPreservesStructValuesAcrossConcatMergeAndDistinct) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_c6_p0_9_" + RandomString()));
+  SqlEngine eng(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* ddl :
+         {"CREATE TABLE p_raw (id INT64, c STRING)",
+          "INSERT INTO p_raw VALUES (10, 'a'), (20, 'A'), (6000, 'z')"}) {
+      auto res = eng.Execute(ctx, ddl);
+      ASSERT_TRUE(res.HasValue()) << ddl << ": " << eng.LastError();
+      (void)res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << ddl;
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  for (const bool disable_jit : {false, true}) {
+    const ScopedEnvVar no_stage("TINYLAMB_DISABLE_STAGE_JIT",
+                                disable_jit ? "1" : "0");
+    const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", disable_jit ? "0" : "1");
+    const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS",
+                                 disable_jit ? "100000" : "1");
+    SetStageEvalDisabledForProcess(disable_jit);
+    const ScopeExit restore_stage(
+        [&]() noexcept { SetStageEvalDisabledForProcess(false); });
+    for (const bool spill : {false, true}) {
+      SCOPED_TRACE(std::string(disable_jit ? "jit=off " : "jit=on ") +
+                   (spill ? "spill" : "resident"));
+      const TestKnobsGuard guard(spill ? 4096U : (size_t{64} << 20), spill);
+      TransactionContext ctx = db->BeginContext();
+      const auto run = [&](const std::string& sql) -> std::vector<Row> {
+        auto res = eng.Execute(ctx, sql);
+        EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+        if (!res.HasValue()) {
+          return {};
+        }
+        auto rows = res.Value().Collect();
+        EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+        return rows;
+      };
+
+      const std::string union_all =
+          "SELECT id, STRUCT(c AS c) AS s FROM p_raw WHERE id <= 5000 "
+          "UNION ALL "
+          "SELECT id, STRUCT(c AS c) AS s FROM p_raw WHERE id > 5000";
+      auto rows = run("SELECT id, s FROM (" + union_all + ") ORDER BY id");
+      ASSERT_EQ(rows.size(), 3U);
+      const std::array<std::pair<int64_t, std::string>, 3> want{
+          {{10, "a"}, {20, "A"}, {6000, "z"}}};
+      for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(rows[i][0].AsInt64(), want[i].first);
+        ASSERT_EQ(rows[i][1].type, ValueType::kStruct)
+            << "row " << i << " got " << rows[i][1].AsString();
+        ASSERT_EQ(rows[i][1].StructFields().size(), 1U);
+        EXPECT_EQ(rows[i][1].StructFields()[0].second.AsStringView(),
+                  want[i].second);
+      }
+
+      // Bare UNION ALL without outer ORDER BY (OocConcatSource directly).
+      auto bare = run(union_all);
+      ASSERT_EQ(bare.size(), 3U);
+      std::ranges::sort(bare, {}, [](const Row& r) { return r[0].AsInt64(); });
+      for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(bare[i][0].AsInt64(), want[i].first);
+        ASSERT_EQ(bare[i][1].type, ValueType::kStruct)
+            << "bare row " << i << " got " << bare[i][1].AsString();
+        ASSERT_EQ(bare[i][1].StructFields().size(), 1U);
+        EXPECT_EQ(bare[i][1].StructFields()[0].second.AsStringView(),
+                  want[i].second);
+      }
+
+      // Outer field read s.c over UNION ALL.
+      auto projected =
+          run("SELECT id, s.c FROM (" + union_all + ") ORDER BY id");
+      ASSERT_EQ(projected.size(), 3U);
+      for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(projected[i][1].AsStringView(), want[i].second);
+      }
+
+      // Conditional wrapping STRUCT (may declare kVarChar because TypeTag has
+      // no kStruct) plus a sibling INT64->DOUBLE widening column that forces
+      // CoerceTileToSchema to rebuild the tile.
+      auto widened =
+          run("SELECT id, s FROM ("
+              "SELECT id, IF(id = 10, STRUCT(c AS c), STRUCT('b' AS c)) AS s "
+              "FROM p_raw WHERE id <= 20 "
+              "UNION ALL "
+              "SELECT CAST(id AS DOUBLE), STRUCT(c AS c) AS s "
+              "FROM p_raw WHERE id > 5000) ORDER BY id");
+      ASSERT_EQ(widened.size(), 3U);
+      EXPECT_EQ(widened[0][1].type, ValueType::kStruct);
+      EXPECT_EQ(widened[0][1].StructFields()[0].second.AsStringView(), "a");
+      EXPECT_EQ(widened[1][1].type, ValueType::kStruct);
+      EXPECT_EQ(widened[1][1].StructFields()[0].second.AsStringView(), "b");
+      EXPECT_EQ(widened[2][1].type, ValueType::kStruct);
+      EXPECT_EQ(widened[2][1].StructFields()[0].second.AsStringView(), "z");
+
+      // NULL + STRUCT in both branch orders.
+      for (const std::string& sql : {
+               std::string("SELECT id, s FROM ("
+                           "SELECT 1 AS id, NULL AS s "
+                           "UNION ALL "
+                           "SELECT id, STRUCT(c AS c) AS s FROM p_raw "
+                           "WHERE id = 10) ORDER BY id"),
+               std::string("SELECT id, s FROM ("
+                           "SELECT id, STRUCT(c AS c) AS s FROM p_raw "
+                           "WHERE id = 10 "
+                           "UNION ALL "
+                           "SELECT 100 AS id, NULL AS s) ORDER BY id"),
+           }) {
+        auto nr = run(sql);
+        ASSERT_EQ(nr.size(), 2U) << sql;
+        const size_t s_idx = nr[0][1].IsNull() ? 1U : 0U;
+        EXPECT_TRUE(nr[1U - s_idx][1].IsNull()) << sql;
+        ASSERT_EQ(nr[s_idx][1].type, ValueType::kStruct) << sql;
+        EXPECT_EQ(nr[s_idx][1].StructFields()[0].second.AsStringView(), "a");
+      }
+
+      // UNION DISTINCT deduplicates duplicates and keeps structs intact.
+      auto distinct =
+          run("SELECT id, s FROM ("
+              "SELECT id, STRUCT(c AS c) AS s FROM p_raw WHERE id <= 20 "
+              "UNION DISTINCT "
+              "SELECT id, STRUCT(c AS c) AS s FROM p_raw WHERE id >= 20"
+              ") ORDER BY id");
+      ASSERT_EQ(distinct.size(), 3U);
+      for (size_t i = 0; i < 3; ++i) {
+        ASSERT_EQ(distinct[i][1].type, ValueType::kStruct);
+        EXPECT_EQ(distinct[i][1].StructFields()[0].second.AsStringView(),
+                  want[i].second);
+      }
+
+      // Genuine STRING vs STRUCT fails closed instead of producing empty
+      // STRUCT().
+      for (const std::string& bad : {
+               std::string("SELECT STRUCT(c AS c) FROM p_raw WHERE id = 10 "
+                           "UNION ALL SELECT 'not_a_struct'"),
+               std::string("SELECT 'not_a_struct' "
+                           "UNION ALL SELECT STRUCT(c AS c) FROM p_raw "
+                           "WHERE id = 10"),
+           }) {
+        auto res = eng.Execute(ctx, bad);
+        Status st = res.GetStatus();
+        if (res.HasValue()) {
+          (void)res.Value().Collect();
+          st = res.Value().GetStatus();
+        }
+        EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument)
+            << bad << ": " << st;
+      }
+
+      EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, SetOpRejectsVarCharToStructAfterNonNullVarChar) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_c7_p1_3_" + RandomString()));
+  SqlEngine eng(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* ddl :
+         {"CREATE TABLE p_vc_mix (id INT64, s STRING)",
+          "INSERT INTO p_vc_mix SELECT id, IF(id = 1, 'x', NULL) "
+          "FROM UNNEST(GENERATE_ARRAY(1, 2048)) AS id"}) {
+      auto res = eng.Execute(ctx, ddl);
+      ASSERT_TRUE(res.HasValue()) << ddl << ": " << eng.LastError();
+      (void)res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << ddl;
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spill" : "resident");
+    const ScopedEnvVar always_spill("TINYLAMB_ALWAYS_SPILL", spill ? "1" : "0");
+    const TestKnobsGuard guard(spill ? 4096U : (size_t{64} << 20), spill);
+    TransactionContext ctx = db->BeginContext();
+
+    for (const std::string& bad : {
+             // Branch order A (STRUCT first).
+             std::string("SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s UNION ALL SELECT 'not_a_struct' AS s"),
+             // Branch order B (STRING first).
+             std::string("SELECT 'not_a_struct' AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+             // NULL then non-NULL STRING then STRUCT.
+             std::string("SELECT NULL AS s UNION ALL SELECT 'x' AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+             std::string("SELECT CAST(NULL AS STRING) AS s UNION ALL "
+                         "SELECT 'x' AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+             // Multi-tile branch: non-NULL STRING in tile 0, NULLs in tile 1.
+             std::string("SELECT s FROM p_vc_mix UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+         }) {
+      SCOPED_TRACE(bad);
+      auto res = eng.Execute(ctx, bad);
+      Status st = res.GetStatus();
+      if (res.HasValue()) {
+        (void)res.Value().Collect();
+        st = res.Value().GetStatus();
+      }
+      EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument)
+          << bad << ": " << st;
+      EXPECT_NE(st.GetMessage().find("set operation value cannot be coerced"),
+                std::string::npos)
+          << bad << ": " << st;
+    }
+
+    // NULL-only branch before conditional STRUCT stays valid.
+    for (const std::string& ok_sql : {
+             std::string("SELECT NULL AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+             std::string("SELECT CAST(NULL AS STRING) AS s UNION ALL "
+                         "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) "
+                         "AS s"),
+         }) {
+      SCOPED_TRACE(ok_sql);
+      auto res = eng.Execute(ctx, ok_sql);
+      ASSERT_TRUE(res.HasValue()) << ok_sql << ": " << eng.LastError();
+      auto rows = res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << ok_sql;
+      ASSERT_EQ(rows.size(), 2U);
+      const size_t s_idx = rows[0][0].IsNull() ? 1U : 0U;
+      EXPECT_TRUE(rows[1U - s_idx][0].IsNull());
+      ASSERT_EQ(rows[s_idx][0].type, ValueType::kStruct);
+      EXPECT_EQ(rows[s_idx][0].StructFields()[0].second.AsStringView(), "a");
+    }
+
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+  }
+}
+
+TEST(PipelineP3bTest, OocConcatSourceDynamicNumericWideningUniformAndOocSafe) {
+  for (const bool force_spill : {false, true}) {
+    const ScopedEnvVar spill_env("TINYLAMB_ALWAYS_SPILL",
+                                 force_spill ? "1" : nullptr);
+    SCOPED_TRACE(force_spill ? "spill=on" : "spill=off");
+
+    const Schema s_int("s0", {Column("x", ValueType::kInt64)});
+    const Schema s_dyn("s1", {Column("x", ValueType::kNull)});
+    const Schema s_out("sout", {Column("x", ValueType::kInt64)});
+
+    // Multi-tile INT64 (>1024 rows) followed by dynamic DOUBLE widens EVERY
+    // emitted tile to kDouble (no mixed-type tile stream) and replays cleanly
+    // on Open().
+    std::vector<Row> int_rows;
+    int_rows.reserve(1100);
+    for (int64_t i = 0; i < 1100; ++i) {
+      int_rows.push_back(Row({Value(i)}));
+    }
+    const std::vector<Row> dbl_rows{Row({Value(1.5)}), Row({Value(2.5)})};
+
+    std::vector<OocSetOpInputStream> inputs;
+    inputs.push_back(OocSetOpInputStream{
+        .source = std::make_shared<ReplayableRowSource>(int_rows),
+        .operators = {},
+        .schema = s_int});
+    inputs.push_back(OocSetOpInputStream{
+        .source = std::make_shared<ReplayableRowSource>(dbl_rows),
+        .operators = {},
+        .schema = s_dyn});
+    OocConcatSource concat(std::move(inputs), s_out);
+    EXPECT_TRUE(concat.RequiresBufferMemoryGrant());
+
+    auto drain_and_verify = [&]() {
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 64 * 1024, {});
+      ASSERT_EQ(concat.Open(&ctx), Status::kSuccess);
+      TileArena arena = MakePipelineWireArena();
+      size_t count = 0;
+      double sum = 0.0;
+      while (true) {
+        TileView tile;
+        auto got = concat.NextTile(&ctx, arena, &tile, 512);
+        ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+        if (!got.Value()) {
+          break;
+        }
+        EXPECT_EQ(tile.Col(0).logical_type, ValueType::kDouble);
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          const Value v = tile.ValueAt(0, r);
+          ASSERT_EQ(v.type, ValueType::kDouble);
+          sum += v.value.double_value;
+          ++count;
+        }
+        arena.Reset();
+      }
+      arena.ReleaseAll();
+      EXPECT_EQ(count, 1102U);
+      EXPECT_DOUBLE_EQ(sum, (1099.0 * 1100.0 / 2.0) + 4.0);
+    };
+    drain_and_verify();
+    drain_and_verify();
+
+    // Dynamic NUMERIC -> DOUBLE widening + UINT64 -> NUMERIC widening.
+    {
+      const std::vector<Row> num_rows{
+          Row({Value::Numeric(Numeric128::Parse("1.25").Value())})};
+      const std::vector<Row> u64_rows{
+          Row({Value(static_cast<int64_t>(100)).WithUnsigned()})};
+      OocConcatSource u_num(
+          {{.source = std::make_shared<ReplayableRowSource>(u64_rows),
+            .operators = {},
+            .schema = s_int},
+           {.source = std::make_shared<ReplayableRowSource>(num_rows),
+            .operators = {},
+            .schema = s_dyn}},
+          s_out);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 64 * 1024, {});
+      ASSERT_EQ(u_num.Open(&ctx), Status::kSuccess);
+      DataChunk chunk;
+      size_t total = 0;
+      while (true) {
+        auto got = TestNextChunk(u_num, &ctx, &chunk, 16);
+        ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+        if (!got.Value()) break;
+        for (size_t i = 0; i < chunk.Size(); ++i) {
+          EXPECT_EQ(chunk.RowAt(i)[0].type, ValueType::kNumeric);
+          ++total;
+        }
+      }
+      EXPECT_EQ(total, 2U);
+    }
+
+    // Incompatible INT64 vs STRING and STRING vs STRUCT (C7-P1-3) are rejected.
+    {
+      const std::vector<Row> str_rows{Row({Value("hello")})};
+      const std::vector<Row> struct_rows{
+          Row({Value::Struct({{"k", Value(1)}})})};
+      OocConcatSource bad_int_str(
+          {{.source = std::make_shared<ReplayableRowSource>(
+                std::vector<Row>{Row({Value(1)})}),
+            .operators = {},
+            .schema = s_int},
+           {.source = std::make_shared<ReplayableRowSource>(str_rows),
+            .operators = {},
+            .schema = s_dyn}},
+          s_out);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 64 * 1024, {});
+      ASSERT_EQ(bad_int_str.Open(&ctx), Status::kSuccess);
+      DataChunk chunk;
+      auto res = TestNextChunk(bad_int_str, &ctx, &chunk, 16);
+      EXPECT_FALSE(res.HasValue());
+      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+      OocConcatSource bad_str_struct(
+          {{.source = std::make_shared<ReplayableRowSource>(str_rows),
+            .operators = {},
+            .schema = s_dyn},
+           {.source = std::make_shared<ReplayableRowSource>(struct_rows),
+            .operators = {},
+            .schema = s_dyn}},
+          Schema("sout", {Column("x", ValueType::kNull)}));
+      ASSERT_EQ(bad_str_struct.Open(&ctx), Status::kSuccess);
+      auto res2 = TestNextChunk(bad_str_struct, &ctx, &chunk, 16);
+      EXPECT_FALSE(res2.HasValue());
+      EXPECT_EQ(res2.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+    }
+
+    // Provably-NULL VT::kNull inputs stay zero-copy streaming (no buffer
+    // memory grant or staging spill), while mixing a provably-NULL arm with a
+    // non-provably-NULL dynamic arm still stages and widens uniformly.
+    {
+      const std::vector<Row> null_rows{Row({Value()})};
+      OocConcatSource streaming_null(
+          {{.source = std::make_shared<ReplayableRowSource>(
+                std::vector<Row>{Row({Value(int64_t{99})})}),
+            .operators = {},
+            .schema = s_int,
+            .provably_null_cols = {0}},
+           {.source = std::make_shared<ReplayableRowSource>(null_rows),
+            .operators = {},
+            .schema = s_dyn,
+            .provably_null_cols = {1}}},
+          s_out);
+      EXPECT_FALSE(streaming_null.RequiresBufferMemoryGrant());
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 64 * 1024, {});
+      ASSERT_EQ(streaming_null.Open(&ctx), Status::kSuccess);
+      DataChunk chunk;
+      size_t count = 0;
+      while (true) {
+        auto got = TestNextChunk(streaming_null, &ctx, &chunk, 16);
+        ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+        if (!got.Value()) break;
+        count += chunk.Size();
+      }
+      EXPECT_EQ(count, 2U);
+      EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, OocConcatSourceProvablyNullStreamsAndDynamicStages) {
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("p3b_ooc_concat_pnull_" + RandomString()));
+  SqlEngine eng(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* ddl :
+         {"CREATE TABLE t (a INT64, b INT64, s STRING, s2 STRING)",
+          "INSERT INTO t VALUES (1, 10, 'x', 'a'), (2, 20, 'y', 'b')"}) {
+      auto res = eng.Execute(ctx, ddl);
+      ASSERT_TRUE(res.HasValue()) << ddl << ": " << eng.LastError();
+      (void)res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << ddl;
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  const auto explain_text = [&](TransactionContext& ctx,
+                                const std::string& sql) -> std::string {
+    auto res = eng.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    std::string out;
+    for (const Row& r : rows) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        out += r[0].AsStringView();
+        out += '\n';
+      }
+    }
+    return out;
+  };
+
+  const ScopedEnvVar always_spill("TINYLAMB_ALWAYS_SPILL", "1");
+  const TestKnobsGuard spill_guard(size_t{64} << 20, /*always_spill=*/true);
+  TransactionContext ctx = db->BeginContext();
+
+  // 1. Static NULL-padded UNION ALL over non-empty table stays zero-copy
+  // streaming even when Cascades optimizes the set operation.
+  const std::string static_union_explain = explain_text(
+      ctx,
+      "EXPLAIN ANALYZE SELECT a, b FROM t UNION ALL SELECT NULL, b FROM t");
+  EXPECT_NE(static_union_explain.find("granted=0B"), std::string::npos)
+      << static_union_explain;
+  EXPECT_NE(static_union_explain.find("spill_bytes=0B"), std::string::npos)
+      << static_union_explain;
+  EXPECT_NE(static_union_explain.find("spill_ops=0"), std::string::npos)
+      << static_union_explain;
+
+  // 2. Windowed 2-column ROLLUP with CASE WHEN GROUPING(s2)=0 THEN s END
+  // keeps Plan nodes: SetOperation (never degrades to DerivedInput) with no
+  // extra SetOperation staging spill.
+  const std::string rollup_explain = explain_text(
+      ctx,
+      "EXPLAIN ANALYZE SELECT s, s2, GROUPING(s) + GROUPING(s2) AS l, "
+      "RANK() OVER (PARTITION BY GROUPING(s) + GROUPING(s2), "
+      "CASE WHEN GROUPING(s2) = 0 THEN s END ORDER BY SUM(b)) "
+      "FROM t GROUP BY ROLLUP(s, s2)");
+  EXPECT_NE(rollup_explain.find("SetOperation est_rows="), std::string::npos)
+      << rollup_explain;
+  EXPECT_NE(rollup_explain.find("spill_ops=9"), std::string::npos)
+      << rollup_explain;
+
+  // 3. 3-way UNION ALL mixing INT64 + static NULL + genuinely dynamic
+  // JSON_EXTRACT_ARRAY struct field still stages OOC and widens uniformly.
+  const std::string dyn_sql =
+      "SELECT 99 AS x UNION ALL SELECT NULL AS x UNION ALL "
+      "SELECT u.d FROM UNNEST(JSON_EXTRACT_ARRAY('[{\"d\":0.5}]')) AS u";
+  const std::string dyn_explain =
+      explain_text(ctx, "EXPLAIN ANALYZE " + dyn_sql);
+  EXPECT_EQ(dyn_explain.find("granted=0B"), std::string::npos) << dyn_explain;
+  EXPECT_NE(dyn_explain.find("spill_ops=1"), std::string::npos) << dyn_explain;
+
+  auto dyn_res = eng.Execute(ctx, dyn_sql);
+  ASSERT_TRUE(dyn_res.HasValue()) << eng.LastError();
+  auto dyn_rows = dyn_res.Value().Collect();
+  ASSERT_EQ(dyn_res.Value().GetStatus(), Status::kSuccess);
+  ASSERT_EQ(dyn_rows.size(), 3U);
+  bool saw_null = false;
+  std::vector<double> non_null_vals;
+  for (const Row& r : dyn_rows) {
+    ASSERT_EQ(r.Count(), 1U);
+    if (r[0].IsNull()) {
+      saw_null = true;
+    } else {
+      ASSERT_EQ(r[0].type, ValueType::kDouble);
+      non_null_vals.push_back(r[0].value.double_value);
+    }
+  }
+  std::ranges::sort(non_null_vals);
+  EXPECT_TRUE(saw_null);
+  ASSERT_EQ(non_null_vals.size(), 2U);
+  EXPECT_DOUBLE_EQ(non_null_vals[0], 0.5);
+  EXPECT_DOUBLE_EQ(non_null_vals[1], 99.0);
+
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
 }  // namespace

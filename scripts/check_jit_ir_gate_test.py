@@ -636,6 +636,67 @@ Disassembly of section .ltext:
     self.assertEqual(tiers["tinylamb_scalar_stage-9"], {"D", "UNKNOWN"})
     self.assertTrue(any("0 hot-fn instructions" in e for e in f_all_cold))
 
+  def test_loop_free_exec_single_is_not_expected_to_vectorize(self):
+    me_ok = {"total": 0, "unjustified": 0, "sites": []}
+    fn = "define i64 @tinylamb_group_agg_exec_single$tl{}(ptr %s, i64 %n) {{\n{}}}\n"
+    count_star = (
+        "entry:\n"
+        "  %c = load i64, ptr %s, align 8\n"
+        "  %neg = icmp slt i64 %c, 0\n"
+        "  br i1 %neg, label %fallback, label %single.entry\n"
+        "single.entry:              ; preds = %entry\n"
+        "  %t = add i64 %c, %n\n"
+        "  store i64 %t, ptr %s, align 8\n"
+        "  br label %fallback\n"
+        "fallback:                  ; preds = %entry, %single.entry\n"
+        "  %r = phi i64 [ 0, %entry ], [ %n, %single.entry ]\n"
+        "  ret i64 %r\n"
+    )
+    scalar_loop = (
+        "entry:\n"
+        "  br label %h\n"
+        "h:                         ; preds = %l, %entry\n"
+        "  %i = phi i64 [ 0, %entry ], [ %j, %l ]\n"
+        "  %x = load i64, ptr %s, align 8\n"
+        "  %z = icmp eq i64 %x, 0\n"
+        "  br i1 %z, label %l, label %d\n"
+        "l:                         ; preds = %h\n"
+        "  %j = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %j, %n\n"
+        "  br i1 %c, label %h, label %d\n"
+        "d:                         ; preds = %l, %h\n"
+        "  ret i64 0\n"
+    )
+
+    def analyze(*bodies):
+      with tempfile.TemporaryDirectory() as td:
+        for k, body in enumerate(bodies):
+          (Path(td) / f"tinylamb_group_agg-{k}.ll").write_text(
+              fn.format(k, body), encoding="utf-8")
+        cand = jg.analyze_dump_dir("adv", Path(td))
+      failures, _ = jg.evaluate_gate("G5", {"adv": cand}, me_ok)
+      return cand, [e for e in failures if "group_agg SIMD files" in e]
+
+    only_free, f_free = analyze(count_star)
+    mixed, f_mixed = analyze(count_star, scalar_loop)
+
+    self.assertEqual(only_free["group_agg_files"], 1)
+    self.assertEqual(only_free["group_agg_single_files"], 0)
+    self.assertEqual(f_free, [])
+    self.assertEqual(mixed["group_agg_single_files"], 1)
+    self.assertEqual(len(f_mixed), 1)
+    self.assertIn("SIMD files=0/1", f_mixed[0])
+
+    # Anything the check cannot prove loop-free counts as looping.
+    self.assertFalse(jg._may_loop(count_star))
+    self.assertTrue(jg._may_loop(scalar_loop))
+    self.assertTrue(jg._may_loop(
+        "entry:\n  %r = call i64 @helper(i64 %n)\n  ret i64 %r\n"))
+    self.assertTrue(jg._may_loop(
+        "entry:\n  switch i64 %n, label %a [ i64 0, label %entry ]\n"
+        "a:\n  ret i64 0\n"))
+    self.assertTrue(jg._may_loop("entry:\n  br label %missing\n"))
+
   def test_group_agg_exec_single_normalized_post_di10a(self):
     me_ok = {"total": 0, "unjustified": 0, "sites": []}
     with tempfile.TemporaryDirectory() as td:
@@ -645,8 +706,17 @@ Disassembly of section .ltext:
           encoding="utf-8",
       )
       (d / "tinylamb_group_agg-2.ll").write_text(
-          "define i64 @tinylamb_group_agg_exec_single(ptr %a) {\n"
-          "  %v = add <8 x i64> zeroinitializer, zeroinitializer\n"
+          "define i64 @tinylamb_group_agg_exec_single(ptr %a, i64 %n) {\n"
+          "entry:\n"
+          "  br label %v.h\n"
+          "v.h:                       ; preds = %v.h, %entry\n"
+          "  %i = phi i64 [ 0, %entry ], [ %j, %v.h ]\n"
+          "  %p = getelementptr i64, ptr %a, i64 %i\n"
+          "  %v = load <8 x i64>, ptr %p, align 8\n"
+          "  %j = add i64 %i, 8\n"
+          "  %c = icmp ult i64 %j, %n\n"
+          "  br i1 %c, label %v.h, label %v.d\n"
+          "v.d:                       ; preds = %v.h\n"
           "  ret i64 0\n}\n",
           encoding="utf-8",
       )
@@ -2010,6 +2080,12 @@ entry:
         "tinylamb_win_daba_range_u",
         "tinylamb_win_daba_whole",
         "tinylamb_win_daba_bounded",
+        "tinylamb_win_rows_count",
+        "tinylamb_win_rows_count_null",
+        "tinylamb_win_rows_sum",
+        "tinylamb_win_rows_sum_null",
+        "tinylamb_win_rows_avg",
+        "tinylamb_win_rows_avg_null",
     )
     win_ir = "".join(
         f"define i64 @{name}(ptr %0) {{\n  ret i64 0\n}}\n"
@@ -2028,7 +2104,7 @@ entry:
     self.assertEqual(m_ht_no_pf["ht_probe_prefetch_req_fns"], 1)
     self.assertEqual(m_ht_no_pf["ht_probe_prefetch_fns"], 0)
     self.assertTrue(m_win["is_window_stage_module"])
-    self.assertEqual(m_win["window_stage_fns"], 8)
+    self.assertEqual(m_win["window_stage_fns"], len(win_names))
 
     with tempfile.TemporaryDirectory() as td:
       d = Path(td)
@@ -2268,6 +2344,255 @@ ga.loop.b:
     ):
       self.assertTrue(any(expected in e for e in f_caps_bad), expected)
     self.assertEqual(f_caps_off, [])
+
+  def test_w10_solo_gen_promoted_and_max_per_fn_rsp_thresholds(self):
+    def _insns(n_rsp: int, n_plain: int) -> str:
+      lines: list[str] = []
+      off = 0
+      for i in range(n_rsp):
+        lines.append(
+            f"  {off:x}: 48 8b 44 24 {i * 8:02x}\tmovq\t0x{i * 8:x}(%rsp), %rax"
+        )
+        off += 5
+      for _ in range(n_plain):
+        lines.append(f"  {off:x}: 48 01 c8\taddq\t%rcx, %rax")
+        off += 3
+      return "\n".join(lines)
+
+    solo_gen_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000000000 <tinylamb_group_agg_exec_gen$tl3>:\n"
+        + _insns(12, 106)
+        + "\n"
+    )
+    coexist_gen_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000000000 <tinylamb_group_agg_exec$tl3>:\n"
+        + _insns(0, 20)
+        + "\n"
+        "0000000000000100 <tinylamb_group_agg_exec_gen$tl3>:\n"
+        + _insns(12, 106)
+        + "\n"
+    )
+    gen_plus_cold_disasm = (
+        "Disassembly of section .text:\n"
+        "0000000000000000 <tinylamb_group_agg_exec_gen$tl3>:\n"
+        + _insns(12, 106)
+        + "\n"
+        "0000000000000500 <tinylamb_group_agg_exec_cold$tl3>:\n"
+        + _insns(10, 10)
+        + "\n"
+    )
+    om_solo = jg.parse_objdump_text(solo_gen_disasm)
+    om_coexist = jg.parse_objdump_text(coexist_gen_disasm)
+    om_gc = jg.parse_objdump_text(gen_plus_cold_disasm)
+
+    min_ir = (
+        "define i64 @tinylamb_group_agg_exec_gen() {\nentry:\n  ret i64 0\n}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_group_agg-3.ll").write_text(min_ir, encoding="utf-8")
+      (d / "tinylamb_group_agg-3.o").write_bytes(b"")
+      (d / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [{
+                  "name": "tinylamb_group_agg-3",
+                  "tag": "tinylamb_group_agg",
+                  "tier": "B",
+                  "compiled": 1,
+                  "executed": 5,
+                  "rows": 4000,
+              }],
+          }),
+          encoding="utf-8",
+      )
+      with mock.patch.object(jg, "_run_objdump", return_value=solo_gen_disasm):
+        c_solo = jg.analyze_dump_dir("v3", d, objdump_bin="fake-objdump")
+
+    me_ok = {"total": 0, "unjustified": 0}
+    f_g5_default, _ = jg.evaluate_gate("G5", {"v3": c_solo}, me_ok)
+    f_g5_strict, _ = jg.evaluate_gate(
+        "G5", {"v3": c_solo}, me_ok, strict_per_fn_rsp=True
+    )
+
+    c_75 = _make_corpus("sql", hot_rsp_ratio=0.02)
+    c_75["hot_rsp_max_ratio"] = 0.075
+    c_75["worst_hot_fns"] = [{"name": "hot_75", "insns": 80, "rsp_ratio": 0.075}]
+    c_85 = _make_corpus("sql", hot_rsp_ratio=0.02)
+    c_85["hot_rsp_max_ratio"] = 0.085
+    c_85["worst_hot_fns"] = [{"name": "hot_85", "insns": 80, "rsp_ratio": 0.085}]
+
+    f_75_g5, _ = jg.evaluate_gate("G5", {"sql": c_75}, me_ok)
+    f_85_g5, _ = jg.evaluate_gate("G5", {"sql": c_85}, me_ok)
+    f_75_strict, _ = jg.evaluate_gate(
+        "G5", {"sql": c_75}, me_ok, strict_per_fn_rsp=True
+    )
+    f_75_strict_override, _ = jg.evaluate_gate(
+        "G5", {"sql": c_75}, me_ok, strict_per_fn_rsp=True, max_per_fn_rsp=0.10
+    )
+    f_75_custom, _ = jg.evaluate_gate(
+        "G5", {"sql": c_75}, me_ok, max_per_fn_rsp=0.06
+    )
+    f_85_disabled, _ = jg.evaluate_gate(
+        "G5", {"sql": c_85}, me_ok, max_per_fn_rsp=0.0
+    )
+    f_85_g1, _ = jg.evaluate_gate("G1", {"sql": c_85}, me_ok)
+    f_85_g1_custom, _ = jg.evaluate_gate(
+        "G1", {"sql": c_85}, me_ok, max_per_fn_rsp=0.08
+    )
+
+    self.assertEqual(om_solo["hot_insns"], 118)
+    self.assertEqual(om_solo["hot_rsp_refs"], 12)
+    self.assertEqual(om_coexist["hot_insns"], 20)
+    self.assertEqual(om_coexist["hot_rsp_refs"], 0)
+    self.assertEqual(om_gc["hot_insns"], 118)
+    self.assertEqual(om_gc["hot_rsp_refs"], 12)
+    self.assertAlmostEqual(
+        c_solo["hot_rsp_ratio_non_tier_d"], round(12 / 118, 4)
+    )
+    self.assertEqual(
+        c_solo["worst_hot_fns_non_tier_d"][0]["name"],
+        "tinylamb_group_agg_exec_gen$tl3",
+    )
+    self.assertTrue(
+        any(
+            "tinylamb_group_agg_exec_gen$tl3" in e and "< 8.00%" in e
+            for e in f_g5_default
+        )
+    )
+    self.assertTrue(
+        any(
+            "tinylamb_group_agg_exec_gen$tl3" in e and "< 5.00%" in e
+            for e in f_g5_strict
+        )
+    )
+    self.assertEqual(f_75_g5, [])
+    self.assertTrue(any("hot_85" in e and "< 8.00%" in e for e in f_85_g5))
+    self.assertTrue(any("hot_75" in e and "< 5.00%" in e for e in f_75_strict))
+    self.assertTrue(
+        any("hot_75" in e and "< 5.00%" in e for e in f_75_strict_override)
+    )
+    self.assertTrue(any("hot_75" in e and "< 6.00%" in e for e in f_75_custom))
+    self.assertEqual(f_85_disabled, [])
+    self.assertEqual(f_85_g1, [])
+    self.assertTrue(any("hot_85" in e and "< 8.00%" in e for e in f_85_g1_custom))
+
+  def test_scalar_stage_alloca_and_hot_loop_volatile_loads(self):
+    slice_ir = (
+        "define i64 @tinylamb_scalar_stage_warm(ptr %0) {\n"
+        "entry:\n"
+        "  %s = alloca [12 x i64], align 8\n"
+        "  %r = call i64 @tinylamb_scalar_stage_slice(ptr %s)\n"
+        "  ret i64 %r\n"
+        "}\n"
+        "define internal i64 @tinylamb_scalar_stage_slice(ptr %0) {\n"
+        "entry:\n"
+        "  %e = load volatile ptr, ptr %0, align 8\n"
+        "  br label %loop\n"
+        "loop:                         ; preds = %loop, %entry\n"
+        "  %i = phi i64 [ 0, %entry ], [ %n, %loop ]\n"
+        "  %a = load volatile ptr, ptr %0, align 8\n"
+        "  %b = load volatile ptr, ptr %0, align 8  ; load volatile\n"
+        "  %n = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %n, 64\n"
+        "  br i1 %c, label %loop, label %done\n"
+        "done:\n"
+        "  %z = load volatile i64, ptr %0, align 8\n"
+        "  ret i64 %z\n"
+        "}\n"
+    )
+    concat_ir = (
+        "define i64 @tinylamb_scalar_stage(ptr %0) {\n"
+        "  %7 = alloca [5 x ptr], align 8\n"
+        "  %8 = call preserve_mostcc { ptr, i64 } @TinylambConcatN(ptr %0, "
+        "i32 5, ptr nonnull @lf, ptr nonnull %7), !noalias !9\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    lazy_ir = (
+        "define i64 @tinylamb_group_agg_exec(ptr %0) {\n"
+        "entry:\n"
+        "  br label %ga.ul\n"
+        "ga.ul:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %n, %ga.ul.n ]\n"
+        "  %p = load volatile ptr, ptr %0, align 8\n"
+        "  br i1 true, label %ga.ul.n, label %reject\n"
+        "reject:\n"
+        "  %q = load volatile i64, ptr %0, align 8\n"
+        "  br label %ga.ul.n\n"
+        "ga.ul.n:\n"
+        "  %n = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %n, 64\n"
+        "  br i1 %c, label %ga.ul, label %done\n"
+        "done:\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    me_ok = {"total": 0, "unjustified": 0}
+
+    def _analyze(tag: str, ir: str, tier: str) -> dict:
+      with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / f"{tag}-0.ll").write_text(ir, encoding="utf-8")
+        (d / "jit_stats-1.json").write_text(
+            json.dumps({
+                "schema": 1,
+                "kernels": [{
+                    "name": f"{tag}-0", "tag": tag, "tier": tier,
+                    "compiled": 1, "executed": 1, "rows": 64,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        return jg.analyze_dump_dir("sql", d, objdump_bin=None)
+
+    warm = _analyze("tinylamb_scalar_stage_warm", slice_ir, "B")
+    warm_d = _analyze("tinylamb_scalar_stage_warm", slice_ir, "D")
+    concat = _analyze("tinylamb_scalar_stage", concat_ir, "B")
+    agg = _analyze("tinylamb_group_agg", lazy_ir, "A")
+    f_warm, notes = jg.evaluate_gate("G5", {"sql": warm}, me_ok)
+    f_warm_g4, _ = jg.evaluate_gate("G4", {"sql": warm}, me_ok)
+    f_warm_d, _ = jg.evaluate_gate("G5", {"sql": warm_d}, me_ok)
+    f_concat, _ = jg.evaluate_gate("G5", {"sql": concat}, me_ok)
+    f_agg, _ = jg.evaluate_gate("G5", {"sql": agg}, me_ok)
+    summary = jg.format_summary({
+        "gate": "G5",
+        "ok": not f_warm,
+        "corpora": {"sql": warm},
+        "notes": notes,
+        "failures": f_warm,
+    })
+
+    # The scratch is counted although `_warm` is not a hot suffix, and only the
+    # two loads the loop repeats are.
+    self.assertEqual(warm["totals"]["non_tier_d_alloca"], 1)
+    self.assertEqual(warm["totals"]["scalar_stage_alloca"], 1)
+    self.assertEqual(warm["totals"]["hot_loop_volatile_loads"], 2)
+    self.assertEqual(
+        warm["scalar_stage_alloca_mods"], ["tinylamb_scalar_stage_warm-0"]
+    )
+    self.assertTrue(
+        any(
+            "scalar_stage alloca_post=1" in e
+            and "tinylamb_scalar_stage_warm-0" in e
+            for e in f_warm
+        )
+    )
+    self.assertIn("alloca=1(ss=1) vol_loads=2 ", summary)
+    self.assertFalse(any("alloca_post" in e for e in f_warm_g4))
+    # The operand array of a runtime helper is reported, not rejected.
+    self.assertEqual(concat["totals"]["non_tier_d_alloca"], 1)
+    self.assertEqual(concat["totals"]["scalar_stage_alloca"], 0)
+    self.assertFalse(any("alloca_post" in e for e in f_concat))
+    # Tier D keeps its allocas: `mem2reg` alone does not remove them all.
+    self.assertEqual(warm_d["totals"]["alloca_post"], 1)
+    self.assertEqual(warm_d["totals"]["scalar_stage_alloca"], 0)
+    self.assertFalse(any("alloca_post" in e for e in f_warm_d))
+    # Descriptor reads of row-atomic lazy sums are reported, not rejected.
+    self.assertEqual(agg["totals"]["hot_loop_volatile_loads"], 1)
+    self.assertFalse(any("volatile" in e or "alloca" in e for e in f_agg))
 
 
 if __name__ == "__main__":

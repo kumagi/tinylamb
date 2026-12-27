@@ -16,9 +16,23 @@ bool WorkTableRowEqual::operator()(const Row& left, const Row& right) const {
     return false;
   }
   for (size_t i = 0; i < left.values_.size(); ++i) {
-    // NULL equals NULL, NaN collapses, -0.0 equals +0.0 and a collated
-    // VARCHAR pair folds -- the one peer rule (type/collation.hpp).
-    if (!EqualUnderCollation(left.values_[i], right.values_[i])) {
+    // NULL equals NULL, NaN collapses, -0.0 equals +0.0, and each VARCHAR folds
+    // only by its own `und:ci` tag (matching CanonicalDistinctValue / DISTINCT
+    // / GROUP BY — an untagged 'X' never collapses into `und:ci` 'x').
+    const Value& lv = left.values_[i];
+    const Value& rv = right.values_[i];
+    if (lv.type == ValueType::kVarChar && rv.type == ValueType::kVarChar) {
+      if (CompareFoldedVarChar(
+              lv.value.varchar_value,
+              CollationOf(lv) == Collation::kCaseInsensitive && !lv.IsJson(),
+              rv.value.varchar_value,
+              CollationOf(rv) == Collation::kCaseInsensitive && !rv.IsJson()) !=
+          0) {
+        return false;
+      }
+      continue;
+    }
+    if (CanonicalDistinctValue(lv) != CanonicalDistinctValue(rv)) {
       return false;
     }
   }

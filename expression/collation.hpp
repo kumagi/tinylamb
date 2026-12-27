@@ -3,6 +3,7 @@
 #define TINYLAMB_EXPRESSION_COLLATION_HPP
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -12,11 +13,26 @@
 namespace tinylamb {
 class Schema;
 
-// Static explicit COLLATE(...) resolution; returns kNone for non-literal or
-// unannotated expressions (use CollationOf(value) for runtime value collation).
+// Static collation of an expression: COLLATE(...), a tagged literal, a schema
+// column, or a conditional (CASE, IF, COALESCE, NULLIF, ...) whose branches all
+// agree. NULL adopts the other branches' collation; any other disagreement,
+// including with an untagged string literal, returns kNone rather than claiming
+// a tag the values lack (use CollationOf(value) for the runtime tag). Without a
+// schema columns are kNone.
 [[nodiscard]] Collation CollationOfExpression(const Expression& expression);
 [[nodiscard]] Collation CollationOfExpression(const Expression& expression,
                                               const Schema& schema);
+
+// True when some value of `expression`, or text inside it, can carry
+// `collation` at runtime, even where CollationOfExpression says kNone
+// (COALESCE(ci_column, 'x')). Expressions it cannot see through count as able
+// to. `column_may_carry` answers for the columns it reads.
+[[nodiscard]] bool ExpressionMayProduceCollation(
+    const Expression& expression, Collation collation,
+    const std::function<bool(const ColumnName&)>& column_may_carry);
+
+// True when `value` is und:ci text or a STRUCT / ARRAY holding some.
+[[nodiscard]] bool HoldsCaseInsensitiveText(const Value& value) noexcept;
 
 struct CollatedOrdinal {
   int64_t ordinal{0};
@@ -36,6 +52,14 @@ struct CollatedOrdinal {
                                             const Schema& schema);
 
 [[nodiscard]] bool HasExplicitCollation(const ExpressionBase* expression);
+// The constant an outer column takes inside a correlated subquery. Its
+// collation stays implicit, as the column's is, so an explicit COLLATE() on the
+// other side of a comparison overrides it and a different implicit one
+// conflicts.
+[[nodiscard]] Expression BoundColumnExp(Value value);
+// The constant `source` folds to, implicitly collated when `source` is.
+[[nodiscard]] Expression FoldedConstantExp(const Expression& source,
+                                           Value value);
 [[nodiscard]] Collation ImplicitSchemaCollation(
     const ExpressionBase* expression, const Schema& schema);
 [[nodiscard]] Collation ImplicitSchemaCollation(

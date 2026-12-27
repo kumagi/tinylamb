@@ -399,7 +399,8 @@ uint64_t HashFullValue(const Value& value,
     }
     case ValueType::kArray: {
       uint64_t h = HashCombine64(0x4152525900000001ULL,
-                                 StatsHashBytes64(value.ArrayElementSqlType()));
+                                 StatsHashBytes64(CanonicalArrayElementType(
+                                     value.ArrayElementSqlType())));
       h = HashCombine64(h, U64(value.ArrayElements().size()));
       for (const Value& elem : value.ArrayElements()) {
         h = HashCombine64(h, HashFullValue(elem));
@@ -627,6 +628,27 @@ bool IsValidScalarElemValue(const Value& v) noexcept;
 
 bool IsDoubleNaN(const Value& v) noexcept {
   return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
+}
+
+bool ValueContainsNaNRec(const Value& v,  // NOLINT(misc-no-recursion)
+                         size_t depth) noexcept {
+  if (v.IsNull() || depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (v.type == ValueType::kDouble) {
+    return std::isnan(v.value.double_value);
+  }
+  if (v.type == ValueType::kArray) {
+    return std::ranges::any_of(v.ArrayElements(), [depth](const Value& e) {
+      return ValueContainsNaNRec(e, depth + 1);
+    });
+  }
+  if (v.type == ValueType::kStruct) {
+    return std::ranges::any_of(v.StructFields(), [depth](const auto& f) {
+      return ValueContainsNaNRec(f.second, depth + 1);
+    });
+  }
+  return false;
 }
 
 bool SameValue(const Value& left, const Value& right) {
@@ -1956,13 +1978,25 @@ struct CompositeCollector {
                     pop_scale))
               : raw_nn_elems;
       std::vector<Value> sorted = arr_elem_sample;
-      std::ranges::sort(sorted, [](const Value& a, const Value& b) {
-        return a.type != b.type ? a.type < b.type : CompareForOrderBy(a, b) < 0;
+      // Elements of an undeclared column may mix collations, so group by the
+      // folding tag to keep a strict weak ordering.
+      const auto compare_elems = [](const Value& a, const Value& b) {
+        if (a.type != b.type) {
+          return a.type < b.type ? -1 : 1;
+        }
+        const bool ci = a.IsCaseInsensitive();
+        if (ci != b.IsCaseInsensitive()) {
+          return ci ? 1 : -1;
+        }
+        return CompareUnderCollation(
+            a, b, ci ? Collation::kCaseInsensitive : Collation::kNone);
+      };
+      std::ranges::sort(sorted, [&](const Value& a, const Value& b) {
+        return compare_elems(a, b) < 0;
       });
       std::vector<ValueFrequency> freqs;
       for (const Value& v : sorted) {
-        if (!freqs.empty() && freqs.back().value.type == v.type &&
-            CompareForOrderBy(freqs.back().value, v) == 0) {
+        if (!freqs.empty() && compare_elems(freqs.back().value, v) == 0) {
           ++freqs.back().count;
         } else {
           freqs.push_back(ValueFrequency{.value = v, .count = 1});
@@ -1984,13 +2018,9 @@ struct CompositeCollector {
         std::erase_if(freqs,
                       [](const ValueFrequency& f) { return f.count < 2; });
         std::ranges::sort(
-            freqs, [](const ValueFrequency& a, const ValueFrequency& b) {
-              if (a.count != b.count) {
-                return a.count > b.count;
-              }
-              return a.value.type != b.value.type
-                         ? a.value.type < b.value.type
-                         : CompareForOrderBy(a.value, b.value) < 0;
+            freqs, [&](const ValueFrequency& a, const ValueFrequency& b) {
+              return a.count != b.count ? a.count > b.count
+                                        : compare_elems(a.value, b.value) < 0;
             });
         if (freqs.size() > kMaxCompositeArrayMcv) {
           freqs.resize(kMaxCompositeArrayMcv);
@@ -3279,15 +3309,25 @@ class ColumnCollector {
            CollationOf(collation_) == Collation::kCaseInsensitive;
   }
 
+  // STRUCT/ARRAY text carries its declared COLLATE as a value tag.
+  [[nodiscard]] bool IsNested() const noexcept {
+    return type_ == ValueType::kStruct || type_ == ValueType::kArray;
+  }
+
+  // The order in which the encoder and decoder validate min/max and histogram
+  // bounds (CompareUnderCollation under the column's collation).
   [[nodiscard]] int CompareValue(const Value& left, const Value& right) const {
-    return IsCaseInsensitiveVarChar()
-               ? CompareUnderCollation(left, right, Collation::kCaseInsensitive)
-               : CompareForOrderBy(left, right);
+    if (IsCaseInsensitiveVarChar()) {
+      return CompareUnderCollation(left, right, Collation::kCaseInsensitive);
+    }
+    return IsNested() ? CompareUnderCollation(left, right, Collation::kNone)
+                      : CompareForOrderBy(left, right);
   }
 
   [[nodiscard]] bool ValuesEqual(const Value& left, const Value& right) const {
-    return IsCaseInsensitiveVarChar() ? (CompareValue(left, right) == 0)
-                                      : SameValue(left, right);
+    return IsCaseInsensitiveVarChar() || IsNested()
+               ? CompareValue(left, right) == 0
+               : SameValue(left, right);
   }
 
   [[nodiscard]] bool SameFreqKey(const ValueFrequency& a,
@@ -4061,6 +4101,798 @@ std::optional<TimestampValue> TryParseIsoTimestamp(std::string_view sv,
                        : std::nullopt;
 }
 
+bool ApplySchemaNestedCollationsRec(
+    const Column& col,  // NOLINT(misc-no-recursion)
+    Value* v, size_t depth) {
+  if (v == nullptr || v->IsNull() || depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (!col.HasNestedType()) {
+    if (col.Type() == ValueType::kVarChar && v->type == ValueType::kVarChar &&
+        !v->IsJson() && CollationOf(*v) == Collation::kNone &&
+        col.GetCollation() != 0) {
+      v->SetCollation(col.GetCollation());
+      return true;
+    }
+    return false;
+  }
+  const auto& kids = col.NestedColumns();
+  if (col.Type() == ValueType::kArray && v->type == ValueType::kArray &&
+      kids.size() == 1) {
+    std::vector<Value> elems = v->ArrayElements();
+    bool changed = false;
+    for (Value& e : elems) {
+      changed |= ApplySchemaNestedCollationsRec(kids[0], &e, depth + 1);
+    }
+    if (changed) {
+      *v = Value::Array(std::move(elems), v->ArrayElementSqlType());
+    }
+    return changed;
+  }
+  if (col.Type() == ValueType::kStruct && v->type == ValueType::kStruct &&
+      v->StructFields().size() == kids.size()) {
+    std::vector<std::pair<std::string, Value>> out = v->StructFields();
+    bool changed = false;
+    for (size_t i = 0; i < kids.size(); ++i) {
+      changed |=
+          ApplySchemaNestedCollationsRec(kids[i], &out[i].second, depth + 1);
+    }
+    if (changed) {
+      *v = Value::Struct(std::move(out));
+    }
+    return changed;
+  }
+  return false;
+}
+
+Value NormalizePredicateLiteralForColumn(const Schema& schema, int col_idx,
+                                         const Value& raw) {
+  if (col_idx < 0 || static_cast<size_t>(col_idx) >= schema.ColumnCount()) {
+    return raw;
+  }
+  const Column& col = schema.GetColumn(static_cast<size_t>(col_idx));
+  if (!col.HasNestedType() || raw.IsNull() ||
+      (raw.type != ValueType::kStruct && raw.type != ValueType::kArray)) {
+    return raw;
+  }
+  Value copy = raw;
+  (void)ApplySchemaNestedCollationsRec(col, &copy, 0);
+  return copy;
+}
+
+bool HasUntaggedNestedVarCharRec(const Value& v,  // NOLINT(misc-no-recursion)
+                                 size_t depth) {
+  if (v.IsNull() || depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (v.type == ValueType::kVarChar) {
+    return !v.IsJson() && CollationOf(v) == Collation::kNone;
+  }
+  if (v.type == ValueType::kArray) {
+    for (const Value& e : v.ArrayElements()) {
+      if (HasUntaggedNestedVarCharRec(e, depth + 1)) {
+        return true;
+      }
+    }
+  } else if (v.type == ValueType::kStruct) {
+    for (const auto& [name, fv] : v.StructFields()) {
+      (void)name;
+      if (HasUntaggedNestedVarCharRec(fv, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+struct NestedCollationMask {
+  bool seen{false};
+  bool ambiguous{false};
+  uint8_t tag{0};
+  bool children_init{false};
+  bool children_ambiguous{false};
+  std::vector<NestedCollationMask> children;
+
+  void ObserveTag(uint8_t t) noexcept {
+    if (ambiguous) {
+      return;
+    }
+    if (!seen) {
+      seen = true;
+      tag = t;
+    } else if (tag != t) {
+      ambiguous = true;
+    }
+  }
+};
+
+void ObserveNestedValue(const Value& v,  // NOLINT(misc-no-recursion)
+                        NestedCollationMask* mask, size_t depth) {
+  if (v.IsNull() || mask == nullptr || depth > Value::kMaxArrayNestingDepth) {
+    return;
+  }
+  if (v.type == ValueType::kVarChar) {
+    if (!v.IsJson()) {
+      mask->ObserveTag(v.Collation());
+    }
+    return;
+  }
+  if (mask->children_ambiguous) {
+    return;
+  }
+  if (v.type == ValueType::kArray) {
+    const auto& elems = v.ArrayElements();
+    if (elems.empty()) {
+      return;
+    }
+    if (!mask->children_init) {
+      mask->children.resize(1);
+      mask->children_init = true;
+    } else if (mask->children.size() != 1) {
+      mask->children_ambiguous = true;
+      return;
+    }
+    for (const Value& e : elems) {
+      ObserveNestedValue(e, &mask->children[0], depth + 1);
+    }
+  } else if (v.type == ValueType::kStruct) {
+    const auto& fields = v.StructFields();
+    if (!mask->children_init) {
+      mask->children.resize(fields.size());
+      mask->children_init = true;
+    } else if (mask->children.size() != fields.size()) {
+      mask->children_ambiguous = true;
+      return;
+    }
+    for (size_t i = 0; i < fields.size(); ++i) {
+      ObserveNestedValue(fields[i].second, &mask->children[i], depth + 1);
+    }
+  }
+}
+
+bool ApplyNestedMaskRec(  // NOLINT(misc-no-recursion)
+    const NestedCollationMask& mask, Value* v, size_t depth) {
+  if (v == nullptr || v->IsNull() || depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (v->type == ValueType::kVarChar) {
+    if (!v->IsJson() && CollationOf(*v) == Collation::kNone && mask.seen &&
+        !mask.ambiguous && mask.tag != 0) {
+      v->SetCollation(mask.tag);
+      return true;
+    }
+    return false;
+  }
+  if (!mask.children_init || mask.children_ambiguous) {
+    return false;
+  }
+  if (v->type == ValueType::kArray && mask.children.size() == 1) {
+    std::vector<Value> elems = v->ArrayElements();
+    bool changed = false;
+    for (Value& e : elems) {
+      changed |= ApplyNestedMaskRec(mask.children[0], &e, depth + 1);
+    }
+    if (changed) {
+      *v = Value::Array(std::move(elems), v->ArrayElementSqlType());
+    }
+    return changed;
+  }
+  if (v->type == ValueType::kStruct &&
+      v->StructFields().size() == mask.children.size()) {
+    std::vector<std::pair<std::string, Value>> out = v->StructFields();
+    bool changed = false;
+    for (size_t i = 0; i < out.size(); ++i) {
+      changed |=
+          ApplyNestedMaskRec(mask.children[i], &out[i].second, depth + 1);
+    }
+    if (changed) {
+      *v = Value::Struct(std::move(out));
+    }
+    return changed;
+  }
+  return false;
+}
+
+NestedCollationMask BuildObservedNestedCollationMask(const ColumnStats& st) {
+  NestedCollationMask mask;
+  const ValueType type = st.Type();
+  if (type != ValueType::kStruct && type != ValueType::kArray) {
+    return mask;
+  }
+  if (st.MinMax().has_value()) {
+    const ColumnMinMax& mm = *st.MinMax();
+    if (!mm.min_truncated && mm.min_value.type == type) {
+      ObserveNestedValue(mm.min_value, &mask, 0);
+    }
+    if (!mm.max_truncated && mm.max_value.type == type) {
+      ObserveNestedValue(mm.max_value, &mask, 0);
+    }
+  }
+  for (const ValueFrequency& f : st.MostCommonValues()) {
+    if (!f.truncated && f.count > 0 && f.value.type == type) {
+      ObserveNestedValue(f.value, &mask, 0);
+    }
+  }
+  for (const ValueFrequency& f : st.LowestValues()) {
+    if (!f.truncated && f.value.type == type) {
+      ObserveNestedValue(f.value, &mask, 0);
+    }
+  }
+  for (const ValueFrequency& f : st.HighestValues()) {
+    if (!f.truncated && f.value.type == type) {
+      ObserveNestedValue(f.value, &mask, 0);
+    }
+  }
+  for (const HistogramBucket& b : st.Histogram()) {
+    if (!b.lower_truncated && b.lower.type == type) {
+      ObserveNestedValue(b.lower, &mask, 0);
+    }
+    if (!b.upper_truncated && b.upper.type == type) {
+      ObserveNestedValue(b.upper, &mask, 0);
+    }
+  }
+  return mask;
+}
+
+bool HasNestedCiLeafRec(const Value& v,  // NOLINT(misc-no-recursion)
+                        size_t depth) {
+  if (v.IsNull() || depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (v.type == ValueType::kVarChar) {
+    return !v.IsJson() && CollationOf(v) == Collation::kCaseInsensitive;
+  }
+  if (v.type == ValueType::kArray) {
+    for (const Value& e : v.ArrayElements()) {
+      if (HasNestedCiLeafRec(e, depth + 1)) {
+        return true;
+      }
+    }
+  } else if (v.type == ValueType::kStruct) {
+    for (const auto& [name, fv] : v.StructFields()) {
+      (void)name;
+      if (HasNestedCiLeafRec(fv, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool HasNestedCrossCollationRec(  // NOLINT(misc-no-recursion)
+    const NestedCollationMask& mask, const Value& v, size_t depth) {
+  if (v.IsNull() || depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (v.type == ValueType::kVarChar) {
+    return !v.IsJson() && CollationOf(v) == Collation::kCaseInsensitive &&
+           mask.seen &&
+           (mask.ambiguous || CollationOf(mask.tag) == Collation::kNone);
+  }
+  if (!mask.children_init) {
+    return false;
+  }
+  if (mask.children_ambiguous) {
+    return HasNestedCiLeafRec(v, depth);
+  }
+  if (v.type == ValueType::kArray && mask.children.size() == 1) {
+    for (const Value& e : v.ArrayElements()) {
+      if (HasNestedCrossCollationRec(mask.children[0], e, depth + 1)) {
+        return true;
+      }
+    }
+  } else if (v.type == ValueType::kStruct &&
+             v.StructFields().size() == mask.children.size()) {
+    const auto& fields = v.StructFields();
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (HasNestedCrossCollationRec(mask.children[i], fields[i].second,
+                                     depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool HasNestedCrossCollation(const ColumnStats& st, const Value& v) {
+  if (v.IsNull() ||
+      (st.Type() != ValueType::kStruct && st.Type() != ValueType::kArray) ||
+      v.type != st.Type() || !HasNestedCiLeafRec(v, 0)) {
+    return false;
+  }
+  const NestedCollationMask mask = BuildObservedNestedCollationMask(st);
+  return mask.children_init && HasNestedCrossCollationRec(mask, v, 0);
+}
+
+bool NestedCollationMasksMatchRec(  // NOLINT(misc-no-recursion)
+    const NestedCollationMask& a, const NestedCollationMask& b, size_t depth) {
+  if (depth > Value::kMaxArrayNestingDepth || a.ambiguous || b.ambiguous ||
+      a.children_ambiguous || b.children_ambiguous || a.seen != b.seen) {
+    return false;
+  }
+  if (a.seen && a.tag != b.tag) {
+    return false;
+  }
+  if (a.children_init != b.children_init) {
+    return false;
+  }
+  if (a.children_init) {
+    if (a.children.size() != b.children.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      if (!NestedCollationMasksMatchRec(a.children[i], b.children[i],
+                                        depth + 1)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool SameStatsCollation(const ColumnStats& l, const ColumnStats& r) {
+  if (l.CollationId() != r.CollationId()) {
+    return false;
+  }
+  if (l.Type() == ValueType::kStruct || l.Type() == ValueType::kArray) {
+    if (r.Type() != l.Type()) {
+      return false;
+    }
+    const NestedCollationMask lm = BuildObservedNestedCollationMask(l);
+    const NestedCollationMask rm = BuildObservedNestedCollationMask(r);
+    if (!lm.children_init || !rm.children_init) {
+      return false;
+    }
+    return NestedCollationMasksMatchRec(lm, rm, 0);
+  }
+  return true;
+}
+
+bool MasksHaveBinaryConflictRec(  // NOLINT(misc-no-recursion)
+    const NestedCollationMask& a, const NestedCollationMask& b, size_t depth) {
+  if (depth > Value::kMaxArrayNestingDepth || a.ambiguous || b.ambiguous ||
+      a.children_ambiguous || b.children_ambiguous) {
+    return true;
+  }
+  if (a.seen && b.seen) {
+    const Collation ca = CollationOf(a.tag);
+    const Collation cb = CollationOf(b.tag);
+    if ((ca == Collation::kBinary && cb == Collation::kCaseInsensitive) ||
+        (ca == Collation::kCaseInsensitive && cb == Collation::kBinary)) {
+      return true;
+    }
+  }
+  if (a.children_init && b.children_init) {
+    if (a.children.size() != b.children.size()) {
+      return true;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      if (MasksHaveBinaryConflictRec(a.children[i], b.children[i], depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool HasNestedBinaryConflict(const ColumnStats& l, const ColumnStats& r) {
+  const NestedCollationMask lm = BuildObservedNestedCollationMask(l);
+  const NestedCollationMask rm = BuildObservedNestedCollationMask(r);
+  if (!lm.children_init || !rm.children_init) {
+    return true;
+  }
+  return MasksHaveBinaryConflictRec(lm, rm, 0);
+}
+
+bool SameExactValueRec(const Value& a,  // NOLINT(misc-no-recursion)
+                       const Value& b, size_t depth) {
+  if (a.type != b.type || depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (a.IsNull() || b.IsNull()) {
+    return a.IsNull() && b.IsNull();
+  }
+  if (a.type == ValueType::kVarChar) {
+    return a.IsJson() == b.IsJson() && a.Collation() == b.Collation() &&
+           a.value.varchar_value == b.value.varchar_value;
+  }
+  if (a.type == ValueType::kArray) {
+    const auto& la = a.ArrayElements();
+    const auto& rb = b.ArrayElements();
+    if (la.size() != rb.size() ||
+        a.ArrayElementSqlType() != b.ArrayElementSqlType()) {
+      return false;
+    }
+    for (size_t i = 0; i < la.size(); ++i) {
+      if (!SameExactValueRec(la[i], rb[i], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a.type == ValueType::kStruct) {
+    const auto& lf = a.StructFields();
+    const auto& rf = b.StructFields();
+    if (lf.size() != rf.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < lf.size(); ++i) {
+      if (!SameExactValueRec(lf[i].second, rf[i].second, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return a == b;
+}
+
+int CompareNestedPairwiseRec(const Value& lhs,  // NOLINT(misc-no-recursion)
+                             const Value& rhs, size_t depth) {
+  if (lhs.IsNull() || rhs.IsNull()) {
+    return (lhs.IsNull() && rhs.IsNull()) ? 0 : (lhs.IsNull() ? -1 : 1);
+  }
+  if (lhs.type == ValueType::kVarChar && rhs.type == ValueType::kVarChar) {
+    if (!lhs.IsJson() && !rhs.IsJson()) {
+      const Collation lc = CollationOf(lhs);
+      const Collation rc = CollationOf(rhs);
+      if ((lc == Collation::kBinary && rc == Collation::kCaseInsensitive) ||
+          (lc == Collation::kCaseInsensitive && rc == Collation::kBinary)) {
+        return CompareUnderCollation(lhs, rhs, Collation::kNone);
+      }
+      return CompareUnderCollation(lhs, rhs, ResolveCollation(lc, rc));
+    }
+    return CompareUnderCollation(lhs, rhs, Collation::kNone);
+  }
+  if ((lhs.type == ValueType::kStruct || lhs.type == ValueType::kArray) &&
+      lhs.type == rhs.type && depth <= Value::kMaxArrayNestingDepth) {
+    const bool is_array = lhs.type == ValueType::kArray;
+    if (is_array && lhs.ArrayElementSqlType() != rhs.ArrayElementSqlType()) {
+      const int tc =
+          CompareForOrderBy(Value::Array({}, lhs.ArrayElementSqlType()),
+                            Value::Array({}, rhs.ArrayElementSqlType()));
+      if (tc != 0) {
+        return tc;
+      }
+    }
+    const size_t na =
+        is_array ? lhs.ArrayElements().size() : lhs.StructFields().size();
+    const size_t nb =
+        is_array ? rhs.ArrayElements().size() : rhs.StructFields().size();
+    const size_t n = std::min(na, nb);
+    for (size_t i = 0; i < n; ++i) {
+      const Value& l =
+          is_array ? lhs.ArrayElements()[i] : lhs.StructFields()[i].second;
+      const Value& r =
+          is_array ? rhs.ArrayElements()[i] : rhs.StructFields()[i].second;
+      const int c = CompareNestedPairwiseRec(l, r, depth + 1);
+      if (c != 0) {
+        return c;
+      }
+    }
+    return static_cast<int>(na > nb) - static_cast<int>(na < nb);
+  }
+  return CompareUnderCollation(lhs, rhs, Collation::kNone);
+}
+
+int CompareNestedPairwise(const Value& lhs, const Value& rhs) {
+  return CompareNestedPairwiseRec(lhs, rhs, 0);
+}
+
+bool SameNestedCollationLayoutRec(  // NOLINT(misc-no-recursion)
+    const Value& a, const Value& b, size_t depth) noexcept {
+  if (depth > Value::kMaxArrayNestingDepth) {
+    return false;
+  }
+  if (a.IsNull() || b.IsNull()) {
+    return a.IsNull() && b.IsNull();
+  }
+  if (a.type != b.type) {
+    return false;
+  }
+  if (a.type == ValueType::kVarChar) {
+    if (a.IsJson() != b.IsJson()) {
+      return false;
+    }
+    return a.IsJson() || CollationOf(a) == CollationOf(b);
+  }
+  if (a.type == ValueType::kArray) {
+    const auto& ae = a.ArrayElements();
+    const auto& be = b.ArrayElements();
+    if (ae.size() != be.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < ae.size(); ++i) {
+      if (!SameNestedCollationLayoutRec(ae[i], be[i], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a.type == ValueType::kStruct) {
+    const auto& af = a.StructFields();
+    const auto& bf = b.StructFields();
+    if (af.size() != bf.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < af.size(); ++i) {
+      if (!SameNestedCollationLayoutRec(af[i].second, bf[i].second,
+                                        depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+bool SameNestedCollationLayout(const Value& a, const Value& b) noexcept {
+  return SameNestedCollationLayoutRec(a, b, 0);
+}
+
+std::vector<size_t> FirstDistinctNestedIndices(const ColumnStats& st,
+                                               const std::vector<Value>& vals,
+                                               Collation coll) {
+  if ((st.Type() != ValueType::kStruct && st.Type() != ValueType::kArray) ||
+      vals.size() <= 1) {
+    return FirstDistinctValueIndices(vals, coll);
+  }
+  std::vector<size_t> plain_idx;
+  std::vector<size_t> cross_idx;
+  plain_idx.reserve(vals.size());
+  for (size_t i = 0; i < vals.size(); ++i) {
+    if (HasNestedCrossCollation(st, vals[i])) {
+      cross_idx.push_back(i);
+    } else {
+      plain_idx.push_back(i);
+    }
+  }
+  if (cross_idx.empty()) {
+    return FirstDistinctValueIndices(vals, coll);
+  }
+  auto dedup_subset = [&](const std::vector<size_t>& indices, Collation c) {
+    std::vector<Value> sub;
+    sub.reserve(indices.size());
+    for (const size_t i : indices) {
+      sub.push_back(vals[i]);
+    }
+    const std::vector<size_t> local = FirstDistinctValueIndices(sub, c);
+    std::vector<size_t> out;
+    out.reserve(local.size());
+    for (const size_t li : local) {
+      out.push_back(indices[li]);
+    }
+    return out;
+  };
+  const std::vector<size_t> keep_cross =
+      dedup_subset(cross_idx, Collation::kNone);
+  const std::vector<size_t> keep_plain = dedup_subset(plain_idx, coll);
+  std::vector<size_t> keep = keep_cross;
+  for (const size_t pi : keep_plain) {
+    const bool subsumed = std::ranges::any_of(keep_cross, [&](size_t ci) {
+      return vals[pi].type == vals[ci].type &&
+             CompareNestedPairwise(vals[pi], vals[ci]) == 0;
+    });
+    if (!subsumed) {
+      keep.push_back(pi);
+    }
+  }
+  std::ranges::sort(keep);
+  return keep;
+}
+
+NestedCollationMask UnionNestedCollationMasksRec(  // NOLINT(misc-no-recursion)
+    const NestedCollationMask& a, const NestedCollationMask& b, size_t depth) {
+  NestedCollationMask out;
+  if (depth > Value::kMaxArrayNestingDepth) {
+    out.ambiguous = true;
+    out.children_ambiguous = true;
+    return out;
+  }
+  if (a.ambiguous || b.ambiguous) {
+    out.ambiguous = true;
+  } else if (a.seen && b.seen) {
+    out.seen = true;
+    const Collation ca = CollationOf(a.tag);
+    const Collation cb = CollationOf(b.tag);
+    if (ca == Collation::kCaseInsensitive ||
+        cb == Collation::kCaseInsensitive) {
+      out.tag = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    } else if (ca == Collation::kBinary || cb == Collation::kBinary) {
+      out.tag = static_cast<uint8_t>(Collation::kBinary);
+    } else {
+      out.tag = a.tag;
+    }
+  } else if (a.seen) {
+    out.seen = true;
+    out.tag = a.tag;
+  } else if (b.seen) {
+    out.seen = true;
+    out.tag = b.tag;
+  }
+  if (a.children_ambiguous || b.children_ambiguous) {
+    out.children_ambiguous = true;
+  } else if (a.children_init && b.children_init) {
+    if (a.children.size() != b.children.size()) {
+      out.children_ambiguous = true;
+    } else {
+      out.children_init = true;
+      out.children.reserve(a.children.size());
+      for (size_t i = 0; i < a.children.size(); ++i) {
+        out.children.push_back(UnionNestedCollationMasksRec(
+            a.children[i], b.children[i], depth + 1));
+      }
+    }
+  } else if (a.children_init) {
+    out.children_init = true;
+    out.children = a.children;
+  } else if (b.children_init) {
+    out.children_init = true;
+    out.children = b.children;
+  }
+  return out;
+}
+
+enum class NestedBucketRel : uint8_t {
+  kAllLess = 0,
+  kAllGreaterEq = 1,
+  kAmbiguous = 2,
+};
+
+NestedBucketRel ClassifyVarCharRangeVsCiQuery(std::string_view lo,
+                                              std::string_view hi,
+                                              std::string_view q) noexcept {
+  const size_t min_lh = std::min(lo.size(), hi.size());
+  size_t p = 0;
+  while (p < min_lh && lo[p] == hi[p]) {
+    ++p;
+  }
+  const size_t cmp_n = std::min(p, q.size());
+  for (size_t i = 0; i < cmp_n; ++i) {
+    const auto lc = static_cast<unsigned char>(AsciiToLower(lo[i]));
+    const auto qc = static_cast<unsigned char>(AsciiToLower(q[i]));
+    if (lc != qc) {
+      return lc < qc ? NestedBucketRel::kAllLess
+                     : NestedBucketRel::kAllGreaterEq;
+    }
+  }
+  if (q.size() <= p) {
+    return NestedBucketRel::kAllGreaterEq;
+  }
+  if (p >= lo.size() || p >= hi.size()) {
+    return NestedBucketRel::kAmbiguous;
+  }
+  const auto lb = static_cast<unsigned char>(lo[p]);
+  const auto hb = static_cast<unsigned char>(hi[p]);
+  if (lb > hb) {
+    return NestedBucketRel::kAmbiguous;
+  }
+  const bool same_band =
+      (lb <= 0x5AU && hb <= 0x5AU) || (lb >= 0x5BU && hb >= 0x5BU);
+  if (!same_band) {
+    return NestedBucketRel::kAmbiguous;
+  }
+  const auto fl =
+      static_cast<unsigned char>(AsciiToLower(static_cast<char>(lb)));
+  const auto fh =
+      static_cast<unsigned char>(AsciiToLower(static_cast<char>(hb)));
+  const auto fq = static_cast<unsigned char>(AsciiToLower(q[p]));
+  if (fh < fq) {
+    return NestedBucketRel::kAllLess;
+  }
+  if (fl > fq) {
+    return NestedBucketRel::kAllGreaterEq;
+  }
+  return NestedBucketRel::kAmbiguous;
+}
+
+NestedBucketRel ClassifyNestedRangeVsQueryRec(  // NOLINT(misc-no-recursion)
+    const Value& lo, const Value& hi, const Value& q, size_t depth) {
+  if (lo.IsNull() || hi.IsNull() || q.IsNull()) {
+    if (lo.IsNull() && hi.IsNull()) {
+      return q.IsNull() ? NestedBucketRel::kAllGreaterEq
+                        : NestedBucketRel::kAllLess;
+    }
+    return NestedBucketRel::kAmbiguous;
+  }
+  if (lo.type == ValueType::kVarChar && hi.type == ValueType::kVarChar &&
+      q.type == ValueType::kVarChar) {
+    if (!lo.IsJson() && !hi.IsJson() && !q.IsJson() &&
+        CollationOf(lo) == Collation::kNone &&
+        CollationOf(hi) == Collation::kNone &&
+        CollationOf(q) == Collation::kCaseInsensitive) {
+      return HasComplianceEnumRanks()
+                 ? NestedBucketRel::kAmbiguous
+                 : ClassifyVarCharRangeVsCiQuery(lo.value.varchar_value,
+                                                 hi.value.varchar_value,
+                                                 q.value.varchar_value);
+    }
+  }
+  if ((lo.type == ValueType::kStruct || lo.type == ValueType::kArray) &&
+      lo.type == hi.type && lo.type == q.type &&
+      depth <= Value::kMaxArrayNestingDepth) {
+    const bool is_array = lo.type == ValueType::kArray;
+    if (is_array) {
+      if (lo.ArrayElementSqlType() != hi.ArrayElementSqlType()) {
+        return NestedBucketRel::kAmbiguous;
+      }
+      if (lo.ArrayElementSqlType() != q.ArrayElementSqlType()) {
+        const int tc =
+            CompareForOrderBy(Value::Array({}, lo.ArrayElementSqlType()),
+                              Value::Array({}, q.ArrayElementSqlType()));
+        if (tc != 0) {
+          return tc < 0 ? NestedBucketRel::kAllLess
+                        : NestedBucketRel::kAllGreaterEq;
+        }
+      }
+    }
+    const size_t nlo =
+        is_array ? lo.ArrayElements().size() : lo.StructFields().size();
+    const size_t nhi =
+        is_array ? hi.ArrayElements().size() : hi.StructFields().size();
+    const size_t nq =
+        is_array ? q.ArrayElements().size() : q.StructFields().size();
+    const size_t n_lh = std::min(nlo, nhi);
+    for (size_t i = 0; i < n_lh; ++i) {
+      const Value& lv =
+          is_array ? lo.ArrayElements()[i] : lo.StructFields()[i].second;
+      const Value& hv =
+          is_array ? hi.ArrayElements()[i] : hi.StructFields()[i].second;
+      if (SameExactValueRec(lv, hv, depth + 1)) {
+        if (i >= nq) {
+          return NestedBucketRel::kAllGreaterEq;
+        }
+        const Value& qv =
+            is_array ? q.ArrayElements()[i] : q.StructFields()[i].second;
+        const int c = CompareNestedPairwiseRec(lv, qv, depth + 1);
+        if (c < 0) {
+          return NestedBucketRel::kAllLess;
+        }
+        if (c > 0) {
+          return NestedBucketRel::kAllGreaterEq;
+        }
+        continue;
+      }
+      if (i >= nq) {
+        return NestedBucketRel::kAllGreaterEq;
+      }
+      const Value& qv =
+          is_array ? q.ArrayElements()[i] : q.StructFields()[i].second;
+      return ClassifyNestedRangeVsQueryRec(lv, hv, qv, depth + 1);
+    }
+    if (nlo == nhi && nlo < nq) {
+      return NestedBucketRel::kAllLess;
+    }
+    if (nlo >= nq && nhi >= nq) {
+      return NestedBucketRel::kAllGreaterEq;
+    }
+    return NestedBucketRel::kAmbiguous;
+  }
+  const int clo = CompareNestedPairwiseRec(lo, q, depth);
+  const int chi = CompareNestedPairwiseRec(hi, q, depth);
+  if (clo < 0 && chi < 0) {
+    return NestedBucketRel::kAllLess;
+  }
+  if (clo >= 0 && chi >= 0) {
+    return NestedBucketRel::kAllGreaterEq;
+  }
+  return NestedBucketRel::kAmbiguous;
+}
+
+Value NormalizeNestedLiteralForStats(const ColumnStats& st, const Value& raw) {
+  if (raw.IsNull() ||
+      (st.Type() != ValueType::kStruct && st.Type() != ValueType::kArray) ||
+      raw.type != st.Type() || !HasUntaggedNestedVarCharRec(raw, 0)) {
+    return raw;
+  }
+  const NestedCollationMask mask = BuildObservedNestedCollationMask(st);
+  if (!mask.children_init || mask.children_ambiguous) {
+    return raw;
+  }
+  Value copy = raw;
+  (void)ApplyNestedMaskRec(mask, &copy, 0);
+  return copy;
+}
+
 std::optional<Value> CoerceValue(const Value& value, ValueType type) {
   if (value.IsNull()) {
     return std::nullopt;
@@ -4203,6 +5035,15 @@ CoercedBound CoerceBound(const Value& raw, ValueType type, bool is_unsigned,
     return CoercedBound{.kind = CoercedBound::Kind::kAlwaysFalse};
   }
   if (IsDoubleNaN(raw)) {
+    return CoercedBound{
+        .kind = op == BinaryOperation::kNotEquals
+                    ? CoercedBound::Kind::kAllNonNull
+                    : CoercedBound::Kind::kAlwaysFalse,
+    };
+  }
+  if ((op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) &&
+      (raw.type == ValueType::kStruct || raw.type == ValueType::kArray) &&
+      ValueContainsNaNRec(raw, 0)) {
     return CoercedBound{
         .kind = op == BinaryOperation::kNotEquals
                     ? CoercedBound::Kind::kAllNonNull
@@ -4990,7 +5831,8 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
     long double b = ext_hi;
     if (upper.has_value()) {
       const long double qu = Position(*upper, 0, 0);
-      if (std::isnan(qu) || qu <= p_hi) {
+      if (std::isnan(qu) ||
+          (qu <= p_hi && CompareUnderCollation(*upper, *dom_hi, coll) <= 0)) {
         return 0.0;
       }
       if (qu < ext_hi) {
@@ -5002,10 +5844,15 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
       const double frac = std::clamp(Dbl((b - a) / ext_span), 0.0, 1.0);
       rows = ext_rows * frac;
     }
-    if (lower.has_value() && upper.has_value() && lower_inc &&
-        CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
-      rows = std::max(
-          rows, ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+    if (lower.has_value() && upper.has_value()) {
+      if (lower_inc && CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
+        rows = std::max(
+            rows, ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+      }
+      if (upper_inc && CompareUnderCollation(*upper, *dom_hi, coll) > 0) {
+        rows = std::max(
+            rows, ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
+      }
     }
     return rows;
   }
@@ -5049,10 +5896,17 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
     } else {
       ext_above = upper.has_value() ? (0.25 * eff_mod) : (0.5 * eff_mod);
     }
-    if (upper.has_value() && lower_inc &&
-        CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
-      ext_above = std::max(ext_above, ExtrapolateOorEqualRows(
-                                          stats, *lower, mod_count, is_unique));
+    if (upper.has_value()) {
+      if (lower_inc && CompareUnderCollation(*lower, *dom_hi, coll) > 0) {
+        ext_above = std::max(
+            ext_above,
+            ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+      }
+      if (upper_inc && CompareUnderCollation(*upper, *dom_hi, coll) > 0) {
+        ext_above = std::max(
+            ext_above,
+            ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
+      }
     }
   }
   double ext_below = 0.0;
@@ -5092,10 +5946,17 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
       } else {
         ext_below = lower.has_value() ? (0.125 * eff_mod) : (0.25 * eff_mod);
       }
-      if (lower.has_value() && upper_inc && u_vs_lo < 0) {
-        ext_below = std::max(
-            ext_below,
-            ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
+      if (lower.has_value()) {
+        if (upper_inc && u_vs_lo < 0) {
+          ext_below = std::max(
+              ext_below,
+              ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
+        }
+        if (lower_inc && CompareUnderCollation(*lower, *dom_lo, coll) < 0) {
+          ext_below = std::max(
+              ext_below,
+              ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+        }
       }
     }
   }
@@ -5485,29 +6346,62 @@ struct AtomicColumnPredicate {
   Value value;
 };
 
+std::optional<Value> TryExtractConstantLiteral(const Expression& expr,
+                                               int depth = 0) {
+  if (!expr || depth > 16) {
+    return std::nullopt;
+  }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    return expr->AsConstantValue().GetValue();
+  }
+  if (expr->Type() == TypeTag::kArrayExp) {
+    if (!expr->TouchedColumns().empty() ||
+        !expr->IsSafeForSampleEval(16 - depth)) {
+      return std::nullopt;
+    }
+    StatusOr<Value> val = expr->TryEvaluate(Row(), Schema());
+    // TryEvaluate defaults untyped empty `[]` to INT64, so inspect ToString()
+    // (avoids including expression/array_expression.hpp across the layer edge)
+    // to reject only untyped `ARRAY<>[]` and allow typed empty `ARRAY<T>[]`.
+    if (!val.HasValue() || val.Value().type != ValueType::kArray ||
+        (val.Value().ArrayElements().empty() &&
+         expr->ToString() == "ARRAY<>[]")) {
+      return std::nullopt;
+    }
+    return val.MoveValue();
+  }
+  return std::nullopt;
+}
+
 std::optional<AtomicColumnPredicate> ExtractAtomicPredicate(
     const Schema& schema, const Expression& expr) {
   if (!expr || expr->Type() != TypeTag::kBinaryExp) {
     return std::nullopt;
   }
   const auto& b = expr->AsBinaryExpression();
-  if (b.Left()->Type() == TypeTag::kColumnValue &&
-      b.Right()->Type() == TypeTag::kConstantValue) {
-    return AtomicColumnPredicate{
-        .column =
-            ResolveColumn(schema, b.Left()->AsColumnValue().GetColumnName()),
-        .operation = b.Op(),
-        .value = b.Right()->AsConstantValue().GetValue()};
+  if (b.Left()->Type() == TypeTag::kColumnValue) {
+    if (const std::optional<Value> rhs_val =
+            TryExtractConstantLiteral(b.Right())) {
+      const int col =
+          ResolveColumn(schema, b.Left()->AsColumnValue().GetColumnName());
+      return AtomicColumnPredicate{
+          .column = col,
+          .operation = b.Op(),
+          .value = NormalizePredicateLiteralForColumn(schema, col, *rhs_val)};
+    }
   }
   // Only flip symmetric/reversible relational comparisons; never rewrite
   // `'foo%' LIKE col` into `col LIKE 'foo%'`.
-  if (b.Left()->Type() == TypeTag::kConstantValue &&
-      b.Right()->Type() == TypeTag::kColumnValue && IsRelationalOp(b.Op())) {
-    return AtomicColumnPredicate{
-        .column =
-            ResolveColumn(schema, b.Right()->AsColumnValue().GetColumnName()),
-        .operation = ReverseComparison(b.Op()),
-        .value = b.Left()->AsConstantValue().GetValue()};
+  if (b.Right()->Type() == TypeTag::kColumnValue && IsRelationalOp(b.Op())) {
+    if (const std::optional<Value> lhs_val =
+            TryExtractConstantLiteral(b.Left())) {
+      const int col =
+          ResolveColumn(schema, b.Right()->AsColumnValue().GetColumnName());
+      return AtomicColumnPredicate{
+          .column = col,
+          .operation = ReverseComparison(b.Op()),
+          .value = NormalizePredicateLiteralForColumn(schema, col, *lhs_val)};
+    }
   }
   return std::nullopt;
 }
@@ -6484,9 +7378,15 @@ double EstimateColumnConjuncts(const TableStatistics& table,
   }
   const ColumnStats& stats = table.Column(static_cast<size_t>(col));
   const Collation coll = CollationOf(stats.CollationId());
-  const auto eq_it = std::ranges::find_if(atoms, [](const GroupedAtom& a) {
-    return a.atom.operation == BinaryOperation::kEquals;
+  auto eq_it = std::ranges::find_if(atoms, [&](const GroupedAtom& a) {
+    return a.atom.operation == BinaryOperation::kEquals &&
+           !HasNestedCrossCollation(stats, a.atom.value);
   });
+  if (eq_it == atoms.end()) {
+    eq_it = std::ranges::find_if(atoms, [](const GroupedAtom& a) {
+      return a.atom.operation == BinaryOperation::kEquals;
+    });
+  }
   if (eq_it != atoms.end()) {
     if (eq_it->atom.value.IsNull() || IsDoubleNaN(eq_it->atom.value)) {
       return 0.0;
@@ -6537,8 +7437,14 @@ double EstimateColumnConjuncts(const TableStatistics& table,
   }
   const bool is_unsigned =
       IsUnsignedColumn(schema, static_cast<size_t>(col), stats);
+  struct CrossRangeBound {
+    bool is_hi{false};
+    bool inc{true};
+    Value value;
+  };
   std::optional<Value> lower, upper;
   bool lower_inc = true, upper_inc = true, any_range = false;
+  std::vector<CrossRangeBound> cross_bounds;
   std::vector<const GroupedAtom*> non_range;
   for (const GroupedAtom& a : atoms) {
     bool is_hi = false, inc = false;
@@ -6562,6 +7468,13 @@ double EstimateColumnConjuncts(const TableStatistics& table,
     if (!DecodeRangeOp(cb.op, &is_hi, &inc)) {
       return 0.0;
     }
+    if ((stats.Type() == ValueType::kStruct ||
+         stats.Type() == ValueType::kArray) &&
+        HasNestedCrossCollation(stats, cb.value)) {
+      cross_bounds.push_back(
+          CrossRangeBound{.is_hi = is_hi, .inc = inc, .value = cb.value});
+      continue;
+    }
     auto& bound = is_hi ? upper : lower;
     bool& bound_inc = is_hi ? upper_inc : lower_inc;
     if (!bound) {
@@ -6577,6 +7490,7 @@ double EstimateColumnConjuncts(const TableStatistics& table,
   }
   std::vector<Value> neq_vals;
   std::vector<const GroupedAtom*> other_non_range;
+  bool require_non_null = false;
   other_non_range.reserve(non_range.size());
   for (const GroupedAtom* o : non_range) {
     if (o->atom.operation == BinaryOperation::kNotEquals) {
@@ -6585,12 +7499,17 @@ double EstimateColumnConjuncts(const TableStatistics& table,
       }
       if (IsDoubleNaN(o->atom.value)) {
         // col != NaN is TRUE for every non-null row (incl. NaN).
+        require_non_null = true;
         continue;
       }
       const CoercedBound cb = CoerceBound(
           o->atom.value, stats.Type(), is_unsigned, BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kValue) {
         neq_vals.push_back(std::move(cb.value));
+      } else if (cb.kind == CoercedBound::Kind::kAlwaysFalse) {
+        // e.g. col != <nested NaN> or out-of-domain literal is TRUE for every
+        // non-null row and UNKNOWN for NULL.
+        require_non_null = true;
       } else if (cb.kind == CoercedBound::Kind::kUnknown) {
         other_non_range.push_back(o);
       }
@@ -6600,7 +7519,7 @@ double EstimateColumnConjuncts(const TableStatistics& table,
   }
   double sel = 1.0;
   const double nn = Dbl(stats.NonNullCount());
-  if (any_range || !neq_vals.empty()) {
+  if (any_range || require_non_null || !neq_vals.empty()) {
     if (table.Rows() == 0 || stats.NonNullCount() == 0) {
       return 0.0;
     }
@@ -6611,35 +7530,105 @@ double EstimateColumnConjuncts(const TableStatistics& table,
       }
     }
     const bool is_unique = IsUniqueSchemaCol(schema, static_cast<size_t>(col));
-    double cnt =
-        any_range
-            ? std::min(nn,
-                       stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
-                           ExtrapolateOorRangeRows(
-                               stats, lower, lower_inc, upper, upper_inc,
-                               table.OorModificationCount(), is_unique))
-            : nn;
+    double cnt = nn;
+    if (lower || upper) {
+      cnt = std::min(
+          cnt,
+          stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
+              ExtrapolateOorRangeRows(stats, lower, lower_inc, upper, upper_inc,
+                                      table.OorModificationCount(), is_unique));
+    }
+    auto check_pair = [&](const Value& lo, bool lo_inc, const Value& hi,
+                          bool hi_inc) -> bool {
+      if (!SameNestedCollationLayout(lo, hi)) {
+        return true;
+      }
+      const int cmp = CompareNestedPairwise(hi, lo);
+      if (cmp < 0 || (cmp == 0 && (!lo_inc || !hi_inc))) {
+        return false;
+      }
+      cnt = std::min(cnt, stats.EstimateRange(lo, lo_inc, hi, hi_inc));
+      return true;
+    };
+    for (const CrossRangeBound& cb : cross_bounds) {
+      if (cb.is_hi) {
+        cnt = std::min(
+            cnt, stats.EstimateRange(std::nullopt, false, cb.value, cb.inc));
+        if (lower && !check_pair(*lower, lower_inc, cb.value, cb.inc)) {
+          return 0.0;
+        }
+      } else {
+        cnt = std::min(
+            cnt, stats.EstimateRange(cb.value, cb.inc, std::nullopt, false));
+        if (upper && !check_pair(cb.value, cb.inc, *upper, upper_inc)) {
+          return 0.0;
+        }
+      }
+    }
+    for (const CrossRangeBound& lo_cb : cross_bounds) {
+      if (lo_cb.is_hi) {
+        continue;
+      }
+      for (const CrossRangeBound& hi_cb : cross_bounds) {
+        if (!hi_cb.is_hi) {
+          continue;
+        }
+        if (!check_pair(lo_cb.value, lo_cb.inc, hi_cb.value, hi_cb.inc)) {
+          return 0.0;
+        }
+      }
+    }
     const std::vector<size_t> distinct_neq =
-        FirstDistinctValueIndices(neq_vals, coll);
+        FirstDistinctNestedIndices(stats, neq_vals, coll);
     bool subtracted_any = false;
+    double mismatch_scale = 1.0;
+    const bool is_nested =
+        stats.Type() == ValueType::kStruct || stats.Type() == ValueType::kArray;
     for (const size_t idx : distinct_neq) {
       const Value& nv = neq_vals[idx];
+      const bool nv_cross = HasNestedCrossCollation(stats, nv);
       if (lower.has_value()) {
-        const int cl = CompareUnderCollation(nv, *lower, coll);
+        const int cl = nv_cross ? CompareNestedPairwise(nv, *lower)
+                                : CompareUnderCollation(nv, *lower, coll);
         if (cl < 0 || (cl == 0 && !lower_inc)) {
           continue;
         }
       }
       if (upper.has_value()) {
-        const int cu = CompareUnderCollation(nv, *upper, coll);
+        const int cu = nv_cross ? CompareNestedPairwise(nv, *upper)
+                                : CompareUnderCollation(nv, *upper, coll);
         if (cu > 0 || (cu == 0 && !upper_inc)) {
           continue;
         }
       }
-      cnt -= stats.EstimateEqual(nv);
-      subtracted_any = true;
+      bool inside_cross = true;
+      for (const CrossRangeBound& cb : cross_bounds) {
+        const int c = CompareNestedPairwise(nv, cb.value);
+        if (cb.is_hi ? (c > 0 || (c == 0 && !cb.inc))
+                     : (c < 0 || (c == 0 && !cb.inc))) {
+          inside_cross = false;
+          break;
+        }
+      }
+      if (!inside_cross) {
+        continue;
+      }
+      const bool layout_mismatch =
+          any_range && is_nested &&
+          ((lower.has_value() && !SameNestedCollationLayout(nv, *lower)) ||
+           (upper.has_value() && !SameNestedCollationLayout(nv, *upper)) ||
+           std::ranges::any_of(cross_bounds, [&](const CrossRangeBound& cb) {
+             return !SameNestedCollationLayout(nv, cb.value);
+           }));
+      const double eq = stats.EstimateEqual(nv);
+      if (layout_mismatch) {
+        mismatch_scale *= std::clamp(1.0 - (eq / nn), 0.0, 1.0);
+      } else {
+        cnt -= eq;
+        subtracted_any = true;
+      }
     }
-    cnt = std::max(0.0, cnt);
+    cnt = std::max(0.0, cnt) * mismatch_scale;
     const bool provably_exhausted = !any_range && subtracted_any &&
                                     cnt == 0.0 && !stats.HasTruncatedValues() &&
                                     distinct_neq.size() >= stats.Distinct();
@@ -6696,7 +7685,11 @@ std::optional<ExprAtomicPredicate> ExtractExprAtomicPredicate(
           BinaryOperation eff_op) -> std::optional<ExprAtomicPredicate> {
     if (!lhs || !rhs || lhs->Type() == TypeTag::kColumnValue ||
         lhs->Type() == TypeTag::kConstantValue ||
-        rhs->Type() != TypeTag::kConstantValue) {
+        (lhs->Type() == TypeTag::kArrayExp && lhs->TouchedColumns().empty())) {
+      return std::nullopt;
+    }
+    const std::optional<Value> rhs_val = TryExtractConstantLiteral(rhs);
+    if (!rhs_val.has_value()) {
       return std::nullopt;
     }
     const ColumnStats* es = table.FindExpressionStats(schema, lhs);
@@ -6707,10 +7700,11 @@ std::optional<ExprAtomicPredicate> ExtractExprAtomicPredicate(
     if (!key.has_value()) {
       return std::nullopt;
     }
-    return ExprAtomicPredicate{.canonical_key = std::move(*key),
-                               .stats = es,
-                               .operation = eff_op,
-                               .value = rhs->AsConstantValue().GetValue()};
+    return ExprAtomicPredicate{
+        .canonical_key = std::move(*key),
+        .stats = es,
+        .operation = eff_op,
+        .value = NormalizeNestedLiteralForStats(*es, *rhs_val)};
   };
   if (auto r = try_side(bin.Left(), bin.Right(), op)) {
     return r;
@@ -6876,7 +7870,7 @@ bool IsSingleCoveredExprPred(const TableStatistics& table, const Schema& schema,
         return false;
       }
       return std::ranges::all_of(in.list_, [](const Expression& it) {
-        return it != nullptr && it->Type() == TypeTag::kConstantValue;
+        return TryExtractConstantLiteral(it).has_value();
       });
     }
     if (e->Type() == TypeTag::kBinaryExp) {
@@ -7166,13 +8160,20 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
         for (const Expression& ie : in_exprs) {
           std::vector<Value> cur;
           for (const Expression& item : ie->AsInExpression().list_) {
-            if (!item || item->Type() != TypeTag::kConstantValue) {
+            const std::optional<Value> item_val =
+                TryExtractConstantLiteral(item);
+            if (!item_val.has_value()) {
               all_const_in = false;
               break;
             }
-            CoercedBound cb =
-                CoerceBound(item->AsConstantValue().GetValue(), cs.Type(),
-                            is_unsigned, BinaryOperation::kEquals);
+            Value norm_val =
+                NormalizePredicateLiteralForColumn(schema, col, *item_val);
+            if (static_cast<size_t>(col) >= schema.ColumnCount() ||
+                !schema.GetColumn(static_cast<size_t>(col)).HasNestedType()) {
+              norm_val = NormalizeNestedLiteralForStats(cs, norm_val);
+            }
+            CoercedBound cb = CoerceBound(norm_val, cs.Type(), is_unsigned,
+                                          BinaryOperation::kEquals);
             if (cb.kind == CoercedBound::Kind::kUnknown) {
               all_const_in = false;
               break;
@@ -7185,6 +8186,22 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
             break;
           }
           parsed_ins.push_back(std::move(cur));
+        }
+      }
+      if (all_const_in && !parsed_ins.empty()) {
+        bool any_cross = std::ranges::any_of(atoms, [&](const GroupedAtom& ga) {
+          return HasNestedCrossCollation(cs, ga.atom.value);
+        });
+        for (const auto& lst : parsed_ins) {
+          if (any_cross) {
+            break;
+          }
+          any_cross = std::ranges::any_of(lst, [&](const Value& v) {
+            return HasNestedCrossCollation(cs, v);
+          });
+        }
+        if (any_cross) {
+          all_const_in = false;
         }
       }
       if (all_const_in && !parsed_ins.empty()) {
@@ -7343,10 +8360,19 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
               eq_all = false;
               break;
             }
-            const Collation coll = CollationOf(
-                table.Column(non_pk_col_sels[sel_i].col).CollationId());
-            if (CompareUnderCollation(mv, *non_pk_col_sels[sel_i].eq_val,
-                                      coll) != 0) {
+            const ColumnStats& mc_cs = table.Column(non_pk_col_sels[sel_i].col);
+            const Collation coll = CollationOf(mc_cs.CollationId());
+            const Value eq_v = NormalizeNestedLiteralForStats(
+                mc_cs, *non_pk_col_sels[sel_i].eq_val);
+            const bool use_nested_pw = (mc_cs.Type() == ValueType::kStruct ||
+                                        mc_cs.Type() == ValueType::kArray) &&
+                                       mv.type == mc_cs.Type() &&
+                                       eq_v.type == mc_cs.Type() &&
+                                       HasNestedCrossCollation(mc_cs, eq_v);
+            const int cmp = use_nested_pw
+                                ? CompareNestedPairwise(mv, eq_v)
+                                : CompareUnderCollation(mv, eq_v, coll);
+            if (cmp != 0) {
               eq_all = false;
               break;
             }
@@ -7753,12 +8779,14 @@ double EstimatePredicate(const TableStatistics& table,
       return *comp_sel;
     }
     const ColumnStats* target_cs = nullptr;
+    int target_col = -1;
     bool target_is_unsigned = false;
     bool target_is_unique = false;
     if (in.child_ && in.child_->Type() == TypeTag::kColumnValue) {
       const int offset = ResolveStatsColumn(
           table, schema, in.child_->AsColumnValue().GetColumnName());
       if (offset >= 0) {
+        target_col = offset;
         target_cs = &table.Column(static_cast<size_t>(offset));
         target_is_unsigned =
             IsUnsignedColumn(schema, static_cast<size_t>(offset), *target_cs);
@@ -7783,17 +8811,17 @@ double EstimatePredicate(const TableStatistics& table,
       std::vector<Value> cand;
       cand.reserve(in.list_.size());
       for (const Expression& item : in.list_) {
-        if (!item || item->Type() != TypeTag::kConstantValue) {
+        const std::optional<Value> item_val = TryExtractConstantLiteral(item);
+        if (!item_val.has_value()) {
           if (is_blind_fallback != nullptr) {
             *is_blind_fallback = true;
           }
           return 0.25;
         }
-        const Value& v = item->AsConstantValue().GetValue();
-        if (v.IsNull() || IsDoubleNaN(v)) {
+        if (item_val->IsNull() || IsDoubleNaN(*item_val)) {
           continue;
         }
-        cand.push_back(v);
+        cand.push_back(*item_val);
       }
       double sel = 0.0;
       for (const size_t i : FirstDistinctValueIndices(cand, coll)) {
@@ -7810,15 +8838,22 @@ double EstimatePredicate(const TableStatistics& table,
     cand.reserve(in.list_.size());
     size_t unknown_items = 0;
     for (const Expression& item : in.list_) {
-      if (!item || item->Type() != TypeTag::kConstantValue) {
+      const std::optional<Value> item_val = TryExtractConstantLiteral(item);
+      if (!item_val.has_value()) {
         if (is_blind_fallback != nullptr) {
           *is_blind_fallback = true;
         }
         return 0.25;
       }
-      CoercedBound cb =
-          CoerceBound(item->AsConstantValue().GetValue(), st.Type(),
-                      is_unsigned, BinaryOperation::kEquals);
+      Value norm_val =
+          NormalizePredicateLiteralForColumn(schema, target_col, *item_val);
+      if (target_col < 0 ||
+          static_cast<size_t>(target_col) >= schema.ColumnCount() ||
+          !schema.GetColumn(static_cast<size_t>(target_col)).HasNestedType()) {
+        norm_val = NormalizeNestedLiteralForStats(st, norm_val);
+      }
+      CoercedBound cb = CoerceBound(norm_val, st.Type(), is_unsigned,
+                                    BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kUnknown) {
         ++unknown_items;
         continue;
@@ -7828,7 +8863,8 @@ double EstimatePredicate(const TableStatistics& table,
       }
       cand.push_back(std::move(cb.value));
     }
-    const std::vector<size_t> distinct = FirstDistinctValueIndices(cand, coll);
+    const std::vector<size_t> distinct =
+        FirstDistinctNestedIndices(st, cand, coll);
     const bool is_unique = target_is_unique;
     double total_eq = 0.0;
     double oor_eq_sum = 0.0;
@@ -7987,6 +9023,9 @@ double EstimatePredicate(const TableStatistics& table,
         }
         if (cb.kind == CoercedBound::Kind::kAllNonNull) {
           continue;
+        }
+        if (HasNestedCrossCollation(st, cb.value)) {
+          return std::nullopt;
         }
         const Collation coll = CollationOf(st.CollationId());
         const auto apply_lower = [&](const Value& v, bool inc) {
@@ -8153,8 +9192,11 @@ double EstimatePredicate(const TableStatistics& table,
     const bool is_distinct = binary.Op() == BinaryOperation::kIsDistinctFrom;
     const auto col_const = [&](const Expression& a,
                                const Expression& b) -> std::optional<double> {
-      if (a->Type() != TypeTag::kColumnValue ||
-          b->Type() != TypeTag::kConstantValue) {
+      if (a->Type() != TypeTag::kColumnValue) {
+        return std::nullopt;
+      }
+      const std::optional<Value> b_val = TryExtractConstantLiteral(b);
+      if (!b_val.has_value()) {
         return std::nullopt;
       }
       const int off =
@@ -8166,7 +9208,7 @@ double EstimatePredicate(const TableStatistics& table,
       if (!st.Unmeasured() && table.Rows() == 0) {
         return 0.0;
       }
-      const Value& v = b->AsConstantValue().GetValue();
+      const Value v = NormalizePredicateLiteralForColumn(schema, off, *b_val);
       double eq_prob = 0.0;
       if (v.IsNull()) {
         eq_prob =
@@ -8174,6 +9216,12 @@ double EstimatePredicate(const TableStatistics& table,
       } else if (IsDoubleNaN(v)) {
         eq_prob = (!st.Unmeasured() && st.Type() == ValueType::kDouble)
                       ? (EstimateNaNCount(st) / Dbl(table.Rows()))
+                      : 0.0;
+      } else if ((v.type == ValueType::kStruct ||
+                  v.type == ValueType::kArray) &&
+                 ValueContainsNaNRec(v, 0)) {
+        eq_prob = (!st.Unmeasured() && st.Type() == v.type)
+                      ? (st.EstimateEqual(v) / Dbl(table.Rows()))
                       : 0.0;
       } else {
         eq_prob = ColumnConstantSelectivity(
@@ -8205,6 +9253,12 @@ double EstimatePredicate(const TableStatistics& table,
       } else if (IsDoubleNaN(eatom->value)) {
         eq_prob = (!st.Unmeasured() && st.Type() == ValueType::kDouble)
                       ? (EstimateNaNCount(st) / Dbl(table.Rows()))
+                      : 0.0;
+      } else if ((eatom->value.type == ValueType::kStruct ||
+                  eatom->value.type == ValueType::kArray) &&
+                 ValueContainsNaNRec(eatom->value, 0)) {
+        eq_prob = (!st.Unmeasured() && st.Type() == eatom->value.type)
+                      ? (st.EstimateEqual(eatom->value) / Dbl(table.Rows()))
                       : 0.0;
       } else {
         eq_prob = ColumnConstantSelectivity(
@@ -8305,8 +9359,9 @@ double EstimatePredicate(const TableStatistics& table,
         case BinaryOperation::kGreaterThanEquals: {
           const bool inc = (op == BinaryOperation::kLessThanEquals ||
                             op == BinaryOperation::kGreaterThanEquals);
+          const bool same_coll = SameStatsCollation(l, r);
           if (!l.Unmeasured() && !r.Unmeasured() && l.Type() == r.Type() &&
-              l.CollationId() == r.CollationId() && rows > 0.0) {
+              rows > 0.0) {
             const bool swap_lr = (op == BinaryOperation::kGreaterThan ||
                                   op == BinaryOperation::kGreaterThanEquals);
             const ColumnStats& a_st = swap_lr ? r : l;
@@ -8317,7 +9372,6 @@ double EstimatePredicate(const TableStatistics& table,
             const Value* b_hi = nullptr;
             if (GetDomainMinMax(a_st, &a_lo, &a_hi) &&
                 GetDomainMinMax(b_st, &b_lo, &b_hi)) {
-              const Collation cc = CollationOf(a_st.CollationId());
               const double a_fin = std::max(0.0, Dbl(a_st.NonNullCount()) -
                                                      EstimateNaNCount(a_st)) /
                                    rows;
@@ -8327,29 +9381,43 @@ double EstimatePredicate(const TableStatistics& table,
               const double both_fin = a_fin * b_fin;
               const bool trunc_any =
                   a_st.HasTruncatedValues() || b_st.HasTruncatedValues();
-              const int hi_vs_lo = CompareUnderCollation(*a_hi, *b_lo, cc);
-              if (!trunc_any && (hi_vs_lo < 0 || (hi_vs_lo == 0 && inc))) {
-                return ClampProbability(both_fin);
-              }
-              const int lo_vs_hi = CompareUnderCollation(*a_lo, *b_hi, cc);
-              if (!trunc_any && (lo_vs_hi > 0 || (lo_vs_hi == 0 && !inc))) {
-                return 0.0;
-              }
-              if (IsGapMetricType(a_st.Type())) {
-                const long double pa0 = Position(*a_lo, 0, 0);
-                const long double pa1 = Position(*a_hi, 0, 0);
-                const long double pb0 = Position(*b_lo, 0, 0);
-                const long double pb1 = Position(*b_hi, 0, 0);
-                if (std::isfinite(pa0) && std::isfinite(pa1) &&
-                    std::isfinite(pb0) && std::isfinite(pb1) && pa1 > pa0 &&
-                    pb1 > pb0) {
-                  const double lt_p = UniformLessThanProb(pa0, pa1, pb0, pb1);
-                  const double p =
-                      inc ? std::min(1.0, lt_p + (eq_sel /
-                                                  std::max(both_fin, 1e-12)))
-                          : lt_p;
-                  return ClampProbability(both_fin * p);
+              if (same_coll) {
+                const Collation cc = CollationOf(a_st.CollationId());
+                const int hi_vs_lo = CompareUnderCollation(*a_hi, *b_lo, cc);
+                if (!trunc_any && (hi_vs_lo < 0 || (hi_vs_lo == 0 && inc))) {
+                  return ClampProbability(both_fin);
                 }
+                const int lo_vs_hi = CompareUnderCollation(*a_lo, *b_hi, cc);
+                if (!trunc_any && (lo_vs_hi > 0 || (lo_vs_hi == 0 && !inc))) {
+                  return 0.0;
+                }
+                if (IsGapMetricType(a_st.Type())) {
+                  const long double pa0 = Position(*a_lo, 0, 0);
+                  const long double pa1 = Position(*a_hi, 0, 0);
+                  const long double pb0 = Position(*b_lo, 0, 0);
+                  const long double pb1 = Position(*b_hi, 0, 0);
+                  if (std::isfinite(pa0) && std::isfinite(pa1) &&
+                      std::isfinite(pb0) && std::isfinite(pb1) && pa1 > pa0 &&
+                      pb1 > pb0) {
+                    const double lt_p = UniformLessThanProb(pa0, pa1, pb0, pb1);
+                    const double p =
+                        inc ? std::min(1.0, lt_p + (eq_sel /
+                                                    std::max(both_fin, 1e-12)))
+                            : lt_p;
+                    return ClampProbability(both_fin * p);
+                  }
+                }
+              } else if (!trunc_any &&
+                         (a_st.Type() == ValueType::kStruct ||
+                          a_st.Type() == ValueType::kArray) &&
+                         !HasNestedBinaryConflict(a_st, b_st) &&
+                         SameExactValueRec(*a_lo, *a_hi, 0) &&
+                         SameExactValueRec(*b_lo, *b_hi, 0)) {
+                const int scmp = CompareNestedPairwise(*a_lo, *b_lo);
+                if (scmp < 0 || (scmp == 0 && inc)) {
+                  return ClampProbability(both_fin);
+                }
+                return 0.0;
               }
             }
           }
@@ -8673,7 +9741,11 @@ double EstimateEqualImpl(const ColumnStats& st, const Value& raw_value,
     return 0.0;
   }
   const ValueType type = st.Type();
-  const std::optional<Value> value = CoerceValue(raw_value, type);
+  const std::optional<Value> raw_coerced = CoerceValue(raw_value, type);
+  const std::optional<Value> value =
+      raw_coerced ? std::optional<Value>(
+                        NormalizeNestedLiteralForStats(st, *raw_coerced))
+                  : std::nullopt;
   if (!value || IsDoubleNaN(*value)) {
     return 0.0;
   }
@@ -8691,6 +9763,63 @@ double EstimateEqualImpl(const ColumnStats& st, const Value& raw_value,
   const bool has_truncated = st.HasTruncatedValues();
   const bool is_str =
       (type == ValueType::kVarChar || type == ValueType::kBytes);
+  const bool nested_cross_coll =
+      (type == ValueType::kStruct || type == ValueType::kArray) &&
+      value->type == type && HasNestedCrossCollation(st, *value);
+  if (nested_cross_coll) {
+    double mcv_mass = 0.0;
+    size_t mcv_ndv = 0;
+    if (mcv_summary != nullptr && mcv_summary->ready) {
+      mcv_mass = mcv_summary->mass;
+      mcv_ndv = mcv_summary->ndv;
+    } else {
+      for (const ValueFrequency& f : mcv) {
+        if ((!f.truncated || f.has_full_hash) && !IsDoubleNaN(f.value)) {
+          mcv_mass += Dbl(f.count) * ds;
+          ++mcv_ndv;
+        }
+      }
+      if (mcv_summary != nullptr) {
+        mcv_summary->mass = mcv_mass;
+        mcv_summary->ndv = mcv_ndv;
+        mcv_summary->ready = true;
+      }
+    }
+    std::vector<const Value*> seen;
+    seen.reserve(mcv.size() + lowest.size() + highest.size());
+    double mcv_hits = 0.0;
+    double non_mcv_hits = 0.0;
+    auto accumulate = [&](const std::vector<ValueFrequency>& list,
+                          double* out) {
+      for (const ValueFrequency& f : list) {
+        if (f.count == 0 || f.truncated || f.value.type != type) {
+          continue;
+        }
+        if (std::ranges::any_of(seen, [&](const Value* prev) {
+              return SameExactValueRec(*prev, f.value, 0);
+            })) {
+          continue;
+        }
+        seen.push_back(&f.value);
+        if (CompareNestedPairwise(f.value, *value) == 0) {
+          *out += Dbl(f.count) * ds;
+        }
+      }
+    };
+    if (check_mcv) {
+      accumulate(mcv, &mcv_hits);
+    }
+    accumulate(lowest, &non_mcv_hits);
+    accumulate(highest, &non_mcv_hits);
+    if (mcv_ndv > 0 && mcv_mass >= finite_nn - 1e-9) {
+      return std::min(finite_nn, mcv_hits + non_mcv_hits);
+    }
+    const double rem_rows = std::max(0.0, finite_nn - mcv_mass - non_mcv_hits);
+    const size_t rem_ndv =
+        distinct_count > mcv_ndv ? distinct_count - mcv_ndv : 1;
+    return std::min(finite_nn,
+                    mcv_hits + non_mcv_hits + (rem_rows / Dbl(rem_ndv)));
+  }
   // When an explicit und:ci literal queries a binary/uncollated VARCHAR column,
   // multiple distinct stored entries may fold to the same value and `hist` is
   // ordered under `coll` rather than und:ci (so do not lower_bound `hist`).
@@ -9011,10 +10140,18 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
     dist_scale_ = 1.0;
     return;
   }
-  const std::optional<Value> lo =
+  const std::optional<Value> raw_lo =
       raw_lower ? CoerceValue(*raw_lower, type_) : std::nullopt;
-  const std::optional<Value> hi =
+  const std::optional<Value> raw_hi =
       raw_upper ? CoerceValue(*raw_upper, type_) : std::nullopt;
+  const std::optional<Value> lo =
+      raw_lo
+          ? std::optional<Value>(NormalizeNestedLiteralForStats(*this, *raw_lo))
+          : std::nullopt;
+  const std::optional<Value> hi =
+      raw_hi
+          ? std::optional<Value>(NormalizeNestedLiteralForStats(*this, *raw_hi))
+          : std::nullopt;
   if ((raw_lower && !lo) || (raw_upper && !hi)) {
     return;
   }
@@ -9022,6 +10159,13 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
     dist_.reset();
     min_max_.reset();
     dist_scale_ = 1.0;
+    return;
+  }
+  const bool nested_cross_coll =
+      (type_ == ValueType::kStruct || type_ == ValueType::kArray) &&
+      ((lo && HasNestedCrossCollation(*this, *lo)) ||
+       (hi && HasNestedCrossCollation(*this, *hi)));
+  if (nested_cross_coll) {
     return;
   }
   const Collation coll = CollationOf(collation_);
@@ -9532,7 +10676,7 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
   const auto& r_hist = other.Histogram();
   const auto& l_mcv = MostCommonValues();
   const auto& r_mcv = other.MostCommonValues();
-  const bool same_collation = (collation_ == other.collation_);
+  const bool same_collation = SameStatsCollation(*this, other);
   const Collation coll =
       same_collation ? CollationOf(collation_) : Collation::kNone;
 
@@ -9756,11 +10900,27 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
           }
         }
       }
-      const std::vector<size_t> keep = FirstDistinctValueIndices(
-          tracked_raw, same_collation ? coll : Collation::kNone);
-      for (size_t i : keep) {
-        const Value& value = tracked_raw[i];
-        record_mcv_pair(EstimateEqual(value), other.EstimateEqual(value));
+      if ((type_ == ValueType::kStruct || type_ == ValueType::kArray) &&
+          !same_collation && !HasNestedBinaryConflict(*this, other)) {
+        const NestedCollationMask union_mask = UnionNestedCollationMasksRec(
+            BuildObservedNestedCollationMask(*this),
+            BuildObservedNestedCollationMask(other), 0);
+        for (Value& entry : tracked_raw) {
+          (void)ApplyNestedMaskRec(union_mask, &entry, 0);
+        }
+        const std::vector<size_t> keep =
+            FirstDistinctValueIndices(tracked_raw, Collation::kNone);
+        for (const size_t i : keep) {
+          const Value& value = tracked_raw[i];
+          record_mcv_pair(EstimateEqual(value), other.EstimateEqual(value));
+        }
+      } else {
+        const std::vector<size_t> keep = FirstDistinctValueIndices(
+            tracked_raw, same_collation ? coll : Collation::kNone);
+        for (size_t i : keep) {
+          const Value& value = tracked_raw[i];
+          record_mcv_pair(EstimateEqual(value), other.EstimateEqual(value));
+        }
       }
     }
   }
@@ -10488,7 +11648,11 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
   if (IsDoubleNaN(raw_value) || non_null_count_ == 0) {
     return 0.0;
   }
-  const std::optional<Value> value = CoerceValue(raw_value, type_);
+  const std::optional<Value> raw_coerced = CoerceValue(raw_value, type_);
+  const std::optional<Value> value =
+      raw_coerced ? std::optional<Value>(
+                        NormalizeNestedLiteralForStats(*this, *raw_coerced))
+                  : std::nullopt;
   if (!value || IsDoubleNaN(*value)) {
     return 0.0;
   }
@@ -10508,6 +11672,70 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
   const auto& lowest = LowestValues();
   const auto& highest = HighestValues();
   const auto& hist = Histogram();
+  const bool nested_cross_coll =
+      (type_ == ValueType::kStruct || type_ == ValueType::kArray) &&
+      value->type == type_ && HasNestedCrossCollation(*this, *value);
+  if (nested_cross_coll) {
+    if (!has_truncated_values_) {
+      std::vector<const ValueFrequency*> tracked;
+      tracked.reserve(mcv.size() + lowest.size() + highest.size());
+      double tracked_total = 0.0;
+      for (const auto* list : {&mcv, &lowest, &highest}) {
+        for (const ValueFrequency& f : *list) {
+          if (f.truncated || f.count == 0 || IsDoubleNaN(f.value)) {
+            continue;
+          }
+          if (std::ranges::none_of(tracked, [&](const ValueFrequency* k) {
+                return SameExactValueRec(k->value, f.value, 0);
+              })) {
+            tracked.push_back(&f);
+            tracked_total += Dbl(f.count) * ds;
+          }
+        }
+      }
+      if (!tracked.empty() && tracked_total >= finite_nn - 1e-9) {
+        double exact = 0.0;
+        for (const ValueFrequency* f : tracked) {
+          if (CompareNestedPairwise(f->value, *value) < 0) {
+            exact += Dbl(f->count) * ds;
+          }
+        }
+        return std::clamp(exact, 0.0, finite_nn);
+      }
+    }
+    double mcv_lt = 0.0;
+    double mcv_finite_total = 0.0;
+    for (const ValueFrequency& f : mcv) {
+      if (IsDoubleNaN(f.value)) {
+        continue;
+      }
+      const double fc = Dbl(f.count) * ds;
+      mcv_finite_total += fc;
+      if (!f.truncated && CompareNestedPairwise(f.value, *value) < 0) {
+        mcv_lt += fc;
+      } else if (f.truncated && CompareNestedPairwise(f.value, q) < 0) {
+        mcv_lt += fc;
+      }
+    }
+    if (hist.empty()) {
+      const double residual = std::max(0.0, finite_nn - mcv_finite_total);
+      return std::clamp(mcv_lt + (0.5 * residual), 0.0, finite_nn);
+    }
+    double result = mcv_lt;
+    for (const HistogramBucket& b : hist) {
+      if (IsDoubleNaN(b.upper)) {
+        continue;
+      }
+      const NestedBucketRel rel =
+          ClassifyNestedRangeVsQueryRec(b.lower, b.upper, q, 0);
+      if (rel == NestedBucketRel::kAllLess) {
+        result += Dbl(b.count) * ds;
+      } else if (rel == NestedBucketRel::kAmbiguous) {
+        result += 0.5 * Dbl(b.count) * ds;
+      }
+    }
+    return std::clamp(result, 0.0, finite_nn);
+  }
   auto cmp_fast = [&](const Value& a, const Value& b) -> int {
     if (a.type == ValueType::kInt64 && b.type == ValueType::kInt64 &&
         a.IsUnsigned() == b.IsUnsigned()) {
@@ -10635,15 +11863,29 @@ double ColumnStats::EstimateRange(const std::optional<Value>& raw_lower,
       (raw_upper && IsDoubleNaN(*raw_upper)) || non_null_count_ == 0) {
     return 0.0;
   }
-  const auto lower = raw_lower ? CoerceValue(*raw_lower, type_) : std::nullopt;
-  const auto upper = raw_upper ? CoerceValue(*raw_upper, type_) : std::nullopt;
+  const auto raw_lo = raw_lower ? CoerceValue(*raw_lower, type_) : std::nullopt;
+  const auto raw_hi = raw_upper ? CoerceValue(*raw_upper, type_) : std::nullopt;
+  const auto lower =
+      raw_lo
+          ? std::optional<Value>(NormalizeNestedLiteralForStats(*this, *raw_lo))
+          : std::nullopt;
+  const auto upper =
+      raw_hi
+          ? std::optional<Value>(NormalizeNestedLiteralForStats(*this, *raw_hi))
+          : std::nullopt;
   if ((raw_lower && (!lower || IsDoubleNaN(*lower))) ||
       (raw_upper && (!upper || IsDoubleNaN(*upper)))) {
     return 0.0;
   }
   const Collation coll = CollationOf(collation_);
+  const bool nested_cross_coll =
+      (type_ == ValueType::kStruct || type_ == ValueType::kArray) &&
+      ((lower && HasNestedCrossCollation(*this, *lower)) ||
+       (upper && HasNestedCrossCollation(*this, *upper)));
   if (lower && upper) {
-    const int cmp = CompareUnderCollation(*lower, *upper, coll);
+    const int cmp = nested_cross_coll
+                        ? CompareNestedPairwise(*lower, *upper)
+                        : CompareUnderCollation(*lower, *upper, coll);
     if (cmp > 0) {
       return 0.0;
     }
@@ -10669,8 +11911,12 @@ double ColumnStats::EstimateRange(const std::optional<Value>& raw_lower,
       }
       const double fc = Dbl(f.count) * dist_scale_;
       mcv_finite_total += fc;
-      const int cl = CompareUnderCollation(f.value, *lower, coll);
-      const int cu = CompareUnderCollation(f.value, *upper, coll);
+      const int cl = nested_cross_coll
+                         ? CompareNestedPairwise(f.value, *lower)
+                         : CompareUnderCollation(f.value, *lower, coll);
+      const int cu = nested_cross_coll
+                         ? CompareNestedPairwise(f.value, *upper)
+                         : CompareUnderCollation(f.value, *upper, coll);
       const bool ok_l = lower_inclusive ? (cl >= 0) : (cl > 0);
       const bool ok_u = upper_inclusive ? (cu <= 0) : (cu < 0);
       if (ok_l && ok_u) {
@@ -11150,8 +12396,10 @@ uint64_t StatsHashValueV9(const Value& value, uint8_t collation,
       const auto& elems = value.ArrayElements();
       std::vector<uint8_t> packed(20 + (elems.size() * 8));
       std::memcpy(packed.data(), buf.data(), 4);
-      StoreLe64(packed.data() + 4,
-                StatsHash64V9(value.ArrayElementSqlType(), seed));
+      StoreLe64(
+          packed.data() + 4,
+          StatsHash64V9(CanonicalArrayElementType(value.ArrayElementSqlType()),
+                        seed));
       StoreLe64(packed.data() + 12, static_cast<uint64_t>(elems.size()));
       for (size_t i = 0; i < elems.size(); ++i) {
         StoreLe64(packed.data() + 20 + (i * 8),
@@ -16732,6 +17980,10 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
         for (const auto& cand : in.List()) {
           self(self, cand, depth + 1);
         }
+      } else if (t == TypeTag::kArrayExp) {
+        if (!TryExtractConstantLiteral(e).has_value()) {
+          is_complex = true;
+        }
       } else if (t != TypeTag::kColumnValue && t != TypeTag::kConstantValue) {
         // CASE, CAST, or immutable FunctionCall (already validated by
         // IsSafeForSampleEval).
@@ -16825,8 +18077,15 @@ double TableStatistics::EstimateCount(int column_index, const Value& from,
   if (cs.Unmeasured()) {
     return Dbl(row_count_) / 3.0;
   }
-  const auto lo = from.IsNull() ? std::nullopt : CoerceValue(from, cs.Type());
-  const auto hi = to.IsNull() ? std::nullopt : CoerceValue(to, cs.Type());
+  const auto raw_lo =
+      from.IsNull() ? std::nullopt : CoerceValue(from, cs.Type());
+  const auto raw_hi = to.IsNull() ? std::nullopt : CoerceValue(to, cs.Type());
+  const auto lo =
+      raw_lo ? std::optional<Value>(NormalizeNestedLiteralForStats(cs, *raw_lo))
+             : std::nullopt;
+  const auto hi =
+      raw_hi ? std::optional<Value>(NormalizeNestedLiteralForStats(cs, *raw_hi))
+             : std::nullopt;
   if ((!from.IsNull() && !lo) || (!to.IsNull() && !hi)) {
     return 0;
   }
@@ -16923,6 +18182,7 @@ struct DomainConstraint {
   std::vector<Value> neq;
   std::optional<std::vector<Value>> in_list;
   bool has_constraint{false};
+  bool has_cross_coll{false};
   bool contradiction{false};
 };
 
@@ -16942,6 +18202,10 @@ void CollectDomainConstraints(const TableStatistics& table,
   }
   auto tighten_lo = [](DomainConstraint& dc, const Value& v, bool inc,
                        Collation coll) {
+    if (dc.has_cross_coll) {
+      dc.has_constraint = true;
+      return;
+    }
     if (!dc.lower) {
       dc.lower = v;
       dc.lower_inc = inc;
@@ -16956,6 +18220,10 @@ void CollectDomainConstraints(const TableStatistics& table,
   };
   auto tighten_hi = [](DomainConstraint& dc, const Value& v, bool inc,
                        Collation coll) {
+    if (dc.has_cross_coll) {
+      dc.has_constraint = true;
+      return;
+    }
     if (!dc.upper) {
       dc.upper = v;
       dc.upper_inc = inc;
@@ -16988,12 +18256,18 @@ void CollectDomainConstraints(const TableStatistics& table,
     std::vector<Value> cand;
     cand.reserve(in.list_.size());
     for (const Expression& item : in.list_) {
-      if (!item || item->Type() != TypeTag::kConstantValue) {
+      const std::optional<Value> item_val = TryExtractConstantLiteral(item);
+      if (!item_val.has_value()) {
         return;
       }
-      CoercedBound cb =
-          CoerceBound(item->AsConstantValue().GetValue(), st.Type(),
-                      is_unsigned, BinaryOperation::kEquals);
+      Value norm_val =
+          NormalizePredicateLiteralForColumn(schema, off, *item_val);
+      if (static_cast<size_t>(off) >= schema.ColumnCount() ||
+          !schema.GetColumn(static_cast<size_t>(off)).HasNestedType()) {
+        norm_val = NormalizeNestedLiteralForStats(st, norm_val);
+      }
+      CoercedBound cb = CoerceBound(norm_val, st.Type(), is_unsigned,
+                                    BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kUnknown) {
         return;
       }
@@ -17003,12 +18277,16 @@ void CollectDomainConstraints(const TableStatistics& table,
       cand.push_back(std::move(cb.value));
     }
     std::vector<Value> vals;
-    const std::vector<size_t> distinct = FirstDistinctValueIndices(cand, coll);
+    const std::vector<size_t> distinct =
+        FirstDistinctNestedIndices(st, cand, coll);
     vals.reserve(distinct.size());
+    DomainConstraint& dc = (*out)[static_cast<size_t>(off)];
     for (const size_t i : distinct) {
+      if (HasNestedCrossCollation(st, cand[i])) {
+        dc.has_cross_coll = true;
+      }
       vals.push_back(std::move(cand[i]));
     }
-    DomainConstraint& dc = (*out)[static_cast<size_t>(off)];
     dc.has_constraint = true;
     if (!dc.in_list.has_value()) {
       dc.in_list = std::move(vals);
@@ -17016,7 +18294,9 @@ void CollectDomainConstraints(const TableStatistics& table,
       std::erase_if(*dc.in_list, [&](const Value& existing) {
         return std::ranges::none_of(vals, [&](const Value& v) {
           return v.type == existing.type &&
-                 CompareUnderCollation(v, existing, coll) == 0;
+                 ((dc.has_cross_coll || HasNestedCrossCollation(st, existing))
+                      ? CompareNestedPairwise(v, existing) == 0
+                      : CompareUnderCollation(v, existing, coll) == 0);
         });
       });
     }
@@ -17076,11 +18356,22 @@ void CollectDomainConstraints(const TableStatistics& table,
       cb.kind == CoercedBound::Kind::kUnknown) {
     return;
   }
+  const bool is_cross =
+      (st.Type() == ValueType::kStruct || st.Type() == ValueType::kArray) &&
+      HasNestedCrossCollation(st, cb.value);
+  if (is_cross) {
+    dc.has_cross_coll = true;
+  }
   switch (cb.op) {
     case BinaryOperation::kEquals:
-      if (dc.eq.has_value() &&
-          CompareUnderCollation(*dc.eq, cb.value, coll) != 0) {
-        dc.contradiction = true;
+      if (dc.eq.has_value()) {
+        const bool cmp_cross =
+            dc.has_cross_coll || HasNestedCrossCollation(st, *dc.eq);
+        const int c = cmp_cross ? CompareNestedPairwise(*dc.eq, cb.value)
+                                : CompareUnderCollation(*dc.eq, cb.value, coll);
+        if (c != 0) {
+          dc.contradiction = true;
+        }
       } else {
         dc.eq = cb.value;
         tighten_lo(dc, cb.value, true, coll);
@@ -17126,7 +18417,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       contradiction = true;
       break;
     }
-    if (dc.lower && dc.upper) {
+    if (dc.lower && dc.upper && !dc.has_cross_coll) {
       const Collation coll = CollationOf((*stats_)[i].CollationId());
       const int c = CompareUnderCollation(*dc.lower, *dc.upper, coll);
       if (c > 0 || (c == 0 && (!dc.lower_inc || !dc.upper_inc))) {
@@ -17204,7 +18495,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
     if (ncs[i] == NullConstraint::kNone && !dc.has_constraint) {
       s *= col_mult;
       s.base_domain_ndv_ = orig_base_ndv;
-    } else if (orig.Unmeasured()) {
+    } else if (orig.Unmeasured() || dc.has_cross_coll) {
       s *= col_mult;
       s.base_domain_ndv_ = orig_base_ndv;
     } else if (orig.non_null_count_ == 0 || result.row_count_ == 0) {

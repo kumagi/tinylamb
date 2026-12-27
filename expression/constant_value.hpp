@@ -13,7 +13,10 @@ namespace tinylamb {
 
 class ConstantValue : public ExpressionBase {
  public:
-  explicit ConstantValue(Value v) : val_(std::move(v)) {}
+  // `from_column` marks the value of an outer column bound into a correlated
+  // subquery (BoundColumnExp): its collation is the column's, not a COLLATE().
+  explicit ConstantValue(Value v, bool from_column = false)
+      : val_(std::move(v)), from_column_(from_column) {}
   [[nodiscard]] TypeTag NodeKind() const override {
     return TypeTag::kConstantValue;
   }
@@ -31,6 +34,7 @@ class ConstantValue : public ExpressionBase {
     return val_;
   }
   [[nodiscard]] const Value& GetValue() const { return val_; }
+  [[nodiscard]] bool FromColumn() const noexcept { return from_column_; }
   [[nodiscard]] tinylamb::Type ResultType(
       const Schema& /*unused*/) const override {
     return TypeForValue(val_.type);
@@ -91,6 +95,7 @@ class ConstantValue : public ExpressionBase {
 
  private:
   Value val_;
+  bool from_column_{false};
 };
 
 }  // namespace tinylamb

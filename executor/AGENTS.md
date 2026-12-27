@@ -58,7 +58,11 @@ and `query_memory`, `spill_file`, and `hash_join_mode.hpp` moved to
   instead of walking the index (`AtMostOneProbe()`, rendered as `at-most-one`
   in the operator dump). Only a *match* short-circuits — a non-matching
   candidate keeps walking, because the seek is an enclosure that
-  `BuildSeekRange` may widen and `Matches` is the authority. A non-unique or
+  `BuildSeekRange` may widen and `Matches` is the authority. An `und:ci` probe
+  value has no single position in a byte-ordered index, so the seek stops at the
+  key column before it (the whole index for a leading key), turns the
+  short-circuit off, and reports a collation conflict against explicit
+  `binary` keys. A non-unique or
   entry-retaining (`kVersionedUnique`) index and any prefix/range probe keep
   the per-candidate walk. Hash, merge, band, cross joins, and correlated
   `ApplyPlan` lower through `PipelineLowering` to `executor/detail/pipeline/`
@@ -75,7 +79,11 @@ and `query_memory`, `spill_file`, and `hash_join_mode.hpp` moved to
   `executor/detail/ooc/` (`OocSortSink`, `OocDistinctSink`, `OocGroupAggSink`,
   `OocWindowSink`, `OocSetOpCoordinator`, `IncrementalSortSource`,
   `ExternalSorter`), sharing `type/collation.hpp`'s `SortKeyOrder` /
-  `EqualUnderCollation` and `AggregateAccumulator` semantics (the historical
+  `EqualUnderCollation` and `AggregateAccumulator` semantics. Set operations
+  compare text by the tags of the two values: DISTINCT results collapse like
+  GROUP BY (`CanonicalDistinctValue`), while EXCEPT / INTERSECT match rows as
+  IN does (their anti / semi join form in the memo), including the
+  `und:ci` vs `binary` conflict error (the historical
   standalone operators `sort`, `topn`, `incremental_sort`, `pdqsort`,
   `aggregation`, `grouped_aggregate`, `parallel_aggregation`, `distinct`,
   `window`, `set_operation`, `merge_append`, and `pipeline_breaker.hpp` were

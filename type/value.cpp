@@ -552,109 +552,6 @@ void AppendStructFieldJson(std::string& out, const Value& field) {
   }
 }
 
-void StepDepth(char ch, int& depth) noexcept {
-  depth += (ch == '<' || ch == '(')
-               ? 1
-               : ((ch == '>' || ch == ')') && depth > 0 ? -1 : 0);
-}
-
-SV StripStructFieldName(SV field) {
-  if (field.front() == '`') {
-    const size_t close = field.find('`', 1);
-    if (close != SV::npos && close + 1 < field.size()) {
-      const auto rest = TrimAsciiWhitespace(field.substr(close + 1));
-      return rest.empty() ? field : rest;
-    }
-    return field;
-  }
-  int fdepth = 0;
-  for (size_t i = 0; i < field.size(); ++i) {
-    const char ch = field[i];
-    if (fdepth == 0 && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')) {
-      const auto rest = TrimAsciiWhitespace(field.substr(i + 1));
-      if (!rest.empty() && !(IdentifierEquals(field.substr(0, i), "DOUBLE") &&
-                             IdentifierEquals(rest, "PRECISION"))) {
-        return rest;
-      }
-      break;
-    }
-    StepDepth(ch, fdepth);
-  }
-  return field;
-}
-
-std::string CanonicalArrayElementType(SV raw, size_t depth = 0) {
-  const SV type = TrimAsciiWhitespace(raw);
-  if (type.empty() || depth >= Value::kMaxArrayNestingDepth) {
-    return std::string(type);
-  }
-  if (IdentifierEquals(type.substr(0, 6), "ARRAY<") && type.back() == '>') {
-    return "ARRAY<" +
-           CanonicalArrayElementType(type.substr(6, type.size() - 7),
-                                     depth + 1) +
-           ">";
-  }
-  if (IdentifierEquals(type.substr(0, 7), "STRUCT<") && type.back() == '>') {
-    const auto inner = TrimAsciiWhitespace(type.substr(7, type.size() - 8));
-    if (inner.empty()) {
-      return "STRUCT<>";
-    }
-    std::string out = "STRUCT<";
-    size_t start = 0;
-    int bdepth = 0;
-    bool in_bt = false, first = true;
-    auto emit = [&](SV f_raw) {
-      const auto f = TrimAsciiWhitespace(f_raw);
-      if (f.empty()) {
-        return;
-      }
-      if (!first) {
-        out += ", ";
-      }
-      first = false;
-      out += CanonicalArrayElementType(StripStructFieldName(f), depth + 1);
-    };
-    for (size_t i = 0; i < inner.size(); ++i) {
-      const char ch = inner[i];
-      if (ch == '`') {
-        in_bt = !in_bt;
-      } else if (!in_bt) {
-        if (ch == ',' && bdepth == 0) {
-          emit(inner.substr(start, i - start));
-          start = i + 1;
-        } else {
-          StepDepth(ch, bdepth);
-        }
-      }
-    }
-    emit(inner.substr(start));
-    out.push_back('>');
-    return out;
-  }
-  const std::string bare =
-      AsciiToUpper(TrimAsciiWhitespace(type.substr(0, type.find('('))));
-  static constexpr std::array<std::pair<SV, const char*>, 12> kAliases = {{
-      {"DOUBLE", "FLOAT64"},
-      {"DOUBLE PRECISION", "FLOAT64"},
-      {"FLOAT", "FLOAT64"},
-      {"FLOAT64", "FLOAT64"},
-      {"REAL", "FLOAT64"},
-      {"BIGINT", "INT64"},
-      {"INTEGER", "INT64"},
-      {"INT", "INT64"},
-      {"INT64", "INT64"},
-      {"VARCHAR", "STRING"},
-      {"TEXT", "STRING"},
-      {"STRING", "STRING"},
-  }};
-  for (const auto& [k, v] : kAliases) {
-    if (bare == k) {
-      return v;
-    }
-  }
-  return AsciiToUpper(type);
-}
-
 std::optional<Numeric128> ToNumericForCmp(const Value& v) noexcept {
   if (v.type == VT::kNumeric) {
     return v.value.numeric_value;
@@ -712,7 +609,46 @@ std::optional<int> CompareNumericDomain(const Value& a, const Value& b,
 }
 
 StatusOr<int> CompareContainerOrder(const Value& a, const Value& b,
-                                    bool for_order_by) {
+                                    bool for_order_by);
+
+// Three-way `<` over one pair of STRUCT fields (`in_struct`) or ARRAY elements.
+// NULL sorts first and 0 means the pair ties, so the next part decides. und:ci
+// against untagged text is a conflict, as it is for ORDER BY: folding only the
+// tagged side contradicts `<`, and folding both sides as `<` does is not
+// transitive ('B' ~ ci 'b', 'a' < ci 'b', yet 'B' < 'a'), so an extreme would
+// depend on the row order.
+StatusOr<int> CompareContainerPart(  // NOLINT(misc-no-recursion)
+    const Value& l, const Value& r, bool in_struct) {
+  if (l.IsNull() || r.IsNull()) {
+    return Cmp3(!l.IsNull(), !r.IsNull());
+  }
+  if (l.type == VT::kVarChar && r.type == VT::kVarChar) {
+    const bool mixed_ci = l.IsCaseInsensitive() != r.IsCaseInsensitive() &&
+                          !l.IsJson() && !r.IsJson();
+    if (mixed_ci || HaveConflictingCollations(l, r)) {
+      return InvalidArg("Collation conflict between comparison operands");
+    }
+    return CompareWithCollation(l, r);
+  }
+  if (l.type == r.type && (l.type == VT::kArray || l.type == VT::kStruct)) {
+    return CompareContainerOrder(l, r, false);
+  }
+  if (l == r) {
+    return 0;
+  }
+  if (const auto cmp = CompareNumericDomain(l, r, in_struct)) {
+    return *cmp;
+  }
+  ASSIGN_OR_RETURN(bool, lt, l.TryLess(r));
+  if (lt) {
+    return -1;
+  }
+  ASSIGN_OR_RETURN(bool, gt, r.TryLess(l));
+  return gt ? 1 : 0;
+}
+
+StatusOr<int> CompareContainerOrder(  // NOLINT(misc-no-recursion)
+    const Value& a, const Value& b, bool for_order_by) {
   const bool is_array = a.type == VT::kArray;
   if (is_array) {
     const std::string at = CanonicalArrayElementType(a.ArrayElementSqlType());
@@ -731,28 +667,16 @@ StatusOr<int> CompareContainerOrder(const Value& a, const Value& b,
         is_array ? a.ArrayElements()[i] : a.StructFields()[i].second;
     const Value& r =
         is_array ? b.ArrayElements()[i] : b.StructFields()[i].second;
+    int c = 0;
     if (for_order_by) {
-      if (const int c = CompareForOrderBy(l, r); c != 0) {
-        return c;
-      }
-      continue;
+      c = CompareForOrderBy(l, r);
+    } else {
+      ASSIGN_OR_RETURN(int, part, CompareContainerPart(l, r, !is_array));
+      c = part;
     }
-    if (l == r) {
-      continue;
+    if (c != 0) {
+      return c;
     }
-    if (l.IsNull() || r.IsNull()) {
-      return l.IsNull() ? -1 : 1;
-    }
-    if (!is_array && ((l.type == VT::kInt64 && r.type == VT::kDouble) ||
-                      (l.type == VT::kDouble && r.type == VT::kInt64))) {
-      if (const auto cmp = CompareNumericDomain(l, r, true);
-          cmp.has_value() && *cmp != 0) {
-        return *cmp < 0 ? -1 : 1;
-      }
-      continue;
-    }
-    ASSIGN_OR_RETURN(bool, lt, l.TryLess(r));
-    return lt ? -1 : 1;
   }
   return Cmp3(na, nb);
 }
@@ -1307,6 +1231,51 @@ uint64_t HashDoubleCanonical(double d) noexcept {
 }
 
 }  // namespace
+
+std::string CanonicalArrayElementType(std::string_view raw, size_t depth) {
+  const std::string_view type = TrimAsciiWhitespace(raw);
+  if (type.empty() || depth >= Value::kMaxArrayNestingDepth) {
+    return std::string(type);
+  }
+  if (IdentifierEquals(type.substr(0, 6), "ARRAY<") && type.back() == '>') {
+    return "ARRAY<" +
+           CanonicalArrayElementType(type.substr(6, type.size() - 7),
+                                     depth + 1) +
+           ">";
+  }
+  // Value::Struct carries no field schema and Value NULLs are untyped, so
+  // arrays of structs with NULL fields (or ARRAY_AGG) may carry bare "STRUCT"
+  // while typed columns carry "STRUCT<...>". Folding every STRUCT<...> to
+  // "STRUCT" keeps equality, hashing, ordering, and memcomparable/join-key
+  // encoding transitive and consistent; ArrayElementSqlType() retains the raw
+  // spelling for display and serialization.
+  if (IdentifierEquals(type.substr(0, 7), "STRUCT<") && type.back() == '>') {
+    return "STRUCT";
+  }
+  const std::string bare =
+      AsciiToUpper(TrimAsciiWhitespace(type.substr(0, type.find('('))));
+  static constexpr std::array<std::pair<std::string_view, const char*>, 12>
+      kAliases = {{
+          {"DOUBLE", "FLOAT64"},
+          {"DOUBLE PRECISION", "FLOAT64"},
+          {"FLOAT", "FLOAT64"},
+          {"FLOAT64", "FLOAT64"},
+          {"REAL", "FLOAT64"},
+          {"BIGINT", "INT64"},
+          {"INTEGER", "INT64"},
+          {"INT", "INT64"},
+          {"INT64", "INT64"},
+          {"VARCHAR", "STRING"},
+          {"TEXT", "STRING"},
+          {"STRING", "STRING"},
+      }};
+  for (const auto& [k, v] : kAliases) {
+    if (bare == k) {
+      return v;
+    }
+  }
+  return AsciiToUpper(type);
+}
 
 size_t OwnedValuePayload::RetainedHeapBytes() const noexcept {
   if (payload_ == nullptr) {

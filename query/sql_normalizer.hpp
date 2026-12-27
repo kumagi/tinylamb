@@ -215,6 +215,16 @@ bool AnyExpressionNode(  // NOLINT(misc-no-recursion)
                              });
 }
 
+// Visits every FROM item, descending into parenthesized-join operands.
+template <typename SourceFn>
+void ForEachSource(  // NOLINT(misc-no-recursion)
+    const std::vector<SelectSource>& sources, SourceFn&& fn) {
+  for (const SelectSource& src : sources) {
+    fn(src);
+    ForEachSource(src.nested_sources, fn);
+  }
+}
+
 template <typename QueryFn>
 void VisitExpressionQueryNodes(  // NOLINT(misc-no-recursion)
     const Expression& expr, QueryFn&& on_query) {
@@ -256,18 +266,11 @@ void VisitStatementClauses(const SelectStatement& s, ExprFn&& fn) {
 template <typename StmtFn>
 void ForEachDirectChildStatement(const SelectStatement& s, bool include_with,
                                  StmtFn&& fn) {
-  auto visit_sources = [&](auto& self,
-                           const std::vector<SelectSource>& srcs) -> void {
-    for (const SelectSource& src : srcs) {
-      if (src.query) {
-        fn(*src.query);
-      }
-      if (!src.nested_sources.empty()) {
-        self(self, src.nested_sources);
-      }
+  ForEachSource(s.Sources(), [&](const SelectSource& src) {
+    if (src.query) {
+      fn(*src.query);
     }
-  };
-  visit_sources(visit_sources, s.Sources());
+  });
   for (const auto& br : s.UnionAll()) {
     if (br) {
       fn(*br);

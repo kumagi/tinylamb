@@ -32,10 +32,11 @@ struct OocSortKey {
   bool ascending{true};
   std::optional<bool> nulls_first{std::nullopt};
   Collation collation{Collation::kNone};
-  // Skip ORDER BY mixed-collation validation and compare non-interval VARCHAR
-  // by raw bytes (for CanonicalDistinctValue keys).
+  // Skip ORDER BY mixed-collation validation and compare VARCHAR, including
+  // text nested in STRUCT/ARRAY, by raw bytes (for CanonicalDistinctValue
+  // keys).
   bool ignore_collation_tags{false};
-  // Fold each non-interval VARCHAR iff its own tag is kCaseInsensitive.
+  // Fold each (possibly nested) VARCHAR iff its own tag is kCaseInsensitive.
   bool fold_ci_values{false};
 };
 
@@ -159,6 +160,14 @@ class ExternalSorter {
   }
   [[nodiscard]] uint32_t RunCount() const noexcept { return run_count_; }
   [[nodiscard]] uint32_t MergePasses() const noexcept { return merge_passes_; }
+  [[nodiscard]] std::span<const SortKeyOrder> KeyOrders() const noexcept {
+    return key_orders_;
+  }
+  // Merges pre-observed collation domains into `key_orders_` starting at
+  // `offset` (e.g. when draining a bounded Top-K state that already evicted
+  // earlier rows).
+  [[nodiscard]] Status MergeKeyOrders(std::span<const SortKeyOrder> orders,
+                                      size_t offset = 0);
 
  private:
   struct MergeStream {

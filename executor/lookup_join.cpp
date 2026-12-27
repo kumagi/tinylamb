@@ -14,27 +14,38 @@
 
 #include "common/constants.hpp"
 #include "common/scope_exit.hpp"
+#include "common/status_or.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/rewrite.hpp"
 #include "index/index.hpp"
 #include "index/index_scan_iterator.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
+#include "type/collation.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
 namespace {
 
-bool JoinValueCmp(const Value& lhs, const Value& rhs, BinaryOperation op) {
+StatusOr<bool> JoinValueCmp(const Value& lhs, const Value& rhs,
+                            BinaryOperation op) {
   if (lhs.IsNull() || rhs.IsNull()) {
     return false;
   }
-  const auto result = TryEvaluateBinary(op, lhs, rhs);
-  return result.HasValue() && !result.Value().IsNull() &&
-         result.Value().Truthy();
+  const StatusOr<Value> result = TryEvaluateBinary(op, lhs, rhs);
+  if (!result.HasValue()) {
+    // Keys of incomparable types never match, as in a hash join. Any other
+    // error, such as a collation conflict, belongs to the query.
+    if (lhs.type != rhs.type) {
+      return false;
+    }
+    return result.GetStatus();
+  }
+  return !result.Value().IsNull() && result.Value().Truthy();
 }
 
 Status CheckTimeouts(Transaction& txn) {
@@ -128,11 +139,18 @@ void LookupJoin::BuildSeekRange(const Row& left_key) {
   const size_t prefix =
       std::min(range_position_.value_or(left_key.values_.size()),
                left_key.values_.size());
+  size_t seekable = 0;
+  while (seekable < prefix && (right_idx_.sc_.KeyCollation(seekable) ==
+                                   Collation::kCaseInsensitive ||
+                               !HoldsCaseInsensitiveText(left_key[seekable]))) {
+    ++seekable;
+  }
+  widened_probe_ = seekable < prefix;
   begin_key_.assign(
       left_key.values_.begin(),
-      left_key.values_.begin() + static_cast<std::ptrdiff_t>(prefix));
+      left_key.values_.begin() + static_cast<std::ptrdiff_t>(seekable));
   end_key_ = begin_key_;
-  if (!range_position_) {
+  if (!range_position_ || widened_probe_) {
     return;
   }
   std::optional<Value> lower, upper;
@@ -165,10 +183,24 @@ std::optional<Value> LookupJoin::SecondRangeBound() const {
   return hold_left_[*second_range_column_];
 }
 
-bool LookupJoin::Matches(const Row& left_key, const Row& right_row) const {
+StatusOr<bool> LookupJoin::Matches(const Row& left_key,
+                                   const Row& right_row) const {
   if (left_key.values_.size() != right_cols_.size()) {
     return false;
   }
+  // As in any conjunction, a FALSE key hides an error raised by another one.
+  Status failure = Status::kSuccess;
+  const auto rejects = [&](const Value& lhs, const Value& rhs,
+                           BinaryOperation op) {
+    const StatusOr<bool> matched = JoinValueCmp(lhs, rhs, op);
+    if (!matched.HasValue()) {
+      if (failure == Status::kSuccess) {
+        failure = matched.GetStatus();
+      }
+      return false;
+    }
+    return !matched.Value();
+  };
   for (size_t i = 0; i < left_key.values_.size(); ++i) {
     const slot_t column = right_cols_[i];
     if (column >= right_row.values_.size()) {
@@ -176,22 +208,22 @@ bool LookupJoin::Matches(const Row& left_key, const Row& right_row) const {
     }
     const Value& right_value = right_row[column];
     if (range_position_ && i == *range_position_) {
-      if (!JoinValueCmp(right_value, left_key[i], range_operation_)) {
+      if (rejects(right_value, left_key[i], range_operation_)) {
         return false;
       }
       if (second_range_operation_) {
         std::optional<Value> bound = SecondRangeBound();
-        if (!bound ||
-            !JoinValueCmp(right_value, *bound, *second_range_operation_)) {
+        if (!bound || rejects(right_value, *bound, *second_range_operation_)) {
           return false;
         }
       }
       continue;
     }
-    if (!JoinValueCmp(left_key[i], right_value, BinaryOperation::kEquals)) {
+    if (rejects(left_key[i], right_value, BinaryOperation::kEquals)) {
       return false;
     }
   }
+  RETURN_IF_FAIL(failure);
   return true;
 }
 
@@ -342,7 +374,11 @@ bool LookupJoin::NextRow(Row* dst) {
       ++*right_it_;
       continue;
     }
-    bool matched = Matches(hold_left_key_, right_row);
+    const StatusOr<bool> key_match = Matches(hold_left_key_, right_row);
+    if (!key_match.HasValue()) {
+      return FailWith(key_match.GetStatus());
+    }
+    bool matched = key_match.Value();
     if (matched && residual_) {
       const Row combined = hold_left_ + right_row;
       if (kind_ == JoinKind::kInner) {
@@ -378,7 +414,7 @@ bool LookupJoin::NextRow(Row* dst) {
         continue;
       }
       // Only a MATCH short-circuits so widened fallback bounds still scan.
-      if (at_most_one_) {
+      if (at_most_one_ && !widened_probe_) {
         *dst = hold_left_ + right_row;
         hold_left_.Clear();
         return true;

@@ -2560,6 +2560,141 @@ int TraceColumnToBaseSlot(const Plan& root, const CN& col,
   return -1;
 }
 
+// True when the type of `col` declares und:ci text, itself or nested.
+bool DeclaresCiText(const Column& col) {  // NOLINT(misc-no-recursion)
+  return IsCi(col) || (col.HasNestedType() &&
+                       rg::any_of(col.NestedColumns(), DeclaresCiText));
+}
+
+// True when `col` of `root` can hold und:ci values, including where a
+// conditional over an und:ci branch declares no collation. Plans that hide the
+// expression behind an undeclared text column count as able to; only columns
+// traced to a plain base table, row or expression do not.
+bool ColumnMayHoldCiText(  // NOLINT(misc-no-recursion)
+    const PlanBase* root, const CN& col) {
+  if (root == nullptr) {
+    return false;
+  }
+  const int off = ResolveResidualCol(root->GetSchema(), col);
+  if (off < 0) {
+    return false;
+  }
+  size_t slot = ToSz(off);
+  const Column& out = root->GetSchema().GetColumn(slot);
+  if (DeclaresCiText(out)) {
+    return true;
+  }
+  // kNull is a column whose type only its values know.
+  if (out.Type() != VT::kVarChar && out.Type() != VT::kStruct &&
+      out.Type() != VT::kArray && out.Type() != VT::kNull) {
+    return false;
+  }
+  if (out.Type() == VT::kVarChar && out.GetCollation() == kBinByte) {
+    return false;
+  }
+  const auto traces_to = [](const Expr& expr, const PlanBase* child) {
+    return ExpressionMayProduceCollation(
+        expr, Collation::kCaseInsensitive,
+        [&](const CN& in) { return ColumnMayHoldCiText(child, in); });
+  };
+  const auto item_traces_to = [&](const NEs& items, const PlanBase* child) {
+    return slot >= items.size() || traces_to(items[slot].expression, child);
+  };
+  const auto same_slot = [&](const PlanBase* child) {
+    const Schema& in = child->GetSchema();
+    return slot >= in.ColumnCount() ||
+           ColumnMayHoldCiText(child, in.GetColumn(slot).Name());
+  };
+  const std::vector<const PlanBase*> children = root->PlanChildren();
+  switch (root->NodeKind()) {
+    case PlanKind::kFullScan:
+    case PlanKind::kIndexScan:
+    case PlanKind::kIndexOnlyScan:
+    case PlanKind::kBitmapScan:
+    case PlanKind::kMultiIndexCoveringScan:
+    case PlanKind::kVectorSearch:
+    case PlanKind::kDummyScan:
+    case PlanKind::kEmpty:
+      return false;
+    case PlanKind::kSkipScanDistinct: {
+      const auto& skip = static_cast<const SkipScanDistinctPlan&>(*root);
+      const Schema& table = skip.ScanSource()->GetSchema();
+      return slot >= skip.SelectItems().size() ||
+             ExpressionMayProduceCollation(
+                 skip.SelectItems()[slot].expression,
+                 Collation::kCaseInsensitive, [&](const CN& in) {
+                   const int at = ResolveResidualCol(table, in);
+                   return at < 0 || DeclaresCiText(table.GetColumn(ToSz(at)));
+                 });
+    }
+    case PlanKind::kMinMaxIndex:
+      return traces_to(
+          static_cast<const MinMaxIndexPlan&>(*root).Aggregate().expression,
+          static_cast<const MinMaxIndexPlan&>(*root).Child().get());
+    case PlanKind::kValues:
+      return rg::any_of(
+          static_cast<const ValuesPlan&>(*root).Rows(), [&](const Row& row) {
+            return slot >= row.Count() || HoldsCaseInsensitiveText(row[slot]);
+          });
+    case PlanKind::kProjection: {
+      const auto& proj = static_cast<const ProjectionPlan&>(*root);
+      return item_traces_to(proj.Columns(), proj.GetSource().get());
+    }
+    case PlanKind::kAggregation: {
+      const auto& agg = static_cast<const AggregationPlan&>(*root);
+      if (slot < agg.GroupKeys().size()) {
+        return item_traces_to(agg.GroupKeys(), agg.Child().get());
+      }
+      slot -= agg.GroupKeys().size();
+      return item_traces_to(agg.Aggregates(), agg.Child().get());
+    }
+    case PlanKind::kWindow: {
+      const auto& window = static_cast<const WindowPlan&>(*root);
+      const PlanBase* child = window.GetSource().get();
+      const size_t width = child ? child->GetSchema().ColumnCount() : 0;
+      if (slot < width) {
+        return same_slot(child);
+      }
+      slot -= width;
+      return item_traces_to(window.WindowOutputs(), child);
+    }
+    case PlanKind::kUnnest: {
+      const auto& unnest = static_cast<const UnnestPlan&>(*root);
+      const PlanBase* child = unnest.Child().get();
+      return child && slot < child->GetSchema().ColumnCount()
+                 ? same_slot(child)
+                 : traces_to(unnest.UnnestExpr(), child);
+    }
+    case PlanKind::kRelationRename:
+    case PlanKind::kSetOperation:
+      return children.empty() || rg::any_of(children, same_slot);
+    case PlanKind::kSelection:
+    case PlanKind::kLimit:
+    case PlanKind::kSort:
+    case PlanKind::kIncrementalSort:
+    case PlanKind::kTopN:
+    case PlanKind::kDistinct:
+    case PlanKind::kSortDistinct:
+    case PlanKind::kSample:
+    // A join side read straight from its table is no child: `out` declared it.
+    case PlanKind::kProduct:
+    case PlanKind::kMergeJoin:
+    case PlanKind::kBandJoin:
+    case PlanKind::kLateMaterializationJoin:
+    case PlanKind::kFreeJoin:
+      return rg::any_of(children, [&](const PlanBase* child) {
+        return ColumnMayHoldCiText(child, col);
+      });
+    case PlanKind::kApply:
+    case PlanKind::kRecursiveCte:
+    case PlanKind::kGroupBy:
+    case PlanKind::kDerivedInput:
+    case PlanKind::kOther:
+      return true;
+  }
+  return true;
+}
+
 // True when `root` deduplicates to at most one row per value of `col`
 // (including at most one NULL row) via a single-key GROUP BY or DISTINCT.
 bool IsSingleKeyDedupColumn(const Plan& root, const CN& col) {
@@ -7503,8 +7638,12 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     if (!rg::all_of(std::views::iota(size_t{0}, plen), [&](size_t k) {
           const Column* rc = FindCol(phys, probe->right_columns[k]);
           const Column* lc = FindCol(lsc, probe->left_columns[k]);
+          // An und:ci probe value matches keys all over a byte-ordered index.
           return !rc || !lc ||
-                 (IsCi(*rc) ? lc->GetCollation() != kBinByte : !IsCi(*lc));
+                 (IsCi(*rc) ? lc->GetCollation() != kBinByte
+                            : !DeclaresCiText(*rc) &&
+                                  !ColumnMayHoldCiText(left.plan.get(),
+                                                       probe->left_columns[k]));
         })) {
       continue;
     }
@@ -7770,6 +7909,44 @@ EquiSplit SplitNonInnerEquiJoin(const Expr& pred, const Schema& lsc,
   eq.residuals.insert(eq.residuals.end(), suffix_residuals.begin(),
                       suffix_residuals.end());
   return eq;
+}
+
+// The projection of a derived table emits plain `k` where a decorrelated EXISTS
+// still compares `d.k`, which hides the join key. Gives the build side of a
+// semi, anti or mark join, whose columns nobody reads above it, the missing
+// qualifier.
+BP QualifyExistenceInput(const OptExpr& cond, const BP& left, const BP& right) {
+  if (!cond || !*cond || !left.plan || !right.plan ||
+      ExpressionContainsQuery(*cond)) {
+    return right;
+  }
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  std::string qualifier;
+  for (const CN& col : (*cond)->TouchedColumns()) {
+    if (lsc.Offset(col) >= 0) {
+      continue;
+    }
+    size_t plain = 0;
+    for (size_t i = 0; i < rsc.ColumnCount(); ++i) {
+      const CN& name = rsc.GetColumn(i).Name();
+      if (!name.schema.empty()) {
+        return right;
+      }
+      plain += IdentifierEquals(name.name, col.name) ? 1 : 0;
+    }
+    if (col.schema.empty() || plain != 1 ||
+        (!qualifier.empty() && !IdentifierEquals(qualifier, col.schema))) {
+      return right;
+    }
+    qualifier = col.schema;
+  }
+  if (qualifier.empty()) {
+    return right;
+  }
+  BP out = right;
+  out.plan = make_shared<RelationRenamePlan>(right.plan, qualifier, "");
+  return out;
 }
 
 Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
@@ -9838,6 +10015,21 @@ bool IsTopNChildL16DirectEligible(const Plan& child,
   if (ncols == 0) {
     return false;
   }
+  const auto is_agg_join_fused = [](const AggregationPlan& plan_agg) -> bool {
+    if (!plan_agg.Child() || plan_agg.GroupKeys().empty()) {
+      return false;
+    }
+    Exprs a_keys;
+    a_keys.reserve(plan_agg.GroupKeys().size());
+    for (const NE& gk : plan_agg.GroupKeys()) {
+      a_keys.push_back(gk.expression);
+    }
+    const HashAggJoinFusionInfo fi = ClassifyHashAggJoinFusion(
+        plan_agg.Child(), a_keys, plan_agg.Child()->GetSchema(), nullptr,
+        c::kInvalidGroup, ToD(plan_agg.Child()->EmitRowCount()),
+        /*require_in_memory_mode=*/true);
+    return fi.group_join_fuse || fi.surrogate_dim;
+  };
   if (unwrapped->NodeKind() == PlanKind::kAggregation) {
     const auto* agg = static_cast<const AggregationPlan*>(unwrapped);
     if (agg->Strategy() != AggregationStrategy::kHash ||
@@ -9907,13 +10099,17 @@ bool IsTopNChildL16DirectEligible(const Plan& child,
         agg->Child(), gkeys, in_sc, /*allow_join=*/true, /*allow_agg=*/true,
         /*require_exact_agg_keys=*/true);
     if (up.agg != nullptr) {
-      return false;
+      const bool up_fused = is_agg_join_fused(*up.agg);
+      const double est_ws =
+          EstimateL12WorkingSetBytes(up, ctx, in_rows, agg_rb);
+      const bool l12_constrained =
+          agg_budget > 0 && std::isfinite(est_ws) && est_ws > ToD(agg_budget);
+      if (!up_fused && l12_constrained) {
+        return false;
+      }
     }
     if (up.join != nullptr) {
-      const HashAggJoinFusionInfo fi = ClassifyHashAggJoinFusion(
-          agg->Child(), gkeys, in_sc, nullptr, c::kInvalidGroup,
-          ToD(agg->Child()->EmitRowCount()), /*require_in_memory_mode=*/true);
-      const bool fused = fi.group_join_fuse || fi.surrogate_dim;
+      const bool fused = is_agg_join_fused(*agg);
       const double est_ws =
           EstimateL12WorkingSetBytes(up, ctx, in_rows, agg_rb);
       const bool l12_constrained =
@@ -9960,14 +10156,14 @@ bool IsTopNChildL16DirectEligible(const Plan& child,
         dist->Child(), all_cols, dist->Child()->GetSchema(),
         /*allow_join=*/true, /*allow_agg=*/true,
         /*require_exact_agg_keys=*/true);
-    if (up.agg != nullptr) {
-      return false;
-    }
-    if (up.join != nullptr) {
+    if (up.agg != nullptr || up.join != nullptr) {
+      const bool up_fused = up.agg != nullptr && is_agg_join_fused(*up.agg);
       const double est_ws =
           EstimateL12WorkingSetBytes(up, ctx, in_rows, compact_rb);
-      if (dm.memory_budget_bytes > 0 && std::isfinite(est_ws) &&
-          est_ws > ToD(dm.memory_budget_bytes)) {
+      const bool l12_constrained = dm.memory_budget_bytes > 0 &&
+                                   std::isfinite(est_ws) &&
+                                   est_ws > ToD(dm.memory_budget_bytes);
+      if (!up_fused && l12_constrained) {
         return false;
       }
     }
@@ -14016,10 +14212,14 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           switch (a.le.operation) {
             case LO::kJoin:
               if (is_mark_or_single(a.le)) {
+                const JK k = static_cast<JK>(a.le.join_type);
                 return JoinAlternatives(
-                    a.m, a.le.children[1], a.le.predicate, a.ch[0], a.ch[1],
-                    a.ctx, true, false, true, static_cast<JK>(a.le.join_type),
-                    true, a.le.mark_column, a.le.mark_null_aware, lg);
+                    a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                    k == JK::kMark ? QualifyExistenceInput(a.le.predicate,
+                                                           a.ch[0], a.ch[1])
+                                   : a.ch[1],
+                    a.ctx, true, false, true, k, true, a.le.mark_column,
+                    a.le.mark_null_aware, lg);
               }
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, true, false,
@@ -14030,17 +14230,19 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                       false, outer_kind(a.le), true, {}, false,
                                       lg);
             case LO::kSemiJoin:
-              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
-                                      a.ch[0], a.ch[1], a.ctx, true, false,
-                                      false, JK::kSemi, true, {}, false, lg);
+              return JoinAlternatives(
+                  a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                  QualifyExistenceInput(a.le.predicate, a.ch[0], a.ch[1]),
+                  a.ctx, true, false, false, JK::kSemi, true, {}, false, lg);
             case LO::kAntiJoin: {
               const JK k =
                   a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
                       ? JK::kNullAwareAnti
                       : JK::kAnti;
-              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
-                                      a.ch[0], a.ch[1], a.ctx, true, false,
-                                      false, k, true, {}, false, lg);
+              return JoinAlternatives(
+                  a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                  QualifyExistenceInput(a.le.predicate, a.ch[0], a.ch[1]),
+                  a.ctx, true, false, false, k, true, {}, false, lg);
             }
             default:
               return {};
@@ -14203,14 +14405,17 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                         allow_equi);
             }
             case LO::kSemiJoin:
-              return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
-                                        JK::kSemi, false, &a.ctx, &a.m);
+              return BatchNestedLoopFor(
+                  a.le.predicate, a.ch[0],
+                  QualifyExistenceInput(a.le.predicate, a.ch[0], a.ch[1]),
+                  JK::kSemi, false, &a.ctx, &a.m);
             case LO::kAntiJoin:
               if (!a.le.predicate || !*a.le.predicate) {
                 return {};
               }
               return BatchNestedLoopFor(
-                  a.le.predicate, a.ch[0], a.ch[1],
+                  a.le.predicate, a.ch[0],
+                  QualifyExistenceInput(a.le.predicate, a.ch[0], a.ch[1]),
                   a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
                       ? JK::kNullAwareAnti
                       : JK::kAnti,

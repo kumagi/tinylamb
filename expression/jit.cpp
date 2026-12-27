@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "expression/jit_internal.hpp"
+#include "expression/lamb_ssa_codegen.hpp"
 
 #ifdef __clang__
 #pragma clang diagnostic push
@@ -1670,11 +1671,11 @@ void AnalyzeStageFrames(const LambScalar* filter,
 // L3/L14: partitions a merged multi-root projection-only `LambScalar` DAG
 // (`programs.size() == 1 && prog.outputs.size() >= 2`, the canonical shape
 // produced by `LambProjectionStage::Merge`) into sequential SIMD loop groups
-// when estimated live GPRs exceed `StagePlanOptions::kDefaultMaxLiveGprs`.
+// when estimated live GPRs exceed `gpr_budget` (0: one group per component).
 // Roots sharing a computed node for which `ShouldRematAcrossCut` returns false
 [[nodiscard]] vector<MultiRootProjGroup> BuildMultiRootProjGroups(
     const LambScalar& prog, const StageOptResult* opt, bool has_input_bms,
-    bool carry_out_nulls, uint64_t only_roots_mask) {
+    bool carry_out_nulls, uint64_t only_roots_mask, size_t gpr_budget) {
   const size_t total_nr = prog.outputs.size();
   const size_t n = prog.code.size();
   if (total_nr < 2U || n == 0U) return {};
@@ -1689,11 +1690,10 @@ void AnalyzeStageFrames(const LambScalar* filter,
   if (nr < 2U) return {};
   const size_t in_w = has_input_bms ? 2U : 1U;
   const size_t out_w = carry_out_nulls ? 2U : 1U;
-  constexpr size_t kBudget = StagePlanOptions::kDefaultMaxLiveGprs;
   const size_t base_gprs = 2U + (prog.RequiredBindings().query ? 1U : 0U);
   if (only_roots_mask == 0ULL &&
       base_gprs + static_cast<size_t>(prog.num_inputs) * in_w + nr * out_w <=
-          kBudget) {
+          gpr_budget) {
     return {};
   }
 
@@ -1740,7 +1740,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
     std::ranges::sort(ins);
     ins.erase(std::unique(ins.begin(), ins.end()), ins.end());
   }
-  if (base_gprs + distinct_in * in_w + nr * out_w <= kBudget) return {};
+  if (base_gprs + distinct_in * in_w + nr * out_w <= gpr_budget) return {};
   // Fail closed if any unreachable instruction could raise an error/replay.
   for (size_t id = 0; id < n; ++id) {
     if (covered[id] == 0U && (meta[id].MayError() || meta[id].HasFatal())) {
@@ -1895,7 +1895,7 @@ void AnalyzeStageFrames(const LambScalar* filter,
       auto& cur = groups.back();
       const size_t m_in = union_count(cur.in_slots, c.in_slots);
       const size_t m_out = cur.roots.size() + c.roots.size();
-      if (base_gprs + m_in * in_w + m_out * out_w <= kBudget) {
+      if (base_gprs + m_in * in_w + m_out * out_w <= gpr_budget) {
         cur.roots.insert(cur.roots.end(), c.roots.begin(), c.roots.end());
         for (size_t id = 0; id < n; ++id) cur.needed[id] |= c.needed[id];
         merge_sorted(cur.in_slots, c.in_slots);
@@ -2238,9 +2238,11 @@ OptK JitInt64Kernels::Impl::Compile(
          has_in_set || has_like_op) &&
         !is_reduce && simd_stage_ok) ||
        region_plan.has_call_escape);
-  // Only explicit <W x T> SIMD stages and fused grouped-agg stages use the
-  // lean Tier A pipeline; non-SIMD scalar loops need Tier B (O2).
-  const bool lean_stage = want_simd || is_fused_grouped;
+  // Only explicit <W x T> SIMD stages, fused grouped-agg stages, and wide
+  // scalar packed selections (>12 columns) use the lean Tier A pipeline;
+  // other non-SIMD scalar loops use Tier B (O2).
+  const bool lean_stage =
+      want_simd || is_fused_grouped || layouts.size() > kMaxPackedSimdCols;
   const auto tier = ResolveJitCompileTier(lean_stage ? JitCompileTier::kTierA
                                                      : JitCompileTier::kTierB);
   const uint16_t prefer_w = PreferJitVectorWidth();
@@ -3084,16 +3086,14 @@ OptK JitInt64Kernels::Impl::Compile(
           impl->recipe = std::move(rec);
         } else {
           const auto sym = "tinylamb_scalar_stage";
-          IrUnit unit(sym);
-          CodegenBuilder(unit).EmitStage(
-              programs, filter, layouts, input_columns, links, decimal_inputs,
-              *stage_ir, simd_width, use_opt_facts,
+          auto prog = BuildPackedSelectionSsa(
+              *filter, layouts, input_columns, *stage_ir, simd_width,
+              use_opt_facts,
               effective_frame_guards.empty() ? nullptr
                                              : &effective_frame_guards[0],
-              columns, CodegenBuilder::StageVariant::kEntry, nullptr,
-              emit_wp_unchecked);
-          ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
-          auto jit = unit.Compile(sym, tier);
+              columns, emit_wp_unchecked);
+          prog.prefer_vec_width = static_cast<uint16_t>(prefer_w);
+          auto jit = CompileLambSsaProgram(prog, tier, sym);
           if (!jit) return nullptr;
           impl->packed_selection = jit->Lookup<PackedFn>(sym);
           if (!impl->packed_selection) return nullptr;
@@ -4050,7 +4050,6 @@ uint64_t JitInt64Kernels::RunReduceStage(
   array<bool, kMaxReduceStageAggs> saw_in_win_nz{};
   first_miss_w0.fill(-1);
 
-  alignas(64) array<uint64_t, 8> oow_scratch{};
   array<Impl::ReduceK5bOut, kMaxReduceStageAggs> k5b_out;
   ExactF64MissBuf* usable_miss =
       (args.miss_buf != nullptr && args.miss_buf->bits != nullptr &&
@@ -4065,7 +4064,6 @@ uint64_t JitInt64Kernels::RunReduceStage(
   desc.selection = args.selection;
   desc.miss_buf = usable_miss;
   desc.k5b_out = any_sum_double ? k5b_out.data() : nullptr;
-  desc.oow_scratch = any_sum_double ? oow_scratch.data() : nullptr;
   for (size_t a = 0; a < na; ++a) {
     const auto& binding = impl_->reduce_aggs[a];
     const auto& spec = binding.spec;
@@ -4416,9 +4414,9 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
   auto compile_mod = [&]() -> CompiledModPtr {
     IrUnit unit(dump_tag);
     CodegenBuilder(unit).EmitStage(
-        progs, flt, {}, {}, r.links, r.decimal_spans, r.stage_ir, v_simd_w,
+        progs, flt, r.links, r.decimal_spans, r.stage_ir, v_simd_w,
         r.use_opt_facts, nullptr, {}, sv, nullptr, eff_wp, flt_opt, eff_p_opts,
-        {}, false, shape_specs, 0ULL, false, false, false, r.decimal_outputs);
+        shape_specs, 0ULL, false, false, false, r.decimal_outputs);
     ApplyPreferVectorWidth(*unit.mod, v_tier, r.prefer_vector_width);
     return unit.Compile(dump_tag, v_tier);
   };
@@ -4621,10 +4619,6 @@ JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
     ReduceVariant var, bool two_limb, bool block_if_busy) noexcept {
   if (!recipe || !is_reduce) return nullptr;
   const size_t slot = ReduceSlot(var, two_limb);
-  using SV = CodegenBuilder::StageVariant;
-  static constexpr array<SV, kReduceVariantCount> kStageVars{
-      SV::kReduceDenseHot, SV::kReduceDenseWarm, SV::kReduceSelHot,
-      SV::kReduceSelWarm, SV::kReduceGen};
   return EnsureCompiledSlot(
       reduce_fns[slot], reduce_failed_epoch[slot], reduce_jits[slot],
       variant_mu_, block_if_busy, /*check_budget_cancel=*/false,
@@ -4637,14 +4631,19 @@ JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
         const span<const StageOptResult> p_opts =
             r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
                             : span<const StageOptResult>{};
-        IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(
-            r.program_ptrs, flt, {}, {}, r.links, {}, r.stage_ir,
-            var == ReduceVariant::kGen ? 0U : simd_width, r.use_opt_facts,
-            nullptr, {}, kStageVars[static_cast<size_t>(var)], nullptr,
-            r.wp_all_unchecked, flt_opt, p_opts, r.reduce_aggs, two_limb);
-        ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
-        auto handle = unit.Compile(sym, tier);
+        const StageReduceConfig cfg{
+            .variant = var,
+            .sym_name = sym,
+            .simd_width = var == ReduceVariant::kGen
+                              ? uint8_t{0}
+                              : static_cast<uint8_t>(simd_width),
+            .two_limb = two_limb,
+        };
+        LambSsaProgram prog = BuildReduceStageSsa(
+            r.program_ptrs, flt, r.stage_ir, r.use_opt_facts,
+            r.wp_all_unchecked, flt_opt, p_opts, r.reduce_aggs, cfg);
+        prog.prefer_vec_width = r.prefer_vector_width;
+        auto handle = CompileLambSsaProgram(prog, tier, sym);
         if (!handle) return {};
         ReduceFn fn = handle->Lookup<ReduceFn>(sym);
         if (!fn) return {nullptr, {}, 0, true};
@@ -4668,7 +4667,7 @@ JitInt64Kernels::Impl::EnsureFusedGroupAggFn(FusedGroupAggVariant v,
       [&]() -> CompiledSlotResult<FusedGroupAggFn> {
         const StageRecipe& r = *recipe;
         const char* sym = FusedGroupAggSymName(v);
-        const CodegenBuilder::StageGroupedConfig cfg{
+        const StageGroupedConfig cfg{
             .keys = r.group_keys,
             .sym_name = sym,
             .is_dense = (slot & 2U) != 0U,
@@ -4681,15 +4680,11 @@ JitInt64Kernels::Impl::EnsureFusedGroupAggFn(FusedGroupAggVariant v,
         const span<const StageOptResult> p_opts =
             r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
                             : span<const StageOptResult>{};
-        IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(
-            r.program_ptrs, nullptr, {}, {}, r.links, r.decimal_spans,
-            r.stage_ir, /*simd_width=*/0, r.use_opt_facts, nullptr, {},
-            CodegenBuilder::StageVariant::kEntry, nullptr, r.wp_all_unchecked,
-            nullptr, p_opts, r.reduce_aggs, /*reduce_two_limb=*/false, {}, 0ULL,
-            false, false, false, {}, &cfg);
-        ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
-        auto handle = unit.Compile(sym, tier);
+        LambSsaProgram prog = BuildFusedGroupAggSsa(
+            r.program_ptrs, r.decimal_spans, r.stage_ir, r.use_opt_facts,
+            r.wp_all_unchecked, p_opts, r.reduce_aggs, cfg);
+        prog.prefer_vec_width = r.prefer_vector_width;
+        auto handle = CompileLambSsaProgram(prog, tier, sym);
         if (!handle) return {};
         FusedGroupAggFn fn = handle->Lookup<FusedGroupAggFn>(sym);
         if (!fn) return {nullptr, {}, 0, true};

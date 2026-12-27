@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1625,6 +1626,155 @@ TEST(ValueTest, OperatorLessAgreesWithTryLessForVarchar) {
     ASSERT_TRUE(canonical.HasValue());
     EXPECT_EQ(*lhs < *rhs, canonical.Value());
     EXPECT_EQ(*lhs > *rhs, *rhs < *lhs);
+  }
+}
+
+TEST(ValueTest, TryLessSkipsTiedContainerPartsUnderCollation) {
+  const auto ci = [](const char* s) { return Value(s).WithCollation(2); };
+  const auto st = [](std::vector<Value> parts) {
+    std::vector<std::pair<std::string, Value>> fields;
+    for (Value& v : parts) {
+      fields.emplace_back("f", std::move(v));
+    }
+    return Value::Struct(std::move(fields));
+  };
+  const auto arr = [](std::vector<Value> parts) {
+    return Value::Array(std::move(parts), "STRING");
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // The first part ties without being byte-equal, so the second one decides.
+  const std::vector<std::pair<Value, Value>> ordered = {
+      {st({ci("A"), Value(1)}), st({ci("a"), Value(10)})},
+      {st({ci("a"), Value(1)}), st({ci("A"), Value(10)})},
+      {arr({ci("A"), ci("b")}), arr({ci("a"), ci("Z")})},
+      {st({st({ci("a")}), Value(1)}), st({st({ci("A")}), Value(2)})},
+      {st({arr({ci("a")}), Value(1)}), st({arr({ci("A")}), Value(2)})},
+      {arr({ci("A")}), arr({ci("a"), ci("a")})},
+      {st({Value(nan), Value(1)}), st({Value(nan), Value(2)})},
+      {st({Value(-0.0), Value(1)}), st({Value(0.0), Value(2)})},
+      {st({Value(1), Value(1)}), st({Value(1.0), Value(2)})},
+      {st({Value(), Value(1)}), st({Value(), Value(2)})},
+      {st({Value()}), st({ci("a")})}};
+  const std::vector<std::pair<Value, Value>> tied = {
+      {st({ci("A"), Value(1)}), st({ci("a"), Value(1)})},
+      {arr({ci("A"), ci("b")}), arr({ci("a"), ci("B")})}};
+
+  for (const auto& [low, high] : ordered) {
+    SCOPED_TRACE(low.AsString() + " < " + high.AsString());
+    const auto forward = low.TryLess(high);
+    const auto backward = high.TryLess(low);
+
+    ASSERT_TRUE(forward.HasValue()) << forward.GetStatus();
+    ASSERT_TRUE(backward.HasValue()) << backward.GetStatus();
+    EXPECT_TRUE(forward.Value());
+    EXPECT_FALSE(backward.Value());
+    EXPECT_TRUE(high.TryGreater(low).Value());
+  }
+  for (const auto& [left, right] : tied) {
+    SCOPED_TRACE(left.AsString() + " ~ " + right.AsString());
+    EXPECT_FALSE(left.TryLess(right).Value());
+    EXPECT_FALSE(right.TryLess(left).Value());
+  }
+}
+
+TEST(ValueTest, TryLessReportsNestedCollationConflicts) {
+  const auto st = [](Value v, int n) {
+    return Value::Struct({{"s", std::move(v)}, {"n", Value(n)}});
+  };
+  const Value ci = Value("a").WithCollation(2);
+  const Value binary = Value("a").WithCollation(1);
+  const std::vector<std::pair<Value, Value>> conflicts = {
+      {st(ci, 1), st(binary, 2)},
+      {Value::Array({ci}, "STRING"), Value::Array({binary}, "STRING")},
+      {st(st(ci, 1), 1), st(st(binary, 1), 2)},
+      // `a < b` folds both sides, ORDER BY rejects the pair and folding only
+      // the tagged side would contradict the former, so there is no order.
+      {st(ci, 1), st(Value("A"), 2)},
+      {Value::Array({ci}, "STRING"), Value::Array({Value("B")}, "STRING")},
+      {st(st(Value::Array({ci}, "STRING"), 1), 1),
+       st(st(Value::Array({Value("A")}, "STRING"), 1), 2)}};
+
+  for (const auto& [left, right] : conflicts) {
+    SCOPED_TRACE(left.AsString() + " vs " + right.AsString());
+    EXPECT_EQ(left.TryLess(right).GetStatus(), Status::kInvalidArgument);
+    EXPECT_EQ(right.TryLess(left).GetStatus(), Status::kInvalidArgument);
+  }
+  // An earlier part that already differs decides before the conflict.
+  const Value low = Value::Struct({{"n", Value(1)}, {"s", ci}});
+  const Value high = Value::Struct({{"n", Value(2)}, {"s", binary}});
+  EXPECT_TRUE(low.TryLess(high).Value());
+}
+
+// GREATEST, LEAST, MIN and MAX fold rows with TryLess, so the order they visit
+// the rows in must decide neither the result nor whether there is one, and
+// they must accept what ORDER BY accepts.
+TEST(ValueTest, ContainerExtremesDoNotDependOnRowOrder) {
+  const auto ci = [](const char* s) { return Value(s).WithCollation(2); };
+  const auto bin = [](const char* s) { return Value(s).WithCollation(1); };
+  const auto st = [](Value v, int n) {
+    return Value::Struct({{"s", std::move(v)}, {"n", Value(n)}});
+  };
+  const auto deep = [&](Value v, int n) {
+    return st(Value::Struct({{"a", Value::Array({std::move(v)}, "STRING")}}),
+              n);
+  };
+  const auto json = [](const char* s) { return Value(s).WithJson(); };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  struct Domain {
+    std::vector<Value> rows;  // Ascending when `ordered`.
+    bool ordered;
+  };
+  const std::vector<Domain> domains = {
+      {{st(Value(), 9), st(ci("a"), 1), st(ci("A"), 2), st(ci("B"), 0)}, true},
+      {{st(Value("A"), 2), st(Value("B"), 0), st(Value("a"), 1)}, true},
+      {{st(Value("A"), 2), st(bin("B"), 0), st(Value("a"), 1)}, true},
+      {{deep(ci("a"), 1), deep(ci("A"), 2), deep(ci("B"), 0)}, true},
+      {{st(Value(nan), 1), st(Value(nan), 2), st(Value(-0.0), 3),
+        st(Value(0.0), 4)},
+       true},
+      {{st(json(R"({"K":1})"), 1), st(json(R"({"k":1})"), 0)}, true},
+      {{st(ci("a"), 1), st(Value("A"), 2), st(Value("B"), 0)}, false},
+      {{st(ci("a"), 1), st(bin("A"), 2), st(bin("B"), 0)}, false},
+      {{deep(ci("a"), 1), deep(Value("A"), 2), deep(Value("B"), 0)}, false}};
+
+  for (const Domain& domain : domains) {
+    SCOPED_TRACE(domain.rows.front().AsString() + " .. " +
+                 domain.rows.back().AsString());
+    std::vector<size_t> order(domain.rows.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    do {
+      size_t least = order[0];
+      size_t greatest = order[0];
+      SortKeyOrder order_by{true};
+      Status extremes = Status::kSuccess;
+      Status observed = Status::kSuccess;
+      for (const size_t i : order) {
+        const Value& row = domain.rows[i];
+        const auto below = row.TryLess(domain.rows[least]);
+        const auto above = domain.rows[greatest].TryLess(row);
+        if (!below.HasValue() || !above.HasValue()) {
+          extremes = below.HasValue() ? above.GetStatus() : below.GetStatus();
+          break;
+        }
+        least = below.Value() ? i : least;
+        greatest = above.Value() ? i : greatest;
+      }
+      for (const size_t i : order) {
+        if (observed == Status::kSuccess) {
+          observed = order_by.Observe(domain.rows[i]);
+        }
+      }
+
+      if (!domain.ordered) {
+        EXPECT_EQ(extremes, Status::kInvalidArgument);
+        EXPECT_EQ(observed, Status::kInvalidArgument);
+        continue;
+      }
+      EXPECT_EQ(observed, Status::kSuccess);
+      ASSERT_EQ(extremes, Status::kSuccess);
+      EXPECT_EQ(least, 0U);
+      EXPECT_EQ(greatest, domain.rows.size() - 1);
+    } while (std::ranges::next_permutation(order).found);
   }
 }
 

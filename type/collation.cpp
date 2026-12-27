@@ -6,6 +6,7 @@
 #include <cassert>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace tinylamb {
@@ -205,6 +206,72 @@ Value ApplyKeyCollation(const Value& value, Collation key_collation) {
                         ResolveCollation(key_collation, CollationOf(value)));
 }
 
+namespace {
+
+// Sets `*out` to `v` without its collation tags, or leaves it empty when `v`
+// has none.
+Status StripCollationsRec(  // NOLINT(misc-no-recursion)
+    const Value& v, size_t depth, std::optional<Value>* out) {
+  if (!v.IsArray() && !v.IsStruct()) {
+    if (IsCollatableText(v) && CollationOf(v) != Collation::kNone) {
+      *out = v.WithCollation(0);
+    }
+    return Status::kSuccess;
+  }
+  if (depth >= Value::kMaxArrayNestingDepth) {
+    return StatusError(StatusCode::kTooBigData,
+                       "container nesting depth exceeds persistence limit");
+  }
+  if (v.IsArray()) {
+    std::optional<std::vector<Value>> elements;
+    for (size_t i = 0; i < v.ArrayElements().size(); ++i) {
+      std::optional<Value> part;
+      RETURN_IF_FAIL(
+          StripCollationsRec(v.ArrayElements()[i], depth + 1, &part));
+      if (part) {
+        if (!elements) {
+          elements = v.ArrayElements();
+        }
+        (*elements)[i] = std::move(*part);
+      }
+    }
+    if (elements) {
+      *out = Value::Array(std::move(*elements), v.ArrayElementSqlType());
+    }
+    return Status::kSuccess;
+  }
+  std::optional<std::vector<std::pair<std::string, Value>>> fields;
+  for (size_t i = 0; i < v.StructFields().size(); ++i) {
+    std::optional<Value> part;
+    RETURN_IF_FAIL(
+        StripCollationsRec(v.StructFields()[i].second, depth + 1, &part));
+    if (part) {
+      if (!fields) {
+        fields = v.StructFields();
+      }
+      (*fields)[i].second = std::move(*part);
+    }
+  }
+  if (fields) {
+    *out = Value::Struct(std::move(*fields));
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
+Status StripNestedCollations(Value* value) {
+  if (!value->IsArray() && !value->IsStruct()) {
+    return Status::kSuccess;
+  }
+  std::optional<Value> stripped;
+  RETURN_IF_FAIL(StripCollationsRec(*value, /*depth=*/0, &stripped));
+  if (stripped) {
+    *value = std::move(*stripped);
+  }
+  return Status::kSuccess;
+}
+
 int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
                              bool case_insensitive) noexcept {
   if (case_insensitive) {
@@ -234,15 +301,37 @@ int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
 }
 
 namespace {
+
+// Text whose sides fold independently: compare(canonical(l), canonical(r)).
+int CompareTextFolds(const Value& left, bool left_ci, const Value& right,
+                     bool right_ci) noexcept {
+  const std::string_view l = left.value.varchar_value;
+  const std::string_view r = right.value.varchar_value;
+  if (left_ci && right_ci) {
+    return CompareAsciiCi(l, r);
+  }
+  if (HasComplianceEnumRanks()) [[unlikely]] {
+    // Rank order is not byte order, so keep the two domains apart.
+    return left_ci ? 1 : -1;
+  }
+  return Cmp3(CompareFoldedVarChar(l, left_ci, r, right_ci), 0);
+}
+
+// `lhs_coll` / `rhs_coll` are the collations each side folds under.
 int CompareUnderCollationRec(const Value& left,  // NOLINT(misc-no-recursion)
-                             const Value& right, Collation collation,
-                             size_t depth) {
+                             Collation lhs_coll, const Value& right,
+                             Collation rhs_coll, size_t depth) {
   if (left.IsNull() || right.IsNull()) {
     return (left.IsNull() && right.IsNull()) ? 0 : (left.IsNull() ? -1 : 1);
   }
-  if (collation == Collation::kCaseInsensitive && IsCollatableText(left) &&
-      IsCollatableText(right)) {
-    return CompareAsciiCi(left.value.varchar_value, right.value.varchar_value);
+  if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar) {
+    const bool lci =
+        lhs_coll == Collation::kCaseInsensitive && IsCollatableText(left);
+    const bool rci =
+        rhs_coll == Collation::kCaseInsensitive && IsCollatableText(right);
+    if (lci || rci) {
+      return CompareTextFolds(left, lci, right, rci);
+    }
   }
   if ((left.type == ValueType::kStruct || left.type == ValueType::kArray) &&
       left.type == right.type && depth <= Value::kMaxArrayNestingDepth) {
@@ -265,8 +354,10 @@ int CompareUnderCollationRec(const Value& left,  // NOLINT(misc-no-recursion)
           is_array ? left.ArrayElements()[i] : left.StructFields()[i].second;
       const Value& r =
           is_array ? right.ArrayElements()[i] : right.StructFields()[i].second;
-      const int c =
-          CompareUnderCollationRec(l, r, ResolveCollation(l, r), depth + 1);
+      // Resolving one collation per pair would not be transitive here: 'B' ~
+      // ci 'b' and 'a' < ci 'b' while 'B' < 'a'.
+      const int c = CompareUnderCollationRec(l, CollationOf(l), r,
+                                             CollationOf(r), depth + 1);
       if (c != 0) {
         return c;
       }
@@ -282,12 +373,16 @@ int CompareWithCollation(const Value& left, const Value& right) {
 }
 int CompareUnderCollation(const Value& left, const Value& right,
                           Collation collation) {
-  return CompareUnderCollationRec(left, right, collation, /*depth=*/0);
+  return CompareUnderCollationRec(left, collation, right, collation,
+                                  /*depth=*/0);
 }
 
 bool EqualUnderCollation(const Value& left, const Value& right) {
   if (left.IsNull() || right.IsNull()) {
     return left.IsNull() && right.IsNull();
+  }
+  if (left.type != right.type) {
+    return left == right;
   }
   if (ResolveCollation(left, right) == Collation::kCaseInsensitive &&
       IsCollatableText(left) && IsCollatableText(right)) {
@@ -295,21 +390,102 @@ bool EqualUnderCollation(const Value& left, const Value& right) {
     const std::string_view r = right.value.varchar_value;
     return l.size() == r.size() && CompareAsciiCi(l, r) == 0;
   }
+  if (left.type == ValueType::kStruct) {
+    return left.StructFields().size() == right.StructFields().size() &&
+           CompareWithCollation(left, right) == 0;
+  }
+  if (left.type == ValueType::kArray) {
+    return left.ArrayElements().size() == right.ArrayElements().size() &&
+           CompareWithCollation(left, right) == 0;
+  }
   return left == right;
 }
 
-Status SortKeyOrder::Observe(const Value& value) {
+Status SortKeyOrder::ObserveAt(  // NOLINT(misc-no-recursion)
+    const Value& value, Collation key, size_t depth, Domain* domain) {
+  if (value.IsNull() || depth > Value::kMaxArrayNestingDepth) {
+    return Status::kSuccess;
+  }
+  if (value.type == ValueType::kStruct) {
+    const auto& fields = value.StructFields();
+    if (domain->parts.size() < fields.size()) {
+      domain->parts.resize(fields.size());
+    }
+    for (size_t i = 0; i < fields.size(); ++i) {
+      RETURN_IF_FAIL(ObserveAt(fields[i].second, Collation::kNone, depth + 1,
+                               &domain->parts[i]));
+    }
+    return Status::kSuccess;
+  }
+  if (value.type == ValueType::kArray) {
+    if (domain->parts.empty()) {
+      domain->parts.resize(1);
+    }
+    for (const Value& element : value.ArrayElements()) {
+      RETURN_IF_FAIL(ObserveAt(element, Collation::kNone, depth + 1,
+                               &domain->parts.front()));
+    }
+    return Status::kSuccess;
+  }
   if (!IsCollatableText(value)) {
     return Status::kSuccess;
   }
-  const Collation effective = EffectiveSortCollation(collation_, value);
-  if ((collation_ != Collation::kNone && effective != collation_) ||
-      (observed_ != Collation::kNone && observed_ != effective)) {
+  const Collation effective = EffectiveSortCollation(key, value);
+  if ((key != Collation::kNone && effective != key) ||
+      (domain->observed != Collation::kNone && domain->observed != effective)) {
     return StatusError(StatusCode::kInvalidArgument,
                        "incompatible collations in ORDER BY key");
   }
-  observed_ = effective;
+  domain->observed = effective;
   return Status::kSuccess;
+}
+
+Status SortKeyOrder::Observe(const Value& value) try {
+  return ObserveAt(value, collation_, /*depth=*/0, &domain_);
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "out of memory observing an ORDER BY key");
+}
+
+Status SortKeyOrder::MergeDomain(  // NOLINT(misc-no-recursion)
+    Collation key, size_t depth, Domain* dst, const Domain& src) {
+  if (depth > Value::kMaxArrayNestingDepth) {
+    return Status::kSuccess;
+  }
+  if (src.observed != Collation::kNone) {
+    if ((key != Collation::kNone && src.observed != key) ||
+        (dst->observed != Collation::kNone && dst->observed != src.observed)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "incompatible collations in ORDER BY key");
+    }
+    dst->observed = src.observed;
+  }
+  if (dst->parts.size() < src.parts.size()) {
+    dst->parts.resize(src.parts.size());
+  }
+  for (size_t i = 0; i < src.parts.size(); ++i) {
+    RETURN_IF_FAIL(
+        MergeDomain(Collation::kNone, depth + 1, &dst->parts[i], src.parts[i]));
+  }
+  return Status::kSuccess;
+}
+
+Status SortKeyOrder::Merge(const SortKeyOrder& other) try {
+  if (this == &other) {
+    return Status::kSuccess;
+  }
+  if ((collation_ != Collation::kNone && other.collation_ != Collation::kNone &&
+       collation_ != other.collation_) ||
+      (other.collation_ != Collation::kNone &&
+       domain_.observed != Collation::kNone &&
+       domain_.observed != other.collation_)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "incompatible collations in ORDER BY key");
+  }
+  return MergeDomain(collation_, /*depth=*/0, &domain_, other.domain_);
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "out of memory merging an ORDER BY key");
 }
 
 int SortKeyOrder::Compare(const Value& left, const Value& right) const {

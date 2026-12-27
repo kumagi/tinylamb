@@ -16,6 +16,7 @@
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/value_type.hpp"
+#include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/function.hpp"
 #include "type/type.hpp"
@@ -632,6 +633,152 @@ TEST(ValueExtraTest, DateMemcomparableAndStreamDecodeRejectOutOfRangeDays) {
   Value decoded;
   dec >> decoded;
   EXPECT_TRUE(dec.Failed());
+}
+
+TEST(ValueExtraTest, ArrayOfStructBareAndTypedElementTypesAreConsistent) {
+  const auto make_pair = [](const char* f1, Value v1, const char* f2, Value v2,
+                            std::string elem_type) {
+    return Value::Array(
+        {Value::Struct({{f1, std::move(v1)}, {f2, std::move(v2)}})},
+        std::move(elem_type));
+  };
+  const Value col =
+      make_pair("x", Value(), "y", Value(int64_t{2}), "STRUCT<INT64, INT64>");
+  const Value named =
+      make_pair("x", Value(), "y", Value(int64_t{2}), "STRUCT<x INT64, y INT>");
+  const Value alias =
+      make_pair("a", Value(), "b", Value(int64_t{2}), "STRUCT<BIGINT, INT64>");
+  const Value bare = make_pair("x", Value(), "y", Value(int64_t{2}), "STRUCT");
+  const Value bare_renamed =
+      make_pair("f1", Value(), "f2", Value(int64_t{2}), "STRUCT");
+  const std::vector<Value> equiv = {col, named, alias, bare, bare_renamed};
+  const std::hash<Value> hasher;
+
+  for (const Value& a : equiv) {
+    for (const Value& b : equiv) {
+      EXPECT_EQ(a, b);
+      EXPECT_FALSE(a != b);
+      EXPECT_EQ(hasher(a), hasher(b));
+      EXPECT_EQ(CompareForOrderBy(a, b), 0);
+      EXPECT_FALSE(a.TryLess(b).Value());
+      EXPECT_FALSE(a.TryGreater(b).Value());
+      EXPECT_EQ(CompareWithCollation(a, b), 0);
+      EXPECT_TRUE(EqualUnderCollation(a, b));
+      EXPECT_EQ(
+          Value::Array({}, a.ArrayElementSqlType()).EncodeMemcomparableFormat(),
+          Value::Array({}, b.ArrayElementSqlType())
+              .EncodeMemcomparableFormat());
+    }
+  }
+  EXPECT_EQ(col.EncodeMemcomparableFormat(), bare.EncodeMemcomparableFormat());
+  EXPECT_EQ(named.ArrayElementSqlType(), "STRUCT<x INT64, y INT>");
+  ExpectMemcomparableRoundTrip(equiv);
+
+  std::string raw(named.Size(), '\0');
+  named.Serialize(raw.data());
+  Value roundtrip;
+  ASSERT_EQ(roundtrip.TryDeserialize(raw.data(), ValueType::kArray).GetStatus(),
+            Status::kSuccess);
+  EXPECT_EQ(roundtrip.ArrayElementSqlType(), "STRUCT<x INT64, y INT>");
+
+  const Value nested_typed = Value::Array({col}, "ARRAY<STRUCT<INT64, INT64>>");
+  const Value nested_bare = Value::Array({bare}, "ARRAY<STRUCT>");
+  EXPECT_EQ(nested_typed, nested_bare);
+  EXPECT_EQ(hasher(nested_typed), hasher(nested_bare));
+  EXPECT_EQ(CompareForOrderBy(nested_typed, nested_bare), 0);
+  EXPECT_EQ(nested_typed.EncodeMemcomparableFormat(),
+            nested_bare.EncodeMemcomparableFormat());
+
+  const Value nan(std::numeric_limits<double>::quiet_NaN());
+  const Value nan_typed =
+      make_pair("f", nan, "x", Value(), "STRUCT<f FLOAT64, x INT64>");
+  const Value nan_bare = make_pair("f", nan, "x", Value(), "STRUCT");
+  EXPECT_EQ(nan_typed, nan_bare);
+  EXPECT_EQ(hasher(nan_typed), hasher(nan_bare));
+  EXPECT_EQ(CompareForOrderBy(nan_typed, nan_bare), 0);
+  EXPECT_EQ(nan_typed.EncodeMemcomparableFormat(),
+            nan_bare.EncodeMemcomparableFormat());
+
+  const Value neg0_typed =
+      make_pair("f", Value(-0.0), "x", Value(), "STRUCT<DOUBLE, INT64>");
+  const Value pos0_bare = make_pair("f", Value(0.0), "x", Value(), "STRUCT");
+  EXPECT_EQ(neg0_typed, pos0_bare);
+  EXPECT_EQ(hasher(neg0_typed), hasher(pos0_bare));
+  EXPECT_EQ(CompareForOrderBy(neg0_typed, pos0_bare), 0);
+  EXPECT_TRUE(EqualUnderCollation(neg0_typed, pos0_bare));
+
+  const Value arity1_null =
+      Value::Array({Value::Struct({{"x", Value()}})}, "STRUCT<INT64>");
+  const Value arity1_int = Value::Array(
+      {Value::Struct({{"x", Value(int64_t{1})}})}, "STRUCT<INT64>");
+  const Value arity1_str =
+      Value::Array({Value::Struct({{"x", Value("a")}})}, "STRUCT<STRING>");
+  EXPECT_NE(arity1_null, col);
+  EXPECT_LT(CompareForOrderBy(arity1_null, col), 0);
+  EXPECT_TRUE(arity1_null.TryLess(col).Value());
+  EXPECT_NE(arity1_int, arity1_str);
+  EXPECT_LT(CompareForOrderBy(arity1_int, arity1_str), 0);
+  EXPECT_FALSE(arity1_int.TryLess(arity1_str).HasValue());
+
+  const Value empty_s_int = Value::Array({}, "STRUCT<INT64>");
+  const Value empty_s_str = Value::Array({}, "STRUCT<STRING>");
+  const Value empty_s_pair = Value::Array({}, "STRUCT<INT64, INT64>");
+  const Value empty_s_bare = Value::Array({}, "STRUCT");
+  const Value empty_i64 = Value::Array({}, "INT64");
+  const Value empty_arr_s = Value::Array({}, "ARRAY<STRUCT<INT64>>");
+  EXPECT_EQ(empty_s_int, empty_s_bare);
+  EXPECT_EQ(empty_s_int, empty_s_str);
+  EXPECT_EQ(empty_s_int, empty_s_pair);
+  EXPECT_EQ(hasher(empty_s_int), hasher(empty_s_str));
+  EXPECT_EQ(empty_s_int.EncodeMemcomparableFormat(),
+            empty_s_bare.EncodeMemcomparableFormat());
+  EXPECT_NE(empty_s_int, empty_i64);
+  EXPECT_NE(empty_s_int, empty_arr_s);
+  EXPECT_NE(empty_i64, empty_arr_s);
+
+  const Value ci_lo = Value("a").WithCollation(2);
+  const Value ci_hi = Value("A").WithCollation(2);
+  const Value bin_hi = Value("A").WithCollation(1);
+  const Value ci_typed =
+      make_pair("x", Value(), "c", ci_lo, "STRUCT<INT64, STRING>");
+  const Value ci_bare = make_pair("x", Value(), "c", ci_hi, "STRUCT");
+  const Value bin_bare = make_pair("x", Value(), "c", bin_hi, "STRUCT");
+  EXPECT_TRUE(EqualUnderCollation(ci_typed, ci_bare));
+  EXPECT_EQ(CompareWithCollation(ci_typed, ci_bare), 0);
+  EXPECT_FALSE(EqualUnderCollation(ci_typed, bin_bare));
+  EXPECT_EQ(ci_typed.TryLess(bin_bare).GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+  SortKeyOrder order{true};
+  EXPECT_EQ(order.Observe(ci_typed), Status::kSuccess);
+  EXPECT_EQ(order.Observe(ci_bare), Status::kSuccess);
+  EXPECT_EQ(order.Observe(bin_bare).GetCode(), StatusCode::kInvalidArgument);
+
+  const std::vector<Value> domain = {
+      empty_arr_s,  empty_i64,  empty_s_int, empty_s_bare, empty_s_str,
+      arity1_null,  col,        bare,        bare_renamed, arity1_int,
+      arity1_str,   nan_typed,  nan_bare,    neg0_typed,   pos0_bare,
+      nested_typed, nested_bare};
+  for (size_t i = 0; i < domain.size(); ++i) {
+    EXPECT_EQ(CompareForOrderBy(domain[i], domain[i]), 0);
+    for (size_t j = 0; j < domain.size(); ++j) {
+      const int cij = CompareForOrderBy(domain[i], domain[j]);
+      EXPECT_EQ(cij, -CompareForOrderBy(domain[j], domain[i]));
+      EXPECT_EQ(cij == 0, domain[i] == domain[j]);
+      for (size_t k = 0; k < domain.size(); ++k) {
+        const int cjk = CompareForOrderBy(domain[j], domain[k]);
+        const int cik = CompareForOrderBy(domain[i], domain[k]);
+        if (cij <= 0 && cjk <= 0) {
+          EXPECT_LE(cik, 0);
+        }
+        if (cij < 0 && cjk <= 0) {
+          EXPECT_LT(cik, 0);
+        }
+        if (cij <= 0 && cjk < 0) {
+          EXPECT_LT(cik, 0);
+        }
+      }
+    }
+  }
 }
 
 }  // namespace tinylamb

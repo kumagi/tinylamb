@@ -107,6 +107,25 @@ struct PendingPartitionChainStage {
   size_t working_set_bytes{0};
   PipelinePartitionChain::SinkFactory factory;
 };
+struct PendingTopKHint {
+  size_t stage_id{0};
+  shared_ptr<const HighTopKHint> hint;
+  uint64_t state_producer{0};
+};
+struct PendingDirectTopN {
+  size_t up_stage{0};
+  shared_ptr<OocSortSink> sink;
+  shared_ptr<DeferredPipelineSource> binding;
+  vector<HighTopKHint::Key> distinct_hint_keys;
+  size_t distinct_keep{0};
+  bool is_distinct{false};
+  uint64_t state_producer{0};
+};
+struct PendingHavingPushdown {
+  size_t up_stage{0};
+  Expression predicate;
+  uint64_t state_producer{0};
+};
 // All references are scoped to one lowering call. Nested bodies start
 // with their own bindings and never register leaves in the caller.
 struct LowerCtx {
@@ -117,6 +136,9 @@ struct LowerCtx {
   const LambOp* consumer{};
   const LambExecutionFrame* frame{};
   vector<PendingPartitionChainStage>* chain_stages{};
+  vector<PendingTopKHint>* topk_hints{};
+  vector<PendingDirectTopN>* direct_topn{};
+  vector<PendingHavingPushdown>* having_pushdowns{};
   Status Output(LoweredStream* out) const;
   Status Emit(size_t id, LoweredStream* out,
               vector<size_t>* output_slots = nullptr) const;
@@ -1291,6 +1313,255 @@ class UniqueReduceOp final : public PipelineOperator {
   string explain_header_;
 };
 
+enum class StaticBoolVal : uint8_t { kUnknown = 0, kTrue, kFalseOrNull };
+
+StaticBoolVal TryEvalStaticBool(const Expression& expr,
+                                int depth = 0) {  // NOLINT(misc-no-recursion)
+  if (!expr || depth > 8) return StaticBoolVal::kUnknown;
+  switch (expr->Type()) {
+    case TT::kConstantValue: {
+      if (dynamic_cast<const ParameterSlot*>(expr.get()) != nullptr) {
+        return StaticBoolVal::kUnknown;
+      }
+      const Value& v = expr->AsConstantValue().GetValue();
+      if (v.IsNull()) return StaticBoolVal::kFalseOrNull;
+      return v.Truthy() ? StaticBoolVal::kTrue : StaticBoolVal::kFalseOrNull;
+    }
+    case TT::kUnaryExp: {
+      const auto& u = expr->AsUnaryExpression();
+      if (u.Op() != UnaryOperation::kNot) return StaticBoolVal::kUnknown;
+      if (!u.Child() || u.Child()->Type() != TT::kConstantValue ||
+          dynamic_cast<const ParameterSlot*>(u.Child().get()) != nullptr) {
+        return StaticBoolVal::kUnknown;
+      }
+      const Value& v = u.Child()->AsConstantValue().GetValue();
+      if (v.IsNull()) return StaticBoolVal::kFalseOrNull;
+      return v.Truthy() ? StaticBoolVal::kFalseOrNull : StaticBoolVal::kTrue;
+    }
+    case TT::kBinaryExp: {
+      const auto& b = expr->AsBinaryExpression();
+      if (b.Op() == BO::kAnd) {
+        const StaticBoolVal l = TryEvalStaticBool(b.Left(), depth + 1);
+        const StaticBoolVal r = TryEvalStaticBool(b.Right(), depth + 1);
+        if (l == StaticBoolVal::kFalseOrNull ||
+            r == StaticBoolVal::kFalseOrNull) {
+          return StaticBoolVal::kFalseOrNull;
+        }
+        return (l == StaticBoolVal::kTrue && r == StaticBoolVal::kTrue)
+                   ? StaticBoolVal::kTrue
+                   : StaticBoolVal::kUnknown;
+      }
+      if (b.Op() == BO::kOr) {
+        const StaticBoolVal l = TryEvalStaticBool(b.Left(), depth + 1);
+        const StaticBoolVal r = TryEvalStaticBool(b.Right(), depth + 1);
+        if (l == StaticBoolVal::kTrue || r == StaticBoolVal::kTrue) {
+          return StaticBoolVal::kTrue;
+        }
+        return (l == StaticBoolVal::kFalseOrNull &&
+                r == StaticBoolVal::kFalseOrNull)
+                   ? StaticBoolVal::kFalseOrNull
+                   : StaticBoolVal::kUnknown;
+      }
+      if (!b.Left() || !b.Right() || b.Left()->Type() != TT::kConstantValue ||
+          b.Right()->Type() != TT::kConstantValue ||
+          dynamic_cast<const ParameterSlot*>(b.Left().get()) != nullptr ||
+          dynamic_cast<const ParameterSlot*>(b.Right().get()) != nullptr) {
+        return StaticBoolVal::kUnknown;
+      }
+      const Value& lv = b.Left()->AsConstantValue().GetValue();
+      const Value& rv = b.Right()->AsConstantValue().GetValue();
+      if (lv.IsNull() || rv.IsNull()) {
+        return IsComparison(b.Op()) ? StaticBoolVal::kFalseOrNull
+                                    : StaticBoolVal::kUnknown;
+      }
+      if (lv.type != VT::kInt64 || rv.type != VT::kInt64 ||
+          lv.IsUnsigned() != rv.IsUnsigned()) {
+        return StaticBoolVal::kUnknown;
+      }
+      auto run_cmp = [&](auto op) {
+        return lv.IsUnsigned() ? op(static_cast<uint64_t>(lv.value.int_value),
+                                    static_cast<uint64_t>(rv.value.int_value))
+                               : op(lv.value.int_value, rv.value.int_value);
+      };
+      bool res = false;
+      switch (b.Op()) {
+        case BO::kEquals:
+          res = run_cmp(std::equal_to<>{});
+          break;
+        case BO::kNotEquals:
+          res = run_cmp(std::not_equal_to<>{});
+          break;
+        case BO::kLessThan:
+          res = run_cmp(std::less<>{});
+          break;
+        case BO::kLessThanEquals:
+          res = run_cmp(std::less_equal<>{});
+          break;
+        case BO::kGreaterThan:
+          res = run_cmp(std::greater<>{});
+          break;
+        case BO::kGreaterThanEquals:
+          res = run_cmp(std::greater_equal<>{});
+          break;
+        default:
+          return StaticBoolVal::kUnknown;
+      }
+      return res ? StaticBoolVal::kTrue : StaticBoolVal::kFalseOrNull;
+    }
+    default:
+      return StaticBoolVal::kUnknown;
+  }
+}
+
+// True iff every non-error evaluation of `expr` is statically guaranteed to
+// return NULL. Never returns true for ParameterSlots or dynamic expressions.
+template <typename ColNullFn>
+bool IsProvablyNullExpr(const Expression& expr, const ColNullFn& is_col_null,
+                        int depth = 0) {  // NOLINT(misc-no-recursion)
+  if (!expr || depth > 16) return false;
+  switch (expr->Type()) {
+    case TT::kConstantValue:
+      return dynamic_cast<const ParameterSlot*>(expr.get()) == nullptr &&
+             expr->AsConstantValue().GetValue().IsNull();
+    case TT::kColumnValue:
+      return is_col_null(expr);
+    case TT::kCastExp:
+      return IsProvablyNullExpr(expr->AsCastExpression().Child(), is_col_null,
+                                depth + 1);
+    case TT::kCaseExp: {
+      const auto& ce = expr->AsCaseExpression();
+      bool guaranteed_when = false;
+      for (const auto& [cond, res] : ce.when_clauses_) {
+        const StaticBoolVal cb = TryEvalStaticBool(cond);
+        if (cb == StaticBoolVal::kFalseOrNull) {
+          continue;
+        }
+        if (!IsProvablyNullExpr(res, is_col_null, depth + 1)) {
+          return false;
+        }
+        if (cb == StaticBoolVal::kTrue) {
+          guaranteed_when = true;
+          break;
+        }
+      }
+      if (guaranteed_when || !ce.else_clause_) {
+        return true;
+      }
+      return IsProvablyNullExpr(ce.else_clause_, is_col_null, depth + 1);
+    }
+    case TT::kFunctionCallExp: {
+      const auto& fn = expr->AsFunctionCallExpression();
+      const auto& args = fn.Args();
+      switch (fn.FuncId()) {
+        case ScalarFunctionId::kIf: {
+          if (args.size() != 3) return false;
+          const StaticBoolVal cb = TryEvalStaticBool(args[0]);
+          if (cb == StaticBoolVal::kTrue) {
+            return IsProvablyNullExpr(args[1], is_col_null, depth + 1);
+          }
+          if (cb == StaticBoolVal::kFalseOrNull) {
+            return IsProvablyNullExpr(args[2], is_col_null, depth + 1);
+          }
+          return IsProvablyNullExpr(args[1], is_col_null, depth + 1) &&
+                 IsProvablyNullExpr(args[2], is_col_null, depth + 1);
+        }
+        case ScalarFunctionId::kCoalesce:
+          return !args.empty() && rg::all_of(args, [&](const Expression& a) {
+            return IsProvablyNullExpr(a, is_col_null, depth + 1);
+          });
+        case ScalarFunctionId::kIfnull:
+          return args.size() == 2 &&
+                 IsProvablyNullExpr(args[0], is_col_null, depth + 1) &&
+                 IsProvablyNullExpr(args[1], is_col_null, depth + 1);
+        case ScalarFunctionId::kNullif:
+          return args.size() == 2 &&
+                 IsProvablyNullExpr(args[0], is_col_null, depth + 1);
+        default:
+          return false;
+      }
+    }
+    default:
+      return false;
+  }
+}
+
+bool IsProvablyNullHighOutput(std::span<const LambOp> code, size_t producer_id,
+                              size_t slot,
+                              int depth = 0) {  // NOLINT(misc-no-recursion)
+  if (depth > 16 || producer_id >= code.size()) return false;
+  const LambOp& node = code[producer_id];
+  if (slot >= node.schema.ColumnCount()) return false;
+  switch (node.op) {
+    case HighOp::kEmpty:
+      return true;
+    case HighOp::kValues: {
+      const auto& rows = node.Values();
+      if (!rows) return false;
+      return rg::all_of(*rows, [&](const Row& r) {
+        return slot >= r.Count() || r[slot].IsNull();
+      });
+    }
+    case HighOp::kAlias:
+    case HighOp::kFilter:
+    case HighOp::kSlice:
+    case HighOp::kOrder:
+    case HighOp::kIncrementalSort:
+    case HighOp::kTopN:
+    case HighOp::kDistinct:
+    case HighOp::kUniqueAdjacent:
+    case HighOp::kSkipScanDistinct:
+    case HighOp::kSample: {
+      if (node.inputs.size() != 1) return false;
+      const size_t src = node.inputs[0].producer;
+      if (src >= code.size()) return false;
+      const size_t src_slot =
+          !node.projection.empty()
+              ? (slot < node.projection.size() ? node.projection[slot]
+                                               : code[src].schema.ColumnCount())
+              : (code[src].schema.ColumnCount() == node.schema.ColumnCount()
+                     ? slot
+                     : code[src].schema.ColumnCount());
+      return IsProvablyNullHighOutput(code, src, src_slot, depth + 1);
+    }
+    case HighOp::kMap: {
+      const size_t src =
+          node.inputs.size() == 1 ? node.inputs[0].producer : code.size();
+      if (!node.projection.empty() && slot < node.projection.size()) {
+        return IsProvablyNullHighOutput(code, src, node.projection[slot],
+                                        depth + 1);
+      }
+      if (slot >= node.columns.size()) return false;
+      const auto is_col_null = [&](const Expression& col_expr) {
+        if (src >= code.size()) return false;
+        const auto off = ResolveColumnExprOffset(code[src].schema, col_expr);
+        return off.has_value() &&
+               IsProvablyNullHighOutput(code, src, *off, depth + 1);
+      };
+      return IsProvablyNullExpr(node.columns[slot].expression, is_col_null, 0);
+    }
+    case HighOp::kReduce: {
+      const auto rspec = node.ReduceSpec();
+      if (!rspec) return false;
+      const size_t gk = rspec->groups.size();
+      if (gk + rspec->outputs.size() != node.schema.ColumnCount()) return false;
+      const auto no_col = [](const Expression&) { return false; };
+      if (slot < gk) {
+        return IsProvablyNullExpr(rspec->groups[slot].expression, no_col, 0);
+      }
+      return IsProvablyNullExpr(rspec->outputs[slot - gk].expression, no_col,
+                                0);
+    }
+    case HighOp::kSet: {
+      if (node.inputs.empty()) return false;
+      return rg::all_of(node.inputs, [&](const HighInput& in) {
+        return IsProvablyNullHighOutput(code, in.producer, slot, depth + 1);
+      });
+    }
+    default:
+      return false;
+  }
+}
+
 bool InputProvenUniqueOn(std::span<const LambOp> code, size_t start_id,
                          std::span<const size_t> key_slots,
                          std::span<const Collation> key_collations) {
@@ -2212,6 +2483,161 @@ void FinalizePartitionChains(
   }
 }
 
+bool StageInUnconditionalPartitionChain(const PipelineGraph& graph,
+                                        size_t stage_id) {
+  return rg::any_of(graph.partition_chains, [&](const auto& chain) {
+    return chain &&
+           (!chain->only_when_constrained || chain->force_spill ||
+            chain->partition_budget_bytes > 0) &&
+           stage_id >= chain->stage_begin && stage_id < chain->stage_end;
+  });
+}
+
+uint64_t CurrentStateProducer(const PipelineGraph* graph) noexcept {
+  return (graph != nullptr && graph->state_plan != nullptr)
+             ? graph->state_plan->current_producer
+             : 0;
+}
+
+void WireTopKHint(PipelineGraph* graph, const PendingTopKHint& pending) {
+  if (graph == nullptr || pending.stage_id >= graph->stages.size() ||
+      !pending.hint ||
+      StageInUnconditionalPartitionChain(*graph, pending.stage_id)) {
+    return;
+  }
+  auto* plan = graph->state_plan.get();
+  const uint64_t previous =
+      plan ? std::exchange(plan->current_producer, pending.state_producer) : 0;
+  const ScopeExit restore([&] {
+    if (plan) plan->current_producer = previous;
+  });
+  if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
+          graph->stages[pending.stage_id].sink)) {
+    ConfigureState(*graph, agg, [hint = *pending.hint](OocGroupAggSink& state) {
+      state.SetTopKHint(hint);
+    });
+  }
+}
+
+void RecordOrWireTopKHint(PipelineGraph* graph,
+                          vector<PendingTopKHint>* pending_list,
+                          size_t stage_id,
+                          const shared_ptr<const HighTopKHint>& hint) {
+  if (!hint) return;
+  PendingTopKHint pending{
+      .stage_id = stage_id,
+      .hint = hint,
+      .state_producer = CurrentStateProducer(graph),
+  };
+  if (pending_list != nullptr) {
+    pending_list->push_back(std::move(pending));
+  } else {
+    WireTopKHint(graph, pending);
+  }
+}
+
+void WireDirectTopNConsumer(PipelineGraph* graph,
+                            const PendingDirectTopN& pending) {
+  if (graph == nullptr || pending.up_stage >= graph->stages.size() ||
+      pending.sink == nullptr ||
+      StageInUnconditionalPartitionChain(*graph, pending.up_stage)) {
+    return;
+  }
+  auto* plan = graph->state_plan.get();
+  const uint64_t previous =
+      plan ? std::exchange(plan->current_producer, pending.state_producer) : 0;
+  const ScopeExit restore([&] {
+    if (plan) plan->current_producer = previous;
+  });
+  const auto& up_sink = graph->stages[pending.up_stage].sink;
+  if (!pending.is_distinct) {
+    if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(up_sink)) {
+      if (graph->state_plan) {
+        graph->state_plan->Add([agg, sink = pending.sink,
+                                binding =
+                                    pending.binding](PipelineSlots& slots) {
+          auto l_agg = slots.Get(agg);
+          auto l_sink = slots.Get(sink);
+          auto l_bind = slots.Get(binding);
+          if (l_agg && l_sink) {
+            l_agg->SetDirectTopNConsumer(std::move(l_sink), std::move(l_bind));
+          }
+        });
+      }
+      agg->SetDirectTopNConsumer(pending.sink, pending.binding);
+    }
+    return;
+  }
+  if (auto dist = std::dynamic_pointer_cast<OocDistinctSink>(up_sink);
+      dist != nullptr && dist->UsingGroupAgg()) {
+    if (graph->state_plan) {
+      graph->state_plan->Add([dist, sink = pending.sink,
+                              hint_keys = pending.distinct_hint_keys,
+                              keep = pending.distinct_keep,
+                              binding = pending.binding](PipelineSlots& slots) {
+        auto l_dist = slots.Get(dist);
+        auto l_sink = slots.Get(sink);
+        auto l_bind = slots.Get(binding);
+        if (l_dist && l_sink) {
+          l_dist->SetDirectTopNConsumer(std::move(l_sink), hint_keys, keep,
+                                        std::move(l_bind));
+        }
+      });
+    }
+    dist->SetDirectTopNConsumer(pending.sink, pending.distinct_hint_keys,
+                                pending.distinct_keep, pending.binding);
+  }
+}
+
+void WireHavingPushdown(PipelineGraph* graph,
+                        const PendingHavingPushdown& pending) {
+  if (graph == nullptr || pending.up_stage >= graph->stages.size() ||
+      !pending.predicate ||
+      StageInUnconditionalPartitionChain(*graph, pending.up_stage)) {
+    return;
+  }
+  auto* plan = graph->state_plan.get();
+  const uint64_t previous =
+      plan ? std::exchange(plan->current_producer, pending.state_producer) : 0;
+  const ScopeExit restore([&] {
+    if (plan) plan->current_producer = previous;
+  });
+  if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
+          graph->stages[pending.up_stage].sink);
+      agg != nullptr && !agg->HavingPredicate() &&
+      !agg->GetTopKHint().has_value() && !agg->OutputLimit().has_value()) {
+    ConfigureState(*graph, agg,
+                   [pred = pending.predicate](OocGroupAggSink& state) {
+                     state.SetHavingPredicate(pred);
+                   });
+  }
+}
+
+void FinalizePostChainHints(
+    PipelineGraph* graph, const vector<PendingTopKHint>& topk_hints,
+    const vector<PendingDirectTopN>& direct_topn,
+    const vector<PendingHavingPushdown>& having_pushdowns) {
+  // Attach L16 top-K, direct-TopN, and R16 HAVING pushdown hints only after
+  // `FinalizePartitionChains` so `topk_hint_` is never set before chain
+  // finalization, dropped 1-stage orphans are not suppressed, unconditional
+  // chains omit hints on bypassed prototype sinks, and `only_when_constrained`
+  // chains keep L16/R16 on the original stage sink (when an L12 chain
+  // activates at runtime, `PipelineRunner` skips the original stage range and
+  // runs fresh per-partition sinks without `topk_hint_` or
+  // `direct_topn_consumer_`, while the trailing `FilterOp` stays in place for
+  // R16). Wire `topk_hints` before `having_pushdowns` so R16 sees the final
+  // `GetTopKHint()` state.
+  for (const auto& entry : topk_hints) {
+    WireTopKHint(graph, entry);
+  }
+  for (const auto& entry : direct_topn) {
+    WireDirectTopNConsumer(graph, entry);
+  }
+  for (const auto& entry : having_pushdowns) {
+    WireHavingPushdown(graph, entry);
+  }
+}
+
 shared_ptr<OocGroupAggSink> MakeAggSink(
     PipelineGraph* graph, const LambOp& agg, const Schema& input_schema,
     vector<Expression> group_key_exprs, vector<Expression> agg_owners,
@@ -2226,15 +2652,14 @@ shared_ptr<OocGroupAggSink> MakeAggSink(
                 row_map = agg.inputs.front().Rows(),
                 weight = agg.inputs.front().Multiplicity(bindings->use),
                 bindings, children = reduce->child_stages,
-                keys = reduce->key_stages, input_slots = std::move(input_slots),
-                hint = reduce->topk_hint](vector<Expression> groups,
-                                          vector<Expression> owners,
-                                          Expression having_expr) {
+                keys = reduce->key_stages,
+                input_slots = std::move(input_slots)](vector<Expression> groups,
+                                                      vector<Expression> owners,
+                                                      Expression having_expr) {
     auto sink = make_shared<OocGroupAggSink>(
         input_schema, std::move(groups), std::move(owners), agg_schema, label);
     sink->BindReduction(row_map, weight, bindings, children, input_slots, keys);
     sink->SetGroupEstimate(domain, rows);
-    if (hint) sink->SetTopKHint(*hint);
     sink->SetExplainHeader(explain);
     if (having_expr) sink->SetHavingPredicate(std::move(having_expr));
     return sink;
@@ -2242,6 +2667,9 @@ shared_ptr<OocGroupAggSink> MakeAggSink(
   if (factory_out != nullptr && !graph->state_plan) {
     *factory_out = [build, group_key_exprs, agg_owners, having](
                        PipelineContext*, size_t, bool) -> StatusOr<SinkPtr> {
+      // `topk_hint` is attached only in `FinalizePostChainHints` on the
+      // original stage sink, so per-partition L12 chain sinks emit exact
+      // grouped output to downstream stages (including TopN).
       return SinkPtr(build(group_key_exprs, agg_owners, having));
     };
   }
@@ -3485,7 +3913,10 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                        .rpt = rpt,
                        .consumer = &ins,
                        .frame = frame,
-                       .chain_stages = chain_stages};
+                       .chain_stages = chain_stages,
+                       .topk_hints = topk_hints,
+                       .direct_topn = direct_topn,
+                       .having_pushdowns = having_pushdowns};
 
   if (kind == HighOp::kAlias) {
     const auto& rename = ins.Source();
@@ -3555,16 +3986,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
             }
           }
           const size_t up_stage = *deferred->UpstreamStageId();
-          bool in_chain = false;
-          if (lower.chain_stages != nullptr) {
-            for (const auto& cs : *lower.chain_stages) {
-              if (cs.stage_id == up_stage) {
-                in_chain = true;
-                break;
-              }
-            }
-          }
-          if (prod_users == 1 && !in_chain && up_stage < graph->stages.size()) {
+          if (prod_users == 1 && up_stage < graph->stages.size()) {
             if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
                     graph->stages[up_stage].sink);
                 agg != nullptr && !agg->HavingPredicate() &&
@@ -3613,10 +4035,15 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                 }
               }
               if (has_scalar_bound) {
-                ConfigureState(*graph, agg,
-                               [pred = ins.predicate](OocGroupAggSink& state) {
-                                 state.SetHavingPredicate(pred);
-                               });
+                PendingHavingPushdown pending{
+                    .up_stage = up_stage,
+                    .predicate = ins.predicate,
+                    .state_producer = CurrentStateProducer(graph)};
+                if (lower.having_pushdowns != nullptr) {
+                  lower.having_pushdowns->push_back(std::move(pending));
+                } else {
+                  WireHavingPushdown(graph, pending);
+                }
               }
             }
           }
@@ -4118,38 +4545,23 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
           }
         }
         const size_t up_stage = *deferred->UpstreamStageId();
-        bool in_chain = false;
-        if (lower.chain_stages != nullptr) {
-          for (const auto& cs : *lower.chain_stages) {
-            if (cs.stage_id == up_stage) {
-              in_chain = true;
-              break;
-            }
-          }
-        }
-        if (prod_users == 1 && !in_chain && up_stage < graph->stages.size()) {
+        if (prod_users == 1 && up_stage < graph->stages.size()) {
           auto binding =
               std::static_pointer_cast<DeferredPipelineSource>(out->source);
-          if (auto agg = std::dynamic_pointer_cast<OocGroupAggSink>(
-                  graph->stages[up_stage].sink)) {
-            if (graph->state_plan) {
-              graph->state_plan->Add(
-                  [agg, sink, binding](PipelineSlots& slots) {
-                    auto l_agg = slots.Get(agg);
-                    auto l_sink = slots.Get(sink);
-                    auto l_bind = slots.Get(binding);
-                    if (l_agg && l_sink) {
-                      l_agg->SetDirectTopNConsumer(std::move(l_sink),
-                                                   std::move(l_bind));
-                    }
-                  });
-            }
-            agg->SetDirectTopNConsumer(sink, binding);
-          } else if (auto dist = std::dynamic_pointer_cast<OocDistinctSink>(
-                         graph->stages[up_stage].sink);
+          PendingDirectTopN pending{
+              .up_stage = up_stage,
+              .sink = sink,
+              .binding = std::move(binding),
+              .state_producer = CurrentStateProducer(graph),
+          };
+          bool ready = false;
+          if (Dyn<OocGroupAggSink>(graph->stages[up_stage].sink.get()) !=
+              nullptr) {
+            ready = true;
+          } else if (auto* dist = Dyn<OocDistinctSink>(
+                         graph->stages[up_stage].sink.get());
                      dist != nullptr && dist->UsingGroupAgg()) {
-            std::vector<HighTopKHint::Key> hint_keys;
-            hint_keys.reserve(sink->Keys().size());
+            pending.distinct_hint_keys.reserve(sink->Keys().size());
             bool all_direct = true;
             for (const KeySpec& k : sink->Keys()) {
               std::optional<size_t> slot = k.column_slot;
@@ -4165,28 +4577,23 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                 all_direct = false;
                 break;
               }
-              hint_keys.push_back(
+              pending.distinct_hint_keys.push_back(
                   {.agg_output_slot = *slot,
                    .ascending = k.ascending,
                    .nulls_first = k.nulls_first.value_or(k.ascending),
                    .collation = k.collation});
             }
             if (all_direct) {
-              const size_t keep = top.limit + top.offset;
-              if (graph->state_plan) {
-                graph->state_plan->Add([dist, sink, hint_keys, keep,
-                                        binding](PipelineSlots& slots) {
-                  auto l_dist = slots.Get(dist);
-                  auto l_sink = slots.Get(sink);
-                  auto l_bind = slots.Get(binding);
-                  if (l_dist && l_sink) {
-                    l_dist->SetDirectTopNConsumer(std::move(l_sink), hint_keys,
-                                                  keep, std::move(l_bind));
-                  }
-                });
-              }
-              dist->SetDirectTopNConsumer(sink, std::move(hint_keys), keep,
-                                          binding);
+              pending.distinct_keep = top.limit + top.offset;
+              pending.is_distinct = true;
+              ready = true;
+            }
+          }
+          if (ready) {
+            if (lower.direct_topn != nullptr) {
+              lower.direct_topn->push_back(std::move(pending));
+            } else {
+              WireDirectTopNConsumer(graph, pending);
             }
           }
         }
@@ -4329,7 +4736,6 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         const bool want_chain =
             !graph->state_plan && lower.chain_stages != nullptr &&
             ins.partition_chain.has_value() && !spec.ordered &&
-            !reduce->topk_hint &&
             TryBuildReduceChainKeys(*ins.partition_chain, spec, input_slots,
                                     agg_in_schema, raw_schema,
                                     /*compound=*/true, &in_keys, &out_keys);
@@ -4343,6 +4749,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                    ins.label, raw_schema, false,
                                                    ins.Completion(id)));
+        RecordOrWireTopKHint(graph, lower.topk_hints, graph->stages.size() - 1,
+                             reduce->topk_hint);
         if (want_chain && !fused && chain_factory) {
           lower.chain_stages->push_back(PendingPartitionChainStage{
               .chain_id = ins.partition_chain->chain_id,
@@ -4467,7 +4875,6 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     const bool want_chain =
         !graph->state_plan && lower.chain_stages != nullptr &&
         ins.partition_chain.has_value() && !spec.ordered &&
-        !reduce->topk_hint &&
         TryBuildReduceChainKeys(*ins.partition_chain, spec, input_slots,
                                 agg_in_schema, agg_schema,
                                 /*compound=*/false, &in_keys, &out_keys);
@@ -4482,6 +4889,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                label, agg_schema, false,
                                                ins.Completion(id)));
+    RecordOrWireTopKHint(graph, lower.topk_hints, graph->stages.size() - 1,
+                         reduce->topk_hint);
     if (want_chain && !fused && chain_factory) {
       lower.chain_stages->push_back(PendingPartitionChainStage{
           .chain_id = ins.partition_chain->chain_id,
@@ -5149,7 +5558,24 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         } else {
           origin_complete = false;
         }
-        streams.push_back(ToInputStream(std::move(cs)));
+        InStream stream = ToInputStream(std::move(cs));
+        if (ins.OrderKeys().empty()) {
+          const size_t ncols = stream.schema.ColumnCount();
+          stream.provably_null_cols.assign(ncols, 0);
+          const vector<size_t>& layout =
+              output_slots ? *output_slots : child_layout;
+          for (size_t c = 0; c < ncols; ++c) {
+            if (!layout.empty() && c >= layout.size()) {
+              continue;
+            }
+            const size_t logical_slot = layout.empty() ? c : layout[c];
+            if (IsProvablyNullHighOutput(code, children[i].producer,
+                                         logical_slot)) {
+              stream.provably_null_cols[c] = 1;
+            }
+          }
+        }
+        streams.push_back(std::move(stream));
       }
       const auto schema =
           output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
@@ -6054,13 +6480,19 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
     standalone_sinks.emplace_back(std::move(sink), &edge);
   }
   vector<PendingPartitionChainStage> chain_stages;
+  vector<PendingTopKHint> topk_hints;
+  vector<PendingDirectTopN> direct_topn;
+  vector<PendingHavingPushdown> having_pushdowns;
   const LowerCtx main{ctx,
                       graph,
                       high,
                       query.transfers.empty() ? nullptr : &tracker,
                       nullptr,
                       frame,
-                      graph->state_plan ? nullptr : &chain_stages};
+                      graph->state_plan ? nullptr : &chain_stages,
+                      &topk_hints,
+                      &direct_topn,
+                      &having_pushdowns};
   RETURN_IF_FAIL(main.Output(&output));
   if (graph->runtime_facts) {
     graph->runtime_facts->FinishLowering();
@@ -6218,6 +6650,7 @@ Status LowerHighImpl(const HighQuery& query, TransactionContext& ctx,
             std::move(output.operators), nullptr);
   graph->output_schema = std::move(output.schema);
   FinalizePartitionChains(graph, chain_stages);
+  FinalizePostChainHints(graph, topk_hints, direct_topn, having_pushdowns);
   HighLowering::FinalizeGraphPasses(query.memory, graph);
   // Re-evaluate the scalar grant exception against each new activation.
   // Pure ungrouped scalar aggregates without DISTINCT/collection state hold

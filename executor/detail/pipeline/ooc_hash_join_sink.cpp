@@ -41,6 +41,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
@@ -69,6 +70,10 @@ struct OocHashJoinContext::DictCodeJoinIndex {
 
   CodecDesc build_codec{};
   bool case_insensitive{false};
+  // Some build key is not und:ci.
+  bool plain_build{false};
+  // Some build key is explicitly binary, which und:ci probes conflict with.
+  bool binary_build{false};
   bool single_source_dict{false};
   std::vector<std::string> entry_storage;
   std::vector<std::string_view> entry_views;
@@ -687,10 +692,11 @@ bool IsDirectStrCol(const TileColumnView& cv) noexcept {
          cv.phys_type.kind == PhysTypeKind::kSlice16 && cv.data != nullptr;
 }
 bool IsTileColAllNull(const TileColumnView& cv) noexcept {
-  return cv.logical_type == Vt::kNull ||
-         cv.phys_type.kind == PhysTypeKind::kNull ||
-         (cv.encoding == TileEncoding::kConst && cv.const_is_null) ||
-         cv.IsAllNull();
+  return !cv.is_heterogeneous &&
+         (cv.logical_type == Vt::kNull ||
+          cv.phys_type.kind == PhysTypeKind::kNull ||
+          (cv.encoding == TileEncoding::kConst && cv.const_is_null) ||
+          cv.IsAllNull());
 }
 size_t RowMemBytes(const Row& r) noexcept {
   return EstimateRowMemoryBytes(r) + sizeof(RowPosition);
@@ -818,24 +824,6 @@ bool ContainsUnmatchableKeyPart(const Value& v) {
   if (v.type == Vt::kStruct) {
     return std::ranges::any_of(v.StructFields(), [](const auto& field) {
       return ContainsUnmatchableKeyPart(field.second);
-    });
-  }
-  return false;
-}
-
-bool ContainsCaseInsensitiveValue(const Value& v) noexcept {
-  if (v.IsNull()) {
-    return false;
-  }
-  if (v.IsCaseInsensitive()) {
-    return true;
-  }
-  if (v.type == Vt::kArray) {
-    return std::ranges::any_of(v.ArrayElements(), ContainsCaseInsensitiveValue);
-  }
-  if (v.type == Vt::kStruct) {
-    return std::ranges::any_of(v.StructFields(), [](const auto& field) {
-      return ContainsCaseInsensitiveValue(field.second);
     });
   }
   return false;
@@ -1136,7 +1124,7 @@ void ComputeJoinTilePartitionHashes(const TileView& tile, const Slots& cols,
         continue;
       }
       if (build_key_ci_out != nullptr && i < build_key_ci_out->size() &&
-          ContainsCaseInsensitiveValue(v)) {
+          HoldsCaseInsensitiveText(v)) {
         (*build_key_ci_out)[i] = 1;
       }
       if (!safe && ContainsUnmatchableKeyPart(v)) {
@@ -1185,6 +1173,8 @@ StatusOr<bool> EvalResidual(const OocHashJoinSpec& spec, const Row& left,
 struct MarkBuildFacts {
   uint64_t build_total_rows{0};
   bool build_has_null_key{false};
+  // Key columns whose index bytes are folded (see FoldedKeysMatch).
+  const std::vector<uint8_t>* key_ci{nullptr};
 };
 
 // Three-valued IN mark of a probe row without a TRUE match: FALSE for an
@@ -1389,6 +1379,143 @@ Status MarkBitUndoable(std::vector<uint8_t>* bits, uint64_t idx,
           static_cast<uint8_t>(1U << (idx & 7U))) != 0;
 }
 
+// One und:ci value folds the index bytes of its whole key column, so untagged
+// 'X' and 'x' can meet in one chain. SQL `=` folds a pair only when either of
+// its two values asks for it, and rejects und:ci against explicit binary.
+StatusOr<bool> FoldedKeyPartMatches(  // NOLINT(misc-no-recursion)
+    const Value& left, const Value& right) {
+  if (left.type != right.type) {
+    return true;
+  }
+  if (left.type == ValueType::kVarChar) {
+    if (HaveConflictingCollations(left, right)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Collation conflict between comparison operands");
+    }
+    return left.IsCaseInsensitive() || right.IsCaseInsensitive() ||
+           left.value.varchar_value == right.value.varchar_value;
+  }
+  const bool is_array = left.type == ValueType::kArray;
+  if (!is_array && left.type != ValueType::kStruct) {
+    return true;
+  }
+  const size_t n =
+      is_array ? left.ArrayElements().size() : left.StructFields().size();
+  if (n !=
+      (is_array ? right.ArrayElements().size() : right.StructFields().size())) {
+    return false;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    ASSIGN_OR_RETURN(
+        bool, same,
+        is_array ? FoldedKeyPartMatches(left.ArrayElements()[i],
+                                        right.ArrayElements()[i])
+                 : FoldedKeyPartMatches(left.StructFields()[i].second,
+                                        right.StructFields()[i].second));
+    if (!same) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Rechecks a build / probe pair whose folded index bytes are equal. As in any
+// conjunction, a key column that differs hides an error raised by another one.
+StatusOr<bool> FoldedKeysMatch(const Spec& spec,
+                               const std::vector<uint8_t>* key_ci,
+                               const Row& build_row, const Row& probe_row) {
+  if (key_ci == nullptr) {
+    return true;
+  }
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  Status failure = Status::kSuccess;
+  for (size_t i = 0; i < key_ci->size() && i < bcols.size(); ++i) {
+    if ((*key_ci)[i] == 0U || bcols[i] >= build_row.Count() ||
+        pcols[i] >= probe_row.Count()) {
+      continue;
+    }
+    const StatusOr<bool> same =
+        FoldedKeyPartMatches(build_row[bcols[i]], probe_row[pcols[i]]);
+    if (!same.HasValue()) {
+      if (failure.ok()) {
+        failure = same.GetStatus();
+      }
+    } else if (!same.Value()) {
+      return false;
+    }
+  }
+  RETURN_IF_FAIL(failure);
+  return true;
+}
+
+// The collation of each text part of a key, in key order. Rows with equal key
+// bytes match, or conflict with, the same probes only when these agree too.
+void AppendKeyFoldTags(const Value& v,  // NOLINT(misc-no-recursion)
+                       std::string* out) {
+  if (v.type == ValueType::kVarChar) {
+    out->push_back(static_cast<char>(v.Collation()));
+  } else if (v.type == ValueType::kArray) {
+    for (const Value& elem : v.ArrayElements()) {
+      AppendKeyFoldTags(elem, out);
+    }
+  } else if (v.type == ValueType::kStruct) {
+    for (const auto& field : v.StructFields()) {
+      AppendKeyFoldTags(field.second, out);
+    }
+  }
+}
+
+// True when some text in `v` names its collation.
+bool HoldsCollatedText(const Value& v) {  // NOLINT(misc-no-recursion)
+  if (v.type == ValueType::kArray) {
+    return std::ranges::any_of(v.ArrayElements(), HoldsCollatedText);
+  }
+  if (v.type == ValueType::kStruct) {
+    return std::ranges::any_of(v.StructFields(), [](const auto& field) {
+      return HoldsCollatedText(field.second);
+    });
+  }
+  return CollationOf(v) != Collation::kNone;
+}
+
+// True when AppendKeyFoldTags would append the same bytes for both values.
+bool SameKeyFoldTags(const Value& a,  // NOLINT(misc-no-recursion)
+                     const Value& b) {
+  const auto holds_text = [](const Value& v) {
+    return v.type == ValueType::kVarChar || v.type == ValueType::kArray ||
+           v.type == ValueType::kStruct;
+  };
+  if (a.type != b.type) {
+    return !holds_text(a) && !holds_text(b);
+  }
+  if (a.type == ValueType::kVarChar) {
+    return a.Collation() == b.Collation();
+  }
+  if (a.type == ValueType::kArray) {
+    return std::ranges::equal(a.ArrayElements(), b.ArrayElements(),
+                              SameKeyFoldTags);
+  }
+  return a.type != ValueType::kStruct ||
+         std::ranges::equal(a.StructFields(), b.StructFields(),
+                            [](const auto& x, const auto& y) {
+                              return SameKeyFoldTags(x.second, y.second);
+                            });
+}
+
+// True when some key column compares under und:ci.
+bool AnyKeyFolds(const std::vector<uint8_t>& key_ci) noexcept {
+  return std::ranges::any_of(key_ci, [](uint8_t ci) { return ci != 0; });
+}
+
+bool KeyMayHoldText(const Row& row, const Slots& cols) noexcept {
+  return std::ranges::any_of(cols, [&](slot_t c) {
+    return c < row.Count() && (row[c].type == ValueType::kVarChar ||
+                               row[c].type == ValueType::kStruct ||
+                               row[c].type == ValueType::kArray);
+  });
+}
+
 struct BuildIdEmitter {
   const JoinCtx::SurrogateDimTable* sdim{nullptr};
   std::vector<uint32_t>* out{nullptr};
@@ -1408,6 +1535,34 @@ struct BuildIdEmitter {
     return raw_ids ? static_cast<uint32_t>(bi) : sdim->IdForBuildRow(bi);
   }
 };
+
+// An existence probe stops at its first match, but whether it matches or
+// conflicts must not depend on the order of the build rows: a tagged probe
+// value also looks at the other keys sharing its folded bytes. The index keeps
+// one of each (IsDuplicateExistenceKey) unless a residual tells rows apart.
+Status CheckRestOfChain(const Spec& spec, const PipelineJoinHashIndex& index,
+                        const std::vector<Row>& build_rows,
+                        const std::vector<uint8_t>* key_ci,
+                        const TileView* build_tile, size_t entry,
+                        const Row& probe_row) {
+  if (entry == kNil || key_ci == nullptr || spec.build_left ||
+      spec.residual_predicate || !AnyKeyFolds(*key_ci) ||
+      std::ranges::none_of(ProbeCols(spec), [&](slot_t c) {
+        return c < probe_row.Count() && HoldsCollatedText(probe_row[c]);
+      })) {
+    return Status::kSuccess;
+  }
+  for (; entry != kNil; entry = index.ChainNext(entry)) {
+    const size_t bi = index.RowIndex(entry);
+    RETURN_IF_FAIL(FoldedKeysMatch(
+                       spec, key_ci,
+                       build_tile ? build_tile->RowAt(static_cast<uint32_t>(bi))
+                                  : build_rows[bi],
+                       probe_row)
+                       .GetStatus());
+  }
+  return Status::kSuccess;
+}
 
 Status StepActiveProbeRow(const OocHashJoinSpec& spec,
                           const PipelineJoinHashIndex& index,
@@ -1437,6 +1592,11 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
     Row candidate;
     if (build_tile) candidate = build_tile->RowAt(static_cast<uint32_t>(bi));
     const Row& brow = build_tile ? candidate : build_rows[bi];
+    ASSIGN_OR_RETURN(bool, keys_match,
+                     FoldedKeysMatch(spec, facts.key_ci, brow, state->row));
+    if (!keys_match) {
+      continue;
+    }
     const Row& left_r = spec.build_left ? brow : state->row;
     const Row& right_r = spec.build_left ? state->row : brow;
     Row residual_combined;
@@ -1461,6 +1621,11 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
          (chunked_skew_mode && TestBit(probe_matched_bits, state->gidx)))) {
       return StatusError(StatusCode::kInvalidArgument,
                          "HashJoin single join matched more than one row");
+    }
+    if (exist || spec.kind == JoinKind::kMark) {
+      RETURN_IF_FAIL(CheckRestOfChain(spec, index, build_rows, facts.key_ci,
+                                      build_tile, state->next_entry,
+                                      state->row));
     }
     state->matched_any = true;
     if (build_matched != nullptr && !build_matched->empty()) {
@@ -2968,6 +3133,8 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
     return Status::kSuccess;
   }
 
+  bool plain_build = use_tuples;  // Tuples hold untagged text only.
+  bool binary_build = false;
   auto read_build_key = [&](size_t bi, bool* is_null, StringSlice* slice_buf,
                             std::string_view* sv_out) -> bool {
     *is_null = false;
@@ -2994,6 +3161,8 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
     if (v.type != btype || v.IsJson() || (!ci && v.IsCaseInsensitive())) {
       return false;
     }
+    plain_build |= !v.IsCaseInsensitive();
+    binary_build |= CollationOf(v) == Collation::kBinary;
     *sv_out = v.value.varchar_value;
     return true;
   };
@@ -3194,6 +3363,8 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
         idx = std::make_shared<OocHashJoinContext::DictCodeJoinIndex>();
         idx->build_codec = build_codec;
         idx->case_insensitive = ci;
+        idx->plain_build = plain_build;
+        idx->binary_build = binary_build;
         idx->single_source_dict = single_source_dict;
         idx->entry_storage = std::move(entries);
         idx->entry_views.reserve(idx->entry_storage.size());
@@ -3449,8 +3620,10 @@ StatusOr<bool> TryProbeDictCodeBatch(
     return false;
   }
   const uint8_t p_coll = CollationTag(pcol.collation);
-  if ((idx.case_insensitive && p_coll == 1) ||
-      (p_coll == 2 && idx.build_codec.collation == 1)) {
+  // Folded entries answer `=` only for pairs in which one side is und:ci.
+  if ((idx.case_insensitive && p_coll != 2 && idx.plain_build) ||
+      (idx.case_insensitive && p_coll == 1) ||
+      (p_coll == 2 && (idx.binary_build || idx.build_codec.collation == 1))) {
     return false;
   }
   const PhysType code_phys = PhysType::DictCode(
@@ -5529,7 +5702,7 @@ void ObserveRowBuildKeyMeta(const Row& row, const Slots& build_cols,
     const slot_t c = build_cols[i];
     if (c >= row.Count() || row[c].IsNull()) {
       has_null_key = has_null_key || !any_null_safe;
-    } else if (ContainsCaseInsensitiveValue(row[c])) {
+    } else if (HoldsCaseInsensitiveText(row[c])) {
       key_ci[i] = 1;
     }
   }
@@ -5616,13 +5789,50 @@ Status BuildHashIndexWithCallback(const Ctx* ctx, const JoinSide& s,
   return Status::kSuccess;
 }
 
+// An existence join only asks whether some build key matches, so one row per
+// key is enough. Keys that share index bytes under different tags are not
+// duplicates: explicit binary conflicts with und:ci probes, untagged does not.
+bool IsDuplicateExistenceKey(const JoinSide& s, const ExtractedJoinKey& k,
+                             std::string_view bytes, const Row& row) {
+  constexpr size_t kMaxChainSteps = 16;
+  const auto& bcols = BuildCols(s.spec);
+  const bool folds = AnyKeyFolds(*s.ci);
+  size_t entry = s.idx->Find(k.hash, k.int_key, bytes);
+  if (s.mode == KeyMode::kInt64) {
+    return entry != kNil;
+  }
+  for (size_t step = 0; entry != kNil && step < kMaxChainSteps; ++step) {
+    const Row& seen = s.rows[s.idx->RowIndex(entry)];
+    const bool same = std::ranges::all_of(bcols, [&](slot_t c) {
+      if (!SameKeyFoldTags(seen[c], row[c])) {
+        return false;
+      }
+      if (!folds) {
+        return true;
+      }
+      // Alike tags cannot conflict, so only a mismatch is left to look for.
+      const StatusOr<bool> match = FoldedKeyPartMatches(seen[c], row[c]);
+      return match.HasValue() && match.Value();
+    });
+    if (same) {
+      return true;
+    }
+    entry = s.idx->ChainNext(entry);
+  }
+  return false;
+}
+
 Status BuildHashIndexFromRows(const Ctx* ctx, const JoinSide& s,
                               std::string* scratch, uint64_t mask = 4095U) {
+  // Folded keys keep every tag in one chain, which an existence probe reads to
+  // the end (CheckRestOfChain); duplicates must not make it long.
+  const bool dedup = s.mode == KeyMode::kBytes && AnyKeyFolds(*s.ci) &&
+                     IsExistenceDedupEligible(s.spec);
   return BuildHashIndexWithCallback(
       ctx, s, scratch,
-      [&](size_t idx, const Row& /*r*/, const ExtractedJoinKey& k,
+      [&](size_t idx, const Row& row, const ExtractedJoinKey& k,
           std::string_view bk) {
-        if (k.valid) {
+        if (k.valid && !(dedup && IsDuplicateExistenceKey(s, k, bk, row))) {
           s.idx->Insert(k.hash, k.int_key, bk, idx);
         }
       },
@@ -5636,7 +5846,7 @@ Status MaybePromoteRowCiAndRebuild(const Ctx* ctx, const JoinSide& s,
   for (size_t i = 0; i < pcols.size() && i < s.ci->size(); ++i) {
     const slot_t c = pcols[i];
     if ((*s.ci)[i] == 0U && c < probe_row.Count() && !probe_row[c].IsNull() &&
-        ContainsCaseInsensitiveValue(probe_row[c])) {
+        HoldsCaseInsensitiveText(probe_row[c])) {
       (*s.ci)[i] = 1;
       promoted = true;
     }
@@ -5670,7 +5880,8 @@ Status StepContextProbe(JoinCtx& jc, bool track_matched, ProbeState& state,
       jc.spec, jc.hash_index, jc.build_rows, jc.build_positions,
       track_matched ? &jc.build_matched : nullptr, false,
       MarkBuildFacts{.build_total_rows = jc.build_total_rows,
-                     .build_has_null_key = jc.build_has_null_key},
+                     .build_has_null_key = jc.build_has_null_key,
+                     .key_ci = &jc.build_key_ci},
       nullptr, nullptr, &state, out, max_rows, SideOf(jc).tile, id_emitter);
 }
 
@@ -5725,7 +5936,10 @@ bool ProbeMayPromoteCollation(const OocHashJoinSpec& spec,
     const auto slot = keys[i];
     if (slot >= schema.ColumnCount()) return true;
     const auto& col = schema.GetColumn(slot);
-    if (col.Type() != ValueType::kVarChar) continue;
+    if (col.Type() != ValueType::kVarChar && col.Type() != ValueType::kStruct &&
+        col.Type() != ValueType::kArray) {
+      continue;
+    }
     if (col.GetCollation() != 0 || !source.EmitsUncollatedVarchar(slot) ||
         std::ranges::any_of(ops, [](const auto& op) {
           return op->BlocksRuntimeFilterPushdown();
@@ -9691,10 +9905,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       if (entry == kNil) {
         continue;
       }
-      const bool has_varchar = std::ranges::any_of(bcols, [&](slot_t c) {
-        return c < row.Count() && row[c].type == ValueType::kVarChar;
-      });
-      if (!has_varchar && !claim(entry)) continue;
+      // The domain folds text, so one entry can stand for distinct keys.
+      if (!KeyMayHoldText(row, bcols) && !claim(entry)) continue;
       ++w->semi_build_rows_kept;
     }
     const size_t rb = RowMemBytes(row);
@@ -10306,9 +10518,7 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
         if (entry == kNil) {
           continue;
         }
-        dedup_exact = std::ranges::any_of(build_cols, [&](slot_t c) {
-          return c < row.Count() && row[c].type == ValueType::kVarChar;
-        });
+        dedup_exact = KeyMayHoldText(row, build_cols);
         // Domain membership still filters keys, but rows sharing a key
         // can disagree on the residual, including after a spill.
         if (!dedup_exact && !join_ctx_->spec.residual_predicate) {
@@ -10326,12 +10536,18 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
           semi_seen_keys_ = std::make_unique<PipelineJoinHashIndex>();
           semi_seen_keys_->Init(KeyMode::kBytes, 0);
         }
-        const ExtractedJoinKey sk =
+        ExtractedJoinKey sk =
             ExtractJoinKey(row, build_cols, KeyMode::kBytes, ValueType::kInt64,
                            &key_scratch_, ns, join_ctx_->any_null_safe);
         if (!sk.valid) {
           continue;
         }
+        for (const slot_t c : build_cols) {
+          if (c < row.Count()) {
+            AppendKeyFoldTags(row[c], &key_scratch_);
+          }
+        }
+        sk.hash = HashBytesKey(key_scratch_);
         if (semi_seen_keys_->Find(sk.hash, 0, key_scratch_) != kNil) {
           ++join_ctx_->semi_duplicate_keys_pruned;
           continue;
@@ -10582,13 +10798,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       rf_builder.Reserve(jc.build_rows.size());
     }
     uint64_t dedup_dropped = 0;
+    const JoinSide side = SideOf(jc);
     RETURN_IF_FAIL(BuildHashIndexWithCallback(
-        ctx, SideOf(jc), &key_scratch_,
+        ctx, side, &key_scratch_,
         [&](size_t idx, const Row& row, const ExtractedJoinKey& k,
             std::string_view bk) {
           if (k.valid) {
-            if (dedup_existence &&
-                jc.hash_index.Find(k.hash, k.int_key, bk) != kNil) {
+            if (dedup_existence && IsDuplicateExistenceKey(side, k, bk, row)) {
               ++dedup_dropped;
               return;
             }
@@ -11575,7 +11791,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   ooc::PartitionState slice;
   [[nodiscard]] MarkBuildFacts Facts() const noexcept {
     return {.build_total_rows = build_total_rows,
-            .build_has_null_key = build_has_null_key};
+            .build_has_null_key = build_has_null_key,
+            .key_ci = &slice_key_ci};
   }
   JoinSide Side() noexcept {
     return {.spec = *spec,

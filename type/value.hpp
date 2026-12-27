@@ -875,6 +875,9 @@ Value::ValueStorage::NumericValueProxy::Owner() noexcept {
                                          offsetof(ValueStorage, numeric_value));
 }
 
+[[nodiscard]] std::string CanonicalArrayElementType(std::string_view raw,
+                                                    size_t depth = 0);
+
 [[nodiscard]] std::string FormatDoubleShortest(double value);
 
 }  // namespace tinylamb

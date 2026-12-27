@@ -115,7 +115,8 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
       const std::string inner = type.substr(6, close - 6);
       const std::string actual = Upper(value.ArrayElementSqlType());
       if (!actual.empty() &&
-          CanonicalSqlElem(actual) != CanonicalSqlElem(inner)) {
+          CanonicalSqlElem(actual) != CanonicalSqlElem(inner) &&
+          Value::Array({}, actual) != Value::Array({}, inner)) {
         return StatusError(StatusCode::kInvalidArgument, kMismatchMsg);
       }
       std::vector<Value> coerced_elements;

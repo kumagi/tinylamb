@@ -207,25 +207,6 @@ Status CheckStoreAlive(SpillStore* store,
   return asc ? u : ~u;
 }
 
-[[nodiscard]] inline int CompareFoldedVarChar(std::string_view lhs, bool lhs_ci,
-                                              std::string_view rhs,
-                                              bool rhs_ci) noexcept {
-  if (!lhs_ci && !rhs_ci) {
-    return lhs.compare(rhs);
-  }
-  const size_t n = std::min(lhs.size(), rhs.size());
-  for (size_t i = 0; i < n; ++i) {
-    const auto lc =
-        static_cast<unsigned char>(lhs_ci ? AsciiToLower(lhs[i]) : lhs[i]);
-    const auto rc =
-        static_cast<unsigned char>(rhs_ci ? AsciiToLower(rhs[i]) : rhs[i]);
-    if (lc != rc) {
-      return lc < rc ? -1 : 1;
-    }
-  }
-  return lhs.size() == rhs.size() ? 0 : (lhs.size() < rhs.size() ? -1 : 1);
-}
-
 [[nodiscard]] KeyPreviewKind EncodeKeyPreview(const Value& v, bool asc,
                                               bool ignore_coll, bool fold_ci,
                                               Collation key_coll,
@@ -306,6 +287,14 @@ Status CheckStoreAlive(SpillStore* store,
         fold && CollationOf(lhs) == Collation::kCaseInsensitive,
         rhs.value.varchar_value,
         fold && CollationOf(rhs) == Collation::kCaseInsensitive);
+    return order.Ascending() ? raw : -raw;
+  }
+  if (key.ignore_collation_tags && !key.fold_ci_values &&
+      lhs.type == rhs.type &&
+      (lhs.type == ValueType::kStruct || lhs.type == ValueType::kArray)) {
+    // CompareForOrderBy orders nested text by raw bytes; `fold_ci_values`
+    // folds each nested text by its own tag, which is what order.Compare does.
+    const int raw = CompareForOrderBy(lhs, rhs);
     return order.Ascending() ? raw : -raw;
   }
   return order.Compare(lhs, rhs);
@@ -2078,6 +2067,23 @@ void ExternalSorter::Reset() noexcept {
     grant_cache_->ReleaseAll();
   }
   op_budget_cache_.ReleaseAll();
+}
+
+Status ExternalSorter::MergeKeyOrders(std::span<const SortKeyOrder> orders,
+                                      size_t offset) {
+  if (offset > key_orders_.size() ||
+      orders.size() > key_orders_.size() - offset) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "sort key count mismatch when merging domains");
+  }
+  for (size_t i = 0; i < orders.size(); ++i) {
+    if (options_.keys[offset + i].ignore_collation_tags ||
+        options_.keys[offset + i].fold_ci_values) {
+      continue;
+    }
+    RETURN_IF_FAIL(key_orders_[offset + i].Merge(orders[i]));
+  }
+  return Status::kSuccess;
 }
 
 Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,

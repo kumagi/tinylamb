@@ -57,6 +57,9 @@ ValueType StaticResultValueType(const Expression& expr, const Schema& sc) {
       if (fn.FuncName() == "collate" && !fn.Args().empty() && fn.Args()[0]) {
         return StaticResultValueType(fn.Args()[0], sc);
       }
+      if (fn.FuncId() == ScalarFunctionId::kInternalStructJson) {
+        return VT::kStruct;
+      }
     }
     const auto* const it = std::ranges::find(
         kMap, expr->ResultType(sc).GetType(), &std::pair<TT, VT>::first);

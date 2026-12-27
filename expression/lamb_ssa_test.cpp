@@ -1,0 +1,507 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "expression/lamb_ssa.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "common/hash.hpp"
+#include "common/parallel_work.hpp"
+#include "common/random_string.hpp"
+#include "common/test_util.hpp"
+#include "expression/exact_sum.hpp"
+#include "expression/in_expression.hpp"
+#include "expression/lamb_ssa_codegen.hpp"
+#include "expression/phys_type.hpp"
+
+namespace tinylamb {
+namespace {
+
+struct SsaIrDumpCapture {
+  std::filesystem::path dir;
+  ScopedEnvVar dump_env;
+  ScopedEnvVar opt_env;
+  ScopedEnvVar tier_env;
+
+  static std::filesystem::path MakeDir() {
+    DrainBackgroundTasksForTest();
+    auto p = std::filesystem::temp_directory_path() /
+             ("lamb-ssa-test-" + RandomString());
+    std::filesystem::create_directories(p);
+    return p;
+  }
+
+  SsaIrDumpCapture()
+      : dir(MakeDir()),
+        dump_env("TINYLAMB_JIT_DUMP_DIR", dir.string().c_str()),
+        opt_env("TINYLAMB_JIT_DISABLE_OPT", "0"),
+        tier_env("TINYLAMB_JIT_TIER", nullptr) {}
+
+  ~SsaIrDumpCapture() {
+    DrainBackgroundTasksForTest();
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+  }
+
+  [[nodiscard]] std::string ReadSingleLl(std::string_view tag_prefix) const {
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+      const auto name = entry.path().filename().string();
+      if (!name.starts_with(tag_prefix) || !name.ends_with(".ll") ||
+          name.ends_with(".pre.ll")) {
+        continue;
+      }
+      std::ifstream ifs(entry.path());
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      return oss.str();
+    }
+    return {};
+  }
+};
+
+TEST(LambSsaTest, VerifierRejectsMalformedPrograms) {
+  LambSsaProgram empty;
+  EXPECT_FALSE(VerifyLambSsa(empty).ok());
+
+  LambSsaBuilder b("bad_alias", SsaType::Void());
+  (void)b.AddParam(SsaParam{.name = "p", .type = SsaType::Ptr(/*alias=*/7)});
+  b.Return();
+  EXPECT_FALSE(VerifyLambSsa(b.Program()).ok());
+
+  LambSsaBuilder bad_tile("bad_tile", SsaType::Void());
+  const SsaValueId z = bad_tile.ConstI64(0);
+  const SsaValueId n = bad_tile.ConstI64(100);
+  auto lh = bad_tile.BeginLoop(SsaRegionKind::kLoopTile, "t", z, n, {}, 1,
+                               /*tile_rows=*/10);
+  bad_tile.EndLoop(lh, {});
+  bad_tile.Return();
+  EXPECT_FALSE(VerifyLambSsa(bad_tile.Program()).ok());
+
+  LambSsaBuilder bad_amac("bad_amac", SsaType::Void());
+  const SsaValueId az = bad_amac.ConstI64(0);
+  const SsaValueId an = bad_amac.ConstI64(16);
+  auto ah =
+      bad_amac.BeginAmac("am", az, an, /*ring_size=*/1, /*num_stages=*/1, {});
+  bad_amac.EndAmac(ah, {});
+  bad_amac.Return();
+  EXPECT_FALSE(VerifyLambSsa(bad_amac.Program()).ok());
+}
+
+TEST(LambSsaTest, LatticeFoldGvnDceLicmAndErrorSink) {
+  LambSsaBuilder b("opt_passes", SsaType::I64());
+  const uint8_t a_in = b.AddAliasDomain("in", /*readonly=*/true);
+  const SsaValueId p_in = b.AddParam(SsaParam{.name = "in",
+                                              .type = SsaType::Ptr(a_in),
+                                              .noalias = true,
+                                              .readonly = true});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId zero = b.ConstI64(0);
+  const SsaValueId c10 = b.ConstI64(10);
+  const SsaValueId c20 = b.ConstI64(20);
+  const SsaValueId safe_sum = b.Add(c10, c20, SsaCheckMode::kCheckedOvf);
+
+  auto lh = b.BeginLoop(SsaRegionKind::kLoopVec, "scan", zero, p_n,
+                        std::array{zero}, /*lanes=*/1);
+  const SsaValueId inv_a = b.Add(safe_sum, b.ConstI64(5));
+  const SsaValueId inv_b = b.Add(b.ConstI64(5), safe_sum);
+  const SsaValueId dead = b.Mul(inv_a, b.ConstI64(7));
+  (void)dead;
+  const SsaValueId v = b.LoadAt(p_in, lh.iv, SsaType::I64());
+  const SsaValueId scaled = b.Mul(v, b.ConstI64(8));
+  const SsaValueId scaled2 = b.Mul(b.ConstI64(16), v);
+  const SsaValueId err_flag = b.ConstBool(false);
+  (void)b.Emit(SsaOp::kErrorBarrier, SsaType::Void(),
+               std::array{err_flag, b.ConstI64(-1)}, 0,
+               static_cast<uint32_t>(StageProgram::BarrierMode::kPerLane));
+  const SsaValueId acc1 = b.Add(lh.carried[0], b.Add(scaled, scaled2));
+  const SsaValueId acc2 = b.Add(acc1, b.Add(inv_a, inv_b));
+  const auto outs = b.EndLoop(lh, std::array{acc2});
+  b.Return(outs[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  ASSERT_TRUE(VerifyLambSsa(prog).ok());
+
+  const auto st = OptimizeLambSsa(prog);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().ovf_checks_elided, 1U);
+  EXPECT_GE(st.Value().constants_folded, 1U);
+  EXPECT_GE(st.Value().strength_reduced, 2U);
+  EXPECT_GE(st.Value().gvn_eliminated, 1U);
+  EXPECT_GE(st.Value().dce_eliminated, 1U);
+  EXPECT_GE(st.Value().hoisted_licm, 1U);
+  EXPECT_EQ(st.Value().error_barriers_sunk, 1U);
+  EXPECT_FALSE(ExplainLambSsa(prog).empty());
+}
+
+TEST(LambSsaTest, MicroBufferDecoupledFusionPassAndExecution) {
+  LambSsaBuilder b("mbuf_probe_sum", SsaType::I64(), "tl_mbuf");
+  const uint8_t a_keys = b.AddAliasDomain("keys", /*readonly=*/true);
+  const uint8_t a_tbl = b.AddAliasDomain("tbl", /*readonly=*/true);
+  const SsaValueId p_keys = b.AddParam(SsaParam{.name = "keys",
+                                                .type = SsaType::Ptr(a_keys),
+                                                .noalias = true,
+                                                .readonly = true});
+  const SsaValueId p_tbl = b.AddParam(SsaParam{.name = "tbl",
+                                               .type = SsaType::Ptr(a_tbl),
+                                               .noalias = true,
+                                               .readonly = true});
+  const SsaValueId p_mask =
+      b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+
+  const SsaValueId zero = b.ConstI64(0);
+  const SsaValueId c_tile = b.ConstI64(256);
+  auto tile = b.BeginLoop(SsaRegionKind::kLoopTile, "tile", zero, p_n,
+                          std::array{zero}, /*lanes=*/1, /*tile_rows=*/256);
+  const SsaValueId tend_raw = b.Add(tile.iv, c_tile, SsaCheckMode::kNuw);
+  const SsaValueId tend =
+      b.Select(b.ICmp(SsaCmpPred::kULt, tend_raw, p_n), tend_raw, p_n);
+
+  auto inner = b.BeginLoop(SsaRegionKind::kLoopVec, "probe", tile.iv, tend,
+                           std::array{tile.carried[0]}, /*lanes=*/1);
+  const SsaValueId key = b.LoadAt(p_keys, inner.iv, SsaType::I64());
+  const SsaValueId h = b.HashInt64(key);
+  const SsaValueId slot = b.And(h, p_mask);
+  const SsaValueId slot_ptr = b.Gep(p_tbl, slot, 8);
+  b.Prefetch(slot_ptr, /*for_write=*/false, /*locality=*/1);
+  const SsaValueId val = b.Load(slot_ptr, SsaType::I64());
+  const SsaValueId next_sum = b.Add(inner.carried[0], val);
+  const auto inner_out = b.EndLoop(inner, std::array{next_sum});
+  const auto tile_out = b.EndLoop(tile, std::array{inner_out[0]});
+  b.Return(tile_out[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  LambSsaOptOptions opts;
+  opts.target_vec_lanes_64 = 4;
+
+  const auto st = OptimizeLambSsa(prog, opts);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_EQ(st.Value().micro_buffers_inserted, 1U);
+  EXPECT_TRUE(prog.is_explicit_simd);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  SsaIrDumpCapture dump;
+  auto mod = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
+                                  "mbuf_probe", opts);
+  ASSERT_TRUE(mod.Valid());
+  using Fn = int64_t (*)(const int64_t*, const int64_t*, int64_t, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("mbuf_probe_sum"));
+  ASSERT_NE(fn, nullptr);
+
+  constexpr int64_t kMask = 1023;
+  std::vector<int64_t> tbl(kMask + 1);
+  for (int64_t i = 0; i <= kMask; ++i) tbl[i] = i * 17 - 5;
+
+  for (const int64_t n :
+       {0LL, 1LL, 3LL, 7LL, 64LL, 255LL, 256LL, 257LL, 1031LL}) {
+    std::vector<int64_t> keys(static_cast<size_t>(n));
+    int64_t expected = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      keys[static_cast<size_t>(i)] = (i * 1315423911LL) ^ 0x55AA55AA55AA55AALL;
+      const uint64_t h_ref =
+          HashUint64(static_cast<uint64_t>(keys[static_cast<size_t>(i)]));
+      expected +=
+          tbl[static_cast<size_t>(h_ref & static_cast<uint64_t>(kMask))];
+    }
+    EXPECT_EQ(fn(keys.data(), tbl.data(), kMask, n), expected) << "n=" << n;
+  }
+
+  const std::string ll = dump.ReadSingleLl("mbuf_probe");
+  ASSERT_FALSE(ll.empty());
+  EXPECT_NE(ll.find("<4 x i64>"), std::string::npos);
+  EXPECT_NE(ll.find("!alias.scope"), std::string::npos);
+  EXPECT_NE(ll.find("!noalias"), std::string::npos);
+}
+
+TEST(LambSsaTest, AmacStateMachineInterleavedLookupParity) {
+  LambSsaBuilder b("amac_lookup_sum", SsaType::I64(), "tl_amac");
+  const uint8_t a_keys = b.AddAliasDomain("keys", /*readonly=*/true);
+  const uint8_t a_tbl = b.AddAliasDomain("tbl", /*readonly=*/true);
+  const uint8_t a_ring_slot = b.AddAliasDomain("ring_slot", /*readonly=*/false);
+  const SsaValueId p_keys = b.AddParam(SsaParam{.name = "keys",
+                                                .type = SsaType::Ptr(a_keys),
+                                                .noalias = true,
+                                                .readonly = true});
+  const SsaValueId p_tbl = b.AddParam(SsaParam{.name = "tbl",
+                                               .type = SsaType::Ptr(a_tbl),
+                                               .noalias = true,
+                                               .readonly = true});
+  const SsaValueId p_mask =
+      b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+
+  const SsaValueId ring = b.AllocaScratch(SsaType::I64(), 8, a_ring_slot);
+  const SsaValueId zero = b.ConstI64(0);
+  const SsaValueId ring_mask = b.ConstI64(7);
+
+  auto am = b.BeginAmac("probe2", zero, p_n, /*ring_size=*/8, /*num_stages=*/2,
+                        std::array{zero});
+  b.SetRegion(am.stages[0]);
+  {
+    const SsaValueId row = am.stage_ivs[0];
+    const SsaValueId key = b.LoadAt(p_keys, row, SsaType::I64());
+    const SsaValueId h = b.HashInt64(key);
+    const SsaValueId slot = b.And(h, p_mask);
+    const SsaValueId rpos = b.And(row, ring_mask);
+    b.StoreAt(ring, rpos, slot);
+    b.Prefetch(b.Gep(p_tbl, slot, 8), /*for_write=*/false, /*locality=*/1);
+    b.Yield({});
+  }
+  b.SetRegion(am.stages[1]);
+  {
+    const SsaValueId row = am.stage_ivs[1];
+    const SsaValueId rpos = b.And(row, ring_mask);
+    const SsaValueId slot = b.LoadAt(ring, rpos, SsaType::I64());
+    const SsaValueId val = b.LoadAt(p_tbl, slot, SsaType::I64());
+    const SsaValueId next_sum = b.Add(am.carried[0], val);
+    b.Yield(std::array{next_sum});
+  }
+  const auto out = b.EndAmac(am, std::array{am.carried[0]});
+  b.Return(out[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  ASSERT_TRUE(VerifyLambSsa(prog).ok());
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  SsaIrDumpCapture dump;
+  auto mod = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
+                                  "amac_lookup");
+  ASSERT_TRUE(mod.Valid());
+  using Fn = int64_t (*)(const int64_t*, const int64_t*, int64_t, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("amac_lookup_sum"));
+  ASSERT_NE(fn, nullptr);
+
+  constexpr int64_t kMask = 4095;
+  std::vector<int64_t> tbl(kMask + 1);
+  for (int64_t i = 0; i <= kMask; ++i) tbl[i] = (i * 31) ^ 0x1234;
+
+  for (const int64_t n : {0LL, 1LL, 3LL, 7LL, 8LL, 9LL, 16LL, 17LL, 1025LL}) {
+    std::vector<int64_t> keys(static_cast<size_t>(n));
+    int64_t expected = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      keys[static_cast<size_t>(i)] = i * 97 - 12345;
+      const uint64_t h_ref =
+          HashUint64(static_cast<uint64_t>(keys[static_cast<size_t>(i)]));
+      expected +=
+          tbl[static_cast<size_t>(h_ref & static_cast<uint64_t>(kMask))];
+    }
+    EXPECT_EQ(fn(keys.data(), tbl.data(), kMask, n), expected) << "n=" << n;
+  }
+
+  const std::string ll = dump.ReadSingleLl("amac_lookup");
+  ASSERT_FALSE(ll.empty());
+  EXPECT_NE(ll.find("llvm.prefetch"), std::string::npos);
+}
+
+TEST(LambSsaTest, BitcodeRuntimeInliningSliceEq) {
+  if (!LambSsaJitEnabled() || !LambSsaHasRuntimeBitcode()) {
+    GTEST_SKIP() << "LLVM JIT or runtime bitcode disabled on this toolchain";
+  }
+
+  LambSsaBuilder b("bc_slice_filter", SsaType::I64(), "tl_bc");
+  const uint8_t a_lhs = b.AddAliasDomain("lhs", /*readonly=*/true);
+  const uint8_t a_rhs = b.AddAliasDomain("rhs", /*readonly=*/true);
+  const uint8_t a_out = b.AddAliasDomain("out", /*readonly=*/false);
+  const SsaValueId p_lhs = b.AddParam(SsaParam{.name = "lhs",
+                                               .type = SsaType::Ptr(a_lhs),
+                                               .noalias = true,
+                                               .readonly = true});
+  const SsaValueId p_rhs = b.AddParam(SsaParam{.name = "rhs",
+                                               .type = SsaType::Ptr(a_rhs),
+                                               .noalias = true,
+                                               .readonly = true});
+  const SsaValueId p_out = b.AddParam(SsaParam{.name = "out",
+                                               .type = SsaType::Ptr(a_out),
+                                               .noalias = true,
+                                               .writeonly = true});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+
+  const uint32_t spec_eq = b.AddCallSpec(SsaExternalCallSpec{
+      .name = "TinylambBcSliceEq",
+      .fallback_name = "",
+      .ret_type = SsaType::U64(),
+      .arg_types = {SsaType::Ptr(), SsaType::Ptr()},
+      .is_bc = true,
+      .readonly = true,
+      .readonly_args = {},
+      .nonnull_args = {},
+  });
+
+  const SsaValueId zero = b.ConstI64(0);
+  auto lh = b.BeginLoop(SsaRegionKind::kLoopVec, "eq", zero, p_n,
+                        std::array{zero}, /*lanes=*/1);
+  const SsaValueId l_ptr = b.Gep(p_lhs, lh.iv, sizeof(StringSlice));
+  const SsaValueId r_ptr = b.Gep(p_rhs, lh.iv, sizeof(StringSlice));
+  const SsaValueId eq = b.CallBc(spec_eq, std::array{l_ptr, r_ptr});
+  const SsaValueId is_eq = b.ICmp(SsaCmpPred::kNe, eq, zero);
+  auto ih = b.BeginIf("hit", is_eq, std::array{SsaType::I64()});
+  b.StoreAt(p_out, lh.carried[0], lh.iv);
+  const SsaValueId next_c =
+      b.Add(lh.carried[0], b.ConstI64(1), SsaCheckMode::kNuw);
+  b.BeginElse(ih, std::array{next_c});
+  const auto cur_after = b.EndIf(ih, std::array{lh.carried[0]});
+  const auto res = b.EndLoop(lh, std::array{cur_after[0]});
+  b.Return(res[0]);
+
+  SsaIrDumpCapture dump;
+  auto mod = CompileLambSsaModule(
+      std::move(b).Finish(), jit_detail::JitCompileTier::kTierA, "bc_slice");
+  ASSERT_TRUE(mod.Valid());
+  using Fn =
+      int64_t (*)(const StringSlice*, const StringSlice*, int64_t*, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("bc_slice_filter"));
+  ASSERT_NE(fn, nullptr);
+
+  auto make_slice = [](const std::string& s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+  const std::vector<std::string> left_s = {
+      "alpha", "beta", "longer_string_exceeding_12_bytes_a", "same",
+      "longer_string_exceeding_12_bytes_b"};
+  const std::vector<std::string> right_s = {
+      "alpha", "BETA", "longer_string_exceeding_12_bytes_a", "diff",
+      "longer_string_exceeding_12_bytes_c"};
+  std::vector<StringSlice> lhs(left_s.size()), rhs(right_s.size());
+  for (size_t i = 0; i < left_s.size(); ++i) {
+    lhs[i] = make_slice(left_s[i]);
+    rhs[i] = make_slice(right_s[i]);
+  }
+  std::vector<int64_t> matched(left_s.size(), -1);
+
+  const int64_t cnt = fn(lhs.data(), rhs.data(), matched.data(),
+                         static_cast<int64_t>(lhs.size()));
+
+  ASSERT_EQ(cnt, 2);
+  EXPECT_EQ(matched[0], 0);
+  EXPECT_EQ(matched[1], 2);
+
+  const std::string ll = dump.ReadSingleLl("bc_slice");
+  ASSERT_FALSE(ll.empty());
+  EXPECT_EQ(ll.find("call i64 @TinylambBcSliceEq"), std::string::npos)
+      << "Expected TinylambBcSliceEq to be fully inlined:\n"
+      << ll;
+}
+
+TEST(LambSsaTest, ExplicitSimdCompressStoreParity) {
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  LambSsaBuilder b("simd_filter_i64", SsaType::I64(), "tl_simd");
+  const uint8_t a_in = b.AddAliasDomain("in", /*readonly=*/true);
+  const uint8_t a_out = b.AddAliasDomain("out", /*readonly=*/false);
+  const SsaValueId p_in = b.AddParam(SsaParam{.name = "in",
+                                              .type = SsaType::Ptr(a_in),
+                                              .noalias = true,
+                                              .readonly = true});
+  const SsaValueId p_out = b.AddParam(SsaParam{.name = "out",
+                                               .type = SsaType::Ptr(a_out),
+                                               .noalias = true,
+                                               .writeonly = true});
+  const SsaValueId p_thr =
+      b.AddParam(SsaParam{.name = "thr", .type = SsaType::I64()});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+
+  const SsaValueId zero = b.ConstI64(0);
+  const SsaValueId vec_n = b.And(p_n, b.ConstI64(~3LL));
+  const SsaValueId thr4 = b.Splat(p_thr, 4);
+  auto vl = b.BeginLoop(SsaRegionKind::kLoopVec, "v4", zero, vec_n,
+                        std::array{zero}, /*lanes=*/4, /*tile_rows=*/0,
+                        /*trip_hint=*/256);
+  const SsaValueId v = b.LoadAt(p_in, vl.iv, SsaType::I64(4));
+  const SsaValueId mask = b.ICmp(SsaCmpPred::kSGt, v, thr4);
+  const SsaValueId next_cur = b.CompressStore(p_out, vl.carried[0], v, mask);
+  const auto v_out = b.EndLoop(vl, std::array{next_cur});
+  b.Return(v_out[0]);
+
+  SsaIrDumpCapture dump;
+  auto mod = CompileLambSsaModule(
+      std::move(b).Finish(), jit_detail::JitCompileTier::kTierA, "simd_filt");
+  ASSERT_TRUE(mod.Valid());
+  using Fn = int64_t (*)(const int64_t*, int64_t*, int64_t, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("simd_filter_i64"));
+  ASSERT_NE(fn, nullptr);
+
+  std::vector<int64_t> in(64);
+  std::vector<int64_t> expected;
+  for (int64_t i = 0; i < 64; ++i) {
+    in[static_cast<size_t>(i)] = (i * 13) % 29 - 10;
+    if (in[static_cast<size_t>(i)] > 5) {
+      expected.push_back(in[static_cast<size_t>(i)]);
+    }
+  }
+  std::vector<int64_t> out(64, 0);
+
+  const int64_t cnt = fn(in.data(), out.data(), 5, 64);
+
+  ASSERT_EQ(cnt, static_cast<int64_t>(expected.size()));
+  out.resize(static_cast<size_t>(cnt));
+  EXPECT_EQ(out, expected);
+
+  const std::string ll = dump.ReadSingleLl("simd_filt");
+  ASSERT_FALSE(ll.empty());
+  EXPECT_NE(ll.find("<4 x i64>"), std::string::npos);
+  EXPECT_NE(ll.find("llvm.loop.estimated_trip_count"), std::string::npos);
+}
+
+TEST(LambSsaTest, InternalHelperConstTableAndReturn2) {
+  LambSsaBuilder b("pair_lookup", SsaType::I64(), "pair_lookup");
+  const uint32_t tbl_idx =
+      b.AddConstTable("scale_tbl", std::vector<uint32_t>{3U, 7U, 11U, 19U});
+
+  LambSsaBuilder hb("scale_pair", SsaType::I64(), "scale_pair");
+  hb.Program().return_type2 = SsaType::I64();
+  hb.Program().is_internal = true;
+  hb.Program().no_inline = true;
+  hb.Program().preserve_most = true;
+  const SsaValueId h_idx =
+      hb.AddParam(SsaParam{.name = "idx", .type = SsaType::I64()});
+  const SsaValueId h_val =
+      hb.AddParam(SsaParam{.name = "val", .type = SsaType::I64()});
+  const SsaValueId tp = hb.ConstTablePtr(tbl_idx);
+  const SsaValueId factor =
+      hb.ZExt(hb.LoadAt(tp, h_idx, SsaType::U32(), 4), SsaType::I64());
+  hb.Return2(hb.Mul(h_val, factor), hb.Add(h_val, factor));
+  const uint32_t h_fn = b.AddHelper(std::move(hb).Finish());
+
+  const SsaValueId p_idx =
+      b.AddParam(SsaParam{.name = "idx", .type = SsaType::I64()});
+  const SsaValueId p_val =
+      b.AddParam(SsaParam{.name = "val", .type = SsaType::I64()});
+  const SsaValueId r0 = b.CallInternal(h_fn, std::array{p_idx, p_val});
+  const SsaValueId r1 = b.RegionResult(r0, 1, SsaType::I64());
+  b.Return(b.Add(r0, r1));
+
+  auto mod = CompileLambSsaModule(
+      std::move(b).Finish(), jit_detail::JitCompileTier::kTierA, "pair_tbl");
+  ASSERT_TRUE(mod.Valid());
+  using Fn = int64_t (*)(int64_t, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("pair_lookup"));
+  ASSERT_NE(fn, nullptr);
+
+  EXPECT_EQ(fn(0, 10), 30 + 13);
+  EXPECT_EQ(fn(2, 5), 55 + 16);
+  EXPECT_EQ(fn(3, 4), 76 + 23);
+}
+
+}  // namespace
+}  // namespace tinylamb

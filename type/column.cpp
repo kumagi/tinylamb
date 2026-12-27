@@ -17,6 +17,7 @@
 #include "common/fulltext_analyzer.hpp"
 #include "common/hash.hpp"
 #include "common/string_util.hpp"
+#include "type/collation.hpp"
 #include "type/numeric.hpp"
 #include "type/vector.hpp"
 
@@ -380,10 +381,6 @@ Status CoercePart(const Column& part, const std::string& owner, Value* v) {
     return InvArg("cannot coerce " + std::string(ValueTypeToString(v->type)) +
                   " to " + part.RuntimeSqlTypeName() + " in column " + owner);
   }
-  if (!v->IsNull() && !part.HasNestedType() && part.Type() == VT::kVarChar &&
-      v->type == VT::kVarChar && !v->IsJson() && part.GetCollation() != 0) {
-    v->SetCollation(part.GetCollation());
-  }
   return Status::kSuccess;
 }
 
@@ -428,6 +425,10 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
   }
   if (HasNestedType()) {
     return CoerceNestedValue(value);
+  }
+  if ((type_ == VT::kArray || type_ == VT::kStruct) && value->type == type_) {
+    // No part is declared, so a stored tag would only make rows disagree.
+    return StripNestedCollations(value);
   }
   if (IsVector()) {
     if (value->IsVector()) {
@@ -552,6 +553,12 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
                     " has maximum length " + std::to_string(max_length_) +
                     " but got a value with length " + std::to_string(len));
     }
+  }
+  if (type_ == VT::kVarChar && value->type == VT::kVarChar &&
+      !value->IsJson()) {
+    // The declared collation replaces the one the expression carried, so a
+    // stored value never folds in a column whose schema says it is binary.
+    value->SetCollation(collation_);
   }
   return Status::kSuccess;
 }

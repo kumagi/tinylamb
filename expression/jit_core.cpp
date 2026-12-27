@@ -11,6 +11,10 @@
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/MemoryBuffer.h>
+#ifdef TINYLAMB_HAS_RUNTIME_BC
+#include "jit_runtime_bc_data.hpp"
+#endif
 #include <llvm/Support/Memory.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/SmallVectorMemoryBuffer.h>
@@ -587,20 +591,116 @@ CachedEnvByte g_prefer_vector_width_env{"TINYLAMB_JIT_PREFER_VECTOR_WIDTH",
                                         &ReadPreferVectorWidthEnv};
 
 #ifdef TINYLAMB_HAS_LLVM
-// Lean middle-end pipeline for Tier A (M5/M11/G3): simplifies explicit-SIMD
-// kernels (whose `!alias.scope`/`!noalias` metadata is emitted directly on
-// `outer` without an `alwaysinline` trampoline) without running LoopVectorize
-// or SLPVectorize. Runs `simple-loop-unswitch<nontrivial>` + `licm` plus
-// post-LICM `instcombine` and `dse` so invariant null/alignment/pointer checks
-// hoist cleanly out of hot loops. Using PassBuilder's textual parser avoids
-// pass-constructor drift across LLVM 21+; `no-verify-fixpoint` matches
-// `default<O2>` because textual `instcombine` defaults to verifying a
-// 1-iteration fixpoint via fatal error.
-inline constexpr llvm::StringLiteral kTierAPipeline =
-    "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
-    "simplifycfg,loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,"
-    "licm),instcombine<no-verify-fixpoint>,dse,adce,simplifycfg)";
+// Lean middle-end pipelines for Tier A (M5/M11/A7-1):
+//  - `kTierAVecPipeline` (explicit-SIMD & grouped-agg kernels): links/inlines
+//    any `.bc` helpers, runs reassociate + unswitch + LICM + loop-deletion +
+//    sccp + correlated-propagation + constraint-elimination + dse + bdce +
+//    adce without LoopVectorize, SLPVectorize, or GVN LoadPRE (which hoists
+//    intentionally deferred cold-branch loads into preheaders and causes GPR
+//    spills).
+inline constexpr llvm::StringLiteral kTierAVecPipeline =
+    "always-inline,function(sroa,early-cse<memssa>,"
+    "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
+    "loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm),"
+    "simplifycfg,loop(loop-idiom,loop-deletion),"
+    "sccp,correlated-propagation,constraint-elimination,"
+    "dse,bdce,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
+inline constexpr llvm::StringLiteral kTierAScalarPipeline =
+    "always-inline,function(sroa,early-cse<memssa>,"
+    "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
+    "loop-mssa(loop-rotate,licm,simple-loop-unswitch<nontrivial>,licm),"
+    "simplifycfg,loop(loop-idiom,loop-deletion),"
+    "sccp,correlated-propagation,constraint-elimination,gvn,"
+    "slp-vectorizer,loop-unroll,"
+    "instcombine<no-verify-fixpoint>,dse,bdce,adce,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
+
+// A7-2: Selectively links and internalizes embedded runtime bitcode helpers
+// (`TinylambBc*`) into `module` only when `module` declares at least one such
+// helper. Pure integer/SIMD modules without `TinylambBc*` declarations pay
+// zero parsing/linking cost.
+bool LinkRuntimeBitcodeIfNeeded(llvm::Module& module, llvm::StringRef cpu,
+                                llvm::StringRef features, JitCompileTier tier) {
+#ifdef TINYLAMB_HAS_RUNTIME_BC
+  bool needs_bc = false;
+  for (const auto& fn : module) {
+    if (fn.isDeclaration() && fn.getName().starts_with("TinylambBc")) {
+      needs_bc = true;
+      break;
+    }
+  }
+  if (!needs_bc) return true;
+
+  auto buf = llvm::MemoryBuffer::getMemBuffer(
+      llvm::StringRef(reinterpret_cast<const char*>(kTinylambRuntimeBc),
+                      kTinylambRuntimeBcSize),
+      "tinylamb_runtime_bc", /*RequiresNullTerminator=*/false);
+  auto bc_or_err =
+      llvm::parseBitcodeFile(buf->getMemBufferRef(), module.getContext());
+  if (!bc_or_err) {
+    llvm::consumeError(bc_or_err.takeError());
+    return false;
+  }
+  std::unique_ptr<llvm::Module> bc_mod = std::move(*bc_or_err);
+  bc_mod->setDataLayout(module.getDataLayout());
+  bc_mod->setTargetTriple(module.getTargetTriple());
+  for (auto& fn : *bc_mod) {
+    if (!fn.isDeclaration()) {
+      fn.removeFnAttr("target-cpu");
+      fn.removeFnAttr("target-features");
+      fn.addFnAttr("target-cpu", cpu);
+      fn.addFnAttr("target-features", features);
+      fn.removeFnAttr(llvm::Attribute::NoInline);
+      fn.removeFnAttr(llvm::Attribute::OptimizeNone);
+    }
+  }
+  // Record previously defined function names so newly linked bitcode helpers
+  // can be internalized cleanly without touching the module's public entries.
+  std::unordered_set<std::string> orig_defs;
+  for (const auto& fn : module) {
+    if (!fn.isDeclaration()) orig_defs.insert(fn.getName().str());
+  }
+  if (llvm::Linker::linkModules(module, std::move(bc_mod),
+                                llvm::Linker::Flags::LinkOnlyNeeded)) {
+    return false;
+  }
+  for (auto& fn : module) {
+    if (fn.isDeclaration()) continue;
+    if (orig_defs.contains(fn.getName().str())) continue;
+    fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+    fn.setComdat(nullptr);
+    fn.setDSOLocal(true);
+    if (tier != JitCompileTier::kTierD) {
+      fn.addFnAttr(llvm::Attribute::AlwaysInline);
+    } else {
+      fn.removeFnAttr(llvm::Attribute::AlwaysInline);
+    }
+  }
+  // Keep call sites' calling conventions synchronized with both internalized
+  // bitcode helpers and any cold preserve_most declarations pulled in by them.
+  for (auto& fn : module) {
+    if (fn.isDeclaration()) continue;
+    for (auto& bb : fn) {
+      for (auto& inst : bb) {
+        if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+          if (auto* callee = cb->getCalledFunction()) {
+            if (callee->getCallingConv() != cb->getCallingConv()) {
+              cb->setCallingConv(callee->getCallingConv());
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+#else
+  (void)module;
+  (void)cpu;
+  (void)features;
+  (void)tier;
+  return true;
+#endif
+}
 
 void DisableLoopVectorization(llvm::Function& fn) {
   llvm::SmallVector<pair<const llvm::BasicBlock*, const llvm::BasicBlock*>, 8>
@@ -1003,6 +1103,15 @@ struct SharedOrcJitEngine::CompilerPool {
   static constexpr uint32_t kMaxContextReuses = 64;
   static constexpr size_t kIdleEntryEstBytes = size_t{256} << 10;
   static constexpr size_t kIdleContextEstBytes = size_t{128} << 10;
+  static constexpr size_t kPoolSlotCount = 4;  // TierA-Vec, TierA-Scalar, B, D
+  static constexpr size_t SlotIndex(JitCompileTier tier,
+                                    JitPipelineShape shape) noexcept {
+    if (tier == JitCompileTier::kTierA) {
+      return shape == JitPipelineShape::kScalar ? 1U : 0U;
+    }
+    return tier == JitCompileTier::kTierB ? 2U : 3U;
+  }
+
   struct Entry {
     // Declaration order matters: mpm/AMs reference pb and tm, so tm dies last.
     std::unique_ptr<llvm::TargetMachine> tm;
@@ -1014,7 +1123,7 @@ struct SharedOrcJitEngine::CompilerPool {
     llvm::ModulePassManager mpm;
     bool pipeline_ready{false};
 
-    bool EnsurePipeline(JitCompileTier tier) {
+    bool EnsurePipeline(JitCompileTier tier, JitPipelineShape shape) {
       if (pipeline_ready) return true;
       pb = std::make_unique<llvm::PassBuilder>(tm.get());
       llvm::PassBuilder* pb_ptr = pb.get();
@@ -1028,7 +1137,10 @@ struct SharedOrcJitEngine::CompilerPool {
       pb->crossRegisterProxies(lam, fam, cgam, mam);
       if (tier != JitCompileTier::kTierB) {
         const llvm::StringRef pipeline =
-            tier == JitCompileTier::kTierA ? kTierAPipeline : kTierDPipeline;
+            tier == JitCompileTier::kTierA
+                ? (shape == JitPipelineShape::kScalar ? kTierAScalarPipeline
+                                                      : kTierAVecPipeline)
+                : kTierDPipeline;
         if (llvm::Error err = pb->parsePassPipeline(mpm, pipeline)) {
           llvm::consumeError(std::move(err));
           return false;
@@ -1066,9 +1178,10 @@ struct SharedOrcJitEngine::CompilerPool {
   }
 
   std::unique_ptr<Entry> Acquire(
-      JitCompileTier tier, const llvm::orc::JITTargetMachineBuilder& jtmb) {
+      JitCompileTier tier, JitPipelineShape shape,
+      const llvm::orc::JITTargetMachineBuilder& jtmb) {
     if (IsJitProcessExiting()) return nullptr;
-    const auto idx = static_cast<size_t>(tier);
+    const size_t idx = SlotIndex(tier, shape);
     std::unique_ptr<Entry> reused;
     {
       std::scoped_lock lk(mu_);
@@ -1077,23 +1190,24 @@ struct SharedOrcJitEngine::CompilerPool {
         reused = std::move(slot.items[--slot.count]);
         JitCacheRegistry::Global().SubIdlePoolBytes(kIdleEntryEstBytes);
       } else if (tier != JitCompileTier::kTierD) {
-        // Tier A and Tier B share CodeGenOptLevel::Default; steal an unprimed
-        // seed TargetMachine from the sibling slot to avoid creating a second
-        // TargetMachine on cold first-compile.
-        const auto sibling = static_cast<size_t>(tier == JitCompileTier::kTierA
-                                                     ? JitCompileTier::kTierB
-                                                     : JitCompileTier::kTierA);
-        auto& sib_slot = idle_[sibling];
-        for (size_t i = sib_slot.count; i > 0; --i) {
-          if (sib_slot.items[i - 1] && !sib_slot.items[i - 1]->pipeline_ready) {
-            reused = std::move(sib_slot.items[i - 1]);
-            for (size_t j = i - 1; j + 1 < sib_slot.count; ++j) {
-              sib_slot.items[j] = std::move(sib_slot.items[j + 1]);
+        // Tier A (Vec/Scalar) and Tier B share CodeGenOptLevel::Default; steal
+        // an unprimed seed TargetMachine from any sibling slot.
+        for (size_t sib : {size_t{0}, size_t{1}, size_t{2}}) {
+          if (sib == idx) continue;
+          auto& sib_slot = idle_[sib];
+          for (size_t i = sib_slot.count; i > 0; --i) {
+            if (sib_slot.items[i - 1] &&
+                !sib_slot.items[i - 1]->pipeline_ready) {
+              reused = std::move(sib_slot.items[i - 1]);
+              for (size_t j = i - 1; j + 1 < sib_slot.count; ++j) {
+                sib_slot.items[j] = std::move(sib_slot.items[j + 1]);
+              }
+              sib_slot.items[--sib_slot.count].reset();
+              JitCacheRegistry::Global().SubIdlePoolBytes(kIdleEntryEstBytes);
+              break;
             }
-            sib_slot.items[--sib_slot.count].reset();
-            JitCacheRegistry::Global().SubIdlePoolBytes(kIdleEntryEstBytes);
-            break;
           }
+          if (reused) break;
         }
       }
     }
@@ -1112,9 +1226,10 @@ struct SharedOrcJitEngine::CompilerPool {
     return entry;
   }
 
-  void Release(JitCompileTier tier, std::unique_ptr<Entry> entry) noexcept {
+  void Release(JitCompileTier tier, JitPipelineShape shape,
+               std::unique_ptr<Entry> entry) noexcept {
     if (!entry || IsJitProcessExiting()) return;
-    const auto idx = static_cast<size_t>(tier);
+    const size_t idx = SlotIndex(tier, shape);
     const size_t cap = CapFor(tier);
     {
       std::scoped_lock lk(mu_);
@@ -1169,14 +1284,13 @@ struct SharedOrcJitEngine::CompilerPool {
   }
 
   void ClearIdle() noexcept {
-    array<array<std::unique_ptr<Entry>, kMaxPerTier>, kJitCompileTierCount>
-        victims{};
+    array<array<std::unique_ptr<Entry>, kMaxPerTier>, kPoolSlotCount> victims{};
     array<PooledContext, kMaxContexts> ctx_victims{};
     size_t freed = 0;
     {
       std::unique_lock lk(mu_, std::try_to_lock);
       if (!lk.owns_lock()) return;
-      for (size_t i = 0; i < kJitCompileTierCount; ++i) {
+      for (size_t i = 0; i < kPoolSlotCount; ++i) {
         for (size_t j = 0; j < idle_[i].count; ++j) {
           victims[i][j] = std::move(idle_[i].items[j]);
         }
@@ -1200,7 +1314,7 @@ struct SharedOrcJitEngine::CompilerPool {
     size_t count{0};
   };
   alignas(64) mutable std::mutex mu_;
-  array<TierSlot, kJitCompileTierCount> idle_{};
+  array<TierSlot, kPoolSlotCount> idle_{};
   array<PooledContext, kMaxContexts> idle_ctx_{};
   size_t idle_ctx_count_{0};
   std::atomic<uint64_t> ctx_reuses_{0};
@@ -1821,7 +1935,8 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   {
     auto seed = std::make_unique<CompilerPool::Entry>();
     seed->tm = std::move(*tm);
-    compiler_pool_->Release(JitCompileTier::kTierB, std::move(seed));
+    compiler_pool_->Release(JitCompileTier::kTierB,
+                            JitPipelineShape::kExplicitVec, std::move(seed));
   }
   JitCacheRegistry::Global().RegisterCache(
       [pool = compiler_pool_.get()](size_t, JitCacheRegistry::Mode) -> size_t {
@@ -1854,7 +1969,7 @@ size_t SharedOrcJitEngine::IdleContextsForTest() const noexcept {
 shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     unique_ptr<llvm::Module> input, unique_ptr<llvm::LLVMContext> context,
     string_view dump_tag, JitCompileTier tier, uint64_t ir_build_us,
-    uint32_t context_uses) {
+    uint32_t context_uses, JitPipelineShape pipeline_shape) {
   // All exits must destroy the module before its context, independent of
   // the compiler's parameter destruction order.
   auto module = std::move(input);
@@ -1879,14 +1994,16 @@ shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   JitCompileUs compile_us;
   compile_us.ir_build = ir_build_us;
   const auto t_tm = SteadyClock::now();
-  auto acquired = compiler_pool_->Acquire(tier, *jtmb_);
+  auto acquired = compiler_pool_->Acquire(tier, pipeline_shape, *jtmb_);
   compile_us.tm = ElapsedUs(t_tm);
   if (!acquired) {
     return nullptr;
   }
-  auto return_to_pool = [this, tier](CompilerPool::Entry* p) noexcept {
+  auto return_to_pool = [this, tier,
+                         pipeline_shape](CompilerPool::Entry* p) noexcept {
     if (p != nullptr) {
-      compiler_pool_->Release(tier, std::unique_ptr<CompilerPool::Entry>(p));
+      compiler_pool_->Release(tier, pipeline_shape,
+                              std::unique_ptr<CompilerPool::Entry>(p));
     }
   };
   std::unique_ptr<CompilerPool::Entry, decltype(return_to_pool)> compiler(
@@ -1917,6 +2034,9 @@ shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     compile_us.verify += ElapsedUs(t_ver);
     return !bad;
   };
+  if (!LinkRuntimeBitcodeIfNeeded(*module, cpu_, features_, tier)) {
+    return nullptr;
+  }
   if (!verify_mod()) return nullptr;
   if (tier == JitCompileTier::kTierD) {
     StripForDiagnosticTier(*module);
@@ -1951,7 +2071,7 @@ shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   if (!g_disable_jit_opt_env.Get()) {
     if (IsJitProcessExiting()) return nullptr;
     const auto t_mid = SteadyClock::now();
-    if (!compiler->EnsurePipeline(tier)) {
+    if (!compiler->EnsurePipeline(tier, pipeline_shape)) {
       // Discard a partially initialized entry instead of returning it.
       std::unique_ptr<CompilerPool::Entry> discard(compiler.release());
       return nullptr;
@@ -2158,6 +2278,14 @@ void SharedOrcJitEngine::RemoveTracker(
   total_removals_.fetch_add(1, kRlx);
 }
 #endif  // TINYLAMB_HAS_LLVM
+bool HasRuntimeBitcode() noexcept {
+#if defined(TINYLAMB_HAS_LLVM) && defined(TINYLAMB_HAS_RUNTIME_BC)
+  return true;
+#else
+  return false;
+#endif
+}
+
 uint64_t TotalJitCompilesForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
   const auto* engine = g_jit_engine_instance.load(kAcq);

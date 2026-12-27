@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -31,9 +32,11 @@
 #include "expression/in_expression.hpp"
 #include "expression/json_doc.hpp"
 #include "expression/lambda_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/sql_udf.hpp"
 #include "expression/table_sample_spec.hpp"
 #include "expression/unary_expression.hpp"
@@ -1332,6 +1335,428 @@ TEST(ExprExtraTest, PlainBraceStringsCompareByBytesAndRejectStructMismatch) {
   EXPECT_FALSE(st_lt_text.HasValue());
   EXPECT_FALSE(st_bad_brace.HasValue());
   EXPECT_FALSE(st_like.HasValue());
+}
+
+TEST(ExprExtraTest, StaticCollationPropagatesOnlyThroughAgreeingBranches) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema schema("t", {ci_col, bin_col, Column("s", ValueType::kVarChar)});
+  const Expression ci = ColumnValueExp("ci");
+  const Expression bin = ColumnValueExp("bin");
+  const Expression plain = ColumnValueExp("s");
+  const Expression collated = ApplyCollationSpec(plain, "und:ci");
+  const Expression lit = ConstantValueExp(Value("X"));
+  const Expression null_lit = ConstantValueExp(Value());
+  const Expression tagged_lit = ConstantValueExp(Value("X").WithCollation(2));
+  const Expression cond = ConstantValueExp(Value(int64_t{1}));
+  const auto fn = [](const char* name, std::vector<Expression> args) {
+    return FunctionCallExp(name, std::move(args));
+  };
+  const auto kase = [&](Expression then, Expression other) {
+    return CaseExpressionExp({{cond, std::move(then)}}, std::move(other));
+  };
+  constexpr auto kCi = Collation::kCaseInsensitive;
+  constexpr auto kNone = Collation::kNone;
+
+  // Agreement; NULL and a missing ELSE are neutral.
+  for (const Expression& e :
+       {fn("coalesce", {collated, null_lit}),
+        fn("coalesce", {null_lit, ci, tagged_lit}),
+        fn("ifnull", {ci, collated}), fn("if", {cond, ci, null_lit}),
+        fn("nullif", {ci, lit}), fn("nullif", {ci, bin}),
+        kase(collated, collated), kase(ci, nullptr), kase(tagged_lit, null_lit),
+        kase(kase(null_lit, ci), collated)}) {
+    EXPECT_EQ(CollationOfExpression(e, schema), kCi) << *e;
+  }
+  EXPECT_EQ(CollationOfExpression(kase(bin, null_lit), schema),
+            Collation::kBinary);
+  // A conflict resolves to no collation instead of picking a side. That
+  // includes an uncollated column, which orders as binary, and an untagged
+  // literal, which evaluates to an untagged value.
+  for (const Expression& e :
+       {kase(ci, bin), kase(collated, plain), kase(plain, collated),
+        kase(collated, lit), kase(lit, ci), kase(bin, lit),
+        fn("coalesce", {ci, lit}), fn("coalesce", {lit, ci, plain}),
+        fn("if", {cond, ci, lit}), fn("if", {collated, lit, plain}),
+        fn("nullif", {plain, ci}), kase(lit, null_lit)}) {
+    EXPECT_EQ(CollationOfExpression(e, schema), kNone) << *e;
+  }
+  // Without a schema a column's collation is unknown.
+  EXPECT_EQ(CollationOfExpression(kase(collated, null_lit)), kCi);
+  EXPECT_EQ(CollationOfExpression(kase(collated, ci)), kNone);
+  EXPECT_EQ(CollationOfExpression(ci), kNone);
+}
+
+TEST(ExprExtraTest, StaticCollationMatchesTheRuntimeTagOfTextFunctions) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("t", {ci_col});
+  const Row row({Value("aBc").WithCollation(2)});
+  const Expression ci = ColumnValueExp("ci");
+  const auto str = [](const char* s) { return ConstantValueExp(Value(s)); };
+  const auto num = [](int64_t n) { return ConstantValueExp(Value(n)); };
+  const Expression null_lit = ConstantValueExp(Value());
+  const std::vector<std::pair<const char*, std::vector<Expression>>> calls = {
+      {"lower", {ci}},
+      {"upper", {ci}},
+      {"substr", {ci, num(1)}},
+      {"trim", {ci}},
+      {"ltrim", {ci}},
+      {"rtrim", {ci}},
+      {"reverse", {ci}},
+      {"replace", {ci, str("q"), str("r")}},
+      {"lpad", {ci, num(5)}},
+      {"rpad", {ci, num(5)}},
+      {"left", {ci, num(3)}},
+      {"right", {ci, num(3)}},
+      {"repeat", {ci, num(1)}},
+      {"concat", {ci, str("")}},
+      {"concat", {ci}},
+      {"initcap", {ci}},
+      {"coalesce", {ci}},
+      {"coalesce", {null_lit, ci}},
+      {"coalesce", {null_lit, str("x"), ci}},
+      {"ifnull", {ci, null_lit}},
+      {"ifnull", {null_lit, str("x")}},
+      {"nullif", {ci, str("x")}},
+      {"if", {num(1), ci, null_lit}},
+      {"if", {num(0), ci, str("x")}},
+      {"greatest", {ci, ci}},
+      {"least", {ci, ci}}};
+
+  for (const auto& [name, args] : calls) {
+    const Expression call = FunctionCallExp(name, args);
+    const auto value = call->TryEvaluate(row, schema);
+
+    ASSERT_TRUE(value.HasValue()) << name << value.GetStatus();
+    EXPECT_EQ(CollationOf(value.Value()), CollationOfExpression(call, schema))
+        << name;
+  }
+}
+
+TEST(ExprExtraTest, NanInsideStructOrArrayIsUnordered) {
+  const Value nan(std::numeric_limits<double>::quiet_NaN());
+  const Value one(1.0);
+  const Value two(2.0);
+  const auto fields = [](Value a, Value b) {
+    return Value::Struct({{"a", std::move(a)}, {"b", std::move(b)}});
+  };
+  const auto nested = [&](const Value& v) { return fields(v, one); };
+  const auto listed = [](const Value& v) {
+    return Value::Array({v}, "STRUCT<a FLOAT64, b FLOAT64>");
+  };
+  const auto eval = [](const Value& l, BinaryOperation op, const Value& r) {
+    return BinaryExpressionExp(ConstantValueExp(l), op, ConstantValueExp(r))
+        ->TryEvaluate(Row(), Schema());
+  };
+  const std::vector<BinaryOperation> orderings = {
+      BinaryOperation::kLessThan, BinaryOperation::kLessThanEquals,
+      BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals};
+  // A NaN field reached before any difference leaves the pair unordered.
+  const std::vector<std::pair<Value, Value>> unordered = {
+      {fields(nan, one), fields(one, one)},
+      {fields(one, nan), fields(one, one)},
+      {fields(nan, one), fields(nan, two)},
+      {nested(fields(one, nan)), nested(fields(one, one))},
+      {listed(fields(one, nan)), listed(fields(one, one))},
+      {nested(listed(fields(nan, one))), nested(listed(fields(nan, one)))}};
+
+  for (const auto& [l, r] : unordered) {
+    for (const BinaryOperation op : orderings) {
+      const auto forward = eval(l, op, r);
+      const auto backward = eval(r, op, l);
+
+      ASSERT_TRUE(forward.HasValue()) << forward.GetStatus();
+      ASSERT_TRUE(backward.HasValue()) << backward.GetStatus();
+      EXPECT_EQ(forward.Value(), Value(false)) << l << ToString(op) << r;
+      EXPECT_EQ(backward.Value(), Value(false)) << r << ToString(op) << l;
+    }
+    EXPECT_EQ(eval(l, BinaryOperation::kEquals, r).Value(), Value(false));
+    EXPECT_EQ(eval(l, BinaryOperation::kNotEquals, r).Value(), Value(true));
+  }
+
+  // An earlier difference decides; NULL before it stays unknown.
+  EXPECT_EQ(eval(fields(one, nan), BinaryOperation::kLessThan, fields(two, one))
+                .Value(),
+            Value(true));
+  EXPECT_EQ(
+      eval(fields(one, one), BinaryOperation::kLessThanEquals, fields(one, one))
+          .Value(),
+      Value(true));
+  EXPECT_TRUE(eval(fields(Value(), nan), BinaryOperation::kLessThanEquals,
+                   fields(one, one))
+                  .Value()
+                  .IsNull());
+  EXPECT_TRUE(eval(nested(fields(one, Value())), BinaryOperation::kGreaterThan,
+                   nested(fields(one, one)))
+                  .Value()
+                  .IsNull());
+  EXPECT_EQ(eval(fields(nan, Value()), BinaryOperation::kLessThanEquals,
+                 fields(one, one))
+                .Value(),
+            Value(false));
+}
+
+TEST(ExprExtraTest, NullStructFieldsInsideArraysCompareToNull) {
+  const auto array_of = [](Value field) {
+    return ArrayExpressionExp({ConstantValueExp(Value::Struct(
+                                  {{"x", std::move(field)}, {"y", Value(1)}}))},
+                              "")
+        ->Evaluate(Row(), Schema());
+  };
+  const Value typed = array_of(Value(1.0));
+  const Value untyped = array_of(Value());
+
+  for (const BinaryOperation op :
+       {BinaryOperation::kLessThan, BinaryOperation::kLessThanEquals,
+        BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals,
+        BinaryOperation::kEquals, BinaryOperation::kNotEquals}) {
+    for (const auto& [l, r] :
+         {std::pair{typed, untyped}, {untyped, typed}, {untyped, untyped}}) {
+      const auto got = TryEvaluateBinary(op, l, r);
+
+      ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+      EXPECT_TRUE(got.Value().IsNull()) << l << ToString(op) << r;
+    }
+  }
+}
+
+TEST(ExprExtraTest, BoundOuterColumnsKeepAnImplicitCollation) {
+  Column bin_col("bin", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema schema("t", {bin_col});
+  const Row row({Value("A").WithCollation(1)});
+  const Expression bin = ColumnValueExp("bin");
+  const Value tagged = Value("a").WithCollation(2);
+  const Expression bound = BoundColumnExp(tagged);
+  const Expression literal = ConstantValueExp(tagged);
+  const auto coalesce = [](const Expression& e) {
+    return FunctionCallExp("coalesce", {e, ConstantValueExp(Value("x"))});
+  };
+  const auto fold = [](const Expression& e) {
+    return FoldedConstantExp(e, e->Evaluate(Row(), Schema()));
+  };
+  const auto equals = [&](const Expression& l, const Expression& r) {
+    return BinaryExpressionExp(l, BinaryOperation::kEquals, r)
+        ->TryEvaluate(row, schema);
+  };
+  const Schema none;
+
+  // The outer column's value conflicts with the column as the column would.
+  for (const Expression& outer :
+       {bound, coalesce(bound), fold(coalesce(bound)),
+        FreezeScalarBindings(bound), FreezeScalarBindings(coalesce(bound))}) {
+    EXPECT_FALSE(HasExplicitCollation(outer.get())) << *outer;
+    EXPECT_FALSE(equals(outer, bin).HasValue()) << *outer;
+    EXPECT_FALSE(equals(bin, outer).HasValue()) << *outer;
+    EXPECT_EQ(equals(outer, ApplyCollationSpec(bin, "und:ci")).Value(),
+              Value(true))
+        << *outer;
+    // An explicit binary on the other side overrides it.
+    EXPECT_EQ(equals(ApplyCollationSpec(bin, "binary"), outer).Value(),
+              Value(false))
+        << *outer;
+  }
+  // COLLATE() overrides the column's binary, folded or not.
+  for (const Expression& expl :
+       {literal, ApplyCollationSpec(bound, "und:ci"),
+        fold(ApplyCollationSpec(bound, "und:ci")),
+        fold(coalesce(ApplyCollationSpec(bound, "und:ci"))),
+        FreezeScalarBindings(literal)}) {
+    EXPECT_TRUE(HasExplicitCollation(expl.get())) << *expl;
+    EXPECT_EQ(equals(expl, bin).Value(), Value(true)) << *expl;
+  }
+  // The two print alike, but neither may stand in for the other.
+  EXPECT_FALSE(SamePrintedExpression(bound, literal));
+  EXPECT_TRUE(SamePrintedExpression(bound, BoundColumnExp(tagged)));
+  EXPECT_NE(ScalarExpressionCacheKey({bound}, none),
+            ScalarExpressionCacheKey({literal}, none));
+}
+
+TEST(ExprExtraTest, ExpressionMayProduceCollationSeesThroughContainers) {
+  const Expression ci = ColumnValueExp("ci");
+  const Expression plain = ColumnValueExp("s");
+  const Expression zero = ConstantValueExp(Value(int64_t{0}));
+  const Expression name = ConstantValueExp(Value("c"));
+  const auto fn = [](const char* f, std::vector<Expression> args) {
+    return FunctionCallExp(f, std::move(args));
+  };
+  const auto may = [](const Expression& e) {
+    return ExpressionMayProduceCollation(
+        e, Collation::kCaseInsensitive,
+        [](const ColumnName& col) { return col.name == "ci"; });
+  };
+  const auto shapes = [&](const Expression& e) {
+    auto window = std::make_shared<WindowFunctionCallExpression>();
+    window->function = "FIRST_VALUE";
+    window->args = {e};
+    return std::vector<Expression>{
+        e,
+        fn("coalesce", {e, name}),
+        fn("get_field", {e, name}),
+        fn("coalesce", {fn("get_field", {e, name}), name}),
+        fn("array_element_offset", {e, zero}),
+        fn("array_element_offset", {ArrayExpressionExp({e}, "STRING"), zero}),
+        ArrayExpressionExp({name, e}, "STRING"),
+        fn("__struct_json__", {name, e, zero}),
+        CastExpressionExp(e, "STRING", false),
+        AggregateExpressionExp(AggregationType::kMin, e, false),
+        window};
+  };
+
+  for (const Expression& e : shapes(ci)) {
+    EXPECT_TRUE(may(e)) << *e;
+  }
+  for (const Expression& e : shapes(plain)) {
+    EXPECT_FALSE(may(e)) << *e;
+  }
+  const Value tagged = Value("a").WithCollation(2);
+  EXPECT_TRUE(may(ConstantValueExp(Value::Struct({{"c", tagged}}))));
+  EXPECT_TRUE(may(ConstantValueExp(Value::Array({tagged}, "STRING"))));
+  // Conditions and text builders hand on no tag.
+  EXPECT_FALSE(may(fn("if", {fn("starts_with", {ci, name}), plain, name})));
+  EXPECT_FALSE(may(fn("lower", {ci})));
+  EXPECT_FALSE(may(fn("nullif", {plain, ci})));
+}
+
+TEST(ExprExtraTest, ArrayOfStructNullFieldsDistinctAndEqualitySemantics) {
+  const auto eval_bin = [](const Value& l, BinaryOperation op, const Value& r) {
+    return TryEvaluateBinary(op, l, r);
+  };
+  const auto typed_pair = [](Value x, Value y) {
+    return Value::Array(
+        {Value::Struct({{"x", std::move(x)}, {"y", std::move(y)}})},
+        "STRUCT<INT64, INT64>");
+  };
+  const auto bare_pair = [](Value x, Value y) {
+    return ArrayExpressionExp({ConstantValueExp(Value::Struct(
+                                  {{"a", std::move(x)}, {"b", std::move(y)}}))},
+                              "STRUCT")
+        ->Evaluate(Row(), Schema());
+  };
+
+  const Value col_null = typed_pair(Value(), Value(int64_t{2}));
+  const Value lit_null = bare_pair(Value(), Value(int64_t{2}));
+  const Value col_one = typed_pair(Value(int64_t{1}), Value(int64_t{2}));
+  const Value lit_diff = bare_pair(Value(), Value(int64_t{3}));
+  const Value col_two = typed_pair(Value(int64_t{2}), Value());
+  const Value lit_one_null = bare_pair(Value(int64_t{1}), Value());
+  ASSERT_EQ(lit_null.ArrayElementSqlType(), "STRUCT");
+
+  for (const auto& [l, r] :
+       {std::pair{col_null, lit_null}, {lit_null, col_null}}) {
+    EXPECT_EQ(eval_bin(l, BinaryOperation::kIsNotDistinctFrom, r).Value(),
+              Value(true));
+    EXPECT_EQ(eval_bin(l, BinaryOperation::kIsDistinctFrom, r).Value(),
+              Value(false));
+    EXPECT_TRUE(eval_bin(l, BinaryOperation::kEquals, r).Value().IsNull());
+    EXPECT_TRUE(eval_bin(l, BinaryOperation::kNotEquals, r).Value().IsNull());
+    EXPECT_TRUE(eval_bin(l, BinaryOperation::kLessThan, r).Value().IsNull());
+  }
+  EXPECT_EQ(
+      eval_bin(col_one, BinaryOperation::kIsNotDistinctFrom, lit_null).Value(),
+      Value(false));
+  EXPECT_EQ(
+      eval_bin(col_one, BinaryOperation::kIsDistinctFrom, lit_null).Value(),
+      Value(true));
+  EXPECT_TRUE(
+      eval_bin(col_one, BinaryOperation::kEquals, lit_null).Value().IsNull());
+  EXPECT_EQ(eval_bin(col_null, BinaryOperation::kEquals, lit_diff).Value(),
+            Value(false));
+  EXPECT_EQ(eval_bin(col_null, BinaryOperation::kNotEquals, lit_diff).Value(),
+            Value(true));
+  EXPECT_EQ(eval_bin(lit_one_null, BinaryOperation::kLessThan, col_two).Value(),
+            Value(true));
+
+  const Value nan(std::numeric_limits<double>::quiet_NaN());
+  const Value nan_typed = Value::Array(
+      {Value::Struct({{"f", nan}, {"x", Value()}})}, "STRUCT<FLOAT64, INT64>");
+  const Value nan_bare =
+      Value::Array({Value::Struct({{"f", nan}, {"x", Value()}})}, "STRUCT");
+  EXPECT_EQ(eval_bin(nan_typed, BinaryOperation::kIsNotDistinctFrom, nan_bare)
+                .Value(),
+            Value(true));
+  EXPECT_EQ(eval_bin(nan_typed, BinaryOperation::kEquals, nan_bare).Value(),
+            Value(false));
+  EXPECT_EQ(eval_bin(nan_typed, BinaryOperation::kNotEquals, nan_bare).Value(),
+            Value(true));
+  EXPECT_EQ(eval_bin(nan_typed, BinaryOperation::kLessThan, nan_bare).Value(),
+            Value(false));
+
+  const Value arity1 =
+      Value::Array({Value::Struct({{"x", Value()}})}, "STRUCT<INT64>");
+  const Value str1 =
+      Value::Array({Value::Struct({{"x", Value("z")}})}, "STRUCT<STRING>");
+  const Value int1 = Value::Array({Value::Struct({{"x", Value(int64_t{1})}})},
+                                  "STRUCT<INT64>");
+  for (const BinaryOperation op :
+       {BinaryOperation::kEquals, BinaryOperation::kNotEquals,
+        BinaryOperation::kIsNotDistinctFrom, BinaryOperation::kIsDistinctFrom,
+        BinaryOperation::kLessThan}) {
+    EXPECT_EQ(eval_bin(arity1, op, lit_null).GetStatus().GetCode(),
+              StatusCode::kInvalidArgument);
+    EXPECT_EQ(eval_bin(int1, op, str1).GetStatus().GetCode(),
+              StatusCode::kInvalidArgument);
+  }
+
+  const Value ci_typed = Value::Array(
+      {Value::Struct({{"x", Value()}, {"c", Value("a").WithCollation(2)}})},
+      "STRUCT<INT64, STRING>");
+  const Value ci_bare = Value::Array(
+      {Value::Struct({{"x", Value()}, {"c", Value("A").WithCollation(2)}})},
+      "STRUCT");
+  const Value bin_bare = Value::Array(
+      {Value::Struct({{"x", Value()}, {"c", Value("A").WithCollation(1)}})},
+      "STRUCT");
+  const Value raw_bare = Value::Array(
+      {Value::Struct({{"x", Value()}, {"c", Value("A")}})}, "STRUCT");
+  EXPECT_EQ(
+      eval_bin(ci_typed, BinaryOperation::kIsNotDistinctFrom, ci_bare).Value(),
+      Value(true));
+  EXPECT_EQ(
+      eval_bin(ci_typed, BinaryOperation::kIsNotDistinctFrom, raw_bare).Value(),
+      Value(true));
+  EXPECT_EQ(eval_bin(ci_typed, BinaryOperation::kIsNotDistinctFrom, bin_bare)
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(eval_bin(ci_typed, BinaryOperation::kEquals, bin_bare)
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+
+  EXPECT_EQ(
+      eval_bin(Value::Array({}, "STRUCT<INT64>"),
+               BinaryOperation::kIsNotDistinctFrom, Value::Array({}, "INT64"))
+          .Value(),
+      Value(false));
+  const Value nested_typed =
+      Value::Array({col_null}, "ARRAY<STRUCT<INT64, INT64>>");
+  const Value nested_bare = Value::Array({lit_null}, "ARRAY<STRUCT>");
+  EXPECT_EQ(
+      eval_bin(nested_typed, BinaryOperation::kIsNotDistinctFrom, nested_bare)
+          .Value(),
+      Value(true));
+
+  const auto coerced_nested =
+      ArrayExpressionExp({ConstantValueExp(lit_null)},
+                         "ARRAY<STRUCT<x INT64, y INT64>>")
+          ->TryEvaluate(Row(), Schema());
+  ASSERT_TRUE(coerced_nested.HasValue()) << coerced_nested.GetStatus();
+  EXPECT_EQ(eval_bin(coerced_nested.Value(),
+                     BinaryOperation::kIsNotDistinctFrom, nested_bare)
+                .Value(),
+            Value(true));
+  const auto mixed_nested = ArrayExpressionExp({ConstantValueExp(col_one),
+                                                ConstantValueExp(lit_null)},
+                                               "ARRAY<STRUCT>")
+                                ->TryEvaluate(Row(), Schema());
+  ASSERT_TRUE(mixed_nested.HasValue()) << mixed_nested.GetStatus();
+  EXPECT_FALSE(ArrayExpressionExp({ConstantValueExp(lit_null)}, "ARRAY<INT64>")
+                   ->TryEvaluate(Row(), Schema())
+                   .HasValue());
 }
 
 }  // namespace tinylamb

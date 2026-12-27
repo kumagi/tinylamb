@@ -55,7 +55,7 @@ Expression PipelineSlots::Bind(const Expression& e) {
       status = StatusError(StatusCode::kInvalidArgument, "unbound outer slot");
       return e;
     }
-    return ConstantValueExp(frame->captures[param->Index()]);
+    return BoundColumnExp(frame->captures[param->Index()]);
   }
   auto kids = ExpressionChildren(e);
   bool changed = false;
@@ -3591,8 +3591,11 @@ void HashPartitionKeyTile(const TileView& tile,
   };
   for (const auto& key : spec) {
     const TileColumnView& col = tile.Col(key.slot);
+    // A tile whose cells disagree on type or collation is boxed and reports
+    // logical type kNull; its rows are not NULL. Treating them as such would
+    // send a key to another partition than the same key in a uniform tile.
     const bool all_null =
-        col.logical_type == ValueType::kNull ||
+        (col.logical_type == ValueType::kNull && !col.is_heterogeneous) ||
         col.phys_type.kind == PhysTypeKind::kNull ||
         (col.encoding == TileEncoding::kConst && col.const_is_null);
     const bool has_nulls = col.HasNulls();
@@ -5500,7 +5503,8 @@ Status PipelineRunner::Initialize() {
   for (const auto& op : root_ops_) {
     op->MarkObservedStarted();
   }
-  root_code_ = (frame_ && !root_ops_rewritten)
+  root_code_ = (frame_ && !root_ops_rewritten && !handled_root_by_chain &&
+                root.sink == nullptr)
                    ? &graph_.batches.back()
                    : &local_root_code_.emplace(
                          LowerBatch(root_ops_, true, root_dop == 1));
@@ -5936,7 +5940,10 @@ void PipelineRunner::WireMultiConsumerFanout(
 Status PipelineRunner::AutoWirePartitionChains(
     std::span<const uint8_t> chain_active,
     std::shared_ptr<PipelineSource>* root_chain_source) {
-  if (frame_ || stages_.size() < 2 || !ctx_ || !root_chain_source) {
+  // Operates only on per-activation `stages_` (already instantiated and
+  // parameter-bound by `Activate` when `frame_` is set), skips `inherited`
+  // stages, and never mutates the shared `PipelineGraph`.
+  if (stages_.size() < 2 || !ctx_ || !root_chain_source) {
     return Status::kSuccess;
   }
   auto capture_absorbed_explain = [&](size_t idx) {

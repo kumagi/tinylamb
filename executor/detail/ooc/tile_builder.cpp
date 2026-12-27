@@ -717,7 +717,7 @@ Status TileBuilder::AppendGatherColumn(ColState& dst, const TileColumnView& src,
   if (count == 0) {
     return Status::kSuccess;
   }
-  if (src.logical_type == ValueType::kNull ||
+  if ((src.logical_type == ValueType::kNull && !src.is_heterogeneous) ||
       src.phys_type.kind == PhysTypeKind::kNull ||
       (src.encoding == TileEncoding::kConst && src.const_is_null) ||
       src.IsAllNull()) {

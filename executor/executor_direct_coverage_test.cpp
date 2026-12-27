@@ -1,12 +1,14 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -18,6 +20,8 @@
 
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
+#include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
@@ -30,6 +34,8 @@
 #include "executor/constant_executor.hpp"
 #include "executor/delete.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
+#include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/spill_file.hpp"
@@ -37,6 +43,7 @@
 #include "executor/foreign_key.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/insert.hpp"
+#include "executor/lookup_join.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
@@ -76,6 +83,7 @@
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -1085,6 +1093,834 @@ TEST(ExecutorDirectCoverageTest,
     (void)DrainExecutor(&dup_ins);
 
     EXPECT_EQ(dup_ins.GetStatus().GetCode(), StatusCode::kDuplicates);
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+}
+
+Value CiText(std::string_view text) {
+  return Value(std::string(text))
+      .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+}
+
+Value BinaryText(std::string_view text) {
+  return Value(std::string(text))
+      .WithCollation(static_cast<uint8_t>(Collation::kBinary));
+}
+
+// An und:ci probe value has no single position in a byte-ordered index; the
+// seek has to widen, whatever plan sent it there.
+TEST(ExecutorDirectCoverageTest, LookupJoinWidensCaseInsensitiveProbes) {
+  auto db_or = Database::Create("lookup-join-ci-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  Column binary_key("k", ValueType::kVarChar);
+  binary_key.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  TransactionContext ctx = db->BeginContext();
+  // {name, key column, index mode, index key}
+  const auto make_table = [&](const std::string& name, const Column& key,
+                              IndexMode mode, std::vector<slot_t> index_key) {
+    const Schema schema(name, {Column("g", ValueType::kInt64), key,
+                               Column("id", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    int64_t id = 0;
+    for (const char* text : {"a", "A", "b", "B", "c"}) {
+      ++id;
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(id % 2), Value(text), Value(id)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, name, IndexSchema(name + "_k", std::move(index_key), {}, mode)));
+  };
+  const Column plain_key("k", ValueType::kVarChar);
+  make_table("plain_nu", plain_key, IndexMode::kNonUnique, {1});
+  make_table("plain_u", plain_key, IndexMode::kUnique, {1});
+  make_table("plain_gk", plain_key, IndexMode::kUnique, {0, 1});
+  make_table("bin_k", binary_key, IndexMode::kNonUnique, {1});
+  const std::vector<Row> probes = {Row({Value(int64_t{1}), CiText("A")}),
+                                   Row({Value(int64_t{0}), Value("a")}),
+                                   Row({Value(int64_t{0}), CiText("b")}),
+                                   Row({Value(int64_t{1}), CiText("z")}),
+                                   Row({Value(int64_t{1}), Value()})};
+  // Returns "probe:match" pairs, or the bare probe for rows without a right
+  // side; `composite` also joins on the leading column.
+  const auto run = [&](const std::string& name, JoinKind kind,
+                       std::vector<Row> left, bool composite, Status* status) {
+    std::vector<std::string> out;
+    const auto table = ctx.GetTable(name);
+    EXPECT_EQ(table.GetStatus(), Status::kSuccess);
+    const std::vector<slot_t> cols =
+        composite ? std::vector<slot_t>{0, 1} : std::vector<slot_t>{1};
+    LookupJoin join(
+        ctx.txn_, std::make_shared<ConstantExecutor>(std::move(left)), cols,
+        *table.Value(), table.Value()->GetIndex(0), cols, std::nullopt,
+        BinaryOperation::kLessThan, std::nullopt, std::nullopt, {}, kind);
+    for (const Row& row : DrainExecutor(&join)) {
+      std::string text =
+          row[1].IsNull() ? "-" : std::string(row[1].AsStringView());
+      if (row.Count() > 2) {
+        text +=
+            ":" + (row[4].IsNull() ? "-" : std::to_string(row[4].AsInt64()));
+      }
+      out.push_back(std::move(text));
+    }
+    std::ranges::sort(out);
+    *status = join.GetStatus();
+    return out;
+  };
+
+  for (const std::string name : {"plain_nu", "plain_u"}) {
+    SCOPED_TRACE(name);
+    std::array<Status, 4> st;
+    const auto inner = run(name, JoinKind::kInner, probes, false, st.data());
+    const auto outer = run(name, JoinKind::kLeftOuter, probes, false, &st[1]);
+    const auto semi = run(name, JoinKind::kSemi, probes, false, &st[2]);
+    const auto anti = run(name, JoinKind::kAnti, probes, false, &st[3]);
+
+    for (const Status& s : st) {
+      EXPECT_EQ(s, Status::kSuccess);
+    }
+    EXPECT_EQ(inner,
+              (std::vector<std::string>{"A:1", "A:2", "a:1", "b:3", "b:4"}));
+    EXPECT_EQ(outer, (std::vector<std::string>{"-:-", "A:1", "A:2", "a:1",
+                                               "b:3", "b:4", "z:-"}));
+    EXPECT_EQ(semi, (std::vector<std::string>{"A", "a", "b"}));
+    EXPECT_EQ(anti, (std::vector<std::string>{"-", "z"}));
+  }
+
+  Status composite_st = Status::kSuccess;
+  const auto composite =
+      run("plain_gk", JoinKind::kInner, probes, true, &composite_st);
+  EXPECT_EQ(composite_st, Status::kSuccess);
+  // Ids 1, 3 and 5 are in group 1.
+  EXPECT_EQ(composite, (std::vector<std::string>{"A:1", "b:4"}));
+
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                              JoinKind::kSemi, JoinKind::kAnti}) {
+    Status conflict = Status::kSuccess;
+    Status plain = Status::kSuccess;
+    (void)run("bin_k", kind, probes, false, &conflict);
+    (void)run("bin_k", kind, {Row({Value(int64_t{0}), Value("a")})}, false,
+              &plain);
+    EXPECT_EQ(conflict.GetCode(), StatusCode::kInvalidArgument);
+    EXPECT_EQ(plain, Status::kSuccess);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+// Set operations compare text by the tags of the two values: EXCEPT and
+// INTERSECT match like IN, and DISTINCT results collapse like GROUP BY.
+TEST(ExecutorDirectCoverageTest, SetOperationMatchesMixedCollationsPerValue) {
+  const Schema schema(
+      "s", {Column("s", ValueType::kVarChar), Column("n", ValueType::kInt64)});
+  // Repeats overflow a spilled partition that no rehash can split, which sends
+  // it through the sorted fallback.
+  const auto input = [](std::vector<Value> texts, size_t repeats) {
+    std::vector<Row> rows;
+    for (size_t i = 0; i < repeats; ++i) {
+      for (const Value& text : texts) {
+        rows.push_back(Row({text, Value(int64_t{7})}));
+      }
+    }
+    return rows;
+  };
+  const auto label = [](const Value& v) -> std::string {
+    if (v.IsNull()) {
+      return "null";
+    }
+    if (v.type == ValueType::kStruct) {
+      const Value& f = v.StructFields()[0].second;
+      return (f.IsCaseInsensitive() ? "ci:" : "") +
+             std::string(
+                 relational_detail::CanonicalDistinctValue(f).AsStringView());
+    }
+    return (v.IsCaseInsensitive() ? "ci:" : "") +
+           std::string(
+               relational_detail::CanonicalDistinctValue(v).AsStringView());
+  };
+  // Emitted rows as label -> count.
+  const auto run = [&](SetOperationKind op, const Schema& sc,
+                       const std::vector<std::vector<Row>>& inputs,
+                       Status* status) {
+    std::map<std::string, size_t> out;
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocSetOpCoordinator coord(op, sc, std::vector<Schema>(inputs.size(), sc));
+    *status = [&]() -> Status {
+      for (size_t s = 0; s < inputs.size(); ++s) {
+        for (size_t lo = 0; lo < inputs[s].size(); lo += 512) {
+          DataChunk chunk;
+          for (size_t i = lo; i < std::min(lo + 512, inputs[s].size()); ++i) {
+            chunk.Append(inputs[s][i]);
+          }
+          TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+          TileView tile;
+          RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+          RETURN_IF_FAIL(coord.ConsumeFromSource(&ctx, s, tile));
+        }
+      }
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                       coord.Finalize(&ctx));
+      RETURN_IF_FAIL(src->Open(&ctx));
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      for (;;) {
+        TileView tile;
+        ASSIGN_OR_RETURN(bool, got, src->NextTile(&ctx, arena, &tile, 1024));
+        if (!got) {
+          return Status::kSuccess;
+        }
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          ++out[label(tile.RowAt(r)[0])];
+        }
+      }
+    }();
+    return out;
+  };
+  using Counts = std::map<std::string, size_t>;
+  using Op = SetOperationKind;
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&]() noexcept { budget.ResetTestKnobs(); });
+  const std::vector<Value> mixed = {CiText("X"), Value("X"), Value(),
+                                    Value("y")};
+
+  // {spill, repeats of every row}
+  for (const auto& [spill, reps] :
+       {std::pair{false, size_t{1}}, {true, 1}, {true, 1000}}) {
+    for (const bool nested : {false, true}) {
+      SCOPED_TRACE(std::string(spill ? "spill x" : "resident x") +
+                   std::to_string(reps) + (nested ? " STRUCT" : ""));
+      budget.ResetTestKnobs();
+      budget.SetTestAlwaysSpill(spill);
+      if (spill) {
+        budget.SetTestOpMemoryBytes(4096);
+      }
+      const Schema sc = nested ? Schema("s", {Column("s", ValueType::kStruct),
+                                              Column("n", ValueType::kInt64)})
+                               : schema;
+      const auto in = [&](std::vector<Value> texts) {
+        if (nested) {
+          for (Value& v : texts) {
+            if (!v.IsNull()) {
+              v = Value::Struct({{"c", v}});
+            }
+          }
+        }
+        return input(std::move(texts), reps);
+      };
+      std::array<Status, 12> st;
+      size_t next = 0;
+      const auto eval = [&](Op op, std::vector<std::vector<Row>> inputs) {
+        return run(op, sc, inputs, &st[next++]);
+      };
+
+      // Untagged 'X' is not 'x', but und:ci 'X' is.
+      EXPECT_EQ(eval(Op::kExcept, {in(mixed), in({Value("x")})}),
+                (Counts{{"X", 1}, {"null", 1}, {"y", 1}}));
+      EXPECT_EQ(eval(Op::kIntersect, {in(mixed), in({Value("x")})}),
+                (Counts{{"ci:x", 1}}));
+      EXPECT_EQ(eval(Op::kUnion, {in(mixed), in({Value("x")})}),
+                (Counts{{"X", 1}, {"ci:x", 1}, {"null", 1}, {"y", 1}}));
+      // An und:ci value on the right matches every spelling on the left.
+      EXPECT_EQ(eval(Op::kExcept, {in({Value("x"), Value("X"), Value("y")}),
+                                   in({CiText("X"), Value()})}),
+                (Counts{{"y", 1}}));
+      EXPECT_EQ(eval(Op::kIntersect, {in({Value("x"), Value("X"), Value("y")}),
+                                      in({CiText("X"), Value()})}),
+                (Counts{{"X", 1}, {"x", 1}}));
+      // One result row per DISTINCT peer, though both of its rows match.
+      EXPECT_EQ(eval(Op::kIntersect, {in({CiText("X"), Value("x")}),
+                                      in({Value("x"), CiText("x")})})
+                    .size(),
+                1U);
+      // ALL cancels identical rows first, then rows that merely match.
+      EXPECT_EQ(eval(Op::kExceptAll, {in({CiText("X"), Value("X"), Value("X")}),
+                                      in({CiText("x"), CiText("x")})}),
+                (Counts{{"X", reps}}));
+      EXPECT_EQ(
+          eval(Op::kIntersectAll, {in({CiText("X"), Value("X"), Value("X")}),
+                                   in({CiText("x"), CiText("x")})}),
+          (Counts{{"X", reps}, {"ci:x", reps}}));
+      // Three inputs: 'X' meets both, the first through und:ci.
+      EXPECT_EQ(eval(Op::kIntersect, {in({Value("X"), Value("x")}),
+                                      in({CiText("x")}), in({Value("X")})}),
+                (Counts{{"X", 1}}));
+      for (size_t i = 0; i < next; ++i) {
+        EXPECT_EQ(st[i], Status::kSuccess) << i;
+      }
+
+      // Explicit binary against und:ci is the same error `=` reports, unless
+      // the texts differ even when folded.
+      Status except_st, intersect_st, apart_st;
+      (void)run(Op::kExcept, sc, {in({CiText("x")}), in({BinaryText("X")})},
+                &except_st);
+      (void)run(Op::kIntersect, sc, {in({BinaryText("x")}), in({CiText("x")})},
+                &intersect_st);
+      const Counts apart =
+          run(Op::kExcept, sc, {in({CiText("x")}), in({BinaryText("z")})},
+              &apart_st);
+      EXPECT_EQ(except_st.GetCode(), StatusCode::kInvalidArgument);
+      EXPECT_EQ(intersect_st.GetCode(), StatusCode::kInvalidArgument);
+      EXPECT_EQ(apart_st, Status::kSuccess);
+      EXPECT_EQ(apart, (Counts{{"ci:x", 1}}));
+    }
+  }
+}
+
+TEST(ExecutorDirectCoverageTest, L12L16SqlReproAndPlanCacheParity) {
+  const std::string db_name = "dir_l12_l16_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine engine(*db);
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ExecSql(engine, ctx, "CREATE TABLE fact (k1 INT64, k2 INT64, v INT64)");
+    ExecSql(engine, ctx, "CREATE TABLE dim (k1 INT64)");
+    std::string dsql = "INSERT INTO dim VALUES ";
+    for (int i = 0; i < 30; ++i) {
+      if (i > 0) dsql += ", ";
+      dsql += "(" + std::to_string(i) + ")";
+    }
+    ExecSql(engine, ctx, dsql);
+    std::string fsql = "INSERT INTO fact VALUES ";
+    for (int i = 0; i < 600; ++i) {
+      if (i > 0) fsql += ", ";
+      fsql += "(" + std::to_string(i % 30) + ", " + std::to_string(i % 10) +
+              ", " + std::to_string((i * 7) % 100 - 40) + ")";
+    }
+    ExecSql(engine, ctx, fsql);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::vector<std::string> queries = {
+      "WITH g1 AS (SELECT f.k1, f.k2, SUM(f.v) AS s1 "
+      "FROM fact f JOIN dim d ON f.k1 = d.k1 GROUP BY f.k1, f.k2) "
+      "SELECT k1, k2, SUM(s1) AS s2 FROM g1 GROUP BY k1, k2 "
+      "ORDER BY s2 DESC, k1 ASC, k2 ASC LIMIT 100",
+      "SELECT k1, SUM(s1) AS s2 FROM "
+      "(SELECT k1, k2, SUM(v) AS s1 FROM fact GROUP BY k1, k2) t "
+      "GROUP BY k1 ORDER BY s2 DESC, k1 ASC LIMIT 100",
+      "SELECT k1, SUM(s1) AS s2 FROM "
+      "(SELECT k1, SUM(v) AS s1 FROM fact GROUP BY k1) t "
+      "GROUP BY k1 ORDER BY s2 DESC, k1 ASC LIMIT 100",
+      "SELECT DISTINCT k1 FROM "
+      "(SELECT k1, SUM(v) AS s1 FROM fact GROUP BY k1) t "
+      "ORDER BY k1 DESC LIMIT 15",
+  };
+  auto query_strings = [&](TransactionContext& ctx,
+                           std::string_view sql) -> std::vector<std::string> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_EQ(res.GetStatus(), Status::kSuccess)
+        << res.GetStatus().GetMessage() << " sql=" << sql;
+    if (!res.HasValue()) return {};
+    std::vector<std::string> out;
+    const auto collected = res.Value().Collect();
+    out.reserve(collected.size());
+    for (const Row& r : collected) out.push_back(r.ToString());
+    EXPECT_TRUE(engine.LastError().empty()) << engine.LastError();
+    return out;
+  };
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  for (const std::string& sql : queries) {
+    const auto cold = query_strings(ro, sql);
+    const auto warm = query_strings(ro, sql);
+    EXPECT_FALSE(cold.empty()) << sql;
+    EXPECT_EQ(warm, cold) << sql;
+
+    const auto prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+    const ScopeExit restore(
+        [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
+    const auto spilled = query_strings(ro, sql);
+    EXPECT_EQ(spilled, cold) << sql;
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(ExecutorDirectCoverageTest,
+     PlanCacheHashJoinAndTwoStageAggTopNUnderOneMiB) {
+  const std::string db_name = "dir_l12_l16_1mib_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine engine(*db);
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ExecSql(engine, ctx, "CREATE TABLE big_a (id INT64, k INT64, v INT64)");
+    ExecSql(engine, ctx, "CREATE TABLE big_b (id INT64, k INT64, v INT64)");
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ctx, "big_a"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ctx, "big_b"));
+    for (int64_t i = 0; i < 20000; ++i) {
+      const Value k = (i % 997 == 0) ? Value() : Value(i % 10000);
+      ASSERT_SUCCESS(
+          ta.Insert(ctx.txn_, Row({Value(i), k, Value((i * 5) % 500 - 150)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          tb.Insert(ctx.txn_, Row({Value(i), k, Value((i * 13) % 500 - 150)}))
+              .GetStatus());
+    }
+    ExecSql(engine, ctx, "ANALYZE TABLE big_a");
+    ExecSql(engine, ctx, "ANALYZE TABLE big_b");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto query_strings = [&](TransactionContext& ctx,
+                           std::string_view sql) -> std::vector<std::string> {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_EQ(res.GetStatus(), Status::kSuccess)
+        << res.GetStatus().GetMessage() << " sql=" << sql;
+    if (!res.HasValue()) return {};
+    std::vector<std::string> out;
+    for (const Row& r : res.Value().Collect()) out.push_back(r.ToString());
+    EXPECT_TRUE(engine.LastError().empty()) << engine.LastError();
+    return out;
+  };
+  auto explain_text = [&](TransactionContext& ctx,
+                          const std::string& sql) -> std::string {
+    std::string out;
+    for (const std::string& line :
+         query_strings(ctx, "EXPLAIN ANALYZE " + sql)) {
+      out += line + "\n";
+    }
+    return out;
+  };
+
+  const std::string q_join_topn =
+      "SELECT a.k, SUM(a.v + b.v) AS s FROM big_a a JOIN big_b b "
+      "ON a.k = b.k GROUP BY a.k ORDER BY s DESC, a.k ASC LIMIT 10";
+  const std::string q_two_stage_topn =
+      "SELECT k, SUM(s1 + 1) AS s2 FROM "
+      "(SELECT k, SUM(v) AS s1 FROM big_a GROUP BY k) t "
+      "GROUP BY k ORDER BY s2 DESC, k ASC LIMIT 10";
+
+  struct Case {
+    std::string sql;
+    std::string chain_tag;
+    bool expect_replay;
+  };
+  const std::vector<Case> cases = {
+      {q_join_topn, "JoinPartitionChain(", false},
+      {q_two_stage_topn, "PartitionWiseChain(", true},
+  };
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  for (const Case& tc : cases) {
+    const std::string& sql = tc.sql;
+    const auto cold_ref = query_strings(ro, sql);
+    const uint64_t replays_before = PlanCacheStats().replays.load();
+    const auto warm_ref = query_strings(ro, sql);
+    EXPECT_EQ(cold_ref.size(), 10U) << sql;
+    EXPECT_EQ(warm_ref, cold_ref) << sql;
+    if (tc.expect_replay) {
+      EXPECT_GT(PlanCacheStats().replays.load(), replays_before) << sql;
+    }
+
+    {
+      const std::optional<std::string> prev =
+          []() -> std::optional<std::string> {
+        if (const char* v = platform::GetEnv("TINYLAMB_QUERY_MEMORY_BYTES")) {
+          return std::string(v);
+        }
+        return std::nullopt;
+      }();
+      ASSERT_EQ(platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES", "1048576", 1),
+                0);
+      const ScopeExit restore_mem([&] {
+        if (prev.has_value()) {
+          (void)platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES", prev->c_str(),
+                                 1);
+        } else {
+          (void)platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
+        }
+      });
+
+      const auto cold_1m = query_strings(ro, sql);
+      const uint64_t replays_1m = PlanCacheStats().replays.load();
+      const auto warm_1m = query_strings(ro, sql);
+      const std::string exp = explain_text(ro, sql);
+      EXPECT_EQ(cold_1m, cold_ref) << sql;
+      EXPECT_EQ(warm_1m, cold_ref) << sql;
+      if (tc.expect_replay) {
+        EXPECT_GT(PlanCacheStats().replays.load(), replays_1m) << sql;
+      }
+      EXPECT_NE(exp.find(tc.chain_tag), std::string::npos) << sql << "\n"
+                                                           << exp;
+      EXPECT_EQ(exp.find("l16_direct_groups="), std::string::npos)
+          << sql << "\n"
+          << exp;
+    }
+
+    const bool prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+    const ScopeExit restore_spill(
+        [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
+    EXPECT_EQ(query_strings(ro, sql), cold_ref) << sql;
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(ExecutorDirectCoverageTest,
+     UnionDistinctCommutativeAcrossBinaryAndCiSchemas) {
+  const std::string db_name = "dir_c6_p0_2_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine engine(*db);
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ExecSql(engine, ctx,
+            "CREATE TABLE t_ci (id INT64, s STRING COLLATE 'und:ci')");
+    ExecSql(engine, ctx, "INSERT INTO t_ci VALUES (1, 'x'), (2, NULL)");
+    ExecSql(engine, ctx,
+            "CREATE TABLE t_bin (id INT64, s STRING COLLATE 'binary')");
+    ExecSql(engine, ctx, "INSERT INTO t_bin VALUES (1, 'X')");
+    ExecSql(
+        engine, ctx,
+        "CREATE TABLE t_ci_s (id INT64, s STRUCT<c STRING COLLATE 'und:ci'>)");
+    ExecSql(engine, ctx,
+            "INSERT INTO t_ci_s VALUES (1, STRUCT('x' AS c)), (2, NULL)");
+    ExecSql(
+        engine, ctx,
+        "CREATE TABLE t_bin_s (id INT64, s STRUCT<c STRING COLLATE 'binary'>)");
+    ExecSql(engine, ctx, "INSERT INTO t_bin_s VALUES (1, STRUCT('X' AS c))");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&]() noexcept { budget.ResetTestKnobs(); });
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spill" : "resident");
+    budget.ResetTestKnobs();
+    budget.SetTestAlwaysSpill(spill);
+    if (spill) {
+      budget.SetTestOpMemoryBytes(4096);
+    }
+    TransactionContext ctx = db->BeginContext();
+    const auto collect = [&](const std::string& sql) {
+      std::vector<std::string> out;
+      auto res = engine.Execute(ctx, sql);
+      EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+      if (!res.HasValue()) {
+        return out;
+      }
+      for (const Row& row : res.Value().Collect()) {
+        if (row[0].IsNull()) {
+          out.push_back("<null>");
+        } else if (row[0].type == ValueType::kVarChar) {
+          out.emplace_back(row[0].AsStringView());
+        } else {
+          out.push_back(row[0].AsString());
+        }
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+      std::ranges::sort(out);
+      return out;
+    };
+
+    const auto bin_then_ci =
+        collect("SELECT s FROM t_bin UNION DISTINCT SELECT s FROM t_ci");
+    const auto ci_then_bin =
+        collect("SELECT s FROM t_ci UNION DISTINCT SELECT s FROM t_bin");
+    const auto expected_scalar = std::vector<std::string>{"<null>", "X", "x"};
+    EXPECT_EQ(bin_then_ci, expected_scalar);
+    EXPECT_EQ(ci_then_bin, expected_scalar);
+    EXPECT_EQ(collect("SELECT DISTINCT s FROM "
+                      "(SELECT s FROM t_bin UNION ALL SELECT s FROM t_ci)"),
+              expected_scalar);
+    EXPECT_EQ(collect("SELECT DISTINCT s FROM "
+                      "(SELECT s FROM t_ci UNION ALL SELECT s FROM t_bin)"),
+              expected_scalar);
+
+    // Untagged branch paired with a single und:ci branch folds in both orders.
+    EXPECT_EQ(collect("SELECT s FROM t_ci UNION DISTINCT SELECT 'X'").size(),
+              2U);
+    EXPECT_EQ(collect("SELECT 'X' UNION DISTINCT SELECT s FROM t_ci").size(),
+              2U);
+
+    // Dynamic binary value under an und:ci branch schema is never overwritten.
+    EXPECT_EQ(
+        collect("SELECT s FROM t_ci UNION DISTINCT "
+                "SELECT IF(id = 1, COLLATE('X', 'binary'), 'Y') FROM t_bin"),
+        expected_scalar);
+
+    const auto bin_s_then_ci_s =
+        collect("SELECT s FROM t_bin_s UNION DISTINCT SELECT s FROM t_ci_s");
+    const auto ci_s_then_bin_s =
+        collect("SELECT s FROM t_ci_s UNION DISTINCT SELECT s FROM t_bin_s");
+    EXPECT_EQ(bin_s_then_ci_s.size(), 3U);
+    EXPECT_EQ(ci_s_then_bin_s, bin_s_then_ci_s);
+
+    // Direct 3-way coordinator (including skew fallback when spilled):
+    // all 6 permutations of (und:ci, binary, untagged) produce the same set.
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Column bin_col("s", ValueType::kVarChar);
+    bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+    const Schema ci_sc("ci", {ci_col});
+    const Schema bin_sc("bin", {bin_col});
+    const Schema raw_sc("raw", {Column("s", ValueType::kVarChar)});
+    const size_t reps = spill ? 400U : 1U;
+    struct Arm {
+      Schema schema;
+      Value val;
+    };
+    const std::array<Arm, 3> arms{
+        Arm{ci_sc, CiText("a")},
+        Arm{bin_sc, BinaryText("b")},
+        Arm{raw_sc, Value("A")},
+    };
+    std::array<size_t, 3> perm{0, 1, 2};
+    do {
+      PipelineContext pctx(nullptr, QueryMemoryGrant{});
+      OocSetOpCoordinator coord(
+          SetOperationKind::kUnion, arms[perm[0]].schema,
+          {arms[perm[0]].schema, arms[perm[1]].schema, arms[perm[2]].schema});
+      for (size_t i = 0; i < 3; ++i) {
+        DataChunk chunk;
+        for (size_t r = 0; r < reps; ++r) {
+          chunk.Append(Row({arms[perm[i]].val}));
+        }
+        TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+        TileView tile;
+        ASSERT_SUCCESS(TileViewFromDataChunk(chunk, arena, &tile));
+        ASSERT_SUCCESS(coord.ConsumeFromSource(&pctx, i, tile));
+      }
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            coord.Finalize(&pctx));
+      ASSERT_SUCCESS(src->Open(&pctx));
+      std::vector<std::string> got;
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      for (;;) {
+        TileView tile;
+        ASSIGN_OR_ASSERT_FAIL(bool, has,
+                              src->NextTile(&pctx, arena, &tile, 1024));
+        if (!has) {
+          break;
+        }
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          got.push_back(std::string(tile.RowAt(r)[0].AsStringView()));
+        }
+      }
+      std::ranges::sort(got);
+      EXPECT_EQ(got, (std::vector<std::string>{"A", "a", "b"}));
+    } while (std::ranges::next_permutation(perm).found);
+
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+}
+
+TEST(ExecutorDirectCoverageTest, SetOperationPlanThreeWayCollationSymmetry) {
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("s", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  Column raw_col("s", ValueType::kVarChar);
+  const Plan p_ci =
+      std::make_shared<ValuesPlan>(Schema("ci", {ci_col}), std::vector<Row>{});
+  const Plan p_bin = std::make_shared<ValuesPlan>(Schema("bin", {bin_col}),
+                                                  std::vector<Row>{});
+  const Plan p_raw = std::make_shared<ValuesPlan>(Schema("raw", {raw_col}),
+                                                  std::vector<Row>{});
+  for (const SetOperationKind op :
+       {SetOperationKind::kUnion, SetOperationKind::kUnionAll,
+        SetOperationKind::kIntersect, SetOperationKind::kExcept}) {
+    EXPECT_EQ(SetOperationPlan({p_ci, p_bin}, op)
+                  .GetSchema()
+                  .GetColumn(0)
+                  .GetCollation(),
+              0U);
+    EXPECT_EQ(SetOperationPlan({p_bin, p_ci}, op)
+                  .GetSchema()
+                  .GetColumn(0)
+                  .GetCollation(),
+              0U);
+    EXPECT_EQ(SetOperationPlan({p_ci, p_raw}, op)
+                  .GetSchema()
+                  .GetColumn(0)
+                  .GetCollation(),
+              static_cast<uint8_t>(Collation::kCaseInsensitive));
+    EXPECT_EQ(SetOperationPlan({p_raw, p_ci}, op)
+                  .GetSchema()
+                  .GetColumn(0)
+                  .GetCollation(),
+              static_cast<uint8_t>(Collation::kCaseInsensitive));
+    EXPECT_EQ(SetOperationPlan({p_bin, p_raw}, op)
+                  .GetSchema()
+                  .GetColumn(0)
+                  .GetCollation(),
+              static_cast<uint8_t>(Collation::kBinary));
+    EXPECT_EQ(SetOperationPlan({p_raw, p_bin}, op)
+                  .GetSchema()
+                  .GetColumn(0)
+                  .GetCollation(),
+              static_cast<uint8_t>(Collation::kBinary));
+    std::array<Plan, 3> triple{p_ci, p_bin, p_raw};
+    std::array<size_t, 3> perm{0, 1, 2};
+    do {
+      const Plan a = triple[perm[0]];
+      const Plan b = triple[perm[1]];
+      const Plan c = triple[perm[2]];
+      EXPECT_EQ(SetOperationPlan({a, b, c}, op)
+                    .GetSchema()
+                    .GetColumn(0)
+                    .GetCollation(),
+                0U);
+      const Plan ab =
+          std::make_shared<SetOperationPlan>(std::vector<Plan>{a, b}, op);
+      const Plan bc =
+          std::make_shared<SetOperationPlan>(std::vector<Plan>{b, c}, op);
+      EXPECT_EQ(
+          SetOperationPlan({ab, c}, op).GetSchema().GetColumn(0).GetCollation(),
+          0U);
+      EXPECT_EQ(
+          SetOperationPlan({a, bc}, op).GetSchema().GetColumn(0).GetCollation(),
+          0U);
+    } while (std::ranges::next_permutation(perm).found);
+  }
+
+  const std::string db_name = "dir_c6_p0_2_3way_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine engine(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    ExecSql(engine, ctx, "CREATE TABLE t_ci (s STRING COLLATE 'und:ci')");
+    ExecSql(engine, ctx, "INSERT INTO t_ci VALUES ('a')");
+    ExecSql(engine, ctx, "CREATE TABLE t_bin (s STRING COLLATE 'binary')");
+    ExecSql(engine, ctx, "INSERT INTO t_bin VALUES ('b')");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::array<std::string, 3> arms{
+      "SELECT s FROM t_ci", "SELECT s FROM t_bin", "SELECT 'A' AS s"};
+  const std::vector<std::string> want3{"A", "a", "b"};
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&]() noexcept { budget.ResetTestKnobs(); });
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spill" : "resident");
+    budget.ResetTestKnobs();
+    budget.SetTestAlwaysSpill(spill);
+    if (spill) {
+      budget.SetTestOpMemoryBytes(4096);
+    }
+    TransactionContext ctx = db->BeginContext();
+    const auto collect = [&](const std::string& sql) {
+      std::vector<std::string> out;
+      auto res = engine.Execute(ctx, sql);
+      EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+      if (!res.HasValue()) {
+        return out;
+      }
+      for (const Row& row : res.Value().Collect()) {
+        out.push_back(row[0].IsNull() ? "<null>"
+                                      : std::string(row[0].AsStringView()));
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+      std::ranges::sort(out);
+      return out;
+    };
+
+    std::array<size_t, 3> perm{0, 1, 2};
+    do {
+      const size_t i0 = perm[0], i1 = perm[1], i2 = perm[2];
+      const std::string& a = arms[i0];
+      const std::string& b = arms[i1];
+      const std::string& c = arms[i2];
+      const auto is_ci_raw = [](size_t x, size_t y) {
+        return (x == 0 && y == 2) || (x == 2 && y == 0);
+      };
+      // All 6 flat UNION ALL + DISTINCT and flat UNION DISTINCT orders stay at
+      // 3 rows.
+      EXPECT_EQ(collect("SELECT DISTINCT s FROM (" + a + " UNION ALL " + b +
+                        " UNION ALL " + c + ")"),
+                want3)
+          << "uall-flat: " << i0 << i1 << i2;
+      EXPECT_EQ(collect(a + " UNION DISTINCT " + b + " UNION DISTINCT " + c),
+                want3)
+          << "flat: " << i0 << i1 << i2;
+      // Explicitly parenthesized (und:ci UNION untagged) folds to 1 row before
+      // uniting with binary (matching sql_collation_test.cpp:1483,1704). Any
+      // nesting whose inner pair is (und:ci, binary) or (binary, untagged)
+      // returns 3 rows in either branch order.
+      const auto expect_ci_raw_2 = [&](const std::string& sql,
+                                       const char* label) {
+        const auto got = collect(sql);
+        EXPECT_TRUE(got == (std::vector<std::string>{"a", "b"}) ||
+                    got == (std::vector<std::string>{"A", "b"}))
+            << label << ": " << i0 << i1 << i2 << " (" << sql << ")";
+      };
+      if (is_ci_raw(i0, i1)) {
+        expect_ci_raw_2(
+            "(" + a + " UNION DISTINCT " + b + ") UNION DISTINCT " + c,
+            "left-ci-raw");
+        expect_ci_raw_2("SELECT DISTINCT s FROM ((" + a + " UNION ALL " + b +
+                            ") UNION ALL " + c + ")",
+                        "uall-left-ci-raw");
+      } else {
+        EXPECT_EQ(
+            collect("(" + a + " UNION DISTINCT " + b + ") UNION DISTINCT " + c),
+            want3)
+            << "left: " << i0 << i1 << i2;
+        EXPECT_EQ(collect("SELECT DISTINCT s FROM ((" + a + " UNION ALL " + b +
+                          ") UNION ALL " + c + ")"),
+                  want3)
+            << "uall-left: " << i0 << i1 << i2;
+      }
+      if (is_ci_raw(i1, i2)) {
+        expect_ci_raw_2(
+            a + " UNION DISTINCT (" + b + " UNION DISTINCT " + c + ")",
+            "right-ci-raw");
+        expect_ci_raw_2("SELECT DISTINCT s FROM (" + a + " UNION ALL (" + b +
+                            " UNION ALL " + c + "))",
+                        "uall-right-ci-raw");
+      } else {
+        EXPECT_EQ(
+            collect(a + " UNION DISTINCT (" + b + " UNION DISTINCT " + c + ")"),
+            want3)
+            << "right: " << i0 << i1 << i2;
+        EXPECT_EQ(collect("SELECT DISTINCT s FROM (" + a + " UNION ALL (" + b +
+                          " UNION ALL " + c + "))"),
+                  want3)
+            << "uall-right: " << i0 << i1 << i2;
+      }
+    } while (std::ranges::next_permutation(perm).found);
+
+    // EXCEPT / INTERSECT on top of a mixed und:ci / binary UNION matches
+    // regardless of the inner union's branch order.
+    for (const std::string& inner : {
+             std::string(
+                 "SELECT s FROM t_ci UNION DISTINCT SELECT s FROM t_bin"),
+             std::string(
+                 "SELECT s FROM t_bin UNION DISTINCT SELECT s FROM t_ci"),
+             std::string("SELECT s FROM t_ci UNION ALL SELECT s FROM t_bin"),
+             std::string("SELECT s FROM t_bin UNION ALL SELECT s FROM t_ci"),
+         }) {
+      EXPECT_EQ(collect("SELECT s FROM (" + inner +
+                        ") EXCEPT DISTINCT SELECT 'A' AS s"),
+                (std::vector<std::string>{"b"}))
+          << inner;
+      EXPECT_EQ(collect("SELECT s FROM (" + inner +
+                        ") INTERSECT DISTINCT SELECT 'A' AS s"),
+                (std::vector<std::string>{"a"}))
+          << inner;
+      EXPECT_EQ(collect("SELECT s FROM (" + inner +
+                        ") EXCEPT DISTINCT SELECT 'B' AS s"),
+                (std::vector<std::string>{"a", "b"}))
+          << inner;
+    }
+
+    // Flat 4-way UNION DISTINCT with an untyped NULL stays commutative, and
+    // INTERSECT still binds tighter than UNION DISTINCT.
+    EXPECT_EQ(
+        collect("SELECT s FROM t_ci UNION DISTINCT SELECT NULL AS s "
+                "UNION DISTINCT SELECT 'A' UNION DISTINCT SELECT s FROM t_bin"),
+        (std::vector<std::string>{"<null>", "A", "a", "b"}));
+    EXPECT_EQ(collect("SELECT s FROM t_ci UNION DISTINCT SELECT s FROM t_bin "
+                      "INTERSECT DISTINCT SELECT 'z' AS s"),
+              (std::vector<std::string>{"a"}));
+
     ASSERT_SUCCESS(ctx.Abort());
   }
 }

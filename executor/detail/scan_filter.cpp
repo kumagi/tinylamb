@@ -380,7 +380,7 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
     }
     if (StatusOr<Value> val = expr->TryEvaluate(Row(), Schema());
         val.HasValue()) {
-      *expr_ptr = ConstantValueExp(val.MoveValue());
+      *expr_ptr = FoldedConstantExp(expr, val.MoveValue());
     }
   };
   try_fold_const(&column);
@@ -2148,6 +2148,22 @@ Value CoerceUnnestJsonMember(const Str& member_text, SV declared_type) {
   return parsed;
 }
 
+Str UniqueUnnestSlotName(const Vec<Column>& cols, const Str& base, SV suffix) {
+  const auto taken = [&](SV candidate) {
+    return rg::any_of(cols, [&](const Column& c) {
+      return IdentifierEquals(c.Name().name, candidate);
+    });
+  };
+  if (!taken(base)) {
+    return base;
+  }
+  Str slot = base + Str(suffix);
+  for (size_t n = 2; taken(slot); ++n) {
+    slot = base + Str(suffix) + std::to_string(n);
+  }
+  return slot;
+}
+
 Relation UnnestProtoElements(const SelectSource& source, const Str& col_name,
                              Vec<Value> elements) {
   Relation result;
@@ -2186,7 +2202,8 @@ Relation UnnestProtoElements(const SelectSource& source, const Str& col_name,
     cols.emplace_back(col_name + "." + field_names[f], type);
   }
   if (!source.offset_alias.empty()) {
-    cols.emplace_back(source.offset_alias, VT::kInt64);
+    cols.emplace_back(
+        UniqueUnnestSlotName(cols, source.offset_alias, "$offset"), VT::kInt64);
   }
   result.schema = Schema("", std::move(cols));
   for (size_t r = 0; r < elements.size(); ++r) {
@@ -2319,11 +2336,12 @@ Relation UnnestStructElements(const SelectSource& source, const Str& col_name,
     cols.emplace_back(fname, ftype);
   }
   if (keep_element) {
-    cols.emplace_back(col_name,
+    cols.emplace_back(UniqueUnnestSlotName(cols, col_name, "$elem"),
                       elem_type == VT::kStruct ? VT::kStruct : VT::kVarChar);
   }
   if (!source.offset_alias.empty()) {
-    cols.emplace_back(source.offset_alias, VT::kInt64);
+    cols.emplace_back(
+        UniqueUnnestSlotName(cols, source.offset_alias, "$offset"), VT::kInt64);
   }
   result.schema = Schema("", std::move(cols));
   for (size_t r = 0; r < parsed_rows.size(); ++r) {
@@ -2393,7 +2411,8 @@ Relation UnnestValueToRelation(const SelectSource& source,
   Relation result;
   Vec<Column> cols{Column(col_name, elem_type)};
   if (!source.offset_alias.empty()) {
-    cols.emplace_back(source.offset_alias, VT::kInt64);
+    cols.emplace_back(
+        UniqueUnnestSlotName(cols, source.offset_alias, "$offset"), VT::kInt64);
   }
   result.schema = Schema("", std::move(cols));
   for (size_t r = 0; r < elements.size(); ++r) {

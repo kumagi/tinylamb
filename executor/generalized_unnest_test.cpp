@@ -19,11 +19,20 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/constant_executor.hpp"
+#include "executor/detail/scan_filter.hpp"
+#include "executor/unnest.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/data_chunk.hpp"
+#include "expression/statement.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "type/column.hpp"
 #include "type/row.hpp"
+#include "type/schema.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -200,6 +209,144 @@ TEST_F(GeneralizedUnnestTest, MicrobenchmarkResidualAggregateAndDerived) {
 
   bench("ResidualAgg", q_residual);
   bench("DerivedTable", q_derived);
+}
+
+TEST(UnnestExecutorSlotIsolationTest,
+     CollidingAliasAndOffsetPreserveElementAndOffset) {
+  const std::string name = "unnest_slot_iso_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  TransactionContext tx = db->BeginContext();
+
+  const Value s0 = Value::Struct({{"k", Value(7)}, {"v", Value(8)}});
+  const Value s1 = Value::Struct({{"k", Value(9)}, {"v", Value(10)}});
+  const Value arr = Value::Array({s0, s1}, "STRUCT<k INT64, v INT64>");
+  const Expression arr_expr = ConstantValueExp(arr);
+
+  SelectSource src;
+  src.alias = "k";
+  src.offset_alias = "v";
+  const relational_detail::Relation rel =
+      relational_detail::UnnestValueToRelation(src, arr);
+
+  ASSERT_EQ(rel.schema.ColumnCount(), 4U);
+  EXPECT_EQ(rel.schema.GetColumn(0).Name().name, "k");
+  EXPECT_EQ(rel.schema.GetColumn(1).Name().name, "v");
+  EXPECT_NE(rel.schema.GetColumn(2).Name().name, "k");
+  EXPECT_NE(rel.schema.GetColumn(3).Name().name, "v");
+
+  auto drain = [&](const Schema& plan_schema) {
+    auto child = std::make_shared<ConstantExecutor>(std::vector<Row>{Row({})});
+    UnnestExecutor exec(tx, Schema(), child, arr_expr, "k", "v",
+                        /*left_outer=*/false, plan_schema);
+    std::vector<Row> out;
+    DataChunk batch;
+    while (exec.NextBatch(&batch) > 0) {
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        out.push_back(batch.RowAt(i));
+      }
+    }
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  const Schema correlated_written(
+      "k", {Column(ColumnName("k", "k"), ValueType::kNull),
+            Column(ColumnName("k", "v"), ValueType::kInt64)});
+  const Schema correlated_renamed(
+      "k", {Column(ColumnName("k", rel.schema.GetColumn(2).Name().name),
+                   ValueType::kNull),
+            Column(ColumnName("k", rel.schema.GetColumn(3).Name().name),
+                   ValueType::kInt64)});
+  const Schema constant_shape(
+      "k", {Column(ColumnName("k", "k"), ValueType::kInt64),
+            Column(ColumnName("k", "v"), ValueType::kInt64),
+            Column(ColumnName("k", rel.schema.GetColumn(2).Name().name),
+                   ValueType::kStruct),
+            Column(ColumnName("k", rel.schema.GetColumn(3).Name().name),
+                   ValueType::kInt64)});
+
+  const std::vector<Row> expected_pair{Row({s0, Value(0)}),
+                                       Row({s1, Value(1)})};
+  EXPECT_EQ(drain(correlated_written), expected_pair);
+  EXPECT_EQ(drain(correlated_renamed), expected_pair);
+  EXPECT_EQ(drain(constant_shape),
+            (std::vector<Row>{Row({Value(7), Value(8), s0, Value(0)}),
+                              Row({Value(9), Value(10), s1, Value(1)})}));
+
+  // A literal `$elem` field pushes the element slot to `$elem2`.
+  const Value tricky = Value::Struct({{"k", Value(1)}, {"k$elem", Value(2)}});
+  const Value tricky_arr =
+      Value::Array({tricky}, "STRUCT<k INT64, k$elem INT64>");
+  const relational_detail::Relation tricky_rel =
+      relational_detail::UnnestValueToRelation(src, tricky_arr);
+  ASSERT_EQ(tricky_rel.schema.ColumnCount(), 4U);
+  EXPECT_EQ(tricky_rel.schema.GetColumn(2).Name().name, "k$elem2");
+
+  // NULL-only array still aligns the renamed element and offset slots.
+  auto null_child =
+      std::make_shared<ConstantExecutor>(std::vector<Row>{Row({})});
+  UnnestExecutor null_exec(
+      tx, Schema(), null_child,
+      ConstantValueExp(Value::Array({Value()}, "STRUCT<k INT64, v INT64>")),
+      "k", "v", /*left_outer=*/false, correlated_renamed);
+  DataChunk null_batch;
+  ASSERT_EQ(null_exec.NextBatch(&null_batch), 1U);
+  EXPECT_TRUE(null_batch.RowAt(0)[0].IsNull());
+  EXPECT_EQ(null_batch.RowAt(0)[1], Value(0));
+
+  // Unnamed unknown-shape struct UNNEST (`alias == "unnest"`, planned schema
+  // `[unnest]` or `[unnest, o]`) synthesizes the STRUCT element rather than
+  // NULL even when UnnestStructElements omits `keep_element` (including a
+  // 1-field struct whose field happens to be named "unnest").
+  for (const Value& test_arr : {
+           arr,
+           Value::Array({Value::Struct({{"unnest", Value(77)}})},
+                        "STRUCT<unnest INT64>"),
+       }) {
+    auto u_child =
+        std::make_shared<ConstantExecutor>(std::vector<Row>{Row({})});
+    const Schema unnamed_plan(
+        "unnest", {Column(ColumnName("unnest", "unnest"), ValueType::kNull),
+                   Column(ColumnName("unnest", "o"), ValueType::kInt64)});
+    UnnestExecutor u_exec(tx, Schema(), u_child, ConstantValueExp(test_arr),
+                          "unnest", "o", /*left_outer=*/false, unnamed_plan);
+    DataChunk u_batch;
+    ASSERT_EQ(u_exec.NextBatch(&u_batch), test_arr.ArrayElements().size());
+    for (size_t i = 0; i < test_arr.ArrayElements().size(); ++i) {
+      EXPECT_EQ(u_batch.RowAt(i)[0], test_arr.ArrayElements()[i]);
+      EXPECT_EQ(u_batch.RowAt(i)[1], Value(static_cast<int64_t>(i)));
+    }
+  }
+
+  // Scalar and proto UNNEST self-colliding WITH OFFSET get a unique `$offset`
+  // slot rather than duplicating `u`.
+  {
+    SelectSource scalar_src;
+    scalar_src.alias = "u";
+    scalar_src.offset_alias = "U";
+    const relational_detail::Relation scalar_rel =
+        relational_detail::UnnestValueToRelation(
+            scalar_src, Value::Array({Value(10), Value(20)}, "INT64"));
+    ASSERT_EQ(scalar_rel.schema.ColumnCount(), 2U);
+    EXPECT_EQ(scalar_rel.schema.GetColumn(0).Name().name, "u");
+    EXPECT_EQ(scalar_rel.schema.GetColumn(1).Name().name, "U$offset");
+
+    SelectSource proto_src;
+    proto_src.alias = "p";
+    proto_src.offset_alias = "p";
+    const relational_detail::Relation proto_rel =
+        relational_detail::UnnestValueToRelation(
+            proto_src, Value::Array({Value("x: 1")}, "PROTO"));
+    ASSERT_GE(proto_rel.schema.ColumnCount(), 2U);
+    EXPECT_EQ(proto_rel.schema.GetColumn(0).Name().name, "p");
+    EXPECT_EQ(proto_rel.schema.GetColumn(proto_rel.schema.ColumnCount() - 1)
+                  .Name()
+                  .name,
+              "p$offset");
+  }
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace

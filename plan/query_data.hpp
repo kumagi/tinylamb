@@ -7,6 +7,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -174,6 +175,13 @@ struct QueryData {
   // FROM relation identities (or lowercase CTE/table names) that are
   // single-column scalar value tables (SELECT AS VALUE ...).
   std::unordered_set<std::string> scalar_value_relations_;
+  // Lowercase names of every CTE in scope whose body the caller already
+  // detached from the statement (bound as a shared plan, lifted, or inherited
+  // from an enclosing statement). Expression subqueries still name them, so a
+  // rule that resolves a subquery FROM item against the catalog must first ask
+  // IsShadowedCte(): the CTE hides a base table of the same name.
+  std::unordered_set<std::string> shadowed_cte_names_;
+  [[nodiscard]] bool IsShadowedCte(std::string_view table) const;
 };
 
 // Tracks proto value tables created via CREATE TABLE ... AS SELECT AS <proto>

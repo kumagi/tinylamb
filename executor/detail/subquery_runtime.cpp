@@ -99,6 +99,15 @@ bool HasSelectAgg(const Stmt& s) {
   });
 }
 
+// Tests every FROM item, descending into parenthesized-join operands.
+template <typename Fn>
+bool AllSources(  // NOLINT(misc-no-recursion)
+    const Vec<Src>& sources, Fn&& fn) {
+  return rg::all_of(sources, [&](const Src& src) {
+    return fn(src) && AllSources(src.nested_sources, fn);
+  });
+}
+
 template <typename Fn>
 bool AllStmtExprs(const Stmt& s, bool join_cond, bool extra_src, Fn&& fn,
                   bool distinct_on = true) {
@@ -113,7 +122,7 @@ bool AllStmtExprs(const Stmt& s, bool join_cond, bool extra_src, Fn&& fn,
   if (!join_cond && !extra_src) {
     return true;
   }
-  return rg::all_of(s.Sources(), [&](const Src& src) {
+  return AllSources(s.Sources(), [&](const Src& src) {
     if (join_cond && !ok(src.join_condition)) {
       return false;
     }
@@ -245,7 +254,7 @@ void WalkStatementTableRefs(const Stmt& stmt, const StrSet& shadowed,
       self(self, ch);
     }
   };
-  for (const Src& src : stmt.Sources()) {
+  AllSources(stmt.Sources(), [&](const Src& src) {
     if (names != nullptr || (src.query == nullptr && src.unnest == nullptr)) {
       record(src.table);
     }
@@ -255,7 +264,8 @@ void WalkStatementTableRefs(const Stmt& stmt, const StrSet& shadowed,
     if (src.table.empty() && src.vector_search.has_value()) {
       record(src.vector_search->table);
     }
-  }
+    return true;
+  });
   AllStmtExprs(stmt, true, true, [&](const Expr& e) {
     walk_expr(walk_expr, e);
     return true;
@@ -533,12 +543,12 @@ bool StatementVolatileImpl(const Stmt& s,
   return !AllStmtExprs(
              s, true, true,
              [](const Expr& e) { return !ExpressionContainsVolatile(e); }) ||
-         rg::any_of(
-             s.Sources(),
-             [&](const Src& src) {
-               return src.sample ||
-                      (src.query && StatementVolatileImpl(*src.query, visited));
-             }) ||
+         !AllSources(s.Sources(),
+                     [&](const Src& src) {
+                       return !src.sample &&
+                              (!src.query ||
+                               !StatementVolatileImpl(*src.query, visited));
+                     }) ||
          rg::any_of(s.WithQueries(),
                     [&](const auto& kv) {
                       return kv.second &&

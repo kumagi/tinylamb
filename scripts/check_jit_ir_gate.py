@@ -137,7 +137,8 @@ _ENCODED_READ_FN_RE = re.compile(
     r"dict_filter_u16_u32|dict_probe|forbp_unpack_fl|rowref_gather))$"
 )
 _WINDOW_STAGE_FN_RE = re.compile(
-    r"^tinylamb_win_(?:boundary_mask|rank|nav|rows_invertible|"
+    r"^tinylamb_win_(?:boundary_mask|rank|nav|"
+    r"rows_(?:count|sum|avg)(?:_null)?|"
     r"(?:double|daba)_(?:rows_u|range_u|whole|bounded))$"
 )
 _SORT_STAGE_FN_RE = re.compile(
@@ -231,8 +232,10 @@ _LOAD_BM_RE = re.compile(r"=\s*load\s+(?:atomic\s+)?i(?:8|32|64),\s*ptr\s+(%[A-Z
 _STORE_BM_RE = re.compile(r"\bstore\s+(?:atomic\s+)?i(?:8|32|64)\s+[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
 
 _COLD_FN_SUFFIX_RE = re.compile(r"(?:_cold|_warm|_gen|_replay|_fallback|_slow)$")
-_WARM_FN_SUFFIX_RE = re.compile(r"_warm$")
+_SOLO_PROMOTABLE_SUFFIX_RE = re.compile(r"(?:_warm|_gen)$")
 _MANGLE_SUFFIX_RE = re.compile(r"\$tl\d+$")
+DEFAULT_MAX_PER_FN_RSP_G5 = 0.08
+STRICT_MAX_PER_FN_RSP = 0.05
 
 # G4 execution-aware quality check regexes.
 _NO_LICM_MD_RE = re.compile(r'"llvm\.(?:loop\.)?licm\.disable"')
@@ -250,6 +253,10 @@ _LOAD_INST_RE = re.compile(
     r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*load\s+(?!volatile\b)(?!atomic\b)"
     r"[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b"
 )
+_ALLOCA_DEF_RE = re.compile(r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*alloca\b", re.M)
+_HELPER_CALL_ARGS_RE = re.compile(r"\bcall\b[^\n@]*@Tinylamb\w+\(([^\n]*)\)")
+_SSA_NAME_RE = re.compile(r"%[A-Za-z0-9_.$]+")
+_LOAD_VOLATILE_RE = re.compile(r"=\s*load\s+volatile\b")
 _GEP_CONST_RE = re.compile(
     r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*"
     r"[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)((?:,\s*i\d+\s+-?\d+)+)\s*$"
@@ -398,9 +405,9 @@ def is_hot_function(name: str) -> bool:
   return True
 
 
-def _is_warm_function(name: str) -> bool:
-  """Return True if a JIT function name ends with `_warm` (before `$tl<N>`)."""
-  return bool(_WARM_FN_SUFFIX_RE.search(_MANGLE_SUFFIX_RE.sub("", name)))
+def _is_solo_promotable_function(name: str) -> bool:
+  """Return True if a JIT function name ends with `_warm` or `_gen` (before `$tl<N>`)."""
+  return bool(_SOLO_PROMOTABLE_SUFFIX_RE.search(_MANGLE_SUFFIX_RE.sub("", name)))
 
 
 def _format_fn_list(fns: list[str], cap: int = 10) -> str:
@@ -455,59 +462,13 @@ def _split_basic_blocks(body: str) -> list[tuple[str, list[str]]]:
   return blocks
 
 
-def _count_hot_loop_invariant_reloads(hdr: str, body: str) -> int:
-  """Count loop-invariant loads from readonly/unwritten bases inside hot loops.
-
-  Detects descriptor/column-pointer/literal reloads inside hot backedge loops
-  (e.g. `gep %desc, <const>` + `load`) while skipping cold OOW/miss/slow blocks
-  and ignoring loads whose base is written inside the loop or lacks a readonly
-  root.
-  """
-  blocks = _split_basic_blocks(body)
+def _find_hot_loops(
+    blocks: list[tuple[str, list[str]]],
+) -> tuple[list[tuple[int, int, set[int]]], dict[int, set[int]]]:
+  """Return `(header, latch, blocks)` of every non-cold natural loop + dominators."""
   if not blocks:
-    return 0
+    return [], {}
   label_to_idx = {lbl: idx for idx, (lbl, _) in enumerate(blocks)}
-  lp = hdr.find("(")
-  rp = hdr.rfind(")")
-  param_str = hdr[lp + 1:rp] if (lp >= 0 and rp > lp) else ""
-  readonly_roots: set[str] = set(_READONLY_PARAM_RE.findall(param_str))
-
-  # Track constant-offset GEP chains and loads rooted in readonly params across
-  # the whole function so we know which pointers cannot alias mutable state.
-  gep_parent: dict[str, str] = {}
-  load_src: dict[str, str] = {}
-  for _lbl, lines in blocks:
-    for ln in lines:
-      gm = _GEP_CONST_RE.match(ln)
-      if gm:
-        gep_parent[gm.group(1)] = gm.group(2)
-        continue
-      lm = _LOAD_INST_RE.match(ln)
-      if lm:
-        load_src[lm.group(1)] = lm.group(2)
-
-  def _root_ptr(var: str) -> str:
-    seen: set[str] = set()
-    cur = var
-    while cur in gep_parent and cur not in seen:
-      seen.add(cur)
-      cur = gep_parent[cur]
-    return cur
-
-  def _is_readonly_chain(var: str) -> bool:
-    seen: set[str] = set()
-    cur = var
-    while cur not in seen:
-      seen.add(cur)
-      r = _root_ptr(cur)
-      if r in readonly_roots:
-        return True
-      if r in load_src:
-        cur = load_src[r]
-        continue
-      break
-    return False
-
   # Build CFG edges (stripping `;` comments so `; preds = ...` never creates
   # phantom edges) and compute exact dominators so backedges are exact
   # regardless of LLVM's basic-block layout order.
@@ -561,7 +522,6 @@ def _count_hot_loop_invariant_reloads(hdr: str, body: str) -> int:
   ]
 
   loops_with_latch: list[tuple[int, int, set[int]]] = []
-  loop_headers: set[int] = set()
   for latch, header in backedges:
     if _COLD_LOOP_BB_RE.match(blocks[header][0]):
       continue
@@ -576,10 +536,95 @@ def _count_hot_loop_invariant_reloads(hdr: str, body: str) -> int:
           lset.add(p)
           work.append(p)
     loops_with_latch.append((header, latch, lset))
-    loop_headers.add(header)
 
+  return loops_with_latch, dom
+
+
+def _count_stack_scratch(body: str) -> int:
+  """Count a function's allocas except operand arrays of runtime helpers.
+
+  `TinylambConcatN` takes its operands as a stack array by contract. Any other
+  stack memory holds what registers should.
+  """
+  operands: set[str] = set()
+  for args in _HELPER_CALL_ARGS_RE.findall(body):
+    operands.update(_SSA_NAME_RE.findall(args))
+  return sum(v not in operands for v in _ALLOCA_DEF_RE.findall(body))
+
+
+def _count_hot_loop_volatile_loads(body: str) -> int:
+  """Count `load volatile` in the non-cold blocks of a function's hot loops.
+
+  They are exempt from the invariant-reload rule (volatile pins a load where
+  only some rows need it), so they are reported on their own.
+  """
+  blocks = _split_basic_blocks(body)
+  loops, _dom = _find_hot_loops(blocks)
+  hot: set[int] = set().union(*(lset for _h, _l, lset in loops))
+  return sum(
+      bool(_LOAD_VOLATILE_RE.search(ln.split(";", 1)[0]))
+      for idx in hot
+      if not _COLD_LOOP_BB_RE.match(blocks[idx][0])
+      for ln in blocks[idx][1]
+  )
+
+
+def _count_hot_loop_invariant_reloads(hdr: str, body: str) -> int:
+  """Count loop-invariant loads from readonly/unwritten bases inside hot loops.
+
+  Detects descriptor/column-pointer/literal reloads inside hot backedge loops
+  (e.g. `gep %desc, <const>` + `load`) while skipping cold OOW/miss/slow blocks
+  and ignoring loads whose base is written inside the loop or lacks a readonly
+  root.
+  """
+  blocks = _split_basic_blocks(body)
+  if not blocks:
+    return 0
+  lp = hdr.find("(")
+  rp = hdr.rfind(")")
+  param_str = hdr[lp + 1:rp] if (lp >= 0 and rp > lp) else ""
+  readonly_roots: set[str] = set(_READONLY_PARAM_RE.findall(param_str))
+
+  # Track constant-offset GEP chains and loads rooted in readonly params across
+  # the whole function so we know which pointers cannot alias mutable state.
+  gep_parent: dict[str, str] = {}
+  load_src: dict[str, str] = {}
+  for _lbl, lines in blocks:
+    for ln in lines:
+      gm = _GEP_CONST_RE.match(ln)
+      if gm:
+        gep_parent[gm.group(1)] = gm.group(2)
+        continue
+      lm = _LOAD_INST_RE.match(ln)
+      if lm:
+        load_src[lm.group(1)] = lm.group(2)
+
+  def _root_ptr(var: str) -> str:
+    seen: set[str] = set()
+    cur = var
+    while cur in gep_parent and cur not in seen:
+      seen.add(cur)
+      cur = gep_parent[cur]
+    return cur
+
+  def _is_readonly_chain(var: str) -> bool:
+    seen: set[str] = set()
+    cur = var
+    while cur not in seen:
+      seen.add(cur)
+      r = _root_ptr(cur)
+      if r in readonly_roots:
+        return True
+      if r in load_src:
+        cur = load_src[r]
+        continue
+      break
+    return False
+
+  loops_with_latch, dom = _find_hot_loops(blocks)
   if not loops_with_latch:
     return 0
+  loop_headers = {header for header, _latch, _lset in loops_with_latch}
 
   counted: set[tuple[int, str]] = set()
   for header, latch, lset in loops_with_latch:
@@ -738,6 +783,36 @@ def _count_dead_empty_loops(body: str) -> int:
         counted.add(idx)
         break
   return dead
+
+
+def _may_loop(body: str) -> bool:
+  """Return False only if `body` provably contains no loop.
+
+  That takes an acyclic CFG with understood terminators and no call that could
+  hide a loop in another function; anything else counts as looping.
+  """
+  if _NON_INTRINSIC_CALL_RE.search(body):
+    return True
+  blocks = _split_basic_blocks(body)
+  succs: dict[str, list[str]] = {}
+  for lbl, lines in blocks:
+    code = [ln.split(";", 1)[0].strip() for ln in lines]
+    insts = [ln for ln in code if ln]
+    if not insts or not re.match(r"(?:ret|br|unreachable)\b", insts[-1]):
+      return True
+    succs[lbl] = _BR_TARGET_RE.findall(insts[-1])
+  if not blocks or any(t not in succs for ts in succs.values() for t in ts):
+    return True
+  # Peel blocks whose successors are all peeled; a cycle never peels.
+  peeled: set[str] = set()
+  while len(peeled) < len(succs):
+    ready = [
+        b for b, ts in succs.items() if b not in peeled and peeled.issuperset(ts)
+    ]
+    if not ready:
+      return True
+    peeled.update(ready)
+  return False
 
 
 def _count_non_align_ptrtoint(body: str) -> int:
@@ -1044,6 +1119,8 @@ def parse_ir_module(
   # updates are aggregate-state RMW, not output null-bitmap RMW.
   null_rmw_hot = 0
   hot_alloca_post = 0
+  hot_loop_volatile_loads = 0
+  stack_scratch = 0
   hot_calls_post = 0
   hot_loop_invariant_reloads = 0
   not_null_memset_count = 0
@@ -1066,6 +1143,9 @@ def parse_ir_module(
   non_align_ptrtoint_fns: list[str] = []
   for fn_name, _hdr, body in _iter_ir_functions_with_header(post_ir):
     defined_fns += 1
+    # `_warm` / `_gen` kernels loop over rows too, so no suffix is exempt.
+    hot_loop_volatile_loads += _count_hot_loop_volatile_loads(body)
+    stack_scratch += _count_stack_scratch(body)
     fn_dead_loops = _count_dead_empty_loops(body)
     if fn_dead_loops > 0:
       dead_empty_loops += fn_dead_loops
@@ -1204,6 +1284,8 @@ def parse_ir_module(
       "ptrtoint_post": len(_PTRTOINT_RE.findall(post_ir)),
       "alloca_post": len(_ALLOCA_RE.findall(post_ir)),
       "hot_alloca_post": hot_alloca_post,
+      "hot_loop_volatile_loads": hot_loop_volatile_loads,
+      "stack_scratch": stack_scratch,
       "hot_calls_post": hot_calls_post,
       "zero_call_unvec_scalar_stage": int(
           tag == "tinylamb_scalar_stage" and not post_vec and hot_calls_post == 0
@@ -1353,14 +1435,16 @@ def parse_objdump_text(disasm: str) -> dict[str, Any]:
     elif line.strip():
       prev_was_movabs = False
 
-  # Exclude `_warm` functions as cold only when a non-cold hot function coexists
-  # in the same object file. When a `_warm` function has no coexisting hot peer
-  # (e.g. `tinylamb_scalar_stage_warm` as the sole function in
-  # `tinylamb_scalar_stage_dense_scalar-*.o`), keep it hot so it counts toward
-  # `hot_rsp_ratio`, `worst_hot_fns_non_tier_d`, and `--strict-per-fn-rsp`.
+  # Exclude `_warm`/`_gen` functions as cold only when a non-cold hot
+  # function coexists in the same object file. When a `_warm` or `_gen`
+  # function has no coexisting hot peer (e.g. `tinylamb_scalar_stage_warm` in
+  # `tinylamb_scalar_stage_dense_scalar-*.o`, or `tinylamb_group_agg_exec_gen`
+  # in `tinylamb_group_agg-*.o`), keep it hot so it counts toward
+  # `hot_rsp_ratio`, `worst_hot_fns_non_tier_d`, `--max-per-fn-rsp`, and
+  # `--strict-per-fn-rsp`.
   if not any(s["hot"] and s["insns"] > 0 for s in fn_stats.values()):
     for s in fn_stats.values():
-      if _is_warm_function(s["name"]):
+      if _is_solo_promotable_function(s["name"]):
         s["hot"] = True
 
   hot_insns = sum(s["insns"] for s in fn_stats.values() if s["hot"])
@@ -1754,6 +1838,7 @@ def analyze_dump_dir(
   dead_empty_loops_by_kind: Counter[str] = Counter()
   dead_empty_loop_fns: list[str] = []
   scalar_stage_non_align_ptrtoint_fns: list[str] = []
+  scalar_stage_alloca_mods: list[str] = []
   has_avx512f = False
   target_cpu = ""
   hot_fns: list[dict[str, Any]] = []
@@ -1804,15 +1889,12 @@ def analyze_dump_dir(
     tc["pre_files"] += int(ir_m["has_pre"])
     tc["pre_vec_files"] += int(ir_m["pre_vec"])
     tc["vec_files"] += int(ir_m["post_vec"])
-    has_ga_exec_single = (
-        tag == "tinylamb_group_agg"
-        and bool(
-            re.search(
-                r"^define\b[^@\n]*@tinylamb_group_agg_exec_single\b",
-                post_ir,
-                re.M,
-            )
-        )
+    # Loop-free `_exec_single` kernels (O(1) COUNT(*)) have nothing to
+    # vectorize, so only looping ones enter the SIMD ratio.
+    has_ga_exec_single = tag == "tinylamb_group_agg" and any(
+        _MANGLE_SUFFIX_RE.sub("", name) == "tinylamb_group_agg_exec_single"
+        and _may_loop(body)
+        for name, body in _iter_ir_functions(post_ir)
     )
     if has_ga_exec_single:
       tc["single_files"] += 1
@@ -1829,6 +1911,11 @@ def analyze_dump_dir(
     totals["alloca_post"] += ir_m["alloca_post"]
     if not is_tier_d:
       totals["hot_non_tier_d_alloca"] += ir_m["hot_alloca_post"]
+      totals["non_tier_d_alloca"] += ir_m["alloca_post"]
+      totals["hot_loop_volatile_loads"] += ir_m["hot_loop_volatile_loads"]
+      if ir_m["stack_scratch"] > 0 and _classify_module_kind(tag) == "scalar_stage":
+        totals["scalar_stage_alloca"] += ir_m["stack_scratch"]
+        scalar_stage_alloca_mods.append(stem)
     totals["zero_call_unvec_scalar_stage_modules"] += ir_m[
         "zero_call_unvec_scalar_stage"
     ]
@@ -2128,12 +2215,15 @@ def analyze_dump_dir(
       "dead_empty_loops_by_kind": dict(sorted(dead_empty_loops_by_kind.items())),
       "dead_empty_loop_fns": dead_empty_loop_fns,
       "scalar_stage_non_align_ptrtoint_fns": scalar_stage_non_align_ptrtoint_fns,
+      "scalar_stage_alloca_mods": scalar_stage_alloca_mods,
       "totals": {
           k: totals[k]
           for k in (
               "modules", "pre_modules", "vec_files", "fmf_violations",
               "inttoptr_pre", "inttoptr_post", "ptrtoint_pre", "ptrtoint_post",
               "alloca_post", "hot_non_tier_d_alloca",
+              "non_tier_d_alloca", "scalar_stage_alloca",
+              "hot_loop_volatile_loads",
               "zero_call_unvec_scalar_stage_modules",
               "duplicate_post_modules",
               "with_overflow_post", "masked_io_post",
@@ -2192,6 +2282,7 @@ def evaluate_gate(
     check_dead_in_jit_test: bool = False,
     require_vpcompress: bool = False,
     strict_per_fn_rsp: bool = False,
+    max_per_fn_rsp: float | None = None,
     require_ht_probe: bool = False,
     require_narrow_lanes: bool = False,
     require_encoded_reads: bool = False,
@@ -2342,6 +2433,14 @@ def evaluate_gate(
             f"from {gate} hot-fn (%rsp) gate "
             f"(tier_d={tier_d_rsp * 100:.2f}%, {tier_d_hot_insns} hot insns)"
         )
+      if strict_per_fn_rsp:
+        per_fn_rsp_limit: float | None = STRICT_MAX_PER_FN_RSP
+      elif max_per_fn_rsp is not None:
+        per_fn_rsp_limit = max_per_fn_rsp if max_per_fn_rsp > 0.0 else None
+      elif g >= 5:
+        per_fn_rsp_limit = DEFAULT_MAX_PER_FN_RSP_G5
+      else:
+        per_fn_rsp_limit = None
       if rsp is not None:
         if rsp >= 0.05:
           suffix = " (excl. Tier D)" if tier_d_objs > 0 else ""
@@ -2349,14 +2448,14 @@ def evaluate_gate(
               f"[{label}] hot-fn (%rsp) ratio{suffix}={rsp * 100:.2f}% "
               f"(must be < 5.00% at {gate})"
           )
-        if strict_per_fn_rsp and rsp_max is not None and rsp_max >= 0.05:
+        if per_fn_rsp_limit is not None and rsp_max is not None and rsp_max >= per_fn_rsp_limit:
           worst = next(
               (fn for fn in worst_list if fn.get("insns", 0) >= 20),
               {},
           )
           failures.append(
               f"[{label}] worst hot-fn (%rsp) ratio={rsp_max * 100:.2f}% "
-              f"({worst.get('name', '?')}; must be < 5.00% at {gate})"
+              f"({worst.get('name', '?')}; must be < {per_fn_rsp_limit * 100:.2f}% at {gate})"
           )
       elif c["obj_files_parsed"] > 0 and (tier_d_hot_insns > 0 or tier_d_rsp is not None):
         failures.append(
@@ -2421,7 +2520,7 @@ def evaluate_gate(
                 f"{bc['const_div_ir_idiv']} -> {cidiv}"
             )
 
-    # 10. tpcds group_agg SIMD: normalize by compiled `_exec_single` modules
+    # 10. tpcds group_agg SIMD: normalize by looping `_exec_single` modules
     # post-DI-10a (lazy single-function compilation) when tracked; fall back to
     # raw counts only for legacy records without `group_agg_single_files`.
     if eff_scope in ("tpcds", "all") and c["group_agg_files"] > 0:
@@ -2469,8 +2568,8 @@ def evaluate_gate(
             )
           else:
             notes.append(
-                f"[{label}] 0/{c['group_agg_files']} group_agg modules defined "
-                "_exec_single (lazy DI-10a split)"
+                f"[{label}] 0/{c['group_agg_files']} group_agg modules defined a "
+                "looping _exec_single (lazy DI-10a split)"
             )
       else:
         if g >= 2 and c["group_agg_simd_files"] == 0:
@@ -2647,6 +2746,16 @@ def evaluate_gate(
                 f"{limit_ms:.2f}ms "
                 f"(per-module compile latency exceeded budget at {gate})"
             )
+      # Stack scratch passed to a slice is spilling that the `(%rsp)` ratio
+      # cannot see, whatever the suffix of the function that owns it.
+      ss_alloca = int(t.get("scalar_stage_alloca", 0))
+      if ss_alloca > 0:
+        mods_s = _format_fn_list(c.get("scalar_stage_alloca_mods") or [])
+        failures.append(
+            f"[{label}] scalar_stage alloca_post={ss_alloca} "
+            f"(must be 0 in non-Tier-D modules at {gate}, except operand "
+            f"arrays of runtime helpers{mods_s})"
+        )
       non_align_pti = int(t.get("scalar_stage_non_align_ptrtoint", 0))
       pti_fns_s = _format_fn_list(
           c.get("scalar_stage_non_align_ptrtoint_fns") or []
@@ -2964,6 +3073,9 @@ def format_summary(report: dict[str, Any]) -> str:
         f"ltext={t['ltext_files']} movabs_reloc={t['movabs_relocs']} "
         f"rsp={rsp} idiv={t['idiv']} vpcompress={t['vpcompress']} "
         f"no_licm={t.get('no_licm_fn_count', 0)} "
+        f"alloca={t.get('non_tier_d_alloca', 0)}"
+        f"(ss={t.get('scalar_stage_alloca', 0)}) "
+        f"vol_loads={t.get('hot_loop_volatile_loads', 0)} "
         f"inv_reload={t.get('hot_loop_invariant_reloads_stage', t.get('hot_loop_invariant_reloads', 0))}/"
         f"{t.get('hot_loop_invariant_reloads', 0)} "
         f"nn_memset={t.get('not_null_memset_count', 0)} "
@@ -3119,7 +3231,14 @@ def main(argv: list[str] | None = None) -> int:
       "--strict-per-fn-rsp",
       action="store_true",
       help="At G1+, also require every non-Tier-D hot fn (>=20 insns) to have "
-      "(%%rsp) < 5%%.",
+      "(%%rsp) < 5%% (overrides --max-per-fn-rsp and G5 default 0.08).",
+  )
+  parser.add_argument(
+      "--max-per-fn-rsp",
+      type=float,
+      default=None,
+      help="At G1+, maximum per-function non-Tier-D hot-fn (%%rsp) ratio "
+      "(default: 0.08 at G5, disabled at G1-G4; 0 disables).",
   )
   parser.add_argument(
       "--require-ht-probe",
@@ -3297,6 +3416,7 @@ def main(argv: list[str] | None = None) -> int:
         check_dead_in_jit_test=args.check_dead_in_jit_test,
         require_vpcompress=args.require_vpcompress,
         strict_per_fn_rsp=args.strict_per_fn_rsp,
+        max_per_fn_rsp=args.max_per_fn_rsp,
         require_ht_probe=args.require_ht_probe,
         require_narrow_lanes=args.require_narrow_lanes,
         require_encoded_reads=args.require_encoded_reads,

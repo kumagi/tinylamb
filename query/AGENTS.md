@@ -142,6 +142,20 @@ in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
   names fail, NULL keys do not match, and FK NO ACTION edges are enforced.
   MATCHED may read source columns; BY SOURCE may read only target columns.
   `UPDATE ... FROM` desugars into `MERGE`. Tests: `query/merge_test.cpp`.
+- Every write path coerces each value with `Column::ValidateAndCoerceValue`
+  before it reaches storage, including `UPDATE t SET s.field = ...` and nested
+  array DML: it checks nested types and stamps declared nested `COLLATE` tags.
+  An ARRAY/STRUCT column that declares no parts stores its text untagged.
+- UPDATE/DELETE WHERE subqueries become joins when the optimizer accepts them.
+  `CanDecorrelateWhereClause` only predicts that; `BuildDmlSource` checks the
+  optimized plan and, if a query expression remains, rebuilds the source with
+  the subquery executor attached and does not cache it.
+- CTAS and materialized views declare the element/field collations their rows
+  carry. If rows disagree, the ARRAY/STRUCT column stays untyped
+  (`HasNestedType() == false`) and its nested collations are removed.
+  `REFRESH` ignores parts that are NULL in every row, and otherwise fails with
+  `kConflicts` when a type, field name or collation changed, or when an untyped
+  column would lose a nested collation.
 - TRUNCATE TABLE lowers to unconditional DELETE, retaining MVCC/WAL behavior.
   A dedicated physical chain reset is future work.
   Test: `MergeTest.TruncateTableDropsRowsAndKeepsSchema`.
@@ -207,6 +221,47 @@ name (as the work table). A recursive body that reads a sibling CTE must keep
 the dependency-ordered relational route, which is why
 `ExecuteUnnestSelect` consults `RecursiveCteLiftable` before minting a
 work-table leaf.
+
+A CTE hides a base table of the same name, and WITH names match
+case-insensitively. `ExecuteSelectImpl` first runs `CteNameCanonicalizer`:
+references take the declared spelling, and a CTE whose name exists in the
+catalog is renamed (`dim$cte0`, with the written name kept as the alias), so a
+later `GetTable(name)` cannot reach the hidden table. The optimizer has the same
+guard: `QueryData::shadowed_cte_names_` carries every CTE in scope, and a rule
+that resolves a subquery FROM item against the catalog must check
+`IsShadowedCte()`. Tests: `SqlCteShadowingTest.*`,
+`OptimizerTest.ShadowedCteNamesNeverResolveToBaseTables`.
+
+Views expand earlier, in the AST visitor, so the visitor tracks WITH scopes
+itself (`CteNameScope`). A visible CTE suppresses the expansion of a view with
+its name; a non-recursive body sees only the entries before it. The bodies of
+views and SQL functions (`SAFE.` calls and DEFAULT arguments included) are
+visited with an empty scope, and a CTE named like a table they read is renamed
+(`dim$with`), because the body is spliced into the statement the CTE is visible
+in. A CTE that hides an outer one is renamed too, and so are the CTEs of a
+parenthesized query or first set operand, whose WITH entries move to the
+enclosing statement. `UnusedCteName` picks a name no relation of the statement
+uses. Tests: `SqlCteViewShadowingTest.*`.
+
+`FoldPipeOperators` extends the current SELECT in place while its output is that
+of its FROM clause, so range variables and repeated column names survive
+`|> JOIN b ... |> SELECT a.v, b.v`; otherwise it wraps it as a derived table.
+A derived table resolves columns by name, so `WrapPipeInput` renames repeated
+names of an explicit SELECT list. Tests: `SqlPipeInputTest.*`.
+
+A planned relation resolves columns by name. `RepeatedColumnSeparator` therefore
+runs right after `CteNameCanonicalizer`: a derived table or CTE body that
+repeats an output name gives the later ones internal names (`x$2`), and every
+star reading one is spelled out under the written names, so no route sees two
+columns of one name. Naming a repeated column is `kAmbiguousQuery`.
+Tests: `RepeatedColumnTest.*`.
+
+`derived_plans` is the single description of a planned FROM source: a CTE
+reference, derived table, or sample is planned once and removed from the
+statement, so every route (including `ExecuteUnnestSelect`) must join the plan
+and not re-read `SelectSource::query`. A parenthesized join keeps its operands
+in `nested_sources`; walk FROM lists with `LeafSources()`.
+Tests: `SqlCteUnnestTest.*`.
 
 CTE execution strategy is decided before the plan is built, in
 `PrepareStatement`, and the order is load-bearing: `InlineSingleUseCtes`

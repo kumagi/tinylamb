@@ -126,9 +126,8 @@ inline size_t RowWorkers(size_t n) {
 // harmless because PartitionKeyEq still decides.
 size_t WindowPartitionKeyHash(const vector<Value>& key) {
   uint64_t hash = 0x9e3779b97f4a7c15ULL;
-  // EqualUnderCollation folds BOTH sides when either operand is CI, and
-  // ignores collation tags when comparing binary vs untagged strings. Hash
-  // every non-interval VARCHAR (including nested STRUCT/ARRAY fields) with
+  // Partition equality ignores the tag itself (binary vs untagged). Hash every
+  // non-interval VARCHAR (including nested STRUCT/ARRAY fields) with
   // HashWindowValue so equal tuples always land in the same bucket.
   for (const Value& value : key) {
     hash = HashCombine64(hash, HashWindowValue(value));
@@ -226,6 +225,12 @@ bool ContainsWindow(const Expression& e) {
   return !found.empty();
 }
 
+// STRUCT/ARRAY keys keep the collation tags of their nested text, which
+// Value's own operators ignore; order and compare them by the peer rule.
+bool IsContainerPair(const Value& a, const Value& b) {
+  return a.type == b.type && (a.type == VT::kStruct || a.type == VT::kArray);
+}
+
 bool ValueLess(const Value& a, const Value& b, bool ascending,
                const optional<bool>& nulls_first = std::nullopt) {
   const bool nf = nulls_first.value_or(ascending);
@@ -236,6 +241,10 @@ bool ValueLess(const Value& a, const Value& b, bool ascending,
   const bool b_nan = b.type == VT::kDouble && std::isnan(b.value.double_value);
   if (a_nan || b_nan) {
     return (a_nan != b_nan) && (ascending ? a_nan : b_nan);
+  }
+  if (IsContainerPair(a, b)) {
+    const int c = CompareWithCollation(a, b);
+    return ascending ? c < 0 : c > 0;
   }
   try {
     return ascending ? a < b : b < a;
@@ -262,6 +271,9 @@ bool ValuesEqual(const Value& a, const Value& b) {
       std::isnan(a.value.double_value) && std::isnan(b.value.double_value)) {
     return true;
   }
+  if (IsContainerPair(a, b)) {
+    return EqualUnderCollation(a, b);
+  }
   try {
     return a == b;
   } catch (...) {
@@ -275,12 +287,27 @@ struct PartitionKeyHash {
   }
 };
 
+// Keys went through ApplyKeyCollation, so each text is already folded by its
+// own collation. Folding again here would make untagged 'X' equal to an und:ci
+// 'x' that GROUP BY, DISTINCT and the direct-column path keep apart.
 struct PartitionKeyEq {
   bool operator()(const vector<Value>& a, const vector<Value>& b) const {
     return a.size() == b.size() &&
-           std::equal(a.begin(), a.end(), b.begin(), EqualUnderCollation);
+           std::equal(a.begin(), a.end(), b.begin(), ValuesEqual);
   }
 };
+
+// Whether `cand` replaces `best` in MIN / MAX. STRUCT pairs use TryLess so a
+// collation conflict fails here just as in the streaming accumulators.
+StatusOr<bool> ImprovesExtreme(const Value& cand, const Value& best,
+                               bool is_min) {
+  const Value& low = is_min ? cand : best;
+  const Value& high = is_min ? best : cand;
+  if (IsContainerPair(low, high)) {
+    return low.TryLess(high);
+  }
+  return ValueLess(low, high, true);
+}
 
 double NumericOf(const Value& value) {
   if (value.type == VT::kDouble) {
@@ -1622,7 +1649,8 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
       if (v.type == VT::kDouble && std::isnan(v.value.double_value)) {
         return v;
       }
-      if (is_min ? ValueLess(v, *best, true) : ValueLess(*best, v, true)) {
+      ASSIGN_OR_RETURN(bool, improves, ImprovesExtreme(v, *best, is_min));
+      if (improves) {
         best = &v;
       }
     }

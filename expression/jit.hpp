@@ -281,6 +281,9 @@ class JitInt64Kernels {
   //      same pass; stops at `ret = i` (without recording `i`) when
   //      `miss_rows == nullptr`, `miss_count == nullptr`,
   //      `*miss_count == miss_cap`, or `i > UINT16_MAX`.
+  //      With > 4 specs, `miss_rows` may also hold rows of existing groups
+  //      that need scalar fallback (e.g. promotion), so callers must look the
+  //      group up again rather than assume a new key.
   // In both modes, returns `ret` in `[0, count]` (`< count` means row `ret`
   // needs scalar fallback — e.g. count overflow, `TwoSum` promotion, `NaN`, or
   // full `miss_rows` — with hits in `[0, ret)` applied and `[ret, count)`
@@ -381,6 +384,15 @@ class JitInt64Kernels {
     size_t num_star_steps{0};
     uint64_t* out_step_hits{nullptr};
     uint64_t* out_step_null_rej{nullptr};
+    // Optional all-or-nothing grant-billed allocator for caller-owned
+    // `ExactF64Sum` storage (e.g. `CompactState::sums`). When non-null,
+    // `RunFusedGroupedAggStage` accepts mixed inline/exact (and mask-mismatched
+    // inline) lazy `SUM(DOUBLE)` states by running K5b and promoting only
+    // groups with `rows > 0` before committing; returning `false` leaves
+    // `state_buf` untouched and returns `0` so the caller can fall back/spill.
+    bool (*alloc_exact_sums)(void* ctx, size_t count,
+                             ExactF64Sum** out) noexcept {nullptr};
+    void* alloc_exact_sums_ctx{nullptr};
   };
 
   // P1-2(b)/(c): compiles / looks up a vertically fused grouped aggregation
@@ -774,7 +786,7 @@ class JitEncodedStage {
 //  - Branchless `LAG`/`LEAD` over `TupleRowLayout` (`tinylamb_win_nav`)
 //  - Fixed `ROWS` frame circular-buffer O(1) add/sub in exact `i128` for
 //    invertible `COUNT`/`SUM(INT64)`/`AVG(INT64)`
-//    (`tinylamb_win_rows_invertible`)
+//    (`tinylamb_win_rows_{count,sum,avg}[_null]`)
 enum class WindowFrameMode : uint8_t {
   kRowsUnbounded = 0,
   kRangeUnbounded = 1,

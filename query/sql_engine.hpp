@@ -291,9 +291,10 @@ class SqlEngine {
       const LiftedCtes* lifted = nullptr,
       const std::unordered_map<std::string, Plan>* derived_plans = nullptr,
       Plan* derived_plan_out = nullptr);
-  StatusOr<Executor> ExecuteUnnestSelect(const SelectStatement& select,
-                                         TransactionContext& ctx,
-                                         Plan* derived_plan_out = nullptr);
+  StatusOr<Executor> ExecuteUnnestSelect(
+      const SelectStatement& select, TransactionContext& ctx,
+      const std::unordered_map<std::string, Plan>& derived_plans,
+      Plan* derived_plan_out = nullptr);
   std::optional<Executor> ServeFromPlanCache(
       TransactionContext& ctx, const std::string& fingerprint,
       const std::vector<Value>& parameters, bool require_immutable_exact_read,

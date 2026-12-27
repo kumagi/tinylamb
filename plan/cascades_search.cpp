@@ -5122,8 +5122,20 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
         // kAnyOrder` when `raw_s != kAnyOrder`) only when every projection in
         // the group keeps unambiguous identity pass-through columns for raw and
         // reduced keys, preserving exact collation, direction, and NULL-order
-        // polarity.
-        bool share_hard = (red_s == raw_s);
+        // polarity. Unqualified requests also require the shadow walk even when
+        // `red_s == raw_s` (except on pure leaf scans) so a shadowed bare name
+        // like `Col("", "a")` cannot collide with `Col("t1", "a")` on `raw_s`.
+        const bool same_state = (red_s == raw_s);
+        const bool has_unqualified = rg::any_of(
+            props.ordering, [](const Col& c) { return c.schema.empty(); });
+        const bool all_plain_leaves =
+            !grp.expressions.empty() &&
+            rg::all_of(grp.expressions, [](const LE& e) {
+              return e.operation == LO::kScan || e.operation == LO::kEmpty ||
+                     e.operation == LO::kDummyScan;
+            });
+        bool share_hard = same_state && (!has_unqualified || all_plain_leaves);
+        bool shadowed = false;
         if (!share_hard) {
           const auto raw_span =
               std::span<const OrderAtom>(dst, props.ordering.size());
@@ -5167,8 +5179,10 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
           for (size_t i = 0; i < raw_span.size() && init_ok; ++i) {
             add_init_cid(raw_span[i].column, props.ordering[i].schema.empty());
           }
-          for (size_t i = 0; i < red_span.size() && init_ok; ++i) {
-            add_init_cid(red_span[i].column, false);
+          if (!same_state) {
+            for (size_t i = 0; i < red_span.size() && init_ok; ++i) {
+              add_init_cid(red_span[i].column, /*unqualified=*/true);
+            }
           }
           if (init_ok && !init_cids.empty()) {
             const uint64_t init_mask =
@@ -5297,6 +5311,7 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
                   }
                   for (size_t oi = 0; oi < e.target_list.size(); ++oi) {
                     if (name_hits_mask(out_name_at(oi), wf.sibling_mask)) {
+                      shadowed = true;
                       return true;
                     }
                   }
@@ -5313,6 +5328,7 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
                         mark_col.name.empty() ? std::string_view("__mark")
                                               : std::string_view(mark_col.name);
                     if (name_hits_mask(mname, wf.mask | wf.sibling_mask)) {
+                      shadowed = true;
                       return false;
                     }
                   }
@@ -5365,11 +5381,12 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
                   case LO::kVectorSearch:
                     break;
                   case LO::kProjection:
-                    if (!all_bits(wf.mask,
+                    if (target_shadows_sibling() ||
+                        !all_bits(wf.mask,
                                   [&](size_t bit) {
                                     return target_preserves_id(init_cids[bit]);
                                   }) ||
-                        target_shadows_sibling() || e.children.size() != 1 ||
+                        e.children.size() != 1 ||
                         !push_child(e.children[0], wf.depth + 1, wf.mask,
                                     wf.sibling_mask)) {
                       share_hard = false;
@@ -5466,8 +5483,11 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
                           return IsCol(gk) && name_hits_mask(ColOf(gk).name,
                                                              wf.sibling_mask);
                         });
-                    if (!agg_ok || gk_shadows_sibling ||
-                        target_shadows_sibling() ||
+                    if (gk_shadows_sibling) {
+                      shadowed = true;
+                    }
+                    if (target_shadows_sibling() || gk_shadows_sibling ||
+                        !agg_ok ||
                         !push_child(e.children[0], wf.depth + 1, wf.mask,
                                     wf.sibling_mask)) {
                       share_hard = false;
@@ -5476,12 +5496,12 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
                   }
                   case LO::kDistinct:
                     if ((!e.target_list.empty() &&
-                         (!all_bits(wf.mask,
+                         (target_shadows_sibling() ||
+                          !all_bits(wf.mask,
                                     [&](size_t bit) {
                                       return target_preserves_id(
                                           init_cids[bit]);
-                                    }) ||
-                          target_shadows_sibling())) ||
+                                    }))) ||
                         e.children.size() != 1 ||
                         !push_child(e.children[0], wf.depth + 1, wf.mask,
                                     wf.sibling_mask)) {
@@ -5494,6 +5514,9 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
                           return name_hits_mask(out.name,
                                                 wf.mask | wf.sibling_mask);
                         });
+                    if (win_collides) {
+                      shadowed = true;
+                    }
                     if (win_collides || e.children.size() != 1 ||
                         !push_child(e.children[0], wf.depth + 1, wf.mask,
                                     wf.sibling_mask)) {
@@ -5611,10 +5634,16 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
             }
           }
         }
-        const uint32_t effective_red_s = share_hard ? red_s : raw_s;
-        key.order_state = effective_red_s;
-        set_outs(raw_s, effective_red_s);
-        return key;
+        if (share_hard) {
+          key.order_state = red_s;
+          set_outs(raw_s, red_s);
+          return key;
+        }
+        if (!has_unqualified && !shadowed) {
+          key.order_state = raw_s;
+          set_outs(raw_s, raw_s);
+          return key;
+        }
       }
     }
   }

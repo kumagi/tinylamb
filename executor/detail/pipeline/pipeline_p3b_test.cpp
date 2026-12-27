@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -5837,6 +5838,436 @@ TEST(PipelineP3bTest, GroupJoinNumericAndUInt64StayOnFastPath) {
                             kHighU64, kHighU64, static_cast<double>(kHighU64)));
 }
 
+Column CiTextColumn(const char* name) {
+  Column column(name, ValueType::kVarChar);
+  column.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  return column;
+}
+
+Value CiText(std::string text) {
+  return Value(std::move(text))
+      .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+}
+
+// A hash join feeding GROUP BY on a case-insensitive build column. Joined rows
+// are (fk, v, k, region). ConsumeDetached() feeds joined rows that carry no
+// surrogate or build-row IDs, which forces the sink onto its row path.
+struct CiJoinAggHarness {
+  enum class Route { kSurrogate, kGroupJoin };
+
+  CiJoinAggHarness(Route route, const std::vector<Row>& dim_rows,
+                   const std::vector<Row>& fact_rows, size_t worker_count,
+                   size_t agg_grant_bytes)
+      : workers(worker_count) {
+    const bool surrogate = route == Route::kSurrogate;
+    const Column key =
+        surrogate ? Column("k", ValueType::kInt64) : CiTextColumn("k");
+    const Column fact_key =
+        surrogate ? Column("fk", ValueType::kInt64) : CiTextColumn("fk");
+    const Schema dim("d", {key, CiTextColumn("region")});
+    OocHashJoinSpec spec;
+    spec.left_schema = Schema("f", {fact_key, Column("v", ValueType::kInt64)});
+    spec.right_schema = dim;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    if (surrogate) {
+      spec.surrogate_dim_spec = OocHashJoinSpec::SurrogateDimSpec{
+          .build_cols = {1},
+          .collations = {Collation::kCaseInsensitive},
+          .max_distinct = 65536,
+          .l2_budget_bytes = size_t{1} << 20,
+          .allow_null_pad_slot = false};
+    }
+    jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build_grant = coord.AcquireGrant(size_t{8} << 20, size_t{64} << 10);
+    EXPECT_SUCCESS(build_grant.GetStatus());
+    build_ctx.emplace(nullptr, build_grant.MoveValue(), workers);
+    auto agg_grant = coord.AcquireGrant(agg_grant_bytes, agg_grant_bytes);
+    EXPECT_SUCCESS(agg_grant.GetStatus());
+    agg_ctx.emplace(nullptr, agg_grant.MoveValue(), workers);
+
+    build.emplace(jc, "CiBuild");
+    EXPECT_SUCCESS(build->Init(&*build_ctx, 1));
+    DataChunk dim_chunk(dim, dim_rows.size());
+    for (const Row& row : dim_rows) dim_chunk.Append(row);
+    EXPECT_SUCCESS(TestConsumeChunk(*build, &*build_ctx, 0, dim_chunk));
+    EXPECT_SUCCESS(build->Combine(&*build_ctx));
+    EXPECT_SUCCESS(build->Finalize(&*build_ctx).GetStatus());
+
+    // One tile, so a single worker can pull every fact row.
+    DataChunk facts(jc->spec.left_schema, fact_rows.size());
+    for (const Row& row : fact_rows) facts.Append(row);
+    probe = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc, MakeTestTileSource({facts}, "Fact"),
+        std::vector<std::shared_ptr<PipelineOperator>>{}, "CiProbe");
+    joined = Schema("j", {fact_key, Column("v", ValueType::kInt64), key,
+                          CiTextColumn("region")});
+    const Expression v = ColumnValueExp("v");
+    std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kSum, v)};
+    std::vector<Column> out{CiTextColumn("g"), Column("s", ValueType::kInt64)};
+    if (surrogate) {
+      // BIT_OR keeps the sink off CompactState, which declines this key.
+      aggs.push_back(AggregateExpressionExp(AggregationType::kBitOr, v));
+      out.emplace_back("b", ValueType::kInt64);
+    }
+    agg.emplace(
+        joined,
+        std::vector<Expression>{ColumnValueExp(surrogate ? "region" : "k")},
+        std::move(aggs), Schema("o", std::move(out)), "CiAgg");
+    if (surrogate) {
+      probe->EnableSurrogateIdEmission(true);
+      agg->SetSurrogateDimSource(jc, probe);
+    } else {
+      probe->EnableBuildRowIdEmission(true);
+      agg->SetGroupJoinSource(jc, probe, {0}, /*is_inner=*/true,
+                              /*allow_null_pad=*/false);
+    }
+    EXPECT_SUCCESS(agg->Init(&*agg_ctx, workers));
+    EXPECT_SUCCESS(workers > 1 ? probe->OpenParallel(&*build_ctx, workers)
+                               : probe->Open(&*build_ctx));
+  }
+
+  // Sink worker 0 consumes every joined tile. Probe worker 0 emits the
+  // resident tile and its IDs. A spilled join shares its partitions among all
+  // probe workers, and carries no IDs.
+  void ConsumeProbe() {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    for (size_t w = 0; w < workers; ++w) {
+      while (true) {
+        arena.Reset();
+        auto got =
+            workers > 1
+                ? probe->NextTileParallel(&*build_ctx, w, arena, &tile, 512)
+                : probe->NextTile(&*build_ctx, arena, &tile, 512);
+        ASSERT_SUCCESS(got.GetStatus());
+        if (!got.Value()) break;
+        ASSERT_SUCCESS(agg->ConsumeTile(&*agg_ctx, 0, tile));
+      }
+    }
+  }
+
+  void ConsumeDetached(size_t worker, const std::vector<Row>& rows) {
+    DataChunk chunk(joined, rows.size());
+    for (const Row& row : rows) chunk.Append(row);
+    ASSERT_SUCCESS(TestConsumeChunk(*agg, &*agg_ctx, worker, chunk));
+  }
+
+  // Output rows ordered by their case-folded key.
+  std::vector<std::pair<std::string, int64_t>> Finish() {
+    std::vector<std::pair<std::string, int64_t>> rows;
+    EXPECT_SUCCESS(agg->Combine(&*agg_ctx));
+    auto source = agg->Finalize(&*agg_ctx);
+    EXPECT_SUCCESS(source.GetStatus());
+    if (!source.HasValue()) return rows;
+    EXPECT_SUCCESS(source.Value()->Open(&*agg_ctx));
+    DataChunk chunk;
+    while (true) {
+      auto got = TestNextChunk(*source.Value(), &*agg_ctx, &chunk);
+      EXPECT_SUCCESS(got.GetStatus());
+      if (!got.HasValue() || !got.Value()) break;
+      for (size_t r = 0; r < chunk.Size(); ++r) {
+        const Row row = chunk.RowAt(r);
+        rows.emplace_back(std::string(row[0].AsStringView()), row[1].AsInt64());
+      }
+    }
+    std::ranges::sort(rows, {}, [](const auto& row) {
+      std::string folded = row.first;
+      std::ranges::transform(folded, folded.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      return folded;
+    });
+    return rows;
+  }
+
+  size_t workers;
+  QueryMemoryCoordinator coord{nullptr};
+  std::shared_ptr<OocHashJoinContext> jc;
+  std::optional<PipelineContext> build_ctx;
+  std::optional<PipelineContext> agg_ctx;
+  std::optional<OocHashBuildSink> build;
+  std::shared_ptr<OocAdaptiveHashProbeSource> probe;
+  Schema joined;
+  std::optional<OocGroupAggSink> agg;
+};
+
+using CiGroups = std::vector<std::pair<std::string, int64_t>>;
+
+TEST(PipelineP3bTest, GroupJoinDemotionKeepsOneGroupPerCaseInsensitiveKey) {
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    CiJoinAggHarness h(CiJoinAggHarness::Route::kGroupJoin,
+                       {Row({CiText("AbC"), CiText("r1")}),
+                        Row({CiText("Zed"), CiText("r2")})},
+                       {Row({CiText("abc"), Value(int64_t{1})}),
+                        Row({CiText("ABC"), Value(int64_t{2})}),
+                        Row({CiText("zED"), Value(int64_t{4})})},
+                       /*workers=*/1, size_t{4} << 20);
+
+    h.ConsumeProbe();
+    ASSERT_EQ(h.agg->GroupJoinFastRows(), 3U);
+    if (spill) {
+      ASSERT_SUCCESS(h.agg->OnSpillRequested(&*h.agg_ctx));
+    }
+    h.ConsumeDetached(
+        0,
+        {Row({CiText("aBC"), Value(int64_t{8}), CiText("AbC"), CiText("r1")}),
+         Row({CiText("abC"), Value(int64_t{16}), CiText("AbC"),
+              CiText("r1")})});
+
+    EXPECT_EQ(h.Finish(), (CiGroups{{"AbC", 27}, {"Zed", 4}}));
+    EXPECT_EQ(h.agg->GroupJoinFastRows(), 3U);
+  }
+}
+
+TEST(PipelineP3bTest, SurrogateFallbackKeepsOneGroupPerCaseInsensitiveKey) {
+  const std::vector<Row> dims{Row({Value(int64_t{1}), CiText("AbC")}),
+                              Row({Value(int64_t{2}), CiText("aBC")}),
+                              Row({Value(int64_t{3}), CiText("Zed")})};
+  {
+    CiJoinAggHarness h(CiJoinAggHarness::Route::kSurrogate, dims,
+                       {Row({Value(int64_t{1}), Value(int64_t{1})}),
+                        Row({Value(int64_t{2}), Value(int64_t{2})}),
+                        Row({Value(int64_t{3}), Value(int64_t{4})})},
+                       /*workers=*/1, size_t{4} << 20);
+    h.ConsumeProbe();
+    ASSERT_EQ(h.agg->SurrogateFastRows(), 3U);
+    ASSERT_EQ(h.agg->SurrogateGroupsCreated(), 2U);
+
+    h.ConsumeDetached(0, {Row({Value(int64_t{2}), Value(int64_t{8}),
+                               Value(int64_t{2}), CiText("aBC")})});
+
+    EXPECT_EQ(h.Finish(), (CiGroups{{"AbC", 11}, {"Zed", 4}}));
+  }
+  {
+    // 'AbC' owns the surrogate ID, but no joined row carries it.
+    CiJoinAggHarness h(CiJoinAggHarness::Route::kSurrogate, dims,
+                       {Row({Value(int64_t{2}), Value(int64_t{2})})},
+                       /*workers=*/1, size_t{4} << 20);
+
+    h.ConsumeProbe();
+
+    ASSERT_EQ(h.agg->SurrogateFastRows(), 1U);
+    EXPECT_EQ(h.Finish(), (CiGroups{{"aBC", 2}}));
+  }
+}
+
+TEST(PipelineP3bTest, SurrogateMidTileFlushKeepsOneGroupPerCaseInsensitiveKey) {
+  constexpr int64_t kKeys = 128;
+  const auto region = [](int64_t i, char fill) {
+    return "R_" + std::to_string(1000 + i) + "_" + std::string(1024, fill);
+  };
+  std::vector<Row> dims;
+  std::vector<Row> facts;
+  for (int64_t i = 0; i < kKeys * 2; ++i) {
+    // Dimension i and i + kKeys differ only in case.
+    dims.push_back(
+        Row({Value(i), CiText(region(i % kKeys, i < kKeys ? 'X' : 'x'))}));
+    facts.push_back(Row({Value(i), Value(i + 1)}));
+  }
+  CiJoinAggHarness h(CiJoinAggHarness::Route::kSurrogate, dims, facts,
+                     /*workers=*/1, size_t{128} << 10);
+
+  h.ConsumeProbe();
+  const CiGroups groups = h.Finish();
+
+  EXPECT_GT(h.agg->SurrogateFastRows(), 0U);
+  EXPECT_LT(h.agg->SurrogateFastRows(), static_cast<uint64_t>(kKeys * 2));
+  ASSERT_EQ(groups.size(), static_cast<size_t>(kKeys));
+  for (int64_t i = 0; i < kKeys; ++i) {
+    const auto& [key, sum] = groups[static_cast<size_t>(i)];
+    EXPECT_TRUE(key == region(i, 'X') || key == region(i, 'x')) << i;
+    EXPECT_EQ(sum, 2 * (i + 1) + kKeys) << i;
+  }
+}
+
+TEST(PipelineP3bTest, MixedRouteWorkersMergeOneGroupPerCaseInsensitiveKey) {
+  for (const bool always_spill : {false, true}) {
+    SCOPED_TRACE(always_spill);
+    const TestKnobsGuard knobs(size_t{16} << 20, always_spill);
+    {
+      CiJoinAggHarness h(CiJoinAggHarness::Route::kSurrogate,
+                         {Row({Value(int64_t{1}), CiText("AbC")}),
+                          Row({Value(int64_t{2}), CiText("aBC")})},
+                         {Row({Value(int64_t{1}), Value(int64_t{1})}),
+                          Row({Value(int64_t{2}), Value(int64_t{2})})},
+                         /*workers=*/2, size_t{4} << 20);
+      h.ConsumeProbe();
+      h.ConsumeDetached(1, {Row({Value(int64_t{2}), Value(int64_t{4}),
+                                 Value(int64_t{2}), CiText("aBC")})});
+
+      const CiGroups groups = h.Finish();
+
+      EXPECT_EQ(h.agg->SurrogateFastRows(), always_spill ? 0U : 2U);
+      ASSERT_EQ(groups.size(), 1U);
+      EXPECT_TRUE(groups[0].first == "AbC" || groups[0].first == "aBC")
+          << groups[0].first;
+      EXPECT_EQ(groups[0].second, 7);
+    }
+    {
+      CiJoinAggHarness h(CiJoinAggHarness::Route::kGroupJoin,
+                         {Row({CiText("AbC"), CiText("r1")})},
+                         {Row({CiText("abc"), Value(int64_t{1})}),
+                          Row({CiText("ABC"), Value(int64_t{2})})},
+                         /*workers=*/2, size_t{4} << 20);
+      h.ConsumeProbe();
+      h.ConsumeDetached(1, {Row({CiText("aBC"), Value(int64_t{4}),
+                                 CiText("AbC"), CiText("r1")})});
+
+      const CiGroups groups = h.Finish();
+
+      EXPECT_EQ(h.agg->GroupJoinFastRows(), always_spill ? 0U : 2U);
+      EXPECT_EQ(groups, (CiGroups{{"AbC", 7}}));
+    }
+  }
+}
+
+TEST(PipelineP3bTest, SqlJoinAggGroupsCaseInsensitiveDimensionAcrossRoutes) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_ci_agg_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine engine(*db);
+  const auto run = [&](const std::string& sql) {
+    auto txn = db->BeginContext();
+    auto result = engine.Execute(txn, sql);
+    EXPECT_SUCCESS(result.GetStatus()) << sql;
+    std::vector<Row> rows;
+    if (result.HasValue()) {
+      rows = result.Value().Collect();
+      EXPECT_SUCCESS(result.Value().GetStatus()) << sql;
+    }
+    EXPECT_SUCCESS(txn.PreCommit());
+    return rows;
+  };
+  run("CREATE TABLE ci_dim (k INT64, region STRING COLLATE 'und:ci')");
+  run("CREATE TABLE ci_fact (dk INT64, v INT64)");
+  run("CREATE TABLE ci_key (name STRING COLLATE 'und:ci', w INT64)");
+  run("CREATE TABLE ci_ref (name STRING COLLATE 'und:ci', v INT64)");
+  run("INSERT INTO ci_dim VALUES (1, 'AbC'), (2, 'aBC'), (3, 'Zed')");
+  run("INSERT INTO ci_key VALUES ('AbC', 100), ('Zed', 200)");
+  std::string facts = "INSERT INTO ci_fact VALUES ";
+  std::string refs = "INSERT INTO ci_ref VALUES ";
+  for (int i = 0; i < 300; ++i) {
+    const char* const sep = i == 0 ? "" : ", ";
+    facts += sep + ("(" + std::to_string(i % 3 + 1) + ", 1)");
+    refs += sep + (i % 3 == 0   ? std::string("('abc', 1)")
+                   : i % 3 == 1 ? std::string("('ABC', 1)")
+                                : std::string("('zED', 1)"));
+  }
+  run(facts);
+  run(refs);
+  run("ANALYZE");
+  const std::string dim_query =
+      "SELECT d.region, SUM(f.v + d.k), BIT_OR(f.v + d.k) FROM ci_fact f "
+      "JOIN ci_dim d ON f.dk = d.k GROUP BY d.region ORDER BY 2";
+  // Runs on the surrogate route.
+  const std::string distinct_query =
+      "SELECT d.region, COUNT(DISTINCT f.v + d.k) FROM ci_fact f "
+      "JOIN ci_dim d ON f.dk = d.k GROUP BY d.region ORDER BY 2";
+  // Runs on the group-join route.
+  const std::string key_query =
+      "SELECT k.name, SUM(r.v + k.w), COUNT(*) FROM ci_ref r "
+      "JOIN ci_key k ON r.name = k.name GROUP BY k.name ORDER BY 3";
+
+  const auto explain = [&](const std::string& sql) {
+    std::string text;
+    for (const Row& row : run("EXPLAIN ANALYZE " + sql)) {
+      text += std::string(row[0].AsStringView()) + "\n";
+    }
+    return text;
+  };
+  // A forced spill (TINYLAMB_ALWAYS_SPILL) disables both routes.
+  if (!ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    EXPECT_NE(explain(distinct_query).find("surrogate_dim_rows="),
+              std::string::npos)
+        << explain(distinct_query);
+    EXPECT_NE(explain(key_query).find("group_join_rows="), std::string::npos)
+        << explain(key_query);
+  }
+
+  for (const bool always_spill : {false, true}) {
+    SCOPED_TRACE(always_spill);
+    const TestKnobsGuard knobs(0, always_spill);
+    const std::vector<Row> by_dim = run(dim_query);
+    const std::vector<Row> distinct = run(distinct_query);
+    const std::vector<Row> by_key = run(key_query);
+
+    ASSERT_EQ(by_dim.size(), 2U);
+    EXPECT_EQ(by_dim[0][0].AsStringView(), "Zed");
+    EXPECT_EQ(by_dim[0][1], Value(int64_t{400}));
+    EXPECT_TRUE(by_dim[1][0].AsStringView() == "AbC" ||
+                by_dim[1][0].AsStringView() == "aBC");
+    EXPECT_EQ(by_dim[1][1], Value(int64_t{500}));
+    EXPECT_EQ(by_dim[1][2], Value(int64_t{3}));
+    ASSERT_EQ(distinct.size(), 2U);
+    EXPECT_EQ(distinct[0][0].AsStringView(), "Zed");
+    EXPECT_EQ(distinct[0][1], Value(int64_t{1}));
+    EXPECT_TRUE(distinct[1][0].AsStringView() == "AbC" ||
+                distinct[1][0].AsStringView() == "aBC");
+    EXPECT_EQ(distinct[1][1], Value(int64_t{2}));
+    ASSERT_EQ(by_key.size(), 2U);
+    EXPECT_EQ(by_key[0],
+              Row({CiText("Zed"), Value(int64_t{20100}), Value(int64_t{100})}));
+    EXPECT_EQ(by_key[0][0].AsStringView(), "Zed");
+    EXPECT_EQ(by_key[1][0].AsStringView(), "AbC");
+    EXPECT_EQ(by_key[1][1], Value(int64_t{20200}));
+    EXPECT_EQ(by_key[1][2], Value(int64_t{200}));
+  }
+}
+
+TEST(PipelineP3bTest, NonCombinableFoldBillsCaseInsensitiveDisplayKeys) {
+  // Keys that differ only in case have equal canonical rows, so the peak gap
+  // is exactly what the retained source-case rows add.
+  const auto peak_bytes = [](AggregationType type, size_t dop, size_t groups,
+                             size_t key_bytes, char fill) {
+    const TestKnobsGuard knobs(size_t{256} << 20);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, dop);
+    const Schema in("i", {CiTextColumn("k"), Column("v", ValueType::kDouble)});
+    const ValueType out_type = type == AggregationType::kArrayAgg
+                                   ? ValueType::kArray
+                                   : ValueType::kDouble;
+    OocGroupAggSink sink(
+        in, {ColumnValueExp("k")},
+        {AggregateExpressionExp(type, ColumnValueExp("v"))},
+        Schema("o", {CiTextColumn("k"), Column("a", out_type)}), "CiBill");
+    OocQueryMetrics metrics;
+    const OocQueryScope scope(&metrics);
+    EXPECT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk(in, kDefaultVectorSize);
+    for (size_t g = 0; g < groups; ++g) {
+      chunk.Append(Row(
+          {CiText(std::to_string(g + 100000) + std::string(key_bytes, fill)),
+           Value(1.5)}));
+      if (chunk.Size() == kDefaultVectorSize || g + 1 == groups) {
+        EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+        chunk.Reset();
+      }
+    }
+    auto source = sink.Finalize(&ctx);
+    EXPECT_SUCCESS(source.GetStatus());
+    EXPECT_EQ(sink.OutputGroupsSnapshot(), groups);
+    if (source.HasValue()) source.Value().reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    return metrics.Snapshot().op_peak_bytes;
+  };
+
+  const size_t serial_lower =
+      peak_bytes(AggregationType::kArrayAgg, 1, 16, 8192, 'q');
+  const size_t serial_upper =
+      peak_bytes(AggregationType::kArrayAgg, 1, 16, 8192, 'Q');
+  const size_t parallel_lower =
+      peak_bytes(AggregationType::kStddevPop, 2, 8192, 128, 'q');
+  const size_t parallel_upper =
+      peak_bytes(AggregationType::kStddevPop, 2, 8192, 128, 'Q');
+
+  EXPECT_GE(serial_upper, serial_lower + 16 * 8192);
+  EXPECT_GE(parallel_upper, parallel_lower + 8192 * 128);
+}
+
 TEST(PipelineP3bTest, F5CompiledWindowInvertibleDabaAndFusedQualifyProject) {
   const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
   const std::string db_name = "p3b_f5_win_" + RandomString();
@@ -7045,6 +7476,150 @@ TEST(PipelineP3bTest, SqlEngineWindowDoubleAndExtremumDabaParity) {
   for (size_t i = 0; i < queries.size(); ++i) {
     EXPECT_EQ(jit_res[i], ref_res[i]) << "jit vs ref q=" << i;
     EXPECT_EQ(jit_res[i], spill_res[i]) << "jit vs spill q=" << i;
+  }
+}
+
+TEST(PipelineP3bTest, GroupAggTopKHintAllowsJoinPartitionChainUnderPressure) {
+  const Schema in_s(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_s(
+      "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  auto sort_sink = std::make_shared<OocSortSink>(
+      std::vector<OocSortSink::KeySpec>{{.expression = ColumnValueExp("s"),
+                                         .ascending = false,
+                                         .nulls_first = false,
+                                         .column_slot = 1}},
+      out_s, /*limit=*/size_t{10}, /*offset=*/size_t{0}, "TopN",
+      /*with_ties=*/false);
+  OocGroupAggSink agg(in_s, {ColumnValueExp("k")},
+                      std::vector<Expression>{AggregateExpressionExp(
+                          AggregationType::kSum, ColumnValueExp("v"))},
+                      out_s, "GroupAgg");
+  agg.SetTopKHint(
+      {.keys = {{.agg_output_slot = 1, .ascending = false}}, .keep_count = 10});
+  agg.SetDirectTopNConsumer(sort_sink);
+
+  const auto part = agg.DescribePartitionChainParticipant();
+  ASSERT_TRUE(part.has_value());
+  ASSERT_TRUE(part->factory);
+  PipelineContext dummy_ctx(nullptr, QueryMemoryGrant{}, 1);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSink>, fresh_base,
+                        part->factory(&dummy_ctx, 0, false));
+  auto fresh_agg = std::dynamic_pointer_cast<OocGroupAggSink>(fresh_base);
+  ASSERT_NE(fresh_agg, nullptr);
+  EXPECT_FALSE(fresh_agg->GetTopKHint().has_value());
+
+  agg.SetOutputLimit(5);
+  EXPECT_FALSE(agg.DescribePartitionChainParticipant().has_value());
+
+  const std::string db_name = "p3b_l12_topk_1mib_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(
+        eng.Execute(tx, "CREATE TABLE big_a (id INT64, k INT64, v INT64);")
+            .GetStatus());
+    ASSERT_SUCCESS(
+        eng.Execute(tx, "CREATE TABLE big_b (id INT64, k INT64, v INT64);")
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(tx, "big_a"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(tx, "big_b"));
+    constexpr int64_t kRows = 24000;
+    constexpr int64_t kKeys = 12000;
+    for (int64_t i = 0; i < kRows; ++i) {
+      const Value k = (i % 1009 == 0) ? Value() : Value(i % kKeys);
+      ASSERT_SUCCESS(
+          ta.Insert(tx.txn_, Row({Value(i), k, Value((i * 7) % 1000 - 300)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          tb.Insert(tx.txn_, Row({Value(i), k, Value((i * 11) % 1000 - 300)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(eng.Execute(tx, "ANALYZE TABLE big_a;").GetStatus());
+    ASSERT_SUCCESS(eng.Execute(tx, "ANALYZE TABLE big_b;").GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  auto run_rows = [&](const std::string& sql) -> std::vector<std::string> {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    auto qor = eng.Prepare(ro, sql);
+    EXPECT_TRUE(qor.HasValue()) << sql << ": " << eng.LastError();
+    std::vector<std::string> out;
+    if (qor.HasValue()) {
+      for (const Row& r : DrainExecutor(qor.Value().get())) {
+        out.push_back(r.ToString());
+      }
+      EXPECT_EQ(qor.Value()->GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return out;
+  };
+  auto run_explain = [&](const std::string& sql) -> std::string {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    auto eor = eng.Prepare(ro, "EXPLAIN ANALYZE " + sql);
+    EXPECT_TRUE(eor.HasValue()) << sql << ": " << eng.LastError();
+    std::ostringstream oss;
+    if (eor.HasValue()) {
+      for (const Row& r : DrainExecutor(eor.Value().get())) {
+        oss << r.ToString() << "\n";
+      }
+      EXPECT_EQ(eor.Value()->GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return oss.str();
+  };
+  auto parse_spill_ops = [](const std::string& explain) -> uint64_t {
+    const std::string needle = "spill_ops=";
+    const size_t pos = explain.find(needle);
+    if (pos == std::string::npos) return 0;
+    return std::stoull(explain.substr(pos + needle.size()));
+  };
+
+  const std::string q_no_limit =
+      "SELECT a.k, SUM(a.v + b.v) AS s FROM big_a a JOIN big_b b "
+      "ON a.k = b.k GROUP BY a.k;";
+  const std::string q_topn =
+      "SELECT a.k, SUM(a.v + b.v) AS s FROM big_a a JOIN big_b b "
+      "ON a.k = b.k GROUP BY a.k ORDER BY s DESC, a.k ASC LIMIT 10;";
+  const std::string q_dist_topn =
+      "SELECT DISTINCT a.k FROM big_a a JOIN big_b b "
+      "ON a.k = b.k ORDER BY a.k DESC LIMIT 10;";
+
+  const auto ref_topn = run_rows(q_topn);
+  const auto ref_dist = run_rows(q_dist_topn);
+  const std::string exp_default = run_explain(q_topn);
+  EXPECT_EQ(ref_topn.size(), 10U);
+  EXPECT_NE(exp_default.find("l16_direct_groups="), std::string::npos)
+      << exp_default;
+
+  {
+    const ScopedEnvVar mem_guard("TINYLAMB_QUERY_MEMORY_BYTES", "1048576");
+    const std::string exp_no_limit = run_explain(q_no_limit);
+    const std::string exp_topn = run_explain(q_topn);
+    const auto got_topn = run_rows(q_topn);
+    const auto got_dist = run_rows(q_dist_topn);
+    EXPECT_EQ(got_topn, ref_topn);
+    EXPECT_EQ(got_dist, ref_dist);
+    EXPECT_NE(exp_topn.find("JoinPartitionChain("), std::string::npos)
+        << exp_topn;
+    EXPECT_NE(exp_topn.find("partition_chains=1/"), std::string::npos)
+        << exp_topn;
+    EXPECT_EQ(exp_topn.find("l16_direct_groups="), std::string::npos)
+        << exp_topn;
+    const uint64_t no_limit_ops = parse_spill_ops(exp_no_limit);
+    const uint64_t topn_ops = parse_spill_ops(exp_topn);
+    EXPECT_LE(topn_ops, std::max<uint64_t>(no_limit_ops * 2, 256))
+        << "no_limit_ops=" << no_limit_ops << " topn_ops=" << topn_ops << "\n"
+        << exp_topn;
+  }
+
+  {
+    const ScopedEnvVar spill_guard("TINYLAMB_ALWAYS_SPILL", "1");
+    EXPECT_EQ(run_rows(q_topn), ref_topn);
+    EXPECT_EQ(run_rows(q_dist_topn), ref_dist);
   }
 }
 

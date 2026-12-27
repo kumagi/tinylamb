@@ -7,10 +7,15 @@
 #include <vector>
 
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "query/googlesql_ast.hpp"
+#include "query/googlesql_ast_visitor.hpp"
+#include "query/googlesql_ast_visitor_internal.hpp"
+#include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -1540,6 +1545,306 @@ TEST_F(MaterializedViewTest, MvIndexScanIntervalContainmentAndUnblockedCse) {
         << cse_after;
   }
   EXPECT_EQ(Run(q_cse), exp_cse);
+}
+
+// A view created without rows never learned its ARRAY element type; the first
+// rows may supply one as long as storing them loses no collation.
+TEST_F(MaterializedViewTest, RefreshFillsArraysOfAViewCreatedEmpty) {
+  Run("CREATE TABLE src (id INT64, x INT64, c STRING);");
+  Run("CREATE MATERIALIZED VIEW mv_arr AS SELECT id, [x] AS a FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_deep AS "
+      "SELECT id, [STRUCT(c AS c, x AS x)] AS a FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_ci AS "
+      "SELECT id, [COLLATE(c, 'und:ci')] AS a FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_deep_ci AS "
+      "SELECT id, [STRUCT(COLLATE(c, 'und:ci') AS c, x AS x)] AS a FROM src;");
+  Run("INSERT INTO src VALUES (1, 10, 'a'), (2, 20, 'B');");
+
+  for (int round = 0; round < 2; ++round) {
+    Run("REFRESH MATERIALIZED VIEW mv_arr;");
+    Run("REFRESH MATERIALIZED VIEW mv_deep;");
+  }
+
+  EXPECT_EQ(Run("SELECT a[OFFSET(0)] FROM mv_arr ORDER BY id;"),
+            (std::vector<Row>{Row({Value(10)}), Row({Value(20)})}));
+  EXPECT_EQ(Run("SELECT a[OFFSET(0)].c, a[OFFSET(0)].x FROM mv_deep "
+                "ORDER BY id;"),
+            (std::vector<Row>{Row({Value("a"), Value(10)}),
+                              Row({Value("B"), Value(20)})}));
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_ci;"));
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_deep_ci;"));
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+}
+
+// Empty-created STRUCT / ARRAY<STRUCT> MVs stay untyped (`!HasNestedType()`),
+// so a first refresh carrying a collated field alongside a NULL sibling must
+// still fail with kConflicts instead of silently stripping the collation.
+TEST_F(MaterializedViewTest,
+       RefreshRejectsEmptyCreatedCollatedContainerWithPartialNull) {
+  Run("CREATE TABLE src_st (id INT64, c STRING, n INT64);");
+  Run("CREATE MATERIALIZED VIEW mv_st_ci AS "
+      "SELECT id, STRUCT(COLLATE(c, 'und:ci') AS c, n AS n) AS s "
+      "FROM src_st;");
+  Run("CREATE MATERIALIZED VIEW mv_arr_st_ci AS "
+      "SELECT id, [STRUCT(COLLATE(c, 'und:ci') AS c, n AS n)] AS a "
+      "FROM src_st;");
+  Run("CREATE MATERIALIZED VIEW mv_nested_ci AS "
+      "SELECT id, STRUCT(n AS n, STRUCT(COLLATE(c, 'und:ci') AS c, "
+      "n AS m) AS inner_s) AS s FROM src_st;");
+  Run("CREATE MATERIALIZED VIEW mv_arr_i64 AS "
+      "SELECT id, [n] AS a FROM src_st;");
+  Run("INSERT INTO src_st VALUES (1, 'a', NULL);");
+
+  const StatusOr<Executor> st_ref =
+      engine_->Prepare(*context_, "REFRESH MATERIALIZED VIEW mv_st_ci;");
+  EXPECT_FALSE(st_ref.HasValue());
+  EXPECT_EQ(st_ref.GetStatus().GetCode(), StatusCode::kConflicts);
+
+  const StatusOr<Executor> arr_ref =
+      engine_->Prepare(*context_, "REFRESH MATERIALIZED VIEW mv_arr_st_ci;");
+  EXPECT_FALSE(arr_ref.HasValue());
+  EXPECT_EQ(arr_ref.GetStatus().GetCode(), StatusCode::kConflicts);
+
+  const StatusOr<Executor> nested_ref =
+      engine_->Prepare(*context_, "REFRESH MATERIALIZED VIEW mv_nested_ci;");
+  EXPECT_FALSE(nested_ref.HasValue());
+  EXPECT_EQ(nested_ref.GetStatus().GetCode(), StatusCode::kConflicts);
+
+  // Plain non-collated ARRAY<INT64> still succeeds on partial NULL / non-NULL.
+  Run("INSERT INTO src_st VALUES (2, 'b', 42);");
+  Run("REFRESH MATERIALIZED VIEW mv_arr_i64;");
+  EXPECT_EQ(Run("SELECT a[OFFSET(0)] FROM mv_arr_i64 ORDER BY id;"),
+            (std::vector<Row>{Row({Value()}), Row({Value(42)})}));
+}
+
+// Persistent views must reject session-local CREATE CONSTANT references (and
+// VECTOR_SEARCH(TABLE temp_t, ...)), while TEMP views stay allowed and MVs
+// referencing session-local constants record all_persistent = false.
+TEST_F(MaterializedViewTest, PersistentViewRejectsSessionConstantAndReopens) {
+  const ScopeExit cleanup([] { ClearSessionRegistries(); });
+  Run("CREATE TABLE t_sc (id INT64, my_c INT64);");
+  Run("INSERT INTO t_sc VALUES (1, 7);");
+  Run("CREATE TABLE my_c (id INT64);");
+  Run("INSERT INTO my_c VALUES (9);");
+  Run("CREATE CONSTANT my_c = 42;");
+
+  for (const std::string& bad_sql : {
+           "CREATE VIEW v_c AS SELECT my_c AS x FROM t_sc;",
+           "CREATE VIEW v_c_case AS SELECT MY_C AS x FROM t_sc;",
+           "CREATE VIEW v_c_where AS SELECT id FROM t_sc WHERE id = my_c;",
+           "CREATE VIEW v_c_cte AS WITH w AS (SELECT my_c AS x) SELECT x FROM "
+           "w;",
+           "CREATE VIEW v_c_sub AS SELECT id FROM t_sc "
+           "WHERE EXISTS (SELECT 1 WHERE my_c = 42);",
+           "CREATE VIEW v_c_safe AS SELECT SAFE.ABS(-my_c) AS x FROM t_sc;",
+           "CREATE VIEW v_c_iv AS SELECT INTERVAL my_c DAY AS d FROM t_sc;",
+           "CREATE VIEW v_c_lambda AS "
+           "SELECT ARRAY_TRANSFORM([1, 2], y -> y + my_c) AS a FROM t_sc;",
+       }) {
+    SCOPED_TRACE(bad_sql);
+    EXPECT_TRUE(Fails(bad_sql));
+    EXPECT_NE(last_error_.find("session-local"), std::string::npos)
+        << last_error_;
+  }
+  // Rejected CREATE VIEW must leave the catalog name free.
+  Run("CREATE VIEW v_c AS SELECT 1 AS x FROM t_sc;");
+
+  // Non-constant positions and shadowed lambda parameters remain valid.
+  Run("CREATE VIEW v_alias AS SELECT 1 AS my_c FROM t_sc;");
+  Run("CREATE VIEW v_qual AS SELECT t_sc.my_c FROM t_sc;");
+  Run("CREATE VIEW v_tbl AS SELECT id FROM my_c;");
+  Run("CREATE VIEW v_star AS SELECT my_c.* FROM my_c;");
+  Run("CREATE VIEW v_except AS SELECT * EXCEPT (my_c) FROM t_sc;");
+  Run("CREATE VIEW v_lambda AS "
+      "SELECT ARRAY_TRANSFORM([1, 2], my_c -> my_c + 1) AS a FROM t_sc;");
+
+  // Direct AST check: UDF DEFAULT referencing `my_c` is caught (including via
+  // SAFE.<fn>), while a UDF parameter named `my_c` shadows the constant.
+  Run("CREATE TEMP FUNCTION f_def(x INT64 DEFAULT my_c) AS (x);");
+  Run("CREATE TEMP FUNCTION f_param(my_c INT64) AS (my_c + 1);");
+  const auto find_const = [](const std::string& sql) {
+    const auto parsed = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(parsed.ok) << parsed.error;
+    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+    EXPECT_TRUE(ast.HasValue());
+    return ast_visitor_detail::FirstSessionLocalConstantReference(*ast.Value());
+  };
+  EXPECT_EQ(find_const("SELECT f_def()"), std::optional<std::string>("my_c"));
+  EXPECT_EQ(find_const("SELECT SAFE.f_def()"),
+            std::optional<std::string>("my_c"));
+  EXPECT_EQ(find_const("SELECT f_param(5)"), std::nullopt);
+  EXPECT_EQ(find_const("SELECT f_param(my_c)"),
+            std::optional<std::string>("my_c"));
+
+  // TEMP views may capture session-local constants.
+  Run("CREATE TEMP VIEW tv_c AS SELECT my_c AS x FROM t_sc;");
+  EXPECT_EQ(Run("SELECT x FROM tv_c;"), (std::vector<Row>{Row({Value(42)})}));
+
+  // VECTOR_SEARCH(TABLE temp_t, ...) is rejected in persistent views.
+  Run("CREATE TEMP TABLE vs_tmp (id INT64, v VECTOR(2));");
+  EXPECT_TRUE(
+      Fails("CREATE VIEW v_vs AS SELECT * FROM "
+            "VECTOR_SEARCH(TABLE vs_tmp, 'v', "
+            "CAST('[1,0]' AS VECTOR(2)));"));
+  EXPECT_NE(last_error_.find("session-local"), std::string::npos)
+      << last_error_;
+
+  // MVs referencing a session-local constant set all_persistent = false.
+  Run("CREATE MATERIALIZED VIEW mv_c AS SELECT id, my_c AS x FROM t_sc;");
+  Run("CREATE MATERIALIZED VIEW mv_ok AS SELECT id, t_sc.my_c AS x FROM t_sc;");
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_c").Value(),
+            false);
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_ok").Value(),
+            true);
+
+  // Reopen in a fresh session (no session constants): surviving views still
+  // read cleanly, `v_c` keeps its valid body, and `mv_c` remains untracked.
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  engine_.reset();
+  context_.reset();
+  database_.reset();
+  ClearSessionRegistries();
+  auto reopened = Database::Create(database_name_);
+  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+  database_ = std::move(reopened.Value());
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  engine_ = std::make_unique<SqlEngine>(*database_);
+
+  EXPECT_EQ(Run("SELECT x FROM v_c;"), (std::vector<Row>{Row({Value(1)})}));
+  EXPECT_EQ(Run("SELECT my_c FROM v_qual;"),
+            (std::vector<Row>{Row({Value(7)})}));
+  EXPECT_EQ(Run("SELECT id FROM v_tbl;"), (std::vector<Row>{Row({Value(9)})}));
+  EXPECT_TRUE(Fails("SELECT * FROM tv_c;"));
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_c").Value(),
+            false);
+}
+
+// Parts that are NULL in some or all rows say nothing about their type, and
+// must not hide a change in the ones that do.
+TEST_F(MaterializedViewTest, RefreshIgnoresPartsThatAreNull) {
+  Run("CREATE TABLE src (id INT64, ci BOOL, c STRING, n INT64);");
+  Run("INSERT INTO src VALUES (1, true, 'a', 1);");
+  Run("CREATE MATERIALIZED VIEW mv_st AS SELECT id, "
+      "STRUCT(COLLATE(c, 'und:ci') AS c, n AS n) AS s FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_deep AS SELECT id, "
+      "STRUCT([COLLATE(c, 'und:ci')] AS a, STRUCT(n AS n) AS t) AS s "
+      "FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_arr AS SELECT id, "
+      "[STRUCT(COLLATE(c, 'und:ci') AS c, n AS n)] AS s FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_if AS SELECT id, "
+      "IF(ci, STRUCT(COLLATE(c, 'und:ci') AS c, n AS n), "
+      "STRUCT(c AS c, n AS n)) AS s FROM src;");
+  Run("CREATE MATERIALIZED VIEW mv_plain AS SELECT id, [c] AS a FROM src;");
+  const std::vector<std::string> views = {"mv_st", "mv_deep", "mv_arr", "mv_if",
+                                          "mv_plain"};
+
+  for (const char* change : {"UPDATE src SET n = NULL WHERE TRUE;",
+                             "UPDATE src SET c = NULL, n = 5 WHERE TRUE;",
+                             "INSERT INTO src VALUES (3, true, 'x', 7);",
+                             "DELETE FROM src WHERE id = 3;",
+                             "UPDATE src SET c = 'b', n = NULL WHERE TRUE;"}) {
+    SCOPED_TRACE(change);
+    Run(change);
+    for (const std::string& view : views) {
+      SCOPED_TRACE(view);
+      Run("REFRESH MATERIALIZED VIEW " + view + ";");
+    }
+  }
+
+  // The declared collation survived the NULLs.
+  EXPECT_EQ(Run("SELECT s.c = 'B', s.n IS NULL FROM mv_st;"),
+            (std::vector<Row>{Row({Value(1), Value(1)})}));
+  EXPECT_EQ(Run("SELECT s.a[OFFSET(0)] = 'B', s.t.n IS NULL FROM mv_deep;"),
+            (std::vector<Row>{Row({Value(1), Value(1)})}));
+  EXPECT_EQ(Run("SELECT s[OFFSET(0)].c = 'B' FROM mv_arr;"),
+            (std::vector<Row>{Row({Value(1)})}));
+
+  // Drifted or mixed collations stay an error with the sibling still NULL.
+  Run("INSERT INTO src VALUES (2, false, 'c', NULL);");
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_if;"));
+  Run("DELETE FROM src WHERE id = 1;");
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_if;"));
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+
+  // So does a type.
+  Run("DROP TABLE src;");
+  Run("CREATE TABLE src (id INT64, ci BOOL, c STRING, n STRING);");
+  Run("INSERT INTO src VALUES (1, true, NULL, 'x');");
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv_st;"));
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+}
+
+TEST_F(MaterializedViewTest, RefreshSeesRenamedStructFieldsWithoutRows) {
+  Run("CREATE TABLE src (id INT64, s STRUCT<a INT64>);");
+  Run("CREATE MATERIALIZED VIEW mv AS SELECT id, s FROM src;");
+  Run("REFRESH MATERIALIZED VIEW mv;");
+  Run("DROP TABLE src;");
+  Run("CREATE TABLE src (id INT64, s STRUCT<b INT64>);");
+
+  EXPECT_TRUE(Fails("REFRESH MATERIALIZED VIEW mv;"));
+
+  EXPECT_NE(last_error_.find("column type changed"), std::string::npos);
+}
+
+// Every way to write a row into a column without declared parts stores the
+// same untagged text, so ORDER BY and ANALYZE see one collation.
+TEST_F(MaterializedViewTest, UndeclaredContainerColumnsStoreOneCollation) {
+  Run("CREATE TABLE st AS SELECT 1 AS id, "
+      "STRUCT(COLLATE('a', 'und:ci') AS c, CAST(NULL AS INT64) AS n) AS s;");
+  Run("INSERT INTO st VALUES (2, STRUCT('A', 1));");
+  Run("INSERT INTO st VALUES (3, STRUCT(COLLATE('b', 'und:ci'), 2));");
+  Run("INSERT INTO st SELECT 4, STRUCT(COLLATE('B', 'und:ci') AS c, 3 AS n);");
+  Run("UPDATE st SET s = STRUCT(COLLATE('C', 'und:ci') AS c, 4 AS n) "
+      "WHERE id = 2;");
+  Run("MERGE INTO st USING (SELECT 1 AS k UNION ALL SELECT 5) src "
+      "ON st.id = src.k "
+      "WHEN MATCHED THEN UPDATE SET "
+      "s = STRUCT(COLLATE('a', 'und:ci') AS c, 5 AS n) "
+      "WHEN NOT MATCHED THEN INSERT (id, s) VALUES "
+      "(src.k, STRUCT(COLLATE('D', 'und:ci') AS c, 6 AS n));");
+  Run("CREATE TABLE arr AS SELECT 1 AS id, ARRAY<STRING>[] AS a;");
+  Run("INSERT INTO arr VALUES (2, ['b']), (3, [COLLATE('B', 'und:ci')]);");
+  Run("UPDATE arr SET a = [COLLATE('a', 'und:ci')] WHERE id = 2;");
+
+  const std::vector<Row> structs = Run("SELECT id FROM st ORDER BY s;");
+  const std::vector<Row> folded = Run("SELECT id FROM st WHERE s.c = 'c';");
+  const std::vector<Row> arrays = Run("SELECT id FROM arr ORDER BY a;");
+
+  EXPECT_EQ(structs,
+            (std::vector<Row>{Row({Value(4)}), Row({Value(2)}), Row({Value(5)}),
+                              Row({Value(1)}), Row({Value(3)})}));
+  EXPECT_TRUE(folded.empty());
+  EXPECT_EQ(arrays, (std::vector<Row>{Row({Value(1)}), Row({Value(3)}),
+                                      Row({Value(2)})}));
+  EXPECT_EQ(Run("ANALYZE st;").size(), 1U);
+  EXPECT_EQ(Run("ANALYZE arr;").size(), 1U);
+}
+
+// GREATEST/LEAST/MIN/MAX either agree with `<` or refuse, as ORDER BY does.
+TEST_F(MaterializedViewTest, ContainerExtremesNeverContradictLessThan) {
+  const std::string a = "STRUCT(COLLATE('a', 'und:ci') AS c, 1 AS n)";
+  const std::string plain = "STRUCT('A' AS c, 2 AS n)";
+  const std::string folded = "STRUCT(COLLATE('A', 'und:ci') AS c, 2 AS n)";
+  const auto rows = [&](const std::string& b) {
+    return "(SELECT " + a + " AS s UNION ALL SELECT " + b + ")";
+  };
+
+  EXPECT_EQ(Run("SELECT " + a + " < " + plain + ", " + a + " < " + folded +
+                ", GREATEST(" + a + ", " + folded + ").n, LEAST(" + a + ", " +
+                folded + ").n;"),
+            (std::vector<Row>{Row({Value(1), Value(1), Value(2), Value(1)})}));
+  EXPECT_EQ(Run("SELECT MIN(s).n, MAX(s).n FROM " + rows(folded) + ";"),
+            (std::vector<Row>{Row({Value(1), Value(2)})}));
+  for (const std::string& sql :
+       {"SELECT GREATEST(" + a + ", " + plain + ");",
+        "SELECT LEAST(" + plain + ", " + a + ");",
+        "SELECT MIN(s) FROM " + rows(plain) + ";",
+        "SELECT MAX(s) FROM " + rows(plain) + ";",
+        "SELECT MAX(s) OVER () FROM " + rows(plain) + ";",
+        "SELECT s FROM " + rows(plain) + " ORDER BY s;"}) {
+    EXPECT_TRUE(Fails(sql)) << sql;
+  }
 }
 
 }  // namespace tinylamb

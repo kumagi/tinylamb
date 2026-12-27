@@ -53,6 +53,7 @@
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/lamb_numeric.hpp"
+#include "expression/lamb_ssa.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/padded_text.hpp"
 #include "expression/repeated_text.hpp"
@@ -776,7 +777,6 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     uint8_t* state_buf{nullptr};
     ExactF64MissBuf* miss_buf{nullptr};  // null when unusable / cap == 0
     ReduceK5bOut* k5b_out{nullptr};      // [na]
-    uint64_t* oow_scratch{nullptr};      // alignas(64) [8]
     const int64_t* dvals[kMaxReduceStageAggs]{};
     const uint64_t* dnulls[kMaxReduceStageAggs]{};
     int32_t w0[kMaxReduceStageAggs]{};
@@ -992,16 +992,33 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     uint64_t offset{0};
     uint64_t flags{0};
     const uint8_t* col_scales{nullptr};
+    uint64_t* undo_buf{nullptr};
+    // Optional `[used, row...]` list where row-atomic kernels queue rows that
+    // need scalar fallback instead of stopping at the first one.
+    uint64_t* fallback{nullptr};
   };
-  static_assert(sizeof(GroupAggDesc) == 56 &&
+  static_assert(sizeof(GroupAggDesc) == 72 &&
                 offsetof(GroupAggDesc, values) == 0 &&
                 offsetof(GroupAggDesc, nulls) == 8 &&
                 offsetof(GroupAggDesc, mapping) == 16 &&
                 offsetof(GroupAggDesc, weights) == 24 &&
                 offsetof(GroupAggDesc, offset) == 32 &&
                 offsetof(GroupAggDesc, flags) == 40 &&
-                offsetof(GroupAggDesc, col_scales) == 48);
-  // Extends `GroupAggDesc` (identical `[0, 48)` prefix) with 1-pass K2
+                offsetof(GroupAggDesc, col_scales) == 48 &&
+                offsetof(GroupAggDesc, undo_buf) == 56 &&
+                offsetof(GroupAggDesc, fallback) == 64);
+  static constexpr size_t kMaxFallbackRows = 64U;
+  // Bounded undo log backing tile-split lazy-exact `SUM(DOUBLE)` loops:
+  // `[gid, old_val, old_hdr_or_tag, old_cnt]` per committed valid row.
+  static constexpr size_t kLazyUndoRows = 256U;
+  static constexpr size_t kMaxTileLazySums = 4U;
+  static constexpr size_t kLazyUndoWords = 4U;
+  // Trailing word: tile row whose inexact TwoSum rolled the tile back (0 when
+  // the tile was rejected before touching any lazy sum or failed at row 0).
+  static constexpr size_t kLazyUndoFailWord =
+      kMaxTileLazySums * kLazyUndoRows * kLazyUndoWords;
+  static constexpr size_t kLazyUndoBufWords = kLazyUndoFailWord + 1U;
+  // Mirrors `GroupAggDesc` (identical `[0, 48)` prefix) with 1-pass K2
   // `DenseArray` lookup fields and cold-BB-only L11 `miss_rows` fields.
   struct GroupAggDenseDesc {
     const int64_t* const* values{nullptr};
@@ -1311,7 +1328,6 @@ inline Val* EmitLaneCount(IrUnit& u, Val* mask, unsigned width) {
   return u.Z64(u.b.CreateCall(u.Intrinsic(Intr::ctpop, {mt}),
                               {u.b.CreateBitCast(mask, mt)}));
 }
-Val* EmitHorizontalSum128(IrUnit& u, Val* lo, Val* hi, unsigned width);
 Val* EmitHorizontalExtreme(IrUnit& u, JitStageAggKind kind, Val* v,
                            unsigned width);
 size_t PromoteWpAllUnchecked(const LambScalar& program, StageOptResult* opt);
@@ -1629,6 +1645,135 @@ struct RegionHooks {
 // Emits into the current LLVM module. No independent instruction stream or
 // interpreter is created between the stage declaration and llvm::IRBuilder.
 struct K5bWindowState;
+struct AliasTag {
+  llvm::MDNode* scope{nullptr};
+  llvm::MDNode* noalias{nullptr};
+};
+
+// C10: one tag per name, each in its own scope and noalias to every other.
+inline vector<AliasTag> DisjointTags(IrUnit& u, llvm::StringRef domain_name,
+                                     span<const string> names,
+                                     vector<llvm::Metadata*>* scopes_out) {
+  llvm::MDBuilder mdb(*u.ctx);
+  auto* domain = mdb.createAliasScopeDomain(domain_name);
+  vector<llvm::Metadata*> scopes;
+  for (const string& name : names)
+    scopes.push_back(mdb.createAliasScope(name, domain));
+  vector<AliasTag> tags;
+  for (size_t i = 0; i < scopes.size(); ++i) {
+    vector<llvm::Metadata*> others = scopes;
+    others.erase(others.begin() + static_cast<ptrdiff_t>(i));
+    tags.push_back({llvm::MDNode::get(*u.ctx, {scopes[i]}),
+                    llvm::MDNode::get(*u.ctx, others)});
+  }
+  if (scopes_out != nullptr) *scopes_out = std::move(scopes);
+  return tags;
+}
+
+inline void TagAlias(llvm::Instruction* inst, llvm::MDNode* scope,
+                     llvm::MDNode* noalias) {
+  if (scope) inst->setMetadata(llvm::LLVMContext::MD_alias_scope, scope);
+  if (noalias) inst->setMetadata(llvm::LLVMContext::MD_noalias, noalias);
+}
+
+inline Val* EmitIsNullBit(IrUnit& u, Val* bitmap, Val* physical,
+                          llvm::MDNode* scope = nullptr,
+                          llvm::MDNode* noalias = nullptr,
+                          bool inbounds = false, bool rotate = false) {
+  auto* word = u.LoadAt(u.i64, bitmap, u.LShr(physical, u.I64(6)), 0, inbounds);
+  TagAlias(word, scope, noalias);
+  Val* bit = rotate ? u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
+                                     {word, word, physical})
+                    : u.LShr(word, u.And(physical, u.I64(63)));
+  return u.b.CreateTrunc(bit, u.i1);
+}
+
+inline Val* EmitLaneNullsIr(IrUnit& u, unsigned width, Val* bitmap, Val* row,
+                            bool maybe_absent = false) {
+  if (maybe_absent) {
+    return u.IfElse(
+        u.b.CreateIsNull(bitmap), "nulls.no",
+        [&]() -> Val* {
+          return width == 1U ? static_cast<Val*>(BFalse(u))
+                             : u.b.CreateVectorSplat(width, BFalse(u));
+        },
+        [&]() -> Val* { return EmitLaneNullsIr(u, width, bitmap, row); });
+  }
+  if (width == 1U) return EmitIsNullBit(u, bitmap, row);
+  Val* word = u.LShr(row, u.I64(6));
+  Val* bit = u.And(row, u.I64(63));
+  Val* lo = u.LoadAt(u.i64, bitmap, word);
+  Val* hi = u.IfElse(
+      u.Sgt(bit, u.I64(64U - width)), "nulls.hi",
+      [&]() -> Val* { return u.LoadAt(u.i64, bitmap, u.Add(word, u.I64(1))); },
+      [&]() -> Val* { return u.I64(0); });
+  Val* bits = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}), {hi, lo, bit});
+  return u.b.CreateBitCast(u.b.CreateTrunc(bits, u.b.getIntNTy(width)),
+                           llvm::FixedVectorType::get(u.i1, width));
+}
+
+template <typename CostFn, typename SoloFn>
+inline vector<vector<size_t>> PlanAggPointerChunks(size_t count,
+                                                   size_t max_ptrs,
+                                                   CostFn&& ptr_cost,
+                                                   SoloFn&& is_solo) {
+  vector<vector<size_t>> chunks;
+  size_t cur = 0;
+  for (size_t a = 0; a < count; ++a) {
+    if (is_solo(a)) {
+      chunks.push_back({a});
+      cur = max_ptrs;
+      continue;
+    }
+    const size_t ap = ptr_cost(a);
+    if (chunks.empty() || cur + ap > max_ptrs) {
+      chunks.emplace_back();
+      cur = 0;
+    }
+    chunks.back().push_back(a);
+    cur += ap;
+  }
+  return chunks;
+}
+
+struct StageGroupedConfig {
+  span<const JitInt64Kernels::StageGroupKeyBinding> keys;
+  const char* sym_name{"tinylamb_group_agg_fused"};
+  bool is_dense{false};
+  bool assume_nonnull{false};
+  uint32_t inline_mask{0};
+  span<const JitInt64Kernels::StarProbeStepSpec> star_steps{};
+  span<const uint8_t> expr_col_sources{};
+  span<const uint8_t> direct_agg_sources{};
+};
+
+LambSsaProgram BuildFusedGroupAggSsa(
+    span<const LambScalar* const> programs,
+    LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
+    bool use_opt_facts, bool wp_all_unchecked,
+    span<const StageOptResult> precomputed_proj_opts,
+    span<const StageAggBinding> reduce_aggs, const StageGroupedConfig& grouped);
+
+struct StageReduceConfig {
+  JitInt64Kernels::Impl::ReduceVariant variant{
+      JitInt64Kernels::Impl::ReduceVariant::kGen};
+  const char* sym_name{"tinylamb_reduce_stage_gen"};
+  uint8_t simd_width{0};
+  bool two_limb{false};
+};
+
+LambSsaProgram BuildReduceStageSsa(
+    span<const LambScalar* const> programs, const LambScalar* filter,
+    const StageProgram& stage_ir, bool use_opt_facts, bool wp_all_unchecked,
+    const StageOptResult* precomputed_filter_opt,
+    span<const StageOptResult> precomputed_proj_opts,
+    span<const StageAggBinding> reduce_aggs, const StageReduceConfig& cfg);
+LambSsaProgram BuildPackedSelectionSsa(
+    const LambScalar& filter, span<const JitPackedLayout> layouts,
+    span<const uint8_t> input_columns, const StageProgram& stage_ir,
+    unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
+    LambScalar::Columns frame_columns, bool wp_all_unchecked);
+
 class CodegenBuilder {
  public:
   enum class StageVariant : uint8_t {
@@ -1636,106 +1781,11 @@ class CodegenBuilder {
     kSingleHot = 2,
     kSingleWarm = 3,
     kSingleGen = 4,
-    kPackedEdge = 5,
-    kReduceDenseHot = 6,
-    kReduceDenseWarm = 7,
-    kReduceSelHot = 8,
-    kReduceSelWarm = 9,
-    kReduceGen = 10,
     kEscapeRegion = 11,
-  };
-  enum class GroupAggMode : uint8_t {
-    kEntry = 0,
-    kSingle = 1,
-    kGen = 2,
-    kWeighted = 3,
-    kDenseKey = 4,
-    kSoa = 5,
-    kSoaInl = 6,
-    kDenseSoa = 7,
-    kDenseSoaInl = 8,
   };
 
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
-  bool EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
-                           string_view fn_name, unsigned simd_width = 0,
-                           GroupAggMode mode = GroupAggMode::kEntry,
-                           uint32_t soa_inline_mask = 0);
-  bool EmitGroupedAggSoa(span<const JitGroupAggSpec> specs,
-                         const AggStateLayout& layout, string_view fn_name,
-                         unsigned simd_width, uint32_t inline_mask,
-                         bool is_dense_key);
-  bool EmitSingleGroupAgg(span<const JitGroupAggSpec> specs,
-                          const AggStateLayout& layout, string_view fn_name,
-                          unsigned simd_width);
-  LFn* OpenGroupAggFn(string_view name, size_t desc_bytes,
-                      const AggStateLayout& layout, bool has_exact_sum,
-                      bool other_writes, bool prefetches);
-  // Maps `count` keys from row `offset` to `tile_gids`; false on any miss.
-  Val* EmitDenseKeyUpsertHit(unsigned W, LFn* fn, Val* count, Val* offset,
-                             Val* dense_gids, Val* dense_keys,
-                             Val* dense_key_nulls, Val* dense_base,
-                             Val* dense_span, Val* dense_null_gid,
-                             Val* tile_gids);
-  bool EmitSortStage(span<const JitSortKeySpec> keys,
-                     const SortKeyLayout& layout,
-                     JitInt64Kernels::Impl::SortStageVariant variant,
-                     JitCompileTier tier = JitCompileTier::kTierA);
-  bool EmitSortCompareRows(span<const JitSortKeySpec> keys);
-  // Opens a kernel over a read-only descriptor and, when `state_bytes > 0`, a
-  // disjoint read-modify-write state record.
-  LFn* OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
-                  JitCompileTier tier, size_t state_bytes = 0,
-                  bool deref_state = true);
-  // Appends (`row`, `build`) at cursor `n` when `keep`; returns the next
-  // cursor. `build_out` is nullptr for no build column, and may be null at run
-  // time when `build_optional`.
-  Val* EmitAppendPair(LFn* fn, Val* keep, Ty* row_ty, Val* row, Val* rows_out,
-                      Val* build, Val* build_out, bool build_optional, Val* n);
-  bool EmitHtProbeStage(const StageProgram& stage, string_view fn_name,
-                        JitCompileTier tier);
-  bool EmitHtInsertBuildStage(const StageProgram& stage, string_view fn_name,
-                              JitCompileTier tier);
-  bool EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
-                                 string_view fn_name, JitCompileTier tier);
-  bool EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
-                              JitCompileTier tier);
-  bool EmitWindowKernel(JitWindowStage::Kernel kernel, JitCompileTier tier,
-                        uint8_t frame_slot = 0);
-  bool EmitEncodedStage(const LambScalar& program,
-                        span<const StageProgram::EncodedReadSpec> read_specs,
-                        bool is_filter, string_view fn_name,
-                        JitCompileTier tier,
-                        const StageInputGuards* guards = nullptr,
-                        bool wp_all_unchecked = false);
-  struct StageGroupedConfig {
-    span<const JitInt64Kernels::StageGroupKeyBinding> keys;
-    const char* sym_name{"tinylamb_group_agg_fused"};
-    bool is_dense{false};
-    bool assume_nonnull{false};
-    uint32_t inline_mask{0};
-    span<const JitInt64Kernels::StarProbeStepSpec> star_steps{};
-    span<const uint8_t> expr_col_sources{};
-    span<const uint8_t> direct_agg_sources{};
-  };
   void EmitBailIf(LFn* fn, Val* bad, BB* bail_bb, const char* tag);
-  void EmitSoaSlotUpdate(LFn* fn, Val* group, const SoaAggSlot& sl,
-                         JitStageAggKind kind, Val* valid, Val* raw,
-                         const K5bWindowState* k5b, Val* k5b_meta, BB* bail_bb,
-                         const char* tag);
-  void EmitSoaCheckAndWindow(LFn* fn, unsigned width, const SoaAggSlot& sl,
-                             JitStageAggKind kind, Val* valid, Val* raw,
-                             Val* w0, BB* bail_bb, const char* ord_tag,
-                             const char* win_tag, K5bWindowState* out_k5b,
-                             Val** out_meta);
-  void EmitMissRowAppend(LFn* fn, Val* row_idx, Val* miss_rows, Val* miss_count,
-                         Val* miss_cap, BB* bail_bb, BB* cont_bb,
-                         const char* tag);
-  Val* EmitFlatAoS16Lookup(LFn* fn, Val* table, Val* mask, Val* key, Val* start,
-                           bool check_wrap = true);
-  Val* EmitHtLookupScalar(LFn* fn, StageProgram::HtLayout layout, Val* table,
-                          Val* p0, Val* p1, Val* key, Val* start_hash,
-                          bool inbounds = false, bool check_wrap = true);
   template <typename CostFn, typename SoloFn>
   static vector<vector<size_t>> PlanAggPointerChunks(size_t count,
                                                      size_t max_ptrs,
@@ -1759,18 +1809,8 @@ class CodegenBuilder {
     }
     return chunks;
   }
-  void EmitSoaInitLoop(LFn* fn, Val* num_groups, Val* soa_buf, Val* state_buf,
-                       const AggStateLayout& layout,
-                       span<const JitGroupAggSpec> specs,
-                       span<const SoaAggSlot> slots, size_t stride, unsigned W);
-  void EmitSoaCommitLoop(LFn* fn, Val* num_groups, Val* soa_buf, Val* state_buf,
-                         const AggStateLayout& layout,
-                         span<const JitGroupAggSpec> specs,
-                         span<const SoaAggSlot> slots, size_t stride,
-                         Val* w0_per_agg, Val* col_scales_ptr, BB* oom_bb);
   void EmitStage(
       span<const LambScalar* const> programs, const LambScalar* filter,
-      span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
       const LambScalar::Dominance& links,
       LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
       unsigned simd_width = 0, bool use_opt_facts = true,
@@ -1780,13 +1820,10 @@ class CodegenBuilder {
       LFn* precreated_outer = nullptr, bool wp_all_unchecked = false,
       const StageOptResult* precomputed_filter_opt = nullptr,
       span<const StageOptResult> precomputed_proj_opts = {},
-      span<const StageAggBinding> reduce_aggs = {},
-      bool reduce_two_limb = false,
       span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs = {},
       uint64_t only_roots_mask = 0ULL, bool escape_has_selection = false,
       bool escape_assume_nonnull = false, bool escape_elide_nulls = false,
-      span<const LambScalar::DecimalInput> decimal_outputs = {},
-      const StageGroupedConfig* grouped = nullptr);
+      span<const LambScalar::DecimalInput> decimal_outputs = {});
 
  private:
   // One loop over groups of `width` rows (W in {1, 2, 4, 8, 16, 32, 64}): the
@@ -1949,29 +1986,13 @@ class CodegenBuilder {
     }
   }
 
-  struct AliasTag {
-    llvm::MDNode* scope;
-    llvm::MDNode* noalias;
-  };
+ public:
+  using AliasTag = jit_detail::AliasTag;
 
-  // C10: one tag per name, each in its own scope and noalias to every other.
   static vector<AliasTag> DisjointTags(IrUnit& u, llvm::StringRef domain_name,
                                        span<const string> names,
                                        vector<llvm::Metadata*>* scopes_out) {
-    llvm::MDBuilder mdb(*u.ctx);
-    auto* domain = mdb.createAliasScopeDomain(domain_name);
-    vector<llvm::Metadata*> scopes;
-    for (const string& name : names)
-      scopes.push_back(mdb.createAliasScope(name, domain));
-    vector<AliasTag> tags;
-    for (size_t i = 0; i < scopes.size(); ++i) {
-      vector<llvm::Metadata*> others = scopes;
-      others.erase(others.begin() + static_cast<ptrdiff_t>(i));
-      tags.push_back({llvm::MDNode::get(*u.ctx, {scopes[i]}),
-                      llvm::MDNode::get(*u.ctx, others)});
-    }
-    if (scopes_out != nullptr) *scopes_out = std::move(scopes);
-    return tags;
+    return jit_detail::DisjointTags(u, domain_name, names, scopes_out);
   }
 
   // Memory `bases` that no other group of the same function overlaps.
@@ -1999,10 +2020,10 @@ class CodegenBuilder {
 
   static void TagAlias(llvm::Instruction* inst, llvm::MDNode* scope,
                        llvm::MDNode* noalias) {
-    if (scope) inst->setMetadata(llvm::LLVMContext::MD_alias_scope, scope);
-    if (noalias) inst->setMetadata(llvm::LLVMContext::MD_noalias, noalias);
+    jit_detail::TagAlias(inst, scope, noalias);
   }
 
+ private:
   static void TagUntaggedMemOps(
       LFn* fn, const std::unordered_map<const Val*, AliasTag>& bases,
       AliasTag exact_sum_call_tag = {}) {
@@ -2061,12 +2082,17 @@ class CodegenBuilder {
     return u.Z64(ld);
   }
 
+  // With `rotate`, the bit is found without `physical & 63`, which scalar loops
+  // short of registers would otherwise keep live between their NULL tests.
   Val* IsNull(Val* bitmap, Val* physical, llvm::MDNode* scope = nullptr,
-              llvm::MDNode* noalias = nullptr, bool inbounds = false) {
+              llvm::MDNode* noalias = nullptr, bool inbounds = false,
+              bool rotate = false) {
     auto* word =
         u.LoadAt(u.i64, bitmap, u.LShr(physical, u.I64(6)), 0, inbounds);
     TagAlias(word, scope, noalias);
-    auto* bit = u.LShr(word, u.And(physical, u.I64(63)));
+    Val* bit = rotate ? u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
+                                       {word, word, physical})
+                      : u.LShr(word, u.And(physical, u.I64(63)));
     return u.b.CreateTrunc(bit, u.i1);
   }
 
@@ -2086,6 +2112,7 @@ class CodegenBuilder {
     return u.Load(ty, FieldPtr(record, member), alignof(T));
   }
 
+ public:
   // `width` consecutive elements from `base[index]`.
   Val* EmitLaneLoad(unsigned width, Ty* elem, Val* base, Val* index) {
     if (width == 1U) return u.LoadAt(elem, base, index);
@@ -2179,7 +2206,8 @@ void ApplyPreferVectorWidth(llvm::Module& mod, JitCompileTier tier,
 [[nodiscard]] bool IsFpRoleInput(const LambScalar& program, size_t id);
 [[nodiscard]] vector<MultiRootProjGroup> BuildMultiRootProjGroups(
     const LambScalar& prog, const StageOptResult* opt, bool has_input_bms,
-    bool carry_out_nulls, uint64_t only_roots_mask = 0ULL);
+    bool carry_out_nulls, uint64_t only_roots_mask = 0ULL,
+    size_t gpr_budget = StagePlanOptions::kDefaultMaxLiveGprs);
 uint8_t PreferWidthCacheTag(uint16_t prefer_bits) noexcept;
 // M12 lazy per-kernel single-function module family shared by every
 // process-cached fixed kernel set (`JitHtProbeStage`, `JitWindowStage`,
@@ -2301,8 +2329,6 @@ inline uint8_t BitUnpackSafeBytes(uint8_t w) noexcept {
 Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
                        uint8_t w, bool msb_first = false,
                        bool bounds_checked = true, bool fastlanes = false);
-SsaLane EmitDictionaryLookup(IrUnit& u, Val* dict, Val* size, Val* code,
-                             Val* missing, bool big_endian, Val** err_io);
 Val* LaneC(const Val* like, uint64_t v);
 Ty* LaneTy(const Val* like, Ty* elem);
 Val* LaneB(const Val* like, bool v);
@@ -2570,9 +2596,6 @@ Val* EmitByteAlignedCodes(IrUnit& u, Val* base, Val* row, uint8_t bits,
                           llvm::MDNode* noalias = nullptr);
 Val* EmitBitPackedCode(IrUnit& u, Val* base, Val* row, uint8_t bits,
                        bool msb_first);
-Val* EmitForBpLanes(IrUnit& u, const StageProgram::EncodedReadSpec& spec,
-                    Val* data, Val* ref, Val* stride, Val* row, unsigned width,
-                    Ty* elem);
 // Shape of one lane group of `EmitFrameLanes`.
 struct LaneShape {
   unsigned width{1};
@@ -2727,189 +2750,12 @@ K5bWindowState MakeZeroK5bState(IrUnit& u, unsigned W);
 K5bWindowState EmitK5bWindowStep(IrUnit& u, unsigned W, Val* bits, Val* keep,
                                  Val* w0_i64, const K5bWindowState& st,
                                  bool two_limb, bool split_oow);
-K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
-                                  Val* w0_i64, const K5bWindowState& st);
-void EmitExactAddWindow(IrUnit& u, LFn* fn, Val* dst, Val* w0, Val* l0, Val* l1,
-                        Val* l2, Val* flags, BB* oom_bb);
-template <typename ReplayFn>
-void EmitK5bWindow3Commit(IrUnit& u, LFn* fn, Val* dst, Val* w0_i64,
-                          const K5bWindowState& s, BB* oom_bb,
-                          ReplayFn&& emit_replay,
-                          BB* replay_exit_bb = nullptr) {
-  Val* flags =
-      u.Or(u.Sel(s.seen, u.I32(ExactF64Sum::kFlagSeen), u.I32(0)),
-           u.Sel(s.nnz, u.I32(ExactF64Sum::kFlagNonNegativeZero), u.I32(0)));
-  BB* oow_bb = u.BB(fn, "k5b.oow");
-  BB* chk_seen = u.BB(fn, "k5b.seen");
-  BB* win_bb = u.BB(fn, "k5b.win");
-  BB* done_bb = u.BB(fn, "k5b.done");
-  CBr(u, s.oow, oow_bb, chk_seen, u.UnlikelyWeights());
-  SetIP(u, oow_bb);
-  emit_replay();
-  Br(u, replay_exit_bb != nullptr ? replay_exit_bb : done_bb);
-  SetIP(u, chk_seen);
-  CBr(u, s.seen, win_bb, done_bb);
-  SetIP(u, win_bb);
-  EmitExactAddWindow(u, fn, dst, w0_i64, s.l0, s.l1, s.l2, flags, oom_bb);
-  Br(u, done_bb);
-  SetIP(u, done_bb);
-}
-Val* EmitExtremeBetter(IrUnit& u, JitStageAggKind kind, Val* a, Val* b);
 Val* EmitIsFiniteBits(IrUnit& u, Val* bits);
 Val* EmitIsInfBits(IrUnit& u, Val* bits);
-pair<Val*, Val*> EmitInlineSumStep(IrUnit& u, Val* cur, Val* x,
-                                   Val* empty_or_null);
 Val* EmitHashInt64(IrUnit& u, Val* k);
 Val* EmitHashCombine64(IrUnit& u, Val* h1, Val* h2);
 Val* EmitRecord16(IrUnit& u, Val* base, Val* index, uint64_t off = 0);
-void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid);
-llvm::CallInst* EmitCallExactAddBits(IrUnit& u, Val* state, Val* bits,
-                                     bool cold = false);
 void EmitPrefetch(IrUnit& u, Val* p, bool for_write, unsigned locality = 1);
-// Field accessors of one packed aggregate record (`AggStateLayout`).
-struct AggRecordIr {
-  IrUnit& u;
-  const AggStateLayout& layout;
-  Val* rec;
-
-  Val* At(uint32_t off) const { return Gep(u, u.i8, rec, u.I64(off)); }
-  Val* Load64(uint32_t off) const { return u.Load(u.i64, At(off)); }
-  Val* Bit(uint32_t base, uint16_t bit) const {
-    return u.Ne(
-        u.And(Load64(base + uint32_t{bit} / 64U * 8U), u.I64(BitOf(bit))),
-        u.I64(0));
-  }
-  Val* Tag(const AggFieldLayout& f) const {
-    return f.has_tag ? u.Load(u.i8, At(f.tag_offset)) : nullptr;
-  }
-  Val* TagIs(Val* tag, uint8_t kind) const {
-    return u.Eq(u.And(tag, I8(u, kAggKindMask)), I8(u, kind));
-  }
-  Val* Empty(const AggFieldLayout& f, Val* tag, Val* count) const {
-    if (tag != nullptr) return TagIs(tag, 0);
-    if (f.has_count) return u.Eq(count, u.I64(0));
-    return u.Not(Bit(layout.non_empty_offset, f.non_empty_bit));
-  }
-  Val* IsExact(const AggFieldLayout& f, Val* tag) const {
-    return tag != nullptr ? TagIs(tag, 5)
-                          : Bit(layout.exact_offset, f.exact_bit);
-  }
-  Val* SawNan(const AggFieldLayout& f, Val* tag) const {
-    if (f.has_nan_bit) return Bit(layout.nan_offset, f.nan_bit);
-    return tag != nullptr ? TagIs(tag, 4) : static_cast<Val*>(BFalse(u));
-  }
-  void MarkNonEmpty(const AggFieldLayout& f, Val* cond) const {
-    if (!f.needs_non_empty_bit) return;
-    Val* p = At(layout.non_empty_offset + uint32_t{f.non_empty_bit} / 64U * 8U);
-    u.Store(u.Or(u.Load(u.i64, p),
-                 u.Sel(cond, u.I64(BitOf(f.non_empty_bit)), u.I64(0))),
-            p);
-  }
-  void MarkSeen(const AggFieldLayout& f, uint8_t kind, Val* tag, Val* first,
-                Val* cond) const {
-    if (tag != nullptr && kind != 0U) {
-      u.Store(u.Sel(u.And(cond, first), I8(u, kind), tag), At(f.tag_offset));
-    } else {
-      MarkNonEmpty(f, cond);
-    }
-  }
-  void StoreInlineSum(const AggFieldLayout& f, Val* bits) const {
-    u.Store(bits, At(f.value_offset));
-    if (f.has_tag) {
-      u.Store(I8(u, 3), At(f.tag_offset));
-    } else {
-      MarkNonEmpty(f, BTrue(u));
-    }
-  }
-  Val* Load128(const AggFieldLayout& f) const {
-    return u.Or(
-        u.b.CreateShl(u.b.CreateZExt(Load64(f.high_offset), u.i128), 64),
-        u.b.CreateZExt(Load64(f.value_offset), u.i128));
-  }
-  void Store128(const AggFieldLayout& f, Val* total) const {
-    u.Store(u.b.CreateTrunc(total, u.i64), At(f.value_offset));
-    u.Store(u.b.CreateTrunc(u.b.CreateLShr(total, 64), u.i64),
-            At(f.high_offset));
-  }
-  void StoreSumOrExtreme(const AggFieldLayout& f, const JitGroupAggSpec& spec,
-                         Val* raw_or_delta, Val* valid, Val* tag, Val* first,
-                         Val* scale_i8 = nullptr, bool is_delta128 = false,
-                         Val* weight = nullptr) const {
-    const bool cond = valid != nullptr;
-    if (spec.kind == Agg::kSumInt64) {
-      Val* prior = Load128(f);
-      Val* delta =
-          is_delta128 ? raw_or_delta : u.b.CreateSExt(raw_or_delta, u.i128);
-      if (weight != nullptr) {
-        delta = u.Mul(delta, u.b.CreateZExt(weight, u.i128));
-      }
-      Val* base = u.Sel(first, llvm::ConstantInt::get(u.i128, 0), prior);
-      Val* sum = u.Add(base, delta);
-      Store128(f, cond ? u.Sel(valid, sum, prior) : sum);
-      if (scale_i8 != nullptr) {
-        Val* set_sc = cond ? u.And(valid, first) : first;
-        u.Store(u.Sel(set_sc, scale_i8, u.Load(u.i8, At(f.scale_offset))),
-                At(f.scale_offset));
-      }
-    } else if (IsAggExtreme(spec.kind)) {
-      Val* old = Load64(f.value_offset);
-      Val* better = EmitExtremeBetter(u, spec.kind, raw_or_delta, old);
-      Val* take =
-          cond ? u.b.CreateLogicalAnd(valid, u.b.CreateLogicalOr(first, better))
-               : u.Or(first, better);
-      u.Store(u.Sel(take, raw_or_delta, old), At(f.value_offset));
-    }
-    MarkSeen(f, spec.meta_kind_byte, tag, first,
-             cond ? valid : static_cast<Val*>(BTrue(u)));
-  }
-
- private:
-  static uint64_t BitOf(uint16_t bit) { return uint64_t{1} << (bit & 63U); }
-};
-// Per-aggregate column pointers behind a group-agg descriptor whose words 0
-// and 1 are the value and NULL-bitmap pointer arrays. `Hoist` loads them once;
-// otherwise every use reloads them, which keeps wide aggregate lists from
-// spilling pointers.
-struct AggColumnsIr {
-  IrUnit& u;
-  Val* desc;
-  span<const JitGroupAggSpec> specs;
-  vector<const Val*>& in_bases;
-  vector<Val*> val{}, null{};
-
-  Val* Elem(uint64_t word, size_t a, Ty* ty) const {
-    Val* arr = u.LoadAt(u.ptr, desc, u.I64(word));
-    in_bases.push_back(arr);
-    Val* v = u.LoadAt(ty, arr, u.I64(a));
-    if (ty == u.ptr) in_bases.push_back(v);
-    return v;
-  }
-  [[nodiscard]] bool HasNulls(size_t a) const {
-    return specs[a].nullable && specs[a].kind != Agg::kCountStar;
-  }
-  void Hoist() {
-    val.assign(specs.size(), nullptr);
-    null.assign(specs.size(), nullptr);
-    for (size_t a = 0; a < specs.size(); ++a) {
-      if (HasNulls(a)) null[a] = Elem(1, a, u.ptr);
-      if (ReadsAggValue(specs[a].kind)) val[a] = Elem(0, a, u.ptr);
-    }
-  }
-  void HoistSubset(span<const size_t> indices) {
-    val.assign(specs.size(), nullptr);
-    null.assign(specs.size(), nullptr);
-    for (const size_t a : indices) {
-      if (HasNulls(a)) null[a] = Elem(1, a, u.ptr);
-      if (ReadsAggValue(specs[a].kind)) val[a] = Elem(0, a, u.ptr);
-    }
-  }
-  Val* Values(size_t a) const {
-    return (val.empty() || val[a] == nullptr) ? Elem(0, a, u.ptr) : val[a];
-  }
-  Val* Nulls(size_t a) const {
-    return (null.empty() || null[a] == nullptr) ? Elem(1, a, u.ptr) : null[a];
-  }
-};
 
 }  // namespace jit_detail
 #endif  // TINYLAMB_HAS_LLVM

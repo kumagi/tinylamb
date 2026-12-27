@@ -18,6 +18,7 @@
 
 #include "executor/pipeline_lowering.hpp"
 #include "expression/collation.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/aggregation_plan.hpp"
@@ -11309,6 +11310,130 @@ TEST_F(OptimizerTest, UncorrelatedScalarSubqueryBetweenPushdownAndErrors) {
           "WHERE d.m BETWEEN (SELECT m FROM u14_dim WHERE dt = 200) "
           "              AND (SELECT m + 2 FROM u14_dim WHERE dt = 100);")
           .empty());
+}
+
+namespace {
+std::string PlanText(const Plan& plan) {
+  std::ostringstream out;
+  plan->Dump(out, 0);
+  return out.str();
+}
+
+Expression Compare(const char* l_rel, const char* l_col, BinaryOperation op,
+                   const char* r_rel, const char* r_col) {
+  return BinaryExpressionExp(ColumnValueExp(ColumnName(l_rel, l_col)), op,
+                             ColumnValueExp(ColumnName(r_rel, r_col)));
+}
+
+// `<probe> >= (SELECT m FROM <table>)`
+Expression AtLeastScalarSubquery(const char* rel, const char* col,
+                                 const std::string& table) {
+  auto sub = std::make_shared<SelectStatement>();
+  sub->SetSources({SelectSource(table, "")});
+  sub->SetSelectList({NamedExpression("", ColumnValueExp(ColumnName("m")))});
+  return BinaryExpressionExp(
+      ColumnValueExp(ColumnName(rel, col)), BinaryOperation::kGreaterThanEquals,
+      std::make_shared<QueryExpression>(std::move(sub), nullptr,
+                                        /*exists=*/false, /*negated=*/false));
+}
+}  // namespace
+
+TEST_F(OptimizerTest, ScalarSubqueryPushdownStopsAtThrowingAncestorPredicate) {
+  (void)ExecSqlRows(*rs_, "CREATE TABLE p15_f (k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE p15_b (k INT64, y INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE p15_dim (m INT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO p15_f VALUES (1, 1), (2, 2);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO p15_b VALUES (1, 0), (2, 5);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO p15_dim VALUES (2);");
+  const auto plan_with = [&](bool left_join, bool throwing) {
+    TransactionContext ctx = rs_->BeginContext();
+    Expression on =
+        Compare("p15_f", "k", BinaryOperation::kEquals, "p15_b", "k");
+    if (throwing) {
+      on = BinaryExpressionExp(
+          on, BinaryOperation::kAnd,
+          // Both relations, so an inner join keeps it as its predicate.
+          BinaryExpressionExp(
+              BinaryExpressionExp(ColumnValueExp(ColumnName("p15_f", "v")),
+                                  BinaryOperation::kDivide,
+                                  ColumnValueExp(ColumnName("p15_b", "y"))),
+              BinaryOperation::kGreaterThan,
+              ConstantValueExp(Value(int64_t{0}))));
+    }
+    Expression where = AtLeastScalarSubquery("p15_f", "k", "p15_dim");
+    if (!left_join) {
+      where = BinaryExpressionExp(on, BinaryOperation::kAnd, where);
+    }
+    QueryData q{{"p15_f", "p15_b"},
+                where,
+                {NamedExpression("k", ColumnName("p15_f", "k"))}};
+    if (left_join) {
+      q.outer_joins_.push_back(QueryData::OuterJoinEdge{
+          .right_index = 1, .join_kind = 0, .on_condition = on});
+    }
+    EXPECT_EQ(q.Rewrite(ctx), Status::kSuccess);
+    auto plan = Optimizer::Optimize(q, ctx);
+    EXPECT_TRUE(plan.HasValue());
+    std::string text = plan.HasValue() ? PlanText(plan.Value()) : "";
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+    return text;
+  };
+
+  const std::string safe_left = plan_with(true, false);
+  const std::string throwing_left = plan_with(true, true);
+  const std::string safe_inner = plan_with(false, false);
+  const std::string throwing_inner = plan_with(false, true);
+
+  EXPECT_NE(safe_left.find("$usq_"), std::string::npos) << safe_left;
+  EXPECT_EQ(throwing_left.find("$usq_"), std::string::npos) << throwing_left;
+  EXPECT_NE(safe_inner.find("$usq_"), std::string::npos) << safe_inner;
+  EXPECT_EQ(throwing_inner.find("$usq_"), std::string::npos) << throwing_inner;
+}
+
+TEST_F(OptimizerTest, ShadowedCteNamesNeverResolveToBaseTables) {
+  (void)ExecSqlRows(*rs_, "CREATE TABLE p03_f (k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE p03_b (k INT64, v INT64);");
+  (void)ExecSqlRows(*rs_, "CREATE TABLE p03_dim (m INT64);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO p03_f VALUES (1, 1), (2, 2);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO p03_b VALUES (1, 1), (2, 2);");
+  (void)ExecSqlRows(*rs_, "INSERT INTO p03_dim VALUES (2);");
+  const auto plan_with = [&](const Expression& predicate, bool shadowed) {
+    TransactionContext ctx = rs_->BeginContext();
+    QueryData q{
+        {"p03_f", "p03_b"},
+        BinaryExpressionExp(
+            Compare("p03_f", "k", BinaryOperation::kEquals, "p03_b", "k"),
+            BinaryOperation::kAnd, predicate),
+        {NamedExpression("k", ColumnName("p03_f", "k"))}};
+    if (shadowed) {
+      q.shadowed_cte_names_.insert("p03_dim");
+    }
+    EXPECT_EQ(q.Rewrite(ctx), Status::kSuccess);
+    auto plan = Optimizer::Optimize(q, ctx);
+    EXPECT_TRUE(plan.HasValue());
+    std::string text = plan.HasValue() ? PlanText(plan.Value()) : "";
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+    return text;
+  };
+  const Expression scalar = AtLeastScalarSubquery("p03_f", "k", "P03_Dim");
+  auto exists_sub = std::make_shared<SelectStatement>();
+  exists_sub->SetSources({SelectSource("P03_Dim", "x")});
+  exists_sub->SetSelectList(
+      {NamedExpression("", ConstantValueExp(Value(int64_t{1})))});
+  exists_sub->SetWhereClause(
+      Compare("x", "m", BinaryOperation::kEquals, "p03_f", "k"));
+  const Expression exists = std::make_shared<QueryExpression>(
+      std::move(exists_sub), nullptr, /*exists=*/true, /*negated=*/false);
+
+  const std::string scalar_base = plan_with(scalar, false);
+  const std::string scalar_cte = plan_with(scalar, true);
+  const std::string exists_base = plan_with(exists, false);
+  const std::string exists_cte = plan_with(exists, true);
+
+  EXPECT_NE(scalar_base.find("$usq_"), std::string::npos) << scalar_base;
+  EXPECT_EQ(scalar_cte.find("$usq_"), std::string::npos) << scalar_cte;
+  EXPECT_NE(exists_base.find("$sub_"), std::string::npos) << exists_base;
+  EXPECT_EQ(exists_cte.find("$sub_"), std::string::npos) << exists_cte;
 }
 
 }  // namespace tinylamb

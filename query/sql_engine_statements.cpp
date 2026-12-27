@@ -1301,6 +1301,50 @@ bool ConsumeKeyword(SV* in, SV kw, bool allow_lparen = false) {
   return true;
 }
 
+// Lowers a DML source whose WHERE or projection keeps subqueries: they stay in
+// the same filter/map instructions as SELECT. Only the scan locks rows, and the
+// projection retains their positions.
+ExecOr LowerDmlWithSubqueries(Txn& ctx, const Table& table, const Str& alias,
+                              Expr where, vector<NE> select, bool wait,
+                              PipelineContext::SubqueryExecuteFn subquery) {
+  const Schema& schema = table.GetSchema();
+  Plan scan =
+      make_shared<FullScanPlan>(table, TableStatistics(schema),
+                                std::numeric_limits<size_t>::max(), true, wait);
+  HighProgram::Tail tail;
+  if (where) {
+    auto& filter = tail.emplace_back();
+    filter.op = HighOp::kFilter;
+    filter.predicate = std::move(where);
+    filter.schema = schema;
+  }
+  if (!select.empty()) {
+    auto& map = tail.emplace_back();
+    map.op = HighOp::kMap;
+    map.columns = std::move(select);
+    map.schema = schema;
+  }
+  if (!alias.empty() && !IdEq(alias, schema.Name())) {
+    subquery.outer_alias = schema.WithName(alias);
+  }
+  PipelineGraph graph;
+  graph.subquery_executor = std::move(subquery);
+  auto query = PipelineLowering::Bind(scan, ctx, {}, std::move(tail),
+                                      graph.subquery_executor);
+  RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
+  return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
+}
+// True when `plan` still holds a query expression, i.e. the optimizer declined
+// to decorrelate a WHERE subquery. Binding is authoritative: every query
+// expression, wherever the plan keeps it, becomes a bound region.
+bool PlanKeepsSubquery(const Plan& plan, Txn& ctx,
+                       const PipelineContext::SubqueryExecuteFn& subquery) {
+  const HighQuery bound = PipelineLowering::Bind(plan, ctx, {}, {}, subquery);
+  return !bound.program.Valid() ||
+         rg::any_of(bound.program.Instructions(),
+                    [](const auto& op) { return !op.regions.empty(); });
+}
+
 ExecOr ExecuteNestedArrayUpdate(
     Txn& ctx, const UpdateStatement& update, Table* table,
     const PipelineContext::SubqueryExecuteFn& subq_exec,
@@ -1325,13 +1369,20 @@ ExecOr ExecuteNestedArrayUpdate(
     resolved.push_back({static_cast<size_t>(off), path.back(),
                         vector<Str>(path.begin() + 1, path.end()), &item});
   }
-  ASSIGN_OR_RETURN(
-      Plan, plan,
-      OptimizeDmlSource(ctx, update.TableName(), update.WhereClause(),
-                        AllColSelect(update.TableName(), schema, true), true,
-                        nullptr, opt_options));
-  ASSIGN_OR_RETURN(Executor, source,
-                   PipelineLowering::LowerToExecutor(plan, ctx, {}));
+  auto build_source = [&]() -> ExecOr {
+    auto select = AllColSelect(update.TableName(), schema, true);
+    if (ContainsQuery(update.WhereClause())) {
+      return LowerDmlWithSubqueries(ctx, *table, update.Alias(),
+                                    update.WhereClause(), std::move(select),
+                                    true, subq_exec);
+    }
+    ASSIGN_OR_RETURN(
+        Plan, plan,
+        OptimizeDmlSource(ctx, update.TableName(), update.WhereClause(),
+                          std::move(select), true, nullptr, opt_options));
+    return PipelineLowering::LowerToExecutor(plan, ctx, {});
+  };
+  ASSIGN_OR_RETURN(Executor, source, build_source());
   // Sibling nested UPDATEs read from `baseline` and reject double-edits.
   struct EditState {
     vector<Value> working, baseline;
@@ -1474,6 +1525,15 @@ ExecOr ExecuteNestedArrayUpdate(
               item.target_path);
         }
         cell = Value(Str(*rewritten));
+        continue;
+      }
+      // Coerce as INSERT does (DATE text, nested COLLATE tags), and let later
+      // items of this statement see the coerced elements.
+      RETURN_IF_FAIL(
+          schema.GetColumn(entry.offset).ValidateAndCoerceValue(&cell));
+      st.working = cell.ArrayElements();
+      if (item.kind == NestedDmlItem::Kind::kInsert) {
+        st.baseline = st.working;
       }
     }
     RETURN_IF_FAIL(UpdateRowOrErr(table, ctx.txn_, pos, new_row));
@@ -1773,6 +1833,9 @@ ExecOr ExecuteStructFieldUpdate(Txn& ctx, const UpdateStatement& update,
                            cell, t.segs, own ? *own : t.ordinals, 0, assigned));
       if (rw) {
         cell = std::move(*rw);
+        // Coerce the field as INSERT does, including its declared COLLATE.
+        RETURN_IF_FAIL(
+            schema.GetColumn(t.offset).ValidateAndCoerceValue(&cell));
       }
     }
     RETURN_IF_FAIL(UpdateRowOrErr(table, ctx.txn_, row_pos, new_row));
@@ -1785,41 +1848,15 @@ ExecOr ExecuteStructFieldUpdate(Txn& ctx, const UpdateStatement& update,
 ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
                       const Str& tname, const Str& alias, Expr where,
                       vector<NE> select, bool wait,
-                      PipelineContext::SubqueryExecuteFn subquery,
-                      bool cache_ok, const Str& fp, uint64_t epoch,
-                      const vector<Value>& params, CompiledPlan::Kind kind,
-                      CompiledPlanPtr* cached, Str* err,
-                      const OptimizerOptions& opt_options,
+                      const PipelineContext::SubqueryExecuteFn& subquery,
+                      bool force_subquery, bool cache_ok, const Str& fp,
+                      uint64_t epoch, const vector<Value>& params,
+                      CompiledPlan::Kind kind, CompiledPlanPtr* cached,
+                      Str* err, const OptimizerOptions& opt_options,
                       feedback::CeFeedbackCache* ce_feedback) {
-  if (subquery) {
-    // Keep correlated expressions in the same filter/map instructions as
-    // SELECT. Only the scan locks rows. Projection retains their positions.
-    const auto& schema = table->GetSchema();
-    Plan scan = make_shared<FullScanPlan>(*table, TableStatistics(schema),
-                                          std::numeric_limits<size_t>::max(),
-                                          true, wait);
-    HighProgram::Tail tail;
-    if (where) {
-      auto& filter = tail.emplace_back();
-      filter.op = HighOp::kFilter;
-      filter.predicate = std::move(where);
-      filter.schema = schema;
-    }
-    if (!select.empty()) {
-      auto& map = tail.emplace_back();
-      map.op = HighOp::kMap;
-      map.columns = std::move(select);
-      map.schema = schema;
-    }
-    if (!alias.empty() && !IdEq(alias, schema.Name())) {
-      subquery.outer_alias = schema.WithName(alias);
-    }
-    PipelineGraph graph;
-    graph.subquery_executor = std::move(subquery);
-    auto query = PipelineLowering::Bind(scan, ctx, {}, std::move(tail),
-                                        graph.subquery_executor);
-    RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
-    return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
+  if (force_subquery) {
+    return LowerDmlWithSubqueries(ctx, *table, alias, std::move(where),
+                                  std::move(select), wait, subquery);
   }
   if (select.empty()) {
     select = AllColSelect(tname, table->GetSchema());
@@ -1875,10 +1912,19 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
       }
     }
   }
+  // DmlWhereNeedsSubqueryExecutor only predicts whether the optimizer
+  // decorrelates every subquery; keep the inputs so a wrong guess can rebuild
+  // the source (uncached) with the subquery executor attached.
+  const Expr orig_where = where_has_subq ? where : Expr{};
+  const vector<NE> orig_select = where_has_subq ? select : vector<NE>{};
   ASSIGN_OR_RETURN(
       Plan, plan,
       OptimizeDmlSource(ctx, tname, std::move(where), std::move(select), wait,
                         err, opt_options));
+  if (where_has_subq && PlanKeepsSubquery(plan, ctx, subquery)) {
+    return LowerDmlWithSubqueries(ctx, *table, alias, orig_where, orig_select,
+                                  wait, subquery);
+  }
   if (cache_ok && !plan->SearchIncomplete() && !plan->OrderIsMeasured() &&
       !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof()) {
     auto slots = fp.empty() ? vector<Expr>{} : InstallPlanSlots(plan, params);
@@ -2165,6 +2211,110 @@ void NameFieldsLike(Column* part, const Value& v) {
   (void)part->SetNestedColumns(std::move(kids));  // same shape: cannot fail
 }
 
+// Type and collation observed at each position of a derived column. NULLs and
+// empty arrays say nothing.
+struct ObservedShape {
+  VT type{VT::kNull};
+  uint8_t tag{};  // Value::Collation(): collation, or UINT64/BOOL/JSON marker.
+  Str name, element;
+  // Array values disagree on `element`. NULLs name it by default, so the parts
+  // may still agree.
+  bool element_conflict{};
+  bool type_conflict{}, mixed_collation{};
+  vector<ObservedShape> parts;
+
+  void Observe(const Value& v) {  // NOLINT(misc-no-recursion)
+    if (v.IsNull() || (v.IsArray() && v.ArrayElements().empty())) return;
+    const uint8_t seen = v.IsArray() || v.IsStruct() ? 0 : v.Collation();
+    if (type == VT::kNull) {
+      type = v.type;
+      tag = seen;
+      if (v.IsArray()) {
+        element = v.ArrayElementSqlType();
+        parts.resize(1);
+      } else if (v.IsStruct()) {
+        for (const auto& [field, _] : v.StructFields()) {
+          parts.emplace_back().name = field;
+        }
+      }
+    }
+    if (type != v.type || v.IsJson() != (type == VT::kVarChar && tag == 5)) {
+      type_conflict = true;
+      return;
+    }
+    if (tag != seen)
+      (type == VT::kVarChar ? mixed_collation : type_conflict) = true;
+    if (v.IsArray()) {
+      element_conflict |= element != v.ArrayElementSqlType();
+      for (const Value& e : v.ArrayElements()) {
+        // Elements share one type, so one scalar speaks for all of them unless
+        // it can carry a collation.
+        parts[0].Observe(e);
+        if (!In(parts[0].type, VT::kNull, VT::kVarChar, VT::kStruct)) break;
+      }
+    } else if (v.IsStruct()) {
+      const auto& fields = v.StructFields();
+      type_conflict |= fields.size() != parts.size();
+      for (size_t i = 0; i < std::min(fields.size(), parts.size()); ++i) {
+        parts[i].Observe(fields[i].second);
+      }
+    }
+  }
+  [[nodiscard]] bool Mixed() const {  // NOLINT(misc-no-recursion)
+    return mixed_collation ||
+           rg::any_of(parts, [](const auto& p) { return p.Mixed(); });
+  }
+  [[nodiscard]] bool Collated() const {  // NOLINT(misc-no-recursion)
+    return mixed_collation ||
+           (type == VT::kVarChar && In(tag, uint8_t{1}, uint8_t{2})) ||
+           rg::any_of(parts, [](const auto& p) { return p.Collated(); });
+  }
+  // Declares the observed collations wherever `part` has none of its own.
+  Status Declare(Column* part) const {  // NOLINT(misc-no-recursion)
+    if (part->Type() == VT::kVarChar && type == VT::kVarChar && tag != 5 &&
+        part->GetCollation() == 0 && !mixed_collation) {
+      part->SetCollation(tag);
+    }
+    if (!part->HasNestedType() || type != part->Type()) return kOk;
+    vector<Column> kids = part->NestedColumns();
+    for (size_t i = 0; i < std::min(kids.size(), parts.size()); ++i) {
+      RETURN_IF_FAIL(parts[i].Declare(&kids[i]));
+    }
+    return part->SetNestedColumns(std::move(kids));
+  }
+  // The declared type every observed value conforms to, or nullopt when a
+  // position is untyped (all NULL), inconsistent, or not a declarable part.
+  [[nodiscard]] optional<Column> ToColumn()
+      const {  // NOLINT(misc-no-recursion)
+    if (type == VT::kNull || type_conflict || element_conflict ||
+        mixed_collation || (tag == 5 && In(type, VT::kVarChar, VT::kBytes))) {
+      return nullopt;
+    }
+    if (type == VT::kArray) {
+      auto array = Column::OfRuntimeSqlTypeName("ARRAY<" + element + ">");
+      if (!array || parts[0].Mixed() || Declare(&*array) != kOk) return nullopt;
+      array->Name() = CN("", name);
+      return array;
+    }
+    Column out(CN("", name), type);
+    if (type == VT::kInt64) {
+      out.SetUnsigned(tag == 3);
+      out.SetBool(tag == 4);
+    }
+    out.SetCollation(tag);
+    if (type == VT::kStruct) {
+      vector<Column> kids;
+      for (const ObservedShape& p : parts) {
+        auto kid = p.ToColumn();
+        if (!kid) return nullopt;
+        kids.push_back(std::move(*kid));
+      }
+      if (out.SetNestedColumns(std::move(kids)) != kOk) return nullopt;
+    }
+    return out;
+  }
+};
+
 // O(columns) facts for CTAS and materialized views. Keep field names from
 // the first populated array, never the array's elements or a sample row.
 struct DerivedColumnFacts {
@@ -2173,6 +2323,7 @@ struct DerivedColumnFacts {
   bool populated{}, incompatible{};
   optional<Str> element;
   optional<Column> array_type;
+  ObservedShape shape;
 
   void Observe(const Value& v) {
     if (v.IsNull()) return;
@@ -2190,6 +2341,7 @@ struct DerivedColumnFacts {
     if (first_nn == VT::kNull) first_nn = v.type;
     saw_num |= v.type == VT::kNumeric;
     saw_dbl |= v.type == VT::kDouble;
+    shape.Observe(v);
     if (!v.IsArray() || incompatible) return;
     // Empty literals can advertise a default type. Prefer the first
     // non-empty array and require all later non-empty arrays to agree.
@@ -2287,6 +2439,11 @@ StatusOr<vector<Column>> InferDerivedColumns(
     } else if (vt == VT::kDouble && fact.saw_num && !fact.saw_dbl) {
       vt = VT::kNumeric;
     }
+    if ((vt == VT::kInt64 || vt == VT::kNumeric) && fact.saw_dbl) {
+      vt = VT::kDouble;
+    } else if (vt == VT::kInt64 && fact.saw_num) {
+      vt = VT::kNumeric;
+    }
     if (vt == VT::kVarChar) {
       if (first_nn == VT::kStruct) {
         vt = VT::kStruct;
@@ -2315,19 +2472,27 @@ StatusOr<vector<Column>> InferDerivedColumns(
     dst.SetNumericParameters(src.NumericPrecision(), src.NumericScale());
     if (vt == VT::kVarChar) {
       dst.SetCollation(src.GetCollation());
+      // An untyped expression still yields tagged strings.
+      RETURN_IF_FAIL(fact.shape.Declare(&dst));
     }
     dst.SetBool(src.IsBool());
     dst.SetMaxLength(src.MaxLength());
     if (src.IsVector()) {
       dst.SetVectorDimension(src.VectorDimension());
     }
+    if (!In(vt, VT::kArray, VT::kStruct) || fact.shape.Mixed()) {
+      continue;  // Mixed collations leave the parts undeclared.
+    }
     if (src.HasNestedType() && vt == src.Type()) {
       RETURN_IF_FAIL(dst.SetNestedColumns(src.NestedColumns()));
-    } else if (vt == VT::kArray) {
-      if (const auto& typed = fact.array_type) {
+    } else if (vt == VT::kArray && fact.array_type) {
+      RETURN_IF_FAIL(dst.SetNestedColumns(fact.array_type->NestedColumns()));
+    } else if (vt == VT::kStruct && fact.shape.Collated()) {
+      if (const auto typed = fact.shape.ToColumn()) {
         RETURN_IF_FAIL(dst.SetNestedColumns(typed->NestedColumns()));
       }
     }
+    RETURN_IF_FAIL(fact.shape.Declare(&dst));
   }
   return cols;
 }
@@ -5550,8 +5715,7 @@ ExecOr SqlEngine::ExecuteUpdate(
   ASSIGN_OR_RETURN(
       Executor, src,
       BuildDmlSource(ctx, database_, table, tname, alias, std::move(dec_where),
-                     std::move(output), true,
-                     has_subq ? inputs : PipelineContext::SubqueryExecuteFn{},
+                     std::move(output), true, inputs, has_subq,
                      !has_subq && !update.HasAssert() && !dml_fold_applied_ &&
                          !CompliancePrimaryKeyMode(),
                      plan_cache_fingerprint_, fill_epoch,
@@ -5596,13 +5760,13 @@ ExecOr SqlEngine::ExecuteDelete(
   // wait=false: DELETE holds the index read guard; try-lock avoids split stall.
   ASSIGN_OR_RETURN(
       Executor, src,
-      BuildDmlSource(
-          ctx, database_, table, tname, alias, std::move(dec_where), {}, false,
-          has_subq ? inputs : PipelineContext::SubqueryExecuteFn{},
-          !has_subq && !remove.HasAssert() && !dml_fold_applied_,
-          plan_cache_fingerprint_, fill_epoch, plan_cache_parameters_,
-          CompiledPlan::Kind::kDelete, &cached, &last_error_,
-          BuildOptimizerOptions(), ce_feedback_.get()));
+      BuildDmlSource(ctx, database_, table, tname, alias, std::move(dec_where),
+                     {}, false, inputs, has_subq,
+                     !has_subq && !remove.HasAssert() && !dml_fold_applied_,
+                     plan_cache_fingerprint_, fill_epoch,
+                     plan_cache_parameters_, CompiledPlan::Kind::kDelete,
+                     &cached, &last_error_, BuildOptimizerOptions(),
+                     ce_feedback_.get()));
   Executor exec =
       make_shared<DeleteExecutor>(ctx.txn_, *table, std::move(src),
                                   remove.AssertRowsModified(), std::move(refs));
@@ -5659,6 +5823,7 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
     return kOk;
   }
   if (av::FirstSessionLocalUdfReference(*raw_ast).has_value() ||
+      av::FirstSessionLocalConstantReference(*raw_ast).has_value() ||
       av::FirstSessionTempViewReference(*raw_ast).has_value() ||
       av::FirstSessionTempTableReference(*raw_ast, db_id).has_value()) {
     *all_persistent_out = false;
@@ -5691,15 +5856,72 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
     if (!*all_persistent_out || !visited_stmts.insert(&st).second) {
       return kOk;
     }
-    std::unordered_set<Str> scope_ctes = outer_ctes;
+    // Non-recursive CTE bodies see only outer CTEs and earlier declarations,
+    // so a self-named non-recursive reference still resolves to the base table.
+    std::unordered_set<Str> prev_ctes = outer_ctes;
+    std::unordered_set<Str> rec_ctes;
     for (const auto& [cte_name, _] : st.WithQueries()) {
-      scope_ctes.insert(Low(cte_name));
-    }
-    for (const auto& [_, body] : st.WithQueries()) {
-      if (body != nullptr) {
-        RETURN_IF_FAIL(self(self, *body, scope_ctes));
+      if (st.IsRecursiveWith(cte_name)) {
+        rec_ctes.insert(Low(cte_name));
       }
     }
+    vector<Str> ordered_ctes;
+    ordered_ctes.reserve(st.WithQueries().size());
+    std::unordered_set<Str> seen_order;
+    for (const Str& cte_name : st.WithQueryOrder()) {
+      if (st.WithQueries().contains(cte_name) &&
+          seen_order.insert(cte_name).second) {
+        ordered_ctes.push_back(cte_name);
+      }
+    }
+    for (const auto& [cte_name, _] : st.WithQueries()) {
+      if (seen_order.insert(cte_name).second) {
+        ordered_ctes.push_back(cte_name);
+      }
+    }
+    for (const Str& cte_name : ordered_ctes) {
+      const auto it = st.WithQueries().find(cte_name);
+      if (it == st.WithQueries().end() || it->second == nullptr) {
+        continue;
+      }
+      if (st.IsRecursiveWith(cte_name)) {
+        std::unordered_set<Str> rec_scope = prev_ctes;
+        rec_scope.insert(rec_ctes.begin(), rec_ctes.end());
+        RETURN_IF_FAIL(self(self, *it->second, rec_scope));
+      } else {
+        RETURN_IF_FAIL(self(self, *it->second, prev_ctes));
+      }
+      prev_ctes.insert(Low(cte_name));
+    }
+    const std::unordered_set<Str>& scope_ctes = prev_ctes;
+    auto record_table = [&](const Str& table_name) -> Status {
+      const Str low = Low(table_name);
+      if (scope_ctes.contains(low)) {
+        return kOk;
+      }
+      if (HasTempView(low) || ResolveSessionTempTable(db_id, low).has_value()) {
+        *all_persistent_out = false;
+        return kOk;
+      }
+      StatusOr<Str> view_def = db.GetViewDefinition(ctx, low);
+      if (view_def.HasValue()) {
+        // Regular views are not yet tracked for CREATE OR REPLACE VIEW
+        // invalidation; keep MVs referencing them conservatively stale.
+        *all_persistent_out = false;
+        return kOk;
+      }
+      if (view_def.GetStatus() != SC::kNotExists) {
+        return view_def.GetStatus();
+      }
+      StatusOr<TablePtr> tbl = ctx.GetTable(table_name);
+      if (!tbl.HasValue() || tbl.Value() == nullptr) {
+        *all_persistent_out = false;
+        return kOk;
+      }
+      const Str canon = Low(tbl.Value()->GetSchema().Name());
+      base_pids.emplace(canon, tbl.Value()->FirstPageId());
+      return kOk;
+    };
     auto walk_expr = [&](const Expr& expr) -> Status {
       if (!expr || !*all_persistent_out) {
         return kOk;
@@ -5728,7 +5950,10 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
       }
       return kOk;
     };
-    for (const SelectSource& ss : st.Sources()) {
+    auto walk_src = [&](auto&& self_src, const SelectSource& ss) -> Status {
+      if (!*all_persistent_out) {
+        return kOk;
+      }
       if (ss.sample.has_value()) {
         *all_persistent_out = false;
         return kOk;
@@ -5736,34 +5961,25 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
       if (ss.query != nullptr) {
         RETURN_IF_FAIL(self(self, *ss.query, scope_ctes));
       } else if (!ss.table.empty()) {
-        const Str low = Low(ss.table);
-        if (!scope_ctes.contains(low)) {
-          if (HasTempView(low) ||
-              ResolveSessionTempTable(db_id, low).has_value()) {
-            *all_persistent_out = false;
-            return kOk;
-          }
-          StatusOr<Str> view_def = db.GetViewDefinition(ctx, low);
-          if (view_def.HasValue()) {
-            // Regular views are not yet tracked for CREATE OR REPLACE VIEW
-            // invalidation; keep MVs referencing them conservatively stale.
-            *all_persistent_out = false;
-            return kOk;
-          } else if (view_def.GetStatus() == SC::kNotExists) {
-            StatusOr<TablePtr> tbl = ctx.GetTable(ss.table);
-            if (!tbl.HasValue() || tbl.Value() == nullptr) {
-              *all_persistent_out = false;
-              return kOk;
-            }
-            const Str canon = Low(tbl.Value()->GetSchema().Name());
-            base_pids.emplace(canon, tbl.Value()->FirstPageId());
-          } else {
-            return view_def.GetStatus();
-          }
+        RETURN_IF_FAIL(record_table(ss.table));
+      }
+      for (const SelectSource& nested : ss.nested_sources) {
+        RETURN_IF_FAIL(self_src(self_src, nested));
+      }
+      if (ss.vector_search.has_value()) {
+        if (!ss.vector_search->table.empty()) {
+          RETURN_IF_FAIL(record_table(ss.vector_search->table));
         }
+        RETURN_IF_FAIL(walk_expr(ss.vector_search->query));
+        RETURN_IF_FAIL(walk_expr(ss.vector_search->top_k));
+        RETURN_IF_FAIL(walk_expr(ss.vector_search->ef_search));
       }
       RETURN_IF_FAIL(walk_expr(ss.unnest));
       RETURN_IF_FAIL(walk_expr(ss.join_condition));
+      return kOk;
+    };
+    for (const SelectSource& ss : st.Sources()) {
+      RETURN_IF_FAIL(walk_src(walk_src, ss));
     }
     for (const NE& ne : st.SelectList()) {
       RETURN_IF_FAIL(walk_expr(ne.expression));
@@ -5772,6 +5988,9 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
     RETURN_IF_FAIL(walk_expr(st.Having()));
     RETURN_IF_FAIL(walk_expr(st.Qualify()));
     for (const Expr& g : st.GroupBy()) {
+      RETURN_IF_FAIL(walk_expr(g));
+    }
+    for (const Expr& g : st.GroupingSetKeys()) {
       RETURN_IF_FAIL(walk_expr(g));
     }
     for (const Expr& d : st.DistinctOn()) {
@@ -5809,6 +6028,126 @@ Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
         .table_name = name, .first_pid = pid, .data_epoch = ep});
   }
   return kOk;
+}
+
+// Whether any ARRAY element or STRUCT field below `col` declares a collation.
+bool HasNestedCollation(const Column& col) {  // NOLINT(misc-no-recursion)
+  return col.HasNestedType() &&
+         rg::any_of(col.NestedColumns(), [](const Column& kid) {
+           return kid.GetCollation() != 0 || HasNestedCollation(kid);
+         });
+}
+
+bool RefreshColumnChanged(const Column& got, const Column& want,
+                          const Column* src, const ObservedShape* shape,
+                          size_t depth = 0);
+
+// Compares the rows' parts with the declared ones where `shape` cannot name a
+// whole type, e.g. because a STRUCT field or an ARRAY's only element is NULL.
+// Unobserved parts are free; every observed one must match in type, name and
+// collation.
+bool ObservedShapeChanged(const ObservedShape& shape, const Column& want,
+                          size_t depth) {  // NOLINT(misc-no-recursion)
+  if (shape.type == VT::kNull) {
+    return false;
+  }
+  if (depth > Value::kMaxArrayNestingDepth || shape.type != want.Type() ||
+      shape.type_conflict || shape.mixed_collation) {
+    return true;
+  }
+  if (const auto typed = shape.ToColumn()) {
+    return RefreshColumnChanged(*typed, want, nullptr, &shape, depth);
+  }
+  if (!want.HasNestedType()) {
+    return !In(shape.type, VT::kArray, VT::kStruct) || shape.Collated();
+  }
+  const auto& kids = want.NestedColumns();
+  if (shape.parts.size() != kids.size()) {
+    return true;
+  }
+  for (size_t i = 0; i < kids.size(); ++i) {
+    if ((shape.type == VT::kStruct &&
+         !IdEq(shape.parts[i].name, kids[i].Name().name)) ||
+        ObservedShapeChanged(shape.parts[i], kids[i], depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Compares derived vs existing column definitions for REFRESH MATERIALIZED
+// VIEW, recursing into ARRAY/STRUCT nested types up to kMaxArrayNestingDepth.
+bool RefreshColumnChanged(const Column& got, const Column& want,
+                          const Column* src, const ObservedShape* shape,
+                          size_t depth) {  // NOLINT(misc-no-recursion)
+  if (depth > Value::kMaxArrayNestingDepth) {
+    return true;
+  }
+  const bool observed = shape != nullptr && shape->type != VT::kNull;
+  const bool src_collated = src != nullptr && src->GetCollation() != 0;
+  // A collation known only from the rows says nothing when there are none,
+  // and a view first filled without rows never declared it. For nested
+  // columns, any observed collation mismatch fails closed so InsertInto never
+  // stamps or strips a conflicting tag.
+  const bool collation_changed =
+      got.GetCollation() != want.GetCollation() &&
+      (src_collated || (want.GetCollation() != 0 && observed) ||
+       (depth > 0 && observed));
+  if (got.Type() != want.Type() || got.IsUnsigned() != want.IsUnsigned() ||
+      got.IsBool() != want.IsBool() ||
+      got.IntegerBits() != want.IntegerBits() ||
+      got.GetDeclaredNumericKind() != want.GetDeclaredNumericKind() ||
+      got.IsVector() != want.IsVector() ||
+      got.VectorDimension() != want.VectorDimension() || collation_changed ||
+      got.NumericPrecision() != want.NumericPrecision() ||
+      got.NumericScale() != want.NumericScale()) {
+    return true;
+  }
+  if (!In(got.Type(), VT::kArray, VT::kStruct)) {
+    return false;
+  }
+  const bool src_nested =
+      src != nullptr && src->Type() == got.Type() && src->HasNestedType();
+  if (!want.HasNestedType()) {
+    // The view never learned its parts, typically because it was created
+    // without rows. Its column strips nested collations, so accept only rows
+    // that have none to lose. Check `shape` too because a partial NULL sibling
+    // leaves `ObservedShape::ToColumn()` empty and `got` untyped.
+    return (observed || src_nested) &&
+           (HasNestedCollation(got) || (shape != nullptr && shape->Collated()));
+  }
+  if (!got.HasNestedType()) {
+    return shape != nullptr && ObservedShapeChanged(*shape, want, depth);
+  }
+  const auto& got_kids = got.NestedColumns();
+  const auto& want_kids = want.NestedColumns();
+  if (got_kids.size() != want_kids.size()) {
+    return true;
+  }
+  for (size_t j = 0; j < got_kids.size(); ++j) {
+    const Column* src_kid = (src_nested && j < src->NestedColumns().size())
+                                ? &src->NestedColumns()[j]
+                                : nullptr;
+    const ObservedShape* shape_kid =
+        (shape != nullptr && shape->type == got.Type() &&
+         j < shape->parts.size())
+            ? &shape->parts[j]
+            : nullptr;
+    if (got.Type() == VT::kStruct && (observed || src_nested) &&
+        !IdEq(got_kids[j].Name().name, want_kids[j].Name().name)) {
+      return true;
+    }
+    // Values alone name this part, and NULLs name it by default ("INT64").
+    if (src_kid == nullptr && shape_kid != nullptr &&
+        shape_kid->type == VT::kNull) {
+      continue;
+    }
+    if (RefreshColumnChanged(got_kids[j], want_kids[j], src_kid, shape_kid,
+                             depth + 1)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -5924,11 +6263,11 @@ ExecOr SqlEngine::ExecuteRefreshMaterializedView(
     }
     const Column& got = cols[i];
     const Column& want = existing.GetColumn(i);
-    if (got.Type() != want.Type() || got.IsUnsigned() != want.IsUnsigned() ||
-        got.IsBool() != want.IsBool() ||
-        got.GetCollation() != want.GetCollation() ||
-        got.NumericPrecision() != want.NumericPrecision() ||
-        got.NumericScale() != want.NumericScale()) {
+    const Column* src =
+        i < input.schema.ColumnCount() ? &input.schema.GetColumn(i) : nullptr;
+    const ObservedShape* shape =
+        i < input.facts.size() ? &input.facts[i].shape : nullptr;
+    if (RefreshColumnChanged(got, want, src, shape)) {
       return FailCode(
           &last_error_, SC::kConflicts,
           "REFRESH MATERIALIZED VIEW column type changed for " + name);
@@ -6028,14 +6367,17 @@ ExecOr SqlEngine::ExecuteCreateView(Txn& ctx,
   }
   // Persistent views must not capture session-local UDFs or TEMP objects.
   if (!create.IsTemp()) {
-    auto reject = [](const optional<Str>& ref, SV noun, SV label) -> Status {
+    auto reject = [&](const optional<Str>& ref, SV noun, SV label) -> Status {
       return !ref ? kOk
-                  : InvArg("CREATE VIEW: " + Str(noun) + " " + *ref +
-                           " is a session-local " + Str(label) +
-                           "; a persistent view cannot reference it");
+                  : FailInv(&last_error_,
+                            "CREATE VIEW: " + Str(noun) + " " + *ref +
+                                " is a session-local " + Str(label) +
+                                "; a persistent view cannot reference it");
     };
     RETURN_IF_FAIL(reject(av::FirstSessionLocalUdfReference(*qnode), "function",
                           "SQL UDF"));
+    RETURN_IF_FAIL(reject(av::FirstSessionLocalConstantReference(*qnode),
+                          "constant", "constant"));
     RETURN_IF_FAIL(
         reject(av::FirstSessionTempViewReference(*qnode), "view", "TEMP view"));
     RETURN_IF_FAIL(reject(av::FirstSessionTempTableReference(

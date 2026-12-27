@@ -30,16 +30,24 @@ serializes through here; depends only on `common/`.
   plain `VARCHAR` comparisons/sorts incur zero string-prefix checks; tests that
   exercise untagged synthetic ENUM ordering opt in explicitly),
   `CompareWithCollation`/`CompareUnderCollation`/`EqualUnderCollation`
-  (peer equality with DISTINCT's NaN/-0.0 canonicalization) and
+  (peer equality with DISTINCT's NaN/-0.0 canonicalization; all recurse into
+  `STRUCT`/`ARRAY`, where each nested text folds by its **own** tag so mixed
+  tags still give a strict weak ordering that agrees with
+  `CanonicalDistinctValue`, while a scalar pair folds when either side asks) and
   `SortKeyOrder` + `MakeSortKeyOrder` (NULL placement, direction, collation —
-  what every sort-shaped operator resolves its keys through). No locale
+  what every sort-shaped operator resolves its keys through; `Observe` rejects
+  mixed collations per field path, not only at top level; `Value::TryLess`, the
+  order behind GREATEST/LEAST/MIN/MAX, does so for each part it reaches). No locale
   collation: a non-`binary` spec folds, non-ASCII keeps byte order.
 - `row.{hpp,cpp}` — `Row{vector<Value>}`: `Serialize`/`Deserialize` (needs a
   `Schema`), `TryPeekInteger` (StatusOr<optional<int64_t>>; NULL/non-integer is
   nullopt, corruption is an error), `TryExtract` (checked projection),
   legacy throwing `Extract`/`operator+`
   (join concatenation).
-- `schema.{hpp,cpp}`, `column.{hpp,cpp}` (no legacy catalog decoder; the
+- `schema.{hpp,cpp}`, `column.{hpp,cpp}` (`ValidateAndCoerceValue` stamps the
+  declared collation over whatever tag a VARCHAR carries, top-level and nested;
+  a container column without declared parts drops every nested collation;
+  no legacy catalog decoder; the
   retired VARCHAR interval / text-domain / civil-kind bits fail closed, see
   `docs/value_storage.md`), `column_name.{hpp,cpp}` —
   `Schema{name, columns}` owns columns (deep copy; easy dangling diagnosis),

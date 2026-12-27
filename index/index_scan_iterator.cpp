@@ -435,6 +435,15 @@ void IndexScanIterator::UpdateIteratorState(bool step_backward,
         Fail(d);
         return;
       }
+      for (size_t i = 0; i < keys_.values_.size(); ++i) {
+        if (!keys_.values_[i].IsNull() &&
+            keys_.values_[i].type == ValueType::kVarChar &&
+            !keys_.values_[i].IsJson() &&
+            index_.sc_.KeyCollation(i) == Collation::kBinary) {
+          keys_.values_[i].SetCollation(
+              static_cast<uint8_t>(Collation::kBinary));
+        }
+      }
       bool entry_vanished = false;
       if (iter_.stable_leaf_cache_) {
         encoded_value = iter_.HasCachedEntry() ? iter_.CachedValue(iter_.idx_)

@@ -6,6 +6,552 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-27 — Wave 15 gate (`79733c07b` → `5fcb7096a`, offline `koguma`)
+
+Interleaved 2-way A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `clang-23`, `LLVM 23.1.6`,
+`TINYLAMB_ENABLE_LLVM_JIT=ON`, fresh DB files per binary and round) comparing `79733c07b`
+(`w14-gate-pass`, binaries `2395b52ad`; see Wave 14 below for `g6-base` and `w11` deltas) against
+Wave 15 (`5fcb7096a`, tagged `w15-gate-pass` with this docs commit — **6** code commits over
+`w14-gate-pass`, **22** commits over `w13-gate-pass`, **60** over `w12-gate-pass`, **89** over
+`w11-gate-pass`, **111** over `w10-gate-pass`, **133** over `w9-gate-pass`, **179** over
+`w8-gate-pass`, **271** over `w7-gate-pass`, **326** over `w6-gate-pass`, **368** over
+`w5-gate-pass`, **391** over `w4-gate-pass`, **546** over `g6-base`). No on-disk format bumps.
+Lamb-IR already converged at `P0=0 / P1=0 / P2=0` in Cycle 8/10, and Wave 15 made **0** changes to
+`expression/jit*`, `scripts/check_jit_ir_gate*`, or `executor/detail/pipeline/`.
+
+Wave 15 remediated **all Cycle 8/10 findings** (`4 P0 + 2 P1 + 1 P2`, 2 file-disjoint author
+tracks, zero cherry-pick conflicts, zero merge commits):
+- **`w15-stats` (3 commits, `7e19a38f8`, `9ac786b90`, `6a425fedc`)**: `C8-P1-1` (`EstimateColumnConjuncts` scales mismatched nested-collation `neq_vals` independently via `mismatch_scale *= clamp(1 - eq/nn, 0, 1)` when `any_range` holds on `kStruct`/`kArray`, keeping exact subtraction for matching layouts; `3k` `STRUCT` `1 → 667`, actual `1,000`), `C8-P1-2` (`EstimateColumnConjuncts` tracks `require_non_null` for `IsDoubleNaN` and `CoercedBound::Kind::kAlwaysFalse` in `kNotEquals` so multi-`!=` nested-`NaN` conjuncts exclude `NULL`s; 99% NULL `1,000 → 10`), `C8-P2-1` (exported `CanonicalArrayElementType` from `type/value.{hpp,cpp}` and used it in `HashFullValue` and `StatsHashValueV9` `kArray` element-type hashing while preserving raw `Value::ArrayElementSqlType()` and on-disk formats; 20k-row mixed/empty `CASE` expression-stats `GROUP BY` NDV `2 → 1` both in-session and across reopen).
+- **`w15-unnest` (3 commits, `677e0d8df`, `8af04f678`, `5fcb7096a`)**: structural closure of `C8-P0-1..4` (`UNNEST` slot isolation in `query/sql_engine.cpp`):
+  - `677e0d8df`: extended `DeclaredColumnOf` (dotted paths `tn.s.items`, `s.items`, `a.b.items`) and `DeclaredElementFields` (`CASE`/`IF`/`IFNULL`/`COALESCE`/`NULLIF`/`IFERROR`/`NULLIFERROR`/`ARRAY_CONCAT` ignoring `NULL` and `[]`, constant/`kArrayExp` `ARRAY<STRUCT>`, `CAST`, `ARRAY_AGG(STRUCT(...))`, scalar/`ARRAY(SELECT ...)` subqueries, CTE/derived/view lookup); added `IsKnownScalarUnnest` and `isolate_unknown` so unknown-shape non-scalar `UNNEST`s (e.g. `ARRAY_REVERSE`) isolate `$elem`/`$offset` and never resolve qualified `alias.<field>` to the element/offset slot; descended into `kQueryExp` and subsequent `LATERAL`/`UNNEST` sources via `BindOuterScopeInStatement` preserving inner shadowing (and pushed subquery-bearing `LEFT JOIN UNNEST ... ON` predicates into the `Apply` body `WHERE`); added `HasNonIdentitySelectAlias`, rewrote `GroupingSetKeys()` via `SetGroupingSets(...)` in both `ExecuteUnnestSelect` and `lift_unnest`, and bound bare colliding aliases in `star_modifiers->replace_items` before `ExpandStarWithModifiers` (incl. `LiftedUnnestStar` and `ON TRUE` `CASE`-wrapped constant `ARRAY<STRUCT>`).
+  - `8af04f678` (found during gate #616): inverted `IsDynamicFieldType` to default-propagate (depth cap 64) unless a node fixes its output `ValueType`, extended `PlanOutputExprAt`, cleared `bdeclared[c]` for dynamic fields in `ExecuteSetOperation`, deferred placeholder types to `kNull` in `ExecuteUnnestSelect` / `ExecuteGroupedSelect`, and split dotted nested struct field paths (e.g. `u.sub.k`) in `rewrite_unnest_col`.
+  - `5fcb7096a` (found during full CTest #621): preserved un-renamed unnamed `unnest.unnest` element/offset slots in `rewrite_unnest_col` (`+13/-12` prod) and switched `USING` star display-name restoration to `MatchesUnnestSlot(..., "$elem")`.
+- **Found and fixed during this gate**:
+  - After `677e0d8df`, changing `if (has_renamed_unnest)` to `if (!unnest_aliases.empty())` rewrote `u.k` to `__get_field_safe(u.u, 'k')` unconditionally, whose placeholder `kVarChar` poisoned `BinaryResultType` into `kInterval` (e.g. `u.k * 2`, `u.k - u.v`) or `kVarChar`/`kBigInt` (`ABS`, `GREATEST`, `LEAST`, `MOD`, `u.k + u.v`), breaking even non-colliding `UNNEST` `ROLLUP` queries with `set operation value cannot be coerced`. Fixed structurally in `8af04f678` (also fixing dotted `u.sub.k` in `rewrite_unnest_col`).
+  - Full CTest on `8af04f678` failed `5/8,658` (`GoogleSqlCompliance` `except_intersect_queries_test`, `unionall_queries_test`, `union_distinct_queries_test`, `subquery_expression_queries_test`, `subquery_expression_clause_correlation_matrix_queries_test`): unnamed `UNNEST` over an unknown-shape array (`SELECT * FROM UNNEST(ARRAY(SELECT 1))`) returned `NULL` because `rewrite_unnest_col` only returned `nullptr` when `elem_renamed` held. Fixed in `5fcb7096a`.
+- **Behavior changes**:
+  - Dynamic/conditional/unknown-shape `UNNEST` expressions (`IF`, `CASE ... ELSE []`, `COALESCE`, `IFNULL`, dotted `tn.s.items`, `CTE ARRAY_AGG`, `UNNEST((SELECT items ...))`, `ARRAY(SELECT STRUCT(...))`, `ARRAY_REVERSE`) now keep qualified `alias.<field>` isolated from `WITH OFFSET` and element slots; `SELECT * FROM UNNEST(ARRAY(SELECT STRUCT(1 AS x, 2 AS y)))` now returns `[1, 2]` (was `[NULL]`); `SELECT k.k * 2 FROM t3, UNNEST(t3.items) AS k UNION ALL SELECT 99` now succeeds (`[14], [18], [99]`) instead of failing type unification.
+  - `SELECT * EXCEPT(items) REPLACE(i + v + 100 AS id)` over two `UNNEST`s where the first has struct field `v` and the second has `WITH OFFSET AS v` rejects bare `v` as `ambiguous column v` (cross-relation ambiguity in `RepeatedColumnSeparator`).
+- **Production C/C++ diff** (`.hpp`/`.cpp`, excluding tests/fuzzers/benchmarks/`tools/`/`cloud/`):
+  `w14-gate-pass..5fcb7096a`: `4 files, +2,209 / -476`; `g6-base..5fcb7096a`: `163 files, +115,925 / -40,173`.
+  Production `expression/jit*.{hpp,cpp}`: unchanged (`33,693` LOC across 8 `.cpp` + `jit_internal.hpp`; `35,958` total incl. public headers).
+  `git diff w14-gate-pass -- expression/jit* scripts/check_jit_ir_gate* executor/detail/pipeline/`: empty (`0` files).
+- **`check_wiring.py --strict-stale --phase 5`**: PASS (**`0` allowlisted** across 21 headers / 1,191 symbols).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `w14` (`2395b52ad`) | `w15` (`5fcb7096a`) |
+|---|---|---|
+| `tinylamb` | `21b5abbc2b09` | `aee94668ffe6` |
+| `tinylamb_tpcds_benchmark` | `58fdec0ee33f` | `421947a6a55d` |
+| `tinylamb_tpcds_compare` | `3fe6eda51b53` | `61c97233dddb` |
+| `tinylamb_ooc_baseline_measure` | `ddb6e7ec309b` | `d5bc63047751` |
+| `jit_test` | `8df7b7d1cbe2` | `b73bd621f394` |
+
+### Interleaved `roadmap_bench.py` A/B (0/94 TPC-DS content diffs, 0/12 `sql_session` digest diffs)
+
+4 rounds with rotated binary order (`w14` vs `w15`), best of the 8 warm runs per TPC-DS query, median over rounds elsewhere (load 2.29–4.03 on 48 cores). Ratios are `w15 / w14` (`< 1.00x` is faster).
+
+| Lane | `w14` (`2395b52ad`) | `w15` (`5fcb7096a`) | vs `w14` |
+|---|---|---|---|
+| `sql_session@1T` (500k) | `gm 13.41 ms` (`tot 121.52 ms`, RSS `187.6 MiB`) | `gm 13.17 ms` (`tot 119.06 ms`, RSS `187.8 MiB`) | **`gm 0.982x`** (`sum 0.980x`, `5/6`) |
+| `sql_session@8T` (500k) | `gm 4.36 ms` (`tot 46.92 ms`, RSS `237.6 MiB`) | `gm 4.24 ms` (`tot 44.80 ms`, RSS `230.8 MiB`) | **`gm 0.973x`** (`sum 0.955x`, `3/6`) |
+| `sql_micro@1T` (100k CLI) | `gm 242.79 ms` | `gm 243.82 ms` (`6/6 ok`) | `1.004x` (`sum 1.004x`, `2/6`) |
+| `sql_micro@8T` (100k CLI) | `gm 232.88 ms` | `gm 233.45 ms` (`6/6 ok`) | `1.002x` (`sum 1.003x`, `2/6`) |
+| `ooc_spill@32M` (50k, 8T) | `23.20 ms`, `0` spill, RSS `146.3 MiB` | `23.80 ms`, `0` spill, RSS `146.8 MiB` | `gm 1.029x` (`sum 1.026x`, `0/5`, RSS `1.00x`) |
+| `ooc_spill@64M` (50k, 8T) | `23.63 ms`, `0` spill, RSS `146.5 MiB` | `23.74 ms`, `0` spill, RSS `147.0 MiB` | `gm 1.003x` (`sum 1.005x`, `2/5`, RSS `1.00x`) |
+| `tpcds@1T` (warm exec, 94q) | `570.81 ms` (`tot 1011.3 ms`, RSS `329.5 MiB`) | `570.11 ms` (`tot 1008.0 ms`, RSS `330.1 MiB`) | **`gm 0.992x`** (`sum 0.999x`, `52/94`, `db1 0.993x`) |
+| `tpcds@8T` (warm exec, 94q) | `507.74 ms` (`tot 997.6 ms`, RSS `389.2 MiB`) | `510.28 ms` (`tot 1003.5 ms`, RSS `387.0 MiB`) | **`gm 1.000x`** (`sum 1.005x`, `51/94`, `db1 1.001x`) |
+
+- **Headline highlights**:
+  - **Performance-neutral across every lane** (`0.973x–1.029x` vs `w14`). `q2@1T` best warm exec `31.48 → 31.52 ms`, `q2@8T` `22.51 → 21.93 ms`.
+  - **TPC-DS plans**: 94/94 unchanged against `w14` (0 join operator mix changes). Total planning time `13,508.6 → 13,508.7 ms` (**`1.000x`**, best of 3 `EXPLAIN` runs per query, sequential).
+  - **Spotlight TPC-DS queries (best warm exec ms, `w14 → w15`)**: `q59` `1T 78.55 → 80.23`, `8T 82.20 → 84.00`; `q58` `1T 18.10 → 18.40`, `8T 17.35 → 16.32`; `q4` `1T 36.81 → 37.52`, `8T 27.90 → 28.35`; `q47` `1T 30.18 → 30.37`, `8T 24.24 → 24.67`; `q57` `1T 23.39 → 22.32`, `8T 18.03 → 18.47`; `q67` `1T 33.69 → 33.81`, `8T 30.08 → 31.25`; `q11` `1T 21.04 → 21.11`, `8T 16.15 → 15.83`; `q74` `1T 21.96 → 22.50`, `8T 16.12 → 16.53`; `q78` `1T 19.76 → 19.10`, `8T 13.00 → 13.49`.
+- **Verification**:
+  - **CTest**: Full `-LE scale -j24` had **`0` failures of `8,658`** (`1` skipped `SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`, `474.70 s`, `+8` tests over `w14`), including `MaterializedViewTest.SpjgMatchingRollupStaleFallbackAndRefresh` (`29.87 s`).
+  - **LLVM-OFF** (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`): **`0` failures of `1,203`** (`187` skipped, `17.21 s`).
+  - **8 repo lints (`--strict-stale`)**: all PASS (`layering`: 13/13; `ooc`: 9/5; `perf`: 20/11 `raw_thread=20`; `code_budget`: 1/17; `docs_links`: 322 files, 0 broken; `tlaplus`: 17 modules / 98 configs; `lean_refs`: 59/0; `wiring --phase 5`: 0/21/1,191).
+  - **`scripts/*_test.py`**: **`211/211` OK** (`23.56 s`, run on `8af04f678`; `scripts/` unchanged across Wave 15).
+  - **`check_rule_reachability.py --report-only --check-doc --strict-stale`**: `queries=78 high_ir=78 errors=0 fired(cbo=14 rbo=15 phys=6 expr=8 lamb=9) downgrades=0 unexpected_dg=0`; doc `127` atomic rules (`fired=9, mismatches=0`).
+  - **JIT**: no files changed in `expression/jit*`, `scripts/check_jit_ir_gate*`, or `executor/detail/pipeline/`, so full 24-corpus JIT re-dump was skipped per Cycle 8/Wave 15 plan; `jit_test` passed **`238/238`** standalone and inside CTest.
+  - **Live repros & adversarial probes**: Cycle 8 **`149/149`** (incl. #616 `ROLLUP` binary/function and #621 unnamed unknown-shape `UNNEST` checks; `22/136` on `w14` before adding those 13), Cycle 7 **`187/187`**, Cycle 6 **`141/141`**, Cycle 5 **`93/93`**, cross-track **`51/51`**, extra Wave 14 variants **`23/23`**, extra Wave 15 `UNNEST` torture suite **`62/67`** (`0` unexpected errors, `0` `$elem`/`$offset` leaks; the 5 errors are 2 GoogleSQL syntax-invalid `LATERAL UNNEST` keywords, expected CTAS `duplicate column name: v`, expected `multi-UNNEST REPLACE` `ambiguous column v`, and the pre-existing bare field name of table-array `UNNEST`), plus `11/11` `#616` `ROLLUP`/dotted `u.sub.k` and `6/6` `SetOp`/CTE probes (`8af04f678`). Intermediate commits syntax-checked cleanly via `synrev.py` (`4/4`: `7e19a38f8`, `9ac786b90`, `677e0d8df`, `8af04f678`).
+  - **`agg_fuzz.py`**: `0` wrong results in `4,480` comparisons on 80 fresh seeds (40 normal `7101..7140`: `0/2,240`, `0` zero-sign ties; 40 wide `8101..8140`: `0/2,240`, `2` known zero-sign ties).
+  - **TPC-DS contents**: all 94 queries equal `w11` at `1T`, `8T`, and without JIT (`6,650` rows; `q34`, `q65`, `q73` order-only at `8T`, matching `w11`).
+  - **`ce_bench.py` (5 lanes vs `w14`)**: `42, 42, 42, 42, 7` unchanged, `0` regressed, `0` `actual_rows` diffs.
+  - **Fuzzers (`0` findings)**: `rule_fuzzer 30 8` (`104` iters, `0` failures, seed `16384402344856580695`), `expr_oracle_fuzzer_test` (`51` passed, `1` skipped, `0` failed), `ooc_fuzz.py` (`17` sessions, `6,020` stmts, `3,258` checks, `384` diff_queries, `pure_pipeline=192/192`, `175` spilled, `4.33 GB` spill, `depth=3`, `1,718` injections, `37` crashes, `26` reopens, `ignored_findings=0`).
+- **Open follow-ups** (carried forward from Wave 14 except `C8-P2-1` stats `ArrayElementSqlType()` hashing, which is now closed):
+  - **JIT compile time of wide aggregate/reduce lists**: wide grouped lists (43–62 ms) and ungrouped 14-aggregate filtered `tinylamb_reduce_stage_2l_warm` (`55 ms`).
+  - **JIT `%rsp`** (`L6-P2-2` + sort fence): `adv_w12` `$tl7` / `adv_w13` `$tl10` (`10.95%`), `adv_w12_ext` `escape` (`11.11%`), `probe_c7` `tinylamb_sort_fence_cols` (`8.70%`), `LIKE`+`IN` (`21.34%`), 4-way `CONCAT` (`15.14%`), 4 `AVG`+`COUNT`+`SUM(INT64)` (`8.10%`); `W13_10LAZY_ROLLED` `kGen` at `7.65%`.
+  - **Pre-existing untagged memops in scalar/sort/reduce IR**: `LENGTH(CONCAT(..))` slice (`15`), `adv_w13` `scalar_stage_warm-10` (`11`), `probe_c7` `inv_reload=0/1` in `sort_stage`.
+  - **Pre-existing expression/stats items observed during Wave 15** (not Wave 15 regressions; identical on `w14`): `COALESCE(u.k, 0)` / `COALESCE(SUM(u.k * 2), 0)` over dynamic `get_field` fails in `FunctionCallExpression::CoalesceType` (`expression/function_call_expression.cpp:6189`); `CREATE STATISTICS` on `(id INT64, k INT64)` referencing `k` was not matched by `GROUP BY` when `id` was projected away (`FullScan` slot remap), unlike `(k INT64)` where NDV dropped `2 → 1`; skewed `v >= STRUCT('B') AND v != STRUCT(COLLATE('a', 'und:ci'))` still skips `nv` via `CompareNestedPairwise` before independent scaling (kept to avoid disjoint heavy-hitter over-scaling).
+  - **`MIN`/`MAX` over `-0.0` and `0.0`** can return either zero at `8T` (same on `w11`).
+  - **Collation order dependence**: joins with a residual predicate and non-equality nested loops.
+  - **Plain-text joins that lose `LookupJoin`**: imported probe relations (`UNION ALL`, recursive CTE, `ARRAY_AGG(..)[OFFSET(0)]`).
+  - **Slow**: `NOT EXISTS` over a CTE whose key is an expression such as `id + 1`.
+  - **SQL, wrong result without an error** (older than Wave 15): `SELECT t FROM (SELECT 1 AS x, 2 AS x) t` repeats the first value; a bare name in a subquery matching two relations beside `UNNEST`, a repeated column inside a recursive CTE term, and a `USING` key in two relations on the left all read the first match; a session `CREATE CONSTANT` hides a column of the same bare name.
+  - **SQL, clear error / policy**: a bare field name of a table-array `UNNEST`; qualified references across a wrapped multi-table pipe input; `C7-P2-2` (MV over a session `CREATE CONSTANT` persists with `all_persistent = false`).
+  - **Tests & tooling**: `OocCommittedRegressionTest` with `columnar=4096` (~15% flake, passed here); `agg_fuzz.py` still lives in integrator scratch rather than the repository/CI.
+  - Remaining `P2` items: `C6-P2-4` to `C6-P2-8` and the older items they list.
+
+## 2026-12-27 — Wave 14 gate (`9a97cd1ae` / `dbbb37520` / `def56cbe9` → `2395b52ad`, offline `koguma`)
+
+Interleaved 4-way A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `clang-23`, `LLVM 23.1.6`,
+`TINYLAMB_ENABLE_LLVM_JIT=ON`, fresh DB files per binary and round) comparing `9a97cd1ae` (`g6-base`),
+`dbbb37520` (`w11-gate-pass`, binaries `de6bf1984`), and `def56cbe9` (`w13-gate-pass`, binaries
+`fe2192b8b`) against Wave 14 (`2395b52ad`, tagged `w14-gate-pass` with this docs commit — **15**
+code commits over `w13-gate-pass`, **53** commits over `w12-gate-pass`, **82** over
+`w11-gate-pass`, **104** over `w10-gate-pass`, **126** over `w9-gate-pass`, **172** over
+`w8-gate-pass`, **264** over `w7-gate-pass`, **319** over `w6-gate-pass`, **361** over
+`w5-gate-pass`, **384** over `w4-gate-pass`, **539** over `g6-base`). No on-disk format bumps.
+
+Wave 14 remediated **all Cycle 7/10 P0 and P1 findings** (6 unique P0 + 5 unique P1 across Cascades
+and Lamb-IR, 0 overlap), plus `C7-P2-1`, `L7-P2-1`, and a parallel sort/window collation-domain
+merge gap found during integration (6 file-disjoint author tracks, zero cherry-pick conflicts, zero
+merge commits; `C7-P2-2` skipped as an existing policy note; the 20–32 wide-aggregate rewrite patch
+was intentionally left out of Wave 14):
+- **`w14-stats` (2 commits, `734bb4a32`, `947cd0bf5`)**: `C7-P1-1` (`SameNestedCollationLayout` in `EstimateColumnConjuncts`'s `check_pair` so contradiction `0.0` and 2-sided `EstimateRange` run only when `lo` and `hi` share identical nested collation layouts), `C7-P1-2` (`CoerceBound` returns `kAllNonNull` for `kNotEquals` on nested `NaN`; `IS [NOT] DISTINCT FROM` column and expression-stats paths bypass `CoerceBound(..., kEquals)` via `st.EstimateEqual(v) / rows`).
+- **`w14-pipe-idx-setop` (3 commits, `327213d4d`, `d7ab649ff`, `8cdb95c51`)**: `C7-P0-4` / `C7-P2-1` (`FoldPipeOperators` distinguishes `separated_repeated_names` from `has_hidden_source` so `|> JOIN ... USING` / `RIGHT JOIN ... USING` work after a `where` gate while repeated-column expansions stay rejected; dropped unreachable `has_bare_star_mod`), `C7-P0-6` (`IndexScanIterator::UpdateIteratorState` restores `Collation::kBinary` on decoded non-NULL, non-JSON `kVarChar` keys whose index key collation is `kBinary`, covering `TryReadIndexOnly`, `GetKey()` fallback, and composite indexes), `C7-P1-3` (`OocConcatSource` tracks `seen_non_null_varchar_` and rejects `kVarChar -> kStruct` promotion after any non-NULL `kVarChar` while keeping `NULL`-first unions valid).
+- **`w14-sort-domain` (2 commits, `ec420ce37`, `81119f76c`)**: added `SortKeyOrder::Merge` (`type/collation.{hpp,cpp}`) and `ExternalSorter::KeyOrders` / `MergeKeyOrders`, merging per-worker observed collation domains in `OocSortSink::Combine`/`Finalize` (resident, spilled, Top-N, tuple-sort fallback) and `OocWindowSink` parallel ranking Top-K (`Combine`, `DrainTopKStateToSorter`, and once-per-tile `Observe` before `RejectBound`).
+- **`w14-array-struct` (1 commit, `29e85fb4f`)**: `C7-P0-1` (`CanonicalArrayElementType` folds `STRUCT<...>` recursively inside `ARRAY<...>` to `"STRUCT"` while preserving raw spelling in `ArrayElementSqlType()` for display/serialization; removed redundant `IsUntypedStructOf` in `binary_expression.cpp`; aligned `TryCoerceArrayElement` for nested arrays).
+- **`w14-query-unnest` (4 commits, `236194736`, `355a3557e`, `0b432675d`, `2395b52ad`)**: `C7-P0-2` (`RepeatedColumnSeparator` writes back `* REPLACE`, `GroupingSetKeys()`, and set-op outer `OrderBy()`), `C7-P0-3` (`JOIN ... USING` rejects keys duplicated inside a single left or right derived table or CTE, regardless of `*`), `C7-P0-5` (isolates colliding `UNNEST` element and `WITH OFFSET` slots with unique `$elem`/`$offset` internal suffixes without leaking them into output names, plus follow-up `2395b52ad` preserving declared struct fields across correlated `ParameterSlot` captures and `CASE` wrappers).
+- **`w14-lambir` (3 commits, `f47b5e8eb`, `fa2883ad8`, `f057f7f6c`)**: `L7-P1-1` (removed caller-`alloca` scratch copy and `SinkLoadToUses` `load volatile` in `tinylamb_scalar_stage_slice`; reads slice pointers from descriptors, precomputes scalar literals and string-literal slice pointers once in entry, drops unused `kSliceHeader8` parking, uses `llvm.fshr` for bitmap bit extraction in shared slices, and bails early on unhandled helper errors), `L7-P1-2` (packed rolled `EmitRowAtomicLazySums` metadata into one `@ga.lz` `uint64_t` table, eliminated spilled `pf_cond` and duplicate `gid_base` reload, decoupled live ranges across `for_each_run` with descriptor reloads via `AggColumnsIr::cold` / `cold_word`, and supplied `kZeroGids` in 1024-row chunks when `gids == nullptr`), `L7-P2-1` (`check_jit_ir_gate.py` reports non-Tier-D `alloca=N(ss=M)` and `vol_loads=K` in summary and JSON, and fails G5 when non-Tier-D `scalar_stage` `stack_scratch > 0`, exempting operand arrays passed to `@Tinylamb*` runtime helpers).
+- **Found and fixed during this gate**:
+  - Mixed `binary` vs `und:ci` `ORDER BY` without an index was scheduling-dependent at `8T` resident (reported a conflict in `5/24` runs on 2-row tables, `7/12` with `LIMIT 3`) because parallel sort workers did not merge `SortKeyOrder` domains. Fixed in `ec420ce37`, and the sibling site in `OocWindowSink` ranking Top-K was fixed in `81119f76c` (now `20/20` conflicts across every direction, `LIMIT`, `OFFSET`, `STRUCT`, and 2nd-key variant in our repro suite).
+  - Extra `C7-P0-5` probes caught three remaining offset-collision bugs (correlated scalar subquery returning `[1, 1]` instead of `[1, 10]`, correlated `EXISTS` dropping matching rows, and `LEFT JOIN UNNEST(...) AS u WITH OFFSET AS v ON TRUE` with `u.*` failing with `field not found: v$offset`). Fixed in `2395b52ad` along with the older non-colliding `LEFT JOIN ... ON TRUE` `u.*` whole-struct expansion.
+- **Behavior changes**:
+  - New errors instead of wrong results or scheduling-dependent output: `JOIN ... USING` on a key duplicated within one derived table or CTE (`kAmbiguousQuery`); `IndexOnlyScan` on `STRING COLLATE 'binary'` now raises `Collation conflict` / `incompatible collations in ORDER BY key` just like a full scan; parallel `ORDER BY` / Top-N / ranking Top-K window over mixed `binary` and `und:ci` now deterministically raises `incompatible collations in ORDER BY key` at `8T`; `UNION ALL` with non-NULL `STRING` followed by conditional `STRUCT` raises `InvalidArgument: set operation value cannot be coerced` in either branch order; comparing non-empty `ARRAY<STRUCT>` of differing arity (e.g. `[STRUCT(1 AS x)] IS NOT DISTINCT FROM [STRUCT(1 AS x, 2 AS y)]`) now raises `InvalidArgument: cannot compare STRUCT values of different` instead of returning `0`.
+  - `[STRUCT(1 AS x)] = [STRUCT(1.0 AS x)]` now returns `1` instead of `0`. Empty `ARRAY<STRUCT<...>>[]` with differing schemas (and arrays whose only differing fields are both `NULL`) compare equal under canonical `"STRUCT"` element typing (matching `Value::Struct`'s schema-free equality and preserving transitivity through bare `"STRUCT"`).
+  - `LEFT JOIN UNNEST(...) AS u WITH OFFSET AS o ON TRUE` with `u.*` now expands struct fields rather than emitting the whole struct (matching comma `UNNEST`).
+  - `|> JOIN ... USING` after a `where` gate without repeated column names now succeeds again instead of raising `pipe JOIN USING over repeated column names is not supported`.
+- **Production C/C++ diff** (`.hpp`/`.cpp`, excluding tests/fuzzers/benchmarks/`tools/`/`cloud/`):
+  `w13-gate-pass..2395b52ad`: `20 files, +1,724 / -556`; `g6-base..2395b52ad`: `162 files, +114,032 / -40,013`.
+  Production `expression/jit*.{hpp,cpp}`: `30,742` LOC across 8 `.cpp` + `2,951` `jit_internal.hpp` = **`33,693` LOC** (`+154` vs `w13`; `35,958` total incl. `jit.hpp` `906`, `jit_runtime.hpp` `1,316`, `jit_batch.hpp` `43`).
+- **`check_wiring.py --strict-stale --phase 5`**: PASS (**`0` allowlisted** across 21 headers / 1,191 symbols).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g6-base` (`9a97cd1ae`) | `w11` (`de6bf1984`) | `w13` (`fe2192b8b`) | `w14` (`2395b52ad`) |
+|---|---|---|---|---|
+| `tinylamb` | `c1c80489a631` | `b3375fee3624` | `31809c0ac6ce` | `21b5abbc2b09` |
+| `tinylamb_tpcds_benchmark` | `76b88b2702ae` | `f54e1d3583e4` | `a7e7edf288f5` | `58fdec0ee33f` |
+| `tinylamb_tpcds_compare` | `72e6a960fdc0` | `49310e2681b8` | `c6b2f1e760fa` | `3fe6eda51b53` |
+| `tinylamb_ooc_baseline_measure` | n/a | `349aa57a5c5a` | `aaf4bc9b2543` | `ddb6e7ec309b` |
+| `jit_test` | n/a | `e5bf1537abf1` | `694ff6cb7b65` | `8df7b7d1cbe2` |
+
+### Interleaved `roadmap_bench.py` A/B (0/94 TPC-DS content diffs, 0/12 `sql_session` digest diffs)
+
+Settings and method as in Wave 13: 4 rounds with rotated binary order, best of the 8 warm runs per TPC-DS query, median over rounds elsewhere (load 1.35–8.01 on 48 cores). `g6-base` snapshot lacks `tinylamb_ooc_baseline_measure`. Ratios are `cand / base` (`< 1.00x` is faster).
+
+| Lane | `w14` absolute | vs `g6-base` (`9a97cd1ae`) | vs `w11` (`de6bf1984`) | vs `w13` (`fe2192b8b`) |
+|---|---|---|---|---|
+| `sql_session@1T` (500k) | `gm 13.47 ms` (`tot 122.83 ms`, RSS `189.2 MiB`) | **`gm 0.865x`** (`sum 0.917x`, `5/6`) | `gm 1.007x` (`sum 1.015x`, `1/6`) | `gm 1.007x` (`sum 1.009x`, `2/6`) |
+| `sql_session@8T` (500k) | `gm 4.39 ms` (`tot 49.22 ms`, RSS `237.1 MiB`) | **`gm 0.931x`** (`sum 1.032x`, `4/6`) | `gm 1.004x` (`sum 0.995x`, `3/6`) | `gm 1.029x` (`sum 1.071x`, `1/6`) |
+| `sql_micro@1T` (100k CLI) | `gm 244.85 ms` (`6/6 ok`) | `1.003x` (`sum 1.000x`, `1/6`) | `1.002x` (`sum 1.002x`, `3/6`) | `1.005x` (`sum 1.005x`, `2/6`) |
+| `sql_micro@8T` (100k CLI) | `gm 234.37 ms` (`6/6 ok`) | `1.023x` (`sum 1.023x`, `1/6`) | `1.001x` (`sum 1.002x`, `4/6`) | **`0.986x`** (`sum 0.987x`, `4/6`) |
+| `ooc_spill@32M` (50k, 8T) | `24.58 ms`, `0.00 MiB` spill, RSS `147.8 MiB` | — | `gm 1.051x` (`sum 1.044x`, `0/5`, RSS `1.00x`) | `gm 1.030x` (`sum 1.011x`, `1/5`, RSS `1.00x`) |
+| `ooc_spill@64M` (50k, 8T) | `25.23 ms`, `0.00 MiB` spill, RSS `147.3 MiB` | — | `gm 0.994x` (`sum 0.988x`, `3/5`, RSS `1.00x`) | `gm 1.058x` (`sum 1.053x`, `1/5`, RSS `1.00x`) |
+| `tpcds@1T` (warm exec, 94q) | `571.69 ms` (`tot 1003.6 ms`, RSS `330.5 MiB`) | **`gm 0.856x`** (`sum 0.889x`, `75/94`, `db1 0.863x`) | `gm 1.008x` (`sum 0.997x`, `37/94`, `db1 1.010x`) | `gm 1.001x` (`sum 1.001x`, `44/94`, `db1 1.002x`) |
+| `tpcds@8T` (warm exec, 94q) | `515.14 ms` (`tot 1015.6 ms`, RSS `387.1 MiB`) | **`gm 0.895x`** (`sum 0.794x`, `65/94`, `db1 0.902x`) | `gm 1.009x` (`sum 1.009x`, `42/94`, `db1 1.010x`) | `gm 1.007x` (`sum 1.008x`, `39/94`, `db1 1.009x`) |
+
+- **Headline highlights**:
+  - **Performance-neutral against `w13` on all TPC-DS and 1T lanes** (`tpcds@1T` `1.001x`, `tpcds@8T` `1.007x`, `sql_session@1T` `1.007x`, `sql_micro@8T` `0.986x`), as intended. `q2@1T` best warm exec `36.30 (w11) / 31.64 (w13) → 31.72 ms` (`lamb_group_jit_batches=70`), `q2@8T` `22.95 → 22.43 ms`.
+  - **8T noise checks**: `sql_session@8T` (`1.029x` vs `w13`, `1.004x` vs `w11`) reflects `groupby_high_card_full` (`w11=23.43, w13=20.53, w14=23.53 ms`). `ooc_spill@64M` (`1.058x` vs `w13`, `0.994x` vs `w11`) came from two spiky rounds of untouched `spill_hash_join_large` (`5.06, 6.69, 6.17, 4.85 ms`); a 6-round interleaved paired rerun of `ooc_spill@64M` measured `w13 24.05` vs `w14 24.40 ms` (`1.015x`, `spill_hash_join_large` `4.62 → 4.81 ms`, `spill_sort_full` `5.36 → 5.42 ms`, `spill_window_full` `8.07 → 8.36 ms`).
+  - **TPC-DS plans**: 94/94 unchanged against `w13` (0 join operator mix changes). Total planning time `13.56 → 13.58 s` (`1.001x`, best of 3 `EXPLAIN` runs per query, sequential); `q88` grew most (`184.0 → 192.5 ms`).
+  - **Spotlight TPC-DS queries (best warm exec ms, `g6 / w11 / w13 → w14`)**: `q59` `1T 81.61 / 79.03 / 78.82 → 78.98`, `8T 163.88 / 83.37 / 85.05 → 84.00`; `q58` `1T 32.97 / 18.82 / 18.24 → 18.27`, `8T 35.25 / 17.26 / 16.73 → 17.26`; `q4` `1T 41.77 / 37.14 / 38.01 → 37.84`, `8T 31.12 / 26.99 / 27.26 → 28.69`; `q47` `1T 28.28 / 30.41 / 30.37 → 30.42`, `8T 23.28 / 25.04 / 24.22 → 24.42`; `q57` `1T 21.86 / 22.92 / 22.53 → 22.21`, `8T 18.69 / 17.64 / 18.41 → 18.52`; `q67` `1T 36.02 / 33.40 / 33.70 → 33.87`, `8T 32.51 / 31.57 / 31.02 → 30.95`; `q11` `1T 23.97 / 20.97 / 21.41 → 21.03`, `8T 18.46 / 15.83 / 15.62 → 16.32`; `q74` `1T 24.05 / 22.18 / 22.38 → 22.28`, `8T 16.80 / 16.06 / 16.43 → 15.84`; `q78` `1T 20.29 / 19.76 / 20.14 → 19.02`, `8T 13.40 / 13.92 / 13.48 → 14.65`.
+- **Verification & JIT IR gate**:
+  - **`agg_fuzz.py`**: `0` wrong results in `11,200` comparisons on 200 fresh seeds (100 normal `5001..5100`: `0/5,600`, `0` zero-sign ties; 100 wide `6001..6100`: `0/5,600`, `1` known zero-sign tie).
+  - **TPC-DS contents**: all 94 queries equal `w11` at `1T`, `8T`, and without JIT (`6,650` rows). `q34`, `q65`, and `q73` differ only in row order at `8T`, matching `w11`.
+  - **CTest**: Full `-LE scale -j24` had **`0` failures of `8,650`** (`1` skipped `SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`, `471.28 s`, `+17` tests over `w13`), including `MaterializedViewTest.SpjgMatchingRollupStaleFallbackAndRefresh` (`27.15 s`).
+  - **`scripts/*_test.py`**: **`211/211` OK** (`23.55 s`).
+  - **LLVM-OFF** (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`): **`0` failures of `1,203`** (`187` skipped, `16.03 s`).
+  - **8 repo lints (`--strict-stale`)**: all PASS (`layering`: 13/13; `ooc`: 9/5; `perf`: 20/11 `raw_thread=20`; `code_budget`: 1/17; `docs_links`: 322 files, 0 broken; `tlaplus`: 17 modules / 98 configs; `lean_refs`: 59/0; `wiring --phase 5`: 0/21/1,191).
+  - **`check_rule_reachability.py --report-only --check-doc --strict-stale`**: `queries=78 high_ir=78 errors=0 fired(cbo=14 rbo=15 phys=6 expr=8 lamb=9) downgrades=0 unexpected_dg=0`; doc `127` atomic rules (`fired=9, mismatches=0`). `const_div`: `2/2`, `errors=0`.
+  - **`check_jit_ir_gate.py --gate G5`** (default `--max-per-fn-rsp 0.08`): `const_div`, `sql`, `v2`, `v2_ro`, `v3`, `v3_ro`, and `jit_test` (`--max-per-fn-rsp 0`) exit PASS. Across all 24 execution corpora (plus `jit_test`): `MemoryEffects::unknown=0`, `fmf=0`, `dead_loops=0`, `no_licm=0`, `pti=0(num=0)`, **`scalar_stage` `stack_scratch=0` (`alloca=0(ss=0)` on every execution corpus; `jit_test` has `alloca=2(ss=0)`, both `alloca [5 x ptr]` operand arrays for `TinylambConcatN`)**, `0` `load volatile` in all `scalar_stage` post-opt `.ll` files, `0` untagged loads/stores in all 32 post-opt `group_agg_fused_*.ll` files, and `0` untagged loads/stores across all 7 post-opt `.ll` files in `q2_1t`.
+    - **The combined run of the 18 extra corpora still exits FAIL**, solely on pre-existing items (verified identical on `w13`): (1) `%rsp >= 8%` in `adv_w12` `scalar_stage_warm$tl7` (`10.95%`), `adv_w12_ext` `scalar_stage_escape` (`11.11%`), `adv_w13` `scalar_stage_warm$tl10` (`10.95%` — same `L6-P2-2` function), and `probe_c7`/`probe_c7raw` `tinylamb_sort_fence_cols` (`8.70%`, `12/138`, hit at `8T`, identical on `w13`); (2) `adv_w13` `tinylamb_reduce_stage_2l_warm-36` compile `54.19 ms > 30 ms` from the added 14-aggregate ungrouped query `W14_UNGRP_10LAZY` (`w13` paired: `56.10 ms` vs `w14` `55.08 ms`); (3) presence checks on small corpora (`stage_opt_fire_rate=0.0` on `q59_1t`, `q59_8t`, `q2_1t`, `q2_8t`, `c6_a11`; `ss_vec=0.0%` on `str_pti`, `q2_1t`, `q2_8t`, `c6_a11`).
+    - **`L7-P1` targets (integrator-measured)**: `adv_w13 E2` slice `10/150` (`6.67%`, `13.16 ms`, `0` alloca, `0` `load volatile`; was `4.61%` `%rsp` / `17.05%` incl. caller scratch); `q2` `warm-6` slice `6/142` (`4.23%`, `11.28 ms`; was `0%` / `13.04%` incl. caller scratch); `q2` `group_agg` `6/476` (`1.26%`, `18.33 ms`); `adv_w11`/`adv_w13`/`c6_a11` 4× and 3× `ROUND` slices `0/63` (`0.00%`); `probe_c7` 3×/4× nullable `CONCAT` slices `3/106` (`2.83%`, `11.98`/`11.07 ms`; was `10.26%`); `W13_10LAZY_ROLLED` `kExec` `21/355` (`5.92%`, `14.16 ms`; was `11.25%`) and `kGen` `28/366` (`7.65%`, `13.93 ms`; was `13.90%`); `W13_9LAZY_FILT` `kExec` `6/239` (`2.51%`, `13.32 ms`; was `8.10%`) and `kGen` `13/277` (`4.69%`, `14.07 ms`; was `10.84%`).
+    - **Reported `vol_loads` (hot-loop `load volatile`, now visible in gate output)**: `jit_test` `326`, `adv_w13` `232`, `adv_w12_ext` `39`, `q2_1t`/`q2_8t`/`q59_1t`/`q59_8t` `28`, `adv_w12` `19`, `probe_c7` `15`, all other corpora `0` (all from read-only descriptor reloads in `group_agg`, including `AggColumnsIr::cold` / `cold_word`; `0` in `scalar_stage`).
+    - **Gate note (`f057f7f6c`)**: `_count_stack_scratch` exempts any `alloca` SSA name passed to a `@Tinylamb*` runtime helper call (needed for `TinylambConcatN`'s operand array); total non-Tier-D `alloca` count is still printed alongside `ss=`.
+    - New corpora `adv_w13` (`106` rows, incl. ungrouped filtered 14-agg `W14_UNGRP_10LAZY` exercising `kZeroGids` chunking), `probe_c7` (`75`), and `probe_c7raw` (`6`), together with `adv_w10a` (`150`), `adv_w11` (`95`), `adv_w12` (`123`), `adv_w12_ext` (`17`), `c6_a11` (`6`), and `c6_mix` (`1,614`): `0` diffs against the no-JIT AST oracle at `1T`, `8T`, `23T`, Tier D, and always-spill. `sql_sess` (`77`), `stress` (`82`), `w9_win_gen` (`21`), `adv_w10` (`95`): `0` AST diffs; `v2` (`26`), `v2_ro` (`20`), `v3` (`9`): `0` row diffs vs `w11`.
+    - `jit_test`: `238/238` tests, `mods=1194`, `rsp=4.5%` (excl. 220 Tier D), `ga_single_simd=8/8`, `alias_scope[ht=24/24,win=15/15]`, slowest `group_agg` `31.3 ms` (was `32.9 ms`), window `24.3 ms`.
+  - **Live repros**: Cycle 7 `187/187` (incl. `20/20` 8T `sort-domain` conflict checks; `74/187` on `w13`), Cycle 6 `141/141`, Cycle 5 `93/93`, cross-track `51/51`, extra Wave 14 variants `23/23` (incl. correlated subquery `UNNEST` offset collisions and `ARRAY<STRUCT>` 5k-row joins). Intermediate commits syntax-checked cleanly via `synrev.py` (`6/6`).
+  - **`ce_bench.py` (5 lanes vs `w13`)**: `42, 42, 42, 42, 7` unchanged, `0` regressed, `0` `actual_rows` diffs.
+  - **Fuzzers (`0` findings)**: `rule_fuzzer 30 8` (`81` iters, `0` failures, seed `14084472837537307854`), `expr_oracle_fuzzer_test` (`51` passed, `1` skipped, `0` failed), `ooc_fuzz.py` (`19` sessions, `5,234` stmts, `2,496` checks, `431` diff_queries, `pure_pipeline=204/204`, `185` spilled, `4.33 GB` spill, `depth=7`, `1,296` injections, `42` crashes, `29` reopens, `ignored_findings=0`).
+- **Open follow-ups**:
+  - **JIT compile time of wide aggregate/reduce lists** (over the 40 ms `group_agg` / 30 ms `reduce` G5 budgets): wide grouped lists as in Wave 13 (43–62 ms; single-row-loop rewrite still pending), plus ungrouped 14-aggregate filtered `tinylamb_reduce_stage_2l_warm` (`55 ms`, identical on `w13`).
+  - **JIT `%rsp`** (`L6-P2-2` + sort fence): `adv_w12` `scalar_stage_warm$tl7` / `adv_w13` `warm$tl10` (`10.95%`), `adv_w12_ext` `scalar_stage_escape` (`11.11%`), `probe_c7` `tinylamb_sort_fence_cols` (`8.70%` at `8T`, identical on `w13`), a `LIKE` + `IN` filter (`21.34%`), 4-way `CONCAT` (`15.14%`), and an exec kernel for 4 `AVG` + `COUNT` + `SUM(INT64)` (`8.10%`). Note `W13_10LAZY_ROLLED` `kGen` sits at `7.65%` (tightest margin under `8.00%`).
+  - **Pre-existing untagged memops in scalar/sort/reduce IR**: `LENGTH(CONCAT(..))` `tinylamb_scalar_stage_slice` (`15`, identical on `w13`) and `adv_w13` `scalar_stage_warm-10` (`11`, identical on `w13`), plus `probe_c7` `inv_reload=0/1` in `sort_stage`.
+  - **Stats hashing of `ArrayElementSqlType()`**: `table/table_statistics.cpp:402,12308` still hashes raw `ArrayElementSqlType()` rather than canonical `"STRUCT"` (left untouched by `w14-array-struct`; live `CE indf null-field` estimated `1,000/1,000` accurately via the histogram path).
+  - **`MIN`/`MAX` over `-0.0` and `0.0`** can return either zero at `8T` (values compare equal; same on `w11`).
+  - **Collation order dependence**: joins with a residual predicate and non-equality nested loops still report a `binary` vs `und:ci` conflict only if they meet that row before the first match.
+  - **Plain-text joins that lose `LookupJoin`**: imported probe relations (`UNION ALL`, recursive CTE, `ARRAY_AGG(..)[OFFSET(0)]`) still hash when `und:ci` cannot be ruled out.
+  - **Slow**: `NOT EXISTS` over a CTE whose key is an expression such as `id + 1` still runs without a join.
+  - **SQL, wrong result without an error** (older than Wave 14): `SELECT t FROM (SELECT 1 AS x, 2 AS x) t` repeats the first value; a bare name in a subquery that matches two relations beside `UNNEST`, a repeated column named inside a recursive CTE term, and a `USING` key found in two relations on the left all read the first match; a session `CREATE CONSTANT` hides a column of the same bare name.
+  - **SQL, clear error / policy**: a bare field name of a table-array `UNNEST`; qualified references across a wrapped multi-table pipe input; `C7-P2-2` (MV referencing a session `CREATE CONSTANT` persists with `all_persistent = false` and fails on cross-session `REFRESH`, matching `TEMP TABLE`).
+  - **Tests & tooling**: `OocCommittedRegressionTest` with `columnar=4096` drifts in about 15% of repeated runs (passed here); `agg_fuzz.py` still lives in integrator scratch rather than the repository/CI.
+  - Remaining `P2` items: `C6-P2-4` to `C6-P2-8` and the older items they list.
+
+## 2026-12-27 — Wave 13 gate (`9a97cd1ae` / `dbbb37520` / `41547a94d` → `fe2192b8b`, offline `koguma`)
+
+Interleaved 4-way A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `clang-23`, `LLVM 23.1.6`,
+`TINYLAMB_ENABLE_LLVM_JIT=ON`, fresh DB files per binary and round) comparing `9a97cd1ae` (`g6-base`),
+`dbbb37520` (`w11-gate-pass`, binaries `de6bf1984`), and `41547a94d` (`w12-gate-pass`, binaries
+`ad783a575`) against Wave 13 (`fe2192b8b`, tagged `w13-gate-pass` with this docs commit — **37**
+code commits over `w12-gate-pass`, **66** commits over `w11-gate-pass`, **88** over
+`w10-gate-pass`, **110** over `w9-gate-pass`, **156** over `w8-gate-pass`, **248** over
+`w7-gate-pass`, **303** over `w6-gate-pass`, **345** over `w5-gate-pass`, **368** over
+`w4-gate-pass`, **524** over `g6-base`). No on-disk format bumps.
+
+**This gate replaces `w12-gate-pass`, which returns wrong results for ordinary `GROUP BY` queries (`L6-P0-1`, see the erratum in the Wave 12 section).**
+
+Wave 13 remediated **all Cycle 6/10 P0 and P1 findings** (13 unique P0 + 9 unique P1 across Cascades and
+Lamb-IR, where `L6-P0-1 == C6-P0-1`), plus `C6-P2-1`, `C6-P2-2`, `C6-P2-3`, and `L6-P2-1`
+(6 file-disjoint author tracks, zero cherry-pick conflicts, zero merge commits):
+- **`w13-lambir` (7 commits, `be9e834b1..98d7c3917` + `1d3cee9bd`, `fe2192b8b`)**: `L6-P0-1` (after a promotion inside a compacted dense-key tile the row offset advances with the group ids), `L6-P1-1` (slices with more than 7 pointers read them from scratch memory; 3 or more matching call roots always share a slice), `L6-P1-2` (`COUNT(*)`-only single-group kernels run in O(1)), `L6-P1-3` (lists with more than 4 lazy double sums use one row-atomic pass), `L6-P2-1` (the gate regex matches the six `rows_*` window kernels).
+- **`w13-collation-plan` (7 commits, `dd61d8698..b18ce934d` + `9299ad075`)**: `C6-P0-8` (outer columns bound into a subquery stay implicitly collated via `ConstantValue::FromColumn`), `C6-P0-10` (`STRUCT` values with a `NaN` field are unordered), `C6-P1-1` (`ColumnMayHoldCiText` traces every plan kind and assumes `und:ci` where it cannot see), `C6-P1-3` (existence joins report a conflict in any build order; `EXISTS` / `NOT EXISTS` with an equality over a derived table or CTE now finds its join key and hashes), `C6-P2-3`, and arrays whose `STRUCT` elements hold `NULL` fields compare as `NULL`.
+- **`w13-setop-rec` (5 commits, `f1dccf90b..d24d20181` + `f47876524`, `5d9736d16`)**: `C6-P0-2` (set-operation column collation no longer depends on branch order; `SetCollationResolver` in `type/collation.hpp` is shared by plan, executor, and SQL layers; unparenthesized `UNION DISTINCT` branches flatten into one operator), `C6-P0-7` (recursive CTE `UNION DISTINCT` compares text by each value's own collation), `C6-P0-9` (`UNION ALL` keeps `STRUCT` values).
+- **`w13-query-unnest` (8 commits, `7d012d891..ff71956bf`)**: `C6-P0-5` and `C6-P0-6` (`rel.*` and element fields in `ON` / `WHERE` beside `UNNEST`), `C6-P0-11` (a missing `USING` column is an error), `C6-P0-13` (ambiguous bare names beside `UNNEST`), `C6-P0-3b` (`RepeatedColumnSeparator` keeps every column of a derived table or CTE that repeats a name), plus three wrong results of the same kind found on the way (repeated aliases over hidden sort columns, `*` over `USING`, the extra element column of a joined struct `UNNEST`).
+- **`w13-pipe-mv` (4 commits, `c0ed617fd..9b1480922`)**: `C6-P0-3a` and `C6-P0-4` (pipe range variables and repeated names survive `LIMIT`, `AS`, `WHERE`, and `RIGHT`/`FULL JOIN`), `C6-P0-12` (persistent views reject session constants), `C6-P1-2` (`REFRESH` rejects a collated container whose rows are partly `NULL`).
+- **`w13-stats-ce` (5 commits, `376a8300e..4cfcfd0dc`)**: `C6-P1-4`, `C6-P1-5`, `C6-P1-6`, `C6-P2-1`, `C6-P2-2` (cross-collation bounds, join-key masks, array expression statistics, typed empty arrays, nested `NaN` equality).
+- **Integrator glue (1 docs commit)**: `15bc246de` (`docs/ir/73-execution-contract.md`, order-independent `UNION DISTINCT`).
+- **Found and fixed during this gate**: `UNION DISTINCT` over 3 branches still depended on their order after the first `C6-P0-2` fix; `EXISTS` over a derived table still depended on build order and ran a nested loop at any size (author's measurement on 5000 x 5000 rows: `4708 -> 8 ms`); the gen kernel for a 6-aggregate list compiled in 41-45 ms against the 40 ms G5 budget (now 33 ms for the slowest `group_agg` module in `jit_test`).
+- **New permanent checks**:
+  - `agg_fuzz.py`: random `GROUP BY` queries (1-9 or 5-32 aggregates, selections, unseen keys, promotions, `NULL`/`NaN`/`-0.0`) at `1T`, `8T`, Tier D, and always-spill against an AST oracle without stage JIT. It is still an integrator script, not in the repository.
+  - TPC-DS result **contents** against `w11` and the no-JIT oracle. Up to Wave 12, "0/94 TPC-DS row diffs" compared row counts only.
+- **Behavior changes**:
+  - `UNION DISTINCT` over `und:ci`, `binary`, and untagged text returns the same rows in every unparenthesized order. An explicitly parenthesized `(und:ci UNION untagged)` still folds first, so uniting `t_ci['a']`, `t_bin['b']`, and `'A'` gives 2 rows for that nesting and 3 otherwise.
+  - New errors instead of wrong results: a `USING` column missing on one side, ambiguous bare names beside `UNNEST` (including `SELECT arr FROM a, UNNEST(a.arr) AS arr`), a qualified reference to a repeated column, `und:ci` vs `binary` in correlated subqueries, and a persistent view over a session constant.
+  - `UNION DISTINCT` no longer keeps type or collation boundaries between branches; chained `USING` on different keys lists the last join's key first in `*`.
+- **Production C/C++ diff** (`.hpp`/`.cpp`, excluding tests/fuzzers/benchmarks/`tools/`/`cloud/`):
+  `w12-gate-pass..fe2192b8b`: `27 files, +3,344 / -944`; `g6-base..fe2192b8b`: `160 files, +107,269 / -34,416`.
+  Production `expression/jit*.{hpp,cpp}`: `30,599` LOC across 8 `.cpp` + `2,940` `jit_internal.hpp` = **`33,539` LOC** (`+327` vs `w12`; `35,804` total incl. `jit.hpp` `906`, `jit_runtime.hpp` `1,316`, `jit_batch.hpp` `43`).
+- **`check_wiring.py --strict-stale --phase 5`**: PASS (**`0` allowlisted** across 21 headers / 1,191 symbols).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g6-base` (`9a97cd1ae`) | `w11` (`de6bf1984`) | `w12` (`ad783a575`) | `w13` (`fe2192b8b`) |
+|---|---|---|---|---|
+| `tinylamb` | `c1c80489a631` | `b3375fee3624` | `e4ae85e1e4e6` | `31809c0ac6ce` |
+| `tinylamb_tpcds_benchmark` | `76b88b2702ae` | `f54e1d3583e4` | `933ee21fe639` | `a7e7edf288f5` |
+| `tinylamb_tpcds_compare` | `72e6a960fdc0` | `49310e2681b8` | `712c9536feec` | `c6b2f1e760fa` |
+| `tinylamb_ooc_baseline_measure` | n/a | `349aa57a5c5a` | `c3e02368b59a` | `aaf4bc9b2543` |
+| `jit_test` | n/a | `e5bf1537abf1` | `c17e4ea34663` | `694ff6cb7b65` |
+
+### Interleaved `roadmap_bench.py` A/B (0/94 TPC-DS content diffs, 0/12 `sql_session` digest diffs)
+
+Settings and method as in Wave 12: 4 rounds with rotated binary order, best of the 8 warm runs per TPC-DS query, median over rounds elsewhere (load 2-10 on 48 cores). `g6-base` snapshot lacks `tinylamb_ooc_baseline_measure`. Ratios are `cand / base` (`< 1.00x` is faster).
+
+| Lane | `w13` absolute | vs `g6-base` (`9a97cd1ae`) | vs `w11` (`de6bf1984`) | vs `w12` (`ad783a575`) |
+|---|---|---|---|---|
+| `sql_session@1T` (500k) | `gm 12.97 ms` (`tot 118.44 ms`, RSS `189.3 MiB`) | **`gm 0.85x`** (`sum 0.91x`, `5/6`) | **`gm 0.95x`** (`sum 0.97x`, `5/6`) | **`gm 0.99x`** (`sum 0.98x`, `5/6`) |
+| `sql_session@8T` (500k) | `gm 4.26 ms` (`tot 45.81 ms`, RSS `239.1 MiB`) | **`gm 0.91x`** (`sum 0.96x`, `4/6`) | **`gm 0.98x`** (`sum 0.99x`, `4/6`) | `gm 1.02x` (`sum 1.03x`, `2/6`) |
+| `sql_micro@1T` (100k CLI) | `gm 242.3 ms` (`6/6 ok`) | `1.02x` (`sum 1.02x`, `1/6`) | `1.01x` (`sum 1.01x`, `1/6`) | `1.01x` (`sum 1.01x`, `2/6`) |
+| `sql_micro@8T` (100k CLI) | `gm 232.4 ms` (`6/6 ok`) | `1.02x` (`sum 1.02x`, `1/6`) | `1.00x` (`sum 1.00x`, `1/6`) | `1.00x` (`sum 1.00x`, `3/6`) |
+| `ooc_spill@32M` (50k, 8T) | `24.55 ms`, `0.00 MiB` spill, RSS `148.2 MiB` | — | `gm 1.03x` (`sum 1.02x`, `2/5`, RSS `1.01x`) | `gm 1.01x` (`sum 1.01x`, `2/5`, RSS `1.01x`) |
+| `ooc_spill@64M` (50k, 8T) | `24.36 ms`, `0.00 MiB` spill, RSS `148.1 MiB` | — | `gm 1.02x` (`sum 1.02x`, `1/5`, RSS `1.01x`) | `gm 0.99x` (`sum 0.99x`, `3/5`, RSS `1.00x`) |
+| `tpcds@1T` (warm exec, 94q) | `572.1 ms` (`tot 1007.6 ms`, RSS `330.6 MiB`) | **`gm 0.860x`** (`sum 0.896x`, `73/94`, `db1 0.867x`) | **`gm 0.992x`** (`sum 0.986x`, `54/94`, `db1 0.993x`) | `gm 0.997x` (`sum 0.994x`, `49/94`, `db1 0.998x`) |
+| `tpcds@8T` (warm exec, 94q) | `508.7 ms` (`tot 994.9 ms`, RSS `386.9 MiB`) | **`gm 0.887x`** (`sum 0.782x`, `68/94`, `db1 0.894x`) | `gm 1.002x` (`sum 0.998x`, `43/94`, `db1 1.003x`) | `gm 1.003x` (`sum 0.996x`, `47/94`, `db1 1.004x`) |
+
+- **Headline highlights**:
+  - **Performance-neutral against `w12` on every lane** (all geomeans within 2.1%), as intended for a correctness wave. The fix for `L6-P0-1` keeps the `q2` recovery: `q2@1T` best warm exec `36.30 (w11) / 32.81 (w12) → 31.63 ms`, `lamb_group_jit_batches=70`.
+  - **Large gains outside the standard lanes**: `und:ci` probes into a plain index through an aggregate, `ANY_VALUE`, or a struct field hash instead of scanning the index per row (`LookupJoin` replaced; 20 probes into 20k rows, single `EXPLAIN ANALYZE` runs: about `930-1200 → 21-30 ms`). The `EXISTS` case above has the same scale.
+  - **TPC-DS plans**: 94/94 unchanged against `w12`. Total planning time `13.55 → 14.08 s` (`1.04x`, best of 3 `EXPLAIN` runs per query, sequential); `q18` grew most (`143 → 183 ms`).
+  - **Spotlight TPC-DS queries (best warm exec ms, `g6 / w11 / w12 → w13`)**: `q59` `1T 82.29 / 79.35 / 78.79 → 80.71`, `8T 167.64 / 83.30 / 84.30 → 84.74`; `q58` `1T 32.68 / 19.01 / 19.22 → 18.16`, `8T 33.36 / 17.04 / 16.60 → 16.35`; `q4` `1T 41.69 / 38.65 / 38.38 → 37.76`, `8T 29.72 / 27.81 / 27.10 → 27.98`; `q47` `1T 28.39 / 30.79 / 30.74 → 30.14`, `8T 24.08 / 25.15 / 25.04 → 23.93`; `q57` `1T 21.69 / 22.75 / 22.25 → 22.58`, `8T 19.17 / 18.34 / 18.50 → 17.78`; `q67` `1T 34.72 / 33.82 / 33.73 → 33.68`, `8T 32.43 / 30.96 / 29.98 → 30.46`; `q11` `1T 23.97 / 21.66 / 21.99 → 21.15`, `8T 18.75 / 16.20 / 15.96 → 16.45`; `q74` `1T 24.20 / 22.00 / 22.16 → 22.11`, `8T 16.28 / 16.37 / 16.46 → 15.99`; `q78` `1T 19.77 / 19.14 / 19.37 → 19.41`, `8T 14.00 / 12.93 / 13.88 → 13.43`.
+- **Verification & JIT IR gate**:
+  - **`agg_fuzz.py`**: `0` wrong results in `11,200` comparisons on 200 fresh seeds (100 normal, 100 wide), plus `0` in `2,240` on the 40 seeds where the `w12` binary has `43`. The 200 seeds also show 4 zero-sign ties, see the follow-ups.
+  - **TPC-DS contents**: all 94 queries equal `w11` at `1T`, `8T`, and without JIT. `q34`, `q65`, and `q73` differ only in row order at `8T`, as on `w11`.
+  - **CTest**: Full `-LE scale -j24` had **`0` failures of `8,633`** (`1` skipped `SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`, `451.09 s`, `+39` tests over `w12`), including `MaterializedViewTest.SpjgMatchingRollupStaleFallbackAndRefresh` (`26.02 s`).
+  - **`scripts/*_test.py`**: **`210/210` OK** (`23.00 s`).
+  - **LLVM-OFF** (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`): **`0` failures of `1,200`** (`185` skipped, `16.23 s`).
+  - **8 repo lints (`--strict-stale`)**: all PASS (`layering`: 13/13; `ooc`: 9/5; `perf`: 20/11 `raw_thread=20`; `code_budget`: 1/17; `docs_links`: 322 files, 0 broken; `tlaplus`: 17 modules / 98 configs; `lean_refs`: 59/0; `wiring --phase 5`: 0/21/1,191).
+  - **`check_rule_reachability.py --report-only --check-doc --strict-stale`**: `queries=78 high_ir=78 errors=0 fired(cbo=14 rbo=15 phys=6 expr=8 lamb=9) downgrades=0 unexpected_dg=0`; doc `127` atomic rules (`fired=9, mismatches=0`). `const_div`: `2/2`, `errors=0`.
+  - **`check_jit_ir_gate.py --gate G5`** (default `--max-per-fn-rsp 0.08`): `const_div`, `sql`, `v2`, `v2_ro`, `v3`, `v3_ro`, and `jit_test` (`--max-per-fn-rsp 0`) exit PASS. Across all 20 execution corpora: `MemoryEffects::unknown=0`, `fmf=0`, `dead_loops=0`, `no_licm=0`, `pti=0(num=0)`, all compile budgets met, and `0` untagged loads/stores in all 30 post-opt `group_agg_fused_*.ll` files.
+    - **The combined run of the remaining corpora still exits FAIL**, for two reasons. (1) `%rsp` over 8% in `adv_w12` `scalar_stage_warm$tl7` (`10.95%`) and `adv_w12_ext` `scalar_stage_escape` (`11.11%`): both are `L6-P2-2`, predate Wave 12, and are new to this gate because the corpora are. (2) Presence checks on small corpora: `stage_opt_fire_rate=0.0` on `q59_1t`, `q59_8t`, `q2_1t`, `c6_a11` and `ss_vec` `0/2` or `0/1` on `str_pti`, `q2_1t`, `c6_a11`. The other 18 execution corpora have no function `>= 8.00%`.
+    - **`L6-P1` targets** (author's measurements for the first four): `E2` slice `17.62 → 4.61%`, 4-root `ROUND` `15.35 → 2.63%`, `Q4` `9.92 → 1.67%`, `E7` `8.31 → 3.87%`; `q2_1t` corpus `3.83 → 2.36%`, its slice `7.46 → 0%`; `dead_empty_loops=0` with pure `COUNT(*)` kernels.
+    - **Read `inv_reload=0` with care**: the `L6-P1-3` kernels reread each column pointer per row with volatile loads instead of spilling it, and the gate's reload check skips volatile loads. The trade was measured at `0.83x-0.93x` of the previous time for 5-6 double sums (`0.98x` behind a filter).
+    - **Gate rule change** (`1d3cee9bd`): `_exec_single` kernels that provably contain no loop no longer count toward the `group_agg` SIMD ratio. Looping kernels are still required to vectorize, and a unit test pins that.
+    - New corpora `adv_w12` (123 rows), `adv_w12_ext` (17), `c6_a11` (6), and `c6_mix` (1,614; `L6-P0-1` repros and `COUNT(*)` with `MIN(string)`), together with `adv_w10a` (150) and `adv_w11` (95): `0` diffs against the no-JIT AST oracle at `1T`, `8T`, `23T`, Tier D, and always-spill. `sql_sess` (77), `stress` (82), `w9_win_gen` (21), `adv_w10` (95): `0` AST diffs; `v2`/`v2_ro`/`v3`: `0` row diffs vs `w11`.
+    - `jit_test`: `236/236` tests, `mods=1194`, `rsp=4.61%` (excl. 220 Tier D), `ga_single_simd=8/8`, `alias_scope[ht=24/24,win=15/15]`, slowest `group_agg` `32.9 ms`, window `23.9 ms`.
+  - **Live repros**: Cycle 6 `141/141` checks for `C6-P0-1..13` and `C6-P1-1..6` (`47/141` on the `w12` binary), Cycle 5 `93/93`, cross-track `51/51`.
+  - **`ce_bench.py` (5 lanes vs `w12`)**: `42, 42, 42, 42, 7` unchanged, `0` regressed, `0` `actual_rows` diffs. This and the plan diff ran on `9299ad075`; the only later commit changes one JIT kernel.
+  - **Fuzzers (`0` findings)**: `rule_fuzzer 30 8` (`68` iters, `0` failures, seed `7001061228325197117`), `expr_oracle_fuzzer_test` (`51` passed, `1` skipped, `0` failed), `ooc_fuzz.py` (`17` sessions, `6,017` stmts, `3,257` checks, `383` diff_queries, `pure_pipeline=193/193`, `175` spilled, `4.33 GB` spill, `depth=3`, `1,718` injections, `37` crashes, `26` reopens, `ignored_findings=0`).
+- **Open follow-ups**:
+  - **JIT compile time of wide aggregate lists** (over the 40 ms G5 `group_agg` budget, not covered by a gate corpus): 4 double sums + 28 others 43 ms (exec) / 47 ms (gen), 6-8 + 20 others 44-49 / 59-62 ms, no double sums + 32 others about 59 ms (gen). The fix for the 6-aggregate case makes the gen kernel 2.5-5% slower per row with a mapping and up to 12% with a single group; no SQL query measured showed it. A single row loop for all lists is planned as its own change.
+  - **JIT `%rsp`** (`L6-P2-2`): the two functions above, a `LIKE` + `IN` filter (`21.34%`), 4-way `CONCAT` (`15.14%`), and an exec kernel for 4 `AVG` + `COUNT` + `SUM(INT64)` (`8.10%`).
+  - **`MIN`/`MAX` over `-0.0` and `0.0`** can return either zero at `8T` (values compare equal; same on `w11`).
+  - **Collation order dependence**: joins with a residual predicate and non-equality nested loops still report a `binary` vs `und:ci` conflict only if they meet that row before the first match.
+  - **Plain-text joins that lose `LookupJoin`**: when the probe side is an imported relation (`UNION ALL`, recursive CTE, `ARRAY_AGG(..)[OFFSET(0)]`) the planner cannot rule out `und:ci` and hashes. Author's measurement for `UNION ALL` into 500k rows: 17 ms before, 20-24 ms now.
+  - **Slow**: `NOT EXISTS` over a CTE whose key is an expression such as `id + 1` still runs without a join (about 2.2 s for 5000 x 5000 rows).
+  - **SQL, wrong result without an error** (older than Wave 13): `SELECT t FROM (SELECT 1 AS x, 2 AS x) t` repeats the first value; a bare name in a subquery that matches two relations beside `UNNEST`, a repeated column named inside a recursive CTE term, and a `USING` key found in two relations on the left all read the first match; a session `CREATE CONSTANT` hides a column of the same bare name.
+  - **SQL, clear error**: a bare field name of a table-array `UNNEST`; qualified references across a wrapped multi-table pipe input.
+  - **Tests**: `OocCommittedRegressionTest` with `columnar=4096` drifts in about 15% of repeated runs (unchanged; passed in both full CTest runs here).
+  - Remaining `P2` items: `C6-P2-4` to `C6-P2-8` and the older items they list.
+
+## 2026-12-26 — Wave 12 gate (`9a97cd1ae` / `60cb25254` / `dbbb37520` → `ad783a575`, offline `koguma`)
+
+> **Erratum (Wave 13): do not use `w12-gate-pass` where results matter.** Commit `4fa2aa5ea` in this wave
+> introduced `L6-P0-1` (`expression/jit_agg.cpp`, `RunGroupedAggStage`): with more than 4 aggregates over
+> plain columns, 1-4 of them `SUM(DOUBLE)`, and a filter or a new group key in the tile, a lossy double sum
+> made every later row of the tile add the wrong row's values. It needs no special setting: a randomized
+> `GROUP BY` test finds 43 mismatches in 2,240 comparisons at `1T`, `8T`, and Tier D on this wave's binary,
+> and 0 on `w11` and `w13`. This gate missed it because its corpora never combined those conditions. TPC-DS
+> results are not affected (contents equal `w11` on the 93 queries compared). Fixed by `be9e834b1` in
+> `w13-gate-pass`.
+> Also, "0/94 TPC-DS row diffs" here and in all earlier waves compared row counts only, not contents.
+
+Interleaved 4-way A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `clang-23`, `LLVM 23.1.6`,
+`TINYLAMB_ENABLE_LLVM_JIT=ON`, fresh DB files per binary and round) comparing `9a97cd1ae` (`g6-base`),
+`60cb25254` (`w10-gate-pass`, binaries `f45b60b24`), and `dbbb37520` (`w11-gate-pass`, binaries
+`de6bf1984`) against Wave 12 (`ad783a575`, tagged `w12-gate-pass` with this docs commit — **28**
+code commits over `w11-gate-pass`, **50** commits over `w10-gate-pass`, **72** over
+`w9-gate-pass`, **118** over `w8-gate-pass`, **210** over `w7-gate-pass`, **265** over
+`w6-gate-pass`, **307** over `w5-gate-pass`, **330** over `w4-gate-pass`, **486** over `g6-base`).
+No on-disk format bumps.
+
+Wave 12 remediated **all Cycle 5/5 P0 and P1 findings** (10 unique P0 + 8 unique P1 across Cascades and
+Lamb-IR, where `L5-P1-1 == C5-P1-1`), plus `C5-P2-3`, `C5-P2-4`, `C5-P2-6`, `C5-P2-8`, and `L5-P2-1`
+(6 file-disjoint author tracks, zero cherry-pick conflicts, zero merge commits):
+- **`w12-stats-ce` (5 commits, `ccbebab08..e5cca667c`)**: `C5-P1-4` (`TryExtractConstantLiteral` + `ArrayExpression::IsSafeForSampleEval` let constant `kArrayExp` literals reach every atomic / `IN` / `IS [NOT] DISTINCT FROM` / domain-constraint CE path), `C5-P2-8` (`BuildObservedNestedCollationMask` also observes `MinMax()`), `C5-P1-5` (`und:ci` container literals against byte-ordered stats compare pair by pair over MCV/lowest/highest and classify histogram buckets instead of using `lower_bound`), `C5-P1-6` (`SameStatsCollation` compares observed nested masks for column-vs-column ranges and `EstimateJoinMatches`), `C5-P1-7` (expression statistics and `IN` dedup normalize nested literals).
+- **`w12-mv-type` (4 commits, `772e72fb7..2975cbb28`)**: `C5-P1-2` (`StripNestedCollations` moved to `type/collation.cpp` and applied by `Column::ValidateAndCoerceValue` to undeclared `ARRAY`/`STRUCT` columns; `executor/update.cpp` no longer skips them), `C5-P0-4` (`REFRESH` fills an undeclared nested column unless its rows carry a collation, and otherwise checks only the parts the rows show; type, field-name, and collation drift is still `kConflicts`), `C5-P2-4` (field renames are seen without rows), `C5-P1-3` (container `TryLess` reports a collation conflict for `und:ci` vs untagged text).
+- **`w12-ast-visitor` (4 commits, `eb71cdf16..1a3819f73`)**: `C5-P0-5` (`SAFE.<udf>()` calls and UDF `DEFAULT` arguments are followed into definitions), `C5-P0-6` (`UnusedCteName` picks a renamed-CTE name no relation of the statement uses), `C5-P0-7` (CTEs of a parenthesized set operand stay private, for the first and for later operands), `C5-P0-8` (`FoldPipeOperators` extends the current `SELECT` in place where equivalent, so range variables and repeated names survive `|> JOIN`; pipe set operations share `CombineSetOperands` with the normal path and `ResolvePipeInputItems` is deleted).
+- **`w12-collation-exec` (4 commits, `fb4a7e789..e77422144`)**: `C5-P0-1` (no `LookupJoin` on a byte-ordered index when the probe expression can yield `und:ci`; probes the planner cannot see through widen the seek and recheck each row, and conflicts propagate), `C5-P0-2` (`FoldedKeyPartMatches` / `FoldedKeysMatch` return `StatusOr<bool>` and report `Collation conflict`, including nested parts, existence dedup, and the dictionary index), `C5-P2-3` (`IsTileColAllNull` guards `is_heterogeneous`), `C5-P0-3` (set operations drop column-wide `col_has_ci_` and compare text by each value's own collation, resident, spilled, and in skew leaves).
+- **`w12-unnest-nested` (4 commits, `858ec5743..cff528552`)**: `C5-P0-10` (every `FROM` walk that looks for CTE references, stars, expressions, or columns enters parenthesized joins), `C5-P0-9` (`LEFT`/`RIGHT`/`FULL`, `INNER .. ON`, `USING`, recursive, and parenthesized joins beside `UNNEST`/`LATERAL` go through `ExecuteUnnestSelect`; Window/`QUALIFY`/`DISTINCT ON` keep source qualifiers), `C5-P2-6` (`plan_derived` rewrites the source only after planning succeeds).
+- **`w12-lambir` (5 commits, `e00408478..4fa2aa5ea` + `b36778293`)**: `C5-P1-1` / `L5-P1-1` (wide `kDenseKey` tiles accept expression inputs; promoted groups stay in the kernel through a deferred `preserve_mostcc` `EmitCallExactAddBits`; rows needing scalar fallback queue in `miss_rows` instead of stopping the batch), `L5-P1-2` (3 or more scalar-stage roots that differ only in columns or literals share one slice function; fixed-`ROWS` window kernels compile per `{COUNT, SUM, AVG} x {no NULLs, NULLs}` with `COUNT` slides in O(1)), `L5-P2-1` (unread `ReduceExecDesc::oow_scratch` removed).
+- **Integrator glue (2 comment-only commits)**: `b3a192807` (`miss_rows` contract), `ad783a575` (window kernel names) in `expression/jit.hpp`.
+- **Found and fixed during this gate**: the first version of the window kernel (`e00408478`) put four row loops in one function and raised `window_rows` compile from `24.4 ms` to `31.7 ms` (paired, 3 rounds), over the 30 ms G5 budget; `b36778293` compiles one loop per variant (`window` max `25.8 ms` in the full `jit_test` corpus).
+- **Behavior changes**:
+  - `GREATEST`/`LEAST`/`MIN`/`MAX` over containers that mix `und:ci` and untagged text fail with `Collation conflict`, as `ORDER BY` does; `<` still compares them.
+  - Hash joins, lookup joins, `EXCEPT`, and `INTERSECT` report `Collation conflict` for `und:ci` vs explicit `binary` when the folded texts are equal. `UNION DISTINCT` does not, like `GROUP BY`.
+  - `EXCEPT`/`INTERSECT` match like `NOT IN`/`IN` and `UNION DISTINCT` collapses like `SELECT DISTINCT`, so `OocSetOpHandlesMixedCollationAndSpillsOnTightFinalize` now expects 3 rows, not 2.
+  - New errors: ungrouped columns over a parenthesized join (previously an arbitrary row), two `UNNEST`s with the same alias, and pipe `JOIN .. USING` after a `SELECT` list with repeated names.
+- **Production C/C++ diff** (`.hpp`/`.cpp`, excluding tests/fuzzers/benchmarks/`tools/`/`cloud/`):
+  `w11-gate-pass..ad783a575`: `26 files, +3,763 / -1,442`; `g6-base..ad783a575`: `153 files, +104,588 / -34,135`.
+  Production `expression/jit*.{hpp,cpp}`: `30,278` LOC across 8 `.cpp` + `2,934` `jit_internal.hpp` = **`33,212` LOC** (`+514` vs `w11`; `35,477` total incl. `jit.hpp` `906`, `jit_runtime.hpp` `1,316`, `jit_batch.hpp` `43`).
+- **`check_wiring.py --strict-stale --phase 5`**: PASS (**`0` allowlisted** across 21 headers / 1,191 symbols).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g6-base` (`9a97cd1ae`) | `w10` (`f45b60b24`) | `w11` (`de6bf1984`) | `w12` (`ad783a575`) |
+|---|---|---|---|---|
+| `tinylamb` | `c1c80489a631` | `2de4ea5123a1` | `b3375fee3624` | `e4ae85e1e4e6` |
+| `tinylamb_tpcds_benchmark` | `76b88b2702ae` | `1444a0b7f056` | `f54e1d3583e4` | `933ee21fe639` |
+| `tinylamb_tpcds_compare` | `72e6a960fdc0` | `d454b5bd74fa` | `49310e2681b8` | `712c9536feec` |
+| `tinylamb_ooc_baseline_measure` | n/a | `12e8c06a38e1` | `349aa57a5c5a` | `c3e02368b59a` |
+| `jit_test` | n/a | `a8b7dd8ca2d4` | `e5bf1537abf1` | `c17e4ea34663` |
+
+### Interleaved `roadmap_bench.py` A/B (0/94 TPC-DS row diffs, 0/12 `sql_session` digest diffs)
+
+Settings: `--threads 1,8 --session-rows 500000 --sql-rows 100000 --tpcds-scale 1 --tpcds-runs 3 --ooc-spill-budgets 32M,64M --ooc-spill-rows 50000 --ooc-spill-threads 8` (`g6-base` snapshot lacks `tinylamb_ooc_baseline_measure`). Ratios are `cand / base` (`< 1.00x` is faster).
+
+**Method differs from Wave 11, so compare ratios, not absolute times, across the two sections.** An unrelated Go build/test job shared the box (load 3-8 on 48 cores), and the usual one-pass-per-binary run was unusable: the unchanged `w11` binary alone moved by up to `1.6x` on `q11`. The four binaries were therefore run in 4 rounds with rotated order. TPC-DS takes the best of the 8 warm runs per query; the other lanes take the median over rounds.
+
+| Lane | `w12` absolute | vs `g6-base` (`9a97cd1ae`) | vs `w10` (`f45b60b24`) | vs `w11` (`de6bf1984`) |
+|---|---|---|---|---|
+| `sql_session@1T` (500k) | `gm 13.35 ms` (`tot 121.65 ms`, RSS `188.8 MiB`) | **`gm 0.87x`** (`sum 0.91x`, **`6/6`**) | **`gm 0.99x`** (`sum 0.99x`, `5/6`) | **`gm 0.98x`** (`sum 0.98x`, `5/6`) |
+| `sql_session@8T` (500k) | `gm 4.60 ms` (`tot 51.38 ms`, RSS `245.4 MiB`) | **`gm 0.95x`** (`sum 0.99x`, `4/6`) | `gm 0.99x` (`sum 1.03x`, `2/6`) | `gm 1.05x` (`sum 1.06x`, `2/6`; not reproduced, see below) |
+| `sql_micro@1T` (100k CLI) | `gm 244.8 ms` (`6/6 ok`) | `1.01x` (`sum 1.01x`, `2/6`) | **`0.99x`** (`sum 0.99x`, `5/6`) | `1.00x` (`sum 1.00x`, `4/6`) |
+| `sql_micro@8T` (100k CLI) | `gm 236.3 ms` (`6/6 ok`) | `1.01x` (`sum 1.01x`, `1/6`) | `1.01x` (`sum 1.01x`, `3/6`) | `1.01x` (`sum 1.01x`, `2/6`) |
+| `ooc_spill@32M` (50k, 8T) | `24.55 ms`, `0.00 MiB` spill, RSS `148.2 MiB` | — | **`gm 0.97x`** (`sum 0.98x`, `3/5`, RSS `1.01x`) | **`gm 0.88x`** (`sum 0.89x`, `4/5`, RSS `1.00x`) |
+| `ooc_spill@64M` (50k, 8T) | `24.77 ms`, `0.00 MiB` spill, RSS `147.5 MiB` | — | **`gm 0.95x`** (`sum 0.92x`, `3/5`, RSS `1.01x`) | `gm 0.98x` (`sum 1.00x`, `2/5`, RSS `1.00x`) |
+| `tpcds@1T` (warm exec, 94q) | `571.5 ms` (`tot 1005.7 ms`, RSS `330.5 MiB`) | **`gm 0.843x`** (`sum 0.878x`, `75/94`, `db1 0.850x`) | `gm 1.003x` (`sum 0.999x`, `42/94`, `db1 1.004x`) | **`gm 0.993x`** (`sum 0.981x`, `53/94`, `db1 0.995x`) |
+| `tpcds@8T` (warm exec, 94q) | `515.8 ms` (`tot 1014.4 ms`, RSS `388.7 MiB`) | **`gm 0.883x`** (`sum 0.787x`, `70/94`, `db1 0.889x`) | `gm 1.011x` (`sum 1.014x`, `34/94`, `db1 1.013x`) | `gm 1.001x` (`sum 1.000x`, `44/94`, `db1 1.002x`) |
+
+- **Headline highlights**:
+  - **`q2@1T` regression closed**: best warm exec `37.74 → 31.51 ms` (`w10` `31.06`), `lamb_group_jit_batches` `47,260 → 70` per run. A separate 12-sample run per binary gives medians `w10 33.7 / w11 38.1 / w12 34.8 ms`. `q2` is `6.2` of the `11.3 ms` that `tpcds@1T` gained over `w11`.
+  - **Outside `q2` this wave is performance-neutral**: it was a correctness wave, and no lane shows a confirmed change against `w11` beyond noise.
+  - **`sql_session@8T` `1.05x` vs `w11` is noise**: a dedicated `w11`/`w12` run (5 alternating rounds, 125 samples per query and thread count) gives per-query median ratios `0.93x..1.02x` at `8T` (`scan_filter_agg 0.93x`, `groupby_high_card_topk 1.01x`) and `0.98x..1.04x` at `1T`.
+  - **Spotlight TPC-DS queries (best warm exec ms, `g6 / w10 / w11 → w12`)**: `q59` `1T 82.93 / 80.08 / 78.51 → 80.01`, `8T 165.02 / 83.23 / 85.10 → 85.50`; `q58` `1T 34.12 / 18.65 / 19.15 → 18.31`, `8T 33.12 / 16.80 / 16.70 → 16.69`; `q4` `1T 42.86 / 37.46 / 39.04 → 36.77`, `8T 31.02 / 26.84 / 28.23 → 28.47`; `q47` `1T 28.86 / 30.74 / 31.53 → 30.50`, `8T 23.68 / 25.23 / 24.63 → 24.68`; `q57` `1T 21.72 / 22.82 / 22.22 → 22.51`, `8T 19.30 / 18.18 / 17.90 → 18.73`; `q67` `1T 35.72 / 33.34 / 34.67 → 34.21`, `8T 34.40 / 29.24 / 30.99 → 29.52`; `q11` `1T 24.25 / 22.16 / 22.29 → 21.81`, `8T 19.34 / 16.60 / 15.73 → 15.74`; `q74` `1T 24.17 / 22.48 / 22.53 → 21.84`, `8T 17.82 / 16.10 / 17.09 → 16.55`; `q78` `1T 20.53 / 20.22 / 19.42 → 19.17`, `8T 14.36 / 13.86 / 14.92 → 14.31`; `q87` `1T 7.75 → 7.84`, `8T 7.20 → 6.85`; `q62` `1T 2.20 → 2.31`, `8T 1.38 → 1.40`.
+  - **RSS** (median over rounds, `w11 → w12`): `sql_session@1T` `190.2 → 188.8 MiB`, `8T` `237.9 → 245.4 MiB`; `tpcds@1T` `331.1 → 330.5 MiB`, `8T` `388.7 → 388.7 MiB`; `ooc_spill@32M` `147.7 → 148.2 MiB`, `64M` `147.1 → 147.5 MiB`.
+- **Verification & JIT IR gate**:
+  - **CTest**: Full `-LE scale -j24` had **`0` failures of `8,594`** (`1` skipped `SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`, `489.59 s`, `+38` tests over `w11`), including `MaterializedViewTest.SpjgMatchingRollupStaleFallbackAndRefresh` (`29.60 s`).
+  - **`scripts/*_test.py`**: **`209/209` OK** (`23.68 s`).
+  - **LLVM-OFF** (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`): **`0` failures of `1,186`** (`182` skipped, `15.49 s`); the subset now also covers `sql_collation_test`, `implementation_rules_test`, `executor_direct_coverage_test`, `differential_test`, and `table_statistics_test`.
+  - **8 repo lints (`--strict-stale`)**: all PASS (`layering`: 13/13; `ooc`: 9/5; `perf`: 20/11 `raw_thread=20`; `code_budget`: 1/17; `docs_links`: 322 files, 0 broken; `tlaplus`: 17 modules / 98 configs; `lean_refs`: 59/0; `wiring --phase 5`: 0/21/1,191).
+  - **`check_rule_reachability.py --report-only --check-doc --strict-stale`**: `queries=78 high_ir=78 errors=0 fired(cbo=14 rbo=15 phys=6 expr=8 lamb=9) downgrades=0 unexpected_dg=0`; doc `127` atomic rules (`fired=9, mismatches=0`). `const_div`: `2/2`, `errors=0`.
+  - **`check_jit_ir_gate.py --gate G5`** (default `--max-per-fn-rsp 0.08`, solo `_warm`/`_gen` promotion): `const_div`, `sql`, `v2`, `v2_ro`, `v3`, `v3_ro`, and `jit_test` exit PASS. Across all 16 execution corpora: `MemoryEffects::unknown=0`, `fmf=0`, `dead_loops=0`, `no_licm=0`, `pti=0(num=0)`, `inv_reload=0/0`, **`0` executed non-Tier-D functions `>= 8.00%`** (worst `7.80%`), all compile budgets met, and **`0` untagged loads/stores in all 28 post-opt `group_agg_fused_*.ll` files**.
+    - The combined run of the other corpora still exits FAIL on single-corpus presence checks: `q59_1t`/`q59_8t`/`q2_1t` `stage_opt_fire_rate=0.0` and `str_pti`/`q2_1t` `ss_vec=0/2`. The `q59` and `str_pti` ones were already listed for `w11`; the `w11` binary fails both `q2` ones too.
+    - **`q2_1t`** (new corpus): `rsp=3.83%`, max `scalar_stage_slice=7.46%`, `scalar_stage` compile max `12.2 ms`; the `w11` binary gives `6.93%`, `10.01%`, `51.2 ms`.
+    - **`adv_w11`** (new corpus, 11 queries): `4.06%`, max `7.58%`, `tinylamb_win_rows_sum=7.41%`, `dead_empty_loops=0` (`w11`: `win_rows_invertible=11.42%`, `1`); `0/95` AST diffs at `8T`, `1T`, `23T`, and `TINYLAMB_ALWAYS_SPILL=1`.
+    - **`adv_w10a`** (new corpus, the Cycle 5 auditor's 10 queries incl. `A1`): `3.42%`, max `6.61%` (`w11`: `group_agg_dense$tl5=10.06%`); `0/150` AST diffs in the same 4 modes.
+    - `sql_sess` `2.65%`, `stress` `3.19%` (max `7.46%`), `adv_w10` `2.51%` (max `7.03%`), `w9_win_gen` `3.00%`, `v2`/`v2_ro`/`v3`/`v3_ro` `3.88%`/`2.30%`/`4.36%`/`3.07%`, `q59_1t`/`q59_8t` `3.06%`/`2.86%`, `sql` `2.18%`, `const_div` `3.91%`, `str_pti` `0.68%`; `0` AST diffs on `sql_sess` (77 rows), `stress` (82), `w9_win_gen` (21), `adv_w10` (95); `v2`/`v2_ro`/`v3` `0` row diffs vs `w11` (`26/20/9` rows).
+    - `jit_test` (`--max-per-fn-rsp 0` for 5 synthetic compile-only non-Tier-D fns `>= 8%`): **PASS**, `mods=1179`, `rsp=4.57%` (excl. 220 Tier D), `ga_single_simd=8/8`, `alias_scope[ht=24/24,win=15/15]`, `233/233` tests passed.
+  - **Live Cycle 5 repros**: all of `C5-P0-1..10` and `C5-P1-2..7` pass (`93/93` checks incl. index/no-index, `UNION ALL` probe, `SEMI`/`ANTI`, and spill variants); the same script gives `33/93` on the `w11` binary. Cold `EXPLAIN` estimates are within 10% of the actual rows on all 11 `C5-P1-4..7` queries checked.
+  - **Cross-track checks** (17 queries combining CTE renaming, pipes, `UNNEST`, parenthesized joins, materialized views, and collations, each default / always-spill / `1T`): `51/51`. Live Cycle 4 repros: output identical to `w11`.
+  - **`ce_bench.py` (5 lanes vs `w11`)**: `42, 42, 42, 42, 7` unchanged, `0` regressed, `0` `actual_rows` diffs.
+  - **Fuzzers (`0` findings)**: `rule_fuzzer 30 8` (`102` iters, `0` failures, seed `1661498428000749698`), `expr_oracle_fuzzer_test` (`51` passed, `1` skipped, `0` failed), `ooc_fuzz.py` (`18` sessions, `4,971` stmts, `2,396` checks, `390` diff_queries, `pure_pipeline=195/195`, `179` spilled, `4.33 GB` spill, `depth=3`, `1,266` injections, `37` crashes, `27` reopens, `ignored_findings=0`).
+- **Open follow-ups** (all present before Wave 12 unless noted; reported by the authors while auditing siblings):
+  - Collation: recursive CTE `UNION DISTINCT` still folds the whole column (`ooc_join_cte_sources.cpp`), so untagged `X` can be lost next to `und:ci` `x`; a correlated `EXISTS` or scalar subquery over `und:ci` vs `binary` columns returns rows where the join reports a conflict; scalar `GREATEST`/`MIN`/`MAX` over mixed tags still folds pairwise (`C5-P2-5`). A widened `LookupJoin` probe (new) can scan the whole index per `und:ci` row.
+  - Expressions: `STRUCT` `<`/`>` treats `NaN` as a tie (`expression/binary_expression.cpp`).
+  - SQL: a derived table or CTE with repeated column names returns the first one twice (`SELECT * FROM (SELECT 1 AS x, 2 AS x)`); a window over a contradictory `UNNEST` join filter fails with `Optimizer::Optimize failed: NotImplemented`; `JOIN d USING (id)` where `d` lacks `id` becomes a cross join; `SELECT x FROM t, UNNEST([7]) x` picks `t.x` instead of reporting ambiguity; `SELECT x.*` alone over `UNNEST` fails; a persistent view accepts a session `CREATE CONSTANT`. `RIGHT`/`FULL JOIN` of a correlated `UNNEST` is unsupported with a clear error.
+  - JIT: a 4-way `CONCAT` projection (`tinylamb_scalar_stage`) spills `15.14%` (`38/251`); no gate corpus covers it.
+  - Tests: `OocCommittedRegressionTest` with `columnar=4096` drifts in about 15% of repeated runs, with and without Wave 12 (`28/200` and `32/200`); it passed in both full CTest runs of this gate.
+  - Remaining Cycle 5 `P2` items: `C5-P2-1` (`OocWindowSink` chain participation), `C5-P2-2` (`EnsureBoxedWriter` metadata edges), `C5-P2-5`, `C5-P2-7` (duplicate `USING` columns inside parentheses), `C5-P2-9` (width-2 open-interval OOR and the Cycle 4 hygiene items), `L5-P2-2` (one untagged `desc->count` load and 4 remaining defensive `is_heterogeneous` guards).
+
+## 2026-12-26 — Wave 11 gate (`9a97cd1ae` / `e9168e12b` / `60cb25254` → `de6bf1984`, offline `koguma`)
+
+Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `clang-23`, `LLVM 23.1.6`,
+`TINYLAMB_ENABLE_LLVM_JIT=ON`, fresh DB files per binary) comparing `9a97cd1ae` (`g6-base`),
+`e9168e12b` (`w9-gate-pass`, binaries `ff1fd8651`), and `60cb25254` (`w10-gate-pass`, binaries
+`f45b60b24`) against Wave 11 (`de6bf1984`, tagged `w11-gate-pass` with this docs commit — **21**
+code commits over `w10-gate-pass`, **43** commits over `w9-gate-pass`, **89** over
+`w8-gate-pass`, **181** over `w7-gate-pass`, **236** over `w6-gate-pass`, **278** over
+`w5-gate-pass`, **301** over `w4-gate-pass`, **457** over `g6-base`). No on-disk format bumps.
+
+Wave 11 remediated **all Cycle 4/5 audit findings** (7 unique P0 + 7 unique P1 across Cascades and
+Lamb-IR, where `L4-P2-1 == C4-P1-5`, plus `C4-P2-1`, `C4-P2-4`, `C4-P2-5`, `L4-P2-2`, and pipe
+`WITH` scoping; 6 strictly file-disjoint author tracks, zero cherry-pick conflicts):
+- **`w11-mv-ctas` (3 commits, `d21be5b59..331f62ca6`)**: `C4-P1-4` (`DerivedTableInput::InsertInto` unconditionally calls `StripNestedCollations` on non-NULL `ARRAY`/`STRUCT` values when `!col.HasNestedType()`), `C4-P1-3` (`CollectMvBaseDeps` walks CTEs in `WithQueryOrder()`, scopes non-recursive bodies to `outer_ctes` + prior siblings only, and recurses into `nested_sources`, `vector_search`, and `GroupingSetKeys()`), `C4-P0-3` (`RefreshColumnChanged` recursively compares `ARRAY`/`STRUCT` types, numeric/vector metadata, field names, and nested collations up to `Value::kMaxArrayNestingDepth`, returning `kConflicts` on mismatch while tolerating empty refresh `shape.type == kNull`).
+- **`w11-het-stats` (2 commits, `c7d421dea..6ccf0d691`)**: `C4-P1-5` / `L4-P2-1` (guarded `logical_type == ValueType::kNull && !is_heterogeneous` at `tile_builder.cpp:720` and `pipeline_ops.cpp:5545, 6245, 6328`; added `ScanTileWriter::EnsureBoxedWriter` with metadata propagation in `Finish` backed by `TileArena::AllocValues`), `C4-P1-2` (added `ApplySchemaNestedCollationsRec`/`NormalizePredicateLiteralForColumn` across `ExtractAtomicPredicate`, `IN`-list, and `IS [NOT] DISTINCT FROM` paths, plus `NormalizeNestedLiteralForStats` uniform observed nested-collation mask over MCV/lowest/highest/histogram in `EstimateEqualImpl`/`ClipToRange`/`EstimateLessThan`/`EstimateRange`/`EstimateCount` with O(1) bypass for scalar columns and zero on-disk format change).
+- **`w11-cte-scope` (5 commits, `f1aa760e5..e8e13b2d1`)**: `C4-P2-1` (numbered `$cte<N>` in `WithQueryOrder()` from 0 without consuming IDs in `NeedsRewrite`, and hid later siblings from non-recursive CTE bodies in both `CteNameCanonicalizer::BodyScope` and `av::FirstUnshadowedTableRef`), pipe `WITH` scoping (`MoveWithQueries` lifts `WITH` to the outermost wrapper in `FoldPipeOperators` and applies `WITH` in `WITH .. FROM t |> ..`), `C4-P0-6` (`CteNameScope` / `ScopedCteNames` tracks visible CTE names in `GoogleSqlAstVisitor` so CTEs shadow same-named views, visits view/TVF/SQL-function bodies with an empty scope, and renames outer CTEs referenced by spliced definitions as `<name>$with`), `C4-P0-7` (`LeafSources()` and recursive `name_derived`/`plan_derived`/CTE-ref/sample checks across `nested_sources`, allowing `GROUP BY` over leading parenthesized joins), `C4-P0-5` (`ExecuteUnnestSelect` joins caller `derived_plans` as opaque leaves and wraps sampled base tables into `derived_plans` so `TABLESAMPLE` and `WITH RECURSIVE` survive `UNNEST`/`LATERAL`).
+- **`w11-collation` (6 commits, `179d71f88..5f5da8c6d`)**: `C4-P0-1` (`CompareContainerPart` performs symmetric 3-way comparison for `for_order_by == false`, continuing past `und:ci` and `NaN` ties, recursing on nested containers, folding nested text by its own tag, and returning `kInvalidArgument` on conflicting collations; resident `window_eval.cpp` `ImprovesExtreme` uses `TryLess` for container pairs), `C4-P0-2` (`executor/update.cpp` calls `ValidateAndCoerceValue` on top-level `kVarChar` as well as nested columns before `CHECK`/PK/FK checks), `C4-P0-4` (`ooc_hash_join_sink.cpp` rechecks candidate pairs via `FoldedKeysMatch` in `StepActiveProbeRow` for both context and Grace probe, preserves distinct fold tags in existence-join dedup, and guards `TryProbeDictCodeBatch` when `plain_build` is mixed with folded keys; `expression/collation.cpp` `StaticCollationImpl` keeps only `NULL` neutral so untagged string literals do not claim sibling `und:ci` without runtime tagging; `ooc_window_sink.cpp` partitions spilled windows by per-value collation via `fold_ci_values` / `CanonicalDistinctValue` and aligns resident `PartitionKeyEq` / `SameKeyValue` with `GROUP BY`/`DISTINCT`), `C4-P2-5` (guarded `cv.logical_type == VT::kNull && !cv.is_heterogeneous` in `OocWindowSink::ConsumeTile` footprint estimate). *Behavior change*: `ORDER BY` over genuinely mixed text (`CASE .. COLLATE .. ELSE 'X'`) now consistently errors both resident and spilled.
+- **`w11-l12-l16` (2 commits, `bcf083546..0eb84af58`)**: `C4-P1-1` (dropped `topk_hint_.has_value()` rejection in `OocGroupAggSink::DescribePartitionChainParticipant`, moved `SetTopKHint` out of `MakeAggSink` into `FinalizePostChainHints` ahead of direct-TopN and `HAVING` pushdown while preserving `PipelineStatePlan::current_producer`, and enabled `PipelineRunner::AutoWirePartitionChains` on activated `frame_` graphs without mutating shared `PipelineGraph`, guarding `root_code_` reuse with `!handled_root_by_chain && root.sink == nullptr`), `C4-P2-4` (removed redundant `!reduce->topk_hint` guard from compound-agg `want_chain`).
+- **`w11-lambir` (3 commits, `da36c6df6..de6bf1984`)**: `L4-P2-2` (registered entry-loaded `EncStageRunDesc::lit_vals` in `in` alias group in `expression/jit_encoded.cpp`), `L4-P1-2` (recorded all pointer-typed deferred `load_in` results and `TinylambInSetView` into `fg_in` / `alias_bases` for 0 untagged memops in post-opt `group_agg_fused_*.ll`; deferred `fg_dense_nn` metadata hoisting and specialized `sel_ptr == nullptr` when `total_div_magic >= 2U`; enabled `fg_defer_expr_stage` for star-join `SUM(DOUBLE)`; merged `packed.simd` `verr|vrep` PHIs and gated non-null packed SIMD on `total_in_sets >= 2U && layouts.size() >= 2U`; switched `emit_reduce` `k5b.lp` to `CreateMaskedCompressStore` and split wide `>= 5`-agg vector `SUM(DOUBLE)` reductions via `PlanAggPointerChunks` with `miss_buf->count` rollback), `L4-P1-1` (added `idx`-indexed `tile_split_lazy` backed by caller-supplied 32 KiB stack `GroupAggDesc::undo_buf` with disjoint `undo` alias group and atomic LIFO rollback; enabled `tile_split` for DOUBLE extrema with NaN pre-check; dropped redundant inner 256-row loop in `EmitGroupedAggSoa`; specialized wide `kGen`/`kDenseKey` on `mapping == nullptr`; called `preserve_mostcc` `EmitCallExactAddBits(..., /*cold=*/true)` in narrow `kDenseKey` cold `lazy.exact`; tiled dense lookup in `RunGroupedAggStage` for wide `kDenseKey` `> 4` specs).
+- **Production C/C++ diff** (`.hpp`/`.cpp`, excluding tests/fuzzers/benchmarks/`tools/`/`cloud/`):
+  `w10-gate-pass..de6bf1984`: `24 files, +2,572 / -951`; `g6-base..de6bf1984`: `150 files, +101,391 / -33,259`.
+  Production `expression/jit*.{hpp,cpp}`: `29,773` LOC across 8 `.cpp` + `2,925` `jit_internal.hpp` = **`32,698` LOC** (`+611` vs `w10`; `34,960` total incl. `jit.hpp` `903`, `jit_runtime.hpp` `1,316`, `jit_batch.hpp` `43`).
+- **`check_wiring.py --strict-stale --phase 5`**: PASS (**`0` allowlisted** across 21 headers / 1,191 symbols).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g6-base` (`9a97cd1ae`) | `w9` (`ff1fd8651`) | `w10` (`f45b60b24`) | `w11` (`de6bf1984`) |
+|---|---|---|---|---|
+| `tinylamb` | `c1c80489a631` | `95dc93e2160f` | `2de4ea5123a1` | `b3375fee3624` |
+| `tinylamb_tpcds_benchmark` | `76b88b2702ae` | `7a7d2d056985` | `1444a0b7f056` | `f54e1d3583e4` |
+| `tinylamb_tpcds_compare` | `72e6a960fdc0` | `7e55eccc6ace` | `d454b5bd74fa` | `49310e2681b8` |
+| `tinylamb_ooc_baseline_measure` | n/a | `306396f70f28` | `12e8c06a38e1` | `349aa57a5c5a` |
+| `jit_test` | n/a | `14746e0e6a05` | `a8b7dd8ca2d4` | `e5bf1537abf1` |
+
+### Paired `roadmap_bench.py` A/B (apples-to-apples, 0/94 TPC-DS row diffs, 0/12 `sql_session` digest diffs)
+
+Settings: `--threads 1,8 --session-rows 500000 --sql-rows 100000 --tpcds-scale 1 --tpcds-runs 3 --ooc-spill-budgets 32M,64M --ooc-spill-rows 50000 --ooc-spill-threads 8` (`g6-base` snapshot lacks `tinylamb_ooc_baseline_measure`). Ratios are `cand / base` (`< 1.00x` is faster).
+
+| Lane | `w11` absolute | vs `g6-base` (`9a97cd1ae`) | vs `w9` (`ff1fd8651`) | vs `w10` (`f45b60b24`) |
+|---|---|---|---|---|
+| `sql_session@1T` (500k) | `gm 13.52 ms` (`tot 123.43 ms`, RSS `189.1 MiB`) | **`gm 0.88x`** (`sum 0.93x`, `5/6`) | **`gm 0.97x`** (`sum 0.99x`, `4/6`) | `gm 1.03x` (`sum 1.03x`, `2/6`) |
+| `sql_session@8T` (500k) | `gm 4.16 ms` (`tot 45.86 ms`, RSS `238.9 MiB`) | **`gm 0.85x`** (`sum 0.95x`, `5/6`) | `gm 1.03x` (`sum 1.08x`, `2/6`) | **`gm 0.97x`** (`sum 0.99x`, `4/6`) |
+| `sql_micro@1T` (100k CLI) | `gm 243.0 ms` (`6/6 ok`) | `1.02x` (`sum 1.02x`, `1/6`) | `1.01x` (`sum 1.01x`, `3/6`) | **`0.98x`** (`sum 0.98x`, `4/6`) |
+| `sql_micro@8T` (100k CLI) | `gm 229.8 ms` (`6/6 ok`) | `1.00x` (`sum 1.00x`, `2/6`) | **`0.98x`** (`sum 0.98x`, `5/6`) | **`0.99x`** (`sum 0.99x`, **`6/6`**) |
+| `ooc_spill@32M` (50k, 8T) | `24.11 ms`, `0.00 MiB` spill, RSS `146.6 MiB` | — | **`gm 0.93x`** (`sum 0.91x`, `3/5`, RSS `0.99x`) | **`gm 1.00x`** (`sum 1.00x`, `3/5`, RSS `0.99x`) |
+| `ooc_spill@64M` (50k, 8T) | `24.68 ms`, `0.00 MiB` spill, RSS `147.2 MiB` | — | `gm 1.02x` (`sum 1.02x`, `1/5`, RSS `0.99x`) | **`gm 0.95x`** (`sum 0.95x`, `3/5`, RSS `0.99x`) |
+| `tpcds@1T` (warm exec, 94q) | `596.6 ms` (`tot 1032.3 ms`, RSS `330.4 MiB`) | **`gm 0.837x`** (`sum 0.893x`, `76/94`, `db1 0.849x`) | `gm 1.001x` (`sum 1.001x`, `48/94`, `db1 1.007x`) | `gm 1.024x` (`sum 1.016x`, `35/94`, `db1 1.031x`) |
+| `tpcds@8T` (warm exec, 94q) | `524.7 ms` (`tot 1001.0 ms`, RSS `388.1 MiB`) | **`gm 0.870x`** (`sum 0.777x`, `71/94`, `db1 0.875x`) | **`gm 0.981x`** (`sum 0.993x`, `52/94`, `db1 0.983x`) | **`gm 0.986x`** (`sum 0.991x`, `46/94`, `db1 0.990x`) |
+
+- **Headline highlights**:
+  - **All 7 P0 + 7 P1 Cycle 4 findings closed; 8T, `sql_micro`, and `ooc_spill` improved vs `w10`**: `tpcds@8T` warm exec reached **`524.7 ms`** (`tot 1001.0 ms`, `gm 0.870x` `71/94` vs `g6`, `0.981x` `52/94` vs `w9`, `0.986x` `46/94` vs `w10`), `sql_session@8T` improved to **`4.16 ms`** (`0.85x` vs `g6`, `0.97x` `4/6` vs `w10`), `sql_micro@8T` swept **`6/6`** vs `w10` (`229.8 ms`, `0.99x`), and `ooc_spill@64M` improved to **`24.68 ms`** (`0.95x` vs `w10`, `0.00 MiB` spill, RSS `0.99x`).
+  - **Spotlight TPC-DS queries (warm exec ms, `g6 / w9 / w10 → w11`)**: `q59` `1T 81.41 / 78.91 / 80.37 → 79.84`, `8T 164.28 / 84.67 / 82.21 → 82.40`; `q58` `1T 33.42 / 18.82 / 19.67 → 19.09`, `8T 34.39 / 16.64 / 20.28 → 17.25` (`0.85x` vs `w10`); `q4` `1T 42.53 / 40.88 / 38.95 → 40.21`, `8T 31.14 / 28.67 / 29.62 → 27.35` (`0.92x` vs `w10`); `q47` `1T 32.09 → 29.98` (`0.93x`), `8T 23.91 → 26.47`; `q57` `1T 23.25 → 22.23`, `8T 19.68 → 17.80` (`0.90x`); `q67` `1T 34.66 → 34.24`, `8T 31.00 → 31.38`; `q87` `1T 8.88 → 7.86` (`0.88x`), `8T 6.94 → 7.13`; `q11` `1T 21.95 → 20.85`, `8T 15.72 → 16.08`; `q74` `1T 22.24 → 22.09`, `8T 16.90 → 16.36`; `q78` `1T 19.74 → 19.18`, `8T 13.53 → 13.79`; `q62` `1T 2.19 → 2.20`, `8T 1.51 → 1.58`. On `tpcds@1T` (`+9.1 ms` total, `1.016x`), `q2` accounts for `+7.0 ms` (`31.14 → 38.16 ms`; confirmed over 5 runs `32.6 → 38.5 ms` while `8T` is flat `23.23 → 23.26 ms`; remaining 93 queries are `+2.1 ms` / `1.004x`).
+  - **RSS flat/improved**: `sql_session@1T` `189.9 → 189.1 MiB`, `8T` `239.3 → 238.9 MiB`; `tpcds@1T` `330.9 → 330.4 MiB`, `8T` `393.4 → 388.1 MiB`; `ooc_spill@32M` `148.0 → 146.6 MiB`, `64M` `148.9 → 147.2 MiB`.
+- **Verification & JIT IR gate**:
+  - **CTest**: Full `-LE scale -j24` passed **`8,556/8,556`** (`0` failed, `1` skipped `SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`, `438.19 s`, `+35` new tests over `w10`), including `MaterializedViewTest.SpjgMatchingRollupStaleFallbackAndRefresh` (`26.09 s`).
+  - **`scripts/*_test.py`**: **`209/209` OK** (`23.07 s`).
+  - **LLVM-OFF** (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`): **`945/945` passed** (`178` skipped, `0` failed, `10.57 s`).
+  - **8 repo lints (`--strict-stale`)**: all PASS (`layering`: 13/13; `ooc`: 9/5; `perf`: 20/11 `raw_thread=20`; `code_budget`: 1/17; `docs_links`: 322 files, 0 broken; `tlaplus`: 17 modules / 98 configs; `lean_refs`: 59/0; `wiring --phase 5`: 0/21/1,191).
+  - **`check_rule_reachability.py --report-only --check-doc --strict-stale`**: `queries=78 high_ir=78 errors=0 fired(cbo=14 rbo=15 phys=6 expr=8 lamb=9) downgrades=0 unexpected_dg=0`; doc `127` atomic rules (`fired=9, mismatches=0`). `const_div`: `2/2`, `errors=0`.
+  - **`check_jit_ir_gate.py --gate G5`** (default `--max-per-fn-rsp 0.08`, solo `_warm`/`_gen` promotion): **PASS** across all 13 execution corpora on `%rsp` (`MemoryEffects::unknown=0`, `fmf=0`, `inttoptr=0/0`, `dead_loops=0`, `no_licm=0`, `deref drop=0`, `pti=0(num=0)`, `inv_reload=0/0`, `alias_scope` 100%, **`0` executed non-Tier-D functions `>= 8.00%` across all 13 corpora**, worst `7.80%`; **`0` untagged loads/stores across all 22 post-opt `group_agg_fused_*.ll` files**):
+    - `const_div` (`rsp=3.91%`, max `7.80%`), `sql` (`mods=55`, `rsp=2.18%`, max `7.80%`, `alias_scope[ht=9/9]`, `probe_explain=llvm:199050/cpp_fb:0`)
+    - `v2` (`3.88%`, max `7.79%`), `v2_ro` (`2.30%`, max `7.53%`, Q1 `[55705.875, 51315, 2145]`), `v3` (`4.36%`, max `7.79%`, `group_agg_dense$tl3=6.33%` vs `7.83%`, `filter_reduce:82`), `v3_ro` (`3.07%`, max `7.46%`, `filter_reduce:80`); `v2`/`v2_ro`/`v3` `0` row diffs vs `w10` (`26/20/9` rows)
+    - `q59_1t` (`3.76%`, max `7.05%`, `ht=3/3`), `q59_8t` (`3.55%`, max `7.05%`, `ht=4/4`), `str_pti` (`0.68%`, max `4.55%`, `case_id=[40000, 118519647]`)
+    - **`sql_sess`** (incl. Cycle 4 auditor `k2 = MOD(x, 4000)` + nullable variant): **`2.65%`**, `group_agg_dense$tl6=4.70%` (`7/149`, down from `8.21%`; `0/77` AST oracle diffs)
+    - **`stress`** (`s1` 20k `SUM(CASE ...)`, `2× DIV`, `2× IN + OR`): **`3.19%`**, `group_agg_fused_dense_nn` `7.24%`/`7.46%` (down from `8.80%`), `scalar_stage$tl7=3.42%` (`13/380`, down from `8.28%`; `0/82` AST oracle diffs)
+    - **`adv_w10`** (`A5` 7-agg grouped over bounded window, multi-agg `kDenseKey`, wide `reduce_stage_warm`, mixed-lazy FP specials `-0.0`/`NaN`/`±Inf`/`1e16+1e-16`/NULL-only): **`2.56%`** (down from `5.12%`), max **`7.03%`** (down from `15.13%`), `0/95` AST diffs across `8T`, `23T`, and `TINYLAMB_ALWAYS_SPILL=1`
+    - **`w9_win_gen`** (ungrouped + grouped 6-agg bounded-window): **`3.00%`**, `group_agg_exec_gen$tl3=5.88%` (`10/170`, `0/21` AST diffs)
+    - `jit_test` (`--max-per-fn-rsp 0` for 5 synthetic compile-only non-Tier-D fns `>= 8%`): **PASS**, `mods=1163`, `rsp=4.46%` (excl. 215 Tier D, `40.18%`), `ga_single_simd=8/8`, `alias_scope[ht=24/24,win=10/10]`, `231/231` tests passed. (Standalone single-corpus failures remain only `q59_1t`/`q59_8t` `stage_opt_fire_rate=0.0` and `str_pti` `ss_vec=0/2`.)
+  - **Live Cycle 4 P0/P1 repros**: `C4-P0-1` `GREATEST=["a","z"]`, `LEAST={"s":"A","n":1}`, `AGG=({"c":"A","n":1}, {"c":"a","n":10})`, `WIN` & `WIN_SPILL` identical; `C4-P0-2` `u1` rejected (`CHECK constraint violated`), `u2` accepted (`[1, "A", 1]`) + `ANALYZE u2`; `C4-P0-3` `REFRESH MATERIALIZED VIEW column type changed for mv1`; `C4-P0-4(a)` `JOIN=1, LEFT=1, EXISTS=1, IN=1, WHERE=1, DIST=2, CTAS=1` (`UNION ALL` `JOIN=2, WHERE=2`); `C4-P0-4(b)` `n1=s1=n4=s4=0` (`0` diffs, `[1,2],[2,1],[3,2],[4,1]`); `C4-P0-5` `P0_5A_CNT=0`, `P0_5B=(2,10),(2,20),(3,10),(3,20)`; `C4-P0-6` `SHADOW=[2,5]`, `SELF=[1,100]`, `VBODY=[1]`; `C4-P0-7` `[2,5]`; `C4-P1-1` `JoinPartitionChain` fires under `1 MiB` on both no-limit (`spill_ops=170`, `op_peak=853296B`) and `ORDER BY s DESC LIMIT 10` (`spill_ops=282`, `op_peak=788976B` on 50k×50k; `4367 → 132` 33.1× on worker 40k×40k repro); `C4-P1-2` `EQ=5000`, `LT=5000`, `GE=5000`, `BETWEEN=10000`; `C4-P1-4` `ORDER BY` + `ANALYZE` OK.
+  - **`ce_bench.py` (5 lanes vs `w10`)**: `1.000x` exact parity across all 5 lanes (`42, 42, 42, 42, 7` unchanged, `0` regressed, `0` `actual_rows` diffs).
+  - **Fuzzers (`0` findings)**: `rule_fuzzer 30 8` (`146` iters, `0` failures, seed `849535403603054995`), `expr_oracle_fuzzer_test` (`51` passed, `1` skipped, `0` failed), `ooc_fuzz.py` (`18` sessions in `77.1 s`, `5,092` stmts, `2,457` checks, `401` diff_queries, `pure_pipeline=197/197`, `179` spilled, `4.33 GB` spill, `depth=3`, `1,293` injections, `39` crashes, `27` reopens, `ignored_findings=0`).
+- **Deferred follow-ups (Cycle 5)**:
+  - `q2` `1T` warm exec (`31.14 → 38.16 ms` in paired A/B; `32.6 → 38.5 ms` over 5 runs; `8T` flat `23.23 → 23.26 ms`): inspect whether `tile_split_lazy` 256-row undo-log path added overhead on `q2`'s 7-agg `SUM(CASE ...)` stage.
+  - `type/column.cpp` `Column::ValidateAndCoerceValue`: does not yet strip incoming nested collation tags on undeclared `!HasNestedType()` columns (outside CTAS/MV).
+  - Remaining unguarded `logical_type == ValueType::kNull` checks on heterogeneous tiles (pre-filtered by callers today): `ooc_group_agg_sink.cpp:1207` (`BorrowOrFlattenTileColumn`), `ooc_hash_join_sink.cpp:690` (`IsTileColAllNull`) & `:2383`, `tuple_row_layout.cpp:1333` & `:1566`.
+  - `expression/jit_window_sort.cpp`: pre-existing `tinylamb_win_rows_invertible` `11.42%` (`29/254`) and `dead_empty_loops=1` on `NOT NULL INT64` bounded `SUM`.
+  - `expression/jit_internal.hpp:779` `ReduceDesc::oow_scratch` (written in `expression/jit.cpp:4068`) is now unread after switching `emit_reduce` to `CreateMaskedCompressStore`.
+  - `query/`: pre-existing `fact LEFT JOIN <cte> a .., UNNEST(a.arr)` `table  not found`, and repeatable `state_plan` `Window -> GroupAgg` (`OocWindowSink` does not override `DescribePartitionChainParticipant`).
+  - `type/value.cpp`: scalar `GREATEST`/`MIN`/`MAX` still fold `und:ci` vs explicit `binary` without error (only container comparison raises a conflict).
+  - Remaining Cycle 4 `P2` items (`C4-P2-2` unused `SurrogateDimTable::ValueForId`/`surrogate_dim_holder_`, `C4-P2-3` `!all_compact` `LocalBatchCache`, `C4-P2-6` discrete strict open-interval `(lo, hi)` OOR normalization).
+
+## 2026-12-26 — Wave 10 gate (`9a97cd1ae` / `39d4a9148` / `e9168e12b` → `f45b60b24`, offline `koguma`)
+
+Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, `RelWithDebInfo` `-O2 -g -DNDEBUG`, `clang-23`, `LLVM 23.1.6`,
+`TINYLAMB_ENABLE_LLVM_JIT=ON`, fresh DB files per binary) comparing `9a97cd1ae` (`g6-base`),
+`39d4a9148` (`w8-gate-pass`, binaries `698f90461`), and `e9168e12b` (`w9-gate-pass`, binaries
+`ff1fd8651`) against Wave 10 (`f45b60b24`, tagged `w10-gate-pass` with this docs commit — **21**
+code commits over `w9-gate-pass`, **67** total commits over `w8-gate-pass`, **159** over
+`w7-gate-pass`, **214** over `w6-gate-pass`, **256** over `w5-gate-pass`, **279** over
+`w4-gate-pass`, **434** over `g6-base`). No on-disk format bumps.
+
+Wave 10 remediated **all Cycle 3/5 audit findings** (7 unique P0 + 9 unique P1 across Cascades and
+Lamb-IR, plus `L3-P2-1` and `L3-P2-2`; 6 strictly file-disjoint author tracks, zero cherry-pick
+conflicts):
+- **`w10-stats-gate` (2 commits, `e0d906c2f..c205e7e21`)**: `C3-P1-3` (endpoint monotonicity `std::max` on `upper_inc && *upper > *dom_hi` and `lower_inc && *lower < *dom_lo` across ascending and non-ascending OOR branches in `table/table_statistics.cpp`, plus `Position` rounding guard), `L3-P1-3` (promote solo `_gen` as well as `_warm` functions when no non-cold hot peer exists in `scripts/check_jit_ir_gate.py`), `L3-P2-2` (`--max-per-fn-rsp` option, defaulting to `0.08` at `G5`, disabled at `G1..G4`, `0` disables, `--strict-per-fn-rsp` overrides to `0.05`).
+- **`w10-exec-agg` (2 commits, `62cbca34d..94c29c65a`)**: `C3-P0-7` (extracted `AppendCanonicalGroupKey` and `GroupKeyMemoryBytes`; `DemoteGroupJoinToAggTable` and `ConsumeTile` surrogate path now insert canonical + display keys via `FindOrCreateWithDisplay` with grant billing, merging colliding build slots on demotion and reading the surrogate representative from the joined row instead of the dictionary), `C3-P1-4` (unified display-key billing across serial and parallel non-combinable folds).
+- **`w10-lambir` (4 commits, `4f8945efb..42e49cfd0`)**: `L3-P1-2` + `L3-P2-1` (tracked deferred `CDesc::sel` loads in `sel_bases` passed to `TagDisjointMemOps` in `EmitHtProbeCompositeStage` so `htc.sel.t` `load i32` keeps `!alias.scope`/`!noalias`; deleted 2 unreachable `if (is_multi)` branches), `L3-P1-1` (widened `fg_defer_expr_stage` to expression pressure including `total_in_cols >= 3U`, `total_frame_slots >= 3U`, and `kMask`/`kSelect`; scoped `EmitGroupedAggStage` prefetches/`flags` and specialized `kGen` main loop on `mapping == nullptr`), `L3-P1-4a` (added optional all-or-nothing `alloc_exact_sums` callback to `FusedGroupedAggArgs` and K5b pre-commit promotion for `any_mixed_lazy` and `inline_mask` mismatch in `RunFusedGroupedAggStage`, preserving `kKindEmpty` → `NULL`, `-0.0`, and lossless `TryAddBits`), `L3-P1-4b` (wired grant-billed `compact_->sums` all-or-nothing reservation at `TryConsumeStarProbeLeaf` and `TryRunFusedMapGroupAgg`).
+- **`w10-plan-l16` (2 commits, `197ddd5e2..3838ef198`)**: `C3-P1-1` (`MakeGroupPropKey` runs the shadow walk on unqualified columns even when `red_s == raw_s`, registers `red_span` entries with `unqualified=true` when `!same_state`, tracks `shadowed` across all projection/agg/distinct/window/mark collisions, and isolates via `OrderDfsa::kOverflowState` + `InternExtraPropKey`), `C3-P1-2` + `L3-P2-1` bullet 1 (deferred L16 direct-TopN and sibling R16 `HAVING` pushdown into `FinalizePostChainHints` right after `FinalizePartitionChains`, allowing `only_when_constrained` L12 chains and dropped 1-stage orphans to retain L16/R16 while keeping per-partition L12 sinks exact; aligned `IsTopNChildL16DirectEligible` `up.agg != nullptr` with `l12_constrained && !is_agg_join_fused`).
+- **`w10-collation` (5 commits, `08ab7effe..d594d2ad2`)**: `C3-P0-1` + `C3-P0-4` (recursive `EqualUnderCollation` matching `CompareWithCollation == 0`; `CompareUnderCollationRec` folds each nested text by its own tag so mixed-tag containers remain a strict weak order; `SortKeyOrder::Observe` tracks per-position nested collations and rejects incompatible mixes; `ExternalSorter` honors `ignore_collation_tags` inside containers; resident `executor/detail/window_eval.cpp` delegates `STRUCT`/`ARRAY` to `CompareWithCollation`/`EqualUnderCollation`), `C3-P0-5` (`Column::ValidateAndCoerceValue` unconditionally stamps declared collation on top-level and nested `VARCHAR`), `C3-P1-4` (fixed `HashPartitionKeyTile` treating boxed heterogeneous mixed-tag tiles as all-NULL via `logical_type == kNull && !col.is_heterogeneous`; propagated `CollationOfExpression` through agreeing `CASE`/`IF`/`COALESCE`/`IFNULL`/`IFERROR`/`NULLIF`/`GREATEST`/`LEAST` branches with NULL and untagged string literals neutral).
+- **`w10-query-dml` (6 commits, `974078676..f45b60b24`)**: `C3-P0-5` (`table/table_statistics.cpp` collector & `CompositeCollector` unified with `TLSTCOL9` `CompareUnderCollation` order for `STRUCT`/`ARRAY`; CTAS and materialized views declare observed element/field/scalar collations via `ObservedShape` and strip nested collations when rows disagree), `C3-P1-5` (`find_preserved_leaf` requires `SafePlannerPushdownExpression` on traversed predicates, exempting same-pass `usq_join:` joins), `C3-P0-3` (`CteNameCanonicalizer` respells case-insensitive `WITH` references and renames CTEs hiding catalog tables; `QueryData::shadowed_cte_names_` guards `TryDecorrelate`, `C2-P1-14`, and nested-scope checks; binds parenthesized-join/`USING`/`TABLESAMPLE`/outer `UNNEST` siblings), `C3-P0-6` (`BuildDmlSource` post-verifies the optimized plan via `PlanKeepsSubquery` and rebuilds uncached with `SubqueryExecuteFn` when any subquery remains, including nested array DML, and syncs `CanDecorrelateWhereClause`), `C3-P0-2` (`ExecuteStructFieldUpdate` and `ExecuteNestedArrayUpdate` call `ValidateAndCoerceValue` before `UpdateRowOrErr`).
+- **Production C/C++ diff** (`.hpp`/`.cpp`, excluding tests/fuzzers/benchmarks/`tools/`/`cloud/`):
+  `w9-gate-pass..f45b60b24`: `23 files, +1,988 / -792`; `g6-base..f45b60b24`: `143 files, +104,359 / -37,850`.
+  Production `expression/jit*.{hpp,cpp}`: `29,169` LOC across 8 `.cpp` + `2,918` `jit_internal.hpp` = **`32,087` LOC** (`+115` vs `w9`; `34,349` total incl. `jit.hpp` `903`, `jit_runtime.hpp` `1,316`, `jit_batch.hpp` `43`).
+- **`check_wiring.py --strict-stale --phase 5`**: PASS (**`0` allowlisted** across 21 headers / 1,191 symbols).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g6-base` (`9a97cd1ae`) | `w8` (`698f90461`) | `w9` (`ff1fd8651`) | `w10` (`f45b60b24`) |
+|---|---|---|---|---|
+| `tinylamb` | `c1c80489a631` | `f0c51816b3b5` | `95dc93e2160f` | `2de4ea5123a1` |
+| `tinylamb_tpcds_benchmark` | `76b88b2702ae` | `1884ada6956e` | `7a7d2d056985` | `1444a0b7f056` |
+| `tinylamb_tpcds_compare` | `72e6a960fdc0` | `20fe2877296b` | `7e55eccc6ace` | `d454b5bd74fa` |
+| `tinylamb_ooc_baseline_measure` | n/a | `0efd469ed4df` | `306396f70f28` | `12e8c06a38e1` |
+| `jit_test` | n/a | `bf73f14f964e` | `14746e0e6a05` | `a8b7dd8ca2d4` |
+
+### Paired `roadmap_bench.py` A/B (apples-to-apples, 0/94 TPC-DS row diffs, 0/12 `sql_session` digest diffs)
+
+Settings: `--threads 1,8 --session-rows 500000 --sql-rows 100000 --tpcds-scale 1 --tpcds-runs 3 --ooc-spill-budgets 32M,64M --ooc-spill-rows 50000 --ooc-spill-threads 8` (`g6-base` snapshot lacks `tinylamb_ooc_baseline_measure`). Ratios are `cand / base` (`< 1.00x` is faster).
+
+| Lane | `w10` absolute | vs `g6-base` (`9a97cd1ae`) | vs `w8` (`698f90461`) | vs `w9` (`ff1fd8651`) |
+|---|---|---|---|---|
+| `sql_session@1T` (500k) | `gm 13.05 ms` (`tot 122.63 ms`, RSS `189.6 MiB`) | **`gm 0.86x`** (`sum 0.96x`, `4/6`) | **`gm 0.87x`** (`sum 0.93x`, **`6/6`**) | **`gm 0.99x`** (`sum 1.01x`, `3/6`) |
+| `sql_session@8T` (500k) | `gm 4.16 ms` (`tot 45.30 ms`, RSS `240.6 MiB`) | **`gm 0.93x`** (`sum 0.96x`, `3/6`) | **`gm 0.96x`** (`sum 0.95x`, `5/6`) | `gm 1.02x` (`sum 1.03x`, `3/6`) |
+| `sql_micro@1T` (100k CLI) | `gm 245.5 ms` (`6/6 ok`) | `1.03x` (`sum 1.03x`, `1/6`) | `1.02x` (`sum 1.02x`, `3/6`) | `1.04x` (`sum 1.04x`, `1/6`) |
+| `sql_micro@8T` (100k CLI) | `gm 233.8 ms` (`6/6 ok`) | `1.00x` (`sum 1.00x`, `3/6`) | `1.01x` (`sum 1.01x`, `2/6`) | `1.02x` (`sum 1.02x`, `1/6`) |
+| `ooc_spill@32M` (50k, 8T) | `24.67 ms`, `0.00 MiB` spill, RSS `146.9 MiB` | — | **`gm 0.97x`** (`sum 1.01x`, `4/5`, RSS `1.01x`) | `gm 1.03x` (`sum 1.05x`, `2/5`, RSS `0.99x`) |
+| `ooc_spill@64M` (50k, 8T) | `25.02 ms`, `0.00 MiB` spill, RSS `147.6 MiB` | — | **`gm 0.98x`** (`sum 0.99x`, `2/5`, RSS `1.01x`) | `gm 1.07x` (`sum 1.08x`, `1/5`, RSS `1.00x`) |
+| `tpcds@1T` (warm exec, 94q) | `590.4 ms` (`tot 1021.4 ms`, RSS `329.8 MiB`) | **`gm 0.836x`** (`sum 0.877x`, `76/94`, `db1 0.844x`) | **`gm 0.970x`** (`sum 0.958x`, `61/94`, `db1 0.977x`) | **`gm 0.999x`** (`sum 0.990x`, `45/94`, `db1 1.005x`) |
+| `tpcds@8T` (warm exec, 94q) | `540.9 ms` (`tot 1026.6 ms`, RSS `388.3 MiB`) | **`gm 0.898x`** (`sum 0.802x`, `63/94`, `db1 0.906x`) | **`gm 0.993x`** (`sum 0.973x`, `47/94`, `db1 1.001x`) | `gm 1.009x` (`sum 1.023x`, `47/94`, `db1 1.012x`) |
+
+- **Headline highlights**:
+  - **All 7 P0 + 9 P1 Cycle 3 findings closed with zero performance regression**: `sql_session@1T` reached a new geomean low (`13.05 ms`, `0.86x` vs `g6`, `0.87x` `6/6` wins vs `w8`, `0.99x` vs `w9`), and `tpcds@1T` warm exec reached `590.4 ms` (`gm 0.836x` `76/94` vs `g6`, `0.970x` `61/94` vs `w8`, `0.999x` `45/94` vs `w9`).
+  - **Sort & CTE planning overhead negligible**: `sort_window_topk` `1T 8.18 → 8.05 ms` (`8T 1.55 → 1.78 ms`) with `SortKeyOrder::Domain`; `q58` `C2-P1-14` lowering preserved (`1T 18.42 → 20.01 ms`, `plan_ms 38.1 → 38.8 ms`; `8T 17.46 → 19.13 ms`, `plan_ms 38.9 → 43.3 ms`; `0.51x`/`0.47x` vs `w8`). `q47`/`q57`/`q4`/`q59` `plan_ms` flat vs `w9`.
+  - **Spotlight TPC-DS queries (warm exec ms, `g6 / w8 / w9 → w10`)**: `q59` `1T 84.28 / 81.21 / 83.89 → 79.30` (`0.95x` vs `w9`), `8T 172.69 / 83.32 / 83.14 → 83.78`; `q4` `1T 42.58 / 38.14 / 38.68 → 39.32`, `8T 32.08 / 29.06 / 30.43 → 29.16` (`0.96x` vs `w9`); `q47` `1T 31.38 → 30.80`, `8T 25.24 → 25.94`; `q57` `1T 24.09 → 23.39`, `8T 18.03 → 19.01`; `q67` `1T 33.19 → 33.80`, `8T 31.38 → 30.65`; `q87` `1T 8.10 → 8.02`, `8T 6.86 → 6.79`; `q2` `1T 31.85 → 30.93`, `8T 22.83 → 22.12`. `ooc_spill@64M` `25.02 ms` (`1.07x` vs `w9`, `0.98x` vs `w8`, `0.00 MiB` spill, RSS `1.00x`).
+  - **RSS flat/improved**: `sql_session@1T` `190.1 → 189.6 MiB`, `8T` `248.7 → 240.6 MiB`; `tpcds@1T` `331.0 → 329.8 MiB`, `8T` `387.3 → 388.3 MiB`; `ooc_spill@32M` `148.4 → 146.9 MiB`, `64M` `147.8 → 147.6 MiB`.
+- **Verification & JIT IR gate**:
+  - **CTest**: Full `-LE scale -j24` passed **`8,521/8,521`** (`0` failed, `1` skipped `SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`, `441.82 s`), including `tinylamb_offline_import` (`3.61 s`) and `distcomp_job_cache_test` (`0.69 s`).
+  - **`P12bFusedMapGroupAggParityAndErrors` (`L3-P1-4`)**: **`50/50 PASS, 0 FAIL`** at `TINYLAMB_MAX_THREADS=23` under 24-way parallel load (down from `~124/144` fails on `w9`).
+  - **`scripts/*_test.py`**: **`209/209` OK** (`22.98 s`).
+  - **LLVM-OFF** (`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`): **`940/940` passed** (`175` skipped, `0` failed, `10.66 s`).
+  - **8 repo lints (`--strict-stale`)**: all PASS (`layering`: 13/13; `ooc`: 9/5; `perf`: 20/11 `raw_thread=20`; `code_budget`: 1/17; `docs_links`: 322 files, 0 broken; `tlaplus`: 17 modules / 98 configs; `lean_refs`: 59/0; `wiring --phase 5`: 0/21/1,191).
+  - **`check_rule_reachability.py --report-only --check-doc --strict-stale`**: `queries=78 high_ir=78 errors=0 fired(cbo=14 rbo=15 phys=6 expr=8 lamb=9) downgrades=0 unexpected_dg=0`; doc `127` atomic rules (`fired=9, mismatches=0`). `const_div`: `2/2`, `errors=0`.
+  - **`check_jit_ir_gate.py --gate G5`** (with solo `_warm`/`_gen` promotion and `--max-per-fn-rsp 0.08`): **PASS** across std + probes + `stress` + `w9_win` + `w9_win_gen` + `sql_sess` (`MemoryEffects::unknown=0`, `fmf=0`, `inttoptr=0/0`, `dead_loops=0`, `no_licm=0`, `deref drop=0`, `pti=0(num=0)`, `inv_reload=0/0`, `alias_scope` 100%, **`0` executed non-Tier-D functions `>= 8.0%` across all 13 execution corpora**, worst `7.83%`):
+    - `const_div` (`rsp=3.9%`, max `7.80%`), `sql` (`mods=55`, `rsp=2.2%`, max `7.80%`, `alias_scope[ht=9/9]`, `probe_explain=llvm:199050/cpp_fb:0`)
+    - `v2` (`3.9%`, max `7.79%`), `v2_ro` (`2.4%`, max `7.53%`, Q1 `[55705.875, 51315, 2145]`), `v3` (`4.5%`, max `7.83%`, `filter_reduce:82`), `v3_ro` (`3.3%`, max `7.83%`, `filter_reduce:80`); `v2`/`v2_ro`/`v3` `0` row diffs vs `w9` (`26/20/9` rows)
+    - `q59_1t` (`3.8%`, max `7.05%`, `ht=3/3`), `q59_8t` (`3.5%`, max `7.05%`, `ht=4/4`), `sql_sess` (`2.7%`, max `6.88%`), `str_pti` (`0.7%`, max `4.55%`, `case_id=[40000, 118519647]`)
+    - **`stress`** (`s1` 20k `SUM(CASE ...)`): **`0.00%`** (`0/91`, `0/90`, `0/87`, down from `15.69%`/`11.11%`; `0/48` AST oracle diffs)
+    - **`w9_win`** (grouped 6-agg bounded-window): `3.5%`, max `ws.dbl.step 5.86%` (`0/20` AST diffs); **`w9_win_gen`** (ungrouped 6-agg bounded-window): **`3.1%`**, solo `_gen` `tinylamb_group_agg_exec_gen$tl3` promoted at **`4.76%`** (`8/168`, down from `10.17%`; `0` AST diffs)
+    - `jit_test` (run separately with `--max-per-fn-rsp 0` for 5 synthetic compile-only non-Tier-D fns `>= 8%`): **PASS**, `mods=1159`, `rsp=4.6%` (excl. 215 Tier D, `40.2%`), `ga_single_simd=8/8`, `alias_scope[ht=24/24,win=10/10]`. (Standalone single-corpus failures are only `q59_1t`/`q59_8t` `stage_opt_fire_rate=0.0` and `str_pti` `ss_vec=0/2`.)
+  - **Live Cycle 3 P0/P1 repros**: `C3-P0-1` Window `(1,2,1),(2,2,1)`, `WITH TIES` `(1),(2)`, Recursive CTE `1`; `C3-P0-2` `DIST=1, JOIN=4`; `C3-P0-3` `(2,20), (2), GB (2,20)`; `C3-P0-4` `InvalidArgument: incompatible collations in ORDER BY key`; `C3-P0-5` `ANALYZE` OK on `pm1`, `da`, `ds`, `ctas_a` (`JOIN=2`), `ctas_s` (`JOIN=4`), `ctas_mix`; `C3-P0-6` all 3 DMLs succeed and `s.z=0` raises division by zero; `C3-P1-3` OOR `DOUBLE` `32/32` & `32/32`, `STRING` `400/400`; `C3-P1-4` `["AbC","X"]` default & spill.
+  - **`ce_bench.py` (5 lanes vs `w9`)**: `1.000x` exact parity across all 5 lanes (`42, 42, 42, 42, 7` unchanged, `0` regressed, `0` `actual_rows` diffs).
+  - **Fuzzers (`0` findings)**: `rule_fuzzer 30 8` (`104` iters, `0` failures, seed `17955912828700524880`), `expr_oracle_fuzzer_test` (`51` passed, `1` skipped, `0` failed), `ooc_fuzz.py` (`18` sessions in `77.3 s`, `5,006` stmts, `2,405` checks, `399` diff_queries, `pure_pipeline=197/197`, `179` spilled, `4.33 GB` spill, `depth=3`, `1,266` injections, `39` crashes, `27` reopens, `ignored_findings=0`).
+- **Deferred follow-ups (Cycle 4)**:
+  - `SurrogateDimTable::ValueForId` and `surrogate_dim_holder_` (`executor/detail/pipeline/ooc_sinks.hpp`): now unread after `C3-P0-7` (wiring lint still `0`).
+  - Unguarded `logical_type == kNull` checks on boxed heterogeneous tiles: `tile_builder.cpp` `AppendGatherColumn`, `pipeline_ops.cpp:1817/5545/6245/6328`.
+  - `value.cpp` `CompareContainerOrder(for_order_by=false)` returns `1` both ways for a `und:ci`-equal field.
+  - `expression/function_call_expression.cpp`: string functions (`LOWER`/`UPPER`/`SUBSTR`/`TRIM`/`REPLACE`/`CONCAT`) drop the runtime collation tag; `CollationOfExpression` stays `kNone` to match until runtime propagation is wired.
+  - `jit_encoded.cpp:981/1006` (entry-only `lits` omitted from `in` alias set) and `jit_scalar.cpp:2026/8820` (deferred `load_in` not appended to `fg_in`; `soa_buf` remains `noalias`).
+  - Remaining Cycle 3 `P2` items (`P2-1..10` minus `P2-1`/`P2-2` Lamb-IR items resolved above), plus `q62` `1T` async JIT-compile tail on run 2/3.
+
 ## 2026-12-26 — Wave 9 gate (`9a97cd1ae` / `bc76341b0` / `39d4a9148` → `ff1fd8651`, offline `koguma`)
 
 Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`

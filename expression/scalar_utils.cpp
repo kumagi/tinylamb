@@ -395,7 +395,8 @@ bool EncodeCompileTree(  // NOLINT(misc-no-recursion)
           return false;
         }
       }
-      *encoder << value << value.Collation();
+      *encoder << value << value.Collation()
+               << expression->AsConstantValue().FromColumn();
       return true;
     }
     case TT::kBinaryExp: {
@@ -550,7 +551,7 @@ Expression FreezeScalarBindings(  // NOLINT(misc-no-recursion)
   if (expression->Type() == TT::kConstantValue) {
     if (const std::optional<Value> constant = TryReadConstantValue(expression);
         constant.has_value()) {
-      return ConstantValueExp(*constant);
+      return FoldedConstantExp(expression, *constant);
     }
     return expression;
   }

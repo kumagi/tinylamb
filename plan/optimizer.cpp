@@ -2432,10 +2432,10 @@ bool ScopeHasColCi(const ScopeMaps& sc, std::string_view name) {
 
 bool StmtMayReferenceOutside(  // NOLINT(misc-no-recursion)
     const SelectStatement& stmt, std::vector<ScopeMaps>* allowed_scopes,
-    TransactionContext& ctx, size_t depth);
+    const QueryData& q, TransactionContext& ctx, size_t depth);
 
 bool ExprSubqueriesMayReferenceOutside(  // NOLINT(misc-no-recursion)
-    const Expr& e, std::vector<ScopeMaps>* allowed_scopes,
+    const Expr& e, std::vector<ScopeMaps>* allowed_scopes, const QueryData& q,
     TransactionContext& ctx, size_t depth) {
   if (!e) {
     return false;
@@ -2443,20 +2443,21 @@ bool ExprSubqueriesMayReferenceOutside(  // NOLINT(misc-no-recursion)
   if (e->Type() == TT::kQueryExp) {
     const auto& qe = e->AsQueryExpression();
     if (qe.Test() && ExprSubqueriesMayReferenceOutside(
-                         qe.Test(), allowed_scopes, ctx, depth)) {
+                         qe.Test(), allowed_scopes, q, ctx, depth)) {
       return true;
     }
     return qe.Query() != nullptr &&
-           StmtMayReferenceOutside(*qe.Query(), allowed_scopes, ctx, depth + 1);
+           StmtMayReferenceOutside(*qe.Query(), allowed_scopes, q, ctx,
+                                   depth + 1);
   }
   return rg::any_of(ExpressionChildren(e), [&](const Expr& ch) {
-    return ExprSubqueriesMayReferenceOutside(ch, allowed_scopes, ctx, depth);
+    return ExprSubqueriesMayReferenceOutside(ch, allowed_scopes, q, ctx, depth);
   });
 }
 
 bool StmtMayReferenceOutside(  // NOLINT(misc-no-recursion)
     const SelectStatement& stmt, std::vector<ScopeMaps>* allowed_scopes,
-    TransactionContext& ctx, size_t depth) {
+    const QueryData& q, TransactionContext& ctx, size_t depth) {
   if (depth > kMaxDecorrelationDepth || !stmt.WithQueries().empty() ||
       !stmt.UnionAll().empty() || stmt.GetSetOperationTree() != nullptr ||
       stmt.IsGroupAll() || stmt.IsGroupByAll() ||
@@ -2468,7 +2469,8 @@ bool StmtMayReferenceOutside(  // NOLINT(misc-no-recursion)
     if (src.query != nullptr || src.unnest != nullptr ||
         src.sample.has_value() || src.vector_search.has_value() ||
         src.is_lateral || src.from_nested_join || !src.nested_sources.empty() ||
-        !src.using_columns.empty() || src.table.empty()) {
+        !src.using_columns.empty() || src.table.empty() ||
+        q.IsShadowedCte(src.table)) {
       return true;
     }
     const auto tbl = ctx.GetTable(src.table);
@@ -2513,7 +2515,7 @@ bool StmtMayReferenceOutside(  // NOLINT(misc-no-recursion)
       return false;
     }
     return !rg::all_of(e->TouchedColumns(), col_allowed) ||
-           ExprSubqueriesMayReferenceOutside(e, allowed_scopes, ctx, depth);
+           ExprSubqueriesMayReferenceOutside(e, allowed_scopes, q, ctx, depth);
   };
   if (expr_escapes(stmt.WhereClause()) || expr_escapes(stmt.Having()) ||
       expr_escapes(stmt.Qualify()) ||
@@ -2534,8 +2536,8 @@ bool StmtMayReferenceOutside(  // NOLINT(misc-no-recursion)
 enum class ConjClass : uint8_t { kInner, kCross, kReject };
 
 ConjClass ClassifySubConj(const Expr& c, const ScopeMaps& in,
-                          const ScopeMaps& out, TransactionContext& ctx,
-                          Expr* ok, Expr* ik) {
+                          const ScopeMaps& out, const QueryData& q,
+                          TransactionContext& ctx, Expr* ok, Expr* ik) {
   const auto res_op = [&](const Expr& op) {
     return (IsCol(op) && op->TouchedColumns().size() == 1)
                ? ResolveScoped(ColOf(op), in, out)
@@ -2559,7 +2561,7 @@ ConjClass ClassifySubConj(const Expr& c, const ScopeMaps& in,
   // before treating `c` as purely inner and detaching it onto a join RHS.
   if (ExpressionContainsQuery(c)) {
     std::vector<ScopeMaps> allowed{in};
-    if (ExprSubqueriesMayReferenceOutside(c, &allowed, ctx, 0)) {
+    if (ExprSubqueriesMayReferenceOutside(c, &allowed, q, ctx, 0)) {
       return ConjClass::kReject;
     }
   }
@@ -2573,8 +2575,10 @@ ConjClass ClassifySubConj(const Expr& c, const ScopeMaps& in,
 }
 
 // Lean proof: lean/TinylambOpt/Optimizer/WindowTopNDecorrelate.lean
+// `q` is the enclosing query: its shadowed CTE names must never resolve to
+// catalog tables.
 Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
-                               const Schema& outer_schema,
+                               const Schema& outer_schema, const QueryData& q,
                                TransactionContext& ctx) {
   Expr cur = conj;
   bool neg = false;
@@ -2625,7 +2629,8 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
         src.vector_search.has_value() || src.unnest != nullptr ||
         src.is_lateral || src.from_nested_join || !src.nested_sources.empty() ||
         !src.using_columns.empty() || src.join_type == JoinType::kLeft ||
-        src.join_type == JoinType::kRight || src.join_type == JoinType::kFull) {
+        src.join_type == JoinType::kRight || src.join_type == JoinType::kFull ||
+        q.IsShadowedCte(src.table)) {
       return nullopt;
     }
     const Str rel = src.alias.empty() ? src.table : src.alias;
@@ -2650,7 +2655,7 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
     for (const Expr& e : list) {
       Expr ok, ik;
       const ConjClass cc =
-          ClassifySubConj(e, inner_sc, outer_sc, ctx, &ok, &ik);
+          ClassifySubConj(e, inner_sc, outer_sc, q, ctx, &ok, &ik);
       if (cc == ConjClass::kReject) {
         if (!exists || ExpressionContainsQuery(e)) {
           return false;
@@ -2763,7 +2768,7 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
           !nsrc.nested_sources.empty() || !nsrc.using_columns.empty() ||
           nsrc.join_type == JoinType::kLeft ||
           nsrc.join_type == JoinType::kRight ||
-          nsrc.join_type == JoinType::kFull) {
+          nsrc.join_type == JoinType::kFull || q.IsShadowedCte(nsrc.table)) {
         return false;
       }
       const Str nrel = nsrc.alias.empty() ? nsrc.table : nsrc.alias;
@@ -9217,7 +9222,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     std::vector<std::pair<DecorrSpec, Expr>> cands;
     Exprs kept;
     for (const Expr& c : SplitConjuncts(pred)) {
-      if (auto spec = TryDecorrelate(c, outer_sc, in_sc, ctx)) {
+      if (auto spec = TryDecorrelate(c, outer_sc, in_sc, q, ctx)) {
         if (rg::none_of(cands, [&](const auto& e) {
               return SameDecorr(e.first, *spec) ||
                      SamePrintedExpression(e.second, c);
@@ -9567,6 +9572,14 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       }
       return cnt;
     };
+    // The leaf filter drops rows before every operator on the path above it, so
+    // (as in TryPushFilterOnce) each predicate it bypasses must be pure and
+    // non-throwing. Joins this pass inserted carry a non-throwing `pre_filter`
+    // over synthetic columns the memo does not know, so they are exempt.
+    const auto bypassable = [&](const normalize::LogicalNode& n) {
+      return !rd::HasPred(n.expr) || n.tag_hint.starts_with("usq_join:") ||
+             rd::SafePlannerPushdownExpression(memo, *n.expr.predicate);
+    };
     const auto find_preserved_leaf =
         [&](auto&& self, NodePtr& n, std::string_view rel, NodePtr** out_slot,
             size_t* matches) -> void {
@@ -9578,6 +9591,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           n->relations[0] == rel) {
         *out_slot = &n;
         ++(*matches);
+        return;
+      }
+      if (!bypassable(*n)) {
         return;
       }
       if (((op == Op::kJoin && n->expr.join_type == 0) ||
@@ -9755,11 +9771,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
             src.unnest != nullptr || src.sample.has_value() ||
             src.vector_search.has_value() || src.is_lateral ||
             src.from_nested_join || !src.nested_sources.empty() ||
-            !src.using_columns.empty() || src.join_condition != nullptr) {
+            !src.using_columns.empty() || src.join_condition != nullptr ||
+            q.IsShadowedCte(src.table)) {
           break;
         }
         std::vector<ScopeMaps> allowed_scopes;
-        if (StmtMayReferenceOutside(sub, &allowed_scopes, ctx, 0)) {
+        if (StmtMayReferenceOutside(sub, &allowed_scopes, q, ctx, 0)) {
           break;
         }
         auto tbl_or = ctx.GetTable(src.table);
@@ -10254,6 +10271,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       iq.from_ = spec.from;
       iq.aliases_ = spec.aliases;
       iq.where_ = And(spec.inner_conjs);
+      iq.shadowed_cte_names_ = q.shadowed_cte_names_;
       Cols seen;
       std::unordered_map<Str, Col> inner_col_map;
       const auto add_inner_col = [&](const Col& col) {

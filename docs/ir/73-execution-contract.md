@@ -419,7 +419,7 @@ PartitionState は常駐、分割済み、再読み込み中の三状態を持�
 | `OocDistinctSink` | `DistinctFlatIndex` + 予算上限付き int64 前段フィルタ / `RecursivePartitioner` | ワーカー別 `LocalBatchCache` | ワーカー別一意行統合またはパーティション葉セット公開 | `Finalize` の `workers_.clear()` 時 |
 | `OocSetOpCoordinator` | 照合順序対応キー + 出現回数（ALL）/ 存在（DISTINCT） | `OocSetOpCoordinator` + `LocalBatchCache` | 全入力消費後に `Finalize` で出力ソース公開 | 出力ソース完了・破棄時 |
 
-同じ左結合列で型と照合順序が一致する連続した `UNION DISTINCT` と、追加の右辺の比較型を固定できる連続した `EXCEPT DISTINCT` は、それぞれ一つの集合演算に束ねる。右辺の括弧や `INTERSECT` の優先順位を維持し、型が確定しないときは二項演算の境界を残す。
+同じ左結合列で連続した `UNION DISTINCT` は、枝の型や照合順序が異なっていても一つの集合演算に束ねるので、結果は枝の順序によらない。連続した `EXCEPT DISTINCT` は、型と照合順序が一致し、追加の右辺の比較型を固定できるときだけ束ね、型が確定しないときは二項演算の境界を残す。どちらも右辺の括弧と `INTERSECT` の優先順位を維持する。出力列の照合順序は、照合順序を持つ枝がすべて一致するときだけそれを引き継ぎ、`und:ci` と `binary` が混在すれば無指定とする。
 
 [集合演算](../../executor/detail/pipeline/ooc_setop_incsort_sink.cpp) は入力元の番号を検証した後、キーごとの件数を更新する。`UNION DISTINCT` は全入力を一組、`EXCEPT DISTINCT` は先頭と残りを二組にまとめ、常駐表と退避先で同じ組番号を使う。`INTERSECT` と重複数を必要とする演算では入力元ごとに数える。型が確定した整数・日付だけのキーは列ベクトルから直接照合し、既存のキーなら行に変換せず件数を増やす。メモリ不足やキーの型・照合順序の変更で常駐表から退避するとき、DISTINCT はキーと組番号の対ごとに一行、ALL は出現回数分を書き出す。退避後に型や照合順序が変われば最終的な比較規則で再分割する。
 

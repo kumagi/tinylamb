@@ -139,10 +139,10 @@ bool WinOrderEq(const vector<WindowOrderTerm>& a,
   });
 }
 void ForEachClauseExpr(const Stmt& s, auto&& fn) {
-  for (const Src& src : s.Sources()) {
+  ForEachSource(s.Sources(), [&](const Src& src) {
     fn(src.join_condition);
     fn(src.unnest);
-  }
+  });
   VisitStatementClauses(s, fn);
 }
 struct MappedClauses {
@@ -363,11 +363,11 @@ void CountCteRefsImpl(  // NOLINT(misc-no-recursion)
     active = &unshadowed;
   }
   if (!active->empty()) {
-    for (const Src& src : s.Sources()) {
+    ForEachSource(s.Sources(), [&](const Src& src) {
       if (!src.table.empty() && active->contains(src.table)) {
         (*counts)[src.table]++;
       }
-    }
+    });
     ForEachClauseExpr(s, [&](const Expr& e) {
       VisitExpressionQueryNodes(e, [&](const Stmt* q) {
         CountCteRefsImpl(*q, *active, counts, false);
@@ -407,25 +407,19 @@ CteRefSite FindSingleCteRef(Stmt* root, const Str& name) {
       }
       return;
     }
-    for (auto& src : const_cast<vector<Src>&>(cur->Sources())) {
+    ForEachSource(cur->Sources(), [&](const Src& src) {
       if (src.table == name) {
-        res = {.source = &src, .in_map_body = in_map};
+        res = {.source = const_cast<Src*>(&src), .in_map_body = in_map};
         ++matches;
       }
-      if (src.query) {
-        self(self, src.query.get(), in_map, false);
-      }
-    }
+    });
     VisitStatementClauses(*cur, [&](const Expr& e) {
       VisitExpressionQueryNodes(e, [&](const Stmt* q) {
         self(self, const_cast<Stmt*>(q), in_map, false);
       });
     });
     ForEachDirectChildStatement(*cur, false, [&](const Stmt& ch) {
-      if (rg::none_of(cur->Sources(),
-                      [&](const Src& s) { return s.query.get() == &ch; })) {
-        self(self, const_cast<Stmt*>(&ch), in_map, false);
-      }
+      self(self, const_cast<Stmt*>(&ch), in_map, false);
     });
     for (const auto& [_, body] : cur->WithQueries()) {
       self(self, body.get(), true, false);
@@ -638,13 +632,12 @@ bool ExprUsesPreparedValues(const Expr& e) {  // NOLINT(misc-no-recursion)
   return rg::any_of(ExpressionChildren(e), ExprUsesPreparedValues);
 }
 bool StmtUsesPreparedValues(const Stmt& s) {  // NOLINT(misc-no-recursion)
-  if (StmtOwnClausesHaveParam(s) || rg::any_of(s.Sources(), [](const Src& src) {
-        return ExprUsesPreparedValues(src.join_condition) ||
-               ExprUsesPreparedValues(src.unnest);
-      })) {
+  bool found = false;
+  ForEachClauseExpr(
+      s, [&](const Expr& e) { found = found || ExprUsesPreparedValues(e); });
+  if (found) {
     return true;
   }
-  bool found = false;
   ForEachDirectChildStatement(s, true, [&](const Stmt& c) {
     found = found || StmtUsesPreparedValues(c);
   });
@@ -1054,21 +1047,22 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
     if (i == index) {
       continue;
     }
-    const auto& sib = sources[i];
-    if (sib.query) {
-      for (const auto& it : sib.query->SelectList()) {
-        if (!it.name.empty()) {
-          sibling_cols.insert(Low(it.name));
+    ForEachSource({sources[i]}, [&](const Src& sib) {
+      if (sib.query) {
+        for (const auto& it : sib.query->SelectList()) {
+          if (!it.name.empty()) {
+            sibling_cols.insert(Low(it.name));
+          }
+        }
+      } else if (!sib.table.empty()) {
+        if (auto st = ctx.GetTable(sib.table); st.HasValue()) {
+          const auto& sc = st.Value()->GetSchema();
+          for (size_t c = 0; c < sc.ColumnCount(); ++c) {
+            sibling_cols.insert(Low(sc.GetColumn(c).Name().name));
+          }
         }
       }
-    } else if (!sib.table.empty()) {
-      if (auto st = ctx.GetTable(sib.table); st.HasValue()) {
-        const auto& sc = st.Value()->GetSchema();
-        for (size_t c = 0; c < sc.ColumnCount(); ++c) {
-          sibling_cols.insert(Low(sc.GetColumn(c).Name().name));
-        }
-      }
-    }
+    });
   }
   auto has_hazard = [&](const Expr& e, bool is_qualify) {
     return AnyExpressionNode(e, [&](const Expr& n) {
@@ -1477,11 +1471,11 @@ namespace {
 size_t CountNestedCteRefs(  // NOLINT(misc-no-recursion)
     const Stmt& s, const Str& name, bool own, bool with) {
   size_t cnt = 0;
-  for (const auto& src : s.Sources()) {
+  ForEachSource(s.Sources(), [&](const Src& src) {
     if (own && !src.query && !src.unnest && src.table == name) {
       ++cnt;
     }
-  }
+  });
   ForEachClauseExpr(s, [&](const Expr& e) {
     VisitExpressionQueryNodes(e, [&](const Stmt* q) {
       cnt += CountNestedCteRefs(*q, name, true, true);
@@ -3625,11 +3619,11 @@ bool WalkScopedLeaves(  // NOLINT(misc-no-recursion)
                    ctes[n] = b;
                  }
                }
-               for (const auto& src : leaf->Sources()) {
+               ForEachSource(leaf->Sources(), [&](const Src& src) {
                  if (src.query && !src.is_lateral) {
                    lc |= WalkScopedLeaves(src.query.get(), ctes, vis, on_leaf);
                  }
-               }
+               });
                return on_leaf(leaf, ctes) || lc;
              }) ||
          ch;

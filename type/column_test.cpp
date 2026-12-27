@@ -612,4 +612,85 @@ TEST(ColumnTest, NativeTemporalColumnsRoundTripAndRejectInvalidMetadata) {
   EXPECT_EQ(parsed_st->NestedColumns()[1].Type(), ValueType::kDatetime);
 }
 
+TEST(ColumnTest, DeclaredCollationReplacesTheOneTheValueCarries) {
+  constexpr uint8_t kCi = 2;
+  Column plain("p", ValueType::kVarChar);
+  Column ci("c", ValueType::kVarChar);
+  ci.SetCollation(kCi);
+  Column strct("s", ValueType::kStruct);
+  ASSERT_SUCCESS(strct.SetNestedColumns({plain, ci}));
+  Column elem("", ValueType::kVarChar);
+  const Column array = NestedArrayColumn("a", elem);
+  const Value tagged = Value("Ab").WithCollation(kCi);
+  Value to_plain = tagged;
+  Value to_ci("Ab");
+  Value to_struct = Value::Struct({{"p", tagged}, {"c", Value("Ab")}});
+  Value to_array = Value::Array({tagged, Value()}, "STRING");
+  Value json = Value("{}").WithJson();
+
+  ASSERT_SUCCESS(plain.ValidateAndCoerceValue(&to_plain));
+  ASSERT_SUCCESS(ci.ValidateAndCoerceValue(&to_ci));
+  ASSERT_SUCCESS(strct.ValidateAndCoerceValue(&to_struct));
+  ASSERT_SUCCESS(array.ValidateAndCoerceValue(&to_array));
+  ASSERT_SUCCESS(ci.ValidateAndCoerceValue(&json));
+
+  EXPECT_EQ(to_plain.Collation(), 0);
+  EXPECT_EQ(to_ci.Collation(), kCi);
+  EXPECT_EQ(to_struct.StructFields()[0].second.Collation(), 0);
+  EXPECT_EQ(to_struct.StructFields()[1].second.Collation(), kCi);
+  EXPECT_EQ(to_array.ArrayElements()[0].Collation(), 0);
+  EXPECT_TRUE(to_array.ArrayElements()[1].IsNull());
+  EXPECT_TRUE(json.IsJson());
+}
+
+TEST(ColumnTest, UndeclaredContainersDropNestedCollations) {
+  const Column strct("s", ValueType::kStruct);
+  const Column array("a", ValueType::kArray);
+  const Value ci = Value("Ab").WithCollation(2);
+  const Value json = Value("{}").WithJson();
+  const auto nest = [](Value v, size_t levels) {
+    for (size_t i = 0; i < levels; ++i) {
+      v = Value::Struct({{"f", std::move(v)}});
+    }
+    return v;
+  };
+  Value fields = Value::Struct({{"c", ci},
+                                {"n", Value()},
+                                {"j", json},
+                                {"a", Value::Array({Value(), ci}, "STRING")}});
+  Value elements = Value::Array(
+      {Value::Struct({{"c", Value("x").WithCollation(1)}, {"n", Value(1)}}),
+       Value()},
+      "STRUCT<STRING, INT64>");
+  Value untagged = Value::Struct({{"u", Value(int64_t{1}).WithUnsigned()}});
+  Value deepest = nest(ci, Value::kMaxArrayNestingDepth);
+  Value too_deep = nest(ci, Value::kMaxArrayNestingDepth + 1);
+
+  ASSERT_SUCCESS(strct.ValidateAndCoerceValue(&fields));
+  ASSERT_SUCCESS(array.ValidateAndCoerceValue(&elements));
+  ASSERT_SUCCESS(strct.ValidateAndCoerceValue(&untagged));
+  ASSERT_SUCCESS(strct.ValidateAndCoerceValue(&deepest));
+  const Status refused = strct.ValidateAndCoerceValue(&too_deep);
+
+  const auto& parts = fields.StructFields();
+  EXPECT_EQ(parts[0].first, "c");
+  EXPECT_EQ(parts[0].second, Value("Ab"));
+  EXPECT_EQ(parts[0].second.Collation(), 0);
+  EXPECT_TRUE(parts[1].second.IsNull());
+  EXPECT_TRUE(parts[2].second.IsJson());
+  EXPECT_TRUE(parts[3].second.ArrayElements()[0].IsNull());
+  EXPECT_EQ(parts[3].second.ArrayElements()[1].Collation(), 0);
+  EXPECT_EQ(elements.ArrayElementSqlType(), "STRUCT<STRING, INT64>");
+  EXPECT_EQ(elements.ArrayElements()[0].StructFields()[0].second.Collation(),
+            0);
+  EXPECT_TRUE(elements.ArrayElements()[1].IsNull());
+  EXPECT_TRUE(untagged.StructFields()[0].second.IsUnsigned());
+  const Value* leaf = &deepest;
+  while (leaf->IsStruct()) {
+    leaf = &leaf->StructFields()[0].second;
+  }
+  EXPECT_EQ(leaf->Collation(), 0);
+  EXPECT_EQ(refused, Status::kTooBigData);
+}
+
 }  // namespace tinylamb

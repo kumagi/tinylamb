@@ -132,15 +132,6 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
                   : u.LShr(word, bit_off);
   return u.And(sh, u.I64((uint64_t{1} << w) - 1ULL));
 }
-SsaLane EmitDictionaryLookup(IrUnit& u, Val* dict, Val* size, Val* code,
-                             Val* missing, bool big_endian, Val** err_io) {
-  Val* ok = u.Ult(code, size);
-  *err_io = u.Or(*err_io, u.And(u.Not(missing), u.Not(ok)));
-  Val* bits = u.LoadAt(u.i64, dict, u.Sel(ok, code, u.I64(0)), 1);
-  if (big_endian != (std::endian::native == std::endian::big))
-    bits = u.b.CreateCall(u.Intrinsic(Intr::bswap, {u.i64}), {bits});
-  return {bits, missing};
-}
 // U4d operator core: every helper derives its integer, mask, and constant types
 // from its operands, so one definition lowers a scalar lane, `<W x i64>`, and
 // narrow `<W x i8/i16/i32>` groups alike.
@@ -1172,17 +1163,6 @@ SsaLane EmitCaseLut(IrUnit& u, const LambScalar::CaseLutView& h,
       u.Ne(u.And(u.LShr(LaneC(key.bits, nm), safe_idx), LaneC(key.bits, 1)),
            LaneC(key.bits, 0));
   return {out_v, out_n, false};
-}
-
-Val* EmitHorizontalSum128(IrUnit& u, Val* lo, Val* hi, unsigned width) {
-  auto at = [&](Val* v, unsigned k) {
-    return width > 1U ? u.b.CreateExtractElement(v, u.I64(k)) : v;
-  };
-  Val* sum = CInt(u.i128, 0);
-  for (unsigned k = 0; k < width; ++k) {
-    sum = u.Add(sum, EmitPackI128(u, at(lo, k), at(hi, k), /*sext_hi=*/true));
-  }
-  return sum;
 }
 
 Val* EmitHorizontalExtreme(IrUnit& u, JitStageAggKind kind, Val* v,
@@ -2243,30 +2223,6 @@ Val* EmitBitPackedCode(IrUnit& u, Val* base, Val* row, uint8_t bits,
                u.I64(bits == 64U ? ~uint64_t{0} : (uint64_t{1} << bits) - 1U));
 }
 
-// Frame-of-reference values `ref + code * stride` in `elem` lanes. Densely
-// packed widths that are not byte-aligned support one lane only.
-Val* EmitForBpLanes(IrUnit& u, const StageProgram::EncodedReadSpec& spec,
-                    Val* data, Val* ref, Val* stride, Val* row, unsigned width,
-                    Ty* elem) {
-  const uint8_t bits = spec.width_spec;
-  auto splat = [&](Val* v) -> Val* {
-    v = Trunc(u, v, elem);
-    return width > 1U ? Splat(u, width, v) : v;
-  };
-  if (bits == 0U) return splat(ref);
-  Val* code = nullptr;
-  if (spec.fastlanes && bits != 32U && bits != 64U) {
-    code = EmitFastLanesCodes(u, data, row, u.I64(bits), bits <= 31U, width);
-  } else if (IsByteAlignedWidth(bits)) {
-    code = EmitByteAlignedCodes(u, data, row, bits, width, spec.msb_first);
-  } else {
-    CHECK_MSG(width == 1U, "dense bit-packed codes are read one at a time");
-    code = EmitBitPackedCode(u, data, row, bits, spec.msb_first);
-  }
-  code = u.b.CreateZExtOrTrunc(code, LaneTy(code, elem));
-  return u.Add(splat(ref), u.Mul(code, splat(stride)));
-}
-
 // ---- Shared frame evaluator ------------------------------------------------
 
 extern "C" TINYLAMB_JIT_HELPER_CC uint64_t
@@ -2340,78 +2296,28 @@ K5bWindowState EmitK5bWindowStep(IrUnit& u, unsigned W, Val* bits, Val* keep,
   };
 }
 
-K5bWindowState EmitK5bWindow3Step(IrUnit& u, unsigned W, Val* bits, Val* keep,
-                                  Val* w0_i64, const K5bWindowState& st) {
-  return EmitK5bWindowStep(u, W, bits, keep, w0_i64, st, /*two_limb=*/false,
-                           /*split_oow=*/false);
-}
-
-// Adds one K5b window to `dst`; branches to `oom_bb` on allocation failure.
-void EmitExactAddWindow(IrUnit& u, LFn* fn, Val* dst, Val* w0, Val* l0, Val* l1,
-                        Val* l2, Val* flags, BB* oom_bb) {
-  const auto exact_mem =
-      HelperMemoryEffects(MR::ModRef, MR::ModRef, MR::ModRef);
-  auto* callee = u.DeclareHelper("TinylambExactAddWindow3", u.i64,
-                                 {u.ptr, u.i32, u.i64, u.i64, u.i64, u.i32},
-                                 exact_mem, {}, {0}, false, true);
-  Val* ok =
-      u.b.CreateCall(callee, {dst, Trunc(u, w0, u.i32), l0, l1, l2, flags});
-  BB* added = u.BB(fn, "k5b.added");
-  CBr(u, u.Eq(ok, u.I64(0)), oom_bb, added, u.UnlikelyWeights());
-  SetIP(u, added);
-}
-
-// Emits tile-end flush for K5b window state: when `oow == 0 && seen != 0`,
-// calls `TinylambExactAddWindow3(dst, w0, l0, l1, l2, flags)`; when
-// `oow != 0`, invokes `emit_replay()` (calling `TinylambExactAddBits` without
-// committing `l0..l2` so there is zero double-add). Branches to `oom_bb` on
-
-// Strict `a` beats `b` for MIN/MAX over raw 64-bit lanes. Doubles compare
-// ordered, so the first-seen zero sign survives {-0.0, +0.0} ties.
-Val* EmitExtremeBetter(IrUnit& u, JitStageAggKind kind, Val* a, Val* b) {
-  if (kind == Agg::kMinInt64) return u.Slt(a, b);
-  if (kind == Agg::kMaxInt64) return u.Sgt(a, b);
-  Ty* f64 = u.b.getDoubleTy();
-  Val *af = BCast(u, a, f64), *bf = BCast(u, b, f64);
-  return kind == Agg::kMinDouble ? u.b.CreateFCmpOLT(af, bf)
-                                 : u.b.CreateFCmpOGT(af, bf);
-}
-// Knuth TwoSum step of an inline-lazy SUM(DOUBLE): the raw bits of `cur + x`
-// (or `x` when `is_empty`), and whether they are finite and exact.
+// Ordered `(x - x) == 0.0` holds iff `x` is finite, keeping the check in FP
+// registers without an `@llvm.fabs` declaration or `0x7FF0000000000000` GPR.
 Val* EmitIsFiniteBits(IrUnit& u, Val* bits) {
-  // Ordered `(x - x) == 0.0` holds iff `x` is finite, keeping the check in FP
-  // registers without an `@llvm.fabs` declaration or `0x7FF0000000000000` GPR.
   Ty* fty = LaneTy(bits, u.b.getDoubleTy());
   Val* fv = BCast(u, bits, fty);
   return u.b.CreateFCmpOEQ(u.b.CreateFSub(fv, fv),
                            llvm::ConstantFP::get(fty, 0.0));
 }
-pair<Val*, Val*> EmitInlineSumStep(IrUnit& u, Val* cur, Val* x, Val* is_empty) {
-  Ty* f64 = u.b.getDoubleTy();
-  Val *cur_f = BCast(u, cur, f64), *x_f = BCast(u, x, f64);
-  Val* sum = u.b.CreateFAdd(cur_f, x_f);
-  Val* bb = u.b.CreateFSub(sum, cur_f);
-  Val* err = u.b.CreateFAdd(u.b.CreateFSub(cur_f, u.b.CreateFSub(sum, bb)),
-                            u.b.CreateFSub(x_f, bb));
-  Val* exact = u.b.CreateFCmpOEQ(err, llvm::ConstantFP::get(f64, 0.0));
-  Val* bits = BCast(u, sum, u.i64);
-  if (is_empty != nullptr) {
-    bits = u.Sel(is_empty, x, bits);
-    exact = LOr(u, is_empty, exact);
-  }
-  return {bits, LAnd(u, EmitIsFiniteBits(u, bits), exact)};
-}
 
 // kHash: canonical K14 `HashInt64(key, 0)` == SplitMix64Finalizer(key).
+// Lane-polymorphic: emits identical SplitMix64 finalizer for both scalar `i64`
+// and fixed-width SIMD `<W x i64>` vectors (A4-1).
 Val* EmitHashInt64(IrUnit& u, Val* k) {
-  Val* z = u.Mul(u.Xor(k, u.LShr(k, u.I64(30))), u.I64(0xBF58476D1CE4E5B9ULL));
-  z = u.Mul(u.Xor(z, u.LShr(z, u.I64(27))), u.I64(0x94D049BB133111EBULL));
-  return u.Xor(z, u.LShr(z, u.I64(31)));
+  Val* z =
+      u.Mul(u.Xor(k, u.LShr(k, LaneC(k, 30))), LaneC(k, 0xBF58476D1CE4E5B9ULL));
+  z = u.Mul(u.Xor(z, u.LShr(z, LaneC(k, 27))), LaneC(k, 0x94D049BB133111EBULL));
+  return u.Xor(z, u.LShr(z, LaneC(k, 31)));
 }
-// Matches `HashCombine64` in `common/hash.hpp`.
+// Matches `HashCombine64` in `common/hash.hpp` (scalar or `<W x i64>` SIMD).
 Val* EmitHashCombine64(IrUnit& u, Val* h1, Val* h2) {
-  Val* mix = u.Add(u.Add(h2, u.I64(0x9E3779B97F4A7C15ULL)),
-                   u.Add(u.Shl(h1, u.I64(6)), u.LShr(h1, u.I64(2))));
+  Val* mix = u.Add(u.Add(h2, LaneC(h1, 0x9E3779B97F4A7C15ULL)),
+                   u.Add(u.Shl(h1, LaneC(h1, 6)), u.LShr(h1, LaneC(h1, 2))));
   return u.Xor(h1, mix);
 }
 // `&base[index]` for the 16-byte slot/entry records, plus `off` bytes.
@@ -2426,267 +2332,6 @@ void CodegenBuilder::EmitBailIf(LFn* fn, Val* bad, BB* bail_bb,
   CBr(u, bad->getType()->isVectorTy() ? OrRed(u, bad) : bad, bail_bb, ok,
       u.UnlikelyWeights());
   SetIP(u, ok);
-}
-
-void CodegenBuilder::EmitSoaCheckAndWindow(
-    LFn* fn, unsigned width, const SoaAggSlot& sl, JitStageAggKind kind,
-    Val* valid, Val* raw, Val* w0, BB* bail_bb, const char* ord_tag,
-    const char* win_tag, K5bWindowState* out_k5b, Val** out_meta) {
-  if (AggStateLayout::IsDoubleExtreme(kind)) {
-    Val* f = BCast(u, raw, LaneTy(raw, u.b.getDoubleTy()));
-    Val* nan = u.b.CreateFCmpUNO(f, f);
-    EmitBailIf(fn, valid ? u.And(valid, nan) : nan, bail_bb, ord_tag);
-  } else if (sl.window_sum) {
-    const K5bWindowState zero = MakeZeroK5bState(u, width);
-    *out_k5b = EmitK5bWindow3Step(u, width, raw,
-                                  valid ? valid : u.Not(zero.seen), w0, zero);
-    EmitBailIf(fn, out_k5b->oow, bail_bb, win_tag);
-    *out_meta =
-        u.Or(LaneZ(u, out_k5b->seen, raw),
-             u.Sel(out_k5b->nnz, LaneC(raw, uint64_t{1} << 32), LaneC(raw, 0)));
-  }
-}
-
-void CodegenBuilder::EmitSoaSlotUpdate(LFn* fn, Val* group,
-                                       const SoaAggSlot& sl,
-                                       JitStageAggKind kind, Val* valid,
-                                       Val* raw, const K5bWindowState* k5b,
-                                       Val* k5b_meta, BB* bail_bb,
-                                       const char* tag) {
-  auto word = [&](size_t w) { return Gep(u, u.i64, group, u.I64(sl.off + w)); };
-  auto bump = [&](size_t w, Val* d) {
-    Val* p = word(w);
-    u.Store(u.Add(u.Load(u.i64, p), d), p);
-  };
-  if (sl.window_sum) {
-    bump(0, k5b->l0);
-    bump(1, k5b->l1);
-    bump(2, k5b->l2);
-    bump(3, k5b_meta);
-    return;
-  }
-  if (sl.inline_sum) {
-    BB* done = valid ? u.BB(fn, string(tag) + ".d") : nullptr;
-    if (valid) {
-      BB* add = u.BB(fn, tag);
-      CBr(u, valid, add, done, u.LikelyWeights());
-      SetIP(u, add);
-    }
-    const auto [sum, exact] =
-        EmitInlineSumStep(u, u.Load(u.i64, word(0)), raw, nullptr);
-    EmitBailIf(fn, u.Not(exact), bail_bb, (string(tag) + ".ok").c_str());
-    u.Store(sum, word(0));
-    bump(3, u.I64(1));
-    if (done != nullptr) {
-      Br(u, done);
-      SetIP(u, done);
-    }
-    return;
-  }
-  if (kind == Agg::kSumInt64) {
-    Val* p = word(0);
-    const llvm::Align kAlign(alignof(int64_t));
-    Val* sum =
-        u.Add(u.b.CreateAlignedLoad(u.i128, p, kAlign),
-              SExt(u, valid ? u.Sel(valid, raw, u.I64(0)) : raw, u.i128));
-    u.b.CreateAlignedStore(sum, p, kAlign);
-  } else if (IsAggExtreme(kind)) {
-    Val* cur = u.Load(u.i64, word(0));
-    Val* take = u.Or(u.Eq(u.Load(u.i64, word(1)), u.I64(0)),
-                     EmitExtremeBetter(u, kind, raw, cur));
-    u.Store(u.Sel(valid ? u.And(valid, take) : take, raw, cur), word(0));
-  }
-  bump(sl.count_word, valid ? u.Z64(valid) : u.I64(1));
-}
-
-void CodegenBuilder::EmitMissRowAppend(LFn* fn, Val* row_idx, Val* miss_rows,
-                                       Val* miss_count, Val* miss_cap,
-                                       BB* bail_bb, BB* cont_bb,
-                                       const char* tag) {
-  Val* mc = u.Load(u.i32, miss_count);
-  Val* mc64 = u.Z64(mc);
-  EmitBailIf(fn,
-             u.Or(Uge(u, mc64, miss_cap),
-                  u.b.CreateICmpUGT(row_idx, u.I64(UINT16_MAX))),
-             bail_bb, tag);
-  u.Store(Trunc(u, row_idx, u.i16), Gep(u, u.i16, miss_rows, mc64));
-  u.Store(u.Add(mc, u.I32(1)), miss_count);
-  Br(u, cont_bb);
-}
-
-Val* CodegenBuilder::EmitFlatAoS16Lookup(LFn* fn, Val* table, Val* mask,
-                                         Val* key, Val* start,
-                                         bool check_wrap) {
-  static_assert(sizeof(FlatAoS16Slot) == 16 &&
-                offsetof(FlatAoS16Slot, key) == 0 &&
-                offsetof(FlatAoS16Slot, head) == 8);
-  constexpr uint64_t kEmpty = FlatAoS16Slot::kEmpty;
-  BB* pre = CurBB(u);
-  BB* slot = u.BB(fn, "htp.slot");
-  BB* check = u.BB(fn, "htp.key");
-  BB* next = u.BB(fn, "htp.next");
-  BB* done = u.BB(fn, "htp.done");
-  Br(u, slot);
-  SetIP(u, slot);
-  auto* pos = u.b.CreatePHI(u.i64, 2, "htp.pos");
-  pos->addIncoming(start, pre);
-  Val* head = u.Load(u.i64, EmitRecord16(u, table, pos, 8), 8);
-  CBr(u, u.Eq(head, u.I64(kEmpty)), done, check,
-      check_wrap ? nullptr : u.UnlikelyWeights());
-  SetIP(u, check);
-  CBr(u, u.Eq(u.Load(u.i64, EmitRecord16(u, table, pos), 16), key), done, next,
-      check_wrap ? nullptr : u.LikelyWeights());
-  SetIP(u, next);
-  Val* wrapped = u.And(u.Add(pos, u.I64(1)), mask);
-  pos->addIncoming(wrapped, next);
-  if (check_wrap) {
-    CBr(u, u.Eq(wrapped, start), done, slot, u.UnlikelyWeights());
-  } else {
-    Br(u, slot);
-  }
-  SetIP(u, done);
-  auto* res = u.b.CreatePHI(u.i64, check_wrap ? 3 : 2, "htp.res");
-  res->addIncoming(u.I64(kEmpty), slot);
-  res->addIncoming(head, check);
-  if (check_wrap) res->addIncoming(u.I64(kEmpty), next);
-  return res;
-}
-
-Val* CodegenBuilder::EmitHtLookupScalar(LFn* fn, StageProgram::HtLayout layout,
-                                        Val* table, Val* p0, Val* p1, Val* key,
-                                        Val* start_hash, bool inbounds,
-                                        bool check_wrap) {
-  constexpr uint64_t kEmpty = FlatAoS16Slot::kEmpty;
-  static_assert(kEmpty == ~uint64_t{0});
-  using Layout = StageProgram::HtLayout;
-  auto in_span = [&](auto&& load) -> Val* {
-    Val* slot = u.Sub(key, p0);
-    return u.IfElse(
-        u.Ule(slot, p1), "htp.in", [&]() -> Val* { return load(slot); },
-        [&]() -> Val* { return u.I64(kEmpty); });
-  };
-  switch (layout) {
-    case Layout::kFlatAoS16:
-      return EmitFlatAoS16Lookup(fn, table, p0, key, start_hash, check_wrap);
-    case Layout::kDirectArray:
-      return in_span([&](Val* slot) -> Val* {
-        Val* head = u.LoadAt(u.i32, table, slot, alignof(uint32_t), inbounds);
-        return SExt(u, head, u.i64);
-      });
-    case Layout::kBitset:
-      return in_span([&](Val* slot) -> Val* {
-        return u.Sel(IsNull(table, slot, nullptr, nullptr, inbounds), u.I64(0),
-                     u.I64(kEmpty));
-      });
-    case Layout::kSingleton:
-      return u.Sel(u.Eq(key, p0), p1 != nullptr ? p1 : u.I64(0), u.I64(kEmpty));
-    case Layout::kSwiss16:
-      return u.I64(kEmpty);
-  }
-  return u.I64(kEmpty);
-}
-
-void CodegenBuilder::EmitSoaInitLoop(LFn* fn, Val* num_groups, Val* soa_buf,
-                                     Val* state_buf,
-                                     const AggStateLayout& layout,
-                                     span<const JitGroupAggSpec> specs,
-                                     span<const SoaAggSlot> slots,
-                                     size_t stride, unsigned W) {
-  EmitLoopRegion<1U>(
-      fn, u.I64(0), num_groups, {}, "soa.z",
-      [&](Val* g, const auto&) -> vector<Val*> {
-        Val* p = Gep(u, u.i64, soa_buf, u.Mul(g, u.I64(stride)));
-        for (size_t w = 0; w < stride;) {
-          const size_t n = std::min<size_t>(W, std::bit_floor(stride - w));
-          Ty* ty = n > 1U ? VecTy(u.i64, n) : u.i64;
-          u.b.CreateAlignedStore(llvm::Constant::getNullValue(ty),
-                                 Gep(u, u.i64, p, u.I64(w)),
-                                 llvm::Align(alignof(int64_t)));
-          w += n;
-        }
-        const AggRecordIr rec{
-            u, layout,
-            Gep(u, u.i8, state_buf, u.Mul(g, u.I64(layout.record_bytes)))};
-        for (size_t a = 0; a < specs.size(); ++a) {
-          if (!slots[a].inline_sum) continue;
-          const auto& f = layout.fields[a];
-          Val* empty =
-              rec.Empty(f, rec.Tag(f),
-                        f.has_count ? rec.Load64(f.count_offset) : nullptr);
-          u.Store(u.Sel(empty, u.I64(0x8000000000000000ULL),
-                        rec.Load64(f.value_offset)),
-                  Gep(u, u.i64, p, u.I64(slots[a].off)));
-        }
-        return {};
-      });
-}
-
-void CodegenBuilder::EmitSoaCommitLoop(LFn* fn, Val* num_groups, Val* soa_buf,
-                                       Val* state_buf,
-                                       const AggStateLayout& layout,
-                                       span<const JitGroupAggSpec> specs,
-                                       span<const SoaAggSlot> slots,
-                                       size_t stride, Val* w0_per_agg,
-                                       Val* col_scales_ptr, BB* oom_bb) {
-  EmitLoopRegion<1U>(
-      fn, u.I64(0), num_groups, {}, "soa.cm",
-      [&](Val* g, const auto&) -> vector<Val*> {
-        Val* scratch = Gep(u, u.i64, soa_buf, u.Mul(g, u.I64(stride)));
-        const AggRecordIr rec{
-            u, layout,
-            Gep(u, u.i8, state_buf, u.Mul(g, u.I64(layout.record_bytes)))};
-        for (size_t a = 0; a < specs.size(); ++a) {
-          const auto& f = layout.fields[a];
-          const JitStageAggKind kind = specs[a].kind;
-          auto word = [&](size_t w) {
-            return u.LoadAt(u.i64, scratch, u.I64(slots[a].off + w));
-          };
-          Val* meta = word(slots[a].count_word);
-          Val* rows =
-              slots[a].window_sum ? u.And(meta, u.I64(UINT32_MAX)) : meta;
-          Val* prior_count = nullptr;
-          if (f.has_count) {
-            prior_count = rec.Load64(f.count_offset);
-            u.Store(u.Add(prior_count, rows), rec.At(f.count_offset));
-          }
-          if (!ReadsAggValue(kind)) continue;
-          BB* act = u.BB(fn, "soa.cm.act");
-          BB* next = u.BB(fn, "soa.cm.nx");
-          CBr(u, u.Ne(rows, u.I64(0)), act, next, u.LikelyWeights());
-          SetIP(u, act);
-          if (slots[a].inline_sum) {
-            rec.StoreInlineSum(f, word(0));
-          } else if (slots[a].window_sum) {
-            Val* flags =
-                u.Or(u.I32(ExactF64Sum::kFlagSeen),
-                     u.Sel(u.Ne(u.LShr(meta, u.I64(32)), u.I64(0)),
-                           u.I32(ExactF64Sum::kFlagNonNegativeZero), u.I32(0)));
-            Val* w0_val = u.LoadAt(u.i64, w0_per_agg, u.I64(a));
-            EmitExactAddWindow(u, fn, u.Load(u.ptr, rec.At(f.value_offset)),
-                               w0_val, word(0), word(1), word(2), flags,
-                               oom_bb);
-            rec.MarkNonEmpty(f, BTrue(u));
-          } else {
-            Val* tag = rec.Tag(f);
-            Val* first = rec.Empty(f, tag, prior_count);
-            const bool is_sum = kind == Agg::kSumInt64;
-            Val* payload =
-                is_sum
-                    ? u.b.CreateAlignedLoad(
-                          u.i128, Gep(u, u.i64, scratch, u.I64(slots[a].off)),
-                          llvm::Align(alignof(int64_t)))
-                    : word(0);
-            Val* in_sc = (is_sum && IsDec64SumSpec(specs[a]))
-                             ? u.LoadAt(u.i8, col_scales_ptr, u.I64(a))
-                             : nullptr;
-            rec.StoreSumOrExtreme(f, specs[a], payload, nullptr, tag, first,
-                                  in_sc, /*is_delta128=*/is_sum);
-          }
-          Br(u, next);
-          SetIP(u, next);
-        }
-        return {};
-      });
 }
 
 Val* EmitIsInfBits(IrUnit& u, Val* bits) {
@@ -2862,143 +2507,9 @@ TinylambExactRoundBits(const ExactF64Sum* src) noexcept {
   return std::bit_cast<uint64_t>(src->Round());
 }
 
-// Update the mutable integer digits of an exact sum after the commit
-// barrier. Window changes, carries and exceptional inputs stay in the
-// accumulator runtime. No SQL operand or group cardinality is inspected.
-void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
-  using L = ExactF64Sum::Layout;
-  auto* start = u.BB(fn, "exact.valid");
-  auto* update = u.BB(fn, "exact.add");
-  auto* zero_chk = u.BB(fn, "exact.zchk");
-  auto* zero_bb = u.BB(fn, "exact.zero");
-  auto* runtime = u.BB(fn, "exact.maintain");
-  auto* fail = u.BB(fn, "allocation_failed");
-  auto* next = u.BB(fn, "continue_commit");
-  CBr(u, valid, start, next);
-  SetIP(u, start);
-  auto at = [&](size_t off) { return Gep(u, u.i8, state, u.I64(off)); };
-  auto* shift = u.Sub(u.And(u.LShr(bits, u.I64(52)), u.I64(2047)), u.I64(1));
-  auto* word = u.LShr(shift, u.I64(5));
-  auto* base = u.Z64(u.Load(u.i8, at(L::base)));
-  auto* last = u.Z64(u.Load(u.i8, at(L::last)));
-  auto* count = u.Load(u.i32, at(L::pending));
-  auto* inside = u.And(u.Ule(base, word), u.Ule(word, last));
-  // Zero/subnormal exponents underflow the unsigned shift. An empty
-  // window has base 255 so cannot pass this check.
-  auto* regular =
-      u.And(u.Ult(shift, u.I64(2046)), u.Ult(count, u.I32(L::carry - 1)));
-  CBr(u, u.And(inside, regular), update, zero_chk, u.LikelyWeights());
-  SetIP(u, update);
-  auto* wide = u.Load(u.ptr, at(L::wide));
-  auto* digits =
-      u.Sel(u.Eq(wide, llvm::ConstantPointerNull::get(u.b.getPtrTy())),
-            at(L::digits), wide);
-  auto* addr = Gep(u, u.i64, digits, u.Sub(word, base));
-  auto* upper = Gep(u, u.i64, addr, u.I64(1));
-  auto* m = u.Or(u.And(bits, u.I64((uint64_t{1} << 52) - 1)),
-                 u.I64(uint64_t{1} << 52));
-  auto* signed_m = u.Sel(u.Slt(bits, u.I64(0)), Neg(u, m), m);
-  auto* off = u.And(shift, u.I64(31));
-  auto* low = u.And(u.Shl(signed_m, off), u.I64(0xffffffffULL));
-  auto* high = AShr(u, signed_m, u.Sub(u.I64(32), off));
-  u.Store(u.Add(u.Load(u.i64, addr), low), addr);
-  u.Store(u.Add(u.Load(u.i64, upper), high), upper);
-  u.Store(u.Add(count, u.I32(1)), at(L::pending));
-  auto* flags = at(L::flags);
-  u.Store(u.Or(u.Load(u.i8, flags), I8(u, L::finite)), flags);
-  Br(u, next);
-  SetIP(u, zero_chk);
-  // Handle ±0.0 inline (matches ExactF64Sum::TryAddBits) without calling
-  // TinylambExactAddBits; normal in-window values still take only 1 branch.
-  CBr(u, u.Eq(u.Shl(bits, u.I64(1)), u.I64(0)), zero_bb, runtime);
-  SetIP(u, zero_bb);
-  auto* zflag =
-      u.Sel(u.Slt(bits, u.I64(0)), I8(u, ExactF64Sum::kFlagSeen),
-            I8(u, ExactF64Sum::kFlagSeen | ExactF64Sum::kFlagNonNegativeZero));
-  auto* zflags = at(L::flags);
-  u.Store(u.Or(u.Load(u.i8, zflags), zflag), zflags);
-  Br(u, next);
-  SetIP(u, runtime);
-  auto* ok = EmitCallExactAddBits(u, state, bits, /*cold=*/true);
-  CBr(u, u.Eq(ok, u.I64(0)), fail, next, u.UnlikelyWeights());
-  SetIP(u, fail);
-  Ret(u, u.I64(UINT64_MAX));
-  SetIP(u, next);
-}
-
-llvm::CallInst* EmitCallExactAddBits(IrUnit& u, Val* state, Val* bits,
-                                     bool cold) {
-  const auto mem = HelperMemoryEffects(MR::ModRef, MR::ModRef, MR::ModRef);
-  auto* callee =
-      u.DeclareHelper("TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64}, mem,
-                      {}, {0}, false, true);
-  auto* call = u.b.CreateCall(callee, {state, bits, u.I64(1)});
-  if (cold) call->addFnAttr(Attr::Cold);
-  return call;
-}
-
 void EmitPrefetch(IrUnit& u, Val* p, bool for_write, unsigned locality) {
   u.b.CreateCall(u.Intrinsic(Intr::prefetch, {u.ptr}),
                  {p, u.I32(for_write ? 1 : 0), u.I32(locality), u.I32(1)});
-}
-
-LFn* CodegenBuilder::OpenDescFn(Ty* ret, string_view name, size_t desc_bytes,
-                                JitCompileTier tier, size_t state_bytes,
-                                bool deref_state) {
-  LFn* fn = state_bytes > 0 ? u.CreateFn(ret, {u.ptr, u.ptr}, name)
-                            : u.CreateFn(ret, {u.ptr}, name);
-  fn->addFnAttr(Attr::NoUnwind);
-  fn->addFnAttr(Attr::WillReturn);
-  if (tier != JitCompileTier::kTierD) {
-    AddNoCaptureParamAttr(fn, 0U);
-    fn->addParamAttr(0U, Attr::ReadOnly);
-    if (desc_bytes > 0) {
-      SetParamNonNullAlignDeref(fn, 0U, alignof(void*), desc_bytes);
-    } else {
-      SetParamNonNullAlign(fn, 0U, alignof(void*));
-    }
-    if (state_bytes > 0) {
-      AddNoCaptureParamAttr(fn, 1U);
-      fn->addParamAttr(1U, Attr::NoAlias);
-      if (deref_state) {
-        SetParamNonNullAlignDeref(fn, 1U, alignof(uint64_t), state_bytes);
-      } else {
-        SetParamNonNullAlign(fn, 1U, alignof(uint64_t));
-      }
-    }
-  }
-  u.Entry(fn);
-  return fn;
-}
-
-Val* CodegenBuilder::EmitAppendPair(LFn* fn, Val* keep, Ty* row_ty, Val* row,
-                                    Val* rows_out, Val* build, Val* build_out,
-                                    bool build_optional, Val* n) {
-  BB* pre = CurBB(u);
-  BB* hit = u.BB(fn, "ap.hit");
-  BB* join = u.BB(fn, "ap.join");
-  CBr(u, keep, hit, join);
-  SetIP(u, hit);
-  u.StoreAt(row_ty, Trunc(u, row, row_ty), rows_out, n,
-            row_ty->getIntegerBitWidth() / 8U, true);
-  if (build_out != nullptr) {
-    BB* write = build_optional ? u.BB(fn, "ap.wb") : nullptr;
-    BB* written = build_optional ? u.BB(fn, "ap.wbj") : nullptr;
-    if (build_optional) {
-      CBr(u, IsNotNullP(u, build_out), write, written);
-      SetIP(u, write);
-    }
-    u.StoreAt(u.i32, build, build_out, n, alignof(uint32_t), true);
-    if (build_optional) {
-      Br(u, written);
-      SetIP(u, written);
-    }
-  }
-  BB* kept = CurBB(u);
-  Val* n1 = u.b.CreateAdd(n, u.I64(1), "", /*HasNUW=*/true);
-  Br(u, join);
-  SetIP(u, join);
-  return u.Phi2(u.i64, n, pre, n1, kept, "ap.n");
 }
 
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
