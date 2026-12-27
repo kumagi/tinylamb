@@ -2340,8 +2340,20 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
         const size_t dop = std::max<size_t>(
             1, ParallelWorkerCount(std::max<size_t>(1, rows / 4096)));
         if (reliable_groups) {
+          // Each parallel worker maintains its own partial group table bounded
+          // by both the group domain and its share of input rows. Skip scaling
+          // ungrouped, DISTINCT, and collection aggregates so their working
+          // sets stay bounded by their dedicated estimators below.
+          size_t table_groups = groups_upper;
+          if (!spec.groups.empty() && !has_distinct_retain &&
+              !has_collection_retain && dop > 1) {
+            const size_t per_worker_groups =
+                rows > 0 ? std::min(groups_upper, 1 + (rows - 1) / dop)
+                         : groups_upper;
+            table_groups = SaturatingMul(per_worker_groups, dop);
+          }
           group_table_est =
-              std::max(group_table_est, SaturatingMul(groups_upper, row_bytes));
+              std::max(group_table_est, SaturatingMul(table_groups, row_bytes));
         } else {
           // Avoid 4-19x over-reservation on unreliable cardinality (NA-3);
           // TryGrow expands from this initial estimate if needed.

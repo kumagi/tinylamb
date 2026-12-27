@@ -20549,11 +20549,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       }
       workers_.clear();
     };
-    auto can_parallel_radix_merge = [&]() -> bool {
+    auto can_parallel_radix_merge = [&](bool check_budget = true) -> bool {
       return !group_keys_.empty() &&
              total_partial_groups > kRadixMergeMinGroups &&
              !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
-             (budget_bytes_ == 0 || total_partial_bytes <= budget_bytes_) &&
+             (!check_budget || budget_bytes_ == 0 ||
+              total_partial_bytes <= budget_bytes_) &&
              (!having_predicate_ ||
               !relational_detail::ContainsQuery(having_predicate_));
     };
@@ -20672,9 +20673,21 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         const bool can_stream_compact =
             emit_compact_chunks && !having_predicate_ && !use_topk_hint &&
             direct_topn_consumer_ == nullptr && !output_limit_.has_value();
+        size_t merge_budget = budget_bytes_;
+        auto can_grow_merge_budget = [&]() noexcept -> bool {
+          return ctx != nullptr && merge_budget > 0 &&
+                 ctx->grant.AllowAutoGrow() && !ctx->grant.Unlimited() &&
+                 !ctx->grant.SpillRequested() &&
+                 !ctx->grant.IsBudgetUnderPressure() &&
+                 !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+                 ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
+                 ctx->DopBudgetBytes() == ctx->OperatorBudgetBytes();
+        };
         auto prepare_merge = [&]() -> StatusOr<bool> {
-          if (!can_parallel_radix_merge() || !ctx ||
-              ctx->grant.SpillRequested())
+          if (!ctx || ctx->grant.SpillRequested() ||
+              !can_parallel_radix_merge(/*check_budget=*/false) ||
+              (merge_budget > 0 && total_partial_bytes > merge_budget &&
+               !can_grow_merge_budget()))
             return false;
           // Charge the permutation and the maximum output before classifying
           // keys. Worker tables remain immutable until admission succeeds.
@@ -20706,10 +20719,45 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           auto reserve = [&](Wide bytes) {
             const Wide peak =
                 Wide{total_partial_bytes} + scratch.HeldBytes() + bytes;
-            return peak <= SIZE_MAX &&
-                   (!budget_bytes_ || peak <= budget_bytes_) &&
-                   !ctx->grant.SpillRequested() &&
-                   scratch.Reserve(static_cast<size_t>(bytes));
+            if (peak > SIZE_MAX || ctx->grant.SpillRequested()) {
+              return false;
+            }
+            const size_t want = static_cast<size_t>(bytes);
+            const size_t needed_peak = static_cast<size_t>(peak);
+            auto grant_deficit_for = [&](size_t req) noexcept -> size_t {
+              const size_t granted = ctx->grant.GrantedBytes();
+              const size_t used = ctx->grant.UsedBytes();
+              const size_t avail = granted > used ? (granted - used) : 0;
+              return req > avail ? (req - avail) : 0;
+            };
+            if (merge_budget > 0 && needed_peak > merge_budget) {
+              if (!can_grow_merge_budget()) return false;
+              const size_t grant_op = ctx->grant.OperatorBudgetBytes();
+              if (grant_op >= needed_peak) {
+                merge_budget = grant_op;
+              } else {
+                const size_t active =
+                    std::max<size_t>(1, ctx->grant.ActiveConsumerCount());
+                const size_t op_deficit = needed_peak - grant_op;
+                const size_t op_grow = (op_deficit > SIZE_MAX / active)
+                                           ? SIZE_MAX
+                                           : (op_deficit * active);
+                const size_t grow = std::max(op_grow, grant_deficit_for(want));
+                if (grow == 0 || !ctx->grant.TryGrow(grow)) return false;
+                const size_t new_op = ctx->grant.OperatorBudgetBytes();
+                if (new_op < needed_peak) return false;
+                merge_budget = new_op;
+              }
+            }
+            if (want > 0 && can_grow_merge_budget()) {
+              const size_t deficit = grant_deficit_for(want);
+              if (deficit > 0) {
+                if (!ctx->grant.TryGrow(deficit)) return false;
+                merge_budget =
+                    std::max(merge_budget, ctx->grant.OperatorBudgetBytes());
+              }
+            }
+            return !ctx->grant.SpillRequested() && scratch.Reserve(want);
           };
           auto reserve_with_wide = [&](Wide scratch_bytes, Wide wide_bytes) {
             if (wide_bytes > SIZE_MAX) return false;
@@ -21679,7 +21727,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   SaturatingAddBytes(actual, EstimateTileMemoryBytes(chunk));
             }
             if (!ctx->grant.SpillRequested() &&
-                (budget_bytes_ == 0 || actual <= budget_bytes_) &&
+                (merge_budget == 0 || actual <= merge_budget) &&
                 (actual <= output_reservation ||
                  scratch.Reserve(actual - output_reservation))) {
               if (actual < output_reservation)
