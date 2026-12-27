@@ -2523,6 +2523,23 @@ TEST_F(UnnestStructFieldTest,
       {"SELECT * FROM UNNEST(ARRAY(SELECT AS STRUCT 7 AS k, 8 AS v "
        "UNION ALL SELECT 9, 10)) ORDER BY 1",
        "7,8;9,10"},
+      // Bare declared struct fields in SELECT / WHERE / correlated UNNEST /
+      // REPLACE (matching constant UNNEST([STRUCT(...)]) value-table scope).
+      {"SELECT k, v FROM UNNEST(ARRAY(SELECT AS STRUCT 7 AS k, 8 AS v))",
+       "7,8"},
+      {"SELECT * FROM UNNEST(ARRAY(SELECT AS STRUCT a AS k, b AS v "
+       "FROM t_src)) WHERE k > 1",
+       "2,20"},
+      {"SELECT t_src.a, k, v FROM t_src, "
+       "UNNEST(ARRAY(SELECT AS STRUCT t_src.a AS k, t_src.b AS v)) "
+       "ORDER BY t_src.a",
+       "1,1,10;2,2,20"},
+      {"SELECT k, v FROM t3, UNNEST(t3.items) ORDER BY k", "7,8;9,10"},
+      {"SELECT k, v FROM UNNEST(ARRAY_REVERSE([STRUCT(7 AS k, 8 AS v)]))",
+       "7,8"},
+      {"SELECT * REPLACE (k + 1 AS k) FROM "
+       "UNNEST(ARRAY(SELECT AS STRUCT 7 AS k, 8 AS v))",
+       "8,8"},
       // ARRAY_REVERSE / ARRAY_SLICE over struct arrays (unnamed & with `unnest`
       // qualifier).
       {"SELECT * FROM UNNEST(ARRAY_REVERSE([STRUCT(7 AS k, 8 AS v)]))", "7,8"},
