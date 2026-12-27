@@ -44,6 +44,7 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/exact_sum.hpp"
@@ -11045,6 +11046,721 @@ TEST(PipelineP3aTest, HashJoinCollationConflictBinaryProbeAndAlwaysSpillFlip) {
     EXPECT_FALSE(jc->probe_may_promote_ci);
     EXPECT_TRUE(state->use_resident_tuple);
     ASSERT_SUCCESS(txn.PreCommit());
+  }
+}
+
+TEST(PipelineP3aTest, ScalarBnljAllJoinKindsParityAcrossLazyAndProbe) {
+  const Schema ls("l", {Column("lk", ValueType::kInt64),
+                        Column("lv", ValueType::kVarChar)});
+  const Schema rs("r", {Column("rk", ValueType::kInt64),
+                        Column("rv", ValueType::kVarChar)});
+
+  auto output_schema_for = [&](JoinKind kind) -> Schema {
+    if (IsSemiOrAntiJoinKind(kind)) return ls;
+    if (kind == JoinKind::kMark) {
+      return ls + Schema("m", {Column("mk", ValueType::kInt64)});
+    }
+    return ls + rs;
+  };
+  auto make_ctx = [&](JoinKind kind, Expression pred, bool mark_null_aware) {
+    auto ctx = std::make_shared<OocCrossJoinContext>();
+    ctx->kind = kind;
+    ctx->left_width = 2;
+    ctx->right_width = 2;
+    ctx->left_schema = ls;
+    ctx->right_schema = rs;
+    ctx->combined_schema = ls + rs;
+    ctx->output_schema = output_schema_for(kind);
+    ctx->mark_null_aware = mark_null_aware;
+    ctx->prefer_bnl = true;
+    ctx->BindResidual(std::move(pred));
+    return ctx;
+  };
+  auto sort_rows = [](std::vector<Row>* rows) {
+    std::ranges::sort(*rows, [](const Row& a, const Row& b) {
+      const size_t n = std::min(a.Count(), b.Count());
+      for (size_t i = 0; i < n; ++i) {
+        if (a[i].IsNull() != b[i].IsNull()) return !a[i].IsNull();
+        if (a[i].IsNull()) continue;
+        if (a[i].type != b[i].type) return a[i].type < b[i].type;
+        if (a[i].type == ValueType::kInt64) {
+          if (a[i].AsInt64() != b[i].AsInt64()) {
+            return a[i].AsInt64() < b[i].AsInt64();
+          }
+        } else if (a[i].AsStringView() != b[i].AsStringView()) {
+          return a[i].AsStringView() < b[i].AsStringView();
+        }
+      }
+      return a.Count() < b.Count();
+    });
+  };
+  auto drain_source = [&](PipelineSource& src, PipelineContext* pctx,
+                          bool parallel, size_t workers,
+                          size_t batch) -> StatusOr<std::vector<Row>> {
+    std::vector<Row> out;
+    if (parallel && src.SupportsParallelPull()) {
+      RETURN_IF_FAIL(src.OpenParallel(pctx, workers));
+      std::mutex mu;
+      std::vector<Status> statuses(workers, Status::kSuccess);
+      RunParallelTasks(workers, [&](size_t wid) {
+        while (true) {
+          TileArena a = MakePipelineWireArena();
+          TileView t;
+          auto got = src.NextTileParallel(pctx, wid, a, &t, batch);
+          if (!got.HasValue()) {
+            statuses[wid] = got.GetStatus();
+            return;
+          }
+          if (!got.Value()) break;
+          std::scoped_lock lk(mu);
+          for (uint32_t r = 0; r < t.Size(); ++r) {
+            out.push_back(t.RowAt(r));
+          }
+        }
+      });
+      for (const Status& st : statuses) RETURN_IF_FAIL(st);
+    } else {
+      RETURN_IF_FAIL(src.Open(pctx));
+      while (true) {
+        TileArena a = MakePipelineWireArena();
+        TileView t;
+        ASSIGN_OR_RETURN(bool, got, src.NextTile(pctx, a, &t, batch));
+        if (!got) break;
+        for (uint32_t r = 0; r < t.Size(); ++r) {
+          out.push_back(t.RowAt(r));
+        }
+      }
+    }
+    sort_rows(&out);
+    return out;
+  };
+  auto run_lazy = [&](JoinKind kind, const std::vector<Row>& lrows,
+                      const std::vector<Row>& rrows, const Expression& pred,
+                      bool mark_na, bool parallel,
+                      size_t batch) -> StatusOr<std::vector<Row>> {
+    PipelineContext pctx(nullptr, QueryMemoryGrant{}, parallel ? 4 : 1);
+    auto ctx = make_ctx(kind, pred, mark_na);
+    OocLazyCrossJoinSource src(
+        ctx, {std::make_shared<RowVectorSource>(lrows), {}, ls},
+        {std::make_shared<RowVectorSource>(rrows), {}, rs});
+    return drain_source(src, &pctx, parallel, parallel ? 4 : 1, batch);
+  };
+  auto run_probe = [&](JoinKind kind, const std::vector<Row>& lrows,
+                       const std::vector<Row>& rrows, const Expression& pred,
+                       bool parallel,
+                       size_t batch) -> StatusOr<std::vector<Row>> {
+    PipelineContext pctx(nullptr, QueryMemoryGrant{}, parallel ? 4 : 1);
+    auto ctx = make_ctx(kind, pred, false);
+    OocCrossJoinBuildSink build(ctx);
+    RETURN_IF_FAIL(build.Init(&pctx, 1));
+    auto rsrc = std::make_shared<RowVectorSource>(rrows);
+    RETURN_IF_FAIL(rsrc->Open(&pctx));
+    while (true) {
+      TileArena a = MakePipelineWireArena();
+      TileView t;
+      ASSIGN_OR_RETURN(bool, got, rsrc->NextTile(&pctx, a, &t, 16));
+      if (!got) break;
+      RETURN_IF_FAIL(build.ConsumeTile(&pctx, 0, t));
+    }
+    RETURN_IF_FAIL(build.Finalize(&pctx).GetStatus());
+    OocCrossJoinProbeSource src(
+        ctx, {std::make_shared<RowVectorSource>(lrows), {}, ls});
+    return drain_source(src, &pctx, parallel, parallel ? 4 : 1, batch);
+  };
+
+  std::vector<Row> left_nonempty;
+  for (int64_t i = 0; i < 40; ++i) {
+    Value k = (i % 7 == 0) ? Value() : Value(i % 5);
+    Value s = (i % 11 == 0) ? Value() : Value("L_" + std::to_string(i));
+    left_nonempty.push_back(Row({k, s}));
+  }
+  const std::vector<std::vector<Row>> left_cases = {
+      {}, left_nonempty, {Row({Value(), Value()})}};
+  const std::vector<std::vector<Row>> right_cases = {
+      {},
+      {Row({Value(int64_t{2}), Value("scalar_long_string_payload")})},
+      {Row({Value(int64_t{99}), Value("no_match_long_string_payload")})},
+      {Row({Value(), Value()})},
+      {Row({Value(int64_t{2}), Value()})},
+      {Row({Value(int64_t{2}), Value("r1")}),
+       Row({Value(int64_t{2}), Value("r2")})},
+      {Row({Value(int64_t{2}), Value("r1")}),
+       Row({Value(int64_t{4}), Value("r2")})},
+  };
+  using enum BinaryOperation;
+  const std::vector<Expression> preds = {
+      nullptr,
+      ConstantValueExp(Value(int64_t{1})),
+      ConstantValueExp(Value(int64_t{0})),
+      ConstantValueExp(Value()),
+      BinaryExpressionExp(ColumnValueExp("lk"), kEquals, ColumnValueExp("rk")),
+      BinaryExpressionExp(ColumnValueExp("lk"), kLessThan,
+                          ColumnValueExp("rk")),
+      BinaryExpressionExp(ColumnValueExp("lv"), kEquals, ColumnValueExp("rv")),
+  };
+  const std::vector<std::pair<JoinKind, bool>> kinds = {
+      {JoinKind::kInner, false},        {JoinKind::kLeftOuter, false},
+      {JoinKind::kRightOuter, false},   {JoinKind::kFullOuter, false},
+      {JoinKind::kSemi, false},         {JoinKind::kAnti, false},
+      {JoinKind::kNullAwareAnti, true}, {JoinKind::kMark, false},
+      {JoinKind::kMark, true},          {JoinKind::kSingle, false},
+  };
+
+  for (const auto& [kind, mark_na] : kinds) {
+    for (const auto& lrows : left_cases) {
+      for (const auto& rrows : right_cases) {
+        for (const auto& pred : preds) {
+          SCOPED_TRACE(testing::Message()
+                       << "kind=" << static_cast<int>(kind)
+                       << " mark_na=" << mark_na << " l=" << lrows.size()
+                       << " r=" << rrows.size());
+          const bool supports_lazy =
+              kind != JoinKind::kRightOuter && kind != JoinKind::kFullOuter;
+          const bool supports_probe =
+              kind != JoinKind::kMark && kind != JoinKind::kNullAwareAnti;
+          StatusOr<std::vector<Row>> oracle = std::vector<Row>{};
+          {
+            auto& mb = ProcessMemoryBudget::Global();
+            ScopeExit restore([&] { mb.SetTestAlwaysSpill(false); });
+            mb.SetTestAlwaysSpill(true);
+            oracle = supports_lazy
+                         ? run_lazy(kind, lrows, rrows, pred, mark_na, false, 7)
+                         : run_probe(kind, lrows, rrows, pred, false, 7);
+          }
+          for (const bool parallel : {false, true}) {
+            if (supports_lazy) {
+              for (const size_t batch : {size_t{3}, size_t{64}}) {
+                auto got = run_lazy(kind, lrows, rrows, pred, mark_na, parallel,
+                                    batch);
+                ASSERT_EQ(got.HasValue(), oracle.HasValue());
+                if (oracle.HasValue()) {
+                  EXPECT_EQ(got.Value(), oracle.Value());
+                } else {
+                  EXPECT_EQ(got.GetStatus().GetCode(),
+                            oracle.GetStatus().GetCode());
+                }
+              }
+            }
+            if (supports_probe) {
+              auto got = run_probe(kind, lrows, rrows, pred, parallel, 7);
+              ASSERT_EQ(got.HasValue(), oracle.HasValue());
+              if (oracle.HasValue()) {
+                EXPECT_EQ(got.Value(), oracle.Value());
+              } else {
+                EXPECT_EQ(got.GetStatus().GetCode(),
+                          oracle.GetStatus().GetCode());
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(PipelineP3aTest, ScalarBnljLeftRowR11FoldNanCollationAndErrors) {
+  using enum BinaryOperation;
+
+  // 1-row left with R11-shaped mask/CASE/safe_add predicate (serial & parallel)
+  {
+    const Schema ls(
+        "l", {Column("v", ValueType::kInt64), Column("c", ValueType::kInt64),
+              Column("m", ValueType::kInt64)});
+    const Schema rs("r", {Column("d", ValueType::kInt64)});
+    const Expression bit1 = BinaryExpressionExp(
+        FunctionCallExp("__bit_and",
+                        {ColumnValueExp("m"), ConstantValueExp(Value(1))}),
+        kNotEquals, ConstantValueExp(Value(0)));
+    const Expression bit2 = BinaryExpressionExp(
+        FunctionCallExp("__bit_and",
+                        {ColumnValueExp("m"), ConstantValueExp(Value(0 + 2))}),
+        kNotEquals, ConstantValueExp(Value(0)));
+    const Expression safe_cmp = BinaryExpressionExp(
+        ColumnValueExp("d"), kLessThanEquals,
+        FunctionCallExp("safe_add",
+                        {ColumnValueExp("v"), ConstantValueExp(Value(2))}));
+    const Expression ovf_or_cmp = BinaryExpressionExp(
+        BinaryExpressionExp(
+            ColumnValueExp("v"), kGreaterThan,
+            ConstantValueExp(Value(std::numeric_limits<int64_t>::max() - 2))),
+        kOr, safe_cmp);
+    const Expression pred = BinaryExpressionExp(
+        bit1, kOr,
+        CaseExpressionExp({{bit2, ovf_or_cmp}}, ConstantValueExp(Value(0))));
+    std::vector<Row> rrows;
+    for (int64_t d = 0; d < 2500; ++d) rrows.push_back(Row({Value(d)}));
+    for (const Row& lrow :
+         {Row({Value(int64_t{100}), Value(int64_t{1}), Value(int64_t{2})}),
+          Row({Value(std::numeric_limits<int64_t>::max()), Value(int64_t{1}),
+               Value(int64_t{2})}),
+          Row({Value(int64_t{100}), Value(int64_t{2}), Value(int64_t{1})})}) {
+      for (const bool parallel : {false, true}) {
+        auto ctx = std::make_shared<OocCrossJoinContext>();
+        ctx->kind = JoinKind::kInner;
+        ctx->left_width = 3;
+        ctx->right_width = 1;
+        ctx->left_schema = ls;
+        ctx->right_schema = rs;
+        ctx->combined_schema = ls + rs;
+        ctx->output_schema = ls + rs;
+        ctx->prefer_bnl = true;
+        ctx->BindResidual(pred);
+        PipelineContext pctx(nullptr, QueryMemoryGrant{}, parallel ? 4 : 1);
+        OocLazyCrossJoinSource src(
+            ctx,
+            {std::make_shared<RowVectorSource>(std::vector<Row>{lrow}), {}, ls},
+            {std::make_shared<RowVectorSource>(rrows), {}, rs});
+        size_t count = 0;
+        if (parallel) {
+          ASSERT_SUCCESS(src.OpenParallel(&pctx, 4));
+          std::atomic<size_t> total{0};
+          RunParallelTasks(4, [&](size_t wid) {
+            while (true) {
+              TileArena a = MakePipelineWireArena();
+              TileView t;
+              auto got = src.NextTileParallel(&pctx, wid, a, &t, 128);
+              ASSERT_TRUE(got.HasValue());
+              if (!got.Value()) break;
+              total.fetch_add(t.Size());
+            }
+          });
+          count = total.load();
+        } else {
+          ASSERT_SUCCESS(src.Open(&pctx));
+          while (true) {
+            TileArena a = MakePipelineWireArena();
+            TileView t;
+            ASSIGN_OR_ASSERT_FAIL(bool, got, src.NextTile(&pctx, a, &t, 128));
+            if (!got) break;
+            count += t.Size();
+          }
+        }
+        const size_t expected = (lrow[2].AsInt64() == 1 ||
+                                 lrow[0].AsInt64() > 9223372036854775805LL)
+                                    ? 2500U
+                                    : 103U;
+        EXPECT_EQ(count, expected);
+      }
+    }
+  }
+
+  // Empty left must not open right on OocLazyCrossJoinSource even if right
+  // errors or returns >1 rows.
+  {
+    struct NeverOpenSource final : PipelineSource {
+      std::atomic<int>* opens;
+      explicit NeverOpenSource(std::atomic<int>* o) : opens(o) {}
+      Status Open(PipelineContext*) override {
+        opens->fetch_add(1);
+        return StatusError(StatusCode::kInvalidArgument, "should not open");
+      }
+      StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                              size_t) override {
+        return false;
+      }
+      std::string Describe() const override { return "NeverOpen"; }
+    };
+    const Schema s("s", {Column("x", ValueType::kInt64)});
+    for (const JoinKind kind :
+         {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kSingle,
+          JoinKind::kSemi, JoinKind::kAnti}) {
+      for (const bool parallel : {false, true}) {
+        std::atomic<int> opens{0};
+        auto ctx = std::make_shared<OocCrossJoinContext>();
+        ctx->kind = kind;
+        ctx->left_width = 1;
+        ctx->right_width = 1;
+        ctx->left_schema = s;
+        ctx->right_schema = s;
+        ctx->combined_schema = s + s;
+        ctx->output_schema = IsSemiOrAntiJoinKind(kind) ? s : (s + s);
+        ctx->BindResidual(ConstantValueExp(Value(int64_t{1})));
+        PipelineContext pctx(nullptr, QueryMemoryGrant{}, parallel ? 2 : 1);
+        OocLazyCrossJoinSource src(
+            ctx, {std::make_shared<RowVectorSource>(std::vector<Row>{}), {}, s},
+            {std::make_shared<NeverOpenSource>(&opens), {}, s});
+        if (parallel && src.SupportsParallelPull()) {
+          ASSERT_SUCCESS(src.OpenParallel(&pctx, 2));
+          RunParallelTasks(2, [&](size_t wid) {
+            TileArena a = MakePipelineWireArena();
+            TileView t;
+            auto got = src.NextTileParallel(&pctx, wid, a, &t, 16);
+            EXPECT_TRUE(got.HasValue());
+            EXPECT_FALSE(got.Value());
+          });
+        } else {
+          ASSERT_SUCCESS(src.Open(&pctx));
+          TileArena a = MakePipelineWireArena();
+          TileView t;
+          auto got = src.NextTile(&pctx, a, &t, 16);
+          EXPECT_TRUE(got.HasValue());
+          EXPECT_FALSE(got.Value());
+        }
+        EXPECT_EQ(opens.load(), 0);
+      }
+    }
+  }
+
+  // IEEE NaN, -0.0/+0.0, and NOT(x < y) semantics.
+  {
+    const Schema ls("l", {Column("x", ValueType::kDouble)});
+    const Schema rs("r", {Column("y", ValueType::kDouble)});
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<Row> lrows{Row({Value(nan)}), Row({Value(-0.0)}),
+                                 Row({Value(0.0)}), Row({Value(2.0)})};
+    const std::vector<Row> rrows{Row({Value(-0.0)})};
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("x"), kEquals, ColumnValueExp("y"));
+    const Expression not_lt =
+        UnaryExpressionExp(BinaryExpressionExp(ColumnValueExp("x"), kLessThan,
+                                               ColumnValueExp("y")),
+                           UnaryOperation::kNot);
+    for (const Expression& pred : {eq, not_lt}) {
+      auto run_one = [&](bool spill) {
+        auto& mb = ProcessMemoryBudget::Global();
+        ScopeExit restore([&] { mb.SetTestAlwaysSpill(false); });
+        mb.SetTestAlwaysSpill(spill);
+        auto ctx = std::make_shared<OocCrossJoinContext>();
+        ctx->kind = JoinKind::kInner;
+        ctx->left_width = 1;
+        ctx->right_width = 1;
+        ctx->left_schema = ls;
+        ctx->right_schema = rs;
+        ctx->combined_schema = ls + rs;
+        ctx->output_schema = ls + rs;
+        ctx->BindResidual(pred);
+        PipelineContext pctx(nullptr, QueryMemoryGrant{}, 1);
+        OocLazyCrossJoinSource src(
+            ctx, {std::make_shared<RowVectorSource>(lrows), {}, ls},
+            {std::make_shared<RowVectorSource>(rrows), {}, rs});
+        EXPECT_EQ(src.Open(&pctx), Status::kSuccess);
+        size_t cnt = 0;
+        while (true) {
+          TileArena a = MakePipelineWireArena();
+          TileView t;
+          auto got = src.NextTile(&pctx, a, &t, 16);
+          EXPECT_TRUE(got.HasValue());
+          if (!got.HasValue() || !got.Value()) break;
+          cnt += t.Size();
+        }
+        return cnt;
+      };
+      EXPECT_EQ(run_one(false), run_one(true));
+    }
+  }
+
+  // Error suppression: (1/y = 1) AND FALSE suppressed in INNER, throws in LEFT;
+  // (1/x = y) with x=0, y=NULL throws in NULL_AWARE_ANTI and INNER.
+  {
+    const Schema ls("l", {Column("x", ValueType::kInt64)});
+    const Schema rs("r", {Column("y", ValueType::kInt64)});
+    const Expression div_y = BinaryExpressionExp(
+        ConstantValueExp(Value(int64_t{1})), kDivide, ColumnValueExp("y"));
+    const Expression pred_suppress = BinaryExpressionExp(
+        BinaryExpressionExp(div_y, kEquals,
+                            ConstantValueExp(Value(int64_t{1}))),
+        kAnd, ConstantValueExp(Value(int64_t{0})));
+    auto eval_status = [&](JoinKind kind, const std::vector<Row>& lrows,
+                           const std::vector<Row>& rrows,
+                           const Expression& pred) -> Status {
+      auto ctx = std::make_shared<OocCrossJoinContext>();
+      ctx->kind = kind;
+      ctx->left_width = 1;
+      ctx->right_width = 1;
+      ctx->left_schema = ls;
+      ctx->right_schema = rs;
+      ctx->combined_schema = ls + rs;
+      ctx->output_schema = IsSemiOrAntiJoinKind(kind) ? ls : (ls + rs);
+      ctx->BindResidual(pred);
+      PipelineContext pctx(nullptr, QueryMemoryGrant{}, 1);
+      OocLazyCrossJoinSource src(
+          ctx, {std::make_shared<RowVectorSource>(lrows), {}, ls},
+          {std::make_shared<RowVectorSource>(rrows), {}, rs});
+      RETURN_IF_FAIL(src.Open(&pctx));
+      while (true) {
+        TileArena a = MakePipelineWireArena();
+        TileView t;
+        auto got = src.NextTile(&pctx, a, &t, 16);
+        if (!got.HasValue()) return got.GetStatus();
+        if (!got.Value()) break;
+      }
+      return Status::kSuccess;
+    };
+    const std::vector<Row> l1{Row({Value(int64_t{1})})};
+    const std::vector<Row> r0{Row({Value(int64_t{0})})};
+    EXPECT_EQ(eval_status(JoinKind::kInner, l1, r0, pred_suppress),
+              Status::kSuccess);
+    EXPECT_NE(eval_status(JoinKind::kLeftOuter, l1, r0, pred_suppress),
+              Status::kSuccess);
+    EXPECT_EQ(eval_status(JoinKind::kLeftOuter, {}, r0, pred_suppress),
+              Status::kSuccess);
+
+    const Expression div_x_eq_y = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), kDivide,
+                            ColumnValueExp("x")),
+        kEquals, ColumnValueExp("y"));
+    const std::vector<Row> lx0{Row({Value(int64_t{0})})};
+    const std::vector<Row> rnull{Row({Value()})};
+    EXPECT_NE(eval_status(JoinKind::kNullAwareAnti, lx0, rnull, div_x_eq_y),
+              Status::kSuccess);
+    EXPECT_NE(eval_status(JoinKind::kInner, lx0, rnull, div_x_eq_y),
+              Status::kSuccess);
+  }
+
+  // Collation parity: und:ci matches case-insensitively and preserves NULL
+  // collation conflict vs explicit binary.
+  {
+    const uint8_t ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    const uint8_t bin = static_cast<uint8_t>(Collation::kBinary);
+    auto make_col = [](std::string name, uint8_t coll) {
+      Column c(std::move(name), ValueType::kVarChar);
+      c.SetCollation(coll);
+      return c;
+    };
+    const Schema ls("l", {make_col("a", ci)});
+    const Schema rs("r", {make_col("b", ci)});
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("a"), kEquals, ColumnValueExp("b"));
+    const std::vector<Row> lrows{
+        Row({Value(std::string("Alice")).WithCollation(ci)}),
+        Row({Value(std::string("bob")).WithCollation(ci)})};
+    const std::vector<Row> rrows{
+        Row({Value(std::string("ALICE")).WithCollation(ci)})};
+    auto ctx = std::make_shared<OocCrossJoinContext>();
+    ctx->kind = JoinKind::kInner;
+    ctx->left_width = 1;
+    ctx->right_width = 1;
+    ctx->left_schema = ls;
+    ctx->right_schema = rs;
+    ctx->combined_schema = ls + rs;
+    ctx->output_schema = ls + rs;
+    ctx->BindResidual(eq);
+    PipelineContext pctx(nullptr, QueryMemoryGrant{}, 1);
+    OocLazyCrossJoinSource src(
+        ctx, {std::make_shared<RowVectorSource>(lrows), {}, ls},
+        {std::make_shared<RowVectorSource>(rrows), {}, rs});
+    ASSERT_SUCCESS(src.Open(&pctx));
+    size_t matched = 0;
+    while (true) {
+      TileArena a = MakePipelineWireArena();
+      TileView t;
+      ASSIGN_OR_ASSERT_FAIL(bool, got, src.NextTile(&pctx, a, &t, 16));
+      if (!got) break;
+      matched += t.Size();
+    }
+    EXPECT_EQ(matched, 1U);
+
+    // und:ci vs binary column matches baseline AlwaysSpill behavior.
+    const Schema rs_bin("r", {make_col("b", bin)});
+    for (const std::vector<Row>& rr :
+         {std::vector<Row>{
+              Row({Value(std::string("ALICE")).WithCollation(bin)})},
+          std::vector<Row>{Row({Value()})}}) {
+      auto run_coll = [&](bool spill) -> Status {
+        auto& mb = ProcessMemoryBudget::Global();
+        ScopeExit restore([&] { mb.SetTestAlwaysSpill(false); });
+        mb.SetTestAlwaysSpill(spill);
+        auto c2 = std::make_shared<OocCrossJoinContext>();
+        c2->kind = JoinKind::kInner;
+        c2->left_width = 1;
+        c2->right_width = 1;
+        c2->left_schema = ls;
+        c2->right_schema = rs_bin;
+        c2->combined_schema = ls + rs_bin;
+        c2->output_schema = ls + rs_bin;
+        c2->BindResidual(eq);
+        PipelineContext pc2(nullptr, QueryMemoryGrant{}, 1);
+        OocLazyCrossJoinSource s2(
+            c2, {std::make_shared<RowVectorSource>(lrows), {}, ls},
+            {std::make_shared<RowVectorSource>(rr), {}, rs_bin});
+        RETURN_IF_FAIL(s2.Open(&pc2));
+        while (true) {
+          TileArena a = MakePipelineWireArena();
+          TileView t;
+          auto got = s2.NextTile(&pc2, a, &t, 16);
+          if (!got.HasValue()) return got.GetStatus();
+          if (!got.Value()) break;
+        }
+        return Status::kSuccess;
+      };
+      EXPECT_EQ(run_coll(false).GetCode(), run_coll(true).GetCode());
+    }
+  }
+
+  // kNullRowIndex and duplicate selection entries preserve scalar broadcast and
+  // partial-match LEFT/MARK/ANTI semantics.
+  {
+    const Schema ls("l", {Column("x", ValueType::kInt64)});
+    const Schema rs("r", {Column("y", ValueType::kInt64)});
+    struct NullDupSelSource final : PipelineSource {
+      Schema s;
+      bool done{false};
+      explicit NullDupSelSource(Schema sc) : s(std::move(sc)) {}
+      Status Open(PipelineContext*) override {
+        done = false;
+        return Status::kSuccess;
+      }
+      StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                              size_t) override {
+        if (done) return false;
+        done = true;
+        TileBuilder b;
+        b.Reset(arena, s, 2, false, true);
+        RETURN_IF_FAIL(b.AppendRow(Row({Value(int64_t{10})})));
+        RETURN_IF_FAIL(b.AppendRow(Row({Value(int64_t{20})})));
+        RETURN_IF_FAIL(b.Finish(out));
+        ASSIGN_OR_RETURN(uint32_t*, sel,
+                         arena.AllocTypedPadded<uint32_t>(4, false));
+        sel[0] = 0;
+        sel[1] = kNullRowIndex;
+        sel[2] = 0;
+        sel[3] = 1;
+        out->SetSelection(sel, 4);
+        return true;
+      }
+      std::string Describe() const override { return "NullDupSel"; }
+    };
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("x"), kEquals, ColumnValueExp("y"));
+    for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                                JoinKind::kAnti, JoinKind::kMark}) {
+      auto run_sel = [&](bool spill) -> std::vector<Row> {
+        auto& mb = ProcessMemoryBudget::Global();
+        ScopeExit restore([&] { mb.SetTestAlwaysSpill(false); });
+        mb.SetTestAlwaysSpill(spill);
+        auto ctx = std::make_shared<OocCrossJoinContext>();
+        ctx->kind = kind;
+        ctx->left_width = 1;
+        ctx->right_width = 1;
+        ctx->left_schema = ls;
+        ctx->right_schema = rs;
+        ctx->combined_schema = ls + rs;
+        ctx->output_schema =
+            kind == JoinKind::kAnti
+                ? ls
+                : (kind == JoinKind::kMark
+                       ? ls + Schema("m", {Column("mk", ValueType::kInt64)})
+                       : ls + rs);
+        ctx->BindResidual(eq);
+        PipelineContext pctx(nullptr, QueryMemoryGrant{}, 1);
+        OocLazyCrossJoinSource src(
+            ctx, {std::make_shared<NullDupSelSource>(ls), {}, ls},
+            {std::make_shared<RowVectorSource>(
+                 std::vector<Row>{Row({Value(int64_t{10})})}),
+             {},
+             rs});
+        EXPECT_EQ(src.Open(&pctx), Status::kSuccess);
+        std::vector<Row> rows;
+        while (true) {
+          TileArena a = MakePipelineWireArena();
+          TileView t;
+          auto got = src.NextTile(&pctx, a, &t, 16);
+          EXPECT_TRUE(got.HasValue());
+          if (!got.HasValue() || !got.Value()) break;
+          for (uint32_t i = 0; i < t.Size(); ++i) rows.push_back(t.RowAt(i));
+        }
+        return rows;
+      };
+      EXPECT_EQ(run_sel(false), run_sel(true));
+    }
+  }
+
+  // Parallel RIGHT/FULL 1-row unmatched right row emission is exact (once on
+  // 0 matches / empty left, zero times on >=1 match) and supports re-open.
+  {
+    const Schema ls("l", {Column("lk", ValueType::kInt64)});
+    const Schema rs("r", {Column("rk", ValueType::kInt64)});
+    const Expression eq = BinaryExpressionExp(ColumnValueExp("lk"), kEquals,
+                                              ColumnValueExp("rk"));
+    for (const JoinKind kind : {JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+      for (const int64_t rval : {int64_t{999}, int64_t{15}}) {
+        for (const bool empty_left : {false, true}) {
+          std::vector<Row> lrows;
+          if (!empty_left) {
+            for (int64_t i = 0; i < 64; ++i) lrows.push_back(Row({Value(i)}));
+          }
+          auto ctx = std::make_shared<OocCrossJoinContext>();
+          ctx->kind = kind;
+          ctx->left_width = 1;
+          ctx->right_width = 1;
+          ctx->left_schema = ls;
+          ctx->right_schema = rs;
+          ctx->combined_schema = ls + rs;
+          ctx->output_schema = ls + rs;
+          ctx->BindResidual(eq);
+          PipelineContext pctx(nullptr, QueryMemoryGrant{}, 4);
+          OocCrossJoinBuildSink build(ctx);
+          ASSERT_SUCCESS(build.Init(&pctx, 1));
+          auto rsrc = std::make_shared<RowVectorSource>(
+              std::vector<Row>{Row({Value(rval)})});
+          ASSERT_SUCCESS(rsrc->Open(&pctx));
+          TileArena ba = MakePipelineWireArena();
+          TileView bt;
+          ASSIGN_OR_ASSERT_FAIL(bool, bgot, rsrc->NextTile(&pctx, ba, &bt, 4));
+          ASSERT_TRUE(bgot);
+          ASSERT_SUCCESS(build.ConsumeTile(&pctx, 0, bt));
+          ASSERT_SUCCESS(build.Finalize(&pctx).GetStatus());
+          struct ReopenableRowSource final : PipelineSource {
+            std::vector<Row> rows;
+            std::shared_ptr<RowVectorSource> cur;
+            explicit ReopenableRowSource(std::vector<Row> r)
+                : rows(std::move(r)),
+                  cur(std::make_shared<RowVectorSource>(rows)) {}
+            bool SupportsParallelPull() const noexcept override { return true; }
+            Status Open(PipelineContext* c) override {
+              cur = std::make_shared<RowVectorSource>(rows);
+              return cur->Open(c);
+            }
+            Status OpenParallel(PipelineContext* c, size_t n) override {
+              cur = std::make_shared<RowVectorSource>(rows);
+              return cur->OpenParallel(c, n);
+            }
+            StatusOr<bool> NextTile(PipelineContext* c, TileArena& a,
+                                    TileView* o, size_t m) override {
+              return cur->NextTile(c, a, o, m);
+            }
+            StatusOr<bool> NextTileParallel(PipelineContext* c, size_t w,
+                                            TileArena& a, TileView* o,
+                                            size_t m) override {
+              return cur->NextTileParallel(c, w, a, o, m);
+            }
+            std::string Describe() const override { return "Reopenable"; }
+          };
+          OocCrossJoinProbeSource probe(
+              ctx, {std::make_shared<ReopenableRowSource>(lrows), {}, ls});
+          ASSERT_TRUE(probe.SupportsParallelPull());
+          for (int round = 0; round < 2; ++round) {
+            ASSERT_SUCCESS(probe.OpenParallel(&pctx, 4));
+            std::atomic<size_t> total{0};
+            std::atomic<size_t> unmatched_right{0};
+            RunParallelTasks(4, [&](size_t wid) {
+              while (true) {
+                TileArena a = MakePipelineWireArena();
+                TileView t;
+                auto got = probe.NextTileParallel(&pctx, wid, a, &t, 8);
+                ASSERT_TRUE(got.HasValue());
+                if (!got.Value()) break;
+                for (uint32_t r = 0; r < t.Size(); ++r) {
+                  total.fetch_add(1);
+                  const Row row = t.RowAt(r);
+                  if (row[0].IsNull() && !row[1].IsNull() &&
+                      row[1].AsInt64() == rval) {
+                    unmatched_right.fetch_add(1);
+                  }
+                }
+              }
+            });
+            const bool expect_match = !empty_left && rval == 15;
+            EXPECT_EQ(unmatched_right.load(), expect_match ? 0U : 1U);
+            if (kind == JoinKind::kRightOuter) {
+              EXPECT_EQ(total.load(), 1U);
+            } else {
+              EXPECT_EQ(total.load(), lrows.size() + (expect_match ? 0U : 1U));
+            }
+          }
+        }
+      }
+    }
   }
 }
 

@@ -3100,6 +3100,8 @@ class OocCrossJoinBuildSink final : public PipelineSink {
   std::vector<std::unique_ptr<SpillableStore>> worker_stores_;
 };
 
+struct OocScalarCrossState;
+
 class
     OocCrossJoinProbeSource final  // NOLINT(cppcoreguidelines-special-member-functions):
     : public PipelineSource {
@@ -3185,6 +3187,7 @@ class
   std::mutex parallel_fallback_mu_;
   bool parallel_serial_fallback_{false};
   StagedRowTileBuffer pending_out_;
+  std::unique_ptr<OocScalarCrossState> scalar_state_;
 };
 
 class OocLazyCrossJoinSource final : public PipelineSource {
@@ -3283,6 +3286,7 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   uint64_t cur_right_gidx_{0};
   bool right_cursor_needs_reseek_{false};
   StagedRowTileBuffer pending_out_;
+  std::unique_ptr<OocScalarCrossState> scalar_state_;
 };
 
 struct RecursiveTerms {
