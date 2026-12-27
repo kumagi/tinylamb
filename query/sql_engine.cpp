@@ -12947,6 +12947,21 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
           if (!internal_elem && !internal_off) {
             match = column->Name();
           }
+        } else if (info->has_element && !info->declared_fields.empty()) {
+          size_t field_hits = 0;
+          string matched_field;
+          for (const string& f : info->declared_fields) {
+            if (EqCi(f, name)) {
+              ++field_hits;
+              matched_field = f;
+            }
+          }
+          if (field_hits == 1) {
+            match = CN(info->alias, std::move(matched_field));
+            renamed = true;
+          } else if (field_hits > 1) {
+            res.repeated = true;
+          }
         }
       } else if (const Column* column = FindColumnCi(leaf_schemas[i], name)) {
         match = column->Name();
@@ -12972,7 +12987,8 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       }
       const BareResolution res = resolve_bare(c.name, first, last);
       if (!res.repeated && res.owner && res.renamed) {
-        *out = ColumnValueExp(*res.owner);
+        Expr rw = rewrite_unnest_col(*res.owner, first, last);
+        *out = rw ? std::move(rw) : ColumnValueExp(*res.owner);
         return true;
       }
       return false;
@@ -13020,6 +13036,9 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
               if (!rewrite_all && outputs != nullptr &&
                   HasNonIdentitySelectAlias(*outputs, name)) {
                 return n;
+              }
+              if (Expr rw = rewrite_unnest_col(*res.owner, first, last)) {
+                return rw;
               }
               return ColumnValueExp(*res.owner);
             }
