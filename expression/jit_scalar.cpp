@@ -3002,20 +3002,26 @@ struct SsaExprEnv {
           SsaValueId bitmap = in_col.bitmap;
           if (data == kInvalidSsaValue &&
               in_col.inputs_base != kInvalidSsaValue) {
+            // `defer_in_ptrs` deliberately deferred these descriptor loads out
+            // of the preheader so wide scalar loops fit in GPRs; volatile keeps
+            // LICM from hoisting them back into the preheader and spilling them
+            // to `(%rsp)` (same pattern as `SsaAggColumns::cold`). Shared
+            // narrow call slices fit in GPRs and stay non-volatile.
+            const bool pin_defer = !in_shared_slice;
             const SsaValueId in_arr =
                 in_col.out_slot != SIZE_MAX
                     ? b.LoadAt(in_col.inputs_base,
                                b.ConstI64(
                                    static_cast<int64_t>(4U * in_col.out_slot)),
-                               SsaType::Ptr(in_alias))
+                               SsaType::Ptr(in_alias), 8, pin_defer)
                     : in_col.inputs_base;
             const uint64_t base_slot = uint64_t{in_col.col_idx} * 2U;
             data = b.LoadAt(in_arr, b.ConstI64(static_cast<int64_t>(base_slot)),
-                            SsaType::Ptr(in_alias));
+                            SsaType::Ptr(in_alias), 8, pin_defer);
             if (!a.assume_nonnull) {
               bitmap = b.LoadAt(
                   in_arr, b.ConstI64(static_cast<int64_t>(base_slot + 1U)),
-                  SsaType::Ptr(in_alias));
+                  SsaType::Ptr(in_alias), 8, pin_defer);
             }
           }
           SsaValueId hoisted_bm_word = kInvalidSsaValue;
@@ -4863,19 +4869,38 @@ LambSsaProgram BuildFusedGroupAggSsa(
           ? EmitConstI128(b, (Pow10U128(kDecimal64MaxPrecision) - 1U) * 2U + 1U)
           : kInvalidSsaValue;
 
+  // When k_star >= 2, update out_step_hits / out_step_null_rej directly in L1
+  // instead of holding k_star loop-carried PHIs across the probe+agg loop
+  // (avoids spilling 3+ GPRs on multi-step fused star-join+agg kernels).
+  const bool direct_star_counts = k_star >= 2U;
   SsaValueId star_hit_buf = kInvalidSsaValue;
   SsaValueId star_nrej_buf = kInvalidSsaValue;
+  auto zero_direct_counts = [&](size_t off, std::string tag) {
+    const SsaValueId out = fg_ptr(off, cnt_a);
+    EmitIfThen(b, b.IsNotNullPtr(out), std::move(tag), [&] {
+      for (size_t s = 0; s < k_star; ++s) {
+        b.StoreAt(out, b.ConstI64(static_cast<int64_t>(s)), z64);
+      }
+    });
+  };
   if (k_star > 0U) {
-    star_hit_buf =
-        b.AllocaScratch(SsaType::I64(), static_cast<uint32_t>(k_star), cnt_a);
-    for (size_t s = 0; s < k_star; ++s) {
-      b.StoreAt(star_hit_buf, b.ConstI64(static_cast<int64_t>(s)), z64);
-    }
-    if (!fg_assume_nn) {
-      star_nrej_buf =
+    if (direct_star_counts) {
+      zero_direct_counts(offsetof(FgDesc, out_step_hits), "fg.zh");
+      if (!fg_assume_nn) {
+        zero_direct_counts(offsetof(FgDesc, out_step_null_rej), "fg.zn");
+      }
+    } else {
+      star_hit_buf =
           b.AllocaScratch(SsaType::I64(), static_cast<uint32_t>(k_star), cnt_a);
       for (size_t s = 0; s < k_star; ++s) {
-        b.StoreAt(star_nrej_buf, b.ConstI64(static_cast<int64_t>(s)), z64);
+        b.StoreAt(star_hit_buf, b.ConstI64(static_cast<int64_t>(s)), z64);
+      }
+      if (!fg_assume_nn) {
+        star_nrej_buf = b.AllocaScratch(SsaType::I64(),
+                                        static_cast<uint32_t>(k_star), cnt_a);
+        for (size_t s = 0; s < k_star; ++s) {
+          b.StoreAt(star_nrej_buf, b.ConstI64(static_cast<int64_t>(s)), z64);
+        }
       }
     }
   }
@@ -4965,8 +4990,15 @@ LambSsaProgram BuildFusedGroupAggSsa(
       !fg_ops.empty() ? span<const StageProgram::Op>{fg_ops}
                       : span<const StageProgram::Op>{stage_ir.ops};
 
-  auto bump_counter = [&](SsaValueId buf, size_t s) {
+  auto bump_counter = [&](SsaValueId buf, size_t desc_off, size_t s) {
     const SsaValueId idx = b.ConstI64(static_cast<int64_t>(s));
+    if (direct_star_counts) {
+      const SsaValueId out = fg_ptr(desc_off, cnt_a);
+      EmitIfThen(b, b.IsNotNullPtr(out), "fg.bc", [&] {
+        b.StoreAt(out, idx, b.Add(b.LoadAt(out, idx, SsaType::I64()), one64));
+      });
+      return;
+    }
     b.StoreAt(buf, idx, b.Add(b.LoadAt(buf, idx, SsaType::I64()), one64));
   };
 
@@ -5042,7 +5074,7 @@ LambSsaProgram BuildFusedGroupAggSsa(
                 b.ConstI64(std::bit_cast<int64_t>(FlatAoS16Slot::kEmpty)));
             const SsaValueId pass = step.is_anti ? b.Not(hit) : hit;
             b.BreakIf(b.Not(pass));
-            bump_counter(star_hit_buf, s);
+            bump_counter(star_hit_buf, offsetof(FgDesc, out_step_hits), s);
             if (!need_brow) return z64;
             SsaValueId brow = b.Trunc(head, SsaType::U32());
             if (step.layout == L::kFlatAoS16) {
@@ -5079,7 +5111,8 @@ LambSsaProgram BuildFusedGroupAggSsa(
               EmitIfThen(
                   b, key_is_null, "fg.snull",
                   [&] {
-                    bump_counter(star_nrej_buf, s);
+                    bump_counter(star_nrej_buf,
+                                 offsetof(FgDesc, out_step_null_rej), s);
                     b.BreakIf(btrue);
                   },
                   SsaBranchHint::kUnlikely);
@@ -5089,8 +5122,10 @@ LambSsaProgram BuildFusedGroupAggSsa(
               (void)EmitIfElse1(
                   b, key_is_null, "fg.snull", SsaType::I64(),
                   [&] {
-                    bump_counter(star_nrej_buf, s);
-                    bump_counter(star_hit_buf, s);
+                    bump_counter(star_nrej_buf,
+                                 offsetof(FgDesc, out_step_null_rej), s);
+                    bump_counter(star_hit_buf, offsetof(FgDesc, out_step_hits),
+                                 s);
                     return z64;
                   },
                   run_probe_body, SsaBranchHint::kUnlikely);
@@ -5424,7 +5459,7 @@ LambSsaProgram BuildFusedGroupAggSsa(
       }
     });
   };
-  if (k_star > 0U) {
+  if (k_star > 0U && !direct_star_counts) {
     flush_star_counts(offsetof(FgDesc, out_step_hits), star_hit_buf, "fg.sh");
     if (!fg_assume_nn) {
       flush_star_counts(offsetof(FgDesc, out_step_null_rej), star_nrej_buf,
@@ -10085,17 +10120,54 @@ LambSsaProgram BuildScalarStageSsaImpl(
     count_stage_shape(programs[i], needed_of(i));
   }
 
-  const bool defer_in_ptrs =
-      simd_width == 0U &&
-      (total_in_cols >= 5U || (any_call && total_in_cols >= 2U) ||
-       (filter != nullptr && output_count >= 2U));
-  const bool defer_out_ptrs =
-      simd_width == 0U &&
-      ((any_call && !active_out_slots.empty()) ||
-       active_out_slots.size() >= 4U ||
-       (filter != nullptr && active_out_slots.size() >= 2U));
   const bool hoist_nonnull_inputs =
       is_single_hot || (is_escape_region && escape_assume_nonnull);
+
+  StageOptResult filter_opt;
+  std::vector<StageOptResult> proj_opts;
+  if (use_opt_facts) {
+    if ((!filter || precomputed_filter_opt != nullptr) &&
+        precomputed_proj_opts.size() == programs.size()) {
+      if (filter) filter_opt = *precomputed_filter_opt;
+      proj_opts.assign(precomputed_proj_opts.begin(),
+                       precomputed_proj_opts.end());
+    } else {
+      AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, frame_columns,
+                         guards ? span<const StageInputGuards>(guards, 1)
+                                : span<const StageInputGuards>{},
+                         wp_all_unchecked, &filter_opt, &proj_opts);
+    }
+  }
+
+  const bool elide_simd_nulls_pre =
+      is_single_hot && !filter && output_count > 0U && use_opt_facts &&
+      AllProjOutputsProvenNonNullUnderNonNullInputs(programs);
+  const std::vector<MultiRootProjGroup> simd_mr_groups =
+      (simd_width >= 2U && !is_single_gen && !is_escape_region && !filter &&
+       use_opt_facts && programs.size() == 1U &&
+       programs[0]->outputs.size() >= 2U)
+          ? BuildMultiRootProjGroups(*programs[0], &proj_opts[0],
+                                     /*has_input_bms=*/!is_single_hot,
+                                     /*carry_out_nulls=*/!elide_simd_nulls_pre,
+                                     active_root_mask)
+          : std::vector<MultiRootProjGroup>{};
+  // When L19 vertical slicing splits a SIMD projection into per-slice loops
+  // inside `simd.l19.tile`, defer hoisting input/output pointers out of entry
+  // and load only the active slice's pointers inside each slice.
+  const bool defer_simd_l19 = !simd_mr_groups.empty();
+
+  const bool defer_in_ptrs =
+      defer_simd_l19 ||
+      (simd_width == 0U &&
+       (total_in_cols >= 5U || (!hoist_nonnull_inputs && total_in_cols >= 4U) ||
+        (any_call && total_in_cols >= 2U) ||
+        (filter != nullptr && output_count >= 2U)));
+  const bool defer_out_ptrs =
+      defer_simd_l19 || defer_in_ptrs ||
+      (simd_width == 0U &&
+       ((any_call && !active_out_slots.empty()) ||
+        active_out_slots.size() >= 4U ||
+        (filter != nullptr && active_out_slots.size() >= 2U)));
 
   const char* fn_name =
       is_escape_region
@@ -10107,11 +10179,11 @@ LambSsaProgram BuildScalarStageSsaImpl(
   LambSsaBuilder b(fn_name, SsaType::I64(), "tinylamb.stage");
   b.Program().prefer_vec_width = prefer_vec_width;
   b.Program().disable_loop_vec = (simd_width >= 2U && !is_single_gen);
-  // Tier A is selected only for explicit-SIMD stages (and their scalar gen /
-  // dense_scalar fallback siblings), so route Tier A through
-  // `kTierAVecPipeline` (avoiding SLP/unroll bloat on fallback loops); Tier B
-  // ignores this flag.
-  b.Program().is_explicit_simd = true;
+  // Route explicit-SIMD stages through `kTierAVecPipeline` (no SLP/unroll
+  // bloat) and scalar stages (including `stage_gen`) through
+  // `kTierAScalarPipeline` so SLP vectorizes scalar FP/arithmetic checks
+  // instead of spilling GPRs; Tier B ignores this flag.
+  b.Program().is_explicit_simd = (simd_width >= 2U && !is_single_gen);
   if (is_escape_region) {
     b.Program().is_internal = true;
     b.Program().no_inline = true;
@@ -10194,7 +10266,9 @@ LambSsaProgram BuildScalarStageSsaImpl(
     if (filter_req.row) {
       p3.nonnull = true;
       p3.align = alignof(LambScalar::Input);
-      p3.deref_bytes = sizeof(LambScalar::Input);
+      if (!defer_in_ptrs) {
+        p3.deref_bytes = sizeof(LambScalar::Input);
+      }
     }
     if (filter_req.query) {
       p4.nonnull = true;
@@ -10337,7 +10411,8 @@ LambSsaProgram BuildScalarStageSsaImpl(
     const span<const uint32_t> src =
         links.sources.empty() ? span<const uint32_t>{}
                               : span<const uint32_t>{links.sources[i]};
-    const bool defer_out_in = defer_out_ptrs && any_call && defer_in_ptrs;
+    const bool defer_out_in =
+        defer_out_ptrs && defer_in_ptrs && !defer_simd_l19;
     auto cols =
         need_row
             ? senv.LoadInputs(
@@ -10393,22 +10468,6 @@ LambSsaProgram BuildScalarStageSsaImpl(
         senv.InitDerived(*programs[i], bindings[i].literals, needed_of(i));
   }
 
-  StageOptResult filter_opt;
-  std::vector<StageOptResult> proj_opts;
-  if (use_opt_facts) {
-    if ((!filter || precomputed_filter_opt != nullptr) &&
-        precomputed_proj_opts.size() == programs.size()) {
-      if (filter) filter_opt = *precomputed_filter_opt;
-      proj_opts.assign(precomputed_proj_opts.begin(),
-                       precomputed_proj_opts.end());
-    } else {
-      AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, frame_columns,
-                         guards ? span<const StageInputGuards>(guards, 1)
-                                : span<const StageInputGuards>{},
-                         wp_all_unchecked, &filter_opt, &proj_opts);
-    }
-  }
-
   const auto filter_cache =
       filter ? senv.PrecomputeScalar(*filter, filter_literals,
                                      use_opt_facts ? &filter_opt : nullptr)
@@ -10433,15 +10492,17 @@ LambSsaProgram BuildScalarStageSsaImpl(
 
   auto get_out_values = [&](const ScalarOutBinding& dest) -> SsaValueId {
     if (dest.values != kInvalidSsaValue) return dest.values;
+    const bool pin_out = defer_in_ptrs && !defer_simd_l19 && !any_call;
     return b.LoadAt(outputs_arg,
                     b.ConstI64(static_cast<int64_t>(4 * dest.output_idx + 2U)),
-                    SsaType::Ptr(dest.val_a));
+                    SsaType::Ptr(dest.val_a), 8, pin_out);
   };
   auto get_out_nulls = [&](const ScalarOutBinding& dest) -> SsaValueId {
     if (dest.nulls != kInvalidSsaValue) return dest.nulls;
+    const bool pin_out = defer_in_ptrs && !defer_simd_l19 && !any_call;
     return b.LoadAt(outputs_arg,
                     b.ConstI64(static_cast<int64_t>(4 * dest.output_idx + 3U)),
-                    SsaType::Ptr(dest.null_a));
+                    SsaType::Ptr(dest.null_a), 8, pin_out);
   };
   auto store_null_word = [&](SsaValueId word, const ScalarOutBinding& dest,
                              SsaValueId word_idx) {
@@ -11468,7 +11529,8 @@ LambSsaProgram BuildScalarStageSsaImpl(
               std::vector<SsaValueId>(done.begin() + 3, done.end())};
     };
 
-    const bool simd_all_nn = is_single_hot || unique_bitmaps.empty();
+    const bool simd_all_nn =
+        is_single_hot || (!defer_simd_l19 && unique_bitmaps.empty());
     const bool elide_simd_nulls = is_single_hot && can_elide_proj_nulls();
     const size_t simd_out_count = active_out_slots.size();
     const size_t simd_nw_cnt = elide_simd_nulls ? 0U : simd_out_count;
@@ -12094,14 +12156,7 @@ LambSsaProgram BuildScalarStageSsaImpl(
             });
       }
     } else if (!filter) {
-      const std::vector<MultiRootProjGroup> mr_groups =
-          (use_opt_facts && programs.size() == 1U &&
-           programs[0]->outputs.size() >= 2U)
-              ? BuildMultiRootProjGroups(*programs[0], &proj_opts[0],
-                                         /*has_input_bms=*/!simd_all_nn,
-                                         /*carry_out_nulls=*/!elide_simd_nulls,
-                                         active_root_mask)
-              : std::vector<MultiRootProjGroup>{};
+      const std::vector<MultiRootProjGroup>& mr_groups = simd_mr_groups;
 
       auto emit_slice = [&](const MultiRootProjGroup* grp, SsaValueId begin,
                             SsaValueId end, uint32_t align,
@@ -12118,67 +12173,163 @@ LambSsaProgram BuildScalarStageSsaImpl(
             return g;
           };
         };
-        if (elide_simd_nulls) {
-          return run_region(0, all_ops, begin, end, shape, flow0, tag,
-                            LaneStore::kDense, sliced(flat_group(align)),
-                            dense_nulls);
-        }
-        std::vector<SsaValueId> bms = unique_bitmaps;
-        if (grp != nullptr) {
-          bms.clear();
-          for (const uint32_t slot : grp->in_slots) {
-            const auto& cols = bindings[0].cols;
-            const SsaValueId bm =
-                slot < cols.size() ? cols[slot].bitmap : kInvalidSsaValue;
-            if (!simd_all_nn && bm != kInvalidSsaValue &&
-                std::ranges::find(bms, bm) == bms.end()) {
-              bms.push_back(bm);
+        auto run_slice_body = [&]() -> FlowState {
+          // Load only this slice's input and output pointers when L19 deferred
+          // them out of `entry`, keeping live GPR count minimal across slices.
+          struct DeferredSliceGuard {
+            std::vector<ScalarOutBinding>& bvec;
+            std::vector<uint32_t> cols_loaded;
+            std::vector<size_t> outs_loaded;
+            ~DeferredSliceGuard() {
+              for (const uint32_t s : cols_loaded) {
+                bvec[0].cols[s].data = kInvalidSsaValue;
+                bvec[0].cols[s].bitmap = kInvalidSsaValue;
+              }
+              for (const size_t r : outs_loaded) {
+                bvec[r].values = kInvalidSsaValue;
+                bvec[r].nulls = kInvalidSsaValue;
+              }
+            }
+          } slice_guard{bindings, {}, {}};
+          if (defer_simd_l19 && grp != nullptr) {
+            const SsaValueId in_base =
+                b.LoadAt(outputs_arg, z64, SsaType::Ptr(in_a));
+            for (const uint32_t slot : grp->in_slots) {
+              if (slot >= bindings[0].cols.size()) continue;
+              auto& col = bindings[0].cols[slot];
+              if (col.data != kInvalidSsaValue) continue;
+              col.data =
+                  b.LoadAt(in_base, b.ConstI64(static_cast<int64_t>(slot * 2U)),
+                           SsaType::Ptr(in_a));
+              if (!hoist_nonnull_inputs) {
+                col.bitmap = b.LoadAt(
+                    in_base, b.ConstI64(static_cast<int64_t>(slot * 2U + 1U)),
+                    SsaType::Ptr(in_a));
+              }
+              slice_guard.cols_loaded.push_back(slot);
+            }
+            for (const size_t r : grp->roots) {
+              if (r >= bindings.size()) continue;
+              bindings[r].values = b.LoadAt(
+                  outputs_arg, b.ConstI64(static_cast<int64_t>(4U * r + 2U)),
+                  SsaType::Ptr(val_alias[r]));
+              bindings[r].nulls = b.LoadAt(
+                  outputs_arg, b.ConstI64(static_cast<int64_t>(4U * r + 3U)),
+                  SsaType::Ptr(null_alias[r]));
+              slice_guard.outs_loaded.push_back(r);
             }
           }
-        }
-        const span<const size_t> slots =
-            grp != nullptr ? span<const size_t>(grp->roots) : active_out_slots;
-        shape.errors = true;
-        return for_words(
-            begin, end, shape, flow0, "simd.w64",
-            [&](SsaValueId blk, SsaValueId word_idx, FlowState& fs) {
-              const SsaBmWords words = load_bm_words(bms, word_idx);
-              FlowState in = fs;
-              in.nw.assign(slots.size(), z64);
-              const FlowState res = run_region(
-                  0, all_ops, z64, b.ConstI64(64),
-                  {.errors = true, .nulls = slots.size()}, in,
-                  simd_all_nn ? "simd.hot" : "simd.warm", LaneStore::kDense,
-                  sliced(word_group(blk, words, blk)), dense_nulls);
-              for (size_t k = 0; k < slots.size(); ++k) {
-                store_null_word(res.nw[k], bindings[slots[k]], word_idx);
+          if (elide_simd_nulls) {
+            return run_region(0, all_ops, begin, end, shape, flow0, tag,
+                              LaneStore::kDense, sliced(flat_group(align)),
+                              dense_nulls);
+          }
+          std::vector<SsaValueId> bms = unique_bitmaps;
+          if (grp != nullptr) {
+            bms.clear();
+            for (const uint32_t slot : grp->in_slots) {
+              const auto& cols = bindings[0].cols;
+              const SsaValueId bm =
+                  slot < cols.size() ? cols[slot].bitmap : kInvalidSsaValue;
+              if (!simd_all_nn && bm != kInvalidSsaValue &&
+                  std::ranges::find(bms, bm) == bms.end()) {
+                bms.push_back(bm);
               }
-              fs.err = res.err;
-              fs.rep = res.rep;
-            });
+            }
+          }
+          const span<const size_t> slots = grp != nullptr
+                                               ? span<const size_t>(grp->roots)
+                                               : active_out_slots;
+          shape.errors = true;
+          return for_words(
+              begin, end, shape, flow0, "simd.w64",
+              [&](SsaValueId blk, SsaValueId word_idx, FlowState& fs) {
+                const SsaBmWords words = load_bm_words(bms, word_idx);
+                FlowState in = fs;
+                in.nw.assign(slots.size(), z64);
+                const FlowState res = run_region(
+                    0, all_ops, z64, b.ConstI64(64),
+                    {.errors = true, .nulls = slots.size()}, in,
+                    simd_all_nn ? "simd.hot" : "simd.warm", LaneStore::kDense,
+                    sliced(word_group(blk, words, blk)), dense_nulls);
+                for (size_t k = 0; k < slots.size(); ++k) {
+                  store_null_word(res.nw[k], bindings[slots[k]], word_idx);
+                }
+                fs.err = res.err;
+                fs.rep = res.rep;
+              });
+        };
+        if (defer_simd_l19 && grp != nullptr) {
+          // Guard with `begin < end` so LICM keeps each slice's pointer loads
+          // inside the slice rather than hoisting all slices into `entry`.
+          FlowShape ret_shape = shape;
+          if (!elide_simd_nulls) ret_shape.errors = true;
+          const auto def_vals = pack_flow(ret_shape, flow0);
+          std::vector<SsaType> rts;
+          rts.reserve(def_vals.size());
+          for (const SsaValueId v : def_vals) {
+            rts.push_back(b.Program().insts[v].type);
+          }
+          auto sl_if = b.BeginIf("simd.l19.s",
+                                 b.ICmp(SsaCmpPred::kULt, begin, end), rts);
+          const FlowState res = run_slice_body();
+          b.BeginElse(sl_if, pack_flow(ret_shape, res));
+          return unpack_flow(ret_shape, b.EndIf(sl_if, def_vals));
+        }
+        return run_slice_body();
       };
 
       if (!mr_groups.empty()) {
-        const uint32_t l1_tile = std::min(region_plan.tile_rows, 256U);
-        const FlowShape shape{
-            .errors = !elide_simd_nulls || any_dec_deopt ||
-                      !std::ranges::all_of(mr_groups,
-                                           &MultiRootProjGroup::unchecked)};
-        auto tlp = b.BeginLoop(SsaRegionKind::kLoopTile, "simd.l19.tile", z64,
-                               full_end, pack_flow(shape, flow0), 1, l1_tile, 0,
-                               /*nuw_step=*/true);
-        FlowState fs = unpack_flow(shape, tlp.carried);
-        const SsaValueId t_next =
-            b.Add(tlp.iv, b.ConstI64(l1_tile), SsaCheckMode::kNuw);
-        const SsaValueId t_end = b.Select(
-            b.ICmp(SsaCmpPred::kULt, t_next, full_end), t_next, full_end);
-        for (const auto& grp : mr_groups) {
-          const FlowState r =
-              emit_slice(&grp, tlp.iv, t_end, alignof(int64_t), "simd.hot");
-          fs.err = senv.Bor(fs.err, r.err);
-          fs.rep = senv.Bor(fs.rep, r.rep);
+        // Only wrap vertical slices in an outer L1 tile loop when at least two
+        // slices share an input column (L1 reuse). Completely disjoint slices
+        // have zero cross-slice reuse, so running them sequentially over
+        // [0, full_end) lets each slice's base pointers die before the next
+        // slice loads its own (preventing outer-loop LSR pointer-IV spills).
+        bool slices_share_input = false;
+        if (mr_groups.size() >= 2U) {
+          std::vector<uint32_t> seen_slots;
+          for (const auto& grp : mr_groups) {
+            for (const uint32_t s : grp.in_slots) {
+              if (std::ranges::find(seen_slots, s) != seen_slots.end()) {
+                slices_share_input = true;
+                break;
+              }
+              seen_slots.push_back(s);
+            }
+            if (slices_share_input) break;
+          }
         }
-        body = unpack_flow(shape, b.EndLoop(tlp, pack_flow(shape, fs)));
+        if (slices_share_input) {
+          const uint32_t l1_tile = std::min(region_plan.tile_rows, 256U);
+          const FlowShape shape{
+              .errors = !elide_simd_nulls || any_dec_deopt ||
+                        !std::ranges::all_of(mr_groups,
+                                             &MultiRootProjGroup::unchecked)};
+          auto tlp = b.BeginLoop(SsaRegionKind::kLoopTile, "simd.l19.tile", z64,
+                                 full_end, pack_flow(shape, flow0), 1, l1_tile,
+                                 0, /*nuw_step=*/true);
+          FlowState fs = unpack_flow(shape, tlp.carried);
+          const SsaValueId t_next =
+              b.Add(tlp.iv, b.ConstI64(l1_tile), SsaCheckMode::kNuw);
+          const SsaValueId t_end = b.Select(
+              b.ICmp(SsaCmpPred::kULt, t_next, full_end), t_next, full_end);
+          for (const auto& grp : mr_groups) {
+            const FlowState r =
+                emit_slice(&grp, tlp.iv, t_end, alignof(int64_t), "simd.hot");
+            fs.err = senv.Bor(fs.err, r.err);
+            fs.rep = senv.Bor(fs.rep, r.rep);
+          }
+          body = unpack_flow(shape, b.EndLoop(tlp, pack_flow(shape, fs)));
+        } else {
+          FlowState fs = flow0;
+          for (const auto& grp : mr_groups) {
+            const FlowState r =
+                emit_slice(&grp, z64, full_end, alignof(int64_t), "simd.hot");
+            fs.err = senv.Bor(fs.err, r.err);
+            fs.rep = senv.Bor(fs.rep, r.rep);
+          }
+          body = fs;
+        }
       } else {
         std::vector<SsaValueId> align_ptrs;
         const bool do_align_spec =

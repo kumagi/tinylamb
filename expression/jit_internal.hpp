@@ -1571,12 +1571,32 @@ inline Val* EmitIsNullBit(IrUnit& u, Val* bitmap, Val* physical,
 inline Val* EmitLaneNullsIr(IrUnit& u, unsigned width, Val* bitmap, Val* row,
                             bool maybe_absent = false, bool rotate = false) {
   if (maybe_absent) {
+    if (llvm::isa<llvm::ConstantPointerNull>(bitmap)) {
+      return width == 1U ? static_cast<Val*>(BFalse(u))
+                         : u.b.CreateVectorSplat(width, BFalse(u));
+    }
+    if (width == 1U) {
+      // Branchless nullable bitmap read: redirect nullptr to a 8-byte .rodata
+      // zero word instead of splitting scalar loops into per-column diamond
+      // CFGs (avoids live-range/spill explosion across multi-column nullable
+      // loops and keeps loops straight-line for auto-vectorization).
+      llvm::GlobalVariable* zero_gv =
+          u.mod->getGlobalVariable("lamb.nulls.zero", /*AllowInternal=*/true);
+      if (zero_gv == nullptr) {
+        static constexpr uint64_t kZero = 0ULL;
+        zero_gv = EmitConstArrayGlobal<uint64_t>(u, "lamb.nulls.zero", kZero);
+      }
+      Val* word_ptr = u.b.CreateGEP(u.i64, bitmap, u.LShr(row, u.I64(6)));
+      Val* safe_ptr = u.Sel(u.b.CreateIsNull(bitmap), zero_gv, word_ptr);
+      auto* word = u.Load(u.i64, safe_ptr, 8);
+      Val* bit = rotate ? u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
+                                         {word, word, row})
+                        : u.LShr(word, u.And(row, u.I64(63)));
+      return u.b.CreateTrunc(bit, u.i1);
+    }
     return u.IfElse(
         u.b.CreateIsNull(bitmap), "nulls.no",
-        [&]() -> Val* {
-          return width == 1U ? static_cast<Val*>(BFalse(u))
-                             : u.b.CreateVectorSplat(width, BFalse(u));
-        },
+        [&]() -> Val* { return u.b.CreateVectorSplat(width, BFalse(u)); },
         [&]() -> Val* {
           return EmitLaneNullsIr(u, width, bitmap, row, false, rotate);
         });

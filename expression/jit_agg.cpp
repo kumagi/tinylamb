@@ -62,13 +62,16 @@ AggExactSpecs RegisterAggExactSpecs(LambSsaBuilder& b, uint8_t dom_exact) {
       .readonly_args = {},
       .nonnull_args = {0},
   });
+  // `ExactAddWindow3` runs once per 1,024-row tile (cold post-loop finalize);
+  // keep it an external `preserve_most` call so multi-SUM SoA modules do not
+  // inline 7+ copies of its 150-line carry/normalize body (compile-time bloat).
   s.win3_bc = b.AddCallSpec(SsaExternalCallSpec{
-      .name = "TinylambBcExactAddWindow3",
-      .fallback_name = "TinylambExactAddWindow3",
+      .name = "TinylambExactAddWindow3",
+      .fallback_name = {},
       .ret_type = SsaType::I64(),
       .arg_types = {SsaType::Ptr(dom_exact), SsaType::I32(), SsaType::I64(),
                     SsaType::I64(), SsaType::I64(), SsaType::I32()},
-      .is_bc = true,
+      .is_bc = false,
       .preserve_most = true,
       .readonly = false,
       .no_sync_no_free = false,
@@ -805,7 +808,135 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
                  size_t{slots[a].window_sum};
         },
         [&](size_t a) { return slots[a].window_sum; });
+    // Fold >=2 homogeneous single-aggregate K5b window chunks into a single
+    // loop indexed by a constant `(agg_idx, slot_word_off)` table so wide
+    // multi-SUM(DOUBLE) queries (e.g. 7x SUM in TPC-DS q2/q59) emit ONE
+    // AVX/scalar K5b loop instead of N copies (7x lower compile latency and
+    // smaller I-cache footprint while staying a single-function module).
+    auto emit_homog_k5b_loop = [&](span<const size_t> aggs, bool has_nulls,
+                                   const char* tag) {
+      // Interleave `(agg_idx, slot_word_off)` into a single constant table and
+      // load the per-aggregate array bases inside `klp` (1x per 1024-row tile)
+      // so the inner AVX/scalar K5b loops keep 4 fewer outer pointers live.
+      vector<uint64_t> pair_tbl;
+      pair_tbl.reserve(aggs.size() * 2U);
+      for (const size_t a : aggs) {
+        pair_tbl.push_back(static_cast<uint64_t>(a));
+        pair_tbl.push_back(static_cast<uint64_t>(slots[a].off));
+      }
+      const uint32_t pair_tid =
+          b.AddConstTable64("soa.k5b.tbl", std::move(pair_tbl), env.dom_in);
+      const SsaValueId pair_ptr = b.ConstTablePtr(pair_tid, env.dom_in);
+      const SsaValueId ve =
+          b.And(env.count, b.ConstI64(~static_cast<int64_t>(W - 1U)));
+
+      auto klp = b.BeginLoop(SsaRegionKind::kLoopVec, tag, b.ConstI64(0),
+                             b.ConstI64(static_cast<int64_t>(aggs.size())), {},
+                             1, 0, 0,
+                             /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+      const SsaValueId pair_off = b.Shl(klp.iv, b.ConstI64(1));
+      const SsaValueId a_idx = b.LoadAt(pair_ptr, pair_off, SsaType::I64(), 8);
+      const SsaValueId s_off =
+          b.LoadAt(pair_ptr, b.Or(pair_off, b.ConstI64(1)), SsaType::I64(), 8);
+      const SsaValueId vals_arr =
+          b.DescLoad(env.desc, 0U, SsaType::Ptr(env.dom_in),
+                     /*is_volatile=*/true);
+      const SsaValueId col_val =
+          b.LoadAt(vals_arr, a_idx, SsaType::Ptr(env.dom_in), 8);
+      const SsaValueId col_null =
+          has_nulls
+              ? b.LoadAt(b.DescLoad(env.desc, 8U, SsaType::Ptr(env.dom_in),
+                                    /*is_volatile=*/true),
+                         a_idx, SsaType::Ptr(env.dom_in), 8)
+              : kInvalidSsaValue;
+      const SsaValueId col_w0 =
+          b.LoadAt(b.DescLoad(env.desc, 5U * 8U, SsaType::Ptr(env.dom_in),
+                              /*is_volatile=*/true),
+                   a_idx, SsaType::I64(), 8);
+
+      auto run_k5b_pass = [&](uint8_t width, SsaValueId begin, SsaValueId end,
+                              const char* ptag) {
+        auto lp =
+            b.BeginLoop(SsaRegionKind::kLoopVec, ptag, begin, end, {}, width);
+        const SsaValueId row = b.Add(offset, lp.iv);
+        const SsaValueId gid = b.LoadAt(gids, lp.iv, SsaType::U32(width), 4);
+        const SsaValueId valid =
+            has_nulls ? b.Not(b.LoadBit(col_null, row, width, true))
+                      : kInvalidSsaValue;
+        const SsaValueId raw = b.LoadAt(col_val, row, SsaType::I64(width), 8);
+        const SsaValueId z64 = b.ConstI64(0, width);
+        const SsaValueId z1 = b.ConstBool(false, width);
+        const std::array<SsaValueId, 6> zero_st{z64, z64, z64, z1, z1, z1};
+        const SsaValueId keep =
+            valid != kInvalidSsaValue ? valid : b.ConstBool(true, width);
+        const auto k5b = b.ExactF64WinStep(raw, keep, col_w0, zero_st,
+                                           /*two_limb=*/false,
+                                           /*split_oow=*/false);
+        EmitBailRetSsa(b, k5b[5], 0, "soa.win");
+        const SsaValueId meta = b.Or(
+            b.ZExt(k5b[3], SsaType::I64(width)),
+            b.Select(k5b[4],
+                     b.ConstI64(static_cast<int64_t>(uint64_t{1} << 32), width),
+                     z64));
+        auto extract = [&](SsaValueId v, uint8_t k) -> SsaValueId {
+          const SsaType ty = b.Program().insts[v].type;
+          return ty.IsVector() ? b.ExtractLane(v, k, ty.Scalar()) : v;
+        };
+        const SsaValueId single_grp =
+            width == 1U ? scratch_of(b.ZExt(gid, SsaType::I64()))
+                        : kInvalidSsaValue;
+        for (uint8_t k = 0; k < width; ++k) {
+          const SsaValueId group =
+              single_grp != kInvalidSsaValue
+                  ? single_grp
+                  : scratch_of(b.ZExt(b.ExtractLane(gid, k, SsaType::U32()),
+                                      SsaType::I64()));
+          const SsaValueId base = b.Gep(group, s_off, 8);
+          auto bump = [&](size_t woff, SsaValueId d) {
+            const SsaValueId p =
+                woff == 0U
+                    ? base
+                    : b.Gep(base, b.ConstI64(static_cast<int64_t>(woff)), 8);
+            b.Store(p, b.Add(b.Load(p, SsaType::I64(), 8), d), 8);
+          };
+          bump(0, extract(k5b[0], k));
+          bump(1, extract(k5b[1], k));
+          bump(2, extract(k5b[2], k));
+          bump(3, extract(meta, k));
+        }
+        b.EndLoop(lp, {});
+      };
+      run_k5b_pass(W, b.ConstI64(0), ve, "soa.v");
+      run_k5b_pass(1U, ve, env.count, "soa.s");
+      b.EndLoop(klp, {});
+    };
+
+    vector<size_t> k5b_null_aggs;
+    vector<size_t> k5b_nn_aggs;
+    vector<vector<size_t>> rem_chunks;
     for (const auto& chunk : chunks) {
+      if (chunk.size() == 1U && slots[chunk[0]].window_sum &&
+          !slots[chunk[0]].inline_sum) {
+        if (cols.HasNulls(chunk[0])) {
+          k5b_null_aggs.push_back(chunk[0]);
+        } else {
+          k5b_nn_aggs.push_back(chunk[0]);
+        }
+      } else {
+        rem_chunks.push_back(chunk);
+      }
+    }
+    if (k5b_null_aggs.size() >= 2U) {
+      emit_homog_k5b_loop(k5b_null_aggs, /*has_nulls=*/true, "soa.k5b.n");
+    } else {
+      for (const size_t a : k5b_null_aggs) rem_chunks.push_back({a});
+    }
+    if (k5b_nn_aggs.size() >= 2U) {
+      emit_homog_k5b_loop(k5b_nn_aggs, /*has_nulls=*/false, "soa.k5b.d");
+    } else {
+      for (const size_t a : k5b_nn_aggs) rem_chunks.push_back({a});
+    }
+    for (const auto& chunk : rem_chunks) {
       cols.HoistSubset(chunk);
       std::ranges::fill(w0, kInvalidSsaValue);
       bool chunk_inl = false;

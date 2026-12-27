@@ -602,17 +602,17 @@ inline constexpr llvm::StringLiteral kTierAVecPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
     "loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm),"
-    "simplifycfg,loop(loop-idiom,loop-deletion),"
+    "simplifycfg,loop(loop-deletion),"
     "sccp,correlated-propagation,constraint-elimination,"
     "dse,bdce,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierAScalarPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
     "loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm),"
-    "simplifycfg,loop(loop-idiom,loop-deletion),"
+    "simplifycfg,loop(loop-deletion),"
     "sccp,correlated-propagation,constraint-elimination,"
-    "slp-vectorizer,loop-unroll,"
-    "instcombine<no-verify-fixpoint>,dse,bdce,adce,simplifycfg)";
+    "early-cse<memssa>,instcombine<no-verify-fixpoint>,slp-vectorizer,"
+    "loop-unroll,instcombine<no-verify-fixpoint>,dse,bdce,adce,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
 
 // A7-2: Selectively links and internalizes embedded runtime bitcode helpers
