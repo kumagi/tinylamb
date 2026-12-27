@@ -14922,17 +14922,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     return (f & mask) == mask;
   };
   const uint32_t f = ComputeStatementFeatures(sel);
-  bool structural = false, vol = false;
+  bool structural = false;
   if ((f & SF::kHasGroupBy) != 0U) {
     structural |= CanonicalizeSelectAliasGroupBy(&sel, ctx);
   }
   if (has_all(f, SF::kHasMultiSource | SF::kHasUnion)) {
-    vol |= RewriteDistributeJoinOverUnionAll(&sel, ctx);
+    structural |= RewriteDistributeJoinOverUnionAll(&sel, ctx);
   }
-  if (vol) {
-    dml_fold_applied_ = true;
-    clear_plan_cache_candidate();
-  } else if (structural) {
+  if (structural) {
     plan_cache_exact_only_ = true;
   }
   uint32_t features = ComputeStatementFeatures(sel);
@@ -14952,7 +14949,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   if (((features & SF::kHasDerivedSource) != 0U) &&
       HoistDuplicateDerivedTablesToCte(&sel)) {
-    clear_plan_cache_candidate();
+    plan_cache_exact_only_ = true;
     features |= SF::kHasWith;
   }
   LiftedCtes lifted;
@@ -14974,7 +14971,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if (has_all(features, SF::kHasDerivedSource | SF::kHasMultiSource)) {
     if (const size_t fused = FuseSiblingDerivedAggregates(&sel); fused > 0) {
       fused_sibling_aggregates_ += fused;
-      clear_plan_cache_candidate();
+      plan_cache_exact_only_ = true;
     }
   }
   features = ComputeStatementFeatures(sel);

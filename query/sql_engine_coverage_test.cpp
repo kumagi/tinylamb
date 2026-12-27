@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -727,6 +728,112 @@ TEST_F(SqlEngineCoverageTest, SetOperationPlanCacheReplaysAndInvalidates) {
   const uint64_t replays_before_ok = PlanCacheStats().replays.load();
   EXPECT_FALSE(Rows(distinct_on_sql).empty());
   EXPECT_GT(PlanCacheStats().replays.load(), replays_before_ok);
+}
+
+TEST_F(SqlEngineCoverageTest, SyntacticAndSchemaRewritesKeepExactPlanCache) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE td (a INT64, b VARCHAR(10), c FLOAT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO td VALUES (1, 'p', 10.0), (2, 'q', 20.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  const auto expect_exact_replay = [&](const std::string& sql_a,
+                                       const std::string& sql_b,
+                                       const char* label) {
+    SCOPED_TRACE(label);
+    const auto first = Rows(sql_a);
+    ASSERT_FALSE(first.empty());
+    ASSERT_FALSE(session.plans.empty());
+    for (const auto& [_, entry] : session.plans) {
+      ASSERT_NE(entry, nullptr);
+      EXPECT_TRUE(entry->parameter_slots.empty());
+    }
+    const uint64_t replays_before = PlanCacheStats().replays.load();
+
+    const auto second = Rows(sql_a);
+
+    EXPECT_EQ(second, first);
+    EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+    const uint64_t replays_diff = PlanCacheStats().replays.load();
+    const uint64_t mismatch_before =
+        PlanCacheStats().parameter_mismatches.load();
+    (void)Rows(sql_b);
+    EXPECT_EQ(PlanCacheStats().replays.load(), replays_diff);
+    EXPECT_GT(PlanCacheStats().parameter_mismatches.load(), mismatch_before);
+  };
+
+  // HoistDuplicateDerivedTablesToCte (q65/q44 shape).
+  session.plans.clear();
+  const std::string hoist_a =
+      "SELECT d1.b, d1.s, d2.s FROM "
+      "(SELECT b, SUM(c) AS s FROM t WHERE a >= 1 GROUP BY b) d1 "
+      "JOIN (SELECT b, SUM(c) AS s FROM t WHERE a >= 1 GROUP BY b) d2 "
+      "ON d1.b = d2.b ORDER BY d1.b";
+  const std::string hoist_b =
+      "SELECT d1.b, d1.s, d2.s FROM "
+      "(SELECT b, SUM(c) AS s FROM t WHERE a >= 2 GROUP BY b) d1 "
+      "JOIN (SELECT b, SUM(c) AS s FROM t WHERE a >= 2 GROUP BY b) d2 "
+      "ON d1.b = d2.b ORDER BY d1.b";
+  expect_exact_replay(hoist_a, hoist_b, "HoistDuplicateDerivedTablesToCte");
+
+  // FuseSiblingDerivedAggregates (and toggle isolation via opt_bits).
+  session.plans.clear();
+  const std::string fuse_a =
+      "SELECT m.a, m.n, o.tot FROM "
+      "(SELECT a, COUNT(*) AS n FROM t GROUP BY a) m "
+      "JOIN (SELECT a, SUM(c) AS tot FROM t WHERE c > 0.5 GROUP BY a) o "
+      "ON m.a = o.a ORDER BY m.a";
+  const std::string fuse_b =
+      "SELECT m.a, m.n, o.tot FROM "
+      "(SELECT a, COUNT(*) AS n FROM t GROUP BY a) m "
+      "JOIN (SELECT a, SUM(c) AS tot FROM t WHERE c > 1.5 GROUP BY a) o "
+      "ON m.a = o.a ORDER BY m.a";
+  const auto fused_rows = Rows(fuse_a);
+  EXPECT_EQ(engine_->LastFusedSiblingAggregates(), 1U);
+  expect_exact_replay(fuse_a, fuse_b, "FuseSiblingDerivedAggregates");
+  {
+    const char* prev = platform::GetEnv("TINYLAMB_FUSE_SIBLING_AGG");
+    const std::string saved = prev != nullptr ? prev : "";
+    const bool had_prev = prev != nullptr;
+    platform::SetEnv("TINYLAMB_FUSE_SIBLING_AGG", "0", 1);
+    const uint64_t replays_toggle = PlanCacheStats().replays.load();
+    const auto unfused_rows = Rows(fuse_a);
+    if (had_prev) {
+      platform::SetEnv("TINYLAMB_FUSE_SIBLING_AGG", saved.c_str(), 1);
+    } else {
+      platform::UnsetEnv("TINYLAMB_FUSE_SIBLING_AGG");
+    }
+    EXPECT_EQ(unfused_rows, fused_rows);
+    EXPECT_EQ(PlanCacheStats().replays.load(), replays_toggle);
+  }
+
+  // RewriteDistributeJoinOverUnionAll (schema-only; must replay and not mark
+  // the fingerprint volatile, and must invalidate on DDL).
+  session.plans.clear();
+  const std::string dist_a =
+      "SELECT u.a, u.b, d.c FROM "
+      "(SELECT a, b FROM t UNION ALL SELECT a, b FROM td) u "
+      "JOIN td d ON u.a = d.a WHERE d.a >= 1 ORDER BY u.a, u.b";
+  const std::string dist_b =
+      "SELECT u.a, u.b, d.c FROM "
+      "(SELECT a, b FROM t UNION ALL SELECT a, b FROM td) u "
+      "JOIN td d ON u.a = d.a WHERE d.a >= 2 ORDER BY u.a, u.b";
+  expect_exact_replay(dist_a, dist_b, "RewriteDistributeJoinOverUnionAll");
+
+  RunSql(engine_.get(), context_.get(), "DROP TABLE td");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE td (a INT64, b VARCHAR(10), c FLOAT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO td VALUES (1, 'p', 1.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t replays_ddl = PlanCacheStats().replays.load();
+  const auto after_ddl = Rows(dist_a);
+  EXPECT_EQ(after_ddl.size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_ddl);
 }
 
 // --------------------------------------------------------- runtime stats ----
