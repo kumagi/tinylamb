@@ -15001,7 +15001,9 @@ struct TypedTileOutSpec {
       const bool is_bytes = a0.type == ValueType::kBytes;
       if (id == kSubstr || id == kSubstring ||
           (id == kByteSubstr && is_bytes) || id == kLeft || id == kRight ||
-          ((id == kByteLeft || id == kByteRight) && is_bytes) ||
+          ((id == kByteLeft || id == kByteRight ||
+            id == kInternalScalePartialSum) &&
+           is_bytes) ||
           ((id == kUtf8Left || id == kUtf8Right) && !is_bytes)) {
         return TypedTileOutSpec{a0.type, TileColEncoding::kStringSlice};
       }

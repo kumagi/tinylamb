@@ -151,7 +151,7 @@ enum class TileBuiltinKind : uint8_t {
   kUnsupported = 0,        // kUnknown or out-of-range enum value.
   kDedicatedControl = 1,   // 7 IDs lowered to dedicated IR ops (short-circuit /
                            // error capture / NULLIF).
-  kDirect = 2,             // 265 IDs with fixed name and eager value arguments.
+  kDirect = 2,             // 266 IDs with fixed name and eager value arguments.
   kNeedsFunctionName = 3,  // 2 dynamic EXTRACT IDs.
   kNeedsIntervalArg = 4,   // 11 temporal-interval IDs.
   kNeedsRowSchema = 5,     // 1 row-struct ID (kInternalRowStruct).
@@ -281,7 +281,7 @@ class TileBuiltinRegistry {
       }();
 };
 
-static_assert(TileBuiltinRegistry::kTotalDeclaredCount == 286);
+static_assert(TileBuiltinRegistry::kTotalDeclaredCount == 287);
 static_assert(TileBuiltinRegistry::CountByKind(TileBuiltinKind::kUnsupported) ==
               0);
 static_assert(
@@ -293,8 +293,8 @@ static_assert(
 static_assert(
     TileBuiltinRegistry::CountByKind(TileBuiltinKind::kNeedsRowSchema) == 1);
 static_assert(TileBuiltinRegistry::CountByKind(TileBuiltinKind::kDirect) ==
-              265);
-static_assert(TileBuiltinRegistry::SupportedCount() == 279);
+              266);
+static_assert(TileBuiltinRegistry::SupportedCount() == 280);
 
 // Generic tile-level dispatch over the AST FunctionCallExpression
 // implementation. Evaluates only rows where `active_mask` is null or has bit r

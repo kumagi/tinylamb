@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #ifndef _WIN32
@@ -23,15 +24,18 @@
 #include "common/unwind_guard.hpp"
 #include "database/database.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/partial_sum_avg_header.hpp"
 #include "expression/replaced_text.hpp"
 #include "expression/rewrite.hpp"
 #include "gtest/gtest.h"
 #include "query/sql_engine.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -3677,6 +3681,191 @@ TEST(FunctionCallTest, NativeTemporalBuiltinsAndResultTypes) {
                 ->ResultType(schema)
                 .GetType(),
             TypeTag::kDate);
+}
+
+TEST(FunctionCallTest, ScalePartialSumAvgCoversAllKindsAndErrors) {
+  auto make_int_blob = [](int64_t count, platform::Int128 total,
+                          uint8_t flags) {
+    std::string buf(PartialSumAvgHeader::kByteSize, '\0');
+    EncodePartialSumAvgHeader(buf.data(), count, total, flags);
+    return Value::Bytes(std::move(buf));
+  };
+  auto make_dbl_blob = [](int64_t count, const ExactF64Sum& sum, bool saw_inf) {
+    std::string buf(PartialSumAvgHeader::kByteSize, '\0');
+    const uint8_t flags =
+        PartialSumAvgHeader::kFlagDouble | PartialSumAvgHeader::kFlagHasExact |
+        (saw_inf ? PartialSumAvgHeader::kFlagInfiniteInput : 0U);
+    EncodePartialSumAvgHeader(buf.data(), count, 0, flags);
+    sum.Append(&buf);
+    return Value::Bytes(std::move(buf));
+  };
+  auto make_num_blob = [](int64_t count, const Numeric128& num) {
+    std::string buf(
+        PartialSumAvgHeader::kByteSize + sizeof(int64_t) + sizeof(uint64_t) + 1,
+        '\0');
+    EncodePartialSumAvgHeader(buf.data(), count, 0,
+                              PartialSumAvgHeader::kFlagNumeric);
+    const int64_t hi = num.RawHi();
+    const uint64_t lo = num.RawLo();
+    std::memcpy(buf.data() + PartialSumAvgHeader::kByteSize, &hi, sizeof(hi));
+    std::memcpy(buf.data() + PartialSumAvgHeader::kByteSize + sizeof(hi), &lo,
+                sizeof(lo));
+    buf.back() = static_cast<char>(num.Scale());
+    return Value::Bytes(std::move(buf));
+  };
+
+  const Value i_pos = make_int_blob(1, INT64_MAX, 0);
+  const Value i_neg = make_int_blob(1, INT64_MIN, 0);
+  const Value u_max =
+      make_int_blob(1, UINT64_MAX, PartialSumAvgHeader::kFlagUint64);
+
+  auto sp = ExecuteFunction("__scale_partial_sum", {i_pos, Value(int64_t{3})});
+  ASSERT_TRUE(sp.HasValue());
+  PartialSumAvgHeader hdr;
+  ASSERT_TRUE(
+      TryDecodePartialSumAvgHeader(sp.Value().value.varchar_value, &hdr));
+  EXPECT_EQ(hdr.count, 3);
+  EXPECT_EQ(hdr.int_total, platform::Int128{INT64_MAX} * 3);
+  EXPECT_EQ(hdr.flags, 0U);
+
+  auto sn = ExecuteFunction("__scale_partial_sum", {i_neg, Value(int64_t{5})});
+  ASSERT_TRUE(sn.HasValue());
+  ASSERT_TRUE(
+      TryDecodePartialSumAvgHeader(sn.Value().value.varchar_value, &hdr));
+  EXPECT_EQ(hdr.count, 5);
+  EXPECT_EQ(hdr.int_total, platform::Int128{INT64_MIN} * 5);
+
+  auto su = ExecuteFunction("__scale_partial_sum", {u_max, Value(int64_t{4})});
+  ASSERT_TRUE(su.HasValue());
+  ASSERT_TRUE(
+      TryDecodePartialSumAvgHeader(su.Value().value.varchar_value, &hdr));
+  EXPECT_EQ(hdr.count, 4);
+  EXPECT_EQ(hdr.int_total, platform::Int128{UINT64_MAX} * 4);
+  EXPECT_EQ(hdr.flags, PartialSumAvgHeader::kFlagUint64);
+
+  // NULL, weight == 0, count == 0 -> NULL; weight == 1 -> identity.
+  EXPECT_TRUE(ExecuteFunction("__scale_partial_sum", {Value(), Value(2)})
+                  .Value()
+                  .IsNull());
+  EXPECT_TRUE(ExecuteFunction("__scale_partial_sum", {i_pos, Value()})
+                  .Value()
+                  .IsNull());
+  EXPECT_TRUE(ExecuteFunction("__scale_partial_sum", {i_pos, Value(0)})
+                  .Value()
+                  .IsNull());
+  EXPECT_TRUE(
+      ExecuteFunction("__scale_partial_sum", {make_int_blob(0, 0, 0), Value(7)})
+          .Value()
+          .IsNull());
+  auto s1 = ExecuteFunction("__scale_partial_sum", {i_pos, Value(1)});
+  ASSERT_TRUE(s1.HasValue());
+  EXPECT_EQ(s1.Value().value.varchar_value, i_pos.value.varchar_value);
+
+  // DOUBLE: exact cancellation, -0.0, NaN, +Inf.
+  ExactF64Sum nz;
+  nz.Add(-0.0);
+  auto snz = ExecuteFunction("__scale_partial_sum",
+                             {make_dbl_blob(1, nz, false), Value(5)});
+  ASSERT_TRUE(snz.HasValue());
+  ASSERT_TRUE(
+      TryDecodePartialSumAvgHeader(snz.Value().value.varchar_value, &hdr));
+  ExactF64Sum decoded;
+  std::string_view tail = hdr.tail;
+  ASSERT_TRUE(decoded.Read(&tail));
+  EXPECT_TRUE(tail.empty());
+  EXPECT_EQ(decoded.Round(), 0.0);
+  EXPECT_TRUE(std::signbit(decoded.Round()));
+
+  ExactF64Sum pair;
+  pair.Add(1e308);
+  pair.Add(1.0);
+  auto sd = ExecuteFunction("__scale_partial_sum",
+                            {make_dbl_blob(2, pair, false), Value(3)});
+  ASSERT_TRUE(sd.HasValue());
+  ASSERT_TRUE(
+      TryDecodePartialSumAvgHeader(sd.Value().value.varchar_value, &hdr));
+  EXPECT_EQ(hdr.count, 6);
+  EXPECT_EQ(hdr.flags & PartialSumAvgHeader::kFlagInfiniteInput, 0U);
+  tail = hdr.tail;
+  ASSERT_TRUE(decoded.Read(&tail));
+  EXPECT_TRUE(std::isinf(decoded.Round()));
+  ExactF64Sum cancel;
+  cancel.Add(-1e308);
+  ASSERT_TRUE(decoded.TryAddScaled(cancel, 3));
+  EXPECT_EQ(decoded.Round(), 3.0);
+
+  ExactF64Sum inf_s;
+  inf_s.Add(std::numeric_limits<double>::infinity());
+  auto si = ExecuteFunction("__scale_partial_sum",
+                            {make_dbl_blob(1, inf_s, true), Value(2)});
+  ASSERT_TRUE(si.HasValue());
+  ASSERT_TRUE(
+      TryDecodePartialSumAvgHeader(si.Value().value.varchar_value, &hdr));
+  EXPECT_NE(hdr.flags & PartialSumAvgHeader::kFlagInfiniteInput, 0U);
+
+  // NUMERIC compact -> compact and compact -> wide (>10^38).
+  const auto n_small = Numeric128::FromInt64(123, 2);
+  auto snc = ExecuteFunction("__scale_partial_sum",
+                             {make_num_blob(1, n_small), Value(4)});
+  ASSERT_TRUE(snc.HasValue());
+  ASSERT_TRUE(
+      TryDecodePartialSumAvgHeader(snc.Value().value.varchar_value, &hdr));
+  EXPECT_EQ(hdr.flags, PartialSumAvgHeader::kFlagNumeric);
+
+  const auto n_big = Numeric128::Parse("90000000000000000000000000000");
+  ASSERT_TRUE(n_big.HasValue()) << n_big.GetStatus().GetMessage();
+  auto snw = ExecuteFunction(
+      "__scale_partial_sum",
+      {make_num_blob(1, n_big.Value()), Value(int64_t{1'000'000'000'000LL})});
+  ASSERT_TRUE(snw.HasValue()) << snw.GetStatus().GetMessage();
+  ASSERT_TRUE(
+      TryDecodePartialSumAvgHeader(snw.Value().value.varchar_value, &hdr));
+  EXPECT_EQ(hdr.flags, PartialSumAvgHeader::kFlagNumeric |
+                           PartialSumAvgHeader::kFlagWideNumeric);
+  auto snw2 = ExecuteFunction("__scale_partial_sum", {snw.Value(), Value(3)});
+  ASSERT_TRUE(snw2.HasValue());
+  ASSERT_TRUE(
+      TryDecodePartialSumAvgHeader(snw2.Value().value.varchar_value, &hdr));
+  EXPECT_EQ(hdr.count, 3'000'000'000'000LL);
+  EXPECT_EQ(hdr.flags, PartialSumAvgHeader::kFlagNumeric |
+                           PartialSumAvgHeader::kFlagWideNumeric);
+
+  // Overflow, negative/bad weight, and malformed blobs fail closed.
+  const auto ov = ExecuteFunction(
+      "__scale_partial_sum",
+      {make_int_blob(INT64_MAX / 2 + 1, 0, 0), Value(int64_t{2})});
+  EXPECT_EQ(ov.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(ExecuteFunction("__scale_partial_sum", {i_pos, Value(-1)})
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      ExecuteFunction("__scale_partial_sum", {i_pos, Value(1).WithUnsigned()})
+          .GetStatus()
+          .GetCode(),
+      StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      ExecuteFunction("__scale_partial_sum", {Value("notbytes"), Value(2)})
+          .GetStatus()
+          .GetCode(),
+      StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      ExecuteFunction("__scale_partial_sum", {Value::Bytes("short"), Value(2)})
+          .GetStatus()
+          .GetCode(),
+      StatusCode::kCorrupt);
+  EXPECT_EQ(
+      ExecuteFunction(
+          "__scale_partial_sum",
+          {make_int_blob(1, platform::Int128{INT64_MAX} + 1, 0), Value(0)})
+          .GetStatus()
+          .GetCode(),
+      StatusCode::kCorrupt);
+  EXPECT_EQ(ExecuteFunction("__scale_partial_sum",
+                            {make_dbl_blob(1, nz, /*saw_inf=*/true), Value(2)})
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kCorrupt);
 }
 
 }  // namespace
