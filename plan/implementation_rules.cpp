@@ -11701,7 +11701,12 @@ Alts ImplAggregation(const RuleArgs& a) {
     scan_expr_for_noncompact(scan_expr_for_noncompact, t.expression);
     if (t.expression && t.expression->Type() == TT::kAggregateExp) {
       const auto& ag = t.expression->AsAggregateExpression();
-      carg += (ag.GetType() == AggregationType::kCount && ag.Child())
+      const bool is_nonnull_row_count =
+          ag.GetType() == AggregationType::kCount && !ag.Distinct() &&
+          (!ag.Child() ||
+           (IsCol(ag.Child()) && AsCol(ag.Child()).name == "*") ||
+           (IsConst(ag.Child()) && !AsConst(ag.Child()).IsNull()));
+      carg += (ag.GetType() == AggregationType::kCount && !is_nonnull_row_count)
                   ? rows * 0.1
                   : 0.0;
       if (ag.Distinct()) {
