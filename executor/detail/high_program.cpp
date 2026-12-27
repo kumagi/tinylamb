@@ -4949,11 +4949,13 @@ Expression CombineExprs(std::vector<Expression> parts, BinaryOperation op) {
 }  // namespace
 
 // R11 (DisjunctiveBranchMask, k <= 64): precompute per-side bitmasks over
-// total (no-throw, non-volatile) single-side conjuncts in Inner/LeftOuter ON
-// predicates. Inner joins pre-reject mask == 0 on both sides; LeftOuter joins
-// pre-reject r_mask == 0 on the right side only so left rows with l_mask == 0
-// remain in the stream and are NULL-padded. Cross-side and non-total residual
-// terms remain guarded by their branch bit via CASE.
+// total (no-throw, non-volatile) single-side conjuncts in pure branches of
+// Inner/LeftOuter ON predicates. Inner joins pre-reject mask == 0 on both
+// sides; LeftOuter joins pre-reject r_mask == 0 on the right side only so left
+// rows with l_mask == 0 remain in the stream and are NULL-padded. Pure
+// cross-side residuals remain guarded by their branch bit via CASE, while
+// non-total branches stay intact and flush preceding pure mask runs in branch
+// order to preserve OR/AND short-circuit and error semantics.
 StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
   RETURN_IF_FAIL(status_);
   if (nodes_.empty() || !IsAlive(root_)) return size_t{0};
@@ -5047,6 +5049,7 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
       std::vector<Expression> l_parts;
       std::vector<Expression> r_parts;
       std::vector<Expression> c_parts;
+      bool branch_pure = true;
       for (auto& conj : SplitConjuncts(branches[i])) {
         const SideRef side = ClassifyConjunctSides(conj, lschema, rschema);
         if (side == SideRef::kInvalid) {
@@ -5062,10 +5065,21 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
                        .CanDiscard(LambEvaluation::Scope::kRow)) {
           r_parts.push_back(std::move(conj));
         } else {
+          if ((side != SideRef::kBoth && side != SideRef::kNone) ||
+              !LambEvaluation::Scalar(conj, orig_schema)
+                   .CanDiscard(LambEvaluation::Scope::kRow)) {
+            branch_pure = false;
+          }
           c_parts.push_back(std::move(conj));
         }
       }
       if (!eligible) break;
+      if (!branch_pure) {
+        always_l |= bit;
+        always_r |= bit;
+        residuals[i] = branches[i];
+        continue;
+      }
       if (!l_parts.empty()) {
         l_terms[i] = CombineExprs(std::move(l_parts), BinaryOperation::kAnd);
       } else {
@@ -5177,16 +5191,24 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
           BinaryExpressionExp(base_mask, BinaryOperation::kNotEquals, zero_i64);
     } else {
       std::vector<Expression> pred_terms;
-      if (pure_mask != 0) {
+      uint64_t pending_pure_mask = 0;
+      auto flush_pure = [&]() {
+        if (pending_pure_mask == 0) return;
         pred_terms.push_back(BinaryExpressionExp(
-            FunctionCallExp("__bit_and",
-                            {base_mask, ConstantValueExp(Value(
-                                            static_cast<int64_t>(pure_mask)))}),
+            FunctionCallExp(
+                "__bit_and",
+                {base_mask, ConstantValueExp(Value(
+                                static_cast<int64_t>(pending_pure_mask)))}),
             BinaryOperation::kNotEquals, zero_i64));
-      }
+        pending_pure_mask = 0;
+      };
       for (size_t i = 0; i < residuals.size(); ++i) {
-        if (!residuals[i]) continue;
         const uint64_t bit = uint64_t{1} << i;
+        if (!residuals[i]) {
+          pending_pure_mask |= bit;
+          continue;
+        }
+        flush_pure();
         if ((always_l & always_r & bit) != 0) {
           pred_terms.push_back(residuals[i]);
           continue;
@@ -5199,6 +5221,7 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
         pred_terms.push_back(CaseExpressionExp(
             {{std::move(bit_test), residuals[i]}}, false_lit));
       }
+      flush_pure();
       new_pred = CombineExprs(std::move(pred_terms), BinaryOperation::kOr);
     }
 
