@@ -1293,8 +1293,9 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
                        mode == Keys::kTightShared;
     const bool disjoint =
         mode == Keys::kDisjoint || mode == Keys::kTightPrivate;
-    // A constrained donor must exceed all workers' unused refill credit.
-    const int64_t groups = constrained || tight ? 16384 : 1536;
+    // A constrained donor must exceed both all workers' unused refill credit
+    // and the hash-index memory freed from non-adopted workers at Finalize.
+    const int64_t groups = constrained ? 32768 : tight ? 16384 : 1536;
     const auto type =
         mode == Keys::kStrings ? ValueType::kVarChar : ValueType::kInt64;
     const Schema schema("t",
@@ -1325,9 +1326,13 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
       DataChunk input(schema);
       for (int64_t i = 0; i < groups + 1025; ++i) {
         const auto local = i < groups ? i : 7;  // One hot group per range.
-        const bool shared = mode == Keys::kShared ||
-                            mode == Keys::kTightShared ||
-                            (!disjoint && local < 64);
+        // With release_worker_hash_index + streaming radix merge, share 1/4 of
+        // the keys in kConstrained so multi-worker merge body exceeds the freed
+        // worker hash-index credit while the remaining 3/4 private keys force a
+        // mid-donor insertion rejection and spill in serial merge fallback.
+        const bool shared =
+            mode == Keys::kShared || mode == Keys::kTightShared ||
+            (!disjoint && local < (constrained ? groups / 4 : 64));
         // Identical worker ranges, but only the first 64 keys (including
         // NULL) are shared. Hash collisions must preserve all other keys.
         const auto id = interleaved
