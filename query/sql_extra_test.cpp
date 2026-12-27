@@ -1071,6 +1071,99 @@ TEST_F(AggregateHavingTest, SetOperationWidensColumnDomainMetadata) {
   EXPECT_FALSE(f32_f64.IsFloat32());
   EXPECT_EQ(f32_f64.GetDeclaredNumericKind(), DeclaredNumericKind::kNone);
   EXPECT_FALSE(f32_i64.IsFloat32());
+
+  // Reversed NULL-first, NUMERIC/BIGNUMERIC precision/scale, collation,
+  // typed-NULL widening, and BY NAME domain preservation.
+  const Column null_i32 =
+      query_col("SELECT NULL AS x UNION ALL SELECT CAST(1 AS INT32) AS x");
+  EXPECT_EQ(null_i32.IntegerBits(), 32);
+  EXPECT_FALSE(null_i32.IsUnsigned());
+  EXPECT_FALSE(null_i32.IsBool());
+
+  const Column null_u32 =
+      query_col("SELECT NULL AS x UNION ALL SELECT CAST(1 AS UINT32) AS x");
+  EXPECT_EQ(null_u32.IntegerBits(), 32);
+  EXPECT_TRUE(null_u32.IsUnsigned());
+
+  const Column null_bool =
+      query_col("SELECT NULL AS x UNION ALL SELECT b AS x FROM setop_dom");
+  EXPECT_TRUE(null_bool.IsBool());
+
+  const Column null_f32 =
+      query_col("SELECT NULL AS x UNION ALL SELECT f32 AS x FROM setop_dom");
+  EXPECT_TRUE(null_f32.IsFloat32());
+
+  const Column typed_null_i32_f32 = query_col(
+      "SELECT CAST(NULL AS INT32) AS x UNION ALL "
+      "SELECT f32 AS x FROM setop_dom");
+  EXPECT_EQ(typed_null_i32_f32.Type(), ValueType::kDouble);
+  EXPECT_FALSE(typed_null_i32_f32.IsFloat32());
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE setop_dom_extra(n10 NUMERIC(10, 2), "
+         "bn BIGNUMERIC(50, 4), s10 STRING(10), arr ARRAY<INT64>)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO setop_dom_extra VALUES "
+         "(NUMERIC '1.25', BIGNUMERIC '2.5', 'hi', [1, 2])");
+
+  const Column num_null = query_col(
+      "SELECT n10 AS x FROM setop_dom_extra UNION ALL SELECT NULL AS x");
+  const Column null_num = query_col(
+      "SELECT NULL AS x UNION ALL SELECT n10 AS x FROM setop_dom_extra");
+  EXPECT_EQ(num_null.GetDeclaredNumericKind(), DeclaredNumericKind::kNumeric);
+  EXPECT_EQ(num_null.NumericPrecision(), 10);
+  EXPECT_EQ(num_null.NumericScale(), 2);
+  EXPECT_EQ(null_num.GetDeclaredNumericKind(), DeclaredNumericKind::kNumeric);
+  EXPECT_EQ(null_num.NumericPrecision(), 10);
+  EXPECT_EQ(null_num.NumericScale(), 2);
+
+  const Column big_null = query_col(
+      "SELECT bn AS x FROM setop_dom_extra UNION ALL SELECT NULL AS x");
+  const Column null_big = query_col(
+      "SELECT NULL AS x UNION ALL SELECT bn AS x FROM setop_dom_extra");
+  EXPECT_EQ(big_null.GetDeclaredNumericKind(),
+            DeclaredNumericKind::kBigNumeric);
+  EXPECT_EQ(big_null.NumericPrecision(), 50);
+  EXPECT_EQ(big_null.NumericScale(), 4);
+  EXPECT_EQ(null_big.GetDeclaredNumericKind(),
+            DeclaredNumericKind::kBigNumeric);
+  EXPECT_EQ(null_big.NumericPrecision(), 50);
+  EXPECT_EQ(null_big.NumericScale(), 4);
+
+  const Column s10_null = query_col(
+      "SELECT s10 AS x FROM setop_dom_extra UNION ALL SELECT NULL AS x");
+  const Column null_s10 = query_col(
+      "SELECT NULL AS x UNION ALL SELECT s10 AS x FROM setop_dom_extra");
+  EXPECT_EQ(s10_null.MaxLength(), 10U);
+  EXPECT_EQ(null_s10.MaxLength(), 10U);
+
+  const Column arr_null = query_col(
+      "SELECT arr AS x FROM setop_dom_extra UNION ALL SELECT NULL AS x");
+  const Column null_arr = query_col(
+      "SELECT NULL AS x UNION ALL SELECT arr AS x FROM setop_dom_extra");
+  EXPECT_TRUE(arr_null.HasNestedType());
+  EXPECT_TRUE(null_arr.HasNestedType());
+
+  const Column ci_null = query_col(
+      "SELECT COLLATE('a', 'und:ci') AS x UNION ALL SELECT NULL AS x");
+  const Column null_ci = query_col(
+      "SELECT NULL AS x UNION ALL SELECT COLLATE('a', 'und:ci') AS x");
+  EXPECT_NE(ci_null.GetCollation(), 0);
+  EXPECT_EQ(ci_null.GetCollation(), null_ci.GetCollation());
+
+  const Column bn_null_a = query_col(
+      "SELECT NULL AS a, f32 AS b FROM setop_dom "
+      "UNION ALL BY NAME "
+      "SELECT NULL AS b, CAST(1 AS UINT32) AS a",
+      0);
+  const Column bn_null_b = query_col(
+      "SELECT NULL AS a, f32 AS b FROM setop_dom "
+      "UNION ALL BY NAME "
+      "SELECT NULL AS b, CAST(1 AS UINT32) AS a",
+      1);
+  EXPECT_EQ(bn_null_a.IntegerBits(), 32);
+  EXPECT_TRUE(bn_null_a.IsUnsigned());
+  EXPECT_TRUE(bn_null_b.IsFloat32());
 }
 
 TEST_F(AggregateHavingTest, SetOperationCtasPreservesWidenedDomain) {

@@ -7907,21 +7907,30 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         unified_types[c] = common.Value();
       }
     }
-    // Reflect the unified type onto provably-NULL branch slots (literal NULLs
-    // and typed-NULL casts) so SetOperationPlan and OocConcatSource keep
-    // statically-typed NULL-padded unions on the zero-copy streaming path,
-    // while genuinely dynamic unknown-shape branches keep VT::kNull so
-    // OocConcatSource stages and uniformly widens them.
+    // Reflect compatible typed-NULL declared types onto their branch alias
+    // schemas so SetOperationPlan and OocConcatSource preserve typed-NULL
+    // widening (e.g. 1 UNION ALL CAST(NULL AS NUMERIC) emits kNumeric;
+    // CAST(NULL AS INT32) UNION ALL f32 widens to FLOAT64 rather than FLOAT32).
+    // Untyped NULL branches stay VT::kNull here so they never pollute
+    // unified_int_bits, SetOperationPlan::GenerateSchema, same_domain, or
+    // result_columns_; kUnionAll adopts the merged domain schema below so
+    // static NULL-padded unions stay zero-copy streaming.
     if (unified_types[c] != VT::kNull) {
       for (size_t i = 0; i < branch_types.size(); ++i) {
         const bool has_align =
             i < branch_alignments.size() && !branch_alignments[i].empty();
         const size_t src = has_align ? branch_alignments[i][c] : c;
         if (src < branch_types[i].size() && branch_types[i][src] == VT::kNull &&
-            i < branch_provably_null.size() &&
-            src < branch_provably_null[i].size() &&
-            branch_provably_null[i][src] != 0) {
-          branch_types[i][src] = unified_types[c];
+            i < branch_typed_null_casts.size() &&
+            src < branch_typed_null_casts[i].size() &&
+            branch_typed_null_casts[i][src] != 0 &&
+            src < branch_declared_types[i].size() &&
+            branch_declared_types[i][src] != VT::kNull) {
+          if (auto common = unify_setop_type(unified_types[c],
+                                             branch_declared_types[i][src]);
+              common.HasValue() && common.Value() == unified_types[c]) {
+            branch_types[i][src] = branch_declared_types[i][src];
+          }
         }
       }
     }
@@ -7989,7 +7998,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   }
 
   vector<Plan> branch_plans;
+  vector<vector<uint8_t>> branch_aligned_pnull;
   branch_plans.reserve(direct_branch_plans.size());
+  branch_aligned_pnull.reserve(direct_branch_plans.size());
   for (size_t i = 0; i < direct_branch_plans.size(); ++i) {
     Plan bp = std::move(direct_branch_plans[i]);
     if (branch_types[i].size() != schema_width ||
@@ -8001,6 +8012,14 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     // Public SQL output names and declared types need not match internal
     // projection names (notably anonymous columns and typed NULLs).
     const bool aligned = !branch_alignments[i].empty();
+    vector<uint8_t> aligned_pnull(schema_width, 0);
+    for (size_t c = 0; c < schema_width; ++c) {
+      const size_t src = aligned ? branch_alignments[i][c] : c;
+      if (i < branch_provably_null.size() &&
+          src < branch_provably_null[i].size()) {
+        aligned_pnull[c] = branch_provably_null[i][src];
+      }
+    }
     vector<Column> cols;
     cols.reserve(schema_width);
     for (size_t c = 0; c < schema_width; ++c) {
@@ -8045,14 +8064,18 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       }
     }
     branch_plans.push_back(std::move(bp));
+    branch_aligned_pnull.push_back(std::move(aligned_pnull));
   }
 
   // INTERSECT binds tighter than UNION / EXCEPT.
   vector<Plan> folded_plans;
+  vector<vector<uint8_t>> folded_pnull;
   vector<SetOperationKind> low_ops;
   folded_plans.reserve(branch_plans.size());
+  folded_pnull.reserve(branch_plans.size());
   low_ops.reserve(pair_kinds.size());
   folded_plans.push_back(std::move(branch_plans.front()));
+  folded_pnull.push_back(std::move(branch_aligned_pnull.front()));
   for (size_t i = 0; i + 1 < branch_plans.size(); ++i) {
     const SetOperationKind op = pair_kinds[i];
     if (op == SetOperationKind::kIntersect ||
@@ -8061,9 +8084,18 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
           vector<Plan>{std::move(folded_plans.back()),
                        std::move(branch_plans[i + 1])},
           op);
+      for (size_t c = 0; c < folded_pnull.back().size() &&
+                         c < branch_aligned_pnull[i + 1].size();
+           ++c) {
+        folded_pnull.back()[c] =
+            (folded_pnull.back()[c] != 0 && branch_aligned_pnull[i + 1][c] != 0)
+                ? 1
+                : 0;
+      }
     } else {
       low_ops.push_back(op);
       folded_plans.push_back(std::move(branch_plans[i + 1]));
+      folded_pnull.push_back(std::move(branch_aligned_pnull[i + 1]));
     }
   }
   // Only combine siblings of this left fold. In particular, A EXCEPT
@@ -8097,9 +8129,13 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
            });
   };
   Plan root_plan = std::move(folded_plans.front());
+  vector<uint8_t> root_pnull = std::move(folded_pnull.front());
   for (size_t j = 1; j < folded_plans.size();) {
     const SetOperationKind op = low_ops[j - 1];
-    vector<Plan> children{std::move(root_plan), std::move(folded_plans[j++])};
+    vector<Plan> children{std::move(root_plan), std::move(folded_plans[j])};
+    vector<vector<uint8_t>> child_pnull{std::move(root_pnull),
+                                        std::move(folded_pnull[j])};
+    ++j;
     const auto& first = children.front()->GetSchema();
     // Flatten all unparenthesized UNION [ALL] siblings into one N-ary set
     // operation (INTERSECT precedence and explicit parentheses were already
@@ -8114,9 +8150,67 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         (op == SetOperationKind::kUnionAll || op == SetOperationKind::kUnion ||
          (distinct_except && same_domain(first, folded_plans[j]->GetSchema()) &&
           fixed_difference_input(j)))) {
-      children.push_back(std::move(folded_plans[j++]));
+      children.push_back(std::move(folded_plans[j]));
+      child_pnull.push_back(std::move(folded_pnull[j]));
+      ++j;
     }
-    root_plan = make_shared<SetOperationPlan>(std::move(children), op);
+    Plan merged_plan = make_shared<SetOperationPlan>(children, op);
+    // For UNION ALL, once SetOperationPlan::GenerateSchema has computed the
+    // exact merged domain metadata (ignoring untyped NULL branches), adopt
+    // that merged Column onto provably-NULL VT::kNull child columns so
+    // OocConcatSource keeps static NULL-padded unions zero-copy streaming
+    // while genuinely dynamic VT::kNull branches still trigger OOC staging.
+    if (op == SetOperationKind::kUnionAll) {
+      const Schema& merged_sc = merged_plan->GetSchema();
+      bool adopted_any = false;
+      for (size_t k = 0; k < children.size(); ++k) {
+        const Schema& csc = children[k]->GetSchema();
+        const size_t width =
+            std::min<size_t>({csc.ColumnCount(), merged_sc.ColumnCount(),
+                              child_pnull[k].size()});
+        bool child_changed = false;
+        for (size_t c = 0; c < width; ++c) {
+          if (child_pnull[k][c] != 0 && csc.GetColumn(c).Type() == VT::kNull &&
+              merged_sc.GetColumn(c).Type() != VT::kNull) {
+            child_changed = true;
+            break;
+          }
+        }
+        if (!child_changed) {
+          continue;
+        }
+        vector<Column> typed_cols = SchemaColumns(csc);
+        for (size_t c = 0; c < width; ++c) {
+          if (child_pnull[k][c] != 0 && typed_cols[c].Type() == VT::kNull &&
+              merged_sc.GetColumn(c).Type() != VT::kNull) {
+            typed_cols[c] =
+                merged_sc.GetColumn(c).Projected(typed_cols[c].Name());
+          }
+        }
+        LambOp alias;
+        alias.op = HighOp::kAlias;
+        alias.attrs = make_shared<HighSource>();
+        alias.schema = Schema(csc.Name(), std::move(typed_cols));
+        children[k] = BindHighInput(std::move(children[k]), {std::move(alias)},
+                                    MakeGroupedBinder());
+        adopted_any = true;
+      }
+      if (adopted_any) {
+        merged_plan = make_shared<SetOperationPlan>(std::move(children), op);
+      }
+    }
+    vector<uint8_t> next_pnull = child_pnull.front();
+    if (op == SetOperationKind::kUnionAll || op == SetOperationKind::kUnion) {
+      for (size_t k = 1; k < child_pnull.size(); ++k) {
+        for (size_t c = 0; c < next_pnull.size() && c < child_pnull[k].size();
+             ++c) {
+          next_pnull[c] =
+              (next_pnull[c] != 0 && child_pnull[k][c] != 0) ? 1 : 0;
+        }
+      }
+    }
+    root_pnull = std::move(next_pnull);
+    root_plan = std::move(merged_plan);
   }
   if (any_may_widen && root_plan) {
     const Schema& rsc = root_plan->GetSchema();
@@ -8381,8 +8475,14 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       branch_direct_select[i] = 1;
     }
   }
+  const Schema& root_sc = root_plan->GetSchema();
   for (size_t c = 0; c < schema_width; ++c) {
-    Column col(CN("", resolved_names[c]), unified_types[c]);
+    Column col =
+        (c < root_sc.ColumnCount() &&
+         root_sc.GetColumn(static_cast<slot_t>(c)).Type() == unified_types[c])
+            ? root_sc.GetColumn(static_cast<slot_t>(c))
+                  .Projected(CN("", resolved_names[c]))
+            : Column(CN("", resolved_names[c]), unified_types[c]);
     bool saw_int = false;
     bool any_signed = false;
     bool any_unsigned = false;
@@ -8447,10 +8547,8 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       }
       coll_resolver.Add(bc.GetCollation());
     }
-    if (const uint8_t resolved_coll =
-            static_cast<uint8_t>(coll_resolver.Resolve());
-        resolved_coll != 0) {
-      col.SetCollation(resolved_coll);
+    if (unified_types[c] == VT::kVarChar) {
+      col.SetCollation(static_cast<uint8_t>(coll_resolver.Resolve()));
     }
     if (unified_types[c] == VT::kInt64 && (saw_int || !int_literals.empty())) {
       const auto apply_int_domain = [&]() {
@@ -8501,9 +8599,12 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
           }
         }
       }
-    } else if (unified_types[c] == VT::kDouble && saw_double && all_float32 &&
-               !saw_non_double) {
-      col.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+    } else if (unified_types[c] == VT::kDouble) {
+      if (saw_double && all_float32 && !saw_non_double) {
+        col.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+      } else if (col.IsFloat32()) {
+        col.SetDeclaredNumericKind(DeclaredNumericKind::kNone);
+      }
     } else if (unified_types[c] == VT::kNumeric && any_bignumeric) {
       col.SetDeclaredNumericKind(DeclaredNumericKind::kBigNumeric);
     }
