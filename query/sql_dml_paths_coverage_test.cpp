@@ -1571,6 +1571,49 @@ TEST_F(RepeatedColumnTest, NamingARepeatedColumnIsAmbiguous) {
   }
 }
 
+TEST_F(RepeatedColumnTest, UsingRejectsDuplicateKeyInsideSingleRelation) {
+  ExpectAll({
+      {"SELECT * FROM (SELECT 1 AS id, 2 AS x, 3 AS x) AS d "
+       "JOIN (SELECT 1 AS id, 4 AS z) AS e USING (id)",
+       "1,2,3,4"},
+      {"SELECT * FROM (SELECT 1 AS id, 4 AS z) AS e "
+       "JOIN (SELECT 1 AS id, 2 AS x, 3 AS x) AS d USING (id)",
+       "1,4,2,3"},
+      {"SELECT * FROM (SELECT 1 AS x, 2 AS x) AS d "
+       "CROSS JOIN ((SELECT 1 AS x, 4 AS z) AS e "
+       "JOIN (SELECT 1 AS x, 5 AS w) AS f USING (x))",
+       "1,2,1,4,5"},
+  });
+  SqlEngine engine(*database_);
+  for (const std::string& sql : {
+           "SELECT * FROM (SELECT 1 AS x, 2 AS x, 3 AS y) AS d "
+           "JOIN (SELECT 1 AS x, 4 AS z) AS e USING (x)",
+           "SELECT * FROM (SELECT 1 AS x, 4 AS z) AS e "
+           "JOIN (SELECT 1 AS x, 2 AS x, 3 AS y) AS d USING (x)",
+           "SELECT e.z FROM (SELECT 1 AS x, 2 AS x, 3 AS y) AS d "
+           "JOIN (SELECT 1 AS x, 4 AS z) AS e USING (x)",
+           "SELECT e.z FROM (SELECT 1 AS x, 4 AS z) AS e "
+           "JOIN (SELECT 1 AS x, 2 AS x, 3 AS y) AS d USING (x)",
+           "SELECT e.z FROM (SELECT 1 AS x, 2 AS x, 1 + 1) AS d "
+           "JOIN (SELECT 1 AS x, 4 AS z) AS e USING (x)",
+           "SELECT * FROM (SELECT 1 AS x, 2 AS X) AS d "
+           "JOIN (SELECT 1 AS x, 4 AS z) AS e USING (x)",
+           "WITH d AS (SELECT 1 AS x, 2 AS x, 3 AS y) "
+           "SELECT * FROM d JOIN (SELECT 1 AS x, 4 AS z) AS e USING (x)",
+           "WITH d AS (SELECT 1 AS x, 2 AS x, 3 AS y) "
+           "SELECT e.z FROM d JOIN (SELECT 1 AS x, 4 AS z) AS e USING (x)",
+           "SELECT * FROM (SELECT 1 AS x) AS e "
+           "JOIN ((SELECT 1 AS x, 2 AS x) AS d CROSS JOIN (SELECT 3 AS w) AS "
+           "f) "
+           "USING (x)",
+       }) {
+    const auto res = engine.Execute(*context_, sql);
+    ASSERT_FALSE(res.HasValue()) << sql;
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kAmbiguousQuery)
+        << sql << ": " << res.GetStatus().GetMessage();
+  }
+}
+
 TEST_F(RepeatedColumnTest, ResultColumnsKeepTheWrittenNames) {
   using Names = std::vector<std::string>;
   SqlEngine engine(*database_);

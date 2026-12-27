@@ -10270,6 +10270,7 @@ class RepeatedColumnSeparator {
                     vector<SelSrc>* list, const CteScope& ctes, Frame* frame,
                     Star* star) {
     bool changed = false;
+    const size_t list_begin = frame->relations.size();
     for (SelSrc& s : *list) {
       Star right = vector<NamedExpr>{};
       if (s.nested_sources.empty()) {
@@ -10280,6 +10281,18 @@ class RepeatedColumnSeparator {
       }
       if (s.using_columns.empty()) {
         changed |= VisitExpr(&s.join_condition, ctes, *frame);
+      } else {
+        for (const string& name : s.using_columns) {
+          for (size_t i = list_begin; i < frame->relations.size(); ++i) {
+            const Relation& r = frame->relations[i];
+            if (r.columns &&
+                rg::count_if(*r.columns, [&](const OutputColumn& c) {
+                  return EqCi(c.name, name);
+                }) > 1) {
+              ambiguous_ = name;
+            }
+          }
+        }
       }
       JoinStar(s, std::move(right), star);
     }
@@ -15002,6 +15015,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
         return nullptr;
       };
+      const auto has_duplicate_in_part = [](const UsingSubtree& p,
+                                            const string& ucol) {
+        return rg::any_of(p.leaves, [&](const auto& leaf) {
+          size_t count = 0;
+          for (size_t c = 0; c < leaf.second->ColumnCount(); ++c) {
+            if (EqCi(leaf.second->GetColumn(c).Name().name, ucol) &&
+                ++count > 1) {
+              return true;
+            }
+          }
+          return false;
+        });
+      };
       const auto missing = [&](const string& ucol, const char* side,
                                std::span<const UsingSubtree> searched) {
         if (rg::none_of(searched, &UsingSubtree::open)) {
@@ -15063,6 +15089,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
         Expr new_cond;
         for (const string& ucol : list[i].using_columns) {
+          if (has_duplicate_in_part(parts[i], ucol) ||
+              rg::any_of(std::span(parts).first(i), [&](const UsingSubtree& p) {
+                return has_duplicate_in_part(p, ucol);
+              })) {
+            using_error =
+                StatusError(SC::kAmbiguousQuery, "ambiguous column " + ucol);
+            return false;
+          }
           const string key = AsciiToLower(ucol);
           Expr rhs = find_in_part(parts[i], ucol);
           if (!rhs) {
