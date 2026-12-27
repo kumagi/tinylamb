@@ -67,11 +67,13 @@
 #include "executor/update.hpp"
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/function_registry.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/proto_schema.hpp"
@@ -3169,54 +3171,120 @@ bool HasNonIdentitySelectAlias(const vector<NamedExpr>& items,
            EqCi(AsCol(hit->expression).name, name));
 }
 
-// True when `expr`'s `ResultType` falls back to placeholder `kVarChar` because
-// it reads a dynamic struct/proto field (`get_field` / `__get_field_safe`).
-bool IsDynamicFieldType(const Expr& expr) {  // NOLINT(misc-no-recursion)
-  if (!expr) {
+// True when `expr`'s static `ResultType` depends on a `get_field` /
+// `__get_field_safe` read whose placeholder type (`kVarChar`, or a heuristic
+// proto match) can differ from its runtime `ValueType` (for instance, `u.k * 2`
+// yields placeholder `kInterval` via `kVarChar * kBigInt`). Default-propagates
+// through operators and functions unless a node fixes its output type
+// regardless of operand types (casts, predicates, fixed-kind builtins/aggs,
+// arrays, structs).
+bool IsDynamicFieldType(const Expr& expr,  // NOLINT(misc-no-recursion)
+                        int depth = 0) {
+  if (!expr || depth > 64) {
     return false;
   }
-  if (IsFn(expr)) {
-    const auto& fn = AsFn(expr);
-    const string& name = fn.FuncName();
-    if (name == "__get_field_safe" || name == "get_field") {
-      return true;
+  switch (expr->Type()) {
+    case TT::kConstantValue:
+    case TT::kColumnValue:
+    case TT::kIntervalExp:
+    case TT::kLambdaExp:
+    case TT::kCastExp:
+    case TT::kInExp:
+    case TT::kArrayExp:
+      return false;
+    case TT::kUnaryExp: {
+      const UO op = expr->AsUnaryExpression().Op();
+      return (op == UO::kMinus || op == UO::kBitwiseNot) &&
+             IsDynamicFieldType(expr->AsUnaryExpression().Child(), depth + 1);
     }
-    if (EqCi(name, "if") && fn.Args().size() == 3) {
-      return IsDynamicFieldType(fn.Args()[1]) ||
-             IsDynamicFieldType(fn.Args()[2]);
+    case TT::kBinaryExp: {
+      const auto& b = expr->AsBinaryExpression();
+      const BO op = b.Op();
+      if (IsComparisonBinaryOp(op) || op == BO::kAnd || op == BO::kOr ||
+          op == BO::kXor || op == BO::kLike || op == BO::kNotLike ||
+          op == BO::kIsDistinctFrom || op == BO::kIsNotDistinctFrom) {
+        return false;
+      }
+      return IsDynamicFieldType(b.Left(), depth + 1) ||
+             IsDynamicFieldType(b.Right(), depth + 1);
     }
-    if ((EqCi(name, "ifnull") || EqCi(name, "iferror")) &&
-        fn.Args().size() == 2) {
-      return IsDynamicFieldType(fn.Args()[0]) ||
-             IsDynamicFieldType(fn.Args()[1]);
+    case TT::kCaseExp: {
+      const auto& ce = expr->AsCaseExpression();
+      return IsDynamicFieldType(ce.else_clause_, depth + 1) ||
+             rg::any_of(ce.when_clauses_, [&](const auto& wc) {
+               return IsDynamicFieldType(wc.second, depth + 1);
+             });
     }
-    if ((EqCi(name, "nullif") && fn.Args().size() == 2) ||
-        (EqCi(name, "nulliferror") && fn.Args().size() == 1)) {
-      return IsDynamicFieldType(fn.Args()[0]);
+    case TT::kAggregateExp: {
+      const auto& a = AsAgg(expr);
+      if (a.GetPartialMode() != PartialAggMode::kNone) {
+        return false;
+      }
+      // `AVG(NUMERIC)` returns `NUMERIC`, overriding canonical `kDouble`.
+      if (CanonicalAggregateResultKind(a.GetType()).has_value() &&
+          a.GetType() != AT::kAvg) {
+        return false;
+      }
+      return IsDynamicFieldType(a.Child(), depth + 1);
     }
-    if (EqCi(name, "coalesce")) {
-      return rg::any_of(fn.Args(), IsDynamicFieldType);
+    case TT::kWindowFunctionExp: {
+      const auto& w = expr->AsWindowFunctionCallExpression();
+      const string fn = AsciiToUpper(w.function);
+      if (fn == "ROW_NUMBER" || fn == "RANK" || fn == "DENSE_RANK" ||
+          fn == "NTILE" || fn == "COUNT" || fn == "COUNTIF" ||
+          fn == "APPROX_COUNT_DISTINCT" || fn == "REGR_COUNT" ||
+          fn == "LOGICAL_AND" || fn == "LOGICAL_OR" || fn == "PERCENT_RANK" ||
+          fn == "CUME_DIST" || fn == "PERCENTILE_CONT" || fn == "STDDEV_SAMP" ||
+          fn == "STDDEV_POP" || fn == "VAR_SAMP" || fn == "VAR_POP" ||
+          fn == "STDDEV" || fn == "VARIANCE" || fn == "COVAR_SAMP" ||
+          fn == "COVAR_POP" || fn == "CORR" || fn.starts_with("REGR_") ||
+          fn == "ARRAY_AGG" || fn == "ARRAY_CONCAT_AGG" ||
+          fn == "APPROX_TOP_COUNT" || fn == "APPROX_TOP_SUM" ||
+          fn == "APPROX_QUANTILES" || fn == "ELEMENTWISE_SUM" ||
+          fn == "ELEMENTWISE_AVG") {
+        return false;
+      }
+      return rg::any_of(w.args, [&](const Expr& arg) {
+        return IsDynamicFieldType(arg, depth + 1);
+      });
     }
-    return false;
+    case TT::kQueryExp: {
+      const auto& q = expr->AsQueryExpression();
+      if (q.Exists() || q.Test() || q.ArrayResult() || !q.Query() ||
+          HasSetOps(*q.Query()) || q.Query()->SelectList().size() != 1) {
+        return false;
+      }
+      return IsDynamicFieldType(q.Query()->SelectList()[0].expression,
+                                depth + 1);
+    }
+    case TT::kFunctionCallExp: {
+      const auto& fn = AsFn(expr);
+      const ScalarFunctionId id = fn.FuncId();
+      if (id == ScalarFunctionId::kGetField ||
+          id == ScalarFunctionId::kInternalGetFieldSafe) {
+        return true;
+      }
+      if (id == ScalarFunctionId::kInternalStructJson) {
+        return false;
+      }
+      if (id == ScalarFunctionId::kIf && fn.Args().size() >= 3) {
+        return IsDynamicFieldType(fn.Args()[1], depth + 1) ||
+               IsDynamicFieldType(fn.Args()[2], depth + 1);
+      }
+      // `kVarChar` is the default `ScalarResultKind` for unannotated builtins
+      // (such as `offset`, `ordinal`, `__pipe_concat`, and `collate`), so only
+      // an explicit non-`kVarChar`, non-`kCustom` kind is guaranteed fixed.
+      const ScalarResultKind sk = ScalarFunctionStaticResult(id);
+      if (sk != ScalarResultKind::kCustom && sk != ScalarResultKind::kVarChar) {
+        return false;
+      }
+      return rg::any_of(fn.Args(), [&](const Expr& arg) {
+        return IsDynamicFieldType(arg, depth + 1);
+      });
+    }
+    default:
+      return false;
   }
-  if (expr->Type() == TT::kAggregateExp) {
-    const auto& a = AsAgg(expr);
-    return !CanonicalAggregateResultKind(a.GetType()).has_value() &&
-           IsDynamicFieldType(a.Child());
-  }
-  if (expr->Type() == TT::kUnaryExp) {
-    const UO op = expr->AsUnaryExpression().Op();
-    return op == UO::kMinus &&
-           IsDynamicFieldType(expr->AsUnaryExpression().Child());
-  }
-  if (expr->Type() == TT::kCaseExp) {
-    const auto& ce = expr->AsCaseExpression();
-    return IsDynamicFieldType(ce.else_clause_) ||
-           rg::any_of(ce.when_clauses_, [](const auto& wc) {
-             return IsDynamicFieldType(wc.second);
-           });
-  }
-  return false;
 }
 
 Expr PlanOutputExprAt(const Plan& plan, size_t col) {
@@ -3228,7 +3296,22 @@ Expr PlanOutputExprAt(const Plan& plan, size_t col) {
         continue;
       case PlanKind::kProjection: {
         const auto& cols = static_cast<const ProjectionPlan*>(cur)->Columns();
-        return col < cols.size() ? cols[col].expression : Expr{};
+        if (col >= cols.size()) {
+          return {};
+        }
+        const Expr& expr = cols[col].expression;
+        if (IsCol(expr)) {
+          const auto kids = cur->PlanChildren();
+          if (kids.size() == 1 && kids.front() != nullptr) {
+            const int off = kids.front()->GetSchema().Offset(AsCol(expr));
+            if (off >= 0) {
+              col = static_cast<size_t>(off);
+              cur = kids.front();
+              continue;
+            }
+          }
+        }
+        return expr;
       }
       case PlanKind::kGroupBy: {
         const auto& st = static_cast<const GroupByPlan*>(cur)->Statement();
@@ -3236,11 +3319,24 @@ Expr PlanOutputExprAt(const Plan& plan, size_t col) {
                    ? st->SelectList()[col].expression
                    : Expr{};
       }
+      case PlanKind::kAggregation: {
+        const auto* agg = static_cast<const AggregationPlan*>(cur);
+        const auto& keys = agg->GroupKeys();
+        if (col < keys.size()) {
+          return keys[col].expression;
+        }
+        const size_t aidx = col - keys.size();
+        const auto& aggs = agg->Aggregates();
+        return aidx < aggs.size() ? aggs[aidx].expression : Expr{};
+      }
       case PlanKind::kLimit:
       case PlanKind::kSort:
+      case PlanKind::kIncrementalSort:
       case PlanKind::kTopN:
       case PlanKind::kDistinct:
-      case PlanKind::kSelection: {
+      case PlanKind::kSortDistinct:
+      case PlanKind::kSelection:
+      case PlanKind::kEmpty: {
         const auto kids = cur->PlanChildren();
         cur = kids.size() == 1 ? kids.front() : nullptr;
         continue;
@@ -7605,33 +7701,35 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
     vector<ValueType> bdeclared = btypes;
     vector<uint8_t> btyped_null(btypes.size(), 0);
-    if (terms[i] && terms[i]->SelectList().size() == btypes.size()) {
-      for (size_t c = 0; c < btypes.size(); ++c) {
-        const Expr& item_expr = terms[i]->SelectList()[c].expression;
-        const bool is_typed_null_cast =
-            item_expr && item_expr->Type() == TT::kCastExp &&
-            item_expr->AsCastExpression().Child() &&
-            item_expr->AsCastExpression().Child()->Type() ==
-                TT::kConstantValue &&
-            AsConst(item_expr->AsCastExpression().Child()).IsNull();
-        const bool is_dynamic_field =
-            IsDynamicFieldType(item_expr) ||
-            (btypes[c] == VT::kVarChar &&
-             IsDynamicFieldType(PlanOutputExprAt(direct_plan, c)));
-        if (is_typed_null_cast || is_dynamic_field) {
-          // Typed NULL literal or dynamically-typed struct/proto field read:
-          // defer strict type unification to runtime values / other branches
-          // so unknown enum/proto/range cast targets do not spuriously fail;
-          // compatible typed-NULL casts still widen the common type below.
-          if (is_typed_null_cast) {
-            bdeclared[c] = item_expr->AsCastExpression().TargetValueType();
-            btyped_null[c] = 1;
-          }
-          btypes[c] = VT::kNull;
-        } else if (btypes[c] == VT::kNull) {
-          btypes[c] = infer_expr_type(infer_expr_type, item_expr);
-          bdeclared[c] = btypes[c];
+    const bool has_select_list =
+        terms[i] && terms[i]->SelectList().size() == btypes.size();
+    for (size_t c = 0; c < btypes.size(); ++c) {
+      const Expr item_expr =
+          has_select_list ? terms[i]->SelectList()[c].expression : Expr{};
+      const bool is_typed_null_cast =
+          item_expr && item_expr->Type() == TT::kCastExp &&
+          item_expr->AsCastExpression().Child() &&
+          item_expr->AsCastExpression().Child()->Type() == TT::kConstantValue &&
+          AsConst(item_expr->AsCastExpression().Child()).IsNull();
+      const bool is_dynamic_field =
+          IsDynamicFieldType(item_expr) ||
+          IsDynamicFieldType(PlanOutputExprAt(direct_plan, c));
+      if (is_typed_null_cast || is_dynamic_field) {
+        // Typed NULL literal or dynamically-typed struct/proto field read:
+        // defer strict type unification to runtime values / other branches
+        // so unknown enum/proto/range cast targets and placeholder `get_field`
+        // types do not spuriously fail; compatible typed-NULL casts still widen
+        // the common type below.
+        if (is_typed_null_cast) {
+          bdeclared[c] = item_expr->AsCastExpression().TargetValueType();
+          btyped_null[c] = 1;
+        } else {
+          bdeclared[c] = VT::kNull;
         }
+        btypes[c] = VT::kNull;
+      } else if (btypes[c] == VT::kNull && item_expr) {
+        btypes[c] = infer_expr_type(infer_expr_type, item_expr);
+        bdeclared[c] = btypes[c];
       }
     }
     vector<string> bnames = result_column_names_;
@@ -9554,7 +9652,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
             col.Name() = CN("", col_name);
           }
         }
-      } else if (e) {
+      } else if (e && !IsDynamicFieldType(e)) {
         try {
           const Type rt = e->ResultType(csc);
           switch (rt.GetType()) {
@@ -12210,11 +12308,29 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       }
       // Flattened STRUCTs error on missing fields; dynamic/proto/unknown stay
       // `__get_field_safe` so `u.<offset>` and `k.<alias>` read struct fields
-      // rather than hijacking the offset or whole-element slot.
-      return FunctionCallExp(
-          info.has_flattened_struct ? "get_field" : "__get_field_safe",
-          {ColumnValueExp(CN(c.schema, info.element_slot)),
-           ConstantValueExp(Value(string(c.name)))});
+      // rather than hijacking the offset or whole-element slot. Split dotted
+      // paths (e.g. `u.sub.k`) into nested accesses to match grouped lowering.
+      const char* fn_name =
+          info.has_flattened_struct ? "get_field" : "__get_field_safe";
+      Expr cur = ColumnValueExp(CN(c.schema, info.element_slot));
+      if (c.name.find('.') == kNpos) {
+        return FunctionCallExp(
+            fn_name, {std::move(cur), ConstantValueExp(Value(string(c.name)))});
+      }
+      string_view tail = c.name;
+      while (!tail.empty()) {
+        const size_t dot = tail.find('.');
+        const string_view seg = dot == kNpos ? tail : tail.substr(0, dot);
+        if (!seg.empty()) {
+          cur = FunctionCallExp(
+              fn_name, {std::move(cur), ConstantValueExp(Value(string(seg)))});
+        }
+        if (dot == kNpos) {
+          break;
+        }
+        tail.remove_prefix(dot + 1);
+      }
+      return cur;
     }
     return nullptr;
   };
@@ -13137,20 +13253,20 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       if (i < gb_stmt.SelectList().size() &&
           gb_stmt.SelectList()[i].expression) {
         const Expr& e = gb_stmt.SelectList()[i].expression;
+        const bool dynamic = IsDynamicFieldType(e);
         if (e->Type() == TT::kAggregateExp) {
-          if (const auto kind =
-                  CanonicalAggregateResultKind(AsAgg(e).GetType());
-              kind.has_value()) {
+          const auto& agg = AsAgg(e);
+          if (const auto kind = CanonicalAggregateResultKind(agg.GetType());
+              kind.has_value() &&
+              agg.GetPartialMode() == PartialAggMode::kNone &&
+              (agg.GetType() != AT::kAvg || !dynamic)) {
             col.SetType(*kind);
           }
         }
-        if (col.Type() == VT::kNull) {
+        if (col.Type() == VT::kNull && !dynamic) {
           try {
             const Type rt = e->ResultType(bsc);
-            const ValueType vt = TypeTagToValueType(rt.GetType());
-            if (vt != VT::kVarChar || !IsDynamicFieldType(e)) {
-              col.SetType(vt);
-            }
+            col.SetType(TypeTagToValueType(rt.GetType()));
           } catch (const std::exception&) {
           }
         }
@@ -13296,6 +13412,51 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
                              std::move(sort_nulls_first), "sort");
     }
   }
+  const auto clear_dynamic_plan_types = [&](Plan plan) -> Plan {
+    if (!plan || unnest_aliases.empty()) {
+      return plan;
+    }
+    const Schema& sc = plan->GetSchema();
+    bool changed = false;
+    vector<Column> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      Column col = sc.GetColumn(static_cast<slot_t>(i));
+      if (i < visible_columns && i < projection_items.size() &&
+          col.Type() != VT::kNull &&
+          IsDynamicFieldType(projection_items[i].expression)) {
+        col.SetType(VT::kNull);
+        changed = true;
+      }
+      cols.push_back(std::move(col));
+    }
+    if (!changed) {
+      return plan;
+    }
+    LambOp alias;
+    alias.op = HighOp::kAlias;
+    alias.attrs = make_shared<HighSource>();
+    alias.schema = Schema(sc.Name(), std::move(cols));
+    return BindHighInput(std::move(plan), {std::move(alias)},
+                         MakeGroupedBinder());
+  };
+  const auto clear_dynamic_result_types = [&] {
+    if (unnest_aliases.empty()) {
+      return;
+    }
+    const size_t n = std::min(visible_columns, projection_items.size());
+    for (size_t i = 0; i < n; ++i) {
+      if (!IsDynamicFieldType(projection_items[i].expression)) {
+        continue;
+      }
+      if (i < result_column_types_.size()) {
+        result_column_types_[i] = VT::kNull;
+      }
+      if (i < result_columns_.size()) {
+        result_columns_[i].SetType(VT::kNull);
+      }
+    }
+  };
   if (select.HasLimit() && select.Limit() == 0) {
     const StatusOr<Plan> base_plan_or = optimize_logical();
     if (!base_plan_or.HasValue()) {
@@ -13311,7 +13472,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     }
     Plan empty_plan = make_shared<EmptyPlan>(std::move(base_plan));
     if (derived_plan_out != nullptr) {
-      *derived_plan_out = std::move(empty_plan);
+      *derived_plan_out = clear_dynamic_plan_types(std::move(empty_plan));
       return Executor{};
     }
     ASSIGN_OR_RETURN(Executor, empty,
@@ -13319,8 +13480,10 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
                          empty_plan, ctx,
                          MakePipeOpts(1, capture_pipeline_explain_,
                                       MakeSubqueryExecutor())));
-    return WithPlanExplain(std::move(empty), std::move(empty_plan),
-                           &result_column_types_, &result_columns_);
+    Executor wrapped = WithPlanExplain(std::move(empty), std::move(empty_plan),
+                                       &result_column_types_, &result_columns_);
+    clear_dynamic_result_types();
+    return wrapped;
   }
   if (!distinct_over_hidden_order &&
       (select.HasLimit() || select.Offset() != 0) &&
@@ -13374,7 +13537,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       explain_plan =
           make_shared<ProjectionPlan>(std::move(explain_plan), std::move(vis));
     }
-    *derived_plan_out = std::move(explain_plan);
+    *derived_plan_out = clear_dynamic_plan_types(std::move(explain_plan));
     return Executor{};
   }
   auto opts = MakePipeOpts(POpts::kAutoDop, capture_pipeline_explain_,
@@ -13385,8 +13548,11 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   }
   ASSIGN_OR_RETURN(Executor, executor,
                    PipelineLowering::LowerToExecutor(explain_plan, ctx, opts));
-  return WithPlanExplain(std::move(executor), std::move(explain_plan),
-                         &result_column_types_, &result_columns_);
+  Executor wrapped =
+      WithPlanExplain(std::move(executor), std::move(explain_plan),
+                      &result_column_types_, &result_columns_);
+  clear_dynamic_result_types();
+  return wrapped;
 }
 
 StatusOr<Executor> SqlEngine::PrepareStatement(

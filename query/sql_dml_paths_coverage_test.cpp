@@ -2006,6 +2006,114 @@ TEST_F(UnnestStructFieldTest,
   });
 }
 
+TEST_F(UnnestStructFieldTest,
+       DynamicFieldExpressionsPreserveTypingAcrossRollupAndSetOps) {
+  Query("CREATE TABLE t3 (id INT64, items ARRAY<STRUCT<k INT64, v INT64>>)");
+  Query(
+      "INSERT INTO t3 VALUES "
+      "(1, [STRUCT(7 AS k, 8 AS v), STRUCT(9 AS k, 10 AS v)]), "
+      "(2, []), "
+      "(3, NULL)");
+  Query(
+      "CREATE TABLE t_nested (id INT64, "
+      "items ARRAY<STRUCT<sub STRUCT<k INT64>>>)");
+  Query(
+      "INSERT INTO t_nested VALUES "
+      "(1, [STRUCT(STRUCT(3 AS k) AS sub), STRUCT(STRUCT(4 AS k) AS sub)])");
+
+  ExpectAll({
+      // Arithmetic / builtin expressions over UNNEST struct fields in ROLLUP.
+      {"SELECT o, SUM(u.k * 2) FROM t3, UNNEST(t3.items) AS u WITH OFFSET AS o "
+       "GROUP BY ROLLUP(o) ORDER BY 1 NULLS LAST",
+       "0,14;1,18;NULL,32"},
+      {"SELECT u.k, SUM(u.k * 2) FROM t3, UNNEST(t3.items) AS u "
+       "GROUP BY ROLLUP(u.k) ORDER BY 1 NULLS LAST",
+       "7,14;9,18;NULL,32"},
+      {"SELECT o, SUM(u.k + u.v) FROM t3, UNNEST(t3.items) AS u "
+       "WITH OFFSET AS o GROUP BY ROLLUP(o) ORDER BY 1 NULLS LAST",
+       "0,15;1,19;NULL,34"},
+      {"SELECT o, SUM(u.k - u.v) FROM t3, UNNEST(t3.items) AS u "
+       "WITH OFFSET AS o GROUP BY ROLLUP(o) ORDER BY 1 NULLS LAST",
+       "0,-1;1,-1;NULL,-2"},
+      {"SELECT o, SUM(ABS(u.k)), SUM(GREATEST(u.k, 1)), SUM(LEAST(u.k, u.v)), "
+       "SUM(MOD(u.k, 3)) FROM t3, UNNEST(t3.items) AS u WITH OFFSET AS o "
+       "GROUP BY ROLLUP(o) ORDER BY 1 NULLS LAST",
+       "0,7,7,7,1;1,9,9,9,0;NULL,16,16,16,1"},
+      {"SELECT o, u.k * 2, COUNT(*) FROM t3, UNNEST(t3.items) AS u "
+       "WITH OFFSET AS o GROUP BY ROLLUP(o, u.k * 2) "
+       "ORDER BY 1 NULLS LAST, 2 NULLS LAST",
+       "0,14,1;0,NULL,1;1,18,1;1,NULL,1;NULL,NULL,2"},
+      {"SELECT u.k + u.v, COUNT(*) FROM t3, UNNEST(t3.items) AS u "
+       "GROUP BY ROLLUP(u.k + u.v) ORDER BY 1 NULLS LAST",
+       "15,1;19,1;NULL,2"},
+      {"SELECT i, o, SUM(a.k + b.v) "
+       "FROM t3, UNNEST(t3.items) AS a WITH OFFSET AS i, "
+       "UNNEST(t3.items) AS b WITH OFFSET AS o "
+       "GROUP BY ROLLUP(i, o) ORDER BY 1 NULLS LAST, 2 NULLS LAST",
+       "0,0,15;0,1,17;0,NULL,32;1,0,17;1,1,19;1,NULL,36;NULL,NULL,68"},
+      // Colliding offset, CUBE, GROUPING SETS, MIN/MAX, HAVING, opaque array.
+      {"SELECT v, MIN(u.k * 2), MAX(u.k * 2) "
+       "FROM t3, UNNEST(t3.items) AS u WITH OFFSET AS v "
+       "GROUP BY CUBE(v) HAVING SUM(u.k * 2) > 15 ORDER BY 1 NULLS LAST",
+       "1,18,18;NULL,14,18"},
+      {"SELECT v, SUM(k.k * 2) FROM t3, UNNEST(ARRAY_REVERSE(t3.items)) AS k "
+       "WITH OFFSET AS v GROUP BY GROUPING SETS ((v), ()) "
+       "ORDER BY 1 NULLS LAST",
+       "0,18;1,14;NULL,32"},
+      // Dotted nested struct field path in UNNEST (including ROLLUP &
+      // colliding alias/offset).
+      {"SELECT o, SUM(u.sub.k * 2) FROM t_nested, UNNEST(t_nested.items) AS u "
+       "WITH OFFSET AS o GROUP BY ROLLUP(o) ORDER BY 1 NULLS LAST",
+       "0,6;1,8;NULL,14"},
+      {"SELECT sub.sub.k, off FROM t_nested, UNNEST(t_nested.items) AS sub "
+       "WITH OFFSET AS off ORDER BY off",
+       "3,0;4,1"},
+      {"SELECT u.sub.k, sub FROM t_nested, UNNEST(t_nested.items) AS u "
+       "WITH OFFSET AS sub ORDER BY sub",
+       "3,0;4,1"},
+      // Non-UNNEST struct field arithmetic in ROLLUP and set operations.
+      {"SELECT s.k, SUM(s.k * 2) FROM (SELECT STRUCT(7 AS k) AS s) "
+       "GROUP BY ROLLUP(s.k) ORDER BY 1 NULLS LAST",
+       "7,14;NULL,14"},
+      {"SELECT k.k * 2 FROM t3, UNNEST(t3.items) AS k "
+       "UNION ALL SELECT 99 ORDER BY 1",
+       "14;18;99"},
+      {"SELECT k.k * 2 FROM t3, UNNEST(t3.items) AS k "
+       "UNION DISTINCT SELECT u.k * 2 FROM t3, UNNEST(t3.items) AS u "
+       "ORDER BY 1",
+       "14;18"},
+      {"WITH c AS (SELECT u.k * 2 AS x FROM t3, UNNEST(t3.items) AS u) "
+       "SELECT x FROM c UNION ALL SELECT 99 ORDER BY 1",
+       "14;18;99"},
+      {"SELECT * FROM (SELECT u.k * 2 AS x, u.v - 1 AS y "
+       "FROM t3, UNNEST(t3.items) AS u) UNION ALL SELECT 99, 100 ORDER BY 1",
+       "14,7;18,9;99,100"},
+  });
+
+  SqlEngine engine(*database_);
+  for (const std::string& bad : {
+           "SELECT u.k FROM t3, UNNEST(t3.items) AS u UNION ALL SELECT 'x'",
+           "SELECT 'x' UNION ALL SELECT u.k FROM t3, UNNEST(t3.items) AS u",
+           "SELECT u.k * 2 FROM t3, UNNEST(t3.items) AS u UNION ALL SELECT 'x'",
+           "SELECT IF(TRUE, STRUCT('a' AS x).x, 'b') UNION ALL "
+           "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c))",
+           "SELECT IF(TRUE, STRUCT('a' AS c), STRUCT('b' AS c)) UNION ALL "
+           "SELECT IF(TRUE, STRUCT('a' AS x).x, 'b')",
+       }) {
+    auto res = engine.Execute(*context_, bad);
+    Status st = res.GetStatus();
+    if (res.HasValue()) {
+      (void)res.Value().Collect();
+      st = res.Value().GetStatus();
+    }
+    EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument)
+        << bad << ": " << st.GetMessage();
+    EXPECT_NE(st.GetMessage().find("set operation value cannot be coerced"),
+              std::string::npos)
+        << bad << ": " << st.GetMessage();
+  }
+}
+
 TEST_F(ParenthesizedJoinScopeTest, UsingRejectsColumnsEitherSideLacks) {
   ExpectAll({
       {"SELECT * FROM a JOIN t USING (id)", "1,10"},
