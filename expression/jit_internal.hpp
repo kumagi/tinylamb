@@ -1290,13 +1290,6 @@ inline Val* EmitIfElse(IrUnit& u, Val* cond, const char* tag, TrueFn&& t_fn,
   SetIP(u, mb);
   return u.Phi2(vt->getType(), vt, te, vf, fe);
 }
-inline Phi* EmitPhi(IrUnit& u, Ty* ty,
-                    std::initializer_list<pair<Val*, BB*>> in,
-                    const char* name = "") {
-  auto* p = u.b.CreatePHI(ty, static_cast<unsigned>(in.size()), name);
-  for (const auto& [v, bb] : in) p->addIncoming(v, bb);
-  return p;
-}
 template <typename T>
 inline llvm::GlobalVariable* EmitConstArrayGlobal(IrUnit& u, const char* name,
                                                   llvm::ArrayRef<T> data,
@@ -1309,31 +1302,11 @@ inline llvm::GlobalVariable* EmitConstArrayGlobal(IrUnit& u, const char* name,
   gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
   return gv;
 }
-inline Val* EmitConstI128(IrUnit& u, platform::UInt128 v) {
-  const uint64_t words[2] = {static_cast<uint64_t>(v),
-                             static_cast<uint64_t>(v >> 64U)};
-  return llvm::ConstantInt::get(u.i128, llvm::APInt(128, words));
-}
-inline Val* EmitPackI128(IrUnit& u, Val* lo, Val* hi, bool sext_hi = false) {
-  Val* h = sext_hi ? u.b.CreateSExt(hi, u.i128) : u.b.CreateZExt(hi, u.i128);
-  return u.Or(u.b.CreateShl(h, 64), u.b.CreateZExt(lo, u.i128));
-}
-inline pair<Val*, Val*> EmitUnpackI128(IrUnit& u, Val* v) {
-  return {u.b.CreateTrunc(v, u.i64),
-          u.b.CreateTrunc(u.b.CreateLShr(v, 64), u.i64)};
-}
-inline Val* EmitLaneCount(IrUnit& u, Val* mask, unsigned width) {
-  if (width <= 1U) return u.Z64(mask);
-  Ty* mt = u.b.getIntNTy(width);
-  return u.Z64(u.b.CreateCall(u.Intrinsic(Intr::ctpop, {mt}),
-                              {u.b.CreateBitCast(mask, mt)}));
-}
 Val* EmitHorizontalExtreme(IrUnit& u, JitStageAggKind kind, Val* v,
                            unsigned width);
 size_t PromoteWpAllUnchecked(const LambScalar& program, StageOptResult* opt);
 bool CollectInstCone(const LambScalar& program, span<const uint32_t> roots,
                      bool require_root_mask, vector<uint8_t>* seen);
-Val* EmitLoadPow10I64(IrUnit& u, Val* exp_i64);
 using DescRetFn = uint64_t (*)(const void*);
 using DescVoidFn = void (*)(const void*);
 using DescStateVoidFn = void (*)(const void*, void*);
@@ -1473,37 +1446,10 @@ GroupAggCache& GroupAggCacheInst();
 SortStageCache& SortStageCacheInst();
 SortColCache& SortColCacheInst();
 SortColCache& GroupAggExecCacheInst();
-inline optional<Cmp::Predicate> CmpPred(BO op) noexcept {
-  using P = llvm::CmpInst;
-  static constexpr array<P::Predicate, 6> kP{P::ICMP_EQ,  P::ICMP_NE,
-                                             P::ICMP_SLT, P::ICMP_SLE,
-                                             P::ICMP_SGT, P::ICMP_SGE};
-  return IsComparison(op) ? optional(kP[static_cast<size_t>(op) -
-                                        static_cast<size_t>(BO::kEquals)])
-                          : std::nullopt;
-}
-inline optional<Cmp::Predicate> UCmpPred(BO op) noexcept {
-  using P = llvm::CmpInst;
-  static constexpr array<P::Predicate, 6> kP{P::ICMP_EQ,  P::ICMP_NE,
-                                             P::ICMP_ULT, P::ICMP_ULE,
-                                             P::ICMP_UGT, P::ICMP_UGE};
-  return IsComparison(op) ? optional(kP[static_cast<size_t>(op) -
-                                        static_cast<size_t>(BO::kEquals)])
-                          : std::nullopt;
-}
 inline pair<Val*, Val*> EmitOvf(IrUnit& u, Intr::ID id, Val* a, Val* b) {
   auto* p = u.b.CreateCall(u.Intrinsic(id, {a->getType()}), {a, b});
   return {u.b.CreateExtractValue(p, 0), u.b.CreateExtractValue(p, 1)};
 }
-struct SsaLane {
-  // Scalar i64/i1, or `<W x iN>`/`<W x i1>` for a W-lane group (U4d). A DOUBLE
-  // payload may also be carried in its floating type.
-  Val *bits{nullptr}, *is_null{nullptr};
-  bool is_double{false};
-  SsaLane() = default;
-  SsaLane(Val* b, Val* n, bool dbl = false) noexcept
-      : bits(b), is_null(n), is_double(dbl) {}
-};
 inline size_t StageOutputCount(span<const LambScalar* const> programs) {
   return programs.size() == 1 && !programs.front()->outputs.empty()
              ? programs.front()->outputs.size()
@@ -1578,72 +1524,6 @@ class StageVersionBudget {
   std::mutex mu_;
   array<Slot, kBuckets> slots_{};
 };
-// Shared per-lane-group SSA environment threaded through `EmitRegion` and
-// `EmitRegionOp` across scalar/SIMD, encoded, probe, and grouped-agg emitters.
-struct RegionValueEnv {
-  unsigned width{1};
-  Val* lane{nullptr};
-  Val* row{nullptr};
-  Val* live{nullptr};
-  Val* key{nullptr};
-  Val* is_null{nullptr};
-  Val* hash{nullptr};
-  Val* head{nullptr};
-  Val* gid{nullptr};
-  Val* group_ptr{nullptr};
-  Val* key_null_mask{nullptr};
-  vector<Val*> state;
-  vector<Val*> keys;
-  vector<Val*> row_for_src;
-  vector<Val*> vnulls;
-  BB* cont_bb{nullptr};
-  BB* miss_bb{nullptr};
-  BB* bail_bb{nullptr};
-};
-struct NoRegionBegin {
-  void operator()(RegionValueEnv&) const noexcept {}
-};
-struct NoRegionOp {
-  void operator()(const StageProgram::Op&, RegionValueEnv&) const noexcept {}
-};
-struct DefaultRegionEnd {
-  vector<Val*> operator()(RegionValueEnv& env) const noexcept {
-    return std::move(env.state);
-  }
-};
-// Hooks of `CodegenBuilder::EmitRegion`: `begin(env)` initializes the lane
-// group after `env.{width,lane,state}` are bound, each op-family hook consumes
-// and updates `env`, and `end(env)` returns the next loop-carried state.
-template <typename Begin = NoRegionBegin, typename Read = NoRegionOp,
-          typename Filter = NoRegionOp, typename Project = NoRegionOp,
-          typename KeyPack = NoRegionOp, typename KeyNorm = NoRegionOp,
-          typename Hash = NoRegionOp, typename HtProbe = NoRegionOp,
-          typename HtUpsertHit = NoRegionOp,
-          typename HtInsertBuild = NoRegionOp, typename TopnFence = NoRegionOp,
-          typename AggUpdate = NoRegionOp, typename AggFinalize = NoRegionOp,
-          typename OutStore = NoRegionOp, typename Barrier = NoRegionOp,
-          typename End = DefaultRegionEnd>
-struct RegionHooks {
-  Begin begin{};
-  Read read{};
-  Filter filter{};
-  Project project{};
-  KeyPack key_pack{};
-  KeyNorm key_norm{};
-  Hash hash{};
-  HtProbe ht_probe{};
-  HtUpsertHit ht_upsert_hit{};
-  HtInsertBuild ht_insert_build{};
-  TopnFence topn_fence{};
-  AggUpdate agg_update{};
-  AggFinalize agg_finalize{};
-  OutStore out_store{};
-  Barrier barrier{};
-  End end{};
-};
-
-// Emits into the current LLVM module. No independent instruction stream or
-// interpreter is created between the stage declaration and llvm::IRBuilder.
 struct K5bWindowState;
 struct AliasTag {
   llvm::MDNode* scope{nullptr};
@@ -1689,7 +1569,7 @@ inline Val* EmitIsNullBit(IrUnit& u, Val* bitmap, Val* physical,
 }
 
 inline Val* EmitLaneNullsIr(IrUnit& u, unsigned width, Val* bitmap, Val* row,
-                            bool maybe_absent = false) {
+                            bool maybe_absent = false, bool rotate = false) {
   if (maybe_absent) {
     return u.IfElse(
         u.b.CreateIsNull(bitmap), "nulls.no",
@@ -1697,9 +1577,12 @@ inline Val* EmitLaneNullsIr(IrUnit& u, unsigned width, Val* bitmap, Val* row,
           return width == 1U ? static_cast<Val*>(BFalse(u))
                              : u.b.CreateVectorSplat(width, BFalse(u));
         },
-        [&]() -> Val* { return EmitLaneNullsIr(u, width, bitmap, row); });
+        [&]() -> Val* {
+          return EmitLaneNullsIr(u, width, bitmap, row, false, rotate);
+        });
   }
-  if (width == 1U) return EmitIsNullBit(u, bitmap, row);
+  if (width == 1U)
+    return EmitIsNullBit(u, bitmap, row, nullptr, nullptr, false, rotate);
   Val* word = u.LShr(row, u.I64(6));
   Val* bit = u.And(row, u.I64(63));
   Val* lo = u.LoadAt(u.i64, bitmap, word);
@@ -1774,385 +1657,25 @@ LambSsaProgram BuildPackedSelectionSsa(
     unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
     LambScalar::Columns frame_columns, bool wp_all_unchecked);
 
-class CodegenBuilder {
- public:
-  enum class StageVariant : uint8_t {
-    kEntry = 0,
-    kSingleHot = 2,
-    kSingleWarm = 3,
-    kSingleGen = 4,
-    kEscapeRegion = 11,
-  };
-
-  explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
-  void EmitBailIf(LFn* fn, Val* bad, BB* bail_bb, const char* tag);
-  template <typename CostFn, typename SoloFn>
-  static vector<vector<size_t>> PlanAggPointerChunks(size_t count,
-                                                     size_t max_ptrs,
-                                                     CostFn&& ptr_cost,
-                                                     SoloFn&& is_solo) {
-    vector<vector<size_t>> chunks;
-    size_t cur = 0;
-    for (size_t a = 0; a < count; ++a) {
-      if (is_solo(a)) {
-        chunks.push_back({a});
-        cur = max_ptrs;
-        continue;
-      }
-      const size_t ap = ptr_cost(a);
-      if (chunks.empty() || cur + ap > max_ptrs) {
-        chunks.emplace_back();
-        cur = 0;
-      }
-      chunks.back().push_back(a);
-      cur += ap;
-    }
-    return chunks;
-  }
-  void EmitStage(
-      span<const LambScalar* const> programs, const LambScalar* filter,
-      const LambScalar::Dominance& links,
-      LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
-      unsigned simd_width = 0, bool use_opt_facts = true,
-      const StageInputGuards* guards = nullptr,
-      LambScalar::Columns frame_columns = {},
-      StageVariant variant = StageVariant::kEntry,
-      LFn* precreated_outer = nullptr, bool wp_all_unchecked = false,
-      const StageOptResult* precomputed_filter_opt = nullptr,
-      span<const StageOptResult> precomputed_proj_opts = {},
-      span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs = {},
-      uint64_t only_roots_mask = 0ULL, bool escape_has_selection = false,
-      bool escape_assume_nonnull = false, bool escape_elide_nulls = false,
-      span<const LambScalar::DecimalInput> decimal_outputs = {});
-
- private:
-  // One loop over groups of `width` rows (W in {1, 2, 4, 8, 16, 32, 64}): the
-  // loop primitive under every stage, so all share the same NUW stepping and
-  // vectorizer metadata.
-  template <typename BodyFn>
-  vector<Val*> EmitLoopRegion(unsigned width, LFn* fn, Val* begin, Val* end,
-                              llvm::ArrayRef<Val*> inits, string_view tag,
-                              BodyFn&& body, bool nuw_step = true,
-                              bool disable_vec_unroll = false) {
-    CHECK_MSG(std::has_single_bit(width) && width <= 64U,
-              "lane width must be a power of two <= 64");
-    return u.ForLoop(fn, begin, end, u.I64(width), inits, nullptr, string(tag),
-                     std::forward<BodyFn>(body), nuw_step, disable_vec_unroll);
-  }
-  template <unsigned W, typename BodyFn>
-  vector<Val*> EmitLoopRegion(LFn* fn, Val* begin, Val* end,
-                              llvm::ArrayRef<Val*> inits, string_view tag,
-                              BodyFn&& body, bool nuw_step = true,
-                              bool disable_vec_unroll = false) {
-    return EmitLoopRegion(W, fn, begin, end, inits, tag,
-                          std::forward<BodyFn>(body), nuw_step,
-                          disable_vec_unroll);
-  }
-
-  // L5a: steps over [begin, end) in tiles of `tile_rows` rows. Calls
-  // `tile_body(tile_start, tile_end, tile_len, state)`.
-  template <typename TileBodyFn>
-  vector<Val*> EmitTiledLoopRegion(LFn* fn, Val* begin, Val* end,
-                                   uint32_t tile_rows,
-                                   llvm::ArrayRef<Val*> inits, string_view tag,
-                                   TileBodyFn&& tile_body,
-                                   bool nuw_step = false) {
-    CHECK_MSG(
-        tile_rows > 0 && tile_rows % TileSizingOptions::kTileAlignRows == 0,
-        "tile_rows must be a positive multiple of 64");
-    return u.ForLoop(
-        fn, begin, end, u.I64(tile_rows), inits, nullptr, string(tag),
-        [&](Val* tile_start, const auto& st) -> vector<Val*> {
-          Val* rem = u.Sub(end, tile_start);
-          Val* tile_len =
-              u.Sel(u.Ult(rem, u.I64(tile_rows)), rem, u.I64(tile_rows));
-          Val* tile_end = u.b.CreateAdd(tile_start, tile_len, "",
-                                        /*HasNUW=*/true, /*HasNSW=*/false);
-          return tile_body(tile_start, tile_end, tile_len, st);
-        },
-        nuw_step);
-  }
-
-  // Word64 strip-mined loop over 64-aligned [begin, full_end). Calls
-  // `word_body(first_row, word_index, state)`.
-  template <typename WordBodyFn>
-  vector<Val*> EmitWord64LoopRegion(LFn* fn, Val* begin, Val* full_end,
-                                    llvm::ArrayRef<Val*> inits, string_view tag,
-                                    WordBodyFn&& word_body,
-                                    bool nuw_step = true) {
-    return u.ForLoop(
-        fn, begin, full_end, u.I64(64), inits, nullptr, string(tag),
-        [&](Val* blk, const auto& st) -> vector<Val*> {
-          Val* word_idx = u.LShr(blk, u.I64(6));
-          return word_body(blk, word_idx, st);
-        },
-        nuw_step);
-  }
-
-  // P1-1 (U4d) region walker: emits `ops` as one loop of `width`-lane groups
-  // over [begin, end), threading one shared `RegionValueEnv` through every op.
-  template <typename Hooks>
-  vector<Val*> EmitRegion(unsigned width, LFn* fn,
-                          span<const StageProgram::Op> ops, Val* begin,
-                          Val* end, llvm::ArrayRef<Val*> inits, string_view tag,
-                          Hooks&& hooks) {
-    RegionValueEnv env;
-    env.width = width;
-    return EmitLoopRegion(width, fn, begin, end, inits, tag,
-                          [&](Val* lane, const auto& st) -> vector<Val*> {
-                            env.lane = lane;
-                            env.state.assign(st.begin(), st.end());
-                            hooks.begin(env);
-                            for (const StageProgram::Op& op : ops) {
-                              EmitRegionOp(op, env, hooks);
-                            }
-                            return hooks.end(env);
-                          });
-  }
-  template <typename Hooks>
-  vector<Val*> EmitRegion(unsigned width, LFn* fn, const StageProgram& stage,
-                          uint32_t op_begin, uint32_t op_end, Val* begin,
-                          Val* end, llvm::ArrayRef<Val*> inits, string_view tag,
-                          Hooks&& hooks) {
-    const span<const StageProgram::Op> ops(stage.ops.data() + op_begin,
-                                           op_end - op_begin);
-    return EmitRegion(width, fn, ops, begin, end, inits, tag,
-                      std::forward<Hooks>(hooks));
-  }
-  template <typename Hooks>
-  static void EmitRegionOp(const StageProgram::Op& op, RegionValueEnv& env,
-                           Hooks& hooks) {
-    using enum StageProgram::OpKind;
-    switch (op.kind) {
-      case kScanCol:
-      case kConst:
-      case kDecode:
-      case kGather:
-        hooks.read(op, env);
-        return;
-      case kFilter:
-        hooks.filter(op, env);
-        return;
-      case kProject:
-        hooks.project(op, env);
-        return;
-      case kKeyPack:
-        hooks.key_pack(op, env);
-        return;
-      case kKeyNorm:
-        hooks.key_norm(op, env);
-        return;
-      case kHash:
-        hooks.hash(op, env);
-        return;
-      case kHtProbe:
-        hooks.ht_probe(op, env);
-        return;
-      case kHtUpsertHit:
-        hooks.ht_upsert_hit(op, env);
-        return;
-      case kHtInsertBuild:
-        hooks.ht_insert_build(op, env);
-        return;
-      case kTopnFence:
-        hooks.topn_fence(op, env);
-        return;
-      case kAggUpdate:
-        hooks.agg_update(op, env);
-        return;
-      case kAggFinalize:
-        hooks.agg_finalize(op, env);
-        return;
-      case kOutStore:
-        hooks.out_store(op, env);
-        return;
-      case kErrorBarrier:
-        hooks.barrier(op, env);
-        return;
-      case kCompact:
-      case kCallTile:
-        return;
-      case kMaskOp:
-      case kRfApply:
-      case kCallRow:
-      case kDomainWeight:
-      case kDomainExpand:
-      case kRfInsert:
-      case kTopnOffer:
-      case kSwcScatter:
-      case kGuardAssume:
-        CHECK_MSG(false, "StageProgram op has no region lowering");
-        return;
-    }
-  }
-
- public:
-  using AliasTag = jit_detail::AliasTag;
-
-  static vector<AliasTag> DisjointTags(IrUnit& u, llvm::StringRef domain_name,
-                                       span<const string> names,
-                                       vector<llvm::Metadata*>* scopes_out) {
-    return jit_detail::DisjointTags(u, domain_name, names, scopes_out);
-  }
-
-  // Memory `bases` that no other group of the same function overlaps.
-  struct AliasGroup {
-    string_view name;
-    vector<const Val*> bases;
-  };
-  // Tags every load/store of `fn` with the group its base pointer belongs to,
-  // and exact-sum helper calls with `exact_call_group`.
-  void TagDisjointMemOps(LFn* fn, llvm::StringRef domain,
-                         const vector<AliasGroup>& groups,
-                         optional<size_t> exact_call_group = {}) {
-    vector<string> names;
-    for (const auto& g : groups) names.emplace_back(g.name);
-    const auto tags = DisjointTags(u, domain, names, nullptr);
-    std::unordered_map<const Val*, AliasTag> bases;
-    for (size_t i = 0; i < groups.size(); ++i) {
-      for (const Val* p : groups[i].bases) {
-        if (p != nullptr) bases.emplace(p, tags[i]);
-      }
-    }
-    TagUntaggedMemOps(fn, bases,
-                      exact_call_group ? tags[*exact_call_group] : AliasTag{});
-  }
-
-  static void TagAlias(llvm::Instruction* inst, llvm::MDNode* scope,
-                       llvm::MDNode* noalias) {
-    jit_detail::TagAlias(inst, scope, noalias);
-  }
-
- private:
-  static void TagUntaggedMemOps(
-      LFn* fn, const std::unordered_map<const Val*, AliasTag>& bases,
-      AliasTag exact_sum_call_tag = {}) {
-    if (bases.empty() && !exact_sum_call_tag.scope &&
-        !exact_sum_call_tag.noalias) {
-      return;
-    }
-    auto strip_gep = [](const Val* p) -> const Val* {
-      while (const auto* gep = llvm::dyn_cast<llvm::GEPOperator>(p)) {
-        p = gep->getPointerOperand();
-      }
-      return p;
-    };
-    for (auto& bb : *fn) {
-      for (auto& inst : bb) {
-        if (inst.getMetadata(llvm::LLVMContext::MD_alias_scope) != nullptr ||
-            inst.getMetadata(llvm::LLVMContext::MD_noalias) != nullptr) {
-          continue;
-        }
-        const Val* ptr = nullptr;
-        if (const auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-          ptr = ld->getPointerOperand();
-        } else if (const auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-          ptr = st->getPointerOperand();
-        } else if (const auto* cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-          if (cb->getIntrinsicID() == Intr::masked_compressstore &&
-              cb->arg_size() >= 2) {
-            ptr = cb->getArgOperand(1);
-          } else if (exact_sum_call_tag.scope || exact_sum_call_tag.noalias) {
-            const LFn* callee = cb->getCalledFunction();
-            if (callee && (callee->getName() == "TinylambExactAddBits" ||
-                           callee->getName() == "TinylambExactAddWindow3" ||
-                           callee->getName() == "TinylambExactRoundBits")) {
-              TagAlias(&inst, exact_sum_call_tag.scope,
-                       exact_sum_call_tag.noalias);
-            }
-            continue;
-          } else {
-            continue;
-          }
-        } else {
-          continue;
-        }
-        if (const auto it = bases.find(strip_gep(ptr)); it != bases.end()) {
-          TagAlias(&inst, it->second.scope, it->second.noalias);
-        }
-      }
-    }
-  }
-
-  Val* PhysicalRow(Val* rows, Val* lane, llvm::MDNode* scope = nullptr,
-                   llvm::MDNode* noalias = nullptr, bool inbounds = false) {
-    if (!rows) return lane;
-    auto* ld = u.LoadAt(u.i32, rows, lane, 0, inbounds);
-    TagAlias(ld, scope, noalias);
-    return u.Z64(ld);
-  }
-
-  // With `rotate`, the bit is found without `physical & 63`, which scalar loops
-  // short of registers would otherwise keep live between their NULL tests.
-  Val* IsNull(Val* bitmap, Val* physical, llvm::MDNode* scope = nullptr,
-              llvm::MDNode* noalias = nullptr, bool inbounds = false,
-              bool rotate = false) {
-    auto* word =
-        u.LoadAt(u.i64, bitmap, u.LShr(physical, u.I64(6)), 0, inbounds);
-    TagAlias(word, scope, noalias);
-    Val* bit = rotate ? u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
-                                       {word, word, physical})
-                      : u.LShr(word, u.And(physical, u.I64(63)));
-    return u.b.CreateTrunc(bit, u.i1);
-  }
-
-  // `&(record->*member)`.
-  template <typename Record, typename T>
-  Val* FieldPtr(Val* record, T Record::* member) {
-    static const Record layout{};
-    const auto off = static_cast<uint64_t>(
-        reinterpret_cast<const std::byte*>(&(layout.*member)) -
-        reinterpret_cast<const std::byte*>(&layout));
-    return u.b.CreateInBoundsGEP(u.i8, record, u.I64(off));
-  }
-  // Loads `record->*member` as a pointer or an integer of the member's width.
-  template <typename Record, typename T>
-  Val* DescField(Val* record, T Record::* member) {
-    Ty* ty = std::is_pointer_v<T> ? u.ptr : u.b.getIntNTy(sizeof(T) * 8U);
-    return u.Load(ty, FieldPtr(record, member), alignof(T));
-  }
-
- public:
-  // `width` consecutive elements from `base[index]`.
-  Val* EmitLaneLoad(unsigned width, Ty* elem, Val* base, Val* index) {
-    if (width == 1U) return u.LoadAt(elem, base, index);
-    return u.b.CreateAlignedLoad(
-        llvm::FixedVectorType::get(elem, width),
-        u.b.CreateInBoundsGEP(elem, base, index),
-        llvm::Align(elem->isPointerTy() ? alignof(void*)
-                                        : elem->getScalarSizeInBits() / 8U));
-  }
-
-  // NULL bits of `width` rows from `row`, which may straddle a bitmap word.
-  // With `maybe_absent`, a null `bitmap` means no NULLs.
-  Val* EmitLaneNulls(unsigned width, Val* bitmap, Val* row,
-                     bool maybe_absent = false) {
-    if (maybe_absent) {
-      return u.IfElse(
-          u.b.CreateIsNull(bitmap), "nulls.no",
-          [&]() -> Val* {
-            return width == 1U ? static_cast<Val*>(BFalse(u))
-                               : u.b.CreateVectorSplat(width, BFalse(u));
-          },
-          [&]() -> Val* { return EmitLaneNulls(width, bitmap, row); });
-    }
-    if (width == 1U) return IsNull(bitmap, row);
-    Val* word = u.LShr(row, u.I64(6));
-    Val* bit = u.And(row, u.I64(63));
-    Val* lo = u.LoadAt(u.i64, bitmap, word);
-    Val* hi = u.IfElse(
-        u.Sgt(bit, u.I64(64U - width)), "nulls.hi",
-        [&]() -> Val* {
-          return u.LoadAt(u.i64, bitmap, u.Add(word, u.I64(1)));
-        },
-        [&]() -> Val* { return u.I64(0); });
-    Val* bits = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}), {hi, lo, bit});
-    return u.b.CreateBitCast(u.b.CreateTrunc(bits, u.b.getIntNTy(width)),
-                             llvm::FixedVectorType::get(u.i1, width));
-  }
-
-  IrUnit& u;
+enum class ScalarStageVariant : uint8_t {
+  kSingleHot,
+  kSingleWarm,
+  kSingleGen,
+  kEscapeRegion,
 };
+
+LambSsaProgram BuildScalarStageSsa(
+    span<const LambScalar* const> programs, const LambScalar* filter,
+    const LambScalar::Dominance& links,
+    LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
+    unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
+    LambScalar::Columns frame_columns, ScalarStageVariant variant,
+    bool wp_all_unchecked, const StageOptResult* precomputed_filter_opt,
+    span<const StageOptResult> precomputed_proj_opts,
+    span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs,
+    uint16_t prefer_vec_width,
+    span<const LambScalar::DecimalInput> decimal_outputs);
+
 // Consumes `StageProgram::regions` produced by `PlanStageRegions` (D2: 7-Cut
 // Quantitative ROF Fission) so `Compile` and `EmitStage` execute planned
 // `tile_rows`, Cut 2 selectivity compaction, Cut 3 Opaque/CallEscape root
@@ -2331,198 +1854,13 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
                        bool bounds_checked = true, bool fastlanes = false);
 Val* LaneC(const Val* like, uint64_t v);
 Ty* LaneTy(const Val* like, Ty* elem);
-Val* LaneB(const Val* like, bool v);
-Val* LaneZ(IrUnit& u, Val* mask, const Val* like);
 Val* EmitSignedMulHi64Vec(IrUnit& u, Val* a, Val* b, unsigned width);
 Val* EmitSignedMulHi64(IrUnit& u, Val* a, Val* b);
-Val* EmitOutside(IrUnit& u, Val* bits, int64_t lo, int64_t hi);
-Val* EmitMaskCond(IrUnit& u, LambScalar::MaskOp op, const SsaLane& src,
-                  Val* zero_mask);
-Val* EmitNonBool(IrUnit& u, const SsaLane& l);
-SsaLane EmitUnarySsa(IrUnit& u, UO op, const SsaLane& c, bool checked,
-                     Val** err, bool bool_canonical = false);
-SsaLane EmitDistinctSsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
-                        Val* equal);
-// Facts about the operands of an integer/BOOL binary that let the emitter drop
-// checks. All default to "unknown".
-struct LaneOpFacts {
-  bool checked{true};       // Overflow / zero-divisor checks required.
-  bool l_canonical{false};  // BOOL payload is known to be in {0, 1}.
-  bool r_canonical{false};
-  bool true_only{false};       // E1: no consumer tells FALSE from NULL.
-  bool shift_in_range{false};  // Shift amount is known to be in [0, 63].
-  bool unsigned_lanes{false};  // C4: narrow lanes hold zero-extended values.
-};
-
-SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
-                      const LaneOpFacts& facts, Val** err);
-SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c);
-SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
-                            const SsaLane& r, Val** err,
-                            bool unchecked = false);
-struct SliceViewIr {
-  Val* length;
-  Val* data;
-};
-SliceViewIr EmitSliceView(IrUnit& u, Val* slot, bool literal);
-Val* EmitCharacterCount(IrUnit& u, SliceViewIr text);
-Val* EmitAffixMatch(IrUnit& u, SliceViewIr text, SliceViewIr needle,
-                    bool suffix, Val* exact = nullptr);
-Val* EmitRare2ByteContainsPrefilter(IrUnit& u, SliceViewIr text, Val* b0,
-                                    Val* b1, Val* off_diff, Val* min_len);
-Val* EmitIsAllAsciiView(IrUnit& u, SliceViewIr text);
-Val* EmitContainsExactMatch(IrUnit& u, SliceViewIr text, SliceViewIr needle,
-                            Val* b0, Val* b1, Val* off_diff,
-                            Val** non_ascii_out = nullptr);
-Val* EmitMemcmp(IrUnit& u, Val* lhs, Val* rhs, Val* len);
-Val* EmitBytesComparison(IrUnit& u, BO op, SliceViewIr left, SliceViewIr right);
-Val* EmitFixedLenBytesEq(IrUnit& u, SliceViewIr var, string_view imm,
-                         bool negated);
-// A pre-hashed IN list (`CompiledInPhysicalView`) and the membership test of
-// each of its physical layouts, for a scalar lane or `<W x i64>` alike.
-struct InViewIr {
-  using View = CompiledInPhysicalView;
-  IrUnit& u;
-  LFn* fn;
-  Val* view;
-
-  // The i64 at `byte_off`, broadcast to the lanes of `like`.
-  Val* Word(size_t byte_off, const Val* like) const {
-    Val* w = u.LoadAt(u.i64, view, u.I64(byte_off / 8U));
-    const auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(like->getType());
-    return vt ? u.b.CreateVectorSplat(vt->getNumElements(), w) : w;
-  }
-  Val* Pointer(size_t byte_off) const {
-    return u.LoadAt(u.ptr, view, u.I64(byte_off / 8U));
-  }
-  Val* Kind() const { return u.LoadAt(u.i64, view, u.I64(0)); }
-  Val* HasNull() const {
-    return u.Ne(u.LoadAt(u.i64, view, u.I64(offsetof(View, has_null) / 8U)),
-                u.I64(0));
-  }
-  Val* InlineKeys(Val* x, Val* len) const {
-    Val* count = Word(offsetof(View, mask_or_count), x);
-    Val* hit = LaneB(x, false);
-    for (size_t k = 0; k < View::kMaxInlineKeys; ++k) {
-      Val* eq = u.And(u.Ult(LaneC(x, k), count),
-                      u.Eq(x, Word(offsetof(View, inline_keys) + 8U * k, x)));
-      if (len != nullptr) {
-        Val* key_len =
-            u.Z64(u.LoadAt(u.i8, view, u.I64(offsetof(View, inline_lens) + k)));
-        if (const auto* vt =
-                llvm::dyn_cast<llvm::FixedVectorType>(x->getType()))
-          key_len = u.b.CreateVectorSplat(vt->getNumElements(), key_len);
-        eq = u.And(eq, u.Eq(len, key_len));
-      }
-      hit = hit == LaneB(x, false) ? eq : u.Or(hit, eq);
-    }
-    return hit;
-  }
-  Val* InlineInts(Val* x) const { return InlineKeys(x, nullptr); }
-  // Strings of at most 8 bytes; `raw8` holds bytes [0, 8).
-  Val* SmallStrings(Val* len, Val* raw8) const {
-    Val* eight = LaneC(len, 8);
-    // Clamped so a longer string never shifts by 64 or more.
-    Val* shift =
-        u.Sel(u.Ult(len, eight), u.Shl(len, LaneC(len, 3)), LaneC(len, 0));
-    Val* mask = u.Sel(u.Eq(len, eight), LaneC(len, ~uint64_t{0}),
-                      u.Sub(u.Shl(LaneC(len, 1), shift), LaneC(len, 1)));
-    return u.And(u.Ule(len, eight), InlineKeys(u.And(raw8, mask), len));
-  }
-  Val* Mask64(Val* x) const {
-    Val* off = u.Sub(x, Word(offsetof(View, min_val), x));
-    Val* in = u.Ult(off, LaneC(x, 64));
-    Val* bits = u.LShr(Word(offsetof(View, mask_or_count), x),
-                       u.Sel(in, off, LaneC(x, 0)));
-    return u.And(in, u.Ne(u.And(bits, LaneC(x, 1)), LaneC(x, 0)));
-  }
-  // `load(words, index, in_span)` reads the bitset word of in-span lanes.
-  template <typename Load>
-  Val* Bitset(Val* x, Load&& load) const {
-    Val* min = Word(offsetof(View, min_val), x);
-    Val* off = u.Sub(x, min);
-    Val* in = u.Ule(off, u.Sub(Word(offsetof(View, max_val), x), min));
-    Val* word =
-        load(Pointer(offsetof(View, bitset)), u.LShr(off, LaneC(x, 6)), in);
-    return u.And(
-        in, u.Ne(u.And(u.LShr(word, u.And(off, LaneC(x, 63))), LaneC(x, 1)),
-                 LaneC(x, 0)));
-  }
-  // Frozen open-addressing table (Fmix64), scalar lanes only.
-  Val* IntHash(Val* x) const {
-    Val* min = Word(offsetof(View, min_val), x);
-    Val* mask = Word(offsetof(View, mask_or_count), x);
-    Val* in =
-        u.Ule(u.Sub(x, min), u.Sub(Word(offsetof(View, max_val), x), min));
-    return u.IfElse(
-        in, "pin.ht",
-        [&]() -> Val* {
-          Val* keys = Pointer(offsetof(View, hash_keys));
-          Val* occupied = Pointer(offsetof(View, hash_occupied));
-          Val* h = u.Xor(x, u.LShr(x, u.I64(33)));
-          h = u.Mul(h, u.I64(0xFF51AFD7ED558CCDULL));
-          h = u.Mul(u.Xor(h, u.LShr(h, u.I64(33))),
-                    u.I64(0xC4CEB9FE1A85EC53ULL));
-          h = u.Xor(h, u.LShr(h, u.I64(33)));
-          Val* start = u.And(h, mask);
-          BB* pre = u.b.GetInsertBlock();
-          BB* loop = u.BB(fn, "pin.htloop");
-          BB* check = u.BB(fn, "pin.htcmp");
-          BB* done = u.BB(fn, "pin.htdone");
-          Br(u, loop);
-          SetIP(u, loop);
-          auto* slot = u.b.CreatePHI(u.i64, 2, "pin.idx");
-          slot->addIncoming(start, pre);
-          CBr(u, u.Ne(u.LoadAt(u.i8, occupied, slot), I8(u, 0)), check, done);
-          SetIP(u, check);
-          Val* eq = u.Eq(u.LoadAt(u.i64, keys, slot), x);
-          slot->addIncoming(u.And(u.Add(slot, u.I64(1)), mask), check);
-          CBr(u, eq, done, loop);
-          SetIP(u, done);
-          return u.Phi2(u.i1, BFalse(u), loop, BTrue(u), check);
-        },
-        [&]() -> Val* { return BFalse(u); });
-  }
-  // Runs the arm whose layout the view has at run time; `arms` are (kind, emit)
-  // pairs whose results, like `fallback`'s, share one type.
-  Val* Dispatch(
-      std::initializer_list<pair<uint64_t, std::function<Val*()>>> arms,
-      const std::function<Val*()>& fallback) const {
-    BB* other = u.BB(fn, "pin.fb");
-    BB* done = u.BB(fn, "pin.done");
-    auto* sw =
-        u.b.CreateSwitch(Kind(), other, static_cast<unsigned>(arms.size()));
-    vector<pair<Val*, BB*>> results;
-    auto run = [&](BB* bb, const std::function<Val*()>& emit) {
-      SetIP(u, bb);
-      Val* v = emit();
-      results.emplace_back(v, u.b.GetInsertBlock());
-      Br(u, done);
-    };
-    for (const auto& [kind, emit] : arms) {
-      BB* bb = u.BB(fn, "pin.arm");
-      sw->addCase(u.I64(kind), bb);
-      run(bb, emit);
-    }
-    run(other, fallback);
-    SetIP(u, done);
-    auto* phi = u.b.CreatePHI(results.front().first->getType(),
-                              static_cast<unsigned>(results.size()));
-    for (const auto& [v, bb] : results) phi->addIncoming(v, bb);
-    return phi;
-  }
-};
-
 Val* EmitInRangeCmp(IrUnit& u, Val* x, Val* lo, Val* hi, uint8_t flags,
                     Val* one, bool is_unsigned = false);
 void EmitCompressStore(IrUnit& u, LFn* fn, Val* vec, Val* dst_base, Val* cursor,
                        Val* mask, unsigned width, bool is_64,
                        string_view host_features);
-SsaLane EmitCaseLut(IrUnit& u, const LambScalar::CaseLutView& h,
-                    const SsaLane& key);
-Val* EmitStringSliceComparison(IrUnit& u, BO op, Val* lhs_slot, Val* rhs_slot,
-                               Val* lhs_ext_base = nullptr,
-                               Val* rhs_ext_base = nullptr);
 struct JitWordResult {
   uint64_t bits;
   uint64_t tag;
@@ -2542,51 +1880,6 @@ constexpr uint64_t kDec64CmpInvalid = 6;
                                                  uint64_t lit_scale,
                                                  uint64_t col_scale,
                                                  BO op) noexcept;
-struct CivilPartsIr {
-  Val* y{nullptr};
-  Val* m{nullptr};
-  Val* d{nullptr};
-  Val* q{nullptr};
-  Val* ord{nullptr};  // 0-based day-of-year (0..365).
-};
-
-// Neri-Schneider (2022) Euclidean Affine Functions civil_from_days over
-// safe_days in [kDateMinDays - 3, kDateMaxDays + 3], for scalar and
-// `<W x i64>` lanes, with zero sdiv/udiv/srem/urem.
-[[nodiscard]] CivilPartsIr EmitNeriSchneiderCivil(IrUnit& u, Val* safe_i64);
-[[nodiscard]] Val* EmitWeekdayMulhi(IrUnit& u, Val* safe_i64,
-                                    uint32_t epoch_offset);
-[[nodiscard]] Val* EmitDiv7Small(IrUnit& u, Val* v_i64);
-[[nodiscard]] Val* EmitTimePartMulhi(IrUnit& u, Val* safe_ns_i64,
-                                     ScalarFunctionId part);
-
-Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane);
-
-// One civil_from_days result shared by every EXTRACT of the same DATE value
-// under the same mask (E13).
-struct CivilDateIr {
-  Val* oob{nullptr};
-  CivilPartsIr cp{};
-  Val* weekday3{nullptr};
-  Val* weekday4{nullptr};
-};
-using CivilCache = std::unordered_map<uint64_t, CivilDateIr>;
-
-SsaLane EmitDatePartSsa(IrUnit& u, ScalarFunctionId part, bool from_time,
-                        const SsaLane& c, bool in_range, uint64_t cache_key,
-                        CivilCache& cache, Val** err);
-SsaLane EmitFixedCastSsa(IrUnit& u, const LambScalar::Inst& inst,
-                         const LambScalar::Inst& src, const SsaLane& arg,
-                         bool unchecked, Val** err);
-SsaLane EmitDivModByImm(IrUnit& u, bool is_mod, int64_t d, const SsaLane& l,
-                        Val* en, bool nonneg, bool fits_i32, Val** err);
-optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
-                                     const SsaLane& arg, const SsaLane* right,
-                                     bool floating, Val** failed,
-                                     bool checked = true);
-Val* EmitAppendRows(IrUnit& u, LFn* fn, Val* keep, Val* first_row,
-                    Val* rows_out, Val* cursor, unsigned width,
-                    string_view target_features);
 Val* EmitFastLanesCodes(IrUnit& u, Val* base, Val* row, Val* bits, bool small,
                         unsigned width, llvm::MDNode* scope = nullptr,
                         llvm::MDNode* noalias = nullptr);
@@ -2596,157 +1889,10 @@ Val* EmitByteAlignedCodes(IrUnit& u, Val* base, Val* row, uint8_t bits,
                           llvm::MDNode* noalias = nullptr);
 Val* EmitBitPackedCode(IrUnit& u, Val* base, Val* row, uint8_t bits,
                        bool msb_first);
-// Shape of one lane group of `EmitFrameLanes`.
-struct LaneShape {
-  unsigned width{1};
-  Ty* elem{nullptr};        // Integer payload lane (i64, or narrower for C4).
-  bool is_unsigned{false};  // Narrow lanes hold zero-extended values.
-  bool checked{true};       // false: every op is proven exact in `elem`.
-};
-
-// DOUBLE payloads as their integer bits; integers unchanged.
-inline Val* LaneBits(IrUnit& u, Val* v) {
-  return v->getType()->isFPOrFPVectorTy()
-             ? u.b.CreateBitCast(v, LaneTy(v, u.i64))
-             : v;
-}
-
-// Evaluates the instructions `order` of an arena-free fixed-width frame (the
-// payload of `kFilter` / `kProject`) on one lane group into the SSA value map
-// `vals`. `input(slot)` yields a bound column, `literal(slot)` a scalar i64
-// word. Returns the lanes on which an active instruction failed.
-template <typename InputFn, typename LiteralFn>
-Val* EmitFrameLanes(IrUnit& u, const LambScalar& program,
-                    const StageOptResult& opt, span<const uint32_t> order,
-                    const LaneShape& shape, InputFn&& input,
-                    LiteralFn&& literal, vector<SsaLane>& vals) {
-  using enum LambScalar::Kind;
-  const bool vec = shape.width > 1U;
-  auto lane_ty = [&](Ty* t) -> Ty* {
-    return vec ? llvm::FixedVectorType::get(t, shape.width) : t;
-  };
-  Val* zero = llvm::Constant::getNullValue(lane_ty(shape.elem));
-  Val* none = llvm::Constant::getNullValue(lane_ty(u.i1));
-  Val* all = LaneB(none, true);
-  Val* failed = none;
-  vector<Val*> masks(program.code.size(), all);
-  vals.assign(program.code.size(), SsaLane{zero, none});
-  for (const uint32_t id : order) {
-    const auto& inst = program.code[id];
-    const uint32_t mask_id = program.MaskOf(id);
-    Val* active = mask_id == LambScalar::kRootMask ? all : masks[mask_id - 1U];
-    const bool fp = inst.type == VT::kDouble;
-    const ScalarInstFacts* fact =
-        id < opt.facts.size() ? &opt.facts[id] : nullptr;
-    const bool unchecked =
-        !shape.checked || (fact != nullptr && fact->unchecked != FS::kNone);
-    auto canonical = [&](uint32_t c) {
-      return c < opt.facts.size() && opt.facts[c].bool_canonical != FS::kNone;
-    };
-    // Payload of an operand in the result domain (INT64 arms promote).
-    auto promoted = [&](const SsaLane& x) {
-      return fp ? EmitLaneToF64(u, x) : x.bits;
-    };
-    auto binary = [&](BO op, Val** err) {
-      const SsaLane &l = vals[inst.lhs], &r = vals[inst.rhs];
-      if (fp || l.is_double || r.is_double)
-        return EmitBinaryDoubleSsa(u, op, l, r, err, unchecked);
-      return EmitBinarySsa(u, op, l, r,
-                           {.checked = !unchecked,
-                            .l_canonical = canonical(inst.lhs),
-                            .r_canonical = canonical(inst.rhs),
-                            .unsigned_lanes = shape.is_unsigned},
-                           err);
-    };
-    Val* err = none;
-    SsaLane out{zero, none, fp};
-    switch (inst.kind) {
-      case kMask:
-        masks[id] = u.And(
-            active, EmitMaskCond(u, inst.GetMaskOp(), vals[inst.lhs], none));
-        continue;
-      case kImm:
-        out.bits = LaneC(zero, U64(program.imm_words[inst.lhs]));
-        break;
-      case kNull:
-        out.is_null = all;
-        break;
-      case kFrameSlot: {
-        Val* v = u.b.CreateTrunc(literal(inst.lhs), shape.elem);
-        out.bits = vec ? u.b.CreateVectorSplat(shape.width, v) : v;
-        break;
-      }
-      case kInput:
-        out = input(inst.lhs);
-        out.is_double = fp;
-        break;
-      case kUnary: {
-        const SsaLane& c = vals[inst.lhs];
-        out = c.is_double || (fp && inst.unary == UO::kMinus)
-                  ? EmitUnaryDoubleSsa(u, inst.unary, c)
-                  : EmitUnarySsa(u, inst.unary, c, !unchecked, &err,
-                                 canonical(inst.lhs));
-        break;
-      }
-      case kCast:
-        out = EmitFixedCastSsa(u, inst, program.code[inst.lhs], vals[inst.lhs],
-                               unchecked, &err);
-        break;
-      case kInRange: {
-        const SsaLane& x = vals[inst.lhs];
-        Val* hit = EmitInRangeCmp(u, x.bits, vals[program.InRangeLo(id)].bits,
-                                  vals[program.InRangeHi(id)].bits,
-                                  inst.InRangeFlags(), LaneC(x.bits, 1),
-                                  shape.is_unsigned);
-        out = {LaneZ(u, hit, x.bits), x.is_null};
-        break;
-      }
-      case kSelect:
-      case kCoalesce: {
-        const bool select = inst.kind == kSelect;
-        const SsaLane& c = vals[inst.lhs];
-        const SsaLane& yes = select ? vals[program.SelectThen(id)] : c;
-        const SsaLane& no =
-            select ? vals[program.SelectElse(id)] : vals[inst.rhs];
-        Val* take = u.Not(c.is_null);
-        if (select) take = u.And(take, u.Ne(c.bits, LaneC(c.bits, 0)));
-        out = {u.Sel(take, promoted(yes), promoted(no)),
-               u.Sel(take, yes.is_null, no.is_null), fp};
-        break;
-      }
-      case kNullIf: {
-        const SsaLane& l = vals[inst.lhs];
-        const BO op =
-            LambScalar::IsComparisonPredicate(inst.op) ? inst.op : BO::kEquals;
-        const SsaLane eq = binary(op, &err);
-        out = {promoted(l),
-               u.Or(l.is_null,
-                    u.And(u.Not(eq.is_null), u.Ne(eq.bits, LaneC(eq.bits, 0)))),
-               fp};
-        break;
-      }
-      case kBinary:
-        out = binary(inst.op, &err);
-        if (inst.type == VT::kDate &&
-            !(fact != nullptr && fact->date_range_check_free != FS::kNone)) {
-          err = u.Or(
-              err, u.And(u.Not(out.is_null),
-                         EmitOutside(u, out.bits, kDateMinDays, kDateMaxDays)));
-        }
-        break;
-      default:
-        CHECK_MSG(false, "instruction not supported by EmitFrameLanes");
-    }
-    vals[id] = out;
-    if (err != none) failed = u.Or(failed, u.And(active, err));
-  }
-  return failed;
-}
 
 struct K5bWindowState {
   Val *l0{}, *l1{}, *l2{}, *seen{}, *nnz{}, *oow{};
 };
-K5bWindowState MakeZeroK5bState(IrUnit& u, unsigned W);
 K5bWindowState EmitK5bWindowStep(IrUnit& u, unsigned W, Val* bits, Val* keep,
                                  Val* w0_i64, const K5bWindowState& st,
                                  bool two_limb, bool split_oow);
@@ -2754,7 +1900,6 @@ Val* EmitIsFiniteBits(IrUnit& u, Val* bits);
 Val* EmitIsInfBits(IrUnit& u, Val* bits);
 Val* EmitHashInt64(IrUnit& u, Val* k);
 Val* EmitHashCombine64(IrUnit& u, Val* h1, Val* h2);
-Val* EmitRecord16(IrUnit& u, Val* base, Val* index, uint64_t off = 0);
 void EmitPrefetch(IrUnit& u, Val* p, bool for_write, unsigned locality = 1);
 
 }  // namespace jit_detail

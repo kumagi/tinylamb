@@ -235,11 +235,13 @@ class LambSsaEmitter {
 #if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
     if (prog.preserve_most && tier != JitCompileTier::kTierD) {
       fn->setCallingConv(llvm::CallingConv::PreserveMost);
-    } else if (prog.is_internal) {
+    } else if (prog.is_internal && !prog.use_c_cc) {
       fn->setCallingConv(llvm::CallingConv::Fast);
     }
 #else
-    if (prog.is_internal) fn->setCallingConv(llvm::CallingConv::Fast);
+    if (prog.is_internal && !prog.use_c_cc) {
+      fn->setCallingConv(llvm::CallingConv::Fast);
+    }
 #endif
 
     if (tier != JitCompileTier::kTierD) {
@@ -561,7 +563,7 @@ class LambSsaEmitter {
             break;
           }
           llvm::Value* bits = EmitLaneNullsIr(u, inst.type.lanes, V(bm_id),
-                                              V(row_id), maybe_absent);
+                                              V(row_id), maybe_absent, rotate);
           if (bm_alias != 0U && tier != JitCompileTier::kTierD) {
             if (auto* bb = u.b.GetInsertBlock()) {
               for (auto it = bb->rbegin(); it != bb->rend(); ++it) {
@@ -877,8 +879,12 @@ class LambSsaEmitter {
         }
         case SsaOp::kPopcnt: {
           llvm::Value* x = V(prog.Operand(id, 0));
-          vals[id] =
+          auto* call =
               u.b.CreateCall(u.Intrinsic(Intr::ctpop, {x->getType()}), {x});
+          if (tier != JitCompileTier::kTierD && x->getType()->isIntegerTy(64)) {
+            SetSignedRangeMetadata(call, 0, 64);
+          }
+          vals[id] = call;
           break;
         }
         case SsaOp::kCttz: {
@@ -1355,7 +1361,7 @@ class LambSsaEmitter {
           llvm::Value* err_flag = V(prog.Operand(id, 0));
           llvm::Value* bail_ret = V(prog.Operand(id, 1));
           auto* bail_bb = u.BB(fn, "err.bail");
-          auto* ok_bb = u.BB(fn, "err.ok");
+          auto* ok_bb = u.BB(fn, (inst.flags & 1U) != 0U ? "valid" : "err.ok");
           CBr(u, err_flag, bail_bb, ok_bb, u.UnlikelyWeights());
           SetIP(u, bail_bb);
           if (prog.return_type.kind == SsaScalarKind::kVoid) {
@@ -1523,8 +1529,14 @@ class LambSsaEmitter {
         llvm::Value* cond = V(reg.loop_begin);
         auto* pre_bb = u.b.GetInsertBlock();
         const bool has_else = reg.else_region != kInvalidSsaRegion;
-        auto* then_bb = u.BB(fn, has_else ? reg.tag + ".t" : reg.tag);
-        auto* else_bb = has_else ? u.BB(fn, reg.tag + ".e") : nullptr;
+        const bool custom_else =
+            has_else && prog.regions[reg.else_region].tag != reg.tag + ".else";
+        auto* then_bb =
+            u.BB(fn, (has_else && !custom_else) ? reg.tag + ".t" : reg.tag);
+        auto* else_bb =
+            has_else ? u.BB(fn, custom_else ? prog.regions[reg.else_region].tag
+                                            : reg.tag + ".e")
+                     : nullptr;
         auto* merge_bb = u.BB(fn, has_else ? reg.tag + ".m" : reg.tag + ".d");
         CBr(u, cond, then_bb, else_bb ? else_bb : merge_bb,
             BranchWeightsFor(reg.branch_hint));

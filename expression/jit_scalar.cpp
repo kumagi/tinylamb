@@ -1,12 +1,27 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "expression/jit_internal.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
-#ifdef __clang__
-#pragma clang diagnostic push
-#if __has_warning("-Wanalyzer-security.ArrayBound")
-#pragma clang diagnostic ignored "-Wanalyzer-security.ArrayBound"
-#endif
-#endif
+#include "expression/jit_internal.hpp"
+#include "expression/lamb_ssa.hpp"
+#include "expression/lamb_ssa_codegen.hpp"
 
 namespace tinylamb {
 using namespace jit_detail;
@@ -14,34 +29,9797 @@ using namespace jit_detail;
 #ifdef TINYLAMB_HAS_LLVM
 namespace jit_detail {
 namespace {
-// Slots of one root paired with the slots an equally shaped root reads in
-// their place.
-using SlotPairs = vector<pair<uint32_t, uint32_t>>;
+
+using LK = LambScalar::Kind;
+using DK = LambScalar::DerivedKind;
+using BO = BinaryOperation;
+using UO = UnaryOperation;
+using SF = ScalarFunctionId;
+using VT = ValueType;
+using FS = FactStrength;
+using Agg = JitStageAggKind;
+
+// ---------------------------------------------------------------------------
+// Shared LambSSA Value & Control Helpers
+// ---------------------------------------------------------------------------
+
+inline SsaValueId EmitIfElse1(LambSsaBuilder& b, SsaValueId cond,
+                              std::string tag, SsaType ty,
+                              const std::function<SsaValueId()>& then_fn,
+                              const std::function<SsaValueId()>& else_fn,
+                              SsaBranchHint hint = SsaBranchHint::kNone) {
+  const std::array<SsaType, 1> rts{ty};
+  auto ih = b.BeginIf(std::move(tag), cond, rts, hint);
+  const SsaValueId tv = then_fn();
+  const std::array<SsaValueId, 1> tyields{tv};
+  b.BeginElse(ih, tyields);
+  const SsaValueId fv = else_fn();
+  const std::array<SsaValueId, 1> fyields{fv};
+  return b.EndIf(ih, fyields)[0];
+}
+
+inline void EmitIfThen(LambSsaBuilder& b, SsaValueId cond, std::string tag,
+                       const std::function<void()>& body_fn,
+                       SsaBranchHint hint = SsaBranchHint::kNone) {
+  auto ih = b.BeginIf(std::move(tag), cond, {}, hint);
+  body_fn();
+  b.EndIf(ih);
+}
+
+inline void EmitBailIf(LambSsaBuilder& b, SsaValueId cond, SsaValueId bail_ret,
+                       bool per_lane_valid = false) {
+  const SsaValueId scalar_cond =
+      b.Program().insts[cond].type.IsVector() ? b.ReduceOr(cond) : cond;
+  const std::array<SsaValueId, 2> ops{scalar_cond, bail_ret};
+  (void)b.Emit(SsaOp::kErrorBarrier, SsaType::Void(), ops, 0, 0,
+               SsaCheckMode::kWrap, SsaCmpPred::kEq, SsaBranchHint::kNone,
+               per_lane_valid ? uint8_t{1} : uint8_t{0});
+}
+
+inline SsaValueId EmitConstI128(LambSsaBuilder& b, platform::UInt128 v) {
+  const uint64_t lo = static_cast<uint64_t>(v);
+  const uint64_t hi = static_cast<uint64_t>(v >> 64U);
+  if (hi == 0ULL && lo <= static_cast<uint64_t>(INT64_MAX)) {
+    return b.ConstI(SsaType::I128(), static_cast<int64_t>(lo));
+  }
+  return b.Or(
+      b.Shl(b.ZExt(b.ConstI64(std::bit_cast<int64_t>(hi)), SsaType::I128()),
+            b.ConstI(SsaType::I128(), 64)),
+      b.ZExt(b.ConstI64(std::bit_cast<int64_t>(lo)), SsaType::I128()));
+}
+
+inline SsaValueId EmitPackI128(LambSsaBuilder& b, SsaValueId lo, SsaValueId hi,
+                               bool sext_hi = false) {
+  const SsaValueId h =
+      sext_hi ? b.SExt(hi, SsaType::I128()) : b.ZExt(hi, SsaType::I128());
+  return b.Or(b.Shl(h, b.ConstI(SsaType::I128(), 64)),
+              b.ZExt(lo, SsaType::I128()));
+}
+
+inline std::pair<SsaValueId, SsaValueId> EmitUnpackI128(LambSsaBuilder& b,
+                                                        SsaValueId v) {
+  return {b.Trunc(v, SsaType::I64()),
+          b.Trunc(b.LShr(v, b.ConstI(SsaType::I128(), 64)), SsaType::I64())};
+}
+
+inline bool IsConstBoolValue(const LambSsaProgram& p, SsaValueId v,
+                             bool expected) noexcept {
+  if (v == kInvalidSsaValue || v >= p.insts.size()) return false;
+  const auto& in = p.insts[v];
+  return in.op == SsaOp::kConstInt && in.type.kind == SsaScalarKind::kBool &&
+         (in.imm != 0) == expected;
+}
+
+inline bool IsConstFalse(const LambSsaProgram& p, SsaValueId v) noexcept {
+  return IsConstBoolValue(p, v, false);
+}
+
+inline bool IsConstTrue(const LambSsaProgram& p, SsaValueId v) noexcept {
+  return IsConstBoolValue(p, v, true);
+}
+
+inline std::optional<SsaCmpPred> ToSsaCmpPred(
+    BO op, bool is_unsigned = false) noexcept {
+  switch (op) {
+    case BO::kEquals:
+      return SsaCmpPred::kEq;
+    case BO::kNotEquals:
+      return SsaCmpPred::kNe;
+    case BO::kLessThan:
+      return is_unsigned ? SsaCmpPred::kULt : SsaCmpPred::kSLt;
+    case BO::kLessThanEquals:
+      return is_unsigned ? SsaCmpPred::kULe : SsaCmpPred::kSLe;
+    case BO::kGreaterThan:
+      return is_unsigned ? SsaCmpPred::kUGt : SsaCmpPred::kSGt;
+    case BO::kGreaterThanEquals:
+      return is_unsigned ? SsaCmpPred::kUGe : SsaCmpPred::kSGe;
+    default:
+      return std::nullopt;
+  }
+}
+
+inline SsaCmpPred ToSsaFCmpPred(BO op) noexcept {
+  switch (op) {
+    case BO::kEquals:
+      return SsaCmpPred::kOEq;
+    case BO::kNotEquals:
+      return SsaCmpPred::kUNe;
+    case BO::kLessThan:
+      return SsaCmpPred::kOLt;
+    case BO::kLessThanEquals:
+      return SsaCmpPred::kOLe;
+    case BO::kGreaterThan:
+      return SsaCmpPred::kOGt;
+    case BO::kGreaterThanEquals:
+      return SsaCmpPred::kOGe;
+    default:
+      return SsaCmpPred::kOEq;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Lane-Polymorphic `LambScalar` -> `LambSSA` Lowering Context
+// ---------------------------------------------------------------------------
+
+struct SsaDecReg {
+  SsaValueId i128_val{kInvalidSsaValue};
+  SsaValueId scale_i64{kInvalidSsaValue};
+  std::optional<uint8_t> static_scale{};
+  SsaValueId i64_val{kInvalidSsaValue};
+  SsaValueId arena_ptr{kInvalidSsaValue};
+  SsaValueId leaf_base{kInvalidSsaValue};
+  SsaValueId leaf_row{kInvalidSsaValue};
+};
+
+struct SsaExprLane {
+  SsaValueId bits{kInvalidSsaValue};
+  SsaValueId is_null{kInvalidSsaValue};
+  bool is_double{false};
+  bool is_slice{false};
+  SsaValueId slice_hi{kInvalidSsaValue};
+  SsaValueId slice_base{kInvalidSsaValue};
+  SsaValueId slice_lit_inl{kInvalidSsaValue};
+  bool slice_always_inl{false};
+  bool slice_never_inl{false};
+};
+
+struct SsaExprVal {
+  SsaExprLane value;
+  SsaValueId failed{kInvalidSsaValue};
+  SsaDecReg dec{};
+  std::optional<Proven<IntRange>> range{};
+};
+
+struct SsaInputBinding {
+  SsaValueId data{kInvalidSsaValue};
+  SsaValueId bitmap{kInvalidSsaValue};
+  SsaValueId inputs_base{kInvalidSsaValue};
+  uint32_t col_idx{0};
+  bool is_slice{false};
+  LambScalar::DecimalInput decimal{};
+  size_t out_slot{SIZE_MAX};
+};
+
+struct SsaDerivedBinding {
+  SsaValueId w0{kInvalidSsaValue};
+  SsaValueId w1{kInvalidSsaValue};
+  SsaValueId in_view{kInvalidSsaValue};
+  uint64_t lazy_off{0};
+  SsaValueId shift{kInvalidSsaValue};
+  SsaValueId is_zero{kInvalidSsaValue};
+  SsaValueId is_err_replay{kInvalidSsaValue};
+  SsaValueId is_add{kInvalidSsaValue};
+  SsaValueId is_sub{kInvalidSsaValue};
+  SsaValueId is_pos1{kInvalidSsaValue};
+  SsaValueId is_neg1{kInvalidSsaValue};
+  SsaValueId is_pow2{kInvalidSsaValue};
+};
+
+using SsaDerivedMap = std::unordered_map<uint64_t, SsaDerivedBinding>;
+
+struct SsaHoistedNumLit {
+  SsaValueId i128_val{kInvalidSsaValue};
+  SsaValueId scale_i64{kInvalidSsaValue};
+  SsaValueId bad_scale{kInvalidSsaValue};
+};
+
+struct SsaCivilParts {
+  SsaValueId y{kInvalidSsaValue};
+  SsaValueId m{kInvalidSsaValue};
+  SsaValueId d{kInvalidSsaValue};
+  SsaValueId q{kInvalidSsaValue};
+  SsaValueId ord{kInvalidSsaValue};
+};
+
+struct SsaCivilDate {
+  SsaValueId oob{kInvalidSsaValue};
+  SsaCivilParts cp{};
+  SsaValueId weekday3{kInvalidSsaValue};
+  SsaValueId weekday4{kInvalidSsaValue};
+};
+
+using SsaCivilCache = std::unordered_map<uint64_t, SsaCivilDate>;
+
+struct SsaSliceView {
+  SsaValueId length{kInvalidSsaValue};
+  SsaValueId data{kInvalidSsaValue};
+};
+
+struct SsaLaneFacts {
+  bool checked{true};
+  bool l_canonical{false};
+  bool r_canonical{false};
+  bool true_only{false};
+  bool shift_in_range{false};
+  bool unsigned_lanes{false};
+};
+
+struct SsaExprEnv {
+  LambSsaBuilder& b;
+  uint8_t in_alias{0};
+  uint8_t arena_alias{0};
+  SsaValueId arena_val{kInvalidSsaValue};
+  SsaValueId outer_outputs{kInvalidSsaValue};
+  SsaValueId bail_ret{kInvalidSsaValue};
+  SsaValueId deopt_ret{kInvalidSsaValue};
+  bool derived_err_free{false};
+  bool dm_normal_only{false};
+  bool defer_div_magic{false};
+  bool defer_num_lits{false};
+  bool inline_like_desc{true};
+  bool inline_str_cmp{true};
+  bool in_shared_slice{false};
+  bool is_any_agg{false};
+  bool is_single_hot{false};
+  bool is_single_warm{false};
+  bool has_filter{false};
+  bool is_packed{false};
+  bool is_escape_region{false};
+  bool use_opt_facts{true};
+  uint8_t simd_width{0};
+  size_t total_in_sets{0};
+  std::unordered_map<uint32_t, SsaValueId> literal_bits;
+  std::unordered_map<std::string, uint32_t> call_spec_cache;
+  uint32_t pow10_i64_tbl{UINT32_MAX};
+  uint32_t pow10_f64_tbl{UINT32_MAX};
+  std::vector<SsaValueId> zero_i64_cache;
+
+  uint32_t GetCallSpec(std::string_view key, SsaExternalCallSpec spec) {
+    const std::string k(key);
+    if (const auto it = call_spec_cache.find(k); it != call_spec_cache.end()) {
+      return it->second;
+    }
+    const uint32_t id = b.AddCallSpec(std::move(spec));
+    call_spec_cache.emplace(k, id);
+    return id;
+  }
+
+  SsaValueId NullPtr(uint8_t alias = 0) { return b.ConstNullPtr(alias); }
+
+  SsaValueId Band(SsaValueId a, SsaValueId c) {
+    if (IsConstFalse(b.Program(), a) || IsConstFalse(b.Program(), c)) {
+      return b.ConstBool(false, b.Program().insts[a].type.lanes);
+    }
+    if (IsConstTrue(b.Program(), a)) return c;
+    if (IsConstTrue(b.Program(), c)) return a;
+    return b.And(a, c);
+  }
+
+  SsaValueId Bor(SsaValueId a, SsaValueId c) {
+    if (IsConstTrue(b.Program(), a) || IsConstTrue(b.Program(), c)) {
+      return b.ConstBool(true, b.Program().insts[a].type.lanes);
+    }
+    if (IsConstFalse(b.Program(), a)) return c;
+    if (IsConstFalse(b.Program(), c)) return a;
+    return b.Or(a, c);
+  }
+
+  SsaValueId Bnot(SsaValueId a) {
+    const uint8_t w = b.Program().insts[a].type.lanes;
+    if (IsConstFalse(b.Program(), a)) return b.ConstBool(true, w);
+    if (IsConstTrue(b.Program(), a)) return b.ConstBool(false, w);
+    return b.Not(a);
+  }
+
+  SsaValueId Sel(SsaValueId c, SsaValueId t, SsaValueId f) {
+    if (t == f || IsConstTrue(b.Program(), c)) return t;
+    if (IsConstFalse(b.Program(), c)) return f;
+    return b.Select(c, t, f);
+  }
+
+  SsaValueId ZExtTo(SsaValueId m, SsaType dst) {
+    if (IsConstFalse(b.Program(), m)) return b.ConstI(dst, 0);
+    if (IsConstTrue(b.Program(), m)) return b.ConstI(dst, 1);
+    return b.ZExt(m, dst);
+  }
+
+  SsaValueId LoadPow10I64(SsaValueId exp_i64) {
+    if (pow10_i64_tbl == UINT32_MAX) {
+      std::vector<uint64_t> t(19);
+      for (unsigned i = 0; i < 19U; ++i) t[i] = U64(Pow10U128(i));
+      pow10_i64_tbl =
+          b.AddConstTable64("lamb.pow10.i64", std::move(t), in_alias);
+    }
+    return b.LoadAt(b.ConstTablePtr(pow10_i64_tbl, in_alias), exp_i64,
+                    SsaType::I64());
+  }
+
+  SsaValueId LoadPow10F64(SsaValueId exp_i64) {
+    if (pow10_f64_tbl == UINT32_MAX) {
+      std::vector<double> t = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                               1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                               1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+      pow10_f64_tbl =
+          b.AddConstTableF64("lamb.pow10.f64", std::move(t), in_alias);
+    }
+    return b.LoadAt(b.ConstTablePtr(pow10_f64_tbl, in_alias), exp_i64,
+                    SsaType::F64());
+  }
+
+  SsaValueId LaneToF64(const SsaExprLane& lane) {
+    const SsaType ty = b.Program().insts[lane.bits].type;
+    if (ty.kind == SsaScalarKind::kF64) return lane.bits;
+    const SsaType fty = SsaType::F64(ty.lanes);
+    return lane.is_double ? b.BitCast(lane.bits, fty)
+                          : b.SIToFP(lane.bits, fty);
+  }
+
+  SsaValueId LaneToBits(SsaValueId v) {
+    const SsaType ty = b.Program().insts[v].type;
+    if (ty.kind == SsaScalarKind::kF64) {
+      return b.BitCast(v, SsaType::I64(ty.lanes));
+    }
+    return v;
+  }
+
+  SsaValueId EmitOutside(SsaValueId bits, int64_t lo, int64_t hi) {
+    const SsaType ty = b.Program().insts[bits].type;
+    return Bor(b.ICmp(SsaCmpPred::kSLt, bits, b.ConstI(ty, lo)),
+               b.ICmp(SsaCmpPred::kSGt, bits, b.ConstI(ty, hi)));
+  }
+
+  SsaValueId EmitNonBool(const SsaExprLane& l) {
+    const SsaType ty = b.Program().insts[l.bits].type;
+    return Band(Bnot(l.is_null),
+                Bnot(b.ICmp(SsaCmpPred::kULe, l.bits, b.ConstI(ty, 1))));
+  }
+
+  SsaValueId EmitMaskCond(LambScalar::MaskOp op, const SsaExprLane& src,
+                          SsaValueId failed) {
+    using MO = LambScalar::MaskOp;
+    const SsaType ty = b.Program().insts[src.bits].type;
+    const SsaValueId zero = b.ConstI(ty, 0);
+    const SsaValueId ok = Bnot(failed);
+    switch (op) {
+      case MO::kIsTrue:
+        return Band(ok, Band(Bnot(src.is_null),
+                             b.ICmp(SsaCmpPred::kNe, src.bits, zero)));
+      case MO::kIsNotTrue:
+      case MO::kOrRight:
+        return Band(ok,
+                    Bor(src.is_null, b.ICmp(SsaCmpPred::kEq, src.bits, zero)));
+      case MO::kIsNull:
+        return Band(ok, src.is_null);
+      case MO::kAndRight:
+        return Band(ok,
+                    Bor(src.is_null, b.ICmp(SsaCmpPred::kNe, src.bits, zero)));
+      case MO::kOnOk:
+        return ok;
+      case MO::kOnError:
+        return failed;
+    }
+    return ok;
+  }
+
+  SsaExprLane EmitDistinct(BO op, const SsaExprLane& l, const SsaExprLane& r,
+                           SsaValueId equal) {
+    const SsaType ty = b.Program().insts[l.bits].type;
+    const uint8_t w = ty.lanes;
+    const SsaType out_ty =
+        ty.kind == SsaScalarKind::kPtr ? SsaType::I64(w) : SsaType::I64(w);
+    const SsaValueId same =
+        Sel(Bor(l.is_null, r.is_null), Band(l.is_null, r.is_null), equal);
+    return {ZExtTo(op == BO::kIsNotDistinctFrom ? same : Bnot(same), out_ty),
+            b.ConstBool(false, w), false};
+  }
+
+  SsaExprLane EmitUnaryInt(UO op, const SsaExprLane& c, bool checked,
+                           bool canon, SsaValueId* err) {
+    const SsaType ty = b.Program().insts[c.bits].type;
+    const uint8_t w = ty.lanes;
+    const SsaValueId nn = Bnot(c.is_null);
+    if (op == UO::kIsNull || op == UO::kIsNotNull) {
+      return {ZExtTo(op == UO::kIsNull ? c.is_null : nn, SsaType::I64(w)),
+              b.ConstBool(false, w), false};
+    }
+    const SsaValueId zero = b.ConstI(ty, 0);
+    const SsaValueId one = b.ConstI(ty, 1);
+    if (op == UO::kBitwiseNot) {
+      return {b.Not(c.bits), c.is_null, false};
+    }
+    if (op == UO::kMinus) {
+      if (!checked) return {b.Neg(c.bits), c.is_null, false};
+      const SsaValueId v = b.Sub(zero, c.bits, SsaCheckMode::kCheckedOvf);
+      const SsaValueId ovf = b.RegionResult(v, 1, SsaType::Bool(w));
+      *err = Band(nn, ovf);
+      return {v, c.is_null, false};
+    }
+    SsaValueId bt = b.ConstBool(false, w);
+    if (canon) {
+      bt = b.ICmp(SsaCmpPred::kNe, c.bits, zero);
+    } else {
+      *err = EmitNonBool(c);
+      bt = Band(b.ICmp(SsaCmpPred::kNe, c.bits, zero),
+                b.ICmp(SsaCmpPred::kULe, c.bits, one));
+    }
+    if (op == UO::kNot) {
+      return {ZExtTo(Bnot(bt), ty), c.is_null, false};
+    }
+    const SsaValueId hit =
+        Band(nn, (op == UO::kIsTrue || op == UO::kIsNotTrue) ? bt : Bnot(bt));
+    return {ZExtTo((op == UO::kIsNotTrue || op == UO::kIsNotFalse) ? Bnot(hit)
+                                                                   : hit,
+                   ty),
+            b.ConstBool(false, w), false};
+  }
+
+  SsaExprLane EmitUnaryDouble(UO op, const SsaExprLane& c) {
+    const uint8_t w = b.Program().insts[c.bits].type.lanes;
+    if (op == UO::kIsNull || op == UO::kIsNotNull) {
+      return {ZExtTo(op == UO::kIsNull ? c.is_null : Bnot(c.is_null),
+                     SsaType::I64(w)),
+              b.ConstBool(false, w), false};
+    }
+    return {b.FNeg(LaneToF64(c)), c.is_null, true};
+  }
+
+  SsaExprLane EmitBinaryInt(BO op, const SsaExprLane& l, const SsaExprLane& r,
+                            const SsaLaneFacts& facts, SsaValueId* err) {
+    const SsaType ty = b.Program().insts[l.bits].type;
+    const uint8_t w = ty.lanes;
+    const SsaValueId zero = b.ConstI(ty, 0);
+    const SsaValueId one = b.ConstI(ty, 1);
+    const SsaValueId none = b.ConstBool(false, w);
+    const SsaValueId en = Bor(l.is_null, r.is_null);
+    const SsaValueId nn = Bnot(en);
+    if (const auto pred = ToSsaCmpPred(op, facts.unsigned_lanes)) {
+      return {ZExtTo(b.ICmp(*pred, l.bits, r.bits), ty), en, false};
+    }
+    if (op == BO::kAnd || op == BO::kOr || op == BO::kXor) {
+      const SsaValueId lnz = b.ICmp(SsaCmpPred::kNe, l.bits, zero);
+      const SsaValueId rnz = b.ICmp(SsaCmpPred::kNe, r.bits, zero);
+      const SsaValueId l_bad = facts.l_canonical ? none : EmitNonBool(l);
+      if (op == BO::kXor) {
+        *err = Bor(l_bad, facts.r_canonical ? none : EmitNonBool(r));
+        return {ZExtTo(b.Xor(lnz, rnz), ty), en, false};
+      }
+      const bool is_and = op == BO::kAnd;
+      if (facts.r_canonical) {
+        *err = l_bad;
+      } else {
+        const SsaValueId rhs_act = Bor(l.is_null, is_and ? lnz : Bnot(lnz));
+        *err = Bor(l_bad, Sel(rhs_act, EmitNonBool(r), none));
+      }
+      if (IsConstFalse(b.Program(), l.is_null) &&
+          IsConstFalse(b.Program(), r.is_null)) {
+        return {ZExtTo(is_and ? Band(lnz, rnz) : Bor(lnz, rnz), ty), none,
+                false};
+      }
+      const SsaValueId lt = Band(Bnot(l.is_null), lnz);
+      const SsaValueId rt = Band(Bnot(r.is_null), rnz);
+      const SsaValueId rb = is_and ? Band(lt, rt) : Bor(lt, rt);
+      if (facts.true_only) return {ZExtTo(rb, ty), none, false};
+      const SsaValueId rn = is_and ? Bor(Band(l.is_null, Bor(r.is_null, rnz)),
+                                         Band(lt, r.is_null))
+                                   : Band(Bnot(rb), en);
+      return {ZExtTo(rb, ty), rn, false};
+    }
+    if (LambScalar::IsDistinct(op)) {
+      return EmitDistinct(op, l, r, b.ICmp(SsaCmpPred::kEq, l.bits, r.bits));
+    }
+    if (op == BO::kAdd || op == BO::kSubtract || op == BO::kMultiply) {
+      if (!facts.checked) {
+        const SsaValueId res = op == BO::kAdd        ? b.Add(l.bits, r.bits)
+                               : op == BO::kSubtract ? b.Sub(l.bits, r.bits)
+                                                     : b.Mul(l.bits, r.bits);
+        return {res, en, false};
+      }
+      const SsaValueId v =
+          op == BO::kAdd
+              ? b.Add(l.bits, r.bits, SsaCheckMode::kCheckedOvf)
+              : (op == BO::kSubtract
+                     ? b.Sub(l.bits, r.bits, SsaCheckMode::kCheckedOvf)
+                     : b.Mul(l.bits, r.bits, SsaCheckMode::kCheckedOvf));
+      const SsaValueId ovf = b.RegionResult(v, 1, SsaType::Bool(w));
+      *err = Band(nn, ovf);
+      return {v, en, false};
+    }
+    if (op == BO::kShiftLeft || op == BO::kShiftRight) {
+      if (facts.shift_in_range) {
+        const SsaValueId amt = b.And(r.bits, b.ConstI(ty, 63));
+        return {op == BO::kShiftLeft ? b.Shl(l.bits, amt) : b.LShr(l.bits, amt),
+                en, false};
+      }
+      *err = Band(nn, b.ICmp(SsaCmpPred::kSLt, r.bits, zero));
+      const SsaValueId amt = b.And(r.bits, b.ConstI(ty, 63));
+      const SsaValueId sh =
+          op == BO::kShiftLeft ? b.Shl(l.bits, amt) : b.LShr(l.bits, amt);
+      return {Sel(b.ICmp(SsaCmpPred::kULt, r.bits, b.ConstI(ty, 64)), sh, zero),
+              en, false};
+    }
+    if (op == BO::kModulo || op == BO::kDivide) {
+      const SsaValueId m1 = b.ConstI(ty, -1);
+      const SsaValueId min_v = b.ConstI(ty, kI64Min);
+      const SsaValueId bad = Bor(b.ICmp(SsaCmpPred::kEq, r.bits, zero),
+                                 Band(b.ICmp(SsaCmpPred::kEq, l.bits, min_v),
+                                      b.ICmp(SsaCmpPred::kEq, r.bits, m1)));
+      if (facts.checked) *err = Band(nn, bad);
+      const SsaValueId div_v = Sel(Bor(en, bad), one, r.bits);
+      return {op == BO::kModulo ? b.SRem(l.bits, div_v) : b.SDiv(l.bits, div_v),
+              en, false};
+    }
+    *err = b.ConstBool(true, w);
+    return {zero, b.ConstBool(true, w), false};
+  }
+
+  SsaExprLane EmitBinaryDouble(BO op, const SsaExprLane& l,
+                               const SsaExprLane& r, bool unchecked,
+                               SsaValueId* err) {
+    const uint8_t w = b.Program().insts[l.bits].type.lanes;
+    const SsaValueId en = Bor(l.is_null, r.is_null);
+    const SsaValueId nn = Bnot(en);
+    const SsaValueId lf = LaneToF64(l);
+    const SsaValueId rf = LaneToF64(r);
+    if (LambScalar::IsDistinct(op)) {
+      const SsaValueId both_nan = Band(b.IsNaN(lf), b.IsNaN(rf));
+      return EmitDistinct(op, l, r,
+                          Bor(b.FCmp(SsaCmpPred::kOEq, lf, rf), both_nan));
+    }
+    if (IsComparison(op)) {
+      return {ZExtTo(b.FCmp(ToSsaFCmpPred(op), lf, rf), SsaType::I64(w)), en,
+              false};
+    }
+    const SsaValueId fz = b.ConstF64(0.0, w);
+    const SsaValueId f1 = b.ConstF64(1.0, w);
+    SsaValueId d = fz;
+    SsaValueId div0 = b.ConstBool(false, w);
+    if (op == BO::kAdd) {
+      d = b.FAdd(lf, rf);
+    } else if (op == BO::kSubtract) {
+      d = b.FSub(lf, rf);
+    } else if (op == BO::kMultiply) {
+      d = b.FMul(lf, rf);
+    } else if (op == BO::kDivide) {
+      div0 = b.FCmp(SsaCmpPred::kOEq, rf, fz);
+      const SsaValueId safe_r = Sel(Bor(en, div0), f1, rf);
+      d = b.FDiv(lf, safe_r);
+    } else {
+      *err = b.ConstBool(true, w);
+      return {fz, b.ConstBool(true, w), true};
+    }
+    if (unchecked && op != BO::kDivide) {
+      *err = b.ConstBool(false, w);
+      return {d, en, true};
+    }
+    const SsaValueId ovf =
+        Band(Band(b.IsFinite(LaneToBits(lf)), b.IsFinite(LaneToBits(rf))),
+             b.IsInf(LaneToBits(d)));
+    *err = Band(nn, Bor(div0, ovf));
+    return {d, en, true};
+  }
+
+  SsaExprLane EmitFixedCast(const LambScalar::Inst& inst,
+                            const LambScalar::Inst& source,
+                            const SsaExprLane& arg, bool in_range,
+                            SsaValueId* err) {
+    const uint8_t w = b.Program().insts[arg.bits].type.lanes;
+    const SsaType i64_ty = SsaType::I64(w);
+    auto result = [&](SsaValueId bits, SsaValueId invalid) -> SsaExprLane {
+      if (inst.kind == LK::kSafeCast) return {bits, Bor(arg.is_null, invalid)};
+      *err = invalid;
+      return {bits, arg.is_null};
+    };
+    if (inst.predicate_result) {
+      SsaValueId nonzero = kInvalidSsaValue;
+      if (arg.is_double) {
+        nonzero = b.FCmp(SsaCmpPred::kUNe, LaneToF64(arg), b.ConstF64(0.0, w));
+      } else {
+        nonzero = b.ICmp(SsaCmpPred::kNe, arg.bits, b.ConstI64(0, w));
+      }
+      return {ZExtTo(nonzero, i64_ty), arg.is_null, false};
+    }
+    if (source.type == inst.type ||
+        (LambScalar::Predicate(source) && inst.type == VT::kInt64)) {
+      return arg;
+    }
+    if (source.type == VT::kDate || inst.type == VT::kDate) {
+      if (inst.type != VT::kDate || in_range) return arg;
+      using namespace std::chrono;
+      constexpr int64_t kFirst =
+          sys_days{year{1} / January / 1}.time_since_epoch().count();
+      return result(
+          arg.bits,
+          Band(Bnot(arg.is_null), EmitOutside(arg.bits, kFirst, kDateMaxDays)));
+    }
+    const SsaValueId number = LaneToF64(arg);
+    if (inst.type == VT::kDouble) return {number, arg.is_null, true};
+    const SsaValueId fz = b.ConstF64(0.0, w);
+    const SsaValueId rounded = b.FRound(Sel(arg.is_null, fz, number));
+    const SsaValueId valid =
+        Band(b.FCmp(SsaCmpPred::kOGe, rounded, b.ConstF64(-0x1p63, w)),
+             b.FCmp(SsaCmpPred::kOLt, rounded, b.ConstF64(0x1p63, w)));
+    return result(b.FPToSI(Sel(valid, rounded, fz), i64_ty), Bnot(valid));
+  }
+
+  SsaExprLane EmitDivModByImm(bool is_mod, int64_t d, const SsaExprLane& l,
+                              SsaValueId en, bool nonneg, bool fits_i32,
+                              SsaValueId* err) {
+    const uint8_t w = b.Program().insts[l.bits].type.lanes;
+    const SsaType i64_ty = SsaType::I64(w);
+    const SsaType i32_ty = SsaType::I32(w);
+    const SsaValueId x = l.bits;
+    const SsaValueId nn = Bnot(en);
+    auto k = [&](uint64_t v) {
+      return b.ConstI(i64_ty, std::bit_cast<int64_t>(v));
+    };
+    auto from_q = [&](SsaValueId q) -> SsaExprLane {
+      return {is_mod ? b.Sub(x, b.Mul(q, k(U64(d)))) : q, en, false};
+    };
+    const SignedDivMagicI64 magic = ComputeSignedDivMagicI64(d);
+    const uint64_t flags = magic.shift_and_flags;
+    const uint64_t s = flags & LambScalar::kDivMagicShiftMask;
+    *err = b.ConstBool(false, w);
+    switch (ClassifyDivMagic(flags)) {
+      case DivClass::kZero:
+        *err = nn;
+        return {k(0), en, false};
+      case DivClass::kPosOne:
+        return {is_mod ? k(0) : x, en, false};
+      case DivClass::kNegOne:
+        *err = Band(nn, b.ICmp(SsaCmpPred::kEq, x, k(U64(kI64Min))));
+        return {is_mod ? k(0) : b.Neg(x), en, false};
+      case DivClass::kPow2Pos: {
+        if (nonneg) {
+          return {is_mod ? b.And(x, k((uint64_t{2} << s) - 1U))
+                         : b.LShr(x, k(s + 1U)),
+                  en, false};
+        }
+        const SsaValueId adj = b.LShr(b.AShr(x, k(s)), k(63U - s));
+        const SsaValueId q = b.AShr(b.Add(x, adj), k(s + 1U));
+        return {is_mod ? b.Sub(x, b.Shl(q, k(s + 1U))) : q, en, false};
+      }
+      case DivClass::kPow2Neg: {
+        const auto sh =
+            static_cast<unsigned>(std::countr_zero(uint64_t{0} - U64(d)));
+        if (sh == 63U) {
+          const SsaValueId is_min = b.ICmp(SsaCmpPred::kEq, x, k(U64(kI64Min)));
+          return {is_mod ? Sel(is_min, k(0), x) : ZExtTo(is_min, i64_ty), en,
+                  false};
+        }
+        if (nonneg) {
+          return {is_mod ? b.And(x, k((uint64_t{1} << sh) - 1U))
+                         : b.Neg(b.LShr(x, k(sh))),
+                  en, false};
+        }
+        const SsaValueId adj = b.LShr(b.AShr(x, k(sh - 1U)), k(64U - sh));
+        const SsaValueId q_pos = b.AShr(b.Add(x, adj), k(sh));
+        return {is_mod ? b.Sub(x, b.Shl(q_pos, k(sh))) : b.Neg(q_pos), en,
+                false};
+      }
+      case DivClass::kI32Magic:
+        if (fits_i32) {
+          const auto s32 = (flags & LambScalar::kDivMagicI32ShiftMask) >>
+                           LambScalar::kDivMagicI32ShiftOff;
+          const auto mul32 = std::bit_cast<int32_t>(
+              static_cast<uint32_t>(flags >> LambScalar::kDivMagicI32MulOff));
+          const SsaValueId x32 = b.Trunc(x, i32_ty);
+          const SsaValueId prod =
+              b.Mul(b.SExt(x32, i64_ty), k(U64(static_cast<int64_t>(mul32))));
+          SsaValueId q32 = b.Trunc(b.LShr(prod, k(32)), i32_ty);
+          if ((flags & LambScalar::kDivMagicI32Add) != 0) q32 = b.Add(q32, x32);
+          if ((flags & LambScalar::kDivMagicI32Sub) != 0) q32 = b.Sub(q32, x32);
+          if (s32 > 0)
+            q32 = b.AShr(q32, b.ConstI(i32_ty, static_cast<int64_t>(s32)));
+          q32 = b.Add(q32, b.LShr(q32, b.ConstI(i32_ty, 31)));
+          return from_q(b.SExt(q32, i64_ty));
+        }
+        [[fallthrough]];
+      default: {
+        SsaValueId q = b.SignedMulHi64(x, k(U64(magic.mul)));
+        if ((flags & LambScalar::kDivMagicAdd) != 0) q = b.Add(q, x);
+        if ((flags & LambScalar::kDivMagicSub) != 0) q = b.Sub(q, x);
+        if (s > 0) q = b.AShr(q, k(s));
+        return from_q(b.Add(q, b.LShr(q, k(63))));
+      }
+    }
+  }
+
+  SsaCivilParts EmitNeriSchneiderCivil(SsaValueId safe_i64) {
+    const uint8_t w = b.Program().insts[safe_i64].type.lanes;
+    const SsaType t32 = SsaType::I32(w);
+    const SsaType t64 = SsaType::I64(w);
+    auto c32 = [&](uint32_t v) {
+      return b.ConstI(t32, static_cast<int64_t>(v));
+    };
+    auto c64 = [&](uint64_t v) {
+      return b.ConstI(t64, std::bit_cast<int64_t>(v));
+    };
+    const SsaValueId r0 = b.Add(b.Trunc(safe_i64, t32), c32(11238452U));
+    const SsaValueId n1 = b.Add(b.Shl(r0, c32(2U)), c32(3U));
+    const SsaValueId q1 = b.Trunc(
+        b.LShr(b.Mul(b.ZExt(n1, t64), c64(963315389ULL)), c64(47U)), t32);
+    const SsaValueId r1 = b.Sub(n1, b.Mul(q1, c32(146097U)));
+    const SsaValueId n2 = b.Or(r1, c32(3U));
+    const SsaValueId q2 =
+        b.Trunc(b.LShr(b.Mul(b.ZExt(n2, t64), c64(2939745ULL)), c64(32U)), t32);
+    const SsaValueId r2 = b.Sub(n2, b.Mul(q2, c32(1461U)));
+    const SsaValueId doy_mar = b.LShr(r2, c32(2U));
+    const SsaValueId n3 = b.Add(b.Mul(doy_mar, c32(2141U)), c32(197913U));
+    const SsaValueId m_mar = b.LShr(n3, c32(16U));
+    const SsaValueId day = b.Add(
+        b.LShr(b.Mul(b.And(n3, c32(0xFFFFU)), c32(31345U)), c32(26U)), c32(1U));
+    const SsaValueId jan_feb = b.ICmp(SsaCmpPred::kUGe, doy_mar, c32(306U));
+    const SsaValueId m = Sel(jan_feb, b.Sub(m_mar, c32(12U)), m_mar);
+    const SsaValueId y_mar = b.Add(b.Mul(q1, c32(100U)), q2);
+    const SsaValueId y = b.Sub(b.Add(y_mar, ZExtTo(jan_feb, t32)), c32(28800U));
+    const SsaValueId q = b.LShr(b.Mul(b.Add(m, c32(2U)), c32(11U)), c32(5U));
+    const SsaValueId q2_div4 =
+        b.ICmp(SsaCmpPred::kEq, b.And(q2, c32(3U)), c32(0U));
+    const SsaValueId q2_nz = b.ICmp(SsaCmpPred::kNe, q2, c32(0U));
+    const SsaValueId q1_div4 =
+        b.ICmp(SsaCmpPred::kEq, b.And(q1, c32(3U)), c32(0U));
+    const SsaValueId leap = Band(q2_div4, Bor(q2_nz, q1_div4));
+    const SsaValueId ord =
+        Sel(jan_feb, b.Sub(doy_mar, c32(306U)),
+            b.Add(doy_mar, b.Add(c32(59U), ZExtTo(leap, t32))));
+    return {.y = b.SExt(y, t64),
+            .m = b.ZExt(m, t64),
+            .d = b.ZExt(day, t64),
+            .q = b.ZExt(q, t64),
+            .ord = b.ZExt(ord, t64)};
+  }
+
+  SsaValueId EmitWeekdayMulhi(SsaValueId safe_i64, uint32_t epoch_offset) {
+    constexpr uint32_t kShift7 =
+        static_cast<uint32_t>(((-kDateMinDays + 6) / 7) * 7);
+    const uint8_t w = b.Program().insts[safe_i64].type.lanes;
+    const SsaType t32 = SsaType::I32(w);
+    const SsaType t64 = SsaType::I64(w);
+    const SsaValueId x =
+        b.Add(b.Trunc(safe_i64, t32), b.ConstI(t32, kShift7 + epoch_offset));
+    const SsaValueId q =
+        b.Trunc(b.LShr(b.Mul(b.ZExt(x, t64), b.ConstI(t64, 613566757ULL)),
+                       b.ConstI(t64, 32)),
+                t32);
+    return b.ZExt(b.Sub(x, b.Mul(q, b.ConstI(t32, 7U))), t64);
+  }
+
+  SsaValueId EmitDiv7Small(SsaValueId v_i64) {
+    const uint8_t w = b.Program().insts[v_i64].type.lanes;
+    const SsaType t32 = SsaType::I32(w);
+    const SsaType t64 = SsaType::I64(w);
+    const SsaValueId v32 = b.Trunc(v_i64, t32);
+    return b.ZExt(b.LShr(b.Mul(v32, b.ConstI(t32, 9363U)), b.ConstI(t32, 16U)),
+                  t64);
+  }
+
+  SsaValueId EmitTimePartMulhi(SsaValueId safe_ns_i64, SF part) {
+    const uint8_t w = b.Program().insts[safe_ns_i64].type.lanes;
+    const SsaType t32 = SsaType::I32(w);
+    const SsaType t64 = SsaType::I64(w);
+    auto c32 = [&](uint32_t v) {
+      return b.ConstI(t32, static_cast<int64_t>(v));
+    };
+    auto c64 = [&](uint64_t v) {
+      return b.ConstI(t64, std::bit_cast<int64_t>(v));
+    };
+    const SsaValueId x = b.LShr(safe_ns_i64, c64(9U));
+    const SsaValueId q0 =
+        b.LShr(b.Mul(b.LShr(x, c64(16U)), c64(144115188ULL)), c64(32U));
+    const SsaValueId rem = b.Sub(x, b.Mul(q0, c64(1953125ULL)));
+    const SsaValueId corr =
+        ZExtTo(b.ICmp(SsaCmpPred::kUGe, rem, c64(1953125ULL)), t64);
+    const SsaValueId sec64 = b.Add(q0, corr);
+    const SsaValueId sec = b.Trunc(sec64, t32);
+    if (part == SF::kExtractHour || part == SF::kExtractMinute ||
+        part == SF::kExtractSecond) {
+      const SsaValueId hr = b.Trunc(
+          b.LShr(b.Mul(b.ZExt(sec, t64), c64(1193047ULL)), c64(32U)), t32);
+      if (part == SF::kExtractHour) return b.ZExt(hr, t64);
+      const SsaValueId rem_s = b.Sub(sec, b.Mul(hr, c32(3600U)));
+      const SsaValueId mn = b.Trunc(
+          b.LShr(b.Mul(b.ZExt(rem_s, t64), c64(71582789ULL)), c64(32U)), t32);
+      if (part == SF::kExtractMinute) return b.ZExt(mn, t64);
+      return b.ZExt(b.Sub(rem_s, b.Mul(mn, c32(60U))), t64);
+    }
+    const SsaValueId sub_ns =
+        b.Trunc(b.Sub(safe_ns_i64, b.Mul(sec64, c64(1000000000ULL))), t32);
+    if (part == SF::kExtractNanosecond) return b.ZExt(sub_ns, t64);
+    if (part == SF::kExtractMillisecond) {
+      return b.LShr(
+          b.Mul(b.ZExt(b.LShr(sub_ns, c32(6U)), t64), c64(17592187ULL)),
+          c64(38U));
+    }
+    return b.LShr(
+        b.Mul(b.ZExt(b.LShr(sub_ns, c32(3U)), t64), c64(137438954ULL)),
+        c64(34U));
+  }
+
+  SsaExprLane EmitDatePart(SF part, bool from_time, const SsaExprLane& c,
+                           bool in_range, uint64_t cache_key,
+                           SsaCivilCache& cache, SsaValueId* err) {
+    const uint8_t w = b.Program().insts[c.bits].type.lanes;
+    const SsaType i64_ty = SsaType::I64(w);
+    const SsaValueId nn = Bnot(c.is_null);
+    const SsaValueId zero = b.ConstI64(0, w);
+    auto outside = [&](int64_t lo, int64_t hi) {
+      const SsaValueId oob =
+          in_range ? b.ConstBool(false, w) : EmitOutside(c.bits, lo, hi);
+      *err = Band(nn, oob);
+      return oob;
+    };
+    auto sanitize = [&](SsaValueId oob) {
+      return Sel(Bor(c.is_null, oob), zero, c.bits);
+    };
+    auto plus = [&](SsaValueId v, int64_t k) {
+      return b.Add(v, b.ConstI(i64_ty, k));
+    };
+    if (from_time) {
+      const SsaValueId safe = sanitize(outside(kTimeMinNanos, kTimeMaxNanos));
+      return {EmitTimePartMulhi(safe, part), c.is_null, false};
+    }
+    if (LambScalar::IsTimeClockPart(part)) {
+      (void)outside(kDateMinDays, kDateMaxDays);
+      return {zero, c.is_null, false};
+    }
+    if (part == SF::kExtractIsoyear || part == SF::kExtractIsoweek) {
+      const SsaValueId safe = sanitize(outside(kDateMinDays, kDateMaxDays));
+      const SsaCivilParts cp = EmitNeriSchneiderCivil(
+          b.Sub(plus(safe, 3), EmitWeekdayMulhi(safe, 3U)));
+      return {
+          part == SF::kExtractIsoyear ? cp.y : plus(EmitDiv7Small(cp.ord), 1),
+          c.is_null, false};
+    }
+    auto [it, fresh] = cache.try_emplace(cache_key);
+    if (fresh) {
+      const SsaValueId oob = outside(kDateMinDays, kDateMaxDays);
+      const SsaValueId safe = sanitize(oob);
+      const SsaCivilParts cp = EmitNeriSchneiderCivil(safe);
+      const SsaValueId wd3 = EmitWeekdayMulhi(safe, 3U);
+      it->second = SsaCivilDate{oob, cp, wd3, EmitWeekdayMulhi(safe, 4U)};
+    }
+    const SsaCivilDate& cv = it->second;
+    *err = Band(nn, cv.oob);
+    switch (part) {
+      case SF::kExtractYear:
+        return {cv.cp.y, c.is_null, false};
+      case SF::kExtractMonth:
+        return {cv.cp.m, c.is_null, false};
+      case SF::kExtractDay:
+        return {cv.cp.d, c.is_null, false};
+      case SF::kExtractQuarter:
+        return {cv.cp.q, c.is_null, false};
+      case SF::kExtractDayofyear:
+        return {plus(cv.cp.ord, 1), c.is_null, false};
+      case SF::kExtractDayofweek:
+        return {plus(cv.weekday4, 1), c.is_null, false};
+      case SF::kExtractWeekday:
+        return {plus(cv.weekday3, 1), c.is_null, false};
+      default:
+        return {EmitDiv7Small(b.Sub(plus(cv.cp.ord, 7), cv.weekday4)),
+                c.is_null, false};
+    }
+  }
+
+  std::optional<SsaExprLane> EmitNumericBuiltin(SF id, const SsaExprLane& arg,
+                                                const SsaExprLane* right,
+                                                bool floating, bool checked,
+                                                SsaValueId* failed) {
+    const uint8_t w = b.Program().insts[arg.bits].type.lanes;
+    const SsaType i64_ty = SsaType::I64(w);
+    const SsaValueId zero = b.ConstI64(0, w);
+    auto either_null = [&] { return Bor(arg.is_null, right->is_null); };
+    switch (id) {
+      case SF::kGreatest:
+      case SF::kLeast: {
+        const auto& other = right != nullptr ? *right : arg;
+        const SsaValueId missing = Bor(arg.is_null, other.is_null);
+        if (!floating) {
+          const SsaValueId take =
+              id == SF::kGreatest
+                  ? b.ICmp(SsaCmpPred::kSGt, other.bits, arg.bits)
+                  : b.ICmp(SsaCmpPred::kSLt, other.bits, arg.bits);
+          return SsaExprLane{Sel(take, other.bits, arg.bits), missing, false};
+        }
+        const SsaValueId lhs = LaneToF64(arg);
+        const SsaValueId rhs = LaneToF64(other);
+        const SsaValueId take = id == SF::kGreatest
+                                    ? b.FCmp(SsaCmpPred::kOGt, rhs, lhs)
+                                    : b.FCmp(SsaCmpPred::kOLt, rhs, lhs);
+        const SsaValueId nan =
+            b.ConstF64(std::numeric_limits<double>::quiet_NaN(), w);
+        return SsaExprLane{
+            Sel(b.FCmp(SsaCmpPred::kUno, lhs, rhs), nan, Sel(take, rhs, lhs)),
+            missing, true};
+      }
+      case SF::kSafeAdd:
+      case SF::kSafeSubtract:
+      case SF::kSafeMultiply:
+      case SF::kSafeDivide: {
+        const BO op = id == SF::kSafeAdd        ? BO::kAdd
+                      : id == SF::kSafeSubtract ? BO::kSubtract
+                      : id == SF::kSafeMultiply ? BO::kMultiply
+                                                : BO::kDivide;
+        SsaValueId inv = b.ConstBool(false, w);
+        SsaExprLane res = floating
+                              ? EmitBinaryDouble(op, arg, *right, false, &inv)
+                              : EmitBinaryInt(op, arg, *right, {}, &inv);
+        res.is_null = Bor(res.is_null, inv);
+        return res;
+      }
+      case SF::kSafeNegate: {
+        if (arg.is_double) return EmitUnaryDouble(UO::kMinus, arg);
+        SsaValueId inv = b.ConstBool(false, w);
+        SsaExprLane res = EmitUnaryInt(UO::kMinus, arg, true, false, &inv);
+        res.is_null = Bor(res.is_null, inv);
+        return res;
+      }
+      case SF::kAbs:
+        if (arg.is_double) {
+          return SsaExprLane{b.FAbs(LaneToF64(arg)), arg.is_null, true};
+        }
+        if (checked) {
+          *failed = Band(Bnot(arg.is_null), b.ICmp(SsaCmpPred::kEq, arg.bits,
+                                                   b.ConstI64(kI64Min, w)));
+        }
+        return SsaExprLane{Sel(b.ICmp(SsaCmpPred::kSLt, arg.bits, zero),
+                               b.Neg(arg.bits), arg.bits),
+                           arg.is_null, false};
+      case SF::kSign: {
+        if (!arg.is_double) {
+          return SsaExprLane{
+              b.Sub(ZExtTo(b.ICmp(SsaCmpPred::kSGt, arg.bits, zero), i64_ty),
+                    ZExtTo(b.ICmp(SsaCmpPred::kSLt, arg.bits, zero), i64_ty)),
+              arg.is_null, false};
+        }
+        const SsaValueId x = LaneToF64(arg);
+        const SsaValueId fz = b.ConstF64(0.0, w);
+        const SsaValueId v =
+            Sel(b.FCmp(SsaCmpPred::kOGt, x, fz), b.ConstF64(1.0, w),
+                Sel(b.FCmp(SsaCmpPred::kOLt, x, fz), b.ConstF64(-1.0, w), fz));
+        return SsaExprLane{Sel(b.IsNaN(x), x, v), arg.is_null, true};
+      }
+      case SF::kIsInf:
+      case SF::kIsNan: {
+        if (!arg.is_double) return SsaExprLane{zero, arg.is_null, false};
+        const SsaValueId x = LaneToF64(arg);
+        const SsaValueId hit =
+            id == SF::kIsNan
+                ? b.IsNaN(x)
+                : b.FCmp(
+                      SsaCmpPred::kOEq, b.FAbs(x),
+                      b.ConstF64(std::numeric_limits<double>::infinity(), w));
+        return SsaExprLane{ZExtTo(hit, i64_ty), arg.is_null, false};
+      }
+      case SF::kRound:
+      case SF::kTrunc:
+      case SF::kTruncate:
+      case SF::kCeil:
+      case SF::kCeiling:
+      case SF::kFloor: {
+        if (right != nullptr) return std::nullopt;
+        if (!arg.is_double) return arg;
+        const SsaValueId x = LaneToF64(arg);
+        SsaValueId res = id == SF::kFloor   ? b.FFloor(x)
+                         : id == SF::kRound ? b.FRound(x)
+                         : (id == SF::kTrunc || id == SF::kTruncate)
+                             ? b.FTrunc(x)
+                             : b.FCeil(x);
+        if (id == SF::kRound || id == SF::kTrunc || id == SF::kTruncate) {
+          res = Sel(b.IsNaN(x), x, res);
+        }
+        return SsaExprLane{res, arg.is_null, true};
+      }
+      case SF::kInternalBitAnd:
+        return SsaExprLane{b.And(arg.bits, right->bits), either_null(), false};
+      case SF::kInternalBitOr:
+        return SsaExprLane{b.Or(arg.bits, right->bits), either_null(), false};
+      case SF::kInternalBitXor:
+        return SsaExprLane{b.Xor(arg.bits, right->bits), either_null(), false};
+      case SF::kInternalShiftLeft:
+      case SF::kInternalShiftRight:
+      case SF::kDiv:
+      case SF::kMod: {
+        const BO op = id == SF::kDiv                 ? BO::kDivide
+                      : id == SF::kMod               ? BO::kModulo
+                      : id == SF::kInternalShiftLeft ? BO::kShiftLeft
+                                                     : BO::kShiftRight;
+        return EmitBinaryInt(op, arg, *right, {}, failed);
+      }
+      case SF::kBitCount:
+        return SsaExprLane{b.Popcnt(arg.bits), arg.is_null, false};
+      case SF::kSqrt: {
+        if (right != nullptr) return std::nullopt;
+        const SsaValueId x = LaneToF64(arg);
+        const SsaValueId fz = b.ConstF64(0.0, w);
+        const SsaValueId neg = b.FCmp(SsaCmpPred::kOLt, x, fz);
+        *failed = Band(Bnot(arg.is_null), neg);
+        const SsaValueId safe_x = Sel(Bor(arg.is_null, neg), fz, x);
+        return SsaExprLane{b.FSqrt(safe_x), arg.is_null, true};
+      }
+      case SF::kIeeeDivide: {
+        if (right == nullptr) return std::nullopt;
+        return SsaExprLane{b.FDiv(LaneToF64(arg), LaneToF64(*right)),
+                           either_null(), true};
+      }
+      default:
+        return std::nullopt;
+    }
+  }
+
+  SsaExprLane EmitCaseLut(const LambScalar::CaseLutView& h,
+                          const SsaExprLane& key) {
+    const uint8_t w = b.Program().insts[key.bits].type.lanes;
+    const SsaType i64_ty = SsaType::I64(w);
+    const SsaValueId rel = b.Sub(key.bits, b.ConstI64(h.base, w));
+    const SsaValueId in_rng = Band(
+        Bnot(key.is_null), b.ICmp(SsaCmpPred::kULt, rel,
+                                  b.ConstI64(static_cast<int64_t>(h.span), w)));
+    if (w == 1U && h.all_byte_values) {
+      const SsaValueId idx = Sel(in_rng, rel, b.ConstI64(0));
+      std::vector<uint8_t> bytes(16, 0U);
+      for (uint8_t s = 0; s < 16U; ++s) {
+        bytes[s] = static_cast<uint8_t>(h.values[s] & 0xFF);
+      }
+      const uint32_t tbl_id =
+          b.AddConstTableBytes("lamb.case.lut8", std::move(bytes), in_alias);
+      const SsaValueId picked =
+          b.LoadAt(b.ConstTablePtr(tbl_id, in_alias), idx, SsaType::U8());
+      const SsaValueId slot_null = b.ICmp(
+          SsaCmpPred::kNe,
+          b.And(b.LShr(b.ConstI64(static_cast<int64_t>(h.null_mask)), idx),
+                b.ConstI64(1)),
+          b.ConstI64(0));
+      return {
+          Sel(in_rng, b.ZExt(picked, SsaType::I64()), b.ConstI64(h.else_val)),
+          Sel(in_rng, slot_null, b.ConstBool(h.else_is_null)), false};
+    }
+    const SsaValueId safe_idx = Sel(in_rng, rel, b.ConstI64(16, w));
+    std::vector<uint64_t> tbl(17);
+    for (uint8_t s = 0; s < 16U; ++s) tbl[s] = U64(h.values[s]);
+    tbl[16] = U64(h.else_val);
+    const uint32_t tbl_id =
+        b.AddConstTable64("lamb.case.lut64", std::move(tbl), in_alias);
+    const SsaValueId tbl_ptr = b.ConstTablePtr(tbl_id, in_alias);
+    const SsaValueId out_v =
+        w > 1U ? b.Gather(tbl_ptr, safe_idx, b.ConstBool(true, w),
+                          b.ConstI64(0, w), i64_ty)
+               : b.LoadAt(tbl_ptr, safe_idx, SsaType::I64());
+    const uint64_t nm =
+        U64(h.null_mask) | (h.else_is_null ? (uint64_t{1} << 16U) : 0ULL);
+    const SsaValueId out_n = b.ICmp(
+        SsaCmpPred::kNe,
+        b.And(b.LShr(b.ConstI64(std::bit_cast<int64_t>(nm), w), safe_idx),
+              b.ConstI64(1, w)),
+        b.ConstI64(0, w));
+    return {out_v, out_n, false};
+  }
+
+  // ---- Slice / LIKE / Memcmp Helpers (Scalar) -----------------------------
+
+  SsaValueId EmitMemcmp(SsaValueId lhs, SsaValueId rhs, SsaValueId len) {
+    const uint32_t sp = GetCallSpec(
+        "TinylambMemcmp",
+        SsaExternalCallSpec{
+            .name = "TinylambMemcmp",
+            .ret_type = SsaType::I32(),
+            .arg_types = {SsaType::Ptr(), SsaType::Ptr(), SsaType::I64()},
+            .preserve_most = true,
+            .readonly = true,
+            .no_sync_no_free = true,
+            .readonly_args = {0, 1},
+            .nocapture_args = {0, 1},
+        });
+    const SsaValueId len64 = b.Program().insts[len].type.ScalarBits() == 64U
+                                 ? len
+                                 : b.ZExt(len, SsaType::I64());
+    const std::array<SsaValueId, 3> args{lhs, rhs, len64};
+    return b.CallCold(sp, args);
+  }
+
+  SsaSliceView EmitSliceView(SsaValueId slot, bool literal) {
+    if (literal) {
+      return {b.Load(slot, SsaType::I64()), b.Gep(slot, b.ConstI64(1), 8)};
+    }
+    const SsaValueId len = b.ZExt(b.Load(slot, SsaType::U32()), SsaType::I64());
+    const SsaValueId pfx =
+        b.Gep(slot, b.ConstI64(offsetof(StringSlice, prefix)), 1);
+    const SsaValueId tail =
+        b.Gep(slot, b.ConstI64(offsetof(StringSlice, tail)), 1);
+    const SsaValueId data = Sel(
+        b.ICmp(SsaCmpPred::kULe, len, b.ConstI64(StringSlice::kInlineLimit)),
+        pfx, b.Load(tail, SsaType::Ptr(in_alias)));
+    return {len, data};
+  }
+
+  SsaValueId EmitCharacterCount(SsaSliceView text) {
+    const SsaValueId end = b.And(text.length, b.ConstI64(~int64_t{7}));
+    const std::array<SsaValueId, 1> inits{text.length};
+    auto wl = b.BeginLoop(SsaRegionKind::kLoopVec, "utf8.words", b.ConstI64(0),
+                          end, inits, 8);
+    const SsaValueId w =
+        b.Load(b.Gep(text.data, wl.iv, 1), SsaType::I64(), /*align=*/1);
+    const SsaValueId cont =
+        b.And(b.And(w, b.Not(b.Shl(w, b.ConstI64(1)))),
+              b.ConstI64(std::bit_cast<int64_t>(0x8080808080808080ULL)));
+    const std::array<SsaValueId, 1> wnext{b.Sub(wl.carried[0], b.Popcnt(cont))};
+    const auto wout = b.EndLoop(wl, wnext);
+
+    auto tl = b.BeginLoop(SsaRegionKind::kLoopVec, "utf8.tail", end,
+                          text.length, wout, 1);
+    const SsaValueId ch = b.LoadAt(text.data, tl.iv, SsaType::U8());
+    const SsaValueId is_c =
+        b.ICmp(SsaCmpPred::kEq, b.And(ch, b.ConstU8(0xC0)), b.ConstU8(0x80));
+    const std::array<SsaValueId, 1> tnext{
+        b.Sub(tl.carried[0], b.ZExt(is_c, SsaType::I64()))};
+    return b.EndLoop(tl, tnext)[0];
+  }
+
+  SsaValueId EmitAffixMatch(SsaSliceView text, SsaSliceView needle, bool suffix,
+                            SsaValueId exact = kInvalidSsaValue) {
+    SsaValueId fits = b.ICmp(SsaCmpPred::kULe, needle.length, text.length);
+    if (exact != kInvalidSsaValue) {
+      fits =
+          Sel(exact, b.ICmp(SsaCmpPred::kEq, needle.length, text.length), fits);
+    }
+    return EmitIfElse1(
+        b, fits, "affix", SsaType::I64(),
+        [&]() -> SsaValueId {
+          const SsaValueId start =
+              suffix ? b.Gep(text.data, b.Sub(text.length, needle.length), 1)
+                     : text.data;
+          const SsaValueId end = b.And(needle.length, b.ConstI64(~int64_t{7}));
+          const std::array<SsaValueId, 1> ok_init{b.ConstBool(true)};
+          const std::array<SsaValueId, 1> f_y{b.ConstBool(false)};
+          auto l8 = b.BeginLoop(SsaRegionKind::kLoopVec, "affix.w8",
+                                b.ConstI64(0), end, ok_init, 8);
+          const SsaValueId l =
+              b.Load(b.Gep(start, l8.iv, 1), SsaType::I64(), 1);
+          const SsaValueId r =
+              b.Load(b.Gep(needle.data, l8.iv, 1), SsaType::I64(), 1);
+          b.BreakIf(b.ICmp(SsaCmpPred::kNe, l, r), f_y);
+          const auto r8 = b.EndLoop(l8, l8.carried);
+
+          return EmitIfElse1(
+              b, r8[0], "affix.t", SsaType::I64(),
+              [&]() -> SsaValueId {
+                auto l1 = b.BeginLoop(SsaRegionKind::kLoopVec, "affix.w1", end,
+                                      needle.length, ok_init, 1);
+                const SsaValueId lb = b.LoadAt(start, l1.iv, SsaType::U8());
+                const SsaValueId rb =
+                    b.LoadAt(needle.data, l1.iv, SsaType::U8());
+                b.BreakIf(b.ICmp(SsaCmpPred::kNe, lb, rb), f_y);
+                const auto r1 = b.EndLoop(l1, l1.carried);
+                return b.ZExt(r1[0], SsaType::I64());
+              },
+              [&] { return b.ConstI64(0); });
+        },
+        [&] { return b.ConstI64(0); });
+  }
+
+  SsaValueId EmitFixedLenBytesEq(SsaSliceView var, std::string_view imm,
+                                 bool negate) {
+    if (imm.empty()) {
+      return b.ZExt(b.ICmp(negate ? SsaCmpPred::kNe : SsaCmpPred::kEq,
+                           var.length, b.ConstI64(0)),
+                    SsaType::I64());
+    }
+    const SsaValueId same = EmitIfElse1(
+        b,
+        b.ICmp(SsaCmpPred::kEq, var.length,
+               b.ConstI64(static_cast<int64_t>(imm.size()))),
+        "flcmp", SsaType::I64(),
+        [&]() -> SsaValueId {
+          size_t off = 0;
+          SsaValueId ok = b.ConstBool(true);
+          while (off + 8U <= imm.size()) {
+            uint64_t exp = 0;
+            std::memcpy(&exp, imm.data() + off, 8);
+            const SsaValueId got = b.Load(
+                b.Gep(var.data, b.ConstI64(static_cast<int64_t>(off)), 1),
+                SsaType::I64(), 1);
+            ok = Band(ok, b.ICmp(SsaCmpPred::kEq, got,
+                                 b.ConstI64(std::bit_cast<int64_t>(exp))));
+            off += 8U;
+          }
+          if (off + 4U <= imm.size()) {
+            uint32_t exp = 0;
+            std::memcpy(&exp, imm.data() + off, 4);
+            const SsaValueId got = b.Load(
+                b.Gep(var.data, b.ConstI64(static_cast<int64_t>(off)), 1),
+                SsaType::U32(), 1);
+            ok = Band(ok, b.ICmp(SsaCmpPred::kEq, got,
+                                 b.ConstI(SsaType::U32(), exp)));
+            off += 4U;
+          }
+          if (off + 2U <= imm.size()) {
+            uint16_t exp = 0;
+            std::memcpy(&exp, imm.data() + off, 2);
+            const SsaValueId got = b.Load(
+                b.Gep(var.data, b.ConstI64(static_cast<int64_t>(off)), 1),
+                SsaType::U16(), 1);
+            ok = Band(ok, b.ICmp(SsaCmpPred::kEq, got,
+                                 b.ConstI(SsaType::U16(), exp)));
+            off += 2U;
+          }
+          if (off < imm.size()) {
+            const auto exp = static_cast<uint8_t>(imm[off]);
+            const SsaValueId got = b.LoadAt(
+                var.data, b.ConstI64(static_cast<int64_t>(off)), SsaType::U8());
+            ok = Band(ok, b.ICmp(SsaCmpPred::kEq, got, b.ConstU8(exp)));
+          }
+          return b.ZExt(ok, SsaType::I64());
+        },
+        [&] { return b.ConstI64(0); });
+    return negate ? b.Xor(same, b.ConstI64(1)) : same;
+  }
+
+  SsaValueId EmitBytesComparison(BO op, SsaSliceView left, SsaSliceView right) {
+    if (op == BO::kEquals || op == BO::kNotEquals) {
+      const SsaValueId same =
+          EmitAffixMatch(left, right, false, b.ConstBool(true));
+      return op == BO::kEquals ? same : b.Xor(same, b.ConstI64(1));
+    }
+    const SsaValueId n =
+        Sel(b.ICmp(SsaCmpPred::kULe, left.length, right.length), left.length,
+            right.length);
+    const SsaValueId cmp = EmitIfElse1(
+        b, b.ICmp(SsaCmpPred::kEq, n, b.ConstI64(0)), "bytes.empty",
+        SsaType::I32(), [&] { return b.ConstI32(0); },
+        [&] { return EmitMemcmp(left.data, right.data, n); });
+    const SsaCmpPred spred = *ToSsaCmpPred(op, false);
+    const SsaCmpPred upred = *ToSsaCmpPred(op, true);
+    const SsaValueId zero = b.ConstI32(0);
+    return b.ZExt(
+        Sel(b.ICmp(SsaCmpPred::kEq, cmp, zero),
+            b.ICmp(upred, left.length, right.length), b.ICmp(spred, cmp, zero)),
+        SsaType::I64());
+  }
+
+  SsaValueId EmitStringSliceComparison(BO op, SsaValueId lhs_slot,
+                                       SsaValueId rhs_slot,
+                                       SsaValueId lhs_ext_base,
+                                       SsaValueId rhs_ext_base) {
+    auto load_ext_ptr = [&](SsaValueId tail, SsaValueId ext_base) {
+      if (ext_base != kInvalidSsaValue) {
+        const SsaValueId body_off = b.Load(tail, SsaType::I64());
+        return b.Gep(ext_base, b.Add(body_off, b.ConstI64(1)), 8);
+      }
+      return b.Load(tail, SsaType::Ptr(in_alias));
+    };
+    if (op == BO::kEquals || op == BO::kNotEquals) {
+      const SsaValueId lw0 = b.Load(lhs_slot, SsaType::I64());
+      const SsaValueId rw0 = b.Load(rhs_slot, SsaType::I64());
+      const SsaValueId eq = EmitIfElse1(
+          b, b.ICmp(SsaCmpPred::kEq, lw0, rw0), "slice.eq.head",
+          SsaType::Bool(),
+          [&]() -> SsaValueId {
+            const SsaValueId len = b.Load(lhs_slot, SsaType::U32());
+            const SsaValueId l_tail = b.Gep(lhs_slot, b.ConstI64(8), 1);
+            const SsaValueId r_tail = b.Gep(rhs_slot, b.ConstI64(8), 1);
+            return EmitIfElse1(
+                b,
+                b.ICmp(SsaCmpPred::kULe, len,
+                       b.ConstI(SsaType::U32(), StringSlice::kInlineLimit)),
+                "slice.eq.inl", SsaType::Bool(),
+                [&] {
+                  return b.ICmp(SsaCmpPred::kEq, b.Load(l_tail, SsaType::I64()),
+                                b.Load(r_tail, SsaType::I64()));
+                },
+                [&] {
+                  const SsaValueId lp = b.Gep(
+                      load_ext_ptr(l_tail, lhs_ext_base), b.ConstI64(4), 1);
+                  const SsaValueId rp = b.Gep(
+                      load_ext_ptr(r_tail, rhs_ext_base), b.ConstI64(4), 1);
+                  return b.ICmp(
+                      SsaCmpPred::kEq,
+                      EmitMemcmp(lp, rp,
+                                 b.Sub(len, b.ConstI(SsaType::U32(), 4))),
+                      b.ConstI32(0));
+                });
+          },
+          [&] { return b.ConstBool(false); });
+      return b.ZExt(op == BO::kEquals ? eq : Bnot(eq), SsaType::I64());
+    }
+    auto to_be = [&](SsaValueId v) {
+      if constexpr (std::endian::native == std::endian::little) {
+        return b.ByteSwap(v);
+      }
+      return v;
+    };
+    const SsaCmpPred spred = *ToSsaCmpPred(op, false);
+    const SsaCmpPred upred = *ToSsaCmpPred(op, true);
+    const SsaValueId lp =
+        to_be(b.Load(b.Gep(lhs_slot, b.ConstI64(4), 1), SsaType::U32()));
+    const SsaValueId rp =
+        to_be(b.Load(b.Gep(rhs_slot, b.ConstI64(4), 1), SsaType::U32()));
+    const SsaValueId res = EmitIfElse1(
+        b, b.ICmp(SsaCmpPred::kNe, lp, rp), "slice.ord.pfx", SsaType::Bool(),
+        [&] { return b.ICmp(upred, lp, rp); },
+        [&]() -> SsaValueId {
+          const SsaValueId ll = b.Load(lhs_slot, SsaType::U32());
+          const SsaValueId rl = b.Load(rhs_slot, SsaType::U32());
+          const SsaValueId min_len =
+              Sel(b.ICmp(SsaCmpPred::kULe, ll, rl), ll, rl);
+          return EmitIfElse1(
+              b, b.ICmp(SsaCmpPred::kULe, min_len, b.ConstI(SsaType::U32(), 4)),
+              "slice.ord.short", SsaType::Bool(),
+              [&] { return b.ICmp(upred, ll, rl); },
+              [&]() -> SsaValueId {
+                const SsaValueId l_inl =
+                    b.ICmp(SsaCmpPred::kULe, ll,
+                           b.ConstI(SsaType::U32(), StringSlice::kInlineLimit));
+                const SsaValueId r_inl =
+                    b.ICmp(SsaCmpPred::kULe, rl,
+                           b.ConstI(SsaType::U32(), StringSlice::kInlineLimit));
+                const SsaValueId l_tail = b.Gep(lhs_slot, b.ConstI64(8), 1);
+                const SsaValueId r_tail = b.Gep(rhs_slot, b.ConstI64(8), 1);
+                return EmitIfElse1(
+                    b, Band(l_inl, r_inl), "slice.ord.inl", SsaType::Bool(),
+                    [&] {
+                      const SsaValueId lt =
+                          to_be(b.Load(l_tail, SsaType::U64()));
+                      const SsaValueId rt =
+                          to_be(b.Load(r_tail, SsaType::U64()));
+                      return Sel(b.ICmp(SsaCmpPred::kEq, lt, rt),
+                                 b.ICmp(upred, ll, rl), b.ICmp(upred, lt, rt));
+                    },
+                    [&] {
+                      const SsaValueId l_rest =
+                          Sel(l_inl, l_tail,
+                              b.Gep(load_ext_ptr(l_tail, lhs_ext_base),
+                                    b.ConstI64(4), 1));
+                      const SsaValueId r_rest =
+                          Sel(r_inl, r_tail,
+                              b.Gep(load_ext_ptr(r_tail, rhs_ext_base),
+                                    b.ConstI64(4), 1));
+                      const SsaValueId cmp = EmitMemcmp(
+                          l_rest, r_rest,
+                          b.Sub(min_len, b.ConstI(SsaType::U32(), 4)));
+                      return Sel(b.ICmp(SsaCmpPred::kEq, cmp, b.ConstI32(0)),
+                                 b.ICmp(upred, ll, rl),
+                                 b.ICmp(spred, cmp, b.ConstI32(0)));
+                    });
+              });
+        });
+    return b.ZExt(res, SsaType::I64());
+  }
+
+  SsaValueId EmitRare2ByteContainsPrefilter(SsaSliceView text, SsaValueId b0,
+                                            SsaValueId b1, SsaValueId off_diff,
+                                            SsaValueId min_len) {
+    return EmitIfElse1(
+        b, b.ICmp(SsaCmpPred::kUGe, text.length, min_len), "like2b.scan",
+        SsaType::I64(),
+        [&]() -> SsaValueId {
+          const SsaValueId limit = b.Sub(text.length, off_diff);
+          const SsaValueId vec_lim =
+              Sel(b.ICmp(SsaCmpPred::kUGe, limit, b.ConstI64(16)),
+                  b.Sub(limit, b.ConstI64(15)), b.ConstI64(0));
+          const SsaValueId b0_8 = b.Trunc(b0, SsaType::U8());
+          const SsaValueId b1_8 = b.Trunc(b1, SsaType::U8());
+          const SsaValueId vb0 = b.Splat(b0_8, 16);
+          const SsaValueId vb1 = b.Splat(b1_8, 16);
+          const std::array<SsaValueId, 1> init0{b.ConstBool(false)};
+          const std::array<SsaValueId, 1> hit1{b.ConstBool(true)};
+
+          auto vl = b.BeginLoop(SsaRegionKind::kLoopVec, "like2b.vec",
+                                b.ConstI64(0), vec_lim, init0, 16);
+          const SsaValueId ld0 =
+              b.Load(b.Gep(text.data, vl.iv, 1), SsaType::U8(16), 1);
+          const SsaValueId ld1 = b.Load(
+              b.Gep(text.data, b.Add(vl.iv, off_diff), 1), SsaType::U8(16), 1);
+          const SsaValueId any =
+              b.ReduceOr(b.And(b.ICmp(SsaCmpPred::kEq, ld0, vb0),
+                               b.ICmp(SsaCmpPred::kEq, ld1, vb1)));
+          b.BreakIf(any, hit1);
+          const auto vout = b.EndLoop(vl, vl.carried);
+
+          return EmitIfElse1(
+              b, vout[0], "like2b.vh", SsaType::I64(),
+              [&] { return b.ConstI64(1); },
+              [&]() -> SsaValueId {
+                const SsaValueId tail_start = b.And(
+                    b.Add(vec_lim, b.ConstI64(15)), b.ConstI64(~int64_t{15}));
+                auto tl = b.BeginLoop(SsaRegionKind::kLoopVec, "like2b.tail",
+                                      tail_start, limit, init0, 1);
+                const SsaValueId c0 = b.LoadAt(text.data, tl.iv, SsaType::U8());
+                const SsaValueId c1 =
+                    b.LoadAt(text.data, b.Add(tl.iv, off_diff), SsaType::U8());
+                b.BreakIf(Band(b.ICmp(SsaCmpPred::kEq, c0, b0_8),
+                               b.ICmp(SsaCmpPred::kEq, c1, b1_8)),
+                          hit1);
+                const auto tout = b.EndLoop(tl, tl.carried);
+                return b.ZExt(tout[0], SsaType::I64());
+              });
+        },
+        [&] { return b.ConstI64(0); });
+  }
+
+  SsaValueId EmitIsAllAsciiView(SsaSliceView text) {
+    const SsaValueId z64 = b.ConstI64(0);
+    const SsaValueId vec_end = b.And(text.length, b.ConstI64(~int64_t{15}));
+    const std::array<SsaValueId, 1> v_inits{b.ConstU8(0, 16)};
+    auto vl = b.BeginLoop(SsaRegionKind::kLoopVec, "ascii.vec", z64, vec_end,
+                          v_inits, 16);
+    const SsaValueId ld =
+        b.Load(b.Gep(text.data, vl.iv, 1), SsaType::U8(16), 1);
+    const std::array<SsaValueId, 1> v_nxt{b.Or(vl.carried[0], ld)};
+    const SsaValueId v_or = b.EndLoop(vl, v_nxt)[0];
+    const SsaValueId v_hi = b.ReduceOr(v_or);
+    const std::array<SsaValueId, 1> t_inits{v_hi};
+    auto tl = b.BeginLoop(SsaRegionKind::kLoopVec, "ascii.tail", vec_end,
+                          text.length, t_inits, 1);
+    const std::array<SsaValueId, 1> t_nxt{
+        b.Or(tl.carried[0], b.LoadAt(text.data, tl.iv, SsaType::U8()))};
+    const SsaValueId all_or = b.EndLoop(tl, t_nxt)[0];
+    return b.ICmp(SsaCmpPred::kEq, b.And(all_or, b.ConstU8(0x80)),
+                  b.ConstU8(0));
+  }
+
+  std::pair<SsaValueId, SsaValueId> EmitContainsExactMatch(
+      SsaSliceView text, SsaSliceView needle, SsaValueId b0, SsaValueId b1,
+      SsaValueId off_diff) {
+    const std::array<SsaType, 2> rts{SsaType::I64(), SsaType::Bool()};
+    auto ih =
+        b.BeginIf("likecnt.scan",
+                  b.ICmp(SsaCmpPred::kUGe, text.length, needle.length), rts);
+    const SsaValueId limit = b.Sub(text.length, off_diff);
+    const SsaValueId vec_lim =
+        Sel(b.ICmp(SsaCmpPred::kUGe, limit, b.ConstI64(16)),
+            b.Sub(limit, b.ConstI64(15)), b.ConstI64(0));
+    const SsaValueId b0_8 = b.Trunc(b0, SsaType::U8());
+    const SsaValueId b1_8 = b.Trunc(b1, SsaType::U8());
+    const SsaValueId vb0 = b.Splat(b0_8, 16);
+    const SsaValueId vb1 = b.Splat(b1_8, 16);
+    const SsaValueId len_le2 =
+        b.ICmp(SsaCmpPred::kULe, needle.length, b.ConstI64(2));
+
+    // Loop 1: 16-byte SIMD scan tracking {found, vhi, next_iv}.
+    const std::array<SsaValueId, 3> v_inits{b.ConstBool(false),
+                                            b.ConstU8(0, 16), b.ConstI64(0)};
+    auto vl = b.BeginLoop(SsaRegionKind::kLoopVec, "likecnt.vec", b.ConstI64(0),
+                          vec_lim, v_inits, 16);
+    const SsaValueId ld0 =
+        b.Load(b.Gep(text.data, vl.iv, 1), SsaType::U8(16), 1);
+    const SsaValueId ld1 =
+        b.Load(b.Gep(text.data, b.Add(vl.iv, off_diff), 1), SsaType::U8(16), 1);
+    const SsaValueId next_vhi = b.Or(vl.carried[1], ld0);
+    const SsaValueId mask16 =
+        b.BitMask(b.And(b.ICmp(SsaCmpPred::kEq, ld0, vb0),
+                        b.ICmp(SsaCmpPred::kEq, ld1, vb1)),
+                  SsaType::U16());
+    const SsaValueId v_hit = EmitIfElse1(
+        b, b.ICmp(SsaCmpPred::kNe, mask16, b.ConstI(SsaType::U16(), 0)),
+        "likecnt.vchk", SsaType::Bool(),
+        [&]() -> SsaValueId {
+          const std::array<SsaValueId, 2> m_inits{mask16, b.ConstBool(false)};
+          auto mw = b.BeginWhile("likecnt.m", m_inits);
+          const SsaValueId bit16 = b.Cttz(mw.carried[0], true);
+          const SsaValueId pos = b.Add(vl.iv, b.ZExt(bit16, SsaType::I64()));
+          const SsaValueId matched = EmitIfElse1(
+              b, len_le2, "likecnt.v2", SsaType::I64(),
+              [&] { return b.ConstI64(1); },
+              [&] {
+                return EmitAffixMatch({needle.length, b.Gep(text.data, pos, 1)},
+                                      needle, false);
+              });
+          const SsaValueId ok = b.ICmp(SsaCmpPred::kNe, matched, b.ConstI64(0));
+          const std::array<SsaValueId, 2> hit_y{mw.carried[0],
+                                                b.ConstBool(true)};
+          b.BreakIf(ok, hit_y);
+          const SsaValueId rem = b.Blsr(mw.carried[0]);
+          const std::array<SsaValueId, 2> miss_y{rem, b.ConstBool(false)};
+          b.BreakIf(b.ICmp(SsaCmpPred::kEq, rem, b.ConstI(SsaType::U16(), 0)),
+                    miss_y);
+          return b.EndLoop(mw, miss_y)[1];
+        },
+        [&] { return b.ConstBool(false); });
+    const SsaValueId next_iv = b.Add(vl.iv, b.ConstI64(16), SsaCheckMode::kNuw);
+    const std::array<SsaValueId, 3> v_hit_y{b.ConstBool(true), next_vhi,
+                                            next_iv};
+    b.BreakIf(v_hit, v_hit_y);
+    const std::array<SsaValueId, 3> v_next{b.ConstBool(false), next_vhi,
+                                           next_iv};
+    const auto vout = b.EndLoop(vl, v_next);
+
+    const SsaValueId init_shi = b.ReduceOr(vout[1]);
+    const std::array<SsaType, 2> trts{SsaType::I64(), SsaType::Bool()};
+    auto tih = b.BeginIf("likecnt.vh", vout[0], trts);
+    const SsaValueId v_na =
+        b.ICmp(SsaCmpPred::kNe, b.And(init_shi, b.ConstU8(0x80)), b.ConstU8(0));
+    const std::array<SsaValueId, 2> v_res{b.ConstI64(1), v_na};
+    b.BeginElse(tih, v_res);
+    const std::array<SsaValueId, 2> t_inits{b.ConstBool(false), init_shi};
+    auto tl = b.BeginLoop(SsaRegionKind::kLoopVec, "likecnt.tail", vout[2],
+                          limit, t_inits, 1);
+    const SsaValueId c0 = b.LoadAt(text.data, tl.iv, SsaType::U8());
+    const SsaValueId c1 =
+        b.LoadAt(text.data, b.Add(tl.iv, off_diff), SsaType::U8());
+    const SsaValueId next_shi = b.Or(tl.carried[1], c0);
+    const SsaValueId t_hit = EmitIfElse1(
+        b,
+        Band(b.ICmp(SsaCmpPred::kEq, c0, b0_8),
+             b.ICmp(SsaCmpPred::kEq, c1, b1_8)),
+        "likecnt.tchk", SsaType::Bool(),
+        [&]() -> SsaValueId {
+          const SsaValueId m = EmitIfElse1(
+              b, len_le2, "likecnt.t2", SsaType::I64(),
+              [&] { return b.ConstI64(1); },
+              [&] {
+                return EmitAffixMatch(
+                    {needle.length, b.Gep(text.data, tl.iv, 1)}, needle, false);
+              });
+          return b.ICmp(SsaCmpPred::kNe, m, b.ConstI64(0));
+        },
+        [&] { return b.ConstBool(false); });
+    const std::array<SsaValueId, 2> t_hy{b.ConstBool(true), next_shi};
+    b.BreakIf(t_hit, t_hy);
+    const std::array<SsaValueId, 2> t_ny{b.ConstBool(false), next_shi};
+    const auto tout = b.EndLoop(tl, t_ny);
+    const SsaValueId t_na =
+        b.ICmp(SsaCmpPred::kNe, b.And(tout[1], b.ConstU8(0x80)), b.ConstU8(0));
+    const std::array<SsaValueId, 2> t_res{b.ZExt(tout[0], SsaType::I64()),
+                                          t_na};
+    const auto scan_res = b.EndIf(tih, t_res);
+    b.BeginElse(ih, scan_res);
+    const std::array<SsaValueId, 2> short_res{b.ConstI64(0),
+                                              b.ConstBool(false)};
+    const auto final_res = b.EndIf(ih, short_res);
+    return {final_res[0], final_res[1]};
+  }
+
+  // ---- CompiledInPhysicalView Probe (Lane-Polymorphic) --------------------
+
+  SsaValueId EmitInViewInlineKeys(SsaValueId view, SsaValueId x,
+                                  SsaValueId len) {
+    using View = CompiledInPhysicalView;
+    const uint8_t w = b.Program().insts[x].type.lanes;
+    auto word = [&](size_t byte_off) {
+      const SsaValueId v =
+          b.DescLoad(view, static_cast<uint32_t>(byte_off), SsaType::I64());
+      return w > 1U ? b.Splat(v, w) : v;
+    };
+    const SsaValueId count = word(offsetof(View, mask_or_count));
+    SsaValueId hit = b.ConstBool(false, w);
+    for (size_t k = 0; k < View::kMaxInlineKeys; ++k) {
+      SsaValueId eq =
+          Band(b.ICmp(SsaCmpPred::kULt, b.ConstI64(static_cast<int64_t>(k), w),
+                      count),
+               b.ICmp(SsaCmpPred::kEq, x,
+                      word(offsetof(View, inline_keys) + 8U * k)));
+      if (len != kInvalidSsaValue) {
+        SsaValueId kl = b.ZExt(
+            b.DescLoad(view,
+                       static_cast<uint32_t>(offsetof(View, inline_lens) + k),
+                       SsaType::U8()),
+            SsaType::I64());
+        if (w > 1U) kl = b.Splat(kl, w);
+        eq = Band(eq, b.ICmp(SsaCmpPred::kEq, len, kl));
+      }
+      hit = k == 0 ? eq : Bor(hit, eq);
+    }
+    return hit;
+  }
+
+  SsaValueId EmitInViewSmallStrings(SsaValueId view, SsaValueId len,
+                                    SsaValueId raw8) {
+    const uint8_t w = b.Program().insts[len].type.lanes;
+    const SsaValueId eight = b.ConstI64(8, w);
+    const SsaValueId sh = Sel(b.ICmp(SsaCmpPred::kULt, len, eight),
+                              b.Shl(len, b.ConstI64(3, w)), b.ConstI64(0, w));
+    const SsaValueId mask =
+        Sel(b.ICmp(SsaCmpPred::kEq, len, eight), b.ConstI64(-1, w),
+            b.Sub(b.Shl(b.ConstI64(1, w), sh), b.ConstI64(1, w)));
+    return Band(b.ICmp(SsaCmpPred::kULe, len, eight),
+                EmitInViewInlineKeys(view, b.And(raw8, mask), len));
+  }
+
+  SsaValueId EmitInViewMask64(SsaValueId view, SsaValueId x) {
+    using View = CompiledInPhysicalView;
+    const uint8_t w = b.Program().insts[x].type.lanes;
+    auto word = [&](size_t byte_off) {
+      const SsaValueId v =
+          b.DescLoad(view, static_cast<uint32_t>(byte_off), SsaType::I64());
+      return w > 1U ? b.Splat(v, w) : v;
+    };
+    const SsaValueId off = b.Sub(x, word(offsetof(View, min_val)));
+    const SsaValueId in = b.ICmp(SsaCmpPred::kULt, off, b.ConstI64(64, w));
+    const SsaValueId bits = b.LShr(word(offsetof(View, mask_or_count)),
+                                   Sel(in, off, b.ConstI64(0, w)));
+    return Band(in, b.ICmp(SsaCmpPred::kNe, b.And(bits, b.ConstI64(1, w)),
+                           b.ConstI64(0, w)));
+  }
+
+  SsaValueId EmitInViewIntHashScalar(SsaValueId view, SsaValueId x) {
+    using View = CompiledInPhysicalView;
+    const SsaValueId min_v =
+        b.DescLoad(view, offsetof(View, min_val), SsaType::I64());
+    const SsaValueId max_v =
+        b.DescLoad(view, offsetof(View, max_val), SsaType::I64());
+    const SsaValueId mask =
+        b.DescLoad(view, offsetof(View, mask_or_count), SsaType::I64());
+    const SsaValueId in =
+        b.ICmp(SsaCmpPred::kULe, b.Sub(x, min_v), b.Sub(max_v, min_v));
+    return EmitIfElse1(
+        b, in, "pin.ht", SsaType::Bool(),
+        [&]() -> SsaValueId {
+          const SsaValueId keys = b.DescLoad(view, offsetof(View, hash_keys),
+                                             SsaType::Ptr(in_alias));
+          const SsaValueId occ = b.DescLoad(view, offsetof(View, hash_occupied),
+                                            SsaType::Ptr(in_alias));
+          SsaValueId h = b.Xor(x, b.LShr(x, b.ConstI64(33)));
+          h = b.Mul(h,
+                    b.ConstI64(std::bit_cast<int64_t>(0xFF51AFD7ED558CCDULL)));
+          h = b.Mul(b.Xor(h, b.LShr(h, b.ConstI64(33))),
+                    b.ConstI64(std::bit_cast<int64_t>(0xC4CEB9FE1A85EC53ULL)));
+          h = b.Xor(h, b.LShr(h, b.ConstI64(33)));
+          const std::array<SsaValueId, 2> inits{b.And(h, mask),
+                                                b.ConstBool(false)};
+          auto wh = b.BeginWhile("pin.htl", inits);
+          const SsaValueId slot = wh.carried[0];
+          const SsaValueId has =
+              b.ICmp(SsaCmpPred::kNe, b.LoadAt(occ, slot, SsaType::U8()),
+                     b.ConstU8(0));
+          const std::array<SsaValueId, 2> miss_y{slot, b.ConstBool(false)};
+          b.BreakIf(Bnot(has), miss_y);
+          const SsaValueId eq =
+              b.ICmp(SsaCmpPred::kEq, b.LoadAt(keys, slot, SsaType::I64()), x);
+          const std::array<SsaValueId, 2> hit_y{slot, b.ConstBool(true)};
+          b.BreakIf(eq, hit_y);
+          const std::array<SsaValueId, 2> next{
+              b.And(b.Add(slot, b.ConstI64(1)), mask), b.ConstBool(false)};
+          return b.EndLoop(wh, next)[1];
+        },
+        [&] { return b.ConstBool(false); });
+  }
+
+  // ---- Scalar Descriptor & Frame Initialization Helpers -------------------
+
+  SsaValueId CallStoreNumericParts(SsaValueId hi, SsaValueId lo,
+                                   SsaValueId scale) {
+    const uint32_t sp =
+        GetCallSpec("TinylambStoreNumericParts",
+                    SsaExternalCallSpec{
+                        .name = "TinylambStoreNumericParts",
+                        .ret_type = SsaType::Ptr(arena_alias),
+                        .arg_types = {SsaType::Ptr(), SsaType::I64(),
+                                      SsaType::I64(), SsaType::I64()},
+                        .preserve_most = true,
+                        .no_sync_no_free = false,
+                        .mem_mode = 5U,
+                        .nocapture_args = {0},
+                        .noalias_outputs = true,
+                    });
+    const std::array<SsaValueId, 4> args{arena_val, hi, lo, scale};
+    return b.CallCold(sp, args);
+  }
+
+  std::vector<SsaInputBinding> LoadInputs(
+      const LambScalar& program, SsaValueId inputs_ptr,
+      span<const uint32_t> sources,
+      span<const LambScalar::DecimalInput> dec_specs, bool defer_in_ptrs,
+      bool hoist_nonnull, span<const uint8_t> needed = {},
+      size_t out_slot = SIZE_MAX) {
+    std::vector<SsaInputBinding> cols;
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
+      const auto& inst = program.code[id];
+      if (inst.kind != LK::kInput) continue;
+      if (inst.lhs >= cols.size()) cols.resize(inst.lhs + 1U);
+      if (!sources.empty() && sources[id] != 0U) continue;
+      if (cols[inst.lhs].data != kInvalidSsaValue ||
+          cols[inst.lhs].inputs_base != kInvalidSsaValue) {
+        continue;
+      }
+      const auto dec = inst.lhs < dec_specs.size() ? dec_specs[inst.lhs]
+                                                   : LambScalar::DecimalInput{};
+      if (defer_in_ptrs) {
+        cols[inst.lhs] = {.data = kInvalidSsaValue,
+                          .bitmap = kInvalidSsaValue,
+                          .inputs_base = inputs_ptr,
+                          .col_idx = inst.lhs,
+                          .is_slice = LambScalar::SliceInput(inst.type),
+                          .decimal = dec,
+                          .out_slot = out_slot};
+      } else {
+        const uint64_t base = uint64_t{inst.lhs} * 2U;
+        const SsaValueId data =
+            b.LoadAt(inputs_ptr, b.ConstI64(static_cast<int64_t>(base)),
+                     SsaType::Ptr(in_alias));
+        const SsaValueId bm =
+            hoist_nonnull
+                ? kInvalidSsaValue
+                : b.LoadAt(inputs_ptr,
+                           b.ConstI64(static_cast<int64_t>(base + 1U)),
+                           SsaType::Ptr(in_alias));
+        cols[inst.lhs] = {.data = data,
+                          .bitmap = bm,
+                          .inputs_base = kInvalidSsaValue,
+                          .col_idx = inst.lhs,
+                          .is_slice = LambScalar::SliceInput(inst.type),
+                          .decimal = dec,
+                          .out_slot = SIZE_MAX};
+      }
+    }
+    return cols;
+  }
+
+  std::vector<SsaValueId> InitImmStrGlobals(const LambScalar& program,
+                                            span<const uint8_t> needed = {}) {
+    std::vector<SsaValueId> out;
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
+      const auto& inst = program.code[id];
+      if (inst.kind != LK::kImm || !LambScalar::SliceInput(inst.type)) continue;
+      if (out.empty()) out.assign(program.code.size(), kInvalidSsaValue);
+      const std::string_view text = program.ImmText(inst);
+      std::vector<uint8_t> buf(sizeof(int64_t) + text.size(), 0U);
+      const auto len = static_cast<int64_t>(text.size());
+      std::memcpy(buf.data(), &len, sizeof(len));
+      if (!text.empty()) {
+        std::memcpy(buf.data() + sizeof(len), text.data(), text.size());
+      }
+      const uint32_t tid =
+          b.AddConstTableBytes("lamb.imm.str", std::move(buf), in_alias);
+      out[id] = b.ConstTablePtr(tid, in_alias);
+    }
+    return out;
+  }
+
+  std::vector<SsaHoistedNumLit> InitHoistedNumLits(
+      const LambScalar& program, SsaValueId lits,
+      span<const uint8_t> needed = {}) {
+    std::vector<SsaHoistedNumLit> out;
+    if (lits == kInvalidSsaValue) return out;
+    std::unordered_map<uint32_t, SsaHoistedNumLit> by_slot;
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
+      const auto& inst = program.code[id];
+      if (inst.kind != LK::kFrameSlot || inst.type != VT::kNumeric ||
+          program.MaskOf(id) != LambScalar::kRootMask) {
+        continue;
+      }
+      if (out.empty()) out.resize(program.code.size());
+      auto [it, fresh] = by_slot.try_emplace(inst.lhs);
+      if (fresh) {
+        const SsaValueId off = b.LoadAt(
+            lits, b.ConstI64(static_cast<int64_t>(inst.lhs)), SsaType::I64());
+        const SsaValueId body = b.Gep(lits, off, 8);
+        const SsaValueId hi = b.LoadAt(body, b.ConstI64(0), SsaType::I64());
+        const SsaValueId lo = b.LoadAt(body, b.ConstI64(1), SsaType::I64());
+        const SsaValueId sc = b.LoadAt(body, b.ConstI64(2), SsaType::I64());
+        const SsaValueId v128 = EmitPackI128(b, lo, hi);
+        const SsaValueId bad =
+            b.ICmp(SsaCmpPred::kULt, b.ConstI64(Numeric128::kMaxScale), sc);
+        it->second = {v128, sc, bad};
+      }
+      out[id] = it->second;
+    }
+    return out;
+  }
+
+  SsaDerivedBinding UnpackDivMagic(SsaValueId lits, uint64_t off) {
+    const SsaValueId w0 =
+        b.LoadAt(lits, b.ConstI64(static_cast<int64_t>(off)), SsaType::I64());
+    const SsaValueId w1 = b.LoadAt(
+        lits, b.ConstI64(static_cast<int64_t>(off + 1U)), SsaType::I64());
+    SsaDerivedBinding db;
+    db.w0 = w0;
+    db.w1 = w1;
+    db.shift = b.And(w1, b.ConstI64(LambScalar::kDivMagicShiftMask));
+    if (!dm_normal_only && defer_div_magic && simd_width == 0U) {
+      constexpr uint64_t kSpecialMask = LambScalar::kDivMagicErrMask |
+                                        LambScalar::kDivMagicPosOne |
+                                        LambScalar::kDivMagicNegOne;
+      EmitBailIf(
+          b,
+          b.ICmp(SsaCmpPred::kNe,
+                 b.And(w1, b.ConstI64(std::bit_cast<int64_t>(kSpecialMask))),
+                 b.ConstI64(0)),
+          bail_ret);
+      db.is_zero = b.ConstBool(false);
+      db.is_err_replay = b.ConstBool(false);
+      db.is_pos1 = b.ConstBool(false);
+      db.is_neg1 = b.ConstBool(false);
+    } else if (!dm_normal_only) {
+      const SsaValueId et = b.And(w1, b.ConstI64(LambScalar::kDivMagicErrMask));
+      db.is_zero = b.ICmp(
+          SsaCmpPred::kEq, et,
+          b.ConstI64(static_cast<int64_t>(uint64_t{LambScalar::kDerivedErrSql}
+                                          << LambScalar::kDivMagicErrShift)));
+      db.is_err_replay =
+          Band(b.ICmp(SsaCmpPred::kNe, et, b.ConstI64(0)), Bnot(db.is_zero));
+      db.is_pos1 = b.ICmp(SsaCmpPred::kNe,
+                          b.And(w1, b.ConstI64(LambScalar::kDivMagicPosOne)),
+                          b.ConstI64(0));
+      db.is_neg1 = b.ICmp(SsaCmpPred::kNe,
+                          b.And(w1, b.ConstI64(LambScalar::kDivMagicNegOne)),
+                          b.ConstI64(0));
+    } else {
+      db.is_zero = b.ConstBool(false);
+      db.is_err_replay = b.ConstBool(false);
+      db.is_pos1 = b.ConstBool(false);
+      db.is_neg1 = b.ConstBool(false);
+    }
+    db.is_add =
+        b.ICmp(SsaCmpPred::kNe, b.And(w1, b.ConstI64(LambScalar::kDivMagicAdd)),
+               b.ConstI64(0));
+    db.is_sub =
+        b.ICmp(SsaCmpPred::kNe, b.And(w1, b.ConstI64(LambScalar::kDivMagicSub)),
+               b.ConstI64(0));
+    db.is_pow2 = Band(
+        b.ICmp(SsaCmpPred::kNe,
+               b.And(w1, b.ConstI64(LambScalar::kDivMagicPow2)), b.ConstI64(0)),
+        b.ICmp(SsaCmpPred::kULe, db.shift, b.ConstI64(62)));
+    return db;
+  }
+
+  SsaDerivedMap InitDerived(const LambScalar& program, SsaValueId literals,
+                            span<const uint8_t> needed = {}) {
+    SsaDerivedMap out;
+    if (program.num_derived == 0U || literals == kInvalidSsaValue) return out;
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
+      const auto& inst = program.code[id];
+      if (inst.kind != LK::kDerivedFrame) continue;
+      const DK dk = inst.GetDerivedKind();
+      const uint64_t key = LambScalar::DerivedUseKey(dk, inst.rhs);
+      if (out.contains(key)) continue;
+      const uint64_t off = program.DerivedWordOffset(inst.lhs);
+      if (dk == DK::kSliceHeader8) {
+        const SsaValueId slot =
+            b.Gep(literals, b.ConstI64(static_cast<int64_t>(off)), 8);
+        out.emplace(key, SsaDerivedBinding{.w0 = slot, .w1 = literals});
+      } else if (dk == DK::kDivMagicI64) {
+        if (defer_div_magic) {
+          out.emplace(key, SsaDerivedBinding{.w0 = kInvalidSsaValue,
+                                             .w1 = literals,
+                                             .lazy_off = off});
+        } else {
+          out.emplace(key, UnpackDivMagic(literals, off));
+        }
+      } else if (dk == DK::kInSetDesc) {
+        bool is_str_set = false;
+        for (const auto& ci : program.code) {
+          if (ci.kind == LK::kInSet && ci.rhs == inst.rhs &&
+              program.code[ci.lhs].type == VT::kVarChar) {
+            is_str_set = true;
+            break;
+          }
+        }
+        if ((total_in_sets <= 1U && !is_str_set) ||
+            (simd_width >= 2U && total_in_sets <= kMaxSimdInSets)) {
+          const SsaValueId w0 =
+              b.LoadAt(literals, b.ConstI64(static_cast<int64_t>(off)),
+                       SsaType::Ptr(in_alias));
+          const SsaValueId w1 =
+              b.LoadAt(literals, b.ConstI64(static_cast<int64_t>(off + 1U)),
+                       SsaType::I64());
+          SsaDerivedBinding db{.w0 = w0, .w1 = w1};
+          const uint32_t view_sp = GetCallSpec(
+              "TinylambInSetView", SsaExternalCallSpec{
+                                       .name = "TinylambInSetView",
+                                       .ret_type = SsaType::Ptr(in_alias),
+                                       .arg_types = {SsaType::Ptr()},
+                                       .preserve_most = true,
+                                       .readonly = true,
+                                       .no_sync_no_free = true,
+                                       .mem_mode = 1U,
+                                   });
+          const std::array<SsaValueId, 1> vargs{w0};
+          if (derived_err_free) {
+            db.in_view = b.CallCold(view_sp, vargs);
+          } else {
+            const SsaValueId valid = Band(
+                b.ICmp(SsaCmpPred::kEq, w1, b.ConstI64(0)), b.IsNotNullPtr(w0));
+            db.in_view = EmitIfElse1(
+                b, valid, "inview", SsaType::Ptr(in_alias),
+                [&] { return b.CallCold(view_sp, vargs); },
+                [&] { return NullPtr(in_alias); });
+          }
+          out.emplace(key, db);
+        } else {
+          SsaDerivedBinding db{};
+          db.lazy_off = off;
+          out.emplace(key, db);
+        }
+      } else {
+        const SsaValueId w0 = b.LoadAt(
+            literals, b.ConstI64(static_cast<int64_t>(off)), SsaType::I64());
+        const SsaValueId w1 =
+            b.LoadAt(literals, b.ConstI64(static_cast<int64_t>(off + 1U)),
+                     SsaType::I64());
+        out.emplace(key, SsaDerivedBinding{.w0 = w0, .w1 = w1});
+      }
+    }
+    return out;
+  }
+
+  // ---- Complete Scalar `LambScalar` DAG Evaluator -------------------------
+
+  struct EvalScalarArgs {
+    const LambScalar& program;
+    span<const SsaInputBinding> cols;
+    SsaValueId literals{kInvalidSsaValue};
+    const SsaDerivedMap& derived;
+    span<const SsaValueId> imm_str_globals{};
+    span<const SsaHoistedNumLit> hoisted_num_lits{};
+    SsaValueId physical{kInvalidSsaValue};
+    span<const SsaExprVal> cached{};
+    span<const uint8_t> hoist{};
+    const SsaExprLane* decoded{nullptr};
+    std::function<SsaExprLane(uint8_t, SsaValueId*)> decode_packed_col{};
+    span<const uint8_t> input_columns{};
+    SsaValueId invalid_code{kInvalidSsaValue};
+    span<const SsaExprVal> passing{};
+    span<const uint32_t> sources{};
+    SsaValueId* arena_dirty{nullptr};
+    SsaValueId* err_io{nullptr};
+    bool assume_nonnull{false};
+    const StageOptResult* opt{nullptr};
+    span<const std::pair<SsaValueId, SsaValueId>> blk_bm_words{};
+    span<const uint8_t> needed{};
+    span<const size_t> only_roots{};
+    span<const SsaValueId> col_rows{};
+    size_t lit_out_slot{SIZE_MAX};
+  };
+
+  std::vector<SsaExprVal> EvaluateScalar(const EvalScalarArgs& a) {
+    const LambScalar& program = a.program;
+    auto has_call_prog = [](const LambScalar& p) {
+      for (size_t i = 0; i < p.code.size(); ++i) {
+        const auto& ins = p.code[i];
+        if ((ins.kind == LK::kCallBuiltin &&
+             !p.IsInlineBuiltin(static_cast<uint32_t>(i))) ||
+            ins.kind == LK::kInSet || ins.type == VT::kNumeric ||
+            LambScalar::SliceInput(ins.type)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto literal_like = [](const LambScalar& p, const LambScalar::Inst& ins) {
+      return ins.kind == LK::kBinary && LambScalar::IsLike(ins.op) &&
+             p.code[ins.rhs].kind == LK::kFrameSlot;
+    };
+    auto const_shift_width = [&](uint32_t rhs_id) -> std::optional<uint64_t> {
+      if (a.opt == nullptr) return std::nullopt;
+      const auto& ri = program.code[rhs_id];
+      if (ri.kind != LK::kImm || ri.type != VT::kInt64) return std::nullopt;
+      const int64_t v = program.imm_words[ri.lhs];
+      if (v < 0 || v >= 64) return std::nullopt;
+      return static_cast<uint64_t>(v);
+    };
+
+    const SsaValueId bfalse = b.ConstBool(false);
+    const SsaValueId btrue = b.ConstBool(true);
+    const SsaValueId z64 = b.ConstI64(0);
+    const SsaValueId z128 = b.ConstI(SsaType::I128(), 0);
+    const SsaValueId nptr = NullPtr();
+
+    const bool prog_calls = has_call_prog(program);
+    const bool has_sc = program.HasShortCircuit();
+    SsaValueId uncaught_error = bfalse;
+    const auto meta =
+        prog_calls ? program.Analyze() : std::vector<LambScalar::InstMeta>{};
+    std::vector<uint8_t> is_root;
+    if (!program.outputs.empty() && prog_calls) {
+      is_root.assign(program.code.size(), 0);
+      for (const uint32_t r : program.outputs) is_root[r] = 1;
+    }
+    auto note_uncaught = [&](size_t id, SsaValueId err) {
+      if (!has_sc || (!is_root.empty() && is_root[id] != 0U)) {
+        uncaught_error = Bor(uncaught_error, err);
+      }
+    };
+    auto raw_literal = [&](uint32_t operand) {
+      return LambScalar::IsLiteralLeaf(program.code[operand].kind) &&
+             (meta.empty() || !meta[operand].NeedsSliceDesc());
+    };
+    SsaValueId runtime_failure = bfalse;
+    const bool bail_early = in_shared_slice && a.hoist.empty();
+    const bool bail_errors =
+        bail_early && std::ranges::none_of(program.code, [](const auto& ins) {
+          return LambScalar::HandlesError(ins.kind);
+        });
+    auto note_runtime_failure = [&](SsaValueId bad) {
+      if (bail_early) {
+        EmitBailIf(b, bad, bail_ret);
+      } else {
+        runtime_failure = Bor(runtime_failure, bad);
+      }
+    };
+    auto note_call_status = [&](SsaValueId code,
+                                SsaValueId child_failed) -> SsaValueId {
+      if (bail_errors) {
+        note_runtime_failure(b.ICmp(SsaCmpPred::kULt,
+                                    b.Sub(code, b.ConstI64(1)), b.ConstI64(2)));
+        return child_failed;
+      }
+      note_runtime_failure(b.ICmp(SsaCmpPred::kEq, code, b.ConstI64(2)));
+      return Bor(child_failed, b.ICmp(SsaCmpPred::kEq, code, b.ConstI64(1)));
+    };
+    SsaValueId pure_replay = bfalse;
+    const size_t count = a.hoist.empty() ? program.code.size() : a.hoist.size();
+
+    // E12 concat fusion & deferred numeric leaf tracking.
+    std::vector<uint32_t> use_counts;
+    std::vector<uint8_t> fused_inner_concat;
+    std::vector<uint8_t> defer_num_leaf;
+    if (a.hoist.empty()) {
+      const bool has_concat =
+          std::ranges::any_of(program.code, [](const auto& ins) {
+            return ins.kind == LK::kCallBuiltin && ins.builtin == SF::kConcat &&
+                   ins.arity == 2U;
+          });
+      const bool can_defer_num_leaf =
+          a.err_io == nullptr && !is_any_agg && defer_num_lits &&
+          std::ranges::any_of(program.code, [](const auto& ins) {
+            return ins.kind == LK::kInput && ins.type == VT::kNumeric;
+          });
+      if (has_concat || can_defer_num_leaf) {
+        use_counts.assign(count, 0U);
+        if (program.outputs.empty()) {
+          use_counts[count - 1U] += 2U;
+        } else {
+          for (const uint32_t r : program.outputs) use_counts[r] += 2U;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+          program.ForEachOperand(
+              i, [&](uint32_t c, LambScalar::Mask) { ++use_counts[c]; });
+        }
+      }
+      if (can_defer_num_leaf) {
+        defer_num_leaf.assign(count, 0U);
+        for (uint32_t i = 0; i < count; ++i) {
+          const auto& ui = program.code[i];
+          if (ui.kind != LK::kBinary || ui.type != VT::kNumeric ||
+              (ui.op != BO::kAdd && ui.op != BO::kSubtract &&
+               ui.op != BO::kMultiply)) {
+            continue;
+          }
+          const auto& li = program.code[ui.lhs];
+          if (li.kind == LK::kInput && li.type == VT::kNumeric &&
+              use_counts[ui.lhs] == 1U && ui.lhs != ui.rhs &&
+              ui.rhs > ui.lhs + 1U &&
+              program.MaskOf(i) == program.MaskOf(ui.lhs)) {
+            defer_num_leaf[ui.lhs] = 1U;
+          }
+        }
+      }
+      if (has_concat) {
+        fused_inner_concat.assign(count, 0U);
+        for (uint32_t i = 0; i < count; ++i) {
+          const auto& oc = program.code[i];
+          if (oc.kind != LK::kCallBuiltin || oc.builtin != SF::kConcat ||
+              oc.arity != 2U || fused_inner_concat[i] != 0U) {
+            continue;
+          }
+          const auto& ic = program.code[oc.lhs];
+          if (ic.kind == LK::kCallBuiltin && ic.builtin == SF::kConcat &&
+              ic.arity == 2U && use_counts[oc.lhs] == 1U &&
+              fused_inner_concat[oc.lhs] == 0U &&
+              fused_inner_concat[oc.rhs] == 0U &&
+              fused_inner_concat[ic.lhs] == 0U &&
+              fused_inner_concat[ic.rhs] == 0U &&
+              program.MaskOf(i) == program.MaskOf(oc.lhs) &&
+              ic.type == oc.type && program.code[oc.rhs].type == oc.type) {
+            fused_inner_concat[oc.lhs] = 1U;
+          }
+        }
+      }
+    }
+
+    SsaCivilCache civil_cache;
+    std::vector<SsaExprVal> values;
+    values.reserve(count);
+    std::vector<SsaValueId> mask_vals(program.masks.empty() ? 0 : count,
+                                      kInvalidSsaValue);
+    auto mask_of = [&](size_t id) -> SsaValueId {
+      const uint32_t m = program.MaskOf(id);
+      return m == LambScalar::kRootMask ? btrue : mask_vals[m - 1U];
+    };
+    SsaValueId dyn_invalid_code = a.invalid_code;
+    std::array<SsaExprLane, kMaxJitCols> lazy_decoded{};
+    std::array<uint8_t, kMaxJitCols> lazy_decoded_ok{};
+    auto call_active = [&](SsaValueId missing_arg,
+                           SsaValueId child_failed) -> SsaValueId {
+      SsaValueId act =
+          Band(mask_of(values.size()),
+               Bnot(Bor(missing_arg, Bor(child_failed, uncaught_error))));
+      act = Band(act, Bnot(runtime_failure));
+      if (dyn_invalid_code != kInvalidSsaValue) {
+        act = Band(act, Bnot(dyn_invalid_code));
+      }
+      return act;
+    };
+    auto mark_arena_dirty = [&](SsaValueId act) {
+      if (a.arena_dirty != nullptr) *a.arena_dirty = Bor(*a.arena_dirty, act);
+    };
+    auto clamp_scale_6 = [&](SsaValueId sc) {
+      return Sel(
+          b.ICmp(SsaCmpPred::kULe, sc, b.ConstI64(Numeric128::kMaxScale)), sc,
+          b.ConstI64(63));
+    };
+    auto unpack_dec_args = [&](const SsaDecReg& d)
+        -> std::tuple<SsaValueId, SsaValueId, SsaValueId> {
+      if (d.i128_val == kInvalidSsaValue) return {z64, z64, z64};
+      const auto [lo, hi] = EmitUnpackI128(b, d.i128_val);
+      return {hi, lo, clamp_scale_6(d.scale_i64)};
+    };
+    auto load_num128 =
+        [&](SsaValueId ptr) -> std::pair<SsaValueId, SsaValueId> {
+      const SsaValueId hi = b.Load(ptr, SsaType::I64());
+      const SsaValueId lo =
+          b.Load(b.Gep(ptr, b.ConstI64(8), 1), SsaType::I64());
+      const SsaValueId sc = b.ZExt(
+          b.Load(b.Gep(ptr, b.ConstI64(16), 1), SsaType::U8()), SsaType::I64());
+      return {EmitPackI128(b, lo, hi), sc};
+    };
+    auto unpack_ptr_dec = [&](SsaValueId ptr_val, SsaValueId code_val,
+                              std::string tag) -> SsaDecReg {
+      const SsaValueId is_ok =
+          Band(b.ICmp(SsaCmpPred::kEq, code_val, z64), b.IsNotNullPtr(ptr_val));
+      const std::array<SsaType, 2> rts{SsaType::I128(), SsaType::I64()};
+      auto ih = b.BeginIf(std::move(tag), is_ok, rts, SsaBranchHint::kLikely);
+      const auto [rv128, rsc64] = load_num128(ptr_val);
+      const std::array<SsaValueId, 2> ok_y{rv128, rsc64};
+      b.BeginElse(ih, ok_y);
+      const std::array<SsaValueId, 2> bad_y{z128, z64};
+      const auto res = b.EndIf(ih, bad_y);
+      return {.i128_val = res[0],
+              .scale_i64 = res[1],
+              .arena_ptr = Sel(is_ok, ptr_val, NullPtr(arena_alias))};
+    };
+    auto read_numeric_leaf =
+        [&](SsaValueId base, SsaValueId index,
+            SsaValueId missing) -> std::pair<SsaExprLane, SsaDecReg> {
+      const SsaValueId active = call_active(missing, bfalse);
+      const uint32_t nl_sp = GetCallSpec(
+          "TinylambReadNumericLeaf",
+          SsaExternalCallSpec{
+              .name = "TinylambReadNumericLeaf",
+              .ret_type = SsaType::Ptr(arena_alias),
+              .arg_types = {SsaType::Ptr(), SsaType::Ptr(), SsaType::I64()},
+              .preserve_most = true,
+              .no_sync_no_free = false,
+              .readonly_args = {1},
+              .mem_mode = 4U,
+              .nocapture_args = {0},
+              .noalias_outputs = true,
+          });
+      if (a.err_io == nullptr) {
+        const std::array<SsaType, 2> rts{SsaType::I128(), SsaType::I64()};
+        auto ih = b.BeginIf("numeric_leaf", active, rts);
+        const std::array<SsaValueId, 3> nl_args{arena_val, base, index};
+        const SsaValueId num_ptr = b.CallCold(nl_sp, nl_args);
+        EmitBailIf(b, b.IsNullPtr(num_ptr), bail_ret);
+        const auto [v128, sc] = load_num128(num_ptr);
+        const std::array<SsaValueId, 2> ok_y{v128, sc};
+        b.BeginElse(ih, ok_y);
+        const std::array<SsaValueId, 2> skip_y{z128, z64};
+        const auto res = b.EndIf(ih, skip_y);
+        return {{z64, missing, false},
+                {.i128_val = res[0], .scale_i64 = res[1]}};
+      }
+      const std::array<SsaType, 3> rts{SsaType::Bool(), SsaType::I128(),
+                                       SsaType::I64()};
+      auto ih = b.BeginIf("numeric_leaf", active, rts);
+      const std::array<SsaValueId, 3> nl_args{arena_val, base, index};
+      const SsaValueId num_ptr = b.CallCold(nl_sp, nl_args);
+      auto ok_if = b.BeginIf("numeric_leaf.ok", b.IsNotNullPtr(num_ptr), rts,
+                             SsaBranchHint::kLikely);
+      const auto [v128, sc] = load_num128(num_ptr);
+      const std::array<SsaValueId, 3> ok_y{bfalse, v128, sc};
+      b.BeginElse(ok_if, ok_y);
+      const std::array<SsaValueId, 3> fail_y{btrue, z128, z64};
+      const auto ld_res = b.EndIf(ok_if, fail_y);
+      b.BeginElse(ih, ld_res);
+      const std::array<SsaValueId, 3> skip_y{bfalse, z128, z64};
+      const auto res = b.EndIf(ih, skip_y);
+      runtime_failure = Bor(runtime_failure, res[0]);
+      return {{z64, Bor(missing, res[0]), false},
+              {.i128_val = res[1], .scale_i64 = res[2]}};
+    };
+
+    auto emit_dec_to_double = [&](const SsaDecReg& dreg,
+                                  SsaValueId skip) -> SsaValueId {
+      const SsaValueId lo = dreg.i64_val != kInvalidSsaValue
+                                ? dreg.i64_val
+                                : b.Trunc(dreg.i128_val, SsaType::I64());
+      const SsaValueId hi = b.Trunc(
+          b.LShr(dreg.i128_val, b.ConstI(SsaType::I128(), 64)), SsaType::I64());
+      const SsaValueId fits64 =
+          dreg.i64_val != kInvalidSsaValue
+              ? btrue
+              : b.ICmp(SsaCmpPred::kEq, hi, b.AShr(lo, b.ConstI64(63)));
+      constexpr int64_t kHalf54 = int64_t{1} << 53U;
+      constexpr int64_t kSpan54 = int64_t{1} << 54U;
+      const SsaValueId in_53 =
+          b.ICmp(SsaCmpPred::kULe, b.Add(lo, b.ConstI64(kHalf54)),
+                 b.ConstI64(kSpan54));
+      const bool static_sc = dreg.static_scale.has_value();
+      const SsaValueId sc_ok =
+          static_sc ? (*dreg.static_scale <= 22U ? btrue : bfalse)
+                    : b.ICmp(SsaCmpPred::kULe, dreg.scale_i64, b.ConstI64(22));
+      const SsaValueId fast = b.LOr(skip, b.LAnd(b.LAnd(fits64, in_53), sc_ok));
+      auto call_slow = [&]() -> SsaValueId {
+        const uint32_t sp = GetCallSpec(
+            "TinylambNumericToDouble",
+            SsaExternalCallSpec{
+                .name = "TinylambNumericToDouble",
+                .ret_type = SsaType::F64(),
+                .arg_types = {SsaType::I64(), SsaType::I64(), SsaType::I64()},
+                .preserve_most = true,
+                .readonly = true,
+                .no_sync_no_free = true,
+                .mem_mode = 1U,
+            });
+        const std::array<SsaValueId, 3> args{hi, lo, dreg.scale_i64};
+        return b.CallCold(sp, args);
+      };
+      if (IsConstFalse(b.Program(), fast)) return call_slow();
+      return EmitIfElse1(
+          b, fast, "dec2dbl", SsaType::F64(),
+          [&]() -> SsaValueId {
+            const SsaValueId df = b.SIToFP(Sel(skip, z64, lo), SsaType::F64());
+            if (static_sc) {
+              if (*dreg.static_scale == 0U || *dreg.static_scale > 22U) {
+                return df;
+              }
+              double p10 = 1.0;
+              for (uint8_t k = 0; k < *dreg.static_scale; ++k) p10 *= 10.0;
+              return b.FDiv(df, b.ConstF64(p10));
+            }
+            return b.FDiv(df, LoadPow10F64(Sel(skip, z64, dreg.scale_i64)));
+          },
+          call_slow, SsaBranchHint::kLikely);
+    };
+
+    const SsaValueId num_bound =
+        EmitConstI128(b, Pow10U128(Numeric128::kMaxPrecision));
+
+    auto align_i128_pair = [&](SsaValueId lv, SsaValueId lsc, SsaValueId rv,
+                               SsaValueId rsc) -> std::array<SsaValueId, 4> {
+      const SsaValueId l_ge_r = b.ICmp(SsaCmpPred::kUGe, lsc, rsc);
+      const SsaValueId common = Sel(l_ge_r, lsc, rsc);
+      const SsaValueId diff = Sel(l_ge_r, b.Sub(lsc, rsc), b.Sub(rsc, lsc));
+      const SsaValueId small_diff =
+          b.ICmp(SsaCmpPred::kULe, diff, b.ConstI64(18));
+      const std::array<SsaType, 3> rts{SsaType::Bool(), SsaType::I128(),
+                                       SsaType::I128()};
+      auto ih = b.BeginIf("num.align", small_diff, rts);
+      const SsaValueId fac = b.ZExt(LoadPow10I64(diff), SsaType::I128());
+      const SsaValueId target = Sel(l_ge_r, rv, lv);
+      const SsaValueId t_ext =
+          b.SExt(b.Trunc(target, SsaType::I64()), SsaType::I128());
+      const SsaValueId prod = b.Mul(t_ext, fac, SsaCheckMode::kNsw);
+      const SsaValueId ok = b.ICmp(SsaCmpPred::kEq, t_ext, target);
+      const SsaValueId al = Sel(l_ge_r, lv, prod);
+      const SsaValueId ar = Sel(l_ge_r, prod, rv);
+      const std::array<SsaValueId, 3> ok_y{ok, al, ar};
+      b.BeginElse(ih, ok_y);
+      const std::array<SsaValueId, 3> bad_y{bfalse, lv, rv};
+      const auto res = b.EndIf(ih, bad_y);
+      return {res[0], res[1], res[2], common};
+    };
+
+    auto try_div_mod_magic =
+        [&](bool is_mod, uint32_t lhs_id, uint32_t rhs_id,
+            const SsaExprLane& lv, const SsaExprLane& rv, SsaValueId* err_out,
+            SsaValueId* replay_out) -> std::optional<SsaExprLane> {
+      const auto& li = program.code[lhs_id];
+      const auto& ri = program.code[rhs_id];
+      if (li.type != VT::kInt64 || ri.type != VT::kInt64) return std::nullopt;
+      const SsaValueId en = Bor(lv.is_null, rv.is_null);
+      const SsaValueId nn = Bnot(en);
+      if (ri.kind == LK::kImm) {
+        const ScalarInstFacts* lf =
+            (a.opt != nullptr && lhs_id < a.opt->facts.size())
+                ? &a.opt->facts[lhs_id]
+                : nullptr;
+        const bool lhs_nn = lf != nullptr && lf->range_strength != FS::kNone &&
+                            !lf->int_range.is_empty && lf->int_range.lo >= 0;
+        const bool lhs_i32 = lf != nullptr && lf->narrow_signed_bits > 0 &&
+                             lf->narrow_signed_bits <= 32 &&
+                             lf->range_strength == FS::kProven;
+        return EmitDivModByImm(is_mod, program.imm_words[ri.lhs], lv, en,
+                               lhs_nn, lhs_i32, err_out);
+      }
+      if (ri.kind == LK::kFrameSlot) {
+        const auto it =
+            a.derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
+        if (it == a.derived.end()) return std::nullopt;
+        const SsaDerivedBinding dm =
+            it->second.w0 != kInvalidSsaValue
+                ? it->second
+                : UnpackDivMagic(it->second.w1, it->second.lazy_off);
+        SsaValueId q = b.SignedMulHi64(lv.bits, dm.w0);
+        q = Sel(dm.is_add, b.Add(q, lv.bits), q);
+        q = Sel(dm.is_sub, b.Sub(q, lv.bits), q);
+        q = b.AShr(q, dm.shift);
+        q = b.Add(q, b.LShr(q, b.ConstI64(63)));
+        q = Sel(dm.is_pos1, lv.bits, q);
+        q = Sel(dm.is_neg1, b.Neg(lv.bits), q);
+        const SsaValueId neg1_ovf = Band(
+            dm.is_neg1, b.ICmp(SsaCmpPred::kEq, lv.bits, b.ConstI64(kI64Min)));
+        *err_out = Band(nn, Bor(dm.is_zero, neg1_ovf));
+        if (replay_out != nullptr) *replay_out = Band(nn, dm.is_err_replay);
+        return SsaExprLane{is_mod ? b.Sub(lv.bits, b.Mul(q, rv.bits)) : q, en,
+                           false};
+      }
+      return std::nullopt;
+    };
+
+    for (size_t id = 0; id < count; ++id) {
+      if (!a.needed.empty() && a.needed[id] == 0U) {
+        values.push_back({{z64, bfalse, false}, bfalse});
+        continue;
+      }
+      if (!a.hoist.empty() && a.hoist[id] == 0U) {
+        values.push_back({});
+        continue;
+      }
+      if (id < a.cached.size() && a.cached[id].failed != kInvalidSsaValue) {
+        values.push_back(a.cached[id]);
+        note_uncaught(id, a.cached[id].failed);
+        continue;
+      }
+      const auto& inst = program.code[id];
+      if (!fused_inner_concat.empty() && fused_inner_concat[id] != 0U) {
+        values.push_back({});
+        continue;
+      }
+      if (!a.sources.empty() && a.sources[values.size()] != 0U) {
+        values.push_back(a.passing[a.sources[values.size()] - 1U]);
+        continue;
+      }
+
+      SsaExprLane value{z64, bfalse, false};
+      SsaValueId failed = bfalse;
+      SsaDecReg dec{};
+      std::optional<Proven<IntRange>> range;
+      bool date_in_range = false;
+
+      auto apply_nullif = [&] {
+        const SsaValueId eq =
+            Band(Bnot(value.is_null), b.ICmp(SsaCmpPred::kNe, value.bits, z64));
+        value = values[inst.lhs].value;
+        value.is_null = Bor(value.is_null, eq);
+        dec = values[inst.lhs].dec;
+      };
+      auto push_res = [&](SsaExprLane v, SsaValueId f, SsaDecReg d = {}) {
+        note_uncaught(id, f);
+        values.push_back({v, f, d});
+      };
+      auto abs_i128 = [&](SsaValueId v) {
+        return Sel(b.ICmp(SsaCmpPred::kSLt, v, z128), b.Neg(v), v);
+      };
+
+      const bool two_args = inst.kind == LK::kBinary ||
+                            inst.kind == LK::kNullIf ||
+                            (inst.kind == LK::kCallBuiltin && inst.arity == 2U);
+      if ((two_args || inst.kind == LK::kUnary ||
+           LambScalar::IsCast(inst.kind) || inst.kind == LK::kCallBuiltin) &&
+          program.code[inst.lhs].type != VT::kVarChar &&
+          (inst.type == VT::kNumeric ||
+           program.code[inst.lhs].type == VT::kNumeric ||
+           (two_args && program.code[inst.rhs].type == VT::kNumeric))) {
+        const auto& left = values[inst.lhs];
+        const auto& right = two_args ? values[inst.rhs] : left;
+        const SsaValueId child_failed = Bor(left.failed, right.failed);
+        const ValueType l_ty = program.code[inst.lhs].type;
+        const ValueType r_ty =
+            two_args ? program.code[inst.rhs].type : VT::kNull;
+        auto finish_cast_valid = [&](SsaValueId valid, SsaDecReg d) {
+          const SsaValueId inv = Band(Bnot(left.value.is_null), Bnot(valid));
+          const bool safe = inst.kind == LK::kSafeCast;
+          push_res(
+              {z64, safe ? Bor(left.value.is_null, inv) : left.value.is_null,
+               false},
+              safe ? left.failed : Bor(left.failed, inv), d);
+        };
+        auto call_num_reg =
+            [&](bool arith, SsaValueId meta_w, SsaValueId lh, SsaValueId ll,
+                SsaValueId rh,
+                SsaValueId rl) -> std::pair<SsaValueId, SsaValueId> {
+          const uint32_t sp = GetCallSpec(
+              arith ? "TinylambNumericOpRegsArith" : "TinylambNumericOpRegs",
+              SsaExternalCallSpec{
+                  .name = arith ? "TinylambNumericOpRegsArith"
+                                : "TinylambNumericOpRegs",
+                  .ret_type =
+                      arith ? SsaType::Ptr(arena_alias) : SsaType::I64(),
+                  .arg_types = {SsaType::I64(), SsaType::I64(), SsaType::I64(),
+                                SsaType::I64(), SsaType::I64(), SsaType::Ptr()},
+                  .preserve_most = true,
+                  .no_sync_no_free = false,
+                  .ret_type2 = SsaType::I64(),
+                  .mem_mode = arith ? uint8_t{5} : uint8_t{4},
+                  .nocapture_args = {5},
+                  .noalias_outputs = true,
+              });
+          const std::array<SsaValueId, 6> args{meta_w, lh, ll,
+                                               rh,     rl, arena_val};
+          return b.CallCold2(sp, args);
+        };
+
+        if (inst.kind == LK::kUnary &&
+            (inst.unary == UO::kIsNull || inst.unary == UO::kIsNotNull)) {
+          push_res({ZExtTo(inst.unary == UO::kIsNull ? left.value.is_null
+                                                     : Bnot(left.value.is_null),
+                           SsaType::I64()),
+                    bfalse, false},
+                   left.failed);
+          continue;
+        }
+        if (inst.kind == LK::kUnary && inst.unary == UO::kMinus &&
+            l_ty == VT::kNumeric && left.dec.i128_val != kInvalidSsaValue) {
+          push_res({z64, left.value.is_null, false}, left.failed,
+                   {.i128_val = b.Neg(left.dec.i128_val),
+                    .scale_i64 = left.dec.scale_i64,
+                    .static_scale = left.dec.static_scale});
+          continue;
+        }
+        if (inst.kind == LK::kCallBuiltin && inst.builtin == SF::kAbs &&
+            inst.arity == 1U && l_ty == VT::kNumeric &&
+            left.dec.i128_val != kInvalidSsaValue) {
+          push_res({z64, left.value.is_null, false}, left.failed,
+                   {.i128_val = abs_i128(left.dec.i128_val),
+                    .scale_i64 = left.dec.scale_i64,
+                    .static_scale = left.dec.static_scale});
+          continue;
+        }
+        if (inst.kind == LK::kPromoteNumeric && l_ty == VT::kInt64) {
+          push_res({z64, left.value.is_null, false}, left.failed,
+                   {.i128_val = b.SExt(left.value.bits, SsaType::I128()),
+                    .scale_i64 = z64,
+                    .static_scale = uint8_t{0},
+                    .i64_val = left.value.bits});
+          continue;
+        }
+        if ((inst.kind == LK::kCast || inst.kind == LK::kSafeCast) &&
+            inst.predicate_result && l_ty == VT::kNumeric &&
+            left.dec.i128_val != kInvalidSsaValue) {
+          push_res({b.ZExt(b.ICmp(SsaCmpPred::kNe, left.dec.i128_val, z128),
+                           SsaType::I64()),
+                    left.value.is_null, false},
+                   left.failed);
+          continue;
+        }
+        if ((inst.kind == LK::kCast || inst.kind == LK::kSafeCast) &&
+            inst.type == VT::kNumeric && l_ty == VT::kInt64) {
+          const NumericCastSpec spec = NumericCastSpec::Decode(inst.rhs);
+          const uint8_t s = spec.scale;
+          const uint8_t int_digits = static_cast<uint8_t>(spec.precision - s);
+          const SsaValueId x64 = left.value.bits;
+          const SsaValueId x128 = b.SExt(x64, SsaType::I128());
+          const SsaValueId valid =
+              int_digits == 0U
+                  ? b.ICmp(SsaCmpPred::kEq, x64, z64)
+                  : (int_digits < 20U
+                         ? b.ICmp(SsaCmpPred::kULt, abs_i128(x128),
+                                  EmitConstI128(b, Pow10U128(int_digits)))
+                         : btrue);
+          const SsaValueId safe_x = Sel(valid, x128, z128);
+          const SsaValueId unscaled =
+              s == 0U ? safe_x : b.Mul(safe_x, EmitConstI128(b, Pow10U128(s)));
+          finish_cast_valid(valid, {.i128_val = unscaled,
+                                    .scale_i64 = b.ConstI64(s),
+                                    .static_scale = s,
+                                    .i64_val = s == 0U ? Sel(valid, x64, z64)
+                                                       : kInvalidSsaValue});
+          continue;
+        }
+        if ((inst.kind == LK::kCast || inst.kind == LK::kSafeCast) &&
+            !inst.predicate_result && inst.type == VT::kDouble &&
+            l_ty == VT::kNumeric && left.dec.i128_val != kInvalidSsaValue) {
+          const SsaValueId d = emit_dec_to_double(
+              left.dec, Bor(left.value.is_null, left.failed));
+          push_res({b.BitCast(d, SsaType::I64()), left.value.is_null, true},
+                   left.failed);
+          continue;
+        }
+        if (inst.kind == LK::kBinary && inst.type == VT::kDouble &&
+            (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+             inst.op == BO::kMultiply || inst.op == BO::kDivide) &&
+            ((l_ty == VT::kNumeric && r_ty == VT::kDouble &&
+              left.dec.i128_val != kInvalidSsaValue) ||
+             (l_ty == VT::kDouble && r_ty == VT::kNumeric &&
+              right.dec.i128_val != kInvalidSsaValue))) {
+          const SsaValueId en = Bor(left.value.is_null, right.value.is_null);
+          const SsaValueId skip_op = Bor(en, child_failed);
+          SsaExprLane dl = left.value;
+          SsaExprLane dr = right.value;
+          if (l_ty == VT::kNumeric) {
+            dl = {b.BitCast(emit_dec_to_double(left.dec, skip_op),
+                            SsaType::I64()),
+                  left.value.is_null, true};
+          } else {
+            dr = {b.BitCast(emit_dec_to_double(right.dec, skip_op),
+                            SsaType::I64()),
+                  right.value.is_null, true};
+          }
+          SsaValueId op_err = bfalse;
+          value = EmitBinaryDouble(inst.op, dl, dr, false, &op_err);
+          value.bits = LaneToBits(value.bits);
+          push_res(value, Bor(child_failed, op_err));
+          continue;
+        }
+        if ((inst.kind == LK::kBinary || inst.kind == LK::kNullIf) &&
+            LambScalar::IsComparisonPredicate(inst.op) &&
+            ((l_ty == VT::kNumeric && r_ty == VT::kDouble &&
+              left.dec.i128_val != kInvalidSsaValue) ||
+             (l_ty == VT::kDouble && r_ty == VT::kNumeric &&
+              right.dec.i128_val != kInvalidSsaValue))) {
+          const bool l_dbl = (l_ty == VT::kDouble);
+          const SsaDecReg& ndec = l_dbl ? right.dec : left.dec;
+          const SsaValueId dv = LaneToF64(l_dbl ? left.value : right.value);
+          const SsaValueId en = Bor(left.value.is_null, right.value.is_null);
+          const SsaValueId skip_cmp = Bor(en, child_failed);
+          const SsaValueId nv = emit_dec_to_double(ndec, skip_cmp);
+          const SsaValueId d_nan = b.IsNaN(dv);
+          const SsaValueId lt = b.FCmp(SsaCmpPred::kOLt, nv, dv);
+          const SsaValueId gt = b.FCmp(SsaCmpPred::kOGt, nv, dv);
+          const SsaValueId need_tie =
+              b.LAnd(Bnot(skip_cmp), b.LAnd(Bnot(d_nan), Bnot(Bor(lt, gt))));
+          const SsaValueId fast_cmp = Sel(lt, b.ConstI64(-1), b.ConstI64(1));
+          const SsaValueId num_vs_d = EmitIfElse1(
+              b, need_tie, "num.cmp.tie", SsaType::I64(),
+              [&]() -> SsaValueId {
+                const SsaValueId hi = b.Trunc(
+                    b.LShr(ndec.i128_val, b.ConstI(SsaType::I128(), 64)),
+                    SsaType::I64());
+                const SsaValueId lo =
+                    ndec.i64_val != kInvalidSsaValue
+                        ? ndec.i64_val
+                        : b.Trunc(ndec.i128_val, SsaType::I64());
+                const uint32_t sp = GetCallSpec(
+                    "TinylambNumericCmpDouble",
+                    SsaExternalCallSpec{
+                        .name = "TinylambNumericCmpDouble",
+                        .ret_type = SsaType::I64(),
+                        .arg_types = {SsaType::I64(), SsaType::I64(),
+                                      SsaType::I64(), SsaType::F64()},
+                        .preserve_most = true,
+                        .readonly = true,
+                        .no_sync_no_free = true,
+                        .mem_mode = 1U,
+                    });
+                const std::array<SsaValueId, 4> args{hi, lo, ndec.scale_i64,
+                                                     dv};
+                return b.CallCold(sp, args);
+              },
+              [&] { return fast_cmp; }, SsaBranchHint::kUnlikely);
+          const SsaValueId cmp = l_dbl ? b.Neg(num_vs_d) : num_vs_d;
+          if (LambScalar::IsDistinct(inst.op)) {
+            value = EmitDistinct(
+                inst.op, left.value, right.value,
+                Band(Bnot(d_nan), b.ICmp(SsaCmpPred::kEq, cmp, z64)));
+          } else {
+            const SsaValueId ord = b.ICmp(*ToSsaCmpPred(inst.op), cmp, z64);
+            const SsaValueId res_b =
+                Sel(d_nan, inst.op == BO::kNotEquals ? btrue : bfalse, ord);
+            value = {ZExtTo(res_b, SsaType::I64()), en, false};
+          }
+          failed = child_failed;
+          if (inst.kind == LK::kNullIf) apply_nullif();
+          push_res(value, failed, dec);
+          continue;
+        }
+        if ((inst.kind == LK::kCast || inst.kind == LK::kSafeCast) &&
+            inst.type == VT::kNumeric && l_ty == VT::kNumeric &&
+            left.dec.i128_val != kInvalidSsaValue &&
+            left.dec.static_scale.has_value()) {
+          const NumericCastSpec spec = NumericCastSpec::Decode(inst.rhs);
+          if (*left.dec.static_scale == spec.scale) {
+            const SsaValueId lv = left.dec.i128_val;
+            const SsaValueId valid =
+                spec.precision < Numeric128::kMaxPrecision
+                    ? b.ICmp(SsaCmpPred::kULt, abs_i128(lv),
+                             EmitConstI128(b, Pow10U128(spec.precision)))
+                    : btrue;
+            finish_cast_valid(valid, left.dec);
+            continue;
+          }
+        }
+
+        auto as_dec_reg =
+            [&](size_t op_id,
+                const SsaExprVal& ch) -> std::optional<SsaDecReg> {
+          const auto& op_inst = program.code[op_id];
+          if (op_inst.type == VT::kNumeric) {
+            if (ch.dec.i128_val != kInvalidSsaValue) return ch.dec;
+            if (ch.dec.leaf_base != kInvalidSsaValue) {
+              return read_numeric_leaf(ch.dec.leaf_base, ch.dec.leaf_row,
+                                       ch.value.is_null)
+                  .second;
+            }
+            return std::nullopt;
+          }
+          if (op_inst.type == VT::kInt64 && !LambScalar::Predicate(op_inst)) {
+            return SsaDecReg{.i128_val = b.SExt(ch.value.bits, SsaType::I128()),
+                             .scale_i64 = z64,
+                             .static_scale = uint8_t{0},
+                             .i64_val = ch.value.bits};
+          }
+          return std::nullopt;
+        };
+        const bool is_num_bin =
+            (inst.kind == LK::kBinary || inst.kind == LK::kNullIf);
+        const bool is_num_cmp =
+            is_num_bin && LambScalar::IsComparisonPredicate(inst.op);
+        const bool is_num_arith =
+            inst.kind == LK::kBinary && inst.type == VT::kNumeric &&
+            (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+             inst.op == BO::kMultiply);
+        const std::optional<SsaDecReg> ldec = (is_num_cmp || is_num_arith)
+                                                  ? as_dec_reg(inst.lhs, left)
+                                                  : std::nullopt;
+        const std::optional<SsaDecReg> rdec = (is_num_cmp || is_num_arith)
+                                                  ? as_dec_reg(inst.rhs, right)
+                                                  : std::nullopt;
+        if (ldec.has_value() && rdec.has_value()) {
+          const SsaValueId missing_lr =
+              Bor(left.value.is_null, right.value.is_null);
+          if (ldec->static_scale.has_value() &&
+              rdec->static_scale.has_value()) {
+            const uint8_t lsc = *ldec->static_scale;
+            const uint8_t rsc = *rdec->static_scale;
+            const uint8_t common_sc = std::max(lsc, rsc);
+            const uint8_t diff = lsc >= rsc ? static_cast<uint8_t>(lsc - rsc)
+                                            : static_cast<uint8_t>(rsc - lsc);
+            const bool small_fits_i64 =
+                diff == 0U || (lsc < rsc ? ldec->i64_val != kInvalidSsaValue
+                                         : rdec->i64_val != kInvalidSsaValue);
+            auto align_static = [&]() -> std::pair<SsaValueId, SsaValueId> {
+              return {
+                  lsc < rsc
+                      ? b.Mul(ldec->i128_val, EmitConstI128(b, Pow10U128(diff)))
+                      : ldec->i128_val,
+                  rsc < lsc
+                      ? b.Mul(rdec->i128_val, EmitConstI128(b, Pow10U128(diff)))
+                      : rdec->i128_val};
+            };
+            if (is_num_cmp && (diff == 0U || (diff <= 18U && small_fits_i64))) {
+              const BO cmp_op =
+                  LambScalar::IsDistinct(inst.op) ? BO::kEquals : inst.op;
+              SsaValueId c_i1 = kInvalidSsaValue;
+              if (diff == 0U && ldec->i64_val != kInvalidSsaValue &&
+                  rdec->i64_val != kInvalidSsaValue) {
+                c_i1 =
+                    b.ICmp(*ToSsaCmpPred(cmp_op), ldec->i64_val, rdec->i64_val);
+              } else {
+                const auto [al, ar] = align_static();
+                c_i1 = b.ICmp(*ToSsaCmpPred(cmp_op), al, ar);
+              }
+              failed = child_failed;
+              value = LambScalar::IsDistinct(inst.op)
+                          ? EmitDistinct(inst.op, left.value, right.value, c_i1)
+                          : SsaExprLane{ZExtTo(c_i1, SsaType::I64()),
+                                        missing_lr, false};
+              if (inst.kind == LK::kNullIf) apply_nullif();
+              push_res(value, failed, dec);
+              continue;
+            }
+            if (is_num_arith &&
+                (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
+                ldec->i64_val != kInvalidSsaValue &&
+                rdec->i64_val != kInvalidSsaValue &&
+                lsc <= Numeric128::kMaxNumericScale &&
+                rsc <= Numeric128::kMaxNumericScale) {
+              const auto [al, ar] = align_static();
+              const SsaValueId sum =
+                  inst.op == BO::kAdd ? b.Add(al, ar) : b.Sub(al, ar);
+              push_res({z64, missing_lr, false}, child_failed,
+                       {.i128_val = sum,
+                        .scale_i64 = b.ConstI64(common_sc),
+                        .static_scale = common_sc});
+              continue;
+            }
+            if (is_num_arith && inst.op == BO::kMultiply &&
+                ldec->i64_val != kInvalidSsaValue &&
+                rdec->i64_val != kInvalidSsaValue &&
+                static_cast<unsigned>(lsc) + rsc <= Numeric128::kMaxScale) {
+              const auto sum_sc = static_cast<uint8_t>(lsc + rsc);
+              push_res({z64, missing_lr, false}, child_failed,
+                       {.i128_val = b.Mul(ldec->i128_val, rdec->i128_val),
+                        .scale_i64 = b.ConstI64(sum_sc),
+                        .static_scale = sum_sc});
+              continue;
+            }
+          }
+
+          bool deopt_num_fb =
+              is_num_arith && (is_single_hot || is_single_warm) &&
+              !is_any_agg && !has_filter && !is_packed && !is_escape_region &&
+              deopt_ret != kInvalidSsaValue;
+          if (deopt_num_fb) {
+            size_t num_arith_ops = 0;
+            for (size_t i = 0; i < program.code.size(); ++i) {
+              if (!a.needed.empty() && a.needed[i] == 0U) continue;
+              const auto& ci = program.code[i];
+              if (ci.kind == LK::kBinary && ci.type == VT::kNumeric &&
+                  (ci.op == BO::kAdd || ci.op == BO::kSubtract ||
+                   ci.op == BO::kMultiply)) {
+                ++num_arith_ops;
+              }
+            }
+            deopt_num_fb = num_arith_ops >= 2U;
+          }
+
+          const SsaValueId active = call_active(missing_lr, child_failed);
+          const std::array<SsaType, 5> rts{SsaType::I64(), SsaType::I64(),
+                                           SsaType::Bool(), SsaType::I128(),
+                                           SsaType::I64()};
+          auto act_if = b.BeginIf("num.fast", active, rts);
+          const SsaValueId lv = ldec->i128_val;
+          const SsaValueId lsc = ldec->scale_i64;
+          const SsaValueId rv = rdec->i128_val;
+          const SsaValueId rsc = rdec->scale_i64;
+          SsaValueId fast_ok = bfalse;
+          SsaValueId fast_bits = z64;
+          SsaValueId fast_v128 = z128;
+          SsaValueId fast_sc = z64;
+          auto align_regs = [&]() -> std::array<SsaValueId, 4> {
+            if (ldec->static_scale.has_value() &&
+                rdec->static_scale.has_value()) {
+              const uint8_t ls = *ldec->static_scale;
+              const uint8_t rs = *rdec->static_scale;
+              const uint8_t cs = std::max(ls, rs);
+              const uint8_t d = ls >= rs ? static_cast<uint8_t>(ls - rs)
+                                         : static_cast<uint8_t>(rs - ls);
+              if (d == 0U) return {btrue, lv, rv, b.ConstI64(cs)};
+              if (d <= 18U) {
+                const bool l_small = ls < rs;
+                const SsaValueId target = l_small ? lv : rv;
+                const SsaValueId t_ext =
+                    b.SExt(b.Trunc(target, SsaType::I64()), SsaType::I128());
+                const SsaValueId prod = b.Mul(
+                    t_ext, EmitConstI128(b, Pow10U128(d)), SsaCheckMode::kNsw);
+                return {b.ICmp(SsaCmpPred::kEq, t_ext, target),
+                        l_small ? prod : lv, l_small ? rv : prod,
+                        b.ConstI64(cs)};
+              }
+              return {bfalse, lv, rv, b.ConstI64(cs)};
+            }
+            return align_i128_pair(lv, lsc, rv, rsc);
+          };
+          if (is_num_cmp) {
+            const auto [al_ok, al, ar, _] = align_regs();
+            const BO cmp_op =
+                LambScalar::IsDistinct(inst.op) ? BO::kEquals : inst.op;
+            fast_ok = al_ok;
+            fast_bits =
+                ZExtTo(b.ICmp(*ToSsaCmpPred(cmp_op), al, ar), SsaType::I64());
+          } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract) {
+            const auto [al_ok, al, ar, common] = align_regs();
+            const SsaValueId sum =
+                inst.op == BO::kAdd ? b.Add(al, ar, SsaCheckMode::kCheckedOvf)
+                                    : b.Sub(al, ar, SsaCheckMode::kCheckedOvf);
+            const SsaValueId ovf = b.RegionResult(sum, 1, SsaType::Bool());
+            const SsaValueId mag = abs_i128(sum);
+            fast_ok =
+                Band(al_ok,
+                     Band(Bnot(ovf), b.ICmp(SsaCmpPred::kULt, mag, num_bound)));
+            fast_v128 = sum;
+            fast_sc = common;
+          } else {
+            const SsaValueId sum_sc = b.Add(lsc, rsc);
+            const SsaValueId sc_ok = b.ICmp(SsaCmpPred::kULe, sum_sc,
+                                            b.ConstI64(Numeric128::kMaxScale));
+            const SsaValueId l_ext =
+                b.SExt(b.Trunc(lv, SsaType::I64()), SsaType::I128());
+            const SsaValueId r_ext =
+                b.SExt(b.Trunc(rv, SsaType::I64()), SsaType::I128());
+            const SsaValueId fits64 = Band(b.ICmp(SsaCmpPred::kEq, l_ext, lv),
+                                           b.ICmp(SsaCmpPred::kEq, r_ext, rv));
+            fast_ok = Band(sc_ok, fits64);
+            fast_v128 = b.Mul(l_ext, r_ext, SsaCheckMode::kNsw);
+            fast_sc = sum_sc;
+          }
+
+          std::vector<SsaValueId> act_res;
+          if (deopt_num_fb) {
+            EmitBailIf(b, Bnot(fast_ok), deopt_ret);
+            act_res = {fast_bits, z64, bfalse, fast_v128, fast_sc};
+          } else {
+            auto ok_if =
+                b.BeginIf("num.ok", fast_ok, rts, SsaBranchHint::kLikely);
+            const std::array<SsaValueId, 5> fy{fast_bits, z64, bfalse,
+                                               fast_v128, fast_sc};
+            b.BeginElse(ok_if, fy);
+            const auto [l_hi, l_lo, l_sc6] = unpack_dec_args(*ldec);
+            const auto [r_hi, r_lo, r_sc6] = unpack_dec_args(*rdec);
+            const BO fb_op = (is_num_cmp && LambScalar::IsDistinct(inst.op))
+                                 ? BO::kEquals
+                                 : inst.op;
+            const auto kind =
+                inst.kind == LK::kNullIf ? LK::kBinary : inst.kind;
+            const uint32_t tags = static_cast<uint32_t>(kind) |
+                                  (static_cast<uint32_t>(fb_op) << 8U);
+            const uint32_t signature =
+                FixedSignature(
+                    VT::kNumeric, VT::kNumeric,
+                    inst.kind == LK::kNullIf ? VT::kInt64 : inst.type) |
+                (inst.predicate_result ? kPredicateCast : 0U);
+            const uint64_t base_meta =
+                uint64_t{tags & 0xFFFFU} | (uint64_t{signature} << 32U);
+            const SsaValueId reg_meta =
+                b.Or(b.ConstI64(std::bit_cast<int64_t>(base_meta)),
+                     b.Or(b.Shl(l_sc6, b.ConstI64(16)),
+                          b.Shl(r_sc6, b.ConstI64(26))));
+            const auto [r0, fb_code] =
+                call_num_reg(is_num_arith, reg_meta, l_hi, l_lo, r_hi, r_lo);
+            SsaValueId fb_bits = z64;
+            SsaValueId fb_v128 = z128;
+            SsaValueId fb_sc = z64;
+            if (is_num_arith) {
+              const SsaDecReg fd = unpack_ptr_dec(r0, fb_code, "num.fb");
+              fb_v128 = fd.i128_val;
+              fb_sc = fd.scale_i64;
+            } else {
+              fb_bits = r0;
+            }
+            const std::array<SsaValueId, 5> sby{fb_bits, fb_code,
+                                                is_num_arith ? btrue : bfalse,
+                                                fb_v128, fb_sc};
+            act_res = b.EndIf(ok_if, sby);
+          }
+          b.BeginElse(act_if, act_res);
+          const std::array<SsaValueId, 5> skip_y{z64, b.ConstI64(3), bfalse,
+                                                 z128, z64};
+          const auto merged = b.EndIf(act_if, skip_y);
+
+          if (is_num_arith) {
+            dec = {.i128_val = merged[3], .scale_i64 = merged[4]};
+            mark_arena_dirty(merged[2]);
+          }
+          note_runtime_failure(
+              b.ICmp(SsaCmpPred::kEq, merged[1], b.ConstI64(2)));
+          failed = Bor(child_failed,
+                       b.ICmp(SsaCmpPred::kEq, merged[1], b.ConstI64(1)));
+          value = {merged[0], b.ICmp(SsaCmpPred::kEq, merged[1], b.ConstI64(3)),
+                   false};
+          if (is_num_cmp && LambScalar::IsDistinct(inst.op)) {
+            value =
+                EmitDistinct(inst.op, left.value, right.value,
+                             b.ICmp(SsaCmpPred::kEq, merged[0], b.ConstI64(1)));
+          }
+          if (inst.kind == LK::kNullIf) apply_nullif();
+          push_res(value, failed, dec);
+          continue;
+        }
+
+        // Fallback to TinylambNumericOpRegs{Arith}.
+        const uint32_t opcode = LambScalar::IsCast(inst.kind) ? inst.rhs
+                                : inst.kind == LK::kCallBuiltin
+                                    ? static_cast<uint32_t>(inst.builtin)
+                                : inst.kind == LK::kUnary
+                                    ? static_cast<uint32_t>(inst.unary)
+                                    : static_cast<uint32_t>(inst.op);
+        const auto kind = inst.kind == LK::kNullIf ? LK::kBinary : inst.kind;
+        const uint32_t tags = static_cast<uint32_t>(kind) | (opcode << 8U);
+        const uint32_t signature =
+            FixedSignature(l_ty, two_args ? r_ty : VT::kNull,
+                           inst.kind == LK::kNullIf ? VT::kInt64 : inst.type) |
+            (inst.predicate_result ? kPredicateCast : 0U);
+        const bool allocates_numeric =
+            inst.kind != LK::kNullIf && inst.type == VT::kNumeric;
+        const SsaValueId active = call_active(bfalse, child_failed);
+        if (allocates_numeric) mark_arena_dirty(active);
+        SsaValueId l_hi = z64;
+        SsaValueId l_lo = left.value.bits;
+        SsaValueId l_sc6 = z64;
+        if (l_ty == VT::kNumeric) {
+          std::tie(l_hi, l_lo, l_sc6) = unpack_dec_args(left.dec);
+        }
+        SsaValueId r_hi = z64;
+        SsaValueId r_lo = two_args ? right.value.bits : z64;
+        SsaValueId r_sc6 = z64;
+        if (two_args && r_ty == VT::kNumeric) {
+          std::tie(r_hi, r_lo, r_sc6) = unpack_dec_args(right.dec);
+        }
+        const uint64_t base_meta =
+            uint64_t{tags & 0xFFFFU} | (uint64_t{signature} << 32U);
+        const SsaValueId reg_meta = b.Or(
+            b.ConstI64(std::bit_cast<int64_t>(base_meta)),
+            b.Or(b.Shl(l_sc6, b.ConstI64(16)),
+                 b.Or(b.Shl(r_sc6, b.ConstI64(26)),
+                      b.Or(b.Shl(b.ZExt(left.value.is_null, SsaType::I64()),
+                                 b.ConstI64(24)),
+                           b.Shl(b.ZExt(right.value.is_null, SsaType::I64()),
+                                 b.ConstI64(25))))));
+        const SsaType r0_ty =
+            allocates_numeric ? SsaType::Ptr(arena_alias) : SsaType::I64();
+        const std::array<SsaType, 2> rts{r0_ty, SsaType::I64()};
+        auto ih = b.BeginIf("numeric_op", active, rts);
+        const auto [r0, r1] =
+            call_num_reg(allocates_numeric, reg_meta, l_hi, l_lo, r_hi, r_lo);
+        const std::array<SsaValueId, 2> ty_y{r0, r1};
+        b.BeginElse(ih, ty_y);
+        const std::array<SsaValueId, 2> fy_y{
+            allocates_numeric ? NullPtr(arena_alias) : z64, b.ConstI64(3)};
+        const auto res = b.EndIf(ih, fy_y);
+        if (allocates_numeric) {
+          dec = unpack_ptr_dec(res[0], res[1], "numop");
+          value = {z64, b.ICmp(SsaCmpPred::kEq, res[1], b.ConstI64(3)), false};
+        } else {
+          value = {res[0], b.ICmp(SsaCmpPred::kEq, res[1], b.ConstI64(3)),
+                   inst.type == VT::kDouble};
+        }
+        note_runtime_failure(b.ICmp(SsaCmpPred::kEq, res[1], b.ConstI64(2)));
+        failed =
+            Bor(child_failed, b.ICmp(SsaCmpPred::kEq, res[1], b.ConstI64(1)));
+        if (inst.kind == LK::kNullIf) apply_nullif();
+        push_res(value, failed, dec);
+        continue;
+      }
+
+      auto apply_div_mod_magic =
+          [&](bool is_mod, uint32_t lid, uint32_t rid, const SsaExprLane& lv,
+              const SsaExprLane& rv, SsaValueId child_f) -> bool {
+        SsaValueId replay = bfalse;
+        if (auto mr =
+                try_div_mod_magic(is_mod, lid, rid, lv, rv, &failed, &replay)) {
+          pure_replay =
+              Bor(pure_replay, Band(mask_of(id), Band(Bnot(child_f), replay)));
+          value = *mr;
+          failed = Bor(child_f, failed);
+          return true;
+        }
+        return false;
+      };
+
+      switch (inst.kind) {
+        case LK::kInput: {
+          if (a.decoded != nullptr) {
+            value = a.decoded[a.input_columns[inst.lhs]];
+            break;
+          }
+          if (a.decode_packed_col) {
+            const uint8_t cidx = a.input_columns[inst.lhs];
+            if (lazy_decoded_ok[cidx] == 0U) {
+              lazy_decoded[cidx] = a.decode_packed_col(cidx, &dyn_invalid_code);
+              lazy_decoded_ok[cidx] = 1U;
+            }
+            value = lazy_decoded[cidx];
+            break;
+          }
+          const auto& in_col = a.cols[inst.lhs];
+          SsaValueId data = in_col.data;
+          SsaValueId bitmap = in_col.bitmap;
+          if (data == kInvalidSsaValue &&
+              in_col.inputs_base != kInvalidSsaValue) {
+            const SsaValueId in_arr =
+                in_col.out_slot != SIZE_MAX
+                    ? b.LoadAt(in_col.inputs_base,
+                               b.ConstI64(
+                                   static_cast<int64_t>(4U * in_col.out_slot)),
+                               SsaType::Ptr(in_alias))
+                    : in_col.inputs_base;
+            const uint64_t base_slot = uint64_t{in_col.col_idx} * 2U;
+            data = b.LoadAt(in_arr, b.ConstI64(static_cast<int64_t>(base_slot)),
+                            SsaType::Ptr(in_alias));
+            if (!a.assume_nonnull) {
+              bitmap = b.LoadAt(
+                  in_arr, b.ConstI64(static_cast<int64_t>(base_slot + 1U)),
+                  SsaType::Ptr(in_alias));
+            }
+          }
+          SsaValueId hoisted_bm_word = kInvalidSsaValue;
+          if (!a.assume_nonnull && !a.blk_bm_words.empty()) {
+            for (const auto& [bm, word] : a.blk_bm_words) {
+              if (bm == bitmap) {
+                hoisted_bm_word = word;
+                break;
+              }
+            }
+          }
+          const SsaValueId in_row =
+              (!a.col_rows.empty() && inst.lhs < a.col_rows.size() &&
+               a.col_rows[inst.lhs] != kInvalidSsaValue)
+                  ? a.col_rows[inst.lhs]
+                  : a.physical;
+          const SsaValueId slice_ptr =
+              LambScalar::SliceInput(inst.type)
+                  ? b.Gep(data, in_row, sizeof(StringSlice))
+                  : kInvalidSsaValue;
+          const SsaValueId missing =
+              a.assume_nonnull
+                  ? bfalse
+                  : (hoisted_bm_word != kInvalidSsaValue
+                         ? b.Trunc(b.LShr(hoisted_bm_word,
+                                          b.And(in_row, b.ConstI64(63))),
+                                   SsaType::Bool())
+                         : (bitmap == kInvalidSsaValue
+                                ? bfalse
+                                : b.LoadBit(bitmap, in_row, 1,
+                                            /*maybe_absent=*/true,
+                                            /*rotate=*/in_shared_slice)));
+          if (inst.type == VT::kNumeric) {
+            if (in_col.decimal.layout == DecimalLayout::kNone) {
+              if (!defer_num_leaf.empty() && defer_num_leaf[id] != 0U) {
+                value = {z64, missing, false};
+                dec = {.leaf_base = data, .leaf_row = in_row};
+              } else {
+                auto [lane, dreg] = read_numeric_leaf(data, in_row, missing);
+                value = lane;
+                dec = dreg;
+              }
+            } else {
+              if (in_col.decimal.layout == DecimalLayout::kDec64) {
+                const SsaValueId lo =
+                    a.assume_nonnull
+                        ? b.LoadAt(data, in_row, SsaType::I64())
+                        : EmitIfElse1(
+                              b, call_active(missing, bfalse), "dec64.ld",
+                              SsaType::I64(),
+                              [&] {
+                                return b.LoadAt(data, in_row, SsaType::I64());
+                              },
+                              [&] { return z64; });
+                dec = {.i128_val = b.SExt(lo, SsaType::I128()),
+                       .scale_i64 = b.ConstI64(in_col.decimal.scale),
+                       .static_scale = in_col.decimal.scale,
+                       .i64_val = lo};
+              } else {
+                const SsaValueId v128 =
+                    a.assume_nonnull
+                        ? [&] {
+                            const SsaValueId idx2 =
+                                b.Shl(in_row, b.ConstI64(1));
+                            return EmitPackI128(
+                                b, b.LoadAt(data, idx2, SsaType::I64()),
+                                b.LoadAt(data, b.Or(idx2, b.ConstI64(1)),
+                                         SsaType::I64()));
+                          }()
+                        : EmitIfElse1(
+                              b, call_active(missing, bfalse), "dec128.ld",
+                              SsaType::I128(),
+                              [&] {
+                                const SsaValueId idx2 =
+                                    b.Shl(in_row, b.ConstI64(1));
+                                return EmitPackI128(
+                                    b, b.LoadAt(data, idx2, SsaType::I64()),
+                                    b.LoadAt(data, b.Or(idx2, b.ConstI64(1)),
+                                             SsaType::I64()));
+                              },
+                              [&] { return z128; });
+                dec = {.i128_val = v128,
+                       .scale_i64 = b.ConstI64(in_col.decimal.scale),
+                       .static_scale = in_col.decimal.scale};
+              }
+              value = {z64, missing, false};
+            }
+            break;
+          }
+          if (LambScalar::SliceInput(inst.type)) {
+            value = {slice_ptr, missing, false, true};
+            break;
+          }
+          if (a.assume_nonnull && inst.type == VT::kDouble && use_opt_facts &&
+              a.opt != nullptr && id < a.opt->facts.size() &&
+              a.opt->facts[id].range_strength != FS::kNone &&
+              a.opt->facts[id].double_range.IsFiniteNoNan() &&
+              IsFpRoleInput(program, id)) {
+            const SsaValueId ld =
+                b.LoadAt(data, in_row, SsaType::F64(), 0, false,
+                         /*nofpclass=*/true);
+            value = {b.BitCast(ld, SsaType::I64()), missing, true};
+          } else {
+            value = {b.LoadAt(data, in_row, SsaType::I64()), missing,
+                     inst.type == VT::kDouble};
+          }
+          break;
+        }
+        case LK::kFrameSlot:
+        case LK::kImm: {
+          const bool is_imm = inst.kind == LK::kImm;
+          if (inst.type == VT::kNumeric) {
+            if (is_imm) {
+              const uint64_t hi =
+                  std::bit_cast<uint64_t>(program.imm_words[inst.lhs]);
+              const uint64_t lo =
+                  std::bit_cast<uint64_t>(program.imm_words[inst.lhs + 1U]);
+              const auto sc =
+                  static_cast<uint8_t>(program.imm_words[inst.lhs + 2U]);
+              const SsaValueId v128 =
+                  EmitPackI128(b, b.ConstI64(std::bit_cast<int64_t>(lo)),
+                               b.ConstI64(std::bit_cast<int64_t>(hi)));
+              const bool fits64 =
+                  static_cast<int64_t>(hi) ==
+                  (static_cast<int64_t>(lo) < 0 ? int64_t{-1} : int64_t{0});
+              dec = {.i128_val = v128,
+                     .scale_i64 = b.ConstI64(sc),
+                     .static_scale = sc,
+                     .i64_val = fits64 ? b.ConstI64(std::bit_cast<int64_t>(lo))
+                                       : kInvalidSsaValue};
+              value = {z64, bfalse, false};
+              break;
+            }
+            const SsaValueId active = call_active(bfalse, bfalse);
+            SsaValueId v128 = z128;
+            SsaValueId sc = z64;
+            SsaValueId bad_active = bfalse;
+            if (id < a.hoisted_num_lits.size() &&
+                a.hoisted_num_lits[id].i128_val != kInvalidSsaValue) {
+              v128 = a.hoisted_num_lits[id].i128_val;
+              sc = a.hoisted_num_lits[id].scale_i64;
+              bad_active = Band(active, a.hoisted_num_lits[id].bad_scale);
+            } else {
+              const std::array<SsaType, 3> rts{SsaType::I128(), SsaType::I64(),
+                                               SsaType::Bool()};
+              auto ih = b.BeginIf("numeric_lit", active, rts);
+              const SsaValueId lit_ptr =
+                  (defer_num_lits && a.lit_out_slot != SIZE_MAX)
+                      ? b.LoadAt(outer_outputs,
+                                 b.ConstI64(static_cast<int64_t>(
+                                     4U * a.lit_out_slot + 1U)),
+                                 SsaType::Ptr(in_alias))
+                      : a.literals;
+              const SsaValueId off =
+                  b.LoadAt(lit_ptr, b.ConstI64(static_cast<int64_t>(inst.lhs)),
+                           SsaType::I64());
+              const SsaValueId body = b.Gep(lit_ptr, off, 8);
+              const SsaValueId hi = b.LoadAt(body, z64, SsaType::I64());
+              const SsaValueId lo =
+                  b.LoadAt(body, b.ConstI64(1), SsaType::I64());
+              const SsaValueId sc_ld =
+                  b.LoadAt(body, b.ConstI64(2), SsaType::I64());
+              const SsaValueId v_ld = EmitPackI128(b, lo, hi);
+              const SsaValueId bad_ld = b.ICmp(
+                  SsaCmpPred::kULt, b.ConstI64(Numeric128::kMaxScale), sc_ld);
+              const std::array<SsaValueId, 3> ty_y{v_ld, sc_ld, bad_ld};
+              b.BeginElse(ih, ty_y);
+              const std::array<SsaValueId, 3> fy_y{z128, z64, bfalse};
+              const auto res = b.EndIf(ih, fy_y);
+              v128 = res[0];
+              sc = res[1];
+              bad_active = res[2];
+            }
+            EmitIfThen(
+                b, bad_active, "numeric_lit.bad",
+                [&] {
+                  (void)CallStoreNumericParts(z64, z64, b.ConstI64(0xFF));
+                },
+                SsaBranchHint::kUnlikely);
+            runtime_failure = Bor(runtime_failure, bad_active);
+            dec = {.i128_val = v128, .scale_i64 = sc};
+            value = {z64, bad_active, false};
+            break;
+          }
+          const auto lit_it =
+              is_imm ? literal_bits.end() : literal_bits.find(inst.lhs);
+          const SsaValueId hoisted_lit =
+              lit_it != literal_bits.end() ? lit_it->second : kInvalidSsaValue;
+          if (LambScalar::SliceInput(inst.type)) {
+            const SsaValueId body =
+                is_imm ? a.imm_str_globals[id]
+                : hoisted_lit != kInvalidSsaValue
+                    ? hoisted_lit
+                    : b.Gep(a.literals,
+                            b.LoadAt(a.literals,
+                                     b.ConstI64(static_cast<int64_t>(inst.lhs)),
+                                     SsaType::I64()),
+                            8);
+            value = {body, bfalse, false, true};
+            if (!meta.empty() && meta[id].NeedsSliceDesc()) {
+              const SsaValueId active = call_active(value.is_null, failed);
+              mark_arena_dirty(active);
+              const uint32_t ls_sp =
+                  GetCallSpec("TinylambLiteralSlice",
+                              SsaExternalCallSpec{
+                                  .name = "TinylambLiteralSlice",
+                                  .ret_type = SsaType::Ptr(arena_alias),
+                                  .arg_types = {SsaType::Ptr(), SsaType::Ptr()},
+                                  .preserve_most = true,
+                                  .no_sync_no_free = false,
+                                  .readonly_args = {1},
+                                  .mem_mode = 5U,
+                                  .nocapture_args = {0},
+                                  .noalias_outputs = true,
+                              });
+              const SsaValueId slice = EmitIfElse1(
+                  b, active, "literal_slice", SsaType::Ptr(arena_alias),
+                  [&] {
+                    const std::array<SsaValueId, 2> args{arena_val, value.bits};
+                    return b.CallCold(ls_sp, args);
+                  },
+                  [&] { return NullPtr(arena_alias); });
+              const SsaValueId absent = b.IsNullPtr(slice);
+              note_runtime_failure(Band(active, absent));
+              value = {slice, absent, false, true};
+            }
+            break;
+          }
+          const SsaValueId bits =
+              is_imm ? b.ConstI64(program.imm_words[inst.lhs])
+              : hoisted_lit != kInvalidSsaValue
+                  ? hoisted_lit
+                  : b.LoadAt(a.literals,
+                             b.ConstI64(static_cast<int64_t>(inst.lhs)),
+                             SsaType::I64());
+          value = {bits, bfalse, inst.type == VT::kDouble};
+          break;
+        }
+        case LK::kNull:
+          value = {LambScalar::SliceInput(inst.type) ? nptr : z64, btrue,
+                   inst.type == VT::kDouble, LambScalar::SliceInput(inst.type)};
+          if (inst.type == VT::kNumeric) {
+            dec = {.i128_val = z128,
+                   .scale_i64 = z64,
+                   .static_scale = uint8_t{0},
+                   .i64_val = z64};
+          }
+          break;
+        case LK::kPromoteNumeric:
+        case LK::kCast:
+        case LK::kSafeCast: {
+          const auto& child = values[inst.lhs];
+          const auto& arg = child.value;
+          failed = child.failed;
+          const auto& source = program.code[inst.lhs];
+          if (source.type == VT::kVarChar) {
+            const bool allocates_numeric = inst.type == VT::kNumeric;
+            const SsaValueId active = call_active(arg.is_null, failed);
+            const uint32_t target_word =
+                static_cast<uint32_t>(inst.type) | (inst.rhs << 8U) |
+                (inst.predicate_result ? kPredicateCast : 0U);
+            if (allocates_numeric) mark_arena_dirty(active);
+            const uint32_t ct_sp = GetCallSpec(
+                allocates_numeric ? "TinylambCastScalarTextNumeric"
+                                  : "TinylambCastScalarText",
+                SsaExternalCallSpec{
+                    .name = allocates_numeric ? "TinylambCastScalarTextNumeric"
+                                              : "TinylambCastScalarText",
+                    .ret_type = allocates_numeric ? SsaType::Ptr(arena_alias)
+                                                  : SsaType::I64(),
+                    .arg_types = {SsaType::Ptr(), SsaType::I32(),
+                                  SsaType::I32(), SsaType::Ptr()},
+                    .preserve_most = true,
+                    .no_sync_no_free = false,
+                    .readonly_args = {0},
+                    .ret_type2 = SsaType::I64(),
+                    .mem_mode = allocates_numeric ? uint8_t{6} : uint8_t{3},
+                    .nocapture_args = {0, 3},
+                    .noalias_outputs = true,
+                });
+            const SsaType r0_ty =
+                allocates_numeric ? SsaType::Ptr(arena_alias) : SsaType::I64();
+            const std::array<SsaType, 2> rts{r0_ty, SsaType::I64()};
+            auto ih = b.BeginIf(
+                allocates_numeric ? "cast_text_num" : "cast_text", active, rts);
+            const std::array<SsaValueId, 4> cargs{
+                arg.bits, b.ConstI32(raw_literal(inst.lhs) ? 1 : 0),
+                b.ConstI32(static_cast<int32_t>(target_word)), arena_val};
+            const auto [r0, r1] = b.CallCold2(ct_sp, cargs);
+            const std::array<SsaValueId, 2> ty_y{r0, r1};
+            b.BeginElse(ih, ty_y);
+            const std::array<SsaValueId, 2> fy_y{
+                allocates_numeric ? NullPtr(arena_alias) : z64, z64};
+            const auto res = b.EndIf(ih, fy_y);
+            const SsaValueId out_null = Bor(
+                arg.is_null, b.ICmp(SsaCmpPred::kEq, res[1], b.ConstI64(3)));
+            if (allocates_numeric) {
+              dec = unpack_ptr_dec(res[0], res[1], "castnum");
+              value = {z64, out_null, false};
+            } else {
+              value = {res[0], out_null, inst.type == VT::kDouble};
+            }
+            note_runtime_failure(
+                b.ICmp(SsaCmpPred::kEq, res[1], b.ConstI64(2)));
+            const SsaValueId inv =
+                b.ICmp(SsaCmpPred::kEq, res[1], b.ConstI64(1));
+            if (inst.kind == LK::kSafeCast) {
+              value.is_null = Bor(value.is_null, inv);
+            } else {
+              failed = Bor(failed, inv);
+            }
+            break;
+          }
+          SsaValueId cast_err = bfalse;
+          const ScalarInstFacts* sf =
+              (a.opt != nullptr && id < a.opt->facts.size()) ? &a.opt->facts[id]
+                                                             : nullptr;
+          date_in_range = inst.type == VT::kDate && sf != nullptr &&
+                          sf->unchecked != FS::kNone;
+          value = EmitFixedCast(inst, source, arg, date_in_range, &cast_err);
+          failed = Bor(failed, cast_err);
+          break;
+        }
+        case LK::kCallBuiltin: {
+          const auto& arg = values[inst.lhs];
+          if (IsIntegerDatePart(inst.builtin)) {
+            const ScalarInstFacts* sf =
+                (a.opt != nullptr && id < a.opt->facts.size())
+                    ? &a.opt->facts[id]
+                    : nullptr;
+            value = EmitDatePart(
+                inst.builtin, program.code[inst.lhs].type == VT::kTime,
+                arg.value, sf != nullptr && sf->unchecked != FS::kNone,
+                (uint64_t{program.MaskOf(id)} << 32U) | inst.lhs, civil_cache,
+                &failed);
+            failed = Bor(arg.failed, failed);
+            break;
+          }
+          if (inst.builtin == SF::kUnixDate &&
+              program.code[inst.lhs].type == VT::kDate) {
+            value = {arg.value.bits, arg.value.is_null, false};
+            failed = arg.failed;
+            break;
+          }
+          if (inst.builtin == SF::kDateFromUnixDate &&
+              program.code[inst.lhs].type == VT::kInt64) {
+            const SsaValueId nn = Bnot(arg.value.is_null);
+            const SsaValueId oob =
+                EmitOutside(arg.value.bits, kDateMinDays, kDateMaxDays);
+            const SsaValueId safe =
+                Sel(Bor(arg.value.is_null, oob), z64, arg.value.bits);
+            value = {safe, arg.value.is_null, false};
+            failed = Bor(arg.failed, Band(nn, oob));
+            break;
+          }
+          const uint32_t arg1_id =
+              inst.arity >= 2U ? program.CallArg(id, 1) : 0U;
+          const uint32_t arg2_id =
+              inst.arity == 3U ? program.CallArg(id, 2) : 0U;
+          auto finish_ptr_res = [&](SsaValueId ptr, SsaValueId code,
+                                    SsaValueId child_f) {
+            failed = note_call_status(code, child_f);
+            if (bail_errors) {
+              value = {ptr, b.IsNullPtr(ptr), false, true};
+              return;
+            }
+            const SsaValueId absent = b.ICmp(SsaCmpPred::kNe, code, z64);
+            value = {Sel(absent, NullPtr(arena_alias), ptr), absent, false,
+                     true};
+          };
+          const bool fused_c3 =
+              !fused_inner_concat.empty() && inst.builtin == SF::kConcat &&
+              inst.arity == 2U && fused_inner_concat[inst.lhs] != 0U;
+          if (fused_c3 || (inst.builtin == SF::kConcat && inst.arity >= 3U)) {
+            std::vector<uint32_t> cargs;
+            if (fused_c3) {
+              const auto& ic = program.code[inst.lhs];
+              cargs = {ic.lhs, ic.rhs, arg1_id};
+            } else {
+              cargs.reserve(inst.arity);
+              for (uint8_t k = 0; k < inst.arity; ++k) {
+                cargs.push_back(program.CallArg(id, k));
+              }
+            }
+            SsaValueId miss_n = bfalse;
+            SsaValueId fail_n = bfalse;
+            for (const uint32_t aid : cargs) {
+              miss_n = Bor(miss_n, values[aid].value.is_null);
+              fail_n = Bor(fail_n, values[aid].failed);
+            }
+            const SsaValueId act_n = call_active(miss_n, fail_n);
+            mark_arena_dirty(act_n);
+            const std::array<SsaType, 2> rts{SsaType::Ptr(arena_alias),
+                                             SsaType::I64()};
+            auto ih = b.BeginIf(cargs.size() == 3U ? "concat3" : "concat_n",
+                                act_n, rts);
+            std::pair<SsaValueId, SsaValueId> cres;
+            if (cargs.size() == 3U) {
+              const uint32_t f3 = (raw_literal(cargs[0]) ? 1U : 0U) |
+                                  (raw_literal(cargs[1]) ? 2U : 0U) |
+                                  (raw_literal(cargs[2]) ? 4U : 0U);
+              const uint32_t c3_sp =
+                  GetCallSpec("TinylambConcat3",
+                              SsaExternalCallSpec{
+                                  .name = "TinylambConcat3",
+                                  .ret_type = SsaType::Ptr(arena_alias),
+                                  .arg_types = {SsaType::Ptr(), SsaType::I32(),
+                                                SsaType::Ptr(), SsaType::Ptr(),
+                                                SsaType::Ptr()},
+                                  .preserve_most = true,
+                                  .no_sync_no_free = false,
+                                  .readonly_args = {2, 3, 4},
+                                  .ret_type2 = SsaType::I64(),
+                                  .mem_mode = 5U,
+                                  .nocapture_args = {0},
+                                  .noalias_outputs = true,
+                              });
+              const std::array<SsaValueId, 5> args{
+                  arena_val, b.ConstI32(static_cast<int32_t>(f3)),
+                  values[cargs[0]].value.bits, values[cargs[1]].value.bits,
+                  values[cargs[2]].value.bits};
+              cres = b.CallCold2(c3_sp, args);
+            } else {
+              std::vector<uint8_t> lf(cargs.size(), 0U);
+              for (size_t k = 0; k < cargs.size(); ++k) {
+                lf[k] = raw_literal(cargs[k]) ? 1U : 0U;
+              }
+              const uint32_t lf_tid = b.AddConstTableBytes(
+                  "lamb.concat.lf", std::move(lf), in_alias);
+              const SsaValueId ptr_buf = b.AllocaScratch(
+                  SsaType::Ptr(), static_cast<uint32_t>(cargs.size()),
+                  arena_alias);
+              for (size_t k = 0; k < cargs.size(); ++k) {
+                b.StoreAt(ptr_buf, b.ConstI64(static_cast<int64_t>(k)),
+                          values[cargs[k]].value.bits, alignof(void*));
+              }
+              const uint32_t cn_sp =
+                  GetCallSpec("TinylambConcatN",
+                              SsaExternalCallSpec{
+                                  .name = "TinylambConcatN",
+                                  .ret_type = SsaType::Ptr(arena_alias),
+                                  .arg_types = {SsaType::Ptr(), SsaType::I32(),
+                                                SsaType::Ptr(), SsaType::Ptr()},
+                                  .preserve_most = true,
+                                  .no_sync_no_free = false,
+                                  .readonly_args = {2, 3},
+                                  .ret_type2 = SsaType::I64(),
+                                  .mem_mode = 5U,
+                                  .nocapture_args = {0, 2, 3},
+                                  .noalias_outputs = true,
+                              });
+              const std::array<SsaValueId, 4> args{
+                  arena_val, b.ConstI32(static_cast<int32_t>(inst.arity)),
+                  b.ConstTablePtr(lf_tid, in_alias), ptr_buf};
+              cres = b.CallCold2(cn_sp, args);
+            }
+            const std::array<SsaValueId, 2> ty_y{cres.first, cres.second};
+            b.BeginElse(ih, ty_y);
+            const std::array<SsaValueId, 2> fy_y{NullPtr(arena_alias),
+                                                 b.ConstI64(3)};
+            const auto res = b.EndIf(ih, fy_y);
+            finish_ptr_res(res[0], res[1], fail_n);
+            break;
+          }
+          if (inst.builtin == SF::kGreatest || inst.builtin == SF::kLeast) {
+            const bool flt_mm = inst.type == VT::kDouble;
+            SsaValueId mm_fail = arg.failed;
+            SsaExprLane acc = *EmitNumericBuiltin(
+                inst.builtin, arg.value, nullptr, flt_mm, true, &failed);
+            for (uint8_t k = 1; k < inst.arity; ++k) {
+              const auto& rk = values[program.CallArg(id, k)];
+              mm_fail = Bor(mm_fail, rk.failed);
+              acc = *EmitNumericBuiltin(inst.builtin, acc, &rk.value, flt_mm,
+                                        true, &failed);
+            }
+            value = acc;
+            failed = mm_fail;
+            break;
+          }
+          SsaValueId missing_arg = arg.value.is_null;
+          SsaValueId child_failed = arg.failed;
+          if (inst.arity >= 2U) {
+            const auto& right = values[arg1_id];
+            if (inst.builtin != SF::kDateTrunc) {
+              missing_arg = Bor(missing_arg, right.value.is_null);
+            }
+            child_failed = Bor(child_failed, right.failed);
+          }
+          const SsaExprVal* third =
+              inst.arity == 3U ? &values[arg2_id] : nullptr;
+          if (third != nullptr) {
+            if (inst.builtin != SF::kDateDiff) {
+              missing_arg = Bor(missing_arg, third->value.is_null);
+            }
+            child_failed = Bor(child_failed, third->failed);
+          }
+          if (inst.arity == 2U &&
+              (inst.builtin == SF::kDiv || inst.builtin == SF::kMod) &&
+              apply_div_mod_magic(inst.builtin == SF::kMod, inst.lhs, arg1_id,
+                                  arg.value, values[arg1_id].value,
+                                  child_failed)) {
+            break;
+          }
+          if (inst.arity == 2U && (inst.builtin == SF::kInternalShiftLeft ||
+                                   inst.builtin == SF::kInternalShiftRight)) {
+            if (const auto sh = const_shift_width(arg1_id)) {
+              const SsaValueId amt = b.ConstI64(static_cast<int64_t>(*sh));
+              value = {inst.builtin == SF::kInternalShiftLeft
+                           ? b.Shl(arg.value.bits, amt)
+                           : b.LShr(arg.value.bits, amt),
+                       Bor(arg.value.is_null, values[arg1_id].value.is_null),
+                       false};
+              failed = child_failed;
+              break;
+            }
+          }
+          if (auto direct = EmitNumericBuiltin(
+                  inst.builtin, arg.value,
+                  inst.arity >= 2U ? &values[arg1_id].value : nullptr,
+                  inst.type == VT::kDouble, true, &failed)) {
+            value = *direct;
+            failed = Bor(child_failed, failed);
+            break;
+          }
+          const SsaValueId active = call_active(missing_arg, child_failed);
+          const ValueType source = program.code[inst.lhs].type;
+          auto fixed_call = [&] {
+            const std::array<SsaType, 2> rts{SsaType::I64(), SsaType::I64()};
+            auto ih = b.BeginIf("call_builtin", active, rts);
+            uint32_t tag = static_cast<uint32_t>(inst.builtin);
+            const uint32_t ids[3] = {inst.lhs, arg1_id, arg2_id};
+            SsaValueId words[3] = {z64, z64, z64};
+            SsaType arg_tys[3] = {SsaType::I64(), SsaType::I64(),
+                                  SsaType::I64()};
+            std::vector<uint8_t> ro_args;
+            std::vector<uint8_t> nc_args{4};
+            unsigned ptr_mask = 0;
+            for (unsigned i = 0; i < inst.arity; ++i) {
+              const auto& ln = values[ids[i]].value;
+              words[i] = ln.bits;
+              if (!LambScalar::SliceInput(program.code[ids[i]].type)) continue;
+              if (raw_literal(ids[i])) tag |= 1U << (16U + i);
+              ptr_mask |= 1U << i;
+              arg_tys[i] = SsaType::Ptr();
+              ro_args.push_back(static_cast<uint8_t>(i + 1U));
+              nc_args.push_back(static_cast<uint8_t>(i + 1U));
+              words[i] = Sel(ln.is_null, nptr, ln.bits);
+            }
+            static constexpr const char* kFbNames[8] = {
+                "TinylambFixedBuiltin",   "TinylambFixedBuiltinP1",
+                "TinylambFixedBuiltinP2", "TinylambFixedBuiltinP3",
+                "TinylambFixedBuiltinP4", "TinylambFixedBuiltinP5",
+                "TinylambFixedBuiltinP6", "TinylambFixedBuiltinP7",
+            };
+            const uint32_t fb_sp = GetCallSpec(
+                kFbNames[ptr_mask],
+                SsaExternalCallSpec{
+                    .name = kFbNames[ptr_mask],
+                    .ret_type = SsaType::I64(),
+                    .arg_types = {SsaType::I64(), arg_tys[0], arg_tys[1],
+                                  arg_tys[2], SsaType::Ptr()},
+                    .preserve_most = true,
+                    .no_sync_no_free = false,
+                    .readonly_args = std::move(ro_args),
+                    .ret_type2 = SsaType::I64(),
+                    .mem_mode = 3U,
+                    .nocapture_args = std::move(nc_args),
+                });
+            const ValueType second =
+                inst.arity >= 2U ? program.code[arg1_id].type : VT::kNull;
+            const ValueType last =
+                third != nullptr ? program.code[arg2_id].type : VT::kNull;
+            const uint32_t sig = FixedSignature(source, second, inst.type) |
+                                 (static_cast<uint32_t>(last) << 24U);
+            const uint64_t tag_and_sig = uint64_t{tag} | (uint64_t{sig} << 32U);
+            const std::array<SsaValueId, 5> fargs{
+                b.ConstI64(std::bit_cast<int64_t>(tag_and_sig)), words[0],
+                words[1], words[2], arena_val};
+            const auto [r0, r1] = b.CallCold2(fb_sp, fargs);
+            const std::array<SsaValueId, 2> ty_y{r0, r1};
+            b.BeginElse(ih, ty_y);
+            const std::array<SsaValueId, 2> fy_y{z64, b.ConstI64(3)};
+            const auto res = b.EndIf(ih, fy_y);
+            failed = note_call_status(res[1], child_failed);
+            value = {res[0], b.ICmp(SsaCmpPred::kNe, res[1], z64),
+                     inst.type == VT::kDouble};
+          };
+          if (LambScalar::SliceInput(source)) {
+            const uint32_t flags =
+                (raw_literal(inst.lhs) ? 1U : 0U) |
+                (inst.arity >= 2U && raw_literal(arg1_id) ? 2U : 0U) |
+                (source == VT::kBytes ? 4U : 0U);
+            if (LambScalar::SliceInput(inst.type)) {
+              const bool text_rhs =
+                  inst.arity >= 2U &&
+                  LambScalar::SliceInput(program.code[arg1_id].type);
+              const bool text_third =
+                  third != nullptr &&
+                  LambScalar::SliceInput(program.code[arg2_id].type);
+              const uint32_t third_flags =
+                  text_third ? (raw_literal(arg2_id) ? 16U : 0U)
+                             : (third != nullptr ? 8U : 0U);
+              mark_arena_dirty(active);
+              const uint32_t tr_sp =
+                  GetCallSpec("TinylambTextResult",
+                              SsaExternalCallSpec{
+                                  .name = "TinylambTextResult",
+                                  .ret_type = SsaType::Ptr(arena_alias),
+                                  .arg_types = {SsaType::Ptr(), SsaType::I32(),
+                                                SsaType::I32(), SsaType::Ptr(),
+                                                SsaType::Ptr(), SsaType::I64(),
+                                                SsaType::I64(), SsaType::Ptr()},
+                                  .preserve_most = true,
+                                  .no_sync_no_free = false,
+                                  .readonly_args = {3, 4, 7},
+                                  .ret_type2 = SsaType::I64(),
+                                  .mem_mode = 6U,
+                                  .nocapture_args = {0},
+                                  .noalias_outputs = true,
+                              });
+              const std::array<SsaType, 2> rts{SsaType::Ptr(arena_alias),
+                                               SsaType::I64()};
+              auto ih = b.BeginIf("text_result", active, rts);
+              const std::array<SsaValueId, 8> targs{
+                  arena_val,
+                  b.ConstI32(static_cast<int32_t>(inst.builtin)),
+                  b.ConstI32(static_cast<int32_t>(flags | third_flags)),
+                  arg.value.bits,
+                  text_rhs ? values[arg1_id].value.bits : nptr,
+                  inst.arity >= 2U && !text_rhs ? values[arg1_id].value.bits
+                                                : z64,
+                  third != nullptr && !text_third ? third->value.bits : z64,
+                  text_third ? third->value.bits : nptr};
+              const auto [r0, r1] = b.CallCold2(tr_sp, targs);
+              const std::array<SsaValueId, 2> ty_y{r0, r1};
+              b.BeginElse(ih, ty_y);
+              const std::array<SsaValueId, 2> fy_y{NullPtr(arena_alias),
+                                                   b.ConstI64(3)};
+              const auto res = b.EndIf(ih, fy_y);
+              finish_ptr_res(res[0], res[1], child_failed);
+              break;
+            }
+            const bool byte_length =
+                LambScalar::ByteLength(inst.builtin, source);
+            const bool characters = inst.builtin == SF::kLength ||
+                                    inst.builtin == SF::kCharLength ||
+                                    inst.builtin == SF::kCharacterLength;
+            const bool affix = inst.builtin == SF::kStartsWith ||
+                               inst.builtin == SF::kEndsWith;
+            if (!byte_length && !characters && !affix &&
+                inst.builtin != SF::kAscii) {
+              fixed_call();
+              break;
+            }
+            const SsaValueId result = EmitIfElse1(
+                b, active, "slice_builtin", SsaType::I64(),
+                [&]() -> SsaValueId {
+                  const SsaSliceView text =
+                      EmitSliceView(arg.value.bits, (flags & 1U) != 0U);
+                  if (byte_length) return text.length;
+                  if (characters) return EmitCharacterCount(text);
+                  if (affix) {
+                    return EmitAffixMatch(
+                        text,
+                        EmitSliceView(values[inst.rhs].value.bits,
+                                      (flags & 2U) != 0U),
+                        inst.builtin == SF::kEndsWith);
+                  }
+                  return EmitIfElse1(
+                      b, b.ICmp(SsaCmpPred::kEq, text.length, z64),
+                      "ascii.empty", SsaType::I64(), [&] { return z64; },
+                      [&] {
+                        return b.ZExt(b.Load(text.data, SsaType::U8()),
+                                      SsaType::I64());
+                      });
+                },
+                [&] { return z64; });
+            value = {result, missing_arg, false};
+            failed = child_failed;
+            if (inst.builtin == SF::kAscii && source != VT::kBytes) {
+              failed = Bor(failed,
+                           b.ICmp(SsaCmpPred::kULt, b.ConstI64(127), result));
+            }
+            break;
+          }
+          fixed_call();
+          break;
+        }
+        case LK::kUnary: {
+          const auto& child = values[inst.lhs];
+          const ScalarInstFacts* sf =
+              (a.opt != nullptr && id < a.opt->facts.size()) ? &a.opt->facts[id]
+                                                             : nullptr;
+          if (!child.value.is_double && inst.unary == UO::kMinus &&
+              sf != nullptr && sf->unchecked != FS::kNone) {
+            const bool root_nn = program.MaskOf(static_cast<uint32_t>(id)) ==
+                                     LambScalar::kRootMask &&
+                                 IsConstFalse(b.Program(), child.value.is_null);
+            value = {b.Sub(z64, child.value.bits,
+                           root_nn ? SsaCheckMode::kNsw : SsaCheckMode::kWrap),
+                     child.value.is_null, false};
+          } else {
+            value = child.value.is_double
+                        ? EmitUnaryDouble(inst.unary, child.value)
+                        : EmitUnaryInt(inst.unary, child.value, true, false,
+                                       &failed);
+          }
+          failed = Bor(child.failed, failed);
+          break;
+        }
+        case LK::kDerivedFrame:
+          values.push_back({{z64, bfalse, false}, bfalse});
+          continue;
+        case LK::kMask: {
+          if (!mask_vals.empty()) {
+            const auto& src = values[inst.lhs];
+            mask_vals[id] =
+                Band(mask_of(id),
+                     EmitMaskCond(inst.GetMaskOp(), src.value, src.failed));
+          }
+          values.push_back({{z64, bfalse, false}, bfalse});
+          continue;
+        }
+        case LK::kCheckBool: {
+          const auto& input = values[inst.lhs];
+          failed = Bor(input.failed, EmitNonBool(input.value));
+          value = {b.And(input.value.bits, b.ConstI64(1)), input.value.is_null,
+                   false};
+          break;
+        }
+        case LK::kEmptyIn:
+          value = {z64, bfalse, false};
+          failed = values[inst.lhs].failed;
+          break;
+        case LK::kInSet: {
+          const auto& child = values[inst.lhs];
+          const auto& db =
+              a.derived.at(LambScalar::DerivedUseKey(DK::kInSetDesc, inst.rhs));
+          const bool is_str = program.code[inst.lhs].type == VT::kVarChar;
+          const SsaValueId hit = EmitIfElse1(
+              b, call_active(child.value.is_null, child.failed), "probe_in",
+              SsaType::I64(),
+              [&]() -> SsaValueId {
+                const SsaValueId probe_set =
+                    db.w0 != kInvalidSsaValue
+                        ? db.w0
+                        : b.LoadAt(
+                              a.literals,
+                              b.ConstI64(static_cast<int64_t>(db.lazy_off)),
+                              SsaType::Ptr(in_alias));
+                auto run_probe = [&]() -> SsaValueId {
+                  auto call_probe = [&]() -> SsaValueId {
+                    if (is_str) {
+                      const uint32_t sp = GetCallSpec(
+                          "TinylambProbeInSlice",
+                          SsaExternalCallSpec{
+                              .name = "TinylambProbeInSlice",
+                              .ret_type = SsaType::I64(),
+                              .arg_types = {SsaType::Ptr(), SsaType::Ptr()},
+                              .preserve_most = true,
+                              .readonly = true,
+                              .no_sync_no_free = true,
+                              .readonly_args = {0, 1},
+                              .mem_mode = 2U,
+                              .nocapture_args = {0, 1},
+                          });
+                      const std::array<SsaValueId, 2> args{probe_set,
+                                                           child.value.bits};
+                      return b.CallCold(sp, args);
+                    }
+                    const uint32_t sp = GetCallSpec(
+                        "TinylambProbeIn",
+                        SsaExternalCallSpec{
+                            .name = "TinylambProbeIn",
+                            .ret_type = SsaType::I64(),
+                            .arg_types = {SsaType::Ptr(), SsaType::I64()},
+                            .preserve_most = true,
+                            .readonly = true,
+                            .no_sync_no_free = true,
+                            .readonly_args = {0},
+                            .mem_mode = 2U,
+                            .nocapture_args = {0},
+                        });
+                    const std::array<SsaValueId, 2> args{probe_set,
+                                                         child.value.bits};
+                    return b.CallCold(sp, args);
+                  };
+                  if (db.in_view == kInvalidSsaValue) return call_probe();
+                  using IV = CompiledInPhysicalView;
+                  const SsaValueId view = db.in_view;
+                  const SsaValueId kind = b.DescLoad(view, 0, SsaType::I64());
+                  const SsaValueId has_null = b.ICmp(
+                      SsaCmpPred::kNe,
+                      b.DescLoad(view, offsetof(IV, has_null), SsaType::I64()),
+                      z64);
+                  const SsaValueId miss = Sel(has_null, b.ConstI64(-1), z64);
+                  auto result = [&](SsaValueId found) {
+                    return Sel(found, b.ConstI64(1), miss);
+                  };
+                  const SsaValueId x = child.value.bits;
+                  if (is_str) {
+                    return EmitIfElse1(
+                        b,
+                        b.ICmp(SsaCmpPred::kEq, kind,
+                               b.ConstI64(IV::kInlineSmallStr)),
+                        "pin.ss", SsaType::I64(),
+                        [&] {
+                          const SsaValueId len =
+                              b.ZExt(b.Load(x, SsaType::U32()), SsaType::I64());
+                          const SsaValueId pfx = b.Gep(
+                              x, b.ConstI64(offsetof(StringSlice, prefix)), 1);
+                          return result(EmitInViewSmallStrings(
+                              view, len, b.Load(pfx, SsaType::I64(), 1)));
+                        },
+                        call_probe);
+                  }
+                  return EmitIfElse1(
+                      b, b.ICmp(SsaCmpPred::kEq, kind, b.ConstI64(IV::kMask64)),
+                      "pin.m64", SsaType::I64(),
+                      [&] { return result(EmitInViewMask64(view, x)); },
+                      [&] {
+                        return EmitIfElse1(
+                            b,
+                            b.ICmp(SsaCmpPred::kEq, kind,
+                                   b.ConstI64(IV::kInlineInt)),
+                            "pin.inl", SsaType::I64(),
+                            [&] {
+                              return result(EmitInViewInlineKeys(
+                                  view, x, kInvalidSsaValue));
+                            },
+                            [&] {
+                              return EmitIfElse1(
+                                  b,
+                                  b.ICmp(SsaCmpPred::kEq, kind,
+                                         b.ConstI64(IV::kBitset)),
+                                  "pin.bs", SsaType::I64(),
+                                  [&] {
+                                    const SsaValueId min_v =
+                                        b.DescLoad(view, offsetof(IV, min_val),
+                                                   SsaType::I64());
+                                    const SsaValueId max_v =
+                                        b.DescLoad(view, offsetof(IV, max_val),
+                                                   SsaType::I64());
+                                    const SsaValueId off = b.Sub(x, min_v);
+                                    const SsaValueId in =
+                                        b.ICmp(SsaCmpPred::kULe, off,
+                                               b.Sub(max_v, min_v));
+                                    const SsaValueId words =
+                                        b.DescLoad(view, offsetof(IV, bitset),
+                                                   SsaType::Ptr(in_alias));
+                                    const SsaValueId wd = EmitIfElse1(
+                                        b, in, "pin.bsw", SsaType::I64(),
+                                        [&] {
+                                          return b.LoadAt(
+                                              words, b.LShr(off, b.ConstI64(6)),
+                                              SsaType::I64());
+                                        },
+                                        [&] { return z64; });
+                                    const SsaValueId bit = b.And(
+                                        b.LShr(wd, b.And(off, b.ConstI64(63))),
+                                        b.ConstI64(1));
+                                    return result(Band(
+                                        in, b.ICmp(SsaCmpPred::kNe, bit, z64)));
+                                  },
+                                  [&] {
+                                    return EmitIfElse1(
+                                        b,
+                                        b.ICmp(SsaCmpPred::kEq, kind,
+                                               b.ConstI64(IV::kIntHash)),
+                                        "pin.ih", SsaType::I64(),
+                                        [&] {
+                                          return result(
+                                              EmitInViewIntHashScalar(view, x));
+                                        },
+                                        call_probe);
+                                  });
+                            });
+                      });
+                };
+                if (derived_err_free) return run_probe();
+                const SsaValueId probe_err =
+                    db.w1 != kInvalidSsaValue
+                        ? db.w1
+                        : b.LoadAt(a.literals,
+                                   b.ConstI64(
+                                       static_cast<int64_t>(db.lazy_off + 1U)),
+                                   SsaType::I64());
+                const SsaValueId bad =
+                    Bor(b.ICmp(SsaCmpPred::kNe, probe_err, z64),
+                        b.IsNullPtr(probe_set));
+                return EmitIfElse1(
+                    b, bad, "probe_in.bad", SsaType::I64(),
+                    [&] { return b.ConstI64(2); }, run_probe,
+                    SsaBranchHint::kUnlikely);
+              },
+              [&] { return b.ConstI64(-1); });
+          if (!derived_err_free) {
+            note_runtime_failure(b.ICmp(SsaCmpPred::kEq, hit, b.ConstI64(2)));
+          }
+          value = {ZExtTo(b.ICmp(SsaCmpPred::kEq, hit, b.ConstI64(1)),
+                          SsaType::I64()),
+                   b.ICmp(SsaCmpPred::kEq, hit, b.ConstI64(-1)), false};
+          failed = child.failed;
+          break;
+        }
+        case LK::kIsError:
+          value = {ZExtTo(values[inst.lhs].failed, SsaType::I64()), bfalse,
+                   false};
+          break;
+        case LK::kNullIfError: {
+          const auto& input = values[inst.lhs];
+          value = input.value;
+          value.is_null = Bor(value.is_null, input.failed);
+          dec = input.dec;
+          break;
+        }
+        case LK::kInRange: {
+          const auto& xv = values[inst.lhs].value;
+          const auto& lov = values[program.InRangeLo(id)].value;
+          const auto& hiv = values[program.InRangeHi(id)].value;
+          value = {ZExtTo(b.InRange(xv.bits, lov.bits, hiv.bits,
+                                    inst.InRangeFlags()),
+                          SsaType::I64()),
+                   xv.is_null, false};
+          failed = values[inst.lhs].failed;
+          break;
+        }
+        case LK::kCaseLut:
+          value =
+              EmitCaseLut(program.DecodeCaseLut(inst), values[inst.lhs].value);
+          failed = values[inst.lhs].failed;
+          break;
+        case LK::kIfError:
+        case LK::kSelect:
+        case LK::kCoalesce: {
+          const auto& lhs = values[inst.lhs];
+          const bool is_sel = inst.kind == LK::kSelect;
+          const bool recover = inst.kind == LK::kIfError;
+          const auto& yes = is_sel ? values[program.SelectThen(id)] : lhs;
+          const auto& no =
+              is_sel ? values[program.SelectElse(id)] : values[inst.rhs];
+          SsaValueId take = Bnot(recover ? lhs.failed : lhs.value.is_null);
+          if (is_sel) {
+            take = Band(take, b.ICmp(SsaCmpPred::kNe, lhs.value.bits, z64));
+          }
+          const bool floating = inst.type == VT::kDouble;
+          auto bits = [&](const SsaExprLane& arm) {
+            return floating && !arm.is_double
+                       ? b.BitCast(LaneToF64(arm), SsaType::I64())
+                       : arm.bits;
+          };
+          if (inst.type == VT::kNumeric) {
+            const SsaValueId yv =
+                yes.dec.i128_val != kInvalidSsaValue ? yes.dec.i128_val : z128;
+            const SsaValueId nv =
+                no.dec.i128_val != kInvalidSsaValue ? no.dec.i128_val : z128;
+            const SsaValueId ys =
+                yes.dec.scale_i64 != kInvalidSsaValue ? yes.dec.scale_i64 : z64;
+            const SsaValueId ns =
+                no.dec.scale_i64 != kInvalidSsaValue ? no.dec.scale_i64 : z64;
+            const bool same_sc = yes.dec.static_scale.has_value() &&
+                                 no.dec.static_scale.has_value() &&
+                                 *yes.dec.static_scale == *no.dec.static_scale;
+            dec = {
+                .i128_val = Sel(take, yv, nv),
+                .scale_i64 = Sel(take, ys, ns),
+                .static_scale = same_sc ? yes.dec.static_scale : std::nullopt,
+                .i64_val = (yes.dec.i64_val != kInvalidSsaValue &&
+                            no.dec.i64_val != kInvalidSsaValue)
+                               ? Sel(take, yes.dec.i64_val, no.dec.i64_val)
+                               : kInvalidSsaValue,
+                .arena_ptr =
+                    (yes.dec.arena_ptr != kInvalidSsaValue &&
+                     no.dec.arena_ptr != kInvalidSsaValue)
+                        ? Sel(take, yes.dec.arena_ptr, no.dec.arena_ptr)
+                        : kInvalidSsaValue};
+            value = {z64, Sel(take, yes.value.is_null, no.value.is_null),
+                     false};
+          } else {
+            value = {Sel(take, bits(yes.value), bits(no.value)),
+                     Sel(take, yes.value.is_null, no.value.is_null), floating,
+                     LambScalar::SliceInput(inst.type)};
+          }
+          failed = recover ? Band(lhs.failed, no.failed)
+                           : Bor(lhs.failed, Sel(take, yes.failed, no.failed));
+          break;
+        }
+        case LK::kNullIf:
+        case LK::kBinary: {
+          const auto& lhs = values[inst.lhs].value;
+          const auto& rhs = values[inst.rhs].value;
+          if (LambScalar::SliceInput(program.code[inst.lhs].type)) {
+            const SsaValueId missing = Bor(lhs.is_null, rhs.is_null);
+            const SsaValueId child_failed =
+                Bor(values[inst.lhs].failed, values[inst.rhs].failed);
+            const SsaValueId active = call_active(missing, child_failed);
+            const uint32_t mask = (raw_literal(inst.lhs) ? 1U : 0U) |
+                                  (raw_literal(inst.rhs) ? 2U : 0U);
+            const bool distinct = LambScalar::IsDistinct(inst.op);
+            const BO compare = distinct ? BO::kEquals : inst.op;
+            auto runtime_compare_op = [&](BO cmp_op) -> SsaValueId {
+              const bool is_ord =
+                  IsComparison(cmp_op) && !LambScalar::IsLike(cmp_op);
+              const uint32_t sp = GetCallSpec(
+                  is_ord ? "TinylambCompareTextOrd" : "TinylambCompareText",
+                  SsaExternalCallSpec{
+                      .name = is_ord ? "TinylambCompareTextOrd"
+                                     : "TinylambCompareText",
+                      .ret_type = SsaType::I64(),
+                      .arg_types = {SsaType::I32(), SsaType::Ptr(),
+                                    SsaType::Ptr()},
+                      .preserve_most = true,
+                      .readonly = is_ord,
+                      .no_sync_no_free = is_ord,
+                      .readonly_args = {1, 2},
+                      .mem_mode = is_ord ? uint8_t{2} : uint8_t{3},
+                      .nocapture_args = {1, 2},
+                  });
+              const uint32_t op_and_mask =
+                  (static_cast<uint32_t>(cmp_op) & 0xFFFFU) | (mask << 16U);
+              const std::array<SsaValueId, 3> args{
+                  b.ConstI32(static_cast<int32_t>(op_and_mask)), lhs.bits,
+                  rhs.bits};
+              return b.CallCold(sp, args);
+            };
+            auto runtime_compare = [&] { return runtime_compare_op(compare); };
+            auto runtime_compare_pos = [&] {
+              return runtime_compare_op(BO::kLike);
+            };
+            SsaValueId like_len = kInvalidSsaValue;
+            SsaValueId like_err = kInvalidSsaValue;
+            if (inline_like_desc && literal_like(program, inst)) {
+              if (const auto it = a.derived.find(LambScalar::DerivedUseKey(
+                      DK::kLikeDesc, program.code[inst.rhs].lhs));
+                  it != a.derived.end()) {
+                like_len = it->second.w0;
+                like_err = it->second.w1;
+              }
+            }
+            const bool direct_slice_cmp =
+                program.code[inst.lhs].type == VT::kBytes ||
+                (inline_str_cmp && !LambScalar::IsLike(compare));
+            const SsaValueId result = EmitIfElse1(
+                b, active, "compare_text", SsaType::I64(),
+                [&]() -> SsaValueId {
+                  if (direct_slice_cmp) {
+                    const auto& ri = program.code[inst.rhs];
+                    if (a.opt != nullptr && inst.kind == LK::kBinary &&
+                        (compare == BO::kEquals || compare == BO::kNotEquals) &&
+                        ri.kind == LK::kImm &&
+                        ClassifySliceLen(ri.rhs) != SliceLenClass::kLong &&
+                        LambScalar::SliceInput(ri.type)) {
+                      return EmitFixedLenBytesEq(
+                          EmitSliceView(lhs.bits, (mask & 1U) != 0U),
+                          program.ImmText(ri), compare == BO::kNotEquals);
+                    }
+                    SsaValueId cmp_lhs = lhs.bits;
+                    SsaValueId cmp_rhs = rhs.bits;
+                    SsaValueId lhs_ext = kInvalidSsaValue;
+                    SsaValueId rhs_ext = kInvalidSsaValue;
+                    uint32_t cmp_mask = mask;
+                    auto try_hdr = [&](uint32_t operand, uint32_t bit,
+                                       SsaValueId& ptr, SsaValueId& ext_base) {
+                      if ((cmp_mask & bit) != 0U &&
+                          program.code[operand].kind == LK::kFrameSlot) {
+                        if (const auto it =
+                                a.derived.find(LambScalar::DerivedUseKey(
+                                    DK::kSliceHeader8,
+                                    program.code[operand].lhs));
+                            it != a.derived.end()) {
+                          ptr = it->second.w0;
+                          ext_base = it->second.w1;
+                          cmp_mask &= ~bit;
+                        }
+                      }
+                    };
+                    try_hdr(inst.lhs, 1U, cmp_lhs, lhs_ext);
+                    try_hdr(inst.rhs, 2U, cmp_rhs, rhs_ext);
+                    if (cmp_mask == 0U) {
+                      return EmitStringSliceComparison(
+                          compare, cmp_lhs, cmp_rhs, lhs_ext, rhs_ext);
+                    }
+                    return EmitBytesComparison(
+                        compare, EmitSliceView(lhs.bits, (mask & 1U) != 0U),
+                        EmitSliceView(rhs.bits, (mask & 2U) != 0U));
+                  }
+                  if (like_len == kInvalidSsaValue) return runtime_compare();
+                  auto run_like = [&]() -> SsaValueId {
+                    const SsaValueId like_kind =
+                        b.And(b.LShr(like_err, b.ConstI64(kLikeDescKindShift)),
+                              b.ConstI64(3));
+                    return EmitIfElse1(
+                        b, b.ICmp(SsaCmpPred::kEq, like_len, b.ConstI64(-1)),
+                        "like.rt", SsaType::I64(), runtime_compare,
+                        [&]() -> SsaValueId {
+                          const SsaSliceView text =
+                              EmitSliceView(lhs.bits, (mask & 1U) != 0U);
+                          const SsaSliceView pattern =
+                              EmitSliceView(rhs.bits, (mask & 2U) != 0U);
+                          const SsaValueId kh = EmitIfElse1(
+                              b,
+                              b.ICmp(SsaCmpPred::kEq, like_kind,
+                                     b.ConstI64(kLikeDescKindSuffix)),
+                              "like.suf", SsaType::I64(),
+                              [&] {
+                                const SsaValueId suf_d =
+                                    b.Gep(pattern.data,
+                                          b.Sub(pattern.length, like_len), 1);
+                                return EmitAffixMatch(text, {like_len, suf_d},
+                                                      true);
+                              },
+                              [&] {
+                                return EmitIfElse1(
+                                    b,
+                                    b.ICmp(SsaCmpPred::kEq, like_kind,
+                                           b.ConstI64(kLikeDescKindContains)),
+                                    "like.cnt", SsaType::I64(),
+                                    [&] {
+                                      auto byte = [&](int64_t sh) {
+                                        return b.And(
+                                            b.LShr(like_err, b.ConstI64(sh)),
+                                            b.ConstI64(0xFF));
+                                      };
+                                      const SsaValueId b0 = byte(16);
+                                      const SsaValueId b1 = byte(24);
+                                      const SsaValueId od = byte(32);
+                                      const SsaValueId is_ascii = b.ICmp(
+                                          SsaCmpPred::kNe,
+                                          b.And(like_err,
+                                                b.ConstI64(
+                                                    kLikeDescAsciiLiteral)),
+                                          z64);
+                                      return EmitIfElse1(
+                                          b, is_ascii, "like.cnt.a",
+                                          SsaType::I64(),
+                                          [&] {
+                                            const SsaValueId lo = b.LShr(
+                                                like_err,
+                                                b.ConstI64(
+                                                    kLikeDescContainsOffShift));
+                                            const auto [fast, na] =
+                                                EmitContainsExactMatch(
+                                                    text,
+                                                    {like_len,
+                                                     b.Gep(pattern.data, lo,
+                                                           1)},
+                                                    b0, b1, od);
+                                            return EmitIfElse1(
+                                                b, na, "like.cnt.u8",
+                                                SsaType::I64(),
+                                                runtime_compare_pos,
+                                                [&] { return fast; });
+                                          },
+                                          [&] {
+                                            const SsaValueId cand =
+                                                EmitRare2ByteContainsPrefilter(
+                                                    text, b0, b1, od, like_len);
+                                            return EmitIfElse1(
+                                                b,
+                                                b.ICmp(SsaCmpPred::kNe, cand,
+                                                       z64),
+                                                "like.cnt.ex", SsaType::I64(),
+                                                runtime_compare_pos,
+                                                [&] { return z64; });
+                                          });
+                                    },
+                                    [&] {
+                                      return EmitIfElse1(
+                                          b,
+                                          b.ICmp(
+                                              SsaCmpPred::kEq, like_kind,
+                                              b.ConstI64(kLikeDescKindAffix)),
+                                          "like.aff", SsaType::I64(),
+                                          [&] {
+                                            const SsaValueId hlen =
+                                                b.And(like_len,
+                                                      b.ConstI64(0xFFFFFFFFLL));
+                                            const SsaValueId tlen = b.LShr(
+                                                like_len, b.ConstI64(32));
+                                            const SsaValueId both = EmitIfElse1(
+                                                b,
+                                                b.ICmp(SsaCmpPred::kUGe,
+                                                       text.length,
+                                                       b.Add(hlen, tlen)),
+                                                "like.aff.ht", SsaType::I64(),
+                                                [&] {
+                                                  const SsaValueId hh =
+                                                      EmitAffixMatch(
+                                                          text,
+                                                          {hlen, pattern.data},
+                                                          false);
+                                                  return EmitIfElse1(
+                                                      b,
+                                                      b.ICmp(SsaCmpPred::kNe,
+                                                             hh, z64),
+                                                      "like.aff.t",
+                                                      SsaType::I64(),
+                                                      [&] {
+                                                        return EmitAffixMatch(
+                                                            text,
+                                                            {tlen,
+                                                             b.Gep(
+                                                                 pattern.data,
+                                                                 b.Sub(
+                                                                     pattern
+                                                                         .length,
+                                                                     tlen),
+                                                                 1)},
+                                                            true);
+                                                      },
+                                                      [&] { return z64; });
+                                                },
+                                                [&] { return z64; });
+                                            const SsaValueId has_int = b.ICmp(
+                                                SsaCmpPred::kNe,
+                                                b.And(
+                                                    like_err,
+                                                    b.ConstI64(
+                                                        kLikeDescAffixHasInterior)),
+                                                z64);
+                                            return EmitIfElse1(
+                                                b,
+                                                Band(b.ICmp(SsaCmpPred::kNe,
+                                                            both, z64),
+                                                     has_int),
+                                                "like.aff.int", SsaType::I64(),
+                                                runtime_compare_pos,
+                                                [&] { return both; });
+                                          },
+                                          [&] {
+                                            return EmitAffixMatch(
+                                                text, {like_len, pattern.data},
+                                                false,
+                                                b.ICmp(SsaCmpPred::kEq,
+                                                       like_len,
+                                                       pattern.length));
+                                          });
+                                    });
+                              });
+                          return compare == BO::kNotLike
+                                     ? Sel(b.ICmp(SsaCmpPred::kULt, kh,
+                                                  b.ConstI64(2)),
+                                           b.Xor(kh, b.ConstI64(1)), kh)
+                                     : kh;
+                        });
+                  };
+                  if (derived_err_free) return run_like();
+                  const SsaValueId let = b.And(like_err, b.ConstI64(3));
+                  return EmitIfElse1(
+                      b, b.ICmp(SsaCmpPred::kNe, let, z64), "like.err",
+                      SsaType::I64(),
+                      [&] {
+                        return Sel(
+                            b.ICmp(SsaCmpPred::kEq, let,
+                                   b.ConstI64(LambScalar::kDerivedErrSql)),
+                            b.ConstI64(3), b.ConstI64(2));
+                      },
+                      run_like, SsaBranchHint::kUnlikely);
+                },
+                [&] { return z64; });
+            if (direct_slice_cmp) {
+              failed = child_failed;
+            } else {
+              const bool total =
+                  IsComparison(compare) && !LambScalar::IsLike(compare);
+              note_runtime_failure(
+                  total ? b.ICmp(SsaCmpPred::kULt, b.ConstI64(1), result)
+                        : b.ICmp(SsaCmpPred::kEq, result, b.ConstI64(2)));
+              failed = total ? child_failed
+                             : Bor(child_failed, b.ICmp(SsaCmpPred::kEq, result,
+                                                        b.ConstI64(3)));
+            }
+            value =
+                distinct
+                    ? EmitDistinct(
+                          inst.op, lhs, rhs,
+                          b.ICmp(SsaCmpPred::kEq, result, b.ConstI64(1)))
+                    : SsaExprLane{b.And(result, b.ConstI64(1)), missing, false};
+            break;
+          }
+          if (inst.op == BO::kShiftLeft || inst.op == BO::kShiftRight) {
+            const SsaValueId cf =
+                Bor(values[inst.lhs].failed, values[inst.rhs].failed);
+            const auto sh = const_shift_width(inst.rhs);
+            const ScalarInstFacts* sh_sf =
+                (a.opt != nullptr && id < a.opt->facts.size())
+                    ? &a.opt->facts[id]
+                    : nullptr;
+            if (sh.has_value() ||
+                (sh_sf != nullptr && sh_sf->unchecked != FS::kNone)) {
+              const SsaValueId amt = sh.has_value()
+                                         ? b.ConstI64(static_cast<int64_t>(*sh))
+                                         : b.And(rhs.bits, b.ConstI64(63));
+              value = {inst.op == BO::kShiftLeft ? b.Shl(lhs.bits, amt)
+                                                 : b.LShr(lhs.bits, amt),
+                       Bor(lhs.is_null, rhs.is_null), false};
+              failed = cf;
+              break;
+            }
+          }
+          if (inst.op == BO::kModulo &&
+              apply_div_mod_magic(
+                  true, inst.lhs, inst.rhs, lhs, rhs,
+                  Bor(values[inst.lhs].failed, values[inst.rhs].failed))) {
+            break;
+          }
+          const bool floating =
+              inst.type == VT::kDouble || lhs.is_double || rhs.is_double;
+          const ScalarInstFacts* sf =
+              (a.opt != nullptr && id < a.opt->facts.size()) ? &a.opt->facts[id]
+                                                             : nullptr;
+          const bool root_nn = program.MaskOf(static_cast<uint32_t>(id)) ==
+                                   LambScalar::kRootMask &&
+                               IsConstFalse(b.Program(), lhs.is_null) &&
+                               IsConstFalse(b.Program(), rhs.is_null);
+          bool handled_arith = false;
+          if (!floating && (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+                            inst.op == BO::kMultiply)) {
+            std::optional<Proven<IntRange>> proven;
+            if (root_nn && values[inst.lhs].range.has_value() &&
+                values[inst.rhs].range.has_value()) {
+              const IntRange& lr = values[inst.lhs].range->value;
+              const IntRange& rr = values[inst.rhs].range->value;
+              const CheckedIntRange cr =
+                  inst.op == BO::kAdd        ? IntRange::Add(lr, rr)
+                  : inst.op == BO::kSubtract ? IntRange::Sub(lr, rr)
+                                             : IntRange::Mul(lr, rr);
+              if (cr.overflow_free && !cr.is_empty) {
+                proven = Proven<IntRange>{IntRange::FromChecked(cr)};
+              }
+            }
+            if (proven.has_value() ||
+                (sf != nullptr && sf->unchecked != FS::kNone)) {
+              const SsaCheckMode cm =
+                  root_nn ? SsaCheckMode::kNsw : SsaCheckMode::kWrap;
+              const SsaValueId res =
+                  inst.op == BO::kAdd        ? b.Add(lhs.bits, rhs.bits, cm)
+                  : inst.op == BO::kSubtract ? b.Sub(lhs.bits, rhs.bits, cm)
+                                             : b.Mul(lhs.bits, rhs.bits, cm);
+              value = {res, Bor(lhs.is_null, rhs.is_null), false};
+              range = proven;
+              handled_arith = true;
+              if (inst.type == VT::kDate &&
+                  ((proven.has_value() &&
+                    proven->value.Within(kDateMinDays, kDateMaxDays)) ||
+                   (sf != nullptr && sf->date_range_check_free != FS::kNone))) {
+                date_in_range = true;
+              }
+            }
+          }
+          if (!handled_arith) {
+            const bool dbl_unchk =
+                floating && sf != nullptr && sf->unchecked != FS::kNone;
+            value = floating ? EmitBinaryDouble(inst.op, lhs, rhs, dbl_unchk,
+                                                &failed)
+                             : EmitBinaryInt(inst.op, lhs, rhs, {}, &failed);
+          }
+          if (inst.type == VT::kDate && !date_in_range) {
+            const SsaValueId outside =
+                EmitOutside(value.bits, kDateMinDays, kDateMaxDays);
+            failed = Bor(failed, Band(Bnot(value.is_null), outside));
+          }
+          SsaValueId right_error = values[inst.rhs].failed;
+          if (LambScalar::IsLogical(inst.op)) {
+            const SsaValueId act =
+                Bor(lhs.is_null, inst.op == BO::kAnd
+                                     ? b.ICmp(SsaCmpPred::kNe, lhs.bits, z64)
+                                     : b.ICmp(SsaCmpPred::kEq, lhs.bits, z64));
+            right_error = Band(act, right_error);
+          }
+          failed = Bor(failed, Bor(values[inst.lhs].failed, right_error));
+          break;
+        }
+      }
+
+      if (value.bits != kInvalidSsaValue &&
+          b.Program().insts[value.bits].type.kind == SsaScalarKind::kF64) {
+        value.bits = b.BitCast(value.bits, SsaType::I64());
+      }
+      if (inst.kind == LK::kNullIf) apply_nullif();
+      if (inst.type == VT::kDate) {
+        const ScalarInstFacts* sf =
+            (a.opt != nullptr && id < a.opt->facts.size()) ? &a.opt->facts[id]
+                                                           : nullptr;
+        const bool skip_clamp =
+            date_in_range ||
+            (sf != nullptr && sf->date_clamp_redundant != FS::kNone);
+        if (!skip_clamp) {
+          const SsaValueId lo = b.ConstI64(kDateMinDays);
+          const SsaValueId hi = b.ConstI64(kDateMaxDays);
+          value.bits = Sel(
+              b.ICmp(SsaCmpPred::kSLt, value.bits, lo), lo,
+              Sel(b.ICmp(SsaCmpPred::kSGt, value.bits, hi), hi, value.bits));
+        }
+        if (IsConstFalse(b.Program(), value.is_null) && !range.has_value()) {
+          range =
+              Proven<IntRange>{IntRange::Bounded(kDateMinDays, kDateMaxDays)};
+        }
+      } else if (IsConstFalse(b.Program(), value.is_null) &&
+                 !range.has_value()) {
+        if (inst.kind == LK::kImm && inst.type == VT::kInt64) {
+          range = Proven<IntRange>{
+              IntRange::Singleton(program.imm_words[inst.lhs])};
+        } else if (inst.kind == LK::kCallBuiltin &&
+                   inst.builtin == SF::kBitCount) {
+          range = Proven<IntRange>{IntRange::Bounded(0, 64)};
+        }
+      }
+      note_uncaught(id, failed);
+      values.push_back({value, failed, dec, range});
+    }
+
+    if (!a.hoist.empty()) return values;
+    SsaValueId sql_failed = bfalse;
+    if (program.outputs.empty()) {
+      sql_failed = values.back().failed;
+    } else if (!a.only_roots.empty()) {
+      for (const size_t ri : a.only_roots) {
+        sql_failed = Bor(sql_failed, values[program.outputs[ri]].failed);
+      }
+    } else {
+      for (const uint32_t root : program.outputs) {
+        sql_failed = Bor(sql_failed, values[root].failed);
+      }
+    }
+    const SsaValueId total_failed =
+        Bor(Bor(runtime_failure, pure_replay), sql_failed);
+    const SsaValueId row_failed = dyn_invalid_code != kInvalidSsaValue
+                                      ? Bor(total_failed, dyn_invalid_code)
+                                      : total_failed;
+    if (a.err_io != nullptr && IsConstFalse(b.Program(), runtime_failure)) {
+      *a.err_io = Bor(*a.err_io, row_failed);
+      return values;
+    }
+    EmitBailIf(b, row_failed, bail_ret, /*per_lane_valid=*/true);
+    return values;
+  }
+
+  std::vector<SsaExprVal> PrecomputeScalar(const LambScalar& program,
+                                           SsaValueId literals,
+                                           const StageOptResult* opt,
+                                           span<const uint8_t> needed = {}) {
+    auto mask = program.InvariantMask();
+    if (!mask.empty() && !needed.empty()) {
+      for (size_t id = 0; id < mask.size() && id < needed.size(); ++id) {
+        if (needed[id] == 0U) mask[id] = 0U;
+      }
+    }
+    if (mask.empty()) return {};
+    const SsaDerivedMap empty_derived;
+    return EvaluateScalar({.program = program,
+                           .cols = {},
+                           .literals = literals,
+                           .derived = empty_derived,
+                           .hoist = mask,
+                           .opt = opt});
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Slice 1 Helpers: Scalar HT Lookup & SoA Slot Updates in Pure LambSSA
+// ---------------------------------------------------------------------------
+
+SsaValueId EmitHtLookupScalarSsa(LambSsaBuilder& b,
+                                 StageProgram::HtLayout layout,
+                                 SsaValueId table, SsaValueId p0, SsaValueId p1,
+                                 SsaValueId key, SsaValueId start_hash) {
+  constexpr int64_t kEmpty = std::bit_cast<int64_t>(FlatAoS16Slot::kEmpty);
+  const SsaValueId empty_v = b.ConstI64(kEmpty);
+  using L = StageProgram::HtLayout;
+  auto in_span = [&](const std::function<SsaValueId(SsaValueId)>& load_fn) {
+    const SsaValueId slot = b.Sub(key, p0);
+    return EmitIfElse1(
+        b, b.ICmp(SsaCmpPred::kULe, slot, p1), "htp.in", SsaType::I64(),
+        [&] { return load_fn(slot); }, [&] { return empty_v; });
+  };
+  switch (layout) {
+    case L::kFlatAoS16: {
+      static_assert(sizeof(FlatAoS16Slot) == 16 &&
+                    offsetof(FlatAoS16Slot, key) == 0 &&
+                    offsetof(FlatAoS16Slot, head) == 8);
+      const std::array<SsaValueId, 2> inits{start_hash, empty_v};
+      auto wh = b.BeginWhile("htp.slot", inits);
+      const SsaValueId pos = wh.carried[0];
+      const SsaValueId slot_p = b.Gep(table, pos, 16);
+      const SsaValueId head =
+          b.Load(b.Gep(slot_p, b.ConstI64(8), 1), SsaType::I64(), 8);
+      const std::array<SsaValueId, 2> miss_y{pos, empty_v};
+      b.BreakIf(b.ICmp(SsaCmpPred::kEq, head, empty_v), miss_y);
+      const SsaValueId skey = b.Load(slot_p, SsaType::I64(), 16);
+      const std::array<SsaValueId, 2> hit_y{pos, head};
+      b.BreakIf(b.ICmp(SsaCmpPred::kEq, skey, key), hit_y);
+      const std::array<SsaValueId, 2> next{b.And(b.Add(pos, b.ConstI64(1)), p0),
+                                           empty_v};
+      return b.EndLoop(wh, next)[1];
+    }
+    case L::kDirectArray:
+      return in_span([&](SsaValueId slot) {
+        return b.SExt(b.LoadAt(table, slot, SsaType::I32(), alignof(uint32_t)),
+                      SsaType::I64());
+      });
+    case L::kBitset:
+      return in_span([&](SsaValueId slot) {
+        return b.Select(b.LoadBit(table, slot, 1, /*maybe_absent=*/false,
+                                  /*rotate=*/false),
+                        b.ConstI64(0), empty_v);
+      });
+    case L::kSingleton:
+      return b.Select(b.ICmp(SsaCmpPred::kEq, key, p0),
+                      p1 != kInvalidSsaValue ? p1 : b.ConstI64(0), empty_v);
+    case L::kSwiss16:
+      return empty_v;
+  }
+  return empty_v;
+}
+
+SsaValueId EmitExtremeBetterSsa(LambSsaBuilder& b, JitStageAggKind kind,
+                                SsaValueId a, SsaValueId cur) {
+  if (kind == Agg::kMinInt64) return b.ICmp(SsaCmpPred::kSLt, a, cur);
+  if (kind == Agg::kMaxInt64) return b.ICmp(SsaCmpPred::kSGt, a, cur);
+  const SsaValueId af = b.BitCast(a, SsaType::F64());
+  const SsaValueId bf = b.BitCast(cur, SsaType::F64());
+  return kind == Agg::kMinDouble ? b.FCmp(SsaCmpPred::kOLt, af, bf)
+                                 : b.FCmp(SsaCmpPred::kOGt, af, bf);
+}
+
+void EmitSoaCheckAndUpdateSsa(LambSsaBuilder& b, SsaValueId group,
+                              const SoaAggSlot& sl, JitStageAggKind kind,
+                              SsaValueId valid, SsaValueId raw, SsaValueId w0,
+                              SsaValueId bail_ret) {
+  const SsaValueId z64 = b.ConstI64(0);
+  const SsaValueId one64 = b.ConstI64(1);
+  auto word = [&](size_t w) {
+    return b.Gep(group, b.ConstI64(static_cast<int64_t>(sl.off + w)), 8);
+  };
+  auto bump = [&](size_t w, SsaValueId delta) {
+    const SsaValueId p = word(w);
+    b.Store(p, b.Add(b.Load(p, SsaType::I64()), delta));
+  };
+
+  if (AggStateLayout::IsDoubleExtreme(kind)) {
+    const SsaValueId nan = b.IsNaN(b.BitCast(raw, SsaType::F64()));
+    EmitBailIf(b, valid != kInvalidSsaValue ? b.And(valid, nan) : nan,
+               bail_ret);
+  }
+  if (sl.window_sum) {
+    const SsaValueId bfalse = b.ConstBool(false);
+    const std::array<SsaValueId, 6> zst{z64, z64, z64, bfalse, bfalse, bfalse};
+    const SsaValueId keep =
+        valid != kInvalidSsaValue ? valid : b.ConstBool(true);
+    const auto st = b.ExactF64WinStep(raw, keep, w0, zst,
+                                      /*two_limb=*/false, /*split_oow=*/false);
+    EmitBailIf(b, st[5], bail_ret);
+    const SsaValueId meta =
+        b.Or(b.ZExt(st[3], SsaType::I64()),
+             b.Select(st[4], b.ConstI64(int64_t{1} << 32U), z64));
+    bump(0, st[0]);
+    bump(1, st[1]);
+    bump(2, st[2]);
+    bump(3, meta);
+    return;
+  }
+  if (sl.inline_sum) {
+    auto do_add = [&] {
+      const SsaValueId p = word(0);
+      const auto [sum_bits, ok] =
+          b.TwoSumAddPair(b.BitCast(b.Load(p, SsaType::I64()), SsaType::F64()),
+                          b.BitCast(raw, SsaType::F64()));
+      EmitBailIf(b, b.Not(ok), bail_ret);
+      b.Store(p, sum_bits);
+      bump(3, one64);
+    };
+    if (valid != kInvalidSsaValue) {
+      EmitIfThen(b, valid, "fg.sa", do_add, SsaBranchHint::kLikely);
+    } else {
+      do_add();
+    }
+    return;
+  }
+  if (kind == Agg::kSumInt64) {
+    const SsaValueId p = word(0);
+    const SsaValueId add_v =
+        b.SExt(valid != kInvalidSsaValue ? b.Select(valid, raw, z64) : raw,
+               SsaType::I128());
+    const SsaValueId sum =
+        b.Add(b.Load(p, SsaType::I128(), alignof(int64_t)), add_v);
+    b.Store(p, sum, alignof(int64_t));
+  } else if (IsAggExtreme(kind)) {
+    const SsaValueId p = word(0);
+    const SsaValueId cur = b.Load(p, SsaType::I64());
+    const SsaValueId take =
+        b.Or(b.ICmp(SsaCmpPred::kEq, b.Load(word(1), SsaType::I64()), z64),
+             EmitExtremeBetterSsa(b, kind, raw, cur));
+    b.Store(p, b.Select(valid != kInvalidSsaValue ? b.And(valid, take) : take,
+                        raw, cur));
+  }
+  bump(sl.count_word,
+       valid != kInvalidSsaValue ? b.ZExt(valid, SsaType::I64()) : one64);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Slice 1: Unified LambSSA Fused Star-Join + Grouped-Agg SoA Builder
+// ---------------------------------------------------------------------------
+
+LambSsaProgram BuildFusedGroupAggSsa(
+    span<const LambScalar* const> programs,
+    LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
+    bool use_opt_facts, bool wp_all_unchecked,
+    span<const StageOptResult> precomputed_proj_opts,
+    span<const StageAggBinding> reduce_aggs,
+    const StageGroupedConfig& grouped) {
+  using FgDesc = JitInt64Kernels::Impl::FusedGroupAggDesc;
+  using FgMiss = JitInt64Kernels::Impl::FusedMissDesc;
+  using FgTab = JitInt64Kernels::Impl::FusedTableDesc;
+  using StRt = JitInt64Kernels::StarProbeStepRuntime;
+
+  std::vector<JitGroupAggSpec> fg_specs;
+  fg_specs.reserve(reduce_aggs.size());
+  bool reduce_any_sum_double = false;
+  for (const auto& ab : reduce_aggs) {
+    fg_specs.push_back(ab.spec);
+    if (ab.spec.kind == Agg::kSumDouble) reduce_any_sum_double = true;
+  }
+
+  std::vector<SoaAggSlot> fg_slots(fg_specs.size());
+  const size_t fg_stride =
+      BuildSoaAggSlots(
+          fg_specs.size(), [&](size_t a) -> const auto& { return fg_specs[a]; },
+          grouped.inline_mask, fg_slots.data())
+          .stride;
+
+  auto has_call = [](const LambScalar* program) {
+    if (program == nullptr) return false;
+    for (size_t i = 0; i < program->code.size(); ++i) {
+      const auto& inst = program->code[i];
+      if ((inst.kind == LK::kCallBuiltin &&
+           !program->IsInlineBuiltin(static_cast<uint32_t>(i))) ||
+          inst.kind == LK::kInSet || inst.type == VT::kNumeric ||
+          LambScalar::SliceInput(inst.type)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool any_call = std::any_of(programs.begin(), programs.end(), has_call);
+
+  size_t total_in_sets = 0;
+  size_t total_likes = 0;
+  size_t total_div_magic = 0;
+  size_t total_str_cmps = 0;
+  size_t total_in_cols = 0;
+  size_t total_frame_slots = 0;
+  size_t total_masks_or_selects = 0;
+  for (const LambScalar* p : programs) {
+    if (p == nullptr) continue;
+    std::unordered_set<uint32_t> seen_cols;
+    std::unordered_set<uint32_t> seen_slots;
+    for (const auto& inst : p->code) {
+      if (inst.kind == LK::kInput) {
+        seen_cols.insert(inst.lhs);
+      } else if (inst.kind == LK::kFrameSlot) {
+        seen_slots.insert(inst.lhs);
+      } else if (inst.kind == LK::kMask || inst.kind == LK::kSelect) {
+        ++total_masks_or_selects;
+      } else if (inst.kind == LK::kDerivedFrame) {
+        if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
+        if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
+        if (inst.GetDerivedKind() == DK::kDivMagicI64) ++total_div_magic;
+      } else if (inst.kind == LK::kBinary &&
+                 p->code[inst.lhs].type == VT::kVarChar &&
+                 IsComparison(inst.op) && !LambScalar::IsLike(inst.op)) {
+        ++total_str_cmps;
+      }
+    }
+    total_in_cols += seen_cols.size();
+    total_frame_slots += seen_slots.size();
+  }
+
+  const bool fg_assume_nn = grouped.assume_nonnull;
+  const bool fg_defer_expr_stage =
+      grouped.is_dense && !grouped.keys.empty() &&
+      ((grouped.star_steps.empty() &&
+        (fg_assume_nn || !grouped.keys[0].nullable) &&
+        (reduce_any_sum_double || total_div_magic >= 2U ||
+         total_in_cols >= 3U || total_frame_slots >= 3U ||
+         (total_masks_or_selects > 0U &&
+          total_in_cols + total_frame_slots >= 3U))) ||
+       (!grouped.star_steps.empty() && reduce_any_sum_double));
+  std::vector<uint8_t> fg_defer_expr(programs.size(), 0U);
+  if (fg_defer_expr_stage) {
+    for (size_t i = 0; i < programs.size(); ++i) {
+      const bool is_key_expr = std::ranges::any_of(
+          grouped.keys, [i](const auto& kb) { return kb.expr_index == i; });
+      if (!is_key_expr && !programs[i]->NeedsArena()) fg_defer_expr[i] = 1U;
+    }
+  }
+
+  std::vector<StageOptResult> proj_opts;
+  if (use_opt_facts) {
+    if (precomputed_proj_opts.size() == programs.size()) {
+      proj_opts.assign(precomputed_proj_opts.begin(),
+                       precomputed_proj_opts.end());
+    } else {
+      StageOptResult unused_flt;
+      AnalyzeStageFrames(nullptr, programs, /*packed=*/false, {}, {}, {},
+                         wp_all_unchecked, &unused_flt, &proj_opts);
+    }
+  }
+
+  LambSsaBuilder b(grouped.sym_name, SsaType::I64(),
+                   "tinylamb.group_agg_fused");
+  b.Program().is_explicit_simd = true;
+  b.Program().disable_loop_vec = true;
+  if (!any_call) {
+    b.Program().fn_mem_mode = 2U;  // ModRef / ModRef / NoModRef
+    b.Program().no_sync_no_free = true;
+  }
+
+  const uint8_t in_a = b.AddAliasDomain("in", /*readonly=*/true);
+  const uint8_t scr_a = b.AddAliasDomain("scr", /*readonly=*/false);
+  const uint8_t miss_a = b.AddAliasDomain("miss", /*readonly=*/false);
+  const uint8_t cnt_a = b.AddAliasDomain("star_cnt", /*readonly=*/false);
+
+  // Omit `deref_bytes` on fg_desc so LICM does not speculatively hoist cold
+  // `miss`/`table`/`agg` descriptor loads across the fused row loop.
+  const SsaValueId fg_desc = b.AddParam({.name = "fg_desc",
+                                         .type = SsaType::Ptr(in_a),
+                                         .align = alignof(FgDesc),
+                                         .deref_bytes = 0,
+                                         .nonnull = true,
+                                         .noalias = false,
+                                         .readonly = true,
+                                         .nocapture = true});
+  const SsaValueId soa_buf = b.AddParam(
+      {.name = "soa_buf",
+       .type = SsaType::Ptr(scr_a),
+       .align = 64,
+       .deref_bytes = static_cast<uint32_t>(fg_specs.size() * sizeof(uint64_t)),
+       .nonnull = true,
+       .noalias = true,
+       .readonly = false,
+       .nocapture = true});
+  const SsaValueId count_arg =
+      b.AddParam({.name = "count", .type = SsaType::I64(), .no_undef = true});
+
+  const SsaValueId z64 = b.ConstI64(0);
+  const SsaValueId one64 = b.ConstI64(1);
+  const SsaValueId bfalse = b.ConstBool(false);
+  const SsaValueId btrue = b.ConstBool(true);
+  const SsaValueId u32_max =
+      b.ConstI(SsaType::U32(), static_cast<int64_t>(UINT32_MAX));
+
+  EmitBailIf(b, b.ICmp(SsaCmpPred::kEq, count_arg, z64), z64);
+
+  SsaExprEnv env{.b = b};
+  env.in_alias = in_a;
+  env.arena_val = b.ConstNullPtr();
+  env.bail_ret = z64;
+  env.defer_div_magic = total_div_magic >= 2U;
+  env.inline_like_desc = total_likes <= 1U && programs.size() <= 1U;
+  env.inline_str_cmp = total_str_cmps <= 2U;
+  env.is_any_agg = true;
+  env.use_opt_facts = use_opt_facts;
+  env.total_in_sets = total_in_sets;
+
+  auto fg_ptr = [&](size_t off, uint8_t alias = 0) {
+    return b.DescLoad(fg_desc, static_cast<uint32_t>(off),
+                      SsaType::Ptr(alias != 0 ? alias : in_a));
+  };
+  auto ld_in = [&](SsaValueId base, size_t off, SsaType ty) {
+    return b.DescLoad(base, static_cast<uint32_t>(off), ty);
+  };
+  auto ld_arr_ptr = [&](size_t arr_off, size_t idx) {
+    return b.LoadAt(fg_ptr(arr_off), b.ConstI64(static_cast<int64_t>(idx)),
+                    SsaType::Ptr(in_a));
+  };
+  auto frame_decimals = [&](size_t frame) {
+    return FrameDecSpan(decimal_inputs, frame);
+  };
+
+  // Load non-deferred expression bindings once in entry.
+  bool any_er = false;
+  bool any_el = false;
+  for (size_t i = 0; i < programs.size(); ++i) {
+    if (fg_defer_expr[i] != 0U) continue;
+    const auto req = programs[i]->RequiredBindings();
+    any_er |= req.row;
+    any_el |= req.query;
+  }
+  const SsaValueId expr_in_arr =
+      any_er ? fg_ptr(offsetof(FgDesc, expr_inputs)) : kInvalidSsaValue;
+  const SsaValueId expr_lit_arr =
+      any_el ? fg_ptr(offsetof(FgDesc, expr_literals)) : kInvalidSsaValue;
+
+  struct ExprFrame {
+    std::vector<SsaInputBinding> cols;
+    SsaValueId literals{kInvalidSsaValue};
+    SsaDerivedMap derived;
+    std::vector<SsaValueId> imm_str_globals;
+    std::vector<SsaHoistedNumLit> hoisted_num_lits;
+    std::vector<SsaExprVal> precomputed;
+  };
+  std::vector<ExprFrame> frames(programs.size());
+  for (size_t i = 0; i < programs.size(); ++i) {
+    frames[i].imm_str_globals = env.InitImmStrGlobals(*programs[i]);
+    if (fg_defer_expr[i] != 0U) continue;
+    const auto req = programs[i]->RequiredBindings();
+    if (req.row) {
+      const SsaValueId ei = b.LoadAt(
+          expr_in_arr, b.ConstI64(static_cast<int64_t>(i)), SsaType::Ptr(in_a));
+      frames[i].cols = env.LoadInputs(*programs[i], ei, {}, frame_decimals(i),
+                                      /*defer_in_ptrs=*/true, fg_assume_nn);
+    }
+    if (req.query) {
+      frames[i].literals =
+          b.LoadAt(expr_lit_arr, b.ConstI64(static_cast<int64_t>(i)),
+                   SsaType::Ptr(in_a));
+      frames[i].hoisted_num_lits =
+          env.InitHoistedNumLits(*programs[i], frames[i].literals);
+      frames[i].derived = env.InitDerived(*programs[i], frames[i].literals);
+    }
+    frames[i].precomputed =
+        env.PrecomputeScalar(*programs[i], frames[i].literals,
+                             use_opt_facts ? &proj_opts[i] : nullptr);
+  }
+
+  const size_t ng = grouped.keys.size();
+  const size_t k_star = grouped.star_steps.size();
+  const SsaValueId sel_ptr = fg_ptr(offsetof(FgDesc, selection));
+
+  bool fg_any_expr_dec64 = false;
+  for (size_t a = 0; a < fg_specs.size(); ++a) {
+    fg_any_expr_dec64 |=
+        (reduce_aggs[a].expr_index != StageAggBinding::kDirectInput &&
+         IsDec64SumSpec(fg_specs[a]));
+  }
+  const SsaValueId dec64_lim_minus_1 =
+      fg_any_expr_dec64
+          ? EmitConstI128(b, Pow10U128(kDecimal64MaxPrecision) - 1U)
+          : kInvalidSsaValue;
+  const SsaValueId dec64_span_2x =
+      fg_any_expr_dec64
+          ? EmitConstI128(b, (Pow10U128(kDecimal64MaxPrecision) - 1U) * 2U + 1U)
+          : kInvalidSsaValue;
+
+  SsaValueId star_hit_buf = kInvalidSsaValue;
+  SsaValueId star_nrej_buf = kInvalidSsaValue;
+  if (k_star > 0U) {
+    star_hit_buf =
+        b.AllocaScratch(SsaType::I64(), static_cast<uint32_t>(k_star), cnt_a);
+    for (size_t s = 0; s < k_star; ++s) {
+      b.StoreAt(star_hit_buf, b.ConstI64(static_cast<int64_t>(s)), z64);
+    }
+    if (!fg_assume_nn) {
+      star_nrej_buf =
+          b.AllocaScratch(SsaType::I64(), static_cast<uint32_t>(k_star), cnt_a);
+      for (size_t s = 0; s < k_star; ++s) {
+        b.StoreAt(star_nrej_buf, b.ConstI64(static_cast<int64_t>(s)), z64);
+      }
+    }
+  }
+
+  auto get_dk_v = [&](size_t k) {
+    return ld_arr_ptr(offsetof(FgDesc, direct_key_vals), k);
+  };
+  auto get_dk_n = [&](size_t k) -> SsaValueId {
+    return (fg_assume_nn || !grouped.keys[k].nullable)
+               ? kInvalidSsaValue
+               : ld_arr_ptr(offsetof(FgDesc, direct_key_nulls), k);
+  };
+
+  const bool fg_dense_nn = k_star == 0U && grouped.is_dense &&
+                           (fg_assume_nn || !grouped.keys[0].nullable);
+  const bool fg_hoist_dense = fg_dense_nn && total_div_magic < 2U;
+  const SsaValueId fg_td_init =
+      (k_star == 0U && (!grouped.is_dense || fg_hoist_dense))
+          ? fg_ptr(offsetof(FgDesc, table))
+          : kInvalidSsaValue;
+  const SsaValueId fg_td =
+      (fg_hoist_dense && reduce_any_sum_double) ? kInvalidSsaValue : fg_td_init;
+  std::vector<SsaValueId> fg_dk_v(ng, kInvalidSsaValue);
+  std::vector<SsaValueId> fg_dk_n(ng, kInvalidSsaValue);
+  if (fg_hoist_dense) {
+    for (size_t k = 0; k < ng; ++k) {
+      if (grouped.keys[k].expr_index ==
+          JitInt64Kernels::StageGroupKeyBinding::kDirectInput) {
+        fg_dk_v[k] = get_dk_v(k);
+        fg_dk_n[k] = get_dk_n(k);
+      }
+    }
+  }
+  const SsaValueId fg_dense_base =
+      fg_hoist_dense
+          ? ld_in(fg_td_init, offsetof(FgTab, dense_base), SsaType::I64())
+          : kInvalidSsaValue;
+  const SsaValueId fg_dense_span =
+      fg_hoist_dense
+          ? ld_in(fg_td_init, offsetof(FgTab, dense_span), SsaType::I64())
+          : kInvalidSsaValue;
+
+  auto read_bm_null = [&](SsaValueId bm, SsaValueId r) -> SsaValueId {
+    return bm == kInvalidSsaValue
+               ? bfalse
+               : b.LoadBit(bm, r, 1, /*maybe_absent=*/true, /*rotate=*/false);
+  };
+  auto root_id_of = [&](uint32_t eidx, uint32_t ridx) -> uint32_t {
+    const LambScalar& ep = *programs[eidx];
+    return ep.outputs.empty() ? static_cast<uint32_t>(ep.code.size() - 1U)
+                              : ep.outputs[ridx];
+  };
+
+  std::vector<StageProgram::Op> fg_ops;
+  const bool has_deferred_fg_proj =
+      fg_defer_expr_stage &&
+      std::ranges::any_of(fg_defer_expr, [](uint8_t v) { return v != 0U; });
+  if (k_star > 0U || has_deferred_fg_proj) {
+    fg_ops.reserve(k_star + stage_ir.ops.size());
+    for (size_t s = 0; s < k_star; ++s) {
+      fg_ops.push_back(StageProgram::Op{
+          .kind = StageProgram::OpKind::kHtProbe,
+          .scalar_id = static_cast<uint32_t>(s),
+          .aux = static_cast<uint32_t>(grouped.star_steps[s].layout),
+      });
+    }
+    std::vector<StageProgram::Op> deferred_proj;
+    bool saw_upsert = false;
+    for (const auto& op : stage_ir.ops) {
+      if (has_deferred_fg_proj && !saw_upsert &&
+          op.kind == StageProgram::OpKind::kProject &&
+          op.scalar_id < fg_defer_expr.size() &&
+          fg_defer_expr[op.scalar_id] != 0U) {
+        deferred_proj.push_back(op);
+        continue;
+      }
+      fg_ops.push_back(op);
+      if (op.kind == StageProgram::OpKind::kHtUpsertHit) {
+        saw_upsert = true;
+        fg_ops.insert(fg_ops.end(), deferred_proj.begin(), deferred_proj.end());
+        deferred_proj.clear();
+      }
+    }
+    fg_ops.insert(fg_ops.end(), deferred_proj.begin(), deferred_proj.end());
+  }
+  const span<const StageProgram::Op> ops =
+      !fg_ops.empty() ? span<const StageProgram::Op>{fg_ops}
+                      : span<const StageProgram::Op>{stage_ir.ops};
+
+  auto bump_counter = [&](SsaValueId buf, size_t s) {
+    const SsaValueId idx = b.ConstI64(static_cast<int64_t>(s));
+    b.StoreAt(buf, idx, b.Add(b.LoadAt(buf, idx, SsaType::I64()), one64));
+  };
+
+  auto emit_fg_loop = [&](std::optional<bool> fixed_has_sel, std::string tag) {
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, std::move(tag), z64,
+                          count_arg, {}, 1);
+    // 1-shot while gives structured `continue` via BreakIf without loop
+    // back-edges.
+    auto row_w = b.BeginWhile("fg.row", {});
+    const SsaValueId lane = lp.iv;
+    const SsaValueId has_sel = fixed_has_sel.has_value()
+                                   ? (*fixed_has_sel ? btrue : bfalse)
+                                   : b.IsNotNullPtr(sel_ptr);
+    const SsaValueId row =
+        fixed_has_sel.has_value()
+            ? (*fixed_has_sel ? b.ZExt(b.LoadAt(sel_ptr, lane, SsaType::U32()),
+                                       SsaType::I64())
+                              : lane)
+            : EmitIfElse1(
+                  b, has_sel, "fg.s", SsaType::I64(),
+                  [&] {
+                    return b.ZExt(b.LoadAt(sel_ptr, lane, SsaType::U32()),
+                                  SsaType::I64());
+                  },
+                  [&] { return lane; });
+
+    std::vector<SsaValueId> row_for_src(k_star + 1U, row);
+    std::vector<SsaValueId> expr_col_rows;
+    std::vector<std::vector<SsaExprVal>> evals(programs.size());
+    std::vector<SsaValueId> keys;
+    SsaValueId key_null_mask = kInvalidSsaValue;
+    SsaValueId hash_v = kInvalidSsaValue;
+    SsaValueId group_ptr = kInvalidSsaValue;
+
+    for (const auto& op : ops) {
+      switch (op.kind) {
+        case StageProgram::OpKind::kHtProbe: {
+          const size_t s = op.scalar_id;
+          const auto& step = grouped.star_steps[s];
+          const SsaValueId st_p =
+              b.Gep(fg_ptr(offsetof(FgDesc, star_steps)),
+                    b.ConstI64(static_cast<int64_t>(s * sizeof(StRt))), 1);
+          const SsaValueId krow = row_for_src[step.key_source];
+          SsaValueId key_is_null = bfalse;
+          if (!fg_assume_nn && step.key_source == 0U) {
+            key_is_null = env.Band(has_sel, b.ICmp(SsaCmpPred::kEq, krow,
+                                                   b.ConstI64(kNullRowIndex)));
+          }
+          auto run_probe_body = [&]() -> SsaValueId {
+            const SsaValueId key =
+                b.LoadAt(ld_in(st_p, offsetof(StRt, keys), SsaType::Ptr(in_a)),
+                         krow, SsaType::I64());
+            const SsaValueId p0 =
+                ld_in(st_p, offsetof(StRt, param0), SsaType::I64());
+            const bool need_brow = !step.is_semi && !step.is_anti;
+            using L = StageProgram::HtLayout;
+            const SsaValueId tbl =
+                step.layout != L::kSingleton
+                    ? ld_in(st_p, offsetof(StRt, table_ptr), SsaType::Ptr(in_a))
+                    : kInvalidSsaValue;
+            const SsaValueId p1 =
+                (step.layout == L::kDirectArray || step.layout == L::kBitset ||
+                 (step.layout == L::kSingleton && need_brow))
+                    ? ld_in(st_p, offsetof(StRt, param1), SsaType::I64())
+                    : kInvalidSsaValue;
+            const SsaValueId start = step.layout == L::kFlatAoS16
+                                         ? b.And(b.HashInt64(key), p0)
+                                         : kInvalidSsaValue;
+            const SsaValueId head =
+                EmitHtLookupScalarSsa(b, step.layout, tbl, p0, p1, key, start);
+            const SsaValueId hit = b.ICmp(
+                SsaCmpPred::kNe, head,
+                b.ConstI64(std::bit_cast<int64_t>(FlatAoS16Slot::kEmpty)));
+            const SsaValueId pass = step.is_anti ? b.Not(hit) : hit;
+            b.BreakIf(b.Not(pass));
+            bump_counter(star_hit_buf, s);
+            if (!need_brow) return z64;
+            SsaValueId brow = b.Trunc(head, SsaType::U32());
+            if (step.layout == L::kFlatAoS16) {
+              static_assert(sizeof(LowProbe::Entry) == 16 &&
+                            offsetof(LowProbe::Entry, row) == 0);
+              const SsaValueId ents =
+                  ld_in(st_p, offsetof(StRt, entries), SsaType::Ptr(in_a));
+              brow = EmitIfElse1(
+                  b, b.IsNotNullPtr(ents), "fg.spe", SsaType::U32(),
+                  [&] {
+                    return b.Trunc(
+                        b.Load(b.Gep(ents, head, 16), SsaType::I64()),
+                        SsaType::U32());
+                  },
+                  [&] { return b.ConstI(SsaType::U32(), 0); });
+            }
+            return b.ZExt(brow, SsaType::I64());
+          };
+
+          if (!fg_assume_nn && (step.key_source == 0U || step.key_nullable)) {
+            if (step.key_nullable) {
+              const SsaValueId bm_null = EmitIfElse1(
+                  b, key_is_null, "fg.skc", SsaType::Bool(),
+                  [&] { return btrue; },
+                  [&] {
+                    return read_bm_null(ld_in(st_p, offsetof(StRt, key_nulls),
+                                              SsaType::Ptr(in_a)),
+                                        krow);
+                  },
+                  SsaBranchHint::kUnlikely);
+              key_is_null = bm_null;
+            }
+            if (!step.is_anti) {
+              EmitIfThen(
+                  b, key_is_null, "fg.snull",
+                  [&] {
+                    bump_counter(star_nrej_buf, s);
+                    b.BreakIf(btrue);
+                  },
+                  SsaBranchHint::kUnlikely);
+              const SsaValueId brow64 = run_probe_body();
+              if (!step.is_semi) row_for_src[s + 1U] = brow64;
+            } else {
+              (void)EmitIfElse1(
+                  b, key_is_null, "fg.snull", SsaType::I64(),
+                  [&] {
+                    bump_counter(star_nrej_buf, s);
+                    bump_counter(star_hit_buf, s);
+                    return z64;
+                  },
+                  run_probe_body, SsaBranchHint::kUnlikely);
+            }
+          } else {
+            const SsaValueId brow64 = run_probe_body();
+            if (!step.is_semi && !step.is_anti) row_for_src[s + 1U] = brow64;
+          }
+          break;
+        }
+        case StageProgram::OpKind::kProject: {
+          const size_t e = op.scalar_id;
+          if (e == 0U && k_star > 0U && !grouped.expr_col_sources.empty() &&
+              expr_col_rows.empty()) {
+            expr_col_rows.reserve(grouped.expr_col_sources.size());
+            for (const uint8_t src : grouped.expr_col_sources) {
+              expr_col_rows.push_back(row_for_src[src]);
+            }
+          }
+          const auto& fr = frames[e];
+          std::vector<SsaInputBinding> local_cols;
+          SsaDerivedMap local_derived;
+          SsaValueId lit_ptr = fr.literals;
+          const bool is_def =
+              e < fg_defer_expr.size() && fg_defer_expr[e] != 0U;
+          if (is_def) {
+            const auto req = programs[e]->RequiredBindings();
+            if (req.row) {
+              const SsaValueId ei =
+                  ld_arr_ptr(offsetof(FgDesc, expr_inputs), e);
+              local_cols =
+                  env.LoadInputs(*programs[e], ei, {}, frame_decimals(e),
+                                 /*defer_in_ptrs=*/true, fg_assume_nn);
+            }
+            if (req.query) {
+              lit_ptr = ld_arr_ptr(offsetof(FgDesc, expr_literals), e);
+              local_derived = env.InitDerived(*programs[e], lit_ptr);
+            }
+          }
+          evals[e] = env.EvaluateScalar(
+              {.program = *programs[e],
+               .cols = is_def ? local_cols : fr.cols,
+               .literals = lit_ptr,
+               .derived = is_def ? local_derived : fr.derived,
+               .imm_str_globals = fr.imm_str_globals,
+               .hoisted_num_lits = fr.hoisted_num_lits,
+               .physical = row,
+               .cached = fr.precomputed,
+               .assume_nonnull = fg_assume_nn,
+               .opt = use_opt_facts ? &proj_opts[e] : nullptr,
+               .col_rows = (k_star > 0U && e == 0U)
+                               ? span<const SsaValueId>{expr_col_rows}
+                               : span<const SsaValueId>{}});
+          break;
+        }
+        case StageProgram::OpKind::kKeyPack: {
+          keys.assign(ng, kInvalidSsaValue);
+          SsaValueId nm = b.ConstI(SsaType::U16(), 0);
+          for (size_t k = 0; k < ng; ++k) {
+            const auto& kb = grouped.keys[k];
+            SsaValueId bits = kInvalidSsaValue;
+            SsaValueId is_null = bfalse;
+            if (kb.expr_index !=
+                JitInt64Kernels::StageGroupKeyBinding::kDirectInput) {
+              const auto& ln =
+                  evals[kb.expr_index][root_id_of(kb.expr_index, kb.root_index)]
+                      .value;
+              bits = ln.bits;
+              is_null = ln.is_null;
+            } else {
+              const SsaValueId kr =
+                  k_star > 0U ? row_for_src[kb.row_source] : row;
+              const SsaValueId dkn =
+                  fg_dk_n[k] != kInvalidSsaValue ? fg_dk_n[k] : get_dk_n(k);
+              is_null = read_bm_null(dkn, kr);
+              if (IsConstFalse(b.Program(), is_null)) {
+                const SsaValueId dkv =
+                    fg_dk_v[k] != kInvalidSsaValue ? fg_dk_v[k] : get_dk_v(k);
+                bits = b.LoadAt(dkv, kr, SsaType::I64());
+              } else {
+                bits = EmitIfElse1(
+                    b, is_null, "fg.dk", SsaType::I64(), [&] { return z64; },
+                    [&] {
+                      const SsaValueId dkv = fg_dk_v[k] != kInvalidSsaValue
+                                                 ? fg_dk_v[k]
+                                                 : get_dk_v(k);
+                      return b.LoadAt(dkv, kr, SsaType::I64());
+                    });
+              }
+            }
+            if (kb.is_double) {
+              const SsaValueId mag =
+                  b.And(bits, b.ConstI64(0x7FFFFFFFFFFFFFFFLL));
+              bits = b.Select(
+                  b.ICmp(SsaCmpPred::kUGt, mag,
+                         b.ConstI64(0x7FF0000000000000LL)),
+                  b.ConstI64(std::bit_cast<int64_t>(kCanonicalNanHashBits)),
+                  b.Select(b.ICmp(SsaCmpPred::kEq, mag, z64), z64, bits));
+            }
+            keys[k] = env.Sel(is_null, z64, bits);
+            nm = b.Or(nm, env.Sel(is_null,
+                                  b.ConstI(SsaType::U16(),
+                                           static_cast<int64_t>(1U << k)),
+                                  b.ConstI(SsaType::U16(), 0)));
+          }
+          key_null_mask = nm;
+          break;
+        }
+        case StageProgram::OpKind::kHash: {
+          if (grouped.is_dense) break;
+          SsaValueId h =
+              b.Xor(b.ConstI64(std::bit_cast<int64_t>(0x9E3779B97F4A7C15ULL)),
+                    b.ZExt(key_null_mask, SsaType::I64()));
+          for (const SsaValueId kv : keys) {
+            h = b.HashCombine64(h, b.HashInt64(kv));
+          }
+          hash_v = b.HashInt64(h);
+          break;
+        }
+        case StageProgram::OpKind::kHtUpsertHit: {
+          auto get_td = [&] {
+            return fg_td != kInvalidSsaValue ? fg_td
+                                             : fg_ptr(offsetof(FgDesc, table));
+          };
+          SsaValueId gid = kInvalidSsaValue;
+          if (grouped.is_dense) {
+            const SsaValueId k0 = keys[0];
+            const SsaValueId is_n = b.ICmp(SsaCmpPred::kNe, key_null_mask,
+                                           b.ConstI(SsaType::U16(), 0));
+            auto dense_lookup = [&]() -> SsaValueId {
+              const SsaValueId td = (fg_dense_base != kInvalidSsaValue &&
+                                     fg_dense_span != kInvalidSsaValue)
+                                        ? fg_td
+                                        : get_td();
+              const SsaValueId base =
+                  fg_dense_base != kInvalidSsaValue
+                      ? fg_dense_base
+                      : ld_in(td, offsetof(FgTab, dense_base), SsaType::I64());
+              const SsaValueId span_v =
+                  fg_dense_span != kInvalidSsaValue
+                      ? fg_dense_span
+                      : ld_in(td, offsetof(FgTab, dense_span), SsaType::I64());
+              const SsaValueId off = b.Sub(k0, base);
+              return EmitIfElse1(
+                  b, b.ICmp(SsaCmpPred::kULt, off, span_v), "fg.dr",
+                  SsaType::U32(),
+                  [&] {
+                    const SsaValueId gtd =
+                        td != kInvalidSsaValue ? td : get_td();
+                    return b.LoadAt(ld_in(gtd, offsetof(FgTab, dense_gids),
+                                          SsaType::Ptr(in_a)),
+                                    off, SsaType::U32());
+                  },
+                  [&] { return u32_max; }, SsaBranchHint::kLikely);
+            };
+            gid =
+                IsConstFalse(b.Program(), is_n)
+                    ? dense_lookup()
+                    : EmitIfElse1(
+                          b, is_n, "fg.dn", SsaType::U32(),
+                          [&] {
+                            return b.Trunc(
+                                ld_in(get_td(), offsetof(FgTab, dense_null_gid),
+                                      SsaType::I64()),
+                                SsaType::U32());
+                          },
+                          dense_lookup, SsaBranchHint::kUnlikely);
+          } else {
+            const SsaValueId td = get_td();
+            const SsaValueId buckets =
+                ld_in(td, offsetof(FgTab, buckets), SsaType::Ptr(in_a));
+            const SsaValueId bmask =
+                ld_in(td, offsetof(FgTab, bucket_mask), SsaType::I64());
+            const SsaValueId salt =
+                b.Trunc(b.LShr(hash_v, b.ConstI64(32)), SsaType::U16());
+            const std::array<SsaValueId, 2> pinits{b.And(hash_v, bmask),
+                                                   u32_max};
+            auto pwh = b.BeginWhile("fg.p", pinits);
+            const SsaValueId idx = pwh.carried[0];
+            const SsaValueId ent = b.Gep(buckets, idx, 8);
+            const SsaValueId ent_gid = b.Load(ent, SsaType::U32());
+            const std::array<SsaValueId, 2> miss_y{idx, u32_max};
+            b.BreakIf(b.ICmp(SsaCmpPred::kEq, ent_gid, u32_max), miss_y);
+            const SsaValueId ent_salt =
+                b.Load(b.Gep(ent, b.ConstI64(4), 1), SsaType::U16());
+            EmitIfThen(
+                b, b.ICmp(SsaCmpPred::kEq, ent_salt, salt), "fg.pk",
+                [&] {
+                  const SsaValueId skn =
+                      ld_in(td, offsetof(FgTab, stored_key_nulls),
+                            SsaType::Ptr(in_a));
+                  const SsaValueId skv = ld_in(td, offsetof(FgTab, stored_keys),
+                                               SsaType::Ptr(in_a));
+                  const SsaValueId g64 = b.ZExt(ent_gid, SsaType::I64());
+                  SsaValueId eq =
+                      b.ICmp(SsaCmpPred::kEq,
+                             b.LoadAt(skn, g64, SsaType::U16()), key_null_mask);
+                  const SsaValueId kbase =
+                      b.Mul(g64, b.ConstI64(static_cast<int64_t>(ng)));
+                  for (size_t k = 0; k < ng; ++k) {
+                    const SsaValueId sk = b.LoadAt(
+                        skv, b.Add(kbase, b.ConstI64(static_cast<int64_t>(k))),
+                        SsaType::I64());
+                    eq = b.And(eq, b.ICmp(SsaCmpPred::kEq, sk, keys[k]));
+                  }
+                  const std::array<SsaValueId, 2> hit_y{idx, ent_gid};
+                  b.BreakIf(eq, hit_y);
+                },
+                SsaBranchHint::kLikely);
+            const std::array<SsaValueId, 2> pnext{
+                b.And(b.Add(idx, one64), bmask), u32_max};
+            gid = b.EndLoop(pwh, pnext)[1];
+          }
+
+          EmitIfThen(
+              b, b.ICmp(SsaCmpPred::kEq, gid, u32_max), "fg.miss",
+              [&] {
+                const SsaValueId md = fg_ptr(offsetof(FgDesc, miss));
+                EmitBailIf(b, b.IsNullPtr(md), z64);
+                const SsaValueId mrows =
+                    ld_in(md, offsetof(FgMiss, rows), SsaType::Ptr(miss_a));
+                const SsaValueId mcnt =
+                    ld_in(md, offsetof(FgMiss, count), SsaType::Ptr(miss_a));
+                const SsaValueId mcap =
+                    ld_in(md, offsetof(FgMiss, cap), SsaType::I64());
+                EmitBailIf(b, b.Or(b.IsNullPtr(mrows), b.IsNullPtr(mcnt)), z64);
+                const SsaValueId mc = b.Load(mcnt, SsaType::U32());
+                const SsaValueId mc64 = b.ZExt(mc, SsaType::I64());
+                EmitBailIf(b,
+                           b.Or(b.ICmp(SsaCmpPred::kUGe, mc64, mcap),
+                                b.ICmp(SsaCmpPred::kUGt, lane,
+                                       b.ConstI64(UINT16_MAX))),
+                           z64);
+                b.StoreAt(mrows, mc64, b.Trunc(lane, SsaType::U16()));
+                b.Store(mcnt, b.Add(mc, b.ConstI(SsaType::U32(), 1)));
+                b.BreakIf(btrue);
+              },
+              SsaBranchHint::kUnlikely);
+          group_ptr = b.Gep(soa_buf,
+                            b.Mul(b.ZExt(gid, SsaType::I64()),
+                                  b.ConstI64(static_cast<int64_t>(fg_stride))),
+                            8);
+          break;
+        }
+        case StageProgram::OpKind::kAggUpdate: {
+          const size_t a = op.scalar_id;
+          const auto& ab = reduce_aggs[a];
+          const auto& sp = fg_specs[a];
+          const auto& sl = fg_slots[a];
+          SsaValueId valid = kInvalidSsaValue;
+          SsaValueId raw = kInvalidSsaValue;
+          if (ab.expr_index != StageAggBinding::kDirectInput) {
+            const auto& ev =
+                evals[ab.expr_index][root_id_of(ab.expr_index, ab.root_index)];
+            valid = env.Bnot(ev.value.is_null);
+            if (IsDec64SumSpec(sp)) {
+              if (ev.dec.i128_val == kInvalidSsaValue) {
+                EmitBailIf(b, valid, z64);
+                raw = z64;
+              } else {
+                const SsaValueId exp_sc =
+                    b.ZExt(b.LoadAt(fg_ptr(offsetof(FgDesc, agg_col_scales)),
+                                    b.ConstI64(static_cast<int64_t>(a)),
+                                    SsaType::U8()),
+                           SsaType::I64());
+                const SsaValueId in_rng = b.ICmp(
+                    SsaCmpPred::kULt, b.Add(ev.dec.i128_val, dec64_lim_minus_1),
+                    dec64_span_2x);
+                EmitBailIf(b,
+                           env.Band(valid, b.Not(b.And(
+                                               b.ICmp(SsaCmpPred::kEq,
+                                                      ev.dec.scale_i64, exp_sc),
+                                               in_rng))),
+                           z64);
+                raw = b.Trunc(ev.dec.i128_val, SsaType::I64());
+              }
+            } else if (ReadsAggValue(sp.kind)) {
+              raw = ev.value.bits;
+            }
+          } else if (sp.kind != Agg::kCountStar) {
+            const SsaValueId ar =
+                (k_star > 0U && a < grouped.direct_agg_sources.size())
+                    ? row_for_src[grouped.direct_agg_sources[a]]
+                    : row;
+            if (!fg_assume_nn && sp.nullable) {
+              const SsaValueId bm =
+                  ld_arr_ptr(offsetof(FgDesc, direct_agg_nulls), a);
+              valid = env.Bnot(read_bm_null(bm, ar));
+            }
+            if (ReadsAggValue(sp.kind)) {
+              raw = b.LoadAt(ld_arr_ptr(offsetof(FgDesc, direct_agg_vals), a),
+                             ar, SsaType::I64());
+            }
+          }
+          const SsaValueId w0_val =
+              sl.window_sum ? b.LoadAt(fg_ptr(offsetof(FgDesc, w0_per_agg)),
+                                       b.ConstI64(static_cast<int64_t>(a)),
+                                       SsaType::I64())
+                            : kInvalidSsaValue;
+          EmitSoaCheckAndUpdateSsa(b, group_ptr, sl, sp.kind, valid, raw,
+                                   w0_val, z64);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    b.BreakIf(btrue);
+    (void)b.EndLoop(row_w, {});
+    (void)b.EndLoop(lp, {});
+  };
+
+  if (fg_dense_nn && total_div_magic >= 2U) {
+    auto ih =
+        b.BeginIf("fg.nosel", b.IsNullPtr(sel_ptr), {}, SsaBranchHint::kLikely);
+    emit_fg_loop(false, "fg.rn");
+    b.BeginElse(ih);
+    emit_fg_loop(true, "fg.rs");
+    (void)b.EndIf(ih);
+  } else {
+    emit_fg_loop(std::nullopt, "fg.r");
+  }
+
+  auto flush_star_counts = [&](size_t field_off, SsaValueId buf,
+                               std::string tag) {
+    const SsaValueId out = fg_ptr(field_off, miss_a);
+    EmitIfThen(b, b.IsNotNullPtr(out), std::move(tag), [&] {
+      for (size_t s = 0; s < k_star; ++s) {
+        const SsaValueId idx = b.ConstI64(static_cast<int64_t>(s));
+        b.StoreAt(out, idx, b.LoadAt(buf, idx, SsaType::I64()));
+      }
+    });
+  };
+  if (k_star > 0U) {
+    flush_star_counts(offsetof(FgDesc, out_step_hits), star_hit_buf, "fg.sh");
+    if (!fg_assume_nn) {
+      flush_star_counts(offsetof(FgDesc, out_step_null_rej), star_nrej_buf,
+                        "fg.sn");
+    }
+  }
+  b.Return(count_arg);
+  return std::move(b).Finish();
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Lane-Polymorphic Vector (`W >= 2`) Expression Engine (Slices 2-4)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using SsaBmWords = std::unordered_map<SsaValueId, SsaValueId>;
+
+struct SsaVecLane {
+  SsaValueId v{kInvalidSsaValue};
+  SsaValueId is_null{kInvalidSsaValue};
+  bool is_double{false};
+  bool is_slice{false};
+  SsaValueId slice_hi{kInvalidSsaValue};
+  SsaValueId slice_base{kInvalidSsaValue};
+  SsaValueId slice_lit_inl{kInvalidSsaValue};
+  bool slice_always_inl{false};
+  bool slice_never_inl{false};
+};
+
+struct SsaVecChecked {
+  SsaVecLane value;
+  SsaValueId failed{kInvalidSsaValue};
+};
+
+struct SsaSimdDecCmp {
+  SsaValueId bound_vec{kInvalidSsaValue};
+  SsaValueId is_const{kInvalidSsaValue};
+  SsaValueId const_val{kInvalidSsaValue};
+  SsaCmpPred pred{SsaCmpPred::kEq};
+  bool lit_on_rhs{false};
+  bool prepared{false};
+};
+
+struct SsaSimdDecOp {
+  SsaValueId scale_i64{kInvalidSsaValue};
+  std::optional<uint8_t> static_scale{};
+  SsaValueId lit_vec{kInvalidSsaValue};
+  SsaSimdDecCmp cmp{};
+  SsaValueId l_mul_vec{kInvalidSsaValue};
+  SsaValueId r_mul_vec{kInvalidSsaValue};
+  bool needs_l_mul{false};
+  bool needs_r_mul{false};
+  bool is_dec_op{false};
+};
+
+struct SsaSimdDecFrame {
+  std::vector<SsaSimdDecOp> ops;
+  bool has_numeric{false};
+  bool may_deopt_in_loop{false};
+};
+
+struct SsaSimdSliceLit {
+  SsaValueId lo_vec{kInvalidSsaValue};
+  SsaValueId hi_vec{kInvalidSsaValue};
+  SsaValueId body_ptr{kInvalidSsaValue};
+  SsaValueId is_inl_i1{kInvalidSsaValue};
+  bool always_inl{false};
+  bool never_inl{false};
+  bool valid{false};
+};
+
+struct SsaSimdLikeInfo {
+  std::optional<LikeShape> spec_shape{};
+  SsaValueId needle_len{kInvalidSsaValue};
+  SsaValueId needle_len32_v{kInvalidSsaValue};
+  SsaValueId w1{kInvalidSsaValue};
+  SsaValueId pat_len{kInvalidSsaValue};
+  SsaValueId pat_data{kInvalidSsaValue};
+  SsaValueId pfx_val_v{kInvalidSsaValue};
+  SsaValueId pfx_mask_v{kInvalidSsaValue};
+  SsaValueId hi_val_v{kInvalidSsaValue};
+  SsaValueId hi_mask_v{kInvalidSsaValue};
+  SsaValueId needle_le4{kInvalidSsaValue};
+  SsaValueId needle_le12{kInvalidSsaValue};
+  SsaValueId suf_data{kInvalidSsaValue};
+  SsaValueId suf_val_v{kInvalidSsaValue};
+  SsaValueId suf_mask_v{kInvalidSsaValue};
+  SsaValueId needle_le8{kInvalidSsaValue};
+  SsaValueId cnt_data{kInvalidSsaValue};
+  SsaValueId b0{kInvalidSsaValue};
+  SsaValueId b1{kInvalidSsaValue};
+  SsaValueId off_diff{kInvalidSsaValue};
+  SsaValueId like_kind{kInvalidSsaValue};
+  SsaValueId is_exact{kInvalidSsaValue};
+  SsaValueId pat_lo_vec{kInvalidSsaValue};
+  SsaValueId pat_hi_vec{kInvalidSsaValue};
+  SsaValueId pat_is_inl{kInvalidSsaValue};
+};
+
+struct SsaSimdSliceFrame {
+  std::vector<SsaSimdSliceLit> lits;
+  std::unordered_map<uint32_t, SsaSimdLikeInfo> likes;
+  bool has_slice{false};
+  bool may_deopt_in_loop{false};
+};
+
+struct SsaVecExprEnv {
+  SsaExprEnv& senv;
+  LambSsaBuilder& b;
+  uint8_t W{1};
+  SsaValueId deopt_ret{kInvalidSsaValue};
+  const LambScalar* filter{nullptr};
+  span<const LambScalar* const> programs{};
+  span<const uint8_t> input_columns{};
+  span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs{};
+
+  SsaType V64() const noexcept { return SsaType::I64(W); }
+  SsaType V32() const noexcept { return SsaType::I32(W); }
+  SsaType VU32() const noexcept { return SsaType::U32(W); }
+  SsaType VF64() const noexcept { return SsaType::F64(W); }
+  SsaType V1() const noexcept { return SsaType::Bool(W); }
+
+  SsaValueId Vi64(uint64_t c) {
+    return b.ConstI64(std::bit_cast<int64_t>(c), W);
+  }
+  SsaValueId Vi32(uint32_t c) {
+    return b.ConstI(V32(), static_cast<int64_t>(static_cast<int32_t>(c)));
+  }
+  SsaValueId Vi1(bool c) { return b.ConstBool(c, W); }
+  SsaValueId Vf(double c) { return b.ConstF64(c, W); }
+  SsaValueId Splat64(SsaValueId s) { return b.Splat(s, W); }
+  SsaValueId Splat32(SsaValueId s) { return b.Splat(s, W); }
+  SsaValueId Splat1(SsaValueId s) { return b.Splat(s, W); }
+  SsaValueId SplatF(SsaValueId s) { return b.Splat(s, W); }
+
+  std::optional<uint8_t> FindShapeTag(uint32_t frame, uint32_t src_slot,
+                                      DK dk) const noexcept {
+    for (const auto& s : shape_specs) {
+      if (s.frame == frame && s.src_slot == src_slot && s.kind == dk) {
+        return s.shape_tag;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void EmitDeoptIf(SsaValueId cond) {
+    if (IsConstFalse(b.Program(), cond)) return;
+    const SsaValueId sc =
+        b.Program().insts[cond].type.IsVector() ? b.ReduceOr(cond) : cond;
+    EmitIfThen(
+        b, sc, "simd.deopt", [&] { b.Return(deopt_ret); },
+        SsaBranchHint::kUnlikely);
+  }
+
+  SsaValueId ToVf64(const SsaVecLane& x) {
+    return x.is_double ? x.v : b.SIToFP(x.v, VF64());
+  }
+  SsaExprLane ToSsa(const SsaVecLane& x) const noexcept {
+    return {x.v, x.is_null, x.is_double};
+  }
+  SsaVecLane FromSsa(const SsaExprLane& x) {
+    const bool is_fp_val =
+        b.Program().insts[x.bits].type.kind == SsaScalarKind::kF64;
+    const SsaValueId v =
+        (x.is_double && !is_fp_val) ? b.BitCast(x.bits, VF64()) : x.bits;
+    return {v, x.is_null, x.is_double};
+  }
+  SsaValueId AsI64(const SsaVecLane& x) {
+    return x.is_double ? b.BitCast(x.v, V64()) : x.v;
+  }
+  SsaValueId AsBitsV(SsaValueId x) {
+    return b.Program().insts[x].type.kind == SsaScalarKind::kF64
+               ? b.BitCast(x, V64())
+               : x;
+  }
+  SsaValueId IsInfF(SsaValueId f) {
+    return b.FCmp(SsaCmpPred::kOEq, b.FAbs(f),
+                  Vf(std::numeric_limits<double>::infinity()));
+  }
+  SsaValueId IsFinF(SsaValueId f) {
+    return b.FCmp(SsaCmpPred::kOLt, b.FAbs(f),
+                  Vf(std::numeric_limits<double>::infinity()));
+  }
+  SsaValueId PackMask(SsaValueId vkeep) {
+    return b.BitMask(vkeep, SsaType::I64());
+  }
+  SsaValueId PopcntMask(SsaValueId vkeep) { return b.Popcnt(PackMask(vkeep)); }
+  SsaValueId BmSlice(SsaValueId bm_word, SsaValueId bit_off) {
+    if (bm_word == kInvalidSsaValue) return Vi1(false);
+    return b.BitCast(b.LShr(bm_word, bit_off), V1());
+  }
+  SsaValueId LoadBmWord(SsaValueId bm, SsaValueId word_idx) {
+    return EmitIfElse1(
+        b, b.IsNullPtr(bm), "vbm.null", SsaType::I64(),
+        [&] { return b.ConstI64(0); },
+        [&] { return b.LoadAt(bm, word_idx, SsaType::I64()); });
+  }
+  SsaValueId LoadBmSliceAt(SsaValueId bm, SsaValueId lane_base) {
+    return EmitIfElse1(
+        b, b.IsNullPtr(bm), "rbm.0", V1(), [&] { return Vi1(false); },
+        [&] {
+          if (W <= 8U) {
+            SsaValueId byte_v =
+                b.LoadAt(bm, b.LShr(lane_base, b.ConstI64(3)), SsaType::U8());
+            if (W < 8U) {
+              const SsaValueId sh =
+                  b.Trunc(b.And(lane_base, b.ConstI64(7)), SsaType::U8());
+              byte_v = b.LShr(byte_v, sh);
+            }
+            return b.BitCast(byte_v, V1());
+          }
+          const SsaValueId wv =
+              b.LoadAt(bm, b.LShr(lane_base, b.ConstI64(6)), SsaType::I64());
+          return BmSlice(wv, b.And(lane_base, b.ConstI64(63)));
+        });
+  }
+  SsaValueId LoadVecLane(bool flt, SsaValueId base, SsaValueId idx,
+                         uint32_t align = alignof(int64_t),
+                         bool nofpclass = false) {
+    return b.LoadAt(base, idx, flt ? VF64() : V64(), align, false, nofpclass);
+  }
+  SsaValueId GatherVecLane(bool flt, SsaValueId base, SsaValueId rows,
+                           SsaValueId mask) {
+    return b.Gather(base, rows, mask, flt ? Vf(0.0) : Vi64(0),
+                    flt ? VF64() : V64(), alignof(int64_t));
+  }
+  SsaValueId GatherBmAt(SsaValueId bm, SsaValueId rows, SsaValueId mask) {
+    return EmitIfElse1(
+        b, b.IsNullPtr(bm), "gbm.0", V1(), [&] { return Vi1(false); },
+        [&] {
+          const SsaValueId widx = b.LShr(rows, Vi64(6));
+          const SsaValueId bidx = b.And(rows, Vi64(63));
+          const SsaValueId words =
+              b.Gather(bm, widx, mask, Vi64(0), V64(), alignof(uint64_t));
+          const SsaValueId bit = b.And(b.LShr(words, bidx), Vi64(1));
+          return b.ICmp(SsaCmpPred::kNe, bit, Vi64(0));
+        });
+  }
+  std::tuple<SsaValueId, SsaValueId, SsaValueId> LoadSelectedRows(
+      SsaValueId rows_ptr, SsaValueId idx, SsaValueId end, std::string tag) {
+    const SsaValueId rem = b.Sub(end, idx);
+    const SsaValueId is_full = b.ICmp(SsaCmpPred::kUGe, rem, b.ConstI64(W));
+    const std::array<SsaType, 2> rts{VU32(), V1()};
+    auto ih = b.BeginIf(std::move(tag), is_full, rts, SsaBranchHint::kLikely);
+    const SsaValueId full_rows =
+        b.LoadAt(rows_ptr, idx, VU32(), alignof(uint32_t));
+    const std::array<SsaValueId, 2> full_y{full_rows, Vi1(true)};
+    b.BeginElse(ih, full_y);
+    const SsaValueId ramp = b.Iota(b.ConstI(SsaType::U32(), 0), VU32());
+    const SsaValueId tail_mask = b.ICmp(
+        SsaCmpPred::kULt, ramp, b.Splat(b.Trunc(rem, SsaType::U32()), W));
+    const SsaValueId tail_rows =
+        b.MaskedLoad(rows_ptr, idx, tail_mask, b.ConstI(VU32(), 0), VU32(),
+                     alignof(uint32_t));
+    const std::array<SsaValueId, 2> tail_y{tail_rows, tail_mask};
+    const auto out = b.EndIf(ih, tail_y);
+    return {b.ZExt(out[0], V64()), out[1],
+            b.Select(is_full, b.ConstI64(W), rem)};
+  }
+
+  SsaValueId SliceLen32V(SsaValueId lo_v) {
+    if constexpr (std::endian::native == std::endian::little) {
+      return b.Trunc(lo_v, V32());
+    } else {
+      return b.Trunc(b.LShr(lo_v, Vi64(32)), V32());
+    }
+  }
+  SsaValueId SlicePfxBe32V(SsaValueId lo_v) {
+    if constexpr (std::endian::native == std::endian::little) {
+      return b.ByteSwap(b.Trunc(b.LShr(lo_v, Vi64(32)), V32()));
+    } else {
+      return b.Trunc(lo_v, V32());
+    }
+  }
+  SsaValueId SliceTailBe64V(SsaValueId hi_v) {
+    if constexpr (std::endian::native == std::endian::little) {
+      return b.ByteSwap(hi_v);
+    } else {
+      return hi_v;
+    }
+  }
+  SsaValueId SwarAsciiCaseV(SsaValueId w, bool upper, uint64_t hi_mask) {
+    const SsaValueId w_lo = b.And(w, Vi64(0x7F7F7F7F7F7F7F7FULL));
+    const SsaValueId add_c =
+        Vi64(upper ? 0x1F1F1F1F1F1F1F1FULL : 0x3F3F3F3F3F3F3F3FULL);
+    const SsaValueId sub_c =
+        Vi64(upper ? 0xFAFAFAFAFAFAFAFAULL : 0xDADADADADADADADAULL);
+    const SsaValueId is_hit =
+        b.And(b.And(b.And(b.Not(w), b.Add(w_lo, add_c)), b.Sub(sub_c, w_lo)),
+              Vi64(hi_mask));
+    const SsaValueId bit = b.LShr(is_hit, Vi64(2));
+    return upper ? b.Xor(w, bit) : b.Or(w, bit);
+  }
+
+  SsaSimdDecFrame BuildSimdDecFrame(
+      const LambScalar& program, span<const SsaInputBinding> cols,
+      SsaValueId literals, span<const SsaHoistedNumLit> hoisted_lits,
+      span<const uint8_t> needed = {},
+      span<const LambScalar::DecimalInput> out_dec = {}) {
+    SsaSimdDecFrame fr;
+    const size_t n = program.code.size();
+    for (size_t id = 0; id < n; ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
+      if (program.code[id].type == VT::kNumeric) {
+        fr.has_numeric = true;
+        break;
+      }
+    }
+    if (!fr.has_numeric) return fr;
+    fr.ops.resize(n);
+    std::vector<uint8_t> non_cmp_user(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+      if (!needed.empty() && needed[i] == 0U) continue;
+      const auto& inst = program.code[i];
+      if (inst.kind == LK::kMask || inst.kind == LK::kDerivedFrame) continue;
+      const bool is_cmp_bin =
+          (inst.kind == LK::kBinary || inst.kind == LK::kNullIf) &&
+          LambScalar::IsComparisonPredicate(inst.op);
+      if (is_cmp_bin) {
+        if (inst.kind == LK::kNullIf) non_cmp_user[inst.lhs] = 1;
+        continue;
+      }
+      program.ForEachOperand(
+          static_cast<uint32_t>(i),
+          [&](uint32_t c, LambScalar::Mask) { non_cmp_user[c] = 1; });
+    }
+    if (!out_dec.empty()) {
+      auto mark_root = [&](size_t ri, size_t rid) {
+        if (ri < out_dec.size() &&
+            out_dec[ri].layout == DecimalLayout::kDec64 && rid < n &&
+            (needed.empty() || needed[rid] != 0U)) {
+          non_cmp_user[rid] = 1;
+        }
+      };
+      if (program.outputs.empty()) {
+        if (n > 0) mark_root(0U, n - 1U);
+      } else {
+        for (size_t ri = 0; ri < program.outputs.size(); ++ri) {
+          mark_root(ri, program.outputs[ri]);
+        }
+      }
+    }
+    auto scale_of =
+        [&](size_t idx) -> std::pair<SsaValueId, std::optional<uint8_t>> {
+      const auto& c = program.code[idx];
+      if (c.type == VT::kNumeric) {
+        return {fr.ops[idx].scale_i64, fr.ops[idx].static_scale};
+      }
+      return {b.ConstI64(0), uint8_t{0}};
+    };
+    auto prepare_align = [&](size_t l_id, size_t r_id, SsaSimdDecOp& dst) {
+      const auto [lsc, lstat] = scale_of(l_id);
+      const auto [rsc, rstat] = scale_of(r_id);
+      if (program.code[l_id].kind == LK::kNull) {
+        dst.scale_i64 = rsc;
+        dst.static_scale = rstat;
+        return;
+      }
+      if (program.code[r_id].kind == LK::kNull) {
+        dst.scale_i64 = lsc;
+        dst.static_scale = lstat;
+        return;
+      }
+      if (lstat.has_value() && rstat.has_value()) {
+        const uint8_t ls = *lstat;
+        const uint8_t rs = *rstat;
+        const uint8_t cs = std::max(ls, rs);
+        dst.scale_i64 = b.ConstI64(cs);
+        dst.static_scale = cs;
+        if (ls != rs) {
+          const auto d = static_cast<uint8_t>(ls < rs ? rs - ls : ls - rs);
+          if (d > 18U) {
+            EmitDeoptIf(b.ConstBool(true));
+            return;
+          }
+          SsaValueId& mul_v = ls < rs ? dst.l_mul_vec : dst.r_mul_vec;
+          bool& need = ls < rs ? dst.needs_l_mul : dst.needs_r_mul;
+          mul_v = Vi64(U64(Pow10U128(d)));
+          need = true;
+          fr.may_deopt_in_loop = true;
+        }
+        return;
+      }
+      const SsaValueId l_ge_r = b.ICmp(SsaCmpPred::kUGe, lsc, rsc);
+      const SsaValueId common = b.Select(l_ge_r, lsc, rsc);
+      const SsaValueId diff =
+          b.Select(l_ge_r, b.Sub(lsc, rsc), b.Sub(rsc, lsc));
+      EmitDeoptIf(b.ICmp(SsaCmpPred::kULt, b.ConstI64(18), diff));
+      const SsaValueId fac = senv.LoadPow10I64(diff);
+      const SsaValueId lm = b.Select(l_ge_r, b.ConstI64(1), fac);
+      const SsaValueId rm = b.Select(l_ge_r, fac, b.ConstI64(1));
+      dst.scale_i64 = common;
+      dst.l_mul_vec = Splat64(lm);
+      dst.r_mul_vec = Splat64(rm);
+      dst.needs_l_mul = true;
+      dst.needs_r_mul = true;
+      fr.may_deopt_in_loop = true;
+    };
+    auto cmp_pred_for_dec = [](BO eff_op) noexcept -> SsaCmpPred {
+      const BO mapped = eff_op == BO::kLessThan            ? BO::kLessThanEquals
+                        : eff_op == BO::kGreaterThanEquals ? BO::kGreaterThan
+                                                           : eff_op;
+      return ToSsaCmpPred(mapped).value_or(SsaCmpPred::kEq);
+    };
+    for (size_t i = 0; i < n; ++i) {
+      if (!needed.empty() && needed[i] == 0U) continue;
+      const auto& inst = program.code[i];
+      auto& op = fr.ops[i];
+      if (inst.kind == LK::kMask || inst.kind == LK::kDerivedFrame) continue;
+      if (!InstTouchesNumeric(program, i)) continue;
+      op.is_dec_op = true;
+      switch (inst.kind) {
+        case LK::kInput: {
+          const uint8_t sc = cols[inst.lhs].decimal.scale;
+          op.scale_i64 = b.ConstI64(sc);
+          op.static_scale = sc;
+          break;
+        }
+        case LK::kNull:
+        case LK::kPromoteNumeric:
+          op.scale_i64 = b.ConstI64(0);
+          op.static_scale = uint8_t{0};
+          break;
+        case LK::kImm: {
+          const int64_t hi = program.imm_words[inst.lhs];
+          const int64_t lo = program.imm_words[inst.lhs + 1];
+          const auto sc = static_cast<uint8_t>(program.imm_words[inst.lhs + 2]);
+          op.scale_i64 = b.ConstI64(sc);
+          op.static_scale = sc;
+          if (hi == (lo < 0 ? int64_t{-1} : int64_t{0}) && sc <= 18U) {
+            op.lit_vec = Vi64(U64(lo));
+          }
+          break;
+        }
+        case LK::kFrameSlot: {
+          if (non_cmp_user[i]) {
+            const SsaValueId v128 = hoisted_lits[i].i128_val;
+            const SsaValueId sc = hoisted_lits[i].scale_i64;
+            const auto [lo, hi] = EmitUnpackI128(b, v128);
+            const SsaValueId sign = b.AShr(lo, b.ConstI64(63));
+            const SsaValueId bad =
+                b.Or(b.ICmp(SsaCmpPred::kNe, hi, sign),
+                     b.ICmp(SsaCmpPred::kULt, b.ConstI64(18), sc));
+            EmitDeoptIf(bad);
+            op.scale_i64 = sc;
+            op.lit_vec = Splat64(lo);
+          } else if (i < hoisted_lits.size() &&
+                     hoisted_lits[i].bad_scale != kInvalidSsaValue) {
+            EmitDeoptIf(hoisted_lits[i].bad_scale);
+          }
+          break;
+        }
+        case LK::kNullIfError:
+        case LK::kUnary:
+        case LK::kCallBuiltin:
+          if (inst.type == VT::kNumeric) {
+            op.scale_i64 = fr.ops[inst.lhs].scale_i64;
+            op.static_scale = fr.ops[inst.lhs].static_scale;
+            if ((inst.kind == LK::kUnary && inst.unary == UO::kMinus) ||
+                (inst.kind == LK::kCallBuiltin && inst.builtin == SF::kAbs)) {
+              fr.may_deopt_in_loop = true;
+            }
+          }
+          break;
+        case LK::kIfError:
+        case LK::kSelect:
+        case LK::kCoalesce: {
+          const uint32_t y_id =
+              inst.kind == LK::kSelect ? program.SelectThen(i) : inst.lhs;
+          const uint32_t n_id =
+              inst.kind == LK::kSelect ? program.SelectElse(i) : inst.rhs;
+          prepare_align(y_id, n_id, op);
+          break;
+        }
+        case LK::kNullIf:
+        case LK::kBinary: {
+          if (LambScalar::IsComparisonPredicate(inst.op)) {
+            const auto& li = program.code[inst.lhs];
+            const auto& ri = program.code[inst.rhs];
+            const bool l_lit =
+                li.type == VT::kNumeric &&
+                (li.kind == LK::kFrameSlot || li.kind == LK::kImm);
+            const bool r_lit =
+                ri.type == VT::kNumeric &&
+                (ri.kind == LK::kFrameSlot || ri.kind == LK::kImm);
+            if (l_lit || r_lit) {
+              const bool lit_rhs = r_lit;
+              const uint32_t lit_id = lit_rhs ? inst.rhs : inst.lhs;
+              const uint32_t col_id = lit_rhs ? inst.lhs : inst.rhs;
+              const auto& lit_inst = program.code[lit_id];
+              const BO eff_op =
+                  LambScalar::IsDistinct(inst.op)
+                      ? BO::kEquals
+                      : (lit_rhs ? inst.op : FlipComparison(inst.op));
+              const auto [col_sc, col_stat] = scale_of(col_id);
+              SsaValueId bound_val = kInvalidSsaValue;
+              SsaValueId mode_val = kInvalidSsaValue;
+              if (lit_inst.kind == LK::kImm && col_stat.has_value()) {
+                const auto r = PrepareDec64CmpExact(
+                    program.imm_words[lit_inst.lhs],
+                    std::bit_cast<uint64_t>(
+                        program.imm_words[lit_inst.lhs + 1]),
+                    U64(program.imm_words[lit_inst.lhs + 2]), *col_stat,
+                    eff_op);
+                bound_val = b.ConstI64(std::bit_cast<int64_t>(r.bits));
+                mode_val = b.ConstI64(std::bit_cast<int64_t>(r.tag));
+              } else if (lit_inst.kind == LK::kImm) {
+                const uint32_t sp = senv.GetCallSpec(
+                    "TinylambPrepareDec64CmpParts",
+                    SsaExternalCallSpec{
+                        .name = "TinylambPrepareDec64CmpParts",
+                        .ret_type = SsaType::I64(),
+                        .arg_types = {SsaType::I64(), SsaType::I64(),
+                                      SsaType::I64(), SsaType::I64(),
+                                      SsaType::I32()},
+                        .preserve_most = true,
+                        .readonly = true,
+                        .no_sync_no_free = true,
+                        .ret_type2 = SsaType::I64(),
+                        .mem_mode = 1U,
+                    });
+                const std::array<SsaValueId, 5> args{
+                    b.ConstI64(program.imm_words[lit_inst.lhs]),
+                    b.ConstI64(program.imm_words[lit_inst.lhs + 1]),
+                    b.ConstI64(program.imm_words[lit_inst.lhs + 2]), col_sc,
+                    b.ConstI32(static_cast<int32_t>(eff_op))};
+                std::tie(bound_val, mode_val) = b.CallCold2(sp, args);
+              } else {
+                const uint32_t sp = senv.GetCallSpec(
+                    "TinylambPrepareDec64Cmp",
+                    SsaExternalCallSpec{
+                        .name = "TinylambPrepareDec64Cmp",
+                        .ret_type = SsaType::I64(),
+                        .arg_types = {SsaType::Ptr(), SsaType::I64(),
+                                      SsaType::I64(), SsaType::I32()},
+                        .preserve_most = true,
+                        .readonly = true,
+                        .no_sync_no_free = true,
+                        .readonly_args = {0},
+                        .ret_type2 = SsaType::I64(),
+                        .nocapture_args = {0},
+                    });
+                const std::array<SsaValueId, 4> args{
+                    literals, b.ConstI64(static_cast<int64_t>(lit_inst.lhs)),
+                    col_sc, b.ConstI32(static_cast<int32_t>(eff_op))};
+                std::tie(bound_val, mode_val) = b.CallCold2(sp, args);
+              }
+              EmitDeoptIf(
+                  b.ICmp(SsaCmpPred::kEq, mode_val,
+                         b.ConstI64(static_cast<int64_t>(kDec64CmpInvalid))));
+              op.cmp.bound_vec = Splat64(bound_val);
+              op.cmp.is_const = Splat1(b.ICmp(
+                  SsaCmpPred::kULe, mode_val,
+                  b.ConstI64(static_cast<int64_t>(kDec64CmpAlwaysTrue))));
+              op.cmp.const_val = Splat1(b.ICmp(
+                  SsaCmpPred::kEq, mode_val,
+                  b.ConstI64(static_cast<int64_t>(kDec64CmpAlwaysTrue))));
+              op.cmp.pred = cmp_pred_for_dec(eff_op);
+              op.cmp.lit_on_rhs = lit_rhs;
+              op.cmp.prepared = true;
+            } else {
+              prepare_align(inst.lhs, inst.rhs, op);
+            }
+            if (inst.kind == LK::kNullIf && inst.type == VT::kNumeric) {
+              op.scale_i64 = fr.ops[inst.lhs].scale_i64;
+              op.static_scale = fr.ops[inst.lhs].static_scale;
+            }
+          } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract) {
+            prepare_align(inst.lhs, inst.rhs, op);
+            fr.may_deopt_in_loop = true;
+          } else if (inst.op == BO::kMultiply) {
+            const auto [lsc, lstat] = scale_of(inst.lhs);
+            const auto [rsc, rstat] = scale_of(inst.rhs);
+            if (lstat.has_value() && rstat.has_value()) {
+              const auto sum_sc = static_cast<unsigned>(*lstat) + *rstat;
+              if (sum_sc > Numeric128::kMaxScale) {
+                EmitDeoptIf(b.ConstBool(true));
+              }
+              op.scale_i64 = b.ConstI64(static_cast<int64_t>(sum_sc));
+              op.static_scale = static_cast<uint8_t>(sum_sc);
+            } else {
+              const SsaValueId sum_sc = b.Add(lsc, rsc);
+              EmitDeoptIf(b.ICmp(SsaCmpPred::kULt,
+                                 b.ConstI64(Numeric128::kMaxScale), sum_sc));
+              op.scale_i64 = sum_sc;
+            }
+            fr.may_deopt_in_loop = true;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    if (!out_dec.empty()) {
+      auto check_out_root = [&](size_t ri, size_t rid) {
+        if (ri >= out_dec.size() ||
+            out_dec[ri].layout != DecimalLayout::kDec64 || rid >= n ||
+            (!needed.empty() && needed[rid] == 0U)) {
+          return;
+        }
+        const auto& rop = fr.ops[rid];
+        if (rop.static_scale.has_value()) {
+          if (*rop.static_scale != out_dec[ri].scale) {
+            EmitDeoptIf(b.ConstBool(true));
+          }
+        } else if (rop.scale_i64 != kInvalidSsaValue) {
+          EmitDeoptIf(
+              b.ICmp(SsaCmpPred::kNe, rop.scale_i64,
+                     b.ConstI64(static_cast<int64_t>(out_dec[ri].scale))));
+        } else {
+          EmitDeoptIf(b.ConstBool(true));
+        }
+        fr.may_deopt_in_loop = true;
+      };
+      if (program.outputs.empty()) {
+        if (n > 0) check_out_root(0U, n - 1U);
+      } else {
+        for (size_t ri = 0; ri < program.outputs.size(); ++ri) {
+          check_out_root(ri, program.outputs[ri]);
+        }
+      }
+    }
+    return fr;
+  }
+
+  SsaSimdSliceFrame BuildSimdSliceFrame(uint32_t frame_idx,
+                                        const LambScalar& program,
+                                        SsaValueId literals,
+                                        const SsaDerivedMap& derived,
+                                        span<const SsaValueId> imm_str_globals,
+                                        span<const uint8_t> needed = {}) {
+    SsaSimdSliceFrame fr;
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
+      const auto& inst = program.code[id];
+      if (LambScalar::SliceInput(inst.type)) {
+        fr.has_slice = true;
+        if (inst.kind == LK::kCallBuiltin &&
+            (inst.builtin == SF::kLower || inst.builtin == SF::kUpper)) {
+          fr.may_deopt_in_loop = true;
+        }
+      }
+    }
+    if (!fr.has_slice) return fr;
+    fr.lits.resize(program.code.size());
+    std::unordered_map<uint32_t, SsaSimdSliceLit> by_slot;
+    const SsaValueId z64 = b.ConstI64(0);
+    const SsaValueId btrue = b.ConstBool(true);
+    const SsaValueId bfalse = b.ConstBool(false);
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      if (!needed.empty() && needed[id] == 0U) continue;
+      const auto& inst = program.code[id];
+      if (!LambScalar::SliceInput(inst.type)) continue;
+      if (inst.kind == LK::kImm) {
+        const string_view text = program.ImmText(inst);
+        uint64_t w0 = 0;
+        uint64_t w1 = 0;
+        SsaSimdSliceLit lit;
+        if (text.size() <= StringSlice::kInlineLimit) {
+          const StringSlice s = StringSlice::MakeInline(text);
+          std::memcpy(&w0, &s, sizeof(w0));
+          std::memcpy(&w1, reinterpret_cast<const char*>(&s) + 8, sizeof(w1));
+          lit.always_inl = true;
+          lit.is_inl_i1 = btrue;
+        } else {
+          const StringSlice s = StringSlice::MakePointer(
+              text.data(), static_cast<uint32_t>(text.size()));
+          std::memcpy(&w0, &s, sizeof(w0));
+          lit.never_inl = true;
+          lit.is_inl_i1 = bfalse;
+        }
+        lit.lo_vec = Vi64(w0);
+        lit.hi_vec = Vi64(w1);
+        lit.body_ptr = imm_str_globals[id];
+        lit.valid = true;
+        fr.lits[id] = lit;
+      } else if (inst.kind == LK::kFrameSlot) {
+        auto [it, fresh] = by_slot.try_emplace(inst.lhs);
+        if (fresh) {
+          SsaSimdSliceLit lit;
+          const SsaValueId body_off =
+              b.LoadAt(literals, b.ConstI64(static_cast<int64_t>(inst.lhs)),
+                       SsaType::I64());
+          const SsaValueId body = b.Gep(literals, body_off, 8);
+          lit.body_ptr = body;
+          SsaValueId w0 = kInvalidSsaValue;
+          SsaValueId w1 = kInvalidSsaValue;
+          SsaValueId len32 = kInvalidSsaValue;
+          if (auto dit = derived.find(
+                  LambScalar::DerivedUseKey(DK::kSliceHeader8, inst.lhs));
+              dit != derived.end()) {
+            const SsaValueId hdr_slot = dit->second.w0;
+            w0 = b.LoadAt(hdr_slot, z64, SsaType::I64());
+            w1 = b.LoadAt(hdr_slot, b.ConstI64(1), SsaType::I64());
+            if constexpr (std::endian::native == std::endian::little) {
+              len32 = b.Trunc(w0, SsaType::U32());
+            } else {
+              len32 = b.Trunc(b.LShr(w0, b.ConstI64(32)), SsaType::U32());
+            }
+            if (const auto st =
+                    FindShapeTag(frame_idx, inst.lhs, DK::kSliceHeader8)) {
+              const auto slc = static_cast<SliceLenClass>(*st);
+              if (slc == SliceLenClass::kEmpty ||
+                  slc == SliceLenClass::kTiny1To4 ||
+                  slc == SliceLenClass::kInline5To12) {
+                lit.always_inl = true;
+              } else {
+                lit.never_inl = true;
+              }
+            }
+          } else {
+            const SsaValueId len64 = b.LoadAt(body, z64, SsaType::I64());
+            EmitDeoptIf(
+                b.ICmp(SsaCmpPred::kULt, b.ConstI64(UINT32_MAX), len64));
+            const uint32_t pack_sp =
+                senv.GetCallSpec("TinylambPackSliceHeader",
+                                 SsaExternalCallSpec{
+                                     .name = "TinylambPackSliceHeader",
+                                     .ret_type = SsaType::I64(),
+                                     .arg_types = {SsaType::Ptr()},
+                                     .preserve_most = true,
+                                     .readonly = true,
+                                     .no_sync_no_free = true,
+                                     .readonly_args = {0},
+                                     .ret_type2 = SsaType::I64(),
+                                     .nocapture_args = {0},
+                                 });
+            const std::array<SsaValueId, 1> pargs{body};
+            std::tie(w0, w1) = b.CallCold2(pack_sp, pargs);
+            len32 = b.Trunc(len64, SsaType::U32());
+          }
+          lit.lo_vec = Splat64(w0);
+          lit.hi_vec = Splat64(w1);
+          lit.is_inl_i1 =
+              lit.always_inl
+                  ? btrue
+                  : (lit.never_inl
+                         ? bfalse
+                         : b.ICmp(SsaCmpPred::kULe, len32,
+                                  b.ConstI(SsaType::U32(),
+                                           StringSlice::kInlineLimit)));
+          lit.valid = true;
+          it->second = lit;
+        }
+        fr.lits[id] = it->second;
+      }
+    }
+    auto pack_needle_u64 =
+        [&](SsaValueId ptr,
+            SsaValueId nbytes) -> std::pair<SsaValueId, SsaValueId> {
+      const std::array<SsaValueId, 1> inits{z64};
+      auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "lk.pack", z64, nbytes,
+                            inits, 1);
+      const SsaValueId bv =
+          b.ZExt(b.LoadAt(ptr, lp.iv, SsaType::U8()), SsaType::I64());
+      const SsaValueId nxt =
+          b.Or(lp.carried[0], b.Shl(bv, b.Shl(lp.iv, b.ConstI64(3))));
+      const std::array<SsaValueId, 1> ny{nxt};
+      const SsaValueId packed = b.EndLoop(lp, ny)[0];
+      const SsaValueId sh_bits =
+          b.And(b.Shl(nbytes, b.ConstI64(3)), b.ConstI64(63));
+      const SsaValueId mask = b.Select(
+          b.ICmp(SsaCmpPred::kEq, nbytes, b.ConstI64(8)), b.ConstI64(-1),
+          b.Sub(b.Shl(b.ConstI64(1), sh_bits), b.ConstI64(1)));
+      return {packed, mask};
+    };
+    for (const auto& inst : program.code) {
+      if (inst.kind != LK::kDerivedFrame ||
+          inst.GetDerivedKind() != DK::kLikeDesc) {
+        continue;
+      }
+      const uint32_t src_slot = inst.rhs;
+      if (fr.likes.contains(src_slot)) continue;
+      const auto dit =
+          derived.find(LambScalar::DerivedUseKey(DK::kLikeDesc, src_slot));
+      const auto sit = by_slot.find(src_slot);
+      if (dit == derived.end() || sit == by_slot.end()) continue;
+      SsaSimdLikeInfo info;
+      if (const auto st = FindShapeTag(frame_idx, src_slot, DK::kLikeDesc)) {
+        const auto ls = static_cast<LikeShape>(*st);
+        if (ls == LikeShape::kExact || ls == LikeShape::kPrefix ||
+            ls == LikeShape::kSuffix || ls == LikeShape::kContains) {
+          info.spec_shape = ls;
+        }
+      }
+      if (!info.spec_shape.has_value() ||
+          *info.spec_shape == LikeShape::kSuffix ||
+          *info.spec_shape == LikeShape::kContains) {
+        fr.may_deopt_in_loop = true;
+      }
+      info.needle_len = dit->second.w0;
+      info.w1 = dit->second.w1;
+      info.needle_len32_v = Splat32(b.Trunc(info.needle_len, SsaType::I32()));
+      const SsaValueId body = sit->second.body_ptr;
+      info.pat_len = b.LoadAt(body, z64, SsaType::I64());
+      info.pat_data = b.Gep(body, b.ConstI64(8), 1);
+      info.pat_lo_vec = sit->second.lo_vec;
+      info.pat_hi_vec = sit->second.hi_vec;
+      info.pat_is_inl = sit->second.is_inl_i1;
+      if (!info.spec_shape.has_value()) {
+        const SsaValueId err_tag = b.And(info.w1, b.ConstI64(3));
+        const SsaValueId kind = b.And(
+            b.LShr(info.w1, b.ConstI64(kLikeDescKindShift)), b.ConstI64(3));
+        const SsaValueId is_cnt =
+            b.ICmp(SsaCmpPred::kEq, kind, b.ConstI64(kLikeDescKindContains));
+        const SsaValueId cnt_non_ascii = b.And(
+            is_cnt,
+            b.ICmp(SsaCmpPred::kEq,
+                   b.And(info.w1, b.ConstI64(kLikeDescAsciiLiteral)), z64));
+        const SsaValueId bad_shape =
+            b.Or(b.ICmp(SsaCmpPred::kNe, err_tag, z64),
+                 b.Or(b.ICmp(SsaCmpPred::kEq, info.needle_len, b.ConstI64(-1)),
+                      b.Or(b.ICmp(SsaCmpPred::kEq, kind,
+                                  b.ConstI64(kLikeDescKindAffix)),
+                           cnt_non_ascii)));
+        EmitDeoptIf(bad_shape);
+        info.like_kind = kind;
+        info.is_exact = b.ICmp(SsaCmpPred::kEq, info.needle_len, info.pat_len);
+      }
+      const bool need_pfx = !info.spec_shape.has_value() ||
+                            *info.spec_shape == LikeShape::kPrefix;
+      const bool need_suf = !info.spec_shape.has_value() ||
+                            *info.spec_shape == LikeShape::kSuffix;
+      const bool need_cnt = !info.spec_shape.has_value() ||
+                            *info.spec_shape == LikeShape::kContains;
+      if (need_pfx) {
+        const SsaValueId safe_len =
+            b.Select(b.ICmp(SsaCmpPred::kULe, info.needle_len, info.pat_len),
+                     info.needle_len, z64);
+        const SsaValueId pfx_n =
+            b.Select(b.ICmp(SsaCmpPred::kULt, safe_len, b.ConstI64(4)),
+                     safe_len, b.ConstI64(4));
+        const auto [pv, pm] = pack_needle_u64(info.pat_data, pfx_n);
+        info.pfx_val_v = Splat64(b.Shl(pv, b.ConstI64(32)));
+        info.pfx_mask_v = Splat64(b.Shl(pm, b.ConstI64(32)));
+        const SsaValueId has_hi =
+            b.And(b.ICmp(SsaCmpPred::kULt, b.ConstI64(4), safe_len),
+                  b.ICmp(SsaCmpPred::kULe, safe_len,
+                         b.ConstI64(StringSlice::kInlineLimit)));
+        const SsaValueId hi_n =
+            b.Select(has_hi, b.Sub(safe_len, b.ConstI64(4)), z64);
+        const auto [hv, hm] =
+            pack_needle_u64(b.Gep(info.pat_data, b.ConstI64(4), 1), hi_n);
+        info.hi_val_v = Splat64(hv);
+        info.hi_mask_v = Splat64(hm);
+        info.needle_le4 =
+            b.ICmp(SsaCmpPred::kULe, info.needle_len, b.ConstI64(4));
+        info.needle_le12 = b.ICmp(SsaCmpPred::kULe, info.needle_len,
+                                  b.ConstI64(StringSlice::kInlineLimit));
+      }
+      if (need_suf) {
+        const SsaValueId fits =
+            b.ICmp(SsaCmpPred::kULe, info.needle_len, info.pat_len);
+        const SsaValueId suf_off =
+            b.Select(fits, b.Sub(info.pat_len, info.needle_len), z64);
+        info.suf_data = b.Gep(info.pat_data, suf_off, 1);
+        const SsaValueId suf_n = b.Select(
+            b.And(fits,
+                  b.ICmp(SsaCmpPred::kULe, info.needle_len, b.ConstI64(8))),
+            info.needle_len, z64);
+        const auto [sv, sm] = pack_needle_u64(info.suf_data, suf_n);
+        info.suf_val_v = Splat64(sv);
+        info.suf_mask_v = Splat64(sm);
+        info.needle_le8 =
+            b.ICmp(SsaCmpPred::kULe, info.needle_len, b.ConstI64(8));
+      }
+      if (need_cnt) {
+        const SsaValueId lo =
+            b.LShr(info.w1, b.ConstI64(kLikeDescContainsOffShift));
+        info.cnt_data = b.Gep(info.pat_data, lo, 1);
+        info.b0 = b.And(b.LShr(info.w1, b.ConstI64(16)), b.ConstI64(0xFF));
+        info.b1 = b.And(b.LShr(info.w1, b.ConstI64(24)), b.ConstI64(0xFF));
+        info.off_diff =
+            b.And(b.LShr(info.w1, b.ConstI64(32)), b.ConstI64(0xFF));
+      }
+      fr.likes.emplace(src_slot, info);
+    }
+    return fr;
+  }
+
+  struct EvalVecArgs {
+    const LambScalar& program;
+    span<const SsaInputBinding> cols;
+    SsaValueId literals{kInvalidSsaValue};
+    const SsaDerivedMap& derived;
+    const SsaBmWords& bm_words;
+    SsaValueId lane_base{kInvalidSsaValue};
+    SsaValueId bit_off{kInvalidSsaValue};
+    bool all_nn{false};
+    SsaValueId* err_out{nullptr};
+    SsaValueId* replay_out{nullptr};
+    const StageOptResult* opt{nullptr};
+    span<const SsaVecLane> packed_decoded{};
+    span<const uint8_t> needed{};
+    span<const size_t> active_roots{};
+    const SsaSimdDecFrame* dec_frame{nullptr};
+    const SsaSimdSliceFrame* slice_frame{nullptr};
+    uint32_t vec_align{alignof(int64_t)};
+    SsaValueId gather_rows{kInvalidSsaValue};
+    SsaValueId gather_mask{kInvalidSsaValue};
+  };
+
+  std::vector<SsaVecChecked> EvaluateVec(const EvalVecArgs& a) {
+    const LambScalar& program = a.program;
+    const size_t n = program.code.size();
+    uint32_t frame_idx = UINT32_MAX;
+    if (&program == filter) {
+      frame_idx = 0U;
+    } else {
+      for (size_t pi = 0; pi < programs.size(); ++pi) {
+        if (&program == programs[pi]) {
+          frame_idx = static_cast<uint32_t>(pi + 1U);
+          break;
+        }
+      }
+    }
+    const auto fact_at = [&](size_t id) noexcept -> const ScalarInstFacts* {
+      return (a.opt != nullptr && id < a.opt->facts.size()) ? &a.opt->facts[id]
+                                                            : nullptr;
+    };
+    const auto is_bool_canon = [&](size_t id) noexcept {
+      const ScalarInstFacts* f = fact_at(id);
+      return f != nullptr && f->bool_canonical != FS::kNone;
+    };
+    const auto is_err_never = [&](size_t id) noexcept {
+      const ScalarInstFacts* f = fact_at(id);
+      return f != nullptr && f->error_state == ErrorState::kNever &&
+             f->error_strength != FS::kNone;
+    };
+    const auto is_known_fin = [&](size_t id) noexcept {
+      const VT t = program.code[id].type;
+      if (t == VT::kInt64 || t == VT::kDate || t == VT::kTime) return true;
+      const ScalarInstFacts* f = fact_at(id);
+      return f != nullptr && f->double_range.IsFiniteNoNan() &&
+             f->range_strength != FS::kNone;
+    };
+    const auto is_narrow_i32 = [&](size_t id) noexcept {
+      const ScalarInstFacts* f = fact_at(id);
+      return f != nullptr && f->narrow_signed_bits > 0 &&
+             f->narrow_signed_bits <= 32 && f->range_strength != FS::kNone;
+    };
+    const auto is_nonneg = [&](size_t id) noexcept {
+      const ScalarInstFacts* f = fact_at(id);
+      return f != nullptr && f->range_strength != FS::kNone &&
+             !f->int_range.is_empty && f->int_range.lo >= 0;
+    };
+    auto is_fp_chain_op = [](const LambScalar::Inst& inst) noexcept {
+      return inst.kind == LK::kBinary && inst.type == VT::kDouble &&
+             (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+              inst.op == BO::kMultiply);
+    };
+
+    // E20: single-use same-mask non-NULL finite-no-NaN FP overflow coalescing.
+    std::vector<uint8_t> can_defer_fp_ovf(n, 0);
+    if (a.opt != nullptr) {
+      std::vector<uint32_t> use_cnt(n, 0);
+      std::vector<uint32_t> sole_user(n, UINT32_MAX);
+      std::vector<uint8_t> is_root(n, 0);
+      std::vector<uint8_t> static_nn(n, 0);
+      std::vector<uint8_t> fin_or_def(n, 0);
+      if (program.outputs.empty()) {
+        if (n > 0) is_root[n - 1] = 1;
+      } else {
+        for (const uint32_t r : program.outputs) is_root[r] = 1;
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const auto& inst = program.code[i];
+        if (inst.kind == LK::kMask) {
+          ++use_cnt[inst.lhs];
+          is_root[inst.lhs] = 1;
+          continue;
+        }
+        if (const uint32_t m = program.MaskOf(i); m != LambScalar::kRootMask) {
+          ++use_cnt[m - 1U];
+        }
+        program.ForEachOperand(static_cast<uint32_t>(i),
+                               [&](uint32_t c, LambScalar::Mask) {
+                                 ++use_cnt[c];
+                                 sole_user[c] = static_cast<uint32_t>(i);
+                               });
+        if (inst.kind == LK::kInput) {
+          static_nn[i] = a.all_nn ? 1 : 0;
+        } else if (inst.kind == LK::kImm || inst.kind == LK::kFrameSlot ||
+                   inst.kind == LK::kEmptyIn || inst.kind == LK::kIsError) {
+          static_nn[i] = 1;
+        } else if (is_fp_chain_op(inst)) {
+          static_nn[i] = (static_nn[inst.lhs] && static_nn[inst.rhs]) ? 1 : 0;
+        }
+        if (is_known_fin(i)) {
+          fin_or_def[i] = 1;
+        } else if (is_fp_chain_op(inst) && static_nn[i] &&
+                   fin_or_def[inst.lhs] && fin_or_def[inst.rhs]) {
+          fin_or_def[i] = 1;
+        }
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const auto& inst = program.code[i];
+        const ScalarInstFacts* sf = fact_at(i);
+        if (!is_fp_chain_op(inst) || is_root[i] || use_cnt[i] != 1U ||
+            !static_nn[i] || (sf && sf->unchecked != FS::kNone) ||
+            !fin_or_def[inst.lhs] || !fin_or_def[inst.rhs]) {
+          continue;
+        }
+        const uint32_t uid = sole_user[i];
+        if (uid >= n || program.MaskOf(uid) != program.MaskOf(i)) continue;
+        const auto& ui = program.code[uid];
+        const ScalarInstFacts* uf = fact_at(uid);
+        if (!is_fp_chain_op(ui) || !static_nn[uid] || is_err_never(uid) ||
+            (uf && (uf->unchecked != FS::kNone || uf->error_suppressed))) {
+          continue;
+        }
+        const uint32_t other = (ui.lhs == i) ? ui.rhs : ui.lhs;
+        if (!fin_or_def[other]) continue;
+        can_defer_fp_ovf[i] = 1;
+      }
+    }
+
+    const SsaValueId z64 = b.ConstI64(0);
+    const SsaValueId v_zero = Vi64(0);
+    const SsaValueId v_one = Vi64(1);
+    const SsaValueId v_false = Vi1(false);
+    const SsaValueId v_true = Vi1(true);
+    const SsaValueId v_fzero = Vf(0.0);
+
+    std::vector<SsaVecChecked> vals;
+    vals.reserve(n);
+    SsaCivilCache vec_civil_cache;
+    std::vector<SsaValueId> masks(program.masks.empty() ? 0 : n,
+                                  kInvalidSsaValue);
+    auto mask_of = [&](size_t id) -> SsaValueId {
+      const uint32_t m = program.MaskOf(id);
+      return m == LambScalar::kRootMask ? v_true : masks[m - 1];
+    };
+    SsaValueId replay_v = v_false;
+
+    auto emit_div_magic_i32_v = [&](SsaValueId x64, SsaValueId mul32_64,
+                                    SsaValueId s32_v, SsaValueId add_flag,
+                                    SsaValueId sub_flag) -> SsaValueId {
+      const SsaValueId x32 = b.Trunc(x64, V32());
+      const SsaValueId prod = b.Mul(b.SExt(x32, V64()), mul32_64);
+      SsaValueId q32 = b.Trunc(b.LShr(prod, Vi64(32)), V32());
+      q32 = senv.Sel(add_flag, b.Add(q32, x32), q32);
+      q32 = senv.Sel(sub_flag, b.Sub(q32, x32), q32);
+      q32 = b.AShr(q32, s32_v);
+      q32 = b.Add(q32, b.LShr(q32, Vi32(31)));
+      return b.SExt(q32, V64());
+    };
+
+    auto try_div_mod_v = [&](bool is_mod, uint32_t lhs_id, uint32_t rhs_id,
+                             const SsaVecLane& lv, const SsaVecLane& rv,
+                             SsaValueId* e_out) -> std::optional<SsaVecLane> {
+      const auto& ri = program.code[rhs_id];
+      const SsaValueId en = senv.Bor(lv.is_null, rv.is_null);
+      const SsaValueId nn = senv.Bnot(en);
+      const bool lhs_i32 = is_narrow_i32(lhs_id);
+      const bool lhs_nn = is_nonneg(lhs_id);
+      if (ri.kind == LK::kImm) {
+        return FromSsa(senv.EmitDivModByImm(is_mod, program.imm_words[ri.lhs],
+                                            ToSsa(lv), en, lhs_nn, lhs_i32,
+                                            e_out));
+      }
+      if (ri.kind == LK::kFrameSlot) {
+        const auto it =
+            a.derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
+        if (it == a.derived.end()) return std::nullopt;
+        const SsaDerivedBinding dm =
+            it->second.w0 != kInvalidSsaValue
+                ? it->second
+                : senv.UnpackDivMagic(it->second.w1, it->second.lazy_off);
+        const std::optional<uint8_t> spec_div_tag =
+            FindShapeTag(frame_idx, ri.lhs, DK::kDivMagicI64);
+        const SsaValueId sh_v = Splat64(dm.shift);
+        auto emit_pow2_pos = [&]() -> SsaValueId {
+          if (lhs_nn) {
+            if (is_mod) return b.And(lv.v, b.Sub(rv.v, v_one));
+            return b.LShr(b.LShr(lv.v, sh_v), v_one);
+          }
+          const SsaValueId neg = b.LShr(lv.v, Vi64(63));
+          const SsaValueId adj = b.Sub(b.Shl(b.Shl(neg, sh_v), v_one), neg);
+          const SsaValueId q = b.AShr(b.AShr(b.Add(lv.v, adj), sh_v), v_one);
+          return is_mod ? b.Sub(lv.v, b.Shl(b.Shl(q, sh_v), v_one)) : q;
+        };
+        auto emit_gm64 = [&]() -> SsaValueId {
+          SsaValueId q = b.SignedMulHi64(lv.v, Splat64(dm.w0));
+          q = senv.Sel(dm.is_add, b.Add(q, lv.v), q);
+          q = senv.Sel(dm.is_sub, b.Sub(q, lv.v), q);
+          q = b.AShr(q, sh_v);
+          q = b.Add(q, b.LShr(q, Vi64(63)));
+          if (!senv.dm_normal_only) {
+            q = senv.Sel(dm.is_pos1, lv.v, q);
+            q = senv.Sel(dm.is_neg1, b.Neg(lv.v), q);
+          }
+          return is_mod ? b.Sub(lv.v, b.Mul(q, rv.v)) : q;
+        };
+        auto emit_gm32 = [&]() -> SsaValueId {
+          const SsaValueId mul32_s = b.SExt(
+              b.Trunc(b.LShr(dm.w1, b.ConstI64(LambScalar::kDivMagicI32MulOff)),
+                      SsaType::I32()),
+              SsaType::I64());
+          const SsaValueId s32_s = b.Trunc(
+              b.LShr(
+                  b.And(dm.w1, b.ConstI64(LambScalar::kDivMagicI32ShiftMask)),
+                  b.ConstI64(LambScalar::kDivMagicI32ShiftOff)),
+              SsaType::I32());
+          const SsaValueId add32 = b.ICmp(
+              SsaCmpPred::kNe,
+              b.And(dm.w1, b.ConstI64(LambScalar::kDivMagicI32Add)), z64);
+          const SsaValueId sub32 = b.ICmp(
+              SsaCmpPred::kNe,
+              b.And(dm.w1, b.ConstI64(LambScalar::kDivMagicI32Sub)), z64);
+          const SsaValueId q = emit_div_magic_i32_v(
+              lv.v, Splat64(mul32_s), Splat32(s32_s), add32, sub32);
+          return is_mod ? b.Sub(lv.v, b.Mul(q, rv.v)) : q;
+        };
+        SsaValueId out_bits = kInvalidSsaValue;
+        if (spec_div_tag.has_value() &&
+            static_cast<DivClass>(*spec_div_tag) == DivClass::kPow2Pos) {
+          out_bits = emit_pow2_pos();
+        } else if (spec_div_tag.has_value() &&
+                   static_cast<DivClass>(*spec_div_tag) ==
+                       DivClass::kI32Magic &&
+                   lhs_i32) {
+          out_bits = emit_gm32();
+        } else if (spec_div_tag.has_value() &&
+                   static_cast<DivClass>(*spec_div_tag) ==
+                       DivClass::kI64Magic) {
+          out_bits = emit_gm64();
+        } else {
+          out_bits =
+              EmitIfElse1(b, dm.is_pow2, "dm.pow2", V64(), emit_pow2_pos, [&] {
+                if (!lhs_i32) return emit_gm64();
+                const SsaValueId has_i32 = b.ICmp(
+                    SsaCmpPred::kNe,
+                    b.And(dm.w1, b.ConstI64(LambScalar::kDivMagicHasI32)), z64);
+                return EmitIfElse1(b, has_i32, "dm.i32", V64(), emit_gm32,
+                                   emit_gm64);
+              });
+        }
+        if (senv.dm_normal_only) {
+          *e_out = v_false;
+        } else {
+          const SsaValueId neg1_ovf = senv.Sel(
+              dm.is_neg1, b.ICmp(SsaCmpPred::kEq, lv.v, Vi64(U64(kI64Min))),
+              v_false);
+          *e_out = senv.Band(nn, senv.Sel(dm.is_zero, v_true, neg1_ovf));
+          replay_v = senv.Bor(
+              replay_v, senv.Sel(dm.is_err_replay,
+                                 senv.Band(mask_of(vals.size()), nn), v_false));
+        }
+        return SsaVecLane{out_bits, en, false};
+      }
+      return std::nullopt;
+    };
+
+    auto mul_or_replay = [&](SsaValueId v, SsaValueId factor,
+                             SsaValueId active) -> SsaValueId {
+      const SsaValueId lo = b.Mul(v, factor);
+      const SsaValueId hi = b.SignedMulHi64(v, factor);
+      const SsaValueId ovf = b.ICmp(SsaCmpPred::kNe, hi, b.AShr(lo, Vi64(63)));
+      replay_v = senv.Bor(replay_v, senv.Band(active, ovf));
+      return lo;
+    };
+
+    auto emit_checked_fp_bin =
+        [&](BO op, const SsaVecLane& l, const SsaVecLane& r, SsaValueId en,
+            SsaValueId nn, SsaValueId* e_out, bool skip_check = false,
+            bool defer_check = false, bool has_deferred_child = false,
+            bool l_known_fin = false, bool r_known_fin = false) -> SsaVecLane {
+      const SsaValueId lf = ToVf64(l);
+      const SsaValueId rf = ToVf64(r);
+      SsaValueId d = kInvalidSsaValue;
+      SsaValueId div0 = v_false;
+      if (op == BO::kAdd) {
+        d = b.FAdd(lf, rf);
+      } else if (op == BO::kSubtract) {
+        d = b.FSub(lf, rf);
+      } else if (op == BO::kMultiply) {
+        d = b.FMul(lf, rf);
+      } else {
+        div0 = b.FCmp(SsaCmpPred::kOEq, rf, v_fzero);
+        const SsaValueId safe_r =
+            skip_check ? rf : senv.Sel(senv.Bor(en, div0), Vf(1.0), rf);
+        d = b.FDiv(lf, safe_r);
+      }
+      if ((skip_check && !has_deferred_child) || defer_check) {
+        *e_out = v_false;
+      } else if (has_deferred_child && op != BO::kDivide) {
+        *e_out = senv.Band(nn, senv.Bnot(IsFinF(d)));
+      } else {
+        const SsaValueId lf_ok = l_known_fin ? v_true : IsFinF(lf);
+        const SsaValueId rf_ok = r_known_fin ? v_true : IsFinF(rf);
+        const SsaValueId ovf = senv.Band(senv.Band(lf_ok, rf_ok), IsInfF(d));
+        *e_out = senv.Band(nn, senv.Bor(div0, ovf));
+      }
+      return {d, en, true};
+    };
+
+    auto call_compare_slice_mask = [&](SsaValueId cand_mask,
+                                       const SsaVecLane& l, const SsaVecLane& r,
+                                       BO eff_op) -> SsaValueId {
+      const uint32_t sp = senv.GetCallSpec(
+          "TinylambCompareSliceMask",
+          SsaExternalCallSpec{
+              .name = "TinylambCompareSliceMask",
+              .ret_type = SsaType::I64(),
+              .arg_types = {SsaType::I64(), SsaType::Ptr(), SsaType::Ptr(),
+                            SsaType::I64(), SsaType::I64()},
+              .preserve_most = true,
+              .readonly = true,
+              .no_sync_no_free = true,
+              .readonly_args = {1, 2},
+              .mem_mode = 2U,
+              .nocapture_args = {1, 2},
+          });
+      const uint64_t op_flags =
+          (U64(eff_op) & 0xFFFFULL) |
+          (l.slice_lit_inl != kInvalidSsaValue ? (uint64_t{1} << 16U) : 0ULL) |
+          (r.slice_lit_inl != kInvalidSsaValue ? (uint64_t{1} << 17U) : 0ULL);
+      const std::array<SsaValueId, 5> args{
+          cand_mask, l.slice_base, r.slice_base, a.lane_base,
+          b.ConstI64(std::bit_cast<int64_t>(op_flags))};
+      return b.CallCold(sp, args);
+    };
+
+    for (size_t id = 0; id < n; ++id) {
+      if (!a.needed.empty() && a.needed[id] == 0U) {
+        vals.push_back({{v_zero, v_false, false}, v_false});
+        continue;
+      }
+      const auto& inst = program.code[id];
+      if (inst.kind == LK::kDerivedFrame) {
+        vals.push_back({{v_zero, v_false, false}, v_false});
+        continue;
+      }
+      if (inst.kind == LK::kMask) {
+        if (!masks.empty()) {
+          const auto& src = vals[inst.lhs];
+          masks[id] =
+              senv.Band(mask_of(id),
+                        senv.EmitMaskCond(inst.GetMaskOp(),
+                                          {AsI64(src.value), src.value.is_null},
+                                          src.failed));
+        }
+        vals.push_back({{v_zero, v_false, false}, v_false});
+        continue;
+      }
+      const bool flt_ty = inst.type == VT::kDouble;
+      SsaVecLane value{flt_ty ? v_fzero : v_zero, v_false, flt_ty};
+      SsaValueId failed = v_false;
+      bool date_in_range = false;
+      const ScalarInstFacts* sf = fact_at(id);
+      switch (inst.kind) {
+        case LK::kInput: {
+          if (!a.packed_decoded.empty()) {
+            value = a.packed_decoded[input_columns[inst.lhs]];
+            break;
+          }
+          const auto& col = a.cols[inst.lhs];
+          SsaValueId data = col.data;
+          SsaValueId vnull = v_false;
+          if (a.gather_rows != kInvalidSsaValue) {
+            SsaValueId bm = col.bitmap;
+            if (data == kInvalidSsaValue &&
+                col.inputs_base != kInvalidSsaValue) {
+              const auto base_slot = static_cast<int64_t>(col.col_idx) * 2;
+              data = b.LoadAt(col.inputs_base, b.ConstI64(base_slot),
+                              SsaType::Ptr(senv.in_alias));
+              if (!a.all_nn) {
+                bm = b.LoadAt(col.inputs_base, b.ConstI64(base_slot + 1),
+                              SsaType::Ptr(senv.in_alias));
+              }
+            }
+            const SsaValueId active_m =
+                a.gather_mask != kInvalidSsaValue ? a.gather_mask : v_true;
+            if (!a.all_nn && bm != kInvalidSsaValue) {
+              vnull = GatherBmAt(bm, a.gather_rows, active_m);
+            }
+            value = {GatherVecLane(flt_ty, data, a.gather_rows, active_m),
+                     vnull, flt_ty};
+            break;
+          }
+          if (data == kInvalidSsaValue && col.inputs_base != kInvalidSsaValue) {
+            const auto base_slot = static_cast<int64_t>(col.col_idx) * 2;
+            data = b.LoadAt(col.inputs_base, b.ConstI64(base_slot),
+                            SsaType::Ptr(senv.in_alias));
+            if (!a.all_nn) {
+              const SsaValueId bm =
+                  b.LoadAt(col.inputs_base, b.ConstI64(base_slot + 1),
+                           SsaType::Ptr(senv.in_alias));
+              vnull = LoadBmSliceAt(bm, a.lane_base);
+            }
+          } else if (!a.all_nn) {
+            if (const auto it = a.bm_words.find(col.bitmap);
+                it != a.bm_words.end()) {
+              vnull = BmSlice(it->second, a.bit_off);
+            } else if (col.bitmap != kInvalidSsaValue) {
+              vnull = LoadBmSliceAt(col.bitmap, a.lane_base);
+            }
+          }
+          if (LambScalar::SliceInput(inst.type)) {
+            const SsaValueId raw =
+                b.LoadAt(data, b.Shl(a.lane_base, b.ConstI64(1)),
+                         SsaType::I64(static_cast<uint8_t>(W * 2U)),
+                         alignof(StringSlice));
+            const SsaValueId v_lo = b.Deinterleave(raw, /*odd=*/false);
+            const SsaValueId v_hi = b.Deinterleave(raw, /*odd=*/true);
+            value = SsaVecLane{
+                .v = v_lo,
+                .is_null = vnull,
+                .is_double = false,
+                .is_slice = true,
+                .slice_hi = v_hi,
+                .slice_base = data,
+            };
+            break;
+          }
+          const bool set_nofp =
+              a.all_nn && flt_ty && senv.use_opt_facts && sf != nullptr &&
+              sf->range_strength != FS::kNone &&
+              sf->double_range.IsFiniteNoNan() && IsFpRoleInput(program, id);
+          value = {
+              LoadVecLane(flt_ty, data, a.lane_base, a.vec_align, set_nofp),
+              vnull, flt_ty};
+          break;
+        }
+        case LK::kFrameSlot:
+        case LK::kImm: {
+          if (LambScalar::SliceInput(inst.type)) {
+            const auto& sl = a.slice_frame->lits[id];
+            value = SsaVecLane{
+                .v = sl.lo_vec,
+                .is_null = v_false,
+                .is_double = false,
+                .is_slice = true,
+                .slice_hi = sl.hi_vec,
+                .slice_base = sl.body_ptr,
+                .slice_lit_inl = sl.is_inl_i1,
+                .slice_always_inl = sl.always_inl,
+                .slice_never_inl = sl.never_inl,
+            };
+            break;
+          }
+          if (inst.type == VT::kNumeric) {
+            const SsaValueId lv =
+                (a.dec_frame != nullptr && id < a.dec_frame->ops.size() &&
+                 a.dec_frame->ops[id].lit_vec != kInvalidSsaValue)
+                    ? a.dec_frame->ops[id].lit_vec
+                    : v_zero;
+            value = {lv, v_false, false};
+            break;
+          }
+          if (inst.kind == LK::kFrameSlot) {
+            const SsaValueId s =
+                b.LoadAt(a.literals, b.ConstI64(static_cast<int64_t>(inst.lhs)),
+                         flt_ty ? SsaType::F64() : SsaType::I64());
+            value = {flt_ty ? SplatF(s) : Splat64(s), v_false, flt_ty};
+          } else {
+            const uint64_t raw = U64(program.imm_words[inst.lhs]);
+            value = {flt_ty ? Vf(std::bit_cast<double>(raw)) : Vi64(raw),
+                     v_false, flt_ty};
+          }
+          break;
+        }
+        case LK::kPromoteNumeric:
+          value = vals[inst.lhs].value;
+          failed = vals[inst.lhs].failed;
+          break;
+        case LK::kNull:
+          if (LambScalar::SliceInput(inst.type)) {
+            value = SsaVecLane{
+                .v = v_zero,
+                .is_null = v_true,
+                .is_double = false,
+                .is_slice = true,
+                .slice_hi = v_zero,
+                .slice_always_inl = true,
+            };
+          } else {
+            value = {flt_ty ? v_fzero : v_zero, v_true, flt_ty};
+          }
+          break;
+        case LK::kEmptyIn:
+          value = {v_zero, v_false, false};
+          break;
+        case LK::kInSet: {
+          const auto& child = vals[inst.lhs];
+          const auto& db =
+              a.derived.at(LambScalar::DerivedUseKey(DK::kInSetDesc, inst.rhs));
+          const bool is_str = program.code[inst.lhs].type == VT::kVarChar;
+          const SsaValueId act =
+              senv.Band(mask_of(id), senv.Band(senv.Bnot(child.value.is_null),
+                                               senv.Bnot(child.failed)));
+          failed = child.failed;
+          if (db.in_view == kInvalidSsaValue) {
+            replay_v = senv.Bor(replay_v, act);
+            value = {v_zero, v_true, false};
+            break;
+          }
+          auto emit_in_view =
+              [&]() -> std::tuple<SsaValueId, SsaValueId, SsaValueId> {
+            using IV = CompiledInPhysicalView;
+            const SsaValueId view = db.in_view;
+            auto vw = [&](size_t byte_off) {
+              return Splat64(b.LoadAt(
+                  view, b.ConstI64(static_cast<int64_t>(byte_off / 8U)),
+                  SsaType::I64()));
+            };
+            const SsaValueId x = child.value.v;
+            const SsaValueId miss_null =
+                Splat1(b.ICmp(SsaCmpPred::kNe,
+                              b.LoadAt(view,
+                                       b.ConstI64(static_cast<int64_t>(
+                                           offsetof(IV, has_null) / 8U)),
+                                       SsaType::I64()),
+                              z64));
+            auto null_of = [&](SsaValueId found) {
+              return senv.Bor(child.value.is_null,
+                              senv.Band(senv.Bnot(found), miss_null));
+            };
+            auto inline_keys = [&](SsaValueId xv,
+                                   SsaValueId lenv) -> SsaValueId {
+              const SsaValueId cnt = vw(offsetof(IV, mask_or_count));
+              SsaValueId hit = v_false;
+              for (size_t k = 0; k < IV::kMaxInlineKeys; ++k) {
+                SsaValueId eq =
+                    b.And(b.ICmp(SsaCmpPred::kULt, Vi64(k), cnt),
+                          b.ICmp(SsaCmpPred::kEq, xv,
+                                 vw(offsetof(IV, inline_keys) + 8U * k)));
+                if (lenv != kInvalidSsaValue) {
+                  const SsaValueId klen = Splat64(
+                      b.ZExt(b.LoadAt(view,
+                                      b.ConstI64(static_cast<int64_t>(
+                                          offsetof(IV, inline_lens) + k)),
+                                      SsaType::U8()),
+                             SsaType::I64()));
+                  eq = b.And(eq, b.ICmp(SsaCmpPred::kEq, lenv, klen));
+                }
+                hit = k == 0 ? eq : b.Or(hit, eq);
+              }
+              return hit;
+            };
+            auto small_str = [&]() -> SsaValueId {
+              const SsaValueId len = b.ZExt(SliceLen32V(x), V64());
+              const SsaValueId raw8 = b.Or(
+                  b.LShr(x, Vi64(32)), b.Shl(child.value.slice_hi, Vi64(32)));
+              const SsaValueId eight = Vi64(8);
+              const SsaValueId shift =
+                  b.Select(b.ICmp(SsaCmpPred::kULt, len, eight),
+                           b.Shl(len, Vi64(3)), v_zero);
+              const SsaValueId mask = b.Select(
+                  b.ICmp(SsaCmpPred::kEq, len, eight), Vi64(~uint64_t{0}),
+                  b.Sub(b.Shl(v_one, shift), v_one));
+              return b.And(b.ICmp(SsaCmpPred::kULe, len, eight),
+                           inline_keys(b.And(raw8, mask), len));
+            };
+            auto mask64 = [&]() -> SsaValueId {
+              const SsaValueId off = b.Sub(x, vw(offsetof(IV, min_val)));
+              const SsaValueId in = b.ICmp(SsaCmpPred::kULt, off, Vi64(64));
+              const SsaValueId bits = b.LShr(vw(offsetof(IV, mask_or_count)),
+                                             b.Select(in, off, v_zero));
+              return b.And(in,
+                           b.ICmp(SsaCmpPred::kNe, b.And(bits, v_one), v_zero));
+            };
+            auto bitset = [&]() -> SsaValueId {
+              const SsaValueId min_v = vw(offsetof(IV, min_val));
+              const SsaValueId off = b.Sub(x, min_v);
+              const SsaValueId in =
+                  b.ICmp(SsaCmpPred::kULe, off,
+                         b.Sub(vw(offsetof(IV, max_val)), min_v));
+              const SsaValueId words_p = b.LoadAt(
+                  view,
+                  b.ConstI64(static_cast<int64_t>(offsetof(IV, bitset) / 8U)),
+                  SsaType::Ptr(senv.in_alias));
+              const SsaValueId word =
+                  b.Gather(words_p, b.LShr(off, Vi64(6)), b.And(act, in),
+                           v_zero, V64(), alignof(uint64_t));
+              return b.And(
+                  in, b.ICmp(SsaCmpPred::kNe,
+                             b.And(b.LShr(word, b.And(off, Vi64(63))), v_one),
+                             v_zero));
+            };
+            if constexpr (std::endian::native != std::endian::little) {
+              if (is_str) return {v_false, v_true, act};
+            }
+            if (const auto tag =
+                    FindShapeTag(frame_idx, inst.rhs, DK::kInSetDesc)) {
+              SsaValueId found = kInvalidSsaValue;
+              switch (static_cast<InTier>(*tag)) {
+                case InTier::kSmallStr:
+                  if (is_str) found = small_str();
+                  break;
+                case InTier::kInline1To8:
+                  if (!is_str) found = inline_keys(x, kInvalidSsaValue);
+                  break;
+                case InTier::kMask64:
+                  if (!is_str) found = mask64();
+                  break;
+                case InTier::kBitset:
+                  if (!is_str) found = bitset();
+                  break;
+                default:
+                  break;
+              }
+              if (found != kInvalidSsaValue) {
+                return {found, null_of(found), v_false};
+              }
+            }
+            const SsaValueId kind = b.LoadAt(view, z64, SsaType::I64());
+            if (is_str) {
+              const SsaValueId known = b.ICmp(SsaCmpPred::kEq, kind,
+                                              b.ConstI64(IV::kInlineSmallStr));
+              const SsaValueId found =
+                  EmitIfElse1(b, known, "vpin.ss", V1(), small_str,
+                              [&] { return v_false; });
+              return {found, null_of(found),
+                      senv.Band(act, Splat1(b.Not(known)))};
+            }
+            const SsaValueId known =
+                b.ICmp(SsaCmpPred::kULt,
+                       b.Sub(kind, b.ConstI64(IV::kInlineInt)), b.ConstI64(3));
+            const SsaValueId found = EmitIfElse1(
+                b, b.ICmp(SsaCmpPred::kEq, kind, b.ConstI64(IV::kInlineInt)),
+                "vpin.il", V1(),
+                [&] { return inline_keys(x, kInvalidSsaValue); },
+                [&] {
+                  return EmitIfElse1(
+                      b, b.ICmp(SsaCmpPred::kEq, kind, b.ConstI64(IV::kMask64)),
+                      "vpin.m64", V1(), mask64, [&] {
+                        return EmitIfElse1(b,
+                                           b.ICmp(SsaCmpPred::kEq, kind,
+                                                  b.ConstI64(IV::kBitset)),
+                                           "vpin.bs", V1(), bitset,
+                                           [&] { return v_false; });
+                      });
+                });
+            return {found, null_of(found),
+                    senv.Band(act, Splat1(b.Not(known)))};
+          };
+          SsaValueId hit = kInvalidSsaValue;
+          SsaValueId is_null = kInvalidSsaValue;
+          SsaValueId rep = kInvalidSsaValue;
+          if (senv.derived_err_free) {
+            std::tie(hit, is_null, rep) = emit_in_view();
+          } else {
+            const std::array<SsaType, 3> rts{V1(), V1(), V1()};
+            auto ih = b.BeginIf("vpin.valid", b.IsNotNullPtr(db.in_view), rts,
+                                SsaBranchHint::kLikely);
+            auto [vh, vn, vr] = emit_in_view();
+            const std::array<SsaValueId, 3> ty{vh, vn, vr};
+            b.BeginElse(ih, ty);
+            const std::array<SsaValueId, 3> fy{v_false, v_true, act};
+            const auto out = b.EndIf(ih, fy);
+            hit = out[0];
+            is_null = out[1];
+            rep = out[2];
+          }
+          replay_v = senv.Bor(replay_v, rep);
+          value = {b.Select(hit, v_one, v_zero), is_null, false};
+          break;
+        }
+        case LK::kCheckBool: {
+          const auto& in = vals[inst.lhs];
+          if (is_bool_canon(inst.lhs)) {
+            value = in.value;
+            failed = in.failed;
+          } else {
+            failed = senv.Bor(in.failed, senv.EmitNonBool(ToSsa(in.value)));
+            value = {b.And(in.value.v, v_one), in.value.is_null, false};
+          }
+          break;
+        }
+        case LK::kIsError:
+          value = {is_err_never(inst.lhs)
+                       ? v_zero
+                       : senv.ZExtTo(vals[inst.lhs].failed, V64()),
+                   v_false, false};
+          break;
+        case LK::kNullIfError: {
+          const auto& in = vals[inst.lhs];
+          const SsaValueId nf =
+              (is_err_never(inst.lhs) || (sf && !sf->error_suppressed &&
+                                          IsConstFalse(b.Program(), in.failed)))
+                  ? in.value.is_null
+                  : senv.Bor(in.value.is_null, in.failed);
+          value = {in.value.v, nf, in.value.is_double};
+          break;
+        }
+        case LK::kInRange: {
+          const auto& xv = vals[inst.lhs].value;
+          const auto& lov = vals[program.InRangeLo(id)].value;
+          const auto& hiv = vals[program.InRangeHi(id)].value;
+          const SsaValueId in_rng =
+              b.InRange(xv.v, lov.v, hiv.v, inst.InRangeFlags());
+          value = {senv.ZExtTo(in_rng, V64()), xv.is_null, false};
+          failed = vals[inst.lhs].failed;
+          break;
+        }
+        case LK::kCaseLut: {
+          const SsaExprLane r = senv.EmitCaseLut(program.DecodeCaseLut(inst),
+                                                 ToSsa(vals[inst.lhs].value));
+          value = {flt_ty ? b.BitCast(r.bits, VF64()) : r.bits, r.is_null,
+                   flt_ty};
+          failed = vals[inst.lhs].failed;
+          break;
+        }
+        case LK::kIfError:
+        case LK::kSelect:
+        case LK::kCoalesce: {
+          const auto& lhs = vals[inst.lhs];
+          const bool is_sel = inst.kind == LK::kSelect;
+          const bool is_rec = inst.kind == LK::kIfError;
+          if (is_rec && is_err_never(inst.lhs) && inst.type != VT::kNumeric) {
+            value = {flt_ty ? ToVf64(lhs.value) : lhs.value.v,
+                     lhs.value.is_null, flt_ty};
+            failed = v_false;
+            break;
+          }
+          const auto& yes = is_sel ? vals[program.SelectThen(id)] : lhs;
+          const auto& no =
+              is_sel ? vals[program.SelectElse(id)] : vals[inst.rhs];
+          SsaValueId take = senv.Bnot(is_rec ? lhs.failed : lhs.value.is_null);
+          if (is_sel) {
+            take =
+                senv.Band(take, b.ICmp(SsaCmpPred::kNe, lhs.value.v, v_zero));
+          }
+          auto lane_of = [&](const SsaVecLane& arm) {
+            return flt_ty ? ToVf64(arm) : arm.v;
+          };
+          SsaValueId yv = lane_of(yes.value);
+          SsaValueId nv = lane_of(no.value);
+          if (inst.type == VT::kNumeric && a.dec_frame != nullptr &&
+              id < a.dec_frame->ops.size()) {
+            const auto& dop = a.dec_frame->ops[id];
+            if (dop.needs_l_mul) {
+              yv = mul_or_replay(
+                  yv, dop.l_mul_vec,
+                  senv.Band(mask_of(id),
+                            senv.Band(take, senv.Bnot(yes.value.is_null))));
+            }
+            if (dop.needs_r_mul) {
+              nv = mul_or_replay(
+                  nv, dop.r_mul_vec,
+                  senv.Band(
+                      mask_of(id),
+                      senv.Band(senv.Bnot(take), senv.Bnot(no.value.is_null))));
+            }
+          }
+          value = {senv.Sel(take, yv, nv),
+                   senv.Sel(take, yes.value.is_null, no.value.is_null), flt_ty};
+          failed = is_rec ? senv.Band(lhs.failed, no.failed)
+                          : senv.Bor(lhs.failed,
+                                     senv.Sel(take, yes.failed, no.failed));
+          break;
+        }
+        case LK::kCast:
+        case LK::kSafeCast: {
+          const auto& src = program.code[inst.lhs];
+          const auto& arg = vals[inst.lhs];
+          SsaValueId e = v_false;
+          date_in_range = inst.type == VT::kDate && src.type != VT::kDate &&
+                          sf != nullptr && sf->unchecked != FS::kNone;
+          value = FromSsa(senv.EmitFixedCast(inst, src, ToSsa(arg.value),
+                                             date_in_range, &e));
+          failed = senv.Bor(arg.failed, e);
+          break;
+        }
+        case LK::kUnary: {
+          const auto& ch = vals[inst.lhs];
+          const auto& c = ch.value;
+          const SsaValueId nn = senv.Bnot(c.is_null);
+          SsaValueId e = v_false;
+          if (inst.unary == UO::kMinus && inst.type == VT::kNumeric) {
+            const SsaValueId neg =
+                b.Sub(v_zero, c.v, SsaCheckMode::kCheckedOvf);
+            const SsaValueId ovf = b.RegionResult(neg, 1, V1());
+            replay_v =
+                senv.Bor(replay_v, senv.Band(mask_of(id), senv.Band(nn, ovf)));
+            value = {neg, c.is_null, false};
+          } else if (inst.unary == UO::kMinus && !c.is_double &&
+                     sf != nullptr && sf->unchecked != FS::kNone) {
+            const bool has_nsw = a.all_nn &&
+                                 program.MaskOf(id) == LambScalar::kRootMask &&
+                                 IsConstFalse(b.Program(), c.is_null);
+            value = {b.Sub(v_zero, c.v,
+                           has_nsw ? SsaCheckMode::kNsw : SsaCheckMode::kWrap),
+                     c.is_null, false};
+          } else {
+            value = FromSsa(
+                c.is_double ? senv.EmitUnaryDouble(inst.unary, ToSsa(c))
+                            : senv.EmitUnaryInt(inst.unary, ToSsa(c), true,
+                                                is_bool_canon(inst.lhs), &e));
+          }
+          failed = senv.Bor(ch.failed, e);
+          break;
+        }
+        case LK::kCallBuiltin: {
+          const auto& arg0 = vals[inst.lhs];
+          const uint32_t rhs_id = inst.arity >= 2 ? program.CallArg(id, 1) : 0;
+          const auto* arg1 = inst.arity >= 2 ? &vals[rhs_id] : nullptr;
+          SsaValueId child_f =
+              arg1 ? senv.Bor(arg0.failed, arg1->failed) : arg0.failed;
+          SsaValueId e = v_false;
+          if (arg0.value.is_slice) {
+            const VT src_t = program.code[inst.lhs].type;
+            if (LambScalar::ByteLength(inst.builtin, src_t)) {
+              value = {b.ZExt(SliceLen32V(arg0.value.v), V64()),
+                       arg0.value.is_null, false};
+            } else {
+              const bool upper = inst.builtin == SF::kUpper;
+              const uint64_t pfx_hi_mask =
+                  std::endian::native == std::endian::little
+                      ? 0x8080808000000000ULL
+                      : 0x0000000080808080ULL;
+              const SsaValueId len32 = SliceLen32V(arg0.value.v);
+              SsaValueId bad = b.ICmp(SsaCmpPred::kUGt, len32,
+                                      Vi32(StringSlice::kInlineLimit));
+              if (src_t == VT::kVarChar) {
+                const SsaValueId hi_bits = b.Or(
+                    b.And(arg0.value.v, Vi64(pfx_hi_mask)),
+                    b.And(arg0.value.slice_hi, Vi64(0x8080808080808080ULL)));
+                bad = senv.Bor(bad, b.ICmp(SsaCmpPred::kNe, hi_bits, v_zero));
+              }
+              const SsaValueId act_nn =
+                  senv.Band(mask_of(id), senv.Bnot(arg0.value.is_null));
+              replay_v = senv.Bor(replay_v, senv.Band(act_nn, bad));
+              value = SsaVecLane{
+                  .v = SwarAsciiCaseV(arg0.value.v, upper, pfx_hi_mask),
+                  .is_null = arg0.value.is_null,
+                  .is_double = false,
+                  .is_slice = true,
+                  .slice_hi = SwarAsciiCaseV(arg0.value.slice_hi, upper,
+                                             0x8080808080808080ULL),
+                  .slice_always_inl = true,
+              };
+            }
+            failed = child_f;
+            break;
+          }
+          const bool unchecked = sf != nullptr && sf->unchecked != FS::kNone;
+          if (IsIntegerDatePart(inst.builtin)) {
+            value = FromSsa(senv.EmitDatePart(
+                inst.builtin, program.code[inst.lhs].type == VT::kTime,
+                ToSsa(arg0.value), unchecked,
+                (uint64_t{program.MaskOf(id)} << 32U) | inst.lhs,
+                vec_civil_cache, &e));
+          } else if (inst.builtin == SF::kUnixDate) {
+            value = {arg0.value.v, arg0.value.is_null, false};
+          } else if (inst.builtin == SF::kDateFromUnixDate) {
+            const SsaValueId oob =
+                unchecked ? v_false
+                          : senv.EmitOutside(arg0.value.v, kDateMinDays,
+                                             kDateMaxDays);
+            e = senv.Band(senv.Bnot(arg0.value.is_null), oob);
+            value = {senv.Sel(senv.Bor(arg0.value.is_null, oob), v_zero,
+                              arg0.value.v),
+                     arg0.value.is_null, false};
+          } else if (inst.builtin == SF::kAbs && inst.type == VT::kNumeric) {
+            const SsaValueId ovf = senv.Band(
+                mask_of(id), senv.Band(senv.Bnot(arg0.value.is_null),
+                                       b.ICmp(SsaCmpPred::kEq, arg0.value.v,
+                                              Vi64(U64(kI64Min)))));
+            replay_v = senv.Bor(replay_v, ovf);
+            value = FromSsa(*senv.EmitNumericBuiltin(
+                inst.builtin, ToSsa(arg0.value), nullptr, false, false, &e));
+          } else if (inst.builtin == SF::kAbs && !arg0.value.is_double &&
+                     is_nonneg(inst.lhs)) {
+            value = {arg0.value.v, arg0.value.is_null, false};
+          } else if ((inst.builtin == SF::kIsInf ||
+                      inst.builtin == SF::kIsNan) &&
+                     is_known_fin(inst.lhs)) {
+            value = {v_zero, arg0.value.is_null, false};
+          } else if (inst.builtin == SF::kGreatest ||
+                     inst.builtin == SF::kLeast) {
+            SsaExprLane acc = ToSsa(arg0.value);
+            for (uint8_t k = 1; k < inst.arity; ++k) {
+              const auto& rk = vals[program.CallArg(id, k)];
+              if (k >= 2) child_f = senv.Bor(child_f, rk.failed);
+              const SsaExprLane rv = ToSsa(rk.value);
+              acc = *senv.EmitNumericBuiltin(inst.builtin, acc, &rv, flt_ty,
+                                             true, &e);
+            }
+            if (flt_ty) acc = {senv.LaneToF64(acc), acc.is_null, true};
+            value = FromSsa(acc);
+          } else {
+            std::optional<SsaVecLane> magic;
+            if (inst.builtin == SF::kDiv || inst.builtin == SF::kMod) {
+              magic = try_div_mod_v(inst.builtin == SF::kMod, inst.lhs, rhs_id,
+                                    arg0.value, arg1->value, &e);
+            }
+            const SsaExprLane bv =
+                arg1 != nullptr ? ToSsa(arg1->value) : SsaExprLane{};
+            value = magic ? *magic
+                          : FromSsa(*senv.EmitNumericBuiltin(
+                                inst.builtin, ToSsa(arg0.value),
+                                arg1 != nullptr ? &bv : nullptr, flt_ty,
+                                !unchecked, &e));
+          }
+          failed = senv.Bor(child_f, e);
+          break;
+        }
+        case LK::kNullIf:
+        case LK::kBinary: {
+          const auto& l = vals[inst.lhs].value;
+          const auto& r = vals[inst.rhs].value;
+          const SsaValueId en = senv.Bor(l.is_null, r.is_null);
+          const SsaValueId nn = senv.Bnot(en);
+          SsaValueId e = v_false;
+          if (l.is_slice) {
+            const SsaValueId act_nn = senv.Band(mask_of(id), nn);
+            if (LambScalar::IsLike(inst.op)) {
+              const auto& lk =
+                  a.slice_frame->likes.at(program.code[inst.rhs].lhs);
+              const SsaValueId l_len = SliceLen32V(l.v);
+              const SsaValueId l_inl = b.ICmp(SsaCmpPred::kULe, l_len,
+                                              Vi32(StringSlice::kInlineLimit));
+              auto run_cand_lanes =
+                  [&](SsaValueId cand_mask, SsaValueId base_mask,
+                      const std::function<std::pair<SsaValueId, SsaValueId>(
+                          SsaSliceView)>& lane_fn)
+                  -> std::pair<SsaValueId, SsaValueId> {
+                const std::array<SsaType, 2> rts{SsaType::I64(),
+                                                 SsaType::Bool()};
+                auto ih = b.BeginIf("vlk.cand",
+                                    b.ICmp(SsaCmpPred::kNe, cand_mask, z64),
+                                    rts, SsaBranchHint::kUnlikely);
+                const std::array<SsaValueId, 3> winits{cand_mask, base_mask,
+                                                       b.ConstBool(false)};
+                auto wh = b.BeginWhile("vlk.loop", winits);
+                const SsaValueId rem = wh.carried[0];
+                const SsaValueId acc = wh.carried[1];
+                const SsaValueId na = wh.carried[2];
+                const SsaValueId bit = b.Cttz(rem, /*is_zero_undef=*/true);
+                const SsaValueId row_i = b.Add(a.lane_base, bit);
+                const SsaValueId slice_ptr =
+                    b.Gep(l.slice_base, b.Shl(row_i, b.ConstI64(4)), 1);
+                const SsaSliceView sv = senv.EmitSliceView(slice_ptr, false);
+                const auto [hit64, lane_na] = lane_fn(sv);
+                const SsaValueId next_acc =
+                    b.Or(acc, b.Shl(b.And(hit64, b.ConstI64(1)), bit));
+                const SsaValueId next_na = senv.Bor(na, lane_na);
+                const SsaValueId next_rem = b.Blsr(rem);
+                const std::array<SsaValueId, 3> nxt{next_rem, next_acc,
+                                                    next_na};
+                b.BreakIf(b.ICmp(SsaCmpPred::kEq, next_rem, z64), nxt);
+                const auto wout = b.EndLoop(wh, nxt);
+                const std::array<SsaValueId, 2> ty{wout[1], wout[2]};
+                b.BeginElse(ih, ty);
+                const std::array<SsaValueId, 2> fy{base_mask,
+                                                   b.ConstBool(false)};
+                const auto fout = b.EndIf(ih, fy);
+                return {b.BitCast(fout[0], V1()), fout[1]};
+              };
+              auto emit_like_exact =
+                  [&]() -> std::pair<SsaValueId, SsaValueId> {
+                const SsaValueId head_eq =
+                    b.ICmp(SsaCmpPred::kEq, l.v, lk.pat_lo_vec);
+                const SsaValueId hi_eq =
+                    b.ICmp(SsaCmpPred::kEq, l.slice_hi, lk.pat_hi_vec);
+                const SsaValueId inl_v = Splat1(lk.pat_is_inl);
+                const SsaValueId fast_eq = b.And(head_eq, b.And(inl_v, hi_eq));
+                const SsaValueId need_long =
+                    b.And(act_nn, b.And(head_eq, b.Not(inl_v)));
+                if (l.slice_base == kInvalidSsaValue) {
+                  return {fast_eq, need_long};
+                }
+                const auto [mv, _na] = run_cand_lanes(
+                    PackMask(need_long), PackMask(fast_eq),
+                    [&](SsaSliceView sv) -> std::pair<SsaValueId, SsaValueId> {
+                      return {senv.EmitAffixMatch(sv, {lk.pat_len, lk.pat_data},
+                                                  false, b.ConstBool(true)),
+                              b.ConstBool(false)};
+                    });
+                return {mv, v_false};
+              };
+              auto emit_like_prefix =
+                  [&]() -> std::pair<SsaValueId, SsaValueId> {
+                const SsaValueId len_ok =
+                    b.ICmp(SsaCmpPred::kUGe, l_len, lk.needle_len32_v);
+                const SsaValueId pfx_ok = b.ICmp(
+                    SsaCmpPred::kEq, b.And(l.v, lk.pfx_mask_v), lk.pfx_val_v);
+                const SsaValueId hi_ok =
+                    b.ICmp(SsaCmpPred::kEq, b.And(l.slice_hi, lk.hi_mask_v),
+                           lk.hi_val_v);
+                const SsaValueId le4_v = Splat1(lk.needle_le4);
+                const SsaValueId le12_v = Splat1(lk.needle_le12);
+                const SsaValueId fast_done = b.Or(le4_v, b.And(le12_v, l_inl));
+                const SsaValueId fast_hit =
+                    b.And(len_ok,
+                          b.And(pfx_ok, b.And(fast_done, b.Or(le4_v, hi_ok))));
+                const SsaValueId need_long = b.And(
+                    act_nn, b.And(len_ok, b.And(pfx_ok, b.Not(fast_done))));
+                if (l.slice_base == kInvalidSsaValue) {
+                  return {fast_hit, need_long};
+                }
+                const auto [mv, _na] = run_cand_lanes(
+                    PackMask(need_long), PackMask(fast_hit),
+                    [&](SsaSliceView sv) -> std::pair<SsaValueId, SsaValueId> {
+                      return {senv.EmitAffixMatch(
+                                  sv, {lk.needle_len, lk.pat_data}, false),
+                              b.ConstBool(false)};
+                    });
+                return {mv, v_false};
+              };
+              auto emit_like_suffix =
+                  [&]() -> std::pair<SsaValueId, SsaValueId> {
+                constexpr uint64_t kPfxHiMask =
+                    std::endian::native == std::endian::little
+                        ? 0x8080808000000000ULL
+                        : 0x0000000080808080ULL;
+                const SsaValueId len_ok =
+                    b.ICmp(SsaCmpPred::kUGe, l_len, lk.needle_len32_v);
+                const SsaValueId inl_hi =
+                    b.Or(b.And(l.v, Vi64(kPfxHiMask)),
+                         b.And(l.slice_hi, Vi64(0x8080808080808080ULL)));
+                const SsaValueId inl_na = b.And(
+                    act_nn,
+                    b.And(l_inl, b.ICmp(SsaCmpPred::kNe, inl_hi, v_zero)));
+                const SsaValueId le8_v = Splat1(lk.needle_le8);
+                const SsaValueId fast_ok =
+                    b.And(b.And(len_ok, l_inl), b.And(le8_v, b.Not(inl_na)));
+                const SsaValueId start_b = b.ZExt(
+                    b.Select(len_ok, b.Sub(l_len, lk.needle_len32_v), Vi32(0)),
+                    V64());
+                const SsaValueId b0_7 =
+                    b.Or(b.LShr(l.v, Vi64(32)), b.Shl(l.slice_hi, Vi64(32)));
+                const SsaValueId b8_11 = b.LShr(l.slice_hi, Vi64(32));
+                const SsaValueId lt8 =
+                    b.ICmp(SsaCmpPred::kULt, start_b, Vi64(8));
+                const SsaValueId sh_lo =
+                    b.Shl(b.Select(lt8, start_b, v_zero), Vi64(3));
+                const SsaValueId sh_hi = b.Shl(
+                    b.Select(lt8, v_zero, b.Sub(start_b, Vi64(8))), Vi64(3));
+                const SsaValueId from_lo = b.Fshr(b8_11, b0_7, sh_lo);
+                const SsaValueId from_hi = b.LShr(b8_11, sh_hi);
+                const SsaValueId got = b.Select(lt8, from_lo, from_hi);
+                const SsaValueId fast_hit = b.And(
+                    fast_ok, b.ICmp(SsaCmpPred::kEq, b.And(got, lk.suf_mask_v),
+                                    lk.suf_val_v));
+                const SsaValueId need_long =
+                    b.And(act_nn, b.And(len_ok, b.Not(fast_ok)));
+                if (l.slice_base == kInvalidSsaValue) {
+                  return {fast_hit, b.Or(inl_na, need_long)};
+                }
+                const auto [mv, long_na] = run_cand_lanes(
+                    PackMask(need_long), PackMask(fast_hit),
+                    [&](SsaSliceView sv) -> std::pair<SsaValueId, SsaValueId> {
+                      const SsaValueId is_ascii = senv.EmitIsAllAsciiView(sv);
+                      const SsaValueId hit = senv.EmitAffixMatch(
+                          sv, {lk.needle_len, lk.suf_data}, /*suffix=*/true);
+                      return {hit, b.Not(is_ascii)};
+                    });
+                return {mv, b.Or(inl_na, Splat1(long_na))};
+              };
+              auto emit_like_contains =
+                  [&]() -> std::pair<SsaValueId, SsaValueId> {
+                const SsaValueId len_ok =
+                    b.ICmp(SsaCmpPred::kUGe, l_len, lk.needle_len32_v);
+                const SsaValueId cand = b.And(act_nn, len_ok);
+                if (l.slice_base == kInvalidSsaValue) {
+                  return {v_false, cand};
+                }
+                const auto [mv, long_na] = run_cand_lanes(
+                    PackMask(cand), z64,
+                    [&](SsaSliceView sv) -> std::pair<SsaValueId, SsaValueId> {
+                      return senv.EmitContainsExactMatch(
+                          sv, {lk.needle_len, lk.cnt_data}, lk.b0, lk.b1,
+                          lk.off_diff);
+                    });
+                return {mv, Splat1(long_na)};
+              };
+              SsaValueId res_b = kInvalidSsaValue;
+              SsaValueId lk_rep = v_false;
+              if (lk.spec_shape.has_value()) {
+                switch (*lk.spec_shape) {
+                  case LikeShape::kExact:
+                    std::tie(res_b, lk_rep) = emit_like_exact();
+                    break;
+                  case LikeShape::kPrefix:
+                    std::tie(res_b, lk_rep) = emit_like_prefix();
+                    break;
+                  case LikeShape::kSuffix:
+                    std::tie(res_b, lk_rep) = emit_like_suffix();
+                    break;
+                  case LikeShape::kContains:
+                    std::tie(res_b, lk_rep) = emit_like_contains();
+                    break;
+                  default:
+                    res_b = v_false;
+                    lk_rep = act_nn;
+                    break;
+                }
+              } else {
+                const std::array<SsaType, 2> rts{V1(), V1()};
+                auto ih_sf = b.BeginIf("vlk.sf",
+                                       b.ICmp(SsaCmpPred::kEq, lk.like_kind,
+                                              b.ConstI64(kLikeDescKindSuffix)),
+                                       rts);
+                auto [sf_r, sf_d] = emit_like_suffix();
+                const std::array<SsaValueId, 2> sf_y{sf_r, sf_d};
+                b.BeginElse(ih_sf, sf_y);
+                auto ih_cn =
+                    b.BeginIf("vlk.cn",
+                              b.ICmp(SsaCmpPred::kEq, lk.like_kind,
+                                     b.ConstI64(kLikeDescKindContains)),
+                              rts);
+                auto [cn_r, cn_d] = emit_like_contains();
+                const std::array<SsaValueId, 2> cn_y{cn_r, cn_d};
+                b.BeginElse(ih_cn, cn_y);
+                auto ih_ex = b.BeginIf("vlk.ex", lk.is_exact, rts);
+                auto [ex_r, ex_d] = emit_like_exact();
+                const std::array<SsaValueId, 2> ex_y{ex_r, ex_d};
+                b.BeginElse(ih_ex, ex_y);
+                auto [pf_r, pf_d] = emit_like_prefix();
+                const std::array<SsaValueId, 2> pf_y{pf_r, pf_d};
+                const auto ep_out = b.EndIf(ih_ex, pf_y);
+                const auto cn_out = b.EndIf(ih_cn, ep_out);
+                const auto sf_out = b.EndIf(ih_sf, cn_out);
+                res_b = sf_out[0];
+                lk_rep = sf_out[1];
+              }
+              replay_v = senv.Bor(replay_v, lk_rep);
+              if (inst.op == BO::kNotLike) res_b = b.Not(res_b);
+              value = {senv.ZExtTo(res_b, V64()), en, false};
+              failed = senv.Bor(vals[inst.lhs].failed, vals[inst.rhs].failed);
+              break;
+            }
+            const bool is_eq_kind = inst.op == BO::kEquals ||
+                                    inst.op == BO::kNotEquals ||
+                                    LambScalar::IsDistinct(inst.op);
+            auto eval_long_slice_mask = [&](SsaValueId base_v,
+                                            SsaValueId need_long, BO cmp_op,
+                                            std::string tag) -> SsaValueId {
+              const SsaValueId base_mask = PackMask(base_v);
+              const SsaValueId cand_mask = PackMask(need_long);
+              const SsaValueId final_mask = EmitIfElse1(
+                  b, b.ICmp(SsaCmpPred::kNe, cand_mask, z64), std::move(tag),
+                  SsaType::I64(),
+                  [&] {
+                    const SsaValueId lm =
+                        call_compare_slice_mask(cand_mask, l, r, cmp_op);
+                    return b.Or(b.And(base_mask, b.Not(cand_mask)), lm);
+                  },
+                  [&] { return base_mask; }, SsaBranchHint::kUnlikely);
+              return b.BitCast(final_mask, V1());
+            };
+            auto is_slice_inl = [&](const SsaVecLane& s, SsaValueId len) {
+              return s.slice_always_inl  ? v_true
+                     : s.slice_never_inl ? v_false
+                     : s.slice_lit_inl != kInvalidSsaValue
+                         ? Splat1(s.slice_lit_inl)
+                         : b.ICmp(SsaCmpPred::kULe, len,
+                                  Vi32(StringSlice::kInlineLimit));
+            };
+            if (is_eq_kind) {
+              const SsaValueId head_eq = b.ICmp(SsaCmpPred::kEq, l.v, r.v);
+              const SsaValueId hi_eq =
+                  b.ICmp(SsaCmpPred::kEq, l.slice_hi, r.slice_hi);
+              const bool always_inl = l.slice_always_inl || r.slice_always_inl;
+              SsaValueId eq_v = kInvalidSsaValue;
+              if (always_inl) {
+                eq_v = b.And(head_eq, hi_eq);
+              } else {
+                const SsaValueId inl_v =
+                    (l.slice_never_inl || r.slice_never_inl) ? v_false
+                    : l.slice_lit_inl != kInvalidSsaValue
+                        ? Splat1(l.slice_lit_inl)
+                    : r.slice_lit_inl != kInvalidSsaValue
+                        ? Splat1(r.slice_lit_inl)
+                        : b.ICmp(SsaCmpPred::kULe, SliceLen32V(l.v),
+                                 Vi32(StringSlice::kInlineLimit));
+                eq_v = eval_long_slice_mask(
+                    b.And(head_eq, b.And(inl_v, hi_eq)),
+                    b.And(act_nn, b.And(head_eq, b.Not(inl_v))), BO::kEquals,
+                    "sl.eq.long");
+              }
+              if (LambScalar::IsDistinct(inst.op)) {
+                value = FromSsa(
+                    senv.EmitDistinct(inst.op, ToSsa(l), ToSsa(r), eq_v));
+              } else {
+                const SsaValueId res_b =
+                    inst.op == BO::kEquals ? eq_v : b.Not(eq_v);
+                value = {senv.ZExtTo(res_b, V64()), en, false};
+              }
+            } else {
+              const auto upred = *ToSsaCmpPred(inst.op, /*is_unsigned=*/true);
+              const SsaValueId l_len = SliceLen32V(l.v);
+              const SsaValueId r_len = SliceLen32V(r.v);
+              const SsaValueId l_pfx = SlicePfxBe32V(l.v);
+              const SsaValueId r_pfx = SlicePfxBe32V(r.v);
+              const SsaValueId pfx_eq = b.ICmp(SsaCmpPred::kEq, l_pfx, r_pfx);
+              const SsaValueId pfx_cmp = b.ICmp(upred, l_pfx, r_pfx);
+              const SsaValueId len_cmp = b.ICmp(upred, l_len, r_len);
+              const SsaValueId min_len = b.Select(
+                  b.ICmp(SsaCmpPred::kULe, l_len, r_len), l_len, r_len);
+              const SsaValueId short_cmp =
+                  b.ICmp(SsaCmpPred::kULe, min_len, Vi32(4));
+              const SsaValueId both_inl =
+                  b.And(is_slice_inl(l, l_len), is_slice_inl(r, r_len));
+              const SsaValueId l_t = SliceTailBe64V(l.slice_hi);
+              const SsaValueId r_t = SliceTailBe64V(r.slice_hi);
+              const SsaValueId tail_res =
+                  b.Select(b.ICmp(SsaCmpPred::kEq, l_t, r_t), len_cmp,
+                           b.ICmp(upred, l_t, r_t));
+              const SsaValueId fast_res = b.Select(
+                  pfx_eq, b.Select(short_cmp, len_cmp, tail_res), pfx_cmp);
+              const SsaValueId need_long = senv.Band(
+                  act_nn, senv.Band(pfx_eq, senv.Band(senv.Bnot(short_cmp),
+                                                      senv.Bnot(both_inl))));
+              SsaValueId res_v = fast_res;
+              if (l.slice_base == kInvalidSsaValue ||
+                  r.slice_base == kInvalidSsaValue) {
+                replay_v = senv.Bor(replay_v, need_long);
+              } else if (!IsConstFalse(b.Program(), need_long)) {
+                res_v = eval_long_slice_mask(fast_res, need_long, inst.op,
+                                             "sl.ord.long");
+              }
+              value = {senv.ZExtTo(res_v, V64()), en, false};
+            }
+            failed = senv.Bor(vals[inst.lhs].failed, vals[inst.rhs].failed);
+            break;
+          }
+          if (a.dec_frame != nullptr && id < a.dec_frame->ops.size() &&
+              a.dec_frame->ops[id].is_dec_op) {
+            const auto& dop = a.dec_frame->ops[id];
+            const SsaValueId act_nn = senv.Band(mask_of(id), nn);
+            if (dop.cmp.prepared) {
+              const SsaValueId xv = dop.cmp.lit_on_rhs ? l.v : r.v;
+              const SsaValueId raw_c =
+                  b.ICmp(dop.cmp.pred, xv, dop.cmp.bound_vec);
+              const SsaValueId res_c =
+                  b.Select(dop.cmp.is_const, dop.cmp.const_val, raw_c);
+              if (LambScalar::IsDistinct(inst.op)) {
+                value = FromSsa(
+                    senv.EmitDistinct(inst.op, ToSsa(l), ToSsa(r), res_c));
+              } else {
+                value = {senv.ZExtTo(res_c, V64()), en, false};
+              }
+            } else if (inst.op == BO::kMultiply) {
+              value = {mul_or_replay(l.v, r.v, act_nn), en, false};
+            } else {
+              SsaValueId al = l.v;
+              SsaValueId ar = r.v;
+              if (dop.needs_l_mul)
+                al = mul_or_replay(al, dop.l_mul_vec, act_nn);
+              if (dop.needs_r_mul)
+                ar = mul_or_replay(ar, dop.r_mul_vec, act_nn);
+              if (inst.op == BO::kAdd || inst.op == BO::kSubtract) {
+                const SsaValueId v =
+                    inst.op == BO::kAdd
+                        ? b.Add(al, ar, SsaCheckMode::kCheckedOvf)
+                        : b.Sub(al, ar, SsaCheckMode::kCheckedOvf);
+                const SsaValueId ovf = b.RegionResult(v, 1, V1());
+                replay_v = senv.Bor(replay_v, senv.Band(act_nn, ovf));
+                value = {v, en, false};
+              } else {
+                value = FromSsa(senv.EmitBinaryInt(inst.op, {al, l.is_null},
+                                                   {ar, r.is_null}, {}, &e));
+              }
+            }
+            failed = senv.Bor(vals[inst.lhs].failed, vals[inst.rhs].failed);
+            break;
+          }
+          const bool flt =
+              inst.type == VT::kDouble || l.is_double || r.is_double;
+          if (inst.op == BO::kModulo && !flt) {
+            if (auto mr = try_div_mod_v(true, inst.lhs, inst.rhs, l, r, &e)) {
+              value = *mr;
+              failed = senv.Bor(
+                  e, senv.Bor(vals[inst.lhs].failed, vals[inst.rhs].failed));
+              break;
+            }
+          }
+          if (flt) {
+            if (LambScalar::IsComparisonPredicate(inst.op)) {
+              value = FromSsa(senv.EmitBinaryDouble(inst.op, ToSsa(l), ToSsa(r),
+                                                    false, &e));
+            } else {
+              const bool has_def_child = can_defer_fp_ovf[inst.lhs] != 0 ||
+                                         can_defer_fp_ovf[inst.rhs] != 0;
+              const bool skip_chk = sf != nullptr && sf->unchecked != FS::kNone;
+              value = emit_checked_fp_bin(inst.op, l, r, en, nn, &e, skip_chk,
+                                          can_defer_fp_ovf[id] != 0,
+                                          has_def_child, is_known_fin(inst.lhs),
+                                          is_known_fin(inst.rhs));
+            }
+          } else if (const auto pred = ToSsaCmpPred(inst.op)) {
+            const auto narrow_bits_of = [&](size_t cid) noexcept -> uint8_t {
+              const ScalarInstFacts* cf = fact_at(cid);
+              if (cf == nullptr || cf->range_strength == FS::kNone ||
+                  cf->narrow_signed_bits == 0U ||
+                  cf->narrow_signed_bits > 32U) {
+                return 64U;
+              }
+              return cf->narrow_signed_bits;
+            };
+            const uint8_t ncmp_b =
+                std::max(narrow_bits_of(inst.lhs), narrow_bits_of(inst.rhs));
+            if (ncmp_b <= 32U) {
+              const SsaType nvt =
+                  ncmp_b <= 8U ? SsaType::I8(W)
+                               : (ncmp_b <= 16U ? SsaType::I16(W) : V32());
+              const SsaValueId cmp_v =
+                  b.ICmp(*pred, b.Trunc(l.v, nvt), b.Trunc(r.v, nvt));
+              value = {senv.ZExtTo(cmp_v, V64()), en, false};
+            } else {
+              value = {senv.ZExtTo(b.ICmp(*pred, l.v, r.v), V64()), en, false};
+            }
+          } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+                     inst.op == BO::kMultiply) {
+            const bool date_sub_safe =
+                inst.op == BO::kSubtract && inst.type == VT::kInt64 &&
+                program.code[inst.lhs].type == VT::kDate &&
+                program.code[inst.rhs].type == VT::kDate;
+            if (date_sub_safe || (sf && sf->unchecked != FS::kNone)) {
+              const bool has_nsw = a.all_nn &&
+                                   program.MaskOf(static_cast<uint32_t>(id)) ==
+                                       LambScalar::kRootMask &&
+                                   IsConstFalse(b.Program(), l.is_null) &&
+                                   IsConstFalse(b.Program(), r.is_null);
+              const SsaCheckMode cm =
+                  has_nsw ? SsaCheckMode::kNsw : SsaCheckMode::kWrap;
+              SsaValueId res = kInvalidSsaValue;
+              if (inst.op == BO::kAdd) {
+                res = b.Add(l.v, r.v, cm);
+              } else if (inst.op == BO::kSubtract) {
+                res = b.Sub(l.v, r.v, cm);
+              } else if (sf &&
+                         sf->pow2_shift != ScalarInstFacts::kNoPow2Shift &&
+                         inst.type == VT::kInt64) {
+                const SsaValueId var = sf->pow2_from_lhs ? r.v : l.v;
+                res = b.Shl(var, Vi64(sf->pow2_shift));
+              } else if (is_narrow_i32(inst.lhs) && is_narrow_i32(inst.rhs) &&
+                         inst.type == VT::kInt64) {
+                if (sf && sf->narrow_signed_bits > 0U &&
+                    sf->narrow_signed_bits <= 32U &&
+                    sf->range_strength != FS::kNone) {
+                  const uint8_t mb =
+                      std::max({sf->narrow_signed_bits,
+                                fact_at(inst.lhs)->narrow_signed_bits,
+                                fact_at(inst.rhs)->narrow_signed_bits});
+                  const SsaType mty = mb <= 16U ? SsaType::I16(W) : V32();
+                  res = b.SExt(b.Mul(b.Trunc(l.v, mty), b.Trunc(r.v, mty), cm),
+                               V64());
+                } else {
+                  res = b.Mul(b.SExt(b.Trunc(l.v, V32()), V64()),
+                              b.SExt(b.Trunc(r.v, V32()), V64()), cm);
+                }
+              } else {
+                res = b.Mul(l.v, r.v, cm);
+              }
+              value = {res, en, false};
+              if (inst.type == VT::kDate && sf &&
+                  sf->date_range_check_free != FS::kNone) {
+                date_in_range = true;
+              }
+            } else {
+              value = FromSsa(
+                  senv.EmitBinaryInt(inst.op, ToSsa(l), ToSsa(r), {}, &e));
+            }
+          } else {
+            const ScalarInstFacts* rf = fact_at(inst.rhs);
+            const SsaLaneFacts facts{
+                .l_canonical = is_bool_canon(inst.lhs),
+                .r_canonical = is_bool_canon(inst.rhs),
+                .true_only = sf != nullptr && sf->true_only,
+                .shift_in_range =
+                    (sf != nullptr && sf->unchecked != FS::kNone) ||
+                    (rf != nullptr && rf->range_strength != FS::kNone &&
+                     !rf->int_range.is_empty && rf->int_range.Within(0, 63)),
+            };
+            value = FromSsa(
+                senv.EmitBinaryInt(inst.op, ToSsa(l), ToSsa(r), facts, &e));
+          }
+          if (inst.type == VT::kDate && !date_in_range) {
+            e = senv.Bor(e, senv.Band(senv.Bnot(value.is_null),
+                                      senv.EmitOutside(value.v, kDateMinDays,
+                                                       kDateMaxDays)));
+          }
+          const SsaValueId l_err = vals[inst.lhs].failed;
+          SsaValueId r_err = vals[inst.rhs].failed;
+          if (LambScalar::IsLogical(inst.op)) {
+            const SsaValueId lnz = b.ICmp(SsaCmpPred::kNe, l.v, v_zero);
+            const SsaValueId act =
+                senv.Bor(l.is_null, inst.op == BO::kAnd ? lnz : senv.Bnot(lnz));
+            r_err = senv.Band(act, r_err);
+          }
+          failed = senv.Bor(e, senv.Bor(l_err, r_err));
+          break;
+        }
+        default:
+          break;
+      }
+      if (inst.kind == LK::kNullIf) {
+        const SsaValueId hit = senv.Band(
+            senv.Bnot(value.is_null), b.ICmp(SsaCmpPred::kNe, value.v, v_zero));
+        const auto& src = vals[inst.lhs].value;
+        value = {src.v, senv.Bor(src.is_null, hit), src.is_double};
+      }
+      if (inst.type == VT::kDate && !date_in_range &&
+          !(sf && sf->date_clamp_redundant != FS::kNone)) {
+        const SsaValueId lo = Vi64(U64(kDateMinDays));
+        const SsaValueId hi = Vi64(U64(kDateMaxDays));
+        value.v = b.Select(
+            b.ICmp(SsaCmpPred::kSLt, value.v, lo), lo,
+            b.Select(b.ICmp(SsaCmpPred::kSGt, value.v, hi), hi, value.v));
+      }
+      if (is_err_never(id) && can_defer_fp_ovf[id] == 0) {
+        failed = v_false;
+      }
+      vals.push_back({value, failed});
+    }
+    if (!(a.opt != nullptr && a.opt->all_unchecked)) {
+      SsaValueId sql_f = v_false;
+      if (program.outputs.empty()) {
+        sql_f = vals.back().failed;
+      } else if (!a.active_roots.empty()) {
+        for (const size_t ri : a.active_roots) {
+          sql_f = senv.Bor(sql_f, vals[program.outputs[ri]].failed);
+        }
+      } else {
+        for (const uint32_t root : program.outputs) {
+          sql_f = senv.Bor(sql_f, vals[root].failed);
+        }
+      }
+      *a.err_out = senv.Bor(*a.err_out, sql_f);
+    }
+    *a.replay_out = senv.Bor(*a.replay_out, replay_v);
+    return vals;
+  }
+};
+
+SsaValueId EmitHorizontalSum128Ssa(LambSsaBuilder& b, SsaValueId lo,
+                                   SsaValueId hi, uint8_t width) {
+  if (width == 1U) return EmitPackI128(b, lo, hi, /*sext_hi=*/true);
+  SsaValueId sum = b.ConstI(SsaType::I128(), 0);
+  for (uint8_t k = 0; k < width; ++k) {
+    sum = b.Add(sum, EmitPackI128(b, b.ExtractLane(lo, k, SsaType::I64()),
+                                  b.ExtractLane(hi, k, SsaType::I64()),
+                                  /*sext_hi=*/true));
+  }
+  return sum;
+}
+
+SsaValueId EmitHorizontalExtremeSsa(LambSsaBuilder& b, JitStageAggKind kind,
+                                    SsaValueId v, uint8_t width) {
+  if (width == 1U) return v;
+  switch (kind) {
+    case Agg::kMinInt64:
+      return b.ReduceSMin(v);
+    case Agg::kMaxInt64:
+      return b.ReduceSMax(v);
+    case Agg::kMinDouble:
+      return b.ReduceFMin(v);
+    case Agg::kMaxDouble:
+      return b.ReduceFMax(v);
+    default:
+      return b.ExtractLane(v, 0, SsaType::I64());
+  }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Slice 2: Unified LambSSA Ungrouped Reduce Stage Builder (5 Variants x 2L/3L)
+// ---------------------------------------------------------------------------
+
+LambSsaProgram BuildReduceStageSsa(
+    span<const LambScalar* const> programs, const LambScalar* filter,
+    const StageProgram& stage_ir, bool use_opt_facts, bool wp_all_unchecked,
+    const StageOptResult* precomputed_filter_opt,
+    span<const StageOptResult> precomputed_proj_opts,
+    span<const StageAggBinding> reduce_aggs, const StageReduceConfig& cfg) {
+  using RV = JitInt64Kernels::Impl::ReduceVariant;
+  using ReduceDesc = JitInt64Kernels::Impl::ReduceExecDesc;
+  using ReduceK5bOut = JitInt64Kernels::Impl::ReduceK5bOut;
+  using enum JitStageAggKind;
+
+  const bool is_dense_hot = cfg.variant == RV::kDenseHot;
+  const bool is_dense_warm = cfg.variant == RV::kDenseWarm;
+  const bool is_sel_hot = cfg.variant == RV::kSelHot;
+  const bool is_sel_warm = cfg.variant == RV::kSelWarm;
+  const bool is_gen = cfg.variant == RV::kGen;
+  const bool is_sel_simd = is_sel_hot || is_sel_warm;
+  const bool is_simd =
+      (is_dense_hot || is_dense_warm || is_sel_simd) && cfg.simd_width >= 2U;
+  const bool assume_nn = is_dense_hot || is_sel_hot;
+  const uint8_t W = is_simd ? cfg.simd_width : uint8_t{1};
+  const bool vec = W > 1U;
+  const size_t na = reduce_aggs.size();
+
+  std::vector<JitGroupAggSpec> specs;
+  specs.reserve(na);
+  bool any_sum_double = false;
+  bool all_sum_double = true;
+  for (const auto& ab : reduce_aggs) {
+    specs.push_back(ab.spec);
+    if (ab.spec.kind == kSumDouble) {
+      any_sum_double = true;
+    } else {
+      all_sum_double = false;
+    }
+  }
+  const AggStateLayout reduce_layout = AggStateLayout::Build(specs);
+
+  auto has_call = [](const LambScalar* program) {
+    if (program == nullptr) return false;
+    for (size_t i = 0; i < program->code.size(); ++i) {
+      const auto& inst = program->code[i];
+      if ((inst.kind == LK::kCallBuiltin &&
+           !program->IsInlineBuiltin(static_cast<uint32_t>(i))) ||
+          inst.kind == LK::kInSet || inst.type == VT::kNumeric ||
+          LambScalar::SliceInput(inst.type)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool any_call = has_call(filter) ||
+                        std::any_of(programs.begin(), programs.end(), has_call);
+
+  size_t total_in_sets = 0;
+  size_t total_likes = 0;
+  size_t total_str_cmps = 0;
+  size_t total_in_cols = 0;
+  auto count_shape = [&](const LambScalar* p) {
+    if (p == nullptr) return;
+    std::unordered_set<uint32_t> seen_cols;
+    for (const auto& inst : p->code) {
+      if (inst.kind == LK::kInput) {
+        seen_cols.insert(inst.lhs);
+      } else if (inst.kind == LK::kDerivedFrame) {
+        if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
+        if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
+      } else if (inst.kind == LK::kBinary &&
+                 p->code[inst.lhs].type == VT::kVarChar &&
+                 IsComparison(inst.op) && !LambScalar::IsLike(inst.op)) {
+        ++total_str_cmps;
+      }
+    }
+    total_in_cols += seen_cols.size();
+  };
+  count_shape(filter);
+  for (const LambScalar* p : programs) count_shape(p);
+  const bool defer_in_ptrs = total_in_cols >= 6U;
+
+  StageOptResult filter_opt;
+  std::vector<StageOptResult> proj_opts;
+  if (use_opt_facts) {
+    if ((!filter || precomputed_filter_opt != nullptr) &&
+        precomputed_proj_opts.size() == programs.size()) {
+      if (precomputed_filter_opt != nullptr) {
+        filter_opt = *precomputed_filter_opt;
+      }
+      proj_opts.assign(precomputed_proj_opts.begin(),
+                       precomputed_proj_opts.end());
+    } else {
+      AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, {}, {},
+                         wp_all_unchecked, &filter_opt, &proj_opts);
+    }
+  }
+
+  LambSsaBuilder b(cfg.sym_name, SsaType::I64(), "tinylamb.stage");
+  b.Program().is_explicit_simd = vec;
+  b.Program().disable_loop_vec = vec;
+  if (!any_call) {
+    b.Program().fn_mem_mode = 6U;  // Ref / ModRef
+    b.Program().no_sync_no_free = true;
+  }
+
+  const uint8_t in_a = b.AddAliasDomain("in", /*readonly=*/true);
+  const uint8_t state_a = b.AddAliasDomain("reduce.state", /*readonly=*/false);
+
+  const bool hoist_ptrs =
+      vec && !defer_in_ptrs && na <= 6U &&
+      !(filter == nullptr && !is_sel_simd && any_sum_double && na >= 5U);
+  const bool hoist_w0 =
+      vec && (hoist_ptrs ||
+              std::ranges::count_if(reduce_aggs, [](const StageAggBinding& ab) {
+                return ab.spec.kind == kSumDouble;
+              }) <= 4);
+
+  const SsaValueId reduce_desc = b.AddParam({
+      .name = "reduce_desc",
+      .type = SsaType::Ptr(in_a),
+      .align = alignof(ReduceDesc),
+      .deref_bytes =
+          hoist_ptrs ? static_cast<uint32_t>(sizeof(ReduceDesc)) : 0U,
+      .nonnull = true,
+      .noalias = true,
+      .readonly = true,
+      .nocapture = true,
+  });
+  const SsaValueId start_arg =
+      b.AddParam({.name = "start", .type = SsaType::I64(), .no_undef = true});
+  const SsaValueId count_arg =
+      b.AddParam({.name = "count", .type = SsaType::I64(), .no_undef = true});
+
+  const SsaValueId z64 = b.ConstI64(0);
+  const SsaValueId one64 = b.ConstI64(1);
+  const SsaValueId ovf_ret = b.ConstI64(-1);
+  const SsaValueId deopt_ret = b.ConstI64(-2);
+  const SsaValueId btrue = b.ConstBool(true);
+
+  auto load_rdesc = [&](size_t off, SsaType ty) {
+    return b.DescLoad(reduce_desc, static_cast<uint32_t>(off), ty);
+  };
+  auto r_byte = [&](SsaValueId base, uint32_t off) {
+    return off == 0U ? base : b.Gep(base, b.ConstI64(off), 1);
+  };
+  auto r_bit_ptr = [&](SsaValueId rec, uint16_t bit) {
+    return r_byte(rec, reduce_layout.non_empty_offset +
+                           (static_cast<uint32_t>(bit >> 6) * 8U));
+  };
+  auto r_set_bit = [&](SsaValueId rec, uint16_t bit, SsaValueId cond) {
+    const SsaValueId p = r_bit_ptr(rec, bit);
+    b.Store(p,
+            b.Or(b.Load(p, SsaType::I64()),
+                 b.Select(cond, b.ConstI64(int64_t{1} << (bit & 63U)), z64)));
+  };
+
+  auto checked_counts = [&](SsaValueId st_ptr, span<const SsaValueId> add,
+                            const std::function<void(SsaValueId)>& bail_fn) {
+    std::vector<SsaValueId> out(na, kInvalidSsaValue);
+    for (size_t a = 0; a < na; ++a) {
+      const auto& f = reduce_layout.fields[a];
+      if (!f.has_count) continue;
+      const SsaValueId c0 =
+          b.Load(r_byte(st_ptr, f.count_offset), SsaType::I64());
+      const SsaValueId nc = b.Add(c0, add[a], SsaCheckMode::kCheckedOvf);
+      const SsaValueId ovf = b.RegionResult(nc, 1, SsaType::Bool());
+      bail_fn(ovf);
+      out[a] = nc;
+    }
+    return out;
+  };
+  auto commit_count = [&](size_t a, SsaValueId st_ptr, SsaValueId new_cnt,
+                          SsaValueId any) {
+    const auto& f = reduce_layout.fields[a];
+    if (f.has_count) {
+      b.Store(r_byte(st_ptr, f.count_offset), new_cnt);
+    } else if (f.needs_non_empty_bit) {
+      r_set_bit(st_ptr, f.non_empty_bit, any);
+    }
+  };
+
+  // P0-2a: unfiltered COUNT(*)-only reduce needs no row loop (pinned by
+  // jit_test.cpp checking absence of `r.vec` / `rs.row`).
+  if (!filter && programs.empty() && !reduce_aggs.empty() &&
+      std::ranges::all_of(reduce_aggs, [](const StageAggBinding& ab) {
+        return ab.spec.kind == kCountStar;
+      })) {
+    const SsaValueId total =
+        b.Select(b.ICmp(SsaCmpPred::kULt, start_arg, count_arg),
+                 b.Sub(count_arg, start_arg), z64);
+    const SsaValueId st_ptr =
+        load_rdesc(offsetof(ReduceDesc, state_buf), SsaType::Ptr(state_a));
+    const std::vector<SsaValueId> add_all(na, total);
+    const auto new_cnt = checked_counts(
+        st_ptr, add_all, [&](SsaValueId bad) { EmitBailIf(b, bad, ovf_ret); });
+    const SsaValueId any_rows = b.ICmp(SsaCmpPred::kNe, total, z64);
+    for (size_t a = 0; a < na; ++a) {
+      commit_count(a, st_ptr, new_cnt[a], any_rows);
+    }
+    b.Return(total);
+    return std::move(b).Finish();
+  }
+
+  SsaExprEnv senv{.b = b};
+  senv.in_alias = in_a;
+  senv.arena_val = b.ConstNullPtr();
+  senv.bail_ret = ovf_ret;
+  senv.deopt_ret = deopt_ret;
+  senv.inline_like_desc = total_likes <= 1U && programs.size() <= 1U;
+  senv.inline_str_cmp = total_str_cmps <= 2U;
+  senv.is_any_agg = true;
+  senv.use_opt_facts = use_opt_facts;
+  senv.simd_width = vec ? W : uint8_t{0};
+  senv.total_in_sets = total_in_sets;
+
+  SsaVecExprEnv venv{.senv = senv,
+                     .b = b,
+                     .W = W,
+                     .deopt_ret = deopt_ret,
+                     .filter = filter,
+                     .programs = programs};
+
+  const SsaValueId selection_arg =
+      (is_sel_simd || is_gen)
+          ? load_rdesc(offsetof(ReduceDesc, selection), SsaType::Ptr(in_a))
+          : kInvalidSsaValue;
+
+  const SsaValueId filter_literals =
+      (filter && filter->RequiredBindings().query)
+          ? load_rdesc(offsetof(ReduceDesc, filter_literals),
+                       SsaType::Ptr(in_a))
+          : kInvalidSsaValue;
+  const std::vector<SsaInputBinding> filter_cols =
+      (filter && filter->RequiredBindings().row)
+          ? senv.LoadInputs(*filter,
+                            load_rdesc(offsetof(ReduceDesc, filter_inputs),
+                                       SsaType::Ptr(in_a)),
+                            {}, {}, defer_in_ptrs, assume_nn)
+          : std::vector<SsaInputBinding>{};
+  const std::vector<SsaValueId> filter_imm_str_globals =
+      filter ? senv.InitImmStrGlobals(*filter) : std::vector<SsaValueId>{};
+  const std::vector<SsaHoistedNumLit> filter_hoisted_num_lits =
+      filter ? senv.InitHoistedNumLits(*filter, filter_literals)
+             : std::vector<SsaHoistedNumLit>{};
+  const SsaDerivedMap filter_derived =
+      filter ? senv.InitDerived(*filter, filter_literals) : SsaDerivedMap{};
+  const std::vector<SsaExprVal> filter_cache =
+      (!vec && filter)
+          ? senv.PrecomputeScalar(*filter, filter_literals,
+                                  use_opt_facts ? &filter_opt : nullptr)
+          : std::vector<SsaExprVal>{};
+
+  bool any_er = false;
+  bool any_el = false;
+  for (const LambScalar* p : programs) {
+    const auto req = p->RequiredBindings();
+    any_er |= req.row;
+    any_el |= req.query;
+  }
+  const SsaValueId expr_in_arr =
+      any_er ? load_rdesc(offsetof(ReduceDesc, expr_inputs), SsaType::Ptr(in_a))
+             : kInvalidSsaValue;
+  const SsaValueId expr_lit_arr =
+      any_el
+          ? load_rdesc(offsetof(ReduceDesc, expr_literals), SsaType::Ptr(in_a))
+          : kInvalidSsaValue;
+
+  struct ReduceFrame {
+    std::vector<SsaInputBinding> cols;
+    SsaValueId literals{kInvalidSsaValue};
+    SsaDerivedMap derived;
+    std::vector<SsaValueId> imm_str_globals;
+    std::vector<SsaHoistedNumLit> hoisted_num_lits;
+    std::vector<SsaExprVal> precomputed;
+    SsaSimdSliceFrame slice_frame;
+  };
+  std::vector<ReduceFrame> frames(programs.size());
+  for (size_t i = 0; i < programs.size(); ++i) {
+    const auto req = programs[i]->RequiredBindings();
+    frames[i].imm_str_globals = senv.InitImmStrGlobals(*programs[i]);
+    if (req.row) {
+      const SsaValueId ei = b.LoadAt(
+          expr_in_arr, b.ConstI64(static_cast<int64_t>(i)), SsaType::Ptr(in_a));
+      frames[i].cols =
+          senv.LoadInputs(*programs[i], ei, {}, {}, defer_in_ptrs, assume_nn);
+    }
+    if (req.query) {
+      frames[i].literals =
+          b.LoadAt(expr_lit_arr, b.ConstI64(static_cast<int64_t>(i)),
+                   SsaType::Ptr(in_a));
+      frames[i].hoisted_num_lits =
+          senv.InitHoistedNumLits(*programs[i], frames[i].literals);
+      frames[i].derived = senv.InitDerived(*programs[i], frames[i].literals);
+    }
+    if (!vec) {
+      frames[i].precomputed =
+          senv.PrecomputeScalar(*programs[i], frames[i].literals,
+                                use_opt_facts ? &proj_opts[i] : nullptr);
+    } else {
+      frames[i].slice_frame = venv.BuildSimdSliceFrame(
+          static_cast<uint32_t>(i + 1U), *programs[i], frames[i].literals,
+          frames[i].derived, frames[i].imm_str_globals);
+    }
+  }
+  const SsaSimdSliceFrame filter_slice_frame =
+      (vec && filter)
+          ? venv.BuildSimdSliceFrame(0U, *filter, filter_literals,
+                                     filter_derived, filter_imm_str_globals)
+          : SsaSimdSliceFrame{};
+
+  auto load_dvals = [&](size_t a) {
+    return load_rdesc(offsetof(ReduceDesc, dvals) + a * sizeof(void*),
+                      SsaType::Ptr(in_a));
+  };
+  auto load_dnulls = [&](size_t a) {
+    return load_rdesc(offsetof(ReduceDesc, dnulls) + a * sizeof(void*),
+                      SsaType::Ptr(in_a));
+  };
+  auto load_window = [&](size_t a) {
+    return b.SExt(load_rdesc(offsetof(ReduceDesc, w0) + a * sizeof(int32_t),
+                             SsaType::I32()),
+                  SsaType::I64());
+  };
+
+  auto ci = [&](uint64_t v) {
+    return b.ConstI64(std::bit_cast<int64_t>(v), W);
+  };
+  const SsaValueId no_lane = b.ConstBool(false, W);
+  const SsaValueId all_lane = b.ConstBool(true, W);
+  auto lane_bits = [&](SsaValueId mask) {
+    return vec ? b.BitMask(mask, SsaType::I64()) : b.ZExt(mask, SsaType::I64());
+  };
+  auto lane_count = [&](SsaValueId mask) {
+    return vec ? b.Popcnt(b.BitMask(mask, SsaType::I64()))
+               : b.ZExt(mask, SsaType::I64());
+  };
+  auto sum_lanes = [&](SsaValueId v) { return vec ? b.ReduceAdd(v) : v; };
+
+  static_assert(1U + 3U * kMaxReduceStageAggs <= 64U);
+  constexpr uint64_t kErrBit = uint64_t{1};
+  auto flag_bit = [](size_t a, unsigned which) constexpr -> uint64_t {
+    return uint64_t{1} << (1U + 3U * a + which);
+  };
+  constexpr unsigned kSeen = 0;
+  constexpr unsigned kWinSeen = 1;
+  constexpr unsigned kWinNnz = 2;
+  auto set_flag = [&](SsaValueId flags, SsaValueId cond, uint64_t mask) {
+    return IsConstFalse(b.Program(), cond)
+               ? flags
+               : b.Select(cond, b.Or(flags, ci(mask)), flags);
+  };
+
+  struct SlotInfo {
+    bool needs_cnt{false};
+    bool needs_seen{false};
+    size_t cnt_ord{0};
+    size_t s0{0};
+  };
+  std::vector<SlotInfo> sinfo(na);
+  size_t num_cnts = 0;
+  for (size_t a = 0; a < na; ++a) {
+    const auto& ab = reduce_aggs[a];
+    const auto& f = reduce_layout.fields[a];
+    const bool may_null =
+        ab.expr_index != StageAggBinding::kDirectInput || ab.spec.nullable;
+    const bool is_minmax =
+        ab.spec.kind == kMinInt64 || ab.spec.kind == kMaxInt64 ||
+        ab.spec.kind == kMinDouble || ab.spec.kind == kMaxDouble;
+    auto& si = sinfo[a];
+    si.needs_cnt = f.has_count && ab.spec.kind != kCountStar && may_null;
+    if (si.needs_cnt) si.cnt_ord = num_cnts++;
+    si.needs_seen =
+        !f.has_count && (f.needs_non_empty_bit || is_minmax) && may_null;
+  }
+  static_assert(ExactF64Sum::kWindowMaxRows <= 0xFFFFU);
+
+  std::vector<SsaValueId> zero{ci(0)};
+  const size_t matched_slot = zero.size();
+  if (filter) zero.push_back(z64);
+  const size_t cnt_base = zero.size();
+  zero.insert(zero.end(), (num_cnts + 3U) / 4U, z64);
+  for (size_t a = 0; a < na; ++a) {
+    const auto kind = reduce_aggs[a].spec.kind;
+    sinfo[a].s0 = zero.size();
+    if (kind == kSumInt64 || kind == kSumDouble) {
+      const size_t limbs =
+          kind == kSumDouble && !cfg.two_limb ? size_t{3} : size_t{2};
+      zero.insert(zero.end(), limbs, ci(0));
+    } else if (kind == kMinInt64 || kind == kMaxInt64) {
+      zero.push_back(ci(U64(kind == kMinInt64 ? kI64Max : kI64Min)));
+    } else if (kind == kMinDouble || kind == kMaxDouble) {
+      const double inf = std::numeric_limits<double>::infinity();
+      zero.push_back(b.ConstF64(kind == kMinDouble ? inf : -inf, W));
+    }
+  }
+  auto cnt_shift = [](size_t ord) {
+    return static_cast<int64_t>((ord & 3U) * 16U);
+  };
+  const size_t first_acc = cnt_base + (num_cnts + 3U) / 4U;
+
+  const std::vector<std::vector<size_t>> reduce_chunks = [&] {
+    if (filter != nullptr || is_sel_simd || !vec || !any_sum_double ||
+        na < 5U) {
+      return std::vector<std::vector<size_t>>{};
+    }
+    auto agg_ptr_cost = [&](size_t a) -> size_t {
+      const auto& ab = reduce_aggs[a];
+      if (ab.expr_index != StageAggBinding::kDirectInput) {
+        const auto& ep = *programs[ab.expr_index];
+        return std::max<size_t>(size_t{1},
+                                ep.num_inputs * size_t{assume_nn ? 1U : 2U});
+      }
+      return size_t{ab.spec.nullable && !assume_nn &&
+                    ab.spec.kind != kCountStar} +
+             size_t{ab.spec.kind != kCountStar && ab.spec.kind != kCountExpr};
+    };
+    return PlanAggPointerChunks(na, 4U, agg_ptr_cost, [&](size_t a) {
+      return reduce_aggs[a].spec.kind == kSumDouble &&
+             reduce_aggs[a].expr_index != StageAggBinding::kDirectInput;
+    });
+  }();
+  const bool split_reduce = reduce_chunks.size() > 1U;
+  SsaValueId saved_miss_cnt = kInvalidSsaValue;
+  if (split_reduce) {
+    const SsaValueId mb0 =
+        load_rdesc(offsetof(ReduceDesc, miss_buf), SsaType::Ptr(state_a));
+    saved_miss_cnt = EmitIfElse1(
+        b, b.IsNotNullPtr(mb0), "r.mb0", SsaType::U32(),
+        [&] {
+          return b.Load(r_byte(mb0, offsetof(ExactF64MissBuf, count)),
+                        SsaType::U32());
+        },
+        [&] { return b.ConstI(SsaType::U32(), 0); });
+  }
+  auto emit_reduce_bail = [&](SsaValueId bad) {
+    if (!split_reduce) {
+      EmitBailIf(b, bad, ovf_ret);
+      return;
+    }
+    const SsaValueId sc =
+        b.Program().insts[bad].type.IsVector() ? b.ReduceOr(bad) : bad;
+    EmitIfThen(
+        b, sc, "r.err",
+        [&] {
+          const SsaValueId mbe =
+              load_rdesc(offsetof(ReduceDesc, miss_buf), SsaType::Ptr(state_a));
+          EmitIfThen(b, b.IsNotNullPtr(mbe), "r.mbr", [&] {
+            b.Store(r_byte(mbe, offsetof(ExactF64MissBuf, count)),
+                    saved_miss_cnt);
+          });
+          b.Return(ovf_ret);
+        },
+        SsaBranchHint::kUnlikely);
+  };
+
+  // Hoist invariant direct-input pointers and K5b w0 shifts in SIMD mode when
+  // they fit in GPRs.
+  std::vector<SsaValueId> hoisted_dvals(na, kInvalidSsaValue);
+  std::vector<SsaValueId> hoisted_dnulls(na, kInvalidSsaValue);
+  std::vector<SsaValueId> hoisted_w0(na, kInvalidSsaValue);
+  for (size_t a = 0; a < na; ++a) {
+    const auto& ab = reduce_aggs[a];
+    if (hoist_ptrs && ab.expr_index == StageAggBinding::kDirectInput) {
+      if (ab.spec.nullable && !assume_nn) hoisted_dnulls[a] = load_dnulls(a);
+      if (ab.spec.kind != kCountStar && ab.spec.kind != kCountExpr) {
+        hoisted_dvals[a] = load_dvals(a);
+      }
+    }
+    if (hoist_w0 && ab.spec.kind == kSumDouble) {
+      hoisted_w0[a] = load_window(a);
+    }
+  }
+
+  auto get_window = [&](size_t a) {
+    return hoisted_w0[a] != kInvalidSsaValue ? hoisted_w0[a] : load_window(a);
+  };
+
+  auto append_oow = [&](size_t a, SsaValueId bits, SsaValueId oow) {
+    const SsaValueId mask = lane_bits(oow);
+    EmitIfThen(
+        b, b.ICmp(SsaCmpPred::kNe, mask, z64), "k5b.oow",
+        [&] {
+          const SsaValueId added = vec ? b.Popcnt(mask) : one64;
+          const SsaValueId mb =
+              load_rdesc(offsetof(ReduceDesc, miss_buf), SsaType::Ptr(state_a));
+          emit_reduce_bail(b.IsNullPtr(mb));
+          const SsaValueId cnt =
+              b.ZExt(b.Load(r_byte(mb, offsetof(ExactF64MissBuf, count)),
+                            SsaType::U32()),
+                     SsaType::I64());
+          const SsaValueId cap =
+              b.ZExt(b.Load(r_byte(mb, offsetof(ExactF64MissBuf, capacity)),
+                            SsaType::U32()),
+                     SsaType::I64());
+          const SsaValueId need = b.Add(cnt, added, SsaCheckMode::kNuw);
+          emit_reduce_bail(b.ICmp(SsaCmpPred::kULt, cap, need));
+          const SsaValueId bp =
+              b.Load(r_byte(mb, offsetof(ExactF64MissBuf, bits)),
+                     SsaType::Ptr(state_a));
+          const SsaValueId ap =
+              b.Load(r_byte(mb, offsetof(ExactF64MissBuf, agg_idx)),
+                     SsaType::Ptr(state_a));
+          if (vec) {
+            (void)b.CompressStore(bp, cnt, bits, oow, /*exact_bounds=*/true);
+            (void)b.CompressStore(
+                ap, cnt, b.ConstI(SsaType::U16(W), static_cast<int64_t>(a)),
+                oow, /*exact_bounds=*/true);
+          } else {
+            b.StoreAt(bp, cnt, bits);
+            b.StoreAt(ap, cnt,
+                      b.ConstI(SsaType::U16(), static_cast<int64_t>(a)));
+          }
+          const SsaValueId mb2 =
+              load_rdesc(offsetof(ReduceDesc, miss_buf), SsaType::Ptr(state_a));
+          b.Store(r_byte(mb2, offsetof(ExactF64MissBuf, count)),
+                  b.Trunc(need, SsaType::U32()));
+        },
+        SsaBranchHint::kUnlikely);
+  };
+
+  const SsaBmWords no_bm_words;
+  struct ReduceGroup {
+    SsaValueId idx{kInvalidSsaValue};
+    SsaValueId rows{kInvalidSsaValue};
+    SsaValueId live{kInvalidSsaValue};
+  };
+
+  auto open_group = [&](SsaValueId idx) -> ReduceGroup {
+    if (vec) {
+      if (!is_sel_simd) return {.idx = idx};
+      auto [rows, live, _cnt] =
+          venv.LoadSelectedRows(selection_arg, idx, count_arg, "rsel");
+      return {.idx = idx, .rows = rows, .live = live};
+    }
+    const SsaValueId row = EmitIfElse1(
+        b, b.IsNotNullPtr(selection_arg), "rs.l", SsaType::I64(),
+        [&] {
+          return b.ZExt(b.LoadAt(selection_arg, idx, SsaType::U32()),
+                        SsaType::I64());
+        },
+        [&] { return idx; });
+    return {.idx = idx, .rows = row};
+  };
+
+  auto eval_vec_frame = [&](const LambScalar& prog,
+                            span<const SsaInputBinding> cols,
+                            SsaValueId literals, const SsaDerivedMap& derived,
+                            const StageOptResult& facts,
+                            const SsaSimdSliceFrame& slices,
+                            const ReduceGroup& g, SsaValueId* err) {
+    SsaValueId e = no_lane;
+    SsaValueId r = no_lane;
+    auto vals = venv.EvaluateVec({
+        .program = prog,
+        .cols = cols,
+        .literals = literals,
+        .derived = derived,
+        .bm_words = no_bm_words,
+        .lane_base = g.idx,
+        .bit_off = b.And(g.idx, b.ConstI64(63)),
+        .all_nn = assume_nn,
+        .err_out = &e,
+        .replay_out = &r,
+        .opt = use_opt_facts ? &facts : nullptr,
+        .slice_frame = slices.has_slice ? &slices : nullptr,
+        .vec_align = alignof(int64_t),
+        .gather_rows = g.rows,
+        .gather_mask = g.rows != kInvalidSsaValue ? g.live : kInvalidSsaValue,
+    });
+    *err = senv.Bor(e, r);
+    return vals;
+  };
+
+  auto fold_agg = [&](size_t a, const ReduceGroup& g,
+                      const std::vector<std::vector<SsaVecChecked>>& v_evals,
+                      const std::vector<std::vector<SsaExprVal>>& s_evals,
+                      std::vector<SsaValueId>& cur) {
+    const auto& ab = reduce_aggs[a];
+    const auto& si = sinfo[a];
+    const auto kind = ab.spec.kind;
+    if (kind == kCountStar) return;
+    SsaValueId x_bits = ci(0);
+    SsaValueId x_null = no_lane;
+    if (ab.expr_index == StageAggBinding::kDirectInput) {
+      const bool want_bits = kind != kCountExpr;
+      if (vec) {
+        const SsaValueId live = g.live != kInvalidSsaValue ? g.live : all_lane;
+        if (ab.spec.nullable && !assume_nn) {
+          const SsaValueId bm = hoisted_dnulls[a] != kInvalidSsaValue
+                                    ? hoisted_dnulls[a]
+                                    : load_dnulls(a);
+          x_null = g.rows != kInvalidSsaValue
+                       ? venv.GatherBmAt(bm, g.rows, live)
+                       : venv.LoadBmSliceAt(bm, g.idx);
+        }
+        if (want_bits) {
+          const SsaValueId dv = hoisted_dvals[a] != kInvalidSsaValue
+                                    ? hoisted_dvals[a]
+                                    : load_dvals(a);
+          x_bits = g.rows != kInvalidSsaValue
+                       ? venv.GatherVecLane(false, dv, g.rows, live)
+                       : venv.LoadVecLane(false, dv, g.idx);
+        }
+      } else {
+        if (ab.spec.nullable) {
+          const SsaValueId bm = load_dnulls(a);
+          x_null = b.LoadBit(bm, g.rows, 1, /*maybe_absent=*/true,
+                             /*rotate=*/false);
+        }
+        if (want_bits) {
+          x_bits = b.LoadAt(load_dvals(a), g.rows, SsaType::I64());
+        }
+      }
+    } else {
+      const auto& prog = *programs[ab.expr_index];
+      const uint32_t root_id =
+          prog.outputs.empty() ? static_cast<uint32_t>(prog.code.size() - 1U)
+                               : prog.outputs[ab.root_index];
+      if (vec) {
+        const auto& v = v_evals[ab.expr_index][root_id].value;
+        x_bits = venv.AsI64(v);
+        x_null = v.is_null;
+      } else {
+        const auto& v = s_evals[ab.expr_index][root_id].value;
+        x_bits = v.bits;
+        x_null = v.is_null;
+      }
+    }
+    SsaValueId act = senv.Bnot(x_null);
+    if (g.live != kInvalidSsaValue) act = b.LAnd(g.live, act);
+    const size_t s0 = std::min(si.s0, cur.size() - 1U);
+    switch (kind) {
+      case kCountStar:
+      case kCountExpr:
+        break;
+      case kSumInt64: {
+        const SsaValueId lo = b.Select(act, x_bits, ci(0));
+        const SsaValueId sum = b.Add(cur[s0], lo);
+        const SsaValueId carry =
+            b.ZExt(b.ICmp(SsaCmpPred::kULt, sum, cur[s0]), SsaType::I64(W));
+        cur[s0 + 1] = b.Add(b.Add(cur[s0 + 1], b.AShr(lo, ci(63))), carry);
+        cur[s0] = sum;
+        break;
+      }
+      case kMinInt64:
+      case kMaxInt64: {
+        const SsaValueId better =
+            b.ICmp(kind == kMinInt64 ? SsaCmpPred::kSLt : SsaCmpPred::kSGt,
+                   x_bits, cur[s0]);
+        cur[s0] = b.Select(b.LAnd(act, better), x_bits, cur[s0]);
+        break;
+      }
+      case kMinDouble:
+      case kMaxDouble: {
+        const SsaValueId f = b.BitCast(x_bits, SsaType::F64(W));
+        cur[0] = set_flag(cur[0], b.LAnd(act, b.IsNaN(f)), kErrBit);
+        const SsaValueId better =
+            b.FCmp(kind == kMinDouble ? SsaCmpPred::kOLt : SsaCmpPred::kOGt, f,
+                   cur[s0]);
+        cur[s0] = b.Select(b.LAnd(act, better), f, cur[s0]);
+        break;
+      }
+      case kSumDouble: {
+        const std::array<SsaValueId, 6> st_in{
+            cur[s0], cur[s0 + 1], cfg.two_limb ? ci(0) : cur[s0 + 2],
+            no_lane, no_lane,     no_lane};
+        const auto step = b.ExactF64WinStep(x_bits, act, get_window(a), st_in,
+                                            cfg.two_limb, /*split_oow=*/true);
+        cur[s0] = step[0];
+        cur[s0 + 1] = step[1];
+        if (!cfg.two_limb) cur[s0 + 2] = step[2];
+        cur[0] = set_flag(cur[0], step[3], flag_bit(a, kWinSeen));
+        cur[0] = set_flag(cur[0], step[4], flag_bit(a, kWinNnz));
+        append_oow(a, x_bits, step[5]);
+        break;
+      }
+    }
+    if (si.needs_cnt) {
+      SsaValueId& word = cur[cnt_base + (si.cnt_ord >> 2U)];
+      word =
+          b.Add(word, b.Shl(lane_count(act), b.ConstI64(cnt_shift(si.cnt_ord))),
+                SsaCheckMode::kNuw);
+    }
+    if (si.needs_seen) cur[0] = set_flag(cur[0], act, flag_bit(a, kSeen));
+  };
+
+  const size_t filter_off = filter ? 1U : 0U;
+  const std::string tag =
+      vec ? (filter && !is_sel_simd ? "rflt" : "r.vec") : "rs.row";
+  std::vector<SsaValueId> res;
+
+  if (split_reduce) {
+    res = zero;
+    for (size_t ci_idx = 0; ci_idx < reduce_chunks.size(); ++ci_idx) {
+      const auto& chunk = reduce_chunks[ci_idx];
+      if (std::ranges::all_of(chunk, [&](size_t a) {
+            return reduce_aggs[a].spec.kind == kCountStar;
+          })) {
+        continue;
+      }
+      std::vector<uint8_t> in_chunk(na, 0U);
+      std::vector<uint8_t> need_expr(programs.size(), 0U);
+      std::vector<uint8_t> slot_used(zero.size(), 0U);
+      slot_used[0] = 1U;
+      for (const size_t a : chunk) {
+        in_chunk[a] = 1U;
+        if (reduce_aggs[a].expr_index != StageAggBinding::kDirectInput) {
+          need_expr[reduce_aggs[a].expr_index] = 1U;
+        }
+        if (sinfo[a].needs_cnt) {
+          slot_used[cnt_base + (sinfo[a].cnt_ord >> 2U)] = 1U;
+        }
+        const size_t end_s = (a + 1U < na) ? sinfo[a + 1U].s0 : zero.size();
+        for (size_t s = sinfo[a].s0; s < end_s; ++s) slot_used[s] = 1U;
+      }
+      std::vector<size_t> active_slots;
+      std::vector<SsaValueId> c_init;
+      for (size_t s = 0; s < zero.size(); ++s) {
+        if (slot_used[s] != 0U) {
+          active_slots.push_back(s);
+          c_init.push_back(zero[s]);
+        }
+      }
+      std::vector<StageProgram::Op> c_ops;
+      for (const auto& op : stage_ir.ops) {
+        if (op.kind == StageProgram::OpKind::kProject &&
+            op.scalar_id < need_expr.size() && need_expr[op.scalar_id] != 0U) {
+          c_ops.push_back(op);
+        } else if (op.kind == StageProgram::OpKind::kAggUpdate &&
+                   op.scalar_id < in_chunk.size() &&
+                   in_chunk[op.scalar_id] != 0U) {
+          c_ops.push_back(op);
+        }
+      }
+      if (c_ops.empty()) continue;
+      auto lp = b.BeginLoop(SsaRegionKind::kLoopVec,
+                            tag + ".c" + std::to_string(ci_idx), start_arg,
+                            count_arg, c_init, W);
+      std::vector<SsaValueId> cur = zero;
+      for (size_t k = 0; k < active_slots.size(); ++k) {
+        cur[active_slots[k]] = lp.carried[k];
+      }
+      const ReduceGroup g = open_group(lp.iv);
+      std::vector<std::vector<SsaVecChecked>> v_evals(programs.size());
+      std::vector<std::vector<SsaExprVal>> s_evals(programs.size());
+      for (const auto& op : c_ops) {
+        if (op.kind == StageProgram::OpKind::kProject) {
+          const size_t e = op.scalar_id;
+          SsaValueId err = no_lane;
+          v_evals[e] = eval_vec_frame(
+              *programs[e], frames[e].cols, frames[e].literals,
+              frames[e].derived, proj_opts[e], frames[e].slice_frame, g, &err);
+          cur[0] = set_flag(cur[0], err, kErrBit);
+        } else if (op.kind == StageProgram::OpKind::kAggUpdate) {
+          fold_agg(op.scalar_id, g, v_evals, s_evals, cur);
+        }
+      }
+      std::vector<SsaValueId> out(active_slots.size());
+      for (size_t k = 0; k < active_slots.size(); ++k) {
+        out[k] = cur[active_slots[k]];
+      }
+      const auto c_res = b.EndLoop(lp, out);
+      for (size_t k = 0; k < active_slots.size(); ++k) {
+        const size_t s = active_slots[k];
+        if (s == 0U) {
+          res[0] = b.Or(res[0], c_res[k]);
+        } else if (s >= cnt_base && s < first_acc) {
+          res[s] = b.Add(res[s], c_res[k]);
+        } else {
+          res[s] = c_res[k];
+        }
+      }
+      const SsaValueId c_flags = b.ReduceOr(c_res[0]);
+      emit_reduce_bail(
+          b.ICmp(SsaCmpPred::kNe, b.And(c_flags, b.ConstI64(kErrBit)), z64));
+    }
+  } else {
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, tag, start_arg, count_arg,
+                          zero, W);
+    std::vector<SsaValueId> cur = lp.carried;
+    ReduceGroup g = open_group(lp.iv);
+    std::vector<std::vector<SsaVecChecked>> v_evals(programs.size());
+    std::vector<std::vector<SsaExprVal>> s_evals(programs.size());
+
+    auto run_post_filter_ops = [&](size_t start_op_idx) {
+      for (size_t oi = start_op_idx; oi < stage_ir.ops.size(); ++oi) {
+        const auto& op = stage_ir.ops[oi];
+        if (op.kind == StageProgram::OpKind::kProject) {
+          const size_t e = op.scalar_id - filter_off;
+          SsaValueId err = no_lane;
+          if (vec) {
+            v_evals[e] =
+                eval_vec_frame(*programs[e], frames[e].cols, frames[e].literals,
+                               frames[e].derived, proj_opts[e],
+                               frames[e].slice_frame, g, &err);
+          } else {
+            s_evals[e] = senv.EvaluateScalar({
+                .program = *programs[e],
+                .cols = frames[e].cols,
+                .literals = frames[e].literals,
+                .derived = frames[e].derived,
+                .imm_str_globals = frames[e].imm_str_globals,
+                .hoisted_num_lits = frames[e].hoisted_num_lits,
+                .physical = g.rows,
+                .cached = frames[e].precomputed,
+                .err_io = &err,
+                .assume_nonnull = false,
+                .opt = use_opt_facts ? &proj_opts[e] : nullptr,
+            });
+          }
+          if (!IsConstFalse(b.Program(), err)) {
+            if (g.live != kInvalidSsaValue) err = b.LAnd(g.live, err);
+            cur[0] = set_flag(cur[0], err, kErrBit);
+          }
+        } else if (op.kind == StageProgram::OpKind::kAggUpdate) {
+          fold_agg(op.scalar_id, g, v_evals, s_evals, cur);
+        }
+      }
+    };
+
+    size_t flt_pos = stage_ir.ops.size();
+    for (size_t oi = 0; oi < stage_ir.ops.size(); ++oi) {
+      if (stage_ir.ops[oi].kind == StageProgram::OpKind::kFilter) {
+        flt_pos = oi;
+        break;
+      }
+    }
+    if (flt_pos < stage_ir.ops.size()) {
+      SsaValueId pass = no_lane;
+      SsaValueId err = no_lane;
+      if (vec) {
+        const auto vals = eval_vec_frame(*filter, filter_cols, filter_literals,
+                                         filter_derived, filter_opt,
+                                         filter_slice_frame, g, &err);
+        const auto& t = vals.back().value;
+        pass = b.LAnd(senv.Bnot(t.is_null),
+                      b.ICmp(SsaCmpPred::kNe, venv.AsI64(t), ci(0)));
+      } else {
+        const auto vals = senv.EvaluateScalar({
+            .program = *filter,
+            .cols = filter_cols,
+            .literals = filter_literals,
+            .derived = filter_derived,
+            .imm_str_globals = filter_imm_str_globals,
+            .hoisted_num_lits = filter_hoisted_num_lits,
+            .physical = g.rows,
+            .cached = filter_cache,
+            .err_io = &err,
+            .assume_nonnull = false,
+            .opt = use_opt_facts ? &filter_opt : nullptr,
+        });
+        const auto& t = vals.back().value;
+        pass =
+            b.LAnd(senv.Bnot(t.is_null), b.ICmp(SsaCmpPred::kNe, t.bits, z64));
+      }
+      if (g.live != kInvalidSsaValue) {
+        pass = b.Select(g.live, pass, no_lane);
+        err = b.Select(g.live, err, no_lane);
+      }
+      if (!IsConstFalse(b.Program(), err)) {
+        cur[0] = set_flag(cur[0], err, kErrBit);
+        pass = b.Select(err, no_lane, pass);
+      }
+      cur[matched_slot] =
+          b.Add(cur[matched_slot], lane_count(pass), SsaCheckMode::kNuw);
+      g.live = pass;
+      std::vector<SsaType> state_tys;
+      state_tys.reserve(cur.size());
+      for (const SsaValueId sv : cur) {
+        state_tys.push_back(b.Program().insts[sv].type);
+      }
+      const std::vector<SsaValueId> at_filter = cur;
+      auto ih =
+          b.BeginIf(tag + ".agg", b.ICmp(SsaCmpPred::kNe, lane_bits(pass), z64),
+                    state_tys);
+      run_post_filter_ops(flt_pos + 1U);
+      b.BeginElse(ih, cur);
+      cur = b.EndIf(ih, at_filter);
+    } else {
+      run_post_filter_ops(0U);
+    }
+    res = b.EndLoop(lp, cur);
+  }
+
+  // Error barrier, then publication.
+  const SsaValueId flags = vec ? b.ReduceOr(res[0]) : res[0];
+  auto flag_set = [&](uint64_t mask) {
+    return b.ICmp(SsaCmpPred::kNe,
+                  b.And(flags, b.ConstI64(std::bit_cast<int64_t>(mask))), z64);
+  };
+  emit_reduce_bail(flag_set(kErrBit));
+
+  const SsaValueId matched =
+      filter ? res[matched_slot] : b.Sub(count_arg, start_arg);
+  std::vector<SsaValueId> add_cnt(na, matched);
+  std::vector<SsaValueId> new_cnt(na, kInvalidSsaValue);
+  bool any_has_count = false;
+  bool any_state_touch = !all_sum_double;
+  for (size_t a = 0; a < na; ++a) {
+    const auto& f = reduce_layout.fields[a];
+    any_has_count |= f.has_count;
+    any_state_touch |= f.has_count || f.needs_non_empty_bit;
+    if (sinfo[a].needs_cnt) {
+      const size_t ord = sinfo[a].cnt_ord;
+      add_cnt[a] =
+          b.And(b.LShr(res[cnt_base + (ord >> 2U)], b.ConstI64(cnt_shift(ord))),
+                b.ConstI64(0xFFFF));
+    }
+  }
+  const SsaValueId st_ptr =
+      any_state_touch
+          ? load_rdesc(offsetof(ReduceDesc, state_buf), SsaType::Ptr(state_a))
+          : kInvalidSsaValue;
+  if (any_has_count && !all_sum_double) {
+    new_cnt = checked_counts(st_ptr, add_cnt, emit_reduce_bail);
+  } else if (any_has_count) {
+    std::vector<size_t> cnt_aggs;
+    std::vector<SsaType> rts;
+    for (size_t a = 0; a < na; ++a) {
+      if (reduce_layout.fields[a].has_count) {
+        cnt_aggs.push_back(a);
+        rts.push_back(SsaType::I64());
+      }
+    }
+    auto ih = b.BeginIf("r.cst", b.IsNotNullPtr(st_ptr), rts);
+    const auto chk = checked_counts(st_ptr, add_cnt, emit_reduce_bail);
+    std::vector<SsaValueId> ty;
+    ty.reserve(cnt_aggs.size());
+    for (const size_t a : cnt_aggs) ty.push_back(chk[a]);
+    b.BeginElse(ih, ty);
+    const std::vector<SsaValueId> fy(cnt_aggs.size(), z64);
+    const auto out = b.EndIf(ih, fy);
+    for (size_t k = 0; k < cnt_aggs.size(); ++k) new_cnt[cnt_aggs[k]] = out[k];
+  }
+
+  const SsaValueId ko_base =
+      any_sum_double
+          ? load_rdesc(offsetof(ReduceDesc, k5b_out), SsaType::Ptr(state_a))
+          : kInvalidSsaValue;
+  for (size_t a = 0; a < na; ++a) {
+    const auto kind = reduce_aggs[a].spec.kind;
+    const auto& f = reduce_layout.fields[a];
+    const size_t s0 = sinfo[a].s0;
+    auto any_valid = [&]() -> SsaValueId {
+      if (f.has_count) return b.ICmp(SsaCmpPred::kNe, add_cnt[a], z64);
+      if (sinfo[a].needs_seen) return flag_set(flag_bit(a, kSeen));
+      return b.ICmp(SsaCmpPred::kNe, matched, z64);
+    };
+    auto prior_valid = [&]() -> SsaValueId {
+      if (f.has_count) {
+        return b.ICmp(SsaCmpPred::kNe,
+                      b.Load(r_byte(st_ptr, f.count_offset), SsaType::I64()),
+                      z64);
+      }
+      return b.ICmp(
+          SsaCmpPred::kNe,
+          b.And(b.Load(r_bit_ptr(st_ptr, f.non_empty_bit), SsaType::I64()),
+                b.ConstI64(int64_t{1} << (f.non_empty_bit & 63U))),
+          z64);
+    };
+    switch (kind) {
+      case kCountStar:
+      case kCountExpr:
+        commit_count(a, st_ptr, new_cnt[a], btrue);
+        break;
+      case kSumInt64: {
+        const SsaValueId sum =
+            EmitHorizontalSum128Ssa(b, res[s0], res[s0 + 1], W);
+        const SsaValueId lo_p = r_byte(st_ptr, f.value_offset);
+        const SsaValueId hi_p = r_byte(st_ptr, f.high_offset);
+        const SsaValueId prior =
+            EmitPackI128(b, b.Load(lo_p, SsaType::I64()),
+                         b.Load(hi_p, SsaType::I64()), /*sext_hi=*/true);
+        const SsaValueId tot = b.Add(
+            b.Select(prior_valid(), prior, b.ConstI(SsaType::I128(), 0)), sum);
+        const auto [tlo, thi] = EmitUnpackI128(b, tot);
+        b.Store(lo_p, tlo);
+        b.Store(hi_p, thi);
+        commit_count(a, st_ptr, new_cnt[a], any_valid());
+        break;
+      }
+      case kMinInt64:
+      case kMaxInt64:
+      case kMinDouble:
+      case kMaxDouble: {
+        const bool is_min = kind == kMinInt64 || kind == kMinDouble;
+        const bool is_fp = kind == kMinDouble || kind == kMaxDouble;
+        const SsaValueId best = EmitHorizontalExtremeSsa(b, kind, res[s0], W);
+        const SsaValueId any = any_valid();
+        const SsaValueId p = r_byte(st_ptr, f.value_offset);
+        const SsaValueId prior = b.Load(p, SsaType::I64());
+        const SsaValueId prior_v =
+            is_fp ? b.BitCast(prior, SsaType::F64()) : prior;
+        const SsaValueId better =
+            is_fp ? b.FCmp(is_min ? SsaCmpPred::kOLt : SsaCmpPred::kOGt, best,
+                           prior_v)
+                  : b.ICmp(is_min ? SsaCmpPred::kSLt : SsaCmpPred::kSGt, best,
+                           prior_v);
+        const SsaValueId take =
+            b.LAnd(any, b.LOr(b.Not(prior_valid()), better));
+        b.Store(p,
+                b.Select(take, is_fp ? b.BitCast(best, SsaType::I64()) : best,
+                         prior));
+        commit_count(a, st_ptr, new_cnt[a], any);
+        break;
+      }
+      case kSumDouble: {
+        if (f.has_count || f.needs_non_empty_bit) {
+          const SsaValueId any = any_valid();
+          if (all_sum_double) {
+            EmitIfThen(b, b.IsNotNullPtr(st_ptr), "r.ms",
+                       [&] { commit_count(a, st_ptr, new_cnt[a], any); });
+          } else {
+            commit_count(a, st_ptr, new_cnt[a], any);
+          }
+        }
+        const SsaValueId ko =
+            r_byte(ko_base, static_cast<uint32_t>(a * sizeof(ReduceK5bOut)));
+        const SsaValueId kflg =
+            b.Select(flag_set(flag_bit(a, kWinSeen)),
+                     b.Select(flag_set(flag_bit(a, kWinNnz)),
+                              b.ConstI64(ExactF64Sum::kFlagSeen |
+                                         ExactF64Sum::kFlagNonNegativeZero),
+                              b.ConstI64(ExactF64Sum::kFlagSeen)),
+                     z64);
+        b.Store(r_byte(ko, offsetof(ReduceK5bOut, l0)), sum_lanes(res[s0]));
+        b.Store(r_byte(ko, offsetof(ReduceK5bOut, l1)), sum_lanes(res[s0 + 1]));
+        b.Store(r_byte(ko, offsetof(ReduceK5bOut, l2)),
+                cfg.two_limb ? z64 : sum_lanes(res[s0 + 2]));
+        b.Store(r_byte(ko, offsetof(ReduceK5bOut, flags)), kflg);
+        break;
+      }
+    }
+  }
+  b.Return(matched);
+  return std::move(b).Finish();
+}
+
+// ---------------------------------------------------------------------------
+// Step 5B Slice 3: Packed Selection Stage Lowering via LambSSA
+// ---------------------------------------------------------------------------
+
+namespace {
+
+LambSsaProgram BuildPackedSelectionSsaImpl(
+    const LambScalar& filter, span<const JitPackedLayout> layouts,
+    span<const uint8_t> input_columns, const StageProgram& stage_ir,
+    unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
+    LambScalar::Columns frame_columns, bool wp_all_unchecked,
+    bool is_packed_edge) {
+  using Column = JitInt64Kernels::Impl::PackedColumn;
+  using DK = LambScalar::DerivedKind;
+  static_assert(sizeof(Column) == 48 && offsetof(Column, nulls) == 8 &&
+                offsetof(Column, entries) == 16 &&
+                offsetof(Column, base) == 24 && offsetof(Column, first) == 32 &&
+                offsetof(Column, null_offset) == 36 &&
+                offsetof(Column, bytes) == 40);
+
+  const unsigned eff_simd_w = is_packed_edge ? 0U : simd_width;
+  const bool has_slice_lit =
+      std::any_of(filter.code.begin(), filter.code.end(), [](const auto& inst) {
+        return inst.kind == LK::kFrameSlot && LambScalar::SliceInput(inst.type);
+      });
+  bool any_call = false;
+  size_t total_in_sets = 0;
+  size_t total_likes = 0;
+  size_t total_str_cmps = 0;
+  for (size_t i = 0; i < filter.code.size(); ++i) {
+    const auto& inst = filter.code[i];
+    if ((inst.kind == LK::kCallBuiltin &&
+         !filter.IsInlineBuiltin(static_cast<uint32_t>(i))) ||
+        inst.kind == LK::kInSet || inst.type == VT::kNumeric ||
+        LambScalar::SliceInput(inst.type)) {
+      any_call = true;
+    }
+    if (inst.kind == LK::kDerivedFrame) {
+      if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
+      if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
+    } else if (inst.kind == LK::kBinary &&
+               filter.code[inst.lhs].type == VT::kVarChar &&
+               IsComparison(inst.op) && !LambScalar::IsLike(inst.op)) {
+      ++total_str_cmps;
+    }
+  }
+  const bool any_fastlanes_packed =
+      std::any_of(layouts.begin(), layouts.end(), [](const JitPackedLayout& l) {
+        return l.fastlanes && l.bits != 32 && l.bits != 64;
+      });
+  const bool lazy_packed_cols =
+      layouts.size() > 4U ||
+      (eff_simd_w >= 2U && (layouts.size() > 1U || any_fastlanes_packed));
+  const auto filter_req = filter.RequiredBindings();
+
+  LambSsaBuilder b(is_packed_edge ? "tinylamb_scalar_stage_edge_cold"
+                                  : "tinylamb_scalar_stage",
+                   SsaType::I64(), "tinylamb.stage");
+  const uint8_t in_a = b.AddAliasDomain("in", /*readonly=*/true);
+  const uint8_t rows_a = b.AddAliasDomain("out.rows", /*readonly=*/false);
+  b.Program().out_alias_ids = {rows_a};
+  if (is_packed_edge) {
+    b.Program().is_internal = true;
+    b.Program().no_inline = true;
+    b.Program().cold = true;
+  }
+  if (!any_call) {
+    b.Program().fn_mem_mode = 7U;
+    b.Program().no_sync_no_free = true;
+  }
+  if (eff_simd_w >= 2U) {
+    b.Program().disable_loop_vec = true;
+    b.Program().is_explicit_simd = true;
+  }
+
+  SsaValueId cols_arg = kInvalidSsaValue;
+  SsaValueId lits_arg = kInvalidSsaValue;
+  SsaValueId start_arg = kInvalidSsaValue;
+  SsaValueId count_arg = kInvalidSsaValue;
+  SsaValueId init_cursor_arg = kInvalidSsaValue;
+  SsaValueId logical_rows_arg = kInvalidSsaValue;
+  if (is_packed_edge) {
+    cols_arg = b.AddParam(SsaParam{
+        .type = SsaType::Ptr(in_a), .readonly = true, .nocapture = true});
+    lits_arg = b.AddParam(SsaParam{.type = SsaType::Ptr(in_a),
+                                   .readonly = true,
+                                   .nocapture = !has_slice_lit});
+    start_arg = b.AddParam(SsaParam{.type = SsaType::I64()});
+    count_arg = b.AddParam(SsaParam{.type = SsaType::I64()});
+    init_cursor_arg = b.AddParam(SsaParam{.type = SsaType::I64()});
+    logical_rows_arg = b.AddParam(SsaParam{.type = SsaType::Ptr(rows_a),
+                                           .noalias = true,
+                                           .writeonly = true,
+                                           .nocapture = true});
+  } else {
+    cols_arg = b.AddParam(SsaParam{
+        .type = SsaType::Ptr(in_a),
+        .align = layouts.empty() ? 0U : static_cast<uint32_t>(alignof(Column)),
+        .deref_bytes =
+            (layouts.empty() || lazy_packed_cols)
+                ? 0U
+                : static_cast<uint32_t>(sizeof(Column) * layouts.size()),
+        .nonnull = !layouts.empty(),
+        .readonly = true,
+        .nocapture = true,
+    });
+    lits_arg = b.AddParam(SsaParam{
+        .type = SsaType::Ptr(in_a),
+        .align =
+            filter_req.query ? static_cast<uint32_t>(alignof(int64_t)) : 0U,
+        .deref_bytes =
+            filter_req.query ? static_cast<uint32_t>(sizeof(int64_t)) : 0U,
+        .nonnull = filter_req.query,
+        .readonly = true,
+        .nocapture = !has_slice_lit,
+    });
+    count_arg = b.AddParam(SsaParam{.type = SsaType::I64(), .no_undef = true});
+    logical_rows_arg = b.AddParam(SsaParam{
+        .type = SsaType::Ptr(rows_a),
+        .align = static_cast<uint32_t>(alignof(uint32_t)),
+        .deref_bytes = static_cast<uint32_t>(sizeof(uint32_t)),
+        .nonnull = true,
+        .noalias = true,
+        .writeonly = true,
+        .nocapture = true,
+    });
+  }
+
+  const SsaValueId z64 = b.ConstI64(0);
+  const SsaValueId one64 = b.ConstI64(1);
+  const SsaValueId bfalse = b.ConstBool(false);
+  const SsaValueId btrue = b.ConstBool(true);
+  const SsaValueId bail_ret = b.ConstI64(-1);
+  const SsaValueId deopt_ret =
+      b.ConstI64(std::bit_cast<int64_t>(UINT64_MAX - 1ULL));
+
+  const bool sink_errors = stage_ir.CanSinkErrors();
+  const SsaValueId filter_literals =
+      filter_req.query ? lits_arg : kInvalidSsaValue;
+
+  StageOptResult filter_opt;
+  vector<StageOptResult> proj_opts;
+  if (use_opt_facts) {
+    AnalyzeStageFrames(&filter, {}, /*packed=*/true, input_columns,
+                       frame_columns,
+                       guards ? span<const StageInputGuards>(guards, 1)
+                              : span<const StageInputGuards>{},
+                       wp_all_unchecked, &filter_opt, &proj_opts);
+  }
+
+  SsaExprEnv senv{b};
+  senv.in_alias = in_a;
+  senv.arena_alias = 0;
+  senv.arena_val = senv.NullPtr(0);
+  senv.bail_ret = bail_ret;
+  senv.deopt_ret = deopt_ret;
+  senv.use_opt_facts = use_opt_facts;
+  senv.simd_width = eff_simd_w;
+  senv.total_in_sets = total_in_sets;
+  senv.inline_like_desc = total_likes <= 1U;
+  senv.inline_str_cmp = total_str_cmps <= 2U;
+
+  const auto filter_imm_str_globals = senv.InitImmStrGlobals(filter);
+  const auto filter_hoisted_num_lits =
+      senv.InitHoistedNumLits(filter, filter_literals);
+  const auto filter_derived = senv.InitDerived(filter, filter_literals);
+
+  struct PackedBinding {
+    SsaValueId codes{kInvalidSsaValue};
+    SsaValueId nulls{kInvalidSsaValue};
+    SsaValueId entries{kInvalidSsaValue};
+    SsaValueId base{kInvalidSsaValue};
+    SsaValueId first{kInvalidSsaValue};
+    SsaValueId bytes{kInvalidSsaValue};
+  };
+  auto read_packed_field = [&](SsaType ty, size_t i, size_t slot) {
+    return b.DescLoad(
+        cols_arg, static_cast<uint32_t>(i * sizeof(Column) + slot * 8U), ty);
+  };
+  auto read_packed_u32 = [&](size_t i, size_t sub) {
+    return b.DescLoad(cols_arg,
+                      static_cast<uint32_t>(i * sizeof(Column) + sub * 4U),
+                      SsaType::U32());
+  };
+  auto read_packed_col = [&](size_t i) {
+    const auto& layout = layouts[i];
+    PackedBinding col;
+    if (layout.bits > 0) {
+      col.codes = read_packed_field(SsaType::Ptr(in_a), i, 0);
+      col.first = b.ZExt(read_packed_u32(i, 8), SsaType::I64());
+      col.bytes = read_packed_field(SsaType::I64(), i, 5);
+    }
+    col.nulls = read_packed_field(SsaType::Ptr(in_a), i, 1);
+    if (layout.dictionary) {
+      col.entries = read_packed_field(SsaType::Ptr(in_a), i, 2);
+    }
+    if (layout.dictionary || !layout.raw_double) {
+      col.base = read_packed_field(SsaType::I64(), i, 3);
+    }
+    return col;
+  };
+  std::array<PackedBinding, kMaxJitCols> columns{};
+  if (!lazy_packed_cols) {
+    for (size_t i = 0; i < layouts.size(); ++i) columns[i] = read_packed_col(i);
+  }
+
+  std::array<SsaValueId, kMaxJitCols> packed_last{};
+  packed_last.fill(kInvalidSsaValue);
+  size_t unaligned_packed_count = 0;
+  size_t single_unaligned_col = 0;
+  for (size_t i = 0; i < layouts.size(); ++i) {
+    if (layouts[i].bits > 0) {
+      if (!lazy_packed_cols && !layouts[i].fastlanes) {
+        packed_last[i] = b.Sub(columns[i].bytes, one64);
+      }
+      if (!layouts[i].fastlanes && !IsByteAlignedWidth(layouts[i].bits)) {
+        single_unaligned_col = i;
+        ++unaligned_packed_count;
+      }
+    }
+  }
+  auto compute_packed_safe_end = [&]() -> SsaValueId {
+    SsaValueId safe_end = count_arg;
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      const uint8_t w = layouts[i].bits;
+      if (w == 0 || layouts[i].fastlanes || IsByteAlignedWidth(w)) continue;
+      const uint64_t sb = BitUnpackSafeBytes(w);
+      const SsaValueId col_bytes = lazy_packed_cols
+                                       ? read_packed_field(SsaType::I64(), i, 5)
+                                       : columns[i].bytes;
+      const SsaValueId col_first =
+          lazy_packed_cols ? b.ZExt(read_packed_u32(i, 8), SsaType::I64())
+                           : columns[i].first;
+      const SsaValueId has_room = b.ICmp(
+          SsaCmpPred::kULe, b.ConstI64(static_cast<int64_t>(sb)), col_bytes);
+      const SsaValueId slack =
+          b.Select(has_room,
+                   b.Sub(col_bytes, b.ConstI64(static_cast<int64_t>(sb))), z64);
+      const SsaValueId max_bits =
+          b.Add(b.Shl(slack, b.ConstI64(3)), b.ConstI64(7));
+      const SsaValueId max_idx =
+          b.UDiv(max_bits, b.ConstI64(static_cast<int64_t>(w)));
+      const SsaValueId can_start =
+          senv.Band(has_room, b.ICmp(SsaCmpPred::kULe, col_first, max_idx));
+      const SsaValueId col_safe =
+          b.Select(can_start, b.Add(b.Sub(max_idx, col_first), one64), z64);
+      safe_end = b.Select(b.ICmp(SsaCmpPred::kULt, col_safe, safe_end),
+                          col_safe, safe_end);
+    }
+    return safe_end;
+  };
+  uint32_t edge_helper_idx = UINT32_MAX;
+  auto ensure_edge_helper = [&]() -> uint32_t {
+    if (edge_helper_idx == UINT32_MAX) {
+      edge_helper_idx = b.AddHelper(BuildPackedSelectionSsaImpl(
+          filter, layouts, input_columns, stage_ir, /*simd_width=*/0U,
+          use_opt_facts, guards, frame_columns, wp_all_unchecked,
+          /*is_packed_edge=*/true));
+    }
+    return edge_helper_idx;
+  };
+
+  // ---- Explicit SIMD Packed Selection Path ---------------------------------
+  if (!is_packed_edge && eff_simd_w >= 2U) {
+    const uint8_t W = static_cast<uint8_t>(eff_simd_w);
+    constexpr bool native_msb = std::endian::native == std::endian::big;
+    SsaVecExprEnv venv{.senv = senv,
+                       .b = b,
+                       .W = W,
+                       .deopt_ret = deopt_ret,
+                       .filter = &filter,
+                       .input_columns = input_columns};
+    const SsaType v64 = SsaType::I64(W);
+    const SsaType vf64 = SsaType::F64(W);
+    const SsaValueId v_zero = b.ConstI64(0, W);
+    const SsaValueId v_false = b.ConstBool(false, W);
+    const SsaValueId v_true = b.ConstBool(true, W);
+
+    const SsaValueId safe_end =
+        unaligned_packed_count > 0 ? compute_packed_safe_end() : count_arg;
+    SsaValueId vec_end =
+        b.And(safe_end, b.ConstI64(~static_cast<int64_t>(W - 1U)));
+
+    constexpr size_t kNoFlCol = ~size_t{0};
+    size_t fl0_idx = kNoFlCol;
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      if (layouts[i].fastlanes && layouts[i].bits != 32 &&
+          layouts[i].bits != 64) {
+        if (fl0_idx == kNoFlCol) fl0_idx = i;
+      }
+    }
+    auto load_first32 = [&](size_t i) -> SsaValueId {
+      return lazy_packed_cols ? read_packed_u32(i, 8)
+                              : b.Trunc(columns[i].first, SsaType::U32());
+    };
+    const SsaValueId fl_first0_32 =
+        fl0_idx != kNoFlCol ? load_first32(fl0_idx) : kInvalidSsaValue;
+    const SsaValueId fl_first0 = fl_first0_32 != kInvalidSsaValue
+                                     ? b.ZExt(fl_first0_32, SsaType::I64())
+                                     : z64;
+    SsaValueId bad_or = kInvalidSsaValue;
+    auto or_bad = [&](SsaValueId cond_bits) {
+      bad_or = bad_or != kInvalidSsaValue ? b.Or(bad_or, cond_bits) : cond_bits;
+    };
+    if (fl_first0_32 != kInvalidSsaValue) {
+      for (size_t i = fl0_idx + 1U; i < layouts.size(); ++i) {
+        if (layouts[i].fastlanes && layouts[i].bits != 32 &&
+            layouts[i].bits != 64) {
+          or_bad(b.Xor(load_first32(i), fl_first0_32));
+        }
+      }
+      or_bad(b.And(fl_first0_32, b.ConstI(SsaType::U32(), W - 1U)));
+    }
+    if constexpr (!native_msb) {
+      if (W > 8U) {
+        vec_end = z64;
+      } else {
+        for (size_t i = 0; i < layouts.size(); ++i) {
+          or_bad(read_packed_u32(i, 9));
+        }
+      }
+    }
+    if (bad_or != kInvalidSsaValue) {
+      vec_end =
+          b.Select(b.ICmp(SsaCmpPred::kEq, bad_or, b.ConstI(SsaType::U32(), 0)),
+                   vec_end, z64);
+    }
+    const bool require_pk_nonnull =
+        native_msb || (total_in_sets >= 2U && layouts.size() >= 2U) ||
+        (layouts.size() >= 2U && any_fastlanes_packed) || layouts.size() >= 4U;
+    if (require_pk_nonnull) {
+      SsaValueId all_pk_nn = btrue;
+      for (size_t i = 0; i < layouts.size(); ++i) {
+        const SsaValueId nulls =
+            lazy_packed_cols ? read_packed_field(SsaType::Ptr(in_a), i, 1)
+                             : columns[i].nulls;
+        all_pk_nn = senv.Band(all_pk_nn, b.IsNullPtr(nulls));
+      }
+      if (!IsConstTrue(b.Program(), all_pk_nn)) {
+        vec_end = b.Select(all_pk_nn, vec_end, z64);
+      }
+    }
+
+    std::array<SsaValueId, kMaxPackedSimdCols> packed_vbases{};
+    packed_vbases.fill(kInvalidSsaValue);
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      if (layouts[i].dictionary || !layouts[i].raw_double) {
+        const SsaValueId base = lazy_packed_cols
+                                    ? read_packed_field(SsaType::I64(), i, 3)
+                                    : columns[i].base;
+        packed_vbases[i] = b.Splat(base, W);
+      }
+    }
+    const bool any_dict =
+        std::any_of(layouts.begin(), layouts.end(),
+                    [](const JitPackedLayout& l) { return l.dictionary; });
+    const bool all_unchecked_pk = use_opt_facts && filter_opt.all_unchecked &&
+                                  !any_dict && filter.num_derived == 0;
+    const std::unordered_map<SsaValueId, SsaValueId> empty_bmw;
+
+    std::vector<SsaValueId> pk_inits;
+    pk_inits.push_back(z64);
+    if (!all_unchecked_pk) pk_inits.push_back(v_false);
+
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "packed.simd", z64, vec_end,
+                          pk_inits, W, 0, 0, /*nuw_step=*/true);
+    const SsaValueId lane = lp.iv;
+    const SsaValueId cur = lp.carried[0];
+    SsaValueId verr = all_unchecked_pk ? v_false : lp.carried[1];
+
+    const SsaValueId fl_base_row =
+        fl0_idx != kNoFlCol ? b.Add(fl_first0, lane) : kInvalidSsaValue;
+    std::array<SsaValueId, kMaxPackedSimdCols> vcodes{};
+    vcodes.fill(kInvalidSsaValue);
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      const auto& layout = layouts[i];
+      const uint8_t bw = layout.bits;
+      if (bw == 0) {
+        vcodes[i] = v_zero;
+        continue;
+      }
+      const SsaValueId col_codes =
+          lazy_packed_cols ? read_packed_field(SsaType::Ptr(in_a), i, 0)
+                           : columns[i].codes;
+      auto col_first = [&]() {
+        return lazy_packed_cols ? b.ZExt(read_packed_u32(i, 8), SsaType::I64())
+                                : columns[i].first;
+      };
+      SsaValueId vcode = kInvalidSsaValue;
+      if (layout.fastlanes && bw != 32 && bw != 64) {
+        vcode = b.ForBpUnpack(col_codes, fl_base_row, z64, one64, bw,
+                              /*fastlanes=*/true, /*msb_first=*/false, v64);
+      } else if (IsByteAlignedWidth(bw)) {
+        vcode =
+            b.ForBpUnpack(col_codes, b.Add(col_first(), lane), z64, one64, bw,
+                          /*fastlanes=*/false,
+                          /*msb_first=*/layout.msb_first != native_msb, v64);
+      } else {
+        const SsaValueId bp = b.Mul(b.Iota(b.Add(col_first(), lane), v64),
+                                    b.ConstI64(static_cast<int64_t>(bw), W));
+        const SsaValueId byte_pos = b.LShr(bp, b.ConstI64(3, W));
+        const SsaValueId bit_off = b.And(bp, b.ConstI64(7, W));
+        SsaValueId word =
+            b.Gather(col_codes, byte_pos, v_true, v_zero, v64, /*align=*/1,
+                     /*byte_indexed=*/true);
+        if (layout.msb_first != native_msb) {
+          word = b.ByteSwap(word);
+        }
+        SsaValueId carry = kInvalidSsaValue;
+        if (BitUnpackSafeBytes(bw) > 8U) {
+          // Read 8 bytes at `byte_pos + 1` via a single native i64 gather
+          // (`byte_pos + 9 == BitUnpackSafeBytes(bw)`) instead of a scalarized
+          // `<W x i8>` gather, then extract byte `byte_pos + 8`.
+          const SsaValueId cg64 =
+              b.Gather(col_codes, b.Add(byte_pos, b.ConstI64(1, W)), v_true,
+                       v_zero, v64, /*align=*/1, /*byte_indexed=*/true);
+          if constexpr (!native_msb) {
+            carry = layout.msb_first ? cg64 : b.LShr(cg64, b.ConstI64(56, W));
+          } else {
+            carry = layout.msb_first ? b.Shl(cg64, b.ConstI64(56, W))
+                                     : b.And(cg64, b.ConstI64(0xFF, W));
+          }
+        }
+        if (layout.msb_first) {
+          const SsaValueId aligned = carry != kInvalidSsaValue
+                                         ? b.Fshl(word, carry, bit_off)
+                                         : b.Shl(word, bit_off);
+          vcode =
+              b.LShr(aligned, b.ConstI64(static_cast<int64_t>(64U - bw), W));
+        } else {
+          const SsaValueId aligned = carry != kInvalidSsaValue
+                                         ? b.Fshr(carry, word, bit_off)
+                                         : b.LShr(word, bit_off);
+          const uint64_t mask =
+              bw == 64U ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1U);
+          vcode = b.And(aligned, b.ConstI64(std::bit_cast<int64_t>(mask), W));
+        }
+      }
+      vcodes[i] = vcode;
+    }
+
+    std::array<SsaVecLane, kMaxPackedSimdCols> decoded{};
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      const auto& layout = layouts[i];
+      const SsaValueId vcode = vcodes[i];
+      const SsaValueId col_nulls =
+          lazy_packed_cols ? read_packed_field(SsaType::Ptr(in_a), i, 1)
+                           : columns[i].nulls;
+      const SsaValueId vnull =
+          require_pk_nonnull ? v_false : venv.LoadBmSliceAt(col_nulls, lane);
+      if (layout.dictionary) {
+        const SsaValueId col_entries =
+            lazy_packed_cols ? read_packed_field(SsaType::Ptr(in_a), i, 2)
+                             : columns[i].entries;
+        const SsaValueId oob =
+            senv.Band(senv.Bnot(vnull),
+                      b.ICmp(SsaCmpPred::kUGe, vcode, packed_vbases[i]));
+        verr = senv.Bor(verr, oob);
+        const SsaValueId active = senv.Band(senv.Bnot(vnull), senv.Bnot(oob));
+        SsaValueId dv =
+            b.Gather(col_entries, vcode, active, v_zero, v64, /*align=*/1,
+                     /*byte_indexed=*/false);
+        if (layout.msb_first != native_msb) {
+          dv = b.ByteSwap(dv);
+        }
+        decoded[i] = {dv, vnull, false};
+      } else if (layout.raw_double) {
+        decoded[i] = {b.BitCast(vcode, vf64), vnull, true};
+      } else {
+        decoded[i] = {b.Add(packed_vbases[i], vcode), vnull, false};
+      }
+    }
+
+    SsaValueId vrep = v_false;
+    const auto vals = venv.EvaluateVec({
+        .program = filter,
+        .cols = {},
+        .literals = filter_literals,
+        .derived = filter_derived,
+        .bm_words = empty_bmw,
+        .lane_base = lane,
+        .bit_off = z64,
+        .all_nn = require_pk_nonnull,
+        .err_out = &verr,
+        .replay_out = &vrep,
+        .opt = use_opt_facts ? &filter_opt : nullptr,
+        .packed_decoded =
+            span<const SsaVecLane>(decoded.data(), layouts.size()),
+    });
+    const auto& t = vals.back().value;
+    SsaValueId keep = senv.Band(senv.Bnot(t.is_null),
+                                b.ICmp(SsaCmpPred::kNe, venv.AsI64(t), v_zero));
+    if (!all_unchecked_pk) {
+      keep = senv.Band(keep, senv.Bnot(vals.back().failed));
+    }
+    const SsaValueId row_vec =
+        b.Iota(b.Trunc(lane, SsaType::I32()), SsaType::I32(W));
+    const SsaValueId ncur = b.CompressStore(logical_rows_arg, cur, row_vec,
+                                            keep, /*exact_bounds=*/false);
+    std::vector<SsaValueId> next_st;
+    next_st.push_back(ncur);
+    if (!all_unchecked_pk) next_st.push_back(senv.Bor(verr, vrep));
+    const auto res = b.EndLoop(lp, next_st);
+
+    const SsaValueId cur_out = res[0];
+    if (!all_unchecked_pk) {
+      EmitBailIf(b, b.ReduceOr(res[1]), bail_ret);
+    }
+    const uint32_t edge_id = ensure_edge_helper();
+    auto tail_if = b.BeginIf("packed.tail.call",
+                             b.ICmp(SsaCmpPred::kULt, vec_end, count_arg), {},
+                             SsaBranchHint::kUnlikely);
+    const std::array<SsaValueId, 6> targs{
+        cols_arg, lits_arg, vec_end, count_arg, cur_out, logical_rows_arg};
+    b.Return(b.CallInternal(edge_id, targs, SsaType::I64(),
+                            /*tail_call=*/true));
+    (void)b.EndIf(tail_if);
+    b.Return(cur_out);
+    return std::move(b).Finish();
+  }
+
+  // ---- Scalar Packed Selection Path (Entry & `packed_edge_cold`) -----------
+  const auto filter_cache = senv.PrecomputeScalar(
+      filter, filter_literals, use_opt_facts ? &filter_opt : nullptr);
+  const std::vector<SsaType> state_tys =
+      sink_errors ? std::vector<SsaType>{SsaType::I64(), SsaType::Bool()}
+                  : std::vector<SsaType>{SsaType::I64()};
+
+  auto decode_one_packed_col = [&](LambSsaBuilder& tb, SsaExprEnv& tenv,
+                                   SsaValueId t_cols, SsaValueId lane,
+                                   uint8_t i, bool bounds_checked,
+                                   bool packed_all_nonnull, bool lazy_cols,
+                                   SsaValueId* inv_io) -> SsaExprLane {
+    const SsaValueId tz64 = tb.ConstI64(0);
+    const SsaValueId tone64 = tb.ConstI64(1);
+    const SsaValueId tbfalse = tb.ConstBool(false);
+    auto rfield = [&](SsaType ty, size_t slot) {
+      return tb.DescLoad(
+          t_cols, static_cast<uint32_t>(size_t{i} * sizeof(Column) + slot * 8U),
+          ty);
+    };
+    auto ru32 = [&](size_t sub) {
+      return tb.DescLoad(
+          t_cols, static_cast<uint32_t>(size_t{i} * sizeof(Column) + sub * 4U),
+          SsaType::U32());
+    };
+    const auto& layout = layouts[i];
+    SsaValueId c_codes = kInvalidSsaValue;
+    SsaValueId c_first = kInvalidSsaValue;
+    SsaValueId c_bytes = kInvalidSsaValue;
+    SsaValueId c_nulls = kInvalidSsaValue;
+    SsaValueId c_entries = kInvalidSsaValue;
+    SsaValueId c_base = kInvalidSsaValue;
+    if (lazy_cols) {
+      if (layout.bits > 0) {
+        c_codes = rfield(SsaType::Ptr(tenv.in_alias), 0);
+        c_first = tb.ZExt(ru32(8), SsaType::I64());
+        c_bytes = rfield(SsaType::I64(), 5);
+      }
+      if (!packed_all_nonnull) {
+        c_nulls = rfield(SsaType::Ptr(tenv.in_alias), 1);
+      }
+      if (layout.dictionary) {
+        c_entries = rfield(SsaType::Ptr(tenv.in_alias), 2);
+      }
+      if (layout.dictionary || !layout.raw_double) {
+        c_base = rfield(SsaType::I64(), 3);
+      }
+    } else {
+      c_codes = columns[i].codes;
+      c_first = columns[i].first;
+      c_bytes = columns[i].bytes;
+      c_nulls = columns[i].nulls;
+      c_entries = columns[i].entries;
+      c_base = columns[i].base;
+    }
+    SsaValueId last = tz64;
+    if (bounds_checked && layout.bits > 0 && !layout.fastlanes) {
+      last = lazy_cols ? tb.Sub(c_bytes, tone64) : packed_last[i];
+    }
+    const SsaValueId code =
+        layout.bits == 0
+            ? tz64
+            : tb.BitUnpack(c_codes, tb.Add(c_first, lane),
+                           bounds_checked ? c_bytes : tz64, last, layout.bits,
+                           layout.msb_first, bounds_checked, layout.fastlanes);
+    const SsaValueId missing =
+        packed_all_nonnull
+            ? tbfalse
+            : EmitIfElse1(
+                  tb, tb.IsNullPtr(c_nulls), "nulls", SsaType::Bool(),
+                  [&] { return tbfalse; },
+                  [&]() -> SsaValueId {
+                    const SsaValueId bit_idx =
+                        tb.Add(tb.ZExt(ru32(9), SsaType::I64()), lane);
+                    if constexpr (std::endian::native == std::endian::little) {
+                      const SsaValueId byte =
+                          tb.LoadAt(c_nulls, tb.LShr(bit_idx, tb.ConstI64(3)),
+                                    SsaType::U8());
+                      const SsaValueId sh = tb.Trunc(
+                          tb.And(bit_idx, tb.ConstI64(7)), SsaType::U8());
+                      return tb.ICmp(SsaCmpPred::kNe,
+                                     tb.And(tb.LShr(byte, sh), tb.ConstU8(1)),
+                                     tb.ConstU8(0));
+                    } else {
+                      const SsaValueId word =
+                          tb.LoadAt(c_nulls, tb.LShr(bit_idx, tb.ConstI64(6)),
+                                    SsaType::I64());
+                      return tb.ICmp(
+                          SsaCmpPred::kNe,
+                          tb.And(
+                              tb.LShr(word, tb.And(bit_idx, tb.ConstI64(63))),
+                              tone64),
+                          tz64);
+                    }
+                  });
+    if (layout.dictionary) {
+      if (*inv_io == kInvalidSsaValue) *inv_io = tbfalse;
+      const SsaValueId ok = tb.ICmp(SsaCmpPred::kULt, code, c_base);
+      *inv_io = tenv.Bor(*inv_io, tenv.Band(tenv.Bnot(missing), tenv.Bnot(ok)));
+      SsaValueId bits = tb.LoadAt(c_entries, tb.Select(ok, code, tz64),
+                                  SsaType::I64(), /*align=*/1);
+      if (layout.msb_first != (std::endian::native == std::endian::big)) {
+        bits = tb.ByteSwap(bits);
+      }
+      return {bits, missing, false};
+    }
+    if (layout.raw_double) return {code, missing, true};
+    return {tb.Add(c_base, code), missing, false};
+  };
+
+  // Wide (>16 physical columns) scalar packed selections outline per-row
+  // on-demand evaluation into a loop-free internal helper so LICM never
+  // hoists 64+ column fields into a loop preheader and spills them to (%rsp).
+  if (!is_packed_edge && layouts.size() > 16U) {
+    // Route wide scalar packed modules through the explicit-SIMD Tier A pass
+    // pipeline (no SLPVectorizer), preventing SLP from building a `<32 x i1>`
+    // error reduction across all 32 outlined null-bit calls and spilling them.
+    b.Program().is_explicit_simd = true;
+    // Outlined `PreserveMost` null-bit reader keeps the wide per-row evaluator
+    // a single straight-line basic block (zero 32-diamond CFG -> zero
+    // live-range explosion and near-zero (%rsp) spills).
+    LambSsaBuilder nb("tinylamb_packed_null_bit", SsaType::Bool(),
+                      "tinylamb.stage");
+    const uint8_t n_in = nb.AddAliasDomain("in", /*readonly=*/true);
+    nb.Program().is_internal = true;
+    nb.Program().no_inline = true;
+    nb.Program().preserve_most = true;
+    nb.Program().fn_mem_mode = 5U;
+    nb.Program().no_sync_no_free = true;
+    const SsaValueId n_cols = nb.AddParam(SsaParam{
+        .type = SsaType::Ptr(n_in), .readonly = true, .nocapture = true});
+    const SsaValueId n_off = nb.AddParam(SsaParam{.type = SsaType::I64()});
+    const SsaValueId n_lane = nb.AddParam(SsaParam{.type = SsaType::I64()});
+    const SsaValueId n_col = nb.Gep(n_cols, n_off, 1);
+    const SsaValueId n_ptr =
+        nb.DescLoad(n_col, offsetof(Column, nulls), SsaType::Ptr(n_in));
+    const SsaValueId n_bit = EmitIfElse1(
+        nb, nb.IsNullPtr(n_ptr), "nulls", SsaType::Bool(),
+        [&] { return nb.ConstBool(false); },
+        [&]() -> SsaValueId {
+          const SsaValueId noff = nb.ZExt(
+              nb.DescLoad(n_col, offsetof(Column, null_offset), SsaType::U32()),
+              SsaType::I64());
+          const SsaValueId bit_idx = nb.Add(noff, n_lane);
+          if constexpr (std::endian::native == std::endian::little) {
+            const SsaValueId byte = nb.LoadAt(
+                n_ptr, nb.LShr(bit_idx, nb.ConstI64(3)), SsaType::U8());
+            const SsaValueId sh =
+                nb.Trunc(nb.And(bit_idx, nb.ConstI64(7)), SsaType::U8());
+            return nb.ICmp(SsaCmpPred::kNe,
+                           nb.And(nb.LShr(byte, sh), nb.ConstU8(1)),
+                           nb.ConstU8(0));
+          } else {
+            const SsaValueId word = nb.LoadAt(
+                n_ptr, nb.LShr(bit_idx, nb.ConstI64(6)), SsaType::I64());
+            return nb.ICmp(
+                SsaCmpPred::kNe,
+                nb.And(nb.LShr(word, nb.And(bit_idx, nb.ConstI64(63))),
+                       nb.ConstI64(1)),
+                nb.ConstI64(0));
+          }
+        });
+    nb.Return(n_bit);
+    const uint32_t null_fn_idx = b.AddHelper(std::move(nb).Finish());
+
+    LambSsaBuilder rb("tinylamb_scalar_stage_wide_row", SsaType::I64(),
+                      "tinylamb.stage");
+    const uint8_t r_in = rb.AddAliasDomain("in", /*readonly=*/true);
+    rb.Program().is_internal = true;
+    rb.Program().no_inline = true;
+    if (!any_call) {
+      rb.Program().fn_mem_mode = 5U;
+      rb.Program().no_sync_no_free = true;
+    }
+    const SsaValueId r_cols = rb.AddParam(SsaParam{
+        .type = SsaType::Ptr(r_in), .readonly = true, .nocapture = true});
+    const SsaValueId r_lits =
+        rb.AddParam(SsaParam{.type = SsaType::Ptr(r_in),
+                             .readonly = true,
+                             .nocapture = !has_slice_lit});
+    const SsaValueId r_lane = rb.AddParam(SsaParam{.type = SsaType::I64()});
+    const SsaValueId rz64 = rb.ConstI64(0);
+    const SsaValueId rone64 = rb.ConstI64(1);
+    const SsaValueId rbfalse = rb.ConstBool(false);
+    const SsaValueId r_bail = rb.ConstI64(2);
+    SsaExprEnv renv{rb};
+    renv.in_alias = r_in;
+    renv.arena_alias = 0;
+    renv.arena_val = renv.NullPtr(0);
+    renv.bail_ret = r_bail;
+    renv.deopt_ret = r_bail;
+    renv.use_opt_facts = use_opt_facts;
+    renv.simd_width = 0U;
+    renv.total_in_sets = total_in_sets;
+    renv.inline_like_desc = total_likes <= 1U;
+    renv.inline_str_cmp = total_str_cmps <= 2U;
+    const SsaValueId r_flits = filter_req.query ? r_lits : kInvalidSsaValue;
+    const auto r_imm = renv.InitImmStrGlobals(filter);
+    const auto r_num = renv.InitHoistedNumLits(filter, r_flits);
+    const auto r_der = renv.InitDerived(filter, r_flits);
+    const auto r_cache = renv.PrecomputeScalar(
+        filter, r_flits, use_opt_facts ? &filter_opt : nullptr);
+    SsaValueId r_err = rbfalse;
+    const auto r_pass = renv.EvaluateScalar({
+        .program = filter,
+        .cols = {},
+        .literals = r_flits,
+        .derived = r_der,
+        .imm_str_globals = r_imm,
+        .hoisted_num_lits = r_num,
+        .physical = r_lane,
+        .cached = r_cache,
+        .decode_packed_col = [&](uint8_t i, SsaValueId* inv_io) -> SsaExprLane {
+          const auto& layout = layouts[i];
+          const auto byte_off =
+              static_cast<uint32_t>(size_t{i} * sizeof(Column));
+          const std::array<SsaValueId, 3> nargs{
+              r_cols, rb.ConstI64(static_cast<int64_t>(byte_off)), r_lane};
+          const SsaValueId missing =
+              rb.CallInternal(null_fn_idx, nargs, SsaType::Bool(), false);
+          SsaValueId code = rz64;
+          if (layout.bits > 0) {
+            const SsaValueId c_codes = rb.DescLoad(
+                r_cols, byte_off + offsetof(Column, codes), SsaType::Ptr(r_in));
+            const SsaValueId c_first =
+                rb.ZExt(rb.DescLoad(r_cols, byte_off + offsetof(Column, first),
+                                    SsaType::U32()),
+                        SsaType::I64());
+            const SsaValueId c_bytes = rb.DescLoad(
+                r_cols, byte_off + offsetof(Column, bytes), SsaType::I64());
+            const SsaValueId last =
+                !layout.fastlanes ? rb.Sub(c_bytes, rone64) : rz64;
+            code = rb.BitUnpack(c_codes, rb.Add(c_first, r_lane), c_bytes, last,
+                                layout.bits, layout.msb_first,
+                                /*bounds_checked=*/true, layout.fastlanes);
+          }
+          if (layout.dictionary) {
+            const SsaValueId c_entries =
+                rb.DescLoad(r_cols, byte_off + offsetof(Column, entries),
+                            SsaType::Ptr(r_in));
+            const SsaValueId c_base = rb.DescLoad(
+                r_cols, byte_off + offsetof(Column, base), SsaType::I64());
+            if (*inv_io == kInvalidSsaValue) *inv_io = rbfalse;
+            const SsaValueId ok = rb.ICmp(SsaCmpPred::kULt, code, c_base);
+            *inv_io =
+                renv.Bor(*inv_io, renv.Band(renv.Bnot(missing), renv.Bnot(ok)));
+            SsaValueId bits = rb.LoadAt(c_entries, rb.Select(ok, code, rz64),
+                                        SsaType::I64(), 1);
+            if (layout.msb_first != (std::endian::native == std::endian::big)) {
+              bits = rb.ByteSwap(bits);
+            }
+            return {bits, missing, false};
+          }
+          if (layout.raw_double) return {code, missing, true};
+          const SsaValueId c_base = rb.DescLoad(
+              r_cols, byte_off + offsetof(Column, base), SsaType::I64());
+          return {rb.Add(c_base, code), missing, false};
+        },
+        .input_columns = input_columns,
+        .err_io = sink_errors ? &r_err : nullptr,
+        .assume_nonnull = false,
+        .opt = use_opt_facts ? &filter_opt : nullptr,
+    });
+    const auto& rt = r_pass.back().value;
+    const SsaValueId r_keep = renv.Band(
+        renv.Bnot(rt.is_null), rb.ICmp(SsaCmpPred::kNe, rt.bits, rz64));
+    const SsaValueId r_code =
+        sink_errors
+            ? rb.Or(rb.ZExt(r_keep, SsaType::I64()),
+                    rb.Shl(rb.ZExt(r_err, SsaType::I64()), rb.ConstI64(1)))
+            : rb.ZExt(r_keep, SsaType::I64());
+    rb.Return(r_code);
+    const uint32_t row_fn_idx = b.AddHelper(std::move(rb).Finish());
+
+    std::vector<SsaValueId> winits{z64};
+    if (sink_errors) winits.push_back(bfalse);
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "scalar_stage", z64,
+                          count_arg, winits, 1, 0, 0, /*nuw_step=*/true,
+                          /*disable_vec_unroll=*/true);
+    const std::array<SsaValueId, 3> rargs{cols_arg, lits_arg, lp.iv};
+    const SsaValueId rc =
+        b.CallInternal(row_fn_idx, rargs, SsaType::I64(), false);
+    const SsaValueId row_err =
+        b.ICmp(SsaCmpPred::kNe, b.And(rc, b.ConstI64(2)), z64);
+    if (!sink_errors) EmitBailIf(b, row_err, bail_ret);
+    b.StoreAt(logical_rows_arg, lp.carried[0], b.Trunc(lp.iv, SsaType::I32()),
+              alignof(uint32_t));
+    const SsaValueId ncur =
+        b.Add(lp.carried[0], b.And(rc, one64), SsaCheckMode::kNuw);
+    std::vector<SsaValueId> wnxt{ncur};
+    if (sink_errors) wnxt.push_back(senv.Bor(lp.carried[1], row_err));
+    const auto wend = b.EndLoop(lp, wnxt);
+    if (sink_errors) EmitBailIf(b, wend[1], bail_ret);
+    b.Return(wend[0]);
+    return std::move(b).Finish();
+  }
+
+  auto emit_scalar_packed_loop =
+      [&](SsaValueId begin_v, SsaValueId end_v,
+          span<const SsaValueId> loop_inits, const std::string& tag,
+          bool bounds_checked, bool disable_vec_unroll,
+          bool packed_all_nonnull) -> std::vector<SsaValueId> {
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, tag, begin_v, end_v, loop_inits, 1,
+                    0, 0, /*nuw_step=*/true, disable_vec_unroll);
+    const SsaValueId lane = lp.iv;
+    const SsaValueId cursor = lp.carried[0];
+    const SsaValueId err_acc = sink_errors ? lp.carried[1] : kInvalidSsaValue;
+
+    SsaValueId filter_err = bfalse;
+    const auto passing = senv.EvaluateScalar({
+        .program = filter,
+        .cols = {},
+        .literals = filter_literals,
+        .derived = filter_derived,
+        .imm_str_globals = filter_imm_str_globals,
+        .hoisted_num_lits = filter_hoisted_num_lits,
+        .physical = lane,
+        .cached = filter_cache,
+        .decode_packed_col = [&](uint8_t cidx, SsaValueId* inv_io) {
+          return decode_one_packed_col(b, senv, cols_arg, lane, cidx,
+                                       bounds_checked, packed_all_nonnull,
+                                       lazy_packed_cols, inv_io);
+        },
+        .input_columns = input_columns,
+        .err_io = sink_errors ? &filter_err : nullptr,
+        .assume_nonnull = false,
+        .opt = use_opt_facts ? &filter_opt : nullptr,
+    });
+    const auto& test = passing.back().value;
+    const SsaValueId keep = senv.Band(senv.Bnot(test.is_null),
+                                      b.ICmp(SsaCmpPred::kNe, test.bits, z64));
+    b.StoreAt(logical_rows_arg, cursor, b.Trunc(lane, SsaType::I32()),
+              alignof(uint32_t));
+    const SsaValueId next_cursor =
+        b.Add(cursor, b.ZExt(keep, SsaType::I64()), SsaCheckMode::kNuw);
+    std::vector<SsaValueId> next_st{next_cursor};
+    if (sink_errors) next_st.push_back(senv.Bor(err_acc, filter_err));
+    return b.EndLoop(lp, next_st);
+  };
+
+  auto emit_packed_loop =
+      [&](SsaValueId begin_v, SsaValueId end_v,
+          span<const SsaValueId> loop_inits, const std::string& tag,
+          bool bounds_checked,
+          bool disable_vec_unroll) -> std::vector<SsaValueId> {
+    if (is_packed_edge || layouts.size() > 16U) {
+      return emit_scalar_packed_loop(begin_v, end_v, loop_inits, tag,
+                                     bounds_checked, disable_vec_unroll,
+                                     /*packed_all_nonnull=*/false);
+    }
+    SsaValueId all_pk_nn = btrue;
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      const SsaValueId nptr = lazy_packed_cols
+                                  ? read_packed_field(SsaType::Ptr(in_a), i, 1)
+                                  : columns[i].nulls;
+      all_pk_nn = senv.Band(all_pk_nn, b.IsNullPtr(nptr));
+    }
+    auto ih =
+        b.BeginIf(tag + ".nn", all_pk_nn, state_tys, SsaBranchHint::kLikely);
+    const auto nn_end = emit_scalar_packed_loop(
+        begin_v, end_v, loop_inits, tag + ".nn", bounds_checked,
+        disable_vec_unroll, /*packed_all_nonnull=*/true);
+    b.BeginElse(ih, nn_end);
+    const auto null_end = emit_scalar_packed_loop(
+        begin_v, end_v, loop_inits, tag + ".null", bounds_checked,
+        disable_vec_unroll, /*packed_all_nonnull=*/false);
+    return b.EndIf(ih, null_end);
+  };
+
+  std::vector<SsaValueId> inits{is_packed_edge ? init_cursor_arg : z64};
+  if (sink_errors) inits.push_back(bfalse);
+
+  if (!is_packed_edge && !lazy_packed_cols && unaligned_packed_count > 0) {
+    const SsaValueId safe_end = compute_packed_safe_end();
+    SsaValueId head_end = z64;
+    SsaValueId body_end = safe_end;
+    std::vector<SsaValueId> cur = inits;
+    const uint32_t edge_id = ensure_edge_helper();
+    if (unaligned_packed_count == 1U) {
+      const uint64_t step =
+          8U / std::gcd(8U, unsigned{layouts[single_unaligned_col].bits});
+      const SsaValueId rem = b.And(columns[single_unaligned_col].first,
+                                   b.ConstI64(static_cast<int64_t>(step - 1U)));
+      const SsaValueId need =
+          b.Select(b.ICmp(SsaCmpPred::kEq, rem, z64), z64,
+                   b.Sub(b.ConstI64(static_cast<int64_t>(step)), rem));
+      head_end =
+          b.Select(b.ICmp(SsaCmpPred::kULt, need, safe_end), need, safe_end);
+      body_end = b.Add(head_end,
+                       b.And(b.Sub(safe_end, head_end),
+                             b.ConstI64(static_cast<int64_t>(~(step - 1U)))));
+      cur[0] = EmitIfElse1(
+          b, b.ICmp(SsaCmpPred::kNe, head_end, z64), "packed.head",
+          SsaType::I64(),
+          [&]() -> SsaValueId {
+            const std::array<SsaValueId, 6> hargs{
+                cols_arg, lits_arg, z64, head_end, cur[0], logical_rows_arg};
+            const SsaValueId hc =
+                b.CallInternal(edge_id, hargs, SsaType::I64(), false);
+            EmitBailIf(b, b.ICmp(SsaCmpPred::kEq, hc, bail_ret), bail_ret);
+            return hc;
+          },
+          [&] { return cur[0]; }, SsaBranchHint::kUnlikely);
+    }
+    cur = emit_packed_loop(head_end, body_end, cur, "packed.body",
+                           /*bounds_checked=*/false,
+                           /*disable_vec_unroll=*/false);
+    if (sink_errors) EmitBailIf(b, cur[1], bail_ret);
+    auto tail_if = b.BeginIf("packed.tail.call",
+                             b.ICmp(SsaCmpPred::kULt, body_end, count_arg), {},
+                             SsaBranchHint::kUnlikely);
+    const std::array<SsaValueId, 6> targs{
+        cols_arg, lits_arg, body_end, count_arg, cur[0], logical_rows_arg};
+    b.Return(b.CallInternal(edge_id, targs, SsaType::I64(),
+                            /*tail_call=*/true));
+    (void)b.EndIf(tail_if);
+    b.Return(cur[0]);
+    return std::move(b).Finish();
+  }
+
+  const auto end = emit_packed_loop(
+      is_packed_edge ? start_arg : z64, count_arg, inits,
+      is_packed_edge ? "packed.edge" : "scalar_stage",
+      /*bounds_checked=*/true, /*disable_vec_unroll=*/is_packed_edge);
+  if (sink_errors) EmitBailIf(b, end[1], bail_ret);
+  b.Return(end[0]);
+  return std::move(b).Finish();
+}
+
+}  // namespace
+
+LambSsaProgram BuildPackedSelectionSsa(
+    const LambScalar& filter, span<const JitPackedLayout> layouts,
+    span<const uint8_t> input_columns, const StageProgram& stage_ir,
+    unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
+    LambScalar::Columns frame_columns, bool wp_all_unchecked) {
+  return BuildPackedSelectionSsaImpl(filter, layouts, input_columns, stage_ir,
+                                     simd_width, use_opt_facts, guards,
+                                     frame_columns, wp_all_unchecked,
+                                     /*is_packed_edge=*/false);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4: Unified LambSSA General Scalar & Explicit-SIMD Stage Builder
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using SlotPairs = std::vector<std::pair<uint32_t, uint32_t>>;
 struct LeafSlots {
   SlotPairs inputs;
   SlotPairs literals;  // kFrameSlot
 };
-// Roots of one multi-root DAG whose cones are equal up to the input columns
-// and literal slots they read; `leaves[k]` maps `roots[0]`'s to `roots[k]`'s.
 struct IsomorphicRoots {
-  vector<size_t> roots;
-  vector<LeafSlots> leaves;
+  std::vector<size_t> roots;
+  std::vector<LeafSlots> leaves;
 };
 
 bool PairSlots(uint32_t from, uint32_t to, SlotPairs* pairs) {
   const auto it =
-      std::ranges::find(*pairs, from, &pair<uint32_t, uint32_t>::first);
+      std::ranges::find(*pairs, from, &std::pair<uint32_t, uint32_t>::first);
   if (it != pairs->end()) return it->second == to;
   pairs->emplace_back(from, to);
   return true;
 }
 
-// Pairs every leaf slot under node `a` with the one node `b` reads in its
-// place, or returns false when the DAGs differ in anything codegen observes.
 bool MatchUpToLeaves(const LambScalar& prog, const StageOptResult& opt,
-                     uint32_t a, uint32_t b, vector<uint32_t>* image,
+                     uint32_t a, uint32_t b, std::vector<uint32_t>* image,
                      LeafSlots* leaves) {
-  using enum LambScalar::Kind;
   if ((*image)[a] != UINT32_MAX) return (*image)[a] == b;
   (*image)[a] = b;
   LambScalar::Inst x = prog.code[a];
@@ -58,23 +9836,23 @@ bool MatchUpToLeaves(const LambScalar& prog, const StageOptResult& opt,
     return false;
   }
   if (x.kind != y.kind) return false;
-  if (x.kind == kInput || x.kind == kFrameSlot) {
-    if (!PairSlots(x.lhs, y.lhs,
-                   x.kind == kInput ? &leaves->inputs : &leaves->literals)) {
+  if (x.kind == LK::kInput || x.kind == LK::kFrameSlot) {
+    if (!PairSlots(
+            x.lhs, y.lhs,
+            x.kind == LK::kInput ? &leaves->inputs : &leaves->literals)) {
       return false;
     }
-    // A frame slot's `rhs` is its equal-literal group, which codegen ignores.
     x.lhs = y.lhs = 0;
-    if (x.kind == kFrameSlot) x.rhs = y.rhs = 0;
+    if (x.kind == LK::kFrameSlot) x.rhs = y.rhs = 0;
     return x == y;
   }
-  if (LambScalar::IsLiteralLeaf(x.kind) || x.kind == kNull ||
-      x.kind == kDerivedFrame) {
+  if (LambScalar::IsLiteralLeaf(x.kind) || x.kind == LK::kNull ||
+      x.kind == LK::kDerivedFrame) {
     return x == y;
   }
-  vector<pair<uint32_t, LambScalar::Mask>> xs;
-  vector<pair<uint32_t, LambScalar::Mask>> ys;
-  if (x.kind == kMask) {
+  std::vector<std::pair<uint32_t, LambScalar::Mask>> xs;
+  std::vector<std::pair<uint32_t, LambScalar::Mask>> ys;
+  if (x.kind == LK::kMask) {
     xs.emplace_back(x.lhs, LambScalar::Mask::kAll);
     ys.emplace_back(y.lhs, LambScalar::Mask::kAll);
   } else {
@@ -90,45 +9868,40 @@ bool MatchUpToLeaves(const LambScalar& prog, const StageOptResult& opt,
       return false;
     }
   }
-  // Operand words are matched above; every other word must be equal.
   x.lhs = y.lhs = 0;
-  if (x.kind == kBinary || x.kind == kNullIf || x.kind == kIfError ||
-      x.kind == kCoalesce || x.kind == kSelect || x.kind == kInRange ||
-      x.kind == kCallBuiltin) {
+  if (x.kind == LK::kBinary || x.kind == LK::kNullIf ||
+      x.kind == LK::kIfError || x.kind == LK::kCoalesce ||
+      x.kind == LK::kSelect || x.kind == LK::kInRange ||
+      x.kind == LK::kCallBuiltin) {
     x.rhs = y.rhs = 0;
   }
   return x == y;
 }
 
-// Groups `roots` of `prog` into classes of at least `kMinIsomorphicRoots`.
-vector<IsomorphicRoots> GroupIsomorphicRoots(const LambScalar& prog,
-                                             const StageOptResult& opt,
-                                             span<const size_t> roots) {
-  constexpr size_t kMinIsomorphicRoots = 3;
-  vector<IsomorphicRoots> classes;
-  // A literal is re-bound at run time through its slot word and optional
-  // `kSliceHeader8` pair; its other prologue descriptors (`kDerivedFrame`) are
-  // specialized per slot.
+std::vector<IsomorphicRoots> GroupIsomorphicRoots(const LambScalar& prog,
+                                                  const StageOptResult& opt,
+                                                  span<const size_t> roots) {
+  constexpr size_t kMinIsomorphicRoots = 3U;
+  std::vector<IsomorphicRoots> classes;
   auto rebindable = [&](const LeafSlots& leaves) {
     return std::ranges::all_of(leaves.literals, [&](const auto& pr) {
       if (pr.first == pr.second) return true;
       bool from_header = false;
       bool to_header = false;
       for (const LambScalar::Inst& inst : prog.code) {
-        if (inst.kind != LambScalar::Kind::kDerivedFrame ||
+        if (inst.kind != LK::kDerivedFrame ||
             (inst.rhs != pr.first && inst.rhs != pr.second)) {
           continue;
         }
-        if (inst.GetDerivedKind() != LambScalar::DerivedKind::kSliceHeader8)
-          return false;
+        if (inst.GetDerivedKind() != DK::kSliceHeader8) return false;
         (inst.rhs == pr.first ? from_header : to_header) = true;
       }
       return from_header == to_header;
     });
   };
   for (const size_t ri : roots) {
-    auto match = [&](size_t rep) -> optional<LeafSlots> {
-      vector<uint32_t> image(prog.code.size(), UINT32_MAX);
+    auto match = [&](size_t rep) -> std::optional<LeafSlots> {
+      std::vector<uint32_t> image(prog.code.size(), UINT32_MAX);
       LeafSlots leaves;
       if (!MatchUpToLeaves(prog, opt, prog.outputs[rep], prog.outputs[ri],
                            &image, &leaves) ||
@@ -147,43 +9920,41 @@ vector<IsomorphicRoots> GroupIsomorphicRoots(const LambScalar& prog,
       }
     }
     if (placed) continue;
-    if (auto leaves = match(ri))
+    if (auto leaves = match(ri)) {
       classes.push_back({{ri}, {std::move(*leaves)}});
+    }
   }
   std::erase_if(classes, [](const IsomorphicRoots& c) {
     return c.roots.size() < kMinIsomorphicRoots;
   });
   return classes;
 }
-}  // namespace
 
-void CodegenBuilder::EmitStage(
+LambSsaProgram BuildScalarStageSsaImpl(
     span<const LambScalar* const> programs, const LambScalar* filter,
     const LambScalar::Dominance& links,
     LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
     unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
-    LambScalar::Columns frame_columns, StageVariant variant,
-    LFn* precreated_outer, bool wp_all_unchecked,
-    const StageOptResult* precomputed_filter_opt,
+    LambScalar::Columns frame_columns, ScalarStageVariant variant,
+    bool wp_all_unchecked, const StageOptResult* precomputed_filter_opt,
     span<const StageOptResult> precomputed_proj_opts,
     span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs,
-    uint64_t only_roots_mask, bool escape_has_selection,
-    bool escape_assume_nonnull, bool escape_elide_nulls,
+    uint16_t prefer_vec_width, uint64_t only_roots_mask,
+    bool escape_has_selection, bool escape_assume_nonnull,
+    bool escape_elide_nulls,
     span<const LambScalar::DecimalInput> decimal_outputs) {
-  auto find_shape_tag =
-      [&](uint32_t frame, uint32_t src_slot,
-          LambScalar::DerivedKind dk) noexcept -> optional<uint8_t> {
-    for (const auto& s : shape_specs) {
-      if (s.frame == frame && s.src_slot == src_slot && s.kind == dk) {
-        return s.shape_tag;
-      }
-    }
-    return std::nullopt;
-  };
-  const bool is_single_hot = variant == StageVariant::kSingleHot;
-  const bool is_single_warm = variant == StageVariant::kSingleWarm;
-  const bool is_single_gen = variant == StageVariant::kSingleGen;
-  const bool is_escape_region = variant == StageVariant::kEscapeRegion;
+  using Output = LambScalar::Output;
+  static_assert(sizeof(Output) == 4 * sizeof(void*) &&
+                offsetof(Output, literals) == sizeof(void*) &&
+                offsetof(Output, values) == 2 * sizeof(void*) &&
+                offsetof(Output, nulls) == 3 * sizeof(void*));
+  static_assert(sizeof(LambScalar::Input) == 2 * sizeof(void*) &&
+                offsetof(LambScalar::Input, nulls) == sizeof(void*));
+
+  const bool is_single_hot = variant == ScalarStageVariant::kSingleHot;
+  const bool is_single_warm = variant == ScalarStageVariant::kSingleWarm;
+  const bool is_single_gen = variant == ScalarStageVariant::kSingleGen;
+  const bool is_escape_region = variant == ScalarStageVariant::kEscapeRegion;
   const size_t filter_offset = filter ? 1U : 0U;
   const size_t output_count = StageOutputCount(programs);
   const StageRegionExecPlan region_plan =
@@ -202,18 +9973,21 @@ void CodegenBuilder::EmitStage(
       is_escape_region
           ? only_roots_mask
           : (use_call_escape_split ? region_plan.pure_root_mask : 0ULL);
-  vector<size_t> active_out_slots;
+
+  std::vector<size_t> active_out_slots;
   if (restrict_proj0) {
     active_out_slots = RootIndicesFromMask(output_count, active_root_mask);
   } else {
     active_out_slots.reserve(output_count);
     for (size_t i = 0; i < output_count; ++i) active_out_slots.push_back(i);
   }
-  const vector<uint8_t> active_proj0_needed =
-      restrict_proj0 ? (active_root_mask != 0ULL
-                            ? ComputeRootCone(*programs[0], active_root_mask)
-                            : vector<uint8_t>(programs[0]->code.size(), 0U))
-                     : vector<uint8_t>{};
+  const std::vector<uint8_t> active_proj0_needed =
+      restrict_proj0
+          ? (active_root_mask != 0ULL
+                 ? ComputeRootCone(*programs[0], active_root_mask)
+                 : std::vector<uint8_t>(programs[0]->code.size(), 0U))
+          : std::vector<uint8_t>{};
+
   auto is_active_out = [&](size_t out_idx) noexcept -> bool {
     if (!restrict_proj0) return true;
     return out_idx < 64U && ((active_root_mask >> out_idx) & 1ULL) != 0ULL;
@@ -236,7 +10010,7 @@ void CodegenBuilder::EmitStage(
     const auto& p = *programs[i];
     if (p.outputs.empty()) {
       if (!restrict_proj0 || is_active_out(i)) {
-        emit(p.code.size() - 1, i, restrict_proj0 ? 0U : i);
+        emit(p.code.size() - 1U, i, restrict_proj0 ? 0U : i);
       }
     } else if (!roots.empty()) {
       for (size_t k = 0; k < roots.size(); ++k) {
@@ -257,28 +10031,13 @@ void CodegenBuilder::EmitStage(
   auto proj_out_decimals = [&](size_t i) noexcept {
     return ProjOutDecimals(programs, decimal_outputs, i);
   };
+
   auto has_slice_literal = [](const LambScalar* program) {
-    return program && std::any_of(program->code.begin(), program->code.end(),
-                                  [](const auto& inst) {
-                                    return inst.kind == LK::kFrameSlot &&
-                                           LambScalar::SliceInput(inst.type);
-                                  });
+    return program && std::ranges::any_of(program->code, [](const auto& inst) {
+             return inst.kind == LK::kFrameSlot &&
+                    LambScalar::SliceInput(inst.type);
+           });
   };
-  vector<unsigned> outer_nc = {0, 1, 3, 5, 6};
-  if (!has_slice_literal(filter)) outer_nc.push_back(4);
-  LFn* outer = precreated_outer;
-  if (outer == nullptr) {
-    const char* stage_sym = is_single_warm
-                                ? "tinylamb_scalar_stage_warm"
-                                : (is_single_gen ? "tinylamb_scalar_stage_gen"
-                                                 : "tinylamb_scalar_stage");
-    outer = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
-                       stage_sym, LFn::ExternalLinkage, {5, 6}, {0, 1, 3, 4},
-                       {5}, outer_nc);
-    outer->addFnAttr(Attr::NoUnwind);
-    outer->addFnAttr(Attr::WillReturn);
-  }
-  u.Entry(outer);
   auto has_call = [](const LambScalar* program) {
     if (!program) return false;
     for (size_t i = 0; i < program->code.size(); ++i) {
@@ -292,84 +10051,23 @@ void CodegenBuilder::EmitStage(
     }
     return false;
   };
-  const bool any_call = has_call(filter) ||
-                        std::any_of(programs.begin(), programs.end(), has_call);
-  auto* word_res_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64});
-  auto* ptr_res_ty = llvm::StructType::get(*u.ctx, {u.ptr, u.i64});
-  auto* null_ptr = llvm::ConstantPointerNull::get(u.b.getPtrTy());
-  auto word_res_const = [&](uint64_t tag) -> Val* {
-    return llvm::ConstantStruct::get(word_res_ty, {u.I64(0), u.I64(tag)});
-  };
-  auto ptr_res_const = [&](uint64_t tag) -> Val* {
-    return llvm::ConstantStruct::get(ptr_res_ty, {null_ptr, u.I64(tag)});
-  };
-  const auto read_all_mem = HelperMemoryEffects(MR::Ref, MR::Ref);
-  const auto write_arg_read_other_mem =
-      HelperMemoryEffects(MR::ModRef, MR::Ref, MR::ModRef, MR::ModRef);
-  const auto numeric_ptr_mem =
-      HelperMemoryEffects(MR::ModRef, MR::Ref, MR::ModRef);
-  // LambStageArena bump-allocates and writes into fresh slab bytes reachable
-  // through `arena` (non-argument heap memory), so allocating helpers MUST
-  // declare Other=ModRef (never Ref/NoModRef). Omit `noalias` on returned
-  // pointers so BasicAA never moves a lane's load across TinylambFinishLane's
-  // Other=ModRef barrier; omit NoSync/NoFree because slab growth/release
-  // touches ProcessMemoryBudget atomics and heap. Output alias disjointness
-  // is preserved via explicit `!noalias` tags against `all_out_md`.
-  const auto arena_alloc_mem =
-      HelperMemoryEffects(MR::ModRef, MR::ModRef, MR::ModRef);
-  const auto arena_alloc_errno_mem =
-      HelperMemoryEffects(MR::ModRef, MR::ModRef, MR::ModRef, MR::ModRef);
-  const auto arena_finish_mem = arena_alloc_mem;
-  auto literal_like = [](const LambScalar& program,
-                         const LambScalar::Inst& inst) {
-    return inst.kind == LK::kBinary && LambScalar::IsLike(inst.op) &&
-           program.code[inst.rhs].kind == LK::kFrameSlot;
-  };
-  struct DerivedBinding {
-    Val* w0{};  // kLikeDesc: len; kInSetDesc: set ptr; kSliceHeader8: slot ptr
-    Val* w1{};  // kLikeDesc / kInSetDesc: deferred err_tag;
-                // kDivMagicI64: flags; kSliceHeader8: literals base ptr
-    Val* in_view{};  // kInSetDesc: precomputed CompiledInPhysicalView*
-    uint64_t
-        lazy_off{};  // kInSetDesc: deferred literals word offset when w0==0
-    // Unpacked prologue invariants for kDivMagicI64 (E4).
-    Val *shift{}, *is_zero{}, *is_err_replay{}, *is_add{}, *is_sub{},
-        *is_pos1{}, *is_neg1{}, *is_pow2{};
-  };
-  using DerivedMap = std::unordered_map<uint64_t, DerivedBinding>;
-  struct InputBinding {
-    Val* data{};
-    Val* bitmap{};
-    Val* inputs_base{};
-    uint32_t col_idx{};
-    bool is_slice{};
-    LambScalar::DecimalInput decimal{};
-    // When != SIZE_MAX, `inputs_base` is `outputs` (`arg0`) and the input
-    // array pointer is loaded lazily from `outputs[out_slot].inputs`.
-    size_t out_slot{SIZE_MAX};
-  };
+  const bool any_call =
+      has_call(filter) || std::ranges::any_of(programs, has_call);
+
   size_t total_in_sets = 0;
   size_t total_likes = 0;
   size_t total_div_magic = 0;
   size_t total_str_cmps = 0;
   size_t total_in_cols = 0;
-  size_t total_frame_slots = 0;
-  size_t total_masks_or_selects = 0;
   auto count_stage_shape = [&](const LambScalar* p,
                                span<const uint8_t> needed = {}) {
     if (!p) return;
-    using DK = LambScalar::DerivedKind;
     std::unordered_set<uint32_t> seen_cols;
-    std::unordered_set<uint32_t> seen_slots;
     for (size_t id = 0; id < p->code.size(); ++id) {
       if (!needed.empty() && needed[id] == 0U) continue;
       const auto& inst = p->code[id];
       if (inst.kind == LK::kInput) {
         seen_cols.insert(inst.lhs);
-      } else if (inst.kind == LK::kFrameSlot) {
-        seen_slots.insert(inst.lhs);
-      } else if (inst.kind == LK::kMask || inst.kind == LK::kSelect) {
-        ++total_masks_or_selects;
       } else if (inst.kind == LK::kDerivedFrame) {
         if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
         if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
@@ -381,119 +10079,242 @@ void CodegenBuilder::EmitStage(
       }
     }
     total_in_cols += seen_cols.size();
-    total_frame_slots += seen_slots.size();
   };
   count_stage_shape(filter);
   for (size_t i = 0; i < programs.size(); ++i) {
     count_stage_shape(programs[i], needed_of(i));
   }
-  // Wide scalar/reduce stages load Input {values, nulls} descriptors on demand
-  // via `inputs_base` instead of hoisting many pointers into `entry` and
-  // spilling them to `(%rsp)`.
+
   const bool defer_in_ptrs =
-      simd_width == 0 &&
+      simd_width == 0U &&
       (total_in_cols >= 5U || (any_call && total_in_cols >= 2U) ||
        (filter != nullptr && output_count >= 2U));
-  // Hoist Input {values, nulls} descriptors once in the outer entry block when
-  // they fit in GPRs, or record `inputs_base` + `col_idx` for deferred loads.
+  const bool defer_out_ptrs =
+      simd_width == 0U &&
+      ((any_call && !active_out_slots.empty()) ||
+       active_out_slots.size() >= 4U ||
+       (filter != nullptr && active_out_slots.size() >= 2U));
   const bool hoist_nonnull_inputs =
       is_single_hot || (is_escape_region && escape_assume_nonnull);
-  auto load_inputs = [&](const LambScalar& program, Val* inputs_ptr,
-                         span<const uint32_t> sources,
-                         span<const LambScalar::DecimalInput> dec_specs,
-                         span<const uint8_t> needed = {},
-                         size_t out_slot = SIZE_MAX) {
-    using Input = LambScalar::Input;
-    static_assert(sizeof(Input) == 2 * sizeof(void*) &&
-                  offsetof(Input, nulls) == sizeof(void*));
-    vector<InputBinding> cols;
-    for (size_t id = 0; id < program.code.size(); ++id) {
-      if (!needed.empty() && needed[id] == 0U) continue;
-      const auto& inst = program.code[id];
-      if (inst.kind != LK::kInput) continue;
-      if (inst.lhs >= cols.size()) cols.resize(inst.lhs + 1);
-      if (!sources.empty() && sources[id]) continue;
-      if (cols[inst.lhs].data || cols[inst.lhs].inputs_base) continue;
-      const auto dec = inst.lhs < dec_specs.size() ? dec_specs[inst.lhs]
-                                                   : LambScalar::DecimalInput{};
-      if (defer_in_ptrs) {
-        cols[inst.lhs] = {nullptr,
-                          nullptr,
-                          inputs_ptr,
-                          inst.lhs,
-                          LambScalar::SliceInput(inst.type),
-                          dec,
-                          out_slot};
-      } else {
-        const auto base = uint64_t{inst.lhs} * 2;
-        Val* bm = hoist_nonnull_inputs
-                      ? nullptr
-                      : u.LoadAt(u.ptr, inputs_ptr, u.I64(base + 1));
-        cols[inst.lhs] = {
-            u.LoadAt(u.ptr, inputs_ptr, u.I64(base)), bm, nullptr, inst.lhs,
-            LambScalar::SliceInput(inst.type),        dec};
+
+  const char* fn_name =
+      is_escape_region
+          ? "tinylamb_scalar_stage_escape"
+          : (is_single_warm ? "tinylamb_scalar_stage_warm"
+                            : (is_single_gen ? "tinylamb_scalar_stage_gen"
+                                             : "tinylamb_scalar_stage"));
+
+  LambSsaBuilder b(fn_name, SsaType::I64(), "tinylamb.stage");
+  b.Program().prefer_vec_width = prefer_vec_width;
+  b.Program().disable_loop_vec = (simd_width >= 2U && !is_single_gen);
+  // Tier A is selected only for explicit-SIMD stages (and their scalar gen /
+  // dense_scalar fallback siblings), so route Tier A through
+  // `kTierAVecPipeline` (avoiding SLP/unroll bloat on fallback loops); Tier B
+  // ignores this flag.
+  b.Program().is_explicit_simd = true;
+  if (is_escape_region) {
+    b.Program().is_internal = true;
+    b.Program().no_inline = true;
+    b.Program().use_c_cc = true;
+  }
+
+  // Disjoint alias domains: `in`, each `out.val.<i>` / `out.null.<i>`,
+  // `out.rows`, and `arena`.
+  const uint8_t in_a = b.AddAliasDomain("in", /*readonly=*/true);
+  std::vector<uint8_t> val_alias(output_count, 0U);
+  std::vector<uint8_t> null_alias(output_count, 0U);
+  std::vector<uint8_t> out_alias_ids;
+  for (size_t i = 0; i < output_count; ++i) {
+    if (is_active_out(i) || defer_out_ptrs) {
+      val_alias[i] = b.AddAliasDomain("out.val." + std::to_string(i));
+      out_alias_ids.push_back(val_alias[i]);
+      null_alias[i] = b.AddAliasDomain("out.null." + std::to_string(i));
+      out_alias_ids.push_back(null_alias[i]);
+    }
+  }
+  uint8_t rows_a = 0U;
+  if (filter != nullptr) {
+    rows_a = b.AddAliasDomain("out.rows");
+    out_alias_ids.push_back(rows_a);
+  }
+  uint8_t arena_a = 0U;
+  if (any_call) {
+    arena_a = b.AddAliasDomain("arena");
+    b.Program().arena_alias_id = arena_a;
+  }
+  b.Program().out_alias_ids = out_alias_ids;
+
+  if (!any_call) {
+    b.Program().fn_mem_mode = filter != nullptr ? (output_count > 0 ? 8U : 7U)
+                                                : (output_count > 0 ? 6U : 5U);
+    b.Program().no_sync_no_free = true;
+  }
+
+  // Stage ABI: `(outputs, selection, count, filter_inputs, filter_literals,
+  //              logical_rows, arena) -> i64`.
+  const auto filter_req =
+      filter ? filter->RequiredBindings() : LambScalar::Bindings{};
+  const bool needs_arena =
+      (filter && filter->NeedsArena()) ||
+      std::ranges::any_of(
+          programs, [](const LambScalar* p) { return p && p->NeedsArena(); });
+  SsaParam p0{.type = SsaType::Ptr(in_a),
+              .readonly = !is_escape_region,
+              .nocapture = !is_escape_region};
+  SsaParam p1{.type = SsaType::Ptr(in_a),
+              .readonly = !is_escape_region,
+              .nocapture = !is_escape_region};
+  SsaParam p2{.type = SsaType::I64(), .no_undef = true};
+  SsaParam p3{.type = SsaType::Ptr(in_a),
+              .readonly = !is_escape_region,
+              .nocapture = !is_escape_region};
+  SsaParam p4{.type = SsaType::Ptr(in_a),
+              .readonly = !is_escape_region,
+              .nocapture = !is_escape_region && !has_slice_literal(filter)};
+  SsaParam p5{.type = SsaType::Ptr(rows_a),
+              .noalias = !is_escape_region,
+              .writeonly = !is_escape_region,
+              .nocapture = !is_escape_region};
+  SsaParam p6{.type = SsaType::Ptr(arena_a),
+              .noalias = !is_escape_region,
+              .nocapture = !is_escape_region};
+  if (!is_escape_region) {
+    if (output_count > 0U) {
+      p0.nonnull = true;
+      p0.align = alignof(Output);
+      if (!defer_out_ptrs) {
+        p0.deref_bytes = static_cast<uint32_t>(sizeof(Output) * output_count);
       }
     }
-    return cols;
-  };
-  Val* count_arg = outer->getArg(2);
-  LFn* escape_fn = nullptr;
-  bool escape_elide_nulls_for_child = false;
-  Val* selection_arg =
+    if (is_single_gen) {
+      p1.nonnull = true;
+      p1.align = alignof(uint32_t);
+      p1.deref_bytes = sizeof(uint32_t);
+    }
+    if (filter_req.row) {
+      p3.nonnull = true;
+      p3.align = alignof(LambScalar::Input);
+      p3.deref_bytes = sizeof(LambScalar::Input);
+    }
+    if (filter_req.query) {
+      p4.nonnull = true;
+      p4.align = alignof(int64_t);
+      p4.deref_bytes = sizeof(int64_t);
+    }
+    if (filter != nullptr) {
+      p5.nonnull = true;
+      p5.align = alignof(uint32_t);
+      p5.deref_bytes = sizeof(uint32_t);
+    }
+    if (needs_arena) {
+      p6.nonnull = true;
+      p6.align = alignof(LambStageArena);
+      p6.deref_bytes = sizeof(LambStageArena);
+    }
+  }
+  const SsaValueId outputs_arg = b.AddParam(p0);
+  const SsaValueId raw_sel_arg = b.AddParam(p1);
+  const SsaValueId count_arg = b.AddParam(p2);
+  const SsaValueId filter_in_arg = b.AddParam(p3);
+  const SsaValueId raw_flt_lits_arg = b.AddParam(p4);
+  const SsaValueId raw_rows_arg = b.AddParam(p5);
+  const SsaValueId raw_arena_arg = b.AddParam(p6);
+
+  const SsaValueId z64 = b.ConstI64(0);
+  const SsaValueId one64 = b.ConstI64(1);
+  const SsaValueId bfalse = b.ConstBool(false);
+  const SsaValueId btrue = b.ConstBool(true);
+  const SsaValueId bail_ret = b.ConstI64(std::bit_cast<int64_t>(UINT64_MAX));
+  const SsaValueId deopt_ret =
+      b.ConstI64(std::bit_cast<int64_t>(UINT64_MAX - 1ULL));
+
+  const SsaValueId selection_arg =
       (is_single_gen || (is_escape_region && escape_has_selection))
-          ? static_cast<Val*>(outer->getArg(1))
-          : nullptr;
-  Val* logical_rows_arg =
-      filter ? static_cast<Val*>(outer->getArg(5)) : nullptr;
-  Val* arena_arg = any_call ? outer->getArg(6) : nullptr;
-  Val* filter_literals = (filter && filter->RequiredBindings().query)
-                             ? static_cast<Val*>(outer->getArg(4))
-                             : nullptr;
+          ? raw_sel_arg
+          : kInvalidSsaValue;
+  const SsaValueId logical_rows_arg =
+      filter != nullptr ? raw_rows_arg : kInvalidSsaValue;
+  const SsaValueId arena_val = any_call ? raw_arena_arg : b.ConstNullPtr(0);
+  const SsaValueId filter_literals =
+      (filter && filter_req.query) ? raw_flt_lits_arg : kInvalidSsaValue;
+
+  const bool sink_errors = !is_escape_region && stage_ir.CanSinkErrors();
+  auto prog_has_s8_derived = [](const LambScalar* prog) noexcept {
+    if (!prog || prog->num_derived == 0) return false;
+    return std::ranges::any_of(prog->code, [](const auto& inst) {
+      if (inst.kind != LK::kDerivedFrame) return false;
+      const DK dk = inst.GetDerivedKind();
+      return dk == DK::kDivMagicI64 || dk == DK::kLikeDesc ||
+             dk == DK::kInSetDesc;
+    });
+  };
+  const bool has_s8_derived =
+      prog_has_s8_derived(filter) ||
+      std::ranges::any_of(programs, prog_has_s8_derived);
+  const bool s8_hoist = !is_escape_region && use_opt_facts && has_s8_derived;
+  const bool derived_err_free = s8_hoist && (is_single_hot || is_single_warm);
+  const bool dm_normal_only = derived_err_free && simd_width >= 2U;
+  const bool defer_num_lits = simd_width == 0U && any_call && defer_in_ptrs;
+
+  SsaExprEnv senv{b};
+  senv.in_alias = in_a;
+  senv.arena_alias = arena_a;
+  senv.arena_val = arena_val;
+  senv.outer_outputs = outputs_arg;
+  senv.bail_ret = bail_ret;
+  senv.deopt_ret = deopt_ret;
+  senv.derived_err_free = derived_err_free;
+  senv.dm_normal_only = dm_normal_only;
+  senv.defer_div_magic = simd_width == 0U && filter != nullptr && defer_in_ptrs;
+  senv.defer_num_lits = defer_num_lits;
+  senv.inline_like_desc = total_likes <= 1U && output_count <= 1U;
+  senv.inline_str_cmp = total_str_cmps <= 2U;
+  senv.is_single_hot = is_single_hot;
+  senv.is_single_warm = is_single_warm;
+  senv.has_filter = filter != nullptr;
+  senv.is_escape_region = is_escape_region;
+  senv.use_opt_facts = use_opt_facts;
+  senv.simd_width = static_cast<uint8_t>(simd_width);
+  senv.total_in_sets = total_in_sets;
+
   auto filter_cols =
-      filter ? load_inputs(*filter, static_cast<Val*>(outer->getArg(3)), {},
-                           frame_decimals(0))
-             : vector<InputBinding>{};
-  // Load descriptors once, outside both the dense and selected loops.
-  using Output = LambScalar::Output;
-  static_assert(sizeof(Output) == 4 * sizeof(void*) &&
-                offsetof(Output, literals) == sizeof(void*) &&
-                offsetof(Output, values) == 2 * sizeof(void*) &&
-                offsetof(Output, nulls) == 3 * sizeof(void*));
-  struct HoistedNumLit {
-    Val* i128_val{};
-    Val* scale_i64{};
-    Val* bad_scale{};
+      filter ? senv.LoadInputs(*filter, filter_in_arg, {}, frame_decimals(0),
+                               defer_in_ptrs, hoist_nonnull_inputs)
+             : std::vector<SsaInputBinding>{};
+
+  struct ScalarOutBinding {
+    std::vector<SsaInputBinding> cols;
+    SsaValueId literals{kInvalidSsaValue};
+    SsaValueId values{kInvalidSsaValue};
+    SsaValueId nulls{kInvalidSsaValue};
+    SsaDerivedMap derived;
+    std::vector<SsaValueId> imm_str_globals;
+    std::vector<SsaHoistedNumLit> hoisted_num_lits;
+    uint8_t val_a{0};
+    uint8_t null_a{0};
+    size_t output_idx{0};
   };
-  struct Binding {
-    vector<InputBinding> cols;
-    Val *literals{}, *values{}, *nulls{};
-    DerivedMap derived;
-    vector<Val*> imm_str_globals;
-    vector<HoistedNumLit> hoisted_num_lits;
-    AliasTag val_alias{}, null_alias{};
-    size_t output_idx{};
-    // `LambScalar::Output` to read `values` / `nulls` from when they are null
-    // (null: `outputs[output_idx]`).
-    Val* desc{};
-  };
-  vector<Binding> bindings;
-  // Defer output descriptor pointer loads when a scalar stage has enough
-  // outputs to spill them into `(%rsp)` if hoisted in `entry`.
-  const bool defer_out_ptrs =
-      simd_width == 0 && ((any_call && !active_out_slots.empty()) ||
-                          active_out_slots.size() >= 4U);
+  std::vector<ScalarOutBinding> bindings;
   bindings.reserve(output_count);
   for (size_t i = 0; i < output_count; ++i) {
-    auto field = [&](size_t slot) {
-      return u.LoadAt(u.ptr, outer->getArg(0), u.I64(4 * i + slot));
+    auto field = [&](size_t slot, uint8_t alias) {
+      return b.LoadAt(outputs_arg,
+                      b.ConstI64(static_cast<int64_t>(4 * i + slot)),
+                      SsaType::Ptr(alias));
     };
     const bool load_out = is_active_out(i);
-    Val* out_vals = (defer_out_ptrs || !load_out) ? nullptr : field(2);
-    Val* out_nulls = (defer_out_ptrs || !load_out) ? nullptr : field(3);
-    // Only the first output binds operands for a multi-root graph.
+    const SsaValueId out_vals = (defer_out_ptrs || !load_out)
+                                    ? kInvalidSsaValue
+                                    : field(2, val_alias[i]);
+    const SsaValueId out_nulls = (defer_out_ptrs || !load_out)
+                                     ? kInvalidSsaValue
+                                     : field(3, null_alias[i]);
     if (i >= programs.size()) {
-      bindings.push_back(
-          {.values = out_vals, .nulls = out_nulls, .output_idx = i});
+      bindings.push_back({.values = out_vals,
+                          .nulls = out_nulls,
+                          .val_a = val_alias[i],
+                          .null_a = null_alias[i],
+                          .output_idx = i});
       continue;
     }
     const span<const uint8_t> needed = needed_of(i);
@@ -517,398 +10338,63 @@ void CodegenBuilder::EmitStage(
         links.sources.empty() ? span<const uint32_t>{}
                               : span<const uint32_t>{links.sources[i]};
     const bool defer_out_in = defer_out_ptrs && any_call && defer_in_ptrs;
-    auto cols = need_row ? load_inputs(*programs[i],
-                                       defer_out_in
-                                           ? static_cast<Val*>(outer->getArg(0))
-                                           : static_cast<Val*>(field(0)),
-                                       src, frame_decimals(filter_offset + i),
-                                       needed, defer_out_in ? i : SIZE_MAX)
-                         : vector<InputBinding>{};
-    Val* literals = need_query ? field(1) : nullptr;
+    auto cols =
+        need_row
+            ? senv.LoadInputs(
+                  *programs[i], defer_out_in ? outputs_arg : field(0, in_a),
+                  src, frame_decimals(filter_offset + i), defer_in_ptrs,
+                  hoist_nonnull_inputs, needed, defer_out_in ? i : SIZE_MAX)
+            : std::vector<SsaInputBinding>{};
+    const SsaValueId literals = need_query ? field(1, in_a) : kInvalidSsaValue;
     bindings.push_back({.cols = std::move(cols),
                         .literals = literals,
                         .values = out_vals,
                         .nulls = out_nulls,
+                        .val_a = val_alias[i],
+                        .null_a = null_alias[i],
                         .output_idx = i});
   }
-  const bool sink_errors = !is_escape_region && stage_ir.CanSinkErrors();
-  // L18 + S8: RunStage checks query-scoped derived-descriptor `err_tag` (and
-  // `kDivMagicI64` special-divisor / null `kInSetDesc`) and routes to
-  // `RunStageTierC0` before entering dense `kSingleHot`/`kSingleWarm` modules,
-  // keeping their loops completely free of `err_tag` branches and special
-  // divisor guards. `kSingleGen` handles deferred `err_tag` per lane.
-  auto prog_has_s8_derived = [](const LambScalar* prog) noexcept {
-    if (!prog || prog->num_derived == 0) return false;
-    using DK = LambScalar::DerivedKind;
-    return std::any_of(prog->code.begin(), prog->code.end(),
-                       [](const auto& inst) {
-                         if (inst.kind != LK::kDerivedFrame) return false;
-                         const DK dk = inst.GetDerivedKind();
-                         return dk == DK::kDivMagicI64 || dk == DK::kLikeDesc ||
-                                dk == DK::kInSetDesc;
-                       });
-  };
-  const bool has_s8_derived =
-      prog_has_s8_derived(filter) ||
-      std::any_of(programs.begin(), programs.end(), prog_has_s8_derived);
-  const bool s8_hoist = !is_escape_region && use_opt_facts && has_s8_derived;
-  const bool derived_err_free = s8_hoist && (is_single_hot || is_single_warm);
-  const bool dm_normal_only = derived_err_free && simd_width >= 2U;
 
-  // M11: attach proven nonnull/align/dereferenceable directly to `outer`'s
-  // ExternalLinkage parameters (never to internal helpers where DAE/inlining
-  // could drop them). RunStage returns early on count == 0 and validates these
-  // pointers at the boundary.
-  outer->addParamAttr(2, Attr::NoUndef);
-  if (outer->hasExternalLinkage()) {
-    using jit_detail::SetParamNonNullAlignDeref;
-    const auto filter_req =
-        filter ? filter->RequiredBindings() : LambScalar::Bindings{};
-    if (output_count > 0) {
-      if (defer_out_ptrs && (output_count >= 4U || any_call)) {
-        // Omit `dereferenceable` on wide deferred-output descriptors so LICM
-        // does not hoist every output's `values`/`nulls` pointer into entry
-        // and spill them across L19 slices.
-        outer->addParamAttr(0, Attr::NonNull);
-        outer->addParamAttr(
-            0, Attr::getWithAlignment(*u.ctx, llvm::Align(alignof(Output))));
-      } else {
-        SetParamNonNullAlignDeref(outer, 0, alignof(Output),
-                                  sizeof(Output) * output_count);
-      }
-    }
-    if (is_single_gen) {
-      SetParamNonNullAlignDeref(outer, 1, alignof(uint32_t), sizeof(uint32_t));
-    }
-    if (filter_req.row) {
-      SetParamNonNullAlignDeref(outer, 3, alignof(LambScalar::Input),
-                                sizeof(LambScalar::Input));
-    }
-    if (filter_req.query) {
-      SetParamNonNullAlignDeref(outer, 4, alignof(int64_t), sizeof(int64_t));
-    }
-    if (filter) {
-      SetParamNonNullAlignDeref(outer, 5, alignof(uint32_t), sizeof(uint32_t));
-    }
-    const bool needs_arena =
-        (filter && filter->NeedsArena()) ||
-        std::any_of(programs.begin(), programs.end(),
-                    [](const LambScalar* p) { return p && p->NeedsArena(); });
-    if (needs_arena) {
-      SetParamNonNullAlignDeref(outer, 6, alignof(LambStageArena),
-                                sizeof(LambStageArena));
-    }
-  }
-
-  // M11: emit `!alias.scope` / `!noalias` directly on `outer` (inputs share one
-  // `in` scope because they may alias each other; each output value/null array,
-  // `logical_rows`, `reduce_state`, and `arena` gets a distinct disjoint
-  // scope).
-  LFn* fn = outer;
-  if (!any_call) {
-    const auto me = HelperMemoryEffects(
-        filter ? MR::ModRef : MR::Ref, output_count > 0 ? MR::ModRef : MR::Ref);
-    SetFunctionMemoryEffects(fn, me);
-    fn->addFnAttr(Attr::NoSync);
-    fn->addFnAttr(Attr::NoFree);
-  }
-  BB* overflow = u.BB(fn, "overflow");
-  llvm::MDNode* in_scope_md = nullptr;
-  llvm::MDNode* in_noalias_md = nullptr;
-  llvm::MDNode* all_out_md = nullptr;
-  llvm::MDNode* in_and_out_md = nullptr;
-  llvm::MDNode* arena_scope_md = nullptr;
-  AliasTag rows_alias{};
-  {
-    // Group 0 is the inputs, then every output, then the arena.
-    vector<string> names{"in"};
-    vector<AliasTag*> dest{nullptr};
-    auto add = [&](string name, AliasTag* tag) {
-      names.push_back(std::move(name));
-      dest.push_back(tag);
-    };
-    for (size_t i = 0; i < output_count; ++i) {
-      if (bindings[i].values || defer_out_ptrs)
-        add("out.val." + Str(i), &bindings[i].val_alias);
-      if (bindings[i].nulls || defer_out_ptrs)
-        add("out.null." + Str(i), &bindings[i].null_alias);
-    }
-    if (logical_rows_arg) add("out.rows", &rows_alias);
-    const size_t outs = names.size() - 1U;
-    AliasTag arena_alias{};
-    if (arena_arg) add("arena", &arena_alias);
-    if (names.size() > 1U) {
-      vector<llvm::Metadata*> scopes;
-      const auto tags = DisjointTags(u, "tinylamb.stage", names, &scopes);
-      in_scope_md = tags[0].scope;
-      in_noalias_md = tags[0].noalias;
-      for (size_t i = 1; i < tags.size(); ++i) *dest[i] = tags[i];
-      if (outs > 0U) {
-        all_out_md =
-            llvm::MDNode::get(*u.ctx, llvm::ArrayRef(scopes).slice(1, outs));
-      }
-      arena_scope_md = arena_alias.scope;
-      in_and_out_md = arena_alias.noalias;
-    }
-  }
-  // Explicit SIMD evaluates projection frames directly without scalar
-  // `passing` forwarding, so mirror `kInput` bindings skipped via
-  // `links.sources` from `filter_cols` after the inner-kernel trampoline
-  // (avoids duplicate inner-kernel pointer args; RunStage verifies equality).
   if (simd_width >= 2U && !links.aliases.empty()) {
     for (const auto& alias : links.aliases) {
       if (alias.frame == 0) continue;
-      auto& pcols = bindings[alias.frame - 1].cols;
-      if (alias.slot < pcols.size() && !pcols[alias.slot].data &&
-          !pcols[alias.slot].inputs_base &&
+      auto& pcols = bindings[alias.frame - 1U].cols;
+      if (alias.slot < pcols.size() &&
+          pcols[alias.slot].data == kInvalidSsaValue &&
+          pcols[alias.slot].inputs_base == kInvalidSsaValue &&
           alias.filter_slot < filter_cols.size()) {
         pcols[alias.slot] = filter_cols[alias.filter_slot];
       }
     }
   }
-  Val* arena_val = arena_arg ? arena_arg : static_cast<Val*>(null_ptr);
-  // Scalar and slice literals already read before the loop, by frame slot
-  // (shared root slices).
-  std::unordered_map<uint32_t, Val*> literal_bits;
-  bool in_shared_slice = false;
-  vector<const Val*> deferred_in_ptrs;
-  auto load_in = [&](Ty* ty, Val* base, Val* idx, bool inbounds = false) {
-    auto* ld = u.LoadAt(ty, base, idx, 0, inbounds);
-    if (ty == u.ptr) deferred_in_ptrs.push_back(ld);
-    TagAlias(ld, in_scope_md, in_noalias_md);
-    return ld;
-  };
-  auto init_imm_str_globals = [&](const LambScalar& program,
-                                  vector<Val*>& str_globals,
-                                  span<const uint8_t> needed = {}) {
-    for (size_t id = 0; id < program.code.size(); ++id) {
-      if (!needed.empty() && needed[id] == 0U) continue;
-      const auto& inst = program.code[id];
-      if (inst.kind != LK::kImm || !LambScalar::SliceInput(inst.type)) continue;
-      if (str_globals.empty()) str_globals.resize(program.code.size());
-      // Match the frame-literal {int64_t len, bytes...} layout so
-      // EmitSliceView and StageTextView read kImm slices uniformly.
-      const auto text = program.ImmText(inst);
-      vector<uint8_t> buf(sizeof(int64_t) + text.size(), 0);
-      const auto len = static_cast<int64_t>(text.size());
-      std::memcpy(buf.data(), &len, sizeof(len));
-      if (!text.empty())
-        std::memcpy(buf.data() + sizeof(len), text.data(), text.size());
-      auto* init = llvm::ConstantDataArray::get(*u.ctx, buf);
-      auto* gv = new llvm::GlobalVariable(
-          *fn->getParent(), init->getType(), /*isConstant=*/true,
-          llvm::GlobalValue::PrivateLinkage, init, "lamb.imm.str");
-      gv->setAlignment(llvm::Align(alignof(int64_t)));
-      gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-      str_globals[id] = gv;
-    }
-  };
-  // E10: hoist root-mask query-invariant kFrameSlot kNumeric literals once in
-  // the prologue into SSA registers (deferring any corrupt-scale error to
-  // active lanes so empty/filtered batches preserve exact error semantics).
-  auto init_hoisted_num_lits = [&](const LambScalar& program, Val* lits,
-                                   vector<HoistedNumLit>& out_lits,
-                                   span<const uint8_t> needed = {}) {
-    if (lits == nullptr) return;
-    std::unordered_map<uint32_t, HoistedNumLit> by_slot;
-    for (size_t id = 0; id < program.code.size(); ++id) {
-      if (!needed.empty() && needed[id] == 0U) continue;
-      const auto& inst = program.code[id];
-      if (inst.kind != LK::kFrameSlot || inst.type != VT::kNumeric ||
-          program.MaskOf(id) != LambScalar::kRootMask) {
-        continue;
-      }
-      if (out_lits.empty()) out_lits.resize(program.code.size());
-      auto [it, fresh] = by_slot.try_emplace(inst.lhs);
-      if (fresh) {
-        auto* offset = load_in(u.i64, lits, u.I64(inst.lhs));
-        auto* body = Gep(u, u.i64, lits, offset);
-        auto* hi = load_in(u.i64, body, u.I64(0));
-        auto* lo = load_in(u.i64, body, u.I64(1));
-        auto* sc = load_in(u.i64, body, u.I64(2));
-        Val* v128 =
-            u.Or(u.b.CreateShl(ZExt(u, hi, u.i128), 64), ZExt(u, lo, u.i128));
-        Val* bad = u.Ult(u.I64(Numeric128::kMaxScale), sc);
-        it->second = HoistedNumLit{v128, sc, bad};
-      }
-      out_lits[id] = it->second;
-    }
-  };
-  const bool defer_num_lits = simd_width == 0 && any_call && defer_in_ptrs;
-  vector<Val*> filter_imm_str_globals;
-  vector<HoistedNumLit> filter_hoisted_num_lits;
+
+  std::vector<SsaValueId> filter_imm_str_globals;
+  std::vector<SsaHoistedNumLit> filter_hoisted_num_lits;
   if (filter) {
-    init_imm_str_globals(*filter, filter_imm_str_globals);
+    filter_imm_str_globals = senv.InitImmStrGlobals(*filter);
     if (!defer_num_lits) {
-      init_hoisted_num_lits(*filter, filter_literals, filter_hoisted_num_lits);
+      filter_hoisted_num_lits =
+          senv.InitHoistedNumLits(*filter, filter_literals);
     }
   }
   for (size_t i = 0; i < programs.size(); ++i) {
     const span<const uint8_t> needed = needed_of(i);
-    init_imm_str_globals(*programs[i], bindings[i].imm_str_globals, needed);
+    bindings[i].imm_str_globals = senv.InitImmStrGlobals(*programs[i], needed);
     if (!defer_num_lits) {
-      init_hoisted_num_lits(*programs[i], bindings[i].literals,
-                            bindings[i].hoisted_num_lits, needed);
+      bindings[i].hoisted_num_lits =
+          senv.InitHoistedNumLits(*programs[i], bindings[i].literals, needed);
     }
   }
-  auto call_store_numeric_parts = [&](Val* hi, Val* lo, Val* scale) -> Val* {
-    auto* callee = u.DeclareHelper("TinylambStoreNumericParts", u.ptr,
-                                   {u.ptr, u.i64, u.i64, u.i64},
-                                   arena_alloc_mem, {}, {0}, false, true);
-    auto* call = u.b.CreateCall(callee, {arena_val, hi, lo, scale});
-    TagAlias(call, nullptr, all_out_md);
-    return call;
-  };
-  // Hoist precomputed kDerivedFrame descriptors (C8) once in fn's prologue,
-  // before both dense and selected loops. No runtime bind helpers are called
-  // and no deferred err_tag is acted on until an active non-NULL lane.
-  // Avoid inflating stack frames and live-register pressure with multiple
-  // IN-set physical-view switches, string kInlineSmallStr invariant loads,
-  // multiple inlined LIKE state machines, or many inlined slice-compare CFGs;
-  // delegate to PreserveMost runtime helpers instead.
-  const bool inline_like_desc = total_likes <= 1U && output_count <= 1U;
-  const bool inline_str_cmp = total_str_cmps <= 2U;
-  const bool defer_div_magic =
-      simd_width == 0 && filter != nullptr && defer_in_ptrs;
-  auto unpack_div_magic = [&](Val* lits, uint64_t off) -> DerivedBinding {
-    Val* w0 = load_in(u.i64, lits, u.I64(off));
-    Val* w1 = load_in(u.i64, lits, u.I64(off + 1));
-    DerivedBinding db;
-    db.w0 = w0;
-    db.w1 = w1;
-    db.shift = u.And(w1, u.I64(LambScalar::kDivMagicShiftMask));
-    if (!dm_normal_only && defer_div_magic && simd_width == 0) {
-      // Bail to Tier C0/AST replay for rare zero/error/+1/-1 divisors so the
-      // 4 special-case flags do not stay live across high-pressure loops.
-      constexpr uint64_t kSpecialMask = LambScalar::kDivMagicErrMask |
-                                        LambScalar::kDivMagicPosOne |
-                                        LambScalar::kDivMagicNegOne;
-      EmitBailIf(fn, u.Ne(u.And(w1, u.I64(kSpecialMask)), u.I64(0)), overflow,
-                 "dm.norm");
-      db.is_zero = BFalse(u);
-      db.is_err_replay = BFalse(u);
-      db.is_pos1 = BFalse(u);
-      db.is_neg1 = BFalse(u);
-    } else if (!dm_normal_only) {
-      Val* err_tag = u.And(w1, u.I64(LambScalar::kDivMagicErrMask));
-      db.is_zero = u.Eq(err_tag, u.I64(uint64_t{LambScalar::kDerivedErrSql}
-                                       << LambScalar::kDivMagicErrShift));
-      // Any non-zero error tag other than kDerivedErrSql routes to replay.
-      db.is_err_replay = u.And(u.Ne(err_tag, u.I64(0)), u.Not(db.is_zero));
-      db.is_pos1 =
-          u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicPosOne)), u.I64(0));
-      db.is_neg1 =
-          u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicNegOne)), u.I64(0));
-    } else {
-      db.is_zero = BFalse(u);
-      db.is_err_replay = BFalse(u);
-      db.is_pos1 = BFalse(u);
-      db.is_neg1 = BFalse(u);
-    }
-    db.is_add = u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicAdd)), u.I64(0));
-    db.is_sub = u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicSub)), u.I64(0));
-    db.is_pow2 =
-        u.And(u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicPow2)), u.I64(0)),
-              u.Ule(db.shift, u.I64(62)));
-    return db;
-  };
-  auto init_derived = [&](const LambScalar& program, Val* literals,
-                          span<const uint8_t> needed = {}) {
-    DerivedMap out;
-    if (program.num_derived == 0 || !literals) return out;
-    using DK = LambScalar::DerivedKind;
-    for (size_t id = 0; id < program.code.size(); ++id) {
-      if (!needed.empty() && needed[id] == 0U) continue;
-      const auto& inst = program.code[id];
-      if (inst.kind != LK::kDerivedFrame) continue;
-      const DK dk = inst.GetDerivedKind();
-      const uint64_t key = LambScalar::DerivedUseKey(dk, inst.rhs);
-      if (out.contains(key)) continue;
-      const uint64_t off = program.DerivedWordOffset(inst.lhs);
-      if (dk == DK::kSliceHeader8) {
-        // Point directly at the 8B-aligned `{w0, w1}` pair in `literals` and
-        // keep `literals` in `w1` to resolve `>12B` body word offsets with pure
-        // pointer provenance (no mixed i64/ptr alloca -> zero SROA inttoptr).
-        Val* slot = Gep(u, u.i64, literals, u.I64(off));
-        out.emplace(key, DerivedBinding{slot, literals});
-      } else if (dk == DK::kDivMagicI64) {
-        if (defer_div_magic) {
-          out.emplace(key, DerivedBinding{
-                               .w0 = nullptr, .w1 = literals, .lazy_off = off});
-        } else {
-          out.emplace(key, unpack_div_magic(literals, off));
-        }
-      } else if (dk == DK::kInSetDesc) {
-        bool is_str_set = false;
-        for (const auto& ci : program.code) {
-          if (ci.kind == LK::kInSet && ci.rhs == inst.rhs &&
-              program.code[ci.lhs].type == VT::kVarChar) {
-            is_str_set = true;
-            break;
-          }
-        }
-        if ((total_in_sets <= 1U && !is_str_set) ||
-            (simd_width >= 2U && total_in_sets <= kMaxSimdInSets)) {
-          Val* w0 = load_in(u.ptr, literals, u.I64(off));
-          Val* w1 = load_in(u.i64, literals, u.I64(off + 1));
-          DerivedBinding db{w0, w1};
-          // Returns `&set->physical_view` (pure offset, zero stack alloca).
-          auto* view_fn = u.DeclareHelper(
-              "TinylambInSetView", u.ptr, {u.ptr}, llvm::MemoryEffects::none(),
-              {}, {}, /*no_sync_no_free=*/true, /*preserve_most=*/true);
-          if (derived_err_free) {
-            db.in_view = u.b.CreateCall(view_fn, {w0});
-          } else {
-            auto* valid = u.And(u.Eq(w1, u.I64(0)), IsNotNullP(u, w0));
-            db.in_view = u.IfElse(
-                valid, "inview",
-                [&]() -> Val* { return u.b.CreateCall(view_fn, {w0}); },
-                [&]() -> Val* { return null_ptr; });
-          }
-          if (db.in_view != nullptr) deferred_in_ptrs.push_back(db.in_view);
-          out.emplace(key, db);
-        } else {
-          // Defer loading `set` / `err_tag` from `literals` until the kInSet
-          // probe so multi-IN filters do not spill dozens of pointers in entry.
-          DerivedBinding db{};
-          db.lazy_off = off;
-          out.emplace(key, db);
-        }
-      } else {
-        Val* w0 = load_in(u.i64, literals, u.I64(off));
-        Val* w1 = load_in(u.i64, literals, u.I64(off + 1));
-        out.emplace(key, DerivedBinding{w0, w1});
-      }
-    }
-    return out;
-  };
-  const DerivedMap filter_derived =
-      filter ? init_derived(*filter, filter_literals) : DerivedMap{};
+
+  const SsaDerivedMap filter_derived =
+      filter ? senv.InitDerived(*filter, filter_literals) : SsaDerivedMap{};
   for (size_t i = 0; i < programs.size(); ++i) {
-    const span<const uint8_t> needed = needed_of(i);
     bindings[i].derived =
-        init_derived(*programs[i], bindings[i].literals, needed);
+        senv.InitDerived(*programs[i], bindings[i].literals, needed_of(i));
   }
-  const DerivedMap empty_derived;
-  // E10: register-resident Numeric128 value (zero stack alloca, zero ptrtoint).
-  struct DecReg {
-    Val* i128_val{};
-    Val* scale_i64{};
-    optional<uint8_t> static_scale{};
-    Val* i64_val{};    // non-null iff i128_val == sext(i64_val, i128)
-    Val* arena_ptr{};  // optional live Numeric128* in arena (reused on escape)
-    Val* leaf_base{};  // deferred `TinylambReadNumericLeaf` input base (when
-                       // i128_val == nullptr)
-    Val* leaf_row{};   // deferred `TinylambReadNumericLeaf` row index
-  };
-  struct Checked {
-    SsaLane value;
-    Val* failed{};
-    DecReg dec{};
-    optional<Proven<IntRange>> range{};
-  };
+
   StageOptResult filter_opt;
-  vector<StageOptResult> proj_opts;
+  std::vector<StageOptResult> proj_opts;
   if (use_opt_facts) {
     if ((!filter || precomputed_filter_opt != nullptr) &&
         precomputed_proj_opts.size() == programs.size()) {
@@ -922,2405 +10408,140 @@ void CodegenBuilder::EmitStage(
                          wp_all_unchecked, &filter_opt, &proj_opts);
     }
   }
-  auto const_shift_width = [](const LambScalar& program,
-                              const StageOptResult* opt,
-                              uint32_t rhs_id) noexcept -> optional<uint64_t> {
-    if (!opt) return std::nullopt;
-    const auto& ri = program.code[rhs_id];
-    if (ri.kind != LK::kImm || ri.type != VT::kInt64) return std::nullopt;
-    const int64_t v = program.imm_words[ri.lhs];
-    if (v < 0 || v >= 64) return std::nullopt;
-    return static_cast<uint64_t>(v);
-  };
-  auto evaluate = [&](const LambScalar& program, span<const InputBinding> cols,
-                      Val* literals, const DerivedMap& derived,
-                      span<Val* const> imm_str_globals,
-                      span<const HoistedNumLit> hoisted_num_lits, Val* physical,
-                      span<const Checked> cached, span<const uint8_t> hoist,
-                      span<const Checked> passing = {},
-                      span<const uint32_t> sources = {},
-                      Val** arena_dirty = nullptr, Val** err_io = nullptr,
-                      bool dense_inbounds = false, bool assume_nonnull = false,
-                      const StageOptResult* opt = nullptr,
-                      span<const pair<Val*, Val*>> blk_bm_words = {},
-                      span<const uint8_t> needed = {},
-                      span<const size_t> only_roots = {},
-                      span<Val* const> col_rows = {},
-                      size_t lit_out_slot = SIZE_MAX) {
-    // Unified explicit-mask SSA error model: every instruction carries its own
-    // catchable SQL error bit in values[id].failed (fatal/arena failures live
-    // separately in runtime_failure and are never absorbed by IFERROR).
-    // `uncaught_error` prevents a later arena/helper call from shadowing an
-    // earlier uncaught SQL error (any op in a pure eager DAG, or an already
-    // completed output root in a multi-root DAG).
-    auto try_div_mod_magic =
-        [&](bool is_mod, uint32_t lhs_id, uint32_t rhs_id, const SsaLane& lv,
-            const SsaLane& rv, Val** err_out,
-            Val** replay_out = nullptr) -> optional<SsaLane> {
-      using enum LambScalar::Kind;
-      using DK = LambScalar::DerivedKind;
-      const auto& li = program.code[lhs_id];
-      const auto& ri = program.code[rhs_id];
-      if (li.type != VT::kInt64 || ri.type != VT::kInt64) return std::nullopt;
-      Val* en = u.Or(lv.is_null, rv.is_null);
-      Val* nn = u.Not(en);
-      if (ri.kind == kImm) {
-        const ScalarInstFacts* lf = opt != nullptr && lhs_id < opt->facts.size()
-                                        ? &opt->facts[lhs_id]
-                                        : nullptr;
-        const bool lhs_nn = lf != nullptr && lf->range_strength != FS::kNone &&
-                            !lf->int_range.is_empty && lf->int_range.lo >= 0;
-        const bool lhs_i32 = lf != nullptr && lf->narrow_signed_bits > 0 &&
-                             lf->narrow_signed_bits <= 32 &&
-                             lf->range_strength == FS::kProven;
-        return EmitDivModByImm(u, is_mod, program.imm_words[ri.lhs], lv, en,
-                               lhs_nn, lhs_i32, err_out);
-      }
-      if (ri.kind == kFrameSlot) {
-        const auto it =
-            derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
-        if (it == derived.end()) return std::nullopt;
-        const DerivedBinding dm =
-            it->second.w0 != nullptr
-                ? it->second
-                : unpack_div_magic(it->second.w1, it->second.lazy_off);
-        Val* prod = u.Mul(SExt(u, lv.bits, u.i128), SExt(u, dm.w0, u.i128));
-        Val* q = Trunc(u, u.b.CreateLShr(prod, 64), u.i64);
-        q = u.Sel(dm.is_add, u.Add(q, lv.bits), q);
-        q = u.Sel(dm.is_sub, u.Sub(q, lv.bits), q);
-        q = AShr(u, q, dm.shift);
-        q = u.Add(q, u.LShr(q, u.I64(63)));
-        q = u.Sel(dm.is_pos1, lv.bits, q);
-        q = u.Sel(dm.is_neg1, Neg(u, lv.bits), q);
-        Val* neg1_ovf = u.And(dm.is_neg1, u.Eq(lv.bits, u.I64(U64(kI64Min))));
-        *err_out = u.And(nn, u.Or(dm.is_zero, neg1_ovf));
-        if (replay_out) *replay_out = u.And(nn, dm.is_err_replay);
-        return SsaLane{is_mod ? u.Sub(lv.bits, u.Mul(q, rv.bits)) : q, en};
-      }
-      return std::nullopt;
-    };
-    const bool has_sc = program.HasShortCircuit();
-    Val* uncaught_error = BFalse(u);
-    const auto meta =
-        has_call(&program) ? program.Analyze() : vector<LambScalar::InstMeta>{};
-    vector<uint8_t> is_root;
-    if (!program.outputs.empty() && has_call(&program)) {
-      is_root.assign(program.code.size(), 0);
-      for (const uint32_t r : program.outputs) is_root[r] = 1;
-    }
-    auto note_uncaught = [&](size_t id, Val* err) {
-      if (!has_sc || (!is_root.empty() && is_root[id]))
-        uncaught_error = u.Or(uncaught_error, err);
-    };
-    auto raw_literal = [&](uint32_t operand) {
-      return LambScalar::IsLiteralLeaf(program.code[operand].kind) &&
-             (meta.empty() || !meta[operand].NeedsSliceDesc());
-    };
-    Val* runtime_failure = BFalse(u);
-    // A shared slice returns at once instead of keeping failures live across
-    // the row's other calls. That is also right for the SQL error of a branch
-    // not taken, which the replay ignores, but would replay every batch of an
-    // expression that expects errors.
-    const bool bail_early = in_shared_slice && hoist.empty();
-    const bool bail_errors =
-        bail_early && std::ranges::none_of(program.code, [](const auto& inst) {
-          return LambScalar::HandlesError(inst.kind);
-        });
-    auto note_runtime_failure = [&](Val* bad) {
-      if (bail_early) {
-        EmitBailIf(fn, bad, overflow, "rt.ok");
-      } else {
-        runtime_failure = u.Or(runtime_failure, bad);
-      }
-    };
-    // Handles status `code` of a helper call (1: SQL error, 2: fatal) and
-    // returns what remains for `failed`.
-    auto note_call_status = [&](Val* code, Val* child_failed) -> Val* {
-      if (bail_errors) {
-        note_runtime_failure(u.Ult(u.Sub(code, u.I64(1)), u.I64(2)));
-        return child_failed;
-      }
-      note_runtime_failure(u.Eq(code, u.I64(2)));
-      return u.Or(child_failed, u.Eq(code, u.I64(1)));
-    };
-    // Side-effect-free replay requests (e.g. deferred kDivMagicI64 err_tag)
-    // still bypass IFERROR/ISERROR via `failed`, without blocking S6 post-loop
-    // error sinking like fatal arena/OOM `runtime_failure` does.
-    Val* pure_replay = BFalse(u);
-    const auto count = hoist.empty() ? program.code.size() : hoist.size();
-    // E12: count uses so single-use kConcat(kConcat(a, b), c) fuses to 1 alloc.
-    vector<uint32_t> use_counts;
-    vector<uint8_t> fused_inner_concat;
-    vector<uint8_t> defer_num_leaf;
-    if (hoist.empty()) {
-      const bool has_concat =
-          std::ranges::any_of(program.code, [](const auto& ins) {
-            return ins.kind == LK::kCallBuiltin && ins.builtin == SF::kConcat &&
-                   ins.arity == 2;
-          });
-      const bool can_defer_num_leaf =
-          err_io == nullptr && defer_num_lits &&
-          std::ranges::any_of(program.code, [](const auto& ins) {
-            return ins.kind == LK::kInput && ins.type == VT::kNumeric;
-          });
-      if (has_concat || can_defer_num_leaf) {
-        use_counts.assign(count, 0);
-        if (program.outputs.empty()) {
-          use_counts[count - 1] += 2;  // Implicit root cannot be skipped.
-        } else {
-          for (const uint32_t r : program.outputs) use_counts[r] += 2;
-        }
-        for (uint32_t i = 0; i < count; ++i) {
-          program.ForEachOperand(i, [&](uint32_t child, LambScalar::Mask) {
-            ++use_counts[child];
-          });
-        }
-      }
-      if (can_defer_num_leaf) {
-        defer_num_leaf.assign(count, 0);
-        for (uint32_t i = 0; i < count; ++i) {
-          const auto& ui = program.code[i];
-          if (ui.kind != LK::kBinary || ui.type != VT::kNumeric ||
-              (ui.op != BO::kAdd && ui.op != BO::kSubtract &&
-               ui.op != BO::kMultiply)) {
-            continue;
-          }
-          const auto& li = program.code[ui.lhs];
-          if (li.kind == LK::kInput && li.type == VT::kNumeric &&
-              use_counts[ui.lhs] == 1 && ui.lhs != ui.rhs &&
-              ui.rhs > ui.lhs + 1U &&
-              program.MaskOf(i) == program.MaskOf(ui.lhs)) {
-            defer_num_leaf[ui.lhs] = 1;
-          }
-        }
-      }
-      if (has_concat) {
-        fused_inner_concat.assign(count, 0);
-        for (uint32_t i = 0; i < count; ++i) {
-          const auto& outer_c = program.code[i];
-          if (outer_c.kind != LK::kCallBuiltin ||
-              outer_c.builtin != SF::kConcat || outer_c.arity != 2 ||
-              fused_inner_concat[i])
-            continue;
-          const auto& inner_c = program.code[outer_c.lhs];
-          if (inner_c.kind == LK::kCallBuiltin &&
-              inner_c.builtin == SF::kConcat && inner_c.arity == 2 &&
-              use_counts[outer_c.lhs] == 1 &&
-              !fused_inner_concat[outer_c.lhs] &&
-              !fused_inner_concat[outer_c.rhs] &&
-              !fused_inner_concat[inner_c.lhs] &&
-              !fused_inner_concat[inner_c.rhs] &&
-              program.MaskOf(i) == program.MaskOf(outer_c.lhs) &&
-              inner_c.type == outer_c.type &&
-              program.code[outer_c.rhs].type == outer_c.type) {
-            fused_inner_concat[outer_c.lhs] = 1;
-          }
-        }
-      }
-    }
-    // E13: cache civil_from_days per (mask, DATE SSA ID) inside evaluate().
-    CivilCache civil_cache;
-    vector<Checked> values;
-    values.reserve(count);
-    vector<Val*> mask_vals(program.masks.empty() ? 0 : count, nullptr);
-    auto mask_of = [&](size_t id) -> Val* {
-      const uint32_t m = program.MaskOf(id);
-      return m == LambScalar::kRootMask ? BTrue(u) : mask_vals[m - 1];
-    };
-    auto call_active = [&](Val* missing_arg, Val* child_failed) {
-      auto* active =
-          u.And(mask_of(values.size()),
-                u.Not(u.Or(missing_arg, u.Or(child_failed, uncaught_error))));
-      active = u.And(active, u.Not(runtime_failure));
-      return active;
-    };
-    auto mark_arena_dirty = [&](Val* active) {
-      if (arena_dirty) *arena_dirty = u.Or(*arena_dirty, active);
-    };
-    auto* ptr_res_ty =
-        llvm::StructType::get(*u.ctx, {u.ptr, u.i64}, /*isPacked=*/false);
-    auto clamp_scale_6 = [&](Val* sc) -> Val* {
-      return u.Sel(u.Ule(sc, u.I64(Numeric128::kMaxScale)), sc, u.I64(63));
-    };
-    auto unpack_dec_args =
-        [&](const DecReg& d) -> std::tuple<Val*, Val*, Val*> {
-      if (d.i128_val == nullptr) return {u.I64(0), u.I64(0), u.I64(0)};
-      Val* hi = Trunc(u, u.b.CreateLShr(d.i128_val, 64), u.i64);
-      Val* lo = Trunc(u, d.i128_val, u.i64);
-      return {hi, lo, clamp_scale_6(d.scale_i64)};
-    };
-    auto load_num128 = [&](Val* ptr) -> pair<Val*, Val*> {
-      Val* hi = ZExt(u, u.Load(u.i64, ptr), u.i128);
-      Val* lo = ZExt(u, u.Load(u.i64, Gep(u, u.i8, ptr, u.I64(8))), u.i128);
-      Val* sc = u.Z64(u.Load(u.i8, Gep(u, u.i8, ptr, u.I64(16))));
-      Val* v = u.Or(u.b.CreateShl(hi, 64), lo);
-      return {v, sc};
-    };
-    auto unpack_ptr_dec = [&](Val* ptr_val, Val* code_val,
-                              string_view tag) -> DecReg {
-      Val* z128 = CInt(u.i128, 0);
-      Val* is_ok = u.And(u.Eq(code_val, u.I64(0)), IsNotNullP(u, ptr_val));
-      BB* pre_bb = CurBB(u);
-      BB* ok_bb = u.BB(fn, string(tag) + ".ok");
-      BB* done_bb = u.BB(fn, string(tag) + ".d");
-      CBr(u, is_ok, ok_bb, done_bb, u.LikelyWeights());
-      SetIP(u, ok_bb);
-      const auto [rv128, rsc64] = load_num128(ptr_val);
-      Br(u, done_bb);
-      SetIP(u, done_bb);
-      Val* v_p = u.Phi2(u.i128, rv128, ok_bb, z128, pre_bb);
-      Val* s_p = u.Phi2(u.i64, rsc64, ok_bb, u.I64(0), pre_bb);
-      return DecReg{v_p, s_p, std::nullopt, nullptr,
-                    u.Sel(is_ok, ptr_val, null_ptr)};
-    };
-    auto read_numeric_leaf = [&](Val* base, Val* index,
-                                 Val* missing) -> pair<SsaLane, DecReg> {
-      auto* active = call_active(missing, BFalse(u));
-      auto* zero128 = CInt(u.i128, 0);
-      auto* cur_bb = CurBB(u);
-      auto* ld_bb = u.BB(fn, "numeric_leaf");
-      auto* ok_bb = u.BB(fn, "numeric_leaf.ok");
-      auto* done_bb = u.BB(fn, "numeric_leaf.m");
-      CBr(u, active, ld_bb, done_bb);
-      SetIP(u, ld_bb);
-      auto* callee = u.DeclareHelper("TinylambReadNumericLeaf", u.ptr,
-                                     {u.ptr, u.ptr, u.i64}, numeric_ptr_mem,
-                                     {1}, {0}, false, true);
-      auto* num_ptr = u.b.CreateCall(callee, {arena_val, base, index});
-      TagAlias(num_ptr, nullptr, all_out_md);
-      auto* ok_i1 = IsNotNullP(u, num_ptr);
-      if (err_io == nullptr) {
-        // Fatal corrupt/OOM from TinylambReadNumericLeaf bypasses IFERROR and
-        // returns UINT64_MAX; bail straight to `overflow` instead of carrying
-        // an `nl.fail` PHI across sibling reads.
-        CBr(u, ok_i1, ok_bb, overflow, u.LikelyWeights());
-        SetIP(u, ok_bb);
-        const auto [v128, sc] = load_num128(num_ptr);
-        Br(u, done_bb);
-        SetIP(u, done_bb);
-        auto* v_p = u.b.CreatePHI(u.i128, 2, "nl.v");
-        v_p->addIncoming(zero128, cur_bb);
-        v_p->addIncoming(v128, ok_bb);
-        auto* sc_p = u.b.CreatePHI(u.i64, 2, "nl.sc");
-        sc_p->addIncoming(u.I64(0), cur_bb);
-        sc_p->addIncoming(sc, ok_bb);
-        return {SsaLane{u.I64(0), missing, false},
-                DecReg{v_p, sc_p, std::nullopt, nullptr, nullptr}};
-      }
-      CBr(u, ok_i1, ok_bb, done_bb, u.LikelyWeights());
-      SetIP(u, ok_bb);
-      const auto [v128, sc] = load_num128(num_ptr);
-      Br(u, done_bb);
-      SetIP(u, done_bb);
-      auto* fail_p = u.b.CreatePHI(u.i1, 3, "nl.fail");
-      fail_p->addIncoming(BFalse(u), cur_bb);
-      fail_p->addIncoming(BTrue(u), ld_bb);
-      fail_p->addIncoming(BFalse(u), ok_bb);
-      auto* v_p = u.b.CreatePHI(u.i128, 3, "nl.v");
-      v_p->addIncoming(zero128, cur_bb);
-      v_p->addIncoming(zero128, ld_bb);
-      v_p->addIncoming(v128, ok_bb);
-      auto* sc_p = u.b.CreatePHI(u.i64, 3, "nl.sc");
-      sc_p->addIncoming(u.I64(0), cur_bb);
-      sc_p->addIncoming(u.I64(0), ld_bb);
-      sc_p->addIncoming(sc, ok_bb);
-      runtime_failure = u.Or(runtime_failure, fail_p);
-      return {SsaLane{u.I64(0), u.Or(missing, fail_p), false},
-              DecReg{v_p, sc_p, std::nullopt, nullptr, nullptr}};
-    };
-    const auto pure_no_mem = HelperMemoryEffects(MR::NoModRef, MR::NoModRef);
-    auto get_pow10_f64 = [&](Val* exp_i64) -> Val* {
-      // 10^0 .. 10^22 are all bit-exact in IEEE-754 double (5^22 < 2^53).
-      static constexpr array<double, 23> kPow10F64 = {
-          1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
-          1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-          1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-      auto* gv = fn->getParent()->getGlobalVariable("lamb.pow10.f64", true);
-      if (!gv) {
-        gv = EmitConstArrayGlobal(u, "lamb.pow10.f64",
-                                  llvm::ArrayRef<double>(kPow10F64));
-      }
-      return u.LoadAt(u.b.getDoubleTy(), gv, exp_i64);
-    };
-    // Exact IEEE-754 Numeric128 -> double: for |unscaled| <= 2^53 and
-    // scale <= 22, both `double(unscaled)` and `10^scale` are bit-exact so a
-    // single hardware `fdiv` is correctly rounded to nearest-even with zero
-    // double-rounding; falls back to TinylambNumericToDouble outside that band.
-    auto emit_dec_to_double = [&](const DecReg& dreg, Val* skip) -> Val* {
-      Ty* f64 = u.b.getDoubleTy();
-      Val* lo = dreg.i64_val != nullptr ? dreg.i64_val
-                                        : Trunc(u, dreg.i128_val, u.i64);
-      Val* hi = Trunc(u, u.b.CreateLShr(dreg.i128_val, 64), u.i64);
-      Val* fits64 = dreg.i64_val != nullptr ? static_cast<Val*>(BTrue(u))
-                                            : u.Eq(hi, AShr(u, lo, u.I64(63)));
-      constexpr uint64_t kHalf54 = uint64_t{1} << 53U;
-      constexpr uint64_t kSpan54 = uint64_t{1} << 54U;
-      Val* in_53 = u.Ule(u.Add(lo, u.I64(kHalf54)), u.I64(kSpan54));
-      const bool static_sc = dreg.static_scale.has_value();
-      Val* sc_ok =
-          static_sc ? static_cast<Val*>(*dreg.static_scale <= 22U ? BTrue(u)
-                                                                  : BFalse(u))
-                    : u.Ule(dreg.scale_i64, u.I64(22));
-      Val* fast = LOr(u, skip, LAnd(u, LAnd(u, fits64, in_53), sc_ok));
-      auto call_slow = [&]() -> Val* {
-        auto* callee = u.DeclareHelper(
-            "TinylambNumericToDouble", f64, {u.i64, u.i64, u.i64}, pure_no_mem,
-            {}, {}, /*no_sync_no_free=*/true, /*preserve_most=*/true);
-        return u.b.CreateCall(callee, {hi, lo, dreg.scale_i64});
-      };
-      if (fast == BFalse(u)) return call_slow();
-      return EmitIfElse(
-          u, fast, "dec2dbl",
-          [&]() -> Val* {
-            Val* df = u.b.CreateSIToFP(u.Sel(skip, u.I64(0), lo), f64);
-            if (static_sc) {
-              if (*dreg.static_scale == 0U || *dreg.static_scale > 22U)
-                return df;
-              double p10 = 1.0;
-              for (uint8_t k = 0; k < *dreg.static_scale; ++k) p10 *= 10.0;
-              return u.b.CreateFDiv(df, llvm::ConstantFP::get(f64, p10));
-            }
-            return u.b.CreateFDiv(
-                df, get_pow10_f64(u.Sel(skip, u.I64(0), dreg.scale_i64)));
-          },
-          call_slow, u.LikelyWeights());
-    };
-    auto pow10_i128 = [&](uint8_t exp) -> Val* {
-      return EmitConstI128(u, Pow10U128(exp));
-    };
-    auto get_pow10_i64 = [&](Val* exp_i64) -> Val* {
-      return ZExt(u, EmitLoadPow10I64(u, exp_i64), u.i128);
-    };
-    Val* num_bound = pow10_i128(Numeric128::kMaxPrecision);
-    Val* zero128 = CInt(u.i128, 0);
-    auto align_i128_pair = [&](Val* lv, Val* lsc, Val* rv,
-                               Val* rsc) -> array<Val*, 4> {
-      // Returns {ok_i1, aligned_l, aligned_r, common_scale_i64}.
-      Val* l_ge_r = Uge(u, lsc, rsc);
-      Val* common = u.Sel(l_ge_r, lsc, rsc);
-      Val* diff = u.Sel(l_ge_r, u.Sub(lsc, rsc), u.Sub(rsc, lsc));
-      Val* small_diff = u.Ule(diff, u.I64(18));
-      auto* do_bb = u.BB(fn, "num.align");
-      auto* done_bb = u.BB(fn, "num.aligned");
-      auto* cur_bb = CurBB(u);
-      CBr(u, small_diff, do_bb, done_bb);
-      SetIP(u, do_bb);
-      Val* fac = get_pow10_i64(diff);
-      Val* target = u.Sel(l_ge_r, rv, lv);
-      // `fac = 10^diff <= 10^18 < 2^63`, so any signed `i64` `target` scales
-      // without overflowing `i128` (`|target| * fac < 2^123 < 2^127`).
-      Val* t_ext = SExt(u, Trunc(u, target, u.i64), u.i128);
-      Val* prod = u.b.CreateNSWMul(t_ext, fac);
-      Val* ok = u.Eq(t_ext, target);
-      Val* al = u.Sel(l_ge_r, lv, prod);
-      Val* ar = u.Sel(l_ge_r, prod, rv);
-      Br(u, done_bb);
-      SetIP(u, done_bb);
-      Val* ok_p = u.Phi2(u.i1, ok, do_bb, BFalse(u), cur_bb);
-      Val* al_p = u.Phi2(u.i128, al, do_bb, lv, cur_bb);
-      Val* ar_p = u.Phi2(u.i128, ar, do_bb, rv, cur_bb);
-      return {ok_p, al_p, ar_p, common};
-    };
-    for (size_t id = 0; id < count; ++id) {
-      if (!needed.empty() && needed[id] == 0U) {
-        values.push_back({{u.I64(0), BFalse(u)}, BFalse(u)});
-        continue;
-      }
-      if (!hoist.empty() && !hoist[id]) {
-        // Preserve definition IDs. No hoisted operation can read this slot.
-        values.push_back({});
-        continue;
-      }
-      if (id < cached.size() && cached[id].failed) {
-        values.push_back(cached[id]);
-        note_uncaught(id, cached[id].failed);
-        continue;
-      }
-      const auto& inst = program.code[id];
-      using enum LambScalar::Kind;
-      if (!fused_inner_concat.empty() && fused_inner_concat[id]) {
-        values.push_back({});
-        continue;
-      }
-      if (!sources.empty() && sources[values.size()]) {
-        values.push_back(passing[sources[values.size()] - 1]);
-        continue;
-      }
-      SsaLane value;
-      Val* failed = BFalse(u);
-      DecReg dec{};
-      optional<Proven<IntRange>> range;
-      bool date_in_range = false;
-      auto apply_nullif = [&] {
-        // Equality determines only nullability. Preserve the original lane,
-        // including its type, decimal scale and signed zero.
-        auto* equal = u.And(u.Not(value.is_null), u.Ne(value.bits, u.I64(0)));
-        value = values[inst.lhs].value;
-        value.is_null = u.Or(value.is_null, equal);
-        dec = values[inst.lhs].dec;
-      };
-      const bool two_args = inst.kind == kBinary || inst.kind == kNullIf ||
-                            (inst.kind == kCallBuiltin && inst.arity == 2);
-      auto push_res = [&](SsaLane v, Val* f, DecReg d = {}) {
-        note_uncaught(id, f);
-        values.push_back({v, f, d});
-      };
-      auto abs_i128 = [&](Val* v) {
-        return u.Sel(u.Slt(v, zero128), Neg(u, v), v);
-      };
-      if ((two_args || inst.kind == kUnary || LambScalar::IsCast(inst.kind) ||
-           inst.kind == kCallBuiltin) &&
-          program.code[inst.lhs].type != VT::kVarChar &&
-          (inst.type == VT::kNumeric ||
-           program.code[inst.lhs].type == VT::kNumeric ||
-           (two_args && program.code[inst.rhs].type == VT::kNumeric))) {
-        const auto& left = values[inst.lhs];
-        const auto& right = two_args ? values[inst.rhs] : left;
-        auto* child_failed = u.Or(left.failed, right.failed);
-        const ValueType l_ty = program.code[inst.lhs].type;
-        const ValueType r_ty =
-            two_args ? program.code[inst.rhs].type : VT::kNull;
-        auto finish_cast_valid = [&](Val* valid, DecReg d) {
-          Val* inv = u.And(u.Not(left.value.is_null), u.Not(valid));
-          const bool safe = inst.kind == kSafeCast;
-          push_res({u.I64(0),
-                    safe ? u.Or(left.value.is_null, inv) : left.value.is_null,
-                    false},
-                   safe ? left.failed : u.Or(left.failed, inv), d);
-        };
-        auto emit_num_reg_call = [&](bool arith, Val* meta_w, Val* lh, Val* ll,
-                                     Val* rh, Val* rl, bool cold) -> Val* {
-          auto* callee = u.DeclareHelper(
-              arith ? "TinylambNumericOpRegsArith" : "TinylambNumericOpRegs",
-              arith ? ptr_res_ty : word_res_ty,
-              {u.i64, u.i64, u.i64, u.i64, u.i64, u.ptr},
-              arith ? arena_alloc_mem : numeric_ptr_mem, {}, {5}, false, true);
-          auto* call =
-              u.b.CreateCall(callee, {meta_w, lh, ll, rh, rl, arena_val});
-          if (cold) call->addFnAttr(Attr::Cold);
-          TagAlias(call, nullptr, all_out_md);
-          return call;
-        };
 
-        // E10: inline register-resident unary/cast/promote/abs numeric ops
-        // (zero stack allocas, zero helper calls, zero arena allocation).
-        if (inst.kind == kUnary &&
-            (inst.unary == UO::kIsNull || inst.unary == UO::kIsNotNull)) {
-          push_res(
-              {u.Z64(inst.unary == UO::kIsNull ? left.value.is_null
-                                               : u.Not(left.value.is_null)),
-               BFalse(u), false},
-              left.failed);
-          continue;
-        }
-        if (inst.kind == kUnary && inst.unary == UO::kMinus &&
-            l_ty == VT::kNumeric && left.dec.i128_val != nullptr) {
-          push_res({u.I64(0), left.value.is_null, false}, left.failed,
-                   DecReg{Neg(u, left.dec.i128_val), left.dec.scale_i64,
-                          left.dec.static_scale, nullptr, nullptr});
-          continue;
-        }
-        if (inst.kind == kCallBuiltin && inst.builtin == SF::kAbs &&
-            inst.arity == 1 && l_ty == VT::kNumeric &&
-            left.dec.i128_val != nullptr) {
-          push_res({u.I64(0), left.value.is_null, false}, left.failed,
-                   DecReg{abs_i128(left.dec.i128_val), left.dec.scale_i64,
-                          left.dec.static_scale, nullptr, nullptr});
-          continue;
-        }
-        if (inst.kind == kPromoteNumeric && l_ty == VT::kInt64) {
-          Val* lo = left.value.bits;
-          push_res(
-              {u.I64(0), left.value.is_null, false}, left.failed,
-              DecReg{SExt(u, lo, u.i128), u.I64(0), uint8_t{0}, lo, nullptr});
-          continue;
-        }
-        if ((inst.kind == kCast || inst.kind == kSafeCast) &&
-            inst.predicate_result && l_ty == VT::kNumeric &&
-            left.dec.i128_val != nullptr) {
-          push_res({u.Z64(u.Ne(left.dec.i128_val, zero128)), left.value.is_null,
-                    false},
-                   left.failed);
-          continue;
-        }
-        if ((inst.kind == kCast || inst.kind == kSafeCast) &&
-            inst.type == VT::kNumeric && l_ty == VT::kInt64) {
-          const NumericCastSpec spec = NumericCastSpec::Decode(inst.rhs);
-          const uint8_t s = spec.scale;
-          const uint8_t int_digits = static_cast<uint8_t>(spec.precision - s);
-          Val* x64 = left.value.bits;
-          Val* x128 = SExt(u, x64, u.i128);
-          Val* valid = int_digits == 0
-                           ? u.Eq(x64, u.I64(0))
-                           : (int_digits < 20 ? u.Ult(abs_i128(x128),
-                                                      pow10_i128(int_digits))
-                                              : BTrue(u));
-          Val* safe_x = u.Sel(valid, x128, zero128);
-          Val* unscaled = s == 0 ? safe_x : u.Mul(safe_x, pow10_i128(s));
-          finish_cast_valid(
-              valid,
-              DecReg{unscaled, u.I64(s), s,
-                     s == 0 ? u.Sel(valid, x64, u.I64(0)) : nullptr, nullptr});
-          continue;
-        }
-        if ((inst.kind == kCast || inst.kind == kSafeCast) &&
-            !inst.predicate_result && inst.type == VT::kDouble &&
-            l_ty == VT::kNumeric && left.dec.i128_val != nullptr) {
-          Val* d = emit_dec_to_double(left.dec,
-                                      u.Or(left.value.is_null, left.failed));
-          push_res({BCast(u, d, u.i64), left.value.is_null, true}, left.failed);
-          continue;
-        }
-        if (inst.kind == kBinary && inst.type == VT::kDouble &&
-            (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
-             inst.op == BO::kMultiply || inst.op == BO::kDivide) &&
-            ((l_ty == VT::kNumeric && r_ty == VT::kDouble &&
-              left.dec.i128_val != nullptr) ||
-             (l_ty == VT::kDouble && r_ty == VT::kNumeric &&
-              right.dec.i128_val != nullptr))) {
-          Val* en = u.Or(left.value.is_null, right.value.is_null);
-          Val* skip_op = u.Or(en, child_failed);
-          SsaLane dl = left.value;
-          SsaLane dr = right.value;
-          if (l_ty == VT::kNumeric) {
-            Val* d = emit_dec_to_double(left.dec, skip_op);
-            dl = {BCast(u, d, u.i64), left.value.is_null, true};
-          } else {
-            Val* d = emit_dec_to_double(right.dec, skip_op);
-            dr = {BCast(u, d, u.i64), right.value.is_null, true};
-          }
-          Val* op_err = BFalse(u);
-          value = EmitBinaryDoubleSsa(u, inst.op, dl, dr, &op_err);
-          failed = u.Or(child_failed, op_err);
-          note_uncaught(id, failed);
-          values.push_back({value, failed, dec});
-          continue;
-        }
-        if ((inst.kind == kBinary || inst.kind == kNullIf) &&
-            LambScalar::IsComparisonPredicate(inst.op) &&
-            ((l_ty == VT::kNumeric && r_ty == VT::kDouble &&
-              left.dec.i128_val != nullptr) ||
-             (l_ty == VT::kDouble && r_ty == VT::kNumeric &&
-              right.dec.i128_val != nullptr))) {
-          const bool l_dbl = (l_ty == VT::kDouble);
-          const DecReg& ndec = l_dbl ? right.dec : left.dec;
-          Val* dv = EmitLaneToF64(u, l_dbl ? left.value : right.value);
-          Val* en = u.Or(left.value.is_null, right.value.is_null);
-          Val* skip_cmp = u.Or(en, child_failed);
-          Val* nv = emit_dec_to_double(ndec, skip_cmp);
-          Val* d_nan = u.b.CreateFCmpUNO(dv, dv);
-          Val* lt = u.b.CreateFCmpOLT(nv, dv);
-          Val* gt = u.b.CreateFCmpOGT(nv, dv);
-          Val* need_tie = LAnd(u, u.Not(skip_cmp),
-                               LAnd(u, u.Not(d_nan), u.Not(u.Or(lt, gt))));
-          Val* fast_cmp = u.Sel(lt, u.I64(U64(int64_t{-1})), u.I64(1));
-          BB* pre_bb = CurBB(u);
-          BB* tie_bb = u.BB(fn, "num.cmp.tie");
-          BB* join_bb = u.BB(fn, "num.cmp.j");
-          CBr(u, need_tie, tie_bb, join_bb, u.UnlikelyWeights());
-          SetIP(u, tie_bb);
-          Val* hi = Trunc(u, u.b.CreateLShr(ndec.i128_val, 64), u.i64);
-          Val* lo = ndec.i64_val != nullptr ? ndec.i64_val
-                                            : Trunc(u, ndec.i128_val, u.i64);
-          auto* callee = u.DeclareHelper(
-              "TinylambNumericCmpDouble", u.i64,
-              {u.i64, u.i64, u.i64, u.b.getDoubleTy()}, pure_no_mem, {}, {},
-              /*no_sync_no_free=*/true, /*preserve_most=*/true);
-          Val* tie_cmp = u.b.CreateCall(callee, {hi, lo, ndec.scale_i64, dv});
-          BB* tie_end = CurBB(u);
-          Br(u, join_bb);
-          SetIP(u, join_bb);
-          Val* num_vs_d = u.Phi2(u.i64, tie_cmp, tie_end, fast_cmp, pre_bb);
-          Val* cmp = l_dbl ? Neg(u, num_vs_d) : num_vs_d;
-          if (LambScalar::IsDistinct(inst.op)) {
-            value = EmitDistinctSsa(u, inst.op, left.value, right.value,
-                                    u.And(u.Not(d_nan), u.Eq(cmp, u.I64(0))));
-          } else {
-            const auto pred = *CmpPred(inst.op);
-            Val* ord = u.b.CreateICmp(pred, cmp, u.I64(0));
-            Val* res_b =
-                u.Sel(d_nan,
-                      inst.op == BO::kNotEquals ? static_cast<Val*>(BTrue(u))
-                                                : static_cast<Val*>(BFalse(u)),
-                      ord);
-            value = {u.Z64(res_b), en, false};
-          }
-          failed = child_failed;
-          if (inst.kind == kNullIf) apply_nullif();
-          note_uncaught(id, failed);
-          values.push_back({value, failed, dec});
-          continue;
-        }
-        if ((inst.kind == kCast || inst.kind == kSafeCast) &&
-            inst.type == VT::kNumeric && l_ty == VT::kNumeric &&
-            left.dec.i128_val != nullptr && left.dec.static_scale.has_value()) {
-          const NumericCastSpec spec = NumericCastSpec::Decode(inst.rhs);
-          if (*left.dec.static_scale == spec.scale) {
-            Val* lv = left.dec.i128_val;
-            Val* valid = spec.precision < Numeric128::kMaxPrecision
-                             ? u.Ult(abs_i128(lv), pow10_i128(spec.precision))
-                             : BTrue(u);
-            finish_cast_valid(
-                valid, DecReg{lv, left.dec.scale_i64, left.dec.static_scale,
-                              left.dec.i64_val, left.dec.arena_ptr});
-            continue;
-          }
-        }
-
-        // Lift non-predicate INT64 operand to scale-0 DecReg for mixed
-        // NUMERIC <-> INT64 comparisons and arithmetic.
-        auto as_dec_reg = [&](size_t op_id,
-                              const Checked& ch) -> optional<DecReg> {
-          const auto& op_inst = program.code[op_id];
-          if (op_inst.type == VT::kNumeric) {
-            if (ch.dec.i128_val != nullptr) return ch.dec;
-            if (ch.dec.leaf_base != nullptr) {
-              return read_numeric_leaf(ch.dec.leaf_base, ch.dec.leaf_row,
-                                       ch.value.is_null)
-                  .second;
-            }
-            return std::nullopt;
-          }
-          if (op_inst.type == VT::kInt64 && !LambScalar::Predicate(op_inst)) {
-            return DecReg{SExt(u, ch.value.bits, u.i128), u.I64(0), uint8_t{0},
-                          ch.value.bits, nullptr};
-          }
-          return std::nullopt;
-        };
-        const bool is_num_bin = (inst.kind == kBinary || inst.kind == kNullIf);
-        const bool is_num_cmp =
-            is_num_bin && LambScalar::IsComparisonPredicate(inst.op);
-        const bool is_num_arith =
-            inst.kind == kBinary && inst.type == VT::kNumeric &&
-            (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
-             inst.op == BO::kMultiply);
-        optional<DecReg> ldec = (is_num_cmp || is_num_arith)
-                                    ? as_dec_reg(inst.lhs, left)
-                                    : std::nullopt;
-        optional<DecReg> rdec = (is_num_cmp || is_num_arith)
-                                    ? as_dec_reg(inst.rhs, right)
-                                    : std::nullopt;
-        if (ldec.has_value() && rdec.has_value()) {
-          auto* missing_lr = u.Or(left.value.is_null, right.value.is_null);
-          // Subcase 1: both operands have compile-time known static_scale.
-          if (ldec->static_scale.has_value() &&
-              rdec->static_scale.has_value()) {
-            const uint8_t lsc = *ldec->static_scale;
-            const uint8_t rsc = *rdec->static_scale;
-            const uint8_t common_sc = std::max(lsc, rsc);
-            const uint8_t diff = lsc >= rsc ? static_cast<uint8_t>(lsc - rsc)
-                                            : static_cast<uint8_t>(rsc - lsc);
-            const bool small_fits_i64 =
-                diff == 0 || (lsc < rsc ? ldec->i64_val != nullptr
-                                        : rdec->i64_val != nullptr);
-            auto align_static_i128 = [&]() -> pair<Val*, Val*> {
-              return {lsc < rsc ? u.Mul(ldec->i128_val, pow10_i128(diff))
-                                : ldec->i128_val,
-                      rsc < lsc ? u.Mul(rdec->i128_val, pow10_i128(diff))
-                                : rdec->i128_val};
-            };
-            if (is_num_cmp && (diff == 0 || (diff <= 18 && small_fits_i64))) {
-              const BO cmp_op =
-                  LambScalar::IsDistinct(inst.op) ? BO::kEquals : inst.op;
-              Val* c_i1 = nullptr;
-              if (diff == 0 && ldec->i64_val && rdec->i64_val) {
-                c_i1 = u.b.CreateICmp(*CmpPred(cmp_op), ldec->i64_val,
-                                      rdec->i64_val);
-              } else {
-                const auto [al, ar] = align_static_i128();
-                c_i1 = u.b.CreateICmp(*CmpPred(cmp_op), al, ar);
-              }
-              failed = child_failed;
-              if (LambScalar::IsDistinct(inst.op)) {
-                value =
-                    EmitDistinctSsa(u, inst.op, left.value, right.value, c_i1);
-              } else {
-                value = {u.Z64(c_i1), missing_lr, false};
-              }
-              if (inst.kind == kNullIf) apply_nullif();
-              note_uncaught(id, failed);
-              values.push_back({value, failed, dec});
-              continue;
-            }
-            if (is_num_arith &&
-                (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
-                ldec->i64_val != nullptr && rdec->i64_val != nullptr &&
-                lsc <= Numeric128::kMaxNumericScale &&
-                rsc <= Numeric128::kMaxNumericScale) {
-              // |x|,|y| <= 2^63 and diff <= 9 => |al +- ar| <= 1.85e28 < 10^38.
-              const auto [al, ar] = align_static_i128();
-              Val* sum = inst.op == BO::kAdd ? u.Add(al, ar) : u.Sub(al, ar);
-              push_res(
-                  {u.I64(0), missing_lr, false}, child_failed,
-                  DecReg{sum, u.I64(common_sc), common_sc, nullptr, nullptr});
-              continue;
-            }
-            if (is_num_arith && inst.op == BO::kMultiply &&
-                ldec->i64_val != nullptr && rdec->i64_val != nullptr &&
-                static_cast<unsigned>(lsc) + rsc <= Numeric128::kMaxScale) {
-              // |x|*|y| <= 2^126 ~= 8.507e37 < 10^38; sum_sc <= 38 exact.
-              const auto sum_sc = static_cast<uint8_t>(lsc + rsc);
-              push_res({u.I64(0), missing_lr, false}, child_failed,
-                       DecReg{u.Mul(ldec->i128_val, rdec->i128_val),
-                              u.I64(sum_sc), sum_sc, nullptr, nullptr});
-              continue;
-            }
-          }
-
-          // Subcase 2: register-resident fast path with cold helper fallback
-          // (no stack allocas on the fast path; NULL lanes skip both paths).
-          auto* active = call_active(missing_lr, child_failed);
-          auto* skip_bb = CurBB(u);
-          auto* fast_bb = u.BB(fn, "num.fast");
-          auto* fb_bb = u.BB(fn, "num.fb");
-          auto* join_bb = u.BB(fn, "num.join");
-          CBr(u, active, fast_bb, join_bb);
-
-          SetIP(u, fast_bb);
-          Val* lv = ldec->i128_val;
-          Val* lsc = ldec->scale_i64;
-          Val* rv = rdec->i128_val;
-          Val* rsc = rdec->scale_i64;
-          Val* fast_ok = BFalse(u);
-          Val* fast_bits = u.I64(0);
-          Val* fast_v128 = zero128;
-          Val* fast_sc = u.I64(0);
-          auto align_regs = [&]() -> array<Val*, 4> {
-            if (ldec->static_scale.has_value() &&
-                rdec->static_scale.has_value()) {
-              const uint8_t ls = *ldec->static_scale;
-              const uint8_t rs = *rdec->static_scale;
-              const uint8_t cs = std::max(ls, rs);
-              const uint8_t d = ls >= rs ? static_cast<uint8_t>(ls - rs)
-                                         : static_cast<uint8_t>(rs - ls);
-              if (d == 0) return {BTrue(u), lv, rv, u.I64(cs)};
-              if (d <= 18) {
-                const bool l_small = ls < rs;
-                Val* target = l_small ? lv : rv;
-                Val* t_ext = SExt(u, Trunc(u, target, u.i64), u.i128);
-                Val* prod = u.b.CreateNSWMul(t_ext, pow10_i128(d));
-                return {u.Eq(t_ext, target), l_small ? prod : lv,
-                        l_small ? rv : prod, u.I64(cs)};
-              }
-              return {BFalse(u), lv, rv, u.I64(cs)};
-            }
-            return align_i128_pair(lv, lsc, rv, rsc);
-          };
-          if (is_num_cmp) {
-            const auto [al_ok, al, ar, _] = align_regs();
-            const BO cmp_op =
-                LambScalar::IsDistinct(inst.op) ? BO::kEquals : inst.op;
-            fast_ok = al_ok;
-            fast_bits = u.Z64(u.b.CreateICmp(*CmpPred(cmp_op), al, ar));
-          } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract) {
-            const auto [al_ok, al, ar, common] = align_regs();
-            auto* ovf_call = u.b.CreateCall(
-                u.Intrinsic(inst.op == BO::kAdd ? Intr::sadd_with_overflow
-                                                : Intr::ssub_with_overflow,
-                            {u.i128}),
-                {al, ar});
-            Val* sum = Ev(u, ovf_call, 0);
-            Val* ovf = Ev(u, ovf_call, 1);
-            Val* mag = u.Sel(u.Slt(sum, zero128), Neg(u, sum), sum);
-            fast_ok = u.And(al_ok, u.And(u.Not(ovf), u.Ult(mag, num_bound)));
-            fast_v128 = sum;
-            fast_sc = common;
-          } else {
-            // kMultiply: when both operands fit in signed `i64` and `sum_sc <=
-            // 38`, `|lv| * |rv| <= 2^126 < 10^38 < 2^127` cannot overflow
-            // `Numeric128` or `i128` (single `imulq` instead of 12-GPR
-            // 128x128->256 `smul.with.overflow.i128`). Wider operands or
-            // `sum_sc > 38` fall back to `TinylambNumericOpRegsArith`.
-            Val* sum_sc = u.Add(lsc, rsc);
-            Val* sc_ok = u.Ule(sum_sc, u.I64(Numeric128::kMaxScale));
-            Val* l64 = Trunc(u, lv, u.i64);
-            Val* r64 = Trunc(u, rv, u.i64);
-            Val* l_ext = SExt(u, l64, u.i128);
-            Val* r_ext = SExt(u, r64, u.i128);
-            Val* fits64 = u.And(u.Eq(l_ext, lv), u.Eq(r_ext, rv));
-            fast_ok = u.And(sc_ok, fits64);
-            fast_v128 = u.b.CreateNSWMul(l_ext, r_ext);
-            fast_sc = sum_sc;
-          }
-          BB* fast_end = CurBB(u);
-          CBr(u, fast_ok, join_bb, fb_bb, u.LikelyWeights());
-
-          bool deopt_num_fb = is_num_arith &&
-                              (is_single_hot || is_single_warm) && !filter &&
-                              !is_escape_region;
-          if (deopt_num_fb) {
-            size_t num_arith_ops = 0;
-            for (size_t i = 0; i < program.code.size(); ++i) {
-              if (!needed.empty() && needed[i] == 0U) continue;
-              const auto& ci = program.code[i];
-              if (ci.kind == kBinary && ci.type == VT::kNumeric &&
-                  (ci.op == BO::kAdd || ci.op == BO::kSubtract ||
-                   ci.op == BO::kMultiply)) {
-                ++num_arith_ops;
-              }
-            }
-            deopt_num_fb = num_arith_ops >= 2U;
-          }
-          SetIP(u, fb_bb);
-          if (deopt_num_fb) {
-            // Chained Numeric128 arithmetic keeps 6+ GPRs live per inline
-            // fallback; deopt to Tier C0 (UINT64_MAX - 1) on the rare
-            // overflow/wide-scale path instead of spilling in the hot loop.
-            Ret(u, u.I64(UINT64_MAX - 1ULL));
-            SetIP(u, join_bb);
-            Val* b_phi =
-                EmitPhi(u, u.i64, {{u.I64(0), skip_bb}, {fast_bits, fast_end}},
-                        "num.bits");
-            Val* c_phi =
-                EmitPhi(u, u.i64, {{u.I64(3), skip_bb}, {u.I64(0), fast_end}},
-                        "num.code");
-            dec = DecReg{
-                EmitPhi(u, u.i128, {{zero128, skip_bb}, {fast_v128, fast_end}},
-                        "num.v"),
-                EmitPhi(u, u.i64, {{u.I64(0), skip_bb}, {fast_sc, fast_end}},
-                        "num.sc"),
-                std::nullopt, nullptr, nullptr};
-            failed = child_failed;
-            value = {b_phi, u.Eq(c_phi, u.I64(3)), false};
-            note_uncaught(id, failed);
-            values.push_back({value, failed, dec});
-            continue;
-          }
-          const auto [l_hi, l_lo, l_sc6] = unpack_dec_args(*ldec);
-          const auto [r_hi, r_lo, r_sc6] = unpack_dec_args(*rdec);
-          const BO fb_op = (is_num_cmp && LambScalar::IsDistinct(inst.op))
-                               ? BO::kEquals
-                               : inst.op;
-          const auto opcode = static_cast<uint32_t>(fb_op);
-          const auto kind = inst.kind == kNullIf ? kBinary : inst.kind;
-          const auto tags = static_cast<uint32_t>(kind) | (opcode << 8);
-          const auto signature =
-              FixedSignature(VT::kNumeric, VT::kNumeric,
-                             inst.kind == kNullIf ? VT::kInt64 : inst.type) |
-              (inst.predicate_result ? kPredicateCast : 0U);
-          // fb_bb is reached only when `active` holds (both operands non-NULL).
-          const uint64_t base_meta =
-              uint64_t{tags & 0xffffu} | (uint64_t{signature} << 32);
-          Val* reg_meta = u.Or(u.I64(base_meta), u.Or(u.Shl(l_sc6, u.I64(16)),
-                                                      u.Shl(r_sc6, u.I64(26))));
-          Val* fb_bits = u.I64(0);
-          Val* fb_code = u.I64(0);
-          Val* fb_v128 = zero128;
-          Val* fb_sc = u.I64(0);
-          auto* call = emit_num_reg_call(is_num_arith, reg_meta, l_hi, l_lo,
-                                         r_hi, r_lo, /*cold=*/true);
-          fb_code = Ev(u, call, 1);
-          if (is_num_arith) {
-            const DecReg fb_dec =
-                unpack_ptr_dec(Ev(u, call, 0), fb_code, "num.fb");
-            fb_v128 = fb_dec.i128_val;
-            fb_sc = fb_dec.scale_i64;
-          } else {
-            fb_bits = Ev(u, call, 0);
-          }
-          BB* fb_end = CurBB(u);
-          Br(u, join_bb);
-
-          SetIP(u, join_bb);
-          Val* b_phi = EmitPhi(
-              u, u.i64,
-              {{u.I64(0), skip_bb}, {fast_bits, fast_end}, {fb_bits, fb_end}},
-              "num.bits");
-          Val* c_phi = EmitPhi(
-              u, u.i64,
-              {{u.I64(3), skip_bb}, {u.I64(0), fast_end}, {fb_code, fb_end}},
-              "num.code");
-          if (is_num_arith) {
-            Val* dirty_phi = EmitPhi(u, u.i1,
-                                     {{BFalse(u), skip_bb},
-                                      {BFalse(u), fast_end},
-                                      {BTrue(u), fb_end}},
-                                     "num.dirty");
-            dec = DecReg{
-                EmitPhi(u, u.i128,
-                        {{zero128, skip_bb},
-                         {fast_v128, fast_end},
-                         {fb_v128, fb_end}},
-                        "num.v"),
-                EmitPhi(
-                    u, u.i64,
-                    {{u.I64(0), skip_bb}, {fast_sc, fast_end}, {fb_sc, fb_end}},
-                    "num.sc"),
-                std::nullopt, nullptr, nullptr};
-            mark_arena_dirty(dirty_phi);
-          }
-
-          note_runtime_failure(u.Eq(c_phi, u.I64(2)));
-          failed = u.Or(child_failed, u.Eq(c_phi, u.I64(1)));
-          value = {b_phi, u.Eq(c_phi, u.I64(3)), false};
-          if (is_num_cmp && LambScalar::IsDistinct(inst.op)) {
-            value = EmitDistinctSsa(u, inst.op, left.value, right.value,
-                                    u.Eq(b_phi, u.I64(1)));
-          }
-          if (inst.kind == kNullIf) apply_nullif();
-          note_uncaught(id, failed);
-          values.push_back({value, failed, dec});
-          continue;
-        }
-        const auto opcode =
-            LambScalar::IsCast(inst.kind) ? inst.rhs
-            : inst.kind == kCallBuiltin   ? static_cast<uint32_t>(inst.builtin)
-            : inst.kind == kUnary         ? static_cast<uint32_t>(inst.unary)
-                                          : static_cast<uint32_t>(inst.op);
-        const auto kind = inst.kind == kNullIf ? kBinary : inst.kind;
-        const auto tags = static_cast<uint32_t>(kind) | (opcode << 8);
-        const auto signature =
-            FixedSignature(l_ty, two_args ? r_ty : VT::kNull,
-                           inst.kind == kNullIf ? VT::kInt64 : inst.type) |
-            (inst.predicate_result ? kPredicateCast : 0U);
-        const bool allocates_numeric =
-            inst.kind != kNullIf && inst.type == VT::kNumeric;
-        auto* active = call_active(BFalse(u), child_failed);
-        if (allocates_numeric) mark_arena_dirty(active);
-        Val* l_hi = u.I64(0);
-        Val* l_lo = left.value.bits;
-        Val* l_sc6 = u.I64(0);
-        if (l_ty == VT::kNumeric) {
-          std::tie(l_hi, l_lo, l_sc6) = unpack_dec_args(left.dec);
-        }
-        Val* r_hi = u.I64(0);
-        Val* r_lo = two_args ? right.value.bits : u.I64(0);
-        Val* r_sc6 = u.I64(0);
-        if (two_args && r_ty == VT::kNumeric) {
-          std::tie(r_hi, r_lo, r_sc6) = unpack_dec_args(right.dec);
-        }
-        const uint64_t base_meta =
-            uint64_t{tags & 0xffffu} | (uint64_t{signature} << 32);
-        Val* reg_meta = u.Or(
-            u.I64(base_meta),
-            u.Or(u.Shl(l_sc6, u.I64(16)),
-                 u.Or(u.Shl(r_sc6, u.I64(26)),
-                      u.Or(u.Shl(u.Z64(left.value.is_null), u.I64(24)),
-                           u.Shl(u.Z64(right.value.is_null), u.I64(25))))));
-        auto* res = u.IfElse(
-            active, "numeric_op",
-            [&]() -> Val* {
-              return emit_num_reg_call(allocates_numeric, reg_meta, l_hi, l_lo,
-                                       r_hi, r_lo, /*cold=*/false);
-            },
-            [&] {
-              return allocates_numeric ? ptr_res_const(3) : word_res_const(3);
-            });
-        Val* code = Ev(u, res, 1);
-        if (allocates_numeric) {
-          dec = unpack_ptr_dec(Ev(u, res, 0), code, "numop");
-          value = {u.I64(0), u.Eq(code, u.I64(3)), false};
-        } else {
-          value = {Ev(u, res, 0), u.Eq(code, u.I64(3)),
-                   inst.type == VT::kDouble};
-        }
-        note_runtime_failure(u.Eq(code, u.I64(2)));
-        failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
-        if (inst.kind == kNullIf) apply_nullif();
-        note_uncaught(id, failed);
-        values.push_back({value, failed, dec});
-        continue;
-      }
-      auto apply_div_mod_magic = [&](bool is_mod, uint32_t lid, uint32_t rid,
-                                     const SsaLane& lv, const SsaLane& rv,
-                                     Val* child_f) -> bool {
-        Val* replay = BFalse(u);
-        if (auto magic_res =
-                try_div_mod_magic(is_mod, lid, rid, lv, rv, &failed, &replay)) {
-          pure_replay = u.Or(pure_replay,
-                             u.And(mask_of(id), u.And(u.Not(child_f), replay)));
-          value = *magic_res;
-          failed = u.Or(child_f, failed);
-          return true;
-        }
-        return false;
-      };
-      auto emit_shift_bits = [&](bool is_shl, Val* amt, const SsaLane& lv,
-                                 const SsaLane& rv, Val* child_f) {
-        value = SsaLane{is_shl ? u.Shl(lv.bits, amt) : u.LShr(lv.bits, amt),
-                        u.Or(lv.is_null, rv.is_null)};
-        failed = child_f;
-      };
-      switch (inst.kind) {
-        case kInput: {
-          const auto& in_col = cols[inst.lhs];
-          Val* data = in_col.data;
-          Val* bitmap = in_col.bitmap;
-          if (data == nullptr && in_col.inputs_base != nullptr) {
-            Val* in_arr =
-                in_col.out_slot != SIZE_MAX
-                    ? static_cast<Val*>(load_in(u.ptr, in_col.inputs_base,
-                                                u.I64(4 * in_col.out_slot)))
-                    : in_col.inputs_base;
-            const uint64_t base_slot = uint64_t{in_col.col_idx} * 2;
-            data = load_in(u.ptr, in_arr, u.I64(base_slot));
-            if (!assume_nonnull) {
-              bitmap = load_in(u.ptr, in_arr, u.I64(base_slot + 1));
-            }
-          }
-          Val* hoisted_bm_word = nullptr;
-          if (!assume_nonnull && !blk_bm_words.empty()) {
-            for (const auto& [bm, word] : blk_bm_words) {
-              if (bm == bitmap) {
-                hoisted_bm_word = word;
-                break;
-              }
-            }
-          }
-          Val* in_row = (!col_rows.empty() && inst.lhs < col_rows.size() &&
-                         col_rows[inst.lhs] != nullptr)
-                            ? col_rows[inst.lhs]
-                            : physical;
-          // Compute the address before the NULL test, which would otherwise
-          // give each of its successors a copy to keep live across the calls.
-          Val* slice_ptr = LambScalar::SliceInput(inst.type)
-                               ? Gep(u, u.i8, data,
-                                     u.Mul(in_row, u.I64(sizeof(StringSlice))))
-                               : nullptr;
-          Val* missing =
-              assume_nonnull
-                  ? static_cast<Val*>(BFalse(u))
-                  : (hoisted_bm_word != nullptr
-                         ? Trunc(u,
-                                 u.LShr(hoisted_bm_word,
-                                        u.And(in_row, u.I64(63))),
-                                 u.i1)
-                         : u.IfElse(
-                               IsNullP(u, bitmap), "nulls",
-                               [&] { return BFalse(u); },
-                               [&] {
-                                 return IsNull(bitmap, in_row, in_scope_md,
-                                               all_out_md, dense_inbounds,
-                                               /*rotate=*/in_shared_slice);
-                               }));
-          if (inst.type == VT::kNumeric) {
-            const auto& col = cols[inst.lhs];
-            if (col.decimal.layout == DecimalLayout::kNone) {
-              if (!defer_num_leaf.empty() && defer_num_leaf[id]) {
-                // Defer `TinylambReadNumericLeaf` until its single numeric
-                // arithmetic user so `(lo, hi, sc)` do not spill across `rhs`.
-                value = SsaLane{u.I64(0), missing, false};
-                dec = DecReg{nullptr, nullptr, std::nullopt, nullptr,
-                             nullptr, data,    in_row};
-              } else {
-                auto [lane, dreg] = read_numeric_leaf(data, in_row, missing);
-                value = lane;
-                dec = dreg;
-              }
-            } else {
-              auto guarded_load = [&](const char* tag, Val* zero_v, auto&& ld) {
-                return assume_nonnull
-                           ? ld()
-                           : u.IfElse(call_active(missing, BFalse(u)), tag, ld,
-                                      [&] { return zero_v; });
-              };
-              if (col.decimal.layout == DecimalLayout::kDec64) {
-                Val* lo = guarded_load("dec64.ld", u.I64(0), [&]() -> Val* {
-                  return load_in(u.i64, data, in_row, dense_inbounds);
-                });
-                dec = DecReg{SExt(u, lo, u.i128), u.I64(col.decimal.scale),
-                             col.decimal.scale, lo, nullptr};
-              } else {
-                // Decimal128Bits is {lo @0, hi @8}; load straight to i128.
-                Val* v128 = guarded_load("dec128.ld", zero128, [&]() -> Val* {
-                  Val* base_idx = u.Shl(in_row, u.I64(1));
-                  Val* lo = load_in(u.i64, data, base_idx, dense_inbounds);
-                  Val* hi = load_in(u.i64, data, u.Or(base_idx, u.I64(1)),
-                                    dense_inbounds);
-                  return EmitPackI128(u, lo, hi);
-                });
-                dec = DecReg{v128, u.I64(col.decimal.scale), col.decimal.scale,
-                             nullptr, nullptr};
-              }
-              value = {u.I64(0), missing, false};
-            }
-            break;
-          }
-          if (LambScalar::SliceInput(inst.type)) {
-            // Never load a slice payload
-            // before resolving the input NULL and control-flow masks.
-            static_assert(sizeof(StringSlice) == 16 &&
-                          offsetof(StringSlice, length) == 0);
-            value = {slice_ptr, missing};
-            break;
-          }
-          if (assume_nonnull && inst.type == VT::kDouble && use_opt_facts &&
-              opt && id < opt->facts.size() &&
-              opt->facts[id].range_strength != FS::kNone &&
-              opt->facts[id].double_range.IsFiniteNoNan() &&
-              IsFpRoleInput(program, id)) {
-            auto* ld = load_in(u.b.getDoubleTy(), data, in_row, dense_inbounds);
-            SetNoFpClassNanInfMetadata(ld);
-            value = {BCast(u, ld, u.i64), missing, true};
-          } else {
-            value = {load_in(u.i64, data, in_row, dense_inbounds), missing,
-                     inst.type == VT::kDouble};
-          }
-          break;
-        }
-        case kFrameSlot:
-        case kImm: {
-          const bool is_imm = inst.kind == kImm;
-          if (inst.type == VT::kNumeric) {
-            if (is_imm) {
-              const auto hi =
-                  std::bit_cast<uint64_t>(program.imm_words[inst.lhs]);
-              const auto lo =
-                  std::bit_cast<uint64_t>(program.imm_words[inst.lhs + 1]);
-              const auto sc =
-                  static_cast<uint8_t>(program.imm_words[inst.lhs + 2]);
-              Val* v128 =
-                  llvm::ConstantInt::get(u.i128, llvm::APInt(128, {lo, hi}));
-              const bool fits64 =
-                  static_cast<int64_t>(hi) ==
-                  (static_cast<int64_t>(lo) < 0 ? int64_t{-1} : int64_t{0});
-              dec = DecReg{v128, u.I64(sc), sc, fits64 ? u.I64(lo) : nullptr,
-                           nullptr};
-              value = {u.I64(0), BFalse(u), false};
-              break;
-            }
-            auto* active = call_active(BFalse(u), BFalse(u));
-            Val* v128 = zero128;
-            Val* sc = u.I64(0);
-            Val* bad_active = BFalse(u);
-            if (id < hoisted_num_lits.size() &&
-                hoisted_num_lits[id].i128_val != nullptr) {
-              v128 = hoisted_num_lits[id].i128_val;
-              sc = hoisted_num_lits[id].scale_i64;
-              bad_active = u.And(active, hoisted_num_lits[id].bad_scale);
-            } else {
-              auto* cur_bb = CurBB(u);
-              auto* ld_bb = u.BB(fn, "numeric_lit");
-              auto* done_bb = u.BB(fn, "numeric_lit.m");
-              CBr(u, active, ld_bb, done_bb);
-              SetIP(u, ld_bb);
-              Val* lit_ptr =
-                  (defer_num_lits && lit_out_slot != SIZE_MAX)
-                      ? static_cast<Val*>(load_in(u.ptr, outer->getArg(0),
-                                                  u.I64(4 * lit_out_slot + 1)))
-                      : literals;
-              auto* offset = load_in(u.i64, lit_ptr, u.I64(inst.lhs));
-              auto* body = Gep(u, u.i64, lit_ptr, offset);
-              auto* hi = load_in(u.i64, body, u.I64(0));
-              auto* lo = load_in(u.i64, body, u.I64(1));
-              auto* sc_ld = load_in(u.i64, body, u.I64(2));
-              Val* v_ld = u.Or(u.b.CreateShl(ZExt(u, hi, u.i128), 64),
-                               ZExt(u, lo, u.i128));
-              Val* bad_ld = u.Ult(u.I64(Numeric128::kMaxScale), sc_ld);
-              Br(u, done_bb);
-              SetIP(u, done_bb);
-              v128 = u.Phi2(u.i128, v_ld, ld_bb, zero128, cur_bb);
-              sc = u.Phi2(u.i64, sc_ld, ld_bb, u.I64(0), cur_bb);
-              bad_active = u.Phi2(u.i1, bad_ld, ld_bb, BFalse(u), cur_bb);
-            }
-            // Record kCorrupt on arena only when a bad-scale slot is active.
-            EmitIfThen(
-                u, bad_active, "numeric_lit.bad",
-                [&] {
-                  (void)call_store_numeric_parts(u.I64(0), u.I64(0),
-                                                 u.I64(0xFF));
-                },
-                u.UnlikelyWeights());
-            runtime_failure = u.Or(runtime_failure, bad_active);
-            dec = DecReg{v128, sc, std::nullopt, nullptr, nullptr};
-            value = {u.I64(0), bad_active, false};
-            break;
-          }
-          const auto lit_it =
-              is_imm ? literal_bits.end() : literal_bits.find(inst.lhs);
-          Val* hoisted_lit =
-              lit_it != literal_bits.end() ? lit_it->second : nullptr;
-          if (LambScalar::SliceInput(inst.type)) {
-            Val* body = is_imm ? static_cast<Val*>(imm_str_globals[id])
-                        : hoisted_lit != nullptr
-                            ? hoisted_lit
-                            : Gep(u, u.i64, literals,
-                                  load_in(u.i64, literals, u.I64(inst.lhs)));
-            value = {body, BFalse(u)};
-            if (!meta.empty() && meta[id].NeedsSliceDesc()) {
-              auto* active = call_active(value.is_null, failed);
-              mark_arena_dirty(active);
-              auto* slice = u.IfElse(
-                  active, "literal_slice",
-                  [&]() -> Val* {
-                    // Borrow stores a pointer into `data` for non-inline text,
-                    // so arg 1 must NOT be marked nocapture.
-                    auto* callee = u.DeclareHelper(
-                        "TinylambLiteralSlice", u.ptr, {u.ptr, u.ptr},
-                        arena_alloc_mem, {1}, {0}, false, true);
-                    auto* call =
-                        u.b.CreateCall(callee, {arena_val, value.bits});
-                    TagAlias(call, nullptr, all_out_md);
-                    return call;
-                  },
-                  [&] { return null_ptr; });
-              auto* absent = IsNullP(u, slice);
-              note_runtime_failure(u.And(active, absent));
-              value = {slice, absent};
-            }
-            break;
-          }
-          Val* bits = is_imm ? static_cast<Val*>(u.I64(std::bit_cast<uint64_t>(
-                                   program.imm_words[inst.lhs])))
-                      : hoisted_lit != nullptr
-                          ? hoisted_lit
-                          : load_in(u.i64, literals, u.I64(inst.lhs));
-          value = {bits, BFalse(u), inst.type == VT::kDouble};
-          break;
-        }
-        case kNull:
-          value = {LambScalar::SliceInput(inst.type)
-                       ? llvm::Constant::getNullValue(u.ptr)
-                       : u.I64(0),
-                   BTrue(u), inst.type == VT::kDouble};
-          if (inst.type == VT::kNumeric) {
-            dec = DecReg{zero128, u.I64(0), uint8_t{0}, u.I64(0), nullptr};
-          }
-          break;
-        case kPromoteNumeric:
-        case kCast:
-        case kSafeCast: {
-          const auto& child = values[inst.lhs];
-          const auto& arg = child.value;
-          failed = child.failed;
-          const auto& source = program.code[inst.lhs];
-          if (source.type == VT::kVarChar) {
-            const bool allocates_numeric = inst.type == VT::kNumeric;
-            auto* active = call_active(arg.is_null, failed);
-            const uint32_t target_word =
-                static_cast<uint32_t>(inst.type) | (inst.rhs << 8) |
-                (inst.predicate_result ? kPredicateCast : 0U);
-            if (allocates_numeric) mark_arena_dirty(active);
-            auto* res = u.IfElse(
-                active, allocates_numeric ? "cast_text_num" : "cast_text",
-                [&]() -> Val* {
-                  auto* callee = u.DeclareHelper(
-                      allocates_numeric ? "TinylambCastScalarTextNumeric"
-                                        : "TinylambCastScalarText",
-                      allocates_numeric ? ptr_res_ty : word_res_ty,
-                      {u.ptr, u.i32, u.i32, u.ptr},
-                      allocates_numeric ? arena_alloc_errno_mem
-                                        : write_arg_read_other_mem,
-                      {0}, {0, 3}, false, true);
-                  auto* call = u.b.CreateCall(
-                      callee, {arg.bits, u.I32(raw_literal(inst.lhs)),
-                               u.I32(target_word), arena_val});
-                  TagAlias(call, nullptr, all_out_md);
-                  return call;
-                },
-                [&] {
-                  return allocates_numeric ? ptr_res_const(0)
-                                           : word_res_const(0);
-                });
-            Val* code = Ev(u, res, 1);
-            Val* out_null = u.Or(arg.is_null, u.Eq(code, u.I64(3)));
-            if (allocates_numeric) {
-              dec = unpack_ptr_dec(Ev(u, res, 0), code, "castnum");
-              value = {u.I64(0), out_null, false};
-            } else {
-              value = {Ev(u, res, 0), out_null, inst.type == VT::kDouble};
-            }
-            note_runtime_failure(u.Eq(code, u.I64(2)));
-            auto* invalid = u.Eq(code, u.I64(1));
-            if (inst.kind == kSafeCast)
-              value.is_null = u.Or(value.is_null, invalid);
-            else
-              failed = u.Or(failed, invalid);
-            break;
-          }
-          Val* cast_err = BFalse(u);
-          const ScalarInstFacts* sf =
-              opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
-          date_in_range = inst.type == VT::kDate && sf != nullptr &&
-                          sf->unchecked != FS::kNone;
-          value =
-              EmitFixedCastSsa(u, inst, source, arg, date_in_range, &cast_err);
-          failed = u.Or(failed, cast_err);
-          break;
-        }
-        case kCallBuiltin: {
-          const auto& arg = values[inst.lhs];
-          if (IsIntegerDatePart(inst.builtin)) {
-            const ScalarInstFacts* sf =
-                opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
-            value = EmitDatePartSsa(
-                u, inst.builtin, program.code[inst.lhs].type == VT::kTime,
-                arg.value, sf != nullptr && sf->unchecked != FS::kNone,
-                (uint64_t{program.MaskOf(id)} << 32U) | inst.lhs, civil_cache,
-                &failed);
-            failed = u.Or(arg.failed, failed);
-            break;
-          }
-          if (inst.builtin == SF::kUnixDate &&
-              program.code[inst.lhs].type == VT::kDate) {
-            value = {arg.value.bits, arg.value.is_null, false};
-            failed = arg.failed;
-            break;
-          }
-          if (inst.builtin == SF::kDateFromUnixDate &&
-              program.code[inst.lhs].type == VT::kInt64) {
-            Val* nn = u.Not(arg.value.is_null);
-            Val* oob = u.Or(u.Slt(arg.value.bits, u.I64(U64(kDateMinDays))),
-                            u.Sgt(arg.value.bits, u.I64(U64(kDateMaxDays))));
-            Val* safe =
-                u.Sel(u.Or(arg.value.is_null, oob), u.I64(0), arg.value.bits);
-            value = {safe, arg.value.is_null, false};
-            failed = u.Or(arg.failed, u.And(nn, oob));
-            break;
-          }
-          const uint32_t arg1_id =
-              inst.arity >= 2 ? program.CallArg(id, 1) : 0U;
-          const uint32_t arg2_id =
-              inst.arity == 3 ? program.CallArg(id, 2) : 0U;
-          auto finish_ptr_res = [&](Val* res, Val* child_f) {
-            Val* code = Ev(u, res, 1);
-            failed = note_call_status(code, child_f);
-            Val* ptr = Ev(u, res, 0);
-            if (bail_errors) {
-              // Of the statuses left, 0 has a non-null result and 3 none.
-              value = {ptr, IsNullP(u, ptr)};
-              return;
-            }
-            Val* absent = u.Ne(code, u.I64(0));
-            value = {u.Sel(absent, null_ptr, ptr), absent};
-          };
-          auto call_concat3 = [&](uint32_t i0, uint32_t i1,
-                                  uint32_t i2) -> Val* {
-            const unsigned f3 = (raw_literal(i0) ? 1U : 0U) |
-                                (raw_literal(i1) ? 2U : 0U) |
-                                (raw_literal(i2) ? 4U : 0U);
-            auto* callee =
-                u.DeclareHelper("TinylambConcat3", ptr_res_ty,
-                                {u.ptr, u.i32, u.ptr, u.ptr, u.ptr},
-                                arena_alloc_mem, {2, 3, 4}, {0}, false, true);
-            auto* call = u.b.CreateCall(
-                callee, {arena_val, u.I32(f3), values[i0].value.bits,
-                         values[i1].value.bits, values[i2].value.bits});
-            TagAlias(call, nullptr, all_out_md);
-            return call;
-          };
-          // E12: fuse single-use CONCAT(CONCAT(a, b), c) or N-ary CONCAT (>=3).
-          const bool fused_c3 = !fused_inner_concat.empty() &&
-                                inst.builtin == SF::kConcat &&
-                                inst.arity == 2 && fused_inner_concat[inst.lhs];
-          if (fused_c3 || (inst.builtin == SF::kConcat && inst.arity >= 3)) {
-            vector<uint32_t> cargs;
-            if (fused_c3) {
-              const auto& inner_c = program.code[inst.lhs];
-              cargs = {inner_c.lhs, inner_c.rhs, arg1_id};
-            } else {
-              cargs.reserve(inst.arity);
-              for (uint8_t k = 0; k < inst.arity; ++k)
-                cargs.push_back(program.CallArg(id, k));
-            }
-            Val* miss_n = BFalse(u);
-            Val* fail_n = BFalse(u);
-            for (const uint32_t aid : cargs) {
-              miss_n = u.Or(miss_n, values[aid].value.is_null);
-              fail_n = u.Or(fail_n, values[aid].failed);
-            }
-            auto* act_n = call_active(miss_n, fail_n);
-            mark_arena_dirty(act_n);
-            auto* res_n = u.IfElse(
-                act_n, cargs.size() == 3 ? "concat3" : "concat_n",
-                [&]() -> Val* {
-                  if (cargs.size() == 3) {
-                    return call_concat3(cargs[0], cargs[1], cargs[2]);
-                  }
-                  vector<uint8_t> lf(cargs.size(), 0U);
-                  for (size_t k = 0; k < cargs.size(); ++k)
-                    lf[k] = raw_literal(cargs[k]) ? 1U : 0U;
-                  auto* lf_gv = EmitConstArrayGlobal(
-                      u, "lamb.concat.lf", llvm::ArrayRef<uint8_t>(lf));
-                  llvm::IRBuilder<> eb(&fn->getEntryBlock(),
-                                       fn->getEntryBlock().begin());
-                  auto* ptr_buf = eb.CreateAlloca(
-                      llvm::ArrayType::get(u.ptr, cargs.size()));
-                  ptr_buf->setAlignment(llvm::Align(alignof(void*)));
-                  for (size_t k = 0; k < cargs.size(); ++k) {
-                    u.StoreAt(u.ptr, values[cargs[k]].value.bits, ptr_buf,
-                              u.I64(k), alignof(void*), /*inbounds=*/true);
-                  }
-                  auto* callee = u.DeclareHelper("TinylambConcatN", ptr_res_ty,
-                                                 {u.ptr, u.i32, u.ptr, u.ptr},
-                                                 arena_alloc_mem, {2, 3},
-                                                 {0, 2, 3}, false, true);
-                  auto* call = u.b.CreateCall(
-                      callee, {arena_val, u.I32(inst.arity), lf_gv, ptr_buf});
-                  TagAlias(call, nullptr, all_out_md);
-                  return call;
-                },
-                [&] { return ptr_res_const(3); });
-            finish_ptr_res(res_n, fail_n);
-            break;
-          }
-          if (inst.builtin == SF::kGreatest || inst.builtin == SF::kLeast) {
-            const bool flt_mm = inst.type == VT::kDouble;
-            Val* mm_fail = arg.failed;
-            SsaLane acc = *EmitNumericBuiltin(u, inst.builtin, arg.value,
-                                              nullptr, flt_mm, &failed);
-            for (uint8_t k = 1; k < inst.arity; ++k) {
-              const auto& rk = values[program.CallArg(id, k)];
-              mm_fail = u.Or(mm_fail, rk.failed);
-              acc = *EmitNumericBuiltin(u, inst.builtin, acc, &rk.value, flt_mm,
-                                        &failed);
-            }
-            value = acc;
-            failed = mm_fail;
-            break;
-          }
-          auto* missing_arg = arg.value.is_null;
-          auto* child_failed = arg.failed;
-          if (inst.arity >= 2) {
-            const auto& right = values[arg1_id];
-            if (inst.builtin != SF::kDateTrunc)
-              missing_arg = u.Or(missing_arg, right.value.is_null);
-            child_failed = u.Or(child_failed, right.failed);
-          }
-          const auto* third = inst.arity == 3 ? &values[arg2_id] : nullptr;
-          if (third) {
-            if (inst.builtin != SF::kDateDiff)
-              missing_arg = u.Or(missing_arg, third->value.is_null);
-            child_failed = u.Or(child_failed, third->failed);
-          }
-          if (inst.arity == 2 &&
-              (inst.builtin == SF::kDiv || inst.builtin == SF::kMod) &&
-              apply_div_mod_magic(inst.builtin == SF::kMod, inst.lhs, arg1_id,
-                                  arg.value, values[arg1_id].value,
-                                  child_failed)) {
-            break;
-          }
-          if (inst.arity == 2 && (inst.builtin == SF::kInternalShiftLeft ||
-                                  inst.builtin == SF::kInternalShiftRight)) {
-            if (const auto sh = const_shift_width(program, opt, arg1_id)) {
-              emit_shift_bits(inst.builtin == SF::kInternalShiftLeft,
-                              u.I64(*sh), arg.value, values[arg1_id].value,
-                              child_failed);
-              break;
-            }
-          }
-          if (auto direct = EmitNumericBuiltin(
-                  u, inst.builtin, arg.value,
-                  inst.arity >= 2 ? &values[arg1_id].value : nullptr,
-                  inst.type == VT::kDouble, &failed)) {
-            value = *direct;
-            failed = u.Or(child_failed, failed);
-            break;
-          }
-          auto* active = call_active(missing_arg, child_failed);
-          const auto source = program.code[inst.lhs].type;
-          auto fixed_call = [&] {
-            Val* arena = arena_val;
-            auto* res = u.IfElse(
-                active, "call_builtin",
-                [&]() -> Val* {
-                  uint32_t tag = static_cast<uint32_t>(inst.builtin);
-                  const uint32_t ids[] = {inst.lhs, arg1_id, arg2_id};
-                  Val* words[] = {u.I64(0), u.I64(0), u.I64(0)};
-                  Ty* arg_tys[] = {u.i64, u.i64, u.i64};
-                  llvm::SmallVector<unsigned, 3> ro_args;
-                  llvm::SmallVector<unsigned, 4> nc_args{4};
-                  unsigned ptr_mask = 0;
-                  for (unsigned i = 0; i < inst.arity; ++i) {
-                    const auto& lane = values[ids[i]].value;
-                    words[i] = lane.bits;
-                    if (!LambScalar::SliceInput(program.code[ids[i]].type))
-                      continue;
-                    if (raw_literal(ids[i])) tag |= 1u << (16 + i);
-                    ptr_mask |= 1u << i;
-                    arg_tys[i] = u.ptr;
-                    ro_args.push_back(i + 1u);
-                    nc_args.push_back(i + 1u);
-                    words[i] = u.Sel(lane.is_null, null_ptr, lane.bits);
-                  }
-                  static constexpr const char* kFbNames[8] = {
-                      "TinylambFixedBuiltin",   "TinylambFixedBuiltinP1",
-                      "TinylambFixedBuiltinP2", "TinylambFixedBuiltinP3",
-                      "TinylambFixedBuiltinP4", "TinylambFixedBuiltinP5",
-                      "TinylambFixedBuiltinP6", "TinylambFixedBuiltinP7",
-                  };
-                  auto* callee = u.DeclareHelper(
-                      kFbNames[ptr_mask], word_res_ty,
-                      {u.i64, arg_tys[0], arg_tys[1], arg_tys[2], u.ptr},
-                      write_arg_read_other_mem, ro_args, nc_args, false, true);
-                  const auto second =
-                      inst.arity >= 2 ? program.code[arg1_id].type : VT::kNull;
-                  const auto last =
-                      third ? program.code[arg2_id].type : VT::kNull;
-                  const auto signature =
-                      FixedSignature(source, second, inst.type) |
-                      (static_cast<uint32_t>(last) << 24);
-                  const uint64_t tag_and_sig =
-                      uint64_t{tag} | (uint64_t{signature} << 32);
-                  return u.b.CreateCall(callee, {u.I64(tag_and_sig), words[0],
-                                                 words[1], words[2], arena});
-                },
-                [&] { return word_res_const(3); });
-            auto* code = Ev(u, res, 1);
-            failed = note_call_status(code, child_failed);
-            value = {Ev(u, res, 0), u.Ne(code, u.I64(0)),
-                     inst.type == VT::kDouble};
-          };
-          if (LambScalar::SliceInput(source)) {
-            const unsigned flags =
-                (raw_literal(inst.lhs) ? 1 : 0) |
-                (inst.arity >= 2 && raw_literal(arg1_id) ? 2 : 0) |
-                (source == VT::kBytes ? 4 : 0);
-            if (LambScalar::SliceInput(inst.type)) {
-              const bool text_rhs =
-                  inst.arity >= 2 &&
-                  LambScalar::SliceInput(program.code[arg1_id].type);
-              const bool text_third =
-                  third && LambScalar::SliceInput(program.code[arg2_id].type);
-              const unsigned third_flags = text_third
-                                               ? (raw_literal(arg2_id) ? 16 : 0)
-                                               : (third ? 8 : 0);
-              mark_arena_dirty(active);
-              auto* res = u.IfElse(
-                  active, "text_result",
-                  [&]() -> Val* {
-                    // kConcat/Borrow can return or store pointers derived from
-                    // data/rhs/replacement, so only `arena` (arg 0) is
-                    // nocapture.
-                    auto* callee = u.DeclareHelper(
-                        "TinylambTextResult", ptr_res_ty,
-                        {u.ptr, u.i32, u.i32, u.ptr, u.ptr, u.i64, u.i64,
-                         u.ptr},
-                        arena_alloc_errno_mem, {3, 4, 7}, {0}, false, true);
-                    auto* call = u.b.CreateCall(
-                        callee,
-                        {arena_val, u.I32(static_cast<uint32_t>(inst.builtin)),
-                         u.I32(flags | third_flags), arg.value.bits,
-                         text_rhs ? values[arg1_id].value.bits : null_ptr,
-                         inst.arity >= 2 && !text_rhs
-                             ? values[arg1_id].value.bits
-                             : u.I64(0),
-                         third && !text_third ? third->value.bits : u.I64(0),
-                         text_third ? third->value.bits : null_ptr});
-                    TagAlias(call, nullptr, all_out_md);
-                    return call;
-                  },
-                  [&] { return ptr_res_const(3); });
-              finish_ptr_res(res, child_failed);
-              break;
-            }
-            using enum ScalarFunctionId;
-            const bool byte_length =
-                LambScalar::ByteLength(inst.builtin, source);
-            const bool characters = inst.builtin == kLength ||
-                                    inst.builtin == kCharLength ||
-                                    inst.builtin == kCharacterLength;
-            const bool affix =
-                inst.builtin == kStartsWith || inst.builtin == kEndsWith;
-            if (!byte_length && !characters && !affix &&
-                inst.builtin != kAscii) {
-              fixed_call();
-              break;
-            }
-            auto* result = u.IfElse(
-                active, "slice_builtin",
-                [&]() -> Val* {
-                  auto text = EmitSliceView(u, arg.value.bits, flags & 1);
-                  if (byte_length) return text.length;
-                  if (characters) return EmitCharacterCount(u, text);
-                  if (affix)
-                    return EmitAffixMatch(
-                        u, text,
-                        EmitSliceView(u, values[inst.rhs].value.bits,
-                                      flags & 2),
-                        inst.builtin == kEndsWith);
-                  return u.IfElse(
-                      u.Eq(text.length, u.I64(0)), "ascii.empty",
-                      [&] { return u.I64(0); },
-                      [&]() -> Val* { return u.Z64(u.Load(u.i8, text.data)); });
-                },
-                [&] { return u.I64(0); });
-            value = {result, missing_arg, false};
-            failed = child_failed;
-            if (inst.builtin == kAscii && source != VT::kBytes)
-              failed = u.Or(failed, u.Ult(u.I64(127), result));
-            break;
-          }
-          fixed_call();
-          break;
-        }
-        case kUnary: {
-          const auto& child = values[inst.lhs];
-          const ScalarInstFacts* sf =
-              opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
-          if (!child.value.is_double && inst.unary == UO::kMinus && sf &&
-              sf->unchecked != FS::kNone) {
-            const bool root_nonnull =
-                program.MaskOf(static_cast<uint32_t>(id)) ==
-                    LambScalar::kRootMask &&
-                child.value.is_null == BFalse(u);
-            value = {u.b.CreateSub(u.I64(0), child.value.bits, "",
-                                   /*HasNUW=*/false, root_nonnull),
-                     child.value.is_null, false};
-          } else {
-            value =
-                child.value.is_double
-                    ? EmitUnaryDoubleSsa(u, inst.unary, child.value)
-                    : EmitUnarySsa(u, inst.unary, child.value, true, &failed);
-          }
-          failed = u.Or(child.failed, failed);
-          break;
-        }
-        case kDerivedFrame:
-          values.push_back({{u.I64(0), BFalse(u)}, BFalse(u)});
-          continue;
-        case kMask: {
-          if (!mask_vals.empty()) {
-            const auto& src = values[inst.lhs];
-            mask_vals[id] =
-                u.And(mask_of(id),
-                      EmitMaskCond(u, inst.GetMaskOp(), src.value, src.failed));
-          }
-          values.push_back({{u.I64(0), BFalse(u)}, BFalse(u)});
-          continue;
-        }
-        case kCheckBool: {
-          const auto& input = values[inst.lhs];
-          failed = u.Or(input.failed, EmitNonBool(u, input.value));
-          // Keep the failure on this child. A skipped right operand must
-          // not fail the parent's eager validation of its value bits.
-          value = {u.And(input.value.bits, u.I64(1)), input.value.is_null};
-          break;
-        }
-        case kEmptyIn:
-          value = {u.I64(0), BFalse(u)};
-          failed = values[inst.lhs].failed;
-          break;
-        case kInSet: {
-          const auto& child = values[inst.lhs];
-          const auto& db = derived.at(LambScalar::DerivedUseKey(
-              LambScalar::DerivedKind::kInSetDesc, inst.rhs));
-          Val* set = db.w0;
-          Val* err_tag = db.w1;
-          Val* view = db.in_view;
-          const bool is_str = program.code[inst.lhs].type == VT::kVarChar;
-          auto* hit = u.IfElse(
-              call_active(child.value.is_null, child.failed), "probe_in",
-              [&]() -> Val* {
-                Val* probe_set =
-                    set ? set : load_in(u.ptr, literals, u.I64(db.lazy_off));
-                BB* bad_bb = nullptr;
-                BB* join_bb = nullptr;
-                if (!derived_err_free) {
-                  Val* probe_err = err_tag ? err_tag
-                                           : load_in(u.i64, literals,
-                                                     u.I64(db.lazy_off + 1));
-                  auto* bad =
-                      u.Or(u.Ne(probe_err, u.I64(0)), IsNullP(u, probe_set));
-                  bad_bb = u.BB(fn, "probe_in.replay");
-                  auto* ok_bb = u.BB(fn, "probe_in.ok");
-                  join_bb = u.BB(fn, "probe_in.m");
-                  CBr(u, bad, bad_bb, ok_bb, u.UnlikelyWeights());
-                  SetIP(u, bad_bb);
-                  Br(u, join_bb);
-                  SetIP(u, ok_bb);
-                }
-                auto call_probe = [&]() -> Val* {
-                  if (is_str) {
-                    auto* callee = u.DeclareHelper(
-                        "TinylambProbeInSlice", u.i64, {u.ptr, u.ptr},
-                        read_all_mem, {0, 1}, {0, 1}, /*no_sync_no_free=*/true,
-                        /*preserve_most=*/true);
-                    return u.b.CreateCall(callee,
-                                          {probe_set, child.value.bits});
-                  }
-                  auto* callee = u.DeclareHelper(
-                      "TinylambProbeIn", u.i64, {u.ptr, u.i64}, read_all_mem,
-                      {0}, {0}, /*no_sync_no_free=*/true,
-                      /*preserve_most=*/true);
-                  return u.b.CreateCall(callee, {probe_set, child.value.bits});
-                };
-                Val* res = nullptr;
-                if (view == nullptr) {
-                  res = call_probe();
-                } else {
-                  const InViewIr in{u, fn, view};
-                  using IV = CompiledInPhysicalView;
-                  Val* x = child.value.bits;
-                  Val* miss = u.Sel(in.HasNull(), u.I64(UINT64_MAX), u.I64(0));
-                  auto result = [&](Val* found) {
-                    return u.Sel(found, u.I64(1), miss);
-                  };
-                  if (is_str) {
-                    res = in.Dispatch(
-                        {{IV::kInlineSmallStr,
-                          [&] {
-                            Val* len = u.Z64(u.Load(u.i32, x));
-                            Val* prefix =
-                                Gep(u, u.i8, x,
-                                    u.I64(offsetof(StringSlice, prefix)));
-                            return result(
-                                in.SmallStrings(len, u.Load(u.i64, prefix, 1)));
-                          }}},
-                        call_probe);
-                  } else {
-                    // Integer / DATE physical tiers (E9).
-                    auto load_word = [&](Val* words, Val* index, Val* ok) {
-                      return u.IfElse(
-                          ok, "pin.bs",
-                          [&]() -> Val* {
-                            return u.LoadAt(u.i64, words, index);
-                          },
-                          [&]() -> Val* { return u.I64(0); });
-                    };
-                    res = in.Dispatch(
-                        {{IV::kInlineInt,
-                          [&] { return result(in.InlineInts(x)); }},
-                         {IV::kMask64, [&] { return result(in.Mask64(x)); }},
-                         {IV::kBitset,
-                          [&] { return result(in.Bitset(x, load_word)); }},
-                         {IV::kIntHash, [&] { return result(in.IntHash(x)); }}},
-                        call_probe);
-                  }
-                }
-                if (derived_err_free) return res;
-                BB* ok_end = CurBB(u);
-                Br(u, join_bb);
-                SetIP(u, join_bb);
-                return u.Phi2(u.i64, u.I64(2), bad_bb, res, ok_end);
-              },
-              [&] { return u.I64(UINT64_MAX); });
-          if (!derived_err_free) {
-            note_runtime_failure(u.Eq(hit, u.I64(2)));
-          }
-          value = {u.Z64(u.Eq(hit, u.I64(1))), u.Eq(hit, u.I64(UINT64_MAX))};
-          failed = child.failed;
-          break;
-        }
-        case kIsError:
-          value = {u.Z64(values[inst.lhs].failed), BFalse(u), false};
-          break;
-        case kNullIfError: {
-          const auto& input = values[inst.lhs];
-          value = input.value;
-          value.is_null = u.Or(value.is_null, input.failed);
-          dec = input.dec;
-          break;
-        }
-        case kInRange: {
-          const auto& xv = values[inst.lhs].value;
-          const auto& lov = values[program.InRangeLo(id)].value;
-          const auto& hiv = values[program.InRangeHi(id)].value;
-          Val* in_rng = EmitInRangeCmp(u, xv.bits, lov.bits, hiv.bits,
-                                       inst.InRangeFlags(), u.I64(1));
-          value = SsaLane{u.Z64(in_rng), xv.is_null};
-          failed = values[inst.lhs].failed;
-          break;
-        }
-        case kCaseLut: {
-          value = EmitCaseLut(u, program.DecodeCaseLut(inst),
-                              values[inst.lhs].value);
-          failed = values[inst.lhs].failed;
-          break;
-        }
-        case kIfError:
-        case kSelect:
-        case kCoalesce: {
-          const auto& lhs = values[inst.lhs];
-          const bool select = inst.kind == kSelect;
-          const bool recover = inst.kind == kIfError;
-          const auto& yes = select ? values[program.SelectThen(id)] : lhs;
-          const auto& no =
-              select ? values[program.SelectElse(id)] : values[inst.rhs];
-          auto* take = u.Not(recover ? lhs.failed : lhs.value.is_null);
-          if (select) take = u.And(take, u.Ne(lhs.value.bits, u.I64(0)));
-          const bool floating = inst.type == VT::kDouble;
-          auto bits = [&](const SsaLane& arm) {
-            return floating && !arm.is_double
-                       ? BCast(u, EmitLaneToF64(u, arm), u.i64)
-                       : arm.bits;
-          };
-          if (inst.type == VT::kNumeric) {
-            Val* yv = yes.dec.i128_val ? yes.dec.i128_val : zero128;
-            Val* nv = no.dec.i128_val ? no.dec.i128_val : zero128;
-            Val* ys = yes.dec.scale_i64 ? yes.dec.scale_i64 : u.I64(0);
-            Val* ns = no.dec.scale_i64 ? no.dec.scale_i64 : u.I64(0);
-            const bool same_sc = yes.dec.static_scale.has_value() &&
-                                 no.dec.static_scale.has_value() &&
-                                 *yes.dec.static_scale == *no.dec.static_scale;
-            Val* shared_ptr =
-                (yes.dec.arena_ptr && no.dec.arena_ptr)
-                    ? u.Sel(take, yes.dec.arena_ptr, no.dec.arena_ptr)
-                    : nullptr;
-            dec = DecReg{u.Sel(take, yv, nv), u.Sel(take, ys, ns),
-                         same_sc ? yes.dec.static_scale : std::nullopt,
-                         (yes.dec.i64_val && no.dec.i64_val)
-                             ? u.Sel(take, yes.dec.i64_val, no.dec.i64_val)
-                             : nullptr,
-                         shared_ptr};
-            value = {u.I64(0), u.Sel(take, yes.value.is_null, no.value.is_null),
-                     false};
-          } else {
-            value = {u.Sel(take, bits(yes.value), bits(no.value)),
-                     u.Sel(take, yes.value.is_null, no.value.is_null),
-                     floating};
-          }
-          // IFERROR alone consumes a failure in its first argument.
-          failed = recover
-                       ? u.And(lhs.failed, no.failed)
-                       : u.Or(lhs.failed, u.Sel(take, yes.failed, no.failed));
-          break;
-        }
-        case kNullIf:
-        case kBinary: {
-          const auto& lhs = values[inst.lhs].value;
-          const auto& rhs = values[inst.rhs].value;
-          if (LambScalar::SliceInput(program.code[inst.lhs].type)) {
-            auto* missing = u.Or(lhs.is_null, rhs.is_null);
-            auto* child_failed =
-                u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
-            auto* active = call_active(missing, child_failed);
-            const unsigned mask = (raw_literal(inst.lhs) ? 1 : 0) |
-                                  (raw_literal(inst.rhs) ? 2 : 0);
-            const bool distinct = LambScalar::IsDistinct(inst.op);
-            const auto compare = distinct ? BO::kEquals : inst.op;
-            auto runtime_compare_op = [&](BO cmp_op) -> Val* {
-              // LIKE/NOT LIKE reaches EscapedLikeMatch, which reads an atomic
-              // flag, mutates a thread_local pattern cache, and may allocate
-              // (potentially setting errno on OOM before catching). Plain
-              // relational comparisons call EvalOrdered on string_views only.
-              const bool is_ord =
-                  IsComparison(cmp_op) && !LambScalar::IsLike(cmp_op);
-              const auto cmp_mem =
-                  is_ord ? HelperMemoryEffects(MR::Ref, MR::Ref)
-                         : HelperMemoryEffects(MR::Ref, MR::Ref, MR::ModRef,
-                                               MR::ModRef);
-              auto* callee = u.DeclareHelper(
-                  is_ord ? "TinylambCompareTextOrd" : "TinylambCompareText",
-                  u.i64, {u.i32, u.ptr, u.ptr}, cmp_mem, {1, 2}, {1, 2},
-                  /*no_sync_no_free=*/is_ord, /*preserve_most=*/true);
-              const uint32_t op_and_mask =
-                  (static_cast<uint32_t>(cmp_op) & 0xffffu) | (mask << 16);
-              return u.b.CreateCall(callee,
-                                    {u.I32(op_and_mask), lhs.bits, rhs.bits});
-            };
-            auto runtime_compare = [&]() -> Val* {
-              return runtime_compare_op(compare);
-            };
-            auto runtime_compare_pos = [&]() -> Val* {
-              return runtime_compare_op(BO::kLike);
-            };
-            using DK = LambScalar::DerivedKind;
-            Val* like_length = nullptr;
-            Val* like_err = nullptr;
-            if (inline_like_desc && literal_like(program, inst)) {
-              if (auto it = derived.find(LambScalar::DerivedUseKey(
-                      DK::kLikeDesc, program.code[inst.rhs].lhs));
-                  it != derived.end()) {
-                like_length = it->second.w0;
-                like_err = it->second.w1;
-              }
-            }
-            // EmitStage only binds Collation::kNone, non-JSON, non-interval
-            // VARCHAR slices (enforced by BindStageInputs / high_program).
-            // LIKE/NOT LIKE and stages with >= 3 VARCHAR comparisons (which set
-            // `inline_str_cmp = false` to bound CFG/register pressure) call
-            // TinylambCompareText.
-            const bool direct_slice_cmp =
-                program.code[inst.lhs].type == VT::kBytes ||
-                (inline_str_cmp && !LambScalar::IsLike(compare));
-            auto* result = u.IfElse(
-                active, "compare_text",
-                [&]() -> Val* {
-                  if (direct_slice_cmp) {
-                    const auto& ri = program.code[inst.rhs];
-                    if (opt != nullptr && inst.kind == kBinary &&
-                        (compare == BO::kEquals || compare == BO::kNotEquals) &&
-                        ri.kind == kImm &&
-                        ClassifySliceLen(ri.rhs) != SliceLenClass::kLong &&
-                        LambScalar::SliceInput(ri.type)) {
-                      return EmitFixedLenBytesEq(
-                          u, EmitSliceView(u, lhs.bits, mask & 1),
-                          program.ImmText(program.code[inst.rhs]),
-                          compare == BO::kNotEquals);
-                    }
-                    Val* cmp_lhs = lhs.bits;
-                    Val* cmp_rhs = rhs.bits;
-                    Val* lhs_ext = nullptr;
-                    Val* rhs_ext = nullptr;
-                    unsigned cmp_mask = mask;
-                    auto try_hdr = [&](uint32_t operand, unsigned bit,
-                                       Val*& ptr, Val*& ext_base) {
-                      if ((cmp_mask & bit) &&
-                          program.code[operand].kind == kFrameSlot) {
-                        if (auto it = derived.find(LambScalar::DerivedUseKey(
-                                DK::kSliceHeader8, program.code[operand].lhs));
-                            it != derived.end()) {
-                          ptr = it->second.w0;
-                          ext_base = it->second.w1;
-                          cmp_mask &= ~bit;
-                        }
-                      }
-                    };
-                    try_hdr(inst.lhs, 1U, cmp_lhs, lhs_ext);
-                    try_hdr(inst.rhs, 2U, cmp_rhs, rhs_ext);
-                    if (cmp_mask == 0)
-                      return EmitStringSliceComparison(
-                          u, compare, cmp_lhs, cmp_rhs, lhs_ext, rhs_ext);
-                    return EmitBytesComparison(
-                        u, compare, EmitSliceView(u, lhs.bits, mask & 1),
-                        EmitSliceView(u, rhs.bits, mask & 2));
-                  }
-                  if (!like_length) return runtime_compare();
-                  Val* like_kind = u.And(
-                      u.LShr(like_err, u.I64(kLikeDescKindShift)), u.I64(3));
-                  BB* err_bb = nullptr;
-                  BB* join_bb = nullptr;
-                  Val* err_code = nullptr;
-                  if (!derived_err_free) {
-                    Val* like_err_tag = u.And(like_err, u.I64(3));
-                    err_bb = u.BB(fn, "like.err");
-                    auto* ok_bb = u.BB(fn, "like.ok");
-                    join_bb = u.BB(fn, "like.m");
-                    CBr(u, u.Ne(like_err_tag, u.I64(0)), err_bb, ok_bb,
-                        u.UnlikelyWeights());
-                    SetIP(u, err_bb);
-                    err_code = u.Sel(
-                        u.Eq(like_err_tag, u.I64(LambScalar::kDerivedErrSql)),
-                        u.I64(3), u.I64(2));
-                    Br(u, join_bb);
-                    SetIP(u, ok_bb);
-                  }
-                  Val* ok_val = u.IfElse(
-                      u.Eq(like_length, u.I64(UINT64_MAX)), "like.runtime",
-                      runtime_compare, [&]() -> Val* {
-                        auto text = EmitSliceView(u, lhs.bits, mask & 1);
-                        auto pattern = EmitSliceView(u, rhs.bits, mask & 2);
-                        auto* ep_bb = u.BB(fn, "like.ep");
-                        auto* suf_bb = u.BB(fn, "like.suf");
-                        auto* cnt_bb = u.BB(fn, "like.cnt");
-                        auto* aff_bb = u.BB(fn, "like.aff");
-                        auto* lk_done = u.BB(fn, "like.kdone");
-                        auto* sw = u.b.CreateSwitch(like_kind, ep_bb, 3);
-                        sw->addCase(u.I64(kLikeDescKindSuffix), suf_bb);
-                        sw->addCase(u.I64(kLikeDescKindContains), cnt_bb);
-                        sw->addCase(u.I64(kLikeDescKindAffix), aff_bb);
-                        auto* kphi =
-                            llvm::PHINode::Create(u.i64, 4, "like.h", lk_done);
-                        auto emit_arm = [&](BB* arm, auto&& body) {
-                          SetIP(u, arm);
-                          Val* hv = body();
-                          kphi->addIncoming(hv, CurBB(u));
-                          Br(u, lk_done);
-                        };
-                        emit_arm(ep_bb, [&] {
-                          return EmitAffixMatch(
-                              u, text, {like_length, pattern.data}, false,
-                              u.Eq(like_length, pattern.length));
-                        });
-                        emit_arm(suf_bb, [&] {
-                          Val* suf_data =
-                              Gep(u, u.i8, pattern.data,
-                                  u.Sub(pattern.length, like_length));
-                          return EmitAffixMatch(u, text,
-                                                {like_length, suf_data}, true);
-                        });
-                        emit_arm(cnt_bb, [&] {
-                          auto byte = [&](unsigned sh) {
-                            return u.And(u.LShr(like_err, u.I64(sh)),
-                                         u.I64(0xFF));
-                          };
-                          Val *b0 = byte(16), *b1 = byte(24), *od = byte(32);
-                          Val* is_ascii_lit = u.Ne(
-                              u.And(like_err, u.I64(kLikeDescAsciiLiteral)),
-                              u.I64(0));
-                          return u.IfElse(
-                              is_ascii_lit, "like.cnt.ascii",
-                              [&]() -> Val* {
-                                Val* lo = u.LShr(
-                                    like_err, u.I64(kLikeDescContainsOffShift));
-                                Val* non_ascii = nullptr;
-                                Val* fast = EmitContainsExactMatch(
-                                    u, text,
-                                    {like_length,
-                                     Gep(u, u.i8, pattern.data, lo)},
-                                    b0, b1, od, &non_ascii);
-                                return u.IfElse(non_ascii, "like.cnt.utf8",
-                                                runtime_compare_pos,
-                                                [&] { return fast; });
-                              },
-                              [&]() -> Val* {
-                                Val* cand = EmitRare2ByteContainsPrefilter(
-                                    u, text, b0, b1, od, like_length);
-                                return u.IfElse(u.Ne(cand, u.I64(0)),
-                                                "like.cnt.exact",
-                                                runtime_compare_pos,
-                                                [&] { return u.I64(0); });
-                              });
-                        });
-                        emit_arm(aff_bb, [&] {
-                          Val* hlen = u.And(like_length, u.I64(0xFFFFFFFFULL));
-                          Val* tlen = u.LShr(like_length, u.I64(32));
-                          Val* both_ok = u.IfElse(
-                              Uge(u, text.length, u.Add(hlen, tlen)),
-                              "like.aff.ht",
-                              [&]() -> Val* {
-                                Val* hhit = EmitAffixMatch(
-                                    u, text, {hlen, pattern.data}, false);
-                                return u.IfElse(
-                                    u.Ne(hhit, u.I64(0)), "like.aff.t",
-                                    [&]() -> Val* {
-                                      return EmitAffixMatch(
-                                          u, text,
-                                          {tlen,
-                                           Gep(u, u.i8, pattern.data,
-                                               u.Sub(pattern.length, tlen))},
-                                          true);
-                                    },
-                                    [&] { return u.I64(0); });
-                              },
-                              [&] { return u.I64(0); });
-                          Val* has_int = u.Ne(
-                              u.And(like_err, u.I64(kLikeDescAffixHasInterior)),
-                              u.I64(0));
-                          return u.IfElse(
-                              u.And(u.Ne(both_ok, u.I64(0)), has_int),
-                              "like.aff.int", runtime_compare_pos,
-                              [&] { return both_ok; });
-                        });
-
-                        SetIP(u, lk_done);
-                        return compare == BO::kNotLike
-                                   ? u.Sel(u.Ult(kphi, u.I64(2)),
-                                           u.Xor(kphi, u.I64(1)), kphi)
-                                   : static_cast<Val*>(kphi);
-                      });
-                  if (derived_err_free) return ok_val;
-                  BB* ok_end = CurBB(u);
-                  Br(u, join_bb);
-                  SetIP(u, join_bb);
-                  return u.Phi2(u.i64, err_code, err_bb, ok_val, ok_end);
-                },
-                [&] { return u.I64(0); });
-            if (direct_slice_cmp) {
-              // Direct bytewise comparison is total and only returns 0 or 1.
-              failed = child_failed;
-            } else {
-              // Only LIKE can fail with a SQL error (3).
-              const bool total =
-                  IsComparison(compare) && !LambScalar::IsLike(compare);
-              note_runtime_failure(total ? u.Ult(u.I64(1), result)
-                                         : u.Eq(result, u.I64(2)));
-              failed = total ? child_failed
-                             : u.Or(child_failed, u.Eq(result, u.I64(3)));
-            }
-            value = distinct ? EmitDistinctSsa(u, inst.op, lhs, rhs,
-                                               u.Eq(result, u.I64(1)))
-                             : SsaLane{u.And(result, u.I64(1)), missing};
-            break;
-          }
-          if (inst.op == BO::kShiftLeft || inst.op == BO::kShiftRight) {
-            Val* cf = u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
-            const auto sh = const_shift_width(program, opt, inst.rhs);
-            const ScalarInstFacts* sh_sf =
-                opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
-            if (sh || (sh_sf && sh_sf->unchecked != FS::kNone)) {
-              emit_shift_bits(inst.op == BO::kShiftLeft,
-                              sh ? static_cast<Val*>(u.I64(*sh))
-                                 : u.And(rhs.bits, u.I64(63)),
-                              lhs, rhs, cf);
-              break;
-            }
-          }
-          if (inst.op == BO::kModulo &&
-              apply_div_mod_magic(
-                  /*is_mod=*/true, inst.lhs, inst.rhs, lhs, rhs,
-                  u.Or(values[inst.lhs].failed, values[inst.rhs].failed))) {
-            break;
-          }
-          const bool floating =
-              inst.type == VT::kDouble || lhs.is_double || rhs.is_double;
-          const ScalarInstFacts* sf =
-              opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
-          // Emit poison-safe `nsw` (skipping *.with.overflow) only on unmasked
-          // kRootMask lanes with proven non-NULL, non-overflowing operand
-          // ranges (M3; stripped in Tier D).
-          const bool root_nonnull = program.MaskOf(static_cast<uint32_t>(id)) ==
-                                        LambScalar::kRootMask &&
-                                    lhs.is_null == BFalse(u) &&
-                                    rhs.is_null == BFalse(u);
-          bool handled_arith = false;
-          if (!floating && (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
-                            inst.op == BO::kMultiply)) {
-            optional<Proven<IntRange>> proven;
-            if (root_nonnull && values[inst.lhs].range &&
-                values[inst.rhs].range) {
-              const IntRange& lr = values[inst.lhs].range->value;
-              const IntRange& rr = values[inst.rhs].range->value;
-              const CheckedIntRange cr =
-                  inst.op == BO::kAdd        ? IntRange::Add(lr, rr)
-                  : inst.op == BO::kSubtract ? IntRange::Sub(lr, rr)
-                                             : IntRange::Mul(lr, rr);
-              if (cr.overflow_free && !cr.is_empty)
-                proven = Proven<IntRange>{IntRange::FromChecked(cr)};
-            }
-            if (proven || (sf && sf->unchecked != FS::kNone)) {
-              Val* res =
-                  inst.op == BO::kAdd
-                      ? u.b.CreateAdd(lhs.bits, rhs.bits, "", /*HasNUW=*/false,
-                                      /*HasNSW=*/root_nonnull)
-                  : inst.op == BO::kSubtract
-                      ? u.b.CreateSub(lhs.bits, rhs.bits, "", /*HasNUW=*/false,
-                                      /*HasNSW=*/root_nonnull)
-                      : u.b.CreateMul(lhs.bits, rhs.bits, "", /*HasNUW=*/false,
-                                      /*HasNSW=*/root_nonnull);
-              value = SsaLane{res, u.Or(lhs.is_null, rhs.is_null)};
-              range = proven;
-              handled_arith = true;
-              if (inst.type == VT::kDate &&
-                  ((proven &&
-                    proven->value.Within(kDateMinDays, kDateMaxDays)) ||
-                   (sf && sf->date_range_check_free != FS::kNone))) {
-                date_in_range = true;
-              }
-            }
-          }
-          if (!handled_arith) {
-            const bool dbl_unchecked =
-                floating && sf != nullptr && sf->unchecked != FS::kNone;
-            value = floating ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs,
-                                                   &failed, dbl_unchecked)
-                             : EmitBinarySsa(u, inst.op, lhs, rhs, {}, &failed);
-          }
-          if (inst.type == VT::kDate && !date_in_range) {
-            // A day offset may fit in i64 but exceed the DATE domain.
-            // Record the error before normalizing the payload below.
-            auto* outside = u.Or(u.Slt(value.bits, u.I64(U64(kDateMinDays))),
-                                 u.Sgt(value.bits, u.I64(U64(kDateMaxDays))));
-            failed = u.Or(failed, u.And(u.Not(value.is_null), outside));
-          }
-          auto* right_error = values[inst.rhs].failed;
-          if (LambScalar::IsLogical(inst.op)) {
-            // NeedsBooleanRight: NULL on the left still evaluates the
-            // right subtree. Suppress errors only on short-circuited lanes.
-            auto* active = u.Or(lhs.is_null, inst.op == BO::kAnd
-                                                 ? u.Ne(lhs.bits, u.I64(0))
-                                                 : u.Eq(lhs.bits, u.I64(0)));
-            right_error = u.And(active, right_error);
-          }
-          failed = u.Or(failed, u.Or(values[inst.lhs].failed, right_error));
-          break;
-        }
-      }
-      // Lanes cross instructions as i64 words in this scalar evaluator.
-      if (value.bits != nullptr && value.bits->getType()->isDoubleTy()) {
-        value.bits = BCast(u, value.bits, u.i64);
-      }
-      if (inst.kind == kNullIf) apply_nullif();
-      // Match Value::DateFromDays for both literal
-      // bindings and raw column words before comparing signed day counts.
-      if (inst.type == VT::kDate) {
-        const ScalarInstFacts* sf =
-            opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
-        const bool skip_clamp =
-            date_in_range || (sf && sf->date_clamp_redundant != FS::kNone);
-        if (!skip_clamp) {
-          auto* lo = u.I64(U64(kDateMinDays));
-          auto* hi = u.I64(U64(kDateMaxDays));
-          value.bits = u.Sel(u.Slt(value.bits, lo), lo,
-                             u.Sel(u.Sgt(value.bits, hi), hi, value.bits));
-        }
-        if (value.is_null == BFalse(u) && !range)
-          range =
-              Proven<IntRange>{IntRange::Bounded(kDateMinDays, kDateMaxDays)};
-      } else if (value.is_null == BFalse(u) && !range) {
-        if (inst.kind == kImm && inst.type == VT::kInt64) {
-          const int64_t v = program.imm_words[inst.lhs];
-          range = Proven<IntRange>{IntRange::Singleton(v)};
-        } else if (inst.kind == kCallBuiltin && inst.builtin == SF::kBitCount) {
-          range = Proven<IntRange>{IntRange::Bounded(0, 64)};
-        }
-      }
-      note_uncaught(id, failed);
-      values.push_back({value, failed, dec, range});
-    }
-    // The preheader computes facts only. A rejected row must never
-    // observe an overflow in its projection.
-    if (!hoist.empty()) return values;
-    // Invalid non-NULL input codes invalidate the slice independently of
-    // short-circuit suppression of arithmetic errors inside the predicate.
-    Val* sql_failed = BFalse(u);
-    if (program.outputs.empty()) {
-      sql_failed = values.back().failed;
-    } else if (!only_roots.empty()) {
-      for (const size_t ri : only_roots)
-        sql_failed = u.Or(sql_failed, values[program.outputs[ri]].failed);
-    } else {
-      for (const uint32_t root : program.outputs)
-        sql_failed = u.Or(sql_failed, values[root].failed);
-    }
-    auto* row_failed = u.Or(u.Or(runtime_failure, pure_replay), sql_failed);
-    // Sink the error barrier out of the loop only for pure, replayable stages
-    // with no fatal runtime_failure channel (S6). Callers discard all output
-    // on UINT64_MAX and replay sequentially for exact first-error order.
-    if (err_io && runtime_failure == BFalse(u)) {
-      *err_io = u.Or(*err_io, row_failed);
-      return values;
-    }
-    EmitBailIf(fn, row_failed, overflow, "valid");
-    return values;
-  };
-  auto precompute = [&](const LambScalar& program, Val* literals,
-                        const StageOptResult* opt,
-                        span<const uint8_t> needed = {}) {
-    auto mask = program.InvariantMask();
-    if (!mask.empty() && !needed.empty()) {
-      for (size_t id = 0; id < mask.size() && id < needed.size(); ++id) {
-        if (needed[id] == 0U) mask[id] = 0U;
-      }
-    }
-    return !mask.empty()
-               ? evaluate(program, {}, literals, empty_derived, {}, {}, nullptr,
-                          {}, mask, {}, {}, nullptr, nullptr, false, false, opt)
-               : vector<Checked>{};
-  };
   const auto filter_cache =
-      filter ? precompute(*filter, filter_literals,
-                          use_opt_facts ? &filter_opt : nullptr)
-             : vector<Checked>{};
-  // A predicate over literals only is decided once in the preheader: branch
-  // around the loop instead of testing it per row, so a rejecting predicate
-  // never leaves an empty induction-only loop behind.
+      filter ? senv.PrecomputeScalar(*filter, filter_literals,
+                                     use_opt_facts ? &filter_opt : nullptr)
+             : std::vector<SsaExprVal>{};
   const bool invariant_filter =
       filter != nullptr &&
       filter->InvariantMask().size() == filter->code.size() &&
-      filter_cache.back().failed == BFalse(u);
-  vector<vector<Checked>> precomputed;
+      IsConstFalse(b.Program(), filter_cache.back().failed);
+  std::vector<std::vector<SsaExprVal>> precomputed;
+  precomputed.reserve(programs.size());
   for (size_t i = 0; i < programs.size(); ++i) {
-    const span<const uint8_t> needed = needed_of(i);
-    precomputed.push_back(precompute(*programs[i], bindings[i].literals,
-                                     use_opt_facts ? &proj_opts[i] : nullptr,
-                                     needed));
+    precomputed.push_back(senv.PrecomputeScalar(
+        *programs[i], bindings[i].literals,
+        use_opt_facts ? &proj_opts[i] : nullptr, needed_of(i)));
   }
-  // Only fixed-width results can release intermediates before publication.
+
   const bool reuse = ((filter && filter->NeedsArena()) ||
                       std::ranges::any_of(
                           programs, [](auto* p) { return p->NeedsArena(); })) &&
                      std::ranges::none_of(
                          programs, [](auto* p) { return p->BorrowsOutput(); });
-  auto load_out_word = [&](const Binding& dest, size_t word) -> Val* {
-    auto* ld = dest.desc != nullptr
-                   ? u.LoadAt(u.ptr, dest.desc, u.I64(word))
-                   : u.LoadAt(u.ptr, outer->getArg(0),
-                              u.I64(4 * dest.output_idx + word));
-    TagAlias(ld, in_scope_md, all_out_md);
-    return ld;
+
+  auto get_out_values = [&](const ScalarOutBinding& dest) -> SsaValueId {
+    if (dest.values != kInvalidSsaValue) return dest.values;
+    return b.LoadAt(outputs_arg,
+                    b.ConstI64(static_cast<int64_t>(4 * dest.output_idx + 2U)),
+                    SsaType::Ptr(dest.val_a));
   };
-  auto get_out_values = [&](const Binding& dest) -> Val* {
-    return dest.values != nullptr ? dest.values : load_out_word(dest, 2);
+  auto get_out_nulls = [&](const ScalarOutBinding& dest) -> SsaValueId {
+    if (dest.nulls != kInvalidSsaValue) return dest.nulls;
+    return b.LoadAt(outputs_arg,
+                    b.ConstI64(static_cast<int64_t>(4 * dest.output_idx + 3U)),
+                    SsaType::Ptr(dest.null_a));
   };
-  auto get_out_nulls = [&](const Binding& dest) -> Val* {
-    return dest.nulls != nullptr ? dest.nulls : load_out_word(dest, 3);
+  auto store_null_word = [&](SsaValueId word, const ScalarOutBinding& dest,
+                             SsaValueId word_idx) {
+    b.StoreAt(get_out_nulls(dest), word_idx, word, alignof(uint64_t));
   };
-  // C9: write-only u64 register accumulation for output null bitmaps (zero
-  // per-row/per-vector bitmap loads or RMW branches; 1 store per 64 rows).
-  auto store_null_word = [&](Val* word, const Binding& dest, Val* word_idx) {
-    auto* st = u.StoreAt(u.i64, word, get_out_nulls(dest), word_idx,
-                         alignof(uint64_t), /*inbounds=*/true);
-    TagAlias(st, dest.null_alias.scope, dest.null_alias.noalias);
+  auto append_null_bit = [&](SsaValueId cur_word, SsaValueId is_null,
+                             SsaValueId bit_off) -> SsaValueId {
+    if (IsConstFalse(b.Program(), is_null)) return cur_word;
+    return b.Or(cur_word, b.Shl(b.ZExt(is_null, SsaType::I64()), bit_off));
   };
-  // When set, the per-row flush also fires on the last row, so the loop needs
-  // no separate tail flush. Bits then enter the word from the top, which needs
-  // no bit offset to stay live across the row, and the flush aligns them.
-  Val* null_flush_end = nullptr;
-  auto append_null_bit = [&](Val* cur_word, Val* is_null,
-                             Val* bit_off) -> Val* {
-    if (is_null == BFalse(u)) return cur_word;
-    Val* bit = u.Z64(is_null);
-    if (null_flush_end != nullptr)
-      return u.Or(u.LShr(cur_word, u.I64(1)), u.Shl(bit, u.I64(63)));
-    return u.Or(cur_word, u.Shl(bit, bit_off));
-  };
-  auto flush_pending_if_full = [&](Val* cur_pos, Val* bo, vector<Val*>& nw,
+  auto flush_pending_if_full = [&](SsaValueId cur_pos, SsaValueId bo,
+                                   std::vector<SsaValueId>& nw,
                                    span<const size_t> slots = {}) {
     if (nw.empty()) return;
     const span<const size_t> out_slots =
         slots.empty() ? span<const size_t>{active_out_slots} : slots;
-    BB* pre = CurBB(u);
-    BB* fl = u.BB(fn, "nw.flush");
-    BB* dn = u.BB(fn, "nw.cont");
-    Val* flush = nullptr;
-    if (null_flush_end != nullptr) {
-      Val* next = u.b.CreateAdd(cur_pos, u.I64(1), "", true);
-      flush = u.Or(u.Eq(u.And(next, u.I64(63)), u.I64(0)),
-                   Uge(u, next, null_flush_end));
-    } else {
-      flush = u.Eq(bo, u.I64(63));
-    }
-    CBr(u, flush, fl, dn, u.UnlikelyWeights());
-    SetIP(u, fl);
-    Val* wi = u.LShr(cur_pos, u.I64(6));
+    const std::vector<SsaType> rts(nw.size(), SsaType::I64());
+    auto ih = b.BeginIf("nw.flush", b.ICmp(SsaCmpPred::kEq, bo, b.ConstI64(63)),
+                        rts, SsaBranchHint::kUnlikely);
+    const SsaValueId wi = b.LShr(cur_pos, b.ConstI64(6));
+    std::vector<SsaValueId> zeros(nw.size(), z64);
     for (size_t k = 0; k < nw.size(); ++k) {
-      Val* word = null_flush_end == nullptr
-                      ? nw[k]
-                      : u.LShr(nw[k], u.And(u.Not(cur_pos), u.I64(63)));
-      store_null_word(word, bindings[out_slots[k]], wi);
+      store_null_word(nw[k], bindings[out_slots[k]], wi);
     }
-    Br(u, dn);
-    SetIP(u, dn);
-    for (size_t k = 0; k < nw.size(); ++k)
-      nw[k] = u.Phi2(u.i64, u.I64(0), fl, nw[k], pre);
+    b.BeginElse(ih, zeros);
+    nw = b.EndIf(ih, nw);
   };
-  auto flush_pending_tail = [&](Val* out_cnt, span<Val* const> nw,
+  auto flush_pending_tail = [&](SsaValueId out_cnt, span<const SsaValueId> nw,
                                 span<const size_t> slots = {}) {
     if (nw.empty()) return;
     const span<const size_t> out_slots =
         slots.empty() ? span<const size_t>{active_out_slots} : slots;
-    EmitIfThen(u, u.Ne(u.And(out_cnt, u.I64(63)), u.I64(0)), "nw.tail", [&] {
-      Val* wi = u.LShr(out_cnt, u.I64(6));
-      for (size_t k = 0; k < nw.size(); ++k)
-        store_null_word(nw[k], bindings[out_slots[k]], wi);
-    });
+    EmitIfThen(b, b.ICmp(SsaCmpPred::kNe, b.And(out_cnt, b.ConstI64(63)), z64),
+               "nw.tail", [&] {
+                 const SsaValueId wi = b.LShr(out_cnt, b.ConstI64(6));
+                 for (size_t k = 0; k < nw.size(); ++k) {
+                   store_null_word(nw[k], bindings[out_slots[k]], wi);
+                 }
+               });
   };
-  vector<Val*> unique_bitmaps;
-  auto collect_bitmaps = [&](span<const InputBinding> cols) {
+
+  std::vector<SsaValueId> unique_bitmaps;
+  auto collect_bitmaps = [&](span<const SsaInputBinding> cols) {
     for (const auto& c : cols) {
-      if (c.bitmap &&
-          std::ranges::find(unique_bitmaps, c.bitmap) == unique_bitmaps.end())
+      if (c.bitmap != kInvalidSsaValue &&
+          std::ranges::find(unique_bitmaps, c.bitmap) == unique_bitmaps.end()) {
         unique_bitmaps.push_back(c.bitmap);
+      }
     }
   };
   if (filter) collect_bitmaps(filter_cols);
-  for (const auto& b : bindings) collect_bitmaps(b.cols);
+  for (const auto& bi : bindings) collect_bitmaps(bi.cols);
   auto can_elide_proj_nulls = [&] {
-    return output_count > 0 && use_opt_facts &&
+    return output_count > 0U && use_opt_facts &&
            AllProjOutputsProvenNonNullUnderNonNullInputs(programs);
   };
-  auto emit_loop = [&](Val* optional_rows, bool assume_nonnull,
-                       const string& loop_tag) {
-    const bool is_dense = optional_rows == nullptr;
+
+  auto emit_finish_lane = [&](LambSsaBuilder& tb, SsaExprEnv& tenv,
+                              SsaValueId dirty) {
+    if (!reuse || IsConstFalse(tb.Program(), dirty)) return;
+    EmitIfThen(tb, dirty, "arena.rewind", [&] {
+      const uint32_t sp = tenv.GetCallSpec("TinylambFinishLane",
+                                           SsaExternalCallSpec{
+                                               .name = "TinylambFinishLane",
+                                               .ret_type = SsaType::Void(),
+                                               .arg_types = {SsaType::Ptr()},
+                                               .preserve_most = true,
+                                               .no_sync_no_free = false,
+                                               .mem_mode = 5U,
+                                               .nocapture_args = {0},
+                                               .noalias_in_and_out = true,
+                                           });
+      const std::array<SsaValueId, 1> args{tenv.arena_val};
+      (void)tb.CallCold(sp, args);
+    });
+  };
+
+  // ---- Scalar Loop Emitter (`stage_hot`, `stage_warm`, `stage_gen`,
+  //      `stage_escape`) ---------------------------------------------------
+  auto emit_scalar_loop = [&](SsaValueId optional_rows, bool assume_nonnull,
+                              const std::string& loop_tag) {
+    const bool is_dense = optional_rows == kInvalidSsaValue;
     const size_t nw_base = (filter ? 1U : 0U) + (sink_errors ? 1U : 0U);
     const size_t loop_out_count = active_out_slots.size();
-    const bool track_nw = loop_out_count > 0;
-    // In `stage_hot` (all input bitmaps verified nullptr at entry), when every
-    // projection root is proven non-null under all-nonnull inputs, skip
-    // per-row null-word PHIs and `.w64` strip-mining and zero each output null
-    // bitmap once after `stage.ok`.
+    const bool track_nw = loop_out_count > 0U;
     const bool elide_hot_nulls =
         is_escape_region
             ? escape_elide_nulls
             : (!filter && assume_nonnull && can_elide_proj_nulls());
     const bool carry_nw = track_nw && !elide_hot_nulls;
-    const size_t nw_count = carry_nw ? loop_out_count : 0;
+    const size_t nw_count = carry_nw ? loop_out_count : 0U;
     const bool strip_mine_nw = !filter && carry_nw && is_dense && !any_call &&
                                sink_errors && use_opt_facts;
     const bool flat_flush_nw = !filter && carry_nw && !strip_mine_nw;
-    vector<Val*> inits;
-    if (filter) inits.push_back(u.I64(0));
-    if (sink_errors) inits.push_back(BFalse(u));
-    auto make_body = [&](Val* blk_base = nullptr,
-                         span<const pair<Val*, Val*>> blk_bm_words = {},
-                         span<const size_t> slice_slots = {},
-                         span<const uint8_t> slice_needed = {},
-                         int split_pass = 0) {
-      // `split_pass`: 0 = normal, 1 = filter-only pass writing surviving row
-      // indices to `logical_rows_arg`, 2 = project-only pass gathering rows
-      // from `logical_rows_arg`.
+
+    auto emit_body_step =
+        [&](SsaValueId lane, span<const SsaValueId> state, SsaValueId blk_base,
+            span<const std::pair<SsaValueId, SsaValueId>> blk_bm_words,
+            span<const size_t> slice_slots, span<const uint8_t> slice_needed,
+            int split_pass) -> std::vector<SsaValueId> {
       const bool eff_filter = filter != nullptr && split_pass != 2;
       const bool eff_proj = !programs.empty() && split_pass != 1;
       const bool eff_carry_nw = carry_nw && split_pass != 1;
@@ -3331,280 +10552,279 @@ void CodegenBuilder::EmitStage(
       const bool has_slice = !slice_slots.empty();
       const size_t body_nw_count =
           eff_carry_nw ? (has_slice ? slice_slots.size() : nw_count) : 0U;
-      return [&, blk_base, blk_bm_words, is_dense, assume_nonnull, eff_filter,
-              eff_proj, eff_carry_nw, eff_flat_flush, eff_nw_base, has_slice,
-              slice_slots, slice_needed, body_nw_count,
-              split_pass](Val* lane, const auto& state) -> vector<Val*> {
-        Val* cursor = eff_filter ? static_cast<Val*>(state[0]) : lane;
-        Val* err_acc = sink_errors
-                           ? static_cast<Val*>(state[eff_filter ? 1 : 0])
-                           : nullptr;
-        vector<Val*> cur_nw(body_nw_count);
-        for (size_t k = 0; k < body_nw_count; ++k)
-          cur_nw[k] = static_cast<Val*>(state[eff_nw_base + k]);
-        Val* physical =
-            split_pass == 2
-                ? PhysicalRow(logical_rows_arg, lane, rows_alias.scope,
-                              rows_alias.noalias, /*inbounds=*/true)
-                : PhysicalRow(optional_rows, lane, in_scope_md, all_out_md,
-                              /*inbounds=*/true);
-        Val* lane_dirty = BFalse(u);
-        auto finish_lane = [&](Val* dirty) {
-          // Rewind only when an arena-allocating helper actually ran on this
-          // lane (LambStageArena owns private multi-slab storage + grant
-          // release, so the rewind itself stays in TinylambFinishLane).
-          if (!reuse || dirty == BFalse(u)) return;
-          EmitIfThen(u, dirty, "arena.rewind", [&] {
-            auto* callee =
-                u.DeclareHelper("TinylambFinishLane", u.void_ty, {u.ptr},
-                                arena_finish_mem, {}, {0}, false, true);
-            auto* call = u.b.CreateCall(callee, {arena_val});
-            TagAlias(call, arena_scope_md, in_and_out_md);
-          });
-        };
-        auto record = [&] {
-          auto* st = u.StoreAt(u.i32, Trunc(u, lane, u.i32), logical_rows_arg,
-                               cursor, 0, /*inbounds=*/true);
-          TagAlias(st, rows_alias.scope, rows_alias.noalias);
-        };
-        vector<Checked> passing;
-        auto project = [&](Val** dirty_io, Val** err_io, Val* bit_off,
-                           vector<Val*>& nw_io) {
-          for (size_t i = 0; i < programs.size(); ++i) {
-            const auto& out = bindings[i];
-            const auto& program = *programs[i];
-            const span<const uint8_t> needed =
-                needed_of(i, (i == 0 && has_slice) ? slice_needed
-                                                   : span<const uint8_t>{});
-            const span<const size_t> only_r = only_roots_of(
-                i, (i == 0 && has_slice) ? slice_slots : span<const size_t>{});
-            const auto values = evaluate(
-                program, out.cols, out.literals, out.derived,
-                out.imm_str_globals, out.hoisted_num_lits, physical,
-                precomputed[i], {}, passing,
-                links.sources.empty() ? span<const uint32_t>{}
-                                      : span<const uint32_t>{links.sources[i]},
-                dirty_io, err_io, is_dense && split_pass != 2, assume_nonnull,
-                use_opt_facts ? &proj_opts[i] : nullptr, blk_bm_words, needed,
-                only_r, {}, defer_num_lits ? i : SIZE_MAX);
-            auto store = [&](size_t id, size_t out_idx, size_t nw_pos) {
-              const Binding& dest = bindings[out_idx];
-              auto result = values[id].value;
-              Ty* store_ty = u.i64;
-              Val* store_val = result.bits;
-              if (LambScalar::SliceInput(program.code[id].type)) {
-                store_ty = u.ptr;
-                store_val = u.Sel(result.is_null, null_ptr, result.bits);
-              } else if (program.code[id].type == VT::kNumeric) {
-                auto* live = u.Not(result.is_null);
-                const auto& d = values[id].dec;
-                Val* v128 = d.i128_val ? d.i128_val : CInt(u.i128, 0);
-                Val* sc64 = d.scale_i64 ? d.scale_i64 : u.I64(0);
-                if (const auto od = decimal_output_at(out_idx);
-                    od.layout == DecimalLayout::kDec64) {
-                  Val* mag = u.b.CreateCall(u.Intrinsic(Intr::abs, {u.i128}),
-                                            {v128, BFalse(u)});
-                  Val* bad_mag = Uge(
-                      u, mag, CInt(u.i128, U64(kDecimal64MaxUnscaled) + 1ULL));
-                  EmitBailIf(
-                      fn,
-                      u.And(live, u.Or(u.Ne(sc64, u.I64(od.scale)), bad_mag)),
-                      overflow, "dec64_out.ok");
-                  store_val = u.Sel(live, Trunc(u, v128, u.i64), u.I64(0));
-                } else {
-                  Val* stored =
-                      d.arena_ptr != nullptr
-                          ? u.Sel(live, d.arena_ptr, null_ptr)
-                          : u.IfElse(
-                                live, "numeric_out",
-                                [&]() -> Val* {
-                                  const auto [lo, hi] = EmitUnpackI128(u, v128);
-                                  return call_store_numeric_parts(hi, lo, sc64);
-                                },
-                                [&] { return null_ptr; });
-                  EmitBailIf(fn, u.And(live, IsNullP(u, stored)), overflow,
-                             "numeric_out.ok");
-                  store_ty = u.ptr;
-                  store_val = stored;
-                }
-              }
-              TagAlias(u.StoreAt(store_ty, store_val, get_out_values(dest),
-                                 cursor, 0, /*inbounds=*/true),
-                       dest.val_alias.scope, dest.val_alias.noalias);
-              if (eff_carry_nw) {
-                nw_io[nw_pos] =
-                    append_null_bit(nw_io[nw_pos], result.is_null, bit_off);
-              }
-            };
-            for_each_active_root(i, only_r, store);
-          }
-          if (eff_filter) record();
-          return eff_filter
-                     ? u.b.CreateAdd(cursor, u.I64(1), "", /*HasNUW=*/true,
-                                     /*HasNSW=*/false)
-                     : cursor;
-        };
-        if (!eff_filter) {
-          Val* lane_err = BFalse(u);
-          Val* bit_off = !eff_carry_nw ? nullptr
-                                       : (blk_base ? u.Sub(lane, blk_base)
-                                                   : u.And(lane, u.I64(63)));
-          vector<Val*> next_nw = cur_nw;
-          (void)project(reuse ? &lane_dirty : nullptr,
-                        sink_errors ? &lane_err : nullptr, bit_off, next_nw);
-          if (eff_flat_flush)
-            flush_pending_if_full(lane, bit_off, next_nw, slice_slots);
-          finish_lane(lane_dirty);
-          vector<Val*> ret;
-          ret.reserve(eff_nw_base + body_nw_count);
-          if (sink_errors) ret.push_back(u.Or(err_acc, lane_err));
-          for (Val* w : next_nw) ret.push_back(w);
-          return ret;
-        }
-        Val* filter_err = BFalse(u);
-        passing =
-            evaluate(*filter, filter_cols, filter_literals, filter_derived,
-                     filter_imm_str_globals, filter_hoisted_num_lits, physical,
-                     filter_cache, {}, {}, {}, reuse ? &lane_dirty : nullptr,
-                     sink_errors ? &filter_err : nullptr, is_dense,
-                     assume_nonnull, use_opt_facts ? &filter_opt : nullptr);
-        auto test = passing.back().value;
-        Val* keep = invariant_filter
-                        ? static_cast<Val*>(BTrue(u))
-                        : u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
-        if (!eff_proj) {
-          // Rejected lanes overwrite only the unpublished tail.
-          record();
-          finish_lane(lane_dirty);
-          auto* next_cursor = u.b.CreateAdd(cursor, u.Z64(keep), "",
-                                            /*HasNUW=*/true, /*HasNSW=*/false);
-          if (sink_errors) return {next_cursor, u.Or(err_acc, filter_err)};
-          return {next_cursor};
-        }
-        // Projection errors are only observable on passing lanes.
-        if (sink_errors) keep = u.And(u.Not(filter_err), keep);
-        auto* keep_bb = u.BB(fn, "keep.t");
-        auto* skip_bb = u.BB(fn, "keep.f");
-        auto* merge_bb = u.BB(fn, "keep.m");
-        CBr(u, keep, keep_bb, skip_bb);
-        SetIP(u, keep_bb);
-        Val* proj_dirty = lane_dirty;
-        Val* proj_err = BFalse(u);
-        Val* bo = u.And(cursor, u.I64(63));
-        vector<Val*> kept_nw = cur_nw;
-        auto* kept_cursor =
-            project(reuse ? &proj_dirty : nullptr,
-                    sink_errors ? &proj_err : nullptr, bo, kept_nw);
-        flush_pending_if_full(cursor, bo, kept_nw);
-        auto* keep_end = CurBB(u);
-        Br(u, merge_bb);
-        SetIP(u, skip_bb);
-        Br(u, merge_bb);
-        SetIP(u, merge_bb);
-        auto* next_cursor =
-            u.Phi2(u.i64, kept_cursor, keep_end, cursor, skip_bb);
-        Val* taken_err =
-            (sink_errors && proj_err != BFalse(u))
-                ? u.Phi2(u.i1, proj_err, keep_end, BFalse(u), skip_bb)
-                : BFalse(u);
-        Val* merged_dirty =
-            (reuse && proj_dirty != lane_dirty)
-                ? u.Phi2(u.i1, proj_dirty, keep_end, lane_dirty, skip_bb)
-                : lane_dirty;
-        vector<Val*> next_nw(body_nw_count);
-        for (size_t k = 0; k < body_nw_count; ++k) {
-          next_nw[k] =
-              kept_nw[k] == cur_nw[k]
-                  ? cur_nw[k]
-                  : u.Phi2(u.i64, kept_nw[k], keep_end, cur_nw[k], skip_bb);
-        }
-        Val* merged_err =
-            sink_errors ? u.Or(err_acc, u.Or(filter_err, taken_err)) : nullptr;
-        if (reuse) finish_lane(merged_dirty);
-        vector<Val*> ret;
-        ret.reserve(nw_base + body_nw_count);
-        ret.push_back(next_cursor);
-        if (sink_errors) ret.push_back(merged_err);
-        for (Val* w : next_nw) ret.push_back(w);
-        return ret;
+
+      const SsaValueId cursor = eff_filter ? state[0] : lane;
+      const SsaValueId err_acc =
+          sink_errors ? state[eff_filter ? 1U : 0U] : kInvalidSsaValue;
+      std::vector<SsaValueId> cur_nw(body_nw_count);
+      for (size_t k = 0; k < body_nw_count; ++k) {
+        cur_nw[k] = state[eff_nw_base + k];
+      }
+      const SsaValueId physical =
+          split_pass == 2
+              ? b.ZExt(b.LoadAt(logical_rows_arg, lane, SsaType::U32()),
+                       SsaType::I64())
+              : (optional_rows != kInvalidSsaValue
+                     ? b.ZExt(b.LoadAt(optional_rows, lane, SsaType::U32()),
+                              SsaType::I64())
+                     : lane);
+      SsaValueId lane_dirty = bfalse;
+      auto record = [&] {
+        b.StoreAt(logical_rows_arg, cursor, b.Trunc(lane, SsaType::I32()),
+                  alignof(uint32_t));
       };
+      std::vector<SsaExprVal> passing;
+      auto project = [&](SsaValueId* dirty_io, SsaValueId* err_io,
+                         SsaValueId bit_off,
+                         std::vector<SsaValueId>& nw_io) -> SsaValueId {
+        for (size_t i = 0; i < programs.size(); ++i) {
+          const auto& out = bindings[i];
+          const auto& program = *programs[i];
+          const span<const uint8_t> needed = needed_of(
+              i, (i == 0 && has_slice) ? slice_needed : span<const uint8_t>{});
+          const span<const size_t> only_r = only_roots_of(
+              i, (i == 0 && has_slice) ? slice_slots : span<const size_t>{});
+          const auto values = senv.EvaluateScalar({
+              .program = program,
+              .cols = out.cols,
+              .literals = out.literals,
+              .derived = out.derived,
+              .imm_str_globals = out.imm_str_globals,
+              .hoisted_num_lits = out.hoisted_num_lits,
+              .physical = physical,
+              .cached = precomputed[i],
+              .passing = passing,
+              .sources = links.sources.empty()
+                             ? span<const uint32_t>{}
+                             : span<const uint32_t>{links.sources[i]},
+              .arena_dirty = dirty_io,
+              .err_io = err_io,
+              .assume_nonnull = assume_nonnull,
+              .opt = use_opt_facts ? &proj_opts[i] : nullptr,
+              .blk_bm_words = blk_bm_words,
+              .needed = needed,
+              .only_roots = only_r,
+              .lit_out_slot = defer_num_lits ? i : SIZE_MAX,
+          });
+          auto store = [&](size_t id, size_t out_idx, size_t nw_pos) {
+            const auto& dest = bindings[out_idx];
+            const auto& result = values[id].value;
+            SsaValueId store_val = result.bits;
+            if (LambScalar::SliceInput(program.code[id].type)) {
+              store_val =
+                  b.Select(result.is_null, b.ConstNullPtr(0), result.bits);
+            } else if (program.code[id].type == VT::kNumeric) {
+              const SsaValueId live = senv.Bnot(result.is_null);
+              const auto& d = values[id].dec;
+              const SsaValueId v128 = d.i128_val != kInvalidSsaValue
+                                          ? d.i128_val
+                                          : b.ConstI(SsaType::I128(), 0);
+              const SsaValueId sc64 =
+                  d.scale_i64 != kInvalidSsaValue ? d.scale_i64 : z64;
+              if (const auto od = decimal_output_at(out_idx);
+                  od.layout == DecimalLayout::kDec64) {
+                const SsaValueId mag = b.Abs(v128);
+                const SsaValueId bad_mag =
+                    b.ICmp(SsaCmpPred::kUGe, mag,
+                           EmitConstI128(b, U64(kDecimal64MaxUnscaled) + 1ULL));
+                EmitBailIf(
+                    b,
+                    senv.Band(live, senv.Bor(b.ICmp(SsaCmpPred::kNe, sc64,
+                                                    b.ConstI64(od.scale)),
+                                             bad_mag)),
+                    bail_ret);
+                store_val = b.Select(live, b.Trunc(v128, SsaType::I64()), z64);
+              } else {
+                const SsaValueId stored =
+                    d.arena_ptr != kInvalidSsaValue
+                        ? b.Select(live, d.arena_ptr, b.ConstNullPtr(arena_a))
+                        : EmitIfElse1(
+                              b, live, "numeric_out", SsaType::Ptr(arena_a),
+                              [&] {
+                                const auto [lo, hi] = EmitUnpackI128(b, v128);
+                                return senv.CallStoreNumericParts(hi, lo, sc64);
+                              },
+                              [&] { return b.ConstNullPtr(arena_a); });
+                EmitBailIf(b, senv.Band(live, b.IsNullPtr(stored)), bail_ret);
+                store_val = stored;
+              }
+            }
+            b.StoreAt(get_out_values(dest), cursor, store_val);
+            if (eff_carry_nw) {
+              nw_io[nw_pos] =
+                  append_null_bit(nw_io[nw_pos], result.is_null, bit_off);
+            }
+          };
+          for_each_active_root(i, only_r, store);
+        }
+        if (eff_filter) record();
+        return eff_filter ? b.Add(cursor, one64, SsaCheckMode::kNuw) : cursor;
+      };
+
+      if (!eff_filter) {
+        SsaValueId lane_err = bfalse;
+        const SsaValueId bit_off =
+            !eff_carry_nw
+                ? kInvalidSsaValue
+                : (blk_base != kInvalidSsaValue ? b.Sub(lane, blk_base)
+                                                : b.And(lane, b.ConstI64(63)));
+        std::vector<SsaValueId> next_nw = cur_nw;
+        (void)project(reuse ? &lane_dirty : nullptr,
+                      sink_errors ? &lane_err : nullptr, bit_off, next_nw);
+        if (eff_flat_flush) {
+          flush_pending_if_full(lane, bit_off, next_nw, slice_slots);
+        }
+        emit_finish_lane(b, senv, lane_dirty);
+        std::vector<SsaValueId> ret;
+        ret.reserve(eff_nw_base + body_nw_count);
+        if (sink_errors) ret.push_back(senv.Bor(err_acc, lane_err));
+        for (SsaValueId w : next_nw) ret.push_back(w);
+        return ret;
+      }
+
+      SsaValueId filter_err = bfalse;
+      passing = senv.EvaluateScalar({
+          .program = *filter,
+          .cols = filter_cols,
+          .literals = filter_literals,
+          .derived = filter_derived,
+          .imm_str_globals = filter_imm_str_globals,
+          .hoisted_num_lits = filter_hoisted_num_lits,
+          .physical = physical,
+          .cached = filter_cache,
+          .arena_dirty = reuse ? &lane_dirty : nullptr,
+          .err_io = sink_errors ? &filter_err : nullptr,
+          .assume_nonnull = assume_nonnull,
+          .opt = use_opt_facts ? &filter_opt : nullptr,
+      });
+      const auto& test = passing.back().value;
+      SsaValueId keep =
+          invariant_filter ? btrue
+                           : senv.Band(senv.Bnot(test.is_null),
+                                       b.ICmp(SsaCmpPred::kNe, test.bits, z64));
+      if (!eff_proj) {
+        record();
+        emit_finish_lane(b, senv, lane_dirty);
+        const SsaValueId next_cursor =
+            b.Add(cursor, b.ZExt(keep, SsaType::I64()), SsaCheckMode::kNuw);
+        if (sink_errors) return {next_cursor, senv.Bor(err_acc, filter_err)};
+        return {next_cursor};
+      }
+      if (sink_errors) keep = senv.Band(senv.Bnot(filter_err), keep);
+      std::vector<SsaType> ktys{SsaType::I64()};
+      if (sink_errors) ktys.push_back(SsaType::Bool());
+      if (reuse) ktys.push_back(SsaType::Bool());
+      ktys.insert(ktys.end(), body_nw_count, SsaType::I64());
+      auto ih = b.BeginIf("keep", keep, ktys);
+      SsaValueId proj_dirty = lane_dirty;
+      SsaValueId proj_err = bfalse;
+      const SsaValueId bo = b.And(cursor, b.ConstI64(63));
+      std::vector<SsaValueId> kept_nw = cur_nw;
+      const SsaValueId kept_cursor =
+          project(reuse ? &proj_dirty : nullptr,
+                  sink_errors ? &proj_err : nullptr, bo, kept_nw);
+      flush_pending_if_full(cursor, bo, kept_nw);
+      std::vector<SsaValueId> ty_y{kept_cursor};
+      if (sink_errors) ty_y.push_back(proj_err);
+      if (reuse) ty_y.push_back(proj_dirty);
+      ty_y.insert(ty_y.end(), kept_nw.begin(), kept_nw.end());
+      b.BeginElse(ih, ty_y);
+      std::vector<SsaValueId> fy_y{cursor};
+      if (sink_errors) fy_y.push_back(bfalse);
+      if (reuse) fy_y.push_back(lane_dirty);
+      fy_y.insert(fy_y.end(), cur_nw.begin(), cur_nw.end());
+      const auto merged = b.EndIf(ih, fy_y);
+      size_t mi = 0;
+      const SsaValueId next_cursor = merged[mi++];
+      const SsaValueId taken_err = sink_errors ? merged[mi++] : bfalse;
+      const SsaValueId merged_dirty = reuse ? merged[mi++] : lane_dirty;
+      const SsaValueId merged_err =
+          sink_errors ? senv.Bor(err_acc, senv.Bor(filter_err, taken_err))
+                      : kInvalidSsaValue;
+      if (reuse) emit_finish_lane(b, senv, merged_dirty);
+      std::vector<SsaValueId> ret;
+      ret.reserve(nw_base + body_nw_count);
+      ret.push_back(next_cursor);
+      if (sink_errors) ret.push_back(merged_err);
+      for (size_t k = 0; k < body_nw_count; ++k) ret.push_back(merged[mi + k]);
+      return ret;
     };
-    vector<Val*> end;
+
+    std::vector<SsaValueId> inits;
+    if (filter) inits.push_back(z64);
+    if (sink_errors) inits.push_back(bfalse);
+    std::vector<SsaValueId> end;
+
     if (strip_mine_nw) {
-      // Strip-mine full 64-row blocks (constant inner trip count 64, peeling
-      // the <64 tail outside) and hoist each input null-bitmap word once per
-      // 64 rows so Tier B LV avoids per-block epilogue loops and masked
-      // gathers of the same bitmap word.
-      auto load_blk_bm_words = [&](Val* wi) {
-        vector<pair<Val*, Val*>> words;
+      auto load_blk_bm_words = [&](SsaValueId wi) {
+        std::vector<std::pair<SsaValueId, SsaValueId>> words;
         if (assume_nonnull) return words;
         words.reserve(unique_bitmaps.size());
-        for (Val* bm : unique_bitmaps) {
-          Val* w = u.IfElse(
-              IsNullP(u, bm), "bm.w", [&] { return u.I64(0); },
-              [&] { return load_in(u.i64, bm, wi, /*inbounds=*/true); });
+        for (SsaValueId bm : unique_bitmaps) {
+          const SsaValueId w = EmitIfElse1(
+              b, b.IsNullPtr(bm), "bm.w", SsaType::I64(), [&] { return z64; },
+              [&] { return b.LoadAt(bm, wi, SsaType::I64()); });
           words.emplace_back(bm, w);
         }
         return words;
       };
-      auto run_nw_chunk = [&](Val* b, Val* e, Val* wi, Val* err_in,
-                              const string& ctag, bool no_unroll) {
+      auto run_nw_chunk = [&](SsaValueId b_row, SsaValueId e_row, SsaValueId wi,
+                              SsaValueId err_in, const std::string& ctag,
+                              bool no_unroll) -> std::vector<SsaValueId> {
         const auto bm_words = load_blk_bm_words(wi);
-        vector<Val*> c_inits;
+        std::vector<SsaValueId> c_inits;
         c_inits.reserve(nw_base + nw_count);
         if (sink_errors) c_inits.push_back(err_in);
-        c_inits.insert(c_inits.end(), nw_count, u.I64(0));
-        auto c_end =
-            EmitLoopRegion<1U>(fn, b, e, c_inits, ctag, make_body(b, bm_words),
-                               /*nuw_step=*/true, no_unroll);
-        for (size_t k = 0; k < nw_count; ++k)
+        c_inits.insert(c_inits.end(), nw_count, z64);
+        auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, ctag, b_row, e_row,
+                              c_inits, 1, 0, 0, /*nuw_step=*/true, no_unroll);
+        const auto nxt =
+            emit_body_step(lp.iv, lp.carried, b_row, bm_words, {}, {}, 0);
+        const auto c_end = b.EndLoop(lp, nxt);
+        for (size_t k = 0; k < nw_count; ++k) {
           store_null_word(c_end[nw_base + k], bindings[active_out_slots[k]],
                           wi);
+        }
         return c_end;
       };
-      Val* full_end = u.And(count_arg, u.I64(~uint64_t{63}));
-      auto full_res = EmitWord64LoopRegion(
-          fn, u.I64(0), full_end, inits, loop_tag + ".w64",
-          [&](Val* blk, Val* wi, const auto& ost) -> vector<Val*> {
-            auto c_end = run_nw_chunk(
-                blk, u.b.CreateAdd(blk, u.I64(64), "", true, false), wi,
-                sink_errors ? static_cast<Val*>(ost[0]) : nullptr, loop_tag,
-                false);
-            return sink_errors ? vector<Val*>{c_end[0]} : vector<Val*>{};
-          },
-          /*nuw_step=*/true);
-      Val* tail_cond = u.Ult(full_end, count_arg);
+      const SsaValueId full_end =
+          b.And(count_arg, b.ConstI64(std::bit_cast<int64_t>(~uint64_t{63})));
+      auto wlp = b.BeginLoop(SsaRegionKind::kLoopWord64, loop_tag + ".w64", z64,
+                             full_end, inits, 1, 0, 0, /*nuw_step=*/true);
+      const SsaValueId wi = b.LShr(wlp.iv, b.ConstI64(6));
+      const auto c_end = run_nw_chunk(
+          wlp.iv, b.Add(wlp.iv, b.ConstI64(64), SsaCheckMode::kNuw), wi,
+          sink_errors ? wlp.carried[0] : kInvalidSsaValue, loop_tag, false);
+      const auto full_res =
+          b.EndLoop(wlp, sink_errors ? span<const SsaValueId>(&c_end[0], 1)
+                                     : span<const SsaValueId>{});
+      const SsaValueId tail_cond =
+          b.ICmp(SsaCmpPred::kULt, full_end, count_arg);
       if (sink_errors) {
-        end = {u.IfElse(
-            tail_cond, (loop_tag + ".tail").c_str(),
+        end = {EmitIfElse1(
+            b, tail_cond, loop_tag + ".tail", SsaType::Bool(),
             [&] {
               return run_nw_chunk(full_end, count_arg,
-                                  u.LShr(full_end, u.I64(6)), full_res[0],
+                                  b.LShr(full_end, b.ConstI64(6)), full_res[0],
                                   loop_tag + ".t", true)[0];
             },
             [&] { return full_res[0]; })};
       } else {
-        EmitIfThen(u, tail_cond, (loop_tag + ".tail").c_str(), [&] {
-          (void)run_nw_chunk(full_end, count_arg, u.LShr(full_end, u.I64(6)),
-                             nullptr, loop_tag + ".t", true);
+        EmitIfThen(b, tail_cond, loop_tag + ".tail", [&] {
+          (void)run_nw_chunk(full_end, count_arg,
+                             b.LShr(full_end, b.ConstI64(6)), kInvalidSsaValue,
+                             loop_tag + ".t", true);
         });
       }
     } else {
-      auto emit_l19_proj = [&](Val* total_rows, int split_pass,
-                               const string& tag) -> bool {
-        vector<MultiRootProjGroup> mr_groups = BuildMultiRootProjGroups(
+      auto emit_l19_proj = [&](SsaValueId total_rows, int split_pass,
+                               const std::string& tag) -> bool {
+        std::vector<MultiRootProjGroup> mr_groups = BuildMultiRootProjGroups(
             *programs[0], &proj_opts[0], /*has_input_bms=*/!assume_nonnull,
             /*carry_out_nulls=*/carry_nw, active_root_mask);
-        // Loops around out-of-line helper calls gain nothing from one
-        // specialized copy per root, so roots differing only in their columns
-        // and literals (N x `ROUND(a / b, 2)`, N x `CASE WHEN s = 'lit'`) share
-        // one slice function.
-        vector<IsomorphicRoots> shared;
+        std::vector<IsomorphicRoots> shared;
         if (any_call && !filter && split_pass == 0) {
-          // The pointer budget above does not know that few registers survive a
-          // call, so share below it too unless a root would then repeat
-          // another's expensive node.
-          vector<MultiRootProjGroup> cut = mr_groups;
+          std::vector<MultiRootProjGroup> cut = mr_groups;
           if (cut.empty()) {
             cut = BuildMultiRootProjGroups(
                 *programs[0], &proj_opts[0], /*has_input_bms=*/!assume_nonnull,
@@ -3615,9 +10835,10 @@ void CodegenBuilder::EmitStage(
               cut.clear();
             }
           }
-          vector<size_t> roots;
-          for (const auto& g : cut)
+          std::vector<size_t> roots;
+          for (const auto& g : cut) {
             roots.insert(roots.end(), g.roots.begin(), g.roots.end());
+          }
           shared = GroupIsomorphicRoots(*programs[0], proj_opts[0], roots);
           if (!shared.empty()) mr_groups = std::move(cut);
         }
@@ -3631,11 +10852,8 @@ void CodegenBuilder::EmitStage(
           });
         };
         if ((carry_nw || !shared.empty()) && !mr_groups.empty()) {
-          // Split validated L19 groups to 1 output per slice inside the 256-row
-          // L1 tile so only 1 output pointer, 1 deferred null-bitmap pointer,
-          // and 1 null-word PHI stay live per scalar loop.
           const LambScalar& p0 = *programs[0];
-          vector<MultiRootProjGroup> single_groups;
+          std::vector<MultiRootProjGroup> single_groups;
           for (const auto& orig : mr_groups) {
             for (const size_t ri : orig.roots) {
               if (is_shared(ri)) continue;
@@ -3652,239 +10870,341 @@ void CodegenBuilder::EmitStage(
         if (mr_groups.empty() && shared.empty()) return false;
         const size_t slice_nw_base = sink_errors ? 1U : 0U;
         const bool flush_tail = flat_flush_nw || (carry_nw && split_pass == 2);
-        auto run_slices = [&](Val* lo, Val* hi, Val* cur_err,
-                              span<const MultiRootProjGroup> groups) -> Val* {
+
+        auto run_slices =
+            [&](SsaValueId lo, SsaValueId hi, SsaValueId cur_err,
+                span<const MultiRootProjGroup> groups) -> SsaValueId {
           for (const auto& grp : groups) {
-            vector<Val*> s_inits;
+            std::vector<SsaValueId> s_inits;
             if (sink_errors) s_inits.push_back(cur_err);
-            if (carry_nw) {
-              s_inits.insert(s_inits.end(), grp.roots.size(), u.I64(0));
-            }
-            const auto s_end = EmitLoopRegion<1U>(
-                fn, lo, hi, s_inits, tag,
-                make_body(nullptr, {}, grp.roots, grp.needed, split_pass),
-                /*nuw_step=*/true, /*disable_vec_unroll=*/false);
+            if (carry_nw) s_inits.insert(s_inits.end(), grp.roots.size(), z64);
+            auto slp = b.BeginLoop(SsaRegionKind::kLoopVec, tag, lo, hi,
+                                   s_inits, 1, 0, 0, /*nuw_step=*/true, false);
+            const auto nxt =
+                emit_body_step(slp.iv, slp.carried, kInvalidSsaValue, {},
+                               grp.roots, grp.needed, split_pass);
+            const auto s_end = b.EndLoop(slp, nxt);
             if (sink_errors) cur_err = s_end[0];
-            if (flush_tail && null_flush_end == nullptr) {
-              flush_pending_tail(hi,
-                                 span<Val* const>(s_end).subspan(slice_nw_base),
-                                 grp.roots);
+            if (flush_tail) {
+              flush_pending_tail(
+                  hi, span<const SsaValueId>(s_end).subspan(slice_nw_base),
+                  grp.roots);
             }
           }
           return cur_err;
         };
-        // Emits `slice(output, rows, arena, [literals], [words], columns...) ->
-        // rows (0 on failure)` for `c.roots[0]` and calls it once per root. Few
-        // registers survive the helper calls, so the loop keeps one pointer per
-        // column and output, to its read-only descriptor, instead of a values
-        // and a NULL-bitmap pointer each. Literals are read before the loop.
+
         auto emit_shared = [&](const IsomorphicRoots& c) {
           const LambScalar& prog = *programs[0];
           const size_t rep = c.roots[0];
-          Binding& frame = bindings[0];
-          auto header_word = [&](uint32_t slot) -> optional<uint64_t> {
+          const bool has_frame_lits = bindings[0].literals != kInvalidSsaValue;
+          auto header_word = [&](uint32_t slot) -> std::optional<uint64_t> {
             for (const auto& inst : prog.code) {
               if (inst.kind == LK::kDerivedFrame && inst.rhs == slot &&
-                  inst.GetDerivedKind() ==
-                      LambScalar::DerivedKind::kSliceHeader8) {
+                  inst.GetDerivedKind() == DK::kSliceHeader8) {
                 return prog.DerivedWordOffset(inst.lhs);
               }
             }
             return std::nullopt;
           };
-          // Row k: output word, column words, then {slot, header} per literal.
-          vector<uint64_t> words;
+          std::vector<uint64_t> words;
           for (size_t k = 0; k < c.roots.size(); ++k) {
             words.push_back(4U * c.roots[k]);
-            for (const auto& [from, to] : c.leaves[k].inputs)
+            for (const auto& [from, to] : c.leaves[k].inputs) {
               words.push_back(uint64_t{2} * to);
+            }
             for (const auto& [from, to] : c.leaves[k].literals) {
               words.push_back(to);
               words.push_back(header_word(to).value_or(0U));
             }
           }
           const size_t stride = words.size() / c.roots.size();
-          // Words every root shares stay constants in the slice.
           auto shared_word = [&](size_t j) {
-            for (size_t k = 1; k < c.roots.size(); ++k)
+            for (size_t k = 1; k < c.roots.size(); ++k) {
               if (words[k * stride + j] != words[j]) return false;
+            }
             return true;
           };
           auto varies = [&](size_t lo, size_t hi) {
-            for (size_t j = lo; j < hi; ++j)
+            for (size_t j = lo; j < hi; ++j) {
               if (!shared_word(j)) return true;
+            }
             return false;
           };
-          // Columns are passed one by one when the roots read different ones
-          // and all arguments fit in registers, else as their common array.
-          constexpr size_t kMaxRegArgs = 6;
+          constexpr size_t kMaxRegArgs = 6U;
           const size_t cols_end = 1U + c.leaves[0].inputs.size();
           const bool literal_words = varies(cols_end, stride);
-          const size_t fixed_args = 3U + size_t{frame.literals != nullptr};
+          const size_t fixed_args = 3U + size_t{has_frame_lits};
           const bool pass_cols =
               varies(1U, cols_end) &&
               fixed_args + size_t{literal_words} + cols_end - 1U <= kMaxRegArgs;
           const bool pass_words =
               literal_words || (!pass_cols && varies(1U, cols_end));
-          const size_t col_arg = fixed_args + size_t{pass_words};
-          vector<Ty*> arg_tys(
-              col_arg + (pass_cols ? cols_end - 1U : size_t{cols_end > 1U}),
-              u.ptr);
-          arg_tys[1] = u.i64;
-          vector<unsigned> readonly_args{0};
-          for (unsigned i = 3; i < arg_tys.size(); ++i)
-            readonly_args.push_back(i);
-          LFn* slice = u.CreateFn(u.i64, arg_tys, "tinylamb_scalar_stage_slice",
-                                  LFn::InternalLinkage, {2}, readonly_args);
-          slice->addFnAttr(Attr::NoInline);
-          slice->addFnAttr(Attr::NoUnwind);
-          slice->addFnAttr(Attr::WillReturn);
-          Val* driver_arena = arena_val;
-          {
-            const auto saved_ip = u.b.saveIP();
-            LFn* const saved_fn = std::exchange(fn, slice);
-            const Binding saved_frame = frame;
-            const Binding saved_out = bindings[rep];
-            const vector<Checked> saved_consts = precomputed[0];
-            u.Entry(slice);
-            BB* const saved_overflow =
-                std::exchange(overflow, u.BB(slice, "overflow"));
-            in_shared_slice = true;
-            arena_val = slice->getArg(2);
-            auto word_at = [&](size_t j) -> Val* {
-              if (shared_word(j)) return u.I64(words[j]);
-              return load_in(u.i64, slice->getArg(fixed_args), u.I64(j));
-            };
-            size_t j = 1;
-            for (const auto& [slot, unused] : c.leaves[0].inputs) {
-              InputBinding& col = frame.cols[slot];
-              col.data = col.bitmap = nullptr;
-              col.inputs_base =
-                  pass_cols ? static_cast<Val*>(slice->getArg(col_arg + j - 1U))
-                            : Gep(u, u.ptr, slice->getArg(col_arg), word_at(j));
-              col.col_idx = 0;
-              col.out_slot = SIZE_MAX;
-              ++j;
+
+          // Build internal helper `tinylamb_scalar_stage_slice` with C CC.
+          LambSsaBuilder sb("tinylamb_scalar_stage_slice", SsaType::I64(),
+                            "tinylamb.stage");
+          sb.Program().is_internal = true;
+          sb.Program().no_inline = true;
+          sb.Program().use_c_cc = true;
+          const uint8_t s_in = sb.AddAliasDomain("in", /*readonly=*/true);
+          const uint8_t s_ov =
+              sb.AddAliasDomain("out.val." + std::to_string(rep));
+          const uint8_t s_on =
+              sb.AddAliasDomain("out.null." + std::to_string(rep));
+          const uint8_t s_ar = sb.AddAliasDomain("arena");
+          sb.Program().out_alias_ids = {s_ov, s_on};
+          sb.Program().arena_alias_id = s_ar;
+
+          const SsaValueId s_out_desc = sb.AddParam(SsaParam{
+              .type = SsaType::Ptr(s_in), .readonly = true, .nocapture = true});
+          const SsaValueId s_rows =
+              sb.AddParam(SsaParam{.type = SsaType::I64()});
+          const SsaValueId s_arena = sb.AddParam(SsaParam{
+              .type = SsaType::Ptr(s_ar), .noalias = true, .nocapture = true});
+          const SsaValueId s_lits =
+              has_frame_lits ? sb.AddParam(SsaParam{.type = SsaType::Ptr(s_in),
+                                                    .readonly = true,
+                                                    .nocapture = true})
+                             : kInvalidSsaValue;
+          const SsaValueId s_words =
+              pass_words ? sb.AddParam(SsaParam{.type = SsaType::Ptr(s_in),
+                                                .readonly = true,
+                                                .nocapture = true})
+                         : kInvalidSsaValue;
+          std::vector<SsaValueId> s_col_params;
+          if (pass_cols) {
+            for (size_t j = 1; j < cols_end; ++j) {
+              s_col_params.push_back(
+                  sb.AddParam(SsaParam{.type = SsaType::Ptr(s_in),
+                                       .readonly = true,
+                                       .nocapture = true}));
             }
-            vector<MultiRootProjGroup> body(1);
-            body[0].roots.push_back(rep);
-            (void)CollectInstCone(prog,
-                                  span<const uint32_t>(&prog.outputs[rep], 1),
-                                  false, &body[0].needed);
-            if (frame.literals) {
-              frame.literals = slice->getArg(3);
-              frame.derived = init_derived(prog, frame.literals);
-            }
-            for (const auto& [slot, unused] : c.leaves[0].literals) {
-              Val* bits = load_in(u.i64, frame.literals, word_at(j));
-              const bool is_slice = std::ranges::any_of(
-                  prog.code, [slot = slot](const LambScalar::Inst& inst) {
-                    return inst.kind == LK::kFrameSlot && inst.lhs == slot &&
-                           LambScalar::SliceInput(inst.type);
-                  });
-              literal_bits[slot] =
-                  is_slice ? Gep(u, u.i64, frame.literals, bits) : bits;
-              if (header_word(slot)) {
-                frame.derived[LambScalar::DerivedUseKey(
-                    LambScalar::DerivedKind::kSliceHeader8, slot)] = {
-                    Gep(u, u.i64, frame.literals, word_at(j + 1U)),
-                    frame.literals};
-              }
-              j += 2U;
-            }
-            precomputed[0] =
-                precompute(prog, frame.literals, &proj_opts[0], body[0].needed);
-            bindings[rep].values = bindings[rep].nulls = nullptr;
-            bindings[rep].desc = slice->getArg(0);
-            null_flush_end = slice->getArg(1);
-            Val* failed = run_slices(u.I64(0), slice->getArg(1),
-                                     sink_errors ? BFalse(u) : nullptr, body);
-            Val* rows = slice->getArg(1);
-            Ret(u, sink_errors ? u.Sel(failed, u.I64(0), rows) : rows);
-            SetIP(u, overflow);
-            Ret(u, u.I64(0));
-            null_flush_end = nullptr;
-            in_shared_slice = false;
-            literal_bits.clear();
-            precomputed[0] = saved_consts;
-            bindings[rep] = saved_out;
-            frame = saved_frame;
-            arena_val = driver_arena;
-            overflow = saved_overflow;
-            fn = saved_fn;
-            u.b.restoreIP(saved_ip);
+          } else if (cols_end > 1U) {
+            s_col_params.push_back(
+                sb.AddParam(SsaParam{.type = SsaType::Ptr(s_in),
+                                     .readonly = true,
+                                     .nocapture = true}));
           }
-          Val* table = EmitConstArrayGlobal<uint64_t>(u, "l19.roots", words);
-          Val* columns_arr = nullptr;
-          if (cols_end > 1U) {
-            auto* ld = u.Load(u.ptr, outer->getArg(0));
-            TagAlias(ld, in_scope_md, all_out_md);
-            columns_arr = ld;
+
+          const SsaValueId sz64 = sb.ConstI64(0);
+          const SsaValueId sone64 = sb.ConstI64(1);
+          const SsaValueId sbfalse = sb.ConstBool(false);
+          SsaExprEnv renv{sb};
+          renv.in_alias = s_in;
+          renv.arena_alias = s_ar;
+          renv.arena_val = s_arena;
+          renv.outer_outputs = s_out_desc;
+          renv.bail_ret = sz64;
+          renv.deopt_ret = sz64;
+          renv.derived_err_free = derived_err_free;
+          renv.dm_normal_only = dm_normal_only;
+          renv.defer_div_magic = senv.defer_div_magic;
+          renv.defer_num_lits = false;
+          renv.inline_like_desc = senv.inline_like_desc;
+          renv.inline_str_cmp = senv.inline_str_cmp;
+          renv.in_shared_slice = true;
+          renv.is_single_hot = is_single_hot;
+          renv.is_single_warm = is_single_warm;
+          renv.use_opt_facts = use_opt_facts;
+          renv.total_in_sets = total_in_sets;
+
+          auto s_word_at = [&](size_t j) -> SsaValueId {
+            if (shared_word(j)) {
+              return sb.ConstI64(std::bit_cast<int64_t>(words[j]));
+            }
+            return sb.LoadAt(s_words, sb.ConstI64(static_cast<int64_t>(j)),
+                             SsaType::I64());
+          };
+
+          std::vector<uint8_t> s_needed;
+          const uint32_t rep_rid = prog.outputs[rep];
+          (void)CollectInstCone(prog, span<const uint32_t>(&rep_rid, 1), false,
+                                &s_needed);
+
+          std::vector<SsaInputBinding> s_cols(bindings[0].cols.size());
+          for (size_t ci = 0; ci < s_cols.size(); ++ci) {
+            s_cols[ci] = bindings[0].cols[ci];
+            s_cols[ci].data = kInvalidSsaValue;
+            s_cols[ci].bitmap = kInvalidSsaValue;
+            s_cols[ci].inputs_base = kInvalidSsaValue;
           }
-          EmitLoopRegion<1U>(
-              fn, u.I64(0), u.I64(c.roots.size()), {}, tag + ".iso",
-              [&](Val* k, const auto&) -> vector<Val*> {
-                Val* row = Gep(u, u.i64, table, u.Mul(k, u.I64(stride)));
-                auto word = [&](size_t j) {
-                  return load_in(u.i64, row, u.I64(j));
-                };
-                vector<Val*> args{Gep(u, u.ptr, outer->getArg(0), word(0)),
-                                  total_rows, driver_arena};
-                if (frame.literals) args.push_back(frame.literals);
-                if (pass_words) args.push_back(row);
-                if (pass_cols) {
-                  for (size_t j = 1; j < cols_end; ++j)
-                    args.push_back(Gep(u, u.ptr, columns_arr, word(j)));
-                } else if (columns_arr != nullptr) {
-                  args.push_back(columns_arr);
-                }
-                Val* done = u.b.CreateCall(slice, args);
-                EmitBailIf(fn, u.Ne(done, total_rows), overflow, "iso.ok");
-                return {};
-              },
+          size_t j = 1;
+          for (const auto& [slot, unused] : c.leaves[0].inputs) {
+            if (slot >= s_cols.size()) s_cols.resize(slot + 1U);
+            auto& col = s_cols[slot];
+            col.data = kInvalidSsaValue;
+            col.bitmap = kInvalidSsaValue;
+            col.inputs_base = pass_cols
+                                  ? s_col_params[j - 1U]
+                                  : sb.Gep(s_col_params[0], s_word_at(j), 8);
+            col.col_idx = 0;
+            col.out_slot = SIZE_MAX;
+            ++j;
+          }
+          const auto s_imm = renv.InitImmStrGlobals(prog, s_needed);
+          SsaDerivedMap s_derived =
+              has_frame_lits ? renv.InitDerived(prog, s_lits) : SsaDerivedMap{};
+          for (const auto& [slot, unused] : c.leaves[0].literals) {
+            const SsaValueId bits =
+                sb.LoadAt(s_lits, s_word_at(j), SsaType::I64());
+            const bool is_slice = std::ranges::any_of(
+                prog.code, [slot = slot](const LambScalar::Inst& inst) {
+                  return inst.kind == LK::kFrameSlot && inst.lhs == slot &&
+                         LambScalar::SliceInput(inst.type);
+                });
+            renv.literal_bits[slot] = is_slice ? sb.Gep(s_lits, bits, 8) : bits;
+            if (header_word(slot)) {
+              s_derived[LambScalar::DerivedUseKey(DK::kSliceHeader8, slot)] = {
+                  .w0 = sb.Gep(s_lits, s_word_at(j + 1U), 8), .w1 = s_lits};
+            }
+            j += 2U;
+          }
+          const auto s_precomputed = renv.PrecomputeScalar(
+              prog, s_lits, use_opt_facts ? &proj_opts[0] : nullptr, s_needed);
+
+          std::vector<SsaValueId> slp_inits;
+          if (sink_errors) slp_inits.push_back(sbfalse);
+          if (carry_nw) slp_inits.push_back(sz64);
+          auto slp = sb.BeginLoop(SsaRegionKind::kLoopVec, tag, sz64, s_rows,
+                                  slp_inits, 1, 0, 0, /*nuw_step=*/true, false);
+          const SsaValueId slane = slp.iv;
+          const SsaValueId serr_in =
+              sink_errors ? slp.carried[0] : kInvalidSsaValue;
+          SsaValueId snw =
+              carry_nw ? slp.carried[sink_errors ? 1U : 0U] : kInvalidSsaValue;
+          SsaValueId sdirty = sbfalse;
+          SsaValueId slane_err = sbfalse;
+          const size_t rep_arr[1] = {rep};
+          const auto svals = renv.EvaluateScalar({
+              .program = prog,
+              .cols = s_cols,
+              .literals = s_lits,
+              .derived = s_derived,
+              .imm_str_globals = s_imm,
+              .physical = slane,
+              .cached = s_precomputed,
+              .arena_dirty = reuse ? &sdirty : nullptr,
+              .err_io = sink_errors ? &slane_err : nullptr,
+              .assume_nonnull = assume_nonnull,
+              .opt = use_opt_facts ? &proj_opts[0] : nullptr,
+              .needed = s_needed,
+              .only_roots = rep_arr,
+          });
+          const auto& sres = svals[rep_rid].value;
+          const SsaValueId sstore_v =
+              LambScalar::SliceInput(prog.code[rep_rid].type)
+                  ? sb.Select(sres.is_null, sb.ConstNullPtr(0), sres.bits)
+                  : sres.bits;
+          const SsaValueId sout_v =
+              sb.LoadAt(s_out_desc, sb.ConstI64(2), SsaType::Ptr(s_ov));
+          sb.StoreAt(sout_v, slane, sstore_v);
+          if (carry_nw) {
+            if (!IsConstFalse(sb.Program(), sres.is_null)) {
+              snw = sb.Or(sb.LShr(snw, sone64),
+                          sb.Shl(sb.ZExt(sres.is_null, SsaType::I64()),
+                                 sb.ConstI64(63)));
+            }
+            const SsaValueId snext = sb.Add(slane, sone64, SsaCheckMode::kNuw);
+            const SsaValueId do_fl = renv.Bor(
+                sb.ICmp(SsaCmpPred::kEq, sb.And(snext, sb.ConstI64(63)), sz64),
+                sb.ICmp(SsaCmpPred::kUGe, snext, s_rows));
+            snw = EmitIfElse1(
+                sb, do_fl, "nw.flush", SsaType::I64(),
+                [&] {
+                  const SsaValueId swi = sb.LShr(slane, sb.ConstI64(6));
+                  const SsaValueId aligned =
+                      sb.LShr(snw, sb.And(sb.Not(slane), sb.ConstI64(63)));
+                  const SsaValueId sout_n =
+                      sb.LoadAt(s_out_desc, sb.ConstI64(3), SsaType::Ptr(s_on));
+                  sb.StoreAt(sout_n, swi, aligned, alignof(uint64_t));
+                  return sz64;
+                },
+                [&] { return snw; }, SsaBranchHint::kUnlikely);
+          }
+          emit_finish_lane(sb, renv, sdirty);
+          std::vector<SsaValueId> snxt;
+          if (sink_errors) snxt.push_back(renv.Bor(serr_in, slane_err));
+          if (carry_nw) snxt.push_back(snw);
+          const auto slp_end = sb.EndLoop(slp, snxt);
+          sb.Return(sink_errors ? sb.Select(slp_end[0], sz64, s_rows) : s_rows);
+
+          const uint32_t slice_fn_id = b.AddHelper(std::move(sb).Finish());
+          const uint32_t tbl_id = b.AddConstTable64("l19.roots", words, in_a);
+          const SsaValueId tbl_ptr = b.ConstTablePtr(tbl_id, in_a);
+          const SsaValueId columns_arr =
+              cols_end > 1U ? b.Load(outputs_arg, SsaType::Ptr(in_a))
+                            : kInvalidSsaValue;
+
+          auto ilp = b.BeginLoop(
+              SsaRegionKind::kLoopVec, tag + ".iso", z64,
+              b.ConstI64(static_cast<int64_t>(c.roots.size())), {}, 1, 0, 0,
               /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+          const SsaValueId row =
+              b.Gep(tbl_ptr,
+                    b.Mul(ilp.iv, b.ConstI64(static_cast<int64_t>(stride))), 8);
+          auto rword = [&](size_t idx) {
+            return b.LoadAt(row, b.ConstI64(static_cast<int64_t>(idx)),
+                            SsaType::I64());
+          };
+          std::vector<SsaValueId> cargs{b.Gep(outputs_arg, rword(0), 8),
+                                        total_rows, arena_val};
+          if (has_frame_lits) cargs.push_back(bindings[0].literals);
+          if (pass_words) cargs.push_back(row);
+          if (pass_cols) {
+            for (size_t jj = 1; jj < cols_end; ++jj) {
+              cargs.push_back(b.Gep(columns_arr, rword(jj), 8));
+            }
+          } else if (columns_arr != kInvalidSsaValue) {
+            cargs.push_back(columns_arr);
+          }
+          const SsaValueId done =
+              b.CallInternal(slice_fn_id, cargs, SsaType::I64(), false);
+          EmitBailIf(b, b.ICmp(SsaCmpPred::kNe, done, total_rows), bail_ret);
+          (void)b.EndLoop(ilp, {});
         };
+
         for (const IsomorphicRoots& c : shared) emit_shared(c);
         if (mr_groups.empty()) return true;
         if (split_pass == 2) {
-          // Surviving `out_count` rows are already compacted within one batch;
-          // omit the extra outer 256-row tile loop so `t0`/`t1`/`t_len` do not
-          // compete with `outputs`/`logical_rows` across slices.
-          Val* final_err =
-              run_slices(u.I64(0), total_rows,
-                         sink_errors ? BFalse(u) : nullptr, mr_groups);
-          if (sink_errors) EmitBailIf(fn, final_err, overflow, "stage.ok");
+          const SsaValueId final_err =
+              run_slices(z64, total_rows,
+                         sink_errors ? bfalse : kInvalidSsaValue, mr_groups);
+          if (sink_errors) EmitBailIf(b, final_err, bail_ret);
           return true;
         }
-        vector<Val*> tile_inits;
-        if (sink_errors) tile_inits.push_back(BFalse(u));
-        const auto tile_end = EmitTiledLoopRegion(
-            fn, u.I64(0), total_rows, 256U, tile_inits, tag + ".l19",
-            [&](Val* t0, Val* t1, Val*, const auto& st) -> vector<Val*> {
-              Val* cur_err = run_slices(
-                  t0, t1, sink_errors ? static_cast<Val*>(st[0]) : nullptr,
-                  mr_groups);
-              if (sink_errors) return {cur_err};
-              return {};
-            });
-        if (sink_errors) EmitBailIf(fn, tile_end[0], overflow, "stage.ok");
+        std::vector<SsaValueId> tile_inits;
+        if (sink_errors) tile_inits.push_back(bfalse);
+        auto tlp = b.BeginLoop(SsaRegionKind::kLoopTile, tag + ".l19", z64,
+                               total_rows, tile_inits, 1, 256U, 0,
+                               /*nuw_step=*/true);
+        const SsaValueId t_next =
+            b.Add(tlp.iv, b.ConstI64(256), SsaCheckMode::kNuw);
+        const SsaValueId t1 = b.Select(
+            b.ICmp(SsaCmpPred::kULt, t_next, total_rows), t_next, total_rows);
+        const SsaValueId cerr = run_slices(
+            tlp.iv, t1, sink_errors ? tlp.carried[0] : kInvalidSsaValue,
+            mr_groups);
+        const auto tend =
+            b.EndLoop(tlp, sink_errors ? span<const SsaValueId>(&cerr, 1)
+                                       : span<const SsaValueId>{});
+        if (sink_errors) EmitBailIf(b, tend[0], bail_ret);
         return true;
       };
+
       if (!filter && is_dense && !is_escape_region && use_opt_facts &&
           programs.size() == 1U &&
           programs[0]->outputs.size() >= (any_call ? 3U : 4U)) {
-        // L19 vertical slicing for wide scalar multi-root projections (e.g.
-        // 7-way CASE WHEN with string calls) inside 256-row L1-hot tiles so
-        // only a handful of output pointers and null-word PHIs are live per
-        // loop.
         if (emit_l19_proj(count_arg, /*split_pass=*/0, loop_tag)) {
-          Ret(u, count_arg);
+          b.Return(count_arg);
           return;
         }
-        for (size_t k = 0; k < nw_count; ++k) inits.push_back(u.I64(0));
-        end = EmitLoopRegion<1U>(fn, u.I64(0), count_arg, inits, loop_tag,
-                                 make_body(), /*nuw_step=*/true,
-                                 /*disable_vec_unroll=*/false);
+        for (size_t k = 0; k < nw_count; ++k) inits.push_back(z64);
+        auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, loop_tag, z64, count_arg,
+                              inits, 1, 0, 0, /*nuw_step=*/true, false);
+        const auto nxt =
+            emit_body_step(lp.iv, lp.carried, kInvalidSsaValue, {}, {}, {}, 0);
+        end = b.EndLoop(lp, nxt);
       } else if (filter && is_dense && !is_escape_region && !invariant_filter &&
                  !programs.empty() && active_out_slots.size() >= 3U &&
                  use_opt_facts && !reuse && !filter->NeedsArena() &&
@@ -3895,2359 +11215,218 @@ void CodegenBuilder::EmitStage(
                    return std::ranges::all_of(
                        v, [](uint32_t s) { return s == 0U; });
                  })) {
-        // Split wide filtered scalar stages (>=3 outputs, no arena/filter-link
-        // coupling) into a filter-compact pass followed by a project-gather
-        // pass so filter registers and output null-word accumulators never
-        // compete.
-        vector<Val*> f_inits{u.I64(0)};
-        if (sink_errors) f_inits.push_back(BFalse(u));
-        const auto f_end = EmitLoopRegion<1U>(
-            fn, u.I64(0), count_arg, f_inits, loop_tag + ".flt",
-            make_body(nullptr, {}, {}, {}, /*split_pass=*/1),
-            /*nuw_step=*/true, /*disable_vec_unroll=*/false);
-        Val* out_count = f_end[0];
-        if (sink_errors) EmitBailIf(fn, f_end[1], overflow, "stage.fok");
+        std::vector<SsaValueId> f_inits{z64};
+        if (sink_errors) f_inits.push_back(bfalse);
+        auto flp =
+            b.BeginLoop(SsaRegionKind::kLoopVec, loop_tag + ".flt", z64,
+                        count_arg, f_inits, 1, 0, 0, /*nuw_step=*/true, false);
+        const auto fnxt = emit_body_step(flp.iv, flp.carried, kInvalidSsaValue,
+                                         {}, {}, {}, /*split_pass=*/1);
+        const auto f_end = b.EndLoop(flp, fnxt);
+        const SsaValueId out_count = f_end[0];
+        if (sink_errors) EmitBailIf(b, f_end[1], bail_ret);
         EmitIfThen(
-            u, u.Ne(out_count, u.I64(0)), (loop_tag + ".has").c_str(), [&] {
+            b, b.ICmp(SsaCmpPred::kNe, out_count, z64), loop_tag + ".has", [&] {
               if (programs.size() == 1U &&
                   emit_l19_proj(out_count, /*split_pass=*/2,
                                 loop_tag + ".prj")) {
                 return;
               }
-              vector<Val*> p_inits;
-              if (sink_errors) p_inits.push_back(BFalse(u));
-              if (carry_nw) p_inits.insert(p_inits.end(), nw_count, u.I64(0));
-              const auto p_end = EmitLoopRegion<1U>(
-                  fn, u.I64(0), out_count, p_inits, loop_tag + ".prj",
-                  make_body(nullptr, {}, {}, {}, /*split_pass=*/2),
-                  /*nuw_step=*/true, /*disable_vec_unroll=*/false);
-              if (sink_errors) {
-                EmitBailIf(fn, p_end[0], overflow, "stage.pok");
-              }
+              std::vector<SsaValueId> p_inits;
+              if (sink_errors) p_inits.push_back(bfalse);
+              if (carry_nw) p_inits.insert(p_inits.end(), nw_count, z64);
+              auto plp = b.BeginLoop(SsaRegionKind::kLoopVec, loop_tag + ".prj",
+                                     z64, out_count, p_inits, 1, 0, 0,
+                                     /*nuw_step=*/true, false);
+              const auto pnxt = emit_body_step(plp.iv, plp.carried,
+                                               kInvalidSsaValue, {}, {}, {},
+                                               /*split_pass=*/2);
+              const auto p_end = b.EndLoop(plp, pnxt);
+              if (sink_errors) EmitBailIf(b, p_end[0], bail_ret);
               if (carry_nw) {
-                flush_pending_tail(out_count, span<Val* const>(p_end).subspan(
-                                                  sink_errors ? 1U : 0U));
+                flush_pending_tail(out_count,
+                                   span<const SsaValueId>(p_end).subspan(
+                                       sink_errors ? 1U : 0U));
               }
             });
-        Ret(u, out_count);
+        b.Return(out_count);
         return;
       } else {
-        for (size_t k = 0; k < nw_count; ++k) inits.push_back(u.I64(0));
-        // Keep the selected-row gather fallback (`stage_gen`) scalar so Tier B
-        // does not emit a bloated gather-vectorized loop + epilogue in the same
-        // function frame as the dense fast path.
-        BB* pre_loop = CurBB(u);
-        BB* skip_loop = nullptr;
+        for (size_t k = 0; k < nw_count; ++k) inits.push_back(z64);
         if (invariant_filter) {
           const auto& pass = filter_cache.back().value;
-          BB* run_loop = u.BB(fn, loop_tag + ".run");
-          skip_loop = u.BB(fn, loop_tag + ".skip");
-          CBr(u, u.And(u.Not(pass.is_null), u.Ne(pass.bits, u.I64(0))),
-              run_loop, skip_loop);
-          SetIP(u, run_loop);
-        }
-        end = EmitLoopRegion<1U>(fn, u.I64(0), count_arg, inits, loop_tag,
-                                 make_body(), /*nuw_step=*/true,
-                                 /*disable_vec_unroll=*/!is_dense);
-        if (skip_loop != nullptr) {
-          BB* loop_exit = CurBB(u);
-          Br(u, skip_loop);
-          SetIP(u, skip_loop);
-          for (size_t k = 0; k < end.size(); ++k) {
-            end[k] = u.Phi2(end[k]->getType(), end[k], loop_exit, inits[k],
-                            pre_loop);
-          }
+          const SsaValueId take = senv.Band(
+              senv.Bnot(pass.is_null), b.ICmp(SsaCmpPred::kNe, pass.bits, z64));
+          std::vector<SsaType> etys;
+          etys.reserve(inits.size());
+          for (SsaValueId v : inits) etys.push_back(b.Program().insts[v].type);
+          auto ih = b.BeginIf(loop_tag + ".run", take, etys);
+          auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, loop_tag, z64,
+                                count_arg, inits, 1, 0, 0, /*nuw_step=*/true,
+                                /*disable_vec_unroll=*/!is_dense);
+          const auto nxt = emit_body_step(lp.iv, lp.carried, kInvalidSsaValue,
+                                          {}, {}, {}, 0);
+          const auto l_end = b.EndLoop(lp, nxt);
+          b.BeginElse(ih, l_end, loop_tag + ".skip");
+          end = b.EndIf(ih, inits);
+        } else {
+          auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, loop_tag, z64,
+                                count_arg, inits, 1, 0, 0, /*nuw_step=*/true,
+                                /*disable_vec_unroll=*/!is_dense);
+          const auto nxt = emit_body_step(lp.iv, lp.carried, kInvalidSsaValue,
+                                          {}, {}, {}, 0);
+          end = b.EndLoop(lp, nxt);
         }
       }
     }
-    Val* out_count = filter ? end[0] : count_arg;
-    if (sink_errors) EmitBailIf(fn, end[filter ? 1 : 0], overflow, "stage.ok");
-    if (elide_hot_nulls) {
-      // Output null bitmap is elided in hot IR (`outputs[i].nulls` may be
-      // nullptr; RunStage zeroes caller-supplied bitmaps in C++).
-    } else if ((filter && track_nw) || flat_flush_nw) {
-      flush_pending_tail(out_count, span<Val* const>(end).subspan(nw_base));
-    }
-    Ret(u, out_count);
-  };
-  // M1 explicit fixed-width SIMD (<W x T>, W ∈ {2,4,8} divisor of 64) with
-  // L10 Word64MaskSkip per 64-row block. Routes through Tier A with
-  // `llvm.loop.vectorize.enable = false`, zero fast-math flags, zero
-  // `!invariant.load`, trap-sanitized inactive lanes, and a single post-loop
-  // error exit. Selected (`selection != nullptr`) reuses `stage_gen`.
-  auto emit_simd_dense = [&] {
-    using enum LambScalar::Kind;
-    using DK = LambScalar::DerivedKind;
-    const unsigned W = simd_width;
-    const string_view tgt_feats = SharedOrcJitEngine::Global().TargetFeatures();
-    Ty* v64 = VecTy(u.i64, W);
-    Ty* v32 = VecTy(u.i32, W);
-    Ty* vf64 = VecTy(u.b.getDoubleTy(), W);
-    Ty* v1 = VecTy(u.i1, W);
-    Ty* mask_int_ty = u.b.getIntNTy(W);
-    auto splat64 = [&](Val* s) { return Splat(u, W, s); };
-    auto splat32 = [&](Val* s) { return Splat(u, W, s); };
-    auto splat1 = [&](Val* s) { return Splat(u, W, s); };
-    auto splatf = [&](Val* s) { return Splat(u, W, s); };
-    auto vi64 = [&](uint64_t c) { return splat64(u.I64(c)); };
-    auto vi32 = [&](uint32_t c) { return splat32(u.I32(c)); };
-    auto vi1 = [&](bool c) { return splat1(c ? BTrue(u) : BFalse(u)); };
-    auto vf = [&](double c) {
-      return splatf(llvm::ConstantFP::get(u.b.getDoubleTy(), c));
-    };
-    Val* vf_inf =
-        splatf(llvm::ConstantFP::getInfinity(u.b.getDoubleTy(), false));
-    llvm::SmallVector<llvm::Constant*, 8> ramp_elems;
-    llvm::SmallVector<int, 8> slice_lo_mask;
-    llvm::SmallVector<int, 8> slice_hi_mask;
-    for (unsigned k = 0; k < W; ++k) {
-      ramp_elems.push_back(u.I32(k));
-      slice_lo_mask.push_back(static_cast<int>(2U * k));
-      slice_hi_mask.push_back(static_cast<int>(2U * k + 1U));
-    }
-    Val* ramp32 = llvm::ConstantVector::get(ramp_elems);
-    Ty* v2w64 = VecTy(u.i64, W * 2U);
 
-    // E20 + E18: typed lane (`v` is `<W x double>` when `is_double`, `<W x
-    // i64>`
-    // `{len, pfx4}` when `is_slice` with `slice_hi` holding `{inlined_tail8 |
-    // ptr_bits}` and `slice_base` preserving pure pointer provenance with zero
-    // `inttoptr`, else `<W x i64>`). Strictly zero fast-math flags.
-    struct VecLane {
-      Val* v{};
-      Val* is_null{};
-      bool is_double{};
-      bool is_slice{};
-      Val* slice_hi{};
-      Val* slice_base{};
-      Val* slice_lit_inl{};
-      bool slice_always_inl{};
-      bool slice_never_inl{};
+    const SsaValueId out_count = filter ? end[0] : count_arg;
+    if (sink_errors) EmitBailIf(b, end[filter ? 1U : 0U], bail_ret);
+    if (!elide_hot_nulls && ((filter && track_nw) || flat_flush_nw)) {
+      flush_pending_tail(out_count,
+                         span<const SsaValueId>(end).subspan(nw_base));
+    }
+    b.Return(out_count);
+  };
+
+  // ---- Explicit Fixed-Width SIMD Emitter (`simd_width >= 2`, dense) --------
+  auto emit_simd_dense = [&] {
+    const auto W = static_cast<uint8_t>(simd_width);
+    const std::string_view tgt_feats =
+        SharedOrcJitEngine::Global().TargetFeatures();
+    const bool has_avx512f =
+        tgt_feats.find("+avx512f") != std::string_view::npos;
+    SsaVecExprEnv venv{.senv = senv,
+                       .b = b,
+                       .W = W,
+                       .deopt_ret = deopt_ret,
+                       .filter = filter,
+                       .programs = programs,
+                       .shape_specs = shape_specs};
+    const SsaValueId v_zero = venv.Vi64(0);
+    const SsaValueId v_false = venv.Vi1(false);
+
+    const SsaSimdDecFrame filter_dec_frame =
+        filter ? venv.BuildSimdDecFrame(*filter, filter_cols, filter_literals,
+                                        filter_hoisted_num_lits)
+               : SsaSimdDecFrame{};
+    std::vector<SsaSimdDecFrame> proj_dec_frames(programs.size());
+    for (size_t i = 0; i < programs.size(); ++i) {
+      proj_dec_frames[i] = venv.BuildSimdDecFrame(
+          *programs[i], bindings[i].cols, bindings[i].literals,
+          bindings[i].hoisted_num_lits, needed_of(i), proj_out_decimals(i));
+    }
+    const SsaSimdSliceFrame filter_slice_frame =
+        filter
+            ? venv.BuildSimdSliceFrame(0U, *filter, filter_literals,
+                                       filter_derived, filter_imm_str_globals)
+            : SsaSimdSliceFrame{};
+    std::vector<SsaSimdSliceFrame> proj_slice_frames(programs.size());
+    for (size_t i = 0; i < programs.size(); ++i) {
+      proj_slice_frames[i] = venv.BuildSimdSliceFrame(
+          static_cast<uint32_t>(i + 1U), *programs[i], bindings[i].literals,
+          bindings[i].derived, bindings[i].imm_str_globals, needed_of(i));
+    }
+
+    auto store_vec_lane = [&](const SsaVecLane& x, SsaValueId base,
+                              SsaValueId idx,
+                              uint32_t vec_align = alignof(int64_t)) {
+      b.StoreAt(base, idx, x.v, vec_align);
     };
-    struct VecChecked {
-      VecLane value;
-      Val* failed{};
+    auto append_vec_null = [&](SsaValueId cur_word, SsaValueId vnull,
+                               SsaValueId off) -> SsaValueId {
+      if (IsConstFalse(b.Program(), vnull)) return cur_word;
+      return b.Or(cur_word, b.Shl(venv.PackMask(vnull), off));
     };
-    auto to_vf64 = [&](const VecLane& x) -> Val* {
-      return x.is_double ? x.v : u.b.CreateSIToFP(x.v, vf64);
+    auto make_row_vec = [&](SsaValueId lane_base) -> SsaValueId {
+      return b.Iota(b.Trunc(lane_base, SsaType::I32()), SsaType::I32(W));
     };
-    // Bridges to the shared lane-width-agnostic operator core.
-    auto to_ssa = [](const VecLane& x) -> SsaLane {
-      return {x.v, x.is_null, x.is_double};
+    auto store_vec_rows = [&](SsaValueId cursor, SsaValueId lane_base) {
+      b.StoreAt(logical_rows_arg, cursor, make_row_vec(lane_base),
+                alignof(uint32_t));
     };
-    auto from_ssa = [&](const SsaLane& x) -> VecLane {
-      const bool as_fp = x.is_double && !x.bits->getType()->isFPOrFPVectorTy();
-      return {as_fp ? BCast(u, x.bits, vf64) : x.bits, x.is_null, x.is_double};
+    auto emit_compress_rows = [&](SsaValueId cursor, SsaValueId lane_base,
+                                  SsaValueId keep_v) -> SsaValueId {
+      return b.CompressStore(logical_rows_arg, cursor, make_row_vec(lane_base),
+                             keep_v, /*exact_bounds=*/false);
     };
-    auto as_i64 = [&](const VecLane& x) -> Val* {
-      return x.is_double ? BCast(u, x.v, v64) : x.v;
+    auto emit_compress_val = [&](const SsaVecLane& x, SsaValueId dst_base,
+                                 SsaValueId cursor, SsaValueId keep_v) {
+      (void)b.CompressStore(dst_base, cursor, venv.AsBitsV(x.v), keep_v,
+                            /*exact_bounds=*/false);
     };
-    auto as_bits_v = [&](Val* x) -> Val* {
-      return x->getType()->isFPOrFPVectorTy() ? BCast(u, x, v64) : x;
-    };
-    auto fabs_v = [&](Val* f) -> Val* {
-      return u.b.CreateCall(u.Intrinsic(Intr::fabs, {vf64}), {f});
-    };
-    auto is_inf_f = [&](Val* f) -> Val* {
-      return u.b.CreateFCmpOEQ(fabs_v(f), vf_inf);
-    };
-    auto is_fin_f = [&](Val* f) -> Val* {
-      return u.b.CreateFCmpOLT(fabs_v(f), vf_inf);
-    };
-    auto is_i1_false = [&](Val* x) -> bool { return x == vi1(false); };
-    auto load_bm_word = [&](Val* bm, Val* word_idx) -> Val* {
-      return u.IfElse(
-          IsNullP(u, bm), "vbm.null", [&]() -> Val* { return u.I64(0); },
-          [&]() -> Val* {
-            return load_in(u.i64, bm, word_idx, /*inbounds=*/true);
-          });
-    };
-    auto bm_slice = [&](Val* bm_word, Val* bit_off) -> Val* {
-      if (!bm_word) return vi1(false);
-      Val* shifted = u.LShr(bm_word, bit_off);
-      return BCast(u, Trunc(u, shifted, mask_int_ty), v1);
-    };
-    auto load_bm_slice_at = [&](Val* bm, Val* lane_base) -> Val* {
-      return u.IfElse(
-          IsNullP(u, bm), "rbm.0", [&]() -> Val* { return vi1(false); },
-          [&]() -> Val* {
-            if (W <= 8U) {
-              Val* b = load_in(u.i8, bm, u.LShr(lane_base, u.I64(3)),
-                               /*inbounds=*/true);
-              if (W < 8U) {
-                Val* sh = Trunc(u, u.And(lane_base, u.I64(7)), u.i8);
-                b = u.LShr(b, sh);
-              }
-              Val* m = (W == 8U) ? b : Trunc(u, b, mask_int_ty);
-              return BCast(u, m, v1);
-            }
-            Val* w = load_in(u.i64, bm, u.LShr(lane_base, u.I64(6)),
-                             /*inbounds=*/true);
-            return bm_slice(w, u.And(lane_base, u.I64(63)));
-          });
-    };
-    auto pack_mask = [&](Val* vkeep) -> Val* {
-      return u.Z64(BCast(u, vkeep, mask_int_ty));
-    };
-    auto popcnt_mask = [&](Val* vkeep) -> Val* {
-      Val* mi = BCast(u, vkeep, mask_int_ty);
-      return u.Z64(
-          u.b.CreateCall(u.Intrinsic(Intr::ctpop, {mask_int_ty}), {mi}));
-    };
-    auto load_vec_lane = [&](bool flt, Val* base, Val* idx,
-                             unsigned vec_align = alignof(int64_t)) -> Val* {
-      Val* p = IGep(u, u.i64, base, idx);
-      auto* ld = u.Load(flt ? vf64 : v64, p);
-      ld->setAlignment(llvm::Align(vec_align));
-      return ld;
-    };
-    auto gather_vec_lane = [&](bool flt, Val* base, Val* rows,
-                               Val* mask) -> Val* {
-      Val* ptrs = IGep(u, u.i64, base, rows);
-      Val* passthru = flt ? vf(0.0) : vi64(0);
-      auto* g =
-          u.b.CreateMaskedGather(flt ? vf64 : v64, ptrs,
-                                 llvm::Align(alignof(int64_t)), mask, passthru);
-      TagAlias(g, in_scope_md, in_noalias_md);
-      return g;
-    };
-    auto gather_bm_at = [&](Val* bm, Val* rows, Val* mask) -> Val* {
-      return u.IfElse(
-          IsNullP(u, bm), "gbm.0", [&]() -> Val* { return vi1(false); },
-          [&]() -> Val* {
-            Val* widx = u.LShr(rows, vi64(6));
-            Val* bidx = u.And(rows, vi64(63));
-            Val* ptrs = IGep(u, u.i64, bm, widx);
-            auto* words = u.b.CreateMaskedGather(
-                v64, ptrs, llvm::Align(alignof(uint64_t)), mask, vi64(0));
-            TagAlias(words, in_scope_md, in_noalias_md);
-            Val* bit = u.And(u.LShr(words, bidx), vi64(1));
-            return u.Ne(bit, vi64(0));
-          });
-    };
-    auto store_vec_lane = [&](const VecLane& x, Val* base, Val* idx,
-                              unsigned vec_align = alignof(int64_t)) {
-      Val* p = IGep(u, u.i64, base, idx);
-      auto* st = u.b.CreateStore(x.v, p);
-      st->setAlignment(llvm::Align(vec_align));
-    };
-    auto append_vec_null = [&](Val* cur_word, Val* vnull, Val* off) -> Val* {
-      if (is_i1_false(vnull)) return cur_word;
-      return u.Or(cur_word, u.Shl(pack_mask(vnull), off));
-    };
-    auto make_row_vec = [&](Val* lane_base) -> Val* {
-      return u.Add(splat32(Trunc(u, lane_base, u.i32)), ramp32);
-    };
-    auto store_vec_rows = [&](Val* cursor, Val* lane_base) {
-      Val* p = IGep(u, u.i32, logical_rows_arg, cursor);
-      auto* st = u.b.CreateStore(make_row_vec(lane_base), p);
-      st->setAlignment(llvm::Align(alignof(uint32_t)));
-    };
-    auto emit_compress_rows = [&](Val* cursor, Val* lane_base, Val* keep_v) {
-      // `cursor <= lane_base` and `lane_base + W <= full_end <= count_arg`.
-      EmitCompressStore(u, fn, make_row_vec(lane_base), logical_rows_arg,
-                        cursor, keep_v, W, /*is_64=*/false, tgt_feats);
-    };
-    auto emit_compress_val = [&](const VecLane& x, Val* dst_base, Val* cursor,
-                                 Val* keep_v) {
-      EmitCompressStore(u, fn, as_bits_v(x.v), dst_base, cursor, keep_v, W,
-                        /*is_64=*/true, tgt_feats);
-    };
-    // Portable branchless compaction of `W` null bits under `keep_mask` into
-    // the low `popcnt(keep_mask)` bits of a uint64_t word (S7 band 2).
-    auto compact_null_bits = [&](Val* keep_bits, Val* vnull) -> Val* {
-      if (is_i1_false(vnull)) return u.I64(0);
-      Val* null_bits = pack_mask(vnull);
-      Val* out = u.I64(0);
-      Val* pos = u.I64(0);
-      for (unsigned j = 0; j < W; ++j) {
-        Val* kb =
-            u.And(j == 0 ? keep_bits : u.LShr(keep_bits, u.I64(j)), u.I64(1));
-        Val* nb =
-            u.And(j == 0 ? null_bits : u.LShr(null_bits, u.I64(j)), u.I64(1));
-        out = u.Or(out, u.Shl(u.And(nb, kb), pos));
-        pos = u.Add(pos, kb);
+    auto compact_null_bits = [&](SsaValueId keep_bits,
+                                 SsaValueId vnull) -> SsaValueId {
+      if (IsConstFalse(b.Program(), vnull)) return z64;
+      const SsaValueId null_bits = venv.PackMask(vnull);
+      SsaValueId out = z64;
+      SsaValueId pos = z64;
+      for (uint8_t j = 0; j < W; ++j) {
+        const SsaValueId kb =
+            b.And(j == 0 ? keep_bits : b.LShr(keep_bits, b.ConstI64(j)), one64);
+        const SsaValueId nb =
+            b.And(j == 0 ? null_bits : b.LShr(null_bits, b.ConstI64(j)), one64);
+        out = b.Or(out, b.Shl(b.And(nb, kb), pos));
+        pos = b.Add(pos, kb);
       }
       return out;
     };
-    // Appends `k` (in [0, W], W <= 8) packed bits into `pending[o]` at `cur`,
-    // flushing the full 64-bit word whenever `bo + k >= 64`.
-    auto append_compacted_nulls = [&](Val* cur, Val* k_cnt, Val* keep_bits,
-                                      const vector<Val*>& vnulls,
-                                      vector<Val*>& pending) {
+    auto append_compacted_nulls = [&](SsaValueId cur, SsaValueId k_cnt,
+                                      SsaValueId keep_bits,
+                                      const std::vector<SsaValueId>& vnulls,
+                                      std::vector<SsaValueId>& pending) {
       if (pending.empty()) return;
-      Val* wi = u.LShr(cur, u.I64(6));
-      Val* bo = u.And(cur, u.I64(63));
-      Val* sum = u.b.CreateAdd(bo, k_cnt, "", true, false);
-      Val* crosses = Uge(u, sum, u.I64(64));
-      Val* rsh = u.And(u.Sub(u.I64(64), bo), u.I64(63));
-      Val* bo_zero = u.Eq(bo, u.I64(0));
-      vector<Val*> comps(pending.size(), u.I64(0));
-      vector<Val*> merged(pending.size(), u.I64(0));
+      const SsaValueId wi = b.LShr(cur, b.ConstI64(6));
+      const SsaValueId bo = b.And(cur, b.ConstI64(63));
+      const SsaValueId sum = b.Add(bo, k_cnt, SsaCheckMode::kNuw);
+      const SsaValueId crosses = b.ICmp(SsaCmpPred::kUGe, sum, b.ConstI64(64));
+      const SsaValueId rsh = b.And(b.Sub(b.ConstI64(64), bo), b.ConstI64(63));
+      const SsaValueId bo_zero = b.ICmp(SsaCmpPred::kEq, bo, z64);
+      std::vector<SsaValueId> comps(pending.size(), z64);
+      std::vector<SsaValueId> merged(pending.size(), z64);
       for (size_t o = 0; o < pending.size(); ++o) {
         comps[o] = compact_null_bits(keep_bits, vnulls[o]);
-        merged[o] = u.Or(pending[o], u.Shl(comps[o], bo));
+        merged[o] = b.Or(pending[o], b.Shl(comps[o], bo));
       }
-      BB* pre = CurBB(u);
-      BB* fl = u.BB(fn, "s7.nfl");
-      BB* dn = u.BB(fn, "s7.ndn");
-      CBr(u, crosses, fl, dn, u.UnlikelyWeights());
-      SetIP(u, fl);
-      vector<Val*> rem(pending.size(), u.I64(0));
+      const std::vector<SsaType> rts(pending.size(), SsaType::I64());
+      auto ih = b.BeginIf("s7.nfl", crosses, rts, SsaBranchHint::kUnlikely);
+      std::vector<SsaValueId> rem(pending.size(), z64);
       for (size_t o = 0; o < pending.size(); ++o) {
         store_null_word(merged[o], bindings[active_out_slots[o]], wi);
-        rem[o] = u.Sel(bo_zero, u.I64(0), u.LShr(comps[o], rsh));
+        rem[o] = b.Select(bo_zero, z64, b.LShr(comps[o], rsh));
       }
-      Br(u, dn);
-      SetIP(u, dn);
-      for (size_t o = 0; o < pending.size(); ++o) {
-        pending[o] = u.Phi2(u.i64, rem[o], fl, merged[o], pre);
-      }
+      b.BeginElse(ih, rem);
+      pending = b.EndIf(ih, merged);
     };
 
-    // E10: lazy deopt exit for speculative <W x i64> Dec64 SIMD (i64 overflow
-    // or bad kFrameSlot scale -> RunStage delegates transparently to Tier C0).
-    BB* deopt_bb = nullptr;
-    auto get_deopt_bb = [&]() -> BB* {
-      if (!deopt_bb) {
-        auto saved = u.b.saveIP();
-        deopt_bb = u.BB(fn, "simd.deopt");
-        SetIP(u, deopt_bb);
-        Ret(u, u.I64(UINT64_MAX - 1ULL));
-        u.b.restoreIP(saved);
-      }
-      return deopt_bb;
-    };
-    auto get_simd_pow10_i64 = [&](Val* exp_i64) -> Val* {
-      return EmitLoadPow10I64(u, exp_i64);
-    };
-    auto const_pow10_u64 = [](uint8_t exp) noexcept -> uint64_t {
-      return U64(Pow10U128(exp));
-    };
-    struct SimdDecCmp {
-      Val* bound_vec{};
-      Val* is_const{};
-      Val* const_val{};
-      Cmp::Predicate pred{Cmp::ICMP_EQ};
-      bool lit_on_rhs{};
-      bool prepared{};
-    };
-    struct SimdDecOp {
-      Val* scale_i64{};
-      optional<uint8_t> static_scale{};
-      Val* lit_vec{};
-      SimdDecCmp cmp{};
-      Val* l_mul_vec{};
-      Val* r_mul_vec{};
-      bool needs_l_mul{};
-      bool needs_r_mul{};
-      bool is_dec_op{};
-    };
-    struct SimdDecFrame {
-      vector<SimdDecOp> ops;
-      bool has_numeric{false};
-      bool may_deopt_in_loop{false};
-    };
-    const auto prep_cmp_mem = HelperMemoryEffects(MR::Ref, MR::NoModRef);
-    const auto prep_parts_mem = HelperMemoryEffects(MR::NoModRef, MR::NoModRef);
-    auto cmp_pred_for_dec = [](BO eff_op) noexcept -> Cmp::Predicate {
-      const BO mapped = eff_op == BO::kLessThan            ? BO::kLessThanEquals
-                        : eff_op == BO::kGreaterThanEquals ? BO::kGreaterThan
-                                                           : eff_op;
-      return CmpPred(mapped).value_or(Cmp::ICMP_EQ);
-    };
-    auto emit_deopt_if = [&](Val* cond, const char* tag) {
-      if (cond != BFalse(u)) EmitBailIf(fn, cond, get_deopt_bb(), tag);
-    };
-    auto build_simd_dec_frame =
-        [&](const LambScalar& program, span<const InputBinding> cols,
-            Val* literals, span<const HoistedNumLit> hoisted_lits,
-            span<const uint8_t> needed = {},
-            span<const LambScalar::DecimalInput> out_dec = {}) -> SimdDecFrame {
-      SimdDecFrame fr;
-      const size_t n = program.code.size();
-      for (size_t id = 0; id < n; ++id) {
-        if (!needed.empty() && needed[id] == 0U) continue;
-        if (program.code[id].type == VT::kNumeric) {
-          fr.has_numeric = true;
-          break;
-        }
-      }
-      if (!fr.has_numeric) return fr;
-      fr.ops.resize(n);
-      // Determine which kFrameSlot/kImm kNumeric leaves are used strictly in
-      // comparisons (so they use exact TinylambPrepareDec64Cmp without needing
-      // to fit in i64) vs also in arithmetic/control-flow.
-      vector<uint8_t> non_cmp_user(n, 0);
-      for (size_t i = 0; i < n; ++i) {
-        if (!needed.empty() && needed[i] == 0U) continue;
-        const auto& inst = program.code[i];
-        if (inst.kind == kMask || inst.kind == kDerivedFrame) continue;
-        const bool is_cmp_bin =
-            (inst.kind == kBinary || inst.kind == kNullIf) &&
-            LambScalar::IsComparisonPredicate(inst.op);
-        if (is_cmp_bin) {
-          if (inst.kind == kNullIf) non_cmp_user[inst.lhs] = 1;
-          continue;
-        }
-        program.ForEachOperand(
-            static_cast<uint32_t>(i),
-            [&](uint32_t c, LambScalar::Mask) { non_cmp_user[c] = 1; });
-      }
-      if (!out_dec.empty()) {
-        auto mark_root = [&](size_t ri, size_t rid) {
-          if (ri < out_dec.size() &&
-              out_dec[ri].layout == DecimalLayout::kDec64 && rid < n &&
-              (needed.empty() || needed[rid] != 0U)) {
-            non_cmp_user[rid] = 1;
-          }
-        };
-        if (program.outputs.empty()) {
-          if (n > 0) mark_root(0U, n - 1U);
-        } else {
-          for (size_t ri = 0; ri < program.outputs.size(); ++ri)
-            mark_root(ri, program.outputs[ri]);
-        }
-      }
-      auto scale_of = [&](size_t idx) -> pair<Val*, optional<uint8_t>> {
-        const auto& c = program.code[idx];
-        if (c.type == VT::kNumeric) {
-          return {fr.ops[idx].scale_i64, fr.ops[idx].static_scale};
-        }
-        return {u.I64(0), uint8_t{0}};
-      };
-      auto prepare_align = [&](size_t l_id, size_t r_id, SimdDecOp& dst) {
-        const auto [lsc, lstat] = scale_of(l_id);
-        const auto [rsc, rstat] = scale_of(r_id);
-        if (program.code[l_id].kind == kNull) {
-          dst.scale_i64 = rsc;
-          dst.static_scale = rstat;
-          return;
-        }
-        if (program.code[r_id].kind == kNull) {
-          dst.scale_i64 = lsc;
-          dst.static_scale = lstat;
-          return;
-        }
-        if (lstat.has_value() && rstat.has_value()) {
-          const uint8_t ls = *lstat;
-          const uint8_t rs = *rstat;
-          const uint8_t cs = std::max(ls, rs);
-          dst.scale_i64 = u.I64(cs);
-          dst.static_scale = cs;
-          if (ls != rs) {
-            const auto d = static_cast<uint8_t>(ls < rs ? rs - ls : ls - rs);
-            if (d > 18U) {
-              emit_deopt_if(BTrue(u), "dec.align.ok");
-              return;
-            }
-            Val*& mul_v = ls < rs ? dst.l_mul_vec : dst.r_mul_vec;
-            bool& need = ls < rs ? dst.needs_l_mul : dst.needs_r_mul;
-            mul_v = vi64(const_pow10_u64(d));
-            need = true;
-            fr.may_deopt_in_loop = true;
-          }
-          return;
-        }
-        Val* l_ge_r = Uge(u, lsc, rsc);
-        Val* common = u.Sel(l_ge_r, lsc, rsc);
-        Val* diff = u.Sel(l_ge_r, u.Sub(lsc, rsc), u.Sub(rsc, lsc));
-        emit_deopt_if(u.Ult(u.I64(18), diff), "dec.align.ok");
-        Val* fac = get_simd_pow10_i64(diff);
-        Val* lm = u.Sel(l_ge_r, u.I64(1), fac);
-        Val* rm = u.Sel(l_ge_r, fac, u.I64(1));
-        dst.scale_i64 = common;
-        dst.l_mul_vec = splat64(lm);
-        dst.r_mul_vec = splat64(rm);
-        dst.needs_l_mul = true;
-        dst.needs_r_mul = true;
-        fr.may_deopt_in_loop = true;
-      };
-      for (size_t i = 0; i < n; ++i) {
-        if (!needed.empty() && needed[i] == 0U) continue;
-        const auto& inst = program.code[i];
-        auto& op = fr.ops[i];
-        if (inst.kind == kMask || inst.kind == kDerivedFrame) continue;
-        if (!InstTouchesNumeric(program, i)) continue;
-        op.is_dec_op = true;
-        switch (inst.kind) {
-          case kInput: {
-            const uint8_t sc = cols[inst.lhs].decimal.scale;
-            op.scale_i64 = u.I64(sc);
-            op.static_scale = sc;
-            break;
-          }
-          case kNull:
-          case kPromoteNumeric:
-            op.scale_i64 = u.I64(0);
-            op.static_scale = uint8_t{0};
-            break;
-          case kImm: {
-            const int64_t hi = program.imm_words[inst.lhs];
-            const int64_t lo = program.imm_words[inst.lhs + 1];
-            const auto sc =
-                static_cast<uint8_t>(program.imm_words[inst.lhs + 2]);
-            op.scale_i64 = u.I64(sc);
-            op.static_scale = sc;
-            if (hi == (lo < 0 ? int64_t{-1} : int64_t{0}) && sc <= 18U) {
-              op.lit_vec = vi64(U64(lo));
-            }
-            break;
-          }
-          case kFrameSlot: {
-            if (non_cmp_user[i]) {
-              Val* v128 = hoisted_lits[i].i128_val;
-              Val* sc = hoisted_lits[i].scale_i64;
-              Val* lo = Trunc(u, v128, u.i64);
-              Val* hi = Trunc(u, u.b.CreateLShr(v128, 64), u.i64);
-              Val* sign = AShr(u, lo, u.I64(63));
-              Val* bad = u.Or(u.Ne(hi, sign), u.Ult(u.I64(18), sc));
-              emit_deopt_if(bad, "dec.lit.ok");
-              op.scale_i64 = sc;
-              op.lit_vec = splat64(lo);
-            } else if (i < hoisted_lits.size() &&
-                       hoisted_lits[i].bad_scale != nullptr) {
-              emit_deopt_if(hoisted_lits[i].bad_scale, "dec.lit.bad");
-            }
-            break;
-          }
-          case kNullIfError:
-          case kUnary:
-          case kCallBuiltin:
-            if (inst.type == VT::kNumeric) {
-              op.scale_i64 = fr.ops[inst.lhs].scale_i64;
-              op.static_scale = fr.ops[inst.lhs].static_scale;
-              if ((inst.kind == kUnary && inst.unary == UO::kMinus) ||
-                  (inst.kind == kCallBuiltin && inst.builtin == SF::kAbs)) {
-                fr.may_deopt_in_loop = true;
-              }
-            }
-            break;
-          case kIfError:
-          case kSelect:
-          case kCoalesce: {
-            const uint32_t y_id =
-                inst.kind == kSelect ? program.SelectThen(i) : inst.lhs;
-            const uint32_t n_id =
-                inst.kind == kSelect ? program.SelectElse(i) : inst.rhs;
-            prepare_align(y_id, n_id, op);
-            break;
-          }
-          case kNullIf:
-          case kBinary: {
-            if (LambScalar::IsComparisonPredicate(inst.op)) {
-              const auto& li = program.code[inst.lhs];
-              const auto& ri = program.code[inst.rhs];
-              const bool l_lit = li.type == VT::kNumeric &&
-                                 (li.kind == kFrameSlot || li.kind == kImm);
-              const bool r_lit = ri.type == VT::kNumeric &&
-                                 (ri.kind == kFrameSlot || ri.kind == kImm);
-              if (l_lit || r_lit) {
-                const bool lit_rhs = r_lit;
-                const uint32_t lit_id = lit_rhs ? inst.rhs : inst.lhs;
-                const uint32_t col_id = lit_rhs ? inst.lhs : inst.rhs;
-                const auto& lit_inst = program.code[lit_id];
-                const BO eff_op =
-                    LambScalar::IsDistinct(inst.op)
-                        ? BO::kEquals
-                        : (lit_rhs ? inst.op : FlipComparison(inst.op));
-                const auto [col_sc, col_stat] = scale_of(col_id);
-                Val* bound_val = nullptr;
-                Val* mode_val = nullptr;
-                if (lit_inst.kind == kImm && col_stat.has_value()) {
-                  const auto r = PrepareDec64CmpExact(
-                      program.imm_words[lit_inst.lhs],
-                      std::bit_cast<uint64_t>(
-                          program.imm_words[lit_inst.lhs + 1]),
-                      U64(program.imm_words[lit_inst.lhs + 2]), *col_stat,
-                      eff_op);
-                  bound_val = u.I64(r.bits);
-                  mode_val = u.I64(r.tag);
-                } else {
-                  const bool is_imm = lit_inst.kind == kImm;
-                  const auto op_u32 = u.I32(static_cast<uint32_t>(eff_op));
-                  auto* call =
-                      is_imm
-                          ? u.b.CreateCall(
-                                u.DeclareHelper(
-                                    "TinylambPrepareDec64CmpParts", word_res_ty,
-                                    {u.i64, u.i64, u.i64, u.i64, u.i32},
-                                    prep_parts_mem, {}, {}, true, true),
-                                {u.I64(U64(program.imm_words[lit_inst.lhs])),
-                                 u.I64(
-                                     U64(program.imm_words[lit_inst.lhs + 1])),
-                                 u.I64(
-                                     U64(program.imm_words[lit_inst.lhs + 2])),
-                                 col_sc, op_u32})
-                          : u.b.CreateCall(
-                                u.DeclareHelper(
-                                    "TinylambPrepareDec64Cmp", word_res_ty,
-                                    {u.ptr, u.i64, u.i64, u.i32}, prep_cmp_mem,
-                                    {0}, {0}, true, true),
-                                {literals, u.I64(lit_inst.lhs), col_sc,
-                                 op_u32});
-                  bound_val = Ev(u, call, 0);
-                  mode_val = Ev(u, call, 1);
-                }
-                emit_deopt_if(u.Eq(mode_val, u.I64(kDec64CmpInvalid)),
-                              "dec.cmp.ok");
-                op.cmp.bound_vec = splat64(bound_val);
-                op.cmp.is_const =
-                    splat1(u.Ule(mode_val, u.I64(kDec64CmpAlwaysTrue)));
-                op.cmp.const_val =
-                    splat1(u.Eq(mode_val, u.I64(kDec64CmpAlwaysTrue)));
-                op.cmp.pred = cmp_pred_for_dec(eff_op);
-                op.cmp.lit_on_rhs = lit_rhs;
-                op.cmp.prepared = true;
-              } else {
-                prepare_align(inst.lhs, inst.rhs, op);
-              }
-              if (inst.kind == kNullIf && inst.type == VT::kNumeric) {
-                op.scale_i64 = fr.ops[inst.lhs].scale_i64;
-                op.static_scale = fr.ops[inst.lhs].static_scale;
-              }
-            } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract) {
-              prepare_align(inst.lhs, inst.rhs, op);
-              fr.may_deopt_in_loop = true;
-            } else if (inst.op == BO::kMultiply) {
-              const auto [lsc, lstat] = scale_of(inst.lhs);
-              const auto [rsc, rstat] = scale_of(inst.rhs);
-              if (lstat.has_value() && rstat.has_value()) {
-                const auto sum_sc = static_cast<unsigned>(*lstat) + *rstat;
-                if (sum_sc > Numeric128::kMaxScale) {
-                  emit_deopt_if(BTrue(u), "dec.mulsc.ok");
-                }
-                op.scale_i64 = u.I64(sum_sc);
-                op.static_scale = static_cast<uint8_t>(sum_sc);
-              } else {
-                Val* sum_sc = u.Add(lsc, rsc);
-                emit_deopt_if(u.Ult(u.I64(Numeric128::kMaxScale), sum_sc),
-                              "dec.mulsc.ok");
-                op.scale_i64 = sum_sc;
-              }
-              fr.may_deopt_in_loop = true;
-            }
-            break;
-          }
-          default:
-            break;
-        }
-      }
-      if (!out_dec.empty()) {
-        auto check_out_root = [&](size_t ri, size_t rid) {
-          if (ri >= out_dec.size() ||
-              out_dec[ri].layout != DecimalLayout::kDec64 || rid >= n ||
-              (!needed.empty() && needed[rid] == 0U)) {
-            return;
-          }
-          const auto& rop = fr.ops[rid];
-          if (rop.static_scale.has_value()) {
-            if (*rop.static_scale != out_dec[ri].scale) {
-              emit_deopt_if(BTrue(u), "dec.outsc.ok");
-            }
-          } else if (rop.scale_i64 != nullptr) {
-            emit_deopt_if(u.Ne(rop.scale_i64, u.I64(out_dec[ri].scale)),
-                          "dec.outsc.ok");
-          } else {
-            emit_deopt_if(BTrue(u), "dec.outsc.ok");
-          }
-          fr.may_deopt_in_loop = true;
-        };
-        if (program.outputs.empty()) {
-          if (n > 0) check_out_root(0U, n - 1U);
-        } else {
-          for (size_t ri = 0; ri < program.outputs.size(); ++ri)
-            check_out_root(ri, program.outputs[ri]);
-        }
-      }
-      return fr;
-    };
-    const SimdDecFrame filter_dec_frame =
-        filter ? build_simd_dec_frame(*filter, filter_cols, filter_literals,
-                                      filter_hoisted_num_lits)
-               : SimdDecFrame{};
-    vector<SimdDecFrame> proj_dec_frames(programs.size());
-    for (size_t i = 0; i < programs.size(); ++i) {
-      const span<const uint8_t> needed = needed_of(i);
-      proj_dec_frames[i] = build_simd_dec_frame(
-          *programs[i], bindings[i].cols, bindings[i].literals,
-          bindings[i].hoisted_num_lits, needed, proj_out_decimals(i));
-    }
-
-    // E18: hoist kImm and kFrameSlot slice literals once in fn's prologue into
-    // `<W x i64>` `{len, pfx4}` + `{tail8}` splats plus pure byte-buffer
-    // pointer provenance (zero stack allocas, zero `inttoptr`).
-    struct SimdSliceLit {
-      Val* lo_vec{};
-      Val* hi_vec{};
-      Val* body_ptr{};
-      Val* is_inl_i1{};
-      bool always_inl{};
-      bool never_inl{};
-      bool valid{};
-    };
-    struct SimdLikeInfo {
-      optional<LikeShape> spec_shape;
-      Val* needle_len{};
-      Val* needle_len32_v{};
-      Val* w1{};
-      Val* pat_len{};
-      Val* pat_data{};
-      Val* pfx_val_v{};
-      Val* pfx_mask_v{};
-      Val* hi_val_v{};
-      Val* hi_mask_v{};
-      Val* needle_le4{};
-      Val* needle_le12{};
-      Val* suf_data{};
-      Val* suf_val_v{};
-      Val* suf_mask_v{};
-      Val* needle_le8{};
-      Val* cnt_data{};
-      Val* b0{};
-      Val* b1{};
-      Val* off_diff{};
-      Val* like_kind{};
-      Val* is_exact{};
-      Val* pat_lo_vec{};
-      Val* pat_hi_vec{};
-      Val* pat_is_inl{};
-    };
-    struct SimdSliceFrame {
-      vector<SimdSliceLit> lits;
-      std::unordered_map<uint32_t, SimdLikeInfo> likes;
-      bool has_slice{false};
-      bool may_deopt_in_loop{false};
-    };
-    auto build_simd_slice_frame =
-        [&](uint32_t frame_idx, const LambScalar& program, Val* literals,
-            const DerivedMap& derived, span<Val* const> imm_str_globals,
-            span<const uint8_t> needed = {}) -> SimdSliceFrame {
-      SimdSliceFrame fr;
-      for (size_t id = 0; id < program.code.size(); ++id) {
-        if (!needed.empty() && needed[id] == 0U) continue;
-        const auto& inst = program.code[id];
-        if (LambScalar::SliceInput(inst.type)) {
-          fr.has_slice = true;
-          if (inst.kind == kCallBuiltin &&
-              (inst.builtin == SF::kLower || inst.builtin == SF::kUpper)) {
-            fr.may_deopt_in_loop = true;
-          }
-        }
-      }
-      if (!fr.has_slice) return fr;
-      fr.lits.resize(program.code.size());
-      std::unordered_map<uint32_t, SimdSliceLit> by_slot;
-      for (size_t id = 0; id < program.code.size(); ++id) {
-        if (!needed.empty() && needed[id] == 0U) continue;
-        const auto& inst = program.code[id];
-        if (!LambScalar::SliceInput(inst.type)) continue;
-        if (inst.kind == kImm) {
-          const string_view text = program.ImmText(inst);
-          uint64_t w0 = 0;
-          uint64_t w1 = 0;
-          SimdSliceLit lit;
-          if (text.size() <= StringSlice::kInlineLimit) {
-            const StringSlice s = StringSlice::MakeInline(text);
-            std::memcpy(&w0, &s, sizeof(w0));
-            std::memcpy(&w1, reinterpret_cast<const char*>(&s) + 8, sizeof(w1));
-            lit.always_inl = true;
-            lit.is_inl_i1 = BTrue(u);
-          } else {
-            const StringSlice s = StringSlice::MakePointer(
-                text.data(), static_cast<uint32_t>(text.size()));
-            std::memcpy(&w0, &s, sizeof(w0));
-            lit.never_inl = true;
-            lit.is_inl_i1 = BFalse(u);
-          }
-          lit.lo_vec = vi64(w0);
-          lit.hi_vec = vi64(w1);
-          lit.body_ptr = imm_str_globals[id];
-          lit.valid = true;
-          fr.lits[id] = lit;
-        } else if (inst.kind == kFrameSlot) {
-          auto [it, fresh] = by_slot.try_emplace(inst.lhs);
-          if (fresh) {
-            SimdSliceLit lit;
-            Val* body_off = load_in(u.i64, literals, u.I64(inst.lhs));
-            Val* body = Gep(u, u.i64, literals, body_off);
-            lit.body_ptr = body;
-            Val* w0 = nullptr;
-            Val* w1 = nullptr;
-            Val* len32 = nullptr;
-            if (auto dit = derived.find(
-                    LambScalar::DerivedUseKey(DK::kSliceHeader8, inst.lhs));
-                dit != derived.end()) {
-              Val* hdr_slot = dit->second.w0;
-              w0 = load_in(u.i64, hdr_slot, u.I64(0));
-              w1 = load_in(u.i64, hdr_slot, u.I64(1));
-              if constexpr (std::endian::native == std::endian::little) {
-                len32 = Trunc(u, w0, u.i32);
-              } else {
-                len32 = Trunc(u, u.LShr(w0, u.I64(32)), u.i32);
-              }
-              if (const auto st =
-                      find_shape_tag(frame_idx, inst.lhs, DK::kSliceHeader8)) {
-                const auto slc = static_cast<SliceLenClass>(*st);
-                if (slc == SliceLenClass::kEmpty ||
-                    slc == SliceLenClass::kTiny1To4 ||
-                    slc == SliceLenClass::kInline5To12) {
-                  lit.always_inl = true;
-                } else {
-                  lit.never_inl = true;
-                }
-              }
-            } else {
-              Val* len64 = load_in(u.i64, body, u.I64(0));
-              emit_deopt_if(u.Ult(u.I64(UINT32_MAX), len64), "sl.lit.ok");
-              auto* pack_fn = u.DeclareHelper(
-                  "TinylambPackSliceHeader", word_res_ty, {u.ptr},
-                  llvm::MemoryEffects::argMemOnly(MR::Ref), {0}, {0},
-                  /*no_sync_no_free=*/true, /*preserve_most=*/true);
-              Val* packed_res = u.b.CreateCall(pack_fn, {body});
-              w0 = Ev(u, packed_res, 0);
-              w1 = Ev(u, packed_res, 1);
-              len32 = Trunc(u, len64, u.i32);
-            }
-            lit.lo_vec = splat64(w0);
-            lit.hi_vec = splat64(w1);
-            lit.is_inl_i1 =
-                lit.always_inl
-                    ? BTrue(u)
-                    : (lit.never_inl
-                           ? BFalse(u)
-                           : u.Ule(len32, u.I32(StringSlice::kInlineLimit)));
-            lit.valid = true;
-            it->second = lit;
-          }
-          fr.lits[id] = it->second;
-        }
-      }
-      // B1: pre-hoist LIKE pattern descriptors once per batch in fn's prologue
-      // (zero per-row descriptor reloads or TinylambCompareText calls).
-      auto pack_needle_u64 = [&](Val* ptr, Val* nbytes) -> pair<Val*, Val*> {
-        auto res = u.ForLoop(
-            fn, u.I64(0), nbytes, u.I64(1), {u.I64(0)}, nullptr, "lk.pack",
-            [&](Val* k, const auto& st) -> array<Val*, 1> {
-              Val* b = u.Z64(u.LoadAt(u.i8, ptr, k));
-              return {u.Or(st[0], u.Shl(b, u.Shl(k, u.I64(3))))};
-            },
-            /*nuw_step=*/true);
-        Val* sh_bits = u.And(u.Shl(nbytes, u.I64(3)), u.I64(63));
-        Val* mask = u.Sel(u.Eq(nbytes, u.I64(8)), u.I64(~uint64_t{0}),
-                          u.Sub(u.Shl(u.I64(1), sh_bits), u.I64(1)));
-        return {res[0], mask};
-      };
-      for (const auto& inst : program.code) {
-        if (inst.kind != kDerivedFrame ||
-            inst.GetDerivedKind() != DK::kLikeDesc) {
-          continue;
-        }
-        const uint32_t src_slot = inst.rhs;
-        if (fr.likes.contains(src_slot)) continue;
-        const auto dit =
-            derived.find(LambScalar::DerivedUseKey(DK::kLikeDesc, src_slot));
-        const auto sit = by_slot.find(src_slot);
-        if (dit == derived.end() || sit == by_slot.end()) continue;
-        SimdLikeInfo info;
-        if (const auto st =
-                find_shape_tag(frame_idx, src_slot, DK::kLikeDesc)) {
-          const auto ls = static_cast<LikeShape>(*st);
-          if (ls == LikeShape::kExact || ls == LikeShape::kPrefix ||
-              ls == LikeShape::kSuffix || ls == LikeShape::kContains) {
-            info.spec_shape = ls;
-          }
-        }
-        if (!info.spec_shape.has_value() ||
-            *info.spec_shape == LikeShape::kSuffix ||
-            *info.spec_shape == LikeShape::kContains) {
-          fr.may_deopt_in_loop = true;
-        }
-        info.needle_len = dit->second.w0;
-        info.w1 = dit->second.w1;
-        info.needle_len32_v = splat32(Trunc(u, info.needle_len, u.i32));
-        Val* body = sit->second.body_ptr;
-        info.pat_len = load_in(u.i64, body, u.I64(0));
-        info.pat_data = Gep(u, u.i8, body, u.I64(8));
-        info.pat_lo_vec = sit->second.lo_vec;
-        info.pat_hi_vec = sit->second.hi_vec;
-        info.pat_is_inl = sit->second.is_inl_i1;
-        if (!info.spec_shape.has_value()) {
-          // Guard unspecialized LIKE kernel against General/Affix/Invalid.
-          Val* err_tag = u.And(info.w1, u.I64(3));
-          Val* kind =
-              u.And(u.LShr(info.w1, u.I64(kLikeDescKindShift)), u.I64(3));
-          Val* is_cnt = u.Eq(kind, u.I64(kLikeDescKindContains));
-          Val* cnt_non_ascii = u.And(
-              is_cnt,
-              u.Eq(u.And(info.w1, u.I64(kLikeDescAsciiLiteral)), u.I64(0)));
-          Val* bad_shape = u.Or(
-              u.Ne(err_tag, u.I64(0)),
-              u.Or(u.Eq(info.needle_len, u.I64(UINT64_MAX)),
-                   u.Or(u.Eq(kind, u.I64(kLikeDescKindAffix)), cnt_non_ascii)));
-          emit_deopt_if(bad_shape, "lk.shape.ok");
-          info.like_kind = kind;
-          info.is_exact = u.Eq(info.needle_len, info.pat_len);
-        }
-        const bool need_pfx = !info.spec_shape.has_value() ||
-                              *info.spec_shape == LikeShape::kPrefix;
-        const bool need_suf = !info.spec_shape.has_value() ||
-                              *info.spec_shape == LikeShape::kSuffix;
-        const bool need_cnt = !info.spec_shape.has_value() ||
-                              *info.spec_shape == LikeShape::kContains;
-        if (need_pfx) {
-          Val* safe_len = u.Sel(u.Ule(info.needle_len, info.pat_len),
-                                info.needle_len, u.I64(0));
-          Val* pfx_n = u.Sel(u.Ult(safe_len, u.I64(4)), safe_len, u.I64(4));
-          auto [pv, pm] = pack_needle_u64(info.pat_data, pfx_n);
-          info.pfx_val_v = splat64(u.Shl(pv, u.I64(32)));
-          info.pfx_mask_v = splat64(u.Shl(pm, u.I64(32)));
-          Val* has_hi =
-              u.And(u.Ult(u.I64(4), safe_len),
-                    u.Ule(safe_len, u.I64(StringSlice::kInlineLimit)));
-          Val* hi_n = u.Sel(has_hi, u.Sub(safe_len, u.I64(4)), u.I64(0));
-          auto [hv, hm] =
-              pack_needle_u64(Gep(u, u.i8, info.pat_data, u.I64(4)), hi_n);
-          info.hi_val_v = splat64(hv);
-          info.hi_mask_v = splat64(hm);
-          info.needle_le4 = u.Ule(info.needle_len, u.I64(4));
-          info.needle_le12 =
-              u.Ule(info.needle_len, u.I64(StringSlice::kInlineLimit));
-        }
-        if (need_suf) {
-          Val* fits = u.Ule(info.needle_len, info.pat_len);
-          Val* suf_off =
-              u.Sel(fits, u.Sub(info.pat_len, info.needle_len), u.I64(0));
-          info.suf_data = Gep(u, u.i8, info.pat_data, suf_off);
-          Val* suf_n = u.Sel(u.And(fits, u.Ule(info.needle_len, u.I64(8))),
-                             info.needle_len, u.I64(0));
-          auto [sv, sm] = pack_needle_u64(info.suf_data, suf_n);
-          info.suf_val_v = splat64(sv);
-          info.suf_mask_v = splat64(sm);
-          info.needle_le8 = u.Ule(info.needle_len, u.I64(8));
-        }
-        if (need_cnt) {
-          Val* lo = u.LShr(info.w1, u.I64(kLikeDescContainsOffShift));
-          info.cnt_data = Gep(u, u.i8, info.pat_data, lo);
-          info.b0 = u.And(u.LShr(info.w1, u.I64(16)), u.I64(0xFF));
-          info.b1 = u.And(u.LShr(info.w1, u.I64(24)), u.I64(0xFF));
-          info.off_diff = u.And(u.LShr(info.w1, u.I64(32)), u.I64(0xFF));
-        }
-        fr.likes.emplace(src_slot, info);
-      }
-      return fr;
-    };
-    const SimdSliceFrame filter_slice_frame =
-        filter ? build_simd_slice_frame(0U, *filter, filter_literals,
-                                        filter_derived, filter_imm_str_globals)
-               : SimdSliceFrame{};
-    vector<SimdSliceFrame> proj_slice_frames(programs.size());
-    for (size_t i = 0; i < programs.size(); ++i) {
-      const span<const uint8_t> needed = needed_of(i);
-      proj_slice_frames[i] = build_simd_slice_frame(
-          static_cast<uint32_t>(i + 1U), *programs[i], bindings[i].literals,
-          bindings[i].derived, bindings[i].imm_str_globals, needed);
-    }
-
-    auto eval_vec =
-        [&](const LambScalar& program, span<const InputBinding> cols,
-            Val* literals, const DerivedMap& derived,
-            const std::unordered_map<Val*, Val*>& bm_words, Val* lane_base,
-            Val* bit_off, bool all_nn, Val** err_out, Val** replay_out,
-            const StageOptResult* opt = nullptr,
-            span<const uint8_t> needed = {},
-            span<const size_t> active_roots = {},
-            const SimdDecFrame* dec_frame = nullptr,
-            const SimdSliceFrame* slice_frame = nullptr,
-            unsigned vec_align = alignof(int64_t), Val* gather_rows = nullptr,
-            Val* gather_mask = nullptr) -> vector<VecChecked> {
-      const size_t n = program.code.size();
-      uint32_t frame_idx = UINT32_MAX;
-      if (&program == filter) {
-        frame_idx = 0U;
-      } else {
-        for (size_t pi = 0; pi < programs.size(); ++pi) {
-          if (&program == programs[pi]) {
-            frame_idx = static_cast<uint32_t>(pi + 1U);
-            break;
-          }
-        }
-      }
-      const auto fact_at = [&](size_t id) noexcept -> const ScalarInstFacts* {
-        return (opt != nullptr && id < opt->facts.size()) ? &opt->facts[id]
-                                                          : nullptr;
-      };
-      const auto is_bool_canon = [&](size_t id) noexcept {
-        // Do NOT trust `LambScalar::Predicate(inst)` here: a raw `kInput` with
-        // `predicate_result = true` may carry non-canonical payloads like `2`
-        // unless `stage_opt` proved/guarded `bool_canonical != kNone`.
-        const ScalarInstFacts* f = fact_at(id);
-        return f != nullptr && f->bool_canonical != FS::kNone;
-      };
-      const auto is_err_never = [&](size_t id) noexcept {
-        const ScalarInstFacts* f = fact_at(id);
-        return f != nullptr && f->error_state == ErrorState::kNever &&
-               f->error_strength != FS::kNone;
-      };
-      const auto is_known_fin = [&](size_t id) noexcept {
-        const ValueType t = program.code[id].type;
-        if (t == VT::kInt64 || t == VT::kDate || t == VT::kTime) {
-          return true;
-        }
-        const ScalarInstFacts* f = fact_at(id);
-        return f != nullptr && f->double_range.IsFiniteNoNan() &&
-               f->range_strength != FS::kNone;
-      };
-      const auto is_narrow_i32 = [&](size_t id) noexcept {
-        const ScalarInstFacts* f = fact_at(id);
-        return f != nullptr && f->narrow_signed_bits > 0 &&
-               f->narrow_signed_bits <= 32 && f->range_strength != FS::kNone;
-      };
-      const auto is_nonneg = [&](size_t id) noexcept {
-        const ScalarInstFacts* f = fact_at(id);
-        return f != nullptr && f->range_strength != FS::kNone &&
-               !f->int_range.is_empty && f->int_range.lo >= 0;
-      };
-      auto is_fp_chain_op = [](const LambScalar::Inst& inst) noexcept {
-        return inst.kind == kBinary && inst.type == VT::kDouble &&
-               (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
-                inst.op == BO::kMultiply);
-      };
-
-      // E20: precompute single-use, same-mask, non-NULL finite-no-NaN FP
-      // overflow-check coalescing (mandatory boundary at fdiv/comparisons/
-      // casts/roots/multi-use/nullable siblings).
-      vector<uint8_t> can_defer_fp_ovf(n, 0);
-      if (opt != nullptr) {
-        vector<uint32_t> use_cnt(n, 0);
-        vector<uint32_t> sole_user(n, UINT32_MAX);
-        vector<uint8_t> is_root(n, 0);
-        vector<uint8_t> static_nn(n, 0);
-        vector<uint8_t> fin_or_def(n, 0);
-        if (program.outputs.empty()) {
-          if (n > 0) is_root[n - 1] = 1;
-        } else {
-          for (uint32_t r : program.outputs) is_root[r] = 1;
-        }
-        for (size_t i = 0; i < n; ++i) {
-          const auto& inst = program.code[i];
-          if (inst.kind == kMask) {
-            ++use_cnt[inst.lhs];
-            is_root[inst.lhs] = 1;
-            continue;
-          }
-          if (uint32_t m = program.MaskOf(i); m != LambScalar::kRootMask) {
-            ++use_cnt[m - 1U];
-          }
-          program.ForEachOperand(static_cast<uint32_t>(i),
-                                 [&](uint32_t c, LambScalar::Mask) {
-                                   ++use_cnt[c];
-                                   sole_user[c] = static_cast<uint32_t>(i);
-                                 });
-          if (inst.kind == kInput) {
-            static_nn[i] = all_nn ? 1 : 0;
-          } else if (inst.kind == kImm || inst.kind == kFrameSlot ||
-                     inst.kind == kEmptyIn || inst.kind == kIsError) {
-            static_nn[i] = 1;
-          } else if (is_fp_chain_op(inst)) {
-            static_nn[i] = (static_nn[inst.lhs] && static_nn[inst.rhs]) ? 1 : 0;
-          }
-          if (is_known_fin(i)) {
-            fin_or_def[i] = 1;
-          } else if (is_fp_chain_op(inst) && static_nn[i] &&
-                     fin_or_def[inst.lhs] && fin_or_def[inst.rhs]) {
-            fin_or_def[i] = 1;
-          }
-        }
-        for (size_t i = 0; i < n; ++i) {
-          const auto& inst = program.code[i];
-          const ScalarInstFacts* sf = fact_at(i);
-          if (!is_fp_chain_op(inst) || is_root[i] || use_cnt[i] != 1U ||
-              !static_nn[i] || (sf && sf->unchecked != FS::kNone) ||
-              !fin_or_def[inst.lhs] || !fin_or_def[inst.rhs]) {
-            continue;
-          }
-          const uint32_t uid = sole_user[i];
-          if (uid >= n || program.MaskOf(uid) != program.MaskOf(i)) continue;
-          const auto& ui = program.code[uid];
-          const ScalarInstFacts* uf = fact_at(uid);
-          if (!is_fp_chain_op(ui) || !static_nn[uid] || is_err_never(uid) ||
-              (uf && (uf->unchecked != FS::kNone || uf->error_suppressed))) {
-            continue;
-          }
-          const uint32_t other = (ui.lhs == i) ? ui.rhs : ui.lhs;
-          if (!fin_or_def[other]) continue;
-          can_defer_fp_ovf[i] = 1;
-        }
-      }
-
-      vector<VecChecked> vals;
-      vals.reserve(n);
-      CivilCache vec_civil_cache;
-      vector<Val*> masks(program.masks.empty() ? 0 : n, nullptr);
-      auto mask_of = [&](size_t id) -> Val* {
-        const uint32_t m = program.MaskOf(id);
-        return m == LambScalar::kRootMask ? vi1(true) : masks[m - 1];
-      };
-      Val* replay_v = vi1(false);
-
-      auto emit_div_magic_i32_v = [&](Val* x64, Val* mul32_64, Val* s32_v,
-                                      Val* add_flag, Val* sub_flag) -> Val* {
-        Val* x32 = Trunc(u, x64, v32);
-        Val* prod = u.Mul(SExt(u, x32, v64), mul32_64);
-        Val* q32 = Trunc(u, u.LShr(prod, vi64(32)), v32);
-        q32 = u.Sel(add_flag, u.Add(q32, x32), q32);
-        q32 = u.Sel(sub_flag, u.Sub(q32, x32), q32);
-        q32 = AShr(u, q32, s32_v);
-        q32 = u.Add(q32, u.LShr(q32, vi32(31)));
-        return SExt(u, q32, v64);
-      };
-
-      auto try_div_mod_v = [&](bool is_mod, uint32_t lhs_id, uint32_t rhs_id,
-                               const VecLane& lv, const VecLane& rv,
-                               Val** e_out) -> optional<VecLane> {
-        const auto& ri = program.code[rhs_id];
-        Val* en = u.Or(lv.is_null, rv.is_null);
-        Val* nn = u.Not(en);
-        const bool lhs_i32 = is_narrow_i32(lhs_id);
-        const bool lhs_nn = is_nonneg(lhs_id);
-        if (ri.kind == kImm) {
-          return from_ssa(EmitDivModByImm(u, is_mod, program.imm_words[ri.lhs],
-                                          to_ssa(lv), en, lhs_nn, lhs_i32,
-                                          e_out));
-        }
-        if (ri.kind == kFrameSlot) {
-          const auto it =
-              derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
-          if (it == derived.end()) return std::nullopt;
-          const DerivedBinding dm =
-              it->second.w0 != nullptr
-                  ? it->second
-                  : unpack_div_magic(it->second.w1, it->second.lazy_off);
-          const optional<uint8_t> spec_div_tag =
-              find_shape_tag(frame_idx, ri.lhs, DK::kDivMagicI64);
-          // Reuse a single `splat64(dm.shift)` across both the pow2 and
-          // Granlund-Montgomery branches (shifting by `dm.shift` then `1` and
-          // deriving `(neg << (shift + 1)) - neg` avoids hoisting two extra
-          // per-divisor `%zmm` broadcasts that spill under 4+ divisors).
-          Val* sh_v = splat64(dm.shift);
-          auto emit_pow2_pos = [&]() -> Val* {
-            if (lhs_nn) {
-              if (is_mod) {
-                return u.And(lv.v, u.Sub(rv.v, vi64(1)));
-              }
-              return u.LShr(u.LShr(lv.v, sh_v), vi64(1));
-            }
-            Val* neg = u.LShr(lv.v, vi64(63));
-            Val* adj = u.Sub(u.Shl(u.Shl(neg, sh_v), vi64(1)), neg);
-            Val* q = AShr(u, AShr(u, u.Add(lv.v, adj), sh_v), vi64(1));
-            return is_mod ? u.Sub(lv.v, u.Shl(u.Shl(q, sh_v), vi64(1))) : q;
-          };
-          auto emit_gm64 = [&]() -> Val* {
-            Val* q = EmitSignedMulHi64Vec(u, lv.v, splat64(dm.w0), W);
-            q = u.Sel(dm.is_add, u.Add(q, lv.v), q);
-            q = u.Sel(dm.is_sub, u.Sub(q, lv.v), q);
-            q = AShr(u, q, sh_v);
-            q = u.Add(q, u.LShr(q, vi64(63)));
-            if (!dm_normal_only) {
-              q = u.Sel(dm.is_pos1, lv.v, q);
-              q = u.Sel(dm.is_neg1, Neg(u, lv.v), q);
-            }
-            return is_mod ? u.Sub(lv.v, u.Mul(q, rv.v)) : q;
-          };
-          auto emit_gm32 = [&]() -> Val* {
-            Val* mul32_s = SExt(
-                u,
-                Trunc(u, u.LShr(dm.w1, u.I64(LambScalar::kDivMagicI32MulOff)),
-                      u.i32),
-                u.i64);
-            Val* s32_s = Trunc(
-                u,
-                u.LShr(u.And(dm.w1, u.I64(LambScalar::kDivMagicI32ShiftMask)),
-                       u.I64(LambScalar::kDivMagicI32ShiftOff)),
-                u.i32);
-            Val* add32 = u.Ne(u.And(dm.w1, u.I64(LambScalar::kDivMagicI32Add)),
-                              u.I64(0));
-            Val* sub32 = u.Ne(u.And(dm.w1, u.I64(LambScalar::kDivMagicI32Sub)),
-                              u.I64(0));
-            Val* q = emit_div_magic_i32_v(lv.v, splat64(mul32_s),
-                                          splat32(s32_s), add32, sub32);
-            return is_mod ? u.Sub(lv.v, u.Mul(q, rv.v)) : q;
-          };
-          Val* out_bits = nullptr;
-          if (spec_div_tag.has_value() &&
-              static_cast<DivClass>(*spec_div_tag) == DivClass::kPow2Pos) {
-            out_bits = emit_pow2_pos();
-          } else if (spec_div_tag.has_value() &&
-                     static_cast<DivClass>(*spec_div_tag) ==
-                         DivClass::kI32Magic &&
-                     lhs_i32) {
-            out_bits = emit_gm32();
-          } else if (spec_div_tag.has_value() &&
-                     static_cast<DivClass>(*spec_div_tag) ==
-                         DivClass::kI64Magic) {
-            out_bits = emit_gm64();
-          } else {
-            out_bits =
-                u.IfElse(dm.is_pow2, "dm.pow2", emit_pow2_pos, [&]() -> Val* {
-                  if (!lhs_i32) return emit_gm64();
-                  Val* has_i32 =
-                      u.Ne(u.And(dm.w1, u.I64(LambScalar::kDivMagicHasI32)),
-                           u.I64(0));
-                  return u.IfElse(has_i32, "dm.i32", emit_gm32, emit_gm64);
-                });
-          }
-          if (dm_normal_only) {
-            *e_out = vi1(false);
-          } else {
-            Val* neg1_ovf =
-                u.Sel(dm.is_neg1, u.Eq(lv.v, vi64(U64(kI64Min))), vi1(false));
-            *e_out = u.And(nn, u.Sel(dm.is_zero, vi1(true), neg1_ovf));
-            replay_v = u.Or(replay_v,
-                            u.Sel(dm.is_err_replay,
-                                  u.And(mask_of(vals.size()), nn), vi1(false)));
-          }
-          return VecLane{out_bits, en, false};
-        }
-        return std::nullopt;
-      };
-
-      // Multiplies a Dec64 lane by a rescale factor; an i64 overflow on an
-      // `active` lane requests an exact Tier C0 replay. Wrap the partial-
-      // product sequence in `dec.mulhi.ok:` so BB-scoped IR checks isolate it
-      // from adjacent INT64 `mul` instructions (SimplifyCFG folds it back).
-      auto mul_or_replay = [&](Val* v, Val* factor, Val* active) -> Val* {
-        BB* mh_bb = u.BB(fn, "dec.mulhi.ok");
-        BB* cont_bb = u.BB(fn, "dec.mulhi.cont");
-        Br(u, mh_bb);
-        SetIP(u, mh_bb);
-        Val* lo = u.Mul(v, factor);
-        Val* hi = EmitSignedMulHi64Vec(u, v, factor, W);
-        Br(u, cont_bb);
-        SetIP(u, cont_bb);
-        Val* ovf = u.Ne(hi, AShr(u, lo, vi64(63)));
-        replay_v = u.Or(replay_v, u.And(active, ovf));
-        return lo;
-      };
-
-      auto emit_checked_fp_bin =
-          [&](BO op, const VecLane& l, const VecLane& r, Val* en, Val* nn,
-              Val** e_out, bool skip_check = false, bool defer_check = false,
-              bool has_deferred_child = false, bool l_known_fin = false,
-              bool r_known_fin = false) -> VecLane {
-        Val* lf = to_vf64(l);
-        Val* rf = to_vf64(r);
-        Val* d = nullptr;
-        Val* div0 = vi1(false);
-        if (op == BO::kAdd) {
-          d = u.b.CreateFAdd(lf, rf);
-        } else if (op == BO::kSubtract) {
-          d = u.b.CreateFSub(lf, rf);
-        } else if (op == BO::kMultiply) {
-          d = u.b.CreateFMul(lf, rf);
-        } else {
-          div0 = u.b.CreateFCmpOEQ(rf, vf(0.0));
-          Val* safe_r = skip_check ? rf : u.Sel(u.Or(en, div0), vf(1.0), rf);
-          d = u.b.CreateFDiv(lf, safe_r);
-        }
-        if ((skip_check && !has_deferred_child) || defer_check) {
-          *e_out = vi1(false);
-        } else if (has_deferred_child && op != BO::kDivide) {
-          // Catches both +-Inf and NaN produced by Inf*0 or Inf-Inf on a
-          // chain whose leaf inputs are all known finite-no-NaN.
-          *e_out = u.And(nn, u.Not(is_fin_f(d)));
-        } else {
-          Val* lf_ok = l_known_fin ? vi1(true) : is_fin_f(lf);
-          Val* rf_ok = r_known_fin ? vi1(true) : is_fin_f(rf);
-          Val* ovf = u.And(u.And(lf_ok, rf_ok), is_inf_f(d));
-          *e_out = u.And(nn, u.Or(div0, ovf));
-        }
-        return {d, en, true};
-      };
-
-      auto slice_len32_v = [&](Val* lo_v) -> Val* {
-        if constexpr (std::endian::native == std::endian::little) {
-          return Trunc(u, lo_v, v32);
-        } else {
-          return Trunc(u, u.LShr(lo_v, vi64(32)), v32);
-        }
-      };
-      auto slice_pfx_be32_v = [&](Val* lo_v) -> Val* {
-        if constexpr (std::endian::native == std::endian::little) {
-          Val* raw_pfx = Trunc(u, u.LShr(lo_v, vi64(32)), v32);
-          return u.b.CreateCall(u.Intrinsic(Intr::bswap, {v32}), {raw_pfx});
-        } else {
-          return Trunc(u, lo_v, v32);
-        }
-      };
-      auto slice_tail_be64_v = [&](Val* hi_v) -> Val* {
-        if constexpr (std::endian::native == std::endian::little) {
-          return u.b.CreateCall(u.Intrinsic(Intr::bswap, {v64}), {hi_v});
-        } else {
-          return hi_v;
-        }
-      };
-      auto swar_ascii_case_v = [&](Val* w, bool upper,
-                                   uint64_t hi_mask) -> Val* {
-        Val* w_lo = u.And(w, vi64(0x7F7F7F7F7F7F7F7FULL));
-        Val* add_c =
-            vi64(upper ? 0x1F1F1F1F1F1F1F1FULL : 0x3F3F3F3F3F3F3F3FULL);
-        Val* sub_c =
-            vi64(upper ? 0xFAFAFAFAFAFAFAFAULL : 0xDADADADADADADADAULL);
-        Val* is_hit = u.And(
-            u.And(u.And(u.Not(w), u.Add(w_lo, add_c)), u.Sub(sub_c, w_lo)),
-            vi64(hi_mask));
-        Val* bit = u.LShr(is_hit, vi64(2));
-        return upper ? u.Xor(w, bit) : u.Or(w, bit);
-      };
-      auto call_compare_slice_mask = [&](Val* cand_mask, const VecLane& l,
-                                         const VecLane& r, BO eff_op) -> Val* {
-        const auto mem = HelperMemoryEffects(MR::Ref, MR::Ref);
-        auto* callee = u.DeclareHelper(
-            "TinylambCompareSliceMask", u.i64,
-            {u.i64, u.ptr, u.ptr, u.i64, u.i64}, mem, {1, 2}, {1, 2},
-            /*no_sync_no_free=*/true, /*preserve_most=*/true);
-        const uint64_t op_flags =
-            (U64(eff_op) & 0xFFFFULL) |
-            (l.slice_lit_inl != nullptr ? (uint64_t{1} << 16U) : 0ULL) |
-            (r.slice_lit_inl != nullptr ? (uint64_t{1} << 17U) : 0ULL);
-        return u.b.CreateCall(callee, {cand_mask, l.slice_base, r.slice_base,
-                                       lane_base, u.I64(op_flags)});
-      };
-
-      for (size_t id = 0; id < n; ++id) {
-        if (!needed.empty() && needed[id] == 0U) {
-          vals.push_back({{vi64(0), vi1(false), false}, vi1(false)});
-          continue;
-        }
-        const auto& inst = program.code[id];
-        if (inst.kind == kDerivedFrame) {
-          vals.push_back({{vi64(0), vi1(false), false}, vi1(false)});
-          continue;
-        }
-        if (inst.kind == kMask) {
-          if (!masks.empty()) {
-            const auto& src = vals[inst.lhs];
-            masks[id] =
-                u.And(mask_of(id),
-                      EmitMaskCond(u, inst.GetMaskOp(),
-                                   {as_i64(src.value), src.value.is_null},
-                                   src.failed));
-          }
-          vals.push_back({{vi64(0), vi1(false), false}, vi1(false)});
-          continue;
-        }
-        const bool flt_ty = inst.type == VT::kDouble;
-        VecLane value{flt_ty ? vf(0.0) : vi64(0), vi1(false), flt_ty};
-        Val* failed = vi1(false);
-        bool date_in_range = false;
-        const ScalarInstFacts* sf = fact_at(id);
-        switch (inst.kind) {
-          case kInput: {
-            const auto& col = cols[inst.lhs];
-            Val* data = col.data;
-            Val* vnull = vi1(false);
-            if (gather_rows != nullptr) {
-              Val* bm = col.bitmap;
-              if (data == nullptr && col.inputs_base != nullptr) {
-                const uint64_t base_slot = uint64_t{col.col_idx} * 2;
-                data = load_in(u.ptr, col.inputs_base, u.I64(base_slot));
-                if (!all_nn) {
-                  bm = load_in(u.ptr, col.inputs_base, u.I64(base_slot + 1));
-                }
-              }
-              Val* active_m = gather_mask ? gather_mask : vi1(true);
-              if (!all_nn && bm != nullptr) {
-                vnull = gather_bm_at(bm, gather_rows, active_m);
-              }
-              Val* lv = gather_vec_lane(flt_ty, data, gather_rows, active_m);
-              value = {lv, vnull, flt_ty};
-              break;
-            }
-            if (data == nullptr && col.inputs_base != nullptr) {
-              const uint64_t base_slot = uint64_t{col.col_idx} * 2;
-              data = load_in(u.ptr, col.inputs_base, u.I64(base_slot));
-              if (!all_nn) {
-                Val* bm = load_in(u.ptr, col.inputs_base, u.I64(base_slot + 1));
-                vnull = load_bm_slice_at(bm, lane_base);
-              }
-            } else if (!all_nn) {
-              if (const auto it = bm_words.find(col.bitmap);
-                  it != bm_words.end()) {
-                vnull = bm_slice(it->second, bit_off);
-              } else if (col.bitmap != nullptr) {
-                vnull = load_bm_slice_at(col.bitmap, lane_base);
-              }
-            }
-            if (LambScalar::SliceInput(inst.type)) {
-              Val* p = IGep(u, u.i64, data, u.Shl(lane_base, u.I64(1)));
-              auto* raw = u.Load(v2w64, p);
-              raw->setAlignment(llvm::Align(alignof(StringSlice)));
-              if (col.data == nullptr) {
-                TagAlias(raw, in_scope_md, in_noalias_md);
-              }
-              Val* poison2w = llvm::PoisonValue::get(v2w64);
-              Val* v_lo = u.b.CreateShuffleVector(raw, poison2w, slice_lo_mask);
-              Val* v_hi = u.b.CreateShuffleVector(raw, poison2w, slice_hi_mask);
-              value = VecLane{
-                  .v = v_lo,
-                  .is_null = vnull,
-                  .is_double = false,
-                  .is_slice = true,
-                  .slice_hi = v_hi,
-                  .slice_base = data,
-              };
-              break;
-            }
-            Val* lv = load_vec_lane(flt_ty, data, lane_base, vec_align);
-            if (col.data == nullptr) {
-              TagAlias(llvm::cast<llvm::Instruction>(lv), in_scope_md,
-                       in_noalias_md);
-            }
-            if (all_nn && flt_ty && use_opt_facts && sf != nullptr &&
-                sf->range_strength != FS::kNone &&
-                sf->double_range.IsFiniteNoNan() &&
-                IsFpRoleInput(program, id)) {
-              SetNoFpClassNanInfMetadata(llvm::cast<llvm::Instruction>(lv));
-            }
-            value = {lv, vnull, flt_ty};
-            break;
-          }
-          case kFrameSlot:
-          case kImm: {
-            if (LambScalar::SliceInput(inst.type)) {
-              const auto& sl = slice_frame->lits[id];
-              value = VecLane{
-                  .v = sl.lo_vec,
-                  .is_null = vi1(false),
-                  .is_double = false,
-                  .is_slice = true,
-                  .slice_hi = sl.hi_vec,
-                  .slice_base = sl.body_ptr,
-                  .slice_lit_inl = sl.is_inl_i1,
-                  .slice_always_inl = sl.always_inl,
-                  .slice_never_inl = sl.never_inl,
-              };
-              break;
-            }
-            if (inst.type == VT::kNumeric) {
-              Val* lv = (dec_frame != nullptr && id < dec_frame->ops.size() &&
-                         dec_frame->ops[id].lit_vec != nullptr)
-                            ? dec_frame->ops[id].lit_vec
-                            : vi64(0);
-              value = {lv, vi1(false), false};
-              break;
-            }
-            if (inst.kind == kFrameSlot) {
-              Val* s = load_in(flt_ty ? u.b.getDoubleTy() : u.i64, literals,
-                               u.I64(inst.lhs));
-              value = {flt_ty ? splatf(s) : splat64(s), vi1(false), flt_ty};
-            } else {
-              const uint64_t raw = U64(program.imm_words[inst.lhs]);
-              value = {flt_ty ? vf(std::bit_cast<double>(raw)) : vi64(raw),
-                       vi1(false), flt_ty};
-            }
-            break;
-          }
-          case kPromoteNumeric:
-            value = vals[inst.lhs].value;
-            failed = vals[inst.lhs].failed;
-            break;
-          case kNull:
-            if (LambScalar::SliceInput(inst.type)) {
-              value = VecLane{
-                  .v = vi64(0),
-                  .is_null = vi1(true),
-                  .is_double = false,
-                  .is_slice = true,
-                  .slice_hi = vi64(0),
-                  .slice_always_inl = true,
-              };
-            } else {
-              value = {flt_ty ? vf(0.0) : vi64(0), vi1(true), flt_ty};
-            }
-            break;
-          case kEmptyIn:
-            value = {vi64(0), vi1(false), false};
-            break;
-          case kInSet: {
-            const auto& child = vals[inst.lhs];
-            const auto& db = derived.at(LambScalar::DerivedUseKey(
-                LambScalar::DerivedKind::kInSetDesc, inst.rhs));
-            const bool is_str = program.code[inst.lhs].type == VT::kVarChar;
-            Val* act = u.And(mask_of(id), u.And(u.Not(child.value.is_null),
-                                                u.Not(child.failed)));
-            failed = child.failed;
-            if (db.in_view == nullptr) {
-              replay_v = u.Or(replay_v, act);
-              value = {vi64(0), vi1(true), false};
-              break;
-            }
-            // Lanes that hit; a layout without a vector form replays.
-            auto emit_in_view = [&]() -> std::tuple<Val*, Val*, Val*> {
-              const InViewIr in{u, fn, db.in_view};
-              using IV = CompiledInPhysicalView;
-              Val* x = child.value.v;
-              Val* miss_null = splat1(in.HasNull());
-              auto null_of = [&](Val* found) {
-                return u.Or(child.value.is_null,
-                            u.And(u.Not(found), miss_null));
-              };
-              auto load_word = [&](Val* words, Val* index, Val* ok) -> Val* {
-                return u.b.CreateMaskedGather(v64, Gep(u, u.i64, words, index),
-                                              llvm::Align(alignof(uint64_t)),
-                                              u.And(act, ok), vi64(0));
-              };
-              auto small_str = [&] {
-                Val* len = ZExt(u, slice_len32_v(x), v64);
-                Val* raw8 = u.Or(u.LShr(x, vi64(32)),
-                                 u.Shl(child.value.slice_hi, vi64(32)));
-                return in.SmallStrings(len, raw8);
-              };
-              if constexpr (std::endian::native != std::endian::little) {
-                if (is_str) return {vi1(false), vi1(true), act};
-              }
-              const optional<uint8_t> tag =
-                  find_shape_tag(frame_idx, inst.rhs, DK::kInSetDesc);
-              if (tag.has_value()) {
-                // Compiled for one layout.
-                Val* found = nullptr;
-                switch (static_cast<InTier>(*tag)) {
-                  case InTier::kSmallStr:
-                    if (is_str) found = small_str();
-                    break;
-                  case InTier::kInline1To8:
-                    if (!is_str) found = in.InlineInts(x);
-                    break;
-                  case InTier::kMask64:
-                    if (!is_str) found = in.Mask64(x);
-                    break;
-                  case InTier::kBitset:
-                    if (!is_str) found = in.Bitset(x, load_word);
-                    break;
-                  default:
-                    break;
-                }
-                if (found != nullptr)
-                  return {found, null_of(found), vi1(false)};
-              }
-              Val* known = nullptr;
-              Val* kind = in.Kind();
-              auto none = [&] { return vi1(false); };
-              Val* found = nullptr;
-              if (is_str) {
-                known = u.Eq(kind, u.I64(IV::kInlineSmallStr));
-                found = in.Dispatch({{IV::kInlineSmallStr, small_str}}, none);
-              } else {
-                known = u.Ult(u.Sub(kind, u.I64(IV::kInlineInt)), u.I64(3));
-                found = in.Dispatch(
-                    {{IV::kInlineInt, [&] { return in.InlineInts(x); }},
-                     {IV::kMask64, [&] { return in.Mask64(x); }},
-                     {IV::kBitset, [&] { return in.Bitset(x, load_word); }}},
-                    none);
-              }
-              return {found, null_of(found), u.And(act, splat1(u.Not(known)))};
-            };
-            Val* hit = nullptr;
-            Val* is_null = nullptr;
-            Val* rep = nullptr;
-            if (derived_err_free) {
-              std::tie(hit, is_null, rep) = emit_in_view();
-            } else {
-              BB* valid_bb = u.BB(fn, "vpin.valid");
-              BB* bad_bb = u.BB(fn, "vpin.bad");
-              BB* m_bb = u.BB(fn, "vpin.m");
-              CBr(u, IsNotNullP(u, db.in_view), valid_bb, bad_bb,
-                  u.LikelyWeights());
-              SetIP(u, valid_bb);
-              auto [vh, vn, vr] = emit_in_view();
-              BB* valid_end = CurBB(u);
-              Br(u, m_bb);
-              SetIP(u, bad_bb);
-              Br(u, m_bb);
-              SetIP(u, m_bb);
-              hit = u.Phi2(v1, vh, valid_end, vi1(false), bad_bb);
-              is_null = u.Phi2(v1, vn, valid_end, vi1(true), bad_bb);
-              rep = u.Phi2(v1, vr, valid_end, act, bad_bb);
-            }
-            replay_v = u.Or(replay_v, rep);
-            value = {u.Sel(hit, vi64(1), vi64(0)), is_null, false};
-            break;
-          }
-          case kCheckBool: {
-            const auto& in = vals[inst.lhs];
-            if (is_bool_canon(inst.lhs)) {
-              value = in.value;
-              failed = in.failed;
-            } else {
-              failed = u.Or(in.failed, EmitNonBool(u, to_ssa(in.value)));
-              value = {u.And(in.value.v, vi64(1)), in.value.is_null, false};
-            }
-            break;
-          }
-          case kIsError:
-            value = {is_err_never(inst.lhs)
-                         ? vi64(0)
-                         : ZExt(u, vals[inst.lhs].failed, v64),
-                     vi1(false), false};
-            break;
-          case kNullIfError: {
-            const auto& in = vals[inst.lhs];
-            Val* nf = (is_err_never(inst.lhs) ||
-                       (sf && !sf->error_suppressed && is_i1_false(in.failed)))
-                          ? in.value.is_null
-                          : u.Or(in.value.is_null, in.failed);
-            value = {in.value.v, nf, in.value.is_double};
-            break;
-          }
-          case kInRange: {
-            const auto& xv = vals[inst.lhs].value;
-            const auto& lov = vals[program.InRangeLo(id)].value;
-            const auto& hiv = vals[program.InRangeHi(id)].value;
-            Val* in_rng = EmitInRangeCmp(u, xv.v, lov.v, hiv.v,
-                                         inst.InRangeFlags(), vi64(1));
-            value = {ZExt(u, in_rng, v64), xv.is_null, false};
-            failed = vals[inst.lhs].failed;
-            break;
-          }
-          case kCaseLut: {
-            const SsaLane r = EmitCaseLut(u, program.DecodeCaseLut(inst),
-                                          to_ssa(vals[inst.lhs].value));
-            value = {flt_ty ? BCast(u, r.bits, vf64) : r.bits, r.is_null,
-                     flt_ty};
-            failed = vals[inst.lhs].failed;
-            break;
-          }
-          case kIfError:
-          case kSelect:
-          case kCoalesce: {
-            const auto& lhs = vals[inst.lhs];
-            const bool is_sel = inst.kind == kSelect;
-            const bool is_rec = inst.kind == kIfError;
-            if (is_rec && is_err_never(inst.lhs) && inst.type != VT::kNumeric) {
-              Val* v = flt_ty ? to_vf64(lhs.value) : lhs.value.v;
-              value = {v, lhs.value.is_null, flt_ty};
-              failed = vi1(false);
-              break;
-            }
-            const auto& yes = is_sel ? vals[program.SelectThen(id)] : lhs;
-            const auto& no =
-                is_sel ? vals[program.SelectElse(id)] : vals[inst.rhs];
-            Val* take = u.Not(is_rec ? lhs.failed : lhs.value.is_null);
-            if (is_sel) take = u.And(take, u.Ne(lhs.value.v, vi64(0)));
-            auto lane_of = [&](const VecLane& arm) -> Val* {
-              return flt_ty ? to_vf64(arm) : arm.v;
-            };
-            Val* yv = lane_of(yes.value);
-            Val* nv = lane_of(no.value);
-            if (inst.type == VT::kNumeric && dec_frame != nullptr &&
-                id < dec_frame->ops.size()) {
-              const auto& dop = dec_frame->ops[id];
-              if (dop.needs_l_mul) {
-                yv = mul_or_replay(
-                    yv, dop.l_mul_vec,
-                    u.And(mask_of(id), u.And(take, u.Not(yes.value.is_null))));
-              }
-              if (dop.needs_r_mul) {
-                nv = mul_or_replay(
-                    nv, dop.r_mul_vec,
-                    u.And(mask_of(id),
-                          u.And(u.Not(take), u.Not(no.value.is_null))));
-              }
-            }
-            value = {u.Sel(take, yv, nv),
-                     u.Sel(take, yes.value.is_null, no.value.is_null), flt_ty};
-            failed = is_rec
-                         ? u.And(lhs.failed, no.failed)
-                         : u.Or(lhs.failed, u.Sel(take, yes.failed, no.failed));
-            break;
-          }
-          case kCast:
-          case kSafeCast: {
-            const auto& src = program.code[inst.lhs];
-            const auto& arg = vals[inst.lhs];
-            Val* e = vi1(false);
-            date_in_range = inst.type == VT::kDate && src.type != VT::kDate &&
-                            sf != nullptr && sf->unchecked != FS::kNone;
-            value = from_ssa(EmitFixedCastSsa(u, inst, src, to_ssa(arg.value),
-                                              date_in_range, &e));
-            failed = u.Or(arg.failed, e);
-            break;
-          }
-          case kUnary: {
-            const auto& ch = vals[inst.lhs];
-            const auto& c = ch.value;
-            Val* nn = u.Not(c.is_null);
-            Val* e = vi1(false);
-            if (inst.unary == UO::kMinus && inst.type == VT::kNumeric) {
-              auto [neg, ovf] =
-                  EmitOvf(u, Intr::ssub_with_overflow, vi64(0), c.v);
-              replay_v = u.Or(replay_v, u.And(mask_of(id), u.And(nn, ovf)));
-              value = {neg, c.is_null, false};
-            } else if (inst.unary == UO::kMinus && !c.is_double &&
-                       sf != nullptr && sf->unchecked != FS::kNone) {
-              const bool has_nsw =
-                  all_nn && program.MaskOf(id) == LambScalar::kRootMask &&
-                  is_i1_false(c.is_null);
-              value = {
-                  u.b.CreateSub(vi64(0), c.v, "", /*HasNUW=*/false, has_nsw),
-                  c.is_null, false};
-            } else {
-              value = from_ssa(
-                  c.is_double ? EmitUnaryDoubleSsa(u, inst.unary, to_ssa(c))
-                              : EmitUnarySsa(u, inst.unary, to_ssa(c), true, &e,
-                                             is_bool_canon(inst.lhs)));
-            }
-            failed = u.Or(ch.failed, e);
-            break;
-          }
-          case kCallBuiltin: {
-            const auto& a = vals[inst.lhs];
-            const uint32_t rhs_id =
-                inst.arity >= 2 ? program.CallArg(id, 1) : 0;
-            const auto* b = inst.arity >= 2 ? &vals[rhs_id] : nullptr;
-            Val* child_f = b ? u.Or(a.failed, b->failed) : a.failed;
-            Val* e = vi1(false);
-            if (a.value.is_slice) {
-              const ValueType src_t = program.code[inst.lhs].type;
-              if (LambScalar::ByteLength(inst.builtin, src_t)) {
-                Val* len64 = ZExt(u, slice_len32_v(a.value.v), v64);
-                value = {len64, a.value.is_null, false};
-              } else {
-                // E18: speculative <=12B ASCII SWAR SIMD LOWER/UPPER with
-                // transparent Tier C0 deopt on >12B or non-ASCII kVarChar.
-                const bool upper = inst.builtin == SF::kUpper;
-                const uint64_t pfx_hi_mask =
-                    std::endian::native == std::endian::little
-                        ? 0x8080808000000000ULL
-                        : 0x0000000080808080ULL;
-                Val* len32 = slice_len32_v(a.value.v);
-                Val* too_long =
-                    u.b.CreateICmpUGT(len32, vi32(StringSlice::kInlineLimit));
-                Val* bad = too_long;
-                if (src_t == VT::kVarChar) {
-                  Val* hi_bits = u.Or(
-                      u.And(a.value.v, vi64(pfx_hi_mask)),
-                      u.And(a.value.slice_hi, vi64(0x8080808080808080ULL)));
-                  Val* non_ascii = u.Ne(hi_bits, vi64(0));
-                  bad = u.Or(bad, non_ascii);
-                }
-                Val* act_nn = u.And(mask_of(id), u.Not(a.value.is_null));
-                replay_v = u.Or(replay_v, u.And(act_nn, bad));
-                Val* new_lo = swar_ascii_case_v(a.value.v, upper, pfx_hi_mask);
-                Val* new_hi = swar_ascii_case_v(a.value.slice_hi, upper,
-                                                0x8080808080808080ULL);
-                value = VecLane{
-                    .v = new_lo,
-                    .is_null = a.value.is_null,
-                    .is_double = false,
-                    .is_slice = true,
-                    .slice_hi = new_hi,
-                    .slice_always_inl = true,
-                };
-              }
-              failed = child_f;
-              break;
-            }
-            const bool unchecked = sf != nullptr && sf->unchecked != FS::kNone;
-            if (IsIntegerDatePart(inst.builtin)) {
-              value = from_ssa(EmitDatePartSsa(
-                  u, inst.builtin, program.code[inst.lhs].type == VT::kTime,
-                  to_ssa(a.value), unchecked,
-                  (uint64_t{program.MaskOf(id)} << 32U) | inst.lhs,
-                  vec_civil_cache, &e));
-            } else if (inst.builtin == SF::kUnixDate) {
-              value = {a.value.v, a.value.is_null, false};
-            } else if (inst.builtin == SF::kDateFromUnixDate) {
-              Val* oob = unchecked ? vi1(false)
-                                   : EmitOutside(u, a.value.v, kDateMinDays,
-                                                 kDateMaxDays);
-              e = u.And(u.Not(a.value.is_null), oob);
-              Val* safe = u.Sel(u.Or(a.value.is_null, oob), vi64(0), a.value.v);
-              value = {safe, a.value.is_null, false};
-            } else if (inst.builtin == SF::kAbs && inst.type == VT::kNumeric) {
-              Val* ovf = u.And(mask_of(id),
-                               u.And(u.Not(a.value.is_null),
-                                     u.Eq(a.value.v, vi64(U64(kI64Min)))));
-              replay_v = u.Or(replay_v, ovf);
-              value = from_ssa(*EmitNumericBuiltin(
-                  u, inst.builtin, to_ssa(a.value), nullptr, false, &e,
-                  /*checked=*/false));
-            } else if (inst.builtin == SF::kAbs && !a.value.is_double &&
-                       is_nonneg(inst.lhs)) {
-              value = {a.value.v, a.value.is_null, false};
-            } else if ((inst.builtin == SF::kIsInf ||
-                        inst.builtin == SF::kIsNan) &&
-                       is_known_fin(inst.lhs)) {
-              value = {vi64(0), a.value.is_null, false};
-            } else if (inst.builtin == SF::kGreatest ||
-                       inst.builtin == SF::kLeast) {
-              SsaLane acc = to_ssa(a.value);
-              for (uint8_t k = 1; k < inst.arity; ++k) {
-                const auto& rk = vals[program.CallArg(id, k)];
-                if (k >= 2) child_f = u.Or(child_f, rk.failed);
-                const SsaLane rv = to_ssa(rk.value);
-                acc =
-                    *EmitNumericBuiltin(u, inst.builtin, acc, &rv, flt_ty, &e);
-              }
-              if (flt_ty) acc = {EmitLaneToF64(u, acc), acc.is_null, true};
-              value = from_ssa(acc);
-            } else {
-              optional<VecLane> magic;
-              if (inst.builtin == SF::kDiv || inst.builtin == SF::kMod) {
-                magic = try_div_mod_v(inst.builtin == SF::kMod, inst.lhs,
-                                      rhs_id, a.value, b->value, &e);
-              }
-              const SsaLane bv = b != nullptr ? to_ssa(b->value) : SsaLane{};
-              value = magic ? *magic
-                            : from_ssa(*EmitNumericBuiltin(
-                                  u, inst.builtin, to_ssa(a.value),
-                                  b != nullptr ? &bv : nullptr, flt_ty, &e,
-                                  /*checked=*/!unchecked));
-            }
-            failed = u.Or(child_f, e);
-            break;
-          }
-          case kNullIf:
-          case kBinary: {
-            const auto& l = vals[inst.lhs].value;
-            const auto& r = vals[inst.rhs].value;
-            Val* en = u.Or(l.is_null, r.is_null);
-            Val* nn = u.Not(en);
-            Val* e = vi1(false);
-            if (l.is_slice) {
-              Val* act_nn = u.And(mask_of(id), nn);
-              if (LambScalar::IsLike(inst.op)) {
-                // B1: Tier A inline SIMD LIKE / NOT LIKE (Exact / Prefix /
-                // Suffix / Contains) with zero @TinylambCompareText calls and
-                // non-ASCII deopt to Tier C0 for Suffix/Contains.
-                const auto& lk =
-                    slice_frame->likes.at(program.code[inst.rhs].lhs);
-                Val* l_len = slice_len32_v(l.v);
-                Val* l_inl = u.Ule(l_len, vi32(StringSlice::kInlineLimit));
-                auto run_cand_lanes = [&](Val* cand_mask, Val* base_mask,
-                                          auto&& lane_fn) -> pair<Val*, Val*> {
-                  BB* pre_bb = CurBB(u);
-                  BB* loop_bb = u.BB(fn, "vlk.loop");
-                  BB* done_bb = u.BB(fn, "vlk.done");
-                  CBr(u, u.Ne(cand_mask, u.I64(0)), loop_bb, done_bb,
-                      u.UnlikelyWeights());
-                  SetIP(u, loop_bb);
-                  auto* rem_phi = u.b.CreatePHI(u.i64, 2, "vlk.rem");
-                  auto* acc_phi = u.b.CreatePHI(u.i64, 2, "vlk.acc");
-                  auto* na_phi = u.b.CreatePHI(u.i1, 2, "vlk.na");
-                  rem_phi->addIncoming(cand_mask, pre_bb);
-                  acc_phi->addIncoming(base_mask, pre_bb);
-                  na_phi->addIncoming(BFalse(u), pre_bb);
-                  Val* bit = u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
-                                            {rem_phi, BTrue(u)});
-                  Val* row_i = u.Add(lane_base, bit);
-                  Val* slice_ptr =
-                      Gep(u, u.i8, l.slice_base, u.Shl(row_i, u.I64(4)));
-                  SliceViewIr sv = EmitSliceView(u, slice_ptr, false);
-                  auto [hit64, lane_na] = lane_fn(sv);
-                  Val* bit_mask = u.Shl(u.And(hit64, u.I64(1)), bit);
-                  Val* next_acc = u.Or(acc_phi, bit_mask);
-                  Val* next_na = u.Or(na_phi, lane_na);
-                  Val* next_rem = u.And(rem_phi, u.Sub(rem_phi, u.I64(1)));
-                  BB* loop_end = CurBB(u);
-                  rem_phi->addIncoming(next_rem, loop_end);
-                  acc_phi->addIncoming(next_acc, loop_end);
-                  na_phi->addIncoming(next_na, loop_end);
-                  CBr(u, u.Ne(next_rem, u.I64(0)), loop_bb, done_bb);
-                  SetIP(u, done_bb);
-                  Val* final_mask =
-                      u.Phi2(u.i64, next_acc, loop_end, base_mask, pre_bb);
-                  Val* any_na =
-                      u.Phi2(u.i1, next_na, loop_end, BFalse(u), pre_bb);
-                  return {BCast(u, Trunc(u, final_mask, mask_int_ty), v1),
-                          any_na};
-                };
-                auto emit_like_exact = [&]() -> pair<Val*, Val*> {
-                  Val* head_eq = u.Eq(l.v, lk.pat_lo_vec);
-                  Val* hi_eq = u.Eq(l.slice_hi, lk.pat_hi_vec);
-                  Val* inl_v = splat1(lk.pat_is_inl);
-                  Val* fast_eq = u.And(head_eq, u.And(inl_v, hi_eq));
-                  Val* need_long = u.And(act_nn, u.And(head_eq, u.Not(inl_v)));
-                  if (l.slice_base == nullptr) {
-                    return {fast_eq, need_long};
-                  }
-                  auto [mv, _na] = run_cand_lanes(
-                      pack_mask(need_long), pack_mask(fast_eq),
-                      [&](SliceViewIr sv) -> pair<Val*, Val*> {
-                        return {EmitAffixMatch(u, sv, {lk.pat_len, lk.pat_data},
-                                               false, BTrue(u)),
-                                BFalse(u)};
-                      });
-                  return {mv, vi1(false)};
-                };
-                auto emit_like_prefix = [&]() -> pair<Val*, Val*> {
-                  Val* len_ok = Uge(u, l_len, lk.needle_len32_v);
-                  Val* pfx_ok = u.Eq(u.And(l.v, lk.pfx_mask_v), lk.pfx_val_v);
-                  Val* hi_ok =
-                      u.Eq(u.And(l.slice_hi, lk.hi_mask_v), lk.hi_val_v);
-                  Val* le4_v = splat1(lk.needle_le4);
-                  Val* le12_v = splat1(lk.needle_le12);
-                  Val* fast_done = u.Or(le4_v, u.And(le12_v, l_inl));
-                  Val* fast_hit = u.And(
-                      len_ok,
-                      u.And(pfx_ok, u.And(fast_done, u.Or(le4_v, hi_ok))));
-                  Val* need_long = u.And(
-                      act_nn, u.And(len_ok, u.And(pfx_ok, u.Not(fast_done))));
-                  if (l.slice_base == nullptr) {
-                    return {fast_hit, need_long};
-                  }
-                  auto [mv, _na] = run_cand_lanes(
-                      pack_mask(need_long), pack_mask(fast_hit),
-                      [&](SliceViewIr sv) -> pair<Val*, Val*> {
-                        return {
-                            EmitAffixMatch(u, sv, {lk.needle_len, lk.pat_data},
-                                           /*suffix=*/false),
-                            BFalse(u)};
-                      });
-                  return {mv, vi1(false)};
-                };
-                auto emit_like_suffix = [&]() -> pair<Val*, Val*> {
-                  constexpr uint64_t kPfxHiMask =
-                      std::endian::native == std::endian::little
-                          ? 0x8080808000000000ULL
-                          : 0x0000000080808080ULL;
-                  Val* len_ok = Uge(u, l_len, lk.needle_len32_v);
-                  Val* inl_hi =
-                      u.Or(u.And(l.v, vi64(kPfxHiMask)),
-                           u.And(l.slice_hi, vi64(0x8080808080808080ULL)));
-                  Val* inl_na =
-                      u.And(act_nn, u.And(l_inl, u.Ne(inl_hi, vi64(0))));
-                  Val* le8_v = splat1(lk.needle_le8);
-                  Val* fast_ok =
-                      u.And(u.And(len_ok, l_inl), u.And(le8_v, u.Not(inl_na)));
-                  // Extract the last `needle_len` bytes of inline <=12B slice
-                  // into low bits of `<W x i64>` via `llvm.fshr`.
-                  Val* start_b = ZExt(
-                      u,
-                      u.Sel(len_ok, u.Sub(l_len, lk.needle_len32_v), vi32(0)),
-                      v64);
-                  Val* b0_7 =
-                      u.Or(u.LShr(l.v, vi64(32)), u.Shl(l.slice_hi, vi64(32)));
-                  Val* b8_11 = u.LShr(l.slice_hi, vi64(32));
-                  Val* lt8 = u.Ult(start_b, vi64(8));
-                  Val* sh_lo = u.Shl(u.Sel(lt8, start_b, vi64(0)), vi64(3));
-                  Val* sh_hi = u.Shl(
-                      u.Sel(lt8, vi64(0), u.Sub(start_b, vi64(8))), vi64(3));
-                  Val* from_lo = u.b.CreateCall(u.Intrinsic(Intr::fshr, {v64}),
-                                                {b8_11, b0_7, sh_lo});
-                  Val* from_hi = u.LShr(b8_11, sh_hi);
-                  Val* got = u.Sel(lt8, from_lo, from_hi);
-                  Val* fast_hit = u.And(
-                      fast_ok, u.Eq(u.And(got, lk.suf_mask_v), lk.suf_val_v));
-                  Val* need_long = u.And(act_nn, u.And(len_ok, u.Not(fast_ok)));
-                  if (l.slice_base == nullptr) {
-                    return {fast_hit, u.Or(inl_na, need_long)};
-                  }
-                  auto [mv, long_na] = run_cand_lanes(
-                      pack_mask(need_long), pack_mask(fast_hit),
-                      [&](SliceViewIr sv) -> pair<Val*, Val*> {
-                        Val* is_ascii = EmitIsAllAsciiView(u, sv);
-                        Val* hit =
-                            EmitAffixMatch(u, sv, {lk.needle_len, lk.suf_data},
-                                           /*suffix=*/true);
-                        return {hit, u.Not(is_ascii)};
-                      });
-                  return {mv, u.Or(inl_na, splat1(long_na))};
-                };
-                auto emit_like_contains = [&]() -> pair<Val*, Val*> {
-                  Val* len_ok = Uge(u, l_len, lk.needle_len32_v);
-                  Val* cand = u.And(act_nn, len_ok);
-                  if (l.slice_base == nullptr) {
-                    return {vi1(false), cand};
-                  }
-                  auto [mv, long_na] =
-                      run_cand_lanes(pack_mask(cand), u.I64(0),
-                                     [&](SliceViewIr sv) -> pair<Val*, Val*> {
-                                       Val* na = nullptr;
-                                       Val* hit = EmitContainsExactMatch(
-                                           u, sv, {lk.needle_len, lk.cnt_data},
-                                           lk.b0, lk.b1, lk.off_diff, &na);
-                                       return {hit, na};
-                                     });
-                  return {mv, splat1(long_na)};
-                };
-                Val* res_b = nullptr;
-                Val* lk_rep = vi1(false);
-                if (lk.spec_shape.has_value()) {
-                  switch (*lk.spec_shape) {
-                    case LikeShape::kExact:
-                      std::tie(res_b, lk_rep) = emit_like_exact();
-                      break;
-                    case LikeShape::kPrefix:
-                      std::tie(res_b, lk_rep) = emit_like_prefix();
-                      break;
-                    case LikeShape::kSuffix:
-                      std::tie(res_b, lk_rep) = emit_like_suffix();
-                      break;
-                    case LikeShape::kContains:
-                      std::tie(res_b, lk_rep) = emit_like_contains();
-                      break;
-                    default:
-                      res_b = vi1(false);
-                      lk_rep = act_nn;
-                      break;
-                  }
-                } else {
-                  BB* ep_bb = u.BB(fn, "vlk.ep");
-                  BB* ex_bb = u.BB(fn, "vlk.ex");
-                  BB* pf_bb = u.BB(fn, "vlk.pf");
-                  BB* sf_bb = u.BB(fn, "vlk.sf");
-                  BB* cn_bb = u.BB(fn, "vlk.cn");
-                  BB* mg_bb = u.BB(fn, "vlk.mg");
-                  auto* sw = u.b.CreateSwitch(lk.like_kind, ep_bb, 2);
-                  sw->addCase(u.I64(kLikeDescKindSuffix), sf_bb);
-                  sw->addCase(u.I64(kLikeDescKindContains), cn_bb);
-                  auto* res_p = llvm::PHINode::Create(v1, 4, "vlk.res", mg_bb);
-                  auto* rep_p = llvm::PHINode::Create(v1, 4, "vlk.rep", mg_bb);
-
-                  SetIP(u, ep_bb);
-                  CBr(u, lk.is_exact, ex_bb, pf_bb);
-                  auto emit_vlk_arm = [&](BB* arm_bb, auto&& fn_arm) {
-                    SetIP(u, arm_bb);
-                    auto [rv, dv] = fn_arm();
-                    res_p->addIncoming(rv, CurBB(u));
-                    rep_p->addIncoming(dv, CurBB(u));
-                    Br(u, mg_bb);
-                  };
-                  emit_vlk_arm(ex_bb, emit_like_exact);
-                  emit_vlk_arm(pf_bb, emit_like_prefix);
-                  emit_vlk_arm(sf_bb, emit_like_suffix);
-                  emit_vlk_arm(cn_bb, emit_like_contains);
-
-                  SetIP(u, mg_bb);
-                  res_b = res_p;
-                  lk_rep = rep_p;
-                }
-                replay_v = u.Or(replay_v, lk_rep);
-                if (inst.op == BO::kNotLike) res_b = u.Not(res_b);
-                value = {ZExt(u, res_b, v64), en, false};
-                failed = u.Or(vals[inst.lhs].failed, vals[inst.rhs].failed);
-                break;
-              }
-              const bool is_eq_kind = inst.op == BO::kEquals ||
-                                      inst.op == BO::kNotEquals ||
-                                      LambScalar::IsDistinct(inst.op);
-              auto eval_long_slice_mask = [&](Val* base_v, Val* need_long,
-                                              BO cmp_op, const char* tag) {
-                Val* base_mask = pack_mask(base_v);
-                Val* cand_mask = pack_mask(need_long);
-                Val* final_mask = EmitIfElse(
-                    u, u.Ne(cand_mask, u.I64(0)), tag,
-                    [&]() -> Val* {
-                      Val* lm =
-                          call_compare_slice_mask(cand_mask, l, r, cmp_op);
-                      return u.Or(u.And(base_mask, u.Not(cand_mask)), lm);
-                    },
-                    [&] { return base_mask; }, u.UnlikelyWeights());
-                return BCast(u, Trunc(u, final_mask, mask_int_ty), v1);
-              };
-              auto is_slice_inl = [&](const VecLane& s, Val* len) {
-                return s.slice_always_inl  ? vi1(true)
-                       : s.slice_never_inl ? vi1(false)
-                       : s.slice_lit_inl
-                           ? splat1(s.slice_lit_inl)
-                           : u.Ule(len, vi32(StringSlice::kInlineLimit));
-              };
-              if (is_eq_kind) {
-                Val* head_eq = u.Eq(l.v, r.v);
-                Val* hi_eq = u.Eq(l.slice_hi, r.slice_hi);
-                const bool always_inl =
-                    l.slice_always_inl || r.slice_always_inl;
-                Val* eq_v = nullptr;
-                if (always_inl) {
-                  eq_v = u.And(head_eq, hi_eq);
-                } else {
-                  Val* inl_v = (l.slice_never_inl || r.slice_never_inl)
-                                   ? vi1(false)
-                               : l.slice_lit_inl ? splat1(l.slice_lit_inl)
-                               : r.slice_lit_inl
-                                   ? splat1(r.slice_lit_inl)
-                                   : u.Ule(slice_len32_v(l.v),
-                                           vi32(StringSlice::kInlineLimit));
-                  eq_v = eval_long_slice_mask(
-                      u.And(head_eq, u.And(inl_v, hi_eq)),
-                      u.And(act_nn, u.And(head_eq, u.Not(inl_v))), BO::kEquals,
-                      "sl.eq.long");
-                }
-                if (LambScalar::IsDistinct(inst.op)) {
-                  value = from_ssa(
-                      EmitDistinctSsa(u, inst.op, to_ssa(l), to_ssa(r), eq_v));
-                } else {
-                  Val* res_b = inst.op == BO::kEquals ? eq_v : u.Not(eq_v);
-                  value = {ZExt(u, res_b, v64), en, false};
-                }
-              } else {
-                const auto upred = *UCmpPred(inst.op);
-                Val* l_len = slice_len32_v(l.v);
-                Val* r_len = slice_len32_v(r.v);
-                Val* l_pfx = slice_pfx_be32_v(l.v);
-                Val* r_pfx = slice_pfx_be32_v(r.v);
-                Val* pfx_eq = u.Eq(l_pfx, r_pfx);
-                Val* pfx_cmp = u.b.CreateICmp(upred, l_pfx, r_pfx);
-                Val* len_cmp = u.b.CreateICmp(upred, l_len, r_len);
-                Val* min_len = u.Sel(u.Ule(l_len, r_len), l_len, r_len);
-                Val* short_cmp = u.Ule(min_len, vi32(4));
-                Val* both_inl =
-                    u.And(is_slice_inl(l, l_len), is_slice_inl(r, r_len));
-                Val* l_t = slice_tail_be64_v(l.slice_hi);
-                Val* r_t = slice_tail_be64_v(r.slice_hi);
-                Val* tail_res = u.Sel(u.Eq(l_t, r_t), len_cmp,
-                                      u.b.CreateICmp(upred, l_t, r_t));
-                Val* fast_res =
-                    u.Sel(pfx_eq, u.Sel(short_cmp, len_cmp, tail_res), pfx_cmp);
-                Val* need_long = u.And(
-                    act_nn,
-                    u.And(pfx_eq, u.And(u.Not(short_cmp), u.Not(both_inl))));
-                Val* res_v = fast_res;
-                if (l.slice_base == nullptr || r.slice_base == nullptr) {
-                  replay_v = u.Or(replay_v, need_long);
-                } else if (!is_i1_false(need_long)) {
-                  res_v = eval_long_slice_mask(fast_res, need_long, inst.op,
-                                               "sl.ord.long");
-                }
-                value = {ZExt(u, res_v, v64), en, false};
-              }
-              failed = u.Or(vals[inst.lhs].failed, vals[inst.rhs].failed);
-              break;
-            }
-            if (dec_frame != nullptr && id < dec_frame->ops.size() &&
-                dec_frame->ops[id].is_dec_op) {
-              const auto& dop = dec_frame->ops[id];
-              Val* act_nn = u.And(mask_of(id), nn);
-              if (dop.cmp.prepared) {
-                Val* xv = dop.cmp.lit_on_rhs ? l.v : r.v;
-                Val* raw_c =
-                    u.b.CreateICmp(dop.cmp.pred, xv, dop.cmp.bound_vec);
-                Val* res_c = u.Sel(dop.cmp.is_const, dop.cmp.const_val, raw_c);
-                if (LambScalar::IsDistinct(inst.op)) {
-                  value = from_ssa(
-                      EmitDistinctSsa(u, inst.op, to_ssa(l), to_ssa(r), res_c));
-                } else {
-                  value = {ZExt(u, res_c, v64), en, false};
-                }
-              } else if (inst.op == BO::kMultiply) {
-                value = {mul_or_replay(l.v, r.v, act_nn), en, false};
-              } else {
-                Val* al = l.v;
-                Val* ar = r.v;
-                if (dop.needs_l_mul)
-                  al = mul_or_replay(al, dop.l_mul_vec, act_nn);
-                if (dop.needs_r_mul)
-                  ar = mul_or_replay(ar, dop.r_mul_vec, act_nn);
-                if (inst.op == BO::kAdd || inst.op == BO::kSubtract) {
-                  auto [v, ovf] =
-                      EmitOvf(u,
-                              inst.op == BO::kAdd ? Intr::sadd_with_overflow
-                                                  : Intr::ssub_with_overflow,
-                              al, ar);
-                  replay_v = u.Or(replay_v, u.And(act_nn, ovf));
-                  value = {v, en, false};
-                } else {
-                  value = from_ssa(EmitBinarySsa(u, inst.op, {al, l.is_null},
-                                                 {ar, r.is_null}, {}, &e));
-                }
-              }
-              failed = u.Or(vals[inst.lhs].failed, vals[inst.rhs].failed);
-              break;
-            }
-            const bool flt =
-                inst.type == VT::kDouble || l.is_double || r.is_double;
-            if (inst.op == BO::kModulo && !flt) {
-              if (auto mr = try_div_mod_v(true, inst.lhs, inst.rhs, l, r, &e)) {
-                value = *mr;
-                failed =
-                    u.Or(e, u.Or(vals[inst.lhs].failed, vals[inst.rhs].failed));
-                break;
-              }
-            }
-            if (flt) {
-              if (LambScalar::IsComparisonPredicate(inst.op)) {
-                value = from_ssa(
-                    EmitBinaryDoubleSsa(u, inst.op, to_ssa(l), to_ssa(r), &e));
-              } else {
-                const bool has_def_child = can_defer_fp_ovf[inst.lhs] != 0 ||
-                                           can_defer_fp_ovf[inst.rhs] != 0;
-                const bool skip_chk =
-                    sf != nullptr && sf->unchecked != FS::kNone;
-                value = emit_checked_fp_bin(
-                    inst.op, l, r, en, nn, &e, skip_chk,
-                    can_defer_fp_ovf[id] != 0, has_def_child,
-                    is_known_fin(inst.lhs), is_known_fin(inst.rhs));
-              }
-            } else if (const auto pred = CmpPred(inst.op)) {
-              const auto narrow_bits_of = [&](size_t cid) noexcept -> uint8_t {
-                const ScalarInstFacts* cf = fact_at(cid);
-                if (cf == nullptr || cf->range_strength == FS::kNone ||
-                    cf->narrow_signed_bits == 0U ||
-                    cf->narrow_signed_bits > 32U) {
-                  return 64U;
-                }
-                return cf->narrow_signed_bits;
-              };
-              const uint8_t ncmp_b =
-                  std::max(narrow_bits_of(inst.lhs), narrow_bits_of(inst.rhs));
-              if (ncmp_b <= 32U) {
-                Ty* net = ncmp_b <= 8U ? u.i8 : (ncmp_b <= 16U ? u.i16 : u.i32);
-                Ty* nvt = VecTy(net, W);
-                Val* cmp_v = u.b.CreateICmp(*pred, Trunc(u, l.v, nvt),
-                                            Trunc(u, r.v, nvt));
-                value = {ZExt(u, cmp_v, v64), en, false};
-              } else {
-                value = {ZExt(u, u.b.CreateICmp(*pred, l.v, r.v), v64), en,
-                         false};
-              }
-            } else if (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
-                       inst.op == BO::kMultiply) {
-              // Every kDate operand is clamped to [kDateMinDays, kDateMaxDays]
-              // (~[-11M, +11M]) upon production, so DATE - DATE -> INT64 can
-              // never overflow i64 (matching scalar evaluate's range proof).
-              const bool date_sub_safe =
-                  inst.op == BO::kSubtract && inst.type == VT::kInt64 &&
-                  program.code[inst.lhs].type == VT::kDate &&
-                  program.code[inst.rhs].type == VT::kDate;
-              if (date_sub_safe || (sf && sf->unchecked != FS::kNone)) {
-                const bool has_nsw =
-                    all_nn &&
-                    program.MaskOf(static_cast<uint32_t>(id)) ==
-                        LambScalar::kRootMask &&
-                    is_i1_false(l.is_null) && is_i1_false(r.is_null);
-                Val* res = nullptr;
-                if (inst.op == BO::kAdd) {
-                  res = u.b.CreateAdd(l.v, r.v, "", /*HasNUW=*/false, has_nsw);
-                } else if (inst.op == BO::kSubtract) {
-                  res = u.b.CreateSub(l.v, r.v, "", /*HasNUW=*/false, has_nsw);
-                } else if (sf->pow2_shift != ScalarInstFacts::kNoPow2Shift &&
-                           inst.type == VT::kInt64) {
-                  // Shift the operand that is NOT the power-of-two factor
-                  // stage_opt proved (a kImm or a singleton-range operand
-                  // such as a guarded kFrameSlot literal).
-                  Val* var = sf->pow2_from_lhs ? r.v : l.v;
-                  res = u.b.CreateShl(var, vi64(sf->pow2_shift), "",
-                                      /*HasNUW=*/false, has_nsw);
-                } else if (is_narrow_i32(inst.lhs) && is_narrow_i32(inst.rhs) &&
-                           inst.type == VT::kInt64) {
-                  if (sf->narrow_signed_bits > 0U &&
-                      sf->narrow_signed_bits <= 32U &&
-                      sf->range_strength != FS::kNone) {
-                    const uint8_t mb =
-                        std::max({sf->narrow_signed_bits,
-                                  fact_at(inst.lhs)->narrow_signed_bits,
-                                  fact_at(inst.rhs)->narrow_signed_bits});
-                    Ty* mty = mb <= 16U ? VecTy(u.i16, W) : v32;
-                    Val* lm = Trunc(u, l.v, mty);
-                    Val* rm = Trunc(u, r.v, mty);
-                    res = u.b.CreateSExt(
-                        u.b.CreateMul(lm, rm, "", /*HasNUW=*/false, has_nsw),
-                        v64);
-                  } else {
-                    Val* l32 = SExt(u, Trunc(u, l.v, v32), v64);
-                    Val* r32 = SExt(u, Trunc(u, r.v, v32), v64);
-                    res =
-                        u.b.CreateMul(l32, r32, "", /*HasNUW=*/false, has_nsw);
-                  }
-                } else {
-                  res = u.b.CreateMul(l.v, r.v, "", /*HasNUW=*/false, has_nsw);
-                }
-                value = {res, en, false};
-                if (inst.type == VT::kDate &&
-                    sf->date_range_check_free != FS::kNone) {
-                  date_in_range = true;
-                }
-              } else {
-                value = from_ssa(
-                    EmitBinarySsa(u, inst.op, to_ssa(l), to_ssa(r), {}, &e));
-              }
-            } else {
-              const ScalarInstFacts* rf = fact_at(inst.rhs);
-              const LaneOpFacts facts{
-                  .l_canonical = is_bool_canon(inst.lhs),
-                  .r_canonical = is_bool_canon(inst.rhs),
-                  .true_only = sf != nullptr && sf->true_only,
-                  .shift_in_range =
-                      (sf != nullptr && sf->unchecked != FS::kNone) ||
-                      (rf != nullptr && rf->range_strength != FS::kNone &&
-                       !rf->int_range.is_empty && rf->int_range.Within(0, 63)),
-              };
-              value = from_ssa(
-                  EmitBinarySsa(u, inst.op, to_ssa(l), to_ssa(r), facts, &e));
-            }
-            if (inst.type == VT::kDate && !date_in_range) {
-              e = u.Or(e, u.And(u.Not(value.is_null),
-                                EmitOutside(u, value.v, kDateMinDays,
-                                            kDateMaxDays)));
-            }
-            Val* l_err = vals[inst.lhs].failed;
-            Val* r_err = vals[inst.rhs].failed;
-            if (LambScalar::IsLogical(inst.op)) {
-              Val* lnz = u.Ne(l.v, vi64(0));
-              Val* act =
-                  u.Or(l.is_null, inst.op == BO::kAnd ? lnz : u.Not(lnz));
-              r_err = u.And(act, r_err);
-            }
-            failed = u.Or(e, u.Or(l_err, r_err));
-            break;
-          }
-          default:
-            break;
-        }
-        if (inst.kind == kNullIf) {
-          Val* hit = u.And(u.Not(value.is_null), u.Ne(value.v, vi64(0)));
-          const auto& src = vals[inst.lhs].value;
-          value = {src.v, u.Or(src.is_null, hit), src.is_double};
-        }
-        if (inst.type == VT::kDate && !date_in_range &&
-            !(sf && sf->date_clamp_redundant != FS::kNone)) {
-          Val* lo = vi64(U64(kDateMinDays));
-          Val* hi = vi64(U64(kDateMaxDays));
-          value.v = u.Sel(u.Slt(value.v, lo), lo,
-                          u.Sel(u.Sgt(value.v, hi), hi, value.v));
-        }
-        if (is_err_never(id) && can_defer_fp_ovf[id] == 0) {
-          failed = vi1(false);
-        }
-        vals.push_back({value, failed});
-      }
-      if (!(opt != nullptr && opt->all_unchecked)) {
-        Val* sql_f = vi1(false);
-        if (program.outputs.empty()) {
-          sql_f = vals.back().failed;
-        } else if (!active_roots.empty()) {
-          for (const size_t ri : active_roots)
-            sql_f = u.Or(sql_f, vals[program.outputs[ri]].failed);
-        } else {
-          for (const uint32_t root : program.outputs)
-            sql_f = u.Or(sql_f, vals[root].failed);
-        }
-        *err_out = u.Or(*err_out, sql_f);
-      }
-      *replay_out = u.Or(*replay_out, replay_v);
-      return vals;
-    };
-    auto project_scalar_one = [&](Val* lane, Val* cur_pos, bool assume_nn,
-                                  Val* bit_off, vector<Val*>& nw_io) -> Val* {
-      Val* lane_err = BFalse(u);
+    auto project_scalar_one =
+        [&](SsaValueId lane, SsaValueId cur_pos, bool assume_nn,
+            SsaValueId bit_off, std::vector<SsaValueId>& nw_io) -> SsaValueId {
+      SsaValueId lane_err = bfalse;
       for (size_t i = 0; i < programs.size(); ++i) {
         const auto& out = bindings[i];
         const auto& program = *programs[i];
         const span<const uint8_t> needed = needed_of(i);
         const span<const size_t> only_r = only_roots_of(i);
-        const auto values = evaluate(
-            program, out.cols, out.literals, out.derived, out.imm_str_globals,
-            out.hoisted_num_lits, lane, precomputed[i], {}, {}, {}, nullptr,
-            &lane_err, /*dense_inbounds=*/true, assume_nn,
-            use_opt_facts ? &proj_opts[i] : nullptr, {}, needed, only_r);
+        const auto values = senv.EvaluateScalar({
+            .program = program,
+            .cols = out.cols,
+            .literals = out.literals,
+            .derived = out.derived,
+            .imm_str_globals = out.imm_str_globals,
+            .hoisted_num_lits = out.hoisted_num_lits,
+            .physical = lane,
+            .cached = precomputed[i],
+            .err_io = &lane_err,
+            .assume_nonnull = assume_nn,
+            .opt = use_opt_facts ? &proj_opts[i] : nullptr,
+            .needed = needed,
+            .only_roots = only_r,
+        });
         auto st_one = [&](size_t id, size_t out_idx, size_t nw_pos) {
-          const Binding& dest = bindings[out_idx];
-          auto res = values[id].value;
-          TagAlias(u.StoreAt(u.i64, res.bits, dest.values, cur_pos, 0,
-                             /*inbounds=*/true),
-                   dest.val_alias.scope, dest.val_alias.noalias);
+          const auto& dest = bindings[out_idx];
+          const auto& res = values[id].value;
+          b.StoreAt(dest.values, cur_pos, res.bits);
           if (!nw_io.empty()) {
             nw_io[nw_pos] =
                 append_null_bit(nw_io[nw_pos], res.is_null, bit_off);
@@ -6255,89 +11434,40 @@ void CodegenBuilder::EmitStage(
         };
         for_each_active_root(i, only_r, st_one);
       }
-      if (filter)
-        u.StoreAt(u.i32, Trunc(u, lane, u.i32), logical_rows_arg, cur_pos, 0,
-                  /*inbounds=*/true);
+      if (filter) {
+        b.StoreAt(logical_rows_arg, cur_pos, b.Trunc(lane, SsaType::I32()),
+                  alignof(uint32_t));
+      }
       return lane_err;
     };
-    auto emit_cttz_loop =
-        [&](Val* init_w, Val* blk_base, Val* init_cur, span<Val* const> init_nw,
-            bool all_nn) -> std::tuple<Val*, Val*, vector<Val*>> {
-      BB* pre = CurBB(u);
-      BB* hdr = u.BB(fn, "l10.h");
-      BB* body = u.BB(fn, "l10.b");
-      BB* done = u.BB(fn, "l10.d");
-      Br(u, hdr);
-      SetIP(u, hdr);
-      auto* w_phi = u.b.CreatePHI(u.i64, 2, "l10.w");
-      auto* cur_phi = u.b.CreatePHI(u.i64, 2, "l10.cur");
-      auto* err_phi = u.b.CreatePHI(u.i1, 2, "l10.err");
-      w_phi->addIncoming(init_w, pre);
-      cur_phi->addIncoming(init_cur, pre);
-      err_phi->addIncoming(BFalse(u), pre);
-      vector<Phi*> nw_phis;
-      vector<Val*> nw_out;
-      for (Val* w : init_nw) {
-        auto* p = u.b.CreatePHI(u.i64, 2, "l10.nw");
-        p->addIncoming(w, pre);
-        nw_phis.push_back(p);
-        nw_out.push_back(p);
-      }
-      // Guard cttz(w, is_zero_undef=true) so w == 0 never invokes cttz(0).
-      CBr(u, u.Ne(w_phi, u.I64(0)), body, done);
-      SetIP(u, body);
-      Val* lane =
-          u.b.CreateAdd(blk_base, u.Cttz(w_phi), "", /*HasNUW=*/true, false);
-      vector<Val*> step_nw = nw_out;
-      Val* bo = u.And(cur_phi, u.I64(63));
-      Val* step_err = project_scalar_one(lane, cur_phi, all_nn, bo, step_nw);
-      flush_pending_if_full(cur_phi, bo, step_nw);
-      Val* next_w = u.And(w_phi, u.Sub(w_phi, u.I64(1)));
-      Val* next_cur = u.b.CreateAdd(cur_phi, u.I64(1), "", true, false);
-      Val* next_err = u.Or(err_phi, step_err);
-      BB* latch = CurBB(u);
-      w_phi->addIncoming(next_w, latch);
-      cur_phi->addIncoming(next_cur, latch);
-      err_phi->addIncoming(next_err, latch);
-      for (size_t k = 0; k < nw_phis.size(); ++k)
-        nw_phis[k]->addIncoming(step_nw[k], latch);
-      Br(u, hdr);
-      SetIP(u, done);
-      return {cur_phi, err_phi, std::move(nw_out)};
-    };
-    // Loads W selected physical rows at ordinal `idx`, masking the final
-    // partial group: {rows, live lanes, live count}.
-    auto load_selected_rows =
-        [&](Val* rows_ptr, Val* idx, Val* end, AliasTag alias,
-            const string& tag) -> std::tuple<Val*, Val*, Val*> {
-      Val* rem = u.Sub(end, idx);
-      Val* is_full = Uge(u, rem, u.I64(W));
-      Val* ptr = IGep(u, u.i32, rows_ptr, idx);
-      BB* full_bb = u.BB(fn, tag + ".f");
-      BB* tail_bb = u.BB(fn, tag + ".t");
-      BB* mg_bb = u.BB(fn, tag + ".m");
-      CBr(u, is_full, full_bb, tail_bb, u.LikelyWeights());
-      SetIP(u, full_bb);
-      auto* full = u.Load(v32, ptr, alignof(uint32_t));
-      TagAlias(full, alias.scope, alias.noalias);
-      Br(u, mg_bb);
-      SetIP(u, tail_bb);
-      Val* tail_mask = u.Ult(ramp32, splat32(Trunc(u, rem, u.i32)));
-      auto* tail = u.b.CreateMaskedLoad(
-          v32, ptr, llvm::Align(alignof(uint32_t)), tail_mask, vi32(0));
-      TagAlias(tail, alias.scope, alias.noalias);
-      Br(u, mg_bb);
-      SetIP(u, mg_bb);
-      Val* rows = u.Phi2(v32, full, full_bb, tail, tail_bb);
-      Val* live = u.Phi2(v1, vi1(true), full_bb, tail_mask, tail_bb);
-      return {ZExt(u, rows, v64), live, u.Sel(is_full, u.I64(W), rem)};
+
+    auto emit_cttz_loop = [&](SsaValueId init_w, SsaValueId blk_base,
+                              SsaValueId init_cur,
+                              span<const SsaValueId> init_nw, bool all_nn)
+        -> std::tuple<SsaValueId, SsaValueId, std::vector<SsaValueId>> {
+      std::vector<SsaValueId> w_inits{init_w, init_cur, bfalse};
+      w_inits.insert(w_inits.end(), init_nw.begin(), init_nw.end());
+      auto wh = b.BeginWhile("l10.h", w_inits);
+      const SsaValueId w_cur = wh.carried[0];
+      const SsaValueId cur_pos = wh.carried[1];
+      const SsaValueId err_cur = wh.carried[2];
+      b.BreakIf(b.ICmp(SsaCmpPred::kEq, w_cur, z64), wh.carried);
+      const SsaValueId lane =
+          b.Add(blk_base, b.Cttz(w_cur, true), SsaCheckMode::kNuw);
+      std::vector<SsaValueId> step_nw(wh.carried.begin() + 3, wh.carried.end());
+      const SsaValueId bo = b.And(cur_pos, b.ConstI64(63));
+      const SsaValueId step_err =
+          project_scalar_one(lane, cur_pos, all_nn, bo, step_nw);
+      flush_pending_if_full(cur_pos, bo, step_nw);
+      std::vector<SsaValueId> nxt{b.Blsr(w_cur),
+                                  b.Add(cur_pos, one64, SsaCheckMode::kNuw),
+                                  senv.Bor(err_cur, step_err)};
+      nxt.insert(nxt.end(), step_nw.begin(), step_nw.end());
+      const auto done = b.EndLoop(wh, nxt);
+      return {done[1], done[2],
+              std::vector<SsaValueId>(done.begin() + 3, done.end())};
     };
 
-    // Main 64-row Word64MaskSkip block loop (single post-loop error exit).
-    // L17 + C9 + M9 + S7: full 64-row SIMD body with `<W x i1>` error/replay
-    // accumulators deferred to loop exit (and omitted entirely when every
-    // frame is `all_unchecked`), `M9` masked compressstore, and `S7` 4-band
-    // Word64 dispatch (`0` / `1..8` / `9..63` / `64`) for filter+project.
     const bool simd_all_nn = is_single_hot || unique_bitmaps.empty();
     const bool elide_simd_nulls = is_single_hot && can_elide_proj_nulls();
     const size_t simd_out_count = active_out_slots.size();
@@ -6384,38 +11514,37 @@ void CodegenBuilder::EmitStage(
             proj_opts[i].all_unchecked && programs[i]->num_derived == 0;
       }
     }
-    Val* full_end = u.And(count_arg, u.I64(~uint64_t{63}));
-    const SimdDecFrame* flt_dec_ptr =
+
+    const SsaValueId full_end =
+        b.And(count_arg, b.ConstI64(std::bit_cast<int64_t>(~uint64_t{63})));
+    const SsaSimdDecFrame* flt_dec_ptr =
         filter_dec_frame.has_numeric ? &filter_dec_frame : nullptr;
-    auto proj_dec_ptr = [&](size_t i) -> const SimdDecFrame* {
+    auto proj_dec_ptr = [&](size_t i) -> const SsaSimdDecFrame* {
       return proj_dec_frames[i].has_numeric ? &proj_dec_frames[i] : nullptr;
     };
-    const SimdSliceFrame* flt_slice_ptr =
+    const SsaSimdSliceFrame* flt_slice_ptr =
         filter_slice_frame.has_slice ? &filter_slice_frame : nullptr;
-    auto proj_slice_ptr = [&](size_t i) -> const SimdSliceFrame* {
+    auto proj_slice_ptr = [&](size_t i) -> const SsaSimdSliceFrame* {
       return proj_slice_frames[i].has_slice ? &proj_slice_frames[i] : nullptr;
     };
 
-    // Safe runtime alignment specialization (W * 8B == 64B on AVX-512, 32B on
-    // AVX2, 16B on NEON) for compact hot loops so 64B-aligned `TileView`
-    // arrays emit `align 64` vector loads/stores while 8B-aligned test/caller
-    // buffers stay 100% SIGSEGV-free.
-    const unsigned full_vec_align = W * sizeof(int64_t);
+    const uint32_t full_vec_align = static_cast<uint32_t>(W) * sizeof(int64_t);
     auto collect_aligned_ptrs = [&](bool include_outputs,
-                                    vector<Val*>* out_ptrs) -> bool {
+                                    std::vector<SsaValueId>* out_ptrs) -> bool {
       if (full_vec_align <= alignof(int64_t)) return false;
       auto add_cols = [&](const LambScalar& p,
-                          span<const InputBinding> cols) -> bool {
+                          span<const SsaInputBinding> cols) -> bool {
         if (p.code.size() > 32U) return false;
         for (const auto& inst : p.code) {
-          if (inst.kind != kInput) continue;
+          if (inst.kind != LK::kInput) continue;
           if (LambScalar::SliceInput(inst.type) || inst.type == VT::kNumeric) {
             return false;
           }
-          if (inst.lhs >= cols.size() || cols[inst.lhs].data == nullptr) {
+          if (inst.lhs >= cols.size() ||
+              cols[inst.lhs].data == kInvalidSsaValue) {
             return false;
           }
-          Val* d = cols[inst.lhs].data;
+          const SsaValueId d = cols[inst.lhs].data;
           if (std::ranges::find(*out_ptrs, d) == out_ptrs->end()) {
             out_ptrs->push_back(d);
           }
@@ -6433,8 +11562,8 @@ void CodegenBuilder::EmitStage(
         }
         for (size_t k = 0; k < simd_out_count; ++k) {
           const size_t out_i = active_out_slots[k];
-          if (bindings[out_i].values == nullptr) return false;
-          Val* v = bindings[out_i].values;
+          if (bindings[out_i].values == kInvalidSsaValue) return false;
+          const SsaValueId v = bindings[out_i].values;
           if (std::ranges::find(*out_ptrs, v) == out_ptrs->end()) {
             out_ptrs->push_back(v);
           }
@@ -6442,47 +11571,44 @@ void CodegenBuilder::EmitStage(
       }
       return !out_ptrs->empty() && out_ptrs->size() <= 8U;
     };
-    auto build_aligned_cond = [&](span<Val* const> ptrs) -> Val* {
-      Val* acc = u.I64(0);
-      for (Val* p : ptrs) {
-        acc = u.Or(acc, u.b.CreatePtrToInt(p, u.i64));
-      }
-      return u.Eq(u.And(acc, u.I64(full_vec_align - 1U)), u.I64(0));
+    auto build_aligned_cond = [&](span<const SsaValueId> ptrs) -> SsaValueId {
+      SsaValueId acc = z64;
+      for (SsaValueId p : ptrs) acc = b.Or(acc, b.PtrToInt(p));
+      return b.ICmp(
+          SsaCmpPred::kEq,
+          b.And(acc, b.ConstI64(static_cast<int64_t>(full_vec_align - 1U))),
+          z64);
     };
 
-    // ---- P1-1: region bindings over flat columns ---------------------------
-    // One `<W x T>` lane group of a fused region.
-    using BmWords = std::unordered_map<Val*, Val*>;
     struct LaneGroup {
-      Val* base{};           // First physical lane.
-      Val* off{};            // Lane offset inside its Word64 block.
-      const BmWords* bmw{};  // Input null-bitmap words of that block.
-      Val* out{};            // Output ordinal of the first stored lane.
-      unsigned align{alignof(int64_t)};
-      Val* rows{};  // Selected physical rows to gather (null: contiguous).
-      Val* live{};  // Lanes whose projection is observed (null: all W).
-      Val* keep{};  // Set by `kFilter`: lanes that pass.
-      span<const uint8_t> needed{};  // L19 slice: instructions of its cone...
-      span<const size_t> roots{};    // ...and the output roots it stores.
+      SsaValueId base{kInvalidSsaValue};
+      SsaValueId off{kInvalidSsaValue};
+      const SsaBmWords* bmw{nullptr};
+      SsaValueId out{kInvalidSsaValue};
+      uint32_t align{alignof(int64_t)};
+      SsaValueId rows{kInvalidSsaValue};
+      SsaValueId live{kInvalidSsaValue};
+      SsaValueId keep{kInvalidSsaValue};
+      span<const uint8_t> needed{};
+      span<const size_t> roots{};
     };
     enum class LaneStore : uint8_t { kDense, kMasked, kCompress };
-    // Loop-carried values of a region; `FlowShape` selects which become PHIs.
     struct FlowState {
-      Val* cursor{};
-      Val* err{};
-      Val* rep{};
-      vector<Val*> nw;
+      SsaValueId cursor{kInvalidSsaValue};
+      SsaValueId err{kInvalidSsaValue};
+      SsaValueId rep{kInvalidSsaValue};
+      std::vector<SsaValueId> nw;
     };
     struct FlowShape {
       bool cursor{false};
       bool errors{true};
       size_t nulls{0};
     };
-    const FlowState flow0{u.I64(0), vi1(false), vi1(false),
-                          vector<Val*>(simd_nw_cnt, u.I64(0))};
+    const FlowState flow0{z64, v_false, v_false,
+                          std::vector<SsaValueId>(simd_nw_cnt, z64)};
     auto pack_flow = [](const FlowShape& sh, const FlowState& fs) {
-      vector<Val*> out;
-      out.reserve(3 + sh.nulls);
+      std::vector<SsaValueId> out;
+      out.reserve(3U + sh.nulls);
       if (sh.cursor) out.push_back(fs.cursor);
       if (sh.errors) {
         out.push_back(fs.err);
@@ -6492,7 +11618,19 @@ void CodegenBuilder::EmitStage(
                  fs.nw.begin() + static_cast<ptrdiff_t>(sh.nulls));
       return out;
     };
-    auto unpack_flow = [&](const FlowShape& sh, const auto& vals) {
+    auto flow_types = [&](const FlowShape& sh) {
+      std::vector<SsaType> tys;
+      tys.reserve(3U + sh.nulls);
+      if (sh.cursor) tys.push_back(SsaType::I64());
+      if (sh.errors) {
+        tys.push_back(venv.V1());
+        tys.push_back(venv.V1());
+      }
+      tys.insert(tys.end(), sh.nulls, SsaType::I64());
+      return tys;
+    };
+    auto unpack_flow = [&](const FlowShape& sh,
+                           span<const SsaValueId> vals) -> FlowState {
       FlowState fs = flow0;
       size_t k = 0;
       if (sh.cursor) fs.cursor = vals[k++];
@@ -6501,76 +11639,100 @@ void CodegenBuilder::EmitStage(
         fs.rep = vals[k++];
       }
       fs.nw.resize(sh.nulls);
-      for (Val*& w : fs.nw) w = vals[k++];
+      for (SsaValueId& w : fs.nw) w = vals[k++];
       return fs;
     };
-    // `kFilter`: lanes of `g` passing every conjunct in `conjuncts` (default:
-    // the whole predicate). Errors accumulate in `fs`.
+
     const auto flt_root =
         filter ? static_cast<uint32_t>(filter->code.size() - 1U) : 0U;
     auto filter_lanes = [&](const LaneGroup& g, FlowState& fs,
                             span<const uint8_t> cone,
-                            span<const uint32_t> conjuncts) -> Val* {
-      auto vals =
-          eval_vec(*filter, filter_cols, filter_literals, filter_derived,
-                   *g.bmw, g.base, g.off, simd_all_nn, &fs.err, &fs.rep,
-                   use_opt_facts ? &filter_opt : nullptr, cone, {}, flt_dec_ptr,
-                   flt_slice_ptr, g.align);
-      Val* keep = nullptr;
+                            span<const uint32_t> conjuncts) -> SsaValueId {
+      const auto vals = venv.EvaluateVec({
+          .program = *filter,
+          .cols = filter_cols,
+          .literals = filter_literals,
+          .derived = filter_derived,
+          .bm_words = *g.bmw,
+          .lane_base = g.base,
+          .bit_off = g.off,
+          .all_nn = simd_all_nn,
+          .err_out = &fs.err,
+          .replay_out = &fs.rep,
+          .opt = use_opt_facts ? &filter_opt : nullptr,
+          .needed = cone,
+          .dec_frame = flt_dec_ptr,
+          .slice_frame = flt_slice_ptr,
+          .vec_align = g.align,
+      });
+      SsaValueId keep = kInvalidSsaValue;
       for (const uint32_t id : conjuncts) {
         const auto& t = vals[id].value;
-        Val* k = u.And(u.Not(t.is_null), u.Ne(as_i64(t), vi64(0)));
+        SsaValueId k =
+            senv.Band(senv.Bnot(t.is_null),
+                      b.ICmp(SsaCmpPred::kNe, venv.AsI64(t), v_zero));
         if (!all_frames_unchecked) {
-          k = u.And(k, u.Not(vals[id].failed));
+          k = senv.Band(k, senv.Bnot(vals[id].failed));
         }
-        keep = keep != nullptr ? u.And(keep, k) : k;
+        keep = keep != kInvalidSsaValue ? senv.Band(keep, k) : k;
       }
       return keep;
     };
-    // `kProject` + implicit out.store: evaluates frame `i` and stores its roots
-    // at `g.out`, leaving their null lanes in `vnulls` (skipped when elided).
+
     auto project_lanes = [&](size_t i, const LaneGroup& g, LaneStore mode,
-                             FlowState& fs, vector<Val*>& vnulls) {
+                             FlowState& fs, std::vector<SsaValueId>& vnulls) {
       const auto& out = bindings[i];
       const auto& prog = *programs[i];
       const span<const uint8_t> needed = needed_of(i, g.needed);
       const span<const size_t> roots = only_roots_of(i, g.roots);
-      Val* pe = vi1(false);
-      Val* pr = vi1(false);
-      auto vals = eval_vec(prog, out.cols, out.literals, out.derived, *g.bmw,
-                           g.base, g.off, simd_all_nn, &pe, &pr,
-                           use_opt_facts ? &proj_opts[i] : nullptr, needed,
-                           roots, proj_dec_ptr(i), proj_slice_ptr(i), g.align,
-                           g.rows, g.rows != nullptr ? g.live : nullptr);
-      if (g.live != nullptr) {
-        // Projection errors are observable only on live lanes; `select` (not
-        // `and`) keeps poison on dead lanes out of the OR-reduced branch.
-        pe = u.Sel(g.live, pe, vi1(false));
-        pr = u.Sel(g.live, pr, vi1(false));
+      SsaValueId pe = v_false;
+      SsaValueId pr = v_false;
+      const auto vals = venv.EvaluateVec({
+          .program = prog,
+          .cols = out.cols,
+          .literals = out.literals,
+          .derived = out.derived,
+          .bm_words = *g.bmw,
+          .lane_base = g.base,
+          .bit_off = g.off,
+          .all_nn = simd_all_nn,
+          .err_out = &pe,
+          .replay_out = &pr,
+          .opt = use_opt_facts ? &proj_opts[i] : nullptr,
+          .needed = needed,
+          .active_roots = roots,
+          .dec_frame = proj_dec_ptr(i),
+          .slice_frame = proj_slice_ptr(i),
+          .vec_align = g.align,
+          .gather_rows = g.rows,
+          .gather_mask = g.rows != kInvalidSsaValue ? g.live : kInvalidSsaValue,
+      });
+      if (g.live != kInvalidSsaValue) {
+        pe = b.Select(g.live, pe, v_false);
+        pr = b.Select(g.live, pr, v_false);
       }
-      fs.err = u.Or(fs.err, pe);
-      fs.rep = u.Or(fs.rep, pr);
+      fs.err = senv.Bor(fs.err, pe);
+      fs.rep = senv.Bor(fs.rep, pr);
       auto store_root = [&](size_t id, size_t out_idx, size_t nw_pos) {
-        const VecLane& x = vals[id].value;
-        const Binding& dst = bindings[out_idx];
+        const auto& x = vals[id].value;
+        const auto& dst = bindings[out_idx];
         if (decimal_output_at(out_idx).layout == DecimalLayout::kDec64) {
-          Val* xv = as_i64(x);
-          Val* mag =
-              u.b.CreateCall(u.Intrinsic(Intr::abs, {v64}), {xv, BFalse(u)});
-          Val* oob = Uge(u, mag, vi64(U64(kDecimal64MaxUnscaled) + 1ULL));
-          Val* act_nn = u.Not(x.is_null);
-          if (g.live != nullptr) act_nn = u.And(g.live, act_nn);
-          fs.rep = u.Or(fs.rep, u.Sel(act_nn, oob, vi1(false)));
+          const SsaValueId xv = venv.AsI64(x);
+          const SsaValueId mag = b.Abs(xv);
+          const SsaValueId oob =
+              b.ICmp(SsaCmpPred::kUGe, mag,
+                     venv.Vi64(U64(kDecimal64MaxUnscaled) + 1ULL));
+          SsaValueId act_nn = senv.Bnot(x.is_null);
+          if (g.live != kInvalidSsaValue) act_nn = senv.Band(g.live, act_nn);
+          fs.rep = senv.Bor(fs.rep, b.Select(act_nn, oob, v_false));
         }
         switch (mode) {
           case LaneStore::kDense:
             store_vec_lane(x, dst.values, g.out, g.align);
             break;
           case LaneStore::kMasked:
-            TagAlias(u.b.CreateMaskedStore(
-                         as_bits_v(x.v), IGep(u, u.i64, dst.values, g.out),
-                         llvm::Align(alignof(int64_t)), g.live),
-                     dst.val_alias.scope, dst.val_alias.noalias);
+            b.MaskedStore(dst.values, g.out, venv.AsBitsV(x.v), g.live,
+                          alignof(int64_t));
             break;
           case LaneStore::kCompress:
             emit_compress_val(x, dst.values, g.out, g.live);
@@ -6580,120 +11742,100 @@ void CodegenBuilder::EmitStage(
       };
       for_each_active_root(i, roots, store_root);
     };
-    // Emits ops [op_begin, op_end) of `stage_ir` as one W-lane loop. `open`
-    // binds the group for a lane ordinal; `close` publishes its survivors.
+
     const size_t filter_off = filter ? 1U : 0U;
     const auto first_project = static_cast<uint32_t>(
         std::ranges::find(stage_ir.ops, StageProgram::OpKind::kProject,
                           &StageProgram::Op::kind) -
         stage_ir.ops.begin());
     const auto all_ops = static_cast<uint32_t>(stage_ir.ops.size());
-    std::function<Val*(const LaneGroup&, FlowState&)> filter_op =
+    std::function<SsaValueId(const LaneGroup&, FlowState&)> filter_op =
         [&](const LaneGroup& g, FlowState& fs) {
           return filter_lanes(g, fs, {}, span<const uint32_t>(&flt_root, 1));
         };
-    auto run_region = [&](uint32_t op_begin, uint32_t op_end, Val* begin,
-                          Val* end, const FlowShape& shape, const FlowState& in,
-                          string_view tag, LaneStore mode, auto&& open,
-                          auto&& close) -> FlowState {
-      LaneGroup g;
-      FlowState fs;
-      auto res = EmitRegion(
-          W, fn, stage_ir, op_begin, op_end, begin, end, pack_flow(shape, in),
-          tag,
-          RegionHooks{
-              .begin = [&](RegionValueEnv& env) {
-                fs = unpack_flow(shape, env.state);
-                env.vnulls.assign(shape.nulls, vi1(false));
-                g = open(env.lane, fs);
-              },
-              .filter = [&](const StageProgram::Op&, RegionValueEnv&) {
-                g.keep = filter_op(g, fs);
-              },
-              .project = [&](const StageProgram::Op& op, RegionValueEnv& env) {
-                project_lanes(op.scalar_id - filter_off, g, mode, fs,
-                              env.vnulls);
-              },
-              .end = [&](RegionValueEnv& env) {
-                close(g, fs, env.vnulls);
-                return pack_flow(shape, fs);
-              },
-          });
-      return unpack_flow(shape, res);
+
+    auto run_region = [&](uint32_t op_begin, uint32_t op_end, SsaValueId begin,
+                          SsaValueId end, const FlowShape& shape,
+                          const FlowState& in, std::string tag, LaneStore mode,
+                          auto&& open, auto&& close) -> FlowState {
+      auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, std::move(tag), begin, end,
+                            pack_flow(shape, in), W, 0, 0, /*nuw_step=*/true,
+                            /*disable_vec_unroll=*/true);
+      FlowState fs = unpack_flow(shape, lp.carried);
+      std::vector<SsaValueId> vnulls(shape.nulls, v_false);
+      LaneGroup g = open(lp.iv, fs);
+      for (uint32_t k = op_begin; k < op_end; ++k) {
+        const auto& op = stage_ir.ops[k];
+        if (op.kind == StageProgram::OpKind::kFilter) {
+          g.keep = filter_op(g, fs);
+        } else if (op.kind == StageProgram::OpKind::kProject) {
+          project_lanes(op.scalar_id - filter_off, g, mode, fs, vnulls);
+        }
+      }
+      close(g, fs, vnulls);
+      return unpack_flow(shape, b.EndLoop(lp, pack_flow(shape, fs)));
     };
-    // Word64 strip-mined outer loop: `body(blk, word_idx, fs)`.
-    auto for_words = [&](Val* begin, Val* end, const FlowShape& shape,
-                         const FlowState& in, string_view tag, auto&& body) {
-      return unpack_flow(shape, EmitWord64LoopRegion(
-                                    fn, begin, end, pack_flow(shape, in), tag,
-                                    [&](Val* blk, Val* word_idx,
-                                        const auto& st) -> vector<Val*> {
-                                      FlowState fs = unpack_flow(shape, st);
-                                      body(blk, word_idx, fs);
-                                      return pack_flow(shape, fs);
-                                    },
-                                    /*nuw_step=*/true));
+
+    auto for_words = [&](SsaValueId begin, SsaValueId end,
+                         const FlowShape& shape, const FlowState& in,
+                         std::string tag, auto&& body_fn) -> FlowState {
+      auto lp = b.BeginLoop(SsaRegionKind::kLoopWord64, std::move(tag), begin,
+                            end, pack_flow(shape, in), 1, 0, 0,
+                            /*nuw_step=*/true);
+      FlowState fs = unpack_flow(shape, lp.carried);
+      const SsaValueId word_idx = b.LShr(lp.iv, b.ConstI64(6));
+      body_fn(lp.iv, word_idx, fs);
+      return unpack_flow(shape, b.EndLoop(lp, pack_flow(shape, fs)));
     };
-    auto load_bm_words = [&](span<Val* const> bms, Val* word_idx) {
-      BmWords words;
-      for (Val* bm : bms) words.emplace(bm, load_bm_word(bm, word_idx));
+
+    auto load_bm_words = [&](span<const SsaValueId> bms, SsaValueId word_idx) {
+      SsaBmWords words;
+      for (SsaValueId bm : bms)
+        words.emplace(bm, venv.LoadBmWord(bm, word_idx));
       return words;
     };
-    const BmWords no_bm_words;
-    auto flat_group = [&](unsigned align) {
-      return [&, align](Val* lane, const FlowState&) {
+    const SsaBmWords no_bm_words;
+    auto flat_group = [&](uint32_t align) {
+      return [&, align](SsaValueId lane, const FlowState&) {
         return LaneGroup{.base = lane,
-                         .off = u.I64(0),
+                         .off = z64,
                          .bmw = &no_bm_words,
                          .out = lane,
                          .align = align};
       };
     };
-    auto word_group = [&](Val* blk, const BmWords& words, Val* out_base) {
-      return [&, blk, out_base](Val* off, const FlowState&) {
-        return LaneGroup{.base = u.b.CreateAdd(blk, off, "", true, false),
+    auto word_group = [&](SsaValueId blk, const SsaBmWords& words,
+                          SsaValueId out_base) {
+      return [&, blk, out_base](SsaValueId off, const FlowState&) {
+        return LaneGroup{.base = b.Add(blk, off, SsaCheckMode::kNuw),
                          .off = off,
                          .bmw = &words,
-                         .out = u.b.CreateAdd(out_base, off, "", true, false)};
+                         .out = b.Add(out_base, off, SsaCheckMode::kNuw)};
       };
     };
     auto keep_rows = [&](const LaneGroup& g, FlowState& fs,
-                         const vector<Val*>&) {
-      emit_compress_rows(fs.cursor, g.base, g.keep);
-      fs.cursor =
-          u.b.CreateAdd(fs.cursor, popcnt_mask(g.keep), "", true, false);
+                         const std::vector<SsaValueId>&) {
+      fs.cursor = emit_compress_rows(fs.cursor, g.base, g.keep);
     };
     auto dense_nulls = [&](const LaneGroup& g, FlowState& fs,
-                           const vector<Val*>& vnulls) {
-      for (size_t k = 0; k < fs.nw.size(); ++k)
+                           const std::vector<SsaValueId>& vnulls) {
+      for (size_t k = 0; k < fs.nw.size(); ++k) {
         fs.nw[k] = append_vec_null(fs.nw[k], vnulls[k], g.off);
+      }
     };
-    // L4: runs `emit(align, tag)` in an aligned and an unaligned version,
-    // chosen once by the runtime alignment of `ptrs`.
-    auto version_on_align = [&](bool enable, span<Val* const> ptrs,
-                                const string& tag, auto&& emit) -> FlowState {
-      if (!enable) return emit(unsigned{alignof(int64_t)}, tag);
-      BB* al_bb = u.BB(fn, tag + ".a64");
-      BB* un_bb = u.BB(fn, tag + ".u");
-      BB* mg_bb = u.BB(fn, tag + ".m");
-      CBr(u, build_aligned_cond(ptrs), al_bb, un_bb, u.LikelyWeights());
-      SetIP(u, al_bb);
-      const FlowState a = emit(full_vec_align, tag);
-      BB* al_end = CurBB(u);
-      Br(u, mg_bb);
-      SetIP(u, un_bb);
-      const FlowState b = emit(unsigned{alignof(int64_t)}, tag + ".u");
-      BB* un_end = CurBB(u);
-      Br(u, mg_bb);
-      SetIP(u, mg_bb);
-      auto merge = [&](Val* x, Val* y) -> Val* {
-        return x == y ? x : u.Phi2(x->getType(), x, al_end, y, un_end);
-      };
-      return {merge(a.cursor, b.cursor),
-              merge(a.err, b.err),
-              merge(a.rep, b.rep),
-              {}};
+
+    auto version_on_align = [&](bool enable, span<const SsaValueId> ptrs,
+                                const FlowShape& shape, const std::string& tag,
+                                auto&& emit) -> FlowState {
+      if (!enable) return emit(uint32_t{alignof(int64_t)}, tag);
+      auto ih = b.BeginIf(tag + ".a64", build_aligned_cond(ptrs),
+                          flow_types(shape), SsaBranchHint::kLikely);
+      const FlowState al = emit(full_vec_align, tag);
+      b.BeginElse(ih, pack_flow(shape, al), tag + ".u");
+      const FlowState un = emit(uint32_t{alignof(int64_t)}, tag + ".u");
+      return unpack_flow(shape, b.EndIf(ih, pack_flow(shape, un)));
     };
+
     const auto has_double_inst = [](const LambScalar* p) noexcept {
       return p != nullptr &&
              std::ranges::any_of(p->code, [](const LambScalar::Inst& ins) {
@@ -6709,16 +11851,15 @@ void CodegenBuilder::EmitStage(
     FlowState body = flow0;
 
     if (filter && simd_out_count == 0U) {
-      // S1/S2/S4: order pure commutable AND conjuncts by cost/P(stop) and gate
-      // heavy conjuncts (LIKE/IN/slice/numeric/builtin) behind an early
-      // empty-mask check after cheap fixed-width SIMD conjuncts.
-      vector<uint32_t> s2_cheap_ids;
-      vector<uint32_t> s2_heavy_ids;
-      vector<uint8_t> s2_cheap_cone;
-      vector<uint8_t> s2_heavy_cone;
+      // S1/S2/S4: predicate cluster gating for pure commutable AND conjuncts.
+      std::vector<uint32_t> s2_cheap_ids;
+      std::vector<uint32_t> s2_heavy_ids;
+      std::vector<uint8_t> s2_cheap_cone;
+      std::vector<uint8_t> s2_heavy_cone;
       bool use_s2_cluster_gate = false;
       if (use_opt_facts && filter->outputs.empty() &&
-          filter->code.size() >= 3U && filter->code.back().kind == kBinary &&
+          filter->code.size() >= 3U &&
+          filter->code.back().kind == LK::kBinary &&
           filter->code.back().op == BO::kAnd &&
           filter->MaskOf(filter->code.size() - 1U) == LambScalar::kRootMask &&
           ChooseBranchStrategy(/*has_volatile_or_corr=*/false,
@@ -6730,7 +11871,8 @@ void CodegenBuilder::EmitStage(
         if (ordered.size() >= 2U && clusters.emit_empty_mask_check &&
             !clusters.cheap_simd_ids.empty() &&
             !clusters.gated_heavy_ids.empty()) {
-          auto in_vec = [](const vector<uint32_t>& v, uint32_t id) noexcept {
+          auto in_vec = [](const std::vector<uint32_t>& v,
+                           uint32_t id) noexcept {
             return std::ranges::find(v, id) != v.end();
           };
           bool ok = true;
@@ -6758,38 +11900,33 @@ void CodegenBuilder::EmitStage(
         }
       }
       if (use_s2_cluster_gate) {
-        filter_op = [&](const LaneGroup& g, FlowState& fs) -> Val* {
-          Val* cheap_keep = filter_lanes(g, fs, s2_cheap_cone, s2_cheap_ids);
-          BB* pre_bb = CurBB(u);
-          BB* heavy_bb = u.BB(fn, "s2.heavy");
-          BB* done_bb = u.BB(fn, "s2.done");
-          CBr(u, u.Ne(pack_mask(cheap_keep), u.I64(0)), heavy_bb, done_bb);
-          SetIP(u, heavy_bb);
+        filter_op = [&](const LaneGroup& g, FlowState& fs) -> SsaValueId {
+          const SsaValueId cheap_keep =
+              filter_lanes(g, fs, s2_cheap_cone, s2_cheap_ids);
+          const std::array<SsaType, 3> rts{venv.V1(), venv.V1(), venv.V1()};
+          auto ih = b.BeginIf(
+              "s2.heavy",
+              b.ICmp(SsaCmpPred::kNe, venv.PackMask(cheap_keep), z64), rts);
           FlowState hs = flow0;
-          Val* heavy_keep = u.And(
+          const SsaValueId heavy_keep = senv.Band(
               cheap_keep, filter_lanes(g, hs, s2_heavy_cone, s2_heavy_ids));
-          Val* err_m = u.Or(fs.err, u.And(hs.err, cheap_keep));
-          Val* rep_m = u.Or(fs.rep, u.And(hs.rep, cheap_keep));
-          BB* heavy_end = CurBB(u);
-          Br(u, done_bb);
-          SetIP(u, done_bb);
-          Val* keep =
-              u.Phi2(v1, vi1(false), pre_bb, heavy_keep, heavy_end, "s2.keep");
-          fs.err = u.Phi2(v1, fs.err, pre_bb, err_m, heavy_end, "s2.err");
-          fs.rep = u.Phi2(v1, fs.rep, pre_bb, rep_m, heavy_end, "s2.rep");
-          return keep;
+          const std::array<SsaValueId, 3> ty{
+              heavy_keep, senv.Bor(fs.err, senv.Band(hs.err, cheap_keep)),
+              senv.Bor(fs.rep, senv.Band(hs.rep, cheap_keep))};
+          b.BeginElse(ih, ty, "s2.skip");
+          const std::array<SsaValueId, 3> fy{v_false, fs.err, fs.rep};
+          const auto out = b.EndIf(ih, fy);
+          fs.err = out[1];
+          fs.rep = out[2];
+          return out[0];
         };
       }
-      // Filter-only SIMD: stream-compact matching 32-bit row ordinals with M9
-      // (vpcompressd on AVX-512F/VL). `hot` runs a flat step=W loop with zero
-      // bitmap loads and zero error PHIs when `all_frames_unchecked`.
+
       FlowShape shape = err_shape;
       shape.cursor = true;
       if (simd_all_nn) {
         // C4: G2-driven wide narrow-lane SIMD filter (`<64/32/16 x i8>`,
-        // `<32/16/8 x i16>`, `<16/8/4 x i32>`) when all live filter ops are
-        // proven narrow INT64/DATE/TIME and unchecked, with O(1) runtime
-        // kFrameSlot bounds guard before the loop.
+        // `<32/16/8 x i16>`, `<16/8/4 x i32>`).
         uint8_t narrow_flt_bits = 0U;
         unsigned narrow_flt_w = 0U;
         if (all_frames_unchecked && !any_dec_deopt &&
@@ -6801,7 +11938,7 @@ void CodegenBuilder::EmitStage(
           bool narrow_ok = true;
           bool has_add_sub = false;
           for (const auto& ins : filter->code) {
-            if (ins.kind == kBinary &&
+            if (ins.kind == LK::kBinary &&
                 (ins.op == BO::kAdd || ins.op == BO::kSubtract)) {
               has_add_sub = true;
               break;
@@ -6809,7 +11946,7 @@ void CodegenBuilder::EmitStage(
           }
           for (size_t id = 0; id < filter->code.size(); ++id) {
             const auto& ins = filter->code[id];
-            if (ins.kind == kMask) {
+            if (ins.kind == LK::kMask) {
               if (ins.GetMaskOp() == LambScalar::MaskOp::kOnError) {
                 narrow_ok = false;
                 break;
@@ -6823,17 +11960,17 @@ void CodegenBuilder::EmitStage(
             }
             bool op_ok = false;
             switch (ins.kind) {
-              case kImm:
-              case kFrameSlot:
-              case kInput:
-              case kInRange:
-              case kSelect:
+              case LK::kImm:
+              case LK::kFrameSlot:
+              case LK::kInput:
+              case LK::kInRange:
+              case LK::kSelect:
                 op_ok = true;
                 break;
-              case kUnary:
+              case LK::kUnary:
                 op_ok = (ins.unary != UO::kMinus);
                 break;
-              case kBinary:
+              case LK::kBinary:
                 op_ok =
                     (ins.op == BO::kEquals || ins.op == BO::kNotEquals ||
                      ins.op == BO::kLessThan || ins.op == BO::kLessThanEquals ||
@@ -6849,10 +11986,7 @@ void CodegenBuilder::EmitStage(
               narrow_ok = false;
               break;
             }
-            if (ins.kind == kFrameSlot && !has_add_sub) {
-              // Guarded dynamically in O(1) prologue against [nmin, nmax].
-              continue;
-            }
+            if (ins.kind == LK::kFrameSlot && !has_add_sub) continue;
             const auto& ff = filter_opt.facts[id];
             if (ff.range_strength == FS::kNone || ff.narrow_signed_bits == 0U ||
                 ff.narrow_signed_bits > 32U) {
@@ -6874,105 +12008,108 @@ void CodegenBuilder::EmitStage(
             }
           }
         }
-        Val* flt_start = u.I64(0);
-        Val* flt_init_cur = u.I64(0);
+        SsaValueId flt_start = z64;
+        SsaValueId flt_init_cur = z64;
         if (narrow_flt_bits > 0U && narrow_flt_w > W) {
-          const LaneShape narrow{
-              .width = narrow_flt_w,
-              .elem = u.b.getIntNTy(narrow_flt_bits),
-              .checked = false,
-          };
+          const auto nw = static_cast<uint8_t>(narrow_flt_w);
+          const SsaScalarKind ek =
+              narrow_flt_bits == 8U
+                  ? SsaScalarKind::kI8
+                  : (narrow_flt_bits == 16U ? SsaScalarKind::kI16
+                                            : SsaScalarKind::kI32);
+          const SsaLaneShape nshape{.width = nw, .elem = ek, .checked = false};
           const int64_t nmax = (int64_t{1} << (narrow_flt_bits - 1U)) - 1;
-          // O(1) guard: every bound literal must fit the narrow lanes.
-          Val* can_narrow = BTrue(u);
-          vector<Val*> lits(filter->num_frame_slots, nullptr);
+          SsaValueId can_narrow = btrue;
+          std::vector<SsaValueId> lits(filter->num_frame_slots,
+                                       kInvalidSsaValue);
           for (const auto& ins : filter->code) {
-            if (ins.kind != kFrameSlot || lits[ins.lhs] != nullptr) continue;
-            lits[ins.lhs] = u.LoadAt(u.i64, filter_literals, u.I64(ins.lhs),
-                                     alignof(int64_t), true);
-            can_narrow =
-                u.And(can_narrow,
-                      u.Not(EmitOutside(u, lits[ins.lhs], -nmax - 1, nmax)));
+            if (ins.kind != LK::kFrameSlot ||
+                lits[ins.lhs] != kInvalidSsaValue) {
+              continue;
+            }
+            lits[ins.lhs] = b.LoadAt(filter_literals,
+                                     b.ConstI64(static_cast<int64_t>(ins.lhs)),
+                                     SsaType::I64());
+            can_narrow = senv.Band(
+                can_narrow,
+                senv.Bnot(senv.EmitOutside(lits[ins.lhs], -nmax - 1, nmax)));
           }
-          Val* n_end =
-              u.Sel(can_narrow, u.And(full_end, u.I64(~U64(narrow_flt_w - 1U))),
-                    u.I64(0));
-          vector<uint32_t> order(filter->code.size());
+          const SsaValueId n_end =
+              b.Select(can_narrow,
+                       b.And(full_end, b.ConstI64(std::bit_cast<int64_t>(
+                                           ~U64(narrow_flt_w - 1U)))),
+                       z64);
+          std::vector<uint32_t> order(filter->code.size());
           std::iota(order.begin(), order.end(), uint32_t{0});
-          vector<SsaLane> vals;
-          auto nres = EmitRegion(
-              narrow_flt_w, fn, stage_ir, 0, first_project, u.I64(0), n_end,
-              {u.I64(0)}, "simd.flt.nar",
-              RegionHooks{
-                  .filter = [&](const StageProgram::Op&, RegionValueEnv& env) {
-                    (void)EmitFrameLanes(
-                        u, *filter, filter_opt, order, narrow,
-                        [&](uint32_t slot) -> SsaLane {
-                          Val* raw = u.Load(
-                              VecTy(u.i64, narrow_flt_w),
-                              IGep(u, u.i64, filter_cols[slot].data, env.lane),
-                              alignof(int64_t));
-                          Val* v = Trunc(u, raw, LaneTy(raw, narrow.elem));
-                          return {v, Splat(u, narrow_flt_w, BFalse(u))};
-                        },
-                        [&](uint32_t slot) { return lits[slot]; }, vals);
-                    env.state[0] = EmitAppendRows(
-                        u, fn,
-                        u.Ne(vals.back().bits, LaneC(vals.back().bits, 0)),
-                        env.lane, logical_rows_arg, env.state[0], narrow_flt_w,
-                        tgt_feats);
-                  },
-              });
+          const std::array<SsaValueId, 1> ninits{z64};
+          auto nlp = b.BeginLoop(SsaRegionKind::kLoopVec, "simd.flt.nar", z64,
+                                 n_end, ninits, nw, 0, 0, /*nuw_step=*/true,
+                                 /*disable_vec_unroll=*/true);
+          std::vector<SsaLaneVal> ninputs(filter->num_inputs);
+          const SsaValueId nfalse = b.ConstBool(false, nw);
+          for (size_t s = 0; s < filter->num_inputs; ++s) {
+            if (s >= filter_cols.size() ||
+                filter_cols[s].data == kInvalidSsaValue) {
+              continue;
+            }
+            const SsaValueId raw = b.LoadAt(filter_cols[s].data, nlp.iv,
+                                            SsaType::I64(nw), alignof(int64_t));
+            ninputs[s] = {b.Trunc(raw, nshape.ElemType()), nfalse, false};
+          }
+          std::vector<SsaLaneVal> nvals;
+          (void)EmitLambScalarToSsa(b, *filter, filter_opt, order, nshape,
+                                    ninputs, lits, &nvals);
+          const SsaValueId nkeep = b.ICmp(SsaCmpPred::kNe, nvals.back().bits,
+                                          b.ConstI(nshape.ElemType(), 0));
+          const SsaValueId ncur =
+              EmitAppendRowsSsa(b, nkeep, nlp.iv, logical_rows_arg,
+                                nlp.carried[0], nw, has_avx512f);
+          const std::array<SsaValueId, 1> nnxt{ncur};
+          flt_init_cur = b.EndLoop(nlp, nnxt)[0];
           flt_start = n_end;
-          flt_init_cur = nres[0];
         }
-        vector<Val*> align_ptrs;
+        std::vector<SsaValueId> align_ptrs;
         const bool do_align_spec =
             may_version_align && !filter_slice_frame.has_slice &&
             narrow_flt_bits == 0U &&
             collect_aligned_ptrs(/*include_outputs=*/false, &align_ptrs);
         FlowState start = flow0;
         start.cursor = flt_init_cur;
-        body = version_on_align(do_align_spec, align_ptrs, "simd.flt.hot",
-                                [&](unsigned align, const string& tag) {
-                                  return run_region(
-                                      0, first_project, flt_start, full_end,
-                                      shape, start, tag, LaneStore::kDense,
-                                      flat_group(align), keep_rows);
-                                });
+        body = version_on_align(
+            do_align_spec, align_ptrs, shape, "simd.flt.hot",
+            [&](uint32_t align, const std::string& tag) {
+              return run_region(0, first_project, flt_start, full_end, shape,
+                                start, tag, LaneStore::kDense,
+                                flat_group(align), keep_rows);
+            });
       } else {
         shape.errors = true;
         body = for_words(
-            u.I64(0), full_end, shape, flow0, "simd.w64",
-            [&](Val* blk, Val* word_idx, FlowState& fs) {
-              const BmWords words = load_bm_words(unique_bitmaps, word_idx);
-              fs = run_region(0, first_project, u.I64(0), u.I64(64), shape, fs,
+            z64, full_end, shape, flow0, "simd.w64",
+            [&](SsaValueId blk, SsaValueId word_idx, FlowState& fs) {
+              const SsaBmWords words = load_bm_words(unique_bitmaps, word_idx);
+              fs = run_region(0, first_project, z64, b.ConstI64(64), shape, fs,
                               "simd.flt.warm", LaneStore::kDense,
-                              word_group(blk, words, u.I64(0)), keep_rows);
+                              word_group(blk, words, z64), keep_rows);
             });
       }
     } else if (!filter) {
-      // Projection-only SIMD. L3/L14/L19: wide merged multi-root DAGs
-      // (`programs.size() == 1 && outputs.size() >= 2`) are sliced vertically
-      // into root groups that run as sequential loops inside one L5a tile
-      // (`tile_rows` of the planned region), keeping input columns hot in L1
-      // and only each slice's cone, bitmaps, and null-word PHIs live.
-      const vector<MultiRootProjGroup> mr_groups =
+      const std::vector<MultiRootProjGroup> mr_groups =
           (use_opt_facts && programs.size() == 1U &&
            programs[0]->outputs.size() >= 2U)
               ? BuildMultiRootProjGroups(*programs[0], &proj_opts[0],
                                          /*has_input_bms=*/!simd_all_nn,
                                          /*carry_out_nulls=*/!elide_simd_nulls,
                                          active_root_mask)
-              : vector<MultiRootProjGroup>{};
-      // Emits one slice (or, with `grp == nullptr`, every root) over
-      // [begin, end) and returns its error/replay accumulators.
-      auto emit_slice = [&](const MultiRootProjGroup* grp, Val* begin, Val* end,
-                            unsigned align, const string& tag) -> FlowState {
+              : std::vector<MultiRootProjGroup>{};
+
+      auto emit_slice = [&](const MultiRootProjGroup* grp, SsaValueId begin,
+                            SsaValueId end, uint32_t align,
+                            const std::string& tag) -> FlowState {
         FlowShape shape = err_shape;
         if (grp != nullptr) shape.errors = !grp->unchecked || any_dec_deopt;
         auto sliced = [&](auto open) {
-          return [&, open](Val* lane, const FlowState& fs) {
+          return [&, open](SsaValueId lane, const FlowState& fs) {
             LaneGroup g = open(lane, fs);
             if (grp != nullptr) {
               g.needed = grp->needed;
@@ -6986,13 +12123,14 @@ void CodegenBuilder::EmitStage(
                             LaneStore::kDense, sliced(flat_group(align)),
                             dense_nulls);
         }
-        vector<Val*> bms = unique_bitmaps;
+        std::vector<SsaValueId> bms = unique_bitmaps;
         if (grp != nullptr) {
           bms.clear();
           for (const uint32_t slot : grp->in_slots) {
             const auto& cols = bindings[0].cols;
-            Val* bm = slot < cols.size() ? cols[slot].bitmap : nullptr;
-            if (!simd_all_nn && bm != nullptr &&
+            const SsaValueId bm =
+                slot < cols.size() ? cols[slot].bitmap : kInvalidSsaValue;
+            if (!simd_all_nn && bm != kInvalidSsaValue &&
                 std::ranges::find(bms, bm) == bms.end()) {
               bms.push_back(bm);
             }
@@ -7003,70 +12141,72 @@ void CodegenBuilder::EmitStage(
         shape.errors = true;
         return for_words(
             begin, end, shape, flow0, "simd.w64",
-            [&](Val* blk, Val* word_idx, FlowState& fs) {
-              const BmWords words = load_bm_words(bms, word_idx);
+            [&](SsaValueId blk, SsaValueId word_idx, FlowState& fs) {
+              const SsaBmWords words = load_bm_words(bms, word_idx);
               FlowState in = fs;
-              in.nw.assign(slots.size(), u.I64(0));
+              in.nw.assign(slots.size(), z64);
               const FlowState res = run_region(
-                  0, all_ops, u.I64(0), u.I64(64), {.nulls = slots.size()}, in,
+                  0, all_ops, z64, b.ConstI64(64),
+                  {.errors = true, .nulls = slots.size()}, in,
                   simd_all_nn ? "simd.hot" : "simd.warm", LaneStore::kDense,
                   sliced(word_group(blk, words, blk)), dense_nulls);
-              for (size_t k = 0; k < slots.size(); ++k)
+              for (size_t k = 0; k < slots.size(); ++k) {
                 store_null_word(res.nw[k], bindings[slots[k]], word_idx);
+              }
               fs.err = res.err;
               fs.rep = res.rep;
             });
       };
+
       if (!mr_groups.empty()) {
         const uint32_t l1_tile = std::min(region_plan.tile_rows, 256U);
         const FlowShape shape{
             .errors = !elide_simd_nulls || any_dec_deopt ||
                       !std::ranges::all_of(mr_groups,
                                            &MultiRootProjGroup::unchecked)};
-        body = unpack_flow(shape, EmitTiledLoopRegion(
-                                      fn, u.I64(0), full_end, l1_tile,
-                                      pack_flow(shape, flow0), "simd.l19.tile",
-                                      [&](Val* tile_start, Val* tile_end, Val*,
-                                          const auto& st) -> vector<Val*> {
-                                        FlowState fs = unpack_flow(shape, st);
-                                        for (const auto& grp : mr_groups) {
-                                          const FlowState r = emit_slice(
-                                              &grp, tile_start, tile_end,
-                                              alignof(int64_t), "simd.hot");
-                                          fs.err = u.Or(fs.err, r.err);
-                                          fs.rep = u.Or(fs.rep, r.rep);
-                                        }
-                                        return pack_flow(shape, fs);
-                                      },
-                                      /*nuw_step=*/true));
+        auto tlp = b.BeginLoop(SsaRegionKind::kLoopTile, "simd.l19.tile", z64,
+                               full_end, pack_flow(shape, flow0), 1, l1_tile, 0,
+                               /*nuw_step=*/true);
+        FlowState fs = unpack_flow(shape, tlp.carried);
+        const SsaValueId t_next =
+            b.Add(tlp.iv, b.ConstI64(l1_tile), SsaCheckMode::kNuw);
+        const SsaValueId t_end = b.Select(
+            b.ICmp(SsaCmpPred::kULt, t_next, full_end), t_next, full_end);
+        for (const auto& grp : mr_groups) {
+          const FlowState r =
+              emit_slice(&grp, tlp.iv, t_end, alignof(int64_t), "simd.hot");
+          fs.err = senv.Bor(fs.err, r.err);
+          fs.rep = senv.Bor(fs.rep, r.rep);
+        }
+        body = unpack_flow(shape, b.EndLoop(tlp, pack_flow(shape, fs)));
       } else {
-        vector<Val*> align_ptrs;
+        std::vector<SsaValueId> align_ptrs;
         const bool do_align_spec =
             elide_simd_nulls && may_version_align && !any_proj_slice_deopt &&
             collect_aligned_ptrs(/*include_outputs=*/true, &align_ptrs);
-        body = version_on_align(do_align_spec, align_ptrs, "simd.hot",
-                                [&](unsigned align, const string& tag) {
-                                  return emit_slice(nullptr, u.I64(0), full_end,
+        const FlowShape shape{.errors =
+                                  !elide_simd_nulls || !all_frames_unchecked};
+        body = version_on_align(do_align_spec, align_ptrs, shape, "simd.hot",
+                                [&](uint32_t align, const std::string& tag) {
+                                  return emit_slice(nullptr, z64, full_end,
                                                     align, tag);
                                 });
       }
       body.cursor = full_end;
     } else {
-      const FlowShape shape{.cursor = true, .nulls = simd_nw_cnt};
-      // Cut 2 (ROF selectivity-drop compaction + SIMD gather) when planned by
-      // `PlanStageRegions` on fixed-width gatherable projections: compact
-      // passing rows into `logical_rows` via `vpcompressd` per L1/L2 tile and
-      // evaluate the downstream projection ONLY on surviving rows.
+      const FlowShape shape{
+          .cursor = true, .errors = true, .nulls = simd_nw_cnt};
       bool can_cut2_gather = region_plan.has_selectivity_cut &&
                              !any_dec_deopt && !any_proj_slice_deopt;
       for (size_t i = 0; i < programs.size() && can_cut2_gather; ++i) {
         const auto& prog = *programs[i];
         for (size_t id = 0; id < prog.code.size(); ++id) {
-          if (i == 0 && restrict_proj0 && active_proj0_needed[id] == 0U)
+          if (i == 0 && restrict_proj0 && active_proj0_needed[id] == 0U) {
             continue;
+          }
           const auto& inst = prog.code[id];
-          if (inst.kind == kInput && (LambScalar::SliceInput(inst.type) ||
-                                      inst.type == VT::kNumeric)) {
+          if (inst.kind == LK::kInput && (LambScalar::SliceInput(inst.type) ||
+                                          inst.type == VT::kNumeric)) {
             can_cut2_gather = false;
             break;
           }
@@ -7074,322 +12214,265 @@ void CodegenBuilder::EmitStage(
       }
       if (can_cut2_gather) {
         const uint32_t cut2_tile = region_plan.tile_rows;
-        vector<Val*> flt_bms;
+        std::vector<SsaValueId> flt_bms;
         for (const auto& c : filter_cols) {
-          if (!simd_all_nn && c.bitmap &&
-              std::ranges::find(flt_bms, c.bitmap) == flt_bms.end())
+          if (!simd_all_nn && c.bitmap != kInvalidSsaValue &&
+              std::ranges::find(flt_bms, c.bitmap) == flt_bms.end()) {
             flt_bms.push_back(c.bitmap);
+          }
         }
-        auto cut2_body = [&](Val* tile_start, Val* tile_end, Val*,
-                             const auto& tst) -> vector<Val*> {
-          const FlowState at = unpack_flow(shape, tst);
-          // Region 0: SIMD filter + vpcompressd into logical_rows[cur0..).
-          const FlowState sel = for_words(
-              tile_start, tile_end, {.cursor = true}, at, "rof.sel.w64",
-              [&](Val* blk, Val* word_idx, FlowState& fs) {
-                const BmWords words = load_bm_words(flt_bms, word_idx);
-                fs = run_region(0, first_project, u.I64(0), u.I64(64),
-                                {.cursor = true}, fs, "rof.sel.flt",
-                                LaneStore::kDense,
-                                word_group(blk, words, u.I64(0)), keep_rows);
-              });
-          BB* pre_p = CurBB(u);
-          BB* do_p = u.BB(fn, "rof.sel.p");
-          BB* dn_p = u.BB(fn, "rof.sel.d");
-          CBr(u, u.Ult(at.cursor, sel.cursor), do_p, dn_p);
-          SetIP(u, do_p);
-          // Region 1: SIMD gather projection strictly over the new survivors.
-          FlowState in = at;
-          in.err = sel.err;
-          in.rep = sel.rep;
-          Val* live_cnt = nullptr;
-          FlowState prj = run_region(
-              first_project, all_ops, at.cursor, sel.cursor,
-              {.nulls = simd_nw_cnt}, in, "rof.sel.prj", LaneStore::kMasked,
-              [&](Val* k_idx, const FlowState&) {
-                auto [rows, live, cnt] = load_selected_rows(
-                    logical_rows_arg, k_idx, sel.cursor, rows_alias, "rselp");
-                live_cnt = cnt;
-                return LaneGroup{.base = k_idx,
-                                 .off = u.I64(0),
-                                 .bmw = &no_bm_words,
-                                 .out = k_idx,
-                                 .rows = rows,
-                                 .live = live};
-              },
-              [&](const LaneGroup& g, FlowState& fs,
-                  const vector<Val*>& vnulls) {
-                append_compacted_nulls(g.out, live_cnt, pack_mask(g.live),
-                                       vnulls, fs.nw);
-              });
-          BB* p_end = CurBB(u);
-          Br(u, dn_p);
-          SetIP(u, dn_p);
-          prj.cursor = sel.cursor;
-          prj.err = u.Phi2(v1, prj.err, p_end, sel.err, pre_p);
-          prj.rep = u.Phi2(v1, prj.rep, p_end, sel.rep, pre_p);
-          for (size_t k = 0; k < simd_nw_cnt; ++k)
-            prj.nw[k] = u.Phi2(u.i64, prj.nw[k], p_end, at.nw[k], pre_p);
-          return pack_flow(shape, prj);
-        };
-        body = unpack_flow(
-            shape, EmitTiledLoopRegion(fn, u.I64(0), full_end, cut2_tile,
-                                       pack_flow(shape, flow0), "rof.sel.tile",
-                                       cut2_body, /*nuw_step=*/true));
+        auto tlp = b.BeginLoop(SsaRegionKind::kLoopTile, "rof.sel.tile", z64,
+                               full_end, pack_flow(shape, flow0), 1, cut2_tile,
+                               0, /*nuw_step=*/true);
+        const FlowState at = unpack_flow(shape, tlp.carried);
+        const SsaValueId t_next =
+            b.Add(tlp.iv, b.ConstI64(cut2_tile), SsaCheckMode::kNuw);
+        const SsaValueId tile_end = b.Select(
+            b.ICmp(SsaCmpPred::kULt, t_next, full_end), t_next, full_end);
+        const FlowShape sel_sh{.cursor = true, .errors = true};
+        const FlowState sel = for_words(
+            tlp.iv, tile_end, sel_sh, at, "rof.sel.w64",
+            [&](SsaValueId blk, SsaValueId word_idx, FlowState& fs) {
+              const SsaBmWords words = load_bm_words(flt_bms, word_idx);
+              fs = run_region(0, first_project, z64, b.ConstI64(64), sel_sh, fs,
+                              "rof.sel.flt", LaneStore::kDense,
+                              word_group(blk, words, z64), keep_rows);
+            });
+        const FlowShape prj_sh{.errors = true, .nulls = simd_nw_cnt};
+        auto ih = b.BeginIf("rof.sel.p",
+                            b.ICmp(SsaCmpPred::kULt, at.cursor, sel.cursor),
+                            flow_types(prj_sh));
+        FlowState in = at;
+        in.err = sel.err;
+        in.rep = sel.rep;
+        SsaValueId live_cnt = kInvalidSsaValue;
+        const FlowState prj = run_region(
+            first_project, all_ops, at.cursor, sel.cursor, prj_sh, in,
+            "rof.sel.prj", LaneStore::kMasked,
+            [&](SsaValueId k_idx, const FlowState&) {
+              auto [rows, live, cnt] = venv.LoadSelectedRows(
+                  logical_rows_arg, k_idx, sel.cursor, "rselp");
+              live_cnt = cnt;
+              return LaneGroup{.base = k_idx,
+                               .off = z64,
+                               .bmw = &no_bm_words,
+                               .out = k_idx,
+                               .rows = rows,
+                               .live = live};
+            },
+            [&](const LaneGroup& g, FlowState& fs,
+                const std::vector<SsaValueId>& vnulls) {
+              append_compacted_nulls(g.out, live_cnt, venv.PackMask(g.live),
+                                     vnulls, fs.nw);
+            });
+        b.BeginElse(ih, pack_flow(prj_sh, prj));
+        FlowState skipped = at;
+        skipped.err = sel.err;
+        skipped.rep = sel.rep;
+        FlowState joined =
+            unpack_flow(prj_sh, b.EndIf(ih, pack_flow(prj_sh, skipped)));
+        joined.cursor = sel.cursor;
+        body = unpack_flow(shape, b.EndLoop(tlp, pack_flow(shape, joined)));
       } else {
-        // S7 4-band Word64 for filter + project:
-        //   0         -> skip all 64 rows
-        //   1..8      -> sparse scalar cttz loop
-        //   9..63     -> masked SIMD + M9 compressstore (errors masked by
-        //                keep_v)
-        //   64 (~0)   -> dense unmasked SIMD
-        constexpr uint64_t kSparseTau = 8;
+        // S7 4-band Word64 for filter + project (`s7.skip` / `s7.all` /
+        // `s7.sparse` / `s7.mid`).
+        constexpr uint64_t kSparseTau = 8ULL;
+        const auto s7_tys = flow_types(shape);
         body = for_words(
-            u.I64(0), full_end, shape, flow0, "simd.w64",
-            [&](Val* blk, Val* word_idx, FlowState& at) {
-              const BmWords words = load_bm_words(unique_bitmaps, word_idx);
+            z64, full_end, shape, flow0, "simd.w64",
+            [&](SsaValueId blk, SsaValueId word_idx, FlowState& at) {
+              const SsaBmWords words = load_bm_words(unique_bitmaps, word_idx);
               FlowState in = at;
-              in.cursor = u.I64(0);  // Accumulates the Word64 pass mask.
+              in.cursor = z64;
+              const FlowShape flt_sh{.cursor = true, .errors = true};
               const FlowState flt = run_region(
-                  0, first_project, u.I64(0), u.I64(64), {.cursor = true}, in,
-                  "simd.flt", LaneStore::kDense,
-                  word_group(blk, words, u.I64(0)),
-                  [&](const LaneGroup& g, FlowState& fs, const vector<Val*>&) {
-                    fs.cursor =
-                        u.Or(fs.cursor, u.Shl(pack_mask(g.keep), g.off));
-                  });
-              Val* pass_word = flt.cursor;
-              Val* cursor = at.cursor;
-
-              BB* skip_bb = u.BB(fn, "s7.skip");
-              BB* non0_bb = u.BB(fn, "s7.non0");
-              BB* all_bb = u.BB(fn, "s7.all");
-              BB* partial_bb = u.BB(fn, "s7.part");
-              BB* sparse_bb = u.BB(fn, "s7.sparse");
-              BB* mid_bb = u.BB(fn, "s7.mid");
-              BB* join_bb = u.BB(fn, "s7.j");
-              CBr(u, u.Eq(pass_word, u.I64(0)), skip_bb, non0_bb);
-              SetIP(u, skip_bb);
-              Br(u, join_bb);
-              SetIP(u, non0_bb);
-              CBr(u, u.Eq(pass_word, u.I64(~uint64_t{0})), all_bb, partial_bb);
-
-              // Band 3: all 64 rows pass -> dense unmasked SIMD.
-              SetIP(u, all_bb);
-              FlowState prj_in = flt;
-              prj_in.nw.assign(simd_nw_cnt, u.I64(0));
-              FlowState all =
-                  run_region(first_project, all_ops, u.I64(0), u.I64(64),
-                             {.nulls = simd_nw_cnt}, prj_in, "simd.prj",
-                             LaneStore::kDense, word_group(blk, words, cursor),
-                             [&](const LaneGroup& g, FlowState& fs,
-                                 const vector<Val*>& vnulls) {
-                               dense_nulls(g, fs, vnulls);
-                               store_vec_rows(g.out, g.base);
-                             });
-              if (simd_nw_cnt > 0) {
-                Val* wi = u.LShr(cursor, u.I64(6));
-                Val* bo = u.And(cursor, u.I64(63));
-                Val* bo_zero = u.Eq(bo, u.I64(0));
-                Val* rsh = u.And(u.Sub(u.I64(64), bo), u.I64(63));
-                for (size_t k = 0; k < simd_nw_cnt; ++k) {
-                  Val* bw = all.nw[k];
-                  store_null_word(u.Or(at.nw[k], u.Shl(bw, bo)),
-                                  bindings[active_out_slots[k]], wi);
-                  all.nw[k] = u.Sel(bo_zero, u.I64(0), u.LShr(bw, rsh));
-                }
-              }
-              all.cursor = u.b.CreateAdd(cursor, u.I64(64), "", true, false);
-              BB* all_end = CurBB(u);
-              Br(u, join_bb);
-
-              // Split partial (1..63) into Band 1 (<=8, cttz) vs Band 2
-              // (9..63). Skip scalar Band 1 when a projection has speculative
-              // arena-backed slice ops so the SIMD kernel stays 100%
-              // arena-free.
-              SetIP(u, partial_bb);
-              if (any_proj_slice_deopt || any_proj_dec64_out) {
-                Br(u, mid_bb);
-              } else {
-                Val* pop = u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}),
-                                          {pass_word});
-                CBr(u, u.Ule(pop, u.I64(kSparseTau)), sparse_bb, mid_bb);
-              }
-
-              // Band 1: sparse scalar cttz loop.
-              SetIP(u, sparse_bb);
-              if (filter_dec_frame.may_deopt_in_loop ||
-                  filter_slice_frame.may_deopt_in_loop) {
-                emit_deopt_if(OrRed(u, flt.rep), "s7.sp.ok");
-              }
-              auto [sp_cur, sp_err, sp_nw] =
-                  emit_cttz_loop(pass_word, blk, cursor, at.nw, simd_all_nn);
-              const FlowState sparse{sp_cur, u.Or(flt.err, splat1(sp_err)),
-                                     flt.rep, std::move(sp_nw)};
-              BB* sp_end = CurBB(u);
-              Br(u, join_bb);
-
-              // Band 2: masked SIMD + M9 compressstore.
-              SetIP(u, mid_bb);
-              FlowState mid_in = at;
-              mid_in.err = flt.err;
-              mid_in.rep = flt.rep;
-              const FlowState mid = run_region(
-                  first_project, all_ops, u.I64(0), u.I64(64), shape, mid_in,
-                  "s7.vec", LaneStore::kCompress,
-                  [&](Val* off, const FlowState& fs) {
-                    LaneGroup g = word_group(blk, words, u.I64(0))(off, fs);
-                    g.out = fs.cursor;
-                    g.live = bm_slice(pass_word, off);
-                    return g;
-                  },
+                  0, first_project, z64, b.ConstI64(64), flt_sh, in, "simd.flt",
+                  LaneStore::kDense, word_group(blk, words, z64),
                   [&](const LaneGroup& g, FlowState& fs,
-                      const vector<Val*>& vnulls) {
-                    emit_compress_rows(fs.cursor, g.base, g.live);
-                    Val* k_cnt = popcnt_mask(g.live);
-                    append_compacted_nulls(fs.cursor, k_cnt, pack_mask(g.live),
-                                           vnulls, fs.nw);
+                      const std::vector<SsaValueId>&) {
                     fs.cursor =
-                        u.b.CreateAdd(fs.cursor, k_cnt, "", true, false);
+                        b.Or(fs.cursor, b.Shl(venv.PackMask(g.keep), g.off));
                   });
-              BB* mid_end = CurBB(u);
-              Br(u, join_bb);
+              const SsaValueId pass_word = flt.cursor;
+              const SsaValueId cursor = at.cursor;
 
-              SetIP(u, join_bb);
+              auto emit_mid = [&]() -> FlowState {
+                FlowState mid_in = at;
+                mid_in.err = flt.err;
+                mid_in.rep = flt.rep;
+                return run_region(
+                    first_project, all_ops, z64, b.ConstI64(64), shape, mid_in,
+                    "s7.vec", LaneStore::kCompress,
+                    [&](SsaValueId off, const FlowState& fs) {
+                      LaneGroup g = word_group(blk, words, z64)(off, fs);
+                      g.out = fs.cursor;
+                      g.live = venv.BmSlice(pass_word, off);
+                      return g;
+                    },
+                    [&](const LaneGroup& g, FlowState& fs,
+                        const std::vector<SsaValueId>& vnulls) {
+                      const SsaValueId next_cur =
+                          emit_compress_rows(fs.cursor, g.base, g.live);
+                      const SsaValueId k_cnt = venv.PopcntMask(g.live);
+                      append_compacted_nulls(fs.cursor, k_cnt,
+                                             venv.PackMask(g.live), vnulls,
+                                             fs.nw);
+                      fs.cursor = next_cur;
+                    });
+              };
+
+              auto ih0 = b.BeginIf(
+                  "s7.skip", b.ICmp(SsaCmpPred::kEq, pass_word, z64), s7_tys);
               FlowState skip = at;
               skip.err = flt.err;
               skip.rep = flt.rep;
-              const array<pair<const FlowState*, BB*>, 4> preds{
-                  {{&skip, skip_bb},
-                   {&all, all_end},
-                   {&sparse, sp_end},
-                   {&mid, mid_end}}};
-              auto join = [&](auto&& field) {
-                auto* phi = u.b.CreatePHI(field(skip)->getType(), 4);
-                for (const auto& [fs, bb] : preds)
-                  phi->addIncoming(field(*fs), bb);
-                return phi;
-              };
-              at.cursor = join([](const FlowState& f) { return f.cursor; });
-              at.err = join([](const FlowState& f) { return f.err; });
-              at.rep = join([](const FlowState& f) { return f.rep; });
-              for (size_t k = 0; k < simd_nw_cnt; ++k)
-                at.nw[k] = join([k](const FlowState& f) { return f.nw[k]; });
+              b.BeginElse(ih0, pack_flow(shape, skip), "s7.non0");
+
+              auto ih1 = b.BeginIf(
+                  "s7.all",
+                  b.ICmp(SsaCmpPred::kEq, pass_word,
+                         b.ConstI64(std::bit_cast<int64_t>(~uint64_t{0}))),
+                  s7_tys);
+              FlowState prj_in = flt;
+              prj_in.nw.assign(simd_nw_cnt, z64);
+              const FlowShape all_sh{.errors = true, .nulls = simd_nw_cnt};
+              FlowState all = run_region(
+                  first_project, all_ops, z64, b.ConstI64(64), all_sh, prj_in,
+                  "simd.prj", LaneStore::kDense, word_group(blk, words, cursor),
+                  [&](const LaneGroup& g, FlowState& fs,
+                      const std::vector<SsaValueId>& vnulls) {
+                    dense_nulls(g, fs, vnulls);
+                    store_vec_rows(g.out, g.base);
+                  });
+              if (simd_nw_cnt > 0U) {
+                const SsaValueId wi = b.LShr(cursor, b.ConstI64(6));
+                const SsaValueId bo = b.And(cursor, b.ConstI64(63));
+                const SsaValueId bo_zero = b.ICmp(SsaCmpPred::kEq, bo, z64);
+                const SsaValueId rsh =
+                    b.And(b.Sub(b.ConstI64(64), bo), b.ConstI64(63));
+                for (size_t k = 0; k < simd_nw_cnt; ++k) {
+                  const SsaValueId bw = all.nw[k];
+                  store_null_word(b.Or(at.nw[k], b.Shl(bw, bo)),
+                                  bindings[active_out_slots[k]], wi);
+                  all.nw[k] = b.Select(bo_zero, z64, b.LShr(bw, rsh));
+                }
+              }
+              all.cursor = b.Add(cursor, b.ConstI64(64), SsaCheckMode::kNuw);
+              b.BeginElse(ih1, pack_flow(shape, all), "s7.part");
+
+              std::vector<SsaValueId> part_res;
+              if (any_proj_slice_deopt || any_proj_dec64_out) {
+                part_res = pack_flow(shape, emit_mid());
+              } else {
+                const SsaValueId pop = b.Popcnt(pass_word);
+                auto ih2 = b.BeginIf(
+                    "s7.sparse",
+                    b.ICmp(SsaCmpPred::kULe, pop,
+                           b.ConstI64(static_cast<int64_t>(kSparseTau))),
+                    s7_tys);
+                if (filter_dec_frame.may_deopt_in_loop ||
+                    filter_slice_frame.may_deopt_in_loop) {
+                  venv.EmitDeoptIf(flt.rep);
+                }
+                auto [sp_cur, sp_err, sp_nw] =
+                    emit_cttz_loop(pass_word, blk, cursor, at.nw, simd_all_nn);
+                const FlowState sparse{sp_cur,
+                                       senv.Bor(flt.err, venv.Splat1(sp_err)),
+                                       flt.rep, std::move(sp_nw)};
+                b.BeginElse(ih2, pack_flow(shape, sparse), "s7.mid");
+                part_res = b.EndIf(ih2, pack_flow(shape, emit_mid()));
+              }
+              const auto non0_res = b.EndIf(ih1, part_res);
+              at = unpack_flow(shape, b.EndIf(ih0, non0_res));
             });
       }
     }
-    auto any_lane = [&](Val* v) -> Val* {
-      return is_i1_false(v) ? static_cast<Val*>(BFalse(u)) : OrRed(u, v);
-    };
-    Val* body_err = any_lane(body.err);
-    Val* body_deopt = any_lane(body.rep);
 
-    // L18 + E10: check deopt before error barrier (RunStage transparently
-    // replays on Tier C0 when speculative Dec64 i64 SIMD overflows).
-    if (body_deopt != BFalse(u)) {
-      EmitBailIf(fn, body_deopt, get_deopt_bb(), "stage.nodeopt");
+    auto any_lane = [&](SsaValueId v) -> SsaValueId {
+      return IsConstFalse(b.Program(), v) ? bfalse : b.ReduceOr(v);
+    };
+    const SsaValueId body_err = any_lane(body.err);
+    const SsaValueId body_deopt = any_lane(body.rep);
+    if (!IsConstFalse(b.Program(), body_deopt)) {
+      venv.EmitDeoptIf(body_deopt);
     }
-    if (!all_frames_unchecked || body_err != BFalse(u)) {
-      EmitBailIf(fn, body_err, overflow, "stage.ok");
+    if (!all_frames_unchecked || !IsConstFalse(b.Program(), body_err)) {
+      EmitBailIf(b, body_err, bail_ret);
     }
-    Val* out_count = body.cursor;
-    if (elide_simd_nulls) {
-      // Output null bitmap is elided in hot IR (`outputs[i].nulls` may be
-      // nullptr; RunStage zeroes caller-supplied bitmaps in C++).
-    } else if (filter && simd_out_count > 0) {
+    const SsaValueId out_count = body.cursor;
+    if (!elide_simd_nulls && filter && simd_out_count > 0U) {
       flush_pending_tail(out_count, body.nw);
     }
     if (use_call_escape_split) {
-      // Cut 3 Region 1: run isolated CallEscape root(s) in a separate register
-      // frame strictly after Region 0's deopt and post-loop ErrorBarrier pass.
-      escape_elide_nulls_for_child = elide_simd_nulls;
-      escape_fn = u.CreateFn(
-          u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
-          "tinylamb_scalar_stage_escape", LFn::InternalLinkage, {}, {}, {}, {});
-      escape_fn->addFnAttr(Attr::NoInline);
-      escape_fn->addFnAttr(Attr::NoUnwind);
-      escape_fn->addFnAttr(Attr::WillReturn);
+      const LambScalar::Dominance empty_links{};
+      const LambScalar::DecimalInputs escape_decimals =
+          (!decimal_inputs.empty() && filter_offset < decimal_inputs.size())
+              ? decimal_inputs.subspan(filter_offset)
+              : LambScalar::DecimalInputs{};
+      LambSsaProgram esc_prog = BuildScalarStageSsaImpl(
+          programs, nullptr, empty_links, escape_decimals, stage_ir,
+          /*simd_width=*/0U, use_opt_facts, nullptr, {},
+          ScalarStageVariant::kEscapeRegion, false, nullptr,
+          precomputed_proj_opts, {}, 0U, region_plan.escape_root_mask,
+          /*escape_has_selection=*/filter != nullptr,
+          /*escape_assume_nonnull=*/is_single_hot,
+          /*escape_elide_nulls=*/elide_simd_nulls, decimal_outputs);
+      const uint32_t esc_fn_id = b.AddHelper(std::move(esc_prog));
       EmitIfThen(
-          u, u.Ne(out_count, u.I64(0)), "rof.escape",
+          b, b.ICmp(SsaCmpPred::kNe, out_count, z64), "rof.escape",
           [&] {
-            Val* esc_ret = u.b.CreateCall(
-                escape_fn,
-                {outer->getArg(0),
-                 filter ? logical_rows_arg : static_cast<Val*>(null_ptr),
-                 out_count, null_ptr, null_ptr, null_ptr, arena_val});
-            EmitBailIf(fn, u.Eq(esc_ret, u.I64(UINT64_MAX)), overflow,
-                       "rof.esc.ok");
+            const SsaValueId np = b.ConstNullPtr(0);
+            const std::array<SsaValueId, 7> eargs{
+                outputs_arg, filter ? logical_rows_arg : np,
+                out_count,   np,
+                np,          np,
+                arena_val};
+            const SsaValueId esc_ret =
+                b.CallInternal(esc_fn_id, eargs, SsaType::I64(), false);
+            EmitBailIf(b, b.ICmp(SsaCmpPred::kEq, esc_ret, bail_ret), bail_ret);
           },
-          u.LikelyWeights());
+          SsaBranchHint::kLikely);
     }
-    Ret(u, out_count);
+    b.Return(out_count);
   };
+
   if (is_escape_region) {
-    emit_loop(selection_arg, escape_assume_nonnull, "stage_escape");
+    emit_scalar_loop(selection_arg, escape_assume_nonnull, "stage_escape");
   } else if (is_single_gen) {
-    emit_loop(selection_arg, /*assume_nonnull=*/false, "stage_gen");
+    emit_scalar_loop(selection_arg, /*assume_nonnull=*/false, "stage_gen");
   } else if (simd_width >= 2U) {
     emit_simd_dense();
   } else if (is_single_hot) {
-    emit_loop(nullptr, /*assume_nonnull=*/true, "stage_hot");
+    emit_scalar_loop(kInvalidSsaValue, /*assume_nonnull=*/true, "stage_hot");
   } else {
-    emit_loop(nullptr, /*assume_nonnull=*/false, "stage_warm");
+    emit_scalar_loop(kInvalidSsaValue, /*assume_nonnull=*/false, "stage_warm");
   }
-  SetIP(u, overflow);
-  Ret(u, u.I64(UINT64_MAX));
-  if (in_scope_md != nullptr) {
-    std::unordered_map<const Val*, AliasTag> alias_bases;
-    const AliasTag in_tag{in_scope_md, in_noalias_md};
-    auto add_in = [&](const Val* p) {
-      if (p) alias_bases.emplace(p, in_tag);
-    };
-    add_in(selection_arg);
-    add_in(filter_literals);
-    if (filter) add_in(outer->getArg(3));
-    for (const auto& c : filter_cols) {
-      add_in(c.data);
-      add_in(c.bitmap);
-      add_in(c.inputs_base);
-    }
-    for (const auto& b : bindings) {
-      add_in(b.literals);
-      for (const auto& c : b.cols) {
-        add_in(c.data);
-        add_in(c.bitmap);
-        add_in(c.inputs_base);
-      }
-      if (b.values) alias_bases.emplace(b.values, b.val_alias);
-      if (b.nulls) alias_bases.emplace(b.nulls, b.null_alias);
-    }
-    for (const Val* p : deferred_in_ptrs) add_in(p);
-    if (logical_rows_arg) alias_bases.emplace(logical_rows_arg, rows_alias);
-    TagUntaggedMemOps(fn, alias_bases);
-  }
-  if (simd_width >= 2U && !is_single_gen) {
-    DisableFnLoopVectorization(*fn);
-  }
-  if (escape_fn != nullptr) {
-    const LambScalar::Dominance empty_links{};
-    const LambScalar::DecimalInputs escape_decimals =
-        (!decimal_inputs.empty() && filter_offset < decimal_inputs.size())
-            ? decimal_inputs.subspan(filter_offset)
-            : LambScalar::DecimalInputs{};
-    EmitStage(programs, nullptr, empty_links, escape_decimals, stage_ir,
-              /*simd_width=*/0, use_opt_facts, nullptr, {},
-              StageVariant::kEscapeRegion, escape_fn, false, nullptr,
-              precomputed_proj_opts, {}, region_plan.escape_root_mask,
-              /*escape_has_selection=*/filter != nullptr,
-              /*escape_assume_nonnull=*/is_single_hot,
-              /*escape_elide_nulls=*/escape_elide_nulls_for_child,
-              decimal_outputs);
-  }
+  return std::move(b).Finish();
+}
+
+}  // namespace
+
+LambSsaProgram BuildScalarStageSsa(
+    span<const LambScalar* const> programs, const LambScalar* filter,
+    const LambScalar::Dominance& links,
+    LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
+    unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
+    LambScalar::Columns frame_columns, ScalarStageVariant variant,
+    bool wp_all_unchecked, const StageOptResult* precomputed_filter_opt,
+    span<const StageOptResult> precomputed_proj_opts,
+    span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs,
+    uint16_t prefer_vec_width,
+    span<const LambScalar::DecimalInput> decimal_outputs) {
+  return BuildScalarStageSsaImpl(
+      programs, filter, links, decimal_inputs, stage_ir, simd_width,
+      use_opt_facts, guards, frame_columns, variant, wp_all_unchecked,
+      precomputed_filter_opt, precomputed_proj_opts, shape_specs,
+      prefer_vec_width, /*only_roots_mask=*/0ULL,
+      /*escape_has_selection=*/false, /*escape_assume_nonnull=*/false,
+      /*escape_elide_nulls=*/false, decimal_outputs);
 }
 
 }  // namespace jit_detail
 #endif  // TINYLAMB_HAS_LLVM
 
 }  // namespace tinylamb
-
-#ifdef __clang__
-#pragma clang diagnostic pop
-#endif

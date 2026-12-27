@@ -899,15 +899,17 @@ LambSsaBuilder::IfHandle LambSsaBuilder::BeginIf(
 }
 
 void LambSsaBuilder::BeginElse(IfHandle& handle,
-                               std::span<const SsaValueId> then_yields) {
+                               std::span<const SsaValueId> then_yields,
+                               std::string else_tag) {
   cur_reg_ = handle.then_reg;
   if (prog_.regions[cur_reg_].insts.empty() ||
       !prog_.insts[prog_.regions[cur_reg_].insts.back()].IsTerminator()) {
     Yield(then_yields);
   }
-  const SsaRegionId else_r =
-      CreateRegion(SsaRegionKind::kBlock, handle.parent,
-                   prog_.regions[handle.then_reg].tag + ".else");
+  const SsaRegionId else_r = CreateRegion(
+      SsaRegionKind::kBlock, handle.parent,
+      else_tag.empty() ? prog_.regions[handle.then_reg].tag + ".else"
+                       : std::move(else_tag));
   prog_.regions[handle.then_reg].else_region = else_r;
   handle.else_reg = else_r;
   cur_reg_ = else_r;

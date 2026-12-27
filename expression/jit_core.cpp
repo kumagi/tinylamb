@@ -608,9 +608,9 @@ inline constexpr llvm::StringLiteral kTierAVecPipeline =
 inline constexpr llvm::StringLiteral kTierAScalarPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
-    "loop-mssa(loop-rotate,licm,simple-loop-unswitch<nontrivial>,licm),"
+    "loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm),"
     "simplifycfg,loop(loop-idiom,loop-deletion),"
-    "sccp,correlated-propagation,constraint-elimination,gvn,"
+    "sccp,correlated-propagation,constraint-elimination,"
     "slp-vectorizer,loop-unroll,"
     "instcombine<no-verify-fixpoint>,dse,bdce,adce,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
