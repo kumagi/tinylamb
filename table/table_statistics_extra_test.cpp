@@ -7705,4 +7705,120 @@ TEST(StatsV9CollectionTest,
   EXPECT_DOUBLE_EQ(ts_2x.EstimateSelectivity(sc_2x, true_contra_2x), 0.0);
 }
 
+TEST(StatsV9CollectionTest,
+     NestedNaNStructAndArraySelectivityColumnAndExprStats) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Value nan_s = Value::Struct({{"f", Value(nan)}, {"c", Value("B")}});
+  const Value one_s = Value::Struct({{"f", Value(1.0)}, {"c", Value("B")}});
+  const Value nan_a = Value::Array({Value(nan)}, "DOUBLE");
+  const Value one_a = Value::Array({Value(1.0)}, "DOUBLE");
+
+  auto check_all_ops = [&](const TableStatistics& ts, const Schema& sc,
+                           const Expression& lhs, const Value& nan_val,
+                           const Value& one_val) {
+    EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(
+                         sc, BinaryExpressionExp(lhs, BinaryOperation::kEquals,
+                                                 ConstantValueExp(nan_val))),
+                     0.0);
+    EXPECT_NEAR(ts.EstimateSelectivity(
+                    sc, BinaryExpressionExp(lhs, BinaryOperation::kNotEquals,
+                                            ConstantValueExp(nan_val))) *
+                    1000.0,
+                900.0, 0.5);
+    EXPECT_NEAR(
+        ts.EstimateSelectivity(
+            sc, BinaryExpressionExp(lhs, BinaryOperation::kIsNotDistinctFrom,
+                                    ConstantValueExp(nan_val))) *
+            1000.0,
+        600.0, 0.5);
+    EXPECT_NEAR(
+        ts.EstimateSelectivity(
+            sc, BinaryExpressionExp(ConstantValueExp(nan_val),
+                                    BinaryOperation::kIsNotDistinctFrom, lhs)) *
+            1000.0,
+        600.0, 0.5);
+    EXPECT_NEAR(
+        ts.EstimateSelectivity(
+            sc, BinaryExpressionExp(lhs, BinaryOperation::kIsDistinctFrom,
+                                    ConstantValueExp(nan_val))) *
+            1000.0,
+        400.0, 0.5);
+    EXPECT_NEAR(
+        ts.EstimateSelectivity(
+            sc, BinaryExpressionExp(ConstantValueExp(nan_val),
+                                    BinaryOperation::kIsDistinctFrom, lhs)) *
+            1000.0,
+        400.0, 0.5);
+    EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(
+                         sc, InExpressionExp(lhs, {ConstantValueExp(nan_val)})),
+                     0.0);
+    EXPECT_NEAR(ts.EstimateSelectivity(
+                    sc, InExpressionExp(lhs, {ConstantValueExp(nan_val),
+                                              ConstantValueExp(one_val)})) *
+                    1000.0,
+                300.0, 0.5);
+  };
+
+  Column s_col("s", ValueType::kStruct);
+  ASSERT_SUCCESS(s_col.SetNestedColumns(
+      {Column("f", ValueType::kDouble), Column("c", ValueType::kVarChar)}));
+  Column a_col("a", ValueType::kArray);
+  ASSERT_SUCCESS(a_col.SetNestedColumns({Column("", ValueType::kDouble)}));
+  const Schema sc_col("t_nan_col",
+                      {Column("id", ValueType::kInt64), s_col, a_col});
+  const ColumnStats s_cs = ColumnStats::FromRawParts(
+      ValueType::kStruct, 900, 100, 2, {}, {{one_s, 300}}, {{nan_s, 600}},
+      {{one_s, 300}, {nan_s, 600}}, 0.0);
+  const ColumnStats a_cs = ColumnStats::FromRawParts(
+      ValueType::kArray, 900, 100, 2, {}, {{one_a, 300}}, {{nan_a, 600}},
+      {{one_a, 300}, {nan_a, 600}}, 0.0);
+  TableStatistics ts_col(sc_col);
+  ts_col.Assign(1000, {ColumnStats(ValueType::kInt64), s_cs, a_cs},
+                /*layout_generation=*/0, /*is_measured=*/true);
+  check_all_ops(ts_col, sc_col, ColumnValueExp(ColumnName("t_nan_col", "s")),
+                nan_s, one_s);
+  check_all_ops(ts_col, sc_col, ColumnValueExp(ColumnName("t_nan_col", "a")),
+                nan_a, one_a);
+
+  const Schema sc_expr("t_nan_expr", {Column("id", ValueType::kInt64),
+                                      Column("f", ValueType::kDouble),
+                                      Column("c", ValueType::kVarChar)});
+  const Expression f_col = ColumnValueExp(ColumnName("t_nan_expr", "f"));
+  const Expression c_col = ColumnValueExp(ColumnName("t_nan_expr", "c"));
+  const Expression struct_expr =
+      FunctionCallExp("__struct_json__", {ConstantValueExp(Value("f")), f_col,
+                                          ConstantValueExp(Value(int64_t{1})),
+                                          ConstantValueExp(Value("c")), c_col,
+                                          ConstantValueExp(Value(int64_t{1}))});
+  const Expression arr_expr = ArrayExpressionExp({f_col}, "DOUBLE");
+  const auto struct_key =
+      TableStatistics::CanonicalizeExpressionKey(sc_expr, struct_expr);
+  const auto arr_key =
+      TableStatistics::CanonicalizeExpressionKey(sc_expr, arr_expr);
+  ASSERT_TRUE(struct_key.has_value());
+  ASSERT_TRUE(arr_key.has_value());
+  ExpressionStats s_estats;
+  s_estats.items.push_back(ExpressionStatItem{
+      .expr_sql = "STRUCT(f, c)", .canonical_key = *struct_key, .stats = s_cs});
+  ExpressionStats a_estats;
+  a_estats.items.push_back(ExpressionStatItem{
+      .expr_sql = "[f]", .canonical_key = *arr_key, .stats = a_cs});
+  TableStatistics ts_expr(sc_expr);
+  ts_expr.Assign(
+      1000,
+      {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kDouble),
+       ColumnStats(ValueType::kVarChar)},
+      /*layout_generation=*/0, /*is_measured=*/true);
+  ts_expr.SetExtendedStats({ExtendedStatEntry{.user_declared = true,
+                                              .stat_name = "s_nan_struct",
+                                              .cols = {1, 2},
+                                              .payload = std::move(s_estats)},
+                            ExtendedStatEntry{.user_declared = true,
+                                              .stat_name = "s_nan_arr",
+                                              .cols = {1},
+                                              .payload = std::move(a_estats)}});
+  check_all_ops(ts_expr, sc_expr, struct_expr, nan_s, one_s);
+  check_all_ops(ts_expr, sc_expr, arr_expr, nan_a, one_a);
+}
+
 }  // namespace tinylamb

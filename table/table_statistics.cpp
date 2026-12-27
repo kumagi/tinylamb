@@ -5040,10 +5040,14 @@ CoercedBound CoerceBound(const Value& raw, ValueType type, bool is_unsigned,
                     : CoercedBound::Kind::kAlwaysFalse,
     };
   }
-  if (op == BinaryOperation::kEquals &&
+  if ((op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) &&
       (raw.type == ValueType::kStruct || raw.type == ValueType::kArray) &&
       ValueContainsNaNRec(raw, 0)) {
-    return CoercedBound{.kind = CoercedBound::Kind::kAlwaysFalse};
+    return CoercedBound{
+        .kind = op == BinaryOperation::kNotEquals
+                    ? CoercedBound::Kind::kAllNonNull
+                    : CoercedBound::Kind::kAlwaysFalse,
+    };
   }
   auto below_min = [&]() -> CoercedBound {
     const bool all = op == BinaryOperation::kNotEquals ||
@@ -9191,6 +9195,12 @@ double EstimatePredicate(const TableStatistics& table,
         eq_prob = (!st.Unmeasured() && st.Type() == ValueType::kDouble)
                       ? (EstimateNaNCount(st) / Dbl(table.Rows()))
                       : 0.0;
+      } else if ((v.type == ValueType::kStruct ||
+                  v.type == ValueType::kArray) &&
+                 ValueContainsNaNRec(v, 0)) {
+        eq_prob = (!st.Unmeasured() && st.Type() == v.type)
+                      ? (st.EstimateEqual(v) / Dbl(table.Rows()))
+                      : 0.0;
       } else {
         eq_prob = ColumnConstantSelectivity(
             st, table.Rows(), BinaryOperation::kEquals, v, nullptr, true,
@@ -9221,6 +9231,12 @@ double EstimatePredicate(const TableStatistics& table,
       } else if (IsDoubleNaN(eatom->value)) {
         eq_prob = (!st.Unmeasured() && st.Type() == ValueType::kDouble)
                       ? (EstimateNaNCount(st) / Dbl(table.Rows()))
+                      : 0.0;
+      } else if ((eatom->value.type == ValueType::kStruct ||
+                  eatom->value.type == ValueType::kArray) &&
+                 ValueContainsNaNRec(eatom->value, 0)) {
+        eq_prob = (!st.Unmeasured() && st.Type() == eatom->value.type)
+                      ? (st.EstimateEqual(eatom->value) / Dbl(table.Rows()))
                       : 0.0;
       } else {
         eq_prob = ColumnConstantSelectivity(
