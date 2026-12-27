@@ -743,6 +743,126 @@ bool AllJoinKeysNotNullSafe(const std::vector<bool>& ns) {
   return rg::none_of(ns, [](bool v) { return v; });
 }
 
+size_t SatMulSize(size_t a, size_t b) noexcept {
+  if (a == 0 || b == 0) {
+    return 0;
+  }
+  if (a > std::numeric_limits<size_t>::max() / b) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return a * b;
+}
+
+size_t SatAddSize(size_t a, size_t b) noexcept {
+  const size_t max_sz = std::numeric_limits<size_t>::max();
+  return a > max_sz - b ? max_sz : a + b;
+}
+
+size_t ScaleCountSafe(size_t base, double factor, size_t lo,
+                      size_t hi) noexcept {
+  if (lo >= hi) {
+    return lo;
+  }
+  if (base == 0 || !(factor > 0.0)) {
+    return lo;
+  }
+  if (!std::isfinite(factor)) {
+    return hi;
+  }
+  // 2^64 is exact in IEEE-754 double; reject >= 2^64 before casting to size_t.
+  constexpr double kTwoTo64 = 18446744073709551616.0;
+  const double prod = static_cast<double>(base) * factor;
+  if (!std::isfinite(prod) || prod >= kTwoTo64 ||
+      prod >= static_cast<double>(hi)) {
+    return hi;
+  }
+  if (prod <= static_cast<double>(lo)) {
+    return lo;
+  }
+  const auto rounded = static_cast<size_t>(std::floor(prod + 0.5));
+  return std::clamp(rounded, lo, hi);
+}
+
+size_t EstimateAdaptedJoinRows(const ProductPlan& orig, size_t l_rows,
+                               size_t r_rows, bool diverged) noexcept {
+  using enum JoinKind;
+  const JoinKind kind = orig.Kind();
+  if (kind == kMark || kind == kSingle) {
+    return l_rows;
+  }
+  if (kind == kInner || kind == kSemi) {
+    if (l_rows == 0 || r_rows == 0) {
+      return 0;
+    }
+  } else if (kind == kAnti || kind == kNullAwareAnti || kind == kLeftOuter) {
+    if (l_rows == 0) {
+      return 0;
+    }
+    if (r_rows == 0) {
+      return l_rows;
+    }
+  } else if (kind == kRightOuter) {
+    if (r_rows == 0) {
+      return 0;
+    }
+    if (l_rows == 0) {
+      return r_rows;
+    }
+  } else if (kind == kFullOuter) {
+    if (l_rows == 0) {
+      return r_rows;
+    }
+    if (r_rows == 0) {
+      return l_rows;
+    }
+  }
+
+  const size_t cart = SatMulSize(l_rows, r_rows);
+  size_t lo = 1;
+  size_t hi = cart;
+  if (kind == kSemi || kind == kAnti || kind == kNullAwareAnti) {
+    // ProductPlan existence joins always return a subset of `left` even when
+    // `build_left` is enabled (RightSemi/RightAnti).
+    hi = l_rows;
+  } else if (kind == kLeftOuter) {
+    lo = l_rows;
+  } else if (kind == kRightOuter) {
+    lo = r_rows;
+  } else if (kind == kFullOuter) {
+    lo = std::max(l_rows, r_rows);
+    hi = std::max(SatAddSize(l_rows, r_rows), cart);
+  }
+
+  const size_t orig_out = orig.EmitRowCount();
+  if (!diverged) {
+    const size_t floor_nd =
+        (kind == kLeftOuter || kind == kRightOuter || kind == kFullOuter)
+            ? lo
+            : size_t{0};
+    return std::clamp(orig_out, floor_nd, hi);
+  }
+
+  const size_t orig_l = orig.Left() ? orig.Left()->EmitRowCount() : 0;
+  const size_t orig_r = orig.Right() ? orig.Right()->EmitRowCount() : 0;
+  const double l_scale = static_cast<double>(l_rows) /
+                         static_cast<double>(std::max<size_t>(1, orig_l));
+  const double r_scale = static_cast<double>(r_rows) /
+                         static_cast<double>(std::max<size_t>(1, orig_r));
+  if (kind == kAnti || kind == kNullAwareAnti) {
+    if (orig_l == 0 || orig_r == 0 || orig_out >= orig_l) {
+      return l_rows;
+    }
+    if (orig_out == 0) {
+      return lo;
+    }
+    const double p_miss = std::clamp(
+        static_cast<double>(orig_out) / static_cast<double>(orig_l), 0.0, 1.0);
+    return ScaleCountSafe(l_rows, std::pow(p_miss, r_scale), lo, hi);
+  }
+  const size_t base = std::max<size_t>(1, orig_out);
+  return ScaleCountSafe(base, l_scale * r_scale, lo, hi);
+}
+
 void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
                               const Plan& left, const Plan& right,
                               size_t op_budget, bool diverged,
@@ -755,7 +875,8 @@ void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
   }
   const size_t l_rows = left->EmitRowCount();
   const size_t r_rows = right->EmitRowCount();
-  const size_t est_out = EstimatedJoinRowCount(orig.Kind(), l_rows, r_rows);
+  const size_t est_out =
+      EstimateAdaptedJoinRows(orig, l_rows, r_rows, diverged);
   prod->ApplyJoinCardinality(est_out, std::nullopt, std::nullopt, false, false);
 
   if (!diverged) {
@@ -998,20 +1119,68 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
           .estimated_groups = agg.EstimatedGroups(),
           .memory = agg.Memory(),
       };
-      if (diverged && agg.Strategy() == AggregationStrategy::kHash &&
+      if (agg.Strategy() == AggregationStrategy::kHash &&
           !agg.GroupKeys().empty()) {
-        const double old_in =
-            std::max(1.0, static_cast<double>(agg.Child()->EmitRowCount()));
-        const double new_in = static_cast<double>(ch.plan->EmitRowCount());
-        if (new_in == 0.0) {
-          payload.estimated_groups = 0.0;
+        const size_t new_in_rows = ch.plan->EmitRowCount();
+        if (!diverged) {
+          if (new_in_rows == 0) {
+            payload.estimated_groups = 0.0;
+          }
         } else {
-          const double ratio =
-              std::clamp(agg.EstimatedGroups() / old_in, 0.0, 1.0);
-          payload.estimated_groups =
-              std::clamp(new_in * ratio, 1.0, std::max(1.0, new_in));
+          if (new_in_rows == 0) {
+            payload.estimated_groups = 0.0;
+          } else {
+            const double new_in = static_cast<double>(new_in_rows);
+            const TableStatistics& ch_stats = ch.plan->GetStats();
+            const Schema& ch_schema = ch.plan->GetSchema();
+            double stats_cap = new_in;
+            if (ch_stats.IsMeasured() && ch_stats.Rows() > 0) {
+              std::vector<Expression> key_exprs;
+              key_exprs.reserve(agg.GroupKeys().size());
+              bool all_keys_measured = true;
+              for (const NamedExpression& k : agg.GroupKeys()) {
+                if (!k.expression ||
+                    k.expression->NodeKind() != TypeTag::kColumnValue) {
+                  all_keys_measured = false;
+                  break;
+                }
+                const int off = ch_schema.Offset(
+                    k.expression->AsColumnValue().GetColumnName());
+                if (off < 0 || static_cast<size_t>(off) >= ch_stats.Columns() ||
+                    !ch_stats.Column(static_cast<size_t>(off)).IsMeasured()) {
+                  all_keys_measured = false;
+                  break;
+                }
+                key_exprs.push_back(k.expression);
+              }
+              if (all_keys_measured) {
+                const double ndv = plan_detail::EstimateDistinctExprs(
+                    ch_stats, ch_schema, key_exprs);
+                if (std::isfinite(ndv) && ndv >= 1.0) {
+                  stats_cap = std::min(stats_cap, ndv);
+                }
+              }
+            }
+            const size_t old_in_rows =
+                agg.Child() ? agg.Child()->EmitRowCount() : 0;
+            const double orig_groups = (std::isfinite(agg.EstimatedGroups()) &&
+                                        agg.EstimatedGroups() > 0.0)
+                                           ? agg.EstimatedGroups()
+                                           : 0.0;
+            if (old_in_rows == 0) {
+              const double prior =
+                  stats_cap < new_in ? stats_cap : std::sqrt(new_in);
+              payload.estimated_groups = std::clamp(prior, 1.0, new_in);
+            } else {
+              const double ratio = std::clamp(
+                  orig_groups / static_cast<double>(old_in_rows), 0.0, 1.0);
+              const double scaled = std::clamp(new_in * ratio, 1.0, new_in);
+              payload.estimated_groups =
+                  std::clamp(std::min(scaled, stats_cap), 1.0, new_in);
+            }
+          }
+          ++stats->adapted_aggs;
         }
-        ++stats->adapted_aggs;
       }
       Plan rebuilt;
       if (agg.Strategy() == AggregationStrategy::kStream) {
@@ -1208,6 +1377,10 @@ void WriteIndentedWaveLines(std::ostream& out, int indent,
   }
 }
 
+Plan BindHighInputWithStats(const Plan& producer, HighProgram::Tail tail,
+                            const HighBinder& binder,
+                            std::optional<TableStatistics> stats_override);
+
 }  // namespace
 
 AdaptiveWaveBoundaryExecutor::AdaptiveWaveBoundaryExecutor(
@@ -1331,7 +1504,25 @@ Status AdaptiveWaveBoundaryExecutor::ExecuteWave1AndPrepareWave2() {
 
   ASSIGN_OR_RETURN(LambOp, pub_leaf,
                    MakePublishedInput("L1bPublished", published_state_));
-  Plan published_plan = BindHighInput({}, {std::move(pub_leaf)});
+  std::optional<TableStatistics> pub_stats;
+  if (cut_plan_ != nullptr) {
+    const TableStatistics& cut_stats = cut_plan_->GetStats();
+    // Preserve measured column stats when accurate or shrinking. Skip upward
+    // scaling on diverged waves because ScaleDistinctYao caps NDV at the old
+    // distinct count (e.g. est=1 -> actual=277 would freeze NDV=1).
+    const bool can_scale =
+        cut_stats.IsMeasured() &&
+        cut_stats.Columns() == pub_leaf.schema.ColumnCount() &&
+        (actual_wave_rows_ == 0 || cut_stats.Rows() > 0) &&
+        (!diverged || actual_wave_rows_ <= cut_stats.Rows());
+    if (can_scale) {
+      pub_stats = cut_stats.ScaleCardinality(
+          actual_wave_rows_,
+          /*is_subset=*/actual_wave_rows_ <= cut_stats.Rows());
+    }
+  }
+  Plan published_plan = BindHighInputWithStats(
+      {}, {std::move(pub_leaf)}, HighBinder{}, std::move(pub_stats));
 
   const size_t op_override =
       ProcessMemoryBudget::Global().OpMemoryOverrideBytes();
@@ -1809,12 +2000,14 @@ struct Importer {
     return LambEditor(std::move(nodes_), std::move(filters_), binding).Finish();
   }
 };
-}  // namespace
-
-Plan BindHighInput(const Plan& producer, HighProgram::Tail tail,
-                   const HighBinder& binder) {
+Plan BindHighInputWithStats(const Plan& producer, HighProgram::Tail tail,
+                            const HighBinder& binder,
+                            std::optional<TableStatistics> stats_override) {
   if (tail.empty()) return producer;
   auto facts = InputProperties(producer, tail);
+  if (stats_override.has_value()) {
+    facts.stats = std::move(*stats_override);
+  }
   Importer import(binder);
   std::optional<size_t> child;
   if (producer) child = import.Add(producer);
@@ -1828,6 +2021,13 @@ Plan BindHighInput(const Plan& producer, HighProgram::Tail tail,
   result.planned_rows = input->EmitRowCount();
   result.access_rows = input->AccessRowCount();
   return input;
+}
+}  // namespace
+
+Plan BindHighInput(const Plan& producer, HighProgram::Tail tail,
+                   const HighBinder& binder) {
+  return BindHighInputWithStats(producer, std::move(tail), binder,
+                                std::nullopt);
 }
 
 HighProgram ImportHigh(const Plan& plan, HighProgram::Tail tail,
