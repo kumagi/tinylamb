@@ -604,6 +604,229 @@ TEST(JoinReductionTest,
   db->DeleteAll();
 }
 
+TEST(JoinReductionTest, DistributeJoinOverUnionAllConstantsAndGroupBy) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL frontend unavailable";
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("jr_du_" + RandomString(12)));
+  SqlEngine engine(*db);
+  {
+    TransactionContext tx = db->BeginContext();
+    for (const char* ddl : {
+             "CREATE TABLE dd (d_sk INT64, d_yr INT64)",
+             "CREATE TABLE st (s_sk INT64, s_id STRING)",
+             "CREATE TABLE ss_d (store_sk INT64, date_sk INT64, amt DOUBLE)",
+             "CREATE TABLE sr_d (store_sk INT64, date_sk INT64, ret DOUBLE)",
+             "CREATE TABLE ss_n (store_sk INT64, date_sk INT64, "
+             "amt NUMERIC(10, 2))",
+             "CREATE TABLE sr_n (store_sk INT64, date_sk INT64, "
+             "ret NUMERIC(10, 2))",
+             "CREATE TABLE ws (item_sk INT64, ord INT64, site_sk INT64, "
+             "date_sk INT64, amt DOUBLE)",
+             "CREATE TABLE wr (item_sk INT64, ord INT64, date_sk INT64, "
+             "ret DOUBLE)",
+             "CREATE TABLE tags (d_sk INT64, tag STRING COLLATE 'und:ci')",
+             "CREATE TABLE dim_s (tag STRING COLLATE 'und:ci')",
+             "INSERT INTO dd VALUES (0, 1999), (1, 2002), (2, 2003)",
+             "INSERT INTO st VALUES (10, 'A'), (20, 'B')",
+             "INSERT INTO ss_d VALUES (10, 1, 100.5), (10, 2, 999.0), "
+             "(20, 1, 25.0)",
+             "INSERT INTO sr_d VALUES (10, 1, 12.25), (20, 2, 50.0)",
+             "INSERT INTO ss_n VALUES (10, 1, NUMERIC '100.50'), "
+             "(20, 1, NUMERIC '25.00')",
+             "INSERT INTO sr_n VALUES (10, 1, NUMERIC '12.25')",
+             "INSERT INTO ws VALUES (1, 100, 10, 1, 50.0), (2, 200, 20, 2, "
+             "9.0)",
+             "INSERT INTO wr VALUES (1, 100, 1, 5.0), (9, 999, 1, 7.0)",
+             "INSERT INTO tags VALUES (1, 'ABC')",
+             "INSERT INTO dim_s VALUES ('abc')",
+         }) {
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, r, engine.Execute(tx, ddl));
+      (void)r.Collect();
+      ASSERT_EQ(r.GetStatus(), Status::kSuccess) << ddl;
+    }
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  auto check_rewrites = [&](const std::string& sql, bool expect) {
+    SCOPED_TRACE(sql);
+    auto stmt = ParseSelect(sql);
+    ASSERT_NE(stmt, nullptr);
+    EXPECT_EQ(RewriteDistributeJoinOverUnionAll(stmt.get(), ctx), expect);
+    if (expect) {
+      EXPECT_EQ(stmt->Sources().size(), 1U);
+      EXPECT_EQ(stmt->Sources()[0].alias, "__du_union");
+      ASSERT_NE(stmt->Sources()[0].query, nullptr);
+      EXPECT_GE(stmt->Sources()[0].query->UnionAll().size(), 1U);
+    }
+  };
+  auto run_rows = [&](const std::string& sql) {
+    auto r = engine.Execute(ctx, sql);
+    EXPECT_TRUE(r.HasValue()) << engine.LastError() << " for " << sql;
+    std::vector<Row> rows;
+    if (r.HasValue()) {
+      rows = r.Value().Collect();
+      EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    return rows;
+  };
+
+  // Ungrouped with 0 constant (DOUBLE sibling).
+  const std::string kUngroupedDouble =
+      "SELECT u.store_sk, u.amt, u.ret FROM ("
+      "  SELECT store_sk, date_sk, amt, 0 AS ret FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, 0 AS amt, ret FROM sr_d"
+      ") u JOIN dd ON u.date_sk = dd.d_sk WHERE dd.d_yr = 2002";
+  check_rewrites(kUngroupedDouble, true);
+  EXPECT_EQ(run_rows(kUngroupedDouble).size(), 3U);
+
+  // Grouped (q5 ssr/csr shape) with DOUBLE + 0 constants.
+  const std::string kGroupedDouble =
+      "SELECT s_id, SUM(amt) AS s_amt, SUM(ret) AS s_ret FROM ("
+      "  SELECT store_sk, date_sk, amt, 0 AS ret FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, 0 AS amt, ret FROM sr_d"
+      ") u, dd, st "
+      "WHERE u.date_sk = d_sk AND d_yr = 2002 AND u.store_sk = s_sk "
+      "GROUP BY s_id";
+  check_rewrites(kGroupedDouble, true);
+  const auto gd =
+      run_rows("SELECT * FROM (" + kGroupedDouble + ") ORDER BY s_id");
+  ASSERT_EQ(gd.size(), 2U);
+  EXPECT_EQ(gd[0][0], Value(std::string("A")));
+  EXPECT_DOUBLE_EQ(gd[0][1].value.double_value, 100.5);
+  EXPECT_DOUBLE_EQ(gd[0][2].value.double_value, 12.25);
+  EXPECT_EQ(gd[1][0], Value(std::string("B")));
+  EXPECT_DOUBLE_EQ(gd[1][1].value.double_value, 25.0);
+  EXPECT_DOUBLE_EQ(gd[1][2].value.double_value, 0.0);
+
+  // Grouped with NUMERIC(10, 2) + 0 constants preserves exact NUMERIC widening.
+  const std::string kGroupedNumeric =
+      "SELECT s_id, SUM(amt) AS s_amt, SUM(ret) AS s_ret FROM ("
+      "  SELECT store_sk, date_sk, amt, 0 AS ret FROM ss_n "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, 0 AS amt, ret FROM sr_n"
+      ") u, dd, st "
+      "WHERE u.date_sk = d_sk AND d_yr = 2002 AND u.store_sk = s_sk "
+      "GROUP BY s_id";
+  check_rewrites(kGroupedNumeric, true);
+  const auto gn =
+      run_rows("SELECT * FROM (" + kGroupedNumeric + ") ORDER BY s_id");
+  ASSERT_EQ(gn.size(), 2U);
+  EXPECT_EQ(gn[0][0], Value(std::string("A")));
+  EXPECT_EQ(gn[0][1].AsString(), "100.5");
+  EXPECT_EQ(gn[0][2].AsString(), "12.25");
+
+  // NULL constant in projection and in join key.
+  const std::string kNullProj =
+      "SELECT u.store_sk, u.ret FROM ("
+      "  SELECT store_sk, date_sk, NULL AS ret FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, ret FROM sr_d"
+      ") u JOIN dd ON u.date_sk = dd.d_sk WHERE dd.d_yr = 2002";
+  check_rewrites(kNullProj, true);
+  EXPECT_EQ(run_rows(kNullProj).size(), 3U);
+
+  const std::string kNullJoinKey =
+      "SELECT u.store_sk, u.amt FROM ("
+      "  SELECT store_sk, NULL AS date_sk, amt FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, ret AS amt FROM sr_d"
+      ") u JOIN dd ON u.date_sk = dd.d_sk WHERE dd.d_yr = 2002";
+  check_rewrites(kNullJoinKey, true);
+  EXPECT_EQ(run_rows(kNullJoinKey).size(), 1U);
+
+  // Same-type INT64 constant as join key matches dd.d_sk = 0.
+  const std::string kConstJoinKey =
+      "SELECT u.store_sk, dd.d_yr FROM ("
+      "  SELECT store_sk, 0 AS date_sk FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk FROM sr_d"
+      ") u JOIN dd ON u.date_sk = dd.d_sk WHERE dd.d_yr = 1999";
+  check_rewrites(kConstJoinKey, true);
+  EXPECT_EQ(run_rows(kConstJoinKey).size(), 3U);
+
+  // Multi-source branch with LEFT OUTER JOIN (q5 wsr shape) preserves
+  // unmatched rows when predicate accepts NULLs (ret = 7.0 has site_sk NULL).
+  const std::string kLeftBranch =
+      "SELECT u.site_sk, u.ret FROM ("
+      "  SELECT site_sk, date_sk, amt, 0 AS ret FROM ws "
+      "  UNION ALL "
+      "  SELECT site_sk, wr.date_sk, 0 AS amt, ret "
+      "  FROM wr LEFT OUTER JOIN ws ON wr.item_sk = ws.item_sk AND wr.ord = "
+      "ws.ord"
+      ") u JOIN dd ON u.date_sk = dd.d_sk "
+      "WHERE dd.d_yr = 2002 AND u.site_sk IS NULL";
+  check_rewrites(kLeftBranch, true);
+  const auto lb = run_rows(kLeftBranch);
+  ASSERT_EQ(lb.size(), 1U);
+  EXPECT_TRUE(lb[0][0].IsNull());
+  EXPECT_DOUBLE_EQ(lb[0][1].value.double_value, 7.0);
+
+  // Reject volatile, throwing, non-constant, outer-join, and type/collation
+  // mismatch in predicate/join key.
+  check_rewrites(
+      "SELECT u.store_sk, u.r FROM ("
+      "  SELECT store_sk, date_sk, RAND() AS r FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, ret AS r FROM sr_d"
+      ") u JOIN dd ON u.date_sk = dd.d_sk",
+      false);
+  check_rewrites(
+      "SELECT u.store_sk, u.r FROM ("
+      "  SELECT store_sk, date_sk, DIV(1, 0) AS r FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, store_sk AS r FROM sr_d"
+      ") u JOIN dd ON u.date_sk = dd.d_sk",
+      false);
+  check_rewrites(
+      "SELECT u.store_sk, u.r FROM ("
+      "  SELECT store_sk, date_sk, amt + 1 AS r FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, ret AS r FROM sr_d"
+      ") u JOIN dd ON u.date_sk = dd.d_sk",
+      false);
+  check_rewrites(
+      "SELECT u.store_sk FROM ("
+      "  SELECT store_sk, date_sk, 0 AS ret FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, ret FROM sr_d"
+      ") u LEFT JOIN dd ON u.date_sk = dd.d_sk",
+      false);
+  // INT64 constant vs DOUBLE sibling referenced in WHERE -> rejected.
+  check_rewrites(
+      "SELECT u.store_sk FROM ("
+      "  SELECT store_sk, date_sk, 0 AS amt FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, ret AS amt FROM sr_d"
+      ") u JOIN dd ON u.date_sk = dd.d_sk WHERE u.amt = 0",
+      false);
+  // Uncollated string constant vs und:ci column referenced in JOIN ON ->
+  // rejected.
+  check_rewrites(
+      "SELECT u.tag FROM ("
+      "  SELECT 'abc' AS tag FROM ss_d "
+      "  UNION ALL "
+      "  SELECT tag FROM tags"
+      ") u JOIN dim_s ON u.tag = dim_s.tag",
+      false);
+  // CTE shadowing a catalog table -> rejected.
+  check_rewrites(
+      "WITH ss_d AS (SELECT 1 AS store_sk, 1 AS date_sk, 2.0 AS amt) "
+      "SELECT u.store_sk FROM ("
+      "  SELECT store_sk, date_sk, 0 AS ret FROM ss_d "
+      "  UNION ALL "
+      "  SELECT store_sk, date_sk, ret FROM sr_d"
+      ") u JOIN dd ON u.date_sk = dd.d_sk",
+      false);
+
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  db->DeleteAll();
+}
+
 }  // namespace
 
 }  // namespace tinylamb
