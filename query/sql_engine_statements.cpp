@@ -2439,6 +2439,11 @@ StatusOr<vector<Column>> InferDerivedColumns(
     } else if (vt == VT::kDouble && fact.saw_num && !fact.saw_dbl) {
       vt = VT::kNumeric;
     }
+    if ((vt == VT::kInt64 || vt == VT::kNumeric) && fact.saw_dbl) {
+      vt = VT::kDouble;
+    } else if (vt == VT::kInt64 && fact.saw_num) {
+      vt = VT::kNumeric;
+    }
     if (vt == VT::kVarChar) {
       if (first_nn == VT::kStruct) {
         vt = VT::kStruct;

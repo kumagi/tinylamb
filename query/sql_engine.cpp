@@ -7610,6 +7610,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   vector<vector<ValueType>> branch_types;
   vector<vector<ValueType>> branch_declared_types;
   vector<vector<uint8_t>> branch_typed_null_casts;
+  vector<vector<uint8_t>> branch_provably_null;
   vector<vector<Column>> branch_columns;
   vector<vector<string>> branch_names;
   vector<vector<size_t>> branch_alignments;
@@ -7617,6 +7618,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   branch_types.reserve(terms.size());
   branch_declared_types.reserve(terms.size());
   branch_typed_null_casts.reserve(terms.size());
+  branch_provably_null.reserve(terms.size());
   branch_columns.reserve(terms.size());
   branch_names.reserve(terms.size());
   branch_alignments.reserve(terms.size());
@@ -7717,6 +7719,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
     vector<ValueType> bdeclared = btypes;
     vector<uint8_t> btyped_null(btypes.size(), 0);
+    vector<uint8_t> bprovably_null(btypes.size(), 0);
     const bool has_select_list =
         terms[i] && terms[i]->SelectList().size() == btypes.size();
     for (size_t c = 0; c < btypes.size(); ++c) {
@@ -7727,6 +7730,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
           item_expr->AsCastExpression().Child() &&
           item_expr->AsCastExpression().Child()->Type() == TT::kConstantValue &&
           AsConst(item_expr->AsCastExpression().Child()).IsNull();
+      const bool is_untyped_null_literal = item_expr &&
+                                           sr::IsNonParamConstant(item_expr) &&
+                                           AsConst(item_expr).IsNull();
       const bool is_dynamic_field =
           IsDynamicFieldType(item_expr) ||
           IsDynamicFieldType(PlanOutputExprAt(direct_plan, c));
@@ -7739,6 +7745,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         if (is_typed_null_cast) {
           bdeclared[c] = item_expr->AsCastExpression().TargetValueType();
           btyped_null[c] = 1;
+          bprovably_null[c] = 1;
         } else {
           bdeclared[c] = VT::kNull;
         }
@@ -7746,6 +7753,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       } else if (btypes[c] == VT::kNull && item_expr) {
         btypes[c] = infer_expr_type(infer_expr_type, item_expr);
         bdeclared[c] = btypes[c];
+        if (btypes[c] == VT::kNull && is_untyped_null_literal) {
+          bprovably_null[c] = 1;
+        }
       }
     }
     vector<string> bnames = result_column_names_;
@@ -7805,6 +7815,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     branch_types.push_back(std::move(btypes));
     branch_declared_types.push_back(std::move(bdeclared));
     branch_typed_null_casts.push_back(std::move(btyped_null));
+    branch_provably_null.push_back(std::move(bprovably_null));
     branch_columns.push_back(result_columns_);
     branch_names.push_back(std::move(bnames));
     branch_alignments.push_back(std::move(alignment));
@@ -7856,22 +7867,49 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         unified_types[c] = common.Value();
       }
     }
-    // Reflect the winning typed-NULL declared type onto its branch alias
-    // schema so SetOperationPlan and the OOC set-op sinks coerce sibling
-    // branches to the same common type (e.g. 1 UNION ALL CAST(NULL AS NUMERIC)
-    // emits kNumeric rather than kInt64).
+    // Reflect the unified type onto provably-NULL branch slots (literal NULLs
+    // and typed-NULL casts) so SetOperationPlan and OocConcatSource keep
+    // statically-typed NULL-padded unions on the zero-copy streaming path,
+    // while genuinely dynamic unknown-shape branches keep VT::kNull so
+    // OocConcatSource stages and uniformly widens them.
     if (unified_types[c] != VT::kNull) {
       for (size_t i = 0; i < branch_types.size(); ++i) {
         const bool has_align =
             i < branch_alignments.size() && !branch_alignments[i].empty();
         const size_t src = has_align ? branch_alignments[i][c] : c;
         if (src < branch_types[i].size() && branch_types[i][src] == VT::kNull &&
-            i < branch_typed_null_casts.size() &&
-            src < branch_typed_null_casts[i].size() &&
-            branch_typed_null_casts[i][src] != 0 &&
-            branch_declared_types[i][src] == unified_types[c]) {
+            i < branch_provably_null.size() &&
+            src < branch_provably_null[i].size() &&
+            branch_provably_null[i][src] != 0) {
           branch_types[i][src] = unified_types[c];
         }
+      }
+    }
+  }
+
+  // Columns with a genuinely dynamic (non-provably-NULL) VT::kNull branch and
+  // a widenable static common type can widen at runtime (e.g. INT64 -> DOUBLE
+  // or NUMERIC). Keep the outer set-op schema at VT::kNull for those columns
+  // so downstream Sort/GroupAgg/Projection/CTAS do not lock onto a narrower
+  // type before OocConcatSource / OocSetOpCoordinator produces uniform tiles.
+  vector<uint8_t> col_may_widen(schema_width, 0);
+  bool any_may_widen = false;
+  for (size_t c = 0; c < schema_width; ++c) {
+    const VT ut = unified_types[c];
+    if (ut != VT::kInt64 && ut != VT::kNumeric && ut != VT::kVarChar) {
+      continue;
+    }
+    for (size_t i = 0; i < branch_types.size(); ++i) {
+      const bool has_align =
+          i < branch_alignments.size() && !branch_alignments[i].empty();
+      const size_t src = has_align ? branch_alignments[i][c] : c;
+      if (src < branch_types[i].size() && branch_types[i][src] == VT::kNull &&
+          (i >= branch_provably_null.size() ||
+           src >= branch_provably_null[i].size() ||
+           branch_provably_null[i][src] == 0)) {
+        col_may_widen[c] = 1;
+        any_may_widen = true;
+        break;
       }
     }
   }
@@ -8039,6 +8077,25 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       children.push_back(std::move(folded_plans[j++]));
     }
     root_plan = make_shared<SetOperationPlan>(std::move(children), op);
+  }
+  if (any_may_widen && root_plan) {
+    const Schema& rsc = root_plan->GetSchema();
+    vector<Column> wcols;
+    wcols.reserve(rsc.ColumnCount());
+    for (size_t c = 0; c < rsc.ColumnCount(); ++c) {
+      Column col = rsc.GetColumn(static_cast<slot_t>(c));
+      if (c < col_may_widen.size() && col_may_widen[c] != 0) {
+        col.SetType(VT::kNull);
+        unified_types[c] = VT::kNull;
+      }
+      wcols.push_back(std::move(col));
+    }
+    LambOp alias;
+    alias.op = HighOp::kAlias;
+    alias.attrs = make_shared<HighSource>();
+    alias.schema = Schema(rsc.Name(), std::move(wcols));
+    root_plan = BindHighInput(std::move(root_plan), {std::move(alias)},
+                              MakeGroupedBinder());
   }
 
   auto opts =
@@ -10345,6 +10402,16 @@ vector<Column> ParseStructSqlTypeFields(string_view struct_sql_type) {
   if (!AsciiToUpper(string(struct_sql_type)).starts_with("STRUCT<")) {
     return {};
   }
+  if (auto parsed = Column::OfRuntimeSqlTypeName(struct_sql_type);
+      parsed.has_value() && parsed->Type() == VT::kStruct &&
+      parsed->HasNestedType()) {
+    vector<Column> fields = parsed->NestedColumns();
+    if (rg::none_of(fields,
+                    [](const Column& f) { return f.Name().name.empty(); })) {
+      return fields;
+    }
+    return {};
+  }
   SelSrc tmp;
   tmp.alias = "$infer";
   const auto rel =
@@ -10364,8 +10431,9 @@ vector<Column> ParseStructSqlTypeFields(string_view struct_sql_type) {
   return fields;
 }
 
-vector<Column> StructFieldsFromValue(const Value& val) {
-  if (val.IsNull() || val.type != VT::kStruct) {
+vector<Column> StructFieldsFromValue(  // NOLINT(misc-no-recursion)
+    const Value& val, int depth = 0) {
+  if (val.IsNull() || val.type != VT::kStruct || depth > 16) {
     return {};
   }
   const auto& sfields = val.StructFields();
@@ -10378,7 +10446,18 @@ vector<Column> StructFieldsFromValue(const Value& val) {
     if (fname.empty()) {
       return {};
     }
-    fields.emplace_back(fname, fval.type);
+    Column fcol(CN("", fname), fval.type);
+    if (fval.type == VT::kInt64) {
+      fcol.SetUnsigned(fval.IsUnsigned());
+    } else if (fval.type == VT::kVarChar && fval.Collation() != 0) {
+      fcol.SetCollation(fval.Collation());
+    } else if (fval.type == VT::kStruct) {
+      if (vector<Column> nested = StructFieldsFromValue(fval, depth + 1);
+          !nested.empty()) {
+        (void)fcol.SetNestedColumns(std::move(nested));
+      }
+    }
+    fields.push_back(std::move(fcol));
   }
   return fields;
 }
@@ -10547,15 +10626,52 @@ vector<Column> DeclaredStructFieldsOfExpr(  // NOLINT(misc-no-recursion)
           return {};
         }
         const string fname(AsConst(args[i]).value.varchar_value);
-        VT ftype = VT::kNull;
         const Expr& val = args[i + 1];
         if (sr::IsNonParamConstant(val)) {
-          ftype = AsConst(val).type;
-        } else if (const Column* col = DeclaredColumnOf(val, inputs)) {
-          Column copied = *col;
-          copied.Name() = CN("", fname);
-          fields.push_back(std::move(copied));
+          const Value& cv = AsConst(val);
+          Column fcol(CN("", fname), cv.type);
+          if (cv.type == VT::kInt64) {
+            fcol.SetUnsigned(cv.IsUnsigned());
+          } else if (cv.type == VT::kVarChar && cv.Collation() != 0) {
+            fcol.SetCollation(cv.Collation());
+          } else if (cv.type == VT::kStruct) {
+            if (vector<Column> nested = StructFieldsFromValue(cv);
+                !nested.empty()) {
+              (void)fcol.SetNestedColumns(std::move(nested));
+            }
+          }
+          fields.push_back(std::move(fcol));
           continue;
+        }
+        if (const Column* col = DeclaredColumnOf(val, inputs)) {
+          fields.push_back(col->Projected(CN("", fname)));
+          continue;
+        }
+        if (vector<Column> nested =
+                DeclaredStructFieldsOfExpr(val, inputs, env, depth + 1);
+            !nested.empty()) {
+          Column fcol(CN("", fname), VT::kStruct);
+          (void)fcol.SetNestedColumns(std::move(nested));
+          fields.push_back(std::move(fcol));
+          continue;
+        }
+        if (val && val->Type() == TT::kCastExp) {
+          fields.emplace_back(fname, val->AsCastExpression().TargetValueType());
+          continue;
+        }
+        VT ftype = VT::kNull;
+        if (val && !IsDynamicFieldType(val)) {
+          vector<Column> in_cols;
+          for (const Schema& sc : inputs) {
+            for (size_t ci = 0; ci < sc.ColumnCount(); ++ci) {
+              in_cols.push_back(sc.GetColumn(ci));
+            }
+          }
+          try {
+            ftype = TypeTagToValueType(
+                val->ResultType(Schema("", std::move(in_cols))).GetType());
+          } catch (const std::exception&) {
+          }
         }
         fields.emplace_back(fname, ftype);
       }
@@ -10586,7 +10702,9 @@ vector<Column> DeclaredStructFieldsOfExpr(  // NOLINT(misc-no-recursion)
       return merge_args(0, fn.Args().size());
     }
     if ((EqCi(name, "nullif") && fn.Args().size() == 2) ||
-        (EqCi(name, "nulliferror") && fn.Args().size() == 1)) {
+        (EqCi(name, "nulliferror") && fn.Args().size() == 1) ||
+        (EqCi(name, "array_reverse") && fn.Args().size() == 1) ||
+        (EqCi(name, "array_slice") && fn.Args().size() >= 2)) {
       return merge_args(0, 1);
     }
   }
@@ -10655,7 +10773,9 @@ vector<Column> DeclaredElementFields(  // NOLINT(misc-no-recursion)
       return merge_args(0, fn.Args().size());
     }
     if ((EqCi(name, "nullif") && fn.Args().size() == 2) ||
-        (EqCi(name, "nulliferror") && fn.Args().size() == 1)) {
+        (EqCi(name, "nulliferror") && fn.Args().size() == 1) ||
+        (EqCi(name, "array_reverse") && fn.Args().size() == 1) ||
+        (EqCi(name, "array_slice") && fn.Args().size() >= 2)) {
       return merge_args(0, 1);
     }
   }
@@ -11022,7 +11142,9 @@ bool IsKnownScalarUnnest(  // NOLINT(misc-no-recursion)
       });
     }
     if ((EqCi(name, "nullif") && fn.Args().size() == 2) ||
-        (EqCi(name, "nulliferror") && fn.Args().size() == 1)) {
+        (EqCi(name, "nulliferror") && fn.Args().size() == 1) ||
+        (EqCi(name, "array_reverse") && fn.Args().size() == 1) ||
+        (EqCi(name, "array_slice") && fn.Args().size() >= 2)) {
       return all_scalar_branches([&](auto&& cb) { cb(fn.Args()[0]); });
     }
     return false;
@@ -11068,6 +11190,167 @@ bool IsKnownScalarUnnest(  // NOLINT(misc-no-recursion)
     }
   }
   return false;
+}
+
+struct UnnestDeclaredStructMap {
+  struct Entry {
+    string alias;
+    string elem_slot;
+    Column struct_col;
+  };
+  vector<Entry> entries;
+
+  const Column* Find(string_view schema, string_view slot) const {
+    const Column* hit = nullptr;
+    for (const Entry& e : entries) {
+      if ((schema.empty() || EqCi(e.alias, schema)) &&
+          EqCi(e.elem_slot, slot)) {
+        if (hit != nullptr) {
+          return nullptr;
+        }
+        hit = &e.struct_col;
+      }
+    }
+    return hit;
+  }
+};
+
+const Column* ResolveFieldReadColumn(  // NOLINT(misc-no-recursion)
+    const Expr& expr, const Schema& base_schema,
+    const UnnestDeclaredStructMap& umap, int depth = 0) {
+  if (!expr || depth > 32) {
+    return nullptr;
+  }
+  if (IsCol(expr)) {
+    const CN& cn = AsCol(expr);
+    if (const Column* ucol = umap.Find(cn.schema, cn.name)) {
+      return ucol;
+    }
+    if (const int off = base_schema.Offset(cn); off >= 0) {
+      return &base_schema.GetColumn(static_cast<slot_t>(off));
+    }
+    return nullptr;
+  }
+  if (IsFn(expr)) {
+    const auto& fn = AsFn(expr);
+    const ScalarFunctionId id = fn.FuncId();
+    if ((id == ScalarFunctionId::kGetField ||
+         id == ScalarFunctionId::kInternalGetFieldSafe) &&
+        fn.Args().size() == 2 && sr::IsNonParamConstant(fn.Args()[1]) &&
+        AsConst(fn.Args()[1]).type == VT::kVarChar) {
+      return DescendStructColumn(
+          ResolveFieldReadColumn(fn.Args()[0], base_schema, umap, depth + 1),
+          AsConst(fn.Args()[1]).value.varchar_value);
+    }
+  }
+  return nullptr;
+}
+
+// Infers the static Column type/metadata of an expression over UNNEST declared
+// struct fields (and declared table STRUCT columns). Returns nullopt if the
+// expression still depends on any unresolved dynamic field.
+optional<Column> InferStaticExprColumn(const Expr& expr,
+                                       const Schema& base_schema,
+                                       const UnnestDeclaredStructMap& umap) {
+  if (!expr) {
+    return nullopt;
+  }
+  if (IsFn(expr)) {
+    const ScalarFunctionId id = AsFn(expr).FuncId();
+    if (id == ScalarFunctionId::kGetField ||
+        id == ScalarFunctionId::kInternalGetFieldSafe) {
+      const Column* direct = ResolveFieldReadColumn(expr, base_schema, umap);
+      if (direct != nullptr && direct->Type() != VT::kNull) {
+        return *direct;
+      }
+      return nullopt;
+    }
+  }
+  vector<Column> typing_cols = SchemaColumns(base_schema);
+  size_t synth_id = 0;
+  const Expr substituted = MapExpression(
+      expr, [](const Expr& n) { return n->Type() != TT::kQueryExp; },
+      [&](const Expr& n) -> Expr {
+        if (!IsFn(n)) {
+          return n;
+        }
+        const ScalarFunctionId id = AsFn(n).FuncId();
+        if (id != ScalarFunctionId::kGetField &&
+            id != ScalarFunctionId::kInternalGetFieldSafe) {
+          return n;
+        }
+        const Column* col = ResolveFieldReadColumn(n, base_schema, umap);
+        if (col == nullptr || col->Type() == VT::kNull ||
+            col->Type() == VT::kStruct) {
+          return n;
+        }
+        const string synth = "$tf" + to_string(synth_id++);
+        typing_cols.push_back(col->Projected(CN("", synth)));
+        return ColumnValueExp(CN("", synth));
+      });
+  if (IsDynamicFieldType(substituted)) {
+    return nullopt;
+  }
+  const Schema typing_schema("", std::move(typing_cols));
+  if (IsCol(substituted)) {
+    if (const int off = typing_schema.Offset(AsCol(substituted)); off >= 0) {
+      const Column& c = typing_schema.GetColumn(static_cast<slot_t>(off));
+      if (c.Type() != VT::kNull) {
+        return c;
+      }
+    }
+    return nullopt;
+  }
+  try {
+    VT vt = VT::kNull;
+    if (substituted->Type() == TT::kAggregateExp) {
+      const auto& agg = AsAgg(substituted);
+      if (agg.GetPartialMode() == PartialAggMode::kNone) {
+        if (const auto kind = CanonicalAggregateResultKind(agg.GetType());
+            kind.has_value() && agg.GetType() != AT::kAvg) {
+          vt = *kind;
+        } else {
+          vt = TypeTagToValueType(
+              substituted->ResultType(typing_schema).GetType());
+        }
+        if (vt != VT::kNull && agg.Child() && IsCol(agg.Child())) {
+          if (const int off = typing_schema.Offset(AsCol(agg.Child()));
+              off >= 0) {
+            const Column& cc =
+                typing_schema.GetColumn(static_cast<slot_t>(off));
+            if ((agg.GetType() == AT::kMin || agg.GetType() == AT::kMax ||
+                 agg.GetType() == AT::kAnyValue) &&
+                cc.Type() == vt) {
+              return cc;
+            }
+            if (agg.GetType() == AT::kSum && vt == VT::kInt64 &&
+                cc.IsUnsigned()) {
+              Column out("", VT::kInt64);
+              out.SetUnsigned(true);
+              return out;
+            }
+          }
+        }
+      }
+    }
+    if (vt == VT::kNull) {
+      vt = TypeTagToValueType(substituted->ResultType(typing_schema).GetType());
+    }
+    if (vt == VT::kNull) {
+      return nullopt;
+    }
+    Column out("", vt);
+    if (vt == VT::kVarChar) {
+      if (const Collation coll =
+              CollationOfExpression(substituted, typing_schema);
+          coll != Collation::kNone) {
+        out.SetCollation(static_cast<uint8_t>(coll));
+      }
+    }
+    return out;
+  } catch (const std::exception&) {
+    return nullopt;
+  }
 }
 
 // Planned schema of an UNNEST source, giving the element and WITH OFFSET slots
@@ -12279,8 +12562,18 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     unnest_aliases.push_back(std::move(info));
   }
   vector<const UnnestAliasInfo*> leaf_unnest(leaves.size(), nullptr);
+  UnnestDeclaredStructMap unnest_declared_map;
   for (const UnnestAliasInfo& info : unnest_aliases) {
     leaf_unnest[info.leaf_index] = &info;
+    if (info.has_element && !leaf_declared_fields[info.leaf_index].empty()) {
+      Column sc_col(CN(info.alias, info.element_slot), VT::kStruct);
+      if (sc_col.SetNestedColumns(leaf_declared_fields[info.leaf_index]).ok()) {
+        unnest_declared_map.entries.push_back(
+            {.alias = info.alias,
+             .elem_slot = info.element_slot,
+             .struct_col = std::move(sc_col)});
+      }
+    }
   }
   const auto find_unnest_info =
       [&](string_view alias) -> const UnnestAliasInfo* {
@@ -13165,6 +13458,23 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     core_src.table = core_alias;
     core_src.alias = core_alias;
     outer.SetSources({std::move(core_src)});
+    const vector<NamedExpr> window_select = outer.SelectList();
+    UnnestDeclaredStructMap window_umap;
+    vector<Column> window_typing_cols;
+    window_typing_cols.reserve(core_schema.ColumnCount());
+    for (size_t i = 0; i < core_schema.ColumnCount(); ++i) {
+      const Column& orig_col = core_schema.GetColumn(static_cast<slot_t>(i));
+      const CN& cn = orig_col.Name();
+      window_typing_cols.push_back(
+          orig_col.Projected(CN(core_alias, core_names[i])));
+      if (const Column* ucol = unnest_declared_map.Find(cn.schema, cn.name)) {
+        window_umap.entries.push_back(
+            {.alias = core_alias,
+             .elem_slot = core_names[i],
+             .struct_col = ucol->Projected(CN(core_alias, core_names[i]))});
+      }
+    }
+    const Schema window_typing_schema("", std::move(window_typing_cols));
     ClearResultMeta(result_column_names_, result_column_types_,
                     result_columns_);
     auto prev_ctes = inherited_shared_ctes_;
@@ -13176,6 +13486,63 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     StatusOr<Executor> res = ExecuteSelectImpl(
         ctx, make_unique<SelStmt>(std::move(outer)), derived_plan_out);
     inherited_shared_ctes_ = std::move(prev_ctes);
+    if (res.HasValue() && !unnest_aliases.empty()) {
+      if (derived_plan_out != nullptr && *derived_plan_out) {
+        const Schema& sc = (*derived_plan_out)->GetSchema();
+        bool wrap = false;
+        vector<Column> cols;
+        cols.reserve(sc.ColumnCount());
+        for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+          Column col = sc.GetColumn(static_cast<slot_t>(i));
+          if (i < window_select.size() &&
+              IsDynamicFieldType(window_select[i].expression)) {
+            if (auto resolved =
+                    InferStaticExprColumn(window_select[i].expression,
+                                          window_typing_schema, window_umap)) {
+              col = resolved->Projected(col.Name());
+              wrap = true;
+            } else if (col.Type() != VT::kNull) {
+              col.SetType(VT::kNull);
+              wrap = true;
+            }
+          }
+          cols.push_back(std::move(col));
+        }
+        if (wrap) {
+          LambOp alias;
+          alias.op = HighOp::kAlias;
+          alias.attrs = make_shared<HighSource>();
+          alias.schema = Schema(sc.Name(), std::move(cols));
+          *derived_plan_out =
+              BindHighInput(std::move(*derived_plan_out), {std::move(alias)},
+                            MakeGroupedBinder());
+        }
+      } else {
+        for (size_t i = 0; i < window_select.size(); ++i) {
+          if (!IsDynamicFieldType(window_select[i].expression)) {
+            continue;
+          }
+          if (auto resolved =
+                  InferStaticExprColumn(window_select[i].expression,
+                                        window_typing_schema, window_umap)) {
+            if (i < result_column_types_.size()) {
+              result_column_types_[i] = resolved->Type();
+            }
+            if (i < result_columns_.size()) {
+              result_columns_[i] =
+                  resolved->Projected(result_columns_[i].Name());
+            }
+          } else {
+            if (i < result_column_types_.size()) {
+              result_column_types_[i] = VT::kNull;
+            }
+            if (i < result_columns_.size()) {
+              result_columns_[i].SetType(VT::kNull);
+            }
+          }
+        }
+      }
+    }
     return res;
   }
 
@@ -13270,6 +13637,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     const Schema& bsc = core_plan->GetSchema();
     vector<Column> gb_cols;
     gb_cols.reserve(gb_names.size());
+    bool gb_resolved_dynamic = false;
     for (size_t i = 0; i < gb_names.size(); ++i) {
       const string& col_name = (i < gb_stmt.SelectList().size() &&
                                 !gb_stmt.SelectList()[i].name.empty())
@@ -13280,20 +13648,27 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
           gb_stmt.SelectList()[i].expression) {
         const Expr& e = gb_stmt.SelectList()[i].expression;
         const bool dynamic = IsDynamicFieldType(e);
-        if (e->Type() == TT::kAggregateExp) {
-          const auto& agg = AsAgg(e);
-          if (const auto kind = CanonicalAggregateResultKind(agg.GetType());
-              kind.has_value() &&
-              agg.GetPartialMode() == PartialAggMode::kNone &&
-              (agg.GetType() != AT::kAvg || !dynamic)) {
-            col.SetType(*kind);
+        if (dynamic) {
+          if (auto resolved =
+                  InferStaticExprColumn(e, bsc, unnest_declared_map)) {
+            col = resolved->Projected(col.Name());
+            gb_resolved_dynamic = true;
           }
-        }
-        if (col.Type() == VT::kNull && !dynamic) {
-          try {
-            const Type rt = e->ResultType(bsc);
-            col.SetType(TypeTagToValueType(rt.GetType()));
-          } catch (const std::exception&) {
+        } else {
+          if (e->Type() == TT::kAggregateExp) {
+            const auto& agg = AsAgg(e);
+            if (const auto kind = CanonicalAggregateResultKind(agg.GetType());
+                kind.has_value() &&
+                agg.GetPartialMode() == PartialAggMode::kNone) {
+              col.SetType(*kind);
+            }
+          }
+          if (col.Type() == VT::kNull) {
+            try {
+              const Type rt = e->ResultType(bsc);
+              col.SetType(TypeTagToValueType(rt.GetType()));
+            } catch (const std::exception&) {
+            }
           }
         }
       }
@@ -13305,6 +13680,14 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
         FiniteLimit(select));
     finish->SetExplainInfo(core_plan->ExplainInfo());
     if (derived_plan_out != nullptr) {
+      if (gb_resolved_dynamic) {
+        LambOp alias;
+        alias.op = HighOp::kAlias;
+        alias.attrs = make_shared<HighSource>();
+        alias.schema = finish->GetSchema();
+        finish = BindHighInput(std::move(finish), {std::move(alias)},
+                               MakeGroupedBinder());
+      }
       *derived_plan_out = std::move(finish);
       return Executor{};
     }
@@ -13439,25 +13822,38 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
                              std::move(sort_nulls_first), "sort");
     }
   }
-  const auto clear_dynamic_plan_types = [&](Plan plan) -> Plan {
+  vector<Column> unnest_typing_cols;
+  for (const Schema& lsc : leaf_schemas) {
+    for (size_t ci = 0; ci < lsc.ColumnCount(); ++ci) {
+      unnest_typing_cols.push_back(lsc.GetColumn(static_cast<slot_t>(ci)));
+    }
+  }
+  const Schema unnest_typing_schema("", std::move(unnest_typing_cols));
+  const auto resolve_dynamic_plan_types = [&](Plan plan) -> Plan {
     if (!plan || unnest_aliases.empty()) {
       return plan;
     }
     const Schema& sc = plan->GetSchema();
-    bool changed = false;
+    bool wrap = false;
     vector<Column> cols;
     cols.reserve(sc.ColumnCount());
     for (size_t i = 0; i < sc.ColumnCount(); ++i) {
       Column col = sc.GetColumn(static_cast<slot_t>(i));
       if (i < visible_columns && i < projection_items.size() &&
-          col.Type() != VT::kNull &&
           IsDynamicFieldType(projection_items[i].expression)) {
-        col.SetType(VT::kNull);
-        changed = true;
+        if (auto resolved = InferStaticExprColumn(
+                projection_items[i].expression, unnest_typing_schema,
+                unnest_declared_map)) {
+          col = resolved->Projected(col.Name());
+          wrap = true;
+        } else if (col.Type() != VT::kNull) {
+          col.SetType(VT::kNull);
+          wrap = true;
+        }
       }
       cols.push_back(std::move(col));
     }
-    if (!changed) {
+    if (!wrap) {
       return plan;
     }
     LambOp alias;
@@ -13467,7 +13863,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     return BindHighInput(std::move(plan), {std::move(alias)},
                          MakeGroupedBinder());
   };
-  const auto clear_dynamic_result_types = [&] {
+  const auto resolve_dynamic_result_types = [&] {
     if (unnest_aliases.empty()) {
       return;
     }
@@ -13476,11 +13872,22 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       if (!IsDynamicFieldType(projection_items[i].expression)) {
         continue;
       }
-      if (i < result_column_types_.size()) {
-        result_column_types_[i] = VT::kNull;
-      }
-      if (i < result_columns_.size()) {
-        result_columns_[i].SetType(VT::kNull);
+      if (auto resolved = InferStaticExprColumn(projection_items[i].expression,
+                                                unnest_typing_schema,
+                                                unnest_declared_map)) {
+        if (i < result_column_types_.size()) {
+          result_column_types_[i] = resolved->Type();
+        }
+        if (i < result_columns_.size()) {
+          result_columns_[i] = resolved->Projected(result_columns_[i].Name());
+        }
+      } else {
+        if (i < result_column_types_.size()) {
+          result_column_types_[i] = VT::kNull;
+        }
+        if (i < result_columns_.size()) {
+          result_columns_[i].SetType(VT::kNull);
+        }
       }
     }
   };
@@ -13499,7 +13906,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
     }
     Plan empty_plan = make_shared<EmptyPlan>(std::move(base_plan));
     if (derived_plan_out != nullptr) {
-      *derived_plan_out = clear_dynamic_plan_types(std::move(empty_plan));
+      *derived_plan_out = resolve_dynamic_plan_types(std::move(empty_plan));
       return Executor{};
     }
     ASSIGN_OR_RETURN(Executor, empty,
@@ -13509,7 +13916,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
                                       MakeSubqueryExecutor())));
     Executor wrapped = WithPlanExplain(std::move(empty), std::move(empty_plan),
                                        &result_column_types_, &result_columns_);
-    clear_dynamic_result_types();
+    resolve_dynamic_result_types();
     return wrapped;
   }
   if (!distinct_over_hidden_order &&
@@ -13564,7 +13971,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
       explain_plan =
           make_shared<ProjectionPlan>(std::move(explain_plan), std::move(vis));
     }
-    *derived_plan_out = clear_dynamic_plan_types(std::move(explain_plan));
+    *derived_plan_out = resolve_dynamic_plan_types(std::move(explain_plan));
     return Executor{};
   }
   auto opts = MakePipeOpts(POpts::kAutoDop, capture_pipeline_explain_,
@@ -13578,7 +13985,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   Executor wrapped =
       WithPlanExplain(std::move(executor), std::move(explain_plan),
                       &result_column_types_, &result_columns_);
-  clear_dynamic_result_types();
+  resolve_dynamic_result_types();
   return wrapped;
 }
 

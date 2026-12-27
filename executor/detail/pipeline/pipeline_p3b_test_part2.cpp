@@ -26082,5 +26082,133 @@ TEST(PipelineP3bTest, SetOpRejectsVarCharToStructAfterNonNullVarChar) {
   }
 }
 
+TEST(PipelineP3bTest, OocConcatSourceDynamicNumericWideningUniformAndOocSafe) {
+  for (const bool force_spill : {false, true}) {
+    const ScopedEnvVar spill_env("TINYLAMB_ALWAYS_SPILL",
+                                 force_spill ? "1" : nullptr);
+    SCOPED_TRACE(force_spill ? "spill=on" : "spill=off");
+
+    const Schema s_int("s0", {Column("x", ValueType::kInt64)});
+    const Schema s_dyn("s1", {Column("x", ValueType::kNull)});
+    const Schema s_out("sout", {Column("x", ValueType::kInt64)});
+
+    // Multi-tile INT64 (>1024 rows) followed by dynamic DOUBLE widens EVERY
+    // emitted tile to kDouble (no mixed-type tile stream) and replays cleanly
+    // on Open().
+    std::vector<Row> int_rows;
+    int_rows.reserve(1100);
+    for (int64_t i = 0; i < 1100; ++i) {
+      int_rows.push_back(Row({Value(i)}));
+    }
+    const std::vector<Row> dbl_rows{Row({Value(1.5)}), Row({Value(2.5)})};
+
+    std::vector<OocSetOpInputStream> inputs;
+    inputs.push_back(OocSetOpInputStream{
+        .source = std::make_shared<ReplayableRowSource>(int_rows),
+        .operators = {},
+        .schema = s_int});
+    inputs.push_back(OocSetOpInputStream{
+        .source = std::make_shared<ReplayableRowSource>(dbl_rows),
+        .operators = {},
+        .schema = s_dyn});
+    OocConcatSource concat(std::move(inputs), s_out);
+    EXPECT_TRUE(concat.RequiresBufferMemoryGrant());
+
+    auto drain_and_verify = [&]() {
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 64 * 1024, {});
+      ASSERT_EQ(concat.Open(&ctx), Status::kSuccess);
+      TileArena arena = MakePipelineWireArena();
+      size_t count = 0;
+      double sum = 0.0;
+      while (true) {
+        TileView tile;
+        auto got = concat.NextTile(&ctx, arena, &tile, 512);
+        ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+        if (!got.Value()) {
+          break;
+        }
+        EXPECT_EQ(tile.Col(0).logical_type, ValueType::kDouble);
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          const Value v = tile.ValueAt(0, r);
+          ASSERT_EQ(v.type, ValueType::kDouble);
+          sum += v.value.double_value;
+          ++count;
+        }
+        arena.Reset();
+      }
+      arena.ReleaseAll();
+      EXPECT_EQ(count, 1102U);
+      EXPECT_DOUBLE_EQ(sum, (1099.0 * 1100.0 / 2.0) + 4.0);
+    };
+    drain_and_verify();
+    drain_and_verify();
+
+    // Dynamic NUMERIC -> DOUBLE widening + UINT64 -> NUMERIC widening.
+    {
+      const std::vector<Row> num_rows{
+          Row({Value::Numeric(Numeric128::Parse("1.25").Value())})};
+      const std::vector<Row> u64_rows{
+          Row({Value(static_cast<int64_t>(100)).WithUnsigned()})};
+      OocConcatSource u_num(
+          {{.source = std::make_shared<ReplayableRowSource>(u64_rows),
+            .operators = {},
+            .schema = s_int},
+           {.source = std::make_shared<ReplayableRowSource>(num_rows),
+            .operators = {},
+            .schema = s_dyn}},
+          s_out);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 64 * 1024, {});
+      ASSERT_EQ(u_num.Open(&ctx), Status::kSuccess);
+      DataChunk chunk;
+      size_t total = 0;
+      while (true) {
+        auto got = TestNextChunk(u_num, &ctx, &chunk, 16);
+        ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+        if (!got.Value()) break;
+        for (size_t i = 0; i < chunk.Size(); ++i) {
+          EXPECT_EQ(chunk.RowAt(i)[0].type, ValueType::kNumeric);
+          ++total;
+        }
+      }
+      EXPECT_EQ(total, 2U);
+    }
+
+    // Incompatible INT64 vs STRING and STRING vs STRUCT (C7-P1-3) are rejected.
+    {
+      const std::vector<Row> str_rows{Row({Value("hello")})};
+      const std::vector<Row> struct_rows{
+          Row({Value::Struct({{"k", Value(1)}})})};
+      OocConcatSource bad_int_str(
+          {{.source = std::make_shared<ReplayableRowSource>(
+                std::vector<Row>{Row({Value(1)})}),
+            .operators = {},
+            .schema = s_int},
+           {.source = std::make_shared<ReplayableRowSource>(str_rows),
+            .operators = {},
+            .schema = s_dyn}},
+          s_out);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 64 * 1024, {});
+      ASSERT_EQ(bad_int_str.Open(&ctx), Status::kSuccess);
+      DataChunk chunk;
+      auto res = TestNextChunk(bad_int_str, &ctx, &chunk, 16);
+      EXPECT_FALSE(res.HasValue());
+      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+      OocConcatSource bad_str_struct(
+          {{.source = std::make_shared<ReplayableRowSource>(str_rows),
+            .operators = {},
+            .schema = s_dyn},
+           {.source = std::make_shared<ReplayableRowSource>(struct_rows),
+            .operators = {},
+            .schema = s_dyn}},
+          Schema("sout", {Column("x", ValueType::kNull)}));
+      ASSERT_EQ(bad_str_struct.Open(&ctx), Status::kSuccess);
+      auto res2 = TestNextChunk(bad_str_struct, &ctx, &chunk, 16);
+      EXPECT_FALSE(res2.HasValue());
+      EXPECT_EQ(res2.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
