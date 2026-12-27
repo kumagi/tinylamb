@@ -1714,12 +1714,6 @@ class CodegenBuilder {
   // time when `build_optional`.
   Val* EmitAppendPair(LFn* fn, Val* keep, Ty* row_ty, Val* row, Val* rows_out,
                       Val* build, Val* build_out, bool build_optional, Val* n);
-  bool EmitHtProbeStage(const StageProgram& stage, string_view fn_name,
-                        JitCompileTier tier);
-  bool EmitHtInsertBuildStage(const StageProgram& stage, string_view fn_name,
-                              JitCompileTier tier);
-  bool EmitHtProbeCompositeStage(JitHtProbeStage::Kernel kernel,
-                                 string_view fn_name, JitCompileTier tier);
   bool EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
                               JitCompileTier tier);
   bool EmitWindowKernel(JitWindowStage::Kernel kernel, JitCompileTier tier,
@@ -2027,7 +2021,6 @@ class CodegenBuilder {
   }
 
  private:
-
   static void TagUntaggedMemOps(
       LFn* fn, const std::unordered_map<const Val*, AliasTag>& bases,
       AliasTag exact_sum_call_tag = {}) {

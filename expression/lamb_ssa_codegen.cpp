@@ -302,9 +302,14 @@ class LambSsaEmitter {
           break;
         case SsaOp::kConstInt: {
           llvm::Type* scalar_ty = ToLlvmScalarType(u, inst.type.kind);
-          llvm::Value* c =
-              llvm::ConstantInt::get(scalar_ty, static_cast<uint64_t>(inst.imm),
-                                     !inst.type.IsUnsigned());
+          const unsigned bits = inst.type.ScalarBits();
+          uint64_t raw = static_cast<uint64_t>(inst.imm);
+          if (bits > 0U && bits < 64U) {
+            raw &= (uint64_t{1} << bits) - 1ULL;
+          }
+          llvm::Value* c = llvm::ConstantInt::get(
+              scalar_ty, raw,
+              /*isSigned=*/!inst.type.IsUnsigned() && bits >= 64U);
           vals[id] = inst.type.lanes > 1 ? Splat(u, inst.type.lanes, c) : c;
           break;
         }
@@ -396,18 +401,38 @@ class LambSsaEmitter {
         case SsaOp::kLoadBit: {
           const SsaValueId bm_id = prog.Operand(id, 0);
           const SsaValueId row_id = prog.Operand(id, 1);
+          const bool maybe_absent = (inst.aux & 1U) != 0U;
           CodegenBuilder cb(u);
-          llvm::Value* bits = cb.EmitLaneNulls(
-              inst.type.lanes, V(bm_id), V(row_id), /*maybe_absent=*/false);
-          // Tag the bitmap load instruction(s) emitted immediately prior.
-          if (auto* bb = u.b.GetInsertBlock()) {
-            for (auto it = bb->rbegin(); it != bb->rend(); ++it) {
-              if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&*it)) {
-                if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) ==
-                    nullptr) {
-                  TagMemOp(ld, prog.insts[bm_id].type.alias_set);
+          llvm::Value* bits = cb.EmitLaneNulls(inst.type.lanes, V(bm_id),
+                                               V(row_id), maybe_absent);
+          const uint8_t bm_alias = prog.insts[bm_id].type.alias_set;
+          if (bm_alias != 0U && tier != JitCompileTier::kTierD) {
+            if (auto* bb = u.b.GetInsertBlock()) {
+              for (auto it = bb->rbegin(); it != bb->rend(); ++it) {
+                if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&*it)) {
+                  if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) ==
+                      nullptr) {
+                    TagMemOp(ld, bm_alias);
+                  }
+                  break;
                 }
-                break;
+              }
+            }
+            if (maybe_absent) {
+              for (auto& fn_bb : *fn) {
+                for (auto& bi : fn_bb) {
+                  if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&bi)) {
+                    if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) ==
+                        nullptr) {
+                      const llvm::Value* base_p = ld->getPointerOperand();
+                      while (const auto* gep =
+                                 llvm::dyn_cast<llvm::GEPOperator>(base_p)) {
+                        base_p = gep->getPointerOperand();
+                      }
+                      if (base_p == V(bm_id)) TagMemOp(ld, bm_alias);
+                    }
+                  }
+                }
               }
             }
           }
@@ -440,17 +465,28 @@ class LambSsaEmitter {
                             prog.insts[vec_id].type.lanes,
                             prog.insts[vec_id].type.ElemBytes() == 8U,
                             host_features);
-          // Tag newly emitted compressstore / store instructions.
-          if (auto* bb = u.b.GetInsertBlock()) {
-            for (auto& bb_inst : *bb) {
-              if (bb_inst.getMetadata(llvm::LLVMContext::MD_alias_scope) !=
-                  nullptr)
-                continue;
-              if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&bb_inst)) {
-                TagMemOp(st, prog.insts[dst_id].type.alias_set);
-              } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&bb_inst)) {
-                if (cb->getIntrinsicID() == Intr::masked_compressstore) {
-                  TagMemOp(cb, prog.insts[dst_id].type.alias_set);
+          // Tag newly emitted compressstore / store instructions (including
+          // across helper blocks created by AVX2/NEON compressstore lowering).
+          const uint8_t dst_alias = prog.insts[dst_id].type.alias_set;
+          if (dst_alias != 0U && tier != JitCompileTier::kTierD) {
+            for (auto& fn_bb : *fn) {
+              for (auto& bb_inst : fn_bb) {
+                if (bb_inst.getMetadata(llvm::LLVMContext::MD_alias_scope) !=
+                    nullptr) {
+                  continue;
+                }
+                if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&bb_inst)) {
+                  const llvm::Value* bp = st->getPointerOperand();
+                  while (const auto* gep =
+                             llvm::dyn_cast<llvm::GEPOperator>(bp)) {
+                    bp = gep->getPointerOperand();
+                  }
+                  if (bp == V(dst_id)) TagMemOp(st, dst_alias);
+                } else if (auto* cb =
+                               llvm::dyn_cast<llvm::CallBase>(&bb_inst)) {
+                  if (cb->getIntrinsicID() == Intr::masked_compressstore) {
+                    TagMemOp(cb, dst_alias);
+                  }
                 }
               }
             }
@@ -699,6 +735,25 @@ class LambSsaEmitter {
         case SsaOp::kSplat:
           vals[id] = Splat(u, inst.type.lanes, V(prog.Operand(id, 0)));
           break;
+        case SsaOp::kIota: {
+          llvm::Value* base = V(prog.Operand(id, 0));
+          llvm::Type* scalar_ty = ToLlvmScalarType(u, inst.type.kind);
+          if (base->getType() != scalar_ty) {
+            base = base->getType()->getIntegerBitWidth() >
+                           scalar_ty->getIntegerBitWidth()
+                       ? Trunc(u, base, scalar_ty)
+                       : ZExt(u, base, scalar_ty);
+          }
+          llvm::SmallVector<llvm::Constant*, 16> seq;
+          seq.reserve(inst.type.lanes);
+          for (uint8_t k = 0; k < inst.type.lanes; ++k) {
+            seq.push_back(llvm::ConstantInt::get(scalar_ty, k));
+          }
+          llvm::Value* step_vec = llvm::ConstantVector::get(seq);
+          vals[id] = u.b.CreateAdd(Splat(u, inst.type.lanes, base), step_vec,
+                                   "", /*HasNUW=*/true);
+          break;
+        }
         case SsaOp::kExtractLane:
           vals[id] =
               u.b.CreateExtractElement(V(prog.Operand(id, 0)), u.I64(inst.aux));
@@ -820,7 +875,8 @@ class LambSsaEmitter {
 
         // --- Structured Regions, Control, Error, Calls ---
         case SsaOp::kRegion: {
-          std::vector<llvm::Value*> outs = EmitSubRegion(inst.sub_region);
+          std::vector<llvm::Value*> outs =
+              EmitSubRegion(inst.sub_region, break_target);
           if (!outs.empty()) {
             vals[id] = outs[0];
             extra_results[id] = std::move(outs);
@@ -843,14 +899,19 @@ class LambSsaEmitter {
           llvm::Value* cond = V(prog.Operand(id, 0));
           if (break_target != nullptr && break_target->exit_bb != nullptr) {
             auto* cur_bb = u.b.GetInsertBlock();
-            auto* cont_bb = u.BB(fn, "brk.cont");
-            CBr(u, cond, break_target->exit_bb, cont_bb,
-                BranchWeightsFor(inst.branch_hint));
             for (size_t k = 0; k < break_target->exit_phis.size(); ++k) {
               break_target->exit_phis[k]->addIncoming(
                   V(prog.Operand(id, 1U + k)), cur_bb);
             }
-            SetIP(u, cont_bb);
+            if (const auto* ci = llvm::dyn_cast<llvm::ConstantInt>(cond);
+                ci != nullptr && ci->isOne()) {
+              Br(u, break_target->exit_bb);
+            } else {
+              auto* cont_bb = u.BB(fn, "brk.cont");
+              CBr(u, cond, break_target->exit_bb, cont_bb,
+                  BranchWeightsFor(inst.branch_hint));
+              SetIP(u, cont_bb);
+            }
           }
           break;
         }
@@ -929,7 +990,8 @@ class LambSsaEmitter {
     return yielded;
   }
 
-  std::vector<llvm::Value*> EmitSubRegion(SsaRegionId rid) {
+  std::vector<llvm::Value*> EmitSubRegion(
+      SsaRegionId rid, LoopBreakTarget* outer_break = nullptr) {
     const SsaRegion& reg = prog.regions[rid];
     std::vector<llvm::Value*> inits;
     inits.reserve(reg.carried_inits.size());
@@ -937,7 +999,7 @@ class LambSsaEmitter {
 
     switch (reg.kind) {
       case SsaRegionKind::kBlock:
-        return EmitRegionBody(rid, nullptr, inits, nullptr);
+        return EmitRegionBody(rid, nullptr, inits, outer_break);
 
       case SsaRegionKind::kIf: {
         llvm::Value* cond = V(reg.loop_begin);
@@ -951,7 +1013,7 @@ class LambSsaEmitter {
             BranchWeightsFor(reg.branch_hint));
 
         SetIP(u, then_bb);
-        const auto then_vals = EmitRegionBody(rid, nullptr, {}, nullptr);
+        const auto then_vals = EmitRegionBody(rid, nullptr, {}, outer_break);
         auto* then_end = u.b.GetInsertBlock();
         const bool then_falls = !HasTerminator(then_end);
         if (then_falls) Br(u, merge_bb);
@@ -961,7 +1023,7 @@ class LambSsaEmitter {
         bool else_falls = (else_bb == nullptr);
         if (else_bb != nullptr) {
           SetIP(u, else_bb);
-          else_vals = EmitRegionBody(reg.else_region, nullptr, {}, nullptr);
+          else_vals = EmitRegionBody(reg.else_region, nullptr, {}, outer_break);
           else_end = u.b.GetInsertBlock();
           else_falls = !HasTerminator(else_end);
           if (else_falls) Br(u, merge_bb);
@@ -1216,18 +1278,44 @@ class LambSsaEmitter {
           return std::vector<llvm::Value*>(st_phis.begin(), st_phis.end());
         };
 
-        // Phase 1 (Prologue): stages [0, K-1) over [begin, min(begin+L, end)).
-        auto st1 = emit_phase(reg.tag + ".pro", begin, pro_end, inits,
-                              /*branchless_steady=*/false, 0U, K - 1U);
-        // Phase 2 (Branchless Steady-State): stages [0, K) over [begin+L, end).
-        auto st2 =
-            emit_phase(reg.tag + ".std", steady_begin, end, std::move(st1),
-                       /*branchless_steady=*/true, 0U, K);
-        // Phase 3 (Epilogue): stages [1, K) over [end, end+L).
+        // Check whether stage bodies are heavy (nested loops or >16 ops); if
+        // so, emit a single compact guarded AMAC loop over `[begin, end + L)`
+        // to avoid 3x code duplication, register spills, and compile bloat.
+        bool heavy_stages = false;
+        for (const SsaRegionId sr : reg.sub_stages) {
+          if (prog.regions[sr].insts.size() > 16U) {
+            heavy_stages = true;
+            break;
+          }
+          for (const SsaInstId iid : prog.regions[sr].insts) {
+            if (prog.insts[iid].op == SsaOp::kRegion) {
+              heavy_stages = true;
+              break;
+            }
+          }
+          if (heavy_stages) break;
+        }
+
         llvm::Value* epi_end =
             u.b.CreateAdd(end, u.I64(L), "", /*HasNUW=*/true);
-        auto st3 = emit_phase(reg.tag + ".epi", end, epi_end, std::move(st2),
-                              /*branchless_steady=*/false, 1U, K);
+        std::vector<llvm::Value*> st3;
+        if (heavy_stages) {
+          st3 = emit_phase(reg.tag + ".am", begin, epi_end, inits,
+                           /*branchless_steady=*/false, 0U, K);
+        } else {
+          // Phase 1 (Prologue): stages [0, K-1) over [begin, min(begin+L,
+          // end)).
+          auto st1 = emit_phase(reg.tag + ".pro", begin, pro_end, inits,
+                                /*branchless_steady=*/false, 0U, K - 1U);
+          // Phase 2 (Branchless Steady-State): stages [0, K) over [begin+L,
+          // end).
+          auto st2 =
+              emit_phase(reg.tag + ".std", steady_begin, end, std::move(st1),
+                         /*branchless_steady=*/true, 0U, K);
+          // Phase 3 (Epilogue): stages [1, K) over [end, end+L).
+          st3 = emit_phase(reg.tag + ".epi", end, epi_end, std::move(st2),
+                           /*branchless_steady=*/false, 1U, K);
+        }
 
         auto* go_end = u.b.GetInsertBlock();
         Br(u, exit_bb);

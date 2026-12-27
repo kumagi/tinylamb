@@ -295,6 +295,7 @@ enum class SsaOp : uint8_t {
   kFPToSI,
   kBitCast,
   kSplat,        // Broadcast scalar `op[0]` to `type.lanes`.
+  kIota,         // Vector step `{op[0], op[0]+1, ..., op[0]+W-1}` in `type`.
   kExtractLane,  // Extract scalar lane `aux` from vector `op[0]`.
   kInsertLane,   // Insert scalar `op[1]` at lane `aux` in vector `op[0]`.
   kBitMask,      // Pack `<W x i1>` mask `op[0]` to integer bitmask
@@ -518,7 +519,10 @@ class LambSsaBuilder {
   void Store(SsaValueId ptr, SsaValueId val, uint32_t align = 0);
   void StoreAt(SsaValueId base, SsaValueId index, SsaValueId val,
                uint32_t align = 0);
-  SsaValueId LoadBit(SsaValueId bm_ptr, SsaValueId row, uint8_t w = 1);
+  SsaValueId LoadBit(SsaValueId bm_ptr, SsaValueId row, uint8_t w = 1,
+                     bool maybe_absent = false);
+  SsaValueId IsNullPtr(SsaValueId ptr);
+  SsaValueId IsNotNullPtr(SsaValueId ptr);
   void Prefetch(SsaValueId ptr, bool for_write = false, uint8_t locality = 1);
 
   SsaValueId Add(SsaValueId a, SsaValueId b,
@@ -542,6 +546,12 @@ class LambSsaBuilder {
   SsaValueId Trunc(SsaValueId a, SsaType dst);
   SsaValueId BitCast(SsaValueId a, SsaType dst);
   SsaValueId Splat(SsaValueId scalar, uint8_t lanes);
+  SsaValueId Iota(SsaValueId base, SsaType vec_ty);
+  SsaValueId Cttz(SsaValueId x, bool is_zero_undef = true);
+  SsaValueId Blsr(SsaValueId x);
+  SsaValueId SwissTagMatch16(SsaValueId ctrl16, SsaValueId tag16);
+  SsaValueId ReduceOr(SsaValueId vec);
+  SsaValueId ReduceAnd(SsaValueId vec);
   SsaValueId HashInt64(SsaValueId key);
   SsaValueId HashCombine64(SsaValueId h1, SsaValueId h2);
   SsaValueId CompressStore(SsaValueId dst, SsaValueId cursor, SsaValueId vec,
@@ -562,6 +572,13 @@ class LambSsaBuilder {
                        uint8_t lanes = 1, uint32_t tile_rows = 0,
                        uint32_t trip_hint = 0, bool nuw_step = true,
                        bool disable_vec_unroll = false);
+  LoopHandle BeginWhile(std::string tag, std::span<const SsaValueId> inits,
+                        uint32_t trip_hint = 0,
+                        bool disable_vec_unroll = true) {
+    return BeginLoop(SsaRegionKind::kLoopWhile, std::move(tag),
+                     kInvalidSsaValue, kInvalidSsaValue, inits, 1, 0, trip_hint,
+                     true, disable_vec_unroll);
+  }
   std::vector<SsaValueId> EndLoop(const LoopHandle& handle,
                                   std::span<const SsaValueId> next_vals);
 

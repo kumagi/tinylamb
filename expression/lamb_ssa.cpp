@@ -172,10 +172,21 @@ void LambSsaBuilder::StoreAt(SsaValueId base, SsaValueId index, SsaValueId val,
              align != 0 ? align : vty.ElemBytes());
 }
 
-SsaValueId LambSsaBuilder::LoadBit(SsaValueId bm_ptr, SsaValueId row,
-                                   uint8_t w) {
+SsaValueId LambSsaBuilder::LoadBit(SsaValueId bm_ptr, SsaValueId row, uint8_t w,
+                                   bool maybe_absent) {
   const std::array<SsaValueId, 2> ops{bm_ptr, row};
-  return Emit(SsaOp::kLoadBit, SsaType::Bool(w), ops);
+  return Emit(SsaOp::kLoadBit, SsaType::Bool(w), ops, 0,
+              maybe_absent ? 1U : 0U);
+}
+
+SsaValueId LambSsaBuilder::IsNullPtr(SsaValueId ptr) {
+  const std::array<SsaValueId, 1> ops{ptr};
+  return Emit(SsaOp::kIsNullPtr, SsaType::Bool(), ops);
+}
+
+SsaValueId LambSsaBuilder::IsNotNullPtr(SsaValueId ptr) {
+  const std::array<SsaValueId, 1> ops{ptr};
+  return Emit(SsaOp::kIsNotNullPtr, SsaType::Bool(), ops);
 }
 
 void LambSsaBuilder::Prefetch(SsaValueId ptr, bool for_write,
@@ -276,6 +287,37 @@ SsaValueId LambSsaBuilder::BitCast(SsaValueId a, SsaType dst) {
 SsaValueId LambSsaBuilder::Splat(SsaValueId scalar, uint8_t lanes) {
   const std::array<SsaValueId, 1> ops{scalar};
   return Emit(SsaOp::kSplat, prog_.insts[scalar].type.WithLanes(lanes), ops);
+}
+
+SsaValueId LambSsaBuilder::Iota(SsaValueId base, SsaType vec_ty) {
+  const std::array<SsaValueId, 1> ops{base};
+  return Emit(SsaOp::kIota, vec_ty, ops);
+}
+
+SsaValueId LambSsaBuilder::Cttz(SsaValueId x, bool is_zero_undef) {
+  const std::array<SsaValueId, 1> ops{x};
+  return Emit(SsaOp::kCttz, prog_.insts[x].type, ops, is_zero_undef ? 1 : 0);
+}
+
+SsaValueId LambSsaBuilder::Blsr(SsaValueId x) {
+  const std::array<SsaValueId, 1> ops{x};
+  return Emit(SsaOp::kBlsr, prog_.insts[x].type, ops);
+}
+
+SsaValueId LambSsaBuilder::SwissTagMatch16(SsaValueId ctrl16,
+                                           SsaValueId tag16) {
+  const std::array<SsaValueId, 2> ops{ctrl16, tag16};
+  return Emit(SsaOp::kSwissTagMatch16, SsaType::U16(), ops);
+}
+
+SsaValueId LambSsaBuilder::ReduceOr(SsaValueId vec) {
+  const std::array<SsaValueId, 1> ops{vec};
+  return Emit(SsaOp::kReduceOr, prog_.insts[vec].type.Scalar(), ops);
+}
+
+SsaValueId LambSsaBuilder::ReduceAnd(SsaValueId vec) {
+  const std::array<SsaValueId, 1> ops{vec};
+  return Emit(SsaOp::kReduceAnd, prog_.insts[vec].type.Scalar(), ops);
 }
 
 SsaValueId LambSsaBuilder::HashInt64(SsaValueId key) {
@@ -1078,10 +1120,10 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   };
   auto is_hoistable = [&](const SsaInst& inst) noexcept -> bool {
     if (inst.op == SsaOp::kArg || inst.op == SsaOp::kRegionArg ||
-        inst.op == SsaOp::kAllocaScratch || inst.HasSideEffect()) {
+        inst.op == SsaOp::kAllocaScratch || inst.op == SsaOp::kDescLoad ||
+        inst.HasSideEffect()) {
       return false;
     }
-    if (inst.op == SsaOp::kDescLoad) return true;
     if (inst.op == SsaOp::kLoad || inst.op == SsaOp::kLoadAt ||
         inst.op == SsaOp::kLoadBit) {
       if (inst.op_count == 0) return false;
@@ -1691,6 +1733,8 @@ const char* OpName(SsaOp op) noexcept {
       return "bitcast";
     case SsaOp::kSplat:
       return "splat";
+    case SsaOp::kIota:
+      return "iota";
     case SsaOp::kExtractLane:
       return "extract";
     case SsaOp::kInsertLane:
