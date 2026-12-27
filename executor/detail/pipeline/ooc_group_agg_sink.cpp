@@ -19918,6 +19918,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           std::unique_ptr<uint32_t[]> gids;
           std::array<size_t, kMaxRadixParts + 2> offsets{};
           std::array<size_t, kMaxRadixParts> arena_bytes{};
+          std::array<size_t, kMaxRadixParts> wide_sums{};
           std::span<const uint32_t> Slice(size_t part) const {
             const auto n = offsets[part + 1] - offsets[part];
             if (!n) return {};
@@ -19989,6 +19990,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                    !ctx->grant.SpillRequested() &&
                    scratch.Reserve(static_cast<size_t>(bytes));
           };
+          auto reserve_with_wide = [&](Wide scratch_bytes, Wide wide_bytes) {
+            if (wide_bytes > SIZE_MAX) return false;
+            if (!reserve(scratch_bytes + wide_bytes)) return false;
+            if (wide_bytes > 0) {
+              // ExactF64Sum::Wide reserves sizeof(Wide) directly from
+              // ctx->grant via OocQueryScope when constructed in MergeSlot.
+              // Release the verified headroom so it is not double-charged.
+              scratch.Release(static_cast<size_t>(wide_bytes));
+              scratch.FlushUnusedCache();
+            }
+            return true;
+          };
           scratch = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
           const Wide perm_bytes = Wide{total_partial_groups} * sizeof(uint32_t);
           const Wide meta_and_perm =
@@ -20013,6 +20026,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               if (is_unique(g)) return num_parts;
               return HashSpec::Radix(src.key_hashes[g], part_bits);
             };
+            const bool has_wide_sums =
+                !src.sums.empty() &&
+                std::ranges::any_of(
+                    src.sums,
+                    [](const ExactF64Sum& s) noexcept { return s.IsWide(); });
             for (size_t g = 0; g < n; ++g) {
               if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
               const auto p = part(g);
@@ -20023,6 +20041,24 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 src.ExtractOtherStrings(src, g, &strings);
                 for (size_t k = 0; k < src.ng; ++k)
                   dst.arena_bytes[p] += strings[k].size();
+              }
+              if (has_wide_sums && p < num_parts) {
+                const uint8_t* rec = src.GroupPtr(g);
+                for (size_t i = 0; i < src.layout.updates.size(); ++i) {
+                  const AggregateExpression* agg =
+                      aggregates_[src.layout.updates[i]];
+                  if (agg == nullptr || (agg->GetType() != AT::kSum &&
+                                         agg->GetType() != AT::kAvg)) {
+                    continue;
+                  }
+                  const auto& f = src.state_layout.fields[i];
+                  if (src.GetKind(rec, f) == CompactState::kKindExact) {
+                    if (const ExactF64Sum* ex = CompactState::LoadExact(rec, f);
+                        ex != nullptr && ex->IsWide()) {
+                      ++dst.wide_sums[p];
+                    }
+                  }
+                }
               }
             }
             for (size_t p = 0; p <= num_parts; ++p)
@@ -20257,8 +20293,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           // at the barrier. Admit the widest wave whose peak fits.
           std::array<Wide, kMaxRadixParts> costs{};
           std::array<Wide, kMaxRadixParts> hash_costs{};
+          std::array<Wide, kMaxRadixParts> wide_costs{};
           std::array<size_t, kMaxRadixParts> groups{};
           std::array<uint32_t, kMaxRadixParts> contrib_workers{};
+          const size_t wide_sum_bytes = ExactF64Sum::WideBufferBytes();
           for (size_t ai = 0; ai < num_active; ++ai) {
             const auto& src = *workers_[active_indices[ai]]->compact_;
             const auto bytes = src.GroupCostBytes() +
@@ -20271,11 +20309,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               ++contrib_workers[p];
               costs[p] +=
                   Wide{n} * bytes + Wide{3} * buckets[ai].arena_bytes[p];
+              wide_costs[p] += Wide{buckets[ai].wide_sums[p]} * wide_sum_bytes;
             }
           }
           for (size_t p = 0; p < num_parts; ++p) {
             if (!groups[p]) continue;
             if (groups[p] > SIZE_MAX / 16) return false;
+            if (contrib_workers[p] == 1 && emit_compact_chunks &&
+                !use_topk_hint) {
+              wide_costs[p] = 0;
+            }
             hash_costs[p] =
                 Wide{CompactState::HashCapacityForGroups(groups[p])} *
                 CompactState::kBucketEntryBytes;
@@ -20289,11 +20332,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             // a merged `CompactState`, whose hash buckets are dropped once the
             // partition finishes merging while its body stays resident.
             Wide total_body = 0;
+            Wide total_wide = 0;
             std::array<size_t, kMaxRadixParts> active_parts{};
             size_t num_active_parts = 0;
             for (size_t p = 0; p < num_parts; ++p) {
               if (contrib_workers[p] < 2) continue;
               total_body += (costs[p] - hash_costs[p]);
+              total_wide += wide_costs[p];
               active_parts[num_active_parts++] = p;
             }
             if (num_active_parts == 0) {
@@ -20334,7 +20379,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               for (size_t w = 0; w < num_waves; ++w) {
                 peak_hash = std::max(peak_hash, wave_hash[w]);
               }
-              if (reserve(total_body + peak_hash)) {
+              if (reserve_with_wide(total_body + peak_hash, total_wide)) {
                 merge_waves = candidate;
                 num_merge_waves = num_waves;
                 size_t actual_max_w = 0;
@@ -20362,7 +20407,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           std::sort(active_parts.begin(),
                     active_parts.begin() + num_active_parts,
                     [&](size_t a, size_t b) {
-                      if (costs[a] != costs[b]) return costs[a] > costs[b];
+                      const Wide ca = costs[a] + wide_costs[a];
+                      const Wide cb = costs[b] + wide_costs[b];
+                      if (ca != cb) return ca > cb;
                       return a < b;
                     });
           for (; merge_width; merge_width /= 2) {
@@ -20375,13 +20422,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             const size_t num_waves = (num_active_parts + max_w - 1) / max_w;
             std::array<MergeWave, kMaxRadixParts> candidate{};
             std::array<Wide, kMaxRadixParts> wave_costs{};
+            std::array<Wide, kMaxRadixParts> wave_wide{};
             for (size_t ai = 0; ai < num_active_parts; ++ai) {
               const size_t p = active_parts[ai];
               size_t best_w = 0;
               bool found = false;
               for (size_t w = 0; w < num_waves; ++w) {
                 if (candidate[w].size >= max_w) continue;
-                if (!found || wave_costs[w] < wave_costs[best_w]) {
+                const Wide cand_total = wave_costs[w] + wave_wide[w];
+                const Wide best_total = wave_costs[best_w] + wave_wide[best_w];
+                if (!found || cand_total < best_total) {
                   best_w = w;
                   found = true;
                 }
@@ -20389,12 +20439,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               candidate[best_w].parts[candidate[best_w].size++] =
                   static_cast<uint8_t>(p);
               wave_costs[best_w] += costs[p];
+              wave_wide[best_w] += wide_costs[p];
             }
             Wide peak = 0;
+            Wide peak_wide = 0;
             for (size_t w = 0; w < num_waves; ++w) {
               peak = std::max(peak, wave_costs[w]);
+              peak_wide = std::max(peak_wide, wave_wide[w]);
             }
-            if (!peak || reserve(peak)) {
+            if ((!peak && !peak_wide) || reserve_with_wide(peak, peak_wide)) {
               merge_waves = candidate;
               num_merge_waves = num_waves;
               size_t actual_max_w = 0;

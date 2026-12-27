@@ -1207,6 +1207,68 @@ TEST(PipelineP3aTest, CompactMergeReturnsOnlyUnusedSumReservations) {
   }
 }
 
+TEST(PipelineP3aTest, CompactMergeAccountsForWideExactSumHeadroom) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  constexpr int64_t groups = 4096;
+  constexpr size_t workers = 8;
+  for (const size_t room_kib :
+       {size_t{0}, size_t{256}, size_t{512}, size_t{768}, size_t{1024},
+        size_t{1536}, size_t{2048}}) {
+    SCOPED_TRACE(room_kib);
+    QueryMemoryCoordinator coordinator(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(32U << 20));
+    PipelineContext ctx(nullptr, std::move(grant), workers);
+    OocGroupAggSink sink(schema, {ColumnValueExp("k")},
+                         std::vector<Expression>{AggregateExpressionExp(
+                             AggregationType::kSum, ColumnValueExp("v"))},
+                         schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, workers));
+    for (size_t worker = 0; worker < workers; ++worker) {
+      DataChunk input(schema);
+      for (int64_t k = 0; k < groups; ++k) {
+        input.Append(Row({Value(k), Value(1e20)}));
+        input.Append(Row({Value(k), Value(1.0)}));
+        input.Append(Row({Value(k), Value(-1e20)}));
+        if (input.Size() >= 1000 || k + 1 == groups) {
+          ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, worker, input));
+          input.Reset(schema, 1024);
+        }
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+
+    const size_t available = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    const size_t room = room_kib << 10;
+    ASSERT_GT(available, room);
+    ASSERT_TRUE(ctx.grant.TryConsume(available - room));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ctx.grant.ReleaseConsumed(available - room);
+
+    ASSERT_SUCCESS(source->Open(&ctx));
+    std::vector<bool> seen(groups);
+    for (;;) {
+      DataChunk result;
+      ASSIGN_OR_ASSERT_FAIL(bool, got,
+                            TestNextChunk(*source, &ctx, &result, 257));
+      if (!got) break;
+      for (size_t r = 0; r < result.Size(); ++r) {
+        const Row row = result.RowAt(r);
+        const auto key = row[0].AsInt64();
+        ASSERT_GE(key, 0);
+        ASSERT_LT(key, groups);
+        EXPECT_FALSE(seen[key]);
+        seen[key] = true;
+        EXPECT_EQ(row[1], Value(static_cast<double>(workers)));
+      }
+    }
+    EXPECT_EQ(std::ranges::count(seen, true), groups);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
   enum class Keys {
     kDisjoint,
