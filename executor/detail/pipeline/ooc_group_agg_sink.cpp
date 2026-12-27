@@ -2117,6 +2117,15 @@ struct CompactLeafMerger {
 };
 
 struct CompactLeafAccess {
+  struct StateSlice {
+    static constexpr uint32_t kContiguous =
+        std::numeric_limits<uint32_t>::max();
+    uint32_t state_idx{0};
+    uint32_t base{0};
+    uint32_t count{0};
+    uint32_t gid_buf_idx{kContiguous};
+  };
+
   static std::unique_ptr<CompactLeafMerger> TryMake(
       size_t ng, const Schema& output_schema,
       const std::vector<const AggregateExpression*>& physical_aggs,
@@ -2132,6 +2141,16 @@ struct CompactLeafAccess {
       std::vector<const AggregateExpression*> aggregates, Schema output_schema,
       size_t total_groups, uint64_t observed_bytes, std::string label,
       std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache,
+      std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard);
+
+  static std::shared_ptr<PipelineSource> MakeStreamingMultiSource(
+      std::shared_ptr<const StateBindings> compact_layout,
+      std::vector<std::unique_ptr<OocGroupAggSink::CompactState>> states,
+      std::vector<std::unique_ptr<uint32_t[]>> gid_buffers,
+      std::vector<StateSlice> slices, std::vector<Expression> aggregate_owners,
+      std::vector<const AggregateExpression*> aggregates, Schema output_schema,
+      size_t total_groups, uint64_t observed_bytes, std::string label,
+      std::vector<QueryMemoryGrant::LocalBatchCache> grant_caches,
       std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard);
 };
 
@@ -8610,6 +8629,29 @@ struct OocGroupAggSink::CompactState {
     return CheckGroupSumOverflowSlow(rec, f, kind);
   }
 
+  [[nodiscard]] Status CheckGidsSumOverflows(
+      PipelineContext* ctx, std::span<const uint32_t> gids,
+      const std::vector<const AggregateExpression*>& aggs) const {
+    for (size_t a = 0; a < na; ++a) {
+      if (aggs[a] != nullptr && aggs[a]->GetType() == AT::kSum &&
+          aggs[a]->GetPartialMode() != PartialAggMode::kPartial &&
+          aggs[a]->GetPartialMode() != PartialAggMode::kCombine &&
+          (agg_expected_types[a] == VT::kInt64 ||
+           agg_expected_types[a] == VT::kDouble ||
+           agg_expected_types[a] == VT::kNumeric ||
+           agg_expected_types[a] == VT::kNull)) {
+        const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
+        for (size_t i = 0; i < gids.size(); ++i) {
+          if ((i & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+          }
+          RETURN_IF_FAIL(CheckGroupSumOverflow(GroupPtr(gids[i]), f));
+        }
+      }
+    }
+    return Status::kSuccess;
+  }
+
   // Check SUM overflow across all groups BEFORE pruning any group so
   // discarded groups never mask overflow errors.
   Status CheckAllGroupSumOverflows(
@@ -10563,36 +10605,58 @@ std::unique_ptr<CompactLeafMerger> CompactLeafAccess::TryMake(
       AggStateLayout::Build(specs), budget_bytes);
 }
 
-std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingSource(
+std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingMultiSource(
     std::shared_ptr<const StateBindings> compact_layout,
-    std::unique_ptr<OocGroupAggSink::CompactState> compact,
-    std::vector<Expression> aggregate_owners,
+    std::vector<std::unique_ptr<OocGroupAggSink::CompactState>> states,
+    std::vector<std::unique_ptr<uint32_t[]>> gid_buffers,
+    std::vector<StateSlice> slices, std::vector<Expression> aggregate_owners,
     std::vector<const AggregateExpression*> aggregates, Schema output_schema,
     size_t total_groups, uint64_t observed_bytes, std::string label,
-    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache,
+    std::vector<QueryMemoryGrant::LocalBatchCache> grant_caches,
     std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard) {
   class CompactStateSource final : public PipelineSource {
    public:
     using CS = OocGroupAggSink::CompactState;
 
     CompactStateSource(
-        std::shared_ptr<const StateBindings> layout, std::unique_ptr<CS> state,
-        std::vector<Expression> agg_owners,
+        std::shared_ptr<const StateBindings> layout,
+        std::vector<std::unique_ptr<CS>> states_in,
+        std::vector<std::unique_ptr<uint32_t[]>> gid_bufs_in,
+        std::vector<StateSlice> slices_in, std::vector<Expression> agg_owners,
         std::vector<const AggregateExpression*> aggs, Schema schema,
         size_t total, uint64_t observed, std::string lbl,
-        std::optional<QueryMemoryGrant::LocalBatchCache> cache,
+        std::vector<QueryMemoryGrant::LocalBatchCache> caches,
         std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard)
         : compact_layout_(std::move(layout)),
-          compact_(std::move(state)),
+          states_(std::move(states_in)),
+          gid_buffers_(std::move(gid_bufs_in)),
           aggregate_owners_(std::move(agg_owners)),
           aggregates_(std::move(aggs)),
           output_schema_(std::move(schema)),
-          total_groups_(compact_ ? std::min(total, compact_->Size()) : 0),
+          total_groups_(total),
           observed_bytes_(observed),
           label_(std::move(lbl)),
-          grant_cache_(std::move(cache)),
+          grant_caches_(std::move(caches)),
           consumer_guard_(std::move(guard)) {
-      if (total_groups_ == 0) {
+      chunks_.reserve(slices_in.size());
+      for (const StateSlice& s : slices_in) {
+        if (s.count == 0 || s.state_idx >= states_.size() ||
+            states_[s.state_idx] == nullptr) {
+          continue;
+        }
+        for (uint32_t off = 0; off < s.count; off += kDefaultVectorSize) {
+          const uint32_t take = static_cast<uint32_t>(
+              std::min<uint32_t>(kDefaultVectorSize, s.count - off));
+          chunks_.push_back(StateSlice{
+              .state_idx = s.state_idx,
+              .base = s.base + off,
+              .count = take,
+              .gid_buf_idx = s.gid_buf_idx,
+          });
+        }
+      }
+      if (chunks_.empty() || total_groups_ == 0) {
+        total_groups_ = 0;
         ReleaseResources();
       }
     }
@@ -10605,16 +10669,22 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingSource(
       if (max_rows == 0) {
         return false;
       }
-      if (!compact_ || cursor_ >= total_groups_) {
+      if (chunk_idx_ >= chunks_.size()) {
         ReleaseResources();
         return false;
       }
-      const size_t take = std::min<size_t>(
-          {max_rows, kDefaultVectorSize, total_groups_ - cursor_});
-      RETURN_IF_FAIL(EmitRange(ctx, arena, cursor_, take, out));
-      cursor_ += take;
-      if (cursor_ >= total_groups_) {
-        ReleaseResources();
+      const StateSlice& slice = chunks_[chunk_idx_];
+      const uint32_t take = static_cast<uint32_t>(
+          std::min<size_t>({max_rows, kDefaultVectorSize,
+                            static_cast<size_t>(slice.count - row_in_chunk_)}));
+      RETURN_IF_FAIL(EmitSlice(ctx, arena, slice, row_in_chunk_, take, out));
+      row_in_chunk_ += take;
+      if (row_in_chunk_ >= slice.count) {
+        ++chunk_idx_;
+        row_in_chunk_ = 0;
+        if (chunk_idx_ >= chunks_.size()) {
+          ReleaseResources();
+        }
       }
       return true;
     }
@@ -10625,8 +10695,14 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingSource(
 
     Status OpenParallel(PipelineContext* /*ctx*/,
                         size_t worker_count) override {
+      if (chunk_idx_ < chunks_.size() && row_in_chunk_ > 0) {
+        chunks_[chunk_idx_].base += row_in_chunk_;
+        chunks_[chunk_idx_].count -= row_in_chunk_;
+        row_in_chunk_ = 0;
+      }
       const size_t wcount = std::max<size_t>(1, worker_count);
       RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+        worker_cursors_.assign(wcount, WorkerCursor{});
         worker_finished_ = std::make_unique<std::atomic<uint8_t>[]>(wcount);
         return Status::kSuccess;
       }));
@@ -10635,7 +10711,7 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingSource(
       }
       parallel_worker_count_ = wcount;
       finished_workers_.store(0, std::memory_order_relaxed);
-      next_group_.store(cursor_, std::memory_order_relaxed);
+      next_chunk_.store(chunk_idx_, std::memory_order_relaxed);
       return Status::kSuccess;
     }
 
@@ -10653,19 +10729,30 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingSource(
       if (worker_finished_[worker_id].load(std::memory_order_acquire) != 0) {
         return false;
       }
-      if (next_group_.load(std::memory_order_relaxed) >= total_groups_) {
-        ReleaseParallelWorker(worker_id);
-        return false;
+      WorkerCursor& wc = worker_cursors_[worker_id];
+      if (wc.chunk_idx >= chunks_.size()) {
+        if (next_chunk_.load(std::memory_order_relaxed) >= chunks_.size()) {
+          ReleaseParallelWorker(worker_id);
+          return false;
+        }
+        const size_t c = next_chunk_.fetch_add(1, std::memory_order_relaxed);
+        if (c >= chunks_.size()) {
+          ReleaseParallelWorker(worker_id);
+          return false;
+        }
+        wc.chunk_idx = c;
+        wc.row_in_chunk = 0;
       }
-      const size_t step = std::min<size_t>(max_rows, kDefaultVectorSize);
-      const size_t base =
-          next_group_.fetch_add(step, std::memory_order_relaxed);
-      if (base >= total_groups_) {
-        ReleaseParallelWorker(worker_id);
-        return false;
+      const StateSlice& slice = chunks_[wc.chunk_idx];
+      const uint32_t take = static_cast<uint32_t>(std::min<size_t>(
+          {max_rows, kDefaultVectorSize,
+           static_cast<size_t>(slice.count - wc.row_in_chunk)}));
+      RETURN_IF_FAIL(EmitSlice(ctx, arena, slice, wc.row_in_chunk, take, out));
+      wc.row_in_chunk += take;
+      if (wc.row_in_chunk >= slice.count) {
+        wc.chunk_idx = std::numeric_limits<size_t>::max();
+        wc.row_in_chunk = 0;
       }
-      const size_t take = std::min<size_t>(step, total_groups_ - base);
-      RETURN_IF_FAIL(EmitRange(ctx, arena, base, take, out));
       return true;
     }
 
@@ -10692,28 +10779,38 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingSource(
 
     [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
         PipelineContext* /*ctx*/) override {
-      return total_groups_ == 0
-                 ? size_t{1}
-                 : std::max<size_t>(1,
-                                    (total_groups_ + kDefaultVectorSize - 1) /
-                                        kDefaultVectorSize);
+      return chunks_.empty() ? size_t{1} : chunks_.size();
     }
 
     [[nodiscard]] std::string Describe() const override { return label_; }
 
    private:
-    Status EmitRange(PipelineContext* ctx, TileArena& arena, size_t base,
-                     size_t take, TileView* out) const {
-      std::array<uint32_t, kDefaultVectorSize> gids{};
-      for (size_t i = 0; i < take; ++i) {
-        gids[i] = static_cast<uint32_t>(base + i);
+    struct alignas(64) WorkerCursor {
+      size_t chunk_idx{std::numeric_limits<size_t>::max()};
+      uint32_t row_in_chunk{0};
+    };
+
+    Status EmitSlice(PipelineContext* ctx, TileArena& arena,
+                     const StateSlice& slice, uint32_t off, uint32_t take,
+                     TileView* out) const {
+      const CS& state = *states_[slice.state_idx];
+      std::array<uint32_t, kDefaultVectorSize> gids_buf{};
+      std::span<const uint32_t> gids;
+      if (slice.gid_buf_idx == StateSlice::kContiguous) {
+        const uint32_t start = slice.base + off;
+        for (uint32_t i = 0; i < take; ++i) {
+          gids_buf[i] = start + i;
+        }
+        gids = std::span<const uint32_t>(gids_buf.data(), take);
+      } else {
+        gids = std::span<const uint32_t>(
+            gid_buffers_[slice.gid_buf_idx].get() + slice.base + off, take);
       }
       const auto mark = arena.Mark();
       std::vector<TileView> chunks;
       chunks.reserve(1);
-      const Status st = compact_->EmitChunkForGids(
-          ctx, aggregates_, output_schema_,
-          std::span<const uint32_t>(gids.data(), take), &chunks, &arena);
+      const Status st = state.EmitChunkForGids(ctx, aggregates_, output_schema_,
+                                               gids, &chunks, &arena);
       if (!st.ok()) {
         arena.Rewind(mark);
         return st;
@@ -10727,39 +10824,79 @@ std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingSource(
     }
 
     void ReleaseResources() noexcept {
-      compact_.reset();
+      chunks_.clear();
+      gid_buffers_.clear();
+      states_.clear();
       compact_layout_.reset();
-      if (grant_cache_.has_value()) {
-        grant_cache_->ReleaseAll();
-        grant_cache_.reset();
+      for (auto& cache : grant_caches_) {
+        cache.ReleaseAll();
       }
+      grant_caches_.clear();
       consumer_guard_.reset();
     }
 
-    // `compact_` holds a reference into `compact_layout_`; destroy `compact_`
-    // first.
+    // `states_` entries hold references into `compact_layout_`; destroy
+    // `states_` first.
     std::shared_ptr<const StateBindings> compact_layout_;
-    std::unique_ptr<CS> compact_;
+    std::vector<std::unique_ptr<CS>> states_;
+    std::vector<std::unique_ptr<uint32_t[]>> gid_buffers_;
+    std::vector<StateSlice> chunks_;
     std::vector<Expression> aggregate_owners_;
     std::vector<const AggregateExpression*> aggregates_;
     Schema output_schema_;
     size_t total_groups_{0};
     uint64_t observed_bytes_{0};
     std::string label_;
-    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+    std::vector<QueryMemoryGrant::LocalBatchCache> grant_caches_;
     std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-    size_t cursor_{0};
+    size_t chunk_idx_{0};
+    uint32_t row_in_chunk_{0};
     size_t parallel_worker_count_{0};
-    std::atomic<size_t> next_group_{0};
+    std::vector<WorkerCursor> worker_cursors_;
+    std::atomic<size_t> next_chunk_{0};
     std::atomic<size_t> finished_workers_{0};
     std::unique_ptr<std::atomic<uint8_t>[]> worker_finished_;
   };
 
   return std::make_shared<CompactStateSource>(
-      std::move(compact_layout), std::move(compact),
-      std::move(aggregate_owners), std::move(aggregates),
+      std::move(compact_layout), std::move(states), std::move(gid_buffers),
+      std::move(slices), std::move(aggregate_owners), std::move(aggregates),
       std::move(output_schema), total_groups, observed_bytes, std::move(label),
-      std::move(grant_cache), std::move(consumer_guard));
+      std::move(grant_caches), std::move(consumer_guard));
+}
+
+std::shared_ptr<PipelineSource> CompactLeafAccess::MakeStreamingSource(
+    std::shared_ptr<const StateBindings> compact_layout,
+    std::unique_ptr<OocGroupAggSink::CompactState> compact,
+    std::vector<Expression> aggregate_owners,
+    std::vector<const AggregateExpression*> aggregates, Schema output_schema,
+    size_t total_groups, uint64_t observed_bytes, std::string label,
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache,
+    std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard) {
+  std::vector<std::unique_ptr<OocGroupAggSink::CompactState>> states;
+  std::vector<StateSlice> slices;
+  size_t count = 0;
+  if (compact != nullptr) {
+    count = std::min(total_groups, compact->Size());
+    if (count > 0) {
+      states.push_back(std::move(compact));
+      slices.push_back(StateSlice{
+          .state_idx = 0,
+          .base = 0,
+          .count = static_cast<uint32_t>(count),
+          .gid_buf_idx = StateSlice::kContiguous,
+      });
+    }
+  }
+  std::vector<QueryMemoryGrant::LocalBatchCache> caches;
+  if (grant_cache.has_value()) {
+    caches.push_back(std::move(*grant_cache));
+  }
+  return MakeStreamingMultiSource(
+      std::move(compact_layout), std::move(states), {}, std::move(slices),
+      std::move(aggregate_owners), std::move(aggregates),
+      std::move(output_schema), count, observed_bytes, std::move(label),
+      std::move(caches), std::move(consumer_guard));
 }
 
 // --- OocGroupAggSink ---
@@ -19692,8 +19829,36 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         // keeping every live exact sum / wide numeric charged until retired.
         // If prepare_merge() falls back to serial merge, SyncCompactSumStorage
         // charges any subsequent promotions on the adopted destination table.
-        for (const size_t wi : active_indices) {
-          total_partial_bytes -= workers_[wi]->TrimUnusedSumStorage();
+        auto release_worker_hash_index = [](OocGroupAggSink& w) noexcept {
+          if (!w.compact_) return size_t{0};
+          const size_t idx_bytes =
+              w.compact_->buckets.size() * CompactState::kBucketEntryBytes +
+              w.compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
+          w.compact_->dense_active = false;
+          std::vector<CompactState::BucketEntry>().swap(w.compact_->buckets);
+          std::vector<uint32_t>().swap(w.compact_->dense_gids);
+          if (idx_bytes == 0) return size_t{0};
+          size_t rel = std::min(w.mem_bytes_, idx_bytes);
+          if (w.grant_cache_.has_value()) {
+            rel = std::min(rel, w.grant_cache_->HeldBytes());
+          }
+          if (rel > 0) {
+            w.ReleaseMemBytes(rel);
+            if (w.grant_cache_.has_value()) {
+              w.grant_cache_->Release(rel);
+              w.grant_cache_->FlushUnusedCache();
+            }
+          }
+          return rel;
+        };
+        for (size_t ai = 0; ai < active_indices.size(); ++ai) {
+          OocGroupAggSink& w = *workers_[active_indices[ai]];
+          total_partial_bytes -= w.TrimUnusedSumStorage();
+          // Non-adopted workers are never probed again in either parallel
+          // radix merge or the serial merge fallback.
+          if (ai != largest_pos) {
+            total_partial_bytes -= release_worker_hash_index(w);
+          }
         }
         // A worker owns one stable permutation. The final slice holds
         // groups proven disjoint, which never enter a merge partition.
@@ -19725,9 +19890,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                                          output_schema_, topk_hint_);
 
         size_t output_reservation = 0;
+        bool stream_compact_output = false;
+        size_t retained_merge_reservation = 0;
 
         std::vector<RadixGroups> buckets;
         bool used_disjoint = false;
+        const bool can_stream_compact =
+            emit_compact_chunks && !having_predicate_ && !use_topk_hint &&
+            direct_topn_consumer_ == nullptr && !output_limit_.has_value();
         auto prepare_merge = [&]() -> StatusOr<bool> {
           if (!can_parallel_radix_merge() || !ctx ||
               ctx->grant.SpillRequested())
@@ -19768,10 +19938,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                    scratch.Reserve(static_cast<size_t>(bytes));
           };
           scratch = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
-          if (!reserve(output + Wide{num_active} * kWorkerBytes +
-                       Wide{total_partial_groups} * sizeof(uint32_t)))
-            return false;
-          output_reservation = static_cast<size_t>(output);
+          const Wide perm_bytes = Wide{total_partial_groups} * sizeof(uint32_t);
+          const Wide meta_and_perm =
+              Wide{num_active} * kWorkerBytes + perm_bytes;
+          if (!reserve(output + meta_and_perm)) {
+            if (!can_stream_compact || !reserve(meta_and_perm)) {
+              return false;
+            }
+            stream_compact_output = true;
+            output_reservation = 0;
+          } else {
+            output_reservation = static_cast<size_t>(output);
+          }
           buckets.resize(num_active);
           auto scatter = [&](size_t ai, const CompactState& src,
                              auto is_unique) -> Status {
@@ -20026,7 +20204,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           // destination tables (including long keys) and TopK heaps die
           // at the barrier. Admit the widest wave whose peak fits.
           std::array<Wide, kMaxRadixParts> costs{};
+          std::array<Wide, kMaxRadixParts> hash_costs{};
           std::array<size_t, kMaxRadixParts> groups{};
+          std::array<uint32_t, kMaxRadixParts> contrib_workers{};
           for (size_t ai = 0; ai < num_active; ++ai) {
             const auto& src = *workers_[active_indices[ai]]->compact_;
             const auto bytes = src.GroupCostBytes() +
@@ -20034,7 +20214,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                                           src.layout.updates);
             for (size_t p = 0; p < num_parts; ++p) {
               const auto n = buckets[ai].Slice(p).size();
+              if (n == 0) continue;
               groups[p] += n;
+              ++contrib_workers[p];
               costs[p] +=
                   Wide{n} * bytes + Wide{3} * buckets[ai].arena_bytes[p];
             }
@@ -20042,10 +20224,79 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           for (size_t p = 0; p < num_parts; ++p) {
             if (!groups[p]) continue;
             if (groups[p] > SIZE_MAX / 16) return false;
-            costs[p] += Wide{CompactState::HashCapacityForGroups(groups[p])} *
-                        CompactState::kBucketEntryBytes;
+            hash_costs[p] =
+                Wide{CompactState::HashCapacityForGroups(groups[p])} *
+                CompactState::kBucketEntryBytes;
+            costs[p] += hash_costs[p];
             if (use_topk_hint && groups[p] > topk_hint_->keep_count)
               costs[p] += Wide{topk_hint_->keep_count} * sizeof(uint32_t);
+          }
+          if (stream_compact_output) {
+            // In streaming mode, disjoint and single-worker partitions stay in
+            // their worker `CompactState`s. Only multi-worker partitions build
+            // a merged `CompactState`, whose hash buckets are dropped once the
+            // partition finishes merging while its body stays resident.
+            Wide total_body = 0;
+            std::array<size_t, kMaxRadixParts> active_parts{};
+            size_t num_active_parts = 0;
+            for (size_t p = 0; p < num_parts; ++p) {
+              if (contrib_workers[p] < 2) continue;
+              total_body += (costs[p] - hash_costs[p]);
+              active_parts[num_active_parts++] = p;
+            }
+            if (num_active_parts == 0) {
+              num_merge_waves = 0;
+              merge_width = 0;
+              retained_merge_reservation =
+                  static_cast<size_t>(std::min<Wide>(perm_bytes, SIZE_MAX));
+              return true;
+            }
+            std::sort(active_parts.begin(),
+                      active_parts.begin() + num_active_parts,
+                      [&](size_t a, size_t b) {
+                        if (hash_costs[a] != hash_costs[b]) {
+                          return hash_costs[a] > hash_costs[b];
+                        }
+                        return a < b;
+                      });
+            for (; merge_width; merge_width /= 2) {
+              const size_t max_w = std::min(merge_width, num_active_parts);
+              const size_t num_waves = (num_active_parts + max_w - 1) / max_w;
+              std::array<MergeWave, kMaxRadixParts> candidate{};
+              std::array<Wide, kMaxRadixParts> wave_hash{};
+              for (size_t ai = 0; ai < num_active_parts; ++ai) {
+                const size_t p = active_parts[ai];
+                size_t best_w = 0;
+                for (size_t w = 1; w < num_waves; ++w) {
+                  if (candidate[w].size >= max_w) continue;
+                  if (candidate[best_w].size >= max_w ||
+                      wave_hash[w] < wave_hash[best_w]) {
+                    best_w = w;
+                  }
+                }
+                candidate[best_w].parts[candidate[best_w].size++] =
+                    static_cast<uint8_t>(p);
+                wave_hash[best_w] += hash_costs[p];
+              }
+              Wide peak_hash = 0;
+              for (size_t w = 0; w < num_waves; ++w) {
+                peak_hash = std::max(peak_hash, wave_hash[w]);
+              }
+              if (reserve(total_body + peak_hash)) {
+                merge_waves = candidate;
+                num_merge_waves = num_waves;
+                size_t actual_max_w = 0;
+                for (size_t w = 0; w < num_merge_waves; ++w) {
+                  actual_max_w =
+                      std::max<size_t>(actual_max_w, merge_waves[w].size);
+                }
+                merge_width = actual_max_w;
+                retained_merge_reservation = static_cast<size_t>(
+                    std::min<Wide>(perm_bytes + total_body, SIZE_MAX));
+                return true;
+              }
+            }
+            return false;
           }
           // Pack non-empty partitions into waves of at most `merge_width` items
           // using longest-processing-time-first so skewed partitions are
@@ -20112,6 +20363,266 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           compact_write_plan_ = used_disjoint
                                     ? CompactWritePlan::kReservedRange
                                     : CompactWritePlan::kPartitionOwned;
+          if (stream_compact_output) {
+            total_partial_bytes -= release_worker_hash_index(
+                *workers_[active_indices[largest_pos]]);
+            std::vector<std::unique_ptr<CompactState>> part_states(num_parts);
+            std::vector<size_t> single_part_worker(num_parts, SIZE_MAX);
+            for (size_t p = 0; p < num_parts; ++p) {
+              size_t owner = SIZE_MAX;
+              size_t owners = 0;
+              for (size_t ai = 0; ai < num_active; ++ai) {
+                if (!buckets[ai].Slice(p).empty()) {
+                  owner = ai;
+                  ++owners;
+                }
+              }
+              if (owners == 1) {
+                single_part_worker[p] = owner;
+              }
+            }
+            for (size_t w = 0; w < num_merge_waves; ++w) {
+              RETURN_IF_FAIL(CheckOocCancel(ctx));
+              const MergeWave& wave = merge_waves[w];
+              if (wave.size == 0) continue;
+              RETURN_IF_FAIL(
+                  RunParallelScoped(ctx, wave.size, [&](size_t i) -> Status {
+                    const size_t p = wave.parts[i];
+                    size_t max_ai = 0;
+                    size_t max_len = 0;
+                    size_t sum_len = 0;
+                    for (size_t ai = 0; ai < num_active; ++ai) {
+                      const size_t sz = buckets[ai].Slice(p).size();
+                      sum_len += sz;
+                      if (sz > max_len) {
+                        max_len = sz;
+                        max_ai = ai;
+                      }
+                    }
+                    if (sum_len == 0 || sum_len == max_len) {
+                      return Status::kSuccess;
+                    }
+                    auto local = std::make_unique<CompactState>(
+                        group_keys_.size(), *compact_layout_,
+                        workers_[active_indices[max_ai]]
+                            ->compact_->state_layout);
+                    local->ReserveGroups(
+                        std::min<size_t>(sum_len, total_partial_groups));
+                    size_t step_iter = 0;
+                    auto merge_slice = [&](size_t ai) -> Status {
+                      const CompactState& src =
+                          *workers_[active_indices[ai]]->compact_;
+                      for (uint32_t gid : buckets[ai].Slice(p)) {
+                        if ((step_iter++ & 4095U) == 0) {
+                          RETURN_IF_FAIL(CheckOocCancel(ctx));
+                        }
+                        ASSIGN_OR_RETURN(
+                            bool, merged,
+                            local->TryMergeGroup(
+                                src, gid, aggregates_,
+                                [](size_t, size_t) { return true; }));
+                        if (!merged) return Status::kMemoryLimitExceeded;
+                      }
+                      return Status::kSuccess;
+                    };
+                    RETURN_IF_FAIL(merge_slice(max_ai));
+                    for (size_t ai = 0; ai < num_active; ++ai) {
+                      if (ai != max_ai && !buckets[ai].Slice(p).empty()) {
+                        RETURN_IF_FAIL(merge_slice(ai));
+                      }
+                    }
+                    local->dense_active = false;
+                    std::vector<CompactState::BucketEntry>().swap(
+                        local->buckets);
+                    std::vector<uint32_t>().swap(local->dense_gids);
+                    RETURN_IF_FAIL(
+                        local->CheckAllGroupSumOverflows(ctx, aggregates_));
+                    part_states[p] = std::move(local);
+                    return Status::kSuccess;
+                  }));
+            }
+            // Verify SUM overflow on emitted worker slices (disjoint groups
+            // and single-worker partitions) without touching merged partials.
+            std::vector<uint8_t> retain_worker(num_active, 0);
+            std::vector<uint8_t> retain_worker_gids(num_active, 0);
+            for (size_t ai = 0; ai < num_active; ++ai) {
+              if (used_disjoint) {
+                if (!buckets[ai].gids) {
+                  if (!workers_[active_indices[ai]]->compact_->Empty()) {
+                    retain_worker[ai] = 1;
+                  }
+                } else if (!buckets[ai].Slice(num_parts).empty()) {
+                  retain_worker[ai] = 1;
+                  retain_worker_gids[ai] = 1;
+                }
+              }
+            }
+            for (size_t p = 0; p < num_parts; ++p) {
+              const size_t owner = single_part_worker[p];
+              if (owner != SIZE_MAX) {
+                retain_worker[owner] = 1;
+                retain_worker_gids[owner] = 1;
+              }
+            }
+            RETURN_IF_FAIL(
+                RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                  if (!retain_worker[ai]) return Status::kSuccess;
+                  const CompactState& wc =
+                      *workers_[active_indices[ai]]->compact_;
+                  if (used_disjoint) {
+                    if (!buckets[ai].gids) {
+                      RETURN_IF_FAIL(
+                          wc.CheckAllGroupSumOverflows(ctx, aggregates_));
+                    } else if (const auto ug = buckets[ai].Slice(num_parts);
+                               !ug.empty()) {
+                      RETURN_IF_FAIL(
+                          wc.CheckGidsSumOverflows(ctx, ug, aggregates_));
+                    }
+                  }
+                  for (size_t p = 0; p < num_parts; ++p) {
+                    if (single_part_worker[p] == ai) {
+                      RETURN_IF_FAIL(wc.CheckGidsSumOverflows(
+                          ctx, buckets[ai].Slice(p), aggregates_));
+                    }
+                  }
+                  return Status::kSuccess;
+                }));
+            std::vector<std::unique_ptr<CompactState>> out_states;
+            std::vector<std::unique_ptr<uint32_t[]>> out_gid_bufs;
+            std::vector<CompactLeafAccess::StateSlice> out_slices;
+            std::vector<QueryMemoryGrant::LocalBatchCache> out_caches;
+            std::vector<uint32_t> worker_state_idx(
+                num_active, CompactLeafAccess::StateSlice::kContiguous);
+            std::vector<uint32_t> worker_gid_idx(
+                num_active, CompactLeafAccess::StateSlice::kContiguous);
+            size_t total_out_groups = 0;
+            platform::UInt128 arena_bytes = 0;
+            uint64_t retained_worker_bytes = 0;
+            bool any_gid_buf = false;
+            for (size_t ai = 0; ai < num_active; ++ai) {
+              auto& w = workers_[active_indices[ai]];
+              if (!retain_worker[ai]) {
+                release_worker(w);
+                continue;
+              }
+              worker_state_idx[ai] = static_cast<uint32_t>(out_states.size());
+              arena_bytes += w->compact_->str_arena.size();
+              retained_worker_bytes =
+                  SaturatingAddBytes(retained_worker_bytes, w->mem_bytes_);
+              out_states.push_back(std::move(w->compact_));
+              w->compact_active_ = false;
+              if (retain_worker_gids[ai] && buckets[ai].gids) {
+                worker_gid_idx[ai] = static_cast<uint32_t>(out_gid_bufs.size());
+                out_gid_bufs.push_back(std::move(buckets[ai].gids));
+                any_gid_buf = true;
+              }
+              if (w->grant_cache_.has_value()) {
+                w->grant_cache_->FlushUnusedCache();
+                out_caches.push_back(std::move(*w->grant_cache_));
+                w->grant_cache_.reset();
+              }
+              w->partition_.Detach();
+              w->mem_bytes_ = 0;
+              w->charged_sum_slots_ = 0;
+              w.reset();
+            }
+            for (size_t ai = 0; ai < num_active; ++ai) {
+              if (!used_disjoint || !retain_worker[ai]) continue;
+              if (worker_gid_idx[ai] ==
+                  CompactLeafAccess::StateSlice::kContiguous) {
+                const size_t n = out_states[worker_state_idx[ai]]->Size();
+                out_slices.push_back(CompactLeafAccess::StateSlice{
+                    .state_idx = worker_state_idx[ai],
+                    .base = 0,
+                    .count = static_cast<uint32_t>(n),
+                    .gid_buf_idx = CompactLeafAccess::StateSlice::kContiguous,
+                });
+                total_out_groups += n;
+              } else {
+                const size_t n = buckets[ai].offsets[num_parts + 1] -
+                                 buckets[ai].offsets[num_parts];
+                if (n > 0) {
+                  out_slices.push_back(CompactLeafAccess::StateSlice{
+                      .state_idx = worker_state_idx[ai],
+                      .base =
+                          static_cast<uint32_t>(buckets[ai].offsets[num_parts]),
+                      .count = static_cast<uint32_t>(n),
+                      .gid_buf_idx = worker_gid_idx[ai],
+                  });
+                  total_out_groups += n;
+                }
+              }
+            }
+            for (size_t p = 0; p < num_parts; ++p) {
+              const size_t owner = single_part_worker[p];
+              if (owner != SIZE_MAX) {
+                const size_t n =
+                    buckets[owner].offsets[p + 1] - buckets[owner].offsets[p];
+                out_slices.push_back(CompactLeafAccess::StateSlice{
+                    .state_idx = worker_state_idx[owner],
+                    .base = static_cast<uint32_t>(buckets[owner].offsets[p]),
+                    .count = static_cast<uint32_t>(n),
+                    .gid_buf_idx = worker_gid_idx[owner],
+                });
+                total_out_groups += n;
+              } else if (part_states[p] != nullptr &&
+                         !part_states[p]->Empty()) {
+                const size_t n = part_states[p]->Size();
+                arena_bytes += part_states[p]->str_arena.size();
+                const uint32_t sidx = static_cast<uint32_t>(out_states.size());
+                out_states.push_back(std::move(part_states[p]));
+                out_slices.push_back(CompactLeafAccess::StateSlice{
+                    .state_idx = sidx,
+                    .base = 0,
+                    .count = static_cast<uint32_t>(n),
+                    .gid_buf_idx = CompactLeafAccess::StateSlice::kContiguous,
+                });
+                total_out_groups += n;
+              }
+            }
+            decltype(buckets){}.swap(buckets);
+            const size_t perm_drop =
+                any_gid_buf ? 0 : total_partial_groups * sizeof(uint32_t);
+            const size_t keep = retained_merge_reservation > perm_drop
+                                    ? (retained_merge_reservation - perm_drop)
+                                    : 0;
+            const size_t target_held = std::min(scratch.HeldBytes(), keep);
+            if (scratch.HeldBytes() > target_held) {
+              scratch.Release(scratch.HeldBytes() - target_held);
+            }
+            scratch.FlushUnusedCache();
+            if (scratch.HeldBytes() > 0) {
+              out_caches.push_back(std::move(scratch));
+            }
+            const auto out_est = CompactState::ChunkOutputBytes(
+                                     output_schema_, total_out_groups, 1) +
+                                 arena_bytes;
+            const uint64_t observed = std::max<uint64_t>(
+                SaturatingAddBytes(retained_worker_bytes, target_held),
+                static_cast<uint64_t>(std::min<platform::UInt128>(
+                    out_est, std::numeric_limits<uint64_t>::max())));
+            workers_.clear();
+            combined_worker_leaves_.clear();
+            compact_.reset();
+            compact_active_ = false;
+            agg_table_.reset();
+            ResetInt64KeyIndex();
+            ResetAllMemBytes();
+            if (grant_cache_.has_value()) {
+              grant_cache_->ReleaseAll();
+              grant_cache_.reset();
+            }
+            auto out_guard = std::move(consumer_guard_);
+            consumer_guard_.reset();
+            output_groups_ =
+                std::make_shared<std::atomic<size_t>>(total_out_groups);
+            finalized_ = true;
+            return CompactLeafAccess::MakeStreamingMultiSource(
+                compact_layout_, std::move(out_states), std::move(out_gid_bufs),
+                std::move(out_slices), aggregate_owners_, aggregates_,
+                output_schema_, total_out_groups, observed, label_ + "Output",
+                std::move(out_caches), std::move(out_guard));
+          }
           std::vector<std::vector<TileView>> disjoint_out_chunks;
           std::vector<size_t> disjoint_group_counts;
           if (used_disjoint) {
