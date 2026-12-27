@@ -222,6 +222,9 @@ class SortKeyOrder {
   // incompatible with the key or with an earlier value. STRUCT fields are
   // tracked per field and ARRAY elements share one domain.
   [[nodiscard]] Status Observe(const Value& value);
+  // Merges the collation domain observed by `other` into this order and
+  // rejects incompatible domains, matching `Observe`.
+  [[nodiscard]] Status Merge(const SortKeyOrder& other);
   [[nodiscard]] int Compare(const Value& left, const Value& right) const;
   [[nodiscard]] bool Precedes(const Value& left, const Value& right) const {
     return Compare(left, right) < 0;
@@ -238,6 +241,8 @@ class SortKeyOrder {
   };
   [[nodiscard]] static Status ObserveAt(const Value& value, Collation key,
                                         size_t depth, Domain* domain);
+  [[nodiscard]] static Status MergeDomain(Collation key, size_t depth,
+                                          Domain* dst, const Domain& src);
 
   bool ascending_{true};
   bool nulls_first_{true};

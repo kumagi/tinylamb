@@ -160,6 +160,9 @@ class ExternalSorter {
   }
   [[nodiscard]] uint32_t RunCount() const noexcept { return run_count_; }
   [[nodiscard]] uint32_t MergePasses() const noexcept { return merge_passes_; }
+  [[nodiscard]] std::span<const SortKeyOrder> KeyOrders() const noexcept {
+    return key_orders_;
+  }
 
  private:
   struct MergeStream {

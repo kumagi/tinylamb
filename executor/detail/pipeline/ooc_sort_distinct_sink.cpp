@@ -189,6 +189,24 @@ Status RunParallelStatuses(PipelineContext* ctx, size_t count, bool with_ooc,
   return Status::kSuccess;
 }
 
+Status MergeSorterKeyOrders(std::span<const ExternalSorter* const> sorters) {
+  if (sorters.size() <= 1) {
+    return Status::kSuccess;
+  }
+  const std::span<const SortKeyOrder> first = sorters.front()->KeyOrders();
+  std::vector<SortKeyOrder> merged(first.begin(), first.end());
+  for (size_t si = 1; si < sorters.size(); ++si) {
+    const std::span<const SortKeyOrder> next = sorters[si]->KeyOrders();
+    if (next.size() != merged.size()) {
+      return InvalidArg("sort key count changed between workers");
+    }
+    for (size_t ki = 0; ki < merged.size(); ++ki) {
+      RETURN_IF_FAIL(merged[ki].Merge(next[ki]));
+    }
+  }
+  return Status::kSuccess;
+}
+
 }  // namespace
 
 StatusOr<Value> EvalRowExpression(const Expression& expr, const Schema& schema,
@@ -1715,11 +1733,14 @@ Status OocSortSink::Combine(PipelineContext* ctx) {
   }
   combined_ = true;
   std::vector<size_t> active;
+  std::vector<const ExternalSorter*> active_sorters;
   for (size_t wi = 0; wi < workers_.size(); ++wi) {
     if (workers_[wi].sorter != nullptr) {
       active.push_back(wi);
+      active_sorters.push_back(workers_[wi].sorter.get());
     }
   }
+  RETURN_IF_FAIL(MergeSorterKeyOrders(active_sorters));
   if (active.size() <= 1) {
     return active.empty() ? Status::kSuccess
                           : workers_[active[0]].sorter->Finish();
@@ -2189,6 +2210,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
     RETURN_IF_FAIL(Combine(ctx));
   }
   std::vector<SorterPtr> active_sorters;
+  std::vector<const ExternalSorter*> sorter_ptrs;
   KeyVec merge_keys;
   bool have_payload_cols = false;
   input_rows_ = 0;
@@ -2204,6 +2226,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
       have_payload_cols = true;
     } else if (w.payload_cols != payload_cols_) {
       return InvalidArg("sort input column count changed between workers");
+    }
+    sorter_ptrs.push_back(w.sorter.get());
+  }
+  RETURN_IF_FAIL(MergeSorterKeyOrders(sorter_ptrs));
+  for (WorkerState& w : workers_) {
+    if (w.sorter == nullptr) {
+      continue;
     }
     RETURN_IF_FAIL(w.sorter->Finish());
     spilled_ = spilled_ || w.sorter->Spilled();

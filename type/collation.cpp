@@ -447,6 +447,47 @@ Status SortKeyOrder::Observe(const Value& value) try {
                      "out of memory observing an ORDER BY key");
 }
 
+Status SortKeyOrder::MergeDomain(  // NOLINT(misc-no-recursion)
+    Collation key, size_t depth, Domain* dst, const Domain& src) {
+  if (depth > Value::kMaxArrayNestingDepth) {
+    return Status::kSuccess;
+  }
+  if (src.observed != Collation::kNone) {
+    if ((key != Collation::kNone && src.observed != key) ||
+        (dst->observed != Collation::kNone && dst->observed != src.observed)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "incompatible collations in ORDER BY key");
+    }
+    dst->observed = src.observed;
+  }
+  if (dst->parts.size() < src.parts.size()) {
+    dst->parts.resize(src.parts.size());
+  }
+  for (size_t i = 0; i < src.parts.size(); ++i) {
+    RETURN_IF_FAIL(
+        MergeDomain(Collation::kNone, depth + 1, &dst->parts[i], src.parts[i]));
+  }
+  return Status::kSuccess;
+}
+
+Status SortKeyOrder::Merge(const SortKeyOrder& other) try {
+  if (this == &other) {
+    return Status::kSuccess;
+  }
+  if ((collation_ != Collation::kNone && other.collation_ != Collation::kNone &&
+       collation_ != other.collation_) ||
+      (other.collation_ != Collation::kNone &&
+       domain_.observed != Collation::kNone &&
+       domain_.observed != other.collation_)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "incompatible collations in ORDER BY key");
+  }
+  return MergeDomain(collation_, /*depth=*/0, &domain_, other.domain_);
+} catch (const std::bad_alloc&) {
+  return StatusError(StatusCode::kMemoryLimitExceeded,
+                     "out of memory merging an ORDER BY key");
+}
+
 int SortKeyOrder::Compare(const Value& left, const Value& right) const {
   if (left.IsNull() || right.IsNull()) {
     return left.IsNull() == right.IsNull()

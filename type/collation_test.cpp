@@ -515,4 +515,93 @@ TEST(CollationTest, SortKeyOrderTracksOneCollationDomainPerNestedPosition) {
             Status::kInvalidArgument);
 }
 
+TEST(CollationTest, SortKeyOrderMergeCombinesAndRejectsDomainsSymmetrically) {
+  auto make_with = [](Collation key, const std::vector<Value>& vals) {
+    SortKeyOrder order{true, std::nullopt, key};
+    for (const Value& v : vals) {
+      EXPECT_EQ(order.Observe(v), Status::kSuccess);
+    }
+    return order;
+  };
+  auto check_pair = [&](const SortKeyOrder& a, const SortKeyOrder& b,
+                        Status expected) {
+    SortKeyOrder ab = a;
+    SortKeyOrder ba = b;
+    EXPECT_EQ(ab.Merge(b), expected);
+    EXPECT_EQ(ba.Merge(a), expected);
+  };
+
+  const SortKeyOrder empty{true};
+  const SortKeyOrder nulls = make_with(Collation::kNone, {Value()});
+  const SortKeyOrder untagged = make_with(Collation::kNone, {Value("a")});
+  const SortKeyOrder bin_dyn = make_with(Collation::kNone, {Bin("a")});
+  const SortKeyOrder ci_dyn = make_with(Collation::kNone, {Ci("a")});
+  const SortKeyOrder key_bin_empty{true, std::nullopt, Collation::kBinary};
+  const SortKeyOrder key_bin = make_with(Collation::kBinary, {Bin("a")});
+  const SortKeyOrder key_bin_untagged =
+      make_with(Collation::kBinary, {Value("a")});
+  const SortKeyOrder key_ci_empty{true, std::nullopt,
+                                  Collation::kCaseInsensitive};
+  const SortKeyOrder key_ci = make_with(Collation::kCaseInsensitive, {Ci("a")});
+  const SortKeyOrder key_ci_untagged =
+      make_with(Collation::kCaseInsensitive, {Value("a")});
+
+  check_pair(empty, nulls, Status::kSuccess);
+  check_pair(empty, bin_dyn, Status::kSuccess);
+  check_pair(empty, ci_dyn, Status::kSuccess);
+  check_pair(nulls, ci_dyn, Status::kSuccess);
+  check_pair(untagged, bin_dyn, Status::kSuccess);
+  check_pair(key_bin, key_bin_untagged, Status::kSuccess);
+  check_pair(key_ci, key_ci_untagged, Status::kSuccess);
+  check_pair(bin_dyn, bin_dyn, Status::kSuccess);
+  check_pair(ci_dyn, ci_dyn, Status::kSuccess);
+
+  check_pair(bin_dyn, ci_dyn, Status::kInvalidArgument);
+  check_pair(untagged, ci_dyn, Status::kInvalidArgument);
+  check_pair(key_bin_empty, key_ci_empty, Status::kInvalidArgument);
+  check_pair(key_bin_empty, ci_dyn, Status::kInvalidArgument);
+  check_pair(key_ci_empty, bin_dyn, Status::kInvalidArgument);
+
+  SortKeyOrder self = ci_dyn;
+  EXPECT_EQ(self.Merge(self), Status::kSuccess);
+
+  // Merge propagates into an empty dynamic order so later conflicts still fail.
+  SortKeyOrder merged_dyn{true};
+  EXPECT_EQ(merged_dyn.Merge(ci_dyn), Status::kSuccess);
+  EXPECT_EQ(merged_dyn.Merge(bin_dyn), Status::kInvalidArgument);
+
+  // Nested STRUCT fields and ARRAY elements merge positionally.
+  const auto pair = [](Value x, Value y) {
+    return Value::Struct({{"x", std::move(x)}, {"y", std::move(y)}});
+  };
+  const auto arr = [](std::vector<Value> v) {
+    return Value::Array(std::move(v), "STRING");
+  };
+  const SortKeyOrder s_left =
+      make_with(Collation::kNone, {pair(Ci("a"), Value())});
+  const SortKeyOrder s_right_ok =
+      make_with(Collation::kNone, {pair(Value(), Bin("b"))});
+  const SortKeyOrder s_right_bad =
+      make_with(Collation::kNone, {pair(Value("a"), Value())});
+  check_pair(s_left, s_right_ok, Status::kSuccess);
+  check_pair(s_left, s_right_bad, Status::kInvalidArgument);
+
+  SortKeyOrder s_merged = s_left;
+  EXPECT_EQ(s_merged.Merge(s_right_ok), Status::kSuccess);
+  EXPECT_EQ(s_merged.Observe(pair(Ci("A"), Bin("B"))), Status::kSuccess);
+  EXPECT_EQ(s_merged.Observe(pair(Ci("A"), Ci("b"))), Status::kInvalidArgument);
+
+  const SortKeyOrder a_ci = make_with(Collation::kNone, {arr({Ci("a")})});
+  const SortKeyOrder a_bin = make_with(Collation::kNone, {arr({Value("b")})});
+  const SortKeyOrder a_empty = make_with(Collation::kNone, {arr({})});
+  check_pair(a_ci, a_empty, Status::kSuccess);
+  check_pair(a_ci, a_bin, Status::kInvalidArgument);
+
+  const SortKeyOrder d_ci =
+      make_with(Collation::kNone, {pair(arr({Ci("a")}), Value(1))});
+  const SortKeyOrder d_bin =
+      make_with(Collation::kNone, {pair(arr({Bin("a")}), Value(1))});
+  check_pair(d_ci, d_bin, Status::kInvalidArgument);
+}
+
 }  // namespace tinylamb
