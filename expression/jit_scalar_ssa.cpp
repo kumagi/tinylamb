@@ -1207,6 +1207,11 @@ struct SsaExprEnv {
 
   SsaValueId EmitFixedLenBytesEq(SsaSliceView var, std::string_view imm,
                                  bool negate) {
+    if (imm.empty()) {
+      return b.ZExt(b.ICmp(negate ? SsaCmpPred::kNe : SsaCmpPred::kEq,
+                           var.length, b.ConstI64(0)),
+                    SsaType::I64());
+    }
     const SsaValueId same = EmitIfElse1(
         b,
         b.ICmp(SsaCmpPred::kEq, var.length,
@@ -1952,6 +1957,7 @@ struct SsaExprEnv {
     span<const SsaExprVal> cached{};
     span<const uint8_t> hoist{};
     const SsaExprLane* decoded{nullptr};
+    std::function<SsaExprLane(uint8_t, SsaValueId*)> decode_packed_col{};
     span<const uint8_t> input_columns{};
     SsaValueId invalid_code{kInvalidSsaValue};
     span<const SsaExprVal> passing{};
@@ -2122,14 +2128,17 @@ struct SsaExprEnv {
       const uint32_t m = program.MaskOf(id);
       return m == LambScalar::kRootMask ? btrue : mask_vals[m - 1U];
     };
+    SsaValueId dyn_invalid_code = a.invalid_code;
+    std::array<SsaExprLane, kMaxJitCols> lazy_decoded{};
+    std::array<uint8_t, kMaxJitCols> lazy_decoded_ok{};
     auto call_active = [&](SsaValueId missing_arg,
                            SsaValueId child_failed) -> SsaValueId {
       SsaValueId act =
           Band(mask_of(values.size()),
                Bnot(Bor(missing_arg, Bor(child_failed, uncaught_error))));
       act = Band(act, Bnot(runtime_failure));
-      if (a.invalid_code != kInvalidSsaValue) {
-        act = Band(act, Bnot(a.invalid_code));
+      if (dyn_invalid_code != kInvalidSsaValue) {
+        act = Band(act, Bnot(dyn_invalid_code));
       }
       return act;
     };
@@ -2975,6 +2984,15 @@ struct SsaExprEnv {
         case LK::kInput: {
           if (a.decoded != nullptr) {
             value = a.decoded[a.input_columns[inst.lhs]];
+            break;
+          }
+          if (a.decode_packed_col) {
+            const uint8_t cidx = a.input_columns[inst.lhs];
+            if (lazy_decoded_ok[cidx] == 0U) {
+              lazy_decoded[cidx] = a.decode_packed_col(cidx, &dyn_invalid_code);
+              lazy_decoded_ok[cidx] = 1U;
+            }
+            value = lazy_decoded[cidx];
             break;
           }
           const auto& in_col = a.cols[inst.lhs];
@@ -4423,8 +4441,8 @@ struct SsaExprEnv {
     }
     const SsaValueId total_failed =
         Bor(Bor(runtime_failure, pure_replay), sql_failed);
-    const SsaValueId row_failed = a.invalid_code != kInvalidSsaValue
-                                      ? Bor(total_failed, a.invalid_code)
+    const SsaValueId row_failed = dyn_invalid_code != kInvalidSsaValue
+                                      ? Bor(total_failed, dyn_invalid_code)
                                       : total_failed;
     if (a.err_io != nullptr && IsConstFalse(b.Program(), runtime_failure)) {
       *a.err_io = Bor(*a.err_io, row_failed);
@@ -5918,13 +5936,13 @@ struct SsaVecExprEnv {
                     SsaExternalCallSpec{
                         .name = "TinylambPrepareDec64CmpParts",
                         .ret_type = SsaType::I64(),
-                        .ret_type2 = SsaType::I64(),
                         .arg_types = {SsaType::I64(), SsaType::I64(),
                                       SsaType::I64(), SsaType::I64(),
                                       SsaType::I32()},
                         .preserve_most = true,
                         .readonly = true,
                         .no_sync_no_free = true,
+                        .ret_type2 = SsaType::I64(),
                         .mem_mode = 1U,
                     });
                 const std::array<SsaValueId, 5> args{
@@ -5939,13 +5957,13 @@ struct SsaVecExprEnv {
                     SsaExternalCallSpec{
                         .name = "TinylambPrepareDec64Cmp",
                         .ret_type = SsaType::I64(),
-                        .ret_type2 = SsaType::I64(),
                         .arg_types = {SsaType::Ptr(), SsaType::I64(),
                                       SsaType::I64(), SsaType::I32()},
                         .preserve_most = true,
                         .readonly = true,
                         .no_sync_no_free = true,
                         .readonly_args = {0},
+                        .ret_type2 = SsaType::I64(),
                         .nocapture_args = {0},
                     });
                 const std::array<SsaValueId, 4> args{
@@ -6126,12 +6144,12 @@ struct SsaVecExprEnv {
                                  SsaExternalCallSpec{
                                      .name = "TinylambPackSliceHeader",
                                      .ret_type = SsaType::I64(),
-                                     .ret_type2 = SsaType::I64(),
                                      .arg_types = {SsaType::Ptr()},
                                      .preserve_most = true,
                                      .readonly = true,
                                      .no_sync_no_free = true,
                                      .readonly_args = {0},
+                                     .ret_type2 = SsaType::I64(),
                                      .nocapture_args = {0},
                                  });
             const std::array<SsaValueId, 1> pargs{body};
@@ -8807,6 +8825,970 @@ LambSsaProgram BuildReduceStageSsa(
   }
   b.Return(matched);
   return std::move(b).Finish();
+}
+
+// ---------------------------------------------------------------------------
+// Step 5B Slice 3: Packed Selection Stage Lowering via LambSSA
+// ---------------------------------------------------------------------------
+
+namespace {
+
+LambSsaProgram BuildPackedSelectionSsaImpl(
+    const LambScalar& filter, span<const JitPackedLayout> layouts,
+    span<const uint8_t> input_columns, const StageProgram& stage_ir,
+    unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
+    LambScalar::Columns frame_columns, bool wp_all_unchecked,
+    bool is_packed_edge) {
+  using Column = JitInt64Kernels::Impl::PackedColumn;
+  using DK = LambScalar::DerivedKind;
+  static_assert(sizeof(Column) == 48 && offsetof(Column, nulls) == 8 &&
+                offsetof(Column, entries) == 16 &&
+                offsetof(Column, base) == 24 && offsetof(Column, first) == 32 &&
+                offsetof(Column, null_offset) == 36 &&
+                offsetof(Column, bytes) == 40);
+
+  const unsigned eff_simd_w = is_packed_edge ? 0U : simd_width;
+  const bool has_slice_lit =
+      std::any_of(filter.code.begin(), filter.code.end(), [](const auto& inst) {
+        return inst.kind == LK::kFrameSlot && LambScalar::SliceInput(inst.type);
+      });
+  bool any_call = false;
+  size_t total_in_sets = 0;
+  size_t total_likes = 0;
+  size_t total_str_cmps = 0;
+  for (size_t i = 0; i < filter.code.size(); ++i) {
+    const auto& inst = filter.code[i];
+    if ((inst.kind == LK::kCallBuiltin &&
+         !filter.IsInlineBuiltin(static_cast<uint32_t>(i))) ||
+        inst.kind == LK::kInSet || inst.type == VT::kNumeric ||
+        LambScalar::SliceInput(inst.type)) {
+      any_call = true;
+    }
+    if (inst.kind == LK::kDerivedFrame) {
+      if (inst.GetDerivedKind() == DK::kInSetDesc) ++total_in_sets;
+      if (inst.GetDerivedKind() == DK::kLikeDesc) ++total_likes;
+    } else if (inst.kind == LK::kBinary &&
+               filter.code[inst.lhs].type == VT::kVarChar &&
+               IsComparison(inst.op) && !LambScalar::IsLike(inst.op)) {
+      ++total_str_cmps;
+    }
+  }
+  const bool any_fastlanes_packed =
+      std::any_of(layouts.begin(), layouts.end(), [](const JitPackedLayout& l) {
+        return l.fastlanes && l.bits != 32 && l.bits != 64;
+      });
+  const bool lazy_packed_cols =
+      layouts.size() > 4U ||
+      (eff_simd_w >= 2U && (layouts.size() > 1U || any_fastlanes_packed));
+  const auto filter_req = filter.RequiredBindings();
+
+  LambSsaBuilder b(is_packed_edge ? "tinylamb_scalar_stage_edge_cold"
+                                  : "tinylamb_scalar_stage",
+                   SsaType::I64(), "tinylamb.stage");
+  const uint8_t in_a = b.AddAliasDomain("in", /*readonly=*/true);
+  const uint8_t rows_a = b.AddAliasDomain("out.rows", /*readonly=*/false);
+  b.Program().out_alias_ids = {rows_a};
+  if (is_packed_edge) {
+    b.Program().is_internal = true;
+    b.Program().no_inline = true;
+    b.Program().cold = true;
+  }
+  if (!any_call) {
+    b.Program().fn_mem_mode = 7U;
+    b.Program().no_sync_no_free = true;
+  }
+  if (eff_simd_w >= 2U) {
+    b.Program().disable_loop_vec = true;
+    b.Program().is_explicit_simd = true;
+  }
+
+  SsaValueId cols_arg = kInvalidSsaValue;
+  SsaValueId lits_arg = kInvalidSsaValue;
+  SsaValueId start_arg = kInvalidSsaValue;
+  SsaValueId count_arg = kInvalidSsaValue;
+  SsaValueId init_cursor_arg = kInvalidSsaValue;
+  SsaValueId logical_rows_arg = kInvalidSsaValue;
+  if (is_packed_edge) {
+    cols_arg = b.AddParam(SsaParam{
+        .type = SsaType::Ptr(in_a), .readonly = true, .nocapture = true});
+    lits_arg = b.AddParam(SsaParam{.type = SsaType::Ptr(in_a),
+                                   .readonly = true,
+                                   .nocapture = !has_slice_lit});
+    start_arg = b.AddParam(SsaParam{.type = SsaType::I64()});
+    count_arg = b.AddParam(SsaParam{.type = SsaType::I64()});
+    init_cursor_arg = b.AddParam(SsaParam{.type = SsaType::I64()});
+    logical_rows_arg = b.AddParam(SsaParam{.type = SsaType::Ptr(rows_a),
+                                           .noalias = true,
+                                           .writeonly = true,
+                                           .nocapture = true});
+  } else {
+    cols_arg = b.AddParam(SsaParam{
+        .type = SsaType::Ptr(in_a),
+        .align = layouts.empty() ? 0U : static_cast<uint32_t>(alignof(Column)),
+        .deref_bytes =
+            (layouts.empty() || lazy_packed_cols)
+                ? 0U
+                : static_cast<uint32_t>(sizeof(Column) * layouts.size()),
+        .nonnull = !layouts.empty(),
+        .readonly = true,
+        .nocapture = true,
+    });
+    lits_arg = b.AddParam(SsaParam{
+        .type = SsaType::Ptr(in_a),
+        .align =
+            filter_req.query ? static_cast<uint32_t>(alignof(int64_t)) : 0U,
+        .deref_bytes =
+            filter_req.query ? static_cast<uint32_t>(sizeof(int64_t)) : 0U,
+        .nonnull = filter_req.query,
+        .readonly = true,
+        .nocapture = !has_slice_lit,
+    });
+    count_arg = b.AddParam(SsaParam{.type = SsaType::I64(), .no_undef = true});
+    logical_rows_arg = b.AddParam(SsaParam{
+        .type = SsaType::Ptr(rows_a),
+        .align = static_cast<uint32_t>(alignof(uint32_t)),
+        .deref_bytes = static_cast<uint32_t>(sizeof(uint32_t)),
+        .nonnull = true,
+        .noalias = true,
+        .writeonly = true,
+        .nocapture = true,
+    });
+  }
+
+  const SsaValueId z64 = b.ConstI64(0);
+  const SsaValueId one64 = b.ConstI64(1);
+  const SsaValueId bfalse = b.ConstBool(false);
+  const SsaValueId btrue = b.ConstBool(true);
+  const SsaValueId bail_ret = b.ConstI64(-1);
+  const SsaValueId deopt_ret =
+      b.ConstI64(std::bit_cast<int64_t>(UINT64_MAX - 1ULL));
+
+  const bool sink_errors = stage_ir.CanSinkErrors();
+  const SsaValueId filter_literals =
+      filter_req.query ? lits_arg : kInvalidSsaValue;
+
+  StageOptResult filter_opt;
+  vector<StageOptResult> proj_opts;
+  if (use_opt_facts) {
+    AnalyzeStageFrames(&filter, {}, /*packed=*/true, input_columns,
+                       frame_columns,
+                       guards ? span<const StageInputGuards>(guards, 1)
+                              : span<const StageInputGuards>{},
+                       wp_all_unchecked, &filter_opt, &proj_opts);
+  }
+
+  SsaExprEnv senv{b};
+  senv.in_alias = in_a;
+  senv.arena_alias = 0;
+  senv.arena_val = senv.NullPtr(0);
+  senv.bail_ret = bail_ret;
+  senv.deopt_ret = deopt_ret;
+  senv.use_opt_facts = use_opt_facts;
+  senv.simd_width = eff_simd_w;
+  senv.total_in_sets = total_in_sets;
+  senv.inline_like_desc = total_likes <= 1U;
+  senv.inline_str_cmp = total_str_cmps <= 2U;
+
+  const auto filter_imm_str_globals = senv.InitImmStrGlobals(filter);
+  const auto filter_hoisted_num_lits =
+      senv.InitHoistedNumLits(filter, filter_literals);
+  const auto filter_derived = senv.InitDerived(filter, filter_literals);
+
+  struct PackedBinding {
+    SsaValueId codes{kInvalidSsaValue};
+    SsaValueId nulls{kInvalidSsaValue};
+    SsaValueId entries{kInvalidSsaValue};
+    SsaValueId base{kInvalidSsaValue};
+    SsaValueId first{kInvalidSsaValue};
+    SsaValueId bytes{kInvalidSsaValue};
+  };
+  auto read_packed_field = [&](SsaType ty, size_t i, size_t slot) {
+    return b.DescLoad(
+        cols_arg, static_cast<uint32_t>(i * sizeof(Column) + slot * 8U), ty);
+  };
+  auto read_packed_u32 = [&](size_t i, size_t sub) {
+    return b.DescLoad(cols_arg,
+                      static_cast<uint32_t>(i * sizeof(Column) + sub * 4U),
+                      SsaType::U32());
+  };
+  auto read_packed_col = [&](size_t i) {
+    const auto& layout = layouts[i];
+    PackedBinding col;
+    if (layout.bits > 0) {
+      col.codes = read_packed_field(SsaType::Ptr(in_a), i, 0);
+      col.first = b.ZExt(read_packed_u32(i, 8), SsaType::I64());
+      col.bytes = read_packed_field(SsaType::I64(), i, 5);
+    }
+    col.nulls = read_packed_field(SsaType::Ptr(in_a), i, 1);
+    if (layout.dictionary) {
+      col.entries = read_packed_field(SsaType::Ptr(in_a), i, 2);
+    }
+    if (layout.dictionary || !layout.raw_double) {
+      col.base = read_packed_field(SsaType::I64(), i, 3);
+    }
+    return col;
+  };
+  std::array<PackedBinding, kMaxJitCols> columns{};
+  if (!lazy_packed_cols) {
+    for (size_t i = 0; i < layouts.size(); ++i) columns[i] = read_packed_col(i);
+  }
+
+  std::array<SsaValueId, kMaxJitCols> packed_last{};
+  packed_last.fill(kInvalidSsaValue);
+  size_t unaligned_packed_count = 0;
+  size_t single_unaligned_col = 0;
+  for (size_t i = 0; i < layouts.size(); ++i) {
+    if (layouts[i].bits > 0) {
+      if (!lazy_packed_cols && !layouts[i].fastlanes) {
+        packed_last[i] = b.Sub(columns[i].bytes, one64);
+      }
+      if (!layouts[i].fastlanes && !IsByteAlignedWidth(layouts[i].bits)) {
+        single_unaligned_col = i;
+        ++unaligned_packed_count;
+      }
+    }
+  }
+  auto compute_packed_safe_end = [&]() -> SsaValueId {
+    SsaValueId safe_end = count_arg;
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      const uint8_t w = layouts[i].bits;
+      if (w == 0 || layouts[i].fastlanes || IsByteAlignedWidth(w)) continue;
+      const uint64_t sb = BitUnpackSafeBytes(w);
+      const SsaValueId col_bytes = lazy_packed_cols
+                                       ? read_packed_field(SsaType::I64(), i, 5)
+                                       : columns[i].bytes;
+      const SsaValueId col_first =
+          lazy_packed_cols ? b.ZExt(read_packed_u32(i, 8), SsaType::I64())
+                           : columns[i].first;
+      const SsaValueId has_room = b.ICmp(
+          SsaCmpPred::kULe, b.ConstI64(static_cast<int64_t>(sb)), col_bytes);
+      const SsaValueId slack =
+          b.Select(has_room,
+                   b.Sub(col_bytes, b.ConstI64(static_cast<int64_t>(sb))), z64);
+      const SsaValueId max_bits =
+          b.Add(b.Shl(slack, b.ConstI64(3)), b.ConstI64(7));
+      const SsaValueId max_idx =
+          b.UDiv(max_bits, b.ConstI64(static_cast<int64_t>(w)));
+      const SsaValueId can_start =
+          senv.Band(has_room, b.ICmp(SsaCmpPred::kULe, col_first, max_idx));
+      const SsaValueId col_safe =
+          b.Select(can_start, b.Add(b.Sub(max_idx, col_first), one64), z64);
+      safe_end = b.Select(b.ICmp(SsaCmpPred::kULt, col_safe, safe_end),
+                          col_safe, safe_end);
+    }
+    return safe_end;
+  };
+  uint32_t edge_helper_idx = UINT32_MAX;
+  auto ensure_edge_helper = [&]() -> uint32_t {
+    if (edge_helper_idx == UINT32_MAX) {
+      edge_helper_idx = b.AddHelper(BuildPackedSelectionSsaImpl(
+          filter, layouts, input_columns, stage_ir, /*simd_width=*/0U,
+          use_opt_facts, guards, frame_columns, wp_all_unchecked,
+          /*is_packed_edge=*/true));
+    }
+    return edge_helper_idx;
+  };
+
+  // ---- Explicit SIMD Packed Selection Path ---------------------------------
+  if (!is_packed_edge && eff_simd_w >= 2U) {
+    const uint8_t W = static_cast<uint8_t>(eff_simd_w);
+    constexpr bool native_msb = std::endian::native == std::endian::big;
+    SsaVecExprEnv venv{.senv = senv,
+                       .b = b,
+                       .W = W,
+                       .deopt_ret = deopt_ret,
+                       .filter = &filter,
+                       .input_columns = input_columns};
+    const SsaType v64 = SsaType::I64(W);
+    const SsaType vf64 = SsaType::F64(W);
+    const SsaValueId v_zero = b.ConstI64(0, W);
+    const SsaValueId v_false = b.ConstBool(false, W);
+    const SsaValueId v_true = b.ConstBool(true, W);
+
+    const SsaValueId safe_end =
+        unaligned_packed_count > 0 ? compute_packed_safe_end() : count_arg;
+    SsaValueId vec_end =
+        b.And(safe_end, b.ConstI64(~static_cast<int64_t>(W - 1U)));
+
+    constexpr size_t kNoFlCol = ~size_t{0};
+    size_t fl0_idx = kNoFlCol;
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      if (layouts[i].fastlanes && layouts[i].bits != 32 &&
+          layouts[i].bits != 64) {
+        if (fl0_idx == kNoFlCol) fl0_idx = i;
+      }
+    }
+    auto load_first32 = [&](size_t i) -> SsaValueId {
+      return lazy_packed_cols ? read_packed_u32(i, 8)
+                              : b.Trunc(columns[i].first, SsaType::U32());
+    };
+    const SsaValueId fl_first0_32 =
+        fl0_idx != kNoFlCol ? load_first32(fl0_idx) : kInvalidSsaValue;
+    const SsaValueId fl_first0 = fl_first0_32 != kInvalidSsaValue
+                                     ? b.ZExt(fl_first0_32, SsaType::I64())
+                                     : z64;
+    SsaValueId bad_or = kInvalidSsaValue;
+    auto or_bad = [&](SsaValueId cond_bits) {
+      bad_or = bad_or != kInvalidSsaValue ? b.Or(bad_or, cond_bits) : cond_bits;
+    };
+    if (fl_first0_32 != kInvalidSsaValue) {
+      for (size_t i = fl0_idx + 1U; i < layouts.size(); ++i) {
+        if (layouts[i].fastlanes && layouts[i].bits != 32 &&
+            layouts[i].bits != 64) {
+          or_bad(b.Xor(load_first32(i), fl_first0_32));
+        }
+      }
+      or_bad(b.And(fl_first0_32, b.ConstI(SsaType::U32(), W - 1U)));
+    }
+    if constexpr (!native_msb) {
+      if (W > 8U) {
+        vec_end = z64;
+      } else {
+        for (size_t i = 0; i < layouts.size(); ++i) {
+          or_bad(read_packed_u32(i, 9));
+        }
+      }
+    }
+    if (bad_or != kInvalidSsaValue) {
+      vec_end =
+          b.Select(b.ICmp(SsaCmpPred::kEq, bad_or, b.ConstI(SsaType::U32(), 0)),
+                   vec_end, z64);
+    }
+    const bool require_pk_nonnull =
+        native_msb || (total_in_sets >= 2U && layouts.size() >= 2U) ||
+        (layouts.size() >= 2U && any_fastlanes_packed) || layouts.size() >= 4U;
+    if (require_pk_nonnull) {
+      SsaValueId all_pk_nn = btrue;
+      for (size_t i = 0; i < layouts.size(); ++i) {
+        const SsaValueId nulls =
+            lazy_packed_cols ? read_packed_field(SsaType::Ptr(in_a), i, 1)
+                             : columns[i].nulls;
+        all_pk_nn = senv.Band(all_pk_nn, b.IsNullPtr(nulls));
+      }
+      if (!IsConstTrue(b.Program(), all_pk_nn)) {
+        vec_end = b.Select(all_pk_nn, vec_end, z64);
+      }
+    }
+
+    std::array<SsaValueId, kMaxPackedSimdCols> packed_vbases{};
+    packed_vbases.fill(kInvalidSsaValue);
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      if (layouts[i].dictionary || !layouts[i].raw_double) {
+        const SsaValueId base = lazy_packed_cols
+                                    ? read_packed_field(SsaType::I64(), i, 3)
+                                    : columns[i].base;
+        packed_vbases[i] = b.Splat(base, W);
+      }
+    }
+    const bool any_dict =
+        std::any_of(layouts.begin(), layouts.end(),
+                    [](const JitPackedLayout& l) { return l.dictionary; });
+    const bool all_unchecked_pk = use_opt_facts && filter_opt.all_unchecked &&
+                                  !any_dict && filter.num_derived == 0;
+    const std::unordered_map<SsaValueId, SsaValueId> empty_bmw;
+
+    std::vector<SsaValueId> pk_inits;
+    pk_inits.push_back(z64);
+    if (!all_unchecked_pk) pk_inits.push_back(v_false);
+
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "packed.simd", z64, vec_end,
+                          pk_inits, W, 0, 0, /*nuw_step=*/true);
+    const SsaValueId lane = lp.iv;
+    const SsaValueId cur = lp.carried[0];
+    SsaValueId verr = all_unchecked_pk ? v_false : lp.carried[1];
+
+    const SsaValueId fl_base_row =
+        fl0_idx != kNoFlCol ? b.Add(fl_first0, lane) : kInvalidSsaValue;
+    std::array<SsaValueId, kMaxPackedSimdCols> vcodes{};
+    vcodes.fill(kInvalidSsaValue);
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      const auto& layout = layouts[i];
+      const uint8_t bw = layout.bits;
+      if (bw == 0) {
+        vcodes[i] = v_zero;
+        continue;
+      }
+      const SsaValueId col_codes =
+          lazy_packed_cols ? read_packed_field(SsaType::Ptr(in_a), i, 0)
+                           : columns[i].codes;
+      auto col_first = [&]() {
+        return lazy_packed_cols ? b.ZExt(read_packed_u32(i, 8), SsaType::I64())
+                                : columns[i].first;
+      };
+      SsaValueId vcode = kInvalidSsaValue;
+      if (layout.fastlanes && bw != 32 && bw != 64) {
+        vcode = b.ForBpUnpack(col_codes, fl_base_row, z64, one64, bw,
+                              /*fastlanes=*/true, /*msb_first=*/false, v64);
+      } else if (IsByteAlignedWidth(bw)) {
+        vcode =
+            b.ForBpUnpack(col_codes, b.Add(col_first(), lane), z64, one64, bw,
+                          /*fastlanes=*/false,
+                          /*msb_first=*/layout.msb_first != native_msb, v64);
+      } else {
+        const SsaValueId bp = b.Mul(b.Iota(b.Add(col_first(), lane), v64),
+                                    b.ConstI64(static_cast<int64_t>(bw), W));
+        const SsaValueId byte_pos = b.LShr(bp, b.ConstI64(3, W));
+        const SsaValueId bit_off = b.And(bp, b.ConstI64(7, W));
+        SsaValueId word =
+            b.Gather(col_codes, byte_pos, v_true, v_zero, v64, /*align=*/1,
+                     /*byte_indexed=*/true);
+        if (layout.msb_first != native_msb) {
+          word = b.ByteSwap(word);
+        }
+        SsaValueId carry = kInvalidSsaValue;
+        if (BitUnpackSafeBytes(bw) > 8U) {
+          // Read 8 bytes at `byte_pos + 1` via a single native i64 gather
+          // (`byte_pos + 9 == BitUnpackSafeBytes(bw)`) instead of a scalarized
+          // `<W x i8>` gather, then extract byte `byte_pos + 8`.
+          const SsaValueId cg64 =
+              b.Gather(col_codes, b.Add(byte_pos, b.ConstI64(1, W)), v_true,
+                       v_zero, v64, /*align=*/1, /*byte_indexed=*/true);
+          if constexpr (!native_msb) {
+            carry = layout.msb_first ? cg64 : b.LShr(cg64, b.ConstI64(56, W));
+          } else {
+            carry = layout.msb_first ? b.Shl(cg64, b.ConstI64(56, W))
+                                     : b.And(cg64, b.ConstI64(0xFF, W));
+          }
+        }
+        if (layout.msb_first) {
+          const SsaValueId aligned = carry != kInvalidSsaValue
+                                         ? b.Fshl(word, carry, bit_off)
+                                         : b.Shl(word, bit_off);
+          vcode =
+              b.LShr(aligned, b.ConstI64(static_cast<int64_t>(64U - bw), W));
+        } else {
+          const SsaValueId aligned = carry != kInvalidSsaValue
+                                         ? b.Fshr(carry, word, bit_off)
+                                         : b.LShr(word, bit_off);
+          const uint64_t mask =
+              bw == 64U ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1U);
+          vcode = b.And(aligned, b.ConstI64(std::bit_cast<int64_t>(mask), W));
+        }
+      }
+      vcodes[i] = vcode;
+    }
+
+    std::array<SsaVecLane, kMaxPackedSimdCols> decoded{};
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      const auto& layout = layouts[i];
+      const SsaValueId vcode = vcodes[i];
+      const SsaValueId col_nulls =
+          lazy_packed_cols ? read_packed_field(SsaType::Ptr(in_a), i, 1)
+                           : columns[i].nulls;
+      const SsaValueId vnull =
+          require_pk_nonnull ? v_false : venv.LoadBmSliceAt(col_nulls, lane);
+      if (layout.dictionary) {
+        const SsaValueId col_entries =
+            lazy_packed_cols ? read_packed_field(SsaType::Ptr(in_a), i, 2)
+                             : columns[i].entries;
+        const SsaValueId oob =
+            senv.Band(senv.Bnot(vnull),
+                      b.ICmp(SsaCmpPred::kUGe, vcode, packed_vbases[i]));
+        verr = senv.Bor(verr, oob);
+        const SsaValueId active = senv.Band(senv.Bnot(vnull), senv.Bnot(oob));
+        SsaValueId dv =
+            b.Gather(col_entries, vcode, active, v_zero, v64, /*align=*/1,
+                     /*byte_indexed=*/false);
+        if (layout.msb_first != native_msb) {
+          dv = b.ByteSwap(dv);
+        }
+        decoded[i] = {dv, vnull, false};
+      } else if (layout.raw_double) {
+        decoded[i] = {b.BitCast(vcode, vf64), vnull, true};
+      } else {
+        decoded[i] = {b.Add(packed_vbases[i], vcode), vnull, false};
+      }
+    }
+
+    SsaValueId vrep = v_false;
+    const auto vals = venv.EvaluateVec({
+        .program = filter,
+        .cols = {},
+        .literals = filter_literals,
+        .derived = filter_derived,
+        .bm_words = empty_bmw,
+        .lane_base = lane,
+        .bit_off = z64,
+        .all_nn = require_pk_nonnull,
+        .err_out = &verr,
+        .replay_out = &vrep,
+        .opt = use_opt_facts ? &filter_opt : nullptr,
+        .packed_decoded =
+            span<const SsaVecLane>(decoded.data(), layouts.size()),
+    });
+    const auto& t = vals.back().value;
+    SsaValueId keep = senv.Band(senv.Bnot(t.is_null),
+                                b.ICmp(SsaCmpPred::kNe, venv.AsI64(t), v_zero));
+    if (!all_unchecked_pk) {
+      keep = senv.Band(keep, senv.Bnot(vals.back().failed));
+    }
+    const SsaValueId row_vec =
+        b.Iota(b.Trunc(lane, SsaType::I32()), SsaType::I32(W));
+    const SsaValueId ncur = b.CompressStore(logical_rows_arg, cur, row_vec,
+                                            keep, /*exact_bounds=*/false);
+    std::vector<SsaValueId> next_st;
+    next_st.push_back(ncur);
+    if (!all_unchecked_pk) next_st.push_back(senv.Bor(verr, vrep));
+    const auto res = b.EndLoop(lp, next_st);
+
+    const SsaValueId cur_out = res[0];
+    if (!all_unchecked_pk) {
+      EmitBailIf(b, b.ReduceOr(res[1]), bail_ret);
+    }
+    const uint32_t edge_id = ensure_edge_helper();
+    auto tail_if = b.BeginIf("packed.tail.call",
+                             b.ICmp(SsaCmpPred::kULt, vec_end, count_arg), {},
+                             SsaBranchHint::kUnlikely);
+    const std::array<SsaValueId, 6> targs{
+        cols_arg, lits_arg, vec_end, count_arg, cur_out, logical_rows_arg};
+    b.Return(b.CallInternal(edge_id, targs, SsaType::I64(),
+                            /*tail_call=*/true));
+    (void)b.EndIf(tail_if);
+    b.Return(cur_out);
+    return std::move(b).Finish();
+  }
+
+  // ---- Scalar Packed Selection Path (Entry & `packed_edge_cold`) -----------
+  const auto filter_cache = senv.PrecomputeScalar(
+      filter, filter_literals, use_opt_facts ? &filter_opt : nullptr);
+  const std::vector<SsaType> state_tys =
+      sink_errors ? std::vector<SsaType>{SsaType::I64(), SsaType::Bool()}
+                  : std::vector<SsaType>{SsaType::I64()};
+
+  auto decode_one_packed_col = [&](LambSsaBuilder& tb, SsaExprEnv& tenv,
+                                   SsaValueId t_cols, SsaValueId lane,
+                                   uint8_t i, bool bounds_checked,
+                                   bool packed_all_nonnull, bool lazy_cols,
+                                   SsaValueId* inv_io) -> SsaExprLane {
+    const SsaValueId tz64 = tb.ConstI64(0);
+    const SsaValueId tone64 = tb.ConstI64(1);
+    const SsaValueId tbfalse = tb.ConstBool(false);
+    auto rfield = [&](SsaType ty, size_t slot) {
+      return tb.DescLoad(
+          t_cols, static_cast<uint32_t>(size_t{i} * sizeof(Column) + slot * 8U),
+          ty);
+    };
+    auto ru32 = [&](size_t sub) {
+      return tb.DescLoad(
+          t_cols, static_cast<uint32_t>(size_t{i} * sizeof(Column) + sub * 4U),
+          SsaType::U32());
+    };
+    const auto& layout = layouts[i];
+    SsaValueId c_codes = kInvalidSsaValue;
+    SsaValueId c_first = kInvalidSsaValue;
+    SsaValueId c_bytes = kInvalidSsaValue;
+    SsaValueId c_nulls = kInvalidSsaValue;
+    SsaValueId c_entries = kInvalidSsaValue;
+    SsaValueId c_base = kInvalidSsaValue;
+    if (lazy_cols) {
+      if (layout.bits > 0) {
+        c_codes = rfield(SsaType::Ptr(tenv.in_alias), 0);
+        c_first = tb.ZExt(ru32(8), SsaType::I64());
+        c_bytes = rfield(SsaType::I64(), 5);
+      }
+      if (!packed_all_nonnull) {
+        c_nulls = rfield(SsaType::Ptr(tenv.in_alias), 1);
+      }
+      if (layout.dictionary) {
+        c_entries = rfield(SsaType::Ptr(tenv.in_alias), 2);
+      }
+      if (layout.dictionary || !layout.raw_double) {
+        c_base = rfield(SsaType::I64(), 3);
+      }
+    } else {
+      c_codes = columns[i].codes;
+      c_first = columns[i].first;
+      c_bytes = columns[i].bytes;
+      c_nulls = columns[i].nulls;
+      c_entries = columns[i].entries;
+      c_base = columns[i].base;
+    }
+    SsaValueId last = tz64;
+    if (bounds_checked && layout.bits > 0 && !layout.fastlanes) {
+      last = lazy_cols ? tb.Sub(c_bytes, tone64) : packed_last[i];
+    }
+    const SsaValueId code =
+        layout.bits == 0
+            ? tz64
+            : tb.BitUnpack(c_codes, tb.Add(c_first, lane),
+                           bounds_checked ? c_bytes : tz64, last, layout.bits,
+                           layout.msb_first, bounds_checked, layout.fastlanes);
+    const SsaValueId missing =
+        packed_all_nonnull
+            ? tbfalse
+            : EmitIfElse1(
+                  tb, tb.IsNullPtr(c_nulls), "nulls", SsaType::Bool(),
+                  [&] { return tbfalse; },
+                  [&]() -> SsaValueId {
+                    const SsaValueId bit_idx =
+                        tb.Add(tb.ZExt(ru32(9), SsaType::I64()), lane);
+                    if constexpr (std::endian::native == std::endian::little) {
+                      const SsaValueId byte =
+                          tb.LoadAt(c_nulls, tb.LShr(bit_idx, tb.ConstI64(3)),
+                                    SsaType::U8());
+                      const SsaValueId sh = tb.Trunc(
+                          tb.And(bit_idx, tb.ConstI64(7)), SsaType::U8());
+                      return tb.ICmp(SsaCmpPred::kNe,
+                                     tb.And(tb.LShr(byte, sh), tb.ConstU8(1)),
+                                     tb.ConstU8(0));
+                    } else {
+                      const SsaValueId word =
+                          tb.LoadAt(c_nulls, tb.LShr(bit_idx, tb.ConstI64(6)),
+                                    SsaType::I64());
+                      return tb.ICmp(
+                          SsaCmpPred::kNe,
+                          tb.And(
+                              tb.LShr(word, tb.And(bit_idx, tb.ConstI64(63))),
+                              tone64),
+                          tz64);
+                    }
+                  });
+    if (layout.dictionary) {
+      if (*inv_io == kInvalidSsaValue) *inv_io = tbfalse;
+      const SsaValueId ok = tb.ICmp(SsaCmpPred::kULt, code, c_base);
+      *inv_io = tenv.Bor(*inv_io, tenv.Band(tenv.Bnot(missing), tenv.Bnot(ok)));
+      SsaValueId bits = tb.LoadAt(c_entries, tb.Select(ok, code, tz64),
+                                  SsaType::I64(), /*align=*/1);
+      if (layout.msb_first != (std::endian::native == std::endian::big)) {
+        bits = tb.ByteSwap(bits);
+      }
+      return {bits, missing, false};
+    }
+    if (layout.raw_double) return {code, missing, true};
+    return {tb.Add(c_base, code), missing, false};
+  };
+
+  // Wide (>16 physical columns) scalar packed selections outline per-row
+  // on-demand evaluation into a loop-free internal helper so LICM never
+  // hoists 64+ column fields into a loop preheader and spills them to (%rsp).
+  if (!is_packed_edge && layouts.size() > 16U) {
+    // Route wide scalar packed modules through the explicit-SIMD Tier A pass
+    // pipeline (no SLPVectorizer), preventing SLP from building a `<32 x i1>`
+    // error reduction across all 32 outlined null-bit calls and spilling them.
+    b.Program().is_explicit_simd = true;
+    // Outlined `PreserveMost` null-bit reader keeps the wide per-row evaluator
+    // a single straight-line basic block (zero 32-diamond CFG -> zero
+    // live-range explosion and near-zero (%rsp) spills).
+    LambSsaBuilder nb("tinylamb_packed_null_bit", SsaType::Bool(),
+                      "tinylamb.stage");
+    const uint8_t n_in = nb.AddAliasDomain("in", /*readonly=*/true);
+    nb.Program().is_internal = true;
+    nb.Program().no_inline = true;
+    nb.Program().preserve_most = true;
+    nb.Program().fn_mem_mode = 5U;
+    nb.Program().no_sync_no_free = true;
+    const SsaValueId n_cols = nb.AddParam(SsaParam{
+        .type = SsaType::Ptr(n_in), .readonly = true, .nocapture = true});
+    const SsaValueId n_off = nb.AddParam(SsaParam{.type = SsaType::I64()});
+    const SsaValueId n_lane = nb.AddParam(SsaParam{.type = SsaType::I64()});
+    const SsaValueId n_col = nb.Gep(n_cols, n_off, 1);
+    const SsaValueId n_ptr =
+        nb.DescLoad(n_col, offsetof(Column, nulls), SsaType::Ptr(n_in));
+    const SsaValueId n_bit = EmitIfElse1(
+        nb, nb.IsNullPtr(n_ptr), "nulls", SsaType::Bool(),
+        [&] { return nb.ConstBool(false); },
+        [&]() -> SsaValueId {
+          const SsaValueId noff = nb.ZExt(
+              nb.DescLoad(n_col, offsetof(Column, null_offset), SsaType::U32()),
+              SsaType::I64());
+          const SsaValueId bit_idx = nb.Add(noff, n_lane);
+          if constexpr (std::endian::native == std::endian::little) {
+            const SsaValueId byte = nb.LoadAt(
+                n_ptr, nb.LShr(bit_idx, nb.ConstI64(3)), SsaType::U8());
+            const SsaValueId sh =
+                nb.Trunc(nb.And(bit_idx, nb.ConstI64(7)), SsaType::U8());
+            return nb.ICmp(SsaCmpPred::kNe,
+                           nb.And(nb.LShr(byte, sh), nb.ConstU8(1)),
+                           nb.ConstU8(0));
+          } else {
+            const SsaValueId word = nb.LoadAt(
+                n_ptr, nb.LShr(bit_idx, nb.ConstI64(6)), SsaType::I64());
+            return nb.ICmp(
+                SsaCmpPred::kNe,
+                nb.And(nb.LShr(word, nb.And(bit_idx, nb.ConstI64(63))),
+                       nb.ConstI64(1)),
+                nb.ConstI64(0));
+          }
+        });
+    nb.Return(n_bit);
+    const uint32_t null_fn_idx = b.AddHelper(std::move(nb).Finish());
+
+    LambSsaBuilder rb("tinylamb_scalar_stage_wide_row", SsaType::I64(),
+                      "tinylamb.stage");
+    const uint8_t r_in = rb.AddAliasDomain("in", /*readonly=*/true);
+    rb.Program().is_internal = true;
+    rb.Program().no_inline = true;
+    if (!any_call) {
+      rb.Program().fn_mem_mode = 5U;
+      rb.Program().no_sync_no_free = true;
+    }
+    const SsaValueId r_cols = rb.AddParam(SsaParam{
+        .type = SsaType::Ptr(r_in), .readonly = true, .nocapture = true});
+    const SsaValueId r_lits =
+        rb.AddParam(SsaParam{.type = SsaType::Ptr(r_in),
+                             .readonly = true,
+                             .nocapture = !has_slice_lit});
+    const SsaValueId r_lane = rb.AddParam(SsaParam{.type = SsaType::I64()});
+    const SsaValueId rz64 = rb.ConstI64(0);
+    const SsaValueId rone64 = rb.ConstI64(1);
+    const SsaValueId rbfalse = rb.ConstBool(false);
+    const SsaValueId r_bail = rb.ConstI64(2);
+    SsaExprEnv renv{rb};
+    renv.in_alias = r_in;
+    renv.arena_alias = 0;
+    renv.arena_val = renv.NullPtr(0);
+    renv.bail_ret = r_bail;
+    renv.deopt_ret = r_bail;
+    renv.use_opt_facts = use_opt_facts;
+    renv.simd_width = 0U;
+    renv.total_in_sets = total_in_sets;
+    renv.inline_like_desc = total_likes <= 1U;
+    renv.inline_str_cmp = total_str_cmps <= 2U;
+    const SsaValueId r_flits = filter_req.query ? r_lits : kInvalidSsaValue;
+    const auto r_imm = renv.InitImmStrGlobals(filter);
+    const auto r_num = renv.InitHoistedNumLits(filter, r_flits);
+    const auto r_der = renv.InitDerived(filter, r_flits);
+    const auto r_cache = renv.PrecomputeScalar(
+        filter, r_flits, use_opt_facts ? &filter_opt : nullptr);
+    SsaValueId r_err = rbfalse;
+    const auto r_pass = renv.EvaluateScalar({
+        .program = filter,
+        .cols = {},
+        .literals = r_flits,
+        .derived = r_der,
+        .imm_str_globals = r_imm,
+        .hoisted_num_lits = r_num,
+        .physical = r_lane,
+        .cached = r_cache,
+        .decode_packed_col = [&](uint8_t i, SsaValueId* inv_io) -> SsaExprLane {
+          const auto& layout = layouts[i];
+          const auto byte_off =
+              static_cast<uint32_t>(size_t{i} * sizeof(Column));
+          const std::array<SsaValueId, 3> nargs{
+              r_cols, rb.ConstI64(static_cast<int64_t>(byte_off)), r_lane};
+          const SsaValueId missing =
+              rb.CallInternal(null_fn_idx, nargs, SsaType::Bool(), false);
+          SsaValueId code = rz64;
+          if (layout.bits > 0) {
+            const SsaValueId c_codes = rb.DescLoad(
+                r_cols, byte_off + offsetof(Column, codes), SsaType::Ptr(r_in));
+            const SsaValueId c_first =
+                rb.ZExt(rb.DescLoad(r_cols, byte_off + offsetof(Column, first),
+                                    SsaType::U32()),
+                        SsaType::I64());
+            const SsaValueId c_bytes = rb.DescLoad(
+                r_cols, byte_off + offsetof(Column, bytes), SsaType::I64());
+            const SsaValueId last =
+                !layout.fastlanes ? rb.Sub(c_bytes, rone64) : rz64;
+            code = rb.BitUnpack(c_codes, rb.Add(c_first, r_lane), c_bytes, last,
+                                layout.bits, layout.msb_first,
+                                /*bounds_checked=*/true, layout.fastlanes);
+          }
+          if (layout.dictionary) {
+            const SsaValueId c_entries =
+                rb.DescLoad(r_cols, byte_off + offsetof(Column, entries),
+                            SsaType::Ptr(r_in));
+            const SsaValueId c_base = rb.DescLoad(
+                r_cols, byte_off + offsetof(Column, base), SsaType::I64());
+            if (*inv_io == kInvalidSsaValue) *inv_io = rbfalse;
+            const SsaValueId ok = rb.ICmp(SsaCmpPred::kULt, code, c_base);
+            *inv_io =
+                renv.Bor(*inv_io, renv.Band(renv.Bnot(missing), renv.Bnot(ok)));
+            SsaValueId bits = rb.LoadAt(c_entries, rb.Select(ok, code, rz64),
+                                        SsaType::I64(), 1);
+            if (layout.msb_first != (std::endian::native == std::endian::big)) {
+              bits = rb.ByteSwap(bits);
+            }
+            return {bits, missing, false};
+          }
+          if (layout.raw_double) return {code, missing, true};
+          const SsaValueId c_base = rb.DescLoad(
+              r_cols, byte_off + offsetof(Column, base), SsaType::I64());
+          return {rb.Add(c_base, code), missing, false};
+        },
+        .input_columns = input_columns,
+        .err_io = sink_errors ? &r_err : nullptr,
+        .assume_nonnull = false,
+        .opt = use_opt_facts ? &filter_opt : nullptr,
+    });
+    const auto& rt = r_pass.back().value;
+    const SsaValueId r_keep = renv.Band(
+        renv.Bnot(rt.is_null), rb.ICmp(SsaCmpPred::kNe, rt.bits, rz64));
+    const SsaValueId r_code =
+        sink_errors
+            ? rb.Or(rb.ZExt(r_keep, SsaType::I64()),
+                    rb.Shl(rb.ZExt(r_err, SsaType::I64()), rb.ConstI64(1)))
+            : rb.ZExt(r_keep, SsaType::I64());
+    rb.Return(r_code);
+    const uint32_t row_fn_idx = b.AddHelper(std::move(rb).Finish());
+
+    std::vector<SsaValueId> winits{z64};
+    if (sink_errors) winits.push_back(bfalse);
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "scalar_stage", z64,
+                          count_arg, winits, 1, 0, 0, /*nuw_step=*/true,
+                          /*disable_vec_unroll=*/true);
+    const std::array<SsaValueId, 3> rargs{cols_arg, lits_arg, lp.iv};
+    const SsaValueId rc =
+        b.CallInternal(row_fn_idx, rargs, SsaType::I64(), false);
+    const SsaValueId row_err =
+        b.ICmp(SsaCmpPred::kNe, b.And(rc, b.ConstI64(2)), z64);
+    if (!sink_errors) EmitBailIf(b, row_err, bail_ret);
+    b.StoreAt(logical_rows_arg, lp.carried[0], b.Trunc(lp.iv, SsaType::I32()),
+              alignof(uint32_t));
+    const SsaValueId ncur =
+        b.Add(lp.carried[0], b.And(rc, one64), SsaCheckMode::kNuw);
+    std::vector<SsaValueId> wnxt{ncur};
+    if (sink_errors) wnxt.push_back(senv.Bor(lp.carried[1], row_err));
+    const auto wend = b.EndLoop(lp, wnxt);
+    if (sink_errors) EmitBailIf(b, wend[1], bail_ret);
+    b.Return(wend[0]);
+    return std::move(b).Finish();
+  }
+
+  auto emit_scalar_packed_loop =
+      [&](SsaValueId begin_v, SsaValueId end_v,
+          span<const SsaValueId> loop_inits, const std::string& tag,
+          bool bounds_checked, bool disable_vec_unroll,
+          bool packed_all_nonnull) -> std::vector<SsaValueId> {
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, tag, begin_v, end_v, loop_inits, 1,
+                    0, 0, /*nuw_step=*/true, disable_vec_unroll);
+    const SsaValueId lane = lp.iv;
+    const SsaValueId cursor = lp.carried[0];
+    const SsaValueId err_acc = sink_errors ? lp.carried[1] : kInvalidSsaValue;
+
+    SsaValueId filter_err = bfalse;
+    const auto passing = senv.EvaluateScalar({
+        .program = filter,
+        .cols = {},
+        .literals = filter_literals,
+        .derived = filter_derived,
+        .imm_str_globals = filter_imm_str_globals,
+        .hoisted_num_lits = filter_hoisted_num_lits,
+        .physical = lane,
+        .cached = filter_cache,
+        .decode_packed_col = [&](uint8_t cidx, SsaValueId* inv_io) {
+          return decode_one_packed_col(b, senv, cols_arg, lane, cidx,
+                                       bounds_checked, packed_all_nonnull,
+                                       lazy_packed_cols, inv_io);
+        },
+        .input_columns = input_columns,
+        .err_io = sink_errors ? &filter_err : nullptr,
+        .assume_nonnull = false,
+        .opt = use_opt_facts ? &filter_opt : nullptr,
+    });
+    const auto& test = passing.back().value;
+    const SsaValueId keep = senv.Band(senv.Bnot(test.is_null),
+                                      b.ICmp(SsaCmpPred::kNe, test.bits, z64));
+    b.StoreAt(logical_rows_arg, cursor, b.Trunc(lane, SsaType::I32()),
+              alignof(uint32_t));
+    const SsaValueId next_cursor =
+        b.Add(cursor, b.ZExt(keep, SsaType::I64()), SsaCheckMode::kNuw);
+    std::vector<SsaValueId> next_st{next_cursor};
+    if (sink_errors) next_st.push_back(senv.Bor(err_acc, filter_err));
+    return b.EndLoop(lp, next_st);
+  };
+
+  auto emit_packed_loop =
+      [&](SsaValueId begin_v, SsaValueId end_v,
+          span<const SsaValueId> loop_inits, const std::string& tag,
+          bool bounds_checked,
+          bool disable_vec_unroll) -> std::vector<SsaValueId> {
+    if (is_packed_edge || layouts.size() > 16U) {
+      return emit_scalar_packed_loop(begin_v, end_v, loop_inits, tag,
+                                     bounds_checked, disable_vec_unroll,
+                                     /*packed_all_nonnull=*/false);
+    }
+    SsaValueId all_pk_nn = btrue;
+    for (size_t i = 0; i < layouts.size(); ++i) {
+      const SsaValueId nptr = lazy_packed_cols
+                                  ? read_packed_field(SsaType::Ptr(in_a), i, 1)
+                                  : columns[i].nulls;
+      all_pk_nn = senv.Band(all_pk_nn, b.IsNullPtr(nptr));
+    }
+    auto ih =
+        b.BeginIf(tag + ".nn", all_pk_nn, state_tys, SsaBranchHint::kLikely);
+    const auto nn_end = emit_scalar_packed_loop(
+        begin_v, end_v, loop_inits, tag + ".nn", bounds_checked,
+        disable_vec_unroll, /*packed_all_nonnull=*/true);
+    b.BeginElse(ih, nn_end);
+    const auto null_end = emit_scalar_packed_loop(
+        begin_v, end_v, loop_inits, tag + ".null", bounds_checked,
+        disable_vec_unroll, /*packed_all_nonnull=*/false);
+    return b.EndIf(ih, null_end);
+  };
+
+  std::vector<SsaValueId> inits{is_packed_edge ? init_cursor_arg : z64};
+  if (sink_errors) inits.push_back(bfalse);
+
+  if (!is_packed_edge && !lazy_packed_cols && unaligned_packed_count > 0) {
+    const SsaValueId safe_end = compute_packed_safe_end();
+    SsaValueId head_end = z64;
+    SsaValueId body_end = safe_end;
+    std::vector<SsaValueId> cur = inits;
+    const uint32_t edge_id = ensure_edge_helper();
+    if (unaligned_packed_count == 1U) {
+      const uint64_t step =
+          8U / std::gcd(8U, unsigned{layouts[single_unaligned_col].bits});
+      const SsaValueId rem = b.And(columns[single_unaligned_col].first,
+                                   b.ConstI64(static_cast<int64_t>(step - 1U)));
+      const SsaValueId need =
+          b.Select(b.ICmp(SsaCmpPred::kEq, rem, z64), z64,
+                   b.Sub(b.ConstI64(static_cast<int64_t>(step)), rem));
+      head_end =
+          b.Select(b.ICmp(SsaCmpPred::kULt, need, safe_end), need, safe_end);
+      body_end = b.Add(head_end,
+                       b.And(b.Sub(safe_end, head_end),
+                             b.ConstI64(static_cast<int64_t>(~(step - 1U)))));
+      cur[0] = EmitIfElse1(
+          b, b.ICmp(SsaCmpPred::kNe, head_end, z64), "packed.head",
+          SsaType::I64(),
+          [&]() -> SsaValueId {
+            const std::array<SsaValueId, 6> hargs{
+                cols_arg, lits_arg, z64, head_end, cur[0], logical_rows_arg};
+            const SsaValueId hc =
+                b.CallInternal(edge_id, hargs, SsaType::I64(), false);
+            EmitBailIf(b, b.ICmp(SsaCmpPred::kEq, hc, bail_ret), bail_ret);
+            return hc;
+          },
+          [&] { return cur[0]; }, SsaBranchHint::kUnlikely);
+    }
+    cur = emit_packed_loop(head_end, body_end, cur, "packed.body",
+                           /*bounds_checked=*/false,
+                           /*disable_vec_unroll=*/false);
+    if (sink_errors) EmitBailIf(b, cur[1], bail_ret);
+    auto tail_if = b.BeginIf("packed.tail.call",
+                             b.ICmp(SsaCmpPred::kULt, body_end, count_arg), {},
+                             SsaBranchHint::kUnlikely);
+    const std::array<SsaValueId, 6> targs{
+        cols_arg, lits_arg, body_end, count_arg, cur[0], logical_rows_arg};
+    b.Return(b.CallInternal(edge_id, targs, SsaType::I64(),
+                            /*tail_call=*/true));
+    (void)b.EndIf(tail_if);
+    b.Return(cur[0]);
+    return std::move(b).Finish();
+  }
+
+  const auto end = emit_packed_loop(
+      is_packed_edge ? start_arg : z64, count_arg, inits,
+      is_packed_edge ? "packed.edge" : "scalar_stage",
+      /*bounds_checked=*/true, /*disable_vec_unroll=*/is_packed_edge);
+  if (sink_errors) EmitBailIf(b, end[1], bail_ret);
+  b.Return(end[0]);
+  return std::move(b).Finish();
+}
+
+}  // namespace
+
+LambSsaProgram BuildPackedSelectionSsa(
+    const LambScalar& filter, span<const JitPackedLayout> layouts,
+    span<const uint8_t> input_columns, const StageProgram& stage_ir,
+    unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
+    LambScalar::Columns frame_columns, bool wp_all_unchecked) {
+  return BuildPackedSelectionSsaImpl(filter, layouts, input_columns, stage_ir,
+                                     simd_width, use_opt_facts, guards,
+                                     frame_columns, wp_all_unchecked,
+                                     /*is_packed_edge=*/false);
 }
 
 }  // namespace jit_detail

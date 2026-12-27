@@ -1768,6 +1768,11 @@ LambSsaProgram BuildReduceStageSsa(
     const StageOptResult* precomputed_filter_opt,
     span<const StageOptResult> precomputed_proj_opts,
     span<const StageAggBinding> reduce_aggs, const StageReduceConfig& cfg);
+LambSsaProgram BuildPackedSelectionSsa(
+    const LambScalar& filter, span<const JitPackedLayout> layouts,
+    span<const uint8_t> input_columns, const StageProgram& stage_ir,
+    unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
+    LambScalar::Columns frame_columns, bool wp_all_unchecked);
 
 class CodegenBuilder {
  public:
@@ -1776,7 +1781,6 @@ class CodegenBuilder {
     kSingleHot = 2,
     kSingleWarm = 3,
     kSingleGen = 4,
-    kPackedEdge = 5,
     kEscapeRegion = 11,
   };
 
@@ -1807,7 +1811,6 @@ class CodegenBuilder {
   }
   void EmitStage(
       span<const LambScalar* const> programs, const LambScalar* filter,
-      span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
       const LambScalar::Dominance& links,
       LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
       unsigned simd_width = 0, bool use_opt_facts = true,
@@ -2326,8 +2329,6 @@ inline uint8_t BitUnpackSafeBytes(uint8_t w) noexcept {
 Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
                        uint8_t w, bool msb_first = false,
                        bool bounds_checked = true, bool fastlanes = false);
-SsaLane EmitDictionaryLookup(IrUnit& u, Val* dict, Val* size, Val* code,
-                             Val* missing, bool big_endian, Val** err_io);
 Val* LaneC(const Val* like, uint64_t v);
 Ty* LaneTy(const Val* like, Ty* elem);
 Val* LaneB(const Val* like, bool v);

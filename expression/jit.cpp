@@ -2238,9 +2238,11 @@ OptK JitInt64Kernels::Impl::Compile(
          has_in_set || has_like_op) &&
         !is_reduce && simd_stage_ok) ||
        region_plan.has_call_escape);
-  // Only explicit <W x T> SIMD stages and fused grouped-agg stages use the
-  // lean Tier A pipeline; non-SIMD scalar loops need Tier B (O2).
-  const bool lean_stage = want_simd || is_fused_grouped;
+  // Only explicit <W x T> SIMD stages, fused grouped-agg stages, and wide
+  // scalar packed selections (>12 columns) use the lean Tier A pipeline;
+  // other non-SIMD scalar loops use Tier B (O2).
+  const bool lean_stage =
+      want_simd || is_fused_grouped || layouts.size() > kMaxPackedSimdCols;
   const auto tier = ResolveJitCompileTier(lean_stage ? JitCompileTier::kTierA
                                                      : JitCompileTier::kTierB);
   const uint16_t prefer_w = PreferJitVectorWidth();
@@ -3084,16 +3086,14 @@ OptK JitInt64Kernels::Impl::Compile(
           impl->recipe = std::move(rec);
         } else {
           const auto sym = "tinylamb_scalar_stage";
-          IrUnit unit(sym);
-          CodegenBuilder(unit).EmitStage(
-              programs, filter, layouts, input_columns, links, decimal_inputs,
-              *stage_ir, simd_width, use_opt_facts,
+          auto prog = BuildPackedSelectionSsa(
+              *filter, layouts, input_columns, *stage_ir, simd_width,
+              use_opt_facts,
               effective_frame_guards.empty() ? nullptr
                                              : &effective_frame_guards[0],
-              columns, CodegenBuilder::StageVariant::kEntry, nullptr,
-              emit_wp_unchecked);
-          ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
-          auto jit = unit.Compile(sym, tier);
+              columns, emit_wp_unchecked);
+          prog.prefer_vec_width = static_cast<uint16_t>(prefer_w);
+          auto jit = CompileLambSsaProgram(prog, tier, sym);
           if (!jit) return nullptr;
           impl->packed_selection = jit->Lookup<PackedFn>(sym);
           if (!impl->packed_selection) return nullptr;
@@ -4414,7 +4414,7 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
   auto compile_mod = [&]() -> CompiledModPtr {
     IrUnit unit(dump_tag);
     CodegenBuilder(unit).EmitStage(
-        progs, flt, {}, {}, r.links, r.decimal_spans, r.stage_ir, v_simd_w,
+        progs, flt, r.links, r.decimal_spans, r.stage_ir, v_simd_w,
         r.use_opt_facts, nullptr, {}, sv, nullptr, eff_wp, flt_opt, eff_p_opts,
         shape_specs, 0ULL, false, false, false, r.decimal_outputs);
     ApplyPreferVectorWidth(*unit.mod, v_tier, r.prefer_vector_width);

@@ -1197,8 +1197,16 @@ class LambSsaEmitter {
             }
           }
           llvm::Value* ext = u.b.CreateZExtOrTrunc(codes, out_ty);
-          vals[id] = u.Add(splat_elem(V(base_id)),
-                           u.Mul(ext, splat_elem(V(stride_id))));
+          llvm::Value* stride_v = V(stride_id);
+          const auto* sci = llvm::dyn_cast<llvm::ConstantInt>(stride_v);
+          llvm::Value* scaled = (sci != nullptr && sci->isOne())
+                                    ? ext
+                                    : u.Mul(ext, splat_elem(stride_v));
+          llvm::Value* base_v = V(base_id);
+          const auto* bci = llvm::dyn_cast<llvm::ConstantInt>(base_v);
+          vals[id] = (bci != nullptr && bci->isZero())
+                         ? scaled
+                         : u.Add(splat_elem(base_v), scaled);
           break;
         }
         case SsaOp::kBitUnpack: {

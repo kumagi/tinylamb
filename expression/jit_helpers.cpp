@@ -132,15 +132,6 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
                   : u.LShr(word, bit_off);
   return u.And(sh, u.I64((uint64_t{1} << w) - 1ULL));
 }
-SsaLane EmitDictionaryLookup(IrUnit& u, Val* dict, Val* size, Val* code,
-                             Val* missing, bool big_endian, Val** err_io) {
-  Val* ok = u.Ult(code, size);
-  *err_io = u.Or(*err_io, u.And(u.Not(missing), u.Not(ok)));
-  Val* bits = u.LoadAt(u.i64, dict, u.Sel(ok, code, u.I64(0)), 1);
-  if (big_endian != (std::endian::native == std::endian::big))
-    bits = u.b.CreateCall(u.Intrinsic(Intr::bswap, {u.i64}), {bits});
-  return {bits, missing};
-}
 // U4d operator core: every helper derives its integer, mask, and constant types
 // from its operands, so one definition lowers a scalar lane, `<W x i64>`, and
 // narrow `<W x i8/i16/i32>` groups alike.

@@ -159,7 +159,6 @@ vector<IsomorphicRoots> GroupIsomorphicRoots(const LambScalar& prog,
 
 void CodegenBuilder::EmitStage(
     span<const LambScalar* const> programs, const LambScalar* filter,
-    span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
     const LambScalar::Dominance& links,
     LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
     unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
@@ -181,23 +180,21 @@ void CodegenBuilder::EmitStage(
     }
     return std::nullopt;
   };
-  const bool packed = !layouts.empty();
   const bool is_single_hot = variant == StageVariant::kSingleHot;
   const bool is_single_warm = variant == StageVariant::kSingleWarm;
   const bool is_single_gen = variant == StageVariant::kSingleGen;
-  const bool is_packed_edge = variant == StageVariant::kPackedEdge;
   const bool is_escape_region = variant == StageVariant::kEscapeRegion;
   const size_t filter_offset = filter ? 1U : 0U;
   const size_t output_count = StageOutputCount(programs);
   const StageRegionExecPlan region_plan =
-      is_escape_region ? StageRegionExecPlan{}
-                       : BuildStageRegionExecPlan(
-                             stage_ir, filter, programs, decimal_inputs,
-                             /*allow_speculative_slice=*/true,
-                             /*is_reduce=*/false, packed, decimal_outputs);
-  const bool use_call_escape_split = !is_escape_region && !packed &&
-                                     simd_width >= 2U &&
-                                     region_plan.has_call_escape;
+      is_escape_region
+          ? StageRegionExecPlan{}
+          : BuildStageRegionExecPlan(stage_ir, filter, programs, decimal_inputs,
+                                     /*allow_speculative_slice=*/true,
+                                     /*is_reduce=*/false, /*packed=*/false,
+                                     decimal_outputs);
+  const bool use_call_escape_split =
+      !is_escape_region && simd_width >= 2U && region_plan.has_call_escape;
   const bool restrict_proj0 =
       (is_escape_region && only_roots_mask != 0ULL && programs.size() == 1U) ||
       (use_call_escape_split && programs.size() == 1U);
@@ -267,29 +264,17 @@ void CodegenBuilder::EmitStage(
                                            LambScalar::SliceInput(inst.type);
                                   });
   };
-  vector<unsigned> outer_nc;
-  if (packed) {
-    outer_nc = {0, 3};
-    if (!has_slice_literal(filter)) outer_nc.push_back(1);
-  } else {
-    outer_nc = {0, 1, 3, 5, 6};
-    if (!has_slice_literal(filter)) outer_nc.push_back(4);
-  }
+  vector<unsigned> outer_nc = {0, 1, 3, 5, 6};
+  if (!has_slice_literal(filter)) outer_nc.push_back(4);
   LFn* outer = precreated_outer;
   if (outer == nullptr) {
-    if (packed) {
-      outer = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr},
-                         "tinylamb_scalar_stage", LFn::ExternalLinkage, {3},
-                         {0, 1}, {3}, outer_nc);
-    } else {
-      const char* stage_sym = is_single_warm
-                                  ? "tinylamb_scalar_stage_warm"
-                                  : (is_single_gen ? "tinylamb_scalar_stage_gen"
-                                                   : "tinylamb_scalar_stage");
-      outer = u.CreateFn(
-          u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr}, stage_sym,
-          LFn::ExternalLinkage, {5, 6}, {0, 1, 3, 4}, {5}, outer_nc);
-    }
+    const char* stage_sym = is_single_warm
+                                ? "tinylamb_scalar_stage_warm"
+                                : (is_single_gen ? "tinylamb_scalar_stage_gen"
+                                                 : "tinylamb_scalar_stage");
+    outer = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
+                       stage_sym, LFn::ExternalLinkage, {5, 6}, {0, 1, 3, 4},
+                       {5}, outer_nc);
     outer->addFnAttr(Attr::NoUnwind);
     outer->addFnAttr(Attr::WillReturn);
   }
@@ -406,7 +391,7 @@ void CodegenBuilder::EmitStage(
   // via `inputs_base` instead of hoisting many pointers into `entry` and
   // spilling them to `(%rsp)`.
   const bool defer_in_ptrs =
-      !packed && simd_width == 0 &&
+      simd_width == 0 &&
       (total_in_cols >= 5U || (any_call && total_in_cols >= 2U) ||
        (filter != nullptr && output_count >= 2U));
   // Hoist Input {values, nulls} descriptors once in the outer entry block when
@@ -451,30 +436,23 @@ void CodegenBuilder::EmitStage(
     }
     return cols;
   };
-  Val* count_arg = is_packed_edge ? outer->getArg(3) : outer->getArg(2);
-  Val* start_arg = is_packed_edge ? outer->getArg(2) : nullptr;
-  Val* init_cursor_arg = is_packed_edge ? outer->getArg(4) : nullptr;
-  LFn* packed_edge_fn = nullptr;
+  Val* count_arg = outer->getArg(2);
   LFn* escape_fn = nullptr;
   bool escape_elide_nulls_for_child = false;
   Val* selection_arg =
-      (!packed && (is_single_gen || (is_escape_region && escape_has_selection)))
+      (is_single_gen || (is_escape_region && escape_has_selection))
           ? static_cast<Val*>(outer->getArg(1))
           : nullptr;
   Val* logical_rows_arg =
-      is_packed_edge
-          ? static_cast<Val*>(outer->getArg(5))
-          : (filter ? static_cast<Val*>(outer->getArg(packed ? 3 : 5))
-                    : nullptr);
-  Val* arena_arg = (!packed && any_call) ? outer->getArg(6) : nullptr;
+      filter ? static_cast<Val*>(outer->getArg(5)) : nullptr;
+  Val* arena_arg = any_call ? outer->getArg(6) : nullptr;
   Val* filter_literals = (filter && filter->RequiredBindings().query)
-                             ? static_cast<Val*>(outer->getArg(packed ? 1 : 4))
+                             ? static_cast<Val*>(outer->getArg(4))
                              : nullptr;
   auto filter_cols =
-      (filter && !packed)
-          ? load_inputs(*filter, static_cast<Val*>(outer->getArg(3)), {},
-                        frame_decimals(0))
-          : vector<InputBinding>{};
+      filter ? load_inputs(*filter, static_cast<Val*>(outer->getArg(3)), {},
+                           frame_decimals(0))
+             : vector<InputBinding>{};
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
   static_assert(sizeof(Output) == 4 * sizeof(void*) &&
@@ -501,9 +479,9 @@ void CodegenBuilder::EmitStage(
   vector<Binding> bindings;
   // Defer output descriptor pointer loads when a scalar stage has enough
   // outputs to spill them into `(%rsp)` if hoisted in `entry`.
-  const bool defer_out_ptrs = !packed && simd_width == 0 &&
-                              ((any_call && !active_out_slots.empty()) ||
-                               active_out_slots.size() >= 4U);
+  const bool defer_out_ptrs =
+      simd_width == 0 && ((any_call && !active_out_slots.empty()) ||
+                          active_out_slots.size() >= 4U);
   bindings.reserve(output_count);
   for (size_t i = 0; i < output_count; ++i) {
     auto field = [&](size_t slot) {
@@ -553,60 +531,6 @@ void CodegenBuilder::EmitStage(
                         .nulls = out_nulls,
                         .output_idx = i});
   }
-  using Column = JitInt64Kernels::Impl::PackedColumn;
-  static_assert(sizeof(Column) == 48 && offsetof(Column, nulls) == 8 &&
-                offsetof(Column, entries) == 16 &&
-                offsetof(Column, base) == 24 && offsetof(Column, first) == 32 &&
-                offsetof(Column, null_offset) == 36 &&
-                offsetof(Column, bytes) == 40);
-  struct PackedBinding {
-    Val *codes{}, *nulls{}, *entries{}, *base{}, *first{}, *bytes{};
-  };
-  auto read_packed_field = [&](Ty* type, size_t i, size_t slot) {
-    return u.LoadAt(type, outer->getArg(0), u.I64(6 * i + slot));
-  };
-  auto read_packed_u32 = [&](size_t i, size_t sub) {
-    return u.LoadAt(u.i32, outer->getArg(0), u.I64(12 * i + sub));
-  };
-  // Loaded lazily inside non-null branches so `null_offset` never consumes a
-  // live GPR across packed SIMD loops.
-  auto read_packed_null_offset = [&](size_t i) -> Val* {
-    return u.Z64(read_packed_u32(i, 9));
-  };
-  const bool any_fastlanes_packed =
-      std::any_of(layouts.begin(), layouts.end(), [](const JitPackedLayout& l) {
-        return l.fastlanes && l.bits != 32 && l.bits != 64;
-      });
-  // Wide packed selections (>4 columns, up to 32) and SIMD packed selections
-  // with >1 column or sub-word FastLanes unpack (which needs 3 extra address
-  // GPRs per step) read descriptors lazily from `outer->getArg(0)` (already
-  // kept live for the `packed_edge_fn` tail call) so `DisableFnLoopLicm` keeps
-  // `codes`/`nulls` folded against `arg0` instead of hoisting and immediately
-  // spilling them to `(%rsp)`.
-  const bool lazy_packed_cols =
-      packed &&
-      (layouts.size() > 4U ||
-       (simd_width >= 2U && (layouts.size() > 1U || any_fastlanes_packed)));
-  array<PackedBinding, kMaxJitCols> columns{};
-  auto read_packed_col = [&](size_t i) {
-    const auto& layout = layouts[i];
-    PackedBinding col{};
-    if (layout.bits > 0) {
-      col.codes = read_packed_field(u.ptr, i, 0);
-      col.first = u.Z64(read_packed_u32(i, 8));
-      col.bytes = read_packed_field(u.i64, i, 5);
-    }
-    col.nulls = read_packed_field(u.ptr, i, 1);
-    if (layout.dictionary) col.entries = read_packed_field(u.ptr, i, 2);
-    if (layout.dictionary || !layout.raw_double) {
-      col.base = read_packed_field(u.i64, i, 3);
-    }
-    return col;
-  };
-  if (!lazy_packed_cols) {
-    for (size_t i = 0; i < layouts.size(); ++i) columns[i] = read_packed_col(i);
-  }
-
   const bool sink_errors = !is_escape_region && stage_ir.CanSinkErrors();
   // L18 + S8: RunStage checks query-scoped derived-descriptor `err_tag` (and
   // `kDivMagicI64` special-divisor / null `kInSetDesc`) and routes to
@@ -627,66 +551,52 @@ void CodegenBuilder::EmitStage(
   const bool has_s8_derived =
       prog_has_s8_derived(filter) ||
       std::any_of(programs.begin(), programs.end(), prog_has_s8_derived);
-  const bool s8_hoist =
-      !is_escape_region && !packed && use_opt_facts && has_s8_derived;
+  const bool s8_hoist = !is_escape_region && use_opt_facts && has_s8_derived;
   const bool derived_err_free = s8_hoist && (is_single_hot || is_single_warm);
   const bool dm_normal_only = derived_err_free && simd_width >= 2U;
 
   // M11: attach proven nonnull/align/dereferenceable directly to `outer`'s
   // ExternalLinkage parameters (never to internal helpers where DAE/inlining
-  // could drop them). RunStage and RunPackedSelection return early on
-  // count == 0 and validate these pointers at the boundary.
+  // could drop them). RunStage returns early on count == 0 and validates these
+  // pointers at the boundary.
   outer->addParamAttr(2, Attr::NoUndef);
   if (outer->hasExternalLinkage()) {
     using jit_detail::SetParamNonNullAlignDeref;
     const auto filter_req =
         filter ? filter->RequiredBindings() : LambScalar::Bindings{};
-    if (packed) {
-      if (!layouts.empty()) {
-        SetParamNonNullAlignDeref(outer, 0, alignof(Column),
-                                  sizeof(Column) * layouts.size());
+    if (output_count > 0) {
+      if (defer_out_ptrs && (output_count >= 4U || any_call)) {
+        // Omit `dereferenceable` on wide deferred-output descriptors so LICM
+        // does not hoist every output's `values`/`nulls` pointer into entry
+        // and spill them across L19 slices.
+        outer->addParamAttr(0, Attr::NonNull);
+        outer->addParamAttr(
+            0, Attr::getWithAlignment(*u.ctx, llvm::Align(alignof(Output))));
+      } else {
+        SetParamNonNullAlignDeref(outer, 0, alignof(Output),
+                                  sizeof(Output) * output_count);
       }
-      if (filter_req.query) {
-        SetParamNonNullAlignDeref(outer, 1, alignof(int64_t), sizeof(int64_t));
-      }
-      SetParamNonNullAlignDeref(outer, 3, alignof(uint32_t), sizeof(uint32_t));
-    } else {
-      if (output_count > 0) {
-        if (defer_out_ptrs && (output_count >= 4U || any_call)) {
-          // Omit `dereferenceable` on wide deferred-output descriptors so LICM
-          // does not hoist every output's `values`/`nulls` pointer into entry
-          // and spill them across L19 slices.
-          outer->addParamAttr(0, Attr::NonNull);
-          outer->addParamAttr(
-              0, Attr::getWithAlignment(*u.ctx, llvm::Align(alignof(Output))));
-        } else {
-          SetParamNonNullAlignDeref(outer, 0, alignof(Output),
-                                    sizeof(Output) * output_count);
-        }
-      }
-      if (is_single_gen) {
-        SetParamNonNullAlignDeref(outer, 1, alignof(uint32_t),
-                                  sizeof(uint32_t));
-      }
-      if (filter_req.row) {
-        SetParamNonNullAlignDeref(outer, 3, alignof(LambScalar::Input),
-                                  sizeof(LambScalar::Input));
-      }
-      if (filter_req.query) {
-        SetParamNonNullAlignDeref(outer, 4, alignof(int64_t), sizeof(int64_t));
-      }
-      if (filter) {
-        SetParamNonNullAlignDeref(outer, 5, alignof(uint32_t),
-                                  sizeof(uint32_t));
-      }
-      const bool needs_arena =
-          (filter && filter->NeedsArena()) ||
-          std::any_of(programs.begin(), programs.end(),
-                      [](const LambScalar* p) { return p && p->NeedsArena(); });
-      if (needs_arena) {
-        SetParamNonNullAlignDeref(outer, 6, alignof(LambStageArena),
-                                  sizeof(LambStageArena));
-      }
+    }
+    if (is_single_gen) {
+      SetParamNonNullAlignDeref(outer, 1, alignof(uint32_t), sizeof(uint32_t));
+    }
+    if (filter_req.row) {
+      SetParamNonNullAlignDeref(outer, 3, alignof(LambScalar::Input),
+                                sizeof(LambScalar::Input));
+    }
+    if (filter_req.query) {
+      SetParamNonNullAlignDeref(outer, 4, alignof(int64_t), sizeof(int64_t));
+    }
+    if (filter) {
+      SetParamNonNullAlignDeref(outer, 5, alignof(uint32_t), sizeof(uint32_t));
+    }
+    const bool needs_arena =
+        (filter && filter->NeedsArena()) ||
+        std::any_of(programs.begin(), programs.end(),
+                    [](const LambScalar* p) { return p && p->NeedsArena(); });
+    if (needs_arena) {
+      SetParamNonNullAlignDeref(outer, 6, alignof(LambStageArena),
+                                sizeof(LambStageArena));
     }
   }
 
@@ -824,8 +734,7 @@ void CodegenBuilder::EmitStage(
       out_lits[id] = it->second;
     }
   };
-  const bool defer_num_lits =
-      !packed && simd_width == 0 && any_call && defer_in_ptrs;
+  const bool defer_num_lits = simd_width == 0 && any_call && defer_in_ptrs;
   vector<Val*> filter_imm_str_globals;
   vector<HoistedNumLit> filter_hoisted_num_lits;
   if (filter) {
@@ -860,7 +769,7 @@ void CodegenBuilder::EmitStage(
   const bool inline_like_desc = total_likes <= 1U && output_count <= 1U;
   const bool inline_str_cmp = total_str_cmps <= 2U;
   const bool defer_div_magic =
-      !packed && simd_width == 0 && filter != nullptr && defer_in_ptrs;
+      simd_width == 0 && filter != nullptr && defer_in_ptrs;
   auto unpack_div_magic = [&](Val* lits, uint64_t off) -> DerivedBinding {
     Val* w0 = load_in(u.i64, lits, u.I64(off));
     Val* w1 = load_in(u.i64, lits, u.I64(off + 1));
@@ -1007,7 +916,7 @@ void CodegenBuilder::EmitStage(
       proj_opts.assign(precomputed_proj_opts.begin(),
                        precomputed_proj_opts.end());
     } else {
-      AnalyzeStageFrames(filter, programs, packed, input_columns, frame_columns,
+      AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, frame_columns,
                          guards ? span<const StageInputGuards>(guards, 1)
                                 : span<const StageInputGuards>{},
                          wp_all_unchecked, &filter_opt, &proj_opts);
@@ -1028,8 +937,6 @@ void CodegenBuilder::EmitStage(
                       span<Val* const> imm_str_globals,
                       span<const HoistedNumLit> hoisted_num_lits, Val* physical,
                       span<const Checked> cached, span<const uint8_t> hoist,
-                      const SsaLane* decoded = nullptr,
-                      Val* invalid_code = nullptr,
                       span<const Checked> passing = {},
                       span<const uint32_t> sources = {},
                       Val** arena_dirty = nullptr, Val** err_io = nullptr,
@@ -1225,7 +1132,6 @@ void CodegenBuilder::EmitStage(
           u.And(mask_of(values.size()),
                 u.Not(u.Or(missing_arg, u.Or(child_failed, uncaught_error))));
       active = u.And(active, u.Not(runtime_failure));
-      if (invalid_code) active = u.And(active, u.Not(invalid_code));
       return active;
     };
     auto mark_arena_dirty = [&](Val* active) {
@@ -1841,7 +1747,7 @@ void CodegenBuilder::EmitStage(
 
           bool deopt_num_fb = is_num_arith &&
                               (is_single_hot || is_single_warm) && !filter &&
-                              !packed && !is_escape_region;
+                              !is_escape_region;
           if (deopt_num_fb) {
             size_t num_arith_ops = 0;
             for (size_t i = 0; i < program.code.size(); ++i) {
@@ -2037,10 +1943,6 @@ void CodegenBuilder::EmitStage(
       };
       switch (inst.kind) {
         case kInput: {
-          if (decoded) {
-            value = decoded[input_columns[inst.lhs]];
-            break;
-          }
           const auto& in_col = cols[inst.lhs];
           Val* data = in_col.data;
           Val* bitmap = in_col.bitmap;
@@ -3252,8 +3154,7 @@ void CodegenBuilder::EmitStage(
       for (const uint32_t root : program.outputs)
         sql_failed = u.Or(sql_failed, values[root].failed);
     }
-    auto* failed = u.Or(u.Or(runtime_failure, pure_replay), sql_failed);
-    auto* row_failed = invalid_code ? u.Or(failed, invalid_code) : failed;
+    auto* row_failed = u.Or(u.Or(runtime_failure, pure_replay), sql_failed);
     // Sink the error barrier out of the loop only for pure, replayable stages
     // with no fatal runtime_failure channel (S6). Callers discard all output
     // on UINT64_MAX and replay sequentially for exact first-error order.
@@ -3273,10 +3174,10 @@ void CodegenBuilder::EmitStage(
         if (needed[id] == 0U) mask[id] = 0U;
       }
     }
-    return !mask.empty() ? evaluate(program, {}, literals, empty_derived, {},
-                                    {}, nullptr, {}, mask, nullptr, nullptr, {},
-                                    {}, nullptr, nullptr, false, false, opt)
-                         : vector<Checked>{};
+    return !mask.empty()
+               ? evaluate(program, {}, literals, empty_derived, {}, {}, nullptr,
+                          {}, mask, {}, {}, nullptr, nullptr, false, false, opt)
+               : vector<Checked>{};
   };
   const auto filter_cache =
       filter ? precompute(*filter, filter_literals,
@@ -3286,7 +3187,7 @@ void CodegenBuilder::EmitStage(
   // around the loop instead of testing it per row, so a rejecting predicate
   // never leaves an empty induction-only loop behind.
   const bool invariant_filter =
-      !packed && filter != nullptr &&
+      filter != nullptr &&
       filter->InvariantMask().size() == filter->code.size() &&
       filter_cache.back().failed == BFalse(u);
   vector<vector<Checked>> precomputed;
@@ -3302,55 +3203,6 @@ void CodegenBuilder::EmitStage(
                           programs, [](auto* p) { return p->NeedsArena(); })) &&
                      std::ranges::none_of(
                          programs, [](auto* p) { return p->BorrowsOutput(); });
-  array<Val*, kMaxJitCols> packed_last{};
-  size_t unaligned_packed_count = 0;
-  size_t single_unaligned_col = 0;
-  for (size_t i = 0; i < layouts.size(); ++i) {
-    if (layouts[i].bits > 0) {
-      if (!lazy_packed_cols && !layouts[i].fastlanes) {
-        packed_last[i] = u.Sub(columns[i].bytes, u.I64(1));
-      }
-      if (!layouts[i].fastlanes && !IsByteAlignedWidth(layouts[i].bits)) {
-        single_unaligned_col = i;
-        ++unaligned_packed_count;
-      }
-    }
-  }
-  auto compute_packed_safe_end = [&]() -> Val* {
-    Val* safe_end = count_arg;
-    for (size_t i = 0; i < layouts.size(); ++i) {
-      const uint8_t w = layouts[i].bits;
-      if (w == 0 || layouts[i].fastlanes || IsByteAlignedWidth(w)) continue;
-      const uint64_t sb = BitUnpackSafeBytes(w);
-      Val* col_bytes =
-          lazy_packed_cols ? read_packed_field(u.i64, i, 5) : columns[i].bytes;
-      Val* col_first =
-          lazy_packed_cols ? u.Z64(read_packed_u32(i, 8)) : columns[i].first;
-      Val* has_room = u.Ule(u.I64(sb), col_bytes);
-      Val* slack = u.Sel(has_room, u.Sub(col_bytes, u.I64(sb)), u.I64(0));
-      Val* max_bits = u.Add(u.Shl(slack, u.I64(3)), u.I64(7));
-      Val* max_idx = u.b.CreateUDiv(max_bits, u.I64(w));
-      Val* can_start = u.And(has_room, u.Ule(col_first, max_idx));
-      Val* col_safe = u.Sel(
-          can_start, u.Add(u.Sub(max_idx, col_first), u.I64(1)), u.I64(0));
-      safe_end = u.Sel(u.Ult(col_safe, safe_end), col_safe, safe_end);
-    }
-    return safe_end;
-  };
-  auto ensure_packed_edge_fn = [&]() -> LFn* {
-    if (packed_edge_fn != nullptr) return packed_edge_fn;
-    vector<unsigned> edge_nc = {0, 5};
-    if (!has_slice_literal(filter)) edge_nc.push_back(1);
-    packed_edge_fn =
-        u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.i64, u.i64, u.ptr},
-                   "tinylamb_scalar_stage_edge_cold", LFn::InternalLinkage, {5},
-                   {0, 1}, {5}, edge_nc);
-    packed_edge_fn->addFnAttr(Attr::NoInline);
-    packed_edge_fn->addFnAttr(Attr::Cold);
-    packed_edge_fn->addFnAttr(Attr::NoUnwind);
-    packed_edge_fn->addFnAttr(Attr::WillReturn);
-    return packed_edge_fn;
-  };
   auto load_out_word = [&](const Binding& dest, size_t word) -> Val* {
     auto* ld = dest.desc != nullptr
                    ? u.LoadAt(u.ptr, dest.desc, u.I64(word))
@@ -3450,27 +3302,19 @@ void CodegenBuilder::EmitStage(
     // per-row null-word PHIs and `.w64` strip-mining and zero each output null
     // bitmap once after `stage.ok`.
     const bool elide_hot_nulls =
-        is_escape_region ? escape_elide_nulls
-                         : (!filter && assume_nonnull && start_arg == nullptr &&
-                            can_elide_proj_nulls());
+        is_escape_region
+            ? escape_elide_nulls
+            : (!filter && assume_nonnull && can_elide_proj_nulls());
     const bool carry_nw = track_nw && !elide_hot_nulls;
     const size_t nw_count = carry_nw ? loop_out_count : 0;
-    // Keep `.w64` strip-mining only for optimized, dense, call-free,
-    // error-sunk loops where Tier B LoopVectorize can turn the word into an
-    // OR-reduction; on Tier D (O0), helper-calling, early-exit, or
-    // selected-row loops a single flat loop avoids holding `blk`/`blk_end`/`wi`
-    // live across calls or inflating frame spills while remaining strictly
-    // write-only (zero bitmap RMW).
     const bool strip_mine_nw = !filter && carry_nw && is_dense && !any_call &&
-                               sink_errors && use_opt_facts &&
-                               start_arg == nullptr;
+                               sink_errors && use_opt_facts;
     const bool flat_flush_nw = !filter && carry_nw && !strip_mine_nw;
     vector<Val*> inits;
-    if (filter) inits.push_back(init_cursor_arg ? init_cursor_arg : u.I64(0));
+    if (filter) inits.push_back(u.I64(0));
     if (sink_errors) inits.push_back(BFalse(u));
-    auto make_body = [&](bool bounds_checked, Val* blk_base = nullptr,
+    auto make_body = [&](Val* blk_base = nullptr,
                          span<const pair<Val*, Val*>> blk_bm_words = {},
-                         bool packed_all_nonnull = false,
                          span<const size_t> slice_slots = {},
                          span<const uint8_t> slice_needed = {},
                          int split_pass = 0) {
@@ -3487,10 +3331,9 @@ void CodegenBuilder::EmitStage(
       const bool has_slice = !slice_slots.empty();
       const size_t body_nw_count =
           eff_carry_nw ? (has_slice ? slice_slots.size() : nw_count) : 0U;
-      return [&, bounds_checked, blk_base, blk_bm_words, packed_all_nonnull,
-              is_dense, assume_nonnull, eff_filter, eff_proj, eff_carry_nw,
-              eff_flat_flush, eff_nw_base, has_slice, slice_slots, slice_needed,
-              body_nw_count,
+      return [&, blk_base, blk_bm_words, is_dense, assume_nonnull, eff_filter,
+              eff_proj, eff_carry_nw, eff_flat_flush, eff_nw_base, has_slice,
+              slice_slots, slice_needed, body_nw_count,
               split_pass](Val* lane, const auto& state) -> vector<Val*> {
         Val* cursor = eff_filter ? static_cast<Val*>(state[0]) : lane;
         Val* err_acc = sink_errors
@@ -3538,7 +3381,7 @@ void CodegenBuilder::EmitStage(
             const auto values = evaluate(
                 program, out.cols, out.literals, out.derived,
                 out.imm_str_globals, out.hoisted_num_lits, physical,
-                precomputed[i], {}, nullptr, nullptr, passing,
+                precomputed[i], {}, passing,
                 links.sources.empty() ? span<const uint32_t>{}
                                       : span<const uint32_t>{links.sources[i]},
                 dirty_io, err_io, is_dense && split_pass != 2, assume_nonnull,
@@ -3618,72 +3461,11 @@ void CodegenBuilder::EmitStage(
           for (Val* w : next_nw) ret.push_back(w);
           return ret;
         }
-        array<SsaLane, kMaxJitCols> decoded;
-        Val* invalid_code = nullptr;
-        // Reconstruct each physical column once, including repeated references.
-        for (size_t i = 0; i < layouts.size(); ++i) {
-          const PackedBinding col =
-              lazy_packed_cols ? read_packed_col(i) : columns[i];
-          const auto& layout = layouts[i];
-          Val* last = nullptr;
-          if (bounds_checked && layout.bits > 0 && !layout.fastlanes) {
-            last =
-                lazy_packed_cols ? u.Sub(col.bytes, u.I64(1)) : packed_last[i];
-          }
-          Val* code =
-              layout.bits == 0
-                  ? u.I64(0)
-                  : EmitBitUnpackCode(u, col.codes, u.Add(col.first, lane),
-                                      bounds_checked ? col.bytes : nullptr,
-                                      last, layout.bits, layout.msb_first,
-                                      bounds_checked, layout.fastlanes);
-          auto* missing =
-              packed_all_nonnull
-                  ? static_cast<Val*>(BFalse(u))
-                  : u.IfElse(
-                        IsNullP(u, col.nulls), "nulls",
-                        [&] { return BFalse(u); },
-                        [&] {
-                          Val* bit_idx =
-                              u.Add(read_packed_null_offset(i), lane);
-                          if constexpr (std::endian::native ==
-                                        std::endian::little) {
-                            // RunPackedSelection pre-shifted `col.nulls` by
-                            // `null_offset >> 3` and reduced `null_offset` to
-                            // `[0, 7]`.
-                            Val* byte = load_in(u.i8, col.nulls,
-                                                u.LShr(bit_idx, u.I64(3)),
-                                                /*inbounds=*/true);
-                            Val* sh = Trunc(u, u.And(bit_idx, u.I64(7)), u.i8);
-                            return u.Ne(u.And(u.LShr(byte, sh), I8(u, 1)),
-                                        I8(u, 0));
-                          } else {
-                            Val* word = load_in(u.i64, col.nulls,
-                                                u.LShr(bit_idx, u.I64(6)),
-                                                /*inbounds=*/true);
-                            return u.Ne(
-                                u.And(u.LShr(word, u.And(bit_idx, u.I64(63))),
-                                      u.I64(1)),
-                                u.I64(0));
-                          }
-                        });
-          if (layout.dictionary) {
-            if (!invalid_code) invalid_code = BFalse(u);
-            decoded[i] =
-                EmitDictionaryLookup(u, col.entries, col.base, code, missing,
-                                     layout.msb_first, &invalid_code);
-          } else if (layout.raw_double) {
-            decoded[i] = {code, missing, true};
-          } else {
-            decoded[i] = {u.Add(col.base, code), missing};
-          }
-        }
         Val* filter_err = BFalse(u);
         passing =
             evaluate(*filter, filter_cols, filter_literals, filter_derived,
                      filter_imm_str_globals, filter_hoisted_num_lits, physical,
-                     filter_cache, {}, packed ? decoded.data() : nullptr,
-                     invalid_code, {}, {}, reuse ? &lane_dirty : nullptr,
+                     filter_cache, {}, {}, {}, reuse ? &lane_dirty : nullptr,
                      sink_errors ? &filter_err : nullptr, is_dense,
                      assume_nonnull, use_opt_facts ? &filter_opt : nullptr);
         auto test = passing.back().value;
@@ -3747,100 +3529,8 @@ void CodegenBuilder::EmitStage(
         return ret;
       };
     };
-    auto emit_packed_loop = [&](Val* begin_val, Val* end_val,
-                                const vector<Val*>& loop_inits,
-                                const string& tag, bool bounds_checked,
-                                bool disable_vec_unroll) -> vector<Val*> {
-      if (is_packed_edge || layouts.size() > 16) {
-        return EmitLoopRegion<1U>(fn, begin_val, end_val, loop_inits, tag,
-                                  make_body(bounds_checked), /*nuw_step=*/true,
-                                  disable_vec_unroll);
-      }
-      // Check all column null pointers once in the prologue so all-nonnull
-      // scalar packed loops skip per-row `col.nulls == nullptr` checks even
-      // under `DisableFnLoopLicm`.
-      Val* all_pk_nn = BTrue(u);
-      for (size_t i = 0; i < layouts.size(); ++i) {
-        Val* nptr = lazy_packed_cols ? read_packed_field(u.ptr, i, 1)
-                                     : columns[i].nulls;
-        all_pk_nn = u.And(all_pk_nn, IsNullP(u, nptr));
-      }
-      BB* nn_bb = u.BB(fn, tag + ".nn");
-      BB* null_bb = u.BB(fn, tag + ".null");
-      BB* done_bb = u.BB(fn, tag + ".m");
-      CBr(u, all_pk_nn, nn_bb, null_bb, u.LikelyWeights());
-      SetIP(u, nn_bb);
-      auto nn_end =
-          EmitLoopRegion<1U>(fn, begin_val, end_val, loop_inits, tag + ".nn",
-                             make_body(bounds_checked, nullptr, {}, true),
-                             /*nuw_step=*/true, disable_vec_unroll);
-      BB* nn_exit = CurBB(u);
-      Br(u, done_bb);
-      SetIP(u, null_bb);
-      auto null_end =
-          EmitLoopRegion<1U>(fn, begin_val, end_val, loop_inits, tag + ".null",
-                             make_body(bounds_checked, nullptr, {}, false),
-                             /*nuw_step=*/true, disable_vec_unroll);
-      BB* null_exit = CurBB(u);
-      Br(u, done_bb);
-      SetIP(u, done_bb);
-      vector<Val*> merged;
-      merged.reserve(nn_end.size());
-      for (size_t i = 0; i < nn_end.size(); ++i) {
-        merged.push_back(u.Phi2(nn_end[i]->getType(), nn_end[i], nn_exit,
-                                null_end[i], null_exit));
-      }
-      return merged;
-    };
     vector<Val*> end;
-    if (packed && !is_packed_edge && !lazy_packed_cols &&
-        unaligned_packed_count > 0) {
-      // L5b + L18: keep only the safe word-level `packed.body` loop inline in
-      // `outer`; delegate the optional byte-alignment head and clamped tail to
-      // one shared `internal noinline cold` `packed_edge_fn` helper.
-      Val* safe_end = compute_packed_safe_end();
-      Val* head_end = u.I64(0);
-      Val* body_end = safe_end;
-      vector<Val*> cur = inits;
-      LFn* edge = ensure_packed_edge_fn();
-      if (unaligned_packed_count == 1) {
-        const uint64_t step =
-            8U / std::gcd(8U, unsigned{layouts[single_unaligned_col].bits});
-        Val* rem = u.And(columns[single_unaligned_col].first, u.I64(step - 1U));
-        Val* need =
-            u.Sel(u.Eq(rem, u.I64(0)), u.I64(0), u.Sub(u.I64(step), rem));
-        head_end = u.Sel(u.Ult(need, safe_end), need, safe_end);
-        body_end = u.Add(head_end,
-                         u.And(u.Sub(safe_end, head_end), u.I64(~(step - 1U))));
-        cur[0] = EmitIfElse(
-            u, u.Ne(head_end, u.I64(0)), "packed.head",
-            [&]() -> Val* {
-              Val* hc = u.b.CreateCall(
-                  edge, {outer->getArg(0), outer->getArg(1), u.I64(0), head_end,
-                         cur[0], logical_rows_arg});
-              EmitBailIf(fn, u.Eq(hc, u.I64(UINT64_MAX)), overflow,
-                         "packed.head.ok");
-              return hc;
-            },
-            [&] { return cur[0]; }, u.UnlikelyWeights());
-      }
-      cur = emit_packed_loop(head_end, body_end, cur, "packed.body",
-                             /*bounds_checked=*/false,
-                             /*disable_vec_unroll=*/false);
-      if (sink_errors) EmitBailIf(fn, cur[1], overflow, "stage.ok");
-      EmitIfThen(
-          u, u.Ult(body_end, count_arg), "packed.tail.call",
-          [&] {
-            auto* tc = u.b.CreateCall(
-                edge, {outer->getArg(0), outer->getArg(1), body_end, count_arg,
-                       cur[0], logical_rows_arg});
-            tc->setTailCallKind(llvm::CallInst::TCK_Tail);
-            Ret(u, tc);
-          },
-          u.UnlikelyWeights());
-      Ret(u, cur[0]);
-      return;
-    } else if (strip_mine_nw) {
+    if (strip_mine_nw) {
       // Strip-mine full 64-row blocks (constant inner trip count 64, peeling
       // the <64 tail outside) and hoist each input null-bitmap word once per
       // 64 rows so Tier B LV avoids per-block epilogue loops and masked
@@ -3865,8 +3555,7 @@ void CodegenBuilder::EmitStage(
         if (sink_errors) c_inits.push_back(err_in);
         c_inits.insert(c_inits.end(), nw_count, u.I64(0));
         auto c_end =
-            EmitLoopRegion<1U>(fn, b, e, c_inits, ctag,
-                               make_body(/*bounds_checked=*/true, b, bm_words),
+            EmitLoopRegion<1U>(fn, b, e, c_inits, ctag, make_body(b, bm_words),
                                /*nuw_step=*/true, no_unroll);
         for (size_t k = 0; k < nw_count; ++k)
           store_null_word(c_end[nw_base + k], bindings[active_out_slots[k]],
@@ -3973,8 +3662,7 @@ void CodegenBuilder::EmitStage(
             }
             const auto s_end = EmitLoopRegion<1U>(
                 fn, lo, hi, s_inits, tag,
-                make_body(/*bounds_checked=*/true, nullptr, {}, false,
-                          grp.roots, grp.needed, split_pass),
+                make_body(nullptr, {}, grp.roots, grp.needed, split_pass),
                 /*nuw_step=*/true, /*disable_vec_unroll=*/false);
             if (sink_errors) cur_err = s_end[0];
             if (flush_tail && null_flush_end == nullptr) {
@@ -4182,8 +3870,8 @@ void CodegenBuilder::EmitStage(
         if (sink_errors) EmitBailIf(fn, tile_end[0], overflow, "stage.ok");
         return true;
       };
-      if (!filter && !packed && is_dense && start_arg == nullptr &&
-          !is_escape_region && use_opt_facts && programs.size() == 1U &&
+      if (!filter && is_dense && !is_escape_region && use_opt_facts &&
+          programs.size() == 1U &&
           programs[0]->outputs.size() >= (any_call ? 3U : 4U)) {
         // L19 vertical slicing for wide scalar multi-root projections (e.g.
         // 7-way CASE WHEN with string calls) inside 256-row L1-hot tiles so
@@ -4194,14 +3882,12 @@ void CodegenBuilder::EmitStage(
           return;
         }
         for (size_t k = 0; k < nw_count; ++k) inits.push_back(u.I64(0));
-        end =
-            EmitLoopRegion<1U>(fn, u.I64(0), count_arg, inits, loop_tag,
-                               make_body(/*bounds_checked=*/true),
-                               /*nuw_step=*/true, /*disable_vec_unroll=*/false);
-      } else if (filter && !packed && is_dense && start_arg == nullptr &&
-                 !is_escape_region && !invariant_filter && !programs.empty() &&
-                 active_out_slots.size() >= 3U && use_opt_facts && !reuse &&
-                 !filter->NeedsArena() &&
+        end = EmitLoopRegion<1U>(fn, u.I64(0), count_arg, inits, loop_tag,
+                                 make_body(), /*nuw_step=*/true,
+                                 /*disable_vec_unroll=*/false);
+      } else if (filter && is_dense && !is_escape_region && !invariant_filter &&
+                 !programs.empty() && active_out_slots.size() >= 3U &&
+                 use_opt_facts && !reuse && !filter->NeedsArena() &&
                  std::ranges::all_of(
                      programs,
                      [](const LambScalar* p) { return !p->NeedsArena(); }) &&
@@ -4217,8 +3903,7 @@ void CodegenBuilder::EmitStage(
         if (sink_errors) f_inits.push_back(BFalse(u));
         const auto f_end = EmitLoopRegion<1U>(
             fn, u.I64(0), count_arg, f_inits, loop_tag + ".flt",
-            make_body(/*bounds_checked=*/true, nullptr, {}, false, {}, {},
-                      /*split_pass=*/1),
+            make_body(nullptr, {}, {}, {}, /*split_pass=*/1),
             /*nuw_step=*/true, /*disable_vec_unroll=*/false);
         Val* out_count = f_end[0];
         if (sink_errors) EmitBailIf(fn, f_end[1], overflow, "stage.fok");
@@ -4234,8 +3919,7 @@ void CodegenBuilder::EmitStage(
               if (carry_nw) p_inits.insert(p_inits.end(), nw_count, u.I64(0));
               const auto p_end = EmitLoopRegion<1U>(
                   fn, u.I64(0), out_count, p_inits, loop_tag + ".prj",
-                  make_body(/*bounds_checked=*/true, nullptr, {}, false, {}, {},
-                            /*split_pass=*/2),
+                  make_body(nullptr, {}, {}, {}, /*split_pass=*/2),
                   /*nuw_step=*/true, /*disable_vec_unroll=*/false);
               if (sink_errors) {
                 EmitBailIf(fn, p_end[0], overflow, "stage.pok");
@@ -4252,7 +3936,6 @@ void CodegenBuilder::EmitStage(
         // Keep the selected-row gather fallback (`stage_gen`) scalar so Tier B
         // does not emit a bloated gather-vectorized loop + epilogue in the same
         // function frame as the dense fast path.
-        Val* loop_begin = start_arg != nullptr ? start_arg : u.I64(0);
         BB* pre_loop = CurBB(u);
         BB* skip_loop = nullptr;
         if (invariant_filter) {
@@ -4263,16 +3946,9 @@ void CodegenBuilder::EmitStage(
               run_loop, skip_loop);
           SetIP(u, run_loop);
         }
-        end =
-            packed
-                ? emit_packed_loop(
-                      loop_begin, count_arg, inits, loop_tag,
-                      /*bounds_checked=*/true,
-                      /*disable_vec_unroll=*/!is_dense || start_arg != nullptr)
-                : EmitLoopRegion<1U>(
-                      fn, loop_begin, count_arg, inits, loop_tag,
-                      make_body(/*bounds_checked=*/true), /*nuw_step=*/true,
-                      /*disable_vec_unroll=*/!is_dense || start_arg != nullptr);
+        end = EmitLoopRegion<1U>(fn, u.I64(0), count_arg, inits, loop_tag,
+                                 make_body(), /*nuw_step=*/true,
+                                 /*disable_vec_unroll=*/!is_dense);
         if (skip_loop != nullptr) {
           BB* loop_exit = CurBB(u);
           Br(u, skip_loop);
@@ -5179,7 +4855,6 @@ void CodegenBuilder::EmitStage(
             const std::unordered_map<Val*, Val*>& bm_words, Val* lane_base,
             Val* bit_off, bool all_nn, Val** err_out, Val** replay_out,
             const StageOptResult* opt = nullptr,
-            span<const VecLane> packed_decoded = {},
             span<const uint8_t> needed = {},
             span<const size_t> active_roots = {},
             const SimdDecFrame* dec_frame = nullptr,
@@ -5569,10 +5244,6 @@ void CodegenBuilder::EmitStage(
         const ScalarInstFacts* sf = fact_at(id);
         switch (inst.kind) {
           case kInput: {
-            if (!packed_decoded.empty()) {
-              value = packed_decoded[input_columns[inst.lhs]];
-              break;
-            }
             const auto& col = cols[inst.lhs];
             Val* data = col.data;
             Val* vnull = vi1(false);
@@ -6568,8 +6239,8 @@ void CodegenBuilder::EmitStage(
         const span<const size_t> only_r = only_roots_of(i);
         const auto values = evaluate(
             program, out.cols, out.literals, out.derived, out.imm_str_globals,
-            out.hoisted_num_lits, lane, precomputed[i], {}, nullptr, nullptr,
-            {}, {}, nullptr, &lane_err, /*dense_inbounds=*/true, assume_nn,
+            out.hoisted_num_lits, lane, precomputed[i], {}, {}, {}, nullptr,
+            &lane_err, /*dense_inbounds=*/true, assume_nn,
             use_opt_facts ? &proj_opts[i] : nullptr, {}, needed, only_r);
         auto st_one = [&](size_t id, size_t out_idx, size_t nw_pos) {
           const Binding& dest = bindings[out_idx];
@@ -6661,250 +6332,6 @@ void CodegenBuilder::EmitStage(
       Val* live = u.Phi2(v1, vi1(true), full_bb, tail_mask, tail_bb);
       return {ZExt(u, rows, v64), live, u.Sel(is_full, u.I64(W), rem)};
     };
-
-    if (packed) {
-      // Explicit `<W x T>` SIMD packed selection for compact (<=12-column)
-      // bit-packed/FOR/raw-double/dictionary predicates, reusing `eval_vec` and
-      // `emit_compress_rows` (M9). Outlines the `<W` / clamped remainder to
-      // `packed_edge_fn` so RegAllocGreedy isolates the SIMD body.
-      constexpr bool native_msb = std::endian::native == std::endian::big;
-      Val* safe_end =
-          unaligned_packed_count > 0 ? compute_packed_safe_end() : count_arg;
-      Val* vec_end = u.And(safe_end, u.I64(~uint64_t{W - 1U}));
-      // Check once in the prologue that all sub-word FastLanes columns share
-      // the same `first_row` (always `r0 % kRowGroupSize` for PaxChunk's
-      // 1024-row FastLanes row groups) and satisfy `fl_first0 % W == 0`, and
-      // (on LE with W <= 8) that every column's pre-shifted `null_offset & 7
-      // == 0` (RunPackedSelection already sets `null_offset` to 0 when
-      // `nulls == nullptr` and peels compatible 1..7-row prefixes). Sharing
-      // `fl_first0` computes `step`/`lane0` once across FastLanes columns
-      // (avoiding per-column `first*4` IV spills), while non-FastLanes columns
-      // (e.g. multi-row-group kDict/kPlain/kForBp tails) read their own
-      // `first_row` independently so mixed-codec scans stay on the SIMD path.
-      constexpr size_t kNoFlCol = ~size_t{0};
-      size_t fl0_idx = kNoFlCol;
-      for (size_t i = 0; i < layouts.size(); ++i) {
-        if (layouts[i].fastlanes && layouts[i].bits != 32 &&
-            layouts[i].bits != 64) {
-          if (fl0_idx == kNoFlCol) fl0_idx = i;
-        }
-      }
-      auto load_first32 = [&](size_t i) -> Val* {
-        return lazy_packed_cols ? read_packed_u32(i, 8)
-                                : Trunc(u, columns[i].first, u.i32);
-      };
-      Val* fl_first0_32 = fl0_idx != kNoFlCol ? load_first32(fl0_idx) : nullptr;
-      Val* fl_first0 = fl_first0_32 != nullptr ? u.Z64(fl_first0_32) : u.I64(0);
-      Val* bad_or = nullptr;
-      auto or_bad = [&](Val* cond_bits) {
-        bad_or = bad_or != nullptr ? u.Or(bad_or, cond_bits) : cond_bits;
-      };
-      if (fl_first0_32 != nullptr) {
-        for (size_t i = fl0_idx + 1U; i < layouts.size(); ++i) {
-          if (layouts[i].fastlanes && layouts[i].bits != 32 &&
-              layouts[i].bits != 64) {
-            or_bad(u.Xor(load_first32(i), fl_first0_32));
-          }
-        }
-        or_bad(u.And(fl_first0_32, u.I32(W - 1U)));
-      }
-      if constexpr (!native_msb) {
-        if (W > 8U) {
-          vec_end = u.I64(0);
-        } else {
-          for (size_t i = 0; i < layouts.size(); ++i) {
-            or_bad(read_packed_u32(i, 9));
-          }
-        }
-      }
-      if (bad_or != nullptr) {
-        vec_end = u.Sel(u.Eq(bad_or, u.I32(0)), vec_end, u.I64(0));
-      }
-      const bool require_pk_nonnull =
-          native_msb || (total_in_sets >= 2U && layouts.size() >= 2U);
-      if (require_pk_nonnull) {
-        Val* all_pk_nonnull = BTrue(u);
-        for (size_t i = 0; i < layouts.size(); ++i) {
-          Val* nulls = lazy_packed_cols ? read_packed_field(u.ptr, i, 1)
-                                        : columns[i].nulls;
-          all_pk_nonnull = u.And(all_pk_nonnull, IsNullP(u, nulls));
-        }
-        if (all_pk_nonnull != BTrue(u)) {
-          vec_end = u.Sel(all_pk_nonnull, vec_end, u.I64(0));
-        }
-      }
-      // Pre-broadcast scalar FOR/dictionary base integers into vector
-      // registers in the prologue so `DisableFnLoopLicm` on wide lazy packed
-      // stages still keeps constant splats out of `packed.simd`.
-      array<Val*, kMaxPackedSimdCols> packed_vbases{};
-      for (size_t i = 0; i < layouts.size(); ++i) {
-        if (layouts[i].dictionary || !layouts[i].raw_double) {
-          Val* base = lazy_packed_cols ? read_packed_field(u.i64, i, 3)
-                                       : columns[i].base;
-          packed_vbases[i] = splat64(base);
-        }
-      }
-      const bool any_dict =
-          std::any_of(layouts.begin(), layouts.end(),
-                      [](const JitPackedLayout& l) { return l.dictionary; });
-      const bool all_unchecked_pk = use_opt_facts && filter_opt.all_unchecked &&
-                                    !any_dict && filter->num_derived == 0;
-      const std::unordered_map<Val*, Val*> empty_bmw;
-      auto decode_and_step = [&](Val* lane, Val* cur,
-                                 Val* verr) -> pair<Val*, Val*> {
-        // Decode all column payloads straight-line before branching on NULL
-        // bitmaps so LLVM does not hoist all columns' unpack address GPRs
-        // across interleaved `rbm.0` checks.
-        Val* fl_base_row =
-            fl0_idx != kNoFlCol ? u.Add(fl_first0, lane) : nullptr;
-        array<Val*, kMaxPackedSimdCols> vcodes{};
-        for (size_t i = 0; i < layouts.size(); ++i) {
-          const auto& layout = layouts[i];
-          const uint8_t bw = layout.bits;
-          if (bw == 0) {
-            vcodes[i] = vi64(0);
-            continue;
-          }
-          Val* col_codes = lazy_packed_cols ? read_packed_field(u.ptr, i, 0)
-                                            : columns[i].codes;
-          struct {
-            Val* codes;
-          } col{col_codes};
-          Val* vcode = nullptr;
-          auto col_first = [&] {
-            return lazy_packed_cols ? u.Z64(read_packed_u32(i, 8))
-                                    : columns[i].first;
-          };
-          if (layout.fastlanes && bw != 32 && bw != 64) {
-            vcode = ZExt(
-                u,
-                EmitFastLanesCodes(u, col.codes, fl_base_row, u.I64(bw),
-                                   bw <= 31U, W, in_scope_md, in_noalias_md),
-                v64);
-          } else if (IsByteAlignedWidth(bw)) {
-            vcode = ZExt(
-                u,
-                EmitByteAlignedCodes(u, col.codes, u.Add(col_first(), lane), bw,
-                                     W, layout.msb_first != native_msb,
-                                     in_scope_md, in_noalias_md),
-                v64);
-          } else {
-            Val* base_idx = splat64(u.Add(col_first(), lane));
-            Val* ramp64 = ZExt(u, ramp32, v64);
-            Val* bp = u.Mul(u.Add(base_idx, ramp64), vi64(bw));
-            Val* byte_pos = u.LShr(bp, vi64(3));
-            Val* bit_off = u.And(bp, vi64(7));
-            Val* ptrs = IGep(u, u.i8, col.codes, byte_pos);
-            auto* word_g =
-                u.b.CreateMaskedGather(v64, ptrs, llvm::Align(1), vi1(true),
-                                       llvm::PoisonValue::get(v64));
-            TagAlias(word_g, in_scope_md, in_noalias_md);
-            Val* word = word_g;
-            if (layout.msb_first != native_msb) {
-              word = u.b.CreateCall(u.Intrinsic(Intr::bswap, {v64}), {word});
-            }
-            Val* carry = nullptr;
-            if (BitUnpackSafeBytes(bw) > 8U) {
-              Ty* v8 = VecTy(u.i8, W);
-              Val* c_ptrs = IGep(u, u.i8, col.codes, u.Add(byte_pos, vi64(8)));
-              auto* cg =
-                  u.b.CreateMaskedGather(v8, c_ptrs, llvm::Align(1), vi1(true),
-                                         llvm::PoisonValue::get(v8));
-              TagAlias(cg, in_scope_md, in_noalias_md);
-              Val* c64 = ZExt(u, cg, v64);
-              carry = layout.msb_first ? u.Shl(c64, vi64(56)) : c64;
-            }
-            if (layout.msb_first) {
-              Val* aligned =
-                  carry ? u.b.CreateCall(u.Intrinsic(Intr::fshl, {v64}),
-                                         {word, carry, bit_off})
-                        : u.Shl(word, bit_off);
-              vcode = u.LShr(aligned, vi64(64U - bw));
-            } else {
-              Val* aligned =
-                  carry ? u.b.CreateCall(u.Intrinsic(Intr::fshr, {v64}),
-                                         {carry, word, bit_off})
-                        : u.LShr(word, bit_off);
-              const uint64_t mask =
-                  bw == 64U ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1U);
-              vcode = u.And(aligned, vi64(mask));
-            }
-          }
-          vcodes[i] = vcode;
-        }
-        array<VecLane, kMaxPackedSimdCols> decoded{};
-        for (size_t i = 0; i < layouts.size(); ++i) {
-          const auto& layout = layouts[i];
-          Val* vcode = vcodes[i];
-          Val* col_nulls = lazy_packed_cols ? read_packed_field(u.ptr, i, 1)
-                                            : columns[i].nulls;
-          Val* vnull = require_pk_nonnull ? vi1(false)
-                                          : load_bm_slice_at(col_nulls, lane);
-          if (layout.dictionary) {
-            Val* col_entries = lazy_packed_cols ? read_packed_field(u.ptr, i, 2)
-                                                : columns[i].entries;
-            Val* oob = u.And(u.Not(vnull), Uge(u, vcode, packed_vbases[i]));
-            verr = u.Or(verr, oob);
-            Val* active = u.And(u.Not(vnull), u.Not(oob));
-            Val* ptrs = Gep(u, u.i64, col_entries, vcode);
-            Val* dv = u.b.CreateMaskedGather(v64, ptrs, llvm::Align(1), active,
-                                             vi64(0));
-            if (layout.msb_first != native_msb) {
-              dv = u.b.CreateCall(u.Intrinsic(Intr::bswap, {v64}), {dv});
-            }
-            decoded[i] = {dv, vnull, false};
-          } else if (layout.raw_double) {
-            decoded[i] = {BCast(u, vcode, vf64), vnull, true};
-          } else {
-            decoded[i] = {u.Add(packed_vbases[i], vcode), vnull, false};
-          }
-        }
-        Val* vrep = vi1(false);
-        auto vals =
-            eval_vec(*filter, filter_cols, filter_literals, filter_derived,
-                     empty_bmw, lane, u.I64(0), /*all_nn=*/require_pk_nonnull,
-                     &verr, &vrep, use_opt_facts ? &filter_opt : nullptr,
-                     span<const VecLane>(decoded.data(), layouts.size()));
-        const auto& t = vals.back().value;
-        Val* keep = u.And(u.Not(t.is_null), u.Ne(as_i64(t), vi64(0)));
-        if (!all_unchecked_pk) {
-          keep = u.And(keep, u.Not(vals.back().failed));
-        }
-        emit_compress_rows(cur, lane, keep);
-        Val* ncur = u.b.CreateAdd(cur, popcnt_mask(keep), "", true, false);
-        return {ncur, all_unchecked_pk ? verr : u.Or(verr, vrep)};
-      };
-      const vector<Val*> pk_inits = all_unchecked_pk
-                                        ? vector<Val*>{u.I64(0)}
-                                        : vector<Val*>{u.I64(0), vi1(false)};
-      auto res = EmitLoopRegion(
-          W, fn, u.I64(0), vec_end, pk_inits, "packed.simd",
-          [&](Val* lane, const auto& st) -> vector<Val*> {
-            auto [nc, ne] = decode_and_step(
-                lane, st[0], all_unchecked_pk ? vi1(false) : st[1]);
-            return all_unchecked_pk ? vector<Val*>{nc} : vector<Val*>{nc, ne};
-          },
-          /*nuw_step=*/true);
-      Val* cur_out = res[0];
-      Val* any_err =
-          all_unchecked_pk ? static_cast<Val*>(BFalse(u)) : OrRed(u, res[1]);
-      if (!all_unchecked_pk || any_err != BFalse(u)) {
-        EmitBailIf(fn, any_err, overflow, "stage.ok");
-      }
-      LFn* edge = ensure_packed_edge_fn();
-      BB* run_t = u.BB(fn, "packed.tail.call");
-      BB* ret_t = u.BB(fn, "packed.tail.ret");
-      CBr(u, u.Ult(vec_end, count_arg), run_t, ret_t, u.UnlikelyWeights());
-      SetIP(u, run_t);
-      auto* tc =
-          u.b.CreateCall(edge, {outer->getArg(0), outer->getArg(1), vec_end,
-                                count_arg, cur_out, logical_rows_arg});
-      tc->setTailCallKind(llvm::CallInst::TCK_Tail);
-      Ret(u, tc);
-      SetIP(u, ret_t);
-      Ret(u, cur_out);
-      return;
-    }
 
     // Main 64-row Word64MaskSkip block loop (single post-loop error exit).
     // L17 + C9 + M9 + S7: full 64-row SIMD body with `<W x i1>` error/replay
@@ -7087,8 +6514,8 @@ void CodegenBuilder::EmitStage(
       auto vals =
           eval_vec(*filter, filter_cols, filter_literals, filter_derived,
                    *g.bmw, g.base, g.off, simd_all_nn, &fs.err, &fs.rep,
-                   use_opt_facts ? &filter_opt : nullptr, {}, cone, {},
-                   flt_dec_ptr, flt_slice_ptr, g.align);
+                   use_opt_facts ? &filter_opt : nullptr, cone, {}, flt_dec_ptr,
+                   flt_slice_ptr, g.align);
       Val* keep = nullptr;
       for (const uint32_t id : conjuncts) {
         const auto& t = vals[id].value;
@@ -7112,7 +6539,7 @@ void CodegenBuilder::EmitStage(
       Val* pr = vi1(false);
       auto vals = eval_vec(prog, out.cols, out.literals, out.derived, *g.bmw,
                            g.base, g.off, simd_all_nn, &pe, &pr,
-                           use_opt_facts ? &proj_opts[i] : nullptr, {}, needed,
+                           use_opt_facts ? &proj_opts[i] : nullptr, needed,
                            roots, proj_dec_ptr(i), proj_slice_ptr(i), g.align,
                            g.rows, g.rows != nullptr ? g.live : nullptr);
       if (g.live != nullptr) {
@@ -7899,12 +7326,6 @@ void CodegenBuilder::EmitStage(
   };
   if (is_escape_region) {
     emit_loop(selection_arg, escape_assume_nonnull, "stage_escape");
-  } else if (is_packed_edge) {
-    emit_loop(nullptr, /*assume_nonnull=*/false, "packed.edge");
-  } else if (packed && simd_width >= 2U) {
-    emit_simd_dense();
-  } else if (packed) {
-    emit_loop(nullptr, /*assume_nonnull=*/false, "scalar_stage");
   } else if (is_single_gen) {
     emit_loop(selection_arg, /*assume_nonnull=*/false, "stage_gen");
   } else if (simd_width >= 2U) {
@@ -7924,20 +7345,11 @@ void CodegenBuilder::EmitStage(
     };
     add_in(selection_arg);
     add_in(filter_literals);
-    if (packed) {
-      add_in(outer->getArg(0));
-    } else if (filter) {
-      add_in(outer->getArg(3));
-    }
+    if (filter) add_in(outer->getArg(3));
     for (const auto& c : filter_cols) {
       add_in(c.data);
       add_in(c.bitmap);
       add_in(c.inputs_base);
-    }
-    for (size_t i = 0; i < layouts.size(); ++i) {
-      add_in(columns[i].codes);
-      add_in(columns[i].nulls);
-      add_in(columns[i].entries);
     }
     for (const auto& b : bindings) {
       add_in(b.literals);
@@ -7956,18 +7368,13 @@ void CodegenBuilder::EmitStage(
   if (simd_width >= 2U && !is_single_gen) {
     DisableFnLoopVectorization(*fn);
   }
-  if (packed_edge_fn != nullptr) {
-    EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
-              stage_ir, /*simd_width=*/0, use_opt_facts, guards, frame_columns,
-              StageVariant::kPackedEdge, packed_edge_fn, wp_all_unchecked);
-  }
   if (escape_fn != nullptr) {
     const LambScalar::Dominance empty_links{};
     const LambScalar::DecimalInputs escape_decimals =
         (!decimal_inputs.empty() && filter_offset < decimal_inputs.size())
             ? decimal_inputs.subspan(filter_offset)
             : LambScalar::DecimalInputs{};
-    EmitStage(programs, nullptr, {}, {}, empty_links, escape_decimals, stage_ir,
+    EmitStage(programs, nullptr, empty_links, escape_decimals, stage_ir,
               /*simd_width=*/0, use_opt_facts, nullptr, {},
               StageVariant::kEscapeRegion, escape_fn, false, nullptr,
               precomputed_proj_opts, {}, region_plan.escape_root_mask,

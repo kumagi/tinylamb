@@ -160,6 +160,20 @@ uint32_t LambSsaBuilder::AddConstTableF64(std::string name,
 
 uint32_t LambSsaBuilder::AddHelper(LambSsaProgram helper) {
   helper.is_internal = true;
+  if (!helper.const_tables.empty()) {
+    const auto base = static_cast<uint32_t>(prog_.const_tables.size());
+    for (auto& ct : helper.const_tables) {
+      prog_.const_tables.push_back(std::move(ct));
+    }
+    helper.const_tables.clear();
+    auto shift_ct = [&](auto&& self, LambSsaProgram& p) -> void {
+      for (auto& inst : p.insts) {
+        if (inst.op == SsaOp::kConstTablePtr) inst.aux += base;
+      }
+      for (auto& sub : p.helpers) self(self, sub);
+    };
+    shift_ct(shift_ct, helper);
+  }
   const auto id = static_cast<uint32_t>(prog_.helpers.size());
   prog_.helpers.push_back(std::move(helper));
   return id;
