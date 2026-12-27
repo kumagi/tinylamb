@@ -1971,6 +1971,7 @@ class CodegenBuilder {
     }
   }
 
+ public:
   struct AliasTag {
     llvm::MDNode* scope;
     llvm::MDNode* noalias;
@@ -2024,6 +2025,8 @@ class CodegenBuilder {
     if (scope) inst->setMetadata(llvm::LLVMContext::MD_alias_scope, scope);
     if (noalias) inst->setMetadata(llvm::LLVMContext::MD_noalias, noalias);
   }
+
+ private:
 
   static void TagUntaggedMemOps(
       LFn* fn, const std::unordered_map<const Val*, AliasTag>& bases,
@@ -2113,6 +2116,7 @@ class CodegenBuilder {
     return u.Load(ty, FieldPtr(record, member), alignof(T));
   }
 
+ public:
   // `width` consecutive elements from `base[index]`.
   Val* EmitLaneLoad(unsigned width, Ty* elem, Val* base, Val* index) {
     if (width == 1U) return u.LoadAt(elem, base, index);

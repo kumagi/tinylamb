@@ -626,6 +626,8 @@ tinylamb_add_layer(tinylamb_expression
         expression/jit_probe.cpp
         expression/jit_scalar.cpp
         expression/jit_window_sort.cpp
+        expression/lamb_ssa.cpp
+        expression/lamb_ssa_codegen.cpp
         expression/scalar_utils.cpp
         expression/stage_opt.cpp
         expression/stage_program.cpp
@@ -1462,6 +1464,7 @@ add_simple_test(expression/rewrite_test.cpp)
 add_simple_test(expression/sarg_set_test.cpp)
 add_simple_test(expression/scalar_utils_test.cpp)
 add_simple_test(expression/jit_test.cpp)
+add_simple_test(expression/lamb_ssa_test.cpp)
 add_simple_test(expression/parameter_slot_test.cpp)
 add_simple_test(expression/exact_sum_test.cpp)
 # Issue #33: expression_fuzzer differential replay corpus (see
