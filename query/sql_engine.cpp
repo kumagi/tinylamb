@@ -10017,8 +10017,25 @@ class RepeatedColumnSeparator {
       visit_expr(s.unnest);
     });
     sr::VisitStatementClauses(stmt, visit_expr);
+    for (const NamedExpr& item : stmt.SelectList()) {
+      if (item.star_modifiers) {
+        for (const StarReplaceItem& r : item.star_modifiers->replace_items) {
+          visit_expr(r.expression);
+        }
+      }
+    }
+    for (const Expr& key : stmt.GroupingSetKeys()) {
+      visit_expr(key);
+    }
     for (const auto& branch : stmt.UnionAll()) {
       found = found || (branch && MayNeedSpelling(*branch));
+    }
+    if (const auto& tree = stmt.GetSetOperationTree()) {
+      found = found || (tree->first && tree->first.get() != &stmt &&
+                        MayNeedSpelling(*tree->first));
+      for (const auto& branch : tree->branches) {
+        found = found || (branch && MayNeedSpelling(*branch));
+      }
     }
     return found;
   }
@@ -10448,17 +10465,26 @@ class RepeatedColumnSeparator {
     };
     const auto self = [](Expr& e) -> Expr& { return e; };
     const auto item_expr = [](auto& item) -> Expr& { return item.expression; };
-    const vector<NamedExpr> outputs = stmt->SelectList();
-    visit(
-        outputs, item_expr, [&](auto v) { stmt->SetSelectList(std::move(v)); },
-        nullptr);
-    for (const NamedExpr& item : outputs) {
+    vector<NamedExpr> outputs = stmt->SelectList();
+    bool select_changed = false;
+    for (NamedExpr& item : outputs) {
+      select_changed |= VisitExpr(&item.expression, ctes, frame, nullptr);
       if (item.star_modifiers) {
-        for (const StarReplaceItem& r : item.star_modifiers->replace_items) {
-          Expr replacement = r.expression;
-          (void)VisitExpr(&replacement, ctes, frame);
+        StarModifiers modifiers = *item.star_modifiers;
+        bool mod_changed = false;
+        for (StarReplaceItem& r : modifiers.replace_items) {
+          mod_changed |= VisitExpr(&r.expression, ctes, frame);
+        }
+        if (mod_changed) {
+          item.star_modifiers =
+              make_shared<const StarModifiers>(std::move(modifiers));
+          select_changed = true;
         }
       }
+    }
+    if (select_changed) {
+      stmt->SetSelectList(outputs);
+      any_changed = true;
     }
     const auto visit_one = [&](const Expr& e, auto set,
                                const vector<NamedExpr>* names) {
@@ -10478,8 +10504,21 @@ class RepeatedColumnSeparator {
     visit(
         stmt->DistinctOn(), self,
         [&](auto v) { stmt->SetDistinctOn(std::move(v)); }, &outputs);
+    const vector<size_t> group_ordinals = stmt->GroupByOrdinals();
     visit(
-        stmt->GroupBy(), self, [&](auto v) { stmt->SetGroupBy(std::move(v)); },
+        stmt->GroupBy(), self,
+        [&](auto v) {
+          stmt->SetGroupBy(std::move(v));
+          if (!group_ordinals.empty()) {
+            stmt->SetGroupByOrdinals(group_ordinals);
+          }
+        },
+        &outputs);
+    visit(
+        stmt->GroupingSetKeys(), self,
+        [&](auto v) {
+          stmt->SetGroupingSets(std::move(v), stmt->GroupingSets());
+        },
         &outputs);
     if (!HasSetOps(*stmt)) {
       visit(
@@ -10553,7 +10592,13 @@ class RepeatedColumnSeparator {
     sr::ForEachSource(sources, [&](const SelSrc& s) {
       merges_columns |= !s.using_columns.empty();
     });
-    if (RewriteSelectList(stmt, frame, star, merges_columns, separate, out)) {
+    Columns first_out;
+    Columns* report_out = out;
+    if (HasSetOps(*stmt) && !stmt->OrderBy().empty() && report_out == nullptr) {
+      report_out = &first_out;
+    }
+    if (RewriteSelectList(stmt, frame, star, merges_columns, separate,
+                          report_out)) {
       changed = true;
       // The spelled-out columns name every relation.
       vector<const SelSrc*> leaves;
@@ -10570,6 +10615,22 @@ class RepeatedColumnSeparator {
     }
     if (HasSetOps(*stmt)) {
       changed |= VisitOperands(stmt, ctes, outer, separate);
+      if (!stmt->OrderBy().empty()) {
+        // Set-operation ORDER BY sees the first operand's output, not its FROM.
+        const Frame order_frame{
+            .relations = {Relation{
+                .name = "", .table = "", .columns = *report_out, .schema = {}}},
+            .outer = outer};
+        auto order_by = stmt->OrderBy();
+        bool order_changed = false;
+        for (auto& term : order_by) {
+          order_changed |= VisitExpr(&term.expression, ctes, order_frame);
+        }
+        if (order_changed) {
+          stmt->SetOrderBy(std::move(order_by));
+          changed = true;
+        }
+      }
     }
     return changed || sources_changed;
   }

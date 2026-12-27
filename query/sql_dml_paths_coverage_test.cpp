@@ -1488,6 +1488,35 @@ TEST_F(RepeatedColumnTest, StarModifiersApplyToEveryColumnOfTheName) {
             std::string::npos);
 }
 
+TEST_F(RepeatedColumnTest, ClauseSubqueriesKeepRewrittenStarExpansions) {
+  ExpectAll({
+      {"WITH c AS (SELECT 1 AS x, 2 AS x, 3 AS y) "
+       "SELECT * REPLACE ((SELECT * EXCEPT (x) FROM c) AS v) FROM b",
+       "1,3"},
+      {"WITH c AS (SELECT 1 AS x, 2 AS x, 3 AS y) "
+       "SELECT * REPLACE ((SELECT * EXCEPT (x) FROM c) + 10 AS v) FROM b",
+       "1,13"},
+      {"SELECT * REPLACE ((SELECT * EXCEPT (x) FROM "
+       "(SELECT 1 AS x, 2 AS x, 3 AS y)) AS v) FROM b",
+       "1,3"},
+      {"WITH c AS (SELECT 1 AS x, 2 AS x, 3 AS y) "
+       "SELECT COUNT(*) FROM (SELECT 1 AS k) "
+       "GROUP BY ROLLUP ((SELECT * EXCEPT (x) FROM c) + 1)",
+       "1;1"},
+      {"SELECT COUNT(*) FROM b GROUP BY ROLLUP ((SELECT * EXCEPT (x) FROM "
+       "(SELECT 1 AS x, 2 AS x, 3 AS y)) + 1)",
+       "1;1"},
+      {"WITH c AS (SELECT 1 AS x, 2 AS x, 3 AS y) "
+       "(SELECT 1 AS k UNION ALL SELECT 2 AS k) "
+       "ORDER BY (SELECT * EXCEPT (x) FROM c) + k",
+       "1;2"},
+      {"WITH c AS (SELECT 1 AS x, 2 AS x, 3 AS y) "
+       "SELECT (SELECT 1 AS x FROM (SELECT 9 AS y) UNION ALL SELECT 2 "
+       "ORDER BY x LIMIT 1) FROM c",
+       "1"},
+  });
+}
+
 TEST_F(RepeatedColumnTest, StarKeepsEveryColumnOfCtesAndViews) {
   Query("CREATE VIEW w AS SELECT a.v, b.v FROM a JOIN b ON a.id = b.id");
   ExpectAll({
