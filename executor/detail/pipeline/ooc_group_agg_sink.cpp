@@ -210,7 +210,7 @@ RecursivePartitioner::TileHashFn MakePackedTilePartitionHash(size_t gcnt) {
                             col.phys_type.kind == PhysTypeKind::kSlice16 &&
                             !col.is_json && col.collation == Collation::kNone &&
                             !col.has_mixed_collation;
-      if (col.encoding == TileEncoding::kConst &&
+      if (col.encoding == TileEncoding::kConst && !has_sel &&
           (fast_int || fast_dbl || fast_str)) {
         uint64_t ch = kSeed;
         if (fast_int) {
@@ -228,7 +228,7 @@ RecursivePartitioner::TileHashFn MakePackedTilePartitionHash(size_t gcnt) {
         continue;
       }
       if (fast_int || fast_dbl || fast_str) {
-        const bool has_nulls = (col.null_count > 0);
+        const bool has_nulls = (col.null_count > 0) || has_sel;
         for (uint32_t r = 0; r < n; ++r) {
           if (has_nulls && tile.IsNull(k, r)) {
             out_hashes[r] = HashCombine64(out_hashes[r], kSeed);
@@ -10323,7 +10323,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
                              "trailing bytes in compact partial blob");
         }
       }
-      if (sum_slots_per_group > 0) {
+      {
         const size_t actual = state_.sums.size() + state_.wide_numerics.size();
         if (actual > charged_sum_slots_) {
           const size_t extra = (actual - charged_sum_slots_) * kSumStorageBytes;
