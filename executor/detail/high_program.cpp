@@ -1671,7 +1671,7 @@ LambAggregateTraits LambAggregateTraits::Analyze(const AggregateExpression& agg,
   if (kind == A::kAvg) return out;
   if (!direct && !CountStar(agg))
     out.use = Use::kEvaluatedRuns;
-  else if (extreme || kind == A::kCount ||
+  else if (extreme || kind == A::kAnyValue || kind == A::kCount ||
            (kind == A::kSum && direct && direct->Type() == ValueType::kInt64 &&
             !direct->IsUnsigned() && !direct->IsBool()))
     out.use = Use::kRuns;

@@ -26943,5 +26943,209 @@ TEST(PipelineP3bTest,
   }
 }
 
+TEST(PipelineP3bTest, OocGroupAggAnyValueCompactStateAllTypesAndSpill) {
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema in_schema(
+      "t",
+      {Column("g", ValueType::kInt64), Column("i", ValueType::kInt64), u_col,
+       Column("dt", ValueType::kDate), Column("tm", ValueType::kTime),
+       Column("ts", ValueType::kTimestamp), Column("dtm", ValueType::kDatetime),
+       Column("d", ValueType::kDouble), Column("s", ValueType::kVarChar),
+       Column("n", ValueType::kNumeric)});
+  const Schema out_schema(
+      "o",
+      {Column("g", ValueType::kInt64), Column("ai", ValueType::kInt64), u_col,
+       Column("adt", ValueType::kDate), Column("atm", ValueType::kTime),
+       Column("ats", ValueType::kTimestamp),
+       Column("adtm", ValueType::kDatetime), Column("ad", ValueType::kDouble),
+       Column("as", ValueType::kVarChar), Column("an", ValueType::kNumeric)});
+
+  const std::vector<std::string> col_names = {"i",   "u", "dt", "tm", "ts",
+                                              "dtm", "d", "s",  "n"};
+  std::vector<Expression> agg_owners;
+  std::vector<const AggregateExpression*> aggs;
+  for (const std::string& name : col_names) {
+    auto expr = std::make_shared<AggregateExpression>(
+        AggregationType::kAnyValue, ColumnValueExp(name), false);
+    aggs.push_back(expr.get());
+    agg_owners.push_back(std::move(expr));
+  }
+
+  const uint64_t big_u = uint64_t{1} << 63;
+  const Value u_val = Value(static_cast<int64_t>(big_u)).WithUnsigned();
+  const TimestampValue ts1{.seconds = 1700000000, .nanos = 123456789};
+  const TimestampValue dtm1{.seconds = 1700003600, .nanos = 987654321};
+  const Numeric128 num1 = Numeric128::FromInt64(4250, 2);
+  const std::string long_str(64, 'L');
+  const double neg_zero = -0.0;
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+
+  auto drain = [](PipelineContext* ctx,
+                  const std::shared_ptr<PipelineSource>& src) {
+    EXPECT_SUCCESS(src->Open(ctx));
+    std::vector<Row> rows;
+    DataChunk ch;
+    for (;;) {
+      auto more = TestNextChunk(*src, ctx, &ch, 256);
+      EXPECT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      for (size_t r = 0; r < ch.Size(); ++r) rows.push_back(ch.RowAt(r));
+    }
+    return rows;
+  };
+
+  for (size_t workers : {size_t{1}, size_t{8}}) {
+    for (bool spill : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "workers=" << workers << " spill=" << spill);
+      const TestKnobsGuard knobs(spill ? (64ULL << 10) : 0, spill);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, workers);
+      OocGroupAggSink sink(in_schema, {ColumnValueExp("g")}, aggs, out_schema);
+      ASSERT_SUCCESS(sink.Init(&ctx, workers));
+
+      auto push = [&](size_t wid, std::initializer_list<Row> batch) {
+        DataChunk ch(in_schema, batch.size());
+        for (const Row& r : batch) ch.Append(r);
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, wid % workers, ch));
+        if (spill) ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, wid % workers));
+      };
+
+      // Group 1: NULL-only.
+      push(0, {Row({Value(int64_t{1}), Value(), Value(), Value(), Value(),
+                    Value(), Value(), Value(), Value(), Value()}),
+               Row({Value(int64_t{1}), Value(), Value(), Value(), Value(),
+                    Value(), Value(), Value(), Value(), Value()})});
+      // Group 2: leading NULLs, then values across all types (arena string +
+      // -0.0).
+      push(0, {Row({Value(int64_t{2}), Value(), Value(), Value(), Value(),
+                    Value(), Value(), Value(), Value(), Value()})});
+      push(1,
+           {Row({Value(int64_t{2}), Value(int64_t{-7}), u_val,
+                 Value::DateFromDays(19000), Value::TimeFromNanos(5000),
+                 Value::Timestamp(ts1), Value::Datetime(dtm1), Value(neg_zero),
+                 Value(std::string(long_str)), Value::Numeric(num1)})});
+      // Group 3: leading NaN and inline string (followed by finite/empty).
+      push(2, {Row({Value(int64_t{3}), Value(int64_t{9}), u_val,
+                    Value::DateFromDays(10), Value::TimeFromNanos(20),
+                    Value::Timestamp(ts1), Value::Datetime(dtm1), Value(qnan),
+                    Value("hi"), Value::Numeric(num1)})});
+      if (workers == 1) {
+        // Under single worker, first non-null must be retained over later rows.
+        push(0, {Row({Value(int64_t{3}), Value(int64_t{99}), Value(),
+                      Value::DateFromDays(99), Value::TimeFromNanos(99),
+                      Value(), Value(), Value(1.5), Value(""), Value()})});
+      }
+      // Group 4: empty string.
+      push(3, {Row({Value(int64_t{4}), Value(), Value(), Value(), Value(),
+                    Value(), Value(), Value(3.25), Value(""), Value()})});
+
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      const auto rows = drain(&ctx, src);
+      if (spill) EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+      ASSERT_EQ(rows.size(), 4U);
+
+      std::unordered_map<int64_t, Row> by_g;
+      for (const Row& r : rows) by_g.emplace(r[0].AsInt64(), r);
+
+      for (size_t c = 1; c < 10; ++c) {
+        EXPECT_TRUE(by_g.at(1)[c].IsNull()) << "col=" << c;
+      }
+
+      const Row& g2 = by_g.at(2);
+      EXPECT_EQ(g2[1], Value(int64_t{-7}));
+      EXPECT_TRUE(g2[2].IsUnsigned());
+      EXPECT_EQ(static_cast<uint64_t>(g2[2].AsInt64()), big_u);
+      EXPECT_EQ(g2[3], Value::DateFromDays(19000));
+      EXPECT_EQ(g2[4], Value::TimeFromNanos(5000));
+      EXPECT_EQ(g2[5].AsTimestamp(), ts1);
+      EXPECT_EQ(g2[6].AsDatetime(), dtm1);
+      EXPECT_TRUE(std::signbit(g2[7].AsDouble()));
+      EXPECT_EQ(g2[7].AsDouble(), 0.0);
+      EXPECT_EQ(g2[8].value.varchar_value, long_str);
+      EXPECT_EQ(g2[9].value.numeric_value, num1);
+
+      const Row& g3 = by_g.at(3);
+      EXPECT_TRUE(std::isnan(g3[7].AsDouble()));
+      EXPECT_EQ(g3[8].value.varchar_value, "hi");
+      if (workers == 1) {
+        EXPECT_EQ(g3[1], Value(int64_t{9}));
+      }
+
+      const Row& g4 = by_g.at(4);
+      EXPECT_DOUBLE_EQ(g4[7].AsDouble(), 3.25);
+      EXPECT_EQ(g4[8].value.varchar_value, "");
+    }
+  }
+}
+
+TEST(PipelineP3bTest, OocGroupAggAnyValueCompactSpillsLargeArenaStrings) {
+  const Schema sc(
+      "t", {Column("g", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  auto any_s = std::make_shared<AggregateExpression>(
+      AggregationType::kAnyValue, ColumnValueExp("s"), false);
+  const std::string payload(32768, 'X');
+  constexpr size_t kBudget = size_t{128} << 10;
+  const TestKnobsGuard knobs(kBudget, /*always_spill=*/false);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  OocGroupAggSink sink(sc, {ColumnValueExp("g")},
+                       std::vector<const AggregateExpression*>{any_s.get()},
+                       sc);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  DataChunk ch(sc, 32);
+  for (int64_t g = 0; g < 32; ++g) {
+    ch.Append(Row({Value(g), Value(std::string(payload))}));
+  }
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  size_t count = 0;
+  DataChunk out;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 64));
+    if (!more) break;
+    for (size_t r = 0; r < out.Size(); ++r) {
+      EXPECT_EQ(out.RowAt(r)[1].value.varchar_value.size(), payload.size());
+      ++count;
+    }
+  }
+  EXPECT_EQ(count, 32U);
+  EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+}
+
+TEST(PipelineP3bTest, OocGroupAggAnyValueCompactPreservesCollationAndNested) {
+  const uint8_t kCi = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(kCi);
+  const Schema sc("t", {Column("g", ValueType::kInt64), ci_col});
+  auto any_s = std::make_shared<AggregateExpression>(
+      AggregationType::kAnyValue, ColumnValueExp("s"), false);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  OocGroupAggSink sink(sc, {ColumnValueExp("g")},
+                       std::vector<const AggregateExpression*>{any_s.get()},
+                       sc);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  DataChunk ch(sc, 2);
+  Value v("Mixed");
+  v.SetCollation(kCi);
+  ch.Append(Row({Value(int64_t{1}), Value()}));
+  ch.Append(Row({Value(int64_t{1}), v}));
+  ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  DataChunk out;
+  ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 16));
+  ASSERT_TRUE(more);
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_EQ(out.RowAt(0)[1].value.varchar_value, "Mixed");
+  EXPECT_EQ(out.RowAt(0)[1].Collation(), kCi);
+}
+
 }  // namespace
 }  // namespace tinylamb
