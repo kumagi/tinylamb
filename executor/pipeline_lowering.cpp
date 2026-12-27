@@ -1313,6 +1313,255 @@ class UniqueReduceOp final : public PipelineOperator {
   string explain_header_;
 };
 
+enum class StaticBoolVal : uint8_t { kUnknown = 0, kTrue, kFalseOrNull };
+
+StaticBoolVal TryEvalStaticBool(const Expression& expr,
+                                int depth = 0) {  // NOLINT(misc-no-recursion)
+  if (!expr || depth > 8) return StaticBoolVal::kUnknown;
+  switch (expr->Type()) {
+    case TT::kConstantValue: {
+      if (dynamic_cast<const ParameterSlot*>(expr.get()) != nullptr) {
+        return StaticBoolVal::kUnknown;
+      }
+      const Value& v = expr->AsConstantValue().GetValue();
+      if (v.IsNull()) return StaticBoolVal::kFalseOrNull;
+      return v.Truthy() ? StaticBoolVal::kTrue : StaticBoolVal::kFalseOrNull;
+    }
+    case TT::kUnaryExp: {
+      const auto& u = expr->AsUnaryExpression();
+      if (u.Op() != UnaryOperation::kNot) return StaticBoolVal::kUnknown;
+      if (!u.Child() || u.Child()->Type() != TT::kConstantValue ||
+          dynamic_cast<const ParameterSlot*>(u.Child().get()) != nullptr) {
+        return StaticBoolVal::kUnknown;
+      }
+      const Value& v = u.Child()->AsConstantValue().GetValue();
+      if (v.IsNull()) return StaticBoolVal::kFalseOrNull;
+      return v.Truthy() ? StaticBoolVal::kFalseOrNull : StaticBoolVal::kTrue;
+    }
+    case TT::kBinaryExp: {
+      const auto& b = expr->AsBinaryExpression();
+      if (b.Op() == BO::kAnd) {
+        const StaticBoolVal l = TryEvalStaticBool(b.Left(), depth + 1);
+        const StaticBoolVal r = TryEvalStaticBool(b.Right(), depth + 1);
+        if (l == StaticBoolVal::kFalseOrNull ||
+            r == StaticBoolVal::kFalseOrNull) {
+          return StaticBoolVal::kFalseOrNull;
+        }
+        return (l == StaticBoolVal::kTrue && r == StaticBoolVal::kTrue)
+                   ? StaticBoolVal::kTrue
+                   : StaticBoolVal::kUnknown;
+      }
+      if (b.Op() == BO::kOr) {
+        const StaticBoolVal l = TryEvalStaticBool(b.Left(), depth + 1);
+        const StaticBoolVal r = TryEvalStaticBool(b.Right(), depth + 1);
+        if (l == StaticBoolVal::kTrue || r == StaticBoolVal::kTrue) {
+          return StaticBoolVal::kTrue;
+        }
+        return (l == StaticBoolVal::kFalseOrNull &&
+                r == StaticBoolVal::kFalseOrNull)
+                   ? StaticBoolVal::kFalseOrNull
+                   : StaticBoolVal::kUnknown;
+      }
+      if (!b.Left() || !b.Right() || b.Left()->Type() != TT::kConstantValue ||
+          b.Right()->Type() != TT::kConstantValue ||
+          dynamic_cast<const ParameterSlot*>(b.Left().get()) != nullptr ||
+          dynamic_cast<const ParameterSlot*>(b.Right().get()) != nullptr) {
+        return StaticBoolVal::kUnknown;
+      }
+      const Value& lv = b.Left()->AsConstantValue().GetValue();
+      const Value& rv = b.Right()->AsConstantValue().GetValue();
+      if (lv.IsNull() || rv.IsNull()) {
+        return IsComparison(b.Op()) ? StaticBoolVal::kFalseOrNull
+                                    : StaticBoolVal::kUnknown;
+      }
+      if (lv.type != VT::kInt64 || rv.type != VT::kInt64 ||
+          lv.IsUnsigned() != rv.IsUnsigned()) {
+        return StaticBoolVal::kUnknown;
+      }
+      auto run_cmp = [&](auto op) {
+        return lv.IsUnsigned() ? op(static_cast<uint64_t>(lv.value.int_value),
+                                    static_cast<uint64_t>(rv.value.int_value))
+                               : op(lv.value.int_value, rv.value.int_value);
+      };
+      bool res = false;
+      switch (b.Op()) {
+        case BO::kEquals:
+          res = run_cmp(std::equal_to<>{});
+          break;
+        case BO::kNotEquals:
+          res = run_cmp(std::not_equal_to<>{});
+          break;
+        case BO::kLessThan:
+          res = run_cmp(std::less<>{});
+          break;
+        case BO::kLessThanEquals:
+          res = run_cmp(std::less_equal<>{});
+          break;
+        case BO::kGreaterThan:
+          res = run_cmp(std::greater<>{});
+          break;
+        case BO::kGreaterThanEquals:
+          res = run_cmp(std::greater_equal<>{});
+          break;
+        default:
+          return StaticBoolVal::kUnknown;
+      }
+      return res ? StaticBoolVal::kTrue : StaticBoolVal::kFalseOrNull;
+    }
+    default:
+      return StaticBoolVal::kUnknown;
+  }
+}
+
+// True iff every non-error evaluation of `expr` is statically guaranteed to
+// return NULL. Never returns true for ParameterSlots or dynamic expressions.
+template <typename ColNullFn>
+bool IsProvablyNullExpr(const Expression& expr, const ColNullFn& is_col_null,
+                        int depth = 0) {  // NOLINT(misc-no-recursion)
+  if (!expr || depth > 16) return false;
+  switch (expr->Type()) {
+    case TT::kConstantValue:
+      return dynamic_cast<const ParameterSlot*>(expr.get()) == nullptr &&
+             expr->AsConstantValue().GetValue().IsNull();
+    case TT::kColumnValue:
+      return is_col_null(expr);
+    case TT::kCastExp:
+      return IsProvablyNullExpr(expr->AsCastExpression().Child(), is_col_null,
+                                depth + 1);
+    case TT::kCaseExp: {
+      const auto& ce = expr->AsCaseExpression();
+      bool guaranteed_when = false;
+      for (const auto& [cond, res] : ce.when_clauses_) {
+        const StaticBoolVal cb = TryEvalStaticBool(cond);
+        if (cb == StaticBoolVal::kFalseOrNull) {
+          continue;
+        }
+        if (!IsProvablyNullExpr(res, is_col_null, depth + 1)) {
+          return false;
+        }
+        if (cb == StaticBoolVal::kTrue) {
+          guaranteed_when = true;
+          break;
+        }
+      }
+      if (guaranteed_when || !ce.else_clause_) {
+        return true;
+      }
+      return IsProvablyNullExpr(ce.else_clause_, is_col_null, depth + 1);
+    }
+    case TT::kFunctionCallExp: {
+      const auto& fn = expr->AsFunctionCallExpression();
+      const auto& args = fn.Args();
+      switch (fn.FuncId()) {
+        case ScalarFunctionId::kIf: {
+          if (args.size() != 3) return false;
+          const StaticBoolVal cb = TryEvalStaticBool(args[0]);
+          if (cb == StaticBoolVal::kTrue) {
+            return IsProvablyNullExpr(args[1], is_col_null, depth + 1);
+          }
+          if (cb == StaticBoolVal::kFalseOrNull) {
+            return IsProvablyNullExpr(args[2], is_col_null, depth + 1);
+          }
+          return IsProvablyNullExpr(args[1], is_col_null, depth + 1) &&
+                 IsProvablyNullExpr(args[2], is_col_null, depth + 1);
+        }
+        case ScalarFunctionId::kCoalesce:
+          return !args.empty() && rg::all_of(args, [&](const Expression& a) {
+            return IsProvablyNullExpr(a, is_col_null, depth + 1);
+          });
+        case ScalarFunctionId::kIfnull:
+          return args.size() == 2 &&
+                 IsProvablyNullExpr(args[0], is_col_null, depth + 1) &&
+                 IsProvablyNullExpr(args[1], is_col_null, depth + 1);
+        case ScalarFunctionId::kNullif:
+          return args.size() == 2 &&
+                 IsProvablyNullExpr(args[0], is_col_null, depth + 1);
+        default:
+          return false;
+      }
+    }
+    default:
+      return false;
+  }
+}
+
+bool IsProvablyNullHighOutput(std::span<const LambOp> code, size_t producer_id,
+                              size_t slot,
+                              int depth = 0) {  // NOLINT(misc-no-recursion)
+  if (depth > 16 || producer_id >= code.size()) return false;
+  const LambOp& node = code[producer_id];
+  if (slot >= node.schema.ColumnCount()) return false;
+  switch (node.op) {
+    case HighOp::kEmpty:
+      return true;
+    case HighOp::kValues: {
+      const auto& rows = node.Values();
+      if (!rows) return false;
+      return rg::all_of(*rows, [&](const Row& r) {
+        return slot >= r.Count() || r[slot].IsNull();
+      });
+    }
+    case HighOp::kAlias:
+    case HighOp::kFilter:
+    case HighOp::kSlice:
+    case HighOp::kOrder:
+    case HighOp::kIncrementalSort:
+    case HighOp::kTopN:
+    case HighOp::kDistinct:
+    case HighOp::kUniqueAdjacent:
+    case HighOp::kSkipScanDistinct:
+    case HighOp::kSample: {
+      if (node.inputs.size() != 1) return false;
+      const size_t src = node.inputs[0].producer;
+      if (src >= code.size()) return false;
+      const size_t src_slot =
+          !node.projection.empty()
+              ? (slot < node.projection.size() ? node.projection[slot]
+                                               : code[src].schema.ColumnCount())
+              : (code[src].schema.ColumnCount() == node.schema.ColumnCount()
+                     ? slot
+                     : code[src].schema.ColumnCount());
+      return IsProvablyNullHighOutput(code, src, src_slot, depth + 1);
+    }
+    case HighOp::kMap: {
+      const size_t src =
+          node.inputs.size() == 1 ? node.inputs[0].producer : code.size();
+      if (!node.projection.empty() && slot < node.projection.size()) {
+        return IsProvablyNullHighOutput(code, src, node.projection[slot],
+                                        depth + 1);
+      }
+      if (slot >= node.columns.size()) return false;
+      const auto is_col_null = [&](const Expression& col_expr) {
+        if (src >= code.size()) return false;
+        const auto off = ResolveColumnExprOffset(code[src].schema, col_expr);
+        return off.has_value() &&
+               IsProvablyNullHighOutput(code, src, *off, depth + 1);
+      };
+      return IsProvablyNullExpr(node.columns[slot].expression, is_col_null, 0);
+    }
+    case HighOp::kReduce: {
+      const auto rspec = node.ReduceSpec();
+      if (!rspec) return false;
+      const size_t gk = rspec->groups.size();
+      if (gk + rspec->outputs.size() != node.schema.ColumnCount()) return false;
+      const auto no_col = [](const Expression&) { return false; };
+      if (slot < gk) {
+        return IsProvablyNullExpr(rspec->groups[slot].expression, no_col, 0);
+      }
+      return IsProvablyNullExpr(rspec->outputs[slot - gk].expression, no_col,
+                                0);
+    }
+    case HighOp::kSet: {
+      if (node.inputs.empty()) return false;
+      return rg::all_of(node.inputs, [&](const HighInput& in) {
+        return IsProvablyNullHighOutput(code, in.producer, slot, depth + 1);
+      });
+    }
+    default:
+      return false;
+  }
+}
+
 bool InputProvenUniqueOn(std::span<const LambOp> code, size_t start_id,
                          std::span<const size_t> key_slots,
                          std::span<const Collation> key_collations) {
@@ -5309,7 +5558,24 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         } else {
           origin_complete = false;
         }
-        streams.push_back(ToInputStream(std::move(cs)));
+        InStream stream = ToInputStream(std::move(cs));
+        if (ins.OrderKeys().empty()) {
+          const size_t ncols = stream.schema.ColumnCount();
+          stream.provably_null_cols.assign(ncols, 0);
+          const vector<size_t>& layout =
+              output_slots ? *output_slots : child_layout;
+          for (size_t c = 0; c < ncols; ++c) {
+            if (!layout.empty() && c >= layout.size()) {
+              continue;
+            }
+            const size_t logical_slot = layout.empty() ? c : layout[c];
+            if (IsProvablyNullHighOutput(code, children[i].producer,
+                                         logical_slot)) {
+              stream.provably_null_cols[c] = 1;
+            }
+          }
+        }
+        streams.push_back(std::move(stream));
       }
       const auto schema =
           output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
