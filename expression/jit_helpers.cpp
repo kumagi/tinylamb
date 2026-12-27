@@ -385,19 +385,56 @@ TinylambConcatN(LambStageArena* arena, uint32_t arity, const uint8_t* lit_flags,
   });
 }
 
+namespace {
+// Direct unsigned-byte relational comparison matching CompareUncollatedSlice
+// (std::string_view delegates to std::char_traits<char>::compare / memcmp,
+// preserving embedded NULs and unsigned UTF-8 byte order) without StatusOr or
+// try/catch overhead.
+uint64_t CompareTextOrdered(BO op, uint32_t literal_mask, const void* lhs,
+                            const void* rhs) noexcept {
+  const string_view left = StageTextView(lhs, (literal_mask & 1u) != 0u);
+  const string_view right = StageTextView(rhs, (literal_mask & 2u) != 0u);
+  switch (op) {
+    case BO::kEquals:
+      return left == right ? 1u : 0u;
+    case BO::kNotEquals:
+      return left != right ? 1u : 0u;
+    case BO::kLessThan:
+      return left < right ? 1u : 0u;
+    case BO::kLessThanEquals:
+      return left <= right ? 1u : 0u;
+    case BO::kGreaterThan:
+      return left > right ? 1u : 0u;
+    case BO::kGreaterThanEquals:
+      return left >= right ? 1u : 0u;
+    default:
+      return 2u;
+  }
+}
+}  // namespace
+
 // Bits 0..15 hold the BinaryOperation and bits 16..31 hold literal_mask
 // (bits 0 and 1 distinguish frame-relative text from borrowed column slices).
 // Packed into one u32 so TinylambCompareText takes only 3 register arguments.
 // 0/1 are results, 2 requests ordered replay, and 3 is a SQL error that the
 // enclosing expression may handle.
+extern "C" TINYLAMB_JIT_HELPER_CC uint64_t TinylambCompareTextOrd(
+    uint32_t op_and_mask, const void* lhs, const void* rhs) noexcept {
+  return CompareTextOrdered(static_cast<BO>(op_and_mask & 0xffffu),
+                            op_and_mask >> 16, lhs, rhs);
+}
+
 extern "C" TINYLAMB_JIT_HELPER_CC uint64_t TinylambCompareText(
     uint32_t op_and_mask, const void* lhs, const void* rhs) noexcept {
-  const uint32_t operation = op_and_mask & 0xffffu;
+  const auto op = static_cast<BO>(op_and_mask & 0xffffu);
   const uint32_t literal_mask = op_and_mask >> 16;
+  if (IsComparison(op)) {
+    return CompareTextOrdered(op, literal_mask, lhs, rhs);
+  }
   try {
-    auto result = CompareUncollatedSlice(static_cast<BO>(operation), false,
-                                         StageTextView(lhs, literal_mask & 1),
-                                         StageTextView(rhs, literal_mask & 2));
+    auto result =
+        CompareUncollatedSlice(op, false, StageTextView(lhs, literal_mask & 1),
+                               StageTextView(rhs, literal_mask & 2));
     if (!result.HasValue()) return 3;
     if (!result.Value().IsNull()) return result.Value().Truthy();
   } catch (...) {
@@ -1250,7 +1287,7 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambConcat3", &TinylambConcat3);
   add("TinylambConcatN", &TinylambConcatN);
   add("TinylambCompareText", &TinylambCompareText);
-  add("TinylambCompareTextOrd", &TinylambCompareText);
+  add("TinylambCompareTextOrd", &TinylambCompareTextOrd);
   add("TinylambCastScalarText", &TinylambCastScalarText);
   add("TinylambCastScalarTextNumeric", &TinylambCastScalarTextNumeric);
   add("TinylambReadNumericLeaf", &TinylambReadNumericLeaf);

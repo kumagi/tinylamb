@@ -28623,4 +28623,195 @@ TEST(JitTest, LiteralStringEqCapInlinesShortImmAndHeaderedSlots) {
   }
 }
 
+TEST(JitTest, TinylambCompareTextOrdDirectByteSliceParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+
+  const auto make_slice = [](const std::string& s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+  const std::vector<std::string> vals = {
+      "",
+      "a",
+      std::string("\0", 1),
+      std::string("a\0", 2),
+      std::string("a\0a", 3),
+      std::string("a\0b", 3),
+      "a\x7f",
+      "a\x80",
+      "a\xff",
+      "123456789012",
+      "1234567890123",
+      "01234567890123456789_a",
+      std::string("01234567890123456789\0a", 22),
+      "01234567890123456789\xff",
+  };
+  constexpr std::array<Op, 6> kOps = {
+      Op::kEquals,         Op::kNotEquals,   Op::kLessThan,
+      Op::kLessThanEquals, Op::kGreaterThan, Op::kGreaterThanEquals,
+  };
+
+  std::vector<std::string> lhs_s;
+  std::vector<std::string> rhs_s;
+  for (const auto& a : vals) {
+    for (const auto& b : vals) {
+      lhs_s.push_back(a);
+      rhs_s.push_back(b);
+    }
+  }
+  const size_t nrows = lhs_s.size();
+  std::vector<StringSlice> lhs_sl(nrows);
+  std::vector<StringSlice> rhs_sl(nrows);
+  std::vector<uint32_t> sel(nrows);
+  for (size_t i = 0; i < nrows; ++i) {
+    lhs_sl[i] = make_slice(lhs_s[i]);
+    rhs_sl[i] = make_slice(rhs_s[i]);
+    sel[i] = static_cast<uint32_t>(i);
+  }
+  const size_t nwords = (nrows + 63U) / 64U;
+  std::vector<uint64_t> ln(nwords, 0);
+  std::vector<uint64_t> rn(nwords, 0);
+  ln[0] |= uint64_t{1} << 3U;
+  rn[0] |= uint64_t{1} << 5U;
+  ln[0] |= uint64_t{1} << 7U;
+  rn[0] |= uint64_t{1} << 7U;
+
+  // 6 column-vs-column relational ops (> 2U) route through
+  // TinylambCompareTextOrd (not TinylambCompareText).
+  const LambScalar prog({{kInput, 0, 0, {}, VT::kVarChar},
+                         {kInput, 1, 0, {}, VT::kVarChar},
+                         {kBinary, 0, 1, Op::kEquals, VT::kInt64},
+                         {kBinary, 0, 1, Op::kNotEquals, VT::kInt64},
+                         {kBinary, 0, 1, Op::kLessThan, VT::kInt64},
+                         {kBinary, 0, 1, Op::kLessThanEquals, VT::kInt64},
+                         {kBinary, 0, 1, Op::kGreaterThan, VT::kInt64},
+                         {kBinary, 0, 1, Op::kGreaterThanEquals, VT::kInt64}},
+                        {2, 3, 4, 5, 6, 7});
+  ASSERT_TRUE(prog.Valid());
+
+  IrDumpCapture dump;
+  auto kernel = JitInt64Kernels::CompileStage(prog);
+  ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+  const auto pres = dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+  ASSERT_EQ(pres.size(), 1U);
+  EXPECT_FALSE(ExtractIrDeclare(pres[0], "TinylambCompareTextOrd").empty());
+  EXPECT_EQ(pres[0].find("@TinylambCompareText("), std::string::npos);
+
+  const LambScalar::Input in[2] = {{lhs_sl.data(), ln.data()},
+                                   {rhs_sl.data(), rn.data()}};
+  std::array<std::vector<int64_t>, 6> out;
+  std::array<std::vector<uint64_t>, 6> on;
+  std::array<LambScalar::Output, 6> binds{};
+  for (size_t o = 0; o < 6U; ++o) {
+    out[o].assign(nrows, -1);
+    on[o].assign(nwords, 0);
+    binds[o] = {o == 0 ? in : nullptr, nullptr, out[o].data(), on[o].data()};
+  }
+
+  ASSERT_EQ(kernel->RunStage(binds, sel.data(), nrows), nrows);
+
+  for (size_t r = 0; r < nrows; ++r) {
+    const bool is_n = (((ln[r >> 6U] | rn[r >> 6U]) >> (r & 63U)) & 1ULL) != 0;
+    for (size_t o = 0; o < 6U; ++o) {
+      const bool gn = ((on[o][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      EXPECT_EQ(gn, is_n) << "o=" << o << " r=" << r;
+      if (!is_n) {
+        const auto ref =
+            CompareUncollatedSlice(kOps[o], false, lhs_s[r], rhs_s[r]);
+        ASSERT_TRUE(ref.HasValue());
+        EXPECT_EQ(out[o][r], ref.Value().Truthy() ? 1 : 0)
+            << "o=" << o << " r=" << r;
+      }
+    }
+  }
+
+  // Exercise literal_mask bits 1, 2, 3 via 3+ kLong kImm equalities, plus
+  // LIKE (matching and invalid trailing backslash) via TinylambCompareText.
+  {
+    const auto push_imm_str = [](LambScalar& p, std::string_view sv) {
+      const auto off = static_cast<uint32_t>(p.imm_words.size());
+      const size_t nwords = (sv.size() + 7U) / 8U;
+      p.imm_words.resize(p.imm_words.size() + nwords, 0);
+      if (!sv.empty()) {
+        std::memcpy(p.imm_words.data() + off, sv.data(), sv.size());
+      }
+      const auto id = static_cast<uint32_t>(p.code.size());
+      p.code.push_back(
+          {kImm, off, static_cast<uint32_t>(sv.size()), {}, VT::kVarChar});
+      return id;
+    };
+    const std::string_view kLong1 = "01234567890123456789_a";
+    const std::string_view kLong2("01234567890123456789\0a", 22);
+    LambScalar mprog;
+    mprog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    const uint32_t l1 = push_imm_str(mprog, kLong1);
+    const uint32_t l2 = push_imm_str(mprog, kLong2);
+    mprog.outputs.push_back(static_cast<uint32_t>(mprog.code.size()));
+    mprog.code.push_back({kBinary, 0, l1, Op::kEquals});  // mask 2
+    mprog.outputs.push_back(static_cast<uint32_t>(mprog.code.size()));
+    mprog.code.push_back({kBinary, l2, 0, Op::kLessThan});  // mask 1
+    mprog.outputs.push_back(static_cast<uint32_t>(mprog.code.size()));
+    mprog.code.push_back({kBinary, l1, l2, Op::kGreaterThan});  // mask 3
+    mprog.SyncSlotCounts();
+    ASSERT_TRUE(mprog.Valid());
+
+    auto mk = JitInt64Kernels::CompileStage(mprog);
+    ASSERT_TRUE(WarmStage(mk, /*variant=*/2));
+    const LambScalar::Input min{lhs_sl.data(), nullptr};
+    std::array<std::vector<int64_t>, 3> mout;
+    std::array<std::vector<uint64_t>, 3> mon;
+    std::array<LambScalar::Output, 3> mbinds{};
+    for (size_t o = 0; o < 3U; ++o) {
+      mout[o].assign(nrows, -1);
+      mon[o].assign(nwords, 0);
+      mbinds[o] = {o == 0 ? &min : nullptr, nullptr, mout[o].data(),
+                   mon[o].data()};
+    }
+
+    ASSERT_EQ(mk->RunStage(mbinds, sel.data(), nrows), nrows);
+
+    for (size_t r = 0; r < nrows; ++r) {
+      EXPECT_EQ(mout[0][r], lhs_s[r] == kLong1 ? 1 : 0) << r;
+      EXPECT_EQ(mout[1][r], kLong2 < lhs_s[r] ? 1 : 0) << r;
+      EXPECT_EQ(mout[2][r], kLong1 > kLong2 ? 1 : 0) << r;
+    }
+
+    const LambScalar bad_like{{{kInput, 0, 0, {}, VT::kVarChar},
+                               {kInput, 1, 0, {}, VT::kVarChar},
+                               {kBinary, 0, 1, Op::kLike, VT::kInt64}}};
+    ASSERT_TRUE(bad_like.Valid());
+    IrDumpCapture ldump;
+    auto lk = JitInt64Kernels::CompileStage(bad_like);
+    ASSERT_TRUE(WarmStage(lk, /*variant=*/2));
+    const auto lpres =
+        ldump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+    ASSERT_EQ(lpres.size(), 1U);
+    EXPECT_NE(lpres[0].find("@TinylambCompareText("), std::string::npos);
+
+    const std::string pat_ok = "a%";
+    const std::string pat_bad = "abc\\";
+    const StringSlice lrow = StringSlice::MakeInline("abc");
+    const StringSlice pok = StringSlice::MakeInline(pat_ok);
+    const StringSlice pbad = StringSlice::MakeInline(pat_bad);
+    int64_t lout = -1;
+    uint64_t lnull = 0;
+    const uint32_t lsel = 0;
+    const LambScalar::Input lin_ok[2] = {{&lrow, nullptr}, {&pok, nullptr}};
+    const LambScalar::Output lbind_ok{lin_ok, nullptr, &lout, &lnull};
+    ASSERT_EQ(lk->RunStage(std::span(&lbind_ok, 1), &lsel, 1), 1U);
+    EXPECT_EQ(lout, 1);
+    EXPECT_EQ(lnull, 0ULL);
+
+    const LambScalar::Input lin_bad[2] = {{&lrow, nullptr}, {&pbad, nullptr}};
+    const LambScalar::Output lbind_bad{lin_bad, nullptr, &lout, &lnull};
+    EXPECT_EQ(lk->RunStage(std::span(&lbind_bad, 1), &lsel, 1), UINT64_MAX);
+  }
+}
+
 }  // namespace tinylamb
