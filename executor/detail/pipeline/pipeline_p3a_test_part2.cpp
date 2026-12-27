@@ -10075,5 +10075,400 @@ TEST(PipelineP3aTest, FanoutPipelineSinkParallelCombineAndFinalize) {
   }
 }
 
+TEST(PipelineP3aTest, OocConcatSourceParallelPullAndEarlyStop) {
+  const std::string db_name = "concat_par_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  const Schema sa(
+      "a", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("id", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  const Schema se(
+      "e", {Column("id", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->CreateTable(tx, sa));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(tx, sb));
+    ASSERT_SUCCESS(db->CreateTable(tx, se).GetStatus());
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          ta.Insert(tx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+      ASSERT_SUCCESS(
+          tb.Insert(tx.txn_,
+                    Row({Value(200 + i), Value(static_cast<double>(i) + 0.5)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ro, "a"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ro, "b"));
+  ASSIGN_OR_ASSERT_FAIL(Table, te, db->GetTable(ro, "e"));
+  auto scan_a = std::make_shared<ParallelTableScanSource>(
+      &ta, sa, std::nullopt, std::vector<IntegerPeekCompare>{}, 1);
+  auto scan_e = std::make_shared<ParallelTableScanSource>(
+      &te, se, std::nullopt, std::vector<IntegerPeekCompare>{}, 1);
+  auto scan_b = std::make_shared<ParallelTableScanSource>(
+      &tb, sb, std::nullopt, std::vector<IntegerPeekCompare>{}, 1);
+  OocConcatSource concat({{.source = scan_a, .operators = {}, .schema = sa},
+                          {.source = scan_e, .operators = {}, .schema = se},
+                          {.source = scan_b, .operators = {}, .schema = sb}},
+                         sb);
+  EXPECT_TRUE(concat.SupportsParallelPull());
+
+  constexpr size_t kWorkers = 8;
+  PipelineContext ctx(&ro, QueryMemoryGrant{}, kWorkers);
+  ASSERT_SUCCESS(concat.OpenParallel(&ctx, kWorkers));
+  std::mutex mu;
+  std::vector<std::pair<int64_t, double>> got;
+  Status pull_err = Status::kSuccess;
+  ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) {
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    auto zero = concat.NextTileParallel(&ctx, wid, arena, &tile, 0);
+    if (!zero.HasValue() || zero.Value()) {
+      std::lock_guard lock(mu);
+      pull_err = Status::kRuntimeError;
+    }
+    while (true) {
+      arena.Reset();
+      auto more = concat.NextTileParallel(&ctx, wid, arena, &tile, 32);
+      if (!more.HasValue()) {
+        std::lock_guard lock(mu);
+        if (pull_err.ok()) pull_err = more.GetStatus();
+        break;
+      }
+      if (!more.Value()) break;
+      std::lock_guard lock(mu);
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        const Row row = tile.RowAt(r);
+        got.emplace_back(row[0].value.int_value, row[1].value.double_value);
+      }
+    }
+    concat.ReleaseParallelWorker(wid);
+  }));
+  ASSERT_SUCCESS(pull_err);
+  ASSERT_EQ(got.size(), 400U);
+  std::ranges::sort(got);
+  for (int64_t i = 0; i < 200; ++i) {
+    EXPECT_EQ(got[i].first, i);
+    EXPECT_DOUBLE_EQ(got[i].second, static_cast<double>(i * 2));
+    EXPECT_EQ(got[200 + i].first, 200 + i);
+    EXPECT_DOUBLE_EQ(got[200 + i].second, static_cast<double>(i) + 0.5);
+  }
+
+  // Early stop + reopen replays cleanly, and custom parallel branch receives
+  // ReleaseParallelWorker for every worker.
+  class ReleaseTrackSource final : public PipelineSource {
+   public:
+    ReleaseTrackSource(bool fail_on_pull,
+                       std::shared_ptr<std::atomic<uint32_t>> mask)
+        : fail_(fail_on_pull), mask_(std::move(mask)) {}
+    bool SupportsParallelPull() const noexcept override { return true; }
+    Status OpenParallel(PipelineContext*, size_t) override {
+      next_.store(0, std::memory_order_relaxed);
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
+      return false;
+    }
+    StatusOr<bool> NextTileParallel(PipelineContext*, size_t, TileArena& arena,
+                                    TileView* out, size_t max_rows) override {
+      if (max_rows == 0) return false;
+      if (fail_) return Status::kRuntimeError;
+      const size_t idx = next_.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= 16) return false;
+      const Schema s("r", {Column("id", ValueType::kInt64)});
+      TileBuilder tb;
+      tb.Reset(arena, s, 1, false);
+      RETURN_IF_FAIL(tb.AppendRow(Row({Value(static_cast<int64_t>(idx))})));
+      RETURN_IF_FAIL(tb.Finish(out));
+      return true;
+    }
+    void ReleaseParallelWorker(size_t wid) noexcept override {
+      if (wid < 32) {
+        mask_->fetch_or(uint32_t{1} << wid, std::memory_order_acq_rel);
+      }
+    }
+    std::string Describe() const override { return "ReleaseTrack"; }
+
+   private:
+    bool fail_;
+    std::atomic<size_t> next_{0};
+    std::shared_ptr<std::atomic<uint32_t>> mask_;
+  };
+
+  const Schema s1("r", {Column("id", ValueType::kInt64)});
+  auto mask0 = std::make_shared<std::atomic<uint32_t>>(0);
+  auto mask1 = std::make_shared<std::atomic<uint32_t>>(0);
+  OocConcatSource early(
+      {{.source = std::make_shared<ReleaseTrackSource>(false, mask0),
+        .operators = {},
+        .schema = s1},
+       {.source = std::make_shared<ReleaseTrackSource>(false, mask1),
+        .operators = {},
+        .schema = s1}},
+      s1);
+  ASSERT_TRUE(early.SupportsParallelPull());
+  ASSERT_SUCCESS(early.OpenParallel(&ctx, kWorkers));
+  ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) {
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    (void)early.NextTileParallel(&ctx, wid, arena, &tile, 1);
+    early.ReleaseParallelWorker(wid);
+  }));
+  EXPECT_EQ(mask0->load(), (uint32_t{1} << kWorkers) - 1U);
+  EXPECT_EQ(mask1->load(), (uint32_t{1} << kWorkers) - 1U);
+
+  // Error from a parallel branch propagates cleanly.
+  auto mask_err = std::make_shared<std::atomic<uint32_t>>(0);
+  OocConcatSource failing(
+      {{.source = std::make_shared<ReleaseTrackSource>(true, mask_err),
+        .operators = {},
+        .schema = s1}},
+      s1);
+  ASSERT_SUCCESS(failing.OpenParallel(&ctx, 2));
+  {
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    auto res = failing.NextTileParallel(&ctx, 0, arena, &tile, 4);
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kRuntimeError);
+    failing.ReleaseParallelWorker(0);
+    failing.ReleaseParallelWorker(1);
+  }
+  EXPECT_EQ(mask_err->load(), 3U);
+
+  // stage_dynamic_, OnDemand deferred, and LimitOp must stay serial.
+  const Schema s_null("n", {Column("id", ValueType::kNull)});
+  OocConcatSource dynamic_null(
+      {{.source = std::make_shared<ReleaseTrackSource>(false, mask0),
+        .operators = {},
+        .schema = s1},
+       {.source = std::make_shared<ReleaseTrackSource>(false, mask1),
+        .operators = {},
+        .schema = s_null}},
+      s1);
+  EXPECT_FALSE(dynamic_null.SupportsParallelPull());
+  EXPECT_EQ(dynamic_null.MaxParallelWorkers(&ctx), std::optional<size_t>{1});
+
+  auto on_demand = std::make_shared<DeferredPipelineSource>("od");
+  on_demand->DeferUntilOpen();
+  OocConcatSource with_od(
+      {{.source = std::make_shared<ReleaseTrackSource>(false, mask0),
+        .operators = {},
+        .schema = s1},
+       {.source = on_demand, .operators = {}, .schema = s1}},
+      s1);
+  EXPECT_FALSE(with_od.SupportsParallelPull());
+  EXPECT_EQ(with_od.MaxParallelWorkers(&ctx), std::optional<size_t>{1});
+
+  OocConcatSource with_limit(
+      {{.source = std::make_shared<ReleaseTrackSource>(false, mask0),
+        .operators = {std::make_shared<LimitOp>(5)},
+        .schema = s1}},
+      s1);
+  EXPECT_FALSE(with_limit.SupportsParallelPull());
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest, OocConcatSourceRuntimeFilterPushdownGuards) {
+  class RfRecorderSource final : public PipelineSource {
+   public:
+    explicit RfRecorderSource(bool uncollated_str = false)
+        : uncollated_str_(uncollated_str) {}
+    bool EmitsUncollatedVarchar(slot_t) const noexcept override {
+      return uncollated_str_;
+    }
+    bool AttachRuntimeFilter(const std::shared_ptr<const RuntimeFilterGroup>&,
+                             slot_t col, ValueType type) override {
+      single.emplace_back(col, type);
+      return true;
+    }
+    bool AttachCompositeRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>&,
+        const std::vector<slot_t>& cols, const std::vector<ValueType>&,
+        const std::vector<bool>&) override {
+      composite.push_back(cols);
+      return true;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena&, TileView*,
+                            size_t) override {
+      return false;
+    }
+    std::string Describe() const override { return "RfRecorder"; }
+    std::vector<std::pair<slot_t, ValueType>> single;
+    std::vector<std::vector<slot_t>> composite;
+
+   private:
+    bool uncollated_str_;
+  };
+
+  RuntimeFilterBuilder rb(16);
+  rb.Observe(42);
+  const auto int_rf = rb.Build(/*allow_reject_all=*/true);
+  ASSERT_NE(int_rf, nullptr);
+
+  const Schema s_swapped(
+      "sw", {Column("v", ValueType::kInt64), Column("k", ValueType::kInt64)});
+  const Schema s_int(
+      "si", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema s_out(
+      "so", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  auto r_remap = std::make_shared<RfRecorderSource>();
+  auto r_throw = std::make_shared<RfRecorderSource>();
+  auto r_bad_coerce = std::make_shared<RfRecorderSource>();
+  auto proj_remap = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{NamedExpression("k", ColumnValueExp("k")),
+                                   NamedExpression("v", ColumnValueExp("v"))},
+      s_swapped);
+  auto throwing_filter = std::make_shared<FilterOp>(
+      BinaryExpressionExp(
+          BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                              BinaryOperation::kDivide, ColumnValueExp("k")),
+          BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1}))),
+      s_out);
+  const Schema s_date_str(
+      "sd", {Column("k", ValueType::kInt64), Column("d", ValueType::kVarChar)});
+  const Schema s_date_out(
+      "sdo", {Column("k", ValueType::kInt64), Column("d", ValueType::kDate)});
+
+  // Branch 0: remapped k (slot 1 -> 0) + infallible INT64->DOUBLE sibling ->
+  // pushed to slot 1.
+  // Branch 1: throwing residual 1 / k -> skipped!
+  OocConcatSource concat_mixed(
+      {{.source = r_remap, .operators = {proj_remap}, .schema = s_int},
+       {.source = r_throw, .operators = {throwing_filter}, .schema = s_out}},
+      s_out);
+  EXPECT_TRUE(concat_mixed.AttachRuntimeFilter(int_rf, 0, ValueType::kInt64));
+  EXPECT_TRUE(concat_mixed.HasRuntimeFilterDependency());
+  ASSERT_EQ(r_remap->single.size(), 1U);
+  EXPECT_EQ(r_remap->single[0],
+            (std::pair<slot_t, ValueType>{slot_t{1}, ValueType::kInt64}));
+  EXPECT_TRUE(r_throw->single.empty());
+
+  // Widened target column (slot 1: INT64 -> DOUBLE) must fail-open (rejected).
+  EXPECT_FALSE(concat_mixed.AttachRuntimeFilter(int_rf, 1, ValueType::kInt64));
+  EXPECT_FALSE(concat_mixed.AttachRuntimeFilter(int_rf, 1, ValueType::kDouble));
+
+  // Type mismatch on INT64 key column must fail-open.
+  EXPECT_FALSE(
+      concat_mixed.AttachRuntimeFilter(int_rf, 0, ValueType::kVarChar));
+
+  // Fallible sibling coercion (VARCHAR -> DATE) must skip branch.
+  auto r_date_ok = std::make_shared<RfRecorderSource>();
+  OocConcatSource concat_fallible(
+      {{.source = r_bad_coerce, .operators = {}, .schema = s_date_str},
+       {.source = r_date_ok, .operators = {}, .schema = s_date_out}},
+      s_date_out);
+  EXPECT_TRUE(
+      concat_fallible.AttachRuntimeFilter(int_rf, 0, ValueType::kInt64));
+  EXPECT_TRUE(r_bad_coerce->single.empty());
+  EXPECT_EQ(r_date_ok->single.size(), 1U);
+
+  // Case-sensitive VARCHAR RF requires EmitsUncollatedVarchar on each branch.
+  StringRuntimeFilterBuilder sb(/*case_insensitive=*/false);
+  sb.Observe("foo");
+  const auto str_rf = sb.Build(/*allow_reject_all=*/true);
+  const Schema s_str("ss", {Column("s", ValueType::kVarChar)});
+  auto r_uncoll = std::make_shared<RfRecorderSource>(true);
+  auto r_maybe_coll = std::make_shared<RfRecorderSource>(false);
+  OocConcatSource concat_str(
+      {{.source = r_uncoll, .operators = {}, .schema = s_str},
+       {.source = r_maybe_coll, .operators = {}, .schema = s_str}},
+      s_str);
+  EXPECT_TRUE(concat_str.AttachRuntimeFilter(str_rf, 0, ValueType::kVarChar));
+  EXPECT_EQ(r_uncoll->single.size(), 1U);
+  EXPECT_TRUE(r_maybe_coll->single.empty());
+
+  // Composite RF with column remapping and throwing guard.
+  StringRuntimeFilterBuilder cb(/*case_insensitive=*/false);
+  std::string buf;
+  AppendTupleKeyInt64(&buf, 1);
+  AppendTupleKeyInt64(&buf, 2);
+  cb.Observe(buf);
+  const auto comp_rf = cb.Build(/*allow_reject_all=*/true);
+  auto rc0 = std::make_shared<RfRecorderSource>();
+  auto rc1 = std::make_shared<RfRecorderSource>();
+  auto proj_swap = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{NamedExpression("k", ColumnValueExp("k")),
+                                   NamedExpression("v", ColumnValueExp("v"))},
+      s_swapped);
+  auto throw_proj = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{
+          NamedExpression("k", ColumnValueExp("k")),
+          NamedExpression(
+              "v", BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                       BinaryOperation::kDivide,
+                                       ColumnValueExp("v")))},
+      s_int);
+  OocConcatSource concat_comp(
+      {{.source = rc0, .operators = {proj_swap}, .schema = s_int},
+       {.source = rc1, .operators = {throw_proj}, .schema = s_int}},
+      s_int);
+  EXPECT_TRUE(concat_comp.AttachCompositeRuntimeFilter(
+      comp_rf, {0, 1}, {ValueType::kInt64, ValueType::kInt64}, {false, false}));
+  ASSERT_EQ(rc0->composite.size(), 1U);
+  EXPECT_EQ(rc0->composite[0], (std::vector<slot_t>{1, 0}));
+  EXPECT_TRUE(rc1->composite.empty());
+
+  // End-to-end PipelineLowering: mixed-type infallible sibling (0 INT64 vs
+  // DOUBLE, q5 shape) preserves exact results & pushes RF, while fallible
+  // sibling coercion (VARCHAR -> DATE) still errors when dim is empty.
+  const std::string db_name = "concat_rf_e2e_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto exec_sql = [&](const std::string& sql,
+                      std::vector<Row>* rows_out = nullptr) -> Status {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_RETURN(QueryResult, res, SqlEngine(*db).Execute(tx, sql));
+    std::vector<Row> collected = res.Collect();
+    RETURN_IF_FAIL(res.GetStatus());
+    if (rows_out) *rows_out = std::move(collected);
+    return tx.PreCommit();
+  };
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE u_sales (k INT64, amt DOUBLE)"));
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE u_ret (k INT64, amt DOUBLE)"));
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE u_dim (k INT64)"));
+  ASSERT_SUCCESS(
+      exec_sql("INSERT INTO u_sales VALUES (1, 10.5), (2, 20.0), (3, 30.0)"));
+  ASSERT_SUCCESS(exec_sql("INSERT INTO u_ret VALUES (1, 2.5), (4, 4.0)"));
+  ASSERT_SUCCESS(exec_sql("INSERT INTO u_dim VALUES (1)"));
+  std::vector<Row> rows;
+  ASSERT_SUCCESS(
+      exec_sql("SELECT SUM(u.s), SUM(u.r) FROM ("
+               "  SELECT k, amt AS s, 0 AS r FROM u_sales "
+               "  UNION ALL "
+               "  SELECT k, 0 AS s, amt AS r FROM u_ret"
+               ") u JOIN u_dim d ON u.k = d.k",
+               &rows));
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_DOUBLE_EQ(rows[0][0].value.double_value, 10.5);
+  EXPECT_DOUBLE_EQ(rows[0][1].value.double_value, 2.5);
+
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE u_bad_str (k INT64, d STRING)"));
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE u_good_date (k INT64, d DATE)"));
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE u_miss_dim (k INT64)"));
+  ASSERT_SUCCESS(
+      exec_sql("INSERT INTO u_bad_str VALUES (1, 'not-a-valid-date')"));
+  ASSERT_SUCCESS(
+      exec_sql("INSERT INTO u_good_date VALUES (2, DATE '2026-01-01')"));
+  ASSERT_SUCCESS(exec_sql("INSERT INTO u_miss_dim VALUES (99)"));
+  std::vector<Row> bad_rows;
+  const Status bad_st = exec_sql(
+      "SELECT u.k, u.d, u.tag FROM ("
+      "  SELECT k, d, CASE WHEN k > 0 THEN 1 ELSE 2 END AS tag FROM u_bad_str "
+      "  UNION ALL "
+      "  SELECT k, d, CASE WHEN k > 0 THEN 1 ELSE 2 END AS tag FROM "
+      "u_good_date"
+      ") u JOIN u_miss_dim e ON u.k = e.k",
+      &bad_rows);
+  EXPECT_FALSE(bad_st.ok());
+}
+
 }  // namespace
 }  // namespace tinylamb

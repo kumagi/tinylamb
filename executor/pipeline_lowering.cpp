@@ -5613,7 +5613,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       const auto schema =
           output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
       // A set coercion on any column can raise an error before the join.
-      // Keep the filter above the set if any branch changes domains.
+      // Keep the filter above the set if any branch has a fallible coercion,
+      // and never push a filter on a column whose own domain changes.
       if (origin) {
         for (const auto& stream : streams) {
           if (stream.schema.ColumnCount() != schema.ColumnCount() ||
@@ -5625,8 +5626,25 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
             const auto& from = stream.schema.GetColumn(c);
             const auto& to = schema.GetColumn(c);
             if (!SameSetDomain(from, to)) {
-              origin.reset();
-              break;
+              const bool provably_null = from.Type() == VT::kNull &&
+                                         c < stream.provably_null_cols.size() &&
+                                         stream.provably_null_cols[c] != 0;
+              const uint8_t to_scale =
+                  to.HasNumericScale() ? to.NumericScale() : 0;
+              const bool infallible_widen =
+                  (from.Type() == VT::kInt64 && !from.IsBool() &&
+                   (to.Type() == VT::kDouble ||
+                    (to.Type() == VT::kNumeric &&
+                     (to.NumericPrecision() == 0 ||
+                      (to.NumericPrecision() >= to_scale &&
+                       to.NumericPrecision() - to_scale >= 20))))) ||
+                  (from.Type() == VT::kNumeric && to.Type() == VT::kDouble);
+              if (!provably_null && !infallible_widen) {
+                origin.reset();
+                break;
+              }
+              (*origin)[c].clear();
+              continue;
             }
             if (from.GetCollation() != 0) (*origin)[c].clear();
           }

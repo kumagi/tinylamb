@@ -2338,13 +2338,28 @@ class OocConcatSource final : public PipelineSource {
  public:
   OocConcatSource(std::vector<OocSetOpInputStream> inputs, Schema output_schema,
                   const std::vector<ValueType>& common_types = {});
+  ~OocConcatSource() override;
   [[nodiscard]] bool EmitsUncollatedVarchar(
       slot_t slot) const noexcept override;
+  bool AttachRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+      ValueType type) override;
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) override;
+  [[nodiscard]] bool HasRuntimeFilterDependency() const noexcept override;
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override;
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext*) override;
   Status Open(PipelineContext* ctx) override;
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
+  void ReleaseParallelWorker(size_t worker_id) noexcept override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return stage_dynamic_;
   }
@@ -2357,20 +2372,37 @@ class OocConcatSource final : public PipelineSource {
   }
 
  private:
+  struct ParallelBranchState;
+  struct ParallelWorkerState;
   Status StageDynamicInputs(PipelineContext* ctx);
+  [[nodiscard]] bool NeedsDynamicTypeCheck(
+      const TileView& batch) const noexcept;
+  void FinishWorkerBranch(ParallelWorkerState& pw, size_t worker_id, size_t bi,
+                          bool reached_eof) noexcept;
+  void ResetParallelState() noexcept;
 
   std::vector<OocSetOpInputStream> inputs_;
   Schema output_schema_;
   std::vector<ValueType> base_common_types_;
   std::vector<ValueType> common_types_;
   std::vector<uint8_t> seen_non_null_varchar_;
+  std::unique_ptr<std::atomic<uint8_t>[]> seen_varchar_atomic_;
+  size_t seen_varchar_count_{0};
+  std::atomic<bool> common_types_mutated_{false};
+  std::mutex type_mu_;
+  std::mutex runtime_filter_mu_;
+  std::mutex serial_fallback_mu_;
+  std::atomic<bool> has_runtime_filter_{false};
   std::unique_ptr<SpillableStore> staged_store_;
   Status common_type_status_{Status::kSuccess};
   size_t active_idx_{0};
-  bool opened_{false};
+  std::atomic<bool> opened_{false};
+  bool parallel_active_{false};
   bool cur_child_eof_{false};
   bool stage_dynamic_{false};
   bool staged_{false};
+  std::vector<std::unique_ptr<ParallelBranchState>> parallel_branches_;
+  std::vector<std::unique_ptr<ParallelWorkerState>> parallel_workers_;
 };
 
 class OocMergeAppendSource final : public PipelineSource {
