@@ -2241,6 +2241,9 @@ struct OocSetOpInputStream {
   std::shared_ptr<PipelineSource> source;
   std::vector<std::shared_ptr<PipelineOperator>> operators;
   Schema schema;
+  // Optional per-column flags (indexed by physical slot in `schema`): 1 when
+  // the producer is statically proven to emit only NULL in that column.
+  std::vector<uint8_t> provably_null_cols;
 };
 
 class OocConcatSource final : public PipelineSource {

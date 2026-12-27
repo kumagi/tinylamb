@@ -26207,7 +26207,138 @@ TEST(PipelineP3bTest, OocConcatSourceDynamicNumericWideningUniformAndOocSafe) {
       EXPECT_FALSE(res2.HasValue());
       EXPECT_EQ(res2.GetStatus().GetCode(), StatusCode::kInvalidArgument);
     }
+
+    // Provably-NULL VT::kNull inputs stay zero-copy streaming (no buffer
+    // memory grant or staging spill), while mixing a provably-NULL arm with a
+    // non-provably-NULL dynamic arm still stages and widens uniformly.
+    {
+      const std::vector<Row> null_rows{Row({Value()})};
+      OocConcatSource streaming_null(
+          {{.source = std::make_shared<ReplayableRowSource>(
+                std::vector<Row>{Row({Value(int64_t{99})})}),
+            .operators = {},
+            .schema = s_int,
+            .provably_null_cols = {0}},
+           {.source = std::make_shared<ReplayableRowSource>(null_rows),
+            .operators = {},
+            .schema = s_dyn,
+            .provably_null_cols = {1}}},
+          s_out);
+      EXPECT_FALSE(streaming_null.RequiresBufferMemoryGrant());
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, 64 * 1024, {});
+      ASSERT_EQ(streaming_null.Open(&ctx), Status::kSuccess);
+      DataChunk chunk;
+      size_t count = 0;
+      while (true) {
+        auto got = TestNextChunk(streaming_null, &ctx, &chunk, 16);
+        ASSERT_TRUE(got.HasValue()) << got.GetStatus();
+        if (!got.Value()) break;
+        count += chunk.Size();
+      }
+      EXPECT_EQ(count, 2U);
+      EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+    }
   }
+}
+
+TEST(PipelineP3bTest, OocConcatSourceProvablyNullStreamsAndDynamicStages) {
+  ASSIGN_OR_ASSERT_FAIL(
+      std::unique_ptr<Database>, db,
+      Database::Create("p3b_ooc_concat_pnull_" + RandomString()));
+  SqlEngine eng(*db);
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* ddl :
+         {"CREATE TABLE t (a INT64, b INT64, s STRING, s2 STRING)",
+          "INSERT INTO t VALUES (1, 10, 'x', 'a'), (2, 20, 'y', 'b')"}) {
+      auto res = eng.Execute(ctx, ddl);
+      ASSERT_TRUE(res.HasValue()) << ddl << ": " << eng.LastError();
+      (void)res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << ddl;
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  const auto explain_text = [&](TransactionContext& ctx,
+                                const std::string& sql) -> std::string {
+    auto res = eng.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+    if (!res.HasValue()) return {};
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    std::string out;
+    for (const Row& r : rows) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        out += r[0].AsStringView();
+        out += '\n';
+      }
+    }
+    return out;
+  };
+
+  const ScopedEnvVar always_spill("TINYLAMB_ALWAYS_SPILL", "1");
+  const TestKnobsGuard spill_guard(size_t{64} << 20, /*always_spill=*/true);
+  TransactionContext ctx = db->BeginContext();
+
+  // 1. Static NULL-padded UNION ALL over non-empty table stays zero-copy
+  // streaming even when Cascades optimizes the set operation.
+  const std::string static_union_explain = explain_text(
+      ctx,
+      "EXPLAIN ANALYZE SELECT a, b FROM t UNION ALL SELECT NULL, b FROM t");
+  EXPECT_NE(static_union_explain.find("granted=0B"), std::string::npos)
+      << static_union_explain;
+  EXPECT_NE(static_union_explain.find("spill_bytes=0B"), std::string::npos)
+      << static_union_explain;
+  EXPECT_NE(static_union_explain.find("spill_ops=0"), std::string::npos)
+      << static_union_explain;
+
+  // 2. Windowed 2-column ROLLUP with CASE WHEN GROUPING(s2)=0 THEN s END
+  // keeps Plan nodes: SetOperation (never degrades to DerivedInput) with no
+  // extra SetOperation staging spill.
+  const std::string rollup_explain = explain_text(
+      ctx,
+      "EXPLAIN ANALYZE SELECT s, s2, GROUPING(s) + GROUPING(s2) AS l, "
+      "RANK() OVER (PARTITION BY GROUPING(s) + GROUPING(s2), "
+      "CASE WHEN GROUPING(s2) = 0 THEN s END ORDER BY SUM(b)) "
+      "FROM t GROUP BY ROLLUP(s, s2)");
+  EXPECT_NE(rollup_explain.find("SetOperation est_rows="), std::string::npos)
+      << rollup_explain;
+  EXPECT_NE(rollup_explain.find("spill_ops=9"), std::string::npos)
+      << rollup_explain;
+
+  // 3. 3-way UNION ALL mixing INT64 + static NULL + genuinely dynamic
+  // JSON_EXTRACT_ARRAY struct field still stages OOC and widens uniformly.
+  const std::string dyn_sql =
+      "SELECT 99 AS x UNION ALL SELECT NULL AS x UNION ALL "
+      "SELECT u.d FROM UNNEST(JSON_EXTRACT_ARRAY('[{\"d\":0.5}]')) AS u";
+  const std::string dyn_explain =
+      explain_text(ctx, "EXPLAIN ANALYZE " + dyn_sql);
+  EXPECT_EQ(dyn_explain.find("granted=0B"), std::string::npos) << dyn_explain;
+  EXPECT_NE(dyn_explain.find("spill_ops=1"), std::string::npos) << dyn_explain;
+
+  auto dyn_res = eng.Execute(ctx, dyn_sql);
+  ASSERT_TRUE(dyn_res.HasValue()) << eng.LastError();
+  auto dyn_rows = dyn_res.Value().Collect();
+  ASSERT_EQ(dyn_res.Value().GetStatus(), Status::kSuccess);
+  ASSERT_EQ(dyn_rows.size(), 3U);
+  bool saw_null = false;
+  std::vector<double> non_null_vals;
+  for (const Row& r : dyn_rows) {
+    ASSERT_EQ(r.Count(), 1U);
+    if (r[0].IsNull()) {
+      saw_null = true;
+    } else {
+      ASSERT_EQ(r[0].type, ValueType::kDouble);
+      non_null_vals.push_back(r[0].value.double_value);
+    }
+  }
+  std::ranges::sort(non_null_vals);
+  EXPECT_TRUE(saw_null);
+  ASSERT_EQ(non_null_vals.size(), 2U);
+  EXPECT_DOUBLE_EQ(non_null_vals[0], 0.5);
+  EXPECT_DOUBLE_EQ(non_null_vals[1], 99.0);
+
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
 }  // namespace

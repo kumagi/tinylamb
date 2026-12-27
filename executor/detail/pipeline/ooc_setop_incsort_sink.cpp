@@ -1603,7 +1603,9 @@ OocConcatSource::OocConcatSource(std::vector<OocSetOpInputStream> inputs,
       }
       for (const OocSetOpInputStream& in : inputs_) {
         if (c < in.schema.ColumnCount() &&
-            in.schema.GetColumn(c).Type() == ValueType::kNull) {
+            in.schema.GetColumn(c).Type() == ValueType::kNull &&
+            (c >= in.provably_null_cols.size() ||
+             in.provably_null_cols[c] == 0)) {
           stage_dynamic_ = true;
           break;
         }
