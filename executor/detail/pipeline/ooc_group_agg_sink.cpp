@@ -8621,12 +8621,61 @@ struct OocGroupAggSink::CompactState {
     return SlotAsDouble(rec, f, kind) / static_cast<double>(count);
   }
 
+  [[nodiscard]] static bool MergeSlotNeedsSharedState(
+      const AggregateExpression* agg, const CompactState& dst,
+      const uint8_t* dst_rec, const AggFieldLayout& df, const CompactState& src,
+      const uint8_t* src_rec, const AggFieldLayout& sf) noexcept {
+    if (agg == nullptr) return false;
+    const AggregationType t = agg->GetType();
+    if (t == AT::kCount || t == AT::kMin || t == AT::kMax) return false;
+    const uint8_t sk = src.GetKind(src_rec, sf);
+    const int64_t src_cnt = src.GetEffectiveCount(src_rec, sf, sk);
+    if (sk == kKindEmpty && src_cnt == 0) return false;
+    const uint8_t dk = dst.GetKind(dst_rec, df);
+    if (t == AT::kAnyValue) {
+      return sk != kKindEmpty && dk == kKindEmpty && sk == kKindVarChar &&
+             !IsInlineString(AggStateLayout::LoadI64(src_rec, sf.value_offset));
+    }
+    if (t == AT::kSum || t == AT::kAvg) {
+      if (sk == kKindExact || dk == kKindExact || sk == kKindWideNumeric ||
+          dk == kKindWideNumeric) {
+        return true;
+      }
+      if (dk == kKindEmpty && dst.GetEffectiveCount(dst_rec, df, dk) == 0) {
+        return false;
+      }
+      if (sk == kKindDouble && dk == kKindDouble) {
+        double tmp = 0.0;
+        return !ExactF64Sum::TryInlineAdd(LoadDouble(dst_rec, df),
+                                          LoadDouble(src_rec, sf), &tmp);
+      }
+      if (sk == kKindDouble || dk == kKindDouble || IsNumericKind(sk) ||
+          IsNumericKind(dk)) {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  }
+
   Status EmitChunkForGids(PipelineContext* ctx,
                           const std::vector<const AggregateExpression*>& aggs,
                           const Schema& output_schema,
                           std::span<const uint32_t> gids,
                           std::vector<TileView>* out_chunks,
                           TileArena* ext_arena = nullptr) const {
+    return EmitChunkForGidsWithKeys(ctx, aggs, output_schema, gids, nullptr,
+                                    out_chunks, ext_arena);
+  }
+
+  template <typename KeyEmitter>
+  Status EmitChunkForGidsWithKeys(
+      PipelineContext* ctx, const std::vector<const AggregateExpression*>& aggs,
+      const Schema& output_schema, std::span<const uint32_t> gids,
+      KeyEmitter&& emit_keys, std::vector<TileView>* out_chunks,
+      TileArena* ext_arena = nullptr) const {
+    constexpr bool kCustomKeys =
+        !std::is_null_pointer_v<std::decay_t<KeyEmitter>>;
     if (gids.empty()) {
       return Status::kSuccess;
     }
@@ -8646,21 +8695,25 @@ struct OocGroupAggSink::CompactState {
       size_t est_bytes = static_cast<size_t>(std::min(
           chunk_est,
           static_cast<platform::UInt128>(TileArena::kMaxGrowthSlabBytes)));
-      for (size_t k = 0; k < ng && est_bytes < TileArena::kMaxGrowthSlabBytes;
-           ++k) {
-        if (key_types[k] != VT::kVarChar) continue;
-        const auto mask = static_cast<uint16_t>(1U << k);
-        for (uint32_t i = 0; i < count; ++i) {
-          const size_t g = gids[base + i];
-          if ((key_nulls[g] & mask) != 0U) continue;
-          std::array<char, 8> sbuf{};
-          const size_t len = StoredStringView(keys[(g * ng) + k], &sbuf).size();
-          if (len > StringSlice::kInlineLimit) {
-            est_bytes = SaturatingAddBytes(est_bytes, len);
+      if constexpr (!kCustomKeys) {
+        for (size_t k = 0; k < ng && est_bytes < TileArena::kMaxGrowthSlabBytes;
+             ++k) {
+          if (key_types[k] != VT::kVarChar) continue;
+          const auto mask = static_cast<uint16_t>(1U << k);
+          for (uint32_t i = 0; i < count; ++i) {
+            const size_t g = gids[base + i];
+            if ((key_nulls[g] & mask) != 0U) continue;
+            std::array<char, 8> sbuf{};
+            const size_t len =
+                StoredStringView(keys[(g * ng) + k], &sbuf).size();
+            if (len > StringSlice::kInlineLimit) {
+              est_bytes = SaturatingAddBytes(est_bytes, len);
+            }
           }
         }
       }
-      if (has_varchar_agg && est_bytes < TileArena::kMaxGrowthSlabBytes) {
+      if ((has_varchar_agg || agg_str_arena_bytes > 0) &&
+          est_bytes < TileArena::kMaxGrowthSlabBytes) {
         for (uint32_t i = 0;
              i < count && est_bytes < TileArena::kMaxGrowthSlabBytes; ++i) {
           est_bytes = SaturatingAddBytes(
@@ -8680,53 +8733,120 @@ struct OocGroupAggSink::CompactState {
       std::vector<TileColumnView> cols;
       cols.reserve(ncols);
 
-      for (size_t k = 0; k < ng; ++k) {
-        const Column& sc = output_schema.GetColumn(k);
-        if (key_types[k] == VT::kNull) {
-          ASSIGN_OR_RETURN(TileColumnView, cv,
-                           MakeSchemaNullCol(sc, count, arena));
-          cols.push_back(cv);
-          continue;
-        }
-        if (key_types[k] == VT::kVarChar) {
-          if ((sc.Type() == VT::kVarChar || sc.Type() == VT::kNull) &&
-              !sc.IsVector() && sc.GetCollation() == 0) {
-            TileColumnWriter::Options opts;
-            opts.zero_null_bitmap = true;
-            ASSIGN_OR_RETURN(
-                TileColumnWriter, w,
-                TileColumnWriter::BeginFlat(
-                    arena, VT::kVarChar, PhysType::FromLogical(VT::kVarChar),
-                    count, /*may_have_nulls=*/true, opts));
-            StringSlice* slices = w.DataAs<StringSlice>();
-            uint64_t* bm = w.NullBitmap();
-            const auto mask = static_cast<uint16_t>(1U << k);
-            uint32_t null_count = 0;
-            for (uint32_t i = 0; i < count; ++i) {
-              const size_t g = gids[base + i];
-              if ((key_nulls[g] & mask) != 0U) {
-                tile_detail::SetNullBit(bm, i);
-                ++null_count;
-              } else {
-                std::array<char, 8> sbuf{};
-                const std::string_view sv =
-                    StoredStringView(keys[(g * ng) + k], &sbuf);
-                if (sv.size() <= StringSlice::kInlineLimit) {
-                  slices[i] = StringSlice::MakeInline(sv);
+      if constexpr (kCustomKeys) {
+        RETURN_IF_FAIL(emit_keys(
+            arena, std::span<const uint32_t>(gids.data() + base, count),
+            &cols));
+      } else {
+        for (size_t k = 0; k < ng; ++k) {
+          const Column& sc = output_schema.GetColumn(k);
+          if (key_types[k] == VT::kNull) {
+            ASSIGN_OR_RETURN(TileColumnView, cv,
+                             MakeSchemaNullCol(sc, count, arena));
+            cols.push_back(cv);
+            continue;
+          }
+          if (key_types[k] == VT::kVarChar) {
+            if ((sc.Type() == VT::kVarChar || sc.Type() == VT::kNull) &&
+                !sc.IsVector() && sc.GetCollation() == 0) {
+              TileColumnWriter::Options opts;
+              opts.zero_null_bitmap = true;
+              ASSIGN_OR_RETURN(
+                  TileColumnWriter, w,
+                  TileColumnWriter::BeginFlat(
+                      arena, VT::kVarChar, PhysType::FromLogical(VT::kVarChar),
+                      count, /*may_have_nulls=*/true, opts));
+              StringSlice* slices = w.DataAs<StringSlice>();
+              uint64_t* bm = w.NullBitmap();
+              const auto mask = static_cast<uint16_t>(1U << k);
+              uint32_t null_count = 0;
+              for (uint32_t i = 0; i < count; ++i) {
+                const size_t g = gids[base + i];
+                if ((key_nulls[g] & mask) != 0U) {
+                  tile_detail::SetNullBit(bm, i);
+                  ++null_count;
                 } else {
-                  ASSIGN_OR_RETURN(StringSlice, sl, arena.StoreSlice(sv));
-                  slices[i] = sl;
+                  std::array<char, 8> sbuf{};
+                  const std::string_view sv =
+                      StoredStringView(keys[(g * ng) + k], &sbuf);
+                  if (sv.size() <= StringSlice::kInlineLimit) {
+                    slices[i] = StringSlice::MakeInline(sv);
+                  } else {
+                    ASSIGN_OR_RETURN(StringSlice, sl, arena.StoreSlice(sv));
+                    slices[i] = sl;
+                  }
                 }
               }
+              if (null_count == count) {
+                w.Abort();
+                ASSIGN_OR_RETURN(TileColumnView, cv,
+                                 MakeSchemaNullCol(sc, count, arena));
+                cols.push_back(cv);
+              } else {
+                cols.push_back(w.Commit(count, null_count));
+              }
+            } else {
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  EmitValuesTileCol(arena, sc, count,
+                                    [&](uint32_t i) -> StatusOr<Value> {
+                                      return KeyValueAt(gids[base + i], k);
+                                    }));
+              cols.push_back(cv);
             }
-            if (null_count == count) {
-              w.Abort();
+            continue;
+          }
+          if (key_types[k] == VT::kDouble) {
+            bool any_valid = false;
+            const auto mask = static_cast<uint16_t>(1U << k);
+            for (uint32_t i = 0; i < count; ++i) {
+              const size_t g = gids[base + i];
+              const bool is_null = (key_nulls[g] & mask) != 0U;
+              null_buf[i] = is_null ? 1U : 0U;
+              dbl_buf[i] =
+                  is_null ? 0.0 : std::bit_cast<double>(keys[(g * ng) + k]);
+              any_valid |= !is_null;
+            }
+            if (!any_valid) {
               ASSIGN_OR_RETURN(TileColumnView, cv,
                                MakeSchemaNullCol(sc, count, arena));
               cols.push_back(cv);
+            } else if (sc.Type() == VT::kDouble || sc.Type() == VT::kNull) {
+              ASSIGN_OR_RETURN(TileColumnView, cv,
+                               EmitFlatDoubleCol(arena, dbl_buf.data(),
+                                                 null_buf.data(), count));
+              cols.push_back(cv);
             } else {
-              cols.push_back(w.Commit(count, null_count));
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  EmitValuesTileCol(
+                      arena, sc, count, [&](uint32_t i) -> StatusOr<Value> {
+                        return null_buf[i] != 0 ? Value() : Value(dbl_buf[i]);
+                      }));
+              cols.push_back(cv);
             }
+            continue;
+          }
+          bool any_valid = false;
+          const auto mask = static_cast<uint16_t>(1U << k);
+          for (uint32_t i = 0; i < count; ++i) {
+            const size_t g = gids[base + i];
+            const bool is_null = (key_nulls[g] & mask) != 0U;
+            null_buf[i] = is_null ? 1U : 0U;
+            int_buf[i] = is_null ? 0 : keys[(g * ng) + k];
+            any_valid |= !is_null;
+          }
+          if (!any_valid) {
+            ASSIGN_OR_RETURN(TileColumnView, cv,
+                             MakeSchemaNullCol(sc, count, arena));
+            cols.push_back(cv);
+          } else if (SchemaColMatchesIntOrNull(sc, key_types[k])) {
+            ASSIGN_OR_RETURN(
+                TileColumnView, cv,
+                EmitFlatIntCol(arena, key_types[k],
+                               sc.Type() == VT::kInt64 && sc.IsBool(),
+                               int_buf.data(), null_buf.data(), count));
+            cols.push_back(cv);
           } else {
             ASSIGN_OR_RETURN(
                 TileColumnView, cv,
@@ -8736,67 +8856,6 @@ struct OocGroupAggSink::CompactState {
                                   }));
             cols.push_back(cv);
           }
-          continue;
-        }
-        if (key_types[k] == VT::kDouble) {
-          bool any_valid = false;
-          const auto mask = static_cast<uint16_t>(1U << k);
-          for (uint32_t i = 0; i < count; ++i) {
-            const size_t g = gids[base + i];
-            const bool is_null = (key_nulls[g] & mask) != 0U;
-            null_buf[i] = is_null ? 1U : 0U;
-            dbl_buf[i] =
-                is_null ? 0.0 : std::bit_cast<double>(keys[(g * ng) + k]);
-            any_valid |= !is_null;
-          }
-          if (!any_valid) {
-            ASSIGN_OR_RETURN(TileColumnView, cv,
-                             MakeSchemaNullCol(sc, count, arena));
-            cols.push_back(cv);
-          } else if (sc.Type() == VT::kDouble || sc.Type() == VT::kNull) {
-            ASSIGN_OR_RETURN(TileColumnView, cv,
-                             EmitFlatDoubleCol(arena, dbl_buf.data(),
-                                               null_buf.data(), count));
-            cols.push_back(cv);
-          } else {
-            ASSIGN_OR_RETURN(
-                TileColumnView, cv,
-                EmitValuesTileCol(
-                    arena, sc, count, [&](uint32_t i) -> StatusOr<Value> {
-                      return null_buf[i] != 0 ? Value() : Value(dbl_buf[i]);
-                    }));
-            cols.push_back(cv);
-          }
-          continue;
-        }
-        bool any_valid = false;
-        const auto mask = static_cast<uint16_t>(1U << k);
-        for (uint32_t i = 0; i < count; ++i) {
-          const size_t g = gids[base + i];
-          const bool is_null = (key_nulls[g] & mask) != 0U;
-          null_buf[i] = is_null ? 1U : 0U;
-          int_buf[i] = is_null ? 0 : keys[(g * ng) + k];
-          any_valid |= !is_null;
-        }
-        if (!any_valid) {
-          ASSIGN_OR_RETURN(TileColumnView, cv,
-                           MakeSchemaNullCol(sc, count, arena));
-          cols.push_back(cv);
-        } else if (SchemaColMatchesIntOrNull(sc, key_types[k])) {
-          ASSIGN_OR_RETURN(
-              TileColumnView, cv,
-              EmitFlatIntCol(arena, key_types[k],
-                             sc.Type() == VT::kInt64 && sc.IsBool(),
-                             int_buf.data(), null_buf.data(), count));
-          cols.push_back(cv);
-        } else {
-          ASSIGN_OR_RETURN(
-              TileColumnView, cv,
-              EmitValuesTileCol(arena, sc, count,
-                                [&](uint32_t i) -> StatusOr<Value> {
-                                  return KeyValueAt(gids[base + i], k);
-                                }));
-          cols.push_back(cv);
         }
       }
 
@@ -12602,6 +12661,38 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::FinalizeGroupJoin(
     }
   });
   OocGroupAggSink* dst = this;
+  const size_t target_dop =
+      std::max(worker_count_, ctx != nullptr ? ctx->effective_dop : size_t{1});
+  const size_t max_threads = (ctx != nullptr && target_dop > 1)
+                                 ? ParallelWorkerCount(target_dop)
+                                 : size_t{1};
+  auto make_empty_source = [&]() -> std::shared_ptr<PipelineSource> {
+    if (dst == this) {
+      ReleaseGroupJoinState();
+      if (grant_cache_.has_value() && mem_bytes_ > 0) {
+        grant_cache_->Release(mem_bytes_);
+      }
+      ResetAllMemBytes();
+    } else if (dst != nullptr) {
+      dst->ReleaseGroupJoinState();
+      if (dst->grant_cache_.has_value()) {
+        dst->grant_cache_->ReleaseAll();
+      }
+    }
+    if (grant_cache_.has_value()) {
+      grant_cache_->FlushUnusedCache();
+    }
+    output_groups_ = std::make_shared<std::atomic<size_t>>(0);
+    group_join_groups_emitted_ = 0;
+    finalized_ = true;
+    auto out_guard = std::move(consumer_guard_);
+    consumer_guard_.reset();
+    auto out_cache = std::move(grant_cache_);
+    grant_cache_.reset();
+    return std::make_shared<TileVectorSource>(
+        std::vector<TileView>{}, label_ + "Output", std::move(out_guard),
+        std::move(out_cache));
+  };
   if (!workers_.empty()) {
     std::vector<OocGroupAggSink*> active;
     for (auto& w : workers_) {
@@ -12613,42 +12704,85 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::FinalizeGroupJoin(
       }
     }
     if (active.empty()) {
-      output_groups_ = std::make_shared<std::atomic<size_t>>(0);
-      finalized_ = true;
-      auto out_guard = std::move(consumer_guard_);
-      consumer_guard_.reset();
-      auto out_cache = std::move(grant_cache_);
-      grant_cache_.reset();
-      return std::make_shared<TileVectorSource>(
-          std::vector<TileView>{}, label_ + "Output", std::move(out_guard),
-          std::move(out_cache));
+      dst = nullptr;
+      return make_empty_source();
     }
     dst = active[0];
-    const auto& updates = dst->group_join_state_->layout.updates;
-    const size_t width = updates.size();
-    for (size_t wi = 1; wi < active.size(); ++wi) {
-      OocGroupAggSink* src = active[wi];
-      for (size_t slot = 0; slot < src->group_join_touched_.size(); ++slot) {
-        if (src->group_join_touched_[slot] == 0) continue;
-        if ((slot & 4095U) == 0) {
-          RETURN_IF_FAIL(CheckOocCancel(ctx));
-        }
-        dst->group_join_touched_[slot] = 1;
-        uint8_t* dst_rec = dst->group_join_state_->GroupPtr(slot);
-        const uint8_t* src_rec = src->group_join_state_->GroupPtr(slot);
+    if (active.size() > 1) {
+      const auto& updates = dst->group_join_state_->layout.updates;
+      const size_t width = updates.size();
+      const size_t domain = dst->group_join_touched_.size();
+      constexpr size_t kStripeAlign = 64;
+      constexpr size_t kMinSlotsPerTask = 1024;
+      constexpr size_t kMinParallelMergeWork = 4096;
+      size_t merge_tasks = 1;
+      if (max_threads > 1 && domain >= kMinSlotsPerTask * 2 &&
+          domain * (active.size() - 1) >= kMinParallelMergeWork) {
+        merge_tasks = std::min(
+            max_threads, (domain + kMinSlotsPerTask - 1) / kMinSlotsPerTask);
+      }
+      std::mutex shared_state_mu;
+      CompactState* dst_state = dst->group_join_state_.get();
+      uint8_t* dst_touched = dst->group_join_touched_.data();
+      auto merge_range = [&](size_t lo, size_t hi, bool parallel) -> Status {
         try {
-          for (size_t i = 0; i < width; ++i) {
-            const AggFieldLayout& df =
-                dst->group_join_state_->state_layout.fields[i];
-            const AggFieldLayout& sf =
-                src->group_join_state_->state_layout.fields[i];
-            RETURN_IF_FAIL(dst->group_join_state_->MergeSlot(
-                aggregates_[updates[i]], dst_rec, df, *src->group_join_state_,
-                src_rec, sf));
+          for (size_t wi = 1; wi < active.size(); ++wi) {
+            const OocGroupAggSink* src = active[wi];
+            const size_t src_hi = std::min(hi, src->group_join_touched_.size());
+            const uint8_t* src_touched = src->group_join_touched_.data();
+            const CompactState& src_state = *src->group_join_state_;
+            for (size_t slot = lo; slot < src_hi; ++slot) {
+              if ((slot & 4095U) == 0) {
+                RETURN_IF_FAIL(CheckOocCancel(ctx));
+              }
+              if (src_touched[slot] == 0) continue;
+              dst_touched[slot] = 1;
+              uint8_t* dst_rec = dst_state->GroupPtr(slot);
+              const uint8_t* src_rec = src_state.GroupPtr(slot);
+              for (size_t i = 0; i < width; ++i) {
+                const AggFieldLayout& df = dst_state->state_layout.fields[i];
+                const AggFieldLayout& sf = src_state.state_layout.fields[i];
+                const AggregateExpression* agg = aggregates_[updates[i]];
+                const bool need_lock =
+                    parallel &&
+                    CompactState::MergeSlotNeedsSharedState(
+                        agg, *dst_state, dst_rec, df, src_state, src_rec, sf);
+                std::unique_lock<std::mutex> lk(shared_state_mu,
+                                                std::defer_lock);
+                if (need_lock) lk.lock();
+                RETURN_IF_FAIL(dst_state->MergeSlot(agg, dst_rec, df, src_state,
+                                                    src_rec, sf));
+              }
+            }
           }
         } catch (const std::bad_alloc&) {
           return Status::kMemoryLimitExceeded;
         }
+        return Status::kSuccess;
+      };
+      if (merge_tasks > 1) {
+        const size_t raw_stripe = (domain + merge_tasks - 1) / merge_tasks;
+        const size_t stripe =
+            ((raw_stripe + kStripeAlign - 1) / kStripeAlign) * kStripeAlign;
+        const size_t actual_tasks = (domain + stripe - 1) / stripe;
+        RETURN_IF_FAIL(
+            RunParallelScoped(ctx, actual_tasks, [&](size_t t) -> Status {
+              const size_t lo = t * stripe;
+              const size_t hi = std::min(domain, lo + stripe);
+              return merge_range(lo, hi, /*parallel=*/true);
+            }));
+      } else {
+        RETURN_IF_FAIL(merge_range(0, domain, /*parallel=*/false));
+      }
+    }
+    // Release donor and inactive workers before reserving output memory.
+    for (auto& w : workers_) {
+      if (w != nullptr && w.get() != dst) {
+        w->ReleaseGroupJoinState();
+        if (w->grant_cache_.has_value()) {
+          w->grant_cache_->ReleaseAll();
+        }
+        w.reset();
       }
     }
   }
@@ -12671,6 +12805,521 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::FinalizeGroupJoin(
   const size_t na = aggregates_.size();
   const auto& jc = *group_join_ctx_;
   const size_t bn = dst->group_join_build_count_;
+  const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  const bool spill_requested = ctx != nullptr && ctx->grant.SpillRequested();
+  const bool schema_matches = (ng + na == output_schema_.ColumnCount()) &&
+                              direct_topn_consumer_ == nullptr;
+  if (dst->group_join_state_ != nullptr && schema_matches && !always_spill &&
+      !spill_requested) {
+    if (active_slots.empty()) {
+      return make_empty_source();
+    }
+    const size_t emit_rows = (!having_predicate_ && output_limit_.has_value())
+                                 ? std::min(active_slots.size(), *output_limit_)
+                                 : active_slots.size();
+    if (emit_rows == 0) {
+      RETURN_IF_FAIL(dst->group_join_state_->CheckGidsSumOverflows(
+          ctx, active_slots, aggregates_));
+      return make_empty_source();
+    }
+    const bool use_rows = !jc.build_rows.empty();
+    const bool use_tile = !use_rows && jc.build_tile.has_value();
+    const bool use_tuples =
+        !use_rows && !use_tile && jc.build_tuples.has_value();
+    bool any_varlen_key = false;
+    for (size_t k = 0; k < ng; ++k) {
+      const Column& sc = output_schema_.GetColumn(k);
+      const VT vt = sc.Type();
+      if (sc.IsVector() || vt == VT::kVarChar || vt == VT::kBytes ||
+          vt == VT::kStruct || vt == VT::kArray || vt == VT::kNull) {
+        any_varlen_key = true;
+        break;
+      }
+    }
+    const size_t num_chunks =
+        (emit_rows + kDefaultVectorSize - 1) / kDefaultVectorSize;
+    const size_t agg_arena = dst->group_join_state_->agg_str_arena_bytes;
+    const platform::UInt128 base_out =
+        CompactState::ChunkOutputBytes(output_schema_, emit_rows, num_chunks) +
+        agg_arena;
+    const size_t key_varlen_bound =
+        !any_varlen_key
+            ? size_t{0}
+            : (use_tuples ? jc.build_tuples->MemoryBytes()
+                          : (use_tile ? EstimateTileMemoryBytes(*jc.build_tile)
+                                      : SIZE_MAX));
+    const size_t est_reserve =
+        static_cast<size_t>(std::min<platform::UInt128>(base_out, SIZE_MAX));
+    if (est_reserve < SIZE_MAX) {
+      if (budget_bytes_ > 0 &&
+          WillAddExceed(dst->mem_bytes_, est_reserve, budget_bytes_)) {
+        (void)TryGrowOperatorBudget(
+            ctx, &budget_bytes_,
+            SaturatingAddBytes(dst->mem_bytes_, est_reserve), est_reserve,
+            /*geometric=*/false);
+      }
+      const bool budget_ok =
+          budget_bytes_ == 0 ||
+          !WillAddExceed(dst->mem_bytes_, est_reserve, budget_bytes_);
+      size_t output_reserved = 0;
+      const ScopeExit release_output_res([&]() noexcept {
+        if (output_reserved > 0 && grant_cache_.has_value()) {
+          grant_cache_->Release(output_reserved);
+          grant_cache_->FlushUnusedCache();
+        }
+      });
+      if (budget_ok && (!grant_cache_.has_value() || est_reserve == 0 ||
+                        grant_cache_->Reserve(est_reserve))) {
+        output_reserved = est_reserve;
+        if (output_limit_.has_value()) {
+          RETURN_IF_FAIL(dst->group_join_state_->CheckGidsSumOverflows(
+              ctx, active_slots, aggregates_));
+        }
+        std::vector<size_t> build_col_indices(group_join_build_cols_.begin(),
+                                              group_join_build_cols_.end());
+        auto emit_keys = [&](TileArena& arena, std::span<const uint32_t> slots,
+                             std::vector<TileColumnView>* cols) -> Status {
+          const auto count = static_cast<uint32_t>(slots.size());
+          auto emit_row_values = [&](size_t k) -> StatusOr<TileColumnView> {
+            const slot_t bcol = group_join_build_cols_[k];
+            const Column& sc = output_schema_.GetColumn(k);
+            return CompactState::EmitValuesTileCol(
+                arena, sc, count, [&](uint32_t i) -> StatusOr<Value> {
+                  const uint32_t s = slots[i];
+                  if (s >= bn) return Value();
+                  if (s >= jc.build_rows.size() ||
+                      bcol >= jc.build_rows[s].Count()) {
+                    return StatusError(
+                        SC::kCorrupt,
+                        "failed to read build key during group-join output");
+                  }
+                  return jc.build_rows[s][bcol];
+                });
+          };
+          if (use_rows) {
+            for (size_t k = 0; k < ng; ++k) {
+              ASSIGN_OR_RETURN(TileColumnView, cv, emit_row_values(k));
+              cols->push_back(cv);
+            }
+            return Status::kSuccess;
+          }
+          if (use_tile) {
+            const TileView& bt = *jc.build_tile;
+            const bool bt_has_sel = bt.HasSelection();
+            for (size_t k = 0; k < ng; ++k) {
+              const slot_t bcol = group_join_build_cols_[k];
+              if (bcol >= bt.ColumnCount()) {
+                return StatusError(
+                    SC::kCorrupt,
+                    "failed to read build key during group-join output");
+              }
+              const Column& sc = output_schema_.GetColumn(k);
+              const TileColumnView& src = bt.Col(bcol);
+              if (src.logical_type == VT::kNull) {
+                ASSIGN_OR_RETURN(
+                    TileColumnView, cv,
+                    CompactState::MakeSchemaNullCol(sc, count, arena));
+                cols->push_back(cv);
+                continue;
+              }
+              const bool flat_ok =
+                  !bt_has_sel && src.encoding == TileEncoding::kFlat &&
+                  !src.is_json && !src.has_mixed_collation &&
+                  !src.is_heterogeneous && !sc.IsVector() &&
+                  (sc.Type() == VT::kNull || src.logical_type == sc.Type());
+              const bool has_nulls = src.null_bm != nullptr;
+              if (flat_ok &&
+                  (src.logical_type == VT::kInt64 ||
+                   src.logical_type == VT::kDate ||
+                   src.logical_type == VT::kTime) &&
+                  src.phys_type.kind == PhysTypeKind::kI64 &&
+                  (src.logical_type != VT::kInt64 || sc.Type() == VT::kNull ||
+                   (src.IsUnsigned() == sc.IsUnsigned() &&
+                    src.is_bool == sc.IsBool()))) {
+                TileColumnWriter::Options opts;
+                opts.is_bool = src.is_bool;
+                opts.zero_null_bitmap = true;
+                ASSIGN_OR_RETURN(
+                    TileColumnWriter, w,
+                    TileColumnWriter::BeginFlat(arena, src.logical_type,
+                                                src.phys_type, count,
+                                                /*may_have_nulls=*/true, opts));
+                const auto* src_vals = static_cast<const int64_t*>(src.data);
+                auto* dst_vals = w.DataAs<int64_t>();
+                uint64_t* dst_bm = w.NullBitmap();
+                uint32_t null_count = 0;
+                for (uint32_t i = 0; i < count; ++i) {
+                  const uint32_t s = slots[i];
+                  if (s >= bn) {
+                    tile_detail::SetNullBit(dst_bm, i);
+                    ++null_count;
+                  } else if (s >= src.phys_rows) {
+                    w.Abort();
+                    return StatusError(
+                        SC::kCorrupt,
+                        "failed to read build key during group-join output");
+                  } else if (has_nulls &&
+                             tile_detail::TestNullBit(src.null_bm, s)) {
+                    tile_detail::SetNullBit(dst_bm, i);
+                    ++null_count;
+                  } else {
+                    dst_vals[i] = src_vals[s];
+                  }
+                }
+                if (null_count == count) {
+                  w.Abort();
+                  ASSIGN_OR_RETURN(
+                      TileColumnView, cv,
+                      CompactState::MakeSchemaNullCol(sc, count, arena));
+                  cols->push_back(cv);
+                } else {
+                  cols->push_back(w.Commit(count, null_count));
+                }
+                continue;
+              }
+              if (flat_ok && src.logical_type == VT::kDouble &&
+                  src.phys_type.kind == PhysTypeKind::kF64) {
+                TileColumnWriter::Options opts;
+                opts.zero_null_bitmap = true;
+                ASSIGN_OR_RETURN(TileColumnWriter, w,
+                                 TileColumnWriter::BeginFlat(
+                                     arena, VT::kDouble, src.phys_type, count,
+                                     /*may_have_nulls=*/true, opts));
+                const auto* src_vals = static_cast<const double*>(src.data);
+                auto* dst_vals = w.DataAs<double>();
+                uint64_t* dst_bm = w.NullBitmap();
+                uint32_t null_count = 0;
+                for (uint32_t i = 0; i < count; ++i) {
+                  const uint32_t s = slots[i];
+                  if (s >= bn) {
+                    tile_detail::SetNullBit(dst_bm, i);
+                    ++null_count;
+                  } else if (s >= src.phys_rows) {
+                    w.Abort();
+                    return StatusError(
+                        SC::kCorrupt,
+                        "failed to read build key during group-join output");
+                  } else if (has_nulls &&
+                             tile_detail::TestNullBit(src.null_bm, s)) {
+                    tile_detail::SetNullBit(dst_bm, i);
+                    ++null_count;
+                  } else {
+                    dst_vals[i] = src_vals[s];
+                  }
+                }
+                if (null_count == count) {
+                  w.Abort();
+                  ASSIGN_OR_RETURN(
+                      TileColumnView, cv,
+                      CompactState::MakeSchemaNullCol(sc, count, arena));
+                  cols->push_back(cv);
+                } else {
+                  cols->push_back(w.Commit(count, null_count));
+                }
+                continue;
+              }
+              if (flat_ok &&
+                  (src.logical_type == VT::kVarChar ||
+                   src.logical_type == VT::kBytes) &&
+                  src.phys_type.kind == PhysTypeKind::kSlice16) {
+                TileColumnWriter::Options opts;
+                opts.zero_null_bitmap = true;
+                ASSIGN_OR_RETURN(
+                    TileColumnWriter, w,
+                    TileColumnWriter::BeginFlat(arena, src.logical_type,
+                                                src.phys_type, count,
+                                                /*may_have_nulls=*/true, opts));
+                const auto* src_vals =
+                    static_cast<const StringSlice*>(src.data);
+                auto* dst_vals = w.DataAs<StringSlice>();
+                uint64_t* dst_bm = w.NullBitmap();
+                uint32_t null_count = 0;
+                for (uint32_t i = 0; i < count; ++i) {
+                  const uint32_t s = slots[i];
+                  if (s >= bn) {
+                    tile_detail::SetNullBit(dst_bm, i);
+                    ++null_count;
+                  } else if (s >= src.phys_rows) {
+                    w.Abort();
+                    return StatusError(
+                        SC::kCorrupt,
+                        "failed to read build key during group-join output");
+                  } else if (has_nulls &&
+                             tile_detail::TestNullBit(src.null_bm, s)) {
+                    tile_detail::SetNullBit(dst_bm, i);
+                    ++null_count;
+                  } else {
+                    const StringSlice sl = src_vals[s];
+                    if (sl.IsInlined()) {
+                      dst_vals[i] = sl;
+                    } else {
+                      ASSIGN_OR_RETURN(StringSlice, copied,
+                                       arena.StoreSlice(sl.View()));
+                      dst_vals[i] = copied;
+                    }
+                  }
+                }
+                if (null_count == count) {
+                  w.Abort();
+                  ASSIGN_OR_RETURN(
+                      TileColumnView, cv,
+                      CompactState::MakeSchemaNullCol(sc, count, arena));
+                  cols->push_back(cv);
+                } else {
+                  TileColumnView cv = w.Commit(count, null_count);
+                  cv.collation = src.collation;
+                  cols->push_back(cv);
+                }
+                continue;
+              }
+              ASSIGN_OR_RETURN(
+                  TileColumnView, cv,
+                  CompactState::EmitValuesTileCol(
+                      arena, sc, count, [&](uint32_t i) -> StatusOr<Value> {
+                        const uint32_t s = slots[i];
+                        if (s >= bn) return Value();
+                        return bt.ValueAt(bcol, s);
+                      }));
+              cols->push_back(cv);
+            }
+            return Status::kSuccess;
+          }
+          if (use_tuples) {
+            std::array<const uint8_t*, kDefaultVectorSize> ptrs{};
+            for (uint32_t i = 0; i < count; ++i) {
+              const uint32_t s = slots[i];
+              if (s < bn) {
+                if (s >= jc.build_tuple_ptrs.size()) {
+                  return StatusError(
+                      SC::kCorrupt,
+                      "failed to read build key during group-join output");
+                }
+                ptrs[i] = jc.build_tuple_ptrs[s];
+              } else {
+                ptrs[i] = nullptr;
+              }
+            }
+            TileView keys_tile;
+            const Status gst = jc.build_tuples->GatherRowsToTile(
+                std::span<const uint8_t* const>(ptrs.data(), count), arena,
+                &keys_tile, std::span<const size_t>(build_col_indices),
+                /*copy_strings=*/true);
+            if (!gst.ok()) {
+              return gst.GetCode() == SC::kTooBigData
+                         ? Status::kMemoryLimitExceeded
+                         : gst;
+            }
+            if (keys_tile.Size() != count || keys_tile.ColumnCount() != ng) {
+              return StatusError(
+                  SC::kCorrupt,
+                  "failed to read build key during group-join output");
+            }
+            for (size_t k = 0; k < ng; ++k) {
+              const Column& sc = output_schema_.GetColumn(k);
+              TileColumnView cv = keys_tile.Col(k);
+              if (cv.logical_type == VT::kNull) {
+                ASSIGN_OR_RETURN(
+                    TileColumnView, nc,
+                    CompactState::MakeSchemaNullCol(sc, count, arena));
+                cols->push_back(nc);
+              } else if (!sc.IsVector() && !cv.is_heterogeneous &&
+                         !cv.is_json &&
+                         cv.phys_type.kind != PhysTypeKind::kBoxedValue &&
+                         cv.logical_type != VT::kNumeric &&
+                         (sc.Type() == VT::kNull ||
+                          cv.logical_type == sc.Type()) &&
+                         (cv.logical_type != VT::kInt64 ||
+                          sc.Type() == VT::kNull ||
+                          cv.IsUnsigned() == sc.IsUnsigned())) {
+                if (cv.logical_type == VT::kInt64 && sc.IsBool()) {
+                  cv.is_bool = true;
+                }
+                if (cv.logical_type == VT::kVarChar &&
+                    cv.collation == Collation::kNone &&
+                    sc.GetCollation() != 0) {
+                  cv.collation = static_cast<Collation>(sc.GetCollation());
+                }
+                cols->push_back(cv);
+              } else {
+                ASSIGN_OR_RETURN(
+                    TileColumnView, vc,
+                    CompactState::EmitValuesTileCol(
+                        arena, sc, count, [&](uint32_t i) -> StatusOr<Value> {
+                          return keys_tile.ValueAt(k, i);
+                        }));
+                cols->push_back(vc);
+              }
+            }
+            return Status::kSuccess;
+          }
+          for (uint32_t i = 0; i < count; ++i) {
+            if (slots[i] < bn) {
+              return StatusError(
+                  SC::kCorrupt,
+                  "failed to read build key during group-join output");
+            }
+          }
+          for (size_t k = 0; k < ng; ++k) {
+            ASSIGN_OR_RETURN(TileColumnView, nc,
+                             CompactState::MakeSchemaNullCol(
+                                 output_schema_.GetColumn(k), count, arena));
+            cols->push_back(nc);
+          }
+          return Status::kSuccess;
+        };
+
+        const bool varlen_fits_budget =
+            !any_varlen_key ||
+            (key_varlen_bound != SIZE_MAX &&
+             base_out + key_varlen_bound <= SIZE_MAX &&
+             (budget_bytes_ == 0 ||
+              !WillAddExceed(dst->mem_bytes_,
+                             static_cast<size_t>(base_out + key_varlen_bound),
+                             budget_bytes_)));
+        const bool can_parallel_emit =
+            varlen_fits_budget && num_chunks >= 4 && max_threads > 1;
+        std::vector<TileView> out_chunks;
+        bool emit_ok = true;
+        if (can_parallel_emit) {
+          const size_t emit_tasks = std::min(max_threads, (num_chunks + 1) / 2);
+          std::vector<std::vector<TileView>> shard_chunks(emit_tasks);
+          RETURN_IF_FAIL(
+              RunParallelScoped(ctx, emit_tasks, [&](size_t t) -> Status {
+                const size_t c_lo = (num_chunks * t) / emit_tasks;
+                const size_t c_hi = (num_chunks * (t + 1)) / emit_tasks;
+                const size_t r_lo = c_lo * kDefaultVectorSize;
+                const size_t r_hi =
+                    std::min(emit_rows, c_hi * kDefaultVectorSize);
+                if (r_lo >= r_hi) return Status::kSuccess;
+                return dst->group_join_state_->EmitChunkForGidsWithKeys(
+                    ctx, aggregates_, output_schema_,
+                    std::span<const uint32_t>(active_slots.data() + r_lo,
+                                              r_hi - r_lo),
+                    emit_keys, &shard_chunks[t]);
+              }));
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                out_chunks.reserve(num_chunks);
+                for (auto& sc_vec : shard_chunks) {
+                  for (TileView& tv : sc_vec) {
+                    out_chunks.push_back(std::move(tv));
+                  }
+                }
+                return Status::kSuccess;
+              },
+              "OOC group-join output chunks out of memory",
+              SC::kMemoryLimitExceeded));
+        } else if (!any_varlen_key) {
+          RETURN_IF_FAIL(dst->group_join_state_->EmitChunkForGidsWithKeys(
+              ctx, aggregates_, output_schema_,
+              std::span<const uint32_t>(active_slots.data(), emit_rows),
+              emit_keys, &out_chunks));
+        } else {
+          // Bound variable-length key output chunk-by-chunk against budget.
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                out_chunks.reserve(num_chunks);
+                return Status::kSuccess;
+              },
+              "OOC group-join output chunks out of memory",
+              SC::kMemoryLimitExceeded));
+          size_t running_bytes = 0;
+          for (size_t base = 0; base < emit_rows; base += kDefaultVectorSize) {
+            const size_t cnt =
+                std::min<size_t>(kDefaultVectorSize, emit_rows - base);
+            const size_t before_sz = out_chunks.size();
+            RETURN_IF_FAIL(dst->group_join_state_->EmitChunkForGidsWithKeys(
+                ctx, aggregates_, output_schema_,
+                std::span<const uint32_t>(active_slots.data() + base, cnt),
+                emit_keys, &out_chunks));
+            for (size_t ci = before_sz; ci < out_chunks.size(); ++ci) {
+              running_bytes = SaturatingAddBytes(
+                  running_bytes, EstimateTileMemoryBytes(out_chunks[ci]));
+            }
+            if (budget_bytes_ > 0 &&
+                WillAddExceed(dst->mem_bytes_, running_bytes, budget_bytes_) &&
+                !TryGrowOperatorBudget(
+                    ctx, &budget_bytes_,
+                    SaturatingAddBytes(dst->mem_bytes_, running_bytes),
+                    running_bytes > output_reserved
+                        ? (running_bytes - output_reserved)
+                        : 0,
+                    /*geometric=*/false)) {
+              emit_ok = false;
+              break;
+            }
+          }
+        }
+        size_t out_count = emit_rows;
+        if (emit_ok && having_predicate_) {
+          RETURN_IF_FAIL(FilterChunksByHaving(
+              ctx, having_predicate_, having_conjuncts_, output_schema_,
+              output_limit_, &out_chunks, &out_count));
+        }
+        if (emit_ok) {
+          size_t actual_bytes = 0;
+          for (const TileView& tc : out_chunks) {
+            actual_bytes =
+                SaturatingAddBytes(actual_bytes, EstimateTileMemoryBytes(tc));
+          }
+          if (budget_bytes_ > 0 && actual_bytes > budget_bytes_) {
+            (void)TryGrowOperatorBudget(ctx, &budget_bytes_, actual_bytes,
+                                        actual_bytes > output_reserved
+                                            ? (actual_bytes - output_reserved)
+                                            : 0,
+                                        /*geometric=*/false);
+          }
+          const bool fit_budget =
+              (budget_bytes_ == 0 || actual_bytes <= budget_bytes_) &&
+              (ctx == nullptr || !ctx->grant.SpillRequested());
+          bool fit_grant = true;
+          if (fit_budget && actual_bytes > output_reserved) {
+            const size_t delta = actual_bytes - output_reserved;
+            fit_grant =
+                !grant_cache_.has_value() || grant_cache_->Reserve(delta);
+            if (fit_grant) {
+              output_reserved = actual_bytes;
+            }
+          } else if (fit_budget && actual_bytes < output_reserved) {
+            if (grant_cache_.has_value()) {
+              grant_cache_->Release(output_reserved - actual_bytes);
+            }
+            output_reserved = actual_bytes;
+          }
+          if (fit_budget && fit_grant) {
+            if (dst == this) {
+              ReleaseGroupJoinState();
+              if (grant_cache_.has_value() && mem_bytes_ > 0) {
+                grant_cache_->Release(mem_bytes_);
+              }
+              ResetAllMemBytes();
+            } else {
+              dst->ReleaseGroupJoinState();
+              if (dst->grant_cache_.has_value()) {
+                dst->grant_cache_->ReleaseAll();
+              }
+            }
+            if (grant_cache_.has_value()) {
+              grant_cache_->FlushUnusedCache();
+            }
+            output_reserved = 0;
+            output_groups_ = std::make_shared<std::atomic<size_t>>(out_count);
+            group_join_groups_emitted_ = out_count;
+            finalized_ = true;
+            auto out_guard = std::move(consumer_guard_);
+            consumer_guard_.reset();
+            auto out_cache = std::move(grant_cache_);
+            grant_cache_.reset();
+            return WrapWithObservedBytes(
+                std::make_shared<TileVectorSource>(
+                    std::move(out_chunks), label_ + "Output",
+                    std::move(out_guard), std::move(out_cache)),
+                actual_bytes);
+          }
+        }
+      }
+    }
+  }
   auto build_row = [&](size_t idx) -> StatusOr<std::optional<Row>> {
     const uint32_t slot = active_slots[idx];
     Row row(std::vector<Value>(ng + na));
