@@ -1185,6 +1185,9 @@ Status ApplyOperatorChainTile(PipelineContext* ctx, std::span<const OpPtr> ops,
 namespace {
 StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
                                                  const OpVec& ops, size_t dop);
+Status RunScopedParallelBranches(PipelineContext* ctx, size_t count,
+                                 const char* err_msg,
+                                 const std::function<Status(size_t)>& fn);
 }  // namespace
 
 FanoutPipelineSink::FanoutPipelineSink(std::vector<Branch> branches) {
@@ -1490,10 +1493,10 @@ Status FanoutPipelineSink::Combine(PipelineContext* ctx) {
     ws.scratch.Reset();
     ws.arena.ReleaseAll();
   }
-  for (auto& b : branches_) {
-    const bool any_early_stop = std::ranges::any_of(
-        workers_, [bi = static_cast<size_t>(&b - branches_.data())](
-                      const WorkerScratch& ws) {
+  for (size_t bi = 0; bi < branches_.size(); ++bi) {
+    auto& b = branches_[bi];
+    const bool any_early_stop =
+        std::ranges::any_of(workers_, [bi](const WorkerScratch& ws) {
           return bi < ws.exhausted.size() && ws.exhausted[bi] != 0;
         });
     b.worker_prefix_filters.clear();
@@ -1516,18 +1519,29 @@ Status FanoutPipelineSink::Combine(PipelineContext* ctx) {
         }
       }
     }
-    RETURN_IF_FAIL(b.spec.sink->Combine(ctx));
   }
   workers_.clear();
-  return Status::kSuccess;
+  const bool run_parallel = ctx != nullptr && branches_.size() > 1 &&
+                            (ctx->permitted_dop > 1 || worker_count_ > 1) &&
+                            ParallelWorkerCount(branches_.size()) > 1;
+  if (!run_parallel) {
+    for (auto& b : branches_) {
+      if (ctx != nullptr) RETURN_IF_FAIL(ctx->CheckCancelled());
+      RETURN_IF_FAIL(b.spec.sink->Combine(ctx));
+    }
+    return Status::kSuccess;
+  }
+  return RunScopedParallelBranches(
+      ctx, branches_.size(), "fanout branch combine failed",
+      [&](size_t bi) -> Status {
+        return branches_[bi].spec.sink->Combine(ctx);
+      });
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> FanoutPipelineSink::Finalize(
     PipelineContext* ctx) {
-  for (auto& b : branches_) {
-    RETURN_IF_FAIL(ctx->CheckCancelled());
-    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, out,
-                     b.spec.sink->Finalize(ctx));
+  auto publish_branch = [&](BranchRuntime& b,
+                            std::shared_ptr<PipelineSource> out) -> Status {
     if (b.spec.output_binding) {
       RETURN_IF_FAIL(
           b.spec.output_binding->Bind(std::move(out), b.spec.completion));
@@ -1541,6 +1555,33 @@ StatusOr<std::shared_ptr<PipelineSource>> FanoutPipelineSink::Finalize(
     b.spec.operators.clear();
     b.spec.sink.reset();
     b.kernel.reset();
+    return Status::kSuccess;
+  };
+  const bool run_parallel = ctx != nullptr && branches_.size() > 1 &&
+                            (ctx->permitted_dop > 1 || worker_count_ > 1) &&
+                            ParallelWorkerCount(branches_.size()) > 1;
+  if (!run_parallel) {
+    for (auto& b : branches_) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, out,
+                       b.spec.sink->Finalize(ctx));
+      RETURN_IF_FAIL(publish_branch(b, std::move(out)));
+    }
+    return std::make_shared<TileVectorSource>(std::vector<TileView>{},
+                                              "FanoutComplete");
+  }
+  std::vector<std::shared_ptr<PipelineSource>> outputs(branches_.size());
+  RETURN_IF_FAIL(RunScopedParallelBranches(
+      ctx, branches_.size(), "fanout branch finalize failed",
+      [&](size_t bi) -> Status {
+        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, out,
+                         branches_[bi].spec.sink->Finalize(ctx));
+        outputs[bi] = std::move(out);
+        return Status::kSuccess;
+      }));
+  for (size_t bi = 0; bi < branches_.size(); ++bi) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    RETURN_IF_FAIL(publish_branch(branches_[bi], std::move(outputs[bi])));
   }
   return std::make_shared<TileVectorSource>(std::vector<TileView>{},
                                             "FanoutComplete");
@@ -2492,6 +2533,41 @@ class PipelineEvaluationContext final : public EvaluationContext {
 };
 
 namespace {
+Status RunScopedParallelBranches(PipelineContext* ctx, size_t count,
+                                 const char* err_msg,
+                                 const std::function<Status(size_t)>& fn) {
+  RETURN_IF_FAIL(ctx->CheckCancelled());
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::vector<Status> statuses(count, Status::kSuccess);
+  std::atomic<bool> failed{false};
+  const Status par_st = RunParallelTasks(count, [&](size_t bi) {
+    if (failed.load(std::memory_order_acquire)) return;
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+    ScopedStatementAsyncTierSubmits submits_guard(&ctx->async_tier_submits);
+    jit_detail::ScopedThreadJitCompileSink jit_guard(&ctx->jit_compile_ns,
+                                                     &ctx->jit_compiles);
+    OocQueryScope ooc_scope(&ctx->ooc_metrics, &ctx->grant);
+    std::optional<PipelineEvaluationContext> eval;
+    if (ctx->subquery_executor) eval.emplace(ctx);
+    ScopedThreadEvaluationContext eval_guard(eval ? &*eval : nullptr);
+    Status st = RunExceptionSafe(
+        [&]() -> Status {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+          return fn(bi);
+        },
+        err_msg);
+    if (!st.ok()) {
+      failed.store(true, std::memory_order_release);
+      statuses[bi] = std::move(st);
+    }
+  });
+  for (const Status& st : statuses) {
+    RETURN_IF_FAIL(st);
+  }
+  RETURN_IF_FAIL(par_st);
+  return ctx->CheckCancelled();
+}
+
 // F5: Fuses a leading QUALIFY/FilterOp and/or ProjectOp column pruning into a
 // uniquely-owned `TupleCollectionSource` (typically produced by
 // `OocWindowSink::TryFinalizeTupleWindow` or `OocSortSink`), so rejected rows

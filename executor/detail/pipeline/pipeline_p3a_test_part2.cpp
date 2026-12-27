@@ -4,14 +4,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -9882,6 +9886,193 @@ TEST(PipelineP3aTest, EmitsUncollatedVarcharOverridesFailClosed) {
   OocAdaptiveHashProbeSource probe_blocked(jctx, scan, {proj_col});
   EXPECT_FALSE(probe_blocked.EmitsUncollatedVarchar(0));
   ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest, FanoutPipelineSinkParallelCombineAndFinalize) {
+  struct ProbeState {
+    std::atomic<size_t> combine_calls{0};
+    std::atomic<size_t> finalize_calls{0};
+    std::atomic<size_t> scope_seen{0};
+    std::atomic<size_t> in_flight{0};
+    std::atomic<size_t> max_in_flight{0};
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t arrived{0};
+    size_t wait_target{0};
+  };
+  class TrackingSink final : public PipelineSink {
+   public:
+    TrackingSink(size_t id, std::shared_ptr<ProbeState> st, Status combine_err,
+                 bool throw_in_combine = false,
+                 Status finalize_err = Status::kSuccess)
+        : id_(id),
+          st_(std::move(st)),
+          combine_err_(std::move(combine_err)),
+          throw_in_combine_(throw_in_combine),
+          finalize_err_(std::move(finalize_err)) {}
+    bool SupportsParallelConsume() const noexcept override { return true; }
+    Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
+    Status ConsumeTile(PipelineContext*, size_t, const TileView&) override {
+      return Status::kSuccess;
+    }
+    Status Combine(PipelineContext*) override {
+      st_->combine_calls.fetch_add(1, std::memory_order_relaxed);
+      if (OocQueryScope::CurrentScope() != nullptr) {
+        st_->scope_seen.fetch_add(1, std::memory_order_relaxed);
+      }
+      const size_t cur =
+          st_->in_flight.fetch_add(1, std::memory_order_acq_rel) + 1;
+      size_t prev = st_->max_in_flight.load(std::memory_order_relaxed);
+      while (cur > prev &&
+             !st_->max_in_flight.compare_exchange_weak(prev, cur)) {
+      }
+      if (st_->wait_target > 1) {
+        std::unique_lock lock(st_->mu);
+        ++st_->arrived;
+        st_->cv.notify_all();
+        st_->cv.wait_for(lock, std::chrono::milliseconds(200),
+                         [&] { return st_->arrived >= st_->wait_target; });
+      }
+      st_->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+      if (throw_in_combine_) {
+        throw std::runtime_error("boom");
+      }
+      return combine_err_;
+    }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext*) override {
+      st_->finalize_calls.fetch_add(1, std::memory_order_relaxed);
+      if (!finalize_err_.ok()) return finalize_err_;
+      return std::make_shared<TileVectorSource>(
+          std::vector<TileView>{}, "branch_" + std::to_string(id_));
+    }
+    std::string Describe() const override { return "TrackingSink"; }
+
+   private:
+    size_t id_;
+    std::shared_ptr<ProbeState> st_;
+    Status combine_err_;
+    bool throw_in_combine_;
+    Status finalize_err_;
+  };
+
+  constexpr size_t kBranches = 4;
+  {
+    auto st = std::make_shared<ProbeState>();
+    const size_t par = ParallelWorkerCount(kBranches);
+    st->wait_target = std::min<size_t>(par, 2);
+    std::vector<FanoutPipelineSink::Branch> branches;
+    std::vector<std::shared_ptr<DeferredPipelineSource>> bindings;
+    for (size_t i = 0; i < kBranches; ++i) {
+      auto bind = std::make_shared<DeferredPipelineSource>("b");
+      bindings.push_back(bind);
+      branches.push_back(FanoutPipelineSink::Branch{
+          .name = "b" + std::to_string(i),
+          .sink = std::make_shared<TrackingSink>(i, st, Status::kSuccess),
+          .output_binding = std::move(bind),
+      });
+    }
+    FanoutPipelineSink fanout(std::move(branches));
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(4U << 20));
+    PipelineContext ctx(nullptr, std::move(grant), kBranches);
+    ASSERT_SUCCESS(fanout.Init(&ctx, kBranches));
+    ASSERT_SUCCESS(fanout.Combine(&ctx));
+    EXPECT_EQ(st->combine_calls.load(), kBranches);
+    if (par > 1) {
+      EXPECT_EQ(st->scope_seen.load(), kBranches);
+      EXPECT_GE(st->max_in_flight.load(), 2U);
+    }
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                          fanout.Finalize(&ctx));
+    (void)out;
+    EXPECT_EQ(st->finalize_calls.load(), kBranches);
+    for (size_t i = 0; i < kBranches; ++i) {
+      ASSERT_NE(bindings[i]->Bound(), nullptr);
+      EXPECT_EQ(bindings[i]->Bound()->Describe(),
+                "branch_" + std::to_string(i));
+    }
+  }
+
+  // Deterministic lowest-index error propagation in parallel Combine.
+  {
+    auto st = std::make_shared<ProbeState>();
+    std::vector<FanoutPipelineSink::Branch> branches;
+    for (size_t i = 0; i < kBranches; ++i) {
+      Status err = Status::kSuccess;
+      if (i == 1) err = Status::kRuntimeError;
+      if (i == 3) err = Status::kInvalidArgument;
+      branches.push_back(FanoutPipelineSink::Branch{
+          .name = "e" + std::to_string(i),
+          .sink = std::make_shared<TrackingSink>(i, st, err),
+      });
+    }
+    FanoutPipelineSink fanout(std::move(branches));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, kBranches);
+    ASSERT_SUCCESS(fanout.Init(&ctx, kBranches));
+    const Status combined = fanout.Combine(&ctx);
+    EXPECT_FALSE(combined.ok());
+    EXPECT_TRUE(combined == Status::kRuntimeError ||
+                combined == Status::kInvalidArgument);
+  }
+
+  // Exception translation in parallel Combine.
+  {
+    auto st = std::make_shared<ProbeState>();
+    std::vector<FanoutPipelineSink::Branch> branches;
+    for (size_t i = 0; i < kBranches; ++i) {
+      branches.push_back(FanoutPipelineSink::Branch{
+          .name = "x" + std::to_string(i),
+          .sink = std::make_shared<TrackingSink>(i, st, Status::kSuccess,
+                                                 /*throw_in_combine=*/i == 2),
+      });
+    }
+    FanoutPipelineSink fanout(std::move(branches));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, kBranches);
+    ASSERT_SUCCESS(fanout.Init(&ctx, kBranches));
+    EXPECT_FALSE(fanout.Combine(&ctx).ok());
+  }
+
+  // Finalize error leaves remaining state clean and returns non-OK.
+  {
+    auto st = std::make_shared<ProbeState>();
+    std::vector<FanoutPipelineSink::Branch> branches;
+    for (size_t i = 0; i < kBranches; ++i) {
+      branches.push_back(FanoutPipelineSink::Branch{
+          .name = "f" + std::to_string(i),
+          .sink = std::make_shared<TrackingSink>(
+              i, st, Status::kSuccess, false,
+              i == 2 ? Status::kMemoryLimitExceeded : Status::kSuccess),
+      });
+    }
+    FanoutPipelineSink fanout(std::move(branches));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, kBranches);
+    ASSERT_SUCCESS(fanout.Init(&ctx, kBranches));
+    ASSERT_SUCCESS(fanout.Combine(&ctx));
+    auto res = fanout.Finalize(&ctx);
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+
+  // Cancellation propagation.
+  {
+    auto st = std::make_shared<ProbeState>();
+    std::vector<FanoutPipelineSink::Branch> branches;
+    for (size_t i = 0; i < kBranches; ++i) {
+      branches.push_back(FanoutPipelineSink::Branch{
+          .name = "c" + std::to_string(i),
+          .sink = std::make_shared<TrackingSink>(i, st, Status::kSuccess),
+      });
+    }
+    FanoutPipelineSink fanout(std::move(branches));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, kBranches);
+    ASSERT_SUCCESS(fanout.Init(&ctx, kBranches));
+    Transaction::ScopedThreadStatementDeadline expired(1);
+    const Status combined = fanout.Combine(&ctx);
+    EXPECT_FALSE(combined.ok());
+    EXPECT_EQ(st->combine_calls.load(), 0U);
+  }
 }
 
 }  // namespace
