@@ -22190,5 +22190,89 @@ TEST(HighProgramTest, CompoundAggWithTopKHintJoinsL12ChainWithoutFactoryHint) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST(HighProgramTest, JoinWorkingSetUsesLiveColumnsAndBoundedMultiplier) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("join_ws_live_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  std::vector<Column> wide_cols;
+  wide_cols.reserve(20);
+  wide_cols.emplace_back("k", ValueType::kInt64);
+  for (int i = 1; i < 20; ++i) {
+    wide_cols.emplace_back("v" + std::to_string(i), ValueType::kInt64);
+  }
+  const Schema a_sc("a", wide_cols);
+  const Schema b_sc("b", {Column("k", ValueType::kInt64)});
+  const Schema c_sc("c", {Column("k", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(w, a_sc).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(w, b_sc).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(w, c_sc).GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ro, "a"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ro, "b"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tc, db->GetTable(ro, "c"));
+  auto make_scan = [](const Table& t, const Schema& sc, size_t rows) {
+    auto hs = std::make_shared<HighScan>();
+    hs->table = &t;
+    hs->schema = sc;
+    hs->stats_rows = rows;
+    hs->stats_measured = true;
+    hs->generation = t.LayoutGeneration();
+    LambOp op;
+    op.op = HighOp::kScan;
+    op.schema = sc;
+    op.planned_rows = rows;
+    op.access_rows = rows;
+    op.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+    return op;
+  };
+  auto hj1 = std::make_shared<HighJoin>();
+  hj1->kind = JoinKind::kInner;
+  hj1->left_keys = {ColumnName("a", "k")};
+  hj1->right_keys = {ColumnName("b", "k")};
+  LambOp j1;
+  j1.op = HighOp::kJoin;
+  j1.schema = a_sc + b_sc;
+  j1.planned_rows = 20000;
+  j1.inputs = {{0, {}, {}}, {1, {}, {}}};
+  j1.attrs = std::shared_ptr<const HighJoin>(std::move(hj1));
+
+  auto hj2 = std::make_shared<HighJoin>();
+  hj2->kind = JoinKind::kInner;
+  hj2->left_keys = {ColumnName("c", "k")};
+  hj2->right_keys = {ColumnName("a", "k")};
+  LambOp j2;
+  j2.op = HighOp::kJoin;
+  j2.schema = c_sc + a_sc + b_sc;
+  j2.planned_rows = 20000;
+  j2.inputs = {{2, {}, {}}, {3, {}, {}}};
+  j2.attrs = std::shared_ptr<const HighJoin>(std::move(hj2));
+
+  // Project only 2 columns from j2 (c.k and a.v1), leaving 2/21 columns of j1
+  // live (a.k for join + a.v1 for output).
+  LambOp proj;
+  proj.op = HighOp::kMap;
+  proj.schema = Schema(
+      "out", {Column("k", ValueType::kInt64), Column("v1", ValueType::kInt64)});
+  proj.columns = {NamedExpression("k", ColumnValueExp("c.k")),
+                  NamedExpression("v1", ColumnValueExp("a.v1"))};
+  proj.inputs = {{4, {}, {}}};
+
+  const HighProgram prog({make_scan(ta, a_sc, 20000), make_scan(tb, b_sc, 100),
+                          make_scan(tc, c_sc, 100000), j1, j2, proj});
+
+  ASSERT_SUCCESS(prog.GetStatus());
+  const size_t expected =
+      std::max(size_t{4} << 20,
+               high_detail::EstimateRowSetMemoryBytes(20000, 2, 32) * 2);
+  EXPECT_EQ(prog.Instructions()[4].working_set_bytes, expected);
+  // Previously 20000 * (21*48 + 96) * 16 = 353 MiB.
+  EXPECT_LT(prog.Instructions()[4].working_set_bytes, size_t{16} << 20);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

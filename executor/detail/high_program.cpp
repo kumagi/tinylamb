@@ -2217,6 +2217,14 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
           equi && n.Join()->build_left ? src : n.inputs[1].producer;
       const auto& build = high.Cardinality(side);
       const size_t extra = equi ? 32 : 0;
+      const size_t schema_cols = code[side].schema.ColumnCount();
+      // PipelineLowering prunes dead build columns via liveness; fall back to
+      // schema width when liveness has not populated `side` yet (e.g. inside
+      // BindRegions before AnalyzeLiveness runs).
+      const size_t live_cols = code[side].live.size() == schema_cols
+                                   ? LambColumnDemand::Count(code[side].live)
+                                   : 0;
+      const size_t build_cols = live_cols > 0 ? live_cols : schema_cols;
       const bool reliable_build =
           !build.KnownEmpty() &&
           build.basis != LambCardinality::Basis::kUnknown &&
@@ -2227,9 +2235,9 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       if (IsFreshMeasuredEmptyScan(code[side])) {
         total = 0;
       } else if (small_bounded) {
-        const size_t est = EstimateRowSetMemoryBytes(
-            *build.upper_bound, code[side].schema.ColumnCount(), extra);
-        total = SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
+        const size_t est =
+            EstimateRowSetMemoryBytes(*build.upper_bound, build_cols, extra);
+        total = SaturatingMul(est, 2);
       } else if (!build.KnownEmpty() &&
                  (build.basis == LambCardinality::Basis::kUnknown ||
                   (!reliable_build && build.rows.value_or(0) <= 16))) {
@@ -2237,8 +2245,13 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
         // bounded initial floor instead of 64 MiB * 4/16 (R1-1).
         total = size_t{4} << 20;
       } else {
-        const size_t est = floor(side, bytes(side, extra));
-        total = SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
+        const size_t raw = EstimateRowSetMemoryBytes(build.rows.value_or(0),
+                                                     build_cols, extra);
+        const size_t est = floor(side, raw);
+        // 2x covers OocHashBuildSink's B_op / 2 spill threshold; TryGrow (MB-3)
+        // expands from idle headroom on multi-join cardinality underestimates,
+        // avoiding the stale 16x/4x pre-reservation.
+        total = SaturatingMul(est, 2);
       }
       // Each resident hash build holds an ActiveConsumerGuard (dividing the
       // query grant across concurrent consumers) and needs >= 2 MiB of
