@@ -2540,6 +2540,29 @@ TEST_F(UnnestStructFieldTest,
       {"SELECT * REPLACE (k + 1 AS k) FROM "
        "UNNEST(ARRAY(SELECT AS STRUCT 7 AS k, 8 AS v))",
        "8,8"},
+      // Multi-UNNEST range-variable precedence: unique WITH OFFSET / alias
+      // beats implicit value-table struct fields in either FROM order (incl.
+      // ROLLUP and correlated subqueries).
+      {"SELECT a.k, b.v, i, v FROM t3, "
+       "UNNEST(t3.items) AS a WITH OFFSET AS i, "
+       "UNNEST(t3.items) AS b WITH OFFSET AS v ORDER BY 3, 4",
+       "7,8,0,0;7,10,0,1;9,8,1,0;9,10,1,1"},
+      {"SELECT b.v, a.k, v, i FROM t3, "
+       "UNNEST(t3.items) AS b WITH OFFSET AS v, "
+       "UNNEST(t3.items) AS a WITH OFFSET AS i ORDER BY 4, 3",
+       "8,7,0,0;10,7,1,0;8,9,0,1;10,9,1,1"},
+      {"SELECT i, v, COUNT(*) FROM t3, "
+       "UNNEST(t3.items) AS a WITH OFFSET AS i, "
+       "UNNEST(t3.items) AS b WITH OFFSET AS v "
+       "GROUP BY ROLLUP(i, v) ORDER BY i NULLS LAST, v NULLS LAST",
+       "0,0,1;0,1,1;0,NULL,2;1,0,1;1,1,1;1,NULL,2;NULL,NULL,4"},
+      {"SELECT (SELECT i * 10 + v) FROM t3, "
+       "UNNEST(t3.items) AS a WITH OFFSET AS i, "
+       "UNNEST(t3.items) AS b WITH OFFSET AS v ORDER BY 1",
+       "0;1;10;11"},
+      {"SELECT a.k, v FROM UNNEST([STRUCT(7 AS k, 8 AS v)]) AS a, "
+       "UNNEST([10, 20]) AS b WITH OFFSET AS v ORDER BY v",
+       "7,0;7,1"},
       // ARRAY_REVERSE / ARRAY_SLICE over struct arrays (unnamed & with `unnest`
       // qualifier).
       {"SELECT * FROM UNNEST(ARRAY_REVERSE([STRUCT(7 AS k, 8 AS v)]))", "7,8"},
@@ -2593,6 +2616,28 @@ TEST_F(UnnestStructFieldTest,
   EXPECT_EQ(unknown_star[0][0].StructFields()[0].second, Value(7));
   EXPECT_EQ(unknown_star[0][0].StructFields()[1].second, Value(8));
   EXPECT_EQ(unknown_star[0][1], Value(0));
+
+  // Regular column vs implicit field, implicit field vs implicit field,
+  // regular column vs range variable, and range variable vs range variable
+  // stay ambiguous.
+  Query(
+      "CREATE TABLE tk (k INT64, v INT64, "
+      "items ARRAY<STRUCT<k INT64, v INT64>>)");
+  Query("INSERT INTO tk VALUES (1, 2, [STRUCT(7 AS k, 8 AS v)])");
+  SqlEngine engine(*database_);
+  for (const std::string& ambig : {
+           "SELECT k FROM tk, UNNEST(tk.items) AS u",
+           "SELECT k FROM t3, UNNEST(t3.items) AS a, UNNEST(t3.items) AS b",
+           "SELECT v FROM tk, UNNEST(tk.items) AS a WITH OFFSET AS i, "
+           "UNNEST(tk.items) AS b WITH OFFSET AS v",
+           "SELECT v FROM t3, UNNEST(t3.items) AS a WITH OFFSET AS v, "
+           "UNNEST(t3.items) AS b WITH OFFSET AS v",
+       }) {
+    const auto res = engine.Execute(*context_, ambig);
+    ASSERT_FALSE(res.HasValue()) << ambig;
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kAmbiguousQuery)
+        << ambig << ": " << res.GetStatus().GetMessage();
+  }
 }
 
 TEST_F(UnnestStructFieldTest,

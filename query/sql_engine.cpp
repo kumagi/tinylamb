@@ -13025,17 +13025,36 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
   };
   const auto resolve_bare = [&](const string& name, size_t first,
                                 size_t last) -> BareResolution {
-    BareResolution res;
+    // GoogleSQL (name_scope.cc:278-299): a unique UNNEST range variable
+    // (`WITH OFFSET` alias or explicit element alias) overrides implicit
+    // value-table struct fields in either FROM order, while range-var vs
+    // range-var, range-var vs regular column, regular column vs implicit
+    // field, and implicit field vs implicit field stay ambiguous.
+    size_t range_count = 0;
+    optional<CN> range_owner;
+    bool range_renamed = false;
+    size_t regular_count = 0;
+    optional<CN> regular_owner;
+    bool regular_renamed = false;
+    size_t implicit_count = 0;
+    optional<CN> implicit_owner;
+    bool implicit_renamed = false;
     for (size_t i = first; i < last; ++i) {
-      optional<CN> match;
-      bool renamed = false;
       if (const UnnestAliasInfo* info = leaf_unnest[i]) {
         if (!info->offset_alias.empty() && EqCi(info->offset_alias, name)) {
-          match = CN(info->alias, info->offset_slot);
-          renamed = !EqCi(info->offset_slot, info->offset_alias);
-        } else if (info->has_element && EqCi(info->alias, name)) {
-          match = CN(info->alias, info->element_slot);
-          renamed = !EqCi(info->element_slot, info->alias);
+          ++range_count;
+          range_owner = CN(info->alias, info->offset_slot);
+          range_renamed = !EqCi(info->offset_slot, info->offset_alias);
+        } else if (info->has_element && !info->was_unnamed &&
+                   EqCi(info->alias, name)) {
+          ++range_count;
+          range_owner = CN(info->alias, info->element_slot);
+          range_renamed = !EqCi(info->element_slot, info->alias);
+        } else if (info->has_element && info->was_unnamed &&
+                   EqCi(info->alias, name)) {
+          ++regular_count;
+          regular_owner = CN(info->alias, info->element_slot);
+          regular_renamed = !EqCi(info->element_slot, info->alias);
         } else if (const Column* column = FindColumnCi(leaf_schemas[i], name)) {
           const string& found = column->Name().name;
           const bool internal_elem = info->has_element &&
@@ -13046,7 +13065,15 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
               !EqCi(info->offset_slot, info->offset_alias) &&
               EqCi(found, info->offset_slot);
           if (!internal_elem && !internal_off) {
-            match = column->Name();
+            if (info->has_flattened_struct) {
+              ++implicit_count;
+              implicit_owner = column->Name();
+              implicit_renamed = false;
+            } else {
+              ++regular_count;
+              regular_owner = column->Name();
+              regular_renamed = false;
+            }
           }
         } else if (info->has_element && !info->declared_fields.empty()) {
           size_t field_hits = 0;
@@ -13057,21 +13084,34 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
               matched_field = f;
             }
           }
-          if (field_hits == 1) {
-            match = CN(info->alias, std::move(matched_field));
-            renamed = true;
-          } else if (field_hits > 1) {
-            res.repeated = true;
+          if (field_hits > 0) {
+            implicit_count += field_hits;
+            if (field_hits == 1) {
+              implicit_owner = CN(info->alias, std::move(matched_field));
+              implicit_renamed = true;
+            }
           }
         }
       } else if (const Column* column = FindColumnCi(leaf_schemas[i], name)) {
-        match = column->Name();
+        ++regular_count;
+        regular_owner = column->Name();
+        regular_renamed = false;
       }
-      if (match) {
-        res.repeated |= res.owner.has_value();
-        res.owner = std::move(match);
-        res.renamed = renamed;
+    }
+    BareResolution res;
+    if (range_count == 1 && regular_count == 0) {
+      res.owner = std::move(range_owner);
+      res.renamed = range_renamed || implicit_count > 0;
+    } else if (range_count + regular_count + implicit_count == 1) {
+      if (regular_count == 1) {
+        res.owner = std::move(regular_owner);
+        res.renamed = regular_renamed;
+      } else {
+        res.owner = std::move(implicit_owner);
+        res.renamed = implicit_renamed;
       }
+    } else if (range_count + regular_count + implicit_count > 1) {
+      res.repeated = true;
     }
     return res;
   };
