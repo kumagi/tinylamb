@@ -2594,6 +2594,87 @@ ga.loop.b:
     self.assertEqual(agg["totals"]["hot_loop_volatile_loads"], 1)
     self.assertFalse(any("volatile" in e or "alloca" in e for e in f_agg))
 
+  def test_g5_embedded_bitcode_helper_inlining(self) -> None:
+    pre_ir = (
+        "define i64 @tinylamb_ht_probe_stage(ptr %0, ptr %1) {\n"
+        "entry:\n"
+        "  %h = call i64 @TinylambBcHashInt64(i64 42)\n"
+        "  %eq = call i64 @TinylambBcSliceEq(ptr %0, ptr %1)\n"
+        "  %r = add i64 %h, %eq\n"
+        "  ret i64 %r\n"
+        "}\n"
+    )
+    post_inlined = (
+        "define i64 @tinylamb_ht_probe_stage(ptr %0, ptr %1) {\n"
+        "entry:\n"
+        "  ret i64 1\n"
+        "}\n"
+    )
+    post_residual = (
+        "define i64 @tinylamb_ht_probe_stage(ptr %0, ptr %1) {\n"
+        "entry:\n"
+        "  %h = call i64 @TinylambBcHashInt64(i64 42)\n"
+        "  ret i64 %h\n"
+        "}\n"
+    )
+    me_ok = {"total": 0, "unjustified": 0}
+
+    def _run(post_ir: str, tier: str) -> tuple[dict, list[str], str]:
+      with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        stem = "tinylamb_ht_probe_stage-0"
+        (d / f"{stem}.pre.ll").write_text(pre_ir, encoding="utf-8")
+        (d / f"{stem}.ll").write_text(post_ir, encoding="utf-8")
+        (d / "jit_stats-1.json").write_text(
+            json.dumps({
+                "schema": 1,
+                "kernels": [{
+                    "name": stem,
+                    "tag": "tinylamb_ht_probe_stage",
+                    "tier": tier,
+                    "compiled": 1,
+                    "executed": 1,
+                    "rows": 128,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        c = jg.analyze_dump_dir("sql", d, objdump_bin=None)
+        fails, notes = jg.evaluate_gate("G5", {"sql": c}, me_ok)
+        summary = jg.format_summary({
+            "gate": "G5",
+            "ok": not fails,
+            "corpora": {"sql": c},
+            "notes": notes,
+            "failures": fails,
+        })
+        return c, fails, summary
+
+    c_ok, f_ok, s_ok = _run(post_inlined, "A")
+    self.assertEqual(c_ok["totals"]["bc_calls_pre"], 2)
+    self.assertEqual(c_ok["totals"]["bc_calls_post"], 0)
+    self.assertEqual(c_ok["totals"]["bc_calls_inlined"], 2)
+    self.assertFalse(any("embedded-bitcode" in e for e in f_ok))
+    self.assertIn("bc_inl=2(res=0)", s_ok)
+
+    c_bad, f_bad, s_bad = _run(post_residual, "A")
+    self.assertEqual(c_bad["totals"]["bc_calls_pre"], 2)
+    self.assertEqual(c_bad["totals"]["bc_calls_post"], 1)
+    self.assertEqual(c_bad["totals"]["bc_calls_inlined"], 1)
+    self.assertTrue(
+        any(
+            "residual embedded-bitcode helper calls=1" in e
+            and "tinylamb_ht_probe_stage-0:tinylamb_ht_probe_stage" in e
+            for e in f_bad
+        )
+    )
+    self.assertIn("bc_inl=1(res=1)", s_bad)
+
+    # Diagnostic Tier D (O0) does not inline bitcode helpers and is exempt.
+    c_td, f_td, _ = _run(post_residual, "D")
+    self.assertEqual(c_td["totals"]["bc_calls_post"], 0)
+    self.assertFalse(any("embedded-bitcode" in e for e in f_td))
+
 
 if __name__ == "__main__":
   unittest.main()
