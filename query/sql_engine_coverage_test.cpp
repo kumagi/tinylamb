@@ -16,6 +16,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/constant_executor.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/statement.hpp"
 #include "plan/values_plan.hpp"
@@ -834,6 +835,246 @@ TEST_F(SqlEngineCoverageTest, SyntacticAndSchemaRewritesKeepExactPlanCache) {
   const auto after_ddl = Rows(dist_a);
   EXPECT_EQ(after_ddl.size(), 2U);
   EXPECT_EQ(PlanCacheStats().replays.load(), replays_ddl);
+}
+
+TEST_F(SqlEngineCoverageTest, LocalCtePlanCacheReplaysAndInvalidates) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE sales (grp VARCHAR(10), yr INT64, mo INT64, amt "
+         "FLOAT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO sales VALUES "
+         "('a', 2000, 1, 10.0), ('a', 2000, 2, 20.0), ('a', 2000, 3, 30.0), "
+         "('b', 2000, 1, 15.0), ('b', 2000, 2, 25.0), ('b', 2000, 3, 35.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  // Grouped + window CTE self-join (q47/q57 shape) exercises local CTEs moved
+  // into inherited_shared_ctes_ and cached via ExecuteSelectImpl.
+  const std::string q47_shape_a =
+      "WITH v1 AS ("
+      "  SELECT grp, yr, mo, SUM(amt) AS sum_amt, "
+      "         AVG(SUM(amt)) OVER (PARTITION BY grp, yr) AS avg_amt, "
+      "         RANK() OVER (PARTITION BY grp ORDER BY yr, mo) AS rn "
+      "  FROM sales WHERE yr = 2000 GROUP BY grp, yr, mo"
+      ") "
+      "SELECT cur.grp, cur.mo, cur.sum_amt, prev.sum_amt AS prev_amt "
+      "FROM v1 cur, v1 prev "
+      "WHERE cur.grp = prev.grp AND cur.rn = prev.rn + 1 AND cur.mo >= 2 "
+      "ORDER BY cur.grp, cur.mo";
+  const std::string q47_shape_b =
+      "WITH v1 AS ("
+      "  SELECT grp, yr, mo, SUM(amt) AS sum_amt, "
+      "         AVG(SUM(amt)) OVER (PARTITION BY grp, yr) AS avg_amt, "
+      "         RANK() OVER (PARTITION BY grp ORDER BY yr, mo) AS rn "
+      "  FROM sales WHERE yr = 2000 GROUP BY grp, yr, mo"
+      ") "
+      "SELECT cur.grp, cur.mo, cur.sum_amt, prev.sum_amt AS prev_amt "
+      "FROM v1 cur, v1 prev "
+      "WHERE cur.grp = prev.grp AND cur.rn = prev.rn + 1 AND cur.mo >= 3 "
+      "ORDER BY cur.grp, cur.mo";
+
+  const auto r1 = Rows(q47_shape_a);
+  ASSERT_EQ(r1.size(), 4U);
+  const auto names1 = engine_->ResultColumnNames();
+  ASSERT_EQ(session.plans.size(), 1U);
+  EXPECT_TRUE(session.plans.begin()->second->parameter_slots.empty());
+  const uint64_t hits_before = PlanCacheStats().hits.load();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const auto r2 = Rows(q47_shape_a);
+  EXPECT_EQ(r2, r1);
+  EXPECT_EQ(engine_->ResultColumnNames(), names1);
+  EXPECT_EQ(r2[0][2].type, ValueType::kDouble);
+  EXPECT_GT(PlanCacheStats().hits.load(), hits_before);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+  // Different literal must not replay the exact-parameter entry.
+  const uint64_t replays_diff = PlanCacheStats().replays.load();
+  const uint64_t mm_before = PlanCacheStats().parameter_mismatches.load();
+  const auto rb = Rows(q47_shape_b);
+  ASSERT_EQ(rb.size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_diff);
+  EXPECT_GT(PlanCacheStats().parameter_mismatches.load(), mm_before);
+
+  // DML visibility on replay, then ANALYZE (stats epoch) invalidation, then
+  // DDL (schema epoch) invalidation.
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO sales VALUES ('a', 2000, 3, 5.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t replays_dml = PlanCacheStats().replays.load();
+  const auto rb_dml = Rows(q47_shape_b);
+  ASSERT_EQ(rb_dml.size(), 2U);
+  EXPECT_DOUBLE_EQ(rb_dml[0][2].value.double_value, 35.0);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_dml);
+
+  RunSql(engine_.get(), context_.get(), "ANALYZE TABLE sales");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t inv_before = PlanCacheStats().epoch_invalidations.load();
+  const uint64_t replays_stats = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q47_shape_b), rb_dml);
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_before);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_stats);
+
+  // Shared grouped CTE self-join (q39 shape) and grouped outer over local CTE.
+  session.plans.clear();
+  const std::string q39_shape =
+      "WITH inv AS ("
+      "  SELECT grp, mo, SUM(amt) AS tot FROM sales WHERE yr = 2000 "
+      "  GROUP BY grp, mo HAVING SUM(amt) > 0"
+      ") "
+      "SELECT i1.grp, i1.mo, i2.mo FROM inv i1, inv i2 "
+      "WHERE i1.grp = i2.grp AND i1.mo = 1 AND i2.mo = 2 ORDER BY i1.grp";
+  const auto i1 = Rows(q39_shape);
+  ASSERT_EQ(i1.size(), 2U);
+  const uint64_t replays_q39 = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q39_shape), i1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_q39);
+
+  // q58 shape: three CTEs joined with arithmetic range.
+  session.plans.clear();
+  const std::string q58_shape =
+      "WITH c1 AS (SELECT grp, SUM(amt) AS s1 FROM sales WHERE mo = 1 GROUP BY "
+      "grp), "
+      "c2 AS (SELECT grp, SUM(amt) AS s2 FROM sales WHERE mo = 2 GROUP BY grp) "
+      "SELECT c1.grp, c1.s1, c2.s2 FROM c1, c2 "
+      "WHERE c1.grp = c2.grp AND c1.s1 BETWEEN 0.1 * c2.s2 AND 10.0 * c2.s2 "
+      "ORDER BY c1.grp";
+  const auto m1 = Rows(q58_shape);
+  ASSERT_EQ(m1.size(), 2U);
+  const uint64_t replays_q58 = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q58_shape), m1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_q58);
+
+  // Chained CTE with grouped outer (q54 shape without scalar subquery region).
+  session.plans.clear();
+  const std::string q54_shape =
+      "WITH base AS ("
+      "  SELECT grp, amt FROM sales WHERE mo = 1 "
+      "  UNION ALL "
+      "  SELECT grp, amt FROM sales WHERE mo = 2"
+      "), agg AS ("
+      "  SELECT grp, SUM(amt) AS rev FROM base GROUP BY grp"
+      "), seg AS ("
+      "  SELECT CAST(rev AS INT64) AS s FROM agg"
+      ") SELECT s, COUNT(*) AS cnt FROM seg GROUP BY s ORDER BY s";
+  const auto g1 = Rows(q54_shape);
+  ASSERT_EQ(g1.size(), 2U);
+  const uint64_t replays_q54 = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q54_shape), g1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_q54);
+
+  // q61 shape: two scalar-agg derived tables with DECIMAL(15, 4) casts.
+  session.plans.clear();
+  const std::string q61_shape =
+      "SELECT p, tot, CAST(p AS DECIMAL(15, 4)) / CAST(tot AS DECIMAL(15, 4)) "
+      "* 100 FROM "
+      "(SELECT SUM(amt) AS p FROM sales WHERE mo = 1) a, "
+      "(SELECT SUM(amt) AS tot FROM sales WHERE yr = 2000) b "
+      "ORDER BY p, tot LIMIT 10";
+  const auto d1 = Rows(q61_shape);
+  ASSERT_EQ(d1.size(), 1U);
+  const uint64_t replays_q61 = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q61_shape), d1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_q61);
+
+  // WITH RECURSIVE paired with a plain CTE (topo-CTE path) stays uncached.
+  session.plans.clear();
+  const std::string rec_sql =
+      "WITH RECURSIVE seed AS (SELECT 1 AS n FROM sales WHERE mo = 1 LIMIT 1), "
+      "r AS (SELECT n FROM seed UNION ALL SELECT n + 1 FROM r WHERE n < 3) "
+      "SELECT n FROM r ORDER BY n";
+  const auto rec1 = Rows(rec_sql);
+  ASSERT_EQ(rec1.size(), 3U);
+  const uint64_t replays_rec = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(rec_sql), rec1);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_rec);
+
+  // TABLESAMPLE inside a local CTE stays uncached.
+  session.plans.clear();
+  const std::string sample_sql =
+      "WITH v1 AS (SELECT grp, SUM(amt) AS s FROM sales TABLESAMPLE "
+      "BERNOULLI (100 PERCENT) WHERE yr = 2000 GROUP BY grp) "
+      "SELECT a.grp, b.s FROM v1 a, v1 b WHERE a.grp = b.grp ORDER BY a.grp";
+  ASSERT_EQ(Rows(sample_sql).size(), 2U);
+  const uint64_t replays_sample = PlanCacheStats().replays.load();
+  ASSERT_EQ(Rows(sample_sql).size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_sample);
+
+  // Clock-folded CTE stays uncached.
+  session.plans.clear();
+  const std::string now_sql =
+      "WITH v1 AS (SELECT grp, CURRENT_TIMESTAMP() AS ts FROM sales WHERE mo = "
+      "1) SELECT a.grp FROM v1 a, v1 b WHERE a.grp = b.grp ORDER BY a.grp";
+  ASSERT_EQ(Rows(now_sql).size(), 2U);
+  const uint64_t replays_now = PlanCacheStats().replays.load();
+  ASSERT_EQ(Rows(now_sql).size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_now);
+
+  // Bounded step-budget truncation inside a CTE either skips caching or tags
+  // bounded_search_sql with the exact source text.
+  session.plans.clear();
+  engine_->SetSearchStepBudgetForTest(1);
+  ASSERT_EQ(Rows(q47_shape_a).size(), 4U);
+  for (const auto& [_, entry] : session.plans) {
+    ASSERT_NE(entry, nullptr);
+    ASSERT_NE(entry->select_shape, nullptr);
+    if (!entry->select_shape->bounded_search_sql.empty()) {
+      EXPECT_EQ(entry->select_shape->bounded_search_sql, q47_shape_a);
+    }
+  }
+  engine_->SetSearchStepBudgetForTest(0);
+
+  // DDL invalidates cached local-CTE plan.
+  session.plans.clear();
+  ASSERT_EQ(Rows(q39_shape).size(), 2U);
+  RunSql(engine_.get(), context_.get(), "DROP TABLE sales");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE sales (grp VARCHAR(10), yr INT64, mo INT64, amt "
+         "FLOAT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO sales VALUES ('c', 2000, 1, 1.0), ('c', 2000, 2, 2.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t replays_ddl = PlanCacheStats().replays.load();
+  ASSERT_EQ(Rows(q39_shape).size(), 1U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_ddl);
+
+  // Materialized view presence disables caching of local-CTE plans.
+  RunSql(engine_.get(), context_.get(),
+         "CREATE MATERIALIZED VIEW mv_sales AS "
+         "SELECT grp, SUM(amt) AS s FROM sales GROUP BY grp");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  session.plans.clear();
+  const uint64_t replays_mv = PlanCacheStats().replays.load();
+  ASSERT_EQ(Rows(q39_shape).size(), 1U);
+  ASSERT_EQ(Rows(q39_shape).size(), 1U);
+  EXPECT_EQ(session.plans.size(), 0U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_mv);
+  RunSql(engine_.get(), context_.get(), "DROP MATERIALIZED VIEW mv_sales");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+
+  // Outer-inherited prebuilt CTE stays uncached and never pollutes session.
+  session.plans.clear();
+  auto prebuilt = std::make_shared<OocSharedCteState>(
+      Schema("ext_cte", {Column("grp", ValueType::kVarChar)}));
+  prebuilt->published.store(true);
+  SqlEngine prebuilt_engine(*database_);
+  ASSERT_SUCCESS(prebuilt_engine.RegisterPrebuiltCte("ext_cte", prebuilt));
+  const uint64_t replays_ext = PlanCacheStats().replays.load();
+  EXPECT_TRUE(RunSql(&prebuilt_engine, context_.get(),
+                     "WITH v1 AS (SELECT grp FROM ext_cte) "
+                     "SELECT a.grp FROM v1 a, v1 b WHERE a.grp = b.grp")
+                  .empty());
+  EXPECT_EQ(session.plans.size(), 0U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_ext);
 }
 
 // --------------------------------------------------------- runtime stats ----

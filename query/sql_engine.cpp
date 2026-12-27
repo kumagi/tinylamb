@@ -291,6 +291,74 @@ bool StmtContainsVectorSearch(const SelStmt& stmt) {
   }
   return found;
 }
+
+bool StmtContainsTableSample(const SelStmt& stmt) {
+  bool found = false;
+  auto check_expr = [&](const Expr& e) {
+    if (found || !e) {
+      return;
+    }
+    sr::VisitExpressionQueryNodes(e, [&](const SelStmt* sub) {
+      if (!found && StmtContainsTableSample(*sub)) {
+        found = true;
+      }
+    });
+  };
+  sr::ForEachSource(stmt.Sources(), [&](const SelSrc& s) {
+    found = found || s.sample.has_value();
+    check_expr(s.join_condition);
+    check_expr(s.unnest);
+  });
+  if (found) {
+    return true;
+  }
+  sr::ForEachDirectChildStatement(
+      stmt, /*include_with=*/true, [&](const SelStmt& child) {
+        if (!found && &child != &stmt && StmtContainsTableSample(child)) {
+          found = true;
+        }
+      });
+  if (!found) {
+    sr::VisitStatementClauses(stmt, check_expr);
+  }
+  return found;
+}
+
+bool StmtContainsRecursiveWith(const SelStmt& stmt) {
+  if (rg::any_of(stmt.WithQueries(), [&](const auto& kv) {
+        return stmt.IsRecursiveWith(kv.first);
+      })) {
+    return true;
+  }
+  bool found = false;
+  auto check_expr = [&](const Expr& e) {
+    if (found || !e) {
+      return;
+    }
+    sr::VisitExpressionQueryNodes(e, [&](const SelStmt* sub) {
+      if (!found && StmtContainsRecursiveWith(*sub)) {
+        found = true;
+      }
+    });
+  };
+  sr::ForEachSource(stmt.Sources(), [&](const SelSrc& s) {
+    check_expr(s.join_condition);
+    check_expr(s.unnest);
+  });
+  if (found) {
+    return true;
+  }
+  sr::ForEachDirectChildStatement(
+      stmt, /*include_with=*/true, [&](const SelStmt& child) {
+        if (!found && &child != &stmt && StmtContainsRecursiveWith(child)) {
+          found = true;
+        }
+      });
+  if (!found) {
+    sr::VisitStatementClauses(stmt, check_expr);
+  }
+  return found;
+}
 void ClearResultMeta(vector<string>& names, vector<VT>& types,
                      vector<Column>& cols) {
   names.clear();
@@ -5762,22 +5830,89 @@ bool PlanHasIncompleteSearch(const Plan& root) {
   return false;
 }
 
+struct PlanCacheAuditResult {
+  bool unsafe{false};
+  bool search_incomplete{false};
+  bool search_exact_only{false};
+};
+
+void AuditPlanForCache(const Plan& root, PlanCacheAuditResult* out) {
+  if (!root || out == nullptr || (out->unsafe && out->search_incomplete)) {
+    return;
+  }
+  unordered_set<const PlanBase*> visited;
+  vector<const PlanBase*> stack{root.get()};
+  while (!stack.empty()) {
+    const PlanBase* node = stack.back();
+    stack.pop_back();
+    if (node == nullptr || !visited.insert(node).second) {
+      continue;
+    }
+    const PlanKind kind = node->NodeKind();
+    if (kind == PlanKind::kRecursiveCte || kind == PlanKind::kSample ||
+        kind == PlanKind::kVectorSearch || node->OrderIsMeasured() ||
+        node->DependsOnClusteredOrder() || node->DependsOnSnapshotProof() ||
+        node->ContainsParameterSlots()) {
+      out->unsafe = true;
+    }
+    const auto& info = node->ExplainInfo();
+    if (node->SearchIncomplete() || !info.truncation_reason.empty()) {
+      if (IsBoundedExplorationTruncation(info)) {
+        out->search_exact_only = true;
+      } else {
+        out->search_incomplete = true;
+      }
+    }
+    for (const PlanBase* child : node->PlanChildren()) {
+      stack.push_back(child);
+    }
+  }
+}
+
+bool HighQueryHasUnsafeCacheOp(const HighQuery& q) {
+  return !q.CanRetain() ||
+         rg::any_of(q.program.Instructions(), [](const LambOp& op) {
+           return op.op == HighOp::kRecursiveCte || op.op == HighOp::kSample ||
+                  op.op == HighOp::kVectorScan || op.Published() || op.Loop() ||
+                  op.op == HighOp::kDelta;
+         });
+}
+
+bool AllCtxTablesSnapshotted(const TxnCtx& ctx,
+                             const unordered_set<string>& table_set) {
+  return rg::all_of(ctx.tables_, [&](const auto& kv) {
+    const string_view nm = kv.second
+                               ? string_view(kv.second->GetSchema().Name())
+                               : string_view(kv.first);
+    return nm.empty() || table_set.contains(AsciiToLower(nm));
+  });
+}
+
+function<void()> MakeL1bEvictCallback(const string& fingerprint) {
+  return [fp = fingerprint, opt_bits = CurrentPlanOptToggleBits(),
+          mem = PlanMemorySettings::Current()] {
+    ForgetThreadCompiledPlan(fp, opt_bits, mem);
+    PreparedPlanCache::Instance().Erase(fp, opt_bits, mem);
+  };
+}
+
 StatusOr<Executor> LowerAndWrap(Plan plan, TxnCtx& ctx, bool capture_explain,
                                 SubqFn subq, vector<VT>* out_types,
                                 vector<Column>* out_cols,
                                 const string& fallback_reason = {},
-                                optional<HighQuery>* prepared = nullptr) {
+                                optional<HighQuery>* prepared = nullptr,
+                                function<void()> on_l1b_triggered = {}) {
   if (!fallback_reason.empty() && plan != nullptr) {
     PlanExplainInfo info = plan->ExplainInfo();
     info.fallback_reason = fallback_reason;
     plan->SetExplainInfo(std::move(info));
   }
-  ASSIGN_OR_RETURN(Executor, exec,
-                   PipelineLowering::LowerToExecutor(
-                       plan, ctx,
-                       MakePipeOpts(POpts::kAutoDop, capture_explain,
-                                    std::move(subq), MakeGroupedBinder()),
-                       prepared));
+  auto opts = MakePipeOpts(POpts::kAutoDop, capture_explain, std::move(subq),
+                           MakeGroupedBinder());
+  opts.on_l1b_triggered = std::move(on_l1b_triggered);
+  ASSIGN_OR_RETURN(
+      Executor, exec,
+      PipelineLowering::LowerToExecutor(plan, ctx, std::move(opts), prepared));
   return WithPlanExplain(std::move(exec), std::move(plan), out_types, out_cols);
 }
 
@@ -5808,7 +5943,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     const vector<Expr>& distinct_on = {}, bool wrap_as_struct = false,
     const vector<string>& column_names = {}, Plan* output = nullptr,
     optional<HighQuery>* prepared = nullptr, bool collect_runtime_facts = false,
-    std::shared_ptr<UnprunedFactCollector> unpruned_facts = nullptr) {
+    std::shared_ptr<UnprunedFactCollector> unpruned_facts = nullptr,
+    function<void()> on_l1b_triggered = {}) {
   if (rg::any_of(order_expressions, [](const Expr& expr) { return !expr; }) ||
       rg::any_of(sort_keys, [](const auto& key) { return !key.expression; })) {
     return StatusError(SC::kInvalidArgument,
@@ -5829,6 +5965,7 @@ StatusOr<Executor> LowerSelectPlanExecutor(
                            keep_plan_explain_text);
   opts.collect_runtime_facts = collect_runtime_facts;
   opts.unpruned_facts = std::move(unpruned_facts);
+  opts.on_l1b_triggered = std::move(on_l1b_triggered);
   if (!distinct_on.empty()) {
     if (need_sort && !sort_keys.empty()) {
       vector<SortKey> skeys;
@@ -7657,49 +7794,14 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   // disarm the candidate immediately; eligible top-level set-ops cache their
   // retained HighQuery for exact-parameter replay only (no ParameterSlots).
   const vector<string> output_names = result_column_names_;
-  const bool has_recursive_with = rg::any_of(
-      select.WithQueries(),
-      [&](const auto& kv) { return select.IsRecursiveWith(kv.first); });
-  const auto has_table_sample = [&]() {
-    bool found = false;
-    auto check = [&](auto&& self, const SelStmt& st) -> void {
-      if (found) return;
-      sr::ForEachSource(st.Sources(), [&](const SelSrc& s) {
-        found = found || s.sample.has_value();
-        if (!found && s.join_condition) {
-          sr::VisitExpressionQueryNodes(
-              s.join_condition, [&](const SelStmt* sub) { self(self, *sub); });
-        }
-        if (!found && s.unnest) {
-          sr::VisitExpressionQueryNodes(
-              s.unnest, [&](const SelStmt* sub) { self(self, *sub); });
-        }
-      });
-      if (found) return;
-      sr::ForEachDirectChildStatement(st, /*include_with=*/true,
-                                      [&](const SelStmt& child) {
-                                        if (!found && &child != &st)
-                                          self(self, child);
-                                      });
-      if (!found) {
-        sr::VisitStatementClauses(st, [&](const Expr& e) {
-          if (found || !e) return;
-          sr::VisitExpressionQueryNodes(
-              e, [&](const SelStmt* sub) { self(self, *sub); });
-        });
-      }
-    };
-    check(check, select);
-    return found;
-  };
   bool may_cache_setop =
       output == nullptr && !plan_cache_fingerprint_.empty() &&
       !dml_fold_applied_ && allow_snapshot_proof_scans_ &&
       database_ != nullptr && IsCatalogClean(ctx, *database_) &&
       !HasSessionLocalDefinitions() && inherited_shared_ctes_.empty() &&
       !capture_pipeline_explain_ && !select.ForUpdate() &&
-      !has_recursive_with && !StmtContainsVectorSearch(select) &&
-      !has_table_sample();
+      !StmtContainsRecursiveWith(select) && !StmtContainsVectorSearch(select) &&
+      !StmtContainsTableSample(select);
   if (!may_cache_setop) {
     clear_plan_cache_candidate();
   }
@@ -7729,41 +7831,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     rg::sort(setop_fill_stats_epochs,
              [](const auto& a, const auto& b) { return a.first < b.first; });
   }
-  bool setop_plan_unsafe = false;
-  bool setop_search_incomplete = false;
-  bool setop_search_exact_only = false;
+  PlanCacheAuditResult setop_audit;
   auto audit_setop_plan = [&](const Plan& root) {
-    if (!root || (setop_plan_unsafe && setop_search_incomplete)) {
-      return;
-    }
-    unordered_set<const PlanBase*> visited;
-    vector<const PlanBase*> stack{root.get()};
-    while (!stack.empty()) {
-      const PlanBase* node = stack.back();
-      stack.pop_back();
-      if (node == nullptr || !visited.insert(node).second) {
-        continue;
-      }
-      const PlanKind kind = node->NodeKind();
-      if (kind == PlanKind::kRecursiveCte || kind == PlanKind::kSample ||
-          kind == PlanKind::kVectorSearch || node->OrderIsMeasured() ||
-          node->DependsOnClusteredOrder() || node->DependsOnSnapshotProof() ||
-          node->ContainsParameterSlots()) {
-        setop_plan_unsafe = true;
-      }
-      const auto& info = node->ExplainInfo();
-      if (node->SearchIncomplete() || !info.truncation_reason.empty()) {
-        if (!plan_cache_source_sql_.empty() &&
-            IsBoundedExplorationTruncation(info)) {
-          setop_search_exact_only = true;
-        } else {
-          setop_search_incomplete = true;
-        }
-      }
-      for (const PlanBase* child : node->PlanChildren()) {
-        stack.push_back(child);
-      }
-    }
+    AuditPlanForCache(root, &setop_audit);
   };
 
   const auto unify_setop_type = [](ValueType l,
@@ -7915,8 +7985,13 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
           cte_plan && cte_plan->GetSchema().ColumnCount() > 0) {
         if (cte_engine.dml_fold_applied_) {
           dml_fold_applied_ = true;
-          setop_plan_unsafe = true;
+          setop_audit.unsafe = true;
         }
+        setop_audit.unsafe |= cte_engine.local_cte_cache_.unsafe;
+        setop_audit.search_incomplete |=
+            cte_engine.local_cte_cache_.search_incomplete;
+        setop_audit.search_exact_only |=
+            cte_engine.local_cte_cache_.search_exact_only;
         audit_setop_plan(cte_plan);
         preplanned_ctes[wn] = std::move(cte_plan);
       }
@@ -8015,8 +8090,13 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
     if (branch_engine.dml_fold_applied_) {
       dml_fold_applied_ = true;
-      setop_plan_unsafe = true;
+      setop_audit.unsafe = true;
     }
+    setop_audit.unsafe |= branch_engine.local_cte_cache_.unsafe;
+    setop_audit.search_incomplete |=
+        branch_engine.local_cte_cache_.search_incomplete;
+    setop_audit.search_exact_only |=
+        branch_engine.local_cte_cache_.search_exact_only;
     audit_setop_plan(direct_plan);
     result_column_names_ = std::move(branch_engine.result_column_names_);
     result_column_types_ = std::move(branch_engine.result_column_types_);
@@ -8839,11 +8919,14 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   }
   if (output) {
     audit_setop_plan(root_plan);
+    local_cte_cache_.unsafe |= setop_audit.unsafe;
+    local_cte_cache_.search_incomplete |= setop_audit.search_incomplete;
+    local_cte_cache_.search_exact_only |= setop_audit.search_exact_only;
     inherited_shared_ctes_ = std::move(preplanned_ctes);
     *output =
         BindHighInput(root_plan, PipelineLowering::BindOutput(root_plan, opts),
                       MakeGroupedBinder());
-    if (setop_search_incomplete || setop_search_exact_only) {
+    if (setop_audit.search_incomplete || setop_audit.search_exact_only) {
       (*output)->MarkSearchIncomplete();
     }
     return Executor{};
@@ -8851,8 +8934,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   audit_setop_plan(root_plan);
   const bool can_cache_setop =
       may_cache_setop && !plan_cache_fingerprint_.empty() &&
-      !dml_fold_applied_ && !setop_plan_unsafe && !setop_search_incomplete &&
-      (!setop_search_exact_only || !plan_cache_source_sql_.empty()) &&
+      !dml_fold_applied_ && !setop_audit.unsafe &&
+      !setop_audit.search_incomplete &&
+      (!setop_audit.search_exact_only || !plan_cache_source_sql_.empty()) &&
       root_plan != nullptr && database_ != nullptr &&
       IsCatalogClean(ctx, *database_) &&
       database_->CatalogInstanceId() == setop_fill_catalog_id &&
@@ -8860,32 +8944,22 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   if (!can_cache_setop) {
     clear_plan_cache_candidate();
   } else {
-    opts.on_l1b_triggered = [fp = plan_cache_fingerprint_,
-                             opt_bits = CurrentPlanOptToggleBits(),
-                             mem = PlanMemorySettings::Current()] {
-      ForgetThreadCompiledPlan(fp, opt_bits, mem);
-      PreparedPlanCache::Instance().Erase(fp, opt_bits, mem);
-    };
+    opts.on_l1b_triggered = MakeL1bEvictCallback(plan_cache_fingerprint_);
   }
   optional<HighQuery> prepared_setop;
   ASSIGN_OR_RETURN(
       Executor, exec,
       PipelineLowering::LowerToExecutor(
           root_plan, ctx, opts, can_cache_setop ? &prepared_setop : nullptr));
-  if (can_cache_setop && prepared_setop && IsCatalogClean(ctx, *database_) &&
+  if (can_cache_setop && prepared_setop &&
+      !HighQueryHasUnsafeCacheOp(*prepared_setop) &&
+      IsCatalogClean(ctx, *database_) &&
       database_->CatalogInstanceId() == setop_fill_catalog_id &&
       database_->SchemaEpoch() == setop_fill_epoch) {
     RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-    const bool all_tables_snapshotted =
-        rg::all_of(ctx.tables_, [&](const auto& kv) {
-          const string_view nm =
-              kv.second ? string_view(kv.second->GetSchema().Name())
-                        : string_view(kv.first);
-          return nm.empty() || setop_fill_table_set.contains(AsciiToLower(nm));
-        });
-    if (all_tables_snapshotted) {
+    if (AllCtxTablesSnapshotted(ctx, setop_fill_table_set)) {
       auto shape = make_shared<CompiledPlan::SelectShape>();
-      if (setop_search_exact_only) {
+      if (setop_audit.search_exact_only) {
         shape->bounded_search_sql = plan_cache_source_sql_;
       }
       shape->column_names = result_column_names_;
@@ -10411,19 +10485,49 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
                return ContainsQueryExpression(term.expression);
              });
     };
-    const bool allow_group_param =
-        from_single_memo && use_group_slots && reuse == SearchReuse::kComplete;
+    const bool use_cte_snap = local_cte_cache_.active;
+    PlanCacheAuditResult group_audit;
+    if (use_cte_snap && plan != nullptr) {
+      AuditPlanForCache(plan, &group_audit);
+    }
+    const bool bounded_cte =
+        use_cte_snap &&
+        (local_cte_cache_.search_exact_only || group_audit.search_exact_only);
+    const bool cte_ok =
+        (inherited_shared_ctes_.empty() ||
+         (use_cte_snap && !local_cte_cache_.has_outer_inherited)) &&
+        (!use_cte_snap ||
+         (!local_cte_cache_.unsafe && !local_cte_cache_.search_incomplete &&
+          !group_audit.unsafe && !group_audit.search_incomplete &&
+          (!bounded_cte || !plan_cache_source_sql_.empty())));
+    const bool allow_group_param = from_single_memo && use_group_slots &&
+                                   !plan_cache_exact_only_ && !use_cte_snap &&
+                                   reuse == SearchReuse::kComplete;
     if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
         allow_snapshot_proof_scans_ && database_ != nullptr &&
         IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
-        inherited_shared_ctes_.empty() && core.lifted_ctes_.recursive.empty() &&
-        !select.ForUpdate() &&
-        (select.WithQueries().empty() || !has_post_core_subquery(select)) &&
+        cte_ok && core.lifted_ctes_.recursive.empty() && !select.ForUpdate() &&
+        ((select.WithQueries().empty() && !use_cte_snap) ||
+         !has_post_core_subquery(select)) &&
         plan != nullptr && !capture_pipeline_explain_ &&
         reuse != SearchReuse::kNever && !plan->OrderIsMeasured() &&
         !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof() &&
         (use_group_slots || !plan->ContainsParameterSlots()) &&
-        prepared_group) {
+        prepared_group &&
+        (!use_cte_snap || !HighQueryHasUnsafeCacheOp(*prepared_group))) {
+      const uint64_t eff_catalog_id =
+          use_cte_snap ? local_cte_cache_.catalog_id : core_fill_catalog_id;
+      const uint64_t eff_epoch =
+          use_cte_snap ? local_cte_cache_.schema_epoch : core_fill_epoch;
+      const auto& eff_stats_epochs = use_cte_snap
+                                         ? local_cte_cache_.table_stats_epochs
+                                         : core_fill_stats_epochs;
+      if (use_cte_snap &&
+          (database_->CatalogInstanceId() != eff_catalog_id ||
+           database_->SchemaEpoch() != eff_epoch ||
+           !AllCtxTablesSnapshotted(ctx, local_cte_cache_.table_set))) {
+        return nullptr;
+      }
       vector<Expr> installed_slots;
       if (allow_group_param) {
         installed_slots = InstallPlanSlots(plan, plan_cache_parameters_);
@@ -10433,7 +10537,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         }
       }
       auto shape = make_shared<CompiledPlan::SelectShape>();
-      if (reuse == SearchReuse::kExact) {
+      if (reuse == SearchReuse::kExact || bounded_cte) {
         shape->bounded_search_sql = plan_cache_source_sql_;
       }
       shape->column_names = result_column_names_;
@@ -10442,9 +10546,9 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       auto compiled = make_shared<CompiledPlan>();
       compiled->kind = CompiledPlan::Kind::kGroupedSelect;
       compiled->database = database_;
-      compiled->catalog_instance_id = core_fill_catalog_id;
-      compiled->epoch = core_fill_epoch;
-      compiled->table_stats_epochs = core_fill_stats_epochs;
+      compiled->catalog_instance_id = eff_catalog_id;
+      compiled->epoch = eff_epoch;
+      compiled->table_stats_epochs = eff_stats_epochs;
       compiled->opt_bits = CurrentPlanOptToggleBits();
       compiled->parameters = plan_cache_parameters_;
       compiled->parameter_slots = std::move(installed_slots);
@@ -10458,10 +10562,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         return IsImmutableReadExpr(item.expression);
       };
       compiled->immutable_exact_read =
-          reuse == SearchReuse::kComplete && compiled->parameters.empty() &&
-          IsStrictFlat(select) && select.Sources().size() == 1 &&
-          !select.Sources()[0].query && !select.Sources()[0].sample &&
-          !select.Sources()[0].unnest && !select.Sources()[0].join_condition &&
+          !use_cte_snap && reuse == SearchReuse::kComplete &&
+          compiled->parameters.empty() && IsStrictFlat(select) &&
+          select.Sources().size() == 1 && !select.Sources()[0].query &&
+          !select.Sources()[0].sample && !select.Sources()[0].unnest &&
+          !select.Sources()[0].join_condition &&
           IsImmutableReadExpr(select.WhereClause()) &&
           rg::all_of(select.GroupBy(), IsImmutableReadExpr) &&
           rg::all_of(select.SelectList(), safe_item) &&
@@ -10471,10 +10576,10 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       compiled->retained_tables = CollectMapValues(ctx.tables_);
       compiled->retained_stats = CollectMapValues(ctx.stats_);
       compiled->select_shape = std::move(shape);
-      StoreCompiledPlanWithPsp(
-          ctx, database_, plan_cache_fingerprint_, core_fill_catalog_id,
-          core_fill_epoch, core_fill_stats_epochs, core, plan_cache_parameters_,
-          allow_group_param, compiled);
+      StoreCompiledPlanWithPsp(ctx, database_, plan_cache_fingerprint_,
+                               eff_catalog_id, eff_epoch, eff_stats_epochs,
+                               core, plan_cache_parameters_, allow_group_param,
+                               compiled);
       return compiled;
     }
     return nullptr;
@@ -10485,7 +10590,10 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         LowerAndWrap(
             plan, ctx, capture_pipeline_explain_, MakeSubqueryExecutor(),
             &result_column_types_, &result_columns_, {},
-            plan_cache_fingerprint_.empty() ? nullptr : &prepared_group));
+            plan_cache_fingerprint_.empty() ? nullptr : &prepared_group,
+            plan_cache_fingerprint_.empty()
+                ? function<void()>{}
+                : MakeL1bEvictCallback(plan_cache_fingerprint_)));
     RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
     if (CompiledPlanPtr stored =
             remember_group(plan, /*from_single_memo=*/true);
@@ -14813,6 +14921,7 @@ Status SqlEngine::BuildSelectPlan(TxnCtx& ctx, unique_ptr<SelStmt> select,
     return Status::kInvalidArgument;
   }
   plan_out->reset();
+  local_cte_cache_ = {};
   return ExecuteSelectImpl(ctx, std::move(select), plan_out).GetStatus();
 }
 
@@ -14824,6 +14933,22 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
 
 StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     TxnCtx& ctx, unique_ptr<SelStmt> select_statement, Plan* derived_plan_out) {
+  const bool has_outer_inherited_ctes = !inherited_shared_ctes_.empty();
+  struct LocalCteCacheGuard {
+    LocalCteCacheSnapshot* slot;
+    bool active{false};
+    ~LocalCteCacheGuard() {
+      if (active && slot != nullptr) {
+        *slot = {};
+      }
+    }
+  } local_cte_cache_guard{&local_cte_cache_, derived_plan_out == nullptr};
+  if (derived_plan_out == nullptr) {
+    local_cte_cache_ = {};
+    local_cte_cache_.has_outer_inherited = has_outer_inherited_ctes;
+  } else {
+    local_cte_cache_.active = false;
+  }
   if (select_statement->WithTies() && select_statement->OrderBy().empty()) {
     return Fail(&last_error_, SC::kInvalidArgument,
                 "FETCH/LIMIT WITH TIES requires an ORDER BY clause");
@@ -17210,8 +17335,86 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
   } shared_cte_guard{&inherited_shared_ctes_, {}, false};
+  // Snapshot catalog/stats epochs before planning local CTEs (and before
+  // ClearWithQueries strips their definitions) so top-level queries whose
+  // inherited_shared_ctes_ is populated strictly by local CTEs can still cache
+  // exact-parameter plans safely.
+  LocalCteCacheSnapshot pending_cte_snapshot;
+  bool pending_cte_snapshot_ok = false;
+  if (derived_plan_out == nullptr && !plan_cache_fingerprint_.empty() &&
+      !has_outer_inherited_ctes && !sel.WithQueries().empty() &&
+      !HasSetOps(sel) && !for_update && database_ != nullptr) {
+    bool has_any_mv = false;
+    if (database_->HasAnyMaterializedViews()) {
+      OptimizerOptions mv_opts;
+      PopulateMatViewCandidates(ctx, {}, &mv_opts, &has_any_mv);
+    }
+    if (has_any_mv) {
+      clear_plan_cache_candidate();
+    } else if (!dml_fold_applied_ && allow_snapshot_proof_scans_ &&
+               IsCatalogClean(ctx, *database_) &&
+               !HasSessionLocalDefinitions() && !capture_pipeline_explain_ &&
+               !has_vector_search && !StmtContainsRecursiveWith(sel) &&
+               !StmtContainsTableSample(sel)) {
+      pending_cte_snapshot.catalog_id = database_->CatalogInstanceId();
+      pending_cte_snapshot.schema_epoch = database_->SchemaEpoch();
+      auto add_tbl = [&](string_view name) {
+        if (name.empty()) {
+          return;
+        }
+        string lower = AsciiToLower(name);
+        if (pending_cte_snapshot.table_set.insert(lower).second) {
+          pending_cte_snapshot.table_stats_epochs.emplace_back(
+              lower, database_->TableStatsEpoch(lower));
+        }
+      };
+      for (const string& tbl : CollectReferencedPhysicalTables(sel)) {
+        add_tbl(tbl);
+      }
+      for (const auto& [name, tbl] : ctx.tables_) {
+        add_tbl(tbl ? string_view(tbl->GetSchema().Name()) : string_view(name));
+      }
+      rg::sort(pending_cte_snapshot.table_stats_epochs,
+               [](const auto& a, const auto& b) { return a.first < b.first; });
+      pending_cte_snapshot_ok = true;
+    }
+  }
+  const auto record_subplan_engine = [](const SqlEngine& sub,
+                                        const Plan& sub_plan, bool* fold_out,
+                                        PlanCacheAuditResult* audit_out) {
+    if (sub.dml_fold_applied_) {
+      *fold_out = true;
+      audit_out->unsafe = true;
+    }
+    audit_out->unsafe |= sub.local_cte_cache_.unsafe;
+    audit_out->search_incomplete |= sub.local_cte_cache_.search_incomplete;
+    audit_out->search_exact_only |= sub.local_cte_cache_.search_exact_only;
+    AuditPlanForCache(sub_plan, audit_out);
+  };
+  const auto activate_local_cte_cache =
+      [&](bool local_fold, const PlanCacheAuditResult& local_audit) {
+        if (local_fold) {
+          dml_fold_applied_ = true;
+        }
+        if (derived_plan_out != nullptr) {
+          local_cte_cache_.unsafe |= local_audit.unsafe || local_fold;
+          local_cte_cache_.search_incomplete |= local_audit.search_incomplete;
+          local_cte_cache_.search_exact_only |= local_audit.search_exact_only;
+        } else if (pending_cte_snapshot_ok && !dml_fold_applied_ &&
+                   !plan_cache_fingerprint_.empty()) {
+          local_cte_cache_ = pending_cte_snapshot;
+          local_cte_cache_.active = true;
+          local_cte_cache_.unsafe |= local_audit.unsafe || local_fold;
+          local_cte_cache_.search_incomplete |= local_audit.search_incomplete;
+          local_cte_cache_.search_exact_only |= local_audit.search_exact_only;
+        } else {
+          clear_plan_cache_candidate();
+        }
+      };
   if (!sel.WithQueries().empty() && !lifted.fully_covered && !HasSetOps(sel) &&
       !has_table_sample && !for_update && database_ != nullptr) {
+    bool lazy_dml_fold = false;
+    PlanCacheAuditResult lazy_audit;
     bool can_lazy_share = true;
     unordered_set<string> cte_names;
     vector<string> ordered_names;
@@ -17319,6 +17522,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         const auto& body = sel.WithQueries().at(name);
         SqlEngine cte_engine(*database_);
         cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+        cte_engine.search_step_budget_for_test_ = search_step_budget_for_test_;
         cte_engine.ce_feedback_ = ce_feedback_;
         cte_engine.inherited_shared_ctes_ = planned_ctes;
         Plan cte_plan;
@@ -17328,6 +17532,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             !cte_plan || cte_plan->GetSchema().ColumnCount() == 0) {
           return false;
         }
+        record_subplan_engine(cte_engine, cte_plan, &lazy_dml_fold,
+                              &lazy_audit);
         const Schema& sc = cte_plan->GetSchema();
         unordered_set<string> seen_cols;
         for (size_t i = 0; i < sc.ColumnCount(); ++i) {
@@ -17753,6 +17959,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             SqlEngine derived_engine(*database_);
             derived_engine.allow_snapshot_proof_scans_ =
                 allow_snapshot_proof_scans_;
+            derived_engine.search_step_budget_for_test_ =
+                search_step_budget_for_test_;
             derived_engine.ce_feedback_ = ce_feedback_;
             derived_engine.inherited_shared_ctes_ = planned_ctes;
             Plan inner_plan;
@@ -17764,6 +17972,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               can_lazy_share = false;
               break;
             }
+            record_subplan_engine(derived_engine, inner_plan, &lazy_dml_fold,
+                                  &lazy_audit);
             cte_derived_plans.emplace(
                 s.alias, make_shared<RelationRenamePlan>(std::move(inner_plan),
                                                          s.alias, ""));
@@ -17793,6 +18003,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           }
           sel.SetSources(std::move(updated_sources));
           sel.ClearWithQueries();
+          activate_local_cte_cache(lazy_dml_fold, lazy_audit);
           plan_cache_exact_only_ = true;
         }
       }
@@ -17800,6 +18011,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   if (!sel.WithQueries().empty() && !HasSetOps(sel) && !for_update &&
       database_ != nullptr) {
+    bool topo_dml_fold = false;
+    PlanCacheAuditResult topo_audit;
     unordered_set<string> cte_names;
     vector<string> decl_order;
     for (const string& name : sel.WithQueryOrder()) {
@@ -17861,6 +18074,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         break;
       }
       if (sel.IsRecursiveWith(name)) {
+        topo_audit.unsafe = true;
         const RecursiveDepthSpec* depth = sel.RecursiveDepthOf(name);
         optional<RecursiveDepthSpec> depth_opt =
             depth != nullptr ? optional<RecursiveDepthSpec>(*depth) : nullopt;
@@ -17874,6 +18088,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       } else {
         SqlEngine cte_engine(*database_);
         cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+        cte_engine.search_step_budget_for_test_ = search_step_budget_for_test_;
         cte_engine.ce_feedback_ = ce_feedback_;
         cte_engine.inherited_shared_ctes_ = planned_ctes;
         Plan cte_plan;
@@ -17884,6 +18099,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           all_planned = false;
           break;
         }
+        record_subplan_engine(cte_engine, cte_plan, &topo_dml_fold,
+                              &topo_audit);
         planned_ctes[name] = cte_plan;
         local_planned[name] = std::move(cte_plan);
       }
@@ -17896,6 +18113,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       (void)bind_cte_sources(bind_cte_sources, local_planned, &updated_sources);
       sel.SetSources(std::move(updated_sources));
       sel.ClearWithQueries();
+      activate_local_cte_cache(topo_dml_fold, topo_audit);
       plan_cache_exact_only_ = true;
     }
   }
@@ -17946,6 +18164,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         SqlEngine derived_engine(*database_);
         derived_engine.allow_snapshot_proof_scans_ =
             allow_snapshot_proof_scans_;
+        derived_engine.search_step_budget_for_test_ =
+            search_step_budget_for_test_;
         derived_engine.ce_feedback_ = ce_feedback_;
         derived_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
         Plan inner_plan;
@@ -17954,6 +18174,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                  .ok() ||
             !inner_plan || inner_plan->GetSchema().ColumnCount() == 0) {
           continue;
+        }
+        if (derived_engine.dml_fold_applied_) {
+          dml_fold_applied_ = true;
         }
         if (!sampled_alias.empty()) {
           // Only a planned body may replace the sampled table.
@@ -17967,6 +18190,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               make_shared<SamplePlan>(std::move(inner_plan), *s.sample);
           s.sample.reset();
           changed = true;
+        }
+        if (derived_plan_out != nullptr || local_cte_cache_.active) {
+          PlanCacheAuditResult da;
+          bool df = false;
+          record_subplan_engine(derived_engine, inner_plan, &df, &da);
+          local_cte_cache_.unsafe |= da.unsafe || df;
+          local_cte_cache_.search_incomplete |= da.search_incomplete;
+          local_cte_cache_.search_exact_only |= da.search_exact_only;
         }
         derived_plans.emplace(s.alias, make_shared<RelationRenamePlan>(
                                            std::move(inner_plan), s.alias, ""));
@@ -18921,6 +19152,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         inner_agg.SetSelectList(std::move(inner_select));
         SqlEngine agg_engine(*database_);
         agg_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+        agg_engine.search_step_budget_for_test_ = search_step_budget_for_test_;
         agg_engine.ce_feedback_ = ce_feedback_;
         agg_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
         // Bind under a name no SQL identifier can spell: a derived alias is
@@ -18947,6 +19179,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                                  &agg_plan)
                 .ok() &&
             agg_plan != nullptr) {
+          if (agg_engine.dml_fold_applied_) {
+            dml_fold_applied_ = true;
+          }
+          if (derived_plan_out != nullptr) {
+            PlanCacheAuditResult aa;
+            bool af = false;
+            record_subplan_engine(agg_engine, agg_plan, &af, &aa);
+            local_cte_cache_.unsafe |= aa.unsafe || af;
+            local_cte_cache_.search_incomplete |= aa.search_incomplete;
+            local_cte_cache_.search_exact_only |= aa.search_exact_only;
+          }
           derived_plans.clear();
           derived_plans.emplace(
               "__tinylamb_agg_win",
@@ -20085,20 +20328,38 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         sel.OrderBy()[i].nulls_first));
   }
   const auto reuse = SearchReuseFor(plan, plan_cache_source_sql_);
-  const bool bounded = reuse == SearchReuse::kExact;
+  const bool use_cte_snap = local_cte_cache_.active;
+  PlanCacheAuditResult select_audit;
+  if (use_cte_snap && plan != nullptr) {
+    AuditPlanForCache(plan, &select_audit);
+  }
+  const bool bounded_cte =
+      use_cte_snap &&
+      (local_cte_cache_.search_exact_only || select_audit.search_exact_only);
+  const bool bounded = reuse == SearchReuse::kExact || bounded_cte;
+  const bool cte_ok =
+      (inherited_shared_ctes_.empty() ||
+       (use_cte_snap && !local_cte_cache_.has_outer_inherited)) &&
+      (!use_cte_snap ||
+       (!local_cte_cache_.unsafe && !local_cte_cache_.search_incomplete &&
+        !select_audit.unsafe && !select_audit.search_incomplete &&
+        (!bounded_cte || !plan_cache_source_sql_.empty()) &&
+        database_ != nullptr && IsCatalogClean(ctx, *database_) &&
+        database_->CatalogInstanceId() == local_cte_cache_.catalog_id &&
+        database_->SchemaEpoch() == local_cte_cache_.schema_epoch));
   const bool multi_rel_exact_only =
       multi_relation &&
       (!all_plain_sources || multi_rel_has_or || dml_fold_applied_ ||
        !allow_snapshot_proof_scans_ || !distinct_on_exprs.empty() ||
        wrap_as_struct || sel.ForUpdate());
   const bool exact_only_select_cache = bounded || plan_cache_exact_only_ ||
-                                       multi_rel_exact_only ||
+                                       use_cte_snap || multi_rel_exact_only ||
                                        !query.derived_plans_.empty();
   const bool can_cache_select_plan =
       !derived_plan_out && !plan_cache_fingerprint_.empty() &&
       reuse != SearchReuse::kNever && !plan->OrderIsMeasured() &&
       !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof() &&
-      inherited_shared_ctes_.empty() && query.lifted_ctes_.recursive.empty() &&
+      cte_ok && query.lifted_ctes_.recursive.empty() &&
       (!exact_only_select_cache ||
        (!dml_fold_applied_ && allow_snapshot_proof_scans_ &&
         distinct_on_exprs.empty() && !wrap_as_struct &&
@@ -20119,7 +20380,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           result_column_names_, derived_plan_out,
           can_cache_select_plan ? &prepared_select : nullptr,
           /*collect_runtime_facts=*/!intermediate_ce_targets.empty(),
-          select_unpruned_facts));
+          select_unpruned_facts,
+          (can_cache_select_plan && !plan_cache_fingerprint_.empty())
+              ? MakeL1bEvictCallback(plan_cache_fingerprint_)
+              : function<void()>{}));
   if (wrap_as_struct) {
     result_column_names_ = {""};
     result_column_types_ = {VT::kStruct};
@@ -20238,15 +20502,30 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if (pending_ce_feedback_spec.has_value() && !dml_fold_applied_) {
       shape->ce_feedback = std::move(pending_ce_feedback_spec);
     }
+    const uint64_t eff_fill_catalog_id =
+        use_cte_snap ? local_cte_cache_.catalog_id : fill_catalog_id;
+    const uint64_t eff_fill_epoch =
+        use_cte_snap ? local_cte_cache_.schema_epoch : fill_epoch;
+    const auto& eff_fill_stats_epochs =
+        use_cte_snap ? local_cte_cache_.table_stats_epochs : fill_stats_epochs;
+    if (database_ == nullptr || !IsCatalogClean(ctx, *database_)) {
+      return wrap_select_explain(std::move(executor));
+    }
+    if (use_cte_snap) {
+      RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+      if (database_->CatalogInstanceId() != eff_fill_catalog_id ||
+          database_->SchemaEpoch() != eff_fill_epoch ||
+          HighQueryHasUnsafeCacheOp(*prepared_select) ||
+          !AllCtxTablesSnapshotted(ctx, local_cte_cache_.table_set)) {
+        return wrap_select_explain(std::move(executor));
+      }
+    }
     auto compiled = make_shared<CompiledPlan>();
     compiled->kind = CompiledPlan::Kind::kSelect;
     compiled->database = database_;
-    compiled->catalog_instance_id = fill_catalog_id;
-    compiled->epoch = fill_epoch;
-    compiled->table_stats_epochs = fill_stats_epochs;
-    if (!IsCatalogClean(ctx, *database_)) {
-      return wrap_select_explain(std::move(executor));
-    }
+    compiled->catalog_instance_id = eff_fill_catalog_id;
+    compiled->epoch = eff_fill_epoch;
+    compiled->table_stats_epochs = eff_fill_stats_epochs;
     compiled->opt_bits = CurrentPlanOptToggleBits();
     compiled->parameters = plan_cache_parameters_;
     if (!dml_fold_applied_ && !exact_only_select_cache) {
@@ -20277,7 +20556,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     // Share immutable bounded column reads and literal-free scalar aggregates
     // across workers. Each replay reads the current snapshot.
     const bool plain_single_table_read =
-        !dml_fold_applied_ && !query.require_row_position_ &&
+        !use_cte_snap && !dml_fold_applied_ && !query.require_row_position_ &&
         compiled->parameter_slots.empty() && !plan->ContainsParameterSlots() &&
         sel.Sources().size() == 1 && plan->ScanSource() != nullptr &&
         plan->ScanSource()->GetSchema().Name() == sel.Sources()[0].table &&
@@ -20313,8 +20592,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       executor = RetainCompiledPlan(std::move(executor), compiled);
     }
     StoreCompiledPlanWithPsp(
-        ctx, database_, plan_cache_fingerprint_, fill_catalog_id, fill_epoch,
-        fill_stats_epochs, query, plan_cache_parameters_,
+        ctx, database_, plan_cache_fingerprint_, eff_fill_catalog_id,
+        eff_fill_epoch, eff_fill_stats_epochs, query, plan_cache_parameters_,
         !dml_fold_applied_ && !exact_only_select_cache && !bounded,
         std::move(compiled));
   }
