@@ -142,21 +142,72 @@ UnnestSlotPositions LocateUnnestSlots(const Schema& schema,
   return pos;
 }
 
+// Mirrors UnnestValueToRelation's dispatch to UnnestStructElements so
+// AlignRowsToSchema knows when an unnamed UNNEST (`alias == "unnest"`) dropped
+// the whole-element column (`keep_element == false`) even for a 1-field struct.
+bool IsStructUnnestValue(const Value& array_val) {
+  const std::string elem_sql_type =
+      array_val.IsArray() ? array_val.ArrayElementSqlType() : "";
+  if (elem_sql_type == "PROTO") {
+    return false;
+  }
+  if (elem_sql_type.starts_with("STRUCT")) {
+    return true;
+  }
+  if (!elem_sql_type.empty() && elem_sql_type != "INT64") {
+    return false;
+  }
+  auto check_elem = [](const Value& v) -> std::optional<bool> {
+    if (v.IsNull()) {
+      return std::nullopt;
+    }
+    if (v.type == ValueType::kStruct) {
+      return true;
+    }
+    if (v.type == ValueType::kVarChar) {
+      const std::string_view t(v.value.varchar_value);
+      return t.size() >= 2 && t.front() == '{' && t.back() == '}';
+    }
+    return false;
+  };
+  if (array_val.IsArray()) {
+    for (const Value& v : array_val.ArrayElements()) {
+      if (const auto hit = check_elem(v); hit.has_value()) {
+        return *hit;
+      }
+    }
+    return false;
+  }
+  return check_elem(array_val).value_or(false);
+}
+
 // Re-projects unnested rows onto `plan_schema` by column name, while matching
 // the element and WITH OFFSET slots by positional role so a struct field with a
-// matching name never overwrites either slot.
+// matching name never overwrites either slot. When an unnamed unknown-shape
+// UNNEST plans an element slot (`[unnest]`) and runtime elements are STRUCTs
+// whose `keep_element` was false, synthesize the element slot directly from
+// `array_val` rather than filling NULL.
 std::vector<Row> AlignRowsToSchema(const Schema& plan_schema,
                                    const Schema& rel_schema,
                                    std::vector<Row> rows,
                                    std::string_view elem_alias,
-                                   std::string_view offset_alias) {
+                                   std::string_view offset_alias,
+                                   const Value* array_val = nullptr) {
   const UnnestSlotPositions plan_slots = LocateUnnestSlots(
       plan_schema, elem_alias, offset_alias, /*from_relation=*/false);
-  const UnnestSlotPositions rel_slots = LocateUnnestSlots(
+  UnnestSlotPositions rel_slots = LocateUnnestSlots(
       rel_schema, elem_alias, offset_alias, /*from_relation=*/true);
+  if (IdentifierEquals(elem_alias, "unnest") && array_val != nullptr &&
+      IsStructUnnestValue(*array_val)) {
+    rel_slots.element.reset();
+  }
+  const bool synthesize_element = plan_slots.element.has_value() &&
+                                  !rel_slots.element.has_value() &&
+                                  array_val != nullptr;
   std::vector<int> offsets;
   offsets.reserve(plan_schema.ColumnCount());
-  bool identity = plan_schema.ColumnCount() == rel_schema.ColumnCount();
+  bool identity = !synthesize_element &&
+                  plan_schema.ColumnCount() == rel_schema.ColumnCount();
   for (size_t i = 0; i < plan_schema.ColumnCount(); ++i) {
     int offset = -1;
     if (plan_slots.offset && i == *plan_slots.offset) {
@@ -184,10 +235,24 @@ std::vector<Row> AlignRowsToSchema(const Schema& plan_schema,
   if (identity) {
     return rows;
   }
-  for (Row& row : rows) {
+  const std::vector<Value>* raw_elements =
+      (synthesize_element && array_val->IsArray()) ? &array_val->ArrayElements()
+                                                   : nullptr;
+  for (size_t r = 0; r < rows.size(); ++r) {
+    Row& row = rows[r];
     std::vector<Value> aligned;
     aligned.reserve(offsets.size());
-    for (const int offset : offsets) {
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      if (synthesize_element && i == *plan_slots.element) {
+        if (raw_elements != nullptr) {
+          aligned.push_back(r < raw_elements->size() ? (*raw_elements)[r]
+                                                     : Value());
+        } else {
+          aligned.push_back(r == 0 ? *array_val : Value());
+        }
+        continue;
+      }
+      const int offset = offsets[i];
       aligned.push_back(offset >= 0 &&
                                 static_cast<size_t>(offset) < row.values_.size()
                             ? row[static_cast<size_t>(offset)]
@@ -285,7 +350,7 @@ bool UnnestExecutor::NextRow(Row* dst, RowPosition* rp) {
     current_unnested_rows_ =
         output_schema_.ColumnCount() > 0
             ? AlignRowsToSchema(output_schema_, rel.schema, std::move(unnested),
-                                source.alias, source.offset_alias)
+                                source.alias, source.offset_alias, &array_val)
             : std::move(unnested);
     if (current_unnested_rows_.empty() && left_outer_) {
       // Width is size_t (not slot_t) so schemas wider than 65535 columns don't
