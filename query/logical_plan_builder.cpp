@@ -1389,6 +1389,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     cte_opts.allow_star = lopts.allow_star;
     cte_opts.allow_setop = lopts.allow_setop;
     cte_opts.allow_distinct_agg = lopts.allow_distinct_agg;
+    cte_opts.allow_subquery = lopts.allow_subquery;
     cte_opts.compute_output_schema = true;
 
     for (const std::string& nm : ordered) {
@@ -1520,6 +1521,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     br_opts.allow_star = lopts.allow_star;
     br_opts.allow_setop = true;
     br_opts.allow_distinct_agg = lopts.allow_distinct_agg;
+    br_opts.allow_subquery = lopts.allow_subquery;
     br_opts.compute_output_schema = true;
 
     std::vector<LoweredSelect> branches;
@@ -1844,6 +1846,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         sub_opts.allow_star = lopts.allow_star;
         sub_opts.allow_setop = lopts.allow_setop;
         sub_opts.allow_distinct_agg = lopts.allow_distinct_agg;
+        sub_opts.allow_subquery = lopts.allow_subquery;
         sub_opts.compute_output_schema = true;
         ASSIGN_OR_RETURN(LoweredSelect, sub,
                          LowerSelectToLogicalNode(*src.query, inner_ctes,

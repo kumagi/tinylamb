@@ -533,6 +533,122 @@ TEST_F(LogicalSubqueryEntryTest, CheckConstraintDropsTautologyRespectsNull) {
   EXPECT_NE(keep_plan.find("x > 0"), std::string::npos) << keep_plan;
 }
 
+TEST_F(LogicalSubqueryEntryTest,
+       CteWithHavingScalarSubqueryReferencingSiblingCte) {
+  // i sums: k=10 -> 201, k=20 -> 200, k=30 -> 50. max=201, 0.5*201=100.5.
+  const std::string sql =
+      "WITH max_s AS ("
+      "  SELECT MAX(s) AS m FROM (SELECT k, SUM(w) AS s FROM i GROUP BY k) x"
+      "), best AS ("
+      "  SELECT k, SUM(w) AS s FROM i GROUP BY k "
+      "  HAVING SUM(w) > 0.5 * (SELECT * FROM max_s)"
+      ") SELECT k, s FROM best ORDER BY k";
+  const std::string empty_sibling_sql =
+      "WITH max_s AS (SELECT w FROM i WHERE k = 999), "
+      "best AS ("
+      "  SELECT k, SUM(w) AS s FROM i GROUP BY k "
+      "  HAVING SUM(w) > (SELECT * FROM max_s)"
+      ") SELECT k, s FROM best ORDER BY k";
+  const std::string dup_sibling_sql =
+      "WITH multi AS (SELECT w FROM i WHERE k = 10), "
+      "best AS ("
+      "  SELECT k, SUM(w) AS s FROM i GROUP BY k "
+      "  HAVING SUM(w) > (SELECT * FROM multi)"
+      ") SELECT k FROM best";
+
+  EXPECT_EQ(Rows(sql), "10|201;20|200");
+  EXPECT_TRUE(Unnested(sql)) << Explain(sql);
+  EXPECT_EQ(Rows(empty_sibling_sql), "");
+  EXPECT_TRUE(Unnested(empty_sibling_sql)) << Explain(empty_sibling_sql);
+  EXPECT_EQ(Rows(dup_sibling_sql), "ERROR");
+}
+
+TEST_F(LogicalSubqueryEntryTest,
+       CteDerivedAndSetOpBranchesLowerSubqueriesAndShareCtes) {
+  // Exercises cte_opts, sub_opts, and br_opts together (Q23a shape).
+  const std::string q23_shape =
+      "WITH high_k AS ("
+      "  SELECT k, COUNT(*) AS cnt FROM i GROUP BY k HAVING COUNT(*) >= 1"
+      "), max_w AS ("
+      "  SELECT MAX(w) AS mw FROM i"
+      "), best AS ("
+      "  SELECT k, SUM(w) AS s FROM i GROUP BY k "
+      "  HAVING SUM(w) > 0.5 * (SELECT * FROM max_w)"
+      ") "
+      "SELECT SUM(val) FROM ("
+      "  SELECT id * 1 AS val FROM o WHERE k IN (SELECT k FROM high_k) "
+      "    AND k IN (SELECT k FROM best) "
+      "  UNION ALL "
+      "  SELECT id * 10 AS val FROM o WHERE k IN (SELECT k FROM high_k) "
+      "    AND k IN (SELECT k FROM best)"
+      ") y";
+  const std::string nested_exists_cte =
+      "WITH max_w AS (SELECT MAX(w) AS mw FROM i), "
+      "top_o AS ("
+      "  SELECT o.id FROM o WHERE EXISTS ("
+      "    SELECT 1 FROM i WHERE i.k = o.k AND i.w >= "
+      "      0.5 * (SELECT * FROM max_w))"
+      ") SELECT id FROM top_o ORDER BY id";
+  const std::string not_in_null_sql =
+      "WITH keys AS (SELECT k FROM o WHERE id IN (1, 4)), "
+      "kept AS (SELECT k FROM i WHERE k NOT IN (SELECT k FROM keys)) "
+      "SELECT k FROM kept ORDER BY k";
+  const std::string select_sq_sql =
+      "WITH sib AS (SELECT k, MAX(w) AS mw FROM i GROUP BY k), "
+      "c AS (SELECT o.id, (SELECT mw FROM sib WHERE sib.k = o.k) AS mw FROM o) "
+      "SELECT id, mw FROM c ORDER BY id";
+
+  // best yields k=10 (201) and k=20 (200), matching o.id 1 and 2.
+  // (1 + 2) + (10 + 20) = 33.
+  EXPECT_EQ(Rows(q23_shape), "33");
+  const std::string plan = Explain(q23_shape);
+  EXPECT_TRUE(Unnested(q23_shape)) << plan;
+  EXPECT_EQ(plan.find("call=%"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("SharedCte"), std::string::npos) << plan;
+  EXPECT_EQ(Rows(nested_exists_cte), "1;2");
+  EXPECT_TRUE(Unnested(nested_exists_cte)) << Explain(nested_exists_cte);
+  EXPECT_EQ(Rows(not_in_null_sql), "");
+  EXPECT_TRUE(Unnested(not_in_null_sql)) << Explain(not_in_null_sql);
+  EXPECT_EQ(Rows(select_sq_sql), "1|101;2|200;3|50;4|NULL");
+  EXPECT_TRUE(Unnested(select_sq_sql)) << Explain(select_sq_sql);
+}
+
+TEST_F(LogicalSubqueryEntryTest,
+       CteSubqueryRespectsDemandGuardErrorCatchShadowingAndVolatility) {
+  const std::string guarded_sql =
+      "WITH c AS ("
+      "  SELECT id, COALESCE(v, (SELECT w FROM i WHERE i.k = o.k)) AS r FROM o"
+      ") SELECT id, r FROM c ORDER BY id";
+  const std::string iferror_sql =
+      "WITH c AS ("
+      "  SELECT id, IFERROR((SELECT w FROM i WHERE i.k = o.k), -1) AS r FROM o"
+      ") SELECT id, r FROM c ORDER BY id";
+  const std::string shadow_sql =
+      "WITH i AS (SELECT 10 AS k, 999 AS w FROM o WHERE id = 1), "
+      "c AS (SELECT o.id, (SELECT w FROM i WHERE i.k = o.k) AS w FROM o) "
+      "SELECT id, w FROM c ORDER BY id";
+  const std::string volatile_sql =
+      "WITH c AS ("
+      "  SELECT id FROM o WHERE EXISTS ("
+      "    SELECT 1 FROM i WHERE i.k = o.k AND RAND() >= 0.0)"
+      ") SELECT id FROM c ORDER BY id";
+  const std::string corr_derived_in_sq =
+      "SELECT o.id FROM o WHERE EXISTS ("
+      "  SELECT 1 FROM ("
+      "    SELECT k FROM i WHERE k IN (SELECT k FROM i WHERE w >= 100)"
+      "  ) d WHERE d.k = o.k"
+      ") ORDER BY o.id";
+
+  EXPECT_EQ(Rows(guarded_sql), "1|5;2|200;3|7;4|1");
+  EXPECT_TRUE(Unnested(guarded_sql)) << Explain(guarded_sql);
+  EXPECT_EQ(Rows(iferror_sql), "1|-1;2|200;3|50;4|NULL");
+  EXPECT_EQ(Rows(shadow_sql), "1|999;2|NULL;3|NULL;4|NULL");
+  EXPECT_TRUE(Unnested(shadow_sql)) << Explain(shadow_sql);
+  EXPECT_EQ(Rows(volatile_sql), "1;2;3");
+  EXPECT_EQ(Rows(corr_derived_in_sq), "1;2");
+  EXPECT_TRUE(Unnested(corr_derived_in_sq)) << Explain(corr_derived_in_sq);
+}
+
 }  // namespace
 
 }  // namespace tinylamb
