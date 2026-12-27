@@ -10334,5 +10334,719 @@ TEST(PipelineP3aTest, StageGuardCapabilityAndSelectStageCrossBlockGuard) {
   EXPECT_FALSE(r2.HasValue());
 }
 
+TEST(PipelineP3aTest, HashJoinVarcharParallelTupleOverSharedCteAndNestedJoin) {
+  const Schema sc(
+      "s", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const std::vector<Row> build_rows = {
+      Row({Value(std::string("alpha")), Value(int64_t{1})}),
+      Row({Value(std::string("beta")), Value(int64_t{2})}),
+      Row({Value(std::string("")), Value(int64_t{3})}),
+      Row({Value(), Value(int64_t{4})}),
+  };
+  std::vector<DataChunk> probe_chunks;
+  for (int t = 0; t < 8; ++t) {
+    DataChunk ch(sc, 4);
+    ch.Append(Row({Value(std::string(t % 2 == 0 ? "alpha" : "beta")),
+                   Value(int64_t{100 + t})}));
+    ch.Append(Row({Value(std::string("")), Value(int64_t{200 + t})}));
+    ch.Append(Row({Value(), Value(int64_t{300 + t})}));
+    ch.Append(Row({Value(std::string("ALPHA")), Value(int64_t{400 + t})}));
+    probe_chunks.push_back(std::move(ch));
+  }
+
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 8);
+  auto cte_state = std::make_shared<OocSharedCteState>(sc);
+  cte_state->remaining_readers.store(1, std::memory_order_relaxed);
+  OocSharedCteSink cte_sink(cte_state, "CteMat");
+  ASSERT_SUCCESS(cte_sink.Init(&ctx, 1));
+  for (const DataChunk& ch : probe_chunks) {
+    ASSERT_SUCCESS(TestConsumeChunk(cte_sink, &ctx, 0, ch));
+  }
+  ASSERT_SUCCESS(cte_sink.Combine(&ctx));
+  ASSERT_SUCCESS(cte_sink.Finalize(&ctx).GetStatus());
+  auto cte_src = std::make_shared<OocSharedCteSource>(cte_state, "CteScan");
+
+  ooc::TupleRowLayout win_layout;
+  ASSERT_TRUE(win_layout.Initialize(sc));
+  auto win_tuples = std::make_shared<ooc::TupleDataCollection>(win_layout);
+  for (const DataChunk& ch : probe_chunks) {
+    ASSERT_TRUE(win_tuples->AppendChunk(ch));
+  }
+  auto win_src = std::make_shared<TupleCollectionSource>(win_tuples, "Window");
+
+  auto run_parallel = [&](std::shared_ptr<PipelineSource> probe_src) {
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto probe = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc, std::move(probe_src),
+        std::vector<std::shared_ptr<PipelineOperator>>{}, "HjVarchar");
+    OocHashBuildSink build(jc, "HjBuild");
+    EXPECT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk bc(sc, build_rows.size());
+    for (const Row& r : build_rows) bc.Append(r);
+    EXPECT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bc));
+    EXPECT_SUCCESS(build.Combine(&ctx));
+    EXPECT_SUCCESS(build.Finalize(&ctx).GetStatus());
+    EXPECT_TRUE(jc->tuple_index_ready);
+    EXPECT_TRUE(jc->build_tuples.has_value());
+    EXPECT_TRUE(jc->build_rows.empty());
+    EXPECT_TRUE(probe->SupportsParallelPull());
+    EXPECT_SUCCESS(probe->OpenParallel(&ctx, 8));
+    std::vector<std::multiset<std::pair<int64_t, int64_t>>> per_worker(8);
+    EXPECT_SUCCESS(RunParallelTasks(8, [&](size_t w) {
+      DataChunk out;
+      for (;;) {
+        auto more = TestNextChunkParallel(*probe, &ctx, w, &out, 16);
+        EXPECT_TRUE(more.HasValue());
+        if (!more.HasValue() || !more.Value()) break;
+        for (size_t i = 0; i < out.Size(); ++i) {
+          const Row r = out.RowAt(i);
+          per_worker[w].insert({r[1].AsInt64(), r[3].AsInt64()});
+        }
+      }
+      probe->ReleaseParallelWorker(w);
+    }));
+    std::multiset<std::pair<int64_t, int64_t>> got;
+    for (const auto& s : per_worker) got.insert(s.begin(), s.end());
+    return got;
+  };
+
+  const auto cte_got = run_parallel(cte_src);
+  const auto win_got = run_parallel(win_src);
+
+  // Nested HashJoin -> HashJoin probe over VARCHAR key.
+  OocHashJoinSpec inner_spec;
+  inner_spec.kind = JoinKind::kInner;
+  inner_spec.left_schema = inner_spec.right_schema = sc;
+  inner_spec.left_cols = inner_spec.right_cols = {0};
+  auto inner_jc = std::make_shared<OocHashJoinContext>(std::move(inner_spec));
+  auto inner_probe = std::make_shared<OocAdaptiveHashProbeSource>(
+      inner_jc, MakeTestTileSource(probe_chunks, "Leaf"),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, "InnerHj");
+  OocHashBuildSink inner_build(inner_jc, "InnerBuild");
+  ASSERT_SUCCESS(inner_build.Init(&ctx, 1));
+  DataChunk ibc(sc, build_rows.size());
+  for (const Row& r : build_rows) ibc.Append(r);
+  ASSERT_SUCCESS(TestConsumeChunk(inner_build, &ctx, 0, ibc));
+  ASSERT_SUCCESS(inner_build.Combine(&ctx));
+  ASSERT_SUCCESS(inner_build.Finalize(&ctx).GetStatus());
+  OocHashJoinSpec outer_spec;
+  outer_spec.kind = JoinKind::kInner;
+  outer_spec.left_schema = sc + sc;
+  outer_spec.right_schema = sc;
+  outer_spec.left_cols = {2};
+  outer_spec.right_cols = {0};
+  auto outer_jc = std::make_shared<OocHashJoinContext>(std::move(outer_spec));
+  OocAdaptiveHashProbeSource outer_probe(outer_jc, inner_probe, {}, "OuterHj");
+  OocHashBuildSink outer_build(outer_jc, "OuterBuild");
+  ASSERT_SUCCESS(outer_build.Init(&ctx, 1));
+  ASSERT_SUCCESS(TestConsumeChunk(outer_build, &ctx, 0, ibc));
+  ASSERT_SUCCESS(outer_build.Combine(&ctx));
+  ASSERT_SUCCESS(outer_build.Finalize(&ctx).GetStatus());
+
+  std::multiset<std::pair<int64_t, int64_t>> want;
+  for (int t = 0; t < 8; ++t) {
+    want.insert({100 + t, t % 2 == 0 ? 1 : 2});
+    want.insert({200 + t, 3});
+  }
+  EXPECT_EQ(cte_got, want);
+  EXPECT_EQ(win_got, want);
+  EXPECT_TRUE(outer_jc->tuple_index_ready);
+  EXPECT_FALSE(outer_jc->probe_may_promote_ci);
+  EXPECT_TRUE(outer_jc->HasUniqueBuildKeys());
+  EXPECT_TRUE(outer_probe.SupportsParallelPull());
+}
+
+TEST(PipelineP3aTest, HashJoinCollationOpChainAndDeferredReeval) {
+  const std::string prefix = "p3a_hj_coll_ops_" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema stored("t", {ci_col, Column("a", ValueType::kVarChar),
+                            Column("b", ValueType::kVarChar)});
+  const Schema proj_out(
+      "p", {Column("b", ValueType::kVarChar), Column("a", ValueType::kVarChar),
+            Column("lit", ValueType::kVarChar)});
+  const Schema key_sc("k", {Column("k", ValueType::kVarChar)});
+  auto txn = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(txn, stored));
+  auto scan = std::make_shared<ParallelTableScanSource>(&table, stored);
+  auto deferred = std::make_shared<DeferredPipelineSource>("DefScan");
+
+  auto proj_plain = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{
+          {"b", ColumnValueExp("b")},
+          {"a", ColumnValueExp("a")},
+          {"lit", ConstantValueExp(Value(std::string("const")))}},
+      stored);
+  std::vector<std::shared_ptr<PipelineOperator>> par_ops = {
+      std::make_shared<FilterOp>(
+          BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                              ColumnValueExp("a")),
+          stored),
+      proj_plain,
+      std::make_shared<RenameOp>("p", "r"),
+  };
+  auto safe_ops = par_ops;
+  safe_ops.push_back(std::make_shared<LimitOp>(100));
+  safe_ops.push_back(std::make_shared<AdjacentDistinctOp>());
+
+  OocHashJoinSpec spec;
+  spec.kind = JoinKind::kInner;
+  spec.left_schema = proj_out;
+  spec.right_schema = proj_out;
+  spec.left_cols = {0, 2};
+  spec.right_cols = {0, 2};
+  auto jc = std::make_shared<OocHashJoinContext>(spec);
+  OocAdaptiveHashProbeSource probe(jc, deferred, safe_ops, "DeferredHj");
+  EXPECT_TRUE(jc->probe_may_promote_ci);
+
+  ASSERT_SUCCESS(deferred->Bind(scan, std::nullopt));
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  OocHashBuildSink build(jc, "Build");
+  ASSERT_SUCCESS(build.Init(&ctx, 1));
+  DataChunk bc(proj_out, 2);
+  bc.Append(Row({Value(std::string("Foo")), Value(std::string("x")),
+                 Value(std::string("const"))}));
+  bc.Append(Row({Value(std::string("foo")), Value(std::string("y")),
+                 Value(std::string("const"))}));
+  ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bc));
+  ASSERT_SUCCESS(build.Combine(&ctx));
+  ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+
+  EXPECT_FALSE(jc->probe_may_promote_ci);
+  EXPECT_TRUE(jc->HasUniqueBuildKeys());
+  OocAdaptiveHashProbeSource par_probe(jc, deferred, par_ops, "DeferredParHj");
+  EXPECT_TRUE(par_probe.SupportsParallelPull());
+  (void)probe;
+
+  // Computed expression or collated constant in ProjectOp stays fail-closed.
+  const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  auto proj_computed = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{
+          {"k",
+           BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                               ConstantValueExp(Value(std::string("!"))))}},
+      stored);
+  OocHashJoinSpec comp_spec;
+  comp_spec.kind = JoinKind::kInner;
+  comp_spec.left_schema = comp_spec.right_schema = key_sc;
+  comp_spec.left_cols = comp_spec.right_cols = {0};
+  auto comp_jc = std::make_shared<OocHashJoinContext>(comp_spec);
+  comp_jc->build_rows.emplace_back(Row({Value(std::string("a!"))}));
+  comp_jc->build_key_ci = {0};
+  OocAdaptiveHashProbeSource comp_probe(comp_jc, scan, {proj_computed},
+                                        "CompHj");
+  comp_jc->finalized = true;
+  EXPECT_TRUE(comp_jc->probe_may_promote_ci);
+  EXPECT_FALSE(comp_probe.SupportsParallelPull());
+
+  auto proj_ci_lit = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{
+          {"k", ConstantValueExp(Value(std::string("x")).WithCollation(ci))}},
+      stored);
+  auto ci_lit_jc = std::make_shared<OocHashJoinContext>(comp_spec);
+  OocAdaptiveHashProbeSource ci_lit_probe(ci_lit_jc, scan, {proj_ci_lit},
+                                          "CiLitHj");
+  EXPECT_TRUE(ci_lit_jc->probe_may_promote_ci);
+  (void)ci_lit_probe;
+
+  // Projected collated column must also remain fail-closed.
+  auto proj_ci = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{{"k", ColumnValueExp("ci")}}, stored);
+  auto ci_jc = std::make_shared<OocHashJoinContext>(comp_spec);
+  OocAdaptiveHashProbeSource ci_probe(ci_jc, scan, {proj_ci}, "CiHj");
+  EXPECT_TRUE(ci_jc->probe_may_promote_ci);
+  (void)ci_probe;
+
+  // Two distinct probes sharing one context stay fail-closed even after bind.
+  auto shared_jc = std::make_shared<OocHashJoinContext>(comp_spec);
+  auto d1 = std::make_shared<DeferredPipelineSource>("D1");
+  auto raw_src = MakeTestTileSource(std::vector<DataChunk>{}, "Unknown");
+  auto proj_a = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{{"k", ColumnValueExp("a")}}, stored);
+  OocAdaptiveHashProbeSource p1(shared_jc, d1, {proj_a}, "P1");
+  OocAdaptiveHashProbeSource p2(shared_jc, raw_src, {}, "P2");
+  ASSERT_SUCCESS(d1->Bind(scan, std::nullopt));
+  OocHashBuildSink shared_build(shared_jc, "SB");
+  ASSERT_SUCCESS(shared_build.Init(&ctx, 1));
+  DataChunk sbc(key_sc, 2);
+  sbc.Append(Row({Value(std::string("Foo"))}));
+  sbc.Append(Row({Value(std::string("foo"))}));
+  ASSERT_SUCCESS(TestConsumeChunk(shared_build, &ctx, 0, sbc));
+  ASSERT_SUCCESS(shared_build.Finalize(&ctx).GetStatus());
+  EXPECT_TRUE(shared_jc->probe_may_promote_ci);
+  EXPECT_FALSE(shared_jc->HasUniqueBuildKeys());
+  (void)p1;
+  (void)p2;
+  ASSERT_SUCCESS(txn.PreCommit());
+}
+
+TEST(PipelineP3aTest,
+     HashJoinDynamicCiPromotionLazyTupleDemotionSerialAndParallel) {
+  const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const Schema sc(
+      "t", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const std::vector<Row> build_rows = {
+      Row({Value(std::string("Foo")), Value(int64_t{1})}),
+      Row({Value(std::string("foo")), Value(int64_t{2})}),
+      Row({Value(std::string("BAR")), Value(int64_t{3})}),
+      Row({Value(std::string("")), Value(int64_t{4})}),
+      Row({Value(std::string("only_build")), Value(int64_t{5})}),
+      Row({Value(), Value(int64_t{6})}),
+  };
+  auto make_probe_chunks = [&]() {
+    DataChunk plain(sc, 4);
+    plain.Append(Row({Value(std::string("Foo")), Value(int64_t{10})}));
+    plain.Append(Row({Value(std::string("FOO")), Value(int64_t{11})}));
+    plain.Append(Row({Value(std::string("")), Value(int64_t{12})}));
+    plain.Append(Row({Value(), Value(int64_t{13})}));
+
+    DataChunk ci_only(sc, 3);
+    ci_only.Append(
+        Row({Value(std::string("FOO")).WithCollation(ci), Value(int64_t{20})}));
+    ci_only.Append(
+        Row({Value(std::string("bar")).WithCollation(ci), Value(int64_t{21})}));
+    ci_only.Append(
+        Row({Value(std::string("")).WithCollation(ci), Value(int64_t{22})}));
+
+    DataChunk mixed(sc, 2);
+    mixed.Append(Row({Value(std::string("Foo")), Value(int64_t{30})}));
+    mixed.Append(
+        Row({Value(std::string("Foo")).WithCollation(ci), Value(int64_t{31})}));
+
+    return std::vector<DataChunk>{std::move(plain), std::move(ci_only),
+                                  std::move(mixed)};
+  };
+
+  using Pair = std::pair<int64_t, int64_t>;
+  constexpr int64_t kNullId = -1;
+  auto run = [&](JoinKind kind, bool parallel, size_t max_rows) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, parallel ? 8 : 1);
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto psrc = MakeTestTileSource(make_probe_chunks(), "Probe");
+    OocAdaptiveHashProbeSource probe(jc, std::move(psrc), {}, "Join");
+    OocHashBuildSink build(jc, "Build");
+    EXPECT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk bc(sc, build_rows.size());
+    for (const Row& r : build_rows) bc.Append(r);
+    EXPECT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bc));
+    EXPECT_SUCCESS(build.Combine(&ctx));
+    EXPECT_SUCCESS(build.Finalize(&ctx).GetStatus());
+    EXPECT_TRUE(jc->tuple_index_ready);
+    EXPECT_TRUE(jc->build_tuples.has_value());
+    EXPECT_TRUE(jc->build_rows.empty());
+    EXPECT_FALSE(jc->HasUniqueBuildKeys());
+    EXPECT_TRUE(probe.SupportsParallelPull());
+
+    std::multiset<Pair> got;
+    auto record = [&](const DataChunk& out, std::multiset<Pair>& dst) {
+      for (size_t i = 0; i < out.Size(); ++i) {
+        const Row r = out.RowAt(i);
+        const int64_t lv = r[1].IsNull() ? kNullId : r[1].AsInt64();
+        const int64_t rv = r[3].IsNull() ? kNullId : r[3].AsInt64();
+        dst.insert({lv, rv});
+      }
+    };
+    if (parallel) {
+      EXPECT_SUCCESS(probe.OpenParallel(&ctx, 8));
+      std::vector<std::multiset<Pair>> buckets(8);
+      EXPECT_SUCCESS(RunParallelTasks(8, [&](size_t w) {
+        DataChunk out;
+        for (;;) {
+          auto more = TestNextChunkParallel(probe, &ctx, w, &out, max_rows);
+          EXPECT_TRUE(more.HasValue());
+          if (!more.HasValue() || !more.Value()) break;
+          record(out, buckets[w]);
+        }
+        probe.ReleaseParallelWorker(w);
+      }));
+      EXPECT_TRUE(jc->build_rows.empty());
+      for (const auto& b : buckets) got.insert(b.begin(), b.end());
+    } else {
+      EXPECT_SUCCESS(probe.Open(&ctx));
+      DataChunk out;
+      for (;;) {
+        auto more = TestNextChunk(probe, &ctx, &out, max_rows);
+        EXPECT_TRUE(more.HasValue());
+        if (!more.HasValue() || !more.Value()) break;
+        record(out, got);
+      }
+    }
+    return got;
+  };
+
+  const std::multiset<Pair> want_inner = {
+      {10, 1}, {12, 4}, {20, 1}, {20, 2}, {21, 3},
+      {22, 4}, {30, 1}, {31, 1}, {31, 2},
+  };
+  for (JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                        JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+    std::multiset<Pair> want = want_inner;
+    if (kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter) {
+      want.insert({11, kNullId});
+      want.insert({13, kNullId});
+    }
+    if (kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter) {
+      want.insert({kNullId, 5});
+      want.insert({kNullId, 6});
+    }
+    for (bool parallel : {false, true}) {
+      for (size_t max_rows : {size_t{1}, size_t{64}}) {
+        SCOPED_TRACE(testing::Message() << static_cast<int>(kind) << "/"
+                                        << parallel << "/" << max_rows);
+        EXPECT_EQ(run(kind, parallel, max_rows), want);
+      }
+    }
+  }
+
+  // Composite key: tile 0 promotes key 0, tile 1 promotes key 1.
+  const Schema csc("c", {Column("k0", ValueType::kVarChar),
+                         Column("k1", ValueType::kVarChar),
+                         Column("id", ValueType::kInt64)});
+  DataChunk cbuild(csc, 2);
+  cbuild.Append(Row(
+      {Value(std::string("Aa")), Value(std::string("Bb")), Value(int64_t{1})}));
+  cbuild.Append(Row(
+      {Value(std::string("aa")), Value(std::string("bb")), Value(int64_t{2})}));
+  DataChunk cp0(csc, 1);
+  cp0.Append(Row({Value(std::string("AA")).WithCollation(ci),
+                  Value(std::string("Bb")), Value(int64_t{10})}));
+  DataChunk cp1(csc, 1);
+  cp1.Append(
+      Row({Value(std::string("aa")), Value(std::string("BB")).WithCollation(ci),
+           Value(int64_t{20})}));
+  for (bool parallel : {false, true}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, parallel ? 8 : 1);
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.left_schema = spec.right_schema = csc;
+    spec.left_cols = spec.right_cols = {0, 1};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocAdaptiveHashProbeSource probe(
+        jc, MakeTestTileSource(std::vector<DataChunk>{cp0, cp1}, "CompP"), {},
+        "CompJ");
+    OocHashBuildSink build(jc, "CompB");
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, cbuild));
+    ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+    std::multiset<Pair> got;
+    if (parallel) {
+      ASSERT_SUCCESS(probe.OpenParallel(&ctx, 8));
+      std::vector<std::multiset<Pair>> buckets(8);
+      ASSERT_SUCCESS(RunParallelTasks(8, [&](size_t w) {
+        DataChunk out;
+        for (;;) {
+          auto more = TestNextChunkParallel(probe, &ctx, w, &out, 1);
+          EXPECT_TRUE(more.HasValue());
+          if (!more.HasValue() || !more.Value()) break;
+          buckets[w].insert(
+              {out.RowAt(0)[2].AsInt64(), out.RowAt(0)[5].AsInt64()});
+        }
+        probe.ReleaseParallelWorker(w);
+      }));
+      for (const auto& b : buckets) got.insert(b.begin(), b.end());
+    } else {
+      ASSERT_SUCCESS(probe.Open(&ctx));
+      DataChunk out;
+      for (;;) {
+        auto more = TestNextChunk(probe, &ctx, &out, 1);
+        ASSERT_TRUE(more.HasValue());
+        if (!more.Value()) break;
+        got.insert({out.RowAt(0)[2].AsInt64(), out.RowAt(0)[5].AsInt64()});
+      }
+    }
+    EXPECT_EQ(got, (std::multiset<Pair>{{10, 1}, {20, 2}}));
+  }
+}
+
+TEST(PipelineP3aTest, HashJoinCollationConflictBinaryProbeAndAlwaysSpillFlip) {
+  const auto ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const auto bin = static_cast<uint8_t>(Collation::kBinary);
+  const Schema sc(
+      "t", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+
+  auto drain_status =
+      [&](OocAdaptiveHashProbeSource& probe, PipelineContext& ctx,
+          size_t workers,
+          std::multiset<std::pair<int64_t, int64_t>>* out_set) -> Status {
+    if (workers > 1 && probe.SupportsParallelPull()) {
+      RETURN_IF_FAIL(probe.OpenParallel(&ctx, workers));
+      std::mutex mu;
+      Status first_err = Status::kSuccess;
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+        DataChunk out;
+        for (;;) {
+          auto more = TestNextChunkParallel(probe, &ctx, w, &out, 8);
+          if (!more.HasValue()) {
+            std::scoped_lock lk(mu);
+            if (first_err.ok()) first_err = more.GetStatus();
+            break;
+          }
+          if (!more.Value()) break;
+          if (out_set != nullptr) {
+            std::scoped_lock lk(mu);
+            for (size_t i = 0; i < out.Size(); ++i) {
+              out_set->insert(
+                  {out.RowAt(i)[1].AsInt64(), out.RowAt(i)[3].AsInt64()});
+            }
+          }
+        }
+        probe.ReleaseParallelWorker(w);
+      }));
+      return first_err;
+    }
+    RETURN_IF_FAIL(probe.Open(&ctx));
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_RETURN(bool, more, TestNextChunk(probe, &ctx, &out, 8));
+      if (!more) break;
+      if (out_set != nullptr) {
+        for (size_t i = 0; i < out.Size(); ++i) {
+          out_set->insert(
+              {out.RowAt(i)[1].AsInt64(), out.RowAt(i)[3].AsInt64()});
+        }
+      }
+    }
+    return Status::kSuccess;
+  };
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool prev_spill = budget.AlwaysSpillEnabled();
+  const ScopeExit restore_spill([&] { budget.SetTestAlwaysSpill(prev_spill); });
+
+  for (bool spill : {false, true}) {
+    budget.SetTestAlwaysSpill(spill);
+    for (size_t workers : {size_t{1}, size_t{8}}) {
+      for (bool binary_in_second_tile : {false, true}) {
+        SCOPED_TRACE(testing::Message() << spill << "/" << workers << "/"
+                                        << binary_in_second_tile);
+        PipelineContext ctx(nullptr, QueryMemoryGrant{}, workers);
+        OocHashJoinSpec spec;
+        spec.kind = JoinKind::kInner;
+        spec.left_schema = spec.right_schema = sc;
+        spec.left_cols = spec.right_cols = {0};
+        auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+        DataChunk pc(sc, 1);
+        pc.Append(Row(
+            {Value(std::string("FOO")).WithCollation(ci), Value(int64_t{1})}));
+        OocAdaptiveHashProbeSource probe(
+            jc, MakeTestTileSource(std::vector<DataChunk>{pc}, "P"), {}, "J");
+        OocHashBuildSink build(jc, "B");
+        ASSERT_SUCCESS(build.Init(&ctx, workers));
+        if (binary_in_second_tile) {
+          DataChunk b0(sc, 1);
+          b0.Append(Row({Value(std::string("zzz")), Value(int64_t{9})}));
+          ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, b0));
+        }
+        DataChunk b1(sc, 1);
+        b1.Append(Row(
+            {Value(std::string("foo")).WithCollation(bin), Value(int64_t{2})}));
+        ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, workers > 1 ? 1 : 0, b1));
+        ASSERT_SUCCESS(build.Combine(&ctx));
+        ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+
+        const Status st = drain_status(probe, ctx, workers, nullptr);
+        EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+      }
+
+      // Explicit binary probe against uncollated build succeeds
+      // case-sensitively.
+      {
+        PipelineContext ctx(nullptr, QueryMemoryGrant{}, workers);
+        OocHashJoinSpec spec;
+        spec.kind = JoinKind::kInner;
+        spec.left_schema = spec.right_schema = sc;
+        spec.left_cols = spec.right_cols = {0};
+        auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+        DataChunk pc(sc, 2);
+        pc.Append(Row({Value(std::string("Foo")).WithCollation(bin),
+                       Value(int64_t{10})}));
+        pc.Append(Row({Value(std::string("FOO")).WithCollation(bin),
+                       Value(int64_t{11})}));
+        OocAdaptiveHashProbeSource probe(
+            jc, MakeTestTileSource(std::vector<DataChunk>{pc}, "PB"), {}, "JB");
+        OocHashBuildSink build(jc, "BB");
+        ASSERT_SUCCESS(build.Init(&ctx, workers));
+        DataChunk bc(sc, 2);
+        bc.Append(Row({Value(std::string("Foo")), Value(int64_t{1})}));
+        bc.Append(Row({Value(std::string("foo")), Value(int64_t{2})}));
+        ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bc));
+        ASSERT_SUCCESS(build.Combine(&ctx));
+        ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+
+        std::multiset<std::pair<int64_t, int64_t>> got;
+        ASSERT_SUCCESS(drain_status(probe, ctx, workers, &got));
+        EXPECT_EQ(got, (std::multiset<std::pair<int64_t, int64_t>>{{10, 1}}));
+      }
+
+      // und:ci promotion + NULL + empty string under ALWAYS_SPILL and 8T.
+      {
+        PipelineContext ctx(nullptr, QueryMemoryGrant{}, workers);
+        OocHashJoinSpec spec;
+        spec.kind = JoinKind::kInner;
+        spec.left_schema = spec.right_schema = sc;
+        spec.left_cols = spec.right_cols = {0};
+        auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+        DataChunk pc(sc, 3);
+        pc.Append(Row(
+            {Value(std::string("FOO")).WithCollation(ci), Value(int64_t{10})}));
+        pc.Append(Row({Value(std::string("")), Value(int64_t{11})}));
+        pc.Append(Row({Value(), Value(int64_t{12})}));
+        OocAdaptiveHashProbeSource probe(
+            jc, MakeTestTileSource(std::vector<DataChunk>{pc}, "PC"), {}, "JC");
+        OocHashBuildSink build(jc, "BC");
+        ASSERT_SUCCESS(build.Init(&ctx, workers));
+        DataChunk bc(sc, 4);
+        bc.Append(Row({Value(std::string("Foo")), Value(int64_t{1})}));
+        bc.Append(Row({Value(std::string("foo")), Value(int64_t{2})}));
+        bc.Append(Row({Value(std::string("")), Value(int64_t{3})}));
+        bc.Append(Row({Value(), Value(int64_t{4})}));
+        ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bc));
+        ASSERT_SUCCESS(build.Combine(&ctx));
+        ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+        EXPECT_EQ(jc->spilled, spill);
+
+        std::multiset<std::pair<int64_t, int64_t>> got;
+        ASSERT_SUCCESS(drain_status(probe, ctx, workers, &got));
+        EXPECT_EQ(got, (std::multiset<std::pair<int64_t, int64_t>>{
+                           {10, 1}, {10, 2}, {11, 3}}));
+      }
+    }
+  }
+  budget.SetTestAlwaysSpill(prev_spill);
+
+  // L1a FlipSealedEquiInnerBuildSide: flipped und:ci side still promotes.
+  {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    DataChunk left_plain(sc, 2);
+    left_plain.Append(Row({Value(std::string("Foo")), Value(int64_t{1})}));
+    left_plain.Append(Row({Value(std::string("foo")), Value(int64_t{2})}));
+    DataChunk right_ci(sc, 1);
+    right_ci.Append(
+        Row({Value(std::string("FOO")).WithCollation(ci), Value(int64_t{10})}));
+    std::shared_ptr<PipelineSource> build_src =
+        MakeTestTileSource(std::vector<DataChunk>{right_ci}, "RightCi");
+    std::vector<std::shared_ptr<PipelineOperator>> build_ops;
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.allow_build_side_flip = true;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocAdaptiveHashProbeSource probe(
+        jc, MakeTestTileSource(std::vector<DataChunk>{left_plain}, "LeftPlain"),
+        {}, "FlipJoin");
+    ASSERT_TRUE(probe.FlipSealedEquiInnerBuildSide(build_src, build_ops));
+    EXPECT_TRUE(jc->spec.build_left);
+    EXPECT_TRUE(jc->probe_may_promote_ci);
+
+    OocHashBuildSink build(jc, "FlipBuild");
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    ASSERT_SUCCESS(build_src->Open(&ctx));
+    DataChunk bchunk;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            TestNextChunk(*build_src, &ctx, &bchunk, 16));
+      if (!more) break;
+      ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bchunk));
+    }
+    ASSERT_SUCCESS(build.Combine(&ctx));
+    ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+    EXPECT_TRUE(jc->tuple_index_ready);
+
+    std::multiset<std::pair<int64_t, int64_t>> got;
+    ASSERT_SUCCESS(drain_status(probe, ctx, 1, &got));
+    EXPECT_EQ(got,
+              (std::multiset<std::pair<int64_t, int64_t>>{{1, 10}, {2, 10}}));
+  }
+
+  // DHJ lookup/expand uses resident tuple path and falls back on und:ci probe.
+  {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    const Schema lsc("l", {});
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto state = std::make_shared<OocDhjState>(jc, std::nullopt, 2, 2, 0);
+    DataChunk p_plain(sc, 1);
+    p_plain.Append(Row({Value(std::string("Foo")), Value(int64_t{10})}));
+    DataChunk p_ci(sc, 1);
+    p_ci.Append(
+        Row({Value(std::string("FOO")).WithCollation(ci), Value(int64_t{20})}));
+    auto lookup = std::make_shared<OocDhjLookupSource>(
+        state,
+        MakeTestTileSource(std::vector<DataChunk>{p_plain, p_ci}, "DhjP"),
+        std::vector<std::shared_ptr<PipelineOperator>>{}, "DhjLookup");
+    OocHashBuildSink build(jc, "DhjB");
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk bc(sc, 2);
+    bc.Append(Row({Value(std::string("Foo")), Value(int64_t{1})}));
+    bc.Append(Row({Value(std::string("foo")), Value(int64_t{2})}));
+    ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bc));
+    ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+    ASSERT_SUCCESS(lookup->Open(&ctx));
+    EXPECT_FALSE(state->use_resident_tuple);
+
+    OocDhjExpandSource expand(state, lookup, sc, sc, lsc, "DhjExpand");
+    ASSERT_SUCCESS(expand.Open(&ctx));
+    std::multiset<std::pair<int64_t, int64_t>> got;
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(expand, &ctx, &out, 16));
+      if (!more) break;
+      for (size_t i = 0; i < out.Size(); ++i) {
+        got.insert({out.RowAt(i)[1].AsInt64(), out.RowAt(i)[3].AsInt64()});
+      }
+    }
+    EXPECT_EQ(got, (std::multiset<std::pair<int64_t, int64_t>>{
+                       {10, 1}, {20, 1}, {20, 2}}));
+  }
+
+  // DHJ over a deferred source bound to an uncollated scan enables tuple
+  // lookup.
+  {
+    const std::string prefix = "p3a_dhj_uncoll_" + RandomString();
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    auto txn = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(txn, sc));
+    auto scan = std::make_shared<ParallelTableScanSource>(&table, sc);
+    auto deferred = std::make_shared<DeferredPipelineSource>("DhjDef");
+    PipelineContext ctx(&txn, QueryMemoryGrant{}, 1);
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto state = std::make_shared<OocDhjState>(jc, std::nullopt, 2, 2, 0);
+    auto lookup = std::make_shared<OocDhjLookupSource>(
+        state, deferred, std::vector<std::shared_ptr<PipelineOperator>>{},
+        "DhjLookupDef");
+    EXPECT_TRUE(jc->probe_may_promote_ci);
+    OocHashBuildSink build(jc, "DhjBDef");
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk bc(sc, 1);
+    bc.Append(Row({Value(std::string("Foo")), Value(int64_t{1})}));
+    ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, bc));
+    ASSERT_SUCCESS(build.Finalize(&ctx).GetStatus());
+    ASSERT_SUCCESS(deferred->Bind(scan, std::nullopt));
+    ASSERT_SUCCESS(lookup->Open(&ctx));
+    EXPECT_FALSE(jc->probe_may_promote_ci);
+    EXPECT_TRUE(state->use_resident_tuple);
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
