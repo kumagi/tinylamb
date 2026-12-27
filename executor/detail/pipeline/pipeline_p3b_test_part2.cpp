@@ -27147,5 +27147,118 @@ TEST(PipelineP3bTest, OocGroupAggAnyValueCompactPreservesCollationAndNested) {
   EXPECT_EQ(out.RowAt(0)[1].Collation(), kCi);
 }
 
+TEST(PipelineP3bTest, CountDistinctDoubleUnboxedCanonicalMergeSpillAndBatch) {
+  using relational_detail::AggregateAccumulator;
+  AggregateExpression agg(AggregationType::kCount, ColumnValueExp("x"),
+                          /*distinct=*/true);
+  AggregateAccumulator a(&agg);
+
+  const double pos_zero = 0.0;
+  const double neg_zero = -0.0;
+  const double qnan1 = std::bit_cast<double>(uint64_t{0x7ff8000000000001ULL});
+  const double qnan2 = std::bit_cast<double>(uint64_t{0xfff8000000000042ULL});
+  const double inf = std::numeric_limits<double>::infinity();
+  const double ninf = -inf;
+
+  // Inline canonicalization: +0/-0 collapse, distinct NaN payloads collapse,
+  // +Inf/-Inf stay distinct, NULL ignored.
+  for (const Value& v : {Value(), Value(pos_zero), Value(neg_zero),
+                         Value(qnan1), Value(qnan2), Value(inf), Value(ninf)}) {
+    ASSERT_SUCCESS(a.Add(v));
+  }
+  EXPECT_EQ(a.DistinctDoubleCount(), 4U);
+  EXPECT_EQ(a.DistinctValueCount(), 0U);
+  EXPECT_EQ(a.TryFinish().Value().AsInt64(), 4);
+
+  // Mixed INT64 and DOUBLE stay distinct per DistinctValueEqual.
+  ASSERT_SUCCESS(a.Add(Value(int64_t{0})));
+  ASSERT_SUCCESS(a.Add(Value(int64_t{0})));
+  EXPECT_EQ(a.DistinctIntCount(), 1U);
+  EXPECT_EQ(a.DistinctDoubleCount(), 4U);
+  EXPECT_EQ(a.TryFinish().Value().AsInt64(), 5);
+
+  // Promote past inline capacity into FlatHashMap and verify retained bytes.
+  AggregateAccumulator b(&agg);
+  std::vector<double> vals;
+  for (int i = 0; i < 64; ++i) vals.push_back(static_cast<double>(i) * 0.5);
+  std::vector<uint32_t> sel;
+  for (uint32_t i = 0; i < 64; i += 2) sel.push_back(i);
+  const uint64_t null_word = uint64_t{1} << 4;  // index 4 (2.0) is NULL
+  b.AddDistinctDoubleBatch(vals.data(), vals.size(),
+                           std::span<const uint64_t>(&null_word, 1),
+                           /*has_nulls=*/true, sel);
+  // 32 selected indices minus index 4 (NULL) = 31 distinct doubles.
+  EXPECT_EQ(b.DistinctDoubleCount(), 31U);
+  EXPECT_GT(b.DistinctRetainedBytes(), 0U);
+  EXPECT_EQ(b.TryFinish().Value().AsInt64(), 31);
+
+  // Merge with overlap (+0.0 is in both a and b) and round-trip serialize.
+  ASSERT_SUCCESS(a.Merge(b));
+  EXPECT_EQ(a.DistinctDoubleCount(), 34U);
+  EXPECT_EQ(a.TryFinish().Value().AsInt64(), 35);
+
+  std::string wire;
+  ASSERT_SUCCESS(a.SerializePartialState(&wire));
+  std::string_view sv(wire);
+  AggregateAccumulator c(&agg);
+  ASSERT_SUCCESS(c.MergeSerializedPartialState(&sv));
+  EXPECT_TRUE(sv.empty());
+  EXPECT_EQ(c.DistinctDoubleCount(), 34U);
+  EXPECT_EQ(c.DistinctIntCount(), 1U);
+  EXPECT_EQ(c.DistinctValueCount(), 0U);
+  EXPECT_EQ(c.TryFinish().Value().AsInt64(), 35);
+}
+
+TEST(PipelineP3bTest, UngroupedCountDistinctDoubleColumnar1T8TAndSpill) {
+  const Schema sc(
+      "t", {Column("x", ValueType::kDouble), Column("k", ValueType::kInt64)});
+  const Schema out_sc("o", {Column("avg_x", ValueType::kDouble),
+                            Column("cnt_x", ValueType::kInt64),
+                            Column("cntd_x", ValueType::kInt64)});
+  auto avg_x = std::make_shared<AggregateExpression>(
+      AggregationType::kAvg, ColumnValueExp("x"), false);
+  auto cnt_x = std::make_shared<AggregateExpression>(
+      AggregationType::kCount, ColumnValueExp("x"), false);
+  auto cntd_x = std::make_shared<AggregateExpression>(
+      AggregationType::kCount, ColumnValueExp("x"), true);
+  const std::vector<const AggregateExpression*> aggs = {
+      avg_x.get(), cnt_x.get(), cntd_x.get()};
+
+  for (size_t workers : {size_t{1}, size_t{8}}) {
+    for (bool spill : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "workers=" << workers << " spill=" << spill);
+      const TestKnobsGuard knobs(spill ? (64ULL << 10) : 0, spill);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, workers);
+      OocGroupAggSink sink(sc, {}, aggs, out_sc);
+      ASSERT_SUCCESS(sink.Init(&ctx, workers));
+
+      for (size_t w = 0; w < workers; ++w) {
+        DataChunk ch(sc, 32);
+        ch.Append(Row({Value(-0.0), Value(int64_t{1})}));
+        ch.Append(Row({Value(0.0), Value(int64_t{1})}));
+        ch.Append(Row({Value(), Value(int64_t{1})}));
+        for (int i = 1; i <= 20; ++i) {
+          ch.Append(Row({Value(static_cast<double>(i)), Value(int64_t{1})}));
+        }
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, w, ch));
+      }
+
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 16));
+      ASSERT_TRUE(more);
+      ASSERT_EQ(out.Size(), 1U);
+      const Row r = out.RowAt(0);
+      EXPECT_EQ(r[1].AsInt64(), static_cast<int64_t>(22 * workers));
+      EXPECT_EQ(r[2].AsInt64(), 21);  // 0.0 and 1.0..20.0
+      EXPECT_NEAR(r[0].AsDouble(), 210.0 / 22.0, 1e-12);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

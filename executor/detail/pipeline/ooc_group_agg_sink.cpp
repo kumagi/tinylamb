@@ -1593,7 +1593,12 @@ StatusOr<bool> TryBulkAccumulateColumn(
   if (state->IsDone()) {
     return true;
   }
-  if (!LambAggregateTraits::SimpleRawInput(*agg)) {
+  const bool is_simple_distinct_count =
+      agg->Distinct() && agg->GetType() == AT::kCount &&
+      !LambAggregateTraits::CountStar(*agg) && !agg->HasWhereFilter() &&
+      !agg->NeedsGroupContext() && !agg->HasInnerGroupBy() &&
+      agg->GetPartialMode() == PartialAggMode::kNone && state->DistinctMode();
+  if (!LambAggregateTraits::SimpleRawInput(*agg) && !is_simple_distinct_count) {
     return false;
   }
   const AggregationType agg_type = agg->GetType();
@@ -1614,6 +1619,28 @@ StatusOr<bool> TryBulkAccumulateColumn(
   if (agg_type == AT::kCount) {
     if (is_all_null) {
       return true;
+    }
+    if (is_simple_distinct_count) {
+      if (col.col_type == VT::kDouble && col.f64 != nullptr) {
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              state->AddDistinctDoubleBatch(col.f64, n, col.nulls, has_nulls,
+                                            selected);
+            },
+            "distinct double set out of memory", SC::kMemoryLimitExceeded));
+        return true;
+      }
+      if (IsIntLikeType(col.col_type) && !col.is_unsigned &&
+          col.i64 != nullptr) {
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              state->AddDistinctIntBatch(col.i64, n, col.nulls, has_nulls,
+                                         selected);
+            },
+            "distinct int set out of memory", SC::kMemoryLimitExceeded));
+        return true;
+      }
+      return false;
     }
     if (selected.empty()) {
       state->count += static_cast<int64_t>(CountValidRows(col));
@@ -1970,8 +1997,15 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
     const Schema& input_schema, TileArena& scratch,
     std::span<const uint32_t> selected = {},
     RleRunLenCache* rle_cache = nullptr) {
-  if (agg == nullptr || state == nullptr ||
-      !LambAggregateTraits::SimpleRawInput(*agg)) {
+  if (agg == nullptr || state == nullptr) {
+    return false;
+  }
+  const bool is_simple_distinct_count =
+      agg->Distinct() && agg->GetType() == AT::kCount &&
+      !LambAggregateTraits::CountStar(*agg) && !agg->HasWhereFilter() &&
+      !agg->NeedsGroupContext() && !agg->HasInnerGroupBy() &&
+      agg->GetPartialMode() == PartialAggMode::kNone && state->DistinctMode();
+  if (!LambAggregateTraits::SimpleRawInput(*agg) && !is_simple_distinct_count) {
     return false;
   }
   const size_t n = input.Size();
@@ -2003,7 +2037,8 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
     const AggregateInputView null_view{VT::kNull, col.phys_rows, {}};
     return TryBulkAccumulateColumn(agg, state, null_view, n, selected);
   }
-  if (selected.empty() && col.encoding == TileEncoding::kRle) {
+  if (selected.empty() && !agg->Distinct() &&
+      col.encoding == TileEncoding::kRle) {
     ASSIGN_OR_RETURN(
         bool, rle_done,
         TryBulkAccumulateUngroupedRleInt(agg, state, col, rle_cache));
@@ -2014,7 +2049,8 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
   scratch.Reset();
   ASSIGN_OR_RETURN(
       AggregateInputView, view,
-      BorrowOrFlattenTileColumn(col, agg->GetType() != AT::kCount, scratch));
+      BorrowOrFlattenTileColumn(
+          col, agg->GetType() != AT::kCount || agg->Distinct(), scratch));
   return TryBulkAccumulateColumn(agg, state, view, n, selected);
 }
 
@@ -19578,10 +19614,22 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         continue;
       }
       ASSIGN_OR_RETURN(AggAcc*, state, agg_table_->StateFor(0, a));
+      const size_t distinct_before =
+          state->DistinctMode() ? state->DistinctRetainedBytes() : 0;
       ASSIGN_OR_RETURN(bool, handled,
                        TryBulkAccumulateUngroupedColumn(
                            aggregates_[a], state, input, input_schema_,
                            bulk_scratch, {}, &rle_cache));
+      if (handled && state->DistinctMode()) {
+        const size_t distinct_after = state->DistinctRetainedBytes();
+        if (distinct_after > distinct_before) {
+          const size_t delta = distinct_after - distinct_before;
+          if (!grant_cache_.has_value() || grant_cache_->Reserve(delta)) {
+            ChargeMemBytes(delta);
+            ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+          }
+        }
+      }
       if (!handled && !state->IsDone() &&
           !agg_direct_slots_[a].volatile_child &&
           LambAggregateTraits::Simple(*aggregates_[a]) && child_stages_ &&
@@ -19657,12 +19705,23 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     }
     std::vector<uint8_t> fallback_mask(handled_mask,
                                        handled_mask + aggregates_.size());
+    const size_t distinct_before_fallback =
+        GroupDistinctRetainedBytes(agg_table_.get(), 0, aggregates_);
     for (uint32_t r = 0; r < input.Size(); ++r) {
       if (r > 0 && (r & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
       RETURN_IF_FAIL(agg_table_->AccumulateExcludingMask(0, input.RowAt(r),
                                                          fallback_mask));
+    }
+    const size_t distinct_after_fallback =
+        GroupDistinctRetainedBytes(agg_table_.get(), 0, aggregates_);
+    if (distinct_after_fallback > distinct_before_fallback) {
+      const size_t delta = distinct_after_fallback - distinct_before_fallback;
+      if (!grant_cache_.has_value() || grant_cache_->Reserve(delta)) {
+        ChargeMemBytes(delta);
+        ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+      }
     }
     return Status::kSuccess;
   }
