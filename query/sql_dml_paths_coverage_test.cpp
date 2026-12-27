@@ -2453,6 +2453,48 @@ TEST_F(UnnestStructFieldTest, DeclaredFieldTypingSetOpWideningAndEmptyCtasMv) {
   EXPECT_EQ(mv_rows[0][0], Value(10));
   EXPECT_DOUBLE_EQ(mv_rows[0][1].value.double_value, 1.25);
   EXPECT_EQ(mv_rows[0][2], Value("ok"));
+
+  // C9-P2-1: UPPER/LOWER/SUBSTR over declared STRING fields and guaranteed-
+  // STRING builtins over unknown-shape fields fail statically against INT64
+  // even when the UNNEST input table is empty, while UPPER over BYTES stays
+  // compatible with BYTES.
+  Query(
+      "CREATE TABLE t_empty2 (id INT64, "
+      "items ARRAY<STRUCT<k INT64, s STRING>>)");
+  Query(
+      "CREATE TABLE t_empty_bytes (id INT64, "
+      "items ARRAY<STRUCT<b BYTES>>)");
+  {
+    SqlEngine engine(*database_);
+    for (const std::string& bad : {
+             "SELECT UPPER(u.s) FROM t_empty2, UNNEST(t_empty2.items) AS u "
+             "UNION ALL SELECT 99",
+             "SELECT 99 UNION ALL "
+             "SELECT LOWER(u.s) FROM t_empty2, UNNEST(t_empty2.items) AS u",
+             "SELECT INITCAP(u.s) FROM t_empty2, "
+             "UNNEST(IF(TRUE, [STRUCT('a' AS s)], [STRUCT(1 AS x)])) AS u "
+             "UNION ALL SELECT 99",
+             "SELECT FORMAT('%s', STRUCT('a' AS s).s) UNION ALL SELECT 99",
+             "SELECT TO_JSON_STRING(STRUCT('a' AS s).s) UNION ALL SELECT 99",
+         }) {
+      SCOPED_TRACE(bad);
+      auto res = engine.Execute(*context_, bad);
+      Status st = res.GetStatus();
+      if (res.HasValue()) {
+        (void)res.Value().Collect();
+        st = res.Value().GetStatus();
+      }
+      EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument)
+          << bad << ": " << st.GetMessage();
+      EXPECT_NE(st.GetMessage().find("incompatible types"), std::string::npos)
+          << bad << ": " << st.GetMessage();
+    }
+    const std::vector<Row> bytes_rows = Query(
+        "SELECT UPPER(u.b) FROM t_empty_bytes, UNNEST(t_empty_bytes.items) AS "
+        "u UNION ALL SELECT b'ab'");
+    ASSERT_EQ(bytes_rows.size(), 1U);
+    EXPECT_EQ(bytes_rows[0][0].type, ValueType::kBytes);
+  }
 }
 
 TEST_F(UnnestStructFieldTest,

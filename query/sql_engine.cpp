@@ -3171,6 +3171,43 @@ bool HasNonIdentitySelectAlias(const vector<NamedExpr>& items,
            EqCi(AsCol(hit->expression).name, name));
 }
 
+constexpr bool IsGuaranteedStringScalarFunction(ScalarFunctionId id) noexcept {
+  using enum ScalarFunctionId;
+  switch (id) {
+    case kChr:
+    case kCodePointsToString:
+    case kCurrentUser:
+    case kFormat:
+    case kFormatDate:
+    case kFormatDatetime:
+    case kFormatTime:
+    case kFormatTimestamp:
+    case kGenerateUuid:
+    case kInitcap:
+    case kJsonExtractScalar:
+    case kJsonType:
+    case kJsonValue:
+    case kLaxString:
+    case kNormalize:
+    case kNormalizeAndCasefold:
+    case kSafeConvertBytesToString:
+    case kSessionUser:
+    case kSoundex:
+    case kSplitSubstr:
+    case kString:
+    case kToBase32:
+    case kToBase64:
+    case kToHex:
+    case kToJsonString:
+    case kUser:
+    case kUtf8Left:
+    case kUtf8Right:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // True when `expr`'s static `ResultType` depends on a `get_field` /
 // `__get_field_safe` read whose placeholder type (`kVarChar`, or a heuristic
 // proto match) can differ from its runtime `ValueType` (for instance, `u.k * 2`
@@ -3273,9 +3310,12 @@ bool IsDynamicFieldType(const Expr& expr,  // NOLINT(misc-no-recursion)
       }
       // `kVarChar` is the default `ScalarResultKind` for unannotated builtins
       // (such as `offset`, `ordinal`, `__pipe_concat`, and `collate`), so only
-      // an explicit non-`kVarChar`, non-`kCustom` kind is guaranteed fixed.
+      // an explicit non-`kVarChar`, non-`kCustom` kind or a guaranteed-STRING
+      // builtin fixes the output type independently of dynamic operands.
       const ScalarResultKind sk = ScalarFunctionStaticResult(id);
-      if (sk != ScalarResultKind::kCustom && sk != ScalarResultKind::kVarChar) {
+      if ((sk != ScalarResultKind::kCustom &&
+           sk != ScalarResultKind::kVarChar) ||
+          IsGuaranteedStringScalarFunction(id)) {
         return false;
       }
       return rg::any_of(fn.Args(), [&](const Expr& arg) {
