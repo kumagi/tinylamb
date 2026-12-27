@@ -9780,18 +9780,18 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   InitJoinStore(ctx, jc, consumer_guard_);
   jc.grace_bloom = {};
   partition_.PublishResident();
-  budget_bytes_ = ActiveBudget(jc, ctx);
+  const size_t init_budget = ActiveBudget(jc, ctx);
+  budget_bytes_.store(init_budget, std::memory_order_relaxed);
   jc.resident_grant_cache = std::make_unique<BatchCache>(
-      &ctx->grant, ComputeOocGrantRefillBytes(budget_bytes_, 16384));
+      &ctx->grant, ComputeOocGrantRefillBytes(init_budget, 16384));
   worker_count_ = std::max<size_t>(1, worker_count);
   const bool parallel = worker_count_ > 1 && (!jc.semi_intake_completed ||
                                               jc.semi_probe_domain != nullptr);
   const size_t pwb = PipelineContext::WorkerBudgetBytes(
-      budget_bytes_, parallel ? worker_count_ : 1);
+      init_budget, parallel ? worker_count_ : 1);
   size_t base_io = 0;
-  jc.root_fanout_bits =
-      GraceRootBits(budget_bytes_, parallel ? worker_count_ : 1,
-                    jc.spec.estimated_build_bytes, &base_io);
+  jc.root_fanout_bits = GraceRootBits(init_budget, parallel ? worker_count_ : 1,
+                                      jc.spec.estimated_build_bytes, &base_io);
   if (jc.spec.partition_count_hint > 0) {
     const size_t clamped =
         std::clamp<size_t>(jc.spec.partition_count_hint, 8, 128);
@@ -9804,15 +9804,15 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   const size_t fanout = size_t{1} << jc.root_fanout_bits;
   jc.serial_io_buf_bytes = base_io;
   jc.io_buf_bytes =
-      (parallel && budget_bytes_ > 0)
+      (parallel && init_budget > 0)
           ? std::max<size_t>(
-                2048, std::min(base_io,
-                               (budget_bytes_ / 2) / (worker_count_ * fanout)))
+                2048,
+                std::min(base_io, (init_budget / 2) / (worker_count_ * fanout)))
           : base_io;
   combined_ = hybrid_p0_active_ = false;
   hybrid_p0_budget_bytes_ = 0;
   build_dict_ = BuildDictSnapshot{};
-  partition_budget_.SetLimit(budget_bytes_);
+  partition_budget_.SetLimit(init_budget);
   spill_grant_cache_.reset();
   // With one worker the resident batch and its grant move to the
   // probe without a merge copy. A capped domain still needs serial dedup.
@@ -9848,6 +9848,127 @@ void OocHashBuildSink::EnsureWorkerInitialized(PipelineContext* ctx,
   }
 }
 
+bool OocHashBuildSink::CanGrowBudget(const PipelineContext* ctx,
+                                     size_t cur_budget) const noexcept {
+  return ctx != nullptr && cur_budget > 0 &&
+         join_ctx_->planned_budget_bytes == 0 && ctx->grant.AllowAutoGrow() &&
+         !ctx->grant.Unlimited() && !ctx->grant.SpillRequested() &&
+         !ctx->grant.IsBudgetUnderPressure() &&
+         !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+         ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
+         ctx->DopBudgetBytes() == ctx->OperatorBudgetBytes();
+}
+
+size_t OocHashBuildSink::TryGrowBudget(PipelineContext* ctx,
+                                       size_t needed_total,
+                                       size_t alloc_bytes) noexcept {
+  size_t cur = budget_bytes_.load(std::memory_order_acquire);
+  if (cur == 0 || needed_total <= cur || needed_total == SIZE_MAX ||
+      !CanGrowBudget(ctx, cur)) {
+    return cur;
+  }
+  std::scoped_lock lock(budget_grow_mu_);
+  cur = budget_bytes_.load(std::memory_order_acquire);
+  if (cur == 0 || needed_total <= cur || !CanGrowBudget(ctx, cur)) {
+    return cur;
+  }
+  auto grant_deficit_for = [&](size_t req) noexcept -> size_t {
+    const size_t granted = ctx->grant.GrantedBytes();
+    const size_t used = ctx->grant.UsedBytes();
+    const size_t avail = granted > used ? (granted - used) : 0;
+    return req > avail ? (req - avail) : 0;
+  };
+  const size_t grant_op = ctx->grant.OperatorBudgetBytes();
+  size_t updated = std::max(cur, grant_op);
+  if (grant_op >= needed_total) {
+    const size_t alloc_deficit = grant_deficit_for(alloc_bytes);
+    if (alloc_deficit > 0) {
+      const size_t cur_granted = ctx->grant.GrantedBytes();
+      const size_t step = std::min<size_t>(cur_granted / 2, size_t{64} << 20);
+      const size_t geom_grow = std::max(alloc_deficit, step);
+      const bool grew =
+          ctx->grant.TryGrow(geom_grow) ||
+          (geom_grow > alloc_deficit && ctx->grant.TryGrow(alloc_deficit));
+      if (!grew) {
+        return cur;
+      }
+      updated = std::max(updated, ctx->grant.OperatorBudgetBytes());
+    }
+    if (updated > cur) {
+      budget_bytes_.store(updated, std::memory_order_release);
+    }
+    return updated;
+  }
+  const size_t active = std::max<size_t>(1, ctx->grant.ActiveConsumerCount());
+  if (needed_total > SIZE_MAX / active) {
+    return cur;
+  }
+  const size_t cur_granted = ctx->grant.GrantedBytes();
+  const size_t needed_granted = needed_total * active;
+  const size_t op_grow =
+      needed_granted > cur_granted ? (needed_granted - cur_granted) : 0;
+  const size_t min_grow = std::max(op_grow, grant_deficit_for(alloc_bytes));
+  if (min_grow == 0) {
+    updated = std::max(updated, ctx->grant.OperatorBudgetBytes());
+    if (updated > cur) {
+      budget_bytes_.store(updated, std::memory_order_release);
+    }
+    return updated;
+  }
+  // Grow geometrically (at least 1.5x operator budget, capped at +64 MiB above
+  // the current grant unless the immediate deficit is larger) so growth stays
+  // O(log N) and never causes per-row lock/atomic traffic.
+  const size_t op_step = std::min<size_t>(cur / 2, size_t{64} << 20);
+  const size_t geom_op = std::max(
+      needed_total, cur > SIZE_MAX - op_step ? SIZE_MAX : (cur + op_step));
+  size_t geom_grow = min_grow;
+  if (geom_op <= SIZE_MAX / active) {
+    const size_t target_granted = geom_op * active;
+    if (target_granted > cur_granted) {
+      geom_grow = std::max(min_grow, target_granted - cur_granted);
+    }
+  }
+  geom_grow = std::min(geom_grow, std::max(min_grow, size_t{64} << 20));
+  const bool grew = ctx->grant.TryGrow(geom_grow) ||
+                    (geom_grow > min_grow && ctx->grant.TryGrow(min_grow));
+  if (!grew) {
+    return cur;
+  }
+  updated = std::max(updated, ctx->grant.OperatorBudgetBytes());
+  if (updated > cur) {
+    budget_bytes_.store(updated, std::memory_order_release);
+  }
+  return updated;
+}
+
+bool OocHashBuildSink::EnsureWorkerBudget(PipelineContext* ctx, WorkerState* w,
+                                          size_t cur_mem, size_t add_bytes,
+                                          size_t idx_bytes, size_t alloc_bytes,
+                                          size_t* effective_budget) noexcept {
+  if (*effective_budget == 0 ||
+      !WillAdd2Exceed(cur_mem, add_bytes, idx_bytes, *effective_budget)) {
+    return true;
+  }
+  const size_t ab =
+      add_bytes > SIZE_MAX - idx_bytes ? SIZE_MAX : (add_bytes + idx_bytes);
+  const size_t local_need = cur_mem > SIZE_MAX - ab ? SIZE_MAX : (cur_mem + ab);
+  const size_t other_bytes = w->partition.OtherBytes();
+  const size_t needed_total = local_need > SIZE_MAX - other_bytes
+                                  ? SIZE_MAX
+                                  : (local_need + other_bytes);
+  const size_t updated = TryGrowBudget(ctx, needed_total, alloc_bytes);
+  if (updated == 0) {
+    *effective_budget = 0;
+    return true;
+  }
+  w->budget_bytes =
+      std::max(w->budget_bytes,
+               PipelineContext::WorkerBudgetBytes(updated, workers_.size()));
+  *effective_budget =
+      updated > other_bytes ? (updated - other_bytes) : w->budget_bytes;
+  return !WillAdd2Exceed(cur_mem, add_bytes, idx_bytes, *effective_budget);
+}
+
 Status OocHashBuildSink::SpillHybridPartitionZero(PipelineContext* ctx) {
   auto& jc = *join_ctx_;
   if (!hybrid_p0_active_) {
@@ -9858,7 +9979,8 @@ Status OocHashBuildSink::SpillHybridPartitionZero(PipelineContext* ctx) {
   if (bucket_row_counts_.empty() || bucket_row_counts_[0] != 0)
     return StatusError(Sc::kCorrupt, "hybrid bucket zero already spilled");
   if (!jc.build_rows.empty()) {
-    const size_t budget = ActiveBudget(jc, ctx, budget_bytes_);
+    const size_t budget =
+        ActiveBudget(jc, ctx, budget_bytes_.load(std::memory_order_relaxed));
     const size_t fanout = bucket_writers_.size();
     const size_t wbuf = SerialWriterBuf(jc, budget, fanout);
     BatchCache staging(&ctx->grant, wbuf);
@@ -9938,7 +10060,8 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
                : Status::kSuccess;
   }
   const size_t fanout = size_t{1} << jc.root_fanout_bits;
-  const size_t budget = ActiveBudget(jc, ctx, budget_bytes_);
+  const size_t budget =
+      ActiveBudget(jc, ctx, budget_bytes_.load(std::memory_order_relaxed));
   const size_t wbuf = SerialWriterBuf(jc, budget, fanout);
   GraceBucketSet gb;
   gb.Init(&ctx->spill_store, fanout, wbuf, budget);
@@ -10102,11 +10225,11 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
   }
   const GraceBucketRef gb = WorkerBucketRef(*w);
   const size_t other_bytes = w->partition.OtherBytes();
-  const size_t effective_budget =
-      budget_bytes_ == 0
-          ? 0
-          : (budget_bytes_ > other_bytes ? (budget_bytes_ - other_bytes)
-                                         : w->budget_bytes);
+  const size_t cur_budget = budget_bytes_.load(std::memory_order_acquire);
+  size_t effective_budget =
+      cur_budget == 0 ? 0
+                      : (cur_budget > other_bytes ? (cur_budget - other_bytes)
+                                                  : w->budget_bytes);
   if (!w->partition.Partitioned()) {
     ObserveBuildDictTile(jc, input, &w->build_dict, &w->mem_bytes,
                          effective_budget, w->grant_cache.get());
@@ -10189,11 +10312,12 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       const size_t next_rows = w->build_tile_rows + chunk_n;
       const size_t idx_est =
           BuildIndexBytes(join_ctx_->spec, next_rows, KeyMode::kInt64);
+      const bool shape_ok = next_rows <= TileBuilder::kMaxRows &&
+                            JoinCtx::FitsGather(next_rows) && compatible;
       const bool fits_budget =
-          effective_budget == 0 ||
-          !WillAdd2Exceed(w->mem_bytes, est_bytes, idx_est, effective_budget);
-      if (next_rows <= TileBuilder::kMaxRows &&
-          JoinCtx::FitsGather(next_rows) && compatible && fits_budget &&
+          shape_ok && EnsureWorkerBudget(ctx, w, w->mem_bytes, est_bytes,
+                                         idx_est, est_bytes, &effective_budget);
+      if (fits_budget &&
           (w->grant_cache == nullptr || w->grant_cache->Reserve(est_bytes))) {
         ScopeExit release_est([&]() {
           if (w->grant_cache != nullptr && est_bytes > 0) {
@@ -10220,9 +10344,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
             if (actual_bytes > est_bytes) {
               const size_t extra = actual_bytes - est_bytes;
               const bool extra_fits =
-                  effective_budget == 0 ||
-                  !WillAdd2Exceed(w->mem_bytes, actual_bytes, idx_est,
-                                  effective_budget);
+                  EnsureWorkerBudget(ctx, w, w->mem_bytes, actual_bytes,
+                                     idx_est, extra, &effective_budget);
               if (!extra_fits || (w->grant_cache != nullptr &&
                                   !w->grant_cache->Reserve(extra))) {
                 cloned_ok = false;
@@ -10316,9 +10439,9 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
           w->semi_build_rows_kept += kept;
           if (retained > est_bytes) {
             const size_t extra = retained - est_bytes;
-            const bool extra_fits = effective_budget == 0 ||
-                                    !WillAdd2Exceed(w->mem_bytes, retained,
-                                                    idx_est, effective_budget);
+            const bool extra_fits =
+                EnsureWorkerBudget(ctx, w, w->mem_bytes, retained, idx_est,
+                                   extra, &effective_budget);
             if (extra_fits &&
                 (w->grant_cache == nullptr || w->grant_cache->Reserve(extra))) {
               est_bytes = retained;
@@ -10369,7 +10492,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       RETURN_IF_FAIL(PollCancel(ctx, w->build_total_rows));
       const bool reserved =
           JoinCtx::FitsTupleIndex(next_rows) &&
-          !WillAdd2Exceed(w->mem_bytes, est_bytes, idx_est, effective_budget) &&
+          EnsureWorkerBudget(ctx, w, w->mem_bytes, est_bytes, idx_est,
+                             est_bytes, &effective_budget) &&
           (!w->grant_cache || w->grant_cache->Reserve(est_bytes));
       if (reserved && w->build_tuples->AppendTile(input)) {
         w->mem_bytes += est_bytes;
@@ -10486,6 +10610,14 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       ++w->semi_build_rows_kept;
     }
     const size_t rb = RowMemBytes(row);
+    if (!w->partition.Partitioned() && effective_budget > 0) {
+      const size_t next_idx =
+          BuildIndexBytes(join_ctx_->spec, w->build_rows.size() + 1);
+      if (WillAdd2Exceed(w->mem_bytes, rb, next_idx, effective_budget)) {
+        (void)EnsureWorkerBudget(ctx, w, w->mem_bytes, rb, next_idx, rb,
+                                 &effective_budget);
+      }
+    }
     RETURN_IF_FAIL(IngestBuildRow(
         join_ctx_->spec, w->build_rows, w->build_positions, w->mem_bytes,
         effective_budget, w->grant_cache.get(), w->last_reported_peak_bytes,
@@ -10665,16 +10797,24 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
     return Status::kSuccess;
   }
 
+  const size_t merge_idx_bytes =
+      BuildIndexBytes(join_ctx_->spec, total_rows,
+                      all_columnar ? KeyMode::kInt64 : KeyMode::kBytes);
+  const bool row_limits_ok =
+      (!all_columnar || (total_rows <= TileBuilder::kMaxRows &&
+                         JoinCtx::FitsGather(total_rows))) &&
+      (!all_tuple || JoinCtx::FitsTupleIndex(total_rows));
+  size_t merge_budget = budget_bytes_.load(std::memory_order_acquire);
+  if (!any_spilled && row_limits_ok && merge_budget > 0 &&
+      WillAddExceed(total_bytes, merge_idx_bytes, merge_budget)) {
+    const size_t needed = total_bytes > SIZE_MAX - merge_idx_bytes
+                              ? SIZE_MAX
+                              : (total_bytes + merge_idx_bytes);
+    merge_budget = TryGrowBudget(ctx, needed, merge_idx_bytes);
+  }
   const bool need_spill =
-      any_spilled ||
-      (all_columnar && (total_rows > TileBuilder::kMaxRows ||
-                        !JoinCtx::FitsGather(total_rows))) ||
-      (all_tuple && !JoinCtx::FitsTupleIndex(total_rows)) ||
-      WillAddExceed(
-          total_bytes,
-          BuildIndexBytes(join_ctx_->spec, total_rows,
-                          all_columnar ? KeyMode::kInt64 : KeyMode::kBytes),
-          budget_bytes_);
+      any_spilled || !row_limits_ok ||
+      WillAddExceed(total_bytes, merge_idx_bytes, merge_budget);
   if (!need_spill) {
     if (all_columnar) {
       if (active_workers.size() == 1) {
@@ -11014,9 +11154,10 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
        ProcessMemoryBudget::Global().AlwaysSpillEnabled())) {
     RETURN_IF_FAIL(TransitionToSpill(ctx));
   }
+  size_t serial_budget = budget_bytes_.load(std::memory_order_relaxed);
   if (!partition_.Partitioned()) {
     ObserveBuildDictTile(*join_ctx_, input, &build_dict_, &mem_bytes_,
-                         budget_bytes_, join_ctx_->resident_grant_cache.get());
+                         serial_budget, join_ctx_->resident_grant_cache.get());
   }
   const GraceBucketRef gb{&bucket_writers_,     &bucket_batches_,
                           &bucket_batch_bytes_, &bucket_row_counts_,
@@ -11058,7 +11199,7 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
       }
       bptr[r] = RecursivePartitioner::RadixBucket(h, 0, fbits);
     }
-    const size_t budget = ActiveBudget(jc, ctx, budget_bytes_);
+    const size_t budget = ActiveBudget(jc, ctx, serial_budget);
     RETURN_IF_FAIL(
         gb.AppendTile(ctx, spill_grant_cache_.get(), input,
                       std::span<const uint32_t>(bptr, n),
@@ -11130,8 +11271,8 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
           continue;
         }
         const size_t est = key_scratch_.size() + 48;
-        const size_t cap = std::max<size_t>(budget_bytes_ / 2, 32768);
-        if ((budget_bytes_ > 0 &&
+        const size_t cap = std::max<size_t>(serial_budget / 2, 32768);
+        if ((serial_budget > 0 &&
              WillAddExceedRaw(semi_seen_bytes_, est, cap)) ||
             (join_ctx_->resident_grant_cache != nullptr &&
              !join_ctx_->resident_grant_cache->Reserve(est))) {
@@ -11151,9 +11292,19 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
     }
 
     const size_t rb = RowMemBytes(row);
+    if (!partition_.Partitioned() && serial_budget > 0) {
+      const size_t next_idx =
+          BuildIndexBytes(join_ctx_->spec, join_ctx_->build_rows.size() + 1);
+      if (WillAdd2Exceed(mem_bytes_, rb, next_idx, serial_budget)) {
+        const size_t ab = rb > SIZE_MAX - next_idx ? SIZE_MAX : (rb + next_idx);
+        const size_t needed =
+            mem_bytes_ > SIZE_MAX - ab ? SIZE_MAX : (mem_bytes_ + ab);
+        serial_budget = TryGrowBudget(ctx, needed, rb);
+      }
+    }
     RETURN_IF_FAIL(IngestBuildRow(
         join_ctx_->spec, join_ctx_->build_rows, join_ctx_->build_positions,
-        mem_bytes_, budget_bytes_, join_ctx_->resident_grant_cache.get(),
+        mem_bytes_, serial_budget, join_ctx_->resident_grant_cache.get(),
         last_reported_peak_bytes_, partition_.Partitioned(), std::move(row),
         pos, rb, [&]() { return TransitionToSpill(ctx); },
         [&](Row&& srow) -> Status {
@@ -11161,7 +11312,7 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
           const uint32_t bucket =
               BuildBucket(jc, srow, &key_scratch_, jc.grace_bloom);
           auto spill_bucket = [&](Row&& br) {
-            const size_t budget = ActiveBudget(jc, ctx, budget_bytes_);
+            const size_t budget = ActiveBudget(jc, ctx, serial_budget);
             jc.total_build_bytes += rb;
             return gb.Append(
                 spill_grant_cache_.get(), bucket, std::move(br), pos, rb,
@@ -11295,10 +11446,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         const size_t bn = jc.build_tuple_ptrs.size();
         jc.build_matched.assign(bn, 0);
       }
+      const size_t final_budget = budget_bytes_.load(std::memory_order_acquire);
       RETURN_IF_FAIL(BuildDictCodeJoinIndex(ctx, jc, &build_dict_, &mem_bytes_,
-                                            budget_bytes_));
+                                            final_budget));
       RETURN_IF_FAIL(
-          BuildCompositeDictIndex(ctx, jc, &mem_bytes_, budget_bytes_));
+          BuildCompositeDictIndex(ctx, jc, &mem_bytes_, final_budget));
       jc.resident_guard = std::move(consumer_guard_);
       MaybeBuildSurrogateDimTable(ctx, jc);
       return EmptySource("BuildComplete");
@@ -11413,11 +11565,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     const size_t n = jc.build_rows.size();
     jc.build_matched.assign(n, 0);
   }
+  const size_t final_budget = budget_bytes_.load(std::memory_order_acquire);
   RETURN_IF_FAIL(TryBuildColumnarBuildChunk(ctx, jc, mem_bytes_));
-  RETURN_IF_FAIL(TryBuildTupleJoinIndex(ctx, jc, mem_bytes_, budget_bytes_));
-  RETURN_IF_FAIL(BuildDictCodeJoinIndex(ctx, jc, &build_dict_, &mem_bytes_,
-                                        budget_bytes_));
-  RETURN_IF_FAIL(BuildCompositeDictIndex(ctx, jc, &mem_bytes_, budget_bytes_));
+  RETURN_IF_FAIL(TryBuildTupleJoinIndex(ctx, jc, mem_bytes_, final_budget));
+  RETURN_IF_FAIL(
+      BuildDictCodeJoinIndex(ctx, jc, &build_dict_, &mem_bytes_, final_budget));
+  RETURN_IF_FAIL(BuildCompositeDictIndex(ctx, jc, &mem_bytes_, final_budget));
   jc.resident_guard = std::move(consumer_guard_);
   MaybeBuildSurrogateDimTable(ctx, jc);
   return EmptySource("BuildComplete");

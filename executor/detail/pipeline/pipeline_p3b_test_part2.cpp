@@ -27984,5 +27984,250 @@ TEST(PipelineP3bTest, CompactDenseTwoKeyActivatesHandlesNullsBoundsAndDemotes) {
   }
 }
 
+TEST(PipelineP3bTest,
+     HashBuildTryGrowAvoidsFalseSpillAndRespectsCapsAndOverrides) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+
+  const Schema build_sc(
+      "b", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema probe_sc(
+      "p", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  const Value pad(std::string(512, 'z'));
+  constexpr size_t kWorkers = 4;
+  constexpr int64_t kRowsPerWorker = 1024;
+  constexpr size_t kTotalRows = kWorkers * static_cast<size_t>(kRowsPerWorker);
+  constexpr size_t kInitGrant = size_t{512} << 10;
+
+  enum class Mode {
+    kGrowOk,
+    kQueryMemoryCap,
+    kOpMemoryOverride,
+    kNoAutoGrow,
+    kAlwaysSpill,
+    kPlannedBudget,
+    kL1aOverride,
+  };
+  for (const Mode mode :
+       {Mode::kGrowOk, Mode::kQueryMemoryCap, Mode::kOpMemoryOverride,
+        Mode::kNoAutoGrow, Mode::kAlwaysSpill, Mode::kPlannedBudget,
+        Mode::kL1aOverride}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const TestKnobsGuard knobs(
+        mode == Mode::kOpMemoryOverride ? kInitGrant : size_t{0},
+        mode == Mode::kAlwaysSpill);
+    const std::string cap_str = std::to_string(kInitGrant);
+    std::optional<ScopedEnvVar> qmem_guard;
+    if (mode == Mode::kQueryMemoryCap) {
+      qmem_guard.emplace("TINYLAMB_QUERY_MEMORY_BYTES", cap_str.c_str());
+    } else {
+      qmem_guard.emplace("TINYLAMB_QUERY_MEMORY_BYTES", "");
+    }
+    const size_t init_grant =
+        mode == Mode::kL1aOverride ? (size_t{16} << 20) : kInitGrant;
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(init_grant, init_grant, 50));
+    if (mode != Mode::kNoAutoGrow) {
+      grant.EnableAutoGrow(true);
+    }
+    PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+
+    OocHashJoinSpec spec;
+    spec.build_left = false;
+    spec.left_schema = probe_sc;
+    spec.right_schema = build_sc;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    auto join = std::make_shared<OocHashJoinContext>(spec);
+    if (mode == Mode::kPlannedBudget) {
+      join->planned_budget_bytes = kInitGrant;
+    }
+    auto build = std::make_shared<OocHashBuildSink>(join);
+    if (mode == Mode::kL1aOverride) {
+      auto pv = std::make_shared<ExecutionPlanVersion>();
+      L1aStageOverride ov;
+      ov.stage_ordinal = 0;
+      ov.memory_budget_bytes = kInitGrant;
+      pv->overrides.push_back(ov);
+      ctx.plan_version = pv;
+      std::array<PipelineStageState, 1> stages{};
+      stages[0].ordinal = 0;
+      stages[0].sink = build;
+      ctx.BeginWave(stages);
+      ASSERT_NE(ctx.DopBudgetBytes(), ctx.OperatorBudgetBytes());
+    }
+    const size_t before_grant = ctx.grant.GrantedBytes();
+    ASSERT_SUCCESS(build->Init(&ctx, kWorkers));
+
+    std::vector<Row> probe_rows;
+    probe_rows.reserve(kTotalRows);
+    for (size_t w = 0; w < kWorkers; ++w) {
+      DataChunk chunk(build_sc, 256);
+      for (int64_t i = 0; i < kRowsPerWorker; ++i) {
+        const int64_t k = static_cast<int64_t>(w) * kRowsPerWorker + i;
+        chunk.Append(Row({Value(k), Value(k % 17), pad}));
+        probe_rows.push_back(Row({Value(k), Value(k % 17)}));
+        if (chunk.Size() == 256 || i + 1 == kRowsPerWorker) {
+          ASSERT_SUCCESS(TestConsumeChunk(*build, &ctx, w, chunk));
+          chunk.Reset(build_sc, 256);
+        }
+      }
+    }
+    ASSERT_SUCCESS(build->Combine(&ctx));
+    ASSERT_TRUE(build->Finalize(&ctx).HasValue());
+
+    EXPECT_EQ(join->build_total_rows, kTotalRows);
+    if (mode == Mode::kGrowOk) {
+      EXPECT_FALSE(join->spilled);
+      EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+      EXPECT_GT(ctx.grant.GrantedBytes(), before_grant);
+    } else {
+      EXPECT_TRUE(join->spilled);
+      EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+      if (mode == Mode::kQueryMemoryCap || mode == Mode::kOpMemoryOverride ||
+          mode == Mode::kNoAutoGrow || mode == Mode::kPlannedBudget ||
+          mode == Mode::kL1aOverride) {
+        EXPECT_EQ(ctx.grant.GrantedBytes(), before_grant);
+      }
+    }
+
+    {
+      OocAdaptiveHashProbeSource probe(
+          join, std::make_shared<RowVectorSource>(std::move(probe_rows)), {});
+      ASSERT_SUCCESS(probe.Open(&ctx));
+      std::vector<uint8_t> seen(kTotalRows, 0);
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(probe, &ctx, &out, 128));
+        if (!more) break;
+        for (size_t r = 0; r < out.Size(); ++r) {
+          const Row row = out.RowAt(r);
+          const auto k = static_cast<size_t>(row[0].AsInt64());
+          ASSERT_LT(k, kTotalRows);
+          EXPECT_EQ(seen[k], 0U);
+          seen[k] = 1U;
+          EXPECT_EQ(row[0], row[2]);
+          EXPECT_EQ(row[1], row[3]);
+        }
+      }
+      EXPECT_EQ(std::ranges::count(seen, uint8_t{1}),
+                static_cast<ptrdiff_t>(kTotalRows));
+    }
+    build.reset();
+    join.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest, HashBuildTryGrowConcurrentMultiWorkerAndSerialPaths) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  const TestKnobsGuard no_override(0, false);
+  const ScopedEnvVar no_qmem("TINYLAMB_QUERY_MEMORY_BYTES", "");
+
+  const Schema build_sc(
+      "b", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema probe_sc(
+      "p", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  const Value pad(std::string(384, 'm'));
+
+  // Cover single-key columnar (8 concurrent workers), 2-key direct tuple (8
+  // concurrent workers), and serial null-safe row path (ConsumeSerial).
+  for (const int shape : {0, 1, 2}) {
+    SCOPED_TRACE(shape);
+    const size_t workers = shape == 2 ? 1U : 8U;
+    const int64_t rows_per_worker = shape == 2 ? 4096 : 1024;
+    const size_t total_rows = workers * static_cast<size_t>(rows_per_worker);
+    constexpr size_t kInitGrant = size_t{512} << 10;
+
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(kInitGrant, kInitGrant, 50));
+    grant.EnableAutoGrow(true);
+    PipelineContext ctx(nullptr, std::move(grant), workers);
+    const size_t before_grant = ctx.grant.GrantedBytes();
+
+    OocHashJoinSpec spec;
+    spec.build_left = false;
+    spec.left_schema = probe_sc;
+    spec.right_schema = build_sc;
+    spec.left_cols =
+        shape == 1 ? std::vector<slot_t>{0, 1} : std::vector<slot_t>{0};
+    spec.right_cols = spec.left_cols;
+    if (shape == 2) {
+      spec.key_null_safe = {true};
+    }
+    spec.kind = JoinKind::kInner;
+    auto join = std::make_shared<OocHashJoinContext>(spec);
+    OocHashBuildSink build(join);
+    ASSERT_SUCCESS(build.Init(&ctx, workers));
+
+    std::vector<Status> statuses(workers, Status::kSuccess);
+    ASSERT_SUCCESS(RunParallelTasks(workers, [&](size_t w) {
+      DataChunk chunk(build_sc, 256);
+      for (int64_t i = 0; i < rows_per_worker; ++i) {
+        const int64_t k = static_cast<int64_t>(w) * rows_per_worker + i;
+        chunk.Append(Row({Value(k), Value(k % 23), pad}));
+        if (chunk.Size() == 256 || i + 1 == rows_per_worker) {
+          const Status st = TestConsumeChunk(build, &ctx, w, chunk);
+          if (!st.ok()) {
+            statuses[w] = st;
+            return;
+          }
+          chunk.Reset(build_sc, 256);
+        }
+      }
+    }));
+    for (const Status& st : statuses) {
+      ASSERT_SUCCESS(st);
+    }
+    ASSERT_SUCCESS(build.Combine(&ctx));
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+    EXPECT_FALSE(join->spilled);
+    EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+    EXPECT_GT(ctx.grant.GrantedBytes(), before_grant);
+    EXPECT_EQ(join->build_total_rows, total_rows);
+
+    std::vector<Row> probe_rows;
+    probe_rows.reserve(total_rows);
+    for (size_t k = 0; k < total_rows; ++k) {
+      probe_rows.push_back(Row({Value(static_cast<int64_t>(k)),
+                                Value(static_cast<int64_t>(k % 23))}));
+    }
+    {
+      OocAdaptiveHashProbeSource probe(
+          join, std::make_shared<RowVectorSource>(std::move(probe_rows)), {});
+      ASSERT_SUCCESS(probe.Open(&ctx));
+      std::vector<uint8_t> seen(total_rows, 0);
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(probe, &ctx, &out, 256));
+        if (!more) break;
+        for (size_t r = 0; r < out.Size(); ++r) {
+          const Row row = out.RowAt(r);
+          const auto k = static_cast<size_t>(row[0].AsInt64());
+          ASSERT_LT(k, total_rows);
+          seen[k] += 1U;
+        }
+      }
+      EXPECT_EQ(std::ranges::count(seen, uint8_t{1}),
+                static_cast<ptrdiff_t>(total_rows));
+    }
+    join.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

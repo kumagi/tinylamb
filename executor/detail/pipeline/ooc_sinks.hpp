@@ -1564,6 +1564,14 @@ class OocHashBuildSink final : public PipelineSink {
     std::string codec_scratch;
   };
   void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
+  [[nodiscard]] bool CanGrowBudget(const PipelineContext* ctx,
+                                   size_t cur_budget) const noexcept;
+  [[nodiscard]] size_t TryGrowBudget(PipelineContext* ctx, size_t needed_total,
+                                     size_t alloc_bytes) noexcept;
+  [[nodiscard]] bool EnsureWorkerBudget(PipelineContext* ctx, WorkerState* w,
+                                        size_t cur_mem, size_t add_bytes,
+                                        size_t idx_bytes, size_t alloc_bytes,
+                                        size_t* effective_budget) noexcept;
   [[nodiscard]] Status TransitionToSpill(PipelineContext* ctx,
                                          bool allow_hybrid_p0 = true);
   [[nodiscard]] Status SpillHybridPartitionZero(PipelineContext* ctx);
@@ -1577,7 +1585,8 @@ class OocHashBuildSink final : public PipelineSink {
   std::shared_ptr<OocHashJoinContext> join_ctx_;
   std::string label_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  size_t budget_bytes_{0};
+  std::atomic<size_t> budget_bytes_{0};
+  std::mutex budget_grow_mu_;
   size_t worker_count_{1};
   size_t mem_bytes_{0};
   ooc::PartitionBudget partition_budget_;
