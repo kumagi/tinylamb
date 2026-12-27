@@ -491,6 +491,148 @@ TEST_F(PipelineP3aSqlTest, SpilledDistinctKeepsTheOrderTheOptimizerRelies) {
   EXPECT_EQ(spilled, normal);
 }
 
+TEST_F(PipelineP3aSqlTest, ArrayOfStructWithNullFieldsMatchesResidentAndSpill) {
+  OocKnobsResetGuard reset_knobs;
+  ExecDdlOrInsert(
+      "CREATE TABLE t_as (id INT64, a ARRAY<STRUCT<x INT64, y INT64>>);");
+  ExecDdlOrInsert(
+      "INSERT INTO t_as VALUES "
+      "(1, [STRUCT(1 AS x, 2 AS y)]), "
+      "(2, [STRUCT(CAST(NULL AS INT64) AS x, 2 AS y)]), "
+      "(3, [STRUCT(CAST(NULL AS INT64) AS x, CAST(NULL AS INT64) AS y)]), "
+      "(4, ARRAY<STRUCT<x INT64, y INT64>>[]);");
+  ExecDdlOrInsert(
+      "CREATE TABLE t_nan (id INT64, a ARRAY<STRUCT<f FLOAT64, x INT64>>);");
+  ExecDdlOrInsert(
+      "INSERT INTO t_nan VALUES "
+      "(1, [STRUCT(CAST('NaN' AS FLOAT64) AS f, CAST(NULL AS INT64) AS x)]);");
+  ExecDdlOrInsert(
+      "CREATE TABLE t_nest "
+      "(id INT64, a ARRAY<STRUCT<x INT64, s STRUCT<k INT64>>>);");
+  ExecDdlOrInsert(
+      "INSERT INTO t_nest VALUES "
+      "(1, [STRUCT(CAST(NULL AS INT64) AS x, "
+      "STRUCT(CAST(NULL AS INT64) AS k) AS s)]);");
+  ExecDdlOrInsert(
+      "CREATE TABLE t_col "
+      "(id INT64, a ARRAY<STRUCT<x INT64, c STRING COLLATE 'und:ci'>>);");
+  ExecDdlOrInsert(
+      "INSERT INTO t_col VALUES "
+      "(1, [STRUCT(CAST(NULL AS INT64) AS x, 'a' AS c)]);");
+
+  const auto expect_err = [&](std::string_view sql) {
+    TransactionContext ctx = db_->BeginReadOnlyContext();
+    SqlEngine engine(*db_);
+    auto res = engine.Execute(ctx, sql);
+    if (res.HasValue()) {
+      (void)res.Value().Collect();
+      EXPECT_NE(res.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+  };
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spill" : "resident");
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(spill);
+    for (const std::string_view lit :
+         {"[STRUCT(CAST(NULL AS INT64) AS x, 2 AS y)]", "[STRUCT(NULL, 2)]"}) {
+      SCOPED_TRACE(std::string(lit));
+      const std::string l(lit);
+
+      const auto pred = MustRun(
+          "SELECT id, a = " + l + ", a != " + l + ", a IS NOT DISTINCT FROM " +
+          l + ", a IS DISTINCT FROM " + l + " FROM t_as ORDER BY id;");
+      ASSERT_EQ(pred.size(), 4U);
+      EXPECT_TRUE(pred[0][1].IsNull());
+      EXPECT_TRUE(pred[0][2].IsNull());
+      EXPECT_EQ(pred[0][3], Value(int64_t{0}));
+      EXPECT_EQ(pred[0][4], Value(int64_t{1}));
+      EXPECT_TRUE(pred[1][1].IsNull());
+      EXPECT_TRUE(pred[1][2].IsNull());
+      EXPECT_EQ(pred[1][3], Value(int64_t{1}));
+      EXPECT_EQ(pred[1][4], Value(int64_t{0}));
+      EXPECT_TRUE(pred[2][1].IsNull());
+      EXPECT_TRUE(pred[2][2].IsNull());
+      EXPECT_EQ(pred[2][3], Value(int64_t{0}));
+      EXPECT_EQ(pred[2][4], Value(int64_t{1}));
+      EXPECT_EQ(pred[3][1], Value(int64_t{0}));
+      EXPECT_EQ(pred[3][2], Value(int64_t{1}));
+      EXPECT_EQ(pred[3][3], Value(int64_t{0}));
+      EXPECT_EQ(pred[3][4], Value(int64_t{1}));
+
+      EXPECT_EQ(MustRun("SELECT COUNT(*) FROM (SELECT a FROM t_as "
+                        "UNION DISTINCT SELECT " +
+                        l + " AS a);")[0][0],
+                Value(int64_t{4}));
+      EXPECT_EQ(MustRun("SELECT COUNT(*) FROM (SELECT DISTINCT a FROM "
+                        "(SELECT a FROM t_as UNION ALL SELECT " +
+                        l + " AS a));")[0][0],
+                Value(int64_t{4}));
+      const auto grp = MustRun(
+          "SELECT COUNT(*) AS c FROM (SELECT a FROM t_as UNION ALL SELECT " +
+          l + " AS a) GROUP BY a ORDER BY c;");
+      ASSERT_EQ(grp.size(), 4U);
+      EXPECT_EQ(grp[0][0], Value(int64_t{1}));
+      EXPECT_EQ(grp[1][0], Value(int64_t{1}));
+      EXPECT_EQ(grp[2][0], Value(int64_t{1}));
+      EXPECT_EQ(grp[3][0], Value(int64_t{2}));
+
+      const auto j1 = MustRun("SELECT t_as.id FROM t_as JOIN (SELECT " + l +
+                              " AS a) r ON t_as.a IS NOT DISTINCT FROM r.a;");
+      ASSERT_EQ(j1.size(), 1U);
+      EXPECT_EQ(j1[0][0], Value(int64_t{2}));
+      const auto j2 = MustRun("SELECT t_as.id FROM (SELECT " + l +
+                              " AS a) r JOIN t_as "
+                              "ON r.a IS NOT DISTINCT FROM t_as.a;");
+      ASSERT_EQ(j2.size(), 1U);
+      EXPECT_EQ(j2[0][0], Value(int64_t{2}));
+    }
+
+    EXPECT_EQ(MustRun("SELECT COUNT(*) FROM (SELECT a FROM t_as UNION DISTINCT "
+                      "SELECT ARRAY<STRUCT<p INT64, q INT64>>[] AS a);")[0][0],
+              Value(int64_t{4}));
+    EXPECT_EQ(
+        MustRun("SELECT a = [STRUCT(CAST('NaN' AS FLOAT64), NULL)], "
+                "a IS NOT DISTINCT FROM [STRUCT(CAST('NaN' AS FLOAT64), NULL)] "
+                "FROM t_nan;")[0][0],
+        Value(int64_t{0}));
+    EXPECT_EQ(
+        MustRun("SELECT a IS NOT DISTINCT FROM "
+                "[STRUCT(CAST('NaN' AS FLOAT64), NULL)] FROM t_nan;")[0][0],
+        Value(int64_t{1}));
+    EXPECT_EQ(
+        MustRun("SELECT COUNT(*) FROM (SELECT a FROM t_nan UNION DISTINCT "
+                "SELECT [STRUCT(CAST('NaN' AS FLOAT64), NULL)] AS a);")[0][0],
+        Value(int64_t{1}));
+    EXPECT_EQ(MustRun("SELECT t_nest.id FROM t_nest JOIN "
+                      "(SELECT [STRUCT(NULL, STRUCT(NULL))] AS a) r "
+                      "ON t_nest.a IS NOT DISTINCT FROM r.a;")[0][0],
+              Value(int64_t{1}));
+    EXPECT_EQ(
+        MustRun("SELECT [[STRUCT(1, 2)], [STRUCT(NULL, 2)]] "
+                "IS NOT DISTINCT FROM "
+                "[[STRUCT(1, 2)], [STRUCT(CAST(NULL AS INT64), 2)]];")[0][0],
+        Value(int64_t{1}));
+    EXPECT_EQ(MustRun("SELECT ARRAY<ARRAY<STRUCT<x INT64, y INT64>>>"
+                      "[[STRUCT(NULL, 2)]] IS NOT DISTINCT FROM "
+                      "[[STRUCT(NULL, 2)]];")[0][0],
+              Value(int64_t{1}));
+    EXPECT_EQ(
+        MustRun("SELECT a IS NOT DISTINCT FROM "
+                "[STRUCT(NULL, COLLATE('A', 'und:ci'))] FROM t_col;")[0][0],
+        Value(int64_t{1}));
+    expect_err(
+        "SELECT a IS NOT DISTINCT FROM "
+        "[STRUCT(NULL, COLLATE('A', 'binary'))] FROM t_col;");
+    expect_err(
+        "SELECT a = [STRUCT(CAST(NULL AS INT64))] FROM t_as "
+        "WHERE id = 2;");
+    expect_err(
+        "SELECT a IS NOT DISTINCT FROM [STRUCT('bad', 2)] FROM t_as "
+        "WHERE id = 1;");
+  }
+}
+
 TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
   OocKnobsResetGuard reset_knobs;
   EnvVarGuard exec_guard("TINYLAMB_EXEC_ENGINE", nullptr);

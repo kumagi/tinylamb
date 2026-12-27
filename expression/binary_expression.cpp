@@ -96,11 +96,6 @@ Value EvalOrdered(BinaryOperation op, const T& l, const T& r) {
   }
 }
 
-// An array of STRUCTs with a NULL field may only know its elements as "STRUCT".
-bool IsUntypedStructOf(std::string_view bare, std::string_view typed) {
-  return bare == "STRUCT" && typed.starts_with("STRUCT<");
-}
-
 bool IsNanDouble(const Value& v) {
   return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
 }
@@ -1152,8 +1147,7 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     const std::string& lt = folded_left->ArrayElementSqlType();
     const std::string& rt = folded_right->ArrayElementSqlType();
     const bool same_elem_type =
-        lt == rt || Value::Array({}, lt) == Value::Array({}, rt) ||
-        IsUntypedStructOf(lt, rt) || IsUntypedStructOf(rt, lt);
+        lt == rt || Value::Array({}, lt) == Value::Array({}, rt);
     const auto& la = folded_left->ArrayElements();
     const auto& ra = folded_right->ArrayElements();
     if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {

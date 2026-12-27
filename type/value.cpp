@@ -552,37 +552,6 @@ void AppendStructFieldJson(std::string& out, const Value& field) {
   }
 }
 
-void StepDepth(char ch, int& depth) noexcept {
-  depth += (ch == '<' || ch == '(')
-               ? 1
-               : ((ch == '>' || ch == ')') && depth > 0 ? -1 : 0);
-}
-
-SV StripStructFieldName(SV field) {
-  if (field.front() == '`') {
-    const size_t close = field.find('`', 1);
-    if (close != SV::npos && close + 1 < field.size()) {
-      const auto rest = TrimAsciiWhitespace(field.substr(close + 1));
-      return rest.empty() ? field : rest;
-    }
-    return field;
-  }
-  int fdepth = 0;
-  for (size_t i = 0; i < field.size(); ++i) {
-    const char ch = field[i];
-    if (fdepth == 0 && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')) {
-      const auto rest = TrimAsciiWhitespace(field.substr(i + 1));
-      if (!rest.empty() && !(IdentifierEquals(field.substr(0, i), "DOUBLE") &&
-                             IdentifierEquals(rest, "PRECISION"))) {
-        return rest;
-      }
-      break;
-    }
-    StepDepth(ch, fdepth);
-  }
-  return field;
-}
-
 std::string CanonicalArrayElementType(SV raw, size_t depth = 0) {
   const SV type = TrimAsciiWhitespace(raw);
   if (type.empty() || depth >= Value::kMaxArrayNestingDepth) {
@@ -594,42 +563,14 @@ std::string CanonicalArrayElementType(SV raw, size_t depth = 0) {
                                      depth + 1) +
            ">";
   }
+  // Value::Struct carries no field schema and Value NULLs are untyped, so
+  // arrays of structs with NULL fields (or ARRAY_AGG) may carry bare "STRUCT"
+  // while typed columns carry "STRUCT<...>". Folding every STRUCT<...> to
+  // "STRUCT" keeps equality, hashing, ordering, and memcomparable/join-key
+  // encoding transitive and consistent; ArrayElementSqlType() retains the raw
+  // spelling for display and serialization.
   if (IdentifierEquals(type.substr(0, 7), "STRUCT<") && type.back() == '>') {
-    const auto inner = TrimAsciiWhitespace(type.substr(7, type.size() - 8));
-    if (inner.empty()) {
-      return "STRUCT<>";
-    }
-    std::string out = "STRUCT<";
-    size_t start = 0;
-    int bdepth = 0;
-    bool in_bt = false, first = true;
-    auto emit = [&](SV f_raw) {
-      const auto f = TrimAsciiWhitespace(f_raw);
-      if (f.empty()) {
-        return;
-      }
-      if (!first) {
-        out += ", ";
-      }
-      first = false;
-      out += CanonicalArrayElementType(StripStructFieldName(f), depth + 1);
-    };
-    for (size_t i = 0; i < inner.size(); ++i) {
-      const char ch = inner[i];
-      if (ch == '`') {
-        in_bt = !in_bt;
-      } else if (!in_bt) {
-        if (ch == ',' && bdepth == 0) {
-          emit(inner.substr(start, i - start));
-          start = i + 1;
-        } else {
-          StepDepth(ch, bdepth);
-        }
-      }
-    }
-    emit(inner.substr(start));
-    out.push_back('>');
-    return out;
+    return "STRUCT";
   }
   const std::string bare =
       AsciiToUpper(TrimAsciiWhitespace(type.substr(0, type.find('('))));

@@ -1621,4 +1621,142 @@ TEST(ExprExtraTest, ExpressionMayProduceCollationSeesThroughContainers) {
   EXPECT_FALSE(may(fn("nullif", {plain, ci})));
 }
 
+TEST(ExprExtraTest, ArrayOfStructNullFieldsDistinctAndEqualitySemantics) {
+  const auto eval_bin = [](const Value& l, BinaryOperation op, const Value& r) {
+    return TryEvaluateBinary(op, l, r);
+  };
+  const auto typed_pair = [](Value x, Value y) {
+    return Value::Array(
+        {Value::Struct({{"x", std::move(x)}, {"y", std::move(y)}})},
+        "STRUCT<INT64, INT64>");
+  };
+  const auto bare_pair = [](Value x, Value y) {
+    return ArrayExpressionExp({ConstantValueExp(Value::Struct(
+                                  {{"a", std::move(x)}, {"b", std::move(y)}}))},
+                              "STRUCT")
+        ->Evaluate(Row(), Schema());
+  };
+
+  const Value col_null = typed_pair(Value(), Value(int64_t{2}));
+  const Value lit_null = bare_pair(Value(), Value(int64_t{2}));
+  const Value col_one = typed_pair(Value(int64_t{1}), Value(int64_t{2}));
+  const Value lit_diff = bare_pair(Value(), Value(int64_t{3}));
+  const Value col_two = typed_pair(Value(int64_t{2}), Value());
+  const Value lit_one_null = bare_pair(Value(int64_t{1}), Value());
+  ASSERT_EQ(lit_null.ArrayElementSqlType(), "STRUCT");
+
+  for (const auto& [l, r] :
+       {std::pair{col_null, lit_null}, {lit_null, col_null}}) {
+    EXPECT_EQ(eval_bin(l, BinaryOperation::kIsNotDistinctFrom, r).Value(),
+              Value(true));
+    EXPECT_EQ(eval_bin(l, BinaryOperation::kIsDistinctFrom, r).Value(),
+              Value(false));
+    EXPECT_TRUE(eval_bin(l, BinaryOperation::kEquals, r).Value().IsNull());
+    EXPECT_TRUE(eval_bin(l, BinaryOperation::kNotEquals, r).Value().IsNull());
+    EXPECT_TRUE(eval_bin(l, BinaryOperation::kLessThan, r).Value().IsNull());
+  }
+  EXPECT_EQ(
+      eval_bin(col_one, BinaryOperation::kIsNotDistinctFrom, lit_null).Value(),
+      Value(false));
+  EXPECT_EQ(
+      eval_bin(col_one, BinaryOperation::kIsDistinctFrom, lit_null).Value(),
+      Value(true));
+  EXPECT_TRUE(
+      eval_bin(col_one, BinaryOperation::kEquals, lit_null).Value().IsNull());
+  EXPECT_EQ(eval_bin(col_null, BinaryOperation::kEquals, lit_diff).Value(),
+            Value(false));
+  EXPECT_EQ(eval_bin(col_null, BinaryOperation::kNotEquals, lit_diff).Value(),
+            Value(true));
+  EXPECT_EQ(eval_bin(lit_one_null, BinaryOperation::kLessThan, col_two).Value(),
+            Value(true));
+
+  const Value nan(std::numeric_limits<double>::quiet_NaN());
+  const Value nan_typed = Value::Array(
+      {Value::Struct({{"f", nan}, {"x", Value()}})}, "STRUCT<FLOAT64, INT64>");
+  const Value nan_bare =
+      Value::Array({Value::Struct({{"f", nan}, {"x", Value()}})}, "STRUCT");
+  EXPECT_EQ(eval_bin(nan_typed, BinaryOperation::kIsNotDistinctFrom, nan_bare)
+                .Value(),
+            Value(true));
+  EXPECT_EQ(eval_bin(nan_typed, BinaryOperation::kEquals, nan_bare).Value(),
+            Value(false));
+  EXPECT_EQ(eval_bin(nan_typed, BinaryOperation::kNotEquals, nan_bare).Value(),
+            Value(true));
+  EXPECT_EQ(eval_bin(nan_typed, BinaryOperation::kLessThan, nan_bare).Value(),
+            Value(false));
+
+  const Value arity1 =
+      Value::Array({Value::Struct({{"x", Value()}})}, "STRUCT<INT64>");
+  const Value str1 =
+      Value::Array({Value::Struct({{"x", Value("z")}})}, "STRUCT<STRING>");
+  const Value int1 = Value::Array({Value::Struct({{"x", Value(int64_t{1})}})},
+                                  "STRUCT<INT64>");
+  for (const BinaryOperation op :
+       {BinaryOperation::kEquals, BinaryOperation::kNotEquals,
+        BinaryOperation::kIsNotDistinctFrom, BinaryOperation::kIsDistinctFrom,
+        BinaryOperation::kLessThan}) {
+    EXPECT_EQ(eval_bin(arity1, op, lit_null).GetStatus().GetCode(),
+              StatusCode::kInvalidArgument);
+    EXPECT_EQ(eval_bin(int1, op, str1).GetStatus().GetCode(),
+              StatusCode::kInvalidArgument);
+  }
+
+  const Value ci_typed = Value::Array(
+      {Value::Struct({{"x", Value()}, {"c", Value("a").WithCollation(2)}})},
+      "STRUCT<INT64, STRING>");
+  const Value ci_bare = Value::Array(
+      {Value::Struct({{"x", Value()}, {"c", Value("A").WithCollation(2)}})},
+      "STRUCT");
+  const Value bin_bare = Value::Array(
+      {Value::Struct({{"x", Value()}, {"c", Value("A").WithCollation(1)}})},
+      "STRUCT");
+  const Value raw_bare = Value::Array(
+      {Value::Struct({{"x", Value()}, {"c", Value("A")}})}, "STRUCT");
+  EXPECT_EQ(
+      eval_bin(ci_typed, BinaryOperation::kIsNotDistinctFrom, ci_bare).Value(),
+      Value(true));
+  EXPECT_EQ(
+      eval_bin(ci_typed, BinaryOperation::kIsNotDistinctFrom, raw_bare).Value(),
+      Value(true));
+  EXPECT_EQ(eval_bin(ci_typed, BinaryOperation::kIsNotDistinctFrom, bin_bare)
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+  EXPECT_EQ(eval_bin(ci_typed, BinaryOperation::kEquals, bin_bare)
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kInvalidArgument);
+
+  EXPECT_EQ(
+      eval_bin(Value::Array({}, "STRUCT<INT64>"),
+               BinaryOperation::kIsNotDistinctFrom, Value::Array({}, "INT64"))
+          .Value(),
+      Value(false));
+  const Value nested_typed =
+      Value::Array({col_null}, "ARRAY<STRUCT<INT64, INT64>>");
+  const Value nested_bare = Value::Array({lit_null}, "ARRAY<STRUCT>");
+  EXPECT_EQ(
+      eval_bin(nested_typed, BinaryOperation::kIsNotDistinctFrom, nested_bare)
+          .Value(),
+      Value(true));
+
+  const auto coerced_nested =
+      ArrayExpressionExp({ConstantValueExp(lit_null)},
+                         "ARRAY<STRUCT<x INT64, y INT64>>")
+          ->TryEvaluate(Row(), Schema());
+  ASSERT_TRUE(coerced_nested.HasValue()) << coerced_nested.GetStatus();
+  EXPECT_EQ(eval_bin(coerced_nested.Value(),
+                     BinaryOperation::kIsNotDistinctFrom, nested_bare)
+                .Value(),
+            Value(true));
+  const auto mixed_nested = ArrayExpressionExp({ConstantValueExp(col_one),
+                                                ConstantValueExp(lit_null)},
+                                               "ARRAY<STRUCT>")
+                                ->TryEvaluate(Row(), Schema());
+  ASSERT_TRUE(mixed_nested.HasValue()) << mixed_nested.GetStatus();
+  EXPECT_FALSE(ArrayExpressionExp({ConstantValueExp(lit_null)}, "ARRAY<INT64>")
+                   ->TryEvaluate(Row(), Schema())
+                   .HasValue());
+}
+
 }  // namespace tinylamb
