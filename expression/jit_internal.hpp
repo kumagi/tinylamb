@@ -1709,14 +1709,6 @@ class CodegenBuilder {
   // time when `build_optional`.
   Val* EmitAppendPair(LFn* fn, Val* keep, Ty* row_ty, Val* row, Val* rows_out,
                       Val* build, Val* build_out, bool build_optional, Val* n);
-  bool EmitEncodedCodecKernel(JitEncodedCodecStage::Kernel kernel,
-                              JitCompileTier tier);
-  bool EmitEncodedStage(const LambScalar& program,
-                        span<const StageProgram::EncodedReadSpec> read_specs,
-                        bool is_filter, string_view fn_name,
-                        JitCompileTier tier,
-                        const StageInputGuards* guards = nullptr,
-                        bool wp_all_unchecked = false);
   struct StageGroupedConfig {
     span<const JitInt64Kernels::StageGroupKeyBinding> keys;
     const char* sym_name{"tinylamb_group_agg_fused"};

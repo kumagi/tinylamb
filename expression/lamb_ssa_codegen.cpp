@@ -562,8 +562,8 @@ class LambSsaEmitter {
           llvm::Value* mv = V(mask_id);
           const uint8_t w = prog.insts[mask_id].type.lanes;
           llvm::Value* mb =
-              w > 1 ? u.b.CreateZExt(u.b.CreateBitCast(mv, u.b.getIntNTy(w)),
-                                     u.i64)
+              w > 1 ? u.b.CreateZExtOrTrunc(
+                          u.b.CreateBitCast(mv, u.b.getIntNTy(w)), u.i64)
                     : u.Z64(mv);
           llvm::Value* cnt =
               u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}), {mb});
@@ -590,36 +590,77 @@ class LambSsaEmitter {
 
         // --- ALU ---
         case SsaOp::kAdd: {
+          llvm::Value* lhs = V(prog.Operand(id, 0));
+          llvm::Value* rhs = V(prog.Operand(id, 1));
+          if (inst.check_mode == SsaCheckMode::kCheckedOvf) {
+            const Intr::ID iid = inst.type.IsUnsigned()
+                                     ? Intr::uadd_with_overflow
+                                     : Intr::sadd_with_overflow;
+            auto [v, o] = EmitOvf(u, iid, lhs, rhs);
+            vals[id] = v;
+            extra_results[id] = {v, o};
+            break;
+          }
           const bool nsw = tier != JitCompileTier::kTierD &&
                            (inst.check_mode == SsaCheckMode::kNsw ||
                             inst.check_mode == SsaCheckMode::kNswNuw);
           const bool nuw = tier != JitCompileTier::kTierD &&
                            (inst.check_mode == SsaCheckMode::kNuw ||
                             inst.check_mode == SsaCheckMode::kNswNuw);
-          vals[id] = u.b.CreateAdd(V(prog.Operand(id, 0)),
-                                   V(prog.Operand(id, 1)), "", nuw, nsw);
+          vals[id] = u.b.CreateAdd(lhs, rhs, "", nuw, nsw);
           break;
         }
         case SsaOp::kSub: {
+          llvm::Value* lhs = V(prog.Operand(id, 0));
+          llvm::Value* rhs = V(prog.Operand(id, 1));
+          if (inst.check_mode == SsaCheckMode::kCheckedOvf) {
+            const Intr::ID iid = inst.type.IsUnsigned()
+                                     ? Intr::usub_with_overflow
+                                     : Intr::ssub_with_overflow;
+            auto [v, o] = EmitOvf(u, iid, lhs, rhs);
+            vals[id] = v;
+            extra_results[id] = {v, o};
+            break;
+          }
           const bool nsw = tier != JitCompileTier::kTierD &&
                            (inst.check_mode == SsaCheckMode::kNsw ||
                             inst.check_mode == SsaCheckMode::kNswNuw);
           const bool nuw = tier != JitCompileTier::kTierD &&
                            (inst.check_mode == SsaCheckMode::kNuw ||
                             inst.check_mode == SsaCheckMode::kNswNuw);
-          vals[id] = u.b.CreateSub(V(prog.Operand(id, 0)),
-                                   V(prog.Operand(id, 1)), "", nuw, nsw);
+          vals[id] = u.b.CreateSub(lhs, rhs, "", nuw, nsw);
           break;
         }
         case SsaOp::kMul: {
+          llvm::Value* lhs = V(prog.Operand(id, 0));
+          llvm::Value* rhs = V(prog.Operand(id, 1));
+          if (inst.check_mode == SsaCheckMode::kCheckedOvf) {
+            if (!inst.type.IsUnsigned() && lhs->getType()->isVectorTy() &&
+                inst.type.ScalarBits() == 64U) {
+              // E19: `smul.with.overflow.vWi64` scalarizes; derive overflow
+              // from the signed high half instead.
+              llvm::Value* lo = u.Mul(lhs, rhs);
+              llvm::Value* hi = EmitSignedMulHi64(u, lhs, rhs);
+              llvm::Value* ovf = u.Ne(hi, AShr(u, lo, LaneC(lo, 63)));
+              vals[id] = lo;
+              extra_results[id] = {lo, ovf};
+              break;
+            }
+            const Intr::ID iid = inst.type.IsUnsigned()
+                                     ? Intr::umul_with_overflow
+                                     : Intr::smul_with_overflow;
+            auto [v, o] = EmitOvf(u, iid, lhs, rhs);
+            vals[id] = v;
+            extra_results[id] = {v, o};
+            break;
+          }
           const bool nsw = tier != JitCompileTier::kTierD &&
                            (inst.check_mode == SsaCheckMode::kNsw ||
                             inst.check_mode == SsaCheckMode::kNswNuw);
           const bool nuw = tier != JitCompileTier::kTierD &&
                            (inst.check_mode == SsaCheckMode::kNuw ||
                             inst.check_mode == SsaCheckMode::kNswNuw);
-          vals[id] = u.b.CreateMul(V(prog.Operand(id, 0)),
-                                   V(prog.Operand(id, 1)), "", nuw, nsw);
+          vals[id] = u.b.CreateMul(lhs, rhs, "", nuw, nsw);
           break;
         }
         case SsaOp::kSDiv:
@@ -767,30 +808,35 @@ class LambSsaEmitter {
           llvm::Value* x = V(prog.Operand(id, 0));
           llvm::Value* lo = V(prog.Operand(id, 1));
           llvm::Value* hi = V(prog.Operand(id, 2));
-          const bool lo_inc =
-              (inst.aux & LambScalar::kInRangeLoInclusive) != 0U;
-          const bool hi_inc =
-              (inst.aux & LambScalar::kInRangeHiInclusive) != 0U;
-          llvm::Value* c_lo =
-              lo_inc ? u.b.CreateICmpSGE(x, lo) : u.b.CreateICmpSGT(x, lo);
-          llvm::Value* c_hi =
-              hi_inc ? u.b.CreateICmpSLE(x, hi) : u.b.CreateICmpSLT(x, hi);
-          vals[id] = u.And(c_lo, c_hi);
+          const bool is_unsigned =
+              prog.insts[prog.Operand(id, 0)].type.IsUnsigned();
+          vals[id] =
+              EmitInRangeCmp(u, x, lo, hi, static_cast<uint8_t>(inst.aux),
+                             LaneC(x, 1), is_unsigned);
           break;
         }
         case SsaOp::kSelect:
           vals[id] = u.Sel(V(prog.Operand(id, 0)), V(prog.Operand(id, 1)),
                            V(prog.Operand(id, 2)));
           break;
-        case SsaOp::kSExt:
-          vals[id] = SExt(u, V(prog.Operand(id, 0)), ToLlvmType(u, inst.type));
+        case SsaOp::kSExt: {
+          llvm::Value* v = V(prog.Operand(id, 0));
+          llvm::Type* dst = ToLlvmType(u, inst.type);
+          vals[id] = v->getType() == dst ? v : SExt(u, v, dst);
           break;
-        case SsaOp::kZExt:
-          vals[id] = ZExt(u, V(prog.Operand(id, 0)), ToLlvmType(u, inst.type));
+        }
+        case SsaOp::kZExt: {
+          llvm::Value* v = V(prog.Operand(id, 0));
+          llvm::Type* dst = ToLlvmType(u, inst.type);
+          vals[id] = v->getType() == dst ? v : ZExt(u, v, dst);
           break;
-        case SsaOp::kTrunc:
-          vals[id] = Trunc(u, V(prog.Operand(id, 0)), ToLlvmType(u, inst.type));
+        }
+        case SsaOp::kTrunc: {
+          llvm::Value* v = V(prog.Operand(id, 0));
+          llvm::Type* dst = ToLlvmType(u, inst.type);
+          vals[id] = v->getType() == dst ? v : Trunc(u, v, dst);
           break;
+        }
         case SsaOp::kSIToFP:
           vals[id] = u.b.CreateSIToFP(V(prog.Operand(id, 0)),
                                       ToLlvmType(u, inst.type));
@@ -840,7 +886,7 @@ class LambSsaEmitter {
           llvm::Value* mv = V(prog.Operand(id, 0));
           const uint8_t w = prog.insts[prog.Operand(id, 0)].type.lanes;
           llvm::Value* bits = u.b.CreateBitCast(mv, u.b.getIntNTy(w));
-          vals[id] = u.b.CreateZExt(bits, ToLlvmType(u, inst.type));
+          vals[id] = u.b.CreateZExtOrTrunc(bits, ToLlvmType(u, inst.type));
           break;
         }
         case SsaOp::kReduceAdd:
@@ -879,7 +925,6 @@ class LambSsaEmitter {
           const SsaValueId row_id = prog.Operand(id, 1);
           const SsaValueId base_id = prog.Operand(id, 2);
           const SsaValueId stride_id = prog.Operand(id, 3);
-          const uint8_t bw = static_cast<uint8_t>(inst.aux);
           const uint8_t w = inst.type.lanes;
           llvm::MDNode* fl_scope = nullptr;
           llvm::MDNode* fl_noalias = nullptr;
@@ -889,21 +934,78 @@ class LambSsaEmitter {
             fl_scope = it->second.scope;
             fl_noalias = it->second.noalias;
           }
-          llvm::Value* codes =
-              EmitFastLanesCodes(u, V(packed_id), V(row_id), u.I64(bw),
-                                 /*small=*/bw <= 32U, w, fl_scope, fl_noalias);
-          llvm::Value* ext = ZExt(u, codes, ToLlvmType(u, inst.type));
-          llvm::Value* base_v = w > 1 ? Splat(u, w, V(base_id)) : V(base_id);
-          llvm::Value* stride_v =
-              w > 1 ? Splat(u, w, V(stride_id)) : V(stride_id);
-          vals[id] = u.Add(base_v, u.Mul(ext, stride_v));
+          llvm::Type* elem_ty = ToLlvmScalarType(u, inst.type.kind);
+          llvm::Type* out_ty = ToLlvmType(u, inst.type);
+          auto splat_elem = [&](llvm::Value* v) -> llvm::Value* {
+            llvm::Value* t = u.b.CreateZExtOrTrunc(v, elem_ty);
+            return w > 1 ? Splat(u, w, t) : t;
+          };
+          const bool dynamic_fl = (inst.flags & 1U) != 0U;
+          const bool non_fl = (inst.flags & 2U) != 0U;
+          const bool msb_first = (inst.flags & 4U) != 0U;
+          const uint8_t bw = static_cast<uint8_t>(inst.aux);
+          if (!dynamic_fl && bw == 0U) {
+            vals[id] = splat_elem(V(base_id));
+            break;
+          }
+          llvm::Value* codes = nullptr;
+          if (dynamic_fl) {
+            const bool small_fl = (inst.aux & 1U) != 0U;
+            codes = EmitFastLanesCodes(u, V(packed_id), V(row_id),
+                                       V(prog.Operand(id, 4)), small_fl, w,
+                                       fl_scope, fl_noalias);
+          } else if (!non_fl && bw != 32U && bw != 64U) {
+            codes = EmitFastLanesCodes(u, V(packed_id), V(row_id), u.I64(bw),
+                                       /*small=*/bw <= 31U, w, fl_scope,
+                                       fl_noalias);
+          } else if (IsByteAlignedWidth(bw)) {
+            codes = EmitByteAlignedCodes(u, V(packed_id), V(row_id), bw, w,
+                                         msb_first, fl_scope, fl_noalias);
+          } else {
+            codes =
+                EmitBitPackedCode(u, V(packed_id), V(row_id), bw, msb_first);
+            if (fl_scope != nullptr) {
+              if (auto* bb = u.b.GetInsertBlock()) {
+                for (auto& bi : *bb) {
+                  if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&bi)) {
+                    if (ld->getMetadata(llvm::LLVMContext::MD_alias_scope) ==
+                        nullptr) {
+                      const llvm::Value* bp = ld->getPointerOperand();
+                      while (const auto* gep =
+                                 llvm::dyn_cast<llvm::GEPOperator>(bp)) {
+                        bp = gep->getPointerOperand();
+                      }
+                      if (bp == V(packed_id)) {
+                        ld->setMetadata(llvm::LLVMContext::MD_alias_scope,
+                                        fl_scope);
+                        ld->setMetadata(llvm::LLVMContext::MD_noalias,
+                                        fl_noalias);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          llvm::Value* ext = u.b.CreateZExtOrTrunc(codes, out_ty);
+          vals[id] = u.Add(splat_elem(V(base_id)),
+                           u.Mul(ext, splat_elem(V(stride_id))));
           break;
         }
         case SsaOp::kSimdByteLut16: {
           llvm::Value* tbl = V(prog.Operand(id, 0));
           llvm::Value* idx = V(prog.Operand(id, 1));
+          const uint8_t w = inst.type.lanes;
+          if (prog.insts[prog.Operand(id, 0)].type.lanes == 16U && w > 16U) {
+            std::vector<int> repeat;
+            repeat.reserve(w);
+            for (unsigned j = 0; j < w; ++j) {
+              repeat.push_back(static_cast<int>(j & 15U));
+            }
+            tbl = u.b.CreateShuffleVector(tbl, tbl, repeat);
+          }
           llvm::Value* res =
-              u.TryEmitSimdByteLutVec(tbl, idx, inst.type.lanes, host_features);
+              u.TryEmitSimdByteLutVec(tbl, idx, w, host_features);
           vals[id] =
               res != nullptr
                   ? res
@@ -1143,6 +1245,10 @@ class LambSsaEmitter {
         }
 
         SetIP(u, merge_bb);
+        if (!then_falls && !else_falls) {
+          u.b.CreateUnreachable();
+          return {};
+        }
         std::vector<llvm::Value*> outs;
         if (!reg.result_types.empty() && (then_falls || else_falls)) {
           outs.reserve(reg.result_types.size());

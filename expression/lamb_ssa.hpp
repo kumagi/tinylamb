@@ -560,6 +560,9 @@ class LambSsaBuilder {
                  SsaCheckMode mode = SsaCheckMode::kWrap);
   SsaValueId Mul(SsaValueId a, SsaValueId b,
                  SsaCheckMode mode = SsaCheckMode::kWrap);
+  SsaValueId SDiv(SsaValueId a, SsaValueId b);
+  SsaValueId SRem(SsaValueId a, SsaValueId b);
+  SsaValueId Neg(SsaValueId a);
   SsaValueId And(SsaValueId a, SsaValueId b);
   SsaValueId Or(SsaValueId a, SsaValueId b);
   SsaValueId Xor(SsaValueId a, SsaValueId b);
@@ -569,16 +572,24 @@ class LambSsaBuilder {
   SsaValueId AShr(SsaValueId a, SsaValueId b);
   SsaValueId ICmp(SsaCmpPred pred, SsaValueId a, SsaValueId b);
   SsaValueId FCmp(SsaCmpPred pred, SsaValueId a, SsaValueId b);
+  SsaValueId InRange(SsaValueId x, SsaValueId lo, SsaValueId hi, uint8_t flags);
   SsaValueId Select(SsaValueId cond, SsaValueId t, SsaValueId f);
   SsaValueId ZExt(SsaValueId a, SsaType dst);
   SsaValueId SExt(SsaValueId a, SsaType dst);
   SsaValueId Trunc(SsaValueId a, SsaType dst);
   SsaValueId SIToFP(SsaValueId a, SsaType dst);
   SsaValueId UIToFP(SsaValueId a, SsaType dst);
+  SsaValueId FPToSI(SsaValueId a, SsaType dst);
   SsaValueId BitCast(SsaValueId a, SsaType dst);
+  SsaValueId FAdd(SsaValueId a, SsaValueId b);
+  SsaValueId FSub(SsaValueId a, SsaValueId b);
+  SsaValueId FMul(SsaValueId a, SsaValueId b);
   SsaValueId FDiv(SsaValueId a, SsaValueId b);
+  SsaValueId FNeg(SsaValueId a);
+  SsaValueId FRound(SsaValueId a);
   SsaValueId ByteSwap(SsaValueId a);
   SsaValueId IsFinite(SsaValueId a);
+  SsaValueId IsInf(SsaValueId a);
   SsaValueId IsNaN(SsaValueId a);
   SsaValueId Splat(SsaValueId scalar, uint8_t lanes);
   SsaValueId Iota(SsaValueId base, SsaType vec_ty);
@@ -588,6 +599,17 @@ class LambSsaBuilder {
   SsaValueId Cttz(SsaValueId x, bool is_zero_undef = true);
   SsaValueId Blsr(SsaValueId x);
   SsaValueId SwissTagMatch16(SsaValueId ctrl16, SsaValueId tag16);
+  SsaValueId SimdByteLut16(SsaValueId tbl16, SsaValueId idx);
+  SsaValueId FastLanesUnpack(SsaValueId packed, SsaValueId row, SsaValueId base,
+                             SsaValueId stride, uint8_t bit_width,
+                             SsaType out_ty);
+  SsaValueId FastLanesUnpackDynamic(SsaValueId packed, SsaValueId row,
+                                    SsaValueId base, SsaValueId stride,
+                                    SsaValueId bit_width, bool small_fl,
+                                    SsaType out_ty);
+  SsaValueId ForBpUnpack(SsaValueId packed, SsaValueId row, SsaValueId base,
+                         SsaValueId stride, uint8_t bit_width, bool fastlanes,
+                         bool msb_first, SsaType out_ty);
   SsaValueId ReduceOr(SsaValueId vec);
   SsaValueId ReduceAnd(SsaValueId vec);
   SsaValueId HashInt64(SsaValueId key);
@@ -705,6 +727,49 @@ struct LambSsaOptStats {
 
 // Human-readable IR printer for diagnostics, tests, and EXPLAIN (IR).
 [[nodiscard]] std::string ExplainLambSsa(const LambSsaProgram& prog);
+
+// Shared lane-polymorphic LambScalar -> LambSSA lowering (used by encoded
+// and scalar stages).
+struct StageOptResult;
+
+struct SsaLaneVal {
+  SsaValueId bits{kInvalidSsaValue};
+  SsaValueId is_null{kInvalidSsaValue};
+  bool is_double{false};
+};
+
+struct SsaLaneShape {
+  uint8_t width{1};
+  SsaScalarKind elem{SsaScalarKind::kI64};
+  bool checked{true};
+  [[nodiscard]] constexpr bool IsUnsigned() const noexcept {
+    return SsaType{elem, 1, 0, 0}.IsUnsigned();
+  }
+  [[nodiscard]] constexpr SsaType ElemType() const noexcept {
+    return SsaType{elem, width, 0, 0};
+  }
+  [[nodiscard]] constexpr SsaType ScalarElemType() const noexcept {
+    return SsaType{elem, 1, 0, 0};
+  }
+};
+
+// Appends `first_row + k` for every lane `k` set in `keep` to `out_rows[cur..)`
+// and returns the advanced cursor.
+SsaValueId EmitAppendRowsSsa(LambSsaBuilder& b, SsaValueId keep,
+                             SsaValueId first_row, SsaValueId out_rows,
+                             SsaValueId cursor, uint8_t width,
+                             bool has_avx512f);
+
+// Lowers an arena-free fixed-width `LambScalar` frame (`order` in program
+// order) onto `LambSsaBuilder`, writing per-instruction SSA lanes into `vals`
+// and returning the per-lane failure mask (`Bool(shape.width)`).
+SsaValueId EmitLambScalarToSsa(LambSsaBuilder& b, const LambScalar& program,
+                               const StageOptResult& opt,
+                               std::span<const uint32_t> order,
+                               const SsaLaneShape& shape,
+                               std::span<const SsaLaneVal> inputs,
+                               std::span<const SsaValueId> literals,
+                               std::vector<SsaLaneVal>* vals);
 
 }  // namespace tinylamb
 
