@@ -28132,6 +28132,7 @@ TEST(PipelineP3bTest, HashBuildTryGrowConcurrentMultiWorkerAndSerialPaths) {
                   /*check_rss_pressure=*/false);
   const TestKnobsGuard no_override(0, false);
   const ScopedEnvVar no_qmem("TINYLAMB_QUERY_MEMORY_BYTES", "");
+  const ScopedEnvVar no_dyn_bypass("TINYLAMB_DISABLE_RPT_DYNAMIC", "1");
 
   const Schema build_sc(
       "b", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
@@ -28226,6 +28227,361 @@ TEST(PipelineP3bTest, HashBuildTryGrowConcurrentMultiWorkerAndSerialPaths) {
     }
     join.reset();
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest, HashBuildParallelCoalesceAndDirectArrayDupParity) {
+  const TestKnobsGuard no_override(0, false);
+  const ScopedEnvVar no_qmem("TINYLAMB_QUERY_MEMORY_BYTES", "");
+  const ScopedEnvVar no_dyn_bypass("TINYLAMB_DISABLE_RPT_DYNAMIC", "1");
+
+  const Schema build_sc(
+      "b", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble),
+            Column("s", ValueType::kVarChar),
+            Column("null_col", ValueType::kInt64)});
+  const Schema probe_sc("p", {Column("k", ValueType::kInt64)});
+  constexpr size_t kRows = 20000;
+  constexpr std::array<size_t, 5> kTileSizes{103, 257, 509, 64, 1024};
+
+  // 0: DirectArray heavy dups (non_null_count > span, skips CAS).
+  // 1: DirectArray moderate dups (CAS fails -> reset -> partitioned link).
+  // 2: DirectArray unique keys with NULL keys.
+  // 3: FlatAoS16 sparse keys (span > kMaxDirectArraySpan).
+  for (const int shape : {0, 1, 2, 3}) {
+    SCOPED_TRACE(shape);
+    std::vector<int64_t> expected_sums;
+    std::vector<size_t> expected_counts;
+    for (const size_t dop : {1U, 8U}) {
+      SCOPED_TRACE(dop);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, dop);
+      OocHashJoinSpec spec;
+      spec.build_left = false;
+      spec.left_schema = probe_sc;
+      spec.right_schema = build_sc;
+      spec.left_cols = {0};
+      spec.right_cols = {0};
+      spec.kind = JoinKind::kInner;
+      spec.dynamic_filter = true;
+      auto join = std::make_shared<OocHashJoinContext>(spec);
+      OocHashBuildSink build(join);
+      ASSERT_SUCCESS(build.Init(&ctx, dop));
+
+      std::vector<int64_t> non_null_keys;
+      non_null_keys.reserve(kRows);
+      size_t produced = 0;
+      size_t tile_idx = 0;
+      while (produced < kRows) {
+        const size_t take = std::min(kTileSizes[tile_idx % kTileSizes.size()],
+                                     kRows - produced);
+        DataChunk chunk(build_sc, take);
+        for (size_t j = 0; j < take; ++j) {
+          const size_t r = produced + j;
+          Value kv;
+          if (r % 97 == 0) {
+            kv = Value();
+          } else {
+            int64_t k = 0;
+            if (shape == 0) {
+              k = static_cast<int64_t>((r * 37) % 500) + 10;
+            } else if (shape == 1) {
+              k = static_cast<int64_t>((r * 37) % 15000) * 3;
+            } else if (shape == 2) {
+              k = static_cast<int64_t>(r);
+            } else {
+              k = static_cast<int64_t>(r) * 200;
+            }
+            kv = Value(k);
+            non_null_keys.push_back(k);
+          }
+          const Value vv =
+              (r % 13 == 0) ? Value() : Value(static_cast<double>(r % 1000));
+          Value sv;
+          if (tile_idx % 11 == 0 || r % 19 == 0) {
+            sv = Value();
+          } else if (r % 3 == 0) {
+            sv = Value("tiny_" + std::to_string(r % 17));
+          } else {
+            sv = Value("longer_payload_string_" + std::to_string(r % 31));
+          }
+          chunk.Append(Row({kv, vv, sv, Value()}), RowPosition(1, r + 1));
+        }
+        const size_t w = tile_idx % dop;
+        ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, w, chunk));
+        produced += take;
+        ++tile_idx;
+      }
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+      ASSERT_FALSE(join->spilled);
+      ASSERT_TRUE(join->build_tile.has_value());
+      EXPECT_EQ(join->build_tile->Size(), kRows);
+      for (size_t c = 0; c < build_sc.ColumnCount(); ++c) {
+        EXPECT_TRUE(join->build_tile->Col(c).Valid()) << "col=" << c;
+      }
+      if (join->runtime_filter != nullptr) {
+        for (const int64_t k : non_null_keys) {
+          ASSERT_FALSE(join->runtime_filter->Reject(k)) << "k=" << k;
+        }
+        EXPECT_TRUE(join->runtime_filter->Reject(-999999));
+      }
+
+      std::vector<Row> probe_rows;
+      for (int64_t i = 0; i < 600; ++i) {
+        int64_t k = i;
+        if (shape == 1) k = i * 3;
+        if (shape == 3) k = i * 200;
+        probe_rows.push_back(Row({Value(k)}));
+      }
+      probe_rows.push_back(Row({Value(-7)}));
+      probe_rows.push_back(Row({Value()}));
+
+      OocAdaptiveHashProbeSource probe(
+          join, std::make_shared<RowVectorSource>(std::move(probe_rows)), {});
+      ASSERT_SUCCESS(probe.Open(&ctx));
+      std::vector<int64_t> sums(600, 0);
+      std::vector<size_t> counts(600, 0);
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              TestNextChunk(probe, &ctx, &out, 256));
+        if (!more) break;
+        for (size_t r = 0; r < out.Size(); ++r) {
+          const Row row = out.RowAt(r);
+          ASSERT_FALSE(row[0].IsNull());
+          const int64_t pk = row[0].AsInt64();
+          EXPECT_EQ(pk, row[1].AsInt64());
+          EXPECT_TRUE(row[4].IsNull());
+          const int64_t idx =
+              shape == 1 ? (pk / 3) : (shape == 3 ? (pk / 200) : pk);
+          ASSERT_GE(idx, 0);
+          ASSERT_LT(idx, 600);
+          counts[static_cast<size_t>(idx)] += 1;
+          if (!row[2].IsNull()) {
+            sums[static_cast<size_t>(idx)] +=
+                static_cast<int64_t>(row[2].AsDouble());
+          }
+        }
+      }
+      if (dop == 1) {
+        expected_sums = sums;
+        expected_counts = counts;
+      } else {
+        EXPECT_EQ(counts, expected_counts);
+        EXPECT_EQ(sums, expected_sums);
+      }
+    }
+  }
+}
+
+TEST(PipelineP3bTest,
+     HashBuildPublishDynamicFiltersMultiKeyEdgeCasesAndTightMemory) {
+  struct CapturingFilterSource final : public PipelineSource {
+    StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& /*arena*/,
+                            TileView* out, size_t /*max_rows*/) override {
+      out->Reset();
+      return false;
+    }
+    bool AttachRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+        ValueType /*type*/) override {
+      singles[column] = group;
+      return true;
+    }
+    bool AttachCompositeRuntimeFilter(
+        const std::shared_ptr<const RuntimeFilterGroup>& group,
+        const std::vector<slot_t>& /*columns*/,
+        const std::vector<ValueType>& /*types*/,
+        const std::vector<bool>& /*case_insensitive*/) override {
+      composite = group;
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "CapturingFilterSource";
+    }
+    std::unordered_map<slot_t, std::shared_ptr<const RuntimeFilterGroup>>
+        singles;
+    std::shared_ptr<const RuntimeFilterGroup> composite;
+  };
+
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  const TestKnobsGuard no_override(0, false);
+  const ScopedEnvVar no_qmem("TINYLAMB_QUERY_MEMORY_BYTES", "");
+  const ScopedEnvVar no_dyn_bypass("TINYLAMB_DISABLE_RPT_DYNAMIC", "1");
+
+  // 1. 2-key (INT64, INT64) with NULLs, both exact composite (<= 4096 distinct)
+  // and parallel extraction (12,000 rows >= 8192), plus tight-memory fallback.
+  for (const bool tight_mem : {false, true}) {
+    std::string desc_1t;
+    for (const size_t dop : {1U, 8U}) {
+      SCOPED_TRACE(testing::Message()
+                   << "tight=" << tight_mem << " dop=" << dop);
+      const Schema sc("t", {Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64)});
+      QueryMemoryCoordinator coord(&mb);
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          coord.AcquireGrant(size_t{16} << 20, size_t{16} << 20, 50));
+      PipelineContext ctx(nullptr, std::move(grant), dop);
+      auto target = std::make_shared<CapturingFilterSource>();
+      OocHashJoinSpec spec;
+      spec.left_schema = spec.right_schema = sc;
+      spec.left_cols = spec.right_cols = {0, 1};
+      spec.dynamic_filter = true;
+      spec.runtime_filter_bindings = {{0, 0, ValueType::kInt64, target},
+                                      {1, 1, ValueType::kInt64, target}};
+      auto join = std::make_shared<OocHashJoinContext>(spec);
+      auto build = std::make_shared<OocHashBuildSink>(join);
+      ASSERT_SUCCESS(build->Init(&ctx, dop));
+
+      constexpr size_t kRows = 12000;
+      for (size_t w = 0; w < dop; ++w) {
+        DataChunk ch(sc, 1024);
+        for (size_t i = w; i < kRows; i += dop) {
+          const Value va = (i % 41 == 0)
+                               ? Value()
+                               : Value(static_cast<int64_t>((i * 13) % 300));
+          const Value vb = (i % 53 == 0)
+                               ? Value()
+                               : Value(static_cast<int64_t>((i * 7) % 100));
+          ch.Append(Row({va, vb}));
+          if (ch.Size() == 1024) {
+            ASSERT_SUCCESS(TestConsumeChunk(*build, &ctx, w, ch));
+            ch.Reset(sc, 1024);
+          }
+        }
+        if (ch.Size() > 0) {
+          ASSERT_SUCCESS(TestConsumeChunk(*build, &ctx, w, ch));
+        }
+      }
+      ASSERT_SUCCESS(build->Combine(&ctx));
+      size_t pinned = 0;
+      if (tight_mem) {
+        const size_t avail = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+        const size_t idx_room =
+            PipelineJoinHashIndex::EstimateFixedBytes(
+                kRows, PipelineJoinHashIndex::KeyMode::kBytes) +
+            (size_t{64} << 10);
+        if (avail > idx_room) {
+          pinned = avail - idx_room;
+          ASSERT_TRUE(ctx.grant.TryConsume(pinned));
+        }
+      }
+      const ScopeExit unpin([&] {
+        if (pinned > 0) ctx.grant.ReleaseConsumed(pinned);
+      });
+      ASSERT_TRUE(build->Finalize(&ctx).HasValue());
+
+      ASSERT_FALSE(join->spilled);
+      ASSERT_TRUE(target->singles.contains(0));
+      ASSERT_TRUE(target->singles.contains(1));
+      ASSERT_NE(target->composite, nullptr);
+      EXPECT_EQ(target->singles[0]->DistinctKeys(), 300U);
+      EXPECT_EQ(target->singles[1]->DistinctKeys(), 100U);
+      EXPECT_FALSE(target->singles[0]->Reject(0));
+      EXPECT_FALSE(target->singles[0]->Reject(299));
+      EXPECT_TRUE(target->singles[0]->Reject(300));
+      if (dop == 1) {
+        desc_1t = join->dynamic_filter_description;
+      } else {
+        EXPECT_EQ(join->dynamic_filter_description, desc_1t);
+      }
+      build.reset();
+      join.reset();
+      EXPECT_EQ(ctx.grant.UsedBytes(), pinned);
+    }
+  }
+
+  // 2. 2-key (INT64, VARCHAR und:ci) with mixed-case heap & inline strings +
+  // NULLs: ASCII case-folding in both string and composite DFs.
+  {
+    const uint8_t ci_tag = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    Column name_col("name", ValueType::kVarChar);
+    name_col.SetCollation(ci_tag);
+    const Schema sc("s", {Column("a", ValueType::kInt64), name_col});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 4);
+    auto target = std::make_shared<CapturingFilterSource>();
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0, 1};
+    spec.dynamic_filter = true;
+    spec.runtime_filter_bindings = {{0, 0, ValueType::kInt64, target},
+                                    {1, 1, ValueType::kVarChar, target}};
+    auto join = std::make_shared<OocHashJoinContext>(spec);
+    OocHashBuildSink build(join);
+    ASSERT_SUCCESS(build.Init(&ctx, 4));
+    DataChunk ch(sc);
+    ch.Append(Row({Value(int64_t{1}),
+                   Value("AliceLongStringValue").WithCollation(ci_tag)}));
+    ch.Append(Row({Value(int64_t{2}), Value("Bob").WithCollation(ci_tag)}));
+    ch.Append(Row({Value(int64_t{3}), Value()}));
+    ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, ch));
+    ASSERT_SUCCESS(build.Combine(&ctx));
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+    ASSERT_TRUE(target->singles.contains(1));
+    EXPECT_FALSE(target->singles[1]->RejectString("alicelongstringvalue"));
+    EXPECT_FALSE(target->singles[1]->RejectString("BOB"));
+    EXPECT_TRUE(target->singles[1]->RejectString("charlie"));
+    ASSERT_NE(target->composite, nullptr);
+  }
+
+  // 3. 2-key with unsigned INT64 column must skip unsigned binding safely.
+  {
+    Column u_col("u", ValueType::kInt64);
+    u_col.SetUnsigned(true);
+    const Schema sc("u", {Column("a", ValueType::kInt64), u_col});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 4);
+    auto target = std::make_shared<CapturingFilterSource>();
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0, 1};
+    spec.dynamic_filter = true;
+    spec.runtime_filter_bindings = {{0, 0, ValueType::kInt64, target},
+                                    {1, 1, ValueType::kInt64, target}};
+    auto join = std::make_shared<OocHashJoinContext>(spec);
+    OocHashBuildSink build(join);
+    ASSERT_SUCCESS(build.Init(&ctx, 4));
+    DataChunk ch(sc);
+    ch.Append(Row({Value(int64_t{7}), Value(int64_t{42}).WithUnsigned()}));
+    ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, ch));
+    ASSERT_SUCCESS(build.Combine(&ctx));
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+    EXPECT_TRUE(target->singles.contains(0));
+    EXPECT_FALSE(target->singles.contains(1));
+    EXPECT_EQ(target->composite, nullptr);
+  }
+
+  // 4. All-NULL 2-key build publishes RejectAll filters.
+  {
+    const Schema sc("n", {Column("a", ValueType::kInt64),
+                          Column("b", ValueType::kVarChar)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 2);
+    auto target = std::make_shared<CapturingFilterSource>();
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0, 1};
+    spec.dynamic_filter = true;
+    spec.runtime_filter_bindings = {{0, 0, ValueType::kInt64, target},
+                                    {1, 1, ValueType::kVarChar, target}};
+    auto join = std::make_shared<OocHashJoinContext>(spec);
+    OocHashBuildSink build(join);
+    ASSERT_SUCCESS(build.Init(&ctx, 2));
+    DataChunk ch(sc);
+    ch.Append(Row({Value(), Value()}));
+    ch.Append(Row({Value(), Value()}));
+    ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, ch));
+    ASSERT_SUCCESS(build.Combine(&ctx));
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+    ASSERT_TRUE(target->singles.contains(0));
+    EXPECT_TRUE(target->singles[0]->RejectsAll());
+    ASSERT_TRUE(target->singles.contains(1));
+    EXPECT_TRUE(target->singles[1]->RejectsAll());
   }
 }
 

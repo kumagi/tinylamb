@@ -2061,7 +2061,7 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
       return ChainDup::kNone;
     };
     const size_t nblocks = collection.BlockCount();
-    const size_t workers = (bn >= 32768 && parallel_dop > 1 && nblocks > 1)
+    const size_t workers = (bn >= 8192 && parallel_dop > 1 && nblocks > 1)
                                ? std::min(parallel_dop, nblocks)
                                : 1;
     if (workers > 1) {
@@ -6769,6 +6769,65 @@ void DemoteTilesToRows(std::vector<TileView>& tiles, size_t total_rows,
   FreeContainer(tiles);
 }
 
+void OrNullWord(uint64_t* dst, size_t wi, uint64_t mask,
+                bool atomic_edge) noexcept {
+  if (mask == 0) return;
+  if (atomic_edge) {
+    std::atomic_ref<uint64_t>(dst[wi]).fetch_or(mask,
+                                                std::memory_order_relaxed);
+  } else {
+    dst[wi] |= mask;
+  }
+}
+
+void SetNullRangeBits(uint64_t* dst, uint32_t dst_off, uint32_t count,
+                      bool parallel) noexcept {
+  if (count == 0) return;
+  const size_t first_w = dst_off >> 6U;
+  const size_t last_w = (dst_off + count - 1U) >> 6U;
+  const uint64_t first_mask = ~uint64_t{0} << (dst_off & 63U);
+  const uint32_t end_rem = (dst_off + count) & 63U;
+  const uint64_t last_mask =
+      end_rem == 0 ? ~uint64_t{0} : ((uint64_t{1} << end_rem) - 1ULL);
+  if (first_w == last_w) {
+    OrNullWord(dst, first_w, first_mask & last_mask, parallel);
+    return;
+  }
+  OrNullWord(dst, first_w, first_mask, parallel);
+  for (size_t w = first_w + 1; w < last_w; ++w) {
+    dst[w] = ~uint64_t{0};
+  }
+  OrNullWord(dst, last_w, last_mask, parallel);
+}
+
+void CopyNullRangeBits(uint64_t* dst, uint32_t dst_off, const uint64_t* src,
+                       uint32_t count, bool parallel) noexcept {
+  if (count == 0 || src == nullptr) return;
+  const size_t first_w = dst_off >> 6U;
+  const size_t last_w = (dst_off + count - 1U) >> 6U;
+  uint32_t bit = 0;
+  while (bit < count) {
+    const uint32_t take = std::min<uint32_t>(count - bit, 64U);
+    uint64_t word = src[bit >> 6U];
+    if (take < 64U) {
+      word &= (uint64_t{1} << take) - 1ULL;
+    }
+    if (word != 0) {
+      const uint32_t pos = dst_off + bit;
+      const size_t dw = pos >> 6U;
+      const uint32_t shift = pos & 63U;
+      OrNullWord(dst, dw, word << shift,
+                 parallel && (dw == first_w || dw == last_w));
+      if (shift != 0 && shift + take > 64U) {
+        const size_t dw2 = dw + 1;
+        OrNullWord(dst, dw2, word >> (64U - shift),
+                   parallel && (dw2 == first_w || dw2 == last_w));
+      }
+    }
+    bit += take;
+  }
+}
+
 [[nodiscard]] Status CoalesceBuildTiles(
     const Ctx* ctx, const Schema& bschema, size_t total_rows,
     std::span<std::vector<TileView>*> sources, TileView* out) {
@@ -6780,18 +6839,99 @@ void DemoteTilesToRows(std::vector<TileView>& tiles, size_t total_rows,
     return StatusError(Sc::kTooBigData,
                        "columnar build exceeds TileView row limit");
   }
+  struct TileSpan {
+    TileView* tile{nullptr};
+    uint32_t offset{0};
+    uint32_t count{0};
+  };
   TileView* single = nullptr;
   size_t non_empty = 0;
   bool keep_pos = false;
   size_t est_bytes = 0;
   for (std::vector<TileView>* vec : sources) {
+    non_empty += vec->size();
+  }
+  std::vector<TileSpan> spans;
+  spans.reserve(non_empty);
+  non_empty = 0;
+  const size_t ncols = bschema.ColumnCount();
+  bool can_direct = ncols > 0;
+  std::vector<uint8_t> has_proto(ncols, 0);
+  std::vector<TileColumnView> proto(ncols);
+  std::vector<TileColumnView> first_col(ncols);
+  std::vector<uint8_t> col_has_null(ncols, 0);
+  size_t cursor = 0;
+  for (std::vector<TileView>* vec : sources) {
     for (TileView& t : *vec) {
       if (t.Empty()) continue;
       ++non_empty;
       single = &t;
+      const uint32_t cnt = t.Size();
+      if (cnt > total_rows - cursor) {
+        can_direct = false;
+      } else {
+        spans.push_back({&t, static_cast<uint32_t>(cursor), cnt});
+        cursor += cnt;
+      }
       keep_pos |= t.HasPositions();
       const size_t tb = t.EstimateBytes();
       est_bytes = (tb > SIZE_MAX - est_bytes) ? SIZE_MAX : (est_bytes + tb);
+      if (can_direct) {
+        if (t.HasSelection() || t.ColumnCount() != ncols) {
+          can_direct = false;
+        } else {
+          for (size_t c = 0; c < ncols; ++c) {
+            const TileColumnView& col = t.Col(c);
+            if (non_empty == 1) {
+              first_col[c] = col;
+            }
+            if (col.is_heterogeneous || col.has_mixed_collation ||
+                col.is_json || col.encoding == TileEncoding::kRowRef) {
+              can_direct = false;
+              break;
+            }
+            if (IsTileColAllNull(col)) {
+              col_has_null[c] = 1;
+              continue;
+            }
+            if (col.logical_type != bschema.GetColumn(c).Type() ||
+                !col.phys_type.IsTrivial() ||
+                col.phys_type.ElementBytes() == 0 ||
+                col.phys_type.kind == PhysTypeKind::kDictCode ||
+                col.phys_type.kind == PhysTypeKind::kRowRef ||
+                (col.encoding == TileEncoding::kForBp &&
+                 col.phys_type.kind != PhysTypeKind::kI64) ||
+                ((col.encoding == TileEncoding::kFlat ||
+                  col.encoding == TileEncoding::kConst ||
+                  col.encoding == TileEncoding::kRle) &&
+                 col.data == nullptr) ||
+                (col.encoding == TileEncoding::kDict &&
+                 (col.data == nullptr || col.meta.dict.values == nullptr ||
+                  col.meta.dict.dict_size == 0))) {
+              can_direct = false;
+              break;
+            }
+            if (!has_proto[c]) {
+              has_proto[c] = 1;
+              proto[c] = col;
+            } else {
+              const TileColumnView& p = proto[c];
+              if (col.logical_type != p.logical_type ||
+                  col.phys_type.kind != p.phys_type.kind ||
+                  col.phys_type.is_unsigned != p.phys_type.is_unsigned ||
+                  col.phys_type.scale != p.phys_type.scale ||
+                  col.collation != p.collation ||
+                  col.precision != p.precision || col.is_bool != p.is_bool) {
+                can_direct = false;
+                break;
+              }
+            }
+            if (col.HasNulls()) {
+              col_has_null[c] = 1;
+            }
+          }
+        }
+      }
     }
   }
   if (non_empty == 1 && !single->HasSelection()) {
@@ -6799,6 +6939,338 @@ void DemoteTilesToRows(std::vector<TileView>& tiles, size_t total_rows,
     for (std::vector<TileView>* vec : sources) {
       FreeContainer(*vec);
     }
+    return Status::kSuccess;
+  }
+  if (can_direct && cursor == total_rows) {
+    const uint32_t total_u32 = static_cast<uint32_t>(total_rows);
+    const size_t init_slab = std::clamp<size_t>(est_bytes, kTileAlignBytes,
+                                                TileArena::kMaxGrowthSlabBytes);
+    TileArena owned(nullptr, TileArenaBilling::kExternallyAccounted, init_slab);
+    std::vector<TileColumnWriter> writers(ncols);
+    ScopeExit abort_writers([&]() {
+      for (size_t c = writers.size(); c-- > 0;) {
+        writers[c].Abort();
+      }
+    });
+    for (size_t c = 0; c < ncols; ++c) {
+      if (!has_proto[c]) continue;
+      TileColumnWriter::Options opts;
+      opts.collation = proto[c].collation;
+      opts.precision = proto[c].precision;
+      opts.is_bool = proto[c].is_bool;
+      opts.zero_null_bitmap = col_has_null[c] != 0;
+      ASSIGN_OR_RETURN(TileColumnWriter, w,
+                       TileColumnWriter::BeginFlat(
+                           owned, proto[c].logical_type, proto[c].phys_type,
+                           total_u32, col_has_null[c] != 0, opts));
+      writers[c] = std::move(w);
+    }
+    RowPosition* dst_pos = nullptr;
+    if (keep_pos) {
+      ASSIGN_OR_RETURN(RowPosition*, p,
+                       owned.AllocTypedPadded<RowPosition>(total_rows));
+      dst_pos = p;
+    }
+    const size_t dop = (ctx != nullptr && ctx->permitted_dop > 1)
+                           ? ParallelWorkerCount(ctx->permitted_dop)
+                           : 1;
+    const size_t workers = (dop > 1 && total_rows >= 4096 && spans.size() > 1)
+                               ? std::min(dop, spans.size())
+                               : 1;
+    std::vector<size_t> cuts(workers + 1, spans.size());
+    cuts[0] = 0;
+    for (size_t w = 1; w < workers; ++w) {
+      const size_t target = (total_rows * w) / workers;
+      const auto it = std::lower_bound(
+          spans.begin() + static_cast<ptrdiff_t>(cuts[w - 1]), spans.end(),
+          target, [](const TileSpan& s, size_t tgt) { return s.offset < tgt; });
+      cuts[w] = static_cast<size_t>(it - spans.begin());
+    }
+    struct alignas(64) CopyWorker {
+      std::optional<TileArena> str_arena;
+      std::vector<uint32_t> null_counts;
+      Status status{Status::kSuccess};
+    };
+    std::vector<CopyWorker> cworkers(workers);
+    const bool parallel = workers > 1;
+    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+    auto run_worker = [&](size_t wi) {
+      Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+      CopyWorker& cw = cworkers[wi];
+      const size_t s_lo = cuts[wi];
+      const size_t s_hi = cuts[wi + 1];
+      if (s_lo >= s_hi) return;
+      cw.status = RunAllocSafe([&]() -> Status {
+        cw.null_counts.assign(ncols, 0);
+        auto ensure_str_arena = [&]() -> TileArena& {
+          if (!cw.str_arena.has_value()) {
+            cw.str_arena.emplace(nullptr,
+                                 TileArenaBilling::kExternallyAccounted,
+                                 size_t{64} << 10);
+          }
+          return *cw.str_arena;
+        };
+        auto copy_slice = [&](const StringSlice& s,
+                              StringSlice* dst_s) -> Status {
+          if (s.IsInlined()) {
+            *dst_s = s;
+            return Status::kSuccess;
+          }
+          ASSIGN_OR_RETURN(const char*, p,
+                           ensure_str_arena().StoreBytes(s.View()));
+          *dst_s = StringSlice::MakePointer(p, s.length);
+          return Status::kSuccess;
+        };
+        std::vector<StringSlice> dict_cache;
+        std::vector<uint32_t> dict_epoch;
+        uint32_t cur_epoch = 0;
+        for (size_t si = s_lo; si < s_hi; ++si) {
+          RETURN_IF_FAIL(PollCancel(ctx, si, 15U));
+          const TileSpan& sp = spans[si];
+          const TileView& t = *sp.tile;
+          const uint32_t off = sp.offset;
+          const uint32_t cnt = sp.count;
+          if (dst_pos != nullptr) {
+            if (t.HasPositions()) {
+              std::memcpy(dst_pos + off, t.Positions(),
+                          static_cast<size_t>(cnt) * sizeof(RowPosition));
+            } else {
+              std::fill_n(dst_pos + off, cnt, RowPosition{});
+            }
+          }
+          for (size_t c = 0; c < ncols; ++c) {
+            if (!has_proto[c]) continue;
+            const TileColumnView& col = t.Col(c);
+            const size_t elem_bytes = proto[c].phys_type.ElementBytes();
+            const bool is_slice =
+                proto[c].phys_type.kind == PhysTypeKind::kSlice16;
+            if (IsTileColAllNull(col)) {
+              if (writers[c].NullBitmap() != nullptr) {
+                SetNullRangeBits(writers[c].NullBitmap(), off, cnt, parallel);
+              }
+              if (is_slice) {
+                std::memset(writers[c].DataAs<StringSlice>() + off, 0,
+                            static_cast<size_t>(cnt) * sizeof(StringSlice));
+              }
+              cw.null_counts[c] += cnt;
+              continue;
+            }
+            const uint64_t* src_nulls = col.null_bm;
+            if (src_nulls != nullptr) {
+              CopyNullRangeBits(writers[c].NullBitmap(), off, src_nulls, cnt,
+                                parallel);
+              cw.null_counts[c] += col.null_count;
+            }
+            if (!is_slice) {
+              auto* dst_raw = static_cast<uint8_t*>(writers[c].Data()) +
+                              static_cast<size_t>(off) * elem_bytes;
+              switch (col.encoding) {
+                case TileEncoding::kFlat:
+                  std::memcpy(dst_raw, col.data,
+                              static_cast<size_t>(cnt) * elem_bytes);
+                  break;
+                case TileEncoding::kConst:
+                  if (elem_bytes == 8) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, col.data, 8);
+                    std::fill_n(reinterpret_cast<uint64_t*>(dst_raw), cnt, v);
+                  } else if (elem_bytes == 4) {
+                    uint32_t v = 0;
+                    std::memcpy(&v, col.data, 4);
+                    std::fill_n(reinterpret_cast<uint32_t*>(dst_raw), cnt, v);
+                  } else if (elem_bytes == 1) {
+                    std::memset(dst_raw, *static_cast<const uint8_t*>(col.data),
+                                cnt);
+                  } else {
+                    for (uint32_t r = 0; r < cnt; ++r) {
+                      std::memcpy(dst_raw + static_cast<size_t>(r) * elem_bytes,
+                                  col.data, elem_bytes);
+                    }
+                  }
+                  break;
+                case TileEncoding::kForBp: {
+                  auto* dst_i64 = reinterpret_cast<int64_t*>(dst_raw);
+                  if (src_nulls == nullptr) {
+                    for (uint32_t r = 0; r < cnt; ++r) {
+                      dst_i64[r] = col.ForBpValueAt(r);
+                    }
+                  } else {
+                    for (uint32_t r = 0; r < cnt; ++r) {
+                      dst_i64[r] = tile_detail::TestNullBit(src_nulls, r)
+                                       ? 0
+                                       : col.ForBpValueAt(r);
+                    }
+                  }
+                  break;
+                }
+                case TileEncoding::kDict:
+                case TileEncoding::kRle:
+                  if (elem_bytes == 8) {
+                    auto* dst_u64 = reinterpret_cast<uint64_t*>(dst_raw);
+                    for (uint32_t r = 0; r < cnt; ++r) {
+                      if (src_nulls != nullptr &&
+                          tile_detail::TestNullBit(src_nulls, r)) {
+                        dst_u64[r] = 0;
+                        continue;
+                      }
+                      const auto [base, idx] = tile_detail::ResolveSlot(col, r);
+                      std::memcpy(&dst_u64[r],
+                                  static_cast<const uint8_t*>(base) + idx * 8,
+                                  8);
+                    }
+                  } else {
+                    for (uint32_t r = 0; r < cnt; ++r) {
+                      if (src_nulls != nullptr &&
+                          tile_detail::TestNullBit(src_nulls, r)) {
+                        continue;
+                      }
+                      const auto [base, idx] = tile_detail::ResolveSlot(col, r);
+                      std::memcpy(
+                          dst_raw + static_cast<size_t>(r) * elem_bytes,
+                          static_cast<const uint8_t*>(base) + idx * elem_bytes,
+                          elem_bytes);
+                    }
+                  }
+                  break;
+                case TileEncoding::kRowRef:
+                  return StatusCode::kCorrupt;
+              }
+            } else {
+              auto* dst_s = writers[c].DataAs<StringSlice>() + off;
+              switch (col.encoding) {
+                case TileEncoding::kFlat: {
+                  const auto* src_s = col.As<StringSlice>();
+                  if (src_nulls == nullptr) {
+                    for (uint32_t r = 0; r < cnt; ++r) {
+                      RETURN_IF_FAIL(copy_slice(src_s[r], &dst_s[r]));
+                    }
+                  } else {
+                    for (uint32_t r = 0; r < cnt; ++r) {
+                      if (tile_detail::TestNullBit(src_nulls, r)) {
+                        dst_s[r] = StringSlice{};
+                      } else {
+                        RETURN_IF_FAIL(copy_slice(src_s[r], &dst_s[r]));
+                      }
+                    }
+                  }
+                  break;
+                }
+                case TileEncoding::kConst: {
+                  StringSlice copied{};
+                  RETURN_IF_FAIL(copy_slice(*col.As<StringSlice>(), &copied));
+                  std::fill_n(dst_s, cnt, copied);
+                  break;
+                }
+                case TileEncoding::kDict: {
+                  const uint32_t dsize = col.meta.dict.dict_size;
+                  const auto* dvals =
+                      static_cast<const StringSlice*>(col.meta.dict.values);
+                  const bool use_cache = dsize <= cnt && dsize <= 4096U;
+                  if (use_cache) {
+                    if (++cur_epoch == 0) {
+                      std::fill(dict_epoch.begin(), dict_epoch.end(), 0);
+                      cur_epoch = 1;
+                    }
+                    if (dict_cache.size() < dsize) {
+                      dict_cache.resize(dsize);
+                      dict_epoch.assign(dsize, 0);
+                    }
+                  }
+                  for (uint32_t r = 0; r < cnt; ++r) {
+                    if (src_nulls != nullptr &&
+                        tile_detail::TestNullBit(src_nulls, r)) {
+                      dst_s[r] = StringSlice{};
+                      continue;
+                    }
+                    const uint32_t code = col.DictCodeAt(r);
+                    if (code >= dsize) return StatusCode::kCorrupt;
+                    if (use_cache) {
+                      if (dict_epoch[code] != cur_epoch) {
+                        RETURN_IF_FAIL(
+                            copy_slice(dvals[code], &dict_cache[code]));
+                        dict_epoch[code] = cur_epoch;
+                      }
+                      dst_s[r] = dict_cache[code];
+                    } else {
+                      RETURN_IF_FAIL(copy_slice(dvals[code], &dst_s[r]));
+                    }
+                  }
+                  break;
+                }
+                case TileEncoding::kRle:
+                  for (uint32_t r = 0; r < cnt; ++r) {
+                    if (src_nulls != nullptr &&
+                        tile_detail::TestNullBit(src_nulls, r)) {
+                      dst_s[r] = StringSlice{};
+                    } else {
+                      RETURN_IF_FAIL(copy_slice(
+                          tile_detail::ReadSlicePhysical(col, r), &dst_s[r]));
+                    }
+                  }
+                  break;
+                case TileEncoding::kForBp:
+                case TileEncoding::kRowRef:
+                  return StatusCode::kCorrupt;
+              }
+            }
+          }
+        }
+        return Status::kSuccess;
+      });
+    };
+    if (parallel) {
+      RETURN_IF_FAIL(RunParallelTasks(workers, run_worker));
+    } else {
+      run_worker(0);
+    }
+    for (const CopyWorker& cw : cworkers) {
+      RETURN_IF_FAIL(cw.status);
+    }
+    std::vector<TileColumnView> cols(ncols);
+    for (size_t c = 0; c < ncols; ++c) {
+      if (!has_proto[c]) {
+        ASSIGN_OR_RETURN(TileColumnView, nc,
+                         TileColumnView::MakeConstNull(
+                             first_col[c].logical_type, first_col[c].phys_type,
+                             total_u32, owned));
+        nc.collation = first_col[c].collation;
+        nc.precision = first_col[c].precision;
+        nc.is_bool = first_col[c].is_bool;
+        cols[c] = nc;
+        continue;
+      }
+      uint32_t nulls = 0;
+      for (const CopyWorker& cw : cworkers) {
+        if (!cw.null_counts.empty()) {
+          nulls += cw.null_counts[c];
+        }
+      }
+      cols[c] = writers[c].Commit(total_u32, nulls);
+    }
+    TileView merged;
+    merged.SetColumns(total_u32, std::move(cols));
+    if (dst_pos != nullptr) {
+      merged.SetPositions(dst_pos);
+    }
+    ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
+    if (pin) {
+      merged.AddPin(std::move(pin));
+    }
+    for (CopyWorker& cw : cworkers) {
+      if (cw.str_arena.has_value()) {
+        ASSIGN_OR_RETURN(BufferPin, spin, cw.str_arena->FreezeToPin());
+        if (spin) {
+          merged.AddPin(std::move(spin));
+        }
+      }
+    }
+    for (std::vector<TileView>* vec : sources) {
+      for (TileView& t : *vec) {
+        t.Reset();
+      }
+      FreeContainer(*vec);
+    }
+    *out = std::move(merged);
     return Status::kSuccess;
   }
   const size_t init_slab = std::clamp<size_t>(est_bytes, kTileAlignBytes,
@@ -7153,33 +7625,6 @@ bool AppendTupleKeyValue(const Value& v, ValueType expected, std::string* buf,
   return false;
 }
 
-// Read a single filter key from the resident build. A missing cell means
-// that the representation cannot support this filter, distinct from SQL NULL.
-std::optional<Value> FilterKey(const JoinCtx& jc, size_t i, slot_t col) {
-  if (!jc.build_rows.empty()) {
-    if (col >= jc.build_rows[i].Count()) return {};
-    return jc.build_rows[i][col];
-  }
-  if (!jc.build_tuples || i >= jc.build_tuple_ptrs.size()) return {};
-  const auto& layout = jc.build_tuples->Layout();
-  if (col >= layout.ColumnCount() || layout.IsUnsignedAt(col)) return {};
-  const auto* row = jc.build_tuple_ptrs[i];
-  if (ooc::TupleRowLayout::IsNullBit(row, col)) return Value();
-  const auto* cell = row + layout.OffsetAt(col);
-  const auto type = layout.TypeAt(col);
-  if (IsIntOrDate(type)) {
-    int64_t v;
-    std::memcpy(&v, cell, sizeof(v));
-    return BoxIntLike(type, v);
-  }
-  if (type == Vt::kVarChar) {
-    StringSlice slice;
-    std::memcpy(&slice, cell, sizeof(slice));
-    return Value(std::string(slice.View()));
-  }
-  return {};
-}
-
 constexpr size_t kDefaultMaxBloomBytes = size_t{256} << 10;
 
 size_t ComputeBudgetedBloomBytes(size_t budget_bytes) noexcept {
@@ -7191,24 +7636,105 @@ size_t ComputeBudgetedBloomBytes(size_t budget_bytes) noexcept {
              : 0;
 }
 
+// Zero-allocation read of a resident build VARCHAR cell for runtime filters.
+// Returns kMissing if the representation cannot provide a VARCHAR value.
+enum class FilterCellKind : uint8_t { kMissing = 0, kNull = 1, kValue = 2 };
+
+FilterCellKind ReadFilterStringCell(const JoinCtx& jc,
+                                    const ooc::TupleRowLayout* layout, size_t i,
+                                    slot_t col,
+                                    std::string_view* out) noexcept {
+  if (layout == nullptr) {
+    if (col >= jc.build_rows[i].Count()) return FilterCellKind::kMissing;
+    const Value& v = jc.build_rows[i][col];
+    if (v.IsNull()) return FilterCellKind::kNull;
+    if (v.type != ValueType::kVarChar) return FilterCellKind::kMissing;
+    *out = v.value.varchar_value;
+    return FilterCellKind::kValue;
+  }
+  const uint8_t* row = jc.build_tuple_ptrs[i];
+  if (ooc::TupleRowLayout::IsNullBit(row, col)) return FilterCellKind::kNull;
+  StringSlice slice;
+  std::memcpy(&slice, row + layout->OffsetAt(col), sizeof(slice));
+  *out = slice.View();
+  return FilterCellKind::kValue;
+}
+
+bool AppendFilterCellToTupleKey(const JoinCtx& jc,
+                                const ooc::TupleRowLayout* layout, size_t i,
+                                slot_t col, ValueType expected,
+                                std::string* buf, bool* any_null) {
+  if (layout == nullptr) {
+    if (col >= jc.build_rows[i].Count()) return false;
+    return AppendTupleKeyValue(jc.build_rows[i][col], expected, buf, any_null);
+  }
+  if (col >= layout->ColumnCount() || layout->IsUnsignedAt(col)) return false;
+  const uint8_t* row = jc.build_tuple_ptrs[i];
+  if (ooc::TupleRowLayout::IsNullBit(row, col)) {
+    *any_null = true;
+    return true;
+  }
+  const ValueType type = layout->TypeAt(col);
+  if (type != expected) return false;
+  const uint8_t* cell = row + layout->OffsetAt(col);
+  if (IsIntOrDate(expected)) {
+    int64_t v = 0;
+    std::memcpy(&v, cell, sizeof(v));
+    AppendTupleKeyInt64(buf, v);
+    return true;
+  }
+  if (expected == ValueType::kVarChar) {
+    StringSlice slice;
+    std::memcpy(&slice, cell, sizeof(slice));
+    AppendTupleKeyString(buf, slice.View(), /*case_insensitive=*/true);
+    return true;
+  }
+  return false;
+}
+
 StatusOr<std::optional<RfGroupPtr>> BuildStringRuntimeFilter(
     PipelineContext* ctx, const JoinCtx& jc, slot_t bcol) {
+  const size_t bn = jc.BuildRowCount();
+  const bool use_rows = !jc.build_rows.empty();
+  const ooc::TupleRowLayout* layout = nullptr;
+  if (!use_rows) {
+    if (!jc.build_tuples || jc.build_tuple_ptrs.size() < bn) {
+      return bn == 0
+                 ? std::optional<RfGroupPtr>{StringRuntimeFilterBuilder(true)
+                                                 .Build(true)}
+                 : std::optional<RfGroupPtr>{std::nullopt};
+    }
+    layout = &jc.build_tuples->Layout();
+    if (bn > 0 &&
+        (bcol >= layout->ColumnCount() || layout->IsUnsignedAt(bcol) ||
+         (layout->TypeAt(bcol) != Vt::kVarChar))) {
+      // A non-VARCHAR tuple column could still be all-NULL; fall back only if
+      // needed to preserve FilterKey's exact semantics.
+      for (size_t i = 0; i < bn; ++i) {
+        if (bcol >= layout->ColumnCount() || layout->IsUnsignedAt(bcol) ||
+            !ooc::TupleRowLayout::IsNullBit(jc.build_tuple_ptrs[i], bcol)) {
+          return std::optional<RfGroupPtr>{std::nullopt};
+        }
+      }
+      StringRuntimeFilterBuilder sb(/*case_insensitive=*/true);
+      sb.ObserveNull();
+      return std::optional<RfGroupPtr>{sb.Build(/*allow_reject_all=*/true)};
+    }
+  }
   // Always fold ASCII case so probe-only CI collation never drops valid
   // matches.
   StringRuntimeFilterBuilder sb(/*case_insensitive=*/true);
-  for (size_t i = 0; i < jc.BuildRowCount(); ++i) {
+  for (size_t i = 0; i < bn; ++i) {
     RETURN_IF_FAIL(PollCancel(ctx, i));
-    auto key = FilterKey(jc, i, bcol);
-    if (!key) {
+    std::string_view sv;
+    const FilterCellKind kind = ReadFilterStringCell(jc, layout, i, bcol, &sv);
+    if (kind == FilterCellKind::kMissing) {
       return std::optional<RfGroupPtr>{std::nullopt};
     }
-    const Value& v = *key;
-    if (v.IsNull()) {
+    if (kind == FilterCellKind::kNull) {
       sb.ObserveNull();
-    } else if (v.type != ValueType::kVarChar) {
-      return std::optional<RfGroupPtr>{std::nullopt};
     } else {
-      sb.Observe(v.value.varchar_value);
+      sb.Observe(sv);
     }
   }
   RfGroupPtr exact_or_bloom = sb.Build(/*allow_reject_all=*/true);
@@ -7227,18 +7753,16 @@ StatusOr<std::optional<RfGroupPtr>> BuildStringRuntimeFilter(
   if (bb == nullptr) {
     return std::optional<RfGroupPtr>{nullptr};
   }
-  for (size_t i = 0; i < jc.BuildRowCount(); ++i) {
+  for (size_t i = 0; i < bn; ++i) {
     RETURN_IF_FAIL(PollCancel(ctx, i));
-    auto key = FilterKey(jc, i, bcol);
-    if (!key) {
+    std::string_view sv;
+    const FilterCellKind kind = ReadFilterStringCell(jc, layout, i, bcol, &sv);
+    if (kind == FilterCellKind::kMissing) {
       return std::optional<RfGroupPtr>{std::nullopt};
     }
-    if (!key->IsNull()) {
-      if (key->type != ValueType::kVarChar) {
-        return std::optional<RfGroupPtr>{std::nullopt};
-      }
+    if (kind == FilterCellKind::kValue) {
       bb->InsertHash(BlockedBloomRuntimeFilter::HashBytesKey(
-          key->value.varchar_value, /*case_insensitive=*/true));
+          sv, /*case_insensitive=*/true));
     }
   }
   if (!bb->FinalizeOrDisable(
@@ -7364,52 +7888,333 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
     auto target_of = [&](const auto& b) -> const auto& {
       return b.probe_target ? b.probe_target : spec.runtime_filter_probe_target;
     };
-    for (const auto& b : spec.runtime_filter_bindings) {
+    const size_t bn = jc.BuildRowCount();
+    const bool use_rows = !jc.build_rows.empty();
+    const ooc::TupleRowLayout* layout =
+        (!use_rows && jc.build_tuples && jc.build_tuple_ptrs.size() >= bn)
+            ? &jc.build_tuples->Layout()
+            : nullptr;
+    const bool direct_supported = use_rows || layout != nullptr || bn == 0;
+    struct BindingPlan {
+      size_t orig_idx{0};
+      slot_t bcol{0};
+      bool is_varchar{false};
+      bool direct_tuple_int{false};
+      size_t tuple_offset{0};
+      ValueType tuple_type{ValueType::kNull};
+      bool ok{true};
+      ValueType ct{ValueType::kNull};
+      bool saw_null{false};
+      RuntimeFilterBuilder int_builder{
+          RuntimeFilterBuilder::kMaxJoinTrackedKeys};
+      RfGroupPtr rf;
+      ValueType eff{ValueType::kNull};
+    };
+    std::vector<BindingPlan> plans;
+    plans.reserve(spec.runtime_filter_bindings.size());
+    std::vector<size_t> int_plan_indices;
+    for (size_t bi = 0; bi < spec.runtime_filter_bindings.size(); ++bi) {
+      const auto& b = spec.runtime_filter_bindings[bi];
       const auto& target = target_of(b);
       if (b.key_index >= build_cols.size() || !target) {
         continue;
       }
-      const slot_t bcol = build_cols[b.key_index];
-      if (b.probe_type == ValueType::kVarChar) {
-        ASSIGN_OR_RETURN(std::optional<RfGroupPtr>, rf_opt,
-                         BuildStringRuntimeFilter(ctx, jc, bcol));
-        if (rf_opt && *rf_opt && !(*rf_opt)->empty() &&
-            target->AttachRuntimeFilter(*rf_opt, b.probe_leaf_col,
+      BindingPlan bp;
+      bp.orig_idx = bi;
+      bp.bcol = build_cols[b.key_index];
+      bp.is_varchar = b.probe_type == ValueType::kVarChar;
+      if (!bp.is_varchar) {
+        if (!direct_supported) {
+          bp.ok = false;
+        } else if (layout != nullptr && bn > 0) {
+          if (bp.bcol >= layout->ColumnCount() ||
+              layout->IsUnsignedAt(bp.bcol)) {
+            bp.ok = false;
+          } else {
+            const ValueType lt = layout->TypeAt(bp.bcol);
+            bp.tuple_offset = layout->OffsetAt(bp.bcol);
+            bp.tuple_type = lt;
+            bp.direct_tuple_int = IsIntOrDate(lt);
+          }
+        }
+        int_plan_indices.push_back(plans.size());
+      }
+      plans.push_back(std::move(bp));
+    }
+    const size_t dop = (ctx != nullptr && ctx->permitted_dop > 1)
+                           ? ParallelWorkerCount(ctx->permitted_dop)
+                           : 1;
+    // Single-pass typed extraction across all INT/DATE bindings. When the build
+    // is large enough and the query grant admits the per-worker scratch buffers
+    // (or is unlimited), extract in parallel; otherwise use a bounded 4096-key
+    // batch buffer per binding to keep extra scratch memory O(1) per binding.
+    if (!int_plan_indices.empty() && bn > 0 && direct_supported) {
+      const size_t n_int = int_plan_indices.size();
+      const bool within_tracked =
+          bn <= RuntimeFilterBuilder::kMaxJoinTrackedKeys / n_int;
+      const size_t max_scratch =
+          within_tracked ? (n_int * bn * sizeof(int64_t)) : SIZE_MAX;
+      size_t extract_workers = (dop > 1 && bn >= 8192 && within_tracked)
+                                   ? std::min(dop, bn / 2048)
+                                   : 1;
+      bool charged_scratch = false;
+      if (extract_workers > 1 && ctx != nullptr && !ctx->grant.Unlimited()) {
+        if (max_scratch != SIZE_MAX && ctx->grant.TryConsume(max_scratch)) {
+          charged_scratch = true;
+        } else {
+          extract_workers = 1;
+        }
+      }
+      const ScopeExit release_scratch([&]() {
+        if (charged_scratch) {
+          ctx->grant.ReleaseConsumed(max_scratch);
+        }
+      });
+      if (extract_workers == 1) {
+        constexpr size_t kBatch = 4096;
+        struct SerialBuf {
+          std::vector<int64_t> keys;
+        };
+        std::vector<SerialBuf> bufs(n_int);
+        for (size_t k = 0; k < n_int; ++k) {
+          if (plans[int_plan_indices[k]].ok) {
+            bufs[k].keys.reserve(std::min(bn, kBatch));
+          }
+        }
+        auto flush_one = [&](size_t k) {
+          if (!bufs[k].keys.empty()) {
+            plans[int_plan_indices[k]].int_builder.Observe(bufs[k].keys);
+            bufs[k].keys.clear();
+          }
+        };
+        for (size_t i = 0; i < bn; ++i) {
+          RETURN_IF_FAIL(PollCancel(ctx, i));
+          const uint8_t* trow =
+              layout != nullptr ? jc.build_tuple_ptrs[i] : nullptr;
+          const Row* rrow = layout == nullptr ? &jc.build_rows[i] : nullptr;
+          for (size_t k = 0; k < n_int; ++k) {
+            BindingPlan& bp = plans[int_plan_indices[k]];
+            if (!bp.ok) continue;
+            if (bp.direct_tuple_int) {
+              if (ooc::TupleRowLayout::IsNullBit(trow, bp.bcol)) {
+                bp.saw_null = true;
+              } else {
+                int64_t v = 0;
+                std::memcpy(&v, trow + bp.tuple_offset, sizeof(v));
+                bp.ct = bp.tuple_type;
+                bufs[k].keys.push_back(v);
+                if (bufs[k].keys.size() == kBatch) flush_one(k);
+              }
+            } else if (layout != nullptr) {
+              if (ooc::TupleRowLayout::IsNullBit(trow, bp.bcol)) {
+                bp.saw_null = true;
+              } else {
+                bp.ok = false;
+                bufs[k].keys.clear();
+              }
+            } else if (bp.bcol >= rrow->Count()) {
+              bp.ok = false;
+              bufs[k].keys.clear();
+            } else {
+              const Value& v = (*rrow)[bp.bcol];
+              if (v.IsNull()) {
+                bp.saw_null = true;
+              } else if (v.IsUnsigned() || !IsIntOrDate(v.type) ||
+                         (bp.ct != ValueType::kNull && v.type != bp.ct)) {
+                bp.ok = false;
+                bufs[k].keys.clear();
+              } else {
+                bp.ct = v.type;
+                bufs[k].keys.push_back(v.value.int_value);
+                if (bufs[k].keys.size() == kBatch) flush_one(k);
+              }
+            }
+          }
+        }
+        for (size_t k = 0; k < n_int; ++k) {
+          BindingPlan& bp = plans[int_plan_indices[k]];
+          if (!bp.ok) continue;
+          const ValueType probe_t =
+              spec.runtime_filter_bindings[bp.orig_idx].probe_type;
+          if (bp.ct != ValueType::kNull && bp.ct != probe_t) {
+            bp.ok = false;
+            continue;
+          }
+          if (bp.saw_null) bp.int_builder.ObserveNull();
+          flush_one(k);
+        }
+      } else {
+        struct LocalIntCol {
+          std::vector<int64_t> keys;
+          ValueType ct{ValueType::kNull};
+          bool ok{true};
+          bool saw_null{false};
+        };
+        struct alignas(64) ExtractWorker {
+          std::vector<LocalIntCol> cols;
+          Status status{Status::kSuccess};
+        };
+        std::vector<ExtractWorker> eworkers(extract_workers);
+        const size_t stride =
+            (bn / extract_workers) + (bn % extract_workers != 0);
+        const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+        RETURN_IF_FAIL(RunParallelTasks(extract_workers, [&](size_t wi) {
+          Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
+          ExtractWorker& ew = eworkers[wi];
+          const size_t begin = wi * stride;
+          const size_t end = std::min(bn, begin + stride);
+          if (begin >= end) return;
+          ew.status = RunAllocSafe([&]() -> Status {
+            ew.cols.resize(n_int);
+            const size_t count = end - begin;
+            for (size_t k = 0; k < n_int; ++k) {
+              const BindingPlan& bp = plans[int_plan_indices[k]];
+              ew.cols[k].ok = bp.ok;
+              if (bp.ok) {
+                ew.cols[k].keys.reserve(count);
+              }
+            }
+            for (size_t i = begin; i < end; ++i) {
+              RETURN_IF_FAIL(PollCancel(ctx, i));
+              const uint8_t* trow =
+                  layout != nullptr ? jc.build_tuple_ptrs[i] : nullptr;
+              const Row* rrow = layout == nullptr ? &jc.build_rows[i] : nullptr;
+              for (size_t k = 0; k < n_int; ++k) {
+                LocalIntCol& lc = ew.cols[k];
+                if (!lc.ok) continue;
+                const BindingPlan& bp = plans[int_plan_indices[k]];
+                if (bp.direct_tuple_int) {
+                  if (ooc::TupleRowLayout::IsNullBit(trow, bp.bcol)) {
+                    lc.saw_null = true;
+                  } else {
+                    int64_t v = 0;
+                    std::memcpy(&v, trow + bp.tuple_offset, sizeof(v));
+                    lc.ct = bp.tuple_type;
+                    lc.keys.push_back(v);
+                  }
+                } else if (layout != nullptr) {
+                  if (ooc::TupleRowLayout::IsNullBit(trow, bp.bcol)) {
+                    lc.saw_null = true;
+                  } else {
+                    lc.ok = false;
+                    lc.keys.clear();
+                  }
+                } else if (bp.bcol >= rrow->Count()) {
+                  lc.ok = false;
+                  lc.keys.clear();
+                } else {
+                  const Value& v = (*rrow)[bp.bcol];
+                  if (v.IsNull()) {
+                    lc.saw_null = true;
+                  } else if (v.IsUnsigned() || !IsIntOrDate(v.type) ||
+                             (lc.ct != ValueType::kNull && v.type != lc.ct)) {
+                    lc.ok = false;
+                    lc.keys.clear();
+                  } else {
+                    lc.ct = v.type;
+                    lc.keys.push_back(v.value.int_value);
+                  }
+                }
+              }
+            }
+            return Status::kSuccess;
+          });
+        }));
+        for (const ExtractWorker& ew : eworkers) {
+          RETURN_IF_FAIL(ew.status);
+        }
+        for (size_t k = 0; k < n_int; ++k) {
+          BindingPlan& bp = plans[int_plan_indices[k]];
+          if (!bp.ok) continue;
+          size_t total_k = 0;
+          for (const ExtractWorker& ew : eworkers) {
+            if (ew.cols.empty()) continue;
+            const LocalIntCol& lc = ew.cols[k];
+            if (!lc.ok) {
+              bp.ok = false;
+              break;
+            }
+            if (lc.ct != ValueType::kNull) {
+              if (bp.ct != ValueType::kNull && bp.ct != lc.ct) {
+                bp.ok = false;
+                break;
+              }
+              bp.ct = lc.ct;
+            }
+            bp.saw_null |= lc.saw_null;
+            total_k += lc.keys.size();
+          }
+          if (!bp.ok) continue;
+          const ValueType probe_t =
+              spec.runtime_filter_bindings[bp.orig_idx].probe_type;
+          if (bp.ct != ValueType::kNull && bp.ct != probe_t) {
+            bp.ok = false;
+            continue;
+          }
+          if (bp.saw_null) {
+            bp.int_builder.ObserveNull();
+          }
+          bp.int_builder.Reserve(total_k);
+          for (ExtractWorker& ew : eworkers) {
+            if (ew.cols.empty() || ew.cols[k].keys.empty()) continue;
+            bp.int_builder.Observe(ew.cols[k].keys);
+            std::vector<int64_t>().swap(ew.cols[k].keys);
+          }
+        }
+      }
+    }
+    std::vector<Status> build_statuses(plans.size(), Status::kSuccess);
+    const int64_t build_deadline_ns = Transaction::ThreadStatementDeadlineNs();
+    auto build_one = [&](size_t pi) {
+      Transaction::ScopedThreadStatementDeadline guard(build_deadline_ns);
+      BindingPlan& bp = plans[pi];
+      const auto& b = spec.runtime_filter_bindings[bp.orig_idx];
+      if (bp.is_varchar) {
+        auto rf_or = BuildStringRuntimeFilter(ctx, jc, bp.bcol);
+        if (!rf_or.HasValue()) {
+          build_statuses[pi] = rf_or.GetStatus();
+          return;
+        }
+        if (rf_or.Value().has_value()) {
+          bp.rf = std::move(*rf_or.Value());
+        }
+        bp.eff = ValueType::kVarChar;
+        return;
+      }
+      bp.eff = bp.ct != ValueType::kNull ? bp.ct : b.probe_type;
+      if (bp.ok && (bp.ct == ValueType::kNull || bp.eff == b.probe_type)) {
+        bp.rf = bp.int_builder.Build(/*allow_reject_all=*/true);
+      }
+    };
+    if (plans.size() >= 2 && bn >= 4096 && dop > 1) {
+      RETURN_IF_FAIL(RunParallelTasks(plans.size(), build_one));
+    } else {
+      for (size_t pi = 0; pi < plans.size(); ++pi) {
+        build_one(pi);
+      }
+    }
+    for (const Status& st : build_statuses) {
+      RETURN_IF_FAIL(st);
+    }
+    for (BindingPlan& bp : plans) {
+      const auto& b = spec.runtime_filter_bindings[bp.orig_idx];
+      const auto& target = target_of(b);
+      if (bp.is_varchar) {
+        if (bp.rf && !bp.rf->empty() &&
+            target->AttachRuntimeFilter(bp.rf, b.probe_leaf_col,
                                         ValueType::kVarChar)) {
           target->AttributeRuntimeFilterWriter(spec.join_resource_id);
-          record(*rf_opt, (*rf_opt)->Describe());
+          record(bp.rf, bp.rf->Describe());
         }
-        continue;
-      }
-      RuntimeFilterBuilder cb(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
-      cb.Reserve(jc.BuildRowCount());
-      ValueType ct = ValueType::kNull;
-      bool ok = true;
-      for (size_t i = 0; i < jc.BuildRowCount() && ok; ++i) {
-        RETURN_IF_FAIL(PollCancel(ctx, i));
-        auto key = FilterKey(jc, i, bcol);
-        if (!key ||
-            (!key->IsNull() && (key->IsUnsigned() || !IsIntOrDate(key->type) ||
-                                (ct != ValueType::kNull && key->type != ct)))) {
-          ok = false;
-        } else if (key->IsNull()) {
-          cb.ObserveNull();
-        } else {
-          ct = key->type;
-          cb.Observe(key->value.int_value);
+      } else if (bp.rf && !bp.rf->empty() &&
+                 (bp.rf->RejectsAll() || IsIntOrDate(bp.eff))) {
+        if (IsIntOrDate(bp.eff) && !bp.rf->RejectsAll() &&
+            enable_dynamic_bypass) {
+          bp.rf->EnableDynamicBypass();
         }
-      }
-      const ValueType eff = ct != ValueType::kNull ? ct : b.probe_type;
-      RfGroupPtr rf = (ok && (ct == ValueType::kNull || eff == b.probe_type))
-                          ? cb.Build(/*allow_reject_all=*/true)
-                          : nullptr;
-      if (rf && !rf->empty() && (rf->RejectsAll() || IsIntOrDate(eff))) {
-        if (IsIntOrDate(eff) && !rf->RejectsAll() && enable_dynamic_bypass) {
-          rf->EnableDynamicBypass();
-        }
-        if (target->AttachRuntimeFilter(rf, b.probe_leaf_col, eff)) {
+        if (target->AttachRuntimeFilter(bp.rf, b.probe_leaf_col, bp.eff)) {
           target->AttributeRuntimeFilterWriter(spec.join_resource_id);
-          record(rf, rf->Describe());
+          record(bp.rf, bp.rf->Describe());
         }
       }
     }
@@ -7444,17 +8249,16 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
       if (t_cols.size() >= 2) {
         StringRuntimeFilterBuilder tb(/*case_insensitive=*/false);
         std::string buf;
-        bool ok = true;
-        for (size_t i = 0; i < jc.BuildRowCount() && ok; ++i) {
+        bool ok = direct_supported;
+        for (size_t i = 0; i < bn && ok; ++i) {
           RETURN_IF_FAIL(PollCancel(ctx, i));
           buf.clear();
           bool any_null = false;
           for (const auto& b : spec.runtime_filter_bindings) {
             if (ok && b.key_index < build_cols.size() && !any_null) {
-              const slot_t bcol = build_cols[b.key_index];
-              auto key = FilterKey(jc, i, bcol);
-              ok = key &&
-                   AppendTupleKeyValue(*key, b.probe_type, &buf, &any_null);
+              ok = AppendFilterCellToTupleKey(jc, layout, i,
+                                              build_cols[b.key_index],
+                                              b.probe_type, &buf, &any_null);
             }
           }
           if (ok) {
@@ -7472,16 +8276,15 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
                                         /*split_block=*/true)
                                   : nullptr;
           if (bb != nullptr) {
-            for (size_t i = 0; i < jc.BuildRowCount() && ok; ++i) {
+            for (size_t i = 0; i < bn && ok; ++i) {
               RETURN_IF_FAIL(PollCancel(ctx, i));
               buf.clear();
               bool any_null = false;
               for (const auto& b : spec.runtime_filter_bindings) {
                 if (ok && b.key_index < build_cols.size() && !any_null) {
-                  const slot_t bcol = build_cols[b.key_index];
-                  auto key = FilterKey(jc, i, bcol);
-                  ok = key &&
-                       AppendTupleKeyValue(*key, b.probe_type, &buf, &any_null);
+                  ok = AppendFilterCellToTupleKey(
+                      jc, layout, i, build_cols[b.key_index], b.probe_type,
+                      &buf, &any_null);
                 }
               }
               if (ok && !any_null) {
@@ -7964,6 +8767,23 @@ Status PipelineJoinHashIndex::BuildIntegers(
         ScanPart& p = parts[w];
         const size_t begin = w * stride;
         const size_t end = std::min(n, begin + stride);
+        if (flat_keys != nullptr) {
+          if (begin < end) {
+            int64_t lo = flat_keys[begin];
+            int64_t hi = lo;
+            for (size_t r = begin + 1; r < end; ++r) {
+              const int64_t k = flat_keys[r];
+              lo = std::min(lo, k);
+              hi = std::max(hi, k);
+            }
+            p.saw_valid = true;
+            p.min_k = lo;
+            p.max_k = hi;
+            p.first_row = static_cast<uint32_t>(begin);
+            p.non_null_count = end - begin;
+          }
+          return;
+        }
         for (size_t r = begin; r < end; ++r) {
           if (const Status st = PollCancel(ctx, r); !st.ok()) {
             p.status = st;
@@ -8123,19 +8943,33 @@ Status PipelineJoinHashIndex::BuildIntegers(
         if (rf_builder != nullptr) {
           if (saw_null) rf_builder->ObserveNull();
           rf_builder->Reserve(occupied_slots_);
+          std::array<int64_t, 4096> rf_buf;
+          size_t rf_n = 0;
           for (size_t wi = 0; wi < words; ++wi) {
             RETURN_IF_FAIL(PollCancel(ctx, wi, 1023U));
             uint64_t w = direct_bits_[wi];
             while (w != 0) {
               const uint64_t off = (static_cast<uint64_t>(wi) << 6) +
                                    static_cast<uint64_t>(std::countr_zero(w));
-              RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
-                rf_builder->Observe(
-                    static_cast<int64_t>(static_cast<uint64_t>(min_k) + off));
-                return Status::kSuccess;
-              }));
+              rf_buf[rf_n++] =
+                  static_cast<int64_t>(static_cast<uint64_t>(min_k) + off);
+              if (rf_n == rf_buf.size()) {
+                RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+                  rf_builder->Observe(
+                      std::span<const int64_t>(rf_buf.data(), rf_n));
+                  return Status::kSuccess;
+                }));
+                rf_n = 0;
+              }
               w &= w - 1;
             }
+          }
+          if (rf_n > 0) {
+            RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+              rf_builder->Observe(
+                  std::span<const int64_t>(rf_buf.data(), rf_n));
+              return Status::kSuccess;
+            }));
           }
         }
       } else {
@@ -8180,45 +9014,12 @@ Status PipelineJoinHashIndex::BuildIntegers(
               occupied_slots_ += p.occupied;
             }
           } else {
-            RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
-              ArrPart& p = parts[w];
-              const size_t begin = w * stride;
-              const size_t end = std::min(n, begin + stride);
-              for (size_t r = begin; r < end; ++r) {
-                if (const Status st = PollCancel(ctx, r); !st.ok()) {
-                  p.status = st;
-                  return;
-                }
-                auto key = key_at(r);
-                if (!key) continue;
-                const auto off = static_cast<size_t>(
-                    static_cast<uint64_t>(*key) - static_cast<uint64_t>(min_k));
-                std::atomic_ref<uint32_t> head(direct_heads_[off]);
-                uint32_t expected = kDirectNil;
-                if (head.compare_exchange_strong(expected,
-                                                 static_cast<uint32_t>(r),
-                                                 std::memory_order_relaxed)) {
-                  ++p.occupied;
-                } else {
-                  p.saw_dup = true;
-                  return;
-                }
-              }
-            }));
-            bool any_dup = false;
-            for (const ArrPart& p : parts) {
-              RETURN_IF_FAIL(p.status);
-              any_dup |= p.saw_dup;
-              occupied_slots_ += p.occupied;
-            }
-            if (any_dup) {
-              unique_keys_ = false;
-              occupied_slots_ = 0;
-              std::fill(direct_heads_.begin(), direct_heads_.end(), kDirectNil);
-              RETURN_IF_FAIL(RunAllocSafe([&] { entries_.resize(n); }));
-              for (ArrPart& p : parts) {
-                p = ArrPart{};
-              }
+            // By pigeonhole principle, duplicates are guaranteed whenever
+            // non_null_count > span; skip the optimistic CAS pass and head
+            // reset.
+            bool any_dup = non_null_count > span;
+            const bool ran_cas_pass = !any_dup;
+            if (ran_cas_pass) {
               RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
                 ArrPart& p = parts[w];
                 const size_t begin = w * stride;
@@ -8228,26 +9029,216 @@ Status PipelineJoinHashIndex::BuildIntegers(
                     p.status = st;
                     return;
                   }
-                  auto key = key_at(r);
-                  if (!key) continue;
-                  const auto off =
-                      static_cast<size_t>(static_cast<uint64_t>(*key) -
-                                          static_cast<uint64_t>(min_k));
-                  std::atomic_ref<uint32_t> head(direct_heads_[off]);
-                  const uint32_t prev = head.exchange(
-                      static_cast<uint32_t>(r), std::memory_order_relaxed);
-                  if (prev == kDirectNil) {
-                    ++p.occupied;
-                    entries_[r] = Entry{.row = r, .next = kNil};
+                  int64_t k = 0;
+                  if (flat_keys != nullptr) {
+                    k = flat_keys[r];
                   } else {
-                    entries_[r] =
-                        Entry{.row = r, .next = static_cast<size_t>(prev)};
+                    auto key = key_at(r);
+                    if (!key) continue;
+                    k = *key;
+                  }
+                  const auto off = static_cast<size_t>(
+                      static_cast<uint64_t>(k) - static_cast<uint64_t>(min_k));
+                  std::atomic_ref<uint32_t> head(direct_heads_[off]);
+                  uint32_t expected = kDirectNil;
+                  if (head.compare_exchange_strong(expected,
+                                                   static_cast<uint32_t>(r),
+                                                   std::memory_order_relaxed)) {
+                    ++p.occupied;
+                  } else {
+                    p.saw_dup = true;
+                    return;
                   }
                 }
               }));
               for (const ArrPart& p : parts) {
                 RETURN_IF_FAIL(p.status);
+                any_dup |= p.saw_dup;
                 occupied_slots_ += p.occupied;
+              }
+            }
+            if (any_dup) {
+              unique_keys_ = false;
+              occupied_slots_ = 0;
+              if (ran_cas_pass) {
+                if (span >= 65536) {
+                  const size_t hstride =
+                      (span / direct_workers) + (span % direct_workers != 0);
+                  RETURN_IF_FAIL(
+                      RunParallelTasks(direct_workers, [&](size_t w) {
+                        const size_t lo = w * hstride;
+                        const size_t hi = std::min(span, lo + hstride);
+                        if (lo < hi) {
+                          std::fill_n(direct_heads_.data() + lo, hi - lo,
+                                      kDirectNil);
+                        }
+                      }));
+                } else {
+                  std::fill(direct_heads_.begin(), direct_heads_.end(),
+                            kDirectNil);
+                }
+              }
+              RETURN_IF_FAIL(RunAllocSafe([&] { entries_.resize(n); }));
+              // Partition [0, span) into disjoint cache-line-aligned (16 x u32)
+              // ranges so each worker links direct_heads_ with plain writes and
+              // zero atomic exchange contention on hot duplicate keys.
+              constexpr size_t kMaxDirParts = 64;
+              constexpr size_t kLineElems = 16;
+              struct DirWriter {
+                std::array<size_t, kMaxDirParts> cursor{}, end{};
+                Status status{Status::kSuccess};
+              };
+              const size_t dir_bytes = direct_workers * sizeof(DirWriter);
+              if (ctx == nullptr || ctx->grant.TryConsume(dir_bytes)) {
+                ScopeExit release_dir([&] {
+                  if (ctx != nullptr) ctx->grant.ReleaseConsumed(dir_bytes);
+                });
+                const size_t part_span = std::max<size_t>(
+                    kLineElems,
+                    std::bit_ceil((span + kMaxDirParts - 1U) / kMaxDirParts));
+                const unsigned pshift =
+                    static_cast<unsigned>(std::countr_zero(part_span));
+                const size_t nparts = (span + part_span - 1U) >> pshift;
+                std::vector<DirWriter> dwriters;
+                RETURN_IF_FAIL(
+                    RunAllocSafe([&] { dwriters.resize(direct_workers); }));
+                const int64_t dir_deadline_ns =
+                    Transaction::ThreadStatementDeadlineNs();
+                RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
+                  Transaction::ScopedThreadStatementDeadline guard(
+                      dir_deadline_ns);
+                  DirWriter& dw = dwriters[w];
+                  const size_t begin = w * stride;
+                  const size_t end = std::min(n, begin + stride);
+                  for (size_t r = begin; r < end; ++r) {
+                    if (const Status st = PollCancel(ctx, r); !st.ok()) {
+                      dw.status = st;
+                      return;
+                    }
+                    int64_t k = 0;
+                    if (flat_keys != nullptr) {
+                      k = flat_keys[r];
+                    } else {
+                      auto key = key_at(r);
+                      if (!key) {
+                        entries_[r].next = kNil;
+                        continue;
+                      }
+                      k = *key;
+                    }
+                    const auto off =
+                        static_cast<size_t>(static_cast<uint64_t>(k) -
+                                            static_cast<uint64_t>(min_k));
+                    const size_t p = off >> pshift;
+                    entries_[r].next = p;
+                    ++dw.end[p];
+                  }
+                }));
+                for (const DirWriter& dw : dwriters) {
+                  RETURN_IF_FAIL(dw.status);
+                }
+                std::array<size_t, kMaxDirParts + 1> pbase{};
+                for (size_t p = 0; p < nparts; ++p) {
+                  size_t end = pbase[p];
+                  for (DirWriter& dw : dwriters) {
+                    dw.cursor[p] = end;
+                    end += dw.end[p];
+                  }
+                  pbase[p + 1] = end;
+                }
+                RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
+                  Transaction::ScopedThreadStatementDeadline guard(
+                      dir_deadline_ns);
+                  DirWriter& dw = dwriters[w];
+                  const size_t begin = w * stride;
+                  const size_t end = std::min(n, begin + stride);
+                  for (size_t r = begin; r < end; ++r) {
+                    if (const Status st = PollCancel(ctx, r); !st.ok()) {
+                      dw.status = st;
+                      return;
+                    }
+                    const size_t p = entries_[r].next;
+                    if (p == kNil) continue;
+                    entries_[dw.cursor[p]++].row = r;
+                  }
+                }));
+                for (const DirWriter& dw : dwriters) {
+                  RETURN_IF_FAIL(dw.status);
+                }
+                std::array<size_t, kMaxDirParts> part_occ{};
+                std::atomic<size_t> next_p{0};
+                RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
+                  Transaction::ScopedThreadStatementDeadline guard(
+                      dir_deadline_ns);
+                  DirWriter& dw = dwriters[w];
+                  for (;;) {
+                    const size_t p =
+                        next_p.fetch_add(1, std::memory_order_relaxed);
+                    if (p >= nparts) return;
+                    size_t occ = 0;
+                    for (size_t i = pbase[p]; i < pbase[p + 1]; ++i) {
+                      if (const Status st = PollCancel(ctx, i); !st.ok()) {
+                        dw.status = st;
+                        return;
+                      }
+                      const size_t r = entries_[i].row;
+                      const int64_t k =
+                          flat_keys != nullptr ? flat_keys[r] : *key_at(r);
+                      const auto off =
+                          static_cast<size_t>(static_cast<uint64_t>(k) -
+                                              static_cast<uint64_t>(min_k));
+                      const uint32_t prev = direct_heads_[off];
+                      if (prev == kDirectNil) {
+                        ++occ;
+                        entries_[i].next = kNil;
+                      } else {
+                        entries_[i].next = static_cast<size_t>(prev);
+                      }
+                      direct_heads_[off] = static_cast<uint32_t>(i);
+                    }
+                    part_occ[p] = occ;
+                  }
+                }));
+                for (const DirWriter& dw : dwriters) {
+                  RETURN_IF_FAIL(dw.status);
+                }
+                for (size_t p = 0; p < nparts; ++p) {
+                  occupied_slots_ += part_occ[p];
+                }
+              } else {
+                for (ArrPart& p : parts) {
+                  p = ArrPart{};
+                }
+                RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
+                  ArrPart& p = parts[w];
+                  const size_t begin = w * stride;
+                  const size_t end = std::min(n, begin + stride);
+                  for (size_t r = begin; r < end; ++r) {
+                    if (const Status st = PollCancel(ctx, r); !st.ok()) {
+                      p.status = st;
+                      return;
+                    }
+                    auto key = key_at(r);
+                    if (!key) continue;
+                    const auto off =
+                        static_cast<size_t>(static_cast<uint64_t>(*key) -
+                                            static_cast<uint64_t>(min_k));
+                    std::atomic_ref<uint32_t> head(direct_heads_[off]);
+                    const uint32_t prev = head.exchange(
+                        static_cast<uint32_t>(r), std::memory_order_relaxed);
+                    if (prev == kDirectNil) {
+                      ++p.occupied;
+                      entries_[r] = Entry{.row = r, .next = kNil};
+                    } else {
+                      entries_[r] =
+                          Entry{.row = r, .next = static_cast<size_t>(prev)};
+                    }
+                  }
+                }));
+                for (const ArrPart& p : parts) {
+                  RETURN_IF_FAIL(p.status);
+                  occupied_slots_ += p.occupied;
+                }
               }
             }
           }
@@ -8283,12 +9274,22 @@ Status PipelineJoinHashIndex::BuildIntegers(
         if (rf_builder != nullptr) {
           if (saw_null) rf_builder->ObserveNull();
           rf_builder->Reserve(occupied_slots_);
+          std::array<int64_t, 4096> rf_buf;
+          size_t rf_n = 0;
           for (size_t off = 0; off < span; ++off) {
             RETURN_IF_FAIL(PollCancel(ctx, off, 4095U));
             if (direct_heads_[off] != kDirectNil) {
-              rf_builder->Observe(static_cast<int64_t>(
-                  static_cast<uint64_t>(min_k) + static_cast<uint64_t>(off)));
+              rf_buf[rf_n++] = static_cast<int64_t>(
+                  static_cast<uint64_t>(min_k) + static_cast<uint64_t>(off));
+              if (rf_n == rf_buf.size()) {
+                rf_builder->Observe(
+                    std::span<const int64_t>(rf_buf.data(), rf_n));
+                rf_n = 0;
+              }
             }
+          }
+          if (rf_n > 0) {
+            rf_builder->Observe(std::span<const int64_t>(rf_buf.data(), rf_n));
           }
         }
       }
@@ -8437,11 +9438,21 @@ Status PipelineJoinHashIndex::BuildIntegers(
       }
       if (rf_builder != nullptr) {
         rf_builder->Reserve(occupied_slots_);
+        std::array<int64_t, 4096> rf_buf;
+        size_t rf_n = 0;
         for (size_t s = 0; s < cap; ++s) {
           RETURN_IF_FAIL(PollCancel(ctx, s));
           if (int_slots_[s].head != FlatAoS16Slot::kEmpty) {
-            rf_builder->Observe(int_slots_[s].key);
+            rf_buf[rf_n++] = int_slots_[s].key;
+            if (rf_n == rf_buf.size()) {
+              rf_builder->Observe(
+                  std::span<const int64_t>(rf_buf.data(), rf_n));
+              rf_n = 0;
+            }
           }
+        }
+        if (rf_n > 0) {
+          rf_builder->Observe(std::span<const int64_t>(rf_buf.data(), rf_n));
         }
       }
       return Status::kSuccess;
@@ -8498,6 +9509,16 @@ Status PipelineJoinHashIndex::BuildIntegers(
   RETURN_IF_FAIL(phase([&](size_t w) -> Status {
     auto& ranges = writers[w].ranges;
     const auto end = std::min(n, (w + 1) * stride);
+    if (flat_keys != nullptr) {
+      for (size_t r = w * stride; r < end; ++r) {
+        RETURN_IF_FAIL(PollCancel(ctx, r));
+        const auto p =
+            HashSpec::Bucket(HashInt64(flat_keys[r]), mask_) >> shift;
+        entries_[r].next = p;
+        ++ranges[p].end;
+      }
+      return Status::kSuccess;
+    }
     for (size_t r = w * stride; r < end; ++r) {
       RETURN_IF_FAIL(PollCancel(ctx, r));
       auto key = key_at(r);
@@ -8637,11 +9658,20 @@ Status PipelineJoinHashIndex::BuildIntegers(
   if (rf_builder != nullptr) {
     if (base.back() != n) rf_builder->ObserveNull();
     rf_builder->Reserve(occupied_slots_);
+    std::array<int64_t, 4096> rf_buf;
+    size_t rf_n = 0;
     for (size_t s = 0; s < cap; ++s) {
       RETURN_IF_FAIL(PollCancel(ctx, s));
       if (int_slots_[s].head != FlatAoS16Slot::kEmpty) {
-        rf_builder->Observe(int_slots_[s].key);
+        rf_buf[rf_n++] = int_slots_[s].key;
+        if (rf_n == rf_buf.size()) {
+          rf_builder->Observe(std::span<const int64_t>(rf_buf.data(), rf_n));
+          rf_n = 0;
+        }
       }
+    }
+    if (rf_n > 0) {
+      rf_builder->Observe(std::span<const int64_t>(rf_buf.data(), rf_n));
     }
   }
   return Status::kSuccess;
@@ -11479,7 +12509,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     const size_t parallel_dop = (ctx != nullptr && ctx->permitted_dop > 1)
                                     ? ParallelWorkerCount(ctx->permitted_dop)
                                     : 1;
-    const bool parallel_build = !small_rf && bn >= 65536 && parallel_dop > 1;
+    const bool parallel_build = !small_rf && bn >= 8192 && parallel_dop > 1;
     RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
         btile, bcols[0], parallel_build ? parallel_dop : 1,
         collect_rf ? &rf_builder : nullptr, ctx, existence_only,
@@ -11517,7 +12547,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                                   : 1;
   const bool dedup_existence = IsExistenceDedupEligible(spec);
   if (jc.key_mode == KeyMode::kInt64 && !small_rf && !jc.any_null_safe &&
-      bcols.size() == 1 && jc.build_rows.size() >= 65536 && parallel_dop > 1) {
+      bcols.size() == 1 && jc.build_rows.size() >= 8192 && parallel_dop > 1) {
     const bool existence_only = dedup_existence && ProbeCols(spec).size() == 1;
     RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
         jc.build_rows, bcols[0], parallel_dop,
