@@ -136,6 +136,41 @@ bool IsNullPreservingInjective(const Expression& e, const Schema& sc,
       return IsNullPreservingInjective(other, sc, target_off, col_type,
                                        depth + 1);
     }
+    case TypeTag::kFunctionCallExp: {
+      if (col_type != ValueType::kInt64) {
+        return false;
+      }
+      const auto& fn = e->AsFunctionCallExpression();
+      const ScalarFunctionId id = fn.FuncId();
+      if (id == ScalarFunctionId::kSafeNegate) {
+        return fn.Args().size() == 1 &&
+               IsNullPreservingInjective(fn.Args()[0], sc, target_off, col_type,
+                                         depth + 1);
+      }
+      if (id != ScalarFunctionId::kSafeAdd &&
+          id != ScalarFunctionId::kSafeSubtract &&
+          id != ScalarFunctionId::kSafeMultiply) {
+        return false;
+      }
+      if (fn.Args().size() != 2) {
+        return false;
+      }
+      const Expression& lhs = fn.Args()[0];
+      const Expression& rhs = fn.Args()[1];
+      const bool l_const = lhs && lhs->Type() == TypeTag::kConstantValue;
+      const bool r_const = rhs && rhs->Type() == TypeTag::kConstantValue;
+      if (l_const == r_const) {
+        return false;
+      }
+      const Value& cv = (l_const ? lhs : rhs)->AsConstantValue().GetValue();
+      const Expression& other = l_const ? rhs : lhs;
+      if (cv.IsNull() || cv.type != ValueType::kInt64 ||
+          (id == ScalarFunctionId::kSafeMultiply && cv.value.int_value == 0)) {
+        return false;
+      }
+      return IsNullPreservingInjective(other, sc, target_off, col_type,
+                                       depth + 1);
+    }
     default:
       return false;
   }

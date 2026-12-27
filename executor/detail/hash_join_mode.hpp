@@ -4,6 +4,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
+
+#include "expression/expression.hpp"
+#include "type/column_name.hpp"
 
 namespace tinylamb {
 
@@ -15,6 +19,17 @@ enum class HashJoinMode : uint8_t {
 };
 
 inline constexpr size_t kHashJoinRowBytesEstimate = 128;
+
+// Exact SQL overflow guard for a lifted expression equi-join key whose
+// throwing arithmetic side was rewritten to its non-throwing `SAFE_*` twin.
+struct JoinSafeKeyGuard {
+  bool on_left{false};
+  size_t key_index{0};
+  ColumnName safe_col;
+  std::vector<ColumnName> src_cols;
+  Expression orig_side_expr;
+  bool check_residual_first{false};
+};
 
 }  // namespace tinylamb
 

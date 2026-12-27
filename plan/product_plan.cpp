@@ -1250,15 +1250,26 @@ std::string ProductPlan::ToString() const {
 bool ProductPlan::ContainsParameterSlots() const {
   return left_src_->ContainsParameterSlots() ||
          (right_src_ && right_src_->ContainsParameterSlots()) ||
-         ContainsParameterSlot(residual_note_);
+         ContainsParameterSlot(residual_note_) ||
+         std::ranges::any_of(safe_key_guards_, [](const JoinSafeKeyGuard& g) {
+           return ContainsParameterSlot(g.orig_side_expr);
+         });
 }
 
 bool ProductPlan::InstallParameterSlots(const std::vector<Value>& parameters,
                                         size_t* cursor, Exprs* slots) {
-  return left_src_->InstallParameterSlots(parameters, cursor, slots) &&
-         (!right_src_ ||
-          right_src_->InstallParameterSlots(parameters, cursor, slots)) &&
-         CollectParameterSlots(&residual_note_, slots);
+  if (!left_src_->InstallParameterSlots(parameters, cursor, slots) ||
+      (right_src_ &&
+       !right_src_->InstallParameterSlots(parameters, cursor, slots)) ||
+      !CollectParameterSlots(&residual_note_, slots)) {
+    return false;
+  }
+  for (auto& g : safe_key_guards_) {
+    if (!CollectParameterSlots(&g.orig_side_expr, slots)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace tinylamb

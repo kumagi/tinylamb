@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 
+#include "executor/detail/hash_join_mode.hpp"
 #include "expression/expression.hpp"
 #include "expression/lookup_seek.hpp"
 #include "plan/plan.hpp"
@@ -13,8 +14,6 @@
 
 namespace tinylamb {
 
-// Opaque physical join configuration (translated by relational_factory).
-enum class HashJoinMode : uint8_t;
 enum class JoinKind : uint8_t;
 
 class ExecutorBase;
@@ -182,6 +181,13 @@ class ProductPlan final : public PlanBase {
   [[nodiscard]] bool AllowBuildSideFlip() const noexcept {
     return allow_build_side_flip_;
   }
+  void SetSafeKeyGuards(std::vector<JoinSafeKeyGuard> guards) {
+    safe_key_guards_ = std::move(guards);
+  }
+  [[nodiscard]] const std::vector<JoinSafeKeyGuard>& SafeKeyGuards()
+      const noexcept {
+    return safe_key_guards_;
+  }
   // Supplies canonical BestPlan child cardinalities (e.g. from
   // cardinality_oracle or ce_feedback) for BuildLeft() without marking an
   // explicit build side.
@@ -225,6 +231,7 @@ class ProductPlan final : public PlanBase {
   bool semi_reduction_{false};
   bool prefer_build_left_{false};
   bool allow_build_side_flip_{false};
+  std::vector<JoinSafeKeyGuard> safe_key_guards_;
   std::optional<size_t> left_build_rows_hint_{};
   std::optional<size_t> right_build_rows_hint_{};
   std::optional<LookupSeek> lookup_seek_;

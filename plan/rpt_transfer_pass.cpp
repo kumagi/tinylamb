@@ -458,7 +458,7 @@ struct TransferAnalysis {
         const bool is_merge = node.op == HighOp::kMergeJoin;
         if (!node.Join() || node.inputs.size() != 2 ||
             (!is_merge && !node.resource_id) || node.Join()->lookup ||
-            node.Join()->nested_loop ||
+            node.Join()->nested_loop || !node.Join()->safe_key_guards.empty() ||
             (node.Join()->kind != JoinKind::kInner &&
              node.Join()->kind != JoinKind::kSemi &&
              node.Join()->kind != JoinKind::kAnti &&

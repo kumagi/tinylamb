@@ -740,6 +740,7 @@ void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
                               L1bWaveReoptStats* stats) {
   prod->SetJoinNotes(orig.KeyNullSafe(), orig.ResidualNote());
   prod->SetAllowBuildSideFlip(orig.AllowBuildSideFlip());
+  prod->SetSafeKeyGuards(orig.SafeKeyGuards());
   if (orig.Kind() == JoinKind::kMark) {
     prod->SetMarkMetadata(orig.MarkColumn(), orig.MarkNullAware());
   }
@@ -815,6 +816,7 @@ void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
       (orig.Kind() == JoinKind::kLeftOuter && !want_build_left) ||
       (orig.Kind() == JoinKind::kRightOuter && want_build_left);
   if (mode == HashJoinMode::kInMemory && df_kind_ok &&
+      orig.SafeKeyGuards().empty() &&
       AllJoinKeysNotNullSafe(orig.KeyNullSafe()) &&
       (orig.PrefersDynamicFilter() ||
        (probe_rows >= 256U && build_rows * 4U <= probe_rows))) {
@@ -832,6 +834,7 @@ Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
                                   L1bWaveReoptStats* stats) {
   if (top.Kind() != JoinKind::kInner || top.HasPinnedBuildSide() ||
       top.PrefersBatchNestedLoop() || top.ResidualNote() != nullptr ||
+      !top.SafeKeyGuards().empty() ||
       !AllJoinKeysNotNullSafe(top.KeyNullSafe()) || new_left == nullptr ||
       new_right == nullptr || new_left->NodeKind() != PK::kProduct) {
     return nullptr;
@@ -839,7 +842,7 @@ Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
   const auto& inner = *As<ProductPlan>(new_left.get());
   if (inner.Kind() != JoinKind::kInner || inner.Right() == nullptr ||
       inner.LeftKeys().empty() || inner.PrefersBatchNestedLoop() ||
-      inner.ResidualNote() != nullptr ||
+      inner.ResidualNote() != nullptr || !inner.SafeKeyGuards().empty() ||
       !AllJoinKeysNotNullSafe(inner.KeyNullSafe())) {
     return nullptr;
   }
@@ -2062,6 +2065,7 @@ size_t Importer::Add(const Plan& binding) {
       join->semi_reduction = ins.PrefersSemiReduction();
       join->build_left = ins.BuildLeft();
       join->allow_build_side_flip = ins.AllowBuildSideFlip();
+      join->safe_key_guards = ins.SafeKeyGuards();
       join->left_rows = ins.Left() ? ins.Left()->EmitRowCount() : 1;
       join->right_rows = ins.Right() ? ins.Right()->EmitRowCount() : 1;
       node.attrs = std::move(join);

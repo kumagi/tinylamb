@@ -1786,6 +1786,7 @@ LambEvaluation LambOp::Evaluation(const Schema& input) const {
 // also include lookup keys, which by themselves do not need a payload.
 std::optional<HighRepeat> LambOp::Repeat() const {
   if (op != HighOp::kJoin || !Join() || inputs.size() != 2 || predicate ||
+      !Join()->safe_key_guards.empty() ||
       (Join()->kind != JoinKind::kInner &&
        Join()->kind != JoinKind::kLeftOuter &&
        Join()->kind != JoinKind::kRightOuter &&
@@ -1878,6 +1879,11 @@ bool LambOp::ContainsParameterSlots() const {
       spec && (ContainsParameterSlot(spec->having) ||
                std::ranges::any_of(spec->outputs, has_slot) ||
                std::ranges::any_of(spec->groups, has_slot)))
+    return true;
+  if (const auto& j = Join();
+      j && std::ranges::any_of(j->safe_key_guards, [](const auto& g) {
+        return ContainsParameterSlot(g.orig_side_expr);
+      }))
     return true;
   if (std::ranges::any_of(columns, has_slot)) return true;
   if (std::ranges::any_of(OrderKeys(), has_slot) ||
@@ -4852,7 +4858,8 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
     if (n.op != HighOp::kJoin || n.inputs.size() != 2 || !join ||
         join->lookup.has_value() || join->semi_reduction ||
         join->table != nullptr || join->index != nullptr ||
-        !join->projection.empty() || join->comparison != BinaryOperation{} ||
+        !join->projection.empty() || !join->safe_key_guards.empty() ||
+        join->comparison != BinaryOperation{} ||
         (join->kind != JoinKind::kInner &&
          join->kind != JoinKind::kLeftOuter) ||
         !n.predicate || !n.regions.empty() || n.ContainsParameterSlots() ||
@@ -5321,8 +5328,8 @@ void HighProgram::BindBlockingStages() {
         join != nullptr && !join->allow_build_side_flip &&
         join->dynamic_filter && join->kind == JoinKind::kInner &&
         !join->lookup && !join->nested_loop && !join->semi_reduction &&
-        !node.predicate && node.inputs.size() == 2 &&
-        !node.inputs[0].keys.empty() &&
+        join->safe_key_guards.empty() && !node.predicate &&
+        node.inputs.size() == 2 && !node.inputs[0].keys.empty() &&
         node.inputs[0].keys.size() == node.inputs[1].keys.size() &&
         std::ranges::none_of(join->null_safe, [](bool safe) { return safe; })) {
       auto updated = std::make_shared<HighJoin>(*join);
@@ -8053,6 +8060,18 @@ void HighProgram::Propagate(LambOp& node) {
       return;
     }
     case HighOp::kJoin: {
+      auto mark_guard_srcs = [&](size_t side, std::vector<uint8_t>& req_mask) {
+        const Schema& side_sc = nodes_[node.inputs[side].producer].schema;
+        for (const auto& g : node.Join()->safe_key_guards) {
+          if ((side == 0) != g.on_left) continue;
+          for (const ColumnName& cn : g.src_cols) {
+            if (const auto off = high_detail::ResolveColumnOffset(side_sc, cn);
+                off && *off < req_mask.size()) {
+              req_mask[*off] |= LambColumnDemand::kValue;
+            }
+          }
+        }
+      };
       if (node.HasHashBuild() && node.Join()->OutputsLeftOnly()) {
         const auto& right = node.inputs[1];
         if (node.predicate || !node.regions.empty() ||
@@ -8064,6 +8083,7 @@ void HighProgram::Propagate(LambOp& node) {
         All(in);
         for (auto key : right.keys)
           node.inputs[1].required[key] |= LambColumnDemand::kValue;
+        mark_guard_srcs(1, node.inputs[1].required);
         return;
       }
       if (node.inputs.size() != 2 ||
@@ -8095,6 +8115,8 @@ void HighProgram::Propagate(LambOp& node) {
       for (auto& edge : node.inputs)
         for (auto key : edge.keys)
           edge.required[key] |= LambColumnDemand::kValue;
+      mark_guard_srcs(0, in);
+      mark_guard_srcs(1, right);
       return;
     }
     case HighOp::kFilter:

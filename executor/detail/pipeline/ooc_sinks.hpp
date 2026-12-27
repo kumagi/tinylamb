@@ -1188,6 +1188,15 @@ struct OocHashJoinSpec {
   // whenever the build side spills via Grace partitioning.
   bool preserve_probe_order{false};
   size_t partition_count_hint{0};
+  struct SafeKeyGuard {
+    bool on_left{false};
+    size_t key_index{0};
+    slot_t safe_slot{0};
+    std::vector<slot_t> src_slots;
+    Expression orig_side_expr;
+    bool check_residual_first{false};
+  };
+  std::vector<SafeKeyGuard> safe_key_guards;
 };
 
 struct OocBuildSpillBucket {
@@ -1367,6 +1376,14 @@ struct OocHashJoinContext {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> semi_domain_guard;
   std::optional<QueryMemoryGrant::LocalBatchCache> semi_domain_grant_cache;
   mutable std::mutex materialize_mu;
+  struct SafeKeyOverflowRecord {
+    size_t guard_index{0};
+    Row row;
+    Status error{Status::kSuccess};
+  };
+  mutable std::mutex safe_key_overflow_mu;
+  std::atomic<bool> build_safe_key_overflow_seen{false};
+  std::vector<SafeKeyOverflowRecord> build_safe_key_overflows;
   // A gather row must never alias the NULL extension marker. The tuple
   // build also stages 32-bit bucket IDs for bit_ceil(2 * rows) buckets.
   static constexpr bool FitsGather(uint64_t rows) noexcept {

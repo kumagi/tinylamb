@@ -1953,7 +1953,37 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
     spec.residual_schema = spec.left_schema + spec.right_schema;
   }
   spec.build_left = prod.build_left;
-  spec.allow_build_side_flip = prod.allow_build_side_flip;
+  spec.allow_build_side_flip =
+      prod.allow_build_side_flip && prod.safe_key_guards.empty();
+  if (!prod.safe_key_guards.empty()) {
+    spec.dynamic_filter = false;
+    spec.semi_reduction = false;
+    spec.safe_key_guards.reserve(prod.safe_key_guards.size());
+    for (const JoinSafeKeyGuard& g : prod.safe_key_guards) {
+      const Schema& side_sc = g.on_left ? spec.left_schema : spec.right_schema;
+      const int safe_off = side_sc.Offset(g.safe_col);
+      if (safe_off < 0) continue;
+      OocHashJoinSpec::SafeKeyGuard og;
+      og.on_left = g.on_left;
+      og.key_index = g.key_index;
+      og.safe_slot = static_cast<slot_t>(safe_off);
+      og.orig_side_expr = g.orig_side_expr;
+      og.check_residual_first = g.check_residual_first;
+      og.src_slots.reserve(g.src_cols.size());
+      bool all_src_ok = true;
+      for (const ColumnName& cn : g.src_cols) {
+        const int src_off = side_sc.Offset(cn);
+        if (src_off < 0) {
+          all_src_ok = false;
+          break;
+        }
+        og.src_slots.push_back(static_cast<slot_t>(src_off));
+      }
+      if (all_src_ok) {
+        spec.safe_key_guards.push_back(std::move(og));
+      }
+    }
+  }
   if (spec.kind == JK::kSingle) {
     spec.build_left = false;
     spec.dynamic_filter = false;
@@ -1978,6 +2008,9 @@ shared_ptr<OocHashJoinContext> MakeHashState(PipelineGraph* graph,
   return RegisterState(graph, join, [join](PipelineSlots& slots) {
     auto local = join->spec;
     local.residual_predicate = slots.Bind(local.residual_predicate);
+    for (auto& g : local.safe_key_guards) {
+      g.orig_side_expr = slots.Bind(g.orig_side_expr);
+    }
     // Probe slots are produced later than the build context.
     auto state = make_shared<OocHashJoinContext>(std::move(local));
     if (join->tuple_residual) {

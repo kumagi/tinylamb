@@ -1169,6 +1169,276 @@ StatusOr<bool> EvalResidual(const OocHashJoinSpec& spec, const Row& left,
   return pass;
 }
 
+bool IsLaterGuardedKey(const OocHashJoinSpec& spec, size_t k,
+                       size_t guard_key_index) noexcept {
+  for (const auto& g : spec.safe_key_guards) {
+    if (g.key_index == k && g.key_index > guard_key_index) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasSafeKeyPriorConstraint(
+    const OocHashJoinSpec& spec,
+    const OocHashJoinSpec::SafeKeyGuard& guard) noexcept {
+  if (guard.check_residual_first && spec.residual_predicate) {
+    return true;
+  }
+  for (size_t k = 0; k < spec.left_cols.size() && k < spec.right_cols.size();
+       ++k) {
+    if (k != guard.key_index && !IsLaterGuardedKey(spec, k, guard.key_index)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SafeKeyPriorKeysMatch(const OocHashJoinSpec& spec,
+                           const OocHashJoinSpec::SafeKeyGuard& guard,
+                           const Row& left_row, const Row& right_row) {
+  for (size_t k = 0; k < spec.left_cols.size() && k < spec.right_cols.size();
+       ++k) {
+    if (k == guard.key_index || IsLaterGuardedKey(spec, k, guard.key_index)) {
+      continue;
+    }
+    const slot_t lc = spec.left_cols[k];
+    const slot_t rc = spec.right_cols[k];
+    if (lc >= left_row.Count() || rc >= right_row.Count()) {
+      return false;
+    }
+    const Value& lv = left_row[lc];
+    const Value& rv = right_row[rc];
+    const bool ns = k < spec.key_null_safe.size() && spec.key_null_safe[k];
+    if (!ns &&
+        (ContainsUnmatchableKeyPart(lv) || ContainsUnmatchableKeyPart(rv))) {
+      return false;
+    }
+    if (!EqualUnderCollation(lv, rv)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+StatusOr<bool> SafeKeyPairMatches(const OocHashJoinSpec& spec,
+                                  const OocHashJoinSpec::SafeKeyGuard& guard,
+                                  const Row& left_row, const Row& right_row) {
+  if (!SafeKeyPriorKeysMatch(spec, guard, left_row, right_row)) {
+    return false;
+  }
+  if (guard.check_residual_first && spec.residual_predicate) {
+    return EvalResidual(spec, left_row, right_row);
+  }
+  return true;
+}
+
+bool TileMayOverflowSafeGuard(
+    const TileView& tile, const OocHashJoinSpec::SafeKeyGuard& guard) noexcept {
+  if (guard.safe_slot >= tile.ColumnCount()) {
+    return false;
+  }
+  const TileColumnView& scol = tile.Col(guard.safe_slot);
+  if (scol.null_count == 0) {
+    return false;
+  }
+  if (!tile.HasSelection() && guard.src_slots.size() == 1 &&
+      guard.src_slots[0] < tile.ColumnCount() &&
+      scol.null_count == tile.Col(guard.src_slots[0]).null_count) {
+    return false;
+  }
+  return true;
+}
+
+bool RowHasAllGuardSourcesNonNull(const TileView& tile,
+                                  const OocHashJoinSpec::SafeKeyGuard& guard,
+                                  uint32_t row_idx) noexcept {
+  for (const slot_t s : guard.src_slots) {
+    if (s >= tile.ColumnCount() || tile.IsNull(s, row_idx)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ExtractFullBuildRow(const OocHashJoinContext& jc, size_t row_idx,
+                         Row* out) {
+  if (out == nullptr || row_idx >= jc.BuildRowCount()) {
+    return false;
+  }
+  if (!jc.build_rows.empty()) {
+    *out = jc.build_rows[row_idx];
+    return true;
+  }
+  if (jc.build_tile.has_value()) {
+    *out = jc.build_tile->RowAt(static_cast<uint32_t>(row_idx));
+    return true;
+  }
+  if (jc.build_tuples.has_value() && row_idx < jc.build_tuple_ptrs.size()) {
+    TileArena tmp_arena(nullptr, TileArenaBilling::kExternallyAccounted, 512);
+    TileView tmp;
+    const uint8_t* ptr = jc.build_tuple_ptrs[row_idx];
+    if (!jc.build_tuples
+             ->GatherRowsToTile(std::span(&ptr, 1), tmp_arena, &tmp, {},
+                                /*copy_strings=*/false)
+             .ok() ||
+        tmp.Size() != 1) {
+      return false;
+    }
+    *out = tmp.RowAt(0);
+    return true;
+  }
+  return false;
+}
+
+Status ObserveSafeKeyGuardsOnBuildTile(OocHashJoinContext& jc,
+                                       const TileView& input) {
+  if (jc.spec.safe_key_guards.empty() || input.Empty()) {
+    return Status::kSuccess;
+  }
+  const Schema& build_sc =
+      jc.spec.build_left ? jc.spec.left_schema : jc.spec.right_schema;
+  for (size_t gi = 0; gi < jc.spec.safe_key_guards.size(); ++gi) {
+    const auto& g = jc.spec.safe_key_guards[gi];
+    if (g.on_left != jc.spec.build_left || !g.orig_side_expr ||
+        !TileMayOverflowSafeGuard(input, g)) {
+      continue;
+    }
+    const bool need_pair_check = HasSafeKeyPriorConstraint(jc.spec, g);
+    for (uint32_t r = 0; r < input.Size(); ++r) {
+      if (!input.IsNull(g.safe_slot, r) ||
+          !RowHasAllGuardSourcesNonNull(input, g, r)) {
+        continue;
+      }
+      Row row = input.RowAt(r);
+      const auto eval_or = g.orig_side_expr->TryEvaluate(row, build_sc);
+      if (eval_or.HasValue()) {
+        continue;
+      }
+      std::lock_guard<std::mutex> lk(jc.safe_key_overflow_mu);
+      if (!need_pair_check &&
+          std::ranges::any_of(jc.build_safe_key_overflows, [&](const auto& o) {
+            return o.guard_index == gi;
+          })) {
+        break;
+      }
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            ReserveGeometric(jc.build_safe_key_overflows, 1);
+            jc.build_safe_key_overflows.push_back(
+                OocHashJoinContext::SafeKeyOverflowRecord{
+                    .guard_index = gi,
+                    .row = std::move(row),
+                    .error = eval_or.GetStatus(),
+                });
+          },
+          "hash join safe-key overflow record alloc failed"));
+      jc.build_safe_key_overflow_seen.store(true, std::memory_order_release);
+      if (!need_pair_check) {
+        break;
+      }
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status CheckSafeKeyGuardsOnProbeTile(PipelineContext* ctx,
+                                     OocHashJoinContext& jc,
+                                     const TileView& probe_tile) {
+  if (jc.spec.safe_key_guards.empty() || probe_tile.Empty()) {
+    return Status::kSuccess;
+  }
+  if (jc.build_safe_key_overflow_seen.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lk(jc.safe_key_overflow_mu);
+    for (const auto& rec : jc.build_safe_key_overflows) {
+      const auto& g = jc.spec.safe_key_guards[rec.guard_index];
+      if (!HasSafeKeyPriorConstraint(jc.spec, g)) {
+        return rec.error;
+      }
+      for (uint32_t r = 0; r < probe_tile.Size(); ++r) {
+        Row prow = probe_tile.RowAt(r);
+        const Row& lrow = jc.spec.build_left ? rec.row : prow;
+        const Row& rrow = jc.spec.build_left ? prow : rec.row;
+        ASSIGN_OR_RETURN(bool, matched,
+                         SafeKeyPairMatches(jc.spec, g, lrow, rrow));
+        if (matched) {
+          return rec.error;
+        }
+      }
+    }
+  }
+  if (jc.build_total_rows == 0) {
+    return Status::kSuccess;
+  }
+  const Schema& probe_sc =
+      jc.spec.build_left ? jc.spec.right_schema : jc.spec.left_schema;
+  for (size_t gi = 0; gi < jc.spec.safe_key_guards.size(); ++gi) {
+    const auto& g = jc.spec.safe_key_guards[gi];
+    if (g.on_left == jc.spec.build_left || !g.orig_side_expr ||
+        !TileMayOverflowSafeGuard(probe_tile, g)) {
+      continue;
+    }
+    const bool need_pair_check = HasSafeKeyPriorConstraint(jc.spec, g);
+    for (uint32_t r = 0; r < probe_tile.Size(); ++r) {
+      if (!probe_tile.IsNull(g.safe_slot, r) ||
+          !RowHasAllGuardSourcesNonNull(probe_tile, g, r)) {
+        continue;
+      }
+      Row prow = probe_tile.RowAt(r);
+      const auto eval_or = g.orig_side_expr->TryEvaluate(prow, probe_sc);
+      if (eval_or.HasValue()) {
+        continue;
+      }
+      if (!need_pair_check) {
+        return eval_or.GetStatus();
+      }
+      const size_t resident_n = jc.BuildRowCount();
+      Row brow;
+      for (size_t bi = 0; bi < resident_n; ++bi) {
+        if (!ExtractFullBuildRow(jc, bi, &brow)) {
+          continue;
+        }
+        const Row& lrow = jc.spec.build_left ? brow : prow;
+        const Row& rrow = jc.spec.build_left ? prow : brow;
+        ASSIGN_OR_RETURN(bool, matched,
+                         SafeKeyPairMatches(jc.spec, g, lrow, rrow));
+        if (matched) {
+          return eval_or.GetStatus();
+        }
+      }
+      if (ctx != nullptr) {
+        TileArena read_arena = MakePipelineWireArena();
+        std::string scratch;
+        TileView btile;
+        for (const OocBuildSpillBucket& bucket : jc.build_buckets) {
+          for (const SpillSegmentId seg : bucket.segment_ids) {
+            if (seg == kInvalidSeg) continue;
+            SpillSegmentReader reader(&ctx->spill_store, seg, jc.io_buf_bytes);
+            while (true) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+              ResetWireTile(ctx, read_arena, btile);
+              ASSIGN_OR_RETURN(bool, has,
+                               ReadTile(&reader, read_arena, &btile, &scratch));
+              if (!has) break;
+              for (uint32_t br = 0; br < btile.Size(); ++br) {
+                Row sbrow = btile.RowAt(br);
+                const Row& lrow = jc.spec.build_left ? sbrow : prow;
+                const Row& rrow = jc.spec.build_left ? prow : sbrow;
+                ASSIGN_OR_RETURN(bool, matched,
+                                 SafeKeyPairMatches(jc.spec, g, lrow, rrow));
+                if (matched) {
+                  return eval_or.GetStatus();
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return Status::kSuccess;
+}
+
 // Build-side facts a probe row without a TRUE match needs for its mark.
 struct MarkBuildFacts {
   uint64_t build_total_rows{0};
@@ -10407,6 +10677,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
 
 Status OocHashBuildSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                      const TileView& input) {
+  RETURN_IF_FAIL(ObserveSafeKeyGuardsOnBuildTile(*join_ctx_, input));
   if (workers_.size() == 1 && !workers_[0].partition.Partitioned() &&
       ProcessMemoryBudget::Global().AlwaysSpillEnabled())
     RETURN_IF_FAIL(MergeWorkersIntoContext(ctx));
@@ -12517,6 +12788,7 @@ Status OocAdaptiveHashProbeSource::PullNextProbeTile(PipelineContext* ctx,
           /*materialize_selection=*/true, &probe_ops_kernel_));
     }
     if (!cur.Empty()) {
+      RETURN_IF_FAIL(CheckSafeKeyGuardsOnProbeTile(ctx, *join_ctx_, cur));
       *out = std::move(cur);
       return Status::kSuccess;
     }
@@ -13071,7 +13343,7 @@ bool OocAdaptiveHashProbeSource::FlipSealedEquiInnerBuildSide(
       spec.preserve_probe_order || spec.kind != JoinKind::kInner ||
       jc.any_null_safe || spec.repeat.has_value() || spec.semi_reduction ||
       spec.surrogate_dim_spec.has_value() || spec.residual_predicate ||
-      jc.tuple_residual != nullptr) {
+      !spec.safe_key_guards.empty() || jc.tuple_residual != nullptr) {
     return false;
   }
   const auto& bcols = BuildCols(spec);
@@ -13706,6 +13978,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
           arena.Rewind(pull_mark);
           continue;
         }
+        RETURN_IF_FAIL(CheckSafeKeyGuardsOnProbeTile(ctx, jc, direct_tile));
         size_t direct_row = 0;
         size_t direct_chain = kNil;
         bool probed_i64 = false;
@@ -13776,6 +14049,8 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
         if (pw.probe_eof) {
           parallel_probe_early_stop_.store(true, std::memory_order_release);
         }
+        RETURN_IF_FAIL(
+            CheckSafeKeyGuardsOnProbeTile(ctx, jc, pw.active_probe_tile));
         pw.active_probe_row = 0;
         pw.batch_chain_cursor = kNil;
         pw.tuple_probe_hashes_valid = false;
@@ -14217,6 +14492,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
           arena.Rewind(pull_mark);
           continue;
         }
+        RETURN_IF_FAIL(CheckSafeKeyGuardsOnProbeTile(ctx, jc, direct_tile));
         capture_snap();
         size_t direct_row = 0;
         size_t direct_chain = kNil;
@@ -14498,8 +14774,8 @@ bool OocAdaptiveHashProbeSource::TryBuildStarProbeChain(PipelineContext* ctx,
     const auto& bcols = BuildCols(spec);
     if (pcols.size() != 1 || bcols.size() != 1) return false;
     if (spec.residual_predicate || jc.any_null_safe ||
-        !jc.match_counts.empty() || jc.semi_intake_completed ||
-        CanCheckRf(jc, pcols)) {
+        !spec.safe_key_guards.empty() || !jc.match_counts.empty() ||
+        jc.semi_intake_completed || CanCheckRf(jc, pcols)) {
       return false;
     }
     const bool is_inner = (spec.kind == JoinKind::kInner);
@@ -15450,6 +15726,7 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
       if (probe_eof_) return false;
       continue;
     }
+    RETURN_IF_FAIL(CheckSafeKeyGuardsOnProbeTile(ctx, jc, probe_tile));
     if (probe_tile.HasSelection()) {
       TileView dense;
       RETURN_IF_FAIL(probe_tile.CompactInto(probe_arena_, &dense,
