@@ -11761,10 +11761,14 @@ size_t OptimizeCteAnchorNode(const Memo& m,
           for (const Str& r : br_rels) {
             rel_map.emplace(r, "__cte_sp_" + std::to_string(tag_id) + "_" + r);
           }
-          NodePtr cloned = CloneRenamedLogicalNode(br, rel_map);
+          // Keep original relation aliases while pushing residual filters and
+          // pruning outputs so Memo-backed schema checks (SafePlannerExpression
+          // / SafePlannerPushdownExpression / OuterJoinReduceRec) resolve every
+          // table occurrence; the fresh `__cte_sp_*` aliases are not registered
+          // in `m` until ImportLogicalTreeIntoMemo runs after Stage 1b.
+          NodePtr cloned = CloneRenamedLogicalNode(br, {});
           if (dec.residual_pred) {
-            Expr rpred = RewriteExprRelsInTree(dec.residual_pred, rel_map);
-            rpred = FoldPureConstCmpOperands(rpred);
+            Expr rpred = FoldPureConstCmpOperands(dec.residual_pred);
             cloned = MakeSelNode(std::move(cloned), std::move(rpred),
                                  "cte-spec-filter:", cons->branch_local);
           }
@@ -11785,11 +11789,6 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               !cloned->kids[0]->kids[0]->sample_barrier) {
             LogicalNode& sp = *cloned->kids[0];
             LogicalNode& sa = *sp.kids[0];
-            std::unordered_map<Str, Str> rev_map;
-            rev_map.reserve(rel_map.size());
-            for (const auto& [orig, fresh] : rel_map) {
-              rev_map.emplace(fresh, orig);
-            }
             std::vector<Expr> push_down, keep_up;
             for (const Expr& sc : SplitConjuncts(*cloned->expr.predicate)) {
               if (!sc) {
@@ -11817,10 +11816,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
                                   IdentifierEquals(gc.schema, tc.schema));
                         });
                   });
-              // Base table schemas are keyed by physical table names, so check
-              // safety with original (unrenamed) aliases if needed.
-              const Expr cand_check = RewriteExprRelsInTree(cand_a, rev_map);
-              if (all_gcols && rd::SafePlannerExpression(m, cand_check)) {
+              if (all_gcols && rd::SafePlannerExpression(m, cand_a)) {
                 push_down.push_back(cand_a);
               } else {
                 keep_up.push_back(sc);
@@ -11839,8 +11835,15 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               }
             }
           }
-          (void)PushFilterThroughOpsRec(m, cloned);
-          (void)PushFilterToScanRec(m, cloned);
+          for (size_t round = 0; round < 4; ++round) {
+            const size_t pushed = OuterJoinReduceRec(m, cloned) +
+                                  NormalizeRightOuterJoinRec(cloned) +
+                                  PushFilterThroughOpsRec(m, cloned) +
+                                  PushFilterToScanRec(m, cloned);
+            if (pushed == 0) {
+              break;
+            }
+          }
 
           // Prune unused output columns of `cloned` and any PK-determined
           // unused GROUP BY columns on an immediate kProjection ->
@@ -12080,6 +12083,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               }
             }
           }
+          cloned = CloneRenamedLogicalNode(*cloned, rel_map);
           cons->kids.push_back(std::move(cloned));
           cons->is_base_group = false;
           if (cons_pruned) {

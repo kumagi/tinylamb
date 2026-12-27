@@ -13927,4 +13927,187 @@ TEST(CascadesTest,
   }
 }
 
+TEST(CascadesTest, SpecializedDiscriminatedUnionAllCtePushesFilterBelowJoin) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL frontend unavailable";
+  }
+  const std::string db_name = "cte_spec_push_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine engine(*db);
+  auto exec_dml = [&](TransactionContext& tx, std::string_view sql) {
+    auto r = engine.Execute(tx, sql);
+    ASSERT_TRUE(r.HasValue()) << engine.LastError() << " for " << sql;
+    (void)r.Value().Collect();
+    ASSERT_SUCCESS(r.Value().GetStatus()) << sql;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "CREATE TABLE c (c_sk INT64 PRIMARY KEY, c_id INT64)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "CREATE TABLE s (s_csk INT64, s_dsk INT64, s_amt INT64)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "CREATE TABLE w (w_csk INT64, w_dsk INT64, w_amt INT64)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "CREATE TABLE d (d_sk INT64, d_year INT64)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "INSERT INTO c VALUES (1, 100), (2, 200)"));
+    ASSERT_NO_FATAL_FAILURE(exec_dml(
+        tx,
+        "INSERT INTO d VALUES (10, 1999), (20, 2000), (30, 2001), (99, 0)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx,
+                 "INSERT INTO s VALUES (1, 10, 50), (1, 20, 70), "
+                 "(2, 10, 10), (2, 999, 5)"));
+    ASSERT_NO_FATAL_FAILURE(exec_dml(
+        tx, "INSERT INTO w VALUES (1, 10, 5), (1, 20, 80), (2, 30, 9)"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  auto query_rows = [&](std::string_view sql) {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    auto r = engine.Execute(ro, sql);
+    EXPECT_TRUE(r.HasValue()) << engine.LastError() << " for " << sql;
+    std::vector<Row> rows;
+    if (r.HasValue()) {
+      rows = r.Value().Collect();
+      EXPECT_SUCCESS(r.Value().GetStatus()) << sql;
+    }
+    EXPECT_SUCCESS(ro.Abort());
+    return rows;
+  };
+  auto explain = [&](std::string_view sql) {
+    std::string out;
+    for (const Row& r : query_rows("EXPLAIN " + std::string(sql))) {
+      if (r.Count() > 0) {
+        out += r[0].AsString();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  };
+
+  // Inner-join + GROUP BY discriminated UNION ALL CTE: d_year = 1999 / 2000
+  // must push all the way down into the `d` scan instead of stopping above
+  // HashJoin as `Selection: (__cte_sp_...d_year = ...)`.
+  constexpr std::string_view kInnerSql =
+      "WITH yt AS ("
+      "  SELECT c_id, d_year AS dyear, SUM(s_amt) AS total, 's' AS kind "
+      "  FROM c, s, d WHERE c_sk = s_csk AND s_dsk = d_sk "
+      "  GROUP BY c_id, d_year "
+      "  UNION ALL "
+      "  SELECT c_id, d_year AS dyear, SUM(w_amt) AS total, 'w' AS kind "
+      "  FROM c, w, d WHERE c_sk = w_csk AND w_dsk = d_sk "
+      "  GROUP BY c_id, d_year"
+      ") "
+      "SELECT a.c_id, a.total, b.total "
+      "FROM yt a, yt b "
+      "WHERE a.c_id = b.c_id AND a.kind = 's' AND b.kind = 'w' "
+      "  AND a.dyear = 1999 AND b.dyear = 2000 "
+      "ORDER BY a.c_id";
+  const std::string inner_plan = explain(kInnerSql);
+  EXPECT_NE(inner_plan.find("__cte_sp_"), std::string::npos) << inner_plan;
+  EXPECT_EQ(inner_plan.find("Selection: (__cte_sp_"), std::string::npos)
+      << inner_plan;
+  EXPECT_NE(inner_plan.find("peek: [d_year = 1999]"), std::string::npos)
+      << inner_plan;
+  EXPECT_NE(inner_plan.find("peek: [d_year = 2000]"), std::string::npos)
+      << inner_plan;
+  const std::vector<Row> inner_rows = query_rows(kInnerSql);
+  ASSERT_EQ(inner_rows.size(), 1U);
+  EXPECT_EQ(inner_rows[0][0], Value(int64_t{100}));
+  EXPECT_EQ(inner_rows[0][1], Value(int64_t{50}));
+  EXPECT_EQ(inner_rows[0][2], Value(int64_t{80}));
+
+  // Non-null-rejecting predicate on the nullable side of a LEFT JOIN must stay
+  // above the outer join and preserve unmatched rows (s.s_dsk = 999).
+  constexpr std::string_view kLeftNullSql =
+      "WITH yt AS ("
+      "  SELECT c_id, d_year AS dyear, SUM(s_amt) AS total, 's' AS kind "
+      "  FROM c JOIN s ON c_sk = s_csk LEFT OUTER JOIN d ON s_dsk = d_sk "
+      "  GROUP BY c_id, d_year "
+      "  UNION ALL "
+      "  SELECT c_id, d_year AS dyear, SUM(w_amt) AS total, 'w' AS kind "
+      "  FROM c JOIN w ON c_sk = w_csk LEFT OUTER JOIN d ON w_dsk = d_sk "
+      "  GROUP BY c_id, d_year"
+      ") "
+      "SELECT a.c_id, a.total FROM yt a, yt b "
+      "WHERE a.kind = 's' AND b.kind = 'w' "
+      "  AND a.dyear IS NULL AND b.dyear = 2001 "
+      "ORDER BY a.c_id";
+  const std::string left_null_plan = explain(kLeftNullSql);
+  EXPECT_EQ(left_null_plan.find("Selection: (IS NULL d.d_year)"),
+            std::string::npos)
+      << left_null_plan;
+  const std::vector<Row> left_null_rows = query_rows(kLeftNullSql);
+  ASSERT_EQ(left_null_rows.size(), 1U);
+  EXPECT_EQ(left_null_rows[0][0], Value(int64_t{200}));
+  EXPECT_EQ(left_null_rows[0][1], Value(int64_t{5}));
+
+  // Null-rejecting predicate on the nullable side of a LEFT JOIN preserves
+  // inner-join semantics and excludes unmatched rows.
+  constexpr std::string_view kLeftEqSql =
+      "WITH yt AS ("
+      "  SELECT c_id, d_year AS dyear, SUM(s_amt) AS total, 's' AS kind "
+      "  FROM c JOIN s ON c_sk = s_csk LEFT OUTER JOIN d ON s_dsk = d_sk "
+      "  GROUP BY c_id, d_year "
+      "  UNION ALL "
+      "  SELECT c_id, d_year AS dyear, SUM(w_amt) AS total, 'w' AS kind "
+      "  FROM c JOIN w ON c_sk = w_csk LEFT OUTER JOIN d ON w_dsk = d_sk "
+      "  GROUP BY c_id, d_year"
+      ") "
+      "SELECT a.c_id, a.total FROM yt a, yt b "
+      "WHERE a.c_id = b.c_id AND a.kind = 's' AND b.kind = 'w' "
+      "  AND a.dyear = 1999 AND b.dyear = 2000";
+  const std::vector<Row> left_eq_rows = query_rows(kLeftEqSql);
+  ASSERT_EQ(left_eq_rows.size(), 1U);
+  EXPECT_EQ(left_eq_rows[0][0], Value(int64_t{100}));
+  EXPECT_EQ(left_eq_rows[0][1], Value(int64_t{50}));
+
+  // FULL OUTER JOIN with non-null-rejecting IS NULL predicate must preserve
+  // unmatched rows on both sides without pushing IS NULL below the join.
+  constexpr std::string_view kFullNullSql =
+      "WITH yt AS ("
+      "  SELECT s_amt AS amt, d_year AS dyear, 's' AS kind "
+      "  FROM s FULL OUTER JOIN d ON s_dsk = d_sk "
+      "  UNION ALL "
+      "  SELECT w_amt AS amt, d_year AS dyear, 'w' AS kind "
+      "  FROM w FULL OUTER JOIN d ON w_dsk = d_sk"
+      ") "
+      "SELECT a.amt, b.dyear FROM yt a, yt b "
+      "WHERE a.kind = 's' AND b.kind = 'w' "
+      "  AND a.dyear IS NULL AND b.dyear = 2000";
+  const std::vector<Row> full_null_rows = query_rows(kFullNullSql);
+  ASSERT_EQ(full_null_rows.size(), 1U);
+  EXPECT_EQ(full_null_rows[0][0], Value(int64_t{5}));
+  EXPECT_EQ(full_null_rows[0][1], Value(int64_t{2000}));
+
+  // Throwing predicate on d_year must stay above the join: `d` contains an
+  // unmatched row (99, 0) that would raise division-by-zero if pushed into the
+  // `d` scan before joining with `s`.
+  constexpr std::string_view kThrowingSql =
+      "WITH yt AS ("
+      "  SELECT c_id, d_year AS dyear, SUM(s_amt) AS total, 's' AS kind "
+      "  FROM c, s, d WHERE c_sk = s_csk AND s_dsk = d_sk "
+      "  GROUP BY c_id, d_year "
+      "  UNION ALL "
+      "  SELECT c_id, d_year AS dyear, SUM(w_amt) AS total, 'w' AS kind "
+      "  FROM c, w, d WHERE c_sk = w_csk AND w_dsk = d_sk "
+      "  GROUP BY c_id, d_year"
+      ") "
+      "SELECT a.c_id, a.total FROM yt a, yt b "
+      "WHERE a.c_id = b.c_id AND a.kind = 's' AND b.kind = 'w' "
+      "  AND DIV(1999, a.dyear) = 1 AND b.dyear = 2000";
+  const std::string throwing_plan = explain(kThrowingSql);
+  EXPECT_EQ(throwing_plan.find("Selection: (DIV(1999, d.d_year)"),
+            std::string::npos)
+      << throwing_plan;
+  const std::vector<Row> throwing_rows = query_rows(kThrowingSql);
+  ASSERT_EQ(throwing_rows.size(), 1U);
+  EXPECT_EQ(throwing_rows[0][0], Value(int64_t{100}));
+  EXPECT_EQ(throwing_rows[0][1], Value(int64_t{50}));
+}
+
 }  // namespace tinylamb::cascades
