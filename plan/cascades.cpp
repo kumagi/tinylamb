@@ -383,9 +383,88 @@ std::vector<std::pair<std::string, Expr>> ExtractOrLocalEnvelopes(
   return out;
 }
 
+struct NonNullConstEqSet {
+  std::string col_key;
+  StrSet vals;
+  uint8_t rank{2};  // 0 = single '=', 1 = IN, 2 = multi-branch OR.
+};
+
+std::optional<NonNullConstEqSet> ExtractNonNullConstEqSet(
+    const Expr& e, bool match_unqualified_name) {
+  if (!e) {
+    return std::nullopt;
+  }
+  const auto col_key = [match_unqualified_name](const Expr& c) -> std::string {
+    if (!c || c->Type() != TT::kColumnValue) {
+      return {};
+    }
+    return match_unqualified_name ? c->AsColumnValue().GetColumnName().name
+                                  : ExpressionIdentity(c);
+  };
+  const auto is_non_null_const = [](const Expr& v) {
+    return v && v->Type() == TT::kConstantValue && !ContainsParameterSlot(v) &&
+           !v->AsConstantValue().GetValue().IsNull();
+  };
+  if (e->Type() == TT::kInExp) {
+    const auto& in = e->AsInExpression();
+    const std::string ck = col_key(in.child_);
+    if (ck.empty() || in.list_.empty()) {
+      return std::nullopt;
+    }
+    NonNullConstEqSet out{.col_key = ck, .vals = {}, .rank = 1};
+    out.vals.reserve(in.list_.size());
+    for (const Expr& item : in.list_) {
+      if (!is_non_null_const(item)) {
+        return std::nullopt;
+      }
+      out.vals.insert(ExpressionIdentity(item));
+    }
+    return out;
+  }
+  const auto disjs = relational_detail::SplitDisjuncts(e);
+  if (disjs.empty()) {
+    return std::nullopt;
+  }
+  NonNullConstEqSet out{
+      .col_key = {},
+      .vals = {},
+      .rank = static_cast<uint8_t>(disjs.size() == 1 ? 0 : 2)};
+  out.vals.reserve(disjs.size());
+  for (const Expr& d : disjs) {
+    if (!d || d->Type() != TT::kBinaryExp ||
+        d->AsBinaryExpression().Op() != BO::kEquals) {
+      return std::nullopt;
+    }
+    const auto& b = d->AsBinaryExpression();
+    std::string ck;
+    const Expr* val = nullptr;
+    if (b.Left() && b.Left()->Type() == TT::kColumnValue &&
+        is_non_null_const(b.Right())) {
+      ck = col_key(b.Left());
+      val = &b.Right();
+    } else if (b.Right() && b.Right()->Type() == TT::kColumnValue &&
+               is_non_null_const(b.Left())) {
+      ck = col_key(b.Right());
+      val = &b.Left();
+    } else {
+      return std::nullopt;
+    }
+    if (ck.empty() || (!out.col_key.empty() && out.col_key != ck)) {
+      return std::nullopt;
+    }
+    out.col_key = std::move(ck);
+    out.vals.insert(ExpressionIdentity(*val));
+  }
+  return out;
+}
+
 bool FilterImpliesEqOr(const Expr& filter, const Expr& env,
                        bool match_unqualified_name) {
   if (!filter || !env) {
+    return false;
+  }
+  const auto env_set = ExtractNonNullConstEqSet(env, match_unqualified_name);
+  if (!env_set || env_set->vals.empty()) {
     return false;
   }
   const auto col_key = [match_unqualified_name](const Expr& c) -> std::string {
@@ -395,47 +474,26 @@ bool FilterImpliesEqOr(const Expr& filter, const Expr& env,
     return match_unqualified_name ? c->AsColumnValue().GetColumnName().name
                                   : ExpressionIdentity(c);
   };
-  const auto match_eq = [&](const Expr& e, std::string* col_id,
-                            std::string* val_id) {
-    if (!e || e->Type() != TT::kBinaryExp ||
-        e->AsBinaryExpression().Op() != BO::kEquals) {
-      return false;
-    }
-    const auto& b = e->AsBinaryExpression();
-    const auto m = [&](const Expr& c, const Expr& v) {
-      if (!c || c->Type() != TT::kColumnValue || !v ||
-          v->Type() != TT::kConstantValue || ContainsParameterSlot(v) ||
-          v->AsConstantValue().GetValue().IsNull()) {
-        return false;
-      }
-      *col_id = col_key(c);
-      *val_id = ExpressionIdentity(v);
-      return !col_id->empty();
-    };
-    return m(b.Left(), b.Right()) || m(b.Right(), b.Left());
+  const auto is_subset = [&](const StrSet& sub) {
+    return !sub.empty() && sub.size() <= env_set->vals.size() &&
+           rg::all_of(sub, [&](const std::string& v) {
+             return env_set->vals.contains(v);
+           });
   };
-  std::string env_col;
-  StrSet env_vals;
-  for (const Expr& d : relational_detail::SplitDisjuncts(env)) {
-    std::string col_id;
-    std::string val_id;
-    if (!match_eq(d, &col_id, &val_id) ||
-        (!env_col.empty() && col_id != env_col)) {
-      return false;
-    }
-    env_col = std::move(col_id);
-    env_vals.insert(std::move(val_id));
-  }
-  if (env_col.empty() || env_vals.empty()) {
-    return false;
-  }
   for (const Expr& cand : SplitConjuncts(filter)) {
     if (!cand) {
       continue;
     }
+    if (const auto cs = ExtractNonNullConstEqSet(cand, match_unqualified_name);
+        cs && cs->col_key == env_set->col_key && is_subset(cs->vals)) {
+      return true;
+    }
+    // Predicate-context IN with NULL entries still rejects every value outside
+    // its non-null subset, so skip emitting a redundant wider envelope.
     if (cand->Type() == TT::kInExp) {
       const auto& in = cand->AsInExpression();
-      if (!in.child_ || col_key(in.child_) != env_col || in.list_.empty()) {
+      if (!in.child_ || col_key(in.child_) != env_set->col_key ||
+          in.list_.empty()) {
         continue;
       }
       bool has_non_null = false;
@@ -450,28 +508,12 @@ bool FilterImpliesEqOr(const Expr& filter, const Expr& env,
           continue;
         }
         has_non_null = true;
-        if (!env_vals.contains(ExpressionIdentity(item))) {
+        if (!env_set->vals.contains(ExpressionIdentity(item))) {
           all_in = false;
           break;
         }
       }
       if (has_non_null && all_in) {
-        return true;
-      }
-    } else {
-      bool ok = true;
-      bool any = false;
-      for (const Expr& d : relational_detail::SplitDisjuncts(cand)) {
-        std::string col_id;
-        std::string val_id;
-        if (!match_eq(d, &col_id, &val_id) || col_id != env_col ||
-            !env_vals.contains(val_id)) {
-          ok = false;
-          break;
-        }
-        any = true;
-      }
-      if (ok && any) {
         return true;
       }
     }
@@ -2658,8 +2700,71 @@ bool Memo::MergeScanFilter(GroupId group, const Expr& pred) {
               << tgt.relations.size() << " (tag=" << tgt.tag << ")";
     return false;
   }
-  const Expr next = CanonicalizeConjuncts(
+  Expr next = CanonicalizeConjuncts(
       tgt.filter ? BinaryExpressionExp(tgt.filter, BO::kAnd, pred) : pred);
+  if (auto cs = SplitConjuncts(next); cs.size() >= 2) {
+    std::vector<uint8_t> drop(cs.size(), 0);
+    bool any_dropped = false;
+    for (size_t lo = 0; lo < cs.size();) {
+      if (!SafePlannerPushdownExpression(*this, cs[lo])) {
+        ++lo;
+        continue;
+      }
+      size_t hi = lo + 1;
+      while (hi < cs.size() && SafePlannerPushdownExpression(*this, cs[hi])) {
+        ++hi;
+      }
+      if (hi - lo >= 2) {
+        std::vector<std::optional<NonNullConstEqSet>> sets(hi - lo);
+        size_t count = 0;
+        for (size_t k = lo; k < hi; ++k) {
+          sets[k - lo] =
+              ExtractNonNullConstEqSet(cs[k], /*match_unqualified_name=*/true);
+          if (sets[k - lo].has_value()) {
+            ++count;
+          }
+        }
+        if (count >= 2) {
+          for (size_t i = lo; i < hi; ++i) {
+            const auto& si = sets[i - lo];
+            if (!si.has_value()) {
+              continue;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              if (i == j || drop[j] != 0 || !sets[j - lo].has_value()) {
+                continue;
+              }
+              const auto& sj = *sets[j - lo];
+              if (sj.col_key != si->col_key ||
+                  sj.vals.size() > si->vals.size() ||
+                  !rg::all_of(sj.vals, [&](const std::string& v) {
+                    return si->vals.contains(v);
+                  })) {
+                continue;
+              }
+              if (sj.vals.size() < si->vals.size() || sj.rank < si->rank ||
+                  (sj.rank == si->rank && j < i)) {
+                drop[i] = 1;
+                any_dropped = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      lo = hi;
+    }
+    if (any_dropped) {
+      std::vector<Expr> kept;
+      kept.reserve(cs.size());
+      for (size_t i = 0; i < cs.size(); ++i) {
+        if (drop[i] == 0) {
+          kept.push_back(std::move(cs[i]));
+        }
+      }
+      next = CanonicalizeConjuncts(CombineConjuncts(kept));
+    }
+  }
   if (!SameExpr(tgt.filter, next)) {
     const GroupId gid = tgt.id;
     EraseGroupCongruence(gid);

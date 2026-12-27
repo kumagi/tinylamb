@@ -5956,4 +5956,116 @@ TEST(CascadesTest, SafePlannerPushdownExpressionGuardsLikePatterns) {
                                    Collation::kCaseInsensitive))))));
 }
 
+TEST(CascadesTest, FilterImpliesEqOrAndScanMergeDeduplicateInAndOr) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sn("nation", {Column("n_nationkey", ValueType::kInt64),
+                             Column("n_name", ValueType::kVarChar),
+                             Column("u", ValueType::kInt64), ci_col});
+  Memo memo;
+  const GroupId gn1 = memo.Build({"n1"});
+  memo.SetTableSchemas({{"n1", sn}});
+
+  const auto col = [](const char* rel, const char* name) {
+    return ColumnValueExp(ColumnName(rel, name));
+  };
+  const auto eq = [](Expression c, Value v) {
+    return BinaryExpressionExp(std::move(c), BinaryOperation::kEquals,
+                               ConstantValueExp(std::move(v)));
+  };
+  const Expression sa_or_uk = BinaryExpressionExp(
+      eq(col("n1", "n_name"), Value("SA")), BinaryOperation::kOr,
+      eq(col("n1", "n_name"), Value("UK")));
+  const Expression sa_in_uk = InExpressionExp(
+      col("n1", "n_name"),
+      {ConstantValueExp(Value("SA")), ConstantValueExp(Value("UK"))});
+  const Expression sa_only = eq(col("n1", "n_name"), Value("SA"));
+  const Expression sa_in_null = InExpressionExp(
+      col("n1", "n_name"),
+      {ConstantValueExp(Value("SA")), ConstantValueExp(Value())});
+  const Expression in_u_signed =
+      InExpressionExp(col("n1", "u"), {ConstantValueExp(Value(int64_t{1}))});
+  const Expression eq_u_unsigned =
+      eq(col("n1", "u"), Value(int64_t{1}).WithUnsigned());
+  const Expression eq_ci_plain = eq(col("n1", "ci"), Value("a"));
+  const Expression eq_ci_upper = eq(col("n1", "ci"), Value("A"));
+  const Expression eq_ci_bin =
+      eq(col("n1", "ci"),
+         Value("a").WithCollation(static_cast<uint8_t>(Collation::kBinary)));
+
+  EXPECT_TRUE(rule_detail::FilterImpliesEqOr(sa_in_uk, sa_or_uk, false));
+  EXPECT_TRUE(rule_detail::FilterImpliesEqOr(sa_or_uk, sa_in_uk, false));
+  EXPECT_TRUE(rule_detail::FilterImpliesEqOr(sa_only, sa_in_uk, false));
+  EXPECT_FALSE(rule_detail::FilterImpliesEqOr(sa_in_uk, sa_only, false));
+  EXPECT_FALSE(rule_detail::FilterImpliesEqOr(sa_in_uk, sa_in_null, false));
+  EXPECT_FALSE(
+      rule_detail::FilterImpliesEqOr(in_u_signed, eq_u_unsigned, false));
+  EXPECT_FALSE(rule_detail::FilterImpliesEqOr(eq_ci_plain, eq_ci_upper, false));
+  EXPECT_FALSE(rule_detail::FilterImpliesEqOr(eq_ci_plain, eq_ci_bin, false));
+
+  ASSERT_TRUE(memo.MergeScanFilter(gn1, sa_or_uk));
+  ASSERT_TRUE(memo.MergeScanFilter(gn1, sa_in_uk));
+  ASSERT_NE(memo.Get(gn1).filter, nullptr);
+  EXPECT_EQ(memo.Get(gn1).filter->Type(), TypeTag::kInExp)
+      << memo.Get(gn1).filter->ToString();
+
+  ASSERT_TRUE(memo.MergeScanFilter(gn1, sa_or_uk));
+  EXPECT_EQ(memo.Get(gn1).filter->Type(), TypeTag::kInExp)
+      << memo.Get(gn1).filter->ToString();
+
+  ASSERT_TRUE(memo.MergeScanFilter(gn1, sa_only));
+  EXPECT_EQ(memo.Get(gn1).filter->Type(), TypeTag::kBinaryExp)
+      << memo.Get(gn1).filter->ToString();
+
+  Memo memo_null;
+  const GroupId gn_null = memo_null.Build({"n1"});
+  memo_null.SetTableSchemas({{"n1", sn}});
+  ASSERT_TRUE(memo_null.MergeScanFilter(gn_null, sa_or_uk));
+  ASSERT_TRUE(memo_null.MergeScanFilter(gn_null, sa_in_null));
+  EXPECT_EQ(SplitConjuncts(memo_null.Get(gn_null).filter).size(), 2U)
+      << memo_null.Get(gn_null).filter->ToString();
+
+  // RBO PushSingleRelConjunctsIntoJoin -> MergeFilterIntoScanSlot (Q07 path):
+  // OR envelope already on scan n1, then IN arrives on non-base inner join.
+  Memo memo_rbo;
+  (void)memo_rbo.Build({"n1", "n2"});
+  const GroupId rscan1 = memo_rbo.EnsureGroup({"n1"});
+  const GroupId rscan2 = memo_rbo.EnsureGroup({"n2"});
+  memo_rbo.SetTableSchemas({{"n1", sn}, {"n2", sn}});
+  ASSERT_TRUE(memo_rbo.MergeScanFilter(rscan1, sa_or_uk));
+  const GroupId rjoin = memo_rbo.EnsureDerivedGroup({"n1", "n2"}, "join_in");
+  ASSERT_TRUE(memo_rbo.AddExpression(
+      rjoin, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {rscan1, rscan2},
+                               .predicate = sa_in_uk}));
+  const normalize::NormalizedMemoRoot norm =
+      RunRbo(memo_rbo, rjoin, {}, /*allow_strengthen_base_scans=*/true);
+  const auto& jexprs = memo_rbo.Get(norm.root).expressions;
+  ASSERT_FALSE(jexprs.empty());
+  bool found_dedup_n1 = false;
+  for (GroupId gid = 0; gid < memo_rbo.GroupCount(); ++gid) {
+    const Group& g = memo_rbo.Get(gid);
+    if (g.relations == std::vector<std::string>{"n1"} && g.filter != nullptr) {
+      EXPECT_EQ(SplitConjuncts(g.filter).size(), 1U) << g.filter->ToString();
+      if (g.filter->Type() == TypeTag::kInExp) {
+        found_dedup_n1 = true;
+      }
+    }
+  }
+  EXPECT_TRUE(found_dedup_n1);
+
+  Memo memo_throw;
+  const GroupId gt = memo_throw.Build({"n1"});
+  memo_throw.SetTableSchemas({{"n1", sn}});
+  const Expression div0 = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide, col("n1", "n_nationkey")),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+  ASSERT_TRUE(memo_throw.MergeScanFilter(gt, sa_or_uk));
+  ASSERT_TRUE(memo_throw.MergeScanFilter(gt, div0));
+  ASSERT_TRUE(memo_throw.MergeScanFilter(gt, sa_in_uk));
+  EXPECT_EQ(SplitConjuncts(memo_throw.Get(gt).filter).size(), 3U)
+      << memo_throw.Get(gt).filter->ToString();
+}
+
 }  // namespace tinylamb::cascades
