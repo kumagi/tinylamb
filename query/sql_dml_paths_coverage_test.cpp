@@ -2536,6 +2536,38 @@ TEST_F(UnnestStructFieldTest,
   EXPECT_EQ(unknown_star[0][1], Value(0));
 }
 
+TEST_F(UnnestStructFieldTest,
+       ScalarConstantUnnestSelfCollidingOffsetPreservesOffsetAndNames) {
+  ExpectAll({
+      {"SELECT * FROM UNNEST([10, 20]) AS u WITH OFFSET AS u", "10,0;20,1"},
+      {"SELECT * FROM UNNEST([10, 20]) AS u WITH OFFSET AS U", "10,0;20,1"},
+      {"SELECT * FROM UNNEST([10, 20]) AS u WITH OFFSET AS `u$offset`",
+       "10,0;20,1"},
+      {"SELECT * FROM UNNEST([10, 20]) AS `u$offset` WITH OFFSET AS `u$offset`",
+       "10,0;20,1"},
+      {"SELECT * FROM UNNEST([10, 20]) WITH OFFSET AS `unnest`", "10,0;20,1"},
+      {"SELECT * FROM (SELECT * FROM UNNEST([10, 20]) AS u WITH OFFSET AS u) q",
+       "10,0;20,1"},
+  });
+
+  SqlEngine engine(*database_);
+  for (const auto& [sql, expected_names] :
+       std::vector<std::pair<std::string, std::vector<std::string>>>{
+           {"SELECT * FROM UNNEST([10, 20]) AS u WITH OFFSET AS u", {"u", "u"}},
+           {"SELECT * FROM UNNEST([10, 20]) AS u WITH OFFSET AS U", {"u", "U"}},
+           {"SELECT * FROM UNNEST([10, 20]) AS u WITH OFFSET AS `u$offset`",
+            {"u", "u$offset"}},
+           {"SELECT * FROM UNNEST([10, 20]) AS `u$offset` WITH OFFSET AS "
+            "`u$offset`",
+            {"u$offset", "u$offset"}},
+           {"SELECT * FROM UNNEST([10, 20]) WITH OFFSET AS `unnest`",
+            {"unnest", "unnest"}},
+       }) {
+    RunSql(&engine, context_.get(), sql);
+    EXPECT_EQ(engine.ResultColumnNames(), expected_names) << sql;
+  }
+}
+
 TEST_F(ParenthesizedJoinScopeTest, UsingRejectsColumnsEitherSideLacks) {
   ExpectAll({
       {"SELECT * FROM a JOIN t USING (id)", "1,10"},
