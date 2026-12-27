@@ -113,6 +113,33 @@ struct PaxPackedView {
 [[nodiscard]] std::optional<PaxPackedView> FindPaxPackedView(
     std::span<const uint8_t> raw, uint32_t row) noexcept;
 
+// Validated directory of packed INT64 subregions inside a serialized
+// PaxNative wire v2 block. Build once per pinned/active block via
+// BuildPaxPackedIndex(raw, &index); lookups never re-walk or re-validate the
+// directory (O(1) with a sequential cursor, O(log S) otherwise).
+struct PaxPackedIndex {
+  uint32_t total_rows{0};
+  bool valid{false};
+  std::vector<PaxPackedView> views;
+
+  void Reset() noexcept {
+    total_rows = 0;
+    valid = false;
+    views.clear();
+  }
+
+  [[nodiscard]] std::optional<PaxPackedView> Find(
+      uint32_t row, size_t* cursor = nullptr) const noexcept;
+};
+
+// Strictly validates the entire PaxNative wire v2 INT64 block directory and
+// populates `out` with its packed subregions in ascending start_row order.
+// Returns false (and resets `out`) on any corrupt/truncated/invalid block or
+// allocation failure (setting `*oom_out = true` on allocation failure).
+[[nodiscard]] bool BuildPaxPackedIndex(std::span<const uint8_t> raw,
+                                       PaxPackedIndex* out,
+                                       bool* oom_out = nullptr) noexcept;
+
 [[nodiscard]] bool DecodePaxNativeNumericBlock(const PaxNativeBlock& block,
                                                uint32_t expected_rows,
                                                int64_t* dst);

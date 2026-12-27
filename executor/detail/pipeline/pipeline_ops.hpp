@@ -33,6 +33,7 @@
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/parachute.hpp"
+#include "table/pax_chunk/pax_chunk.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/row.hpp"
@@ -418,6 +419,12 @@ class ParallelTableScanSource final : public PipelineSource {
     uint8_t kind{0};  // 0=compare, 1=in_set, 2=like
     std::array<uint8_t, 256> code_ok{};
   };
+  struct PaxPackedCacheEntry {
+    const uint8_t* data{nullptr};
+    size_t size{0};
+    size_t cursor{0};
+    PaxPackedIndex index;
+  };
 
   ParallelTableScanSource(
       const Table* table, Schema output_schema,
@@ -634,6 +641,14 @@ class ParallelTableScanSource final : public PipelineSource {
     TileView typed_tile;
     std::vector<uint32_t> filter_sel;
     std::vector<DictCodeOkEntry> dict_code_ok_cache;
+    std::vector<PaxPackedCacheEntry> pax_packed_cache;
+    size_t pax_packed_block_idx{std::numeric_limits<size_t>::max()};
+    const LSTableStore* pax_packed_store{nullptr};
+    void ResetPaxPackedCache() noexcept {
+      pax_packed_cache.clear();
+      pax_packed_block_idx = std::numeric_limits<size_t>::max();
+      pax_packed_store = nullptr;
+    }
     std::optional<relational_detail::WorkerScanFilterPrograms::Cursor>
         filter_cursor;
     std::string tuple_buf;
@@ -707,24 +722,25 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] Status FilterTileRows(PipelineContext* ctx,
                                       const TileView& tile,
                                       WorkerState* w) const;
-  [[nodiscard]] Status AppendLSTableBlockSlice(const LSTablePageBlock& block,
-                                               uint32_t r0, size_t take,
-                                               ScanTileWriter* dst,
-                                               bool emit_only = false) const;
+  [[nodiscard]] Status AppendLSTableBlockSlice(
+      const LSTablePageBlock& block, uint32_t r0, size_t take,
+      ScanTileWriter* dst, bool emit_only = false,
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
   [[nodiscard]] Status AppendLSTableBlockGather(
       const LSTablePageBlock& block, uint32_t r0,
       const std::vector<uint32_t>& rel_sel, ScanTileWriter* dst,
-      bool emit_only = false) const;
+      bool emit_only = false,
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
   template <bool IsGather>
-  [[nodiscard]] Status AppendLSTableBlockRows(const LSTablePageBlock& block,
-                                              uint32_t r0, size_t count,
-                                              const uint32_t* rel_sel,
-                                              ScanTileWriter* dst,
-                                              bool emit_only = false) const;
+  [[nodiscard]] Status AppendLSTableBlockRows(
+      const LSTablePageBlock& block, uint32_t r0, size_t count,
+      const uint32_t* rel_sel, ScanTileWriter* dst, bool emit_only = false,
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
   [[nodiscard]] std::span<const slot_t> CompressedFilterColumns() const;
   [[nodiscard]] StatusOr<bool> TryFilterPackedColumns(
       PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
-      uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const;
+      uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel,
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel, PipelineContext* ctx = nullptr,

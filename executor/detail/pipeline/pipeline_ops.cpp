@@ -6854,10 +6854,42 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
+namespace {
+std::optional<PaxPackedView> LookupPaxPackedView(
+    std::span<const uint8_t> raw, uint32_t row,
+    std::vector<ParallelTableScanSource::PaxPackedCacheEntry>* cache) noexcept {
+  if (cache == nullptr) {
+    return FindPaxPackedView(raw, row);
+  }
+  for (auto& entry : *cache) {
+    if (entry.data == raw.data() && entry.size == raw.size()) {
+      return entry.index.Find(row, &entry.cursor);
+    }
+  }
+  PaxPackedIndex index;
+  if (!BuildPaxPackedIndex(raw, &index)) {
+    return std::nullopt;
+  }
+  size_t cursor = 0;
+  const auto view = index.Find(row, &cursor);
+  try {
+    cache->push_back(ParallelTableScanSource::PaxPackedCacheEntry{
+        .data = raw.data(),
+        .size = raw.size(),
+        .cursor = cursor,
+        .index = std::move(index),
+    });
+  } catch (const std::bad_alloc&) {
+  }
+  return view;
+}
+}  // namespace
+
 template <bool IsGather>
 Status ParallelTableScanSource::AppendLSTableBlockRows(
     const LSTablePageBlock& block, uint32_t r0, size_t count,
-    const uint32_t* rel_sel, ScanTileWriter* dst, bool emit_only) const {
+    const uint32_t* rel_sel, ScanTileWriter* dst, bool emit_only,
+    std::vector<PaxPackedCacheEntry>* pax_cache) const {
   if (count == 0) {
     return Status::kSuccess;
   }
@@ -7059,7 +7091,7 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
             cb.pax_scheme == PaxChunk::Scheme::kRle &&
             (col_type == ValueType::kInt64 || col_type == ValueType::kDate ||
              col_type == ValueType::kTime)) {
-          if (auto pv = FindPaxPackedView(cb.pax_native_bytes, r0);
+          if (auto pv = LookupPaxPackedView(cb.pax_native_bytes, r0, pax_cache);
               pv.has_value() && !pv->runs.empty() && r0 >= pv->start_row &&
               (pv->row_count - (r0 - pv->start_row)) >= count) {
             const uint32_t off = r0 - pv->start_row;
@@ -7134,7 +7166,8 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
           if (!cb.pax_native_bytes.empty() &&
               (cb.pax_scheme == PaxChunk::Scheme::kForBp ||
                cb.pax_scheme == PaxChunk::Scheme::kBitWeave)) {
-            if (const auto pv = FindPaxPackedView(cb.pax_native_bytes, r0);
+            if (const auto pv =
+                    LookupPaxPackedView(cb.pax_native_bytes, r0, pax_cache);
                 pv.has_value() && pv->dictionary.empty() && pv->runs.empty() &&
                 r0 >= pv->start_row &&
                 (pv->row_count - (r0 - pv->start_row)) >= count &&
@@ -7251,17 +7284,18 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
 
 Status ParallelTableScanSource::AppendLSTableBlockSlice(
     const LSTablePageBlock& block, uint32_t r0, size_t take,
-    ScanTileWriter* dst, bool emit_only) const {
-  return AppendLSTableBlockRows<false>(block, r0, take, nullptr, dst,
-                                       emit_only);
+    ScanTileWriter* dst, bool emit_only,
+    std::vector<PaxPackedCacheEntry>* pax_cache) const {
+  return AppendLSTableBlockRows<false>(block, r0, take, nullptr, dst, emit_only,
+                                       pax_cache);
 }
 
 Status ParallelTableScanSource::AppendLSTableBlockGather(
     const LSTablePageBlock& block, uint32_t r0,
-    const std::vector<uint32_t>& rel_sel, ScanTileWriter* dst,
-    bool emit_only) const {
+    const std::vector<uint32_t>& rel_sel, ScanTileWriter* dst, bool emit_only,
+    std::vector<PaxPackedCacheEntry>* pax_cache) const {
   return AppendLSTableBlockRows<true>(block, r0, rel_sel.size(), rel_sel.data(),
-                                      dst, emit_only);
+                                      dst, emit_only, pax_cache);
 }
 
 std::span<const slot_t> ParallelTableScanSource::CompressedFilterColumns()
@@ -7272,15 +7306,16 @@ std::span<const slot_t> ParallelTableScanSource::CompressedFilterColumns()
 }
 
 namespace {
-std::optional<PaxPackedView> ScanPackedView(const LSTableColumnBlock& cb,
-                                            uint32_t r0, size_t take) {
+std::optional<PaxPackedView> ScanPackedView(
+    const LSTableColumnBlock& cb, uint32_t r0, size_t take,
+    std::vector<ParallelTableScanSource::PaxPackedCacheEntry>* pax_cache) {
   if (!JitPackedLayout::SupportsSelection(cb.type) || cb.is_unsigned ||
       (cb.has_null && cb.Nulls().size() < r0 + take))
     return std::nullopt;
   PaxPackedView view{};
   const bool floating = cb.type == ValueType::kDouble;
   if (!floating && !cb.pax_native_bytes.empty()) {
-    const auto sub = FindPaxPackedView(cb.pax_native_bytes, r0);
+    const auto sub = LookupPaxPackedView(cb.pax_native_bytes, r0, pax_cache);
     if (!sub) return std::nullopt;
     view = *sub;
   } else if (!floating && cb.dict && cb.dict->active &&
@@ -7333,8 +7368,10 @@ struct RunBoundaries {
 
   void Mark(size_t row) { words[row / 64] |= uint64_t{1} << (row % 64); }
 
-  bool Intersect(const LSTableColumnBlock& column, uint32_t r0) {
-    auto view = ScanPackedView(column, r0, length);
+  bool Intersect(
+      const LSTableColumnBlock& column, uint32_t r0,
+      std::vector<ParallelTableScanSource::PaxPackedCacheEntry>* pax_cache) {
+    auto view = ScanPackedView(column, r0, length, pax_cache);
     if (!view || view->bits || !view->dictionary.empty() || view->fastlanes)
       return false;
     const CodecDesc desc = BindPaxCodecDesc(
@@ -7406,7 +7443,8 @@ struct RunBoundaries {
 
 StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
-    uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const {
+    uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel,
+    std::vector<PaxPackedCacheEntry>* pax_cache) const {
   if (!row_filter_batch_ || !take || take > UINT32_MAX - r0 ||
       columns.empty() || columns.size() != row_filter_batch_->slot_count)
     return false;
@@ -7423,7 +7461,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     const Column& col_schema =
         table_->GetSchema().GetColumn(predicate->slots[i]);
     if (cb.type != col_schema.Type()) return false;
-    auto sub = ScanPackedView(cb, r0, take);
+    auto sub = ScanPackedView(cb, r0, take, pax_cache);
     if (!sub) return false;
     auto& view = views[i];
     view = *sub;
@@ -10066,6 +10104,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
     }
     if (state == BlockState::kEnd) {
       w.eof = true;
+      w.ResetPaxPackedCache();
       w.typed_tile.Reset();
       w.typed_arena.ReleaseAll();
       return finish_out();
@@ -10087,6 +10126,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       }
       if (lstable_slices_.empty() &&
           (!w.has_lstable_block || w.lstable_row_cursor == 0)) {
+        w.ResetPaxPackedCache();
         w.lstable_mvcc_fallback = true;
         if (w.has_lstable_block) {
           w.has_lstable_block = false;
@@ -10113,6 +10153,12 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
                          "table modified concurrently during columnar scan");
     }
     const LSTablePageBlock& blk = lstable_store_->blocks[w.lstable_block_idx];
+    if (w.pax_packed_block_idx != w.lstable_block_idx ||
+        w.pax_packed_store != lstable_store_.get()) {
+      w.pax_packed_cache.clear();
+      w.pax_packed_block_idx = w.lstable_block_idx;
+      w.pax_packed_store = lstable_store_.get();
+    }
     if (w.lstable_row_cursor >= w.lstable_row_end) {
       w.has_lstable_block = false;
       continue;
@@ -10138,7 +10184,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         for (; col < OutputColumnCount(); ++col) {
           const auto& block = blk.columns[TableColumnSlot(col)];
           if (block.type != output_schema_.GetColumn(col).Type() ||
-              !runs.Intersect(block, w.lstable_row_cursor))
+              !runs.Intersect(block, w.lstable_row_cursor, &w.pax_packed_cache))
             break;
         }
         if (col == OutputColumnCount())
@@ -10147,7 +10193,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           take = runs.length;
           RETURN_IF_FAIL(AppendLSTableBlockRows<true>(
               blk, w.lstable_row_cursor, representatives, starts.data(),
-              &out_writer));
+              &out_writer, /*emit_only=*/false, &w.pax_packed_cache));
           weights->size = representatives;
           if (ctx != nullptr) {
             ctx->c10_run_aligned_batches.fetch_add(1,
@@ -10159,7 +10205,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       }
       if (!representatives)
         RETURN_IF_FAIL(AppendLSTableBlockSlice(blk, w.lstable_row_cursor, take,
-                                               &out_writer));
+                                               &out_writer, /*emit_only=*/false,
+                                               &w.pax_packed_cache));
       const uint32_t next_cur =
           w.lstable_row_cursor + static_cast<uint32_t>(take);
       record_consumed(w.lstable_block_idx, w.lstable_row_cursor, next_cur);
@@ -10203,10 +10250,11 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       }
       std::array<const LSTableColumnBlock*, kMaxJitCols> keys;
       for (size_t i = 0; i < cols.size(); ++i) keys[i] = &blk.columns[cols[i]];
-      ASSIGN_OR_RETURN(bool, compressed,
-                       TryFilterPackedColumns(
-                           ctx, std::span(keys).first(cols.size()),
-                           w.lstable_row_cursor, direct_take, &w.filter_sel));
+      ASSIGN_OR_RETURN(
+          bool, compressed,
+          TryFilterPackedColumns(ctx, std::span(keys).first(cols.size()),
+                                 w.lstable_row_cursor, direct_take,
+                                 &w.filter_sel, &w.pax_packed_cache));
       if (compressed) {
         w.last_packed_kept = w.filter_sel.size();
         w.last_packed_taken = direct_take;
@@ -10254,12 +10302,12 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           }
           RETURN_IF_FAIL(
               sel_n == direct_take
-                  ? AppendLSTableBlockSlice(blk, w.lstable_row_cursor,
-                                            direct_take, &out_writer,
-                                            /*emit_only=*/true)
-                  : AppendLSTableBlockGather(blk, w.lstable_row_cursor,
-                                             w.filter_sel, &out_writer,
-                                             /*emit_only=*/true));
+                  ? AppendLSTableBlockSlice(
+                        blk, w.lstable_row_cursor, direct_take, &out_writer,
+                        /*emit_only=*/true, &w.pax_packed_cache)
+                  : AppendLSTableBlockGather(
+                        blk, w.lstable_row_cursor, w.filter_sel, &out_writer,
+                        /*emit_only=*/true, &w.pax_packed_cache));
         }
         const uint32_t next_cur =
             w.lstable_row_cursor + static_cast<uint32_t>(direct_take);
@@ -10322,6 +10370,12 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           break;
         }
       }
+      if (w.pax_packed_block_idx != w.lstable_block_idx ||
+          w.pax_packed_store != lstable_store_.get()) {
+        w.ResetPaxPackedCache();
+        w.pax_packed_block_idx = w.lstable_block_idx;
+        w.pax_packed_store = lstable_store_.get();
+      }
       const LSTablePageBlock& cur_blk =
           lstable_store_->blocks[w.lstable_block_idx];
       const auto cur_avail =
@@ -10383,15 +10437,18 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
               pre_first, &w.filter_sel, &w.tuple_buf);
         }
         if (pre_first || w.filter_sel.size() == take) {
-          RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
-                                                 take, &typed_writer));
+          RETURN_IF_FAIL(AppendLSTableBlockSlice(
+              cur_blk, w.lstable_row_cursor, take, &typed_writer,
+              /*emit_only=*/false, &w.pax_packed_cache));
         } else if (!w.filter_sel.empty()) {
-          RETURN_IF_FAIL(AppendLSTableBlockGather(cur_blk, w.lstable_row_cursor,
-                                                  w.filter_sel, &typed_writer));
+          RETURN_IF_FAIL(AppendLSTableBlockGather(
+              cur_blk, w.lstable_row_cursor, w.filter_sel, &typed_writer,
+              /*emit_only=*/false, &w.pax_packed_cache));
         }
       } else {
-        RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
-                                               take, &typed_writer));
+        RETURN_IF_FAIL(AppendLSTableBlockSlice(
+            cur_blk, w.lstable_row_cursor, take, &typed_writer,
+            /*emit_only=*/false, &w.pax_packed_cache));
       }
       const uint32_t next_cur =
           w.lstable_row_cursor + static_cast<uint32_t>(take);
@@ -10407,6 +10464,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       }
       typed_writer.Abort();
       w.eof = true;
+      w.ResetPaxPackedCache();
       w.typed_arena.ReleaseAll();
       return finish_out();
     }
@@ -11195,6 +11253,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
 Status ParallelTableScanSource::OpenNextMorselIter(Transaction& txn,
                                                    QueryMemoryGrant* grant,
                                                    WorkerState* w) {
+  w->ResetPaxPackedCache();
   Table::ScanMorsel morsel;
   if (w->lstable_mvcc_fallback && lstable_store_ != nullptr) {
     const std::optional<size_t> bi_opt =
@@ -11440,6 +11499,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
   auto retire_invalid_iter = [&]() -> Status {
     const Status st = w.iter->GetStatus();
     w.iter.reset();
+    w.ResetPaxPackedCache();
     return st;
   };
   const size_t batch_cap = std::min(max_rows, kDefaultVectorSize);
@@ -11478,12 +11538,14 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
       }
       if (use_full_scan_tlcs_) {
         w.eof = true;
+        w.ResetPaxPackedCache();
         w.typed_tile.Reset();
         w.typed_arena.ReleaseAll();
         return finish_out();
       }
       RETURN_IF_FAIL(OpenNextMorselIter(txn, &ctx->grant, &w));
       if (w.eof) {
+        w.ResetPaxPackedCache();
         w.typed_tile.Reset();
         w.typed_arena.ReleaseAll();
         return finish_out();
@@ -11549,6 +11611,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
       }
       if (row_filter_ != nullptr && row_filter_->compile_decided_reject) {
         w.eof = true;
+        w.ResetPaxPackedCache();
         w.typed_tile.Reset();
         w.typed_arena.ReleaseAll();
         return finish_out();
@@ -11568,11 +11631,16 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
         selection.covered_peeks = &peek_compares_;
         selection.scratch = scratch;
         selection.rows = &w.filter_sel;
-        selection.select =
-            [this, ctx](std::span<const LSTableColumnBlock* const> keys,
-                        uint32_t r0, size_t& n, std::vector<uint32_t>* rows) {
-              return TryFilterPackedColumns(ctx, keys, r0, n, rows);
-            };
+        selection.select = [this, ctx, &w](
+                               std::span<const LSTableColumnBlock* const> keys,
+                               uint32_t r0, size_t& n,
+                               std::vector<uint32_t>* rows) {
+          if (w.pax_packed_cache.size() >= 16U) {
+            w.ResetPaxPackedCache();
+          }
+          return TryFilterPackedColumns(ctx, keys, r0, n, rows,
+                                        &w.pax_packed_cache);
+        };
         w.typed_batch.selection = &selection;
       }
       w.typed_batch.capture_positions = capture_positions_;
@@ -11583,6 +11651,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
           w.iter->DecodeNextTypedBatch(&w.typed_batch, decode_limit);
       w.iter->DropPageLatch();
       w.typed_batch.selection = nullptr;
+      if (!w.iter->IsValid()) {
+        w.ResetPaxPackedCache();
+      }
       RETURN_IF_FAIL(w.iter->GetStatus());
       if (count > 0 && selection.applied &&
           composite_runtime_filters_.empty() && pending_size() == 0) {
@@ -11851,6 +11922,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     w.iter->DropPageLatch();
     if (const Status st = w.iter->GetStatus(); !st.ok()) {
       w.iter.reset();
+      w.ResetPaxPackedCache();
       out->Reset();
       return st;
     }
@@ -11859,6 +11931,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     }
     if (!w.iter->IsValid()) {
       w.iter.reset();
+      w.ResetPaxPackedCache();
     }
   }
 }

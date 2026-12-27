@@ -1552,6 +1552,182 @@ bool PaxPackedView::NextRun(i64* value, u32* count) noexcept {
   return true;
 }
 
+namespace {
+bool ParsePaxPackedSub(const PaxSubView& s, u32 start,
+                       std::optional<PaxPackedView>* view_out) noexcept {
+  const auto len = As<size_t>(s.region_end - s.region);
+  if (s.row_count == 0 || len == 0) return false;
+  if (s.scheme == kRle) {
+    if (!s.param || s.param > s.row_count || len != 4 + u64{12} * s.param ||
+        ReadBE32(s.region) != s.param)
+      return false;
+    PaxPackedView view{
+        .deltas = {},
+        .start_row = start,
+        .row_count = s.row_count,
+        .base = 0,
+        .bits = 0,
+        .msb_first = false,
+        .runs = {reinterpret_cast<const u8*>(s.region + 4), len - 4}};
+    u32 remaining = s.row_count;
+    for (auto cursor = view; !cursor.runs.empty();) {
+      i64 value;
+      u32 count;
+      if (!cursor.NextRun(&value, &count) || count > remaining) return false;
+      remaining -= count;
+    }
+    if (remaining) return false;
+    *view_out = view;
+    return true;
+  }
+  const bool dict = s.scheme == kDict || s.scheme == kOpDict;
+  if (!dict && s.scheme != kPlain && s.scheme != kConst && s.scheme != kForBp &&
+      s.scheme != kBitWeave) {
+    // Non-packed numeric subregions leave view_out empty while keeping the
+    // block valid; kFsst is invalid inside an INT64 block.
+    view_out->reset();
+    return s.scheme != kFsst;
+  }
+  ParsedDictHeader d;
+  if (!ValidateFastRaNum(s.region, len, s.scheme, s.param, s.row_count, nullptr,
+                         &d))
+    return false;
+  if (dict) {
+    const size_t bytes = size_t{d.ncodes} * sizeof(i64);
+    if (s.param != d.ncodes || As<size_t>(s.region_end - d.dict) != bytes)
+      return false;
+    *view_out = PaxPackedView{
+        .deltas = {reinterpret_cast<const u8*>(d.codes),
+                   As<size_t>(d.dict - d.codes)},
+        .start_row = start,
+        .row_count = s.row_count,
+        .base = 0,
+        .bits = As<u8>(d.cw),
+        .msb_first = false,
+        .dictionary = {reinterpret_cast<const u8*>(d.dict), bytes}};
+    return true;
+  }
+  const bool plain = s.scheme == kPlain;
+  const bool is_const = s.scheme == kConst;
+  const bool for_bp = s.scheme == kForBp;
+  const bool weave = s.scheme == kBitWeave;
+  const size_t prefix = plain ? 0 : weave ? 9 : 8;
+  const u8 bits = plain      ? 64
+                  : is_const ? 0
+                  : weave    ? As<u8>(s.region[8])
+                             : As<u8>(s.param);
+  if (((plain || is_const) && s.param != 0) ||
+      (weave && (!bits || bits != s.param)) ||
+      (for_bp && (!bits || bits > 64)) ||
+      len != prefix + fastlanes::PackedByteSize(s.row_count, bits))
+    return false;
+  *view_out = PaxPackedView{
+      .deltas = {reinterpret_cast<const u8*>(s.region + prefix), len - prefix},
+      .start_row = start,
+      .row_count = s.row_count,
+      .base = plain
+                  ? 0
+                  : As<i64>(is_const ? ReadBE64(s.region) : ReadLE64(s.region)),
+      .bits = bits,
+      .msb_first = false,
+      .fastlanes = for_bp && s.row_count == kRgRows};
+  return true;
+}
+}  // namespace
+
+std::optional<PaxPackedView> PaxPackedIndex::Find(
+    uint32_t row, size_t* cursor) const noexcept {
+  if (!valid || row >= total_rows || views.empty()) {
+    return std::nullopt;
+  }
+  auto matches = [row](const PaxPackedView& v) noexcept {
+    return row >= v.start_row && row - v.start_row < v.row_count;
+  };
+  if (cursor != nullptr) {
+    const size_t i = *cursor;
+    if (i < views.size()) {
+      if (matches(views[i])) {
+        return views[i];
+      }
+      if (i + 1U < views.size() && matches(views[i + 1U])) {
+        *cursor = i + 1U;
+        return views[i + 1U];
+      }
+    }
+  }
+  const auto it =
+      std::upper_bound(views.begin(), views.end(), row,
+                       [](uint32_t r, const PaxPackedView& v) noexcept {
+                         return r < v.start_row;
+                       });
+  if (it == views.begin()) {
+    return std::nullopt;
+  }
+  const auto idx = static_cast<size_t>((it - views.begin()) - 1);
+  if (!matches(views[idx])) {
+    return std::nullopt;
+  }
+  if (cursor != nullptr) {
+    *cursor = idx;
+  }
+  return views[idx];
+}
+
+bool BuildPaxPackedIndex(Span<const u8> raw, PaxPackedIndex* out,
+                         bool* oom_out) noexcept {
+  if (oom_out != nullptr) {
+    *oom_out = false;
+  }
+  if (out == nullptr) {
+    return false;
+  }
+  out->Reset();
+  size_t pos = 0;
+  PaxWireHeader hdr;
+  if (!ReadHdr(raw, &pos, &hdr) || hdr.type != kInt64) {
+    return false;
+  }
+  try {
+    // Cap initial reservation against minimum serialized subregion size (13B)
+    // so a corrupt sub_count cannot trigger a huge allocation.
+    const size_t max_possible = (raw.size() - pos) / 13U;
+    out->views.reserve(std::min<size_t>(hdr.sub_count, max_possible));
+  } catch (const std::bad_alloc&) {
+    out->Reset();
+    if (oom_out != nullptr) {
+      *oom_out = true;
+    }
+    return false;
+  }
+  bool oom = false;
+  const bool ok = ForEachBytesSub(raw, hdr.sub_count, hdr.total_rows, pos,
+                                  [&](const PaxSubView& s, u32 start) noexcept {
+                                    std::optional<PaxPackedView> view;
+                                    if (!ParsePaxPackedSub(s, start, &view)) {
+                                      return false;
+                                    }
+                                    if (view.has_value()) {
+                                      try {
+                                        out->views.push_back(*view);
+                                      } catch (const std::bad_alloc&) {
+                                        oom = true;
+                                        return false;
+                                      }
+                                    }
+                                    return true;
+                                  });
+  if (!ok || oom) {
+    out->Reset();
+    if (oom_out != nullptr && oom) {
+      *oom_out = true;
+    }
+    return false;
+  }
+  out->total_rows = hdr.total_rows;
+  out->valid = true;
+  return true;
+}
+
 std::optional<PaxPackedView> FindPaxPackedView(Span<const u8> raw,
                                                u32 row) noexcept {
   size_t pos = 0;
@@ -1561,90 +1737,18 @@ std::optional<PaxPackedView> FindPaxPackedView(Span<const u8> raw,
   std::optional<PaxPackedView> result;
   // Finish the directory walk even after finding the row. A truncated tail
   // or inconsistent total invalidates the block.
-  const bool ok = ForEachBytesSub(
-      raw, hdr.sub_count, hdr.total_rows, pos,
-      [&](const PaxSubView& s, u32 start) {
-        const bool hit = row >= start && row - start < s.row_count;
-        const auto len = As<size_t>(s.region_end - s.region);
-        if (s.row_count == 0 || len == 0) return false;
-        if (s.scheme == kRle) {
-          if (!s.param || s.param > s.row_count ||
-              len != 4 + u64{12} * s.param || ReadBE32(s.region) != s.param)
-            return false;
-          PaxPackedView view{
-              .deltas = {},
-              .start_row = start,
-              .row_count = s.row_count,
-              .base = 0,
-              .bits = 0,
-              .msb_first = false,
-              .runs = {reinterpret_cast<const u8*>(s.region + 4), len - 4}};
-          u32 remaining = s.row_count;
-          for (auto cursor = view; !cursor.runs.empty();) {
-            i64 value;
-            u32 count;
-            if (!cursor.NextRun(&value, &count) || count > remaining)
-              return false;
-            remaining -= count;
-          }
-          if (remaining) return false;
-          if (hit) result = view;
-          return true;
-        }
-        const bool dict = s.scheme == kDict || s.scheme == kOpDict;
-        if (!dict && s.scheme != kPlain && s.scheme != kConst &&
-            s.scheme != kForBp && s.scheme != kBitWeave)
-          return !hit && s.scheme != kFsst;
-        ParsedDictHeader d;
-        if (!ValidateFastRaNum(s.region, len, s.scheme, s.param, s.row_count,
-                               nullptr, &d))
-          return false;
-        if (dict) {
-          const size_t bytes = size_t{d.ncodes} * sizeof(i64);
-          if (s.param != d.ncodes || As<size_t>(s.region_end - d.dict) != bytes)
-            return false;
-          if (hit) {
-            result = PaxPackedView{
-                .deltas = {reinterpret_cast<const u8*>(d.codes),
-                           As<size_t>(d.dict - d.codes)},
-                .start_row = start,
-                .row_count = s.row_count,
-                .base = 0,
-                .bits = As<u8>(d.cw),
-                .msb_first = false,
-                .dictionary = {reinterpret_cast<const u8*>(d.dict), bytes}};
-          }
-          return true;
-        }
-        const bool plain = s.scheme == kPlain;
-        const bool is_const = s.scheme == kConst;
-        const bool for_bp = s.scheme == kForBp;
-        const bool weave = s.scheme == kBitWeave;
-        const size_t prefix = plain ? 0 : weave ? 9 : 8;
-        const u8 bits = plain      ? 64
-                        : is_const ? 0
-                        : weave    ? As<u8>(s.region[8])
-                                   : As<u8>(s.param);
-        if (((plain || is_const) && s.param != 0) ||
-            (weave && (!bits || bits != s.param)) ||
-            (for_bp && (!bits || bits > 64)) ||
-            len != prefix + fastlanes::PackedByteSize(s.row_count, bits))
-          return false;
-        if (hit) {
-          result = PaxPackedView{
-              .deltas = {reinterpret_cast<const u8*>(s.region + prefix),
-                         len - prefix},
-              .start_row = start,
-              .row_count = s.row_count,
-              .base = plain ? 0
-                            : As<i64>(is_const ? ReadBE64(s.region)
-                                               : ReadLE64(s.region)),
-              .bits = bits,
-              .msb_first = false,
-              .fastlanes = for_bp && s.row_count == kRgRows};
-        }
-        return true;
-      });
+  const bool ok =
+      ForEachBytesSub(raw, hdr.sub_count, hdr.total_rows, pos,
+                      [&](const PaxSubView& s, u32 start) noexcept {
+                        std::optional<PaxPackedView> view;
+                        if (!ParsePaxPackedSub(s, start, &view)) {
+                          return false;
+                        }
+                        if (row >= start && row - start < s.row_count) {
+                          result = view;
+                        }
+                        return true;
+                      });
   return ok ? result : std::nullopt;
 }
 
