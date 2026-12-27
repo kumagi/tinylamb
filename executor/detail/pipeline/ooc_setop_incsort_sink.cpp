@@ -11,6 +11,7 @@
 #include "common/scope_exit.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/high_utils.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
@@ -19,6 +20,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/rewrite.hpp"
 #include "index/index.hpp"
 #include "index/index_scan_iterator.hpp"
@@ -1850,6 +1852,85 @@ OocConcatSource::OocConcatSource(std::vector<OocSetOpInputStream> inputs,
       }
     }
   }
+}
+
+bool OocConcatSource::EmitsUncollatedVarchar(slot_t slot) const noexcept {
+  if (!common_type_status_.ok() || stage_dynamic_ || inputs_.empty() ||
+      slot >= output_schema_.ColumnCount() ||
+      slot >= base_common_types_.size()) {
+    return false;
+  }
+  const Column& out_col = output_schema_.GetColumn(slot);
+  if (out_col.Type() != ValueType::kVarChar || out_col.GetCollation() != 0 ||
+      base_common_types_[slot] != ValueType::kVarChar) {
+    return false;
+  }
+  for (const OocSetOpInputStream& in : inputs_) {
+    if (slot >= in.schema.ColumnCount()) return false;
+    const Column& in_col = in.schema.GetColumn(slot);
+    if (in_col.GetCollation() != 0) return false;
+    if (slot < in.provably_null_cols.size() &&
+        in.provably_null_cols[slot] != 0) {
+      continue;
+    }
+    if (in_col.Type() != ValueType::kVarChar || !in.source) return false;
+    slot_t cur = slot;
+    bool resolved_const = false;
+    bool ok = true;
+    for (size_t i = in.operators.size(); i > 0; --i) {
+      const auto& op = in.operators[i - 1];
+      if (!op) {
+        ok = false;
+        break;
+      }
+      if (!op->BlocksRuntimeFilterPushdown()) {
+        continue;
+      }
+      const auto* proj = dynamic_cast<const ProjectOp*>(op.get());
+      if (!proj || cur >= proj->Expressions().size()) {
+        ok = false;
+        break;
+      }
+      const Expression& expr = proj->Expressions()[cur].expression;
+      if (!expr) {
+        ok = false;
+        break;
+      }
+      if (expr->Type() == TypeTag::kConstantValue) {
+        const Value& v = expr->AsConstantValue().GetValue();
+        if (v.IsNull() || (v.type == ValueType::kVarChar && !v.IsJson() &&
+                           v.Collation() == 0)) {
+          resolved_const = true;
+          break;
+        }
+        ok = false;
+        break;
+      }
+      std::optional<size_t> off;
+      try {
+        off = high_detail::ResolveColumnExprOffset(proj->InputSchema(), expr);
+      } catch (...) {
+        return false;
+      }
+      if (!off.has_value()) {
+        ok = false;
+        break;
+      }
+      const Column& src_col =
+          proj->InputSchema().GetColumn(static_cast<slot_t>(*off));
+      if (src_col.Type() != ValueType::kVarChar ||
+          src_col.GetCollation() != 0) {
+        ok = false;
+        break;
+      }
+      cur = static_cast<slot_t>(*off);
+    }
+    if (!ok) return false;
+    if (!resolved_const && !in.source->EmitsUncollatedVarchar(cur)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::optional<size_t> OocConcatSource::MaxParallelWorkers(PipelineContext*) {

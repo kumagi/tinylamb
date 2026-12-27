@@ -1813,6 +1813,77 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
                           PipelineWeights* weights) override;
   bool BindOutputColumns(const std::vector<size_t>& slots,
                          size_t input_width) override;
+  [[nodiscard]] bool EmitsUncollatedVarchar(
+      slot_t slot) const noexcept override {
+    if (!join_ctx_ || emit_surrogate_ids_ || emit_build_row_ids_) return false;
+    const auto& spec = join_ctx_->spec;
+    size_t logical = slot;
+    if (!join_ctx_->output_layout.slots.empty()) {
+      if (slot >= join_ctx_->output_layout.slots.size()) return false;
+      logical = join_ctx_->output_layout.slots[slot];
+    }
+    const bool pair_out =
+        spec.kind == JoinKind::kInner || spec.kind == JoinKind::kLeftOuter ||
+        spec.kind == JoinKind::kRightOuter || spec.kind == JoinKind::kFullOuter;
+    const bool left_only =
+        spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti ||
+        spec.kind == JoinKind::kNullAwareAnti || spec.kind == JoinKind::kMark;
+    if (!pair_out && !left_only) return false;
+    const size_t lw = spec.left_schema.ColumnCount();
+    const bool from_left = logical < lw;
+    if (!from_left && !pair_out) return false;
+    const size_t side_slot = from_left ? logical : (logical - lw);
+    const Schema& side_schema =
+        from_left ? spec.left_schema : spec.right_schema;
+    if (side_slot >= side_schema.ColumnCount()) return false;
+    const Column& col = side_schema.GetColumn(static_cast<slot_t>(side_slot));
+    if (col.Type() != ValueType::kVarChar || col.GetCollation() != 0) {
+      return false;
+    }
+    const bool from_probe = from_left ? !spec.build_left : spec.build_left;
+    if (from_probe) {
+      if (!probe_source_ || !probe_source_->EmitsUncollatedVarchar(
+                                static_cast<slot_t>(side_slot))) {
+        return false;
+      }
+      return std::ranges::all_of(probe_ops_, [](const auto& op) {
+        return op != nullptr && !op->BlocksRuntimeFilterPushdown();
+      });
+    }
+    if (join_ctx_->finalized && !join_ctx_->spilled) {
+      if (join_ctx_->BuildRowCount() == 0) return true;
+      if (join_ctx_->build_tuples.has_value() &&
+          join_ctx_->build_rows.empty() && !join_ctx_->build_tile.has_value()) {
+        const auto& layout = join_ctx_->build_tuples->Layout();
+        return side_slot < layout.ColumnCount() &&
+               (layout.TypeAt(side_slot) == ValueType::kVarChar ||
+                layout.TypeAt(side_slot) == ValueType::kNull);
+      }
+      if (join_ctx_->build_tile.has_value() &&
+          side_slot < join_ctx_->build_tile->ColumnCount()) {
+        const TileColumnView& bc =
+            join_ctx_->build_tile->Col(static_cast<slot_t>(side_slot));
+        if (bc.IsAllNull() ||
+            (bc.logical_type == ValueType::kNull && !bc.is_heterogeneous)) {
+          return true;
+        }
+        return bc.logical_type == ValueType::kVarChar && !bc.is_json &&
+               !bc.is_heterogeneous && !bc.has_mixed_collation &&
+               bc.collation == Collation::kNone &&
+               bc.encoding != TileEncoding::kRowRef &&
+               bc.phys_type.kind == PhysTypeKind::kSlice16;
+      }
+    }
+    if (auto bs = join_ctx_->build_source_weak.lock()) {
+      return bs->EmitsUncollatedVarchar(static_cast<slot_t>(side_slot)) &&
+             std::ranges::all_of(
+                 join_ctx_->build_ops_explain, [](const auto& ref) {
+                   auto op = ref.op.lock();
+                   return op != nullptr && !op->BlocksRuntimeFilterPushdown();
+                 });
+    }
+    return false;
+  }
   Status Open(PipelineContext* ctx) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override;
   [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
@@ -2267,6 +2338,8 @@ class OocConcatSource final : public PipelineSource {
  public:
   OocConcatSource(std::vector<OocSetOpInputStream> inputs, Schema output_schema,
                   const std::vector<ValueType>& common_types = {});
+  [[nodiscard]] bool EmitsUncollatedVarchar(
+      slot_t slot) const noexcept override;
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext*) override;
   Status Open(PipelineContext* ctx) override;
@@ -3355,6 +3428,11 @@ struct OocSharedCteState {
   std::vector<SpillSegmentId> spill_segments;
   SpillStore* spill_store{nullptr};
   uint64_t total_rows{0};
+  // Per-column proof (indexed by `schema` slot): 1 iff every consumed value in
+  // the column is proven to be uncollated non-JSON VARCHAR (or NULL) and the
+  // declared schema column is VARCHAR with collation 0. Populated in
+  // OocSharedCteSink::Combine before `published` is release-stored.
+  std::vector<uint8_t> uncollated_varchar_cols;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard;
   std::vector<QueryMemoryGrant::LocalBatchCache> charges;
 };
@@ -3392,6 +3470,7 @@ class OocSharedCteSink final : public PipelineSink {
     std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
     uint64_t rows{0};
     bool spilled{false};
+    std::vector<uint8_t> uncollated_varchar;
   };
 
   Status SpillWorker(PipelineContext* ctx, WorkerBuf* w);
@@ -3415,6 +3494,8 @@ class OocSharedCteSource final : public PipelineSource {
   // Explicitly marks this reader kDone (idempotent with destruction).
   void MarkDone() noexcept;
 
+  [[nodiscard]] bool EmitsUncollatedVarchar(
+      slot_t slot) const noexcept override;
   [[nodiscard]] bool CanReset() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
   Status Reset(PipelineContext* ctx) override { return Open(ctx); }

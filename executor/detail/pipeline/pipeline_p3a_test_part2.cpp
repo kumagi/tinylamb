@@ -9701,5 +9701,188 @@ TEST(PipelineP3aTest, TlcsPinFastPathSupportsCompositeRuntimeFilter) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3aTest, EmitsUncollatedVarcharOverridesFailClosed) {
+  const std::string db_name = "test_emit_uncoll_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  Column ci_col("ci_s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin_s", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema schema("t", {Column("s", ValueType::kVarChar),
+                            Column("id", ValueType::kInt64), ci_col, bin_col});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value("abc"), Value(int64_t{1}),
+                                            Value("X"), Value("Y")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  auto scan = std::make_shared<ParallelTableScanSource>(&tbl, schema);
+  ASSERT_TRUE(scan->EmitsUncollatedVarchar(0));
+  ASSERT_FALSE(scan->EmitsUncollatedVarchar(1));
+  ASSERT_FALSE(scan->EmitsUncollatedVarchar(2));
+  ASSERT_FALSE(scan->EmitsUncollatedVarchar(3));
+
+  DeferredPipelineSource deferred("d");
+  EXPECT_FALSE(deferred.EmitsUncollatedVarchar(0));
+  ASSERT_SUCCESS(deferred.Bind(scan, std::nullopt));
+  EXPECT_TRUE(deferred.EmitsUncollatedVarchar(0));
+  EXPECT_FALSE(deferred.EmitsUncollatedVarchar(1));
+  EXPECT_FALSE(deferred.EmitsUncollatedVarchar(2));
+  EXPECT_FALSE(deferred.EmitsUncollatedVarchar(9));
+
+  const Schema plain_schema("p", {Column("s", ValueType::kVarChar)});
+  for (bool spill : {false, true}) {
+    auto state = std::make_shared<OocSharedCteState>(plain_schema);
+    OocSharedCteSource cte_src(state);
+    EXPECT_FALSE(cte_src.EmitsUncollatedVarchar(0));
+    OocSharedCteSink sink(state);
+    PipelineContext ctx(&ro, QueryMemoryGrant{}, 1);
+    const bool prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(spill);
+    ScopeExit restore_spill([prev_spill] {
+      ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill);
+    });
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    TileBuilder tb;
+    tb.Reset(arena, plain_schema, 1, /*keep_positions=*/false);
+    ASSERT_SUCCESS(tb.AppendRow(Row({Value("ok")})));
+    TileView tile;
+    ASSERT_SUCCESS(tb.Finish(&tile));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    EXPECT_FALSE(cte_src.EmitsUncollatedVarchar(0));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                          sink.Finalize(&ctx));
+    (void)done;
+    EXPECT_TRUE(cte_src.EmitsUncollatedVarchar(0));
+    EXPECT_FALSE(cte_src.EmitsUncollatedVarchar(1));
+    state->ReleasePayload();
+    EXPECT_FALSE(cte_src.EmitsUncollatedVarchar(0));
+  }
+
+  {
+    auto state = std::make_shared<OocSharedCteState>(plain_schema);
+    OocSharedCteSink sink(state);
+    PipelineContext ctx(&ro, QueryMemoryGrant{}, 1);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    TileBuilder tb;
+    tb.Reset(arena, plain_schema, 1, /*keep_positions=*/false);
+    Value ci_val("AbC");
+    ci_val.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    ASSERT_SUCCESS(tb.AppendRow(Row({std::move(ci_val)})));
+    TileView tile;
+    ASSERT_SUCCESS(tb.Finish(&tile));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                          sink.Finalize(&ctx));
+    (void)done;
+    OocSharedCteSource cte_src(state);
+    EXPECT_FALSE(cte_src.EmitsUncollatedVarchar(0));
+  }
+
+  {
+    auto raw_state = std::make_shared<OocSharedCteState>(plain_schema);
+    raw_state->published.store(true, std::memory_order_release);
+    OocSharedCteSource cte_src(raw_state);
+    EXPECT_FALSE(cte_src.EmitsUncollatedVarchar(0));
+  }
+
+  const Schema s_one("o", {Column("s", ValueType::kVarChar)});
+  const Schema s_null("n", {Column("s", ValueType::kNull)});
+  const Schema s_ci("c", {ci_col});
+  const Schema s_bin("b", {bin_col});
+  auto scan_s = std::make_shared<ParallelTableScanSource>(
+      &tbl, s_one, std::vector<slot_t>{0});
+  OocConcatSource both_ok(
+      {{.source = scan_s, .operators = {}, .schema = s_one},
+       {.source = scan_s, .operators = {}, .schema = s_one}},
+      s_one);
+  EXPECT_TRUE(both_ok.EmitsUncollatedVarchar(0));
+
+  OocConcatSource with_provably_null(
+      {{.source = scan_s, .operators = {}, .schema = s_one},
+       {.source = std::make_shared<EmptyPipelineSource>(),
+        .operators = {},
+        .schema = s_null,
+        .provably_null_cols = {1}}},
+      s_one);
+  EXPECT_TRUE(with_provably_null.EmitsUncollatedVarchar(0));
+
+  OocConcatSource with_dynamic_null(
+      {{.source = scan_s, .operators = {}, .schema = s_one},
+       {.source = std::make_shared<EmptyPipelineSource>(),
+        .operators = {},
+        .schema = s_null}},
+      s_one);
+  EXPECT_FALSE(with_dynamic_null.EmitsUncollatedVarchar(0));
+
+  OocConcatSource conflicting_coll(
+      {{.source = scan_s, .operators = {}, .schema = s_ci},
+       {.source = scan_s, .operators = {}, .schema = s_bin}},
+      s_one);
+  EXPECT_FALSE(conflicting_coll.EmitsUncollatedVarchar(0));
+
+  auto unbound = std::make_shared<DeferredPipelineSource>("u");
+  OocConcatSource with_unbound(
+      {{.source = scan_s, .operators = {}, .schema = s_one},
+       {.source = unbound, .operators = {}, .schema = s_one}},
+      s_one);
+  EXPECT_FALSE(with_unbound.EmitsUncollatedVarchar(0));
+  ASSERT_SUCCESS(unbound->Bind(scan_s, std::nullopt));
+  EXPECT_TRUE(with_unbound.EmitsUncollatedVarchar(0));
+
+  auto proj_const_ok =
+      std::make_shared<ProjectOp>(std::vector<NamedExpression>{NamedExpression(
+                                      "s", ConstantValueExp(Value("lit")))},
+                                  s_one);
+  Value ci_lit("lit");
+  ci_lit.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  auto proj_const_ci =
+      std::make_shared<ProjectOp>(std::vector<NamedExpression>{NamedExpression(
+                                      "s", ConstantValueExp(ci_lit))},
+                                  s_one);
+  auto proj_col = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{NamedExpression("s", ColumnValueExp("s"))},
+      schema);
+  OocConcatSource with_proj_ok(
+      {{.source = scan, .operators = {proj_col}, .schema = s_one},
+       {.source = scan_s, .operators = {proj_const_ok}, .schema = s_one}},
+      s_one);
+  EXPECT_TRUE(with_proj_ok.EmitsUncollatedVarchar(0));
+  OocConcatSource with_proj_ci(
+      {{.source = scan, .operators = {proj_col}, .schema = s_one},
+       {.source = scan_s, .operators = {proj_const_ci}, .schema = s_one}},
+      s_one);
+  EXPECT_FALSE(with_proj_ci.EmitsUncollatedVarchar(0));
+
+  // OocAdaptiveHashProbeSource: probe side, build side, and blocking ops.
+  OocHashJoinSpec jspec;
+  jspec.left_schema = schema;
+  jspec.right_schema = s_one;
+  jspec.left_cols = {0};
+  jspec.right_cols = {0};
+  jspec.kind = JoinKind::kInner;
+  jspec.build_left = false;
+  auto jctx = std::make_shared<OocHashJoinContext>(jspec);
+  jctx->build_source_weak = scan_s;
+  OocAdaptiveHashProbeSource probe(jctx, scan, {});
+  EXPECT_TRUE(probe.EmitsUncollatedVarchar(0));
+  EXPECT_FALSE(probe.EmitsUncollatedVarchar(2));
+  EXPECT_TRUE(probe.EmitsUncollatedVarchar(4));
+  OocAdaptiveHashProbeSource probe_blocked(jctx, scan, {proj_col});
+  EXPECT_FALSE(probe_blocked.EmitsUncollatedVarchar(0));
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

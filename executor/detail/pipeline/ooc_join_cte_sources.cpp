@@ -6021,6 +6021,21 @@ void OocApplySource::DumpExplain(std::ostream& out, int indent) const {
 
 // --- 6. OocSharedCteState / OocSharedCteSink / OocSharedCteSource ---
 
+namespace {
+[[nodiscard]] bool IsUncollatedVarcharTileColumn(
+    const TileColumnView& col) noexcept {
+  if (col.IsAllNull() ||
+      (col.logical_type == ValueType::kNull && !col.is_heterogeneous)) {
+    return true;
+  }
+  return col.logical_type == ValueType::kVarChar && !col.is_json &&
+         !col.is_heterogeneous && !col.has_mixed_collation &&
+         col.collation == Collation::kNone &&
+         col.encoding != TileEncoding::kRowRef &&
+         col.phys_type.kind == PhysTypeKind::kSlice16;
+}
+}  // namespace
+
 void OocSharedCteState::ReleasePayload() noexcept {
   if (released.exchange(true, std::memory_order_acq_rel)) {
     return;
@@ -6110,13 +6125,16 @@ Status OocSharedCteSink::Init(PipelineContext* ctx, size_t worker_count) {
   }
   state_->published.store(false, std::memory_order_relaxed);
   state_->released.store(false, std::memory_order_relaxed);
+  state_->uncollated_varchar_cols.clear();
   const size_t wcount = std::max<size_t>(1, worker_count);
   auto* owner = state_->owner ? state_->owner : ctx;
   guard_.emplace(&owner->grant);
   workers_.clear();
   workers_.resize(wcount);
+  const size_t ncols = state_->schema.ColumnCount();
   for (WorkerBuf& w : workers_) {
     w.grant_cache.emplace(&owner->grant);
+    w.uncollated_varchar.assign(ncols, uint8_t{1});
   }
   return Status::kSuccess;
 }
@@ -6156,6 +6174,17 @@ Status OocSharedCteSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   }
   WorkerBuf& w = workers_[worker_id];
   w.rows += input.Size();
+  const size_t ncols = input.ColumnCount();
+  if (ncols != w.uncollated_varchar.size()) {
+    std::ranges::fill(w.uncollated_varchar, uint8_t{0});
+  } else {
+    for (size_t c = 0; c < ncols; ++c) {
+      if (w.uncollated_varchar[c] != 0 &&
+          !IsUncollatedVarcharTileColumn(input.Col(static_cast<slot_t>(c)))) {
+        w.uncollated_varchar[c] = 0;
+      }
+    }
+  }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (!w.spilled && !AlwaysSpill()) {
     // Compact any selection and flatten encodings into an immutable,
@@ -6210,6 +6239,23 @@ Status OocSharedCteSink::Combine(PipelineContext* ctx) {
     any_spilled = any_spilled || w.spilled;
   }
   state_->total_rows = total_rows;
+  const size_t ncols = state_->schema.ColumnCount();
+  state_->uncollated_varchar_cols.assign(ncols, uint8_t{0});
+  for (size_t c = 0; c < ncols; ++c) {
+    const Column& col = state_->schema.GetColumn(static_cast<slot_t>(c));
+    if (col.Type() != ValueType::kVarChar || col.GetCollation() != 0) {
+      continue;
+    }
+    bool all_ok = true;
+    for (const WorkerBuf& w : workers_) {
+      if (w.rows == 0) continue;
+      if (c >= w.uncollated_varchar.size() || w.uncollated_varchar[c] == 0) {
+        all_ok = false;
+        break;
+      }
+    }
+    state_->uncollated_varchar_cols[c] = all_ok ? uint8_t{1} : uint8_t{0};
+  }
   auto* owner = state_->owner ? state_->owner : ctx;
   state_->spill_store = &owner->spill_store;
   if (any_spilled) {
@@ -6287,6 +6333,15 @@ Status OocSharedCteSource::Open(PipelineContext* /*ctx*/) {
     serial_.chunk_end = state_->tiles.empty() ? state_->spill_segments.size()
                                               : state_->tiles.size();
   return Status::kSuccess;
+}
+
+bool OocSharedCteSource::EmitsUncollatedVarchar(slot_t slot) const noexcept {
+  if (!state_ || !state_->published.load(std::memory_order_acquire) ||
+      state_->released.load(std::memory_order_acquire)) {
+    return false;
+  }
+  return slot < state_->uncollated_varchar_cols.size() &&
+         state_->uncollated_varchar_cols[slot] != 0;
 }
 
 bool OocSharedCteSource::SupportsParallelPull() const noexcept {
