@@ -2474,6 +2474,152 @@ E R_DblNeg(const E& c) { return (c && !NonNum(c) && IsDbl(c)) ? c : E{}; }
 E R_UnifCase(const E& e) {
   return CaseMatchesElse(AsCase(e)) ? AsCase(e).else_clause_ : E{};
 }
+bool IsTemporalType(TT t) {
+  return t == TT::kDate || t == TT::kTimestamp || t == TT::kDatetime ||
+         t == TT::kTime;
+}
+bool IsBranchWrapper(const E& node) {
+  if (!node) {
+    return false;
+  }
+  if (HasType(node, TT::kCaseExp)) {
+    return true;
+  }
+  if (!HasType(node, TT::kFunctionCallExp)) {
+    return false;
+  }
+  const auto& fn = AsFn(node);
+  const std::string& nm = fn.FuncName();
+  const auto& args = fn.Args();
+  return (WordIn(" coalesce ifnull greatest least iferror nullif nulliferror ",
+                 nm) &&
+          !args.empty()) ||
+         (nm == "if" && args.size() >= 3);
+}
+bool AllWrapperLeavesTemporalOrNull(const E& node,  // NOLINT(misc-no-recursion)
+                                    TT target, const Schema& ts,
+                                    size_t depth = 0) {
+  if (!node || depth > 64) {
+    return false;
+  }
+  if (IsBranchWrapper(node)) {
+    return !AnyWrapperBranch(node, [&](const E& ch) {
+      return !AllWrapperLeavesTemporalOrNull(ch, target, ts, depth + 1);
+    });
+  }
+  return IsNullC(node) || ResType(node, ts) == target;
+}
+bool HasUnresolvedWrapperLeaf(const E& node,  // NOLINT(misc-no-recursion)
+                              const Schema& ts, size_t depth = 0) {
+  if (!node || depth > 64) {
+    return true;
+  }
+  if (IsBranchWrapper(node)) {
+    return AnyWrapperBranch(node, [&](const E& ch) {
+      return HasUnresolvedWrapperLeaf(ch, ts, depth + 1);
+    });
+  }
+  return !IsNullC(node) && ResType(node, ts) == TT::kInvalid;
+}
+bool IsExactSameBranch(const E& a, const E& b) {
+  if (!Same(a, b)) {
+    return false;
+  }
+  if (HasType(a, TT::kConstantValue) && HasType(b, TT::kConstantValue)) {
+    const Value& av = CVal(a);
+    const Value& bv = CVal(b);
+    if (av.type == VT::kDouble && bv.type == VT::kDouble &&
+        std::signbit(av.value.double_value) !=
+            std::signbit(bv.value.double_value)) {
+      return false;
+    }
+  }
+  return true;
+}
+E R_SimpIf(const E& expr) {
+  const auto& fn = AsFn(expr);
+  if (fn.FuncId() != ScalarFunctionId::kIf || fn.Args().size() != 3) {
+    return {};
+  }
+  const E& cond = fn.Args()[0];
+  const E& then_e = fn.Args()[1];
+  const E& else_e = fn.Args()[2];
+  if (!cond || !then_e || !else_e) {
+    return {};
+  }
+  // Identical branches: IF(c, x, x) -> x when `c` is pure and cannot throw.
+  // Checked before constant-condition folding so IF(TRUE, x, x) still folds
+  // without a schema; `x` is never compared to itself, preserving NULL, NaN,
+  // and single-evaluation volatile/throwing branches.
+  if (IsExactSameBranch(then_e, else_e) && NoThrow(cond) && SafeDup(cond)) {
+    return then_e;
+  }
+  const Schema& ts = CurS();
+  const auto is_int = [](TT t) {
+    return t == TT::kBigInt || t == TT::kInteger;
+  };
+  const auto is_num = [&](TT t) {
+    return is_int(t) || t == TT::kNumeric || t == TT::kDouble;
+  };
+  const TT ot = ResType(expr, ts);
+  const TT tt = ResType(then_e, ts);
+  const TT et = ResType(else_e, ts);
+  // Constant condition: IF(truthy, a, b) -> a, IF(falsy/NULL, a, b) -> b,
+  // preserving IfBranchesPromotedType / NormalizeIfBranch coercion and typed
+  // NULLs without dropping an unknown-type sibling that may widen a numeric
+  // branch when no schema is attached.
+  if (IsConst(cond)) {
+    const Value& cv = CVal(cond);
+    const bool take_then = !cv.IsNull() && cv.Truthy();
+    const E& taken = take_then ? then_e : else_e;
+    const E& dropped = take_then ? else_e : then_e;
+    const TT st = take_then ? tt : et;
+    const TT dt = take_then ? et : tt;
+    const bool null_c = IsNullC(taken);
+    if (!IsNullC(dropped) && dt == TT::kInvalid) {
+      return {};
+    }
+    if ((ot == TT::kDouble || ot == TT::kNumeric) && st != ot) {
+      return ((is_int(st) || null_c ||
+               (ot == TT::kDouble && st == TT::kNumeric)) &&
+              AllBranchesNumOrNull(taken, ts))
+                 ? CastExp(taken, ot == TT::kDouble ? "FLOAT64" : "NUMERIC")
+                 : E{};
+    }
+    if (null_c && ot != TT::kInvalid) {
+      return TypedNullCast(ot, Lit());
+    }
+    if (!null_c && ot != TT::kInvalid && st != ot &&
+        !(is_int(ot) && is_int(st))) {
+      return {};
+    }
+    return taken;
+  }
+  // Canonicalize to CASE WHEN cond THEN a ELSE b END so simplify_case and
+  // predicate_pushdown_case apply. Unlike IF (NormalizeIfBranch only widens
+  // INT64/NUMERIC/DOUBLE), CASE also parses VARCHAR against temporal types and
+  // returns kInvalid for mismatched types, so only lower when the two branches
+  // agree in type, are both numeric, or at least one is an untyped NULL.
+  // Also walk conditional wrappers (e.g. unlowered IF/IFERROR, whose static
+  // ResultType is their first non-kInvalid branch) so a nested VARCHAR leaf
+  // cannot be coerced when the outer CASE resolves to a temporal type, either
+  // now or later once a schema resolves a currently-unknown inner branch.
+  const bool compatible_for_case = IsNullC(then_e) || IsNullC(else_e) ||
+                                   (tt != TT::kInvalid && et != TT::kInvalid &&
+                                    (tt == et || (is_num(tt) && is_num(et))));
+  const auto branch_safe_for_case = [&](const E& branch) {
+    if (IsBranchWrapper(branch) && HasUnresolvedWrapperLeaf(branch, ts)) {
+      return false;
+    }
+    return !IsTemporalType(ot) ||
+           AllWrapperLeavesTemporalOrNull(branch, ot, ts);
+  };
+  if (!compatible_for_case || !branch_safe_for_case(then_e) ||
+      !branch_safe_for_case(else_e)) {
+    return {};
+  }
+  return CaseExp({{cond, then_e}}, else_e);
+}
 E LikeToCmp(const E& l, const E& pat_exp, BO target_op) {
   if (!l || !HasType(pat_exp, TT::kConstantValue) || HasParam(pat_exp) ||
       !IsPlainStr(l)) {
@@ -7549,6 +7695,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
         true);
     ab_f("double_negation", u2(UO::kNot), R_DblNot, true, true);
     ab_f("de_morgan", n_(ab("binary")), R_DeMorgan, true, true);
+    a1("simplify_if", fn(), R_SimpIf);
     a1("simplify_case", Is(TT::kCaseExp), [](const E& e) {
       if (E r = R_SimpCase(e)) {
         return r;
