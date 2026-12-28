@@ -1240,6 +1240,86 @@ TEST_F(LogicalSubqueryEntryTest, StarModifiersLowerDirectly) {
       LowersViaLogicalPlanBuilder("SELECT * REPLACE (1 AS missing) FROM o"));
 }
 
+TEST_F(LogicalSubqueryEntryTest, ParenthesizedJoinsPreserveAssociativity) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE pj_a (k INT64, av INT64);",
+           "INSERT INTO pj_a VALUES (1, 10), (2, 20), (3, 30);",
+           "CREATE TABLE pj_b (k INT64, bv INT64);",
+           "INSERT INTO pj_b VALUES (1, 100), (2, 200), (4, 400);",
+           "CREATE TABLE pj_c (k INT64, cv INT64);",
+           "INSERT INTO pj_c VALUES (1, 1000), (4, 4000);",
+           "CREATE TABLE pj_d (k INT64, dv INT64);",
+           "INSERT INTO pj_d VALUES (1, 9);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string left_over_inner =
+      "SELECT a.k, b.bv, c.cv FROM pj_a a LEFT JOIN "
+      "(pj_b b INNER JOIN pj_c c ON b.k = c.k) ON a.k = b.k ORDER BY a.k";
+  const std::string leading_paren =
+      "SELECT a.k, b.bv, c.cv FROM (pj_a a LEFT JOIN pj_b b ON a.k = b.k) "
+      "INNER JOIN pj_c c ON b.k = c.k ORDER BY a.k";
+  const std::string right_over_left =
+      "SELECT a.av, b.k, c.cv FROM pj_a a RIGHT JOIN "
+      "(pj_b b LEFT JOIN pj_c c ON b.k = c.k) ON a.k = b.k ORDER BY b.k";
+  const std::string full_over_inner =
+      "SELECT a.k, b.k, c.cv FROM pj_a a FULL JOIN "
+      "(pj_b b INNER JOIN pj_c c ON b.k = c.k) ON a.k = b.k "
+      "ORDER BY COALESCE(a.k, b.k)";
+  const std::string nested_three =
+      "SELECT a.k, b.bv, c.cv, d.dv FROM pj_a a LEFT JOIN "
+      "(pj_b b INNER JOIN (pj_c c INNER JOIN pj_d d ON c.k = d.k) "
+      "ON b.k = c.k) ON a.k = b.k ORDER BY a.k";
+  const std::string inner_both =
+      "SELECT a.k, b.bv, c.cv, d.dv FROM (pj_a a INNER JOIN pj_b b ON a.k = "
+      "b.k) "
+      "INNER JOIN (pj_c c INNER JOIN pj_d d ON c.k = d.k) ON a.k = c.k";
+  const std::string nested_leading =
+      "SELECT a.k, b.bv, c.cv, d.dv FROM "
+      "((pj_a a INNER JOIN pj_b b ON a.k = b.k) INNER JOIN pj_c c ON b.k = "
+      "c.k) LEFT JOIN pj_d d ON c.k = d.k ORDER BY a.k";
+  const std::string single_paren =
+      "SELECT a.k, b.bv FROM (pj_a a INNER JOIN pj_b b ON a.k = b.k) "
+      "ORDER BY a.k";
+
+  for (const std::string& sql :
+       {left_over_inner, leading_paren, right_over_left, full_over_inner,
+        nested_three, inner_both, nested_leading, single_paren}) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows(left_over_inner), "1|100|1000;2|NULL|NULL;3|NULL|NULL");
+  EXPECT_EQ(Rows(leading_paren), "1|100|1000");
+  EXPECT_EQ(Rows(right_over_left), "10|1|1000;20|2|NULL;NULL|4|4000");
+  EXPECT_EQ(Rows(full_over_inner),
+            "1|1|1000;2|NULL|NULL;3|NULL|NULL;NULL|4|4000");
+  EXPECT_EQ(Rows(nested_three),
+            "1|100|1000|9;2|NULL|NULL|NULL;3|NULL|NULL|NULL");
+  EXPECT_EQ(Rows(inner_both), "1|100|1000|9");
+  EXPECT_EQ(Rows(nested_leading), "1|100|1000|9");
+  EXPECT_EQ(Rows(single_paren), "1|100;2|200");
+
+  // Duplicate alias across parentheses and out-of-scope ON references fail.
+  EXPECT_FALSE(ErrorOf("SELECT * FROM pj_a a JOIN (pj_a a JOIN pj_b b ON "
+                       "a.k = b.k) ON a.k = b.k")
+                   .empty());
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT * FROM pj_a a JOIN (pj_b b JOIN pj_c c ON a.k = c.k) "
+      "ON a.k = b.k"));
+  // NULL-supplying side of a parenthesized outer join must not trust NOT NULL.
+  EXPECT_EQ(Rows("SELECT a.k FROM pj_a a LEFT JOIN "
+                 "(pj_b b INNER JOIN pj_c c ON b.k = c.k) ON a.k = b.k "
+                 "WHERE c.k IS NULL ORDER BY a.k"),
+            "2;3");
+}
+
 }  // namespace
 
 }  // namespace tinylamb

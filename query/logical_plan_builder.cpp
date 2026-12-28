@@ -5,6 +5,7 @@
 #include <limits>
 #include <memory>
 #include <ranges>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -834,11 +835,24 @@ bool ExprContainsAggregate(  // NOLINT(misc-no-recursion)
   return std::ranges::any_of(ExpressionChildren(expr), ExprContainsAggregate);
 }
 
-bool IsSupportedGwSource(const SelectSource& src, bool allow_derived) {
-  if (src.unnest || src.is_lateral || src.from_nested_join ||
-      !src.nested_sources.empty() || src.sample.has_value() ||
+bool IsSupportedGwSource(const SelectSource& src, bool allow_derived,
+                         bool allow_nested = false) {
+  if (src.unnest || src.is_lateral || src.sample.has_value() ||
       !src.using_columns.empty()) {
     return false;
+  }
+  if (!allow_nested && (src.from_nested_join || !src.nested_sources.empty())) {
+    return false;
+  }
+  if (!src.nested_sources.empty()) {
+    return src.query == nullptr && src.table.empty() &&
+           !src.vector_search.has_value() &&
+           (src.join_type == JoinType::kInner ||
+            src.join_type == JoinType::kCross ||
+            ((src.join_type == JoinType::kLeft ||
+              src.join_type == JoinType::kRight ||
+              src.join_type == JoinType::kFull) &&
+             src.join_condition != nullptr));
   }
   if (src.vector_search.has_value()) {
     return src.join_type == JoinType::kInner ||
@@ -935,7 +949,7 @@ struct GwScopeFrame {
 
 using OuterScopeFrames = std::vector<GwScopeFrame>;
 
-bool ResolveInSourceList(const std::vector<GwSourceSchema>& sources,
+bool ResolveInSourceList(std::span<const GwSourceSchema> sources,
                          const ColumnName& col, ColumnName* out,
                          bool* ambiguous) {
   size_t matches = 0;
@@ -962,7 +976,7 @@ bool ResolveInSourceList(const std::vector<GwSourceSchema>& sources,
 }
 
 bool ResolveInputColumn(
-    const std::vector<GwSourceSchema>& sources, const ColumnName& col,
+    std::span<const GwSourceSchema> sources, const ColumnName& col,
     ColumnName* out, const OuterScopeFrames* outer_frames = nullptr,
     const std::unordered_set<std::string>* synth_cols = nullptr,
     bool* used_outer = nullptr) {
@@ -1054,7 +1068,7 @@ bool IsLikelyAtMostOneRowScalarQuery(const SelectStatement& q) {
 }
 
 Expression QualifyInputExpr(  // NOLINT(misc-no-recursion)
-    const Expression& expr, const std::vector<GwSourceSchema>& sources,
+    const Expression& expr, std::span<const GwSourceSchema> sources,
     bool allow_star, bool* ok, const OuterScopeFrames* outer_frames = nullptr,
     const std::unordered_set<std::string>* synth_cols = nullptr,
     bool* used_outer = nullptr) {
@@ -1941,326 +1955,39 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   struct PreparedGwSource {
     std::string alias;
     std::string lower_alias;
+    std::vector<std::string> lower_aliases;
     JoinType join_type{JoinType::kInner};
     Expression qualified_on;
     LogicalNodePtr leaf;
+    std::vector<PreparedGwSource> nested_prepared;
     bool lateral{false};
+    bool nullable_side{false};
     std::shared_ptr<cascades::VectorSearchLogicalSpec> vector_search_spec;
     std::string vector_search_phys_table;
   };
   std::vector<GwSourceSchema> sources;
   std::vector<PreparedGwSource> prepared;
   sources.reserve(select.Sources().size());
-  prepared.reserve(select.Sources().size());
   std::unordered_set<std::string> seen_aliases;
   bool has_outer_join = false;
   bool may_throw = false;
   bool used_outer = false;
   bool ok = true;
   std::vector<Expression> on_subq_conjs;
-  // Block hoisting an INNER JOIN ON subquery past a later RIGHT/FULL join or
-  // potentially-throwing LATERAL source.
-  std::optional<size_t> last_right_or_full_src;
-  for (size_t si = 0; si < select.Sources().size(); ++si) {
-    const SelectSource& src = select.Sources()[si];
-    if (src.join_type == JoinType::kRight || src.join_type == JoinType::kFull ||
-        src.is_lateral) {
-      last_right_or_full_src = si;
-    }
-  }
-
-  for (size_t si = 0; si < select.Sources().size(); ++si) {
-    const SelectSource& src = select.Sources()[si];
-    // A LATERAL derived table (explicit, or a derived table the frontend
-    // flagged because it references enclosing columns) lowers to a correlated
-    // subtree: at position 0 it only sees enclosing scopes, otherwise it is
-    // joined through a kApply (INNER / LEFT) that decorrelate.cpp unnests.
-    const bool lateral = src.is_lateral && src.query != nullptr &&
-                         lopts.allow_subquery && lopts.derived_plans == nullptr;
-    if (lateral) {
-      SelectSource as_derived = src;
-      as_derived.is_lateral = false;
-      if (!IsSupportedGwSource(as_derived, /*allow_derived=*/true) ||
-          src.join_type == JoinType::kRight ||
-          src.join_type == JoinType::kFull) {
-        return Status::kNotImplemented;
-      }
-    } else if (!IsSupportedGwSource(src, /*allow_derived=*/true)) {
-      return Status::kNotImplemented;
-    }
-    std::string alias = select_rewrite_detail::SourceEffectiveName(src);
-    if (alias.empty() && src.query != nullptr) {
-      alias = "$derived_" + std::to_string(state->cte_seq++);
-    }
-    const std::string lower_alias = AsciiToLower(alias);
-    if (alias.empty() || !seen_aliases.insert(lower_alias).second) {
-      return Status::kNotImplemented;
-    }
-    if (si == 0 && src.join_condition != nullptr) {
-      return Status::kNotImplemented;
-    }
-    const std::string internal_alias = state->AllocateInternalRel(alias);
-    LogicalNodePtr leaf;
-    Schema leaf_schema;
-    std::vector<std::string> bare_names;
-    std::shared_ptr<cascades::VectorSearchLogicalSpec> prepared_vs_spec;
-    std::string prepared_vs_phys;
-    if (lateral) {
-      OuterScopeFrames lateral_frames;
-      if (lopts.outer_frames != nullptr) {
-        lateral_frames = *lopts.outer_frames;
-      }
-      if (!sources.empty()) {
-        lateral_frames.push_back(
-            GwScopeFrame{.sources = sources, .shadow_sources = {}});
-      }
-      LowerSelectOptions lat_opts;
-      lat_opts.allow_with = true;
-      lat_opts.allow_inline_derived = true;
-      lat_opts.allow_star = lopts.allow_star;
-      lat_opts.allow_setop = lopts.allow_setop;
-      lat_opts.allow_distinct_agg = lopts.allow_distinct_agg;
-      lat_opts.allow_subquery = true;
-      lat_opts.compute_output_schema = true;
-      lat_opts.outer_frames =
-          lateral_frames.empty() ? nullptr : &lateral_frames;
-      ASSIGN_OR_RETURN(LoweredSelect, sub,
-                       LowerSelectToLogicalNode(*src.query, inner_ctes,
-                                                lat_opts, state, depth + 1));
-      if (!sub.node ||
-          sub.output_schema.ColumnCount() != sub.orig_out_names.size() ||
-          sub.orig_out_names.empty() ||
-          !HasUniqueNonEmptyNames(sub.orig_out_names)) {
-        return Status::kNotImplemented;
-      }
-      may_throw = may_throw || sub.may_throw;
-      used_outer = used_outer || sub.used_outer;
-      const std::string lat_tag = std::to_string(state->sq_seq++);
-      LogicalNodePtr body =
-          TrimLoweredSelectNode(builder, &sub, "lateral_trim_" + lat_tag);
-      std::vector<NamedExpression> rename;
-      rename.reserve(sub.orig_out_names.size());
-      bare_names.reserve(sub.orig_out_names.size());
-      for (size_t j = 0; j < sub.orig_out_names.size(); ++j) {
-        bare_names.push_back("__lat" + lat_tag + "_" + std::to_string(j));
-        rename.emplace_back(bare_names.back(), ColumnValueExp(ColumnName(
-                                                   "", sub.orig_out_names[j])));
-      }
-      leaf_schema =
-          StripSchemaQualifiers(sub.output_schema, sub.orig_out_names, alias);
-      leaf = builder.Project(std::move(body), std::move(rename),
-                             "lateral_" + lat_tag);
-    } else if (src.query != nullptr) {
-      if (lopts.derived_plans != nullptr) {
-        const auto dit = lopts.derived_plans->find(alias);
-        if (internal_alias != alias || dit == lopts.derived_plans->end() ||
-            dit->second == nullptr ||
-            dit->second->GetSchema().ColumnCount() == 0) {
-          return Status::kNotImplemented;
-        }
-        Plan dp = dit->second;
-        leaf_schema = dp->GetSchema();
-        leaf = builder.Derived(internal_alias, std::move(dp));
-      } else if (lopts.allow_inline_derived) {
-        LowerSelectOptions sub_opts;
-        sub_opts.allow_with = true;
-        sub_opts.allow_inline_derived = true;
-        sub_opts.allow_star = lopts.allow_star;
-        sub_opts.allow_setop = lopts.allow_setop;
-        sub_opts.allow_distinct_agg = lopts.allow_distinct_agg;
-        sub_opts.allow_subquery = lopts.allow_subquery;
-        sub_opts.compute_output_schema = true;
-        ASSIGN_OR_RETURN(LoweredSelect, sub,
-                         LowerSelectToLogicalNode(*src.query, inner_ctes,
-                                                  sub_opts, state, depth + 1));
-        if (!sub.node ||
-            sub.output_schema.ColumnCount() != sub.orig_out_names.size() ||
-            sub.orig_out_names.empty() ||
-            !HasUniqueNonEmptyNames(sub.orig_out_names)) {
-          return Status::kNotImplemented;
-        }
-        for (const std::string& cn : sub.orig_out_names) {
-          if (AsciiToLower(cn).starts_with("__gw_")) {
-            return Status::kNotImplemented;
-          }
-        }
-        LogicalNodePtr sub_body = TrimLoweredSelectNode(
-            builder, &sub, "sub_trim_" + std::to_string(state->cte_seq));
-        leaf_schema =
-            StripSchemaQualifiers(sub.output_schema, sub.orig_out_names, alias);
-        const std::string sub_name =
-            "$sub_" + std::to_string(state->cte_seq++) + "_" + alias;
-        plan_ir::CteMeta meta;
-        meta.name = sub_name;
-        meta.output_schema = leaf_schema;
-        const plan_ir::CteId sid = builder.RegisterCte(std::move(meta));
-        ++state->cte_ref_counts[sid];
-        may_throw = may_throw || sub.may_throw;
-        local_anchors.push_back(PendingAnchor{.id = sid,
-                                              .name = sub_name,
-                                              .body = std::move(sub_body),
-                                              .may_throw = sub.may_throw});
-        leaf = builder.CteConsumer(sid, sub_name, internal_alias,
-                                   "sub_" + std::to_string(sid));
-      } else {
-        return Status::kNotImplemented;
-      }
-    } else if (src.vector_search.has_value()) {
-      const VectorSearchSpec& spec = *src.vector_search;
-      ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl_ptr,
-                       ctx.GetTable(spec.table));
-      const Table& tbl = *tbl_ptr;
-      const Schema& base_sc = tbl.GetSchema();
-      std::optional<size_t> col_idx;
-      for (size_t ci = 0; ci < base_sc.ColumnCount(); ++ci) {
-        if (IdentifierEquals(base_sc.GetColumn(ci).Name().name, spec.column)) {
-          col_idx = ci;
-          break;
-        }
-      }
-      if (!col_idx.has_value()) {
-        return StatusError(StatusCode::kNotExists,
-                           "VECTOR_SEARCH: column not found: " + spec.column);
-      }
-      const Column& vec_col = base_sc.GetColumn(*col_idx);
-      if (!vec_col.IsVector()) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "VECTOR_SEARCH: column is not VECTOR: " + spec.column);
-      }
-      std::string index_name = spec.index_name;
-      if (index_name.empty()) {
-        const auto* found = tbl.FindVectorIndexForColumn(*col_idx);
-        if (found == nullptr) {
-          return StatusError(StatusCode::kNotExists,
-                             "VECTOR_SEARCH: no vector index found on " +
-                                 spec.table + "(" + spec.column + ")");
-        }
-        index_name = found->sc.name_;
-      } else {
-        const auto* found = tbl.FindVectorIndex(index_name);
-        if (found == nullptr) {
-          return StatusError(
-              StatusCode::kNotExists,
-              "VECTOR_SEARCH: vector index not found: " + index_name);
-        }
-        if (found->sc.key_.size() != 1 ||
-            found->sc.key_[0] != static_cast<slot_t>(*col_idx)) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "VECTOR_SEARCH: vector index " + index_name +
-                                 " does not index column " + spec.column);
-        }
-      }
-      auto eval_vs_const = [&](const Expression& e,
-                               const char* label) -> StatusOr<Value> {
-        try {
-          return e->Evaluate(Row{}, Schema("", {}));
-        } catch (const std::exception& ex) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
-              std::string("VECTOR_SEARCH ") + label + " error: " + ex.what());
-        }
-      };
-      ASSIGN_OR_RETURN(Value, q_val, eval_vs_const(spec.query, "query"));
-      if (q_val.IsNull() || !q_val.IsVector()) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "VECTOR_SEARCH query must evaluate to a non-NULL VECTOR");
-      }
-      uint16_t q_dim = 0;
-      RETURN_IF_FAIL(PeekVectorDimension(q_val.value.varchar_value, &q_dim));
-      if (q_dim != vec_col.VectorDimension()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "VECTOR_SEARCH query dimension mismatch");
-      }
-      auto eval_vs_int = [&](const Expression& e, const char* label,
-                             int64_t min_val,
-                             const char* msg) -> StatusOr<size_t> {
-        ASSIGN_OR_RETURN(Value, v, eval_vs_const(e, label));
-        if (v.IsNull() || v.type != ValueType::kInt64 ||
-            v.value.int_value < min_val) {
-          return StatusError(StatusCode::kInvalidArgument, msg);
-        }
-        return static_cast<size_t>(v.value.int_value);
-      };
-      ASSIGN_OR_RETURN(
-          size_t, top_k,
-          eval_vs_int(spec.top_k, "top_k", 1,
-                      "VECTOR_SEARCH top_k must be a positive integer"));
-      ASSIGN_OR_RETURN(
-          size_t, ef_search,
-          eval_vs_int(
-              spec.ef_search, "ef_search", 0,
-              "VECTOR_SEARCH ef_search must be a non-negative integer"));
-      std::vector<Column> vs_cols;
-      vs_cols.reserve(base_sc.ColumnCount() + 1);
-      for (size_t ci = 0; ci < base_sc.ColumnCount(); ++ci) {
-        Column col = base_sc.GetColumn(ci);
-        col.Name() = ColumnName(internal_alias, col.Name().name);
-        vs_cols.push_back(std::move(col));
-      }
-      vs_cols.emplace_back(ColumnName(internal_alias, "distance"),
-                           ValueType::kDouble,
-                           Constraint(Constraint::kNotNull));
-      leaf_schema = Schema(internal_alias, std::move(vs_cols));
-      auto vs_spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
-          cascades::VectorSearchLogicalSpec{
-              .table = std::string(base_sc.Name()),
-              .index_name = std::move(index_name),
-              .vector_column = vec_col.Name().name,
-              .vector_col_idx = *col_idx,
-              .query_vector = std::move(q_val),
-              .top_k = top_k,
-              .ef_search = ef_search,
-              .pushed_where = nullptr,
-          });
-      leaf = builder.VectorSearch(internal_alias, spec.table, vs_spec,
-                                  leaf_schema);
-      prepared_vs_spec = std::move(vs_spec);
-      prepared_vs_phys = std::string(base_sc.Name());
-    } else if (const auto cit = inner_ctes.find(AsciiToLower(src.table));
-               cit != inner_ctes.end()) {
-      leaf_schema = cit->second.schema;
-      ++state->cte_ref_counts[cit->second.id];
-      may_throw = may_throw || cit->second.may_throw;
-      leaf =
-          builder.CteConsumer(cit->second.id, cit->second.name, internal_alias,
-                              "cte_use_" + std::to_string(cit->second.id));
-    } else {
-      auto tbl_or = ctx.GetTable(src.table);
-      if (!tbl_or.HasValue() || tbl_or.Value() == nullptr) {
-        return Status::kNotImplemented;
-      }
-      leaf_schema = tbl_or.Value()->GetSchema();
-      leaf = builder.Scan(internal_alias, src.table);
-    }
-    for (size_t ci = 0; ci < leaf_schema.ColumnCount(); ++ci) {
-      if (AsciiToLower(leaf_schema.GetColumn(ci).Name().name)
-              .starts_with("__gw_")) {
-        return Status::kNotImplemented;
-      }
-    }
-    if (src.join_type == JoinType::kRight || src.join_type == JoinType::kFull) {
-      for (GwSourceSchema& prev : sources) {
-        prev.nullable_side = true;
-      }
-    }
-    sources.push_back(
-        GwSourceSchema{.user_alias = alias,
-                       .internal_alias = internal_alias,
-                       .schema = std::move(leaf_schema),
-                       .nullable_side = src.join_type == JoinType::kLeft ||
-                                        src.join_type == JoinType::kFull,
-                       .bare_names = std::move(bare_names)});
-    Expression qualified_on;
+  auto prepare_on_condition =
+      [&](const SelectSource& src, size_t si, size_t nested_depth,
+          size_t list_src_begin,
+          std::optional<size_t> list_last_right_or_full_src,
+          Expression* out_qualified_on) -> Status {
     Expression on_cond = src.join_condition;
     if (on_cond != nullptr && src.join_type == JoinType::kInner &&
-        lopts.allow_subquery &&
+        nested_depth == 0 && lopts.allow_subquery &&
         select_rewrite_detail::ContainsQueryExpression(on_cond)) {
       // An INNER join's ON conjuncts filter like WHERE conjuncts as long as
       // no later RIGHT/FULL join can re-introduce the rows they reject, so
       // subquery conjuncts join the WHERE subquery (kApply) pipeline below.
-      if (last_right_or_full_src.has_value() && *last_right_or_full_src > si) {
+      if (list_last_right_or_full_src.has_value() &&
+          *list_last_right_or_full_src > si) {
         return Status::kNotImplemented;
       }
       std::vector<Expression> plain_on;
@@ -2294,21 +2021,393 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           src.join_type == JoinType::kFull) {
         has_outer_join = true;
       }
-      qualified_on = QualifyInputExpr(on_cond, sources,
-                                      /*allow_star=*/false, &ok);
-      if (!ok || !qualified_on) {
+      const std::span<const GwSourceSchema> scope_slice(
+          sources.data() + list_src_begin, sources.size() - list_src_begin);
+      Expression qualified =
+          QualifyInputExpr(on_cond, scope_slice, /*allow_star=*/false, &ok);
+      if (!ok || !qualified) {
         return Status::kNotImplemented;
       }
+      *out_qualified_on = std::move(qualified);
     }
-    prepared.push_back(PreparedGwSource{
-        .alias = internal_alias,
-        .lower_alias = AsciiToLower(internal_alias),
-        .join_type = src.join_type,
-        .qualified_on = std::move(qualified_on),
-        .leaf = std::move(leaf),
-        .lateral = lateral && si > 0,
-        .vector_search_spec = std::move(prepared_vs_spec),
-        .vector_search_phys_table = std::move(prepared_vs_phys)});
+    return Status::kSuccess;
+  };
+  auto prepare_source_list =
+      [&](auto&& self, const std::vector<SelectSource>& src_list,
+          size_t nested_depth,
+          std::vector<PreparedGwSource>* out_prepared) -> Status {
+    if (nested_depth > kMaxDepth || src_list.empty()) {
+      return Status::kNotImplemented;
+    }
+    out_prepared->reserve(src_list.size());
+    const size_t list_src_begin = sources.size();
+    // Block hoisting an INNER JOIN ON subquery past a later RIGHT/FULL join or
+    // potentially-throwing LATERAL source (and only hoist at the top level).
+    std::optional<size_t> list_last_right_or_full_src;
+    if (nested_depth == 0) {
+      for (size_t si = 0; si < src_list.size(); ++si) {
+        const SelectSource& src = src_list[si];
+        if (src.join_type == JoinType::kRight ||
+            src.join_type == JoinType::kFull || src.is_lateral) {
+          list_last_right_or_full_src = si;
+        }
+      }
+    }
+    for (size_t si = 0; si < src_list.size(); ++si) {
+      const SelectSource& src = src_list[si];
+      if (!src.nested_sources.empty()) {
+        if (!IsSupportedGwSource(src, /*allow_derived=*/true,
+                                 /*allow_nested=*/true) ||
+            (si == 0 && src.join_condition != nullptr)) {
+          return Status::kNotImplemented;
+        }
+        const size_t part_src_begin = sources.size();
+        std::vector<PreparedGwSource> child_prepared;
+        RETURN_IF_FAIL(
+            self(self, src.nested_sources, nested_depth + 1, &child_prepared));
+        const size_t part_src_end = sources.size();
+        if (src.join_type == JoinType::kRight ||
+            src.join_type == JoinType::kFull) {
+          for (size_t k = list_src_begin; k < part_src_begin; ++k) {
+            sources[k].nullable_side = true;
+          }
+        }
+        if (src.join_type == JoinType::kLeft ||
+            src.join_type == JoinType::kFull) {
+          for (size_t k = part_src_begin; k < part_src_end; ++k) {
+            sources[k].nullable_side = true;
+          }
+        }
+        std::vector<std::string> sub_aliases;
+        sub_aliases.reserve(part_src_end - part_src_begin);
+        for (size_t k = part_src_begin; k < part_src_end; ++k) {
+          sub_aliases.push_back(AsciiToLower(sources[k].internal_alias));
+        }
+        Expression qualified_on;
+        RETURN_IF_FAIL(
+            prepare_on_condition(src, si, nested_depth, list_src_begin,
+                                 list_last_right_or_full_src, &qualified_on));
+        PreparedGwSource nested_ps;
+        nested_ps.lower_aliases = std::move(sub_aliases);
+        nested_ps.join_type = src.join_type;
+        nested_ps.qualified_on = std::move(qualified_on);
+        nested_ps.nested_prepared = std::move(child_prepared);
+        nested_ps.nullable_side = src.join_type == JoinType::kLeft ||
+                                  src.join_type == JoinType::kFull;
+        out_prepared->push_back(std::move(nested_ps));
+        continue;
+      }
+      // A LATERAL derived table (explicit, or a derived table the frontend
+      // flagged because it references enclosing columns) lowers to a correlated
+      // subtree: at position 0 it only sees enclosing scopes, otherwise it is
+      // joined through a kApply (INNER / LEFT) that decorrelate.cpp unnests.
+      const bool lateral = nested_depth == 0 && src.is_lateral &&
+                           src.query != nullptr && lopts.allow_subquery &&
+                           lopts.derived_plans == nullptr;
+      if (lateral) {
+        SelectSource as_derived = src;
+        as_derived.is_lateral = false;
+        if (!IsSupportedGwSource(as_derived, /*allow_derived=*/true,
+                                 /*allow_nested=*/true) ||
+            src.join_type == JoinType::kRight ||
+            src.join_type == JoinType::kFull) {
+          return Status::kNotImplemented;
+        }
+      } else if (!IsSupportedGwSource(src, /*allow_derived=*/true,
+                                      /*allow_nested=*/true)) {
+        return Status::kNotImplemented;
+      }
+      std::string alias = select_rewrite_detail::SourceEffectiveName(src);
+      if (alias.empty() && src.query != nullptr) {
+        alias = "$derived_" + std::to_string(state->cte_seq++);
+      }
+      const std::string lower_alias = AsciiToLower(alias);
+      if (alias.empty() || !seen_aliases.insert(lower_alias).second) {
+        return Status::kNotImplemented;
+      }
+      if (si == 0 && src.join_condition != nullptr) {
+        return Status::kNotImplemented;
+      }
+      const std::string internal_alias = state->AllocateInternalRel(alias);
+      LogicalNodePtr leaf;
+      Schema leaf_schema;
+      std::vector<std::string> bare_names;
+      std::shared_ptr<cascades::VectorSearchLogicalSpec> prepared_vs_spec;
+      std::string prepared_vs_phys;
+      if (lateral) {
+        OuterScopeFrames lateral_frames;
+        if (lopts.outer_frames != nullptr) {
+          lateral_frames = *lopts.outer_frames;
+        }
+        if (!sources.empty()) {
+          lateral_frames.push_back(
+              GwScopeFrame{.sources = sources, .shadow_sources = {}});
+        }
+        LowerSelectOptions lat_opts;
+        lat_opts.allow_with = true;
+        lat_opts.allow_inline_derived = true;
+        lat_opts.allow_star = lopts.allow_star;
+        lat_opts.allow_setop = lopts.allow_setop;
+        lat_opts.allow_distinct_agg = lopts.allow_distinct_agg;
+        lat_opts.allow_subquery = true;
+        lat_opts.compute_output_schema = true;
+        lat_opts.outer_frames =
+            lateral_frames.empty() ? nullptr : &lateral_frames;
+        ASSIGN_OR_RETURN(LoweredSelect, sub,
+                         LowerSelectToLogicalNode(*src.query, inner_ctes,
+                                                  lat_opts, state, depth + 1));
+        if (!sub.node ||
+            sub.output_schema.ColumnCount() != sub.orig_out_names.size() ||
+            sub.orig_out_names.empty() ||
+            !HasUniqueNonEmptyNames(sub.orig_out_names)) {
+          return Status::kNotImplemented;
+        }
+        may_throw = may_throw || sub.may_throw;
+        used_outer = used_outer || sub.used_outer;
+        const std::string lat_tag = std::to_string(state->sq_seq++);
+        LogicalNodePtr body =
+            TrimLoweredSelectNode(builder, &sub, "lateral_trim_" + lat_tag);
+        std::vector<NamedExpression> rename;
+        rename.reserve(sub.orig_out_names.size());
+        bare_names.reserve(sub.orig_out_names.size());
+        for (size_t j = 0; j < sub.orig_out_names.size(); ++j) {
+          bare_names.push_back("__lat" + lat_tag + "_" + std::to_string(j));
+          rename.emplace_back(
+              bare_names.back(),
+              ColumnValueExp(ColumnName("", sub.orig_out_names[j])));
+        }
+        leaf_schema =
+            StripSchemaQualifiers(sub.output_schema, sub.orig_out_names, alias);
+        leaf = builder.Project(std::move(body), std::move(rename),
+                               "lateral_" + lat_tag);
+      } else if (src.query != nullptr) {
+        if (lopts.derived_plans != nullptr) {
+          const auto dit = lopts.derived_plans->find(alias);
+          if (internal_alias != alias || dit == lopts.derived_plans->end() ||
+              dit->second == nullptr ||
+              dit->second->GetSchema().ColumnCount() == 0) {
+            return Status::kNotImplemented;
+          }
+          Plan dp = dit->second;
+          leaf_schema = dp->GetSchema();
+          leaf = builder.Derived(internal_alias, std::move(dp));
+        } else if (lopts.allow_inline_derived) {
+          LowerSelectOptions sub_opts;
+          sub_opts.allow_with = true;
+          sub_opts.allow_inline_derived = true;
+          sub_opts.allow_star = lopts.allow_star;
+          sub_opts.allow_setop = lopts.allow_setop;
+          sub_opts.allow_distinct_agg = lopts.allow_distinct_agg;
+          sub_opts.allow_subquery = lopts.allow_subquery;
+          sub_opts.compute_output_schema = true;
+          ASSIGN_OR_RETURN(
+              LoweredSelect, sub,
+              LowerSelectToLogicalNode(*src.query, inner_ctes, sub_opts, state,
+                                       depth + 1));
+          if (!sub.node ||
+              sub.output_schema.ColumnCount() != sub.orig_out_names.size() ||
+              sub.orig_out_names.empty() ||
+              !HasUniqueNonEmptyNames(sub.orig_out_names)) {
+            return Status::kNotImplemented;
+          }
+          for (const std::string& cn : sub.orig_out_names) {
+            if (AsciiToLower(cn).starts_with("__gw_")) {
+              return Status::kNotImplemented;
+            }
+          }
+          LogicalNodePtr sub_body = TrimLoweredSelectNode(
+              builder, &sub, "sub_trim_" + std::to_string(state->cte_seq));
+          leaf_schema = StripSchemaQualifiers(sub.output_schema,
+                                              sub.orig_out_names, alias);
+          const std::string sub_name =
+              "$sub_" + std::to_string(state->cte_seq++) + "_" + alias;
+          plan_ir::CteMeta meta;
+          meta.name = sub_name;
+          meta.output_schema = leaf_schema;
+          const plan_ir::CteId sid = builder.RegisterCte(std::move(meta));
+          ++state->cte_ref_counts[sid];
+          may_throw = may_throw || sub.may_throw;
+          local_anchors.push_back(PendingAnchor{.id = sid,
+                                                .name = sub_name,
+                                                .body = std::move(sub_body),
+                                                .may_throw = sub.may_throw});
+          leaf = builder.CteConsumer(sid, sub_name, internal_alias,
+                                     "sub_" + std::to_string(sid));
+        } else {
+          return Status::kNotImplemented;
+        }
+      } else if (src.vector_search.has_value()) {
+        const VectorSearchSpec& spec = *src.vector_search;
+        ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl_ptr,
+                         ctx.GetTable(spec.table));
+        const Table& tbl = *tbl_ptr;
+        const Schema& base_sc = tbl.GetSchema();
+        std::optional<size_t> col_idx;
+        for (size_t ci = 0; ci < base_sc.ColumnCount(); ++ci) {
+          if (IdentifierEquals(base_sc.GetColumn(ci).Name().name,
+                               spec.column)) {
+            col_idx = ci;
+            break;
+          }
+        }
+        if (!col_idx.has_value()) {
+          return StatusError(StatusCode::kNotExists,
+                             "VECTOR_SEARCH: column not found: " + spec.column);
+        }
+        const Column& vec_col = base_sc.GetColumn(*col_idx);
+        if (!vec_col.IsVector()) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "VECTOR_SEARCH: column is not VECTOR: " + spec.column);
+        }
+        std::string index_name = spec.index_name;
+        if (index_name.empty()) {
+          const auto* found = tbl.FindVectorIndexForColumn(*col_idx);
+          if (found == nullptr) {
+            return StatusError(StatusCode::kNotExists,
+                               "VECTOR_SEARCH: no vector index found on " +
+                                   spec.table + "(" + spec.column + ")");
+          }
+          index_name = found->sc.name_;
+        } else {
+          const auto* found = tbl.FindVectorIndex(index_name);
+          if (found == nullptr) {
+            return StatusError(
+                StatusCode::kNotExists,
+                "VECTOR_SEARCH: vector index not found: " + index_name);
+          }
+          if (found->sc.key_.size() != 1 ||
+              found->sc.key_[0] != static_cast<slot_t>(*col_idx)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "VECTOR_SEARCH: vector index " + index_name +
+                                   " does not index column " + spec.column);
+          }
+        }
+        auto eval_vs_const = [&](const Expression& e,
+                                 const char* label) -> StatusOr<Value> {
+          try {
+            return e->Evaluate(Row{}, Schema("", {}));
+          } catch (const std::exception& ex) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                std::string("VECTOR_SEARCH ") + label + " error: " + ex.what());
+          }
+        };
+        ASSIGN_OR_RETURN(Value, q_val, eval_vs_const(spec.query, "query"));
+        if (q_val.IsNull() || !q_val.IsVector()) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "VECTOR_SEARCH query must evaluate to a non-NULL VECTOR");
+        }
+        uint16_t q_dim = 0;
+        RETURN_IF_FAIL(PeekVectorDimension(q_val.value.varchar_value, &q_dim));
+        if (q_dim != vec_col.VectorDimension()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "VECTOR_SEARCH query dimension mismatch");
+        }
+        auto eval_vs_int = [&](const Expression& e, const char* label,
+                               int64_t min_val,
+                               const char* msg) -> StatusOr<size_t> {
+          ASSIGN_OR_RETURN(Value, v, eval_vs_const(e, label));
+          if (v.IsNull() || v.type != ValueType::kInt64 ||
+              v.value.int_value < min_val) {
+            return StatusError(StatusCode::kInvalidArgument, msg);
+          }
+          return static_cast<size_t>(v.value.int_value);
+        };
+        ASSIGN_OR_RETURN(
+            size_t, top_k,
+            eval_vs_int(spec.top_k, "top_k", 1,
+                        "VECTOR_SEARCH top_k must be a positive integer"));
+        ASSIGN_OR_RETURN(
+            size_t, ef_search,
+            eval_vs_int(
+                spec.ef_search, "ef_search", 0,
+                "VECTOR_SEARCH ef_search must be a non-negative integer"));
+        std::vector<Column> vs_cols;
+        vs_cols.reserve(base_sc.ColumnCount() + 1);
+        for (size_t ci = 0; ci < base_sc.ColumnCount(); ++ci) {
+          Column col = base_sc.GetColumn(ci);
+          col.Name() = ColumnName(internal_alias, col.Name().name);
+          vs_cols.push_back(std::move(col));
+        }
+        vs_cols.emplace_back(ColumnName(internal_alias, "distance"),
+                             ValueType::kDouble,
+                             Constraint(Constraint::kNotNull));
+        leaf_schema = Schema(internal_alias, std::move(vs_cols));
+        auto vs_spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+            cascades::VectorSearchLogicalSpec{
+                .table = std::string(base_sc.Name()),
+                .index_name = std::move(index_name),
+                .vector_column = vec_col.Name().name,
+                .vector_col_idx = *col_idx,
+                .query_vector = std::move(q_val),
+                .top_k = top_k,
+                .ef_search = ef_search,
+                .pushed_where = nullptr,
+            });
+        leaf = builder.VectorSearch(internal_alias, spec.table, vs_spec,
+                                    leaf_schema);
+        prepared_vs_spec = std::move(vs_spec);
+        prepared_vs_phys = std::string(base_sc.Name());
+      } else if (const auto cit = inner_ctes.find(AsciiToLower(src.table));
+                 cit != inner_ctes.end()) {
+        leaf_schema = cit->second.schema;
+        ++state->cte_ref_counts[cit->second.id];
+        may_throw = may_throw || cit->second.may_throw;
+        leaf = builder.CteConsumer(cit->second.id, cit->second.name,
+                                   internal_alias,
+                                   "cte_use_" + std::to_string(cit->second.id));
+      } else {
+        auto tbl_or = ctx.GetTable(src.table);
+        if (!tbl_or.HasValue() || tbl_or.Value() == nullptr) {
+          return Status::kNotImplemented;
+        }
+        leaf_schema = tbl_or.Value()->GetSchema();
+        leaf = builder.Scan(internal_alias, src.table);
+      }
+      for (size_t ci = 0; ci < leaf_schema.ColumnCount(); ++ci) {
+        if (AsciiToLower(leaf_schema.GetColumn(ci).Name().name)
+                .starts_with("__gw_")) {
+          return Status::kNotImplemented;
+        }
+      }
+      if (src.join_type == JoinType::kRight ||
+          src.join_type == JoinType::kFull) {
+        for (size_t k = list_src_begin; k < sources.size(); ++k) {
+          sources[k].nullable_side = true;
+        }
+      }
+      const bool leaf_nullable =
+          src.join_type == JoinType::kLeft || src.join_type == JoinType::kFull;
+      sources.push_back(GwSourceSchema{.user_alias = alias,
+                                       .internal_alias = internal_alias,
+                                       .schema = std::move(leaf_schema),
+                                       .nullable_side = leaf_nullable,
+                                       .bare_names = std::move(bare_names)});
+      Expression qualified_on;
+      RETURN_IF_FAIL(prepare_on_condition(src, si, nested_depth, list_src_begin,
+                                          list_last_right_or_full_src,
+                                          &qualified_on));
+      const std::string lower_internal = AsciiToLower(internal_alias);
+      PreparedGwSource leaf_ps;
+      leaf_ps.alias = internal_alias;
+      leaf_ps.lower_alias = lower_internal;
+      leaf_ps.lower_aliases = {lower_internal};
+      leaf_ps.join_type = src.join_type;
+      leaf_ps.qualified_on = std::move(qualified_on);
+      leaf_ps.leaf = std::move(leaf);
+      leaf_ps.lateral = lateral && si > 0;
+      leaf_ps.nullable_side = leaf_nullable;
+      leaf_ps.vector_search_spec = std::move(prepared_vs_spec);
+      leaf_ps.vector_search_phys_table = std::move(prepared_vs_phys);
+      out_prepared->push_back(std::move(leaf_ps));
+    }
+    return Status::kSuccess;
+  };
+  if (!select.Sources().empty()) {
+    RETURN_IF_FAIL(prepare_source_list(prepare_source_list, select.Sources(),
+                                       /*nested_depth=*/0, &prepared));
   }
 
   Schema combined_schema;
@@ -2438,15 +2537,23 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       may_throw = true;
     }
   };
-  for (PreparedGwSource& ps : prepared) {
-    if (ps.qualified_on != nullptr) {
-      ASSIGN_OR_RETURN(Expression, rw_on,
-                       rewrite_predicate(ps.qualified_on, scope_schema,
-                                         scope_trust_not_null));
-      ps.qualified_on = std::move(rw_on);
+  auto rewrite_prepared_ons =
+      [&](auto&& self, std::vector<PreparedGwSource>& list) -> Status {
+    for (PreparedGwSource& ps : list) {
+      if (!ps.nested_prepared.empty()) {
+        RETURN_IF_FAIL(self(self, ps.nested_prepared));
+      }
+      if (ps.qualified_on != nullptr) {
+        ASSIGN_OR_RETURN(Expression, rw_on,
+                         rewrite_predicate(ps.qualified_on, scope_schema,
+                                           scope_trust_not_null));
+        ps.qualified_on = std::move(rw_on);
+      }
+      track_safe(ps.qualified_on, scope_schema);
     }
-    track_safe(ps.qualified_on, scope_schema);
-  }
+    return Status::kSuccess;
+  };
+  RETURN_IF_FAIL(rewrite_prepared_ons(rewrite_prepared_ons, prepared));
 
   struct ScopedConjunct {
     Expression expr;
@@ -2533,25 +2640,6 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   // contiguous INNER/CROSS run, greedily pick a source connected to the
   // accumulated relation set so comma joins written dimension-first stay
   // connected for DP-Hyp.
-  LogicalNodePtr current;
-  std::unordered_set<std::string> acc_rels;
-  auto can_attach_edge = [&](const ScopedConjunct& sc,
-                             const std::string& next_rel) {
-    if (sc.placed || sc.rels.size() < 2 || !sc.rels.contains(next_rel)) {
-      return false;
-    }
-    return std::ranges::all_of(sc.rels, [&](const std::string& r) {
-      return r == next_rel || acc_rels.contains(r);
-    });
-  };
-  auto can_attach_where_edge = [&](const ScopedConjunct& sc,
-                                   const std::string& next_rel) {
-    if (!subq_where_conjs.empty() &&
-        !SafeToReduceEvaluationCountWithSchema(sc.expr, scope_schema)) {
-      return false;
-    }
-    return can_attach_edge(sc, next_rel);
-  };
   const auto is_outer_join = [](JoinType jt) {
     return jt == JoinType::kLeft || jt == JoinType::kRight ||
            jt == JoinType::kFull;
@@ -2587,7 +2675,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       if (!ps.vector_search_spec) {
         continue;
       }
-      if (sources[si].nullable_side ||
+      if (ps.nullable_side ||
           (last_right_or_full.has_value() && si < *last_right_or_full)) {
         continue;
       }
@@ -2633,125 +2721,166 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
     }
   }
-  for (size_t i = 0; i < prepared.size();) {
-    if (i > 0 && prepared[i].lateral) {
-      PreparedGwSource& ps = prepared[i];
-      current = builder.Apply(
-          std::move(current), std::move(ps.leaf),
-          ps.join_type == JoinType::kLeft ? JoinKind::kLeftOuter
-                                          : JoinKind::kInner,
-          std::move(ps.qualified_on), {}, /*mark_null_aware=*/false, {},
-          ps.join_type == JoinType::kLeft ? "apply_left_lateral"
-                                          : "apply_lateral");
-      acc_rels.insert(ps.lower_alias);
-      ++i;
-      continue;
-    }
-    if (i > 0 && is_outer_join(prepared[i].join_type)) {
-      PreparedGwSource& ps = prepared[i];
-      const uint8_t jkind = ps.join_type == JoinType::kLeft    ? 0
-                            : ps.join_type == JoinType::kRight ? 1
-                                                               : 2;
-      current = builder.Join(std::move(current), std::move(ps.leaf),
-                             LO::kOuterJoin, jkind, std::move(ps.qualified_on));
-      acc_rels.insert(ps.lower_alias);
-      ++i;
-      continue;
-    }
-    const bool allow_where_in_run =
-        !last_right_or_full.has_value() || i > *last_right_or_full;
-    size_t run_end = i + 1;
-    while (run_end < prepared.size() &&
-           !is_outer_join(prepared[run_end].join_type) &&
-           !prepared[run_end].lateral) {
-      ++run_end;
-    }
-    std::vector<ScopedConjunct> run_on_conjs;
-    for (size_t r = i; r < run_end; ++r) {
-      if (prepared[r].qualified_on != nullptr) {
-        std::vector<Expression> flat;
-        split_and(split_and, prepared[r].qualified_on, &flat);
-        for (Expression& c : flat) {
-          auto rels = collect_rels(c);
-          run_on_conjs.push_back(
-              ScopedConjunct{.expr = std::move(c), .rels = std::move(rels)});
-        }
-        prepared[r].qualified_on.reset();
+  auto build_join_list = [&](auto&& self, std::vector<PreparedGwSource>& list,
+                             bool allow_where_attach) -> LogicalNodePtr {
+    for (PreparedGwSource& ps : list) {
+      if (!ps.nested_prepared.empty()) {
+        ps.leaf = self(self, ps.nested_prepared, /*allow_where_attach=*/false);
       }
     }
-    std::vector<bool> used(run_end - i, false);
-    for (size_t step = 0; step < run_end - i; ++step) {
-      size_t pick = run_end - i;
-      if (current != nullptr) {
-        for (size_t off = 0; off < run_end - i; ++off) {
-          if (used[off]) {
-            continue;
-          }
-          const std::string& cand = prepared[i + off].lower_alias;
-          const bool connected =
-              std::ranges::any_of(run_on_conjs,
-                                  [&](const ScopedConjunct& sc) {
-                                    return can_attach_edge(sc, cand);
-                                  }) ||
-              (allow_where_in_run &&
-               std::ranges::any_of(where_conjs, [&](const ScopedConjunct& sc) {
-                 return can_attach_where_edge(sc, cand);
-               }));
-          if (connected) {
-            pick = off;
-            break;
-          }
+    LogicalNodePtr cur;
+    std::unordered_set<std::string> acc_rels;
+    auto can_attach_edge = [&](const ScopedConjunct& sc,
+                               const std::vector<std::string>& next_rels) {
+      if (sc.placed || sc.rels.size() < 2) {
+        return false;
+      }
+      bool hits_next = false;
+      bool hits_acc = false;
+      for (const std::string& r : sc.rels) {
+        if (std::ranges::find(next_rels, r) != next_rels.end()) {
+          hits_next = true;
+        } else if (acc_rels.contains(r)) {
+          hits_acc = true;
+        } else {
+          return false;
         }
       }
-      if (pick == run_end - i) {
-        for (size_t off = 0; off < run_end - i; ++off) {
-          if (!used[off]) {
-            pick = off;
-            break;
+      return hits_next && hits_acc;
+    };
+    auto can_attach_where_edge =
+        [&](const ScopedConjunct& sc,
+            const std::vector<std::string>& next_rels) {
+          if (!subq_where_conjs.empty() &&
+              !SafeToReduceEvaluationCountWithSchema(sc.expr, scope_schema)) {
+            return false;
           }
+          return can_attach_edge(sc, next_rels);
+        };
+    for (size_t i = 0; i < list.size();) {
+      if (i > 0 && list[i].lateral) {
+        PreparedGwSource& ps = list[i];
+        cur = builder.Apply(
+            std::move(cur), std::move(ps.leaf),
+            ps.join_type == JoinType::kLeft ? JoinKind::kLeftOuter
+                                            : JoinKind::kInner,
+            std::move(ps.qualified_on), {}, /*mark_null_aware=*/false, {},
+            ps.join_type == JoinType::kLeft ? "apply_left_lateral"
+                                            : "apply_lateral");
+        acc_rels.insert(ps.lower_aliases.begin(), ps.lower_aliases.end());
+        ++i;
+        continue;
+      }
+      if (i > 0 && is_outer_join(list[i].join_type)) {
+        PreparedGwSource& ps = list[i];
+        const uint8_t jkind = ps.join_type == JoinType::kLeft    ? 0
+                              : ps.join_type == JoinType::kRight ? 1
+                                                                 : 2;
+        cur = builder.Join(std::move(cur), std::move(ps.leaf), LO::kOuterJoin,
+                           jkind, std::move(ps.qualified_on));
+        acc_rels.insert(ps.lower_aliases.begin(), ps.lower_aliases.end());
+        ++i;
+        continue;
+      }
+      const bool allow_where_in_run =
+          allow_where_attach &&
+          (!last_right_or_full.has_value() || i > *last_right_or_full);
+      size_t run_end = i + 1;
+      while (run_end < list.size() && !is_outer_join(list[run_end].join_type) &&
+             !list[run_end].lateral) {
+        ++run_end;
+      }
+      std::vector<ScopedConjunct> run_on_conjs;
+      for (size_t r = i; r < run_end; ++r) {
+        if (list[r].qualified_on != nullptr) {
+          std::vector<Expression> flat;
+          split_and(split_and, list[r].qualified_on, &flat);
+          for (Expression& c : flat) {
+            auto rels = collect_rels(c);
+            run_on_conjs.push_back(
+                ScopedConjunct{.expr = std::move(c), .rels = std::move(rels)});
+          }
+          list[r].qualified_on.reset();
         }
       }
-      used[pick] = true;
-      PreparedGwSource& ps = prepared[i + pick];
-      if (current == nullptr) {
-        current = std::move(ps.leaf);
-      } else {
-        std::vector<Expression> edge_preds;
-        for (ScopedConjunct& sc : run_on_conjs) {
-          if (can_attach_edge(sc, ps.lower_alias)) {
-            sc.placed = true;
-            edge_preds.push_back(std::move(sc.expr));
+      std::vector<bool> used(run_end - i, false);
+      for (size_t step = 0; step < run_end - i; ++step) {
+        size_t pick = run_end - i;
+        if (cur != nullptr) {
+          for (size_t off = 0; off < run_end - i; ++off) {
+            if (used[off]) {
+              continue;
+            }
+            const std::vector<std::string>& cand = list[i + off].lower_aliases;
+            const bool connected =
+                std::ranges::any_of(run_on_conjs,
+                                    [&](const ScopedConjunct& sc) {
+                                      return can_attach_edge(sc, cand);
+                                    }) ||
+                (allow_where_in_run &&
+                 std::ranges::any_of(where_conjs,
+                                     [&](const ScopedConjunct& sc) {
+                                       return can_attach_where_edge(sc, cand);
+                                     }));
+            if (connected) {
+              pick = off;
+              break;
+            }
           }
         }
-        if (allow_where_in_run) {
-          for (ScopedConjunct& sc : where_conjs) {
-            if (can_attach_where_edge(sc, ps.lower_alias)) {
+        if (pick == run_end - i) {
+          for (size_t off = 0; off < run_end - i; ++off) {
+            if (!used[off]) {
+              pick = off;
+              break;
+            }
+          }
+        }
+        used[pick] = true;
+        PreparedGwSource& ps = list[i + pick];
+        if (cur == nullptr) {
+          cur = std::move(ps.leaf);
+        } else {
+          std::vector<Expression> edge_preds;
+          for (ScopedConjunct& sc : run_on_conjs) {
+            if (can_attach_edge(sc, ps.lower_aliases)) {
               sc.placed = true;
               edge_preds.push_back(std::move(sc.expr));
             }
           }
+          if (allow_where_in_run) {
+            for (ScopedConjunct& sc : where_conjs) {
+              if (can_attach_where_edge(sc, ps.lower_aliases)) {
+                sc.placed = true;
+                edge_preds.push_back(std::move(sc.expr));
+              }
+            }
+          }
+          if (edge_preds.empty()) {
+            cur = builder.CrossJoin(std::move(cur), std::move(ps.leaf));
+          } else {
+            cur = builder.Join(std::move(cur), std::move(ps.leaf), LO::kJoin, 0,
+                               combine_and(edge_preds));
+          }
         }
-        if (edge_preds.empty()) {
-          current = builder.CrossJoin(std::move(current), std::move(ps.leaf));
-        } else {
-          current = builder.Join(std::move(current), std::move(ps.leaf),
-                                 LO::kJoin, 0, combine_and(edge_preds));
+        acc_rels.insert(ps.lower_aliases.begin(), ps.lower_aliases.end());
+      }
+      std::vector<Expression> leftover_on;
+      for (ScopedConjunct& sc : run_on_conjs) {
+        if (!sc.placed) {
+          leftover_on.push_back(std::move(sc.expr));
         }
       }
-      acc_rels.insert(ps.lower_alias);
-    }
-    std::vector<Expression> leftover_on;
-    for (ScopedConjunct& sc : run_on_conjs) {
-      if (!sc.placed) {
-        leftover_on.push_back(std::move(sc.expr));
+      if (!leftover_on.empty()) {
+        cur = builder.Select(std::move(cur), combine_and(leftover_on),
+                             "selection");
       }
+      i = run_end;
     }
-    if (!leftover_on.empty()) {
-      current = builder.Select(std::move(current), combine_and(leftover_on),
-                               "selection");
-    }
-    i = run_end;
-  }
+    return cur;
+  };
+  LogicalNodePtr current =
+      build_join_list(build_join_list, prepared, /*allow_where_attach=*/true);
   if (current == nullptr) {
     current = builder.DummyScan();
   }
