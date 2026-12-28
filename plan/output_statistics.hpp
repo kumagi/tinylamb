@@ -24,8 +24,8 @@ class Table;
 namespace tinylamb::plan_detail {
 
 // Canonical per-column serialized/in-memory width estimate shared by
-// EstimateSchemaRowBytes, EffectiveEstimatedRowBytes, and
-// ProductPlan::BuildLeft().
+// EstimatePlanRowBytes, EstimateSchemaRowBytes, EffectiveEstimatedRowBytes,
+// and ProductPlan::BuildLeft().
 [[nodiscard]] inline size_t EstimateColumnBytes(const Column& c) noexcept {
   if (c.IsVector()) {
     return std::max<size_t>(
@@ -54,10 +54,16 @@ namespace tinylamb::plan_detail {
 }
 
 // Canonical row-width estimate (16-byte fixed row/hash-entry header plus
-// per-column measured AvgWidthBytes when available, else EstimateColumnBytes).
-[[nodiscard]] inline size_t EstimatePlanRowBytes(
-    const Schema& schema, const TableStatistics* stats,
-    size_t floor_bytes = 64) noexcept {
+// per-column measured AvgWidthBytes when `lookup_stats(i)` returns a column
+// with a positive finite width, else EstimateColumnBytes). Sets `*any_measured`
+// (when non-null) if at least one column used a measured `AvgWidthBytes`.
+template <typename Lookup>
+[[nodiscard]] inline size_t EstimatePlanRowBytesWith(
+    const Schema& schema, Lookup&& lookup_stats, size_t floor_bytes = 64,
+    bool* any_measured = nullptr) noexcept(noexcept(lookup_stats(size_t{0}))) {
+  if (any_measured != nullptr) {
+    *any_measured = false;
+  }
   if (schema.ColumnCount() == 0) {
     return floor_bytes;
   }
@@ -65,9 +71,12 @@ namespace tinylamb::plan_detail {
   size_t total = 16;
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
     size_t w = 0;
-    if (stats != nullptr && i < stats->Columns()) {
-      const double avg_w = stats->Column(i).AvgWidthBytes();
+    if (const ColumnStats* cs = lookup_stats(i); cs != nullptr) {
+      const double avg_w = cs->AvgWidthBytes();
       if (avg_w > 0.0 && std::isfinite(avg_w)) {
+        if (any_measured != nullptr) {
+          *any_measured = true;
+        }
         if (avg_w >= 1e15) {
           return kMax;
         }
@@ -83,6 +92,20 @@ namespace tinylamb::plan_detail {
     total += w;
   }
   return std::max(floor_bytes, total);
+}
+
+// Canonical row-width estimate (16-byte fixed row/hash-entry header plus
+// per-column measured AvgWidthBytes when available, else EstimateColumnBytes).
+[[nodiscard]] inline size_t EstimatePlanRowBytes(
+    const Schema& schema, const TableStatistics* stats,
+    size_t floor_bytes = 64) noexcept {
+  return EstimatePlanRowBytesWith(
+      schema,
+      [stats](size_t i) noexcept -> const ColumnStats* {
+        return (stats != nullptr && i < stats->Columns()) ? &stats->Column(i)
+                                                          : nullptr;
+      },
+      floor_bytes);
 }
 
 // Physical-footprint row-count hint for an unanalyzed (unmeasured, 0-row)

@@ -4484,8 +4484,6 @@ double EstimateMemorySpillCost(OperatorCostKind kind, double rows,
 
 namespace {
 
-using plan_detail::EstimateColumnBytes;
-
 double ScoreForLimitProps(double total_cost, double startup_cost,
                           double est_rows, const PP& props) noexcept {
   if (props.limit_hint == kMaxSize || props.limit_hint == 0 ||
@@ -4670,6 +4668,46 @@ std::pair<const TableStatistics*, const Table*> ResolveStatsAndTable(
   return {st, tbl};
 }
 
+size_t EstimateRowBytesForSchema(const RuleContext& context,
+                                 const Schema& schema,
+                                 std::string_view default_rel,
+                                 size_t floor_bytes, bool* any_measured) {
+  if (any_measured != nullptr) {
+    *any_measured = false;
+  }
+  if (schema.ColumnCount() == 0) {
+    return floor_bytes;
+  }
+  if (context.statistics.empty()) {
+    return plan_detail::EstimatePlanRowBytes(schema, nullptr, floor_bytes);
+  }
+  std::string cached_rel;
+  const TableStatistics* cached_st = nullptr;
+  const Table* cached_tbl = nullptr;
+  return plan_detail::EstimatePlanRowBytesWith(
+      schema,
+      [&](size_t i) -> const ColumnStats* {
+        const Column& c = schema.GetColumn(i);
+        const std::string_view rel(!c.Name().schema.empty()
+                                       ? std::string_view(c.Name().schema)
+                                       : default_rel);
+        if (rel != cached_rel) {
+          cached_rel.assign(rel);
+          std::tie(cached_st, cached_tbl) =
+              ResolveStatsAndTable(context, cached_rel);
+        }
+        if (cached_st != nullptr && cached_tbl != nullptr) {
+          const int off =
+              cached_tbl->GetSchema().Offset(ColumnName(c.Name().name));
+          if (off >= 0 && static_cast<size_t>(off) < cached_st->Columns()) {
+            return &cached_st->Column(static_cast<size_t>(off));
+          }
+        }
+        return nullptr;
+      },
+      floor_bytes, any_measured);
+}
+
 bool SearchCanceledOrExpired(int64_t deadline_ns,
                              const TransactionContext* tx) noexcept {
   if (const std::atomic<bool>* cancel = ThreadStatementCancelFlag();
@@ -4705,54 +4743,18 @@ size_t EstimateSchemaRowBytes(const Schema& schema, size_t floor_bytes) {
 size_t EffectiveEstimatedRowBytes(const RuleContext& context,
                                   const Schema& schema,
                                   size_t default_row_bytes) {
-  if (schema.ColumnCount() == 0) {
+  if (schema.ColumnCount() == 0 ||
+      (context.statistics.empty() &&
+       context.operator_memory_budget_bytes == 0)) {
     return default_row_bytes;
   }
-  if (!context.statistics.empty()) {
-    size_t measured_total = 16;
-    bool any_measured = false;
-    std::string cached_rel;
-    const TableStatistics* cached_st = nullptr;
-    const Table* cached_tbl = nullptr;
-    for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-      const Column& c = schema.GetColumn(i);
-      const std::string_view rel(!c.Name().schema.empty()
-                                     ? std::string_view(c.Name().schema)
-                                     : schema.Name());
-      if (rel != cached_rel) {
-        cached_rel.assign(rel);
-        std::tie(cached_st, cached_tbl) =
-            ResolveStatsAndTable(context, cached_rel);
-      }
-      size_t w = 0;
-      if (cached_st != nullptr && cached_tbl != nullptr) {
-        const int off =
-            cached_tbl->GetSchema().Offset(ColumnName(c.Name().name));
-        if (off >= 0 && static_cast<size_t>(off) < cached_st->Columns()) {
-          const double avg_w =
-              cached_st->Column(static_cast<size_t>(off)).AvgWidthBytes();
-          if (avg_w > 0.0 && std::isfinite(avg_w)) {
-            w = static_cast<size_t>(std::ceil(avg_w)) + 8;
-            any_measured = true;
-          }
-        }
-      }
-      if (w == 0) {
-        // Use per-column width without adding a 16-byte row header per column.
-        w = EstimateColumnBytes(c);
-      }
-      if (measured_total > kMaxSize - w) {
-        return kMaxSize;
-      }
-      measured_total += w;
-    }
-    if (any_measured) {
-      return std::max(default_row_bytes, measured_total);
-    }
+  bool any_measured = false;
+  const size_t est = EstimateRowBytesForSchema(
+      context, schema, schema.Name(), default_row_bytes, &any_measured);
+  if (any_measured || context.operator_memory_budget_bytes > 0) {
+    return est;
   }
-  return context.operator_memory_budget_bytes > 0
-             ? EstimateSchemaRowBytes(schema, default_row_bytes)
-             : default_row_bytes;
+  return default_row_bytes;
 }
 
 size_t EffectivePlannerDop(const RuleContext& context, double rows,
@@ -8139,7 +8141,12 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             bool any = false;
             for (const std::string& rel : cg.relations) {
               if (const auto sit = schemas.find(rel); sit != schemas.end()) {
-                total += EstimateSchemaRowBytes(sit->second, 0);
+                const std::string_view def_rel =
+                    !rel.empty() ? std::string_view(rel) : sit->second.Name();
+                const size_t rel_bytes = EstimateRowBytesForSchema(
+                    ctx, sit->second, def_rel, 0, nullptr);
+                total = (total > kMaxSize - rel_bytes) ? kMaxSize
+                                                       : (total + rel_bytes);
                 any = true;
               }
             }
@@ -9680,15 +9687,21 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                                      ? std::max(0.0, prod.estimated_rows)
                                      : 0.0;
             const Schema& psc = prod.plan->GetSchema();
+            const TableStatistics& pst = prod.plan->GetStats();
             const size_t rbytes =
-                std::max<size_t>(16, EstimateSchemaRowBytes(psc, 0));
+                (pst.IsMeasured() && pst.Columns() >= psc.ColumnCount())
+                    ? plan_detail::EstimatePlanRowBytes(psc, &pst, 16)
+                    : EstimateRowBytesForSchema(ctx, psc, psc.Name(), 16,
+                                                nullptr);
             const double wf =
                 std::sqrt(std::max(1.0, static_cast<double>(rbytes) / 128.0));
-            const MemoryBudget mb =
-                EffectiveMemoryBudget(ctx, psc,
-                                      DefaultPlannerOperatorMemoryBudgetBytes(
-                                          ctx.concurrent_blocking_ops),
-                                      64);
+            MemoryBudget mb;
+            mb.max_memory_bytes =
+                static_cast<double>(EffectiveOperatorMemoryBudgetBytes(
+                    ctx, DefaultPlannerOperatorMemoryBudgetBytes(
+                             ctx.concurrent_blocking_ops)));
+            mb.row_size_bytes =
+                static_cast<double>(std::max<size_t>(64, rbytes));
             const double raw_spill =
                 EstimateMemorySpillCost(OperatorCostKind::kSort, prows, mb);
             const double spill_c =

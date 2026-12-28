@@ -16,6 +16,7 @@
 #include "expression/parameter_slot.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/normalize/logical_tree.hpp"
@@ -7099,7 +7100,6 @@ TEST(CascadesTest, LogicalPropertiesAggregationColumnIdAndOrderDfsa) {
   EXPECT_EQ(r_k[2][0], Value(int64_t{2}));
   EXPECT_EQ(r_k[2][1], Value(int64_t{100}));
   ASSERT_SUCCESS(ctx.Abort());
-  db->DeleteAll();
 }
 
 TEST(CascadesTest, LogicalPropertiesJoinFdAndCkPropagationAndOrderDfsa) {
@@ -8479,6 +8479,190 @@ TEST(CascadesTest,
     EXPECT_LE(best->estimated_rows, 40.0);
   }
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(CascadesTest, CteSpoolAndJoinSideRowBytesUseMeasuredEstimatePlanRowBytes) {
+  const std::string db_name = "cte_join_rb_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  Column vc_l("payload", ValueType::kVarChar);
+  vc_l.SetMaxLength(4000);
+  const Schema l_sc("l_tbl", {Column("id", ValueType::kInt64), vc_l});
+  std::vector<Column> r_cols;
+  r_cols.emplace_back("id", ValueType::kInt64);
+  for (int i = 0; i < 19; ++i) {
+    r_cols.emplace_back("p" + std::to_string(i), ValueType::kInt64);
+  }
+  const Schema r_sc("r_tbl", std::move(r_cols));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, l_sc).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(ctx, r_sc).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, l_tbl, ctx.GetTable("l_tbl"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, r_tbl, ctx.GetTable("r_tbl"));
+
+  auto narrow_l_st = std::make_shared<TableStatistics>(l_sc);
+  narrow_l_st->Assign(
+      1000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0),
+       ColumnStats::FromRawParts(ValueType::kVarChar, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0)},
+      1, true);
+  std::vector<ColumnStats> r_cs(
+      20, ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {},
+                                    {}, {}, 0.0, 0.0, 0.0, 8.0));
+  auto wide_r_st = std::make_shared<TableStatistics>(r_sc);
+  wide_r_st->Assign(1000, std::move(r_cs), 1, true);
+
+  const RuleSet empty_rules;
+  auto probe_cte_spool = [&](const Plan& prod_plan,
+                             const RuleContext& rc) -> double {
+    Memo m;
+    const GroupId gp = m.Build({"l_tbl"});
+    const GroupId gc = m.EnsureDerivedGroup({"l_tbl"}, "cte_body");
+    (void)m.AddExpression(
+        gc, LogicalExpression{.operation = LogicalOperator::kDummyScan});
+    const GroupId ga = m.EnsureDerivedGroup({"l_tbl"}, "cte_anchor");
+    (void)m.AddExpression(
+        ga, LogicalExpression{.operation = LogicalOperator::kCteAnchor,
+                              .children = {gp, gc},
+                              .cte_id = 0});
+    double write_cost = -1.0;
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = prod_plan, .local_cost = 1.0, .estimated_rows = 1000.0}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "dummy", Pattern::Op(LogicalOperator::kDummyScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(l_sc, std::vector<Row>{}),
+              .local_cost = 1.0,
+              .estimated_rows = 1.0}};
+        },
+        LogicalOperator::kDummyScan));
+    impl.Add(ImplementationRule(
+        "anchor",
+        Pattern::Op(LogicalOperator::kCteAnchor,
+                    {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& ch, const PhysicalProperties&,
+            const RuleContext& rctx) -> std::vector<PlanAlternative> {
+          if (rctx.active_ctes != nullptr) {
+            if (const auto it = rctx.active_ctes->find(0);
+                it != rctx.active_ctes->end()) {
+              write_cost = it->second.spool_write_cost;
+            }
+          }
+          return {PlanAlternative{
+              .plan = ch[1].plan, .local_cost = 1.0, .estimated_rows = 1.0}};
+        },
+        LogicalOperator::kCteAnchor));
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(ga, PhysicalProperties{}, impl, rc);
+    EXPECT_TRUE(best.has_value());
+    return write_cost;
+  };
+
+  RuleContext unmeas_rc;
+  unmeas_rc.operator_memory_budget_bytes = 100'000;
+  unmeas_rc.cardinality_oracle =
+      [](const std::vector<std::string>&) -> std::optional<double> {
+    return 1000.0;
+  };
+  const Plan unmeas_prod =
+      std::make_shared<FullScanPlan>(*l_tbl, TableStatistics(l_sc));
+  const Plan meas_prod = std::make_shared<FullScanPlan>(*l_tbl, *narrow_l_st);
+  const double unmeas_write = probe_cte_spool(unmeas_prod, unmeas_rc);
+  const double meas_plan_write = probe_cte_spool(meas_prod, unmeas_rc);
+  RuleContext meas_rc = unmeas_rc;
+  meas_rc.tables["l_tbl"] = l_tbl;
+  meas_rc.statistics["l_tbl"] = narrow_l_st;
+  const double meas_ctx_write = probe_cte_spool(unmeas_prod, meas_rc);
+
+  EXPECT_DOUBLE_EQ(meas_plan_write, 250.0);
+  EXPECT_DOUBLE_EQ(meas_ctx_write, 250.0);
+  EXPECT_GT(unmeas_write, 1000.0);
+
+  auto probe_left_limit_hint = [&](const RuleContext& rc) -> size_t {
+    Memo m;
+    (void)m.Build({"l_tbl", "r_tbl"});
+    m.SetTableSchemas({{"l_tbl", l_sc}, {"r_tbl", r_sc}});
+    const GroupId gl = m.FindGroup({"l_tbl"});
+    const GroupId gr = m.FindGroup({"r_tbl"});
+    const GroupId gj = m.EnsureDerivedGroup({"l_tbl", "r_tbl"}, "lj_rb");
+    (void)m.AddExpression(
+        gj, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {gl, gr},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("l_tbl", "id")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("r_tbl", "id"))),
+                              .join_type = 0});
+    size_t min_left_hint = std::numeric_limits<size_t>::max();
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId g, const Memo& memo, const Bindings&,
+            const LogicalExpression&, const std::vector<BestPlan>&,
+            const PhysicalProperties& req,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (memo.Get(g).relations.size() == 1 &&
+              memo.Get(g).relations[0] == "l_tbl") {
+            min_left_hint = std::min(min_left_hint, req.limit_hint);
+          }
+          const Schema& sc = memo.Get(g).relations[0] == "l_tbl" ? l_sc : r_sc;
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 1.0,
+              .estimated_rows = 1000.0}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "join",
+        Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& ch, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = ch[0].plan, .local_cost = 1.0, .estimated_rows = 1000.0}};
+        },
+        LogicalOperator::kJoin));
+    SearchEngine eng(std::move(m), empty_rules);
+    PhysicalProperties req;
+    req.limit_hint = 10;
+    const auto best = eng.Optimize(gj, req, impl, rc);
+    EXPECT_TRUE(best.has_value());
+    return min_left_hint;
+  };
+
+  RuleContext join_rc;
+  join_rc.cardinality_oracle =
+      [](const std::vector<std::string>&) -> std::optional<double> {
+    return 1000.0;
+  };
+  EXPECT_LT(probe_left_limit_hint(join_rc), std::numeric_limits<size_t>::max());
+
+  join_rc.tables["l_tbl"] = l_tbl;
+  join_rc.statistics["l_tbl"] = narrow_l_st;
+  join_rc.tables["r_tbl"] = r_tbl;
+  join_rc.statistics["r_tbl"] = wide_r_st;
+  EXPECT_EQ(probe_left_limit_hint(join_rc), std::numeric_limits<size_t>::max());
+
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

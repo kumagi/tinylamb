@@ -2847,10 +2847,10 @@ TEST_F(PlanTest, WaveE1SearchEffectiveDopAndRowBytesAndBudgetSplit) {
     cascades::RuleContext rctx;
     rctx.tables["RowBytesTbl"] = tbl;
     rctx.statistics["RowBytesTbl"] = stats;
-    // 16 (header) + (8 + 8) (measured kInt64) + 16 (ts) + 16 (dt) + 8 (tm) +
-    // 24 (iv) == 96.
+    // 16 (header) + 8 (measured kInt64) + 16 (ts) + 16 (dt) + 8 (tm) +
+    // 24 (iv) == 88 (matches EstimatePlanRowBytes without spurious +8B/col).
     EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rctx, tbl->GetSchema(), 64),
-              96U);
+              88U);
     ASSERT_SUCCESS(ctx.Abort());
   }
 
@@ -2889,10 +2889,10 @@ TEST_F(PlanTest, EffectiveEstimatedRowBytesResolvesAliases) {
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("AliasFact"));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
                         ctx.GetStats("AliasFact"));
-  // Measured width: 16 (header) + (8 + 8) (id) + (9 + 8) (payload) == 49,
-  // raised to floor 64 — whereas unmeasured VARCHAR(2000) estimates 1024B+.
+  // Measured width: 16 (header) + 8 (id) + 9 (payload) == 33, above floor 32
+  // — whereas unmeasured VARCHAR(2000) estimates 1024B+.
   constexpr size_t kFloor = 32;
-  constexpr size_t kExpectedMeasured = 16 + (8 + 8) + (9 + 8);
+  constexpr size_t kExpectedMeasured = 16 + 8 + 9;
 
   QueryData q;
   q.aliases_["a"] = "AliasFact";
@@ -2931,7 +2931,87 @@ TEST_F(PlanTest, EffectiveEstimatedRowBytesResolvesAliases) {
   EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(alias_ctx, unqual_sc, kFloor),
             kFloor);
 
+  // With an explicit operator memory budget, unresolved columns fall back to
+  // EstimatePlanRowBytes(schema, nullptr, floor) instead of guessing stats.
+  alias_ctx.operator_memory_budget_bytes = size_t{1} << 20;
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(alias_ctx, unqual_sc, kFloor),
+            plan_detail::EstimatePlanRowBytes(unqual_sc, nullptr, kFloor));
+
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(PlanTest, EffectiveEstimatedRowBytesMatchesEstimatePlanRowBytes) {
+  std::vector<Column> ten_cols;
+  ten_cols.reserve(10);
+  std::vector<ColumnStats> ten_cs;
+  ten_cs.reserve(10);
+  for (int i = 0; i < 10; ++i) {
+    ten_cols.emplace_back("c" + std::to_string(i), ValueType::kInt64);
+    ten_cs.push_back(ColumnStats::FromRawParts(
+        ValueType::kInt64, 100, 0, 100, {}, {}, {}, {}, 0.0, 0.0, 0.0, 8.0));
+  }
+  const Schema ten_sc("TenInt", std::move(ten_cols));
+  auto ten_st = std::make_shared<TableStatistics>(ten_sc);
+  ten_st->Assign(100, std::move(ten_cs), 1, true);
+
+  Column vc("payload", ValueType::kVarChar);
+  vc.SetMaxLength(2000);
+  const Schema var_sc("VarTbl", {vc});
+  auto var_st = std::make_shared<TableStatistics>(var_sc);
+  var_st->Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 100, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 9.5)},
+      1, true);
+
+  auto huge_st = std::make_shared<TableStatistics>(var_sc);
+  huge_st->Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 100, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 1e20)},
+      1, true);
+
+  auto nan_st = std::make_shared<TableStatistics>(var_sc);
+  nan_st->Assign(100,
+                 {ColumnStats::FromRawParts(
+                     ValueType::kVarChar, 100, 0, 100, {}, {}, {}, {}, 0.0, 0.0,
+                     0.0, std::numeric_limits<double>::quiet_NaN())},
+                 1, true);
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ten_tbl, rs_->CreateTable(ctx, ten_sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, var_tbl, rs_->CreateTable(ctx, var_sc));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  TransactionContext rtx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ten_ptr,
+                        rtx.GetTable("TenInt"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, var_ptr,
+                        rtx.GetTable("VarTbl"));
+
+  cascades::RuleContext rc;
+  rc.tables["TenInt"] = ten_ptr;
+  rc.statistics["TenInt"] = ten_st;
+  rc.tables["VarTbl"] = var_ptr;
+  rc.statistics["VarTbl"] = var_st;
+
+  EXPECT_EQ(plan_detail::EstimatePlanRowBytes(ten_sc, ten_st.get(), 0), 96U);
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, ten_sc, 0), 96U);
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, ten_sc, 128), 128U);
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 0), 26U);
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 64), 64U);
+
+  rc.statistics["VarTbl"] = huge_st;
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 64),
+            std::numeric_limits<size_t>::max());
+
+  rc.statistics["VarTbl"] = nan_st;
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 64), 64U);
+  rc.operator_memory_budget_bytes = size_t{1} << 20;
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 64),
+            plan_detail::EstimatePlanRowBytes(var_sc, nullptr, 64));
+
+  ASSERT_SUCCESS(rtx.Abort());
 }
 
 TEST_F(PlanTest, WaveE1SearchReviewRuleAndIndexFixes) {
