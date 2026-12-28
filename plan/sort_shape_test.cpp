@@ -628,6 +628,11 @@ TEST_F(SortShapeTest, ExplainInfoCarriesTheRuleAndTheDeliveredOrdering) {
 
   // The same contract for the spill shape, selected by the unified "sort" rule:
   // the ordering a consumer may rely on does not change with the shape.
+  struct RestoreBudget {
+    size_t saved = QueryMemoryBudget::Global().Limit();
+    ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(saved); }
+  } restore_budget;
+  QueryMemoryBudget::Global().ResetForTest(kSortDefaultMemoryBudgetBytes);
   const double rows = static_cast<double>(SortRowCapacity()) + 1.0;
   std::vector<PlanAlternative> spilled = ApplySortRule("sort", Leaf(), rows);
   ASSERT_EQ(spilled.size(), 1U);
@@ -669,6 +674,11 @@ TEST_F(SortShapeTest, MakeSortPlanPicksTheShapeFromTheRowEstimate) {
 }
 
 TEST_F(SortShapeTest, UnifiedSortRuleSelectsBothSidesOfTheSplit) {
+  struct RestoreBudget {
+    size_t saved = QueryMemoryBudget::Global().Limit();
+    ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(saved); }
+  } restore_budget;
+  QueryMemoryBudget::Global().ResetForTest(kSortDefaultMemoryBudgetBytes);
   const size_t capacity = SortRowCapacity();
   const double below = static_cast<double>(capacity) - 1.0;
   const double above = static_cast<double>(capacity) + 1.0;

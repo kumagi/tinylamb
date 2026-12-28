@@ -6628,6 +6628,18 @@ c::MemoryBudget MakeMemBudget(size_t budget_bytes, size_t row_bytes) {
   b.row_size_bytes = ToD(row_bytes);
   return b;
 }
+size_t DefaultOpMemBudget(const RC& ctx) noexcept {
+  return c::DefaultPlannerOperatorMemoryBudgetBytes(
+      ctx.concurrent_blocking_ops);
+}
+size_t EffectiveHashJoinMemoryBudgetBytes(const RC& ctx) noexcept {
+  const size_t bb =
+      c::EffectiveOperatorMemoryBudgetBytes(ctx, DefaultOpMemBudget(ctx));
+  const size_t gl = ctx.operator_memory_budget_bytes == 0
+                        ? QueryMemoryBudget::Global().Limit()
+                        : 0;
+  return gl > 0 ? std::min(bb, gl / 4) : bb;
+}
 template <typename Policy>
 Policy MakeMemPolicy(const Schema& sc, const RC& ctx, size_t def_b,
                      size_t def_r) {
@@ -6637,12 +6649,12 @@ Policy MakeMemPolicy(const Schema& sc, const RC& ctx, size_t def_b,
   return m;
 }
 SortMemoryPolicy MakeSortMem(const Schema& sc, const RC& ctx) {
-  return MakeMemPolicy<SortMemoryPolicy>(sc, ctx, kSortDefaultMemoryBudgetBytes,
+  return MakeMemPolicy<SortMemoryPolicy>(sc, ctx, DefaultOpMemBudget(ctx),
                                          kSortEstimatedRowBytes);
 }
 AggregateMemoryPolicy MakeAggMem(const Schema& sc, const RC& ctx) {
-  return MakeMemPolicy<AggregateMemoryPolicy>(
-      sc, ctx, kAggregateDefaultMemoryBudgetBytes, kAggregateEstimatedRowBytes);
+  return MakeMemPolicy<AggregateMemoryPolicy>(sc, ctx, DefaultOpMemBudget(ctx),
+                                              kAggregateEstimatedRowBytes);
 }
 double SpillCost(c::OperatorCostKind k, double rows, const auto& m) {
   return c::EstimateMemorySpillCost(
@@ -6973,12 +6985,7 @@ bool ShouldUseHybridHashJoinForPlan(double brows, const Schema& bsc,
                                     const RC& ctx,
                                     c::MemoryBudget* bout = nullptr) {
   const size_t rb = HashJoinRowBytesForMemory(ctx, bsc);
-  const size_t bb =
-      c::EffectiveOperatorMemoryBudgetBytes(ctx, kSortDefaultMemoryBudgetBytes);
-  const size_t gl = ctx.operator_memory_budget_bytes == 0
-                        ? QueryMemoryBudget::Global().Limit()
-                        : 0;
-  const size_t lim = gl > 0 ? std::min(bb, gl / 4) : bb;
+  const size_t lim = EffectiveHashJoinMemoryBudgetBytes(ctx);
   if (bout != nullptr) {
     *bout = MakeMemBudget(lim, rb);
   }
@@ -11287,11 +11294,10 @@ bool IsTopNChildL16DirectEligible(const Plan& child,
         return false;
       }
     }
-    const size_t agg_budget =
-        agg->Memory().memory_budget_bytes > 0
-            ? agg->Memory().memory_budget_bytes
-            : c::EffectiveOperatorMemoryBudgetBytes(
-                  ctx, kAggregateDefaultMemoryBudgetBytes);
+    const size_t agg_budget = agg->Memory().memory_budget_bytes > 0
+                                  ? agg->Memory().memory_budget_bytes
+                                  : c::EffectiveOperatorMemoryBudgetBytes(
+                                        ctx, DefaultOpMemBudget(ctx));
     const size_t agg_rb =
         std::max<size_t>(1, agg->Memory().estimated_row_bytes);
     if (agg_budget > 0 && in_rows * ToD(agg_rb) > ToD(agg_budget)) {
@@ -13811,8 +13817,8 @@ Alts ImplWindow(const RuleArgs& a) {
   }
   const double rows = a.ch[0].estimated_rows;
   const Schema& csc = a.ch[0].plan->GetSchema();
-  const size_t budget_bytes = c::EffectiveOperatorMemoryBudgetBytes(
-      a.ctx, kWindowDefaultMemoryBudgetBytes);
+  const size_t budget_bytes =
+      c::EffectiveOperatorMemoryBudgetBytes(a.ctx, DefaultOpMemBudget(a.ctx));
   const size_t row_bytes =
       c::EffectiveEstimatedRowBytes(a.ctx, csc, kWindowEstimatedRowBytes);
   const auto pol = WindowPolicyForRows(rows, budget_bytes, row_bytes);

@@ -36,6 +36,7 @@
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -1146,6 +1147,11 @@ TEST_F(AggregateShapeTest,
   // When output order is required over an unordered input, the Sort enforcer
   // adds the downstream sort separately.
   const size_t kCapacity = AggregateGroupCapacity();
+  struct RestoreBudget {
+    size_t saved = QueryMemoryBudget::Global().Limit();
+    ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(saved); }
+  } restore_budget;
+  QueryMemoryBudget::Global().ResetForTest(kAggregateDefaultMemoryBudgetBytes);
   RuleContext single_thread_ctx = RuleContext::Empty();
   single_thread_ctx.effective_dop = 1;
   const std::vector<PlanAlternative> narrow = ApplyAggregationRule(

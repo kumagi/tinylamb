@@ -17,6 +17,7 @@
 
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/set_operation.hpp"
@@ -26,6 +27,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
@@ -14648,6 +14650,191 @@ TEST_F(ImplementationRulesTest, FreeJoinPreGateIncludesBinaryRowWidthAndSpill) {
   ASSERT_TRUE(mid.has_value());
   EXPECT_DOUBLE_EQ(mid->spill_io_cost, 0.0);
   EXPECT_FALSE(run_quad(size_t{64} << 10).has_value());
+}
+
+TEST_F(ImplementationRulesTest,
+       DefaultOperatorMemoryBudgetUnifiesFivePlannerSites) {
+  struct BudgetGuard {
+    size_t prev_q{QueryMemoryBudget::Global().Limit()};
+    bool prev_spill{ProcessMemoryBudget::Global().AlwaysSpillEnabled()};
+    ~BudgetGuard() {
+      QueryMemoryBudget::Global().ResetForTest(prev_q);
+      ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill);
+    }
+  } guard;
+
+  const std::string tn = "r2p122_" + RandomString(6);
+  const Schema sc(
+      tn, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  TableStatistics ts(sc);
+  ts.Assign(
+      100000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 100000, {}, {},
+                                 {}, {}, 0.0, 0.0, 1.0, 8.0, 0, true, true),
+       ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 100000, {}, {},
+                                 {}, {}, 0.0, 0.0, 1.0, 8.0, 0, true, true)},
+      /*layout_generation=*/1, /*is_measured=*/true);
+  const Plan leaf = std::make_shared<CustomStatsStubPlan>(sc, ts);
+
+  // 16 MiB query limit split across 4 concurrent blocking ops -> 4 MiB default
+  // (whereas static 64 MiB ignored both the query limit and concurrency split).
+  QueryMemoryBudget::Global().ResetForTest(size_t{16} << 20);
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = 0;
+  rctx.concurrent_blocking_ops = 4;
+  constexpr size_t kExpected4MiB = size_t{4} << 20;
+
+  Memo memo;
+  const GroupId g = memo.Build({tn});
+  const GroupId gs = memo.EnsureDerivedGroup({tn}, "sort");
+  const LogicalExpression sort_le{
+      .operation = LogicalOperator::kSort,
+      .children = {g},
+      .target_list = {
+          NamedExpression("v", ColumnValueExp(ColumnName(tn, "v")))},
+      .sort_ascending = {true}};
+  const auto sort_4m = FindRule("sort").Apply(
+      memo, gs, sort_le,
+      {BestPlan{.plan = leaf, .estimated_rows = 10000.0, .group = g}}, {},
+      rctx);
+  ASSERT_EQ(sort_4m.size(), 1U);
+  EXPECT_EQ(static_cast<const SortPlan&>(*sort_4m[0].plan)
+                .Memory()
+                .memory_budget_bytes,
+            kExpected4MiB);
+
+  const GroupId ga = memo.EnsureDerivedGroup({tn}, "agg");
+  const LogicalExpression agg_le{
+      .operation = LogicalOperator::kAggregation,
+      .children = {g},
+      .target_list = {NamedExpression(
+          "s",
+          AggregateExpressionExp(AggregationType::kSum,
+                                 ColumnValueExp(ColumnName(tn, "v")), false))},
+      .grouping_sets = {ColumnValueExp(ColumnName(tn, "k"))}};
+  const auto agg_4m =
+      FindRule("aggregation")
+          .Apply(
+              memo, ga, agg_le,
+              {BestPlan{.plan = leaf, .estimated_rows = 100000.0, .group = g}},
+              {}, rctx);
+  size_t found_agg_budget = 0;
+  for (const auto& alt : agg_4m) {
+    if (alt.plan->NodeKind() == PlanKind::kAggregation) {
+      const auto& ap = static_cast<const AggregationPlan&>(*alt.plan);
+      if (ap.Strategy() == AggregationStrategy::kHash) {
+        found_agg_budget = ap.Memory().memory_budget_bytes;
+      }
+    }
+  }
+  EXPECT_EQ(found_agg_budget, kExpected4MiB);
+
+  // Under AlwaysSpillEnabled, all 5 sites observe the 256 KiB spill default:
+  // 100k x 64B = 6.4 MiB exceeds 256 KiB (but was well under static 64 MiB).
+  auto run_join_mode = [&](bool always_spill) {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(always_spill);
+    QueryMemoryBudget::Global().ResetForTest(0);
+    RuleContext jctx;
+    jctx.effective_dop = 1;
+    jctx.operator_memory_budget_bytes = 0;
+    jctx.concurrent_blocking_ops = 1;
+    const std::string rn = tn + "_r";
+    const Schema rsc(rn, {Column("k", ValueType::kInt64)});
+    TableStatistics rts(rsc);
+    rts.Assign(
+        100000,
+        {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 100000, {}, {},
+                                   {}, {}, 0.0, 0.0, 1.0, 8.0, 0, true, true)},
+        /*layout_generation=*/1, /*is_measured=*/true);
+    const Plan rleaf = std::make_shared<CustomStatsStubPlan>(rsc, rts);
+    Memo jm;
+    const GroupId jj =
+        jm.Build({tn, rn}, {{MakeEq(tn, "k", rn, "k"), {tn, rn}}});
+    const GroupId jl = jm.FindGroup({tn});
+    const GroupId jr = jm.FindGroup({rn});
+    const LogicalExpression jle{.operation = LogicalOperator::kJoin,
+                                .children = {jl, jr},
+                                .predicate = MakeEq(tn, "k", rn, "k")};
+    const auto alts =
+        FindRule("hash_join")
+            .Apply(
+                jm, jj, jle,
+                {BestPlan{
+                     .plan = leaf, .estimated_rows = 100000.0, .group = jl},
+                 BestPlan{
+                     .plan = rleaf, .estimated_rows = 100000.0, .group = jr}},
+                {}, jctx);
+    EXPECT_FALSE(alts.empty());
+    return static_cast<const ProductPlan&>(*alts[0].plan).GetHashJoinMode();
+  };
+  EXPECT_EQ(run_join_mode(false), HashJoinMode::kInMemory);
+  EXPECT_EQ(run_join_mode(true), HashJoinMode::kHybrid);
+
+  // ImplWindow: 100k x 64B = 6.4 MiB switches to spill-capable under 4 MiB or
+  // AlwaysSpill (256 KiB), whereas 64 MiB kept it buffered.
+  auto run_window_spill = [&](size_t qlim, size_t ops, bool always_spill) {
+    QueryMemoryBudget::Global().ResetForTest(qlim);
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(always_spill);
+    RuleContext wctx;
+    wctx.effective_dop = 1;
+    wctx.operator_memory_budget_bytes = 0;
+    wctx.concurrent_blocking_ops = ops;
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "ROW_NUMBER";
+    wf->partition_by = {ColumnValueExp(ColumnName(tn, "k"))};
+    const GroupId gw = memo.EnsureDerivedGroup({tn}, "win");
+    const LogicalExpression wle{
+        .operation = LogicalOperator::kWindow,
+        .children = {g},
+        .target_list = {NamedExpression("rn", Expression(wf))}};
+    const auto alts = FindRule("window").Apply(
+        memo, gw, wle,
+        {BestPlan{.plan = leaf, .estimated_rows = 100000.0, .group = g}}, {},
+        wctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return static_cast<const WindowPlan&>(*alts[0].plan).SpillCapable();
+  };
+  EXPECT_FALSE(run_window_spill(0, 1, false));
+  EXPECT_TRUE(run_window_spill(size_t{16} << 20, 4, false));
+  EXPECT_TRUE(run_window_spill(0, 1, true));
+
+  // Agg-TopN (L16) with memory_budget_bytes == 0 falls back to
+  // DefaultPlannerOperatorMemoryBudgetBytes instead of 64 MiB: 10k x 64B =
+  // 640 KiB fits at 64 MiB (discounted) and exceeds 256 KiB under AlwaysSpill.
+  AggregatePayload pl_zero;
+  pl_zero.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName(tn, "k")))};
+  pl_zero.aggregates = {NamedExpression(
+      "s", AggregateExpressionExp(AggregationType::kSum,
+                                  ColumnValueExp(ColumnName(tn, "v")), false))};
+  pl_zero.estimated_groups = 10000.0;
+  pl_zero.memory.memory_budget_bytes = 0;
+  pl_zero.memory.estimated_row_bytes = 64;
+  const Plan agg_zero = std::make_shared<HashAggregatePlan>(leaf, pl_zero);
+  auto run_topn = [&](bool always_spill) {
+    QueryMemoryBudget::Global().ResetForTest(0);
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(always_spill);
+    RuleContext tctx;
+    tctx.effective_dop = 1;
+    tctx.operator_memory_budget_bytes = 0;
+    const GroupId gt = memo.EnsureDerivedGroup({tn}, "topn");
+    const LogicalExpression tle{.operation = LogicalOperator::kTopN,
+                                .children = {g},
+                                .target_list = {NamedExpression(
+                                    "s", ColumnValueExp(ColumnName("", "s")))},
+                                .sort_ascending = {false},
+                                .limit_count = 100,
+                                .limit_offset = 0};
+    const auto alts = FindRule("topn").Apply(
+        memo, gt, tle,
+        {BestPlan{.plan = agg_zero, .estimated_rows = 10000.0, .group = g}}, {},
+        tctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return alts[0].local_cost;
+  };
+  EXPECT_LT(run_topn(false), run_topn(true));
 }
 
 }  // namespace
