@@ -6214,11 +6214,12 @@ TEST(CascadesTest, FactorJoinCompositeKeyConditionalSelectivity) {
 }
 
 TEST(CascadesTest, SolveJoinOrderResolvesZeroDopToConfiguredCapAndAlignsCost) {
-  const auto solve_pair = [](size_t dop, double out_rows) {
+  const auto solve_pair = [](size_t dop, double out_rows,
+                             double side_rows = 10000.0) {
     Memo m;
     const Schema sc("t", {Column("k", ValueType::kInt64)});
     m.SetTableSchemas({{"l", sc}, {"r", sc}});
-    m.SetRelationRows({{"l", 10000.0}, {"r", 10000.0}});
+    m.SetRelationRows({{"l", side_rows}, {"r", side_rows}});
     const Expression eq = BinaryExpressionExp(
         ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
         ColumnValueExp(ColumnName("r", "k")));
@@ -6239,17 +6240,24 @@ TEST(CascadesTest, SolveJoinOrderResolvesZeroDopToConfiguredCapAndAlignsCost) {
     hw_cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
   }
   const size_t cap8 = std::min(hw_cap, size_t{8});
+  const size_t cap_20k = std::min(cap8, size_t{2});
   std::atomic<size_t> outstanding{16};
   std::atomic<size_t> reads{8};
 
   double auto_under_load = 0.0;
-  double explicit_cap8 = 0.0;
+  double explicit_cap_20k = 0.0;
+  double auto_large_under_load = 0.0;
+  double explicit_large_cap8 = 0.0;
   double auto_slot1 = 0.0;
   double explicit_1 = 0.0;
   {
     const ScopedQueryParallelismBudget budget(&outstanding, 8, &reads);
     auto_under_load = solve_pair(/*dop=*/0, /*out_rows=*/1000.0);
-    explicit_cap8 = solve_pair(/*dop=*/cap8, /*out_rows=*/1000.0);
+    explicit_cap_20k = solve_pair(/*dop=*/cap_20k, /*out_rows=*/1000.0);
+    auto_large_under_load =
+        solve_pair(/*dop=*/0, /*out_rows=*/1000.0, /*side_rows=*/100000.0);
+    explicit_large_cap8 =
+        solve_pair(/*dop=*/cap8, /*out_rows=*/1000.0, /*side_rows=*/100000.0);
   }
   {
     const ScopedQueryParallelismBudget tight(&outstanding, 1, &reads);
@@ -6260,7 +6268,8 @@ TEST(CascadesTest, SolveJoinOrderResolvesZeroDopToConfiguredCapAndAlignsCost) {
   const double non_expanding_mid = solve_pair(/*dop=*/1, /*out_rows=*/5000.0);
   const double expanding = solve_pair(/*dop=*/1, /*out_rows=*/50000.0);
 
-  EXPECT_DOUBLE_EQ(auto_under_load, explicit_cap8);
+  EXPECT_DOUBLE_EQ(auto_under_load, explicit_cap_20k);
+  EXPECT_DOUBLE_EQ(auto_large_under_load, explicit_large_cap8);
   EXPECT_DOUBLE_EQ(auto_slot1, explicit_1);
   if (cap8 >= 2) {
     EXPECT_LT(auto_under_load, explicit_1);

@@ -37,6 +37,7 @@
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/cost_model.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
@@ -4414,16 +4415,76 @@ double EstimateLeafGroupRows(const Memo& m, const Group& grp) {
   return std::max<size_t>(1, cap);
 }
 
+// Matches `EffectivePlannerDop` work-size partitioning (16384 rows per task)
+// when `effective_dop == 0` ("auto") so small joins do not assume full cap.
+[[nodiscard]] size_t JoinCostWorkTasks(double rows) noexcept {
+  if (!std::isfinite(rows) || !(rows > 0.0)) {
+    return 1;
+  }
+  if (rows >= 1e15) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return std::max<size_t>(1, static_cast<size_t>((rows + 16383.0) / 16384.0));
+}
+
 double EstimateSingleRelPayloadBytes(const Memo& m, const std::string& rel) {
   const auto& schemas = m.GetTableSchemas();
   const auto it = schemas.find(rel);
   if (it == schemas.end()) {
     return 48.0;
   }
-  const Schema& sc = it->second;
+  const Schema& base_sc = it->second;
+  const RuleContext* rc = m.ActiveRuleContext();
+  Schema projected_sc("", {});
+  const Schema* eff_sc = &base_sc;
+  if (rc != nullptr) {
+    if (const auto sp = rc->scan_projections.find(rel);
+        sp != rc->scan_projections.end() && !sp->second.empty()) {
+      bool scan_proj_ok = true;
+      if (const GroupId rg_id = m.FindGroup({rel});
+          rg_id != kInvalidGroup && rg_id < m.GroupCount()) {
+        const Group& rgrp = m.Get(rg_id);
+        scan_proj_ok = !rgrp.sample_barrier &&
+                       !rgrp.tag.starts_with("self_join_win_base:") &&
+                       (rgrp.expressions.empty() ||
+                        rg::any_of(rgrp.expressions, [](const LE& ex) {
+                          return ex.operation == LO::kScan;
+                        }));
+      }
+      if (scan_proj_ok) {
+        std::vector<Column> pcols;
+        pcols.reserve(sp->second.size());
+        bool all_resolved = true;
+        for (const NE& ne : sp->second) {
+          if (!ne.expression ||
+              ne.expression->Type() != TypeTag::kColumnValue) {
+            all_resolved = false;
+            break;
+          }
+          const Col& cn = ne.expression->AsColumnValue().GetColumnName();
+          int off = base_sc.Offset(cn);
+          if (off < 0) {
+            off = base_sc.Offset(Col(base_sc.Name(), cn.name));
+          }
+          if (off < 0) {
+            off = base_sc.Offset(Col(cn.name));
+          }
+          if (off < 0) {
+            all_resolved = false;
+            break;
+          }
+          pcols.push_back(base_sc.GetColumn(static_cast<size_t>(off)));
+        }
+        if (all_resolved && !pcols.empty()) {
+          projected_sc = Schema(base_sc.Name(), std::move(pcols));
+          eff_sc = &projected_sc;
+        }
+      }
+    }
+  }
+  const Schema& sc = *eff_sc;
   size_t raw = 0;
-  if (const RuleContext* rc = m.ActiveRuleContext();
-      rc != nullptr && !rc->statistics.empty() && sc.ColumnCount() > 0) {
+  if (rc != nullptr && !rc->statistics.empty() && sc.ColumnCount() > 0) {
     const bool all_match_rel =
         sc.Name() == rel &&
         rg::all_of(
@@ -5994,10 +6055,30 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
       }
     }
   }
-  const double mem_budget = static_cast<double>(
-      join_cost_mem_bytes_ > 0 ? join_cost_mem_bytes_
-                               : DefaultPlannerOperatorMemoryBudgetBytes(1));
-  const size_t dop = ConfiguredJoinCostDop(join_cost_dop_);
+  const RuleContext* active_rc = ActiveRuleContext();
+  size_t mem_budget_bytes = join_cost_mem_bytes_;
+  if (mem_budget_bytes == 0) {
+    const size_t ops =
+        active_rc != nullptr ? active_rc->concurrent_blocking_ops : 1;
+    const size_t def_mem = DefaultPlannerOperatorMemoryBudgetBytes(ops);
+    const size_t bb = active_rc != nullptr ? EffectiveOperatorMemoryBudgetBytes(
+                                                 *active_rc, def_mem)
+                                           : def_mem;
+    const bool has_explicit_ctx_mem =
+        active_rc != nullptr && active_rc->operator_memory_budget_bytes > 0;
+    const size_t gl =
+        has_explicit_ctx_mem ? 0 : QueryMemoryBudget::Global().Limit();
+    mem_budget_bytes = gl > 0 ? std::min(bb, gl / 4) : bb;
+  }
+  const double mem_budget = static_cast<double>(mem_budget_bytes);
+  const size_t explicit_dop =
+      join_cost_dop_ > 0
+          ? join_cost_dop_
+          : (active_rc != nullptr ? active_rc->effective_dop : size_t{0});
+  const size_t dop_cap = ConfiguredJoinCostDop(explicit_dop);
+  const bool scale_dop_by_work = (active_rc != nullptr)
+                                     ? (active_rc->effective_dop == 0)
+                                     : (join_cost_dop_ == 0);
   opts.cost_fn = [rel_payload_bytes = std::move(rel_payload_bytes),
                   inner_indexed_from = std::move(inner_indexed_from),
                   inner_probe_meta = std::move(inner_probe_meta),
@@ -6005,8 +6086,8 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
                   non_inner_probe_meta = std::move(non_inner_probe_meta),
                   edge_probes = std::move(edge_probes), use_edge_index,
                   leaf_index_base_rows = std::move(leaf_index_base_rows),
-                  mem_budget,
-                  dop](const join_order::JoinCostInput& in) -> double {
+                  mem_budget, dop_cap, scale_dop_by_work](
+                     const join_order::JoinCostInput& in) -> double {
     const double lr = std::max(0.0, in.lhs_rows);
     const double rr = std::max(0.0, in.rhs_rows);
     const double out = std::max(0.0, in.out_rows);
@@ -6026,7 +6107,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
       bs->ForEachBit([&](size_t idx) {
         bytes += idx < rel_payload_bytes.size() ? rel_payload_bytes[idx] : 48.0;
       });
-      return bytes;
+      return std::max(64.0, bytes);
     };
     const double lb = side_bytes(in.lhs_rels);
     const double rb = side_bytes(in.rhs_rels);
@@ -6056,8 +6137,14 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
         (std::isfinite(out) && out > (lr + rr)) ? (out - (lr + rr)) : 0.0;
     const double emit_work = emit_excess * w.seq_row_scan;
     double cpu = build_work + probe_work + emit_work;
-    if (dop > 1 && (br + pr) >= 1024.0) {
-      cpu /= cost_model::ParallelSpeedup(dop, 0.88);
+    const double work_rows = br + pr;
+    if (dop_cap > 1 && work_rows >= 1024.0) {
+      const size_t step_dop =
+          scale_dop_by_work ? std::min(dop_cap, JoinCostWorkTasks(work_rows))
+                            : dop_cap;
+      if (step_dop > 1) {
+        cpu /= cost_model::ParallelSpeedup(step_dop, 0.88);
+      }
     }
     double spill = 0.0;
     const double build_bytes = br * bb;
@@ -6081,6 +6168,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
           spill += probe_spill;
         }
       }
+      spill += br * 0.05;
     }
     double best_cost = cpu + spill;
     if (in.lhs_rels != nullptr && in.rhs_rels != nullptr) {

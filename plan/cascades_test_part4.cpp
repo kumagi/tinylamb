@@ -3,6 +3,9 @@
 #include <string_view>
 
 #include "common/join_kind.hpp"
+#include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/random_string.hpp"
 #include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
@@ -12,6 +15,7 @@
 #include "executor/detail/ce_feedback.hpp"
 #include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
@@ -14703,6 +14707,120 @@ TEST(CascadesTest,
     EXPECT_TRUE(saw_opaque_ab_with_cd);
     EXPECT_FALSE(saw_split_ab);
   }
+}
+
+TEST(CascadesTest, SolveJoinOrderAlignsFloorBudgetHybridProjAndAutoDop) {
+  struct BudgetGuard {
+    size_t prev_q{QueryMemoryBudget::Global().Limit()};
+    bool prev_spill{ProcessMemoryBudget::Global().AlwaysSpillEnabled()};
+    ~BudgetGuard() {
+      QueryMemoryBudget::Global().ResetForTest(prev_q);
+      ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill);
+    }
+  } guard;
+
+  const auto& w = cost_model::kDefaultWeights;
+  const Schema narrow("t", {Column("k", ValueType::kInt64)});
+  const Expression eq_lr = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("r", "k")));
+
+  auto solve_pair = [&](double lr, double rr, size_t mem, size_t dop,
+                        RuleContext* rc = nullptr,
+                        const Schema* lsc = nullptr) {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc ? *lsc : narrow}, {"r", narrow}});
+    m.SetRelationRows({{"l", lr}, {"r", rr}});
+    EXPECT_TRUE(m.TryBuild({"l", "r"}, {{eq_lr, {"l", "r"}}}).HasValue());
+    m.SetJoinCardinalityCallback(
+        [](const join_order::JoinCardinalityInput&) { return 100.0; });
+    m.SetJoinCostBudget(mem, dop);
+    m.SetActiveRuleContext(rc);
+    const auto res = m.SolveJoinOrder({"l", "r"});
+    m.SetActiveRuleContext(nullptr);
+    EXPECT_NE(res.root, nullptr);
+    return res.root ? res.root->cost : -1.0;
+  };
+
+  // (a) side_bytes floor is 64 B (not 24 B): 1000 narrow rows = 64 KiB spills
+  // under a 48 KiB budget and stays in-memory under a 128 KiB budget.
+  const double fit_narrow = solve_pair(1000.0, 1000.0, size_t{128} << 10, 1);
+  const double spill_narrow = solve_pair(1000.0, 1000.0, size_t{48} << 10, 1);
+  EXPECT_GT(spill_narrow, fit_narrow);
+
+  // (c) Hybrid overhead adds `br * 0.05` on top of build + probe spill.
+  const double br = 1000.0;
+  const double bb = 64.0;
+  const double mem = static_cast<double>(size_t{48} << 10);
+  const double build_bytes = br * bb;
+  MemoryBudget mb;
+  mb.max_memory_bytes = mem;
+  mb.row_size_bytes = bb;
+  const double build_spill =
+      EstimateMemorySpillCost(OperatorCostKind::kSort, br, mb);
+  const double spill_frac = (build_bytes - mem) / build_bytes;
+  const double fan = std::clamp(mem / 65536.0, 2.0, 32.0);
+  const double passes = std::log(build_bytes / mem) / std::log(fan);
+  const double probe_spill =
+      br * bb * spill_frac * (1.0 + passes) * w.spill_byte_factor;
+  EXPECT_NEAR(spill_narrow - fit_narrow,
+              build_spill + probe_spill + (br * 0.05), 1e-6);
+
+  // (b) join_cost_mem_bytes_ == 0 reflects EffectiveOperatorMemoryBudgetBytes,
+  // QueryMemoryBudget::Global().Limit() / 4, and AlwaysSpillEnabled.
+  QueryMemoryBudget::Global().ResetForTest(size_t{192} << 10);  // /4 = 48 KiB
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
+  EXPECT_DOUBLE_EQ(solve_pair(1000.0, 1000.0, 0, 1), spill_narrow);
+
+  RuleContext explicit_rc;
+  explicit_rc.operator_memory_budget_bytes = size_t{128} << 10;
+  EXPECT_DOUBLE_EQ(solve_pair(1000.0, 1000.0, 0, 1, &explicit_rc), fit_narrow);
+
+  QueryMemoryBudget::Global().ResetForTest(0);
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);  // 256 KiB
+  const double fit_10k = solve_pair(10000.0, 10000.0, size_t{64} << 20, 1);
+  EXPECT_GT(solve_pair(10000.0, 10000.0, 0, 1), fit_10k);
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
+
+  // (d) scan_projections narrows leaf width instead of costing dropped columns.
+  const Schema wide_l(
+      "l",
+      {Column("k", ValueType::kInt64), Column("pad1", ValueType::kVarChar),
+       Column("pad2", ValueType::kVarChar), Column("pad3", ValueType::kVarChar),
+       Column("pad4", ValueType::kVarChar)});
+  RuleContext proj_rc;
+  proj_rc.scan_projections["l"] = {NamedExpression(ColumnName("l", "k"))};
+  const double wide_all =
+      solve_pair(1000.0, 1000.0, size_t{64} << 20, 1, nullptr, &wide_l);
+  const double wide_proj =
+      solve_pair(1000.0, 1000.0, size_t{64} << 20, 1, &proj_rc, &wide_l);
+  EXPECT_LT(wide_proj, wide_all);
+  EXPECT_DOUBLE_EQ(wide_proj, fit_narrow);
+
+  // (e) effective_dop == 0 applies EffectivePlannerDop work-size scaling
+  // (ceil(rows / 16384)) while still ignoring transient in-flight contention.
+  size_t hw_cap = 1;
+  {
+    const ScopedQueryParallelismBudget uncontended(nullptr, 1);
+    hw_cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+  }
+  const size_t cap8 = std::min(hw_cap, size_t{8});
+  std::atomic<size_t> outstanding{16};
+  const ScopedQueryParallelismBudget budget(&outstanding, 8);
+  EXPECT_DOUBLE_EQ(solve_pair(1000.0, 1000.0, size_t{64} << 20, 0),
+                   solve_pair(1000.0, 1000.0, size_t{64} << 20, 1));
+  EXPECT_DOUBLE_EQ(solve_pair(10000.0, 10000.0, size_t{64} << 20, 0),
+                   solve_pair(10000.0, 10000.0, size_t{64} << 20,
+                              std::min(cap8, size_t{2})));
+  EXPECT_DOUBLE_EQ(solve_pair(100000.0, 100000.0, size_t{64} << 20, 0),
+                   solve_pair(100000.0, 100000.0, size_t{64} << 20, cap8));
+  RuleContext opt_rc;
+  opt_rc.effective_dop = 0;
+  // Mirrors Optimizer passing ConfiguredJoinCostDop(0) while rc keeps 0.
+  EXPECT_DOUBLE_EQ(
+      solve_pair(10000.0, 10000.0, size_t{64} << 20, cap8, &opt_rc),
+      solve_pair(10000.0, 10000.0, size_t{64} << 20,
+                 std::min(cap8, size_t{2})));
 }
 
 }  // namespace tinylamb::cascades
