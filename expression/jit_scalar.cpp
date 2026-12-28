@@ -1378,6 +1378,27 @@ struct SsaExprEnv {
       return b.Load(tail, SsaType::Ptr(in_alias));
     };
     if (op == BO::kEquals || op == BO::kNotEquals) {
+      if (lhs_ext_base == kInvalidSsaValue &&
+          rhs_ext_base == kInvalidSsaValue) {
+        const uint32_t sp =
+            GetCallSpec("TinylambBcSliceEq",
+                        SsaExternalCallSpec{
+                            .name = "TinylambBcSliceEq",
+                            .fallback_name = "TinylambSliceEq",
+                            .ret_type = SsaType::I64(),
+                            .arg_types = {SsaType::Ptr(), SsaType::Ptr()},
+                            .is_bc = true,
+                            .preserve_most = true,
+                            .readonly = true,
+                            .no_sync_no_free = true,
+                            .readonly_args = {0, 1},
+                            .nonnull_args = {0, 1},
+                            .mem_mode = 2U,
+                            .nocapture_args = {0, 1},
+                        });
+        const SsaValueId eq = b.CallBc(sp, std::array{lhs_slot, rhs_slot});
+        return op == BO::kEquals ? eq : b.Xor(eq, b.ConstI64(1));
+      }
       const SsaValueId lw0 = b.Load(lhs_slot, SsaType::I64());
       const SsaValueId rw0 = b.Load(rhs_slot, SsaType::I64());
       const SsaValueId eq = EmitIfElse1(
@@ -1410,6 +1431,27 @@ struct SsaExprEnv {
           },
           [&] { return b.ConstBool(false); });
       return b.ZExt(op == BO::kEquals ? eq : Bnot(eq), SsaType::I64());
+    }
+    if (lhs_ext_base == kInvalidSsaValue && rhs_ext_base == kInvalidSsaValue) {
+      const uint32_t sp =
+          GetCallSpec("TinylambBcSliceCmp",
+                      SsaExternalCallSpec{
+                          .name = "TinylambBcSliceCmp",
+                          .fallback_name = "TinylambSliceCmp",
+                          .ret_type = SsaType::I32(),
+                          .arg_types = {SsaType::Ptr(), SsaType::Ptr()},
+                          .is_bc = true,
+                          .preserve_most = true,
+                          .readonly = true,
+                          .no_sync_no_free = true,
+                          .readonly_args = {0, 1},
+                          .nonnull_args = {0, 1},
+                          .mem_mode = 2U,
+                          .nocapture_args = {0, 1},
+                      });
+      const SsaValueId cmp = b.CallBc(sp, std::array{lhs_slot, rhs_slot});
+      const SsaCmpPred spred = *ToSsaCmpPred(op, false);
+      return b.ZExt(b.ICmp(spred, cmp, b.ConstI32(0)), SsaType::I64());
     }
     auto to_be = [&](SsaValueId v) {
       if constexpr (std::endian::native == std::endian::little) {
@@ -1703,65 +1745,6 @@ struct SsaExprEnv {
             b.Sub(b.Shl(b.ConstI64(1, w), sh), b.ConstI64(1, w)));
     return Band(b.ICmp(SsaCmpPred::kULe, len, eight),
                 EmitInViewInlineKeys(view, b.And(raw8, mask), len));
-  }
-
-  SsaValueId EmitInViewMask64(SsaValueId view, SsaValueId x) {
-    using View = CompiledInPhysicalView;
-    const uint8_t w = b.Program().insts[x].type.lanes;
-    auto word = [&](size_t byte_off) {
-      const SsaValueId v =
-          b.DescLoad(view, static_cast<uint32_t>(byte_off), SsaType::I64());
-      return w > 1U ? b.Splat(v, w) : v;
-    };
-    const SsaValueId off = b.Sub(x, word(offsetof(View, min_val)));
-    const SsaValueId in = b.ICmp(SsaCmpPred::kULt, off, b.ConstI64(64, w));
-    const SsaValueId bits = b.LShr(word(offsetof(View, mask_or_count)),
-                                   Sel(in, off, b.ConstI64(0, w)));
-    return Band(in, b.ICmp(SsaCmpPred::kNe, b.And(bits, b.ConstI64(1, w)),
-                           b.ConstI64(0, w)));
-  }
-
-  SsaValueId EmitInViewIntHashScalar(SsaValueId view, SsaValueId x) {
-    using View = CompiledInPhysicalView;
-    const SsaValueId min_v =
-        b.DescLoad(view, offsetof(View, min_val), SsaType::I64());
-    const SsaValueId max_v =
-        b.DescLoad(view, offsetof(View, max_val), SsaType::I64());
-    const SsaValueId mask =
-        b.DescLoad(view, offsetof(View, mask_or_count), SsaType::I64());
-    const SsaValueId in =
-        b.ICmp(SsaCmpPred::kULe, b.Sub(x, min_v), b.Sub(max_v, min_v));
-    return EmitIfElse1(
-        b, in, "pin.ht", SsaType::Bool(),
-        [&]() -> SsaValueId {
-          const SsaValueId keys = b.DescLoad(view, offsetof(View, hash_keys),
-                                             SsaType::Ptr(in_alias));
-          const SsaValueId occ = b.DescLoad(view, offsetof(View, hash_occupied),
-                                            SsaType::Ptr(in_alias));
-          SsaValueId h = b.Xor(x, b.LShr(x, b.ConstI64(33)));
-          h = b.Mul(h,
-                    b.ConstI64(std::bit_cast<int64_t>(0xFF51AFD7ED558CCDULL)));
-          h = b.Mul(b.Xor(h, b.LShr(h, b.ConstI64(33))),
-                    b.ConstI64(std::bit_cast<int64_t>(0xC4CEB9FE1A85EC53ULL)));
-          h = b.Xor(h, b.LShr(h, b.ConstI64(33)));
-          const std::array<SsaValueId, 2> inits{b.And(h, mask),
-                                                b.ConstBool(false)};
-          auto wh = b.BeginWhile("pin.htl", inits);
-          const SsaValueId slot = wh.carried[0];
-          const SsaValueId has =
-              b.ICmp(SsaCmpPred::kNe, b.LoadAt(occ, slot, SsaType::U8()),
-                     b.ConstU8(0));
-          const std::array<SsaValueId, 2> miss_y{slot, b.ConstBool(false)};
-          b.BreakIf(Bnot(has), miss_y);
-          const SsaValueId eq =
-              b.ICmp(SsaCmpPred::kEq, b.LoadAt(keys, slot, SsaType::I64()), x);
-          const std::array<SsaValueId, 2> hit_y{slot, b.ConstBool(true)};
-          b.BreakIf(eq, hit_y);
-          const std::array<SsaValueId, 2> next{
-              b.And(b.Add(slot, b.ConstI64(1)), mask), b.ConstBool(false)};
-          return b.EndLoop(wh, next)[1];
-        },
-        [&] { return b.ConstBool(false); });
   }
 
   // ---- Scalar Descriptor & Frame Initialization Helpers -------------------
@@ -4035,68 +4018,32 @@ struct SsaExprEnv {
                         },
                         call_probe);
                   }
-                  return EmitIfElse1(
-                      b, b.ICmp(SsaCmpPred::kEq, kind, b.ConstI64(IV::kMask64)),
-                      "pin.m64", SsaType::I64(),
-                      [&] { return result(EmitInViewMask64(view, x)); },
-                      [&] {
-                        return EmitIfElse1(
-                            b,
-                            b.ICmp(SsaCmpPred::kEq, kind,
-                                   b.ConstI64(IV::kInlineInt)),
-                            "pin.inl", SsaType::I64(),
-                            [&] {
-                              return result(EmitInViewInlineKeys(
-                                  view, x, kInvalidSsaValue));
-                            },
-                            [&] {
-                              return EmitIfElse1(
-                                  b,
-                                  b.ICmp(SsaCmpPred::kEq, kind,
-                                         b.ConstI64(IV::kBitset)),
-                                  "pin.bs", SsaType::I64(),
-                                  [&] {
-                                    const SsaValueId min_v =
-                                        b.DescLoad(view, offsetof(IV, min_val),
-                                                   SsaType::I64());
-                                    const SsaValueId max_v =
-                                        b.DescLoad(view, offsetof(IV, max_val),
-                                                   SsaType::I64());
-                                    const SsaValueId off = b.Sub(x, min_v);
-                                    const SsaValueId in =
-                                        b.ICmp(SsaCmpPred::kULe, off,
-                                               b.Sub(max_v, min_v));
-                                    const SsaValueId words =
-                                        b.DescLoad(view, offsetof(IV, bitset),
-                                                   SsaType::Ptr(in_alias));
-                                    const SsaValueId wd = EmitIfElse1(
-                                        b, in, "pin.bsw", SsaType::I64(),
-                                        [&] {
-                                          return b.LoadAt(
-                                              words, b.LShr(off, b.ConstI64(6)),
-                                              SsaType::I64());
-                                        },
-                                        [&] { return z64; });
-                                    const SsaValueId bit = b.And(
-                                        b.LShr(wd, b.And(off, b.ConstI64(63))),
-                                        b.ConstI64(1));
-                                    return result(Band(
-                                        in, b.ICmp(SsaCmpPred::kNe, bit, z64)));
-                                  },
-                                  [&] {
-                                    return EmitIfElse1(
-                                        b,
-                                        b.ICmp(SsaCmpPred::kEq, kind,
-                                               b.ConstI64(IV::kIntHash)),
-                                        "pin.ih", SsaType::I64(),
-                                        [&] {
-                                          return result(
-                                              EmitInViewIntHashScalar(view, x));
-                                        },
-                                        call_probe);
-                                  });
-                            });
+                  const uint32_t sp = GetCallSpec(
+                      "TinylambBcProbeInInt64",
+                      SsaExternalCallSpec{
+                          .name = "TinylambBcProbeInInt64",
+                          .fallback_name = "TinylambProbeInInt64",
+                          .ret_type = SsaType::I64(),
+                          .arg_types = {SsaType::Ptr(in_alias), SsaType::I64()},
+                          .is_bc = true,
+                          .preserve_most = true,
+                          .readonly = true,
+                          .no_sync_no_free = true,
+                          .readonly_args = {0},
+                          .nonnull_args = {0},
+                          .mem_mode = 2U,
+                          .nocapture_args = {0},
                       });
+                  const std::array<SsaValueId, 2> pargs{view, x};
+                  const SsaValueId r = b.CallBc(sp, pargs);
+                  return EmitIfElse1(
+                      b, b.ICmp(SsaCmpPred::kEq, r, b.ConstI64(3)), "pin.fb",
+                      SsaType::I64(), call_probe,
+                      [&] {
+                        return Sel(b.ICmp(SsaCmpPred::kEq, r, b.ConstI64(2)),
+                                   b.ConstI64(-1), r);
+                      },
+                      SsaBranchHint::kUnlikely);
                 };
                 if (derived_err_free) return run_probe();
                 const SsaValueId probe_err =

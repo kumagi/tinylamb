@@ -15,6 +15,7 @@
 #include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/ir_editor.hpp"
 #include "expression/jit.hpp"
 #include "expression/jit_internal.hpp"
@@ -4210,6 +4211,208 @@ TEST(StageOptTest, C13ConstDivisorParityAcrossAstC0DAndAB) {
                   << " frame=" << is_frame << " d=" << d << " x=" << xs[i];
             }
           }
+        }
+      }
+    }
+  }
+}
+
+TEST(StageOptTest, BcHelpersStringSliceAndInWithNullsParityAcrossTiers) {
+  struct ScopedEnv {
+    const char* name;
+    bool had_old{false};
+    std::string old_val;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+      if (const char* cur = platform::GetEnv(name); cur != nullptr) {
+        had_old = true;
+        old_val = cur;
+      }
+      if (v != nullptr) {
+        platform::SetEnv(name, v, 1);
+      } else {
+        platform::UnsetEnv(name);
+      }
+    }
+    ~ScopedEnv() {
+      if (had_old) {
+        platform::SetEnv(name, old_val.c_str(), 1);
+      } else {
+        platform::UnsetEnv(name);
+      }
+    }
+  };
+  const ScopedEnv sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  // 1. Raw StringSlice* comparisons wired through TinylambBcSliceEq /
+  //    TinylambBcSliceCmp (empty, inline, >12B, embedded NUL).
+  const std::string long_a = "abcdefghijklmnop_a";
+  const std::string long_b = "abcdefghijklmnop_b";
+  const std::string nul_a("ab\0cd", 5);
+  const std::string nul_b("ab\0ce", 5);
+  const std::array<std::pair<std::string_view, std::string_view>, 8> pairs = {{
+      {"", ""},
+      {"", "abc"},
+      {"abc", "abc"},
+      {"abcdefghijkl", "abcdefghijkl"},
+      {nul_a, nul_b},
+      {long_a, long_a},
+      {long_a, long_b},
+      {long_b, long_a},
+  }};
+  const size_t n_str = 65;  // >= 64 exercises Tier A/B .bc inline path + tail.
+  std::vector<StringSlice> lhs_s(n_str), rhs_s(n_str);
+  auto to_slice = [](std::string_view sv) {
+    return sv.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(sv)
+               : StringSlice::MakePointer(sv.data(),
+                                          static_cast<uint32_t>(sv.size()));
+  };
+  for (size_t i = 0; i < n_str; ++i) {
+    const auto& p = pairs[i % pairs.size()];
+    lhs_s[i] = to_slice(p.first);
+    rhs_s[i] = to_slice(p.second);
+  }
+  const std::array<LambScalar::Input, 2> str_ins{{
+      {lhs_s.data(), nullptr},
+      {rhs_s.data(), nullptr},
+  }};
+  const std::array<BinaryOperation, 6> ops = {
+      Op::kEquals,         Op::kNotEquals,   Op::kLessThan,
+      Op::kLessThanEquals, Op::kGreaterThan, Op::kGreaterThanEquals};
+  const std::array<const char*, 3> tiers = {"d", "a", "b"};
+
+  for (const BinaryOperation op : ops) {
+    LambScalar prog;
+    prog.code = {
+        {Kind::kInput, 0, 0, {}, VT::kVarChar},
+        {Kind::kInput, 1, 0, {}, VT::kVarChar},
+        {Kind::kBinary, 0, 1, op, VT::kInt64},
+    };
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+
+    std::vector<int64_t> expected(n_str, 0);
+    for (size_t i = 0; i < n_str; ++i) {
+      const auto a = pairs[i % pairs.size()].first;
+      const auto b = pairs[i % pairs.size()].second;
+      bool r = false;
+      switch (op) {
+        case Op::kEquals:
+          r = a == b;
+          break;
+        case Op::kNotEquals:
+          r = a != b;
+          break;
+        case Op::kLessThan:
+          r = a < b;
+          break;
+        case Op::kLessThanEquals:
+          r = a <= b;
+          break;
+        case Op::kGreaterThan:
+          r = a > b;
+          break;
+        case Op::kGreaterThanEquals:
+          r = a >= b;
+          break;
+        default:
+          break;
+      }
+      expected[i] = r ? 1 : 0;
+    }
+
+    std::vector<int64_t> out_c0(n_str, 0);
+    std::vector<uint64_t> null_c0((n_str + 63) / 64, 0);
+    const LambScalar::Output c0_out{str_ins.data(), nullptr, out_c0.data(),
+                                    null_c0.data()};
+    const std::array<const LambScalar*, 1> progs{&prog};
+    ASSERT_EQ(RunStageTierC0(progs, nullptr, {&c0_out, 1}, nullptr, 0, n_str,
+                             nullptr, nullptr, nullptr, nullptr),
+              n_str);
+    EXPECT_EQ(out_c0, expected);
+
+    if (!JitInt64Kernels::Available()) continue;
+    for (const char* tier : tiers) {
+      const ScopedEnv tier_env("TINYLAMB_JIT_TIER", tier);
+      auto kernel = JitInt64Kernels::CompileStage(prog);
+      ASSERT_TRUE(kernel.has_value());
+      std::vector<int64_t> out(n_str, 0);
+      std::vector<uint64_t> nulls((n_str + 63) / 64, 0);
+      ASSERT_EQ(kernel->RunStage(str_ins.data(), nullptr, nullptr, n_str,
+                                 out.data(), nulls.data()),
+                n_str)
+          << "tier=" << tier;
+      EXPECT_EQ(out, expected) << "tier=" << tier;
+      for (const uint64_t w : nulls) {
+        EXPECT_EQ(w, 0ULL) << "tier=" << tier;
+      }
+    }
+  }
+
+  // 2. Scalar IN with NULLs wired through TinylambBcProbeInInt64 across
+  //    kMask64, kInlineInt, kBitset, and kIntHash.
+  auto ci = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  auto cn = []() { return ConstantValueExp(Value()); };
+  const std::vector<std::vector<Expression>> in_lists = {
+      {ci(10), ci(20), cn()},  // kInlineInt + NULL
+      {ci(1), ci(2), ci(3), ci(4), ci(5), ci(6), ci(7), ci(8), ci(9), ci(40),
+       cn()},  // kMask64 + NULL
+      {ci(0), ci(100), ci(200), ci(300), ci(400), ci(500), ci(600), ci(700),
+       ci(800), ci(900), cn()},  // kBitset + NULL
+      {ci(-1000000000LL), ci(10), ci(1000000000LL), ci(2000000000LL),
+       ci(3000000000LL), ci(4000000000LL), ci(5000000000LL), ci(6000000000LL),
+       ci(7000000000LL), ci(8000000000LL), cn()},  // kIntHash + NULL
+  };
+  const std::array<int64_t, 5> probe_vals = {10, 40, 500, 1000000000LL, -999};
+  const LambScalar::Input in_probe{probe_vals.data(), nullptr};
+  for (const auto& items : in_lists) {
+    InExpression expr(ConstantValueExp(Value(int64_t{0})), items);
+    ASSERT_TRUE(expr.CompiledSetPtr() != nullptr);
+    CompiledInPhysicalView view{};
+    expr.CompiledSetPtr()->ExportPhysicalView(&view);
+    LambScalar prog;
+    prog.code = {
+        {Kind::kInput, 0, 0, {}, VT::kInt64},
+        Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0, 0,
+                          VT::kInt64),
+        {Kind::kInSet, 0, 0, {}, VT::kInt64},
+    };
+    prog.num_inputs = 1;
+    prog.num_frame_slots = 1;
+    prog.num_derived = 1;
+    ASSERT_TRUE(prog.Valid());
+    std::vector<int64_t> frame(prog.FrameHeaderWords(), 0);
+    frame[0] = std::bit_cast<int64_t>(&expr);
+    ASSERT_TRUE(PopulateLambDerivedFrame(prog, frame));
+
+    std::vector<int64_t> exp_v(probe_vals.size(), 0);
+    uint64_t exp_null = 0;
+    for (size_t i = 0; i < probe_vals.size(); ++i) {
+      const auto ast = expr.ProbeConstantList(Value(probe_vals[i]));
+      ASSERT_TRUE(ast.HasValue());
+      if (ast.Value().IsNull()) {
+        exp_null |= (uint64_t{1} << i);
+      } else {
+        exp_v[i] = ast.Value().Truthy() ? 1 : 0;
+      }
+    }
+
+    if (!JitInt64Kernels::Available()) continue;
+    for (const char* tier : tiers) {
+      const ScopedEnv tier_env("TINYLAMB_JIT_TIER", tier);
+      auto kernel = JitInt64Kernels::CompileStage(prog);
+      ASSERT_TRUE(kernel.has_value());
+      std::vector<int64_t> out(probe_vals.size(), 0);
+      std::vector<uint64_t> nulls(1, 0);
+      ASSERT_EQ(kernel->RunStage(&in_probe, frame.data(), nullptr,
+                                 probe_vals.size(), out.data(), nulls.data()),
+                probe_vals.size())
+          << "tier=" << tier << " kind=" << view.kind;
+      EXPECT_EQ(nulls[0], exp_null) << "tier=" << tier << " kind=" << view.kind;
+      for (size_t i = 0; i < probe_vals.size(); ++i) {
+        if (((exp_null >> i) & 1ULL) == 0ULL) {
+          EXPECT_EQ(out[i], exp_v[i])
+              << "tier=" << tier << " kind=" << view.kind << " i=" << i;
         }
       }
     }
