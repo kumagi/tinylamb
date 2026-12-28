@@ -8588,5 +8588,184 @@ TEST(PipelineP3bTest, RadixSortRowIndicesHybridMsdParityAndTightBudget) {
   run_case(8192, /*all_equal=*/true, /*skewed_prefix=*/false);
 }
 
+TEST(PipelineP3bTest, OocSortSinkParallelEncodeAndTiebreakParity) {
+  constexpr size_t kRows = 4096;
+  const Schema schema(
+      "q16sort",
+      {Column("id", ValueType::kInt64), Column("scnt", ValueType::kInt64),
+       Column("brand", ValueType::kVarChar),
+       Column("ptype", ValueType::kVarChar), Column("psize", ValueType::kInt64),
+       Column("d", ValueType::kDouble)});
+  const std::vector<std::string> prefixes{"STANDARD ANO", "SMALL BRUSHE",
+                                          "MEDIUM POLIS", "PROMO PLATED"};
+  const std::vector<std::string> suffixes{"_TIN_ALPHA_01", "_NICKEL_BETA_02",
+                                          std::string("\0x", 2),
+                                          std::string("\0y", 2), ""};
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<Row> rows;
+  rows.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    const Value scnt =
+        (i % 23 == 0) ? Value() : Value(static_cast<int64_t>((i * 17) % 8));
+    const Value brand =
+        (i % 19 == 0)
+            ? Value()
+            : Value(std::string("Brand#" + std::to_string(10 + (i % 6))));
+    const Value ptype =
+        (i % 29 == 0)
+            ? Value()
+            : Value(std::string(prefixes[(i * 7) % prefixes.size()] +
+                                suffixes[(i * 13) % suffixes.size()]));
+    const Value psize =
+        (i % 31 == 0) ? Value() : Value(static_cast<int64_t>((i * 5) % 4));
+    const Value d =
+        (i % 37 == 0)
+            ? Value()
+            : ((i % 37 == 1) ? Value(nan)
+                             : ((i % 37 == 2) ? Value(-0.0) : Value(+0.0)));
+    rows.emplace_back(
+        Row({Value(static_cast<int64_t>(i)), scnt, brand, ptype, psize, d}));
+  }
+
+  auto run_sort = [&](size_t dop, bool nulls_first, bool desc_text,
+                      size_t budget_bytes, bool force_spill,
+                      std::vector<Row>* out_rows, bool* spilled_out) {
+    std::vector<OocSortSink::KeySpec> keys{
+        {.expression = ColumnValueExp("scnt"),
+         .ascending = false,
+         .nulls_first = nulls_first,
+         .column_slot = 1},
+        {.expression = ColumnValueExp("brand"),
+         .ascending = !desc_text,
+         .nulls_first = !nulls_first,
+         .column_slot = 2},
+        {.expression = ColumnValueExp("ptype"),
+         .ascending = !desc_text,
+         .nulls_first = nulls_first,
+         .column_slot = 3},
+        {.expression = ColumnValueExp("psize"),
+         .ascending = true,
+         .nulls_first = nulls_first,
+         .column_slot = 4},
+        {.expression = ColumnValueExp("d"),
+         .ascending = true,
+         .nulls_first = !nulls_first,
+         .column_slot = 5},
+    };
+    const ScopedEnvVar spill_guard("TINYLAMB_ALWAYS_SPILL",
+                                   force_spill ? "1" : nullptr);
+    const ScopedEnvVar thr_guard("TINYLAMB_MAX_THREADS", dop == 1 ? "1" : "8");
+    TestKnobsGuard knobs(std::max<size_t>(budget_bytes, 16ULL << 20));
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(budget_bytes, budget_bytes, 50));
+    PipelineContext ctx(nullptr, std::move(grant));
+    ctx.permitted_dop = dop;
+    OocSortSink sink(keys, schema, /*limit=*/std::nullopt, /*offset=*/0, "Sort",
+                     /*with_ties=*/false);
+    ASSERT_EQ(sink.Init(&ctx, dop), Status::kSuccess);
+    for (size_t base = 0; base < rows.size(); base += 512) {
+      const size_t end = std::min(rows.size(), base + 512);
+      DataChunk chunk(schema, 512);
+      for (size_t i = base; i < end; ++i) {
+        chunk.Append(rows[i]);
+      }
+      ASSERT_EQ(TestConsumeChunk(sink, &ctx, (base / 512) % dop, chunk),
+                Status::kSuccess);
+    }
+    ASSERT_EQ(sink.Combine(&ctx), Status::kSuccess);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
+    *spilled_out = sink.Spilled();
+    out_rows->clear();
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out));
+      if (!got) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        out_rows->push_back(out.RowAt(r));
+      }
+    }
+  };
+
+  for (const bool nulls_first : {true, false}) {
+    for (const bool desc_text : {false, true}) {
+      std::vector<Row> ref_rows;
+      std::vector<Row> rows_1t;
+      std::vector<Row> rows_8t;
+      std::vector<Row> rows_tight;
+      bool sp_ref = false;
+      bool sp_1t = false;
+      bool sp_8t = false;
+      bool sp_tight = false;
+      run_sort(1, nulls_first, desc_text, size_t{64} << 20, true, &ref_rows,
+               &sp_ref);
+      run_sort(1, nulls_first, desc_text, size_t{64} << 20, false, &rows_1t,
+               &sp_1t);
+      run_sort(8, nulls_first, desc_text, size_t{64} << 20, false, &rows_8t,
+               &sp_8t);
+      run_sort(8, nulls_first, desc_text, size_t{64} << 10, false, &rows_tight,
+               &sp_tight);
+
+      ASSERT_EQ(ref_rows.size(), kRows);
+      EXPECT_FALSE(sp_1t);
+      EXPECT_FALSE(sp_8t);
+      EXPECT_EQ(rows_1t, ref_rows);
+      EXPECT_EQ(rows_8t, ref_rows);
+      EXPECT_EQ(rows_tight, ref_rows);
+    }
+  }
+
+  // SQL E2E collation parity (`und:ci` vs binary) with `ALWAYS_SPILL=1`.
+  const std::string prefix = "p3b_q16_ci_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] {
+    if (db != nullptr) db->DeleteAll();
+  });
+  SqlEngine eng(*db);
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, r1,
+        eng.Execute(tx, "CREATE TABLE tci (id INT64, s STRING);"));
+    (void)r1.Collect();
+    ASSERT_EQ(r1.GetStatus(), Status::kSuccess) << eng.LastError();
+    std::string ins = "INSERT INTO tci VALUES ";
+    for (int i = 0; i < 64; ++i) {
+      if (i > 0) ins += ",";
+      const char* tag =
+          (i % 2 == 0) ? "PREFIX12BYTE_alpha" : "prefix12byte_ALPHA";
+      ins += "(" + std::to_string(i) + ",'" + tag + "')";
+    }
+    ins += ";";
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, r2, eng.Execute(tx, ins));
+    (void)r2.AffectedRows();
+    ASSERT_EQ(r2.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+  auto run_sql = [&](const std::string& sql, bool spill) {
+    const ScopedEnvVar spill_guard("TINYLAMB_ALWAYS_SPILL",
+                                   spill ? "1" : nullptr);
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, r, eng.Execute(ro, sql));
+    std::vector<Row> out = r.Collect();
+    EXPECT_EQ(r.GetStatus(), Status::kSuccess) << eng.LastError();
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+    return out;
+  };
+  const std::string q_ci =
+      "SELECT id, s FROM tci ORDER BY s COLLATE 'und:ci', id;";
+  const std::string q_bin = "SELECT id, s FROM tci ORDER BY s, id;";
+  const auto ci_mem = run_sql(q_ci, false);
+  const auto ci_sp = run_sql(q_ci, true);
+  const auto bin_mem = run_sql(q_bin, false);
+  const auto bin_sp = run_sql(q_bin, true);
+  EXPECT_EQ(ci_mem, ci_sp);
+  EXPECT_EQ(bin_mem, bin_sp);
+  EXPECT_NE(ci_mem, bin_mem);
+}
+
 }  // namespace
 }  // namespace tinylamb
