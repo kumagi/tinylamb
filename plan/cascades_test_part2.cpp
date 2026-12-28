@@ -8243,6 +8243,15 @@ TEST(CascadesTest, OutputAliasCollisionOfNonTargetOperatorsFailsClosed) {
             std::make_shared<ValuesPlan>(bare_a, std::vector<Row>{}),
         .output_schema = bare_a},
        0},
+      {"derived plan schema",
+       {.operation = LO::kDerivedPlan,
+        .derived_plan =
+            std::make_shared<ValuesPlan>(bare_a, std::vector<Row>{})},
+       0},
+      {"consumer schema",
+       {.operation = LO::kCteConsumer, .output_schema = bare_a},
+       0},
+      {"consumer metadata", {.operation = LO::kCteConsumer}, 0},
       {"union", {.operation = LO::kUnion, .output_schema = bare_a}, 2},
       {"union all", {.operation = LO::kUnionAll, .output_schema = bare_a}, 2},
       {"intersect", {.operation = LO::kIntersect, .output_schema = bare_a}, 2},
@@ -8334,6 +8343,12 @@ TEST(CascadesTest, OutputAliasCollisionOfNonTargetOperatorsFailsClosed) {
       };
       const auto add_other = [&] {
         LogicalExpression e = c.expr;
+        if (e.operation == LO::kCteConsumer) {
+          e.cte_id = m.MutableCtes().Register(plan_ir::CteMeta{
+              .name = "cte",
+              .output_schema =
+                  e.output_schema.ColumnCount() == 0 ? bare_a : Schema{}});
+        }
         if (c.child_count > 0) {
           e.children.push_back(gt);
         }

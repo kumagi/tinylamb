@@ -233,12 +233,31 @@ bool NameShadowsTableColumn(const SchemaMap& table_schemas,
 bool DefinesTargetAliases(LO op) noexcept {
   return OneOf(op, LO::kAggregation, LO::kProjection, LO::kWindow);
 }
-// Leaf-like operators whose output columns only `output_schema` names.
+// Leaf-like operators whose output columns are named by their schema.
 bool DefinesSchemaAliases(LO op) noexcept {
   return OneOf(op, LO::kValues, LO::kDerivedPlan, LO::kRecursiveCte,
-               LO::kVectorSearch) ||
+               LO::kCteConsumer, LO::kVectorSearch) ||
          OneOf(op, LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
                LO::kExcept, LO::kExceptAll);
+}
+// Derived inputs and CTE consumers need not duplicate their output schema on
+// the logical expression. A consumer's table alias may refer to a base table
+// with unrelated columns, so it is not a source of schema metadata here.
+const Schema& EffectiveExprSchema(const LE& e,
+                                  const plan_ir::CteRegistry& ctes) {
+  if (e.output_schema.ColumnCount() > 0) {
+    return e.output_schema;
+  }
+  if (e.operation == LO::kDerivedPlan && e.derived_plan != nullptr) {
+    return e.derived_plan->GetSchema();
+  }
+  if (e.operation == LO::kCteConsumer) {
+    if (const auto* meta = ctes.Find(e.cte_id);
+        meta != nullptr && meta->output_schema.ColumnCount() > 0) {
+      return meta->output_schema;
+    }
+  }
+  return e.output_schema;
 }
 bool IsBareCol(const Expr& e) {
   return e && IsCol(e) && ColOf(e).schema.empty();
@@ -294,7 +313,8 @@ struct OwnAlias {
   bool duplicate{false};     // Another output column has the same name.
   plan_ir::ColumnMeta meta;  // Only for aliases without a target.
 };
-std::vector<OwnAlias> CollectOwnAliases(const LE& e) {
+std::vector<OwnAlias> CollectOwnAliases(const LE& e,
+                                        const plan_ir::CteRegistry& ctes) {
   std::vector<OwnAlias> out;
   std::unordered_map<std::string, size_t> counts;
   const auto add = [&](std::string_view name, size_t target,
@@ -353,8 +373,9 @@ std::vector<OwnAlias> CollectOwnAliases(const LE& e) {
   const bool schema_is_own =
       DefinesSchemaAliases(e.operation) ||
       OneOf(e.operation, LO::kUnnest, LO::kProjection, LO::kAggregation);
-  for (size_t ci = 0; ci < e.output_schema.ColumnCount(); ++ci) {
-    const Column& oc = e.output_schema.GetColumn(ci);
+  const Schema& schema = EffectiveExprSchema(e, ctes);
+  for (size_t ci = 0; ci < schema.ColumnCount(); ++ci) {
+    const Column& oc = schema.GetColumn(ci);
     const std::string& name = oc.Name().name;
     if (!oc.Name().schema.empty() || ++schema_counts[AsciiToLower(name)] != 1 ||
         !schema_is_own) {
@@ -612,7 +633,7 @@ std::optional<Collation> ResolveFdColCollation(  // NOLINT(misc-no-recursion)
         // Only kWindow keeps the child's other columns.
         forwards = e.operation == LO::kWindow || e.target_list.empty();
       } else {
-        for (const OwnAlias& a : CollectOwnAliases(e)) {
+        for (const OwnAlias& a : CollectOwnAliases(e, memo.Ctes())) {
           if (IdentifierEquals(a.name, name)) {
             redefined = true;
             if (a.meta.type != VT::kNull) {
@@ -4209,7 +4230,7 @@ void Memo::ClaimSyntheticAliases(GroupId group, size_t first_expr) {
   const Group& grp = groups_[group];
   for (size_t i = first_expr; i < grp.expressions.size(); ++i) {
     const LE& e = grp.expressions[i];
-    for (const OwnAlias& a : CollectOwnAliases(e)) {
+    for (const OwnAlias& a : CollectOwnAliases(e, ctes_)) {
       const auto meta = [&] {
         return a.target == OwnAlias::kNoTarget
                    ? a.meta
