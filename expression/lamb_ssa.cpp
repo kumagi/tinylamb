@@ -4940,9 +4940,14 @@ void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
 
   // Helper computing the max operand stage across a pure/readonly `kIf`
   // subtree, and rejecting any `kIf` containing side effects/calls/barriers/
-  // mutable reads (fail closed — never split stateful conditionals).
-  auto inspect_if = [&](auto&& self, SsaRegionId r, bool* ok,
-                        bool* has_irreg_in_if, uint32_t* max_st) -> void {
+  // mutable reads (fail closed — never split stateful conditionals). When
+  // `allow_stores` is true (strictly post-chain commit stage S_K with no
+  // deferred errors), disjoint non-zero-alias stores are permitted and force
+  // the enclosing `kIf` into S_K.
+  auto inspect_if = [&](auto&& self, SsaRegionId r, bool allow_stores, bool* ok,
+                        bool* has_irreg_in_if, bool* has_store_in_if,
+                        std::unordered_set<uint8_t>* if_written_aliases,
+                        uint32_t* max_st) -> void {
     const SsaRegion& rr = prog.regions[r];
     if (rr.loop_begin != kInvalidSsaValue) {
       if (const auto it = res.stage_of.find(rr.loop_begin);
@@ -4955,11 +4960,23 @@ void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
       const uint8_t xa = (IsLoadOp(xi.op) && xi.op_count >= 1U)
                              ? prog.insts[prog.Operand(x, 0)].type.alias_set
                              : 0U;
-      if (xi.op == SsaOp::kErrorBarrier || IsStoreOp(xi.op) ||
-          xi.op == SsaOp::kCallBc || xi.op == SsaOp::kCallCold ||
-          xi.op == SsaOp::kCallInternal ||
-          (IsLoadOp(xi.op) &&
-           (!IsAliasReadonly(prog, xa) || written_aliases.contains(xa)))) {
+      if (IsStoreOp(xi.op)) {
+        if (!allow_stores || xi.op_count == 0U) {
+          *ok = false;
+          return;
+        }
+        const uint8_t sa = prog.insts[prog.Operand(x, 0)].type.alias_set;
+        if (sa == 0U || read_aliases.contains(sa) ||
+            chain_read_aliases.contains(sa)) {
+          *ok = false;
+          return;
+        }
+        *has_store_in_if = true;
+        if_written_aliases->insert(sa);
+      } else if (xi.op == SsaOp::kErrorBarrier || xi.op == SsaOp::kCallBc ||
+                 xi.op == SsaOp::kCallCold || xi.op == SsaOp::kCallInternal ||
+                 (IsLoadOp(xi.op) && (!IsAliasReadonly(prog, xa) ||
+                                      written_aliases.contains(xa)))) {
         *ok = false;
         return;
       }
@@ -4982,38 +4999,52 @@ void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
           *ok = false;
           return;
         }
-        self(self, sub, ok, has_irreg_in_if, max_st);
+        self(self, sub, allow_stores, ok, has_irreg_in_if, has_store_in_if,
+             if_written_aliases, max_st);
         if (!*ok) return;
         if (prog.regions[sub].else_region != kInvalidSsaRegion) {
-          self(self, prog.regions[sub].else_region, ok, has_irreg_in_if,
-               max_st);
+          self(self, prog.regions[sub].else_region, allow_stores, ok,
+               has_irreg_in_if, has_store_in_if, if_written_aliases, max_st);
           if (!*ok) return;
         }
       }
     }
   };
 
+  bool seen_chain_while = false;
   for (size_t k = body_start; k < reg.insts.size(); ++k) {
     const SsaInstId iid = reg.insts[k];
     const SsaInst& in = prog.insts[iid];
     if (in.op == SsaOp::kYield) continue;
 
-    // A nested `kIf` with stateful/call/barrier ops is rejected (fail closed);
-    // pure/readonly `kIf`s inherit the max stage of their condition & body.
+    // A nested `kIf` with stateful/call/barrier ops is rejected (fail closed),
+    // except disjoint post-chain commit-stage stores in S_K.
     uint32_t st = 0;
     if (in.op == SsaOp::kRegion &&
         prog.regions[in.sub_region].kind == SsaRegionKind::kIf) {
       bool ok = true;
       bool if_irreg = false;
-      inspect_if(inspect_if, in.sub_region, &ok, &if_irreg, &st);
+      bool if_store = false;
+      std::unordered_set<uint8_t> if_written;
+      const bool allow_if_stores = res.has_chained_while && seen_chain_while &&
+                                   !saw_any_error_barrier &&
+                                   !saw_untagged_load && !saw_readonly_call;
+      inspect_if(inspect_if, in.sub_region, allow_if_stores, &ok, &if_irreg,
+                 &if_store, &if_written, &st);
       if (ok && prog.regions[in.sub_region].else_region != kInvalidSsaRegion) {
-        inspect_if(inspect_if, prog.regions[in.sub_region].else_region, &ok,
-                   &if_irreg, &st);
+        inspect_if(inspect_if, prog.regions[in.sub_region].else_region,
+                   allow_if_stores, &ok, &if_irreg, &if_store, &if_written,
+                   &st);
       }
       if (!ok) return res;
       if (if_irreg) {
         st += 1U;
         res.has_irregular = true;
+      }
+      if (if_store) {
+        deferred_rmw_loads.push_back(iid);
+        stores_seen.push_back(iid);
+        res.written_aliases.insert(if_written.begin(), if_written.end());
       }
       res.stage_of[iid] = st;
       res.max_stage = std::max(res.max_stage, st);
@@ -5034,6 +5065,7 @@ void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
       }
       st += 1U;
       res.has_irregular = true;
+      seen_chain_while = true;
       res.stage_of[iid] = st;
       res.max_stage = std::max(res.max_stage, st);
       continue;
@@ -5129,10 +5161,14 @@ void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
           prog.regions[in.sub_region].kind == SsaRegionKind::kIf) {
         bool ok = true;
         bool dummy_irreg = false;
-        inspect_if(inspect_if, in.sub_region, &ok, &dummy_irreg, &st);
+        bool dummy_store = false;
+        std::unordered_set<uint8_t> dummy_written;
+        inspect_if(inspect_if, in.sub_region, /*allow_stores=*/true, &ok,
+                   &dummy_irreg, &dummy_store, &dummy_written, &st);
         if (prog.regions[in.sub_region].else_region != kInvalidSsaRegion) {
-          inspect_if(inspect_if, prog.regions[in.sub_region].else_region, &ok,
-                     &dummy_irreg, &st);
+          inspect_if(inspect_if, prog.regions[in.sub_region].else_region,
+                     /*allow_stores=*/true, &ok, &dummy_irreg, &dummy_store,
+                     &dummy_written, &st);
         }
       }
       res.stage_of[iid] = st;

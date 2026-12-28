@@ -52,6 +52,7 @@
 #include "expression/query_expression.hpp"
 #include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
+#include "expression/tier_c0.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/product_plan.hpp"
@@ -10696,6 +10697,211 @@ TEST(PipelineP3aTest, SingleIntBatchResolveAndDoubleVsIntHavingParity) {
     EXPECT_FALSE(ov_st.ok());
   }
   (void)r_inexact;
+}
+
+TEST(PipelineP3aTest, FlatPairsL25L26L8aAmacSerialCollisionsNullAndParity) {
+  auto insert_slot = [](std::vector<FlatAoS16Slot>& slots, size_t mask,
+                        int64_t key, uint64_t head) {
+    size_t pos = HashInt64(key) & mask;
+    while (slots[pos].head != FlatAoS16Slot::kEmpty) {
+      pos = (pos + 1U) & mask;
+    }
+    slots[pos].key = key;
+    slots[pos].head = head;
+  };
+  auto find_colliding_keys = [](size_t mask, size_t target_bucket,
+                                size_t count) {
+    std::vector<int64_t> out;
+    out.reserve(count);
+    for (int64_t cand = 1; out.size() < count; ++cand) {
+      if ((HashInt64(cand) & mask) == target_bucket) {
+        out.push_back(cand);
+      }
+    }
+    return out;
+  };
+
+  auto check_kernel = [&](const std::optional<JitHtProbeStage>& jit,
+                          const char* label) {
+    // Small L1 (1 KiB & 8 KiB, serial), exact 2 MiB boundary (serial), and
+    // 4 MiB (AMAC).
+    for (const size_t mask :
+         {size_t{63}, size_t{511}, size_t{131071}, size_t{262143}}) {
+      std::vector<FlatAoS16Slot> slots(mask + 1U);
+      std::vector<LowProbe::Entry> entries;
+      std::vector<int64_t> probe_keys;
+
+      // Empty HT check.
+      for (int64_t k = 0; k < 17; ++k) probe_keys.push_back(k);
+      {
+        std::vector<uint32_t> want_p(probe_keys.size(), 0),
+            want_b(probe_keys.size(), 0), got_p(probe_keys.size(), 0),
+            got_b(probe_keys.size(), 0);
+        const size_t want_n = ProbeFlatAoS16PairsTierC0(
+            slots.data(), mask, probe_keys.data(), 0, probe_keys.size(),
+            entries.data(), want_p.data(), want_b.data());
+        EXPECT_EQ(want_n, 0U) << label << " mask=" << mask;
+        if (jit.has_value()) {
+          const size_t got_n = jit->ProbePairs(
+              slots.data(), mask, probe_keys.data(), 0, probe_keys.size(),
+              entries.data(), got_p.data(), got_b.data());
+          EXPECT_EQ(got_n, 0U) << label << " mask=" << mask;
+        }
+      }
+
+      // Linear-probe collision clusters of length 1, 2, 8, and (when table
+      // fits) 64, including duplicate entry chain heads.
+      probe_keys.clear();
+      const std::vector<size_t> cluster_lens =
+          mask >= 511U ? std::vector<size_t>{1, 2, 8, 64}
+                       : std::vector<size_t>{1, 2, 8};
+      size_t inserted_slots = 0;
+      size_t next_bucket = 0;
+      for (const size_t clen : cluster_lens) {
+        const auto ckeys = find_colliding_keys(mask, next_bucket, clen + 1U);
+        for (size_t i = 0; i < clen; ++i) {
+          const uint64_t head = entries.size();
+          entries.push_back(LowProbe::Entry{
+              .row = static_cast<size_t>(head * 3U + 7U),
+              .next = (i % 2U == 1U) ? head + 1U : FlatAoS16Slot::kEmpty});
+          if (i % 2U == 1U) {
+            entries.push_back(
+                LowProbe::Entry{.row = static_cast<size_t>(head * 3U + 9U),
+                                .next = FlatAoS16Slot::kEmpty});
+          }
+          insert_slot(slots, mask, ckeys[i], head);
+          ++inserted_slots;
+          probe_keys.push_back(ckeys[i]);
+        }
+        // Unmatched key that walks the entire cluster.
+        probe_keys.push_back(ckeys.back());
+        next_bucket = (next_bucket + (mask >= 511U ? 97U : 19U)) & mask;
+      }
+      // Pad with extra hits/misses across multi-tile counts (1, 15, 64, 256,
+      // 513).
+      for (int64_t i = 0; i < 600; ++i) {
+        const int64_t k = 10'000'000LL + i * 31LL;
+        if (i % 3 == 0 && inserted_slots + 1U < (mask + 1U) / 2U) {
+          const uint64_t head = entries.size();
+          entries.push_back(LowProbe::Entry{.row = static_cast<size_t>(i + 100),
+                                            .next = FlatAoS16Slot::kEmpty});
+          insert_slot(slots, mask, k, head);
+          ++inserted_slots;
+        }
+        probe_keys.push_back(k);
+      }
+
+      for (const size_t cnt :
+           {size_t{1}, size_t{15}, size_t{64}, size_t{256}, size_t{513}}) {
+        ASSERT_LE(cnt + 2U, probe_keys.size());
+        std::vector<uint32_t> want_p(cnt, 0xBEEFU), want_b(cnt, 0xBEEFU);
+        const size_t want_n = ProbeFlatAoS16PairsTierC0(
+            slots.data(), mask, probe_keys.data(), 2U, cnt, entries.data(),
+            want_p.data(), want_b.data());
+        if (!jit.has_value()) continue;
+        std::vector<uint32_t> got_p(cnt, 0xBEEFU), got_b(cnt, 0xBEEFU);
+        const size_t got_n =
+            jit->ProbePairs(slots.data(), mask, probe_keys.data(), 2U, cnt,
+                            entries.data(), got_p.data(), got_b.data());
+        ASSERT_EQ(got_n, want_n) << label << " mask=" << mask << " cnt=" << cnt;
+        for (size_t i = 0; i < got_n; ++i) {
+          EXPECT_EQ(got_p[i], want_p[i]) << label << " i=" << i;
+          EXPECT_EQ(got_b[i], want_b[i]) << label << " i=" << i;
+        }
+      }
+    }
+  };
+
+  if (JitInt64Kernels::Available()) {
+    const std::filesystem::path dump_dir =
+        std::filesystem::temp_directory_path() /
+        ("tl_flat_pairs_" + RandomString(8));
+    std::filesystem::create_directories(dump_dir);
+    const ScopeExit cleanup([&] {
+      std::error_code ec;
+      std::filesystem::remove_all(dump_dir, ec);
+    });
+    const ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR",
+                                dump_dir.string().c_str());
+    const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+    for (const char* tier_str : {"a", "b", "d"}) {
+      const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier_str);
+      auto jit = JitHtProbeStage::Acquire(JitHtProbeStage::Kernel::kFlatPairs);
+      ASSERT_TRUE(jit.has_value()) << "tier=" << tier_str;
+      check_kernel(jit, tier_str);
+    }
+
+    // Verify L25/L26/L8a markers in dumped IR for tinylamb_ht_probe_pairs.
+    bool saw_pre_dispatch = false;
+    bool saw_post_amac = false;
+    for (const auto& entry : std::filesystem::directory_iterator(dump_dir)) {
+      const std::string name = entry.path().filename().string();
+      if (name.find("tinylamb_ht_probe_pairs") == std::string::npos) continue;
+      std::ifstream ifs(entry.path());
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      const std::string ir = oss.str();
+      if (name.ends_with(".pre.ll")) {
+        if (ir.find("l26_amac") != std::string::npos &&
+            ir.find("l26_serial") != std::string::npos) {
+          saw_pre_dispatch = true;
+        }
+      } else if (name.ends_with(".ll")) {
+        if (ir.find("!\"tinylamb.l25.amac\"") != std::string::npos) {
+          saw_post_amac = true;
+          EXPECT_EQ(ir.find(" alloca "), std::string::npos) << name;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_pre_dispatch);
+    EXPECT_TRUE(saw_post_amac);
+  } else {
+    check_kernel(std::nullopt, "c0");
+  }
+
+  // End-to-end SQL join parity (NULL keys, duplicates, unmatched, empty build).
+  const std::string db_name = "flat_pairs_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit drop_db([&]() { db->DeleteAll(); });
+  auto exec_sql = [&](const std::string& sql,
+                      std::vector<Row>* out = nullptr) -> Status {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_RETURN(QueryResult, res, SqlEngine(*db).Execute(tx, sql));
+    std::vector<Row> collected = res.Collect();
+    RETURN_IF_FAIL(res.GetStatus());
+    if (out != nullptr) *out = std::move(collected);
+    return tx.PreCommit();
+  };
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE b (k INT64, v INT64)"));
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE p (k INT64, w INT64)"));
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE b_empty (k INT64, v INT64)"));
+  ASSERT_SUCCESS(exec_sql(
+      "INSERT INTO p VALUES (1, 10), (2, 20), (NULL, 30), (999, 40), (1, 50)"));
+  const std::string q_empty =
+      "SELECT p.k, p.w, b_empty.v FROM p JOIN b_empty ON p.k = b_empty.k "
+      "ORDER BY p.w";
+  std::vector<Row> e_jit, e_nojit;
+  ASSERT_SUCCESS(exec_sql(q_empty, &e_jit));
+  {
+    const ScopedEnvVar nojit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    ASSERT_SUCCESS(exec_sql(q_empty, &e_nojit));
+  }
+  EXPECT_TRUE(e_jit.empty());
+  EXPECT_EQ(e_jit, e_nojit);
+
+  ASSERT_SUCCESS(exec_sql(
+      "INSERT INTO b VALUES (1, 100), (2, 200), (NULL, 300), (3, 400)"));
+  const std::string q_join =
+      "SELECT p.k, p.w, b.v FROM p JOIN b ON p.k = b.k ORDER BY p.w, b.v";
+  std::vector<Row> j_jit, j_nojit;
+  ASSERT_SUCCESS(exec_sql(q_join, &j_jit));
+  {
+    const ScopedEnvVar nojit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    ASSERT_SUCCESS(exec_sql(q_join, &j_nojit));
+  }
+  EXPECT_EQ(j_jit.size(), 3U);
+  EXPECT_EQ(j_jit, j_nojit);
 }
 
 }  // namespace

@@ -20,6 +20,10 @@ namespace {
 
 constexpr size_t kProbeMicroBufRows = 256U;
 #ifdef TINYLAMB_HAS_LLVM
+constexpr size_t kFlatPairsAmacScratchBytes = 2048U;
+static_assert(kFlatPairsAmacScratchBytes % 64U == 0U);
+constexpr size_t kFlatPairsMbufWords =
+    kProbeMicroBufRows + (kFlatPairsAmacScratchBytes / sizeof(uint64_t));
 constexpr size_t kStarDirectStateBytes = kProbeMicroBufRows;
 constexpr size_t kStarDirectMbufWords =
     kProbeMicroBufRows + (kStarDirectStateBytes / sizeof(uint64_t));
@@ -326,6 +330,7 @@ std::optional<LambSsaProgram> BuildHtProbeSsa(const StageProgram& stage,
 
   const bool first_hit = out == Out::kFirstHitExpand;
   const bool fused_direct = direct && !star && first_hit;
+  const bool is_flat_pairs = flat && !star && out == Out::kPairs;
   constexpr int64_t kEmpty = static_cast<int64_t>(FlatAoS16Slot::kEmpty);
 
   LambSsaBuilder b(std::string(fn_name), SsaType::I64(), "tinylamb.ht_probe");
@@ -440,6 +445,29 @@ std::optional<LambSsaProgram> BuildHtProbeSsa(const StageProgram& stage,
         b.And(b.Add(pos, c_one, SsaCheckMode::kNuw), p0);
     b.BreakIf(b.ICmp(SsaCmpPred::kEq, next_pos, start_bucket),
               std::array{next_pos, c_empty});
+    const auto out_w = b.EndLoop(wl, std::array{next_pos, c_empty});
+    return out_w[1];
+  };
+
+  // Single-`BreakIf`, `kLoadAt`-indexed variant for declarative L25 AMAC
+  // collision-chain lowering (`kFlatPairs`).
+  auto emit_lookup_flat_single_break =
+      [&](SsaValueId key, SsaValueId start_bucket) -> SsaValueId {
+    auto wl = b.BeginWhile("fp", std::array{start_bucket, c_empty});
+    const SsaValueId pos = wl.carried[0];
+    const SsaValueId key_idx = b.Shl(pos, c_one);
+    const SsaValueId head_idx = b.Or(key_idx, c_one);
+    const SsaValueId head = b.LoadAt(table, head_idx, SsaType::I64(), 8);
+    const SsaValueId skey = b.LoadAt(table, key_idx, SsaType::I64(), 8);
+    const SsaValueId is_empty = b.ICmp(SsaCmpPred::kEq, head, c_empty);
+    const SsaValueId is_hit =
+        b.And(b.Not(is_empty), b.ICmp(SsaCmpPred::kEq, skey, key));
+    const SsaValueId next_pos =
+        b.And(b.Add(pos, c_one, SsaCheckMode::kNuw), p0);
+    const SsaValueId wrapped = b.ICmp(SsaCmpPred::kEq, next_pos, start_bucket);
+    const SsaValueId done = b.Or(b.Or(is_empty, is_hit), wrapped);
+    const SsaValueId out_h = b.Select(is_hit, head, c_empty);
+    b.BreakIf(done, std::array{pos, out_h});
     const auto out_w = b.EndLoop(wl, std::array{next_pos, c_empty});
     return out_w[1];
   };
@@ -646,37 +674,61 @@ std::optional<LambSsaProgram> BuildHtProbeSsa(const StageProgram& stage,
     b.StoreAt(mbuf, b.Sub(ht.iv, begin), hs, 8);
     (void)b.EndLoop(ht, {});
 
-    // Phase B: L1-resident tight loop vs L2/L3 lookahead prefetch loop.
-    const SsaValueId is_l1 = b.ICmp(
-        SsaCmpPred::kULt, p0, b.ConstI64(JitHtProbeStage::kPrefetchMinMask));
-    auto emit_probe_phase = [&](bool do_pf, const char* tag) -> SsaValueId {
-      auto sl = b.BeginLoop(SsaRegionKind::kLoopVec, tag, begin, end,
+    // Phase B: `kFlatPairs` delegates L3-aware AMAC ring + prefetch dispatch
+    // to declarative L25/L26 using caller-supplied L8a scratch immediately
+    // following Phase A's hash micro-buffer; other layouts keep their
+    // existing L1/prefetch split until migrated.
+    if (is_flat_pairs) {
+      const SsaValueId ht_bytes = b.Shl(b.Add(p0, c_one), b.ConstI64(4));
+      const SsaValueId amac_scr =
+          b.Gep(mbuf, b.ConstI64(kProbeMicroBufRows), 8);
+      auto sl = b.BeginLoop(SsaRegionKind::kLoopVec, "htp.p", begin, end,
                             std::array{c_zero}, 1, 0, 0, true, true);
       const SsaValueId idx = b.Sub(sl.iv, begin);
-      if (do_pf) {
-        const SsaValueId ahead =
-            b.Add(sl.iv, b.ConstI64(JitHtProbeStage::kPrefetchRows));
-        const SsaValueId pf_r =
-            b.Select(b.ICmp(SsaCmpPred::kULt, ahead, end), ahead, sl.iv);
-        const SsaValueId pf_h =
-            b.LoadAt(mbuf, b.Sub(pf_r, begin), SsaType::I64(), 8);
-        const SsaValueId pf_ptr =
-            flat ? b.Gep(table, pf_h, 16)
-                 : b.Gep(table, b.And(pf_h, swiss_mask), 1);
-        b.Prefetch(pf_ptr, /*for_write=*/false, /*locality=*/1);
-      }
       const SsaValueId h = b.LoadAt(mbuf, idx, SsaType::I64(), 8);
       const SsaValueId k = b.LoadAt(keys, sl.iv, SsaType::I64(), 8);
-      const SsaValueId head =
-          flat ? emit_lookup_flat(k, h) : emit_lookup_swiss(k, h);
+      const SsaValueId head = emit_lookup_flat_single_break(k, h);
       const SsaValueId nn = emit_store_hit(sl.iv, head, sl.carried[0]);
-      return b.EndLoop(sl, std::array{nn})[0];
-    };
-    auto ih_sz = b.BeginIf("htp.l1", is_l1, std::array{SsaType::I64()});
-    const SsaValueId s_n = emit_probe_phase(false, "htp.s");
-    b.BeginElse(ih_sz, std::array{s_n});
-    const SsaValueId p_n = emit_probe_phase(true, "htp.p");
-    body_n = b.EndIf(ih_sz, std::array{p_n})[0];
+      body_n = b.EndLoop(sl, std::array{nn})[0];
+      auto& sl_reg = b.Program().regions[sl.region];
+      sl_reg.working_set_bytes_val = ht_bytes;
+      sl_reg.l3_per_core_bytes = kDefaultL3PerCoreBytes;
+      sl_reg.amac_scratch_base = amac_scr;
+      sl_reg.amac_scratch_capacity =
+          static_cast<uint32_t>(kFlatPairsAmacScratchBytes);
+      sl_reg.amac_scratch_alias = a_mbuf;
+    } else {
+      const SsaValueId is_l1 = b.ICmp(
+          SsaCmpPred::kULt, p0, b.ConstI64(JitHtProbeStage::kPrefetchMinMask));
+      auto emit_probe_phase = [&](bool do_pf, const char* tag) -> SsaValueId {
+        auto sl = b.BeginLoop(SsaRegionKind::kLoopVec, tag, begin, end,
+                              std::array{c_zero}, 1, 0, 0, true, true);
+        const SsaValueId idx = b.Sub(sl.iv, begin);
+        if (do_pf) {
+          const SsaValueId ahead =
+              b.Add(sl.iv, b.ConstI64(JitHtProbeStage::kPrefetchRows));
+          const SsaValueId pf_r =
+              b.Select(b.ICmp(SsaCmpPred::kULt, ahead, end), ahead, sl.iv);
+          const SsaValueId pf_h =
+              b.LoadAt(mbuf, b.Sub(pf_r, begin), SsaType::I64(), 8);
+          const SsaValueId pf_ptr =
+              flat ? b.Gep(table, pf_h, 16)
+                   : b.Gep(table, b.And(pf_h, swiss_mask), 1);
+          b.Prefetch(pf_ptr, /*for_write=*/false, /*locality=*/1);
+        }
+        const SsaValueId h = b.LoadAt(mbuf, idx, SsaType::I64(), 8);
+        const SsaValueId k = b.LoadAt(keys, sl.iv, SsaType::I64(), 8);
+        const SsaValueId head =
+            flat ? emit_lookup_flat(k, h) : emit_lookup_swiss(k, h);
+        const SsaValueId nn = emit_store_hit(sl.iv, head, sl.carried[0]);
+        return b.EndLoop(sl, std::array{nn})[0];
+      };
+      auto ih_sz = b.BeginIf("htp.l1", is_l1, std::array{SsaType::I64()});
+      const SsaValueId s_n = emit_probe_phase(false, "htp.s");
+      b.BeginElse(ih_sz, std::array{s_n});
+      const SsaValueId p_n = emit_probe_phase(true, "htp.p");
+      body_n = b.EndIf(ih_sz, std::array{p_n})[0];
+    }
   } else if (direct && !star) {
     // Fused direct-array probe: L1 direct vs L2/L3 single-loop prefetch.
     const SsaValueId is_l1 = b.ICmp(SsaCmpPred::kULt, p1, b.ConstI64(16383));
@@ -2202,7 +2254,8 @@ CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel, JitCompileTier tier) {
   // rsp).
   LambSsaOptOptions opt;
   opt.target_vec_lanes_64 = simd_w;
-  opt.enable_micro_buffer = false;
+  opt.enable_micro_buffer = (k == JitHtProbeStage::Kernel::kFlatPairs);
+  opt.allow_stack_scratch = false;
   return CompileLambSsaProgram(*prog, tier, spec.sym, opt);
 }
 
@@ -2582,7 +2635,7 @@ size_t JitHtProbeStage::ProbePairs(const FlatAoS16Slot* slots, size_t mask,
 #ifdef TINYLAMB_HAS_LLVM
   if (fn_ != nullptr && kernel_ == Kernel::kFlatPairs) {
     pin_->RecordExecution(count);
-    alignas(64) array<uint64_t, kProbeMicroBufRows> mbuf;
+    alignas(64) array<uint64_t, kFlatPairsMbufWords> mbuf;
     auto* f = reinterpret_cast<DescRetFn>(fn_);
     size_t total_n = 0;
     for (size_t off = 0; off < count; off += kProbeMicroBufRows) {
