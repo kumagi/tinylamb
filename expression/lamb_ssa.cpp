@@ -3488,6 +3488,8 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
     dst.disable_vec_unroll = src.disable_vec_unroll;
     dst.nuw_step = src.nuw_step;
     dst.pre_lowered_ring = src.pre_lowered_ring;
+    dst.l25_amac_loop = src.l25_amac_loop;
+    dst.l25_mbuf_loop = src.l25_mbuf_loop;
     dst.branch_hint = src.branch_hint;
     dst.loop_begin = remap_val(src.loop_begin);
     dst.loop_end = remap_val(src.loop_end);
@@ -5486,6 +5488,7 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
         pr.loop_end = l_end;
         pr.nuw_step = true;
         pr.disable_vec_unroll = true;
+        pr.l25_mbuf_loop = true;
         prog.regions.push_back(std::move(pr));
 
         const SsaValueId p_iv = make_inst(
@@ -5619,6 +5622,8 @@ SsaRegionId CloneIfSubtree(LambSsaProgram& prog, SsaRegionId src_r,
   dst.disable_vec_unroll = src.disable_vec_unroll;
   dst.nuw_step = src.nuw_step;
   dst.pre_lowered_ring = src.pre_lowered_ring;
+  dst.l25_amac_loop = src.l25_amac_loop;
+  dst.l25_mbuf_loop = src.l25_mbuf_loop;
   dst.branch_hint = src.branch_hint;
   dst.loop_begin = remap(src.loop_begin);
   dst.loop_end = remap(src.loop_end);
@@ -5907,6 +5912,7 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   amac_reg.amac_ring_size = R;
   amac_reg.loop_role = SsaLoopRole::kAmacRing;
   amac_reg.disable_vec_unroll = true;
+  amac_reg.l25_amac_loop = true;
   amac_reg.nuw_step = true;
   amac_reg.loop_begin = orig.loop_begin;
   amac_reg.loop_end = orig.loop_end;
@@ -6625,6 +6631,7 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   amac_reg.loop_role = SsaLoopRole::kAmacRing;
   amac_reg.pre_lowered_ring = true;
   amac_reg.disable_vec_unroll = true;
+  amac_reg.l25_amac_loop = true;
   amac_reg.nuw_step = true;
   amac_reg.loop_begin = orig.loop_begin;
   amac_reg.loop_end = orig.loop_end;
@@ -6716,6 +6723,7 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   rr.tag = orig.tag + ".am.ring";
   rr.loop_role = SsaLoopRole::kAmacRing;
   rr.disable_vec_unroll = true;
+  rr.l25_amac_loop = true;
   rr.carried_inits = w_inits;
   rr.result_types = w_types;
   prog.regions.push_back(std::move(rr));

@@ -3757,5 +3757,151 @@ TEST(LambSsaTest, E21DoubleRangeKnownBitsAndIntRangeLattice) {
   }
 }
 
+TEST(LambSsaTest, P15EmitsDurableL25AmacAndMbufLoopMetadata) {
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  auto make_lookup = [](std::string_view name, bool tiled) {
+    LambSsaBuilder b(std::string(name), SsaType::I64(), std::string(name));
+    const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+    const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+    const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                               .type = SsaType::Ptr(a_k),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                               .type = SsaType::Ptr(a_t),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_mask =
+        b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    if (tiled) {
+      auto tl = b.BeginLoop(SsaRegionKind::kLoopTile, "t", z, p_n,
+                            std::array{z}, 1, /*tile_rows=*/64);
+      const SsaValueId rem = b.Sub(p_n, tl.iv);
+      const SsaValueId c64 = b.ConstI64(64);
+      const SsaValueId t_end =
+          b.Add(tl.iv, b.Select(b.ICmp(SsaCmpPred::kULt, rem, c64), rem, c64));
+      auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "v", tl.iv, t_end,
+                            std::array{tl.carried[0]}, 1);
+      const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+      const SsaValueId slot = b.And(b.HashInt64(k), p_mask);
+      const SsaValueId v = b.LoadAt(p_t, slot, SsaType::I64());
+      const auto vo = b.EndLoop(lp, std::array{b.Add(lp.carried[0], v)});
+      const auto to = b.EndLoop(tl, vo);
+      b.Return(to[0]);
+    } else {
+      auto lp =
+          b.BeginLoop(SsaRegionKind::kLoopVec, "v", z, p_n, std::array{z}, 1);
+      const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+      const SsaValueId slot = b.And(b.HashInt64(k), p_mask);
+      const SsaValueId v = b.LoadAt(p_t, slot, SsaType::I64());
+      const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], v)});
+      b.Return(out[0]);
+    }
+    return std::move(b).Finish();
+  };
+
+  auto make_chain = []() {
+    LambSsaBuilder b("p15_chain", SsaType::I64(), "p15_chain");
+    const uint8_t a_head = b.AddAliasDomain("head", /*readonly=*/true);
+    const uint8_t a_nkey = b.AddAliasDomain("nkey", /*readonly=*/true);
+    const uint8_t a_nnext = b.AddAliasDomain("nnext", /*readonly=*/true);
+    const SsaValueId p_head = b.AddParam(SsaParam{.name = "head",
+                                                  .type = SsaType::Ptr(a_head),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_nkey = b.AddParam(SsaParam{.name = "nkey",
+                                                  .type = SsaType::Ptr(a_nkey),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_nnext =
+        b.AddParam(SsaParam{.name = "nnext",
+                            .type = SsaType::Ptr(a_nnext),
+                            .noalias = true,
+                            .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId z32 = b.ConstI(SsaType::U32(), 0);
+    const SsaValueId end32 = b.ConstI(SsaType::U32(), UINT32_MAX);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "ch", z, p_n, std::array{z}, 1);
+    const SsaValueId head32 = b.LoadAt(p_head, lp.iv, SsaType::U32());
+    auto wh = b.BeginWhile("cw", std::array{head32});
+    const SsaValueId cur32 = wh.carried[0];
+    const SsaValueId is_end = b.ICmp(SsaCmpPred::kEq, cur32, end32);
+    const SsaValueId safe64 =
+        b.ZExt(b.Select(is_end, z32, cur32), SsaType::I64());
+    const SsaValueId ckey = b.LoadAt(p_nkey, safe64, SsaType::I64());
+    b.SetInstLocality(ckey, SsaMemLocality::kChained);
+    const SsaValueId is_hit = b.ICmp(SsaCmpPred::kEq, ckey, lp.iv);
+    b.BreakIf(b.Or(is_end, is_hit), std::array{cur32});
+    const SsaValueId nxt32 = b.LoadAt(p_nnext, safe64, SsaType::U32());
+    const auto wo = b.EndLoop(wh, std::array{nxt32});
+    const auto out = b.EndLoop(
+        lp, std::array{b.Add(lp.carried[0], b.ZExt(wo[0], SsaType::I64()))});
+    b.Return(out[0]);
+    return std::move(b).Finish();
+  };
+
+  SsaIrDumpCapture cap;
+  LambSsaOptOptions mbuf_opts;
+  mbuf_opts.target_vec_lanes_64 = 4;
+  auto mbuf_mod = CompileLambSsaModule(make_lookup("p15_mbuf", /*tiled=*/true),
+                                       jit_detail::JitCompileTier::kTierA,
+                                       "p15_mbuf", mbuf_opts);
+  ASSERT_TRUE(mbuf_mod.Valid());
+  const std::string mbuf_ll = cap.ReadSingleLl("p15_mbuf");
+  EXPECT_NE(mbuf_ll.find("!\"tinylamb.l25.mbuf\""), std::string::npos);
+  EXPECT_NE(mbuf_ll.find("!llvm.loop"), std::string::npos);
+
+  LambSsaOptOptions amac_opts;
+  amac_opts.target_vec_lanes_64 = 4;
+  amac_opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+  auto amac_mod = CompileLambSsaModule(make_lookup("p15_amac", /*tiled=*/false),
+                                       jit_detail::JitCompileTier::kTierA,
+                                       "p15_amac", amac_opts);
+  ASSERT_TRUE(amac_mod.Valid());
+  const std::string amac_ll = cap.ReadSingleLl("p15_amac");
+  EXPECT_NE(amac_ll.find("!\"tinylamb.l25.amac\""), std::string::npos);
+  EXPECT_NE(amac_ll.find("!llvm.loop"), std::string::npos);
+
+  auto chain_mod = CompileLambSsaModule(
+      make_chain(), jit_detail::JitCompileTier::kTierA, "p15_chain", amac_opts);
+  ASSERT_TRUE(chain_mod.Valid());
+  const std::string chain_ll = cap.ReadSingleLl("p15_chain");
+  EXPECT_NE(chain_ll.find("!\"tinylamb.l25.amac\""), std::string::npos);
+  EXPECT_NE(chain_ll.find("!llvm.loop"), std::string::npos);
+
+  // Hand-built BeginAmac must NOT claim to be L25-auto-lowered.
+  LambSsaBuilder manual("p15_manual", SsaType::I64(), "p15_manual");
+  const uint8_t a_m = manual.AddAliasDomain("m", /*readonly=*/true);
+  const SsaValueId pm = manual.AddParam(SsaParam{.name = "m",
+                                                 .type = SsaType::Ptr(a_m),
+                                                 .noalias = true,
+                                                 .readonly = true});
+  const SsaValueId pn =
+      manual.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId mz = manual.ConstI64(0);
+  auto am = manual.BeginAmac("man", mz, pn, 8, 2, std::array{mz});
+  manual.SetRegion(am.stages[0]);
+  manual.Prefetch(manual.Gep(pm, am.stage_ivs[0], 8), false, 1);
+  manual.Yield({});
+  manual.SetRegion(am.stages[1]);
+  manual.Yield(std::array{manual.Add(
+      am.carried[0], manual.LoadAt(pm, am.stage_ivs[1], SsaType::I64()))});
+  const auto mout = manual.EndAmac(am, std::array{am.carried[0]});
+  manual.Return(mout[0]);
+  auto manual_mod =
+      CompileLambSsaModule(std::move(manual).Finish(),
+                           jit_detail::JitCompileTier::kTierA, "p15_manual");
+  ASSERT_TRUE(manual_mod.Valid());
+  const std::string manual_ll = cap.ReadSingleLl("p15_manual");
+  EXPECT_EQ(manual_ll.find("!\"tinylamb.l25.amac\""), std::string::npos);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -120,7 +120,9 @@ llvm::CmpInst::Predicate ToFCmpPred(SsaCmpPred p) noexcept {
 
 void AttachLoopMetadata(IrUnit& u, llvm::Instruction* latch_br,
                         SsaLoopRole role, bool disable_vec_unroll,
-                        uint32_t trip_hint, uint64_t const_trip_count = 0U) {
+                        uint32_t trip_hint, uint64_t const_trip_count = 0U,
+                        bool l25_amac_loop = false,
+                        bool l25_mbuf_loop = false) {
   if (latch_br == nullptr) return;
   const bool emit_unroll_disable =
       disable_vec_unroll &&
@@ -131,11 +133,12 @@ void AttachLoopMetadata(IrUnit& u, llvm::Instruction* latch_br,
       (role == SsaLoopRole::kTinyConstTrip && !emit_unroll_full) ||
       role == SsaLoopRole::kReduction;
   if (!disable_vec_unroll && !emit_unroll_disable && !emit_unroll_full &&
-      !emit_unroll_count && trip_hint == 0U) {
+      !emit_unroll_count && trip_hint == 0U && !l25_amac_loop &&
+      !l25_mbuf_loop) {
     return;
   }
   auto& ctx = *u.ctx;
-  llvm::SmallVector<llvm::Metadata*, 6> items;
+  llvm::SmallVector<llvm::Metadata*, 8> items;
   items.push_back(nullptr);
   if (disable_vec_unroll) {
     items.push_back(llvm::MDNode::get(
@@ -161,6 +164,14 @@ void AttachLoopMetadata(IrUnit& u, llvm::Instruction* latch_br,
         ctx, {llvm::MDString::get(ctx, "llvm.loop.estimated_trip_count"),
               llvm::ConstantAsMetadata::get(
                   llvm::ConstantInt::get(u.i32, trip_hint))}));
+  }
+  if (l25_amac_loop) {
+    items.push_back(llvm::MDNode::get(
+        ctx, {llvm::MDString::get(ctx, "tinylamb.l25.amac")}));
+  }
+  if (l25_mbuf_loop) {
+    items.push_back(llvm::MDNode::get(
+        ctx, {llvm::MDString::get(ctx, "tinylamb.l25.mbuf")}));
   }
   auto* loop_id = llvm::MDNode::getDistinct(ctx, items);
   loop_id->replaceOperandWith(0, loop_id);
@@ -1768,9 +1779,9 @@ class LambSsaEmitter {
           }
           auto* br = u.b.CreateBr(hdr_bb);
           const auto [role, const_trips] = ClassifyLoopRole(reg, step_val);
-          AttachLoopMetadata(u, br, role,
-                             reg.disable_vec_unroll || reg.lanes > 1U,
-                             reg.trip_hint, const_trips);
+          AttachLoopMetadata(
+              u, br, role, reg.disable_vec_unroll || reg.lanes > 1U,
+              reg.trip_hint, const_trips, reg.l25_amac_loop, reg.l25_mbuf_loop);
         }
         SetIP(u, exit_bb);
         return exit_vals;
@@ -1812,7 +1823,8 @@ class LambSsaEmitter {
           }
           auto* br = u.b.CreateBr(hdr_bb);
           AttachLoopMetadata(u, br, reg.loop_role, reg.disable_vec_unroll,
-                             reg.trip_hint);
+                             reg.trip_hint, /*const_trip_count=*/0U,
+                             reg.l25_amac_loop, reg.l25_mbuf_loop);
         }
         SetIP(u, exit_bb);
         return exit_vals;
@@ -1954,7 +1966,9 @@ class LambSsaEmitter {
           auto* br = u.b.CreateBr(p_hdr);
           AttachLoopMetadata(u, br, SsaLoopRole::kAmacRing,
                              /*disable_vec_unroll=*/true,
-                             branchless_steady ? reg.trip_hint : 0U);
+                             branchless_steady ? reg.trip_hint : 0U,
+                             /*const_trip_count=*/0U, reg.l25_amac_loop,
+                             reg.l25_mbuf_loop);
           SetIP(u, p_done);
           return std::vector<llvm::Value*>(st_phis.begin(), st_phis.end());
         };
