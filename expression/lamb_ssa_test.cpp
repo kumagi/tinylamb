@@ -2183,7 +2183,7 @@ TEST(LambSsaTest, L25VerifierRegressionCases) {
     }
   }
 
-  // 6) i32 irregular index skips kGep prefetch cleanly (no LLVM assertion).
+  // 6) i32 irregular index widens via SExt to i64 for kGep prefetch cleanly.
   {
     LambSsaBuilder b("l25_i32_idx", SsaType::I64(), "l25_i32");
     const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
@@ -2213,6 +2213,7 @@ TEST(LambSsaTest, L25VerifierRegressionCases) {
     EXPECT_EQ(st.Value().amac_loops_lowered, 1U);
     EXPECT_TRUE(VerifyLambSsa(prog).ok());
     if (LambSsaJitEnabled()) {
+      SsaIrDumpCapture dump;
       auto mod = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
                                       "l25_i32_mod", amac_opts);
       ASSERT_TRUE(mod.Valid());
@@ -2222,6 +2223,8 @@ TEST(LambSsaTest, L25VerifierRegressionCases) {
       const std::vector<int32_t> k = {2, 0, 1};
       const std::vector<int64_t> t = {10, 20, 30};
       EXPECT_EQ(fn(k.data(), t.data(), 3), 60);
+      const std::string ll = dump.ReadSingleLl("l25_i32_mod");
+      EXPECT_NE(ll.find("llvm.prefetch"), std::string::npos);
     }
   }
 
@@ -2923,6 +2926,287 @@ TEST(LambSsaTest, E22PreservesWorkingSetAndPreLoweredRingMetadata) {
     scan(scan, prog.entry_region);
     EXPECT_EQ(meta_loops, 2U);
     EXPECT_EQ(pre_rings, 2U);
+  }
+}
+
+TEST(LambSsaTest, L25ChainU32PrefetchZeroPrefetchAndNoDeadL26Wrapper) {
+  // 1) `kLoopWhile` with `u32` cursor + computed `zext` / sentinel-select in
+  //    `chain_pre_insts` widens via ZExt and emits `llvm.prefetch`.
+  {
+    LambSsaBuilder b("l25_u32_chain", SsaType::I64(), "l25_u32c");
+    const uint8_t a_head = b.AddAliasDomain("head", /*readonly=*/true);
+    const uint8_t a_nkey = b.AddAliasDomain("nkey", /*readonly=*/true);
+    const uint8_t a_nnext = b.AddAliasDomain("nnext", /*readonly=*/true);
+    const SsaValueId p_head = b.AddParam(SsaParam{.name = "head",
+                                                  .type = SsaType::Ptr(a_head),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_nkey = b.AddParam(SsaParam{.name = "nkey",
+                                                  .type = SsaType::Ptr(a_nkey),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_nnext =
+        b.AddParam(SsaParam{.name = "nnext",
+                            .type = SsaType::Ptr(a_nnext),
+                            .noalias = true,
+                            .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId z32 = b.ConstI(SsaType::U32(), 0);
+    const SsaValueId end32 = b.ConstI(SsaType::U32(), UINT32_MAX);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "u32c", z, p_n, std::array{z}, 1);
+    const SsaValueId head32 = b.LoadAt(p_head, lp.iv, SsaType::U32());
+    auto wh = b.BeginWhile("ch32", std::array{head32});
+    const SsaValueId cur32 = wh.carried[0];
+    const SsaValueId is_end = b.ICmp(SsaCmpPred::kEq, cur32, end32);
+    const SsaValueId safe32 = b.Select(is_end, z32, cur32);
+    const SsaValueId safe64 = b.ZExt(safe32, SsaType::I64());
+    const SsaValueId ckey = b.LoadAt(p_nkey, safe64, SsaType::I64());
+    b.SetInstLocality(ckey, SsaMemLocality::kChained);
+    const SsaValueId is_hit = b.ICmp(SsaCmpPred::kEq, ckey, lp.iv);
+    b.BreakIf(b.Or(is_end, is_hit), std::array{cur32});
+    const SsaValueId nxt32 = b.LoadAt(p_nnext, safe64, SsaType::U32());
+    const auto wo = b.EndLoop(wh, std::array{nxt32});
+    const SsaValueId found64 = b.ZExt(wo[0], SsaType::I64());
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], found64)});
+    b.Return(out[0]);
+
+    LambSsaProgram prog = std::move(b).Finish();
+    LambSsaOptOptions opts;
+    opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+    const auto st = OptimizeLambSsa(prog, opts);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().amac_loops_lowered, 1U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+    if (LambSsaJitEnabled()) {
+      SsaIrDumpCapture dump;
+      auto mod = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
+                                      "l25_u32c_mod", opts);
+      ASSERT_TRUE(mod.Valid());
+      using Fn = int64_t (*)(const uint32_t*, const int64_t*, const uint32_t*,
+                             int64_t);
+      auto fn = reinterpret_cast<Fn>(mod.Address("l25_u32_chain"));
+      ASSERT_NE(fn, nullptr);
+      const std::vector<uint32_t> heads = {1, 2, UINT32_MAX};
+      const std::vector<int64_t> nkey = {0, 99, 1, 77};
+      const std::vector<uint32_t> nnext = {UINT32_MAX, 3, UINT32_MAX,
+                                           UINT32_MAX};
+      EXPECT_EQ(fn(heads.data(), nkey.data(), nnext.data(), 3),
+                static_cast<int64_t>(UINT32_MAX) + 2 +
+                    static_cast<int64_t>(UINT32_MAX));
+      const std::string ll = dump.ReadSingleLl("l25_u32c_mod");
+      EXPECT_NE(ll.find("llvm.prefetch"), std::string::npos);
+    }
+  }
+
+  // 2) Counted loop with an irregular load inside `kIf` whose base/index are
+  //    available in stage `s` emits `llvm.prefetch` and lowers cleanly.
+  {
+    LambSsaBuilder b("l25_if_irreg_pf", SsaType::I64(), "l25_ifpf");
+    const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+    const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+    const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                               .type = SsaType::Ptr(a_k),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                               .type = SsaType::Ptr(a_t),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "ifpf", z, p_n, std::array{z}, 1);
+    const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+    auto cif = b.BeginIf("nz", b.ICmp(SsaCmpPred::kSGt, k, z),
+                         std::array{SsaType::I64()});
+    const SsaValueId v = b.LoadAt(p_t, k, SsaType::I64());
+    b.BeginElse(cif, std::array{v});
+    const SsaValueId chosen = b.EndIf(cif, std::array{z})[0];
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], chosen)});
+    b.Return(out[0]);
+
+    LambSsaProgram prog = std::move(b).Finish();
+    LambSsaOptOptions opts;
+    opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+    const auto st = OptimizeLambSsa(prog, opts);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().amac_loops_lowered, 1U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+    if (LambSsaJitEnabled()) {
+      SsaIrDumpCapture dump;
+      auto mod = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
+                                      "l25_ifpf_mod", opts);
+      ASSERT_TRUE(mod.Valid());
+      using Fn = int64_t (*)(const int64_t*, const int64_t*, int64_t);
+      auto fn = reinterpret_cast<Fn>(mod.Address("l25_if_irreg_pf"));
+      ASSERT_NE(fn, nullptr);
+      const std::vector<int64_t> k_vals = {-1, 2, 0, 1};
+      const std::vector<int64_t> t_vals = {10, 20, 30};
+      EXPECT_EQ(fn(k_vals.data(), t_vals.data(), 4), 50);
+      const std::string ll = dump.ReadSingleLl("l25_ifpf_mod");
+      EXPECT_NE(ll.find("llvm.prefetch"), std::string::npos);
+    }
+  }
+
+  // 3) Zero-prefetch `kIf`-contained irregular load (index computed inside the
+  //    `kIf`) fails closed and leaves zero L26 wrapper clones.
+  {
+    LambSsaBuilder b("l25_zero_pf_l26", SsaType::I64(), "l25_zpf");
+    const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+    const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+    const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                               .type = SsaType::Ptr(a_k),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                               .type = SsaType::Ptr(a_t),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId p_ws =
+        b.AddParam(SsaParam{.name = "ws", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "zpf", z, p_n, std::array{z}, 1);
+    b.Program().regions[lp.region].working_set_bytes_val = p_ws;
+    b.Program().regions[lp.region].l3_per_core_bytes = kDefaultL3PerCoreBytes;
+    const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+    auto cif = b.BeginIf("nz", b.ICmp(SsaCmpPred::kSGt, k, z),
+                         std::array{SsaType::I64()});
+    const SsaValueId inner_idx = b.Add(k, b.ConstI64(1));
+    const SsaValueId v = b.LoadAt(p_t, inner_idx, SsaType::I64());
+    b.BeginElse(cif, std::array{v});
+    const SsaValueId chosen = b.EndIf(cif, std::array{z})[0];
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], chosen)});
+    b.Return(out[0]);
+
+    LambSsaProgram prog = std::move(b).Finish();
+    LambSsaOptOptions opts;
+    opts.target_vec_lanes_64 = 1;
+    const auto st = OptimizeLambSsa(prog, opts);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().amac_loops_lowered, 0U);
+    EXPECT_EQ(st.Value().regime_dispatches_inserted, 0U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+    for (const auto& reg : prog.regions) {
+      EXPECT_EQ(reg.tag.find(".l26_amac"), std::string::npos);
+      EXPECT_EQ(reg.tag.find(".l26_serial"), std::string::npos);
+    }
+  }
+
+  // 4) Re-injection prefetch recomputes a multi-operand/diamond pure
+  //    `chain_pre_inst` from the *next* carried value `nv` (never reusing the
+  //    old hop's `chain_pre_inst`), and rejects `kDec64` indices cleanly.
+  {
+    LambSsaBuilder b("l25_reinj_next_pf", SsaType::I64(), "l25_rnpf");
+    const uint8_t a_head = b.AddAliasDomain("head", /*readonly=*/true);
+    const uint8_t a_nkey = b.AddAliasDomain("nkey", /*readonly=*/true);
+    const uint8_t a_nnext = b.AddAliasDomain("nnext", /*readonly=*/true);
+    const SsaValueId p_head = b.AddParam(SsaParam{.name = "head",
+                                                  .type = SsaType::Ptr(a_head),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_nkey = b.AddParam(SsaParam{.name = "nkey",
+                                                  .type = SsaType::Ptr(a_nkey),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_nnext =
+        b.AddParam(SsaParam{.name = "nnext",
+                            .type = SsaType::Ptr(a_nnext),
+                            .noalias = true,
+                            .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId m3 = b.ConstI(SsaType::U32(), 3);
+    const SsaValueId end32 = b.ConstI(SsaType::U32(), UINT32_MAX);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "rnpf", z, p_n, std::array{z}, 1);
+    const SsaValueId head32 = b.LoadAt(p_head, lp.iv, SsaType::U32());
+    auto wh = b.BeginWhile("dch", std::array{head32});
+    const SsaValueId cur32 = wh.carried[0];
+    // Shared pure DAG diamond: `(cur & 3) + (cur & 3)` -> `zext` to `i64`.
+    const SsaValueId masked = b.And(cur32, m3);
+    const SsaValueId slot32 = b.Add(masked, masked);
+    const SsaValueId slot64 = b.ZExt(slot32, SsaType::I64());
+    const SsaValueId ckey = b.LoadAt(p_nkey, slot64, SsaType::I64());
+    b.SetInstLocality(ckey, SsaMemLocality::kChained);
+    const SsaValueId is_end = b.ICmp(SsaCmpPred::kEq, cur32, end32);
+    const SsaValueId is_hit = b.ICmp(SsaCmpPred::kEq, ckey, lp.iv);
+    b.BreakIf(b.Or(is_end, is_hit), std::array{cur32});
+    const SsaValueId nxt32 = b.LoadAt(p_nnext, slot64, SsaType::U32());
+    const auto wo = b.EndLoop(wh, std::array{nxt32});
+    const auto out = b.EndLoop(
+        lp, std::array{b.Add(lp.carried[0], b.ZExt(wo[0], SsaType::I64()))});
+    b.Return(out[0]);
+
+    LambSsaProgram prog = std::move(b).Finish();
+    LambSsaOptOptions opts;
+    opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+    const auto st = OptimizeLambSsa(prog, opts);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().amac_loops_lowered, 1U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+    // Confirm `.am.reinj` emits a `kPrefetch` whose index is computed from
+    // `nxt32` (a `kLoadAt` emitted inside `.am.reinj`), not the old `slot64`.
+    bool checked_reinj_pf = false;
+    for (const auto& reg : prog.regions) {
+      if (reg.tag != "rnpf.am.reinj") continue;
+      std::unordered_set<SsaValueId> reinj_defs(reg.insts.begin(),
+                                                reg.insts.end());
+      for (const SsaInstId iid : reg.insts) {
+        if (prog.insts[iid].op != SsaOp::kPrefetch) continue;
+        const SsaValueId gep = prog.Operand(iid, 0);
+        ASSERT_EQ(prog.insts[gep].op, SsaOp::kGep);
+        EXPECT_TRUE(reinj_defs.contains(prog.Operand(gep, 1)))
+            << "reinject prefetch reused stale pre-hop index";
+        checked_reinj_pf = true;
+      }
+    }
+    EXPECT_TRUE(checked_reinj_pf);
+  }
+
+  {
+    LambSsaBuilder b("l25_rej_dec64_idx", SsaType::I64(), "l25_dec");
+    const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+    const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+    const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                               .type = SsaType::Ptr(a_k),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                               .type = SsaType::Ptr(a_t),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "decl", z, p_n, std::array{z}, 1);
+    const SsaValueId d_idx = b.LoadAt(p_k, lp.iv, SsaType::Dec64(2));
+    const SsaValueId v = b.LoadAt(p_t, d_idx, SsaType::I64());
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], v)});
+    b.Return(out[0]);
+
+    LambSsaProgram prog = std::move(b).Finish();
+    LambSsaOptOptions opts;
+    opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+    const auto st = OptimizeLambSsa(prog, opts);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().amac_loops_lowered, 0U);
   }
 }
 

@@ -3176,6 +3176,56 @@ constexpr size_t kMaxAmacRingsPerFunction = 4U;
   return true;
 }
 
+[[nodiscard]] bool CanWidenIndexToI64(SsaType ty) noexcept {
+  if (ty.lanes != 1U) return false;
+  switch (ty.kind) {
+    case SsaScalarKind::kI8:
+    case SsaScalarKind::kI16:
+    case SsaScalarKind::kI32:
+    case SsaScalarKind::kI64:
+    case SsaScalarKind::kU8:
+    case SsaScalarKind::kU16:
+    case SsaScalarKind::kU32:
+    case SsaScalarKind::kU64:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] SsaValueId WidenIndexToI64(LambSsaProgram& prog,
+                                         SsaRegionId dst_r, SsaValueId idx_v) {
+  const SsaType ty = prog.insts[idx_v].type;
+  if (ty == SsaType::I64() || ty == SsaType::U64()) return idx_v;
+  if (!CanWidenIndexToI64(ty)) return kInvalidSsaValue;
+  const SsaOp ext = ty.IsUnsigned() ? SsaOp::kZExt : SsaOp::kSExt;
+  const SsaType dst_ty = ty.IsUnsigned() ? SsaType::U64() : SsaType::I64();
+  return AppendSsaInst(prog, dst_r, SsaInst{.op = ext, .type = dst_ty},
+                       std::array{idx_v});
+}
+
+[[nodiscard]] bool IsPurePrefetchIndexOp(SsaOp op) noexcept {
+  switch (op) {
+    case SsaOp::kConstInt:
+    case SsaOp::kZExt:
+    case SsaOp::kSExt:
+    case SsaOp::kTrunc:
+    case SsaOp::kAnd:
+    case SsaOp::kOr:
+    case SsaOp::kXor:
+    case SsaOp::kAdd:
+    case SsaOp::kSub:
+    case SsaOp::kShl:
+    case SsaOp::kLShr:
+    case SsaOp::kAShr:
+    case SsaOp::kICmp:
+    case SsaOp::kSelect:
+      return true;
+    default:
+      return false;
+  }
+}
+
 [[nodiscard]] SsaValueId AllocateEntryScratch(LambSsaProgram& prog,
                                               std::string name_prefix,
                                               SsaType elem_ty, uint32_t count) {
@@ -4647,11 +4697,13 @@ SsaRegionId CloneIfSubtree(LambSsaProgram& prog, SsaRegionId src_r,
 // L25 Stage C (fixed-depth K >= 1 counted pipelines): lowers a verified
 // `kLoopVec(lanes=1)` into `kLoopStateMachine` with per-boundary SoA ring
 // buffers, stage-boundary `kPrefetch(addr, locality=0)`, RMW write-prefetch
-// separation, and ordered error retirement at S_K.
+// separation, and ordered error retirement at S_K. When `dry_run` is true,
+// performs all legality, budget, and >=1-prefetch checks with zero mutation.
 bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
                                 SsaInstId reg_inst_id, SsaRegionId loop_r,
                                 const L25LoopAnalysis& ana,
-                                size_t* fn_amac_scratch_bytes) {
+                                size_t* fn_amac_scratch_bytes,
+                                bool dry_run = false) {
   if (!ana.has_irregular || ana.has_chained_while || ana.max_stage == 0U) {
     return false;
   }
@@ -4786,6 +4838,81 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
           std::min(*fn_amac_scratch_bytes, kMaxAmacScratchBytesPerFunction)) {
     return false;
   }
+
+  // Collect prefetchable targets for stage `s + 1` (including irregular/RMW
+  // loads inside `kIf` subtrees) before mutating `prog`, and fail closed if 0
+  // prefetches would be emitted across the entire ring.
+  struct CountedPrefetchTarget {
+    SsaInstId load_id{kInvalidSsaValue};
+    bool for_write{false};
+  };
+  const std::unordered_set<SsaValueId> empty_carried;
+  std::vector<std::vector<CountedPrefetchTarget>> stage_pf_targets(K);
+  size_t planned_prefetches = 0U;
+  auto is_avail_at_stage = [&](SsaValueId v, uint32_t s) {
+    if (v == kInvalidSsaValue) return false;
+    if (!ana.defined_inside.contains(v) || v == ana.iv) return true;
+    const auto it = ana.stage_of.find(v);
+    return it != ana.stage_of.end() && it->second <= s;
+  };
+  for (uint32_t s = 0; s < K; ++s) {
+    for (const SsaInstId sid : stage_insts[s]) {
+      if (prog.insts[sid].op == SsaOp::kPrefetch) ++planned_prefetches;
+    }
+    auto scan_next = [&](auto&& self, SsaInstId next_id) -> void {
+      const SsaInst& nin = prog.insts[next_id];
+      if (nin.op == SsaOp::kRegion &&
+          prog.regions[nin.sub_region].kind == SsaRegionKind::kIf) {
+        const SsaRegion& ir = prog.regions[nin.sub_region];
+        for (const SsaInstId xi : ir.insts) self(self, xi);
+        if (ir.else_region != kInvalidSsaRegion) {
+          for (const SsaInstId xi : prog.regions[ir.else_region].insts) {
+            self(self, xi);
+          }
+        }
+        return;
+      }
+      if (!IsLoadOp(nin.op) || nin.op_count == 0U) return;
+      bool is_target = false;
+      bool for_write = false;
+      const uint8_t a = prog.insts[prog.Operand(next_id, 0)].type.alias_set;
+      if (a != 0U && ana.rmw_aliases.contains(a)) {
+        is_target = true;
+        for_write = true;
+      } else {
+        SsaMemLocality loc = SsaMemLocality::kSequential;
+        if (const auto lit = ana.locality.find(next_id);
+            lit != ana.locality.end()) {
+          loc = lit->second;
+        } else {
+          loc = ClassifyMemLocality(prog, next_id, SsaRegionKind::kLoopVec,
+                                    ana.iv, empty_carried, ana.defined_inside);
+        }
+        if (loc == SsaMemLocality::kIrregular ||
+            loc == SsaMemLocality::kChained) {
+          is_target = true;
+        }
+      }
+      if (!is_target) return;
+      const SsaValueId orig_base = prog.Operand(next_id, 0);
+      if (!is_avail_at_stage(orig_base, s)) return;
+      if (nin.op == SsaOp::kLoad) {
+        stage_pf_targets[s].push_back({next_id, for_write});
+        ++planned_prefetches;
+      } else if (nin.op == SsaOp::kLoadAt && nin.op_count >= 2U) {
+        const SsaValueId orig_idx = prog.Operand(next_id, 1);
+        if (!is_avail_at_stage(orig_idx, s)) return;
+        if (!CanWidenIndexToI64(prog.insts[orig_idx].type)) return;
+        stage_pf_targets[s].push_back({next_id, for_write});
+        ++planned_prefetches;
+      }
+    };
+    for (const SsaInstId next_id : stage_insts[s + 1U]) {
+      scan_next(scan_next, next_id);
+    }
+  }
+  if (planned_prefetches == 0U) return false;
+  if (dry_run) return true;
 
   // Allocate per-boundary ring buffers in entry_region.
   std::vector<std::unordered_map<SsaValueId, SsaValueId>> ring_ptrs(K);
@@ -4991,45 +5118,29 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
     }
 
     // Emit `kPrefetch(addr, locality=0)` at the end of stage `s` for irregular
-    // loads and RMW targets executed in stage `s + 1`.
+    // loads and RMW targets executed in stage `s + 1` (incl. `kIf` subtrees and
+    // widened narrow integer indices).
     if (s < K) {
-      for (const SsaInstId next_id : stage_insts[s + 1U]) {
-        const SsaInst& nin = prog.insts[next_id];
-        bool is_target = false;
-        bool for_write = false;
-        if (IsLoadOp(nin.op)) {
-          const auto lit = ana.locality.find(next_id);
-          const uint8_t a =
-              nin.op_count >= 1U
-                  ? prog.insts[prog.Operand(next_id, 0)].type.alias_set
-                  : 0U;
-          if (a != 0U && ana.rmw_aliases.contains(a)) {
-            is_target = true;
-            for_write = true;
-          } else if (lit != ana.locality.end() &&
-                     lit->second == SsaMemLocality::kIrregular) {
-            is_target = true;
-          }
-        }
-        if (!is_target || nin.op_count == 0U) continue;
-        const SsaValueId orig_base = prog.Operand(next_id, 0);
-        if (ana.stage_of.contains(orig_base) && !vmap.contains(orig_base)) {
+      for (const auto& tgt : stage_pf_targets[s]) {
+        const SsaInst nin = prog.insts[tgt.load_id];
+        const SsaValueId orig_base = prog.Operand(tgt.load_id, 0);
+        if (ana.defined_inside.contains(orig_base) &&
+            !vmap.contains(orig_base)) {
           continue;
         }
         SsaValueId addr = kInvalidSsaValue;
         if (nin.op == SsaOp::kLoad) {
           addr = remap_val(orig_base);
         } else if (nin.op == SsaOp::kLoadAt && nin.op_count >= 2U) {
-          const SsaValueId orig_idx = prog.Operand(next_id, 1);
-          if (ana.stage_of.contains(orig_idx) && !vmap.contains(orig_idx)) {
+          const SsaValueId orig_idx = prog.Operand(tgt.load_id, 1);
+          if (ana.defined_inside.contains(orig_idx) &&
+              !vmap.contains(orig_idx)) {
             continue;
           }
-          const SsaType idx_ty = prog.insts[orig_idx].type;
-          if (idx_ty != SsaType::I64() && idx_ty != SsaType::U64()) {
-            continue;  // `kGep` codegen expects a 64-bit index operand.
-          }
           const SsaValueId base_v = remap_val(orig_base);
-          const SsaValueId idx_v = remap_val(orig_idx);
+          const SsaValueId idx_v =
+              WidenIndexToI64(prog, emit_r, remap_val(orig_idx));
+          if (idx_v == kInvalidSsaValue) continue;
           addr = AppendSsaInst(
               prog, emit_r,
               SsaInst{.op = SsaOp::kGep,
@@ -5040,7 +5151,7 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
               std::array{base_v, idx_v});
         }
         if (addr != kInvalidSsaValue && prefetched.insert(addr).second) {
-          const uint32_t aux = for_write ? 1U : 0U;  // locality = 0.
+          const uint32_t aux = tgt.for_write ? 1U : 0U;  // locality = 0.
           (void)AppendSsaInst(
               prog, emit_r,
               SsaInst{
@@ -5166,11 +5277,13 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
 // counted loop containing one canonical hash/pointer-chase `kLoopWhile` into a
 // pre-lowered `kLoopStateMachine` ring (`slot_state[R]`: 0=empty, 1=in-chain,
 // 2=done-awaiting-ordered-retire) with prefetch on entry and re-injection on
-// non-terminating hops, draining until `active_slots == 0`.
+// non-terminating hops, draining until `active_slots == 0`. When `dry_run` is
+// true, verifies all preconditions (incl. >=1 prefetch) with zero mutation.
 bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
                                SsaInstId reg_inst_id, SsaRegionId loop_r,
                                const L25LoopAnalysis& ana,
-                               size_t* fn_amac_scratch_bytes) {
+                               size_t* fn_amac_scratch_bytes,
+                               bool dry_run = false) {
   if (!ana.has_chained_while || ana.chain_while_reg == kInvalidSsaRegion) {
     return false;
   }
@@ -5454,6 +5567,62 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
     return false;
   }
 
+  std::unordered_set<SsaInstId> chain_pre_set(ana.chain_pre_insts.begin(),
+                                              ana.chain_pre_insts.end());
+  auto can_materialize_pf = [&](auto&& self, SsaValueId v,
+                                const std::unordered_set<SsaValueId>& avail,
+                                std::unordered_set<SsaValueId>& active,
+                                std::unordered_set<SsaValueId>& ok_memo,
+                                uint32_t depth) -> bool {
+    if (depth > 8U) return false;
+    if (avail.contains(v) || !w_defs.contains(v) || ok_memo.contains(v)) {
+      return true;
+    }
+    if (!chain_pre_set.contains(v) || !active.insert(v).second) return false;
+    const SsaInst& in = prog.insts[v];
+    if (!IsPurePrefetchIndexOp(in.op)) {
+      active.erase(v);
+      return false;
+    }
+    for (const SsaValueId op : prog.Operands(v)) {
+      if (!self(self, op, avail, active, ok_memo, depth + 1U)) {
+        active.erase(v);
+        return false;
+      }
+    }
+    active.erase(v);
+    ok_memo.insert(v);
+    return true;
+  };
+  auto can_emit_chain_pf =
+      [&](const std::unordered_set<SsaValueId>& avail) -> bool {
+    if (chain_pf_load == kInvalidSsaValue) return false;
+    const SsaInst& pf_in = prog.insts[chain_pf_load];
+    if (pf_in.op_count == 0U) return false;
+    const SsaValueId obase = prog.Operand(chain_pf_load, 0);
+    if (w_defs.contains(obase) && !avail.contains(obase)) return false;
+    if (pf_in.op == SsaOp::kLoad) return true;
+    if (pf_in.op == SsaOp::kLoadAt && pf_in.op_count >= 2U) {
+      const SsaValueId oidx = prog.Operand(chain_pf_load, 1);
+      if (!CanWidenIndexToI64(prog.insts[oidx].type)) return false;
+      std::unordered_set<SsaValueId> active;
+      std::unordered_set<SsaValueId> ok_memo;
+      return can_materialize_pf(can_materialize_pf, oidx, avail, active,
+                                ok_memo, 0U);
+    }
+    return false;
+  };
+  std::unordered_set<SsaValueId> refill_avail = s0_set;
+  refill_avail.insert(ana.iv);
+  refill_avail.insert(w_carried_set.begin(), w_carried_set.end());
+  std::unordered_set<SsaValueId> reinj_avail = s0_live_set;
+  if (chain_uses_iv) reinj_avail.insert(ana.iv);
+  reinj_avail.insert(w_carried_set.begin(), w_carried_set.end());
+  if (!can_emit_chain_pf(refill_avail) && !can_emit_chain_pf(reinj_avail)) {
+    return false;
+  }
+  if (dry_run) return true;
+
   const SsaValueId slot_state =
       AllocateEntryScratch(prog, "l1_amac_st", SsaType::U8(), R);
   const SsaValueId slot_row =
@@ -5631,22 +5800,63 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
       [&](SsaRegionId dst_r,
           const std::unordered_map<SsaValueId, SsaValueId>& map_c) {
         if (chain_pf_load == kInvalidSsaValue) return;
-        const SsaInst& pf_in = prog.insts[chain_pf_load];
+        const SsaInst pf_in = prog.insts[chain_pf_load];
         if (pf_in.op_count == 0U) return;
         const SsaValueId obase = prog.Operand(chain_pf_load, 0);
-        auto resolve_pf = [&](SsaValueId v) -> SsaValueId {
-          if (const auto it = map_c.find(v); it != map_c.end())
-            return it->second;
-          return v;
-        };
         if (w_defs.contains(obase) && !map_c.contains(obase)) return;
-        const SsaValueId base_v = resolve_pf(obase);
+        const auto resolve_base = [&]() -> SsaValueId {
+          if (const auto it = map_c.find(obase); it != map_c.end()) {
+            return it->second;
+          }
+          return obase;
+        };
+        std::unordered_map<SsaValueId, SsaValueId> mat_cache;
+        std::unordered_set<SsaValueId> mat_active;
+        auto materialize_pf = [&](auto&& self, SsaValueId v,
+                                  uint32_t depth) -> SsaValueId {
+          if (depth > 8U) return kInvalidSsaValue;
+          if (const auto cit = mat_cache.find(v); cit != mat_cache.end()) {
+            return cit->second;
+          }
+          if (const auto mit = map_c.find(v); mit != map_c.end()) {
+            return mit->second;
+          }
+          if (!w_defs.contains(v)) return v;
+          if (!chain_pre_set.contains(v) || !mat_active.insert(v).second) {
+            return kInvalidSsaValue;
+          }
+          const SsaInst old_in = prog.insts[v];
+          if (!IsPurePrefetchIndexOp(old_in.op)) {
+            mat_active.erase(v);
+            return kInvalidSsaValue;
+          }
+          const auto span = prog.Operands(v);
+          const std::vector<SsaValueId> orig_ops(span.begin(), span.end());
+          std::vector<SsaValueId> nops;
+          nops.reserve(orig_ops.size());
+          for (const SsaValueId ov : orig_ops) {
+            const SsaValueId mv = self(self, ov, depth + 1U);
+            if (mv == kInvalidSsaValue) {
+              mat_active.erase(v);
+              return kInvalidSsaValue;
+            }
+            nops.push_back(mv);
+          }
+          mat_active.erase(v);
+          SsaInst ni = old_in;
+          ni.check_mode = SsaCheckMode::kWrap;
+          const SsaValueId nid = AppendSsaInst(prog, dst_r, ni, nops);
+          mat_cache[v] = nid;
+          return nid;
+        };
+        const SsaValueId base_v = resolve_base();
         if (pf_in.op == SsaOp::kLoadAt && pf_in.op_count >= 2U) {
           const SsaValueId oidx = prog.Operand(chain_pf_load, 1);
-          if (w_defs.contains(oidx) && !map_c.contains(oidx)) return;
-          const SsaType idx_ty = prog.insts[oidx].type;
-          if (idx_ty != SsaType::I64() && idx_ty != SsaType::U64()) return;
-          const SsaValueId idx_v = resolve_pf(oidx);
+          if (!CanWidenIndexToI64(prog.insts[oidx].type)) return;
+          const SsaValueId mat_idx = materialize_pf(materialize_pf, oidx, 0U);
+          if (mat_idx == kInvalidSsaValue) return;
+          const SsaValueId idx_v = WidenIndexToI64(prog, dst_r, mat_idx);
+          if (idx_v == kInvalidSsaValue) return;
           const SsaValueId addr = AppendSsaInst(
               prog, dst_r,
               SsaInst{.op = SsaOp::kGep,
@@ -5894,7 +6104,13 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
         for (const SsaValueId ov : span) nops.push_back(rrm(ov));
         rmap[old_id] = AppendSsaInst(prog, reinj_r, old_inst, nops);
       }
-      std::unordered_map<SsaValueId, SsaValueId> next_pf_map = rmap;
+      // Build `next_pf_map` from only outer/s0_live/iv and the *next* carried
+      // values `nv` (omitting `chain_pre_insts`/`chain_post_insts` so
+      // `materialize_pf` recomputes the index from `nv` instead of prefetching
+      // the already-loaded current hop).
+      std::unordered_map<SsaValueId, SsaValueId> next_pf_map;
+      if (chain_uses_iv) next_pf_map[ana.iv] = cmap.at(ana.iv);
+      for (const SsaValueId v : s0_live) next_pf_map[v] = cmap.at(v);
       for (size_t j = 0; j < w_carried.size(); ++j) {
         const SsaValueId nv = rrm(ana.chain_next_yields[j]);
         (void)StoreRingSlot(prog, reinj_r, c_rings[j], scan_idx, nv,
@@ -6342,6 +6558,19 @@ void RunAutoAmacAndMicroBufferPass(LambSsaProgram& prog,
           }
           const L25LoopAnalysis ana = AnalyzeAutoAmacLoop(prog, loop_r);
           if (!ana.eligible || !ana.has_irregular) continue;
+
+          // Verify AMAC lowerability (incl. >=1 prefetch, alias headroom, and
+          // scratch budget) before wrapping with L26 so a failed lowering
+          // never leaves duplicate serial clones.
+          const bool can_lower =
+              ana.has_chained_while
+                  ? LowerWhileChainToAmacRing(
+                        prog, static_cast<SsaRegionId>(rid), r_inst, loop_r,
+                        ana, &fn_amac_scratch_bytes, /*dry_run=*/true)
+                  : LowerCountedLoopToAmacRing(
+                        prog, static_cast<SsaRegionId>(rid), r_inst, loop_r,
+                        ana, &fn_amac_scratch_bytes, /*dry_run=*/true);
+          if (!can_lower) continue;
 
           SsaRegionId target_parent = static_cast<SsaRegionId>(rid);
           if (has_runtime_ws) {
