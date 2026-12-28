@@ -3547,4 +3547,253 @@ TEST_F(PlanTest, SerialIndexJoinPreservesLeftOrderingAndCollation) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(PlanTest, SetOperationPlanMultiColumnHllOverlapAndDifference) {
+  const auto mix = [](uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+  };
+  const auto make_hll = [&](uint64_t begin, uint64_t end) {
+    auto hll = std::make_shared<stats::HllSketch>();
+    for (uint64_t i = begin; i <= end; ++i) {
+      hll->AddHash(mix(i));
+    }
+    return hll;
+  };
+  const Schema sc(
+      "t", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  const auto make_col = [](size_t nn, size_t nulls, size_t ndv,
+                           std::shared_ptr<const stats::HllSketch> hll) {
+    return ColumnStats::FromRawParts(ValueType::kInt64, nn, nulls, ndv, {}, {},
+                                     {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false, true,
+                                     false, ndv, std::move(hll));
+  };
+  const auto make_plan = [&](size_t rows, ColumnStats c0, ColumnStats c1) {
+    TableStatistics st(sc);
+    st.Assign(rows, {std::move(c0), std::move(c1)}, 0, true);
+    return std::make_shared<FullScanPlan>(tbl, st);
+  };
+
+  // Sparse 2-column plans: 1..50, 26..75 (50% overlap), 51..100 (disjoint),
+  // 1..100 (superset), and duplicate rows with same 50 distinct keys.
+  const auto h1 = make_hll(1, 50);
+  const auto h2 = make_hll(26, 75);
+  const auto h3 = make_hll(51, 100);
+  const auto h_wide = make_hll(1, 100);
+  const Plan p1 =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(50, 0, 50, h1));
+  const Plan p2 =
+      make_plan(50, make_col(50, 0, 50, h2), make_col(50, 0, 50, h2));
+  const Plan p3 =
+      make_plan(50, make_col(50, 0, 50, h3), make_col(50, 0, 50, h3));
+  const Plan p_col1_disj =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(50, 0, 50, h3));
+  const Plan p_wide = make_plan(100, make_col(100, 0, 100, h_wide),
+                                make_col(100, 0, 100, h_wide));
+  // Attach an exact FD k1 -> k2 so BranchDistinctRows reports 50 distinct
+  // tuples (not independent 200 / 100), exercising duplicate/bag semantics.
+  const auto make_dup_plan = [&](size_t rows,
+                                 std::shared_ptr<const stats::HllSketch> hll) {
+    TableStatistics st(sc);
+    st.Assign(rows, {make_col(rows, 0, 50, hll), make_col(rows, 0, 50, hll)}, 0,
+              true);
+    st.SetFunctionalDepsForTesting({stats::FunctionalDependencyStat{
+        .determinant_cols = {0},
+        .dependent_col = 1,
+        .degree = 1.0,
+        .support_rows = static_cast<uint32_t>(rows),
+        .exact_full_scan = true,
+    }});
+    return std::make_shared<FullScanPlan>(tbl, st);
+  };
+  const Plan p1_dup4 = make_dup_plan(200, h1);
+  const Plan p2_dup2 = make_dup_plan(100, h2);
+  const Plan p1_dup2 = make_dup_plan(100, h1);
+  // Without joint correlation stats, independent NDVs (50 * 50) saturate at
+  // row count (200 / 100).
+  const Plan p1_indep_dup4 =
+      make_plan(200, make_col(200, 0, 50, h1), make_col(200, 0, 50, h1));
+  const Plan p2_indep_dup2 =
+      make_plan(100, make_col(100, 0, 50, h2), make_col(100, 0, 50, h2));
+  const Plan p_empty =
+      make_plan(0, make_col(0, 0, 0, nullptr), make_col(0, 0, 0, nullptr));
+
+  // UNION / UNION ALL / INTERSECT / EXCEPT / EXCEPT ALL on sparse 2-column.
+  EXPECT_EQ(SetOperationPlan({p1, p2}, SetOperationKind::kUnion).EmitRowCount(),
+            75U);
+  EXPECT_EQ(SetOperationPlan({p1, p3}, SetOperationKind::kUnion).EmitRowCount(),
+            100U);
+  EXPECT_EQ(SetOperationPlan({p1, p1}, SetOperationKind::kUnion).EmitRowCount(),
+            50U);
+  EXPECT_EQ(SetOperationPlan({p1, p_col1_disj}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            100U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p_wide}, SetOperationKind::kUnion).EmitRowCount(),
+      100U);
+  EXPECT_EQ(
+      SetOperationPlan({p_wide, p1}, SetOperationKind::kUnion).EmitRowCount(),
+      100U);
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            75U);
+  EXPECT_EQ(
+      SetOperationPlan({p1_indep_dup4, p2_indep_dup2}, SetOperationKind::kUnion)
+          .EmitRowCount(),
+      250U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p2, p3}, SetOperationKind::kUnion).EmitRowCount(),
+      100U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p1, p1}, SetOperationKind::kUnion).EmitRowCount(),
+      50U);
+  EXPECT_EQ(SetOperationPlan({p_empty, p1, p2}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            75U);
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kUnionAll)
+                .EmitRowCount(),
+            300U);
+
+  EXPECT_EQ(
+      SetOperationPlan({p1, p2}, SetOperationKind::kIntersect).EmitRowCount(),
+      25U);
+  EXPECT_EQ(SetOperationPlan({p1, p_col1_disj}, SetOperationKind::kIntersect)
+                .EmitRowCount(),
+            0U);
+  EXPECT_EQ(
+      SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kIntersectAll)
+          .EmitRowCount(),
+      50U);
+
+  EXPECT_EQ(
+      SetOperationPlan({p1, p2}, SetOperationKind::kExcept).EmitRowCount(),
+      25U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p3}, SetOperationKind::kExcept).EmitRowCount(),
+      50U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p1}, SetOperationKind::kExcept).EmitRowCount(), 0U);
+  EXPECT_EQ(SetOperationPlan({p1, p_col1_disj}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            50U);
+  // {1..50} \ ({26..75} u {51..100}) = {1..25} (25 rows);
+  // {1..50} \ ({26..75} u {1..25}) = empty (0 rows).
+  const auto h_lo = make_hll(1, 25);
+  const Plan p_lo =
+      make_plan(25, make_col(25, 0, 25, h_lo), make_col(25, 0, 25, h_lo));
+  EXPECT_EQ(
+      SetOperationPlan({p1, p2, p3}, SetOperationKind::kExcept).EmitRowCount(),
+      25U);
+  EXPECT_EQ(SetOperationPlan({p1, p2, p_lo}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            0U);
+  EXPECT_EQ(
+      SetOperationPlan({p_empty, p1}, SetOperationKind::kExcept).EmitRowCount(),
+      0U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p_empty}, SetOperationKind::kExcept).EmitRowCount(),
+      50U);
+
+  // EXCEPT vs EXCEPT ALL bag semantics with internal duplicates.
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            25U);
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kExceptAll)
+                .EmitRowCount(),
+            150U);
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p1_dup2}, SetOperationKind::kExceptAll)
+                .EmitRowCount(),
+            100U);
+  EXPECT_EQ(SetOperationPlan({p1_dup2, p1_dup4}, SetOperationKind::kExceptAll)
+                .EmitRowCount(),
+            0U);
+
+  // NULL handling: both all-NULL, one all-NULL vs non-NULL disjoint, and
+  // one all-NULL vs mixed NULL/non-NULL conservative fallback.
+  const Plan p_null_col1 =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(0, 50, 0, nullptr));
+  const Plan p_null_col1_ov =
+      make_plan(50, make_col(50, 0, 50, h2), make_col(0, 50, 0, nullptr));
+  const Plan p_mixed_col1 =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(40, 10, 40, h1));
+  EXPECT_EQ(
+      SetOperationPlan({p_null_col1, p_null_col1_ov}, SetOperationKind::kUnion)
+          .EmitRowCount(),
+      75U);
+  EXPECT_EQ(
+      SetOperationPlan({p_null_col1, p_null_col1_ov}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      25U);
+  EXPECT_EQ(SetOperationPlan({p_null_col1, p1}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            100U);
+  EXPECT_EQ(SetOperationPlan({p_null_col1, p1}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            50U);
+  EXPECT_EQ(
+      SetOperationPlan({p_null_col1, p_mixed_col1}, SetOperationKind::kUnion)
+          .EmitRowCount(),
+      100U);
+  EXPECT_EQ(
+      SetOperationPlan({p_null_col1, p_mixed_col1}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      50U);
+
+  // Missing HLL on one column stays conservative (0% overlap / 0% removal).
+  const Plan p_no_hll =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(50, 0, 50, nullptr));
+  EXPECT_EQ(
+      SetOperationPlan({p1, p_no_hll}, SetOperationKind::kUnion).EmitRowCount(),
+      100U);
+  EXPECT_EQ(SetOperationPlan({p1, p_no_hll}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            50U);
+  EXPECT_EQ(SetOperationPlan({p1, p_no_hll}, SetOperationKind::kExceptAll)
+                .EmitRowCount(),
+            50U);
+
+  // Dense 2-column sketches: disjoint avoids spurious removal, 50% overlap
+  // tracks ~1.5x UNION / ~0.5x EXCEPT, identical stays near 10k / non-zero.
+  const auto d1 = make_hll(100001, 110000);
+  const auto d2 = make_hll(105001, 115000);
+  const auto d3 = make_hll(200001, 210000);
+  const Plan pd1 = make_plan(10000, make_col(10000, 0, 10000, d1),
+                             make_col(10000, 0, 10000, d1));
+  const Plan pd2 = make_plan(10000, make_col(10000, 0, 10000, d2),
+                             make_col(10000, 0, 10000, d2));
+  const Plan pd3 = make_plan(10000, make_col(10000, 0, 10000, d3),
+                             make_col(10000, 0, 10000, d3));
+  EXPECT_EQ(
+      SetOperationPlan({pd1, pd3}, SetOperationKind::kUnion).EmitRowCount(),
+      20000U);
+  EXPECT_EQ(
+      SetOperationPlan({pd1, pd3}, SetOperationKind::kExcept).EmitRowCount(),
+      10000U);
+  const size_t du_ov =
+      SetOperationPlan({pd1, pd2}, SetOperationKind::kUnion).EmitRowCount();
+  const size_t de_ov =
+      SetOperationPlan({pd1, pd2}, SetOperationKind::kExcept).EmitRowCount();
+  EXPECT_GT(du_ov, 13000U);
+  EXPECT_LT(du_ov, 17000U);
+  EXPECT_GT(de_ov, 3000U);
+  EXPECT_LT(de_ov, 7000U);
+  const size_t du_same =
+      SetOperationPlan({pd1, pd1}, SetOperationKind::kUnion).EmitRowCount();
+  const size_t de_same =
+      SetOperationPlan({pd1, pd1}, SetOperationKind::kExcept).EmitRowCount();
+  EXPECT_GE(du_same, 10000U);
+  EXPECT_LT(du_same, 11000U);
+  EXPECT_GT(de_same, 0U);
+  EXPECT_LT(de_same, 1000U);
+  // Small vs huge dense sketch stays conservative (within 3*SE noise).
+  EXPECT_EQ(
+      SetOperationPlan({p1, pd1}, SetOperationKind::kUnion).EmitRowCount(),
+      10050U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, pd1}, SetOperationKind::kExcept).EmitRowCount(),
+      50U);
+}
+
 }  // namespace tinylamb

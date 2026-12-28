@@ -212,6 +212,131 @@ size_t BranchDistinctRows(const SetOperationPlan::BranchCardInput& b) {
                             b.rows);
 }
 
+struct MultiColHllSummary {
+  size_t non_null{0};
+  size_t null_count{0};
+  size_t distinct{0};
+  const stats::HllSketch* hll{nullptr};
+  stats::HllSketch owned_hll;
+  bool has_hll{false};
+
+  [[nodiscard]] const stats::HllSketch* Sketch() const noexcept {
+    return hll != nullptr ? hll : (has_hll ? &owned_hll : nullptr);
+  }
+};
+
+MultiColHllSummary MakeMultiColSummary(const ColumnStats& cs) {
+  return MultiColHllSummary{
+      .non_null = cs.NonNullCount(),
+      .null_count = cs.NullCount(),
+      .distinct = cs.Distinct(),
+      .hll = cs.Hll(),
+      .owned_hll = {},
+      .has_hll = cs.Hll() != nullptr,
+  };
+}
+
+void MergeMultiColSummary(MultiColHllSummary* acc, const ColumnStats& cs) {
+  if (acc->hll != nullptr) {
+    acc->owned_hll = *acc->hll;
+    acc->hll = nullptr;
+  }
+  acc->non_null = plan_detail::SatAdd(acc->non_null, cs.NonNullCount());
+  acc->null_count = plan_detail::SatAdd(acc->null_count, cs.NullCount());
+  if (cs.NonNullCount() > 0 && cs.Hll() != nullptr) {
+    acc->owned_hll.Merge(*cs.Hll());
+    acc->has_hll = true;
+  }
+}
+
+// Per-column HLL min-fraction bound for multi-column set operations.
+// When `use_difference` is false (INTERSECT / INTERSECT ALL): bounds the
+// fraction of min(|lhs|, |rhs|) and skips incompatible/noisy/mixed-NULL
+// columns so min_frac stays conservatively high (toward 1.0).
+// When `use_difference` is true (UNION / EXCEPT / EXCEPT ALL): uses
+// EstimateHllDifference(lhs, rhs) so dense disjoint sketches stay at 0%
+// overlap/removal instead of subtracting 0.5*SE noise, while dense identical
+// sketches still report ~99% overlap/removal; returns nullopt whenever any
+// column lacks sound evidence (incompatible, noisy, empty sketch on non-null
+// column, or mixed all-NULL vs NULL+non-NULL).
+std::optional<double> EstimateMultiColOverlapFraction(
+    std::span<const MultiColHllSummary> lhs,
+    std::span<const MultiColHllSummary> rhs,
+    std::span<const uint8_t> col_compat, bool use_difference) {
+  double min_frac = 1.0;
+  for (size_t i = 0; i < lhs.size(); ++i) {
+    if (col_compat[i] == 0) {
+      if (use_difference) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    const auto& c0 = lhs[i];
+    const auto& c1 = rhs[i];
+    const double shared_null =
+        (c0.null_count > 0 && c1.null_count > 0) ? 1.0 : 0.0;
+    if (c0.non_null == 0 || c1.non_null == 0) {
+      if (shared_null == 0.0) {
+        return 0.0;
+      }
+      if (use_difference && c0.non_null != c1.non_null) {
+        // Without joint NULL-vs-non-NULL distinct counts, mixed all-NULL vs
+        // NULL+non-NULL cannot bound the overlapping distinct tuple fraction.
+        return std::nullopt;
+      }
+      continue;
+    }
+    const stats::HllSketch* h0 = c0.Sketch();
+    const stats::HllSketch* h1 = c1.Sketch();
+    if (h0 == nullptr || h1 == nullptr) {
+      if (use_difference) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    if (use_difference) {
+      if (h0->Empty() || h1->Empty()) {
+        return std::nullopt;
+      }
+      const auto diff_opt = EstimateHllDifference(*h0, *h1);
+      if (!diff_opt.has_value()) {
+        return std::nullopt;
+      }
+      const auto h0_est = static_cast<double>(h0->Estimate());
+      const double diff_nn = std::min(h0_est, *diff_opt);
+      const double removed_nn_frac =
+          h0_est > 0.0 ? std::clamp((h0_est - diff_nn) / h0_est, 0.0, 1.0)
+                       : 0.0;
+      const auto d0 = static_cast<double>(c0.distinct);
+      const double denom = std::max(1.0, d0 + shared_null);
+      min_frac =
+          std::min(min_frac, (removed_nn_frac * d0 + shared_null) / denom);
+    } else {
+      const auto inter_opt = EstimateHllIntersection(*h0, *h1);
+      if (!inter_opt.has_value()) {
+        continue;
+      }
+      const auto min_ndv =
+          static_cast<double>(std::min(c0.distinct, c1.distinct));
+      const double inter_ndv = std::min(min_ndv, *inter_opt);
+      const double denom = std::max(1.0, min_ndv + shared_null);
+      min_frac = std::min(min_frac, (inter_ndv + shared_null) / denom);
+    }
+  }
+  return std::clamp(min_frac, 0.0, 1.0);
+}
+
+std::optional<std::vector<uint8_t>> AllColumnsHllCompat(
+    std::span<const SetOperationPlan::BranchCardInput> branches, size_t ncols) {
+  std::vector<uint8_t> col_compat(ncols, 1);
+  for (size_t i = 0; i < ncols; ++i) {
+    if (!ColumnHllCompatible(branches, i)) {
+      return std::nullopt;
+    }
+  }
+  return col_compat;
+}
+
 }  // namespace
 
 Schema SetOperationPlan::GenerateSchema() const {
@@ -425,6 +550,46 @@ size_t SetOperationPlan::EstimateOutputRows(
           has_hll ? std::min(sum_ndv, std::max(max_ndv, merged.Estimate())) : 0;
       return std::min(sum_rows, plan_detail::SatAdd(u_ndv, any_null ? 1 : 0));
     }
+    if (all_have_stats && ncols >= 2) {
+      if (const auto col_compat = AllColumnsHllCompat(branches, ncols)) {
+        bool have_acc = false;
+        size_t cur_distinct = 0;
+        std::vector<MultiColHllSummary> acc(ncols);
+        std::vector<MultiColHllSummary> cur(ncols);
+        for (size_t bi = 0; bi < branches.size(); ++bi) {
+          const auto& b = branches[bi];
+          if (b.rows == 0) {
+            continue;
+          }
+          const size_t b_distinct = BranchDistinctRows(b);
+          for (size_t i = 0; i < ncols; ++i) {
+            cur[i] = MakeMultiColSummary(b.stats->Column(i));
+          }
+          if (!have_acc) {
+            acc = cur;
+            cur_distinct = b_distinct;
+            have_acc = true;
+            continue;
+          }
+          const auto frac_opt = EstimateMultiColOverlapFraction(
+              cur, acc, *col_compat, /*use_difference=*/true);
+          const size_t overlap =
+              frac_opt.has_value()
+                  ? std::min({cur_distinct, b_distinct,
+                              ClampToSize(static_cast<double>(b_distinct) *
+                                          *frac_opt)})
+                  : 0;
+          cur_distinct =
+              plan_detail::SatAdd(cur_distinct, b_distinct - overlap);
+          if (bi + 1 < branches.size()) {
+            for (size_t i = 0; i < ncols; ++i) {
+              MergeMultiColSummary(&acc[i], b.stats->Column(i));
+            }
+          }
+        }
+        return std::min(sum_rows, cur_distinct);
+      }
+    }
     return std::min(sum_rows, sum_distinct);
   }
 
@@ -470,31 +635,18 @@ size_t SetOperationPlan::EstimateOutputRows(
         return std::min(min_rows, plan_detail::SatAdd(nn_part, null_part));
       }
       if (ncols >= 2) {
-        double min_frac = 1.0;
+        std::vector<uint8_t> col_compat(ncols, 0);
+        std::vector<MultiColHllSummary> lhs(ncols);
+        std::vector<MultiColHllSummary> rhs(ncols);
         for (size_t i = 0; i < ncols; ++i) {
-          if (!ColumnHllCompatible(branches, i)) {
-            continue;
-          }
-          const ColumnStats& c0 = branches[0].stats->Column(i);
-          const ColumnStats& c1 = branches[1].stats->Column(i);
-          const double shared_null =
-              (c0.NullCount() > 0 && c1.NullCount() > 0) ? 1.0 : 0.0;
-          if (c0.NonNullCount() == 0 || c1.NonNullCount() == 0) {
-            if (shared_null == 0.0) {
-              return 0;
-            }
-            continue;
-          }
-          const auto inter_opt = EstimateHllIntersection(*c0.Hll(), *c1.Hll());
-          if (!inter_opt.has_value()) {
-            continue;
-          }
-          const auto min_ndv =
-              static_cast<double>(std::min(c0.Distinct(), c1.Distinct()));
-          const double inter_ndv = std::min(min_ndv, *inter_opt);
-          const double denom = std::max(1.0, min_ndv + shared_null);
-          min_frac = std::min(min_frac, (inter_ndv + shared_null) / denom);
+          col_compat[i] = ColumnHllCompatible(branches, i) ? 1 : 0;
+          lhs[i] = MakeMultiColSummary(branches[0].stats->Column(i));
+          rhs[i] = MakeMultiColSummary(branches[1].stats->Column(i));
         }
+        const double min_frac =
+            EstimateMultiColOverlapFraction(lhs, rhs, col_compat,
+                                            /*use_difference=*/false)
+                .value_or(1.0);
         return std::min(base,
                         ClampToSize(static_cast<double>(base) * min_frac));
       }
@@ -557,6 +709,60 @@ size_t SetOperationPlan::EstimateOutputRows(
                             (removed_keys * std::min(m0, mr)));
       return std::min(base,
                       plan_detail::SatAdd(ClampToSize(rem_nn), null_part));
+    }
+  }
+  if (all_have_stats && branches.size() >= 2 && ncols >= 2) {
+    if (const auto col_compat = AllColumnsHllCompat(branches, ncols)) {
+      std::vector<MultiColHllSummary> lhs(ncols);
+      std::vector<MultiColHllSummary> rhs(ncols);
+      for (size_t i = 0; i < ncols; ++i) {
+        lhs[i] = MakeMultiColSummary(branches.front().stats->Column(i));
+      }
+      bool have_rhs = false;
+      size_t rhs_rows = 0;
+      size_t rhs_distinct_cap = 0;
+      for (size_t bi = 1; bi < branches.size(); ++bi) {
+        if (branches[bi].rows == 0) {
+          continue;
+        }
+        rhs_rows = plan_detail::SatAdd(rhs_rows, branches[bi].rows);
+        rhs_distinct_cap = plan_detail::SatAdd(
+            rhs_distinct_cap, BranchDistinctRows(branches[bi]));
+        for (size_t i = 0; i < ncols; ++i) {
+          const ColumnStats& cs = branches[bi].stats->Column(i);
+          if (!have_rhs) {
+            rhs[i] = MakeMultiColSummary(cs);
+          } else {
+            MergeMultiColSummary(&rhs[i], cs);
+          }
+        }
+        have_rhs = true;
+      }
+      if (!have_rhs) {
+        return base;
+      }
+      const auto frac_opt = EstimateMultiColOverlapFraction(
+          lhs, rhs, *col_compat, /*use_difference=*/true);
+      if (frac_opt.has_value()) {
+        const size_t lhs_distinct = BranchDistinctRows(branches.front());
+        const size_t removed_keys = std::min(
+            {lhs_distinct, rhs_distinct_cap,
+             ClampToSize(static_cast<double>(lhs_distinct) * *frac_opt)});
+        if (is_distinct) {
+          return base > removed_keys ? base - removed_keys : 0;
+        }
+        const double m0 =
+            static_cast<double>(first_rows) /
+            static_cast<double>(std::max<size_t>(1, lhs_distinct));
+        const double mr =
+            static_cast<double>(rhs_rows) /
+            static_cast<double>(std::max<size_t>(1, rhs_distinct_cap));
+        const size_t max_removed = std::min(first_rows, rhs_rows);
+        const size_t removed_rows = std::min(
+            max_removed,
+            ClampToSize(static_cast<double>(removed_keys) * std::min(m0, mr)));
+        return first_rows - removed_rows;
+      }
     }
   }
   return base;

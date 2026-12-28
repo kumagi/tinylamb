@@ -311,7 +311,8 @@ TEST(SetOperationPlanExtraTest, RowCountsOrderingAndDump) {
 
   SetOperationPlan union_dedup({left, right}, SetOperationKind::kUnion);
   EXPECT_EQ(union_dedup.AccessRowCount(), 5U);
-  EXPECT_EQ(union_dedup.EmitRowCount(), 5U);  // unknown branch overlap
+  EXPECT_EQ(union_dedup.EmitRowCount(),
+            3U);  // exact multi-column HLL overlap (R2-P1-28)
 
   // ToString per operation kind.
   EXPECT_EQ(union_dedup.ToString(), "Union");
