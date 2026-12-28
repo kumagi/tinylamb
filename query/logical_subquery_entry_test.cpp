@@ -1041,6 +1041,68 @@ TEST_F(LogicalSubqueryEntryTest, ShortCircuitGuardsNestedComparisonErrors) {
   }
 }
 
+TEST_F(LogicalSubqueryEntryTest, ShortCircuitGuardsInferredComparisonDomains) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE outer_t (x INT64)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO outer_t VALUES (0)"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE tc1 (id INT64, s VARCHAR COLLATE 'und:ci')"),
+            "");
+  ASSERT_EQ(ErrorOf("INSERT INTO tc1 VALUES (1, 'a')"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE tc2 (id INT64, s VARCHAR COLLATE 'binary')"),
+            "");
+  ASSERT_EQ(ErrorOf("INSERT INTO tc2 VALUES (1, 'a')"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  for (const std::string comparison :
+       {"tc1 WHERE tc1.s IN (SELECT MIN(tc2.s) FROM tc2)",
+        "tc1 WHERE tc1.s NOT IN (SELECT MAX(tc2.s) FROM tc2)",
+        "tc1 WHERE tc1.s < ALL (SELECT COALESCE(CAST(NULL AS VARCHAR), tc2.s) "
+        "FROM tc2)",
+        "tc1 WHERE tc1.s = ANY (SELECT CASE WHEN id = 1 THEN s ELSE CAST(NULL "
+        "AS VARCHAR) END FROM tc2)",
+        // Mixed tags give no static collation. Neither side's schema is a
+        // proof.
+        "tc1 WHERE tc1.s IN (SELECT IF(id=1, s, 'b') FROM tc2)",
+        "tc1 WHERE tc1.s IN (WITH c AS (SELECT id, IF(id=1, s, 'b') AS v FROM "
+        "tc2) SELECT v FROM c)",
+        "(SELECT IF(id=1, s, 'b') AS v FROM tc1) d WHERE d.v IN (SELECT s FROM "
+        "tc2)"}) {
+    SCOPED_TRACE(comparison);
+    const std::string scalar = "(SELECT COUNT(*) FROM " + comparison + ")";
+
+    EXPECT_EQ(Rows("SELECT CASE WHEN outer_t.x = 0 THEN 0 ELSE " + scalar +
+                   " END FROM outer_t"),
+              "0");
+    EXPECT_EQ(Rows("SELECT x FROM outer_t WHERE x = 0 OR " + scalar + " > 0"),
+              "0");
+    EXPECT_NE(ErrorOf("SELECT CASE WHEN outer_t.x = 1 THEN 0 ELSE " + scalar +
+                      " END FROM outer_t")
+                  .find("Collation conflict"),
+              std::string::npos);
+  }
+}
+
+TEST_F(LogicalSubqueryEntryTest, StoredTextComparisonsNeedNoDemandGuard) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE t (x VARCHAR)"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE u (y VARCHAR)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO t VALUES ('a'), ('b')"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO u VALUES ('a')"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  // IFERROR only allows a non-raising scalar subquery to lower directly.
+  for (const std::string rhs : {"y", "MIN(y)", "MAX(y)"}) {
+    const std::string sql =
+        "SELECT IFERROR((SELECT COUNT(*) FROM t WHERE x IN (SELECT " + rhs +
+        " FROM u)), -1)";
+
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+    EXPECT_EQ(Rows(sql), "1");
+  }
+}
+
 TEST_F(LogicalSubqueryEntryTest, ShortCircuitInSubqueryGuardsThrowingLhs) {
   ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
   for (const char* sql : {
