@@ -1427,6 +1427,41 @@ TEST(PlanExtraTest, DistinctPlanOnlyForwardsSpillPreservedChildOrdering) {
   EXPECT_TRUE(distinct_over_col.IsOrderedBy({col_a}, {true}));
 }
 
+TEST(PlanExtraTest, JoinedStatsIgnoresEmptyAnalyzeAfterInserts) {
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  TableStatistics lst(lsc), rst(rsc);
+  lst.Assign(1000, {plan_detail::MakeUniformIntRangeStats(1, 1000, 1000, 0)});
+  const auto empty =
+      ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {}, {}, {}, 0.0,
+                                0.0, 0.0, 0.0, 0, /*norms_exact_upper=*/true);
+  rst.Assign(0, {empty, empty});
+  rst.SetModificationCount(500);
+  const std::vector<ColumnName> lk{ColumnName("l", "k")};
+  const std::vector<ColumnName> rk{ColumnName("r", "k")};
+
+  const auto joined =
+      plan_detail::JoinedStats(lst, lsc, rst, rsc, JoinKind::kInner, 500, lk,
+                               rk, {.left_unique_on_keys = true});
+  const auto reversed =
+      plan_detail::JoinedStats(rst, rsc, lst, lsc, JoinKind::kInner, 500, rk,
+                               lk, {.right_unique_on_keys = true});
+  const auto semi = plan_detail::JoinedStats(lst, lsc, rst, rsc,
+                                             JoinKind::kSemi, 500, lk, rk);
+
+  EXPECT_EQ(joined.Column(0).Distinct(), 500U);
+  EXPECT_EQ(reversed.Column(2).Distinct(), 500U);
+  EXPECT_EQ(semi.Column(0).Distinct(), 500U);
+  EXPECT_FALSE(joined.IsMeasured());
+  for (size_t i = 0; i < 2; ++i) {
+    EXPECT_FALSE(joined.Column(i + 1).IsMeasured());
+    EXPECT_FALSE(joined.Column(i + 1).NormsExactUpper());
+    EXPECT_FALSE(reversed.Column(i).IsMeasured());
+    EXPECT_FALSE(reversed.Column(i).NormsExactUpper());
+  }
+}
+
 TEST(PlanExtraTest, JoinedStatsClampsKeysIntersectsBoundsAndPadsOuterNulls) {
   const Schema lsc(
       "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
