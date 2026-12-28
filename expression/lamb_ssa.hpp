@@ -375,6 +375,10 @@ struct SsaAliasDomain {
   std::string name;
   bool readonly{false};
   bool exact_call_group{false};
+  // True only when backing memory is immutable for the entire process/program
+  // lifetime (never re-bound or mutated between batch calls). Required for
+  // LLVM `!invariant.load` (M3/M13).
+  bool immutable_lifetime{false};
   bool operator==(const SsaAliasDomain&) const = default;
 };
 
@@ -413,6 +417,13 @@ struct SsaInst {
   bool operator==(const SsaInst&) const = default;
 };
 
+enum class SsaLoopRole : uint8_t {
+  kDefault = 0,
+  kReduction,
+  kTinyConstTrip,
+  kAmacRing,
+};
+
 struct SsaRegion {
   SsaRegionKind kind{SsaRegionKind::kBlock};
   SsaRegionId parent{kInvalidSsaRegion};
@@ -421,6 +432,7 @@ struct SsaRegion {
   uint32_t tile_rows{0};
   uint32_t trip_hint{0};  // Emits `llvm.loop.estimated_trip_count` when > 0.
   uint8_t amac_ring_size{0};  // A5-1 ring depth (e.g. 8) for kLoopStateMachine.
+  SsaLoopRole loop_role{SsaLoopRole::kDefault};
   bool disable_vec_unroll{false};
   bool nuw_step{true};
   SsaBranchHint branch_hint{SsaBranchHint::kNone};
@@ -537,7 +549,8 @@ class LambSsaBuilder {
   // Registers a disjoint alias domain (1-based ID; distinct IDs are
   // `!noalias`).
   uint8_t AddAliasDomain(std::string name, bool readonly = false,
-                         bool exact_call_group = false);
+                         bool exact_call_group = false,
+                         bool immutable_lifetime = false);
 
   // Appends a function parameter and returns its SSA value in `entry_region`.
   SsaValueId AddParam(SsaParam param);
@@ -809,6 +822,7 @@ struct LambSsaOptStats {
   size_t gvn_eliminated{0};
   size_t dce_eliminated{0};
   size_t hoisted_licm{0};
+  size_t m13_licm_hoisted{0};
   size_t dead_regions_removed{0};
   size_t loop_unswitch{0};
   size_t micro_buffers_inserted{0};

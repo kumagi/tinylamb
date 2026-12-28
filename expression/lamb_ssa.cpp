@@ -68,13 +68,15 @@ SsaRegionId LambSsaBuilder::CreateRegion(SsaRegionKind kind, SsaRegionId parent,
 }
 
 uint8_t LambSsaBuilder::AddAliasDomain(std::string name, bool readonly,
-                                       bool exact_call_group) {
+                                       bool exact_call_group,
+                                       bool immutable_lifetime) {
   const auto id = static_cast<uint8_t>(prog_.alias_domains.size() + 1U);
   prog_.alias_domains.push_back(SsaAliasDomain{
       .id = id,
       .name = std::move(name),
       .readonly = readonly,
       .exact_call_group = exact_call_group,
+      .immutable_lifetime = immutable_lifetime,
   });
   return id;
 }
@@ -1960,7 +1962,11 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   }
 }
 
-// Pass 3: Loop-Invariant Code Motion (LICM) across structured loops (A2-1).
+// Pass 3: Loop-Invariant Code Motion (LICM) across structured loops (A2-1,
+// M13). Hoists pure ALU ops plus pure `kDescLoad` / readonly `kLoadAt` when
+// provably loop-invariant, non-volatile, and either proven dereferenceable
+// before loop entry or unconditionally executed on iteration 0 of a
+// non-empty counted loop.
 void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   auto is_loop = [](SsaRegionKind k) noexcept {
     return k == SsaRegionKind::kLoopTile || k == SsaRegionKind::kLoopWord64 ||
@@ -1968,10 +1974,63 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
            k == SsaRegionKind::kLoopStateMachine ||
            k == SsaRegionKind::kLoopRun;
   };
-  auto is_hoistable = [&](const SsaInst& inst) noexcept -> bool {
-    // Never speculatively hoist memory loads or potentially trapping ops out of
-    // loops that may execute 0 times; LLVM LICM handles guaranteed-to-execute
-    // loads using our `!alias.scope` tags.
+  auto is_counted_loop = [](SsaRegionKind k) noexcept {
+    return k == SsaRegionKind::kLoopTile || k == SsaRegionKind::kLoopWord64 ||
+           k == SsaRegionKind::kLoopVec || k == SsaRegionKind::kLoopRun;
+  };
+  auto is_readonly_domain = [&](SsaValueId ptr_id) noexcept -> bool {
+    const SsaInst& pi = prog.insts[ptr_id];
+    if (pi.op == SsaOp::kConstTablePtr && pi.aux < prog.const_tables.size()) {
+      return !prog.const_tables[pi.aux].is_mutable;
+    }
+    const auto* dom = prog.FindAliasDomain(pi.type.alias_set);
+    return dom != nullptr && dom->readonly;
+  };
+  auto const_table_bytes = [&](uint32_t tid) noexcept -> uint64_t {
+    const SsaConstTable& ct = prog.const_tables[tid];
+    if (!ct.bytes.empty()) return ct.bytes.size();
+    if (!ct.doubles.empty()) return ct.doubles.size() * sizeof(double);
+    if (!ct.words64.empty()) return ct.words64.size() * sizeof(uint64_t);
+    return ct.words.size() * sizeof(uint32_t);
+  };
+  auto is_proven_deref_load = [&](const SsaInst& inst) noexcept -> bool {
+    __extension__ using U128 = unsigned __int128;
+    if ((inst.flags & 1U) != 0U) return false;
+    const uint64_t access_bytes =
+        static_cast<uint64_t>(inst.type.ElemBytes()) * inst.type.lanes;
+    if (access_bytes == 0U) return false;
+    if (inst.op == SsaOp::kDescLoad && inst.op_count == 1U) {
+      if (inst.imm < 0) return false;
+      const SsaValueId desc_id = prog.operand_pool[inst.op_begin];
+      if (!is_readonly_domain(desc_id)) return false;
+      const SsaInst& di = prog.insts[desc_id];
+      if (di.op != SsaOp::kArg || di.aux >= prog.params.size()) return false;
+      const SsaParam& p = prog.params[di.aux];
+      if (!p.nonnull || !p.readonly) return false;
+      const U128 end_off = static_cast<U128>(inst.imm) + access_bytes;
+      return end_off <= p.deref_bytes;
+    }
+    if (inst.op == SsaOp::kLoadAt && inst.op_count == 2U) {
+      const SsaValueId base_id = prog.operand_pool[inst.op_begin];
+      const SsaValueId idx_id = prog.operand_pool[inst.op_begin + 1U];
+      if (!is_readonly_domain(base_id)) return false;
+      const SsaInst& ii = prog.insts[idx_id];
+      if (ii.op != SsaOp::kConstInt || ii.imm < 0) return false;
+      const U128 end_off =
+          (static_cast<U128>(ii.imm) + inst.type.lanes) * inst.type.ElemBytes();
+      const SsaInst& bi = prog.insts[base_id];
+      if (bi.op == SsaOp::kConstTablePtr && bi.aux < prog.const_tables.size()) {
+        return !prog.const_tables[bi.aux].is_mutable &&
+               end_off <= const_table_bytes(bi.aux);
+      }
+      if (bi.op == SsaOp::kArg && bi.aux < prog.params.size()) {
+        const SsaParam& p = prog.params[bi.aux];
+        return p.nonnull && p.readonly && end_off <= p.deref_bytes;
+      }
+    }
+    return false;
+  };
+  auto is_pure_hoistable = [&](const SsaInst& inst) noexcept -> bool {
     if (inst.op == SsaOp::kArg || inst.op == SsaOp::kRegionArg ||
         inst.op == SsaOp::kAllocaScratch || inst.op == SsaOp::kDescLoad ||
         inst.op == SsaOp::kLoad || inst.op == SsaOp::kLoadAt ||
@@ -1984,6 +2043,29 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
       return false;
     }
     return true;
+  };
+  auto region_may_exit = [&](auto&& self, SsaRegionId r) -> bool {
+    for (const SsaInstId id : prog.regions[r].insts) {
+      const SsaInst& in = prog.insts[id];
+      if (in.op == SsaOp::kReturn || in.op == SsaOp::kErrorBarrier ||
+          in.op == SsaOp::kBreakIf || in.op == SsaOp::kSDiv ||
+          in.op == SsaOp::kSRem || in.op == SsaOp::kUDiv ||
+          in.op == SsaOp::kURem) {
+        return true;
+      }
+      if (in.op == SsaOp::kRegion) {
+        const SsaRegionId sub = in.sub_region;
+        if (self(self, sub)) return true;
+        if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+            prog.regions[sub].else_region != kInvalidSsaRegion) {
+          if (self(self, prog.regions[sub].else_region)) return true;
+        }
+        for (const SsaRegionId ss : prog.regions[sub].sub_stages) {
+          if (self(self, ss)) return true;
+        }
+      }
+    }
+    return false;
   };
 
   // Bottom-up walk so nested loops hoist outward one level at a time.
@@ -2001,7 +2083,19 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
       for (const SsaRegionId sr : prog.regions[sub_id].sub_stages) {
         self(self, sr);
       }
-      if (!is_loop(prog.regions[sub_id].kind)) continue;
+      const SsaRegion& sub = prog.regions[sub_id];
+      if (!is_loop(sub.kind)) continue;
+
+      bool guaranteed_nonempty = false;
+      if (is_counted_loop(sub.kind) && sub.loop_begin != kInvalidSsaValue &&
+          sub.loop_end != kInvalidSsaValue) {
+        const SsaInst& lb = prog.insts[sub.loop_begin];
+        const SsaInst& le = prog.insts[sub.loop_end];
+        if (lb.op == SsaOp::kConstInt && le.op == SsaOp::kConstInt &&
+            static_cast<uint64_t>(lb.imm) < static_cast<uint64_t>(le.imm)) {
+          guaranteed_nonempty = true;
+        }
+      }
 
       // Collect all values defined inside `sub_id` (including nested regions).
       std::unordered_set<SsaValueId> defined_inside;
@@ -2023,23 +2117,64 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
 
       std::vector<SsaInstId> hoisted;
       std::vector<SsaInstId> remaining;
-      remaining.reserve(prog.regions[sub_id].insts.size());
-      for (const SsaInstId id : prog.regions[sub_id].insts) {
+      remaining.reserve(sub.insts.size());
+      bool saw_early_exit = false;
+      for (const SsaInstId id : sub.insts) {
         const SsaInst& inst = prog.insts[id];
-        bool invariant = is_hoistable(inst);
-        if (invariant) {
+        bool is_m13_load = false;
+        bool hoistable = is_pure_hoistable(inst);
+        if (!hoistable &&
+            (inst.op == SsaOp::kDescLoad || inst.op == SsaOp::kLoadAt) &&
+            (inst.flags & 1U) == 0U && inst.op_count >= 1U) {
+          const SsaValueId ptr_id = prog.operand_pool[inst.op_begin];
+          const bool ro = is_readonly_domain(ptr_id);
+          const bool proven_deref = is_proven_deref_load(inst);
+          const bool must_exec_once =
+              guaranteed_nonempty && !saw_early_exit && ro;
+          if (ro && (proven_deref || must_exec_once)) {
+            hoistable = true;
+            is_m13_load = true;
+          }
+        }
+        if (hoistable) {
           for (const SsaValueId op : prog.Operands(id)) {
             if (defined_inside.contains(op)) {
-              invariant = false;
+              hoistable = false;
               break;
             }
           }
         }
-        if (invariant) {
+        if (hoistable) {
           defined_inside.erase(id);
           hoisted.push_back(id);
+          if (is_m13_load) ++stats.m13_licm_hoisted;
         } else {
           remaining.push_back(id);
+          if (inst.op == SsaOp::kBreakIf || inst.op == SsaOp::kReturn ||
+              inst.op == SsaOp::kErrorBarrier || inst.op == SsaOp::kSDiv ||
+              inst.op == SsaOp::kSRem || inst.op == SsaOp::kUDiv ||
+              inst.op == SsaOp::kURem) {
+            saw_early_exit = true;
+          } else if (inst.op == SsaOp::kRegion) {
+            const SsaRegionId sr_id = inst.sub_region;
+            bool sub_exits = region_may_exit(region_may_exit, sr_id);
+            if (!sub_exits && prog.regions[sr_id].kind == SsaRegionKind::kIf &&
+                prog.regions[sr_id].else_region != kInvalidSsaRegion) {
+              sub_exits = region_may_exit(region_may_exit,
+                                          prog.regions[sr_id].else_region);
+            }
+            if (!sub_exits) {
+              for (const SsaRegionId ss : prog.regions[sr_id].sub_stages) {
+                if (region_may_exit(region_may_exit, ss)) {
+                  sub_exits = true;
+                  break;
+                }
+              }
+            }
+            if (sub_exits) {
+              saw_early_exit = true;
+            }
+          }
         }
       }
       if (!hoisted.empty()) {
@@ -2320,6 +2455,7 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
     dst.tile_rows = src.tile_rows;
     dst.trip_hint = src.trip_hint;
     dst.amac_ring_size = src.amac_ring_size;
+    dst.loop_role = src.loop_role;
     dst.disable_vec_unroll = src.disable_vec_unroll;
     dst.nuw_step = src.nuw_step;
     dst.branch_hint = src.branch_hint;
@@ -3075,6 +3211,7 @@ void RunAmacPrepPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
     if (reg.kind == SsaRegionKind::kLoopStateMachine) {
       if (reg.amac_ring_size < 4U) reg.amac_ring_size = 8U;
       if (reg.amac_ring_size > 16U) reg.amac_ring_size = 16U;
+      reg.loop_role = SsaLoopRole::kAmacRing;
       ++stats.amac_loops_lowered;
     }
   }

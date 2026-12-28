@@ -635,17 +635,19 @@ CachedEnvByte g_prefer_vector_width_env{"TINYLAMB_JIT_PREFER_VECTOR_WIDTH",
 #ifdef TINYLAMB_HAS_LLVM
 // Lean middle-end pipelines for Tier A (M5/M11/A7-1):
 //  - `kTierAVecPipeline` (explicit-SIMD & grouped-agg kernels): links/inlines
-//    any `.bc` helpers, runs reassociate + unswitch + LICM + loop-deletion +
-//    sccp + correlated-propagation + constraint-elimination + dse + bdce +
-//    adce without LoopVectorize, SLPVectorize, or GVN LoadPRE (which hoists
-//    intentionally deferred cold-branch loads into preheaders and causes GPR
-//    spills).
+//    any `.bc` helpers, runs reassociate + unswitch + LICM + indvars +
+//    loop-deletion + sccp + correlated-propagation + constraint-elimination +
+//    metadata-guided loop-unroll (no peeling/runtime/partial heuristics) + dse
+//    + bdce + adce without LoopVectorize, SLPVectorize, or GVN LoadPRE (which
+//    hoists intentionally deferred cold-branch loads into preheaders and causes
+//    GPR spills).
 inline constexpr llvm::StringLiteral kTierAVecPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
     "loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm),"
-    "simplifycfg,loop(loop-deletion),"
+    "loop(indvars),simplifycfg,loop(loop-deletion),"
     "sccp,correlated-propagation,constraint-elimination,"
+    "loop-unroll<no-peeling;no-runtime;no-partial;no-upperbound;O0>,"
     "dse,bdce,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierAScalarPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"

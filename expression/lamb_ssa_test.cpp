@@ -842,5 +842,214 @@ TEST(LambSsaTest, E22NestedLoopUnswitchAndO1Rauw) {
   EXPECT_EQ(fn(false, 130), 130);
 }
 
+TEST(LambSsaTest, M13LicmContractHoistsOnlySafeNonVolatileReadonlyLoads) {
+  LambSsaBuilder b("m13_licm", SsaType::I64(), "m13_licm");
+  const uint8_t a_desc = b.AddAliasDomain("desc", /*readonly=*/true);
+  const uint8_t a_ro = b.AddAliasDomain("ro", /*readonly=*/true);
+  const uint8_t a_rw = b.AddAliasDomain("rw", /*readonly=*/false);
+  const SsaValueId p_desc = b.AddParam(SsaParam{.name = "desc",
+                                                .type = SsaType::Ptr(a_desc),
+                                                .deref_bytes = 16,
+                                                .nonnull = true,
+                                                .noalias = true,
+                                                .readonly = true});
+  const SsaValueId p_ro = b.AddParam(SsaParam{.name = "ro",
+                                              .type = SsaType::Ptr(a_ro),
+                                              .deref_bytes = 8,
+                                              .nonnull = true,
+                                              .noalias = true,
+                                              .readonly = true});
+  const SsaValueId p_unbounded = b.AddParam(SsaParam{.name = "unbounded",
+                                                     .type = SsaType::Ptr(a_ro),
+                                                     .deref_bytes = 0,
+                                                     .nonnull = false,
+                                                     .noalias = true,
+                                                     .readonly = true});
+  const SsaValueId p_rw = b.AddParam(SsaParam{.name = "rw",
+                                              .type = SsaType::Ptr(a_rw),
+                                              .deref_bytes = 16,
+                                              .nonnull = true,
+                                              .noalias = true});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId p_flag =
+      b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+  const SsaValueId zero = b.ConstI64(0);
+
+  auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "hot", zero, p_n,
+                        std::array{zero}, 1);
+  // Safe to hoist: proven deref_bytes, readonly, non-volatile, unconditional.
+  const SsaValueId d_safe =
+      b.DescLoad(p_desc, 8, SsaType::I64(), /*is_volatile=*/false);
+  const SsaValueId r_safe =
+      b.LoadAt(p_ro, zero, SsaType::I64(), 8, /*is_volatile=*/false);
+  // Must NOT hoist: volatile.
+  const SsaValueId d_vol =
+      b.DescLoad(p_desc, 0, SsaType::I64(), /*is_volatile=*/true);
+  // Must NOT hoist: mutable alias domain.
+  const SsaValueId rw_ld =
+      b.LoadAt(p_rw, zero, SsaType::I64(), 8, /*is_volatile=*/false);
+  // Must NOT hoist: deref_bytes == 0 on possibly 0-trip dynamic loop.
+  const SsaValueId unb_ld =
+      b.LoadAt(p_unbounded, zero, SsaType::I64(), 8, /*is_volatile=*/false);
+  // Must NOT hoist: guarded inside kIf.
+  auto guard_if = b.BeginIf("guarded", p_flag, std::array{SsaType::I64()});
+  const SsaValueId g_ld =
+      b.DescLoad(p_desc, 8, SsaType::I64(), /*is_volatile=*/false);
+  b.BeginElse(guard_if, std::array{g_ld});
+  const auto g_out = b.EndIf(guard_if, std::array{zero});
+
+  const SsaValueId sum =
+      b.Add(b.Add(d_safe, r_safe),
+            b.Add(b.Add(d_vol, rw_ld), b.Add(unb_ld, g_out[0])));
+  const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], sum)});
+  b.Return(out[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  LambSsaOptOptions opts;
+  opts.enable_gvn_dce = false;  // Keep identical guarded load for assertion.
+  const auto st = OptimizeLambSsa(prog, opts);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_EQ(st.Value().m13_licm_hoisted, 2U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  auto contains_inst = [&](SsaRegionId rid, SsaValueId target) {
+    return std::ranges::find(prog.regions[rid].insts, target) !=
+           prog.regions[rid].insts.end();
+  };
+  EXPECT_TRUE(contains_inst(prog.entry_region, d_safe));
+  EXPECT_TRUE(contains_inst(prog.entry_region, r_safe));
+  EXPECT_TRUE(contains_inst(lp.region, d_vol));
+  EXPECT_TRUE(contains_inst(lp.region, rw_ld));
+  EXPECT_TRUE(contains_inst(lp.region, unb_ld));
+  EXPECT_TRUE(contains_inst(guard_if.then_reg, g_ld));
+}
+
+TEST(LambSsaTest, M13InvariantLoadLoopRolesColdAttrsAndExactParity) {
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  LambSsaBuilder b("m13_ir_attrs", SsaType::F64(), "m13_attrs");
+  const uint8_t a_ro = b.AddAliasDomain("ro", /*readonly=*/true,
+                                        /*exact_call_group=*/false,
+                                        /*immutable_lifetime=*/true);
+  const uint8_t a_ro_batch = b.AddAliasDomain("ro_batch", /*readonly=*/true);
+  const uint8_t a_rw = b.AddAliasDomain("rw", /*readonly=*/false);
+  const SsaValueId p_ro = b.AddParam(SsaParam{.name = "ro",
+                                              .type = SsaType::Ptr(a_ro),
+                                              .deref_bytes = 32,
+                                              .nonnull = true,
+                                              .noalias = true,
+                                              .readonly = true});
+  const SsaValueId p_ro_batch =
+      b.AddParam(SsaParam{.name = "ro_batch",
+                          .type = SsaType::Ptr(a_ro_batch),
+                          .deref_bytes = 32,
+                          .nonnull = true,
+                          .noalias = true,
+                          .readonly = true});
+  const SsaValueId p_rw = b.AddParam(SsaParam{.name = "rw",
+                                              .type = SsaType::Ptr(a_rw),
+                                              .deref_bytes = 32,
+                                              .nonnull = true,
+                                              .noalias = true});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId p_cold_flag =
+      b.AddParam(SsaParam{.name = "cf", .type = SsaType::Bool(1)});
+  const uint32_t cold_spec = b.AddCallSpec(SsaExternalCallSpec{
+      .name = "TinylambExactAddWindow3",
+      .fallback_name = "",
+      .ret_type = SsaType::I64(),
+      .arg_types = {SsaType::Ptr(a_rw), SsaType::I32(), SsaType::I64(),
+                    SsaType::I64(), SsaType::I64(), SsaType::I32()},
+      .is_bc = false,
+      .preserve_most = true,
+      .readonly = false,
+      .no_sync_no_free = false,
+  });
+
+  const SsaValueId zero = b.ConstI64(0);
+  const SsaValueId fzero = b.ConstF64(-0.0);
+
+  // Guarded cold call should receive cold + noinline + unlikely !prof weights.
+  auto cold_if = b.BeginIf("cold_miss", p_cold_flag);
+  (void)b.CallCold(cold_spec, std::array{p_rw, b.ConstI32(0), zero, zero, zero,
+                                         b.ConstI32(0)});
+  b.EndIf(cold_if);
+
+  // Tiny constant-trip loop (4 iterations): should unroll cleanly.
+  auto tiny_lp = b.BeginLoop(SsaRegionKind::kLoopVec, "tiny", zero,
+                             b.ConstI64(4), std::array{fzero}, 1, 0, 0,
+                             /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+  const SsaValueId tv = b.LoadAt(p_ro, tiny_lp.iv, SsaType::F64(), 8);
+  const auto tiny_out =
+      b.EndLoop(tiny_lp, std::array{b.FAdd(tiny_lp.carried[0], tv)});
+
+  // Small reduction loop: must NOT be blanketed with unroll.disable or
+  // fast-math flags.
+  auto red_lp = b.BeginLoop(SsaRegionKind::kLoopVec, "red", zero, p_n,
+                            std::array{tiny_out[0]}, 1, 0, 0,
+                            /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+  const SsaValueId rv = b.LoadAt(p_ro_batch, red_lp.iv, SsaType::F64(), 8);
+  const SsaValueId mv = b.LoadAt(p_rw, red_lp.iv, SsaType::F64(), 8);
+  const auto red_out =
+      b.EndLoop(red_lp, std::array{b.FAdd(red_lp.carried[0], b.FAdd(rv, mv))});
+  b.Return(red_out[0]);
+
+  SsaIrDumpCapture dump;
+  auto mod =
+      CompileLambSsaModule(std::move(b).Finish(),
+                           jit_detail::JitCompileTier::kTierA, "m13_attrs_mod");
+  ASSERT_TRUE(mod.Valid());
+
+  const std::string pre_ll = [&]() {
+    for (const auto& entry : std::filesystem::directory_iterator(dump.dir)) {
+      const auto name = entry.path().filename().string();
+      if (name.starts_with("m13_attrs_mod") && name.ends_with(".pre.ll")) {
+        std::ifstream ifs(entry.path());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+      }
+    }
+    return std::string{};
+  }();
+  ASSERT_FALSE(pre_ll.empty());
+  size_t inv_count = 0;
+  for (size_t pos = 0;
+       (pos = pre_ll.find("!invariant.load", pos)) != std::string::npos;
+       pos += 15) {
+    ++inv_count;
+  }
+  // Only the lifetime-immutable `p_ro` load (not `p_ro_batch` or `p_rw`) may
+  // carry `!invariant.load`.
+  EXPECT_EQ(inv_count, 1U) << pre_ll;
+  EXPECT_NE(pre_ll.find("llvm.loop.unroll.full"), std::string::npos);
+  EXPECT_NE(pre_ll.find("llvm.loop.unroll.count"), std::string::npos);
+  EXPECT_NE(pre_ll.find("cold"), std::string::npos);
+  EXPECT_NE(pre_ll.find("noinline"), std::string::npos);
+  EXPECT_NE(pre_ll.find("!prof"), std::string::npos);
+
+  const std::string post_ll = dump.ReadSingleLl("m13_attrs_mod");
+  ASSERT_FALSE(post_ll.empty());
+  EXPECT_EQ(post_ll.find("fast "), std::string::npos);
+  EXPECT_EQ(post_ll.find("reassoc "), std::string::npos);
+  EXPECT_EQ(post_ll.find("contract "), std::string::npos);
+  EXPECT_EQ(post_ll.find("nsz "), std::string::npos);
+
+  // Verify bit-exact execution (including -0.0 and NaN propagation).
+  using Fn = double (*)(const double*, const double*, double*, int64_t, bool);
+  auto fn = reinterpret_cast<Fn>(mod.Address("m13_ir_attrs"));
+  ASSERT_NE(fn, nullptr);
+  const std::array<double, 4> ro_vals = {1.0, 2.0, -0.0, 4.0};
+  std::array<double, 4> rw_vals = {10.0, 20.0, 30.0, 40.0};
+  EXPECT_DOUBLE_EQ(fn(ro_vals.data(), ro_vals.data(), rw_vals.data(), 4, false),
+                   114.0);
+  rw_vals[2] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_TRUE(
+      std::isnan(fn(ro_vals.data(), ro_vals.data(), rw_vals.data(), 4, false)));
+}
+
 }  // namespace
 }  // namespace tinylamb
