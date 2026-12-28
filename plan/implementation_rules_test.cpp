@@ -14629,6 +14629,70 @@ TEST_F(ImplementationRulesTest,
   EXPECT_LT(c_unmeas * 1.5, c_broad);
   EXPECT_LE(c_empty, c_sel);
 
+  // Both interval bounds have the same marginal histograms. The paired
+  // sample distinguishes positive spans from inverted and empty spans.
+  const auto interval_fetch = [&](std::vector<Row> sample, bool inclusive,
+                                  bool elide_upper = false) {
+    const Schema sc(
+        "l", {Column("k", ValueType::kInt64), Column("lo", ValueType::kInt64),
+              Column("hi", ValueType::kInt64)});
+    TableStatistics st(sc);
+    const auto bounds = plan_detail::MakeUniformIntRangeStats(0, 999, 1000, 0);
+    st.Assign(
+        1000,
+        {plan_detail::MakeUniformIntRangeStats(0, 99, 1000, 0), bounds, bounds},
+        1, true);
+    st.SetRowSampleForTesting(std::move(sample),
+                              {static_cast<uint8_t>(elide_upper ? 4 : 0)});
+    const Plan left = std::make_shared<CustomStatsStubPlan>(sc, std::move(st));
+    using enum BinaryOperation;
+    const auto pred =
+        CombineConjuncts({MakeEq("l", "k", rname, "k"),
+                          MakeEq(rname, "dt", "l", "lo",
+                                 inclusive ? kGreaterThanEquals : kGreaterThan),
+                          MakeEq(rname, "dt", "l", "hi",
+                                 inclusive ? kLessThanEquals : kLessThan)});
+    Memo memo;
+    const GroupId g = memo.Build({"l", rname}, {{pred, {"l", rname}}});
+    const GroupId gl = memo.FindGroup({"l"});
+    const GroupId gr = memo.FindGroup({rname});
+    const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                               .children = {gl, gr},
+                               .predicate = pred};
+    RuleContext ctx;
+    ctx.tables = {{rname, rtbl}};
+    ctx.statistics = {{rname, rst}};
+    ctx.cardinality_override = 1000.0;
+    const auto alts =
+        FindRule("index_join")
+            .Apply(
+                memo, g, le,
+                {BestPlan{.plan = left, .estimated_rows = 1000.0, .group = gl},
+                 BestPlan{
+                     .plan = rplan, .estimated_rows = 100000.0, .group = gr}},
+                PhysicalProperties{}, ctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return alts.empty() ? -1.0 : alts[0].cost_breakdown.rand_io;
+  };
+  const Value zero(int64_t{0});
+  const Value max(int64_t{999});
+  const Row full{zero, zero, max};
+  const Row inverted{zero, max, zero};
+  const Row missing{zero, Value(), max};
+
+  const double all = interval_fetch({full}, true);
+  const double mixed = interval_fetch({full, inverted, missing}, true);
+  const double empty = interval_fetch({inverted}, true);
+  const double fallback = interval_fetch({}, false);
+
+  EXPECT_GT(all, 0.0);
+  EXPECT_NEAR(mixed / all, 1.0 / 3.0, 0.01);
+  EXPECT_LT(empty, all * 0.01);
+  EXPECT_LT(interval_fetch({full}, false), all);
+  EXPECT_GT(fallback, all * 0.1);
+  EXPECT_LT(fallback, all * 0.4);
+  EXPECT_DOUBLE_EQ(interval_fetch({inverted}, false, true), fallback);
+
   ASSERT_SUCCESS(tx.Abort());
 }
 

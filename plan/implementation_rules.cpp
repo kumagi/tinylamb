@@ -8325,6 +8325,40 @@ double EstimateSideUncertainty(const Memo* memo, GroupId gid, const BP& side,
   return std::clamp(u, 0.0, 1.5);
 }
 
+// Keep both endpoints from the same probe row. Marginal histograms alone
+// cannot tell whether they are ordered, inverted, or strongly correlated.
+std::optional<double> SampledIntervalSelectivity(const TS& left, size_t lo,
+                                                 bool lo_inclusive, size_t hi,
+                                                 bool hi_inclusive,
+                                                 const ColumnStats& right) {
+  const auto& sample = left.RowSampleDataPtr();
+  if (!sample || sample->Empty() || sample->IsColumnElided(lo) ||
+      sample->IsColumnElided(hi)) {
+    return std::nullopt;
+  }
+  const double population = ToD(right.NonNullCount()) + ToD(right.NullCount());
+  if (population == 0.0) {
+    return std::nullopt;
+  }
+  double matches = 0.0;
+  for (size_t i = 0; i < sample->rows.size(); ++i) {
+    const Row& row = sample->rows[i];
+    if (row.Count() != left.Columns() ||
+        sample->IsCellTruncated(i, lo, left.Columns()) ||
+        sample->IsCellTruncated(i, hi, left.Columns())) {
+      return std::nullopt;
+    }
+    // NULL endpoints still count in the denominator. EstimateRange returns
+    // zero for inverted intervals, excluded equal endpoints and NaNs.
+    if (!row[lo].IsNull() && !row[hi].IsNull()) {
+      matches +=
+          right.EstimateRange(row[lo], lo_inclusive, row[hi], hi_inclusive);
+    }
+  }
+  return std::clamp(matches / (ToD(sample->rows.size()) * population), 0.0,
+                    1.0);
+}
+
 void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
                       const BP& left, const BP& right, const Plan& lchild,
                       const EquiSplit& eq, const Exprs& lpushed,
@@ -8659,6 +8693,14 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
           if (disjoint) {
             range_sel = 0.0;
             handled_interval_pair = true;
+          } else if (const auto sampled =
+                         r_ok ? SampledIntervalSelectivity(
+                                    lst, ToSz(lo_b->loff), r_lo_inc,
+                                    ToSz(hi_b->loff), r_hi_inc,
+                                    rst->Column(ToSz(rslot)))
+                              : std::nullopt) {
+            range_sel = *sampled;
+            handled_interval_pair = true;
           } else {
             const std::optional<double> sel_lo = eval_band_sel(*lo_b);
             const std::optional<double> sel_hi = eval_band_sel(*hi_b);
@@ -8676,17 +8718,19 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
                   !(nn_lo > 0.0) || !(nn_hi > 0.0)) {
                 range_sel = 0.0;
               } else {
-                // Condition on all three columns being non-null so nullable
-                // interval endpoints do not falsely collapse `p_lo + p_hi -
-                // nn_r` to 0; reduces identically to `max(0, p_lo + p_hi -
-                // nn_r)` when `nn_lo == nn_hi == 1`.
+                // Condition on non-null inputs. Without a paired sample,
+                // q_lo + q_hi - 1 is only a lower bound: inverted intervals
+                // may cancel valid ones. Fall back to independence rather
+                // than concluding that the intersection is empty.
                 const double q_lo =
                     std::clamp(*sel_lo / (nn_lo * nn_r), 0.0, 1.0);
                 const double q_hi =
                     std::clamp(*sel_hi / (nn_hi * nn_r), 0.0, 1.0);
-                range_sel = std::clamp(
-                    nn_r * nn_lo * nn_hi * std::max(0.0, (q_lo + q_hi) - 1.0),
-                    0.0, std::min(*sel_lo, *sel_hi));
+                const double overlap = q_lo + q_hi - 1.0;
+                range_sel =
+                    std::clamp(nn_r * nn_lo * nn_hi *
+                                   (overlap > 0.0 ? overlap : q_lo * q_hi),
+                               0.0, std::min(*sel_lo, *sel_hi));
               }
             }
           }
