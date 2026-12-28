@@ -3593,5 +3593,113 @@ TEST(RboSargPropagationTest, ContradictionStaysAboveInputThatMayRaise) {
   }
 }
 
+TEST(RboSargPropagationTest, CtePredicatePullupBlocksContradictionPushdown) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  cascades::Memo memo;
+  const Schema base_schema(
+      "tw", {Column(ColumnName("tw", "id"), ValueType::kInt64),
+             Column(ColumnName("tw", "g"), ValueType::kInt64),
+             Column(ColumnName("tw", "arr"), ValueType::kArray)});
+  memo.SetTableSchemas({{"tw", base_schema}, {"r", base_schema}});
+  plan_ir::CteMeta meta;
+  meta.name = "$sub_0_l";
+  const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+  const auto num = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto eq = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kEquals, std::move(b));
+  };
+  const auto make_body = [&] {
+    auto scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "tw"}, {}, {"tw"});
+    scan->scan_filter = eq(ColumnValueExp(ColumnName("tw", "g")), num(1));
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("id", ColumnValueExp(ColumnName("tw", "id"))),
+               NamedExpression("g", ColumnValueExp(ColumnName("tw", "g"))),
+               NamedExpression("arr",
+                               ColumnValueExp(ColumnName("tw", "arr")))}},
+        std::move(scan));
+  };
+  const auto run_case = [&](bool inlined, bool anchor_above_sel = false) {
+    using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+    NodePtr right = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "tw"}, {}, {"r"});
+    NodePtr left;
+    if (inlined) {
+      left = normalize::MakeUnaryLogicalNode(LE{.operation = LO::kCteConsumer,
+                                                .table = "l",
+                                                .cte_name = "$sub_0_l",
+                                                .cte_id = cid},
+                                             make_body());
+      left->relations = {"l"};
+    } else {
+      left = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                           .table = "l",
+                                           .cte_name = "$sub_0_l",
+                                           .cte_id = cid},
+                                        {}, {"l"});
+    }
+    std::vector<NodePtr> join_kids;
+    join_kids.push_back(std::move(left));
+    join_kids.push_back(std::move(right));
+    NodePtr join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kOuterJoin,
+           .predicate = eq(ColumnValueExp(ColumnName("l", "id")),
+                           ColumnValueExp(ColumnName("r", "id"))),
+           .join_type = 0},
+        std::move(join_kids), {"l", "r"});
+    NodePtr scope = std::move(join);
+    auto wrap_anchor = [&](NodePtr inner) {
+      NodePtr prod =
+          normalize::MakeUnaryLogicalNode(LE{.operation = LO::kCteProducer,
+                                             .cte_name = "$sub_0_l",
+                                             .cte_id = cid},
+                                          make_body());
+      std::vector<NodePtr> anchor_kids;
+      anchor_kids.push_back(std::move(prod));
+      anchor_kids.push_back(std::move(inner));
+      return normalize::MakeLogicalNode(LE{.operation = LO::kCteAnchor,
+                                           .cte_name = "$sub_0_l",
+                                           .cte_id = cid},
+                                        std::move(anchor_kids), {"l", "r"});
+    };
+    if (!inlined && !anchor_above_sel) {
+      scope = wrap_anchor(std::move(scope));
+    }
+    auto agg = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {
+               NamedExpression("g", ColumnValueExp(ColumnName("l", "g"))),
+               NamedExpression(
+                   "m", AggregateExpressionExp(
+                            AggregationType::kMin,
+                            ColumnValueExp(ColumnName("l", "arr")), false))},
+           .grouping_sets = {ColumnValueExp(ColumnName("l", "g"))}},
+        std::move(scope));
+    NodePtr root = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = eq(ColumnValueExp(ColumnName("l", "g")), num(2))},
+        std::move(agg));
+    if (!inlined && anchor_above_sel) {
+      root = wrap_anchor(std::move(root));
+    }
+    normalize::LogicalTree tree{.root = std::move(root), .context_memo = &memo};
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const normalize::LogicalNode* check = tree.root.get();
+    if (check->expr.operation == LO::kCteAnchor && check->kids.size() == 2) {
+      check = check->kids[1].get();
+    }
+    return check->expr.operation == LO::kSelection;
+  };
+
+  EXPECT_TRUE(run_case(/*inlined=*/false));
+  EXPECT_TRUE(run_case(/*inlined=*/false, /*anchor_above_sel=*/true));
+  EXPECT_TRUE(run_case(/*inlined=*/true));
+}
+
 }  // namespace
 }  // namespace tinylamb

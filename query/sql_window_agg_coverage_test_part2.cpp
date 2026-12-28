@@ -1906,6 +1906,39 @@ TEST_F(AggSmallCov, ContradictionCleanCommittedDbAndReplay) {
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(AggSmallCov, DerivedTableJoinPreservedContradictionRaises) {
+  const std::vector<std::string> queries = {
+      "SELECT l.g, COUNT(*) AS c, MIN(l.a) AS m "
+      "FROM (SELECT id, g, a FROM twj WHERE g = 1) l "
+      "LEFT JOIN twj r ON l.id = r.id GROUP BY l.g HAVING l.g = 2;",
+      "SELECT x, COUNT(*) AS c, MIN(l.a) AS m "
+      "FROM (SELECT id, g AS x, a FROM twj WHERE g = 1) l "
+      "LEFT JOIN twj r ON l.id = r.id GROUP BY x HAVING x = 2;",
+      "SELECT l.g, COUNT(*) AS c, MIN(l.a) AS m "
+      "FROM (SELECT id, g, a FROM twj WHERE g = 1) l "
+      "INNER JOIN twj r ON l.id = r.id GROUP BY l.g HAVING l.g = 2;"};
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "CREATE TABLE twj (id INT64 PRIMARY KEY, g INT64, "
+                           "a ARRAY<INT64>);")
+                     .GetStatus());
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "INSERT INTO twj VALUES (1, 1, [1]), (2, 1, [2]);")
+                     .GetStatus());
+  for (const std::string& sql : queries) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  for (const std::string& sql : queries) {
+    EXPECT_EQ(DrainStatus(engine_.get(), &ro, sql), Status::kInvalidArgument)
+        << sql;
+  }
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 TEST_F(AggSmallCov, TablesampleWithWeightExistsSemiJoin) {
   const auto run = [&](const std::string& sql) {
     return TryRunSql(engine_.get(), context_.get(), sql);

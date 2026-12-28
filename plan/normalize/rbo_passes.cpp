@@ -977,8 +977,11 @@ Expr DropSubsumedScanEqOr(const Memo& m, const StrVec& rels, const Expr& pred) {
   return rd::CanonicalizeConjuncts(CombineConjuncts(kept));
 }
 
+using CteBodyMap = std::unordered_map<plan_ir::CteId, const LogicalNode*>;
+
 bool SubtreeSafeToDrop(const Memo& m, const LogicalNode& n, size_t depth = 0);
-bool RejectsEveryRow(const Memo& m, const LogicalNode& input, const Expr& pred);
+bool RejectsEveryRow(const Memo& m, const LogicalNode& input, const Expr& pred,
+                     CteBodyMap* cte_bodies = nullptr);
 
 MergeScanResult MergeFilterIntoScanSlot(const Memo& m, NodePtr& slot,
                                         const Expr& pred, bool branch_local) {
@@ -1694,8 +1697,6 @@ ProvenDomain MergeProvenDomains(const ProvenDomain& a, const ProvenDomain& b) {
   return ValueDomain(a->type == b->type ? a->type : VT::kNull,
                      a->uniform_scalar && b->uniform_scalar);
 }
-
-using CteBodyMap = std::unordered_map<plan_ir::CteId, const LogicalNode*>;
 
 // `ctes` holds the producer bodies in scope; without it a childless
 // kCteConsumer stays unproven.
@@ -2824,11 +2825,14 @@ Expr SargGuaranteeExpr(const Col& col, const SargDomain& dom,
 // branches' SargSets (every branch must constrain that column in one exact
 // domain). `metas` records the declared metadata of unqualified output names
 // so callers can resolve SargDomains (see ResolvePulledColMeta).
+bool ResolveCteProducerOutputCols(const Memo& m, const LogicalNode& prod,
+                                  std::vector<Col>* out, size_t depth = 0);
+
 void CollectPulledUpPredicates(
     const Memo& m,
     const LogicalNode& node,  // NOLINT(misc-no-recursion)
     std::vector<Expr>* out, size_t depth = 0, PulledColMetas* metas = nullptr,
-    bool* saw_param_slot = nullptr) {
+    bool* saw_param_slot = nullptr, CteBodyMap* cte_bodies = nullptr) {
   if (depth > 16 || node.sample_barrier) {
     return;
   }
@@ -2856,13 +2860,127 @@ void CollectPulledUpPredicates(
     }
   };
   const LO op = node.expr.operation;
+  if (op == LO::kCteAnchor && node.kids.size() == 2 && node.kids[1]) {
+    CteBodyMap local_bodies;
+    CteBodyMap* bodies = cte_bodies != nullptr ? cte_bodies : &local_bodies;
+    const plan_ir::CteId cid = node.expr.cte_id;
+    const auto* meta = m.Ctes().Find(cid);
+    const bool register_body =
+        cid != plan_ir::kInvalidCteId &&
+        (meta == nullptr || !meta->is_recursive) && node.kids[0] &&
+        node.kids[0]->expr.operation == LO::kCteProducer &&
+        node.kids[0]->kids.size() == 1 && node.kids[0]->kids[0] != nullptr;
+    const auto prev = bodies->find(cid);
+    const bool had_prev = prev != bodies->end();
+    const LogicalNode* prev_ptr = had_prev ? prev->second : nullptr;
+    if (register_body) {
+      (*bodies)[cid] = node.kids[0]->kids[0].get();
+    }
+    CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1, metas,
+                              saw_param_slot, bodies);
+    if (register_body) {
+      if (had_prev) {
+        (*bodies)[cid] = prev_ptr;
+      } else {
+        bodies->erase(cid);
+      }
+    }
+    return;
+  }
+  if (op == LO::kCteConsumer) {
+    if (node.kids.empty()) {
+      push_pred(node.scan_filter);
+    }
+    const LogicalNode* body = nullptr;
+    if (node.kids.size() == 1 && node.kids[0]) {
+      body = node.kids[0].get();
+    } else if (node.kids.empty() && cte_bodies != nullptr &&
+               node.expr.cte_id != plan_ir::kInvalidCteId) {
+      const auto it = cte_bodies->find(node.expr.cte_id);
+      if (it != cte_bodies->end()) {
+        body = it->second;
+      }
+    }
+    if (body == nullptr || node.relations.size() != 1) {
+      return;
+    }
+    std::vector<Expr> child_preds;
+    PulledColMetas child_metas;
+    CollectPulledUpPredicates(m, *body, &child_preds, depth + 1, &child_metas,
+                              saw_param_slot, cte_bodies);
+    if (child_preds.empty()) {
+      return;
+    }
+    std::vector<Col> prod_cols;
+    if (!ResolveCteProducerOutputCols(m, *body, &prod_cols) ||
+        prod_cols.empty()) {
+      return;
+    }
+    const Str& alias = node.relations[0];
+    std::unordered_map<Str, size_t> name_counts;
+    for (const Col& pc : prod_cols) {
+      if (!pc.name.empty()) {
+        ++name_counts[AsciiToLower(pc.name)];
+      }
+    }
+    std::unordered_map<Str, Col> map;
+    for (const Col& pc : prod_cols) {
+      if (pc.name.empty() || name_counts[AsciiToLower(pc.name)] != 1) {
+        continue;
+      }
+      const Col dst(alias, pc.name);
+      map.emplace(PulledColKey(pc), dst);
+      map.emplace(Str(1, '\x1f') + AsciiToLower(pc.name), dst);
+      const Column* meta = ResolvePulledColMeta(m, child_metas, pc);
+      if (meta == nullptr && !pc.schema.empty()) {
+        meta = ResolvePulledColMeta(m, child_metas, Col("", pc.name));
+      }
+      NotePulledColMeta(metas, PulledColKey(dst), meta);
+    }
+    auto remap = [&](auto& self, const Expr& e,
+                     bool* ok) -> Expr {  // NOLINT(misc-no-recursion)
+      if (!*ok || !e) {
+        return e;
+      }
+      if (e->Type() == TT::kColumnValue) {
+        const Col& c = rd::ColOf(e);
+        const auto it = map.find(PulledColKey(c));
+        if (it == map.end()) {
+          *ok = false;
+          return {};
+        }
+        return ColumnValueExp(it->second);
+      }
+      auto kids = ExpressionChildren(e);
+      bool changed = false;
+      for (Expr& ch : kids) {
+        Expr nch = self(self, ch, ok);
+        if (!*ok) {
+          return {};
+        }
+        if (nch.get() != ch.get()) {
+          ch = std::move(nch);
+          changed = true;
+        }
+      }
+      return changed ? WithExpressionChildren(e, std::move(kids)) : e;
+    };
+    for (const Expr& cp : child_preds) {
+      bool ok = true;
+      Expr rp = remap(remap, cp, &ok);
+      if (ok && rp && out->size() < kMaxPulled) {
+        out->push_back(std::move(rp));
+      }
+    }
+    return;
+  }
   if (IsFilterableLeaf(node)) {
     push_pred(node.scan_filter);
     return;
   }
   if (op == LO::kSelection && node.kids.size() == 1 && node.kids[0]) {
     CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
-                              saw_param_slot);
+                              saw_param_slot, cte_bodies);
     if (rd::HasPred(node.expr)) {
       push_pred(*node.expr.predicate);
     }
@@ -2872,14 +2990,14 @@ void CollectPulledUpPredicates(
                 LO::kWindow) &&
       node.kids.size() == 1 && node.kids[0]) {
     CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
-                              saw_param_slot);
+                              saw_param_slot, cte_bodies);
     return;
   }
   if (op == LO::kProjection && node.kids.size() == 1 && node.kids[0]) {
     std::vector<Expr> child_preds;
     PulledColMetas child_metas;
     CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1,
-                              &child_metas, saw_param_slot);
+                              &child_metas, saw_param_slot, cte_bodies);
     if (child_preds.empty()) {
       return;
     }
@@ -2961,7 +3079,7 @@ void CollectPulledUpPredicates(
     std::vector<Expr> child_preds;
     PulledColMetas child_metas;
     CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1,
-                              &child_metas, saw_param_slot);
+                              &child_metas, saw_param_slot, cte_bodies);
     if (child_preds.empty()) {
       return;
     }
@@ -3018,7 +3136,7 @@ void CollectPulledUpPredicates(
       std::vector<Expr> bpreds;
       PulledColMetas bmetas;
       CollectPulledUpPredicates(m, *k, &bpreds, depth + 1, &bmetas,
-                                saw_param_slot);
+                                saw_param_slot, cte_bodies);
       const auto meta_of = [&](const Col& c) {
         return ResolvePulledColMeta(m, bmetas, c);
       };
@@ -3103,9 +3221,9 @@ void CollectPulledUpPredicates(
       PulledColMetas lm;
       PulledColMetas rm;
       CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, &lm,
-                                saw_param_slot);
+                                saw_param_slot, cte_bodies);
       CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1, &rm,
-                                saw_param_slot);
+                                saw_param_slot, cte_bodies);
       for (const auto& [key, meta] : lm) {
         NotePulledColMeta(metas, key, rm.contains(key) ? nullptr : meta);
       }
@@ -3118,17 +3236,17 @@ void CollectPulledUpPredicates(
     } else if (op == LO::kOuterJoin && node.expr.join_type == 0) {
       // LEFT OUTER preserves left-side predicates; right side may be NULL.
       CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
-                                saw_param_slot);
+                                saw_param_slot, cte_bodies);
     } else if (op == LO::kOuterJoin && node.expr.join_type == 1) {
       // RIGHT OUTER preserves right-side predicates.
       CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1, metas,
-                                saw_param_slot);
+                                saw_param_slot, cte_bodies);
     } else if (op == LO::kSemiJoin) {
       CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
-                                saw_param_slot);
+                                saw_param_slot, cte_bodies);
     } else if (op == LO::kAntiJoin) {
       CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
-                                saw_param_slot);
+                                saw_param_slot, cte_bodies);
     }
   }
 }
@@ -4503,7 +4621,7 @@ bool ExprHasNonBinaryCollation(const Memo& m, const StrVec& rels,
 // alias can be translated to a kSelection immediately above `prod`.
 bool ResolveCteProducerOutputCols(  // NOLINT(misc-no-recursion)
     const Memo& m, const LogicalNode& prod, std::vector<Col>* out,
-    size_t depth = 0) {
+    size_t depth) {
   if (depth > 64) {
     return false;
   }
@@ -4741,15 +4859,16 @@ Expr FoldPureConstCmpOperands(const Expr& expr) {  // NOLINT(misc-no-recursion)
 // prove nothing, but neither do they hide a contradiction among the others.
 // Runtime parameter slots may bind to NULL or contradict another predicate, so
 // they are treated conservatively when the input may raise.
-bool RejectsEveryRow(const Memo& m, const LogicalNode& input,
-                     const Expr& pred) {
+bool RejectsEveryRow(const Memo& m, const LogicalNode& input, const Expr& pred,
+                     CteBodyMap* cte_bodies) {
   if (ContainsParameterSlot(pred)) {
     return true;
   }
   std::vector<Expr> held;
   PulledColMetas metas;
   bool saw_param_slot = false;
-  CollectPulledUpPredicates(m, input, &held, 0, &metas, &saw_param_slot);
+  CollectPulledUpPredicates(m, input, &held, 0, &metas, &saw_param_slot,
+                            cte_bodies);
   if (saw_param_slot) {
     return true;
   }
@@ -4883,7 +5002,8 @@ bool RejectsEveryRow(const Memo& m, const LogicalNode& input,
          EvalConstPred(folded.Value()) == ConstTruth::kFalseOrNull;
 }
 
-bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
+bool TryPushFilterOnce(const Memo& m, NodePtr& node,
+                       CteBodyMap* cte_bodies = nullptr) {
   if (!node) {
     return false;
   }
@@ -4952,7 +5072,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
     if (!child_safe) {
       child_safe = SubtreeSafeToDrop(m, child);
     }
-    return !*child_safe && RejectsEveryRow(m, input, filter);
+    return !*child_safe && RejectsEveryRow(m, input, filter, cte_bodies);
   };
   if (hides_error(child, pred)) {
     return false;
@@ -5579,16 +5699,45 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
 }
 
 size_t PushFilterThroughOpsRec(const Memo& m,
-                               NodePtr& node) {  // NOLINT(misc-no-recursion)
+                               NodePtr& node,  // NOLINT(misc-no-recursion)
+                               CteBodyMap* cte_bodies = nullptr) {
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
   size_t rw = 0;
-  if (TryPushFilterOnce(m, node)) {
+  if (TryPushFilterOnce(m, node, cte_bodies)) {
     ++rw;
   }
+  if (node->expr.operation == LO::kCteAnchor && node->kids.size() == 2 &&
+      node->kids[1]) {
+    rw += PushFilterThroughOpsRec(m, node->kids[0], cte_bodies);
+    CteBodyMap local_bodies;
+    CteBodyMap* bodies = cte_bodies != nullptr ? cte_bodies : &local_bodies;
+    const plan_ir::CteId cid = node->expr.cte_id;
+    const auto* meta = m.Ctes().Find(cid);
+    const bool register_body =
+        cid != plan_ir::kInvalidCteId &&
+        (meta == nullptr || !meta->is_recursive) && node->kids[0] &&
+        node->kids[0]->expr.operation == LO::kCteProducer &&
+        node->kids[0]->kids.size() == 1 && node->kids[0]->kids[0] != nullptr;
+    const auto prev = bodies->find(cid);
+    const bool had_prev = prev != bodies->end();
+    const LogicalNode* prev_ptr = had_prev ? prev->second : nullptr;
+    if (register_body) {
+      (*bodies)[cid] = node->kids[0]->kids[0].get();
+    }
+    rw += PushFilterThroughOpsRec(m, node->kids[1], bodies);
+    if (register_body) {
+      if (had_prev) {
+        (*bodies)[cid] = prev_ptr;
+      } else {
+        bodies->erase(cid);
+      }
+    }
+    return rw;
+  }
   for (auto& kid : node->kids) {
-    rw += PushFilterThroughOpsRec(m, kid);
+    rw += PushFilterThroughOpsRec(m, kid, cte_bodies);
   }
   return rw;
 }
