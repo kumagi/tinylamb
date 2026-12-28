@@ -18302,6 +18302,34 @@ std::pair<double, double> WilsonBounds95(size_t hits, size_t n) noexcept {
 }
 }  // namespace
 
+size_t TableStatistics::LiveRows() const noexcept {
+  if (!is_measured_) {
+    return row_count_;
+  }
+  const uint64_t deleted =
+      std::min(deleted_modification_count_, modification_count_);
+  const uint64_t added = modification_count_ - deleted;
+  if (added == 0 && deleted == 0) {
+    return row_count_;
+  }
+  const auto base = static_cast<uint64_t>(row_count_);
+  uint64_t live = 0;
+  if (added >= deleted) {
+    const uint64_t net_add = added - deleted;
+    live = base > std::numeric_limits<uint64_t>::max() - net_add
+               ? std::numeric_limits<uint64_t>::max()
+               : base + net_add;
+  } else {
+    const uint64_t net_sub = deleted - added;
+    live = base > net_sub ? (base - net_sub) : uint64_t{0};
+  }
+  if (live == 0 && (base > 0 || added > 0)) {
+    live = 1;
+  }
+  return static_cast<size_t>(
+      std::min<uint64_t>(live, std::numeric_limits<size_t>::max()));
+}
+
 double TableStatistics::EstimateSelectivity(const Schema& schema,
                                             const Expression& predicate) const {
   if (row_count_ == 0 && is_measured_) {
@@ -19158,6 +19186,9 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
   result.physical_stats_.reset();
   result.index_stats_.reset();
   result.layout_generation_ = 0;
+  result.modification_count_ = 0;
+  result.deleted_modification_count_ = 0;
+  result.unanalyzed_delta_upper_.reset();
   return result;
 }
 
@@ -19176,6 +19207,9 @@ TableStatistics TableStatistics::ScaleToRows(size_t rows) const {
   result.physical_stats_.reset();
   result.index_stats_.reset();
   result.layout_generation_ = 0;
+  result.modification_count_ = 0;
+  result.deleted_modification_count_ = 0;
+  result.unanalyzed_delta_upper_.reset();
   return result;
 }
 
@@ -19427,6 +19461,9 @@ void TableStatistics::Assign(
   is_sampled_ = false;
   sample_rate_ = is_measured_ ? 1.0 : 0.0;
   layout_generation_ = layout_generation;
+  modification_count_ = 0;
+  deleted_modification_count_ = 0;
+  unanalyzed_delta_upper_.reset();
 }
 
 TableStatistics TableStatistics::operator*(size_t multiplier) const {
@@ -19443,6 +19480,9 @@ TableStatistics TableStatistics::operator*(size_t multiplier) const {
   result.physical_stats_.reset();
   result.index_stats_.reset();
   result.layout_generation_ = 0;
+  result.modification_count_ = 0;
+  result.deleted_modification_count_ = 0;
+  result.unanalyzed_delta_upper_.reset();
   return result;
 }
 
@@ -19452,6 +19492,7 @@ bool TableStatistics::operator==(const TableStatistics& other) const {
       layout_generation_ != other.layout_generation_ ||
       analyzed_at_ms_ != other.analyzed_at_ms_ ||
       modification_count_ != other.modification_count_ ||
+      deleted_modification_count_ != other.deleted_modification_count_ ||
       physical_stats_ != other.physical_stats_ || *stats_ != *other.stats_) {
     return false;
   }

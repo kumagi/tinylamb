@@ -2466,4 +2466,123 @@ TEST(TableStatisticsOorTest, DescendingAndExpressionStatsOorExtrapolation) {
   db->DeleteAll();
 }
 
+TEST(TableStatisticsLiveRowsTest,
+     TracksInsertDeleteUnderflowOverflowAndAnalyzeReset) {
+  const std::string path = "live_rows_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  const Schema sc("orders", {Column("id", ValueType::kInt64,
+                                    Constraint(Constraint::kPrimaryKey)),
+                             Column("v", ValueType::kInt64)});
+  constexpr size_t kBase = 1000;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (size_t i = 0; i < kBase; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(static_cast<int64_t>(i)),
+                                               Value(static_cast<int64_t>(i))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "orders"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TableStatistics unmeasured(sc);
+  unmeasured.SetModificationCount(50);
+  EXPECT_EQ(unmeasured.Rows(), 0U);
+  EXPECT_EQ(unmeasured.LiveRows(), 0U);
+
+  TableStatistics empty_measured(sc);
+  empty_measured.Assign(
+      0, {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)}, 0,
+      true);
+  EXPECT_EQ(empty_measured.LiveRows(), 0U);
+  empty_measured.SetModificationCount(40);
+  EXPECT_EQ(empty_measured.LiveRows(), 40U);
+  empty_measured.SetModificationCount(40);
+  empty_measured.SetDeletedModificationCount(40);
+  EXPECT_EQ(empty_measured.LiveRows(), 0U);
+
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "orders"));
+    ASSERT_SUCCESS(ro.PreCommit());
+    EXPECT_EQ(st.Rows(), kBase);
+    EXPECT_EQ(st.LiveRows(), kBase);
+
+    TableStatistics ins = st;
+    ins.SetModificationCount(190);
+    EXPECT_EQ(ins.Rows(), kBase);
+    EXPECT_EQ(ins.LiveRows(), 1190U);
+
+    TableStatistics del99 = st;
+    del99.SetModificationCount(990);
+    del99.SetDeletedModificationCount(990);
+    EXPECT_EQ(del99.Rows(), kBase);
+    EXPECT_EQ(del99.LiveRows(), 10U);
+    EXPECT_NE(del99, ins);
+
+    TableStatistics del100 = st;
+    del100.SetModificationCount(1000);
+    del100.SetDeletedModificationCount(1000);
+    EXPECT_EQ(del100.LiveRows(), 1U);
+
+    TableStatistics underflow = st;
+    underflow.SetModificationCount(5000);
+    underflow.SetDeletedModificationCount(5000);
+    EXPECT_EQ(underflow.LiveRows(), 1U);
+
+    TableStatistics mixed = st;
+    mixed.SetModificationCount(900);
+    mixed.SetDeletedModificationCount(500);
+    EXPECT_EQ(mixed.LiveRows(), 900U);
+
+    TableStatistics overflow = st;
+    overflow.SetModificationCount(std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(overflow.LiveRows(), std::numeric_limits<size_t>::max());
+
+    TableStatistics filtered = del99.Filter(
+        sc, BinaryExpressionExp(ColumnValueExp("v"),
+                                BinaryOperation::kGreaterThanEquals,
+                                ConstantValueExp(Value(int64_t{500}))));
+    EXPECT_EQ(filtered.ModificationCount(), 0U);
+    EXPECT_EQ(filtered.DeletedModificationCount(), 0U);
+    EXPECT_EQ(filtered.LiveRows(), filtered.Rows());
+
+    const TableStatistics shrunk =
+        del99.ScaleCardinality(del99.LiveRows(), /*is_subset=*/true);
+    EXPECT_EQ(shrunk.Rows(), 10U);
+    EXPECT_TRUE(shrunk.Column(0).NormsExactUpper());
+
+    const TableStatistics grown =
+        ins.ScaleCardinality(ins.LiveRows(), /*is_subset=*/false);
+    EXPECT_EQ(grown.Rows(), 1190U);
+    EXPECT_FALSE(grown.Column(0).NormsExactUpper());
+  }
+
+  db->RecordTableDmlCommitted("orders", 190, /*is_delete=*/false);
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "orders"));
+    ASSERT_SUCCESS(ro.PreCommit());
+    EXPECT_EQ(st.Rows(), kBase);
+    EXPECT_EQ(st.LiveRows(), 1190U);
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "orders"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "orders"));
+    ASSERT_SUCCESS(ro.PreCommit());
+    EXPECT_EQ(st.ModificationCount(), 0U);
+    EXPECT_EQ(st.DeletedModificationCount(), 0U);
+    EXPECT_EQ(st.LiveRows(), st.Rows());
+  }
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
