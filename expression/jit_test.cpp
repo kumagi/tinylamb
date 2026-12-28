@@ -25302,6 +25302,427 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   }
 }
 
+TEST(JitTest, K17StarStepDirectAllFlagsParityNoDupKeyAndCacheIsolation) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitHtProbeStage::Kernel;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  IrDumpCapture dump;
+  const auto star = JitHtProbeStage::Acquire(K::kStarStepDirect);
+  ASSERT_TRUE(star.has_value());
+
+  constexpr size_t kPhys = 320;
+  std::vector<int64_t> keys(kPhys);
+  std::vector<uint64_t> nulls((kPhys + 63) / 64, 0);
+  for (size_t i = 0; i < kPhys; ++i) {
+    keys[i] = static_cast<int64_t>((i * 17) % 100) - 10;
+    if ((i % 9) == 0) nulls[i >> 6] |= (uint64_t{1} << (i & 63U));
+  }
+  constexpr size_t kLog = 300;
+  std::vector<uint32_t> row_map(kLog);
+  for (size_t i = 0; i < kLog; ++i) {
+    row_map[i] =
+        (i % 13 == 0) ? kNullRowIndex : static_cast<uint32_t>((i * 7) % kPhys);
+  }
+  std::vector<uint16_t> active(kLog);
+  for (size_t i = 0; i < kLog; ++i) {
+    active[i] = static_cast<uint16_t>((i * 5) % kLog);
+  }
+
+  for (const size_t span : {size_t{64}, size_t{20000}}) {
+    constexpr int64_t kMin = -5;
+    std::vector<uint32_t> heads(span, UINT32_MAX);
+    for (size_t off = 0; off < span; off += 3U) {
+      heads[off] = static_cast<uint32_t>(off + 500U);
+    }
+    for (const bool use_active : {false, true}) {
+      for (const bool use_map : {false, true}) {
+        for (const bool use_nulls : {false, true}) {
+          for (const bool invert_anti : {false, true}) {
+            for (const bool use_build : {false, true}) {
+              for (const size_t cnt : {size_t{0}, size_t{1}, kLog}) {
+                constexpr uint32_t kSentinel = 0xDEADBEEFU;
+                std::vector<uint16_t> js(cnt), cs(cnt);
+                std::vector<uint32_t> jb(cnt, kSentinel), cb(cnt, kSentinel);
+                const size_t jn = star->ProbeStarStep(
+                    StageProgram::HtLayout::kDirectArray, heads.data(),
+                    static_cast<uint64_t>(kMin), span - 1U, nullptr,
+                    keys.data(), use_nulls ? nulls.data() : nullptr,
+                    use_map ? row_map.data() : nullptr,
+                    use_active ? active.data() : nullptr, cnt, invert_anti,
+                    js.data(), use_build ? jb.data() : nullptr);
+                const size_t cn = ProbeStarStepTierC0(
+                    StageProgram::HtLayout::kDirectArray, heads.data(),
+                    static_cast<uint64_t>(kMin), span - 1U, nullptr,
+                    keys.data(), use_nulls ? nulls.data() : nullptr,
+                    use_map ? row_map.data() : nullptr,
+                    use_active ? active.data() : nullptr, cnt, invert_anti,
+                    cs.data(), use_build ? cb.data() : nullptr);
+
+                ASSERT_EQ(jn, cn) << "span=" << span << " a=" << use_active
+                                  << " m=" << use_map << " n=" << use_nulls
+                                  << " inv=" << invert_anti
+                                  << " b=" << use_build << " cnt=" << cnt;
+                js.resize(jn);
+                cs.resize(cn);
+                EXPECT_EQ(js, cs);
+                if (use_build) {
+                  jb.resize(jn);
+                  cb.resize(cn);
+                  EXPECT_EQ(jb, cb) << "span=" << span << " a=" << use_active
+                                    << " m=" << use_map << " n=" << use_nulls
+                                    << " inv=" << invert_anti << " cnt=" << cnt;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const auto s00_irs =
+      dump.ReadMatching("tinylamb_ht_probe_star_step_direct_s00-", ".ll");
+  const auto s1f_irs =
+      dump.ReadMatching("tinylamb_ht_probe_star_step_direct_s1f-", ".ll");
+  ASSERT_FALSE(s00_irs.empty());
+  ASSERT_FALSE(s1f_irs.empty());
+  const std::string& s00 = s00_irs.back();
+  EXPECT_NE(s00.find("!alias.scope"), std::string::npos);
+  EXPECT_NE(s00.find("@llvm.prefetch"), std::string::npos);
+  EXPECT_EQ(s00.find("htp.act"), std::string::npos);
+  EXPECT_EQ(s00.find("htp.map"), std::string::npos);
+  EXPECT_EQ(s00.find("htp.nr"), std::string::npos);
+  EXPECT_EQ(s00.find("htp.k."), std::string::npos);
+  EXPECT_NE(s00.find("htp.k1"), std::string::npos);
+
+  const std::string& s1f = s1f_irs.back();
+  EXPECT_NE(s1f.find("!alias.scope"), std::string::npos);
+  EXPECT_NE(s1f.find("@llvm.prefetch"), std::string::npos);
+  EXPECT_NE(s1f.find("htp.k1"), std::string::npos);
+
+  // Cache-key isolation: same table/buffer with flipped flags must not alias.
+  std::vector<uint32_t> iso_heads(20000, UINT32_MAX);
+  iso_heads[10] = 77U;
+  std::vector<int64_t> iso_keys(300, 999);
+  iso_keys[0] = 10;
+  iso_keys[1] = 10;
+  iso_keys[2] = 20;
+  uint64_t iso_nulls[5] = {uint64_t{1} << 1, 0, 0, 0, 0};
+  std::vector<uint16_t> iso_act(300);
+  for (size_t i = 0; i < 300; ++i) iso_act[i] = static_cast<uint16_t>(i);
+  iso_act[0] = 2;
+  std::vector<uint32_t> iso_map(300);
+  for (size_t i = 0; i < 300; ++i) iso_map[i] = static_cast<uint32_t>(i);
+  iso_map[0] = kNullRowIndex;
+
+  auto run_iso = [&](const uint64_t* nbm, const uint32_t* rmap,
+                     const uint16_t* act, bool anti, bool with_b) {
+    std::vector<uint16_t> js(300), cs(300);
+    std::vector<uint32_t> jb(300, 0xCAFEBABEU), cb(300, 0xCAFEBABEU);
+    const size_t jn = star->ProbeStarStep(
+        StageProgram::HtLayout::kDirectArray, iso_heads.data(), 0, 19999,
+        nullptr, iso_keys.data(), nbm, rmap, act, 300, anti, js.data(),
+        with_b ? jb.data() : nullptr);
+    const size_t cn = ProbeStarStepTierC0(
+        StageProgram::HtLayout::kDirectArray, iso_heads.data(), 0, 19999,
+        nullptr, iso_keys.data(), nbm, rmap, act, 300, anti, cs.data(),
+        with_b ? cb.data() : nullptr);
+    EXPECT_EQ(jn, cn);
+    js.resize(jn);
+    cs.resize(cn);
+    EXPECT_EQ(js, cs);
+    if (with_b) {
+      jb.resize(jn);
+      cb.resize(cn);
+      EXPECT_EQ(jb, cb);
+    }
+  };
+  run_iso(nullptr, nullptr, nullptr, false, true);
+  run_iso(nullptr, nullptr, nullptr, true, false);
+  run_iso(iso_nulls, nullptr, nullptr, false, true);
+  run_iso(iso_nulls, nullptr, nullptr, true, true);
+  run_iso(nullptr, iso_map.data(), nullptr, false, true);
+  run_iso(nullptr, nullptr, iso_act.data(), false, true);
+}
+
+TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitHtProbeStage::Kernel;
+  using M = JitHtProbeStage::CompositeMode;
+  using CCol = JitHtProbeStage::CompositeKeyCol;
+  constexpr uint32_t kNil = UINT32_MAX;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  IrDumpCapture dump;
+  const auto kc = JitHtProbeStage::Acquire(K::kTupleComposite);
+  const auto ref = JitHtProbeStage::Acquire(K::kTupleU128);
+  ASSERT_TRUE(kc && ref);
+
+  // Note: CompositeKeyCol has no collation field; callers route only
+  // Collation::kNone (binary dict codes) to kTupleComposite.
+  constexpr size_t kMaxK = 9;
+  constexpr size_t kB = 10;
+  constexpr size_t kP = 18;
+  const std::array<uint64_t, 4> dhash{HashBytes64("a"), HashBytes64("b"),
+                                      HashBytes64("c"), HashBytes64("d")};
+  std::vector<uint8_t> rbuf(kB * kMaxK * 8 + 8, 0);
+  std::vector<const uint8_t*> bptrs(kB);
+  std::array<std::vector<uint32_t>, kMaxK> bcodes;
+  std::array<std::array<int64_t, kMaxK>, kB> bints{};
+  for (size_t k = 0; k < kMaxK; ++k) bcodes[k].resize(kB);
+  for (size_t i = 0; i < kB; ++i) {
+    uint8_t* p = rbuf.data() + i * kMaxK * 8 + 1;
+    bptrs[i] = p;
+    for (size_t k = 0; k < kMaxK; ++k) {
+      // Rows 0 and 1 duplicate to exercise 1:N continuation chains.
+      const size_t src = (i == 1) ? 0 : i;
+      bints[i][k] = static_cast<int64_t>((src * 3 + k) % 4);
+      bcodes[k][i] = static_cast<uint32_t>((src + k) % 3);
+      std::memcpy(p + k * 8, &bints[i][k], 8);
+    }
+  }
+
+  std::array<std::array<int64_t, kP>, kMaxK> pints{};
+  std::array<std::array<uint8_t, kP>, kMaxK> pd1{};
+  std::array<std::array<uint16_t, kP>, kMaxK> pd2{};
+  std::array<std::array<uint32_t, kP>, kMaxK> pd4{};
+  std::array<uint64_t, kMaxK> pnulls{};
+  const std::array<uint32_t, 4> remap{2, kNil, 0, 1};
+  for (size_t r = 0; r < kP; ++r) {
+    for (size_t k = 0; k < kMaxK; ++k) {
+      pints[k][r] = static_cast<int64_t>((r * 3 + k) % 4);
+      const uint32_t raw = static_cast<uint32_t>((r + k) % 4);
+      pd1[k][r] = static_cast<uint8_t>(raw);
+      pd2[k][r] = static_cast<uint16_t>(raw);
+      pd4[k][r] = raw;
+      if ((r == 5 && k == 0) || (r == 11 && k + 1 == 2)) {
+        pnulls[k] |= (uint64_t{1} << r);
+      }
+    }
+  }
+  std::array<uint32_t, kP> sel{};
+  for (size_t r = 0; r < kP; ++r) {
+    sel[r] = (r == 4) ? kNullRowIndex : static_cast<uint32_t>(kP - 1U - r);
+  }
+
+  auto build_ht = [&](size_t mask, const CCol* cols, uint32_t nk) {
+    std::vector<uint32_t> heads(mask + 1, kNil), next(kB, kNil);
+    std::vector<uint16_t> salt(kB, 0);
+    for (uint32_t i = 0; i < kB; ++i) {
+      uint64_t h = 0;
+      for (uint32_t k = 0; k < nk; ++k) {
+        const uint64_t hk = cols[k].code_bytes == 8 ? HashInt64(bints[i][k])
+                                                    : dhash[bcodes[k][i]];
+        h = (k == 0) ? hk : HashCombine64(h, hk);
+      }
+      salt[i] = HashSpec::Salt16(h);
+      const size_t b = h & mask;
+      next[i] = heads[b];
+      heads[b] = i;
+    }
+    return std::tuple{heads, next, salt};
+  };
+
+  auto check_case = [&](const char* label, M mode, const CCol* cols,
+                        uint32_t nk, size_t mask, const uint32_t* use_sel,
+                        bool with_cont, size_t cnt) {
+    auto [h, nx, s] = build_ht(mask, cols, nk);
+    const bool pair = mode == M::kInner || mode == M::kProbeOuter;
+    for (int pass = 0; pass < 2; ++pass) {
+      std::array<uint32_t, kP> jp{}, jb{}, jcp{}, jcn{}, rp{}, rb{}, rcp{},
+          rcn{};
+      size_t jcc = 0, rcc = 0;
+      const size_t jn = kc->ProbeTupleComposite(
+          mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, cols, nk,
+          use_sel, 0, cnt, jp.data(), pair ? jb.data() : nullptr,
+          (pair && with_cont) ? jcp.data() : nullptr,
+          (pair && with_cont) ? jcn.data() : nullptr, pair ? &jcc : nullptr);
+      const size_t rn = ref->ProbeTupleComposite(
+          mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, cols, nk,
+          use_sel, 0, cnt, rp.data(), pair ? rb.data() : nullptr,
+          (pair && with_cont) ? rcp.data() : nullptr,
+          (pair && with_cont) ? rcn.data() : nullptr, pair ? &rcc : nullptr);
+      ASSERT_EQ(jn, rn) << label << " pass=" << pass;
+      EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
+                std::vector(rp.begin(), rp.begin() + rn))
+          << label;
+      if (pair) {
+        EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
+                  std::vector(rb.begin(), rb.begin() + rn))
+            << label;
+        EXPECT_EQ(jcc, rcc) << label;
+        if (with_cont) {
+          EXPECT_EQ(std::vector(jcp.begin(), jcp.begin() + jcc),
+                    std::vector(rcp.begin(), rcp.begin() + rcc))
+              << label;
+          EXPECT_EQ(std::vector(jcn.begin(), jcn.begin() + jcc),
+                    std::vector(rcn.begin(), rcn.begin() + rcc))
+              << label;
+        }
+      }
+    }
+  };
+
+  // 1-key dict (1B, no remap), 2-key mixed, 3-key mixed (IR target), 8-key
+  // specialized boundary, and 9-key generic fallback across all 5 join modes.
+  {
+    const CCol c1[1]{{1, pd1[0].data(), nullptr, nullptr, 4, 0, dhash.data(),
+                      bcodes[0].data()}};
+    check_case("1k_dict1_empty", M::kInner, c1, 1, 1, nullptr, true, 0);
+    check_case("1k_dict1_one", M::kInner, c1, 1, 1, nullptr, true, 1);
+    check_case("1k_dict1_inner", M::kInner, c1, 1, 1, nullptr, true, kP);
+  }
+  {
+    const CCol c2[2]{
+        {2, pd2[0].data(), &pnulls[0], remap.data(), 4, 0, dhash.data(),
+         bcodes[0].data()},
+        {8, pints[1].data(), &pnulls[1], nullptr, 0, 8, nullptr, nullptr},
+    };
+    for (const M mode :
+         {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
+      check_case("2k_mixed_nosel", mode, c2, 2, 1, nullptr, true, kP);
+      check_case("2k_mixed_sel_nocont", mode, c2, 2, 1, sel.data(), false, kP);
+    }
+  }
+  {
+    const CCol c3[3]{
+        {1, pd1[0].data(), nullptr, remap.data(), 4, 0, dhash.data(),
+         bcodes[0].data()},
+        {2, pd2[1].data(), nullptr, nullptr, 4, 0, dhash.data(),
+         bcodes[1].data()},
+        {8, pints[2].data(), nullptr, nullptr, 0, 16, nullptr, nullptr},
+    };
+    check_case("3k_mixed_ir", M::kInner, c3, 3, 1, nullptr, true, kP);
+  }
+  {
+    std::array<CCol, 8> c8{};
+    for (uint32_t k = 0; k < 8; ++k) {
+      if (k % 2 == 0) {
+        const uint8_t cb = (k % 4 == 0) ? 1U : 4U;
+        const void* ptr = (cb == 1U) ? static_cast<const void*>(pd1[k].data())
+                                     : static_cast<const void*>(pd4[k].data());
+        c8[k] = {cb,
+                 ptr,
+                 (k == 0) ? &pnulls[k] : nullptr,
+                 (k % 4 == 0) ? remap.data() : nullptr,
+                 4,
+                 0,
+                 dhash.data(),
+                 bcodes[k].data()};
+      } else {
+        c8[k] = {8,
+                 pints[k].data(),
+                 (k == 1) ? &pnulls[k] : nullptr,
+                 nullptr,
+                 0,
+                 k * 8U,
+                 nullptr,
+                 nullptr};
+      }
+    }
+    check_case("8k_spec_inner", M::kInner, c8.data(), 8, 1, sel.data(), true,
+               kP);
+    check_case("8k_spec_naa", M::kNullAwareAnti, c8.data(), 8, 1, sel.data(),
+               false, kP);
+  }
+  {
+    std::array<CCol, 9> c9{};
+    for (uint32_t k = 0; k < 9; ++k) {
+      c9[k] = (k % 3 == 0)
+                  ? CCol{4, pd4[k].data(), &pnulls[k],      remap.data(), 4,
+                         0, dhash.data(),  bcodes[k].data()}
+                  : CCol{8, pints[k].data(), nullptr, nullptr,
+                         0, k * 8U,          nullptr, nullptr};
+    }
+    check_case("9k_fallback_inner", M::kInner, c9.data(), 9, 1, nullptr, true,
+               kP);
+    check_case("9k_fallback_outer", M::kProbeOuter, c9.data(), 9, 1, sel.data(),
+               true, kP);
+  }
+
+  // Remap miss on key 0 followed by out-of-range dict code on key 1 ->
+  // SIZE_MAX.
+  {
+    const uint8_t miss_code = 1;  // remap[1] == kNil
+    const uint8_t bad_code = 4;   // >= dict_size (4)
+    const CCol cbad[2]{
+        {1, &miss_code, nullptr, remap.data(), 4, 0, dhash.data(),
+         bcodes[0].data()},
+        {1, &bad_code, nullptr, nullptr, 4, 0, dhash.data(), bcodes[1].data()},
+    };
+    auto [h, nx, s] = build_ht(1, cbad, 2);
+    for (int pass = 0; pass < 2; ++pass) {
+      uint32_t op = 0, ob = 0;
+      size_t cc = 0;
+      EXPECT_EQ(kc->ProbeTupleComposite(
+                    M::kInner, h.data(), nx.data(), s.data(), bptrs.data(), 1,
+                    cbad, 2, nullptr, 0, 1, &op, &ob, nullptr, nullptr, &cc),
+                SIZE_MAX);
+    }
+  }
+
+  // Verify specialized 3-key IR has !alias.scope, prefetch, no inner key loop,
+  // and no code_bytes dispatch.
+  const auto spec_irs =
+      dump.ReadMatching("tinylamb_ht_probe_composite_s", ".ll");
+  ASSERT_FALSE(spec_irs.empty());
+  bool found_unrolled_3k = false;
+  for (const std::string& ir : spec_irs) {
+    EXPECT_NE(ir.find("!alias.scope"), std::string::npos);
+    EXPECT_NE(ir.find("@llvm.prefetch"), std::string::npos);
+    EXPECT_EQ(ir.find("htc.kh"), std::string::npos);
+    EXPECT_EQ(ir.find("htc.eh"), std::string::npos);
+    EXPECT_EQ(ir.find("htc.c1"), std::string::npos);
+    EXPECT_EQ(ir.find("htc.c2"), std::string::npos);
+    EXPECT_EQ(ir.find("htc.ci64"), std::string::npos);
+    if (ir.find("htc.crm") != std::string::npos &&
+        ir.find("htc.eqk") != std::string::npos) {
+      found_unrolled_3k = true;
+    }
+  }
+  EXPECT_TRUE(found_unrolled_3k);
+
+  // Cache-key isolation across flipped remap, null_bm, sel, code_bytes, mode,
+  // and out_cont_probe.
+  const CCol iso_no_remap[2]{
+      {1, pd1[0].data(), nullptr, nullptr, 4, 0, dhash.data(),
+       bcodes[0].data()},
+      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+  };
+  const CCol iso_with_remap[2]{
+      {1, pd1[0].data(), nullptr, remap.data(), 4, 0, dhash.data(),
+       bcodes[0].data()},
+      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+  };
+  const CCol iso_with_null[2]{
+      {1, pd1[0].data(), &pnulls[0], remap.data(), 4, 0, dhash.data(),
+       bcodes[0].data()},
+      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+  };
+  const CCol iso_u16[2]{
+      {2, pd2[0].data(), nullptr, remap.data(), 4, 0, dhash.data(),
+       bcodes[0].data()},
+      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+  };
+  check_case("iso_no_remap", M::kInner, iso_no_remap, 2, 1, nullptr, true, kP);
+  check_case("iso_with_remap", M::kInner, iso_with_remap, 2, 1, nullptr, true,
+             kP);
+  check_case("iso_with_null", M::kInner, iso_with_null, 2, 1, nullptr, true,
+             kP);
+  check_case("iso_u16", M::kInner, iso_u16, 2, 1, nullptr, true, kP);
+  check_case("iso_u16_sel", M::kInner, iso_u16, 2, 1, sel.data(), true, kP);
+  check_case("iso_u16_nocont", M::kInner, iso_u16, 2, 1, sel.data(), false, kP);
+  check_case("iso_u16_semi", M::kSemi, iso_u16, 2, 1, nullptr, false, kP);
+  check_case("iso_u16_anti", M::kAnti, iso_u16, 2, 1, nullptr, false, kP);
+  check_case("iso_u16_naa", M::kNullAwareAnti, iso_with_null, 2, 1, nullptr,
+             false, kP);
+  check_case("iso_u16_outer", M::kProbeOuter, iso_with_null, 2, 1, nullptr,
+             true, kP);
+}
+
 TEST(JitTest, P23WindowDoubleExactSumAndDabaExtremumParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using FM = WindowFrameMode;
