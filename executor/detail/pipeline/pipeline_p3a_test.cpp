@@ -3436,13 +3436,9 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
                        .GetStatus());
     ASSERT_SUCCESS(writer.PreCommit());
 
-    // An eager worker cannot restart a partially consumed page after losing
-    // its visibility proof. The lazy iterator pinned the whole snapshot.
-    if (!lazy) {
-      EXPECT_EQ(TestNextChunk(scan, &ctx, &batch, 37).GetStatus().GetCode(),
-                StatusCode::kConflicts);
-      continue;
-    }
+    // Both eager and lazy read-only scans pinned the immutable snapshot at
+    // open; a later write by another transaction commits after reader's
+    // snapshot and must not abort or alter the remaining rows.
     for (;;) {
       ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(scan, &ctx, &batch, 37));
       if (!more) break;
@@ -4075,7 +4071,7 @@ TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {
 }
 
 TEST(PipelineP3aTest,
-     PartialColumnarScanChecksOnlyClaimedPagesAfterForeignUpdate) {
+     PartialColumnarScanContinuesPinnedSnapshotAfterForeignWrite) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p3a_scan_chain_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -4133,14 +4129,26 @@ TEST(PipelineP3aTest,
 
   EXPECT_EQ(seen, positions.size());
   ASSERT_SUCCESS(scan.Reset(&ctx));
-  // An intent on the very same block must stop the partially consumed
-  // reader even before a physical rewrite bumps the layout generation.
+  // A foreign write-intent on the very same block cannot mutate the pinned,
+  // immutable eager LSTableStore or commit before reader's snapshot, so the
+  // partially consumed read-only worker continues to the end of its snapshot.
   ASSERT_TRUE(writer.txn_.AddWriteSet(positions.front()));
   ASSERT_TRUE(snapshot.MatchesLayout(facts));
   ASSERT_TRUE(reader.txn_.HasPageVersionChains(facts.FirstPageId()));
-  EXPECT_EQ(
-      TestNextChunkParallel(blocked, &ctx, 0, &batch, 7).GetStatus().GetCode(),
-      StatusCode::kConflicts);
+  size_t blocked_seen = 7;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          TestNextChunkParallel(blocked, &ctx, 0, &batch, 37));
+    if (!more) break;
+    ASSERT_FALSE(batch.Empty());
+    for (size_t r = 0; r < batch.Size(); ++r) {
+      ASSERT_LT(blocked_seen, positions.size());
+      EXPECT_EQ(batch.PositionAt(r), positions[blocked_seen]);
+      EXPECT_EQ(batch.RowAt(r)[0], Value(static_cast<int64_t>(blocked_seen)));
+      ++blocked_seen;
+    }
+  }
+  EXPECT_EQ(blocked_seen, positions.size());
   ASSERT_SUCCESS(blocked.Reset(&ctx));
   ASSERT_SUCCESS(writer.Abort());
   ASSERT_SUCCESS(reader.Abort());
@@ -12252,6 +12260,507 @@ TEST(PipelineP3aTest, FinalizeGroupJoinParallelColumnarSemantics) {
     for (int i = 0; i < 64; ++i) {
       EXPECT_EQ(by_key["RegionKeyPrefix_" + std::to_string(i)], 100 + 2 * i);
     }
+  }
+}
+
+TEST(PipelineP3aTest, ParallelLSTableScanMultiWorkerConcurrentWritesNoAbort) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_lstable_mvcc_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  constexpr size_t kInitialRows = 2048;
+  constexpr size_t kWorkers = 4;
+  std::vector<RowPosition> positions;
+  positions.reserve(kInitialRows);
+  Table table;
+  {
+    auto seed = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, created, db->CreateTable(seed, schema));
+    table = std::move(created);
+    for (size_t i = 0; i < kInitialRows; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(
+          RowPosition, pos,
+          table.Insert(seed.txn_, Row({Value(static_cast<int64_t>(i)),
+                                       Value(static_cast<int64_t>(i * 10))})));
+      positions.push_back(pos);
+    }
+    ASSERT_SUCCESS(seed.PreCommit());
+  }
+
+  // Deterministic multi-worker check: worker 0 stops mid-block (cursor > 0),
+  // workers 1..3 have not started yet, foreign writers commit INSERT/UPDATE/
+  // DELETE and hold an uncommitted intent, then all workers drain concurrently.
+  {
+    auto reader = db->BeginReadOnlyContext();
+    const auto store = BuildLSTableStore(reader.txn_, table);
+    ASSERT_NE(store, nullptr);
+    ASSERT_FALSE(store->is_block_lazy);
+    ASSERT_GT(store->blocks.front().row_count, 16U);
+    const relational_detail::ColumnarSnapshotGuard snap{
+        table.LayoutGeneration(), table.FirstPageId()};
+    ASSERT_TRUE(snap.AllVisible(table, reader.txn_));
+
+    PipelineContext rctx(&reader, QueryMemoryGrant{}, kWorkers);
+    ParallelTableScanSource scan(&table, schema);
+    ASSERT_SUCCESS(scan.OpenParallel(&rctx, kWorkers));
+
+    std::vector<std::atomic<int>> counts(kInitialRows);
+    for (auto& c : counts) c.store(0, std::memory_order_relaxed);
+    DataChunk first_batch;
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, got_first,
+        TestNextChunkParallel(scan, &rctx, 0, &first_batch, 16));
+    ASSERT_TRUE(got_first);
+    ASSERT_EQ(first_batch.Size(), 16U);
+    for (size_t r = 0; r < first_batch.Size(); ++r) {
+      const int64_t k = first_batch.RowAt(r)[0].AsInt64();
+      const int64_t v = first_batch.RowAt(r)[1].AsInt64();
+      ASSERT_GE(k, 0);
+      ASSERT_LT(static_cast<size_t>(k), kInitialRows);
+      EXPECT_EQ(v, k * 10);
+      counts[static_cast<size_t>(k)].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    auto writer = db->BeginContext();
+    for (int64_t i = 0; i < 256; ++i) {
+      ASSERT_SUCCESS(
+          table
+              .Insert(writer.txn_,
+                      Row({Value(static_cast<int64_t>(kInitialRows) + i),
+                           Value(-999)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(table
+                       .Update(writer.txn_, positions[17],
+                               Row({Value(int64_t{17}), Value(int64_t{-1})}))
+                       .GetStatus());
+    ASSERT_SUCCESS(table.Delete(writer.txn_, positions[kInitialRows - 1]));
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    auto pending = db->BeginContext();
+    ASSERT_SUCCESS(
+        table.Insert(pending.txn_, Row({Value(int64_t{999999}), Value(-2)}))
+            .GetStatus());
+
+    std::atomic<size_t> failures{0};
+    std::atomic<size_t> bad_values{0};
+    ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) {
+      DataChunk batch;
+      for (;;) {
+        auto more = TestNextChunkParallel(scan, &rctx, wid, &batch, 37);
+        if (!more.HasValue()) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        if (!more.Value()) break;
+        for (size_t r = 0; r < batch.Size(); ++r) {
+          const int64_t k = batch.RowAt(r)[0].AsInt64();
+          const int64_t v = batch.RowAt(r)[1].AsInt64();
+          if (k < 0 || static_cast<size_t>(k) >= kInitialRows || v != k * 10) {
+            bad_values.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          counts[static_cast<size_t>(k)].fetch_add(1,
+                                                   std::memory_order_relaxed);
+        }
+      }
+    }));
+
+    EXPECT_EQ(failures.load(), 0U);
+    EXPECT_EQ(bad_values.load(), 0U);
+    size_t exact_once = 0;
+    for (size_t i = 0; i < kInitialRows; ++i) {
+      if (counts[i].load(std::memory_order_relaxed) == 1) ++exact_once;
+    }
+    EXPECT_EQ(exact_once, kInitialRows);
+    ASSERT_SUCCESS(scan.Reset(&rctx));
+    ASSERT_SUCCESS(pending.Abort());
+    ASSERT_SUCCESS(reader.Abort());
+  }
+
+  // Concurrent multi-worker stress across clean append-only snapshots
+  // (including mid-block cursor == 1024 on 1024-row batches).
+  constexpr int kTrials = 10;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    ASSIGN_OR_ASSERT_FAIL(
+        std::unique_ptr<Database>, sdb,
+        Database::Create("p3a_lstable_stress_" + std::to_string(trial) + "_" +
+                         RandomString()));
+    const ScopeExit sclean([&] { sdb->DeleteAll(); });
+    constexpr size_t kBase = 1536;
+    Table stbl;
+    {
+      auto seed = sdb->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, created, sdb->CreateTable(seed, schema));
+      stbl = std::move(created);
+      for (size_t i = 0; i < kBase; ++i) {
+        ASSERT_SUCCESS(
+            stbl.Insert(seed.txn_, Row({Value(static_cast<int64_t>(i)),
+                                        Value(static_cast<int64_t>(i * 3))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(seed.PreCommit());
+    }
+    auto reader = sdb->BeginReadOnlyContext();
+    const auto store = BuildLSTableStore(reader.txn_, stbl);
+    ASSERT_NE(store, nullptr);
+    ASSERT_FALSE(store->is_block_lazy);
+    PipelineContext rctx(&reader, QueryMemoryGrant{}, kWorkers);
+    ParallelTableScanSource scan(&stbl, schema);
+    ASSERT_SUCCESS(scan.OpenParallel(&rctx, kWorkers));
+
+    std::vector<std::atomic<int>> counts(kBase);
+    for (auto& c : counts) c.store(0, std::memory_order_relaxed);
+    std::atomic<size_t> scan_errors{0};
+    std::atomic<size_t> bad_rows{0};
+    ASSERT_SUCCESS(RunParallelTasks(kWorkers + 1, [&](size_t tid) {
+      if (tid == kWorkers) {
+        for (int b = 0; b < 4; ++b) {
+          auto wctx = sdb->BeginContext();
+          for (int j = 0; j < 64; ++j) {
+            const int64_t k = static_cast<int64_t>(kBase) + b * 64 + j;
+            if (!stbl.Insert(wctx.txn_, Row({Value(k), Value(-1)}))
+                     .HasValue()) {
+              break;
+            }
+          }
+          (void)wctx.PreCommit();
+        }
+        return;
+      }
+      DataChunk batch;
+      for (;;) {
+        auto more =
+            TestNextChunkParallel(scan, &rctx, tid, &batch, kDefaultVectorSize);
+        if (!more.HasValue()) {
+          scan_errors.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        if (!more.Value()) break;
+        for (size_t r = 0; r < batch.Size(); ++r) {
+          const int64_t k = batch.RowAt(r)[0].AsInt64();
+          const int64_t v = batch.RowAt(r)[1].AsInt64();
+          if (k < 0 || static_cast<size_t>(k) >= kBase || v != k * 3) {
+            bad_rows.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          counts[static_cast<size_t>(k)].fetch_add(1,
+                                                   std::memory_order_relaxed);
+        }
+      }
+    }));
+
+    EXPECT_EQ(scan_errors.load(), 0U);
+    EXPECT_EQ(bad_rows.load(), 0U);
+    size_t exact = 0;
+    for (size_t i = 0; i < kBase; ++i) {
+      if (counts[i].load(std::memory_order_relaxed) == 1) ++exact;
+    }
+    EXPECT_EQ(exact, kBase);
+    ASSERT_SUCCESS(scan.Reset(&rctx));
+    ASSERT_SUCCESS(reader.Abort());
+  }
+
+  // Sliced single-block eager LSTable scan (!lstable_slices_.empty(),
+  // n_blocks < 64 && total_rows >= 32768) survives concurrent commits across
+  // both started and unstarted workers.
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        std::unique_ptr<Database>, ldb,
+        Database::Create("p3a_lstable_sliced_" + RandomString()));
+    const ScopeExit lclean([&] { ldb->DeleteAll(); });
+    const Schema key_schema("s", {Column("k", ValueType::kInt64)});
+    constexpr size_t kSliceRows = 32768;
+    {
+      auto seed = ldb->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, st, ldb->CreateTable(seed, key_schema));
+      for (size_t i = 0; i < kSliceRows; ++i) {
+        ASSERT_SUCCESS(
+            st.Insert(seed.txn_, Row({Value(static_cast<int64_t>(i))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(seed.PreCommit());
+    }
+    {
+      auto compact = ldb->BeginContext();
+      ASSERT_SUCCESS(ldb->CompactTableToTlcs(compact, "s"));
+      ASSERT_SUCCESS(compact.PreCommit());
+    }
+    auto reader = ldb->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, st, ldb->GetTable(reader, "s"));
+    const auto store =
+        GetOrBuildLSTableStore(reader.txn_, st, /*allow_lazy_build=*/true,
+                               /*projection=*/nullptr,
+                               /*allow_block_lazy=*/false);
+    ASSERT_NE(store, nullptr);
+    ASSERT_FALSE(store->is_block_lazy);
+    ASSERT_LT(store->blocks.size(), 64U);
+    PipelineContext rctx(&reader, QueryMemoryGrant{}, kWorkers);
+    ParallelTableScanSource scan(&st, key_schema);
+    ASSERT_SUCCESS(scan.OpenParallel(&rctx, kWorkers));
+
+    std::vector<std::atomic<int>> counts(kSliceRows);
+    for (auto& c : counts) c.store(0, std::memory_order_relaxed);
+    DataChunk first_batch;
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, got_first,
+        TestNextChunkParallel(scan, &rctx, 0, &first_batch, 16));
+    ASSERT_TRUE(got_first);
+    for (size_t r = 0; r < first_batch.Size(); ++r) {
+      const int64_t k = first_batch.RowAt(r)[0].AsInt64();
+      ASSERT_GE(k, 0);
+      ASSERT_LT(static_cast<size_t>(k), kSliceRows);
+      counts[static_cast<size_t>(k)].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    auto writer = ldb->BeginContext();
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(
+          st.Insert(writer.txn_,
+                    Row({Value(static_cast<int64_t>(kSliceRows) + i)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    std::atomic<size_t> errors{0};
+    std::atomic<size_t> bad{0};
+    ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) {
+      DataChunk batch;
+      for (;;) {
+        auto more =
+            TestNextChunkParallel(scan, &rctx, wid, &batch, kDefaultVectorSize);
+        if (!more.HasValue()) {
+          errors.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        if (!more.Value()) break;
+        for (size_t r = 0; r < batch.Size(); ++r) {
+          const int64_t k = batch.RowAt(r)[0].AsInt64();
+          if (k < 0 || static_cast<size_t>(k) >= kSliceRows) {
+            bad.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          counts[static_cast<size_t>(k)].fetch_add(1,
+                                                   std::memory_order_relaxed);
+        }
+      }
+    }));
+
+    EXPECT_EQ(errors.load(), 0U);
+    EXPECT_EQ(bad.load(), 0U);
+    size_t exact_once = 0;
+    for (size_t i = 0; i < kSliceRows; ++i) {
+      if (counts[i].load(std::memory_order_relaxed) == 1) ++exact_once;
+    }
+    EXPECT_EQ(exact_once, kSliceRows);
+    ASSERT_SUCCESS(scan.Reset(&rctx));
+    ASSERT_SUCCESS(reader.Abort());
+  }
+}
+
+TEST(PipelineP3aTest,
+     ParallelLSTableScanRejectsInvalidContinuationAndGuardsDdl) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  constexpr size_t kRows = 256;
+
+  auto make_db = [&](const std::string& tag, std::unique_ptr<Database>* db_out,
+                     Table* tbl_out) {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(tag + "_" + RandomString()));
+    auto seed = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(seed, schema));
+    for (size_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(seed.txn_, Row({Value(static_cast<int64_t>(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(seed.PreCommit());
+    *db_out = std::move(db);
+    *tbl_out = std::move(tbl);
+  };
+
+  // Read-write transaction with own write mid-block stays fail-closed.
+  {
+    std::unique_ptr<Database> db;
+    Table tbl;
+    make_db("p3a_lstable_rw_own", &db, &tbl);
+    ASSERT_NE(db, nullptr);
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    auto rw = db->BeginContext();
+    ASSERT_NE(BuildLSTableStore(rw.txn_, tbl), nullptr);
+    PipelineContext ctx(&rw, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource scan(&tbl, schema);
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
+    DataChunk batch;
+    ASSIGN_OR_ASSERT_FAIL(bool, first,
+                          TestNextChunkParallel(scan, &ctx, 0, &batch, 7));
+    ASSERT_TRUE(first);
+    ASSERT_EQ(batch.Size(), 7U);
+
+    ASSERT_SUCCESS(
+        tbl.Insert(rw.txn_, Row({Value(int64_t{9999})})).GetStatus());
+    EXPECT_EQ(
+        TestNextChunkParallel(scan, &ctx, 0, &batch, 7).GetStatus().GetCode(),
+        StatusCode::kConflicts);
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+    ASSERT_SUCCESS(rw.Abort());
+  }
+
+  // Read-write transaction with foreign write mid-block also stays fail-closed
+  // because TransactionWriteSet::empty() is non-atomic.
+  {
+    std::unique_ptr<Database> db;
+    Table tbl;
+    make_db("p3a_lstable_rw_foreign", &db, &tbl);
+    ASSERT_NE(db, nullptr);
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    auto rw = db->BeginContext();
+    ASSERT_NE(BuildLSTableStore(rw.txn_, tbl), nullptr);
+    PipelineContext ctx(&rw, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource scan(&tbl, schema);
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
+    DataChunk batch;
+    ASSIGN_OR_ASSERT_FAIL(bool, first,
+                          TestNextChunkParallel(scan, &ctx, 0, &batch, 7));
+    ASSERT_TRUE(first);
+
+    auto writer = db->BeginContext();
+    ASSERT_SUCCESS(
+        tbl.Insert(writer.txn_, Row({Value(int64_t{9999})})).GetStatus());
+    ASSERT_SUCCESS(writer.PreCommit());
+    EXPECT_EQ(
+        TestNextChunkParallel(scan, &ctx, 0, &batch, 7).GetStatus().GetCode(),
+        StatusCode::kConflicts);
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+    ASSERT_SUCCESS(rw.Abort());
+  }
+
+  // Swapped or finished read-only transaction fails closed after a write.
+  {
+    std::unique_ptr<Database> db;
+    Table tbl;
+    make_db("p3a_lstable_ro_badtxn", &db, &tbl);
+    ASSERT_NE(db, nullptr);
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    auto ro1 = db->BeginReadOnlyContext();
+    auto ro2 = db->BeginReadOnlyContext();
+    ASSERT_NE(BuildLSTableStore(ro1.txn_, tbl), nullptr);
+    PipelineContext ctx1(&ro1, QueryMemoryGrant{}, 1);
+    PipelineContext ctx2(&ro2, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource scan(&tbl, schema);
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx1, 1));
+    DataChunk batch;
+    ASSIGN_OR_ASSERT_FAIL(bool, first,
+                          TestNextChunkParallel(scan, &ctx1, 0, &batch, 7));
+    ASSERT_TRUE(first);
+
+    auto writer = db->BeginContext();
+    ASSERT_SUCCESS(
+        tbl.Insert(writer.txn_, Row({Value(int64_t{9999})})).GetStatus());
+    ASSERT_SUCCESS(writer.PreCommit());
+    EXPECT_EQ(
+        TestNextChunkParallel(scan, &ctx2, 0, &batch, 7).GetStatus().GetCode(),
+        StatusCode::kConflicts);
+
+    ASSERT_SUCCESS(ro1.Abort());
+    EXPECT_EQ(
+        TestNextChunkParallel(scan, &ctx1, 0, &batch, 7).GetStatus().GetCode(),
+        StatusCode::kConflicts);
+    ASSERT_SUCCESS(scan.Reset(&ctx1));
+    ASSERT_SUCCESS(ro2.Abort());
+  }
+
+  // TableLease blocks DROP TABLE quiescence until the scan resets; same-txn
+  // DROP fails with kConflicts.
+  {
+    std::unique_ptr<Database> db;
+    Table tbl;
+    make_db("p3a_lstable_drop", &db, &tbl);
+    ASSERT_NE(db, nullptr);
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_NE(BuildLSTableStore(ro.txn_, tbl), nullptr);
+    PipelineContext ctx(&ro, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource scan(&tbl, schema);
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
+    DataChunk batch;
+    ASSIGN_OR_ASSERT_FAIL(bool, first,
+                          TestNextChunkParallel(scan, &ctx, 0, &batch, 7));
+    ASSERT_TRUE(first);
+
+    auto dropper = db->BeginContext();
+    const auto inc = tbl.IncarnationState();
+    ASSERT_NE(inc, nullptr);
+    EXPECT_FALSE(inc->WaitForQuiescence(dropper.txn_.ID(),
+                                        /*non_blocking=*/true));
+    ASSERT_TRUE(inc->BeginDrop(dropper.txn_.ID()));
+    size_t seen = batch.Size();
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            TestNextChunkParallel(scan, &ctx, 0, &batch, 37));
+      if (!more) break;
+      seen += batch.Size();
+    }
+    EXPECT_EQ(seen, kRows);
+    inc->AbortDrop();
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+    ASSERT_SUCCESS(ro.Abort());
+
+    auto same_txn = db->BeginContext();
+    PipelineContext same_ctx(&same_txn, QueryMemoryGrant{}, 1);
+    ASSERT_SUCCESS(scan.OpenParallel(&same_ctx, 1));
+    EXPECT_EQ(db->DropTable(same_txn, "t").GetCode(), StatusCode::kConflicts);
+    ASSERT_SUCCESS(scan.Reset(&same_ctx));
+    ASSERT_SUCCESS(same_txn.Abort());
+
+    ASSERT_SUCCESS(db->DropTable(dropper, "t"));
+    ASSERT_SUCCESS(dropper.PreCommit());
+  }
+
+  // Concurrent TRUNCATE TABLE (DELETE all rows) commits cleanly while a
+  // read-only scan still finishes its exact pinned snapshot.
+  {
+    std::unique_ptr<Database> db;
+    Table tbl;
+    make_db("p3a_lstable_truncate", &db, &tbl);
+    ASSERT_NE(db, nullptr);
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_NE(BuildLSTableStore(ro.txn_, tbl), nullptr);
+    PipelineContext ctx(&ro, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource scan(&tbl, schema);
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
+    DataChunk batch;
+    ASSIGN_OR_ASSERT_FAIL(bool, first,
+                          TestNextChunkParallel(scan, &ctx, 0, &batch, 7));
+    ASSERT_TRUE(first);
+    size_t seen = batch.Size();
+
+    SqlEngine engine(*db);
+    auto trunc = db->BeginContext();
+    auto trunc_res = engine.Execute(trunc, "TRUNCATE TABLE t");
+    ASSERT_TRUE(trunc_res.HasValue()) << engine.LastError();
+    trunc_res.Value().Drain();
+    ASSERT_SUCCESS(trunc.PreCommit());
+
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            TestNextChunkParallel(scan, &ctx, 0, &batch, 37));
+      if (!more) break;
+      seen += batch.Size();
+    }
+    EXPECT_EQ(seen, kRows);
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+    ASSERT_SUCCESS(ro.Abort());
+
+    auto after = db->BeginReadOnlyContext();
+    auto check_res = engine.Execute(after, "SELECT COUNT(*) FROM t");
+    ASSERT_TRUE(check_res.HasValue()) << engine.LastError();
+    const std::vector<Row> rows = check_res.Value().Collect();
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{0}));
+    ASSERT_SUCCESS(after.Abort());
   }
 }
 

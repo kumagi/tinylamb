@@ -10092,15 +10092,22 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
     BlockState state = BlockState::kUnsafe;
     if (global) {
       state = EnsureLSTableBlock(&w, nullptr, use_parachute);
-    } else if (w.lstable_started && txn.IsReadOnly() && !txn.IsFailed() &&
-               !txn.IsFinished() && txn.IsManagerAttached() &&
-               txn.ID() == lease_owner_ &&
+    } else if (txn.IsReadOnly() && !txn.IsFailed() && !txn.IsFinished() &&
+               txn.IsManagerAttached() && txn.ID() == lease_owner_ &&
                txn.SnapshotTimestamp() == lstable_snapshot_ts_ &&
                table_lease_ && table_lease_->Valid() &&
-               !table_->RowsRewrittenInPlace() &&
-               lstable_snapshot_.MatchesLayout(*table_) &&
+               !lstable_store_->is_block_lazy &&
+               lstable_store_->uncommitted_owner_txn == 0 &&
                SnapshotOf(*lstable_store_) == lstable_snapshot_) {
-      state = EnsureLSTableBlock(&w, &txn);
+      // OpenParallel certified AllVisible for this immutable, eager store while
+      // txn pinned its snapshot in active_snapshots_ and held table_lease_. Any
+      // concurrent writer commits strictly after lstable_snapshot_ts_ and
+      // cannot mutate this store or become visible to txn (matching
+      // FullScanIterator::CheckLSTableResume). Keep use_parachute = false when
+      // !global. Read-write transactions stay on the fallback/conflict path
+      // below because TransactionWriteSet::empty() is non-atomic and own writes
+      // remain immediately visible.
+      state = EnsureLSTableBlock(&w, nullptr, /*use_parachute=*/false);
     }
     if (state == BlockState::kEnd) {
       w.eof = true;
@@ -10357,8 +10364,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
     });
     bool reached_end = false;
     while (typed_writer.Size() < decode_cap) {
-      // With only a page-local proof, re-enter the guard before crossing
-      // the page boundary.
+      // Without the global proof, re-enter the snapshot and lease guard before
+      // crossing a block boundary.
       if (!w.has_lstable_block) {
         if (!global) {
           break;
