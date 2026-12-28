@@ -7100,6 +7100,7 @@ TEST(CascadesTest, LogicalPropertiesAggregationColumnIdAndOrderDfsa) {
   EXPECT_EQ(r_k[2][0], Value(int64_t{2}));
   EXPECT_EQ(r_k[2][1], Value(int64_t{100}));
   ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
 }
 
 TEST(CascadesTest, LogicalPropertiesJoinFdAndCkPropagationAndOrderDfsa) {
@@ -8662,7 +8663,83 @@ TEST(CascadesTest, CteSpoolAndJoinSideRowBytesUseMeasuredEstimatePlanRowBytes) {
   EXPECT_EQ(probe_left_limit_hint(join_rc), std::numeric_limits<size_t>::max());
 
   ASSERT_SUCCESS(ctx.Abort());
-  db->DeleteAll();
+}
+
+TEST(CascadesTest, TemplateMultiplierClampsToLiveRows) {
+  const std::string db_name = "tmpl_live_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const Schema sc("TmplT", {Column("id", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 1; i <= 100; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 10)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "TmplT"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("TmplT"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, base_st,
+                        ctx.GetStats("TmplT"));
+  const uint64_t ep = ctx.TableLayoutEpoch(*tbl);
+  const feedback::RelationInstance inst{
+      .alias = "TmplT", .physical_table = "TmplT", .layout_generation = ep};
+  const Expression pred_train = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("TmplT", "v")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+  const Expression pred_probe = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("TmplT", "v")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{2})));
+  const std::vector<feedback::RelationInstance> insts{inst};
+  const std::vector<Expression> train_preds{pred_train};
+  const auto tk = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), insts, train_preds);
+  ASSERT_TRUE(tk.has_value());
+  feedback::CeFeedbackCache cache;
+  for (int i = 0; i < 8; ++i) {
+    cache.RecordTemplate(*tk, 1.0, 100.0);
+  }
+
+  auto run_est = [&](const std::shared_ptr<TableStatistics>& st) -> double {
+    Memo m;
+    const GroupId g = m.Build({"TmplT"});
+    (void)m.MergeScanFilter(g, pred_probe);
+    RuleContext rc;
+    rc.tables["TmplT"] = tbl;
+    rc.statistics["TmplT"] = st;
+    rc.transaction = &ctx;
+    rc.ce_feedback = &cache;
+    const RuleSet empty_rules;
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best =
+        eng.Optimize(g, PhysicalProperties{}, DefaultImplementationRules(), rc);
+    EXPECT_TRUE(best.has_value());
+    return best ? best->estimated_rows : -1.0;
+  };
+
+  auto grown_st = std::make_shared<TableStatistics>(*base_st);
+  grown_st->SetModificationCount(50);
+  grown_st->SetDeletedModificationCount(0);
+  auto shrunk_st = std::make_shared<TableStatistics>(*base_st);
+  shrunk_st->SetModificationCount(60);
+  shrunk_st->SetDeletedModificationCount(60);
+
+  const double base_est = run_est(base_st);
+  const double grown_est = run_est(grown_st);
+  const double shrunk_est = run_est(shrunk_st);
+  EXPECT_DOUBLE_EQ(base_est, 100.0);
+  EXPECT_DOUBLE_EQ(grown_est, 150.0);
+  EXPECT_DOUBLE_EQ(shrunk_est, 40.0);
+
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 }  // namespace tinylamb::cascades

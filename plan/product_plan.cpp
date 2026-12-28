@@ -1112,7 +1112,7 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, const Table& right_tbl,
           IndexKeysCovered(idx, right_tbl.GetSchema(), right_cols_)),
       output_schema_(std::move(declared_output)),
       out_rows_(EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                      right_ts_->Rows(), estimated_rows)) {
+                                      right_ts_->LiveRows(), estimated_rows)) {
   DeriveLookupSeek();
 }
 

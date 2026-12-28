@@ -242,7 +242,9 @@ SkipScanDistinctPlan::SkipScanDistinctPlan(
       ascending_(ascending),
       select_items_(std::move(select_items)),
       output_schema_(std::move(output_schema)) {}
-size_t SkipScanDistinctPlan::AccessRowCount() const { return stats_.Rows(); }
+size_t SkipScanDistinctPlan::AccessRowCount() const {
+  return stats_.LiveRows();
+}
 size_t SkipScanDistinctPlan::EmitRowCount() const {
   return EstimateDistinctRowCount(stats_, select_items_.size());
 }

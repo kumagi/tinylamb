@@ -691,7 +691,7 @@ bool ProvenBySnapshot(const Table& outer, int o_off, std::string_view o_phys,
                 << st.GetStatus().GetMessage();
       return kMaxProofRows + 1;
     }
-    return st.Value()->Rows();
+    return st.Value()->LiveRows();
   };
   const size_t a = rows_of(o_phys), b = rows_of(i_phys);
   if (a > kMaxProofRows || b > kMaxProofRows - a) {
@@ -3659,7 +3659,7 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     out.unique = is_single_unique(rel, tsc, *out.meta);
     if (const auto sit = rctx.statistics.find(rel);
         sit != rctx.statistics.end() && sit->second != nullptr) {
-      out.base_r = std::max(1.0, static_cast<double>(sit->second->Rows()));
+      out.base_r = std::max(1.0, static_cast<double>(sit->second->LiveRows()));
       if (static_cast<size_t>(off) < sit->second->Columns()) {
         const ColumnStats& cs = sit->second->Column(static_cast<size_t>(off));
         if (cs.IsMeasured()) {
@@ -8360,9 +8360,10 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   std::unordered_map<Str, double> rel_rows;
   std::unordered_map<Str, double> unfiltered_rows;
   for (const auto& [rel, st] : rctx.statistics) {
+    const size_t live_rows = st->LiveRows();
     const double base_rows =
-        (st->IsMeasured() || st->Rows() > 0)
-            ? static_cast<double>(st->Rows())
+        (st->IsMeasured() || live_rows > 0)
+            ? static_cast<double>(live_rows)
             : static_cast<double>(plan_detail::EstimateUnmeasuredTableRows(
                   *rctx.tables.at(rel)));
     unfiltered_rows.emplace(rel, base_rows);
@@ -9538,10 +9539,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         local.push_back(env);
       }
     }
-    const double base_rows = static_cast<double>(st->Rows());
+    const double base_rows = static_cast<double>(st->LiveRows());
     unfiltered_rows.emplace(rel, base_rows);
-    rel_rows.emplace(
-        rel, base_rows * st->EstimateSelectivity(sc, CombineConjuncts(local)));
+    rel_rows.emplace(rel, local.empty()
+                              ? base_rows
+                              : plan_detail::EstimateLiveFilteredRows(
+                                    *st, sc, CombineConjuncts(local)));
   }
   std::unordered_map<Str, double> col_ndvs = CollectMeasuredColumnNdvs(rctx);
   memo.SetRelationRows(std::move(rel_rows));
@@ -10299,11 +10302,16 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
             for (const Expr& ic : spec.inner_conjs) {
               rw_inner.push_back(rewrite_inner_cols(ic, inner_only_col_map));
             }
-            double est = static_cast<double>(st->Rows());
+            const size_t live_rows = st->LiveRows();
+            double est = static_cast<double>(live_rows);
             if (!rw_inner.empty()) {
               const Schema rel_sc = BuildRelSchema(tsc, sub_rel, true, nullptr);
-              est =
-                  static_cast<double>(st->Filter(rel_sc, And(rw_inner)).Rows());
+              const Expr inner_pred = And(rw_inner);
+              est = live_rows == st->Rows()
+                        ? static_cast<double>(
+                              st->Filter(rel_sc, inner_pred).Rows())
+                        : plan_detail::EstimateLiveFilteredRows(*st, rel_sc,
+                                                                inner_pred);
             }
             prepared.push_back(PreparedDecorr{
                 .spec = std::move(spec),

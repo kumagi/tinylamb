@@ -20155,6 +20155,9 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
 }
 
 TableStatistics TableStatistics::ScaleToRows(size_t rows) const {
+  if (row_count_ == 0 && is_measured_ && rows > 0) {
+    return ScaleCardinality(rows, /*is_subset=*/false);
+  }
   TableStatistics result(*this);
   const double mult = row_count_ == 0 ? 0 : Dbl(rows) / Dbl(row_count_);
   result.row_count_ = rows;
@@ -20179,6 +20182,18 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows,
                                                   bool is_subset) const {
   TableStatistics result(Schema("", {}));
   result.row_count_ = rows;
+  if (row_count_ == 0 && is_measured_ && rows > 0) {
+    result.stats_->reserve(stats_->size());
+    for (const ColumnStats& s : *stats_) {
+      ColumnStats unmeasured(s.type_);
+      unmeasured.is_unsigned_ = s.is_unsigned_;
+      unmeasured.is_json_ = s.is_json_;
+      unmeasured.is_bool_ = s.is_bool_;
+      unmeasured.collation_ = s.collation_;
+      result.stats_->push_back(std::move(unmeasured));
+    }
+    return result;
+  }
   result.is_measured_ = is_measured_;
   result.is_sampled_ = is_sampled_;
   result.sample_rate_ = sample_rate_;

@@ -112,6 +112,46 @@ template <typename Lookup>
 // table, shared by ProductPlan::BuildRows, BuildFullScanAlt, and
 // EstimateLogicalLeafCardinality so unmeasured tables are not priced as empty.
 [[nodiscard]] size_t EstimateUnmeasuredTableRows(const Table& table);
+
+// Estimates rows surviving `pred` against `st.LiveRows()` without
+// double-scaling out-of-range (OOR) extrapolation terms (which
+// `EstimateSelectivity` already scales by `OorModificationCount()` relative to
+// `Rows()`).
+[[nodiscard]] inline double EstimateLiveFilteredRows(const TableStatistics& st,
+                                                     const Schema& sc,
+                                                     const Expression& pred) {
+  const size_t base = st.Rows();
+  const size_t live = st.LiveRows();
+  if (live == 0) {
+    return 0.0;
+  }
+  const double dlive = static_cast<double>(live);
+  if (!pred) {
+    return dlive;
+  }
+  const double raw_sel = st.EstimateSelectivity(sc, pred);
+  if (!(raw_sel > 0.0) || !std::isfinite(raw_sel)) {
+    return 0.0;
+  }
+  const double sel = std::min(1.0, raw_sel);
+  if (live == base || base == 0 || st.OorModificationCount() == 0) {
+    return std::clamp(dlive * sel, 0.0, dlive);
+  }
+  // Keep `ModificationCount()` unchanged while zeroing `OorModificationCount()`
+  // so exact full-sample guards in `EstimateSelectivity` stay identical.
+  TableStatistics no_oor = st;
+  no_oor.SetDeletedModificationCount(st.ModificationCount());
+  const double raw_no_oor = no_oor.EstimateSelectivity(sc, pred);
+  const double sel_no_oor = (raw_no_oor > 0.0 && std::isfinite(raw_no_oor))
+                                ? std::min(1.0, raw_no_oor)
+                                : 0.0;
+  if (sel > sel_no_oor + 1e-12) {
+    return std::clamp(
+        std::max(static_cast<double>(base) * sel, dlive * sel_no_oor), 0.0,
+        dlive);
+  }
+  return std::clamp(dlive * sel, 0.0, dlive);
+}
 // Remaps `src` functional dependencies through a projection where
 // `out_to_src[i]` is the passthrough source column index for output slot `i`,
 // or -1 when slot `i` is computed/non-passthrough. Drops any FD referencing a

@@ -2761,6 +2761,63 @@ TEST(TableStatisticsLiveRowsTest,
   EXPECT_FALSE(empty_recv.UnanalyzedDeltaUpper().has_value());
 }
 
+TEST(TableStatisticsLiveRowsTest,
+     ScalingEmptyMeasuredUpResetsColumnsToUnmeasured) {
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  Column s_col("s", ValueType::kVarChar);
+  s_col.SetCollation(1);
+  const Schema sc("empty_t", {u_col, s_col});
+  const Expression eq_u =
+      BinaryExpressionExp(ColumnValueExp("u"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{7})));
+  const TableStatistics unmeasured_50 = TableStatistics(sc).ScaleToRows(50);
+
+  ColumnStats m_u = ColumnStats::FromRawParts(
+      ValueType::kInt64, 0, 0, 0, {}, {}, {}, {}, 0.0, 0.0, 0.0, 8.0, 0,
+      /*norms_exact_upper=*/true, /*is_measured=*/true);
+  m_u.SetTypeFlags(/*is_unsigned=*/true, /*is_json=*/false, /*is_bool=*/false);
+  ColumnStats m_s = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 0, 0, 0, {}, {}, {}, {}, 0.0, 0.0, 0.0, 0.0, 1,
+      /*norms_exact_upper=*/true, /*is_measured=*/true);
+  TableStatistics empty_measured(sc);
+  empty_measured.Assign(0, {m_u, m_s}, 3, true);
+  empty_measured.SetModificationCount(50);
+
+  const TableStatistics still_empty_card =
+      empty_measured.ScaleCardinality(0, /*is_subset=*/true);
+  EXPECT_EQ(still_empty_card.Rows(), 0U);
+  EXPECT_TRUE(still_empty_card.IsMeasured());
+  EXPECT_FALSE(still_empty_card.Column(0).Unmeasured());
+  EXPECT_DOUBLE_EQ(still_empty_card.EstimateSelectivity(sc, eq_u), 0.0);
+
+  const TableStatistics still_empty_rows = empty_measured.ScaleToRows(0);
+  EXPECT_EQ(still_empty_rows.Rows(), 0U);
+  EXPECT_TRUE(still_empty_rows.IsMeasured());
+  EXPECT_FALSE(still_empty_rows.Column(0).Unmeasured());
+
+  for (const TableStatistics& grown :
+       {empty_measured.ScaleCardinality(50, /*is_subset=*/false),
+        empty_measured.ScaleCardinality(50, /*is_subset=*/true),
+        empty_measured.ScaleToRows(50)}) {
+    EXPECT_EQ(grown.Rows(), 50U);
+    EXPECT_EQ(grown.LiveRows(), 50U);
+    EXPECT_FALSE(grown.IsMeasured());
+    EXPECT_EQ(grown.LayoutGeneration(), 0U);
+    EXPECT_EQ(grown.ModificationCount(), 0U);
+    EXPECT_EQ(grown.DeletedModificationCount(), 0U);
+    ASSERT_EQ(grown.Columns(), 2U);
+    EXPECT_TRUE(grown.Column(0).Unmeasured());
+    EXPECT_TRUE(grown.Column(1).Unmeasured());
+    EXPECT_TRUE(grown.Column(0).IsUnsigned());
+    EXPECT_EQ(grown.Column(1).CollationId(), 1U);
+    EXPECT_FALSE(grown.Column(0).NormsExactUpper());
+    const double sel = grown.EstimateSelectivity(sc, eq_u);
+    EXPECT_GT(sel, 0.0);
+    EXPECT_DOUBLE_EQ(sel, unmeasured_50.EstimateSelectivity(sc, eq_u));
+  }
+}
+
 TEST(TableStatisticsCeTest, ColLessThanColUsesHistogramAndMcvOverMinMax) {
   const Schema sc("pairs", {Column("a", ValueType::kInt64),
                             Column("b", ValueType::kInt64)});

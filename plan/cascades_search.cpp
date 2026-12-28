@@ -8052,9 +8052,11 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           if (mg.relations.size() == 1) {
             if (const auto sit = ctx.statistics.find(mg.relations[0]);
                 sit != ctx.statistics.end() && sit->second != nullptr &&
-                sit->second->IsMeasured() && sit->second->Rows() > 0) {
-              scaled =
-                  std::min(scaled, static_cast<double>(sit->second->Rows()));
+                sit->second->IsMeasured()) {
+              const size_t live_rows = sit->second->LiveRows();
+              if (live_rows > 0) {
+                scaled = std::min(scaled, static_cast<double>(live_rows));
+              }
             }
           }
           leaf_gc->rows = scaled;

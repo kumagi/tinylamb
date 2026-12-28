@@ -66,6 +66,7 @@
 #include "plan/optimizer_test.hpp"
 #include "plan/output_statistics.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
+#include "plan/vector_search_plan.hpp"
 #include "product_plan.hpp"
 #include "projection_plan.hpp"
 #include "selection_plan.hpp"
@@ -79,6 +80,7 @@
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
+#include "type/vector.hpp"
 #include "values_plan.hpp"
 
 namespace tinylamb {
@@ -3874,6 +3876,128 @@ TEST_F(PlanTest, SetOperationPlanMultiColumnHllOverlapAndDifference) {
   EXPECT_EQ(
       SetOperationPlan({p1, pd1}, SetOperationKind::kExcept).EmitRowCount(),
       50U);
+}
+
+TEST_F(PlanTest, LiveRowsWiringForRemainingPlansAndFilteredEstimate) {
+  Column vec_col("emb", ValueType::kBytes);
+  vec_col.SetVectorDimension(2);
+  std::string vec_payload;
+  ASSERT_SUCCESS(
+      EncodeVectorPayload(std::vector<float>{1.0F, 0.0F}, &vec_payload));
+  const Value q_vec = Value::VectorFromPayload(vec_payload);
+  const Schema sc("LiveTbl", {Column("k", ValueType::kInt64),
+                              Column("v", ValueType::kInt64), vec_col});
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(ctx, sc));
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "LiveTbl", IndexSchema("idx_k", {0}, {}, IndexMode::kUnique)));
+    for (int64_t i = 1; i <= 100; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 10), q_vec}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(ctx, "LiveTbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("LiveTbl"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, base_st,
+                        ctx.GetStats("LiveTbl"));
+  ASSERT_EQ(tbl->IndexCount(), 1U);
+  const Index& idx = tbl->GetIndex(0);
+
+  TableStatistics grown = *base_st;
+  grown.SetModificationCount(400);
+  grown.SetDeletedModificationCount(0);
+  ASSERT_EQ(grown.Rows(), 100U);
+  ASSERT_EQ(grown.LiveRows(), 500U);
+
+  TableStatistics shrunk = *base_st;
+  shrunk.SetModificationCount(80);
+  shrunk.SetDeletedModificationCount(80);
+  ASSERT_EQ(shrunk.LiveRows(), 20U);
+
+  const Schema k_sc("LiveTbl", {Column("k", ValueType::kInt64)});
+  const std::vector<NamedExpression> k_items{
+      NamedExpression("k", ColumnValueExp("k"))};
+  SkipScanDistinctPlan ss_grown(*tbl, idx, grown, true, k_items, k_sc);
+  SkipScanDistinctPlan ss_shrunk(*tbl, idx, shrunk, true, k_items, k_sc);
+  EXPECT_EQ(ss_grown.AccessRowCount(), 500U);
+  EXPECT_EQ(ss_shrunk.AccessRowCount(), 20U);
+
+  const Plan left_1000 = std::make_shared<FullScanPlan>(
+      *tbl, TableStatistics(sc).ScaleToRows(1000));
+  ProductPlan idx_join_shrunk(left_1000, {ColumnName("k")}, *tbl, idx,
+                              {ColumnName("k")}, shrunk);
+  ProductPlan idx_join_grown(left_1000, {ColumnName("k")}, *tbl, idx,
+                             {ColumnName("k")}, grown);
+  EXPECT_LT(idx_join_shrunk.EmitRowCount(), idx_join_grown.EmitRowCount());
+
+  Column rvec_col("remb", ValueType::kBytes);
+  rvec_col.SetVectorDimension(2);
+  const Schema lmj_out("lmj_out", {Column("lk", ValueType::kInt64),
+                                   Column("lv", ValueType::kInt64), vec_col,
+                                   Column("rv", ValueType::kInt64), rvec_col});
+  LateMaterializationJoinPlan lmj_grown(left_1000, {ColumnName("k")}, *tbl, idx,
+                                        {ColumnName("k")}, grown, nullptr,
+                                        lmj_out, {1, 2}, true);
+  LateMaterializationJoinPlan lmj_base(left_1000, {ColumnName("k")}, *tbl, idx,
+                                       {ColumnName("k")}, *base_st, nullptr,
+                                       lmj_out, {1, 2}, true);
+  EXPECT_GT(lmj_grown.AccessRowCount(), lmj_base.AccessRowCount());
+  EXPECT_GE(lmj_grown.EmitRowCount(), lmj_base.EmitRowCount());
+
+  const Expression oor_pred =
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{100})));
+  const Expression in_range_pred =
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{3})));
+  const double oor_sel = grown.EstimateSelectivity(sc, oor_pred);
+  ASSERT_GT(oor_sel, 0.0);
+  EXPECT_DOUBLE_EQ(plan_detail::EstimateLiveFilteredRows(grown, sc, oor_pred),
+                   static_cast<double>(grown.Rows()) * oor_sel);
+  EXPECT_DOUBLE_EQ(
+      plan_detail::EstimateLiveFilteredRows(grown, sc, in_range_pred),
+      static_cast<double>(grown.LiveRows()) *
+          grown.EstimateSelectivity(sc, in_range_pred));
+  EXPECT_DOUBLE_EQ(
+      plan_detail::EstimateLiveFilteredRows(shrunk, sc, in_range_pred),
+      static_cast<double>(shrunk.LiveRows()) *
+          shrunk.EstimateSelectivity(sc, in_range_pred));
+
+  VectorSearchPlan vs_oor(*tbl, grown, "LiveTbl", "vec_idx", "emb", 2, q_vec,
+                          /*top_k=*/1000, /*ef_search=*/1000, oor_pred);
+  EXPECT_EQ(vs_oor.EmitRowCount(),
+            static_cast<size_t>(
+                std::ceil(static_cast<double>(grown.Rows()) * oor_sel)));
+  EXPECT_EQ(vs_oor.AccessRowCount(), 500U);
+
+  TableStatistics empty_grown(sc);
+  empty_grown.Assign(
+      0,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kBytes, 0, 0, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 0.0, 0, false, true)},
+      1, true);
+  empty_grown.SetModificationCount(50);
+  VectorSearchPlan vs_empty(*tbl, empty_grown, "LiveTbl", "vec_idx", "emb", 2,
+                            q_vec, /*top_k=*/10, /*ef_search=*/16);
+  EXPECT_EQ(vs_empty.EmitRowCount(), 10U);
+  EXPECT_TRUE(vs_empty.GetStats().Column(0).Unmeasured());
+  EXPECT_TRUE(vs_empty.GetStats().Column(1).Unmeasured());
+  EXPECT_GT(vs_empty.GetStats().EstimateSelectivity(vs_empty.GetSchema(),
+                                                    in_range_pred),
+            0.0);
+
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 }  // namespace tinylamb
