@@ -2792,5 +2792,139 @@ TEST(LambSsaTest, E22PerFunctionUnswitchCapAndInvariantIdempotentCollapse) {
   }
 }
 
+TEST(LambSsaTest, E22PreservesWorkingSetAndPreLoweredRingMetadata) {
+  // 1) `rebuild_uses` keeps the producer of `working_set_bytes_val` alive.
+  {
+    LambSsaBuilder b("e22_ws_use", SsaType::I64(), "e22_ws_use");
+    const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+    const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+    const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                               .type = SsaType::Ptr(a_k),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                               .type = SsaType::Ptr(a_t),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_mask =
+        b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId p_ws =
+        b.AddParam(SsaParam{.name = "ws", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    // Pure loop whose only consumer is `lp.working_set_bytes_val`.
+    auto ws_lp = b.BeginLoop(SsaRegionKind::kLoopVec, "ws_calc", z,
+                             b.ConstI64(4), std::array{z}, 1);
+    const SsaValueId ws_val =
+        b.EndLoop(ws_lp, std::array{b.Add(ws_lp.carried[0], p_ws)})[0];
+
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "probe", z, p_n, std::array{z}, 1);
+    b.Program().regions[lp.region].working_set_bytes_val = ws_val;
+    b.Program().regions[lp.region].l3_per_core_bytes = 512ULL * 1024ULL;
+    const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+    const SsaValueId slot = b.And(b.HashInt64(k), p_mask);
+    const SsaValueId v = b.LoadAt(p_t, slot, SsaType::I64());
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], v)});
+    b.Return(out[0]);
+
+    LambSsaProgram prog = std::move(b).Finish();
+    LambSsaOptOptions opts;
+    opts.target_vec_lanes_64 = 1;
+    const auto st = OptimizeLambSsa(prog, opts);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().dead_regions_removed, 0U);
+    EXPECT_EQ(st.Value().regime_dispatches_inserted, 1U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+  }
+
+  // 2) `clone_region` copies `working_set_bytes_val`, `l3_per_core_bytes`, and
+  //    `pre_lowered_ring` across E22 loop unswitching.
+  auto make_unsw_meta = [](bool include_pre_lowered_ring) {
+    LambSsaBuilder b("e22_clone_meta", SsaType::I64(), "e22_cm");
+    const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+    const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+    const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                               .type = SsaType::Ptr(a_k),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                               .type = SsaType::Ptr(a_t),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_flag =
+        b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+    const SsaValueId p_mask =
+        b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId p_ws =
+        b.AddParam(SsaParam{.name = "ws", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    constexpr uint64_t kCustomL3 = 512ULL * 1024ULL;
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "meta", z, p_n, std::array{z}, 1);
+    b.Program().regions[lp.region].working_set_bytes_val = p_ws;
+    b.Program().regions[lp.region].l3_per_core_bytes = kCustomL3;
+    const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+    SsaValueId add_val = kInvalidSsaValue;
+    auto iff = b.BeginIf("mode", p_flag, std::array{SsaType::I64()});
+    const SsaValueId slot = b.And(b.HashInt64(k), p_mask);
+    const SsaValueId v = b.LoadAt(p_t, slot, SsaType::I64());
+    b.BeginElse(iff, std::array{v});
+    const SsaValueId v2 = b.LoadAt(p_t, b.And(k, p_mask), SsaType::I64());
+    add_val = b.EndIf(iff, std::array{v2})[0];
+    if (include_pre_lowered_ring) {
+      auto sm = b.BeginAmac("pre_ring", z, b.ConstI64(1), 8, 1, {});
+      b.Program().regions[sm.region].pre_lowered_ring = true;
+      b.EndAmac(sm, {});
+    }
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], add_val)});
+    b.Return(out[0]);
+    return std::move(b).Finish();
+  };
+
+  {
+    LambSsaProgram prog = make_unsw_meta(/*include_pre_lowered_ring=*/true);
+    LambSsaOptOptions opts;
+    opts.enable_micro_buffer = false;
+    opts.enable_amac_lower = false;
+    const auto st = OptimizeLambSsa(prog, opts);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().loop_unswitch, 1U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+    size_t meta_loops = 0;
+    size_t pre_rings = 0;
+    auto scan = [&](auto&& self, SsaRegionId rid) -> void {
+      const auto& reg = prog.regions[rid];
+      if (reg.tag == "meta" || reg.tag == "meta.uf") {
+        EXPECT_NE(reg.working_set_bytes_val, kInvalidSsaValue);
+        EXPECT_EQ(reg.l3_per_core_bytes, 512ULL * 1024ULL);
+        ++meta_loops;
+      }
+      if (reg.kind == SsaRegionKind::kLoopStateMachine) {
+        EXPECT_TRUE(reg.pre_lowered_ring);
+        ++pre_rings;
+      }
+      for (const SsaInstId iid : reg.insts) {
+        if (prog.insts[iid].op == SsaOp::kRegion) {
+          const SsaRegionId sub = prog.insts[iid].sub_region;
+          self(self, sub);
+          if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+              prog.regions[sub].else_region != kInvalidSsaRegion) {
+            self(self, prog.regions[sub].else_region);
+          }
+        }
+      }
+    };
+    scan(scan, prog.entry_region);
+    EXPECT_EQ(meta_loops, 2U);
+    EXPECT_EQ(pre_rings, 2U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

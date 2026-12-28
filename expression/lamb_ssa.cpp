@@ -2317,6 +2317,9 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
       if (reg.loop_begin != kInvalidSsaValue) bump(reg.loop_begin);
       if (reg.loop_end != kInvalidSsaValue) bump(reg.loop_end);
       if (reg.loop_step != kInvalidSsaValue) bump(reg.loop_step);
+      if (reg.working_set_bytes_val != kInvalidSsaValue) {
+        bump(reg.working_set_bytes_val);
+      }
       for (const SsaValueId c : reg.carried_inits) bump(c);
       for (const SsaInstId id : reg.insts) {
         const SsaInst& inst = prog.insts[id];
@@ -2498,10 +2501,13 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
     dst.loop_role = src.loop_role;
     dst.disable_vec_unroll = src.disable_vec_unroll;
     dst.nuw_step = src.nuw_step;
+    dst.pre_lowered_ring = src.pre_lowered_ring;
     dst.branch_hint = src.branch_hint;
     dst.loop_begin = remap_val(src.loop_begin);
     dst.loop_end = remap_val(src.loop_end);
     dst.loop_step = remap_val(src.loop_step);
+    dst.working_set_bytes_val = remap_val(src.working_set_bytes_val);
+    dst.l3_per_core_bytes = src.l3_per_core_bytes;
     dst.carried_inits.reserve(src.carried_inits.size());
     for (const SsaValueId c : src.carried_inits) {
       dst.carried_inits.push_back(remap_val(c));
