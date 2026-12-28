@@ -10062,7 +10062,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             return child_raw;
           }
           if (OneOf(e.operation, LO::kSelection, LO::kJoin, LO::kCrossJoin,
-                    LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin) &&
+                    LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin,
+                    LO::kAggregation) &&
               !f.kids.empty()) {
             bool any_diff = false;
             std::vector<BestPlan> raw_kids = f.kids;
@@ -10108,7 +10109,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                 ClampLogicalRows(raw_est.value_or(est_gc->rows), mg, false);
             if (const auto mult =
                     LookupExternalTemplateMultiplier(memo_, mg, ctx)) {
-              double scaled = est_gc->rows * *mult;
+              double scaled = raw_val * *mult;
               const auto valid_rows = [](double r) noexcept {
                 return std::isfinite(r) && r >= 0.0;
               };

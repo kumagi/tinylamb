@@ -9252,4 +9252,142 @@ TEST(CascadesTest, TemplateMultiplierClampsToLiveRows) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST(CascadesTest, TemplateFeedbackAppliesToRawRowsWithoutCompounding) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ce_raw_" + RandomString()));
+  const Schema asc(
+      "RawA", {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+               Column("v", ValueType::kInt64)});
+  const Schema bsc("RawB", {Column("id", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(ctx, asc).HasValue());
+    ASSERT_TRUE(db->CreateTable(ctx, bsc).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("RawA"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("RawB"));
+  const auto make_stats = [](const Schema& sc, size_t rows,
+                             const std::vector<size_t>& ndvs) {
+    std::vector<ColumnStats> cols;
+    cols.reserve(ndvs.size());
+    for (const size_t ndv : ndvs) {
+      cols.push_back(ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, ndv,
+                                               {}, {}, {}, {}, 0.0));
+    }
+    auto st = std::make_shared<TableStatistics>(sc);
+    st->Assign(rows, std::move(cols), 0, true);
+    return st;
+  };
+  RuleContext plain_rc;
+  plain_rc.transaction = &ctx;
+  plain_rc.tables = {{"a", ta}, {"b", tb}};
+  plain_rc.statistics = {{"a", make_stats(asc, 100000, {100000, 100000, 100})},
+                         {"b", make_stats(bsc, 100000, {100000})}};
+  const feedback::RelationInstance ia{
+      .alias = "a",
+      .physical_table = "RawA",
+      .layout_generation = ctx.TableLayoutEpoch(*ta)};
+  const feedback::RelationInstance ib{
+      .alias = "b",
+      .physical_table = "RawB",
+      .layout_generation = ctx.TableLayoutEpoch(*tb)};
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp("a.id"), BinaryOperation::kEquals, ColumnValueExp("b.id"));
+  const auto filter = [](int64_t v) { return EqExp("a.v", Value(v)); };
+  const auto spj_a =
+      feedback::FeedbackNode::Spj({ia}, std::vector<Expression>{filter(1)});
+  const std::vector<feedback::RelationInstance> scan_insts{ia};
+  const std::vector<Expression> scan_preds{filter(1)};
+  const auto scan_key = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), scan_insts, scan_preds);
+  const auto join_key = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_a,
+                                          feedback::FeedbackNode::Spj({ib}, {}),
+                                          {eq_ab}));
+  const auto agg_key = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.k")}));
+  ASSERT_TRUE(scan_key && join_key && agg_key);
+  const RuleSet empty_rules;
+
+  enum class Shape : uint8_t { kScan, kLeftJoin, kGroupBy };
+  struct Estimate {
+    double rows{-1.0};
+    double raw{-1.0};
+  };
+  const auto estimate = [&](Shape shape, int64_t literal,
+                            const feedback::CeFeedbackCache* cache) {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    m.SetTableSchemas({{"a", asc}, {"b", bsc}});
+    const GroupId ga = m.FindGroup({"a"});
+    EXPECT_TRUE(m.MergeScanFilter(ga, filter(literal)));
+    GroupId root = ga;
+    if (shape == Shape::kLeftJoin) {
+      root = m.EnsureDerivedGroup({"a", "b"}, "lj");
+      EXPECT_TRUE(m.AddExpression(
+          root, Memo::NewOuterJoin(ga, m.FindGroup({"b"}), eq_ab, 0)));
+    } else if (shape == Shape::kGroupBy) {
+      root = m.EnsureDerivedGroup({"a"}, "agg");
+      EXPECT_TRUE(m.AddExpression(
+          root, LogicalExpression{
+                    .operation = LogicalOperator::kAggregation,
+                    .children = {ga},
+                    .target_list = {NamedExpression(
+                        "sv", AggregateExpressionExp(AggregationType::kSum,
+                                                     ColumnValueExp("a.v")))},
+                    .grouping_sets = {ColumnValueExp("a.k")}}));
+    }
+    RuleContext rc = plain_rc;
+    rc.ce_feedback = cache;
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(root, PhysicalProperties{},
+                                   DefaultImplementationRules(), rc);
+    EXPECT_TRUE(best.has_value());
+    if (!best.has_value()) {
+      return Estimate{};
+    }
+    return Estimate{.rows = best->estimated_rows,
+                    .raw = best->plan->RawEstimatedRows().value_or(-1.0)};
+  };
+
+  struct Case {
+    Shape shape;
+    double factor;
+  };
+  for (const Case& c :
+       {Case{Shape::kLeftJoin, 4.0}, Case{Shape::kLeftJoin, 0.25},
+        Case{Shape::kGroupBy, 4.0}, Case{Shape::kGroupBy, 0.25}}) {
+    const double scan_raw = estimate(Shape::kScan, 1, nullptr).rows;
+    const double root_raw = estimate(c.shape, 1, nullptr).rows;
+    ASSERT_GT(scan_raw, 100.0);
+    ASSERT_GT(root_raw, 100.0);
+    // The filter and the operator above it are off by the same factor.
+    const double scan_actual = c.factor * scan_raw;
+    const double root_actual = c.factor * root_raw;
+    const auto& root_key = c.shape == Shape::kLeftJoin ? join_key : agg_key;
+    feedback::CeFeedbackCache cache;
+
+    // Every run binds a new literal, so only template feedback applies.
+    double prev_error = std::numeric_limits<double>::infinity();
+    for (int64_t run = 1; run <= 12; ++run) {
+      const std::string label =
+          "shape " + std::to_string(static_cast<int>(c.shape)) + " x" +
+          std::to_string(c.factor) + " run " + std::to_string(run);
+      const Estimate scan = estimate(Shape::kScan, run, &cache);
+      const Estimate root = estimate(c.shape, run, &cache);
+      EXPECT_DOUBLE_EQ(root.raw, root_raw) << label;
+      const double error = std::fabs(std::log(root_actual / root.rows));
+      EXPECT_LE(error, prev_error + 1e-9) << label;
+      prev_error = error;
+      cache.RecordTemplate(*scan_key, scan.raw, scan_actual);
+      cache.RecordTemplate(*root_key, root.raw, root_actual);
+    }
+    EXPECT_LT(prev_error, std::log(1.5));
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb::cascades
