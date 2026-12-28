@@ -24,6 +24,8 @@
 #include "index/index_schema.hpp"
 #include "plan/cascades.hpp"
 #include "plan/implementation_rules.hpp"
+#include "plan/output_statistics.hpp"
+#include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -696,6 +698,70 @@ TEST(JoinCeTest, TightenRangeConditionalLpRelaxesByUnanalyzedDelta) {
 
   ASSERT_SUCCESS(ro.PreCommit());
   db->DeleteAll();
+}
+
+TEST(JoinCeTest, FilteredSampleCannotOverrideJoinWithInsertsAfterEmptyAnalyze) {
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rsc("r", {Column("k", ValueType::kInt64)});
+  const Schema tsc("t", {Column("k", ValueType::kInt64)});
+  auto lst = std::make_shared<TableStatistics>(lsc);
+  auto rst = std::make_shared<TableStatistics>(rsc);
+  auto tst = std::make_shared<TableStatistics>(tsc);
+  const auto keys = plan_detail::MakeUniformIntRangeStats(1, 32, 32, 0);
+  lst->Assign(32, {keys, plan_detail::MakeUniformIntRangeStats(0, 1, 32, 0)});
+  std::vector<Row> sample;
+  for (int64_t i = 1; i <= 32; ++i) {
+    sample.emplace_back(Row({Value(i), Value(i % 2)}));
+  }
+  lst->SetRowSampleForTesting(std::move(sample));
+  rst->Assign(0, {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {},
+                                            {}, {}, 0.0)});
+  rst->SetModificationCount(16);
+  tst->Assign(32, {keys});
+  cascades::RuleContext ctx;
+  ctx.tables = {{"l", std::make_shared<Table>(lsc, 1)},
+                {"r", std::make_shared<Table>(rsc, 2)},
+                {"t", std::make_shared<Table>(tsc, 3)}};
+  ctx.statistics = {{"l", lst}, {"r", rst}, {"t", tst}};
+  const auto lr = BinaryExpressionExp(
+      ColumnValueExp("l.k"), BinaryOperation::kEquals, ColumnValueExp("r.k"));
+  const auto lt = BinaryExpressionExp(
+      ColumnValueExp("l.k"), BinaryOperation::kEquals, ColumnValueExp("t.k"));
+  const auto filter =
+      BinaryExpressionExp(ColumnValueExp("l.v"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  const auto residual = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("l.k"), BinaryOperation::kAdd,
+                          ColumnValueExp("r.k")),
+      BinaryOperation::kGreaterThan, ColumnValueExp("t.k"));
+  const std::vector<std::string> rels{"l", "r", "t"};
+  cascades::Memo memo;
+  ASSERT_SUCCESS(memo.TryBuild(rels, {{lr, {"l", "r"}},
+                                      {lt, {"l", "t"}},
+                                      {filter, {"l"}},
+                                      {residual, rels}})
+                     .GetStatus());
+  auto cache = MakeJoinCeCache();
+  ASSERT_TRUE(
+      PrimeJoinCeCache(*cache, memo, rels, {lr, lt, residual}, ctx, false));
+
+  const auto cached = [&](const std::vector<std::string>& subset) {
+    return EvalCachedJoinCeAndLpBound(*cache, memo.RelBits(subset), true, false)
+        .ce;
+  };
+  const auto local = TryEvalCachedOrLocalJoinCeAndLpBound(
+      nullptr, memo, {"l", "r"}, {lr}, memo.RelBits({"l", "r"}), true, true,
+      false, ctx);
+  const auto clean = cached({"l", "t"});
+
+  EXPECT_EQ(local.ce.source, JoinCeSource::kNone);
+  EXPECT_EQ(cached({"l", "r"}).source, JoinCeSource::kNone);
+  EXPECT_EQ(cached(rels).source, JoinCeSource::kNone);
+  // The unaffected subset still gets its sample estimate, without the
+  // three-table residual whose r.k is unavailable.
+  EXPECT_EQ(clean.source, JoinCeSource::kFactorJoin);
+  EXPECT_NEAR(clean.rows, 16.0, 0.01);
 }
 
 TEST(JoinCeTest, BuildSnapshotDeduplicatesNonEqsAndDropsConstTrue) {

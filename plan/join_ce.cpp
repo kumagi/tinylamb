@@ -39,6 +39,7 @@
 #include "plan/cascades.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/ir/column_id.hpp"
+#include "plan/output_statistics.hpp"
 #include "table/stats/lp_bound.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -629,9 +630,12 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
             });
     const auto tit = context.tables.find(rel);
     const auto sit = context.statistics.find(rel);
+    // A filtered sample on another relation can enable FactorJoin even when
+    // this relation has no sample. Its pre-insert zero counts must not turn
+    // the whole subset into an estimated empty join.
     if (is_base_scan && tit != context.tables.end() && tit->second != nullptr &&
         sit != context.statistics.end() && sit->second != nullptr &&
-        sit->second->IsMeasured()) {
+        HasUsableMeasuredColumns(*sit->second)) {
       rs.table = tit->second.get();
       rs.stats = sit->second.get();
       rs.base_rows = static_cast<double>(rs.stats->Rows());
@@ -735,9 +739,12 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
     for (const ColumnName& cn : e->TouchedColumns()) {
       uint8_t r = 0;
       uint16_t c = 0;
-      if (resolve_col(ColumnValueExp(cn), &r, &c)) {
-        mask |= static_cast<uint16_t>(uint16_t{1} << r);
+      if (!resolve_col(ColumnValueExp(cn), &r, &c)) {
+        // Never charge a residual involving an invalid relation to a smaller
+        // subset just because its remaining columns resolved.
+        return 0;
       }
+      mask |= static_cast<uint16_t>(uint16_t{1} << r);
     }
     return mask;
   };
@@ -3177,8 +3184,9 @@ void TightenLpBoundSnapshotWithRangeConditionalLp(
     }
     const Table& tbl = *tit->second;
     const TableStatistics& bst = *sit->second;
-    if (!bst.IsMeasured() || bst.IsSampled() || bst.LayoutGeneration() == 0 ||
-        bst.ExtendedStats() == nullptr || bst.ExtendedStats()->empty()) {
+    if (!HasUsableMeasuredColumns(bst) || bst.IsSampled() ||
+        bst.LayoutGeneration() == 0 || bst.ExtendedStats() == nullptr ||
+        bst.ExtendedStats()->empty()) {
       continue;
     }
     const std::optional<uint64_t> delta_opt =
