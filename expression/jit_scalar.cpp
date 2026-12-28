@@ -5198,6 +5198,46 @@ LambSsaProgram BuildFusedGroupAggSsa(
     b.StoreAt(buf, idx, b.Add(b.LoadAt(buf, idx, SsaType::I64()), one64));
   };
 
+  // P2-3: hoist loop-invariant `fg.hreuse` pointer-equality checks out of the
+  // inner row loop under low register pressure (avoids keeping `dkv`,
+  // `keys_ptr`, and the `i1` guard live across multi-step star probes or
+  // `SUM(DOUBLE)` loops where x86-64 spills `%rsp` past G5's 8% ceiling).
+  std::vector<SsaValueId> fg_hreuse_same_ptr(ng, kInvalidSsaValue);
+  if (!grouped.is_dense && !reduce_any_sum_double && k_star == 1U && ng == 1U &&
+      std::ranges::any_of(ops, [](const StageProgram::Op& op) {
+        return op.kind == StageProgram::OpKind::kKeyPack;
+      })) {
+    for (size_t k = 0; k < ng; ++k) {
+      const auto& kb = grouped.keys[k];
+      if (kb.is_double ||
+          kb.expr_index !=
+              JitInt64Kernels::StageGroupKeyBinding::kDirectInput) {
+        continue;
+      }
+      const HashEquivKey probe_target = HashEquivKey::Single(
+          0, HashNormRule::kInt64Exact, kb.row_source, 64, false);
+      for (size_t s = 0; s < k_star; ++s) {
+        const auto& step = grouped.star_steps[s];
+        if (step.is_anti || step.layout != StageProgram::HtLayout::kFlatAoS16) {
+          continue;
+        }
+        const HashEquivKey step_key = HashEquivKey::Single(
+            0, HashNormRule::kInt64Exact, step.key_source, 64, false);
+        if (step_key.Matches(probe_target)) {
+          const SsaValueId dkv =
+              fg_dk_v[k] != kInvalidSsaValue ? fg_dk_v[k] : get_dk_v(k);
+          const SsaValueId st_p =
+              b.Gep(fg_ptr(offsetof(FgDesc, star_steps)),
+                    b.ConstI64(static_cast<int64_t>(s * sizeof(StRt))), 1);
+          const SsaValueId keys_ptr =
+              ld_in(st_p, offsetof(StRt, keys), SsaType::Ptr(in_a));
+          fg_hreuse_same_ptr[k] = b.ICmp(SsaCmpPred::kEq, dkv, keys_ptr);
+          break;
+        }
+      }
+    }
+  }
+
   auto emit_fg_loop = [&](std::optional<bool> fixed_has_sel, std::string tag) {
     auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, std::move(tag), z64,
                           count_arg, {}, 1);
@@ -5447,7 +5487,9 @@ LambSsaProgram BuildFusedGroupAggSsa(
                 const SsaValueId dkv =
                     fg_dk_v[k] != kInvalidSsaValue ? fg_dk_v[k] : get_dk_v(k);
                 const SsaValueId same_ptr =
-                    b.ICmp(SsaCmpPred::kEq, dkv, matched_ph->keys_ptr);
+                    fg_hreuse_same_ptr[k] != kInvalidSsaValue
+                        ? fg_hreuse_same_ptr[k]
+                        : b.ICmp(SsaCmpPred::kEq, dkv, matched_ph->keys_ptr);
                 const SsaValueId guard = IsConstFalse(b.Program(), is_null)
                                              ? same_ptr
                                              : b.And(same_ptr, b.Not(is_null));
