@@ -5116,6 +5116,74 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       const bool filter_after_probe =
           lifted_inner_residual &&
           !join_ctx->TryBindTupleResidual(ins.predicate, output_schema);
+      const auto& jspec = join_ctx->spec;
+      optional<LoweredStream::ScanOrigin> next_scan_origin;
+      bool next_scan_origin_complete = true;
+      if (!use_semi && (ins.Join()->kind == JK::kInner ||
+                        (ins.Join()->kind == JK::kSemi && !build_left))) {
+        auto merge_side = [&](optional<LoweredStream::ScanOrigin>& side,
+                              size_t offset) {
+          if (!side) return;
+          if (!next_scan_origin)
+            next_scan_origin.emplace(output_schema.ColumnCount());
+          auto& dest = *next_scan_origin;
+          for (size_t i = 0; i < side->size() && offset + i < dest.size(); ++i)
+            dest[offset + i] = std::move((*side)[i]);
+        };
+        merge_side(probe_stream.scan_origin, build_left ? lw : 0);
+        bool merged_complete = probe_stream.scan_origin_complete;
+        if (ins.Join()->kind == JK::kInner) {
+          merge_side(build_stream.scan_origin, build_left ? 0 : lw);
+          merged_complete =
+              merged_complete && build_stream.scan_origin_complete;
+          if (next_scan_origin && jspec.safe_key_guards.empty() &&
+              !ins.shared_cte && ins.regions.empty() &&
+              (!ins.predicate || SafeToReduceEvaluationCountWithSchema(
+                                     ins.predicate, ins.schema))) {
+            auto& dest = *next_scan_origin;
+            const size_t rw = jspec.right_schema.ColumnCount();
+            const size_t nkeys =
+                std::min(jspec.left_cols.size(), jspec.right_cols.size());
+            auto append_unique = [](auto& target, const auto& src,
+                                    size_t src_count, ValueType vt) {
+              for (size_t i = 0; i < src_count; ++i) {
+                const auto& leaf = src[i];
+                if (leaf.type != vt || !leaf.source) continue;
+                const bool exists = rg::any_of(target, [&](const auto& cur) {
+                  return cur.source == leaf.source && cur.column == leaf.column;
+                });
+                if (!exists) target.push_back(leaf);
+              }
+            };
+            for (size_t ki = 0; ki < nkeys; ++ki) {
+              if (ki < jspec.key_null_safe.size() && jspec.key_null_safe[ki]) {
+                continue;
+              }
+              const slot_t ls = jspec.left_cols[ki];
+              const slot_t rs = jspec.right_cols[ki];
+              if (ls >= lw || rs >= rw || ls >= dest.size() ||
+                  lw + rs >= dest.size()) {
+                continue;
+              }
+              const Column& lcol = jspec.left_schema.GetColumn(ls);
+              const Column& rcol = jspec.right_schema.GetColumn(rs);
+              const ValueType vt = lcol.Type();
+              if (vt != rcol.Type() ||
+                  (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime) ||
+                  lcol.IsUnsigned() || rcol.IsUnsigned() || lcol.IsBool() ||
+                  rcol.IsBool() || lcol.IsVector() || rcol.IsVector()) {
+                continue;
+              }
+              const size_t orig_l = dest[ls].size();
+              const size_t orig_r = dest[lw + rs].size();
+              append_unique(dest[ls], dest[lw + rs], orig_r, vt);
+              append_unique(dest[lw + rs], dest[ls], orig_l, vt);
+            }
+          }
+        }
+        next_scan_origin_complete =
+            next_scan_origin.has_value() && merged_complete;
+      }
       SetStreamSource(
           out,
           MakeState<OocAdaptiveHashProbeSource>(
@@ -5128,26 +5196,9 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         out->operators.push_back(
             MakeState<FilterOp>(graph, ins.predicate, out->schema));
       }
-      if (!use_semi && (ins.Join()->kind == JK::kInner ||
-                        (ins.Join()->kind == JK::kSemi && !build_left))) {
-        auto merge_side = [&](optional<LoweredStream::ScanOrigin>& side,
-                              size_t offset) {
-          if (!side) return;
-          if (!out->scan_origin)
-            out->scan_origin.emplace(out->schema.ColumnCount());
-          auto& dest = *out->scan_origin;
-          for (size_t i = 0; i < side->size() && offset + i < dest.size(); ++i)
-            dest[offset + i] = std::move((*side)[i]);
-        };
-        merge_side(probe_stream.scan_origin, build_left ? lw : 0);
-        bool merged_complete = probe_stream.scan_origin_complete;
-        if (ins.Join()->kind == JK::kInner) {
-          merge_side(build_stream.scan_origin, build_left ? 0 : lw);
-          merged_complete =
-              merged_complete && build_stream.scan_origin_complete;
-        }
-        out->scan_origin_complete =
-            out->scan_origin.has_value() && merged_complete;
+      if (next_scan_origin) {
+        out->scan_origin = std::move(next_scan_origin);
+        out->scan_origin_complete = next_scan_origin_complete;
       }
       return Status::kSuccess;
     };
