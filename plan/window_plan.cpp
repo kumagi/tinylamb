@@ -207,6 +207,29 @@ ColumnStats DeriveWindowOutputStats(const Expression& expr,
   }
   const auto& call = expr->AsWindowFunctionCallExpression();
   const std::string fn = AsciiToUpper(call.function);
+  // The parser spells COUNT(*) as a reference to the column "*".
+  const bool is_count_star =
+      fn == "COUNT" &&
+      (call.args.empty() ||
+       (call.args.size() == 1 && call.args[0] &&
+        ((call.args[0]->Type() == TypeTag::kColumnValue &&
+          call.args[0]->AsColumnValue().GetColumnName().name == "*") ||
+         (call.args[0]->Type() == TypeTag::kConstantValue &&
+          !ContainsParameterSlot(call.args[0]) &&
+          !call.args[0]->AsConstantValue().GetValue().IsNull()))));
+  const bool whole_partition = !call.has_frame && call.order_by.empty();
+  // Rows inserted after an empty ANALYZE leave the live row count known but the
+  // zero column counts meaningless (`scaled_stats` is then unmeasured). Only
+  // outputs that depend on nothing but that row count can still be derived.
+  const bool row_count_only =
+      call.partition_by.empty() &&
+      (fn == "ROW_NUMBER" || fn == "NTILE" ||
+       (is_count_star && whole_partition) ||
+       (call.order_by.empty() && (fn == "RANK" || fn == "DENSE_RANK" ||
+                                  fn == "PERCENT_RANK" || fn == "CUME_DIST")));
+  if (!scaled_stats.IsMeasured() && !row_count_only) {
+    return ColumnStats(vt);
+  }
   bool part_measured = false;
   const double partitions = EstimatePartitions(
       in_rows, &child_stats, &child_schema, call.partition_by, &part_measured);
@@ -275,17 +298,9 @@ ColumnStats DeriveWindowOutputStats(const Expression& expr,
     return ColumnStats(vt);
   }
 
-  const bool whole_partition = !call.has_frame && call.order_by.empty();
   if (fn == "COUNT" || fn == "COUNTIF") {
     const int64_t hi_i =
         std::max<int64_t>(1, ClampPosToInt64(std::ceil(part_rows)));
-    const bool is_count_star =
-        fn == "COUNT" &&
-        (call.args.empty() ||
-         (call.args.size() == 1 && call.args[0] &&
-          call.args[0]->Type() == TypeTag::kConstantValue &&
-          !ContainsParameterSlot(call.args[0]) &&
-          !call.args[0]->AsConstantValue().GetValue().IsNull()));
     if (is_count_star && whole_partition) {
       const double var_k =
           partitions > 1.0 ? part_rows * (1.0 - (1.0 / partitions)) : 0.0;
