@@ -2585,4 +2585,230 @@ TEST(TableStatisticsLiveRowsTest,
   db->DeleteAll();
 }
 
+TEST(TableStatisticsCeTest, ColLessThanColUsesHistogramAndMcvOverMinMax) {
+  const Schema sc("pairs", {Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64)});
+  // Both columns span [0, 1000], so uniform MinMax would return 0.50.
+  // `a` has 950 rows in [0, 10] and 50 in [990, 1000]; `b` is mirrored.
+  ColumnStats a_skew = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 100,
+      {{Value(int64_t{0}), Value(int64_t{10}), 950, 11, 1},
+       {Value(int64_t{990}), Value(int64_t{1000}), 50, 11, 1}},
+      {{Value(int64_t{0}), 1, false}}, {{Value(int64_t{1000}), 1, false}}, {},
+      1.0);
+  ColumnStats b_skew = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 100,
+      {{Value(int64_t{0}), Value(int64_t{10}), 50, 11, 1},
+       {Value(int64_t{990}), Value(int64_t{1000}), 950, 11, 1}},
+      {{Value(int64_t{0}), 1, false}}, {{Value(int64_t{1000}), 1, false}}, {},
+      1.0);
+  TableStatistics ts(sc);
+  ts.Assign(1000, {a_skew, b_skew}, 1, true);
+
+  const double p_lt = ts.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kLessThan,
+                              ColumnValueExp("b")));
+  const double p_gt = ts.EstimateSelectivity(
+      sc,
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                          ColumnValueExp("b")));
+  const double p_le = ts.EstimateSelectivity(
+      sc,
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kLessThanEquals,
+                          ColumnValueExp("b")));
+
+  EXPECT_GT(p_lt, 0.90);
+  EXPECT_LT(p_gt, 0.10);
+  EXPECT_GE(p_le, p_lt);
+  EXPECT_LE(p_lt + p_gt, 1.0 + 1e-9);
+
+  // Fallback to MinMax when neither side has a histogram (and no full MCV).
+  ColumnStats a_nohist = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 1000, {}, {{Value(int64_t{0}), 1, false}},
+      {{Value(int64_t{1000}), 1, false}}, {}, 1.0);
+  ColumnStats b_nohist = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 1000, {}, {{Value(int64_t{0}), 1, false}},
+      {{Value(int64_t{1000}), 1, false}}, {}, 1.0);
+  TableStatistics ts_fb(sc);
+  ts_fb.Assign(1000, {a_nohist, b_nohist}, 1, true);
+  const double p_fb = ts_fb.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kLessThan,
+                              ColumnValueExp("b")));
+  EXPECT_NEAR(p_fb, 0.5, 0.01);
+}
+
+TEST(TableStatisticsCeTest, ArrayLengthAndMembershipUseArrayColumnStats) {
+  const Schema sc("docs", {Column("tags", ValueType::kArray)});
+  ArrayColumnStats acs;
+  acs.empty_count = 200;
+  acs.min_len = 0;
+  acs.max_len = 50;
+  acs.avg_len = 3.2;  // 800 non-empty rows -> avg 4.0 elems/non-empty row.
+  acs.elem_null_frac = 0.0;
+  acs.elem_ndv = 500;
+  acs.elem_mcv = {ValueFrequency{.value = Value("vip"), .count = 640}};
+
+  ColumnStats cs = ColumnStats::FromRawParts(ValueType::kArray, 1000, 100, 800,
+                                             {}, {}, {}, {}, 1.0);
+  cs.SetCompositeStats(
+      std::make_shared<CompositeColumnStats>(CompositeColumnStats{acs}));
+  TableStatistics ts(sc);
+  ts.Assign(1100, {std::move(cs)}, 1, true);
+
+  const Expression len =
+      FunctionCallExp("ARRAY_LENGTH", {ColumnValueExp("tags")});
+  const double p_eq0 = ts.EstimateSelectivity(
+      sc, BinaryExpressionExp(len, BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{0}))));
+  const double p_gt0 = ts.EstimateSelectivity(
+      sc, BinaryExpressionExp(len, BinaryOperation::kGreaterThan,
+                              ConstantValueExp(Value(int64_t{0}))));
+  const double p_gt50 = ts.EstimateSelectivity(
+      sc, BinaryExpressionExp(len, BinaryOperation::kGreaterThan,
+                              ConstantValueExp(Value(int64_t{50}))));
+  const double p_lt0 = ts.EstimateSelectivity(
+      sc, BinaryExpressionExp(len, BinaryOperation::kLessThan,
+                              ConstantValueExp(Value(int64_t{0}))));
+  const double p_le5 = ts.EstimateSelectivity(
+      sc, BinaryExpressionExp(len, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(Value(int64_t{5}))));
+  const double p_le20 = ts.EstimateSelectivity(
+      sc, BinaryExpressionExp(len, BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(Value(int64_t{20}))));
+  const double p_not_gt0 = ts.EstimateSelectivity(
+      sc, UnaryExpressionExp(
+              BinaryExpressionExp(len, BinaryOperation::kGreaterThan,
+                                  ConstantValueExp(Value(int64_t{0}))),
+              UnaryOperation::kNot));
+
+  EXPECT_NEAR(p_eq0, 200.0 / 1100.0, 1e-6);
+  EXPECT_NEAR(p_gt0, 800.0 / 1100.0, 1e-6);
+  EXPECT_DOUBLE_EQ(p_gt50, 0.0);
+  EXPECT_DOUBLE_EQ(p_lt0, 0.0);
+  EXPECT_LT(p_eq0, p_le5);
+  EXPECT_LT(p_le5, p_le20);
+  EXPECT_NEAR(p_not_gt0, 200.0 / 1100.0, 1e-6);
+
+  const Expression in_vip = FunctionCallExp(
+      "__quantified__",
+      {ConstantValueExp(Value("vip")), ColumnValueExp("tags"),
+       ConstantValueExp(Value("=")), ConstantValueExp(Value("ANY"))});
+  const Expression in_rare = FunctionCallExp(
+      "__quantified__",
+      {ConstantValueExp(Value("obscure")), ColumnValueExp("tags"),
+       ConstantValueExp(Value("=")), ConstantValueExp(Value("ANY"))});
+  const Expression in_null = FunctionCallExp(
+      "__quantified__",
+      {ConstantValueExp(Value()), ColumnValueExp("tags"),
+       ConstantValueExp(Value("=")), ConstantValueExp(Value("ANY"))});
+  const Expression inc_vip =
+      FunctionCallExp("ARRAY_INCLUDES",
+                      {ColumnValueExp("tags"), ConstantValueExp(Value("vip"))});
+
+  const double p_vip = ts.EstimateSelectivity(sc, in_vip);
+  const double p_rare = ts.EstimateSelectivity(sc, in_rare);
+  const double p_inc_vip = ts.EstimateSelectivity(sc, inc_vip);
+
+  EXPECT_GT(p_vip, 0.35);
+  EXPECT_LT(p_rare, 0.02);
+  EXPECT_GT(p_rare, 0.0);
+  EXPECT_NEAR(p_inc_vip, p_vip, 1e-9);
+  EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(sc, in_null), 0.0);
+}
+
+TEST(TableStatisticsCeTest, ContainsSubstrAndRegexpUseBigramDfStats) {
+  const Schema sc("logs", {Column("msg", ValueType::kVarChar)});
+  StreamingStatsCollector collector(sc);
+  for (int i = 0; i < 1000; ++i) {
+    if (i < 80) {
+      collector.AddRow(
+          Row({Value("alert_quantum_fault_" + std::to_string(i))}));
+    } else if (i < 700) {
+      collector.AddRow(
+          Row({Value("normal_heartbeat_ok_" + std::to_string(i))}));
+    } else {
+      collector.AddRow(Row({Value()}));
+    }
+  }
+  TableStatistics ts(sc);
+  ts.Assign(1000, collector.FinishStats(), 1, true);
+  ASSERT_NE(ts.Column(0).BigramDf(), nullptr);
+
+  const double p_rare = ts.EstimateSelectivity(
+      sc,
+      FunctionCallExp("CONTAINS_SUBSTR", {ColumnValueExp("msg"),
+                                          ConstantValueExp(Value("QUANTUM"))}));
+  const double p_common = ts.EstimateSelectivity(
+      sc, FunctionCallExp(
+              "CONTAINS_SUBSTR",
+              {ColumnValueExp("msg"), ConstantValueExp(Value("heartbeat"))}));
+  const double p_absent = ts.EstimateSelectivity(
+      sc,
+      FunctionCallExp("CONTAINS_SUBSTR", {ColumnValueExp("msg"),
+                                          ConstantValueExp(Value("zxqvbn"))}));
+  const double p_empty = ts.EstimateSelectivity(
+      sc, FunctionCallExp("CONTAINS_SUBSTR", {ColumnValueExp("msg"),
+                                              ConstantValueExp(Value(""))}));
+  const double p_re_rare = ts.EstimateSelectivity(
+      sc, FunctionCallExp("REGEXP_CONTAINS",
+                          {ColumnValueExp("msg"),
+                           ConstantValueExp(Value("^alert.*quantum$"))}));
+  const double p_re_alt = ts.EstimateSelectivity(
+      sc, FunctionCallExp("REGEXP_CONTAINS",
+                          {ColumnValueExp("msg"),
+                           ConstantValueExp(Value("quantum|heartbeat"))}));
+  const double p_not_common = ts.EstimateSelectivity(
+      sc, UnaryExpressionExp(
+              FunctionCallExp("CONTAINS_SUBSTR",
+                              {ColumnValueExp("msg"),
+                               ConstantValueExp(Value("heartbeat"))}),
+              UnaryOperation::kNot));
+
+  const auto raw_rare =
+      ts.Column(0).EstimateBigramSelectivity("QUANTUM", /*is_sampled=*/false);
+  ASSERT_TRUE(raw_rare.has_value());
+  EXPECT_NEAR(p_rare, std::max(700.0 * (*raw_rare), 1.0) / 1000.0, 1e-9);
+  EXPECT_GT(p_rare, 0.005);
+  EXPECT_LT(p_rare, 0.05);
+  EXPECT_GT(p_common, 0.50);
+  EXPECT_LT(p_absent, p_rare);
+  EXPECT_NEAR(p_empty, 0.70, 1e-6);
+  EXPECT_LT(p_re_rare, 0.05);
+  EXPECT_DOUBLE_EQ(p_re_alt, 0.25);
+  EXPECT_NEAR(p_not_common, 1.0 - p_common - 0.30, 1e-6);
+}
+
+TEST(TableStatisticsCeTest, StreamingCollectorIncludesSchemaIndexAndFkForCs2) {
+  const Schema sc(
+      "fact",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("dim_id", ValueType::kInt64, Constraint(Constraint::kForeign)),
+       Column("tag_id", ValueType::kInt64, Constraint(Constraint::kIndex)),
+       Column("val", ValueType::kInt64)});
+  StreamingStatsCollector collector(sc);
+  for (int64_t i = 0; i < 64; ++i) {
+    collector.AddRow(Row({Value(i), Value(i % 8), Value(i % 4), Value(i * 3)}));
+  }
+  const std::string encoded = collector.FinishEncoded();
+  ASSERT_FALSE(encoded.empty());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.extended_stats, nullptr);
+  bool saw_dim_cs2 = false;
+  bool saw_tag_cs2 = false;
+  for (const ExtendedStatEntry& e : *bundle.extended_stats) {
+    if (e.Kind() == ExtendedStatKind::kCs2CorrelatedSample) {
+      const auto& cs2 = std::get<Cs2CorrelatedSample>(e.payload);
+      if (cs2.key_cols == std::vector<uint16_t>{1}) {
+        saw_dim_cs2 = true;
+      }
+      if (cs2.key_cols == std::vector<uint16_t>{2}) {
+        saw_tag_cs2 = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_dim_cs2);
+  EXPECT_TRUE(saw_tag_cs2);
+}
+
 }  // namespace tinylamb

@@ -6115,6 +6115,287 @@ double UniformLessThanProb(long double a, long double b, long double c,
   return std::clamp(Dbl(left_prob + mid_prob), 0.0, 1.0);
 }
 
+std::optional<double> EstimateColumnLessThanProb(const ColumnStats& a_st,
+                                                 const ColumnStats& b_st,
+                                                 bool inc, Collation coll,
+                                                 uint8_t coll_id) {
+  const ValueType vt = a_st.Type();
+  if (vt != b_st.Type() || vt == ValueType::kStruct ||
+      vt == ValueType::kArray ||
+      IsUnsignedIntColumn(a_st) != IsUnsignedIntColumn(b_st) ||
+      a_st.IsJson() != b_st.IsJson()) {
+    return std::nullopt;
+  }
+  struct DistPiece {
+    const Value* lo{nullptr};
+    const Value* hi{nullptr};
+    double mass{0.0};
+    double distinct{1.0};
+    bool is_point{false};
+    bool has_lo_rep{false};
+    bool has_hi_rep{false};
+  };
+  auto build_pieces = [&](const ColumnStats& st, std::vector<DistPiece>* out,
+                          double* total_out) -> bool {
+    const double ds = st.DistScale();
+    if (!(ds > 0.0) || !std::isfinite(ds)) {
+      return false;
+    }
+    const auto& hist = st.Histogram();
+    const auto& mcv = st.MostCommonValues();
+    out->reserve((hist.size() * 3) + mcv.size());
+    bool has_hist = false;
+    double total = 0.0;
+    double mcv_total = 0.0;
+    for (const ValueFrequency& f : mcv) {
+      if (f.count == 0 || f.truncated || IsDoubleNaN(f.value)) {
+        continue;
+      }
+      const double fc = Dbl(f.count) * ds;
+      if (!(fc > 0.0) || !std::isfinite(fc)) {
+        continue;
+      }
+      out->push_back(DistPiece{
+          .lo = &f.value,
+          .hi = &f.value,
+          .mass = fc,
+          .distinct = 1.0,
+          .is_point = true,
+      });
+      mcv_total += fc;
+      total += fc;
+    }
+    for (const HistogramBucket& b : hist) {
+      if (b.count == 0 || IsDoubleNaN(b.lower) || IsDoubleNaN(b.upper)) {
+        continue;
+      }
+      if (b.lower_truncated || b.upper_truncated) {
+        return false;
+      }
+      const int cmp = CmpStatsVal(b.lower, b.upper, coll);
+      if (cmp > 0) {
+        return false;
+      }
+      const double cnt = Dbl(b.count) * ds;
+      if (!(cnt > 0.0) || !std::isfinite(cnt)) {
+        continue;
+      }
+      has_hist = true;
+      total += cnt;
+      if (cmp == 0) {
+        out->push_back(DistPiece{
+            .lo = &b.lower,
+            .hi = &b.upper,
+            .mass = cnt,
+            .distinct = 1.0,
+            .is_point = true,
+        });
+        continue;
+      }
+      double rem = cnt;
+      double rem_d = std::max(1.0, Dbl(b.distinct));
+      bool split_hi = false;
+      bool split_lo = false;
+      if (b.repeat_count > 0 && rem > 0.0) {
+        const double hr = std::min(rem, Dbl(b.repeat_count) * ds);
+        if (hr > 0.0) {
+          out->push_back(DistPiece{
+              .lo = &b.upper,
+              .hi = &b.upper,
+              .mass = hr,
+              .distinct = 1.0,
+              .is_point = true,
+          });
+          rem -= hr;
+          rem_d = std::max(1.0, rem_d - 1.0);
+          split_hi = true;
+        }
+      }
+      if (b.lower_inclusive && b.lower_repeat > 0 && rem > 0.0) {
+        const double lr = std::min(rem, Dbl(b.lower_repeat) * ds);
+        if (lr > 0.0) {
+          out->push_back(DistPiece{
+              .lo = &b.lower,
+              .hi = &b.lower,
+              .mass = lr,
+              .distinct = 1.0,
+              .is_point = true,
+          });
+          rem -= lr;
+          rem_d = std::max(1.0, rem_d - 1.0);
+          split_lo = true;
+        }
+      }
+      if (rem > 0.0) {
+        out->push_back(DistPiece{
+            .lo = &b.lower,
+            .hi = &b.upper,
+            .mass = rem,
+            .distinct = rem_d,
+            .is_point = false,
+            .has_lo_rep = split_lo,
+            .has_hi_rep = split_hi,
+        });
+      }
+    }
+    const double fin_rows =
+        std::max(0.0, Dbl(st.NonNullCount()) - EstimateNaNCount(st));
+    if (!has_hist && (fin_rows <= 0.0 || mcv_total < fin_rows * (1.0 - 1e-6))) {
+      return false;
+    }
+    if (!(total > 0.0) || !std::isfinite(total) || out->empty()) {
+      return false;
+    }
+    *total_out = total;
+    return true;
+  };
+  std::vector<DistPiece> a_pieces;
+  std::vector<DistPiece> b_pieces;
+  double a_total = 0.0;
+  double b_total = 0.0;
+  if (!build_pieces(a_st, &a_pieces, &a_total) ||
+      !build_pieces(b_st, &b_pieces, &b_total)) {
+    return std::nullopt;
+  }
+  std::ranges::sort(b_pieces, [&](const DistPiece& x, const DistPiece& y) {
+    const int c = CmpStatsVal(*x.lo, *y.lo, coll);
+    return c != 0 ? c < 0 : CmpStatsVal(*x.hi, *y.hi, coll) < 0;
+  });
+  const size_t nb = b_pieces.size();
+  std::vector<const Value*> b_pref_max_hi(nb, nullptr);
+  b_pref_max_hi[0] = b_pieces[0].hi;
+  for (size_t j = 1; j < nb; ++j) {
+    b_pref_max_hi[j] =
+        CmpStatsVal(*b_pieces[j].hi, *b_pref_max_hi[j - 1], coll) > 0
+            ? b_pieces[j].hi
+            : b_pref_max_hi[j - 1];
+  }
+  std::vector<double> b_suf(nb + 1, 0.0);
+  for (size_t j = nb; j-- > 0;) {
+    b_suf[j] = b_suf[j + 1] + b_pieces[j].mass;
+  }
+  const bool gap_metric = IsGapMetricType(vt);
+  auto piece_prob = [&](const DistPiece& a, const DistPiece& b) -> double {
+    const int ah_bl = CmpStatsVal(*a.hi, *b.lo, coll);
+    if (ah_bl < 0) {
+      return 1.0;
+    }
+    if (ah_bl == 0) {
+      if (a.is_point && b.is_point) {
+        return inc ? 1.0 : 0.0;
+      }
+      if (a.is_point && !b.is_point) {
+        const double pe =
+            b.has_lo_rep ? 0.0 : (1.0 / std::max(1.0, b.distinct));
+        return inc ? 1.0 : std::max(0.0, 1.0 - pe);
+      }
+      if (!a.is_point && b.is_point) {
+        const double pe =
+            a.has_hi_rep ? 0.0 : (1.0 / std::max(1.0, a.distinct));
+        return inc ? 1.0 : std::max(0.0, 1.0 - pe);
+      }
+      return 1.0;
+    }
+    const int al_bh = CmpStatsVal(*a.lo, *b.hi, coll);
+    if (al_bh > 0) {
+      return 0.0;
+    }
+    if (al_bh == 0) {
+      if (a.is_point && b.is_point) {
+        return inc ? 1.0 : 0.0;
+      }
+      if (!inc) {
+        return 0.0;
+      }
+      if (a.is_point && !b.is_point) {
+        return b.has_hi_rep ? 0.0 : (1.0 / std::max(1.0, b.distinct));
+      }
+      if (!a.is_point && b.is_point) {
+        return a.has_lo_rep ? 0.0 : (1.0 / std::max(1.0, a.distinct));
+      }
+      return 0.0;
+    }
+    if (a.is_point && !b.is_point) {
+      const double f = std::clamp(
+          InterpolateFraction(*b.lo, *b.hi, *a.lo, coll_id, 0.5), 0.0, 1.0);
+      const double pe = std::min(1.0, 1.0 / std::max(1.0, b.distinct));
+      const double lt = (1.0 - f) * (1.0 - pe);
+      return std::clamp(inc ? (lt + pe) : lt, 0.0, 1.0);
+    }
+    if (!a.is_point && b.is_point) {
+      const double f = std::clamp(
+          InterpolateFraction(*a.lo, *a.hi, *b.lo, coll_id, 0.5), 0.0, 1.0);
+      const double pe = std::min(1.0, 1.0 / std::max(1.0, a.distinct));
+      const double lt = f * (1.0 - pe);
+      return std::clamp(inc ? (lt + pe) : lt, 0.0, 1.0);
+    }
+    long double pa0 = 0.0L, pa1 = 0.0L, pb0 = 0.0L, pb1 = 0.0L;
+    if (gap_metric) {
+      pa0 = Position(*a.lo, coll_id, 0);
+      pa1 = Position(*a.hi, coll_id, 0);
+      pb0 = Position(*b.lo, coll_id, 0);
+      pb1 = Position(*b.hi, coll_id, 0);
+    } else {
+      const Value& ulo = CmpStatsVal(*a.lo, *b.lo, coll) <= 0 ? *a.lo : *b.lo;
+      const Value& uhi = CmpStatsVal(*a.hi, *b.hi, coll) >= 0 ? *a.hi : *b.hi;
+      pa0 = static_cast<long double>(
+          InterpolateFraction(ulo, uhi, *a.lo, coll_id, 0.0));
+      pa1 = static_cast<long double>(
+          InterpolateFraction(ulo, uhi, *a.hi, coll_id, 1.0));
+      pb0 = static_cast<long double>(
+          InterpolateFraction(ulo, uhi, *b.lo, coll_id, 0.0));
+      pb1 = static_cast<long double>(
+          InterpolateFraction(ulo, uhi, *b.hi, coll_id, 1.0));
+    }
+    if (!std::isfinite(pa0) || !std::isfinite(pa1) || !std::isfinite(pb0) ||
+        !std::isfinite(pb1) || !(pa1 > pa0) || !(pb1 > pb0)) {
+      return 0.5;
+    }
+    const double raw_lt = UniformLessThanProb(pa0, pa1, pb0, pb1);
+    const long double ol = std::max(pa0, pb0);
+    const long double oh = std::min(pa1, pb1);
+    double pe = 0.0;
+    if (oh > ol) {
+      const double fa = std::clamp(Dbl((oh - ol) / (pa1 - pa0)), 0.0, 1.0);
+      const double fb = std::clamp(Dbl((oh - ol) / (pb1 - pb0)), 0.0, 1.0);
+      const double da = std::max(1.0, a.distinct * fa);
+      const double db = std::max(1.0, b.distinct * fb);
+      pe = std::clamp((fa * fb) / std::max(da, db), 0.0, 1.0);
+    }
+    return std::clamp(inc ? (raw_lt + (0.5 * pe)) : (raw_lt - (0.5 * pe)), 0.0,
+                      1.0);
+  };
+  double prob_sum = 0.0;
+  for (const DistPiece& a : a_pieces) {
+    const auto it_after =
+        std::upper_bound(b_pieces.begin(), b_pieces.end(), a.hi,
+                         [&](const Value* ahi, const DistPiece& bp) {
+                           return CmpStatsVal(*ahi, *bp.lo, coll) < 0;
+                         });
+    const auto j_after = static_cast<size_t>(it_after - b_pieces.begin());
+    prob_sum += a.mass * b_suf[j_after];
+    const auto it_first = std::lower_bound(
+        b_pref_max_hi.begin(),
+        b_pref_max_hi.begin() + static_cast<ptrdiff_t>(j_after), a.lo,
+        [&](const Value* mx, const Value* alo) {
+          return CmpStatsVal(*mx, *alo, coll) < 0;
+        });
+    for (auto j = static_cast<size_t>(it_first - b_pref_max_hi.begin());
+         j < j_after; ++j) {
+      const DistPiece& bp = b_pieces[j];
+      if (CmpStatsVal(*bp.hi, *a.lo, coll) < 0) {
+        continue;
+      }
+      prob_sum += a.mass * bp.mass * piece_prob(a, bp);
+    }
+  }
+  const double denom = a_total * b_total;
+  if (!(denom > 0.0) || !std::isfinite(denom) || !std::isfinite(prob_sum)) {
+    return std::nullopt;
+  }
+  return std::clamp(prob_sum / denom, 0.0, 1.0);
+}
+
 bool IsSignificantOor(double in_range, double oor, double cap) noexcept {
   return oor > 0.0 && std::min(cap, in_range + oor) > in_range &&
          (in_range == 0.0 || oor >= in_range);
@@ -6914,6 +7195,7 @@ struct CompositeAccessor {
     kFieldValue = 0,
     kJsonExists = 1,
     kJsonType = 2,
+    kArrayLength = 3,
   };
   Kind kind{Kind::kFieldValue};
   int col{-1};
@@ -6926,6 +7208,7 @@ struct CompositeAccessor {
   bool is_safe_cast{false};
   double exists_true_rows{0.0};
   std::array<uint64_t, 6> json_type_counts{};
+  const ArrayColumnStats* array_stats{nullptr};
 };
 
 std::optional<CompositeAccessor> ExtractCompositeAccessor(
@@ -6966,6 +7249,27 @@ std::optional<CompositeAccessor> ExtractCompositeAccessor(
   }
   const double total_rows = Dbl(table.Rows());
   const CompositeColumnStats& comp = *st.CompositeStats();
+
+  if (const auto* a_stats = std::get_if<ArrayColumnStats>(&comp.data)) {
+    if (fn_lower != "array_length" || is_cast || args.size() != 1) {
+      return std::nullopt;
+    }
+    const double len_span = Dbl(a_stats->max_len >= a_stats->min_len
+                                    ? (a_stats->max_len - a_stats->min_len + 1U)
+                                    : 1U);
+    return CompositeAccessor{
+        .kind = CompositeAccessor::Kind::kArrayLength,
+        .col = offset,
+        .sub_id = "a:len",
+        .total_rows = total_rows,
+        .non_null_rows = Dbl(st.NonNullCount()),
+        .null_rows = Dbl(st.NullCount()),
+        .ndv = std::clamp(len_span, 1.0, std::max(1.0, Dbl(st.NonNullCount()))),
+        .is_bool = false,
+        .is_safe_cast = false,
+        .array_stats = a_stats,
+    };
+  }
 
   if (const auto* s_stats = std::get_if<StructColumnStats>(&comp.data)) {
     if ((fn_lower != "get_field" && fn_lower != "__get_field_safe") ||
@@ -7180,6 +7484,92 @@ std::optional<CompositeAccessor> ExtractCompositeAccessor(
   return std::nullopt;
 }
 
+std::optional<double> EstimateArrayLengthProb(const ArrayColumnStats& arr,
+                                              double nn, BinaryOperation op,
+                                              const Value& v) {
+  if (!(nn > 0.0) || v.IsNull() || IsDoubleNaN(v)) {
+    return 0.0;
+  }
+  const CoercedBound cb =
+      CoerceBound(v, ValueType::kInt64, /*is_unsigned=*/false, op);
+  if (cb.kind == CoercedBound::Kind::kAlwaysFalse) {
+    return 0.0;
+  }
+  if (cb.kind == CoercedBound::Kind::kAllNonNull) {
+    return 1.0;
+  }
+  if (cb.kind != CoercedBound::Kind::kValue ||
+      cb.value.type != ValueType::kInt64) {
+    return std::nullopt;
+  }
+  const double empty = std::min(nn, Dbl(arr.empty_count));
+  const double ne = std::max(0.0, nn - empty);
+  const double p0 = empty / nn;
+  auto trunc_geom_cdf = [](double u, double s, double mu) -> double {
+    if (u < 0.0) {
+      return 0.0;
+    }
+    if (u >= s || mu <= 1e-9) {
+      return 1.0;
+    }
+    const double q = mu / (1.0 + mu);
+    const double log_q = std::log(q);
+    const double z = -std::expm1((s + 1.0) * log_q);
+    if (!(z > 1e-15)) {
+      return (u + 1.0) / (s + 1.0);
+    }
+    return std::clamp((-std::expm1((u + 1.0) * log_q)) / z, 0.0, 1.0);
+  };
+  auto cdf = [&](int64_t x) -> double {
+    if (x < 0) {
+      return 0.0;
+    }
+    if (ne <= 0.0 || arr.max_len == 0) {
+      return ne <= 0.0 ? 1.0 : p0;
+    }
+    if (x == 0) {
+      return p0;
+    }
+    const uint32_t pos_min = std::max<uint32_t>(1, arr.min_len);
+    const uint32_t max_len = std::max(pos_min, arr.max_len);
+    if (x < static_cast<int64_t>(pos_min)) {
+      return p0;
+    }
+    if (x >= static_cast<int64_t>(max_len)) {
+      return 1.0;
+    }
+    const double span = Dbl(max_len - pos_min);
+    const double pos_avg =
+        std::clamp((arr.avg_len * nn) / ne, Dbl(pos_min), Dbl(max_len));
+    const double mid = Dbl(pos_min) + (0.5 * span);
+    const double p_pos =
+        pos_avg <= mid ? trunc_geom_cdf(Dbl(x) - Dbl(pos_min), span,
+                                        pos_avg - Dbl(pos_min))
+                       : (1.0 - trunc_geom_cdf(Dbl(max_len) - Dbl(x) - 1.0,
+                                               span, Dbl(max_len) - pos_avg));
+    return std::clamp(p0 + ((ne / nn) * p_pos), 0.0, 1.0);
+  };
+  const int64_t k = cb.value.value.int_value;
+  const double prev =
+      k > std::numeric_limits<int64_t>::min() ? cdf(k - 1) : 0.0;
+  switch (cb.op) {
+    case BinaryOperation::kLessThanEquals:
+      return cdf(k);
+    case BinaryOperation::kLessThan:
+      return prev;
+    case BinaryOperation::kGreaterThan:
+      return std::clamp(1.0 - cdf(k), 0.0, 1.0);
+    case BinaryOperation::kGreaterThanEquals:
+      return std::clamp(1.0 - prev, 0.0, 1.0);
+    case BinaryOperation::kEquals:
+      return std::clamp(cdf(k) - prev, 0.0, 1.0);
+    case BinaryOperation::kNotEquals:
+      return std::clamp(1.0 - (cdf(k) - prev), 0.0, 1.0);
+    default:
+      return std::nullopt;
+  }
+}
+
 double EstimateCompositeFieldConstOp(const CompositeAccessor& acc,
                                      BinaryOperation op, const Value& v) {
   if (acc.total_rows <= 0.0) {
@@ -7205,6 +7595,13 @@ double EstimateCompositeFieldConstOp(const CompositeAccessor& acc,
                 : std::max(0.0, acc.non_null_rows - acc.exists_true_rows);
         eq_prob = match / acc.total_rows;
       }
+    } else if (acc.kind == CompositeAccessor::Kind::kArrayLength &&
+               acc.array_stats != nullptr) {
+      if (const auto p =
+              EstimateArrayLengthProb(*acc.array_stats, acc.non_null_rows,
+                                      BinaryOperation::kEquals, v)) {
+        eq_prob = (*p * acc.non_null_rows) / acc.total_rows;
+      }
     } else if (!IsDoubleNaN(v) && acc.non_null_rows > 0.0 && acc.ndv > 0.0) {
       eq_prob = (acc.non_null_rows / acc.ndv) / acc.total_rows;
     }
@@ -7216,6 +7613,16 @@ double EstimateCompositeFieldConstOp(const CompositeAccessor& acc,
   }
   if (acc.non_null_rows <= 0.0) {
     return 0.0;
+  }
+  if (acc.kind == CompositeAccessor::Kind::kArrayLength &&
+      acc.array_stats != nullptr) {
+    if (IsRelationalOp(op)) {
+      if (const auto p = EstimateArrayLengthProb(*acc.array_stats,
+                                                 acc.non_null_rows, op, v)) {
+        return ClampProbability((*p * acc.non_null_rows) / acc.total_rows);
+      }
+    }
+    return ClampProbability(0.25 * (acc.non_null_rows / acc.total_rows));
   }
   if (acc.kind == CompositeAccessor::Kind::kJsonType) {
     if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {
@@ -7361,6 +7768,19 @@ std::optional<double> EstimateCompositeInPredicate(const TableStatistics& table,
   if (distinct.empty()) {
     return 0.0;
   }
+  if (acc->kind == CompositeAccessor::Kind::kArrayLength &&
+      acc->array_stats != nullptr) {
+    double match = 0.0;
+    for (const size_t i : distinct) {
+      if (const auto p =
+              EstimateArrayLengthProb(*acc->array_stats, acc->non_null_rows,
+                                      BinaryOperation::kEquals, cand[i])) {
+        match += *p * acc->non_null_rows;
+      }
+    }
+    return ClampProbability(std::min(match, acc->non_null_rows) /
+                            acc->total_rows);
+  }
   if (acc->kind == CompositeAccessor::Kind::kJsonType) {
     double match = 0.0;
     for (const size_t i : distinct) {
@@ -7436,6 +7856,422 @@ std::optional<double> CompositePredicateUnknownFrac(
     }
   }
   return std::nullopt;
+}
+
+bool IsPureAscii(std::string_view sv) noexcept {
+  return std::ranges::all_of(
+      sv, [](char c) { return static_cast<unsigned char>(c) < 0x80U; });
+}
+
+// Extracts mandatory ASCII literal fragments from trivial regexes (no
+// alternation, groups, character classes, or backreferences) for BigramDfStats.
+std::optional<std::string> ExtractTrivialRegexpBigramQuery(
+    std::string_view pat) {
+  if (!IsPureAscii(pat)) {
+    return std::nullopt;
+  }
+  std::string query;
+  std::string cur;
+  auto flush = [&] {
+    if (cur.size() >= 2) {
+      query += cur;
+      query.push_back(' ');
+    }
+    cur.clear();
+  };
+  auto consume_quant = [&](size_t* idx, size_t* min_rep,
+                           bool* exact_rep) -> bool {
+    *min_rep = 1;
+    *exact_rep = true;
+    if (*idx + 1 >= pat.size()) {
+      return true;
+    }
+    const char q = pat[*idx + 1];
+    bool consumed = false;
+    if (q == '*' || q == '?') {
+      ++(*idx);
+      *min_rep = 0;
+      *exact_rep = false;
+      consumed = true;
+    } else if (q == '+') {
+      ++(*idx);
+      *min_rep = 1;
+      *exact_rep = false;
+      consumed = true;
+    } else if (q == '{') {
+      size_t p = *idx + 2;
+      size_t m = 0;
+      const size_t m_start = p;
+      while (p < pat.size() && pat[p] >= '0' && pat[p] <= '9') {
+        m = std::min<size_t>(1000,
+                             (m * 10) + static_cast<size_t>(pat[p] - '0'));
+        ++p;
+      }
+      if (p == m_start || p >= pat.size()) {
+        return false;
+      }
+      if (pat[p] == '}') {
+        *min_rep = m;
+        *exact_rep = true;
+      } else if (pat[p] == ',') {
+        ++p;
+        if (p < pat.size() && pat[p] == '}') {
+          *min_rep = m;
+          *exact_rep = false;
+        } else {
+          size_t n = 0;
+          const size_t n_start = p;
+          while (p < pat.size() && pat[p] >= '0' && pat[p] <= '9') {
+            n = std::min<size_t>(1000,
+                                 (n * 10) + static_cast<size_t>(pat[p] - '0'));
+            ++p;
+          }
+          if (p == n_start || p >= pat.size() || pat[p] != '}' || n < m) {
+            return false;
+          }
+          *min_rep = m;
+          *exact_rep = (n == m);
+        }
+      } else {
+        return false;
+      }
+      *idx = p;
+      consumed = true;
+    }
+    if (consumed && *idx + 1 < pat.size()) {
+      if (pat[*idx + 1] == '?') {
+        ++(*idx);
+      }
+      if (*idx + 1 < pat.size()) {
+        const char next = pat[*idx + 1];
+        if (next == '*' || next == '+' || next == '?' || next == '{') {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  for (size_t i = 0; i < pat.size(); ++i) {
+    const char c = pat[i];
+    if (c == '|' || c == '(' || c == ')' || c == '[' || c == ']' || c == '*' ||
+        c == '+' || c == '?' || c == '{' || c == '}') {
+      return std::nullopt;
+    }
+    if (c == '^' || c == '$') {
+      flush();
+      continue;
+    }
+    bool is_literal = false;
+    char lit = c;
+    if (c == '.') {
+      is_literal = false;
+    } else if (c == '\\') {
+      if (i + 1 >= pat.size()) {
+        return std::nullopt;
+      }
+      const char esc = pat[++i];
+      switch (esc) {
+        case '.':
+        case '*':
+        case '+':
+        case '?':
+        case '^':
+        case '$':
+        case '(':
+        case ')':
+        case '[':
+        case ']':
+        case '{':
+        case '}':
+        case '|':
+        case '\\':
+        case '-':
+        case '/':
+          is_literal = true;
+          lit = esc;
+          break;
+        case 'd':
+        case 'D':
+        case 'w':
+        case 'W':
+        case 's':
+        case 'S':
+        case 'b':
+        case 'B':
+        case 'n':
+        case 't':
+        case 'r':
+          is_literal = false;
+          break;
+        default:
+          return std::nullopt;
+      }
+    } else {
+      is_literal = true;
+    }
+    size_t min_rep = 1;
+    bool exact_rep = true;
+    if (!consume_quant(&i, &min_rep, &exact_rep)) {
+      return std::nullopt;
+    }
+    if (!is_literal || min_rep == 0) {
+      flush();
+      continue;
+    }
+    const size_t copies = std::min<size_t>(min_rep, 2);
+    cur.append(copies, lit);
+    if (!exact_rep) {
+      flush();
+      cur.push_back(lit);
+    }
+  }
+  flush();
+  return fulltext::SplitTerms(query).empty()
+             ? std::nullopt
+             : std::optional<std::string>(std::move(query));
+}
+
+std::optional<Value> ParsePrintedScalarLiteral(std::string_view sv) {
+  sv = TrimAsciiWhitespace(sv);
+  if (sv.empty()) {
+    return std::nullopt;
+  }
+  if (sv == "NULL") {
+    return Value();
+  }
+  if (sv == "true" || sv == "TRUE") {
+    return Value(true);
+  }
+  if (sv == "false" || sv == "FALSE") {
+    return Value(false);
+  }
+  if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+    std::string s;
+    if (DecodeFullJsonQuotedString(sv, &s)) {
+      return Value(std::move(s));
+    }
+    return std::nullopt;
+  }
+  if (sv == "nan" || sv == "NaN" || sv == "-nan" || sv == "-NaN") {
+    return Value(std::numeric_limits<double>::quiet_NaN());
+  }
+  {
+    int64_t iv = 0;
+    const auto [ptr, ec] =
+        std::from_chars(sv.data(), sv.data() + sv.size(), iv);
+    if (ec == std::errc() && ptr == sv.data() + sv.size()) {
+      return Value(iv);
+    }
+  }
+  if (sv.front() != '-') {
+    uint64_t uv = 0;
+    const auto [ptr, ec] =
+        std::from_chars(sv.data(), sv.data() + sv.size(), uv);
+    if (ec == std::errc() && ptr == sv.data() + sv.size()) {
+      return Value(static_cast<int64_t>(uv)).WithUnsigned();
+    }
+  }
+  {
+    double dv = 0.0;
+    const auto [ptr, ec] =
+        std::from_chars(sv.data(), sv.data() + sv.size(), dv);
+    if (ec == std::errc() && ptr == sv.data() + sv.size()) {
+      return Value(dv);
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<double> EstimateScalarFunctionPredicate(
+    const TableStatistics& table, const Schema& schema, const Expression& expr,
+    double* unknown_frac_out = nullptr) {
+  if (!expr || expr->Type() != TypeTag::kFunctionCallExp) {
+    return std::nullopt;
+  }
+  const auto touched = expr->TouchedColumns();
+  if (touched.size() != 1) {
+    return std::nullopt;
+  }
+  const ColumnName& col_name = *touched.begin();
+  const int offset = ResolveStatsColumn(table, schema, col_name);
+  if (offset < 0 || static_cast<size_t>(offset) >= table.Columns()) {
+    return std::nullopt;
+  }
+  const ColumnStats& st = table.Column(static_cast<size_t>(offset));
+  if (st.Unmeasured()) {
+    return std::nullopt;
+  }
+  std::string fn_lower;
+  std::vector<std::string_view> args;
+  const std::string printed = expr->ToString();
+  if (!ParseFunctionCallText(printed, &fn_lower, &args)) {
+    return std::nullopt;
+  }
+  const std::string col_str = col_name.ToString();
+  const double total_rows = Dbl(table.Rows());
+  const double nn = Dbl(st.NonNullCount());
+
+  if ((fn_lower == "contains_substr" || fn_lower == "regexp_contains") &&
+      args.size() == 2 && args[0] == col_str &&
+      st.Type() == ValueType::kVarChar && !st.IsJson()) {
+    if (args[1] == "NULL") {
+      if (unknown_frac_out != nullptr && total_rows > 0.0) {
+        *unknown_frac_out = 1.0;
+      }
+      return 0.0;
+    }
+    if (unknown_frac_out != nullptr && total_rows > 0.0) {
+      *unknown_frac_out = ClampProbability(Dbl(st.NullCount()) / total_rows);
+    }
+    if (total_rows <= 0.0 || nn <= 0.0) {
+      return 0.0;
+    }
+    std::string pat;
+    if (!DecodeFullJsonQuotedString(args[1], &pat)) {
+      return std::nullopt;
+    }
+    if (pat.empty()) {
+      return ClampProbability(nn / total_rows);
+    }
+    if (st.BigramDf() == nullptr) {
+      return std::nullopt;
+    }
+    std::optional<std::string> query;
+    if (fn_lower == "contains_substr") {
+      // CONTAINS_SUBSTR uses NFKC + Unicode casefold; restrict to ASCII where
+      // it matches BigramDfStats ASCII folding.
+      if (!IsPureAscii(pat)) {
+        return std::nullopt;
+      }
+      query = pat;
+    } else {
+      query = ExtractTrivialRegexpBigramQuery(pat);
+    }
+    if (!query.has_value()) {
+      return std::nullopt;
+    }
+    const auto bigram_sel =
+        st.EstimateBigramSelectivity(*query, table.IsSampled());
+    if (!bigram_sel.has_value()) {
+      return std::nullopt;
+    }
+    const double count = std::min(nn, std::max(nn * (*bigram_sel), 1.0));
+    return ClampProbability(count / total_rows);
+  }
+
+  std::string_view val_arg;
+  bool is_array_includes = false;
+  if (fn_lower == "__quantified__" && args.size() == 4 && args[1] == col_str) {
+    std::string op_str;
+    std::string quant_str;
+    if (!DecodeFullJsonQuotedString(args[2], &op_str) ||
+        !DecodeFullJsonQuotedString(args[3], &quant_str) || op_str != "=" ||
+        (quant_str != "ANY" && quant_str != "SOME")) {
+      return std::nullopt;
+    }
+    val_arg = args[0];
+  } else if (fn_lower == "array_includes" && args.size() == 2 &&
+             args[0] == col_str) {
+    val_arg = args[1];
+    is_array_includes = true;
+  } else {
+    return std::nullopt;
+  }
+  if (st.Type() != ValueType::kArray || st.CompositeStats() == nullptr) {
+    return std::nullopt;
+  }
+  const auto* arr = std::get_if<ArrayColumnStats>(&st.CompositeStats()->data);
+  if (arr == nullptr) {
+    return std::nullopt;
+  }
+  const auto lit_opt = ParsePrintedScalarLiteral(val_arg);
+  if (!lit_opt.has_value()) {
+    return std::nullopt;
+  }
+  if (total_rows <= 0.0) {
+    return 0.0;
+  }
+  if (unknown_frac_out != nullptr && is_array_includes) {
+    *unknown_frac_out =
+        lit_opt->IsNull() ? 1.0
+                          : ClampProbability(Dbl(st.NullCount()) / total_rows);
+  }
+  if (nn <= 0.0 || lit_opt->IsNull() || IsDoubleNaN(*lit_opt)) {
+    if (unknown_frac_out != nullptr && !is_array_includes &&
+        lit_opt->IsNull() && nn > 0.0) {
+      const double ne_null =
+          std::max(0.0, nn - std::min(nn, Dbl(arr->empty_count)));
+      *unknown_frac_out = ClampProbability(ne_null / total_rows);
+    }
+    return 0.0;
+  }
+  const double empty = std::min(nn, Dbl(arr->empty_count));
+  const double ne = std::max(0.0, nn - empty);
+  const double nn_elem_frac = std::clamp(1.0 - arr->elem_null_frac, 0.0, 1.0);
+  const double total_nn_elems = nn * std::max(0.0, arr->avg_len) * nn_elem_frac;
+  if (ne <= 0.0 || !(total_nn_elems > 0.0)) {
+    return 0.0;
+  }
+  const double avg_nn_per_ne = total_nn_elems / ne;
+  double mcv_sum = 0.0;
+  double matched_mcv_count = 0.0;
+  for (const ValueFrequency& f : arr->elem_mcv) {
+    if (f.count == 0 || f.truncated || IsDoubleNaN(f.value)) {
+      continue;
+    }
+    const double fc = Dbl(f.count);
+    mcv_sum += fc;
+    const CoercedBound cb = CoerceBound(
+        *lit_opt, f.value.type, f.value.IsUnsigned(), BinaryOperation::kEquals);
+    if (cb.kind == CoercedBound::Kind::kValue) {
+      const Collation c = f.value.IsCaseInsensitive()
+                              ? Collation::kCaseInsensitive
+                              : Collation::kNone;
+      if (CompareUnderCollation(f.value, cb.value, c) == 0) {
+        matched_mcv_count += fc;
+      }
+    }
+  }
+  double match_rows = 0.0;
+  auto row_hit_prob = [&](double p_elem) -> double {
+    if (p_elem >= 1.0) {
+      return 1.0;
+    }
+    if (!(p_elem > 0.0)) {
+      return 0.0;
+    }
+    return std::clamp(-std::expm1(avg_nn_per_ne * std::log1p(-p_elem)), 0.0,
+                      1.0);
+  };
+  if (matched_mcv_count > 0.0) {
+    const double p_elem =
+        std::clamp(matched_mcv_count / total_nn_elems, 0.0, 1.0);
+    match_rows = std::min({ne * row_hit_prob(p_elem), matched_mcv_count, ne});
+  } else {
+    const double rem_elems = std::max(0.0, total_nn_elems - mcv_sum);
+    const double rem_ndv = arr->elem_ndv > arr->elem_mcv.size()
+                               ? Dbl(arr->elem_ndv - arr->elem_mcv.size())
+                               : 0.0;
+    if (rem_elems > 0.0 && rem_ndv > 0.0) {
+      const double p_elem =
+          std::clamp((rem_elems / total_nn_elems) / rem_ndv, 0.0, 1.0);
+      match_rows = std::min(ne * row_hit_prob(p_elem), ne);
+    } else if (table.IsSampled()) {
+      match_rows = 0.5;
+    }
+  }
+  if (unknown_frac_out != nullptr && !is_array_includes &&
+      arr->elem_null_frac > 0.0) {
+    const double p_has_null =
+        arr->elem_null_frac >= 1.0
+            ? 1.0
+            : std::clamp(-std::expm1((nn * std::max(0.0, arr->avg_len) / ne) *
+                                     std::log1p(-arr->elem_null_frac)),
+                         0.0, 1.0);
+    *unknown_frac_out = ClampProbability(
+        (std::max(0.0, ne - match_rows) * p_has_null) / total_rows);
+  }
+  return ClampProbability(match_rows / total_rows);
 }
 
 double EstimatePredicate(const TableStatistics& table, const Schema& schema,
@@ -8844,6 +9680,12 @@ double EstimatePredicate(const TableStatistics& table,
       } else if (const auto comp_unk =
                      CompositePredicateUnknownFrac(table, schema, ch)) {
         unknown_frac = *comp_unk;
+      } else if (ch && ch->Type() == TypeTag::kFunctionCallExp) {
+        double fn_unk = 0.0;
+        if (EstimateScalarFunctionPredicate(table, schema, ch, &fn_unk)
+                .has_value()) {
+          unknown_frac = fn_unk;
+        }
       }
       return ClampProbability(
           1.0 - EstimatePredicate(table, schema, ch, is_blind_fallback) -
@@ -9052,6 +9894,10 @@ double EstimatePredicate(const TableStatistics& table,
       if (acc->kind == CompositeAccessor::Kind::kFieldValue && acc->is_bool) {
         return ClampProbability(0.5 * acc->non_null_rows / acc->total_rows);
       }
+    }
+    if (const auto fn_sel =
+            EstimateScalarFunctionPredicate(table, schema, predicate)) {
+      return *fn_sel;
     }
   }
   if (predicate->Type() != TypeTag::kBinaryExp) {
@@ -9541,6 +10387,13 @@ double EstimatePredicate(const TableStatistics& table,
                 const int lo_vs_hi = CompareUnderCollation(*a_lo, *b_hi, cc);
                 if (!trunc_any && (lo_vs_hi > 0 || (lo_vs_hi == 0 && !inc))) {
                   return 0.0;
+                }
+                if (!trunc_any) {
+                  if (const auto hp = EstimateColumnLessThanProb(
+                          a_st, b_st, inc, cc, a_st.CollationId());
+                      hp.has_value()) {
+                    return ClampProbability(both_fin * (*hp));
+                  }
                 }
                 if (IsGapMetricType(a_st.Type())) {
                   const long double pa0 = Position(*a_lo, 0, 0);
@@ -15980,7 +16833,8 @@ AutoExtendedSpecs BuildAutoExtendedSpecs(
     for (size_t c = 0; c < col_count; ++c) {
       const Constraint::ConstraintType ct =
           schema.GetColumn(c).GetConstraint().ctype;
-      if (ct == Constraint::kPrimaryKey || ct == Constraint::kUnique) {
+      if (ct == Constraint::kPrimaryKey || ct == Constraint::kUnique ||
+          ct == Constraint::kIndex || ct == Constraint::kForeign) {
         push_key(static_cast<uint16_t>(c));
       }
     }
@@ -16000,6 +16854,18 @@ AutoExtendedSpecs BuildAutoExtendedSpecs(
         if (off >= 0 && static_cast<size_t>(off) < col_count) {
           is_fk_child_col[static_cast<size_t>(off)] = true;
         }
+      }
+    }
+  } else {
+    for (size_t c = 0; c < col_count; ++c) {
+      const Constraint::ConstraintType ct =
+          schema.GetColumn(c).GetConstraint().ctype;
+      if (ct == Constraint::kIndex || ct == Constraint::kPrimaryKey ||
+          ct == Constraint::kUnique) {
+        is_indexed_col[c] = true;
+      }
+      if (ct == Constraint::kForeign) {
+        is_fk_child_col[c] = true;
       }
     }
   }
