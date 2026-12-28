@@ -3253,13 +3253,19 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
   EXPECT_GE(rare_lim[0].local_cost, rare_alts[0].startup_cost);
   EXPECT_DOUBLE_EQ(rare_lim[0].startup_cost, rare_alts[0].startup_cost);
 
-  // 1-char query yields zero bigrams -> falls back to FullScan cost.
+  // 1-char query yields zero bigrams -> falls back to FullScan (same scan I/O
+  // and startup as unfiltered baseline, plus pushed-down filter CPU).
   const Expression short_search = FunctionCallExp(
       "SEARCH_SUBSTRING", {ColumnValueExp(ColumnName("SearchCboTbl", "body")),
                            ConstantValueExp(Value("a"))});
   const auto short_alts = cost_for("SearchCboTbl", short_search);
   ASSERT_EQ(short_alts.size(), 1U);
-  EXPECT_DOUBLE_EQ(short_alts[0].local_cost, base[0].local_cost);
+  EXPECT_DOUBLE_EQ(short_alts[0].cost_breakdown.rand_io, 0.0);
+  EXPECT_DOUBLE_EQ(short_alts[0].cost_breakdown.seq_io,
+                   base[0].cost_breakdown.seq_io);
+  EXPECT_GT(short_alts[0].cost_breakdown.cpu, 0.0);
+  EXPECT_DOUBLE_EQ(short_alts[0].local_cost - short_alts[0].cost_breakdown.cpu,
+                   base[0].local_cost);
 
   // Low-selectivity LIKE on a wide column (est_sel > 0.25) falls back.
   // Use a bigram ("xx") present in every row so BigramDfStats also reports
@@ -3271,7 +3277,12 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
       BinaryOperation::kLike, ConstantValueExp(Value("%xx%")));
   const auto wide_like = cost_for("SearchWideTbl", broad_like);
   ASSERT_EQ(wide_like.size(), 1U);
-  EXPECT_DOUBLE_EQ(wide_like[0].local_cost, wide_base[0].local_cost);
+  EXPECT_DOUBLE_EQ(wide_like[0].cost_breakdown.rand_io, 0.0);
+  EXPECT_DOUBLE_EQ(wide_like[0].cost_breakdown.seq_io,
+                   wide_base[0].cost_breakdown.seq_io);
+  EXPECT_GT(wide_like[0].cost_breakdown.cpu, 0.0);
+  EXPECT_DOUBLE_EQ(wide_like[0].local_cost - wide_like[0].cost_breakdown.cpu,
+                   wide_base[0].local_cost);
 
   // Collated und:ci column skips non-exact LIKE search-index costing.
   const auto ci_base = cost_for("SearchCiTbl", Expression());
@@ -3281,7 +3292,12 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
       ConstantValueExp(Value("%rare_unique_token_xyz%")));
   const auto ci_alts = cost_for("SearchCiTbl", ci_like);
   ASSERT_EQ(ci_alts.size(), 1U);
-  EXPECT_DOUBLE_EQ(ci_alts[0].local_cost, ci_base[0].local_cost);
+  EXPECT_DOUBLE_EQ(ci_alts[0].cost_breakdown.rand_io, 0.0);
+  EXPECT_DOUBLE_EQ(ci_alts[0].cost_breakdown.seq_io,
+                   ci_base[0].cost_breakdown.seq_io);
+  EXPECT_GT(ci_alts[0].cost_breakdown.cpu, 0.0);
+  EXPECT_DOUBLE_EQ(ci_alts[0].local_cost - ci_alts[0].cost_breakdown.cpu,
+                   ci_base[0].local_cost);
 }
 
 TEST_F(PlanTest, MergeJoinPricesUnsortedSortAndWidthSymmetricallyWithHashJoin) {

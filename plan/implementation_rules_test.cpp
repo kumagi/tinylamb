@@ -14185,5 +14185,253 @@ TEST_F(ImplementationRulesTest,
   EXPECT_DOUBLE_EQ(eval_card({eq}, eq_and_false, sra, nullptr), 0.0);
 }
 
+TEST_F(ImplementationRulesTest,
+       EstimateExprEvalCostDifferentiatesFunctionCategories) {
+  const Schema sc(
+      "fn_t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar),
+               Column("v", ValueType::kBytes)});
+  const Plan leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  Memo m;
+  const GroupId g = m.Build({"fn_t"});
+  const BestPlan ch{.plan = leaf, .cost = 100.0, .estimated_rows = 1000.0};
+  const Expression k = ColumnValueExp(ColumnName("fn_t", "k"));
+  const Expression s = ColumnValueExp(ColumnName("fn_t", "s"));
+  const Expression v = ColumnValueExp(ColumnName("fn_t", "v"));
+  auto call = [](std::string name, std::vector<Expression> args) -> Expression {
+    return std::make_shared<FunctionCallExpression>(std::move(name),
+                                                    std::move(args));
+  };
+  auto sel_cost = [&](Expression pred) -> double {
+    const auto alts =
+        FindRule("selection")
+            .Apply(m, g,
+                   LogicalExpression{.operation = LogicalOperator::kSelection,
+                                     .children = {g},
+                                     .predicate = std::move(pred)},
+                   {ch}, PhysicalProperties{}, RuleContext::Empty());
+    EXPECT_EQ(alts.size(), 1U);
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+
+  const double c_abs = sel_cost(call("ABS", {k}));
+  const double c_coalesce =
+      sel_cost(call("COALESCE", {k, ConstantValueExp(Value(int64_t{0}))}));
+  const double c_lower = sel_cost(call("LOWER", {s}));
+  const double c_substr =
+      sel_cost(call("CONTAINS_SUBSTR", {s, ConstantValueExp(Value("a"))}));
+  const double c_md5 = sel_cost(call("MD5", {s}));
+  const double c_json =
+      sel_cost(call("JSON_EXTRACT", {s, ConstantValueExp(Value("$.a"))}));
+  const double c_cos = sel_cost(call("COSINE_DISTANCE", {v, v}));
+  const double c_regex =
+      sel_cost(call("REGEXP_CONTAINS", {s, ConstantValueExp(Value("a.*b"))}));
+  const double c_udf = sel_cost(call("custom_user_udf", {s}));
+
+  EXPECT_DOUBLE_EQ(c_abs, c_coalesce);
+  EXPECT_LT(c_abs, c_lower);
+  EXPECT_LT(c_lower, c_substr);
+  EXPECT_LT(c_substr, c_md5);
+  EXPECT_LT(c_md5, c_json);
+  EXPECT_LT(c_json, c_cos);
+  EXPECT_LT(c_cos, c_regex);
+  EXPECT_LT(c_regex, c_udf);
+}
+
+TEST_F(ImplementationRulesTest,
+       FullScanPricesPushedFilterCpuScaledByZoneMapAndDop) {
+  const std::string tname = "fs_fcpu_" + RandomString(8);
+  const Schema sc(tname, {Column("k", ValueType::kInt64),
+                          Column("s", ValueType::kVarChar)});
+  TransactionContext tx = db_->BeginContext();
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+  ASSERT_SUCCESS(db_->CreateIndex(
+      tx, tname, IndexSchema("idx_" + tname, {0}, {1}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_val, db_->GetTable(tx, tname));
+  auto tbl = std::make_shared<Table>(std::move(tbl_val));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(20000,
+             {plan_detail::MakeUniformIntRangeStats(0, 19999, 20000, 0),
+              ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000,
+                                        {}, {}, {}, {}, 0.0, 0.0, 1.0, 16.0)},
+             0, /*is_measured=*/true);
+
+  const Expression k = ColumnValueExp(ColumnName(tname, "k"));
+  const Expression s = ColumnValueExp(ColumnName(tname, "s"));
+  const Expression abs_pred = BinaryExpressionExp(
+      std::make_shared<FunctionCallExpression>("ABS",
+                                               std::vector<Expression>{k}),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression regex_pred = std::make_shared<FunctionCallExpression>(
+      "REGEXP_CONTAINS",
+      std::vector<Expression>{s, ConstantValueExp(Value("a.*b"))});
+
+  auto run_scan = [&](const Expression& pred, size_t dop) {
+    Memo memo;
+    const GroupId g =
+        pred ? memo.Build({tname}, {{pred, {tname}}}) : memo.Build({tname});
+    RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = dop;
+    return FindRule("scan").Apply(memo, g, memo.Get(g).expressions.front(), {},
+                                  PhysicalProperties{}, rctx);
+  };
+
+  const auto unfilt = FullScanAlts(run_scan(nullptr, 1));
+  const auto cheap = FullScanAlts(run_scan(abs_pred, 1));
+  const auto heavy = FullScanAlts(run_scan(regex_pred, 1));
+  const auto heavy_dop4 = FullScanAlts(run_scan(regex_pred, 4));
+  ASSERT_EQ(unfilt.size(), 1U);
+  ASSERT_EQ(cheap.size(), 1U);
+  ASSERT_EQ(heavy.size(), 1U);
+  ASSERT_EQ(heavy_dop4.size(), 1U);
+  EXPECT_DOUBLE_EQ(unfilt[0].cost_breakdown.cpu, 0.0);
+  EXPECT_NEAR(cheap[0].cost_breakdown.cpu, 20000.0 * 3.0 * 0.05, 1e-6);
+  EXPECT_NEAR(heavy[0].cost_breakdown.cpu, 20000.0 * 40.0 * 0.05, 1e-6);
+  EXPECT_NEAR(
+      heavy_dop4[0].cost_breakdown.cpu,
+      heavy[0].cost_breakdown.cpu / cost_model::ParallelSpeedup(4, 0.85), 1e-6);
+  EXPECT_DOUBLE_EQ(heavy[0].local_cost, heavy[0].cost_breakdown.startup +
+                                            heavy[0].cost_breakdown.seq_io +
+                                            heavy[0].cost_breakdown.cpu);
+
+  // Unselective covering index + expensive regex symmetrically charges regex
+  // CPU on the index alternative, so parallel full scan (dop=4) stays cheaper.
+  const Expression broad_regex = BinaryExpressionExp(
+      BinaryExpressionExp(k, BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{0}))),
+      BinaryOperation::kAnd, regex_pred);
+  const auto broad_all = run_scan(broad_regex, 4);
+  const auto broad_fs = FullScanAlts(broad_all);
+  const auto broad_idx = IndexScanAlts(broad_all);
+  ASSERT_EQ(broad_fs.size(), 1U);
+  ASSERT_FALSE(broad_idx.empty());
+  for (const PlanAlternative& ia : broad_idx) {
+    EXPECT_NEAR(ia.cost_breakdown.cpu, 20000.0 * 40.0 * 0.05, 1e-6);
+    EXPECT_LT(broad_fs[0].local_cost, ia.local_cost);
+  }
+
+  // Selective point lookup + expensive regex still prefers the index scan.
+  const Expression narrow_regex = BinaryExpressionExp(
+      BinaryExpressionExp(k, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      BinaryOperation::kAnd, regex_pred);
+  const auto narrow_all = run_scan(narrow_regex, 1);
+  const auto narrow_fs = FullScanAlts(narrow_all);
+  const auto narrow_idx = IndexScanAlts(narrow_all);
+  ASSERT_EQ(narrow_fs.size(), 1U);
+  ASSERT_FALSE(narrow_idx.empty());
+  const double best_idx =
+      std::ranges::min_element(narrow_idx, {}, &PlanAlternative::local_cost)
+          ->local_cost;
+  EXPECT_LT(best_idx, narrow_fs[0].local_cost);
+  // Short-circuiting along the ranked conjunct order attenuates the trailing
+  // regex CPU after selective `k = 1`.
+  EXPECT_LT(narrow_fs[0].cost_breakdown.cpu,
+            heavy[0].cost_breakdown.cpu * 0.25);
+
+  ASSERT_SUCCESS(tx.Abort());
+
+  // Non-covering index + broad regex at dop=1 also stays costlier than full
+  // scan (even when UDF/regex dominates scan I/O).
+  const std::string nc_name = "fs_fcpu_nc_" + RandomString(8);
+  const Schema nc_sc(nc_name, {Column("k", ValueType::kInt64),
+                               Column("s", ValueType::kVarChar)});
+  TransactionContext ntx = db_->BeginContext();
+  ASSERT_SUCCESS(db_->CreateTable(ntx, nc_sc).GetStatus());
+  ASSERT_SUCCESS(db_->CreateIndex(
+      ntx, nc_name,
+      IndexSchema("idx_" + nc_name, {0}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, nc_tbl_val, db_->GetTable(ntx, nc_name));
+  auto nc_tbl = std::make_shared<Table>(std::move(nc_tbl_val));
+  auto nc_st = std::make_shared<TableStatistics>(nc_sc);
+  nc_st->Assign(
+      20000,
+      {plan_detail::MakeUniformIntRangeStats(0, 19999, 20000, 0),
+       ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000, {}, {},
+                                 {}, {}, 0.0, 0.0, 1.0, 16.0)},
+      0, /*is_measured=*/true);
+  const Expression nc_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName(nc_name, "k")),
+                          BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{0}))),
+      BinaryOperation::kAnd,
+      std::make_shared<FunctionCallExpression>(
+          "REGEXP_CONTAINS",
+          std::vector<Expression>{ColumnValueExp(ColumnName(nc_name, "s")),
+                                  ConstantValueExp(Value("a.*b"))}));
+  Memo nc_memo;
+  const GroupId nc_g = nc_memo.Build({nc_name}, {{nc_pred, {nc_name}}});
+  RuleContext nc_ctx;
+  nc_ctx.tables = {{nc_name, nc_tbl}};
+  nc_ctx.statistics = {{nc_name, nc_st}};
+  nc_ctx.effective_dop = 1;
+  const auto nc_alts = FindRule("scan").Apply(
+      nc_memo, nc_g, nc_memo.Get(nc_g).expressions.front(), {},
+      PhysicalProperties{}, nc_ctx);
+  const auto nc_fs = FullScanAlts(nc_alts);
+  const auto nc_idx = IndexScanAlts(nc_alts);
+  ASSERT_EQ(nc_fs.size(), 1U);
+  ASSERT_FALSE(nc_idx.empty());
+  for (const PlanAlternative& ia : nc_idx) {
+    EXPECT_LT(nc_fs[0].local_cost, ia.local_cost);
+  }
+  ASSERT_SUCCESS(ntx.Abort());
+
+  // TLCS ZoneMap block skipping scales pushed-down filter CPU by surviving
+  // fraction (0 matching blocks -> 0.05 floor vs all matching -> 1.0).
+  const std::string zm_name = "fs_fcpu_zm_" + RandomString(8);
+  {
+    TransactionContext wtx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(wtx,
+                         Schema(zm_name, {Column("k", ValueType::kInt64),
+                                          Column("p", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, zt, db_->GetTable(wtx, zm_name));
+    const std::string pad(40, 'p');
+    for (int64_t i = 0; i < 6000; ++i) {
+      ASSERT_SUCCESS(
+          zt.Insert(wtx.txn_, Row({Value(i), Value(std::string(pad))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  {
+    TransactionContext stx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(stx, zm_name, false, true, false));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  {
+    TransactionContext rtx = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, zt, rtx.GetTable(zm_name));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, zst,
+                          rtx.GetStats(zm_name));
+    ASSERT_NE(zt->GetBackingTlcsStore(), nullptr);
+    auto zm_cpu = [&](BinaryOperation op) -> double {
+      const Expression pred =
+          BinaryExpressionExp(ColumnValueExp(ColumnName(zm_name, "k")), op,
+                              ConstantValueExp(Value(int64_t{0})));
+      Memo memo;
+      const GroupId g = memo.Build({zm_name}, {{pred, {zm_name}}});
+      RuleContext rctx;
+      rctx.transaction = &rtx;
+      rctx.tables = {{zm_name, zt}};
+      rctx.statistics = {{zm_name, zst}};
+      rctx.effective_dop = 1;
+      const auto alts = FullScanAlts(
+          FindRule("scan").Apply(memo, g, memo.Get(g).expressions.front(), {},
+                                 PhysicalProperties{}, rctx));
+      EXPECT_EQ(alts.size(), 1U);
+      return alts.empty() ? -1.0 : alts[0].cost_breakdown.cpu;
+    };
+    const double miss_cpu = zm_cpu(BinaryOperation::kLessThan);
+    const double hit_cpu = zm_cpu(BinaryOperation::kGreaterThanEquals);
+    EXPECT_NEAR(miss_cpu, 6000.0 * 0.05 * 0.05, 1e-6);
+    EXPECT_NEAR(hit_cpu, 6000.0 * 1.0 * 0.05, 1e-6);
+    ASSERT_SUCCESS(rtx.Abort());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

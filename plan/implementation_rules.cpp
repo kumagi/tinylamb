@@ -418,6 +418,169 @@ bool IsRedundantEquiJoinConj(const Plan& plan, const Schema& psc,
         col1.GetCollation() == col2.GetCollation()));
   return safe_type && PredEnforcedByEquiJoin(plan, o1, o2);
 }
+// Per-call evaluation units (multiplied by
+// `cost_model::kDefaultWeights.expr_eval_unit`) grouped by general built-in
+// `ScalarFunctionId` tier (with `kUnknown` priced as a UDF).
+constexpr double kFnLightUnits = 2.0;
+constexpr double kFnDefaultUnits = 6.0;
+constexpr double kFnSubstringUnits = 8.0;
+constexpr double kFnCryptoHashUnits = 12.0;
+constexpr double kFnJsonUnits = 20.0;
+constexpr double kFnVectorUnits = 32.0;
+constexpr double kFnRegexUnits = 40.0;
+constexpr double kFnUdfUnits = 50.0;
+
+double ScalarFunctionEvalUnits(ScalarFunctionId id) noexcept {
+  if (IsIntegerDatePart(id)) {
+    return kFnLightUnits;
+  }
+  using enum ScalarFunctionId;
+  switch (id) {
+    case kUnknown:
+      return kFnUdfUnits;
+    case kAbs:
+    case kArrayElementOffset:
+    case kArrayElementOrdinal:
+    case kArrayElementSafeOffset:
+    case kArrayElementSafeOrdinal:
+    case kArrayFirst:
+    case kArrayLast:
+    case kArrayLength:
+    case kAscii:
+    case kBitCastToInt64:
+    case kBitCastToUint64:
+    case kBitCount:
+    case kBool:
+    case kByteLength:
+    case kCeil:
+    case kCeiling:
+    case kCoalesce:
+    case kCollate:
+    case kCurrentDate:
+    case kCurrentDatetime:
+    case kCurrentTime:
+    case kCurrentTimestamp:
+    case kCurrentUser:
+    case kDate:
+    case kDateFromUnixDate:
+    case kDatetime:
+    case kDiv:
+    case kElement:
+    case kExtractDate:
+    case kExtractDatetime:
+    case kExtractOther:
+    case kExtractTime:
+    case kExtractWeekWithParam:
+    case kFloat64:
+    case kFloor:
+    case kGetField:
+    case kGreatest:
+    case kIeeeDivide:
+    case kIf:
+    case kIferror:
+    case kIfnull:
+    case kInt64:
+    case kInternalBetween:
+    case kInternalBitAnd:
+    case kInternalBitOr:
+    case kInternalBitXor:
+    case kInternalBoolTag:
+    case kInternalGetFieldSafe:
+    case kInternalShiftLeft:
+    case kInternalShiftRight:
+    case kIsInf:
+    case kIsNan:
+    case kIserror:
+    case kLaxBool:
+    case kLaxFloat64:
+    case kLaxInt64:
+    case kLaxString:
+    case kLeast:
+    case kMod:
+    case kNullif:
+    case kNulliferror:
+    case kOctetLength:
+    case kOffset:
+    case kOrdinal:
+    case kPi:
+    case kRound:
+    case kSafeAdd:
+    case kSafeDivide:
+    case kSafeMultiply:
+    case kSafeNegate:
+    case kSafeSubtract:
+    case kSessionUser:
+    case kSign:
+    case kString:
+    case kTime:
+    case kTimestamp:
+    case kTrunc:
+    case kTruncate:
+    case kUnixDate:
+    case kUnixMicros:
+    case kUnixMillis:
+    case kUnixSeconds:
+    case kUser:
+    case kWeek:
+      return kFnLightUnits;
+    case kContainsSubstr:
+    case kSearchSubstring:
+      return kFnSubstringUnits;
+    case kGenerateUuid:
+    case kInitcap:
+    case kMd5:
+    case kNormalize:
+    case kNormalizeAndCasefold:
+    case kSha1:
+    case kSha256:
+    case kSha512:
+      return kFnCryptoHashUnits;
+    case kInternalStructJson:
+    case kJsonArray:
+    case kJsonArrayLength:
+    case kJsonExists:
+    case kJsonExtract:
+    case kJsonExtractArray:
+    case kJsonExtractScalar:
+    case kJsonExtractStringArray:
+    case kJsonInsert:
+    case kJsonKeys:
+    case kJsonObject:
+    case kJsonQuery:
+    case kJsonQueryArray:
+    case kJsonRemove:
+    case kJsonReplace:
+    case kJsonSet:
+    case kJsonType:
+    case kJsonValue:
+    case kJsonValueArray:
+    case kParseJson:
+    case kToJson:
+    case kToJsonString:
+      return kFnJsonUnits;
+    case kCosineDistance:
+    case kEuclideanDistance:
+      return kFnVectorUnits;
+    case kByteRegexpExtract:
+    case kByteRegexpExtractAll:
+    case kByteRegexpInstr:
+    case kByteRegexpMatch:
+    case kByteRegexpReplace:
+    case kEditDistance:
+    case kRegexpContains:
+    case kRegexpExtract:
+    case kRegexpExtractAll:
+    case kRegexpExtractGroups:
+    case kRegexpInstr:
+    case kRegexpMatch:
+    case kRegexpReplace:
+    case kRegexpSubstr:
+      return kFnRegexUnits;
+    default:
+      return kFnDefaultUnits;
+  }
+}
+
 // Estimates per-row evaluation cost of `expr` in sequential-row-scan units
 // (scaled by `cost_model::kDefaultWeights.expr_eval_unit`).
 double EstimateExprEvalCost(const Expr& expr) {
@@ -462,7 +625,8 @@ double EstimateExprEvalCost(const Expr& expr) {
         units += 3.0;
         break;
       case TT::kFunctionCallExp:
-        units += 6.0;
+        units +=
+            ScalarFunctionEvalUnits(cur->AsFunctionCallExpression().FuncId());
         break;
       case TT::kQueryExp:
         // Un-decorrelated subquery is dramatically costlier than a scalar op.
@@ -799,12 +963,46 @@ bool HasUsableLSTableStore(const Table& tbl, const PP& req, const RC& ctx,
   return narrow && check_store(tbl.GetProjectedLSTableStore());
 }
 
+// Estimates expected per-row CPU cost of `pred` along its conjunct order,
+// attenuating later conjuncts by cumulative selectivity (floored at `min_sel`,
+// the joint surviving row fraction, so correlated conjuncts never drop below
+// the filtered output estimate). Matches Hellerstein-Stonebraker ordering from
+// `OrderConjunctsByPredicateRank` so in-scan filters are not charged for rows
+// already rejected by earlier conjuncts (e.g. against `in_list_to_semi_join`).
+double EstimateScanFilterPerRow(const Expr& pred, const Schema& sc,
+                                const TS& st, double min_sel, const RC* ctx) {
+  if (!pred || IsConstTrue(pred)) {
+    return 0.0;
+  }
+  const double floor_sel = std::clamp(min_sel, 0.0, 1.0);
+  const bool can_sel = st.IsMeasured() && st.Rows() > 0;
+  double cum_sel = 1.0;
+  double total = 0.0;
+  for (const Expr& conj : SplitConjuncts(pred)) {
+    if (!conj || IsConstTrue(conj)) {
+      continue;
+    }
+    const double ec = std::max(cost_model::kDefaultWeights.expr_eval_unit,
+                               EstimateExprEvalCost(conj));
+    total += cum_sel * ec;
+    if (can_sel && !ContainsParameterSlot(conj) &&
+        !ContainsVolatileCall(conj)) {
+      const double s = CachedSelectivity(ctx, st, sc, conj);
+      if (std::isfinite(s)) {
+        cum_sel = std::max(floor_sel, cum_sel * std::clamp(s, 0.0, 1.0));
+      }
+    }
+  }
+  return total;
+}
+
 cost_model::PlanCost ComputeFullScanPlanCost(
     const Table& tbl, const TS& st, const FullScanPlan& base,
     size_t access_rows, bool narrow, const PP& req, size_t scan_limit,
     const RC& ctx,
     const std::vector<IntegerPeekCompare>* zm_int_peeks = nullptr,
-    const std::vector<VarcharPeekCompare>* zm_vc_peeks = nullptr) {
+    const std::vector<VarcharPeekCompare>* zm_vc_peeks = nullptr,
+    double* out_surviving_frac = nullptr, double* out_dfac = nullptr) {
   const size_t tb = std::max<size_t>(
       1, plan_detail::EstimatePlanRowBytes(tbl.GetSchema(), &st, 0));
   const size_t rb =
@@ -868,6 +1066,7 @@ cost_model::PlanCost ComputeFullScanPlanCost(
           : (!base.PeekCompares().empty() ? &base.PeekCompares() : nullptr);
   const std::vector<VarcharPeekCompare>* eff_vc_peeks =
       (zm_vc_peeks != nullptr && !zm_vc_peeks->empty()) ? zm_vc_peeks : nullptr;
+  double zm_surv = 1.0;
   if (blks > 0 && (eff_int_peeks != nullptr || eff_vc_peeks != nullptr)) {
     const uint32_t step = blks <= 64 ? 1 : (blks + 63) / 64;
     uint32_t sampled = 0, matched = 0;
@@ -878,7 +1077,8 @@ cost_model::PlanCost ComputeFullScanPlanCost(
               ? 1U
               : 0U;
     }
-    tfac *= sampled > 0 ? std::max(0.05, ToD(matched) / ToD(sampled)) : 1.0;
+    zm_surv = sampled > 0 ? std::max(0.05, ToD(matched) / ToD(sampled)) : 1.0;
+    tfac *= zm_surv;
   }
   const bool can_parallel =
       !req.require_row_position && scan_limit == kNoLimit &&
@@ -888,6 +1088,12 @@ cost_model::PlanCost ComputeFullScanPlanCost(
   const size_t dop = EffectivePlannerDop(ctx, dop_rows, can_parallel);
   const double dfac =
       dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
+  if (out_surviving_frac != nullptr) {
+    *out_surviving_frac = zm_surv;
+  }
+  if (out_dfac != nullptr) {
+    *out_dfac = dfac;
+  }
   const double scan_work = ToD(access_rows) * wscale * pfac * tfac * dfac;
   return cost_model::PlanCost{
       .startup = 16.0,
@@ -1769,8 +1975,9 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
         *base, std::vector<slot_t>(needed.begin(), needed.end()));
   }
   Plan fs;
+  Expr eff_pred;
   if (filter) {
-    Expr eff_pred = filter;
+    eff_pred = filter;
     if (!ContainsVolatileCall(filter)) {
       const Exprs conjs = SplitConjuncts(filter);
       Exprs kept;
@@ -1840,12 +2047,29 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
       (!filter && ctx.cardinality_override.has_value())
           ? std::min(lim, RowEstimate(*ctx.cardinality_override))
           : raw_access_rows;
-  cost_model::PlanCost scan_cost =
-      ComputeFullScanPlanCost(tbl, st, *base, fs_access_rows, narrow, req, lim,
-                              ctx, &zm_int_peeks, &zm_vc_peeks);
+  double zm_surv = 1.0;
+  double scan_dfac = 1.0;
+  cost_model::PlanCost scan_cost = ComputeFullScanPlanCost(
+      tbl, st, *base, fs_access_rows, narrow, req, lim, ctx, &zm_int_peeks,
+      &zm_vc_peeks, &zm_surv, &scan_dfac);
+  const double min_filter_sel =
+      (st.IsMeasured() && st.Rows() > 0)
+          ? std::clamp(ToD(fs->GetStats().Rows()) / ToD(st.Rows()), 0.0, 1.0)
+          : 0.0;
+  const double filter_per_row =
+      EstimateScanFilterPerRow(eff_pred, sc, st, min_filter_sel, &ctx);
+  if (filter_per_row > 0.0) {
+    const double filter_cpu =
+        ToD(fs_access_rows) * zm_surv * filter_per_row * scan_dfac;
+    if (std::isfinite(filter_cpu) && filter_cpu > 0.0) {
+      scan_cost.cpu += filter_cpu;
+      scan_cost.total += filter_cpu;
+    }
+  }
   if (req.require_row_position) {
     scan_cost.total = 2.0 * std::max(1.0, scan_cost.total);
-    scan_cost.seq_io = std::max(0.0, scan_cost.total - scan_cost.startup);
+    scan_cost.seq_io =
+        std::max(0.0, scan_cost.total - scan_cost.startup - scan_cost.cpu);
   }
   if (req.access_method == c::AccessMethod::kPreferIndex &&
       tbl.IndexCount() > 0) {
@@ -1856,8 +2080,23 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
   cost_model::PlanCost chosen = scan_cost;
   if (tbl.SearchIndexCount() > 0 && filter && !base->ReportsClusteredOrder() &&
       !ContainsParameterSlot(filter)) {
-    const auto search_cand =
-        ChooseSearchIndexCandidate(tbl, st, filter, req, ctx);
+    auto search_cand = ChooseSearchIndexCandidate(tbl, st, filter, req, ctx);
+    if (search_cand.has_value() && search_cand->has_cost &&
+        filter_per_row > 0.0) {
+      const double cand_rows =
+          std::max(1.0, ToD(fs_access_rows) * search_cand->selectivity);
+      const bool can_parallel =
+          !req.require_row_position && cand_rows >= 256.0 &&
+          !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN");
+      const size_t sdop = EffectivePlannerDop(ctx, cand_rows, can_parallel);
+      const double sdfac =
+          sdop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(sdop, 0.85));
+      const double cand_cpu = cand_rows * filter_per_row * sdfac;
+      if (std::isfinite(cand_cpu) && cand_cpu > 0.0) {
+        search_cand->cost.cpu += cand_cpu;
+        search_cand->cost.total += cand_cpu;
+      }
+    }
     if (search_cand.has_value() &&
         (!search_cand->has_cost || search_cand->cost.total < scan_cost.total)) {
       base->SetSearchIndexChoice(search_cand->choice);
@@ -1949,11 +2188,15 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     return RenameToRelation(std::move(p), out_rel, phys);
   };
   const auto push = [&](Plan p, double cost, double rows,
-                        bool covering_io = false) {
-    Alt alt = MkAlt(std::move(p), cost, rows);
+                        bool covering_io = false, double filter_cpu = 0.0) {
+    const double cpu =
+        (std::isfinite(filter_cpu) && filter_cpu > 0.0) ? filter_cpu : 0.0;
+    const double total = cost + cpu;
+    Alt alt = MkAlt(std::move(p), total, rows);
     alt.cost_breakdown =
-        covering_io ? cost_model::PlanCost{.total = cost, .seq_io = cost}
-                    : cost_model::PlanCost{.total = cost, .rand_io = cost};
+        covering_io
+            ? cost_model::PlanCost{.total = total, .cpu = cpu, .seq_io = cost}
+            : cost_model::PlanCost{.total = total, .cpu = cpu, .rand_io = cost};
     out.push_back(std::move(alt));
   };
   const auto scan_uncertainty_mult = [&](bool covering) -> double {
@@ -2066,10 +2309,30 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           covering_pts ? kCoveringIndexCostFactor : heap_fetch;
       const double leaf_io =
           IndexLeafPageIoCost(st, idx, acc_est, ToD(st.Rows()), bloat);
+      double pts_fcpu = 0.0;
+      if (filter) {
+        double res_per_row = 0.0;
+        for (const Expr& conj : SplitConjuncts(filter)) {
+          if (!conj || IsConstTrue(conj)) {
+            continue;
+          }
+          const bool key_only =
+              rg::all_of(conj->TouchedColumns(), [&](const CN& col) {
+                const int off = sc.Offset(col);
+                return off >= 0 && rg::find(idx.sc_.key_, ToSlot(off)) !=
+                                       idx.sc_.key_.end();
+              });
+          if (!key_only) {
+            res_per_row += std::max(cost_model::kDefaultWeights.expr_eval_unit,
+                                    EstimateExprEvalCost(conj));
+          }
+        }
+        pts_fcpu = acc_est * res_per_row;
+      }
       push(std::move(p),
            std::max(1.0, ((acc_est * per_row * bloat) + leaf_io) *
                              scan_uncertainty_mult(covering_pts)),
-           emit_est, covering_pts);
+           emit_est, covering_pts, pts_fcpu);
     }
   };
   std::unordered_map<slot_t, Vals> pt_sets;
@@ -2123,7 +2386,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                IndexLeafPageIoCost(st, idx, base_rows,
                                    std::max(1.0, unmeasured_rows), bloat);
         const double out_rows = card_ov.value_or(unmeasured_rows * fsel);
-        push(fin(std::move(p), false), cost, out_rows, cov);
+        const double ord_fcpu =
+            base_rows * EstimateScanFilterPerRow(filter, sc, st, fsel, &ctx);
+        push(fin(std::move(p), false), cost, out_rows, cov, ord_fcpu);
       }
     }
     if (!and_bm_done && !req.require_row_position && filter &&
@@ -2328,29 +2593,29 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       p = fin(std::move(p), true);
       const size_t acc = p->AccessRowCount();
       const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
+      const auto is_consumed_conj = [&](const Expr& conj) {
+        if (!conj || conj->Type() != TT::kBinaryExp) {
+          return false;
+        }
+        const auto& b = conj->AsBinaryExpression();
+        if (b.Op() != BO::kEquals && b.Op() != BO::kLessThan &&
+            b.Op() != BO::kLessThanEquals && b.Op() != BO::kGreaterThan &&
+            b.Op() != BO::kGreaterThanEquals) {
+          return false;
+        }
+        const Expr col_e = IsCol(b.Left())
+                               ? b.Left()
+                               : (IsCol(b.Right()) ? b.Right() : Expr{});
+        const Expr& val_e = IsCol(b.Left()) ? b.Right() : b.Left();
+        if (!col_e || !val_e || val_e->Type() != TT::kConstantValue) {
+          return false;
+        }
+        const int off = ColOff(col_e, sc);
+        return off >= 0 && consumed.contains(ToSlot(off));
+      };
       const bool range_covers_filter =
-          fcov ||
-          (one_disj && disjs.empty() && pt_sets.empty() &&
-           rg::all_of(SplitConjuncts(filter), [&](const Expr& conj) {
-             if (!conj || conj->Type() != TT::kBinaryExp) {
-               return false;
-             }
-             const auto& b = conj->AsBinaryExpression();
-             if (b.Op() != BO::kEquals && b.Op() != BO::kLessThan &&
-                 b.Op() != BO::kLessThanEquals && b.Op() != BO::kGreaterThan &&
-                 b.Op() != BO::kGreaterThanEquals) {
-               return false;
-             }
-             const Expr col_e = IsCol(b.Left())
-                                    ? b.Left()
-                                    : (IsCol(b.Right()) ? b.Right() : Expr{});
-             const Expr& val_e = IsCol(b.Left()) ? b.Right() : b.Left();
-             if (!col_e || !val_e || val_e->Type() != TT::kConstantValue) {
-               return false;
-             }
-             const int off = ColOff(col_e, sc);
-             return off >= 0 && consumed.contains(ToSlot(off));
-           }));
+          fcov || (one_disj && disjs.empty() && pt_sets.empty() &&
+                   rg::all_of(SplitConjuncts(filter), is_consumed_conj));
       double eff_acc =
           (has_rng && acc > 0)
               ? ToD(acc)
@@ -2368,8 +2633,19 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           (cost * (cov ? kCoveringIndexCostFactor : 1.0) * bloat) +
               IndexLeafPageIoCost(st, idx, eff_acc, ToD(st.Rows()), bloat));
       cost *= scan_uncertainty_mult(cov);
+      double rng_fcpu = 0.0;
+      if (filter && !range_covers_filter) {
+        double res_per_row = 0.0;
+        for (const Expr& conj : SplitConjuncts(filter)) {
+          if (conj && !IsConstTrue(conj) && !is_consumed_conj(conj)) {
+            res_per_row += std::max(cost_model::kDefaultWeights.expr_eval_unit,
+                                    EstimateExprEvalCost(conj));
+          }
+        }
+        rng_fcpu = eff_acc * res_per_row;
+      }
       const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
-      push(std::move(p), cost, rows, cov);
+      push(std::move(p), cost, rows, cov, rng_fcpu);
     }
   }
   if (!req.require_row_position && tbl.IndexCount() >= 2 && !disjs.empty()) {
