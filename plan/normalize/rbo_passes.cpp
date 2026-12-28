@@ -1911,7 +1911,10 @@ bool SubtreeSafeToDrop(const Memo& m,
         if (!rd::SimpleAgg(agg) ||
             !rd::OneOf(agg.GetType(), AT::kCount, AT::kMin, AT::kMax,
                        AT::kAnyValue) ||
-            (agg.Child() && !rd::SafePlannerExpression(m, agg.Child()))) {
+            (agg.Child() && !rd::SafePlannerExpression(m, agg.Child())) ||
+            (rd::OneOf(agg.GetType(), AT::kMin, AT::kMax) &&
+             (n.kids.size() != 1 || !n.kids[0] ||
+              !ExtremumCannotRaise(m, *n.kids[0], agg.Child())))) {
           return false;
         }
       } else if (rd::ContainsAggregate(t.expression) ||
@@ -13998,7 +14001,9 @@ bool ProjTargetSafeToDrop(const Memo& m, const NE& t) {
          rd::SafePlannerExpression(m, t.expression);
 }
 
-bool AggTargetSafeToDrop(const Memo& m, const NE& t) {
+// `input` is the child of the kAggregation node that computes `t`. COUNT and
+// ANY_VALUE accept every domain, so only MIN/MAX need a proven one.
+bool AggTargetSafeToDrop(const Memo& m, const LogicalNode& input, const NE& t) {
   if (!t.expression || HasNonCountStar(t.expression)) {
     return false;
   }
@@ -14014,6 +14019,10 @@ bool AggTargetSafeToDrop(const Memo& m, const NE& t) {
     if (a.GetType() == AT::kCount && !a.Distinct() &&
         (!a.Child() || IsUnqualifiedCountStar(a.Child()))) {
       return true;
+    }
+    if (rd::OneOf(a.GetType(), AT::kMin, AT::kMax) &&
+        !ExtremumCannotRaise(m, input, a.Child())) {
+      return false;
     }
     return a.Child() != nullptr && rd::SafePlannerExpression(m, a.Child());
   }
@@ -14620,7 +14629,7 @@ ColPruneResult PruneUnusedColumnsRec(  // NOLINT(misc-no-recursion)
                 first_agg_idx = i;
               }
               if (slots[ng + i].force_keep ||
-                  !AggTargetSafeToDrop(m, e.target_list[i])) {
+                  !AggTargetSafeToDrop(m, *node->kids[0], e.target_list[i])) {
                 keep_all[ng + i] = true;
               }
               if (keep_all[ng + i]) {

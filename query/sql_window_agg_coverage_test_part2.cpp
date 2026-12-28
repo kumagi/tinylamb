@@ -1480,4 +1480,44 @@ TEST_F(AggSmallCov, WindowTopKPreservesArgumentTypeErrors) {
   EXPECT_NE(bit_plan.find("TopN"), std::string::npos) << bit_plan;
 }
 
+TEST_F(AggSmallCov, ColumnPruningPreservesArgumentTypeErrors) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE ta (id INT64, grp INT64, arr ARRAY<INT64>, "
+                     "d DOUBLE);")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO ta VALUES (1, 1, NULL, 1.5), "
+                     "(2, 1, [10, 20], 2.5);")
+                     .GetStatus());
+
+  for (const std::string sql : {
+           "SELECT id FROM (SELECT id, COUNT(*) AS c, MIN(arr) AS ma FROM ta "
+           "GROUP BY id) sub;",
+           "SELECT id FROM (SELECT id, BIT_OR(d) OVER () AS bo FROM ta) sub;",
+           "SELECT id FROM (SELECT id, MAX(arr) OVER () AS ma FROM ta) sub;",
+       }) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+
+  const std::string agg_sql =
+      "SELECT id FROM (SELECT id, COUNT(*) AS c, MIN(grp) AS mg, COUNT(arr) AS "
+      "ca, ANY_VALUE(arr) AS av FROM ta GROUP BY id) sub;";
+  const std::string win_sql =
+      "SELECT id FROM (SELECT id, BIT_OR(grp) OVER () AS bo FROM ta) sub;";
+  for (const std::string& sql : {agg_sql, win_sql}) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_EQ(rows.size(), 2U) << sql;
+  }
+  const std::string agg_plan =
+      ExplainText(engine_.get(), context_.get(), agg_sql);
+  EXPECT_EQ(agg_plan.find("MIN("), std::string::npos) << agg_plan;
+  EXPECT_EQ(agg_plan.find("ANY_VALUE("), std::string::npos) << agg_plan;
+  const std::string win_plan =
+      ExplainText(engine_.get(), context_.get(), win_sql);
+  EXPECT_EQ(win_plan.find("WindowExecutor"), std::string::npos) << win_plan;
+}
+
 }  // namespace tinylamb

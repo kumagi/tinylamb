@@ -3100,5 +3100,69 @@ TEST(RboSargPropagationTest, WindowTopKNeedsProvenArgumentDomain) {
                         NamedExpression("x", MixedDomainCol("arr"))}));
 }
 
+TEST(RboSargPropagationTest, ColumnPruningNeedsProvenArgumentDomain) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using AT = AggregationType;
+
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"t", MixedDomainSchema()}});
+
+  // Unused outputs are pruned only when evaluating them cannot raise.
+  const normalize::RboOptions proj_only = SimplifyProjectionsOnlyOptions();
+  const auto kept = [&](LE node, const std::string& used) {
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kProjection,
+               .target_list = {NamedExpression("o", ColumnValueExp(used))}},
+            normalize::MakeUnaryLogicalNode(std::move(node),
+                                            MixedDomainScan())),
+        .context_memo = &memo};
+    EXPECT_TRUE(normalize::NormalizeLogicalTree(tree, proj_only).HasValue());
+    std::vector<std::string> names;
+    for (const auto& t : tree.root->kids[0]->expr.target_list) {
+      names.push_back(t.name);
+    }
+    return names;
+  };
+  const auto agg = [](AT type, Expression arg) {
+    return AggregateExpressionExp(type, std::move(arg), false);
+  };
+
+  EXPECT_EQ(
+      kept(LE{.operation = LO::kAggregation,
+              .target_list = {
+                  NamedExpression("c", agg(AT::kCount, ColumnValueExp("*"))),
+                  NamedExpression("a", agg(AT::kMin, MixedDomainCol("arr"))),
+                  NamedExpression("b", agg(AT::kMax, MixedDomainCol("st"))),
+                  NamedExpression("n", agg(AT::kCount, MixedDomainCol("arr"))),
+                  NamedExpression("v",
+                                  agg(AT::kAnyValue, MixedDomainCol("arr"))),
+                  NamedExpression("i", agg(AT::kMin, MixedDomainCol("id")))},
+              .grouping_sets = {MixedDomainCol("id")}},
+           "c"),
+      (std::vector<std::string>{"c", "a", "b"}));
+  EXPECT_EQ(
+      kept(
+          LE{.operation = LO::kWindow,
+             .target_list = {
+                 NamedExpression("rn", OrderedWindowCall("ROW_NUMBER", {},
+                                                         MixedDomainCol("id"))),
+                 NamedExpression(
+                     "d", OrderedWindowCall("BIT_OR", {MixedDomainCol("d")},
+                                            MixedDomainCol("id"))),
+                 NamedExpression(
+                     "a", OrderedWindowCall("MIN", {MixedDomainCol("arr")},
+                                            MixedDomainCol("id"))),
+                 NamedExpression(
+                     "i", OrderedWindowCall("BIT_OR", {MixedDomainCol("id")},
+                                            MixedDomainCol("id"))),
+                 NamedExpression("m",
+                                 OrderedWindowCall("MAX", {MixedDomainCol("d")},
+                                                   MixedDomainCol("id")))}},
+          "rn"),
+      (std::vector<std::string>{"rn", "d", "a"}));
+}
+
 }  // namespace
 }  // namespace tinylamb
