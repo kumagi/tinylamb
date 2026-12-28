@@ -8538,7 +8538,8 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
       Executor inner, Database* db, TxnCtx* ctx, string table_name,
       std::shared_ptr<feedback::CeFeedbackCache> ce_feedback = nullptr,
       bool has_returning = false,
-      std::weak_ptr<const Insert> returning_insert = {}, bool is_delete = false)
+      std::weak_ptr<const Insert> returning_insert = {}, bool is_delete = false,
+      std::optional<uint64_t> merge_deleted_rows = std::nullopt)
       : inner_(std::move(inner)),
         db_(db),
         ctx_(ctx),
@@ -8546,7 +8547,8 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
         ce_feedback_(std::move(ce_feedback)),
         returning_insert_(std::move(returning_insert)),
         has_returning_(has_returning),
-        is_delete_(is_delete) {}
+        is_delete_(is_delete),
+        merge_deleted_rows_(merge_deleted_rows) {}
 
   size_t NextBatch(DataChunk* dst,
                    size_t max_rows = kDefaultVectorSize) override {
@@ -8595,20 +8597,22 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
             baseline_rows_ = db_->TableAnalyzedRows(table_name_);
           }
         }
-        (void)ce_feedback_->RecordTableDml(table_name_, new_delta,
-                                           baseline_rows_, is_delete_);
-        if (db_ != nullptr) {
-          if (const auto phys = ResolveSessionTempTable(
-                  db_->CatalogInstanceId(), table_name_);
-              phys.has_value()) {
-            const string phys_lower = AsciiToLower(*phys);
-            if (phys_lower != table_name_) {
-              (void)ce_feedback_->RecordTableDml(
-                  phys_lower, new_delta, db_->TableAnalyzedRows(phys_lower),
-                  is_delete_);
+        ForEachDmlDelta(new_delta, [&](uint64_t rows, bool is_delete) {
+          (void)ce_feedback_->RecordTableDml(table_name_, rows, baseline_rows_,
+                                             is_delete);
+          if (db_ != nullptr) {
+            if (const auto phys = ResolveSessionTempTable(
+                    db_->CatalogInstanceId(), table_name_);
+                phys.has_value()) {
+              const string phys_lower = AsciiToLower(*phys);
+              if (phys_lower != table_name_) {
+                (void)ce_feedback_->RecordTableDml(
+                    phys_lower, rows, db_->TableAnalyzedRows(phys_lower),
+                    is_delete);
+              }
             }
           }
-        }
+        });
       }
       // Record each newly observed batch delta immediately so early-stop
       // RETURNING callers (including those committing before EOF or executor
@@ -8636,6 +8640,23 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   }
 
  private:
+  // MERGE emits a single summary. Apply the same split to session feedback
+  // and committed statistics without changing the SQL affected-row count.
+  template <class Record>
+  void ForEachDmlDelta(uint64_t delta, Record record) const {
+    if (!merge_deleted_rows_) {
+      record(delta, is_delete_);
+      return;
+    }
+    const uint64_t deleted = std::min(delta, *merge_deleted_rows_);
+    if (deleted > 0) {
+      record(deleted, true);
+    }
+    if (delta > deleted) {
+      record(delta - deleted, false);
+    }
+  }
+
   void RecordPendingDelta() {
     if (!inner_->ok() || mutated_rows_ <= recorded_rows_ || db_ == nullptr ||
         ctx_ == nullptr || table_name_.empty() || ctx_->txn_.IsFinished()) {
@@ -8657,6 +8678,12 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
       if (!st.ok() && mv_stale_error_.ok()) {
         mv_stale_error_ = st;
       }
+    }
+    if (merge_deleted_rows_) {
+      ForEachDmlDelta(delta, [&](uint64_t rows, bool is_delete) {
+        db_->RecordTableDmlOnCommit(*ctx_, table_name_, rows, is_delete);
+      });
+      return;
     }
     if (first_pid_ != 0) {
       ctx_->txn_.NoteTableMutationDelta(first_pid_, delta,
@@ -8687,6 +8714,7 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   Status mv_stale_error_{Status::kSuccess};
   bool has_returning_{false};
   bool is_delete_{false};
+  std::optional<uint64_t> merge_deleted_rows_;
   bool resolved_baseline_rows_{false};
   uint64_t baseline_rows_{0};
   uint64_t mutated_rows_{0};
@@ -8800,19 +8828,19 @@ vector<string> CollectReferencedPhysicalTables(const SelStmt& root) {
 Executor SqlEngine::MaybeWrapDmlFreshnessTracker(TxnCtx& ctx, Executor exec) {
   std::weak_ptr<const Insert> returning_insert =
       std::exchange(last_dml_returning_insert_, {});
-  const bool dml_has_delete = std::exchange(last_dml_has_delete_, false);
+  const auto merge_deleted_rows =
+      std::exchange(last_merge_deleted_rows_, std::nullopt);
   if (exec && database_ != nullptr && !last_dml_table_.empty() &&
       last_statement_type_.has_value() &&
       (*last_statement_type_ == StatementType::kInsert ||
        *last_statement_type_ == StatementType::kUpdate ||
        *last_statement_type_ == StatementType::kDelete ||
        *last_statement_type_ == StatementType::kMerge)) {
-    const bool is_delete =
-        (*last_statement_type_ == StatementType::kDelete) || dml_has_delete;
+    const bool is_delete = *last_statement_type_ == StatementType::kDelete;
     return Executor(make_shared<DmlFreshnessTrackerExecutor>(
         std::move(exec), database_, &ctx, AsciiToLower(last_dml_table_),
         ce_feedback_, last_dml_has_returning_, std::move(returning_insert),
-        is_delete));
+        is_delete, merge_deleted_rows));
   }
   return exec;
 }
@@ -8833,7 +8861,7 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
   last_dml_has_returning_ = false;
-  last_dml_has_delete_ = false;
+  last_merge_deleted_rows_.reset();
   last_dml_returning_insert_.reset();
 
   const auto wrap_res = [&](StatusOr<Executor> res) -> StatusOr<Executor> {
@@ -8898,7 +8926,7 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
   last_dml_has_returning_ = false;
-  last_dml_has_delete_ = false;
+  last_merge_deleted_rows_.reset();
   last_dml_returning_insert_.reset();
   fused_sibling_aggregates_ = 0;
   cte_restriction_pushdowns_ = 0;
@@ -16307,7 +16335,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
 StatusOr<Executor> SqlEngine::PrepareStatement(
     TxnCtx& ctx, unique_ptr<Statement> statement) {
   last_statement_type_ = statement->Type();
-  last_dml_has_delete_ = false;
+  last_merge_deleted_rows_.reset();
   // UPDATE ... FROM runs on the MERGE machinery after desugaring; the user
   // statement is an UPDATE, so diagnostics and server tags report UPDATE.
   if (statement->Type() == ST::kMerge) {
@@ -16315,10 +16343,6 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
     if (merge.DesugaredFromUpdate()) {
       last_statement_type_ = ST::kUpdate;
     }
-    last_dml_has_delete_ =
-        std::ranges::any_of(merge.Clauses(), [](const MergeWhenClause& clause) {
-          return clause.action.kind == MergeActionKind::kDelete;
-        });
   }
 
   const HighCommand command{statement->Type()};
