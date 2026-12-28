@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -593,8 +594,10 @@ namespace detail {
       }
     }
   }
-  return FeedbackKey{.plan_signature = SplitMix64Finalizer(sig),
-                     .layout_generation = SplitMix64Finalizer(layout_hash)};
+  return FeedbackKey{
+      .plan_signature = SplitMix64Finalizer(sig),
+      .layout_generation =
+          generalize_literals ? uint64_t{0} : SplitMix64Finalizer(layout_hash)};
 }
 
 }  // namespace detail
@@ -618,6 +621,10 @@ namespace detail {
 // Builds a LEO-style template FeedbackKey that abstracts non-null, non-boolean
 // literal values into type/domain shapes (preserving NULL, NaN, boolean,
 // collation, unsigned, JSON, vector, NUMERIC scale, and bucketed IN-list size).
+// Template keys omit per-row `layout_generation` (set to 0) because template
+// selectivity multipliers remain valid across small DML below the drift
+// threshold and are invalidated explicitly via SchemaEpoch, TableStatsEpoch,
+// drift-thresholded RecordTableDml / SyncTableDriftEpoch, or InvalidateTable.
 // Returns std::nullopt when no literal was generalized (so literal-free shapes
 // rely solely on their exact canonical key).
 [[nodiscard]] inline std::optional<FeedbackKey> BuildTemplateFeedbackKey(
@@ -689,6 +696,14 @@ class CeFeedbackCache {
   static constexpr double kTemplatePriorWeight = 1.0;
   static constexpr double kTemplateNoiseLow = 0.75;
   static constexpr double kTemplateNoiseHigh = 4.0 / 3.0;
+  static constexpr uint64_t kDmlDriftMinRows = 64;
+  static constexpr uint64_t kDmlDriftDenominator = 10;
+
+  [[nodiscard]] static constexpr uint64_t DmlDriftThreshold(
+      uint64_t baseline_rows) noexcept {
+    return std::max<uint64_t>(kDmlDriftMinRows,
+                              baseline_rows / kDmlDriftDenominator);
+  }
 
   explicit CeFeedbackCache(size_t max_entries = kDefaultCeFeedbackCapacity)
       : max_entries_(max_entries == 0 ? 1 : max_entries) {}
@@ -800,40 +815,69 @@ class CeFeedbackCache {
     template_lru_.clear();
     template_index_.clear();
     table_stats_epochs_.clear();
+    table_drift_epochs_.clear();
+    table_dml_deltas_.clear();
     ++generation_;
     return true;
   }
 
-  // Removes only observations referencing `canonical` (already lowercase),
-  // preserving unrelated tables' cached feedback.
+  // Removes all observations (exact and template) referencing `canonical`
+  // (already lowercase), preserving unrelated tables' cached feedback.
   bool InvalidateTable(std::string_view canonical) {
     std::scoped_lock lock(mu_);
-    bool removed = false;
-    for (auto it = lru_.begin(); it != lru_.end();) {
-      const bool match = std::find(it->tables.begin(), it->tables.end(),
-                                   canonical) != it->tables.end();
-      if (match) {
-        index_.erase(it->key);
-        it = lru_.erase(it);
-        removed = true;
-      } else {
-        ++it;
-      }
-    }
-    for (auto it = template_lru_.begin(); it != template_lru_.end();) {
-      const bool match = std::find(it->tables.begin(), it->tables.end(),
-                                   canonical) != it->tables.end();
-      if (match) {
-        template_index_.erase(it->key);
-        it = template_lru_.erase(it);
-        removed = true;
-      } else {
-        ++it;
-      }
-    }
+    bool removed = EraseExactForTableLocked(canonical);
+    removed |= EraseTemplateForTableLocked(canonical);
+    table_dml_deltas_.erase(std::string(canonical));
     // Always advance generation_ (even when no stored entry matched) so
     // in-flight observations begun before this invalidation are discarded.
     ++generation_;
+    return removed;
+  }
+
+  // Removes only exact absolute-count observations referencing `canonical`
+  // (already lowercase), preserving template selectivity-ratio entries and
+  // cumulative DML drift counters until the drift threshold is reached.
+  bool InvalidateTableExact(std::string_view canonical) {
+    std::scoped_lock lock(mu_);
+    const bool removed = EraseExactForTableLocked(canonical);
+    ++generation_;
+    return removed;
+  }
+
+  // Records `mutated_rows` of DML against `canonical` (already lowercase).
+  // Exact absolute-count entries are invalidated immediately; template
+  // selectivity-ratio entries survive small DML until cumulative delta reaches
+  // `DmlDriftThreshold(baseline_rows)` or a delete wipes `>= baseline_rows`.
+  bool RecordTableDml(std::string_view canonical, uint64_t mutated_rows,
+                      uint64_t baseline_rows, bool is_delete = false) {
+    std::scoped_lock lock(mu_);
+    bool removed = EraseExactForTableLocked(canonical);
+    if (mutated_rows > 0 && !canonical.empty() &&
+        HasTemplateForTableLocked(canonical)) {
+      const std::string key(canonical);
+      if (!table_dml_deltas_.contains(key) &&
+          table_dml_deltas_.size() >= kMaxTrackedTableEpochs) {
+        removed |= !template_lru_.empty();
+        template_lru_.clear();
+        template_index_.clear();
+        table_dml_deltas_.clear();
+      } else {
+        TableDmlDelta& delta = table_dml_deltas_[key];
+        delta.total = SaturatingAdd(delta.total, mutated_rows);
+        if (is_delete) {
+          delta.deleted = SaturatingAdd(delta.deleted, mutated_rows);
+        }
+        const bool wiped_all =
+            is_delete && baseline_rows > 0 && delta.deleted >= baseline_rows;
+        if (delta.total >= DmlDriftThreshold(baseline_rows) || wiped_all) {
+          removed |= EraseTemplateForTableLocked(canonical);
+          table_dml_deltas_.erase(key);
+        }
+      }
+    }
+    if (mutated_rows > 0 || removed) {
+      ++generation_;
+    }
     return removed;
   }
 
@@ -851,6 +895,8 @@ class CeFeedbackCache {
         template_lru_.clear();
         template_index_.clear();
         table_stats_epochs_.clear();
+        table_drift_epochs_.clear();
+        table_dml_deltas_.clear();
         ++generation_;
       }
       table_stats_epochs_.emplace(std::string(canonical), epoch);
@@ -860,29 +906,43 @@ class CeFeedbackCache {
       return false;
     }
     it->second = epoch;
-    bool removed = false;
-    for (auto lit = lru_.begin(); lit != lru_.end();) {
-      const bool match = std::find(lit->tables.begin(), lit->tables.end(),
-                                   canonical) != lit->tables.end();
-      if (match) {
-        index_.erase(lit->key);
-        lit = lru_.erase(lit);
-        removed = true;
-      } else {
-        ++lit;
+    bool removed = EraseExactForTableLocked(canonical);
+    removed |= EraseTemplateForTableLocked(canonical);
+    table_dml_deltas_.erase(std::string(canonical));
+    ++generation_;
+    return removed;
+  }
+
+  // Tracks per-table committed template-drift epochs (bumped when another
+  // session's DML crosses the drift threshold or TRUNCATEs the table).
+  bool SyncTableDriftEpoch(std::string_view canonical, uint64_t epoch) {
+    std::scoped_lock lock(mu_);
+    const std::string key(canonical);
+    auto it = table_drift_epochs_.find(key);
+    if (it == table_drift_epochs_.end()) {
+      bool removed = false;
+      if (epoch != 0 && HasTemplateForTableLocked(canonical)) {
+        removed = EraseTemplateForTableLocked(canonical);
+        table_dml_deltas_.erase(key);
+        ++generation_;
       }
-    }
-    for (auto lit = template_lru_.begin(); lit != template_lru_.end();) {
-      const bool match = std::find(lit->tables.begin(), lit->tables.end(),
-                                   canonical) != lit->tables.end();
-      if (match) {
-        template_index_.erase(lit->key);
-        lit = template_lru_.erase(lit);
-        removed = true;
-      } else {
-        ++lit;
+      if (table_drift_epochs_.size() >= kMaxTrackedTableEpochs) {
+        removed |= !template_lru_.empty();
+        template_lru_.clear();
+        template_index_.clear();
+        table_dml_deltas_.clear();
+        table_drift_epochs_.clear();
+        ++generation_;
       }
+      table_drift_epochs_.emplace(key, epoch);
+      return removed;
     }
+    if (it->second == epoch) {
+      return false;
+    }
+    it->second = epoch;
+    const bool removed = EraseTemplateForTableLocked(canonical);
+    table_dml_deltas_.erase(key);
     ++generation_;
     return removed;
   }
@@ -894,6 +954,8 @@ class CeFeedbackCache {
     template_lru_.clear();
     template_index_.clear();
     table_stats_epochs_.clear();
+    table_drift_epochs_.clear();
+    table_dml_deltas_.clear();
     ++generation_;
   }
 
@@ -964,8 +1026,13 @@ class CeFeedbackCache {
         continue;
       }
       if (template_lru_.size() >= max_entries_) {
+        std::vector<std::string> evicted_tables;
+        if (!table_dml_deltas_.empty()) {
+          evicted_tables = std::move(template_lru_.back().tables);
+        }
         template_index_.erase(template_lru_.back().key);
         template_lru_.pop_back();
+        PruneUnusedDmlDeltasLocked(evicted_tables);
       }
       template_lru_.push_front(
           TemplateEntry{.key = it->key, .obs = it->obs, .tables = it->tables});
@@ -989,6 +1056,11 @@ class CeFeedbackCache {
     return template_lru_.size();
   }
 
+  [[nodiscard]] size_t TrackedDmlDeltaCount() const {
+    std::scoped_lock lock(mu_);
+    return table_dml_deltas_.size();
+  }
+
   [[nodiscard]] uint64_t HitCount() const {
     std::scoped_lock lock(mu_);
     return hits_;
@@ -1010,6 +1082,60 @@ class CeFeedbackCache {
   }
 
  private:
+  [[nodiscard]] static constexpr uint64_t SaturatingAdd(uint64_t a,
+                                                        uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return a > kMax - b ? kMax : a + b;
+  }
+
+  bool EraseExactForTableLocked(std::string_view canonical) {
+    bool removed = false;
+    for (auto it = lru_.begin(); it != lru_.end();) {
+      if (std::find(it->tables.begin(), it->tables.end(), canonical) !=
+          it->tables.end()) {
+        index_.erase(it->key);
+        it = lru_.erase(it);
+        removed = true;
+      } else {
+        ++it;
+      }
+    }
+    return removed;
+  }
+
+  bool EraseTemplateForTableLocked(std::string_view canonical) {
+    bool removed = false;
+    for (auto it = template_lru_.begin(); it != template_lru_.end();) {
+      if (std::find(it->tables.begin(), it->tables.end(), canonical) !=
+          it->tables.end()) {
+        template_index_.erase(it->key);
+        it = template_lru_.erase(it);
+        removed = true;
+      } else {
+        ++it;
+      }
+    }
+    return removed;
+  }
+
+  [[nodiscard]] bool HasTemplateForTableLocked(
+      std::string_view canonical) const {
+    return std::ranges::any_of(template_lru_, [&](const auto& entry) {
+      return std::find(entry.tables.begin(), entry.tables.end(), canonical) !=
+             entry.tables.end();
+    });
+  }
+
+  void PruneUnusedDmlDeltasLocked(std::span<const std::string> tables) {
+    if (table_dml_deltas_.empty() || tables.empty()) {
+      return;
+    }
+    for (const std::string& t : tables) {
+      if (table_dml_deltas_.contains(t) && !HasTemplateForTableLocked(t)) {
+        table_dml_deltas_.erase(t);
+      }
+    }
+  }
   [[nodiscard]] static std::optional<double> ComputeShrunkMultiplier(
       const TemplateObservation& obs) noexcept {
     if (obs.sample_count == 0 || !std::isfinite(obs.log_ratio_ema)) {
@@ -1100,8 +1226,13 @@ class CeFeedbackCache {
       return;
     }
     if (template_lru_.size() >= max_entries_) {
+      std::vector<std::string> evicted_tables;
+      if (!table_dml_deltas_.empty()) {
+        evicted_tables = std::move(template_lru_.back().tables);
+      }
       template_index_.erase(template_lru_.back().key);
       template_lru_.pop_back();
+      PruneUnusedDmlDeltasLocked(evicted_tables);
     }
     template_lru_.push_front(TemplateEntry{
         .key = template_key,
@@ -1122,6 +1253,10 @@ class CeFeedbackCache {
     TemplateObservation obs{};
     std::vector<std::string> tables;
   };
+  struct TableDmlDelta {
+    uint64_t total{0};
+    uint64_t deleted{0};
+  };
   static constexpr size_t kMaxTrackedTableEpochs = 4096;
   size_t max_entries_;
   mutable std::mutex mu_;
@@ -1133,6 +1268,8 @@ class CeFeedbackCache {
                      FeedbackKeyHash>
       template_index_;
   std::unordered_map<std::string, uint64_t> table_stats_epochs_;
+  std::unordered_map<std::string, uint64_t> table_drift_epochs_;
+  std::unordered_map<std::string, TableDmlDelta> table_dml_deltas_;
   mutable uint64_t hits_{0};
   mutable uint64_t misses_{0};
   mutable uint64_t template_hits_{0};

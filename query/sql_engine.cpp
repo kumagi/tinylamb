@@ -1658,6 +1658,12 @@ SqlEngine::SqlEngine(Database& database) : database_(&database) {
                   .sample_count = e.sample_count},
               .tables = e.tables});
     }
+    if (database_->CeFeedbackDriftEvents() != 0) {
+      for (const auto& m : shared.table_metas) {
+        (void)ce_feedback_->SyncTableDriftEpoch(
+            m.table, database_->TableCeFeedbackDriftEpoch(m.table));
+      }
+    }
     if (ce_feedback_->ImportSnapshot(dst)) {
       std::scoped_lock lock(*ce_feedback_meta_mu_);
       for (const auto& m : shared.table_metas) {
@@ -2294,6 +2300,10 @@ void SqlEngine::RegisterCeFeedbackMetadataAndHooks(
       const uint64_t layout_ep = database_->TableLayoutEpoch(fpid);
       const uint64_t stats_ep = database_->TableStatsEpoch(lower);
       const int64_t analyzed_ms = database_->TablePersistedAnalyzedAtMs(lower);
+      if (ce_feedback_ != nullptr && database_->CeFeedbackDriftEvents() != 0) {
+        (void)ce_feedback_->SyncTableDriftEpoch(
+            lower, database_->TableCeFeedbackDriftEpoch(lower));
+      }
       std::scoped_lock lock(*ce_feedback_meta_mu_);
       (*ce_feedback_table_metas_)[lower] =
           std::make_tuple(fpid, layout_ep, stats_ep, analyzed_ms);
@@ -2324,8 +2334,40 @@ void SqlEngine::RegisterCeFeedbackMetadataAndHooks(
 
 namespace {
 
+class CeFeedbackCommitInvalidateHook final : public TransactionFinishHook {
+ public:
+  CeFeedbackCommitInvalidateHook(Database* db, string table_name)
+      : db_(db), table_name_(std::move(table_name)) {}
+
+  void OnTransactionFinished(TransactionStatus status) noexcept override {
+    if (status == TransactionStatus::kCommitted && db_ != nullptr &&
+        !table_name_.empty()) {
+      db_->InvalidateSharedCeFeedbackTable(table_name_, /*exact_only=*/false);
+      db_->BumpTableCeFeedbackDriftEpoch(table_name_);
+    }
+  }
+
+ private:
+  Database* db_;
+  string table_name_;
+};
+
+void SyncTableCeFeedbackEpochs(feedback::CeFeedbackCache* cache,
+                               const Database* db, string_view lower,
+                               uint64_t stats_epoch) {
+  if (cache == nullptr) {
+    return;
+  }
+  (void)cache->SyncTableStatsEpoch(lower, stats_epoch);
+  if (db != nullptr && db->CeFeedbackDriftEvents() != 0) {
+    (void)cache->SyncTableDriftEpoch(lower,
+                                     db->TableCeFeedbackDriftEpoch(lower));
+  }
+}
+
 void InvalidateCeFeedbackForTable(feedback::CeFeedbackCache* cache,
-                                  const Database* db, string_view table) {
+                                  const Database* db, string_view table,
+                                  bool exact_only = false) {
   if (cache == nullptr) {
     return;
   }
@@ -2333,18 +2375,33 @@ void InvalidateCeFeedbackForTable(feedback::CeFeedbackCache* cache,
     cache->Clear();
     return;
   }
+  const auto drop_one = [cache, exact_only](string_view name) {
+    if (exact_only) {
+      (void)cache->InvalidateTableExact(name);
+    } else {
+      (void)cache->InvalidateTable(name);
+    }
+  };
   const string lower = AsciiToLower(table);
-  (void)cache->InvalidateTable(lower);
+  drop_one(lower);
   if (db != nullptr) {
     if (const auto phys =
             ResolveSessionTempTable(db->CatalogInstanceId(), table);
         phys.has_value()) {
       const string phys_lower = AsciiToLower(*phys);
       if (phys_lower != lower) {
-        (void)cache->InvalidateTable(phys_lower);
+        drop_one(phys_lower);
       }
     }
   }
+}
+
+bool IsUnconditionalDelete(const Statement& stmt) {
+  if (stmt.Type() != ST::kDelete) {
+    return false;
+  }
+  const Expr& where = dynamic_cast<const DeleteStatement&>(stmt).WhereClause();
+  return !where || feedback::detail::IsConstTrueLiteral(where);
 }
 
 // Returns the sole mutated target table for single-table DML (foreign keys in
@@ -7463,8 +7520,29 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
           mutated_rows_ += n;
         }
       }
-      if (mutated_rows_ > 0 && ce_feedback_ != nullptr) {
-        ce_feedback_->InvalidateTable(table_name_);
+      if (mutated_rows_ > feedback_recorded_rows_ && ce_feedback_ != nullptr) {
+        const uint64_t new_delta = mutated_rows_ - feedback_recorded_rows_;
+        feedback_recorded_rows_ = mutated_rows_;
+        if (!resolved_baseline_rows_) {
+          resolved_baseline_rows_ = true;
+          if (db_ != nullptr) {
+            baseline_rows_ = db_->TableAnalyzedRows(table_name_);
+          }
+        }
+        (void)ce_feedback_->RecordTableDml(table_name_, new_delta,
+                                           baseline_rows_, is_delete_);
+        if (db_ != nullptr) {
+          if (const auto phys = ResolveSessionTempTable(
+                  db_->CatalogInstanceId(), table_name_);
+              phys.has_value()) {
+            const string phys_lower = AsciiToLower(*phys);
+            if (phys_lower != table_name_) {
+              (void)ce_feedback_->RecordTableDml(
+                  phys_lower, new_delta, db_->TableAnalyzedRows(phys_lower),
+                  is_delete_);
+            }
+          }
+        }
       }
       // Record each newly observed batch delta immediately so early-stop
       // RETURNING callers (including those committing before EOF or executor
@@ -7543,8 +7621,11 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   Status mv_stale_error_{Status::kSuccess};
   bool has_returning_{false};
   bool is_delete_{false};
+  bool resolved_baseline_rows_{false};
+  uint64_t baseline_rows_{0};
   uint64_t mutated_rows_{0};
   uint64_t recorded_rows_{0};
+  uint64_t feedback_recorded_rows_{0};
   size_t batches_seen_{0};
 };
 
@@ -7781,7 +7862,7 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
            *last_statement_type_ == ST::kMerge);
       if (scoped_single_table_dml) {
         InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
-                                     last_dml_table_);
+                                     last_dml_table_, /*exact_only=*/true);
       } else {
         ce_feedback_->Clear();
         if (database_ != nullptr) {
@@ -10507,7 +10588,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   if (ce_feedback_ != nullptr && database_ != nullptr &&
       !ctx.HasUncommittedStatsUpdate()) {
     for (const auto& [tbl, ep] : core_fill_stats_epochs) {
-      (void)ce_feedback_->SyncTableStatsEpoch(tbl, ep);
+      SyncTableCeFeedbackEpochs(ce_feedback_.get(), database_, tbl, ep);
     }
   }
   optional<StatusOr<Plan>> cached_core_plan;
@@ -14274,8 +14355,8 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
         (void)rel;
         if (auto t = ctx.GetTable(phys); t.HasValue() && t.Value() != nullptr) {
           const string lower = AsciiToLower(t.Value()->GetSchema().Name());
-          (void)ce_feedback_->SyncTableStatsEpoch(
-              lower, database_->TableStatsEpoch(lower));
+          SyncTableCeFeedbackEpochs(ce_feedback_.get(), database_, lower,
+                                    database_->TableStatsEpoch(lower));
         }
       }
     }
@@ -15163,8 +15244,14 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
 
   const HighCommand command{statement->Type()};
   if (command.opcode != ST::kSelect && ce_feedback_ != nullptr) {
-    InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
-                                 SingleTableDmlTarget(*statement));
+    const string_view dml_target = SingleTableDmlTarget(*statement);
+    const bool uncond_delete = IsUnconditionalDelete(*statement);
+    InvalidateCeFeedbackForTable(ce_feedback_.get(), database_, dml_target,
+                                 !dml_target.empty() && !uncond_delete);
+    if (!dml_target.empty() && uncond_delete && database_ != nullptr) {
+      ctx.txn_.AddFinishHook(make_shared<CeFeedbackCommitInvalidateHook>(
+          database_, AsciiToLower(dml_target)));
+    }
   }
   auto inputs =
       command.opcode == ST::kSelect ? SubqFn{} : MakeSubqueryExecutor();
@@ -16324,7 +16411,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                [](const auto& a, const auto& b) { return a.first < b.first; });
       if (ce_feedback_ != nullptr && !ctx.HasUncommittedStatsUpdate()) {
         for (const auto& [tbl, ep] : logical_fill_stats_epochs) {
-          (void)ce_feedback_->SyncTableStatsEpoch(tbl, ep);
+          SyncTableCeFeedbackEpochs(ce_feedback_.get(), database_, tbl, ep);
         }
       }
     }
@@ -20386,7 +20473,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if (ce_feedback_ != nullptr && database_ != nullptr &&
       !ctx.HasUncommittedStatsUpdate()) {
     for (const auto& [tbl, ep] : fill_stats_epochs) {
-      (void)ce_feedback_->SyncTableStatsEpoch(tbl, ep);
+      SyncTableCeFeedbackEpochs(ce_feedback_.get(), database_, tbl, ep);
     }
   }
   vector<Expr> deferred_unsafe_where;
@@ -21364,8 +21451,8 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
                            all_tbls.end());
             if (database_ != nullptr && !ctx.HasUncommittedStatsUpdate()) {
               for (const string& lower : all_tbls) {
-                (void)ce_feedback_->SyncTableStatsEpoch(
-                    lower, database_->TableStatsEpoch(lower));
+                SyncTableCeFeedbackEpochs(ce_feedback_.get(), database_, lower,
+                                          database_->TableStatsEpoch(lower));
               }
             }
             RegisterCeFeedbackMetadataAndHooks(ctx, all_tbls);
@@ -21396,7 +21483,7 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
             last_dml_table_ = compiled->insert_shape->schema.Name();
           }
           InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
-                                       last_dml_table_);
+                                       last_dml_table_, /*exact_only=*/true);
           return finish_replay(std::move(*served));
         });
       case CompiledPlan::Kind::kUpdate:
@@ -21404,7 +21491,7 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           last_statement_type_ = ST::kUpdate;
           last_dml_table_ = compiled->table->GetSchema().Name();
           InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
-                                       last_dml_table_);
+                                       last_dml_table_, /*exact_only=*/true);
           auto fk = ResolveForeignKeyChecks(ctx, *compiled->table);
           auto ref =
               ResolveReferencedByChecks(database_, ctx, *compiled->table);
@@ -21423,8 +21510,18 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
         return replay(ST::kDelete, [&]() -> optional<Executor> {
           last_statement_type_ = ST::kDelete;
           last_dml_table_ = compiled->table->GetSchema().Name();
+          const bool uncond_del =
+              compiled->plan == nullptr ||
+              (compiled->plan->NodeKind() == PlanKind::kFullScan &&
+               static_cast<const FullScanPlan&>(*compiled->plan)
+                   .PeekCompares()
+                   .empty());
           InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
-                                       last_dml_table_);
+                                       last_dml_table_, !uncond_del);
+          if (uncond_del && database_ != nullptr && !last_dml_table_.empty()) {
+            ctx.txn_.AddFinishHook(make_shared<CeFeedbackCommitInvalidateHook>(
+                database_, AsciiToLower(last_dml_table_)));
+          }
           auto ref =
               ResolveReferencedByChecks(database_, ctx, *compiled->table);
           if (!ref.HasValue()) {

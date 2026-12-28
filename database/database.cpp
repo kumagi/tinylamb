@@ -5868,9 +5868,11 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
   }
   const int64_t now_ms = SteadyNowMs();
   const std::string key = AsciiToLower(table_name);
+  uint64_t analyzed_rows = 0;
   {
     std::scoped_lock lock(stats_freshness_mu_);
     auto& entry = stats_freshness_[key];
+    analyzed_rows = entry.analyzed_rows;
     const bool was_dirty = entry.committed_mutations > 0;
     entry.committed_mutations =
         entry.committed_mutations >
@@ -5897,7 +5899,15 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
       }
     }
   }
-  InvalidateSharedCeFeedbackTable(key);
+  const bool template_evicted =
+      RecordSharedCeFeedbackDml(key, mutated_rows, analyzed_rows, is_delete);
+  const uint64_t ce_threshold = std::max<uint64_t>(
+      kSharedCeDmlDriftMinRows, analyzed_rows / kSharedCeDmlDriftDenominator);
+  const bool wiped_all =
+      is_delete && analyzed_rows > 0 && mutated_rows >= analyzed_rows;
+  if (template_evicted || mutated_rows >= ce_threshold || wiped_all) {
+    BumpTableCeFeedbackDriftEpoch(key);
+  }
 }
 
 void Database::RecordTableDmlOnCommit(TransactionContext& ctx,
@@ -5963,6 +5973,32 @@ uint64_t Database::TableStatsEpoch(std::string_view canonical) const {
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(key);
   return it != stats_freshness_.end() ? it->second.analyze_generation : 0;
+}
+
+uint64_t Database::TableAnalyzedRows(std::string_view canonical) const {
+  const std::string key = AsciiToLower(canonical);
+  std::scoped_lock lock(stats_freshness_mu_);
+  const auto it = stats_freshness_.find(key);
+  return it != stats_freshness_.end() ? it->second.analyzed_rows : 0;
+}
+
+uint64_t Database::TableCeFeedbackDriftEpoch(std::string_view canonical) const {
+  const std::string key = AsciiToLower(canonical);
+  std::scoped_lock lock(stats_freshness_mu_);
+  const auto it = stats_freshness_.find(key);
+  return it != stats_freshness_.end() ? it->second.ce_feedback_drift_epoch : 0;
+}
+
+void Database::BumpTableCeFeedbackDriftEpoch(std::string_view canonical) {
+  if (canonical.empty()) {
+    return;
+  }
+  const std::string key = AsciiToLower(canonical);
+  {
+    std::scoped_lock lock(stats_freshness_mu_);
+    ++stats_freshness_[key].ce_feedback_drift_epoch;
+  }
+  ce_feedback_drift_events_.fetch_add(1, std::memory_order_release);
 }
 
 uint64_t Database::TableLayoutEpoch(page_id_t first_pid) const {
@@ -8779,6 +8815,7 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
     shared_ce_template_lru_.clear();
     shared_ce_template_index_.clear();
     shared_ce_table_metas_.clear();
+    shared_ce_dml_deltas_.clear();
     shared_ce_feedback_schema_epoch_ = snap.schema_epoch;
   }
   bool changed = false;
@@ -8873,9 +8910,26 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
       } else if (shared_ce_template_lru_.size() >=
                  kMaxSharedCeFeedbackEntries) {
         const auto& back = shared_ce_template_lru_.back();
+        std::vector<std::string> evicted_tables;
+        if (!shared_ce_dml_deltas_.empty()) {
+          evicted_tables = back.tables;
+        }
         shared_ce_template_index_.erase(
             CeFeedbackMapKey(back.plan_signature, back.layout_generation));
         shared_ce_template_lru_.pop_back();
+        for (const std::string& t : evicted_tables) {
+          if (!shared_ce_dml_deltas_.contains(t)) {
+            continue;
+          }
+          const bool still_used = std::ranges::any_of(
+              shared_ce_template_lru_, [&](const auto& tmpl) {
+                return std::find(tmpl.tables.begin(), tmpl.tables.end(), t) !=
+                       tmpl.tables.end();
+              });
+          if (!still_used) {
+            shared_ce_dml_deltas_.erase(t);
+          }
+        }
       }
       shared_ce_template_lru_.push_front(std::move(entry));
       shared_ce_template_index_[mk] = shared_ce_template_lru_.begin();
@@ -8894,7 +8948,8 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
   }
 }
 
-void Database::InvalidateSharedCeFeedbackTable(std::string_view canonical) {
+void Database::InvalidateSharedCeFeedbackTable(std::string_view canonical,
+                                               bool exact_only) {
   if (canonical.empty()) {
     return;
   }
@@ -8913,22 +8968,124 @@ void Database::InvalidateSharedCeFeedbackTable(std::string_view canonical) {
       ++it;
     }
   }
-  for (auto it = shared_ce_template_lru_.begin();
-       it != shared_ce_template_lru_.end();) {
+  bool keep_template_meta = false;
+  if (!exact_only) {
+    for (auto it = shared_ce_template_lru_.begin();
+         it != shared_ce_template_lru_.end();) {
+      if (std::find(it->tables.begin(), it->tables.end(), lower) !=
+          it->tables.end()) {
+        shared_ce_template_index_.erase(
+            CeFeedbackMapKey(it->plan_signature, it->layout_generation));
+        it = shared_ce_template_lru_.erase(it);
+        removed = true;
+      } else {
+        ++it;
+      }
+    }
+    shared_ce_dml_deltas_.erase(lower);
+  } else {
+    keep_template_meta =
+        std::ranges::any_of(shared_ce_template_lru_, [&](const auto& tmpl) {
+          return std::find(tmpl.tables.begin(), tmpl.tables.end(), lower) !=
+                 tmpl.tables.end();
+        });
+    if (!keep_template_meta) {
+      shared_ce_dml_deltas_.erase(lower);
+    }
+  }
+  const bool meta_erased =
+      !keep_template_meta && shared_ce_table_metas_.erase(lower) > 0;
+  if (meta_erased || removed) {
+    shared_ce_feedback_dirty_ = true;
+    ++shared_ce_feedback_gen_;
+  }
+}
+
+bool Database::RecordSharedCeFeedbackDml(std::string_view canonical,
+                                         uint64_t mutated_rows,
+                                         uint64_t baseline_rows,
+                                         bool is_delete) {
+  if (canonical.empty() || mutated_rows == 0) {
+    return false;
+  }
+  const std::string lower = AsciiToLower(canonical);
+  std::scoped_lock lock(shared_ce_feedback_mu_);
+  bool removed = false;
+  for (auto it = shared_ce_exact_lru_.begin();
+       it != shared_ce_exact_lru_.end();) {
     if (std::find(it->tables.begin(), it->tables.end(), lower) !=
         it->tables.end()) {
-      shared_ce_template_index_.erase(
+      shared_ce_exact_index_.erase(
           CeFeedbackMapKey(it->plan_signature, it->layout_generation));
-      it = shared_ce_template_lru_.erase(it);
+      it = shared_ce_exact_lru_.erase(it);
       removed = true;
     } else {
       ++it;
     }
   }
-  if (shared_ce_table_metas_.erase(lower) > 0 || removed) {
+  const bool has_template =
+      std::ranges::any_of(shared_ce_template_lru_, [&](const auto& tmpl) {
+        return std::find(tmpl.tables.begin(), tmpl.tables.end(), lower) !=
+               tmpl.tables.end();
+      });
+  bool template_evicted = false;
+  bool keep_template_meta = has_template;
+  if (!has_template) {
+    shared_ce_dml_deltas_.erase(lower);
+  } else if (!shared_ce_dml_deltas_.contains(lower) &&
+             shared_ce_dml_deltas_.size() >= kMaxCeFeedbackTableMetas) {
+    template_evicted = !shared_ce_template_lru_.empty();
+    shared_ce_template_lru_.clear();
+    shared_ce_template_index_.clear();
+    shared_ce_dml_deltas_.clear();
+    keep_template_meta = false;
+    for (auto mit = shared_ce_table_metas_.begin();
+         mit != shared_ce_table_metas_.end();) {
+      const bool used_by_exact =
+          std::ranges::any_of(shared_ce_exact_lru_, [&](const auto& ex) {
+            return std::find(ex.tables.begin(), ex.tables.end(), mit->first) !=
+                   ex.tables.end();
+          });
+      mit = used_by_exact ? std::next(mit) : shared_ce_table_metas_.erase(mit);
+    }
+  } else {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    SharedCeDmlDelta& delta = shared_ce_dml_deltas_[lower];
+    delta.total =
+        delta.total > kMax - mutated_rows ? kMax : delta.total + mutated_rows;
+    if (is_delete) {
+      delta.deleted = delta.deleted > kMax - mutated_rows
+                          ? kMax
+                          : delta.deleted + mutated_rows;
+    }
+    const uint64_t threshold = std::max<uint64_t>(
+        kSharedCeDmlDriftMinRows, baseline_rows / kSharedCeDmlDriftDenominator);
+    const bool wiped_all =
+        is_delete && baseline_rows > 0 && delta.deleted >= baseline_rows;
+    if (delta.total >= threshold || wiped_all) {
+      for (auto it = shared_ce_template_lru_.begin();
+           it != shared_ce_template_lru_.end();) {
+        if (std::find(it->tables.begin(), it->tables.end(), lower) !=
+            it->tables.end()) {
+          shared_ce_template_index_.erase(
+              CeFeedbackMapKey(it->plan_signature, it->layout_generation));
+          it = shared_ce_template_lru_.erase(it);
+          template_evicted = true;
+        } else {
+          ++it;
+        }
+      }
+      shared_ce_dml_deltas_.erase(lower);
+      keep_template_meta = false;
+    }
+  }
+  const bool meta_erased =
+      !keep_template_meta && shared_ce_table_metas_.erase(lower) > 0;
+  if (removed || template_evicted || meta_erased) {
     shared_ce_feedback_dirty_ = true;
     ++shared_ce_feedback_gen_;
   }
+  return template_evicted;
 }
 
 void Database::InvalidateSharedCeFeedbackTables(
@@ -8948,6 +9105,7 @@ void Database::ClearSharedCeFeedback() {
   shared_ce_template_lru_.clear();
   shared_ce_template_index_.clear();
   shared_ce_table_metas_.clear();
+  shared_ce_dml_deltas_.clear();
   shared_ce_feedback_schema_epoch_ = SchemaEpoch();
   if (had_data) {
     shared_ce_feedback_dirty_ = true;
@@ -9284,6 +9442,7 @@ Status Database::LoadSharedCeFeedback() {
   shared_ce_template_lru_.clear();
   shared_ce_template_index_.clear();
   shared_ce_table_metas_.clear();
+  shared_ce_dml_deltas_.clear();
   shared_ce_feedback_schema_epoch_ = SchemaEpoch();
   shared_ce_feedback_dirty_ = false;
   ++shared_ce_feedback_gen_;

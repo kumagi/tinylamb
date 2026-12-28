@@ -4887,9 +4887,14 @@ TEST_F(SqlEngineExtraTest,
 
   auto ctx_post = database_->BeginReadOnlyContext();
   const uint64_t hits_post_before = engine_->CeFeedback().HitCount();
+  const uint64_t tmpl_hits_post_before =
+      engine_->CeFeedback().TemplateHitCount();
   const ExplainMetrics scan_post = explain_json(&ctx_post, scan_hit_sql);
+  // Exact observation for corr_a is invalidated by the 1-row INSERT, while the
+  // template selectivity multiplier survives small DML below the 10% threshold.
   EXPECT_EQ(engine_->CeFeedback().HitCount(), hits_post_before);
-  EXPECT_EQ(scan_post.est_rows, scan_hit_before.est_rows);
+  EXPECT_GT(engine_->CeFeedback().TemplateHitCount(), tmpl_hits_post_before);
+  EXPECT_GT(scan_post.est_rows, scan_hit_before.est_rows);
   (void)explain_json(&ctx_post, "SELECT id FROM corr_stale");
   const uint64_t hits_after_stale = engine_->CeFeedback().HitCount();
   EXPECT_GT(hits_after_stale, hits_post_before);
@@ -12375,6 +12380,180 @@ TEST_F(SqlEngineExtraTest,
   }
   EXPECT_EQ(failures.load(), 0);
   EXPECT_GT(PlanCacheStats().replays.load(), conc_replays_before);
+}
+
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackTemplateSurvivesSmallDmlAndEvictsOnDriftTruncateAnalyze) {
+  // 1. Direct CeFeedbackCache drift-threshold & cleanup contract.
+  {
+    feedback::CeFeedbackCache cache(/*max_entries=*/2);
+    const std::vector<std::string> tbl_t{"t"};
+    const std::vector<std::string> tbl_u{"u"};
+    const std::vector<std::string> tbl_v{"v"};
+    const feedback::FeedbackKey exact_t{1, 10};
+    const feedback::FeedbackKey tmpl_t{2, 0};
+    const feedback::FeedbackKey tmpl_u{3, 0};
+    const feedback::FeedbackKey tmpl_v{4, 0};
+
+    cache.Record(exact_t, 5.0, 50.0, feedback::ObservationKind::kComplete,
+                 tbl_t);
+    cache.RecordTemplate(tmpl_t, 5.0, 50.0,
+                         feedback::ObservationKind::kComplete, tbl_t);
+    cache.RecordTableDml("t", 1, 1000);
+    EXPECT_EQ(cache.Size(), 0U);
+    EXPECT_EQ(cache.TemplateSize(), 1U);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 1U);
+
+    cache.RecordTableDml("t", 98, 1000);
+    EXPECT_EQ(cache.TemplateSize(), 1U);
+    cache.RecordTableDml("t", 1, 1000);
+    EXPECT_EQ(cache.TemplateSize(), 0U);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 0U);
+
+    // LRU eviction of the last template entry referencing a table prunes its
+    // tracked DML delta.
+    cache.RecordTemplate(tmpl_t, 5.0, 50.0,
+                         feedback::ObservationKind::kComplete, tbl_t);
+    cache.RecordTableDml("t", 5, 1000);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 1U);
+    cache.RecordTemplate(tmpl_u, 5.0, 50.0,
+                         feedback::ObservationKind::kComplete, tbl_u);
+    cache.RecordTemplate(tmpl_v, 5.0, 50.0,
+                         feedback::ObservationKind::kComplete, tbl_v);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 0U);
+
+    // Clear and SyncTableStatsEpoch clean up deltas.
+    cache.RecordTableDml("u", 5, 1000);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 1U);
+    (void)cache.SyncTableStatsEpoch("u", 1);
+    (void)cache.SyncTableStatsEpoch("u", 2);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 0U);
+    EXPECT_EQ(cache.TemplateSize(), 1U);
+
+    cache.RecordTableDml("v", 5, 1000);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 1U);
+    cache.Clear();
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 0U);
+  }
+
+  // 2. End-to-end HTAP behavior across 1-row DML, >= 10% drift, cross-session
+  //    drift sync, TRUNCATE on a small table, and ANALYZE.
+  const std::string path = "sql_cefb_htap_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const ScopeExit cleanup_db([&] {
+    PreparedPlanCache::Instance().Clear();
+    db->DeleteAll();
+  });
+  db->SetAutoAnalyzeEnabled(false);
+
+  {
+    SqlEngine init(*db);
+    auto ctx = db->BeginContext();
+    RunSql(&init, &ctx,
+           "CREATE TABLE htap_t (id INT64 NOT NULL, a INT64 NOT NULL, "
+           "b INT64 NOT NULL)");
+    RunSql(&init, &ctx,
+           "INSERT INTO htap_t SELECT n, MOD(n, 50), MOD(n, 50) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 999)) AS n");
+    RunSql(&init, &ctx,
+           "CREATE TABLE htap_small (id INT64 NOT NULL, a INT64 NOT NULL, "
+           "b INT64 NOT NULL)");
+    RunSql(&init, &ctx,
+           "INSERT INTO htap_small SELECT n, MOD(n, 5), MOD(n, 5) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 9)) AS n");
+    RunSql(&init, &ctx, "ANALYZE htap_t");
+    RunSql(&init, &ctx, "ANALYZE htap_small");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  SqlEngine s1(*db);
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+
+  const std::string q7 =
+      "SELECT id FROM htap_t WHERE a = 7 AND FORMAT('%d', b) = '7'";
+  const std::string q8 =
+      "SELECT id FROM htap_t WHERE a = 8 AND FORMAT('%d', b) = '8'";
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, q7).size(), 20U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().Size(), 1U);
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  ASSERT_GE(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+
+  // 1-row INSERT clears exact entry but keeps template alive (and usable after
+  // TableLayoutEpoch advances) in both s1 and newly opened s2.
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "INSERT INTO htap_t VALUES (10000, 1, 1)");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().Size(), 0U);
+  EXPECT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().exact_entries.empty());
+  EXPECT_GE(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+
+  {
+    auto ro = db->BeginReadOnlyContext();
+    const uint64_t tmpl_before = s1.CeFeedback().TemplateHitCount();
+    (void)RunSql(&s1, &ro, "EXPLAIN " + q8);
+    EXPECT_GT(s1.CeFeedback().TemplateHitCount(), tmpl_before);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  SqlEngine s2(*db);
+  EXPECT_GE(s2.CeFeedback().TemplateSize(), 1U);
+
+  // >= 10% cumulative DML (99 more rows -> 100 / 1000) evicts template in s1,
+  // shared DB cache, and s2 (on next sync).
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w,
+           "INSERT INTO htap_t SELECT 20000 + n, MOD(n, 50), MOD(n, 50) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 98)) AS n");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  {
+    auto ro = db->BeginReadOnlyContext();
+    (void)RunSql(&s2, &ro, "EXPLAIN " + q8);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(s2.CeFeedback().TemplateSize(), 0U);
+
+  // TRUNCATE TABLE on a small (10-row < 64) table evicts template immediately.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    (void)RunSql(&s1, &ro,
+                 "SELECT id FROM htap_small "
+                 "WHERE a = 1 AND FORMAT('%d', b) = '1'");
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "TRUNCATE TABLE htap_small");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+
+  // ANALYZE evicts template immediately.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    (void)RunSql(&s1, &ro, q7);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "ANALYZE htap_t");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
 }
 
 }  // namespace tinylamb

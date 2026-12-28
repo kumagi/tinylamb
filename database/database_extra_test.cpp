@@ -7490,11 +7490,21 @@ TEST_F(DatabaseExtraTest,
     EXPECT_DOUBLE_EQ(loaded.exact_entries[0].observed_rows, 42.0);
     EXPECT_DOUBLE_EQ(loaded.template_entries[0].log_ratio_ema, 1.5);
 
-    // DML invalidates table feedback.
+    // Small DML drops exact absolute-count feedback promptly while preserving
+    // template selectivity-ratio feedback until cumulative delta reaches the
+    // drift threshold (max(64, analyzed_rows / 10) = 64 when unanalyzed).
     db->RecordTableDmlCommitted("ce_t", 1);
-    const auto after_dml = db->ExportSharedCeFeedback();
-    EXPECT_TRUE(after_dml.exact_entries.empty());
-    EXPECT_TRUE(after_dml.template_entries.empty());
+    const auto after_small_dml = db->ExportSharedCeFeedback();
+    EXPECT_TRUE(after_small_dml.exact_entries.empty());
+    EXPECT_EQ(after_small_dml.template_entries.size(), 1U);
+
+    db->RecordTableDmlCommitted("ce_t", 62);
+    EXPECT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+
+    db->RecordTableDmlCommitted("ce_t", 1);
+    const auto after_drift_dml = db->ExportSharedCeFeedback();
+    EXPECT_TRUE(after_drift_dml.exact_entries.empty());
+    EXPECT_TRUE(after_drift_dml.template_entries.empty());
 
     // Re-seed then verify DDL BumpSchemaEpoch clears feedback.
     Database::SharedCeFeedbackSnapshot snap2;
@@ -7518,6 +7528,98 @@ TEST_F(DatabaseExtraTest,
     EXPECT_TRUE(db->ExportSharedCeFeedback().exact_entries.empty());
     db->DeleteAll();
   }
+}
+
+TEST_F(DatabaseExtraTest,
+       SharedCeFeedbackTemplateSurvivesSmallDmlAndEvictsOnDriftOrDelete) {
+  const std::string path = "cefb_dml_drift_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  page_id_t pid_big = 0;
+  page_id_t pid_small = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, big,
+        db->CreateTable(ctx,
+                        Schema("big_t", {Column("id", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 1000; ++i) {
+      ASSERT_SUCCESS(big.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    pid_big = big.FirstPageId();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, small,
+        db->CreateTable(ctx,
+                        Schema("small_t", {Column("id", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(small.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    pid_small = small.FirstPageId();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "big_t"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "small_t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_EQ(db->TableAnalyzedRows("big_t"), 1000U);
+  ASSERT_EQ(db->TableAnalyzedRows("small_t"), 10U);
+
+  auto seed = [&](const std::string& tbl, page_id_t pid, uint64_t sig) {
+    Database::SharedCeFeedbackSnapshot snap;
+    snap.has_schema_epoch = true;
+    snap.schema_epoch = db->SchemaEpoch();
+    snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+        .table = tbl,
+        .first_pid = pid,
+        .layout_epoch = db->TableLayoutEpoch(pid),
+        .stats_epoch = db->TableStatsEpoch(tbl),
+        .analyzed_at_ms = db->TablePersistedAnalyzedAtMs(tbl)});
+    snap.exact_entries.push_back(Database::SharedCeFeedbackExactEntry{
+        .plan_signature = sig,
+        .layout_generation = db->TableLayoutEpoch(pid),
+        .observed_rows = 50.0,
+        .estimated_rows = 5.0,
+        .sample_count = 1,
+        .tables = {tbl}});
+    snap.template_entries.push_back(
+        Database::SharedCeFeedbackTemplateEntry{.plan_signature = sig + 1,
+                                                .layout_generation = 0,
+                                                .log_ratio_ema = 2.0,
+                                                .sample_count = 2,
+                                                .tables = {tbl}});
+    db->MergeSharedCeFeedback(snap);
+  };
+
+  seed("big_t", pid_big, 0x100ULL);
+  const uint64_t drift_before = db->TableCeFeedbackDriftEpoch("big_t");
+
+  // Threshold for 1000 analyzed rows is max(64, 1000/10) = 100.
+  db->RecordTableDmlCommitted("big_t", 1);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().exact_entries.empty());
+  EXPECT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("big_t"), drift_before);
+
+  db->RecordTableDmlCommitted("big_t", 98);
+  EXPECT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("big_t"), drift_before);
+
+  db->RecordTableDmlCommitted("big_t", 1);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  EXPECT_GT(db->TableCeFeedbackDriftEpoch("big_t"), drift_before);
+
+  // Full delete on a small analyzed table (10 < 64) still evicts template.
+  seed("small_t", pid_small, 0x200ULL);
+  db->RecordTableDmlCommitted("small_t", 9, /*is_delete=*/true);
+  EXPECT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+  db->RecordTableDmlCommitted("small_t", 1, /*is_delete=*/true);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+
+  // exact_only=false invalidates templates immediately; exact_only=true keeps.
+  seed("big_t", pid_big, 0x300ULL);
+  db->InvalidateSharedCeFeedbackTable("big_t", /*exact_only=*/true);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().exact_entries.empty());
+  EXPECT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+  db->InvalidateSharedCeFeedbackTable("big_t", /*exact_only=*/false);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+
+  db->DeleteAll();
 }
 
 TEST_F(DatabaseExtraTest, SharedCeFeedbackCorruptSidecarRecoveredOnOpen) {
