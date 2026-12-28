@@ -29,6 +29,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
+#include "common/query_parallelism.hpp"
 #include "executor/detail/high_program.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
@@ -364,6 +365,23 @@ struct PlanMemorySettings {
   size_t query_memory_limit{0};
   size_t effective_dop{0};
 
+  // Returns the configured worker cap (respecting TINYLAMB_MAX_THREADS, CPU
+  // affinity/cgroup quota, and any scoped coordinator `cpu_slots` ceiling)
+  // without dividing by transient in-flight `outstanding` or `snapshot_reads`
+  // counts, so fluctuating concurrency does not thrash the plan-cache key.
+  [[nodiscard]] static size_t ConfiguredEffectiveDop() noexcept {
+    const auto budget = query_parallelism_budget;
+    size_t cap = 1;
+    if (budget.outstanding != nullptr) {
+      const ScopedQueryParallelismBudget uncontended(nullptr, 1);
+      cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+      cap = std::min(cap, std::max<size_t>(1, budget.cpu_slots));
+    } else {
+      cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+    }
+    return std::max<size_t>(1, cap);
+  }
+
   static PlanMemorySettings Current() noexcept {
     const auto& b = ProcessMemoryBudget::Global();
     return {.process_limit = b.Limit(),
@@ -371,8 +389,7 @@ struct PlanMemorySettings {
             .always_spill = b.AlwaysSpillEnabled(),
             .query_memory_limit =
                 QueryMemoryCoordinator::Global().MaxGrantFromEnv(),
-            .effective_dop =
-                ParallelWorkerCount(std::numeric_limits<size_t>::max())};
+            .effective_dop = ConfiguredEffectiveDop()};
   }
   bool operator==(const PlanMemorySettings&) const = default;
 };
@@ -1389,6 +1406,8 @@ struct PlanCacheKeyHash {
     mix(static_cast<uint64_t>(k.memory_settings.process_limit));
     mix(static_cast<uint64_t>(k.memory_settings.operator_limit));
     mix(k.memory_settings.always_spill ? 1U : 0U);
+    mix(static_cast<uint64_t>(k.memory_settings.query_memory_limit));
+    mix(static_cast<uint64_t>(k.memory_settings.effective_dop));
     return h;
   }
 };

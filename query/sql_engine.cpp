@@ -1186,7 +1186,7 @@ void StoreCompiledPlanWithPsp(
   if (compiled == nullptr || fingerprint.empty()) {
     return;
   }
-  const PlanMemorySettings mem = PlanMemorySettings::Current();
+  const PlanMemorySettings mem = compiled->memory_settings;
   const uint64_t opt_bits = compiled->opt_bits;
   string store_fp = fingerprint;
   bool store_thread_plan = true;
@@ -9504,12 +9504,12 @@ OptimizerOptions SqlEngine::BuildOptimizerOptions() const {
   OptimizerOptions opts = OptimizerOptions::Default();
   opts.query_memory_budget_bytes =
       QueryMemoryCoordinator::Global().MaxGrantFromEnv();
-  const size_t avail_dop =
-      ParallelWorkerCount(std::numeric_limits<size_t>::max());
-  // Pin 1 when constrained to single-threaded execution; otherwise keep 0 so
+  const size_t configured_dop = PlanMemorySettings::ConfiguredEffectiveDop();
+  // Pin 1 when configured for single-threaded execution; otherwise keep 0 so
   // EffectivePlannerDop scales parallelism by work size instead of forcing
-  // full avail_dop onto tiny inputs.
-  opts.effective_dop = (avail_dop == 1) ? size_t{1} : size_t{0};
+  // full configured_dop onto tiny inputs or collapsing to 1 during transient
+  // multi-reader contention.
+  opts.effective_dop = (configured_dop == 1) ? size_t{1} : size_t{0};
   opts.search_step_budget = search_step_budget_for_test_;
   for (const string& rule : disabled_relational_rules_for_test_) {
     opts.relational_rules.Remove(rule);
