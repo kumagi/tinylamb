@@ -894,6 +894,10 @@ TEST(PlanCacheParameterSlotTest,
      RebindPlanParametersAndCloneCompiledPlanRespectSlotMutability) {
   auto mutable_plan = std::make_shared<CompiledPlan>();
   mutable_plan->kind = CompiledPlan::Kind::kSelect;
+  mutable_plan->database = reinterpret_cast<const Database*>(0x500501);
+  mutable_plan->epoch = 9;
+  mutable_plan->opt_bits = CurrentPlanOptToggleBits();
+  mutable_plan->memory_settings = PlanMemorySettings::Current();
   mutable_plan->parameters = {Value(int64_t{1}), Value(std::string("a"))};
   auto slot0 = std::make_shared<ParameterSlot>(0, Value(int64_t{1}));
   auto slot1 = std::make_shared<ParameterSlot>(1, Value(std::string("a")));
@@ -922,6 +926,18 @@ TEST(PlanCacheParameterSlotTest,
       *mutable_plan, {Value(int64_t{42}), Value(std::string("b"))});
   const CompiledPlanPtr mutable_clone = CloneCompiledPlanForExecution(
       *mutable_plan, {Value(int64_t{7}), Value(std::string("c"))});
+  cache.Store("mutable_no_program_fp", mutable_plan);
+  EXPECT_EQ(cache.Find("mutable_no_program_fp", mutable_plan->database,
+                       mutable_plan->epoch, mutable_plan->opt_bits,
+                       mutable_plan->memory_settings),
+            nullptr);
+  mutable_plan->program = std::make_shared<const HighQuery>(
+      HighQuery{.program = HighProgram(std::vector<LambOp>{}),
+                .transfers = {},
+                .memory = {}});
+  EXPECT_FALSE(RebindPlanParameters(
+      *mutable_plan, {Value(int64_t{99}), Value(std::string("z"))}));
+  EXPECT_EQ(slot0->GetValue(), Value(int64_t{42}));
   cache.Store("imm_select_fp", immutable_plan);
   const CompiledPlanPtr fetched = cache.Find(
       "imm_select_fp", immutable_plan->database, immutable_plan->epoch,

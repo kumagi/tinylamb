@@ -540,6 +540,18 @@ using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
   });
 }
 
+// True when a compiled SELECT/GROUPED SELECT owns only a retainable, immutable
+// HighQuery (`plan == nullptr`) so ServeFromPlanCache rebinds parameters via a
+// per-execution LambExecutionFrame instead of mutating `parameter_slots`.
+[[nodiscard]] inline bool IsImmutableProgramPlan(const CompiledPlan& plan) {
+  return (plan.kind == CompiledPlan::Kind::kSelect ||
+          plan.kind == CompiledPlan::Kind::kGroupedSelect) &&
+         plan.program != nullptr && plan.plan == nullptr &&
+         plan.select_shape != nullptr &&
+         plan.select_shape->bounded_search_sql.empty() &&
+         plan.program->CanRetain();
+}
+
 namespace plan_cache_detail {
 
 [[nodiscard]] inline bool ValidateSlotBinding(const ParameterSlot* slot,
@@ -623,6 +635,9 @@ namespace plan_cache_detail {
 // All-or-nothing validation and in-place rebind of mutable ParameterSlots.
 [[nodiscard]] inline bool RebindPlanParameters(
     const CompiledPlan& plan, const std::vector<Value>& parameters) noexcept {
+  if (plan.program != nullptr) {
+    return false;
+  }
   const size_t n = plan.parameter_slots.size();
   constexpr size_t kInlineSlots = 16;
   std::array<ParameterSlot*, kInlineSlots> inline_slots{};
@@ -1016,6 +1031,16 @@ class PspTemplateRegistry {
     const auto node = it->second;
     index_.erase(it);
     lru_.erase(node);
+  }
+  template <typename Pred>
+  void EraseIf(Pred&& pred) {
+    for (auto it = lru_.begin(); it != lru_.end();) {
+      auto cur = it++;
+      if (pred(cur->meta)) {
+        index_.erase(std::string_view(cur->key));
+        lru_.erase(cur);
+      }
+    }
   }
   static std::optional<uint16_t> TouchVariantAndEvictOverflow(
       PspTemplateMeta* meta, uint16_t bucket,
@@ -1467,12 +1492,14 @@ class PreparedPlanCache {
     return it->plan;
   }
 
-  void Store(std::string_view fingerprint, CompiledPlanPtr plan) {
+  void Store(std::string_view fingerprint, CompiledPlanPtr plan,
+             bool count_fill = true) {
     if (plan == nullptr ||
         (plan->select_shape &&
          !plan->select_shape->bounded_search_sql.empty()) ||
         (plan->kind != CompiledPlan::Kind::kInsert &&
-         !AreParameterSlotsImmutable(*plan))) {
+         !AreParameterSlotsImmutable(*plan) &&
+         !IsImmutableProgramPlan(*plan))) {
       return;
     }
     const size_t entry_bytes = EstimateCompiledPlanBytes(fingerprint, *plan);
@@ -1516,7 +1543,9 @@ class PreparedPlanCache {
       }
       it->plan = std::move(plan);
       it->charged_bytes = entry_bytes;
-      plan_cache_detail::Bump(PlanCacheStats().fills);
+      if (count_fill) {
+        plan_cache_detail::Bump(PlanCacheStats().fills);
+      }
       return;
     }
     evict_until([&] {
@@ -1547,7 +1576,9 @@ class PreparedPlanCache {
       throw;
     }
     shard.cached_bytes += entry_bytes;
-    plan_cache_detail::Bump(PlanCacheStats().fills);
+    if (count_fill) {
+      plan_cache_detail::Bump(PlanCacheStats().fills);
+    }
   }
 
   bool Erase(std::string_view fingerprint,
@@ -1579,6 +1610,11 @@ class PreparedPlanCache {
         }
       }
     }
+    {
+      std::scoped_lock lock(psp_mutex_);
+      psp_templates_.EraseIf(
+          [db](const PspTemplateMeta& m) { return m.database == db; });
+    }
     return evicted;
   }
 
@@ -1590,6 +1626,65 @@ class PreparedPlanCache {
       shard.lru.clear();
       ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, bytes);
     }
+    std::scoped_lock lock(psp_mutex_);
+    psp_templates_.Clear();
+  }
+
+  // Shares immutable PSP predicate-order descriptors across sessions so newly
+  // connected sessions resolve the same bucket suffix as the filling session.
+  // Per-session bucket LRU and hysteresis state are never stored here.
+  [[nodiscard]] std::optional<PspTemplateMeta> FindPspTemplate(
+      uint64_t catalog_instance_id, std::string_view meta_key,
+      const Database* database, uint64_t schema_epoch) {
+    if (database == nullptr || catalog_instance_id == 0 || meta_key.empty()) {
+      return std::nullopt;
+    }
+    const std::string scoped = ScopedPspKey(catalog_instance_id, meta_key);
+    std::scoped_lock lock(psp_mutex_);
+    PspTemplateMeta* found = psp_templates_.Find(scoped);
+    if (found == nullptr) {
+      return std::nullopt;
+    }
+    if (found->database != database ||
+        found->catalog_instance_id != catalog_instance_id ||
+        found->schema_epoch != schema_epoch) {
+      psp_templates_.Erase(scoped);
+      return std::nullopt;
+    }
+    PspTemplateMeta copy;
+    copy.database = found->database;
+    copy.catalog_instance_id = found->catalog_instance_id;
+    copy.schema_epoch = found->schema_epoch;
+    copy.table_stats_epochs = found->table_stats_epochs;
+    copy.predicates = found->predicates;
+    return copy;
+  }
+
+  void StorePspTemplate(std::string_view meta_key,
+                        const PspTemplateMeta& meta) {
+    if (meta.database == nullptr || meta.catalog_instance_id == 0 ||
+        meta_key.empty() || meta.predicates.empty()) {
+      return;
+    }
+    PspTemplateMeta copy;
+    copy.database = meta.database;
+    copy.catalog_instance_id = meta.catalog_instance_id;
+    copy.schema_epoch = meta.schema_epoch;
+    copy.table_stats_epochs = meta.table_stats_epochs;
+    copy.predicates = meta.predicates;
+    const std::string scoped = ScopedPspKey(meta.catalog_instance_id, meta_key);
+    std::scoped_lock lock(psp_mutex_);
+    (void)psp_templates_.Put(scoped, std::move(copy));
+  }
+
+  void ErasePspTemplate(uint64_t catalog_instance_id,
+                        std::string_view meta_key) {
+    if (catalog_instance_id == 0 || meta_key.empty()) {
+      return;
+    }
+    const std::string scoped = ScopedPspKey(catalog_instance_id, meta_key);
+    std::scoped_lock lock(psp_mutex_);
+    psp_templates_.Erase(scoped);
   }
 
   size_t Reclaim(size_t target_bytes) noexcept {
@@ -1672,11 +1767,21 @@ class PreparedPlanCache {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, bytes);
   }
 
+  static std::string ScopedPspKey(uint64_t catalog_instance_id,
+                                  std::string_view meta_key) {
+    std::string out = std::to_string(catalog_instance_id);
+    out.push_back('\x1f');
+    out.append(meta_key);
+    return out;
+  }
+
   Shard& shard_for(const KeyView& key) {
     return shards_[plan_cache_detail::PlanCacheKeyHash{}(key) % kShards];
   }
 
   std::array<Shard, kShards> shards_{};
+  std::mutex psp_mutex_;
+  PspTemplateRegistry psp_templates_;
   std::atomic<size_t> max_bytes_per_shard_{kMaxBytesPerShard};
   std::atomic<size_t> reclaim_cursor_{0};
   ScopedReclaimHook reclaim_hook_;

@@ -1106,6 +1106,7 @@ TEST_F(SqlEngineExtraTest,
     return valid && committed;
   };
   ASSERT_TRUE(execute(0, 1));
+  const auto fills_after_first = PlanCacheStats().fills.load();
   ASSERT_TRUE(execute(1, 2));
   const auto fingerprint =
       ExtractSqlTemplate("SELECT k FROM t WHERE k = 1").fingerprint;
@@ -1117,8 +1118,15 @@ TEST_F(SqlEngineExtraTest,
   const auto second = sessions[1].plans.at(cache_key);
   ASSERT_FALSE(first->parameter_slots.empty());
   ASSERT_FALSE(second->parameter_slots.empty());
-  EXPECT_NE(first.get(), second.get());
-  EXPECT_NE(first->parameter_slots[0].get(), second->parameter_slots[0].get());
+  // Immutable HighQuery plans are shared across sessions without re-planning;
+  // parameter values are bound per execution via LambExecutionFrame, so the
+  // embedded ParameterSlot is never mutated in place.
+  ASSERT_NE(first->program, nullptr);
+  EXPECT_EQ(first->plan, nullptr);
+  EXPECT_EQ(first.get(), second.get());
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_after_first);
+  EXPECT_EQ(first->parameter_slots[0]->AsConstantValue().GetValue(),
+            Value(int64_t{1}));
   const auto fills = PlanCacheStats().fills.load();
   std::atomic<int> failures{0};
   for (int round = 0; round < 3; ++round) {
@@ -1141,6 +1149,8 @@ TEST_F(SqlEngineExtraTest,
   }
   EXPECT_EQ(failures.load(), 0);
   EXPECT_EQ(PlanCacheStats().fills.load(), fills);
+  EXPECT_EQ(first->parameter_slots[0]->AsConstantValue().GetValue(),
+            Value(int64_t{1}));
   EXPECT_TRUE(thread_compiled_plans.empty());
   EXPECT_EQ(active_plan_session, nullptr);
   {
@@ -11845,6 +11855,196 @@ TEST_F(SqlEngineExtraTest,
     EXPECT_DOUBLE_EQ(peek->observed_rows, 2.0);
   }
   db->DeleteAll();
+}
+
+TEST_F(SqlEngineExtraTest,
+       GlobalCompiledPlanSharingConcurrentExecutionAndIsolation) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  context_.reset();
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([&] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+    ClearSessionTempTables();
+  });
+
+  {
+    auto setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE gshare (batch_id INT64, sym INT64, bid INT64)");
+    std::string vals;
+    for (int i = 0; i < 64; ++i) {
+      if (i > 0) vals += ", ";
+      vals += "(" + std::to_string(i / 8) + ", " + std::to_string(i % 8) +
+              ", " + std::to_string(100 + i) + ")";
+    }
+    RunSql(engine_.get(), &setup, "INSERT INTO gshare VALUES " + vals);
+    RunSql(engine_.get(), &setup, "ANALYZE gshare");
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto make_sql = [](int b, int sym) {
+    return "SELECT COUNT(*), SUM(bid) FROM gshare WHERE batch_id < " +
+           std::to_string(b) + " AND sym = " + std::to_string(sym);
+  };
+  auto expected_for = [](int b, int sym) {
+    int64_t cnt = 0;
+    int64_t sum = 0;
+    for (int i = 0; i < 64; ++i) {
+      if (i / 8 < b && i % 8 == sym) {
+        ++cnt;
+        sum += 100 + i;
+      }
+    }
+    return std::vector<Row>{Row({Value(cnt), cnt == 0 ? Value() : Value(sum)})};
+  };
+
+  // Warm in one dedicated session (also populates shared PSP metadata).
+  PreparedPlanSessionCache warm_session;
+  {
+    ScopedPreparedPlanSession scope(&warm_session);
+    auto ro = database_->BeginReadOnlyContext();
+    SqlEngine eng(*database_);
+    EXPECT_EQ(RunSql(&eng, &ro, make_sql(8, 0)), expected_for(8, 0));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Concurrent fresh sessions on separate threads must share the compiled plan
+  // and PSP template without re-filling and return exact per-literal results.
+  const uint64_t fills_after_warm = PlanCacheStats().fills.load();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&, t] {
+      PreparedPlanSessionCache session;
+      ScopedPreparedPlanSession scope(&session);
+      SqlEngine eng(*database_);
+      auto ro = database_->BeginReadOnlyContext();
+      for (int iter = 0; iter < 16; ++iter) {
+        const int sym = (t + iter) % 8;
+        if (RunSql(&eng, &ro, make_sql(8, sym)) != expected_for(8, sym)) {
+          ++failures;
+        }
+      }
+      if (!ro.PreCommit().ok()) {
+        ++failures;
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_after_warm);
+  EXPECT_GE(PlanCacheStats().replays.load(), replays_before + 64U);
+
+  // Two distinct Database instances with identical schema/SQL never share
+  // plans.
+  auto db2_or = Database::Create("gshare_db2-" + RandomString());
+  ASSERT_TRUE(db2_or.HasValue());
+  auto db2 = db2_or.MoveValue();
+  const ScopeExit drop_db2([&] { db2->DeleteAll(); });
+  {
+    auto setup = db2->BeginContext();
+    SqlEngine eng2(*db2);
+    RunSql(&eng2, &setup,
+           "CREATE TABLE gshare (batch_id INT64, sym INT64, bid INT64)");
+    RunSql(&eng2, &setup, "INSERT INTO gshare VALUES (0, 0, 9999)");
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  {
+    PreparedPlanSessionCache s2;
+    ScopedPreparedPlanSession scope(&s2);
+    SqlEngine eng2(*db2);
+    auto ro = db2->BeginReadOnlyContext();
+    EXPECT_EQ(
+        RunSql(&eng2, &ro, make_sql(8, 0)),
+        std::vector<Row>({Row({Value(int64_t{1}), Value(int64_t{9999})})}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  {
+    PreparedPlanSessionCache s1;
+    ScopedPreparedPlanSession scope(&s1);
+    SqlEngine eng1(*database_);
+    auto ro = database_->BeginReadOnlyContext();
+    EXPECT_EQ(RunSql(&eng1, &ro, make_sql(8, 0)), expected_for(8, 0));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Uncommitted DDL sees its own schema and never poisons other sessions.
+  {
+    PreparedPlanSessionCache ddl_session;
+    ScopedPreparedPlanSession scope(&ddl_session);
+    auto ddl = database_->BeginContext();
+    SqlEngine eng(*database_);
+    RunSql(
+        &eng, &ddl,
+        "CREATE TABLE gshare_tmp_ddl (batch_id INT64, sym INT64, bid INT64)");
+    RunSql(&eng, &ddl, "INSERT INTO gshare_tmp_ddl VALUES (0, 0, 77)");
+    EXPECT_EQ(RunSql(&eng, &ddl,
+                     "SELECT COUNT(*), SUM(bid) FROM gshare_tmp_ddl "
+                     "WHERE batch_id < 8 AND sym = 0"),
+              std::vector<Row>({Row({Value(int64_t{1}), Value(int64_t{77})})}));
+    ASSERT_SUCCESS(ddl.Abort());
+  }
+  {
+    PreparedPlanSessionCache other;
+    ScopedPreparedPlanSession scope(&other);
+    auto ro = database_->BeginReadOnlyContext();
+    SqlEngine eng(*database_);
+    EXPECT_FALSE(eng.Execute(ro,
+                             "SELECT COUNT(*), SUM(bid) FROM gshare_tmp_ddl "
+                             "WHERE batch_id < 8 AND sym = 0")
+                     .HasValue());
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // Temp tables stay isolated to the creating session.
+  {
+    PreparedPlanSessionCache temp_session;
+    ScopedPreparedPlanSession scope(&temp_session);
+    auto ctx = database_->BeginContext();
+    SqlEngine eng(*database_);
+    RunSql(&eng, &ctx,
+           "CREATE TEMP TABLE gshare (batch_id INT64, sym INT64, bid INT64)");
+    RunSql(&eng, &ctx, "INSERT INTO gshare VALUES (0, 0, 12345)");
+    EXPECT_EQ(
+        RunSql(&eng, &ctx, make_sql(8, 0)),
+        std::vector<Row>({Row({Value(int64_t{1}), Value(int64_t{12345})})}));
+    ASSERT_SUCCESS(ctx.PreCommit());
+    ClearSessionTempTables();
+  }
+  {
+    PreparedPlanSessionCache clean_session;
+    ScopedPreparedPlanSession scope(&clean_session);
+    auto ro = database_->BeginReadOnlyContext();
+    SqlEngine eng(*database_);
+    EXPECT_EQ(RunSql(&eng, &ro, make_sql(8, 0)), expected_for(8, 0));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Committed DROP + CREATE invalidates the globally shared plan.
+  {
+    auto ddl = database_->BeginContext();
+    RunSql(engine_.get(), &ddl, "DROP TABLE gshare");
+    RunSql(engine_.get(), &ddl,
+           "CREATE TABLE gshare (batch_id INT64, sym INT64, bid INT64)");
+    RunSql(engine_.get(), &ddl, "INSERT INTO gshare VALUES (0, 0, 42)");
+    ASSERT_SUCCESS(ddl.PreCommit());
+  }
+  {
+    PreparedPlanSessionCache post_ddl;
+    ScopedPreparedPlanSession scope(&post_ddl);
+    auto ro = database_->BeginReadOnlyContext();
+    SqlEngine eng(*database_);
+    EXPECT_EQ(RunSql(&eng, &ro, make_sql(8, 0)),
+              std::vector<Row>({Row({Value(int64_t{1}), Value(int64_t{42})})}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
 }
 
 }  // namespace tinylamb

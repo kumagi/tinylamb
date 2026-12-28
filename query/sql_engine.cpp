@@ -1177,25 +1177,230 @@ class PlanCacheOorTracker {
   std::unordered_map<string, List::iterator> index_;
 };
 
+bool CanShareCompiledPlanGlobally(const TxnCtx& ctx, const Database* database,
+                                  const CompiledPlan& compiled,
+                                  bool allow_global_share) {
+  if (!allow_global_share || database == nullptr ||
+      database->CatalogInstanceId() == 0 || compiled.database != database ||
+      compiled.catalog_instance_id != database->CatalogInstanceId() ||
+      compiled.epoch != database->SchemaEpoch() ||
+      !IsCatalogClean(ctx, *database) || HasSessionLocalDefinitions() ||
+      !IsImmutableProgramPlan(compiled) || compiled.table != nullptr) {
+    return false;
+  }
+  const HighQuery& query = *compiled.program;
+  if (!query.CanRetain()) {
+    return false;
+  }
+  const bool has_slots = !compiled.parameter_slots.empty();
+  if (has_slots && HighQueryHasBakedParameterHints(query)) {
+    return false;
+  }
+  for (const Expr& expr : compiled.parameter_slots) {
+    const auto* slot = dynamic_cast<const ParameterSlot*>(expr.get());
+    if (slot == nullptr || slot->Index() >= compiled.parameters.size()) {
+      return false;
+    }
+  }
+  for (const auto& t : compiled.retained_tables) {
+    if (t == nullptr || IsTempTablePhysicalName(t->GetSchema().Name()) ||
+        !database->IsCurrentIncarnation(t->GetSchema().Name(),
+                                        t->IncarnationState())) {
+      return false;
+    }
+  }
+  for (const auto& [tbl, ep] : compiled.table_stats_epochs) {
+    if (IsTempTablePhysicalName(tbl) || database->TableStatsEpoch(tbl) != ep) {
+      return false;
+    }
+  }
+  const auto retains_table = [&](const Table* ptr) noexcept {
+    return ptr == nullptr ||
+           rg::any_of(compiled.retained_tables,
+                      [ptr](const auto& t) { return t.get() == ptr; });
+  };
+  const auto slots_in_bounds = [&](const Expr& e) {
+    if (!e) {
+      return true;
+    }
+    return !sr::AnyExpressionNode(e, [&](const Expr& node) {
+      const auto* slot = dynamic_cast<const ParameterSlot*>(node.get());
+      if (slot == nullptr) {
+        return false;
+      }
+      return !has_slots || slot->Index() >= compiled.parameters.size();
+    });
+  };
+  const auto expr_ok = [&](const Expr& e) {
+    return !e || (!ContainsNonDeterministicCall(e) && slots_in_bounds(e));
+  };
+  const auto named_ok = [&](const NamedExpr& item) {
+    return expr_ok(item.expression);
+  };
+  const auto& shape = *compiled.select_shape;
+  for (const Expr& e : shape.column_name_expressions) {
+    if (!expr_ok(e)) {
+      return false;
+    }
+  }
+  if (shape.ce_feedback.has_value()) {
+    for (const Expr& c : shape.ce_feedback->conjuncts) {
+      if (!c || !expr_ok(c)) {
+        return false;
+      }
+    }
+  }
+  for (const LambOp& n : query.program.Instructions()) {
+    switch (n.op) {
+      case HighOp::kInvalid:
+      case HighOp::kCommand:
+      case HighOp::kApply:
+      case HighOp::kRecursiveCte:
+      case HighOp::kSample:
+      case HighOp::kVectorScan:
+      case HighOp::kPublishedInput:
+      case HighOp::kDelta:
+        return false;
+      default:
+        break;
+    }
+    if (!n.regions.empty() || n.Published() != nullptr || n.Loop() != nullptr ||
+        n.bound_effects.volatile_call) {
+      return false;
+    }
+    if (!has_slots && n.ContainsParameterSlots()) {
+      return false;
+    }
+    if (!expr_ok(n.predicate) || !rg::all_of(n.columns, named_ok)) {
+      return false;
+    }
+    if (n.reduced_filter != nullptr && (!expr_ok(n.reduced_filter->original) ||
+                                        !expr_ok(n.reduced_filter->residual))) {
+      return false;
+    }
+    for (const HighOrderKey& key : n.OrderKeys()) {
+      if (!expr_ok(key.expression)) {
+        return false;
+      }
+    }
+    for (const HighOrderKey& key : n.SuffixKeys()) {
+      if (!expr_ok(key.expression)) {
+        return false;
+      }
+    }
+    if (const auto* distinct = n.Distinct();
+        distinct != nullptr && !rg::all_of(distinct->Readers(), expr_ok)) {
+      return false;
+    }
+    if (const auto* window = n.Window();
+        window != nullptr && window->spec != nullptr &&
+        !rg::all_of(window->spec->outputs, named_ok)) {
+      return false;
+    }
+    if (const auto red = n.Reduction(); red != nullptr) {
+      if (!expr_ok(red->final_filter) || !rg::all_of(red->finalizers, named_ok))
+        return false;
+      for (const auto& t : red->transitions) {
+        if (!expr_ok(t.aggregate)) {
+          return false;
+        }
+      }
+    } else if (const auto bare_spec = n.ReduceSpec();
+               bare_spec != nullptr && has_slots) {
+      // LambExecutionFrame::Instantiate only rebinds n.Reduction(), not a bare
+      // LambReduceSpec payload.
+      if (ContainsParameterSlot(bare_spec->having) ||
+          rg::any_of(bare_spec->outputs,
+                     [](const NamedExpr& item) {
+                       return ContainsParameterSlot(item.expression);
+                     }) ||
+          rg::any_of(bare_spec->groups, [](const NamedExpr& item) {
+            return ContainsParameterSlot(item.expression);
+          })) {
+        return false;
+      }
+    }
+    if (const auto spec = n.ReduceSpec(); spec != nullptr) {
+      if (!expr_ok(spec->having) || !rg::all_of(spec->outputs, named_ok) ||
+          !rg::all_of(spec->groups, named_ok)) {
+        return false;
+      }
+    }
+    if (const auto& scan = n.Scan(); scan != nullptr) {
+      if (!retains_table(scan->table) || scan->lock_rows ||
+          scan->emit_row_position || scan->reports_order ||
+          scan->vector_search.has_value() || !expr_ok(scan->where) ||
+          !rg::all_of(scan->select, named_ok)) {
+        return false;
+      }
+      if (has_slots &&
+          (scan->search_index.has_value() || !scan->ranges.empty() ||
+           ((!scan->begin.empty() || !scan->end.empty() ||
+             !scan->points.empty()) &&
+            !ContainsParameterSlot(scan->where)))) {
+        return false;
+      }
+    }
+    if (const auto& join = n.Join(); join != nullptr) {
+      if (!retains_table(join->table) || !expr_ok(join->ie_left_expr2) ||
+          !expr_ok(join->ie_right_expr2)) {
+        return false;
+      }
+      for (const auto& g : join->safe_key_guards) {
+        if (!expr_ok(g.orig_side_expr)) {
+          return false;
+        }
+        // LambExecutionFrame::Instantiate does not rebind safe_key_guards.
+        if (has_slots && ContainsParameterSlot(g.orig_side_expr)) {
+          return false;
+        }
+      }
+      // LambExecutionFrame::Instantiate does not rebind IE-join secondary
+      // exprs.
+      if (has_slots && (ContainsParameterSlot(join->ie_left_expr2) ||
+                        ContainsParameterSlot(join->ie_right_expr2))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 void StoreCompiledPlanWithPsp(
     TxnCtx& ctx, const Database* database, const string& fingerprint,
     uint64_t fill_catalog_id, uint64_t fill_epoch,
     const vector<pair<string, uint64_t>>& fill_stats_epochs,
     const QueryData& query, const vector<Value>& parameters, bool enable_psp,
-    CompiledPlanPtr compiled) {
+    bool allow_global_share, CompiledPlanPtr compiled) {
   if (compiled == nullptr || fingerprint.empty()) {
     return;
   }
   const PlanMemorySettings mem = compiled->memory_settings;
   const uint64_t opt_bits = compiled->opt_bits;
+  const bool share_global = CanShareCompiledPlanGlobally(
+      ctx, database, *compiled, allow_global_share);
+  const string meta_key = PlanCacheKeyWithSettings(fingerprint, opt_bits, mem);
   string store_fp = fingerprint;
   bool store_thread_plan = true;
+  optional<PspTemplateMeta> shared_psp_meta;
   if (enable_psp && !compiled->parameter_slots.empty()) {
-    const string meta_key =
-        PlanCacheKeyWithSettings(fingerprint, opt_bits, mem);
     auto& psp_reg = CurrentPspTemplates();
     psp_reg.SyncIfPlansCleared(CurrentCompiledPlans());
     PspTemplateMeta* meta = psp_reg.Find(meta_key);
+    if (meta == nullptr && share_global && database != nullptr &&
+        fill_catalog_id != 0) {
+      if (auto shared = PreparedPlanCache::Instance().FindPspTemplate(
+              fill_catalog_id, meta_key, database, fill_epoch)) {
+        if (shared->table_stats_epochs == fill_stats_epochs &&
+            PlanCacheOorTracker::Instance().IsFresh(
+                meta_key, database, fill_catalog_id, fill_epoch)) {
+          meta = &psp_reg.Put(meta_key, std::move(*shared));
+        } else {
+          PreparedPlanCache::Instance().ErasePspTemplate(fill_catalog_id,
+                                                         meta_key);
+        }
+      }
+    }
     const bool meta_valid =
         meta != nullptr && meta->database == database &&
         meta->catalog_instance_id == fill_catalog_id &&
@@ -1215,16 +1420,20 @@ void StoreCompiledPlanWithPsp(
       }
     } else {
       if (meta != nullptr) {
+        const uint64_t stale_cid = meta->catalog_instance_id;
+        const Database* stale_db = meta->database;
         for (uint16_t b : meta->variant_buckets) {
           const string bfp = PlanCacheKeyWithPspBucket(fingerprint, b);
           ForgetThreadCompiledPlan(bfp, opt_bits, mem);
+          if (stale_db == database) {
+            PreparedPlanCache::Instance().Erase(bfp, opt_bits, mem);
+          }
           PlanCacheOorTracker::Instance().Erase(
-              PlanCacheKeyWithSettings(bfp, opt_bits, mem),
-              meta->catalog_instance_id);
+              PlanCacheKeyWithSettings(bfp, opt_bits, mem), stale_cid);
         }
         psp_reg.Erase(meta_key);
-        PlanCacheOorTracker::Instance().Erase(meta_key,
-                                              meta->catalog_instance_id);
+        PlanCacheOorTracker::Instance().Erase(meta_key, stale_cid);
+        PreparedPlanCache::Instance().ErasePspTemplate(stale_cid, meta_key);
         meta = nullptr;
       }
       vector<PspPredicateInfo> psp_preds =
@@ -1253,10 +1462,11 @@ void StoreCompiledPlanWithPsp(
             PlanCacheKeyWithSettings(efp, opt_bits, mem), fill_catalog_id);
       }
       store_fp = PlanCacheKeyWithPspBucket(fingerprint, *psp_bucket);
+      if (share_global && meta != nullptr) {
+        shared_psp_meta = *meta;
+      }
     }
   } else if (enable_psp && !parameters.empty()) {
-    const string meta_key =
-        PlanCacheKeyWithSettings(fingerprint, opt_bits, mem);
     auto& psp_reg = CurrentPspTemplates();
     psp_reg.SyncIfPlansCleared(CurrentCompiledPlans());
     PspTemplateMeta* meta = psp_reg.Find(meta_key);
@@ -1278,6 +1488,17 @@ void StoreCompiledPlanWithPsp(
     SqlEngine::RecordPlanCacheOorBaseline(
         PlanCacheKeyWithSettings(store_fp, opt_bits, mem), database,
         fill_catalog_id, fill_epoch, fill_stats_epochs, ctx);
+    if (share_global) {
+      // Publish the OOR baseline and compiled plan before the shared PSP
+      // descriptor so concurrent readers resolving the bucket see the plan.
+      // StoreThreadCompiledPlan below accounts for the single fill bump.
+      PreparedPlanCache::Instance().Store(store_fp, compiled,
+                                          /*count_fill=*/false);
+      if (shared_psp_meta.has_value()) {
+        PreparedPlanCache::Instance().StorePspTemplate(meta_key,
+                                                       *shared_psp_meta);
+      }
+    }
     StoreThreadCompiledPlan(store_fp, std::move(compiled));
   }
 }
@@ -8978,10 +9199,16 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       compiled->retained_tables = CollectMapValues(ctx.tables_);
       compiled->retained_stats = CollectMapValues(ctx.stats_);
       compiled->select_shape = std::move(shape);
-      StoreCompiledPlanWithPsp(
-          ctx, database_, plan_cache_fingerprint_, setop_fill_catalog_id,
-          setop_fill_epoch, compiled->table_stats_epochs, QueryData{},
-          plan_cache_parameters_, /*enable_psp=*/false, std::move(compiled));
+      const bool allow_global_share =
+          inherited_shared_ctes_.empty() && search_step_budget_for_test_ == 0 &&
+          !dml_fold_applied_ && allow_snapshot_proof_scans_ &&
+          !capture_pipeline_explain_ && !CompliancePrimaryKeyMode() &&
+          !setop_audit.search_exact_only;
+      StoreCompiledPlanWithPsp(ctx, database_, plan_cache_fingerprint_,
+                               setop_fill_catalog_id, setop_fill_epoch,
+                               compiled->table_stats_epochs, QueryData{},
+                               plan_cache_parameters_, /*enable_psp=*/false,
+                               allow_global_share, std::move(compiled));
     }
   }
   const bool root_rows_exact = !opts.apply_post_distinct &&
@@ -10576,10 +10803,16 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       compiled->retained_tables = CollectMapValues(ctx.tables_);
       compiled->retained_stats = CollectMapValues(ctx.stats_);
       compiled->select_shape = std::move(shape);
+      const bool allow_global_share =
+          !use_cte_snap && inherited_shared_ctes_.empty() &&
+          search_step_budget_for_test_ == 0 && !dml_fold_applied_ &&
+          allow_snapshot_proof_scans_ && !capture_pipeline_explain_ &&
+          !CompliancePrimaryKeyMode() && reuse == SearchReuse::kComplete &&
+          !bounded_cte;
       StoreCompiledPlanWithPsp(ctx, database_, plan_cache_fingerprint_,
                                eff_catalog_id, eff_epoch, eff_stats_epochs,
                                core, plan_cache_parameters_, allow_group_param,
-                               compiled);
+                               allow_global_share, compiled);
       return compiled;
     }
     return nullptr;
@@ -16486,10 +16719,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         if (!compiled->parameter_slots.empty()) {
           exec = RetainCompiledPlan(std::move(exec), compiled);
         }
-        StoreCompiledPlanWithPsp(
-            ctx, database_, plan_cache_fingerprint_, logical_fill_catalog_id,
-            logical_fill_epoch, compiled->table_stats_epochs, psp_query,
-            plan_cache_parameters_, allow_logical_param, std::move(compiled));
+        const bool allow_global_share =
+            inherited_shared_ctes_.empty() &&
+            search_step_budget_for_test_ == 0 && !dml_fold_applied_ &&
+            allow_snapshot_proof_scans_ && !capture_pipeline_explain_ &&
+            !CompliancePrimaryKeyMode() && reuse == SearchReuse::kComplete;
+        StoreCompiledPlanWithPsp(ctx, database_, plan_cache_fingerprint_,
+                                 logical_fill_catalog_id, logical_fill_epoch,
+                                 compiled->table_stats_epochs, psp_query,
+                                 plan_cache_parameters_, allow_logical_param,
+                                 allow_global_share, std::move(compiled));
       }
       return StatusOr<Executor>(
           WithPlanExplain(std::move(exec), std::move(logical_plan)));
@@ -20591,11 +20830,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if (!compiled->parameter_slots.empty()) {
       executor = RetainCompiledPlan(std::move(executor), compiled);
     }
+    const bool allow_global_share =
+        !use_cte_snap && inherited_shared_ctes_.empty() &&
+        search_step_budget_for_test_ == 0 && !dml_fold_applied_ &&
+        allow_snapshot_proof_scans_ && !capture_pipeline_explain_ &&
+        !CompliancePrimaryKeyMode() && !bounded;
     StoreCompiledPlanWithPsp(
         ctx, database_, plan_cache_fingerprint_, eff_fill_catalog_id,
         eff_fill_epoch, eff_fill_stats_epochs, query, plan_cache_parameters_,
         !dml_fold_applied_ && !exact_only_select_cache && !bounded,
-        std::move(compiled));
+        allow_global_share, std::move(compiled));
   }
   return wrap_select_explain(std::move(executor));
 }
@@ -20617,29 +20861,56 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
     const string meta_key =
         PlanCacheKeyWithSettings(fingerprint, opt_bits, mem);
     psp_meta = psp_reg.Find(meta_key);
+    bool from_shared_psp = false;
+    if (psp_meta == nullptr && database_ != nullptr) {
+      const uint64_t cid = database_->CatalogInstanceId();
+      const uint64_t epoch = database_->SchemaEpoch();
+      if (auto shared = PreparedPlanCache::Instance().FindPspTemplate(
+              cid, meta_key, database_, epoch)) {
+        const bool shared_ok = rg::all_of(shared->table_stats_epochs,
+                                          [&](const auto& kv) {
+                                            return database_->TableStatsEpoch(
+                                                       kv.first) == kv.second;
+                                          }) &&
+                               PlanCacheOorTracker::Instance().IsFresh(
+                                   meta_key, database_, cid, epoch);
+        if (shared_ok) {
+          psp_meta = &psp_reg.Put(meta_key, std::move(*shared));
+          from_shared_psp = true;
+        } else {
+          PreparedPlanCache::Instance().ErasePspTemplate(cid, meta_key);
+        }
+      }
+    }
     if (psp_meta != nullptr) {
       const bool meta_ok =
-          database_ != nullptr && psp_meta->database == database_ &&
-          psp_meta->catalog_instance_id == database_->CatalogInstanceId() &&
-          psp_meta->schema_epoch == database_->SchemaEpoch() &&
-          rg::all_of(psp_meta->table_stats_epochs,
-                     [&](const auto& kv) {
-                       return database_->TableStatsEpoch(kv.first) == kv.second;
-                     }) &&
-          PlanCacheOorTracker::Instance().IsFresh(
-              meta_key, database_, database_->CatalogInstanceId(),
-              database_->SchemaEpoch());
+          from_shared_psp ||
+          (database_ != nullptr && psp_meta->database == database_ &&
+           psp_meta->catalog_instance_id == database_->CatalogInstanceId() &&
+           psp_meta->schema_epoch == database_->SchemaEpoch() &&
+           rg::all_of(psp_meta->table_stats_epochs,
+                      [&](const auto& kv) {
+                        return database_->TableStatsEpoch(kv.first) ==
+                               kv.second;
+                      }) &&
+           PlanCacheOorTracker::Instance().IsFresh(
+               meta_key, database_, database_->CatalogInstanceId(),
+               database_->SchemaEpoch()));
       if (!meta_ok) {
+        const uint64_t stale_cid = psp_meta->catalog_instance_id;
+        const Database* stale_db = psp_meta->database;
         for (uint16_t b : psp_meta->variant_buckets) {
           const string bfp = PlanCacheKeyWithPspBucket(fingerprint, b);
           ForgetThreadCompiledPlan(bfp, opt_bits, mem);
+          if (stale_db == database_) {
+            PreparedPlanCache::Instance().Erase(bfp, opt_bits, mem);
+          }
           PlanCacheOorTracker::Instance().Erase(
-              PlanCacheKeyWithSettings(bfp, opt_bits, mem),
-              psp_meta->catalog_instance_id);
+              PlanCacheKeyWithSettings(bfp, opt_bits, mem), stale_cid);
         }
         psp_reg.Erase(meta_key);
-        PlanCacheOorTracker::Instance().Erase(meta_key,
-                                              psp_meta->catalog_instance_id);
+        PlanCacheOorTracker::Instance().Erase(meta_key, stale_cid);
+        PreparedPlanCache::Instance().ErasePspTemplate(stale_cid, meta_key);
         psp_meta = nullptr;
         Bump(PlanCacheStats().epoch_invalidations);
       } else {
@@ -20668,7 +20939,9 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
     ForgetThreadCompiledPlan(effective_fp, opt_bits, mem);
     PlanCacheOorTracker::Instance().Erase(oor_key,
                                           compiled->catalog_instance_id);
-    if (from_global_cache) {
+    if (from_global_cache ||
+        (database_ != nullptr && compiled->database == database_ &&
+         compiled->catalog_instance_id == database_->CatalogInstanceId())) {
       PreparedPlanCache::Instance().Erase(effective_fp, opt_bits, mem);
     }
   };
