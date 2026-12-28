@@ -4453,8 +4453,106 @@ bool DecorrelateApplyNodeImpl(
     return false;
   }
 
+  // Redundant LIMIT / TOPN inside EXISTS / NOT EXISTS: for kSemi / kAnti
+  // without a demand guard, LIMIT k (k >= 1, OFFSET 0) does not affect
+  // existence as long as dropped ORDER BY expressions and the inner subtree
+  // cannot throw.
+  if ((kind == JoinKind::kSemi || kind == JoinKind::kAnti) &&
+      !eff.demand_guard && !node->kids[1]->sample_barrier) {
+    LogicalNode& rhs = *node->kids[1];
+    const LO rop = rhs.expr.operation;
+    if ((rop == LO::kLimit || rop == LO::kTopN) && rhs.kids.size() == 1 &&
+        rhs.kids[0] != nullptr && rhs.expr.limit_offset == 0 &&
+        rhs.expr.prior_limit_offset == 0 &&
+        (!rhs.expr.limit_count.has_value() || *rhs.expr.limit_count >= 1)) {
+      Exprs dropped_order;
+      NodePtr* base_slot = &rhs.kids[0];
+      if (rop == LO::kTopN) {
+        for (const auto& t : rhs.expr.target_list) {
+          dropped_order.push_back(t.expression);
+        }
+      } else if ((*base_slot)->expr.operation == LO::kSort &&
+                 (*base_slot)->kids.size() == 1 &&
+                 (*base_slot)->kids[0] != nullptr) {
+        for (const auto& t : (*base_slot)->expr.target_list) {
+          dropped_order.push_back(t.expression);
+        }
+        base_slot = &(*base_slot)->kids[0];
+      }
+      if (AllSafeForPushdown(context_memo, dropped_order) &&
+          SubtreeCannotThrow(**base_slot, context_memo)) {
+        const bool bl = rhs.branch_local;
+        const bool sb = rhs.sample_barrier;
+        node->kids[1] = std::move(*base_slot);
+        node->kids[1]->branch_local = node->kids[1]->branch_local || bl;
+        node->kids[1]->sample_barrier = node->kids[1]->sample_barrier || sb;
+        node->is_base_group = false;
+      }
+    }
+  }
+
+  // EXISTS / NOT EXISTS over an ungrouped scalar aggregate without HAVING:
+  // an ungrouped aggregate always produces exactly 1 row, so EXISTS is
+  // unconditionally TRUE and NOT EXISTS is unconditionally FALSE (when the
+  // inner subtree cannot throw).
+  if ((kind == JoinKind::kSemi || kind == JoinKind::kAnti) &&
+      !eff.demand_guard && !rd::HasPred(node->expr) &&
+      !node->kids[1]->sample_barrier) {
+    const LogicalNode* cand = node->kids[1].get();
+    if (cand->expr.operation == LO::kProjection && cand->kids.size() == 1 &&
+        cand->kids[0] != nullptr) {
+      cand = cand->kids[0].get();
+    }
+    if (cand->expr.operation == LO::kAggregation &&
+        cand->expr.grouping_sets.empty() && cand->expr.partition_by.empty() &&
+        !rd::HasPred(cand->expr) && cand->kids.size() == 1 &&
+        cand->kids[0] != nullptr &&
+        SubtreeCannotThrow(*cand->kids[0], context_memo)) {
+      const bool aggs_safe =
+          rg::all_of(cand->expr.target_list, [&](const NamedExpression& t) {
+            if (!t.expression) {
+              return true;
+            }
+            if (t.expression->Type() == TT::kAggregateExp) {
+              const auto& agg = t.expression->AsAggregateExpression();
+              return rd::SimpleAgg(agg) &&
+                     rd::OneOf(agg.GetType(), AT::kCount, AT::kMin, AT::kMax,
+                               AT::kAnyValue) &&
+                     (!agg.Child() ||
+                      AllSafeForPushdown(context_memo, {agg.Child()}));
+            }
+            return !rd::ContainsAggregate(t.expression) &&
+                   AllSafeForPushdown(context_memo, {t.expression});
+          });
+      const bool proj_safe =
+          cand == node->kids[1].get() ||
+          rg::all_of(node->kids[1]->expr.target_list,
+                     [&](const NamedExpression& t) {
+                       return !t.expression ||
+                              AllSafeForPushdown(context_memo, {t.expression});
+                     });
+      if (aggs_safe && proj_safe) {
+        const StrVec rhs_rels = node->kids[1]->relations;
+        auto dummy = std::make_unique<LogicalNode>();
+        dummy->expr.operation = LO::kDummyScan;
+        dummy->relations = rhs_rels;
+        dummy->tag_hint = "exists_scalar_agg_dummy:";
+        auto [op, jt] = EncodeJoinOp(kind, /*has_pred=*/true);
+        node->expr.operation = op;
+        node->expr.join_type = jt;
+        node->expr.predicate = ConstantValueExp(Value(true));
+        node->expr.demand_guard.reset();
+        node->expr.mark_null_aware = eff.mark_null_aware;
+        node->expr.correlated_columns.clear();
+        node->kids[1] = std::move(dummy);
+        node->is_base_group = false;
+        return true;
+      }
+    }
+  }
+
   // Case 0: Uncorrelated inner (when no demand_guard forces domain filtering).
-  if (!NodeRefsScope(inner, outer_set, outer_bare_synth)) {
+  if (!NodeRefsScope(*node->kids[1], outer_set, outer_bare_synth)) {
     if (eff.demand_guard) {
       return false;
     }

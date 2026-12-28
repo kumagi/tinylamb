@@ -3262,7 +3262,15 @@ E R_InnerJoinNN(const E& expr) {
     if (IsBinOp(c, BO::kEquals)) {
       const E& l = AsBin(c).Left();
       const E& r = AsBin(c).Right();
-      if (l && r && !IsConst(l) && !IsConst(r) && SafeDup(l) && SafeDup(r)) {
+      const bool cross_table_single =
+          conjuncts.size() > 1 ||
+          (HasType(l, TT::kColumnValue) && HasType(r, TT::kColumnValue) &&
+           !AsCol(l).GetColumnName().schema.empty() &&
+           !AsCol(r).GetColumnName().schema.empty() &&
+           !IdEq(AsCol(l).GetColumnName().schema,
+                 AsCol(r).GetColumnName().schema));
+      if (cross_table_single && l && r && !IsConst(l) && !IsConst(r) &&
+          SafeDup(l) && SafeDup(r)) {
         E lnn = Un(l, UO::kIsNotNull);
         E rnn = Un(r, UO::kIsNotNull);
         const bool nl =
@@ -5655,15 +5663,28 @@ E R_StringCaseAndPrefixSimplify(const E& expr) {
   const SV sv = CVal(*lit).value.varchar_value;
   const bool is_eq = (op == BO::kEquals);
 
-  if ((low == "lower" || low == "upper") && fn.Args().size() == 1 &&
-      IsUncollatedPlainStrTarget(fn.Args()[0], *schema)) {
+  if ((low == "lower" || low == "upper") && fn.Args().size() == 1) {
+    const E& x = fn.Args()[0];
     const bool impossible =
         low == "lower" ? std::ranges::any_of(
                              sv, [](char c) { return c >= 'A' && c <= 'Z'; })
                        : std::ranges::any_of(
                              sv, [](char c) { return c >= 'a' && c <= 'z'; });
-    if (impossible) {
-      return is_eq ? Lit(Value(false)) : EmitNotNullOrTrue(fn.Args()[0]);
+    if (IsUncollatedPlainStrTarget(x, *schema)) {
+      if (impossible) {
+        return is_eq ? Lit(Value(false)) : EmitNotNullOrTrue(x);
+      }
+      return {};
+    }
+    // SARGable UPPER/LOWER on und:ci collated columns (#upperidx):
+    // under ASCII case-insensitive collation (`und:ci`), UPPER(x) = 'N42'
+    // (for an all-ASCII literal with no lowercase letters) is identical to
+    // `x = 'N42'`.
+    const OSB xs = ResolveSBType(x, *schema);
+    if (xs && xs->type == VT::kVarChar && !xs->is_json &&
+        xs->collation == Collation::kCaseInsensitive && IsAllAscii(sv) &&
+        !impossible) {
+      return Bin(x, op, *lit);
     }
     return {};
   }
@@ -6090,18 +6111,18 @@ std::optional<SargAtom> ParseSargAtom(const E& expr, const Schema& schema) {
     if (!v.HasValue() || v.Value().type != VT::kInterval) {
       return std::nullopt;
     }
-    const BO op = lit_right ? bin.Op() : FlipComparison(bin.Op());
+    const BO cmp_op = lit_right ? bin.Op() : FlipComparison(bin.Op());
     const auto dom = ResolveSargDomain(tgt, schema);
     if (!dom || dom->type != VT::kInterval) {
       return std::nullopt;
     }
-    auto ss = SargSet::FromComparison(*dom, op, v.Value());
+    auto ss = SargSet::FromComparison(*dom, cmp_op, v.Value());
     if (!ss) {
       return std::nullopt;
     }
     SargAtom atom(tgt, *dom, std::move(*ss));
-    atom.is_eq = (op == BO::kEquals);
-    atom.is_neq = (op == BO::kNotEquals);
+    atom.is_eq = (cmp_op == BO::kEquals);
+    atom.is_neq = (cmp_op == BO::kNotEquals);
     return atom;
   }
   if (HasType(expr, TT::kInExp)) {
@@ -7385,6 +7406,70 @@ E R_MathInverseSargable(const E& expr) {
   return changed ? CombineConjuncts(conjs) : E{};
 }
 
+// Root-only predicate-context not-null range inference (#notnullrange):
+// for `ABS(col) <op> const` on a nullable INT64 column where `ABS` cannot be
+// removed (INT64_MIN overflow), prepend `col IS NOT NULL` once so index scans
+// can skip NULLs while preserving INT64_MIN overflow behavior.
+E R_MathNotNullEnvelope(const E& expr) {
+  const Schema* schema = NEmpS();
+  if (schema == nullptr) {
+    return {};
+  }
+  const VE conjs = SplitConjuncts(expr);
+  VE out;
+  out.reserve(conjs.size() + 2);
+  bool changed = false;
+  const auto has_nn = [](const VE& list, const E& x) {
+    return std::ranges::any_of(list, [&](const E& p) {
+      if (HasType(p, TT::kUnaryExp) && AsUn(p).Op() == UO::kIsNotNull &&
+          Same(AsUn(p).Child(), x)) {
+        return true;
+      }
+      if (HasType(p, TT::kInExp) && Same(AsIn(p).child_, x)) {
+        return true;
+      }
+      if (HasType(p, TT::kBinaryExp)) {
+        const auto& b = AsBin(p);
+        if (b.Op() == BO::kEquals || b.Op() == BO::kNotEquals ||
+            b.Op() == BO::kLessThan || b.Op() == BO::kLessThanEquals ||
+            b.Op() == BO::kGreaterThan || b.Op() == BO::kGreaterThanEquals) {
+          if ((Same(b.Left(), x) && IsConst(b.Right()) &&
+               !CVal(b.Right()).IsNull()) ||
+              (Same(b.Right(), x) && IsConst(b.Left()) &&
+               !CVal(b.Left()).IsNull())) {
+            return true;
+          }
+        }
+      }
+      return false;
+    });
+  };
+  for (const E& c : conjs) {
+    const E* lhs = nullptr;
+    const E* lit = nullptr;
+    BO op = BO::kEquals;
+    if (MatchExprCmpConst(c, &lhs, &op, &lit) && !CVal(*lit).IsNull() &&
+        op != BO::kEquals && op != BO::kLessThan && op != BO::kLessThanEquals &&
+        HasType(*lhs, TT::kFunctionCallExp)) {
+      const auto& fn = AsFn(*lhs);
+      if (AsciiToLower(fn.FuncName()) == "abs" && fn.Args().size() == 1 &&
+          fn.Args()[0] && HasType(fn.Args()[0], TT::kColumnValue) &&
+          !IsProvenNotNull(fn.Args()[0]) && !has_nn(conjs, fn.Args()[0]) &&
+          !has_nn(out, fn.Args()[0])) {
+        const OSB xsb = ResolveSBType(fn.Args()[0], *schema);
+        int64_t iv = 0;
+        if (xsb && xsb->type == VT::kInt64 && !xsb->is_unsigned &&
+            AsI64C(*lit, &iv)) {
+          out.push_back(Un(fn.Args()[0], UO::kIsNotNull));
+          changed = true;
+        }
+      }
+    }
+    out.push_back(c);
+  }
+  return changed ? CombineConjuncts(out) : E{};
+}
+
 // In predicate context, `x IS NOT DISTINCT FROM c` with non-NULL, non-NaN `c`
 // is equivalent to `x = c` even when `x` is nullable or DOUBLE (NULL collapses
 // to FALSE in predicate context, and NaN != c for non-NaN c).
@@ -7417,6 +7502,209 @@ E R_IsNotDistinctFromToEq(const E& expr) {
     return {};
   }
   return Bin(*x, BO::kEquals, *c);
+}
+
+// In predicate context, `(a = b) OR (a IS NULL AND b IS NULL)` is equivalent to
+// `a IS NOT DISTINCT FROM b` for non-DOUBLE comparable types (DOUBLE is
+// excluded because `NaN = NaN` is FALSE while `NaN IS NOT DISTINCT FROM NaN` is
+// TRUE). In value context one-sided NULL yields NULL vs FALSE, so this rule is
+// predicate_only.
+E R_OrNullSafeEquality(const E& expr) {
+  const Schema* schema = NEmpS();
+  if (schema == nullptr || !IsBinOp(expr, BO::kOr)) {
+    return {};
+  }
+  VE disj = SplitDisjuncts(expr);
+  if (disj.size() < 2) {
+    return {};
+  }
+  const auto match_both_null = [](const E& d, const E& a, const E& b) {
+    if (!IsBinOp(d, BO::kAnd)) {
+      return false;
+    }
+    const VE cs = SplitConjuncts(d);
+    if (cs.size() != 2 || !HasType(cs[0], TT::kUnaryExp) ||
+        AsUn(cs[0]).Op() != UO::kIsNull || !HasType(cs[1], TT::kUnaryExp) ||
+        AsUn(cs[1]).Op() != UO::kIsNull) {
+      return false;
+    }
+    const E& u0 = AsUn(cs[0]).Child();
+    const E& u1 = AsUn(cs[1]).Child();
+    return (Same(u0, a) && Same(u1, b)) || (Same(u0, b) && Same(u1, a));
+  };
+  for (size_t i = 0; i < disj.size(); ++i) {
+    if (!IsBinOp(disj[i], BO::kEquals)) {
+      continue;
+    }
+    const E& a = AsBin(disj[i]).Left();
+    const E& b = AsBin(disj[i]).Right();
+    if (!a || !b || !SafeDup(a) || !SafeDup(b) || !NoThrow(a) || !NoThrow(b)) {
+      continue;
+    }
+    const OSB as = ResolveSBType(a, *schema);
+    const OSB bs = ResolveSBType(b, *schema);
+    if (!as || !bs || !SBComparable(*as, *bs) || as->type == VT::kDouble ||
+        bs->type == VT::kDouble) {
+      continue;
+    }
+    for (size_t j = 0; j < disj.size(); ++j) {
+      if (i == j || !match_both_null(disj[j], a, b)) {
+        continue;
+      }
+      VE kept;
+      kept.reserve(disj.size() - 1);
+      for (size_t k = 0; k < disj.size(); ++k) {
+        if (k == j) {
+          continue;
+        }
+        kept.push_back(k == i ? Bin(a, BO::kIsNotDistinctFrom, b) : disj[k]);
+      }
+      return CombineDisjuncts(kept);
+    }
+  }
+  return {};
+}
+
+// Extracts field expressions from a deferred row constructor
+// `__struct_json__(name0, expr0, flag0, name1, expr1, flag1, ...)`.
+bool ExtractRowConstructorFields(const E& e, VE* out) {
+  if (!HasType(e, TT::kFunctionCallExp)) {
+    return false;
+  }
+  const auto& fn = AsFn(e);
+  if (AsciiToLower(fn.FuncName()) != "__struct_json__" ||
+      fn.Args().size() < 6 || (fn.Args().size() % 3) != 0 ||
+      fn.Args().size() > 12) {
+    return false;
+  }
+  out->clear();
+  out->reserve(fn.Args().size() / 3);
+  for (size_t i = 0; i < fn.Args().size(); i += 3) {
+    const E& val_e = fn.Args()[i + 1];
+    if (!val_e || !SafeDup(val_e) || !NoThrow(val_e)) {
+      return false;
+    }
+    out->push_back(val_e);
+  }
+  return true;
+}
+
+bool ValidateRowTupleValues(const VE& fields, const Value& tuple_val,
+                            const Schema& schema, std::vector<Value>* vals) {
+  if (tuple_val.IsNull() || tuple_val.type != VT::kStruct) {
+    return false;
+  }
+  const auto& sfs = tuple_val.StructFields();
+  if (sfs.size() != fields.size()) {
+    return false;
+  }
+  vals->clear();
+  vals->reserve(sfs.size());
+  for (size_t i = 0; i < sfs.size(); ++i) {
+    const Value& fv = sfs[i].second;
+    if (fv.IsNull() || fv.type == VT::kDouble || fv.type == VT::kStruct ||
+        fv.type == VT::kArray || fv.Collation() != 0 || fv.IsJson()) {
+      return false;
+    }
+    const OSB fs = ResolveSBType(fields[i], schema);
+    if (!fs || fs->type != fv.type || fs->is_unsigned != fv.IsUnsigned() ||
+        fs->type == VT::kDouble || fs->collation != Collation::kNone ||
+        fs->is_json) {
+      return false;
+    }
+    vals->push_back(fv);
+  }
+  return true;
+}
+
+// Row constructor comparison expansion (#rowrange):
+// `(a, b) = (c1, c2)` -> `a = c1 AND b = c2`
+// `(a, b) > (c1, c2)` -> `(a >= c1) AND (a > c1 OR (a = c1 AND b > c2))`
+// (and symmetrically for >=, <, <=, up to arity 4) so the leading column
+// becomes SARGable for composite index range scans and zone maps.
+E R_RowConstructorRangeExpand(const E& expr) {
+  const Schema* schema = NEmpS();
+  if (schema == nullptr || !HasType(expr, TT::kBinaryExp)) {
+    return {};
+  }
+  const auto& bin = AsBin(expr);
+  BO op = bin.Op();
+  if (op != BO::kEquals && op != BO::kLessThan && op != BO::kLessThanEquals &&
+      op != BO::kGreaterThan && op != BO::kGreaterThanEquals) {
+    return {};
+  }
+  VE fields;
+  const E* const_side = nullptr;
+  if (ExtractRowConstructorFields(bin.Left(), &fields) &&
+      IsConst(bin.Right()) && !HasParam(bin.Right())) {
+    const_side = &bin.Right();
+  } else if (ExtractRowConstructorFields(bin.Right(), &fields) &&
+             IsConst(bin.Left()) && !HasParam(bin.Left())) {
+    const_side = &bin.Left();
+    op = FlipComparison(op);
+  } else {
+    return {};
+  }
+  std::vector<Value> vals;
+  if (!ValidateRowTupleValues(fields, CVal(*const_side), *schema, &vals)) {
+    return {};
+  }
+  if (op == BO::kEquals) {
+    VE eqs;
+    eqs.reserve(fields.size());
+    for (size_t i = 0; i < fields.size(); ++i) {
+      eqs.push_back(Bin(fields[i], BO::kEquals, Lit(vals[i])));
+    }
+    return CombineConjuncts(eqs);
+  }
+  const bool gt = (op == BO::kGreaterThan || op == BO::kGreaterThanEquals);
+  const BO strict_op = gt ? BO::kGreaterThan : BO::kLessThan;
+  const BO weak_op = gt ? BO::kGreaterThanEquals : BO::kLessThanEquals;
+  E lex = Bin(fields.back(), op, Lit(vals.back()));
+  for (size_t i = fields.size() - 1; i-- > 0;) {
+    E strict_cmp = Bin(fields[i], strict_op, Lit(vals[i]));
+    E eq_and_tail = Bin(Bin(fields[i], BO::kEquals, Lit(vals[i])), BO::kAnd,
+                        std::move(lex));
+    lex = Bin(std::move(strict_cmp), BO::kOr, std::move(eq_and_tail));
+  }
+  // Prepend leading-column weak bound `e0 >= v0` (or `<=`) so index range
+  // extraction immediately sees a SARGable bound on the composite index lead.
+  return Bin(Bin(fields[0], weak_op, Lit(vals[0])), BO::kAnd, std::move(lex));
+}
+
+// Row constructor IN expansion (#rowin):
+// `(a, b) IN ((c1, d1), (c2, d2))` -> `(a = c1 AND b = d1) OR (a = c2 AND b =
+// d2)` for 1..16 constant tuples, enabling `or_scalar_in_envelope` and
+// composite index point lookups.
+E R_RowConstructorInExpand(const E& expr) {
+  const Schema* schema = NEmpS();
+  if (schema == nullptr || !HasType(expr, TT::kInExp)) {
+    return {};
+  }
+  const auto& in = AsIn(expr);
+  if (in.list_.empty() || in.list_.size() > 16) {
+    return {};
+  }
+  VE fields;
+  if (!ExtractRowConstructorFields(in.child_, &fields)) {
+    return {};
+  }
+  VE disj;
+  disj.reserve(in.list_.size());
+  std::vector<Value> vals;
+  for (const E& item : in.list_) {
+    if (!IsConst(item) || HasParam(item) ||
+        !ValidateRowTupleValues(fields, CVal(item), *schema, &vals)) {
+      return {};
+    }
+    VE eqs;
+    eqs.reserve(fields.size());
+    for (size_t i = 0; i < fields.size(); ++i) {
+      eqs.push_back(Bin(fields[i], BO::kEquals, Lit(vals[i])));
+    }
+    disj.push_back(CombineConjuncts(eqs));
+  }
+  return CombineDisjuncts(disj);
 }
 
 }  // namespace
@@ -7579,8 +7867,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
       p.WithUnaryOps({UO::kIsNull, UO::kIsNotNull});
       a1("predicate_pushdown_case", std::move(p), R_PushCase);
     }
-    a1("inner_join_not_null_inference", bops({BO::kAnd}), R_InnerJoinNN, true,
-       true);
+    a1("inner_join_not_null_inference", bops({BO::kAnd, BO::kEquals}),
+       R_InnerJoinNN, true, true);
     a1("like_match_all_to_is_not_null",
        Binary(BO::kLike, Any(), Is(TT::kConstantValue)), R_LikeMatchAll, false,
        true);
@@ -7589,6 +7877,14 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
        R_IsDistinctSimplify);
     a1("is_not_distinct_from_to_eq", bops({BO::kIsNotDistinctFrom}),
        R_IsNotDistinctFromToEq, false, true);
+    a1("or_null_safe_equality", bops({BO::kOr}), R_OrNullSafeEquality, false,
+       true);
+    a1("row_constructor_range_expand",
+       bops({BO::kEquals, BO::kLessThan, BO::kLessThanEquals, BO::kGreaterThan,
+             BO::kGreaterThanEquals}),
+       R_RowConstructorRangeExpand, false, true);
+    a1("row_constructor_in_expand", Is(TT::kInExp), R_RowConstructorInExpand,
+       false, true);
     {
       ExpressionPattern p =
           ExpressionPattern::AnyOfTypes({TT::kFunctionCallExp, TT::kBinaryExp});
@@ -7631,6 +7927,10 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
        bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
              BO::kGreaterThan, BO::kGreaterThanEquals, BO::kAnd}),
        R_MathInverseSargable, false, true);
+    a1("math_not_null_envelope",
+       bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
+             BO::kGreaterThan, BO::kGreaterThanEquals, BO::kAnd}),
+       R_MathNotNullEnvelope, true, true);
     a1("cast_inverse_sargable",
        bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
              BO::kGreaterThan, BO::kGreaterThanEquals}),

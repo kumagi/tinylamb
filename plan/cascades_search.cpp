@@ -906,6 +906,31 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
         if (max_pfx == cols.size()) {
           add_cand(
               {make_soft_ord(e.children[0], cols, asc, nf, colls, base[0])});
+        } else if (cols.size() >= 2 && cols.size() <= 4) {
+          // GROUP BY key reordering (#groupkeys): request any permutation of
+          // grouping keys that the child can deliver via an index.
+          std::vector<size_t> pidx(cols.size());
+          for (size_t pi = 0; pi < pidx.size(); ++pi) {
+            pidx[pi] = pi;
+          }
+          while (std::next_permutation(pidx.begin(), pidx.end())) {
+            std::vector<Col> perm;
+            std::vector<std::string> pcolls;
+            perm.reserve(cols.size());
+            pcolls.reserve(cols.size());
+            for (size_t idx_k : pidx) {
+              perm.push_back(cols[idx_k]);
+              pcolls.push_back(colls[idx_k]);
+            }
+            if (group_max_order_prefix(e.children[0], perm) == perm.size()) {
+              add_cand({make_soft_ord(
+                  e.children[0], std::move(perm),
+                  std::vector<bool>(cols.size(), true),
+                  std::vector<std::optional<bool>>(cols.size(), true),
+                  std::move(pcolls), base[0])});
+              break;
+            }
+          }
         }
         if (!props.ordering.empty() && cols.size() >= 2) {
           // StreamAgg may group in parent-required key permutation if it covers
@@ -940,24 +965,66 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
                               props.sort_ascending, props.sort_nulls_first,
                               props.sort_collations, base[0])});
     }
-    if (!e.target_list.empty()) {
-      std::vector<Col> dcols;
-      std::vector<std::string> dcolls;
-      for (const NE& ne : e.target_list) {
+    std::vector<Col> dcols;
+    std::vector<std::string> dcolls;
+    const auto collect_dcols = [&](const std::vector<NE>& tl) {
+      dcols.clear();
+      dcolls.clear();
+      for (const NE& ne : tl) {
         if (!IsCol(ne.expression)) {
           dcols.clear();
-          break;
+          dcolls.clear();
+          return;
         }
         dcols.push_back(ColOf(ne.expression));
         dcolls.emplace_back(
             CollationName(CollationOfExpression(ne.expression)));
       }
-      if (!dcols.empty() &&
-          group_max_order_prefix(e.children[0], dcols) == dcols.size()) {
+    };
+    if (!e.target_list.empty()) {
+      collect_dcols(e.target_list);
+    } else if (e.children[0] < m.GroupCount()) {
+      const Group& cg = m.Get(m.FindGroup(e.children[0]));
+      for (const LE& ce : cg.expressions) {
+        if (ce.operation == LO::kProjection && !ce.target_list.empty()) {
+          collect_dcols(ce.target_list);
+          if (!dcols.empty()) {
+            break;
+          }
+        }
+      }
+    }
+    if (!dcols.empty()) {
+      if (group_max_order_prefix(e.children[0], dcols) == dcols.size()) {
         add_cand({make_soft_ord(
             e.children[0], dcols, std::vector<bool>(dcols.size(), true),
             std::vector<std::optional<bool>>(dcols.size(), true), dcolls,
             base[0])});
+      } else if (dcols.size() >= 2 && dcols.size() <= 4) {
+        // DISTINCT key reordering (#distinctkeys): request any permutation of
+        // the distinct columns that an index can deliver.
+        std::vector<size_t> pidx(dcols.size());
+        for (size_t pi = 0; pi < pidx.size(); ++pi) {
+          pidx[pi] = pi;
+        }
+        while (std::next_permutation(pidx.begin(), pidx.end())) {
+          std::vector<Col> perm;
+          std::vector<std::string> pcolls;
+          perm.reserve(dcols.size());
+          pcolls.reserve(dcols.size());
+          for (size_t idx_k : pidx) {
+            perm.push_back(dcols[idx_k]);
+            pcolls.push_back(dcolls[idx_k]);
+          }
+          if (group_max_order_prefix(e.children[0], perm) == perm.size()) {
+            add_cand({make_soft_ord(
+                e.children[0], std::move(perm),
+                std::vector<bool>(dcols.size(), true),
+                std::vector<std::optional<bool>>(dcols.size(), true),
+                std::move(pcolls), base[0])});
+            break;
+          }
+        }
       }
     }
   } else if (e.children.size() == 1 && e.operation == LO::kWindow &&

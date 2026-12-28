@@ -11408,9 +11408,10 @@ Alts ImplAggregation(const RuleArgs& a) {
       .startup = hcost, .total = hcost, .cpu = agg_cpu, .spill_io = agg_spill};
   Alts alts{std::move(halt)};
   bool stream_dfsa_proven = false;
+  const GroupId agg_child_gid = ResolveChildGroup(a.m, ch, a.le, 0);
   if (gkeys.empty() ||
-      (ChildDeliversGroupKeyOrder(a.m, ResolveChildGroup(a.m, ch, a.le, 0), ch,
-                                  gkeys, &stream_dfsa_proven, &a.ctx) &&
+      (ChildDeliversGroupKeyOrder(a.m, agg_child_gid, ch, gkeys,
+                                  &stream_dfsa_proven, &a.ctx) &&
        lowering_admission::CanLowerStreamAggTargets(targets, gkeys, csc))) {
     const double scost =
         (((rows * 0.8 * row_unit) + state_codec + partial_decode) * agg_dfac) +
@@ -11421,17 +11422,84 @@ Alts ImplAggregation(const RuleArgs& a) {
     salt.cost_breakdown = {
         .startup = gkeys.empty() ? scost : 0.0, .total = scost, .cpu = scost};
     alts.push_back(std::move(salt));
+  } else if (gkeys.size() >= 2 && gkeys.size() <= 4 &&
+             rg::all_of(gkeys, [](const Expr& k) { return IsCol(k); }) &&
+             lowering_admission::CanLowerStreamAggTargets(targets, gkeys,
+                                                          csc)) {
+    // GROUP BY key reordering: if the child delivers a permutation of the
+    // grouping keys (e.g. composite index (st, d) for GROUP BY d, st), run
+    // StreamAggregate in the child's key order and project back to the
+    // original output column order.
+    std::vector<size_t> perm(gkeys.size());
+    for (size_t pi = 0; pi < perm.size(); ++pi) {
+      perm[pi] = pi;
+    }
+    while (std::next_permutation(perm.begin(), perm.end())) {
+      Exprs perm_keys;
+      perm_keys.reserve(gkeys.size());
+      for (size_t idx_k : perm) {
+        perm_keys.push_back(gkeys[idx_k]);
+      }
+      bool perm_dfsa = false;
+      if (ChildDeliversGroupKeyOrder(a.m, agg_child_gid, ch, perm_keys,
+                                     &perm_dfsa, &a.ctx)) {
+        AggregatePayload perm_pl = pl;
+        perm_pl.group_keys.clear();
+        perm_pl.group_keys.reserve(perm.size());
+        for (size_t idx_k : perm) {
+          perm_pl.group_keys.push_back(pl.group_keys[idx_k]);
+        }
+        auto splan =
+            make_shared<StreamAggregatePlan>(in, std::move(perm_pl), perm_dfsa);
+        const Schema& ssc = splan->GetSchema();
+        // Restore original output schema column order.
+        const Schema& orig_sc = alts.front().plan->GetSchema();
+        NEs restore;
+        restore.reserve(orig_sc.ColumnCount());
+        bool map_ok = (ssc.ColumnCount() == orig_sc.ColumnCount());
+        for (size_t ci = 0; map_ok && ci < orig_sc.ColumnCount(); ++ci) {
+          const CN& want = orig_sc.GetColumn(ci).Name();
+          if (ssc.Offset(want) < 0) {
+            map_ok = false;
+            break;
+          }
+          restore.emplace_back(want.name, ColumnValueExp(want));
+        }
+        if (map_ok) {
+          Plan wrapped =
+              make_shared<ProjectionPlan>(std::move(splan), std::move(restore));
+          const double scost =
+              (((rows * 0.8 * row_unit) + state_codec + partial_decode) *
+               agg_dfac) +
+              carg;
+          Alt salt = MkAlt(std::move(wrapped), scost, emit_rows);
+          salt.cost_breakdown = {.startup = 0.0, .total = scost, .cpu = scost};
+          alts.push_back(std::move(salt));
+        }
+        break;
+      }
+    }
   }
-  // Exact one-entry MIN/MAX index endpoint probe inside Cascades (absorbs
-  // legacy OptimizeMinMaxIndex side exit). Applies to unfiltered global
-  // MIN(c)/MAX(c) directly over a single-table base scan with a 1-key index
-  // on a NOT NULL signed scalar/temporal/interval column.
-  if (gkeys.empty() && targets.size() == 1 && pl.having == nullptr &&
-      a.le.children.size() == 1 && targets[0].expression &&
-      targets[0].expression->Type() == TT::kAggregateExp) {
-    const auto& mm_agg = targets[0].expression->AsAggregateExpression();
-    const bool is_min = mm_agg.GetType() == AggregationType::kMin;
-    const bool is_max = mm_agg.GetType() == AggregationType::kMax;
+  // Exact one-entry MIN/MAX index endpoint probe(s) inside Cascades (absorbs
+  // legacy OptimizeMinMaxIndex side exit). Applies to global MIN(c)/MAX(c)
+  // (1..4 independent probes combined via 1x1 ProductPlan for #multimin)
+  // over a single-table scan with a matching leading-key or constant-prefix
+  // composite index (#cmin) on a NOT NULL signed scalar/temporal/interval col.
+  if (gkeys.empty() && !targets.empty() && targets.size() <= 4 &&
+      pl.having == nullptr && a.le.children.size() == 1 &&
+      rg::all_of(targets, [](const NE& t) {
+        if (!t.expression || t.expression->Type() != TT::kAggregateExp) {
+          return false;
+        }
+        const auto& ag = t.expression->AsAggregateExpression();
+        return (ag.GetType() == AggregationType::kMin ||
+                ag.GetType() == AggregationType::kMax) &&
+               !ag.Distinct() && !ag.NeedsGroupContext() &&
+               !ag.HasWhereFilter() && !ag.HasInnerGroupBy() &&
+               !ag.IgnoreNulls() &&
+               ag.GetPartialMode() == PartialAggMode::kNone && ag.Child() &&
+               IsCol(ag.Child());
+      })) {
     const auto pure_no_rename_cols = [](const NEs& cols) {
       return !cols.empty() && rg::all_of(cols, [](const NE& item) {
         return item.expression && IsCol(item.expression) &&
@@ -11452,12 +11520,13 @@ Alts ImplAggregation(const RuleArgs& a) {
       }
     }
     const auto& cg = a.m.Get(scan_gid);
-    const bool group_unfiltered_scan =
+    const bool group_has_plain_scan =
         cg.relations.size() == 1 && !cg.sample_barrier &&
-        (!cg.filter || IsConstTrue(cg.filter)) &&
         rg::any_of(cg.expressions, [](const LE& ce) {
           return ce.operation == LO::kScan && !ce.predicate && !ce.demand_guard;
         });
+    const bool group_unfiltered_scan =
+        group_has_plain_scan && (!cg.filter || IsConstTrue(cg.filter));
     const auto unwrap_rename = [](const PlanBase* p) -> const PlanBase* {
       if (p != nullptr && p->NodeKind() == PlanKind::kRelationRename) {
         const auto* rr = static_cast<const RelationRenamePlan*>(p);
@@ -11472,33 +11541,37 @@ Alts ImplAggregation(const RuleArgs& a) {
                    ? unwrap_rename(pr->GetSource().get())
                    : nullptr;
     }
+    if (raw_in != nullptr && raw_in->NodeKind() == PlanKind::kSelection &&
+        cg.filter && !IsConstTrue(cg.filter)) {
+      const auto sp_kids = raw_in->PlanChildren();
+      raw_in = sp_kids.size() == 1 ? unwrap_rename(sp_kids[0]) : nullptr;
+    }
     bool scan_unfiltered = false;
+    bool scan_is_plain_table_scan = false;
     if (raw_in != nullptr) {
       if (raw_in->NodeKind() == PlanKind::kFullScan) {
         const auto* fsp = static_cast<const FullScanPlan*>(raw_in);
-        scan_unfiltered = fsp->MaxRows() == kNoLimit &&
+        scan_is_plain_table_scan = (fsp->MaxRows() == kNoLimit);
+        scan_unfiltered = scan_is_plain_table_scan &&
                           fsp->PeekCompares().empty() &&
                           !fsp->SearchIndex().has_value();
       } else if (raw_in->NodeKind() == PlanKind::kIndexScan) {
         const auto* isp = static_cast<const IndexScanPlan*>(raw_in);
+        scan_is_plain_table_scan = true;
         scan_unfiltered =
             isp->BeginKey().empty() && isp->EndKey().empty() &&
             isp->PointRanges().empty() && isp->SkipPrefixCols() == 0 &&
             (!isp->ScanPredicate() || IsConstTrue(isp->ScanPredicate()));
       } else if (raw_in->NodeKind() == PlanKind::kIndexOnlyScan) {
         const auto* iosp = static_cast<const IndexOnlyScanPlan*>(raw_in);
+        scan_is_plain_table_scan = true;
         scan_unfiltered =
             iosp->BeginKey().empty() && iosp->EndKey().empty() &&
             iosp->PointRanges().empty() &&
             (!iosp->ScanPredicate() || IsConstTrue(iosp->ScanPredicate()));
       }
     }
-    if ((is_min || is_max) && !mm_agg.Distinct() &&
-        !mm_agg.NeedsGroupContext() && !mm_agg.HasWhereFilter() &&
-        !mm_agg.HasInnerGroupBy() && !mm_agg.IgnoreNulls() &&
-        mm_agg.GetPartialMode() == PartialAggMode::kNone && mm_agg.Child() &&
-        IsCol(mm_agg.Child()) && group_unfiltered_scan && scan_unfiltered &&
-        ColOff(mm_agg.Child(), csc) >= 0) {
+    if (group_has_plain_scan && scan_is_plain_table_scan) {
       const std::string& rel = cg.relations.front();
       const auto ti = a.ctx.tables.find(rel);
       const auto si = a.ctx.statistics.find(rel);
@@ -11506,43 +11579,148 @@ Alts ImplAggregation(const RuleArgs& a) {
           si != a.ctx.statistics.end() && si->second != nullptr &&
           raw_in->ScanSource() == ti->second.get()) {
         const Table& tbl = *ti->second;
-        const int slot =
-            tbl.GetSchema().Offset(CN("", AsCol(mm_agg.Child()).name));
-        const Column* tc =
-            slot >= 0 ? &tbl.GetSchema().GetColumn(ToSz(slot)) : nullptr;
-        // Memcomparable key order matches Value order for every accepted type;
-        // INTERVAL keys (tag 7) are field-wise (months, days, nanos) like
-        // IntervalValue::operator<=> and decode back to native kInterval.
-        if (tc != nullptr && tc->IsNotNull() && !tc->IsUnsigned() &&
-            (tc->Type() == VT::kDate || tc->Type() == VT::kInt64 ||
-             tc->Type() == VT::kTimestamp || tc->Type() == VT::kDatetime ||
-             tc->Type() == VT::kTime || tc->Type() == VT::kInterval)) {
+        std::unordered_map<slot_t, Value> prefix_eq;
+        bool prefix_filter_exact = false;
+        if (!group_unfiltered_scan && cg.filter && !IsConstTrue(cg.filter)) {
+          prefix_filter_exact = true;
+          for (const Expr& conj : SplitConjuncts(cg.filter)) {
+            if (!conj || conj->Type() != TT::kBinaryExp ||
+                conj->AsBinaryExpression().Op() != BO::kEquals) {
+              prefix_filter_exact = false;
+              break;
+            }
+            const auto& b = conj->AsBinaryExpression();
+            const Expr* ce = nullptr;
+            const Expr* ve = nullptr;
+            if (IsCol(b.Left()) && IsConst(b.Right()) &&
+                !ContainsParameterSlot(b.Right())) {
+              ce = &b.Left();
+              ve = &b.Right();
+            } else if (IsConst(b.Left()) && IsCol(b.Right()) &&
+                       !ContainsParameterSlot(b.Left())) {
+              ce = &b.Right();
+              ve = &b.Left();
+            } else {
+              prefix_filter_exact = false;
+              break;
+            }
+            const int pslot = tbl.GetSchema().Offset(CN("", AsCol(*ce).name));
+            if (pslot < 0) {
+              prefix_filter_exact = false;
+              break;
+            }
+            const Column& pc = tbl.GetSchema().GetColumn(ToSz(pslot));
+            const Value& pv = (*ve)->AsConstantValue().GetValue();
+            if (pv.IsNull() || pv.type != pc.Type() ||
+                pv.IsUnsigned() != pc.IsUnsigned() || pc.IsBool() ||
+                pv.IsJson() || pv.Collation() != 0 ||
+                CollationOfExpression(*ce, tbl.GetSchema()) !=
+                    Collation::kNone ||
+                pc.Type() == VT::kDouble) {
+              prefix_filter_exact = false;
+              break;
+            }
+            auto [it, inserted] = prefix_eq.emplace(ToSlot(pslot), pv);
+            if (!inserted && !(it->second == pv)) {
+              prefix_filter_exact = false;
+              break;
+            }
+          }
+        }
+        auto build_single_mm = [&](const NE& target) -> Plan {
+          const auto& mm_agg = target.expression->AsAggregateExpression();
+          const bool is_min = mm_agg.GetType() == AggregationType::kMin;
+          const bool is_max = mm_agg.GetType() == AggregationType::kMax;
+          if (ColOff(mm_agg.Child(), csc) < 0) {
+            return nullptr;
+          }
+          const int slot =
+              tbl.GetSchema().Offset(CN("", AsCol(mm_agg.Child()).name));
+          const Column* tc =
+              slot >= 0 ? &tbl.GetSchema().GetColumn(ToSz(slot)) : nullptr;
+          if (tc == nullptr || !tc->IsNotNull() || tc->IsUnsigned() ||
+              !(tc->Type() == VT::kDate || tc->Type() == VT::kInt64 ||
+                tc->Type() == VT::kTimestamp || tc->Type() == VT::kDatetime ||
+                tc->Type() == VT::kTime || tc->Type() == VT::kInterval)) {
+            return nullptr;
+          }
           for (size_t i = 0; i < tbl.IndexCount(); ++i) {
             const Index& idx = tbl.GetIndex(i);
-            if (idx.sc_.key_.size() == 1 &&
-                idx.sc_.key_.front() == ToSlot(slot) &&
-                !idx.RetainsDeletedEntries()) {
+            if (idx.RetainsDeletedEntries() ||
+                idx.sc_.HasCaseInsensitiveKey() || idx.sc_.key_.empty()) {
+              continue;
+            }
+            Vals beg_key;
+            Vals end_key;
+            bool matched = false;
+            if (group_unfiltered_scan && scan_unfiltered &&
+                idx.sc_.key_.front() == ToSlot(slot)) {
+              matched = true;
+            } else if (prefix_filter_exact && !prefix_eq.empty() &&
+                       idx.sc_.key_.size() > prefix_eq.size() &&
+                       idx.sc_.key_[prefix_eq.size()] == ToSlot(slot)) {
+              bool all_prefix_pinned = true;
+              beg_key.reserve(prefix_eq.size());
+              for (size_t pk = 0; pk < prefix_eq.size(); ++pk) {
+                auto pit = prefix_eq.find(idx.sc_.key_[pk]);
+                if (pit == prefix_eq.end()) {
+                  all_prefix_pinned = false;
+                  break;
+                }
+                beg_key.push_back(pit->second);
+              }
+              if (all_prefix_pinned) {
+                end_key = beg_key;
+                matched = true;
+              }
+            }
+            if (matched) {
               Plan scan = make_shared<IndexOnlyScanPlan>(
-                  tbl, idx, *si->second, Vals{}, Vals{}, is_min,
-                  ConstantValueExp(Value(true)), Cols{tc->Name()});
-              NE mm_out(targets[0].name,
+                  tbl, idx, *si->second, std::move(beg_key), std::move(end_key),
+                  is_min, ConstantValueExp(Value(true)), Cols{tc->Name()});
+              const int val_off =
+                  ColOff(ColumnValueExp(tc->Name()), scan->GetSchema());
+              if (val_off < 0) {
+                continue;
+              }
+              NE mm_out(target.name,
                         AggregateExpressionExp(mm_agg.GetType(),
                                                ColumnValueExp(tc->Name()),
                                                /*distinct=*/false));
               auto mm_plan = make_shared<MinMaxIndexPlan>(
-                  std::move(scan), std::move(mm_out), 0, is_max);
+                  std::move(scan), std::move(mm_out), ToSz(val_off), is_max);
               if (ch.plan->DependsOnSnapshotProof()) {
                 mm_plan->MarkDependsOnSnapshotProof();
               }
-              const double mm_cost =
-                  0.25 + (0.1 * std::log2(std::max(2.0, rows)));
-              Alt malt = MkAlt(std::move(mm_plan), mm_cost, 1.0, 0.0);
-              malt.cost_breakdown = {
-                  .startup = mm_cost, .total = mm_cost, .rand_io = mm_cost};
-              alts.push_back(std::move(malt));
-              break;
+              return mm_plan;
             }
           }
+          return nullptr;
+        };
+        std::vector<Plan> mm_plans;
+        mm_plans.reserve(targets.size());
+        bool all_mm = true;
+        for (const NE& target : targets) {
+          Plan mp = build_single_mm(target);
+          if (!mp) {
+            all_mm = false;
+            break;
+          }
+          mm_plans.push_back(std::move(mp));
+        }
+        if (all_mm && !mm_plans.empty()) {
+          Plan combined = std::move(mm_plans[0]);
+          for (size_t mi = 1; mi < mm_plans.size(); ++mi) {
+            combined = make_shared<ProductPlan>(std::move(combined),
+                                                std::move(mm_plans[mi]));
+          }
+          const double mm_cost =
+              ToD(targets.size()) *
+              (0.25 + (0.1 * std::log2(std::max(2.0, rows))));
+          Alt malt = MkAlt(std::move(combined), mm_cost, 1.0, 0.0);
+          malt.cost_breakdown = {
+              .startup = mm_cost, .total = mm_cost, .rand_io = mm_cost};
+          alts.push_back(std::move(malt));
         }
       }
     }
@@ -12900,13 +13078,83 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   bool inserted_sort = false;
   const GroupId cg = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
   bool sd_dfsa_proven = false;
-  const bool need_sort =
+  bool need_sort =
       !OrderSatisfiedWithDfsa(&a.m, cg, in, ord, Bools(ord.size(), true), {},
                               &colls, &sd_dfsa_proven, &a.ctx);
+  // DISTINCT key reordering (#distinctkeys): if the child is already ordered by
+  // any permutation of all output columns (e.g. composite index (st, d) for
+  // SELECT DISTINCT d, st), identical rows are still strictly adjacent.
+  if (need_sort && ord.size() >= 2 && ord.size() <= 4) {
+    std::vector<size_t> perm(ord.size());
+    for (size_t pi = 0; pi < perm.size(); ++pi) {
+      perm[pi] = pi;
+    }
+    while (std::next_permutation(perm.begin(), perm.end())) {
+      Exprs perm_ord;
+      std::vector<Collation> perm_colls;
+      perm_ord.reserve(ord.size());
+      perm_colls.reserve(colls.size());
+      for (size_t idx_k : perm) {
+        perm_ord.push_back(ord[idx_k]);
+        perm_colls.push_back(colls[idx_k]);
+      }
+      bool perm_dfsa = false;
+      if (OrderSatisfiedWithDfsa(&a.m, cg, in, perm_ord,
+                                 Bools(perm_ord.size(), true), {}, &perm_colls,
+                                 &perm_dfsa, &a.ctx)) {
+        need_sort = false;
+        sd_dfsa_proven = true;
+        break;
+      }
+    }
+  }
   if (!lowering_admission::CanLowerSortDistinct(sc, {}, !need_sort)) {
     return {};
   }
   if (need_sort) {
+    // Sort-unique for ORDER BY (#distinctsort): when the parent requires an
+    // ordering over a subset of sc's columns, sort by that ordering first
+    // (preserving direction/nulls/collation) followed by remaining columns so
+    // SortDistinctPlan directly satisfies the parent ORDER BY without a second
+    // Sort operator.
+    if (!a.req.ordering.empty()) {
+      std::vector<SortKey> req_keys;
+      std::vector<bool> used(sc.ColumnCount(), false);
+      bool req_ok = true;
+      for (size_t ri = 0; ri < a.req.ordering.size(); ++ri) {
+        const int off = sc.Offset(a.req.ordering[ri]);
+        if (off < 0 || ToSz(off) >= sc.ColumnCount() || used[ToSz(off)]) {
+          req_ok = false;
+          break;
+        }
+        const Expr e = ColumnValueExp(sc.GetColumn(ToSz(off)).Name());
+        const Collation kc = CollationOfExpression(e, sc);
+        const Collation rc = ri < a.req.sort_collations.size() &&
+                                     !a.req.sort_collations[ri].empty()
+                                 ? CollationOfSpec(a.req.sort_collations[ri])
+                                       .value_or(Collation::kNone)
+                                 : Collation::kNone;
+        if (rc != Collation::kNone && rc != kc) {
+          req_ok = false;
+          break;
+        }
+        const bool asc =
+            ri < a.req.sort_ascending.size() ? a.req.sort_ascending[ri] : true;
+        const std::optional<bool> nf = ri < a.req.sort_nulls_first.size()
+                                           ? a.req.sort_nulls_first[ri]
+                                           : std::nullopt;
+        req_keys.push_back({e, asc, nf, kc});
+        used[ToSz(off)] = true;
+      }
+      if (req_ok && !req_keys.empty()) {
+        for (size_t ci = 0; ci < sc.ColumnCount(); ++ci) {
+          if (!used[ci]) {
+            req_keys.push_back(keys[ci]);
+          }
+        }
+        keys = std::move(req_keys);
+      }
+    }
     const auto m = MakeSortMem(sc, a.ctx);
     sort_bd = SortPlanCost(rows, sc, a.ctx, m);
     sort_cost = sort_bd.total;

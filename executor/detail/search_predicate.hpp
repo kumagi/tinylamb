@@ -46,22 +46,53 @@ inline std::optional<SearchIndexPredicate> MatchSearchIndexPredicate(
   const Expression* column_arg = nullptr;
   const Expression* literal_arg = nullptr;
   bool is_search = false;
+  bool is_raw_literal = false;
   if (predicate->Type() == TypeTag::kFunctionCallExp) {
     const auto& call = predicate->AsFunctionCallExpression();
-    if (AsciiToLower(call.FuncName()) != "search_substring" ||
-        call.Args().size() != 2) {
+    const std::string low = AsciiToLower(call.FuncName());
+    if (call.Args().size() != 2 ||
+        (low != "search_substring" && low != "ends_with")) {
       return std::nullopt;
     }
     column_arg = call.Args().data();
     literal_arg = &call.Args()[1];
-    is_search = true;
+    is_search = (low == "search_substring");
+    is_raw_literal = (low == "ends_with");
   } else if (predicate->Type() == TypeTag::kBinaryExp) {
     const auto& binary = predicate->AsBinaryExpression();
-    if (binary.Op() != BinaryOperation::kLike) {
+    if (binary.Op() == BinaryOperation::kLike) {
+      column_arg = &binary.Left();
+      literal_arg = &binary.Right();
+    } else if (binary.Op() == BinaryOperation::kGreaterThan ||
+               binary.Op() == BinaryOperation::kLessThan) {
+      // Match STRPOS(col, 'lit') > 0 or 0 < STRPOS(col, 'lit').
+      const Expression* fn_side = binary.Op() == BinaryOperation::kGreaterThan
+                                      ? &binary.Left()
+                                      : &binary.Right();
+      const Expression* zero_side = binary.Op() == BinaryOperation::kGreaterThan
+                                        ? &binary.Right()
+                                        : &binary.Left();
+      if (!*fn_side || !*zero_side ||
+          (*fn_side)->Type() != TypeTag::kFunctionCallExp ||
+          (*zero_side)->Type() != TypeTag::kConstantValue) {
+        return std::nullopt;
+      }
+      const Value& zv = (*zero_side)->AsConstantValue().GetValue();
+      if (zv.IsNull() || zv.type != ValueType::kInt64 ||
+          zv.value.int_value != 0) {
+        return std::nullopt;
+      }
+      const auto& call = (*fn_side)->AsFunctionCallExpression();
+      if (AsciiToLower(call.FuncName()) != "strpos" ||
+          call.Args().size() != 2) {
+        return std::nullopt;
+      }
+      column_arg = call.Args().data();
+      literal_arg = &call.Args()[1];
+      is_raw_literal = true;
+    } else {
       return std::nullopt;
     }
-    column_arg = &binary.Left();
-    literal_arg = &binary.Right();
   } else {
     return std::nullopt;
   }
@@ -83,6 +114,12 @@ inline std::optional<SearchIndexPredicate> MatchSearchIndexPredicate(
       .exact = is_search};
   if (is_search) {
     result.query = literal.value.varchar_value;
+  } else if (is_raw_literal) {
+    if (!literal.value.varchar_value.empty()) {
+      result.query = literal.value.varchar_value;
+    } else if (!shape_only) {
+      return std::nullopt;
+    }
   } else {
     std::optional<std::string> query =
         fulltext::LikePatternSearchQuery(literal.value.varchar_value);

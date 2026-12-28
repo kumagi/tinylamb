@@ -6733,9 +6733,9 @@ TEST(ExpressionRewriteTest, OrVarcharInEnvelopeConvergesWithPruneIn) {
   ExpectPredParity(or_expr, out, schema, rows);
   ExpectPredParity(with_ne, with_ne_rw, schema, rows);
 
-  // Confirm Default() rule-set counts (54 total) and zero untyped Any() roots.
+  // Confirm Default() rule-set counts (58 total) and zero untyped Any() roots.
   const ExpressionRuleSet& def = ExpressionRuleSet::Default();
-  EXPECT_EQ(def.Rules().size(), 54U);
+  EXPECT_EQ(def.Rules().size(), 58U);
   EXPECT_FALSE(def.Contains("is_null_of_null_check"));
   EXPECT_FALSE(def.Contains("is_not_null_of_null_check"));
   for (const ExpressionRule& r : def.Rules()) {
@@ -7537,10 +7537,10 @@ TEST(ExpressionRewriteTest, ConsolidatedRuleNamesAndContextFlags) {
     EXPECT_NE(r.RootTypeMask(), 0U) << r.Name();
   }
 
-  EXPECT_EQ(def.Rules().size(), 54U);
-  EXPECT_EQ(pred_only, 21U);
+  EXPECT_EQ(def.Rules().size(), 58U);
+  EXPECT_EQ(pred_only, 25U);
   EXPECT_EQ(val.Rules().size(), 33U);
-  EXPECT_EQ(root_only, 4U);
+  EXPECT_EQ(root_only, 5U);
   EXPECT_EQ(allows_param, 7U);
   for (const char* present : {
            "fold_constant_op",
@@ -8317,6 +8317,147 @@ TEST(ExpressionRewriteTest, WeakCycleEqualityOverSqlEngine) {
   EXPECT_NE(plan.find("t.x = t.y"), std::string::npos) << plan;
   EXPECT_NE(plan.find("t.x = t.z"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("<="), std::string::npos) << plan;
+}
+
+TEST(ExpressionRewriteTest, OrNullSafeEqualityRecognition) {
+  Schema schema("t", {Column(ColumnName("t", "a"), ValueType::kInt64),
+                      Column(ColumnName("t", "b"), ValueType::kInt64),
+                      Column(ColumnName("t", "d1"), ValueType::kDouble),
+                      Column(ColumnName("t", "d2"), ValueType::kDouble)});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema, /*trust_not_null=*/false);
+  Expression a = ColumnValueExp("t.a");
+  Expression b = ColumnValueExp("t.b");
+  Expression d1 = ColumnValueExp("t.d1");
+  Expression d2 = ColumnValueExp("t.d2");
+  Expression int_or = BinaryExpressionExp(
+      BinaryExpressionExp(a, BinaryOperation::kEquals, b), BinaryOperation::kOr,
+      BinaryExpressionExp(UnaryExpressionExp(a, UnaryOperation::kIsNull),
+                          BinaryOperation::kAnd,
+                          UnaryExpressionExp(b, UnaryOperation::kIsNull)));
+  Expression dbl_or = BinaryExpressionExp(
+      BinaryExpressionExp(d1, BinaryOperation::kEquals, d2),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(UnaryExpressionExp(d1, UnaryOperation::kIsNull),
+                          BinaryOperation::kAnd,
+                          UnaryExpressionExp(d2, UnaryOperation::kIsNull)));
+
+  Expression pred_rw = rewriter.Rewrite(int_or, RewriteContext::kPredicate);
+  Expression val_rw = rewriter.Rewrite(int_or, RewriteContext::kValue);
+  Expression dbl_rw = rewriter.Rewrite(dbl_or, RewriteContext::kPredicate);
+
+  ASSERT_EQ(pred_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(pred_rw->AsBinaryExpression().Op(),
+            BinaryOperation::kIsNotDistinctFrom);
+  EXPECT_EQ(val_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_NE(val_rw->AsBinaryExpression().Op(),
+            BinaryOperation::kIsNotDistinctFrom);
+  EXPECT_EQ(dbl_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_NE(dbl_rw->AsBinaryExpression().Op(),
+            BinaryOperation::kIsNotDistinctFrom);
+}
+
+TEST(ExpressionRewriteTest, UpperLowerUndCiSargableAndAbsNotNullRange) {
+  Column ci_col(ColumnName("c", "ci_name"), ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col(ColumnName("c", "bin_name"), ValueType::kVarChar);
+  Column nullable_score(ColumnName("c", "score"), ValueType::kInt64);
+  Column notnull_score(ColumnName("c", "nn_score"), ValueType::kInt64,
+                       Constraint(Constraint::kNotNull));
+  Schema schema("c", {ci_col, bin_col, nullable_score, notnull_score});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema, /*trust_not_null=*/true);
+
+  Expression upper_ci = BinaryExpressionExp(
+      FunctionCallExp("upper", {ColumnValueExp("c.ci_name")}),
+      BinaryOperation::kEquals, ConstantValueExp(Value(std::string("N42"))));
+  Expression upper_ci_impossible = BinaryExpressionExp(
+      FunctionCallExp("upper", {ColumnValueExp("c.ci_name")}),
+      BinaryOperation::kEquals, ConstantValueExp(Value(std::string("n42"))));
+  Expression upper_bin = BinaryExpressionExp(
+      FunctionCallExp("upper", {ColumnValueExp("c.bin_name")}),
+      BinaryOperation::kEquals, ConstantValueExp(Value(std::string("N42"))));
+  Expression abs_nullable = BinaryExpressionExp(
+      FunctionCallExp("abs", {ColumnValueExp("c.score")}),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{60})));
+  Expression abs_notnull = BinaryExpressionExp(
+      FunctionCallExp("abs", {ColumnValueExp("c.nn_score")}),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{60})));
+
+  Expression rw_upper_ci =
+      rewriter.Rewrite(upper_ci, RewriteContext::kPredicate);
+  Expression rw_upper_imp =
+      rewriter.Rewrite(upper_ci_impossible, RewriteContext::kPredicate);
+  Expression rw_upper_bin =
+      rewriter.Rewrite(upper_bin, RewriteContext::kPredicate);
+  Expression rw_abs_null =
+      rewriter.Rewrite(abs_nullable, RewriteContext::kPredicate);
+  Expression rw_abs_null_again =
+      rewriter.Rewrite(rw_abs_null, RewriteContext::kPredicate);
+  Expression rw_abs_nn =
+      rewriter.Rewrite(abs_notnull, RewriteContext::kPredicate);
+
+  ASSERT_EQ(rw_upper_ci->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(rw_upper_ci->AsBinaryExpression().Op(), BinaryOperation::kEquals);
+  EXPECT_EQ(rw_upper_ci->AsBinaryExpression().Left()->Type(),
+            TypeTag::kColumnValue);
+  ASSERT_EQ(rw_upper_imp->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(rw_upper_imp->AsBinaryExpression().Left()->Type(),
+            TypeTag::kFunctionCallExp);
+  ASSERT_EQ(rw_upper_bin->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(rw_upper_bin->AsBinaryExpression().Left()->Type(),
+            TypeTag::kFunctionCallExp);
+  ASSERT_EQ(rw_abs_null->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(rw_abs_null->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+  EXPECT_EQ(rw_abs_null->ToString(), rw_abs_null_again->ToString());
+  ASSERT_EQ(rw_abs_nn->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(rw_abs_nn->AsBinaryExpression().Op(),
+            BinaryOperation::kGreaterThan);
+}
+
+TEST(ExpressionRewriteTest, RowConstructorRangeAndInExpand) {
+  Schema schema("o", {Column(ColumnName("o", "a"), ValueType::kInt64),
+                      Column(ColumnName("o", "b"), ValueType::kInt64)});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema, /*trust_not_null=*/false);
+  const Expression row_ab = FunctionCallExp(
+      "__struct_json__",
+      {ConstantValueExp(Value(std::string("f1"))), ColumnValueExp("o.a"),
+       ConstantValueExp(Value(int64_t{1})),
+       ConstantValueExp(Value(std::string("f2"))), ColumnValueExp("o.b"),
+       ConstantValueExp(Value(int64_t{1}))});
+  const Value tup1 =
+      Value::Struct({{"f1", Value(int64_t{10})}, {"f2", Value(int64_t{20})}});
+  const Value tup2 =
+      Value::Struct({{"f1", Value(int64_t{30})}, {"f2", Value(int64_t{40})}});
+
+  Expression gt_expr = BinaryExpressionExp(
+      row_ab, BinaryOperation::kGreaterThan, ConstantValueExp(tup1));
+  Expression eq_expr = BinaryExpressionExp(row_ab, BinaryOperation::kEquals,
+                                           ConstantValueExp(tup1));
+  Expression in_expr =
+      InExpressionExp(row_ab, {ConstantValueExp(tup1), ConstantValueExp(tup2)});
+
+  Expression rw_gt = rewriter.Rewrite(gt_expr, RewriteContext::kPredicate);
+  Expression rw_eq = rewriter.Rewrite(eq_expr, RewriteContext::kPredicate);
+  Expression rw_in = rewriter.Rewrite(in_expr, RewriteContext::kPredicate);
+
+  EXPECT_EQ(rw_gt->ToString().find("__struct_json__"), std::string::npos)
+      << rw_gt->ToString();
+  EXPECT_NE(rw_gt->ToString().find("o.a >= 10"), std::string::npos)
+      << rw_gt->ToString();
+  EXPECT_EQ(rw_eq->ToString().find("__struct_json__"), std::string::npos)
+      << rw_eq->ToString();
+  EXPECT_NE(rw_eq->ToString().find("o.a = 10"), std::string::npos)
+      << rw_eq->ToString();
+  EXPECT_NE(rw_eq->ToString().find("o.b = 20"), std::string::npos)
+      << rw_eq->ToString();
+  EXPECT_EQ(rw_in->ToString().find("__struct_json__"), std::string::npos)
+      << rw_in->ToString();
+  EXPECT_NE(rw_in->ToString().find("o.a = 10"), std::string::npos)
+      << rw_in->ToString();
+  EXPECT_NE(rw_in->ToString().find("o.a = 30"), std::string::npos)
+      << rw_in->ToString();
 }
 
 }  // namespace tinylamb

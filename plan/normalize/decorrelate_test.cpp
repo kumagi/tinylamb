@@ -120,13 +120,13 @@ TEST(DecorrelateTest, CorrelatedGlobalCountUsesLeftOuterAndCoalesceZero) {
       MakeScan("r"));
   auto agg = MakeUnaryLogicalNode(
       LE{.operation = LO::kAggregation,
-         .target_list = {
-             NamedExpression(
-                 "cnt", AggregateExpressionExp(AT::kCount,
-                                               ConstantValueExp(Value(1)))),
-             NamedExpression(
-                 "s", AggregateExpressionExp(
-                          AT::kSum, ColumnValueExp(ColumnName("r", "v"))))}},
+         .target_list =
+             {NamedExpression(
+                  "cnt", AggregateExpressionExp(AT::kCount,
+                                                ConstantValueExp(Value(1)))),
+              NamedExpression(
+                  "s", AggregateExpressionExp(
+                           AT::kSum, ColumnValueExp(ColumnName("r", "v"))))}},
       std::move(sel));
   LogicalTree tree{.root = MakeApply(MakeScan("o"), std::move(agg),
                                      static_cast<uint8_t>(JoinKind::kSingle))};
@@ -381,8 +381,8 @@ TEST(DecorrelateTest, ReviewSoundnessGuardsAndNoOptionLeakage) {
         MakeScan("r"));
     auto proj = MakeUnaryLogicalNode(
         LE{.operation = LO::kProjection,
-           .target_list = {
-               NamedExpression("v", ColumnValueExp(ColumnName("r", "v")))}},
+           .target_list = {NamedExpression(
+               "v", ColumnValueExp(ColumnName("r", "v")))}},
         std::move(sel));
     LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(proj),
                                     static_cast<uint8_t>(JoinKind::kSingle))};
@@ -1415,8 +1415,8 @@ TEST(DecorrelateTest, ReviewB1ThroughB6SoundnessAndEndToEndRegressions) {
           MakeScan("b"));
       auto topn = MakeUnaryLogicalNode(
           LE{.operation = LO::kTopN,
-             .target_list = {
-                 NamedExpression("v", ColumnValueExp(ColumnName("b", "v")))},
+             .target_list = {NamedExpression(
+                 "v", ColumnValueExp(ColumnName("b", "v")))},
              .sort_ascending = {true},
              .limit_count = size_t{1},
              .limit_offset = offset,
@@ -1494,8 +1494,8 @@ TEST(DecorrelateTest, ReviewB1ThroughB6SoundnessAndEndToEndRegressions) {
   {
     auto outer = MakeUnaryLogicalNode(
         LE{.operation = LO::kProjection,
-           .target_list = {
-               NamedExpression("k", ColumnValueExp(ColumnName("a", "k")))}},
+           .target_list = {NamedExpression(
+               "k", ColumnValueExp(ColumnName("a", "k")))}},
         MakeScan("a"));
     auto inner_sel =
         MakeUnaryLogicalNode(LE{.operation = LO::kSelection,
@@ -1520,8 +1520,8 @@ TEST(DecorrelateTest, ReviewB1ThroughB6SoundnessAndEndToEndRegressions) {
   {
     auto outer = MakeUnaryLogicalNode(
         LE{.operation = LO::kProjection,
-           .target_list = {
-               NamedExpression("x", ColumnValueExp(ColumnName("a", "k")))}},
+           .target_list = {NamedExpression(
+               "x", ColumnValueExp(ColumnName("a", "k")))}},
         MakeScan("a"));
     auto inner_proj = MakeUnaryLogicalNode(
         LE{.operation = LO::kProjection,
@@ -1546,8 +1546,8 @@ TEST(DecorrelateTest, ReviewB1ThroughB6SoundnessAndEndToEndRegressions) {
                             Column("s", ValueType::kVarChar)})}});
     auto outer_alias = MakeUnaryLogicalNode(
         LE{.operation = LO::kProjection,
-           .target_list = {
-               NamedExpression("x", ColumnValueExp(ColumnName("o", "s")))}},
+           .target_list = {NamedExpression(
+               "x", ColumnValueExp(ColumnName("o", "s")))}},
         MakeScan("o"));
     auto inner_ascii = MakeUnaryLogicalNode(
         LE{.operation = LO::kSelection,
@@ -1654,8 +1654,8 @@ TEST(DecorrelateTest, ReviewB1ThroughB6SoundnessAndEndToEndRegressions) {
         std::move(mkj));
     auto proj = MakeUnaryLogicalNode(
         LE{.operation = LO::kProjection,
-           .target_list = {
-               NamedExpression("k", ColumnValueExp(ColumnName("o", "k")))}},
+           .target_list = {NamedExpression(
+               "k", ColumnValueExp(ColumnName("o", "k")))}},
         std::move(sel));
     LogicalTree t{.root = std::move(proj), .context_memo = &m};
 
@@ -1936,8 +1936,8 @@ TEST(DecorrelateTest, MaterializedCteConsumerLeafDecorrelatesAndRenamesAlias) {
         std::move(src));
     auto sort = MakeUnaryLogicalNode(
         LE{.operation = LO::kSort,
-           .target_list = {
-               NamedExpression("v", ColumnValueExp(ColumnName("t2", "v")))}},
+           .target_list = {NamedExpression(
+               "v", ColumnValueExp(ColumnName("t2", "v")))}},
         std::move(sel));
     return MakeUnaryLogicalNode(
         LE{.operation = LO::kLimit, .limit_count = 1, .limit_offset = 0},
@@ -2025,8 +2025,8 @@ TEST(DecorrelateTest, Wave1P0UnsafeLocalConjunctNotSplit) {
         MakeScan("r"));
     auto proj = MakeUnaryLogicalNode(
         LE{.operation = LO::kProjection,
-           .target_list = {
-               NamedExpression("v", ColumnValueExp(ColumnName("r", "v")))}},
+           .target_list = {NamedExpression(
+               "v", ColumnValueExp(ColumnName("r", "v")))}},
         std::move(sel));
     LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(proj),
                                     static_cast<uint8_t>(JoinKind::kSemi))};
@@ -2217,9 +2217,10 @@ TEST(DecorrelateTest, Wave1P0NullAwareAntiLimitAndBareNameCollision) {
     col_memo.SetTableSchemas({{"o", osc}, {"r", rsc}});
     auto inner_proj = MakeUnaryLogicalNode(
         LE{.operation = LO::kProjection,
-           .target_list = {
-               NamedExpression("k", ColumnValueExp(ColumnName("r", "k"))),
-               NamedExpression("v", ColumnValueExp(ColumnName("r", "v")))}},
+           .target_list = {NamedExpression(
+                               "k", ColumnValueExp(ColumnName("r", "k"))),
+                           NamedExpression(
+                               "v", ColumnValueExp(ColumnName("r", "v")))}},
         MakeScan("r"));
     auto sel = MakeUnaryLogicalNode(
         LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
@@ -2285,8 +2286,8 @@ TEST(DecorrelateTest, Wave2S10ScalarProjectionOverSelectionSkipsDJoin) {
       MakeScan("r"));
   auto proj = MakeUnaryLogicalNode(
       LE{.operation = LO::kProjection,
-         .target_list = {
-             NamedExpression("__sq_0", ColumnValueExp(ColumnName("r", "v")))}},
+         .target_list = {NamedExpression(
+             "__sq_0", ColumnValueExp(ColumnName("r", "v")))}},
       std::move(sel));
   LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(proj),
                                   static_cast<uint8_t>(JoinKind::kSingle))};
@@ -2392,8 +2393,8 @@ TEST(DecorrelateTest, Wave2S7SingleConsumerInlinesWithoutDanglingCteQualifier) {
       LE{.operation = LO::kSelection, .predicate = pred}, MakeScan("r"));
   auto proj = MakeUnaryLogicalNode(
       LE{.operation = LO::kProjection,
-         .target_list = {
-             NamedExpression("__sq_0", ColumnValueExp(ColumnName("r", "v")))}},
+         .target_list = {NamedExpression(
+             "__sq_0", ColumnValueExp(ColumnName("r", "v")))}},
       std::move(sel));
   LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(proj),
                                   static_cast<uint8_t>(JoinKind::kSingle))};
@@ -2561,8 +2562,8 @@ std::unique_ptr<LogicalNode> TopOnePerKeyInner(const std::string& key,
                            std::move(inner_proj));
   return MakeUnaryLogicalNode(
       LE{.operation = LO::kProjection,
-         .target_list = {
-             NamedExpression("__sq_0", ColumnValueExp(ColumnName("", "v")))}},
+         .target_list = {NamedExpression("__sq_0",
+                                         ColumnValueExp(ColumnName("", "v")))}},
       std::move(topn));
 }
 
@@ -2755,6 +2756,103 @@ TEST(DecorrelateTest,
   ASSERT_SUCCESS(NormalizeLogicalTree(int_semi).GetStatus());
 
   EXPECT_NE(int_semi.root->expr.operation, LO::kSemiJoin);
+}
+
+TEST(DecorrelateTest, RedundantLimitInExistsOverProjectionEliminatesWindow) {
+  Schema c_sc("c", {Column(ColumnName("c", "id"), ValueType::kInt64)});
+  Schema o_sc("o", {Column(ColumnName("o", "cid"), ValueType::kInt64)});
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"c", c_sc}, {"o", o_sc}});
+
+  auto c_scan = std::make_unique<LogicalNode>();
+  c_scan->expr.operation = LO::kScan;
+  c_scan->expr.table = "c";
+  c_scan->relations = {"c"};
+
+  auto o_scan = std::make_unique<LogicalNode>();
+  o_scan->expr.operation = LO::kScan;
+  o_scan->expr.table = "o";
+  o_scan->relations = {"o"};
+
+  auto sel = MakeUnaryLogicalNode(LE{.operation = LO::kSelection,
+                                     .predicate = EqCol("o", "cid", "c", "id")},
+                                  std::move(o_scan));
+  auto proj =
+      MakeUnaryLogicalNode(LE{.operation = LO::kProjection,
+                              .target_list = {NamedExpression(
+                                  "", ConstantValueExp(Value(int64_t{1})))}},
+                           std::move(sel));
+  auto lim = MakeUnaryLogicalNode(
+      LE{.operation = LO::kLimit, .limit_count = size_t{1}}, std::move(proj));
+  std::vector<std::unique_ptr<LogicalNode>> kids;
+  kids.push_back(std::move(c_scan));
+  kids.push_back(std::move(lim));
+  LogicalTree tree{.root = MakeLogicalNode(
+                       LE{.operation = LO::kApply,
+                          .join_type = static_cast<uint8_t>(JoinKind::kSemi)},
+                       std::move(kids), {"c", "o"}),
+                   .context_memo = &memo};
+
+  ASSERT_SUCCESS(NormalizeLogicalTree(tree).GetStatus());
+
+  std::function<bool(const LogicalNode&)> has_window =
+      [&](const LogicalNode& n) {
+        if (n.expr.operation == LO::kWindow) {
+          return true;
+        }
+        return std::ranges::any_of(
+            n.kids, [&](const auto& k) { return k && has_window(*k); });
+      };
+  EXPECT_EQ(tree.root->expr.operation, LO::kSemiJoin);
+  EXPECT_FALSE(has_window(*tree.root));
+}
+
+TEST(DecorrelateTest, ExistsOverScalarAggregateEliminatesSubquery) {
+  Schema c_sc("c", {Column(ColumnName("c", "id"), ValueType::kInt64)});
+  Schema o_sc("o", {Column(ColumnName("o", "cid"), ValueType::kInt64),
+                    Column(ColumnName("o", "amt"), ValueType::kInt64)});
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"c", c_sc}, {"o", o_sc}});
+
+  const auto make_tree = [&](JoinKind kind) {
+    auto c_scan = std::make_unique<LogicalNode>();
+    c_scan->expr.operation = LO::kScan;
+    c_scan->expr.table = "c";
+    c_scan->relations = {"c"};
+
+    auto o_scan = std::make_unique<LogicalNode>();
+    o_scan->expr.operation = LO::kScan;
+    o_scan->expr.table = "o";
+    o_scan->relations = {"o"};
+
+    auto sel =
+        MakeUnaryLogicalNode(LE{.operation = LO::kSelection,
+                                .predicate = EqCol("o", "cid", "c", "id")},
+                             std::move(o_scan));
+    auto agg = MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression(
+               "m", AggregateExpressionExp(AggregationType::kMax,
+                                           ColumnValueExp("o.amt"), false))}},
+        std::move(sel));
+    std::vector<std::unique_ptr<LogicalNode>> kids;
+    kids.push_back(std::move(c_scan));
+    kids.push_back(std::move(agg));
+    return LogicalTree{
+        .root = MakeLogicalNode(LE{.operation = LO::kApply,
+                                   .join_type = static_cast<uint8_t>(kind)},
+                                std::move(kids), {"c", "o"}),
+        .context_memo = &memo};
+  };
+
+  LogicalTree exists_tree = make_tree(JoinKind::kSemi);
+  LogicalTree not_exists_tree = make_tree(JoinKind::kAnti);
+  ASSERT_SUCCESS(NormalizeLogicalTree(exists_tree).GetStatus());
+  ASSERT_SUCCESS(NormalizeLogicalTree(not_exists_tree).GetStatus());
+
+  EXPECT_EQ(exists_tree.root->expr.operation, LO::kScan);
+  EXPECT_EQ(exists_tree.root->expr.table, "c");
+  EXPECT_EQ(not_exists_tree.root->expr.operation, LO::kEmpty);
 }
 
 }  // namespace

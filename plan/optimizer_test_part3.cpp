@@ -5072,8 +5072,8 @@ TEST_F(OptimizerTest, OptimizeLogicalUnionAllOrderingAppliesOptimizerOptions) {
     lq.tree.root = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kSort,
-            .target_list = {
-                NamedExpression("", ColumnValueExp(ColumnName("", "k")))},
+            .target_list = {NamedExpression(
+                "", ColumnValueExp(ColumnName("", "k")))},
             .sort_ascending = {true},
             .sort_nulls_first = {std::nullopt}},
         std::move(uall), "setop_sort");
@@ -6234,10 +6234,10 @@ TEST_F(OptimizerTest, OptimizeLogicalSingleMemoWindowHavingAggJoinAndDphyp) {
   auto proj_node = normalize::MakeUnaryLogicalNode(
       cascades::LogicalExpression{
           .operation = cascades::LogicalOperator::kProjection,
-          .target_list = {
-              NamedExpression("region", ColumnValueExp("c.region")),
-              NamedExpression("total_amt", ColumnValueExp("total_amt")),
-              NamedExpression("rn", ColumnValueExp("rn"))}},
+          .target_list = {NamedExpression("region", ColumnValueExp("c.region")),
+                          NamedExpression("total_amt",
+                                          ColumnValueExp("total_amt")),
+                          NamedExpression("rn", ColumnValueExp("rn"))}},
       std::move(win_node));
   auto sort_node = normalize::MakeUnaryLogicalNode(
       cascades::LogicalExpression{
@@ -7814,11 +7814,11 @@ TEST_F(OptimizerTest, OrcaCteCostBasedPartialInlineSpoolAndSoundness) {
     auto prod_agg = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kAggregation,
-            .target_list = {
-                NamedExpression("k", ColumnValueExp("p.k")),
-                NamedExpression("sv", AggregateExpressionExp(
-                                          AggregationType::kSum,
-                                          ColumnValueExp("p.v"), false))},
+            .target_list = {NamedExpression("k", ColumnValueExp("p.k")),
+                            NamedExpression("sv",
+                                            AggregateExpressionExp(
+                                                AggregationType::kSum,
+                                                ColumnValueExp("p.v"), false))},
             .grouping_sets = {ColumnValueExp("p.k")}},
         MakeScanNode("p"));
     std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
@@ -7863,11 +7863,11 @@ TEST_F(OptimizerTest, OrcaCteCostBasedPartialInlineSpoolAndSoundness) {
     auto prod = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kProjection,
-            .target_list = {
-                NamedExpression("id", ColumnValueExp("p.id")),
-                NamedExpression("r", barrier.is_volatile
-                                         ? FunctionCallExp("RAND", {})
-                                         : ColumnValueExp("p.k"))}},
+            .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                            NamedExpression("r",
+                                            barrier.is_volatile
+                                                ? FunctionCallExp("RAND", {})
+                                                : ColumnValueExp("p.k"))}},
         MakeScanNode("p"));
     auto c1_sel = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
@@ -8207,11 +8207,11 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
     auto prod_a = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kAggregation,
-            .target_list = {
-                NamedExpression("k", ColumnValueExp("t.k")),
-                NamedExpression("cnt", AggregateExpressionExp(
-                                           AggregationType::kCount,
-                                           ColumnValueExp("t.v"), false))},
+            .target_list = {NamedExpression("k", ColumnValueExp("t.k")),
+                            NamedExpression("cnt",
+                                            AggregateExpressionExp(
+                                                AggregationType::kCount,
+                                                ColumnValueExp("t.v"), false))},
             .grouping_sets = {ColumnValueExp("t.k")}},
         MakeScanNode("t"));
     auto prod_b = normalize::MakeUnaryLogicalNode(
@@ -8273,14 +8273,14 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
       return normalize::MakeUnaryLogicalNode(
           cascades::LogicalExpression{
               .operation = cascades::LogicalOperator::kAggregation,
-              .target_list = {
-                  NamedExpression("k", ColumnValueExp(rel + ".k")),
-                  NamedExpression(
-                      "sv", AggregateExpressionExp(
-                                AggregationType::kSum,
-                                volatile_expr ? FunctionCallExp("RAND", {})
-                                              : ColumnValueExp(rel + ".v"),
-                                false))},
+              .target_list = {NamedExpression("k", ColumnValueExp(rel + ".k")),
+                              NamedExpression(
+                                  "sv", AggregateExpressionExp(
+                                            AggregationType::kSum,
+                                            volatile_expr
+                                                ? FunctionCallExp("RAND", {})
+                                                : ColumnValueExp(rel + ".v"),
+                                            false))},
               .grouping_sets = {ColumnValueExp(rel + ".k")}},
           MakeScanNode(rel));
     };
@@ -8374,8 +8374,8 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
         producers.push_back(normalize::MakeUnaryLogicalNode(
             cascades::LogicalExpression{
                 .operation = cascades::LogicalOperator::kProjection,
-                .target_list = {
-                    NamedExpression("id", ColumnValueExp(a1 + ".id"))}},
+                .target_list = {NamedExpression("id",
+                                                ColumnValueExp(a1 + ".id"))}},
             std::move(j)));
       }
     }
@@ -8394,8 +8394,8 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
         normalize::MakeUnaryLogicalNode(
             cascades::LogicalExpression{
                 .operation = cascades::LogicalOperator::kProjection,
-                .target_list = {
-                    NamedExpression("id", ColumnValueExp("f1.id"))}},
+                .target_list = {NamedExpression("id",
+                                                ColumnValueExp("f1.id"))}},
             std::move(top_j));
     for (plan_ir::CteId i = kNumCtes; i-- > 0;) {
       scope = MakeCteAnchorNode(i, "c" + std::to_string(i),
@@ -8580,12 +8580,12 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
       return normalize::MakeUnaryLogicalNode(
           cascades::LogicalExpression{
               .operation = cascades::LogicalOperator::kAggregation,
-              .target_list = {
-                  NamedExpression("k", ColumnValueExp(rel + ".k")),
-                  NamedExpression(
-                      "sv", AggregateExpressionExp(AggregationType::kSum,
-                                                   ColumnValueExp(rel + ".v"),
-                                                   false))},
+              .target_list = {NamedExpression("k", ColumnValueExp(rel + ".k")),
+                              NamedExpression(
+                                  "sv",
+                                  AggregateExpressionExp(
+                                      AggregationType::kSum,
+                                      ColumnValueExp(rel + ".v"), false))},
               .grouping_sets = {ColumnValueExp(rel + ".k")}},
           MakeScanNode(rel));
     };
@@ -8643,9 +8643,9 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
       return normalize::MakeUnaryLogicalNode(
           cascades::LogicalExpression{
               .operation = cascades::LogicalOperator::kAggregation,
-              .target_list = {
-                  NamedExpression("id", ColumnValueExp(rel + ".k")),
-                  NamedExpression("c", AggregateExpressionExp(
+              .target_list = {NamedExpression("id", ColumnValueExp(rel + ".k")),
+                              NamedExpression(
+                                  "c", AggregateExpressionExp(
                                            AggregationType::kCount,
                                            ColumnValueExp(rel + ".v"), false))},
               .output_schema = agg_out,
@@ -8656,8 +8656,8 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
       return normalize::MakeUnaryLogicalNode(
           cascades::LogicalExpression{
               .operation = cascades::LogicalOperator::kProjection,
-              .target_list = {
-                  NamedExpression(out, ColumnValueExp(rel + ".id"))}},
+              .target_list = {NamedExpression(out,
+                                              ColumnValueExp(rel + ".id"))}},
           make_agg_id(rel));
     };
     std::vector<std::unique_ptr<normalize::LogicalNode>> dk;
@@ -9139,8 +9139,8 @@ TEST_F(OptimizerTest, OptimizeLogicalFactorsCommonAndFromOrWithSchema) {
     auto proj = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kProjection,
-            .target_list = {
-                NamedExpression("sq", ColumnValueExp(ColumnName("", "cnt")))}},
+            .target_list = {NamedExpression(
+                "sq", ColumnValueExp(ColumnName("", "cnt")))}},
         std::move(agg));
     std::vector<std::unique_ptr<normalize::LogicalNode>> akids;
     akids.push_back(make_scan("i1"));
@@ -9379,19 +9379,19 @@ TEST_F(OptimizerTest, SpecializeUnionAllCteAndPrunePkDeterminedGroupKeys) {
     auto agg = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kAggregation,
-            .target_list = {
-                NamedExpression("c_id",
-                                ColumnValueExp(ColumnName(cust_alias, "c_id"))),
-                NamedExpression("c_first", ColumnValueExp(ColumnName(
-                                               cust_alias, "c_first"))),
-                NamedExpression(
-                    "c_last", ColumnValueExp(ColumnName(cust_alias, "c_last"))),
-                NamedExpression("yr",
-                                ColumnValueExp(ColumnName(sales_tbl, "yr"))),
-                NamedExpression(
-                    "tot", AggregateExpressionExp(
-                               AggregationType::kSum,
-                               ColumnValueExp(ColumnName(sales_tbl, "amt"))))},
+            .target_list =
+                {NamedExpression(
+                     "c_id", ColumnValueExp(ColumnName(cust_alias, "c_id"))),
+                 NamedExpression("c_first", ColumnValueExp(ColumnName(
+                                                cust_alias, "c_first"))),
+                 NamedExpression("c_last", ColumnValueExp(ColumnName(
+                                               cust_alias, "c_last"))),
+                 NamedExpression("yr",
+                                 ColumnValueExp(ColumnName(sales_tbl, "yr"))),
+                 NamedExpression(
+                     "tot", AggregateExpressionExp(
+                                AggregationType::kSum,
+                                ColumnValueExp(ColumnName(sales_tbl, "amt"))))},
             .grouping_sets = {ColumnValueExp(ColumnName(cust_alias, "c_id")),
                               ColumnValueExp(ColumnName(cust_alias, "c_first")),
                               ColumnValueExp(ColumnName(cust_alias, "c_last")),
@@ -9400,14 +9400,15 @@ TEST_F(OptimizerTest, SpecializeUnionAllCteAndPrunePkDeterminedGroupKeys) {
     return normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kProjection,
-            .target_list = {
-                NamedExpression("customer_id", ColumnValueExp("c_id")),
-                NamedExpression("customer_first_name",
-                                ColumnValueExp("c_first")),
-                NamedExpression("customer_last_name", ColumnValueExp("c_last")),
-                NamedExpression("dyear", ColumnValueExp("yr")),
-                NamedExpression("year_total", ColumnValueExp("tot")),
-                NamedExpression("sale_type", ConstantValueExp(Value(tag)))}},
+            .target_list =
+                {NamedExpression("customer_id", ColumnValueExp("c_id")),
+                 NamedExpression("customer_first_name",
+                                 ColumnValueExp("c_first")),
+                 NamedExpression("customer_last_name",
+                                 ColumnValueExp("c_last")),
+                 NamedExpression("dyear", ColumnValueExp("yr")),
+                 NamedExpression("year_total", ColumnValueExp("tot")),
+                 NamedExpression("sale_type", ConstantValueExp(Value(tag)))}},
         std::move(agg));
   };
 
@@ -9457,15 +9458,15 @@ TEST_F(OptimizerTest, SpecializeUnionAllCteAndPrunePkDeterminedGroupKeys) {
   auto outer_proj = normalize::MakeUnaryLogicalNode(
       cascades::LogicalExpression{
           .operation = cascades::LogicalOperator::kProjection,
-          .target_list = {
-              NamedExpression("id",
-                              ColumnValueExp(ColumnName("s1", "customer_id"))),
-              NamedExpression("fn", ColumnValueExp(ColumnName(
-                                        "s1", "customer_first_name"))),
-              NamedExpression("t1",
-                              ColumnValueExp(ColumnName("s1", "year_total"))),
-              NamedExpression("t2",
-                              ColumnValueExp(ColumnName("w2", "year_total")))}},
+          .target_list =
+              {NamedExpression("id",
+                               ColumnValueExp(ColumnName("s1", "customer_id"))),
+               NamedExpression("fn", ColumnValueExp(ColumnName(
+                                         "s1", "customer_first_name"))),
+               NamedExpression("t1",
+                               ColumnValueExp(ColumnName("s1", "year_total"))),
+               NamedExpression(
+                   "t2", ColumnValueExp(ColumnName("w2", "year_total")))}},
       std::move(outer_j));
 
   std::vector<std::unique_ptr<normalize::LogicalNode>> anc_kids;
@@ -9530,9 +9531,10 @@ TEST_F(OptimizerTest, SpecializeUnionAllCteEmptyConsumerHasNoDanglingConsumer) {
     return normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kProjection,
-            .target_list = {
-                NamedExpression("k", ColumnValueExp(ColumnName(tbl, "k"))),
-                NamedExpression("tag", ConstantValueExp(Value(tag)))}},
+            .target_list = {NamedExpression(
+                                "k", ColumnValueExp(ColumnName(tbl, "k"))),
+                            NamedExpression("tag",
+                                            ConstantValueExp(Value(tag)))}},
         std::move(sc));
   };
   std::vector<std::unique_ptr<normalize::LogicalNode>> u_kids;
@@ -9589,8 +9591,8 @@ TEST_F(OptimizerTest, SpecializeUnionAllCteEmptyConsumerHasNoDanglingConsumer) {
   auto top = normalize::MakeUnaryLogicalNode(
       cascades::LogicalExpression{
           .operation = cascades::LogicalOperator::kProjection,
-          .target_list = {
-              NamedExpression("k", ColumnValueExp(ColumnName("ca", "k")))}},
+          .target_list = {NamedExpression(
+              "k", ColumnValueExp(ColumnName("ca", "k")))}},
       std::move(j2));
   std::vector<std::unique_ptr<normalize::LogicalNode>> anc_kids;
   anc_kids.push_back(std::move(prod));
@@ -9645,9 +9647,9 @@ TEST_F(OptimizerTest, SpecializeUnionAllCteRejectsHardThrowsInMayThrowCte) {
       return normalize::MakeUnaryLogicalNode(
           cascades::LogicalExpression{
               .operation = cascades::LogicalOperator::kProjection,
-              .target_list = {
-                  NamedExpression("v", val_expr),
-                  NamedExpression("tag", ConstantValueExp(Value(tag)))}},
+              .target_list = {NamedExpression("v", val_expr),
+                              NamedExpression("tag",
+                                              ConstantValueExp(Value(tag)))}},
           std::move(sc));
     };
     std::vector<std::unique_ptr<normalize::LogicalNode>> u_kids;
@@ -9688,8 +9690,8 @@ TEST_F(OptimizerTest, SpecializeUnionAllCteRejectsHardThrowsInMayThrowCte) {
     auto top = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kProjection,
-            .target_list = {
-                NamedExpression("v", ColumnValueExp(ColumnName("c0", "v")))}},
+            .target_list = {NamedExpression(
+                "v", ColumnValueExp(ColumnName("c0", "v")))}},
         std::move(j));
     std::vector<std::unique_ptr<normalize::LogicalNode>> anc_kids;
     anc_kids.push_back(std::move(prod));
@@ -9801,10 +9803,10 @@ TEST_F(OptimizerTest, PushProjectionThroughSingleJoinPrunesLeftSide) {
   auto top = normalize::MakeUnaryLogicalNode(
       cascades::LogicalExpression{
           .operation = cascades::LogicalOperator::kProjection,
-          .target_list = {
-              NamedExpression("keep_col",
+          .target_list = {NamedExpression(
+                              "keep_col",
                               ColumnValueExp(ColumnName("psj_l", "keep_col"))),
-              NamedExpression("__sq_0", ColumnValueExp("__sq_0"))}},
+                          NamedExpression("__sq_0", ColumnValueExp("__sq_0"))}},
       std::move(single));
 
   LogicalQuery lq;
@@ -9950,12 +9952,12 @@ TEST_F(OptimizerTest, PruneDeadPassThroughProjectionBelowAggAndSelection) {
   auto proj = normalize::MakeUnaryLogicalNode(
       cascades::LogicalExpression{
           .operation = cascades::LogicalOperator::kProjection,
-          .target_list = {
-              NamedExpression("", ColumnValueExp(ColumnName("pdp_t", "grp"))),
-              NamedExpression("", ColumnValueExp(ColumnName("pdp_t", "flt"))),
-              NamedExpression("",
-                              ColumnValueExp(ColumnName("pdp_t", "drop_c"))),
-              NamedExpression("__sq_1", ConstantValueExp(Value(int64_t{3})))}},
+          .target_list =
+              {NamedExpression("", ColumnValueExp(ColumnName("pdp_t", "grp"))),
+               NamedExpression("", ColumnValueExp(ColumnName("pdp_t", "flt"))),
+               NamedExpression("",
+                               ColumnValueExp(ColumnName("pdp_t", "drop_c"))),
+               NamedExpression("__sq_1", ConstantValueExp(Value(int64_t{3})))}},
       std::move(scan), "decorr_agg_proj");
   auto sel = normalize::MakeUnaryLogicalNode(
       cascades::LogicalExpression{
@@ -10374,9 +10376,9 @@ TEST_F(OptimizerTest,
     return normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kProjection,
-            .target_list = {
-                NamedExpression("k", ColumnValueExp(alias + ".k")),
-                NamedExpression("v", ColumnValueExp(alias + ".v"))}},
+            .target_list = {NamedExpression("k", ColumnValueExp(alias + ".k")),
+                            NamedExpression("v",
+                                            ColumnValueExp(alias + ".v"))}},
         std::move(scan));
   };
   std::vector<std::unique_ptr<normalize::LogicalNode>> proj_ukids;
@@ -10482,10 +10484,10 @@ TEST_F(OptimizerTest,
     auto proj = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kProjection,
-            .target_list = {
-                NamedExpression("fid", ColumnValueExp(fa + ".id")),
-                NamedExpression("did", ColumnValueExp(da + ".id")),
-                NamedExpression("tag", ColumnValueExp(da + ".tag"))}},
+            .target_list = {NamedExpression("fid", ColumnValueExp(fa + ".id")),
+                            NamedExpression("did", ColumnValueExp(da + ".id")),
+                            NamedExpression("tag",
+                                            ColumnValueExp(da + ".tag"))}},
         std::move(sel));
     return normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{.operation =
@@ -10605,9 +10607,10 @@ TEST_F(OptimizerTest,
       return normalize::MakeUnaryLogicalNode(
           cascades::LogicalExpression{
               .operation = cascades::LogicalOperator::kProjection,
-              .target_list = {
-                  NamedExpression("fid", ColumnValueExp(fa + ".id")),
-                  NamedExpression("tag", ColumnValueExp(da + ".tag"))}},
+              .target_list = {NamedExpression("fid",
+                                              ColumnValueExp(fa + ".id")),
+                              NamedExpression("tag",
+                                              ColumnValueExp(da + ".tag"))}},
           std::move(join));
     };
     std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
@@ -11434,6 +11437,626 @@ TEST_F(OptimizerTest, ShadowedCteNamesNeverResolveToBaseTables) {
   EXPECT_EQ(scalar_cte.find("$usq_"), std::string::npos) << scalar_cte;
   EXPECT_NE(exists_base.find("$sub_"), std::string::npos) << exists_base;
   EXPECT_EQ(exists_cte.find("$sub_"), std::string::npos) << exists_cte;
+}
+
+TEST_F(OptimizerTest, MinMaxIndexWithConstantPrefixAndGroupKeyReordering) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE cmin_t (id INT64 NOT NULL PRIMARY KEY, "
+                    "st INT64 NOT NULL, d INT64 NOT NULL);");
+  (void)ExecSqlRows(*rs_, "CREATE INDEX idx_cmin_st_d ON cmin_t (st, d);");
+  (void)ExecSqlRows(
+      *rs_,
+      "INSERT INTO cmin_t VALUES "
+      "(1, 1, 30), (2, 1, 10), (3, 1, 50), (4, 2, 5), (5, 2, 99);");
+  (void)ExecSqlRows(*rs_, "ANALYZE TABLE cmin_t;");
+
+  TransactionContext ctx = rs_->BeginContext();
+  const auto run_mm = [&](AggregationType agg_type, int64_t st_val) {
+    auto scan = std::make_unique<normalize::LogicalNode>();
+    scan->expr.operation = cascades::LogicalOperator::kScan;
+    scan->expr.table = "cmin_t";
+    scan->relations = {"o"};
+    auto sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(ColumnValueExp("o.st"),
+                                             BinaryOperation::kEquals,
+                                             ConstantValueExp(Value(st_val)))},
+        std::move(scan));
+    auto agg = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {NamedExpression(
+                "res", AggregateExpressionExp(agg_type, ColumnValueExp("o.d"),
+                                              false))}},
+        std::move(sel));
+    LogicalQuery lq;
+    lq.tree.root = std::move(agg);
+    lq.base_tables = {{"o", "cmin_t"}};
+    return Optimizer::OptimizeLogical(std::move(lq), ctx);
+  };
+
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, min_res,
+                        run_mm(AggregationType::kMin, 1));
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, max_res,
+                        run_mm(AggregationType::kMax, 1));
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, empty_res,
+                        run_mm(AggregationType::kMin, 99));
+
+  const std::string min_dump = PlanText(min_res.plan);
+  const std::string max_dump = PlanText(max_res.plan);
+  EXPECT_NE(min_dump.find("MinMaxIndex"), std::string::npos) << min_dump;
+  EXPECT_NE(max_dump.find("MinMaxIndex"), std::string::npos) << max_dump;
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(OptimizerTest, RboSelfSemiDistinctUnionBranchPruneAndConstGroupKey) {
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE rbo_o (id INT64 NOT NULL PRIMARY KEY, "
+                    "st INT64 NOT NULL, amt INT64 NOT NULL);");
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE rbo_c (id INT64 NOT NULL PRIMARY KEY, v INT64);");
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_o, ctx.GetTable("rbo_o"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_c, ctx.GetTable("rbo_c"));
+  cascades::Memo memo;
+  const auto alias_schema = [](const Schema& base, const std::string& alias) {
+    std::vector<Column> cols;
+    cols.reserve(base.ColumnCount());
+    for (size_t i = 0; i < base.ColumnCount(); ++i) {
+      const Column& col = base.GetColumn(i);
+      cols.emplace_back(ColumnName(alias, col.Name().name), col.Type(),
+                        col.GetConstraint());
+    }
+    return Schema(base.Name(), std::move(cols));
+  };
+  memo.SetTableSchemas({{"o", alias_schema(tbl_o->GetSchema(), "o")},
+                        {"o2", alias_schema(tbl_o->GetSchema(), "o2")},
+                        {"c", alias_schema(tbl_c->GetSchema(), "c")}});
+  memo.SetTableUniqueKeys({{"o", {{"id"}}}, {"o2", {{"id"}}}, {"c", {{"id"}}}});
+
+  // 1. Self-semijoin elimination with filter on RHS.
+  {
+    auto lo = std::make_unique<normalize::LogicalNode>();
+    lo->expr.operation = cascades::LogicalOperator::kScan;
+    lo->expr.table = "o";
+    lo->relations = {"o"};
+    auto ro = std::make_unique<normalize::LogicalNode>();
+    ro->expr.operation = cascades::LogicalOperator::kScan;
+    ro->expr.table = "o2";
+    ro->relations = {"o2"};
+    auto rsel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("o2.amt"), BinaryOperation::kGreaterThan,
+                ConstantValueExp(Value(int64_t{100})))},
+        std::move(ro));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(lo));
+    kids.push_back(std::move(rsel));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kSemiJoin,
+                .predicate = BinaryExpressionExp(ColumnValueExp("o.id"),
+                                                 BinaryOperation::kEquals,
+                                                 ColumnValueExp("o2.id"))},
+            std::move(kids), {"o", "o2"}),
+        .context_memo = &memo};
+
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(tree).GetStatus());
+
+    EXPECT_EQ(tree.root->expr.operation, cascades::LogicalOperator::kScan);
+    EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"o"}));
+    EXPECT_NE(tree.root->scan_filter, nullptr);
+  }
+
+  // 2. Redundant DISTINCT under UNION.
+  {
+    auto s1 = std::make_unique<normalize::LogicalNode>();
+    s1->expr.operation = cascades::LogicalOperator::kScan;
+    s1->expr.table = "rbo_o";
+    s1->relations = {"o"};
+    auto d1 = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kDistinct},
+        std::move(s1));
+    auto s2 = std::make_unique<normalize::LogicalNode>();
+    s2->expr.operation = cascades::LogicalOperator::kScan;
+    s2->expr.table = "rbo_o";
+    s2->relations = {"o2"};
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(d1));
+    kids.push_back(std::move(s2));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            cascades::LogicalExpression{.operation =
+                                            cascades::LogicalOperator::kUnion},
+            std::move(kids), {"o", "o2"}),
+        .context_memo = &memo};
+
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(tree).GetStatus());
+
+    ASSERT_EQ(tree.root->expr.operation, cascades::LogicalOperator::kUnion);
+    EXPECT_NE(tree.root->kids[0]->expr.operation,
+              cascades::LogicalOperator::kDistinct);
+  }
+
+  // 3. UNION ALL empty-branch pruning across different base relations.
+  {
+    auto s1 = std::make_unique<normalize::LogicalNode>();
+    s1->expr.operation = cascades::LogicalOperator::kScan;
+    s1->expr.table = "rbo_o";
+    s1->relations = {"o"};
+    auto s2 = std::make_unique<normalize::LogicalNode>();
+    s2->expr.operation = cascades::LogicalOperator::kScan;
+    s2->expr.table = "rbo_c";
+    s2->relations = {"c"};
+    auto empty2 = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kEmpty},
+        std::move(s2));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(s1));
+    kids.push_back(std::move(empty2));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kUnionAll},
+            std::move(kids), {"c", "o"}),
+        .context_memo = &memo};
+
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(tree).GetStatus());
+
+    EXPECT_EQ(tree.root->expr.operation, cascades::LogicalOperator::kScan);
+    EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"o"}));
+  }
+
+  // 4. Constant GROUP BY key elimination from filter.
+  {
+    auto scan = std::make_unique<normalize::LogicalNode>();
+    scan->expr.operation = cascades::LogicalOperator::kScan;
+    scan->expr.table = "rbo_o";
+    scan->relations = {"o"};
+    scan->scan_filter =
+        BinaryExpressionExp(ColumnValueExp("o.st"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    auto agg = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {NamedExpression(
+                "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                              ColumnValueExp("o.id"), false))},
+            .grouping_sets = {ColumnValueExp("o.st"), ColumnValueExp("o.amt")}},
+        std::move(scan));
+    normalize::LogicalTree tree{.root = std::move(agg), .context_memo = &memo};
+
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(tree).GetStatus());
+
+    ASSERT_EQ(tree.root->expr.operation,
+              cascades::LogicalOperator::kProjection);
+    ASSERT_EQ(tree.root->kids[0]->expr.operation,
+              cascades::LogicalOperator::kAggregation);
+    EXPECT_EQ(tree.root->kids[0]->expr.grouping_sets.size(), 1U);
+  }
+
+  // 5. DISTINCT(Projection(InnerJoin(c, o), [c.id])) -> SemiJoin (and drops
+  // redundant DISTINCT because c.id is PK).
+  {
+    auto lc = std::make_unique<normalize::LogicalNode>();
+    lc->expr.operation = cascades::LogicalOperator::kScan;
+    lc->expr.table = "c";
+    lc->relations = {"c"};
+    auto ro = std::make_unique<normalize::LogicalNode>();
+    ro->expr.operation = cascades::LogicalOperator::kScan;
+    ro->expr.table = "o";
+    ro->relations = {"o"};
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(lc));
+    kids.push_back(std::move(ro));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("o.st"))},
+        std::move(kids), {"c", "o"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("c.id"))}},
+        std::move(join));
+    auto dist = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kDistinct},
+        std::move(proj));
+    normalize::LogicalTree tree{.root = std::move(dist), .context_memo = &memo};
+
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(tree).GetStatus());
+
+    EXPECT_EQ(tree.root->expr.operation,
+              cascades::LogicalOperator::kProjection);
+    EXPECT_EQ(tree.root->kids[0]->expr.operation,
+              cascades::LogicalOperator::kSemiJoin);
+  }
+
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(OptimizerTest, Wave2CountToExistsSemiInPushAndMultiMinMax) {
+  (void)ExecSqlRows(
+      *rs_,
+      "CREATE TABLE w2_c (id INT64 NOT NULL PRIMARY KEY, v INT64 NOT NULL);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE w2_o (id INT64 NOT NULL PRIMARY KEY, "
+                    "cid INT64 NOT NULL, d INT64 NOT NULL);");
+  (void)ExecSqlRows(*rs_, "CREATE INDEX idx_w2_o_cid_d ON w2_o (cid, d);");
+  (void)ExecSqlRows(*rs_, "CREATE INDEX idx_w2_o_d ON w2_o (d);");
+  (void)ExecSqlRows(
+      *rs_,
+      "INSERT INTO w2_o VALUES "
+      "(1, 1, 30), (2, 1, 10), (3, 2, 50), (4, 2, 5), (5, 3, 99);");
+  (void)ExecSqlRows(*rs_, "ANALYZE TABLE w2_o;");
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_c, ctx.GetTable("w2_c"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_o, ctx.GetTable("w2_o"));
+  const auto alias_schema = [](const Schema& base, const std::string& alias) {
+    std::vector<Column> cols;
+    cols.reserve(base.ColumnCount());
+    for (size_t i = 0; i < base.ColumnCount(); ++i) {
+      const Column& col = base.GetColumn(i);
+      cols.emplace_back(ColumnName(alias, col.Name().name), col.Type(),
+                        col.GetConstraint());
+    }
+    return Schema(base.Name(), std::move(cols));
+  };
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"c", alias_schema(tbl_c->GetSchema(), "c")},
+                        {"o", alias_schema(tbl_o->GetSchema(), "o")}});
+
+  // 1. COUNT(*) > 0 -> SemiJoin and COALESCE(COUNT(*), 0) = 0 -> AntiJoin.
+  const auto run_count_pred = [&](const Expression& pred) {
+    auto lc = std::make_unique<normalize::LogicalNode>();
+    lc->expr.operation = cascades::LogicalOperator::kScan;
+    lc->expr.table = "c";
+    lc->relations = {"c"};
+    auto ro = std::make_unique<normalize::LogicalNode>();
+    ro->expr.operation = cascades::LogicalOperator::kScan;
+    ro->expr.table = "o";
+    ro->relations = {"o"};
+    auto agg = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {NamedExpression(
+                "__sq_cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                   nullptr, false))},
+            .grouping_sets = {ColumnValueExp("o.cid")}},
+        std::move(ro));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(lc));
+    kids.push_back(std::move(agg));
+    auto loj = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kOuterJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("o.cid")),
+            .join_type = 0},
+        std::move(kids), {"c", "o"});
+    auto sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = pred},
+        std::move(loj));
+    normalize::LogicalTree tree{.root = std::move(sel), .context_memo = &memo};
+    EXPECT_EQ(normalize::NormalizeLogicalTree(tree).GetStatus(),
+              Status::kSuccess);
+    return tree;
+  };
+  const Expression coal_cnt = FunctionCallExp(
+      "coalesce",
+      {ColumnValueExp("__sq_cnt"), ConstantValueExp(Value(int64_t{0}))});
+  const auto semi_tree = run_count_pred(
+      BinaryExpressionExp(coal_cnt, BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0}))));
+  const auto anti_tree = run_count_pred(BinaryExpressionExp(
+      coal_cnt, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0}))));
+  const auto bare_eq0_tree = run_count_pred(
+      BinaryExpressionExp(ColumnValueExp("__sq_cnt"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{0}))));
+
+  EXPECT_EQ(semi_tree.root->expr.operation,
+            cascades::LogicalOperator::kSemiJoin);
+  EXPECT_EQ(semi_tree.root->kids[1]->expr.operation,
+            cascades::LogicalOperator::kScan);
+  EXPECT_EQ(anti_tree.root->expr.operation,
+            cascades::LogicalOperator::kAntiJoin);
+  EXPECT_EQ(anti_tree.root->kids[1]->expr.operation,
+            cascades::LogicalOperator::kScan);
+  EXPECT_NE(bare_eq0_tree.root->expr.operation,
+            cascades::LogicalOperator::kAntiJoin);
+
+  // 2. SemiJoin RHS predicate pushdown beneath GROUP BY (#inpush).
+  {
+    auto lc = std::make_unique<normalize::LogicalNode>();
+    lc->expr.operation = cascades::LogicalOperator::kScan;
+    lc->expr.table = "c";
+    lc->relations = {"c"};
+    lc->scan_filter =
+        BinaryExpressionExp(ColumnValueExp("c.id"), BinaryOperation::kLessThan,
+                            ConstantValueExp(Value(int64_t{10})));
+    auto ro = std::make_unique<normalize::LogicalNode>();
+    ro->expr.operation = cascades::LogicalOperator::kScan;
+    ro->expr.table = "o";
+    ro->relations = {"o"};
+    auto agg = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {NamedExpression(
+                "s", AggregateExpressionExp(AggregationType::kSum,
+                                            ColumnValueExp("o.d"), false))},
+            .grouping_sets = {ColumnValueExp("o.cid")}},
+        std::move(ro));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(lc));
+    kids.push_back(std::move(agg));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kSemiJoin,
+                .predicate = BinaryExpressionExp(ColumnValueExp("c.id"),
+                                                 BinaryOperation::kEquals,
+                                                 ColumnValueExp("o.cid"))},
+            std::move(kids), {"c", "o"}),
+        .context_memo = &memo};
+
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(tree).GetStatus());
+
+    ASSERT_EQ(tree.root->expr.operation, cascades::LogicalOperator::kSemiJoin);
+    ASSERT_EQ(tree.root->kids[1]->expr.operation,
+              cascades::LogicalOperator::kAggregation);
+    EXPECT_NE(tree.root->kids[1]->kids[0]->scan_filter, nullptr);
+  }
+
+  // 3. Independent MIN(d), MAX(d) probes (#multimin).
+  {
+    auto scan = std::make_unique<normalize::LogicalNode>();
+    scan->expr.operation = cascades::LogicalOperator::kScan;
+    scan->expr.table = "w2_o";
+    scan->relations = {"o"};
+    auto agg = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {NamedExpression("mn",
+                                            AggregateExpressionExp(
+                                                AggregationType::kMin,
+                                                ColumnValueExp("o.d"), false)),
+                            NamedExpression(
+                                "mx", AggregateExpressionExp(
+                                          AggregationType::kMax,
+                                          ColumnValueExp("o.d"), false))}},
+        std::move(scan));
+    LogicalQuery lq;
+    lq.tree.root = std::move(agg);
+    lq.base_tables = {{"o", "w2_o"}};
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, mm_res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+
+    const std::string dump = PlanText(mm_res.plan);
+    const size_t first = dump.find("MinMaxIndex");
+    ASSERT_NE(first, std::string::npos) << dump;
+    EXPECT_NE(dump.find("MinMaxIndex", first + 1), std::string::npos) << dump;
+  }
+
+  // 4. Composite index (cid, d) serves GROUP BY (d, cid) via StreamAggregate
+  // and DISTINCT (d, cid) via SortDistinct without extra Sort (#groupkeys,
+  // #distinctkeys).
+  {
+    auto scan = std::make_unique<normalize::LogicalNode>();
+    scan->expr.operation = cascades::LogicalOperator::kScan;
+    scan->expr.table = "w2_o";
+    scan->relations = {"o"};
+    auto agg = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {NamedExpression(
+                "cnt", AggregateExpressionExp(AggregationType::kCount, nullptr,
+                                              false))},
+            .grouping_sets = {ColumnValueExp("o.d"), ColumnValueExp("o.cid")}},
+        std::move(scan));
+    LogicalQuery lq;
+    lq.tree.root = std::move(agg);
+    lq.base_tables = {{"o", "w2_o"}};
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, g_res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+
+    const std::string gdump = PlanText(g_res.plan);
+    EXPECT_NE(gdump.find("StreamAggregate"), std::string::npos) << gdump;
+  }
+  {
+    auto scan = std::make_unique<normalize::LogicalNode>();
+    scan->expr.operation = cascades::LogicalOperator::kScan;
+    scan->expr.table = "w2_o";
+    scan->relations = {"o"};
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("d", ColumnValueExp("o.d")),
+                            NamedExpression("cid", ColumnValueExp("o.cid"))}},
+        std::move(scan));
+    auto dist = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kDistinct},
+        std::move(proj));
+    LogicalQuery lq;
+    lq.tree.root = std::move(dist);
+    lq.base_tables = {{"o", "w2_o"}};
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, d_res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+
+    const std::string ddump = PlanText(d_res.plan);
+    EXPECT_NE(ddump.find("SortDistinct"), std::string::npos) << ddump;
+    EXPECT_EQ(ddump.find("BufferedSort"), std::string::npos) << ddump;
+  }
+
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(OptimizerTest, Wave4JoinImpliedNotNullDistinctMergeAndJoinFactor) {
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE w4_c (id INT64 NOT NULL PRIMARY KEY, v INT64);");
+  (void)ExecSqlRows(
+      *rs_, "CREATE TABLE w4_q (id INT64 NOT NULL PRIMARY KEY, cid INT64);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE w4_a (k INT64 NOT NULL, v INT64 NOT NULL);");
+  (void)ExecSqlRows(*rs_,
+                    "CREATE TABLE w4_b (k INT64 NOT NULL, v INT64 NOT NULL);");
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_c, ctx.GetTable("w4_c"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_q, ctx.GetTable("w4_q"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_a, ctx.GetTable("w4_a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_b, ctx.GetTable("w4_b"));
+  const auto alias_schema = [](const Schema& base, const std::string& alias) {
+    std::vector<Column> cols;
+    cols.reserve(base.ColumnCount());
+    for (size_t i = 0; i < base.ColumnCount(); ++i) {
+      const Column& col = base.GetColumn(i);
+      cols.emplace_back(ColumnName(alias, col.Name().name), col.Type(),
+                        col.GetConstraint());
+    }
+    return Schema(base.Name(), std::move(cols));
+  };
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"c", alias_schema(tbl_c->GetSchema(), "c")},
+                        {"c2", alias_schema(tbl_c->GetSchema(), "c2")},
+                        {"q", alias_schema(tbl_q->GetSchema(), "q")},
+                        {"a", alias_schema(tbl_a->GetSchema(), "a")},
+                        {"b", alias_schema(tbl_b->GetSchema(), "b")}});
+  memo.SetTableUniqueKeys({{"c", {{"id"}}}, {"c2", {{"id"}}}, {"q", {{"id"}}}});
+
+  // 1. Single equi-join `c.id = q.cid` infers `q.cid IS NOT NULL`
+  // (#impliednull).
+  {
+    Schema join_sc("", {Column(ColumnName("c", "id"), ValueType::kInt64,
+                               Constraint(Constraint::kNotNull)),
+                        Column(ColumnName("q", "cid"), ValueType::kInt64)});
+    ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+    rewriter.set_schema(&join_sc, /*trust_not_null=*/true);
+    Expression eq =
+        BinaryExpressionExp(ColumnValueExp("c.id"), BinaryOperation::kEquals,
+                            ColumnValueExp("q.cid"));
+
+    Expression rw = rewriter.Rewrite(eq, RewriteContext::kPredicate);
+
+    EXPECT_NE(rw->ToString().find("IS NOT NULL q.cid"), std::string::npos)
+        << rw->ToString();
+    EXPECT_EQ(rw->ToString().find("IS NOT NULL c.id"), std::string::npos)
+        << rw->ToString();
+  }
+
+  // 2. InnerJoin(Distinct(a), c, a.k = c.id) -> Distinct(InnerJoin(a, c))
+  // because c.id is unique and `a` has no PK (#distinctmerge).
+  {
+    auto la = std::make_unique<normalize::LogicalNode>();
+    la->expr.operation = cascades::LogicalOperator::kScan;
+    la->expr.table = "a";
+    la->relations = {"a"};
+    auto da = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kDistinct},
+        std::move(la));
+    auto rc = std::make_unique<normalize::LogicalNode>();
+    rc->expr.operation = cascades::LogicalOperator::kScan;
+    rc->expr.table = "c";
+    rc->relations = {"c"};
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(da));
+    kids.push_back(std::move(rc));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kJoin,
+                .predicate = BinaryExpressionExp(ColumnValueExp("a.k"),
+                                                 BinaryOperation::kEquals,
+                                                 ColumnValueExp("c.id")),
+                .join_type = 0},
+            std::move(kids), {"a", "c"}),
+        .context_memo = &memo};
+
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(tree).GetStatus());
+
+    ASSERT_EQ(tree.root->expr.operation, cascades::LogicalOperator::kDistinct);
+    EXPECT_EQ(tree.root->kids[0]->expr.operation,
+              cascades::LogicalOperator::kJoin);
+  }
+
+  // 3. Join factorization over UNION ALL (#joinfactor):
+  // (a ⋈ c) ∪_all (b ⋈ c2) -> (a ∪_all b) ⋈ c.
+  {
+    auto sa = std::make_unique<normalize::LogicalNode>();
+    sa->expr.operation = cascades::LogicalOperator::kScan;
+    sa->expr.table = "a";
+    sa->relations = {"a"};
+    auto sc1 = std::make_unique<normalize::LogicalNode>();
+    sc1->expr.operation = cascades::LogicalOperator::kScan;
+    sc1->expr.table = "c";
+    sc1->relations = {"c"};
+    std::vector<std::unique_ptr<normalize::LogicalNode>> j0k;
+    j0k.push_back(std::move(sa));
+    j0k.push_back(std::move(sc1));
+    auto j0 = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("a.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c.id")),
+            .join_type = 0},
+        std::move(j0k), {"a", "c"});
+
+    auto sb = std::make_unique<normalize::LogicalNode>();
+    sb->expr.operation = cascades::LogicalOperator::kScan;
+    sb->expr.table = "b";
+    sb->relations = {"b"};
+    auto sc2 = std::make_unique<normalize::LogicalNode>();
+    sc2->expr.operation = cascades::LogicalOperator::kScan;
+    sc2->expr.table = "c2";
+    sc2->relations = {"c2"};
+    std::vector<std::unique_ptr<normalize::LogicalNode>> j1k;
+    j1k.push_back(std::move(sb));
+    j1k.push_back(std::move(sc2));
+    auto j1 = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("b.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c2.id")),
+            .join_type = 0},
+        std::move(j1k), {"b", "c2"});
+
+    std::vector<std::unique_ptr<normalize::LogicalNode>> uk;
+    uk.push_back(std::move(j0));
+    uk.push_back(std::move(j1));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kUnionAll},
+            std::move(uk), {"a", "b", "c", "c2"}),
+        .context_memo = &memo};
+
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(tree).GetStatus());
+
+    ASSERT_EQ(tree.root->expr.operation, cascades::LogicalOperator::kJoin);
+    EXPECT_EQ(tree.root->kids[0]->expr.operation,
+              cascades::LogicalOperator::kUnionAll);
+    EXPECT_EQ(tree.root->kids[1]->expr.operation,
+              cascades::LogicalOperator::kScan);
+  }
+
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
 }  // namespace tinylamb
