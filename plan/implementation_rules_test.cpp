@@ -15086,6 +15086,37 @@ TEST_F(ImplementationRulesTest,
                    .has_value());
 }
 
+TEST_F(ImplementationRulesTest, DistinctCapsAnalyzedNdvAtLivePopulation) {
+  auto tx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table, tx.GetTable("fact"));
+  const auto& sc = table->GetSchema();
+  const Expression k = ColumnValueExp(ColumnName("fact", "k"));
+  for (const size_t analyzed : {0U, 1000U}) {
+    TableStatistics stats(sc);
+    const auto col = ColumnStats::FromRawParts(ValueType::kInt64, analyzed, 0,
+                                               analyzed, {}, {}, {}, {}, 0.0);
+    stats.Assign(analyzed, {col, col}, 0, /*is_measured=*/true);
+    stats.SetModificationCount(analyzed == 0 ? 50 : 950);
+    stats.SetDeletedModificationCount(analyzed == 0 ? 0 : 950);
+    const Plan scan = std::make_shared<FullScanPlan>(*table, stats);
+
+    const DistinctPlan all(scan);
+    const DistinctPlan on_key(scan, {k});
+    const SkipScanDistinctPlan skip(*table, table->GetIndex(0), stats, true,
+                                    {NamedExpression("k", k)},
+                                    Schema("fact", {sc.GetColumn(0)}));
+
+    EXPECT_EQ(all.EmitRowCount(), 50U);
+    EXPECT_EQ(all.GetStats().LiveRows(), 50U);
+    EXPECT_EQ(on_key.EmitRowCount(), 50U);
+    EXPECT_EQ(skip.EmitRowCount(), 50U);
+    if (analyzed == 0) {
+      EXPECT_FALSE(on_key.GetStats().Column(0).IsMeasured());
+    }
+  }
+  ASSERT_SUCCESS(tx.PreCommit());
+}
+
 TEST_F(ImplementationRulesTest,
        LiveRowsWiringCoversLeafScansDopAndAvoidsOorDoubleScaling) {
   const std::string tname = "r2p13_" + RandomString(6);

@@ -1694,12 +1694,13 @@ Exprs ToColumnExprs(const Cols& cols) {
 }
 
 double EstimateDistinctRows(const Plan& input, const Exprs& cols) {
-  const double rows = ToD(input->GetStats().Rows());
-  if (rows <= 0.0 || cols.empty()) {
-    return rows <= 0.0 ? 0.0 : rows;
+  const TS& st = input->GetStats();
+  const double rows = ToD(st.LiveRows());
+  if (rows <= 0.0 || cols.empty() || st.Rows() == 0) {
+    return rows;
   }
-  return plan_detail::EstimateDistinctExprs(input->GetStats(),
-                                            input->GetSchema(), cols);
+  return std::min(
+      rows, plan_detail::EstimateDistinctExprs(st, input->GetSchema(), cols));
 }
 
 double LimitOutputRows(double in, std::optional<size_t> lim, size_t off) {
@@ -13231,9 +13232,7 @@ Alts ImplSkipScanDistinct(const RuleArgs& a) {
           : ToD(ist.LiveRows());
   double rows = ist.EstimateDistinctRows({0});
   rows = (!std::isfinite(rows) || rows < 0.0) ? 0.0 : rows;
-  if (ist.Rows() == 0 && rows <= 0.0) {
-    rows = total_rows;
-  }
+  rows = ist.Rows() == 0 ? total_rows : std::min(rows, total_rows);
   const TS* bloat_st = &ist;
   if (bloat_st->Indexes() == nullptr) {
     if (const auto it =
