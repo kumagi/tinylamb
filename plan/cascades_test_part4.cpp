@@ -1772,9 +1772,12 @@ TEST(CascadesTest,
     for (const LogicalExpression& expr : memo.Get(norm.root).expressions) {
       if (expr.operation == LogicalOperator::kJoin &&
           expr.children.size() == 2) {
-        if (const Expression& lf = memo.Get(expr.children[0]).filter;
-            lf && lf->ToString().find("t1.x = t1.x") != std::string::npos) {
-          preserved = true;
+        if (const Expression& lf = memo.Get(expr.children[0]).filter; lf) {
+          const std::string ls = lf->ToString();
+          if (ls.find("t1.x = t1.x") != std::string::npos ||
+              ls.find("(IS NOT NULL t1.x)") != std::string::npos) {
+            preserved = true;
+          }
         }
       }
     }

@@ -2914,7 +2914,8 @@ TEST(CascadesTest, EliminateSortUnderUnorderedAggregation) {
 TEST(CascadesTest,
      SharedCteDerivedPlanAcceptsFilterPushdownNonSharedStaysWrapped) {
   auto make_cte = [](const std::string& alias, bool shared) {
-    Schema sc(alias, {Column(ColumnName(alias, "yr"), ValueType::kInt64),
+    Schema sc(alias, {Column(ColumnName(alias, "id"), ValueType::kInt64),
+                      Column(ColumnName(alias, "yr"), ValueType::kInt64),
                       Column(ColumnName(alias, "cnt"), ValueType::kInt64)});
     auto values = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
     auto dp = std::make_shared<RelationRenamePlan>(values, alias, alias);
@@ -2941,9 +2942,9 @@ TEST(CascadesTest,
     memo.AddExpression(jg, {.operation = LogicalOperator::kJoin,
                             .children = {ga, gb},
                             .predicate = BinaryExpressionExp(
-                                ColumnValueExp(ColumnName("curr_yr", "yr")),
+                                ColumnValueExp(ColumnName("curr_yr", "id")),
                                 BinaryOperation::kEquals,
-                                ColumnValueExp(ColumnName("prev_yr", "yr")))});
+                                ColumnValueExp(ColumnName("prev_yr", "id")))});
     const Expression pred = BinaryExpressionExp(
         BinaryExpressionExp(
             BinaryExpressionExp(ColumnValueExp(ColumnName("curr_yr", "yr")),

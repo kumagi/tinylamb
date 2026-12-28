@@ -51,6 +51,11 @@ struct LogicalNode {
   // Optional prefix for the derived-group tag created on import.
   std::string tag_hint{};
   uint32_t rbo_flags{kRboNone};
+  // Non-zero fingerprint (for kRboCteDisjPushed / kRboHavingExtremumPushed) or
+  // previously pushed cap (for monotonic Limit/TopN/Window prefix pushdown
+  // flags) allowing Stage 1b to safely re-arm a flag when its input changes or
+  // strictly tightens without oscillating across rounds. Zero means unset.
+  uint64_t rbo_input_fingerprint{0};
 };
 
 struct LogicalTree {

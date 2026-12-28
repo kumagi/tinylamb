@@ -16,11 +16,14 @@
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
+#include "expression/unary_expression.hpp"
 #include "plan/cascades.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/rbo_passes.hpp"
@@ -796,6 +799,652 @@ TEST(RboSargPropagationTest,
       "w", ValueType::kInt64,
       FunctionCallExp("coalesce", {ColumnValueExp(ColumnName("b", "w")),
                                    ConstantValueExp(Value(int64_t{0}))})));
+}
+
+TEST(RboSargPropagationTest,
+     Stage1bReSimplifiesDerivedPredicatesAndTerminates) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using UO = UnaryOperation;
+
+  auto make_scan = [](const char* rel, Expression filter = nullptr) {
+    auto n = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = rel}, {}, {rel});
+    n->scan_filter = std::move(filter);
+    return n;
+  };
+  auto total_rewrites = [](const std::vector<normalize::PassStats>& stats) {
+    size_t sum = 0;
+    for (const auto& ps : stats) {
+      sum += ps.rewrites;
+    }
+    return sum;
+  };
+  auto max_iters = [](const std::vector<normalize::PassStats>& stats) {
+    size_t mx = 0;
+    for (const auto& ps : stats) {
+      mx = std::max(mx, ps.iterations);
+    }
+    return mx;
+  };
+
+  Column a_id(ColumnName("a", "id"), ValueType::kInt64,
+              Constraint(Constraint::kNotNull));
+  Column a_x(ColumnName("a", "x"), ValueType::kInt64);
+  Column b_id(ColumnName("b", "id"), ValueType::kInt64,
+              Constraint(Constraint::kNotNull));
+  Column b_v(ColumnName("b", "v"), ValueType::kInt64);
+  cascades::Memo memo;
+  memo.SetTableSchemas(
+      {{"a", Schema("a", {a_id, a_x})}, {"b", Schema("b", {b_id, b_v})}});
+
+  // 1. Unchanged tree runs exactly 1 round with 0 rewrites (dirty bit stays
+  //    false so expression simplification is skipped).
+  {
+    normalize::LogicalTree unchanged{
+        .root = make_scan(
+            "a", BinaryExpressionExp(ColumnValueExp(ColumnName("a", "x")),
+                                     BO::kEquals,
+                                     ConstantValueExp(Value(int64_t{7})))),
+        .context_memo = &memo};
+
+    auto st = normalize::NormalizeLogicalTree(unchanged);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(total_rewrites(st.Value()), 0U);
+    EXPECT_EQ(max_iters(st.Value()), 1U);
+  }
+
+  // 2. tree_equivalence_propagate + sarg_simplify collapses redundant bounds.
+  {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(make_scan(
+        "a", BinaryExpressionExp(ColumnValueExp(ColumnName("a", "id")),
+                                 BO::kGreaterThan,
+                                 ConstantValueExp(Value(int64_t{10})))));
+    kids.push_back(make_scan(
+        "b", BinaryExpressionExp(ColumnValueExp(ColumnName("b", "id")),
+                                 BO::kGreaterThan,
+                                 ConstantValueExp(Value(int64_t{5})))));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kJoin,
+               .predicate = BinaryExpressionExp(
+                   ColumnValueExp(ColumnName("a", "id")), BO::kEquals,
+                   ColumnValueExp(ColumnName("b", "id"))),
+               .join_type = 0},
+            std::move(kids), {"a", "b"}),
+        .context_memo = &memo};
+
+    auto st = normalize::NormalizeLogicalTree(tree);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_LT(max_iters(st.Value()), 8U);
+    ASSERT_TRUE(tree.root->kids[1]->scan_filter != nullptr);
+    const std::string bf = tree.root->kids[1]->scan_filter->ToString();
+    EXPECT_NE(bf.find("10"), std::string::npos) << bf;
+    EXPECT_EQ(bf.find("5"), std::string::npos) << bf;
+
+    auto st2 = normalize::NormalizeLogicalTree(tree);
+    ASSERT_TRUE(st2.HasValue());
+    EXPECT_EQ(total_rewrites(st2.Value()), 0U);
+  }
+
+  // 3. merge_selections / push_filter + arith_inverse_sargable rewrites
+  //    `a.x + 1 = 10` (synthesized after merging selections) -> `a.x = 9`.
+  {
+    auto inner_sel = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               BinaryExpressionExp(ColumnValueExp(ColumnName("a", "x")),
+                                   BO::kAdd,
+                                   ConstantValueExp(Value(int64_t{1}))),
+               BO::kEquals, ConstantValueExp(Value(int64_t{10})))},
+        make_scan("a"));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection,
+               .predicate = BinaryExpressionExp(
+                   ColumnValueExp(ColumnName("a", "id")), BO::kGreaterThan,
+                   ConstantValueExp(Value(int64_t{0})))},
+            std::move(inner_sel)),
+        .context_memo = &memo};
+
+    auto st = normalize::NormalizeLogicalTree(tree);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_LT(max_iters(st.Value()), 8U);
+    ASSERT_TRUE(tree.root->scan_filter != nullptr);
+    const std::string af = tree.root->scan_filter->ToString();
+    EXPECT_NE(af.find("IN"), std::string::npos) << af;
+    EXPECT_NE(af.find("9"), std::string::npos) << af;
+  }
+
+  // 4. tree_equivalence_propagate + prune_in_with_compare narrows IN list.
+  {
+    Expression in_expr(std::make_shared<InExpression>(
+        ColumnValueExp(ColumnName("a", "id")),
+        std::vector<Expression>{ConstantValueExp(Value(int64_t{1})),
+                                ConstantValueExp(Value(int64_t{5})),
+                                ConstantValueExp(Value(int64_t{12}))}));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(make_scan("a", in_expr));
+    kids.push_back(make_scan(
+        "b", BinaryExpressionExp(ColumnValueExp(ColumnName("b", "id")),
+                                 BO::kGreaterThan,
+                                 ConstantValueExp(Value(int64_t{10})))));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kJoin,
+               .predicate = BinaryExpressionExp(
+                   ColumnValueExp(ColumnName("a", "id")), BO::kEquals,
+                   ColumnValueExp(ColumnName("b", "id"))),
+               .join_type = 0},
+            std::move(kids), {"a", "b"}),
+        .context_memo = &memo};
+
+    auto st = normalize::NormalizeLogicalTree(tree);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_LT(max_iters(st.Value()), 8U);
+    ASSERT_TRUE(tree.root->kids[0]->scan_filter != nullptr);
+    const std::string af = tree.root->kids[0]->scan_filter->ToString();
+    EXPECT_NE(af.find("12"), std::string::npos) << af;
+    EXPECT_EQ(af.find("5"), std::string::npos) << af;
+  }
+
+  // 5. outer_join_reduce_tree flips trust_not_null from false -> true, allowing
+  //    NOT NULL `b.id IS NOT NULL` to fold away and `IS NOT DISTINCT FROM` to
+  //    become `=`.
+  {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(make_scan("a"));
+    kids.push_back(make_scan("b"));
+    auto lj = normalize::MakeLogicalNode(
+        LE{.operation = LO::kOuterJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("a", "id")), BO::kIsNotDistinctFrom,
+               ColumnValueExp(ColumnName("b", "id"))),
+           .join_type = 0},
+        std::move(kids), {"a", "b"});
+    auto pred = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("b", "v")),
+                            BO::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0}))),
+        BO::kAnd,
+        UnaryExpressionExp(ColumnValueExp(ColumnName("b", "id")),
+                           UO::kIsNotNull));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection, .predicate = pred}, std::move(lj)),
+        .context_memo = &memo};
+
+    auto st = normalize::NormalizeLogicalTree(tree);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(tree.root->expr.operation, LO::kJoin);
+    ASSERT_TRUE(tree.root->expr.predicate.has_value());
+    const std::string jp = (*tree.root->expr.predicate)->ToString();
+    EXPECT_EQ(jp.find("IS NOT DISTINCT"), std::string::npos) << jp;
+    if (tree.root->kids[1]->scan_filter != nullptr) {
+      EXPECT_EQ(tree.root->kids[1]->scan_filter->ToString().find("IS NOT NULL"),
+                std::string::npos)
+          << tree.root->kids[1]->scan_filter->ToString();
+    }
+  }
+
+  // 6. Live SQL E2E parity for outer-join reduction + derived range bounds.
+  SargSql sql;
+  sql.Exec("CREATE TABLE s1b_a (id INT64 NOT NULL, v INT64);");
+  sql.Exec("CREATE TABLE s1b_b (id INT64 NOT NULL, v INT64);");
+  sql.Exec("INSERT INTO s1b_a VALUES (1, 10), (5, 20), (12, 30), (15, 40);");
+  sql.Exec("INSERT INTO s1b_b VALUES (1, 1), (12, 2), (15, NULL);");
+  EXPECT_EQ(sql.Count("SELECT COUNT(*) FROM s1b_a a LEFT JOIN s1b_b b "
+                      "ON a.id IS NOT DISTINCT FROM b.id "
+                      "WHERE b.v > 0 AND b.id IS NOT NULL "
+                      "AND a.id IN (1, 5, 12) AND b.id > 10"),
+            1);
+  // Keep LEFT JOIN NULL rows intact when filter does NOT reject NULLs.
+  EXPECT_EQ(sql.Count("SELECT COUNT(*) FROM s1b_a a LEFT JOIN s1b_b b "
+                      "ON a.id = b.id WHERE b.id IS NULL"),
+            1);
+}
+
+TEST(RboSargPropagationTest,
+     Stage1bSkipsShadowedOrOutOfScopeUnqualifiedColumns) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using UO = UnaryOperation;
+  using AT = AggregationType;
+
+  Column t_x(ColumnName("t", "x"), ValueType::kInt64,
+             Constraint(Constraint::kNotNull));
+  Column t_y(ColumnName("t", "y"), ValueType::kInt64);
+  Column t_d(ColumnName("t", "d"), ValueType::kDouble);
+  Column o_u(ColumnName("other", "u"), ValueType::kInt64,
+             Constraint(Constraint::kNotNull));
+  cascades::Memo memo;
+  memo.SetTableSchemas(
+      {{"t", Schema("t", {t_x, t_y, t_d})}, {"other", Schema("other", {o_u})}});
+
+  normalize::RboOptions simp_only;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "simplify_selections_and_joins") {
+      simp_only.disabled_passes.insert(name);
+    }
+  }
+
+  // Wrap scan in Selection(TRUE) so round 0 mutates the tree (dirty = true)
+  // and forces SimplifyDirtyTreeExpressions to run in round 1.
+  auto dirty_scan = [](const char* rel) {
+    auto scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = rel}, {}, {rel});
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = ConstantValueExp(Value(true))},
+        std::move(scan));
+  };
+
+  // 1. Selection(x IS NOT NULL) over Projection(t.y AS x) must NOT fold.
+  {
+    auto proj = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("x", ColumnValueExp(ColumnName("t", "y")))}},
+        dirty_scan("t"));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection,
+               .predicate = UnaryExpressionExp(
+                   ColumnValueExp(ColumnName("", "x")), UO::kIsNotNull)},
+            std::move(proj)),
+        .context_memo = &memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, simp_only).HasValue());
+
+    ASSERT_EQ(tree.root->expr.operation, LO::kSelection);
+    ASSERT_TRUE(tree.root->expr.predicate.has_value());
+    EXPECT_NE((*tree.root->expr.predicate)->ToString().find("IS NOT NULL"),
+              std::string::npos);
+  }
+
+  // 2. Selection(NOT (x < 5)) over Projection(t.d AS x) must NOT rewrite to
+  //    x >= 5 (which breaks NaN semantics).
+  {
+    auto proj = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("x", ColumnValueExp(ColumnName("t", "d")))}},
+        dirty_scan("t"));
+    Expression not_lt = UnaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("", "x")), BO::kLessThan,
+                            ConstantValueExp(Value(int64_t{5}))),
+        UO::kNot);
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection, .predicate = not_lt},
+            std::move(proj)),
+        .context_memo = &memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, simp_only).HasValue());
+
+    ASSERT_EQ(tree.root->expr.operation, LO::kSelection);
+    ASSERT_TRUE(tree.root->expr.predicate.has_value());
+    EXPECT_NE((*tree.root->expr.predicate)->ToString().find("NOT"),
+              std::string::npos);
+  }
+
+  // 3. Selection(x IS NOT NULL) over Aggregation(MIN(t.x) AS x) must NOT fold.
+  {
+    auto agg = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression(
+               "x", AggregateExpressionExp(
+                        AT::kMin, ColumnValueExp(ColumnName("t", "x"))))}},
+        dirty_scan("t"));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection,
+               .predicate = UnaryExpressionExp(
+                   ColumnValueExp(ColumnName("", "x")), UO::kIsNotNull)},
+            std::move(agg)),
+        .context_memo = &memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, simp_only).HasValue());
+
+    ASSERT_EQ(tree.root->expr.operation, LO::kSelection);
+    ASSERT_TRUE(tree.root->expr.predicate.has_value());
+    EXPECT_NE((*tree.root->expr.predicate)->ToString().find("IS NOT NULL"),
+              std::string::npos);
+  }
+
+  // 4. Unqualified column belonging only to an unrelated table in search_sc
+  //    (not in node->relations) must NOT fold.
+  {
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection,
+               .predicate = UnaryExpressionExp(
+                   ColumnValueExp(ColumnName("", "u")), UO::kIsNotNull)},
+            dirty_scan("t")),
+        .context_memo = &memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, simp_only).HasValue());
+
+    ASSERT_EQ(tree.root->expr.operation, LO::kSelection);
+    ASSERT_TRUE(tree.root->expr.predicate.has_value());
+    EXPECT_NE((*tree.root->expr.predicate)->ToString().find("IS NOT NULL"),
+              std::string::npos);
+  }
+
+  // 5. Rejecting a shared Expr pointer on a shadowed site must NOT poison
+  //    seen_ptrs for a non-shadowed site with the same Expr pointer.
+  {
+    Expression shared_x_nn =
+        UnaryExpressionExp(ColumnValueExp(ColumnName("", "x")), UO::kIsNotNull);
+    auto shadowed = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = shared_x_nn},
+        normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kProjection,
+               .target_list = {
+                   NamedExpression("x", ColumnValueExp(ColumnName("t", "y")))}},
+            dirty_scan("t")));
+    auto unshadowed = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = shared_x_nn},
+        dirty_scan("t"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(shadowed));
+    kids.push_back(std::move(unshadowed));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(LE{.operation = LO::kUnionAll},
+                                           std::move(kids), {"t"}),
+        .context_memo = &memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, simp_only).HasValue());
+
+    EXPECT_EQ(tree.root->kids[0]->expr.operation, LO::kSelection);
+    EXPECT_EQ(tree.root->kids[1]->expr.operation, LO::kScan);
+  }
+
+  // 6. Ambiguous unqualified column across two tables in search_sc must NOT
+  //    first-match rewrite against an unrelated table's type.
+  {
+    Column o_x(ColumnName("other", "x"), ValueType::kDouble);
+    cascades::Memo ambig_memo;
+    ambig_memo.SetTableSchemas(
+        {{"t", Schema("t", {t_x})}, {"other", Schema("other", {o_x})}});
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection,
+               .predicate = UnaryExpressionExp(
+                   ColumnValueExp(ColumnName("", "x")), UO::kIsNotNull)},
+            dirty_scan("t")),
+        .context_memo = &ambig_memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, simp_only).HasValue());
+
+    EXPECT_EQ(tree.root->expr.operation, LO::kSelection);
+  }
+
+  // 7. Live SQL E2E check: shadowed NOT NULL column preserves NULLs and NaN.
+  SargSql sql;
+  sql.Exec("CREATE TABLE sh_t (x INT64 NOT NULL, y INT64, d DOUBLE);");
+  sql.Exec(
+      "INSERT INTO sh_t VALUES (1, NULL, 1.0), "
+      "(2, 10, CAST('NaN' AS DOUBLE));");
+  EXPECT_EQ(sql.Count("SELECT COUNT(*) FROM (SELECT y AS x FROM sh_t) "
+                      "WHERE x IS NOT NULL"),
+            1);
+  EXPECT_EQ(sql.Count("SELECT COUNT(*) FROM (SELECT d AS x FROM sh_t) "
+                      "WHERE NOT (x < 5)"),
+            1);
+}
+
+TEST(RboSargPropagationTest, Stage1bRearmsOneShotRboFlagsWhenInputChanges) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using AT = AggregationType;
+
+  auto total_rewrites = [](const std::vector<normalize::PassStats>& stats) {
+    size_t sum = 0;
+    for (const auto& ps : stats) {
+      sum += ps.rewrites;
+    }
+    return sum;
+  };
+
+  Schema tsc("t", {Column(ColumnName("t", "a"), ValueType::kInt64),
+                   Column(ColumnName("t", "b"), ValueType::kInt64),
+                   Column(ColumnName("t", "c"), ValueType::kInt64)});
+  Schema cte_sc("cte", {Column(ColumnName("", "a"), ValueType::kInt64),
+                        Column(ColumnName("", "b"), ValueType::kInt64),
+                        Column(ColumnName("", "c"), ValueType::kInt64)});
+  Schema c1_sc("c1", {Column(ColumnName("c1", "a"), ValueType::kInt64),
+                      Column(ColumnName("c1", "b"), ValueType::kInt64),
+                      Column(ColumnName("c1", "c"), ValueType::kInt64)});
+  Schema c2_sc("c2", {Column(ColumnName("c2", "a"), ValueType::kInt64),
+                      Column(ColumnName("c2", "b"), ValueType::kInt64),
+                      Column(ColumnName("c2", "c"), ValueType::kInt64)});
+  cascades::Memo memo;
+  memo.SetTableSchemas(
+      {{"t", tsc}, {"cte", cte_sc}, {"c1", c1_sc}, {"c2", c2_sc}});
+  plan_ir::CteMeta cmeta;
+  cmeta.name = "cte";
+  cmeta.output_schema = cte_sc;
+  const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(cmeta));
+
+  // 1. kRboCteDisjPushed re-arms when a consumer scan_filter changes, and stops
+  //    when unchanged; kRboCteColPruned re-prunes when references shrink.
+  {
+    auto scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("", ColumnValueExp(ColumnName("t", "a"))),
+               NamedExpression("", ColumnValueExp(ColumnName("t", "b"))),
+               NamedExpression("", ColumnValueExp(ColumnName("t", "c")))},
+           .output_schema = cte_sc},
+        std::move(scan));
+    auto prod =
+        normalize::MakeUnaryLogicalNode(LE{.operation = LO::kCteProducer,
+                                           .output_schema = cte_sc,
+                                           .cte_name = "cte",
+                                           .cte_id = cid},
+                                        std::move(proj));
+    auto make_cons = [&](const char* alias, const Schema& sc, Expression filt) {
+      auto cn = normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                              .table = alias,
+                                              .output_schema = sc,
+                                              .cte_name = "cte",
+                                              .cte_id = cid},
+                                           {}, {alias});
+      cn->scan_filter = std::move(filt);
+      return cn;
+    };
+    auto c1 = make_cons(
+        "c1", c1_sc,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("c1", "a")), BO::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))));
+    auto c2 = make_cons(
+        "c2", c2_sc,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("c2", "a")), BO::kEquals,
+                            ConstantValueExp(Value(int64_t{2}))));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(std::move(c1));
+    jkids.push_back(std::move(c2));
+    auto join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("c1", "a")), BO::kEquals,
+               ColumnValueExp(ColumnName("c2", "a"))),
+           .join_type = 0},
+        std::move(jkids), {"c1", "c2"});
+    auto out_proj = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("a", ColumnValueExp(ColumnName("c1", "a"))),
+               NamedExpression("b", ColumnValueExp(ColumnName("c1", "b")))}},
+        std::move(join));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> akids;
+    akids.push_back(std::move(prod));
+    akids.push_back(std::move(out_proj));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "cte", .cte_id = cid},
+            std::move(akids), {"c1", "c2"}),
+        .context_memo = &memo};
+    normalize::RboOptions opts;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "simplify_setops_unnest_cte") {
+        opts.disabled_passes.insert(name);
+      }
+    }
+
+    auto st1 = normalize::NormalizeLogicalTree(tree, opts);
+    ASSERT_TRUE(st1.HasValue()) << st1.GetStatus().GetMessage();
+    EXPECT_NE(tree.root->rbo_flags & normalize::kRboCteDisjPushed, 0U);
+    EXPECT_NE(tree.root->rbo_flags & normalize::kRboCteColPruned, 0U);
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.target_list.size(), 2U);
+
+    // Repeating with unchanged consumer filters does not re-push.
+    auto st2 = normalize::NormalizeLogicalTree(tree, opts);
+    ASSERT_TRUE(st2.HasValue());
+    EXPECT_EQ(total_rewrites(st2.Value()), 0U);
+
+    // Dropping `c1.b` re-prunes `b` while keeping `kRboCteColPruned` set, and
+    // strengthening c1's filter re-arms kRboCteDisjPushed.
+    tree.root->kids[1]->expr.target_list.pop_back();
+    normalize::LogicalNode* c1_node =
+        tree.root->kids[1]->kids[0]->kids[0].get();
+    c1_node->scan_filter = BinaryExpressionExp(
+        c1_node->scan_filter, BO::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("c1", "a")),
+                            BO::kLessThan,
+                            ConstantValueExp(Value(int64_t{5}))));
+    auto st3 = normalize::NormalizeLogicalTree(tree, opts);
+    ASSERT_TRUE(st3.HasValue()) << st3.GetStatus().GetMessage();
+    EXPECT_GE(total_rewrites(st3.Value()), 2U);
+    EXPECT_NE(tree.root->rbo_flags & normalize::kRboCteColPruned, 0U);
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.target_list.size(), 1U);
+
+    // Repeating again is a fixed point.
+    auto st4 = normalize::NormalizeLogicalTree(tree, opts);
+    ASSERT_TRUE(st4.HasValue());
+    EXPECT_EQ(total_rewrites(st4.Value()), 0U);
+  }
+
+  // 2. kRboHavingExtremumPushed re-arms when HAVING gains a stricter bound.
+  {
+    auto scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t"});
+    auto agg = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {
+               NamedExpression("a", ColumnValueExp(ColumnName("t", "a"))),
+               NamedExpression(
+                   "mx", AggregateExpressionExp(
+                             AT::kMax, ColumnValueExp(ColumnName("t", "b"))))},
+           .grouping_sets = {ColumnValueExp(ColumnName("t", "a"))}},
+        std::move(scan));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection,
+               .predicate = BinaryExpressionExp(
+                   ColumnValueExp(ColumnName("", "mx")), BO::kGreaterThan,
+                   ConstantValueExp(Value(int64_t{5})))},
+            std::move(agg)),
+        .context_memo = &memo};
+
+    auto st1 = normalize::NormalizeLogicalTree(tree);
+    ASSERT_TRUE(st1.HasValue()) << st1.GetStatus().GetMessage();
+    EXPECT_NE(
+        tree.root->kids[0]->rbo_flags & normalize::kRboHavingExtremumPushed,
+        0U);
+    auto st2 = normalize::NormalizeLogicalTree(tree);
+    ASSERT_TRUE(st2.HasValue());
+    EXPECT_EQ(total_rewrites(st2.Value()), 0U);
+
+    tree.root->expr.predicate = BinaryExpressionExp(
+        *tree.root->expr.predicate, BO::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("", "mx")),
+                            BO::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{10}))));
+    auto st3 = normalize::NormalizeLogicalTree(tree);
+    ASSERT_TRUE(st3.HasValue()) << st3.GetStatus().GetMessage();
+    EXPECT_GT(total_rewrites(st3.Value()), 0U);
+    // Find scan and verify `10` reached it.
+    const normalize::LogicalNode* cur = tree.root->kids[0]->kids[0].get();
+    while (cur != nullptr && cur->expr.operation != LO::kScan &&
+           !cur->kids.empty()) {
+      cur = cur->kids[0].get();
+    }
+    ASSERT_NE(cur, nullptr);
+    ASSERT_TRUE(cur->scan_filter != nullptr);
+    EXPECT_NE(cur->scan_filter->ToString().find("10"), std::string::npos)
+        << cur->scan_filter->ToString();
+  }
+
+  // 3. kRboLeftJoinLimitPushed tightens pushed Limit when outer Limit shrinks.
+  {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t1"}));
+    kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t2"}));
+    auto lj = normalize::MakeLogicalNode(
+        LE{.operation = LO::kOuterJoin, .join_type = 0}, std::move(kids),
+        {"t1", "t2"});
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kLimit, .limit_count = size_t{10}},
+            std::move(lj)),
+        .context_memo = &memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.operation, LO::kLimit);
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.limit_count,
+              std::optional<size_t>{10});
+
+    tree.root->expr.limit_count = size_t{3};
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.limit_count,
+              std::optional<size_t>{3});
+    EXPECT_NE(tree.root->kids[0]->kids[0]->kids[0]->expr.operation, LO::kLimit);
+  }
+
+  // 4. kRboUnionLimitPushed tightens branch Limits when outer Limit shrinks.
+  {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"u1"}));
+    kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"u2"}));
+    auto ua = normalize::MakeLogicalNode(LE{.operation = LO::kUnionAll},
+                                         std::move(kids), {"u1", "u2"});
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kLimit, .limit_count = size_t{10}},
+            std::move(ua)),
+        .context_memo = &memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+    ASSERT_EQ(tree.root->kids[0]->kids[0]->expr.operation, LO::kLimit);
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.limit_count,
+              std::optional<size_t>{10});
+    EXPECT_EQ(tree.root->kids[0]->kids[1]->expr.limit_count,
+              std::optional<size_t>{10});
+
+    tree.root->expr.limit_count = size_t{4};
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.limit_count,
+              std::optional<size_t>{4});
+    EXPECT_EQ(tree.root->kids[0]->kids[1]->expr.limit_count,
+              std::optional<size_t>{4});
+  }
 }
 
 }  // namespace
