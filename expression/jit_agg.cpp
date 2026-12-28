@@ -26,6 +26,10 @@ enum class GroupAggMode : uint8_t {
   kSoaInl = 6,
   kDenseSoa = 7,
   kDenseSoaInl = 8,
+  kSoaSparse = 9,
+  kSoaInlSparse = 10,
+  kDenseSoaSparse = 11,
+  kDenseSoaInlSparse = 12,
 };
 
 struct AggExactSpecs {
@@ -558,7 +562,7 @@ void EmitDenseKeyUpsertHitOrBailSsa(
 std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
     span<const JitGroupAggSpec> specs, const AggStateLayout& layout,
     string_view fn_name, unsigned simd_width, uint32_t inline_mask,
-    bool is_dense_key, uint16_t prefer_w) {
+    bool is_dense_key, bool sparse_touched, uint16_t prefer_w) {
   if (simd_width < 2U || simd_width > 8U || specs.empty() ||
       specs.size() > 32U) {
     return std::nullopt;
@@ -596,17 +600,19 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
         b.DescLoad(env.desc, 11U * 8U, SsaType::I64()), gids);
   }
 
-  // Phase 1: vector-zero `soa_buf` and seed inline sums from `state_buf`.
+  // Phase 1: zero-init `soa_buf` and seed inline sums from `state_buf`.
+  // For `num_groups > kSoaSparseMinGroups` (K16), track distinct touched gids
+  // in `touched_meta` so Phase 1 and Phase 3 only touch active groups instead
+  // of all `0..num_groups` every tile.
+  using Impl = JitInt64Kernels::Impl;
   const SsaValueId num_groups = b.DescLoad(env.desc, 3U * 8U, SsaType::I64());
   const SsaValueId soa_buf =
       b.DescLoad(env.desc, 4U * 8U, SsaType::Ptr(env.dom_scr));
   auto scratch_of = [&](SsaValueId g) {
     return b.Gep(soa_buf, g, static_cast<uint32_t>(sl.stride * 8U));
   };
-  {
-    auto zlp = b.BeginLoop(SsaRegionKind::kLoopVec, "soa.z", b.ConstI64(0),
-                           num_groups, {}, 1);
-    const SsaValueId p = scratch_of(zlp.iv);
+  auto zero_and_seed_group = [&](SsaValueId g) {
+    const SsaValueId p = scratch_of(g);
     for (size_t w = 0; w < sl.stride;) {
       const size_t n = std::min<size_t>(W, std::bit_floor(sl.stride - w));
       b.StoreAt(p, b.ConstI64(static_cast<int64_t>(w)),
@@ -614,9 +620,9 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
                 alignof(int64_t));
       w += n;
     }
-    const SsaAggRecord rec{b, layout,
-                           b.Gep(env.state_buf, zlp.iv,
-                                 static_cast<uint32_t>(layout.record_bytes))};
+    const SsaAggRecord rec{
+        b, layout,
+        b.Gep(env.state_buf, g, static_cast<uint32_t>(layout.record_bytes))};
     for (size_t a = 0; a < specs.size(); ++a) {
       if (!slots[a].inline_sum) continue;
       const auto& f = layout.fields[a];
@@ -630,6 +636,47 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
                    rec.Load64(f.value_offset)),
           8);
     }
+  };
+  SsaValueId cm_end = num_groups;
+  if (sparse_touched) {
+    const SsaValueId touched_meta =
+        b.DescLoad(env.desc, 13U * 8U, SsaType::Ptr(env.dom_scr));
+    const SsaValueId bm_words =
+        b.LShr(b.Add(num_groups, b.ConstI64(63)), b.ConstI64(6));
+    auto bz = b.BeginLoop(SsaRegionKind::kLoopVec, "soa.bmz", b.ConstI64(0),
+                          bm_words, {}, 1);
+    b.StoreAt(touched_meta, bz.iv, b.ConstI64(0), alignof(uint64_t));
+    b.EndLoop(bz, {});
+    const SsaValueId touched_list =
+        b.Gep(touched_meta,
+              b.ConstI64(static_cast<int64_t>(Impl::kSoaTouchedListWordOff)),
+              alignof(uint64_t));
+    auto tlp = b.BeginLoop(SsaRegionKind::kLoopVec, "soa.touch", b.ConstI64(0),
+                           env.count, std::array{b.ConstI64(0)}, 1);
+    const SsaValueId gid =
+        b.ZExt(b.LoadAt(gids, tlp.iv, SsaType::U32(), alignof(uint32_t)),
+               SsaType::I64());
+    const SsaValueId word_idx = b.LShr(gid, b.ConstI64(6));
+    const SsaValueId bit_mask =
+        b.Shl(b.ConstI64(1), b.And(gid, b.ConstI64(63)));
+    const SsaValueId bm_val =
+        b.LoadAt(touched_meta, word_idx, SsaType::I64(), alignof(uint64_t));
+    const SsaValueId first_touch =
+        b.ICmp(SsaCmpPred::kEq, b.And(bm_val, bit_mask), b.ConstI64(0));
+    auto ft_if = b.BeginIf("soa.ft", first_touch, std::array{SsaType::I64()},
+                           SsaBranchHint::kUnlikely);
+    b.StoreAt(touched_meta, word_idx, b.Or(bm_val, bit_mask),
+              alignof(uint64_t));
+    b.StoreAt(touched_list, tlp.carried[0], b.Trunc(gid, SsaType::U16()),
+              alignof(uint16_t));
+    zero_and_seed_group(gid);
+    b.BeginElse(ft_if, std::array{b.Add(tlp.carried[0], b.ConstI64(1))});
+    const SsaValueId next_tc = b.EndIf(ft_if, std::array{tlp.carried[0]})[0];
+    cm_end = b.EndLoop(tlp, std::array{next_tc})[0];
+  } else {
+    auto zlp = b.BeginLoop(SsaRegionKind::kLoopVec, "soa.z", b.ConstI64(0),
+                           num_groups, {}, 1);
+    zero_and_seed_group(zlp.iv);
     b.EndLoop(zlp, {});
   }
 
@@ -964,11 +1011,26 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
       sl.num_k5b > 0U ? b.DescLoad(env.desc, 5U * 8U, SsaType::Ptr(env.dom_in))
                       : kInvalidSsaValue;
   {
+    // Reload `touched_meta` only in the sparse variant so neither it nor a
+    // runtime `is_sparse` flag consumes a register across Phase 2 or in the
+    // tiny-NDV (`G <= 16`) dense kernel.
+    const SsaValueId touched_list_cm =
+        sparse_touched
+            ? b.Gep(b.DescLoad(env.desc, 13U * 8U, SsaType::Ptr(env.dom_scr)),
+                    b.ConstI64(
+                        static_cast<int64_t>(Impl::kSoaTouchedListWordOff)),
+                    alignof(uint64_t))
+            : kInvalidSsaValue;
     auto clp = b.BeginLoop(SsaRegionKind::kLoopVec, "soa.cm", b.ConstI64(0),
-                           num_groups, {}, 1);
-    const SsaValueId scratch = scratch_of(clp.iv);
+                           cm_end, {}, 1);
+    const SsaValueId g_idx =
+        sparse_touched ? b.ZExt(b.LoadAt(touched_list_cm, clp.iv,
+                                         SsaType::U16(), alignof(uint16_t)),
+                                SsaType::I64())
+                       : clp.iv;
+    const SsaValueId scratch = scratch_of(g_idx);
     const SsaAggRecord rec{b, layout,
-                           b.Gep(env.state_buf, clp.iv,
+                           b.Gep(env.state_buf, g_idx,
                                  static_cast<uint32_t>(layout.record_bytes))};
     for (size_t a = 0; a < specs.size(); ++a) {
       const auto& f = layout.fields[a];
@@ -2033,15 +2095,25 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
     return std::nullopt;
   }
   if (mode == GroupAggMode::kSoa || mode == GroupAggMode::kSoaInl ||
-      mode == GroupAggMode::kDenseSoa || mode == GroupAggMode::kDenseSoaInl) {
-    const uint32_t eff_mask =
-        (mode == GroupAggMode::kSoaInl || mode == GroupAggMode::kDenseSoaInl)
-            ? soa_inline_mask
-            : 0U;
-    const bool is_dense =
-        mode == GroupAggMode::kDenseSoa || mode == GroupAggMode::kDenseSoaInl;
+      mode == GroupAggMode::kDenseSoa || mode == GroupAggMode::kDenseSoaInl ||
+      mode == GroupAggMode::kSoaSparse || mode == GroupAggMode::kSoaInlSparse ||
+      mode == GroupAggMode::kDenseSoaSparse ||
+      mode == GroupAggMode::kDenseSoaInlSparse) {
+    const bool is_inl = mode == GroupAggMode::kSoaInl ||
+                        mode == GroupAggMode::kDenseSoaInl ||
+                        mode == GroupAggMode::kSoaInlSparse ||
+                        mode == GroupAggMode::kDenseSoaInlSparse;
+    const uint32_t eff_mask = is_inl ? soa_inline_mask : 0U;
+    const bool is_dense = mode == GroupAggMode::kDenseSoa ||
+                          mode == GroupAggMode::kDenseSoaInl ||
+                          mode == GroupAggMode::kDenseSoaSparse ||
+                          mode == GroupAggMode::kDenseSoaInlSparse;
+    const bool sparse_touched = mode == GroupAggMode::kSoaSparse ||
+                                mode == GroupAggMode::kSoaInlSparse ||
+                                mode == GroupAggMode::kDenseSoaSparse ||
+                                mode == GroupAggMode::kDenseSoaInlSparse;
     return BuildGroupedAggSoaSsa(specs, layout, fn_name, simd_width, eff_mask,
-                                 is_dense, prefer_w);
+                                 is_dense, sparse_touched, prefer_w);
   }
   if (mode == GroupAggMode::kSingle) {
     return BuildSingleGroupAggSsa(specs, layout, fn_name, simd_width, prefer_w);
@@ -3124,6 +3196,10 @@ void* JitInt64Kernels::Impl::EnsureGroupAggVariant(
       {"tinylamb_group_agg_soa_inl", M::kSoaInl, true},
       {"tinylamb_group_agg_dense_soa", M::kDenseSoa, true},
       {"tinylamb_group_agg_dense_soa_inl", M::kDenseSoaInl, true},
+      {"tinylamb_group_agg_soa_sparse", M::kSoaSparse, true},
+      {"tinylamb_group_agg_soa_inl_sparse", M::kSoaInlSparse, true},
+      {"tinylamb_group_agg_dense_soa_sparse", M::kDenseSoaSparse, true},
+      {"tinylamb_group_agg_dense_soa_inl_sparse", M::kDenseSoaInlSparse, true},
   }};
   const Info& info = kInfo[vidx];
   return EnsureCompiledSlot(
@@ -3149,6 +3225,9 @@ void* JitInt64Kernels::Impl::EnsureGroupAggVariant(
                       compile_ga, kChargedBytesOf, &exec_hit)
                 : compile_ga();
         if (!handle) return {};
+        if (vidx >= static_cast<size_t>(GroupAggVariant::kSoaSparse)) {
+          RecordSparseTouchedSoaStats(handle, 1);
+        }
         void* fn = v == GroupAggVariant::kDense
                        ? reinterpret_cast<void*>(
                              handle->Lookup<GroupAggDenseFn>(info.sym))
@@ -3756,17 +3835,26 @@ size_t JitInt64Kernels::RunGroupedAggStage(
           if (fb == SIZE_MAX) return SIZE_MAX;
           return pos + fb;
         }
+        const bool use_sparse = num_groups > Impl::kSoaSparseMinGroups;
         const Impl::GroupAggVariant soa_var =
             is_dense_req
-                ? (target_inl_mask != 0U ? Impl::GroupAggVariant::kDenseSoaInl
-                                         : Impl::GroupAggVariant::kDenseSoa)
-                : (target_inl_mask != 0U ? Impl::GroupAggVariant::kSoaInl
-                                         : Impl::GroupAggVariant::kSoa);
+                ? (target_inl_mask != 0U
+                       ? (use_sparse ? Impl::GroupAggVariant::kDenseSoaInlSparse
+                                     : Impl::GroupAggVariant::kDenseSoaInl)
+                       : (use_sparse ? Impl::GroupAggVariant::kDenseSoaSparse
+                                     : Impl::GroupAggVariant::kDenseSoa))
+                : (target_inl_mask != 0U
+                       ? (use_sparse ? Impl::GroupAggVariant::kSoaInlSparse
+                                     : Impl::GroupAggVariant::kSoaInl)
+                       : (use_sparse ? Impl::GroupAggVariant::kSoaSparse
+                                     : Impl::GroupAggVariant::kSoa));
         auto soa_fn = reinterpret_cast<Impl::GroupAggSoaFn>(
             resolve_fn(soa_var, target_inl_mask));
         if (soa_fn != nullptr) {
           alignas(64) array<int64_t, Impl::kSoaScratchWords> soa_buf{};
           alignas(64) array<uint32_t, Impl::kSoaTileRows> tile_gids{};
+          alignas(64) array<uint64_t, Impl::kSoaTouchedMetaWords>
+              touched_meta{};
           while (pos < args.count) {
             const size_t chunk =
                 std::min<size_t>(args.count - pos, Impl::kSoaTileRows);
@@ -3784,6 +3872,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
                 .dense_span = eff_span,
                 .dense_null_gid = uint64_t{args.dense_null_gid},
                 .col_scales = args.col_scales,
+                .touched_meta = touched_meta.data(),
             };
             record_exec(soa_var, chunk);
             const uint32_t* arg0 =

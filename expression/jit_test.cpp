@@ -29821,4 +29821,323 @@ TEST(JitTest, FusedGroupedAggHoistedHReuseMatchesAndRejectsDifferentPtr) {
   EXPECT_LT(ptr_cmp_pos, loop_pos);
 }
 
+TEST(JitTest, GroupedAggSoaSparseTouchedAndStats) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  // Full mix: COUNT(*), COUNT(col), SUM(INT64), SUM(DOUBLE) (exact), MIN, MAX.
+  const JitGroupAggSpec specs[] = {
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kCountExpr, .nullable = true, .needs_count = true},
+      {.kind = Agg::kSumInt64,
+       .meta_kind_byte = 1,
+       .nullable = true,
+       .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+      {.kind = Agg::kMinInt64,
+       .meta_kind_byte = 1,
+       .nullable = true,
+       .needs_count = true},
+      {.kind = Agg::kMaxDouble,
+       .meta_kind_byte = 4,
+       .nullable = true,
+       .needs_count = true},
+  };
+
+  auto check_sparse_for_groups = [&](size_t num_groups,
+                                     const std::vector<uint32_t>& active_gids,
+                                     size_t total_rows) {
+    auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k);
+    const AggStateLayout& layout = k->AggLayout();
+
+    std::vector<uint32_t> gids(total_rows, 0);
+    std::vector<int64_t> c_vals(total_rows, 0), s_i64(total_rows, 0),
+        mn_i64(total_rows, 0);
+    std::vector<double> s_f64(total_rows, 0.0), mx_f64(total_rows, 0.0);
+    const size_t bm_words = (total_rows + 63U) / 64U;
+    std::vector<uint64_t> nulls(bm_words, 0);
+
+    // Populate disjoint active groups across 1024-row tiles so multi-tile
+    // touched_bm/touched_list reset is exercised. Include NULL-only rows and
+    // ExactF64Sum cancellation values (1e16, 1.0, -1e16).
+    for (size_t i = 0; i < total_rows; ++i) {
+      const size_t tile = i / 1024U;
+      const uint32_t g = active_gids[tile % active_gids.size()];
+      gids[i] = g;
+      const bool null_only_group =
+          (active_gids.size() >= 3U && g == active_gids.back());
+      const bool is_null = null_only_group || (i % 7U == 0U);
+      if (is_null) {
+        nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+      }
+      c_vals[i] = static_cast<int64_t>(i);
+      s_i64[i] = static_cast<int64_t>(i % 97U) - 48;
+      mn_i64[i] = 5000 - static_cast<int64_t>(i % 1000U);
+      if (i % 3U == 0U) {
+        s_f64[i] = 1e16;
+      } else if (i % 3U == 1U) {
+        s_f64[i] = 1.0;
+      } else {
+        s_f64[i] = -1e16;
+      }
+      mx_f64[i] =
+          static_cast<double>(static_cast<int64_t>(i % 251U) - 125) * 0.5;
+    }
+
+    const int64_t* cv[] = {
+        nullptr,       c_vals.data(),
+        s_i64.data(),  reinterpret_cast<const int64_t*>(s_f64.data()),
+        mn_i64.data(), reinterpret_cast<const int64_t*>(mx_f64.data())};
+    const uint64_t* cn[] = {nullptr,      nulls.data(), nulls.data(),
+                            nulls.data(), nulls.data(), nulls.data()};
+
+    // Pre-allocate ExactF64Sum for active groups to force K5b window path.
+    AggStateBuf state(layout, num_groups);
+    std::vector<std::unique_ptr<ExactF64Sum>> exact_sums(num_groups);
+    for (size_t g = 0; g < num_groups; ++g) {
+      exact_sums[g] = std::make_unique<ExactF64Sum>();
+      state.SetExact(g, 3, exact_sums[g].get());
+    }
+    const std::vector<uint64_t> zero_template = state.words;
+    const size_t state_bytes =
+        num_groups * static_cast<size_t>(layout.record_bytes);
+
+    // Empty input must return 0 and leave state untouched.
+    EXPECT_EQ(k->RunGroupedAggStage({
+                  .gids = gids.data(),
+                  .col_vals = cv,
+                  .col_nulls = cn,
+                  .state_buf = state.data(),
+                  .state_bytes = state_bytes,
+                  .count = 0,
+              }),
+              0U);
+    EXPECT_EQ(state.words, zero_template);
+
+    const size_t done = k->RunGroupedAggStage({
+        .gids = gids.data(),
+        .col_vals = cv,
+        .col_nulls = cn,
+        .state_buf = state.data(),
+        .state_bytes = state_bytes,
+        .count = total_rows,
+    });
+    ASSERT_EQ(done, total_rows) << "num_groups=" << num_groups;
+
+    // Independent scalar reference.
+    std::vector<int64_t> exp_cnt_star(num_groups, 0);
+    std::vector<int64_t> exp_cnt_col(num_groups, 0);
+    std::vector<platform::Int128> exp_sum_i64(num_groups, 0);
+    std::vector<ExactF64Sum> exp_sum_f64(num_groups);
+    std::vector<bool> exp_has_i64(num_groups, false);
+    std::vector<bool> exp_has_f64(num_groups, false);
+    std::vector<int64_t> exp_min(num_groups, 0);
+    std::vector<double> exp_max(num_groups, 0.0);
+    for (size_t i = 0; i < total_rows; ++i) {
+      const uint32_t g = gids[i];
+      exp_cnt_star[g] += 1;
+      const bool is_null = ((nulls[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+      if (is_null) continue;
+      exp_cnt_col[g] += 1;
+      exp_sum_i64[g] += static_cast<platform::Int128>(s_i64[i]);
+      if (!exp_has_i64[g] || mn_i64[i] < exp_min[g]) exp_min[g] = mn_i64[i];
+      exp_has_i64[g] = true;
+      ASSERT_EQ(ExactF64Sum::TryAddBits(&exp_sum_f64[g],
+                                        std::bit_cast<uint64_t>(s_f64[i]), 1),
+                1);
+      if (!exp_has_f64[g] || mx_f64[i] > exp_max[g]) exp_max[g] = mx_f64[i];
+      exp_has_f64[g] = true;
+    }
+
+    for (size_t g = 0; g < num_groups; ++g) {
+      EXPECT_EQ(state.Count(g, 0), exp_cnt_star[g])
+          << "G=" << num_groups << " g=" << g;
+      EXPECT_EQ(state.Count(g, 1), exp_cnt_col[g])
+          << "G=" << num_groups << " g=" << g;
+      EXPECT_EQ(state.Count(g, 2), exp_cnt_col[g])
+          << "G=" << num_groups << " g=" << g;
+      EXPECT_EQ(state.Count(g, 3), exp_cnt_col[g])
+          << "G=" << num_groups << " g=" << g;
+      EXPECT_EQ(state.Count(g, 4), exp_cnt_col[g])
+          << "G=" << num_groups << " g=" << g;
+      EXPECT_EQ(state.Count(g, 5), exp_cnt_col[g])
+          << "G=" << num_groups << " g=" << g;
+      if (exp_has_i64[g]) {
+        EXPECT_EQ(state.IntTotal(g, 2), exp_sum_i64[g])
+            << "G=" << num_groups << " g=" << g;
+        EXPECT_EQ(
+            AggStateLayout::LoadI64(state.data() + g * layout.record_bytes,
+                                    layout.fields[4].value_offset),
+            exp_min[g])
+            << "G=" << num_groups << " g=" << g;
+      }
+      if (exp_has_f64[g]) {
+        std::string act_s, exp_s;
+        exact_sums[g]->Append(&act_s);
+        exp_sum_f64[g].Append(&exp_s);
+        EXPECT_EQ(act_s, exp_s) << "G=" << num_groups << " g=" << g;
+        EXPECT_EQ(
+            std::bit_cast<uint64_t>(std::bit_cast<double>(
+                AggStateLayout::LoadI64(state.data() + g * layout.record_bytes,
+                                        layout.fields[5].value_offset))),
+            std::bit_cast<uint64_t>(exp_max[g]))
+            << "G=" << num_groups << " g=" << g;
+      }
+      if (exp_cnt_star[g] == 0) {
+        const size_t wpb = layout.record_bytes / sizeof(uint64_t);
+        for (size_t w = 0; w < wpb; ++w) {
+          EXPECT_EQ(state.words[g * wpb + w], zero_template[g * wpb + w])
+              << "untouched G=" << num_groups << " g=" << g << " w=" << w;
+        }
+      }
+    }
+  };
+
+  IrDumpCapture dump;
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  // Boundary sizes: G <= 16 uses dense path, G > 16 uses K16 sparse-touched.
+  check_sparse_for_groups(1, {0}, 2050);
+  check_sparse_for_groups(4, {0, 3, 2}, 3200);
+  check_sparse_for_groups(16, {1, 15, 7}, 3500);
+  check_sparse_for_groups(17, {0, 16, 8}, 3500);
+  check_sparse_for_groups(64, {2, 63, 19}, 5000);
+  check_sparse_for_groups(256, {3, 255, 128}, 5000);
+
+  // Also check sparse inline-TwoSum seeding + non-SoA exec stats separation.
+  {
+    const JitGroupAggSpec inl_specs[] = {
+        {.kind = Agg::kCountStar, .needs_count = true},
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+    };
+    auto k_inl = JitInt64Kernels::CompileGroupedAggStage(inl_specs);
+    ASSERT_TRUE(k_inl);
+    constexpr size_t kG = 256;
+    constexpr size_t kN = 1200;
+    std::vector<uint32_t> gids(kN);
+    std::vector<double> vals(kN, 0.5);
+    for (size_t i = 0; i < kN; ++i) {
+      gids[i] = (i % 3U == 0U) ? 5U : ((i % 3U == 1U) ? 193U : 255U);
+    }
+    const int64_t* cv[] = {nullptr,
+                           reinterpret_cast<const int64_t*>(vals.data())};
+    AggStateBuf sb(k_inl->AggLayout(), kG);
+    const size_t sb_bytes =
+        kG * static_cast<size_t>(k_inl->AggLayout().record_bytes);
+    ASSERT_EQ(k_inl->RunGroupedAggStage({
+                  .gids = gids.data(),
+                  .col_vals = cv,
+                  .state_buf = sb.data(),
+                  .state_bytes = sb_bytes,
+                  .count = kN,
+              }),
+              kN);
+    EXPECT_EQ(sb.Count(5, 0), 400);
+    EXPECT_EQ(sb.F64(5, 1), 200.0);
+    EXPECT_EQ(sb.Count(193, 0), 400);
+    EXPECT_EQ(sb.F64(193, 1), 200.0);
+    EXPECT_EQ(sb.Count(255, 0), 400);
+    EXPECT_EQ(sb.F64(255, 1), 200.0);
+    EXPECT_EQ(sb.Count(0, 0), 0);
+
+    // Force non-SoA kExecGen via non-null mapping to confirm
+    // sparse_touched_soa=0.
+    std::vector<uint32_t> mapping(kN);
+    std::iota(mapping.begin(), mapping.end(), 0U);
+    ASSERT_EQ(k_inl->RunGroupedAggStage({
+                  .gids = gids.data(),
+                  .col_vals = cv,
+                  .state_buf = sb.data(),
+                  .state_bytes = sb_bytes,
+                  .mapping = mapping.data(),
+                  .count = kN,
+              }),
+              kN);
+
+    // Also confirm kTierD never emits or counts K16 sparse_touched_soa.
+    const ScopedEnvVar tier_d("TINYLAMB_JIT_TIER", "d");
+    auto k_d = JitInt64Kernels::CompileGroupedAggStage(inl_specs);
+    ASSERT_TRUE(k_d);
+    AggStateBuf sb_d(k_d->AggLayout(), 4);
+    const size_t sb_d_bytes =
+        4U * static_cast<size_t>(k_d->AggLayout().record_bytes);
+    const uint32_t g0 = 0;
+    const double d0 = 1.0;
+    const int64_t* cv_d[] = {nullptr, reinterpret_cast<const int64_t*>(&d0)};
+    ASSERT_EQ(k_d->RunGroupedAggStage({
+                  .gids = &g0,
+                  .col_vals = cv_d,
+                  .state_buf = sb_d.data(),
+                  .state_bytes = sb_d_bytes,
+                  .count = 1,
+              }),
+              1U);
+  }
+
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  std::ifstream in(stats_path);
+  ASSERT_TRUE(in.is_open()) << stats_path;
+  const std::string json((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  auto expect_sym_stat = [&](std::string_view fn_sym,
+                             std::string_view expected_kv,
+                             std::string_view tier_kv = {}) {
+    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+    const std::string needle = "@" + std::string(fn_sym) + "(";
+    bool found = false;
+    for (const auto& path_entry :
+         std::filesystem::directory_iterator(dump.dir)) {
+      const std::string fname = path_entry.path().filename().string();
+      if (!fname.starts_with("tinylamb_group_agg-") ||
+          !fname.ends_with(".pre.ll")) {
+        continue;
+      }
+      std::ifstream ir_in(path_entry.path());
+      const std::string ir((std::istreambuf_iterator<char>(ir_in)),
+                           std::istreambuf_iterator<char>());
+      if (ir.find(needle) == std::string::npos) continue;
+      const size_t dash = fname.rfind('-');
+      const size_t dot = fname.find(".pre.ll");
+      ASSERT_NE(dash, std::string::npos);
+      const std::string name_kv = "\"name\":\"tinylamb_group_agg-" +
+                                  fname.substr(dash + 1U, dot - dash - 1U) +
+                                  "\"";
+      const size_t pos = json.find(name_kv);
+      ASSERT_NE(pos, std::string::npos) << name_kv << "\n" << json;
+      size_t obj_end = json.find("},{\"name\":", pos);
+      if (obj_end == std::string::npos) obj_end = json.find("}],", pos);
+      ASSERT_NE(obj_end, std::string::npos) << name_kv << "\n" << json;
+      const std::string_view rec(json.data() + pos, obj_end - pos + 1U);
+      if (!tier_kv.empty() && rec.find(tier_kv) == std::string_view::npos) {
+        continue;
+      }
+      EXPECT_NE(rec.find(expected_kv), std::string_view::npos)
+          << fn_sym << ": " << rec;
+      found = true;
+      break;
+    }
+    EXPECT_TRUE(found) << "missing IR for " << fn_sym << " " << tier_kv << "\n"
+                       << json;
+  };
+  expect_sym_stat("tinylamb_group_agg_soa", "\"sparse_touched_soa\":0");
+  expect_sym_stat("tinylamb_group_agg_soa_sparse", "\"sparse_touched_soa\":1");
+  expect_sym_stat("tinylamb_group_agg_soa_inl_sparse",
+                  "\"sparse_touched_soa\":1");
+  expect_sym_stat("tinylamb_group_agg_exec_gen", "\"sparse_touched_soa\":0",
+                  "\"tier\":\"A\"");
+  expect_sym_stat("tinylamb_group_agg_exec", "\"sparse_touched_soa\":0",
+                  "\"tier\":\"D\"");
+}
+
 }  // namespace tinylamb

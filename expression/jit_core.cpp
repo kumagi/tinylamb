@@ -1025,6 +1025,17 @@ class JitStatsRegistry {
     entry->lamb_ssa.monomorphic_probe_spec += count;
   }
 
+  void RecordSparseTouchedSoa(
+      const std::shared_ptr<const CompiledModuleHandle>& handle,
+      uint64_t count) noexcept {
+    if (!handle || !handle->StatsEntry() || count == 0) return;
+    std::scoped_lock lk(mu_);
+    const auto& entry = handle->StatsEntry();
+    if (entry->tier == JitCompileTier::kTierD) return;
+    entry->has_lamb_ssa = true;
+    entry->lamb_ssa.sparse_touched_soa += count;
+  }
+
   void Flush() noexcept {
     try {
       struct EntrySnapshot {
@@ -2476,6 +2487,11 @@ void RecordMonomorphicProbeSpecStats(
     const std::shared_ptr<const CompiledModuleHandle>& handle,
     uint64_t count) noexcept {
   JitStatsRegistry::Global().RecordMonomorphicProbeSpec(handle, count);
+}
+void RecordSparseTouchedSoaStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    uint64_t count) noexcept {
+  JitStatsRegistry::Global().RecordSparseTouchedSoa(handle, count);
 }
 #endif
 void FlushJitStatsForTest() noexcept {
