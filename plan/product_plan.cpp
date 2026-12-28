@@ -132,8 +132,9 @@ std::pair<OptSize, OptSize> DefaultUnmatchedRows(JoinKind k, size_t lr,
 }
 
 TableStatistics CrossStats(const TableStatistics& l, const TableStatistics& r) {
-  TableStatistics ans(l * r.Rows());
-  ans.Concat(r * l.Rows());
+  const size_t out_rows = SatMul(l.LiveRows(), r.LiveRows());
+  TableStatistics ans = l.ScaleCardinality(out_rows, /*is_subset=*/false);
+  ans.Concat(r.ScaleCardinality(out_rows, /*is_subset=*/false));
   ans.ClearLayoutProofs();
   return ans;
 }

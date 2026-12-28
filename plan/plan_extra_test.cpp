@@ -1427,6 +1427,38 @@ TEST(PlanExtraTest, DistinctPlanOnlyForwardsSpillPreservedChildOrdering) {
   EXPECT_TRUE(distinct_over_col.IsOrderedBy({col_a}, {true}));
 }
 
+TEST(PlanExtraTest, CrossStatsScaleBothInputsToLiveProduct) {
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc("r", {Column("k", ValueType::kInt64)});
+  Table lt(lsc, 1), rt(rsc, 2);
+  TableStatistics lst(lsc), rst(rsc);
+  lst.Assign(900, {plan_detail::MakeUniformIntRangeStats(1, 900, 900, 0)});
+  lst.SetModificationCount(100);
+  rst.Assign(0, {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {},
+                                           {}, {}, 0.0)});
+  rst.SetModificationCount(10);
+  const Plan l = std::make_shared<FullScanPlan>(lt, lst);
+  const Plan r = std::make_shared<FullScanPlan>(rt, rst);
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k")),
+                          BinaryOperation::kAdd,
+                          ColumnValueExp(ColumnName("r", "k"))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{10})));
+
+  const auto cross = std::make_shared<ProductPlan>(l, r);
+  const ProductPlan reversed(r, l);
+  const SelectionPlan filtered(cross, pred);
+
+  EXPECT_EQ(cross->GetStats().Rows(), 10000U);
+  EXPECT_EQ(cross->GetStats().LiveRows(), cross->EmitRowCount());
+  EXPECT_EQ(cross->GetStats().Column(0).NonNullCount(), 10000U);
+  EXPECT_FALSE(cross->GetStats().Column(1).IsMeasured());
+  EXPECT_EQ(reversed.GetStats().Rows(), 10000U);
+  EXPECT_FALSE(reversed.GetStats().Column(0).IsMeasured());
+  EXPECT_EQ(reversed.GetStats().Column(1).NonNullCount(), 10000U);
+  EXPECT_GT(filtered.EmitRowCount(), 0U);
+}
+
 TEST(PlanExtraTest, JoinedStatsIgnoresEmptyAnalyzeAfterInserts) {
   const Schema lsc("l", {Column("k", ValueType::kInt64)});
   const Schema rsc(
