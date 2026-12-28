@@ -3511,12 +3511,18 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
       }
       if (!rp.max_1_row && !lp.max_1_row) {
         constexpr size_t kMaxCrossJoinCks = 16;
+        const auto all_qualified = [](const StrSet& ck) {
+          return rg::all_of(ck, [](const std::string& col) {
+            return col.find('.') != std::string::npos;
+          });
+        };
         for (const StrSet& lck : lp.candidate_keys) {
-          if (lck.empty() || props.candidate_keys.size() >= kMaxCrossJoinCks) {
+          if (lck.empty() || !all_qualified(lck) ||
+              props.candidate_keys.size() >= kMaxCrossJoinCks) {
             continue;
           }
           for (const StrSet& rck : rp.candidate_keys) {
-            if (rck.empty()) {
+            if (rck.empty() || !all_qualified(rck)) {
               continue;
             }
             if (props.candidate_keys.size() >= kMaxCrossJoinCks) {
@@ -3524,6 +3530,9 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
             }
             StrSet combined = lck;
             combined.insert(rck.begin(), rck.end());
+            if (combined.size() != lck.size() + rck.size()) {
+              continue;
+            }
             push_ck(std::move(combined));
           }
         }

@@ -7835,4 +7835,69 @@ TEST(CascadesTest, SyntheticAggAliasCollisionAcrossGroupsFailsClosed) {
   }
 }
 
+TEST(CascadesTest, CrossJoinSkipsUnqualifiedAndOverlappingCandidateKeys) {
+  const Schema lsc("l", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey))});
+  const Schema rsc("r", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey))});
+
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+
+  const GroupId gl_agg = m.EnsureDerivedGroup({"l"}, "agg_l_k");
+  ASSERT_TRUE(m.AddExpression(
+      gl_agg, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gl},
+                  .target_list = {NamedExpression(
+                      "k", ColumnValueExp(ColumnName("l", "id")))},
+                  .grouping_sets = {ColumnValueExp(ColumnName("l", "id"))}}));
+  const GroupId gr_agg = m.EnsureDerivedGroup({"r"}, "agg_r_k");
+  ASSERT_TRUE(m.AddExpression(
+      gr_agg, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gr},
+                  .target_list = {NamedExpression(
+                      "k", ColumnValueExp(ColumnName("r", "id")))},
+                  .grouping_sets = {ColumnValueExp(ColumnName("r", "id"))}}));
+  ASSERT_TRUE(m.Get(gl_agg).logical_properties.IsUniqueOn({"k"}));
+  ASSERT_TRUE(m.Get(gr_agg).logical_properties.IsUniqueOn({"k"}));
+
+  const GroupId g_both_unqual = m.EnsureDerivedGroup({"l", "r"}, "x_unqual");
+  ASSERT_TRUE(m.AddExpression(
+      g_both_unqual, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                       .children = {gl_agg, gr_agg}}));
+  EXPECT_TRUE(m.Get(g_both_unqual).logical_properties.candidate_keys.empty());
+  EXPECT_FALSE(m.Get(g_both_unqual).logical_properties.IsUniqueOn({"k"}));
+
+  const GroupId g_one_unqual = m.EnsureDerivedGroup({"l", "r"}, "x_mixed");
+  ASSERT_TRUE(m.AddExpression(
+      g_one_unqual, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                      .children = {gl, gr_agg}}));
+  EXPECT_TRUE(m.Get(g_one_unqual).logical_properties.candidate_keys.empty());
+
+  LogicalProperties left_ov;
+  left_ov.candidate_keys.push_back({"l.id"});
+  LogicalProperties right_ov;
+  right_ov.candidate_keys.push_back({"l.id"});
+  const std::vector<std::string> l_rels{"l"};
+  const std::vector<std::string> lr_rels{"l", "r"};
+  const LogicalProperties p_overlap = DeriveNodeLogicalProperties(
+      m, lr_rels, Expression{},
+      LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                        .children = {gl, gr}},
+      {LogicalChildView{.props = &left_ov, .relations = &l_rels},
+       LogicalChildView{.props = &right_ov, .relations = &l_rels}});
+  EXPECT_TRUE(p_overlap.candidate_keys.empty());
+
+  const GroupId g_ok = m.EnsureDerivedGroup({"l", "r"}, "x_ok");
+  ASSERT_TRUE(m.AddExpression(
+      g_ok, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                              .children = {gl, gr}}));
+  EXPECT_TRUE(m.Get(g_ok).logical_properties.IsUniqueOn({"l.id", "r.id"}));
+}
+
 }  // namespace tinylamb::cascades
