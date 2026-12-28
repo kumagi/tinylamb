@@ -3814,6 +3814,48 @@ class PostgresServer::Impl {
     return true;
   }
 
+  static bool HasOpenPortalStream(const Client& c) {
+    return std::ranges::any_of(
+        c.portals, [](const auto& kv) { return kv.second.stream != nullptr; });
+  }
+
+  static bool RemainingFramesEndInSyncWithoutExec(
+      const std::vector<ExtendedFrame>& frames, size_t next_idx) {
+    for (size_t j = next_idx; j < frames.size(); ++j) {
+      if (frames[j].type == 'S') {
+        return frames[j].payload.empty();
+      }
+      if (frames[j].type != 'C') {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  static bool RemainingInputEndsInSyncWithoutExec(std::string_view remaining,
+                                                  uint32_t max_message_bytes) {
+    size_t pos = 0;
+    while (pos + 5 <= remaining.size()) {
+      const StatusOr<uint32_t> lf = pgwire::ReadUint32(remaining, pos + 1);
+      if (!lf.HasValue() || lf.Value() < 4 || lf.Value() > max_message_bytes) {
+        return false;
+      }
+      const size_t total = static_cast<size_t>(lf.Value()) + 1;
+      if (remaining.size() - pos < total) {
+        return false;
+      }
+      const char ftype = remaining[pos];
+      if (ftype == 'S') {
+        return lf.Value() == 4;
+      }
+      if (ftype != 'C') {
+        return false;
+      }
+      pos += total;
+    }
+    return false;
+  }
+
   void ProcessInput(Client& client) {
     // Advance `consumed` instead of erase(0, total) per message to avoid O(N^2)
     // backlog memmoves.
@@ -3906,7 +3948,11 @@ class PostgresServer::Impl {
           HandleDescribeMessage(client, payload);
           break;
         case 'E':
-          HandleExecuteMessage(client, payload);
+          HandleExecuteMessage(
+              client, payload, false, nullptr, nullptr, nullptr,
+              RemainingInputEndsInSyncWithoutExec(
+                  std::string_view(client.input).substr(consumed),
+                  options_.max_message_bytes));
           break;
         case 'C':
           HandleCloseMessage(client, payload);
@@ -5945,7 +5991,8 @@ class PostgresServer::Impl {
                             bool in_worker = false,
                             SqlEngine* pooled_engine = nullptr,
                             ReplySocket* cancel_socket = nullptr,
-                            bool* cancelled_out = nullptr) {
+                            bool* cancelled_out = nullptr,
+                            bool allow_read_only_implicit = false) {
     pgwire::ExecuteMessage msg;
     if (!ParseExt(c, payload, pgwire::ParseExecuteMessage, &msg)) {
       return;
@@ -6061,9 +6108,18 @@ class PostgresServer::Impl {
     TxCtx* ctx = c.transaction.get();
     if (ctx == nullptr) {
       if (c.ext_txn == nullptr) {
+        // Use a read-only implicit transaction only when Sync is already
+        // buffered immediately after Execute (allowing only Close frames in
+        // between) and no explicit block, DDL, temp state, max_rows fetch, or
+        // open portal can follow with a write before Sync.
+        const bool use_read_only =
+            c.sess_ro ||
+            (allow_read_only_implicit && c.tx_st == 'I' && !c.blk_ddl &&
+             !c.ext_ddl && !c.has_temp && msg.max_rows == 0 &&
+             !HasOpenPortalStream(c) && IsReadOnly(split.Value()));
         c.ext_txn = std::make_unique<TxCtx>(
-            c.sess_ro ? database_->BeginReadOnlyContext()
-                      : database_->BeginContext());
+            use_read_only ? database_->BeginReadOnlyContext()
+                          : database_->BeginContext());
       }
       ctx = c.ext_txn.get();
     }
@@ -7864,8 +7920,10 @@ class PostgresServer::Impl {
           HandleDescribeMessage(session, f.payload, true, pooled_engine,
                                 cancel_socket, worker_cancelled);
         } else if (f.type == 'E') {
-          HandleExecuteMessage(session, f.payload, true, pooled_engine,
-                               cancel_socket, worker_cancelled);
+          HandleExecuteMessage(
+              session, f.payload, true, pooled_engine, cancel_socket,
+              worker_cancelled,
+              RemainingFramesEndInSyncWithoutExec(frames, i + 1));
         } else if (f.type == 'C') {
           HandleCloseMessage(session, f.payload);
         }
