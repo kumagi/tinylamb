@@ -19,7 +19,10 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "query/googlesql_ast.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/logical_plan_builder.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
@@ -133,6 +136,37 @@ class LogicalSubqueryEntryTest : public ::testing::Test {
       }
     }
     return out;
+  }
+
+  std::vector<std::string> ColumnNames() const {
+    return engine_->ResultColumnNames();
+  }
+
+  StatusOr<Plan> TryLowerLogical(const std::string& sql) {
+    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+    if (!parsed.ok) {
+      return StatusError(StatusCode::kInvalidArgument, parsed.error);
+    }
+    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+    if (!ast.HasValue()) {
+      return ast.GetStatus();
+    }
+    auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
+    if (!visited.HasValue()) {
+      return visited.GetStatus();
+    }
+    auto stmt = std::move(visited).MoveValue();
+    if (stmt == nullptr || stmt->Type() != StatementType::kSelect) {
+      return StatusError(StatusCode::kInvalidArgument, "not a SELECT");
+    }
+    return TryOptimizeLogicalSelect(static_cast<const SelectStatement&>(*stmt),
+                                    db_.get(), nullptr, *ctx_,
+                                    OptimizerOptions::Default());
+  }
+
+  bool LowersViaLogicalPlanBuilder(const std::string& sql) {
+    auto plan_or = TryLowerLogical(sql);
+    return plan_or.HasValue() && plan_or.Value() != nullptr;
   }
 
   // True when the plan carries no per-row QueryExpression or HighIR call
@@ -1039,6 +1073,92 @@ TEST_F(LogicalSubqueryEntryTest, ShortCircuitInSubqueryGuardsThrowingLhs) {
   EXPECT_NE(ErrorOf("SELECT id FROM sc_o WHERE x = 1 OR "
                     "(1 / x) < ALL (SELECT v FROM sc_r)")
                 .find("division by zero"),
+            std::string::npos);
+}
+
+TEST_F(LogicalSubqueryEntryTest, FromLessSelectLowersViaDummyScan) {
+  for (const std::string& sql : {
+           "SELECT 1",
+           "SELECT 1 + 2 AS x",
+           "SELECT 1 WHERE false",
+           "SELECT 1 WHERE true",
+           "SELECT (SELECT k FROM o WHERE id = 1)",
+           "SELECT (SELECT 1)",
+           "SELECT id, (SELECT o.k + 1) FROM o ORDER BY id",
+           "SELECT 1 UNION ALL SELECT 2",
+           "SELECT 1 AS x UNION SELECT 1 AS x",
+           "SELECT COUNT(*)",
+           "SELECT COUNT(*) WHERE false",
+           "SELECT 1 GROUP BY 1",
+           "SELECT COUNT(*) HAVING COUNT(*) = 1",
+           "SELECT COUNT(*) HAVING COUNT(*) = 0",
+           "SELECT 1 AS x ORDER BY x",
+           "SELECT 1 LIMIT 1",
+           "SELECT 1 LIMIT 0",
+           "SELECT 1 LIMIT 1 OFFSET 1",
+           "WITH c AS (SELECT 10 AS x) SELECT x + 5 FROM c",
+       }) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows("SELECT 1"), "1");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Rows("SELECT 2"), "2");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"2"}));
+  EXPECT_EQ(Rows("SELECT 1"), "1");
+  EXPECT_EQ(Rows("SELECT 1 + 2 AS x"), "3");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"x"}));
+  EXPECT_EQ(Rows("SELECT 10 + 20 AS x"), "30");
+  EXPECT_EQ(Rows("SELECT 1 WHERE false"), "");
+  EXPECT_EQ(Rows("SELECT 1 WHERE true"), "1");
+  EXPECT_EQ(Rows("SELECT (SELECT k FROM o WHERE id = 1)"), "10");
+  EXPECT_EQ(Rows("SELECT (SELECT 1)"), "1");
+  EXPECT_EQ(Rows("SELECT (SELECT 1 WHERE false)"), "NULL");
+  EXPECT_EQ(Rows("SELECT id, (SELECT o.k + 1) FROM o ORDER BY id"),
+            "1|11;2|21;3|31;4|NULL");
+  EXPECT_EQ(Rows("SELECT 1 UNION ALL SELECT 2"), "1;2");
+  EXPECT_EQ(Rows("SELECT 1 AS x UNION SELECT 1 AS x"), "1");
+  EXPECT_EQ(Rows("SELECT COUNT(*)"), "1");
+  EXPECT_EQ(Rows("SELECT COUNT(*) WHERE false"), "0");
+  EXPECT_EQ(Rows("SELECT 1 GROUP BY 1"), "1");
+  EXPECT_EQ(Rows("SELECT COUNT(*) HAVING COUNT(*) = 1"), "1");
+  EXPECT_EQ(Rows("SELECT COUNT(*) HAVING COUNT(*) = 0"), "");
+  EXPECT_EQ(Rows("SELECT 1 AS x ORDER BY x"), "1");
+  EXPECT_EQ(Rows("SELECT 1 LIMIT 1"), "1");
+  EXPECT_EQ(Rows("SELECT 1 LIMIT 0"), "");
+  EXPECT_EQ(Rows("SELECT 1 LIMIT 1 OFFSET 1"), "");
+  EXPECT_EQ(Rows("WITH c AS (SELECT 10 AS x) SELECT x + 5 FROM c"), "15");
+
+  const std::string plan = Explain("SELECT 1");
+  EXPECT_NE(plan.find("DummyScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("__tinylamb_dual"), std::string::npos) << plan;
+
+  EXPECT_NE(ErrorOf("SELECT *").find("FROM"), std::string::npos);
+  EXPECT_FALSE(ErrorOf("SELECT 1 WHERE no_such_col = 1").empty());
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder("SELECT *"));
+
+  // Narrow FROM-less sub-cases that fail closed to preserve unowned
+  // SqlEngine / ResolveType / collation-conflict semantics.
+  EXPECT_FALSE(
+      LowersViaLogicalPlanBuilder("SELECT AS VALUE 10 UNION ALL SELECT 20"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT 99 AS x UNION ALL SELECT STRUCT(1.5 AS d).d"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT DATE('1984-08-02') AS d UNION ALL SELECT DATE('2000-01-01')"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder("SELECT CAST(1 AS INT32) AS i"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT CAST(1 AS INT32) AS i UNION ALL SELECT 2"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT COLLATE('a', 'binary') IN (SELECT COLLATE('A', 'und:ci'))"));
+  EXPECT_EQ(Rows("SELECT 99 AS x UNION ALL SELECT STRUCT(1.5 AS d).d "
+                 "ORDER BY 1"),
+            "1.5;99");
+  EXPECT_EQ(Rows("SELECT DATE('1984-08-02') AS d UNION ALL "
+                 "SELECT DATE('2000-01-01') ORDER BY 1"),
+            "1984-08-02;2000-01-01");
+  EXPECT_NE(ErrorOf("SELECT COLLATE('a', 'binary') IN "
+                    "(SELECT COLLATE('A', 'und:ci'))")
+                .find("Collation conflict"),
             std::string::npos);
 }
 

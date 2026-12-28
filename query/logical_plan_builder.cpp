@@ -17,10 +17,12 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/function_registry.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
@@ -1008,6 +1010,8 @@ bool IsProvenAtMostOneRow(
     const normalize::LogicalNode& node) {  // NOLINT(misc-no-recursion)
   const auto& e = node.expr;
   switch (e.operation) {
+    case cascades::LogicalOperator::kDummyScan:
+      return true;
     case cascades::LogicalOperator::kAggregation:
       return e.grouping_sets.empty();
     case cascades::LogicalOperator::kLimit:
@@ -1094,6 +1098,195 @@ Expression QualifyInputExpr(  // NOLINT(misc-no-recursion)
     }
   }
   return changed ? WithExpressionChildren(expr, std::move(kids)) : expr;
+}
+
+bool IsValueTableCallId(ScalarFunctionId id) {
+  switch (id) {
+    case ScalarFunctionId::kInternalValueTableValue:
+    case ScalarFunctionId::kInternalProtoNew:
+    case ScalarFunctionId::kInternalValueTableProto:
+    case ScalarFunctionId::kInternalValueTableProtoExisting:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool SelectHasValueTableCall(const SelectStatement& select) {
+  return std::ranges::any_of(
+      select.SelectList(), [](const NamedExpression& ne) {
+        return ne.expression != nullptr &&
+               select_rewrite_detail::AnyExpressionNode(
+                   ne.expression,
+                   [](const Expression& n) {
+                     return n->Type() == TypeTag::kFunctionCallExp &&
+                            IsValueTableCallId(
+                                n->AsFunctionCallExpression().FuncId());
+                   },
+                   /*descend_query=*/false);
+      });
+}
+
+// Mirrors the explicit branches of FunctionCallExpression's ResolveType
+// (expression/function_call_expression.cpp), excluding dynamic field accessors
+// and the default TT::kVarChar fallthrough (which mis-types e.g. DATE(...)).
+bool HasTrustworthyCustomResolveType(ScalarFunctionId id,
+                                     std::string_view func_name) {
+  switch (id) {
+    case ScalarFunctionId::kDiv:
+    case ScalarFunctionId::kAbs:
+    case ScalarFunctionId::kSign:
+    case ScalarFunctionId::kRound:
+    case ScalarFunctionId::kTrunc:
+    case ScalarFunctionId::kTruncate:
+    case ScalarFunctionId::kCeil:
+    case ScalarFunctionId::kCeiling:
+    case ScalarFunctionId::kFloor:
+    case ScalarFunctionId::kSafeNegate:
+    case ScalarFunctionId::kGreatest:
+    case ScalarFunctionId::kLeast:
+    case ScalarFunctionId::kSafeAdd:
+    case ScalarFunctionId::kSafeSubtract:
+    case ScalarFunctionId::kSafeMultiply:
+    case ScalarFunctionId::kMod:
+    case ScalarFunctionId::kSafeDivide:
+    case ScalarFunctionId::kInternalQuantified:
+    case ScalarFunctionId::kCoalesce:
+    case ScalarFunctionId::kIfnull:
+    case ScalarFunctionId::kNullif:
+    case ScalarFunctionId::kIf:
+    case ScalarFunctionId::kIferror:
+    case ScalarFunctionId::kNulliferror:
+    case ScalarFunctionId::kDateAdd:
+    case ScalarFunctionId::kDateSub:
+    case ScalarFunctionId::kAddMonths:
+    case ScalarFunctionId::kDateTrunc:
+    case ScalarFunctionId::kDateBucket:
+    case ScalarFunctionId::kRegexpExtract:
+    case ScalarFunctionId::kRegexpSubstr:
+    case ScalarFunctionId::kRegexpReplace:
+    case ScalarFunctionId::kReverse:
+    case ScalarFunctionId::kRepeat:
+    case ScalarFunctionId::kReplace:
+    case ScalarFunctionId::kLpad:
+    case ScalarFunctionId::kRpad:
+    case ScalarFunctionId::kSubstr:
+    case ScalarFunctionId::kSubstring:
+    case ScalarFunctionId::kLeft:
+    case ScalarFunctionId::kRight:
+    case ScalarFunctionId::kTrim:
+    case ScalarFunctionId::kLtrim:
+    case ScalarFunctionId::kRtrim:
+    case ScalarFunctionId::kUpper:
+    case ScalarFunctionId::kLower:
+    case ScalarFunctionId::kConcat:
+      return true;
+    default:
+      return func_name.starts_with("unix_");
+  }
+}
+
+// ScalarFunctionEntry::result_kind (expression/function_registry.hpp) defaults
+// to ScalarResultKind::kVarChar when omitted, which mis-types non-string
+// builtins such as DATE, PARSE_DATE, DATETIME_DIFF, MD5, BIT_CAST_TO_INT64,
+// ARRAY_*, JSON_*, and COLLATE. Only functions guaranteed to yield plain
+// STRING (never BYTES/JSON/DATE/INT64/ARRAY/STRUCT/collated) are trusted here.
+bool IsGuaranteedStringScalarFunction(ScalarFunctionId id) {
+  switch (id) {
+    case ScalarFunctionId::kChr:
+    case ScalarFunctionId::kCodePointsToString:
+    case ScalarFunctionId::kCurrentUser:
+    case ScalarFunctionId::kFormat:
+    case ScalarFunctionId::kFormatDate:
+    case ScalarFunctionId::kFormatDatetime:
+    case ScalarFunctionId::kFormatTime:
+    case ScalarFunctionId::kFormatTimestamp:
+    case ScalarFunctionId::kGenerateUuid:
+    case ScalarFunctionId::kInitcap:
+    case ScalarFunctionId::kJsonExtractScalar:
+    case ScalarFunctionId::kJsonType:
+    case ScalarFunctionId::kJsonValue:
+    case ScalarFunctionId::kLaxString:
+    case ScalarFunctionId::kNormalize:
+    case ScalarFunctionId::kNormalizeAndCasefold:
+    case ScalarFunctionId::kSafeConvertBytesToString:
+    case ScalarFunctionId::kSessionUser:
+    case ScalarFunctionId::kSoundex:
+    case ScalarFunctionId::kSplitSubstr:
+    case ScalarFunctionId::kString:
+    case ScalarFunctionId::kToBase32:
+    case ScalarFunctionId::kToBase64:
+    case ScalarFunctionId::kToHex:
+    case ScalarFunctionId::kToJsonString:
+    case ScalarFunctionId::kUser:
+    case ScalarFunctionId::kUtf8Left:
+    case ScalarFunctionId::kUtf8Right:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool HasUntrustedResolveType(const Expression& expr) {
+  if (!expr) {
+    return false;
+  }
+  return select_rewrite_detail::AnyExpressionNode(
+      expr,
+      [](const Expression& n) {
+        const TypeTag nt = n->Type();
+        if (nt == TypeTag::kCastExp) {
+          return !Column::OfRuntimeSqlTypeName(
+                      n->AsCastExpression().TargetTypeName())
+                      .has_value();
+        }
+        if (nt != TypeTag::kFunctionCallExp) {
+          return false;
+        }
+        const auto& fc = n->AsFunctionCallExpression();
+        const ScalarFunctionId id = fc.FuncId();
+        if (IsValueTableCallId(id) || id == ScalarFunctionId::kUnknown ||
+            id == ScalarFunctionId::kGetField ||
+            id == ScalarFunctionId::kInternalGetFieldSafe) {
+          return true;
+        }
+        const ScalarResultKind sk = ScalarFunctionStaticResult(id);
+        if (sk == ScalarResultKind::kVarChar) {
+          return !IsGuaranteedStringScalarFunction(id);
+        }
+        return sk == ScalarResultKind::kCustom &&
+               !HasTrustworthyCustomResolveType(id, fc.FuncName());
+      },
+      /*descend_query=*/false);
+}
+
+// Mirrors EnrichColumnFromExpr (query/sql_engine.cpp) for casts whose declared
+// width/signedness/bool/numeric-kind metadata ProjectionPlan drops. Needed on
+// root FROM-less SELECTs while SqlEngine's derived_plan_out early return
+// (CTAS) skips EnrichColumnFromExpr.
+bool SelectNeedsColumnEnrichment(const SelectStatement& select) {
+  return std::ranges::any_of(
+      select.SelectList(), [](const NamedExpression& ne) {
+        const Expression& expr = ne.expression;
+        if (!expr) {
+          return false;
+        }
+        if (expr->Type() == TypeTag::kFunctionCallExp) {
+          const ScalarFunctionId id = expr->AsFunctionCallExpression().FuncId();
+          return id == ScalarFunctionId::kInternalCastVector ||
+                 id == ScalarFunctionId::kInternalSafeCastVector;
+        }
+        if (expr->Type() != TypeTag::kCastExp) {
+          return false;
+        }
+        const std::string target =
+            AsciiToUpper(expr->AsCastExpression().TargetTypeName());
+        return target == "INT8" || target == "TINYINT" || target == "INT16" ||
+               target == "SMALLINT" || target == "INT32" || target == "UINT8" ||
+               target == "UINT16" || target == "UINT32" || target == "UINT64" ||
+               target == "BOOL" || target == "BOOLEAN" ||
+               target == "BIGNUMERIC" || target == "NUMERIC";
+      });
 }
 
 bool PureExistsProjection(const normalize::LogicalNode& node) {
@@ -1233,6 +1426,7 @@ struct LowerSelectOptions {
   bool require_agg_and_window{false};
   bool is_root{false};
   bool compute_output_schema{false};
+  bool in_setop_branch{false};
   const std::unordered_map<std::string, Plan>* derived_plans{nullptr};
   const OuterScopeFrames* outer_frames{nullptr};
 };
@@ -1502,6 +1696,18 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (terms.size() < 2 || pair_kinds.size() + 1 != terms.size()) {
       return Status::kNotImplemented;
     }
+    if (lopts.is_root) {
+      const SelectStatement* head = terms[0];
+      while (head != nullptr && head->GetSetOperationTree() != nullptr &&
+             head->GetSetOperationTree()->grouped &&
+             head->GetSetOperationTree()->first != nullptr) {
+        head = head->GetSetOperationTree()->first.get();
+      }
+      if (head != nullptr && head->Sources().empty() &&
+          SelectNeedsColumnEnrichment(*head)) {
+        return Status::kNotImplemented;
+      }
+    }
     bool all_union = true;
     for (size_t i = 0; i < pair_kinds.size(); ++i) {
       if (pair_kinds[i] != SetOperationKind::kUnionAll &&
@@ -1525,6 +1731,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     br_opts.allow_distinct_agg = lopts.allow_distinct_agg;
     br_opts.allow_subquery = lopts.allow_subquery;
     br_opts.compute_output_schema = true;
+    br_opts.in_setop_branch = true;
 
     std::vector<LoweredSelect> branches;
     branches.reserve(terms.size());
@@ -1700,7 +1907,17 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     return out;
   }
 
-  if (select.Sources().empty() || select.SelectList().empty()) {
+  if (select.SelectList().empty()) {
+    return Status::kNotImplemented;
+  }
+  if (SelectHasValueTableCall(select)) {
+    return Status::kNotImplemented;
+  }
+  if (lopts.is_root && select.Sources().empty() &&
+      (SelectNeedsColumnEnrichment(select) ||
+       std::ranges::any_of(select.SelectList(), [](const NamedExpression& ne) {
+         return HasUntrustedResolveType(ne.expression);
+       }))) {
     return Status::kNotImplemented;
   }
   if (select.Having() && ExprContainsWindow(select.Having())) {
@@ -2532,6 +2749,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     i = run_end;
   }
+  if (current == nullptr) {
+    current = builder.DummyScan();
+  }
 
   std::vector<Expression> remaining_where;
   std::vector<Expression> deferred_unsafe_where;
@@ -2927,6 +3147,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                  : ref;
     }
     if (qe.Test() != nullptr) {
+      // Lowering IN/ANY/ALL to `test op __sq_n` turns the subquery's output
+      // into an implicit column reference, so EncodeBinaryCollationOverride
+      // would let an explicit COLLATE() on `test` override an explicit
+      // COLLATE() from the subquery instead of raising a collation conflict.
+      if (HasExplicitCollation(qualified_test.get())) {
+        return Status::kNotImplemented;
+      }
       BinaryOperation cmp_op = qe.Op();
       bool negate_result = qe.Negated();
       bool wrap_inner_not = false;
@@ -4487,6 +4714,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       if (raw_sc.ColumnCount() != visible_columns) {
         return Status::kNotImplemented;
       }
+      if (select.Sources().empty() || lopts.in_setop_branch) {
+        for (size_t i = 0; i < visible_columns; ++i) {
+          if (HasUntrustedResolveType(proj_items[i].expression)) {
+            return Status::kNotImplemented;
+          }
+        }
+      }
       inferred_out_schema = StripSchemaQualifiers(raw_sc, orig_out_names);
     }
   }
@@ -4640,6 +4874,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       const Schema& raw_sc = probe->GetSchema();
       if (raw_sc.ColumnCount() != visible_columns) {
         return Status::kNotImplemented;
+      }
+      if (select.Sources().empty() || lopts.in_setop_branch) {
+        for (size_t i = 0; i < visible_columns; ++i) {
+          if (HasUntrustedResolveType(proj_items[i].expression)) {
+            return Status::kNotImplemented;
+          }
+        }
       }
       inferred_out_schema = StripSchemaQualifiers(raw_sc, orig_out_names);
     }
