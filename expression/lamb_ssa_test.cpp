@@ -3994,5 +3994,276 @@ TEST(LambSsaTest, E7aConstSliceValidationAndHelperShift) {
   EXPECT_TRUE(VerifyLambSsa(std::move(sel_b).Finish()).ok());
 }
 
+TEST(LambSsaTest, L8aCallerSuppliedScratchArenaZeroAllocaFailClosedAndParity) {
+  auto make_gather = [](std::string name, uint32_t cap, bool use_arena,
+                        bool pass_ro_alias = false,
+                        bool pass_mismatch_alias = false,
+                        bool set_bad_base = false, bool meta_no_base = false,
+                        bool dup_base_gvn = false, bool add_unswitch = false) {
+    LambSsaBuilder b(std::move(name), SsaType::I64(), "l8a");
+    const uint8_t a_idx = b.AddAliasDomain("idx", /*readonly=*/true);
+    const uint8_t a_tbl = b.AddAliasDomain("tbl", /*readonly=*/true);
+    const uint8_t a_scr = b.AddAliasDomain("scr", /*readonly=*/false);
+    const uint8_t a_other = b.AddAliasDomain("other", /*readonly=*/false);
+    const SsaValueId p_idx = b.AddParam(SsaParam{.name = "idx",
+                                                 .type = SsaType::Ptr(a_idx),
+                                                 .noalias = true,
+                                                 .readonly = true});
+    const SsaValueId p_tbl = b.AddParam(SsaParam{.name = "tbl",
+                                                 .type = SsaType::Ptr(a_tbl),
+                                                 .noalias = true,
+                                                 .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId p_scr = b.AddParam(
+        SsaParam{.name = "scr", .type = SsaType::Ptr(a_scr), .noalias = true});
+    const SsaValueId p_flag =
+        b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool()});
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId base_dup =
+        dup_base_gvn ? b.Gep(p_scr, z, 1) : kInvalidSsaValue;
+    const SsaValueId base_use = dup_base_gvn ? base_dup : p_scr;
+
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "l8a_lp", z, p_n,
+                          std::array{z}, 1);
+    const SsaValueId k = b.LoadAt(p_idx, lp.iv, SsaType::I64());
+    const SsaValueId h = b.HashInt64(k);
+    const SsaValueId slot = b.And(h, b.ConstI64(1023));
+    const SsaValueId val = b.LoadAt(p_tbl, slot, SsaType::I64());
+    SsaValueId add_v = val;
+    if (add_unswitch) {
+      auto ih = b.BeginIf("l8a_sw", p_flag, std::array{SsaType::I64()});
+      b.BeginElse(ih, std::array{b.Add(val, b.ConstI64(1))});
+      add_v = b.EndIf(ih, std::array{val})[0];
+    }
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], add_v)});
+    b.Return(out[0]);
+    if (use_arena) {
+      auto& reg = b.Program().regions[lp.region];
+      reg.amac_scratch_base = set_bad_base ? p_n : base_use;
+      reg.amac_scratch_capacity = cap;
+      reg.amac_scratch_alias =
+          pass_ro_alias ? a_tbl : (pass_mismatch_alias ? a_other : a_scr);
+    } else if (meta_no_base) {
+      auto& reg = b.Program().regions[lp.region];
+      reg.amac_scratch_capacity = cap;
+    }
+    return std::move(b).Finish();
+  };
+
+  EXPECT_FALSE(VerifyLambSsa(make_gather("ro", 4096U, true, true)).ok());
+  EXPECT_FALSE(VerifyLambSsa(make_gather("mm", 4096U, true, false, true)).ok());
+  EXPECT_FALSE(
+      VerifyLambSsa(make_gather("nb", 4096U, true, false, false, true)).ok());
+  EXPECT_FALSE(VerifyLambSsa(make_gather("no_base", 64U, false, false, false,
+                                         false, true))
+                   .ok());
+
+#ifdef TINYLAMB_HAS_LLVM
+  auto make_chain = [](std::string name, uint32_t cap, bool use_arena) {
+    LambSsaBuilder b(std::move(name), SsaType::I64(), "l8a_c");
+    const uint8_t a_head = b.AddAliasDomain("head", /*readonly=*/true);
+    const uint8_t a_nkey = b.AddAliasDomain("nkey", /*readonly=*/true);
+    const uint8_t a_nnext = b.AddAliasDomain("nnext", /*readonly=*/true);
+    const uint8_t a_scr = b.AddAliasDomain("scr", /*readonly=*/false);
+    const SsaValueId p_head = b.AddParam(SsaParam{.name = "head",
+                                                  .type = SsaType::Ptr(a_head),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_nkey = b.AddParam(SsaParam{.name = "nkey",
+                                                  .type = SsaType::Ptr(a_nkey),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_nnext =
+        b.AddParam(SsaParam{.name = "nnext",
+                            .type = SsaType::Ptr(a_nnext),
+                            .noalias = true,
+                            .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId p_scr = b.AddParam(
+        SsaParam{.name = "scr", .type = SsaType::Ptr(a_scr), .noalias = true});
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId z32 = b.ConstI(SsaType::U32(), 0);
+    const SsaValueId end32 = b.ConstI(SsaType::U32(), UINT32_MAX);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "ch", z, p_n, std::array{z}, 1);
+    const SsaValueId head32 = b.LoadAt(p_head, lp.iv, SsaType::U32());
+    auto wh = b.BeginWhile("cw", std::array{head32});
+    const SsaValueId cur32 = wh.carried[0];
+    const SsaValueId is_end = b.ICmp(SsaCmpPred::kEq, cur32, end32);
+    const SsaValueId safe64 =
+        b.ZExt(b.Select(is_end, z32, cur32), SsaType::I64());
+    const SsaValueId ckey = b.LoadAt(p_nkey, safe64, SsaType::I64());
+    b.SetInstLocality(ckey, SsaMemLocality::kChained);
+    const SsaValueId is_hit = b.ICmp(SsaCmpPred::kEq, ckey, lp.iv);
+    b.BreakIf(b.Or(is_end, is_hit), std::array{cur32});
+    const SsaValueId nxt32 = b.LoadAt(p_nnext, safe64, SsaType::U32());
+    const auto wo = b.EndLoop(wh, std::array{nxt32});
+    const auto out = b.EndLoop(
+        lp, std::array{b.Add(lp.carried[0], b.ZExt(wo[0], SsaType::I64()))});
+    b.Return(out[0]);
+    if (use_arena) {
+      auto& reg = b.Program().regions[lp.region];
+      reg.amac_scratch_base = p_scr;
+      reg.amac_scratch_capacity = cap;
+      reg.amac_scratch_alias = a_scr;
+    }
+    return std::move(b).Finish();
+  };
+#endif
+
+  LambSsaOptOptions opts;
+  opts.target_vec_lanes_64 = 4;
+  opts.allow_stack_scratch = false;
+  opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+
+  // Fail closed on insufficient capacity (leaves IR unmutated).
+  LambSsaProgram small_p = make_gather("l8a_small", 64U, true);
+  const auto small_before = small_p.insts.size();
+  const auto small_st = OptimizeLambSsa(small_p, opts);
+  ASSERT_TRUE(small_st.HasValue()) << small_st.GetStatus().GetMessage();
+  EXPECT_EQ(small_st.Value().amac_loops_lowered, 0U);
+  for (const auto& r : small_p.regions) {
+    EXPECT_NE(r.kind, SsaRegionKind::kLoopStateMachine);
+  }
+  for (const auto& in : small_p.insts) {
+    EXPECT_NE(in.op, SsaOp::kAllocaScratch);
+  }
+  EXPECT_EQ(small_p.insts.size(), small_before);
+
+  // Sufficient arena emits 0 kAllocaScratch and non-overlapping 64B-aligned
+  // kGep slices, including across GVN-remapped base and unswitch clones.
+  LambSsaProgram ok_p = make_gather("l8a_ok", 4096U, true, false, false, false,
+                                    false, true, true);
+  const auto ok_st = OptimizeLambSsa(ok_p, opts);
+  ASSERT_TRUE(ok_st.HasValue()) << ok_st.GetStatus().GetMessage();
+  EXPECT_GE(ok_st.Value().amac_loops_lowered, 1U);
+  size_t gep_count = 0;
+  std::vector<int64_t> slice_offs;
+  for (const auto& reg : ok_p.regions) {
+    for (const SsaInstId id : reg.insts) {
+      const auto& in = ok_p.insts[id];
+      EXPECT_NE(in.op, SsaOp::kAllocaScratch);
+      if (in.op == SsaOp::kGep && in.imm == 1 &&
+          in.type.kind == SsaScalarKind::kPtr) {
+        // Skip the caller's own `base_dup = Gep(p_scr, 0, 1)` setup node.
+        const SsaValueId base_id = ok_p.Operand(id, 0U);
+        if (ok_p.insts[base_id].op == SsaOp::kArg) continue;
+        const SsaValueId off_id = ok_p.Operand(id, 1U);
+        if (ok_p.insts[off_id].op == SsaOp::kConstInt) {
+          const int64_t off = ok_p.insts[off_id].imm;
+          EXPECT_EQ(off % 64, 0);
+          EXPECT_LT(off, 4096);
+          slice_offs.push_back(off);
+          ++gep_count;
+        }
+      }
+    }
+  }
+  EXPECT_GE(gep_count, 2U);
+  std::ranges::sort(slice_offs);
+  for (size_t i = 1; i < slice_offs.size(); ++i) {
+    EXPECT_GE(slice_offs[i] - slice_offs[i - 1], 64)
+        << "i=" << i << " prev=" << slice_offs[i - 1]
+        << " cur=" << slice_offs[i] << "\n"
+        << ExplainLambSsa(ok_p);
+  }
+
+  // JIT parity vs stack-allocated AMAC ring and Tier D (counted + while-chain).
+#ifdef TINYLAMB_HAS_LLVM
+  SsaIrDumpCapture cap;
+  using GatherFn =
+      int64_t (*)(const int64_t*, const int64_t*, int64_t, uint8_t*, bool);
+  using ChainFn = int64_t (*)(const uint32_t*, const int64_t*, const uint32_t*,
+                              int64_t, uint8_t*);
+
+  LambSsaOptOptions stack_opts = opts;
+  stack_opts.allow_stack_scratch = true;
+  stack_opts.enable_micro_buffer = false;
+  LambSsaOptOptions stack_amac_opts = opts;
+  stack_amac_opts.allow_stack_scratch = true;
+
+  auto g_arena_mod = CompileLambSsaModule(make_gather("l8a_g_ar", 4096U, true),
+                                          jit_detail::JitCompileTier::kTierA,
+                                          "l8a_g_ar", opts);
+  auto g_stack_mod = CompileLambSsaModule(make_gather("l8a_g_st", 0U, false),
+                                          jit_detail::JitCompileTier::kTierA,
+                                          "l8a_g_st", stack_amac_opts);
+  auto g_d_mod = CompileLambSsaModule(make_gather("l8a_g_d", 0U, false),
+                                      jit_detail::JitCompileTier::kTierD,
+                                      "l8a_g_d", stack_opts);
+  ASSERT_TRUE(g_arena_mod.Valid());
+  ASSERT_TRUE(g_stack_mod.Valid());
+  ASSERT_TRUE(g_d_mod.Valid());
+  const std::string g_ll = cap.ReadSingleLl("l8a_g_ar");
+  EXPECT_EQ(g_ll.find(" alloca "), std::string::npos);
+  EXPECT_NE(g_ll.find("!\"tinylamb.l25.amac\""), std::string::npos);
+
+  auto c_arena_mod = CompileLambSsaModule(make_chain("l8a_c_ar", 4096U, true),
+                                          jit_detail::JitCompileTier::kTierA,
+                                          "l8a_c_ar", opts);
+  auto c_stack_mod = CompileLambSsaModule(make_chain("l8a_c_st", 0U, false),
+                                          jit_detail::JitCompileTier::kTierA,
+                                          "l8a_c_st", stack_amac_opts);
+  auto c_d_mod = CompileLambSsaModule(make_chain("l8a_c_d", 0U, false),
+                                      jit_detail::JitCompileTier::kTierD,
+                                      "l8a_c_d", stack_opts);
+  ASSERT_TRUE(c_arena_mod.Valid());
+  ASSERT_TRUE(c_stack_mod.Valid());
+  ASSERT_TRUE(c_d_mod.Valid());
+  const std::string c_ll = cap.ReadSingleLl("l8a_c_ar");
+  EXPECT_EQ(c_ll.find(" alloca "), std::string::npos);
+  EXPECT_NE(c_ll.find("!\"tinylamb.l25.amac\""), std::string::npos);
+
+  std::vector<int64_t> idx(200), tbl(1024);
+  for (size_t i = 0; i < idx.size(); ++i)
+    idx[i] = static_cast<int64_t>(i * 7 + 3);
+  for (size_t i = 0; i < tbl.size(); ++i)
+    tbl[i] = static_cast<int64_t>(i * 13 - 5);
+  alignas(64) std::array<uint8_t, 4096> scratch{};
+  auto gf_ar = reinterpret_cast<GatherFn>(g_arena_mod.Address("l8a_g_ar"));
+  auto gf_st = reinterpret_cast<GatherFn>(g_stack_mod.Address("l8a_g_st"));
+  auto gf_d = reinterpret_cast<GatherFn>(g_d_mod.Address("l8a_g_d"));
+  const int64_t want_g =
+      gf_d(idx.data(), tbl.data(), static_cast<int64_t>(idx.size()),
+           scratch.data(), false);
+  EXPECT_EQ(gf_ar(idx.data(), tbl.data(), static_cast<int64_t>(idx.size()),
+                  scratch.data(), false),
+            want_g);
+  EXPECT_EQ(gf_st(idx.data(), tbl.data(), static_cast<int64_t>(idx.size()),
+                  scratch.data(), false),
+            want_g);
+
+  constexpr int64_t kChainN = 64;
+  std::vector<uint32_t> heads(kChainN, UINT32_MAX);
+  std::vector<int64_t> nkeys;
+  std::vector<uint32_t> nnext;
+  for (int64_t i = 0; i < kChainN; ++i) {
+    uint32_t prev = UINT32_MAX;
+    const int64_t len = (i % 5 == 0) ? 0 : (i % 4) + 1;
+    for (int64_t step = 0; step < len; ++step) {
+      const auto id = static_cast<uint32_t>(nkeys.size());
+      nkeys.push_back(step + 1 == len ? i : i + 1000 + step);
+      nnext.push_back(prev);
+      prev = id;
+    }
+    heads[static_cast<size_t>(i)] = prev;
+  }
+  scratch.fill(0xAA);
+  auto cf_ar = reinterpret_cast<ChainFn>(c_arena_mod.Address("l8a_c_ar"));
+  auto cf_st = reinterpret_cast<ChainFn>(c_stack_mod.Address("l8a_c_st"));
+  auto cf_d = reinterpret_cast<ChainFn>(c_d_mod.Address("l8a_c_d"));
+  const int64_t want_c =
+      cf_d(heads.data(), nkeys.data(), nnext.data(), kChainN, scratch.data());
+  EXPECT_EQ(
+      cf_ar(heads.data(), nkeys.data(), nnext.data(), kChainN, scratch.data()),
+      want_c);
+  EXPECT_EQ(
+      cf_st(heads.data(), nkeys.data(), nnext.data(), kChainN, scratch.data()),
+      want_c);
+#endif
+}
+
 }  // namespace
 }  // namespace tinylamb

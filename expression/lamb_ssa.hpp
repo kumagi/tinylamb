@@ -493,6 +493,12 @@ struct SsaRegion {
   SsaValueId working_set_bytes_val{kInvalidSsaValue};
   uint64_t l3_per_core_bytes{kDefaultL3PerCoreBytes};
 
+  // L8a: optional caller-supplied 64B-aligned scratch arena carved via
+  // `kGep(base, byte_off, stride=1)` instead of entry-stack `kAllocaScratch`.
+  SsaValueId amac_scratch_base{kInvalidSsaValue};
+  uint32_t amac_scratch_capacity{0U};
+  uint8_t amac_scratch_alias{0U};
+
   bool operator==(const SsaRegion&) const = default;
 };
 

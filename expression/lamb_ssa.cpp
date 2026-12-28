@@ -1172,6 +1172,44 @@ Status VerifyLambSsaImpl(const LambSsaProgram& prog, size_t shared_const_tables,
         return st;
       }
     }
+    if (reg.amac_scratch_base != kInvalidSsaValue) {
+      if (auto st =
+              check_use(reg.amac_scratch_base, "region.amac_scratch_base");
+          !st.ok()) {
+        return st;
+      }
+      const SsaType bty = prog.insts[reg.amac_scratch_base].type;
+      if (bty.kind != SsaScalarKind::kPtr || bty.lanes != 1U) {
+        return StatusError(Status::kInvalidArgument,
+                           "LambSSA: amac_scratch_base must be scalar ptr");
+      }
+      const uint8_t eff_alias =
+          reg.amac_scratch_alias != 0U ? reg.amac_scratch_alias : bty.alias_set;
+      if (reg.amac_scratch_alias != 0U) {
+        if (!seen_alias.contains(reg.amac_scratch_alias)) {
+          return StatusError(Status::kInvalidArgument,
+                             "LambSSA: unknown amac_scratch_alias");
+        }
+        if (bty.alias_set != 0U && reg.amac_scratch_alias != bty.alias_set) {
+          return StatusError(
+              Status::kInvalidArgument,
+              "LambSSA: amac_scratch_alias mismatches base alias_set");
+        }
+      }
+      if (eff_alias != 0U) {
+        const auto* dom = prog.FindAliasDomain(eff_alias);
+        if (dom == nullptr || dom->readonly) {
+          return StatusError(
+              Status::kInvalidArgument,
+              "LambSSA: amac_scratch_alias must refer to mutable domain");
+        }
+      }
+    } else if (reg.amac_scratch_capacity != 0U ||
+               reg.amac_scratch_alias != 0U) {
+      return StatusError(
+          Status::kInvalidArgument,
+          "LambSSA: amac_scratch metadata set without amac_scratch_base");
+    }
     for (const SsaValueId init : reg.carried_inits) {
       if (auto st = check_use(init, "region.carried_inits"); !st.ok()) {
         return st;
@@ -1356,6 +1394,9 @@ class SsaSubstTable {
       }
       if (reg.working_set_bytes_val != kInvalidSsaValue) {
         reg.working_set_bytes_val = Resolve(reg.working_set_bytes_val);
+      }
+      if (reg.amac_scratch_base != kInvalidSsaValue) {
+        reg.amac_scratch_base = Resolve(reg.amac_scratch_base);
       }
       for (SsaValueId& c : reg.carried_inits) {
         c = Resolve(c);
@@ -2973,6 +3014,9 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
     if (reg.working_set_bytes_val != kInvalidSsaValue) {
       mark(reg.working_set_bytes_val);
     }
+    if (reg.amac_scratch_base != kInvalidSsaValue) {
+      mark(reg.amac_scratch_base);
+    }
     for (const SsaValueId c : reg.carried_inits) mark(c);
     for (const SsaInstId id : reg.insts) {
       const SsaInst& inst = prog.insts[id];
@@ -3353,6 +3397,9 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
       if (reg.working_set_bytes_val != kInvalidSsaValue) {
         bump(reg.working_set_bytes_val);
       }
+      if (reg.amac_scratch_base != kInvalidSsaValue) {
+        bump(reg.amac_scratch_base);
+      }
       for (const SsaValueId c : reg.carried_inits) bump(c);
       for (const SsaInstId id : reg.insts) {
         const SsaInst& inst = prog.insts[id];
@@ -3543,6 +3590,9 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
     dst.loop_step = remap_val(src.loop_step);
     dst.working_set_bytes_val = remap_val(src.working_set_bytes_val);
     dst.l3_per_core_bytes = src.l3_per_core_bytes;
+    dst.amac_scratch_base = remap_val(src.amac_scratch_base);
+    dst.amac_scratch_capacity = src.amac_scratch_capacity;
+    dst.amac_scratch_alias = src.amac_scratch_alias;
     dst.carried_inits.reserve(src.carried_inits.size());
     for (const SsaValueId c : src.carried_inits) {
       dst.carried_inits.push_back(remap_val(c));
@@ -4200,6 +4250,68 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
 
 constexpr size_t kMaxAmacScratchBytesPerFunction = 2048U;
 constexpr size_t kMaxAmacRingsPerFunction = 4U;
+constexpr uint32_t kAmacScratchAlignBytes = 64U;
+
+struct AmacScratchArena {
+  SsaValueId base{kInvalidSsaValue};
+  uint32_t capacity{0U};
+  uint32_t offset{0U};
+  uint8_t alias_id{0U};
+  SsaRegionId insert_region{kInvalidSsaRegion};
+  SsaValueId insert_before{kInvalidSsaValue};
+
+  [[nodiscard]] bool Enabled() const noexcept {
+    return base != kInvalidSsaValue;
+  }
+};
+
+[[nodiscard]] bool AlignUpU32(uint32_t val, uint32_t align,
+                              uint32_t* out) noexcept {
+  if (align == 0U || (align & (align - 1U)) != 0U) return false;
+  const uint32_t mask = align - 1U;
+  if (val > std::numeric_limits<uint32_t>::max() - mask) return false;
+  *out = (val + mask) & ~mask;
+  return true;
+}
+
+[[nodiscard]] bool ReserveArenaSlice(AmacScratchArena* arena, uint32_t count,
+                                     SsaType elem_ty,
+                                     uint32_t* slice_off_out) noexcept {
+  if (arena == nullptr || !arena->Enabled()) return false;
+  const uint32_t eb =
+      std::max<uint32_t>(ScratchElemType(elem_ty).ElemBytes(), 1U);
+  if (count > std::numeric_limits<uint32_t>::max() / eb) return false;
+  const uint32_t raw_bytes = count * eb;
+  uint32_t aligned_off = 0U;
+  if (!AlignUpU32(arena->offset, kAmacScratchAlignBytes, &aligned_off)) {
+    return false;
+  }
+  if (raw_bytes > std::numeric_limits<uint32_t>::max() - aligned_off) {
+    return false;
+  }
+  const uint32_t end_off = aligned_off + raw_bytes;
+  if (end_off > arena->capacity) return false;
+  if (slice_off_out != nullptr) *slice_off_out = aligned_off;
+  arena->offset = end_off;
+  return true;
+}
+
+[[nodiscard]] AmacScratchArena MakeAmacScratchArena(
+    const LambSsaProgram& prog, const SsaRegion& loop_reg,
+    SsaRegionId insert_region, SsaValueId insert_before,
+    uint32_t initial_offset) noexcept {
+  AmacScratchArena arena;
+  if (loop_reg.amac_scratch_base == kInvalidSsaValue) return arena;
+  arena.base = loop_reg.amac_scratch_base;
+  arena.capacity = loop_reg.amac_scratch_capacity;
+  arena.offset = initial_offset;
+  arena.alias_id = loop_reg.amac_scratch_alias != 0U
+                       ? loop_reg.amac_scratch_alias
+                       : prog.insts[loop_reg.amac_scratch_base].type.alias_set;
+  arena.insert_region = insert_region;
+  arena.insert_before = insert_before;
+  return arena;
+}
 
 [[nodiscard]] bool SafeAddScratchBytes(size_t* total, uint32_t count,
                                        SsaType elem_ty) noexcept {
@@ -4262,9 +4374,31 @@ constexpr size_t kMaxAmacRingsPerFunction = 4U;
   }
 }
 
-[[nodiscard]] SsaValueId AllocateEntryScratch(LambSsaProgram& prog,
-                                              std::string name_prefix,
-                                              SsaType elem_ty, uint32_t count) {
+[[nodiscard]] SsaValueId AllocateEntryScratch(
+    LambSsaProgram& prog, std::string name_prefix, SsaType elem_ty,
+    uint32_t count, AmacScratchArena* arena = nullptr) {
+  if (arena != nullptr && arena->Enabled()) {
+    uint32_t slice_off = 0U;
+    if (!ReserveArenaSlice(arena, count, elem_ty, &slice_off)) {
+      return kInvalidSsaValue;
+    }
+    const SsaValueId off_v =
+        AppendSsaInst(prog, kInvalidSsaRegion,
+                      SsaInst{.op = SsaOp::kConstInt,
+                              .type = SsaType::I64(),
+                              .imm = static_cast<int64_t>(slice_off)},
+                      {});
+    const SsaValueId gep_v = AppendSsaInst(
+        prog, kInvalidSsaRegion,
+        SsaInst{
+            .op = SsaOp::kGep, .type = SsaType::Ptr(arena->alias_id), .imm = 1},
+        std::array{arena->base, off_v});
+    auto& dst_insts = prog.regions[arena->insert_region].insts;
+    const auto pos_it = std::ranges::find(dst_insts, arena->insert_before);
+    const auto insert_it = pos_it != dst_insts.end() ? pos_it : dst_insts.end();
+    dst_insts.insert(insert_it, {off_v, gep_v});
+    return gep_v;
+  }
   const SsaType sty = ScratchElemType(elem_ty);
   const uint32_t next_id = MaxAliasDomainId(prog) + 1U;
   CHECK_MSG(next_id <= 255U, "LambSSA alias domain ID overflow");
@@ -5682,6 +5816,9 @@ SsaRegionId CloneIfSubtree(LambSsaProgram& prog, SsaRegionId src_r,
   dst.result_types = src.result_types;
   dst.working_set_bytes_val = kInvalidSsaValue;
   dst.l3_per_core_bytes = src.l3_per_core_bytes;
+  dst.amac_scratch_base = remap(src.amac_scratch_base);
+  dst.amac_scratch_capacity = src.amac_scratch_capacity;
+  dst.amac_scratch_alias = src.amac_scratch_alias;
   prog.regions.push_back(std::move(dst));
 
   const std::vector<SsaInstId> src_insts = src.insts;
@@ -5717,7 +5854,7 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
                                 SsaInstId reg_inst_id, SsaRegionId loop_r,
                                 const L25LoopAnalysis& ana,
                                 size_t* fn_amac_scratch_bytes,
-                                bool dry_run = false) {
+                                AmacScratchArena* arena, bool dry_run = false) {
   if (!ana.has_irregular || ana.has_chained_while || ana.max_stage == 0U) {
     return false;
   }
@@ -5811,6 +5948,7 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   const int64_t rmask_imm = static_cast<int64_t>(R - 1U);
 
   const bool has_bail_val = prog.return_type.kind != SsaScalarKind::kVoid;
+  const bool use_arena = arena != nullptr && arena->Enabled();
   // Validate storable ring element types and alias-domain ID headroom before
   // mutating `prog`.
   size_t needed_aliases = 0U;
@@ -5820,37 +5958,62 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   for (uint32_t b = 0; b < K; ++b) {
     for (const SsaValueId v : live_out[b]) {
       if (!IsRingStorableType(prog.insts[v].type)) return false;
-      ++needed_aliases;
+      if (!use_arena) ++needed_aliases;
     }
   }
   if (ana.has_deferred_error) {
     if (has_bail_val && !IsRingStorableType(prog.return_type)) return false;
-    needed_aliases += static_cast<size_t>(K) * (has_bail_val ? 2U : 1U);
-  }
-  if (MaxAliasDomainId(prog) + needed_aliases > 255U) return false;
-  size_t ring_scratch_bytes = 0U;
-  for (uint32_t b = 0; b < K; ++b) {
-    for (const SsaValueId v : live_out[b]) {
-      if (!SafeAddScratchBytes(&ring_scratch_bytes, R, prog.insts[v].type)) {
-        return false;
-      }
+    if (!use_arena) {
+      needed_aliases += static_cast<size_t>(K) * (has_bail_val ? 2U : 1U);
     }
   }
-  if (ana.has_deferred_error) {
-    for (uint32_t b = 0; b < K; ++b) {
-      if (!SafeAddScratchBytes(&ring_scratch_bytes, R, SsaType::U8())) {
-        return false;
-      }
-      if (has_bail_val &&
-          !SafeAddScratchBytes(&ring_scratch_bytes, R, prog.return_type)) {
-        return false;
-      }
-    }
-  }
-  if (ring_scratch_bytes >
-      kMaxAmacScratchBytesPerFunction -
-          std::min(*fn_amac_scratch_bytes, kMaxAmacScratchBytesPerFunction)) {
+  if (!use_arena && MaxAliasDomainId(prog) + needed_aliases > 255U)
     return false;
+  size_t ring_scratch_bytes = 0U;
+  if (use_arena) {
+    AmacScratchArena dry_arena = *arena;
+    for (uint32_t b = 0; b < K; ++b) {
+      for (const SsaValueId v : live_out[b]) {
+        if (!ReserveArenaSlice(&dry_arena, R, prog.insts[v].type, nullptr)) {
+          return false;
+        }
+      }
+    }
+    if (ana.has_deferred_error) {
+      for (uint32_t b = 0; b < K; ++b) {
+        if (!ReserveArenaSlice(&dry_arena, R, SsaType::U8(), nullptr)) {
+          return false;
+        }
+        if (has_bail_val &&
+            !ReserveArenaSlice(&dry_arena, R, prog.return_type, nullptr)) {
+          return false;
+        }
+      }
+    }
+  } else {
+    for (uint32_t b = 0; b < K; ++b) {
+      for (const SsaValueId v : live_out[b]) {
+        if (!SafeAddScratchBytes(&ring_scratch_bytes, R, prog.insts[v].type)) {
+          return false;
+        }
+      }
+    }
+    if (ana.has_deferred_error) {
+      for (uint32_t b = 0; b < K; ++b) {
+        if (!SafeAddScratchBytes(&ring_scratch_bytes, R, SsaType::U8())) {
+          return false;
+        }
+        if (has_bail_val &&
+            !SafeAddScratchBytes(&ring_scratch_bytes, R, prog.return_type)) {
+          return false;
+        }
+      }
+    }
+    if (ring_scratch_bytes >
+        kMaxAmacScratchBytesPerFunction -
+            std::min(*fn_amac_scratch_bytes, kMaxAmacScratchBytesPerFunction)) {
+      return false;
+    }
   }
 
   // Collect prefetchable targets for stage `s + 1` (including irregular/RMW
@@ -5928,22 +6091,26 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   if (planned_prefetches == 0U) return false;
   if (dry_run) return true;
 
-  // Allocate per-boundary ring buffers in entry_region.
+  // Allocate per-boundary ring buffers (caller arena or entry stack).
   std::vector<std::unordered_map<SsaValueId, SsaValueId>> ring_ptrs(K);
   for (uint32_t b = 0; b < K; ++b) {
     for (const SsaValueId v : live_out[b]) {
       ring_ptrs[b][v] = AllocateEntryScratch(
-          prog, "l1_amac", prog.insts[v].type, static_cast<uint32_t>(R));
+          prog, "l1_amac", prog.insts[v].type, static_cast<uint32_t>(R), arena);
+      if (ring_ptrs[b][v] == kInvalidSsaValue) return false;
     }
   }
   std::vector<SsaValueId> err_ring(K, kInvalidSsaValue);
   std::vector<SsaValueId> bail_ring(K, kInvalidSsaValue);
   if (ana.has_deferred_error) {
     for (uint32_t b = 0; b < K; ++b) {
-      err_ring[b] = AllocateEntryScratch(prog, "l1_amac_err", SsaType::U8(), R);
+      err_ring[b] =
+          AllocateEntryScratch(prog, "l1_amac_err", SsaType::U8(), R, arena);
+      if (err_ring[b] == kInvalidSsaValue) return false;
       if (has_bail_val) {
-        bail_ring[b] =
-            AllocateEntryScratch(prog, "l1_amac_bail", prog.return_type, R);
+        bail_ring[b] = AllocateEntryScratch(prog, "l1_amac_bail",
+                                            prog.return_type, R, arena);
+        if (bail_ring[b] == kInvalidSsaValue) return false;
       }
     }
   }
@@ -6284,7 +6451,7 @@ bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   if (erase_it == pinsts.end()) return false;
   const auto next_it = pinsts.erase(erase_it);
   pinsts.insert(next_it, insert_seq.begin(), insert_seq.end());
-  *fn_amac_scratch_bytes += ring_scratch_bytes;
+  if (!use_arena) *fn_amac_scratch_bytes += ring_scratch_bytes;
   return true;
 }
 
@@ -6298,7 +6465,7 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
                                SsaInstId reg_inst_id, SsaRegionId loop_r,
                                const L25LoopAnalysis& ana,
                                size_t* fn_amac_scratch_bytes,
-                               bool dry_run = false) {
+                               AmacScratchArena* arena, bool dry_run = false) {
   if (!ana.has_chained_while || ana.chain_while_reg == kInvalidSsaRegion) {
     return false;
   }
@@ -6531,10 +6698,12 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   for (const SsaValueId c : w_carried) {
     if (!IsRingStorableType(prog.insts[c].type)) return false;
   }
+  const bool use_arena = arena != nullptr && arena->Enabled();
   const size_t needed_aliases = 2U +
                                 (track_err ? (has_bail_val ? 2U : 1U) : 0U) +
                                 s0_live.size() + 2U * w_carried.size();
-  if (MaxAliasDomainId(prog) + needed_aliases > 255U) return false;
+  if (!use_arena && MaxAliasDomainId(prog) + needed_aliases > 255U)
+    return false;
   size_t slot_bytes = 1U + 8U + (track_err ? (has_bail_val ? 9U : 1U) : 0U);
   for (const SsaValueId v : s0_live) {
     slot_bytes +=
@@ -6551,35 +6720,64 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
                              ? prog.insts[orig.loop_begin].type
                              : SsaType::I64();
   size_t ring_scratch_bytes = 0U;
-  if (!SafeAddScratchBytes(&ring_scratch_bytes, R, SsaType::U8()) ||
-      !SafeAddScratchBytes(&ring_scratch_bytes, R, row_ty)) {
-    return false;
-  }
-  if (track_err) {
-    if (!SafeAddScratchBytes(&ring_scratch_bytes, R, SsaType::U8())) {
+  if (use_arena) {
+    AmacScratchArena dry_arena = *arena;
+    if (!ReserveArenaSlice(&dry_arena, R, SsaType::U8(), nullptr) ||
+        !ReserveArenaSlice(&dry_arena, R, row_ty, nullptr)) {
       return false;
     }
-    if (has_bail_val &&
-        !SafeAddScratchBytes(&ring_scratch_bytes, R, prog.return_type)) {
+    if (track_err) {
+      if (!ReserveArenaSlice(&dry_arena, R, SsaType::U8(), nullptr)) {
+        return false;
+      }
+      if (has_bail_val &&
+          !ReserveArenaSlice(&dry_arena, R, prog.return_type, nullptr)) {
+        return false;
+      }
+    }
+    for (const SsaValueId v : s0_live) {
+      if (!ReserveArenaSlice(&dry_arena, R, prog.insts[v].type, nullptr)) {
+        return false;
+      }
+    }
+    for (const SsaValueId c : w_carried) {
+      const SsaType ct = prog.insts[c].type;
+      if (!ReserveArenaSlice(&dry_arena, R, ct, nullptr) ||
+          !ReserveArenaSlice(&dry_arena, R, ct, nullptr)) {
+        return false;
+      }
+    }
+  } else {
+    if (!SafeAddScratchBytes(&ring_scratch_bytes, R, SsaType::U8()) ||
+        !SafeAddScratchBytes(&ring_scratch_bytes, R, row_ty)) {
       return false;
     }
-  }
-  for (const SsaValueId v : s0_live) {
-    if (!SafeAddScratchBytes(&ring_scratch_bytes, R, prog.insts[v].type)) {
+    if (track_err) {
+      if (!SafeAddScratchBytes(&ring_scratch_bytes, R, SsaType::U8())) {
+        return false;
+      }
+      if (has_bail_val &&
+          !SafeAddScratchBytes(&ring_scratch_bytes, R, prog.return_type)) {
+        return false;
+      }
+    }
+    for (const SsaValueId v : s0_live) {
+      if (!SafeAddScratchBytes(&ring_scratch_bytes, R, prog.insts[v].type)) {
+        return false;
+      }
+    }
+    for (const SsaValueId c : w_carried) {
+      const SsaType ct = prog.insts[c].type;
+      if (!SafeAddScratchBytes(&ring_scratch_bytes, R, ct) ||
+          !SafeAddScratchBytes(&ring_scratch_bytes, R, ct)) {
+        return false;
+      }
+    }
+    if (ring_scratch_bytes >
+        kMaxAmacScratchBytesPerFunction -
+            std::min(*fn_amac_scratch_bytes, kMaxAmacScratchBytesPerFunction)) {
       return false;
     }
-  }
-  for (const SsaValueId c : w_carried) {
-    const SsaType ct = prog.insts[c].type;
-    if (!SafeAddScratchBytes(&ring_scratch_bytes, R, ct) ||
-        !SafeAddScratchBytes(&ring_scratch_bytes, R, ct)) {
-      return false;
-    }
-  }
-  if (ring_scratch_bytes >
-      kMaxAmacScratchBytesPerFunction -
-          std::min(*fn_amac_scratch_bytes, kMaxAmacScratchBytesPerFunction)) {
-    return false;
   }
 
   std::unordered_set<SsaInstId> chain_pre_set(ana.chain_pre_insts.begin(),
@@ -6639,29 +6837,39 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   if (dry_run) return true;
 
   const SsaValueId slot_state =
-      AllocateEntryScratch(prog, "l1_amac_st", SsaType::U8(), R);
+      AllocateEntryScratch(prog, "l1_amac_st", SsaType::U8(), R, arena);
   const SsaValueId slot_row =
-      AllocateEntryScratch(prog, "l1_amac_row", row_ty, R);
+      AllocateEntryScratch(prog, "l1_amac_row", row_ty, R, arena);
+  if (slot_state == kInvalidSsaValue || slot_row == kInvalidSsaValue) {
+    return false;
+  }
   SsaValueId slot_err = kInvalidSsaValue;
   SsaValueId slot_bail = kInvalidSsaValue;
   if (track_err) {
-    slot_err = AllocateEntryScratch(prog, "l1_amac_err", SsaType::U8(), R);
+    slot_err =
+        AllocateEntryScratch(prog, "l1_amac_err", SsaType::U8(), R, arena);
+    if (slot_err == kInvalidSsaValue) return false;
     if (has_bail_val) {
-      slot_bail =
-          AllocateEntryScratch(prog, "l1_amac_bail", prog.return_type, R);
+      slot_bail = AllocateEntryScratch(prog, "l1_amac_bail", prog.return_type,
+                                       R, arena);
+      if (slot_bail == kInvalidSsaValue) return false;
     }
   }
   std::unordered_map<SsaValueId, SsaValueId> s0_rings;
   for (const SsaValueId v : s0_live) {
     s0_rings[v] =
-        AllocateEntryScratch(prog, "l1_amac_s0", prog.insts[v].type, R);
+        AllocateEntryScratch(prog, "l1_amac_s0", prog.insts[v].type, R, arena);
+    if (s0_rings[v] == kInvalidSsaValue) return false;
   }
   std::vector<SsaValueId> c_rings(w_carried.size());
   std::vector<SsaValueId> y_rings(w_carried.size());
   for (size_t j = 0; j < w_carried.size(); ++j) {
     const SsaType ct = prog.insts[w_carried[j]].type;
-    c_rings[j] = AllocateEntryScratch(prog, "l1_amac_c", ct, R);
-    y_rings[j] = AllocateEntryScratch(prog, "l1_amac_y", ct, R);
+    c_rings[j] = AllocateEntryScratch(prog, "l1_amac_c", ct, R, arena);
+    y_rings[j] = AllocateEntryScratch(prog, "l1_amac_y", ct, R, arena);
+    if (c_rings[j] == kInvalidSsaValue || y_rings[j] == kInvalidSsaValue) {
+      return false;
+    }
   }
 
   const SsaType iv_ty = orig.loop_begin != kInvalidSsaValue
@@ -7346,7 +7554,7 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
   if (erase_it == pinsts.end()) return false;
   const auto next_it = pinsts.erase(erase_it);
   pinsts.insert(next_it, new_reg_id);
-  *fn_amac_scratch_bytes += ring_scratch_bytes;
+  if (!use_arena) *fn_amac_scratch_bytes += ring_scratch_bytes;
   return true;
 }
 
@@ -7511,89 +7719,115 @@ void RunAutoAmacAndMicroBufferPass(LambSsaProgram& prog,
                                    LambSsaOptStats& stats) {
   const SsaWorkingSetRegime regime = ResolveWorkingSetRegime(opts.working_set);
   stats.resolved_regime = regime;
-  const bool allow_auto = opts.enable_micro_buffer &&
+  const bool allow_mbuf = opts.enable_micro_buffer &&
                           opts.allow_stack_scratch &&
                           !prog.fn_name.starts_with("tinylamb_scalar_stage");
-  if (allow_auto) {
+  const bool allow_amac_any =
+      opts.enable_micro_buffer && opts.enable_amac_lower &&
+      !prog.fn_name.starts_with("tinylamb_scalar_stage") &&
+      opts.working_set.regime != SsaWorkingSetRegime::kFitsL3Serial;
+  if (allow_mbuf) {
     // Stage B (N-stage L1 micro-buffer split).
     RunMicroBufferPass(prog, opts, stats);
+  }
 
+  if (allow_amac_any) {
     // Stage C + Stage D (L26): fail closed to serial/SIMD when compile-time
     // working set is unknown (0) or fits in L3 per core, unless the loop
     // supplies a runtime `working_set_bytes_val` (and caller did not force
-    // `kFitsL3Serial`). Cap cumulative AMAC stack scratch & ring count per
-    // function so unswitched clones / wide aggregates cannot blow `%rsp`.
-    if (opts.enable_amac_lower &&
-        opts.working_set.regime != SsaWorkingSetRegime::kFitsL3Serial) {
-      size_t fn_amac_scratch_bytes = 0U;
-      size_t fn_amac_rings = 0U;
-      for (const auto& reg : prog.regions) {
-        if (reg.kind == SsaRegionKind::kLoopStateMachine) ++fn_amac_rings;
+    // `kFitsL3Serial`). Loops with `amac_scratch_base` (L8a) carve 64B-aligned
+    // slices from the caller arena without stack allocas; stack-allocated
+    // rings still require `opts.allow_stack_scratch` and respect the per-fn
+    // scratch cap.
+    size_t fn_amac_scratch_bytes = 0U;
+    size_t fn_amac_rings = 0U;
+    std::unordered_map<SsaValueId, uint32_t> arena_offsets;
+    for (const auto& reg : prog.regions) {
+      if (reg.kind == SsaRegionKind::kLoopStateMachine) ++fn_amac_rings;
+    }
+    const size_t initial_regions = prog.regions.size();
+    for (size_t rid = 0; rid < initial_regions; ++rid) {
+      if (fn_amac_rings >= kMaxAmacRingsPerFunction) {
+        break;
       }
-      const size_t initial_regions = prog.regions.size();
-      for (size_t rid = 0; rid < initial_regions; ++rid) {
-        if (fn_amac_rings >= kMaxAmacRingsPerFunction ||
-            fn_amac_scratch_bytes >= kMaxAmacScratchBytesPerFunction) {
+      if (prog.regions[rid].kind == SsaRegionKind::kLoopStateMachine) {
+        continue;
+      }
+      // Snapshot because `AllocateEntryScratch` inserts into `entry_region` or
+      // `target_parent`.
+      const std::vector<SsaInstId> snap = prog.regions[rid].insts;
+      for (const SsaInstId r_inst : snap) {
+        if (fn_amac_rings >= kMaxAmacRingsPerFunction) {
           break;
         }
-        if (prog.regions[rid].kind == SsaRegionKind::kLoopStateMachine) {
+        if (prog.insts[r_inst].op != SsaOp::kRegion) continue;
+        const SsaRegionId loop_r = prog.insts[r_inst].sub_region;
+        if (prog.regions[loop_r].kind != SsaRegionKind::kLoopVec ||
+            prog.regions[loop_r].lanes != 1U) {
           continue;
         }
-        // Snapshot because `AllocateEntryScratch` inserts into `entry_region`.
-        const std::vector<SsaInstId> snap = prog.regions[rid].insts;
-        for (const SsaInstId r_inst : snap) {
-          if (fn_amac_rings >= kMaxAmacRingsPerFunction ||
-              fn_amac_scratch_bytes >= kMaxAmacScratchBytesPerFunction) {
-            break;
-          }
-          if (prog.insts[r_inst].op != SsaOp::kRegion) continue;
-          const SsaRegionId loop_r = prog.insts[r_inst].sub_region;
-          if (prog.regions[loop_r].kind != SsaRegionKind::kLoopVec ||
-              prog.regions[loop_r].lanes != 1U) {
+        const bool has_caller_arena =
+            prog.regions[loop_r].amac_scratch_base != kInvalidSsaValue;
+        if (!has_caller_arena &&
+            (!opts.allow_stack_scratch ||
+             fn_amac_scratch_bytes >= kMaxAmacScratchBytesPerFunction)) {
+          continue;
+        }
+        const bool has_runtime_ws =
+            prog.regions[loop_r].working_set_bytes_val != kInvalidSsaValue;
+        if (regime != SsaWorkingSetRegime::kExceedsL3Amac && !has_runtime_ws) {
+          continue;
+        }
+        const L25LoopAnalysis ana = AnalyzeAutoAmacLoop(prog, loop_r);
+        if (!ana.eligible || !ana.has_irregular) continue;
+
+        const uint32_t cur_arena_off =
+            has_caller_arena
+                ? arena_offsets[prog.regions[loop_r].amac_scratch_base]
+                : 0U;
+        AmacScratchArena arena = MakeAmacScratchArena(
+            prog, prog.regions[loop_r], static_cast<SsaRegionId>(rid), r_inst,
+            cur_arena_off);
+
+        // Verify AMAC lowerability (incl. >=1 prefetch, alias headroom, and
+        // scratch budget / caller-arena capacity) before wrapping with L26 so
+        // a failed lowering never leaves duplicate serial clones.
+        const bool can_lower =
+            ana.has_chained_while
+                ? LowerWhileChainToAmacRing(
+                      prog, static_cast<SsaRegionId>(rid), r_inst, loop_r, ana,
+                      &fn_amac_scratch_bytes, &arena, /*dry_run=*/true)
+                : LowerCountedLoopToAmacRing(
+                      prog, static_cast<SsaRegionId>(rid), r_inst, loop_r, ana,
+                      &fn_amac_scratch_bytes, &arena, /*dry_run=*/true);
+        if (!can_lower) continue;
+
+        SsaRegionId target_parent = static_cast<SsaRegionId>(rid);
+        if (has_runtime_ws) {
+          SsaRegionId dispatch_then = kInvalidSsaRegion;
+          if (WrapLoopWithRuntimeRegimeDispatch(
+                  prog, static_cast<SsaRegionId>(rid), r_inst, loop_r,
+                  &dispatch_then)) {
+            target_parent = dispatch_then;
+            arena.insert_region = target_parent;
+            arena.insert_before = r_inst;
+            ++stats.regime_dispatches_inserted;
+          } else if (regime != SsaWorkingSetRegime::kExceedsL3Amac) {
             continue;
           }
-          const bool has_runtime_ws =
-              prog.regions[loop_r].working_set_bytes_val != kInvalidSsaValue;
-          if (regime != SsaWorkingSetRegime::kExceedsL3Amac &&
-              !has_runtime_ws) {
-            continue;
+        }
+        const bool lowered =
+            ana.has_chained_while
+                ? LowerWhileChainToAmacRing(prog, target_parent, r_inst, loop_r,
+                                            ana, &fn_amac_scratch_bytes, &arena)
+                : LowerCountedLoopToAmacRing(prog, target_parent, r_inst,
+                                             loop_r, ana,
+                                             &fn_amac_scratch_bytes, &arena);
+        if (lowered) {
+          ++fn_amac_rings;
+          if (arena.Enabled()) {
+            arena_offsets[arena.base] = arena.offset;
           }
-          const L25LoopAnalysis ana = AnalyzeAutoAmacLoop(prog, loop_r);
-          if (!ana.eligible || !ana.has_irregular) continue;
-
-          // Verify AMAC lowerability (incl. >=1 prefetch, alias headroom, and
-          // scratch budget) before wrapping with L26 so a failed lowering
-          // never leaves duplicate serial clones.
-          const bool can_lower =
-              ana.has_chained_while
-                  ? LowerWhileChainToAmacRing(
-                        prog, static_cast<SsaRegionId>(rid), r_inst, loop_r,
-                        ana, &fn_amac_scratch_bytes, /*dry_run=*/true)
-                  : LowerCountedLoopToAmacRing(
-                        prog, static_cast<SsaRegionId>(rid), r_inst, loop_r,
-                        ana, &fn_amac_scratch_bytes, /*dry_run=*/true);
-          if (!can_lower) continue;
-
-          SsaRegionId target_parent = static_cast<SsaRegionId>(rid);
-          if (has_runtime_ws) {
-            SsaRegionId dispatch_then = kInvalidSsaRegion;
-            if (WrapLoopWithRuntimeRegimeDispatch(
-                    prog, static_cast<SsaRegionId>(rid), r_inst, loop_r,
-                    &dispatch_then)) {
-              target_parent = dispatch_then;
-              ++stats.regime_dispatches_inserted;
-            } else if (regime != SsaWorkingSetRegime::kExceedsL3Amac) {
-              continue;
-            }
-          }
-          const bool lowered = ana.has_chained_while
-                                   ? LowerWhileChainToAmacRing(
-                                         prog, target_parent, r_inst, loop_r,
-                                         ana, &fn_amac_scratch_bytes)
-                                   : LowerCountedLoopToAmacRing(
-                                         prog, target_parent, r_inst, loop_r,
-                                         ana, &fn_amac_scratch_bytes);
-          if (lowered) ++fn_amac_rings;
         }
       }
     }
