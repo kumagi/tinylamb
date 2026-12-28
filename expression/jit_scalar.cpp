@@ -346,11 +346,23 @@ struct SsaExprEnv {
   bool use_opt_facts{true};
   uint8_t simd_width{0};
   size_t total_in_sets{0};
+  span<const JitInt64Kernels::Impl::DerivedShapeSpec> shape_specs{};
   std::unordered_map<uint32_t, SsaValueId> literal_bits;
   std::unordered_map<std::string, uint32_t> call_spec_cache;
   uint32_t pow10_i64_tbl{UINT32_MAX};
   uint32_t pow10_f64_tbl{UINT32_MAX};
   std::vector<SsaValueId> zero_i64_cache;
+
+  std::optional<uint8_t> FindShapeTag(uint32_t frame, uint32_t src_slot,
+                                      DK dk) const noexcept {
+    if (frame == UINT32_MAX) return std::nullopt;
+    for (const auto& s : shape_specs) {
+      if (s.frame == frame && s.src_slot == src_slot && s.kind == dk) {
+        return s.shape_tag;
+      }
+    }
+    return std::nullopt;
+  }
 
   uint32_t GetCallSpec(std::string_view key, SsaExternalCallSpec spec) {
     const std::string k(key);
@@ -1877,7 +1889,8 @@ struct SsaExprEnv {
     return out;
   }
 
-  SsaDerivedBinding UnpackDivMagic(SsaValueId lits, uint64_t off) {
+  SsaDerivedBinding UnpackDivMagic(SsaValueId lits, uint64_t off,
+                                   bool assume_normal = false) {
     const SsaValueId w0 =
         b.LoadAt(lits, b.ConstI64(static_cast<int64_t>(off)), SsaType::I64());
     const SsaValueId w1 = b.LoadAt(
@@ -1886,7 +1899,8 @@ struct SsaExprEnv {
     db.w0 = w0;
     db.w1 = w1;
     db.shift = b.And(w1, b.ConstI64(LambScalar::kDivMagicShiftMask));
-    if (!dm_normal_only && defer_div_magic && simd_width == 0U) {
+    const bool normal = dm_normal_only || assume_normal;
+    if (!normal && defer_div_magic && simd_width == 0U) {
       constexpr uint64_t kSpecialMask = LambScalar::kDivMagicErrMask |
                                         LambScalar::kDivMagicPosOne |
                                         LambScalar::kDivMagicNegOne;
@@ -1900,7 +1914,7 @@ struct SsaExprEnv {
       db.is_err_replay = b.ConstBool(false);
       db.is_pos1 = b.ConstBool(false);
       db.is_neg1 = b.ConstBool(false);
-    } else if (!dm_normal_only) {
+    } else if (!normal) {
       const SsaValueId et = b.And(w1, b.ConstI64(LambScalar::kDivMagicErrMask));
       db.is_zero = b.ICmp(
           SsaCmpPred::kEq, et,
@@ -2041,6 +2055,7 @@ struct SsaExprEnv {
     span<const size_t> only_roots{};
     span<const SsaValueId> col_rows{};
     size_t lit_out_slot{SIZE_MAX};
+    uint32_t frame_idx{UINT32_MAX};
   };
 
   std::vector<SsaExprVal> EvaluateScalar(const EvalScalarArgs& a) {
@@ -2409,6 +2424,120 @@ struct SsaExprEnv {
         const auto it =
             a.derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
         if (it == a.derived.end()) return std::nullopt;
+        const std::optional<uint8_t> spec_div_tag =
+            FindShapeTag(a.frame_idx, ri.lhs, DK::kDivMagicI64);
+        if (spec_div_tag.has_value()) {
+          if (replay_out != nullptr) *replay_out = bfalse;
+          *err_out = bfalse;
+          const auto dc = static_cast<DivClass>(*spec_div_tag);
+          if (dc == DivClass::kZero) {
+            *err_out = nn;
+            return SsaExprLane{z64, en, false};
+          }
+          if (dc == DivClass::kReplay) {
+            if (replay_out != nullptr) *replay_out = nn;
+            return SsaExprLane{z64, en, false};
+          }
+          if (dc == DivClass::kPosOne) {
+            return SsaExprLane{is_mod ? z64 : lv.bits, en, false};
+          }
+          if (dc == DivClass::kNegOne) {
+            *err_out =
+                Band(nn, b.ICmp(SsaCmpPred::kEq, lv.bits, b.ConstI64(kI64Min)));
+            return SsaExprLane{is_mod ? z64 : b.Neg(lv.bits), en, false};
+          }
+          const SsaDerivedBinding dm =
+              it->second.w0 != kInvalidSsaValue
+                  ? it->second
+                  : UnpackDivMagic(it->second.w1, it->second.lazy_off,
+                                   /*assume_normal=*/true);
+          const ScalarInstFacts* lf =
+              (a.opt != nullptr && lhs_id < a.opt->facts.size())
+                  ? &a.opt->facts[lhs_id]
+                  : nullptr;
+          const bool lhs_nn = lf != nullptr &&
+                              lf->range_strength != FS::kNone &&
+                              !lf->int_range.is_empty && lf->int_range.lo >= 0;
+          const bool lhs_i32 = lf != nullptr && lf->narrow_signed_bits > 0 &&
+                               lf->narrow_signed_bits <= 32 &&
+                               lf->range_strength == FS::kProven;
+          const SsaValueId one = b.ConstI64(1);
+          if (dc == DivClass::kPow2Pos) {
+            if (lhs_nn) {
+              return SsaExprLane{is_mod
+                                     ? b.And(lv.bits, b.Sub(rv.bits, one))
+                                     : b.LShr(b.LShr(lv.bits, dm.shift), one),
+                                 en, false};
+            }
+            const SsaValueId neg = b.LShr(lv.bits, b.ConstI64(63));
+            const SsaValueId adj = b.Sub(b.Shl(b.Shl(neg, dm.shift), one), neg);
+            const SsaValueId q =
+                b.AShr(b.AShr(b.Add(lv.bits, adj), dm.shift), one);
+            return SsaExprLane{
+                is_mod ? b.Sub(lv.bits, b.Shl(b.Shl(q, dm.shift), one)) : q, en,
+                false};
+          }
+          if (dc == DivClass::kPow2Neg) {
+            const SsaValueId out_bits = EmitIfElse1(
+                b, b.ICmp(SsaCmpPred::kEq, rv.bits, b.ConstI64(kI64Min)),
+                "dm.min", SsaType::I64(),
+                [&] {
+                  const SsaValueId is_min =
+                      b.ICmp(SsaCmpPred::kEq, lv.bits, b.ConstI64(kI64Min));
+                  return is_mod ? Sel(is_min, z64, lv.bits)
+                                : ZExtTo(is_min, SsaType::I64());
+                },
+                [&] {
+                  const SsaValueId sh = b.Cttz(rv.bits, /*is_zero_undef=*/true);
+                  if (lhs_nn) {
+                    return is_mod ? b.And(lv.bits, b.Sub(b.Shl(one, sh), one))
+                                  : b.Neg(b.LShr(lv.bits, sh));
+                  }
+                  const SsaValueId adj = b.LShr(b.AShr(lv.bits, b.Sub(sh, one)),
+                                                b.Sub(b.ConstI64(64), sh));
+                  const SsaValueId q_pos = b.AShr(b.Add(lv.bits, adj), sh);
+                  return is_mod ? b.Sub(lv.bits, b.Shl(q_pos, sh))
+                                : b.Neg(q_pos);
+                });
+            return SsaExprLane{out_bits, en, false};
+          }
+          if (dc == DivClass::kI32Magic && lhs_i32) {
+            const SsaValueId mul32_s = b.SExt(
+                b.Trunc(
+                    b.LShr(dm.w1, b.ConstI64(LambScalar::kDivMagicI32MulOff)),
+                    SsaType::I32()),
+                SsaType::I64());
+            const SsaValueId s32_s = b.Trunc(
+                b.LShr(
+                    b.And(dm.w1, b.ConstI64(LambScalar::kDivMagicI32ShiftMask)),
+                    b.ConstI64(LambScalar::kDivMagicI32ShiftOff)),
+                SsaType::I32());
+            const SsaValueId add32 = b.ICmp(
+                SsaCmpPred::kNe,
+                b.And(dm.w1, b.ConstI64(LambScalar::kDivMagicI32Add)), z64);
+            const SsaValueId sub32 = b.ICmp(
+                SsaCmpPred::kNe,
+                b.And(dm.w1, b.ConstI64(LambScalar::kDivMagicI32Sub)), z64);
+            const SsaValueId x32 = b.Trunc(lv.bits, SsaType::I32());
+            const SsaValueId prod = b.Mul(b.SExt(x32, SsaType::I64()), mul32_s);
+            SsaValueId q32 =
+                b.Trunc(b.LShr(prod, b.ConstI64(32)), SsaType::I32());
+            q32 = Sel(add32, b.Add(q32, x32), q32);
+            q32 = Sel(sub32, b.Sub(q32, x32), q32);
+            q32 = b.AShr(q32, s32_s);
+            q32 = b.Add(q32, b.LShr(q32, b.ConstI32(31)));
+            const SsaValueId q = b.SExt(q32, SsaType::I64());
+            return SsaExprLane{is_mod ? b.Sub(lv.bits, b.Mul(q, rv.bits)) : q,
+                               en, false};
+          }
+          SsaValueId q = b.SignedMulHi64(lv.bits, dm.w0);
+          q = Sel(dm.is_add, b.Add(q, lv.bits), q);
+          q = Sel(dm.is_sub, b.Sub(q, lv.bits), q);
+          q = b.AShr(q, dm.shift);
+          q = b.Add(q, b.LShr(q, b.ConstI64(63)));
+          return SsaExprLane{is_mod ? b.Sub(lv.bits, b.Mul(q, rv.bits)) : q, en,
+                             false};
+        }
         const SsaDerivedBinding dm =
             it->second.w0 != kInvalidSsaValue
                 ? it->second
@@ -6739,12 +6868,34 @@ struct SsaVecExprEnv {
         const auto it =
             a.derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
         if (it == a.derived.end()) return std::nullopt;
+        const std::optional<uint8_t> spec_div_tag =
+            FindShapeTag(frame_idx, ri.lhs, DK::kDivMagicI64);
+        if (spec_div_tag.has_value()) {
+          const auto dc = static_cast<DivClass>(*spec_div_tag);
+          if (dc == DivClass::kZero) {
+            *e_out = nn;
+            return SsaVecLane{v_zero, en, false};
+          }
+          if (dc == DivClass::kReplay) {
+            *e_out = v_false;
+            replay_v = senv.Bor(replay_v, senv.Band(mask_of(vals.size()), nn));
+            return SsaVecLane{v_zero, en, false};
+          }
+          if (dc == DivClass::kPosOne) {
+            *e_out = v_false;
+            return SsaVecLane{is_mod ? v_zero : lv.v, en, false};
+          }
+          if (dc == DivClass::kNegOne) {
+            *e_out = senv.Band(
+                nn, b.ICmp(SsaCmpPred::kEq, lv.v, Vi64(U64(kI64Min))));
+            return SsaVecLane{is_mod ? v_zero : b.Neg(lv.v), en, false};
+          }
+        }
         const SsaDerivedBinding dm =
             it->second.w0 != kInvalidSsaValue
                 ? it->second
-                : senv.UnpackDivMagic(it->second.w1, it->second.lazy_off);
-        const std::optional<uint8_t> spec_div_tag =
-            FindShapeTag(frame_idx, ri.lhs, DK::kDivMagicI64);
+                : senv.UnpackDivMagic(it->second.w1, it->second.lazy_off,
+                                      spec_div_tag.has_value());
         const SsaValueId sh_v = Splat64(dm.shift);
         auto emit_pow2_pos = [&]() -> SsaValueId {
           if (lhs_nn) {
@@ -6756,13 +6907,39 @@ struct SsaVecExprEnv {
           const SsaValueId q = b.AShr(b.AShr(b.Add(lv.v, adj), sh_v), v_one);
           return is_mod ? b.Sub(lv.v, b.Shl(b.Shl(q, sh_v), v_one)) : q;
         };
+        auto emit_pow2_neg = [&]() -> SsaValueId {
+          const SsaValueId d_scalar =
+              b.LoadAt(a.literals, b.ConstI64(ri.lhs), SsaType::I64());
+          return EmitIfElse1(
+              b, b.ICmp(SsaCmpPred::kEq, d_scalar, b.ConstI64(kI64Min)),
+              "vdm.min", V64(),
+              [&] {
+                const SsaValueId is_min =
+                    b.ICmp(SsaCmpPred::kEq, lv.v, Vi64(U64(kI64Min)));
+                return is_mod ? senv.Sel(is_min, v_zero, lv.v)
+                              : b.ZExt(is_min, V64());
+              },
+              [&] {
+                const SsaValueId sh_s =
+                    b.Cttz(d_scalar, /*is_zero_undef=*/true);
+                const SsaValueId sh = Splat64(sh_s);
+                if (lhs_nn) {
+                  return is_mod ? b.And(lv.v, b.Sub(b.Shl(v_one, sh), v_one))
+                                : b.Neg(b.LShr(lv.v, sh));
+                }
+                const SsaValueId adj =
+                    b.LShr(b.AShr(lv.v, b.Sub(sh, v_one)), b.Sub(Vi64(64), sh));
+                const SsaValueId q_pos = b.AShr(b.Add(lv.v, adj), sh);
+                return is_mod ? b.Sub(lv.v, b.Shl(q_pos, sh)) : b.Neg(q_pos);
+              });
+        };
         auto emit_gm64 = [&]() -> SsaValueId {
           SsaValueId q = b.SignedMulHi64(lv.v, Splat64(dm.w0));
           q = senv.Sel(dm.is_add, b.Add(q, lv.v), q);
           q = senv.Sel(dm.is_sub, b.Sub(q, lv.v), q);
           q = b.AShr(q, sh_v);
           q = b.Add(q, b.LShr(q, Vi64(63)));
-          if (!senv.dm_normal_only) {
+          if (!senv.dm_normal_only && !spec_div_tag.has_value()) {
             q = senv.Sel(dm.is_pos1, lv.v, q);
             q = senv.Sel(dm.is_neg1, b.Neg(lv.v), q);
           }
@@ -6793,13 +6970,14 @@ struct SsaVecExprEnv {
             static_cast<DivClass>(*spec_div_tag) == DivClass::kPow2Pos) {
           out_bits = emit_pow2_pos();
         } else if (spec_div_tag.has_value() &&
+                   static_cast<DivClass>(*spec_div_tag) == DivClass::kPow2Neg) {
+          out_bits = emit_pow2_neg();
+        } else if (spec_div_tag.has_value() &&
                    static_cast<DivClass>(*spec_div_tag) ==
                        DivClass::kI32Magic &&
                    lhs_i32) {
           out_bits = emit_gm32();
-        } else if (spec_div_tag.has_value() &&
-                   static_cast<DivClass>(*spec_div_tag) ==
-                       DivClass::kI64Magic) {
+        } else if (spec_div_tag.has_value()) {
           out_bits = emit_gm64();
         } else {
           out_bits =
@@ -6812,7 +6990,7 @@ struct SsaVecExprEnv {
                                    emit_gm64);
               });
         }
-        if (senv.dm_normal_only) {
+        if (senv.dm_normal_only || spec_div_tag.has_value()) {
           *e_out = v_false;
         } else {
           const SsaValueId neg1_ovf = senv.Sel(
@@ -10560,6 +10738,7 @@ LambSsaProgram BuildScalarStageSsaImpl(
   senv.use_opt_facts = use_opt_facts;
   senv.simd_width = static_cast<uint8_t>(simd_width);
   senv.total_in_sets = total_in_sets;
+  senv.shape_specs = shape_specs;
 
   auto filter_cols =
       filter ? senv.LoadInputs(*filter, filter_in_arg, {}, frame_decimals(0),
@@ -10876,6 +11055,7 @@ LambSsaProgram BuildScalarStageSsaImpl(
               .needed = needed,
               .only_roots = only_r,
               .lit_out_slot = defer_num_lits ? i : SIZE_MAX,
+              .frame_idx = static_cast<uint32_t>(i + 1U),
           });
           auto store = [&](size_t id, size_t out_idx, size_t nw_pos) {
             const auto& dest = bindings[out_idx];
@@ -10967,6 +11147,7 @@ LambSsaProgram BuildScalarStageSsaImpl(
           .err_io = sink_errors ? &filter_err : nullptr,
           .assume_nonnull = assume_nonnull,
           .opt = use_opt_facts ? &filter_opt : nullptr,
+          .frame_idx = 0U,
       });
       const auto& test = passing.back().value;
       SsaValueId keep =
@@ -11694,6 +11875,7 @@ LambSsaProgram BuildScalarStageSsaImpl(
             .opt = use_opt_facts ? &proj_opts[i] : nullptr,
             .needed = needed,
             .only_roots = only_r,
+            .frame_idx = static_cast<uint32_t>(i + 1U),
         });
         auto st_one = [&](size_t id, size_t out_idx, size_t nw_pos) {
           const auto& dest = bindings[out_idx];

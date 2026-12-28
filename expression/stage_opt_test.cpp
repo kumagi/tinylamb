@@ -11,9 +11,14 @@
 #include <vector>
 
 #include "common/hash.hpp"
+#include "common/platform/process.hpp"
 #include "expression/exact_sum.hpp"
+#include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/ir_editor.hpp"
 #include "expression/jit.hpp"
+#include "expression/jit_internal.hpp"
+#include "expression/tier_c0.hpp"
 #include "type/date.hpp"
 #include "type/value.hpp"
 
@@ -4037,6 +4042,178 @@ TEST(StageOptTest, K7PlanStageHashReuseRespectsDomainDominance) {
   EXPECT_EQ(reuse[2], HashEquivMap::kNoHashValue);
   EXPECT_EQ(reuse[3], HashEquivMap::kNoHashValue);  // Sibling domain blocked.
   EXPECT_EQ(reuse[4], HashEquivMap::kNoHashValue);  // und:ci != binary.
+}
+
+TEST(StageOptTest, C13ConstDivisorParityAcrossAstC0DAndAB) {
+  struct ScopedEnv {
+    const char* name;
+    bool had_old{false};
+    std::string old_val;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+      if (const char* cur = platform::GetEnv(name); cur != nullptr) {
+        had_old = true;
+        old_val = cur;
+      }
+      if (v != nullptr) {
+        platform::SetEnv(name, v, 1);
+      } else {
+        platform::UnsetEnv(name);
+      }
+    }
+    ~ScopedEnv() {
+      if (had_old) {
+        platform::SetEnv(name, old_val.c_str(), 1);
+      } else {
+        platform::UnsetEnv(name);
+      }
+    }
+  };
+
+  constexpr std::array<int64_t, 12> kDivisors = {
+      -1, 0, 1, 2, -2, 3, -3, 7, 10, 100, INT64_MIN, INT64_MAX};
+  constexpr std::array<int64_t, 9> kDividends = {
+      INT64_MIN, INT64_MIN + 1, -7, -1, 0, 1, 7, INT64_MAX - 1, INT64_MAX};
+  constexpr size_t kRows = 73;  // >= 64 (SIMD dense) + 9-row scalar tail.
+  std::vector<int64_t> xs(kRows, 0);
+  for (size_t i = 0; i < kRows; ++i) xs[i] = kDividends[i % kDividends.size()];
+  const LambScalar::Input in_col{xs.data(), nullptr};
+
+  const ScopedEnv sync_env("TINYLAMB_JIT_SYNC", "1");
+  const auto x_col = ColumnValueExp("x");
+
+  auto eval_ast_expect = [&](bool is_mod, int64_t x, int64_t d,
+                             int64_t* out_val) -> bool {
+    Row r({Value(x)});
+    const Schema sch("t", {Column("x", ValueType::kInt64)});
+    auto expr = FunctionCallExp(is_mod ? "mod" : "div",
+                                {x_col, ConstantValueExp(Value(d))});
+    try {
+      const Value v = expr->Evaluate(r, sch);
+      if (v.IsNull()) return false;
+      *out_val = v.AsInt64();
+      return true;
+    } catch (...) {
+      return false;
+    }
+  };
+
+  const std::array<const char*, 3> kTiers = {"d", "a", "b"};
+  for (int mode = 0; mode < 3; ++mode) {
+    const bool is_mod = mode != 0;
+    for (int is_frame = 0; is_frame < 2; ++is_frame) {
+      for (const int64_t d : kDivisors) {
+        bool expect_err = (d == 0);
+        std::vector<int64_t> expected(kRows, 0);
+        for (size_t i = 0; i < kRows; ++i) {
+          const int64_t x = xs[i];
+          const bool row_err = (d == 0) || (d == -1 && x == INT64_MIN);
+          if (i < kDividends.size()) {
+            int64_t ast_val = 0;
+            const bool ast_ok = eval_ast_expect(is_mod, x, d, &ast_val);
+            ASSERT_EQ(ast_ok, !row_err)
+                << "mode=" << mode << " x=" << x << " d=" << d;
+            if (!row_err) {
+              expected[i] = is_mod ? (x % d) : (x / d);
+              ASSERT_EQ(ast_val, expected[i])
+                  << "mode=" << mode << " x=" << x << " d=" << d;
+            }
+          }
+          if (row_err) {
+            expect_err = true;
+            break;
+          }
+          expected[i] = is_mod ? (x % d) : (x / d);
+        }
+
+        LambScalar prog;
+        std::vector<int64_t> frame;
+        if (is_frame == 0) {
+          prog.code = {
+              {Kind::kInput, 0},
+              {Kind::kImm, 0, 0, {}, ValueType::kInt64},
+              mode == 0 ? Inst(Kind::kCallBuiltin, 0, 1, {}, ValueType::kInt64,
+                               {}, ScalarFunctionId::kDiv, 2)
+              : mode == 1
+                  ? Inst(Kind::kCallBuiltin, 0, 1, {}, ValueType::kInt64, {},
+                         ScalarFunctionId::kMod, 2)
+                  : Inst(Kind::kBinary, 0, 1, BinaryOperation::kModulo,
+                         ValueType::kInt64),
+          };
+          prog.imm_words = {d};
+        } else {
+          prog.code = {
+              {Kind::kInput, 0},
+              {Kind::kFrameSlot, 0, 0, {}, ValueType::kInt64},
+              Inst::MakeDerived(LambScalar::DerivedKind::kDivMagicI64, 0, 0,
+                                ValueType::kInt64),
+              mode == 0 ? Inst(Kind::kCallBuiltin, 0, 1, {}, ValueType::kInt64,
+                               {}, ScalarFunctionId::kDiv, 2)
+              : mode == 1
+                  ? Inst(Kind::kCallBuiltin, 0, 1, {}, ValueType::kInt64, {},
+                         ScalarFunctionId::kMod, 2)
+                  : Inst(Kind::kBinary, 0, 1, BinaryOperation::kModulo,
+                         ValueType::kInt64),
+          };
+          prog.num_derived = 1;
+          prog.SyncSlotCounts();
+          frame.assign(3, 0);
+          frame[0] = d;
+          ASSERT_TRUE(PopulateLambDerivedFrame(prog, frame));
+        }
+        prog.SyncSlotCounts();
+        ASSERT_TRUE(prog.Valid());
+
+        std::vector<int64_t> out_c0(kRows, 0);
+        std::vector<uint64_t> null_c0((kRows + 63) / 64, 0);
+        const LambScalar::Output c0_out{&in_col,
+                                        frame.empty() ? nullptr : frame.data(),
+                                        out_c0.data(), null_c0.data()};
+        const std::array<const LambScalar*, 1> progs{&prog};
+        const uint64_t c0_rc =
+            RunStageTierC0(progs, nullptr, {&c0_out, 1}, nullptr, 0, kRows,
+                           nullptr, nullptr, nullptr, nullptr);
+        if (expect_err) {
+          EXPECT_EQ(c0_rc, UINT64_MAX)
+              << "tier=C0 mode=" << mode << " frame=" << is_frame << " d=" << d;
+        } else {
+          ASSERT_EQ(c0_rc, kRows)
+              << "tier=C0 mode=" << mode << " frame=" << is_frame << " d=" << d;
+          EXPECT_EQ(out_c0, expected)
+              << "tier=C0 mode=" << mode << " frame=" << is_frame << " d=" << d;
+        }
+
+        if (!JitInt64Kernels::Available()) continue;
+        for (const char* tier : kTiers) {
+          const ScopedEnv tier_env("TINYLAMB_JIT_TIER", tier);
+          auto kernel = JitInt64Kernels::CompileStage(prog);
+          ASSERT_TRUE(kernel.has_value());
+          std::vector<int64_t> out(kRows, 0);
+          std::vector<uint64_t> nulls((kRows + 63) / 64, 0);
+          // Warm twice so shape-specialized SIMD variant runs on second call.
+          uint64_t rc = 0;
+          for (int run = 0; run < 2; ++run) {
+            std::fill(out.begin(), out.end(), 0);
+            std::fill(nulls.begin(), nulls.end(), 0);
+            rc = kernel->RunStage(&in_col,
+                                  frame.empty() ? nullptr : frame.data(),
+                                  nullptr, kRows, out.data(), nulls.data());
+          }
+          if (expect_err) {
+            EXPECT_EQ(rc, UINT64_MAX) << "tier=" << tier << " mode=" << mode
+                                      << " frame=" << is_frame << " d=" << d;
+          } else {
+            ASSERT_EQ(rc, kRows) << "tier=" << tier << " mode=" << mode
+                                 << " frame=" << is_frame << " d=" << d;
+            for (size_t i = 0; i < kRows; ++i) {
+              EXPECT_EQ(out[i], expected[i])
+                  << "tier=" << tier << " mode=" << mode
+                  << " frame=" << is_frame << " d=" << d << " x=" << xs[i];
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 }  // namespace
