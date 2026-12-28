@@ -358,14 +358,11 @@ struct SsaAggColumns {
   span<const JitGroupAggSpec> specs;
   vector<SsaValueId> val;
   vector<SsaValueId> null;
-  bool cold{false};
 
   SsaValueId Elem(uint64_t word, size_t a, SsaType ty) const {
-    const SsaValueId arr =
-        b.DescLoad(desc, static_cast<uint32_t>(word * 8U), SsaType::Ptr(dom_in),
-                   /*is_volatile=*/cold);
-    return b.LoadAt(arr, b.ConstI64(static_cast<int64_t>(a)), ty, 8,
-                    /*is_volatile=*/cold);
+    const SsaValueId arr = b.DescLoad(desc, static_cast<uint32_t>(word * 8U),
+                                      SsaType::Ptr(dom_in));
+    return b.LoadAt(arr, b.ConstI64(static_cast<int64_t>(a)), ty, 8);
   }
   [[nodiscard]] bool HasNulls(size_t a) const {
     return specs[a].nullable && specs[a].kind != Agg::kCountStar;
@@ -380,9 +377,7 @@ struct SsaAggColumns {
       }
     }
   }
-  void HoistSubset(span<const size_t> indices, bool isolate = false) {
-    const bool prev_cold = cold;
-    if (isolate) cold = true;
+  void HoistSubset(span<const size_t> indices) {
     val.assign(specs.size(), kInvalidSsaValue);
     null.assign(specs.size(), kInvalidSsaValue);
     for (const size_t a : indices) {
@@ -391,7 +386,6 @@ struct SsaAggColumns {
         val[a] = Elem(0, a, SsaType::Ptr(dom_in));
       }
     }
-    cold = prev_cold;
   }
   SsaValueId Values(size_t a) const {
     return (val.empty() || val[a] == kInvalidSsaValue)
@@ -839,21 +833,19 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
       const SsaValueId s_off =
           b.LoadAt(pair_ptr, b.Or(pair_off, b.ConstI64(1)), SsaType::I64(), 8);
       const SsaValueId vals_arr =
-          b.DescLoad(env.desc, 0U, SsaType::Ptr(env.dom_in),
-                     /*is_volatile=*/true);
+          b.DescLoad(env.desc, 0U, SsaType::Ptr(env.dom_in));
       const SsaValueId col_val =
           b.LoadAt(vals_arr, a_idx, SsaType::Ptr(env.dom_in), 8);
       const SsaValueId col_null =
           has_nulls
-              ? b.LoadAt(b.DescLoad(env.desc, 8U, SsaType::Ptr(env.dom_in),
-                                    /*is_volatile=*/true),
+              ? b.LoadAt(b.DescLoad(env.desc, 8U, SsaType::Ptr(env.dom_in)),
                          a_idx, SsaType::Ptr(env.dom_in), 8)
               : kInvalidSsaValue;
       const SsaValueId col_w0 =
-          b.LoadAt(b.DescLoad(env.desc, 5U * 8U, SsaType::Ptr(env.dom_in),
-                              /*is_volatile=*/true),
+          b.LoadAt(b.DescLoad(env.desc, 5U * 8U, SsaType::Ptr(env.dom_in)),
                    a_idx, SsaType::I64(), 8);
 
+      const SsaValueId col_soa = b.Gep(soa_buf, s_off, 8);
       auto run_k5b_pass = [&](uint8_t width, SsaValueId begin, SsaValueId end,
                               const char* ptag) {
         auto lp =
@@ -882,16 +874,19 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
           const SsaType ty = b.Program().insts[v].type;
           return ty.IsVector() ? b.ExtractLane(v, k, ty.Scalar()) : v;
         };
-        const SsaValueId single_grp =
-            width == 1U ? scratch_of(b.ZExt(gid, SsaType::I64()))
-                        : kInvalidSsaValue;
+        const uint32_t stride_bytes = static_cast<uint32_t>(sl.stride * 8U);
+        const SsaValueId single_base =
+            width == 1U
+                ? b.Gep(col_soa, b.ZExt(gid, SsaType::I64()), stride_bytes)
+                : kInvalidSsaValue;
         for (uint8_t k = 0; k < width; ++k) {
-          const SsaValueId group =
-              single_grp != kInvalidSsaValue
-                  ? single_grp
-                  : scratch_of(b.ZExt(b.ExtractLane(gid, k, SsaType::U32()),
-                                      SsaType::I64()));
-          const SsaValueId base = b.Gep(group, s_off, 8);
+          const SsaValueId base =
+              single_base != kInvalidSsaValue
+                  ? single_base
+                  : b.Gep(col_soa,
+                          b.ZExt(b.ExtractLane(gid, k, SsaType::U32()),
+                                 SsaType::I64()),
+                          stride_bytes);
           auto bump = [&](size_t woff, SsaValueId d) {
             const SsaValueId p =
                 woff == 0U
@@ -1149,11 +1144,7 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
   const SsaValueId mapping =
       logical_in.all ? kInvalidSsaValue
                      : b.DescLoad(env.desc, 16, SsaType::Ptr(env.dom_in));
-  // Volatile keeps `offset` distinct from the outer `offset` used to form
-  // `gid_base = freeze(gids - 4*offset)`, preventing LSR from rewriting
-  // `logical` back to `0..count` and spilling `offset*8` across all sums.
-  const SsaValueId offset =
-      b.DescLoad(env.desc, 32, SsaType::I64(), /*is_volatile=*/true);
+  const SsaValueId offset = b.DescLoad(env.desc, 32, SsaType::I64());
   const SsaValueId row_end = b.Add(offset, count);
   SsaValueId pf_end = kInvalidSsaValue;
   if (is_entry) {
@@ -1205,10 +1196,8 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
     const SsaValueId base =
         arr != kInvalidSsaValue
             ? arr
-            : b.DescLoad(env.desc, desc_off, SsaType::Ptr(env.dom_in),
-                         /*is_volatile=*/true);
-    return b.LoadAt(base, at_sum(col, j, cj), SsaType::Ptr(env.dom_in), 8,
-                    /*is_volatile=*/unrolled);
+            : b.DescLoad(env.desc, desc_off, SsaType::Ptr(env.dom_in));
+    return b.LoadAt(base, at_sum(col, j, cj), SsaType::Ptr(env.dom_in), 8);
   };
   auto field_ptr = [&](const PerSum& off, SsaValueId j, size_t cj) {
     return b.Gep(rec.rec, at_sum(off, j, cj), 1);
@@ -1348,8 +1337,7 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
   if (has_fallback) {
     constexpr uint64_t kMax = JitInt64Kernels::Impl::kMaxFallbackRows;
     const SsaValueId list =
-        b.DescLoad(env.desc, 8U * 8U, SsaType::Ptr(env.dom_miss),
-                   /*is_volatile=*/true);
+        b.DescLoad(env.desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
     const SsaValueId used_ptr = b.Select(
         b.IsNullPtr(list), b.ConstTablePtr(ct_fbmax, env.dom_miss), list);
     const SsaValueId used = b.Load(used_ptr, SsaType::I64(), 8);
@@ -1357,8 +1345,7 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
                            b.ConstI64(static_cast<int64_t>(kMax)))),
               std::array{logical});
     const SsaValueId slot = b.Add(used, b.ConstI64(1));
-    const SsaValueId cold_off =
-        b.DescLoad(env.desc, 4U * 8U, SsaType::I64(), /*is_volatile=*/true);
+    const SsaValueId cold_off = b.DescLoad(env.desc, 4U * 8U, SsaType::I64());
     b.StoreAt(list, slot, b.Sub(logical, cold_off), 8);
     b.Store(list, slot, 8);
   } else {
@@ -2127,8 +2114,6 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
   if (!tile_split && !is_dense_mode) {
     if (hoist_all) {
       cols.Hoist();
-    } else {
-      cols.cold = true;
     }
   }
 
@@ -2260,7 +2245,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         for (size_t a = 0; a < specs.size(); ++a) {
           if (!AggStateLayout::IsDoubleExtreme(specs[a].kind)) continue;
           const array<size_t, 1> one{a};
-          cols.HoistSubset(one, /*isolate=*/true);
+          cols.HoistSubset(one);
           const auto& spec = specs[a];
           const auto& f = layout.fields[a];
           auto flp = b.BeginLoop(SsaRegionKind::kLoopVec, "ga.chk.fp",
@@ -2294,8 +2279,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         const size_t L = lazy_indices.size();
         auto undo_base_of = [&](size_t li) {
           const SsaValueId ubuf =
-              b.DescLoad(desc, 7U * 8U, SsaType::Ptr(env.dom_undo),
-                         /*is_volatile=*/true);
+              b.DescLoad(desc, 7U * 8U, SsaType::Ptr(env.dom_undo));
           return li == 0U ? ubuf
                           : b.Gep(ubuf,
                                   b.ConstI64(static_cast<int64_t>(
@@ -2356,7 +2340,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         for (size_t li = 0; li < L; ++li) {
           const size_t a = lazy_indices[li];
           const array<size_t, 1> one{a};
-          cols.HoistSubset(one, /*isolate=*/true);
+          cols.HoistSubset(one);
           const auto& spec = specs[a];
           const auto& f = layout.fields[a];
           const uint32_t ne_off =
@@ -2405,8 +2389,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
             auto fl_if = b.BeginIf("ga.lazy.fail", b.Not(exact), {},
                                    SsaBranchHint::kUnlikely);
             const SsaValueId fail_ubuf =
-                b.DescLoad(desc, 7U * 8U, SsaType::Ptr(env.dom_undo),
-                           /*is_volatile=*/true);
+                b.DescLoad(desc, 7U * 8U, SsaType::Ptr(env.dom_undo));
             b.StoreAt(fail_ubuf, b.ConstI64(Impl::kLazyUndoFailWord), idx, 8);
             b.BreakIf(b.ConstBool(true),
                       std::array{lp.carried[0], b.ConstBool(true)});
@@ -2446,8 +2429,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                                     b.ConstI64(static_cast<int64_t>(L))),
                              {}, SsaBranchHint::kUnlikely);
         const SsaValueId cold_ubuf =
-            b.DescLoad(desc, 7U * 8U, SsaType::Ptr(env.dom_undo),
-                       /*is_volatile=*/true);
+            b.DescLoad(desc, 7U * 8U, SsaType::Ptr(env.dom_undo));
         const SsaValueId fail_idx = b.LoadAt(
             cold_ubuf, b.ConstI64(Impl::kLazyUndoFailWord), SsaType::I64(), 8);
         for (size_t lj = L; lj-- > 0;) {
@@ -2468,7 +2450,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         auto ex_if = b.BeginIf("ga.lx", any_exact);
         for (const size_t a : lazy_indices) {
           const array<size_t, 1> one{a};
-          cols.HoistSubset(one, /*isolate=*/true);
+          cols.HoistSubset(one);
           const auto& spec = specs[a];
           const auto& f = layout.fields[a];
           auto xlp = b.BeginLoop(SsaRegionKind::kLoopVec, "ga.lx",
@@ -2502,14 +2484,13 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
       }
 
       auto tile_offset = [&]() {
-        return b.DescLoad(desc, 4U * 8U, SsaType::I64(), /*is_volatile=*/true);
+        return b.DescLoad(desc, 4U * 8U, SsaType::I64());
       };
       SsaValueId queued_before = kInvalidSsaValue;
       if (row_atomic_lazy) {
         if (has_fallback) {
           const SsaValueId list =
-              b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss),
-                         /*is_volatile=*/true);
+              b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
           const SsaValueId used_ptr = b.Select(
               b.IsNullPtr(list), b.ConstTablePtr(ct_fb0, env.dom_miss), list);
           queued_before = b.Load(used_ptr, SsaType::I64(), 8);
@@ -2523,12 +2504,11 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
           std::ranges::any_of(specs, [](const auto& s) { return s.logical; });
       auto emit_chunk = [&](const vector<size_t>& chunk, SsaValueId begin,
                             SsaValueId end) {
-        cols.HoistSubset(chunk, /*isolate=*/true);
+        cols.HoistSubset(chunk);
         SsaValueId cur_map = mapping;
         SsaValueId cur_id = id_flag;
         if (row_atomic_lazy && !is_entry) {
-          cur_map = b.DescLoad(desc, 2U * 8U, SsaType::Ptr(env.dom_in),
-                               /*is_volatile=*/true);
+          cur_map = b.DescLoad(desc, 2U * 8U, SsaType::Ptr(env.dom_in));
           cur_id = b.IsNullPtr(cur_map);
         }
         auto clp =
@@ -2597,8 +2577,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
           const SsaValueId rbegin = rwh.carried[0];
           const SsaValueId rk = rwh.carried[1];
           const SsaValueId list =
-              b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss),
-                         /*is_volatile=*/true);
+              b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
           auto qif = b.BeginIf("ga.run.q", b.IsNullPtr(list),
                                std::array{SsaType::Bool()});
           b.BeginElse(qif, std::array{b.ConstBool(false)});
@@ -2611,9 +2590,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                     tile_offset());
           b.BeginElse(eif, std::array{q_end});
           const SsaValueId rend = b.EndIf(eif, std::array{rows})[0];
-          cols.cold = true;
           emit_chunks(rbegin, rend);
-          cols.cold = false;
           b.BreakIf(b.Not(b.ICmp(SsaCmpPred::kULt, rend, rows)),
                     std::array{rbegin, rk});
           (void)b.EndLoop(rwh, std::array{b.Add(rend, b.ConstI64(1)),
@@ -2659,8 +2636,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                             /*non_inbounds_freeze=*/true)
                     : kInvalidSsaValue;
     const SsaValueId iv_start = entry_id_iv
-                                    ? b.DescLoad(desc, 4U * 8U, SsaType::I64(),
-                                                 /*is_volatile=*/true)
+                                    ? b.DescLoad(desc, 4U * 8U, SsaType::I64())
                                     : (dense_id_iv ? offset : b.ConstI64(0));
     const SsaValueId row_end =
         use_logical_iv ? b.Add(iv_start, count) : kInvalidSsaValue;
@@ -2679,8 +2655,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
 
     auto cur_i = [&]() {
       if (entry_id_iv) {
-        return b.Sub(iv, b.DescLoad(desc, 4U * 8U, SsaType::I64(),
-                                    /*is_volatile=*/true));
+        return b.Sub(iv, b.DescLoad(desc, 4U * 8U, SsaType::I64()));
       }
       return dense_id_iv ? b.Sub(iv, offset) : iv;
     };
@@ -2861,8 +2836,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
       if (has_fallback) {
         constexpr uint64_t kMax = Impl::kMaxFallbackRows;
         const SsaValueId list =
-            b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss),
-                       /*is_volatile=*/true);
+            b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
         const SsaValueId used_ptr = b.Select(
             b.IsNullPtr(list), b.ConstTablePtr(ct_fbmax, env.dom_miss), list);
         const SsaValueId used = b.Load(used_ptr, SsaType::I64(), 8);
@@ -3038,8 +3012,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
 
     const auto wh_out = b.EndLoop(wh, std::array{b.Add(iv, step)});
     b.Return(entry_id_iv
-                 ? b.Sub(wh_out[0], b.DescLoad(desc, 4U * 8U, SsaType::I64(),
-                                               /*is_volatile=*/true))
+                 ? b.Sub(wh_out[0], b.DescLoad(desc, 4U * 8U, SsaType::I64()))
                  : count);
     return true;
   };
