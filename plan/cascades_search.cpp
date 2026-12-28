@@ -2931,6 +2931,7 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
           StrSet gk;
           StrSet aliased_gk;
           bool any_aliased = false;
+          bool emit_key_ok = true;
           bool gk_has_double = false;
           for (const Expr& g : gsets) {
             const Col& gc = ColOf(g);
@@ -2938,23 +2939,45 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
                 dom && dom->type == VT::kDouble) {
               gk_has_double = true;
             }
-            gk.insert(gc.ToString());
-            std::string out_name = gc.ToString();
+            const std::string raw_name = gc.ToString();
+            gk.insert(raw_name);
+            std::string out_name = raw_name;
+            std::string bare_out = gc.name;
+            bool key_aliased = false;
             for (const NE& t : e.target_list) {
               if (IsCol(t.expression) &&
                   (ColOf(t.expression) == gc ||
                    (ColOf(t.expression).schema.empty() &&
                     ColOf(t.expression).name == gc.name))) {
-                if (!t.name.empty() && t.name != gc.name) {
+                if (!t.name.empty() && !IdentifierEquals(t.name, gc.name)) {
                   out_name = t.name;
+                  bare_out = t.name;
                   any_aliased = true;
+                  key_aliased = true;
                 }
                 break;
               }
             }
+            if (!e.target_list.empty()) {
+              if (bare_out.empty() || out_counts[AsciiToLower(bare_out)] != 1) {
+                emit_key_ok = false;
+              }
+              if (key_aliased &&
+                  (out_name.find('.') != std::string::npos ||
+                   NameShadowsTableColumn(table_schemas, column_registry,
+                                          out_name))) {
+                emit_key_ok = false;
+              }
+            }
             aliased_gk.insert(std::move(out_name));
           }
-          if (!has_mismatched_grouping && !gk_has_double) {
+          // Never leak raw `gk` once any group key is emitted under a different
+          // alias; downstream consumers (e.g. kCteConsumer) could otherwise
+          // bind the dropped name to an unrelated aggregate output such as
+          // `SUM(x) AS k`.
+          StrSet& out_gk = any_aliased ? aliased_gk : gk;
+          const bool can_emit_key = emit_key_ok && out_gk.size() == gk.size();
+          if (can_emit_key && !has_mismatched_grouping && !gk_has_double) {
             // Split binary and und:ci/unknown dependents into separate FDs so a
             // single und:ci aggregate does not downgrade binary determination.
             StrSet dep_bin;
@@ -2969,7 +2992,8 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
               if (t.expression && IsCol(t.expression)) {
                 const Col& sc = ColOf(t.expression);
                 if (gk.contains(sc.ToString()) &&
-                    IdentifierEquals(t.name, sc.name)) {
+                    (IdentifierEquals(t.name, sc.name) ||
+                     out_gk.contains(t.name))) {
                   continue;
                 }
                 if (!IdentifierEquals(t.name, sc.name) &&
@@ -3002,17 +3026,16 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
               }
             }
             if (!dep_bin.empty()) {
-              push_fd(FunctionalDependency{.determinant = gk,
+              push_fd(FunctionalDependency{.determinant = out_gk,
                                            .dependent = std::move(dep_bin)});
             }
             if (!dep_ci.empty()) {
-              push_fd(FunctionalDependency{.determinant = gk,
+              push_fd(FunctionalDependency{.determinant = out_gk,
                                            .dependent = std::move(dep_ci)});
             }
           }
-          push_ck(std::move(gk));
-          if (any_aliased) {
-            push_ck(std::move(aliased_gk));
+          if (can_emit_key) {
+            push_ck(std::move(out_gk));
           }
         }
       }
@@ -3206,6 +3229,20 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
             for (const auto& fd : sp.functional_dependencies) {
               rg::for_each(fd.determinant, record_src);
               rg::for_each(fd.dependent, record_src);
+            }
+            if (srels.size() > 1) {
+              for (const std::string& srel : srels) {
+                const auto sit = table_schemas.find(srel);
+                if (sit == table_schemas.end()) {
+                  continue;
+                }
+                for (size_t ci = 0; ci < sit->second.ColumnCount(); ++ci) {
+                  const std::string& cn = sit->second.GetColumn(ci).Name().name;
+                  if (!cn.empty()) {
+                    record_src(srel + "." + cn);
+                  }
+                }
+              }
             }
             const auto remap_bare =
                 [&](const std::string& s) -> std::optional<std::string> {

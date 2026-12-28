@@ -1350,8 +1350,11 @@ TEST(CascadesTest, LogicalPropertiesAggregationAndLimitOne) {
           .target_list = {NamedExpression(
               "dept", ColumnValueExp(ColumnName("t1", "dept_id")))},
           .grouping_sets = {ColumnValueExp(ColumnName("t1", "dept_id"))}});
-  EXPECT_TRUE(
+  // R2-P0-8: when a grouping key is aliased (`t1.dept_id AS dept`), do not
+  // leak the dropped raw input column `t1.dept_id` into candidate_keys.
+  EXPECT_FALSE(
       memo.Get(agg_group).logical_properties.IsUniqueOn({"t1.dept_id"}));
+  EXPECT_TRUE(memo.Get(agg_group).logical_properties.IsUniqueOn({"dept"}));
   EXPECT_FALSE(memo.Get(agg_group).logical_properties.max_1_row);
 
   const GroupId scalar_agg = memo.EnsureDerivedGroup({"t1"}, "agg_scalar");

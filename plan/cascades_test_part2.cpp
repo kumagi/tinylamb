@@ -7594,4 +7594,124 @@ TEST(CascadesTest, FdCollationDoesNotDowngradeDeterminantFromDependent) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, AggregationAliasedKeyAndCteConsumerSchemaCollision) {
+  Column only_t("only_t", ValueType::kInt64);
+  only_t.SetNotNull(true);
+  const Schema tsc(
+      "t",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
+       Column("y", ValueType::kInt64), only_t});
+  // `r.id` is nullable and carries no properties in `sp`.
+  const Schema rsc(
+      "r", {Column("id", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema c_agg_sc(
+      "c_agg", {Column("a", ValueType::kInt64), Column("k", ValueType::kInt64),
+                Column("sum_y", ValueType::kInt64)});
+  const Schema c_join_sc("c_join", {Column("id", ValueType::kInt64),
+                                    Column("only_t", ValueType::kInt64)});
+
+  Memo m;
+  m.SetTableSchemas({{"t", tsc}, {"r", rsc}});
+  (void)m.Build({"t", "r"});
+  ASSERT_TRUE(m.RegisterAuxRelation("c_agg"));
+  ASSERT_TRUE(m.RegisterAuxRelation("c_join"));
+  const GroupId gt = m.EnsureGroup({"t"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const Expression sum_x = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression sum_y = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "y")));
+
+  // (a) `t.k AS a, SUM(t.x) AS k, SUM(t.y) AS sum_y`: raw `t.k` must not leak.
+  const GroupId gagg = m.EnsureDerivedGroup({"t"}, "agg_rename_k");
+  ASSERT_TRUE(m.AddExpression(
+      gagg,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("a", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("k", sum_x), NamedExpression("sum_y", sum_y)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  const auto& ap = m.Get(gagg).logical_properties;
+  EXPECT_FALSE(ap.IsUniqueOn({"t.k"}));
+  EXPECT_TRUE(ap.IsUniqueOn({"a"}));
+  EXPECT_FALSE(ap.Determines({"t.k"}, {"sum_y"}));
+  EXPECT_TRUE(ap.Determines({"a"}, {"sum_y"}));
+
+  const GroupId gc_agg = m.EnsureDerivedGroup({"c_agg"}, "cons_agg");
+  ASSERT_TRUE(m.AddExpression(
+      gc_agg, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                                .children = {gagg},
+                                .table = "c_agg",
+                                .output_schema = c_agg_sc}));
+  const auto& cap = m.Get(gc_agg).logical_properties;
+  EXPECT_FALSE(cap.IsUniqueOn({"c_agg.k"}));
+  EXPECT_TRUE(cap.IsUniqueOn({"c_agg.a"}));
+  EXPECT_FALSE(cap.Determines({"c_agg.k"}, {"c_agg.sum_y"}));
+  EXPECT_TRUE(cap.Determines({"c_agg.a"}, {"c_agg.sum_y"}));
+
+  // Alias shadowing base column `t.x` fails closed.
+  const GroupId gshadow = m.EnsureDerivedGroup({"t"}, "agg_alias_shadow");
+  ASSERT_TRUE(m.AddExpression(
+      gshadow,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("x", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("k", sum_y)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_TRUE(m.Get(gshadow).logical_properties.candidate_keys.empty());
+  EXPECT_TRUE(
+      m.Get(gshadow).logical_properties.functional_dependencies.empty());
+
+  // Duplicate output alias (`t.k AS a, SUM(t.y) AS a`) fails closed.
+  const GroupId gdup_alias = m.EnsureDerivedGroup({"t"}, "agg_dup_alias");
+  ASSERT_TRUE(m.AddExpression(
+      gdup_alias,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("a", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("a", sum_y)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_TRUE(m.Get(gdup_alias).logical_properties.candidate_keys.empty());
+
+  // Duplicate unaliased output (`t.k AS k, SUM(t.y) AS k`) fails closed.
+  const GroupId gdup_raw = m.EnsureDerivedGroup({"t"}, "agg_dup_raw");
+  ASSERT_TRUE(m.AddExpression(
+      gdup_raw,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("k", sum_y)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_TRUE(m.Get(gdup_raw).logical_properties.candidate_keys.empty());
+
+  // (b) Multi-relation kCteConsumer checks table_schemas even when `r.id` has
+  // no properties in `sp`, while keeping unambiguous `t.only_t`.
+  const GroupId gj = m.EnsureDerivedGroup({"t", "r"}, "join_tr_bare");
+  ASSERT_TRUE(m.AddExpression(
+      gj, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gt, gr},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp("t.k"), BinaryOperation::kEquals,
+                                ColumnValueExp("r.b"))}));
+  const GroupId gc_join = m.EnsureDerivedGroup({"c_join"}, "cons_join");
+  ASSERT_TRUE(m.AddExpression(
+      gc_join, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                                 .children = {gj},
+                                 .table = "c_join",
+                                 .output_schema = c_join_sc}));
+  const auto& cjp = m.Get(gc_join).logical_properties;
+  EXPECT_FALSE(cjp.IsNotNull("c_join.id"));
+  EXPECT_FALSE(cjp.IsUniqueOn({"c_join.id"}));
+  EXPECT_TRUE(cjp.IsNotNull("c_join.only_t"));
+}
+
 }  // namespace tinylamb::cascades
