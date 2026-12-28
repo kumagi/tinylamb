@@ -1629,6 +1629,44 @@ bool ExtractColConst(const BinaryExpression& bin, const CN** col,
   return true;
 }
 
+bool IsConsumedRangeConj(const Expr& conj, const Schema& sc,
+                         const SlotSet& consumed) {
+  if (!conj || !IsBin(conj)) {
+    return false;
+  }
+  const auto& b = conj->AsBinaryExpression();
+  if (b.Op() != BO::kEquals && b.Op() != BO::kLessThan &&
+      b.Op() != BO::kLessThanEquals && b.Op() != BO::kGreaterThan &&
+      b.Op() != BO::kGreaterThanEquals) {
+    return false;
+  }
+  const CN* col = nullptr;
+  const Value* val = nullptr;
+  if (!ExtractColConst(b, &col, &val) || val->IsNull() ||
+      ContainsParameterSlot(conj)) {
+    return false;
+  }
+  const int off = sc.Offset(*col);
+  return off >= 0 && consumed.contains(ToSlot(off)) &&
+         plan_detail::BoundForCol(sc.GetColumn(ToSz(off)), *val).has_value();
+}
+
+double EstimateResidualScanFilterCpu(Exprs res_conjs, const Schema& sc,
+                                     const TS& st, double eval_rows,
+                                     double min_sel, bool allow_reorder,
+                                     const RC& ctx) {
+  if (res_conjs.empty() || !(eval_rows > 0.0) || !std::isfinite(eval_rows)) {
+    return 0.0;
+  }
+  if (allow_reorder && res_conjs.size() >= 2) {
+    OrderConjunctsByPredicateRank(&res_conjs, sc, st, &ctx);
+  }
+  const double per_row = EstimateScanFilterPerRow(CombineConjuncts(res_conjs),
+                                                  sc, st, min_sel, &ctx);
+  const double cpu = eval_rows * per_row;
+  return (std::isfinite(cpu) && cpu > 0.0) ? cpu : 0.0;
+}
+
 std::optional<std::vector<Vals>> DisjunctiveIndexPrefixes(const Expr& filter,
                                                           const Schema& sc,
                                                           const Index& idx) {
@@ -1843,13 +1881,47 @@ std::optional<Alt> BuildMultiIndexCovering(
   const double crows = std::max(1.0, ToD(st.Rows()) * fsel);
   double access = 0.0;
   double index_io = 0.0;
+  double min_rr = std::numeric_limits<double>::infinity();
+  SlotSet cov_slots;
   for (const BitmapIndexRange& r : chosen) {
     const double rr = std::max(1.0, rrows(r));
+    min_rr = std::min(min_rr, rr);
     access += rr;
     index_io += rr * kCoveringIndexCostFactor * IndexBloatFactor(st, *r.index);
+    if (r.index != nullptr && !r.index->sc_.key_.empty()) {
+      cov_slots.insert(r.index->sc_.key_.front());
+    }
   }
   access = std::max(access, crows * ToD(chosen.size()));
   index_io = std::max(index_io, access * kCoveringIndexCostFactor);
+  Exprs consumed_conjs;
+  Exprs res_conjs;
+  if (filter) {
+    for (const Expr& conj : SplitConjuncts(filter)) {
+      if (!conj || IsConstTrue(conj)) {
+        continue;
+      }
+      if (IsConsumedRangeConj(conj, sc, cov_slots)) {
+        consumed_conjs.push_back(conj);
+      } else {
+        res_conjs.push_back(conj);
+      }
+    }
+  }
+  const double cov_eval_rows =
+      (st.Rows() > 0 && !consumed_conjs.empty())
+          ? std::clamp(
+                ToD(st.Rows()) *
+                    Selectivity(st, sc, CombineConjuncts(consumed_conjs), &ctx),
+                crows, std::max(crows, ToD(st.Rows())))
+          : std::max(crows, min_rr);
+  const double cov_min_sel =
+      (st.IsMeasured() && st.Rows() > 0 && cov_eval_rows > 0.0)
+          ? std::clamp((ToD(st.Rows()) * fsel) / cov_eval_rows, 0.0, 1.0)
+          : 0.0;
+  const double filter_cpu = EstimateResidualScanFilterCpu(
+      std::move(res_conjs), sc, st, cov_eval_rows, cov_min_sel,
+      filter && !ContainsVolatileCall(filter), ctx);
   Plan cov = make_shared<MultiIndexCoveringScanPlan>(
       tbl, st, std::move(chosen), scan_pred, RowEstimate(crows),
       RowEstimate(access + crows));
@@ -1869,7 +1941,8 @@ std::optional<Alt> BuildMultiIndexCovering(
   cov_mb.row_size_bytes = ToD(cov_row_bytes);
   const double spill_io =
       c::EstimateMemorySpillCost(c::OperatorCostKind::kSort, access, cov_mb);
-  const double cost = std::max(1.0, index_io + sort_cpu + merge_cpu + spill_io);
+  const double cost =
+      std::max(1.0, index_io + sort_cpu + merge_cpu + spill_io) + filter_cpu;
   Alt alt = MkAlt(std::move(cov), cost, crows);
   // Multi-index covering scan intersects/sorts all index ranges before
   // emitting the first row.
@@ -1877,7 +1950,7 @@ std::optional<Alt> BuildMultiIndexCovering(
   alt.has_startup_cost = true;
   alt.cost_breakdown = {.startup = cost,
                         .total = cost,
-                        .cpu = sort_cpu + merge_cpu,
+                        .cpu = sort_cpu + merge_cpu + filter_cpu,
                         .seq_io = index_io,
                         .spill_io = spill_io};
   return alt;
@@ -2207,7 +2280,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     return u_scan > 0.0 ? (1.0 + (0.20 * u_scan)) : 1.0;
   };
   const auto push_bm = [&](std::vector<BitmapIndexRange> br, BitmapCombine comb,
-                           double br_rows, double acc) {
+                           double br_rows, double acc,
+                           const Expr& consumed_disj = nullptr) {
     if (!lowering_admission::CanLowerBitmapScan(br.size(), scan_pred)) {
       return;
     }
@@ -2217,6 +2291,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     }
     double bloat_sum = 0.0;
     double leaf_io = 0.0;
+    SlotSet bm_slots;
     const double per_idx_acc = br.empty() ? 0.0 : (acc / ToD(br.size()));
     for (const BitmapIndexRange& r : br) {
       const double r_bloat =
@@ -2225,8 +2300,59 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       if (r.index != nullptr) {
         leaf_io += IndexLeafPageIoCost(st, *r.index, per_idx_acc,
                                        ToD(st.Rows()), r_bloat);
+        if (!r.index->sc_.key_.empty()) {
+          bm_slots.insert(r.index->sc_.key_.front());
+        }
       }
     }
+    Exprs bm_res;
+    bool disj_consumed = false;
+    if (filter) {
+      const std::string consumed_disj_text =
+          consumed_disj ? consumed_disj->ToString() : std::string{};
+      for (const Expr& conj : SplitConjuncts(filter)) {
+        if (!conj || IsConstTrue(conj)) {
+          continue;
+        }
+        if (comb == BitmapCombine::kAnd) {
+          if (IsConsumedRangeConj(conj, sc, bm_slots)) {
+            continue;
+          }
+        } else if (consumed_disj &&
+                   (conj.get() == consumed_disj.get() ||
+                    conj->ToString() == consumed_disj_text) &&
+                   rg::all_of(relational_detail::SplitDisjuncts(conj),
+                              [&](const Expr& part) {
+                                return rg::all_of(
+                                    SplitConjuncts(part), [&](const Expr& pc) {
+                                      return !pc || IsConstTrue(pc) ||
+                                             IsConsumedRangeConj(pc, sc,
+                                                                 bm_slots);
+                                    });
+                              })) {
+          disj_consumed = true;
+          continue;
+        }
+        bm_res.push_back(conj);
+      }
+    }
+    double bm_eval_rows = br_rows;
+    if (comb == BitmapCombine::kOr && consumed_disj && !bm_res.empty()) {
+      const double cap = st.Rows() > 0 ? std::min(acc, ToD(st.Rows())) : acc;
+      const double union_est =
+          (disj_consumed && st.Rows() > 0)
+              ? std::min(cap, ToD(st.Rows()) *
+                                  Selectivity(st, sc, consumed_disj, &ctx))
+              : cap;
+      bm_eval_rows = std::max(br_rows, union_est);
+    }
+    const double bm_min_sel =
+        (st.IsMeasured() && st.Rows() > 0 && bm_eval_rows > 0.0)
+            ? std::clamp((ToD(st.Rows()) * fsel) / bm_eval_rows, 0.0, 1.0)
+            : 0.0;
+    const double bm_fcpu = EstimateResidualScanFilterCpu(
+        std::move(bm_res), sc, st, bm_eval_rows, bm_min_sel,
+        filter && !ContainsVolatileCall(filter), ctx);
     const double avg_bloat = br.empty() ? 1.0 : (bloat_sum / ToD(br.size()));
     Plan bm = make_shared<BitmapScanPlan>(tbl, st, std::move(br), comb,
                                           scan_pred, RowEstimate(br_rows),
@@ -2251,7 +2377,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         br_rows * heap_fetch * (1.0 - (0.5 * std::sqrt(density)));
     const double u_mult = scan_uncertainty_mult(/*covering=*/false);
     const double cost =
-        std::max(1.0, (index_io + sort_cpu + fetch_io + spill_io) * u_mult);
+        std::max(1.0, (index_io + sort_cpu + fetch_io + spill_io) * u_mult) +
+        bm_fcpu;
     Alt alt = MkAlt(fin(std::move(bm), true), cost, br_rows);
     // BitmapScan materializes and sorts all matching RowPositions before
     // emitting rows.
@@ -2259,7 +2386,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     alt.has_startup_cost = true;
     alt.cost_breakdown = {.startup = cost,
                           .total = cost,
-                          .cpu = sort_cpu * u_mult,
+                          .cpu = (sort_cpu * u_mult) + bm_fcpu,
                           .seq_io = index_io * u_mult,
                           .rand_io = fetch_io * u_mult,
                           .spill_io = spill_io * u_mult};
@@ -2445,7 +2572,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
             acc += EstimateBitmapRangeRows(st, r);
           }
           push_bm(std::move(ors), BitmapCombine::kOr,
-                  std::max(1.0, fsel * ToD(st.Rows())), std::max(1.0, acc));
+                  std::max(1.0, fsel * ToD(st.Rows())), std::max(1.0, acc),
+                  disj);
         }
       }
     }
@@ -2528,11 +2656,31 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
             const double fetch_io =
                 (acc * heap_fetch * IndexClusteringPenalty(st, idx) * bloat) +
                 IndexLeafPageIoCost(st, idx, acc, ToD(st.Rows()), bloat);
+            const SlotSet skip_consumed{ks[1]};
+            Exprs skip_res;
+            for (const Expr& conj : SplitConjuncts(filter)) {
+              if (conj && !IsConstTrue(conj) &&
+                  !IsConsumedRangeConj(conj, sc, skip_consumed)) {
+                skip_res.push_back(conj);
+              }
+            }
+            const double skip_out_est =
+                (st.IsMeasured() && st.Rows() > 0 && !card_ov.has_value())
+                    ? std::min(emit_rows, ToD(st.Rows()) * fsel)
+                    : emit_rows;
+            const double skip_min_sel =
+                (st.IsMeasured() && st.Rows() > 0 && acc > 0.0)
+                    ? std::clamp(skip_out_est / acc, 0.0, 1.0)
+                    : 0.0;
+            const double skip_fcpu = EstimateResidualScanFilterCpu(
+                std::move(skip_res), sc, st, acc, skip_min_sel,
+                !ContainsVolatileCall(filter), ctx);
             const double u_mult = scan_uncertainty_mult(/*covering=*/false);
-            const double cost = std::max(1.0, (seek_cpu + fetch_io) * u_mult);
+            const double cost =
+                std::max(1.0, (seek_cpu + fetch_io) * u_mult) + skip_fcpu;
             Alt salt = MkAlt(fin(std::move(sp), true), cost, emit_rows);
             salt.cost_breakdown = {.total = cost,
-                                   .cpu = seek_cpu * u_mult,
+                                   .cpu = (seek_cpu * u_mult) + skip_fcpu,
                                    .rand_io = fetch_io * u_mult};
             out.push_back(std::move(salt));
           }
@@ -2692,7 +2840,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       if (ors.size() == parts.size() && used_idxs.size() >= 2) {
         push_bm(std::move(ors), BitmapCombine::kOr,
                 std::max(1.0, fsel * ToD(st.Rows())),
-                std::max(1.0, sum_part_rows));
+                std::max(1.0, sum_part_rows), disj);
       }
     }
   }

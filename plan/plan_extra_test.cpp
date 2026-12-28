@@ -3909,4 +3909,185 @@ TEST(PlanExtraTest, ThreeWayJoinCeChecksAllLpPredsForCoverageAndFreshness) {
   db->DeleteAll();
 }
 
+const cascades::ImplementationRule& FindImplRule(std::string_view name) {
+  for (const cascades::ImplementationRule& rule :
+       DefaultImplementationRules().Rules()) {
+    if (rule.Name() == name) {
+      return rule;
+    }
+  }
+  ADD_FAILURE() << "missing implementation rule: " << name;
+  return DefaultImplementationRules().Rules().front();
+}
+
+PlanKind UnwrapLeafScanKind(const PlanBase* p) {
+  while (p != nullptr) {
+    if (p->NodeKind() == PlanKind::kRelationRename) {
+      p = static_cast<const RelationRenamePlan*>(p)->GetSource().get();
+    } else if (p->NodeKind() == PlanKind::kProjection) {
+      p = static_cast<const ProjectionPlan*>(p)->GetSource().get();
+    } else if (p->NodeKind() == PlanKind::kSelection) {
+      p = static_cast<const SelectionPlan*>(p)->Src().get();
+    } else {
+      return p->NodeKind();
+    }
+  }
+  return PlanKind::kValues;
+}
+
+TEST(PlanExtraTest, BitmapSkipAndMultiIndexScansChargeResidualFilterCpu) {
+  const std::string path = "scan_res_cpu_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const std::string tname = "t_bm";
+  const Schema sc(
+      tname, {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+              Column("s", ValueType::kVarChar)});
+  const std::string cov_name = "t_cov";
+  const Schema cov_sc(cov_name, {Column("k0", ValueType::kInt64),
+                                 Column("k1", ValueType::kInt64),
+                                 Column("s", ValueType::kVarChar)});
+  TransactionContext tx = db->BeginContext();
+  ASSERT_SUCCESS(db->CreateTable(tx, sc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_k0", {0}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_k1", {1}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_k01", {0, 1}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_v, db->GetTable(tx, tname));
+  auto tbl = std::make_shared<Table>(std::move(tbl_v));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(20000,
+             {plan_detail::MakeUniformIntRangeStats(0, 1, 20000, 0),
+              plan_detail::MakeUniformIntRangeStats(0, 19999, 20000, 0),
+              ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000,
+                                        {}, {}, {}, {}, 0.0, 0.0, 1.0, 16.0)},
+             1, true);
+
+  ASSERT_SUCCESS(db->CreateTable(tx, cov_sc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, cov_name, IndexSchema("idx_ck0", {0}, {2}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, cov_name, IndexSchema("idx_ck1", {1}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, ctbl_v, db->GetTable(tx, cov_name));
+  auto ctbl = std::make_shared<Table>(std::move(ctbl_v));
+  auto cst = std::make_shared<TableStatistics>(cov_sc);
+  cst->Assign(20000,
+              {plan_detail::MakeUniformIntRangeStats(0, 1, 20000, 0),
+               plan_detail::MakeUniformIntRangeStats(0, 1, 20000, 0),
+               ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000,
+                                         {}, {}, {}, {}, 0.0, 0.0, 1.0, 16.0)},
+              1, true);
+
+  auto run_scan = [&](const std::string& rel, const std::shared_ptr<Table>& t,
+                      const std::shared_ptr<TableStatistics>& s,
+                      const Expression& pred) {
+    cascades::Memo memo;
+    const cascades::GroupId g = memo.Build({rel}, {{pred, {rel}}});
+    cascades::RuleContext rctx;
+    rctx.tables = {{rel, t}};
+    rctx.statistics = {{rel, s}};
+    rctx.effective_dop = 1;
+    return FindImplRule("scan").Apply(memo, g, memo.Get(g).expressions.front(),
+                                      {}, cascades::PhysicalProperties{}, rctx);
+  };
+  auto find_kind = [](const std::vector<cascades::PlanAlternative>& alts,
+                      PlanKind kind) -> std::vector<cascades::PlanAlternative> {
+    std::vector<cascades::PlanAlternative> out;
+    for (const auto& a : alts) {
+      if (UnwrapLeafScanKind(a.plan.get()) == kind) {
+        out.push_back(a);
+      }
+    }
+    return out;
+  };
+  auto mk_ge = [](const std::string& rel, const std::string& c) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(rel, c)),
+                               BinaryOperation::kGreaterThanEquals,
+                               ConstantValueExp(Value(int64_t{0})));
+  };
+  auto mk_eq0 = [](const std::string& rel, const std::string& c) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(rel, c)),
+                               BinaryOperation::kEquals,
+                               ConstantValueExp(Value(int64_t{0})));
+  };
+  auto mk_regex = [](const std::string& rel) {
+    return std::make_shared<FunctionCallExpression>(
+        "REGEXP_CONTAINS",
+        std::vector<Expression>{ColumnValueExp(ColumnName(rel, "s")),
+                                ConstantValueExp(Value("a.*b"))});
+  };
+  auto mk_and = [](const Expression& l, const Expression& r) {
+    return BinaryExpressionExp(l, BinaryOperation::kAnd, r);
+  };
+  auto mk_or = [](const Expression& l, const Expression& r) {
+    return BinaryExpressionExp(l, BinaryOperation::kOr, r);
+  };
+
+  // BitmapScan (kAnd): residual regex adds CPU & total cost.
+  const Expression bm_base = mk_and(mk_ge(tname, "k0"), mk_ge(tname, "k1"));
+  const Expression bm_regex = mk_and(bm_base, mk_regex(tname));
+  const auto bm0 =
+      find_kind(run_scan(tname, tbl, st, bm_base), PlanKind::kBitmapScan);
+  const auto bm1 =
+      find_kind(run_scan(tname, tbl, st, bm_regex), PlanKind::kBitmapScan);
+  ASSERT_EQ(bm0.size(), 1U);
+  ASSERT_EQ(bm1.size(), 1U);
+  EXPECT_NEAR(bm1[0].cost_breakdown.cpu - bm0[0].cost_breakdown.cpu,
+              20000.0 * 40.0 * 0.05, 1e-3);
+  EXPECT_GT(bm1[0].local_cost, bm0[0].local_cost + 30000.0);
+
+  // BitmapScan (kOr) with equality arms keeps `acc` identical so the CPU delta
+  // cleanly isolates the residual regex inside the first disjunct (~10001*2).
+  const Expression or_base = mk_or(mk_eq0(tname, "k0"), mk_eq0(tname, "k1"));
+  const Expression or_regex =
+      mk_or(mk_and(mk_eq0(tname, "k0"), mk_regex(tname)), mk_eq0(tname, "k1"));
+  const auto bo0 =
+      find_kind(run_scan(tname, tbl, st, or_base), PlanKind::kBitmapScan);
+  const auto bo1 =
+      find_kind(run_scan(tname, tbl, st, or_regex), PlanKind::kBitmapScan);
+  ASSERT_EQ(bo0.size(), 1U);
+  ASSERT_EQ(bo1.size(), 1U);
+  EXPECT_GT(bo1[0].cost_breakdown.cpu - bo0[0].cost_breakdown.cpu, 15000.0);
+
+  // IndexSkipScan (k1 bound, k0 low-NDV unconstrained): charges residual regex.
+  auto find_skip = [&](const std::vector<cascades::PlanAlternative>& alts)
+      -> std::vector<cascades::PlanAlternative> {
+    std::vector<cascades::PlanAlternative> out;
+    for (const auto& a : alts) {
+      const PlanBase* p = a.plan.get();
+      if (p != nullptr && p->NodeKind() == PlanKind::kIndexScan &&
+          static_cast<const IndexScanPlan*>(p)->SkipPrefixCols() > 0) {
+        out.push_back(a);
+      }
+    }
+    return out;
+  };
+  const Expression sk_base = mk_ge(tname, "k1");
+  const Expression sk_regex = mk_and(sk_base, mk_regex(tname));
+  const auto sk0 = find_skip(run_scan(tname, tbl, st, sk_base));
+  const auto sk1 = find_skip(run_scan(tname, tbl, st, sk_regex));
+  ASSERT_EQ(sk0.size(), 1U);
+  ASSERT_EQ(sk1.size(), 1U);
+  EXPECT_GT(sk1[0].cost_breakdown.cpu - sk0[0].cost_breakdown.cpu, 30000.0);
+  EXPECT_GT(sk1[0].local_cost - sk0[0].local_cost, 30000.0);
+
+  // MultiIndexCoveringScan with equality arms keeps `access` (and sort_cpu)
+  // identical while charging residual regex on the ~5000 intersected rows.
+  const Expression mc_base =
+      mk_and(mk_eq0(cov_name, "k0"), mk_eq0(cov_name, "k1"));
+  const Expression mc_regex = mk_and(mc_base, mk_regex(cov_name));
+  const auto mc0 = find_kind(run_scan(cov_name, ctbl, cst, mc_base),
+                             PlanKind::kMultiIndexCoveringScan);
+  const auto mc1 = find_kind(run_scan(cov_name, ctbl, cst, mc_regex),
+                             PlanKind::kMultiIndexCoveringScan);
+  ASSERT_EQ(mc0.size(), 1U);
+  ASSERT_EQ(mc1.size(), 1U);
+  EXPECT_GT(mc1[0].cost_breakdown.cpu - mc0[0].cost_breakdown.cpu, 8000.0);
+  EXPECT_GT(mc1[0].local_cost - mc0[0].local_cost, 8000.0);
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
