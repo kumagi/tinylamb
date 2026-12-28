@@ -3213,6 +3213,61 @@ TEST_F(ImplementationRulesTest,
   EXPECT_TRUE(inc_alts.empty());
 }
 
+TEST_F(ImplementationRulesTest, CrossComparisonsAfterEmptyAnalyzeUseFallbacks) {
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  const Schema rsc = lsc.WithName("r");
+  Table lt(lsc, 1), rt(rsc, 2);
+  TableStatistics lst(lsc), rst(rsc);
+  lst.Assign(30, {plan_detail::MakeUniformIntRangeStats(1, 30, 30, 0),
+                  ColumnStats::FromRawParts(ValueType::kVarChar, 30, 0, 30, {},
+                                            {}, {}, {}, 0.0)});
+  rst.Assign(0, {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {},
+                                           {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kVarChar, 0, 0, 0, {}, {},
+                                           {}, {}, 0.0)});
+  EXPECT_TRUE(plan_detail::HasUsableMeasuredColumns(rst));
+  rst.SetModificationCount(10);
+  EXPECT_FALSE(plan_detail::HasUsableMeasuredColumns(rst));
+  Memo memo;
+  const GroupId g = memo.Build({"l", "r"});
+  const GroupId gl = memo.FindGroup({"l"});
+  const GroupId gr = memo.FindGroup({"r"});
+  const std::vector<BestPlan> children{
+      {.plan = std::make_shared<FullScanPlan>(lt, lst),
+       .estimated_rows = 30,
+       .group = gl},
+      {.plan = std::make_shared<FullScanPlan>(rt, rst),
+       .estimated_rows = 10,
+       .group = gr}};
+  const auto estimate = [&](const Expression& pred) {
+    const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                               .children = {gl, gr},
+                               .predicate = pred};
+    const auto est = EstimateLogicalOperatorCardinality(memo, g, le, children,
+                                                        RuleContext::Empty());
+    return est ? est->rows : -1.0;
+  };
+  const Expression lt_key =
+      MakeEq("l", "k", "r", "k", BinaryOperation::kLessThan);
+  const Expression lower = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k")),
+                          BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{5}))),
+      BinaryOperation::kGreaterThanEquals,
+      ColumnValueExp(ColumnName("r", "k")));
+
+  EXPECT_DOUBLE_EQ(estimate(lt_key), 100.0);
+  EXPECT_DOUBLE_EQ(
+      estimate(BinaryExpressionExp(lt_key, BinaryOperation::kAnd, lower)),
+      30.0);
+  EXPECT_DOUBLE_EQ(
+      estimate(MakeEq("r", "s", "l", "s", BinaryOperation::kLessThan)), 100.0);
+  EXPECT_DOUBLE_EQ(
+      estimate(MakeEq("l", "k", "r", "k", BinaryOperation::kNotEquals)), 270.0);
+  EXPECT_DOUBLE_EQ(estimate(MakeEq("l", "k", "r", "k")), 10.0);
+}
+
 TEST_F(ImplementationRulesTest, BandJoinAndNullAwareAntiAndUnmeasuredCe) {
   // Q46-style band join: f.ts >= d.ts AND f.ts <= d.ts + 5 on [1, 10000].
   const Schema fsc("f", {Column("ts", ValueType::kInt64)});
@@ -14535,8 +14590,8 @@ struct CustomStatsStubPlan final : public PlanBase {
   const Table* ScanSource() const override { return nullptr; }
   const Schema& GetSchema() const override { return sc; }
   const TableStatistics& GetStats() const override { return ts; }
-  size_t AccessRowCount() const override { return ts.Rows(); }
-  size_t EmitRowCount() const override { return ts.Rows(); }
+  size_t AccessRowCount() const override { return ts.LiveRows(); }
+  size_t EmitRowCount() const override { return ts.LiveRows(); }
   void Dump(std::ostream& o, int) const override { o << sc.Name(); }
   std::string ToString() const override { return std::string(sc.Name()); }
 };
@@ -14574,9 +14629,15 @@ TEST_F(ImplementationRulesTest,
       "l", {Column("k", ValueType::kInt64), Column("dt", ValueType::kInt64)});
   const Plan rplan = std::make_shared<FullScanPlan>(*rtbl, *rst);
   auto lookup_cost = [&](int64_t dt_lo, int64_t dt_hi, bool measured,
-                         bool contradictory = false) -> double {
+                         bool contradictory = false,
+                         bool grew_from_empty = false) -> double {
     TableStatistics lst(lsc);
-    if (measured) {
+    if (grew_from_empty) {
+      const auto empty = ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0,
+                                                   {}, {}, {}, {}, 0.0);
+      lst.Assign(0, {empty, empty});
+      lst.SetModificationCount(10);
+    } else if (measured) {
       lst.Assign(10,
                  {plan_detail::MakeUniformIntRangeStats(0, 99, 10, 0),
                   plan_detail::MakeUniformIntRangeStats(dt_lo, dt_hi, 10, 0)},
@@ -14625,6 +14686,10 @@ TEST_F(ImplementationRulesTest,
   const double c_broad = lookup_cost(0, 9, /*measured=*/true);
   const double c_empty =
       lookup_cost(0, 999, /*measured=*/true, /*contradictory=*/true);
+  EXPECT_DOUBLE_EQ(
+      lookup_cost(990, 999, /*measured=*/true,
+                  /*contradictory=*/false, /*grew_from_empty=*/true),
+      c_unmeas);
   EXPECT_LT(c_sel, c_unmeas * 0.25);
   EXPECT_LT(c_unmeas * 1.5, c_broad);
   EXPECT_LE(c_empty, c_sel);

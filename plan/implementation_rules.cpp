@@ -4934,6 +4934,10 @@ std::optional<double> TryEstimateSingleCrossCmp(const BP& left, const BP& right,
   const Schema& rsc = right.plan->GetSchema();
   const TS& lst = left.plan->GetStats();
   const TS& rst = right.plan->GetStats();
+  if (!plan_detail::HasUsableMeasuredColumns(lst) ||
+      !plan_detail::HasUsableMeasuredColumns(rst)) {
+    return std::nullopt;
+  }
   const BO op = b.Op();
   if (const auto ab = ParseAffineCrossIneq(b, lsc, rsc)) {
     if (ToSz(ab->l_off) < lst.Columns() && ToSz(ab->r_off) < rst.Columns()) {
@@ -5608,6 +5612,8 @@ double EstimateResidualSelectivity(const BP& left, const BP& right,
   const Schema& rsc = right.plan->GetSchema();
   const TS& lst = left.plan->GetStats();
   const TS& rst = right.plan->GetStats();
+  const bool can_measure_band = plan_detail::HasUsableMeasuredColumns(lst) &&
+                                plan_detail::HasUsableMeasuredColumns(rst);
   for (const Expr& conj : SplitConjuncts(residual)) {
     if (!conj) {
       continue;
@@ -5641,7 +5647,8 @@ double EstimateResidualSelectivity(const BP& left, const BP& right,
                      is_lt ? b.Right()->ToString() : b.Left()->ToString(), conj,
                      false};
         if (const auto ab = ParseAffineCrossIneq(b, lsc, rsc);
-            ab.has_value() && ToSz(ab->l_off) < lst.Columns() &&
+            can_measure_band && ab.has_value() &&
+            ToSz(ab->l_off) < lst.Columns() &&
             ToSz(ab->r_off) < rst.Columns() &&
             lst.Column(ToSz(ab->l_off)).IsMeasured() &&
             rst.Column(ToSz(ab->r_off)).IsMeasured()) {
@@ -8565,6 +8572,7 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     double range_sel = 1.0;
     if (adopted_count > 0) {
       const TS& lst = left.plan->GetStats();
+      const bool l_ok = plan_detail::HasUsableMeasuredColumns(lst);
       const bool r_ok = has_stats && rst->IsMeasured() &&
                         ToSz(rslot) < rst->Columns() &&
                         ToSz(rslot) < phys.ColumnCount() &&
@@ -8603,8 +8611,7 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
       }
       const auto eval_band_sel =
           [&](const LeftColBand& b) -> std::optional<double> {
-        if (!r_ok || !lst.IsMeasured() || b.loff < 0 ||
-            ToSz(b.loff) >= lst.Columns() ||
+        if (!r_ok || !l_ok || b.loff < 0 || ToSz(b.loff) >= lst.Columns() ||
             ToSz(b.loff) >= lsc.ColumnCount() ||
             lst.Column(ToSz(b.loff)).Unmeasured()) {
           return std::nullopt;
@@ -8625,7 +8632,7 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
       };
       bool handled_interval_pair = false;
       if (bands.size() == 2 && bands[0].loff >= 0 && bands[1].loff >= 0 &&
-          bands[0].loff != bands[1].loff && lst.IsMeasured()) {
+          bands[0].loff != bands[1].loff && l_ok) {
         // `has_hi && !has_lo` is `R >= L_lo` / `R > L_lo` (lower bound on R);
         // `has_lo && !has_hi` is `R <= L_hi` / `R < L_hi` (upper bound on R).
         const LeftColBand* lo_b = nullptr;

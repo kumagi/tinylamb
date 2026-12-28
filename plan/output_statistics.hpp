@@ -23,6 +23,13 @@ class Table;
 
 namespace tinylamb::plan_detail {
 
+// ANALYZE on an empty table still measures its columns, but their zero counts
+// describe no part of the population once rows have been inserted.
+[[nodiscard]] inline bool HasUsableMeasuredColumns(
+    const TableStatistics& st) noexcept {
+  return st.IsMeasured() && (st.Rows() > 0 || st.LiveRows() == 0);
+}
+
 // Canonical per-column serialized/in-memory width estimate shared by
 // EstimatePlanRowBytes, EstimateSchemaRowBytes, EffectiveEstimatedRowBytes,
 // and ProductPlan::BuildLeft().
