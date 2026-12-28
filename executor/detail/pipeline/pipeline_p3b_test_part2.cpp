@@ -28585,5 +28585,191 @@ TEST(PipelineP3bTest,
   }
 }
 
+TEST(PipelineP3bTest, FlatAoS16LargeParallelInitParityGrantAndSpill) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  const TestKnobsGuard no_override(0, false);
+  const ScopedEnvVar no_qmem("TINYLAMB_QUERY_MEMORY_BYTES", "");
+
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  constexpr size_t kRows = 262144;
+  auto make_build_key = [](size_t i, bool sparse) -> Value {
+    if (i == 0) return Value(int64_t{0});
+    if (sparse) {
+      if (i == 1) return Value(std::numeric_limits<int64_t>::min());
+      if (i == 2) return Value(std::numeric_limits<int64_t>::max());
+      if (i == 3) return Value(int64_t{-1});
+    }
+    if (i % 1024 == 7) return Value();
+    if (sparse) {
+      // Sparse keys force FlatAoS16 (span >> kMaxDirectArraySpan).
+      // Include a few duplicates to exercise chain linking and branchless RF.
+      const int64_t base =
+          static_cast<int64_t>((i < 1000 ? i : (i - (i % 5 == 0 ? 1 : 0))));
+      return Value(base * 100000);
+    }
+    // Dense range [0, 600000) -> DirectArray (>= 2 MiB direct_heads_).
+    return Value(static_cast<int64_t>(i * 2 + 10));
+  };
+
+  auto run_case = [&](size_t dop, bool sparse, bool always_spill,
+                      size_t grant_bytes, bool expect_spilled,
+                      int64_t* out_matches, int64_t* out_sum) {
+    const ScopedEnvVar spill_env("TINYLAMB_ALWAYS_SPILL",
+                                 always_spill ? "1" : "0");
+    const TestKnobsGuard spill_guard(0, always_spill);
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(grant_bytes, grant_bytes, 50));
+    PipelineContext ctx(nullptr, std::move(grant), dop);
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = sc;
+    spec.left_cols = spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    spec.dynamic_filter = !always_spill;
+    auto join = std::make_shared<OocHashJoinContext>(spec);
+    auto build = std::make_shared<OocHashBuildSink>(join);
+    ASSERT_SUCCESS(build->Init(&ctx, dop));
+
+    for (size_t off = 0; off < kRows; off += 1024) {
+      const size_t batch = std::min<size_t>(1024, kRows - off);
+      DataChunk ch(sc, batch);
+      for (size_t j = 0; j < batch; ++j) {
+        const size_t i = off + j;
+        ch.Append(Row(
+            {make_build_key(i, sparse), Value(static_cast<int64_t>(i % 97))}));
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(*build, &ctx, (off / 1024) % dop, ch));
+    }
+    ASSERT_SUCCESS(build->Combine(&ctx));
+    ASSERT_TRUE(build->Finalize(&ctx).HasValue());
+    EXPECT_EQ(join->spilled, expect_spilled);
+    if (!expect_spilled) {
+      EXPECT_EQ(join->hash_index.ViewDirectInt64().mode,
+                sparse ? PipelineJoinHashIndex::DirectMode::kNone
+                       : PipelineJoinHashIndex::DirectMode::kArray);
+    }
+
+    std::vector<DataChunk> probe_chunks;
+    DataChunk pch(sc, 1024);
+    for (size_t i = 0; i < 1024; ++i) {
+      Value k;
+      if (i == 0) {
+        k = Value(int64_t{0});
+      } else if (i == 1) {
+        k = Value(std::numeric_limits<int64_t>::min());
+      } else if (i == 2) {
+        k = Value(std::numeric_limits<int64_t>::max());
+      } else if (i == 3) {
+        k = Value(int64_t{-1});
+      } else if (i == 4) {
+        k = Value();
+      } else if (i % 3 == 0) {
+        k = make_build_key(i * 200, sparse);
+      } else {
+        k = Value(static_cast<int64_t>(99999999999LL + i));
+      }
+      pch.Append(Row({k, Value(int64_t{1})}));
+    }
+    probe_chunks.push_back(std::move(pch));
+    OocAdaptiveHashProbeSource probe(join, MakeTestTileSource(probe_chunks), {},
+                                     "LargeFlatAoS16Probe");
+    ASSERT_SUCCESS(probe.Open(&ctx));
+    int64_t matches = 0;
+    int64_t sum = 0;
+    DataChunk out;
+    while (true) {
+      auto more = TestNextChunk(probe, &ctx, &out, 1024);
+      ASSERT_SUCCESS(more.GetStatus());
+      if (!more.HasValue() || !more.Value()) break;
+      matches += static_cast<int64_t>(out.Size());
+      for (size_t r = 0; r < out.Size(); ++r) {
+        sum += out.RowAt(r)[1].AsInt64();
+      }
+    }
+    *out_matches = matches;
+    *out_sum = sum;
+    build.reset();
+    join.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  };
+
+  int64_t m1 = 0, s1 = 0, m8 = 0, s8 = 0, ms = 0, ss = 0;
+  run_case(1, /*sparse=*/true, /*always_spill=*/false, size_t{64} << 20, false,
+           &m1, &s1);
+  run_case(8, /*sparse=*/true, /*always_spill=*/false, size_t{64} << 20, false,
+           &m8, &s8);
+  EXPECT_GT(m1, 0);
+  EXPECT_EQ(m8, m1);
+  EXPECT_EQ(s8, s1);
+
+  run_case(8, /*sparse=*/true, /*always_spill=*/true, size_t{64} << 20, true,
+           &ms, &ss);
+  EXPECT_EQ(ms, m1);
+  EXPECT_EQ(ss, s1);
+
+  // DirectArray path (>= 2 MiB direct_heads_).
+  int64_t dm1 = 0, ds1 = 0, dm8 = 0, ds8 = 0;
+  run_case(1, /*sparse=*/false, /*always_spill=*/false, size_t{64} << 20, false,
+           &dm1, &ds1);
+  run_case(8, /*sparse=*/false, /*always_spill=*/false, size_t{64} << 20, false,
+           &dm8, &ds8);
+  EXPECT_GT(dm1, 0);
+  EXPECT_EQ(dm8, dm1);
+  EXPECT_EQ(ds8, ds1);
+
+  // Tight cap rejects resident build cleanly via spill with 0B grant leak.
+  int64_t mt = 0, st = 0;
+  {
+    const ScopedEnvVar tight_cap("TINYLAMB_QUERY_MEMORY_BYTES", "8388608");
+    run_case(8, /*sparse=*/true, /*always_spill=*/false, size_t{8} << 20, true,
+             &mt, &st);
+  }
+  EXPECT_EQ(mt, m1);
+  EXPECT_EQ(st, s1);
+
+  // Canceled deadline during large parallel init leaves index empty.
+  {
+    PipelineJoinHashIndex idx;
+    std::vector<Row> rows;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      rows.push_back(Row({Value(static_cast<int64_t>(i) * 100000)}));
+    }
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 8);
+    Transaction::ScopedThreadStatementDeadline expired(1);
+    EXPECT_EQ(idx.BuildInt64Parallel(rows, 0, 8, nullptr, &ctx).GetCode(),
+              StatusCode::kQueryCanceled);
+    EXPECT_EQ(idx.AllocatedBytes(), 0U);
+  }
+
+  // Unique non-null flat keys exercise direct contiguous RF observation.
+  {
+    const Schema key_sc("k", {Column("k", ValueType::kInt64)});
+    DataChunk chunk(key_sc, kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      chunk.Append(Row({Value(static_cast<int64_t>(i) * 100000 + 7)}));
+    }
+    TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(chunk, tile_arena, &tile));
+    for (const size_t dop : {1U, 8U}) {
+      PipelineJoinHashIndex idx;
+      RuntimeFilterBuilder rfb(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
+      ASSERT_SUCCESS(idx.BuildInt64Parallel(tile, 0, dop, &rfb));
+      EXPECT_EQ(rfb.Observations(), kRows);
+      EXPECT_FALSE(rfb.saw_null());
+      auto grp = rfb.Build(/*allow_reject_all=*/false);
+      ASSERT_NE(grp, nullptr);
+      EXPECT_FALSE(grp->Reject(7));
+      EXPECT_FALSE(grp->Reject(static_cast<int64_t>(kRows - 1) * 100000 + 7));
+      EXPECT_TRUE(grp->Reject(8));
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

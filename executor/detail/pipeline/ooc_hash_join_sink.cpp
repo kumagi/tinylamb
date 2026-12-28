@@ -8597,13 +8597,54 @@ Status FillRangeParallel(T* data, size_t count, const T& value, size_t dop,
     std::fill_n(data, count, value);
     return Status::kSuccess;
   }
-  return RunParallelTasks(tasks, [&](size_t w) {
-    const size_t lo = w * aligned_stride;
-    const size_t hi = std::min(count, lo + aligned_stride);
-    if (lo < hi) {
-      std::fill_n(data + lo, hi - lo, value);
+  return RunParallelTasks(
+      tasks, [data, count, aligned_stride, val = value](size_t w) {
+        const size_t lo = w * aligned_stride;
+        const size_t hi = std::min(count, lo + aligned_stride);
+        if (lo < hi) {
+          std::fill_n(data + lo, hi - lo, val);
+        }
+      });
+}
+
+Status ObserveFlatAoS16Keys(const PipelineContext* ctx,
+                            const FlatAoS16Slot* slots, size_t cap,
+                            size_t occupied_slots, const int64_t* flat_keys,
+                            size_t n, bool all_non_null,
+                            RuntimeFilterBuilder* rf_builder) {
+  if (rf_builder == nullptr) return Status::kSuccess;
+  if (!all_non_null) rf_builder->ObserveNull();
+  RETURN_IF_FAIL(RunAllocSafe([&] { rf_builder->Reserve(occupied_slots); },
+                              "runtime filter buffer allocation failed"));
+  if (flat_keys != nullptr && all_non_null && occupied_slots == n) {
+    return RunAllocSafe(
+        [&] { rf_builder->Observe(std::span<const int64_t>(flat_keys, n)); },
+        "runtime filter buffer allocation failed");
+  }
+  std::array<int64_t, 4096> rf_buf;
+  size_t rf_n = 0;
+  for (size_t s = 0; s < cap; ++s) {
+    RETURN_IF_FAIL(PollCancel(ctx, s));
+    const FlatAoS16Slot& slot = slots[s];
+    rf_buf[rf_n] = slot.key;
+    rf_n += static_cast<size_t>(slot.head != FlatAoS16Slot::kEmpty);
+    if (rf_n == rf_buf.size()) [[unlikely]] {
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&] {
+            rf_builder->Observe(std::span<const int64_t>(rf_buf.data(), rf_n));
+          },
+          "runtime filter buffer allocation failed"));
+      rf_n = 0;
     }
-  });
+  }
+  if (rf_n > 0) {
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&] {
+          rf_builder->Observe(std::span<const int64_t>(rf_buf.data(), rf_n));
+        },
+        "runtime filter buffer allocation failed"));
+  }
+  return Status::kSuccess;
 }
 }  // namespace
 
@@ -9543,25 +9584,9 @@ Status PipelineJoinHashIndex::BuildIntegers(
         ctx->r14_dedup_dropped_rows.fetch_add(n - occupied_slots_,
                                               std::memory_order_relaxed);
       }
-      if (rf_builder != nullptr) {
-        rf_builder->Reserve(occupied_slots_);
-        std::array<int64_t, 4096> rf_buf;
-        size_t rf_n = 0;
-        for (size_t s = 0; s < cap; ++s) {
-          RETURN_IF_FAIL(PollCancel(ctx, s));
-          if (int_slots_[s].head != FlatAoS16Slot::kEmpty) {
-            rf_buf[rf_n++] = int_slots_[s].key;
-            if (rf_n == rf_buf.size()) {
-              rf_builder->Observe(
-                  std::span<const int64_t>(rf_buf.data(), rf_n));
-              rf_n = 0;
-            }
-          }
-        }
-        if (rf_n > 0) {
-          rf_builder->Observe(std::span<const int64_t>(rf_buf.data(), rf_n));
-        }
-      }
+      RETURN_IF_FAIL(ObserveFlatAoS16Keys(ctx, int_slots_.data(), cap,
+                                          occupied_slots_, flat_keys, n,
+                                          /*all_non_null=*/true, rf_builder));
       return Status::kSuccess;
     }
     size_t serial_dropped = 0;
@@ -9762,26 +9787,8 @@ Status PipelineJoinHashIndex::BuildIntegers(
     ctx->r14_dedup_dropped_rows.fetch_add(base.back() - occupied_slots_,
                                           std::memory_order_relaxed);
   }
-  if (rf_builder != nullptr) {
-    if (base.back() != n) rf_builder->ObserveNull();
-    rf_builder->Reserve(occupied_slots_);
-    std::array<int64_t, 4096> rf_buf;
-    size_t rf_n = 0;
-    for (size_t s = 0; s < cap; ++s) {
-      RETURN_IF_FAIL(PollCancel(ctx, s));
-      if (int_slots_[s].head != FlatAoS16Slot::kEmpty) {
-        rf_buf[rf_n++] = int_slots_[s].key;
-        if (rf_n == rf_buf.size()) {
-          rf_builder->Observe(std::span<const int64_t>(rf_buf.data(), rf_n));
-          rf_n = 0;
-        }
-      }
-    }
-    if (rf_n > 0) {
-      rf_builder->Observe(std::span<const int64_t>(rf_buf.data(), rf_n));
-    }
-  }
-  return Status::kSuccess;
+  return ObserveFlatAoS16Keys(ctx, int_slots_.data(), cap, occupied_slots_,
+                              flat_keys, n, base.back() == n, rf_builder);
 }
 
 size_t PipelineJoinHashIndex::Find(uint64_t hash, int64_t int_key,
