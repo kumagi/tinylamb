@@ -29303,5 +29303,219 @@ TEST(PipelineP3bTest, E21FrameGuardNotNullForwardingAndOuterJoinSafety) {
   EXPECT_EQ(jit_rows, ast_rows);
 }
 
+TEST(PipelineP3bTest, P12aFilteredReduceAffineConditionalAndTrapSafety) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+
+  const Schema pre_sc(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("z", ValueType::kInt64)});
+  const Schema sink_sc(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("z", ValueType::kInt64)});
+  const Schema out_sc("o", {Column("s_aff", ValueType::kInt64),
+                            Column("s_cond", ValueType::kInt64),
+                            Column("s_cond_null", ValueType::kInt64),
+                            Column("s_div", ValueType::kInt64),
+                            Column("c_star", ValueType::kInt64)});
+  const Expression aff_expr = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{2})),
+                          BinaryOperation::kMultiply, ColumnValueExp("y")),
+      BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{1})));
+  const Expression cond_expr = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("z"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))),
+        ColumnValueExp("y")}},
+      ConstantValueExp(Value(int64_t{0})));
+  const Expression cond_null_expr = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("z"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))),
+        ColumnValueExp("y")}},
+      nullptr);
+  const Expression div_expr =
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{100})),
+                          BinaryOperation::kDivide, ColumnValueExp("x"));
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kNotEquals,
+                          ConstantValueExp(Value(int64_t{0})));
+  const std::array<size_t, 3> col_map{0, 1, 2};
+
+  DataChunk chunk_none(pre_sc);
+  DataChunk chunk_mix(pre_sc);
+  int64_t exp_aff = 0;
+  int64_t exp_cond = 0;
+  double exp_div = 0.0;
+  int64_t exp_cnt = 0;
+  for (int64_t i = 0; i < 512; ++i) {
+    chunk_none.Append(Row({(i % 2 == 0) ? Value() : Value(int64_t{0}), Value(i),
+                           Value(int64_t{1})}));
+    const Value x = (i % 13 == 0)
+                        ? Value()
+                        : Value((i % 5 == 0) ? int64_t{0} : (i % 17) + 1);
+    const Value y = (i % 11 == 0) ? Value() : Value(i);
+    const int64_t z = i % 3;
+    chunk_mix.Append(Row({x, y, Value(z)}));
+    if (!x.IsNull() && x.AsInt64() != 0) {
+      ++exp_cnt;
+      exp_div += 100.0 / static_cast<double>(x.AsInt64());
+      if (!y.IsNull()) {
+        exp_aff += 2 * y.AsInt64() + 1;
+        exp_cond += (z == 1) ? y.AsInt64() : 0;
+      }
+    }
+  }
+  TileArena arena;
+  TileView tile_none;
+  TileView tile_mix;
+  ASSERT_SUCCESS(TileViewFromDataChunk(chunk_none, arena, &tile_none));
+  ASSERT_SUCCESS(TileViewFromDataChunk(chunk_mix, arena, &tile_mix));
+
+  PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+  OocGroupAggSink sink(
+      sink_sc, {},
+      {AggregateExpressionExp(AggregationType::kSum, aff_expr),
+       AggregateExpressionExp(AggregationType::kSum, cond_expr),
+       AggregateExpressionExp(AggregationType::kSum, cond_null_expr),
+       AggregateExpressionExp(AggregationType::kSum, div_expr),
+       AggregateExpressionExp(AggregationType::kCount, nullptr)},
+      out_sc);
+  const auto i0 = LambProjectionStage::Match(0, aff_expr, sink_sc);
+  const auto i1 = LambProjectionStage::Match(1, cond_expr, sink_sc);
+  const auto i2 = LambProjectionStage::Match(2, cond_null_expr, sink_sc);
+  const auto i3 = LambProjectionStage::Match(3, div_expr, sink_sc);
+  ASSERT_TRUE(i0.has_value() && i1.has_value() && i2.has_value() &&
+              i3.has_value());
+  const std::vector<LambProjectionStage::Item> items{*i0, *i1, *i2, *i3};
+  sink.BindReduction({0}, {0}, nullptr, items);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::optional<size_t>, kept_none,
+      sink.TryConsumeFilteredTile(&ctx, 0, tile_none, pred, pre_sc, col_map));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::optional<size_t>, kept_mix,
+      sink.TryConsumeFilteredTile(&ctx, 0, tile_mix, pred, pre_sc, col_map));
+  if (StageEvalEnabled() && JitInt64Kernels::Available()) {
+    ASSERT_TRUE(kept_none.has_value());
+    EXPECT_EQ(*kept_none, 0U);
+    ASSERT_TRUE(kept_mix.has_value());
+    EXPECT_EQ(*kept_mix, static_cast<size_t>(exp_cnt));
+    EXPECT_EQ(sink.FusedFilterBatches(), 2U);
+  } else {
+    EXPECT_FALSE(kept_none.has_value());
+    EXPECT_FALSE(kept_mix.has_value());
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile_mix));
+  }
+  {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+    const ScopeExit reset_spill(
+        [&]() { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); });
+    ASSIGN_OR_ASSERT_FAIL(
+        std::optional<size_t>, spill_declined,
+        sink.TryConsumeFilteredTile(&ctx, 0, tile_mix, pred, pre_sc, col_map));
+    EXPECT_FALSE(spill_declined.has_value());
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  DataChunk res;
+  ASSERT_TRUE(TestNextChunk(*src, &ctx, &res, 8).Value());
+  ASSERT_EQ(res.Size(), 1U);
+  EXPECT_EQ(res.RowAt(0)[0], Value(exp_aff));
+  EXPECT_EQ(res.RowAt(0)[1], Value(exp_cond));
+  EXPECT_EQ(res.RowAt(0)[2], Value(exp_cond));
+  EXPECT_DOUBLE_EQ(res.RowAt(0)[3].AsDouble(), exp_div);
+  EXPECT_EQ(res.RowAt(0)[4], Value(exp_cnt));
+
+  // E2E SQL parity for Filter -> Reduce (affine/cond/NULL-on-false, NULL x 3VL,
+  // filtered-out INT64 overflow, trap safety) and Filter -> Map -> GroupAgg
+  // (NULL keys, empty/all-filtered, AlwaysSpill, multi-thread Combine) vs AST.
+  const std::string prefix = "p3b_l1_l16_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    SqlEngine eng(*db);
+    ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+    std::vector<Row> out;
+    Row row;
+    RowPosition pos;
+    while (exec->Next(&row, &pos)) {
+      out.push_back(std::move(row));
+    }
+    RETURN_IF_FAIL(exec->GetStatus());
+    return out;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_TRUE(
+        run_sql(tx, "CREATE TABLE t(g INT64, x INT64, y INT64, z INT64);")
+            .HasValue());
+    std::string ins = "INSERT INTO t VALUES ";
+    for (int64_t r = 0; r < 1024; ++r) {
+      if (r > 0) ins += ", ";
+      const std::string g = (r % 9 == 0) ? "NULL" : std::to_string(r % 5);
+      const std::string x =
+          (r % 23 == 0)
+              ? "NULL"
+              : (r % 29 == 0 ? "9000000000"
+                             : std::to_string((r % 7 == 0) ? 0 : (r % 19) + 1));
+      const std::string y = (r % 13 == 0) ? "NULL" : std::to_string(r % 100);
+      ins += "(" + g + ", " + x + ", " + y + ", " + std::to_string(r % 4) + ")";
+    }
+    ASSERT_TRUE(run_sql(tx, ins + ";").HasValue());
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess);
+  }
+  const std::string q_reduce =
+      "WITH base AS (SELECT g, x, y, z FROM t WHERE z >= 0) "
+      "SELECT SUM(2 * y + 1), SUM(CASE WHEN z = 1 THEN y ELSE 0 END), "
+      "SUM(CASE WHEN z = 1 THEN y END), SUM(100 / x), COUNT(*) "
+      "FROM base WHERE x <> 0 UNION ALL "
+      "SELECT SUM(x * x), SUM(CASE WHEN z = 1 THEN y END), "
+      "SUM(CASE WHEN z = 2 THEN y ELSE 0 END), SUM(100 / x), COUNT(*) "
+      "FROM base WHERE x > 0 AND x < 1000 UNION ALL "
+      "SELECT SUM(2 * y + 1), SUM(CASE WHEN z = 1 THEN y END), "
+      "SUM(CASE WHEN z = 2 THEN y ELSE 0 END), SUM(100 / x), COUNT(*) "
+      "FROM base WHERE x > 999999999999;";
+  const std::string q_group =
+      "SELECT g, SUM(y * (10 - z)), SUM(100 / x), COUNT(*) "
+      "FROM t WHERE x <> 0 GROUP BY g ORDER BY g;";
+  auto exec_pair = [&](const std::string& sql, std::vector<Row>* jit_out,
+                       std::vector<Row>* ast_out, std::vector<Row>* spill_out) {
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got, run_sql(ro, sql));
+      *jit_out = std::move(got);
+      EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    }
+    {
+      const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ref, run_sql(ro, sql));
+      *ast_out = std::move(ref);
+      EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    }
+    {
+      ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+      const ScopeExit reset_spill(
+          [&]() { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); });
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, sp, run_sql(ro, sql));
+      *spill_out = std::move(sp);
+      EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    }
+  };
+  std::vector<Row> r_jit, r_ast, r_spill;
+  std::vector<Row> g_jit, g_ast, g_spill;
+  exec_pair(q_reduce, &r_jit, &r_ast, &r_spill);
+  exec_pair(q_group, &g_jit, &g_ast, &g_spill);
+  EXPECT_EQ(r_jit, r_ast);
+  EXPECT_EQ(r_jit, r_spill);
+  EXPECT_EQ(g_jit, g_ast);
+  EXPECT_EQ(g_jit, g_spill);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -15153,16 +15153,16 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeFilteredTile(
     return workers_[worker_id]->TryConsumeFilteredTile(ctx, 0, pre, predicate,
                                                        pre_schema, col_map);
   }
-  // Only the combinable compact ungrouped reduce path is fused. Everything
-  // ConsumeTile would route elsewhere (group join, surrogate keys, factored
-  // affine/conditional aggregates, forced spill, NULL-extended rows) keeps
-  // running through the unfused filter + ConsumeTile.
+  // Only the combinable compact ungrouped reduce path is fused (including
+  // affine and conditional child expressions, evaluated unfactored inside
+  // `RunReduceStage` under the fused filter mask). Everything ConsumeTile
+  // would route elsewhere (grouped keys, group join, surrogate keys, forced
+  // spill, NULL-extended rows) keeps running through the unfused filter +
+  // ConsumeTile.
   if (!all_combinable_ || !compact_active_ || compact_ == nullptr ||
       compact_->ng != 0 || group_join_active_ || surrogate_active_ ||
       !predicate || pre.Empty() ||
       col_map.size() != input_schema_.ColumnCount() ||
-      (child_stages_ &&
-       (child_stages_->has_affine || child_stages_->has_cond)) ||
       ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
       HasUnresolvedRowRef(pre) || SelectionHasOutOfRangeRow(pre) ||
       SelectionHasNullRow(pre)) {
