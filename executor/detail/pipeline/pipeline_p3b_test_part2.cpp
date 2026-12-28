@@ -35,6 +35,7 @@
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/high_utils.hpp"
@@ -43,6 +44,7 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3b_test.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/work_table_index.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/index_only_scan.hpp"
@@ -28805,6 +28807,214 @@ TEST(PipelineP3bTest, FlatAoS16LargeParallelInitParityGrantAndSpill) {
       EXPECT_TRUE(grp->Reject(8));
     }
   }
+}
+
+TEST(PipelineP3bTest, L1aFlipMatchesCostModelWidthScaleAndSpillBudget) {
+  const Schema wide_s("w", {Column("k", ValueType::kInt64),
+                            Column("pad", ValueType::kVarChar)});
+  const Schema narrow_s(
+      "n", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto make_wide = [](int64_t count, size_t pad_len, char ch) {
+    std::vector<Row> rows;
+    rows.reserve(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i) {
+      rows.push_back(Row({Value(i), Value(std::string(pad_len, ch))}));
+    }
+    return rows;
+  };
+  auto make_narrow = [](int64_t count) {
+    std::vector<Row> rows;
+    rows.reserve(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i) {
+      rows.push_back(Row({Value(i), Value(i * 5)}));
+    }
+    return rows;
+  };
+
+  // Seals rows into an in-memory RowVectorSource even when the test overrides
+  // operator memory or enables AlwaysSpill, isolating L1a's cost-model decision
+  // from whether an upstream OocDistinctSink spilled its ObservedStateBytes().
+  class SealRowsSink final : public PipelineSink {
+   public:
+    explicit SealRowsSink(std::vector<Row> seeded) : rows_(std::move(seeded)) {}
+    Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
+    Status ConsumeTile(PipelineContext*, size_t, const TileView&) override {
+      return Status::kSuccess;
+    }
+    Status OnSpillRequested(PipelineContext*) override {
+      return Status::kSuccess;
+    }
+    Status Combine(PipelineContext*) override { return Status::kSuccess; }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext*) override {
+      return std::make_shared<RowVectorSource>(rows_, "Sealed");
+    }
+    [[nodiscard]] std::string Describe() const override { return "SealRows"; }
+
+   private:
+    std::vector<Row> rows_;
+  };
+
+  struct RunOutcome {
+    size_t row_count{0};
+    bool build_left{true};
+    std::optional<L1aReoptRecord> flip_record;
+  };
+  auto run_join = [&](const Schema& ls, const std::vector<Row>& lrows,
+                      const Schema& rs,
+                      const std::vector<Row>& rrows) -> RunOutcome {
+    auto left_done = std::make_shared<DeferredPipelineSource>("LeftSealed");
+    auto right_done = std::make_shared<DeferredPipelineSource>("RightSealed");
+    OocHashJoinSpec spec;
+    spec.left_schema = ls;
+    spec.right_schema = rs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    spec.build_left = true;
+    spec.allow_build_side_flip = true;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "BuildLeft");
+    auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+        jctx, right_done, std::vector<std::shared_ptr<PipelineOperator>>{},
+        "HashJoin");
+
+    PipelineGraph g;
+    g.output_schema = ls + rs;
+    g.requested_dop = 1;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "SealLeft",
+        .source = std::make_shared<RowVectorSource>(std::vector<Row>{}),
+        .operators = {},
+        .sink = std::make_shared<SealRowsSink>(lrows),
+        .output_binding = left_done});
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "SealRight",
+        .source = std::make_shared<RowVectorSource>(std::vector<Row>{}),
+        .operators = {},
+        .sink = std::make_shared<SealRowsSink>(rrows),
+        .output_binding = right_done});
+    g.stages.push_back(PipelineStage{.id = 2,
+                                     .name = "Build",
+                                     .source = left_done,
+                                     .operators = {},
+                                     .sink = build_sink,
+                                     .output_binding = nullptr});
+    g.stages.push_back(PipelineStage{.id = 3,
+                                     .name = "Probe",
+                                     .source = probe_src,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    RunOutcome out;
+    out.row_count = actual.size();
+    out.build_left = jctx->spec.build_left;
+    for (const L1aReoptRecord& r : exec.Metrics().l1a_records) {
+      if (r.action == "flip_build_side") {
+        out.flip_record = r;
+        break;
+      }
+    }
+    return out;
+  };
+
+  auto& pb = ProcessMemoryBudget::Global();
+  auto& qm = QueryMemoryBudget::Global();
+  const size_t prev_ov = pb.OpMemoryOverrideBytes();
+  const bool prev_as = pb.AlwaysSpillEnabled();
+  const size_t prev_qm = qm.Limit();
+  const ScopeExit restore([&] {
+    pb.SetTestAlwaysSpill(prev_as);
+    pb.SetTestOpMemoryBytes(prev_ov);
+    qm.ResetForTest(prev_qm);
+  });
+  pb.SetTestAlwaysSpill(false);
+  qm.ResetForTest(0, /*isolate_from_process=*/true);
+
+  // 200 wide rows (~8 KiB, WS ~ 8 => 200*8 = 1600) vs 2400 narrow rows (64B
+  // floor, WS = 1 => 2400). Under 64 MiB both fit and cost_model keeps the
+  // wide side on build (unlike the old 120*br + 40*pr + bb/4 formula).
+  const std::vector<Row> wide_200 = make_wide(200, 8192, 'w');
+  const std::vector<Row> narrow_2400 = make_narrow(2400);
+  pb.SetTestOpMemoryBytes(size_t{64} << 20);
+  const RunOutcome in_mem = run_join(wide_s, wide_200, narrow_s, narrow_2400);
+  ASSERT_TRUE(in_mem.flip_record.has_value());
+  EXPECT_EQ(in_mem.row_count, 200U);
+  EXPECT_TRUE(in_mem.build_left);
+  EXPECT_EQ(in_mem.flip_record->decision, "rejected");
+  EXPECT_EQ(in_mem.flip_record->reason, "cost_ineq");
+  EXPECT_LT(in_mem.flip_record->old_cost_ns, in_mem.flip_record->new_cost_ns);
+  const double obs_wide_rb =
+      std::max(cost_model::kMinHashJoinRowBytes,
+               static_cast<double>(in_mem.flip_record->observed_bytes) / 200.0);
+  const auto obs_narrow_opt = RowVectorSource(narrow_2400).ObservedStateBytes();
+  ASSERT_TRUE(obs_narrow_opt.has_value());
+  const double obs_narrow_rb =
+      std::max(cost_model::kMinHashJoinRowBytes,
+               static_cast<double>(*obs_narrow_opt) / 2400.0);
+  const uint64_t expected_old_ns = static_cast<uint64_t>(
+      std::floor(cost_model::EstimateHashJoinCost(
+                     200.0, 2400.0, obs_wide_rb, obs_narrow_rb,
+                     static_cast<double>(size_t{64} << 20), false, 1)
+                         .total *
+                     100.0 +
+                 0.5));
+  EXPECT_EQ(in_mem.flip_record->old_cost_ns, expected_old_ns);
+
+  // Under a tight operator budget between narrow_2400 and wide_200, the ~1.6
+  // MiB wide side spills while the narrow side fits, so L1a flips.
+  const size_t narrow_bytes =
+      static_cast<size_t>(std::ceil(2400.0 * obs_narrow_rb));
+  const size_t tight_budget =
+      std::max<size_t>(size_t{512} << 10, narrow_bytes + 65536);
+  ASSERT_LT(tight_budget, in_mem.flip_record->observed_bytes);
+  pb.SetTestOpMemoryBytes(tight_budget);
+  const RunOutcome tight = run_join(wide_s, wide_200, narrow_s, narrow_2400);
+  ASSERT_TRUE(tight.flip_record.has_value());
+  EXPECT_EQ(tight.row_count, 200U);
+  EXPECT_FALSE(tight.build_left);
+  EXPECT_EQ(tight.flip_record->decision, "adopted");
+  EXPECT_GT(tight.flip_record->old_cost_ns, tight.flip_record->new_cost_ns);
+
+  // Same tight effective budget via QueryMemoryBudget (qlim / 4) when
+  // OpMemoryOverrideBytes is unset.
+  pb.SetTestOpMemoryBytes(0);
+  qm.ResetForTest(tight_budget * 4U, /*isolate_from_process=*/true);
+  const RunOutcome tight_qm = run_join(wide_s, wide_200, narrow_s, narrow_2400);
+  ASSERT_TRUE(tight_qm.flip_record.has_value());
+  EXPECT_EQ(tight_qm.row_count, 200U);
+  EXPECT_FALSE(tight_qm.build_left);
+  EXPECT_EQ(tight_qm.flip_record->decision, "adopted");
+  qm.ResetForTest(0, /*isolate_from_process=*/true);
+
+  // Symmetry on equal row counts (600 wide vs 600 narrow): flips wide->narrow
+  // and keeps narrow->wide unchanged.
+  pb.SetTestOpMemoryBytes(size_t{64} << 20);
+  const std::vector<Row> wide_600 = make_wide(600, 2048, 'e');
+  const std::vector<Row> narrow_600 = make_narrow(600);
+  const RunOutcome sym_flip = run_join(wide_s, wide_600, narrow_s, narrow_600);
+  const RunOutcome sym_keep = run_join(narrow_s, narrow_600, wide_s, wide_600);
+  EXPECT_EQ(sym_flip.row_count, 600U);
+  EXPECT_FALSE(sym_flip.build_left);
+  EXPECT_EQ(sym_keep.row_count, 600U);
+  EXPECT_TRUE(sym_keep.build_left);
+
+  // AlwaysSpillEnabled caps the effective L1a budget to 256 KiB and charges
+  // full-spill I/O, so the multi-pass wide build flips to the smaller narrow
+  // build and records strictly higher cost than in-memory.
+  pb.SetTestAlwaysSpill(true);
+  const RunOutcome always = run_join(wide_s, wide_200, narrow_s, narrow_2400);
+  ASSERT_TRUE(always.flip_record.has_value());
+  EXPECT_EQ(always.row_count, 200U);
+  EXPECT_FALSE(always.build_left);
+  EXPECT_EQ(always.flip_record->decision, "adopted");
+  EXPECT_GT(always.flip_record->old_cost_ns, in_mem.flip_record->old_cost_ns);
 }
 
 }  // namespace

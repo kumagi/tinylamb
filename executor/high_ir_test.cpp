@@ -22813,5 +22813,254 @@ TEST(HighProgramTest, L1bWaveBoundaryUsesDefaultPlannerOperatorMemoryBudget) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(HighProgramTest, L1bHybridThresholdAndReassociationFollowCostModel) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("l1b_cost_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  Column pad_1k("pad", ValueType::kVarChar);
+  pad_1k.SetMaxLength(2000);
+  Column pad_4k("pad", ValueType::kVarChar);
+  pad_4k.SetMaxLength(8192);
+  {
+    auto w = db->BeginContext();
+    auto create_fill = [&](const std::string& name, const Schema& sc,
+                           int64_t rows, bool has_str, size_t str_len,
+                           char ch) {
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+      const std::string s(str_len, ch);
+      for (int64_t i = 0; i < rows; ++i) {
+        if (has_str) {
+          ASSERT_SUCCESS(
+              tbl.Insert(w.txn_, Row({Value(i), Value(std::string(s))}))
+                  .GetStatus());
+        } else {
+          ASSERT_SUCCESS(
+              tbl.Insert(w.txn_, Row({Value(i), Value(i * 7)})).GetStatus());
+        }
+      }
+      ASSERT_SUCCESS(db->RefreshStatistics(w, name));
+    };
+    create_fill("ha", Schema("ha", {Column("k", ValueType::kInt64), pad_1k}),
+                400, true, 1000, 'a');
+    create_fill("hb", Schema("hb", {Column("k", ValueType::kInt64), pad_1k}),
+                2000, true, 1000, 'b');
+    create_fill("ta_tiny",
+                Schema("ta_tiny", {Column("k", ValueType::kInt64),
+                                   Column("v", ValueType::kInt64)}),
+                64, false, 0, ' ');
+    create_fill("tb_tiny",
+                Schema("tb_tiny", {Column("k", ValueType::kInt64),
+                                   Column("v", ValueType::kInt64)}),
+                300, false, 0, ' ');
+    create_fill("rx",
+                Schema("rx", {Column("k", ValueType::kInt64),
+                              Column("g", ValueType::kInt64)}),
+                500, false, 0, ' ');
+    create_fill("ry_narrow",
+                Schema("ry_narrow", {Column("k", ValueType::kInt64),
+                                     Column("v", ValueType::kInt64)}),
+                1000, false, 0, ' ');
+    create_fill("rz_wide",
+                Schema("rz_wide", {Column("k", ValueType::kInt64), pad_4k}),
+                100, true, 4096, 'z');
+    create_fill("ry_wide",
+                Schema("ry_wide", {Column("k", ValueType::kInt64), pad_4k}),
+                400, true, 4096, 'y');
+    create_fill("rz_narrow",
+                Schema("rz_narrow", {Column("k", ValueType::kInt64),
+                                     Column("w", ValueType::kInt64)}),
+                150, false, 0, ' ');
+    create_fill("ry_tie",
+                Schema("ry_tie", {Column("k", ValueType::kInt64),
+                                  Column("v", ValueType::kInt64)}),
+                300, false, 0, ' ');
+    create_fill("rz_tie",
+                Schema("rz_tie", {Column("k", ValueType::kInt64),
+                                  Column("w", ValueType::kInt64)}),
+                300, false, 0, ' ');
+    create_fill("rx_sp",
+                Schema("rx_sp", {Column("k", ValueType::kInt64),
+                                 Column("g", ValueType::kInt64)}),
+                1000, false, 0, ' ');
+    create_fill("ry_sp",
+                Schema("ry_sp", {Column("k", ValueType::kInt64),
+                                 Column("v", ValueType::kInt64)}),
+                1000, false, 0, ' ');
+    create_fill("rz_sp",
+                Schema("rz_sp", {Column("k", ValueType::kInt64),
+                                 Column("w", ValueType::kInt64)}),
+                750, false, 0, ' ');
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  auto scan_of = [&](const std::string& name) -> Plan {
+    auto t = ro.GetTable(name);
+    auto s = ro.GetStats(name);
+    EXPECT_TRUE(t.HasValue()) << name;
+    EXPECT_TRUE(s.HasValue()) << name;
+    return std::make_shared<FullScanPlan>(*t.Value(), *s.Value());
+  };
+  auto drain_l1b = [&](const Plan& plan, L1bWaveReoptStats* stats_out,
+                       std::string* explain_out) -> size_t {
+    PipelineLoweringOptions opts;
+    opts.capture_explain = (explain_out != nullptr);
+    opts.requested_dop = 1;
+    auto exec_or = PipelineLowering::LowerToExecutor(plan, ro, opts);
+    EXPECT_TRUE(exec_or.HasValue()) << exec_or.GetStatus();
+    if (!exec_or.HasValue()) {
+      return 0;
+    }
+    Executor exec = exec_or.MoveValue();
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    EXPECT_NE(l1b, nullptr);
+    DataChunk ch;
+    size_t count = 0;
+    while (exec->NextBatch(&ch) > 0) {
+      count += ch.Size();
+    }
+    EXPECT_TRUE(exec->GetStatus().ok()) << exec->GetStatus();
+    if (l1b != nullptr && stats_out != nullptr) {
+      *stats_out = l1b->LastStats();
+    }
+    if (explain_out != nullptr) {
+      std::ostringstream oss;
+      exec->Explain(oss, 0);
+      *explain_out = oss.str();
+    }
+    return count;
+  };
+
+  auto& pb = ProcessMemoryBudget::Global();
+  auto& qm = QueryMemoryBudget::Global();
+  const size_t prev_ov = pb.OpMemoryOverrideBytes();
+  const bool prev_as = pb.AlwaysSpillEnabled();
+  const size_t prev_qm = qm.Limit();
+  const ScopeExit restore([&] {
+    pb.SetTestAlwaysSpill(prev_as);
+    pb.SetTestOpMemoryBytes(prev_ov);
+    qm.ResetForTest(prev_qm);
+  });
+  pb.SetTestAlwaysSpill(false);
+  qm.ResetForTest(0, /*isolate_from_process=*/true);
+
+  // 1. Exact 1.0x hybrid threshold (no ad-hoc 3/4 factor): build side is
+  // 400 * 1048B = 419,200B (~409.4 KiB), above 3/4 of 512 KiB (384 KiB) yet
+  // <= 512 KiB. It stays in memory at 512 KiB and switches to hybrid at 400
+  // KiB.
+  auto make_hyb_plan = [&](const std::string& a, const std::string& b,
+                           bool with_pad, double est) -> Plan {
+    std::vector<NamedExpression> gks{
+        NamedExpression("k", ColumnValueExp(a + ".k"))};
+    if (with_pad) {
+      gks.push_back(NamedExpression("pad", ColumnValueExp(a + ".pad")));
+    }
+    AggregatePayload p1{.group_keys = std::move(gks),
+                        .aggregates = {},
+                        .estimated_groups = est};
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_of(a), std::move(p1));
+    return std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_of(b),
+        std::vector<ColumnName>{ColumnName(b, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+  };
+  L1bWaveReoptStats st_512, st_400, st_tiny_mem, st_tiny_spill;
+  std::string exp_512, exp_400, exp_tiny_mem, exp_tiny_spill;
+  pb.SetTestOpMemoryBytes(size_t{512} << 10);
+  EXPECT_EQ(drain_l1b(make_hyb_plan("ha", "hb", true, 10.0), &st_512, &exp_512),
+            400U);
+  pb.SetTestOpMemoryBytes(size_t{400} << 10);
+  EXPECT_EQ(drain_l1b(make_hyb_plan("ha", "hb", true, 10.0), &st_400, &exp_400),
+            400U);
+  EXPECT_EQ(st_512.triggered, 1U);
+  EXPECT_EQ(st_400.triggered, 1U);
+  EXPECT_NE(exp_512.find("DynamicFilter"), std::string::npos) << exp_512;
+  EXPECT_EQ(exp_400.find("DynamicFilter"), std::string::npos) << exp_400;
+
+  // AlwaysSpillEnabled forces hybrid mode even for a 4 KiB build under 256 KiB.
+  pb.SetTestOpMemoryBytes(size_t{256} << 10);
+  EXPECT_EQ(drain_l1b(make_hyb_plan("ta_tiny", "tb_tiny", false, 2.0),
+                      &st_tiny_mem, &exp_tiny_mem),
+            64U);
+  pb.SetTestAlwaysSpill(true);
+  EXPECT_EQ(drain_l1b(make_hyb_plan("ta_tiny", "tb_tiny", false, 2.0),
+                      &st_tiny_spill, &exp_tiny_spill),
+            64U);
+  EXPECT_NE(exp_tiny_mem.find("DynamicFilter"), std::string::npos)
+      << exp_tiny_mem;
+  EXPECT_EQ(exp_tiny_spill.find("DynamicFilter"), std::string::npos)
+      << exp_tiny_spill;
+
+  // 2. TryReassociateInnerJoinChain: wide vs narrow, tie hysteresis, and spill.
+  auto make_chain = [&](const std::string& x, const std::string& y,
+                        const std::string& z) -> Plan {
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("k", ColumnValueExp(x + ".k"))},
+        .aggregates = {NamedExpression(
+            "cnt", std::make_shared<AggregateExpression>(
+                       AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 5.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_of(x), std::move(p1));
+    Plan xy = std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_of(y),
+        std::vector<ColumnName>{ColumnName(y, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    return std::make_shared<ProductPlan>(
+        xy, std::vector<ColumnName>{ColumnName("", "k")}, scan_of(z),
+        std::vector<ColumnName>{ColumnName(z, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+  };
+
+  pb.SetTestAlwaysSpill(false);
+  pb.SetTestOpMemoryBytes(size_t{64} << 20);
+  // Z (100 wide) < Y (1000 narrow) / 4, yet wide Z makes (X ⋈ Z) ⋈ Y pricier.
+  L1bWaveReoptStats st_wide_z;
+  EXPECT_EQ(
+      drain_l1b(make_chain("rx", "ry_narrow", "rz_wide"), &st_wide_z, nullptr),
+      100U);
+  EXPECT_EQ(st_wide_z.triggered, 1U);
+  EXPECT_EQ(st_wide_z.reassociated_joins, 0U);
+
+  // Z (150 narrow) >= Y (400 wide) / 4, yet narrow Z makes (X ⋈ Z) ⋈ Y cheaper.
+  L1bWaveReoptStats st_wide_y;
+  EXPECT_EQ(
+      drain_l1b(make_chain("rx", "ry_wide", "rz_narrow"), &st_wide_y, nullptr),
+      150U);
+  EXPECT_EQ(st_wide_y.triggered, 1U);
+  EXPECT_EQ(st_wide_y.reassociated_joins, 1U);
+
+  // Equal cost (300 vs 300) does not reassociate due to hysteresis.
+  L1bWaveReoptStats st_tie;
+  EXPECT_EQ(drain_l1b(make_chain("rx", "ry_tie", "rz_tie"), &st_tie, nullptr),
+            300U);
+  EXPECT_EQ(st_tie.triggered, 1U);
+  EXPECT_EQ(st_tie.reassociated_joins, 0U);
+
+  // X=1000, Y=1000, Z=750 (all 64B floor): in memory reassoc is ~8% cheaper
+  // (below 10% hysteresis), so stays left-deep; at 50 KiB (51,200B), X and Y
+  // spill (64,000B) while Z and XZ fit (48,000B), so it reassociates.
+  L1bWaveReoptStats st_sp_mem, st_sp_tight, st_sp_always;
+  EXPECT_EQ(
+      drain_l1b(make_chain("rx_sp", "ry_sp", "rz_sp"), &st_sp_mem, nullptr),
+      750U);
+  EXPECT_EQ(st_sp_mem.reassociated_joins, 0U);
+
+  pb.SetTestOpMemoryBytes(size_t{50} << 10);
+  EXPECT_EQ(
+      drain_l1b(make_chain("rx_sp", "ry_sp", "rz_sp"), &st_sp_tight, nullptr),
+      750U);
+  EXPECT_EQ(st_sp_tight.reassociated_joins, 1U);
+
+  pb.SetTestOpMemoryBytes(size_t{64} << 20);
+  pb.SetTestAlwaysSpill(true);
+  EXPECT_EQ(drain_l1b(make_chain("rx", "ry_wide", "rz_narrow"), &st_sp_always,
+                      nullptr),
+            150U);
+  EXPECT_EQ(st_sp_always.reassociated_joins, 1U);
+
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

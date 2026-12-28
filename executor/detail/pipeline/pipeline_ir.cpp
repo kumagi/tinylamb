@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -20,6 +21,7 @@
 #include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
@@ -6722,16 +6724,80 @@ Status PipelineRunner::EvaluateL1aWaveBoundary(
                   b_rows >= pr && (b_rows - pr) >= 64ULL;
               if (bytes_trigger || rows_trigger) {
                 evaluated_candidate = true;
+                constexpr uint64_t kMinRowBytesU64 =
+                    static_cast<uint64_t>(cost_model::kMinHashJoinRowBytes);
                 const uint64_t br_cost =
-                    b_rows_opt.has_value() ? b_rows : bb / 32ULL;
+                    b_rows_opt.has_value()
+                        ? b_rows
+                        : (bb > 0 ? std::max<uint64_t>(1, bb / kMinRowBytesU64)
+                                  : 0ULL);
                 const uint64_t pr_cost =
-                    p_rows_opt.has_value() ? pr : pb / 32ULL;
-                const uint64_t old_ns = sat_add(
-                    sat_add(sat_mul(120ULL, br_cost), sat_mul(40ULL, pr_cost)),
-                    bb / 4ULL);
-                const uint64_t new_ns = sat_add(
-                    sat_add(sat_mul(120ULL, pr_cost), sat_mul(40ULL, br_cost)),
-                    pb / 4ULL);
+                    p_rows_opt.has_value()
+                        ? pr
+                        : (pb > 0 ? std::max<uint64_t>(1, pb / kMinRowBytesU64)
+                                  : 0ULL);
+                const double b_row_bytes =
+                    br_cost > 0 ? std::max(cost_model::kMinHashJoinRowBytes,
+                                           static_cast<double>(bb) /
+                                               static_cast<double>(br_cost))
+                                : cost_model::kMinHashJoinRowBytes;
+                const double p_row_bytes =
+                    pr_cost > 0 ? std::max(cost_model::kMinHashJoinRowBytes,
+                                           static_cast<double>(pb) /
+                                               static_cast<double>(pr_cost))
+                                : cost_model::kMinHashJoinRowBytes;
+                const auto& pb_budget = ProcessMemoryBudget::Global();
+                const bool always_spill = pb_budget.AlwaysSpillEnabled();
+                const bool has_ov_budget =
+                    cur_ov != nullptr &&
+                    cur_ov->memory_budget_bytes.has_value();
+                size_t eff_budget = has_ov_budget ? *cur_ov->memory_budget_bytes
+                                                  : ctx_->OperatorBudgetBytes();
+                if (!has_ov_budget && pb_budget.OpMemoryOverrideBytes() == 0) {
+                  if (const size_t qlim = QueryMemoryBudget::Global().Limit();
+                      qlim > 0) {
+                    const size_t q_op =
+                        std::max<size_t>(size_t{256} << 10, qlim / 4);
+                    eff_budget =
+                        eff_budget > 0 ? std::min(eff_budget, q_op) : q_op;
+                  }
+                }
+                if (always_spill) {
+                  constexpr size_t kSpillCap = size_t{256} << 10;
+                  eff_budget = eff_budget > 0 ? std::min(eff_budget, kSpillCap)
+                                              : kSpillCap;
+                }
+                const size_t hj_dop =
+                    (cur_ov != nullptr && cur_ov->dop_limit.has_value())
+                        ? std::min(ctx_->permitted_dop,
+                                   std::max<size_t>(1, *cur_ov->dop_limit))
+                        : ctx_->permitted_dop;
+                const double old_cost =
+                    cost_model::EstimateHashJoinCost(
+                        static_cast<double>(br_cost),
+                        static_cast<double>(pr_cost), b_row_bytes, p_row_bytes,
+                        static_cast<double>(eff_budget), always_spill, hj_dop)
+                        .total;
+                const double new_cost =
+                    cost_model::EstimateHashJoinCost(
+                        static_cast<double>(pr_cost),
+                        static_cast<double>(br_cost), p_row_bytes, b_row_bytes,
+                        static_cast<double>(eff_budget), always_spill, hj_dop)
+                        .total;
+                auto cost_to_ns = [](double cost) noexcept -> uint64_t {
+                  constexpr double kNsPerCostUnit = 100.0;
+                  constexpr double kTwoTo64 = 18446744073709551616.0;
+                  if (std::isnan(cost) || cost <= 0.0) {
+                    return 0ULL;
+                  }
+                  const double scaled = cost * kNsPerCostUnit;
+                  if (!std::isfinite(scaled) || scaled >= kTwoTo64) {
+                    return std::numeric_limits<uint64_t>::max();
+                  }
+                  return static_cast<uint64_t>(std::floor(scaled + 0.5));
+                };
+                const uint64_t old_ns = cost_to_ns(old_cost);
+                const uint64_t new_ns = cost_to_ns(new_cost);
                 const uint64_t sync_ns = 2000ULL;
                 const uint64_t compile_ns = 0ULL;
                 const uint64_t handover_ns = 1000ULL;
