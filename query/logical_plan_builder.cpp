@@ -2953,6 +2953,21 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
             if (!ok || !q_outer_on) {
               return Status::kNotImplemented;
             }
+            // CASE evaluates ON once before the array (even for empty
+            // arrays), and skips the array on FALSE/NULL. Otherwise keep
+            // Apply's array-first, per-element evaluation.
+            if (!probe_schema) {
+              probe_schema =
+                  BuildUnnestProbeSchema(sources, lopts.outer_frames);
+            }
+            if (ContainsVolatileCall(q_outer_on) ||
+                ContainsVolatileCall(qualified_unnest) ||
+                !SafeToReduceEvaluationCountWithSchema(q_outer_on,
+                                                       *probe_schema) ||
+                !SafeToReduceEvaluationCountWithSchema(qualified_unnest,
+                                                       *probe_schema)) {
+              return Status::kNotImplemented;
+            }
             qualified_unnest = Expression(std::make_shared<CaseExpression>(
                 std::vector<std::pair<Expression, Expression>>{
                     {std::move(q_outer_on), std::move(qualified_unnest)}},

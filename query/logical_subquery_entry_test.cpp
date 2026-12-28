@@ -1443,6 +1443,31 @@ TEST_F(LogicalSubqueryEntryTest, JoinUsingLowersDirectlyForAllJoinKinds) {
       "SELECT k FROM u_l JOIN u_m USING (k) CROSS JOIN u_r"));
 }
 
+TEST_F(LogicalSubqueryEntryTest, LeftUnnestPreservesArrayAndOnEvaluation) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE t (id INT64, arr ARRAY<INT64>)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO t VALUES (0, []), (1, [100, 200]), (2, NULL)"),
+            "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string throwing_array =
+      "SELECT t.id, x FROM t LEFT JOIN UNNEST(IF(t.id = 0, [1 / t.id], [1])) "
+      "AS x ON t.id > 0 ORDER BY t.id, x";
+  const std::string throwing_on =
+      "SELECT t.id, x FROM t LEFT JOIN UNNEST(t.arr) AS x ON 1 / t.id = 1 "
+      "WHERE t.id = 0";
+  const std::string volatile_on =
+      "SELECT t.id, x FROM t LEFT JOIN UNNEST(t.arr) AS x ON RAND() < 0.5";
+
+  EXPECT_NE(ErrorOf(throwing_array).find("division by zero"),
+            std::string::npos);
+  EXPECT_EQ(Rows(throwing_on), "0|NULL");
+  // Check routing, not the random outcome: ON must run per element.
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(volatile_on));
+  EXPECT_EQ(ErrorOf(volatile_on), "");
+}
+
 TEST_F(LogicalSubqueryEntryTest, UnnestLowersDirectlyViaKUnnest) {
   ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
   for (const char* sql : {

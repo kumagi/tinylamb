@@ -17036,80 +17036,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       clear_plan_cache_candidate();
     }
   }
-  {
-    vector<SelSrc> unnest_srcs = sel.Sources();
-    bool rewrote_left_unnest_on = false;
-    sr::ForEachSource(unnest_srcs, [&](const SelSrc& src) {
-      SelSrc& s = const_cast<SelSrc&>(src);
-      if (!s.unnest || s.join_type != JT::kLeft ||
-          s.join_condition == nullptr || !s.using_columns.empty()) {
-        return;
-      }
-      const string u_alias = s.alias.empty() ? "unnest" : s.alias;
-      bool refs_unnest = false;
-      const auto scan_refs = [&](auto& self_expr, auto& self_stmt,
-                                 const Expr& root) -> void {
-        if (!root || refs_unnest) {
-          return;
-        }
-        (void)MapExpression(
-            root, [](const Expr& n) { return n->Type() != TT::kQueryExp; },
-            [&](const Expr& node) {
-              if (refs_unnest || !node) {
-                return node;
-              }
-              if (node->Type() == TT::kColumnValue) {
-                const CN& cn = AsCol(node);
-                if ((!cn.schema.empty() && EqCi(cn.schema, u_alias)) ||
-                    (cn.schema.empty() && (EqCi(cn.name, u_alias) ||
-                                           (!s.offset_alias.empty() &&
-                                            EqCi(cn.name, s.offset_alias))))) {
-                  refs_unnest = true;
-                }
-              } else if (node->Type() == TT::kQueryExp) {
-                const auto& q = node->AsQueryExpression();
-                self_expr(self_expr, self_stmt, q.Test());
-                if (q.Query()) {
-                  self_stmt(self_stmt, self_expr, *q.Query());
-                }
-              }
-              return node;
-            });
-      };
-      const auto scan_stmt = [&](auto& self_stmt, auto& self_expr,
-                                 const SelStmt& st) -> void {
-        if (refs_unnest) {
-          return;
-        }
-        sr::VisitStatementClauses(
-            st, [&](const Expr& e) { self_expr(self_expr, self_stmt, e); });
-        for (const Expr& g : st.GroupingSetKeys()) {
-          self_expr(self_expr, self_stmt, g);
-        }
-        sr::ForEachSource(st.Sources(), [&](const SelSrc& ss) {
-          self_expr(self_expr, self_stmt, ss.join_condition);
-          self_expr(self_expr, self_stmt, ss.unnest);
-        });
-        sr::ForEachDirectChildStatement(
-            st, /*include_with=*/true, [&](const SelStmt& child) {
-              if (&child != &st) {
-                self_stmt(self_stmt, self_expr, child);
-              }
-            });
-      };
-      scan_refs(scan_refs, scan_stmt, s.join_condition);
-      if (!refs_unnest) {
-        s.unnest = CaseExpressionExp({{s.join_condition, s.unnest}},
-                                     ConstantValueExp(Value()));
-        s.join_condition.reset();
-        rewrote_left_unnest_on = true;
-      }
-    });
-    if (rewrote_left_unnest_on) {
-      sel.SetSources(std::move(unnest_srcs));
-      clear_plan_cache_candidate();
-    }
-  }
+  // Leave LEFT JOIN UNNEST ... ON intact. Only the logical plan builder
+  // has the qualified input schema to prove a CASE fold safe; otherwise
+  // ExecuteUnnestSelect evaluates ON per element before NULL extension.
   {
     vector<SelSrc> lat_srcs = sel.Sources();
     bool cleared_uncorr_lat = false;
