@@ -88,13 +88,16 @@ _L25_MBUF_LABEL_RE = re.compile(r"^[A-Za-z0-9_.$-]*\.mbuf_[vt](?:\.\d+)?:", re.M
 _L25_AMAC_GO_LABEL_RE = re.compile(r"^[A-Za-z0-9_.$-]*\.am\.go(?:\.\d+)?:", re.M)
 _L25_AMAC_EXIT_LABEL_RE = re.compile(r"^[A-Za-z0-9_.$-]*\.am\.x(?:\.\d+)?:", re.M)
 _SCALE_UP_LOG_RULE_RE = re.compile(
-    r"\b(L25|E21|E22|K16|K17|L12)\s*=\s*(\d+)\b", re.I
+    r"\b(L25|E21|E22|K16|K17|L12)\s*=\s*(-?\d+)\b", re.I
 )
 _SCALE_UP_LOG_KEY_RE = re.compile(
     r"\b(l25_auto_amac_mbuf|amac_loops_lowered|micro_buffers_inserted|"
     r"double_range_proven|sparse_touched_soa|monomorphic_probe_spec|"
-    r"dead_regions_removed|loop_unswitch|partition_chains_wired)\s*=\s*(\d+)\b",
+    r"dead_regions_removed|loop_unswitch|partition_chains_wired)\s*=\s*(-?\d+)\b",
     re.I,
+)
+_SCALE_UP_LOG_PARTITION_CHAINS_RE = re.compile(
+    r"\bpartition_chains=(-?\d+)/(-?\d+)\b"
 )
 
 # Explicit allowlist for genuinely opaque external helpers retaining
@@ -3429,6 +3432,30 @@ def _detect_l25_ir_markers(post_ir: str) -> dict[str, Any]:
   }
 
 
+def _parse_scale_up_int(val: Any, key: str, source_tag: str) -> int:
+  """Validate and coerce a tracked Scale-Up JSON counter value to int."""
+  if isinstance(val, bool):
+    raise ValueError(
+        f"invalid boolean counter value for {key!r} in {source_tag}: {val!r}"
+    )
+  if isinstance(val, int):
+    return val
+  if isinstance(val, float):
+    if not math.isfinite(val):
+      raise ValueError(
+          f"non-finite counter value for {key!r} in {source_tag}: {val!r}"
+      )
+    if not val.is_integer():
+      raise ValueError(
+          f"non-integer float counter value for {key!r} in {source_tag}: {val!r}"
+      )
+    return int(val)
+  raise ValueError(
+      f"invalid counter value for {key!r} in {source_tag}: expected integer, "
+      f"got {type(val).__name__} ({val!r})"
+  )
+
+
 def _merge_scale_up_rule_counts(
     obj: dict[str, Any],
     source_tag: str,
@@ -3440,53 +3467,61 @@ def _merge_scale_up_rule_counts(
 
   If an object provides an explicit `L25` / `l25_auto_amac_mbuf` count alongside
   `amac_loops_lowered` / `micro_buffers_inserted`, keep the sub-counters in
-  `l25_stats` without double-counting them into `L25`.
+  `l25_stats` without double-counting them into `L25`. Likewise, do not
+  double-count `partition_chains_wired` when explicit `L12` is present.
   """
+  for container_key in ("scale_up", "passes", "rule_counts", "lamb_ssa"):
+    if container_key in obj and not isinstance(obj[container_key], dict):
+      raise ValueError(
+          f"invalid {container_key!r} container in {source_tag}: "
+          f"expected dict, got {type(obj[container_key]).__name__}"
+      )
+
   obj_explicit_l25 = False
   obj_l25_sub = 0
   obj_l25_sub_tags: list[str] = []
+  obj_explicit_l12 = False
+  obj_l12_sub = 0
+  obj_l12_sub_tags: list[str] = []
 
-  def _record(rule: str, val: Any, sub_tag: str) -> None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-      return
-    counts[rule] = counts.get(rule, 0) + int(val)
+  def _record(rule: str, val: int, sub_tag: str) -> None:
+    counts[rule] = counts.get(rule, 0) + val
     tag = f"{source_tag}:{sub_tag}"
     if tag not in sources[rule]:
       sources[rule].append(tag)
 
   def _handle_kv(k: str, v: Any, sub_tag: str) -> None:
-    nonlocal obj_explicit_l25, obj_l25_sub
+    nonlocal obj_explicit_l25, obj_l25_sub, obj_explicit_l12, obj_l12_sub
     kl = str(k).strip().lower()
     rule = _SCALE_UP_KEY_TO_RULE.get(kl)
-    if rule is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+    if rule is None:
       return
-    if isinstance(v, float) and not math.isfinite(v):
-      raise ValueError(f"non-finite counter value for {k!r} in {source_tag}: {v!r}")
+    ival = _parse_scale_up_int(v, str(k), source_tag)
     if kl in ("amac_loops_lowered", "micro_buffers_inserted"):
-      l25_stats[kl] = l25_stats.get(kl, 0) + int(v)
-      obj_l25_sub += int(v)
+      l25_stats[kl] = l25_stats.get(kl, 0) + ival
+      obj_l25_sub += ival
       obj_l25_sub_tags.append(f"{source_tag}:{sub_tag}")
+      return
+    if kl == "partition_chains_wired":
+      obj_l12_sub += ival
+      obj_l12_sub_tags.append(f"{source_tag}:{sub_tag}")
       return
     if kl in ("l25", "l25_auto_amac_mbuf"):
       obj_explicit_l25 = True
-    _record(rule, v, sub_tag)
+    elif kl == "l12":
+      obj_explicit_l12 = True
+    _record(rule, ival, sub_tag)
 
-  for container_key in ("scale_up", "passes", "rule_counts"):
+  for container_key in ("scale_up", "passes", "rule_counts", "lamb_ssa"):
     sub = obj.get(container_key)
-    if not isinstance(sub, dict):
+    if sub is None:
       continue
     for k, v in sub.items():
       _handle_kv(k, v, f"{container_key}.{k}")
 
-  lamb_ssa = obj.get("lamb_ssa")
-  if isinstance(lamb_ssa, dict):
-    for kl in ("amac_loops_lowered", "micro_buffers_inserted"):
-      if kl in lamb_ssa:
-        _handle_kv(kl, lamb_ssa[kl], f"lamb_ssa.{kl}")
-
   for k, v in obj.items():
     kl = str(k).strip().lower()
-    if kl in ("scale_up", "passes", "rule_counts", "lamb_ssa"):
+    if kl in ("scale_up", "passes", "rule_counts", "lamb_ssa", "kernels"):
       continue
     _handle_kv(k, v, str(k))
 
@@ -3495,6 +3530,97 @@ def _merge_scale_up_rule_counts(
     for tag in obj_l25_sub_tags:
       if tag not in sources["L25"]:
         sources["L25"].append(tag)
+  if obj_l12_sub_tags and not obj_explicit_l12:
+    counts["L12"] = counts.get("L12", 0) + obj_l12_sub
+    for tag in obj_l12_sub_tags:
+      if tag not in sources["L12"]:
+        sources["L12"].append(tag)
+
+
+def _merge_scale_up_json_object(
+    obj: Any,
+    source_tag: str,
+    counts: dict[str, int],
+    sources: dict[str, list[str]],
+    l25_stats: dict[str, int],
+) -> None:
+  """Merge Scale-Up counters from a root JSON/JSONL object and its kernels[].
+
+  Diagnostic `tier == "D"` kernel records are excluded from merged counts (while
+  still validated fail-closed) so Tier-D compiles cannot mask dead passes in
+  Tier A/B or leak through top-level rollups. When both top-level and
+  non-Tier-D `kernels[]` report the same rule, prefer `kernels[]` (including
+  `l25_stats` as a whole for `L25`) to avoid double-counting or leaking
+  stale top-level sub-counters.
+  """
+  if not isinstance(obj, dict):
+    raise ValueError(
+        f"invalid JSON object in {source_tag}: expected dict, "
+        f"got {type(obj).__name__}"
+    )
+  top_counts: dict[str, int] = {}
+  top_sources: dict[str, list[str]] = defaultdict(list)
+  top_l25_stats: dict[str, int] = {}
+  _merge_scale_up_rule_counts(
+      obj, source_tag, top_counts, top_sources, top_l25_stats
+  )
+
+  kern_counts: dict[str, int] = {}
+  kern_sources: dict[str, list[str]] = defaultdict(list)
+  kern_l25_stats: dict[str, int] = {}
+  tier_d_rules: set[str] = set()
+  if "kernels" in obj:
+    kernels = obj["kernels"]
+    if not isinstance(kernels, list):
+      raise ValueError(
+          f"invalid 'kernels' container in {source_tag}: "
+          f"expected list, got {type(kernels).__name__}"
+      )
+    for idx, krec in enumerate(kernels):
+      if not isinstance(krec, dict):
+        raise ValueError(
+            f"invalid kernel entry kernels[{idx}] in {source_tag}: "
+            f"expected dict, got {type(krec).__name__}"
+        )
+      if str(krec.get("tier") or "").strip().upper() == "D":
+        td_counts: dict[str, int] = {}
+        td_sources: dict[str, list[str]] = defaultdict(list)
+        td_l25_stats: dict[str, int] = {}
+        _merge_scale_up_rule_counts(
+            krec,
+            f"{source_tag}:kernels[{idx}]",
+            td_counts,
+            td_sources,
+            td_l25_stats,
+        )
+        tier_d_rules.update(td_counts)
+        continue
+      _merge_scale_up_rule_counts(
+          krec,
+          f"{source_tag}:kernels[{idx}]",
+          kern_counts,
+          kern_sources,
+          kern_l25_stats,
+      )
+
+  for rule in set(top_counts) | set(kern_counts):
+    if rule in kern_counts:
+      counts[rule] = counts.get(rule, 0) + kern_counts[rule]
+      for tag in kern_sources[rule]:
+        if tag not in sources[rule]:
+          sources[rule].append(tag)
+    elif rule not in tier_d_rules:
+      counts[rule] = counts.get(rule, 0) + top_counts[rule]
+      for tag in top_sources[rule]:
+        if tag not in sources[rule]:
+          sources[rule].append(tag)
+
+  if "L25" in kern_counts:
+    for sk, sv in kern_l25_stats.items():
+      l25_stats[sk] = l25_stats.get(sk, 0) + sv
+  elif "L25" not in tier_d_rules:
+    for sk, sv in top_l25_stats.items():
+      l25_stats[sk] = l25_stats.get(sk, 0) + sv
 
 
 def _parse_scale_up_stats_and_logs(
@@ -3521,18 +3647,10 @@ def _parse_scale_up_stats_and_logs(
         if not line:
           continue
         obj = json.loads(line)
-        if isinstance(obj, dict):
-          _merge_scale_up_rule_counts(obj, p.name, counts, sources, l25_stats)
+        _merge_scale_up_json_object(obj, p.name, counts, sources, l25_stats)
     else:
       obj = json.loads(text)
-      if isinstance(obj, dict):
-        _merge_scale_up_rule_counts(obj, p.name, counts, sources, l25_stats)
-      elif isinstance(obj, list):
-        for item in obj:
-          if isinstance(item, dict):
-            _merge_scale_up_rule_counts(
-                item, p.name, counts, sources, l25_stats
-            )
+      _merge_scale_up_json_object(obj, p.name, counts, sources, l25_stats)
 
   for p in sorted(set(log_paths)):
     if not p.is_file():
@@ -3574,7 +3692,7 @@ def _parse_scale_up_stats_and_logs(
       counts[rule] = counts.get(rule, 0) + val
       if tag not in sources[rule]:
         sources[rule].append(tag)
-    for pm in _EXPLAIN_PARTITION_CHAINS_RE.finditer(text):
+    for pm in _SCALE_UP_LOG_PARTITION_CHAINS_RE.finditer(text):
       file_l12_sub += int(pm.group(1))
       file_l12_sub_tags.append(f"{p.name}:partition_chains")
     if file_l25_sub_tags and not file_explicit_l25:
@@ -4106,6 +4224,16 @@ def main(argv: list[str] | None = None) -> int:
   if args.mca:
     mca_bin = _find_tool(args.llvm_mca, ("llvm-mca-23", "llvm-mca-21", "llvm-mca"))
 
+  if (args.stats_json or args.stats_log) and not (
+      args.scale_up_report or args.strict_scale_up
+  ):
+    print(
+        "jit-ir-gate error: --stats-json and --stats-log require "
+        "--scale-up-report or --strict-scale-up",
+        file=sys.stderr,
+    )
+    return 2
+
   if args.stats and len(args.dump_dir) > 1:
     print(
         "jit-ir-gate error: --stats cannot be combined with multiple "
@@ -4141,26 +4269,93 @@ def main(argv: list[str] | None = None) -> int:
   )
   stats_log_by_label, unlabeled_stats_log = _parse_labeled_paths(args.stats_log)
 
-  corpora: dict[str, dict[str, Any]] = {}
-  su_stats_paths_by_label: dict[str, list[Path]] = {}
-  su_log_paths_by_label: dict[str, list[Path]] = {}
+  dump_dir_entries: list[tuple[str, Path]] = []
+  dump_labels: set[str] = set()
   for raw in args.dump_dir:
     label, dpath = _parse_dump_dir_arg(raw)
     if not dpath.is_dir():
       print(f"jit-ir-gate error: dump dir not found: {dpath}", file=sys.stderr)
       return 2
-    if label in corpora:
-      print(f"jit-ir-gate error: duplicate dump-dir label {label!r}", file=sys.stderr)
+    if label in dump_labels:
+      print(
+          f"jit-ir-gate error: duplicate dump-dir label {label!r}",
+          file=sys.stderr,
+      )
       return 2
+    dump_labels.add(label)
+    dump_dir_entries.append((label, dpath))
+
+  if len(dump_dir_entries) > 1:
+    if unlabeled_stats_json:
+      print(
+          "jit-ir-gate error: unlabeled --stats-json cannot be combined with "
+          "multiple --dump-dir arguments; use <label>=<path>",
+          file=sys.stderr,
+      )
+      return 2
+    if unlabeled_stats_log:
+      print(
+          "jit-ir-gate error: unlabeled --stats-log cannot be combined with "
+          "multiple --dump-dir arguments; use <label>=<path>",
+          file=sys.stderr,
+      )
+      return 2
+
+  if args.scale_up_report or args.strict_scale_up:
+    for su_lbl in sorted(stats_json_by_label):
+      if su_lbl not in dump_labels:
+        print(
+            f"jit-ir-gate error: unknown --stats-json label {su_lbl!r} "
+            f"(expected one of {sorted(dump_labels)})",
+            file=sys.stderr,
+        )
+        return 2
+    for su_lbl in sorted(stats_log_by_label):
+      if su_lbl not in dump_labels:
+        print(
+            f"jit-ir-gate error: unknown --stats-log label {su_lbl!r} "
+            f"(expected one of {sorted(dump_labels)})",
+            file=sys.stderr,
+        )
+        return 2
+    for sp in unlabeled_stats_json:
+      if not sp.is_file():
+        print(f"jit-ir-gate error: stats JSON not found: {sp}", file=sys.stderr)
+        return 2
+    for su_lbl, su_paths in sorted(stats_json_by_label.items()):
+      for sp in su_paths:
+        if not sp.is_file():
+          print(
+              f"jit-ir-gate error: stats JSON not found ({su_lbl}): {sp}",
+              file=sys.stderr,
+          )
+          return 2
+    for lp in unlabeled_stats_log:
+      if not lp.is_file():
+        print(f"jit-ir-gate error: stats log not found: {lp}", file=sys.stderr)
+        return 2
+    for su_lbl, lps in sorted(stats_log_by_label.items()):
+      for lp in lps:
+        if not lp.is_file():
+          print(
+              f"jit-ir-gate error: stats log not found ({su_lbl}): {lp}",
+              file=sys.stderr,
+          )
+          return 2
+
+  corpora: dict[str, dict[str, Any]] = {}
+  su_stats_paths_by_label: dict[str, list[Path]] = {}
+  su_log_paths_by_label: dict[str, list[Path]] = {}
+  for label, dpath in dump_dir_entries:
     corpus_explains = list(explain_by_label.get(label, ()))
     corpus_stats_json = list(stats_json_by_label.get(label, ()))
     corpus_stats_log = list(stats_log_by_label.get(label, ()))
-    if len(args.dump_dir) == 1:
+    if len(dump_dir_entries) == 1:
       corpus_explains.extend(unlabeled_explains)
       corpus_stats_json.extend(unlabeled_stats_json)
       corpus_stats_log.extend(unlabeled_stats_log)
     su_stats_paths_by_label[label] = (
-        (list(extra_stats) if len(args.dump_dir) == 1 else [])
+        (list(extra_stats) if len(dump_dir_entries) == 1 else [])
         + corpus_stats_json
     )
     su_log_paths_by_label[label] = corpus_explains + corpus_stats_log
@@ -4170,7 +4365,7 @@ def main(argv: list[str] | None = None) -> int:
         objdump_bin=objdump_bin,
         mca_bin=mca_bin,
         mca_limit=args.mca_limit,
-        extra_stats_paths=extra_stats if len(args.dump_dir) == 1 else (),
+        extra_stats_paths=extra_stats if len(dump_dir_entries) == 1 else (),
         explain_paths=corpus_explains,
     )
 
@@ -4218,21 +4413,6 @@ def main(argv: list[str] | None = None) -> int:
         if not sp.is_file():
           print(
               f"jit-ir-gate error: stats JSON not found ({su_lbl}): {sp}",
-              file=sys.stderr,
-          )
-          return 2
-    for lp in unlabeled_stats_log:
-      if not lp.is_file():
-        print(
-            f"jit-ir-gate error: stats log not found: {lp}",
-            file=sys.stderr,
-        )
-        return 2
-    for su_lbl, lps in sorted(stats_log_by_label.items()):
-      for lp in lps:
-        if not lp.is_file():
-          print(
-              f"jit-ir-gate error: stats log not found ({su_lbl}): {lp}",
               file=sys.stderr,
           )
           return 2
