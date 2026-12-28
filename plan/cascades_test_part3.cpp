@@ -20,6 +20,8 @@
 #include "plan/implementation_rules.hpp"
 #include "plan/join_ce.hpp"
 #include "plan/values_plan.hpp"
+#include "query/googlesql_frontend.hpp"
+#include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
@@ -6337,6 +6339,259 @@ TEST(CascadesTest, SolveJoinOrderResolvesZeroDopToConfiguredCapAndAlignsCost) {
 
   ASSERT_SUCCESS(tx.Abort());
   db->DeleteAll();
+}
+
+TEST(CascadesTest, ExtractCdcJoinBlockReordersSingleJoinAndPreservesSemantics) {
+  const auto eq_cols = [](const char* lrel, const char* lcol, const char* rrel,
+                          const char* rcol) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(lrel, lcol)),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(rrel, rcol)));
+  };
+  const auto k_schema = [](const char* name) {
+    return Schema(name, {Column("k", ValueType::kInt64)});
+  };
+  const auto single_jt = static_cast<uint8_t>(JoinKind::kSingle);
+
+  // 1. (a kSingle b) LEFT OUTER c can left-asscom to (a LEFT OUTER c) kSingle b
+  // without ever commuting kSingle or demoting it to inner join.
+  {
+    Memo m;
+    (void)m.Build({"a", "b", "c"});
+    m.SetTableSchemas(
+        {{"a", k_schema("a")}, {"b", k_schema("b")}, {"c", k_schema("c")}});
+    m.SetRelationRows({{"a", 100.0}, {"b", 10000.0}, {"c", 10.0}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_single");
+    ASSERT_TRUE(m.AddExpression(
+        gab, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {ga, gb},
+                               .predicate = eq_cols("a", "k", "b", "k"),
+                               .join_type = single_jt}));
+    const GroupId root = m.EnsureDerivedGroup({"a", "b", "c"}, "abc_root");
+    ASSERT_TRUE(m.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                                .children = {gab, gc},
+                                .predicate = eq_cols("a", "k", "c", "k"),
+                                .join_type = 0}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(root);
+    const Memo& out = search.GetMemo();
+
+    bool saw_reordered_single = false;
+    bool saw_commuted_single = false;
+    bool saw_inner_at_root = false;
+    for (const LogicalExpression& e : out.Get(root).expressions) {
+      if (e.operation == LogicalOperator::kJoin && e.join_type == 0) {
+        saw_inner_at_root = true;
+      }
+      if (e.operation == LogicalOperator::kJoin && e.join_type == single_jt &&
+          e.children.size() == 2) {
+        const GroupId lg = out.FindGroup(e.children[0]);
+        const GroupId rg = out.FindGroup(e.children[1]);
+        if (rg == out.FindGroup(gb) &&
+            out.Get(lg).relations == std::vector<std::string>{"a", "c"}) {
+          saw_reordered_single = true;
+        }
+        if (lg == out.FindGroup(gb)) {
+          saw_commuted_single = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_reordered_single);
+    EXPECT_FALSE(saw_commuted_single);
+    EXPECT_FALSE(saw_inner_at_root);
+  }
+
+  // 2. (a kSingle b) INNER c must NOT pull INNER below kSingle (would suppress
+  // >1-row errors on filtered-out rows).
+  {
+    Memo m;
+    (void)m.Build({"a", "b", "c"});
+    m.SetTableSchemas(
+        {{"a", k_schema("a")}, {"b", k_schema("b")}, {"c", k_schema("c")}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_single");
+    ASSERT_TRUE(m.AddExpression(
+        gab, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {ga, gb},
+                               .predicate = eq_cols("a", "k", "b", "k"),
+                               .join_type = single_jt}));
+    const GroupId root = m.EnsureDerivedGroup({"a", "b", "c"}, "abc_inner");
+    ASSERT_TRUE(m.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                .children = {gab, gc},
+                                .predicate = eq_cols("a", "k", "c", "k"),
+                                .join_type = 0}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(root);
+
+    for (const LogicalExpression& e : search.GetMemo().Get(root).expressions) {
+      EXPECT_FALSE(e.operation == LogicalOperator::kJoin &&
+                   e.join_type == single_jt);
+    }
+  }
+
+  // 3. (a INNER b) kSingle c must NOT push kSingle below INNER (would fire
+  // >1-row errors on filtered-out rows).
+  {
+    Memo m;
+    (void)m.Build({"a", "b", "c"});
+    m.SetTableSchemas(
+        {{"a", k_schema("a")}, {"b", k_schema("b")}, {"c", k_schema("c")}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_inner");
+    ASSERT_TRUE(m.AddExpression(
+        gab, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {ga, gb},
+                               .predicate = eq_cols("a", "k", "b", "k"),
+                               .join_type = 0}));
+    const GroupId root = m.EnsureDerivedGroup({"a", "b", "c"}, "abc_single");
+    ASSERT_TRUE(m.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                .children = {gab, gc},
+                                .predicate = eq_cols("a", "k", "c", "k"),
+                                .join_type = single_jt}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(root);
+
+    for (const LogicalExpression& e : search.GetMemo().Get(root).expressions) {
+      EXPECT_FALSE(e.operation == LogicalOperator::kJoin && e.join_type == 0);
+    }
+  }
+
+  // 4. Throwing predicate or predicate-less kSingle must NOT reorder.
+  for (const bool throwing : {true, false}) {
+    Memo m;
+    (void)m.Build({"a", "b", "c"});
+    m.SetTableSchemas(
+        {{"a", k_schema("a")}, {"b", k_schema("b")}, {"c", k_schema("c")}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_s");
+    ASSERT_TRUE(m.AddExpression(
+        gab, LogicalExpression{
+                 .operation = LogicalOperator::kJoin,
+                 .children = {ga, gb},
+                 .predicate = throwing ? std::optional<Expression>(
+                                             eq_cols("a", "k", "b", "k"))
+                                       : std::nullopt,
+                 .join_type = single_jt}));
+    const Expression loj_pred =
+        throwing
+            ? BinaryExpressionExp(
+                  eq_cols("a", "k", "c", "k"), BinaryOperation::kAnd,
+                  BinaryExpressionExp(
+                      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                          BinaryOperation::kDivide,
+                                          ColumnValueExp(ColumnName("a", "k"))),
+                      BinaryOperation::kEquals,
+                      ConstantValueExp(Value(int64_t{1}))))
+            : eq_cols("a", "k", "c", "k");
+    const GroupId root = m.EnsureDerivedGroup({"a", "b", "c"}, "abc_guard");
+    ASSERT_TRUE(m.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                                .children = {gab, gc},
+                                .predicate = loj_pred,
+                                .join_type = 0}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(root);
+
+    for (const LogicalExpression& e : search.GetMemo().Get(root).expressions) {
+      EXPECT_FALSE(e.operation == LogicalOperator::kJoin &&
+                   e.join_type == single_jt)
+          << "throwing=" << throwing;
+    }
+  }
+
+  // 5. End-to-end SQL parity: NULL-padding and >1-row cardinality error.
+  if (GoogleSqlFrontend::Available()) {
+    auto db_or = Database::Create("cdc_single_e2e_" + RandomString());
+    ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus().GetMessage();
+    auto db = db_or.MoveValue();
+    SqlEngine engine(*db);
+    auto run_sql = [&](TransactionContext& ctx, const std::string& sql,
+                       std::vector<Row>* out_rows = nullptr) -> Status {
+      auto prep = engine.Prepare(ctx, sql);
+      if (!prep.HasValue() && engine.LastError().empty()) {
+        prep = engine.Prepare(ctx, sql);
+      }
+      if (!prep.HasValue()) {
+        return prep.GetStatus();
+      }
+      Row row;
+      while (prep.Value()->Next(&row, nullptr)) {
+        if (out_rows != nullptr) {
+          out_rows->push_back(row);
+        }
+        row = Row();
+      }
+      return prep.Value()->GetStatus();
+    };
+    {
+      TransactionContext setup = db->BeginContext();
+      ASSERT_SUCCESS(run_sql(setup, "CREATE TABLE cs_a (id INT64, k INT64)"));
+      ASSERT_SUCCESS(run_sql(setup, "CREATE TABLE cs_b (k INT64, v INT64)"));
+      ASSERT_SUCCESS(run_sql(setup, "CREATE TABLE cs_c (k INT64, w INT64)"));
+      ASSERT_SUCCESS(
+          run_sql(setup, "INSERT INTO cs_a VALUES (1, 10), (2, 20), (3, 30)"));
+      ASSERT_SUCCESS(run_sql(
+          setup, "INSERT INTO cs_b VALUES (10, 100), (99, 1), (99, 2)"));
+      ASSERT_SUCCESS(run_sql(
+          setup, "INSERT INTO cs_c VALUES (10, 1000), (10, 1001), (20, 2000)"));
+      ASSERT_SUCCESS(setup.txn_.PreCommit());
+    }
+    const std::string loj_sql =
+        "SELECT a.id, c.w, (SELECT b.v FROM cs_b b WHERE b.k = a.k) AS sv "
+        "FROM cs_a a LEFT JOIN cs_c c ON a.k = c.k ORDER BY a.id, c.w";
+    const std::string ij_sql =
+        "SELECT a.id, c.w, (SELECT b.v FROM cs_b b WHERE b.k = a.k) AS sv "
+        "FROM cs_a a JOIN cs_c c ON a.k = c.k ORDER BY a.id, c.w";
+    {
+      TransactionContext tx = db->BeginContext();
+      std::vector<Row> rows;
+      ASSERT_SUCCESS(run_sql(tx, loj_sql, &rows));
+      ASSERT_EQ(rows.size(), 4U);
+      EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{1000}),
+                              Value(int64_t{100})}));
+      EXPECT_EQ(rows[1], Row({Value(int64_t{1}), Value(int64_t{1001}),
+                              Value(int64_t{100})}));
+      EXPECT_EQ(rows[2],
+                Row({Value(int64_t{2}), Value(int64_t{2000}), Value()}));
+      EXPECT_EQ(rows[3], Row({Value(int64_t{3}), Value(), Value()}));
+      ASSERT_SUCCESS(tx.Abort());
+    }
+    {
+      TransactionContext w = db->BeginContext();
+      ASSERT_SUCCESS(
+          run_sql(w, "INSERT INTO cs_b VALUES (30, 300), (30, 301)"));
+      ASSERT_SUCCESS(w.txn_.PreCommit());
+    }
+    {
+      TransactionContext tx = db->BeginContext();
+      EXPECT_NE(run_sql(tx, loj_sql), Status::kSuccess);
+      ASSERT_SUCCESS(tx.Abort());
+    }
+    {
+      TransactionContext tx = db->BeginContext();
+      std::vector<Row> rows;
+      ASSERT_SUCCESS(run_sql(tx, ij_sql, &rows));
+      ASSERT_EQ(rows.size(), 3U);
+      ASSERT_SUCCESS(tx.Abort());
+    }
+    db->DeleteAll();
+  }
 }
 
 }  // namespace tinylamb::cascades

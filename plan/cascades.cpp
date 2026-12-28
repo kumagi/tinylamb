@@ -4520,6 +4520,17 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
   std::vector<BuildFrame> stack;
   stack.push_back(BuildFrame{.gid = root, .node = blk.root});
 
+  auto is_ineligible_opaque_join = [](const LE& ex) {
+    if (!ex.target_list.empty() || ex.output_schema.ColumnCount() > 0 ||
+        !ex.correlated_columns.empty() || ex.demand_guard.has_value()) {
+      return true;
+    }
+    // CdcCutDropsEdge rejects non-inner joins without a predicate; keep
+    // predicate-less kSingle opaque so it stays untouched without degrading the
+    // enclosing block.
+    return DecodeLogicalJoinKind(ex) == JoinKind::kSingle &&
+           (!ex.predicate || !*ex.predicate);
+  };
   auto pick_join_expr = [&](GroupId gid, const Group& grp) -> const LE* {
     if (gid == root && forced_root_expr != nullptr) {
       const LE* e = forced_root_expr;
@@ -4528,9 +4539,7 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
           e->children.size() != 2) {
         return nullptr;
       }
-      if (allow_opaque_leaves &&
-          (!e->target_list.empty() || e->output_schema.ColumnCount() > 0 ||
-           DecodeLogicalJoinKind(*e) == JoinKind::kSingle)) {
+      if (allow_opaque_leaves && is_ineligible_opaque_join(*e)) {
         return nullptr;
       }
       return e;
@@ -4541,9 +4550,7 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
           ex.children.size() != 2) {
         continue;
       }
-      if (allow_opaque_leaves &&
-          (!ex.target_list.empty() || ex.output_schema.ColumnCount() > 0 ||
-           DecodeLogicalJoinKind(ex) == JoinKind::kSingle)) {
+      if (allow_opaque_leaves && is_ineligible_opaque_join(ex)) {
         continue;
       }
       return &ex;
