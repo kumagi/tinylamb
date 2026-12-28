@@ -1735,6 +1735,104 @@ TEST_F(AggSmallCov, EmptyFoldPreservesErrorsBelow) {
   }
 }
 
+TEST_F(AggSmallCov, ContradictionBesideRaisingConjunctKeepsErrorsBelow) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE tw (id INT64 PRIMARY KEY, g INT64, "
+                     "a ARRAY<INT64>, ci VARCHAR COLLATE 'und:ci', "
+                     "bin VARCHAR COLLATE 'binary');")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO tw VALUES (1, 1, [1], 'a', 'b'), "
+                     "(2, 1, [2], 'A', 'B');")
+                     .GetStatus());
+  const auto grouped = [](const std::string& fn, const std::string& having) {
+    return "SELECT g, COUNT(*) AS c, " + fn +
+           "(a) AS m FROM tw GROUP BY g HAVING " + having + ";";
+  };
+  // Ordering by `s` raises when it mixes collations.
+  const auto derived = [](const std::string& key) {
+    return "(SELECT id, g, " + key +
+           " AS s FROM tw GROUP BY id, g, ci, bin) d ";
+  };
+  const auto windowed = [&](const std::string& key, const std::string& cond) {
+    return "SELECT id, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY s) AS rn "
+           "FROM " +
+           derived(key) + "QUALIFY " + cond + ";";
+  };
+  const auto sorted = [&](const std::string& key, const std::string& cond) {
+    return "SELECT id FROM (SELECT id, g, s FROM " + derived(key) +
+           "ORDER BY s) q WHERE " + cond + ";";
+  };
+  const std::string mixed = "IF(id = 1, ci, bin)";
+  const std::string count_div = "(1 / (COUNT(*) - 99) = 1)";
+  const std::string id_div = "(1 / (id - 99) = 1)";
+  // Each pair rejects every row on its own.
+  const std::vector<std::pair<std::string, std::string>> contradictions = {
+      {"TRUE", "FALSE"},
+      {"TRUE", "NULL"},
+      {"TRUE", "CAST(NULL AS BOOL)"},
+      {"TRUE", "1 = 2"},
+      {"g = 1", "g = 2"},
+      {"g > 5", "g < 3"},
+      {"g = 1", "g IS NULL"},
+      {"g IS NULL", "g IS NOT NULL"},
+      {"g IN (1, 2)", "g = 3"},
+      {"g = 1", "(id > 0 AND g = 2)"}};
+  std::vector<std::string> raising = {
+      "SELECT x, m FROM (SELECT g AS x, g AS y, MIN(a) AS m FROM tw GROUP BY "
+      "g) q WHERE x = 1 AND y = 2;",
+      "SELECT g, MIN(a) FROM tw WHERE g = 1 GROUP BY g HAVING g = 2;",
+      "SELECT x, MIN(a) FROM (SELECT g AS x, a FROM tw WHERE g = 1) d "
+      "GROUP BY x HAVING x = 2;",
+      "SELECT l.g, MIN(l.a) FROM tw l LEFT JOIN tw r ON l.id = r.id "
+      "WHERE l.g = 1 GROUP BY l.g HAVING l.g = 2;",
+      "SELECT l.g, MIN(r.a) FROM tw l JOIN tw r ON l.id = r.id AND l.g = 1 "
+      "GROUP BY l.g HAVING l.g = 2;"};
+  std::vector<std::string> empty;
+  for (const auto& [lhs, rhs] : contradictions) {
+    if (rhs.find("id") == std::string::npos) {
+      const std::string having = lhs + " AND " + count_div + " AND " + rhs;
+      raising.push_back(grouped("MIN", having));
+      empty.push_back(grouped("ANY_VALUE", having));
+    }
+    const std::string cond = lhs + " AND " + id_div + " AND " + rhs;
+    raising.push_back(windowed(mixed, cond));
+    raising.push_back(sorted(mixed, cond));
+    empty.push_back(windowed("bin", cond));
+    empty.push_back(sorted("bin", cond));
+  }
+
+  for (const std::string& sql : raising) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+  for (const std::string& sql : empty) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_TRUE(rows.empty()) << sql;
+  }
+
+  // A filter that some row may pass still reaches the scan.
+  for (const std::string having : {"g = 1", "g = 1 OR FALSE"}) {
+    const std::string sql = grouped("ANY_VALUE", having);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_EQ(rows.size(), 1U) << sql;
+    const std::string plan =
+        ExplainText(engine_.get(), context_.get(), grouped("MIN", having));
+    const size_t agg = plan.find("Aggregate:");
+    ASSERT_NE(agg, std::string::npos) << plan;
+    EXPECT_EQ(plan.rfind("Selection:", agg), std::string::npos) << plan;
+    EXPECT_NE(plan.find("Selection: (tw.g = 1)", agg), std::string::npos)
+        << plan;
+  }
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, folded_case,
+      run("SELECT id FROM (SELECT id, ci FROM tw ORDER BY ci) q "
+          "WHERE ci = 'a' AND ci = 'A';"));
+  EXPECT_EQ(folded_case.size(), 2U);
+}
+
 TEST_F(AggSmallCov, TablesampleWithWeightExistsSemiJoin) {
   const auto run = [&](const std::string& sql) {
     return TryRunSql(engine_.get(), context_.get(), sql);

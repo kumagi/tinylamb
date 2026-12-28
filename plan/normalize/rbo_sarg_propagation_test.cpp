@@ -3466,5 +3466,119 @@ TEST(RboSargPropagationTest, ColumnPruningNeedsProvenArgumentDomain) {
       (std::vector<std::string>{"rn", "d", "a"}));
 }
 
+TEST(RboSargPropagationTest, ContradictionStaysAboveInputThatMayRaise) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  cascades::Memo memo;
+  Column ci_col(ColumnName("t", "ci"), ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column b_col(ColumnName("t", "b"), ValueType::kInt64);
+  b_col.SetBool(true);
+  memo.SetTableSchemas(
+      {{"t",
+        Schema("t",
+               {Column(ColumnName("t", "g"), ValueType::kInt64),
+                Column(ColumnName("t", "d"), ValueType::kDouble), b_col,
+                Column(ColumnName("t", "arr"), ValueType::kArray), ci_col})}});
+  const auto num = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto text = [](const char* v) { return ConstantValueExp(Value(v)); };
+  const auto both = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kAnd, std::move(b));
+  };
+  const auto cmp = [](Expression a, BO op, Expression b) {
+    return BinaryExpressionExp(std::move(a), op, std::move(b));
+  };
+  const Expression g = MixedDomainCol("g");
+  const Expression d = MixedDomainCol("d");
+  const Expression b = MixedDomainCol("b");
+  const Expression ci = MixedDomainCol("ci");
+  const Expression g1 = cmp(g, BO::kEquals, num(1));
+  const Expression g2 = cmp(g, BO::kEquals, num(2));
+  const Expression divides =
+      cmp(cmp(num(1), BO::kDivide, g), BO::kEquals, num(1));
+  const auto real = [](double v) { return ConstantValueExp(Value(v)); };
+  const Expression falsity = ConstantValueExp(Value(false));
+  // Whether `filter` sinks below `op`, which reads `t` under `below`.
+  const auto sinks = [&](LE op, const Expression& filter,
+                         const Expression& below = nullptr) {
+    const LO kind = op.operation;
+    auto scan = MixedDomainScan();
+    scan->scan_filter = below;
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection, .predicate = filter},
+            normalize::MakeUnaryLogicalNode(std::move(op), std::move(scan))),
+        .context_memo = &memo};
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+    EXPECT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    const normalize::LogicalNode* n = tree.root.get();
+    while (n->expr.operation != kind && !n->kids.empty()) {
+      n = n->kids[0].get();
+    }
+    EXPECT_EQ(n->expr.operation, kind);
+    const normalize::LogicalNode& input = *n->kids.at(0);
+    return input.expr.operation != LO::kScan || input.scan_filter != below;
+  };
+  const LE min_array{
+      .operation = LO::kAggregation,
+      .target_list = {NamedExpression("x", g), NamedExpression("d", d),
+                      NamedExpression("b", b),
+                      NamedExpression("m", AggregateExpressionExp(
+                                               AggregationType::kMin,
+                                               MixedDomainCol("arr"), false))},
+      .grouping_sets = {g, d, b}};
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = "ROW_NUMBER";
+  call->partition_by = {g, d, b};
+  call->order_by = {
+      WindowOrderTerm{.expression = MixedDomainCol("arr"), .ascending = true}};
+  const LE window{.operation = LO::kWindow,
+                  .target_list = {NamedExpression("rn", Expression(call))},
+                  .partition_by = {g, d, b}};
+  const LE sort{.operation = LO::kSort,
+                .target_list = {NamedExpression("", MixedDomainCol("arr"))},
+                .sort_ascending = {true}};
+  const std::vector<Expression> rejecting = {
+      both(divides, falsity),
+      both(divides, ConstantValueExp(Value())),
+      both(divides, cmp(num(1), BO::kEquals, num(2))),
+      both(g1, g2),
+      both(both(g1, divides), g2),
+      both(both(cmp(g, BO::kGreaterThan, num(5)), divides),
+           cmp(g, BO::kLessThan, num(3))),
+      both(both(g1, divides), UnaryExpressionExp(g, UnaryOperation::kIsNull)),
+      both(both(UnaryExpressionExp(g, UnaryOperation::kIsNull), divides),
+           UnaryExpressionExp(g, UnaryOperation::kIsNotNull)),
+      both(both(InExpressionExp(g, {num(1), num(2)}), divides),
+           cmp(g, BO::kEquals, num(3))),
+      both(both(cmp(d, BO::kEquals, real(1.5)), divides),
+           cmp(d, BO::kEquals, real(2.5))),
+      both(both(b, divides), UnaryExpressionExp(b, UnaryOperation::kNot)),
+      both(both(UnaryExpressionExp(g, UnaryOperation::kIsNull), divides),
+           cmp(g, BO::kGreaterThan, num(5))),
+      both(both(cmp(d, BO::kGreaterThan, real(5)), divides),
+           cmp(d, BO::kLessThan, real(3))),
+      both(g1, both(divides, both(cmp(d, BO::kGreaterThan, real(0)), g2)))};
+
+  for (const LE& op : {min_array, window, sort}) {
+    for (const Expression& filter : rejecting) {
+      EXPECT_FALSE(sinks(op, filter)) << filter->ToString();
+    }
+    // The filter below already excludes what the one above keeps.
+    EXPECT_FALSE(sinks(op, g2, g1));
+    EXPECT_TRUE(sinks(op, g1));
+    EXPECT_TRUE(sinks(op, both(g1, divides)));
+    EXPECT_TRUE(sinks(op, cmp(g1, BO::kOr, falsity)));
+  }
+  EXPECT_FALSE(sinks(
+      min_array,
+      both(both(cmp(ColumnValueExp("x"), BO::kEquals, num(1)), divides), g2)));
+  EXPECT_FALSE(sinks(sort, both(cmp(ci, BO::kEquals, text("a")),
+                                cmp(ci, BO::kEquals, text("b")))));
+  EXPECT_TRUE(sinks(sort, both(cmp(ci, BO::kEquals, text("a")),
+                               cmp(ci, BO::kEquals, text("A")))));
+}
+
 }  // namespace
 }  // namespace tinylamb

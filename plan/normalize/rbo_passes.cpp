@@ -978,6 +978,7 @@ Expr DropSubsumedScanEqOr(const Memo& m, const StrVec& rels, const Expr& pred) {
 }
 
 bool SubtreeSafeToDrop(const Memo& m, const LogicalNode& n, size_t depth = 0);
+bool RejectsEveryRow(const Memo& m, const LogicalNode& input, const Expr& pred);
 
 MergeScanResult MergeFilterIntoScanSlot(const Memo& m, NodePtr& slot,
                                         const Expr& pred, bool branch_local) {
@@ -985,9 +986,8 @@ MergeScanResult MergeFilterIntoScanSlot(const Memo& m, NodePtr& slot,
       slot->sample_barrier || !pred || ExpressionContainsQuery(pred)) {
     return MergeScanResult::kRejected;
   }
-  // Beside a FALSE conjunct, an unsafe filter or CTE body would never raise.
-  if (EvalConstPred(pred) == ConstTruth::kFalseOrNull &&
-      !SubtreeSafeToDrop(m, *slot)) {
+  // Beside a contradiction, an unsafe filter or derived body would never raise.
+  if (!SubtreeSafeToDrop(m, *slot) && RejectsEveryRow(m, *slot, pred)) {
     return MergeScanResult::kRejected;
   }
   Expr next = rd::CanonicalizeConjuncts(
@@ -4718,6 +4718,143 @@ Expr FoldPureConstCmpOperands(const Expr& expr) {  // NOLINT(misc-no-recursion)
              : BinaryExpressionExp(nl, op, nr);
 }
 
+// True when `pred` provably keeps no row of `input`. Conjuncts that may raise
+// prove nothing, but neither do they hide a contradiction among the others.
+bool RejectsEveryRow(const Memo& m, const LogicalNode& input,
+                     const Expr& pred) {
+  std::vector<Expr> held;
+  PulledColMetas metas;
+  CollectPulledUpPredicates(m, input, &held, 0, &metas);
+  held.push_back(pred);
+  std::vector<Expr> safe;
+  std::vector<Column> cols;
+  StrSet seen_cols;
+  StrSet ids;
+  const auto meta_of = [&](const Col& col) -> const Column* {
+    const auto it = rg::find(
+        cols, col, [](const Column& c) -> const Col& { return c.Name(); });
+    return it != cols.end() ? &*it : nullptr;
+  };
+  for (const Expr& h : held) {
+    for (const Expr& raw : SplitConjuncts(h)) {
+      if (!raw) {
+        continue;
+      }
+      // One spelling per column, so `g = 1` and `t.g = 2` can meet.
+      const Expr q = QualifyConjunct(m, input.relations, raw);
+      const Expr c = q ? q : raw;
+      for (const Col& col : c->TouchedColumns()) {
+        if (col.name == "*" || !seen_cols.insert(col.ToString()).second) {
+          continue;
+        }
+        if (const Column* meta = ResolvePulledColMeta(m, metas, col)) {
+          Column typed = *meta;
+          typed.Name() = col;
+          cols.push_back(std::move(typed));
+        } else if (const VT type =
+                       ProveExprDomain(m, input, ColumnValueExp(col)).type;
+                   type != VT::kNull) {
+          cols.emplace_back(col, type);
+        }
+      }
+      const EffectSummary eff = SummarizeEffects(c, meta_of);
+      if (!eff.IsPure() || eff.has_param_slot ||
+          (eff.may_throw && SummarizeEffects(c).may_throw)) {
+        continue;
+      }
+      if (EvalConstPred(c) == ConstTruth::kFalseOrNull) {
+        return true;
+      }
+      ids.insert(rd::ExpressionIdentity(c));
+      safe.push_back(c);
+    }
+  }
+  // `p AND NOT p` is never TRUE, whatever `p` is.
+  if (rg::any_of(safe, [&](const Expr& c) {
+        return c->Type() == TT::kUnaryExp &&
+               c->AsUnaryExpression().Op() == UO::kNot &&
+               ids.contains(
+                   rd::ExpressionIdentity(c->AsUnaryExpression().Child()));
+      })) {
+    return true;
+  }
+  // `x = v` and `x IS NULL` decide every conjunct that reads only x. Likewise
+  // when `x < w` fails at v, no x > v passes it.
+  struct Bound {
+    Col col;
+    BO op;
+    Value value;
+  };
+  const auto bound_of = [&](const Expr& c) -> std::optional<Bound> {
+    if (c->Type() == TT::kUnaryExp) {
+      const auto& un = c->AsUnaryExpression();
+      return un.Op() == UO::kIsNull && rd::IsCol(un.Child())
+                 ? std::optional(Bound{.col = rd::ColOf(un.Child()),
+                                       .op = BO::kEquals,
+                                       .value = Value()})
+                 : std::nullopt;
+    }
+    if (c->Type() != TT::kBinaryExp ||
+        ExprHasNonBinaryCollation(m, input.relations, c)) {
+      return std::nullopt;
+    }
+    const auto& cmp = c->AsBinaryExpression();
+    const bool flip = rd::IsConst(cmp.Left());
+    const Expr& key = flip ? cmp.Right() : cmp.Left();
+    const Expr& value = flip ? cmp.Left() : cmp.Right();
+    const BO op = flip ? FlipComparison(cmp.Op()) : cmp.Op();
+    return rd::IsCol(key) && rd::IsConst(value) &&
+                   rd::OneOf(op, BO::kEquals, BO::kLessThan,
+                             BO::kLessThanEquals, BO::kGreaterThan,
+                             BO::kGreaterThanEquals)
+               ? std::optional(Bound{.col = rd::ColOf(key),
+                                     .op = op,
+                                     .value = rd::ValOf(value)})
+               : std::nullopt;
+  };
+  const auto is_upper = [](BO op) {
+    return rd::OneOf(op, BO::kLessThan, BO::kLessThanEquals);
+  };
+  for (const Expr& c : safe) {
+    const auto at = bound_of(c);
+    const Column* meta = at ? meta_of(at->col) : nullptr;
+    if (meta == nullptr) {
+      continue;
+    }
+    const Schema one("", {*meta});
+    const Row row({at->value});
+    for (const Expr& other : safe) {
+      const auto touched = other->TouchedColumns();
+      if (touched.size() != 1 || *touched.begin() != at->col) {
+        continue;
+      }
+      if (at->op != BO::kEquals) {
+        const auto opposite = bound_of(other);
+        if (!opposite || opposite->op == BO::kEquals ||
+            is_upper(opposite->op) == is_upper(at->op)) {
+          continue;
+        }
+      }
+      const StatusOr<Value> v = other->TryEvaluate(row, one);
+      if (v.HasValue() && (v.Value().IsNull() || !v.Value().Truthy())) {
+        return true;
+      }
+    }
+  }
+  if (safe.empty()) {
+    return false;
+  }
+  const Schema schema("", std::move(cols));
+  ExpressionRewriter rewriter(Stage1bPredRules());
+  rewriter.set_schema(&schema, !Stage1bSubtreeHasNullableSource(&input));
+  const auto folded =
+      rewriter.TryRewrite(rd::CanonicalizeConjuncts(
+                              FoldPureConstCmpOperands(CombineConjuncts(safe))),
+                          RewriteContext::kPredicate);
+  return folded.HasValue() && folded.Value() &&
+         EvalConstPred(folded.Value()) == ConstTruth::kFalseOrNull;
+}
+
 bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
   if (!node) {
     return false;
@@ -4778,14 +4915,20 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
     node->expr.predicate = folded_pred;
   }
   const Expr pred = *node->expr.predicate;
-  // Below its input, a FALSE filter would hide that input's errors.
-  if (EvalConstPred(pred) == ConstTruth::kFalseOrNull &&
-      !KidsSafeToDrop(m, *node)) {
-    return false;
-  }
   const bool bl = node->branch_local;
   LogicalNode& child = *node->kids[0];
   const LO cop = child.expr.operation;
+  // Below `child`, a filter that keeps no row would hide the child's errors.
+  std::optional<bool> child_safe;
+  const auto hides_error = [&](const LogicalNode& input, const Expr& filter) {
+    if (!child_safe) {
+      child_safe = SubtreeSafeToDrop(m, child);
+    }
+    return !*child_safe && RejectsEveryRow(m, input, filter);
+  };
+  if (hides_error(child, pred)) {
+    return false;
+  }
 
   // push_selection_through_projection
   if (cop == LO::kProjection && child.kids.size() == 1) {
@@ -4915,8 +5058,13 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
     if (pushed.empty()) {
       return false;
     }
-    child.kids[0] = MakeSelNode(std::move(child.kids[0]),
-                                CombineConjuncts(pushed), "sel-below-agg:", bl);
+    // Aliases of one key only contradict each other once rewritten to it.
+    const Expr below = CombineConjuncts(pushed);
+    if (hides_error(*child.kids[0], below)) {
+      return false;
+    }
+    child.kids[0] =
+        MakeSelNode(std::move(child.kids[0]), below, "sel-below-agg:", bl);
     child.is_base_group = false;
     if (residual.empty()) {
       const bool sb = node->sample_barrier;
@@ -4998,8 +5146,12 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
     if (push.empty()) {
       return false;
     }
-    child.kids[0] = MakeSelNode(std::move(child.kids[0]),
-                                CombineConjuncts(push), "win_part_push:", bl);
+    const Expr below = CombineConjuncts(push);
+    if (hides_error(*child.kids[0], below)) {
+      return false;
+    }
+    child.kids[0] =
+        MakeSelNode(std::move(child.kids[0]), below, "win_part_push:", bl);
     child.is_base_group = false;
     if (rem.empty()) {
       const bool sb = node->sample_barrier;
@@ -5029,6 +5181,9 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
 
   // push_filter_through_sort
   if (cop == LO::kSort && child.kids.size() == 1) {
+    if (hides_error(*child.kids[0], pred)) {
+      return false;
+    }
     NodePtr srt = std::move(node->kids[0]);
     srt->kids[0] =
         MakeSelNode(std::move(srt->kids[0]), pred, "filter-before-sort:", bl);
