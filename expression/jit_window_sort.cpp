@@ -1158,7 +1158,6 @@ void* JitInt64Kernels::Impl::EnsureSortVariant(SortStageVariant v) noexcept {
           if (!prog) return nullptr;
           LambSsaOptOptions opt;
           opt.target_vec_lanes_64 = simd_w;
-          opt.enable_micro_buffer = false;
           return CompileLambSsaProgram(*prog, tier, "tinylamb_sort_stage", opt);
         };
         const bool use_col_cache =
@@ -1876,8 +1875,8 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
     const uint8_t a_row = b.AddAliasDomain("row", /*readonly=*/true);
     const uint8_t a_ob = b.AddAliasDomain("out_bits", /*readonly=*/false);
     const uint8_t a_on = b.AddAliasDomain("out_nulls", /*readonly=*/false);
-    // Keep `deref_bytes = 0` so `darg` stays live in 1 register and cold
-    // descriptor fields reload from L1-hot `desc` instead of spilling to %rsp.
+    // Keep `deref_bytes = 0`: with dereferenceable(sizeof(Desc)), LICM hoists
+    // all 12 descriptor fields and spills to %rsp (9.09%-11.93% > G5 8.00%).
     const SsaValueId darg = b.AddParam(SsaParam{
         .name = "desc",
         .type = SsaType::Ptr(a_desc),
@@ -2034,6 +2033,8 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
         std::tie(p_cold_add, p_round) = register_exact_specs(pb, pa_exact);
       }
 
+      // Keep `deref_bytes = 0`: hoisting all 15 `WinScanDesc` / state fields
+      // pushes `ws.dbl.peer` to 12.43% %rsp (> G5 8.00%).
       const SsaValueId pdarg = pb.AddParam(SsaParam{
           .name = "desc",
           .type = SsaType::Ptr(pa_desc),
@@ -2510,6 +2511,8 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
       step_helper_idx = b.AddHelper(std::move(sb).Finish());
     }
 
+    // Keep `deref_bytes = 0`: hoisting all 15 `WinScanDesc` / state fields
+    // pushes `win_double_{rows_u,whole}` to 11.05%-14.51% %rsp (> G5 8.00%).
     const SsaValueId darg = b.AddParam(SsaParam{
         .name = "desc",
         .type = SsaType::Ptr(a_desc),
@@ -2970,7 +2973,7 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
         .name = "desc",
         .type = SsaType::Ptr(ea_desc),
         .align = alignof(void*),
-        .deref_bytes = 0U,
+        .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
         .nonnull = true,
         .noalias = true,
         .readonly = true,
@@ -3026,9 +3029,6 @@ optional<LambSsaProgram> BuildWindowKernelSsa(JitWindowStage::Kernel kernel,
       const SsaValueId cur_lo = s[0];
       const SsaValueId prev_lo = s[1];
       const SsaValueId prev_hi = s[2];
-      // Load cold descriptor fields inside the loop (with `deref_bytes = 0` on
-      // `edarg`) so LICM keeps `edarg` pinned in 1 register and loads directly
-      // from `desc` instead of spilling 5 scalars to `(%rsp)`.
       const SsaValueId m_val =
           eb.DescLoad(edarg, offsetof(Desc, m), SsaType::I64());
       const SsaValueId frame_span =
@@ -3222,7 +3222,6 @@ CompiledModPtr EmitWindowKernelModule(uint8_t slot, JitCompileTier tier) {
   if (!prog) return nullptr;
   LambSsaOptOptions opt;
   opt.target_vec_lanes_64 = simd_w;
-  opt.enable_micro_buffer = false;
   return CompileLambSsaProgram(*prog, tier, tag, opt);
 }
 
