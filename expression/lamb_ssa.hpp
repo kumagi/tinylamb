@@ -449,11 +449,10 @@ struct SsaWorkingSetDispatch {
 [[nodiscard]] constexpr SsaWorkingSetRegime ResolveWorkingSetRegime(
     const SsaWorkingSetDispatch& ws) noexcept {
   if (ws.regime != SsaWorkingSetRegime::kAuto) return ws.regime;
-  if (ws.working_set_bytes > 0U &&
-      ws.working_set_bytes <= ws.l3_per_core_bytes) {
-    return SsaWorkingSetRegime::kFitsL3Serial;
+  if (ws.working_set_bytes > ws.l3_per_core_bytes) {
+    return SsaWorkingSetRegime::kExceedsL3Amac;
   }
-  return SsaWorkingSetRegime::kExceedsL3Amac;
+  return SsaWorkingSetRegime::kFitsL3Serial;
 }
 
 struct SsaRegion {
@@ -874,7 +873,7 @@ struct LambSsaOptStats {
   size_t amac_loops_lowered{0};
   size_t error_barriers_sunk{0};
   size_t regime_dispatches_inserted{0};
-  SsaWorkingSetRegime resolved_regime{SsaWorkingSetRegime::kExceedsL3Amac};
+  SsaWorkingSetRegime resolved_regime{SsaWorkingSetRegime::kFitsL3Serial};
 };
 
 // Runs the orthogonal LambSSA IR-to-IR optimization pipeline in fixed phase
