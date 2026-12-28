@@ -2686,6 +2686,81 @@ TEST(TableStatisticsLiveRowsTest,
   db->DeleteAll();
 }
 
+TEST(TableStatisticsLiveRowsTest,
+     EmptyMeasuredWithLiveRowsUsesUnmeasuredAndConcatClearsDmlCounters) {
+  const Schema sc("items", {Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64)});
+  const Expression eq_a =
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{7})));
+  const Expression gt_a =
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{7})));
+  const Expression a_eq_b = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kEquals, ColumnValueExp("b"));
+  const Expression a_is_null =
+      UnaryExpressionExp(ColumnValueExp("a"), UnaryOperation::kIsNull);
+  const TableStatistics unmeasured(sc);
+
+  TableStatistics empty_measured(sc);
+  empty_measured.Assign(
+      0, {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)}, 1,
+      true);
+  EXPECT_DOUBLE_EQ(empty_measured.EstimateSelectivity(sc, eq_a), 0.0);
+
+  // Delete-only mods on an empty measured table keep LiveRows() == 0 -> 0.0.
+  empty_measured.SetModificationCount(25);
+  empty_measured.SetDeletedModificationCount(25);
+  EXPECT_EQ(empty_measured.LiveRows(), 0U);
+  EXPECT_DOUBLE_EQ(empty_measured.EstimateSelectivity(sc, eq_a), 0.0);
+
+  // Net inserts after ANALYZE on an empty table delegate to unmeasured CE while
+  // preserving Rows() == 0 for TLSTMT10 / LpBound.
+  empty_measured.SetModificationCount(50);
+  empty_measured.SetDeletedModificationCount(0);
+  EXPECT_EQ(empty_measured.Rows(), 0U);
+  EXPECT_EQ(empty_measured.LiveRows(), 50U);
+  EXPECT_DOUBLE_EQ(empty_measured.EstimateSelectivity(sc, eq_a),
+                   unmeasured.EstimateSelectivity(sc, eq_a));
+  EXPECT_DOUBLE_EQ(empty_measured.EstimateSelectivity(sc, gt_a),
+                   unmeasured.EstimateSelectivity(sc, gt_a));
+  EXPECT_DOUBLE_EQ(empty_measured.EstimateSelectivity(sc, a_eq_b),
+                   unmeasured.EstimateSelectivity(sc, a_eq_b));
+  EXPECT_DOUBLE_EQ(empty_measured.EstimateSelectivity(sc, a_is_null),
+                   unmeasured.EstimateSelectivity(sc, a_is_null));
+
+  // Concat clears DML counters and unanalyzed_delta_upper_ on both empty and
+  // non-empty receivers.
+  TableStatistics lhs(sc);
+  lhs.Assign(100,
+             {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)},
+             1, true);
+  lhs.SetModificationCount(30);
+  lhs.SetDeletedModificationCount(10);
+  lhs.SetUnanalyzedDeltaUpper(30);
+  ASSERT_TRUE(lhs.UnanalyzedDeltaUpper().has_value());
+
+  TableStatistics rhs(sc);
+  rhs.Assign(100,
+             {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)},
+             2, true);
+  rhs.SetModificationCount(15);
+  rhs.SetDeletedModificationCount(5);
+  rhs.SetUnanalyzedDeltaUpper(15);
+
+  lhs.Concat(rhs);
+  EXPECT_EQ(lhs.ModificationCount(), 0U);
+  EXPECT_EQ(lhs.DeletedModificationCount(), 0U);
+  EXPECT_EQ(lhs.LiveRows(), lhs.Rows());
+  EXPECT_FALSE(lhs.UnanalyzedDeltaUpper().has_value());
+
+  TableStatistics empty_recv(Schema("", {}));
+  empty_recv.Concat(rhs);
+  EXPECT_EQ(empty_recv.ModificationCount(), 0U);
+  EXPECT_EQ(empty_recv.DeletedModificationCount(), 0U);
+  EXPECT_FALSE(empty_recv.UnanalyzedDeltaUpper().has_value());
+}
+
 TEST(TableStatisticsCeTest, ColLessThanColUsesHistogramAndMcvOverMinMax) {
   const Schema sc("pairs", {Column("a", ValueType::kInt64),
                             Column("b", ValueType::kInt64)});

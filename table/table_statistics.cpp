@@ -19261,7 +19261,10 @@ size_t TableStatistics::LiveRows() const noexcept {
 double TableStatistics::EstimateSelectivity(const Schema& schema,
                                             const Expression& predicate) const {
   if (row_count_ == 0 && is_measured_) {
-    return 0.0;
+    if (LiveRows() == 0) {
+      return 0.0;
+    }
+    return TableStatistics(schema).EstimateSelectivity(schema, predicate);
   }
   // Prefer full-table persisted ExpressionStats histogram/MCV over the smaller
   // row_sample_ when the predicate targets a single measured expression stat.
@@ -20316,6 +20319,9 @@ void TableStatistics::Concat(const TableStatistics& rhs) {
   is_sampled_ = false;
   sample_rate_ = is_measured_ ? 1.0 : 0.0;
   layout_generation_ = 0;
+  modification_count_ = 0;
+  deleted_modification_count_ = 0;
+  unanalyzed_delta_upper_.reset();
 }
 
 void TableStatistics::ClearLayoutProofs() {
