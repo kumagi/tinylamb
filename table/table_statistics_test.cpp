@@ -2303,4 +2303,167 @@ TEST(ColumnStatsBoundaryTest, EstimateLessThanBoundaryShortCircuits) {
       cs.EstimateRange(std::nullopt, false, Value(int64_t{31}), false), 3.0);
 }
 
+TEST(TableStatisticsOorTest, MultiPredicateNotClampedByStaleZeroHitSample) {
+  const std::string path = "oor_sample_clamp_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  const Schema sc("events", {Column("ts", ValueType::kInt64),
+                             Column("status", ValueType::kVarChar)});
+  constexpr int64_t kRows = 4000;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 1; i <= kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value(i % 2 == 0 ? "open" : "closed")}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "events"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, base_st,
+                        db->GetStatistics(ro, "events"));
+  ASSERT_SUCCESS(ro.PreCommit());
+  ASSERT_NE(base_st.RowSample(), nullptr);
+  ASSERT_GE(base_st.RowSample()->size(), 32U);
+
+  const Expression pred_oor_and = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(kRows))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("status"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("open"))));
+  const Expression pred_straddle = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(kRows - 2))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("status"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("open"))));
+  const Expression pred_oor_blind = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(kRows))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(FunctionCallExp("LOWER", {ColumnValueExp("status")}),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value("open"))));
+  const Expression pred_or = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{10}))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(kRows))));
+
+  TableStatistics appended = base_st;
+  appended.SetModificationCount(1000);
+  appended.SetDeletedModificationCount(0);
+  const double est_oor_and =
+      appended.Rows() * appended.EstimateSelectivity(sc, pred_oor_and);
+  const double est_straddle =
+      appended.Rows() * appended.EstimateSelectivity(sc, pred_straddle);
+  const double est_oor_blind =
+      appended.Rows() * appended.EstimateSelectivity(sc, pred_oor_blind);
+  const double est_or =
+      appended.Rows() * appended.EstimateSelectivity(sc, pred_or);
+
+  TableStatistics delete_only = base_st;
+  delete_only.SetModificationCount(1000);
+  delete_only.SetDeletedModificationCount(1000);
+  const double est_del_only =
+      delete_only.Rows() * delete_only.EstimateSelectivity(sc, pred_oor_and);
+
+  EXPECT_GT(est_oor_and, 300.0);
+  EXPECT_LE(est_oor_and, 650.0);
+  EXPECT_GT(est_straddle, 300.0);
+  EXPECT_GT(est_oor_blind, 100.0);
+  EXPECT_GT(est_or, 600.0);
+  EXPECT_LE(est_del_only, 5.0);
+
+  db->DeleteAll();
+}
+
+TEST(TableStatisticsOorTest, DescendingAndExpressionStatsOorExtrapolation) {
+  const std::string path = "oor_desc_expr_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  const Schema sc("items", {Column("desc_ts", ValueType::kInt64),
+                            Column("status", ValueType::kVarChar)});
+  constexpr int64_t kRows = 4000;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(kRows - i),
+                                    Value(i % 2 == 0 ? "open" : "closed")}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "items"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "items"));
+  ASSERT_SUCCESS(ro.PreCommit());
+
+  const Expression shifted =
+      BinaryExpressionExp(ColumnValueExp("desc_ts"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{10})));
+  const auto key = TableStatistics::CanonicalizeExpressionKey(sc, shifted);
+  ASSERT_TRUE(key.has_value());
+  ColumnStats expr_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, kRows, 0, kRows,
+      {{Value(int64_t{11}), Value(int64_t{2010}), 2000, 2000, 1},
+       {Value(int64_t{2011}), Value(int64_t{4010}), 2000, 2000, 1}},
+      {{Value(int64_t{11}), 1, false}}, {{Value(int64_t{4010}), 1, false}}, {},
+      1.0);
+  st.SetExtendedStats({ExtendedStatEntry{
+      .user_declared = true,
+      .stat_name = "es_shifted",
+      .cols = {0},
+      .payload = ExpressionStats{
+          .items = {ExpressionStatItem{.expr_sql = "desc_ts + 10",
+                                       .canonical_key = *key,
+                                       .stats = std::move(expr_cs)}}}}});
+
+  const Expression expr_oor =
+      BinaryExpressionExp(shifted, BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{4010})));
+  const Expression expr_oor_and = BinaryExpressionExp(
+      expr_oor, BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("status"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("open"))));
+  const Expression desc_near =
+      BinaryExpressionExp(ColumnValueExp("desc_ts"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{1})));
+  const Expression desc_far = BinaryExpressionExp(
+      ColumnValueExp("desc_ts"), BinaryOperation::kLessThanEquals,
+      ConstantValueExp(Value(int64_t{-250})));
+  const Expression desc_and = BinaryExpressionExp(
+      desc_near, BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("status"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("open"))));
+
+  const double base_expr = st.Rows() * st.EstimateSelectivity(sc, expr_oor);
+  st.SetModificationCount(1000);
+  const double mod_expr = st.Rows() * st.EstimateSelectivity(sc, expr_oor);
+  const double mod_expr_and =
+      st.Rows() * st.EstimateSelectivity(sc, expr_oor_and);
+  const double est_desc_near =
+      st.Rows() * st.EstimateSelectivity(sc, desc_near);
+  const double est_desc_far = st.Rows() * st.EstimateSelectivity(sc, desc_far);
+  const double est_desc_and = st.Rows() * st.EstimateSelectivity(sc, desc_and);
+
+  EXPECT_LE(base_expr, 2.0);
+  EXPECT_GT(mod_expr, 200.0);
+  EXPECT_GT(mod_expr_and, 100.0);
+  EXPECT_GT(est_desc_near, 350.0);
+  EXPECT_LT(est_desc_far, est_desc_near);
+  EXPECT_GT(est_desc_and, 100.0);
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

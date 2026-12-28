@@ -5856,6 +5856,68 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
     }
     return rows;
   }
+  if (IsGapMetricType(stats.Type()) && stats.Distinct() >= 10 &&
+      stats.Correlation() <= -0.9) {
+    const long double p_lo = Position(*dom_lo, 0, 0);
+    const long double p_hi = Position(*dom_hi, 0, 0);
+    const long double span = p_hi - p_lo;
+    if (!std::isfinite(p_lo) || !std::isfinite(p_hi) || !std::isfinite(span) ||
+        !(span > 0.0L)) {
+      return 0.0;
+    }
+    const double ext_rows = 0.5 * Dbl(mod_count);
+    if (!(ext_rows > 0.0)) {
+      return 0.0;
+    }
+    const long double avg_step =
+        span /
+        static_cast<long double>(std::max<size_t>(1, stats.Distinct() - 1));
+    const long double ext_span = avg_step * static_cast<long double>(ext_rows);
+    if (!std::isfinite(ext_span) || !(ext_span > 0.0L)) {
+      return 0.0;
+    }
+    const long double ext_lo = p_lo - ext_span;
+    if (!std::isfinite(ext_lo)) {
+      return 0.0;
+    }
+    long double b = p_lo;
+    if (upper.has_value()) {
+      const long double qu = Position(*upper, 0, 0);
+      if (std::isnan(qu) || qu <= ext_lo) {
+        return 0.0;
+      }
+      if (qu < p_lo) {
+        b = qu;
+      }
+    }
+    long double a = ext_lo;
+    if (lower.has_value()) {
+      const long double ql = Position(*lower, 0, 0);
+      if (std::isnan(ql) ||
+          (ql >= p_lo && CompareUnderCollation(*lower, *dom_lo, coll) >= 0)) {
+        return 0.0;
+      }
+      if (ql > ext_lo) {
+        a = ql;
+      }
+    }
+    double rows = 0.0;
+    if (b > a) {
+      const double frac = std::clamp(Dbl((b - a) / ext_span), 0.0, 1.0);
+      rows = ext_rows * frac;
+    }
+    if (lower.has_value() && upper.has_value()) {
+      if (upper_inc && CompareUnderCollation(*upper, *dom_lo, coll) < 0) {
+        rows = std::max(
+            rows, ExtrapolateOorEqualRows(stats, *upper, mod_count, is_unique));
+      }
+      if (lower_inc && CompareUnderCollation(*lower, *dom_lo, coll) < 0) {
+        rows = std::max(
+            rows, ExtrapolateOorEqualRows(stats, *lower, mod_count, is_unique));
+      }
+    }
+    return rows;
+  }
 
   const double nn = Dbl(stats.NonNullCount());
   const double eff_mod =
@@ -6053,11 +6115,19 @@ double UniformLessThanProb(long double a, long double b, long double c,
   return std::clamp(Dbl(left_prob + mid_prob), 0.0, 1.0);
 }
 
-double ColumnConstantSelectivity(
-    const ColumnStats& stats, size_t rows, BinaryOperation op,
-    const Value& raw_value, bool* is_blind_fallback = nullptr,
-    bool apply_oor_floor = true, bool schema_unsigned = false,
-    bool is_sampled = false, uint64_t mod_count = 0, bool is_unique = false) {
+bool IsSignificantOor(double in_range, double oor, double cap) noexcept {
+  return oor > 0.0 && std::min(cap, in_range + oor) > in_range &&
+         (in_range == 0.0 || oor >= in_range);
+}
+
+double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
+                                 BinaryOperation op, const Value& raw_value,
+                                 bool* is_blind_fallback = nullptr,
+                                 bool apply_oor_floor = true,
+                                 bool schema_unsigned = false,
+                                 bool is_sampled = false,
+                                 uint64_t mod_count = 0, bool is_unique = false,
+                                 bool* oor_applied = nullptr) {
   if (raw_value.IsNull()) {
     return 0.0;
   }
@@ -6118,6 +6188,9 @@ double ColumnConstantSelectivity(
       double eq = stats.EstimateEqual(cb.value);
       if (eq == 0.0 && mod_count > 0) {
         eq = ExtrapolateOorEqualRows(stats, cb.value, mod_count, is_unique);
+        if (eq > 0.0 && oor_applied != nullptr) {
+          *oor_applied = true;
+        }
       }
       count = floor_if_oor(std::min(nn, eq));
     } else if (cb.op == BinaryOperation::kNotEquals) {
@@ -6130,10 +6203,15 @@ double ColumnConstantSelectivity(
           is_upper ? std::optional<Value>(cb.value) : std::nullopt;
       const bool lo_inc = is_upper ? false : inc;
       const bool hi_inc = is_upper ? inc : false;
-      const double raw_cnt = std::min(
-          nn, stats.EstimateRange(lo, lo_inc, hi, hi_inc) +
-                  ExtrapolateOorRangeRows(stats, lo, lo_inc, hi, hi_inc,
-                                          mod_count, is_unique));
+      const double in_range = stats.EstimateRange(lo, lo_inc, hi, hi_inc);
+      const double oor =
+          mod_count > 0 ? ExtrapolateOorRangeRows(stats, lo, lo_inc, hi, hi_inc,
+                                                  mod_count, is_unique)
+                        : 0.0;
+      if (oor_applied != nullptr && IsSignificantOor(in_range, oor, nn)) {
+        *oor_applied = true;
+      }
+      const double raw_cnt = std::min(nn, in_range + oor);
       count = floor_if_oor(raw_cnt);
     }
     return ClampProbability(count / Dbl(rows));
@@ -7362,7 +7440,8 @@ std::optional<double> CompositePredicateUnknownFrac(
 
 double EstimatePredicate(const TableStatistics& table, const Schema& schema,
                          const Expression& predicate,
-                         bool* is_blind_fallback = nullptr);
+                         bool* is_blind_fallback = nullptr,
+                         bool* oor_applied = nullptr);
 
 struct GroupedAtom {
   AtomicColumnPredicate atom;
@@ -7372,9 +7451,11 @@ struct GroupedAtom {
 double EstimateColumnConjuncts(const TableStatistics& table,
                                const Schema& schema, int col,
                                const std::vector<GroupedAtom>& atoms,
-                               bool* is_blind_fallback = nullptr) {
+                               bool* is_blind_fallback = nullptr,
+                               bool* oor_applied = nullptr) {
   if (atoms.size() == 1) {
-    return EstimatePredicate(table, schema, atoms[0].expr, is_blind_fallback);
+    return EstimatePredicate(table, schema, atoms[0].expr, is_blind_fallback,
+                             oor_applied);
   }
   const ColumnStats& stats = table.Column(static_cast<size_t>(col));
   const Collation coll = CollationOf(stats.CollationId());
@@ -7391,8 +7472,8 @@ double EstimateColumnConjuncts(const TableStatistics& table,
     if (eq_it->atom.value.IsNull() || IsDoubleNaN(eq_it->atom.value)) {
       return 0.0;
     }
-    double sel =
-        EstimatePredicate(table, schema, eq_it->expr, is_blind_fallback);
+    double sel = EstimatePredicate(table, schema, eq_it->expr,
+                                   is_blind_fallback, oor_applied);
     if (sel == 0.0) {
       return 0.0;
     }
@@ -7532,11 +7613,17 @@ double EstimateColumnConjuncts(const TableStatistics& table,
     const bool is_unique = IsUniqueSchemaCol(schema, static_cast<size_t>(col));
     double cnt = nn;
     if (lower || upper) {
-      cnt = std::min(
-          cnt,
-          stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
-              ExtrapolateOorRangeRows(stats, lower, lower_inc, upper, upper_inc,
-                                      table.OorModificationCount(), is_unique));
+      const double in_range =
+          stats.EstimateRange(lower, lower_inc, upper, upper_inc);
+      const uint64_t oor_mods = table.OorModificationCount();
+      const double oor =
+          oor_mods > 0 ? ExtrapolateOorRangeRows(stats, lower, lower_inc, upper,
+                                                 upper_inc, oor_mods, is_unique)
+                       : 0.0;
+      if (oor_applied != nullptr && IsSignificantOor(in_range, oor, cnt)) {
+        *oor_applied = true;
+      }
+      cnt = std::min(cnt, in_range + oor);
     }
     auto check_pair = [&](const Value& lo, bool lo_inc, const Value& hi,
                           bool hi_inc) -> bool {
@@ -7718,7 +7805,8 @@ std::optional<ExprAtomicPredicate> ExtractExprAtomicPredicate(
 double EstimateExprGroupedRange(const TableStatistics& table,
                                 const ColumnStats& st,
                                 const std::vector<ExprAtomicPredicate>& atoms,
-                                bool* is_blind_fallback) {
+                                bool* is_blind_fallback,
+                                bool* oor_applied = nullptr) {
   if (table.Rows() == 0 || st.Unmeasured()) {
     return 0.0;
   }
@@ -7800,7 +7888,8 @@ double EstimateExprGroupedRange(const TableStatistics& table,
     }
     other_sel *= ColumnConstantSelectivity(
         st, table.Rows(), a.operation, a.value, is_blind_fallback,
-        /*apply_oor_floor=*/true, st.IsUnsigned(), table.IsSampled(), 0, false);
+        /*apply_oor_floor=*/true, st.IsUnsigned(), table.IsSampled(),
+        table.OorModificationCount(), false, oor_applied);
   }
   if (!has_range) {
     return ClampProbability(other_sel);
@@ -7813,12 +7902,22 @@ double EstimateExprGroupedRange(const TableStatistics& table,
     if (cmp == 0 && lower_inc && upper_inc) {
       const double eq_sel = ColumnConstantSelectivity(
           st, table.Rows(), BinaryOperation::kEquals, *lower, is_blind_fallback,
-          /*apply_oor_floor=*/true, st.IsUnsigned(), table.IsSampled(), 0,
-          false);
+          /*apply_oor_floor=*/true, st.IsUnsigned(), table.IsSampled(),
+          table.OorModificationCount(), false, oor_applied);
       return ClampProbability(eq_sel * other_sel);
     }
   }
-  const double cnt = st.EstimateRange(lower, lower_inc, upper, upper_inc);
+  const double nn = Dbl(st.NonNullCount());
+  const double in_range = st.EstimateRange(lower, lower_inc, upper, upper_inc);
+  const uint64_t oor_mods = table.OorModificationCount();
+  const double oor = oor_mods > 0
+                         ? ExtrapolateOorRangeRows(st, lower, lower_inc, upper,
+                                                   upper_inc, oor_mods, false)
+                         : 0.0;
+  if (oor_applied != nullptr && IsSignificantOor(in_range, oor, nn)) {
+    *oor_applied = true;
+  }
+  const double cnt = std::min(nn, in_range + oor);
   double range_sel = cnt / Dbl(table.Rows());
   if (st.NonNullCount() > 0 && cnt > 0.0 &&
       range_sel < 1.0 / Dbl(table.Rows())) {
@@ -7895,7 +7994,8 @@ bool IsSingleCoveredExprPred(const TableStatistics& table, const Schema& schema,
 
 double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
                             const BinaryExpression& binary,
-                            bool* is_blind_fallback = nullptr) {
+                            bool* is_blind_fallback = nullptr,
+                            bool* oor_applied = nullptr) {
   std::vector<Expression> unique, stack{binary.Right(), binary.Left()};
   std::vector<std::string> seen;
   while (!stack.empty()) {
@@ -7915,7 +8015,8 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     }
   }
   if (unique.size() == 1) {
-    return EstimatePredicate(table, schema, unique.front(), is_blind_fallback);
+    return EstimatePredicate(table, schema, unique.front(), is_blind_fallback,
+                             oor_applied);
   }
   struct ColGroupEntry {
     int col{-1};
@@ -8145,9 +8246,11 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     const Collation coll = CollationOf(cs.CollationId());
     double s = 1.0;
     if (in_exprs.empty()) {
-      s = EstimateColumnConjuncts(table, schema, col, atoms, is_blind_fallback);
+      s = EstimateColumnConjuncts(table, schema, col, atoms, is_blind_fallback,
+                                  oor_applied);
     } else if (atoms.empty() && in_exprs.size() == 1) {
-      s = EstimatePredicate(table, schema, in_exprs[0], is_blind_fallback);
+      s = EstimatePredicate(table, schema, in_exprs[0], is_blind_fallback,
+                            oor_applied);
     } else {
       // Intersect constant IN-list values against every IN list and atomic
       // predicate on this column to catch contradictions (e.g. x IN (1,2) AND
@@ -8236,20 +8339,38 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
           return 0.0;
         }
         double total_eq = 0.0;
+        double oor_eq_sum = 0.0;
+        const uint64_t oor_mods = table.OorModificationCount();
+        const bool is_unique =
+            IsUniqueSchemaCol(schema, static_cast<size_t>(col));
         for (const Value& sv : survivors) {
-          total_eq += cs.EstimateEqual(sv);
+          const double eq = cs.EstimateEqual(sv);
+          if (eq > 0.0) {
+            total_eq += eq;
+          } else if (oor_mods > 0) {
+            oor_eq_sum += ExtrapolateOorEqualRows(cs, sv, oor_mods, is_unique);
+          }
+        }
+        if (oor_eq_sum > 0.0) {
+          const double oor_added = std::min(oor_eq_sum, Dbl(oor_mods));
+          if (oor_applied != nullptr &&
+              IsSignificantOor(total_eq, oor_added, Dbl(cs.NonNullCount()))) {
+            *oor_applied = true;
+          }
+          total_eq += oor_added;
         }
         const double floored =
             std::min(Dbl(cs.NonNullCount()), std::max(total_eq, 1.0));
         s = ClampProbability(floored / Dbl(table.Rows()));
       } else {
         if (!atoms.empty()) {
-          s = std::min(s, EstimateColumnConjuncts(table, schema, col, atoms,
-                                                  is_blind_fallback));
+          s = std::min(s,
+                       EstimateColumnConjuncts(table, schema, col, atoms,
+                                               is_blind_fallback, oor_applied));
         }
         for (const Expression& ie : in_exprs) {
-          s = std::min(s,
-                       EstimatePredicate(table, schema, ie, is_blind_fallback));
+          s = std::min(s, EstimatePredicate(table, schema, ie,
+                                            is_blind_fallback, oor_applied));
         }
       }
     }
@@ -8600,11 +8721,12 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     }
   }
   for (const ExprGroupEntry& eg : expr_groups) {
-    total *=
-        EstimateExprGroupedRange(table, *eg.stats, eg.atoms, is_blind_fallback);
+    total *= EstimateExprGroupedRange(table, *eg.stats, eg.atoms,
+                                      is_blind_fallback, oor_applied);
   }
   for (const Expression& other : others) {
-    total *= EstimatePredicate(table, schema, other, is_blind_fallback);
+    total *=
+        EstimatePredicate(table, schema, other, is_blind_fallback, oor_applied);
   }
   return ClampProbability(total);
 }
@@ -8612,7 +8734,8 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
 // Recursion mirrors the expression tree structure.
 double EstimatePredicate(const TableStatistics& table,
                          const Schema& schema,  // NOLINT(misc-no-recursion)
-                         const Expression& predicate, bool* is_blind_fallback) {
+                         const Expression& predicate, bool* is_blind_fallback,
+                         bool* oor_applied) {
   if (!predicate) {
     return 1;
   }
@@ -8679,7 +8802,7 @@ double EstimatePredicate(const TableStatistics& table,
           return EstimatePredicate(
               table, schema,
               BinaryExpressionExp(not_a, BinaryOperation::kOr, not_b),
-              is_blind_fallback);
+              is_blind_fallback, oor_applied);
         }
         if (cb.Op() == BinaryOperation::kOr) {
           const Expression not_a =
@@ -8689,7 +8812,7 @@ double EstimatePredicate(const TableStatistics& table,
           return EstimatePredicate(
               table, schema,
               BinaryExpressionExp(not_a, BinaryOperation::kAnd, not_b),
-              is_blind_fallback);
+              is_blind_fallback, oor_applied);
         }
         if (cb.Op() != BinaryOperation::kIsDistinctFrom &&
             cb.Op() != BinaryOperation::kIsNotDistinctFrom &&
@@ -8878,7 +9001,13 @@ double EstimatePredicate(const TableStatistics& table,
       }
     }
     if (oor_eq_sum > 0.0) {
-      total_eq += std::min(oor_eq_sum, Dbl(table.OorModificationCount()));
+      const double oor_added =
+          std::min(oor_eq_sum, Dbl(table.OorModificationCount()));
+      if (oor_applied != nullptr &&
+          IsSignificantOor(total_eq, oor_added, Dbl(st.NonNullCount()))) {
+        *oor_applied = true;
+      }
+      total_eq += oor_added;
     }
     if (distinct.empty() && unknown_items == 0) {
       return 0.0;
@@ -8933,15 +9062,16 @@ double EstimatePredicate(const TableStatistics& table,
   }
   const auto& binary = predicate->AsBinaryExpression();
   if (binary.Op() == BinaryOperation::kAnd) {
-    return EstimateAndPredicate(table, schema, binary, is_blind_fallback);
+    return EstimateAndPredicate(table, schema, binary, is_blind_fallback,
+                                oor_applied);
   }
   if (binary.Op() == BinaryOperation::kOr ||
       binary.Op() == BinaryOperation::kXor) {
     if (binary.Op() == BinaryOperation::kXor) {
-      const double l =
-          EstimatePredicate(table, schema, binary.Left(), is_blind_fallback);
-      const double r =
-          EstimatePredicate(table, schema, binary.Right(), is_blind_fallback);
+      const double l = EstimatePredicate(table, schema, binary.Left(),
+                                         is_blind_fallback, oor_applied);
+      const double r = EstimatePredicate(table, schema, binary.Right(),
+                                         is_blind_fallback, oor_applied);
       return ClampProbability((l * (1 - r)) + (r * (1 - l)));
     }
     // Flatten multi-branch OR trees so 3+ same-column disjuncts and overlapping
@@ -9164,18 +9294,35 @@ double EstimatePredicate(const TableStatistics& table,
           }
         }
       }
-      double col_sel = 0.0;
+      const uint64_t oor_mods = table.OorModificationCount();
+      const bool is_unique =
+          IsUniqueSchemaCol(schema, static_cast<size_t>(col));
+      double col_in_rows = 0.0;
+      double col_oor_rows = 0.0;
       for (const ColInterval& iv : merged) {
         if (!iv.lower && !iv.upper) {
-          col_sel = Dbl(st.NonNullCount()) / Dbl(table.Rows());
+          col_in_rows = Dbl(st.NonNullCount());
+          col_oor_rows = 0.0;
           break;
         }
-        col_sel +=
-            st.EstimateRange(iv.lower, iv.lower_inc, iv.upper, iv.upper_inc) /
-            Dbl(table.Rows());
+        col_in_rows +=
+            st.EstimateRange(iv.lower, iv.lower_inc, iv.upper, iv.upper_inc);
+        if (oor_mods > 0) {
+          col_oor_rows +=
+              ExtrapolateOorRangeRows(st, iv.lower, iv.lower_inc, iv.upper,
+                                      iv.upper_inc, oor_mods, is_unique);
+        }
       }
+      const double nn = Dbl(st.NonNullCount());
+      const double oor_added = std::min(col_oor_rows, Dbl(oor_mods));
+      if (oor_applied != nullptr &&
+          IsSignificantOor(col_in_rows, oor_added, nn)) {
+        *oor_applied = true;
+      }
+      double col_sel =
+          std::min(nn, col_in_rows + oor_added) / Dbl(table.Rows());
       const double max_non_null =
-          st.Unmeasured() ? 1.0 : Dbl(st.NonNullCount()) / Dbl(table.Rows());
+          st.Unmeasured() ? 1.0 : nn / Dbl(table.Rows());
       if (st.NonNullCount() > 0 && col_sel < 1.0 / Dbl(table.Rows())) {
         col_sel = 1.0 / Dbl(table.Rows());
       }
@@ -9183,7 +9330,8 @@ double EstimatePredicate(const TableStatistics& table,
       not_sel *= (1.0 - col_sel);
     }
     for (const Expression& d : others) {
-      not_sel *= (1.0 - EstimatePredicate(table, schema, d, is_blind_fallback));
+      not_sel *= (1.0 - EstimatePredicate(table, schema, d, is_blind_fallback,
+                                          oor_applied));
     }
     return ClampProbability(1.0 - not_sel);
   }
@@ -9229,7 +9377,8 @@ double EstimatePredicate(const TableStatistics& table,
             static_cast<size_t>(off) < schema.ColumnCount() &&
                 schema.GetColumn(static_cast<size_t>(off)).IsUnsigned(),
             table.IsSampled(), table.OorModificationCount(),
-            IsUniqueSchemaCol(schema, static_cast<size_t>(off)));
+            IsUniqueSchemaCol(schema, static_cast<size_t>(off)),
+            is_distinct ? nullptr : oor_applied);
       }
       return is_distinct ? ClampProbability(1.0 - eq_prob)
                          : ClampProbability(eq_prob);
@@ -9263,7 +9412,9 @@ double EstimatePredicate(const TableStatistics& table,
       } else {
         eq_prob = ColumnConstantSelectivity(
             st, table.Rows(), BinaryOperation::kEquals, eatom->value, nullptr,
-            true, st.IsUnsigned(), table.IsSampled(), 0, false);
+            true, st.IsUnsigned(), table.IsSampled(),
+            table.OorModificationCount(), false,
+            is_distinct ? nullptr : oor_applied);
       }
       return is_distinct ? ClampProbability(1.0 - eq_prob)
                          : ClampProbability(eq_prob);
@@ -9284,14 +9435,14 @@ double EstimatePredicate(const TableStatistics& table,
         col_idx < schema.ColumnCount() &&
             schema.GetColumn(col_idx).IsUnsigned(),
         table.IsSampled(), table.OorModificationCount(),
-        IsUniqueSchemaCol(schema, col_idx));
+        IsUniqueSchemaCol(schema, col_idx), oor_applied);
   }
   if (const auto eatom = ExtractExprAtomicPredicate(table, schema, predicate);
       eatom && eatom->stats != nullptr) {
     return ColumnConstantSelectivity(
         *eatom->stats, table.Rows(), eatom->operation, eatom->value,
         is_blind_fallback, /*apply_oor_floor=*/true, eatom->stats->IsUnsigned(),
-        table.IsSampled(), 0, false);
+        table.IsSampled(), table.OorModificationCount(), false, oor_applied);
   }
   if (binary.Left()->Type() == TypeTag::kColumnValue &&
       binary.Right()->Type() == TypeTag::kColumnValue &&
@@ -18235,23 +18386,38 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
       }
       if (eval_ok && eval_n >= 32) {
         const size_t n = eval_n;
+        const double sample_p = Dbl(hits) / Dbl(n);
         if (n == row_count_ && !is_sampled_ && modification_count_ == 0) {
-          return ClampProbability(Dbl(hits) / Dbl(n));
+          return ClampProbability(sample_p);
         }
-        if (hits >= 16) {
-          return ClampProbability(Dbl(hits) / Dbl(n));
+        const uint64_t oor_mods = OorModificationCount();
+        if (hits >= 16 && oor_mods == 0) {
+          return ClampProbability(sample_p);
         }
         bool blind = false;
+        bool oor_applied = false;
         const double est = ClampProbability(
-            EstimatePredicate(*this, schema, predicate, &blind));
+            EstimatePredicate(*this, schema, predicate, &blind,
+                              oor_mods > 0 ? &oor_applied : nullptr));
+        if (hits >= 16) {
+          // A stale ANALYZE-time sample cannot observe newly appended OOR rows;
+          // avoid pulling an OOR-extrapolated estimate back down to sample_p.
+          return ClampProbability(oor_applied ? std::max(sample_p, est)
+                                              : sample_p);
+        }
         if (est == 0.0) {
           return 0.0;
         }
         const auto [lower, upper] = WilsonBounds95(hits, n);
         const double floor_sel = std::min({1.0, 1.0 / Dbl(row_count_), upper});
         const double lo_clamp = std::max(floor_sel, lower);
+        if (oor_applied) {
+          // Do not let stale RowSampleData hits == 0 (or low hits) clamp away
+          // OOR extrapolation down to 0.5 / n or the Wilson upper bound.
+          return ClampProbability(std::max(est, lo_clamp));
+        }
         if (blind || (hits == 0 && est > upper)) {
-          const double sample_est = std::max(Dbl(hits) / Dbl(n), 0.5 / Dbl(n));
+          const double sample_est = std::max(sample_p, 0.5 / Dbl(n));
           // When hits == 0, do not let a blind fallback or sample-rejected
           // independence estimate inflate to the 95% Wilson upper bound (nor
           // inflate a sharper non-blind conjunct estimate, e.g. b = 1 AND
