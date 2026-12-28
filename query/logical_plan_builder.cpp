@@ -939,6 +939,11 @@ std::string CanonicalColKey(const ColumnName& cn) {
   return AsciiToLower(cn.schema) + '\0' + AsciiToLower(cn.name);
 }
 
+// In increasing strength: a comparison can use a proven scalar domain,
+// while moving ON ahead of UNNEST requires unchanged stored inputs.
+enum class DomainProof : uint8_t { kUnknown, kComparison, kStored };
+using DomainProofs = std::vector<DomainProof>;
+
 struct GwSourceSchema {
   std::string user_alias;
   std::string internal_alias;
@@ -947,7 +952,7 @@ struct GwSourceSchema {
   bool is_base_table{false};
   // Per-slot proofs forwarded by projections and grouping keys. Missing
   // entries (including all set-op, UNNEST and lateral outputs) are unknown.
-  std::vector<bool> comparison_domains{};
+  DomainProofs domains{};
   // When non-empty (LATERAL sources), column `ci` is exposed under the bare
   // synthetic name `bare_names[ci]` instead of `internal_alias.<name>`: a
   // lateral body is a correlated subtree, not a relation with its own alias.
@@ -1509,37 +1514,40 @@ std::optional<Column> LookupScopeColumnDef(
 // Inferred output types and collations are estimates, not guarantees about
 // every value. Only catalog scans enforce the declared domain on write.
 // QualifyInputExpr uses unique internal aliases, including in outer frames.
-bool HasProvenDomain(const ColumnName& cn,
-                     std::span<const GwSourceSchema> sources,
-                     bool allow_forwarded) {
+DomainProof InputDomain(const ColumnName& cn,
+                        std::span<const GwSourceSchema> sources) {
   if (cn.schema.empty()) {
-    return false;
+    return DomainProof::kUnknown;
   }
   const auto src =
       std::ranges::find(sources, cn.schema, &GwSourceSchema::internal_alias);
   if (src == sources.end()) {
-    return false;
+    return DomainProof::kUnknown;
   }
   const int off = src->schema.Offset(ColumnName("", cn.name));
-  return off >= 0 && (src->is_base_table ||
-                      (allow_forwarded &&
-                       std::cmp_less(off, src->comparison_domains.size()) &&
-                       src->comparison_domains[static_cast<size_t>(off)]));
+  if (off < 0) {
+    return DomainProof::kUnknown;
+  }
+  if (src->is_base_table) {
+    return DomainProof::kStored;
+  }
+  const auto slot = static_cast<size_t>(off);
+  return slot < src->domains.size() ? src->domains[slot]
+                                    : DomainProof::kUnknown;
 }
 
 bool ReadsProvenColumns(const Expression& qualified,
                         std::span<const GwSourceSchema> sources,
                         const OuterScopeFrames* outer_frames,
-                        bool allow_forwarded) {
+                        DomainProof required) {
   return std::ranges::all_of(
       qualified->TouchedColumns(), [&](const ColumnName& cn) {
-        return HasProvenDomain(cn, sources, allow_forwarded) ||
+        return InputDomain(cn, sources) >= required ||
                (outer_frames &&
-                std::ranges::any_of(*outer_frames,
-                                    [&](const GwScopeFrame& frame) {
-                                      return HasProvenDomain(cn, frame.sources,
-                                                             allow_forwarded);
-                                    }));
+                std::ranges::any_of(
+                    *outer_frames, [&](const GwScopeFrame& frame) {
+                      return InputDomain(cn, frame.sources) >= required;
+                    }));
       });
 }
 
@@ -1957,7 +1965,7 @@ struct VisibleCte {
   plan_ir::CteId id{plan_ir::kInvalidCteId};
   std::string name;
   Schema schema;
-  std::vector<bool> comparison_domains;
+  DomainProofs domains;
   bool may_throw{false};
 };
 
@@ -2006,40 +2014,45 @@ struct LowerSelectState {
 // A quantified comparison can rely on a projected column's domain only
 // when its provenance proves it. In particular, kNone on computed text
 // can mean conflicting branches, not necessarily untagged text.
-bool ProvenComparisonOutput(const Expression& projected,
+DomainProof ProjectedDomain(const Expression& projected,
                             std::span<const GwSourceSchema> sources,
                             std::span<const NamedExpression> aggregates) {
-  if (select_rewrite_detail::IsNonParamConstant(projected)) {
-    return projected->AsConstantValue().GetValue().type != ValueType::kVarChar;
+  if (select_rewrite_detail::IsNonParamConstant(projected) &&
+      projected->AsConstantValue().GetValue().type != ValueType::kVarChar) {
+    return DomainProof::kComparison;
   }
   if (!projected || projected->Type() != TypeTag::kColumnValue) {
-    return false;
+    return DomainProof::kUnknown;
   }
   const auto& col = projected->AsColumnValue().GetColumnName();
   if (!col.schema.empty()) {
-    return HasProvenDomain(col, sources, /*allow_forwarded=*/true);
+    return InputDomain(col, sources);
   }
   // Aggregate references have already been rewritten to bare internal names.
   const auto it =
       std::ranges::find(aggregates, col.name, &NamedExpression::name);
   if (it == aggregates.end()) {
-    return false;
+    return DomainProof::kUnknown;
   }
   const auto& agg = it->expression->AsAggregateExpression();
-  if (agg.GetType() == AggregationType::kCount) {
-    return !agg.Child() || select_rewrite_detail::IsStarColumn(agg.Child());
+  if (agg.GetType() == AggregationType::kCount &&
+      (!agg.Child() || select_rewrite_detail::IsStarColumn(agg.Child()))) {
+    return DomainProof::kComparison;
   }
-  return (agg.GetType() == AggregationType::kMin ||
-          agg.GetType() == AggregationType::kMax) &&
-         agg.Child() && agg.Child()->Type() == TypeTag::kColumnValue &&
-         HasProvenDomain(agg.Child()->AsColumnValue().GetColumnName(), sources,
-                         /*allow_forwarded=*/true);
+  if ((agg.GetType() == AggregationType::kMin ||
+       agg.GetType() == AggregationType::kMax) &&
+      agg.Child() && agg.Child()->Type() == TypeTag::kColumnValue &&
+      InputDomain(agg.Child()->AsColumnValue().GetColumnName(), sources) >=
+          DomainProof::kComparison) {
+    return DomainProof::kComparison;
+  }
+  return DomainProof::kUnknown;
 }
 
 struct LoweredSelect {
   LogicalNodePtr node;
   Schema output_schema;
-  std::vector<bool> comparison_domains;
+  DomainProofs domains;
   std::vector<std::string> orig_out_names;
   std::vector<std::string> internal_vis_names;
   bool needs_trim{false};
@@ -2197,12 +2210,12 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       meta.output_schema = bare_sc;
       const plan_ir::CteId cid = builder.RegisterCte(std::move(meta));
       inner_ctes.insert_or_assign(
-          AsciiToLower(nm), VisibleCte{.id = cid,
-                                       .name = nm,
-                                       .schema = std::move(bare_sc),
-                                       .comparison_domains = std::move(
-                                           lowered_cte.comparison_domains),
-                                       .may_throw = lowered_cte.may_throw});
+          AsciiToLower(nm),
+          VisibleCte{.id = cid,
+                     .name = nm,
+                     .schema = std::move(bare_sc),
+                     .domains = std::move(lowered_cte.domains),
+                     .may_throw = lowered_cte.may_throw});
       local_anchors.push_back(
           PendingAnchor{.id = cid,
                         .name = nm,
@@ -3041,10 +3054,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
             if (ContainsVolatileCall(q_outer_on) ||
                 ContainsVolatileCall(qualified_unnest) ||
                 !ReadsProvenColumns(q_outer_on, sources, lopts.outer_frames,
-                                    /*allow_forwarded=*/false) ||
+                                    DomainProof::kStored) ||
                 !ReadsProvenColumns(qualified_unnest, sources,
-                                    lopts.outer_frames,
-                                    /*allow_forwarded=*/false) ||
+                                    lopts.outer_frames, DomainProof::kStored) ||
                 !SafeToReduceEvaluationCountWithSchema(q_outer_on,
                                                        *probe_schema) ||
                 !SafeToReduceEvaluationCountWithSchema(qualified_unnest,
@@ -3159,7 +3171,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       const std::string internal_alias = state->AllocateInternalRel(alias);
       LogicalNodePtr leaf;
       Schema leaf_schema;
-      std::vector<bool> comparison_domains;
+      DomainProofs domains;
       std::vector<std::string> bare_names;
       std::shared_ptr<cascades::VectorSearchLogicalSpec> prepared_vs_spec;
       std::string prepared_vs_phys;
@@ -3251,7 +3263,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
               builder, &sub, "sub_trim_" + std::to_string(state->cte_seq));
           leaf_schema = StripSchemaQualifiers(sub.output_schema,
                                               sub.orig_out_names, alias);
-          comparison_domains = std::move(sub.comparison_domains);
+          domains = std::move(sub.domains);
           const std::string sub_name =
               "$sub_" + std::to_string(state->cte_seq++) + "_" + alias;
           plan_ir::CteMeta meta;
@@ -3386,7 +3398,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       } else if (const auto cit = inner_ctes.find(AsciiToLower(src.table));
                  cit != inner_ctes.end()) {
         leaf_schema = cit->second.schema;
-        comparison_domains = cit->second.comparison_domains;
+        domains = cit->second.domains;
         ++state->cte_ref_counts[cit->second.id];
         may_throw = may_throw || cit->second.may_throw;
         leaf = builder.CteConsumer(cit->second.id, cit->second.name,
@@ -3421,7 +3433,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                          .schema = std::move(leaf_schema),
                          .nullable_side = leaf_nullable,
                          .is_base_table = leaf->expr.operation == LO::kScan,
-                         .comparison_domains = std::move(comparison_domains),
+                         .domains = std::move(domains),
                          .bare_names = std::move(bare_names)});
       UsingSubtree leaf_using;
       leaf_using.src_begin = leaf_idx;
@@ -4284,11 +4296,11 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       const ColumnName probe_name("", "__sq_cmp_probe__");
       test_may_throw =
-          sub.comparison_domains.size() != 1 ||
-          !sub.comparison_domains.front() ||
+          sub.domains.size() != 1 ||
+          sub.domains.front() == DomainProof::kUnknown ||
           scope_schema.Offset(probe_name) >= 0 ||
           !ReadsProvenColumns(qualified_test, sources, lopts.outer_frames,
-                              /*allow_forwarded=*/true) ||
+                              DomainProof::kComparison) ||
           !SafeToReduceEvaluationCountWithSchema(qualified_test, scope_schema);
       // Even an unconditional comparison here may be inside a guarded
       // scalar subquery. Propagate comparison errors to its enclosing scope.
@@ -5972,7 +5984,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
   }
   Schema inferred_out_schema;
-  std::vector<bool> comparison_domains;
+  DomainProofs domains;
   Schema post_agg_schema_cache;
   bool pre_proj_may_throw = true;
   Schema proj_input_schema;
@@ -6057,10 +6069,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         }
       }
       inferred_out_schema = StripSchemaQualifiers(raw_sc, orig_out_names);
-      comparison_domains.reserve(visible_columns);
+      domains.reserve(visible_columns);
       for (size_t i = 0; i < visible_columns; ++i) {
-        comparison_domains.push_back(ProvenComparisonOutput(
-            proj_items[i].expression, sources, agg_targets));
+        domains.push_back(
+            ProjectedDomain(proj_items[i].expression, sources, agg_targets));
       }
     }
   }
@@ -6142,17 +6154,16 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       const auto uit = internal_to_user.find(AsciiToLower(group_aliases[i]));
       // Only direct grouping keys retain their qualified input identity;
       // aggregate and computed key slots have bare synthetic names.
-      std::vector<bool> key_domains;
+      DomainProofs key_domains;
       for (const Column& c : grouped_cols[i]) {
-        key_domains.push_back(
-            HasProvenDomain(c.Name(), sources, /*allow_forwarded=*/true));
+        key_domains.push_back(InputDomain(c.Name(), sources));
       }
       post_agg_sources.push_back(GwSourceSchema{
           .user_alias =
               uit != internal_to_user.end() ? uit->second : group_aliases[i],
           .internal_alias = group_aliases[i],
           .schema = Schema(group_aliases[i], std::move(grouped_cols[i])),
-          .comparison_domains = std::move(key_domains),
+          .domains = std::move(key_domains),
       });
     }
     std::vector<NamedExpression> pre_sq_proj;
@@ -6264,7 +6275,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   LoweredSelect out;
   out.node = wrap_anchors(std::move(current));
   out.output_schema = std::move(inferred_out_schema);
-  out.comparison_domains = std::move(comparison_domains);
+  out.domains = std::move(domains);
   out.orig_out_names = std::move(orig_out_names);
   out.internal_vis_names = std::move(internal_vis_names);
   out.needs_trim = hid_ord || renamed_vis;

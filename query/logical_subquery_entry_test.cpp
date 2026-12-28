@@ -1606,17 +1606,26 @@ TEST_F(LogicalSubqueryEntryTest, LeftUnnestDoesNotTrustInferredDomains) {
         "WITH sub AS (SELECT IF(id=1, 1, 'bad') AS v FROM tu) "
         "SELECT tu.id, u FROM tu CROSS JOIN sub LEFT JOIN UNNEST(tu.arr) AS u "
         "ON tu.id = sub.v",
-        "SELECT sub.id, u FROM (SELECT id, arr FROM tu) sub "
-        "LEFT JOIN UNNEST(sub.arr) AS u ON TRUE AND 1 = 1"}) {
+        "SELECT sub.id, u FROM (SELECT id, ARRAY_CONCAT(arr, arr) AS a FROM "
+        "tu) sub "
+        "LEFT JOIN UNNEST(sub.a) AS u ON sub.id > 0"}) {
     SCOPED_TRACE(sql);
     EXPECT_FALSE(LowersViaLogicalPlanBuilder(sql));
     EXPECT_EQ(Rows(sql), "0|NULL");
   }
 
-  const std::string stored =
-      "SELECT t.id, u FROM tu t LEFT JOIN UNNEST(t.arr) AS u ON t.id > 0";
-  EXPECT_TRUE(LowersViaLogicalPlanBuilder(stored));
-  EXPECT_EQ(Rows(stored), "0|NULL");
+  for (const std::string stored :
+       {"SELECT t.id, u FROM tu t LEFT JOIN UNNEST(t.arr) AS u ON t.id > 0",
+        "SELECT t.id, u FROM (SELECT id, arr FROM tu WHERE id >= 0) t "
+        "LEFT JOIN UNNEST(t.arr) AS u ON t.id > 0",
+        "WITH t AS (SELECT id, arr FROM tu) SELECT t.id, u FROM t "
+        "LEFT JOIN UNNEST(t.arr) AS u ON t.id > 0",
+        "SELECT t.id, u FROM (SELECT id, arr FROM tu) t "
+        "LEFT JOIN UNNEST(t.arr) AS u ON TRUE AND 1 = 1"}) {
+    SCOPED_TRACE(stored);
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(stored));
+    EXPECT_EQ(Rows(stored), "0|NULL");
+  }
 }
 
 TEST_F(LogicalSubqueryEntryTest, UnnestLowersDirectlyViaKUnnest) {
