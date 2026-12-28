@@ -1311,20 +1311,25 @@ Schema AggregationPlan::GenerateSchema() const {
           continue;
         }
       }
-      if (e.GetType() == AggregationType::kAnyValue && e.Child() &&
-          e.Child()->Type() == TypeTag::kColumnValue) {
-        const int src_off =
-            in.Offset(e.Child()->AsColumnValue().GetColumnName());
-        if (src_off >= 0 && std::cmp_less(src_off, in.ColumnCount())) {
-          // Preserve collation, signedness, bool, interval, and text-domain
-          // metadata (e.g. for FD-dropped GROUP BY columns wrapped in
-          // ANY_VALUE), while stripping source constraints, NOT NULL, DEFAULT,
-          // and access hints because a global ANY_VALUE over an empty input
-          // produces NULL.
-          cols.push_back(in.GetColumn(static_cast<size_t>(src_off))
-                             .Projected(ColumnName("", a.name)));
-          continue;
+      if (e.Child() && (e.GetType() == AggregationType::kAnyValue ||
+                        e.GetType() == AggregationType::kMin ||
+                        e.GetType() == AggregationType::kMax)) {
+        // These aggregates select an input value. Preserve its domain, not
+        // source constraints (an empty scalar aggregate produces NULL).
+        if (e.Child()->Type() == TypeTag::kColumnValue) {
+          const int src_off =
+              in.Offset(e.Child()->AsColumnValue().GetColumnName());
+          if (src_off >= 0 && std::cmp_less(src_off, in.ColumnCount())) {
+            cols.push_back(in.GetColumn(static_cast<size_t>(src_off))
+                               .Projected(ColumnName("", a.name)));
+            continue;
+          }
         }
+        Column col(a.name, ExprValueType(e.Child(), in, ValueType::kInt64));
+        col.SetCollation(
+            static_cast<uint8_t>(CollationOfExpression(e.Child(), in)));
+        cols.push_back(std::move(col));
+        continue;
       }
       if (e.GetType() == AggregationType::kAvg && e.Child() &&
           ExprValueType(e.Child(), in, ValueType::kNull) ==

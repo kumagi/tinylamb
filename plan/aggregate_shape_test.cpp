@@ -60,6 +60,7 @@
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
@@ -1560,6 +1561,37 @@ TEST_F(AggregateShapeTest, PlanDumpTruncatesDeepChildren) {
   shallow << top;
   EXPECT_EQ(shallow.str().find("truncated"), std::string::npos);
   EXPECT_NE(shallow.str().find("Leaf"), std::string::npos);
+}
+
+TEST_F(AggregateShapeTest, ValuePickingAggregatesPreserveChildCollation) {
+  Column name("name", ValueType::kVarChar);
+  name.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  name.SetNotNull(true);
+  const auto leaf =
+      std::make_shared<ValuesPlan>(Schema("", {name}), std::vector<Row>{});
+  const auto nullable = FunctionCallExp(
+      "coalesce",
+      {CastExpressionExp(ConstantValueExp(Value()), "VARCHAR"), Name()});
+
+  for (const auto type : {AggregationType::kMin, AggregationType::kMax,
+                          AggregationType::kAnyValue}) {
+    const AggregationPlan agg(
+        leaf,
+        std::vector<NamedExpression>{
+            {"plain", AggregateExpressionExp(type, Name())},
+            {"explicit", AggregateExpressionExp(type, CiName())},
+            {"nullable", AggregateExpressionExp(type, nullable)}},
+        AggregationStrategy::kHash);
+
+    const Schema& schema = agg.GetSchema();
+    EXPECT_FALSE(schema.GetColumn(0).IsNotNull());
+    EXPECT_EQ(CollationOf(schema.GetColumn(0).GetCollation()),
+              Collation::kBinary);
+    EXPECT_EQ(CollationOf(schema.GetColumn(1).GetCollation()),
+              Collation::kCaseInsensitive);
+    EXPECT_EQ(CollationOf(schema.GetColumn(2).GetCollation()),
+              Collation::kBinary);
+  }
 }
 
 TEST_F(AggregateShapeTest, SumPreservesUnsignedAndPartialAggSchemaTypes) {
