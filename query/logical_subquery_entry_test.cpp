@@ -1496,6 +1496,43 @@ TEST_F(LogicalSubqueryEntryTest, LeftUnnestPreservesArrayAndOnEvaluation) {
   EXPECT_EQ(ErrorOf(volatile_on), "");
 }
 
+TEST_F(LogicalSubqueryEntryTest, LeftUnnestDoesNotTrustInferredDomains) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE tc2 (id INT64, s VARCHAR COLLATE 'binary')"),
+            "");
+  ASSERT_EQ(ErrorOf("INSERT INTO tc2 VALUES (1, 'a')"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE tu (id INT64, s VARCHAR COLLATE 'und:ci', "
+                    "arr ARRAY<INT64>)"),
+            "");
+  ASSERT_EQ(ErrorOf("INSERT INTO tu VALUES (0, 'a', [])"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  for (const std::string sql :
+       {"SELECT tu.id, u FROM tu CROSS JOIN (SELECT MIN(s) AS ms FROM tc2) sub "
+        "LEFT JOIN UNNEST(tu.arr) AS u ON tu.s = sub.ms",
+        "SELECT tu.id, u FROM tu CROSS JOIN (SELECT IF(id=1, 1, 'bad') AS v "
+        "FROM tu) sub "
+        "LEFT JOIN UNNEST(tu.arr) AS u ON tu.id = sub.v",
+        "SELECT tu.id, u FROM tu CROSS JOIN (SELECT ARRAY_CONCAT(arr, arr) AS "
+        "v FROM tu) sub "
+        "LEFT JOIN UNNEST(tu.arr) AS u ON tu.s = sub.v",
+        "WITH sub AS (SELECT IF(id=1, 1, 'bad') AS v FROM tu) "
+        "SELECT tu.id, u FROM tu CROSS JOIN sub LEFT JOIN UNNEST(tu.arr) AS u "
+        "ON tu.id = sub.v",
+        "SELECT sub.id, u FROM (SELECT id, arr FROM tu) sub "
+        "LEFT JOIN UNNEST(sub.arr) AS u ON TRUE AND 1 = 1"}) {
+    SCOPED_TRACE(sql);
+    EXPECT_FALSE(LowersViaLogicalPlanBuilder(sql));
+    EXPECT_EQ(Rows(sql), "0|NULL");
+  }
+
+  const std::string stored =
+      "SELECT t.id, u FROM tu t LEFT JOIN UNNEST(t.arr) AS u ON t.id > 0";
+  EXPECT_TRUE(LowersViaLogicalPlanBuilder(stored));
+  EXPECT_EQ(Rows(stored), "0|NULL");
+}
+
 TEST_F(LogicalSubqueryEntryTest, UnnestLowersDirectlyViaKUnnest) {
   ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
   for (const char* sql : {

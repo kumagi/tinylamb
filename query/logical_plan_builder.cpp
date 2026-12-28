@@ -944,6 +944,7 @@ struct GwSourceSchema {
   std::string internal_alias;
   Schema schema;
   bool nullable_side{false};
+  bool is_base_table{false};
   // When non-empty (LATERAL sources), column `ci` is exposed under the bare
   // synthetic name `bare_names[ci]` instead of `internal_alias.<name>`: a
   // lateral body is a correlated subtree, not a relation with its own alias.
@@ -1500,6 +1501,27 @@ std::optional<Column> LookupScopeColumnDef(
     }
   }
   return std::nullopt;
+}
+
+// Inferred output types and collations are estimates, not guarantees about
+// every value. Only catalog scans enforce the declared domain on write.
+// QualifyInputExpr uses unique internal aliases, including in outer frames.
+bool ReadsOnlyStoredColumns(const Expression& qualified,
+                            std::span<const GwSourceSchema> sources,
+                            const OuterScopeFrames* outer_frames) {
+  return std::ranges::all_of(
+      qualified->TouchedColumns(), [&](const ColumnName& cn) {
+        const auto stored = [&](const GwSourceSchema& src) {
+          return src.is_base_table && src.internal_alias == cn.schema &&
+                 src.schema.Offset(ColumnName("", cn.name)) >= 0;
+        };
+        return std::ranges::any_of(sources, stored) ||
+               (outer_frames &&
+                std::ranges::any_of(
+                    *outer_frames, [&](const GwScopeFrame& frame) {
+                      return std::ranges::any_of(frame.sources, stored);
+                    }));
+      });
 }
 
 Schema BuildUnnestProbeSchema(std::span<const GwSourceSchema> sources,
@@ -2962,6 +2984,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
             }
             if (ContainsVolatileCall(q_outer_on) ||
                 ContainsVolatileCall(qualified_unnest) ||
+                !ReadsOnlyStoredColumns(q_outer_on, sources,
+                                        lopts.outer_frames) ||
+                !ReadsOnlyStoredColumns(qualified_unnest, sources,
+                                        lopts.outer_frames) ||
                 !SafeToReduceEvaluationCountWithSchema(q_outer_on,
                                                        *probe_schema) ||
                 !SafeToReduceEvaluationCountWithSchema(qualified_unnest,
@@ -3329,11 +3355,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       const bool leaf_nullable =
           src.join_type == JoinType::kLeft || src.join_type == JoinType::kFull;
       const size_t leaf_idx = sources.size();
-      sources.push_back(GwSourceSchema{.user_alias = alias,
-                                       .internal_alias = internal_alias,
-                                       .schema = std::move(leaf_schema),
-                                       .nullable_side = leaf_nullable,
-                                       .bare_names = std::move(bare_names)});
+      sources.push_back(
+          GwSourceSchema{.user_alias = alias,
+                         .internal_alias = internal_alias,
+                         .schema = std::move(leaf_schema),
+                         .nullable_side = leaf_nullable,
+                         .is_base_table = leaf->expr.operation == LO::kScan,
+                         .bare_names = std::move(bare_names)});
       UsingSubtree leaf_using;
       leaf_using.src_begin = leaf_idx;
       leaf_using.src_end = leaf_idx + 1;
