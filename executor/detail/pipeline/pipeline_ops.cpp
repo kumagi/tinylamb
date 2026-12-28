@@ -4934,6 +4934,19 @@ void UpdateDoubleZoneMap(ZoneMap* zone, const double* values,
   if (zone == nullptr || count == 0) {
     return;
   }
+  if (nulls == nullptr) {
+    double mn = std::numeric_limits<double>::infinity();
+    double mx = -std::numeric_limits<double>::infinity();
+    uint32_t saw_nan = 0U;
+    for (size_t i = 0; i < count; ++i) {
+      const double v = values[i];
+      saw_nan |= static_cast<uint32_t>(v != v);
+      mn = (v < mn) ? v : mn;
+      mx = (v > mx) ? v : mx;
+    }
+    zone->AddDoubleRange(mn, mx, mn <= mx, saw_nan != 0U, count);
+    return;
+  }
   double mn = std::numeric_limits<double>::infinity();
   double mx = -std::numeric_limits<double>::infinity();
   bool has_bounds = false;
@@ -5110,9 +5123,71 @@ Status AttachNumericZoneMaps(TileArena& arena, TileView* tile) {
   return Status::kSuccess;
 }
 
+[[nodiscard]] bool CopyValidatedDictCodesNoNulls(const uint8_t* src,
+                                                 uint8_t* dst,
+                                                 uint32_t dict_size,
+                                                 uint8_t code_bytes,
+                                                 size_t count) noexcept {
+  if (code_bytes == 1U) {
+    if (dict_size < 256U) {
+      uint8_t max_code = 0;
+      for (size_t i = 0; i < count; ++i) {
+        max_code = std::max(max_code, src[i]);
+      }
+      if (max_code >= dict_size) {
+        return false;
+      }
+    }
+    std::memcpy(dst, src, count);
+    return true;
+  }
+  if (code_bytes == 2U) {
+    if (dict_size < 65536U) {
+      uint16_t max_code = 0;
+      for (size_t i = 0; i < count; ++i) {
+        uint16_t v = 0;
+        std::memcpy(&v, src + (i * 2), sizeof(v));
+        max_code = std::max(max_code, v);
+      }
+      if (max_code >= dict_size) {
+        return false;
+      }
+    }
+    std::memcpy(dst, src, count * 2);
+    return true;
+  }
+  uint32_t max_code = 0;
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t v = 0;
+    std::memcpy(&v, src + (i * 4), sizeof(v));
+    max_code = std::max(max_code, v);
+  }
+  if (max_code >= dict_size) {
+    return false;
+  }
+  std::memcpy(dst, src, count * 4);
+  return true;
+}
+
+struct ScanIntEnvelope {
+  bool valid{false};
+  int64_t min_v{0};
+  int64_t max_v{0};
+};
+
+struct ScanDoubleEnvelope {
+  bool valid{false};
+  bool has_bounds{false};
+  bool has_nan{false};
+  double min_v{0.0};
+  double max_v{0.0};
+};
+
 }  // namespace
 
 struct ParallelTableScanSource::ScanTileWriter {
+  using IntEnvelope = ScanIntEnvelope;
+  using DoubleEnvelope = ScanDoubleEnvelope;
   struct Col {
     ValueType type{ValueType::kNull};
     PhysType phys_type{};
@@ -5125,6 +5200,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     bool want_zone{false};
     uint32_t null_count{0};
     TileColumnWriter writer;
+    uint64_t* extra_null_bm{nullptr};
     ZoneMap* zone{nullptr};
     const LSTableColumnDictionary* dict{nullptr};
     uint8_t* dict_codes{nullptr};
@@ -5146,7 +5222,16 @@ struct ParallelTableScanSource::ScanTileWriter {
     TileForBpMeta for_bp_meta{};
     uint32_t for_bp_align{1};
     uint32_t for_bp_tail_pad{0};
+    bool has_borrowed_flat{false};
+    const void* borrowed_flat_data{nullptr};
+    uint32_t borrowed_flat_align{1};
+    uint32_t borrowed_flat_tail_pad{0};
   };
+
+  [[nodiscard]] static uint64_t* WriterNullBitmap(const Col& c) noexcept {
+    return c.writer.NullBitmap() != nullptr ? c.writer.NullBitmap()
+                                            : c.extra_null_bm;
+  }
 
   void Init(TileArena& arena, const Schema& schema, uint32_t cap,
             bool keep_positions) {
@@ -5180,18 +5265,30 @@ struct ParallelTableScanSource::ScanTileWriter {
   [[nodiscard]] bool Empty() const noexcept { return rows_ == 0; }
   [[nodiscard]] uint32_t Size() const noexcept { return rows_; }
 
-  [[nodiscard]] Status EnsureWriter(Col& c) {
+  [[nodiscard]] Status EnsureWriter(Col& c, bool need_null_bm = true) {
     if (c.writer.Active()) {
+      if (need_null_bm && WriterNullBitmap(c) == nullptr) {
+        ASSIGN_OR_RETURN(uint64_t*, bm,
+                         arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
+        c.extra_null_bm = bm;
+      }
       return Status::kSuccess;
     }
+    const bool prior_needs_null =
+        (rows_ > 0) &&
+        ((c.dict != nullptr || c.dict_slices != nullptr)
+             ? (c.dict_null_bm != nullptr)
+             : (c.rle_count > 0 ? false
+                                : (c.has_for_bp ? (c.null_count > 0)
+                                                : !c.has_borrowed_flat)));
+    const bool alloc_null = need_null_bm || prior_needs_null;
     TileColumnWriter::Options opts;
     opts.collation = c.collation;
     opts.is_bool = c.is_bool;
-    opts.zero_null_bitmap = true;
-    ASSIGN_OR_RETURN(
-        TileColumnWriter, w,
-        TileColumnWriter::BeginFlat(*arena_, c.type, c.phys_type, cap_,
-                                    /*may_have_nulls=*/true, opts));
+    opts.zero_null_bitmap = alloc_null;
+    ASSIGN_OR_RETURN(TileColumnWriter, w,
+                     TileColumnWriter::BeginFlat(*arena_, c.type, c.phys_type,
+                                                 cap_, alloc_null, opts));
     if (c.dict != nullptr || c.dict_slices != nullptr) {
       StringSlice* dst = w.DataAs<StringSlice>();
       uint64_t* dst_bm = w.NullBitmap();
@@ -5268,6 +5365,15 @@ struct ParallelTableScanSource::ScanTileWriter {
       c.for_bp_meta = {};
       c.for_bp_align = 1;
       c.for_bp_tail_pad = 0;
+    } else if (c.has_borrowed_flat) {
+      if (rows_ > 0 && c.borrowed_flat_data != nullptr) {
+        std::memcpy(w.Data(), c.borrowed_flat_data,
+                    static_cast<size_t>(rows_) * sizeof(int64_t));
+      }
+      c.has_borrowed_flat = false;
+      c.borrowed_flat_data = nullptr;
+      c.borrowed_flat_align = 1;
+      c.borrowed_flat_tail_pad = 0;
     } else if (rows_ > 0) {
       tile_detail::SetNullBitRange(w.NullBitmap(), 0, rows_);
       if (c.phys_type.kind == PhysTypeKind::kI64 ||
@@ -5293,13 +5399,19 @@ struct ParallelTableScanSource::ScanTileWriter {
     const bool has_prior =
         rows_ > 0 &&
         (c.writer.Active() || c.dict != nullptr || c.dict_slices != nullptr ||
-         c.rle_count > 0 || c.has_for_bp);
+         c.rle_count > 0 || c.has_for_bp || c.has_borrowed_flat);
     if (!has_prior) {
       c.phys_type = boxed_pt;
       return EnsureWriter(c);
     }
     RETURN_IF_FAIL(EnsureWriter(c));
-    const TileColumnView prev = c.writer.Commit(rows_, c.null_count);
+    TileColumnView prev = c.writer.Commit(
+        rows_, c.extra_null_bm == nullptr ? c.null_count : uint32_t{0});
+    if (c.extra_null_bm != nullptr && c.null_count > 0) {
+      prev.null_bm = c.extra_null_bm;
+      prev.null_count = c.null_count;
+    }
+    c.extra_null_bm = nullptr;
     TileColumnWriter::Options opts;
     opts.collation = c.collation;
     opts.is_bool = c.is_bool;
@@ -5363,7 +5475,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     }
     Col& c = cols_[dc];
     const auto n = static_cast<uint32_t>(count);
-    if (c.rle_count > 0 || c.has_for_bp) {
+    if (c.rle_count > 0 || c.has_for_bp || c.has_borrowed_flat) {
       RETURN_IF_FAIL(EnsureWriter(c));
     }
     if (c.dict != nullptr || c.dict_slices != nullptr) {
@@ -5377,7 +5489,8 @@ struct ParallelTableScanSource::ScanTileWriter {
           c.dict_codes + (static_cast<size_t>(rows_) * c.dict_code_bytes), 0,
           count * c.dict_code_bytes);
     } else if (c.writer.Active()) {
-      tile_detail::SetNullBitRange(c.writer.NullBitmap(), rows_, rows_ + n);
+      RETURN_IF_FAIL(EnsureWriter(c, /*need_null_bm=*/true));
+      tile_detail::SetNullBitRange(WriterNullBitmap(c), rows_, rows_ + n);
       if (c.phys_type.kind == PhysTypeKind::kI64 ||
           c.phys_type.kind == PhysTypeKind::kF64) {
         std::memset(c.writer.DataAs<uint8_t>() +
@@ -5393,35 +5506,157 @@ struct ParallelTableScanSource::ScanTileWriter {
     return Status::kSuccess;
   }
 
+  [[nodiscard]] Status ApplyIntZone(Col& c, bool is_unsigned,
+                                    const int64_t* values, const uint8_t* nulls,
+                                    size_t count, size_t batch_nulls,
+                                    const IntEnvelope& env) {
+    if (!c.want_zone) {
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(EnsureZone(c));
+    if (env.valid && !is_unsigned && !c.is_unsigned) {
+      if (batch_nulls > 0) {
+        c.zone->AddNulls(batch_nulls);
+      }
+      const size_t non_null = count - batch_nulls;
+      if (non_null > 0) {
+        if (c.type == ValueType::kDate) {
+          c.zone->AddDateRange(env.min_v, env.max_v, non_null);
+        } else {
+          c.zone->AddIntRange(env.min_v, env.max_v, non_null);
+        }
+      }
+      return Status::kSuccess;
+    }
+    UpdateIntZoneMap(c.zone, c.type, is_unsigned || c.is_unsigned, values,
+                     nulls, count);
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status ApplyDoubleZone(Col& c, const double* values,
+                                       const uint8_t* nulls, size_t count,
+                                       size_t batch_nulls,
+                                       const DoubleEnvelope& env) {
+    if (!c.want_zone) {
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(EnsureZone(c));
+    if (env.valid) {
+      if (batch_nulls > 0) {
+        c.zone->AddNulls(batch_nulls);
+      }
+      const size_t non_null = count - batch_nulls;
+      if (non_null > 0) {
+        c.zone->AddDoubleRange(env.min_v, env.max_v, env.has_bounds,
+                               env.has_nan, non_null);
+      }
+      return Status::kSuccess;
+    }
+    UpdateDoubleZoneMap(c.zone, values, nulls, count);
+    return Status::kSuccess;
+  }
+
   [[nodiscard]] Status AppendInts(size_t dc, bool is_unsigned,
                                   const int64_t* values, const uint8_t* nulls,
-                                  size_t count) {
+                                  size_t count, const IntEnvelope& env = {}) {
     if (count == 0) {
       return Status::kSuccess;
     }
     Col& c = cols_[dc];
-    RETURN_IF_FAIL(EnsureWriter(c));
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
     int64_t* dst = c.writer.DataAs<int64_t>() + rows_;
+    size_t batch_nulls = 0;
     if (nulls == nullptr) {
       std::memcpy(dst, values, count * sizeof(int64_t));
     } else {
-      uint64_t* bm = c.writer.NullBitmap();
+      uint64_t* bm = WriterNullBitmap(c);
       for (size_t i = 0; i < count; ++i) {
         if (nulls[i] != 0U) {
           tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
           dst[i] = 0;
-          ++c.null_count;
+          ++batch_nulls;
         } else {
           dst[i] = values[i];
         }
       }
+      c.null_count += static_cast<uint32_t>(batch_nulls);
     }
-    if (c.want_zone) {
-      RETURN_IF_FAIL(EnsureZone(c));
-      UpdateIntZoneMap(c.zone, c.type, is_unsigned || c.is_unsigned, values,
-                       nulls, count);
+    return ApplyIntZone(c, is_unsigned, dst, nulls, count, batch_nulls, env);
+  }
+
+  [[nodiscard]] Status AppendIntsGather(size_t dc, bool is_unsigned,
+                                        const int64_t* raw,
+                                        const uint32_t* rel_sel,
+                                        const uint8_t* nulls, size_t count,
+                                        const IntEnvelope& env = {}) {
+    if (count == 0) {
+      return Status::kSuccess;
     }
-    return Status::kSuccess;
+    Col& c = cols_[dc];
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
+    int64_t* __restrict dst = c.writer.DataAs<int64_t>() + rows_;
+    size_t batch_nulls = 0;
+    if (nulls == nullptr) {
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = raw[rel_sel[i]];
+      }
+    } else {
+      uint64_t* bm = WriterNullBitmap(c);
+      for (size_t i = 0; i < count; ++i) {
+        if (nulls[i] != 0U) {
+          tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
+          dst[i] = 0;
+          ++batch_nulls;
+        } else {
+          dst[i] = raw[rel_sel[i]];
+        }
+      }
+      c.null_count += static_cast<uint32_t>(batch_nulls);
+    }
+    return ApplyIntZone(c, is_unsigned, dst, nulls, count, batch_nulls, env);
+  }
+
+  [[nodiscard]] bool CanAcceptBorrowedFlat(size_t dc) const noexcept {
+    return CanAcceptForBp(dc);
+  }
+
+  [[nodiscard]] Status AppendBorrowedFlatInt(
+      size_t dc, const int64_t* data, uint32_t align, const BufferPin& pin,
+      const BufferPin& extra_pin, size_t count, const IntEnvelope& env = {}) {
+    if (count == 0) {
+      return Status::kSuccess;
+    }
+    if (!CanAcceptBorrowedFlat(dc)) {
+      return Status::kInvalidArgument;
+    }
+    Col& c = cols_[dc];
+    c.has_borrowed_flat = true;
+    c.borrowed_flat_data = data;
+    c.borrowed_flat_align = align;
+    c.borrowed_flat_tail_pad = 0U;
+    RETURN_IF_FAIL(AddPin(pin));
+    RETURN_IF_FAIL(AddPin(extra_pin));
+    return ApplyIntZone(c, c.is_unsigned, data, nullptr, count, 0, env);
+  }
+
+  [[nodiscard]] Status AppendBorrowedFlatDouble(
+      size_t dc, const double* data, uint32_t align, const BufferPin& pin,
+      const BufferPin& extra_pin, size_t count,
+      const DoubleEnvelope& env = {}) {
+    if (count == 0) {
+      return Status::kSuccess;
+    }
+    if (!CanAcceptBorrowedFlat(dc)) {
+      return Status::kInvalidArgument;
+    }
+    Col& c = cols_[dc];
+    c.has_borrowed_flat = true;
+    c.borrowed_flat_data = data;
+    c.borrowed_flat_align = align;
+    c.borrowed_flat_tail_pad = 0U;
+    RETURN_IF_FAIL(AddPin(pin));
+    RETURN_IF_FAIL(AddPin(extra_pin));
+    return ApplyDoubleZone(c, data, nullptr, count, 0, env);
   }
 
   [[nodiscard]] Status AppendRleInts(size_t dc, const int64_t* run_vals,
@@ -5431,7 +5666,7 @@ struct ParallelTableScanSource::ScanTileWriter {
       return Status::kSuccess;
     }
     Col& c = cols_[dc];
-    if (!c.writer.Active() && !c.has_for_bp &&
+    if (!c.writer.Active() && !c.has_for_bp && !c.has_borrowed_flat &&
         (c.rle_count > 0 || rows_ == 0) && !c.is_unsigned && !c.is_bool &&
         static_cast<size_t>(c.rle_count) + run_count <= cap_) {
       if (c.rle_vals == nullptr) {
@@ -5495,8 +5730,9 @@ struct ParallelTableScanSource::ScanTileWriter {
 
   [[nodiscard]] bool CanAcceptForBp(size_t dc) const noexcept {
     const Col& c = cols_[dc];
-    return !c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
-           c.dict == nullptr && c.dict_slices == nullptr && rows_ == 0;
+    return !c.writer.Active() && !c.has_for_bp && !c.has_borrowed_flat &&
+           c.rle_count == 0 && c.dict == nullptr && c.dict_slices == nullptr &&
+           rows_ == 0;
   }
 
   [[nodiscard]] Status AppendForBp(size_t dc, const uint8_t* data,
@@ -5536,9 +5772,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     c.for_bp_align = align;
     c.for_bp_tail_pad = tail_pad;
     c.null_count = nc;
-    if (pin) {
-      pins_.push_back(pin);
-    }
+    RETURN_IF_FAIL(AddPin(pin));
     if (c.want_zone) {
       RETURN_IF_FAIL(EnsureZone(c));
       if (nc > 0) {
@@ -5590,35 +5824,132 @@ struct ParallelTableScanSource::ScanTileWriter {
   }
 
   [[nodiscard]] Status AppendDoubles(size_t dc, const double* values,
-                                     const uint8_t* nulls, size_t count) {
+                                     const uint8_t* nulls, size_t count,
+                                     const DoubleEnvelope& env = {}) {
     if (count == 0) {
       return Status::kSuccess;
     }
     Col& c = cols_[dc];
-    RETURN_IF_FAIL(EnsureWriter(c));
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
     double* dst = c.writer.DataAs<double>() + rows_;
+    size_t batch_nulls = 0;
     if (nulls == nullptr) {
       std::memcpy(dst, values, count * sizeof(double));
     } else {
-      uint64_t* bm = c.writer.NullBitmap();
+      uint64_t* bm = WriterNullBitmap(c);
       for (size_t i = 0; i < count; ++i) {
         if (nulls[i] != 0U) {
           tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
           dst[i] = 0.0;
-          ++c.null_count;
+          ++batch_nulls;
         } else {
           dst[i] = values[i];
         }
       }
+      c.null_count += static_cast<uint32_t>(batch_nulls);
     }
-    if (c.want_zone) {
-      RETURN_IF_FAIL(EnsureZone(c));
-      UpdateDoubleZoneMap(c.zone, dst, nulls, count);
+    return ApplyDoubleZone(c, dst, nulls, count, batch_nulls, env);
+  }
+
+  [[nodiscard]] Status AppendDoublesGather(size_t dc, const double* raw,
+                                           const uint32_t* rel_sel,
+                                           const uint8_t* nulls, size_t count,
+                                           const DoubleEnvelope& env = {}) {
+    if (count == 0) {
+      return Status::kSuccess;
     }
-    return Status::kSuccess;
+    Col& c = cols_[dc];
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
+    double* __restrict dst = c.writer.DataAs<double>() + rows_;
+    size_t batch_nulls = 0;
+    if (nulls == nullptr) {
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = raw[rel_sel[i]];
+      }
+    } else {
+      uint64_t* bm = WriterNullBitmap(c);
+      for (size_t i = 0; i < count; ++i) {
+        if (nulls[i] != 0U) {
+          tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
+          dst[i] = 0.0;
+          ++batch_nulls;
+        } else {
+          dst[i] = raw[rel_sel[i]];
+        }
+      }
+      c.null_count += static_cast<uint32_t>(batch_nulls);
+    }
+    return ApplyDoubleZone(c, dst, nulls, count, batch_nulls, env);
   }
 
   static constexpr size_t kMaxEmittedDictEntries = 65536;
+
+  [[nodiscard]] static bool CanAppendDictColumn(
+      const Col& c, const LSTableColumnDictionary* dict, size_t entry_count,
+      uint8_t code_bytes) noexcept {
+    const bool width_fits =
+        entry_count > 0 && entry_count <= kMaxEmittedDictEntries &&
+        (code_bytes == 4 || (code_bytes == 2 && entry_count <= 65536) ||
+         (code_bytes == 1 && entry_count <= 256));
+    return !c.writer.Active() && !c.has_for_bp && !c.has_borrowed_flat &&
+           c.rle_count == 0 &&
+           ((c.dict == nullptr && c.dict_slices == nullptr) ||
+            (c.dict == dict && c.dict_code_bytes == code_bytes)) &&
+           width_fits;
+  }
+
+  [[nodiscard]] Status EnsureDictColumn(Col& c,
+                                        const LSTableColumnDictionary* dict,
+                                        const BufferPin& dict_pin,
+                                        uint64_t dict_id, uint64_t dict_gen,
+                                        size_t entry_count, uint8_t code_bytes,
+                                        bool has_nulls) {
+    if (c.dict == nullptr) {
+      ASSIGN_OR_RETURN(
+          StringSlice*, dict_slices,
+          arena_->AllocTypedPadded<StringSlice>(entry_count, false));
+      for (size_t i = 0; i < entry_count; ++i) {
+        const std::string_view sv = dict->StringEntryAt(i);
+        if (sv.size() > UINT32_MAX) {
+          return Status(StatusCode::kTooBigData);
+        }
+        dict_slices[i] = sv.size() <= StringSlice::kInlineLimit
+                             ? StringSlice::MakeInline(sv)
+                             : StringSlice::MakePointer(
+                                   sv.data(), static_cast<uint32_t>(sv.size()));
+      }
+      ASSIGN_OR_RETURN(
+          uint8_t*, dst_codes,
+          arena_->AllocTypedPadded<uint8_t>(cap_ * code_bytes, false));
+      uint64_t* bm = nullptr;
+      if (rows_ > 0 || has_nulls) {
+        ASSIGN_OR_RETURN(uint64_t*, allocated_bm,
+                         arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
+        bm = allocated_bm;
+        if (rows_ > 0) {
+          tile_detail::SetNullBitRange(bm, 0, rows_);
+          std::memset(dst_codes, 0, static_cast<size_t>(rows_) * code_bytes);
+        }
+      }
+      c.dict = dict;
+      c.dict_codes = dst_codes;
+      c.dict_null_bm = bm;
+      c.dict_slices = dict_slices;
+      c.dict_size = static_cast<uint32_t>(entry_count);
+      c.dict_code_bytes = code_bytes;
+      c.dict_id = dict_id;
+      c.dict_gen = dict_gen;
+      c.dict_ordered = dict->codes_follow_string_order &&
+                       c.collation != Collation::kCaseInsensitive;
+      c.dict_ascii_only = dict->ascii_only;
+      RETURN_IF_FAIL(AddPin(dict_pin));
+    } else if (has_nulls && c.dict_null_bm == nullptr) {
+      ASSIGN_OR_RETURN(uint64_t*, bm,
+                       arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
+      c.dict_null_bm = bm;
+    }
+    return Status::kSuccess;
+  }
 
   [[nodiscard]] Status AppendDictCodes(size_t dc,
                                        const LSTableColumnDictionary* dict,
@@ -5647,65 +5978,20 @@ struct ParallelTableScanSource::ScanTileWriter {
     };
     Col& c = cols_[dc];
     const size_t entry_count = dict->StringEntryCount();
-    const bool width_fits =
-        entry_count > 0 && entry_count <= kMaxEmittedDictEntries &&
-        (code_bytes == 4 || (code_bytes == 2 && entry_count <= 65536) ||
-         (code_bytes == 1 && entry_count <= 256));
-    if (!c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
-        ((c.dict == nullptr && c.dict_slices == nullptr) ||
-         (c.dict == dict && c.dict_code_bytes == code_bytes)) &&
-        width_fits) {
-      if (c.dict == nullptr) {
-        ASSIGN_OR_RETURN(
-            StringSlice*, dict_slices,
-            arena_->AllocTypedPadded<StringSlice>(entry_count, false));
-        for (size_t i = 0; i < entry_count; ++i) {
-          const std::string_view sv = dict->StringEntryAt(i);
-          if (sv.size() > UINT32_MAX) {
-            return Status(StatusCode::kTooBigData);
-          }
-          dict_slices[i] =
-              sv.size() <= StringSlice::kInlineLimit
-                  ? StringSlice::MakeInline(sv)
-                  : StringSlice::MakePointer(sv.data(),
-                                             static_cast<uint32_t>(sv.size()));
-        }
-        ASSIGN_OR_RETURN(
-            uint8_t*, dst_codes,
-            arena_->AllocTypedPadded<uint8_t>(cap_ * code_bytes, false));
-        uint64_t* bm = nullptr;
-        if (rows_ > 0 || nulls != nullptr) {
-          ASSIGN_OR_RETURN(uint64_t*, allocated_bm,
-                           arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
-          bm = allocated_bm;
-          if (rows_ > 0) {
-            tile_detail::SetNullBitRange(bm, 0, rows_);
-            std::memset(dst_codes, 0, static_cast<size_t>(rows_) * code_bytes);
-          }
-        }
-        c.dict = dict;
-        c.dict_codes = dst_codes;
-        c.dict_null_bm = bm;
-        c.dict_slices = dict_slices;
-        c.dict_size = static_cast<uint32_t>(entry_count);
-        c.dict_code_bytes = code_bytes;
-        c.dict_id = dict_id;
-        c.dict_gen = dict_gen;
-        c.dict_ordered = dict->codes_follow_string_order &&
-                         c.collation != Collation::kCaseInsensitive;
-        c.dict_ascii_only = dict->ascii_only;
-        if (dict_pin) {
-          pins_.push_back(dict_pin);
-        }
-      } else if (nulls != nullptr && c.dict_null_bm == nullptr) {
-        ASSIGN_OR_RETURN(uint64_t*, bm,
-                         arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
-        c.dict_null_bm = bm;
-      }
+    if (CanAppendDictColumn(c, dict, entry_count, code_bytes)) {
+      RETURN_IF_FAIL(EnsureDictColumn(c, dict, dict_pin, dict_id, dict_gen,
+                                      entry_count, code_bytes,
+                                      nulls != nullptr));
       uint8_t* dst = c.dict_codes + (static_cast<size_t>(rows_) * code_bytes);
+      if (nulls == nullptr) {
+        return CopyValidatedDictCodesNoNulls(codes, dst, c.dict_size,
+                                             code_bytes, count)
+                   ? Status::kSuccess
+                   : Status::kCorrupt;
+      }
       uint64_t* bm = c.dict_null_bm;
       for (size_t i = 0; i < count; ++i) {
-        if (nulls != nullptr && nulls[i] != 0U) {
+        if (nulls[i] != 0U) {
           tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
           std::memset(dst + (i * code_bytes), 0, code_bytes);
           ++c.null_count;
@@ -5743,6 +6029,78 @@ struct ParallelTableScanSource::ScanTileWriter {
     return Status::kSuccess;
   }
 
+  [[nodiscard]] Status AppendDictCodesU8Gather(
+      size_t dc, const LSTableColumnDictionary* dict, const BufferPin& dict_pin,
+      uint64_t dict_id, uint64_t dict_gen, const uint8_t* src_codes,
+      const uint32_t* rel_sel, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+      return Status::kSuccess;
+    }
+    Col& c = cols_[dc];
+    const size_t entry_count = dict->StringEntryCount();
+    if (CanAppendDictColumn(c, dict, entry_count, /*code_bytes=*/1)) {
+      RETURN_IF_FAIL(EnsureDictColumn(c, dict, dict_pin, dict_id, dict_gen,
+                                      entry_count, /*code_bytes=*/1,
+                                      nulls != nullptr));
+      uint8_t* __restrict dst = c.dict_codes + rows_;
+      const uint32_t dsz = c.dict_size;
+      if (nulls == nullptr) {
+        if (dsz < 256U) {
+          uint8_t max_code = 0;
+          for (size_t i = 0; i < count; ++i) {
+            const uint8_t code = src_codes[rel_sel[i]];
+            dst[i] = code;
+            max_code = std::max(max_code, code);
+          }
+          if (max_code >= dsz) {
+            return Status::kCorrupt;
+          }
+        } else {
+          for (size_t i = 0; i < count; ++i) {
+            dst[i] = src_codes[rel_sel[i]];
+          }
+        }
+        return Status::kSuccess;
+      }
+      uint64_t* bm = c.dict_null_bm;
+      for (size_t i = 0; i < count; ++i) {
+        if (nulls[i] != 0U) {
+          tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
+          dst[i] = 0;
+          ++c.null_count;
+        } else {
+          const uint8_t code = src_codes[rel_sel[i]];
+          if (code >= dsz) {
+            return Status::kCorrupt;
+          }
+          dst[i] = code;
+        }
+      }
+      return Status::kSuccess;
+    }
+    std::array<std::string_view, kDefaultVectorSize> strings;
+    size_t pos = 0;
+    while (pos < count) {
+      const size_t step = std::min(strings.size(), count - pos);
+      for (size_t i = 0; i < step; ++i) {
+        if (nulls != nullptr && nulls[pos + i] != 0U) {
+          strings[i] = std::string_view{};
+        } else {
+          const uint8_t code = src_codes[rel_sel[pos + i]];
+          if (code >= entry_count) {
+            return Status::kCorrupt;
+          }
+          strings[i] = dict->StringEntryAt(code);
+        }
+      }
+      RETURN_IF_FAIL(AppendStrings(dc, strings.data(),
+                                   nulls != nullptr ? nulls + pos : nullptr,
+                                   step, pos));
+      pos += step;
+    }
+    return Status::kSuccess;
+  }
+
   [[nodiscard]] Status AppendStrings(size_t dc, const std::string_view* values,
                                      const uint8_t* nulls, size_t count,
                                      size_t row_offset = 0) {
@@ -5750,10 +6108,10 @@ struct ParallelTableScanSource::ScanTileWriter {
       return Status::kSuccess;
     }
     Col& c = cols_[dc];
-    RETURN_IF_FAIL(EnsureWriter(c));
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
     const uint32_t base = rows_ + static_cast<uint32_t>(row_offset);
     StringSlice* dst = c.writer.DataAs<StringSlice>() + base;
-    uint64_t* bm = c.writer.NullBitmap();
+    uint64_t* bm = WriterNullBitmap(c);
     for (size_t i = 0; i < count; ++i) {
       if (nulls != nullptr && nulls[i] != 0U) {
         tile_detail::SetNullBit(bm, base + static_cast<uint32_t>(i));
@@ -5790,7 +6148,7 @@ struct ParallelTableScanSource::ScanTileWriter {
           scol.phys_type.kind == PhysTypeKind::kBoxedValue ||
           c.phys_type.kind == PhysTypeKind::kBoxedValue) {
         RETURN_IF_FAIL(EnsureBoxedWriter(c, scol));
-        uint64_t* bm = c.writer.NullBitmap();
+        uint64_t* bm = WriterNullBitmap(c);
         Value* dst = c.writer.DataAs<Value>() + rows_;
         const bool has_nulls = scol.HasNulls();
         for (uint32_t i = 0; i < n; ++i) {
@@ -5813,8 +6171,8 @@ struct ParallelTableScanSource::ScanTileWriter {
           scol.meta.dict.values != nullptr && scol.data != nullptr &&
           (scol.meta.dict.code_bytes == 1U || scol.meta.dict.code_bytes == 2U ||
            scol.meta.dict.code_bytes == 4U) &&
-          !c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
-          c.dict == nullptr &&
+          !c.writer.Active() && !c.has_for_bp && !c.has_borrowed_flat &&
+          c.rle_count == 0 && c.dict == nullptr &&
           (rows_ == 0 || (c.dict_slices != nullptr && c.dict_id != 0U &&
                           c.dict_id == scol.meta.dict.dict_id &&
                           c.dict_gen == scol.meta.dict.gen &&
@@ -5870,7 +6228,7 @@ struct ParallelTableScanSource::ScanTileWriter {
         continue;
       }
       RETURN_IF_FAIL(EnsureWriter(c));
-      uint64_t* bm = c.writer.NullBitmap();
+      uint64_t* bm = WriterNullBitmap(c);
       const bool has_nulls = scol.HasNulls();
       if (c.phys_type.kind == PhysTypeKind::kI64) {
         int64_t* dst = c.writer.DataAs<int64_t>() + rows_;
@@ -6081,6 +6439,24 @@ struct ParallelTableScanSource::ScanTileWriter {
         };
         cv.meta.for_bp = c.for_bp_meta;
         out_cols.push_back(cv);
+      } else if (c.has_borrowed_flat) {
+        TileColumnView cv;
+        cv.data = c.borrowed_flat_data;
+        cv.null_bm = nullptr;
+        cv.phys_rows = rows_;
+        cv.null_count = 0;
+        cv.logical_type = c.type;
+        cv.phys_type = c.phys_type;
+        cv.encoding = TileEncoding::kFlat;
+        cv.collation = c.collation;
+        cv.is_bool = c.is_bool;
+        cv.repr = ReprFacts{
+            .alias_set = ReprFacts::kUnknownAliasSet,
+            .alignment = c.borrowed_flat_align,
+            .tail_padding_bytes = c.borrowed_flat_tail_pad,
+            .slice_zero_padded = false,
+        };
+        out_cols.push_back(cv);
       } else if (!c.writer.Active()) {
         auto cv =
             TileColumnView::MakeConstNull(c.type, c.phys_type, rows_, *arena_);
@@ -6093,7 +6469,16 @@ struct ParallelTableScanSource::ScanTileWriter {
         view.is_bool = c.is_bool;
         out_cols.push_back(view);
       } else {
-        TileColumnView view = c.writer.Commit(rows_, c.null_count);
+        TileColumnView view = c.writer.Commit(
+            rows_, c.extra_null_bm == nullptr ? c.null_count : uint32_t{0});
+        if (c.extra_null_bm != nullptr && c.null_count > 0) {
+          const size_t words = TileNullWords(rows_);
+          if (const uint32_t rem = rows_ & 63U; rem != 0U) {
+            c.extra_null_bm[words - 1U] &= ((uint64_t{1} << rem) - 1ULL);
+          }
+          view.null_bm = c.extra_null_bm;
+          view.null_count = c.null_count;
+        }
         view.is_heterogeneous = c.is_heterogeneous;
         view.has_mixed_collation = c.has_mixed_collation;
         view.is_json = c.is_json;
@@ -6243,30 +6628,38 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
             uint8_t*, codes,
             arena.AllocTypedPadded<uint8_t>(count_u32 * code_bytes, false));
         const uint8_t* src_codes = batch->varchar_dict_codes[vslot].data();
-        for (uint32_t r = 0; r < count_u32; ++r) {
-          const bool is_null = null_ptr != nullptr && null_ptr[r] != 0U;
-          uint32_t code = 0;
-          if (code_bytes == 1) {
-            code = src_codes[r];
-          } else if (code_bytes == 2) {
-            uint16_t c16 = 0;
-            std::memcpy(&c16, src_codes + (static_cast<size_t>(r) * 2),
-                        sizeof(c16));
-            code = c16;
-          } else {
-            std::memcpy(&code, src_codes + (static_cast<size_t>(r) * 4),
-                        sizeof(code));
-          }
-          if (!is_null && code >= entries.size()) {
+        if (null_ptr == nullptr) {
+          if (!CopyValidatedDictCodesNoNulls(
+                  src_codes, codes, static_cast<uint32_t>(entries.size()),
+                  code_bytes, count_u32)) {
             return Status::kCorrupt;
           }
-          if (is_null) {
-            std::memset(codes + (static_cast<size_t>(r) * code_bytes), 0,
-                        code_bytes);
-          } else {
-            std::memcpy(codes + (static_cast<size_t>(r) * code_bytes),
-                        src_codes + (static_cast<size_t>(r) * code_bytes),
-                        code_bytes);
+        } else {
+          for (uint32_t r = 0; r < count_u32; ++r) {
+            const bool is_null = null_ptr[r] != 0U;
+            uint32_t code = 0;
+            if (code_bytes == 1) {
+              code = src_codes[r];
+            } else if (code_bytes == 2) {
+              uint16_t c16 = 0;
+              std::memcpy(&c16, src_codes + (static_cast<size_t>(r) * 2),
+                          sizeof(c16));
+              code = c16;
+            } else {
+              std::memcpy(&code, src_codes + (static_cast<size_t>(r) * 4),
+                          sizeof(code));
+            }
+            if (!is_null && code >= entries.size()) {
+              return Status::kCorrupt;
+            }
+            if (is_null) {
+              std::memset(codes + (static_cast<size_t>(r) * code_bytes), 0,
+                          code_bytes);
+            } else {
+              std::memcpy(codes + (static_cast<size_t>(r) * code_bytes),
+                          src_codes + (static_cast<size_t>(r) * code_bytes),
+                          code_bytes);
+            }
           }
         }
         pins.push_back(BufferPin::Wrap(dict_pin));
@@ -7016,10 +7409,9 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
   const bool narrow = emit_only && !emit_slots_.empty();
   const size_t col_count =
       narrow ? emit_slots_.size() : output_schema_.ColumnCount();
-  std::array<int64_t, kDefaultVectorSize> ints{};
-  std::array<double, kDefaultVectorSize> doubles{};
+  std::array<int64_t, kDefaultVectorSize> ints;
   std::array<std::string_view, kDefaultVectorSize> strings;
-  std::array<uint8_t, kDefaultVectorSize> gathered_nulls{};
+  std::array<uint8_t, kDefaultVectorSize> gathered_nulls;
   for (size_t dc = 0; dc < col_count; ++dc) {
     const size_t oc = narrow ? emit_slots_[dc] : dc;
     const slot_t tc = TableColumnSlot(oc);
@@ -7107,15 +7499,9 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
               dc, cb.dict, pin, dict_id, dict_gen, /*code_bytes=*/1,
               cb.dict_codes.data() + r0, null_ptr, count));
         } else {
-          std::array<uint8_t, kDefaultVectorSize> dict_code_buf;
-          for (size_t i = 0; i < count; ++i) {
-            dict_code_buf[i] = (null_ptr != nullptr && null_ptr[i] != 0U)
-                                   ? uint8_t{0}
-                                   : cb.dict_codes[rows[i]];
-          }
-          RETURN_IF_FAIL(dst->AppendDictCodes(
-              dc, cb.dict, pin, dict_id, dict_gen, /*code_bytes=*/1,
-              dict_code_buf.data(), null_ptr, count));
+          RETURN_IF_FAIL(dst->AppendDictCodesU8Gather(
+              dc, cb.dict, pin, dict_id, dict_gen, cb.dict_codes.data() + r0,
+              rel_sel, null_ptr, count));
         }
         RETURN_IF_FAIL(pin_col(tc));
         continue;
@@ -7192,18 +7578,34 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
       } else {
         return Status::kCorrupt;
       }
-      if constexpr (!IsGather) {
-        if (null_ptr == nullptr) {
-          RETURN_IF_FAIL(dst->AppendDoubles(dc, raw, nullptr, count));
-          continue;
+      ScanTileWriter::DoubleEnvelope dbl_env;
+      if (cb.has_double_min_max) {
+        const bool has_bounds = !std::isnan(cb.min_double) &&
+                                !std::isnan(cb.max_double) &&
+                                cb.min_double <= cb.max_double;
+        if (has_bounds || cb.has_nan) {
+          dbl_env = ScanTileWriter::DoubleEnvelope{.valid = true,
+                                                   .has_bounds = has_bounds,
+                                                   .has_nan = cb.has_nan,
+                                                   .min_v = cb.min_double,
+                                                   .max_v = cb.max_double};
         }
       }
-      for (size_t i = 0; i < count; ++i) {
-        const uint32_t idx = IsGather ? rel_sel[i] : static_cast<uint32_t>(i);
-        doubles[i] =
-            (null_ptr != nullptr && null_ptr[i] != 0U) ? 0.0 : raw[idx];
+      if constexpr (!IsGather) {
+        if (null_ptr == nullptr && pax_num.empty() &&
+            lstable_store_ != nullptr && dst->CanAcceptBorrowedFlat(dc)) {
+          const BufferPin extra_pin =
+              (tc < col_pins.size()) ? col_pins[tc] : BufferPin{};
+          RETURN_IF_FAIL(dst->AppendBorrowedFlatDouble(
+              dc, raw, PointerAlignmentUpTo64(raw),
+              BufferPin::Wrap(lstable_store_), extra_pin, count, dbl_env));
+          continue;
+        }
+        RETURN_IF_FAIL(dst->AppendDoubles(dc, raw, null_ptr, count, dbl_env));
+      } else {
+        RETURN_IF_FAIL(dst->AppendDoublesGather(dc, raw, rel_sel, null_ptr,
+                                                count, dbl_env));
       }
-      RETURN_IF_FAIL(dst->AppendDoubles(dc, doubles.data(), null_ptr, count));
     } else {
       if constexpr (!IsGather) {
         if (null_ptr == nullptr && !cb.is_unsigned &&
@@ -7370,26 +7772,42 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
                                        null_ptr, count));
         continue;
       }
+      const ScanTileWriter::IntEnvelope int_env =
+          (!cb.is_unsigned && cb.has_min_max && cb.min_int <= cb.max_int)
+              ? ScanTileWriter::IntEnvelope{.valid = true,
+                                            .min_v = cb.min_int,
+                                            .max_v = cb.max_int}
+              : ScanTileWriter::IntEnvelope{};
       if constexpr (!IsGather) {
         if (!cb.int_cells.empty()) {
-          RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false,
-                                         cb.int_cells.data() + r0, null_ptr,
-                                         count));
+          const int64_t* raw = cb.int_cells.data() + r0;
+          if (null_ptr == nullptr && lstable_store_ != nullptr &&
+              dst->CanAcceptBorrowedFlat(dc)) {
+            const BufferPin extra_pin =
+                (tc < col_pins.size()) ? col_pins[tc] : BufferPin{};
+            RETURN_IF_FAIL(dst->AppendBorrowedFlatInt(
+                dc, raw, PointerAlignmentUpTo64(raw),
+                BufferPin::Wrap(lstable_store_), extra_pin, count, int_env));
+            continue;
+          }
+          RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false, raw,
+                                         null_ptr, count, int_env));
           continue;
         }
         cb.MaterializeIntSlice(r0, count, ints.data());
+        RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false, ints.data(),
+                                       null_ptr, count, int_env));
       } else if (!cb.int_cells.empty()) {
-        const int64_t* raw = cb.int_cells.data() + r0;
-        for (size_t i = 0; i < count; ++i) {
-          ints[i] = raw[rel_sel[i]];
-        }
+        RETURN_IF_FAIL(dst->AppendIntsGather(dc, /*is_unsigned=*/false,
+                                             cb.int_cells.data() + r0, rel_sel,
+                                             null_ptr, count, int_env));
       } else {
         for (size_t i = 0; i < count; ++i) {
           ints[i] = cb.IntAt(rows[i]);
         }
+        RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false, ints.data(),
+                                       null_ptr, count, int_env));
       }
-      RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false, ints.data(),
-                                     null_ptr, count));
     }
   }
   dst->CommitRows(count);
