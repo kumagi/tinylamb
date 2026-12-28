@@ -1073,6 +1073,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
           sizeof(uint64_t);
   static_assert(kSoaTouchedBmWords == 4U && kSoaTouchedListWordOff == 4U &&
                 kSoaTouchedMetaWords == 68U);
+  static constexpr size_t kSoaOowFlagWordOff = kSoaTouchedMetaWords;
+  static constexpr size_t kSoaMetaAllocWords = kSoaTouchedMetaWords + 1U;
   static constexpr size_t kSoaTileRows = ExactF64Sum::kWindowMaxRows;
   static constexpr size_t kSoaScratchWords = 4096;
   static_assert(kSoaTileRows == 1024);

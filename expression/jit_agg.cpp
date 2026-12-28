@@ -578,7 +578,13 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
       fn_name, sizeof(JitInt64Kernels::Impl::GroupAggSoaDesc), layout,
       /*has_exact_sum=*/sl.num_k5b > 0U, /*other_writes=*/true,
       /*prefetches=*/false, prefer_w, "tinylamb.group_agg_soa",
-      /*is_explicit_simd=*/true, /*need_scr=*/true);
+      /*is_explicit_simd=*/true, /*need_scr=*/true, /*need_undo=*/false,
+      /*need_miss=*/sl.num_k5b > 0U &&
+          std::ranges::none_of(specs,
+                               [](const auto& s) {
+                                 return AggStateLayout::IsDoubleExtreme(s.kind);
+                               }) &&
+          sl.num_inl == 0U);
   LambSsaBuilder& b = env.b;
   b.Program().disable_loop_vec = true;
 
@@ -614,6 +620,28 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
   const bool hoist_col_ptrs = sl.col_ptrs <= 3U;
   const bool hoist_vec_all =
       hoist_col_ptrs && sl.num_inl == 0U && sl.num_k5b > 0U;
+  const bool any_fp_extreme = std::ranges::any_of(specs, [](const auto& s) {
+    return AggStateLayout::IsDoubleExtreme(s.kind);
+  });
+  // Without inline TwoSum or FP-extreme slots, nothing later in Phase 2 can
+  // bail with `return 0` to replay the tile, so out-of-window / special K5b
+  // lanes set a caller-owned flag word (`touched_meta[kSoaOowFlagWordOff]`,
+  // disjoint from `soa_buf` and `touched_meta[0..67]`) inside an unlikely cold
+  // branch — zero PHIs, zero calls, and zero extra live registers in Phase 2.
+  const bool no_other_bail = sl.num_inl == 0U && !any_fp_extreme;
+  const bool track_oow = no_other_bail && sl.num_k5b > 0U;
+  auto flag_oow = [&](SsaValueId oow) {
+    if (IsConstBool(b, oow, false)) return;
+    const SsaValueId any =
+        b.Program().insts[oow].type.IsVector() ? b.ReduceOr(oow) : oow;
+    auto ifh = b.BeginIf("soa.oow.f", any, {}, SsaBranchHint::kUnlikely);
+    const SsaValueId meta_ptr =
+        b.DescLoad(env.desc, 13U * 8U, SsaType::Ptr(env.dom_miss));
+    b.StoreAt(meta_ptr,
+              b.ConstI64(static_cast<int64_t>(Impl::kSoaOowFlagWordOff)),
+              b.ConstI64(1), alignof(uint64_t));
+    b.EndIf(ifh);
+  };
   auto slot_is_laned = [&](size_t a) {
     if (slots[a].inline_sum || AggStateLayout::IsDoubleExtreme(specs[a].kind)) {
       return false;
@@ -764,11 +792,13 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
       const std::array<SsaValueId, 6> zero_st{z64, z64, z64, z1, z1, z1};
       const SsaValueId keep =
           x.valid != kInvalidSsaValue ? x.valid : b.ConstBool(true, width);
-      x.k5b = b.ExactF64WinStep(x.raw, keep, window_base(a), zero_st,
-                                /*two_limb=*/false, /*split_oow=*/false);
-      EmitBailRetSsa(b, x.k5b[5], 0, "soa.win");
+      x.k5b =
+          b.ExactF64WinStep(x.raw, keep, window_base(a), zero_st,
+                            /*two_limb=*/false, /*split_oow=*/no_other_bail);
+      if (!no_other_bail) EmitBailRetSsa(b, x.k5b[5], 0, "soa.win");
+      const SsaValueId seen_or_oow = no_other_bail ? keep : x.k5b[3];
       x.meta = b.Or(
-          b.ZExt(x.k5b[3], SsaType::I64(width)),
+          b.ZExt(seen_or_oow, SsaType::I64(width)),
           b.Select(x.k5b[4],
                    b.ConstI64(static_cast<int64_t>(uint64_t{1} << 32), width),
                    z64));
@@ -870,6 +900,11 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
           commit_lane(batch[i], x[i], k, lane, group);
         }
       }
+      if (track_oow) {
+        for (size_t i = 0; i < batch.size(); ++i) {
+          if (slots[batch[i]].window_sum) flag_oow(x[i].k5b[5]);
+        }
+      }
     }
     b.EndLoop(lp, {});
   };
@@ -937,7 +972,7 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
       const SsaValueId col_w0 =
           b.LoadAt(b.DescLoad(env.desc, 5U * 8U, SsaType::Ptr(env.dom_in)),
                    a_idx, SsaType::I64(), 8);
-      if (!has_nulls) col_val = b.Gep(col_val, offset, 8);
+      col_val = b.Gep(col_val, offset, 8);
 
       const SsaValueId col_soa = b.Gep(soa_buf, s_off, 8);
       auto run_k5b_pass = [&](uint8_t width, SsaValueId begin, SsaValueId end,
@@ -949,18 +984,28 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
         const SsaValueId valid =
             has_nulls ? b.Not(b.LoadBit(col_null, row, width, true))
                       : kInvalidSsaValue;
-        const SsaValueId raw = b.LoadAt(col_val, row, SsaType::I64(width), 8);
+        const SsaValueId raw = b.LoadAt(col_val, lp.iv, SsaType::I64(width), 8);
         const SsaValueId z64 = b.ConstI64(0, width);
         const SsaValueId z1 = b.ConstBool(false, width);
         const std::array<SsaValueId, 6> zero_st{z64, z64, z64, z1, z1, z1};
         const SsaValueId keep =
             valid != kInvalidSsaValue ? valid : b.ConstBool(true, width);
+        // Homogeneous nullable K5b loops already carry `col_null`, `offset`,
+        // `row`, and the `maybe_absent` zero-word pointer alongside `pair_ptr`;
+        // keep `soa.win` bail there so `env.desc` is not kept live/spilled
+        // across `soa.v`/`soa.s` (avoiding >8% `%rsp` pressure).
+        const bool k5b_non_bail = track_oow && !has_nulls;
         const auto k5b = b.ExactF64WinStep(raw, keep, col_w0, zero_st,
                                            /*two_limb=*/false,
-                                           /*split_oow=*/false);
-        EmitBailRetSsa(b, k5b[5], 0, "soa.win");
+                                           /*split_oow=*/k5b_non_bail);
+        if (k5b_non_bail) {
+          flag_oow(k5b[5]);
+        } else {
+          EmitBailRetSsa(b, k5b[5], 0, "soa.win");
+        }
+        const SsaValueId seen_or_oow = k5b_non_bail ? keep : k5b[3];
         const SsaValueId meta = b.Or(
-            b.ZExt(k5b[3], SsaType::I64(width)),
+            b.ZExt(seen_or_oow, SsaType::I64(width)),
             b.Select(k5b[4],
                      b.ConstI64(static_cast<int64_t>(uint64_t{1} << 32), width),
                      z64));
@@ -1725,36 +1770,47 @@ std::optional<LambSsaProgram> BuildSingleGroupAggSsa(
         rem, b.ConstI64(static_cast<int64_t>(ExactF64Sum::kWindowMaxRows)));
     const SsaValueId tend = b.Add(tlp.iv, tlen, SsaCheckMode::kNuw);
 
+    auto clp = b.BeginWhile("ga.k5b.chunk", std::array{tlp.iv, tlp.carried[0]});
+    const SsaValueId chunk_iv = clp.carried[0];
+    const SsaValueId chunk_cnt = clp.carried[1];
+    b.BreakIf(b.ICmp(SsaCmpPred::kUGe, chunk_iv, tend),
+              std::array{chunk_iv, chunk_cnt});
+
     const SsaValueId z64 = b.ConstI64(0, W);
     const SsaValueId z1 = b.ConstBool(false, W);
-    const std::array<SsaValueId, 7> v_inits{
-        b.ConstI64(0), z64, z64, z64, z1, z1, z1};
-    auto vlp = b.BeginLoop(SsaRegionKind::kLoopVec, "ga.k5b.vec", tlp.iv, tend,
-                           v_inits, W);
+    const std::array<SsaValueId, 8> v_inits{
+        b.ConstI64(0), z64, z64, z64, z1, z1, b.ConstI64(0), tend};
+    auto vlp = b.BeginLoop(SsaRegionKind::kLoopVec, "ga.k5b.vec", chunk_iv,
+                           tend, v_inits, W);
     const SsaValueId row = b.Add(vlp.iv, offset);
     const SsaValueId valid = cols.HasNulls(0)
                                  ? b.Not(b.LoadBit(cols.Nulls(0), row, W, true))
                                  : b.ConstBool(true, W);
     const SsaValueId rows_in = EmitLaneCountSsa(b, valid, W);
-    const auto k = b.ExactF64WinStep(
-        b.LoadAt(cols.Values(0), row, SsaType::I64(W), 8), valid, w0,
-        {vlp.carried[1], vlp.carried[2], vlp.carried[3], vlp.carried[4],
-         vlp.carried[5], vlp.carried[6]},
-        /*two_limb=*/false, /*split_oow=*/false);
-    const auto vr =
-        b.EndLoop(vlp, std::array{b.Add(vlp.carried[0], rows_in), k[0], k[1],
-                                  k[2], k[3], k[4], k[5]});
+    const SsaValueId raw_vec =
+        b.LoadAt(cols.Values(0), row, SsaType::I64(W), 8);
+    const auto k =
+        b.ExactF64WinStep(raw_vec, valid, w0,
+                          {vlp.carried[1], vlp.carried[2], vlp.carried[3],
+                           vlp.carried[4], vlp.carried[5], z1},
+                          /*two_limb=*/false, /*split_oow=*/true);
+    const SsaValueId next_rows = b.Add(vlp.carried[0], rows_in);
+    const SsaValueId oow_bits = b.BitMask(k[5], SsaType::I64());
+    // Flush out-of-window lanes outside `ga.k5b.vec` so the inner SIMD loop
+    // stays completely call-free with zero vector register spills.
+    b.BreakIf(b.ICmp(SsaCmpPred::kNe, oow_bits, b.ConstI64(0)),
+              std::array{next_rows, k[0], k[1], k[2], k[3], k[4], oow_bits,
+                         b.Add(vlp.iv, b.ConstI64(W), SsaCheckMode::kNuw)});
+    const auto vr = b.EndLoop(vlp, std::array{next_rows, k[0], k[1], k[2], k[3],
+                                              k[4], b.ConstI64(0), tend});
     const SsaValueId l0 = b.ReduceAdd(vr[1]);
     const SsaValueId l1 = b.ReduceAdd(vr[2]);
     const SsaValueId l2 = b.ReduceAdd(vr[3]);
     const SsaValueId seen = b.ReduceOr(vr[4]);
     const SsaValueId nnz = b.ReduceOr(vr[5]);
-    const SsaValueId oow = b.ReduceOr(vr[6]);
+    const SsaValueId tile_oow = vr[6];
+    const SsaValueId next_iv = vr[7];
 
-    auto oow_if = b.BeginIf("ga.k5b.oow", oow, {}, SsaBranchHint::kUnlikely);
-    store_count(tlp.carried[0]);
-    b.Return(tlp.iv);
-    b.EndIf(oow_if);
     auto seen_if = b.BeginIf("ga.k5b.seen", seen);
     const SsaValueId flags =
         b.Or(b.ConstI32(ExactF64Sum::kFlagSeen),
@@ -1762,8 +1818,35 @@ std::optional<LambSsaProgram> BuildSingleGroupAggSsa(
                       b.ConstI32(0)));
     EmitExactAddWindowSsa(b, env.ex, dst, w0, l0, l1, l2, flags);
     b.EndIf(seen_if);
-    const SsaValueId total =
-        b.EndLoop(tlp, std::array{b.Add(tlp.carried[0], vr[0])})[0];
+    auto oow_if = b.BeginIf("ga.k5b.oow",
+                            b.ICmp(SsaCmpPred::kNe, tile_oow, b.ConstI64(0)),
+                            {}, SsaBranchHint::kUnlikely);
+    const SsaValueId oow_row = b.Add(b.Sub(next_iv, b.ConstI64(W)), offset);
+    auto wlp =
+        b.BeginWhile("ga.k5b.oow.l", std::array{tile_oow, b.ConstI64(0)});
+    const SsaValueId mask = wlp.carried[0];
+    const SsaValueId lane = wlp.carried[1];
+    b.BreakIf(b.ICmp(SsaCmpPred::kEq, mask, b.ConstI64(0)),
+              std::array{mask, lane});
+    auto lif = b.BeginIf(
+        "ga.k5b.oow.b",
+        b.ICmp(SsaCmpPred::kNe, b.And(mask, b.ConstI64(1)), b.ConstI64(0)), {},
+        SsaBranchHint::kUnlikely);
+    const SsaValueId ok = b.CallCold(
+        env.ex.add_cold,
+        std::array{
+            dst,
+            b.LoadAt(cols.Values(0), b.Add(oow_row, lane), SsaType::I64(), 8),
+            b.ConstI64(1)});
+    EmitBailRetSsa(b, b.ICmp(SsaCmpPred::kEq, ok, b.ConstI64(0)),
+                   static_cast<int64_t>(UINT64_MAX), "k5b.oow.oom");
+    b.EndIf(lif);
+    b.EndLoop(wlp, std::array{b.LShr(mask, b.ConstI64(1)),
+                              b.Add(lane, b.ConstI64(1))});
+    b.EndIf(oow_if);
+    const SsaValueId chunk_out_cnt =
+        b.EndLoop(clp, std::array{next_iv, b.Add(chunk_cnt, vr[0])})[1];
+    const SsaValueId total = b.EndLoop(tlp, std::array{chunk_out_cnt})[0];
     store_count(total);
     b.Return(vec_end);
     return std::move(b).Finish();
@@ -3784,6 +3867,43 @@ enum class RowApplyResult : uint8_t { kApplied, kBail, kOom };
   return max_rows;
 }
 
+// Flushes out-of-window / subnormal / NaN / +/-Inf K5b lanes for a tile whose
+// in-window lanes, counts, and non-K5b aggregates were already committed by
+// `BuildGroupedAggSoaSsa` (return sentinel `chunk + 1`).
+[[nodiscard]] bool FlushSoaOowLanes(
+    const AggStateLayout& layout, span<const JitGroupAggSpec> specs,
+    const JitInt64Kernels::GroupedAggStageArgs& args, size_t pos, size_t chunk,
+    bool is_dense_req, const uint32_t* tile_gids,
+    const uint64_t* w0_arr) noexcept {
+  const uint32_t* gids = is_dense_req ? tile_gids : (args.gids + pos);
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    if (spec.kind != Agg::kSumDouble) continue;
+    const auto& f = layout.fields[a];
+    const int64_t base_exp = (static_cast<int64_t>(w0_arr[a]) << 5) + 1;
+    const int64_t* vals = args.col_vals[a];
+    const uint64_t* nulls = (spec.nullable && args.col_nulls != nullptr)
+                                ? args.col_nulls[a]
+                                : nullptr;
+    for (size_t i = 0; i < chunk; ++i) {
+      const size_t row = args.offset + pos + i;
+      if (nulls != nullptr && BitmapBit(nulls, row)) continue;
+      const uint64_t raw = U64(vals[row]);
+      if ((raw & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) continue;
+      const uint64_t exp = (raw >> 52U) & 0x7FFULL;
+      const uint64_t rel = exp - static_cast<uint64_t>(base_exp);
+      if (rel <= 63ULL) continue;
+      uint8_t* rec = args.state_buf + size_t{gids[i]} * layout.record_bytes;
+      ExactF64Sum* dst = nullptr;
+      std::memcpy(&dst, rec + f.value_offset, sizeof(dst));
+      if (dst == nullptr || ExactF64Sum::TryAddBits(dst, raw, 1) == 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 size_t JitInt64Kernels::RunGroupedAggStage(
@@ -3899,6 +4019,22 @@ size_t JitInt64Kernels::RunGroupedAggStage(
         size_t pos = 0;
         uint32_t target_inl_mask = 0;
         bool use_row_fallback = false;
+        auto can_switch_to_k5b = [&](size_t from_pos) {
+          const SoaInspectResult post = InspectSoaGroupStates(
+              layout, specs.size(),
+              [&](size_t a) -> const auto& { return specs[a]; }, args.state_buf,
+              num_groups, args.count - from_pos, args.col_scales,
+              /*check_tags=*/false,
+              [&](size_t a) {
+                return PickSoaW0(args.col_vals[a],
+                                 specs[a].nullable && args.col_nulls != nullptr
+                                     ? args.col_nulls[a]
+                                     : nullptr,
+                                 args.offset + from_pos, args.count - from_pos);
+              },
+              w0_arr.data());
+          return post.can_soa && !post.any_mixed_lazy && post.inline_mask == 0U;
+        };
         if (inline_mask != 0U) {
           auto& mask_slot =
               is_dense_req ? impl_->dense_soa_inl_mask : impl_->soa_inl_mask;
@@ -3921,22 +4057,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
             if (probe_promoted) {
               // At least one group promoted to ExactF64Sum*; do not latch
               // `kSoaInl`. If all groups are now exact, enter K5b `kSoa`.
-              const SoaInspectResult post = InspectSoaGroupStates(
-                  layout, specs.size(),
-                  [&](size_t a) -> const auto& { return specs[a]; },
-                  args.state_buf, num_groups, args.count - pos, args.col_scales,
-                  /*check_tags=*/false,
-                  [&](size_t a) {
-                    return PickSoaW0(
-                        args.col_vals[a],
-                        specs[a].nullable && args.col_nulls != nullptr
-                            ? args.col_nulls[a]
-                            : nullptr,
-                        args.offset + pos, args.count - pos);
-                  },
-                  w0_arr.data());
-              if (post.can_soa && !post.any_mixed_lazy &&
-                  post.inline_mask == 0U) {
+              if (can_switch_to_k5b(pos)) {
                 target_inl_mask = 0;
               } else {
                 use_row_fallback = true;
@@ -3965,28 +4086,32 @@ size_t JitInt64Kernels::RunGroupedAggStage(
           return pos + fb;
         }
         const bool use_sparse = num_groups > Impl::kSoaSparseMinGroups;
-        const Impl::GroupAggVariant soa_var =
-            is_dense_req
-                ? (target_inl_mask != 0U
-                       ? (use_sparse ? Impl::GroupAggVariant::kDenseSoaInlSparse
-                                     : Impl::GroupAggVariant::kDenseSoaInl)
-                       : (use_sparse ? Impl::GroupAggVariant::kDenseSoaSparse
-                                     : Impl::GroupAggVariant::kDenseSoa))
-                : (target_inl_mask != 0U
-                       ? (use_sparse ? Impl::GroupAggVariant::kSoaInlSparse
-                                     : Impl::GroupAggVariant::kSoaInl)
-                       : (use_sparse ? Impl::GroupAggVariant::kSoaSparse
-                                     : Impl::GroupAggVariant::kSoa));
+        auto select_soa_var = [&](uint32_t inl_mask) {
+          return is_dense_req
+                     ? (inl_mask != 0U
+                            ? (use_sparse
+                                   ? Impl::GroupAggVariant::kDenseSoaInlSparse
+                                   : Impl::GroupAggVariant::kDenseSoaInl)
+                            : (use_sparse
+                                   ? Impl::GroupAggVariant::kDenseSoaSparse
+                                   : Impl::GroupAggVariant::kDenseSoa))
+                     : (inl_mask != 0U
+                            ? (use_sparse ? Impl::GroupAggVariant::kSoaInlSparse
+                                          : Impl::GroupAggVariant::kSoaInl)
+                            : (use_sparse ? Impl::GroupAggVariant::kSoaSparse
+                                          : Impl::GroupAggVariant::kSoa));
+        };
+        Impl::GroupAggVariant soa_var = select_soa_var(target_inl_mask);
         auto soa_fn = reinterpret_cast<Impl::GroupAggSoaFn>(
             resolve_fn(soa_var, target_inl_mask));
         if (soa_fn != nullptr) {
           alignas(64) array<int64_t, Impl::kSoaScratchWords> soa_buf{};
           alignas(64) array<uint32_t, Impl::kSoaTileRows> tile_gids{};
-          alignas(64) array<uint64_t, Impl::kSoaTouchedMetaWords>
-              touched_meta{};
+          alignas(64) array<uint64_t, Impl::kSoaMetaAllocWords> touched_meta{};
           while (pos < args.count) {
             const size_t chunk =
                 std::min<size_t>(args.count - pos, Impl::kSoaTileRows);
+            touched_meta[Impl::kSoaOowFlagWordOff] = 0;
             const Impl::GroupAggSoaDesc desc{
                 .values = args.col_vals,
                 .nulls = args.col_nulls,
@@ -4010,6 +4135,12 @@ size_t JitInt64Kernels::RunGroupedAggStage(
                 CallJit(soa_fn, arg0, U64(chunk), &desc, args.state_buf);
             if (done == UINT64_MAX) return SIZE_MAX;
             if (done == chunk) {
+              if (touched_meta[Impl::kSoaOowFlagWordOff] != 0ULL &&
+                  !FlushSoaOowLanes(layout, specs, args, pos, chunk,
+                                    is_dense_req, tile_gids.data(),
+                                    w0_arr.data())) {
+                return SIZE_MAX;
+              }
               pos += chunk;
               continue;
             }
@@ -4025,8 +4156,15 @@ size_t JitInt64Kernels::RunGroupedAggStage(
             pos += fb;
             if (fb < fb_len) return pos;
             if (fb_promoted && target_inl_mask != 0U) {
-              // `kSoaInl` requires every group to remain inline; finish the
-              // rest of the batch via exact row fallback.
+              // If every group is now promoted to ExactF64Sum*, switch to K5b
+              // SoA instead of finishing the rest of the batch in row fallback.
+              if (pos < args.count && can_switch_to_k5b(pos)) {
+                target_inl_mask = 0;
+                soa_var = select_soa_var(0);
+                soa_fn =
+                    reinterpret_cast<Impl::GroupAggSoaFn>(resolve_fn(soa_var));
+                if (soa_fn != nullptr) continue;
+              }
               break;
             }
           }

@@ -30995,4 +30995,605 @@ TEST(JitTest, K5bReduceStageMultiChainIlpExactF64Parity) {
   }
 }
 
+TEST(JitTest, GroupedAggK5bNonBailoutOowAndInlPromotion) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  using Agg = JitStageAggKind;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  const auto bits = [](double v) { return std::bit_cast<int64_t>(v); };
+  const auto exact_canon = [](const ExactF64Sum& s) {
+    std::string raw;
+    s.Append(&raw);
+    std::map<int, uint32_t> limbs;
+    if (raw.size() <= 3U) {
+      return std::pair<uint8_t, std::map<int, uint32_t>>{
+          raw.empty() ? uint8_t{0} : static_cast<uint8_t>(raw[0]), limbs};
+    }
+    const auto flags = static_cast<uint8_t>(raw[0]);
+    const int base = static_cast<uint8_t>(raw[1]) - 1;
+    const size_t body = raw.size() - 3U;
+    const size_t n_u32 = (body >= 8U) ? (body - 8U) / 4U : 0U;
+    size_t pos = 3U;
+    int k = base;
+    for (size_t i = 0; i < n_u32; ++i, ++k, pos += 4U) {
+      uint32_t w = 0;
+      std::memcpy(&w, raw.data() + pos, 4U);
+      if (w != 0U) limbs[k] = w;
+    }
+    if (pos + 8U <= raw.size()) {
+      int64_t hi = 0;
+      std::memcpy(&hi, raw.data() + pos, 8U);
+      if (hi != 0) {
+        limbs[k] = static_cast<uint32_t>(hi);
+        const auto h2 = static_cast<uint32_t>(static_cast<uint64_t>(hi) >> 32U);
+        if (h2 != 0U) limbs[k + 1] = h2;
+      }
+    }
+    return std::pair<uint8_t, std::map<int, uint32_t>>{flags, limbs};
+  };
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double pinf = std::numeric_limits<double>::infinity();
+  const double ninf = -std::numeric_limits<double>::infinity();
+  const double sub = std::numeric_limits<double>::denorm_min();
+
+  struct SumPool {
+    std::deque<ExactF64Sum> storage;
+  };
+  auto alloc_cb = [](void* ctx, size_t need, ExactF64Sum** out) noexcept {
+    auto* p = static_cast<SumPool*>(ctx);
+    for (size_t i = 0; i < need; ++i) out[i] = &p->storage.emplace_back();
+    return true;
+  };
+
+  // 1. Single-group K5b (`ga.k5b.tile`): fractional, cancellation, OOW,
+  //    subnormals, -0.0, NaN, +/-Inf, NULLs, multi-tile vs ExactF64Sum/Tier D.
+  {
+    const JitGroupAggSpec specs[] = {{.kind = Agg::kSumDouble,
+                                      .meta_kind_byte = 3,
+                                      .nullable = true,
+                                      .lazy_exact_f64 = true,
+                                      .needs_count = true}};
+    constexpr size_t kN = 2600;
+    std::vector<double> vals(kN, 0.0);
+    std::vector<uint64_t> nulls((kN + 63U) / 64U, 0);
+    ExactF64Sum ref;
+    int64_t ref_cnt = 0;
+    for (size_t i = 0; i < kN; ++i) {
+      if (i % 13U == 0U) {
+        nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+        vals[i] = qnan;
+        continue;
+      }
+      double v = (i % 3U == 0U) ? 0.1 : ((i % 3U == 1U) ? 0.2 : 19.95 * 0.96);
+      if (i == 50) v = 1e16;
+      if (i == 51) v = 1.0;
+      if (i == 52) v = -1e16;
+      if (i == 120) v = sub;
+      if (i == 121) v = -sub;
+      if (i == 122) v = -0.0;
+      if (i == 123) v = 1e-20;
+      if (i == 1050) v = 1e100;
+      if (i == 1051) v = -1e100;
+      if (i == 1500) v = pinf;
+      if (i == 1501) v = ninf;
+      if (i == 2100) v = qnan;
+      vals[i] = v;
+      ref.Add(v);
+      ++ref_cnt;
+    }
+    const int64_t* cv[] = {reinterpret_cast<const int64_t*>(vals.data())};
+    const uint64_t* cn[] = {nulls.data()};
+    auto run_single = [&](Tier tier, ExactF64Sum* out, int64_t* cnt,
+                          bool check_ir) {
+      (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+      IrDumpCapture dump;
+      const ScopedTier scoped(tier);
+      auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+      ASSERT_TRUE(k);
+      AggStateBuf sb(k->AggLayout(), 1);
+      *out = ExactF64Sum{};
+      sb.SetExact(0, 0, out);
+      ASSERT_EQ(RunGroupAgg(k, nullptr, kN, cv, cn, sb.data()), kN);
+      *cnt = sb.Count(0, 0);
+      if (check_ir) {
+        const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+        ASSERT_FALSE(pres.empty());
+        bool saw_oow = false;
+        for (const auto& ir : pres) {
+          saw_oow |= ir.find("ga.k5b.oow:") != std::string::npos;
+          EXPECT_FALSE(HasForbiddenFastMath(ir));
+        }
+        EXPECT_TRUE(saw_oow);
+      }
+      // Empty input and all-NULL tile remain exact no-ops.
+      ExactF64Sum empty_sum;
+      AggStateBuf empty_sb(k->AggLayout(), 1);
+      empty_sb.SetExact(0, 0, &empty_sum);
+      EXPECT_EQ(RunGroupAgg(k, nullptr, 0, cv, cn, empty_sb.data()), 0U);
+      EXPECT_EQ(empty_sb.Count(0, 0), 0);
+      const std::vector<uint64_t> all_null(2, ~uint64_t{0});
+      const uint64_t* an[] = {all_null.data()};
+      EXPECT_EQ(RunGroupAgg(k, nullptr, 64, cv, an, empty_sb.data()), 64U);
+      EXPECT_EQ(empty_sb.Count(0, 0), 0);
+      EXPECT_FALSE(empty_sum.Seen());
+    };
+    ExactF64Sum got_a, got_d;
+    int64_t cnt_a = 0, cnt_d = 0;
+    run_single(Tier::kTierA, &got_a, &cnt_a, true);
+    run_single(Tier::kTierD, &got_d, &cnt_d, false);
+    EXPECT_EQ(cnt_a, ref_cnt);
+    EXPECT_EQ(cnt_d, ref_cnt);
+    EXPECT_EQ(exact_canon(got_a), exact_canon(ref));
+    EXPECT_EQ(exact_canon(got_a), exact_canon(got_d));
+    EXPECT_EQ(std::bit_cast<uint64_t>(got_a.Round()),
+              std::bit_cast<uint64_t>(ref.Round()));
+    // Also verify `offset > 0` with tile-boundary OOW lanes (1020 and 1024).
+    constexpr size_t kOff = 5;
+    std::vector<double> ovals(kOff + kN, 0.0);
+    std::vector<uint64_t> onulls((kOff + kN + 63U) / 64U, 0);
+    ExactF64Sum oref;
+    int64_t oref_cnt = 0;
+    for (size_t i = 0; i < kN; ++i) {
+      double v = (i % 2U == 0U) ? 0.1 : 0.2;
+      if (i == 1020) v = 1e100;
+      if (i == 1024) v = -1e100;
+      if (i == 1025) v = sub;
+      ovals[kOff + i] = v;
+      oref.Add(v);
+      ++oref_cnt;
+    }
+    const int64_t* ocv[] = {reinterpret_cast<const int64_t*>(ovals.data())};
+    const uint64_t* ocn[] = {onulls.data()};
+    auto run_single_off = [&](Tier tier, ExactF64Sum* out, int64_t* cnt) {
+      (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+      const ScopedTier scoped(tier);
+      auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+      ASSERT_TRUE(k);
+      AggStateBuf sb(k->AggLayout(), 1);
+      *out = ExactF64Sum{};
+      sb.SetExact(0, 0, out);
+      ASSERT_EQ(RunGroupAgg(k, nullptr, kN, ocv, ocn, sb.data(), nullptr, kOff),
+                kN);
+      *cnt = sb.Count(0, 0);
+    };
+    ExactF64Sum o_a, o_d;
+    int64_t oc_a = 0, oc_d = 0;
+    run_single_off(Tier::kTierA, &o_a, &oc_a);
+    run_single_off(Tier::kTierD, &o_d, &oc_d);
+    EXPECT_EQ(oc_a, oref_cnt);
+    EXPECT_EQ(oc_d, oref_cnt);
+    EXPECT_EQ(exact_canon(o_a), exact_canon(oref));
+    EXPECT_EQ(exact_canon(o_a), exact_canon(o_d));
+  }
+
+  // 2. Grouped SoA K5b (`G = 1, 4, 64`) with OOW/subnormal/-0.0/NaN/+/-Inf
+  //    lanes handled inline without tile bailout (no_other_bail == true).
+  auto check_soa_groups = [&](size_t num_groups, bool check_ir) {
+    const JitGroupAggSpec specs[] = {
+        {.kind = Agg::kCountStar, .needs_count = true},
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .nullable = true,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+    };
+    constexpr size_t kN = 3072;
+    std::vector<uint32_t> gids(kN);
+    std::vector<double> vals(kN, 0.0);
+    std::vector<uint64_t> nulls((kN + 63U) / 64U, 0);
+    std::vector<ExactF64Sum> refs(num_groups);
+    std::vector<int64_t> ref_cnt0(num_groups, 0), ref_cnt1(num_groups, 0);
+    for (size_t i = 0; i < kN; ++i) {
+      const size_t g = i % num_groups;
+      gids[i] = static_cast<uint32_t>(g);
+      ++ref_cnt0[g];
+      if (num_groups >= 4U && g == 3U) {
+        // Group 3: all NULLs.
+        nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+        vals[i] = qnan;
+        continue;
+      }
+      if (num_groups >= 4U && g == 2U) {
+        // Group 2: -0.0 only.
+        vals[i] = -0.0;
+        refs[g].Add(vals[i]);
+        ++ref_cnt1[g];
+        continue;
+      }
+      if (num_groups >= 64U && g == 10U) {
+        // Group 10: -0.0 + single OOW value.
+        vals[i] = (i == 10U) ? 1e16 : -0.0;
+        refs[g].Add(vals[i]);
+        ++ref_cnt1[g];
+        continue;
+      }
+      if (num_groups >= 64U && g == 11U) {
+        // Group 11: cancelling OOW values only.
+        if (i == 11U) {
+          vals[i] = 1e16;
+        } else if (i == 11U + num_groups) {
+          vals[i] = -1e16;
+        } else {
+          nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+          continue;
+        }
+        refs[g].Add(vals[i]);
+        ++ref_cnt1[g];
+        continue;
+      }
+      if (num_groups >= 64U && g == 12U) {
+        // Group 12: +Inf + -Inf -> NaN.
+        vals[i] = (i == 12U) ? pinf : ninf;
+        refs[g].Add(vals[i]);
+        ++ref_cnt1[g];
+        continue;
+      }
+      if (num_groups >= 64U && g == 13U) {
+        vals[i] = qnan;
+        refs[g].Add(vals[i]);
+        ++ref_cnt1[g];
+        continue;
+      }
+      if (i % 17U == 0U) {
+        nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+        vals[i] = pinf;
+        continue;
+      }
+      double v = (i % 3U == 0U) ? 0.1 : ((i % 3U == 1U) ? 0.2 : 19.95 * 0.96);
+      if (i == 64 || i == 1088) v = 1e16;
+      if (i == 65 || i == 1089) v = 1.0;
+      if (i == 66 || i == 1090) v = -1e16;
+      if (i == 200) v = sub;
+      if (i == 201) v = -sub;
+      if (i == 202) v = 1e-20;
+      if (i == 2050) v = 1e100;
+      if (i == 2051) v = -1e100;
+      if (num_groups == 1U && i == 2500) v = qnan;
+      vals[i] = v;
+      refs[g].Add(v);
+      ++ref_cnt1[g];
+    }
+    const int64_t* cv[] = {nullptr,
+                           reinterpret_cast<const int64_t*>(vals.data())};
+    const uint64_t* cn[] = {nullptr, nulls.data()};
+    auto run_soa = [&](Tier tier, std::vector<ExactF64Sum>* out,
+                       std::vector<int64_t>* c0, std::vector<int64_t>* c1,
+                       bool dump_check) {
+      (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+      IrDumpCapture dump;
+      const ScopedTier scoped(tier);
+      auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+      ASSERT_TRUE(k);
+      AggStateBuf sb(k->AggLayout(), num_groups);
+      out->assign(num_groups, ExactF64Sum{});
+      for (size_t g = 0; g < num_groups; ++g) sb.SetExact(g, 1, &(*out)[g]);
+      const size_t sb_bytes =
+          num_groups * static_cast<size_t>(k->AggLayout().record_bytes);
+      ASSERT_EQ(k->RunGroupedAggStage({
+                    .gids = gids.data(),
+                    .col_vals = cv,
+                    .col_nulls = cn,
+                    .state_buf = sb.data(),
+                    .state_bytes = sb_bytes,
+                    .count = kN,
+                }),
+                kN);
+      c0->resize(num_groups);
+      c1->resize(num_groups);
+      for (size_t g = 0; g < num_groups; ++g) {
+        (*c0)[g] = sb.Count(g, 0);
+        (*c1)[g] = sb.Count(g, 1);
+      }
+      if (dump_check) {
+        const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+        ASSERT_FALSE(pres.empty());
+        for (const auto& ir : pres) {
+          EXPECT_EQ(ir.find("soa.win:"), std::string::npos);
+          EXPECT_FALSE(HasForbiddenFastMath(ir));
+        }
+      }
+    };
+    std::vector<ExactF64Sum> got_a, got_d;
+    std::vector<int64_t> c0_a, c1_a, c0_d, c1_d;
+    run_soa(Tier::kTierA, &got_a, &c0_a, &c1_a, check_ir);
+    run_soa(Tier::kTierD, &got_d, &c0_d, &c1_d, false);
+    for (size_t g = 0; g < num_groups; ++g) {
+      EXPECT_EQ(c0_a[g], ref_cnt0[g]) << "G=" << num_groups << " g=" << g;
+      EXPECT_EQ(c1_a[g], ref_cnt1[g]) << "G=" << num_groups << " g=" << g;
+      EXPECT_EQ(c0_d[g], ref_cnt0[g]);
+      EXPECT_EQ(c1_d[g], ref_cnt1[g]);
+      EXPECT_EQ(exact_canon(got_a[g]), exact_canon(refs[g]))
+          << "G=" << num_groups << " g=" << g;
+      EXPECT_EQ(exact_canon(got_a[g]), exact_canon(got_d[g]))
+          << "G=" << num_groups << " g=" << g;
+      EXPECT_EQ(std::bit_cast<uint64_t>(got_a[g].Round()),
+                std::bit_cast<uint64_t>(refs[g].Round()))
+          << "G=" << num_groups << " g=" << g;
+    }
+  };
+  check_soa_groups(1, true);
+  check_soa_groups(4, true);
+  check_soa_groups(64, true);
+
+  // 3. Homogeneous 3x SUM(DOUBLE) (`emit_homog_k5b_loop`) with distinct
+  //    per-column OOW / subnormal / -0.0 / NaN / +/-Inf values.
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    IrDumpCapture dump;
+    const JitGroupAggSpec specs[] = {
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .nullable = false,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .nullable = false,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .nullable = false,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+    };
+    auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k);
+    constexpr size_t kG = 4;
+    constexpr size_t kN = 1024;
+    std::vector<uint32_t> gids(kN);
+    std::array<std::vector<double>, 3> cols;
+    std::array<std::array<ExactF64Sum, kG>, 3> refs{};
+    for (size_t c = 0; c < 3; ++c) cols[c].resize(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      const size_t g = i % kG;
+      gids[i] = static_cast<uint32_t>(g);
+      cols[0][i] = (i == 17) ? 1e16 : (i == 18 ? -1e16 : 0.1);
+      cols[1][i] = (i == 17) ? sub : (i == 19 ? -sub : 19.95 * 0.96);
+      cols[2][i] = (i == 20) ? qnan : (i == 21 ? pinf : (g == 2 ? -0.0 : 0.2));
+      for (size_t c = 0; c < 3; ++c) refs[c][g].Add(cols[c][i]);
+    }
+    const int64_t* cv[] = {reinterpret_cast<const int64_t*>(cols[0].data()),
+                           reinterpret_cast<const int64_t*>(cols[1].data()),
+                           reinterpret_cast<const int64_t*>(cols[2].data())};
+    AggStateBuf sb(k->AggLayout(), kG);
+    std::array<std::array<ExactF64Sum, kG>, 3> got{};
+    for (size_t g = 0; g < kG; ++g) {
+      for (size_t c = 0; c < 3; ++c) sb.SetExact(g, c, &got[c][g]);
+    }
+    ASSERT_EQ(k->RunGroupedAggStage({
+                  .gids = gids.data(),
+                  .col_vals = cv,
+                  .state_buf = sb.data(),
+                  .state_bytes =
+                      kG * static_cast<size_t>(k->AggLayout().record_bytes),
+                  .count = kN,
+              }),
+              kN);
+    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+    ASSERT_FALSE(pres.empty());
+    bool saw_k5b_d = false;
+    for (const auto& ir : pres) {
+      saw_k5b_d |= ir.find("soa.k5b.d.h:") != std::string::npos;
+      EXPECT_EQ(ir.find("soa.win:"), std::string::npos);
+      EXPECT_FALSE(HasForbiddenFastMath(ir));
+    }
+    EXPECT_TRUE(saw_k5b_d);
+    for (size_t g = 0; g < kG; ++g) {
+      for (size_t c = 0; c < 3; ++c) {
+        EXPECT_EQ(exact_canon(got[c][g]), exact_canon(refs[c][g]))
+            << "c=" << c << " g=" << g;
+      }
+    }
+  }
+
+  // 3b. Homogeneous nullable 3x SUM(DOUBLE) (`emit_homog_k5b_loop`,
+  //     `has_nulls=true`) with `offset > 0`, NULL, OOW, -0.0, and NaN.
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    IrDumpCapture dump;
+    const JitGroupAggSpec specs[] = {
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .nullable = true,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .nullable = true,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .nullable = true,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+    };
+    auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k);
+    constexpr size_t kG = 4;
+    constexpr size_t kN = 1024;
+    constexpr size_t kOff = 7;
+    std::vector<uint32_t> gids(kN);
+    std::array<std::vector<double>, 3> cols;
+    std::array<std::vector<uint64_t>, 3> nulls;
+    std::array<std::array<ExactF64Sum, kG>, 3> refs{};
+    std::array<std::array<int64_t, kG>, 3> ref_cnt{};
+    for (size_t c = 0; c < 3; ++c) {
+      cols[c].assign(kOff + kN, 0.0);
+      nulls[c].assign((kOff + kN + 63U) / 64U, 0);
+    }
+    for (size_t i = 0; i < kN; ++i) {
+      const size_t g = i % kG;
+      const size_t row = kOff + i;
+      gids[i] = static_cast<uint32_t>(g);
+      for (size_t c = 0; c < 3; ++c) {
+        if ((i + c * 3U) % 11U == 0U) {
+          nulls[c][row >> 6U] |= uint64_t{1} << (row & 63U);
+          cols[c][row] = qnan;
+          continue;
+        }
+        double v = (c == 0) ? 0.1 : (c == 1 ? 19.95 * 0.96 : 0.2);
+        if (c == 0 && i == 25) v = 1e16;
+        if (c == 0 && i == 26) v = -1e16;
+        if (c == 1 && i == 25) v = sub;
+        if (c == 1 && i == 27) v = -sub;
+        if (c == 2 && i == 28) v = qnan;
+        if (c == 2 && g == 2) v = -0.0;
+        cols[c][row] = v;
+        refs[c][g].Add(v);
+        ++ref_cnt[c][g];
+      }
+    }
+    const int64_t* cv[] = {reinterpret_cast<const int64_t*>(cols[0].data()),
+                           reinterpret_cast<const int64_t*>(cols[1].data()),
+                           reinterpret_cast<const int64_t*>(cols[2].data())};
+    const uint64_t* cn[] = {nulls[0].data(), nulls[1].data(), nulls[2].data()};
+    AggStateBuf sb(k->AggLayout(), kG);
+    std::array<std::array<ExactF64Sum, kG>, 3> got{};
+    for (size_t g = 0; g < kG; ++g) {
+      for (size_t c = 0; c < 3; ++c) sb.SetExact(g, c, &got[c][g]);
+    }
+    ASSERT_EQ(k->RunGroupedAggStage({
+                  .gids = gids.data(),
+                  .col_vals = cv,
+                  .col_nulls = cn,
+                  .state_buf = sb.data(),
+                  .state_bytes =
+                      kG * static_cast<size_t>(k->AggLayout().record_bytes),
+                  .offset = kOff,
+                  .count = kN,
+              }),
+              kN);
+    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+    ASSERT_FALSE(pres.empty());
+    bool saw_k5b_n = false, saw_win = false;
+    for (const auto& ir : pres) {
+      saw_k5b_n |= ir.find("soa.k5b.n.h:") != std::string::npos;
+      saw_win |= ir.find("soa.win:") != std::string::npos;
+      EXPECT_FALSE(HasForbiddenFastMath(ir));
+    }
+    EXPECT_TRUE(saw_k5b_n);
+    EXPECT_TRUE(saw_win);
+    for (size_t g = 0; g < kG; ++g) {
+      for (size_t c = 0; c < 3; ++c) {
+        EXPECT_EQ(sb.Count(g, c), ref_cnt[c][g]) << "c=" << c << " g=" << g;
+        EXPECT_EQ(exact_canon(got[c][g]), exact_canon(refs[c][g]))
+            << "c=" << c << " g=" << g;
+      }
+    }
+  }
+
+  // 4. `kSoaInl` promotes all groups mid-batch (tile 2) and switches directly
+  //    to K5b `kSoa` for tile 3 without finishing in scalar row fallback.
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    IrDumpCapture dump;
+    const JitGroupAggSpec specs[] = {
+        {.kind = Agg::kSumDouble, .meta_kind_byte = 3, .lazy_exact_f64 = true}};
+    auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k);
+    constexpr size_t kG = 4;
+    constexpr size_t kN = 3072;
+    std::vector<uint32_t> gids(kN);
+    std::vector<int64_t> vals(kN, bits(1.0));
+    std::array<ExactF64Sum, kG> refs{};
+    for (size_t i = 1050; i < 1054; ++i) vals[i] = bits(0.1);
+    for (size_t i = 2048; i < kN; ++i) vals[i] = bits(19.95 * 0.96);
+    for (size_t i = 0; i < kN; ++i) {
+      gids[i] = static_cast<uint32_t>(i % kG);
+      refs[i % kG].Add(std::bit_cast<double>(vals[i]));
+    }
+    const int64_t* cv[] = {vals.data()};
+    AggStateBuf sb(k->AggLayout(), kG);
+    SumPool pool;
+    ASSERT_EQ(k->RunGroupedAggStage({
+                  .gids = gids.data(),
+                  .col_vals = cv,
+                  .state_buf = sb.data(),
+                  .state_bytes =
+                      kG * static_cast<size_t>(k->AggLayout().record_bytes),
+                  .count = kN,
+                  .alloc_exact_sums = alloc_cb,
+                  .alloc_exact_sums_ctx = &pool,
+              }),
+              kN);
+    EXPECT_EQ(pool.storage.size(), kG);
+    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+    bool saw_soa = false;
+    for (const auto& ir : pres) {
+      saw_soa |= ir.find("@tinylamb_group_agg_soa(") != std::string::npos;
+    }
+    EXPECT_TRUE(saw_soa);
+    for (size_t g = 0; g < kG; ++g) {
+      const ExactF64Sum* ptr = nullptr;
+      std::memcpy(&ptr,
+                  sb.data() + g * k->AggLayout().record_bytes +
+                      k->AggLayout().fields[0].value_offset,
+                  sizeof(ptr));
+      ASSERT_NE(ptr, nullptr);
+      EXPECT_EQ(exact_canon(*ptr), exact_canon(refs[g])) << "g=" << g;
+    }
+  }
+
+  // 5. With MIN(DOUBLE) (`no_other_bail == false`), OOW + later NaN in the
+  //    same tile still bails atomically and never double-counts OOW values.
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    IrDumpCapture dump;
+    const JitGroupAggSpec specs[] = {
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+        {.kind = Agg::kMinDouble,
+         .meta_kind_byte = 3,
+         .nullable = false,
+         .needs_count = true},
+    };
+    auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k);
+    constexpr size_t kG = 4;
+    constexpr size_t kN = 1024;
+    std::vector<uint32_t> gids(kN);
+    std::vector<double> svals(kN, 1.0);
+    std::vector<double> mvals(kN, 2.0);
+    svals[10] = 1e100;
+    mvals[50] = qnan;
+    std::array<ExactF64Sum, kG> refs{};
+    for (size_t i = 0; i < kN; ++i) {
+      gids[i] = static_cast<uint32_t>(i % kG);
+      refs[i % kG].Add(svals[i]);
+    }
+    const int64_t* cv[] = {reinterpret_cast<const int64_t*>(svals.data()),
+                           reinterpret_cast<const int64_t*>(mvals.data())};
+    AggStateBuf sb(k->AggLayout(), kG);
+    std::array<ExactF64Sum, kG> got{};
+    for (size_t g = 0; g < kG; ++g) sb.SetExact(g, 0, &got[g]);
+    const size_t done = k->RunGroupedAggStage({
+        .gids = gids.data(),
+        .col_vals = cv,
+        .state_buf = sb.data(),
+        .state_bytes = kG * static_cast<size_t>(k->AggLayout().record_bytes),
+        .count = kN,
+    });
+    // Row fallback processes rows 0..49 and bails cleanly at row 50 (NaN).
+    EXPECT_EQ(done, 50U);
+    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+    bool saw_win_bail = false;
+    for (const auto& ir : pres) {
+      saw_win_bail |= ir.find("soa.win:") != std::string::npos;
+    }
+    EXPECT_TRUE(saw_win_bail);
+    std::array<ExactF64Sum, kG> prefix_refs{};
+    for (size_t i = 0; i < 50; ++i) prefix_refs[i % kG].Add(svals[i]);
+    for (size_t g = 0; g < kG; ++g) {
+      EXPECT_EQ(exact_canon(got[g]), exact_canon(prefix_refs[g])) << "g=" << g;
+    }
+  }
+}
+
 }  // namespace tinylamb
