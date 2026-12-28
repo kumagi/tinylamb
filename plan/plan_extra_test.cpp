@@ -1,10 +1,12 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -38,17 +40,21 @@
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
 #include "index/index.hpp"
+#include "index/index_schema.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/apply_plan.hpp"
 #include "plan/band_join_plan.hpp"
 #include "plan/bitmap_scan_plan.hpp"
+#include "plan/cascades.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/group_by_plan.hpp"
+#include "plan/implementation_rules.hpp"
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/join_ce.hpp"
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
@@ -3710,6 +3716,197 @@ TEST(PlanExtraTest, JoinedStatsMultiOriginDistinctAndEquiKeyFdAndShrink) {
   ASSERT_NE(fi0.Column(3).OriginSample(), nullptr);
   EXPECT_EQ(fi0.Column(3).OriginSample()->effective_rows, 1U);
   EXPECT_LE(fi0.EstimateDistinctRows({3, 4}), 2.0);
+}
+
+struct StubStatsPlan final : public PlanBase {
+  Schema sc;
+  TableStatistics ts;
+  StubStatsPlan(Schema s, TableStatistics t)
+      : sc(std::move(s)), ts(std::move(t)) {}
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kValues;
+  }
+  [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
+  [[nodiscard]] const Schema& GetSchema() const override { return sc; }
+  [[nodiscard]] const TableStatistics& GetStats() const override { return ts; }
+  [[nodiscard]] size_t AccessRowCount() const override { return ts.Rows(); }
+  [[nodiscard]] size_t EmitRowCount() const override { return ts.Rows(); }
+  void Dump(std::ostream& o, int) const override { o << sc.Name(); }
+  [[nodiscard]] std::string ToString() const override {
+    return std::string(sc.Name());
+  }
+};
+
+TEST(PlanExtraTest, ThreeWayJoinCeChecksAllLpPredsForCoverageAndFreshness) {
+  const std::string path = "jce_3way_lp_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* tname : {"ra", "rb", "rc"}) {
+      ASSERT_SUCCESS(
+          db->CreateTable(ctx, Schema(tname, {Column("k", ValueType::kInt64),
+                                              Column("dt", ValueType::kInt64)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          db->CreateIndex(ctx, tname,
+                          IndexSchema(std::string("idx_") + tname + "_k", {0},
+                                      {}, IndexMode::kUnique)));
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, ra, db->GetTable(ctx, "ra"));
+    ASSIGN_OR_ASSERT_FAIL(Table, rb, db->GetTable(ctx, "rb"));
+    ASSIGN_OR_ASSERT_FAIL(Table, rc, db->GetTable(ctx, "rc"));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          ra.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+      ASSERT_SUCCESS(
+          rb.Insert(ctx.txn_, Row({Value(i), Value(100 + i)})).GetStatus());
+      ASSERT_SUCCESS(
+          rc.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    for (const char* tname : {"ra", "rb", "rc"}) {
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, tname));
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ra, ro.GetTable("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rb, ro.GetTable("rb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rc, ro.GetTable("rc"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sra,
+                        ro.GetStats("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, srb,
+                        ro.GetStats("rb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, src,
+                        ro.GetStats("rc"));
+
+  const auto col = [](std::string_view r, std::string_view c) {
+    return ColumnValueExp(ColumnName(std::string(r), std::string(c)));
+  };
+  const auto bin = [](const Expression& l, BinaryOperation op,
+                      const Expression& r) {
+    return BinaryExpressionExp(l, op, r);
+  };
+  const Expression eq_ab =
+      bin(col("ra", "k"), BinaryOperation::kEquals, col("rb", "k"));
+  const Expression eq_bc =
+      bin(col("rb", "k"), BinaryOperation::kEquals, col("rc", "k"));
+  const Expression gt_ab =
+      bin(col("ra", "dt"), BinaryOperation::kGreaterThan, col("rb", "dt"));
+  const Expression lt_ab =
+      bin(col("ra", "dt"), BinaryOperation::kLessThan, col("rb", "dt"));
+  const Expression ns_ab = bin(
+      col("ra", "dt"), BinaryOperation::kIsNotDistinctFrom, col("rb", "dt"));
+  const Expression unpushed_a = bin(col("ra", "dt"), BinaryOperation::kLessThan,
+                                    ConstantValueExp(Value(int64_t{0})));
+  const Expression volatile_pred =
+      bin(std::make_shared<FunctionCallExpression>("RAND",
+                                                   std::vector<Expression>{}),
+          BinaryOperation::kLessThan, ConstantValueExp(Value(0.5)));
+
+  const Plan pc = std::make_shared<FullScanPlan>(*rc, *src);
+  const Schema ab_sc = ra->GetSchema() + rb->GetSchema();
+  auto make_ab_plan = [&](size_t rows) {
+    TableStatistics ts(ab_sc);
+    ts.Assign(rows,
+              {plan_detail::MakeUniformIntRangeStats(0, 19, rows, 0),
+               plan_detail::MakeUniformIntRangeStats(0, 19, rows, 0),
+               plan_detail::MakeUniformIntRangeStats(0, 19, rows, 0),
+               plan_detail::MakeUniformIntRangeStats(100, 119, rows, 0)},
+              1, true);
+    return std::make_shared<StubStatsPlan>(ab_sc, std::move(ts));
+  };
+
+  auto eval_top = [&](const Expression& extra_ab_pred, size_t child_rows,
+                      const std::shared_ptr<JoinCeCache>& cache) -> double {
+    cascades::Memo memo;
+    std::vector<cascades::ConjunctInfo> conjs{{eq_ab, {"ra", "rb"}},
+                                              {eq_bc, {"rb", "rc"}}};
+    if (extra_ab_pred) {
+      conjs.push_back({extra_ab_pred, {"ra", "rb"}});
+    }
+    const auto g_or = memo.TryBuild({"ra", "rb", "rc"}, conjs);
+    EXPECT_TRUE(g_or.HasValue());
+    if (!g_or.HasValue()) {
+      return -1.0;
+    }
+    const cascades::GroupId ga = memo.FindGroup({"ra"});
+    const cascades::GroupId gb = memo.FindGroup({"rb"});
+    const cascades::GroupId gc = memo.FindGroup({"rc"});
+    const cascades::GroupId gab = memo.EnsureJoinGroup(ga, gb);
+    EXPECT_NE(gab, cascades::kInvalidGroup);
+    // Top-level predicate is pure `eq_bc` (empty `card_res`); `extra_ab_pred`
+    // lives strictly on the child `{ra, rb}` join.
+    const cascades::LogicalExpression top{
+        .operation = cascades::LogicalOperator::kJoin,
+        .children = {gab, gc},
+        .predicate = eq_bc};
+    cascades::RuleContext rctx;
+    rctx.transaction = &ro;
+    rctx.tables = {{"ra", ra}, {"rb", rb}, {"rc", rc}};
+    rctx.statistics = {{"ra", sra}, {"rb", srb}, {"rc", src}};
+    rctx.ce_cache = cache;
+    const auto res = EstimateLogicalOperatorCardinality(
+        memo, g_or.Value(), top,
+        {cascades::BestPlan{.plan = make_ab_plan(child_rows),
+                            .estimated_rows = static_cast<double>(child_rows),
+                            .group = gab},
+         cascades::BestPlan{.plan = pc, .estimated_rows = 20.0, .group = gc}},
+        rctx);
+    EXPECT_TRUE(res.has_value());
+    return res.has_value() ? res->rows : -1.0;
+  };
+
+  // Baseline covered 3-way join uses JoinCE (returns 20 despite child_rows=5).
+  EXPECT_DOUBLE_EQ(eval_top(lt_ab, 5, nullptr), 20.0);
+
+  // Child FALSE, unpushed single-rel filter, volatile call, and IS NOT DISTINCT
+  // FROM must disable JoinCE instead of letting it override child_rows=5 to 20.
+  EXPECT_LT(eval_top(ConstantValueExp(Value(false)), 5, nullptr), 10.0);
+  EXPECT_LT(eval_top(unpushed_a, 5, nullptr), 10.0);
+  EXPECT_LT(eval_top(volatile_pred, 5, nullptr), 10.0);
+  EXPECT_LT(eval_top(ns_ab, 5, nullptr), 10.0);
+
+  // Stale cache primed without child's `ra.dt > rb.dt` must not be reused to
+  // return 20.0.
+  {
+    cascades::Memo pm;
+    ASSERT_SUCCESS(pm.TryBuild({"ra", "rb", "rc"},
+                               {{eq_ab, {"ra", "rb"}}, {eq_bc, {"rb", "rc"}}})
+                       .GetStatus());
+    cascades::RuleContext pctx;
+    pctx.transaction = &ro;
+    pctx.tables = {{"ra", ra}, {"rb", rb}, {"rc", rc}};
+    pctx.statistics = {{"ra", sra}, {"rb", srb}, {"rc", src}};
+    auto stale = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*stale, pm, {"ra", "rb", "rc"}, {eq_ab, eq_bc},
+                                 pctx, true));
+    const auto stale_val = EvalCachedJoinCeAndLpBound(
+        *stale, pm.RelBits({"ra", "rb", "rc"}), true, false);
+    ASSERT_DOUBLE_EQ(stale_val.ce.rows, 20.0);
+    EXPECT_DOUBLE_EQ(eval_top(gt_ab, 5, stale), 0.0);
+  }
+
+  // Fresh cache primed with child's `ra.dt < rb.dt` is reused.
+  {
+    cascades::Memo pm;
+    ASSERT_SUCCESS(pm.TryBuild({"ra", "rb", "rc"}, {{eq_ab, {"ra", "rb"}},
+                                                    {eq_bc, {"rb", "rc"}},
+                                                    {lt_ab, {"ra", "rb"}}})
+                       .GetStatus());
+    cascades::RuleContext pctx;
+    pctx.transaction = &ro;
+    pctx.tables = {{"ra", ra}, {"rb", rb}, {"rc", rc}};
+    pctx.statistics = {{"ra", sra}, {"rb", srb}, {"rc", src}};
+    auto fresh = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*fresh, pm, {"ra", "rb", "rc"},
+                                 {eq_ab, eq_bc, lt_ab}, pctx, true));
+    EXPECT_DOUBLE_EQ(eval_top(lt_ab, 5, fresh), 20.0);
+    EXPECT_EQ(fresh->ce_cache.size(), 1U);
+  }
+
+  ASSERT_SUCCESS(ro.PreCommit());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb

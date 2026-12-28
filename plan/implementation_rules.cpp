@@ -15741,8 +15741,8 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
       mg.relations.size() <= stats::kMaxLpQueryRels) {
     // Verify the logical subtree contains only pure inner/cross joins over
     // base scans (so empty outer/anti-join sides cannot make an inner-join
-    // CE/LpBound unsound). Flatten and deduplicate conjuncts because
-    // `BuildJoinCeSnapshot` does not deduplicate `non_eqs`.
+    // CE/LpBound unsound). Flatten and deduplicate conjuncts so coverage and
+    // cache-freshness checks inspect each conjunct once.
     Exprs lp_preds;
     StrSet seen_lp;
     const auto add_lp_pred = [&](const Expr& e) {
@@ -15796,13 +15796,116 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
         is_pure_inner(is_pure_inner, right.group, 0)) {
       // `join_ce` handles cross-relation non-equi residuals (via CS2 direct
       // pair evaluation and `EstimateResidualNonEqSelectivity`, matching
-      // DPhyp) plus base-group scan filters, so only keep `want_ce` off when a
-      // residual conjunct is constant, volatile/subquery, or an unpushed
-      // single-relation filter that `BuildJoinCeSnapshot` would drop.
+      // DPhyp) plus base-group scan filters. Inspect ALL non-equi conjuncts in
+      // `lp_preds` (including child join predicates and `memo.ConjunctsWithin`
+      // for 3+ table joins), not just top-level `card_res`, so constant,
+      // volatile/subquery, unpushed single-relation, `IS NOT DISTINCT FROM`,
+      // and unprimed residuals are never overlooked.
+      const auto resolve_rel_col = [&](const Expr& e, size_t* out_ri,
+                                       slot_t* out_slot) -> bool {
+        if (!IsCol(e)) {
+          return false;
+        }
+        const CN& cn = AsCol(e);
+        if (cn.name.empty() || cn.name == "*") {
+          return false;
+        }
+        if (!cn.schema.empty()) {
+          const auto it = rg::find(mg.relations, cn.schema);
+          if (it == mg.relations.end()) {
+            return false;
+          }
+          const auto tit = context.tables.find(*it);
+          if (tit == context.tables.end() || tit->second == nullptr) {
+            return false;
+          }
+          const int off = tit->second->GetSchema().Offset(CN("", cn.name));
+          if (off < 0) {
+            return false;
+          }
+          *out_ri = ToSz(it - mg.relations.begin());
+          *out_slot = ToSlot(off);
+          return true;
+        }
+        size_t found_ri = mg.relations.size();
+        slot_t found_slot = 0;
+        for (size_t ri = 0; ri < mg.relations.size(); ++ri) {
+          const auto tit = context.tables.find(mg.relations[ri]);
+          if (tit == context.tables.end() || tit->second == nullptr) {
+            continue;
+          }
+          const int off = tit->second->GetSchema().Offset(CN("", cn.name));
+          if (off >= 0) {
+            if (found_ri < mg.relations.size()) {
+              return false;
+            }
+            found_ri = ri;
+            found_slot = ToSlot(off);
+          }
+        }
+        if (found_ri >= mg.relations.size()) {
+          return false;
+        }
+        *out_ri = found_ri;
+        *out_slot = found_slot;
+        return true;
+      };
+      Bools is_join_equi(lp_preds.size(), false);
+      std::set<std::pair<size_t, slot_t>> equi_cols;
+      for (size_t i = 0; i < lp_preds.size(); ++i) {
+        const Expr& conj = lp_preds[i];
+        if (!IsBin(conj) || conj->AsBinaryExpression().Op() != BO::kEquals) {
+          continue;
+        }
+        const auto& b = conj->AsBinaryExpression();
+        size_t r1 = 0;
+        size_t r2 = 0;
+        slot_t c1 = 0;
+        slot_t c2 = 0;
+        if (resolve_rel_col(b.Left(), &r1, &c1) &&
+            resolve_rel_col(b.Right(), &r2, &c2) && r1 != r2) {
+          const Column& m1 =
+              context.tables.at(mg.relations[r1])->GetSchema().GetColumn(c1);
+          const Column& m2 =
+              context.tables.at(mg.relations[r2])->GetSchema().GetColumn(c2);
+          if (m1.Type() == m2.Type() &&
+              (m1.Type() != VT::kInt64 || m1.IsUnsigned() == m2.IsUnsigned()) &&
+              CollationOf(m1.GetCollation()) ==
+                  CollationOf(m2.GetCollation())) {
+            is_join_equi[i] = true;
+            equi_cols.emplace(r1, c1);
+            equi_cols.emplace(r2, c2);
+          }
+        }
+      }
       bool card_res_covered = true;
+      bool sub_null_safe = any_null_safe;
       Exprs multi_rel_res;
-      for (const Expr& conj : card_res) {
+      for (size_t i = 0; i < lp_preds.size(); ++i) {
+        if (is_join_equi[i]) {
+          continue;
+        }
+        const Expr& conj = lp_preds[i];
         if (!conj || IsConstTrue(conj)) {
+          continue;
+        }
+        if (IsBin(conj) &&
+            conj->AsBinaryExpression().Op() == BO::kIsNotDistinctFrom) {
+          sub_null_safe = true;
+          break;
+        }
+        if (conj->Type() == TT::kUnaryExp) {
+          const auto& u = conj->AsUnaryExpression();
+          size_t ri = 0;
+          slot_t slot = 0;
+          if (u.Op() == UnaryOperation::kIsNotNull &&
+              resolve_rel_col(u.Child(), &ri, &slot) &&
+              equi_cols.contains({ri, slot})) {
+            continue;
+          }
+        }
+        if (IsRedundantEquiJoinConj(left.plan, lsc, conj) ||
+            IsRedundantEquiJoinConj(right.plan, rsc, conj)) {
           continue;
         }
         if (IsConstFalseOrNull(conj) || ExpressionContainsQuery(conj) ||
@@ -15812,37 +15915,10 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
         }
         uint16_t mask = 0;
         for (const CN& cn : conj->TouchedColumns()) {
-          if (cn.name.empty() || cn.name == "*") {
-            continue;
-          }
-          if (!cn.schema.empty()) {
-            const auto it = rg::find(mg.relations, cn.schema);
-            if (it != mg.relations.end()) {
-              const auto tit = context.tables.find(*it);
-              if (tit != context.tables.end() && tit->second != nullptr &&
-                  tit->second->GetSchema().Offset(CN("", cn.name)) >= 0) {
-                mask |=
-                    static_cast<uint16_t>(uint16_t{1} << static_cast<size_t>(
-                                              it - mg.relations.begin()));
-              }
-            }
-          } else {
-            size_t found = mg.relations.size();
-            bool ambig = false;
-            for (size_t ri = 0; ri < mg.relations.size(); ++ri) {
-              const auto tit = context.tables.find(mg.relations[ri]);
-              if (tit != context.tables.end() && tit->second != nullptr &&
-                  tit->second->GetSchema().Offset(CN("", cn.name)) >= 0) {
-                if (found < mg.relations.size()) {
-                  ambig = true;
-                  break;
-                }
-                found = ri;
-              }
-            }
-            if (!ambig && found < mg.relations.size()) {
-              mask |= static_cast<uint16_t>(uint16_t{1} << found);
-            }
+          size_t ri = 0;
+          slot_t slot = 0;
+          if (resolve_rel_col(ColumnValueExp(cn), &ri, &slot)) {
+            mask |= static_cast<uint16_t>(uint16_t{1} << ri);
           }
         }
         const int rel_cnt = std::popcount(mask);
@@ -15852,7 +15928,7 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
         }
         bool in_base_filter = false;
         if (rel_cnt == 1) {
-          const size_t ri = static_cast<size_t>(std::countr_zero(mask));
+          const size_t ri = ToSz(std::countr_zero(mask));
           const GroupId sg = memo.FindGroup({mg.relations[ri]});
           if (sg != c::kInvalidGroup && sg < memo.GroupCount() &&
               memo.Get(sg).filter) {
@@ -15866,7 +15942,7 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
           break;
         }
       }
-      const bool want_ce = card_res_covered && !any_null_safe &&
+      const bool want_ce = card_res_covered && !sub_null_safe &&
                            !static_cast<bool>(context.cardinality_oracle);
       bool cache_untagged = mg.tag.empty();
       if (want_ce && cache_untagged && !multi_rel_res.empty() &&
