@@ -2200,14 +2200,36 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       return Status::kNotImplemented;
     }
     if (lopts.is_root) {
-      const SelectStatement* head = terms[0];
-      while (head != nullptr && head->GetSetOperationTree() != nullptr &&
-             head->GetSetOperationTree()->grouped &&
-             head->GetSetOperationTree()->first != nullptr) {
-        head = head->GetSetOperationTree()->first.get();
-      }
-      if (head != nullptr && head->Sources().empty() &&
-          SelectNeedsColumnEnrichment(*head)) {
+      const auto has_enriched_fromless =
+          [](auto&& self, const SelectStatement* stmt) -> bool {
+        if (stmt == nullptr) {
+          return false;
+        }
+        if (const SetOperationTree* t = stmt->GetSetOperationTree().get();
+            t != nullptr && t->grouped) {
+          if (self(self, t->first.get())) {
+            return true;
+          }
+          for (const auto& br : t->branches) {
+            if (self(self, br.get())) {
+              return true;
+            }
+          }
+          return false;
+        }
+        if (stmt->Sources().empty() && SelectNeedsColumnEnrichment(*stmt)) {
+          return true;
+        }
+        for (const auto& br : stmt->UnionAll()) {
+          if (self(self, br.get())) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (std::ranges::any_of(terms, [&](const SelectStatement* term) {
+            return has_enriched_fromless(has_enriched_fromless, term);
+          })) {
         return Status::kNotImplemented;
       }
     }
@@ -3016,7 +3038,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                                  /*allow_nested=*/true,
                                  /*allow_using=*/true) ||
             src.join_type == JoinType::kRight ||
-            src.join_type == JoinType::kFull) {
+            src.join_type == JoinType::kFull ||
+            relational_detail::StatementContainsVolatileFunction(*src.query)) {
           return Status::kNotImplemented;
         }
       } else if (!IsSupportedGwSource(src, /*allow_derived=*/true,
