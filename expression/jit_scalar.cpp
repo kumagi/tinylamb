@@ -644,7 +644,8 @@ struct SsaExprEnv {
 
   SsaExprLane EmitBinaryDouble(BO op, const SsaExprLane& l,
                                const SsaExprLane& r, bool unchecked,
-                               SsaValueId* err) {
+                               SsaValueId* err, bool l_known_fin = false,
+                               bool r_known_fin = false) {
     const uint8_t w = b.Program().insts[l.bits].type.lanes;
     const SsaValueId en = Bor(l.is_null, r.is_null);
     const SsaValueId nn = Bnot(en);
@@ -681,9 +682,11 @@ struct SsaExprEnv {
       *err = b.ConstBool(false, w);
       return {d, en, true};
     }
-    const SsaValueId ovf =
-        Band(Band(b.IsFinite(LaneToBits(lf)), b.IsFinite(LaneToBits(rf))),
-             b.IsInf(LaneToBits(d)));
+    const SsaValueId lf_ok =
+        l_known_fin ? b.ConstBool(true, w) : b.IsFinite(LaneToBits(lf));
+    const SsaValueId rf_ok =
+        r_known_fin ? b.ConstBool(true, w) : b.IsFinite(LaneToBits(rf));
+    const SsaValueId ovf = Band(Band(lf_ok, rf_ok), b.IsInf(LaneToBits(d)));
     *err = Band(nn, Bor(div0, ovf));
     return {d, en, true};
   }
@@ -4565,10 +4568,21 @@ struct SsaExprEnv {
             }
           }
           if (!handled_arith) {
+            auto is_known_fin = [&](size_t cid) noexcept {
+              const VT t = program.code[cid].type;
+              if (t == VT::kInt64 || t == VT::kDate || t == VT::kTime) {
+                return true;
+              }
+              if (a.opt == nullptr || cid >= a.opt->facts.size()) return false;
+              const auto& cf = a.opt->facts[cid];
+              return cf.range_strength != FS::kNone &&
+                     cf.double_range.IsFiniteNoNan();
+            };
             const bool dbl_unchk =
                 floating && sf != nullptr && sf->unchecked != FS::kNone;
             value = floating ? EmitBinaryDouble(inst.op, lhs, rhs, dbl_unchk,
-                                                &failed)
+                                                &failed, is_known_fin(inst.lhs),
+                                                is_known_fin(inst.rhs))
                              : EmitBinaryInt(inst.op, lhs, rhs, {}, &failed);
           }
           if (inst.type == VT::kDate && !date_in_range) {
@@ -8596,6 +8610,7 @@ LambSsaProgram BuildReduceStageSsa(
     bool needs_seen{false};
     size_t cnt_ord{0};
     size_t s0{0};
+    std::vector<size_t> extra_s0{};
   };
   std::vector<SlotInfo> sinfo(na);
   size_t num_cnts = 0;
@@ -8638,6 +8653,7 @@ LambSsaProgram BuildReduceStageSsa(
     return static_cast<int64_t>((ord & 3U) * 16U);
   };
   const size_t first_acc = cnt_base + (num_cnts + 3U) / 4U;
+  const size_t base_slots = zero.size();
 
   const std::vector<std::vector<size_t>> reduce_chunks = [&] {
     if (filter != nullptr || is_sel_simd || !vec || !any_sum_double ||
@@ -8661,6 +8677,38 @@ LambSsaProgram BuildReduceStageSsa(
     });
   }();
   const bool split_reduce = reduce_chunks.size() > 1U;
+  size_t na_f64 = 0;
+  size_t f64_limbs = 0;
+  for (size_t a = 0; a < na; ++a) {
+    if (reduce_aggs[a].spec.kind == kSumDouble) {
+      ++na_f64;
+      f64_limbs += cfg.two_limb ? size_t{2} : size_t{3};
+    }
+  }
+  const size_t ilp_chains = [&]() -> size_t {
+    if (filter != nullptr || is_sel_simd || !vec || split_reduce ||
+        na_f64 == 0U || na > 3U) {
+      return 1U;
+    }
+    if (na_f64 == 1U) {
+      return (cfg.two_limb && na <= 2U) ? 4U : 2U;
+    }
+    if (na_f64 == 2U && f64_limbs <= 6U) {
+      return 2U;
+    }
+    return 1U;
+  }();
+  if (ilp_chains > 1U) {
+    const size_t limbs = cfg.two_limb ? size_t{2} : size_t{3};
+    for (size_t a = 0; a < na; ++a) {
+      if (reduce_aggs[a].spec.kind != kSumDouble) continue;
+      sinfo[a].extra_s0.reserve(ilp_chains - 1U);
+      for (size_t c = 1; c < ilp_chains; ++c) {
+        sinfo[a].extra_s0.push_back(zero.size());
+        zero.insert(zero.end(), limbs, ci(0));
+      }
+    }
+  }
   SsaValueId saved_miss_cnt = kInvalidSsaValue;
   if (split_reduce) {
     const SsaValueId mb0 =
@@ -8815,7 +8863,7 @@ LambSsaProgram BuildReduceStageSsa(
   auto fold_agg = [&](size_t a, const ReduceGroup& g,
                       const std::vector<std::vector<SsaVecChecked>>& v_evals,
                       const std::vector<std::vector<SsaExprVal>>& s_evals,
-                      std::vector<SsaValueId>& cur) {
+                      std::vector<SsaValueId>& cur, size_t chain_idx = 0U) {
     const auto& ab = reduce_aggs[a];
     const auto& si = sinfo[a];
     const auto kind = ab.spec.kind;
@@ -8902,14 +8950,17 @@ LambSsaProgram BuildReduceStageSsa(
         break;
       }
       case kSumDouble: {
+        const size_t cs0 = (chain_idx == 0U || chain_idx > si.extra_s0.size())
+                               ? s0
+                               : si.extra_s0[chain_idx - 1U];
         const std::array<SsaValueId, 6> st_in{
-            cur[s0], cur[s0 + 1], cfg.two_limb ? ci(0) : cur[s0 + 2],
-            no_lane, no_lane,     no_lane};
+            cur[cs0], cur[cs0 + 1], cfg.two_limb ? ci(0) : cur[cs0 + 2],
+            no_lane,  no_lane,      no_lane};
         const auto step = b.ExactF64WinStep(x_bits, act, get_window(a), st_in,
                                             cfg.two_limb, /*split_oow=*/true);
-        cur[s0] = step[0];
-        cur[s0 + 1] = step[1];
-        if (!cfg.two_limb) cur[s0 + 2] = step[2];
+        cur[cs0] = step[0];
+        cur[cs0 + 1] = step[1];
+        if (!cfg.two_limb) cur[cs0 + 2] = step[2];
         cur[0] = set_flag(cur[0], step[3], flag_bit(a, kWinSeen));
         cur[0] = set_flag(cur[0], step[4], flag_bit(a, kWinNnz));
         append_oow(a, x_bits, step[5]);
@@ -9015,6 +9066,68 @@ LambSsaProgram BuildReduceStageSsa(
       emit_reduce_bail(
           b.ICmp(SsaCmpPred::kNe, b.And(c_flags, b.ConstI64(kErrBit)), z64));
     }
+  } else if (ilp_chains > 1U) {
+    const uint64_t step_rows = static_cast<uint64_t>(W) * ilp_chains;
+    const SsaValueId len =
+        b.Select(b.ICmp(SsaCmpPred::kULt, start_arg, count_arg),
+                 b.Sub(count_arg, start_arg), z64);
+    const SsaValueId main_end = b.Add(
+        start_arg, b.And(len, b.ConstI64(-static_cast<int64_t>(step_rows))));
+    auto run_step = [&](const ReduceGroup& g_c, std::vector<SsaValueId>& cur,
+                        size_t chain_idx) {
+      std::vector<std::vector<SsaVecChecked>> v_evals(programs.size());
+      std::vector<std::vector<SsaExprVal>> s_evals(programs.size());
+      for (const auto& op : stage_ir.ops) {
+        if (op.kind == StageProgram::OpKind::kProject) {
+          const size_t e = op.scalar_id;
+          SsaValueId err = no_lane;
+          v_evals[e] =
+              eval_vec_frame(*programs[e], frames[e].cols, frames[e].literals,
+                             frames[e].derived, proj_opts[e],
+                             frames[e].slice_frame, g_c, &err);
+          if (!IsConstFalse(b.Program(), err)) {
+            cur[0] = set_flag(cur[0], err, kErrBit);
+          }
+        } else if (op.kind == StageProgram::OpKind::kAggUpdate) {
+          fold_agg(op.scalar_id, g_c, v_evals, s_evals, cur, chain_idx);
+        }
+      }
+    };
+    auto lp_main = b.BeginLoop(SsaRegionKind::kLoopVec, tag, start_arg,
+                               main_end, zero, static_cast<uint8_t>(step_rows));
+    std::vector<SsaValueId> cur_main = lp_main.carried;
+    for (size_t c = 0; c < ilp_chains; ++c) {
+      const SsaValueId iv_c =
+          c == 0U ? lp_main.iv
+                  : b.Add(lp_main.iv, b.ConstI64(static_cast<int64_t>(c * W)),
+                          SsaCheckMode::kNuw);
+      run_step(open_group(iv_c), cur_main, c);
+    }
+    std::vector<SsaValueId> merged = b.EndLoop(lp_main, cur_main);
+    // Exact integer pairwise limb merge into chain 0 (zero float
+    // reassociation).
+    const size_t limbs = cfg.two_limb ? size_t{2} : size_t{3};
+    for (size_t a = 0; a < na; ++a) {
+      if (reduce_aggs[a].spec.kind != kSumDouble) continue;
+      std::vector<size_t> chains;
+      chains.reserve(ilp_chains);
+      chains.push_back(sinfo[a].s0);
+      for (const size_t es : sinfo[a].extra_s0) chains.push_back(es);
+      for (size_t stride = 1; stride < chains.size(); stride *= 2U) {
+        for (size_t i = 0; i + stride < chains.size(); i += 2U * stride) {
+          for (size_t l = 0; l < limbs; ++l) {
+            merged[chains[i] + l] =
+                b.Add(merged[chains[i] + l], merged[chains[i + stride] + l]);
+          }
+        }
+      }
+    }
+    merged.resize(base_slots);
+    auto lp_tail = b.BeginLoop(SsaRegionKind::kLoopVec, tag + ".t", main_end,
+                               count_arg, merged, W);
+    std::vector<SsaValueId> cur_tail = lp_tail.carried;
+    run_step(open_group(lp_tail.iv), cur_tail, 0U);
+    res = b.EndLoop(lp_tail, cur_tail);
   } else {
     auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, tag, start_arg, count_arg,
                           zero, W);

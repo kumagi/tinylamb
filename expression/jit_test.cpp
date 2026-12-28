@@ -30632,4 +30632,367 @@ TEST(JitTest, E7aConstImmSliceNoLiteralSliceCall) {
   EXPECT_EQ(mnf_b[0], s_null & ~uint64_t{0b10001001ULL});
 }
 
+TEST(JitTest, E21ScalarDoubleBinaryElidesProvenFiniteOperandCheck) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  // (INT64 -> DOUBLE) * d1: input 0 cast from INT64 is always finite-no-NaN,
+  // and input 1 has a guarded finite ZoneMap [-1e305, 1e305] (so the product
+  // can still overflow, keeping IsInf(result) while eliding both operands'
+  // IsFinite checks).
+  const LambScalar expr({{kInput, 0, 0, {}, VT::kInt64},
+                         {kCast, 0, 0, {}, VT::kDouble},
+                         {kInput, 1, 0, {}, VT::kDouble},
+                         {kBinary, 1, 2, Op::kMultiply, VT::kDouble}});
+  ASSERT_TRUE(expr.Valid());
+
+  ZoneMap zm1;
+  zm1.AddDouble(-1e305);
+  zm1.AddDouble(1e305);
+  const std::array<Proven<bool>, 2> nn{Proven<bool>{true}, Proven<bool>{true}};
+  const std::array<Guard<const ZoneMap*>, 2> zms{Guard<const ZoneMap*>{nullptr},
+                                                 Guard<const ZoneMap*>{&zm1}};
+  const StageInputGuards guard{.zone_maps = zms, .not_null = nn};
+
+  IrDumpCapture dump;
+  const ScopedTier scoped(Tier::kTierB);
+  auto k_b = JitInt64Kernels::CompileStage(expr, nullptr, {}, nullptr, &guard);
+  ASSERT_TRUE(k_b);
+  ASSERT_TRUE(WarmStage(k_b, /*variant=*/2));
+
+  std::string gen_pre;
+  for (const auto& pre :
+       dump.ReadMatching("tinylamb_scalar_stage_gen", ".pre.ll")) {
+    gen_pre += pre;
+  }
+  ASSERT_FALSE(gen_pre.empty());
+  EXPECT_FALSE(HasForbiddenFastMath(gen_pre));
+  EXPECT_EQ(gen_pre.find(" nsz "), std::string::npos);
+  // Overflow check on result remains (`7ff0000000000000` == Inf), while both
+  // operands' `fsub double %x, %x` finite checks are elided.
+  EXPECT_NE(gen_pre.find("9218868437227405312"), std::string::npos);
+  EXPECT_EQ(gen_pre.find("fsub double"), std::string::npos) << gen_pre;
+
+  const ScopedTier scoped_d(Tier::kTierD);
+  auto k_d = JitInt64Kernels::CompileStage(expr, nullptr, {}, nullptr, &guard);
+  ASSERT_TRUE(k_d);
+  ASSERT_TRUE(WarmStage(k_d));
+
+  const std::vector<int64_t> a = {0, 2, -3, 1000000000LL, 4};
+  const std::vector<double> d = {1.5, -0.0, 2.25, 1e308, -7.0};
+  const std::vector<uint32_t> sel = {0, 1, 2, 4};
+  const LambScalar::Input ins[2] = {{a.data(), nullptr}, {d.data(), nullptr}};
+  std::vector<int64_t> out_b(sel.size(), 0), out_d(sel.size(), 0);
+  uint64_t nf_b = 0, nf_d = 0;
+  ASSERT_EQ(
+      k_b->RunStage(ins, nullptr, sel.data(), sel.size(), out_b.data(), &nf_b),
+      sel.size());
+  ASSERT_EQ(
+      k_d->RunStage(ins, nullptr, sel.data(), sel.size(), out_d.data(), &nf_d),
+      sel.size());
+  EXPECT_EQ(out_b, out_d);
+  EXPECT_EQ(nf_b, nf_d);
+
+  // Overflow row (1e9 * 1e308 = Inf) must still trap.
+  const std::vector<uint32_t> ovf_sel = {3};
+  int64_t ovf_out = 0;
+  uint64_t ovf_nf = 0;
+  EXPECT_EQ(k_b->RunStage(ins, nullptr, ovf_sel.data(), 1, &ovf_out, &ovf_nf),
+            UINT64_MAX);
+}
+
+TEST(JitTest, K5bReduceStageMultiChainIlpExactF64Parity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  auto exact_canon = [](const ExactF64Sum& s) {
+    std::string raw;
+    s.Append(&raw);
+    std::map<int, uint32_t> limbs;
+    if (raw.size() <= 3U) {
+      return std::pair<uint8_t, std::map<int, uint32_t>>{
+          raw.empty() ? uint8_t{0} : static_cast<uint8_t>(raw[0]), limbs};
+    }
+    const auto flags = static_cast<uint8_t>(raw[0]);
+    const int base = static_cast<uint8_t>(raw[1]) - 1;
+    const size_t body = raw.size() - 3U;
+    const size_t n_u32 = (body >= 8U) ? (body - 8U) / 4U : 0U;
+    size_t pos = 3U;
+    int k = base;
+    for (size_t i = 0; i < n_u32; ++i, ++k, pos += 4U) {
+      uint32_t w = 0;
+      std::memcpy(&w, raw.data() + pos, 4U);
+      if (w != 0U) limbs[k] = w;
+    }
+    if (pos + 8U <= raw.size()) {
+      int64_t hi = 0;
+      std::memcpy(&hi, raw.data() + pos, 8U);
+      if (hi != 0) {
+        limbs[k] = static_cast<uint32_t>(hi);
+        const auto h2 = static_cast<uint32_t>(static_cast<uint64_t>(hi) >> 32U);
+        if (h2 != 0U) limbs[k + 1] = h2;
+      }
+    }
+    return std::pair<uint8_t, std::map<int, uint32_t>>{flags, limbs};
+  };
+  auto run_multi = [&](size_t num_aggs, int8_t hint_w0, uint8_t hint_limbs,
+                       const std::vector<std::vector<double>>& cols,
+                       const std::vector<std::vector<uint64_t>>& nulls,
+                       bool check_ir) {
+    std::vector<StageAggBinding> aggs(num_aggs);
+    for (size_t a = 0; a < num_aggs; ++a) {
+      aggs[a].spec = {.kind = Agg::kSumDouble, .nullable = true};
+    }
+    const size_t n = cols[0].size();
+    std::vector<const int64_t*> dvals(num_aggs);
+    std::vector<const uint64_t*> dnulls(num_aggs);
+    for (size_t a = 0; a < num_aggs; ++a) {
+      dvals[a] = reinterpret_cast<const int64_t*>(cols[a].data());
+      dnulls[a] = nulls[a].data();
+    }
+    auto exec_tier = [&](Tier tier, std::vector<ExactF64Sum>* out,
+                         std::vector<std::string>* out_ll) {
+      IrDumpCapture dump;
+      const ScopedTier scoped(tier);
+      auto k = JitInt64Kernels::CompileReduceStage(aggs);
+      ASSERT_TRUE(k);
+      out->assign(num_aggs, ExactF64Sum{});
+      std::vector<ExactF64Sum*> ptrs(num_aggs);
+      std::vector<K5bWindowHint> hints(num_aggs, {hint_w0, hint_limbs});
+      for (size_t a = 0; a < num_aggs; ++a) ptrs[a] = &(*out)[a];
+      std::vector<uint64_t> miss_bits(std::max<size_t>(64U, n * num_aggs), 0);
+      std::vector<uint16_t> miss_idx(miss_bits.size(), 0);
+      ExactF64MissBuf mb{miss_bits.data(), miss_idx.data(),
+                         static_cast<uint32_t>(miss_bits.size()), 0U};
+      const uint64_t rc = k->RunReduceStage({
+          .direct_vals = dvals.data(),
+          .direct_nulls = dnulls.data(),
+          .exact_sums = ptrs.data(),
+          .window_hints = hints.data(),
+          .miss_buf = &mb,
+          .count = n,
+      });
+      ASSERT_EQ(rc, n) << "num_aggs=" << num_aggs << " n=" << n
+                       << " limbs=" << static_cast<int>(hint_limbs);
+      if (out_ll != nullptr) {
+        *out_ll = dump.ReadMatching("tinylamb_reduce_stage", ".pre.ll");
+      }
+    };
+
+    std::vector<ExactF64Sum> got_b, got_d;
+    std::vector<std::string> pre_ll;
+    exec_tier(Tier::kTierB, &got_b, check_ir ? &pre_ll : nullptr);
+    exec_tier(Tier::kTierD, &got_d, nullptr);
+
+    if (check_ir && !pre_ll.empty()) {
+      const size_t limbs = hint_limbs == 2U ? 2U : 3U;
+      size_t reduces = 0;
+      for (size_t pos = pre_ll[0].find("call i64 @llvm.vector.reduce.add.");
+           pos != std::string::npos;
+           pos = pre_ll[0].find("call i64 @llvm.vector.reduce.add.", pos + 1)) {
+        ++reduces;
+      }
+      EXPECT_EQ(reduces, num_aggs * limbs)
+          << "num_aggs=" << num_aggs << " limbs=" << limbs;
+      EXPECT_FALSE(HasForbiddenFastMath(pre_ll[0]));
+      EXPECT_EQ(pre_ll[0].find(" nsz "), std::string::npos);
+      if (num_aggs <= 2U) {
+        EXPECT_NE(pre_ll[0].find("r.vec.t"), std::string::npos)
+            << "expected multi-chain main + tail loop";
+      }
+    }
+
+    for (size_t a = 0; a < num_aggs; ++a) {
+      ExactF64Sum ref;
+      for (size_t i = 0; i < n; ++i) {
+        const bool is_null = ((nulls[a][i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+        if (!is_null) {
+          ASSERT_EQ(ExactF64Sum::TryAddBits(
+                        &ref, std::bit_cast<uint64_t>(cols[a][i]), 1ULL),
+                    1ULL);
+        }
+      }
+      EXPECT_EQ(exact_canon(got_b[a]), exact_canon(ref))
+          << "Tier B vs ref num_aggs=" << num_aggs << " a=" << a << " n=" << n
+          << " limbs=" << static_cast<int>(hint_limbs);
+      EXPECT_EQ(exact_canon(got_b[a]), exact_canon(got_d[a]))
+          << "num_aggs=" << num_aggs << " a=" << a << " n=" << n
+          << " limbs=" << static_cast<int>(hint_limbs);
+      EXPECT_EQ(std::bit_cast<uint64_t>(got_b[a].Round()),
+                std::bit_cast<uint64_t>(got_d[a].Round()))
+          << "num_aggs=" << num_aggs << " a=" << a << " n=" << n;
+      EXPECT_EQ(std::bit_cast<uint64_t>(got_b[a].Round()),
+                std::bit_cast<uint64_t>(ref.Round()))
+          << "Tier B vs ref Round num_aggs=" << num_aggs << " a=" << a
+          << " n=" << n;
+    }
+  };
+
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> special = {
+      1e16,  1.0,   -1e16, -0.0, 0.0,   5e-324, 1e-308, 2.5, -1.25,
+      0.125, 100.0, -50.0, kInf, -kInf, kNaN,   3.0,    -3.0};
+
+  for (const size_t n :
+       {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{7},
+        size_t{15}, size_t{16}, size_t{17}, size_t{1025}}) {
+    const size_t nwords = std::max<size_t>(1U, (n + 63U) / 64U);
+    for (const size_t num_aggs : {size_t{1}, size_t{2}, size_t{4}}) {
+      std::vector<std::vector<double>> cols(num_aggs,
+                                            std::vector<double>(n, 0.0));
+      std::vector<std::vector<uint64_t>> nulls(
+          num_aggs, std::vector<uint64_t>(nwords, 0));
+      for (size_t a = 0; a < num_aggs; ++a) {
+        for (size_t i = 0; i < n; ++i) {
+          cols[a][i] = special[(i + a * 3U) % special.size()];
+          if ((i + a) % 11U == 0U) {
+            nulls[a][i >> 6U] |= uint64_t{1} << (i & 63U);
+          }
+        }
+      }
+      run_multi(num_aggs, 31, 3U, cols, nulls, n == 1025U);
+      if (num_aggs <= 2U && n == 1025U) {
+        run_multi(num_aggs, 31, 2U, cols, nulls, true);
+      }
+    }
+  }
+
+  // Finite-only cancellation (no NaN/Inf): verifies Round() stays finite and
+  // bit-exact across multi-chain ILP (2-limb and 3-limb) and Tier D/ref.
+  constexpr size_t kBigN = 1025;
+  constexpr size_t kBigWords = (kBigN + 63U) / 64U;
+  const std::vector<double> finite_pat = {1e16,   1.0,    -1e16,
+                                          5e-324, 1e-308, -0.0};
+  std::vector<std::vector<double>> fin_cols(2, std::vector<double>(kBigN, 0.0));
+  std::vector<std::vector<uint64_t>> fin_nulls(
+      2, std::vector<uint64_t>(kBigWords, 0));
+  for (size_t a = 0; a < 2U; ++a) {
+    for (size_t i = 0; i < kBigN; ++i) {
+      fin_cols[a][i] = finite_pat[(i + a * 2U) % finite_pat.size()];
+    }
+  }
+  run_multi(2U, 31, 3U, fin_cols, fin_nulls, true);
+  run_multi(1U, 31, 2U, {fin_cols[0]}, {fin_nulls[0]}, true);
+  {
+    ExactF64Sum fin_ref;
+    for (double v : fin_cols[0]) {
+      ASSERT_EQ(
+          ExactF64Sum::TryAddBits(&fin_ref, std::bit_cast<uint64_t>(v), 1ULL),
+          1ULL);
+    }
+    EXPECT_TRUE(std::isfinite(fin_ref.Round()));
+    EXPECT_NE(fin_ref.Round(), 0.0);
+  }
+
+  // All -0.0 subcase at n=1025 preserves negative-zero sign bit.
+  std::vector<std::vector<double>> nz_cols(1, std::vector<double>(kBigN, -0.0));
+  std::vector<std::vector<uint64_t>> nz_nulls(
+      1, std::vector<uint64_t>(kBigWords, 0));
+  run_multi(1U, 31, 3U, nz_cols, nz_nulls, true);
+  {
+    ExactF64Sum nz_ref;
+    for (double v : nz_cols[0]) {
+      ASSERT_EQ(
+          ExactF64Sum::TryAddBits(&nz_ref, std::bit_cast<uint64_t>(v), 1ULL),
+          1ULL);
+    }
+    EXPECT_EQ(nz_ref.Round(), 0.0);
+    EXPECT_TRUE(std::signbit(nz_ref.Round()));
+  }
+
+  // Mixed-agg: SUM(DOUBLE) + COUNT(INT64) + SUM(INT64) at n=1025 (na=3,
+  // na_f64=1 -> ilp_chains=2).
+  {
+    const JitGroupAggSpec mix_specs[] = {
+        {.kind = Agg::kSumDouble, .nullable = true},
+        {.kind = Agg::kCountExpr, .nullable = true},
+        {.kind = Agg::kSumInt64, .nullable = true},
+    };
+    const StageAggBinding mix_aggs[] = {
+        {.spec = mix_specs[0]},
+        {.spec = mix_specs[1]},
+        {.spec = mix_specs[2]},
+    };
+    const AggStateLayout mix_layout = AggStateLayout::Build(mix_specs);
+    std::vector<int64_t> i_col(kBigN, 0);
+    std::vector<uint64_t> i_nulls(kBigWords, 0);
+    int64_t exp_cnt = 0;
+    platform::Int128 exp_sum = 0;
+    ExactF64Sum exp_f64;
+    for (size_t i = 0; i < kBigN; ++i) {
+      i_col[i] = static_cast<int64_t>((i % 19U) - 9);
+      if (i % 7U == 0U) {
+        i_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+      } else {
+        ++exp_cnt;
+        exp_sum += i_col[i];
+      }
+      ASSERT_EQ(ExactF64Sum::TryAddBits(
+                    &exp_f64, std::bit_cast<uint64_t>(fin_cols[0][i]), 1ULL),
+                1ULL);
+    }
+    const int64_t* mdvals[3] = {
+        reinterpret_cast<const int64_t*>(fin_cols[0].data()), nullptr,
+        i_col.data()};
+    const uint64_t* mdnulls[3] = {fin_nulls[0].data(), i_nulls.data(),
+                                  i_nulls.data()};
+    auto run_mix = [&](Tier tier, ExactF64Sum* out_f64, int64_t* out_cnt,
+                       platform::Int128* out_isum, bool check_ir) {
+      IrDumpCapture dump;
+      const ScopedTier scoped(tier);
+      auto k = JitInt64Kernels::CompileReduceStage(mix_aggs);
+      ASSERT_TRUE(k);
+      std::vector<uint8_t> st(mix_layout.record_bytes, 0);
+      *out_f64 = ExactF64Sum{};
+      ExactF64Sum* es[3] = {out_f64, nullptr, nullptr};
+      K5bWindowHint hints[3] = {{31, 3}, {}, {}};
+      std::vector<uint64_t> mbits(kBigN, 0);
+      std::vector<uint16_t> midx(kBigN, 0);
+      ExactF64MissBuf mb{mbits.data(), midx.data(),
+                         static_cast<uint32_t>(kBigN), 0U};
+      ASSERT_EQ(k->RunReduceStage({.direct_vals = mdvals,
+                                   .direct_nulls = mdnulls,
+                                   .state_buf = st.data(),
+                                   .exact_sums = es,
+                                   .window_hints = hints,
+                                   .miss_buf = &mb,
+                                   .count = kBigN}),
+                kBigN);
+      if (check_ir) {
+        const auto pres = dump.ReadMatching("tinylamb_reduce_stage", ".pre.ll");
+        ASSERT_EQ(pres.size(), 1U);
+        EXPECT_NE(pres[0].find("r.vec.t"), std::string::npos);
+        EXPECT_FALSE(HasForbiddenFastMath(pres[0]));
+      }
+      *out_cnt =
+          AggStateLayout::LoadI64(st.data(), mix_layout.fields[1].count_offset);
+      const uint64_t lo = static_cast<uint64_t>(AggStateLayout::LoadI64(
+          st.data(), mix_layout.fields[2].value_offset));
+      const int64_t hi =
+          AggStateLayout::LoadI64(st.data(), mix_layout.fields[2].high_offset);
+      *out_isum = (static_cast<platform::Int128>(hi) << 64U) | lo;
+    };
+    ExactF64Sum mb_f64, md_f64;
+    int64_t mb_cnt = 0, md_cnt = 0;
+    platform::Int128 mb_sum = 0, md_sum = 0;
+    run_mix(Tier::kTierB, &mb_f64, &mb_cnt, &mb_sum, true);
+    run_mix(Tier::kTierD, &md_f64, &md_cnt, &md_sum, false);
+    EXPECT_EQ(exact_canon(mb_f64), exact_canon(exp_f64));
+    EXPECT_EQ(exact_canon(mb_f64), exact_canon(md_f64));
+    EXPECT_EQ(std::bit_cast<uint64_t>(mb_f64.Round()),
+              std::bit_cast<uint64_t>(exp_f64.Round()));
+    EXPECT_EQ(mb_cnt, exp_cnt);
+    EXPECT_EQ(md_cnt, exp_cnt);
+    EXPECT_EQ(mb_sum, exp_sum);
+    EXPECT_EQ(md_sum, exp_sum);
+  }
+}
+
 }  // namespace tinylamb
