@@ -16,6 +16,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
@@ -836,8 +837,20 @@ bool ExprContainsAggregate(  // NOLINT(misc-no-recursion)
 }
 
 bool IsSupportedGwSource(const SelectSource& src, bool allow_derived,
-                         bool allow_nested = false, bool allow_using = false) {
-  if (src.unnest || src.is_lateral || src.sample.has_value()) {
+                         bool allow_nested = false, bool allow_using = false,
+                         bool allow_unnest = false) {
+  if (src.unnest) {
+    if (!allow_unnest || src.query != nullptr || !src.table.empty() ||
+        src.sample.has_value() || src.vector_search.has_value() ||
+        !src.nested_sources.empty() || !src.using_columns.empty() ||
+        src.join_type == JoinType::kRight || src.join_type == JoinType::kFull) {
+      return false;
+    }
+    return src.join_type == JoinType::kInner ||
+           src.join_type == JoinType::kCross ||
+           src.join_type == JoinType::kLeft;
+  }
+  if (src.is_lateral || src.sample.has_value()) {
     return false;
   }
   const bool has_using = !src.using_columns.empty();
@@ -935,11 +948,17 @@ struct GwSourceSchema {
   // synthetic name `bare_names[ci]` instead of `internal_alias.<name>`: a
   // lateral body is a correlated subtree, not a relation with its own alias.
   std::vector<std::string> bare_names{};
+  // When non-empty (UNNEST sources whose internal_alias differs from
+  // user_alias), column `ci` maps directly to `physical_names[ci]`.
+  std::vector<ColumnName> physical_names{};
 };
 
 ColumnName SourceColumnName(const GwSourceSchema& src, size_t ci) {
   if (!src.bare_names.empty()) {
     return ColumnName("", src.bare_names[ci]);
+  }
+  if (!src.physical_names.empty()) {
+    return src.physical_names[ci];
   }
   return ColumnName(src.internal_alias, src.schema.GetColumn(ci).Name().name);
 }
@@ -1351,6 +1370,423 @@ bool SelectNeedsColumnEnrichment(const SelectStatement& select) {
                target == "BOOL" || target == "BOOLEAN" ||
                target == "BIGNUMERIC" || target == "NUMERIC";
       });
+}
+
+bool IsPlainScalarUnnestColumn(const Column& c) {
+  if (c.HasNestedType() || c.IsVector()) {
+    return false;
+  }
+  switch (c.Type()) {
+    case ValueType::kInt64:
+    case ValueType::kDouble:
+    case ValueType::kVarChar:
+    case ValueType::kDate:
+    case ValueType::kBytes:
+    case ValueType::kNumeric:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::optional<Column> ParseScalarUnnestTypeName(std::string_view type_name) {
+  if (type_name.empty()) {
+    return std::nullopt;
+  }
+  auto parsed = Column::OfRuntimeSqlTypeName(type_name);
+  if (!parsed.has_value() || !IsPlainScalarUnnestColumn(*parsed)) {
+    return std::nullopt;
+  }
+  return plan_ir::ColumnMeta::FromColumn(*parsed).ToColumn(ColumnName("", ""));
+}
+
+std::optional<Column> ColumnFromScalarRuntimeValue(const Value& v) {
+  if (v.IsNull()) {
+    return Column(ColumnName("", ""), ValueType::kNull);
+  }
+  if (v.IsArray() || v.type == ValueType::kStruct || v.IsVector()) {
+    return std::nullopt;
+  }
+  if (v.type == ValueType::kVarChar) {
+    const std::string_view s(v.value.varchar_value);
+    // Match UnnestExecutor::IsStructUnnestValue's legacy `{...}` struct text
+    // heuristic by failing closed when an untyped array holds brace-wrapped
+    // strings.
+    if (s.size() >= 2 && s.front() == '{' && s.back() == '}') {
+      return std::nullopt;
+    }
+  }
+  if (v.type == ValueType::kInt64 && v.IsUnsigned()) {
+    return ParseScalarUnnestTypeName("UINT64");
+  }
+  Column col(ColumnName("", ""), v.type);
+  return IsPlainScalarUnnestColumn(col) ? std::optional<Column>(std::move(col))
+                                        : std::nullopt;
+}
+
+bool MergeScalarUnnestColumn(std::optional<Column>* acc, Column cand) {
+  if (!acc->has_value()) {
+    *acc = std::move(cand);
+    return true;
+  }
+  if (cand.Type() == ValueType::kNull) {
+    return true;
+  }
+  if ((*acc)->Type() == ValueType::kNull) {
+    *acc = std::move(cand);
+    return true;
+  }
+  return (*acc)->Projected({}) == cand.Projected({});
+}
+
+std::optional<Column> LookupScopeColumnDef(
+    std::span<const GwSourceSchema> sources, const ColumnName& col,
+    const OuterScopeFrames* outer_frames, const UsingBindings* using_bindings) {
+  if (col.name.empty() || col.name == "*") {
+    return std::nullopt;
+  }
+  bool using_ambig = false;
+  if (LookupUsingBinding(using_bindings, col, &using_ambig) != nullptr ||
+      using_ambig) {
+    return std::nullopt;
+  }
+  auto find_in = [&](std::span<const GwSourceSchema> list,
+                     bool* ambig) -> std::optional<Column> {
+    size_t matches = 0;
+    std::optional<Column> found;
+    for (const GwSourceSchema& src : list) {
+      if (!col.schema.empty() &&
+          !IdentifierEquals(col.schema, src.user_alias)) {
+        continue;
+      }
+      const int off = src.schema.Offset(ColumnName("", col.name));
+      if (off >= 0) {
+        found = src.schema.GetColumn(static_cast<size_t>(off));
+        ++matches;
+      }
+    }
+    if (matches > 1) {
+      *ambig = true;
+      return std::nullopt;
+    }
+    return found;
+  };
+  bool ambig = false;
+  if (auto hit = find_in(sources, &ambig); hit.has_value()) {
+    return hit;
+  }
+  if (ambig || outer_frames == nullptr) {
+    return std::nullopt;
+  }
+  for (auto it = outer_frames->rbegin(); it != outer_frames->rend(); ++it) {
+    if (LookupUsingBinding(&it->using_bindings, col, &using_ambig) != nullptr ||
+        using_ambig) {
+      return std::nullopt;
+    }
+    if (auto hit = find_in(it->sources, &ambig); hit.has_value()) {
+      return hit;
+    }
+    if (ambig) {
+      return std::nullopt;
+    }
+    bool shadow_ambig = false;
+    if (find_in(it->shadow_sources, &shadow_ambig).has_value() ||
+        shadow_ambig) {
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+Schema BuildUnnestProbeSchema(std::span<const GwSourceSchema> sources,
+                              const OuterScopeFrames* outer_frames) {
+  Schema out;
+  auto append_src = [&](const GwSourceSchema& src) {
+    std::vector<Column> qcols;
+    qcols.reserve(src.schema.ColumnCount());
+    for (size_t ci = 0; ci < src.schema.ColumnCount(); ++ci) {
+      Column c = plan_ir::ColumnMeta::FromColumn(src.schema.GetColumn(ci))
+                     .ToColumn(SourceColumnName(src, ci));
+      qcols.push_back(std::move(c));
+    }
+    Schema part("", std::move(qcols));
+    out = out.ColumnCount() == 0 ? std::move(part) : (out + part);
+  };
+  for (const GwSourceSchema& src : sources) {
+    append_src(src);
+  }
+  if (outer_frames != nullptr) {
+    for (const GwScopeFrame& frame : *outer_frames) {
+      for (const GwSourceSchema& src : frame.sources) {
+        append_src(src);
+      }
+    }
+  }
+  return out;
+}
+
+std::optional<Column> InferScalarExprColumn(
+    const Expression& expr, std::span<const GwSourceSchema> sources,
+    const OuterScopeFrames* outer_frames, const UsingBindings* using_bindings,
+    std::optional<Schema>* probe_schema) {
+  if (!expr) {
+    return std::nullopt;
+  }
+  const TypeTag tt = expr->Type();
+  if (tt == TypeTag::kConstantValue) {
+    if (ContainsParameterSlot(expr)) {
+      return std::nullopt;
+    }
+    return ColumnFromScalarRuntimeValue(expr->AsConstantValue().GetValue());
+  }
+  if (tt == TypeTag::kColumnValue) {
+    const auto def =
+        LookupScopeColumnDef(sources, expr->AsColumnValue().GetColumnName(),
+                             outer_frames, using_bindings);
+    if (!def.has_value()) {
+      return std::nullopt;
+    }
+    if (def->Type() == ValueType::kNull) {
+      return Column(ColumnName("", ""), ValueType::kNull);
+    }
+    return IsPlainScalarUnnestColumn(*def)
+               ? std::optional<Column>(
+                     plan_ir::ColumnMeta::FromColumn(*def).ToColumn(
+                         ColumnName("", "")))
+               : std::nullopt;
+  }
+  if (select_rewrite_detail::AnyExpressionNode(
+          expr,
+          [](const Expression& n) {
+            const TypeTag nt = n->Type();
+            if (nt == TypeTag::kQueryExp || nt == TypeTag::kAggregateExp ||
+                nt == TypeTag::kWindowFunctionExp ||
+                nt == TypeTag::kLambdaExp || nt == TypeTag::kArrayExp) {
+              return true;
+            }
+            if (nt == TypeTag::kColumnValue &&
+                n->AsColumnValue().GetColumnName().name == "*") {
+              return true;
+            }
+            if (nt == TypeTag::kFunctionCallExp) {
+              const std::string low =
+                  AsciiToLower(n->AsFunctionCallExpression().FuncName());
+              return low == "struct" || low.starts_with("__struct") ||
+                     low.starts_with("__proto");
+            }
+            return false;
+          },
+          /*descend_query=*/false) ||
+      HasUntrustedResolveType(expr)) {
+    return std::nullopt;
+  }
+  bool ok = true;
+  Expression q = QualifyInputExpr(expr, sources, /*allow_star=*/false, &ok,
+                                  outer_frames, /*synth_cols=*/nullptr,
+                                  /*used_outer=*/nullptr, using_bindings);
+  if (!ok || !q) {
+    return std::nullopt;
+  }
+  if (!probe_schema->has_value()) {
+    *probe_schema = BuildUnnestProbeSchema(sources, outer_frames);
+  }
+  Plan probe = std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(**probe_schema, std::vector<Row>{}),
+      std::vector<NamedExpression>{NamedExpression("e", std::move(q))});
+  if (probe->GetSchema().ColumnCount() != 1) {
+    return std::nullopt;
+  }
+  const Column& col = probe->GetSchema().GetColumn(0);
+  if (col.Type() == ValueType::kNull) {
+    return Column(ColumnName("", ""), ValueType::kNull);
+  }
+  return IsPlainScalarUnnestColumn(col)
+             ? std::optional<Column>(
+                   plan_ir::ColumnMeta::FromColumn(col).ToColumn(
+                       ColumnName("", "")))
+             : std::nullopt;
+}
+
+// Infers the single nullable scalar element column of an UNNEST array
+// expression; returns std::nullopt for STRUCT/PROTO/nested-ARRAY/untyped or
+// unknown-shape expressions so LowerSelectToLogicalNode fails closed.
+std::optional<Column>
+InferScalarUnnestElementColumn(  // NOLINT(misc-no-recursion)
+    const Expression& expr, std::span<const GwSourceSchema> sources,
+    const OuterScopeFrames* outer_frames, const UsingBindings* using_bindings,
+    std::optional<Schema>* probe_schema, size_t depth = 0) {
+  constexpr size_t kMaxInferDepth = 16;
+  constexpr size_t kMaxConstArrayInspect = 4096;
+  if (!expr || depth > kMaxInferDepth) {
+    return std::nullopt;
+  }
+  const TypeTag tt = expr->Type();
+  if (tt == TypeTag::kConstantValue) {
+    if (ContainsParameterSlot(expr)) {
+      return std::nullopt;
+    }
+    const Value& v = expr->AsConstantValue().GetValue();
+    if (v.IsNull()) {
+      return Column(ColumnName("", ""), ValueType::kNull);
+    }
+    if (!v.IsArray()) {
+      return std::nullopt;
+    }
+    if (!v.ArrayElementSqlType().empty()) {
+      return ParseScalarUnnestTypeName(v.ArrayElementSqlType());
+    }
+    const auto& elems = v.ArrayElements();
+    if (elems.size() > kMaxConstArrayInspect) {
+      return std::nullopt;
+    }
+    std::optional<Column> acc;
+    for (const Value& elem : elems) {
+      auto ec = ColumnFromScalarRuntimeValue(elem);
+      if (!ec.has_value() || !MergeScalarUnnestColumn(&acc, std::move(*ec))) {
+        return std::nullopt;
+      }
+    }
+    return acc.has_value() ? acc : Column(ColumnName("", ""), ValueType::kNull);
+  }
+  if (tt == TypeTag::kCastExp) {
+    auto parsed =
+        Column::OfRuntimeSqlTypeName(expr->AsCastExpression().TargetTypeName());
+    if (!parsed.has_value() || parsed->Type() != ValueType::kArray ||
+        !parsed->HasNestedType() || parsed->NestedColumns().size() != 1) {
+      return std::nullopt;
+    }
+    const Column& elem = parsed->NestedColumns()[0];
+    return IsPlainScalarUnnestColumn(elem)
+               ? std::optional<Column>(
+                     plan_ir::ColumnMeta::FromColumn(elem).ToColumn(
+                         ColumnName("", "")))
+               : std::nullopt;
+  }
+  if (tt == TypeTag::kArrayExp) {
+    const auto& ae = expr->AsArrayExpression();
+    if (!ae.ElementSqlType().empty()) {
+      return ParseScalarUnnestTypeName(ae.ElementSqlType());
+    }
+    std::optional<Column> acc;
+    for (const Expression& elem : ae.Elements()) {
+      auto ec = InferScalarExprColumn(elem, sources, outer_frames,
+                                      using_bindings, probe_schema);
+      if (!ec.has_value() || !MergeScalarUnnestColumn(&acc, std::move(*ec))) {
+        return std::nullopt;
+      }
+    }
+    return acc.has_value() ? acc : Column(ColumnName("", ""), ValueType::kNull);
+  }
+  if (tt == TypeTag::kColumnValue) {
+    const auto def =
+        LookupScopeColumnDef(sources, expr->AsColumnValue().GetColumnName(),
+                             outer_frames, using_bindings);
+    if (!def.has_value() || def->Type() != ValueType::kArray ||
+        !def->HasNestedType() || def->NestedColumns().size() != 1) {
+      return std::nullopt;
+    }
+    const Column& elem = def->NestedColumns()[0];
+    return IsPlainScalarUnnestColumn(elem)
+               ? std::optional<Column>(
+                     plan_ir::ColumnMeta::FromColumn(elem).ToColumn(
+                         ColumnName("", "")))
+               : std::nullopt;
+  }
+  if (tt == TypeTag::kCaseExp) {
+    const auto& ce = expr->AsCaseExpression();
+    std::optional<Column> acc;
+    for (const auto& [cond, result] : ce.when_clauses_) {
+      (void)cond;
+      auto bc = InferScalarUnnestElementColumn(result, sources, outer_frames,
+                                               using_bindings, probe_schema,
+                                               depth + 1);
+      if (!bc.has_value() || !MergeScalarUnnestColumn(&acc, std::move(*bc))) {
+        return std::nullopt;
+      }
+    }
+    if (ce.else_clause_ != nullptr) {
+      auto ec = InferScalarUnnestElementColumn(ce.else_clause_, sources,
+                                               outer_frames, using_bindings,
+                                               probe_schema, depth + 1);
+      if (!ec.has_value() || !MergeScalarUnnestColumn(&acc, std::move(*ec))) {
+        return std::nullopt;
+      }
+    }
+    return acc;
+  }
+  if (tt == TypeTag::kFunctionCallExp) {
+    const auto& fc = expr->AsFunctionCallExpression();
+    const std::string low = AsciiToLower(fc.FuncName());
+    const auto& args = fc.Args();
+    auto merge_args = [&](size_t start) -> std::optional<Column> {
+      std::optional<Column> acc;
+      for (size_t i = start; i < args.size(); ++i) {
+        auto ac = InferScalarUnnestElementColumn(args[i], sources, outer_frames,
+                                                 using_bindings, probe_schema,
+                                                 depth + 1);
+        if (!ac.has_value() || !MergeScalarUnnestColumn(&acc, std::move(*ac))) {
+          return std::nullopt;
+        }
+      }
+      return acc;
+    };
+    if (low == "if" && args.size() == 3) {
+      return merge_args(1);
+    }
+    if ((low == "ifnull" && args.size() == 2) ||
+        ((low == "coalesce" || low == "array_concat") && !args.empty())) {
+      return merge_args(0);
+    }
+    if ((low == "array_reverse" && args.size() == 1) ||
+        (low == "array_slice" && args.size() >= 2)) {
+      return InferScalarUnnestElementColumn(args[0], sources, outer_frames,
+                                            using_bindings, probe_schema,
+                                            depth + 1);
+    }
+    if ((low == "generate_series" || low == "generate_array") &&
+        args.size() >= 2 && args.size() <= 3) {
+      bool has_double = false;
+      bool has_non_null = false;
+      for (const Expression& a : args) {
+        auto ac = InferScalarExprColumn(a, sources, outer_frames,
+                                        using_bindings, probe_schema);
+        if (!ac.has_value()) {
+          return std::nullopt;
+        }
+        if (ac->Type() == ValueType::kNull) {
+          continue;
+        }
+        has_non_null = true;
+        if (ac->Type() == ValueType::kDouble && low == "generate_array") {
+          has_double = true;
+        } else if (ac->Type() != ValueType::kInt64 || ac->IsUnsigned() ||
+                   ac->IsBool()) {
+          return std::nullopt;
+        }
+      }
+      if (!has_non_null) {
+        return std::nullopt;
+      }
+      return Column(ColumnName("", ""),
+                    has_double ? ValueType::kDouble : ValueType::kInt64);
+    }
+    if (low == "generate_date_array" && args.size() >= 2) {
+      return Column(ColumnName("", ""), ValueType::kDate);
+    }
+    if (low == "split" && args.size() >= 1) {
+      auto ac = InferScalarExprColumn(args[0], sources, outer_frames,
+                                      using_bindings, probe_schema);
+      if (ac.has_value() && ac->Type() == ValueType::kVarChar) {
+        return Column(ColumnName("", ""), ValueType::kVarChar);
+      }
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
 }
 
 bool PureExistsProjection(const normalize::LogicalNode& node) {
@@ -2011,6 +2447,12 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     LogicalNodePtr leaf;
     std::vector<PreparedGwSource> nested_prepared;
     bool lateral{false};
+    bool is_unnest{false};
+    bool unnest_left_outer{false};
+    Expression unnest_expr;
+    std::string unnest_alias;
+    std::string unnest_offset_alias;
+    Schema unnest_schema;
     bool nullable_side{false};
     std::shared_ptr<cascades::VectorSearchLogicalSpec> vector_search_spec;
     std::string vector_search_phys_table;
@@ -2020,6 +2462,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   sources.reserve(select.Sources().size());
   std::unordered_set<std::string> seen_aliases;
   bool has_outer_join = false;
+  bool has_unnest_with_prior = false;
+  bool has_lateral = false;
   bool may_throw = false;
   bool used_outer = false;
   bool ok = true;
@@ -2197,7 +2641,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       for (size_t si = 0; si < src_list.size(); ++si) {
         const SelectSource& src = src_list[si];
         if (src.join_type == JoinType::kRight ||
-            src.join_type == JoinType::kFull || src.is_lateral) {
+            src.join_type == JoinType::kFull || src.is_lateral ||
+            src.unnest != nullptr) {
           list_last_right_or_full_src = si;
         }
       }
@@ -2413,6 +2858,149 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         out_prepared->push_back(std::move(nested_ps));
         continue;
       }
+      const bool is_unnest = nested_depth == 0 && src.unnest != nullptr &&
+                             lopts.derived_plans == nullptr;
+      if (is_unnest) {
+        if (!IsSupportedGwSource(src, /*allow_derived=*/true,
+                                 /*allow_nested=*/true, /*allow_using=*/true,
+                                 /*allow_unnest=*/true) ||
+            (si == 0 && src.join_condition != nullptr) ||
+            select_rewrite_detail::ContainsQueryExpression(src.unnest) ||
+            select_rewrite_detail::ContainsQueryExpression(
+                src.join_condition)) {
+          return Status::kNotImplemented;
+        }
+        const std::string alias = src.alias.empty() ? "unnest" : src.alias;
+        const std::string lower_alias = AsciiToLower(alias);
+        if (lower_alias.starts_with("__gw_") ||
+            !seen_aliases.insert(lower_alias).second) {
+          return Status::kNotImplemented;
+        }
+        if (!src.offset_alias.empty()) {
+          const std::string low_off = AsciiToLower(src.offset_alias);
+          if (low_off == lower_alias || low_off.starts_with("__gw_")) {
+            return Status::kNotImplemented;
+          }
+        }
+        const UsingBindings prior_using =
+            build_active_using_bindings(acc_using, key_sources, parts);
+        const UsingBindings* prior_using_ptr =
+            (prior_using.coalesced.empty() && prior_using.ambiguous.empty())
+                ? nullptr
+                : &prior_using;
+        std::optional<Schema> probe_schema;
+        auto elem_col = InferScalarUnnestElementColumn(
+            src.unnest, sources, lopts.outer_frames, prior_using_ptr,
+            &probe_schema);
+        if (!elem_col.has_value()) {
+          return Status::kNotImplemented;
+        }
+        Expression qualified_unnest = QualifyInputExpr(
+            src.unnest, sources, /*allow_star=*/false, &ok, lopts.outer_frames,
+            /*synth_cols=*/nullptr, &used_outer, prior_using_ptr);
+        if (!ok || !qualified_unnest) {
+          return Status::kNotImplemented;
+        }
+        const bool left_outer = src.join_type == JoinType::kLeft;
+        Expression raw_on = src.join_condition;
+        if (left_outer && raw_on != nullptr) {
+          if (select_rewrite_detail::IsNonParamConstant(raw_on) &&
+              raw_on->AsConstantValue().GetValue().Truthy()) {
+            raw_on.reset();
+          } else {
+            // Only an outer-only LEFT JOIN UNNEST ... ON predicate can be
+            // folded into CASE WHEN on THEN arr ELSE NULL END; an ON predicate
+            // referencing the unnest element/offset fails closed to
+            // ExecuteUnnestSelect's kApply lowering.
+            const bool refs_unnest = std::ranges::any_of(
+                raw_on->TouchedColumns(), [&](const ColumnName& cn) {
+                  if (cn.name == "*" || IdentifierEquals(cn.name, alias) ||
+                      (!cn.schema.empty() &&
+                       IdentifierEquals(cn.schema, alias))) {
+                    return true;
+                  }
+                  return !src.offset_alias.empty() &&
+                         IdentifierEquals(cn.name, src.offset_alias);
+                });
+            if (refs_unnest) {
+              return Status::kNotImplemented;
+            }
+            Expression q_outer_on = QualifyInputExpr(
+                raw_on, sources, /*allow_star=*/false, &ok, lopts.outer_frames,
+                /*synth_cols=*/nullptr, &used_outer, prior_using_ptr);
+            if (!ok || !q_outer_on) {
+              return Status::kNotImplemented;
+            }
+            qualified_unnest = Expression(std::make_shared<CaseExpression>(
+                std::vector<std::pair<Expression, Expression>>{
+                    {std::move(q_outer_on), std::move(qualified_unnest)}},
+                ConstantValueExp(Value())));
+            raw_on.reset();
+          }
+        }
+        const std::string internal_alias = state->AllocateInternalRel(alias);
+        if (!sources.empty()) {
+          has_unnest_with_prior = true;
+        }
+        if (left_outer) {
+          has_outer_join = true;
+        }
+        std::vector<Column> user_cols;
+        std::vector<Column> sec_cols;
+        std::vector<ColumnName> phys_names;
+        user_cols.push_back(plan_ir::ColumnMeta::FromColumn(*elem_col).ToColumn(
+            ColumnName("", alias)));
+        sec_cols.push_back(plan_ir::ColumnMeta::FromColumn(*elem_col).ToColumn(
+            ColumnName(internal_alias, internal_alias)));
+        if (internal_alias != alias) {
+          phys_names.emplace_back(internal_alias, internal_alias);
+        }
+        if (!src.offset_alias.empty()) {
+          user_cols.emplace_back(ColumnName("", src.offset_alias),
+                                 ValueType::kInt64);
+          sec_cols.emplace_back(ColumnName(internal_alias, src.offset_alias),
+                                ValueType::kInt64);
+          if (internal_alias != alias) {
+            phys_names.emplace_back(internal_alias, src.offset_alias);
+          }
+        }
+        const size_t leaf_idx = sources.size();
+        sources.push_back(
+            GwSourceSchema{.user_alias = alias,
+                           .internal_alias = internal_alias,
+                           .schema = Schema(alias, user_cols),
+                           .nullable_side = left_outer,
+                           .bare_names = {},
+                           .physical_names = std::move(phys_names)});
+        UsingSubtree leaf_using;
+        leaf_using.src_begin = leaf_idx;
+        leaf_using.src_end = leaf_idx + 1;
+        for (const Column& c : user_cols) {
+          leaf_using.star.emplace_back(
+              c.Name().name, ColumnValueExp(ColumnName(alias, c.Name().name)));
+        }
+        SelectSource eff_src = src;
+        eff_src.join_condition = std::move(raw_on);
+        Expression qualified_on;
+        RETURN_IF_FAIL(finalize_join_part(eff_src, si, std::move(leaf_using),
+                                          &qualified_on));
+        const std::string lower_internal = AsciiToLower(internal_alias);
+        PreparedGwSource unnest_ps;
+        unnest_ps.alias = internal_alias;
+        unnest_ps.lower_alias = lower_internal;
+        unnest_ps.lower_aliases = {lower_internal};
+        unnest_ps.join_type = src.join_type;
+        unnest_ps.qualified_on = std::move(qualified_on);
+        unnest_ps.is_unnest = true;
+        unnest_ps.unnest_left_outer = left_outer;
+        unnest_ps.unnest_expr = std::move(qualified_unnest);
+        unnest_ps.unnest_alias = internal_alias;
+        unnest_ps.unnest_offset_alias = src.offset_alias;
+        unnest_ps.unnest_schema = Schema(internal_alias, std::move(sec_cols));
+        unnest_ps.nullable_side = left_outer;
+        out_prepared->push_back(std::move(unnest_ps));
+        continue;
+      }
       // A LATERAL derived table (explicit, or a derived table the frontend
       // flagged because it references enclosing columns) lowers to a correlated
       // subtree: at position 0 it only sees enclosing scopes, otherwise it is
@@ -2421,6 +3009,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                            src.query != nullptr && lopts.allow_subquery &&
                            lopts.derived_plans == nullptr;
       if (lateral) {
+        has_lateral = true;
         SelectSource as_derived = src;
         as_derived.is_lateral = false;
         if (!IsSupportedGwSource(as_derived, /*allow_derived=*/true,
@@ -2896,6 +3485,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       if (!ps.nested_prepared.empty()) {
         RETURN_IF_FAIL(self(self, ps.nested_prepared));
       }
+      if (ps.is_unnest) {
+        track_safe(ps.unnest_expr, scope_schema);
+      }
       if (ps.qualified_on != nullptr) {
         ASSIGN_OR_RETURN(Expression, rw_on,
                          rewrite_predicate(ps.qualified_on, scope_schema,
@@ -3074,6 +3666,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
     }
   }
+  // Guard against plan/normalize/decorrelate.cpp:CollectNodeOutputCols dropping
+  // child columns of a kUnnest whose output_schema is populated.
+  if (has_unnest_with_prior && (lopts.outer_frames != nullptr ||
+                                !subq_where_conjs.empty() || has_lateral)) {
+    return Status::kNotImplemented;
+  }
+
   auto build_join_list = [&](auto&& self, std::vector<PreparedGwSource>& list,
                              bool allow_where_attach) -> LogicalNodePtr {
     for (PreparedGwSource& ps : list) {
@@ -3111,6 +3710,23 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           return can_attach_edge(sc, next_rels);
         };
     for (size_t i = 0; i < list.size();) {
+      if (list[i].is_unnest) {
+        PreparedGwSource& ps = list[i];
+        if (cur == nullptr) {
+          cur = builder.DummyScan();
+        }
+        cur = builder.Unnest(
+            std::move(cur), std::move(ps.unnest_expr), ps.unnest_left_outer,
+            std::move(ps.unnest_alias), std::move(ps.unnest_offset_alias),
+            std::move(ps.unnest_schema), "unnest_" + std::to_string(i));
+        if (ps.qualified_on != nullptr && !ps.unnest_left_outer) {
+          cur = builder.Select(std::move(cur), std::move(ps.qualified_on),
+                               "unnest_on");
+        }
+        acc_rels.insert(ps.lower_aliases.begin(), ps.lower_aliases.end());
+        ++i;
+        continue;
+      }
       if (i > 0 && list[i].lateral) {
         PreparedGwSource& ps = list[i];
         cur = builder.Apply(
@@ -3140,7 +3756,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           (!last_right_or_full.has_value() || i > *last_right_or_full);
       size_t run_end = i + 1;
       while (run_end < list.size() && !is_outer_join(list[run_end].join_type) &&
-             !list[run_end].lateral) {
+             !list[run_end].lateral && !list[run_end].is_unnest) {
         ++run_end;
       }
       std::vector<ScopedConjunct> run_on_conjs;
@@ -4528,6 +5144,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   const bool any_post_from_subquery =
       has_select_subquery || has_order_subquery || has_having_subquery;
   const bool defer_select_subquery_post_agg = any_post_from_subquery && has_agg;
+  if (has_unnest_with_prior && any_post_from_subquery) {
+    return Status::kNotImplemented;
+  }
   if (defer_select_subquery_post_agg && has_using) {
     return Status::kNotImplemented;
   }

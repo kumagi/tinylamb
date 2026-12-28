@@ -1443,6 +1443,154 @@ TEST_F(LogicalSubqueryEntryTest, JoinUsingLowersDirectlyForAllJoinKinds) {
       "SELECT k FROM u_l JOIN u_m USING (k) CROSS JOIN u_r"));
 }
 
+TEST_F(LogicalSubqueryEntryTest, UnnestLowersDirectlyViaKUnnest) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE un_t (id INT64, tags ARRAY<INT64>);",
+           "INSERT INTO un_t VALUES "
+           "(1, [10, NULL, 20]), (2, []), (3, NULL), (4, [30]);",
+           "CREATE TABLE un_s (id INT64, names ARRAY<STRING>);",
+           "INSERT INTO un_s VALUES (1, ['a', 'b']), (2, []);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string const_arr =
+      "SELECT x FROM UNNEST([1, 2, 3]) AS x ORDER BY x";
+  const std::string const_with_off =
+      "SELECT x, pos FROM UNNEST(['a', 'b', 'c']) AS x WITH OFFSET AS pos "
+      "ORDER BY pos";
+  const std::string unnamed_arr = "SELECT * FROM UNNEST([10, 20])";
+  const std::string empty_arr = "SELECT x FROM UNNEST(ARRAY<INT64>[]) AS x";
+  const std::string null_arr =
+      "SELECT x FROM UNNEST(CAST(NULL AS ARRAY<INT64>)) AS x";
+  const std::string gen_series =
+      "SELECT * FROM GENERATE_SERIES(1, 3) ORDER BY value";
+  const std::string cross_corr =
+      "SELECT t.id, x FROM un_t t CROSS JOIN UNNEST(t.tags) AS x "
+      "ORDER BY t.id, x NULLS LAST";
+  const std::string left_corr =
+      "SELECT t.id, x, pos FROM un_t t LEFT JOIN UNNEST(t.tags) AS x "
+      "WITH OFFSET AS pos ORDER BY t.id, pos NULLS LAST";
+  const std::string left_on_outer =
+      "SELECT t.id, x FROM un_t t LEFT JOIN UNNEST(t.tags) AS x ON t.id = 1 "
+      "ORDER BY t.id, x NULLS LAST";
+  const std::string left_on_true =
+      "SELECT t.id, x FROM un_t t LEFT JOIN UNNEST(t.tags) AS x ON TRUE "
+      "ORDER BY t.id, x NULLS LAST";
+  const std::string inner_on_elem =
+      "SELECT t.id, x FROM un_t t INNER JOIN UNNEST(t.tags) AS x ON x >= 20 "
+      "ORDER BY t.id, x";
+  const std::string comma_path =
+      "SELECT t.id, x FROM un_s t, t.names AS x ORDER BY t.id, x";
+  const std::string array_expr_corr =
+      "SELECT id, x FROM o CROSS JOIN UNNEST([o.k, o.v]) AS x "
+      "WHERE id = 1 ORDER BY x";
+  const std::string unnest_join_table =
+      "SELECT x, o.id FROM UNNEST([10, 20]) AS x JOIN o ON o.k = x "
+      "ORDER BY x, o.id";
+  const std::string corr_gen_series =
+      "SELECT id, g FROM o, GENERATE_SERIES(1, 2) AS g "
+      "WHERE id <= 2 ORDER BY id, g";
+  const std::string unnest_in_subq =
+      "SELECT t.id FROM un_t t WHERE EXISTS "
+      "(SELECT 1 FROM UNNEST(t.tags) AS x WHERE x = 20) ORDER BY t.id";
+  const std::string unnest_filter_subq =
+      "SELECT x FROM UNNEST([1, 2, 99]) AS x WHERE x IN (SELECT id FROM o) "
+      "ORDER BY x";
+  const std::string unnest_agg =
+      "SELECT COUNT(*), SUM(x) FROM UNNEST([10, NULL, 30]) AS x";
+
+  for (const std::string& sql :
+       {const_arr, const_with_off, unnamed_arr, empty_arr, null_arr, gen_series,
+        cross_corr, left_corr, left_on_outer, left_on_true, inner_on_elem,
+        comma_path, array_expr_corr, unnest_join_table, corr_gen_series,
+        unnest_in_subq, unnest_filter_subq, unnest_agg}) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows(const_arr), "1;2;3");
+  EXPECT_EQ(Rows("SELECT x FROM UNNEST([4, 5]) AS x ORDER BY x"), "4;5");
+  EXPECT_EQ(Rows(const_with_off), "\"a\"|0;\"b\"|1;\"c\"|2");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"x", "pos"}));
+  EXPECT_EQ(Rows(unnamed_arr), "10;20");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"unnest"}));
+  EXPECT_EQ(Rows(empty_arr), "");
+  EXPECT_EQ(Rows(null_arr), "");
+  EXPECT_EQ(Rows(gen_series), "1;2;3");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"value"}));
+  EXPECT_EQ(Rows(cross_corr), "1|10;1|20;1|NULL;4|30");
+  EXPECT_EQ(Rows(left_corr),
+            "1|10|0;1|NULL|1;1|20|2;2|NULL|NULL;3|NULL|NULL;4|30|0");
+  EXPECT_EQ(Rows(left_on_outer), "1|10;1|20;1|NULL;2|NULL;3|NULL;4|NULL");
+  EXPECT_EQ(Rows(left_on_true), "1|10;1|20;1|NULL;2|NULL;3|NULL;4|30");
+  EXPECT_EQ(Rows(inner_on_elem), "1|20;4|30");
+  EXPECT_EQ(Rows(comma_path), "1|\"a\";1|\"b\"");
+  EXPECT_EQ(Rows(array_expr_corr), "1|5;1|10");
+  EXPECT_EQ(Rows(unnest_join_table), "10|1;20|2");
+  EXPECT_EQ(Rows(corr_gen_series), "1|1;1|2;2|1;2|2");
+  EXPECT_EQ(Rows(unnest_in_subq), "1");
+  EXPECT_EQ(Rows(unnest_filter_subq), "1;2");
+  EXPECT_EQ(Rows(unnest_agg), "3|40");
+
+  // Constant UNNEST folds to Values via Stage 1b; correlated stays Unnest.
+  const std::string const_plan = Explain(const_arr);
+  EXPECT_NE(const_plan.find("Values"), std::string::npos) << const_plan;
+  EXPECT_EQ(const_plan.find("Unnest"), std::string::npos) << const_plan;
+  EXPECT_NE(Explain(cross_corr).find("Unnest"), std::string::npos);
+
+  // Narrow sub-cases fail closed to ExecuteUnnestSelect and still produce
+  // exact results.
+  const std::string left_on_elem =
+      "SELECT t.id, x FROM un_t t LEFT JOIN UNNEST(t.tags) AS x ON x > 15 "
+      "ORDER BY t.id, x NULLS LAST";
+  const std::string struct_unnest =
+      "SELECT a, b FROM UNNEST([STRUCT(1 AS a, 'p' AS b), "
+      "STRUCT(2 AS a, 'q' AS b)]) ORDER BY a";
+  const std::string unnest_with_prior_subq =
+      "SELECT t.id, x FROM un_t t CROSS JOIN UNNEST(t.tags) AS x "
+      "WHERE t.id IN (SELECT id FROM o WHERE id = 1) ORDER BY x NULLS LAST";
+  const std::string default_offset =
+      "SELECT x, `offset` FROM UNNEST([5, 6]) AS x WITH OFFSET ORDER BY x";
+  const std::string chained_unnest =
+      "SELECT x, y FROM UNNEST([1, 2]) AS x, UNNEST([3, 4]) AS y "
+      "ORDER BY x, y";
+  const std::string same_alias_nested_unnest =
+      "SELECT x FROM UNNEST([1, 2]) AS x "
+      "WHERE x IN (SELECT x FROM UNNEST([2, 3]) AS x) ORDER BY x";
+  const std::string unnest_split =
+      "SELECT x FROM UNNEST(SPLIT('b,a', ',')) AS x ORDER BY x";
+  const std::string unnest_untyped_empty = "SELECT x FROM UNNEST([]) AS x";
+  const std::string unnest_untyped_null = "SELECT x FROM UNNEST(NULL) AS x";
+  for (const std::string& sql :
+       {default_offset, chained_unnest, same_alias_nested_unnest, unnest_split,
+        unnest_untyped_empty, unnest_untyped_null}) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+  EXPECT_EQ(Rows(default_offset), "5|0;6|1");
+  EXPECT_EQ(Rows(chained_unnest), "1|3;1|4;2|3;2|4");
+  EXPECT_EQ(Rows(same_alias_nested_unnest), "2");
+  EXPECT_EQ(Rows(unnest_split), "\"a\";\"b\"");
+  EXPECT_EQ(Rows(unnest_untyped_empty), "");
+  EXPECT_EQ(Rows(unnest_untyped_null), "");
+
+  const std::string struct_field_unnest =
+      "SELECT * FROM UNNEST([STRUCT(1.5 AS d).d])";
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(left_on_elem));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(struct_unnest));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(unnest_with_prior_subq));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(struct_field_unnest));
+  EXPECT_EQ(Rows(left_on_elem), "1|20;2|NULL;3|NULL;4|30");
+  EXPECT_EQ(Rows(struct_unnest), "1|\"p\";2|\"q\"");
+  EXPECT_EQ(Rows(unnest_with_prior_subq), "1|10;1|20;1|NULL");
+  EXPECT_EQ(Rows(struct_field_unnest), "1.5");
+}
+
 }  // namespace
 
 }  // namespace tinylamb
