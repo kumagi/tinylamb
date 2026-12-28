@@ -649,6 +649,27 @@ class ParallelTableScanSource final : public PipelineSource {
       pax_packed_block_idx = std::numeric_limits<size_t>::max();
       pax_packed_store = nullptr;
     }
+    size_t lazy_block_idx{std::numeric_limits<size_t>::max()};
+    const LSTableStore* lazy_store{nullptr};
+    LSTablePageBlock lazy_block;
+    std::vector<uint8_t> lazy_col_resolved;
+    std::vector<BufferPin> lazy_transient_pins;
+    bool has_lazy_transient_pins{false};
+    void ResetLazyBlockCache() noexcept {
+      if (lazy_store == nullptr && !has_lazy_transient_pins &&
+          lazy_col_resolved.empty()) {
+        return;
+      }
+      for (LSTableColumnBlock& cb : lazy_block.columns.Stored()) {
+        cb = {};
+      }
+      lazy_block.slots.clear();
+      lazy_col_resolved.clear();
+      lazy_transient_pins.clear();
+      has_lazy_transient_pins = false;
+      lazy_block_idx = std::numeric_limits<size_t>::max();
+      lazy_store = nullptr;
+    }
     std::optional<relational_detail::WorkerScanFilterPrograms::Cursor>
         filter_cursor;
     std::string tuple_buf;
@@ -725,17 +746,23 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] Status AppendLSTableBlockSlice(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       ScanTileWriter* dst, bool emit_only = false,
-      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr,
+      std::span<const BufferPin> col_pins = {}) const;
   [[nodiscard]] Status AppendLSTableBlockGather(
       const LSTablePageBlock& block, uint32_t r0,
       const std::vector<uint32_t>& rel_sel, ScanTileWriter* dst,
       bool emit_only = false,
-      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr,
+      std::span<const BufferPin> col_pins = {}) const;
   template <bool IsGather>
   [[nodiscard]] Status AppendLSTableBlockRows(
       const LSTablePageBlock& block, uint32_t r0, size_t count,
       const uint32_t* rel_sel, ScanTileWriter* dst, bool emit_only = false,
-      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr,
+      std::span<const BufferPin> col_pins = {}) const;
+  [[nodiscard]] Status ResolveWorkerLSTableColumn(
+      PipelineContext* ctx, WorkerState* w, size_t bi, slot_t tc,
+      std::optional<ValueType> expected_type = std::nullopt) const;
   [[nodiscard]] std::span<const slot_t> CompressedFilterColumns() const;
   [[nodiscard]] StatusOr<bool> TryFilterPackedColumns(
       PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
