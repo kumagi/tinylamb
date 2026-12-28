@@ -1206,6 +1206,42 @@ JIT コードとストレージが温まった 2 回目以降の実行におい�
 
 **GoogleSQL のプロセス内実行。** 未キャッシュの解析、プロセス起動、計画、生成を別計測。解析が支配的なら同じ GoogleSQL の組込みを別途審議。第二のパーサや点検索専用実行器は作らない。
 
+### 6.9 Scale-Up Phase 0 仕様契約（`L25` 自動 AMAC/Micro-Buffer、`DoubleRange`/`KnownBits`、`L12` `kJoin`）
+
+`opt/unified-v3` `1c44a2a1b` 時点の Scale-Up Phase 0 改訂で、以下の 3 契約を `LambSSA` / `HighProgram` の規範として確定する（実装順は [79 §3.3](79-lambir-roadmap.md)、規則 ID は [77](77-optimization-rules.md)、検証ゲートは [78 §5.2](78-verification.md)）。
+
+#### `L25`: 汎用自動 AMAC ＋ N 段 L1 Micro-Buffer 変換契約
+
+各エミッタ（`jit_probe.cpp`, `jit_agg.cpp`, `jit_scalar.cpp`, `jit_encoded.cpp`, `jit_window_sort.cpp`）は手書きの `BeginAmac` や `mbuf` を持たず、自然な `kLoopTile { kLoopVec / kLoopWhile }` を出力するだけにする（`jit_probe.cpp` と `jit_window_sort.cpp` の `opt.enable_micro_buffer = false` も撤廃する）。変換は `OptimizeLambSsa` 内の単一汎用パス `RunAutoAmacAndMicroBufferPass` が以下の 4 段で行う。
+
+1. **Stage A（`SsaMemLocality` 推論と fail-closed 安全性前提）**:
+   - `kLoadAt` / `kGather` に対し自動アフィン帰納変数解析（`addr = inv_base + iv * const_stride` → `kSequential`、間接参照 `base + load(...)` / ハッシュ参照 `base + hash(...)` / `kLoopWhile` 内ポインタ追跡 → `kIrregular` / `kChained`）を行う。必要時は IR 属性 `SsaMemLocality`（`kAuto` / `kSequential` / `kIrregular`）で明示補助できる。
+   - 以下 5 条件すべてを静的に証明できないループは**変換せず元ループを保持**する:
+     1. def-use グラフと同一 `SsaAliasDomain` 間のメモリ順序辺から、各 `kIrregular`/`kChained` ロード通過ごとにステージ番号 `stage(inst) ∈ {0, ..., K}` を一意に割り当てられること。
+     2. 外部副作用は (a) 互いに素な `SsaAliasDomain` への出力追記、(b) 同一グループ ID 衝突時に順序整合する集約 RMW、(c) `kErrorAccum`/`kErrorBarrier` のみであること（未知の外部コール `mem_mode >= 5` を跨いで分割しない）。
+     3. **同一グループ RMW 衝突安全性**: `state_buf[gid]` 等の同一アドレス RMW 最終段 `S_K` は、プリフェッチロード段（`S_{K-1}`）と RMW コミット段（`S_K`）を分離し、`S_K` を元の行順（またはインライン衝突検査付き）で 1 スロットずつ実行して上書きロストを構造的に防ぐこと。
+     4. **`S6`/`S8` 行順エラー決定性（ordered error retirement）**: 各リングスロットに `err_flag` を保持し、途中エラー検知時は行番号最小のエラーで決定的にリタイアするか、エラー発生可能式を `S0`（エラー境界確定済みフェーズ）へ先行配置すること（後続行のエラーが先行行のエラーを覆い隠さない）。
+     5. **`preserve_order` 契約**: `preserve_order == true` では `S_K` の出力書き出しをリング投入順（または `slot_row` 順）に限定する。順序不問な GroupAgg / 非順序 HashJoin のみ完了順リタイアを許可する。
+2. **Stage B（N 段 L1 Micro-Buffer 自動分割、`L3` 統合）**: `stage == 0` に十分な SIMD 計算量があり `stage >= 1` に `kIrregular` ロードが存在するとき、タイルを L1 収容長 `B`（128 または 256 行）ごとに分割し、カット境界を跨ぐ最小生存集合だけを 64 B 整列 SoA マイクロバッファへ書き出す。同一規則の連鎖で `SIMD → mbuf_1 → AMAC(Join) → mbuf_2 → SIMD(残余式/ハッシュ再利用) → mbuf_3 → AMAC(GroupHT/RMW)` をクエリ形状固有コードゼロで合成する。
+3. **Stage C（K 段 AMAC リング合成、`L7` 統合、`L8a`/`G5` 整合）**: 不規則記憶サブパイプライン（衝突チェーン `kLoopWhile` を含む）を `SsaRegionKind::kLoopStateMachine`（リング深度 `R ∈ {8, 16, 32}`）へ降格する。各段境界 `S_j → S_{j+1}` の SSA 生存集合 `Live(S_j → S_{j+1})` を型別固定長 SoA スロット配列（`state[R], row[R], v0[R], ...`）として生成する。**`G5` ゲート（`scalar_stage` 側の不要 `alloca` 禁止）との整合を保つため、リング状態バッファは `L8a` ワーカー常駐スクラッチまたは明示タグ付き固定サイズリング領域に配置**する。各段末尾で次段アドレスの `kPrefetch(addr, locality=0)` を自動挿入し、`kLoopWhile` は「ヒット／終端で次段遷移、未終端で `next` をプリフェッチして同段維持」へ変換し、末尾で `active_slots == 0` までドレインする。
+4. **Stage D（`L26` 動的 Working-Set 切替）**: 入口で `ht_bytes` 対 `L3_per_core`・`num_groups` 対 L1/L2 閾値を判定し、L3 収容時は密直列版、超過時は `L25` AMAC 版へ切り替える（`Tier C0` は同一 `StageProgram` を通常ループで実行する）。
+
+#### `E21`: `DoubleRange` 格子・`KnownBits`・パス依存絞り込み
+
+`expression/lamb_facts.hpp` には既に `DoubleRange` と `KnownBits` が定義されているが、`1c44a2a1b` の `RunLatticeFoldPass`（`expression/lamb_ssa.cpp`）は `const_i` と `IntRange`（主に `kAdd`/`kSub`）のみを追跡している。`E21` ではスキャン ZoneMap と `NOT NULL` を `StageOpt`/`LambSSA` へ供給し、以下を統一契約とする。
+
+- `DoubleRange`（有限性・`lo/hi`・`may_be_nan`、必要に応じ `may_inf` 判定）と `KnownBits` を `RunLatticeFoldPass` の各演算へ接続し、`IntRange` も `Mul`/`And`/`LShr`/`ZExt`/`Select`/IV 境界へ拡張する。
+- 条件分岐・`Filter` 通過後の**パス依存絞り込み**では、合流点での値域を `Union`、`FactStrength` を `Meet` とし、`kGuarded` → `kProven` 昇格と `Estimate` からの証明導出を禁じる。
+- ブロック単位の 1 回ガードで `FiniteDouble` を証明できた区間だけループ内 FP オーバーフロー検査を除去する（`fast`/`reassoc`/`contract`/`nsz` は引き続き厳禁）。
+
+#### `L12`: `HighOp::kJoin` 連鎖セマンティクス
+
+`1c44a2a1b` の `HighProgram::BindPartitionChains`（`executor/detail/high_program.cpp`）は `HighOp::kJoin` を明示除外しており、検証器も `"kJoin cannot follow another L12 chain stage"` で拒否している。Scale-Up Phase 3 の `L12` 拡張では、以下を満たす場合に限り `HashJoin → HashJoin`（共通キー）および `HashJoin → GroupAgg/Distinct/Window` の区画連鎖を許可する。
+
+- 全参加ステージが互換な `HashSpec`（キー正規化・照合・NULL 規則・seed・区画数）を共有し、先行入力が `kReady` で封印済みであること。
+- 単一消費・全体出力順非要求・偏り区画の再分割／退避フォールバック（`kMemoryLimitExceeded`/`kNoSpace` 契約維持）を保存すること。
+- `R9` 拡張と組み合わせる場合も、結合通過中は `RowRef` で遅延運搬し最終段で `L25` AMAC 付き一括 Gather を行ってスナップショット・`LayoutGeneration`・NULL 補完行の無効参照契約を守る。
+
 ## 7. 正しさの規約
 
 パスは AGENTS.md 2.2 の 2 項（不完全な最適化の禁止）に従う。特に次を守る。

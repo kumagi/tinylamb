@@ -1,10 +1,10 @@
 # 77. LambIR 最適化規則と LLVM 生成契約
 
-[73 の実行契約](73-execution-contract.md)と [74 の設計](74-lambir.md)に対する実装規範。上流の `U1–U3`・基盤契約 `U4a–U4d` と LambIR の **127 原子規則**（2026-12-22 改訂: 既存 86 規則［2026-12-21 改訂の維持 38・分割 24・新規 24］＋末尾番号での新規追加 41）を 7 つの直交軸・6 フェーズ・**16 本の合成可能パス**で定義する。番号はテスト、証明、最適化ログで共有し、廃止・分割しても**再利用しない**（分割元の 10 親 ID は §4.0 で永久予約する）。各行の `実態` 列は [scripts/check_rule_reachability.py](../../scripts/check_rule_reachability.py)（`--check-doc`）と機械照合し、各行の変換・前提は採用に必要な条件を示す（`実SQL発火済` 以外は全条件の達成を宣言しない）。検証方法は [78](78-verification.md)、着手順と達成状況は [79](79-lambir-roadmap.md) に従う。
+[73 の実行契約](73-execution-contract.md)と [74 の設計](74-lambir.md)に対する実装規範。上流の `U1–U3`・基盤契約 `U4a–U4d` と LambIR の **134 原子規則**（2026-12-28 Scale-Up Phase 0 改訂: 2026-12-22 改訂の 127 規則［既存 86 規則（2026-12-21 改訂の維持 38・分割 24・新規 24）＋末尾番号での新規追加 41］＋末尾番号での新規追加 7［`E21, E22, K16, K17, L25, L26, M13`］）を 7 つの直交軸・6 フェーズ・**16 本の合成可能パス**で定義する。番号はテスト、証明、最適化ログで共有し、廃止・分割しても**再利用しない**（分割元の 10 親 ID は §4.0 で永久予約する）。各行の `実態` 列は [scripts/check_rule_reachability.py](../../scripts/check_rule_reachability.py)（`--check-doc`）と機械照合し、各行の変換・前提は採用に必要な条件を示す（`実SQL発火済` 以外は全条件の達成を宣言しない）。検証方法は [78](78-verification.md)、着手順と達成状況は [79](79-lambir-roadmap.md) に従う。
 
 > **記号の区別**:
 > - `Tier R / S / E / L` は同一 LambIR を操作する 4 つの観点（IR ビュー）であり、`M5` のコンパイル構成 `Tier A / B / C0 / D` とは別概念である。特に `Tier C0`（同一 `StageProgram` を `TileView` 上で実行するベクトル化 C++ 実行器）は `C` 群の規則 ID ではない（`C` 群は `C1–C14`）。
-> - 実行時再計画レベル `L0 / L1a / L1b / L2`（[74 §4.12](74-lambir.md)）はループ規則 `L1–L24` ではない。
+> - 実行時再計画レベル `L0 / L1a / L1b / L2`（[74 §4.12](74-lambir.md)）はループ規則 `L1–L26` ではない。
 
 ## 1. 一つの LambIR を四つの観点から操作する
 
@@ -78,7 +78,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 
 ## 3. 上流の前提と基盤契約（`U1–U3`, `U4a–U4d`）
 
-上流の `U1–U3` と基盤契約 `U4a–U4d` は LambIR の 127 原子規則とは別枠で管理する。
+上流の `U1–U3` と基盤契約 `U4a–U4d` は LambIR の 134 原子規則とは別枠で管理する。
 
 | ID | 責務 | 採用条件 |
 |---|---|---|
@@ -98,9 +98,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | ② `ShapeClass`（`C13`） | `DivClass`（`Zero/±1/Pow2±/U32Magic/S64Magic`）、`LikeShape`（`Exact/Prefix/Suffix/Contains/Affix/General/Invalid`）、`InTier`（`Empty/Inline1..4/Mask64/Bitset/SmallStr/Hash/General × has_null`）、`SliceLenClass`（`0/1..4/5..12/>12`）、`DecScale`（`layout, scale`） | 有限タグのみ含む | ループ内 `switch` と不要ヘルパ呼出を消去 |
 | ③ 閾値・数値域（`C8`+`C14`） | 比較閾値、除算逆数、`CASE` LUT 値、`LIKE`/`IN` 記述子、値域/有限性/指数窓/`ascii_only` | **正確な `[min,max]` は含めない**（`unchecked` ビット列のみ） | 入口 `O(1)` WP ガードで充足版 1＋一般版 1。`M8` で **最大 8 版/ステージ**（超過時は一般版） |
 
-## 4. 規則一覧（7 直交軸・127 原子規則）
+## 4. 規則一覧（7 直交軸・134 原子規則）
 
-各行は 1 つの単一責務の原子規則を表す（127 本の独立パスを意味せず、§5 の 6 フェーズ・**16 本の合成可能パス**として実装する）。全行に G4 の効果判定と §5 の失効処理を適用する。証明できない候補は採用しない。ガードは破壊的更新の前に評価し、再試行する範囲と未公開状態を明確にする。
+各行は 1 つの単一責務の原子規則を表す（134 本の独立パスを意味せず、§5 の 6 フェーズ・**16 本の合成可能パス**として実装する）。全行に G4 の効果判定と §5 の失効処理を適用する。証明できない候補は採用しない。ガードは破壊的更新の前に評価し、再試行する範囲と未公開状態を明確にする。
 
 **`実態` 列の定義**（[scripts/check_rule_reachability.py](../../scripts/check_rule_reachability.py) `--check-doc` と照合）:
 - `実SQL発火済`: [scripts/representative_sql_suite.sql](../../scripts/representative_sql_suite.sql) の実 SQL 実行で `Rules fired: lamb:<ID>=N`（`N > 0`）が確認済み（0 件なら `--check-doc` が FAIL）。
@@ -114,22 +114,23 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | 維持 | 38 | 旧 48 規則の ID を維持し、条件を精密化 |
 | 分割 | 24 | 旧 10 規則を単一責務の子 ID（`a–d`）へ分解 |
 | 新規（12-21） | 24 | 2026-12-21 改訂で各接頭辞の末尾番号から追加（ここまで既存 86 規則） |
-| 新規（12-22） | 41 | 2026-12-22 統合改訂で各接頭辞の末尾番号から追加（既存 ID の再利用 0） |
-| **合計** | **127** | 軸 1: 21 / 軸 2: 13 / 軸 3: 38 / 軸 4: 11 / 軸 5: 20 / 軸 6: 11 / 軸 7: 13 |
+| 新規（12-22） | 41 | 2026-12-22 統合改訂で各接頭辞の末尾番号から追加（既存 ID の再利用 0、計 127 規則） |
+| 新規（12-28） | 7 | 2026-12-28 Scale-Up Phase 0 改訂で末尾番号から追加（`E21, E22, K16, K17, L25, L26, M13`；既存 ID の再利用 0） |
+| **合計** | **134** | 軸 1: 21 / 軸 2: 13 / 軸 3: 42 / 軸 4: 11 / 軸 5: 22 / 軸 6: 11 / 軸 7: 14 |
 
-**実態集計（2026-12-26 `opt/unified-v3` Wave 7 gate `875d15fed` 時点、`check_rule_reachability.py --check-doc --strict-stale` 照合済み、127 原子規則）**: `実SQL発火済`: **9**（`C12, R1, R2, R3, R4a, R5, R7a, R7b, R11`；別途 `legacy_markers` に `L12_explain=4`, `stage_opt_fused=61`, `stage_opt_in_range=1`, `stage_opt_unchecked=3`, `jit_group_agg=356`, `lamb_agg_fused=258`（`--jit-dump-dir` なし時は `141`）, `lamb_dict_jit=334`（同 `314`）, `lamb_for_jit=570` 等） / `部分`: **118** / `未接続`: **0** / `未着手`: **0**。`check_wiring.py --strict-stale --phase 5`: **0 allowlisted**（21 headers / 1,189 symbols）。
+**実態集計（2026-12-28 `opt/unified-v3` `1c44a2a1b` Scale-Up Phase 0 仕様確定時点、134 原子規則）**: `実SQL発火済`: **9**（`C12, R1, R2, R3, R4a, R5, R7a, R7b, R11`；別途 `legacy_markers` は `875d15fed` 計測値［`1c44a2a1b` では `check_rule_reachability.py --binary` 未再実行］: `L12_explain=4`, `stage_opt_fused=61`, `stage_opt_in_range=1`, `stage_opt_unchecked=3`, `jit_group_agg=356`, `lamb_agg_fused=258`（`--jit-dump-dir` なし時は `141`）, `lamb_dict_jit=334`（同 `314`）, `lamb_for_jit=570` 等） / `部分`: **118** / `未接続`: **0** / `未着手`: **7**（`E21, E22, K16, K17, L25, L26, M13`；仕様先行）。`check_wiring.py --strict-stale --phase 5`: **0 allowlisted**（21 headers / 1,199 symbols）。`1c44a2a1b` 実コード監査で確認された未発火・未接続の主な残課題は `BeginAmac`/`kLoopStateMachine` 本番呼出 0、`RunMicroBufferPass` 明示無効化、`SsaRegionKind::kLoopRun` 本番生成 0、`TinylambBc*` が `TinylambBcExactAddBits` のみ接続、`HighProgram::BindPartitionChains` の `HighOp::kJoin` 除外、`PlanMultiConsumerFanout` の統計集計のみ接続、`is_volatile=true`/`deref_bytes=0` の残存である。
 
 ### 4.0 接頭辞別 ID 索引と分割済み親 ID（永久予約）
 
-| 接頭辞 | 件数（維持 / 分割 / 12-21新規 / 12-22新規） | 原子規則 ID |
+| 接頭辞 | 件数（維持 / 分割 / 12-21新規 / 12-22新規 / 12-28新規） | 原子規則 ID |
 |:---:|---:|---|
-| `R` | 26（7 / 11 / 2 / 6） | `R1, R2, R3, R4a, R4b, R5, R6a, R6b, R7a, R7b, R7c, R7d, R8a, R8b, R8c, R8d, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18` |
-| `C` | 14（6 / 0 / 2 / 6） | `C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14` |
-| `E` | 22（5 / 4 / 6 / 7） | `E1, E2a, E2b, E3, E4, E5, E6, E7a, E7b, E8, E9, E10, E11, E12, E13, E14, E15, E16, E17, E18, E19, E20` |
-| `S` | 10（5 / 0 / 1 / 4） | `S1, S2, S3, S4, S5, S6, S7, S8, S9, S10` |
-| `K` | 17（5 / 4 / 4 / 4） | `K1a, K1b, K2, K3, K4, K5a, K5b, K6, K7, K8, K9, K10, K11, K12, K13, K14, K15` |
-| `L` | 26（6 / 4 / 6 / 10） | `L1, L2, L3, L4, L5a, L5b, L6, L7, L8a, L8b, L9, L10, L11, L12, L13, L14, L15, L16, L17, L18, L19, L20, L21, L22, L23, L24` |
-| `M` | 12（5 / 0 / 3 / 4） | `M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12` |
+| `R` | 26（7 / 11 / 2 / 6 / 0） | `R1, R2, R3, R4a, R4b, R5, R6a, R6b, R7a, R7b, R7c, R7d, R8a, R8b, R8c, R8d, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18` |
+| `C` | 14（6 / 0 / 2 / 6 / 0） | `C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14` |
+| `E` | 24（5 / 4 / 6 / 7 / 2） | `E1, E2a, E2b, E3, E4, E5, E6, E7a, E7b, E8, E9, E10, E11, E12, E13, E14, E15, E16, E17, E18, E19, E20, E21, E22` |
+| `S` | 10（5 / 0 / 1 / 4 / 0） | `S1, S2, S3, S4, S5, S6, S7, S8, S9, S10` |
+| `K` | 19（5 / 4 / 4 / 4 / 2） | `K1a, K1b, K2, K3, K4, K5a, K5b, K6, K7, K8, K9, K10, K11, K12, K13, K14, K15, K16, K17` |
+| `L` | 28（6 / 4 / 6 / 10 / 2） | `L1, L2, L3, L4, L5a, L5b, L6, L7, L8a, L8b, L9, L10, L11, L12, L13, L14, L15, L16, L17, L18, L19, L20, L21, L22, L23, L24, L25, L26` |
+| `M` | 13（5 / 0 / 3 / 4 / 1） | `M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13` |
 
 以下の 10 親 ID は単独の原子規則としては退役し、子規則群を指す履歴上の総称（umbrella ID）として**永久予約**する。新しい別規則に割り当ててはならない。
 
@@ -171,7 +172,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `R4a` | 分割 | `EmptyAndSingletonFold` | P1 | 実SQL発火済 | G3 の確定上限 `upper_bound == 0` で空枝を畳み、`≤ 1` の Order・TopN・Distinct の省略および GroupAgg のグループ化・ハッシュ省略を行う（Wave F `71423d8f` / `ba1d1253`: `OocSingletonReduceSink` で単一 `kReduce` 接続済み、`EXPLAIN` は `input_rows=` 出力）。 | `upper_bound == 0` では、非グループ全体集約と空グループ集合 `()` を含む `GROUPING SETS`（`ROLLUP`/`CUBE`）は 1 行を返すため空へ畳まない。`LEFT`/`RIGHT`/`FULL` の空側は保存側の NULL 補完を維持し、`ANTI` の右空は左入力をそのまま保持する。`upper_bound ≤ 1` では、Order・TopN は `OFFSET == 0`（TopN はさらに `LIMIT > 0` かつ `WITH TIES` なし）を要求し、GroupAgg は集約評価・最終化（`COUNT(NULL) = 0`、`HAVING`、空入力の全体集約等）を保持してグループ化・ハッシュのみ省く。エラーを持ち得る入力の消費省略は G4 で禁止し、推定行数は使わない。 |
 | `R6a` | 分割 | `SetDemandToSemi` | P1 | 部分（P2完遂） | 下流が `Set` 需要で右側生存値が不要（または左キーで一意決定）なら `Inner → Semi` に縮約する。 | `DISTINCT` でも右側生存値が異なり得る場合は不可。残余後の全生存値が決まり復元可能な場合に限り、残余述語のエラーを保存する。 |
 | `R6b` | 分割 | `DomainCardinalityNarrow` | P1 | 部分（P2完遂） | ① ビルド一意（PK または `Finalize` 時 `Guard`）なら結合を `Subset(1:0..1)` へ降格する。② 片側列のみ生存なら一致件数を `Weighted` で後続集約へ運ぶ。 | 重み積と集約の溢れ、外部結合の補完行を検査する。`ExactF64Sum` では `x * w` を `double` で先に丸めず厳密に加算する。 |
-| `R7a` | 分割 | `JoinRuntimeFilterPlan` | P1 | 実SQL発火済（P1拡張） | 結合 RF・RPT・退避時 Split-Block Bloom の `rf.build`/`merge`/`apply` を単一計画化する（`Inner`/`Semi`/方向付き `Anti`）。Wave F（`07c0d7d3`, `98a45ab2`, `ec16b20c`）で `TableStatistics` の `est_ndv` による Bloom サイズ決定および拡張型（`kDouble`, `kBytes`, `kTimestamp`, `kDatetime`, `kInterval`, `kTime`; `kNumeric` 除外）の走査・シンク対応を有効化済み（`allow_extended_key_types = true`）。Phase 0 で `RptGraph{Node,Edge}` の `est_ndv` 配線・ROI ゲート・`EnableDynamicBypass` を接続済み（`HashBuild` 相乗り・重み付き木は Phase 1）。 | 偽陰性ゼロ。未完区画・飽和時は公開を停止する。通常 `Anti` の NULL 行を誤棄却しない。`kDouble` は Bloom のみ（`-0.0 → +0.0`、`NaN` 通過、`MinMax` なし）。 |
+| `R7a` | 分割 | `JoinRuntimeFilterPlan` | P1 | 実SQL発火済（Scale-Up P3: 複数 Join Build 側 RF の選択率順走査段融合） | 結合 RF・RPT・退避時 Split-Block Bloom の `rf.build`/`merge`/`apply` を単一計画化する（`Inner`/`Semi`/方向付き `Anti`）。Wave F（`07c0d7d3`, `98a45ab2`, `ec16b20c`）で `TableStatistics` の `est_ndv` による Bloom サイズ決定および拡張型（`kDouble`, `kBytes`, `kTimestamp`, `kDatetime`, `kInterval`, `kTime`; `kNumeric` 除外）の走査・シンク対応を有効化済み（`allow_extended_key_types = true`）。Phase 0 で `RptGraph{Node,Edge}` の `est_ndv` 配線・ROI ゲート・`EnableDynamicBypass` を接続済み（複数 Join RF の選択率順融合は Scale-Up Phase 3）。 | 偽陰性ゼロ。未完区画・飽和時は公開を停止する。通常 `Anti` の NULL 行を誤棄却しない。`kDouble` は Bloom のみ（`-0.0 → +0.0`、`NaN` 通過、`MinMax` なし）。 |
 | `R7b` | 分割 | `LimitAndRankPushdown` | P1 | 実SQL発火済 | `LIMIT + OFFSET`（DAG 全読者の最大値）を Sort・`UNION ALL`・Window 順位へ伝播する。`EXPLAIN` は `R7b=` を出力する（`dba9aa16`）。 | `WITH TIES`・同順位の欠落・エラー隠蔽を禁じる。共有 CTE は全読者が確定した場合のみ。加算の飽和時は適用しない。 |
 | `R7c` | 分割 | `TopNFencePushdown` | P1 | 部分（P4拡張） | TopN の暫定 K 番目閾値を動的 `rf.apply` としてスキャン・ZoneMap・射影へ送る。 | 照合・`NULLS FIRST/LAST`・同順位を保存する（`WITH TIES` は**棄却条件**を厳密不等号とし、保持条件は非厳密 — 例: `ASC` なら `<= fence` を保持し `> fence` のみ棄却）。先行エラーを隠し得る列には適用しない。 |
 | `R7d` | 分割 | `GroupByLimitStop` | P1 | 部分（P4拡張） | `ORDER BY`・HAVING のない `GROUP BY ... LIMIT K` で K 群到達後に新規キー受付を停止する。 | 既存 K 群の更新は最後まで継続する。破棄群の集約エラー（`SUM` 溢れ等）が観測され得る場合は不可。`DOUBLE` の有限入力だけでは和の安全を証明できない。 |
@@ -199,13 +200,13 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `C7` | 新規 | `DictCodeJoinAndRemap` | P2 | 部分（P3実装済・カウンタ未配線） | 同一辞書・同一照合ならコードを直接比較する。異なる小辞書やビルド側 HT には `Dict(d)` スコープで `code → (bucket_head / target_code / miss)` 変換表を 1 回構築する。 | 照合で複数項目が同値になる場合、NULL、重複チェーン、辞書寿命、`dict_size << rows` の費用条件を確認する。 |
 | `C8` | 新規 | `DerivedFramePrecompute` | P2 | 部分（P1拡張） | `kFrameSlot` から `Query` スコープで補助値（除算逆数 `{mul, shift, sign}`、`StringSlice` 8 B ヘッダ、コンパイル済み `LIKE`/Regex/`IN` 記述子、`DATE` 単位、再スケール済み `Decimal`）を生成する。 | コードキーを増やさず再束縛ごとに再計算する。空入力や未選択腕で不正パターン等の SQL エラーを先行発火させない（`err_tag` をフレームに保持し遅延観測）。 |
 | `C9` | 新規 | `NullBitmapWordLift` | P3 | 部分（P0最小・P1完遂） | NULL 厳格な部分グラフを `Word64` 平面へ昇格し、`u64` レジスタ累積で 64 行 1 ストアにする。全非 NULL は書込 0（`null_bm == nullptr`）とし、`bm.scan` ループと毎行 NULL RMW を全廃する。 | 非 NULL 厳格演算（`IS NULL`・`COALESCE`・`AND`/`OR`・`IFERROR` 等）は境界で分離する。末尾語の無効ビットをマスクする。 |
-| `C10` | 新規 | `RunAlignedIntersection` | P2 | 部分（W7カウンタ配線済・`c10_run_aligned_{batches,runs}`） | 複数の `Rle`/`Const` 列を共通細分し、`Weighted` ドメインのまま後段へ渡す（Wave 7 `pipeline_ir.cpp`: `c10_run_aligned_{batches,runs}` 及び `Rules fired: lamb:C10` 配線済；標準スイートでは 0 件）。 | 平均 run 長 `< 4` は `Flat` へ戻す。`ExactF64Sum` は `x * w` の先行丸めをせず厳密重み加算し、整数和は `Int128` 溢れを検査する。 |
+| `C10` | 新規 | `RunAlignedIntersection` | P2 | 部分（W7カウンタ配線済・`c10_run_aligned_{batches,runs}`；`SsaRegionKind::kLoopRun` は本番生成 0・Scale-Up P4 接続） | 複数の `Rle`/`Const` 列を共通細分し、`Weighted` ドメインのまま後段へ渡す（Wave 7 `pipeline_ir.cpp`: `c10_run_aligned_{batches,runs}` 及び `Rules fired: lamb:C10` 配線済；標準スイートでは 0 件。`1c44a2a1b` では `LambSSA` の `kLoopRun` は `RunLicmPass`/`lamb_ssa_codegen.cpp` 側のみで本番生成 0 件、Scale-Up Phase 4 で `Rle` 読出しへ接続）。 | 平均 run 長 `< 4` は `Flat` へ戻す。`ExactF64Sum` は `x * w` の先行丸めをせず厳密重み加算し、整数和は `Int128` 溢れを検査する。 |
 | `C11` | 新規 | `ProductDictAndDictGroupBy` | P2 | 部分（P3 1/2キー実装済・カウンタ未配線） | `∏(card(D_i) + has_null_i) ≤ B_lut` のとき複数辞書列を合成コード化し、多列 LUT またはハッシュなし `DenseArray` 集約へ渡す。 | 照合同値（`und:ci`）の縮約、NULL 専用コード、積の溢れ検査、範囲外コード拒否（`kCorrupt`）を行う。 |
 | `C12` | 新規 | `EncodingPreservingTransfer` | P2 | 実SQL発火済（W7カウンタ配線・`c12_encoded_transfer_cols`） | `Const`/`Dict`/`Rle` を `TileView` 演算子間で `Flat` 化せず保持して受け渡す（Wave 7 `pipeline_ir.cpp`/`pipeline_ops.cpp`: `c12_encoded_transfer_cols` 及び `Rules fired: lamb:C12` 配線済、代表スイートで 102 回発火確認）。 | 借用寿命を `BufferPin` で管理し、退避前に所有化する。`dict_size > rows` 等で不利な場合は `Flat` へ解除する。 |
 | `C13` | 新規 | `FrameSlotShapeClassify` | P2 | 部分（W1実装済・カウンタ未配線） | `kFrameSlot` の有限 `ShapeClass` タグ（`DivClass`/`LikeShape`/`InTier`/`SliceLenClass`/`DecScale`、§3）を IR・G2・JIT キャッシュキーへ昇格し、ループ内 `switch` と不要ヘルパ呼出を消去する。 | 正確な値・閾値・`[min, max]` はキーに混ぜない。P2 最先頭で確定し、版数上限を `M8`（最大 8 版/ステージ）で管理する。 |
 | `C14` | 新規 | `WeakestPrecondGuardInject` | P3 | 部分（W1実装済・カウンタ未配線） | 検査除去・高速経路の後方最弱事前条件（WP）を導出し、ブロック/タイル入口の `O(1)` ビットマスク検査へ集約する（充足版 1＋一般版 1）。 | 厳密要約（`Proven`/`Guard`、ZoneMap 等）のみ使用し、`Estimate` は厳禁。`[min, max]` は JIT キーに含めず `unchecked` ビット列のみ含める。 |
 
-### 4.3 軸 3 — Algebraic, Type & Representation Lowering（どの代数形・物理幅・構造で表すか・38 規則）
+### 4.3 軸 3 — Algebraic, Type & Representation Lowering（どの代数形・物理幅・構造で表すか・42 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
@@ -215,7 +216,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `E4` | 維持 | `NarrowAndStrengthReduce` | P3 | 部分（P0一部・P1完遂） | G2 値域で整数演算を `i8/i16/i32` へ狭幅化する。範囲判定 `(u)(x - lo) <= (hi - lo)`、定数/`C8` 除算・剰余の `mulhi`、`2^k` シフト、数学 intrinsic（`sqrt`/`floor`/`ceil`/`trunc`/`round` 等）へ簡約する。 | 符号拡張、負数の丸め、ゼロ除算、`INT64_MIN / -1`、`lo > hi`、暦境界、中間幅の溢れを確認する。`DOUBLE` の FMA 融合（`contract`）は禁止する。 |
 | `E5` | 維持 | `SelectiveConstSpecialize` | P3 | 部分（P1完遂） | 命令選択が変わる定数（シフト幅、短い固定長比較、`SUBSTR` 固定位置、除数 `2^k`、`DATE_TRUNC` 単位、小 `IN` 要素数）だけを予算内で `kImm` 特化する。 | 通常の比較閾値は `kFrameSlot` のまま読む。特化値は鍵またはガードに含め、版数・コード量上限を `M8` で管理する。 |
 | `E6` | 維持 | `MaskedGvnAndDce` | P3 | 部分（P0修正・P1完遂） | ステージ全体（フィルタ・射影・キー・ハッシュ・集約引数）で値番号付け（GVN）による共通式統合と効果考慮 DCE を行う。物理配置は `C2`/`C6` に委譲する（P3 内で 2 回実行）。 | 型、照合、ドメイン、状態版、`ErrorRegime`、`eq_group`、定義マスクを照合する。共有元が全利用を支配し、失敗し得る式の評価域を広げない。 |
-| `E7a` | 分割 | `CaseToLut` | P2 | 部分（P1/P3完遂） | 狭い整数・辞書コード上の単純 `CASE` を定数表引き（または `pshufb`/`tbl`）へ変換する。 | 未選択腕の例外・副作用がないこと。`ELSE` と `NULL` を別スロットで保持する。 |
+| `E7a` | 分割 | `CaseToLut` | P2 | 部分（P1/P3完遂；定数文字列 `CASE` の `TinylambLiteralSlice` 毎行呼出は Scale-Up P2 `kConstSliceLut` で解消） | 狭い整数・辞書コード上の単純 `CASE` を定数表引き（または `pshufb`/`tbl`）へ変換する（`1c44a2a1b` の `expression/jit_scalar.cpp` に残る定数文字列 `CASE`/`IF` の `TinylambLiteralSlice` 呼出はレジスタ即値 `kConstSliceLut` へ置換予定）。 | 未選択腕の例外・副作用がないこと。`ELSE` と `NULL` を別スロットで保持する。 |
 | `E7b` | 分割 | `AffineAggFactor` | P2 | 部分（ng=0接続済） | `SUM(a * x + c)` を `a * SUM(x) + c * COUNT(x)` へ分解する（Phase 2 で `OocGroupAggSink::TryRunUngroupedFactoredAggs` の非グループ化 `INT64` `SUM`/`AVG`・`kPartial` に `TryFactorAffineSum`/`FinalizeAffineSum` 経由で接続済み、`[affine_sum_batches=N]`。`ng > 0` および `ForBp` の `base + code` は残課題）。 | 整数・固定小数点のみ（`DOUBLE` は丸めが変わるため禁止）。行式 `a * x + c` の非溢れ・NULL・空群を確認し、`Int128` 以上で合成して最後に 1 回だけ範囲検査する。`SUM(x)` の先行最終化は禁止。 |
 | `E8` | 新規 | `FrameConstEquivClass` | P2 | 部分（P0接続・カウンタ未配線） | 束縛時に同一 `(type, raw_bits, collation, scale)` の `kFrameSlot` に同じ `eq_group` を付与し、`E6` の CSE を可能にする。 | `-0.0` と `+0.0`、`NaN` ペイロード、数値スケールを区別する。再束縛で同値関係が分裂したら別キーまたは非共有版を使う。 |
 | `E9` | 新規 | `InSetPhysicalLower` | P2 | 部分（P3完遂） | 定数 `IN` を集合特性で段階化する（`0/1` 比較、`2..4` 分岐なし比較、`span < 64` 単一 `u64` マスク、`span ≤ 65536` 密ビットセット、小文字列 8 B 接頭辞、大規模は凍結オープンアドレス表）。 | 集合内 `NULL` 有無フラグを分離し `NOT IN` の 3VL を保存する。照合、`-0.0`/`NaN`、`INT64`/`DOUBLE` 混合に注意する。 |
@@ -229,9 +230,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `K3` | 維持 | `AggStateAlgebra` | P3 | 部分（INT64・P2完遂） | G6 と `E6` 後の SSA ID（計算式含む）から Reduce 内で `SUM`/`AVG`/`COUNT`・モーメントの `StateBindings` を共有し、`COUNT(non_null)` を `COUNT(*)` へ簡約する。 | 引数、`FILTER`、`DISTINCT`、順序、NULL、精度、重みを一致させる。`SUM` の `INT64` 範囲検査と `AVG` の 1 回丸めは最終化で独立に行う。 |
 | `K4` | 維持 | `StateLayoutAndSentinel` | P3 | 部分（P2接続済） | 一律 24 B `JitGroupAggSlot` を廃止し、集約種別ごとの可変狭幅パック配置（`AggStateLayout`、`ef62c5bc` で導入＋Phase 2 Slice B で 64 bit 以下のヘッダを 1 語 8 B へ統合）・単位元初期化・静的型での `tags` 毎行書込除去を行う。 | 空群判定、浮動小数の初値、`±0.0`、`NaN`、更新・結合・退避・復元のレイアウト互換（既存の `tag 5` と `pending` の意味を含む）を保存する。 |
 | `K5a` | 分割 | `HierarchicalIntAccum` | P3 | 部分（P2完遂） | `SUM(INT64)` のタイル内部分和を G2 値域または `sadd` ガード付き `i64`/`i32` で累積し、タイル末に `Int128` 状態へ 1 回加算する。 | 重み積と全接頭和の非溢れを証明するか、溢れ検出時に未公開タイルを `Int128` で再実行する。末尾だけの拡幅は不可。 |
-| `K5b` | 分割 | `ExactF64RegWindow` | P3 | 部分（P0接続・P2完遂） | `SUM`/`AVG(DOUBLE)` で固定指数窓 `[w0, w0+1]`（64-bit 指数幅）の 3-limb `<W x i64>` レジスタ累積器を置き、窓内正規数と `±0.0` を分岐なし累積してタイル末に `ExactF64Sum` へ 1 回反映する。窓外レーンのみ `TryAddBits` へ送る。 | タイル長 `≤ 1,024`（`1024 × 2^52 = 2^62 < INT64_MAX` で溢れ不能）。`kSeen` と `kNonNegativeZero` を別ビットで保持し、`-0.0`・`NaN`・`±Inf`・非正規数をビット厳密に保存する。`fast`/`reassoc`/`contract` 禁止。 |
+| `K5b` | 分割 | `ExactF64RegWindow` | P3 | 部分（`TinylambBcExactAddBits` のみ接続；`TinylambBcExactAddWindow3` 本番呼出 0・多鎖 ILP / 非離脱 SIMD `TwoSum` は Scale-Up P2） | `SUM`/`AVG(DOUBLE)` で固定指数窓 `[w0, w0+1]`（64-bit 指数幅）の 3-limb `<W x i64>` レジスタ累積器を置き、窓内正規数と `±0.0` を分岐なし累積してタイル末に `ExactF64Sum` へ 1 回反映する。窓外レーンのみ `TryAddBits` へ送る（`1c44a2a1b` では `jit_agg.cpp` の `RegisterAggExactSpecs` が `TinylambBcExactAddBits` のみ接続し、`TinylambBcExactAddWindow3` は本番未接続；Scale-Up Phase 2 で 2〜4 独立鎖 ILP と丸めレーン限定インライン昇格を導入）。 | タイル長 `≤ 1,024`（`1024 × 2^52 = 2^62 < INT64_MAX` で溢れ不能）。`kSeen` と `kNonNegativeZero` を別ビットで保持し、`-0.0`・`NaN`・`±Inf`・非正規数をビット厳密に保存する。`fast`/`reassoc`/`contract` 禁止。 |
 | `K6` | 維持 | `WindowKernelSelect` | P3 | 部分（P4完遂） | 累積・逆更新スライディング・Two-Stack（DABA）・Segment Tree・SIMD 境界マスク・再集約、および単一巨大区画の並列レンジ評価を選ぶ。 | `ROWS`/`RANGE`/`GROUPS`、同順位、`EXCLUDE` を保存する。特殊値の有無だけを記録する `ExactF64Sum` は個数管理なしに逆更新しない。 |
-| `K7` | 維持 | `HashAndRfDedup` | P3 | 部分（P2完遂） | 同一 `HashSpec`（キー正規化・照合・NULL・関数・seed）のハッシュを `rf.apply`・区画化・`ht.probe`・`agg.upsert`・再分割間で共有する。 | `HashSpec` が異なれば共有不可。`Semi` の探索省略は全キー・残余なしの正確な存在判定（非近似）に限る。通常 `Anti` の NULL 行を誤棄却しない。 |
+| `K7` | 維持 | `HashAndRfDedup` | P3 | 部分（P2完遂；`BuildFusedGroupAggSsa` 等の演算子横断ハッシュ再利用は Scale-Up P1） | 同一 `HashSpec`（キー正規化・照合・NULL・関数・seed）のハッシュを `rf.apply`・区画化・`ht.probe`・`agg.upsert`・再分割間で共有する（`1c44a2a1b` では `jit_scalar.cpp` の `BuildFusedGroupAggSsa` 等が探索済みキーを再ハッシュしており、Scale-Up Phase 1 で `LambFacts` 経由の演算子横断伝播を接続）。 | `HashSpec` が異なれば共有不可。`Semi` の探索省略は全キー・残余なしの正確な存在判定（非近似）に限る。通常 `Anti` の NULL 行を誤棄却しない。 |
 | `K8` | 新規 | `SurrogateDimId` | P1 | 部分（CompactState接続済・P2吸収） | 結合ビルド側の低 NDV な `GROUP BY` 列を `Finalize` 時に `[0, D)` の密 ID（`u8/u16/u32`）へ写像し、バッチ副経路で渡す（Wave F.2 `1ec0eba3`–`15af0035`, `c76f94bf`）。Phase 2 で `59ca58dc` の非 compact 制限（`WillTryCompactMode()`）を撤去し、`TryConsumeCompactChunk` が `batch_ids[r] -> surrogate_slot_to_gid_[id] -> compact_gids_[idx]` へ直接写像して通常の列指向/JIT `apply_aggregates` へ流す（`TryWireGroupJoinFuse` とは排他、退避・`DemoteCompactToAggTable`・`Finalize` 冒頭で解放、`[surrogate_dim_rows=N]`）。 | `LEFT`/`FULL` の NULL 補完用に専用 ID `D` を予約する。列別照合・重複・L2 予算を検査する（`CompactState`・`lamb_agg`・`lamb_group_jit` を置き換えない）。 |
 | `K9` | 新規 | `MaskedAggNormalize` | P2 | 部分（ng=0接続済） | `SUM(CASE WHEN p THEN x ELSE 0 END)` / `COUNT(CASE WHEN p THEN 1 END)` / `COUNTIF(p)` / `agg(x) FILTER (WHERE p)` を遷移の `active_mask = m & is_true(p)` へ統一する（Phase 2 で `OocGroupAggSink` の非グループ化 `SUM`/`AVG`/`COUNT`/`COUNTIF` に `TryExtractConditionalAggMask` + `SelectStageRows` + `CombineConditionalAggResult` 経由で接続済み、`expression/rewrite.cpp` が畳み込む `IS [NOT] TRUE/FALSE/NULL` も対応、`[cond_agg_batches=N]`。`ng > 0`・`FILTER (WHERE p)` は残課題）。 | 全行 `p = false` でも `SUM(CASE ... ELSE 0 END)` は `0`（非 NULL）、`FILTER` は `NULL` となる差を `zero_on_false` フラグで厳密に区別する。空群、`x` の NULL、`ELSE` 側エラーを保存する。 |
 | `K10` | 新規 | `MultiDistinctAggFuse` | P3 | 部分（P4完遂） | 同一キー上の複数 `DISTINCT` 集約（狭値域はビットセット/密配列）を単一走査の共有区画・タグ付き重複排除へ統合する。 | NULL 除外、非 `DISTINCT` 集約との多重度分離、OOC 退避時の区画互換を保存する。 |
@@ -247,6 +248,10 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `K13` | 新規 | `MultiAggAndTieredExactF64` | P3 | 部分（P2接続済） | 任意 `N` 混在 SIMD 集約（`ctpop` `COUNT`）、`±0.0` インライン、適応 `w0`（2/3-limb）、窓外レーンのみ `miss_buf`、低 NDV インライン 3-limb、高 NDV `TwoSum`+`miss_buf` を構成する。 | `ExactF64Sum` ビット厳密（`±0.0`・`NaN`・`±Inf`・非正規数・相殺）と `Int128` 整数和を維持する。fast-math 厳禁。 |
 | `K14` | 新規 | `UnifiedSimdHashSpec` | P3 | 部分（P2接続済） | 単一 `HashSpec`（互いに素な bucket/radix/salt ビット）、SIMD `<W x i64>`、`wyhash`/`rapidhash`（1 B `Fnv1a64` 廃止済、`74d9131b`）、SIMD Split-Block Bloom、OOC ハッシュ保持へ統一する。 | AVX2/AVX-512/NEON/スカラーで**同一ハッシュ値**を返す。`±0.0`・`NaN`・NULL・照合正規化を統一する。 |
 | `K15` | 新規 | `CompiledSortAndTopNKernel` | P3 | 部分（カウンタ未配線・P4 JIT契約/カーネル実装済） | JIT `key.norm`（列/行・`out_diff_mask` 付）＋タイブレーク比較器（`CompareSortRows`）、インライン `topn.fence`（`FilterTopNFenceColumns`）および `Tier C0` 同値参照を `CompileSortStage` として生成する（`4P-5` で `ExternalSorter`/`OocSortSink` へ接続）。 | `ASC`/`DESC`・`NULLS FIRST/LAST`・`nullable` タグ省略・照合（v1 `kNone`）・`WITH TIES`・切詰め接頭辞および組込 NUL の完全比較・OOC 外部マージ互換を保存する。 |
+| `E21` | 新規（12-28） | `DoubleRangeAndZoneMapLattice` | P3 | 未着手（Scale-Up Phase 2） | スキャン ZoneMap と `NOT NULL` を `StageOpt`/`LambSSA` へ供給し、`expression/lamb_facts.hpp` 既存の `DoubleRange`（有限性・`may_be_nan`）と `KnownBits` を `RunLatticeFoldPass` へ配線してパス依存絞り込みを行う。`IntRange` も `Mul`/`And`/`LShr`/`ZExt`/`Select`/IV 境界へ拡張し、ブロック入口の 1 回ガードで有限性を証明した区間からループ内 FP オーバーフロー検査を除去する。 | `kGuarded` → `kProven` 昇格と `Estimate` 使用を禁止する。`NaN`/`±Inf`/`±0.0`/丸めを保守的に扱い、`fast`/`reassoc`/`contract`/`nsz` を付与しない。 |
+| `E22` | 新規（12-28） | `StructuredLoopUnswitchAndDeadRegion` | P3 | 未着手（Scale-Up Phase 1） | `LambSSA` 上で定数比較畳み込み、デッド `kIf` 平坦化、空 `kLoop` 除去、ループ不変条件の `kLoop` 外側への構造化アンスイッチ、`C13` 定数除数特化（`MOD` 等）、および `ReplaceAllUses` の `O(1)` use-list RAUW 化を実施する。 | ガード外出しで空入力時の先行エラーや副作用を発火させない（`S8`/`G4` 遵守）。不変条件の展開は予算付き 1-shot とし縮小反復に混ぜない。 |
+| `K16` | 新規（12-28） | `SparseTouchedSoaCommit` | P3 | 未着手（Scale-Up Phase 2） | Mid-NDV Dense SoA タイル集約で毎タイル全 `num_groups` ゼロ初期化・全コミットを廃止し、`touched_bm[]`/`touched_list[]` による `O(min(N_tile, G))` の疎初期化・疎コミットと単一 `gids[]` パスへ置換する。 | `touched` 記録の重複・漏れを排除し、未公開タイルのエラー・中断ロールバック時に全変更済みスロットのみを破棄・再初期化する。 |
+| `K17` | 新規（12-28） | `MonomorphicProbeKernelSpecialize` | P3 | 未着手（Scale-Up Phase 1） | `JitHtProbeStage`（`kTupleComposite`/`kStarStepDirect` 等）の動的 `num_keys` ループと不変フラグ（`code_bytes`, `has_remap`, `active_in`, `row_map`, `key_nulls`, `invert_anti`, `out_build`）をスキーマ/nullability から特殊化コンパイルし、ループ内分岐とキー二重計算を除去する。 | 版数上限を `M8` で管理し、特殊化条件に当てはまらない入力には一般版/`Tier C0` を保持する。`K1b` の同値性と 3VL を保存する。 |
 
 ### 4.4 軸 4 — Control, Mask & Speculation（順序・分岐/マスク・エラー確定・11 規則）
 
@@ -264,30 +269,32 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `S9` | 新規 | `TwoLevelShortCircuit` | P3 | 部分（W7実装済・`s9_short_circuit`） | 重い RHS に対し、外側 `Word64` 粗粒度スキップ（`rhs_mask_word != 0`）＋内側 `Vec<W>` マスク評価（極疎時は `cttz`）の 2 段短絡を行う（Wave 7 `pipeline_ops.cpp`: `FilterOp` の `s9_lhs_stage` 2 段短絡＋`ProjectOp::ProcessTile` の `HasCallGuard`、`Pipeline:` に `s9_short_circuit` 出力）。 | 無効レーンでの罠・例外・外部呼出を禁止し、3VL（`AND` は `TRUE/NULL`、`OR` は `FALSE/NULL`）の要求マスクを保存する。 |
 | `S10` | 新規 | `AdaptivePredClusterOrder` | P3/L0 | 部分（W7実装済・`s10_adaptive`） | 定期的な `popcnt` 観測により、述語/RF クラスタ順と `Bitmask ↔ RowList` を再コンパイルなしで切り替える（L0 適応；Wave 7 `pipeline_ops.cpp`: ワーカー局所 `AdaptiveClusterState`、`MaybeReorderAdaptiveClusters`/`UpdateAdaptiveMaskRepr`/`TryApplyFlatInt64Bitmask` 実装済、`Pipeline:` に `s10_adaptive` 出力）。 | G4 で相互交換可能・無例外（`Total`）と証明されたクラスタ間のみ対象とする。共有カタログやキャッシュ済み IR へ書き戻さない。 |
 
-### 4.5 軸 5 — Loop Structure & Schedule（融合・分割・反復階層・MLP・20 規則）
+### 4.5 軸 5 — Loop Structure & Schedule（融合・分割・反復階層・MLP・22 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
 | `R5` | 維持 | `PhysicalPropsExploit` | P1 | 実SQL発火済 | 順序・一意性・区画を伝播し、隣接 `DISTINCT`・増分ソート・`StreamAgg`・再区画省略を選ぶ。 | キー接頭辞、方向、NULL 順、照合、同順位、単射性、区画数・`HashSpec`・所有範囲を照合する。局所順序を全体順序へ昇格しない。 |
-| `L1` | 維持 | `VerticalFusion` | P4 | 部分（P2完遂） | `DomainKind` に従い、同一パイプライン内の `Source → RF → Filter → Map → Probe(Subset) → Sink.Consume` を極大融合する。 | 状態公開・待機・ドメイン変更・再開位置・`ErrorBarrier` を消さない。 |
-| `L2` | 維持 | `HorizontalFanoutFusion` | P4 | 部分（W4 `FanoutPipelineSink` A5 接続済・カウンタ未配線） | 同一ドメインの複数出力・複数集約引数・複数消費者を `L1` と共通の融合 DAG に統合する（Wave 4 で `FanoutPipelineSink` による多消費者 DAG 融合を接続済み）。 | 読者ごとのマスク、順序、背圧、効果の独立性を確認する。 |
-| `L3` | 維持 | `RofFissionAndTwoPhase` | P4 | 部分（P2接続済） | 極大融合 DAG を下記の 6 定量カット条件で **1-shot** に `KernelRegion` へ分割し、失敗し得る前段と不可逆更新を `ErrorBarrier` で 2 相分離する。 | 融合と分割を往復させない。更新自身が失敗し得る場合は未公開状態または順次処理を使う。 |
+| `L1` | 維持 | `VerticalFusion` | P4 | 部分（P2完遂；単一表 `Filter→Map→Reduce` と `BuildFusedGroupAggSsa` 正規化は Scale-Up P2） | `DomainKind` に従い、同一パイプライン内の `Source → RF → Filter → Map → Probe(Subset) → Sink.Consume` を極大融合する（`1c44a2a1b` に残る別 `StageProgram` 中間配列実体化とスカラー孤立 `BuildFusedGroupAggSsa` を Scale-Up Phase 2 で単一正規融合へ統一）。 | 状態公開・待機・ドメイン変更・再開位置・`ErrorBarrier` を消さない。 |
+| `L2` | 維持 | `HorizontalFanoutFusion` | P4 | 部分（`FanoutPipelineSink` 実装済；`PlanMultiConsumerFanout` は統計集計のみ・Scale-Up P4 接続） | 同一ドメインの複数出力・複数集約引数・複数消費者を `L1` と共通の融合 DAG に統合する（Wave 4 で `FanoutPipelineSink` を追加済み；`1c44a2a1b` の `high_program.cpp` `PlanMultiConsumerFanout` は統計カウンタ加算のみで実行側未接続、Scale-Up Phase 4 で接続）。 | 読者ごとのマスク、順序、背圧、効果の独立性を確認する。 |
+| `L3` | 維持 | `RofFissionAndTwoPhase` | P4 | 部分（`RunMicroBufferPass` は `jit_probe.cpp`/`jit_window_sort.cpp` で無効化中；`L25` へ統合予定） | 極大融合 DAG を下記の 6 定量カット条件で **1-shot** に `KernelRegion` へ分割し、失敗し得る前段と不可逆更新を `ErrorBarrier` で 2 相分離する（自動 N 段 L1 Micro-Buffer 分割は Scale-Up Phase 1 の `L25` で統合駆動する）。 | 融合と分割を往復させない。更新自身が失敗し得る場合は未公開状態または順次処理を使う。 |
 | `L4` | 維持 | `BudgetedLoopVersioning` | P4 | 部分（P1分離） | `dense_sel`/`all_nonnull`/`unit_weight`/`unchecked`/`aligned` をループ外へ unswitch し、直積 `2^k` を避けた「2+1 版」（最頻ホット／準ホット／一般版）に抑える。 | 全ガードをループ外で実測検査する。版数・生成時間・コード容量に予算を設け、ガード失敗側の一般版を必ず保持する。 |
 | `L5a` | 分割 | `CacheAwareTileSizing` | P4 | 部分（W7実装済・`l5a_tile_rows`） | 同時生存列・マスク・状態・スクラッチとコア当たり L1/L2・共有 LLC・並列度・grant から `Tile` 長を解析式で決定する（Wave 7: `stage_opt.cpp` の `EstimateFrameRowBytes`/`ComputeCacheAwareTileRows` と `jit.cpp` の `EmitTiledLoopRegion` で複数パス領域をタイル化し、`pipeline_ir.cpp` `StageFrame::Open` で `EstimateSchemaRowBytes`/`PlannedTileRows` と合成して `Pipeline:` に `l5a_tile_rows` 出力。単一融合パスは対象外）。 | 64 の倍数（`Word64` 整列）。`K5b` の上限（1,024 行）等の累積器制約を含める。 |
 | `L5b` | 分割 | `BoundaryPeelAndStripMine` | P4 | 部分（P1/P3完遂） | `BitUnpack`・非整列配列・SIMD 端数を先頭・整列安全本体・末尾に 3 分割し、`BitUnpack` をワード単位で展開する。 | 本体で範囲内ロードを保証し、語境界をまたぐ場合も末尾の実バイト長を厳守する。 |
-| `L6` | 維持 | `AccInterleaveAndReplicate` | P4 | 部分（P2完遂） | 依存鎖（`SUM`/`MIN`/`MAX`/ハッシュ/低 NDV `DenseArray`）を `K` 本の独立累積器・小状態複製に展開し、ループ外で 1 回併合する。 | 結合・交換律（G6）が必須。`DOUBLE` は `K5b` の整数 limb のみに適用し、生 `fadd` の再結合は禁止する。同一群衝突・空群・重み・メモリ増課金を扱う。 |
-| `L7` | 維持 | `GroupPrefetchAndAmac` | P4 | 部分（GP・P2完遂） | 状態サイズに応じ、`≤ L2` は先読みなし、`L2..LLC` は Group Prefetch、`> LLC` かつ多段追跡・高衝突は AMAC（リング状態機械）を選ぶ。 | NULL と `rf.apply` 棄却後の生存行のみ対象にする。有効参照・寿命・出現順・重複・未完スロットの継続保存を保証する。 |
-| `L9` | 新規 | `RegisterStatePromote` | P4 | 部分（P2完遂） | `K2(Single, ng=0)`・`StreamAgg` の現在群・極小定数群の状態をループ内 SSA `phi` レジスタへ昇格する（入口 1 ロード・出口 1 ストア）。 | エラー・中断時は出口ストアを抑止し、未公開のまま安全に再生可能とする。 |
+| `L6` | 維持 | `AccInterleaveAndReplicate` | P4 | 部分（P2完遂；単一鎖 `interleave=1` 箇所の役割タグ別 ILP 解放は Scale-Up P1–P2） | 依存鎖（`SUM`/`MIN`/`MAX`/ハッシュ/低 NDV `DenseArray`）を `K` 本の独立累積器・小状態複製に展開し、ループ外で 1 回併合する（Scale-Up Phase 1 の `M13` でループ役割タグ別 interleave/unroll を付与し、Phase 2 で `K5b` 多鎖 ILP を接続）。 | 結合・交換律（G6）が必須。`DOUBLE` は `K5b` の整数 limb のみに適用し、生 `fadd` の再結合は禁止する。同一群衝突・空群・重み・メモリ増課金を扱う。 |
+| `L7` | 維持 | `GroupPrefetchAndAmac` | P4 | 部分（`jit_probe.cpp` GP あり；`BeginAmac`/`kLoopStateMachine` 本番呼出 0・`L25` へ統合予定） | 状態サイズに応じ、`≤ L2` は先読みなし、`L2..LLC` は Group Prefetch、`> LLC` かつ多段追跡・高衝突は AMAC（リング状態機械）を選ぶ（`1c44a2a1b` では `BeginAmac`/`kLoopStateMachine` はテストのみ・本番呼出 0 件。Scale-Up Phase 1 の `L25` で自動 K 段 AMAC リング合成へ統合）。 | NULL と `rf.apply` 棄却後の生存行のみ対象にする。有効参照・寿命・出現順・重複・未完スロットの継続保存を保証する。 |
+| `L9` | 新規 | `RegisterStatePromote` | P4 | 部分（P2完遂；Tiny-NDV レーン私有化＋単一 `gids[]` パスは Scale-Up P2） | `K2(Single, ng=0)`・`StreamAgg` の現在群・極小定数群の状態をループ内 SSA `phi` レジスタへ昇格する（入口 1 ロード・出口 1 ストア；Tiny-NDV でのレーン別私有累積器・単一パス融合は Scale-Up Phase 2）。 | エラー・中断時は出口ストアを抑止し、未公開のまま安全に再生可能とする。 |
 | `L10` | 新規 | `Word64MaskSkip` | P4 | 部分（P1完遂） | 64 行単位で `active_word = vis & sel & ~null` を `u64` で保持し、全 0 スキップ／全 1 密パス／疎 `cttz`+`blsr` 列挙を切り替える。 | 末尾語は `(1ULL << rem) - 1` でマスクする。`cttz` の 0 入力をガードする。 |
-| `L11` | 新規 | `HitMissSplit` | P4 | 部分（P2接続済） | `agg.upsert`・`ht.insert`・`ExactF64Sum` 昇格で既存キーヒット（＋窓内更新）のみ融合ループ内で完結させ、新規・満杯・昇格・長大衝突は `miss_buf` へ退避し C++ Proxy で一括処理する。 | グループ初出順・エラー順が観測される場合は `miss` 位置までの確定接頭辞を管理し、二重更新しない。 |
-| `L12` | 新規 | `PartitionWiseStageChain` | P1 | 部分（W4 lowering・実行器接続済・`L12_explain=4`・lambカウンタ未配線） | 同一 `HashSpec` で区画化された連続ブロッキング段を区画 `p` ごとに L2/LLC 常駐のまま連続実行し、`p` を解放してから `p+1` へ進む（Wave 4 で `BindPartitionChains`・`JoinPartitionChainSource`・`AutoWirePartitionChains`・`DescribePartitionChainParticipant` を本番接続済み）。 | 全入力の区画封印（`kReady`）、偏り区画の分割・退避、全体出力順の非要求を確認する。 |
+| `L11` | 新規 | `HitMissSplit` | P4 | 部分（P2接続済；`gid == -1` の `miss_idx[64]` 一括挿入は Scale-Up P2） | `agg.upsert`・`ht.insert`・`ExactF64Sum` 昇格で既存キーヒット（＋窓内更新）のみ融合ループ内で完結させ、新規・満杯・昇格・長大衝突は `miss_buf` へ退避し C++ Proxy で一括処理する（未登録キーのタイル離脱を抑止するバッチ蓄積挿入は Scale-Up Phase 2）。 | グループ初出順・エラー順が観測される場合は `miss` 位置までの確定接頭辞を管理し、二重更新しない。 |
+| `L12` | 新規 | `PartitionWiseStageChain` | P1 | 部分（W4 lowering 接続済・`L12_explain=4`；`HighOp::kJoin` は明示除外・Scale-Up P3 拡張） | 同一 `HashSpec` で区画化された連続ブロッキング段を区画 `p` ごとに L2/LLC 常駐のまま連続実行し、`p` を解放してから `p+1` へ進む（`1c44a2a1b` の `HighProgram::BindPartitionChains` は `HighOp::kJoin` を明示スキップし検証器も拒否するため、Scale-Up Phase 3 で `Join→Join` / `Join→GroupAgg` へ拡張）。 | 全入力の区画封印（`kReady`）、偏り区画の分割・退避、全体出力順の非要求を確認する。 |
 | `L15` | 新規 | `FirstHitExpandSplit` | P4 | 部分（W3 `JitHtProbeStage` 実装済・カウンタ未配線） | 非一意 `1:N` 結合の 1 件目ヒットを `Subset` として同一ループに融合し、2 件目以降を `overflow_buf` へ退避して継続処理する。 | `OrderDemand == None` かつ観測可能なエラー順を保存できる場合のみ。`overflow_buf` は `QueryMemoryGrant` 課金し、二重出力・欠落を起こさない。 |
-| `L16` | 新規 | `FinalizeToConsumerFusion` | P4 | 部分（W7実装済・`l16_fused_topn_groups` / `l16_direct_groups`） | `GroupAgg`/`Sort`/`Window` 出口の `state_finalize → HAVING → Project → TopN/Output` を 1 ループへ融合する（Wave 7: `OocGroupAggSink`/`OocDistinctSink` の `SetDirectTopNConsumer` と `OocSortSink::AcceptDirectFinalizedTopN` を `pipeline_lowering.cpp` で接続、`EXPLAIN` に `[l16_fused_topn_groups=N]` / `[l16_direct_groups=N]` 出力。`Sort`/`Window` 出口融合は残課題）。 | 最終化の溢れ検査・`AVG` の 1 回丸め・空群・`HAVING` と後続射影のエラー順を保存する。 |
+| `L16` | 新規 | `FinalizeToConsumerFusion` | P4 | 部分（W7実装済・`l16_fused_topn_groups` / `l16_direct_groups`；`Sort`/`Window` 出口融合は残課題） | `GroupAgg`/`Sort`/`Window` 出口の `state_finalize → HAVING → Project → TopN/Output` を 1 ループへ融合する（Wave 7: `OocGroupAggSink`/`OocDistinctSink` の `SetDirectTopNConsumer` と `OocSortSink::AcceptDirectFinalizedTopN` を `pipeline_lowering.cpp` で接続、`EXPLAIN` に `[l16_fused_topn_groups=N]` / `[l16_direct_groups=N]` 出力。`Sort`/`Window` 出口融合は残課題）。 | 最終化の溢れ検査・`AVG` の 1 回丸め・空群・`HAVING` と後続射影のエラー順を保存する。 |
 | `L17` | 新規 | `OuterTailPeelAndDeferredReduce` | P4 | 部分（P0最小・P1完遂） | `< 64` 行の端数を `Word64` 外ループの外へ 1 回だけピールし、ベクトル累積器（`K5a/b`、`MIN/MAX`、`err_acc`）をタイル末まで保持して水平縮約を 1 回にする。 | タイル長上限（`K5b` は `≤ 1,024`）と `err_acc` による未公開ロールバックを厳守する。 |
 | `L18` | 新規 | `VersionOutlineAndLazyEmit` | P4 | 部分（W4 レイアウト別遅延 `JitHtProbeStage` 接続済・カウンタ未配線） | モードフラグを unswitch し、`hot`/`warm`/`gen`/`ng==0`/`unit_weight` を別 LLVM 関数（別コンパイル単位）へ分離する。`warm`/`gen` は初回ヒットまで遅延生成し、`replay` は `Tier C0` へ委譲する（Q12a=A）。Wave 4 で `JitHtProbeStage` を 12 レイアウト別の単一関数遅延 Tier A モジュール（`max_fns/mod=1`、`compile_ms p50=5.96ms`）へ分離済み。 | `L4`/`L11`/`L17` より後に実行する。`RegAllocGreedy` の生存区間を隔離し、ガード失敗時の一般版/`Tier C0` 到達を保証する。 |
 | `L19` | 新規 | `RegPressureScheduleAndSlice` | P4 | 部分（W2 `PlanStageRegions` 垂直スライス実装済・カウンタ未配線） | ベースポインタ・定数・PHI 込みの SSA 生存幅を算出し、Sethi-Ullman / Goodman-Hsu スケジューリングと幅広 `Project`/`GroupAgg` の垂直スライスを行う（`L3` より前）。 | G4 の評価順・エラー順・`ErrorBarrier` を越えない。 |
 | `L20` | 新規 | `MorselOuterLoopAndTileRefill` | P4 | 部分（W4 実装済・`stage4=refill` 確認済・カウンタ未配線） | コンパイル済み `for (tile in morsel)` 外ループで束縛・timeout・grant 検査を償却し、疎フィルタ後タイルを満幅再充填する（Wave 4 で 64 タイル・モーセル外ループと `TileRefillBuffer` を接続済み）。 | 協調的タイムアウト・取消・`OnSpillRequested`・非同期 Tier-up 差替の安全点をタイル/モーセル境界で維持する。 |
 | `L21` | 新規 | `WidthMatchedSimdAndBitUnpack` | P4 | 部分（P3 FastLanes v5実装済・カウンタ未配線） | `W = VecBits / elem_bits` の狭幅 SIMD、`Const`/`Rle` サブラン即脱出、FastLanes 1024 値 LE SIMD `ForBp` 展開、`2^b` 番兵パディング辞書 LUT を使う。 | 範囲外辞書コードは `kCorrupt` で fail-closed とする。AVX2/NEON 対称性と LN-17 の読取長境界を維持する。 |
+| `L25` | 新規（12-28） | `AutoAmacAndMicroBuffer` | P4 | 未着手（Scale-Up Phase 1） | 任意の自然ループ（`kLoopTile`/`kLoopVec`/`kLoopWhile`）に対するエミッタ非依存の汎用自動ループ変換パスとして、`L3`（N 段 L1 Micro-Buffer 分割）と `L7`（K 段 AMAC リング状態機械合成・段境界 `kPrefetch`・衝突チェーン再投入）を統合駆動する（[74 §6.9](74-lambir.md)）。各エミッタの手書き `BeginAmac`/`mbuf` を排除し、`jit_probe.cpp`/`jit_window_sort.cpp` の `enable_micro_buffer = false` も撤廃する。 | 5 つの安全性前提（メモリ依存鎖・副作用境界・同一グループ RMW 衝突分離・`S6`/`S8` 行順エラー決定性・`preserve_order`）をすべて静的に証明できた場合のみ変換（未証明時は元ループ保持）。`L8a` スクラッチ／`G5` 契約と整合させ、4-way パリティ（[78 §5.2](78-verification.md)）を通す。 |
+| `L26` | 新規（12-28） | `AdaptiveWorkingSetRegimeDispatch` | P4 | 未着手（Scale-Up Phase 1） | バッチ/シンク入口で `ht_bytes` 対 `L3_per_core` および `num_groups` 対 L1/L2 閾値により密直列版（L3 収容）と `L25` AMAC/Radix 版（L3 超過）を動的切替する。 | Lane R0（SF=1 常駐）の無劣化を構造保証する。閾値は実行時実サイズ・`Estimate` に留め、意味論・結果の差異を許さない。 |
 
 **`L3` の 6 定量カット条件**:
 
@@ -304,7 +311,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
-| `R9` | 維持 | `RelationalLateMaterialize` | P1 | 部分（LMJのみ・P4） | 太い非キー列の代わりに `RowRef` を選択・結合・Sort/TopN に通し、生存行だけ後段で `gather` する。 | スナップショット・`LayoutGeneration`・行対応・ピンを保持でき、再読費込みで有利な場合のみ。NULL 補完行には無効参照を使う。 |
+| `R9` | 維持 | `RelationalLateMaterialize` | P1 | 部分（LMJ のみ；Hash Join `RowRef` 遅延実体化＋最終 `L25` AMAC Gather は Scale-Up P3） | 太い非キー列の代わりに `RowRef` を選択・結合・Sort/TopN に通し、生存行だけ後段で `gather` する（`1c44a2a1b` では `LMJ` のみに限定されており、Scale-Up Phase 3 で多段 Hash Join へ拡張）。 | スナップショット・`LayoutGeneration`・行対応・ピンを保持でき、再読費込みで有利な場合のみ。NULL 補完行には無効参照を使う。 |
 | `R10` | 維持 | `StateLifetimeRelease` | P1 | 部分（P4完遂） | 状態 DAG の最終読者完了直後に `release` を置き、`QueryMemoryGrant` を即時返却する。 | `kReady` は読者完了を意味しない。継続・共有・再読・非同期 I/O・取消を数え、最後の参照消滅後に一度だけ解放する。 |
 | `C6` | 維持 | `SinkGcmLateAndPin` | P3 | 部分（P3実装済・カウンタ未配線） | GCM Schedule-Late。`decode`・`gather`・`Rle` 展開・所有コピーを全利用先を支配する最遅・最疎マスクへ移し、連続 `gather` を合成する。 | 借用スライスの `BufferPin` を最終利用まで保持する。退避・解放前に所有コピーを完了し、生ポインタを永続化しない。高価なランダム復号の複数利用は共有する。 |
 | `L8a` | 分割 | `WorkerScratchColoring` | P4 | 部分（P2完遂） | ROF 分割境界のスクラッチ・記述子・アリーナをワーカー常駐（ステージ寿命）で確保し、生存区間彩色で再利用する。 | 単独所有の最終利用時のみ in-place 上書きし、その際は G5 の `AliasSetId` を必ず統合する。常駐分を `QueryMemoryGrant` に課金する。 |
@@ -312,11 +319,11 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `L13` | 新規 | `DestPassingStyle` | P4 | 部分（P1完遂） | カーネルから最終 `ColumnVector`（または `StringArena`）と `uint64_t` NULL ビットマップへ直接書き込み、中間コピーと `uint8_t` NULL 再パックを廃止する。パススルー列は `SelectionVector` ビュー参照を使う。 | 未公開バッファのみ直書きし、失敗時は論理長・アリーナ水位を公開せず巻き戻す。 |
 | `L14` | 新規 | `RematVsMaterialize` | P4 | 部分（P2接続済） | `L3` の分割境界でスクラッチ書込・読出費と再計算費を比較し、安価な純粋式は再計算する。 | G4 `can_duplicate` かつ無例外（または前段で成功証明済み）のみ。 |
 | `R12` | 新規 | `AdaptivePreAggBypass` | P1 | 部分（MA-5/MA-6実装済・カウンタ未配線） | 2 段 Radix `GroupAgg` で保持済みの局所前段 HT（予算容量の 50% 以上）のヒット率が低い（高 NDV）とき、前段 HT を破棄せず保持したまま新規ミスのみを列指向 `TileView`（`PartialTileBatch`）で `RecursivePartitioner::AddTile`（`swc.scatter`）へ迂回する（L0 適応）。 | 既に局所 HT に入った部分状態を欠落なく同一区画へ排出する。偏り（ホットキー）発生時は局所小キャッシュを再有効化できること。 |
-| `L22` | 新規 | `AlignedPaddedUninitDps` | P4 | 部分（`TileArena` として `expression/tile_view.hpp:79` に実装済・カウンタ未配線） | `TileView` バッファを 64 B 整列＋64 B 初期化済み末尾パディング＋非ゼロクリア DPS とし、タイル内動的確保・巨大 `memset` を廃止して `StringArena` へ直書きする。 | 有効レーンを全上書きし、ストアは常にマスクする。MSan ビルド時は初期化を維持し、失敗時は論理長・アリーナ水位のみ巻き戻す。全領域を `QueryMemoryGrant` へ課金する。 |
+| `L22` | 新規 | `AlignedPaddedUninitDps` | P4 | 部分（`TileArena` として `expression/tile_view.hpp` に実装済・カウンタ未配線） | `TileView` バッファを 64 B 整列＋64 B 初期化済み末尾パディング＋非ゼロクリア DPS とし、タイル内動的確保・巨大 `memset` を廃止して `StringArena` へ直書きする。 | 有効レーンを全上書きし、ストアは常にマスクする。MSan ビルド時は初期化を維持し、失敗時は論理長・アリーナ水位のみ巻き戻す。全領域を `QueryMemoryGrant` へ課金する。 |
 | `L23` | 新規 | `ColumnarOocSpill` | P4 | 部分（W4 実装済・カウンタ未配線） | `RecursivePartitioner`/`ExternalSorter` の `AddTile` で `TileView`/`TupleData` を `L8b` `swc.scatter` 経由で列指向直退避し、`RowAt`・1 B NULL を廃止する（Wave 4 で join・distinct・group_agg に接続済み）。 | `SpillStore` 経由・`QueryMemoryGrant` 課金・`kNoSpace`（`53100`）/`kMemoryLimitExceeded`（`53200`）契約と、借用スライスの退避前所有化を厳守する。 |
 | `L24` | 新規 | `PartitionOwnedParallelBuild` | P1/P4 | 部分（`ooc_group_agg_sink.cpp` で区画並列構築実装済・カウンタ未配線） | `WritePlan {ThreadLocal, PartitionOwned(P), ReservedRange}`（`P ≥ 4 × DOP`）により、無ロックで区画並列構築し単一バリアで公開する。 | 全ワーカー・再分割タスク完了前に公開しない（TL-00/TL-01）。失敗・取消時も全予約を回収する。 |
 
-### 4.7 軸 7 — LLVM-IR Lowering Contract & Compile Policy（生成保証・コンパイル制御・13 規則）
+### 4.7 軸 7 — LLVM-IR Lowering Contract & Compile Policy（生成保証・コンパイル制御・14 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
@@ -333,6 +340,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `M10` | 新規 | `SmallCodeModelAndSlabJitLink` | P5 | 部分（実装済・G5 `ltext=0`/`movabs=0` 確認済・カウンタ未配線） | `CodeModel::Small` + `Reloc::PIC_` + 明示 `ObjectLinkingLayer` + 2 GiB スラブ `JITLinkMemoryManager` へ移行し、`.ltext` / `movabs` 再配置を廃止する（Q12b=A）。 | `> 2 GiB` 外部シンボルは GOT/PLT スタブ経由とし、実割当ページを `M8` / `ProcessMemoryBudget` に課金する。スラブ満杯時は `Tier C0` へ安全フォールバックする。 |
 | `M11` | 新規 | `PreciseEffectsAndInlineSafeMeta` | P5 | 部分（P0一部・P1完遂） | `HelperMemoryEffects` を `none()` 起点化し、`nosync`/`nofree`/`noundef`/`cold`/`nofpclass`、`!alias.scope`/`!noalias`（64 引数上限撤廃）、`llvm.assume` bundle、preheader 局所記述子ロード、`freeze` を付与する。 | インライン後も `dereferenceable` 等の根拠を失わない。`Tier D` の除去表と必ず同期し、過小なメモリ効果申告を禁じる。 |
 | `M12` | 新規 | `PooledCompilerAndAsyncTierUp` | P5 | 部分（カウンタ未配線・P0プール/P4 `RunStage`・`RunReduceStage` 非同期Tier-up実装済） | `TargetMachine`/`LLVMContext`/`PassManager` を有界プール化し、`RunStage` と `RunReduceStage` の非同期 Tier-up（`TrySubmitBackgroundTask` 有界プール上で単一フライト生成、完了まで `Tier C0` または `kReducePending` で即実行しモーセル境界で `atomic` 差替）、`PlanCache` 内の不変 `HighQuery` 経由の `StageProgram` 保持、`TINYLAMB_JIT_DISABLE_OPT` のキー組込みを行う（Q13a=A）。 | 0/1 行 eager コンパイルを禁止し、`rows_seen` をワーカー間で共有する。旧コードは最終実行者の離脱後に解放する（IR ゲート・決定性試験用に `TINYLAMB_JIT_SYNC=1` および単一スレッド時自動同期を提供；`tlaplus/JitAsyncTierUp.tla` で契約をモデル化）。 |
+| `M13` | 新規（12-28） | `ContractLicmAndBcFullWiring` | P5 | 未着手（Scale-Up Phase 1） | (1) `expression/jit_agg.cpp`/`jit_probe.cpp` の `is_volatile=true` および `jit_scalar.cpp`（`BuildFusedGroupAggSsa`）・`jit_probe.cpp`・`jit_encoded.cpp`・`jit_window_sort.cpp` の `deref_bytes=0` を撤廃し、`RunLicmPass` の安全な `kDescLoad`/readonly `kLoadAt` 巻上げ・`!invariant.load`・コールド経路アウトライン分離へ統一。(2) `expression/jit_runtime_bc.cpp` の未接続 `.bc` ヘルパ群（`TinylambBcExactAddWindow3`, 文字列比較/CI/ハッシュ, `IN`, `Dec64`）を全面接続。(3) ループ役割タグ（`kReduction`/`kTinyConstTrip`/`kAmacRing`）別の `L6` interleave/unroll 付与と軽量 `indvars`/メタデータ限定 `loop-unroll` 追加を行う。 | 再束縛・更新され得る領域へ `!invariant.load` を付けない。拡張 `G5` ゲート（[78 §5.2](78-verification.md)）でホットループ内 `load volatile == 0` および未巻上げ descriptor load `== 0` を検査する。 |
 
 **`M5` のコンパイル Tier 構成**:
 
@@ -349,18 +357,18 @@ LLVM が後から推論した属性と発行者の主張を区別する。検証
 
 ## 5. 適用順、16 直交パス、失効、停止性
 
-[79](79-lambir-roadmap.md) の `Phase 0–5`（および旧 `W0–W5` / `Wave A–F`）は開発順である。実行時は次の 6 フェーズ・**16 本の合成可能パス**の順に処理する（主所属の合計 = **127**；`L24`・`R15` は主所属 `P1` として計上、`E6` は #9 と #11 の 2 回実行のため `P3` で 1 回計上）。
+[79](79-lambir-roadmap.md) の `Phase 0–5` および後継 `Scale-Up Phase 0–4`（旧 `W0–W5` / `Wave A–F`）は開発順である。実行時は次の 6 フェーズ・**16 本の合成可能パス**の順に処理する（主所属の合計 = **134**；`L24`・`R15` は主所属 `P1` として計上、`E6` は #9 と #11 の 2 回実行のため `P3` で 1 回計上、`K16` は主所属 `P3` #8 で #14 でも連携、`L25` は #13/#14 にまたがり主所属 `P4` として計上）。
 
 | Phase | 名称 | 主所属数 | パス番号 |
 |:---:|---|---:|---|
 | **P0** | Import & Verify | 1 | #1 |
 | **P1** | Tier R（関係 DAG） | 29 | #2–#4 |
 | **P2** | Stage Formation & Canonicalize | 22 | #5–#7 |
-| **P3** | Key/State, GVN & Control | 39 | #8–#11 |
-| **P4** | Tier L（Schedule & Memory） | 24 | #12–#15 |
-| **P5** | Tier M（Codegen） | 12 | #16 |
+| **P3** | Key/State, GVN & Control | 43 | #8–#11 |
+| **P4** | Tier L（Schedule & Memory） | 26 | #12–#15 |
+| **P5** | Tier M（Codegen） | 13 | #16 |
 
-### 5.1 16 本の合成可能パス（全 127 原子規則を網羅）
+### 5.1 16 本の合成可能パス（全 134 原子規則を網羅）
 
 | # | Phase | パス名 | 収容する規則 | 反復 |
 |:-:|:---:|---|---|---|
@@ -371,17 +379,17 @@ LLVM が後から推論した属性と発行者の主張を区別する。検証
 | 5 | P2 | `StageFormAndShapeBind` | `C1, C8, C13, E8` | 1-shot（`ShapeClass` 最先頭） |
 | 6 | P2 | `DomainAndTypeLower` | `E1, E7a–b, E9–E13, E17, E18, K9` | 1-shot |
 | 7 | P2 | `CodecAndFiberLift` | `C3–C5, C7, C10–C12` | 1-shot |
-| 8 | P3 | `KeyStateAndKernelSelect` | `K1a–b, K2, K4, K5a–b, K6, K7, K10, K12–K15` | 1-shot |
-| 9 | P3 | `FactWpAndSccpGvnFixpoint` | `C14`（1-shot）, `E5`（1-shot）, `E16`（1-shot）, 縮小反復: `E2a–b, E3, E4, E6, E14, E15, K3, C9` | 縮小不動点 `≤ 8` |
+| 8 | P3 | `KeyStateAndKernelSelect` | `K1a–b, K2, K4, K5a–b, K6, K7, K10, K12–K17` | 1-shot |
+| 9 | P3 | `FactWpAndSccpGvnFixpoint` | `C14`（1-shot）, `E5`（1-shot）, `E16`（1-shot）, `E22`（不変条件外出しは 1-shot）, 縮小反復: `E2a–b, E3, E4, E6, E14, E15, E21, K3, C9` | 縮小不動点 `≤ 8` |
 | 10 | P3 | `ControlMaskAndBarrier` | `S8` → `S1–S6, S7, S9, S10, E19, E20` | 1-shot |
 | 11 | P3 | `GcmScheduleAndCleanup` | `E6` → `C2`（Early）→ `C6`（Late） | 1-shot（冪等） |
 | 12 | P4 | `MaximalFusion` | `L1, L2, L15, L16` | 1-shot |
-| 13 | P4 | `RegSchedRofSplitAndRemat` | `L19` → `L3`（1-shot）→ `L14` | 1-shot |
-| 14 | P4 | `LoopShapeAndVersion` | `L4, L5a–b, L6, L7, L9–L11, L17, L18, L20, L21` | 1-shot |
+| 13 | P4 | `RegSchedRofSplitAndRemat` | `L19` → `L3`/`L25` Stage B（N 段 L1 Micro-Buffer, 1-shot）→ `L14` | 1-shot |
+| 14 | P4 | `LoopShapeAndVersion` | `L4, L5a–b, L6, L7`/`L25` Stage C（K 段 AMAC リング）, `L9–L11, L17, L18, L20, L21, L26`（＋`K16` 疎コミット） | 1-shot |
 | 15 | P4 | `MemoryPlanAndAliasVerify` | `L8a–b, L13, L22, L23` → `G5` 再検証 | 1-shot |
-| 16 | P5 | `EmitRegionAndTierCompile` | `U4d, M1–M12`（`verifyModule`, ORC/JITLink, 非同期 Tier-up） | 1-shot / 非同期 |
+| 16 | P5 | `EmitRegionAndTierCompile` | `U4d, M1–M13`（`verifyModule`, ORC/JITLink, 非同期 Tier-up） | 1-shot / 非同期 |
 
-フェーズ順の **10 個の不変条件**（既存 1–4 ＋ 2026-12-22 追加 5–10）:
+フェーズ順の **13 個の不変条件**（既存 1–4 ＋ 2026-12-22 追加 5–10 ＋ 2026-12-28 追加 11–13）:
 1. **`C3`/`E11` を `S1` の前に固定**: 圧縮述語化・パターン分解後の実コスト（未復号列の追加復号費込み）で述語順を決める。
 2. **GVN（`E6`）と配置（`C2`/`C6`）の分離**: `S1` による述語順変更で支配関係を壊さないよう、`S1–S10` の後に `E6 → C2 → C6` を走らせる。
 3. **派生式の回収**: `K1b`/`K7`/`C3`/`E9` が生む新しい式・不変式を P3 末尾の `E6 → C2` で共有・外出しする。
@@ -392,6 +400,9 @@ LLVM が後から推論した属性と発行者の主張を区別する。検証
 8. **`S8` は `S6` より前**: `Query` スコープ `err_tag` と `Tile` ガードの外出しを `ErrorBarrierSink` より前に行う。
 9. **`L19` は `L3` より前**: レジスタ圧スケジューリング・垂直スライス後の正確な生存幅で ROF カットを判定する。
 10. **`L18` は `L4`/`L11`/`L17` より後**: バージョン化・Hit/Miss 分離・外側ピール確定後に版別 LLVM 関数へ分離する。また `kReusable` でも `ParameterSlot` 非依存の変換は有効化する。
+11. **`E21`/`E22` を `L25` より前に完了**: #9 で `DoubleRange`/`KnownBits`/ZoneMap 伝播（`E21`）とデッド領域除去・不変条件アンスイッチ・`O(1)` use-list RAUW（`E22`）を終えてから `L25` のステージ分割へ渡す（不変条件外出し自体は 1-shot 隔離）。
+12. **`L25` の単方向合成（`#13 → #14`）**: #13（Stage B: N 段 L1 Micro-Buffer 分割、`L3` 統合）→ #14（Stage C: K 段 AMAC リング状態機械合成、`L7` 統合 → Stage D: `L26` 動的 Working-Set 切替）を 1 回だけ適用し、エミッタ手書き `BeginAmac`/`mbuf` と併存させない。
+13. **`M13` は #16 で契約検証を完結**: `L25` 後の構造化 IR に対して契約ベース `RunLicmPass`・`!invariant.load`・`.bc` ヘルパ全面接続・ループ役割タグ別 `L6` interleave/unroll を適用し、`G5` 拡張ゲート（[78 §5.2](78-verification.md)）で `load volatile == 0` と未巻上げ descriptor load `== 0` を検査する。
 
 **実行時の再入（L0 / L1a / L1b）**: JIT はタイル・公開境界で実行件数、選択率、使用量、退避を集約して返す。推定誤差と残作業の削減見込みが再生成費を上回る場合、実行器が完了・公開済みの入力を固定し、未実行の下流だけを新しい版として再計画する（[74 §4.12](74-lambir.md)；Wave 4 で `L1a` の DF/RPT 付ビルド側反転と `AdaptiveWaveBoundaryExecutor` による `L1b` 波境界再計画を本番接続済み）。部分観測は `Estimate` に留め、セッション内の有界 `CeFeedbackCache`（Wave 4 でリテラル汎化テンプレート CE キャッシュ拡張済み）も `kComplete` 観測のみを次回計画の費用推定に使う。再入回数と費用を制限し、旧継続と新しい状態配置を混用しない。
 
