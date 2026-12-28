@@ -308,9 +308,18 @@ std::optional<double> EstimateMultiColOverlapFraction(
           h0_est > 0.0 ? std::clamp((h0_est - diff_nn) / h0_est, 0.0, 1.0)
                        : 0.0;
       const auto d0 = static_cast<double>(c0.distinct);
-      const double denom = std::max(1.0, d0 + shared_null);
-      min_frac =
-          std::min(min_frac, (removed_nn_frac * d0 + shared_null) / denom);
+      const double lhs_null_equiv = c0.null_count > 0 ? 1.0 : 0.0;
+      const double denom = std::max(1.0, d0 + lhs_null_equiv);
+      double col_frac = (removed_nn_frac * d0 + shared_null) / denom;
+      if (c0.null_count > 0 && c1.null_count == 0) {
+        const double total_lhs = static_cast<double>(c0.non_null) +
+                                 static_cast<double>(c0.null_count);
+        if (total_lhs > 0.0) {
+          col_frac =
+              std::min(col_frac, static_cast<double>(c0.non_null) / total_lhs);
+        }
+      }
+      min_frac = std::min(min_frac, col_frac);
     } else {
       const auto inter_opt = EstimateHllIntersection(*h0, *h1);
       if (!inter_opt.has_value()) {

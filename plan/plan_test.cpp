@@ -4091,4 +4091,103 @@ TEST_F(PlanTest, SetOperationPlanIgnoresEmptyMeasuredStatsForLiveTables) {
   EXPECT_TRUE(i1_empty.GetStats().IsMeasured());
 }
 
+TEST_F(PlanTest, SetOperationPlanPreservesLhsNullRowsWhenRhsHasNoNulls) {
+  const auto make_hll = [](uint64_t begin, uint64_t end) {
+    auto hll = std::make_shared<stats::HllSketch>();
+    for (uint64_t i = begin; i <= end; ++i) {
+      uint64_t x = i + 0x9E3779B97F4A7C15ULL;
+      x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+      hll->AddHash(x ^ (x >> 31U));
+    }
+    return hll;
+  };
+  const Schema sc(
+      "t", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  const auto make_col = [](size_t nn, size_t nulls, size_t ndv,
+                           std::shared_ptr<const stats::HllSketch> hll) {
+    return ColumnStats::FromRawParts(ValueType::kInt64, nn, nulls, ndv, {}, {},
+                                     {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false, true,
+                                     false, ndv, std::move(hll));
+  };
+  const auto make_plan = [&](size_t rows, ColumnStats c0, ColumnStats c1,
+                             bool with_fd = false) {
+    TableStatistics st(sc);
+    st.Assign(rows, {std::move(c0), std::move(c1)}, 0, true);
+    if (with_fd) {
+      st.SetFunctionalDepsForTesting({stats::FunctionalDependencyStat{
+          .determinant_cols = {0},
+          .dependent_col = 1,
+          .degree = 1.0,
+          .support_rows = static_cast<uint32_t>(rows),
+          .exact_full_scan = true,
+      }});
+    }
+    return std::make_shared<FullScanPlan>(tbl, st);
+  };
+
+  const auto h100 = make_hll(1, 100);
+  const auto h99 = make_hll(1, 99);
+  const auto h1 = make_hll(1, 1);
+  const Plan rhs_const =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(100, 0, 1, h1));
+  const Plan rhs_diag =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(100, 0, 100, h100));
+
+  // 1 non-null (1, 1) + 99 (id, NULL) vs 100 (id, 1): at most 1 row matches.
+  const Plan lhs_99_null =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(1, 99, 1, h1));
+  const Plan lhs_99_null_fd =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(1, 99, 1, h1), true);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_99_null, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      99U);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_99_null, rhs_const}, SetOperationKind::kExceptAll)
+          .EmitRowCount(),
+      99U);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_99_null_fd, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      99U);
+
+  // 50 (id, 1) + 50 (id, NULL) vs 100 (id, 1): 50 rows remain (UNION 150).
+  const Plan lhs_50_null =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(50, 50, 1, h1));
+  EXPECT_EQ(
+      SetOperationPlan({lhs_50_null, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      50U);
+  EXPECT_EQ(SetOperationPlan({rhs_const, lhs_50_null}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            150U);
+
+  // 99 all-NULL rows in col 1 vs non-NULL RHS: 0% overlap.
+  const Plan lhs_all_null =
+      make_plan(99, make_col(99, 0, 99, h99), make_col(0, 99, 0, nullptr));
+  EXPECT_EQ(
+      SetOperationPlan({lhs_all_null, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      99U);
+
+  // 99 (id, 1) + 1 (id, NULL) with d0 == 1 must keep the LHS NULL equivalence
+  // class in the denominator rather than collapsing EXCEPT to 0.
+  const Plan lhs_1_null_const =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(99, 1, 1, h1), true);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_1_null_const, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      50U);
+
+  // 99 distinct non-null + 1 NULL vs 100 non-null: 1 row remains.
+  const Plan lhs_1_null_diag = make_plan(100, make_col(100, 0, 100, h100),
+                                         make_col(99, 1, 99, h99), true);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_1_null_diag, rhs_diag}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      1U);
+}
+
 }  // namespace tinylamb
