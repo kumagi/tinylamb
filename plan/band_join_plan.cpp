@@ -45,6 +45,20 @@ Plan RequireChild(Plan child) {
   return child;
 }
 
+TableStatistics BandJoinStats(const Plan& left, const Plan& right,
+                              JoinKind kind,
+                              std::optional<size_t> estimated_rows) {
+  if (!estimated_rows) {
+    const size_t l = left->EmitRowCount();
+    const size_t r = right->EmitRowCount();
+    estimated_rows =
+        EstimatedJoinRowCount(kind, l, r, plan_detail::SatMul(l, r));
+  }
+  return plan_detail::JoinedStats(left->GetStats(), left->GetSchema(),
+                                  right->GetStats(), right->GetSchema(), kind,
+                                  *estimated_rows);
+}
+
 }  // namespace
 
 BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
@@ -61,13 +75,7 @@ BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
       predicate_(std::move(predicate)),
       schema_(plan_detail::BuildJoinOutputSchema(left_->GetSchema(),
                                                  right_->GetSchema(), kind_)),
-      stats_(plan_detail::JoinedStats(
-          left_->GetStats(), left_->GetSchema(), right_->GetStats(),
-          right_->GetSchema(), kind_,
-          estimated_rows.value_or(EstimatedJoinRowCount(
-              kind_, left_->GetStats().Rows(), right_->GetStats().Rows(),
-              plan_detail::SatMul(left_->GetStats().Rows(),
-                                  right_->GetStats().Rows()))))) {
+      stats_(BandJoinStats(left_, right_, kind_, estimated_rows)) {
   CHECK_MSG(left_keys_.size() == 1,
             "BandJoinPlan requires one key column per input");
   CHECK_MSG(right_keys_.size() == 1,
@@ -101,13 +109,7 @@ BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
       predicate_(std::move(predicate)),
       schema_(plan_detail::BuildJoinOutputSchema(left_->GetSchema(),
                                                  right_->GetSchema(), kind_)),
-      stats_(plan_detail::JoinedStats(
-          left_->GetStats(), left_->GetSchema(), right_->GetStats(),
-          right_->GetSchema(), kind_,
-          estimated_rows.value_or(EstimatedJoinRowCount(
-              kind_, left_->GetStats().Rows(), right_->GetStats().Rows(),
-              plan_detail::SatMul(left_->GetStats().Rows(),
-                                  right_->GetStats().Rows()))))) {
+      stats_(BandJoinStats(left_, right_, kind_, estimated_rows)) {
   CHECK_MSG(left_keys_.size() == 1,
             "BandJoinPlan requires one primary key column per input");
   CHECK_MSG(right_keys_.size() == 1,

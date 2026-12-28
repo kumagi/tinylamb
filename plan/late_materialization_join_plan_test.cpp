@@ -25,10 +25,12 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "index/index_schema.hpp"
+#include "plan/band_join_plan.hpp"
 #include "plan/cascades.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/optimizer.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
@@ -127,6 +129,61 @@ class LateMaterializationPlanTest : public ::testing::Test {
   std::shared_ptr<TableStatistics> left_stats_;
   std::shared_ptr<TableStatistics> right_stats_;
 };
+
+TEST_F(LateMaterializationPlanTest, JoinDefaultsUseLiveChildCounts) {
+  TableStatistics lst = *left_stats_;
+  lst.SetModificationCount(35);
+  lst.SetDeletedModificationCount(35);
+  TableStatistics rst = *right_stats_;
+  rst.SetModificationCount(20);
+  const Plan left = std::make_shared<FullScanPlan>(*left_table_, lst);
+  const Plan right = std::make_shared<FullScanPlan>(*right_table_, rst);
+  const ColumnName lk("LMPLeft", "k");
+  const ColumnName rk("LMPRight", "k");
+  const Expression less = BinaryExpressionExp(
+      ColumnValueExp(lk), BinaryOperation::kLessThan, ColumnValueExp(rk));
+  const Expression lv = ColumnValueExp(ColumnName("LMPLeft", "v"));
+  const Expression ra = ColumnValueExp(ColumnName("LMPRight", "a"));
+  const Expression greater =
+      BinaryExpressionExp(lv, BinaryOperation::kGreaterThan, ra);
+
+  const LateMaterializationJoinPlan lookup(
+      left, {lk}, *right_table_, right_table_->GetIndex(0), {rk}, rst, nullptr);
+  const LateMaterializationJoinPlan rowid(
+      left, *right_table_, Schema(), {},
+      LateMaterializationRowIdBinding{.page_column = 0, .slot_column = 1});
+  const BandJoinPlan band(left, {lk}, right, {rk}, JoinKind::kInner,
+                          BinaryOperation::kLessThan, less);
+  const BandJoinPlan ie(
+      left, {lk}, right, {rk}, JoinKind::kInner, BinaryOperation::kLessThan, lv,
+      ra, BinaryOperation::kGreaterThan,
+      BinaryExpressionExp(less, BinaryOperation::kAnd, greater));
+
+  ASSERT_EQ(left->EmitRowCount(), 5U);
+  ASSERT_EQ(right->EmitRowCount(), 224U);
+  EXPECT_EQ(rowid.EmitRowCount(), 5U);
+  EXPECT_EQ(lookup.EmitRowCount(), 5U * 224U);
+  EXPECT_EQ(band.EmitRowCount(), 5U * 224U);
+  EXPECT_EQ(ie.EmitRowCount(), 5U * 224U);
+}
+
+TEST_F(LateMaterializationPlanTest, OuterPaddingUsesLiveEmptiness) {
+  const TableStatistics left = left_stats_->ScaleCardinality(0);
+  TableStatistics right = *right_stats_;
+  right.SetModificationCount(10);
+  TableStatistics inserted = left;
+  inserted.SetModificationCount(20);
+
+  const auto empty_join =
+      plan_detail::JoinedStats(left, LeftSchema(), right, RightSchema(),
+                               JoinKind::kRightOuter, right.LiveRows());
+  const auto inserted_join =
+      plan_detail::JoinedStats(right, RightSchema(), inserted, LeftSchema(),
+                               JoinKind::kLeftOuter, right.LiveRows());
+
+  EXPECT_EQ(empty_join.Column(0).NullCount(), right.LiveRows());
+  EXPECT_EQ(inserted_join.Column(RightSchema().ColumnCount()).NullCount(), 0U);
+}
 
 TEST_F(LateMaterializationPlanTest, RulePublishesLogicalPlanForWideSmallBuild) {
   QueryData query(

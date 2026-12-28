@@ -358,13 +358,15 @@ TableStatistics plan_detail::JoinedStats(
   const bool right_null_padded = kind == kLeftOuter || kind == kFullOuter;
   const size_t pad_l =
       left_null_padded
-          ? std::min(out_rows, options.unmatched_right.value_or(
-                                   left.Rows() == 0 ? right.Rows() : size_t{0}))
+          ? std::min(out_rows,
+                     options.unmatched_right.value_or(
+                         left.LiveRows() == 0 ? right.LiveRows() : size_t{0}))
           : 0;
   const size_t pad_r =
       right_null_padded
-          ? std::min(out_rows, options.unmatched_left.value_or(
-                                   right.Rows() == 0 ? left.Rows() : size_t{0}))
+          ? std::min(out_rows,
+                     options.unmatched_left.value_or(
+                         right.LiveRows() == 0 ? left.LiveRows() : size_t{0}))
           : 0;
   const size_t l_present = out_rows - pad_l;
   const size_t r_present = out_rows - pad_r;
