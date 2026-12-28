@@ -1103,7 +1103,8 @@ Status VerifyLambSsaImpl(const LambSsaProgram& prog, size_t shared_const_tables,
           "LambSSA: tile_rows must be a positive multiple of 64");
     }
     if (reg.kind == SsaRegionKind::kLoopStateMachine &&
-        (reg.amac_ring_size < 2U || reg.sub_stages.size() < 2U)) {
+        (reg.amac_ring_size < 2U ||
+         (!reg.pre_lowered_ring && reg.sub_stages.size() < 2U))) {
       return StatusError(
           Status::kInvalidArgument,
           "LambSSA: AMAC state machine requires ring_size>=2 and >=2 stages");
@@ -2831,14 +2832,904 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
   subst.Apply(prog);
 }
 
-// Pass 4: L1 Micro-Buffer Decoupled Fusion (A3-3).
+// Pass 4 (L25 Stage B): L1 Micro-Buffer Decoupled Fusion (A3-3).
 // Recognizes a `kLoopVec(lanes=1)` inside a `kLoopTile(tile_rows<=1024)` that
 // computes a pure vectorizable prefix (`LoadAt` from readonly domains + ALU +
-// `HashInt64` / `HashCombine64`) followed by a random-access/stateful suffix
-// (`Prefetch` / `kLoopWhile` / non-readonly `Store`). Splits the loop inside
-// the same L1 tile into a `<W x i64>` SIMD prefix writing cut values into
-// disjoint L1 scratch micro-buffers + a tight suffix loop reading those L1
+// `HashInt64` / `HashCombine64`, or >=2 ALU ops when the suffix has irregular
+// loads) followed by a random-access/stateful suffix (`Prefetch` /
+// `kLoopWhile` / non-readonly `Store` / irregular load). Splits the loop
+// inside the same L1 tile into a `<W x i64>` SIMD prefix writing cut values
+// into disjoint L1 scratch micro-buffers + a tight suffix loop reading those L1
 // micro-buffers.
+[[nodiscard]] bool IsAliasReadonly(const LambSsaProgram& prog,
+                                   uint8_t alias_id) noexcept {
+  if (alias_id == 0U) return false;
+  const auto* dom = prog.FindAliasDomain(alias_id);
+  return dom != nullptr && dom->readonly;
+}
+
+[[nodiscard]] bool IsStoreOp(SsaOp op) noexcept {
+  return op == SsaOp::kStore || op == SsaOp::kStoreAt ||
+         op == SsaOp::kMaskedStore || op == SsaOp::kCompressStore;
+}
+
+[[nodiscard]] bool IsLoadOp(SsaOp op) noexcept {
+  return op == SsaOp::kLoad || op == SsaOp::kLoadAt || op == SsaOp::kDescLoad ||
+         op == SsaOp::kLoadBit || op == SsaOp::kGather ||
+         op == SsaOp::kMaskedLoad;
+}
+
+[[nodiscard]] bool IsRaisingOp(const SsaInst& inst) noexcept {
+  return inst.check_mode == SsaCheckMode::kCheckedOvf ||
+         inst.op == SsaOp::kSDiv || inst.op == SsaOp::kSRem ||
+         inst.op == SsaOp::kUDiv || inst.op == SsaOp::kURem ||
+         inst.op == SsaOp::kErrorAccum || inst.op == SsaOp::kErrorBarrier;
+}
+
+[[nodiscard]] bool IsTrappingDivRem(SsaOp op) noexcept {
+  return op == SsaOp::kSDiv || op == SsaOp::kSRem || op == SsaOp::kUDiv ||
+         op == SsaOp::kURem;
+}
+
+[[nodiscard]] uint8_t ChooseAmacRingSize(size_t bytes_per_slot,
+                                         size_t num_stages) noexcept {
+  if (bytes_per_slot <= 16U && num_stages >= 3U) return 32U;
+  if (bytes_per_slot > 64U || num_stages >= 4U) return 8U;
+  return 16U;
+}
+
+[[nodiscard]] bool IsRingStorableType(SsaType ty) noexcept {
+  return ty.lanes == 1U && ty.kind != SsaScalarKind::kVoid &&
+         ty.kind != SsaScalarKind::kToken;
+}
+
+[[nodiscard]] uint32_t MaxAliasDomainId(const LambSsaProgram& prog) noexcept {
+  uint32_t mx = 0U;
+  for (const auto& d : prog.alias_domains) {
+    mx = std::max<uint32_t>(mx, d.id);
+  }
+  return mx;
+}
+
+[[nodiscard]] SsaType ScratchElemType(SsaType ty) noexcept {
+  if (ty.kind == SsaScalarKind::kBool) return SsaType::U8();
+  return ty.Scalar();
+}
+
+[[nodiscard]] SsaValueId AppendSsaInst(LambSsaProgram& prog, SsaRegionId dst_r,
+                                       SsaInst inst,
+                                       std::span<const SsaValueId> ops) {
+  const auto nid = static_cast<SsaValueId>(prog.insts.size());
+  inst.op_begin = static_cast<uint32_t>(prog.operand_pool.size());
+  inst.op_count = static_cast<uint32_t>(ops.size());
+  prog.operand_pool.insert(prog.operand_pool.end(), ops.begin(), ops.end());
+  prog.insts.push_back(inst);
+  if (dst_r != kInvalidSsaRegion) {
+    prog.regions[dst_r].insts.push_back(nid);
+  }
+  return nid;
+}
+
+[[nodiscard]] SsaValueId AllocateEntryScratch(LambSsaProgram& prog,
+                                              std::string name_prefix,
+                                              SsaType elem_ty, uint32_t count) {
+  const SsaType sty = ScratchElemType(elem_ty);
+  const uint32_t next_id = MaxAliasDomainId(prog) + 1U;
+  CHECK_MSG(next_id <= 255U, "LambSSA alias domain ID overflow");
+  const auto alias_id = static_cast<uint8_t>(next_id);
+  prog.alias_domains.push_back(SsaAliasDomain{
+      .id = alias_id,
+      .name = std::move(name_prefix) + "_" + std::to_string(alias_id),
+      .readonly = false,
+      .exact_call_group = false,
+  });
+  SsaInst alloc;
+  alloc.op = SsaOp::kAllocaScratch;
+  alloc.type = SsaType::Ptr(alias_id);
+  alloc.aux = count;
+  alloc.imm = static_cast<int64_t>(std::max<uint32_t>(sty.ElemBytes(), 1U));
+  const SsaValueId alloc_id = AppendSsaInst(prog, kInvalidSsaRegion, alloc, {});
+  auto& entry_insts = prog.regions[prog.entry_region].insts;
+  size_t insert_at = 0;
+  while (insert_at < entry_insts.size() &&
+         prog.insts[entry_insts[insert_at]].op == SsaOp::kArg) {
+    ++insert_at;
+  }
+  entry_insts.insert(entry_insts.begin() + static_cast<ptrdiff_t>(insert_at),
+                     alloc_id);
+  return alloc_id;
+}
+
+[[nodiscard]] SsaValueId StoreRingSlot(LambSsaProgram& prog, SsaRegionId dst_r,
+                                       SsaValueId ring_ptr, SsaValueId rpos,
+                                       SsaValueId val, SsaType orig_ty) {
+  SsaValueId store_val = val;
+  SsaType sty = orig_ty.Scalar();
+  if (orig_ty.kind == SsaScalarKind::kBool) {
+    sty = SsaType::U8();
+    store_val = AppendSsaInst(
+        prog, dst_r, SsaInst{.op = SsaOp::kZExt, .type = sty}, std::array{val});
+  }
+  return AppendSsaInst(prog, dst_r,
+                       SsaInst{.op = SsaOp::kStoreAt,
+                               .type = SsaType::Void(),
+                               .aux = std::max<uint32_t>(sty.ElemBytes(), 1U)},
+                       std::array{ring_ptr, rpos, store_val});
+}
+
+[[nodiscard]] SsaValueId LoadRingSlot(LambSsaProgram& prog, SsaRegionId dst_r,
+                                      SsaValueId ring_ptr, SsaValueId rpos,
+                                      SsaType orig_ty) {
+  const SsaType sty = ScratchElemType(orig_ty);
+  const SsaValueId loaded =
+      AppendSsaInst(prog, dst_r,
+                    SsaInst{.op = SsaOp::kLoadAt,
+                            .type = sty,
+                            .aux = std::max<uint32_t>(sty.ElemBytes(), 1U)},
+                    std::array{ring_ptr, rpos});
+  if (orig_ty.kind == SsaScalarKind::kBool) {
+    const SsaValueId z = AppendSsaInst(
+        prog, dst_r,
+        SsaInst{.op = SsaOp::kConstInt, .type = SsaType::U8(), .imm = 0}, {});
+    return AppendSsaInst(prog, dst_r,
+                         SsaInst{.op = SsaOp::kICmp,
+                                 .type = SsaType::Bool(1),
+                                 .cmp_pred = SsaCmpPred::kNe},
+                         std::array{loaded, z});
+  }
+  return loaded;
+}
+
+[[nodiscard]] SsaValueId EmitZeroValue(LambSsaProgram& prog, SsaRegionId dst_r,
+                                       SsaType ty) {
+  if (ty.kind == SsaScalarKind::kPtr) {
+    return AppendSsaInst(prog, dst_r,
+                         SsaInst{.op = SsaOp::kConstNullPtr, .type = ty}, {});
+  }
+  if (ty.kind == SsaScalarKind::kF64) {
+    return AppendSsaInst(
+        prog, dst_r, SsaInst{.op = SsaOp::kConstF64, .type = ty, .imm = 0}, {});
+  }
+  return AppendSsaInst(
+      prog, dst_r, SsaInst{.op = SsaOp::kConstInt, .type = ty, .imm = 0}, {});
+}
+
+// L25 Stage A: Automatic locality inference and 5-precondition fail-closed
+// safety analysis for a loop region.
+struct L25LoopAnalysis {
+  bool eligible{false};
+  bool has_irregular{false};
+  bool has_chained_while{false};
+  bool has_simd_stage0{false};
+  bool has_rmw{false};
+  bool has_deferred_error{false};
+  uint32_t max_stage{0};
+  SsaValueId iv{kInvalidSsaValue};
+  std::unordered_set<SsaValueId> defined_inside;
+  std::unordered_set<uint8_t> written_aliases;
+  std::unordered_set<uint8_t> rmw_aliases;
+  std::unordered_map<SsaInstId, SsaMemLocality> locality;
+  std::unordered_map<SsaInstId, uint32_t> stage_of;
+  SsaInstId chain_while_inst{kInvalidSsaValue};
+  SsaRegionId chain_while_reg{kInvalidSsaRegion};
+  std::vector<SsaInstId> chain_pre_insts;
+  std::vector<SsaInstId> chain_post_insts;
+  SsaValueId chain_break_cond{kInvalidSsaValue};
+  std::vector<SsaValueId> chain_break_yields;
+  std::vector<SsaValueId> chain_next_yields;
+};
+
+void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
+                       std::unordered_set<SsaValueId>& out) {
+  for (const SsaInstId id : prog.regions[rid].insts) {
+    out.insert(id);
+    if (prog.insts[id].op == SsaOp::kRegion) {
+      const SsaRegionId sub = prog.insts[id].sub_region;
+      CollectRegionDefs(prog, sub, out);
+      if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+          prog.regions[sub].else_region != kInvalidSsaRegion) {
+        CollectRegionDefs(prog, prog.regions[sub].else_region, out);
+      }
+      for (const SsaRegionId ss : prog.regions[sub].sub_stages) {
+        CollectRegionDefs(prog, ss, out);
+      }
+    }
+  }
+}
+
+[[nodiscard]] bool IsAffineOfIv(
+    const LambSsaProgram& prog, SsaValueId v, SsaValueId iv,
+    const std::unordered_set<SsaValueId>& defined_inside, int depth = 0) {
+  if (depth > 8 || v == kInvalidSsaValue) return false;
+  if (v == iv) return true;
+  if (!defined_inside.contains(v)) return false;
+  const SsaInst& in = prog.insts[v];
+  switch (in.op) {
+    case SsaOp::kAdd:
+    case SsaOp::kSub: {
+      if (in.op_count != 2U) return false;
+      const SsaValueId a = prog.Operand(v, 0);
+      const SsaValueId b = prog.Operand(v, 1);
+      const bool a_inv = !defined_inside.contains(a);
+      const bool b_inv = !defined_inside.contains(b);
+      if (a_inv && IsAffineOfIv(prog, b, iv, defined_inside, depth + 1)) {
+        return true;
+      }
+      if (b_inv && IsAffineOfIv(prog, a, iv, defined_inside, depth + 1)) {
+        return true;
+      }
+      return false;
+    }
+    case SsaOp::kMul:
+    case SsaOp::kShl: {
+      if (in.op_count != 2U) return false;
+      const SsaValueId a = prog.Operand(v, 0);
+      const SsaValueId b = prog.Operand(v, 1);
+      if (prog.insts[b].op == SsaOp::kConstInt &&
+          IsAffineOfIv(prog, a, iv, defined_inside, depth + 1)) {
+        return true;
+      }
+      if (in.op == SsaOp::kMul && prog.insts[a].op == SsaOp::kConstInt &&
+          IsAffineOfIv(prog, b, iv, defined_inside, depth + 1)) {
+        return true;
+      }
+      return false;
+    }
+    case SsaOp::kZExt:
+    case SsaOp::kSExt:
+    case SsaOp::kTrunc:
+      return in.op_count == 1U && IsAffineOfIv(prog, prog.Operand(v, 0), iv,
+                                               defined_inside, depth + 1);
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] bool DependsOnLoadOrHash(
+    const LambSsaProgram& prog, SsaValueId v,
+    const std::unordered_set<SsaValueId>& defined_inside,
+    std::unordered_set<SsaValueId>& memo_vis) {
+  if (v == kInvalidSsaValue || !defined_inside.contains(v)) return false;
+  if (!memo_vis.insert(v).second) return false;
+  const SsaInst& in = prog.insts[v];
+  if (IsLoadOp(in.op) || in.op == SsaOp::kHashInt64 ||
+      in.op == SsaOp::kHashCombine64 || in.op == SsaOp::kRegion) {
+    return true;
+  }
+  for (const SsaValueId op : prog.Operands(v)) {
+    if (DependsOnLoadOrHash(prog, op, defined_inside, memo_vis)) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool DependsOnCarriedArg(
+    const LambSsaProgram& prog, SsaValueId v,
+    const std::unordered_set<SsaValueId>& carried_args,
+    const std::unordered_set<SsaValueId>& defined_inside,
+    std::unordered_set<SsaValueId>& memo_vis) {
+  if (v == kInvalidSsaValue) return false;
+  if (carried_args.contains(v)) return true;
+  if (!defined_inside.contains(v) || !memo_vis.insert(v).second) return false;
+  for (const SsaValueId op : prog.Operands(v)) {
+    if (DependsOnCarriedArg(prog, op, carried_args, defined_inside, memo_vis)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool IsAffinePtrOfIv(
+    const LambSsaProgram& prog, SsaValueId ptr, SsaValueId iv,
+    const std::unordered_set<SsaValueId>& defined_inside, int depth = 0) {
+  if (depth > 8 || ptr == kInvalidSsaValue) return false;
+  if (!defined_inside.contains(ptr)) return true;
+  const SsaInst& pi = prog.insts[ptr];
+  if (pi.op == SsaOp::kGep && pi.op_count == 2U) {
+    const SsaValueId base = prog.Operand(ptr, 0);
+    const SsaValueId idx = prog.Operand(ptr, 1);
+    return IsAffinePtrOfIv(prog, base, iv, defined_inside, depth + 1) &&
+           (!defined_inside.contains(idx) ||
+            IsAffineOfIv(prog, idx, iv, defined_inside, depth + 1));
+  }
+  return false;
+}
+
+[[nodiscard]] SsaMemLocality ClassifyMemLocality(
+    const LambSsaProgram& prog, SsaInstId iid, SsaRegionKind loop_kind,
+    SsaValueId iv, const std::unordered_set<SsaValueId>& carried_args,
+    const std::unordered_set<SsaValueId>& defined_inside) {
+  const SsaInst& inst = prog.insts[iid];
+  if (inst.locality != SsaMemLocality::kAuto) return inst.locality;
+  if (!IsLoadOp(inst.op)) return SsaMemLocality::kSequential;
+  if (inst.op == SsaOp::kDescLoad) return SsaMemLocality::kSequential;
+  if (loop_kind == SsaRegionKind::kLoopWhile) {
+    std::unordered_set<SsaValueId> vis;
+    for (const SsaValueId op : prog.Operands(iid)) {
+      if (DependsOnCarriedArg(prog, op, carried_args, defined_inside, vis)) {
+        return SsaMemLocality::kChained;
+      }
+    }
+    for (const SsaValueId op : prog.Operands(iid)) {
+      if (defined_inside.contains(op)) return SsaMemLocality::kIrregular;
+    }
+    return SsaMemLocality::kSequential;
+  }
+  if (inst.op == SsaOp::kGather) {
+    return SsaMemLocality::kIrregular;
+  }
+  if (inst.op == SsaOp::kLoadAt || inst.op == SsaOp::kMaskedLoad ||
+      inst.op == SsaOp::kLoadBit) {
+    if (inst.op_count < 2U) return SsaMemLocality::kSequential;
+    const SsaValueId base = prog.Operand(iid, 0);
+    const SsaValueId idx = prog.Operand(iid, 1);
+    if (!IsAffinePtrOfIv(prog, base, iv, defined_inside)) {
+      return SsaMemLocality::kIrregular;
+    }
+    if (!defined_inside.contains(idx) ||
+        IsAffineOfIv(prog, idx, iv, defined_inside)) {
+      return SsaMemLocality::kSequential;
+    }
+    std::unordered_set<SsaValueId> vis;
+    if (DependsOnLoadOrHash(prog, idx, defined_inside, vis) ||
+        defined_inside.contains(idx)) {
+      return SsaMemLocality::kIrregular;
+    }
+    return SsaMemLocality::kSequential;
+  }
+  if (inst.op == SsaOp::kLoad && inst.op_count >= 1U) {
+    const SsaValueId ptr = prog.Operand(iid, 0);
+    if (IsAffinePtrOfIv(prog, ptr, iv, defined_inside)) {
+      return SsaMemLocality::kSequential;
+    }
+    return SsaMemLocality::kIrregular;
+  }
+  return SsaMemLocality::kSequential;
+}
+
+[[nodiscard]] bool IsUnknownSideEffectCall(const LambSsaProgram& prog,
+                                           const SsaInst& inst) noexcept {
+  if (inst.op == SsaOp::kCallInternal) return true;
+  if (inst.op != SsaOp::kCallBc && inst.op != SsaOp::kCallCold) return false;
+  if (inst.aux >= prog.call_specs.size()) return true;
+  const SsaExternalCallSpec& spec = prog.call_specs[inst.aux];
+  // mem_mode 3/4/5/6 are ModRef writes; only 1 (pure none) and 2 (Ref/Ref) or
+  // explicit readonly+mem_mode==0 may appear inside auto-lowered loops.
+  if (spec.mem_mode >= 3U) return true;
+  if (!spec.readonly && spec.mem_mode == 0U) return true;
+  return false;
+}
+
+[[nodiscard]] bool IsReadonlyExternalCall(const LambSsaProgram& prog,
+                                          const SsaInst& inst) noexcept {
+  if (inst.op != SsaOp::kCallBc && inst.op != SsaOp::kCallCold) return false;
+  if (inst.aux >= prog.call_specs.size()) return false;
+  const SsaExternalCallSpec& spec = prog.call_specs[inst.aux];
+  return spec.mem_mode == 2U || (spec.readonly && spec.mem_mode == 0U);
+}
+
+[[nodiscard]] bool ExtractCanonicalCollisionWhile(
+    const LambSsaProgram& prog, SsaRegionId wr, L25LoopAnalysis& out,
+    std::unordered_set<uint8_t>* read_aliases,
+    std::unordered_set<uint8_t>* chain_read_aliases, bool* saw_untagged_load,
+    bool* saw_readonly_call) {
+  const SsaRegion& reg = prog.regions[wr];
+  if (reg.kind != SsaRegionKind::kLoopWhile || reg.carried_inits.empty()) {
+    return false;
+  }
+  std::unordered_set<SsaValueId> carried_args;
+  std::unordered_set<SsaValueId> w_defs;
+  CollectRegionDefs(prog, wr, w_defs);
+
+  size_t body_start = 0;
+  for (; body_start < reg.insts.size(); ++body_start) {
+    const SsaInst& in = prog.insts[reg.insts[body_start]];
+    if (in.op != SsaOp::kRegionArg) break;
+    carried_args.insert(reg.insts[body_start]);
+  }
+  bool saw_chained = false;
+  int break_count = 0;
+  size_t break_pos = reg.insts.size();
+  SsaValueId b_cond = kInvalidSsaValue;
+  std::vector<SsaValueId> b_yields;
+  std::vector<SsaInstId> pre_insts;
+  std::vector<SsaInstId> post_insts;
+  std::vector<SsaValueId> next_yields;
+
+  for (size_t k = body_start; k < reg.insts.size(); ++k) {
+    const SsaInstId iid = reg.insts[k];
+    const SsaInst& in = prog.insts[iid];
+    if (IsUnknownSideEffectCall(prog, in) || in.op == SsaOp::kReturn ||
+        in.op == SsaOp::kErrorBarrier || in.op == SsaOp::kGuardAssume ||
+        in.op == SsaOp::kAllocaScratch || IsStoreOp(in.op) ||
+        IsTrappingDivRem(in.op) || in.check_mode == SsaCheckMode::kCheckedOvf ||
+        (IsLoadOp(in.op) && (in.flags & 1U) != 0U)) {
+      return false;
+    }
+    if (IsReadonlyExternalCall(prog, in)) {
+      *saw_readonly_call = true;
+    }
+    if (in.op == SsaOp::kBreakIf) {
+      if (break_count > 0 || in.op_count != 1U + reg.carried_inits.size()) {
+        return false;
+      }
+      ++break_count;
+      break_pos = k;
+      b_cond = prog.Operand(iid, 0);
+      const auto ops = prog.Operands(iid);
+      b_yields.assign(ops.begin() + 1, ops.end());
+      continue;
+    }
+    if (in.op == SsaOp::kRegion) {
+      const SsaRegion& sr = prog.regions[in.sub_region];
+      // Support shape 2: single `kIf(cond) { kBreakIf(true, yields); }` with
+      // no else region and no inner loops/side effects.
+      if (sr.kind == SsaRegionKind::kIf &&
+          sr.else_region == kInvalidSsaRegion && sr.insts.size() == 1U &&
+          prog.insts[sr.insts[0]].op == SsaOp::kBreakIf && break_count == 0) {
+        const SsaInstId bi = sr.insts[0];
+        const SsaInst& bin = prog.insts[bi];
+        const SsaValueId inner_c = prog.Operand(bi, 0);
+        if (prog.insts[inner_c].op == SsaOp::kConstInt &&
+            prog.insts[inner_c].imm != 0 &&
+            bin.op_count == 1U + reg.carried_inits.size()) {
+          ++break_count;
+          break_pos = k;
+          b_cond = sr.loop_begin;
+          const auto ops = prog.Operands(bi);
+          b_yields.assign(ops.begin() + 1, ops.end());
+          continue;
+        }
+      }
+      return false;
+    }
+    if (in.op == SsaOp::kYield) {
+      if (k != reg.insts.size() - 1U ||
+          in.op_count != reg.carried_inits.size()) {
+        return false;
+      }
+      const auto ops = prog.Operands(iid);
+      next_yields.assign(ops.begin(), ops.end());
+      continue;
+    }
+    if (IsLoadOp(in.op)) {
+      if (in.op_count >= 1U) {
+        const uint8_t a = prog.insts[prog.Operand(iid, 0)].type.alias_set;
+        if (a == 0U) {
+          *saw_untagged_load = true;
+        } else {
+          read_aliases->insert(a);
+          chain_read_aliases->insert(a);
+        }
+      }
+      const SsaMemLocality loc =
+          ClassifyMemLocality(prog, iid, SsaRegionKind::kLoopWhile,
+                              kInvalidSsaValue, carried_args, w_defs);
+      if (loc == SsaMemLocality::kChained) saw_chained = true;
+    }
+    if (break_count == 0) {
+      pre_insts.push_back(iid);
+    } else {
+      post_insts.push_back(iid);
+    }
+  }
+  if (!saw_chained || break_count != 1 || b_cond == kInvalidSsaValue ||
+      break_pos >= reg.insts.size() || next_yields.empty()) {
+    return false;
+  }
+  out.chain_while_reg = wr;
+  out.chain_pre_insts = std::move(pre_insts);
+  out.chain_post_insts = std::move(post_insts);
+  out.chain_break_cond = b_cond;
+  out.chain_break_yields = std::move(b_yields);
+  out.chain_next_yields = std::move(next_yields);
+  return true;
+}
+
+[[nodiscard]] L25LoopAnalysis AnalyzeAutoAmacLoop(const LambSsaProgram& prog,
+                                                  SsaRegionId loop_r) {
+  L25LoopAnalysis res;
+  const SsaRegion& reg = prog.regions[loop_r];
+  if (reg.kind != SsaRegionKind::kLoopVec || reg.lanes != 1U ||
+      reg.insts.size() < 3U) {
+    return res;
+  }
+  CollectRegionDefs(prog, loop_r, res.defined_inside);
+  size_t body_start = 0;
+  for (; body_start < reg.insts.size(); ++body_start) {
+    const SsaInst& in = prog.insts[reg.insts[body_start]];
+    if (in.op != SsaOp::kRegionArg) break;
+    if (in.aux == 0U) res.iv = reg.insts[body_start];
+  }
+  if (res.iv == kInvalidSsaValue) return res;
+  if (reg.loop_begin == kInvalidSsaValue ||
+      (prog.insts[reg.loop_begin].type != SsaType::I64() &&
+       prog.insts[reg.loop_begin].type != SsaType::U64())) {
+    return res;
+  }
+
+  // Pre-scan all alias domains written vs read inside the loop to identify
+  // RMW domains and verify precondition 2 (side-effect boundary).
+  std::unordered_set<uint8_t> written_aliases;
+  std::unordered_set<uint8_t> read_aliases;
+  std::unordered_set<uint8_t> chain_read_aliases;
+  bool saw_any_error_barrier = false;
+  bool saw_trapping_div_rem = false;
+  bool saw_untagged_load = false;
+  bool saw_readonly_call = false;
+  std::unordered_set<SsaValueId> empty_carried;
+
+  auto scan_effects = [&](auto&& self, SsaRegionId rid, bool in_while) -> bool {
+    for (const SsaInstId iid : prog.regions[rid].insts) {
+      const SsaInst& in = prog.insts[iid];
+      if (IsUnknownSideEffectCall(prog, in) || in.op == SsaOp::kReturn ||
+          in.op == SsaOp::kGuardAssume || in.op == SsaOp::kAllocaScratch) {
+        return false;
+      }
+      if (IsReadonlyExternalCall(prog, in)) {
+        saw_readonly_call = true;
+      }
+      if (!in_while && in.op == SsaOp::kBreakIf) {
+        return false;
+      }
+      if (IsLoadOp(in.op) && (in.flags & 1U) != 0U) {
+        return false;  // Do not split/reorder volatile loads across stages.
+      }
+      if (IsTrappingDivRem(in.op)) {
+        saw_trapping_div_rem = true;
+      }
+      if (in.op == SsaOp::kErrorBarrier) {
+        saw_any_error_barrier = true;
+      }
+      if (IsStoreOp(in.op)) {
+        if (in.op_count == 0U) return false;
+        const uint8_t a = prog.insts[prog.Operand(iid, 0)].type.alias_set;
+        if (a == 0U) return false;  // Cannot prove disjointness / RMW safety.
+        written_aliases.insert(a);
+      } else if (IsLoadOp(in.op) && in.op_count >= 1U) {
+        const uint8_t a = prog.insts[prog.Operand(iid, 0)].type.alias_set;
+        if (a == 0U) {
+          saw_untagged_load = true;
+        } else {
+          read_aliases.insert(a);
+        }
+      }
+      if (in.op == SsaOp::kRegion) {
+        const SsaRegion& sr = prog.regions[in.sub_region];
+        if (sr.kind == SsaRegionKind::kIf) {
+          if (!self(self, in.sub_region, in_while)) return false;
+          if (sr.else_region != kInvalidSsaRegion &&
+              !self(self, sr.else_region, in_while)) {
+            return false;
+          }
+        } else if (sr.kind == SsaRegionKind::kLoopWhile && !in_while &&
+                   rid == loop_r && !res.has_chained_while) {
+          res.has_chained_while = true;
+          res.chain_while_inst = iid;
+          if (!ExtractCanonicalCollisionWhile(
+                  prog, in.sub_region, res, &read_aliases, &chain_read_aliases,
+                  &saw_untagged_load, &saw_readonly_call)) {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  if (!scan_effects(scan_effects, loop_r, /*in_while=*/false)) return res;
+
+  // Reject unguarded trapping div/rem paired with an error barrier (deferring
+  // the barrier could expose UB on an error row). Also reject untagged loads
+  // or readonly external calls when the loop mutates any alias domain.
+  if (saw_any_error_barrier && saw_trapping_div_rem) return res;
+  if (!written_aliases.empty() && (saw_untagged_load || saw_readonly_call)) {
+    return res;
+  }
+  for (const uint8_t ca : chain_read_aliases) {
+    if (written_aliases.contains(ca)) {
+      return res;  // Chain reads run before later rows retire S2 stores.
+    }
+  }
+  res.written_aliases = written_aliases;
+
+  for (const uint8_t a : written_aliases) {
+    if (read_aliases.contains(a)) {
+      res.rmw_aliases.insert(a);
+      res.has_rmw = true;
+    }
+  }
+
+  // Assign stage numbers `0..K` along def-use + alias ordering edges.
+  auto get_alias_of_mem = [&](SsaInstId iid) -> uint8_t {
+    if (prog.insts[iid].op_count == 0U) return 0U;
+    return prog.insts[prog.Operand(iid, 0)].type.alias_set;
+  };
+
+  size_t s0_vec_ops = 0;
+  bool s0_has_hash = false;
+  std::vector<SsaInstId> deferred_rmw_loads;
+  std::vector<SsaInstId> stores_seen;
+  std::unordered_map<uint8_t, uint32_t> alias_write_stage;
+
+  // Helper computing the max operand stage across a pure/readonly `kIf`
+  // subtree, and rejecting any `kIf` containing side effects/calls/barriers/
+  // mutable reads (fail closed — never split stateful conditionals).
+  auto inspect_if = [&](auto&& self, SsaRegionId r, bool* ok,
+                        bool* has_irreg_in_if, uint32_t* max_st) -> void {
+    const SsaRegion& rr = prog.regions[r];
+    if (rr.loop_begin != kInvalidSsaValue) {
+      if (const auto it = res.stage_of.find(rr.loop_begin);
+          it != res.stage_of.end()) {
+        *max_st = std::max(*max_st, it->second);
+      }
+    }
+    for (const SsaInstId x : rr.insts) {
+      const SsaInst& xi = prog.insts[x];
+      const uint8_t xa = (IsLoadOp(xi.op) && xi.op_count >= 1U)
+                             ? prog.insts[prog.Operand(x, 0)].type.alias_set
+                             : 0U;
+      if (xi.op == SsaOp::kErrorBarrier || IsStoreOp(xi.op) ||
+          xi.op == SsaOp::kCallBc || xi.op == SsaOp::kCallCold ||
+          xi.op == SsaOp::kCallInternal ||
+          (IsLoadOp(xi.op) &&
+           (!IsAliasReadonly(prog, xa) || written_aliases.contains(xa)))) {
+        *ok = false;
+        return;
+      }
+      if (IsLoadOp(xi.op)) {
+        const SsaMemLocality loc = ClassifyMemLocality(
+            prog, x, reg.kind, res.iv, empty_carried, res.defined_inside);
+        if (loc == SsaMemLocality::kIrregular ||
+            loc == SsaMemLocality::kChained) {
+          *has_irreg_in_if = true;
+        }
+      }
+      for (const SsaValueId op : prog.Operands(x)) {
+        if (const auto it = res.stage_of.find(op); it != res.stage_of.end()) {
+          *max_st = std::max(*max_st, it->second);
+        }
+      }
+      if (xi.op == SsaOp::kRegion) {
+        const SsaRegionId sub = xi.sub_region;
+        if (prog.regions[sub].kind != SsaRegionKind::kIf) {
+          *ok = false;
+          return;
+        }
+        self(self, sub, ok, has_irreg_in_if, max_st);
+        if (!*ok) return;
+        if (prog.regions[sub].else_region != kInvalidSsaRegion) {
+          self(self, prog.regions[sub].else_region, ok, has_irreg_in_if,
+               max_st);
+          if (!*ok) return;
+        }
+      }
+    }
+  };
+
+  for (size_t k = body_start; k < reg.insts.size(); ++k) {
+    const SsaInstId iid = reg.insts[k];
+    const SsaInst& in = prog.insts[iid];
+    if (in.op == SsaOp::kYield) continue;
+
+    // A nested `kIf` with stateful/call/barrier ops is rejected (fail closed);
+    // pure/readonly `kIf`s inherit the max stage of their condition & body.
+    uint32_t st = 0;
+    if (in.op == SsaOp::kRegion &&
+        prog.regions[in.sub_region].kind == SsaRegionKind::kIf) {
+      bool ok = true;
+      bool if_irreg = false;
+      inspect_if(inspect_if, in.sub_region, &ok, &if_irreg, &st);
+      if (ok && prog.regions[in.sub_region].else_region != kInvalidSsaRegion) {
+        inspect_if(inspect_if, prog.regions[in.sub_region].else_region, &ok,
+                   &if_irreg, &st);
+      }
+      if (!ok) return res;
+      if (if_irreg) {
+        st += 1U;
+        res.has_irregular = true;
+      }
+      res.stage_of[iid] = st;
+      res.max_stage = std::max(res.max_stage, st);
+      continue;
+    }
+
+    for (const SsaValueId op : prog.Operands(iid)) {
+      if (const auto it = res.stage_of.find(op); it != res.stage_of.end()) {
+        st = std::max(st, it->second);
+      }
+    }
+    if (in.op == SsaOp::kRegion && iid == res.chain_while_inst) {
+      const SsaRegion& wr = prog.regions[in.sub_region];
+      for (const SsaValueId c : wr.carried_inits) {
+        if (const auto it = res.stage_of.find(c); it != res.stage_of.end()) {
+          st = std::max(st, it->second);
+        }
+      }
+      st += 1U;
+      res.has_irregular = true;
+      res.stage_of[iid] = st;
+      res.max_stage = std::max(res.max_stage, st);
+      continue;
+    }
+    if (in.op == SsaOp::kRegionResult && in.op_count == 1U) {
+      if (const auto it = res.stage_of.find(prog.Operand(iid, 0));
+          it != res.stage_of.end()) {
+        st = it->second;
+      }
+      res.stage_of[iid] = st;
+      continue;
+    }
+
+    if (IsLoadOp(in.op)) {
+      const uint8_t a = get_alias_of_mem(iid);
+      const SsaMemLocality loc = ClassifyMemLocality(
+          prog, iid, reg.kind, res.iv, empty_carried, res.defined_inside);
+      res.locality[iid] = loc;
+      if (a != 0U && res.rmw_aliases.contains(a)) {
+        // Precondition 3: keep RMW load paired with its commit store in S_K.
+        // Do NOT force `has_irregular` on purely sequential RMW loops.
+        if (loc == SsaMemLocality::kIrregular ||
+            loc == SsaMemLocality::kChained) {
+          res.has_irregular = true;
+        }
+        if (alias_write_stage.contains(a)) {
+          st = std::max(st, alias_write_stage[a]);
+        }
+        deferred_rmw_loads.push_back(iid);
+      } else if (loc == SsaMemLocality::kIrregular ||
+                 loc == SsaMemLocality::kChained) {
+        st += 1U;
+        res.has_irregular = true;
+      } else if (a != 0U && alias_write_stage.contains(a)) {
+        st = std::max(st, alias_write_stage[a]);
+      }
+    } else if (IsStoreOp(in.op)) {
+      const uint8_t a = get_alias_of_mem(iid);
+      stores_seen.push_back(iid);
+      alias_write_stage[a] = std::max(alias_write_stage[a], st);
+    } else if (st == 0U && !IsRaisingOp(in) && in.op != SsaOp::kPrefetch) {
+      if (in.op == SsaOp::kHashInt64 || in.op == SsaOp::kHashCombine64) {
+        s0_has_hash = true;
+        ++s0_vec_ops;
+      } else if (in.type.IsInt() &&
+                 (in.op == SsaOp::kAdd || in.op == SsaOp::kSub ||
+                  in.op == SsaOp::kMul || in.op == SsaOp::kAnd ||
+                  in.op == SsaOp::kOr || in.op == SsaOp::kXor ||
+                  in.op == SsaOp::kShl || in.op == SsaOp::kLShr)) {
+        ++s0_vec_ops;
+      }
+    }
+    res.stage_of[iid] = st;
+    res.max_stage = std::max(res.max_stage, st);
+  }
+
+  // Cap stage depth to keep ring L1 footprint bounded.
+  if (res.max_stage > 4U) return res;
+
+  // Precondition 3: Ensure RMW loads and ALL stores sit in final commit stage
+  // S_K (if any non-RMW store landed before S_K when `preserve_order` or
+  // deferred errors or RMW exist, fail closed).
+  if (res.has_irregular) {
+    if (res.max_stage == 0U) {
+      res.max_stage = 1U;
+    }
+    const uint32_t final_stage = res.max_stage;
+    for (const SsaInstId rld : deferred_rmw_loads) {
+      res.stage_of[rld] = final_stage;
+    }
+    // Loop-carried accumulators are only valid/updated in the ordered commit
+    // stage S_K, so any instruction depending on a carried `kRegionArg` must
+    // execute in S_K rather than reading a stale carried value in S_0..S_{K-1}.
+    for (size_t k = 0; k < body_start; ++k) {
+      const SsaInstId cid = reg.insts[k];
+      if (prog.insts[cid].op == SsaOp::kRegionArg && prog.insts[cid].aux > 0U) {
+        res.stage_of[cid] = final_stage;
+      }
+    }
+    // Propagate final_stage upward to instructions depending on RMW loads or
+    // carried loop-state args.
+    for (size_t k = body_start; k < reg.insts.size(); ++k) {
+      const SsaInstId iid = reg.insts[k];
+      const SsaInst& in = prog.insts[iid];
+      if (in.op == SsaOp::kYield) continue;
+      uint32_t st = res.stage_of[iid];
+      for (const SsaValueId op : prog.Operands(iid)) {
+        if (const auto it = res.stage_of.find(op); it != res.stage_of.end()) {
+          st = std::max(st, it->second);
+        }
+      }
+      if (in.op == SsaOp::kRegion &&
+          prog.regions[in.sub_region].kind == SsaRegionKind::kIf) {
+        bool ok = true;
+        bool dummy_irreg = false;
+        inspect_if(inspect_if, in.sub_region, &ok, &dummy_irreg, &st);
+        if (prog.regions[in.sub_region].else_region != kInvalidSsaRegion) {
+          inspect_if(inspect_if, prog.regions[in.sub_region].else_region, &ok,
+                     &dummy_irreg, &st);
+        }
+      }
+      res.stage_of[iid] = st;
+      res.max_stage = std::max(res.max_stage, st);
+    }
+    // Remove carried `kRegionArg`s from `stage_of` so they are never placed in
+    // inter-stage ring buffers (they map directly to `kLoopStateMachine`'s
+    // carried state in S_K).
+    for (size_t k = 0; k < body_start; ++k) {
+      const SsaInstId cid = reg.insts[k];
+      if (prog.insts[cid].op == SsaOp::kRegionArg && prog.insts[cid].aux > 0U) {
+        res.stage_of.erase(cid);
+      }
+    }
+    const uint32_t commit_stage = res.max_stage;
+    if (commit_stage > 4U) return res;
+    for (const SsaInstId st_id : stores_seen) {
+      if (res.stage_of[st_id] < commit_stage) {
+        // Preconditions 3/4/5 & WAW safety: fail closed if any store would
+        // execute before the ordered commit stage S_K.
+        return res;
+      }
+    }
+    // Precondition 4: if any error barrier exists in s < commit_stage,
+    // ordered error retirement defers it to S_K. Fail closed if any memory,
+    // call, or trapping op follows a deferred barrier in the same stage
+    // (otherwise it would execute unguarded on a faulting row).
+    std::unordered_set<uint32_t> barrier_stages;
+    for (size_t k = body_start; k < reg.insts.size(); ++k) {
+      const SsaInstId iid = reg.insts[k];
+      const SsaInst& in = prog.insts[iid];
+      if (in.op == SsaOp::kYield) continue;
+      const uint32_t st = res.stage_of[iid];
+      if (in.op == SsaOp::kErrorBarrier && st < commit_stage) {
+        res.has_deferred_error = true;
+        barrier_stages.insert(st);
+      } else if (barrier_stages.contains(st) &&
+                 (IsLoadOp(in.op) || IsStoreOp(in.op) ||
+                  in.op == SsaOp::kCallBc || in.op == SsaOp::kCallCold ||
+                  in.op == SsaOp::kCallInternal || IsTrappingDivRem(in.op) ||
+                  in.op == SsaOp::kRegion)) {
+        return res;
+      }
+    }
+    // Also re-check whether a `kLoad` in `s < commit_stage` reads a written
+    // alias domain (unsafe read-after-write or write-after-read split).
+    for (size_t k = body_start; k < reg.insts.size(); ++k) {
+      const SsaInstId iid = reg.insts[k];
+      if (!IsLoadOp(prog.insts[iid].op)) continue;
+      const uint8_t a = get_alias_of_mem(iid);
+      if (a != 0U && written_aliases.contains(a) &&
+          res.stage_of[iid] < commit_stage) {
+        return res;
+      }
+    }
+    // Ensure a `kPrefetch` stays in the stage of its pointer (never past the
+    // load consuming it).
+    for (size_t k = body_start; k < reg.insts.size(); ++k) {
+      const SsaInstId iid = reg.insts[k];
+      if (prog.insts[iid].op == SsaOp::kPrefetch &&
+          prog.insts[iid].op_count >= 1U) {
+        const SsaValueId ptr = prog.Operand(iid, 0);
+        if (const auto it = res.stage_of.find(ptr); it != res.stage_of.end()) {
+          res.stage_of[iid] = it->second;
+        }
+      }
+    }
+    // Check if an error barrier is inside `kIf` when there is a deferred
+    // error -> already rejected above.
+    // Disallow `kErrorBarrier` inside a `kLoopVec` with non-const non-scalar
+    // return type (wait: only if `has_deferred_error` and return_type is
+    // struct return_type2).
+    if (res.has_deferred_error &&
+        prog.return_type2.kind != SsaScalarKind::kVoid) {
+      return res;
+    }
+  }
+
+  res.has_simd_stage0 = s0_has_hash || s0_vec_ops >= 2U;
+  res.eligible = true;
+  return res;
+}
+
 void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
                         LambSsaOptStats& stats) {
   const uint8_t W = opts.target_vec_lanes_64;
@@ -2865,13 +3756,224 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
         return inst.check_mode != SsaCheckMode::kCheckedOvf;
       case SsaOp::kLoadAt: {
         const SsaValueId base = prog.operand_pool[inst.op_begin];
-        const auto* dom = prog.FindAliasDomain(prog.insts[base].type.alias_set);
-        return dom != nullptr && dom->readonly;
+        return IsAliasReadonly(prog, prog.insts[base].type.alias_set);
       }
       default:
         return false;
     }
   };
+
+  // First, wrap standalone `kLoopVec(lanes=1)` loops that combine SIMD-able
+  // stage-0 compute with irregular loads into an L1-resident sub-tile
+  // `kLoopTile(B=256)` so the splitter below handles them uniformly.
+  const size_t pre_tile_regions = prog.regions.size();
+  for (size_t rid = 0; rid < pre_tile_regions; ++rid) {
+    if (prog.regions[rid].kind == SsaRegionKind::kLoopTile ||
+        prog.regions[rid].kind == SsaRegionKind::kLoopStateMachine) {
+      continue;
+    }
+    for (size_t pos = 0; pos < prog.regions[rid].insts.size(); ++pos) {
+      const SsaInstId r_inst = prog.regions[rid].insts[pos];
+      if (prog.insts[r_inst].op != SsaOp::kRegion) continue;
+      const SsaRegionId loop_id = prog.insts[r_inst].sub_region;
+      if (prog.regions[loop_id].kind != SsaRegionKind::kLoopVec ||
+          prog.regions[loop_id].lanes != 1U) {
+        continue;
+      }
+      const L25LoopAnalysis ana = AnalyzeAutoAmacLoop(prog, loop_id);
+      if (!ana.eligible || !ana.has_irregular || !ana.has_simd_stage0 ||
+          ana.has_chained_while || ana.has_deferred_error) {
+        continue;
+      }
+      // Verify the loop actually has a vectorizable prefix ending before an
+      // irregular load (so tiling doesn't wrap an un-splittable loop).
+      const auto& linsts = prog.regions[loop_id].insts;
+      size_t bs = 0;
+      while (bs < linsts.size() &&
+             prog.insts[linsts[bs]].op == SsaOp::kRegionArg) {
+        ++bs;
+      }
+      size_t sp = bs;
+      size_t alu_cnt = 0;
+      bool saw_h = false;
+      std::unordered_set<SsaValueId> pset{ana.iv};
+      for (; sp < linsts.size(); ++sp) {
+        const SsaInstId iid = linsts[sp];
+        const SsaInst& in = prog.insts[iid];
+        if (!is_vec_op(in)) break;
+        if (in.op == SsaOp::kLoadAt && prog.Operand(iid, 1) != ana.iv) break;
+        bool ok = true;
+        const auto ops = prog.Operands(iid);
+        for (size_t oi = 0; oi < ops.size(); ++oi) {
+          const SsaValueId op = ops[oi];
+          if (op == ana.iv && !(in.op == SsaOp::kLoadAt && oi == 1U)) {
+            ok = false;
+            break;
+          }
+          if (ana.defined_inside.contains(op) && !pset.contains(op)) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) break;
+        if (in.op == SsaOp::kHashInt64 || in.op == SsaOp::kHashCombine64) {
+          saw_h = true;
+        }
+        if (in.op != SsaOp::kLoadAt && in.op != SsaOp::kConstInt) ++alu_cnt;
+        pset.insert(iid);
+      }
+      if (!(saw_h || alu_cnt >= 2U) || sp >= linsts.size() - 1U) continue;
+      // Only auto-tile loops whose `loop_begin` / `loop_end` are I64/U64 and
+      // have <= 4 carried values.
+      const SsaValueId orig_lb = prog.regions[loop_id].loop_begin;
+      const SsaValueId orig_le = prog.regions[loop_id].loop_end;
+      if (orig_lb == kInvalidSsaValue || orig_le == kInvalidSsaValue) continue;
+      if (prog.insts[orig_lb].type != SsaType::I64() &&
+          prog.insts[orig_lb].type != SsaType::U64()) {
+        continue;
+      }
+      const std::vector<SsaValueId> orig_inits =
+          prog.regions[loop_id].carried_inits;
+      const std::vector<SsaType> orig_res = prog.regions[loop_id].result_types;
+      if (orig_inits.size() > 4U || orig_inits.size() != orig_res.size()) {
+        continue;
+      }
+      std::unordered_set<SsaValueId> cut_set;
+      for (size_t k = sp; k < linsts.size(); ++k) {
+        for (const SsaValueId op : prog.Operands(linsts[k])) {
+          if (op != ana.iv && pset.contains(op)) cut_set.insert(op);
+        }
+      }
+      if (cut_set.empty() || cut_set.size() > 4U) continue;
+      const SsaType iv_ty = prog.insts[orig_lb].type;
+      constexpr uint32_t kAutoTileRows = 256U;
+
+      const auto tile_r = static_cast<SsaRegionId>(prog.regions.size());
+      SsaRegion tile_reg;
+      tile_reg.kind = SsaRegionKind::kLoopTile;
+      tile_reg.parent = static_cast<SsaRegionId>(rid);
+      tile_reg.tag = prog.regions[loop_id].tag + ".tile";
+      tile_reg.lanes = 1U;
+      tile_reg.tile_rows = kAutoTileRows;
+      tile_reg.nuw_step = true;
+      tile_reg.loop_begin = orig_lb;
+      tile_reg.loop_end = orig_le;
+      tile_reg.carried_inits = orig_inits;
+      tile_reg.result_types = orig_res;
+      prog.regions.push_back(std::move(tile_reg));
+
+      const SsaValueId tile_iv = AppendSsaInst(
+          prog, tile_r,
+          SsaInst{.op = SsaOp::kRegionArg, .type = iv_ty, .aux = 0}, {});
+      std::vector<SsaValueId> tile_carried;
+      tile_carried.reserve(orig_inits.size());
+      for (size_t c = 0; c < orig_inits.size(); ++c) {
+        tile_carried.push_back(
+            AppendSsaInst(prog, tile_r,
+                          SsaInst{.op = SsaOp::kRegionArg,
+                                  .type = orig_res[c],
+                                  .aux = static_cast<uint32_t>(c + 1U)},
+                          {}));
+      }
+      const SsaValueId c_tile =
+          AppendSsaInst(prog, tile_r,
+                        SsaInst{.op = SsaOp::kConstInt,
+                                .type = iv_ty,
+                                .imm = static_cast<int64_t>(kAutoTileRows)},
+                        {});
+      const SsaValueId tend_raw =
+          AppendSsaInst(prog, tile_r,
+                        SsaInst{.op = SsaOp::kAdd,
+                                .type = iv_ty,
+                                .check_mode = SsaCheckMode::kNuw},
+                        std::array{tile_iv, c_tile});
+      const SsaValueId tend_cmp =
+          AppendSsaInst(prog, tile_r,
+                        SsaInst{.op = SsaOp::kICmp,
+                                .type = SsaType::Bool(1),
+                                .cmp_pred = SsaCmpPred::kULt},
+                        std::array{tend_raw, orig_le});
+      const SsaValueId tend = AppendSsaInst(
+          prog, tile_r, SsaInst{.op = SsaOp::kSelect, .type = iv_ty},
+          std::array{tend_cmp, tend_raw, orig_le});
+
+      prog.regions[loop_id].parent = tile_r;
+      prog.regions[loop_id].loop_begin = tile_iv;
+      prog.regions[loop_id].loop_end = tend;
+      prog.regions[loop_id].carried_inits = tile_carried;
+      prog.regions[tile_r].insts.push_back(r_inst);
+
+      std::vector<SsaValueId> yvals;
+      if (!orig_res.empty()) {
+        yvals.push_back(r_inst);
+        for (size_t c = 1; c < orig_res.size(); ++c) {
+          yvals.push_back(
+              AppendSsaInst(prog, tile_r,
+                            SsaInst{.op = SsaOp::kRegionResult,
+                                    .type = orig_res[c],
+                                    .aux = static_cast<uint32_t>(c)},
+                            std::array{r_inst}));
+        }
+      }
+      (void)AppendSsaInst(prog, tile_r,
+                          SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                          yvals);
+
+      SsaInst tile_inst;
+      tile_inst.op = SsaOp::kRegion;
+      tile_inst.type = orig_res.empty() ? SsaType::Void() : orig_res[0];
+      tile_inst.sub_region = tile_r;
+      const SsaValueId tile_reg_id =
+          AppendSsaInst(prog, kInvalidSsaRegion, tile_inst, {});
+      SsaSubstTable wrap_subst(prog.insts.size());
+      if (!orig_res.empty()) {
+        wrap_subst.Bind(r_inst, tile_reg_id);
+      }
+      std::vector<SsaInstId> insert_seq{tile_reg_id};
+      for (size_t c = 1; c < orig_res.size(); ++c) {
+        insert_seq.push_back(
+            AppendSsaInst(prog, kInvalidSsaRegion,
+                          SsaInst{.op = SsaOp::kRegionResult,
+                                  .type = orig_res[c],
+                                  .aux = static_cast<uint32_t>(c)},
+                          std::array{tile_reg_id}));
+      }
+      wrap_subst.Apply(prog);
+      // Wait: restore inner `r_inst` inside `tile_r`'s yield operand (since
+      // `wrap_subst.Apply` replaced uses of `r_inst` globally).
+      if (!orig_res.empty()) {
+        for (const SsaInstId tid : prog.regions[tile_r].insts) {
+          const SsaInst& tin = prog.insts[tid];
+          if (tin.op == SsaOp::kYield && tin.op_count > 0U) {
+            prog.operand_pool[tin.op_begin] = r_inst;
+          } else if (tin.op == SsaOp::kRegionResult && tin.op_count == 1U &&
+                     prog.operand_pool[tin.op_begin] == tile_reg_id) {
+            prog.operand_pool[tin.op_begin] = r_inst;
+          }
+        }
+      }
+      // Also update any pre-existing external `kRegionResult`s referencing
+      // `r_inst` outside `tile_r` to reference `tile_reg_id`.
+      for (size_t k = 0; k < prog.insts.size(); ++k) {
+        auto& in = prog.insts[k];
+        if (in.op == SsaOp::kRegionResult && in.op_count == 1U &&
+            prog.operand_pool[in.op_begin] == r_inst) {
+          const bool inside_tile =
+              std::ranges::find(prog.regions[tile_r].insts,
+                                static_cast<SsaInstId>(k)) !=
+              prog.regions[tile_r].insts.end();
+          if (!inside_tile) {
+            prog.operand_pool[in.op_begin] = tile_reg_id;
+          }
+        }
+      }
+      auto& pinsts = prog.regions[rid].insts;
+      pinsts.erase(pinsts.begin() + static_cast<ptrdiff_t>(pos));
+      pinsts.insert(pinsts.begin() + static_cast<ptrdiff_t>(pos),
+                    insert_seq.begin(), insert_seq.end());
+      pos += insert_seq.size() - 1U;
+    }
+  }
 
   const size_t initial_region_count = prog.regions.size();
   SsaSubstTable mbuf_subst(prog.insts.size());
@@ -2905,15 +4007,19 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
       if (prog.regions[loop_id].loop_begin != tile_iv) continue;
       if (prog.regions[loop_id].insts.size() < 4U) continue;
 
+      // Stage A fail-closed precondition check before any micro-buffer split.
+      const L25LoopAnalysis ana = AnalyzeAutoAmacLoop(prog, loop_id);
+      if (!ana.eligible) continue;
+
       const std::string loop_tag = prog.regions[loop_id].tag;
       const SsaValueId lb = prog.regions[loop_id].loop_begin;
       const SsaValueId le = prog.regions[loop_id].loop_end;
       const std::vector<SsaInstId> loop_insts = prog.regions[loop_id].insts;
 
       // Identify the IV (`kRegionArg` with aux==0) and check for a non-empty
-      // vectorizable prefix that includes at least one `kHashInt64` or
-      // `kHashCombine64` (highest SIMD-vs-random-access payoff) followed by a
-      // stateful/random-access suffix.
+      // vectorizable prefix (containing `kHash*`, or >=2 ALU ops when the
+      // suffix has `kIrregular` loads) followed by a stateful/random-access
+      // suffix.
       SsaValueId iv = kInvalidSsaValue;
       size_t body_start = 0;
       for (; body_start < loop_insts.size(); ++body_start) {
@@ -2925,6 +4031,7 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
 
       size_t split_at = body_start;
       bool saw_hash = false;
+      size_t alu_count = 0;
       std::unordered_set<SsaValueId> prefix_set;
       prefix_set.insert(iv);
       for (; split_at < loop_insts.size(); ++split_at) {
@@ -2958,9 +4065,13 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
         if (in.op == SsaOp::kHashInt64 || in.op == SsaOp::kHashCombine64) {
           saw_hash = true;
         }
+        if (in.op != SsaOp::kLoadAt && in.op != SsaOp::kConstInt) {
+          ++alu_count;
+        }
         prefix_set.insert(iid);
       }
-      if (!saw_hash || split_at >= loop_insts.size() - 1U) continue;
+      const bool prefix_ok = saw_hash || (ana.has_irregular && alu_count >= 2U);
+      if (!prefix_ok || split_at >= loop_insts.size() - 1U) continue;
 
       // Find all prefix values consumed by the suffix (the minimal cut set).
       std::unordered_set<SsaValueId> suffix_uses;
@@ -3008,11 +4119,11 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
 
       // Allocate one disjoint L1 micro-buffer per cut value in entry_region.
       const size_t n_cut = cut_vals.size();
+      if (MaxAliasDomainId(prog) + n_cut > 255U) continue;
       std::vector<SsaValueId> scratch_ptrs;
       scratch_ptrs.reserve(n_cut);
       for (size_t c = 0; c < n_cut; ++c) {
-        const auto alias_id =
-            static_cast<uint8_t>(prog.alias_domains.size() + 1U);
+        const auto alias_id = static_cast<uint8_t>(MaxAliasDomainId(prog) + 1U);
         prog.alias_domains.push_back(SsaAliasDomain{
             .id = alias_id,
             .name = "l1_mbuf_" + std::to_string(alias_id),
@@ -3179,8 +4290,9 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
         new_suffix_insts.push_back(suf_rel);
       }
       for (size_t c = 0; c < n_cut; ++c) {
+        const SsaType cut_ty = prog.insts[cut_vals[c]].type.Scalar();
         const auto ld_id = static_cast<SsaValueId>(prog.insts.size());
-        SsaInst ld{.op = SsaOp::kLoadAt, .type = SsaType::I64(), .aux = 8};
+        SsaInst ld{.op = SsaOp::kLoadAt, .type = cut_ty, .aux = 8};
         ld.op_begin = static_cast<uint32_t>(prog.operand_pool.size());
         ld.op_count = 2U;
         prog.operand_pool.push_back(scratch_ptrs[c]);
@@ -3205,16 +4317,1524 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
   mbuf_subst.Apply(prog);
 }
 
-// Pass 5: AMAC State-Machine accounting & ring validation (A5-1).
+// L25 helper: clones a pure/load/store `kIf` subtree into `dst_r` with
+// remapped SSA values and proper `.parent` links.
+SsaRegionId CloneIfSubtree(LambSsaProgram& prog, SsaRegionId src_r,
+                           SsaRegionId new_parent,
+                           std::unordered_map<SsaValueId, SsaValueId>& vmap) {
+  auto remap = [&](SsaValueId v) -> SsaValueId {
+    if (v == kInvalidSsaValue) return v;
+    if (const auto it = vmap.find(v); it != vmap.end()) return it->second;
+    return v;
+  };
+  const SsaRegion src = prog.regions[src_r];
+  const auto dst_r = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion dst;
+  dst.kind = src.kind;
+  dst.parent = new_parent;
+  dst.tag = src.tag;
+  dst.lanes = src.lanes;
+  dst.branch_hint = src.branch_hint;
+  dst.loop_begin = remap(src.loop_begin);
+  dst.result_types = src.result_types;
+  prog.regions.push_back(std::move(dst));
+
+  const std::vector<SsaInstId> src_insts = src.insts;
+  for (const SsaInstId old_id : src_insts) {
+    SsaInst ni = prog.insts[old_id];
+    if (ni.op == SsaOp::kRegion) {
+      ni.sub_region = CloneIfSubtree(prog, ni.sub_region, dst_r, vmap);
+    }
+    const auto span = prog.Operands(old_id);
+    std::vector<SsaValueId> nops;
+    nops.reserve(span.size());
+    for (const SsaValueId ov : span) nops.push_back(remap(ov));
+    vmap[old_id] = AppendSsaInst(prog, dst_r, ni, nops);
+  }
+  if (src.kind == SsaRegionKind::kIf && src.else_region != kInvalidSsaRegion) {
+    const SsaRegionId new_else =
+        CloneIfSubtree(prog, src.else_region, dst_r, vmap);
+    prog.regions[dst_r].else_region = new_else;
+  }
+  return dst_r;
+}
+
+// L25 Stage C (fixed-depth K >= 1 counted pipelines): lowers a verified
+// `kLoopVec(lanes=1)` into `kLoopStateMachine` with per-boundary SoA ring
+// buffers, stage-boundary `kPrefetch(addr, locality=0)`, RMW write-prefetch
+// separation, and ordered error retirement at S_K.
+bool LowerCountedLoopToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
+                                SsaInstId reg_inst_id, SsaRegionId loop_r,
+                                const L25LoopAnalysis& ana) {
+  if (!ana.has_irregular || ana.has_chained_while || ana.max_stage == 0U) {
+    return false;
+  }
+  const SsaRegion orig = prog.regions[loop_r];
+  if (orig.carried_inits.size() != orig.result_types.size()) return false;
+  if (orig.loop_begin == kInvalidSsaValue ||
+      (prog.insts[orig.loop_begin].type != SsaType::I64() &&
+       prog.insts[orig.loop_begin].type != SsaType::U64())) {
+    return false;
+  }
+  const uint32_t K = ana.max_stage;
+  const uint32_t num_stages = K + 1U;
+  const std::vector<SsaInstId> orig_insts = orig.insts;
+
+  size_t body_start = 0;
+  std::vector<SsaValueId> orig_carried;
+  for (; body_start < orig_insts.size(); ++body_start) {
+    const SsaInst& in = prog.insts[orig_insts[body_start]];
+    if (in.op != SsaOp::kRegionArg) break;
+    if (in.aux > 0U) orig_carried.push_back(orig_insts[body_start]);
+  }
+  std::vector<SsaValueId> yield_ops;
+  std::vector<std::vector<SsaInstId>> stage_insts(num_stages);
+  for (size_t k = body_start; k < orig_insts.size(); ++k) {
+    const SsaInstId iid = orig_insts[k];
+    if (prog.insts[iid].op == SsaOp::kYield) {
+      const auto ops = prog.Operands(iid);
+      yield_ops.assign(ops.begin(), ops.end());
+      continue;
+    }
+    const auto it = ana.stage_of.find(iid);
+    if (it == ana.stage_of.end() || it->second >= num_stages) return false;
+    stage_insts[it->second].push_back(iid);
+  }
+  // Compute per-boundary Live(b -> b+1) for forwarding across stages.
+  std::vector<std::vector<SsaValueId>> live_out(K);
+  std::vector<std::unordered_set<SsaValueId>> live_set(K);
+  auto record_use = [&](SsaValueId v, uint32_t use_stage) {
+    const auto it = ana.stage_of.find(v);
+    if (it == ana.stage_of.end()) return;
+    const uint32_t def_stage = it->second;
+    for (uint32_t b = def_stage; b < use_stage && b < K; ++b) {
+      if (live_set[b].insert(v).second) {
+        live_out[b].push_back(v);
+      }
+    }
+  };
+  for (uint32_t s = 0; s < num_stages; ++s) {
+    for (const SsaInstId iid : stage_insts[s]) {
+      const SsaInst& in = prog.insts[iid];
+      for (const SsaValueId op : prog.Operands(iid)) record_use(op, s);
+      if (in.op == SsaOp::kRegion &&
+          prog.regions[in.sub_region].kind == SsaRegionKind::kIf) {
+        auto walk_if = [&](auto&& self, SsaRegionId r) -> void {
+          const SsaRegion& rr = prog.regions[r];
+          if (rr.loop_begin != kInvalidSsaValue) record_use(rr.loop_begin, s);
+          for (const SsaInstId xi : rr.insts) {
+            for (const SsaValueId op : prog.Operands(xi)) record_use(op, s);
+            if (prog.insts[xi].op == SsaOp::kRegion) {
+              const SsaRegionId sub = prog.insts[xi].sub_region;
+              self(self, sub);
+              if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+                  prog.regions[sub].else_region != kInvalidSsaRegion) {
+                self(self, prog.regions[sub].else_region);
+              }
+            }
+          }
+        };
+        walk_if(walk_if, in.sub_region);
+        if (prog.regions[in.sub_region].else_region != kInvalidSsaRegion) {
+          walk_if(walk_if, prog.regions[in.sub_region].else_region);
+        }
+      }
+    }
+  }
+  for (const SsaValueId yv : yield_ops) record_use(yv, K);
+
+  // Also ensure any pointer/index needed to emit a prefetch at stage `s-1`
+  // is live at stage `s-1` (only emit prefetch when all address operands are
+  // available in `s-1`).
+  size_t max_bytes_per_slot = ana.has_deferred_error ? (1U + 8U) : 0U;
+  for (uint32_t b = 0; b < K; ++b) {
+    size_t bytes = ana.has_deferred_error ? 9U : 0U;
+    for (const SsaValueId v : live_out[b]) {
+      bytes += std::max<uint32_t>(
+          ScratchElemType(prog.insts[v].type).ElemBytes(), 1U);
+    }
+    max_bytes_per_slot = std::max(max_bytes_per_slot, bytes);
+  }
+  const uint8_t R = ChooseAmacRingSize(max_bytes_per_slot, num_stages);
+  const int64_t rmask_imm = static_cast<int64_t>(R - 1U);
+
+  const bool has_bail_val = prog.return_type.kind != SsaScalarKind::kVoid;
+  // Validate storable ring element types and alias-domain ID headroom before
+  // mutating `prog`.
+  size_t needed_aliases = 0U;
+  for (const SsaType rt : orig.result_types) {
+    if (!IsRingStorableType(rt)) return false;
+  }
+  for (uint32_t b = 0; b < K; ++b) {
+    for (const SsaValueId v : live_out[b]) {
+      if (!IsRingStorableType(prog.insts[v].type)) return false;
+      ++needed_aliases;
+    }
+  }
+  if (ana.has_deferred_error) {
+    if (has_bail_val && !IsRingStorableType(prog.return_type)) return false;
+    needed_aliases += static_cast<size_t>(K) * (has_bail_val ? 2U : 1U);
+  }
+  if (MaxAliasDomainId(prog) + needed_aliases > 255U) return false;
+
+  // Allocate per-boundary ring buffers in entry_region.
+  std::vector<std::unordered_map<SsaValueId, SsaValueId>> ring_ptrs(K);
+  for (uint32_t b = 0; b < K; ++b) {
+    for (const SsaValueId v : live_out[b]) {
+      ring_ptrs[b][v] = AllocateEntryScratch(
+          prog, "l1_amac", prog.insts[v].type, static_cast<uint32_t>(R));
+    }
+  }
+  std::vector<SsaValueId> err_ring(K, kInvalidSsaValue);
+  std::vector<SsaValueId> bail_ring(K, kInvalidSsaValue);
+  if (ana.has_deferred_error) {
+    for (uint32_t b = 0; b < K; ++b) {
+      err_ring[b] = AllocateEntryScratch(prog, "l1_amac_err", SsaType::U8(), R);
+      if (has_bail_val) {
+        bail_ring[b] =
+            AllocateEntryScratch(prog, "l1_amac_bail", prog.return_type, R);
+      }
+    }
+  }
+
+  // Build `kLoopStateMachine` region replacing `loop_r`.
+  const auto amac_r = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion amac_reg;
+  amac_reg.kind = SsaRegionKind::kLoopStateMachine;
+  amac_reg.parent = parent_r;
+  amac_reg.tag = orig.tag;
+  amac_reg.lanes = 1U;
+  amac_reg.trip_hint = orig.trip_hint;
+  amac_reg.amac_ring_size = R;
+  amac_reg.loop_role = SsaLoopRole::kAmacRing;
+  amac_reg.disable_vec_unroll = true;
+  amac_reg.nuw_step = true;
+  amac_reg.loop_begin = orig.loop_begin;
+  amac_reg.loop_end = orig.loop_end;
+  amac_reg.carried_inits = orig.carried_inits;
+  amac_reg.result_types = orig.result_types;
+  prog.regions.push_back(std::move(amac_reg));
+
+  std::vector<SsaValueId> new_carried;
+  new_carried.reserve(orig.carried_inits.size());
+  for (size_t c = 0; c < orig.carried_inits.size(); ++c) {
+    new_carried.push_back(
+        AppendSsaInst(prog, amac_r,
+                      SsaInst{.op = SsaOp::kRegionArg,
+                              .type = orig.result_types[c],
+                              .aux = static_cast<uint32_t>(c + 1U)},
+                      {}));
+  }
+  const SsaType iv_ty = orig.loop_begin != kInvalidSsaValue
+                            ? prog.insts[orig.loop_begin].type
+                            : SsaType::I64();
+  std::vector<SsaRegionId> stage_rids(num_stages, kInvalidSsaRegion);
+  for (uint32_t s = 0; s < num_stages; ++s) {
+    const auto sr = static_cast<SsaRegionId>(prog.regions.size());
+    SsaRegion sreg;
+    sreg.kind = SsaRegionKind::kBlock;
+    sreg.parent = amac_r;
+    sreg.tag = orig.tag + ".s" + std::to_string(s);
+    if (s == K) sreg.result_types = orig.result_types;
+    prog.regions.push_back(std::move(sreg));
+    prog.regions[amac_r].sub_stages.push_back(sr);
+    stage_rids[s] = sr;
+  }
+
+  for (uint32_t s = 0; s < num_stages; ++s) {
+    const SsaRegionId sr = stage_rids[s];
+    const SsaValueId s_iv = AppendSsaInst(
+        prog, sr, SsaInst{.op = SsaOp::kRegionArg, .type = iv_ty, .aux = 0},
+        {});
+    const SsaValueId c_rmask = AppendSsaInst(
+        prog, sr,
+        SsaInst{.op = SsaOp::kConstInt, .type = iv_ty, .imm = rmask_imm}, {});
+    const SsaValueId rpos =
+        AppendSsaInst(prog, sr, SsaInst{.op = SsaOp::kAnd, .type = iv_ty},
+                      std::array{s_iv, c_rmask});
+
+    std::unordered_map<SsaValueId, SsaValueId> vmap;
+    vmap[ana.iv] = s_iv;
+    for (size_t c = 0; c < orig_carried.size(); ++c) {
+      vmap[orig_carried[c]] = new_carried[c];
+    }
+
+    SsaValueId cur_err = kInvalidSsaValue;
+    SsaValueId cur_bail = kInvalidSsaValue;
+    if (ana.has_deferred_error) {
+      if (s == 0U) {
+        cur_err = AppendSsaInst(
+            prog, sr,
+            SsaInst{.op = SsaOp::kConstInt, .type = SsaType::Bool(1), .imm = 0},
+            {});
+        if (has_bail_val) cur_bail = EmitZeroValue(prog, sr, prog.return_type);
+      } else {
+        cur_err =
+            LoadRingSlot(prog, sr, err_ring[s - 1U], rpos, SsaType::Bool(1));
+        if (has_bail_val) {
+          cur_bail =
+              LoadRingSlot(prog, sr, bail_ring[s - 1U], rpos, prog.return_type);
+        }
+      }
+    }
+
+    // Load boundary inputs from stage `s - 1`.
+    if (s > 0U) {
+      for (const SsaValueId v : live_out[s - 1U]) {
+        vmap[v] = LoadRingSlot(prog, sr, ring_ptrs[s - 1U].at(v), rpos,
+                               prog.insts[v].type);
+      }
+    }
+
+    auto remap_val = [&](SsaValueId v) -> SsaValueId {
+      if (v == kInvalidSsaValue) return v;
+      if (const auto it = vmap.find(v); it != vmap.end()) return it->second;
+      return v;
+    };
+
+    // Guard stage `s > 0` execution on `!cur_err` when errors were deferred so
+    // an invalid row from an earlier stage never faults on a subsequent load.
+    SsaRegionId emit_r = sr;
+    SsaRegionId guard_then = kInvalidSsaRegion;
+    SsaRegionId guard_else = kInvalidSsaRegion;
+    std::vector<SsaValueId> guard_outs;
+    std::vector<SsaType> guard_types;
+    const SsaValueId in_err = cur_err;
+    const SsaValueId in_bail = cur_bail;
+    if (ana.has_deferred_error && s > 0U) {
+      if (s == K) {
+        // S_K retires in strict ascending row order: fire immediately!
+        const SsaValueId dummy_bail =
+            has_bail_val ? cur_bail : EmitZeroValue(prog, sr, SsaType::I64());
+        (void)AppendSsaInst(prog, sr,
+                            SsaInst{.op = SsaOp::kErrorBarrier,
+                                    .type = SsaType::Void(),
+                                    .aux = static_cast<uint32_t>(
+                                        StageProgram::BarrierMode::kPerLane)},
+                            std::array{cur_err, dummy_bail});
+      } else {
+        const SsaValueId not_err = AppendSsaInst(
+            prog, sr, SsaInst{.op = SsaOp::kNot, .type = SsaType::Bool(1)},
+            std::array{cur_err});
+        guard_types.push_back(SsaType::Bool(1));
+        if (has_bail_val) guard_types.push_back(prog.return_type);
+        for (const SsaValueId v : live_out[s]) {
+          guard_types.push_back(prog.insts[v].type.Scalar());
+        }
+        guard_then = static_cast<SsaRegionId>(prog.regions.size());
+        SsaRegion gt;
+        gt.kind = SsaRegionKind::kIf;
+        gt.parent = sr;
+        gt.tag = orig.tag + ".s" + std::to_string(s) + ".ok";
+        gt.loop_begin = not_err;
+        gt.result_types = guard_types;
+        prog.regions.push_back(std::move(gt));
+        emit_r = guard_then;
+      }
+    }
+
+    // Track already-prefetched addresses in this stage to avoid duplicates.
+    std::unordered_set<SsaValueId> prefetched;
+    for (const SsaInstId old_id : stage_insts[s]) {
+      const SsaInst old_inst = prog.insts[old_id];
+      if (old_inst.op == SsaOp::kErrorBarrier) {
+        const SsaValueId ec = remap_val(prog.Operand(old_id, 0));
+        const SsaValueId bv = remap_val(prog.Operand(old_id, 1));
+        if (ana.has_deferred_error && s < K) {
+          if (has_bail_val) {
+            const SsaValueId take_new = AppendSsaInst(
+                prog, emit_r,
+                SsaInst{.op = SsaOp::kAnd, .type = SsaType::Bool(1)},
+                std::array{AppendSsaInst(prog, emit_r,
+                                         SsaInst{.op = SsaOp::kNot,
+                                                 .type = SsaType::Bool(1)},
+                                         std::array{cur_err}),
+                           ec});
+            cur_bail = AppendSsaInst(
+                prog, emit_r,
+                SsaInst{.op = SsaOp::kSelect, .type = prog.return_type},
+                std::array{take_new, bv, cur_bail});
+          }
+          cur_err = AppendSsaInst(
+              prog, emit_r, SsaInst{.op = SsaOp::kOr, .type = SsaType::Bool(1)},
+              std::array{cur_err, ec});
+        } else {
+          (void)AppendSsaInst(prog, emit_r, old_inst, std::array{ec, bv});
+        }
+        continue;
+      }
+      if (old_inst.op == SsaOp::kPrefetch && old_inst.op_count >= 1U) {
+        const SsaValueId p = remap_val(prog.Operand(old_id, 0));
+        prefetched.insert(p);
+        (void)AppendSsaInst(prog, emit_r, old_inst, std::array{p});
+        continue;
+      }
+      SsaInst ni = old_inst;
+      if (old_inst.op == SsaOp::kRegion) {
+        ni.sub_region = CloneIfSubtree(prog, old_inst.sub_region, emit_r, vmap);
+      }
+      const auto span = prog.Operands(old_id);
+      std::vector<SsaValueId> nops;
+      nops.reserve(span.size());
+      for (const SsaValueId ov : span) nops.push_back(remap_val(ov));
+      vmap[old_id] = AppendSsaInst(prog, emit_r, ni, nops);
+    }
+
+    // Emit `kPrefetch(addr, locality=0)` at the end of stage `s` for irregular
+    // loads and RMW targets executed in stage `s + 1`.
+    if (s < K) {
+      for (const SsaInstId next_id : stage_insts[s + 1U]) {
+        const SsaInst& nin = prog.insts[next_id];
+        bool is_target = false;
+        bool for_write = false;
+        if (IsLoadOp(nin.op)) {
+          const auto lit = ana.locality.find(next_id);
+          const uint8_t a =
+              nin.op_count >= 1U
+                  ? prog.insts[prog.Operand(next_id, 0)].type.alias_set
+                  : 0U;
+          if (a != 0U && ana.rmw_aliases.contains(a)) {
+            is_target = true;
+            for_write = true;
+          } else if (lit != ana.locality.end() &&
+                     lit->second == SsaMemLocality::kIrregular) {
+            is_target = true;
+          }
+        }
+        if (!is_target || nin.op_count == 0U) continue;
+        const SsaValueId orig_base = prog.Operand(next_id, 0);
+        if (ana.stage_of.contains(orig_base) && !vmap.contains(orig_base)) {
+          continue;
+        }
+        SsaValueId addr = kInvalidSsaValue;
+        if (nin.op == SsaOp::kLoad) {
+          addr = remap_val(orig_base);
+        } else if (nin.op == SsaOp::kLoadAt && nin.op_count >= 2U) {
+          const SsaValueId orig_idx = prog.Operand(next_id, 1);
+          if (ana.stage_of.contains(orig_idx) && !vmap.contains(orig_idx)) {
+            continue;
+          }
+          const SsaType idx_ty = prog.insts[orig_idx].type;
+          if (idx_ty != SsaType::I64() && idx_ty != SsaType::U64()) {
+            continue;  // `kGep` codegen expects a 64-bit index operand.
+          }
+          const SsaValueId base_v = remap_val(orig_base);
+          const SsaValueId idx_v = remap_val(orig_idx);
+          addr = AppendSsaInst(
+              prog, emit_r,
+              SsaInst{.op = SsaOp::kGep,
+                      .type = prog.insts[base_v].type,
+                      .flags = uint8_t{1},  // non-inbounds freeze: no poison.
+                      .imm = static_cast<int64_t>(
+                          std::max<uint32_t>(nin.type.ElemBytes(), 1U))},
+              std::array{base_v, idx_v});
+        }
+        if (addr != kInvalidSsaValue && prefetched.insert(addr).second) {
+          const uint32_t aux = for_write ? 1U : 0U;  // locality = 0.
+          (void)AppendSsaInst(
+              prog, emit_r,
+              SsaInst{
+                  .op = SsaOp::kPrefetch, .type = SsaType::Void(), .aux = aux},
+              std::array{addr});
+        }
+      }
+    }
+
+    if (guard_then != kInvalidSsaRegion) {
+      std::vector<SsaValueId> tyields;
+      tyields.push_back(cur_err);
+      if (has_bail_val) tyields.push_back(cur_bail);
+      for (const SsaValueId v : live_out[s]) tyields.push_back(remap_val(v));
+      (void)AppendSsaInst(prog, guard_then,
+                          SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                          tyields);
+
+      guard_else = static_cast<SsaRegionId>(prog.regions.size());
+      SsaRegion ge;
+      ge.kind = SsaRegionKind::kBlock;
+      ge.parent = sr;
+      ge.tag = orig.tag + ".s" + std::to_string(s) + ".err";
+      ge.result_types = guard_types;
+      prog.regions.push_back(std::move(ge));
+      prog.regions[guard_then].else_region = guard_else;
+
+      std::vector<SsaValueId> eyields;
+      eyields.push_back(in_err);
+      if (has_bail_val) eyields.push_back(in_bail);
+      for (const SsaValueId v : live_out[s]) {
+        eyields.push_back(EmitZeroValue(prog, guard_else, prog.insts[v].type));
+      }
+      (void)AppendSsaInst(prog, guard_else,
+                          SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                          eyields);
+
+      const SsaValueId gif = AppendSsaInst(
+          prog, sr, SsaInst{.op = SsaOp::kRegion, .type = guard_types[0]}, {});
+      prog.insts[gif].sub_region = guard_then;
+      size_t ridx = 0;
+      cur_err = gif;
+      ++ridx;
+      if (has_bail_val) {
+        cur_bail = AppendSsaInst(prog, sr,
+                                 SsaInst{.op = SsaOp::kRegionResult,
+                                         .type = prog.return_type,
+                                         .aux = static_cast<uint32_t>(ridx)},
+                                 std::array{gif});
+        ++ridx;
+      }
+      for (const SsaValueId v : live_out[s]) {
+        vmap[v] = AppendSsaInst(prog, sr,
+                                SsaInst{.op = SsaOp::kRegionResult,
+                                        .type = prog.insts[v].type.Scalar(),
+                                        .aux = static_cast<uint32_t>(ridx)},
+                                std::array{gif});
+        ++ridx;
+      }
+    }
+
+    if (s < K) {
+      if (ana.has_deferred_error) {
+        (void)StoreRingSlot(prog, sr, err_ring[s], rpos, cur_err,
+                            SsaType::Bool(1));
+        if (has_bail_val) {
+          (void)StoreRingSlot(prog, sr, bail_ring[s], rpos, cur_bail,
+                              prog.return_type);
+        }
+      }
+      for (const SsaValueId v : live_out[s]) {
+        (void)StoreRingSlot(prog, sr, ring_ptrs[s].at(v), rpos, remap_val(v),
+                            prog.insts[v].type);
+      }
+      (void)AppendSsaInst(
+          prog, sr, SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()}, {});
+    } else {
+      std::vector<SsaValueId> final_y;
+      final_y.reserve(yield_ops.size());
+      for (const SsaValueId yv : yield_ops) final_y.push_back(remap_val(yv));
+      (void)AppendSsaInst(prog, sr,
+                          SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                          final_y);
+    }
+  }
+
+  (void)AppendSsaInst(prog, amac_r,
+                      SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                      new_carried);
+
+  // Replace original loop `kRegion` with the new `kLoopStateMachine` `kRegion`.
+  SsaInst amac_inst;
+  amac_inst.op = SsaOp::kRegion;
+  amac_inst.type =
+      orig.result_types.empty() ? SsaType::Void() : orig.result_types[0];
+  amac_inst.sub_region = amac_r;
+  const SsaValueId new_reg_id =
+      AppendSsaInst(prog, kInvalidSsaRegion, amac_inst, {});
+
+  std::vector<SsaInstId> insert_seq{new_reg_id};
+  SsaSubstTable subst(prog.insts.size());
+  if (!orig.result_types.empty()) {
+    subst.Bind(reg_inst_id, new_reg_id);
+  }
+  for (size_t k = 0; k < prog.insts.size(); ++k) {
+    auto& in = prog.insts[k];
+    if (in.op == SsaOp::kRegionResult && in.op_count == 1U &&
+        prog.operand_pool[in.op_begin] == reg_inst_id) {
+      prog.operand_pool[in.op_begin] = new_reg_id;
+    }
+  }
+  subst.Apply(prog);
+  auto& pinsts = prog.regions[parent_r].insts;
+  const auto erase_it = std::ranges::find(pinsts, reg_inst_id);
+  if (erase_it == pinsts.end()) return false;
+  const auto next_it = pinsts.erase(erase_it);
+  pinsts.insert(next_it, insert_seq.begin(), insert_seq.end());
+  return true;
+}
+
+// L25 Stage C (variable-length `kLoopWhile` collision chains): lowers a
+// counted loop containing one canonical hash/pointer-chase `kLoopWhile` into a
+// pre-lowered `kLoopStateMachine` ring (`slot_state[R]`: 0=empty, 1=in-chain,
+// 2=done-awaiting-ordered-retire) with prefetch on entry and re-injection on
+// non-terminating hops, draining until `active_slots == 0`.
+bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
+                               SsaInstId reg_inst_id, SsaRegionId loop_r,
+                               const L25LoopAnalysis& ana) {
+  if (!ana.has_chained_while || ana.chain_while_reg == kInvalidSsaRegion) {
+    return false;
+  }
+  const SsaRegion orig = prog.regions[loop_r];
+  if (orig.carried_inits.size() != orig.result_types.size()) return false;
+  if (orig.loop_begin == kInvalidSsaValue ||
+      (prog.insts[orig.loop_begin].type != SsaType::I64() &&
+       prog.insts[orig.loop_begin].type != SsaType::U64())) {
+    return false;
+  }
+  const SsaRegion worig = prog.regions[ana.chain_while_reg];
+  const std::vector<SsaInstId> orig_insts = orig.insts;
+  const std::vector<SsaInstId> worig_insts = worig.insts;
+
+  size_t body_start = 0;
+  std::vector<SsaValueId> orig_carried;
+  for (; body_start < orig_insts.size(); ++body_start) {
+    const SsaInst& in = prog.insts[orig_insts[body_start]];
+    if (in.op != SsaOp::kRegionArg) break;
+    if (in.aux > 0U) orig_carried.push_back(orig_insts[body_start]);
+  }
+  std::vector<SsaValueId> w_carried;
+  for (const SsaInstId wi : worig_insts) {
+    if (prog.insts[wi].op != SsaOp::kRegionArg) break;
+    w_carried.push_back(wi);
+  }
+  if (w_carried.size() != worig.carried_inits.size()) return false;
+
+  // Partition outer loop body into S0 (before chain) and S2 (after chain).
+  std::vector<SsaInstId> s0_insts;
+  std::vector<SsaInstId> s2_insts;
+  std::vector<SsaValueId> yield_ops;
+  std::vector<SsaValueId> w_results(w_carried.size(), kInvalidSsaValue);
+  if (!w_carried.empty()) w_results[0] = ana.chain_while_inst;
+  bool after_while = false;
+  for (size_t k = body_start; k < orig_insts.size(); ++k) {
+    const SsaInstId iid = orig_insts[k];
+    const SsaInst& in = prog.insts[iid];
+    if (in.op == SsaOp::kYield) {
+      const auto ops = prog.Operands(iid);
+      yield_ops.assign(ops.begin(), ops.end());
+      continue;
+    }
+    if (iid == ana.chain_while_inst) {
+      after_while = true;
+      continue;
+    }
+    if (in.op == SsaOp::kRegionResult && in.op_count == 1U &&
+        prog.Operand(iid, 0) == ana.chain_while_inst) {
+      if (in.aux < w_results.size()) w_results[in.aux] = iid;
+      continue;
+    }
+    if (!after_while) {
+      s0_insts.push_back(iid);
+    } else {
+      s2_insts.push_back(iid);
+    }
+  }
+  if (!after_while) return false;
+
+  // Reject if S0 writes a store, reads a `written_alias` (or untagged load
+  // when writing), or if S0/chain reads `orig_carried` (only valid in S2).
+  // Also reject any load/store/call/trapping op after a barrier in S0.
+  std::unordered_set<SsaValueId> s0_set(s0_insts.begin(), s0_insts.end());
+  std::unordered_set<SsaValueId> orig_carried_set(orig_carried.begin(),
+                                                  orig_carried.end());
+  bool s0_has_barrier = false;
+  auto check_s0_region = [&](auto&& self, SsaRegionId rid) -> bool {
+    const SsaRegion& rr = prog.regions[rid];
+    if (rr.kind != SsaRegionKind::kIf && rr.kind != SsaRegionKind::kBlock) {
+      return false;
+    }
+    if (rr.loop_begin != kInvalidSsaValue &&
+        orig_carried_set.contains(rr.loop_begin)) {
+      return false;
+    }
+    for (const SsaInstId ri : rr.insts) {
+      const SsaInst& rin = prog.insts[ri];
+      if (IsStoreOp(rin.op) || rin.op == SsaOp::kErrorBarrier) return false;
+      if (IsLoadOp(rin.op) && rin.op_count >= 1U) {
+        const uint8_t a = prog.insts[prog.Operand(ri, 0)].type.alias_set;
+        if (!ana.written_aliases.empty() &&
+            (a == 0U || ana.written_aliases.contains(a))) {
+          return false;
+        }
+      }
+      for (const SsaValueId op : prog.Operands(ri)) {
+        if (orig_carried_set.contains(op)) return false;
+      }
+      if (rin.op == SsaOp::kRegion && !self(self, rin.sub_region)) {
+        return false;
+      }
+    }
+    if (rr.else_region != kInvalidSsaRegion && !self(self, rr.else_region)) {
+      return false;
+    }
+    return true;
+  };
+  for (const SsaInstId iid : s0_insts) {
+    const SsaInst& in = prog.insts[iid];
+    if (IsStoreOp(in.op)) return false;
+    if (in.op == SsaOp::kErrorBarrier) {
+      s0_has_barrier = true;
+    } else if (s0_has_barrier &&
+               (IsLoadOp(in.op) || IsStoreOp(in.op) ||
+                in.op == SsaOp::kCallBc || in.op == SsaOp::kCallCold ||
+                in.op == SsaOp::kCallInternal || IsTrappingDivRem(in.op) ||
+                in.op == SsaOp::kRegion)) {
+      return false;
+    }
+    if (IsLoadOp(in.op) && in.op_count >= 1U) {
+      const uint8_t a = prog.insts[prog.Operand(iid, 0)].type.alias_set;
+      if (!ana.written_aliases.empty() &&
+          (a == 0U || ana.written_aliases.contains(a))) {
+        return false;
+      }
+    }
+    for (const SsaValueId op : prog.Operands(iid)) {
+      if (orig_carried_set.contains(op)) return false;
+    }
+    if (in.op == SsaOp::kRegion &&
+        !check_s0_region(check_s0_region, in.sub_region)) {
+      return false;
+    }
+  }
+  auto uses_orig_carried = [&](SsaValueId v) {
+    return orig_carried_set.contains(v);
+  };
+  bool chain_uses_iv = false;
+  auto scan_chain_refs = [&](SsaValueId v) -> bool {
+    if (uses_orig_carried(v)) return false;
+    if (v == ana.iv) chain_uses_iv = true;
+    return true;
+  };
+  for (const SsaValueId c : worig.carried_inits) {
+    if (uses_orig_carried(c)) return false;
+  }
+  for (const SsaInstId iid : ana.chain_pre_insts) {
+    for (const SsaValueId op : prog.Operands(iid)) {
+      if (!scan_chain_refs(op)) return false;
+    }
+  }
+  if (!scan_chain_refs(ana.chain_break_cond)) return false;
+  for (const SsaValueId yv : ana.chain_break_yields) {
+    if (!scan_chain_refs(yv)) return false;
+  }
+  for (const SsaInstId iid : ana.chain_post_insts) {
+    for (const SsaValueId op : prog.Operands(iid)) {
+      if (!scan_chain_refs(op)) return false;
+    }
+  }
+  for (const SsaValueId yv : ana.chain_next_yields) {
+    if (!scan_chain_refs(yv)) return false;
+  }
+
+  // Compute S0 values live into chain (`worig`) or S2.
+  std::vector<SsaValueId> s0_live;
+  std::unordered_set<SsaValueId> s0_live_set;
+  auto mark_s0 = [&](SsaValueId v) {
+    if (s0_set.contains(v) && s0_live_set.insert(v).second) {
+      s0_live.push_back(v);
+    }
+  };
+  for (const SsaValueId c : worig.carried_inits) mark_s0(c);
+  for (const SsaInstId iid : ana.chain_pre_insts) {
+    for (const SsaValueId op : prog.Operands(iid)) mark_s0(op);
+  }
+  mark_s0(ana.chain_break_cond);
+  for (const SsaValueId yv : ana.chain_break_yields) mark_s0(yv);
+  for (const SsaInstId iid : ana.chain_post_insts) {
+    for (const SsaValueId op : prog.Operands(iid)) mark_s0(op);
+  }
+  for (const SsaValueId yv : ana.chain_next_yields) mark_s0(yv);
+  for (const SsaInstId iid : s2_insts) {
+    for (const SsaValueId op : prog.Operands(iid)) mark_s0(op);
+    if (prog.insts[iid].op == SsaOp::kRegion &&
+        prog.regions[prog.insts[iid].sub_region].kind == SsaRegionKind::kIf) {
+      auto walk_if = [&](auto&& self, SsaRegionId r) -> void {
+        const auto& rr = prog.regions[r];
+        if (rr.loop_begin != kInvalidSsaValue) mark_s0(rr.loop_begin);
+        for (const SsaInstId xi : rr.insts) {
+          for (const SsaValueId op : prog.Operands(xi)) mark_s0(op);
+          if (prog.insts[xi].op == SsaOp::kRegion) {
+            const SsaRegionId sub = prog.insts[xi].sub_region;
+            self(self, sub);
+            if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+                prog.regions[sub].else_region != kInvalidSsaRegion) {
+              self(self, prog.regions[sub].else_region);
+            }
+          }
+        }
+      };
+      walk_if(walk_if, prog.insts[iid].sub_region);
+      if (prog.regions[prog.insts[iid].sub_region].else_region !=
+          kInvalidSsaRegion) {
+        walk_if(walk_if, prog.regions[prog.insts[iid].sub_region].else_region);
+      }
+    }
+  }
+  for (const SsaValueId yv : yield_ops) mark_s0(yv);
+
+  // Locate the first `kChained` load in `chain_pre_insts` for prefetching.
+  SsaInstId chain_pf_load = kInvalidSsaValue;
+  std::unordered_set<SsaValueId> w_defs;
+  std::unordered_set<SsaValueId> w_carried_set(w_carried.begin(),
+                                               w_carried.end());
+  CollectRegionDefs(prog, ana.chain_while_reg, w_defs);
+  for (const SsaInstId iid : ana.chain_pre_insts) {
+    if (IsLoadOp(prog.insts[iid].op) &&
+        ClassifyMemLocality(prog, iid, SsaRegionKind::kLoopWhile,
+                            kInvalidSsaValue, w_carried_set,
+                            w_defs) == SsaMemLocality::kChained) {
+      chain_pf_load = iid;
+      break;
+    }
+  }
+
+  const bool has_bail_val = prog.return_type.kind != SsaScalarKind::kVoid;
+  const bool track_err = ana.has_deferred_error || s0_has_barrier;
+  // Validate ring storable types and alias-domain ID headroom before mutating.
+  for (const SsaType rt : orig.result_types) {
+    if (!IsRingStorableType(rt)) return false;
+  }
+  if (track_err && has_bail_val && !IsRingStorableType(prog.return_type)) {
+    return false;
+  }
+  for (const SsaValueId v : s0_live) {
+    if (!IsRingStorableType(prog.insts[v].type)) return false;
+  }
+  for (const SsaValueId c : w_carried) {
+    if (!IsRingStorableType(prog.insts[c].type)) return false;
+  }
+  const size_t needed_aliases = 2U +
+                                (track_err ? (has_bail_val ? 2U : 1U) : 0U) +
+                                s0_live.size() + 2U * w_carried.size();
+  if (MaxAliasDomainId(prog) + needed_aliases > 255U) return false;
+  size_t slot_bytes = 1U + 8U + (track_err ? (has_bail_val ? 9U : 1U) : 0U);
+  for (const SsaValueId v : s0_live) {
+    slot_bytes +=
+        std::max<uint32_t>(ScratchElemType(prog.insts[v].type).ElemBytes(), 1U);
+  }
+  for (const SsaValueId c : w_carried) {
+    slot_bytes +=
+        std::max<uint32_t>(ScratchElemType(prog.insts[c].type).ElemBytes(), 1U);
+    slot_bytes +=
+        std::max<uint32_t>(ScratchElemType(prog.insts[c].type).ElemBytes(), 1U);
+  }
+  const uint8_t R = ChooseAmacRingSize(slot_bytes, 3U);
+
+  const SsaValueId slot_state =
+      AllocateEntryScratch(prog, "l1_amac_st", SsaType::U8(), R);
+  const SsaValueId slot_row = AllocateEntryScratch(
+      prog, "l1_amac_row",
+      orig.loop_begin != kInvalidSsaValue ? prog.insts[orig.loop_begin].type
+                                          : SsaType::I64(),
+      R);
+  SsaValueId slot_err = kInvalidSsaValue;
+  SsaValueId slot_bail = kInvalidSsaValue;
+  if (track_err) {
+    slot_err = AllocateEntryScratch(prog, "l1_amac_err", SsaType::U8(), R);
+    if (has_bail_val) {
+      slot_bail =
+          AllocateEntryScratch(prog, "l1_amac_bail", prog.return_type, R);
+    }
+  }
+  std::unordered_map<SsaValueId, SsaValueId> s0_rings;
+  for (const SsaValueId v : s0_live) {
+    s0_rings[v] =
+        AllocateEntryScratch(prog, "l1_amac_s0", prog.insts[v].type, R);
+  }
+  std::vector<SsaValueId> c_rings(w_carried.size());
+  std::vector<SsaValueId> y_rings(w_carried.size());
+  for (size_t j = 0; j < w_carried.size(); ++j) {
+    const SsaType ct = prog.insts[w_carried[j]].type;
+    c_rings[j] = AllocateEntryScratch(prog, "l1_amac_c", ct, R);
+    y_rings[j] = AllocateEntryScratch(prog, "l1_amac_y", ct, R);
+  }
+
+  const SsaType iv_ty = orig.loop_begin != kInvalidSsaValue
+                            ? prog.insts[orig.loop_begin].type
+                            : SsaType::I64();
+  const auto amac_r = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion amac_reg;
+  amac_reg.kind = SsaRegionKind::kLoopStateMachine;
+  amac_reg.parent = parent_r;
+  amac_reg.tag = orig.tag;
+  amac_reg.lanes = 1U;
+  amac_reg.trip_hint = orig.trip_hint;
+  amac_reg.amac_ring_size = R;
+  amac_reg.loop_role = SsaLoopRole::kAmacRing;
+  amac_reg.pre_lowered_ring = true;
+  amac_reg.disable_vec_unroll = true;
+  amac_reg.nuw_step = true;
+  amac_reg.loop_begin = orig.loop_begin;
+  amac_reg.loop_end = orig.loop_end;
+  amac_reg.carried_inits = orig.carried_inits;
+  amac_reg.result_types = orig.result_types;
+  prog.regions.push_back(std::move(amac_reg));
+
+  std::vector<SsaValueId> amac_carried;
+  amac_carried.reserve(orig.carried_inits.size());
+  for (size_t c = 0; c < orig.carried_inits.size(); ++c) {
+    amac_carried.push_back(
+        AppendSsaInst(prog, amac_r,
+                      SsaInst{.op = SsaOp::kRegionArg,
+                              .type = orig.result_types[c],
+                              .aux = static_cast<uint32_t>(c + 1U)},
+                      {}));
+  }
+
+  const SsaValueId c_zero_iv = AppendSsaInst(
+      prog, amac_r, SsaInst{.op = SsaOp::kConstInt, .type = iv_ty, .imm = 0},
+      {});
+  const SsaValueId c_one_iv = AppendSsaInst(
+      prog, amac_r, SsaInst{.op = SsaOp::kConstInt, .type = iv_ty, .imm = 1},
+      {});
+  const SsaValueId c_ring = AppendSsaInst(
+      prog, amac_r, SsaInst{.op = SsaOp::kConstInt, .type = iv_ty, .imm = R},
+      {});
+  const SsaValueId c_rmask = AppendSsaInst(
+      prog, amac_r,
+      SsaInst{.op = SsaOp::kConstInt, .type = iv_ty, .imm = R - 1}, {});
+  const SsaValueId c_st0 = AppendSsaInst(
+      prog, amac_r,
+      SsaInst{.op = SsaOp::kConstInt, .type = SsaType::U8(), .imm = 0}, {});
+  const SsaValueId c_st1 = AppendSsaInst(
+      prog, amac_r,
+      SsaInst{.op = SsaOp::kConstInt, .type = SsaType::U8(), .imm = 1}, {});
+  const SsaValueId c_st2 = AppendSsaInst(
+      prog, amac_r,
+      SsaInst{.op = SsaOp::kConstInt, .type = SsaType::U8(), .imm = 2}, {});
+
+  // Zero-initialize `slot_state[0]` and `slot_row[0]` directly in `.am.go`
+  // (keeps the entry guard block non-empty so SimplifyCFG preserves `.am.go`
+  // and avoids reading uninitialized `slot_row` poison), then `[1..R)`.
+  (void)AppendSsaInst(
+      prog, amac_r,
+      SsaInst{.op = SsaOp::kStoreAt, .type = SsaType::Void(), .aux = 1},
+      std::array{slot_state, c_zero_iv, c_st0});
+  (void)StoreRingSlot(prog, amac_r, slot_row, c_zero_iv, c_zero_iv, iv_ty);
+  {
+    const auto init_r = static_cast<SsaRegionId>(prog.regions.size());
+    SsaRegion ir;
+    ir.kind = SsaRegionKind::kLoopVec;
+    ir.parent = amac_r;
+    ir.tag = orig.tag + ".am.init";
+    ir.lanes = 1U;
+    ir.loop_role = SsaLoopRole::kTinyConstTrip;
+    ir.loop_begin = c_one_iv;
+    ir.loop_end = c_ring;
+    prog.regions.push_back(std::move(ir));
+    const SsaValueId iiv = AppendSsaInst(
+        prog, init_r, SsaInst{.op = SsaOp::kRegionArg, .type = iv_ty, .aux = 0},
+        {});
+    (void)AppendSsaInst(
+        prog, init_r,
+        SsaInst{.op = SsaOp::kStoreAt, .type = SsaType::Void(), .aux = 1},
+        std::array{slot_state, iiv, c_st0});
+    (void)StoreRingSlot(prog, init_r, slot_row, iiv, c_zero_iv, iv_ty);
+    (void)AppendSsaInst(prog, init_r,
+                        SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                        {});
+    SsaInst ri{.op = SsaOp::kRegion, .type = SsaType::Void()};
+    ri.sub_region = init_r;
+    (void)AppendSsaInst(prog, amac_r, ri, {});
+  }
+
+  // Build ring state-machine `kLoopWhile`:
+  // carried = [next_row, retire_row, active, scan_idx, user_carried...]
+  std::vector<SsaValueId> w_inits{orig.loop_begin, orig.loop_begin, c_zero_iv,
+                                  c_zero_iv};
+  w_inits.insert(w_inits.end(), amac_carried.begin(), amac_carried.end());
+  std::vector<SsaType> w_types;
+  w_types.reserve(w_inits.size());
+  for (const SsaValueId wi : w_inits) w_types.push_back(prog.insts[wi].type);
+
+  const auto ring_r = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion rr;
+  rr.kind = SsaRegionKind::kLoopWhile;
+  rr.parent = amac_r;
+  rr.tag = orig.tag + ".am.ring";
+  rr.loop_role = SsaLoopRole::kAmacRing;
+  rr.disable_vec_unroll = true;
+  rr.carried_inits = w_inits;
+  rr.result_types = w_types;
+  prog.regions.push_back(std::move(rr));
+
+  std::vector<SsaValueId> rw;
+  rw.reserve(w_inits.size());
+  for (size_t k = 0; k < w_inits.size(); ++k) {
+    rw.push_back(AppendSsaInst(prog, ring_r,
+                               SsaInst{.op = SsaOp::kRegionArg,
+                                       .type = w_types[k],
+                                       .aux = static_cast<uint32_t>(k + 1U)},
+                               {}));
+  }
+  const SsaValueId next_row = rw[0];
+  const SsaValueId retire_row = rw[1];
+  const SsaValueId active = rw[2];
+  const SsaValueId scan_idx = rw[3];
+
+  // Drain exit: `next_row >= end && active == 0`.
+  const SsaValueId no_more_in =
+      AppendSsaInst(prog, ring_r,
+                    SsaInst{.op = SsaOp::kICmp,
+                            .type = SsaType::Bool(1),
+                            .cmp_pred = SsaCmpPred::kUGe},
+                    std::array{next_row, orig.loop_end});
+  const SsaValueId no_active =
+      AppendSsaInst(prog, ring_r,
+                    SsaInst{.op = SsaOp::kICmp,
+                            .type = SsaType::Bool(1),
+                            .cmp_pred = SsaCmpPred::kEq},
+                    std::array{active, c_zero_iv});
+  const SsaValueId done_all = AppendSsaInst(
+      prog, ring_r, SsaInst{.op = SsaOp::kAnd, .type = SsaType::Bool(1)},
+      std::array{no_more_in, no_active});
+  {
+    std::vector<SsaValueId> bops{done_all};
+    bops.insert(bops.end(), rw.begin(), rw.end());
+    (void)AppendSsaInst(prog, ring_r,
+                        SsaInst{.op = SsaOp::kBreakIf, .type = SsaType::Void()},
+                        bops);
+  }
+
+  auto emit_chain_prefetch =
+      [&](SsaRegionId dst_r,
+          const std::unordered_map<SsaValueId, SsaValueId>& map_c) {
+        if (chain_pf_load == kInvalidSsaValue) return;
+        const SsaInst& pf_in = prog.insts[chain_pf_load];
+        if (pf_in.op_count == 0U) return;
+        const SsaValueId obase = prog.Operand(chain_pf_load, 0);
+        auto resolve_pf = [&](SsaValueId v) -> SsaValueId {
+          if (const auto it = map_c.find(v); it != map_c.end())
+            return it->second;
+          return v;
+        };
+        if (w_defs.contains(obase) && !map_c.contains(obase)) return;
+        const SsaValueId base_v = resolve_pf(obase);
+        if (pf_in.op == SsaOp::kLoadAt && pf_in.op_count >= 2U) {
+          const SsaValueId oidx = prog.Operand(chain_pf_load, 1);
+          if (w_defs.contains(oidx) && !map_c.contains(oidx)) return;
+          const SsaType idx_ty = prog.insts[oidx].type;
+          if (idx_ty != SsaType::I64() && idx_ty != SsaType::U64()) return;
+          const SsaValueId idx_v = resolve_pf(oidx);
+          const SsaValueId addr = AppendSsaInst(
+              prog, dst_r,
+              SsaInst{.op = SsaOp::kGep,
+                      .type = prog.insts[base_v].type,
+                      .flags = uint8_t{1},  // non-inbounds freeze: no poison.
+                      .imm = static_cast<int64_t>(
+                          std::max<uint32_t>(pf_in.type.ElemBytes(), 1U))},
+              std::array{base_v, idx_v});
+          (void)AppendSsaInst(
+              prog, dst_r,
+              SsaInst{
+                  .op = SsaOp::kPrefetch, .type = SsaType::Void(), .aux = 0},
+              std::array{addr});
+        } else if (pf_in.op == SsaOp::kLoad) {
+          (void)AppendSsaInst(
+              prog, dst_r,
+              SsaInst{
+                  .op = SsaOp::kPrefetch, .type = SsaType::Void(), .aux = 0},
+              std::array{base_v});
+        }
+      };
+
+  const SsaValueId st_cur = AppendSsaInst(
+      prog, ring_r,
+      SsaInst{.op = SsaOp::kLoadAt, .type = SsaType::U8(), .aux = 1},
+      std::array{slot_state, scan_idx});
+  const SsaValueId is_empty =
+      AppendSsaInst(prog, ring_r,
+                    SsaInst{.op = SsaOp::kICmp,
+                            .type = SsaType::Bool(1),
+                            .cmp_pred = SsaCmpPred::kEq},
+                    std::array{st_cur, c_st0});
+  const SsaValueId has_more =
+      AppendSsaInst(prog, ring_r,
+                    SsaInst{.op = SsaOp::kICmp,
+                            .type = SsaType::Bool(1),
+                            .cmp_pred = SsaCmpPred::kULt},
+                    std::array{next_row, orig.loop_end});
+  const SsaValueId can_refill = AppendSsaInst(
+      prog, ring_r, SsaInst{.op = SsaOp::kAnd, .type = SsaType::Bool(1)},
+      std::array{is_empty, has_more});
+
+  // Branch 1: Refill (`st == 0 && next_row < end`) vs Advance (`st == 1`).
+  const std::array<SsaType, 2> ref_res_tys{iv_ty, iv_ty};
+  const auto refill_then = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion rft;
+  rft.kind = SsaRegionKind::kIf;
+  rft.parent = ring_r;
+  rft.tag = orig.tag + ".am.fill";
+  rft.loop_begin = can_refill;
+  rft.result_types.assign(ref_res_tys.begin(), ref_res_tys.end());
+  prog.regions.push_back(std::move(rft));
+  {
+    std::unordered_map<SsaValueId, SsaValueId> s0_map;
+    s0_map[ana.iv] = next_row;
+    SsaValueId cur_err = AppendSsaInst(
+        prog, refill_then,
+        SsaInst{.op = SsaOp::kConstInt, .type = SsaType::Bool(1), .imm = 0},
+        {});
+    SsaValueId cur_bail =
+        has_bail_val ? EmitZeroValue(prog, refill_then, prog.return_type)
+                     : kInvalidSsaValue;
+    for (const SsaInstId old_id : s0_insts) {
+      const SsaInst old_inst = prog.insts[old_id];
+      auto rm = [&](SsaValueId v) -> SsaValueId {
+        if (const auto it = s0_map.find(v); it != s0_map.end())
+          return it->second;
+        return v;
+      };
+      if (old_inst.op == SsaOp::kErrorBarrier) {
+        const SsaValueId ec = rm(prog.Operand(old_id, 0));
+        const SsaValueId bv = rm(prog.Operand(old_id, 1));
+        if (has_bail_val) {
+          const SsaValueId take_new = AppendSsaInst(
+              prog, refill_then,
+              SsaInst{.op = SsaOp::kAnd, .type = SsaType::Bool(1)},
+              std::array{AppendSsaInst(prog, refill_then,
+                                       SsaInst{.op = SsaOp::kNot,
+                                               .type = SsaType::Bool(1)},
+                                       std::array{cur_err}),
+                         ec});
+          cur_bail = AppendSsaInst(
+              prog, refill_then,
+              SsaInst{.op = SsaOp::kSelect, .type = prog.return_type},
+              std::array{take_new, bv, cur_bail});
+        }
+        cur_err =
+            AppendSsaInst(prog, refill_then,
+                          SsaInst{.op = SsaOp::kOr, .type = SsaType::Bool(1)},
+                          std::array{cur_err, ec});
+        continue;
+      }
+      if (old_inst.op == SsaOp::kPrefetch) continue;
+      SsaInst ni = old_inst;
+      if (old_inst.op == SsaOp::kRegion) {
+        ni.sub_region =
+            CloneIfSubtree(prog, old_inst.sub_region, refill_then, s0_map);
+      }
+      const auto span = prog.Operands(old_id);
+      std::vector<SsaValueId> nops;
+      nops.reserve(span.size());
+      for (const SsaValueId ov : span) nops.push_back(rm(ov));
+      s0_map[old_id] = AppendSsaInst(prog, refill_then, ni, nops);
+    }
+    (void)StoreRingSlot(prog, refill_then, slot_row, scan_idx, next_row, iv_ty);
+    for (const SsaValueId v : s0_live) {
+      (void)StoreRingSlot(prog, refill_then, s0_rings.at(v), scan_idx,
+                          s0_map.count(v) ? s0_map[v] : v, prog.insts[v].type);
+    }
+    std::unordered_map<SsaValueId, SsaValueId> pf_map = s0_map;
+    for (size_t j = 0; j < w_carried.size(); ++j) {
+      const SsaValueId ci = worig.carried_inits[j];
+      const SsaValueId init_v = s0_map.count(ci) ? s0_map[ci] : ci;
+      (void)StoreRingSlot(prog, refill_then, c_rings[j], scan_idx, init_v,
+                          prog.insts[w_carried[j]].type);
+      pf_map[w_carried[j]] = init_v;
+    }
+    if (track_err) {
+      (void)StoreRingSlot(prog, refill_then, slot_err, scan_idx, cur_err,
+                          SsaType::Bool(1));
+      if (has_bail_val) {
+        (void)StoreRingSlot(prog, refill_then, slot_bail, scan_idx, cur_bail,
+                            prog.return_type);
+      }
+      const SsaValueId next_st =
+          AppendSsaInst(prog, refill_then,
+                        SsaInst{.op = SsaOp::kSelect, .type = SsaType::U8()},
+                        std::array{cur_err, c_st2, c_st1});
+      (void)AppendSsaInst(
+          prog, refill_then,
+          SsaInst{.op = SsaOp::kStoreAt, .type = SsaType::Void(), .aux = 1},
+          std::array{slot_state, scan_idx, next_st});
+    } else {
+      emit_chain_prefetch(refill_then, pf_map);
+      (void)AppendSsaInst(
+          prog, refill_then,
+          SsaInst{.op = SsaOp::kStoreAt, .type = SsaType::Void(), .aux = 1},
+          std::array{slot_state, scan_idx, c_st1});
+    }
+    if (track_err) {
+      emit_chain_prefetch(refill_then, pf_map);
+    }
+    const SsaValueId next_nr = AppendSsaInst(
+        prog, refill_then,
+        SsaInst{
+            .op = SsaOp::kAdd, .type = iv_ty, .check_mode = SsaCheckMode::kNuw},
+        std::array{next_row, c_one_iv});
+    const SsaValueId next_act = AppendSsaInst(
+        prog, refill_then,
+        SsaInst{
+            .op = SsaOp::kAdd, .type = iv_ty, .check_mode = SsaCheckMode::kNuw},
+        std::array{active, c_one_iv});
+    (void)AppendSsaInst(prog, refill_then,
+                        SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                        std::array{next_nr, next_act});
+  }
+
+  const auto refill_else = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion rfe;
+  rfe.kind = SsaRegionKind::kBlock;
+  rfe.parent = ring_r;
+  rfe.tag = orig.tag + ".am.stepchk";
+  rfe.result_types.assign(ref_res_tys.begin(), ref_res_tys.end());
+  prog.regions.push_back(std::move(rfe));
+  prog.regions[refill_then].else_region = refill_else;
+  {
+    const SsaValueId is_active =
+        AppendSsaInst(prog, refill_else,
+                      SsaInst{.op = SsaOp::kICmp,
+                              .type = SsaType::Bool(1),
+                              .cmp_pred = SsaCmpPred::kEq},
+                      std::array{st_cur, c_st1});
+    const auto step_r = static_cast<SsaRegionId>(prog.regions.size());
+    SsaRegion sr;
+    sr.kind = SsaRegionKind::kIf;
+    sr.parent = refill_else;
+    sr.tag = orig.tag + ".am.step";
+    sr.loop_begin = is_active;
+    prog.regions.push_back(std::move(sr));
+    {
+      std::unordered_map<SsaValueId, SsaValueId> cmap;
+      if (chain_uses_iv) {
+        cmap[ana.iv] = LoadRingSlot(prog, step_r, slot_row, scan_idx, iv_ty);
+      }
+      for (const SsaValueId v : s0_live) {
+        cmap[v] = LoadRingSlot(prog, step_r, s0_rings.at(v), scan_idx,
+                               prog.insts[v].type);
+      }
+      for (size_t j = 0; j < w_carried.size(); ++j) {
+        cmap[w_carried[j]] = LoadRingSlot(prog, step_r, c_rings[j], scan_idx,
+                                          prog.insts[w_carried[j]].type);
+      }
+      auto crm = [&](SsaValueId v) -> SsaValueId {
+        if (const auto it = cmap.find(v); it != cmap.end()) return it->second;
+        return v;
+      };
+      for (const SsaInstId old_id : ana.chain_pre_insts) {
+        const SsaInst old_inst = prog.insts[old_id];
+        if (old_inst.op == SsaOp::kPrefetch) continue;
+        const auto span = prog.Operands(old_id);
+        std::vector<SsaValueId> nops;
+        nops.reserve(span.size());
+        for (const SsaValueId ov : span) nops.push_back(crm(ov));
+        cmap[old_id] = AppendSsaInst(prog, step_r, old_inst, nops);
+      }
+      const SsaValueId dcond = crm(ana.chain_break_cond);
+      const auto done_r = static_cast<SsaRegionId>(prog.regions.size());
+      SsaRegion dr;
+      dr.kind = SsaRegionKind::kIf;
+      dr.parent = step_r;
+      dr.tag = orig.tag + ".am.done";
+      dr.loop_begin = dcond;
+      prog.regions.push_back(std::move(dr));
+      for (size_t j = 0; j < w_carried.size(); ++j) {
+        (void)StoreRingSlot(prog, done_r, y_rings[j], scan_idx,
+                            crm(ana.chain_break_yields[j]),
+                            prog.insts[w_carried[j]].type);
+      }
+      (void)AppendSsaInst(
+          prog, done_r,
+          SsaInst{.op = SsaOp::kStoreAt, .type = SsaType::Void(), .aux = 1},
+          std::array{slot_state, scan_idx, c_st2});
+      (void)AppendSsaInst(prog, done_r,
+                          SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                          {});
+
+      const auto reinj_r = static_cast<SsaRegionId>(prog.regions.size());
+      SsaRegion ir;
+      ir.kind = SsaRegionKind::kBlock;
+      ir.parent = step_r;
+      ir.tag = orig.tag + ".am.reinj";
+      prog.regions.push_back(std::move(ir));
+      prog.regions[done_r].else_region = reinj_r;
+      std::unordered_map<SsaValueId, SsaValueId> rmap = cmap;
+      auto rrm = [&](SsaValueId v) -> SsaValueId {
+        if (const auto it = rmap.find(v); it != rmap.end()) return it->second;
+        return v;
+      };
+      for (const SsaInstId old_id : ana.chain_post_insts) {
+        const SsaInst old_inst = prog.insts[old_id];
+        if (old_inst.op == SsaOp::kPrefetch) continue;
+        const auto span = prog.Operands(old_id);
+        std::vector<SsaValueId> nops;
+        nops.reserve(span.size());
+        for (const SsaValueId ov : span) nops.push_back(rrm(ov));
+        rmap[old_id] = AppendSsaInst(prog, reinj_r, old_inst, nops);
+      }
+      std::unordered_map<SsaValueId, SsaValueId> next_pf_map = rmap;
+      for (size_t j = 0; j < w_carried.size(); ++j) {
+        const SsaValueId nv = rrm(ana.chain_next_yields[j]);
+        (void)StoreRingSlot(prog, reinj_r, c_rings[j], scan_idx, nv,
+                            prog.insts[w_carried[j]].type);
+        next_pf_map[w_carried[j]] = nv;
+      }
+      emit_chain_prefetch(reinj_r, next_pf_map);
+      (void)AppendSsaInst(prog, reinj_r,
+                          SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                          {});
+      SsaInst di{.op = SsaOp::kRegion, .type = SsaType::Void()};
+      di.sub_region = done_r;
+      (void)AppendSsaInst(prog, step_r, di, {});
+      (void)AppendSsaInst(prog, step_r,
+                          SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                          {});
+    }
+    SsaInst si{.op = SsaOp::kRegion, .type = SsaType::Void()};
+    si.sub_region = step_r;
+    (void)AppendSsaInst(prog, refill_else, si, {});
+    (void)AppendSsaInst(prog, refill_else,
+                        SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                        std::array{next_row, active});
+  }
+
+  SsaInst fill_reg{.op = SsaOp::kRegion, .type = iv_ty};
+  fill_reg.sub_region = refill_then;
+  const SsaValueId fill_id = AppendSsaInst(prog, ring_r, fill_reg, {});
+  const SsaValueId next_row_after = fill_id;
+  const SsaValueId active_after = AppendSsaInst(
+      prog, ring_r,
+      SsaInst{.op = SsaOp::kRegionResult, .type = iv_ty, .aux = 1},
+      std::array{fill_id});
+
+  // Branch 2: Ordered Retirement (`slot_state[s] == 2 && row[s] ==
+  // retire_row`).
+  const SsaValueId st_after = AppendSsaInst(
+      prog, ring_r,
+      SsaInst{.op = SsaOp::kLoadAt, .type = SsaType::U8(), .aux = 1},
+      std::array{slot_state, scan_idx});
+  const SsaValueId is_done = AppendSsaInst(prog, ring_r,
+                                           SsaInst{.op = SsaOp::kICmp,
+                                                   .type = SsaType::Bool(1),
+                                                   .cmp_pred = SsaCmpPred::kEq},
+                                           std::array{st_after, c_st2});
+  const SsaValueId s_row =
+      LoadRingSlot(prog, ring_r, slot_row, scan_idx, iv_ty);
+  const SsaValueId is_head = AppendSsaInst(prog, ring_r,
+                                           SsaInst{.op = SsaOp::kICmp,
+                                                   .type = SsaType::Bool(1),
+                                                   .cmp_pred = SsaCmpPred::kEq},
+                                           std::array{s_row, retire_row});
+  const SsaValueId can_retire = AppendSsaInst(
+      prog, ring_r, SsaInst{.op = SsaOp::kAnd, .type = SsaType::Bool(1)},
+      std::array{is_done, is_head});
+
+  std::vector<SsaType> ret_tys{iv_ty, iv_ty};
+  ret_tys.insert(ret_tys.end(), orig.result_types.begin(),
+                 orig.result_types.end());
+  const auto ret_then = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion rt;
+  rt.kind = SsaRegionKind::kIf;
+  rt.parent = ring_r;
+  rt.tag = orig.tag + ".am.ret";
+  rt.loop_begin = can_retire;
+  rt.result_types = ret_tys;
+  prog.regions.push_back(std::move(rt));
+  {
+    if (track_err) {
+      const SsaValueId rerr =
+          LoadRingSlot(prog, ret_then, slot_err, scan_idx, SsaType::Bool(1));
+      const SsaValueId rbail =
+          has_bail_val ? LoadRingSlot(prog, ret_then, slot_bail, scan_idx,
+                                      prog.return_type)
+                       : EmitZeroValue(prog, ret_then, SsaType::I64());
+      (void)AppendSsaInst(prog, ret_then,
+                          SsaInst{.op = SsaOp::kErrorBarrier,
+                                  .type = SsaType::Void(),
+                                  .aux = static_cast<uint32_t>(
+                                      StageProgram::BarrierMode::kPerLane)},
+                          std::array{rerr, rbail});
+    }
+    std::unordered_map<SsaValueId, SsaValueId> s2_map;
+    s2_map[ana.iv] = s_row;
+    for (size_t c = 0; c < orig_carried.size(); ++c) {
+      s2_map[orig_carried[c]] = rw[4U + c];
+    }
+    for (const SsaValueId v : s0_live) {
+      s2_map[v] = LoadRingSlot(prog, ret_then, s0_rings.at(v), scan_idx,
+                               prog.insts[v].type);
+    }
+    for (size_t j = 0; j < w_results.size(); ++j) {
+      if (w_results[j] != kInvalidSsaValue) {
+        s2_map[w_results[j]] =
+            LoadRingSlot(prog, ret_then, y_rings[j], scan_idx,
+                         prog.insts[w_carried[j]].type);
+      }
+    }
+    auto s2rm = [&](SsaValueId v) -> SsaValueId {
+      if (const auto it = s2_map.find(v); it != s2_map.end()) return it->second;
+      return v;
+    };
+    for (const SsaInstId old_id : s2_insts) {
+      const SsaInst old_inst = prog.insts[old_id];
+      if (old_inst.op == SsaOp::kPrefetch) continue;
+      SsaInst ni = old_inst;
+      if (old_inst.op == SsaOp::kRegion) {
+        ni.sub_region =
+            CloneIfSubtree(prog, old_inst.sub_region, ret_then, s2_map);
+      }
+      const auto span = prog.Operands(old_id);
+      std::vector<SsaValueId> nops;
+      nops.reserve(span.size());
+      for (const SsaValueId ov : span) nops.push_back(s2rm(ov));
+      s2_map[old_id] = AppendSsaInst(prog, ret_then, ni, nops);
+    }
+    (void)AppendSsaInst(
+        prog, ret_then,
+        SsaInst{.op = SsaOp::kStoreAt, .type = SsaType::Void(), .aux = 1},
+        std::array{slot_state, scan_idx, c_st0});
+    const SsaValueId next_ret = AppendSsaInst(
+        prog, ret_then,
+        SsaInst{
+            .op = SsaOp::kAdd, .type = iv_ty, .check_mode = SsaCheckMode::kNuw},
+        std::array{retire_row, c_one_iv});
+    const SsaValueId next_act =
+        AppendSsaInst(prog, ret_then, SsaInst{.op = SsaOp::kSub, .type = iv_ty},
+                      std::array{active_after, c_one_iv});
+    std::vector<SsaValueId> ry{next_ret, next_act};
+    for (const SsaValueId yv : yield_ops) ry.push_back(s2rm(yv));
+    (void)AppendSsaInst(prog, ret_then,
+                        SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                        ry);
+  }
+
+  const auto ret_else = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion re;
+  re.kind = SsaRegionKind::kBlock;
+  re.parent = ring_r;
+  re.tag = orig.tag + ".am.ret.skip";
+  re.result_types = ret_tys;
+  prog.regions.push_back(std::move(re));
+  prog.regions[ret_then].else_region = ret_else;
+  {
+    std::vector<SsaValueId> ey{retire_row, active_after};
+    ey.insert(ey.end(), rw.begin() + 4, rw.end());
+    (void)AppendSsaInst(prog, ret_else,
+                        SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                        ey);
+  }
+  SsaInst ret_reg{.op = SsaOp::kRegion, .type = ret_tys[0]};
+  ret_reg.sub_region = ret_then;
+  const SsaValueId ret_id = AppendSsaInst(prog, ring_r, ret_reg, {});
+  const SsaValueId ret_row_next = ret_id;
+  const SsaValueId active_final = AppendSsaInst(
+      prog, ring_r,
+      SsaInst{.op = SsaOp::kRegionResult, .type = iv_ty, .aux = 1},
+      std::array{ret_id});
+  const SsaValueId scan_next = AppendSsaInst(
+      prog, ring_r, SsaInst{.op = SsaOp::kAnd, .type = iv_ty},
+      std::array{
+          AppendSsaInst(prog, ring_r, SsaInst{.op = SsaOp::kAdd, .type = iv_ty},
+                        std::array{scan_idx, c_one_iv}),
+          c_rmask});
+  std::vector<SsaValueId> w_next{next_row_after, ret_row_next, active_final,
+                                 scan_next};
+  for (size_t c = 0; c < orig.result_types.size(); ++c) {
+    w_next.push_back(
+        AppendSsaInst(prog, ring_r,
+                      SsaInst{.op = SsaOp::kRegionResult,
+                              .type = orig.result_types[c],
+                              .aux = static_cast<uint32_t>(2U + c)},
+                      std::array{ret_id}));
+  }
+  (void)AppendSsaInst(prog, ring_r,
+                      SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                      w_next);
+
+  SsaInst ring_inst{.op = SsaOp::kRegion, .type = w_types[0]};
+  ring_inst.sub_region = ring_r;
+  const SsaValueId ring_id = AppendSsaInst(prog, amac_r, ring_inst, {});
+  std::vector<SsaValueId> final_y;
+  final_y.reserve(orig.result_types.size());
+  for (size_t c = 0; c < orig.result_types.size(); ++c) {
+    final_y.push_back(
+        AppendSsaInst(prog, amac_r,
+                      SsaInst{.op = SsaOp::kRegionResult,
+                              .type = orig.result_types[c],
+                              .aux = static_cast<uint32_t>(4U + c)},
+                      std::array{ring_id}));
+  }
+  (void)AppendSsaInst(prog, amac_r,
+                      SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                      final_y);
+
+  SsaInst amac_inst{.op = SsaOp::kRegion,
+                    .type = orig.result_types.empty() ? SsaType::Void()
+                                                      : orig.result_types[0]};
+  amac_inst.sub_region = amac_r;
+  const SsaValueId new_reg_id =
+      AppendSsaInst(prog, kInvalidSsaRegion, amac_inst, {});
+  SsaSubstTable subst(prog.insts.size());
+  if (!orig.result_types.empty()) {
+    subst.Bind(reg_inst_id, new_reg_id);
+  }
+  for (size_t k = 0; k < prog.insts.size(); ++k) {
+    auto& in = prog.insts[k];
+    if (in.op == SsaOp::kRegionResult && in.op_count == 1U &&
+        prog.operand_pool[in.op_begin] == reg_inst_id) {
+      prog.operand_pool[in.op_begin] = new_reg_id;
+    }
+  }
+  subst.Apply(prog);
+  auto& pinsts = prog.regions[parent_r].insts;
+  const auto erase_it = std::ranges::find(pinsts, reg_inst_id);
+  if (erase_it == pinsts.end()) return false;
+  const auto next_it = pinsts.erase(erase_it);
+  pinsts.insert(next_it, new_reg_id);
+  return true;
+}
+
+// Pass 5: AMAC State-Machine accounting & ring validation (A5-1 / L25).
 void RunAmacPrepPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   for (auto& reg : prog.regions) {
     if (reg.kind == SsaRegionKind::kLoopStateMachine) {
-      if (reg.amac_ring_size < 4U) reg.amac_ring_size = 8U;
-      if (reg.amac_ring_size > 16U) reg.amac_ring_size = 16U;
+      if (reg.amac_ring_size < 4U) {
+        reg.amac_ring_size = 8U;
+      } else if (reg.amac_ring_size > 32U) {
+        reg.amac_ring_size = 32U;
+      }
       reg.loop_role = SsaLoopRole::kAmacRing;
       ++stats.amac_loops_lowered;
     }
   }
+}
+
+// L25 (`RunAutoAmacAndMicroBufferPass`): unified generic loop transformation
+// pass replacing hand-written AMAC/micro-buffer lowering.
+//   - Stage A: automatic locality classification & 5-precondition fail-closed
+//     check (`AnalyzeAutoAmacLoop`).
+//   - Stage B: N-stage L1 Micro-Buffer split (`RunMicroBufferPass`).
+//   - Stage C: K-stage AMAC ring synthesis (fixed-depth 3-phase pipeline +
+//     `kLoopWhile` collision-chain dynamic ring).
+void RunAutoAmacAndMicroBufferPass(LambSsaProgram& prog,
+                                   const LambSsaOptOptions& opts,
+                                   LambSsaOptStats& stats) {
+  const bool allow_auto = opts.enable_micro_buffer &&
+                          opts.allow_stack_scratch &&
+                          !prog.fn_name.starts_with("tinylamb_scalar_stage");
+  if (allow_auto) {
+    // Stage B (N-stage L1 micro-buffer split).
+    RunMicroBufferPass(prog, opts, stats);
+
+    // Stage C (generic K-stage AMAC ring lowering).
+    if (opts.enable_amac_lower) {
+      const size_t initial_regions = prog.regions.size();
+      for (size_t rid = 0; rid < initial_regions; ++rid) {
+        if (prog.regions[rid].kind == SsaRegionKind::kLoopStateMachine) {
+          continue;
+        }
+        // Snapshot because `AllocateEntryScratch` inserts into `entry_region`.
+        const std::vector<SsaInstId> snap = prog.regions[rid].insts;
+        for (const SsaInstId r_inst : snap) {
+          if (prog.insts[r_inst].op != SsaOp::kRegion) continue;
+          const SsaRegionId loop_r = prog.insts[r_inst].sub_region;
+          if (prog.regions[loop_r].kind != SsaRegionKind::kLoopVec ||
+              prog.regions[loop_r].lanes != 1U) {
+            continue;
+          }
+          const L25LoopAnalysis ana = AnalyzeAutoAmacLoop(prog, loop_r);
+          if (!ana.eligible || !ana.has_irregular) continue;
+          if (ana.has_chained_while) {
+            (void)LowerWhileChainToAmacRing(prog, static_cast<SsaRegionId>(rid),
+                                            r_inst, loop_r, ana);
+          } else {
+            (void)LowerCountedLoopToAmacRing(
+                prog, static_cast<SsaRegionId>(rid), r_inst, loop_r, ana);
+          }
+        }
+      }
+    }
+  }
+  if (opts.enable_amac_lower) RunAmacPrepPass(prog, stats);
 }
 
 // Pass 6: Error-Barrier Sinking (A4-5).
@@ -3465,8 +6085,9 @@ StatusOr<LambSsaOptStats> OptimizeLambSsa(LambSsaProgram& prog,
     if (opts.enable_gvn_dce) RunGvnDcePass(p, stats);
     if (opts.enable_licm) RunLicmPass(p, stats);
     if (opts.enable_unswitch) RunUnswitchAndDeadRegionPass(p, stats);
-    if (opts.enable_micro_buffer) RunMicroBufferPass(p, opts, stats);
-    if (opts.enable_amac_lower) RunAmacPrepPass(p, stats);
+    if (opts.enable_micro_buffer || opts.enable_amac_lower) {
+      RunAutoAmacAndMicroBufferPass(p, opts, stats);
+    }
     if (opts.enable_error_sink) RunErrorSinkPass(p, stats);
     if (opts.enable_gvn_dce) RunGvnDcePass(p, stats);
   };
@@ -3489,6 +6110,7 @@ std::string ExplainLambSsa(const LambSsaProgram& prog) {
     if (reg.tile_rows > 0) out << " tile=" << reg.tile_rows;
     if (reg.amac_ring_size > 0)
       out << " amac_ring=" << static_cast<int>(reg.amac_ring_size);
+    if (reg.pre_lowered_ring) out << " pre_lowered";
     out << "]:\n";
     for (const SsaInstId id : reg.insts) {
       const SsaInst& in = prog.insts[id];
@@ -3510,6 +6132,9 @@ std::string ExplainLambSsa(const LambSsaProgram& prog) {
           in.op == SsaOp::kGep) {
         out << " imm=" << in.imm;
       }
+      if (in.locality == SsaMemLocality::kSequential) out << " loc=seq";
+      if (in.locality == SsaMemLocality::kIrregular) out << " loc=irreg";
+      if (in.locality == SsaMemLocality::kChained) out << " loc=chain";
       out << "\n";
       if (in.op == SsaOp::kRegion) {
         self(self, in.sub_region, indent + 2);

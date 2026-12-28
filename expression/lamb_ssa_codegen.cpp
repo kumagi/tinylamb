@@ -1819,6 +1819,32 @@ class LambSsaEmitter {
       }
 
       case SsaRegionKind::kLoopStateMachine: {
+        llvm::Value* begin = V(reg.loop_begin);
+        llvm::Value* end = V(reg.loop_end);
+        if (reg.pre_lowered_ring) {
+          auto* pre_bb = u.b.GetInsertBlock();
+          auto* non_empty_bb = u.BB(fn, reg.tag + ".am.go");
+          auto* exit_bb = u.BB(fn, reg.tag + ".am.x");
+          CBr(u, u.Ult(begin, end), non_empty_bb, exit_bb, u.LikelyWeights());
+          SetIP(u, non_empty_bb);
+          const auto body_outs = EmitRegionBody(rid, nullptr, inits, nullptr);
+          auto* go_end = u.b.GetInsertBlock();
+          const bool go_falls = !HasTerminator(go_end);
+          if (go_falls) Br(u, exit_bb);
+          SetIP(u, exit_bb);
+          std::vector<llvm::Value*> exit_vals;
+          exit_vals.reserve(inits.size());
+          for (size_t k = 0; k < inits.size(); ++k) {
+            if (go_falls && k < body_outs.size()) {
+              exit_vals.push_back(u.Phi2(inits[k]->getType(), body_outs[k],
+                                         go_end, inits[k], pre_bb,
+                                         reg.tag + ".am.out"));
+            } else {
+              exit_vals.push_back(inits[k]);
+            }
+          }
+          return exit_vals;
+        }
         // A5-1: 3-phase software-pipelined AMAC loop over `[begin, end)` with
         // `D = ring_size` lookahead between consecutive stages:
         //   0. Guard `begin < end` (zero work on empty ranges).
@@ -1828,8 +1854,6 @@ class LambSsaEmitter {
         //      bounds checks, fully hiding L3/DRAM prefetch latency.
         //   3. Epilogue `[end, end + L)`: guarded stages K-1..1 draining all
         //      remaining in-flight rows.
-        llvm::Value* begin = V(reg.loop_begin);
-        llvm::Value* end = V(reg.loop_end);
         const uint64_t K = reg.sub_stages.size();
         const uint64_t D = std::max<uint8_t>(reg.amac_ring_size, 4U);
         const uint64_t L = (K - 1U) * D;
@@ -2018,6 +2042,10 @@ std::shared_ptr<const jit_detail::CompiledModuleHandle> CompileLambSsaProgram(
     std::string_view dump_tag, const LambSsaOptOptions& opt) {
   LambSsaProgram prog = input_prog;
   LambSsaOptOptions eff_opt = opt;
+  if (prog.fn_name.starts_with("tinylamb_scalar_stage") ||
+      dump_tag.starts_with("tinylamb_scalar_stage")) {
+    eff_opt.allow_stack_scratch = false;
+  }
   if (eff_opt.target_vec_lanes_64 <= 1U) {
     if (const auto feats = jit_detail::TryGetHostTargetFeaturesLE()) {
       eff_opt.target_vec_lanes_64 =

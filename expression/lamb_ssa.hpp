@@ -396,6 +396,13 @@ struct SsaParam {
   bool operator==(const SsaParam&) const = default;
 };
 
+enum class SsaMemLocality : uint8_t {
+  kAuto = 0,
+  kSequential,
+  kIrregular,
+  kChained,
+};
+
 struct SsaInst {
   SsaOp op{SsaOp::kArg};
   SsaType type{SsaType::Void()};
@@ -403,6 +410,7 @@ struct SsaInst {
   SsaCmpPred cmp_pred{SsaCmpPred::kEq};
   SsaBranchHint branch_hint{SsaBranchHint::kNone};
   uint8_t flags{0};  // Op-specific flags (e.g., bit0=nuw_step, bit1=no_unroll).
+  SsaMemLocality locality{SsaMemLocality::kAuto};
   uint32_t op_begin{0};
   uint32_t op_count{0};
   uint32_t aux{0};
@@ -435,6 +443,7 @@ struct SsaRegion {
   SsaLoopRole loop_role{SsaLoopRole::kDefault};
   bool disable_vec_unroll{false};
   bool nuw_step{true};
+  bool pre_lowered_ring{false};  // L25 dynamic ring lowered into `insts`.
   SsaBranchHint branch_hint{SsaBranchHint::kNone};
 
   // For `kLoop*`: `begin`, `end`, `step` (optional), and initial values of
@@ -505,6 +514,7 @@ struct LambSsaProgram {
   bool preserve_most{false};
   bool disable_loop_vec{false};
   bool no_sync_no_free{false};
+  bool preserve_order{false};  // L25 precondition 5: preserve row output order.
   // 0 = default; 1..4 = GroupAgg modes; 5 = Ref/Ref; 6 = Ref/ModRef;
   // 7 = ModRef/Ref; 8 = ModRef/ModRef (no inaccessible).
   uint8_t fn_mem_mode{0};
@@ -573,6 +583,9 @@ class LambSsaBuilder {
 
   [[nodiscard]] SsaRegionId CurrentRegion() const noexcept { return cur_reg_; }
   void SetRegion(SsaRegionId r) noexcept { cur_reg_ = r; }
+  void SetInstLocality(SsaValueId id, SsaMemLocality loc) noexcept {
+    if (id < prog_.insts.size()) prog_.insts[id].locality = loc;
+  }
 
   SsaValueId Emit(SsaOp op, SsaType type, std::span<const SsaValueId> ops = {},
                   int64_t imm = 0, uint32_t aux = 0,
@@ -812,6 +825,7 @@ struct LambSsaOptOptions {
   bool enable_micro_buffer{true};
   bool enable_amac_lower{true};
   bool enable_error_sink{true};
+  bool allow_stack_scratch{true};  // False on scalar_stage for G5 alloca=0.
 };
 
 struct LambSsaOptStats {
