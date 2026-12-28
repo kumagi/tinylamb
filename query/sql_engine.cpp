@@ -2419,6 +2419,23 @@ bool IsUnconditionalDelete(const Statement& stmt) {
   return !where || feedback::detail::IsConstTrueLiteral(where);
 }
 
+bool IsUnconditionalDeletePlan(const PlanBase* plan) noexcept {
+  if (plan == nullptr) {
+    return true;
+  }
+  const PlanBase* cur = plan;
+  while (cur != nullptr && cur->NodeKind() == PlanKind::kRelationRename) {
+    cur = static_cast<const RelationRenamePlan*>(cur)->GetSource().get();
+  }
+  if (cur == nullptr || cur->NodeKind() != PlanKind::kFullScan) {
+    return false;
+  }
+  const auto& scan = static_cast<const FullScanPlan&>(*cur);
+  return scan.PeekCompares().empty() &&
+         scan.MaxRows() == std::numeric_limits<size_t>::max() &&
+         !scan.SearchIndex().has_value();
+}
+
 // Returns the sole mutated target table for single-table DML (foreign keys in
 // tinylamb are NO ACTION only, so DML never cascades into other tables).
 string_view SingleTableDmlTarget(const Statement& stmt) {
@@ -7749,13 +7766,15 @@ vector<string> CollectReferencedPhysicalTables(const SelStmt& root) {
 Executor SqlEngine::MaybeWrapDmlFreshnessTracker(TxnCtx& ctx, Executor exec) {
   std::weak_ptr<const Insert> returning_insert =
       std::exchange(last_dml_returning_insert_, {});
+  const bool dml_has_delete = std::exchange(last_dml_has_delete_, false);
   if (exec && database_ != nullptr && !last_dml_table_.empty() &&
       last_statement_type_.has_value() &&
       (*last_statement_type_ == StatementType::kInsert ||
        *last_statement_type_ == StatementType::kUpdate ||
        *last_statement_type_ == StatementType::kDelete ||
        *last_statement_type_ == StatementType::kMerge)) {
-    const bool is_delete = (*last_statement_type_ == StatementType::kDelete);
+    const bool is_delete =
+        (*last_statement_type_ == StatementType::kDelete) || dml_has_delete;
     return Executor(make_shared<DmlFreshnessTrackerExecutor>(
         std::move(exec), database_, &ctx, AsciiToLower(last_dml_table_),
         ce_feedback_, last_dml_has_returning_, std::move(returning_insert),
@@ -7780,6 +7799,7 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
   last_dml_has_returning_ = false;
+  last_dml_has_delete_ = false;
   last_dml_returning_insert_.reset();
 
   const auto wrap_res = [&](StatusOr<Executor> res) -> StatusOr<Executor> {
@@ -7844,6 +7864,7 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
   last_dml_has_returning_ = false;
+  last_dml_has_delete_ = false;
   last_dml_returning_insert_.reset();
   fused_sibling_aggregates_ = 0;
   cte_restriction_pushdowns_ = 0;
@@ -15250,11 +15271,18 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(
 StatusOr<Executor> SqlEngine::PrepareStatement(
     TxnCtx& ctx, unique_ptr<Statement> statement) {
   last_statement_type_ = statement->Type();
+  last_dml_has_delete_ = false;
   // UPDATE ... FROM runs on the MERGE machinery after desugaring; the user
   // statement is an UPDATE, so diagnostics and server tags report UPDATE.
-  if (statement->Type() == ST::kMerge &&
-      dynamic_cast<const MergeStatement&>(*statement).DesugaredFromUpdate()) {
-    last_statement_type_ = ST::kUpdate;
+  if (statement->Type() == ST::kMerge) {
+    const auto& merge = dynamic_cast<const MergeStatement&>(*statement);
+    if (merge.DesugaredFromUpdate()) {
+      last_statement_type_ = ST::kUpdate;
+    }
+    last_dml_has_delete_ =
+        std::ranges::any_of(merge.Clauses(), [](const MergeWhenClause& clause) {
+          return clause.action.kind == MergeActionKind::kDelete;
+        });
   }
 
   const HighCommand command{statement->Type()};
@@ -21526,11 +21554,7 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           last_statement_type_ = ST::kDelete;
           last_dml_table_ = compiled->table->GetSchema().Name();
           const bool uncond_del =
-              compiled->plan == nullptr ||
-              (compiled->plan->NodeKind() == PlanKind::kFullScan &&
-               static_cast<const FullScanPlan&>(*compiled->plan)
-                   .PeekCompares()
-                   .empty());
+              IsUnconditionalDeletePlan(compiled->plan.get());
           InvalidateCeFeedbackForTable(ce_feedback_.get(), database_,
                                        last_dml_table_, !uncond_del);
           if (uncond_del && database_ != nullptr && !last_dml_table_.empty()) {

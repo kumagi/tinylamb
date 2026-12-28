@@ -12718,4 +12718,183 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_FALSE(has_table_entry(db2->ExportSharedCeFeedback(), "htap_t"));
 }
 
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackInvalidatesOnCachedMixedCaseTruncateAndMergeDelete) {
+  const std::string path = "sql_cefb_r2p1_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const ScopeExit cleanup([&] {
+    PreparedPlanCache::Instance().Clear();
+    db->DeleteAll();
+  });
+  db->SetAutoAnalyzeEnabled(false);
+
+  SqlEngine s1(*db);
+  {
+    auto ctx = db->BeginContext();
+    RunSql(&s1, &ctx,
+           "CREATE TABLE htap_small (id INT64 NOT NULL, a INT64 NOT NULL, "
+           "b INT64 NOT NULL)");
+    RunSql(&s1, &ctx,
+           "INSERT INTO htap_small SELECT n, MOD(n, 5), MOD(n, 5) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 9)) AS n");
+    RunSql(&s1, &ctx,
+           "CREATE TABLE src_ids (id INT64 NOT NULL, a INT64 NOT NULL, "
+           "b INT64 NOT NULL)");
+    RunSql(&s1, &ctx,
+           "INSERT INTO src_ids SELECT n, MOD(n, 5), MOD(n, 5) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 9)) AS n");
+    RunSql(&s1, &ctx, "ANALYZE htap_small");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string probe =
+      "SELECT id FROM htap_small WHERE a = 1 AND FORMAT('%d', b) = '1'";
+
+  // Warm the compiled plan cache with a mixed-case TRUNCATE TABLE and a
+  // parameterized mixed-case unconditional DELETE (both wrap FullScanPlan in
+  // RelationRenamePlan). Note literal-free TRUNCATE is stored in the thread
+  // cache without immutable_exact_read, while the templatable unconditional
+  // DELETE replays directly through ServeFromPlanCache's Kind::kDelete branch.
+  const std::string uncond_del_sql =
+      "DELETE FROM HTAP_SMALL WHERE id IS NOT NULL OR id = 1";
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "TRUNCATE TABLE HTAP_SMALL");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, uncond_del_sql);
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  const auto uncond_cached =
+      FindThreadCompiledPlan(ExtractSqlTemplate(uncond_del_sql).fingerprint,
+                             db.get(), db->SchemaEpoch());
+  ASSERT_NE(uncond_cached, nullptr);
+  ASSERT_EQ(uncond_cached->kind, CompiledPlan::Kind::kDelete);
+  ASSERT_NE(uncond_cached->plan, nullptr);
+  EXPECT_EQ(uncond_cached->plan->NodeKind(), PlanKind::kRelationRename);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "INSERT INTO htap_small VALUES (0, 1, 1), (1, 1, 1)");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  // Warm conditional mixed-case DELETE as well.
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "DELETE FROM HTAP_SMALL WHERE id = 999");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, probe).size(), 2U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  ASSERT_FALSE(db->ExportSharedCeFeedback().template_entries.empty());
+
+  // Cached conditional DELETE must keep templates alive.
+  const uint64_t cond_replays_before = PlanCacheStats().replays.load();
+  const uint64_t cond_drift_before =
+      db->TableCeFeedbackDriftEpoch("htap_small");
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "DELETE FROM HTAP_SMALL WHERE id = 999");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), cond_replays_before);
+  EXPECT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("htap_small"), cond_drift_before);
+
+  // Cached mixed-case unconditional DELETE (deleting 2 < analyzed_rows=10 < 64)
+  // must unwrap RelationRenamePlan, wipe templates, and bump drift_epoch.
+  const uint64_t uncond_replays_before = PlanCacheStats().replays.load();
+  const uint64_t uncond_drift_before =
+      db->TableCeFeedbackDriftEpoch("htap_small");
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, uncond_del_sql);
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), uncond_replays_before);
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  EXPECT_GT(db->TableCeFeedbackDriftEpoch("htap_small"), uncond_drift_before);
+
+  // Repeated mixed-case TRUNCATE TABLE (even on 0 rows) also wipes templates
+  // and bumps drift_epoch; verify its cached entry also wraps kRelationRename.
+  const auto trunc_cached = FindThreadCompiledPlan(
+      ExtractSqlTemplate("TRUNCATE TABLE HTAP_SMALL").fingerprint, db.get(),
+      db->SchemaEpoch());
+  ASSERT_NE(trunc_cached, nullptr);
+  ASSERT_EQ(trunc_cached->kind, CompiledPlan::Kind::kDelete);
+  ASSERT_NE(trunc_cached->plan, nullptr);
+  EXPECT_EQ(trunc_cached->plan->NodeKind(), PlanKind::kRelationRename);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "INSERT INTO htap_small VALUES (0, 1, 1)");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, probe).size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  const uint64_t trunc_drift_before =
+      db->TableCeFeedbackDriftEpoch("htap_small");
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "TRUNCATE TABLE HTAP_SMALL");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  EXPECT_GT(db->TableCeFeedbackDriftEpoch("htap_small"), trunc_drift_before);
+
+  // MERGE without DELETE does not mark deleted mutations; MERGE with DELETE
+  // passes is_delete=true so deleting all 10 analyzed rows evicts templates.
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w,
+           "INSERT INTO htap_small SELECT n, MOD(n, 5), MOD(n, 5) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 9)) AS n");
+    RunSql(&s1, &w, "ANALYZE htap_small");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, probe).size(), 2U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w,
+           "MERGE INTO htap_small t "
+           "USING (SELECT 0 AS id, 1 AS a, 1 AS b) s ON t.id = s.id "
+           "WHEN MATCHED THEN UPDATE SET a = s.a");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(
+      db->TablePendingMutationCounts("htap_small").committed_deleted_mutations,
+      0U);
+  EXPECT_GE(s1.CeFeedback().TemplateSize(), 1U);
+
+  const uint64_t merge_drift_before =
+      db->TableCeFeedbackDriftEpoch("htap_small");
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w,
+           "MERGE INTO htap_small t USING src_ids s ON t.id = s.id "
+           "WHEN MATCHED THEN DELETE");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(
+      db->TablePendingMutationCounts("htap_small").committed_deleted_mutations,
+      10U);
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  EXPECT_GT(db->TableCeFeedbackDriftEpoch("htap_small"), merge_drift_before);
+}
+
 }  // namespace tinylamb

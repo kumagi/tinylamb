@@ -344,6 +344,7 @@ class SqlEngine {
   std::unordered_set<std::string> preplanned_from_setop_;
   std::string last_dml_table_;
   bool last_dml_has_returning_{false};
+  bool last_dml_has_delete_{false};
   std::weak_ptr<const Insert> last_dml_returning_insert_;
   std::vector<std::string> result_column_names_;
   std::vector<ValueType> result_column_types_;
@@ -431,8 +432,9 @@ class SqlEngine {
   static auto TieStmtState(SqlEngine& e) {
     return std::tie(e.last_statement_type_, e.last_query_is_literal_constant_,
                     e.last_dml_table_, e.last_dml_has_returning_,
-                    e.last_dml_returning_insert_, e.result_column_names_,
-                    e.result_column_types_, e.result_columns_, e.last_error_,
+                    e.last_dml_has_delete_, e.last_dml_returning_insert_,
+                    e.result_column_names_, e.result_column_types_,
+                    e.result_columns_, e.last_error_,
                     e.last_parse_input_offset_, e.last_parse_failure_retryable_,
                     e.plan_cache_fingerprint_, e.plan_cache_parameters_,
                     e.plan_cache_source_sql_, e.plan_cache_exact_only_,
@@ -442,7 +444,7 @@ class SqlEngine {
   // Saves/restores per-statement metadata across nested Prepare; ORs fold flag.
   struct NestedPrepareState {
     using Saved =
-        std::tuple<std::optional<StatementType>, bool, std::string, bool,
+        std::tuple<std::optional<StatementType>, bool, std::string, bool, bool,
                    std::weak_ptr<const Insert>, std::vector<std::string>,
                    std::vector<ValueType>, std::vector<Column>, std::string,
                    std::optional<size_t>, bool, std::string, std::vector<Value>,
