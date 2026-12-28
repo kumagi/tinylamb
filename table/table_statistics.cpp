@@ -5417,6 +5417,22 @@ BinaryOperation ReverseComparison(BinaryOperation op) {
   }
 }
 
+std::optional<BinaryOperation> InvertRangeComparison(
+    BinaryOperation op) noexcept {
+  switch (op) {
+    case BinaryOperation::kLessThan:
+      return BinaryOperation::kGreaterThanEquals;
+    case BinaryOperation::kLessThanEquals:
+      return BinaryOperation::kGreaterThan;
+    case BinaryOperation::kGreaterThan:
+      return BinaryOperation::kLessThanEquals;
+    case BinaryOperation::kGreaterThanEquals:
+      return BinaryOperation::kLessThan;
+    default:
+      return std::nullopt;
+  }
+}
+
 bool DecodeRangeOp(BinaryOperation op, bool* is_upper, bool* inclusive) {
   switch (op) {
     case BinaryOperation::kLessThan:
@@ -9665,24 +9681,64 @@ double EstimatePredicate(const TableStatistics& table,
           return 0.0;
         }
       }
+      auto try_invert_range =
+          [&](const ColumnStats& st,
+              const Value& rhs_val) -> std::optional<double> {
+        if (!ch || ch->Type() != TypeTag::kBinaryExp || st.Unmeasured() ||
+            table.Rows() == 0 || IsDoubleNaN(rhs_val) ||
+            st.Type() == ValueType::kStruct || st.Type() == ValueType::kArray) {
+          return std::nullopt;
+        }
+        const auto& cb = ch->AsBinaryExpression();
+        const auto inv_op = InvertRangeComparison(cb.Op());
+        if (!inv_op.has_value()) {
+          return std::nullopt;
+        }
+        if (rhs_val.IsNull()) {
+          return 0.0;
+        }
+        const Expression inverted =
+            BinaryExpressionExp(cb.Left(), *inv_op, cb.Right());
+        const double inv_sel = EstimatePredicate(
+            table, schema, inverted, is_blind_fallback, oor_applied);
+        if (st.Type() == ValueType::kDouble) {
+          const double rows = Dbl(table.Rows());
+          const double nn_frac =
+              ClampProbability(Dbl(st.NonNullCount()) / rows);
+          const double nan_frac = EstimateNaNCount(st) / rows;
+          return std::min(ClampProbability(inv_sel + nan_frac), nn_frac);
+        }
+        return ClampProbability(inv_sel);
+      };
       double unknown_frac = 0.0;
       if (const auto atom = ExtractAtomicPredicate(schema, ch);
           atom && atom->column >= 0 &&
-          static_cast<size_t>(atom->column) < table.Columns() &&
-          table.Rows() > 0 &&
-          atom->operation != BinaryOperation::kIsDistinctFrom &&
-          atom->operation != BinaryOperation::kIsNotDistinctFrom) {
+          static_cast<size_t>(atom->column) < table.Columns()) {
         const ColumnStats& st = table.Column(static_cast<size_t>(atom->column));
-        unknown_frac =
-            st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
+        if (const auto inv_sel = try_invert_range(st, atom->value)) {
+          return *inv_sel;
+        }
+        if (table.Rows() > 0 &&
+            atom->operation != BinaryOperation::kIsDistinctFrom &&
+            atom->operation != BinaryOperation::kIsNotDistinctFrom) {
+          unknown_frac =
+              st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
+        }
       } else if (const auto eatom =
                      ExtractExprAtomicPredicate(table, schema, ch);
-                 eatom && eatom->stats != nullptr && table.Rows() > 0 &&
-                 eatom->operation != BinaryOperation::kIsDistinctFrom &&
-                 eatom->operation != BinaryOperation::kIsNotDistinctFrom) {
-        unknown_frac = eatom->stats->Unmeasured()
-                           ? 0.0
-                           : Dbl(eatom->stats->NullCount()) / Dbl(table.Rows());
+                 eatom && eatom->stats != nullptr) {
+        if (const auto inv_sel =
+                try_invert_range(*eatom->stats, eatom->value)) {
+          return *inv_sel;
+        }
+        if (table.Rows() > 0 &&
+            eatom->operation != BinaryOperation::kIsDistinctFrom &&
+            eatom->operation != BinaryOperation::kIsNotDistinctFrom) {
+          unknown_frac =
+              eatom->stats->Unmeasured()
+                  ? 0.0
+                  : Dbl(eatom->stats->NullCount()) / Dbl(table.Rows());
+        }
       } else if (const auto comp_unk =
                      CompositePredicateUnknownFrac(table, schema, ch)) {
         unknown_frac = *comp_unk;

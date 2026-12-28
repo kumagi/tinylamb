@@ -2466,6 +2466,107 @@ TEST(TableStatisticsOorTest, DescendingAndExpressionStatsOorExtrapolation) {
   db->DeleteAll();
 }
 
+TEST(TableStatisticsOorTest,
+     NotRangeInversionPropagatesOorAndHandlesDoubleNaN) {
+  const std::string path = "oor_not_range_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  const Schema sc("events_not", {Column("ts", ValueType::kInt64),
+                                 Column("status", ValueType::kVarChar)});
+  constexpr int64_t kRows = 4000;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 1; i <= kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value(i % 2 == 0 ? "open" : "closed")}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "events_not"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                        db->GetStatistics(ro, "events_not"));
+  ASSERT_SUCCESS(ro.PreCommit());
+  st.SetModificationCount(1000);
+  const Expression status_open =
+      BinaryExpressionExp(ColumnValueExp("status"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("open")));
+  const Expression not_le_max =
+      UnaryExpressionExp(BinaryExpressionExp(ColumnValueExp("ts"),
+                                             BinaryOperation::kLessThanEquals,
+                                             ConstantValueExp(Value(kRows))),
+                         UnaryOperation::kNot);
+  const Expression not_le_rev = UnaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(kRows)),
+                          BinaryOperation::kGreaterThanEquals,
+                          ColumnValueExp("ts")),
+      UnaryOperation::kNot);
+  const Expression not_between = UnaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("ts"),
+                              BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(Value(int64_t{1}))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp("ts"),
+                              BinaryOperation::kLessThanEquals,
+                              ConstantValueExp(Value(kRows)))),
+      UnaryOperation::kNot);
+
+  const double est_not_le = st.Rows() * st.EstimateSelectivity(sc, not_le_max);
+  const double est_not_le_and =
+      st.Rows() * st.EstimateSelectivity(
+                      sc, BinaryExpressionExp(not_le_max, BinaryOperation::kAnd,
+                                              status_open));
+  const double est_not_rev = st.Rows() * st.EstimateSelectivity(sc, not_le_rev);
+  const double est_not_between_and =
+      st.Rows() * st.EstimateSelectivity(
+                      sc, BinaryExpressionExp(
+                              not_between, BinaryOperation::kAnd, status_open));
+
+  EXPECT_GT(est_not_le, 300.0);
+  EXPECT_GT(est_not_le_and, 150.0);
+  EXPECT_NEAR(est_not_rev, est_not_le, 1e-6);
+  EXPECT_GT(est_not_between_and, 150.0);
+
+  // DOUBLE column with NaN and NULL: NOT (d <= 5.0) includes NaN, excludes
+  // NULL; NOT (d <= NaN) matches all non-NULL rows (NaN comparisons are FALSE).
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Schema dsc("dbl_not", {Column("d", ValueType::kDouble)});
+  StreamingStatsCollector dc(dsc);
+  for (int i = 0; i < 10; ++i) {
+    if (i < 2) {
+      dc.AddRow(Row({Value()}));
+    } else if (i < 4) {
+      dc.AddRow(Row({Value(nan)}));
+    } else {
+      dc.AddRow(Row({Value(static_cast<double>(i))}));
+    }
+  }
+  TableStatistics dts(dsc);
+  dts.Assign(10, dc.FinishStats(), 1, true);
+  // Finite values are {4, 5, 6, 7, 8, 9} -> > 5 is 4 rows; + 2 NaN = 6 / 10.
+  EXPECT_NEAR(dts.EstimateSelectivity(
+                  dsc, UnaryExpressionExp(
+                           BinaryExpressionExp(ColumnValueExp("d"),
+                                               BinaryOperation::kLessThanEquals,
+                                               ConstantValueExp(Value(5.0))),
+                           UnaryOperation::kNot)),
+              0.6, 1e-6);
+  EXPECT_NEAR(dts.EstimateSelectivity(
+                  dsc, UnaryExpressionExp(
+                           BinaryExpressionExp(ColumnValueExp("d"),
+                                               BinaryOperation::kLessThanEquals,
+                                               ConstantValueExp(Value(nan))),
+                           UnaryOperation::kNot)),
+              0.8, 1e-6);
+
+  db->DeleteAll();
+}
+
 TEST(TableStatisticsLiveRowsTest,
      TracksInsertDeleteUnderflowOverflowAndAnalyzeReset) {
   const std::string path = "live_rows_" + RandomString(12);
