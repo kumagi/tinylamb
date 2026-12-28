@@ -1562,6 +1562,101 @@ TEST_F(AggSmallCov, ColumnPruningPreservesInvalidWindowFrames) {
   EXPECT_EQ(valid_plan.find("WindowExecutor"), std::string::npos) << valid_plan;
 }
 
+TEST_F(AggSmallCov, WindowDropPreservesMixedCollationOrderErrors) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE tw (id INT64 PRIMARY KEY, g INT64, s "
+                     "VARCHAR, sc1 VARCHAR COLLATE 'und:ci', sc2 VARCHAR "
+                     "COLLATE 'binary');")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO tw VALUES (1, 1, 'x', 'a', 'b'), "
+                     "(2, 1, 'y', 'A', 'B');")
+                     .GetStatus());
+  const std::string mixed = "IF(id = 1, sc1, sc2)";
+  const std::string literal = "IF(id = 1, sc1, 'b')";
+  // A window over `key`, computed as `s` in a derived table, that nobody reads.
+  const auto unused = [](const std::string& key, const std::string& over,
+                         const std::string& fn = "ROW_NUMBER()") {
+    return "SELECT id FROM (SELECT id, " + fn + " OVER (" + over +
+           ") AS w FROM (SELECT id, g, " + key +
+           " AS s FROM tw GROUP BY id, g, sc1, sc2, tw.s) d) sub;";
+  };
+  // Only one row passes, so a ranking bound would skip the other's key.
+  const auto top1 = [](const std::string& key) {
+    return "SELECT id, w FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY g, s) "
+           "AS w FROM (SELECT id, id AS g, " +
+           key + " AS s FROM tw) d) sub WHERE w <= 1;";
+  };
+
+  for (const std::string& sql : std::vector<std::string>{
+           unused(mixed, "ORDER BY s"),
+           unused(literal, "ORDER BY s"),
+           unused(mixed, "PARTITION BY g ORDER BY s"),
+           unused(mixed, "ORDER BY s", "COUNT(*)"),
+           unused("STRUCT(" + mixed + " AS f)", "ORDER BY s"),
+           unused("[" + mixed + "]", "ORDER BY s"),
+           unused("COLLATE([" + mixed + "], 'und:ci')", "ORDER BY s"),
+           "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY " + mixed +
+               ") AS w FROM tw) sub;",
+           "WITH c AS (SELECT id, " + mixed +
+               " AS s FROM tw) SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
+               "(ORDER BY s) AS w FROM c) sub UNION ALL SELECT id FROM c;",
+           "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY s) AS w "
+           "FROM (SELECT id, sc1 AS s FROM tw UNION ALL SELECT id, sc2 FROM "
+           "tw) d) sub;",
+           top1(mixed),
+       }) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+
+  // Unread windows whose sort keys cannot mix collations still go away.
+  // PARTITION BY only groups peers and accepts mixed collations.
+  for (const std::string& sql : {
+           unused("sc1", "ORDER BY s"),
+           unused("s", "ORDER BY s"),
+           unused("MAX(sc1)", "ORDER BY s"),
+           unused("SUM(g)", "ORDER BY s"),
+           unused("NULL", "ORDER BY s"),
+           unused("COLLATE(sc1, 'binary')", "ORDER BY s"),
+           unused(mixed, "PARTITION BY s ORDER BY id"),
+       }) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_EQ(rows.size(), 2U) << sql;
+    const std::string plan = ExplainText(engine_.get(), context_.get(), sql);
+    EXPECT_EQ(plan.find("WindowExecutor"), std::string::npos) << sql << "\n"
+                                                              << plan;
+  }
+  const std::string partitioned =
+      "SELECT id, w FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY s ORDER "
+      "BY id) AS w FROM (SELECT id, " +
+      mixed + " AS s FROM tw) d) sub;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, partition_rows, run(partitioned));
+  EXPECT_EQ(partition_rows.size(), 2U);
+
+  // Aggregates and arithmetic never yield collated text, so ranking filters
+  // over them still bound the window, wherever the key was computed.
+  const std::string ranked =
+      "SELECT * FROM (SELECT g, id, RANK() OVER (PARTITION BY g ORDER BY k) AS "
+      "rk FROM ";
+  const std::string agg = "SELECT g, id, SUM(COALESCE(g * 1.5, 0)) AS k FROM ";
+  for (const std::string& sql : {
+           ranked + "(" + agg + "tw GROUP BY g, id) x) y WHERE rk <= 1;",
+           ranked +
+               "(SELECT g, id, SUM(g) / COUNT(*) AS k FROM tw GROUP BY g, id "
+               "HAVING AVG(g) >= (SELECT AVG(g) FROM tw)) x) y WHERE rk <= 1;",
+           "WITH c AS (" + agg + "tw GROUP BY g, id) " + ranked +
+               "c) y WHERE rk <= 1 UNION ALL SELECT g, id, 0 FROM c;",
+       }) {
+    const std::string plan = ExplainText(engine_.get(), context_.get(), sql);
+    EXPECT_NE(plan.find("rbo:simplify_and_schedule_windows"), std::string::npos)
+        << sql << "\n"
+        << plan;
+  }
+}
+
 TEST_F(AggSmallCov, TablesampleWithWeightExistsSemiJoin) {
   const auto run = [&](const std::string& sql) {
     return TryRunSql(engine_.get(), context_.get(), sql);

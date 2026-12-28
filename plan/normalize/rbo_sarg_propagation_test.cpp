@@ -1478,6 +1478,49 @@ TEST(RboSargPropagationTest, Stage1bRearmsOneShotRboFlagsWhenInputChanges) {
   }
 }
 
+TEST(RboSargPropagationTest, UnreadWindowDropRequiresNonNullChildren) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  cascades::Memo memo;
+  memo.SetTableSchemas(
+      {{"t", Schema("t", {Column(ColumnName("t", "a"), ValueType::kInt64)})}});
+  const Expression a = ColumnValueExp(ColumnName("t", "a"));
+  normalize::RboOptions prune_only;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "simplify_projections") {
+      prune_only.disabled_passes.insert(name);
+    }
+  }
+  const auto dropped = [&](std::vector<Expression> args, Expression part,
+                           Expression order) {
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = "LEAD";
+    call->args = std::move(args);
+    call->partition_by = {std::move(part)};
+    call->order_by = {WindowOrderTerm{.expression = std::move(order)}};
+    auto win = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kWindow,
+           .target_list = {NamedExpression("w", Expression(std::move(call)))}},
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "t"}, {},
+                                   {"t"}));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kProjection,
+               .target_list = {NamedExpression("a", a)}},
+            std::move(win)),
+        .context_memo = &memo};
+    EXPECT_TRUE(normalize::NormalizeLogicalTree(tree, prune_only).HasValue());
+    return tree.root->kids[0]->expr.operation == LO::kScan;
+  };
+  const Expression one = ConstantValueExp(Value(int64_t{1}));
+
+  EXPECT_TRUE(dropped({a, one, a}, a, a));
+  EXPECT_FALSE(dropped({nullptr}, a, a));
+  EXPECT_FALSE(dropped({a, one, nullptr}, a, a));
+  EXPECT_FALSE(dropped({a}, nullptr, a));
+  EXPECT_FALSE(dropped({a}, a, nullptr));
+}
+
 TEST(RboSargPropagationTest, LogicalWindowTopKThroughSimpleProjection) {
   using LO = cascades::LogicalOperator;
   using LE = cascades::LogicalExpression;
@@ -3213,6 +3256,67 @@ TEST(RboSargPropagationTest, WindowTopKNeedsProvenArgumentDomain) {
                        {NamedExpression("id", MixedDomainCol("id")),
                         NamedExpression("x", MixedDomainCol("id")),
                         NamedExpression("x", MixedDomainCol("arr"))}));
+}
+
+// A consumer reads its producer by position, and only a projection states the
+// positions: an aggregation lists its keys before its targets.
+TEST(RboSargPropagationTest, WindowOverCteProvesKeysByProducerPosition) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  const auto dropped = [](cascades::LogicalExpression body,
+                          std::vector<Column> consumer) {
+    cascades::Memo memo;
+    memo.SetTableSchemas({{"t", MixedDomainSchema()}});
+    const auto cid = memo.MutableCtes().Register(plan_ir::CteMeta{
+        .name = "c", .output_schema = Schema("c", std::move(consumer))});
+    auto win = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kWindow,
+           .target_list = {NamedExpression(
+               "w", OrderedWindowCall("MIN", {ColumnValueExp("x")},
+                                      ConstantValueExp(Value(int64_t{1}))))}},
+        normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteConsumer, .cte_name = "c", .cte_id = cid},
+            {}, {"c"}));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        normalize::MakeUnaryLogicalNode(std::move(body), MixedDomainScan())));
+    kids.push_back(normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("y", ColumnValueExp("y"))}},
+        std::move(win)));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(
+            LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+            std::move(kids), {"c"}),
+        .context_memo = &memo};
+    normalize::RboOptions win_only;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "simplify_and_schedule_windows") {
+        win_only.disabled_passes.insert(name);
+      }
+    }
+    EXPECT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+    return tree.root->kids[1]->kids[0]->expr.operation != LO::kWindow;
+  };
+  const LE project{.operation = LO::kProjection,
+                   .target_list = {NamedExpression("p", MixedDomainCol("arr")),
+                                   NamedExpression("q", MixedDomainCol("id"))}};
+  const Column arr("x", ValueType::kArray);
+  const Column num("x", ValueType::kInt64);
+  const Column other("y", ValueType::kInt64);
+
+  EXPECT_TRUE(dropped(project, {other, num}));
+  EXPECT_FALSE(dropped(project, {arr, other}));
+  EXPECT_FALSE(dropped(project, {num, num}));
+  EXPECT_FALSE(dropped(project, {other, other, num}));
+  EXPECT_FALSE(
+      dropped(LE{.operation = LO::kAggregation,
+                 .target_list = {NamedExpression(
+                     "n", Expression(std::make_shared<AggregateExpression>(
+                              AggregationType::kCount, Expression{})))},
+                 .grouping_sets = {MixedDomainCol("arr")}},
+              {arr, other}));
 }
 
 TEST(RboSargPropagationTest, ColumnPruningNeedsProvenArgumentDomain) {

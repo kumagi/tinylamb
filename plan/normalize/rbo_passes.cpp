@@ -1656,36 +1656,78 @@ std::optional<std::vector<Column>> ResolveSetBranchColumns(
 // Statically proven column domains (error-preserving aggregate elimination)
 // ============================================================================
 
-// Domain of a column or expression over one node's output: nullopt when the
-// node has no such column, kNull when the domain cannot be proven.
-using ProvenDomain = std::optional<VT>;
+// What is proven about every value of a column or expression over one node's
+// output.
+struct ValueDomain {
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  ValueDomain(VT t)
+      : type(t),
+        uniform_scalar(rd::OneOf(t, VT::kInt64, VT::kVarChar, VT::kDouble,
+                                 VT::kDate, VT::kBytes, VT::kNumeric,
+                                 VT::kTimestamp, VT::kDatetime, VT::kTime,
+                                 VT::kInterval)) {}
+  ValueDomain(VT t, bool uniform) : type(t), uniform_scalar(uniform) {}
+
+  VT type;  // kNull when unproven
+  // Never a STRUCT or ARRAY, and all text carries one collation. This may hold
+  // where the exact type stays unproven.
+  bool uniform_scalar;
+};
+
+// nullopt when the node has no such column.
+using ProvenDomain = std::optional<ValueDomain>;
 
 ProvenDomain MergeProvenDomains(const ProvenDomain& a, const ProvenDomain& b) {
   if (!a || !b) {
     return a ? a : b;
   }
-  return *a == *b ? *a : VT::kNull;
+  return ValueDomain(a->type == b->type ? a->type : VT::kNull,
+                     a->uniform_scalar && b->uniform_scalar);
 }
 
-ProvenDomain ProveColumnDomain(const Memo& m, const LogicalNode& node,
-                               const Col& col, size_t depth);
+using CteBodyMap = std::unordered_map<plan_ir::CteId, const LogicalNode*>;
 
-// Only columns and literals are proofs. The planner types any other computed
+// `ctes` holds the producer bodies in scope; without it a childless
+// kCteConsumer stays unproven.
+ProvenDomain ProveColumnDomain(const Memo& m, const LogicalNode& node,
+                               const Col& col, const CteBodyMap* ctes,
+                               size_t depth);
+
+// Only columns and literals prove a type. The planner types any other computed
 // expression best-effort: unknown builtins default to VARCHAR even when they
 // return an ARRAY, a branch reports only one of its arms, and a CAST reports
 // VARCHAR for STRUCT targets and INT64 for names it does not know.
-VT ProveExprDomain(const Memo& m,  // NOLINT(misc-no-recursion)
-                   const LogicalNode& input, const Expr& e, size_t depth = 0) {
+ValueDomain ProveExprDomain(const Memo& m,  // NOLINT(misc-no-recursion)
+                            const LogicalNode& input, const Expr& e,
+                            const CteBodyMap* ctes = nullptr,
+                            size_t depth = 0) {
   if (!e || ContainsParameterSlot(e)) {
     return VT::kNull;
   }
   if (rd::IsConst(e)) {
     const Value& v = rd::ValOf(e);
+    if (v.IsNull()) {
+      return {VT::kNull, /*uniform=*/true};
+    }
     return v.IsJson() || v.IsVector() ? VT::kNull : v.type;
   }
-  return rd::IsCol(e) ? ProveColumnDomain(m, input, rd::ColOf(e), depth + 1)
-                            .value_or(VT::kNull)
-                      : VT::kNull;
+  if (rd::IsCol(e)) {
+    return ProveColumnDomain(m, input, rd::ColOf(e), ctes, depth + 1)
+        .value_or(VT::kNull);
+  }
+  // Operators yield numbers, booleans, temporal values or uncollated text.
+  if (rd::OneOf(e->Type(), TT::kBinaryExp, TT::kUnaryExp)) {
+    return {VT::kNull, /*uniform=*/true};
+  }
+  // COLLATE restamps a scalar but leaves text inside a container alone.
+  if (e->Type() == TT::kFunctionCallExp) {
+    const auto& f = e->AsFunctionCallExpression();
+    if (f.Args().size() == 2 && IdentifierEquals(f.FuncName(), "collate")) {
+      return {VT::kNull, ProveExprDomain(m, input, f.Args()[0], ctes, depth + 1)
+                             .uniform_scalar};
+    }
+  }
+  return VT::kNull;
 }
 
 // Resolves `col` against the output of `node` itself rather than the global
@@ -1693,7 +1735,7 @@ VT ProveExprDomain(const Memo& m,  // NOLINT(misc-no-recursion)
 // different type.
 ProvenDomain ProveColumnDomain(const Memo& m,  // NOLINT(misc-no-recursion)
                                const LogicalNode& node, const Col& col,
-                               size_t depth) {
+                               const CteBodyMap* ctes, size_t depth) {
   const LE& e = node.expr;
   const LO op = e.operation;
   if (depth > 64 || col.name.empty() || col.name == "*" ||
@@ -1701,10 +1743,10 @@ ProvenDomain ProveColumnDomain(const Memo& m,  // NOLINT(misc-no-recursion)
     return VT::kNull;
   }
   const auto from_kid = [&](size_t i, const Col& c) {
-    return ProveColumnDomain(m, *node.kids[i], c, depth + 1);
+    return ProveColumnDomain(m, *node.kids[i], c, ctes, depth + 1);
   };
   const auto from_expr = [&](const Expr& x) {
-    return ProvenDomain(ProveExprDomain(m, *node.kids[0], x, depth));
+    return ProvenDomain(ProveExprDomain(m, *node.kids[0], x, ctes, depth));
   };
   if (op == LO::kScan && node.relations.size() == 1) {
     if (!col.schema.empty() &&
@@ -1730,6 +1772,38 @@ ProvenDomain ProveColumnDomain(const Memo& m,  // NOLINT(misc-no-recursion)
                ? from_kid(0, col)
                : VT::kNull;
   }
+  if (op == LO::kCteConsumer && node.kids.empty() && ctes != nullptr) {
+    // A consumer maps to its producer by position, which only a projection's
+    // target list states reliably.
+    const auto it = ctes->find(e.cte_id);
+    const LogicalNode* body = it != ctes->end() ? it->second : nullptr;
+    while (body != nullptr && body->kids.size() == 1 &&
+           rd::OneOf(body->expr.operation, LO::kSelection, LO::kSort, LO::kTopN,
+                     LO::kLimit)) {
+      body = body->kids[0].get();
+    }
+    const auto* meta = m.Ctes().Find(e.cte_id);
+    if (body == nullptr || meta == nullptr ||
+        body->expr.operation != LO::kProjection || body->kids.size() != 1 ||
+        !body->kids[0]) {
+      return VT::kNull;
+    }
+    const Schema& sc = e.output_schema.ColumnCount() > 0 ? e.output_schema
+                                                         : meta->output_schema;
+    const TVec& targets = body->expr.target_list;
+    const Expr* source = nullptr;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      if (IdentifierEquals(sc.GetColumn(i).Name().name, col.name)) {
+        if (source != nullptr || targets.size() != sc.ColumnCount()) {
+          return VT::kNull;
+        }
+        source = &targets[i].expression;
+      }
+    }
+    return source != nullptr
+               ? ProveExprDomain(m, *body->kids[0], *source, ctes, depth + 1)
+               : VT::kNull;
+  }
   if (op == LO::kCteConsumer && node.kids.size() == 1 &&
       node.relations.size() == 1 && e.output_schema.ColumnCount() == 0) {
     return col.schema.empty() || IdentifierEquals(col.schema, node.relations[0])
@@ -1741,7 +1815,9 @@ ProvenDomain ProveColumnDomain(const Memo& m,  // NOLINT(misc-no-recursion)
     return from_kid(0, col);
   }
   if ((rd::OneOf(op, LO::kCrossJoin, LO::kOuterJoin) ||
-       (op == LO::kJoin && e.join_type == 0)) &&
+       (op == LO::kJoin &&
+        (e.join_type == 0 ||
+         e.join_type == static_cast<uint8_t>(JoinKind::kSingle)))) &&
       node.kids.size() == 2 && e.target_list.empty() &&
       e.output_schema.ColumnCount() == 0) {
     return MergeProvenDomains(from_kid(0, col), from_kid(1, col));
@@ -1844,6 +1920,9 @@ ProvenDomain ProveColumnDomain(const Memo& m,  // NOLINT(misc-no-recursion)
           if (a.GetType() == AT::kCount) {
             return VT::kInt64;
           }
+          if (rd::OneOf(a.GetType(), AT::kSum, AT::kAvg)) {
+            return ValueDomain(VT::kNull, /*uniform=*/true);
+          }
           return rd::OneOf(a.GetType(), AT::kMin, AT::kMax, AT::kAnyValue)
                      ? from_expr(a.Child())
                      : VT::kNull;
@@ -1856,17 +1935,24 @@ ProvenDomain ProveColumnDomain(const Memo& m,  // NOLINT(misc-no-recursion)
 // MIN/MAX raise on ARRAY and on incomparable STRUCT contents. Every scalar
 // domain (including JSON text and mixed collations) compares without error.
 bool ExtremumCannotRaise(const Memo& m, const LogicalNode& input,
-                         const Expr& arg) {
-  return rd::OneOf(ProveExprDomain(m, input, arg), VT::kInt64, VT::kVarChar,
-                   VT::kDouble, VT::kDate, VT::kBytes, VT::kNumeric,
-                   VT::kTimestamp, VT::kDatetime, VT::kTime, VT::kInterval);
+                         const Expr& arg, const CteBodyMap* ctes = nullptr) {
+  const ValueDomain domain = ProveExprDomain(m, input, arg, ctes);
+  return domain.type != VT::kNull && domain.uniform_scalar;
 }
 
 // BIT_AND/BIT_OR/BIT_XOR raise unless every value is INT64 (UINT64 and BOOL
 // share that representation).
 bool BitAggregateCannotRaise(const Memo& m, const LogicalNode& input,
-                             const Expr& arg) {
-  return ProveExprDomain(m, input, arg) == VT::kInt64;
+                             const Expr& arg, const CteBodyMap* ctes) {
+  return ProveExprDomain(m, input, arg, ctes).type == VT::kInt64;
+}
+
+// Sorting raises on a key whose rows bring different collations, whether as
+// text or inside a STRUCT or ARRAY.
+bool SortKeyCannotRaise(const Memo& m, const LogicalNode& input,
+                        const Expr& key, const CteBodyMap* ctes = nullptr) {
+  return rd::SafePlannerExpression(m, key) &&
+         ProveExprDomain(m, input, key, ctes).uniform_scalar;
 }
 
 bool SubtreeSafeToDrop(const Memo& m,
@@ -6500,8 +6586,6 @@ struct EquiSideCol {
   std::optional<int64_t> min_int{};
 };
 
-using CteBodyMap = std::unordered_map<plan_ir::CteId, const LogicalNode*>;
-
 // Recovers proven signed-INT64 lower bounds (e.g. RANK()/ROW_NUMBER() >= 1)
 // across pure, positional physical Plan wrappers for materialized/derived CTE
 // leaves (LO::kDerivedPlan).
@@ -10235,7 +10319,7 @@ bool WindowNodePartitionMatchesCalls(const LE& win) {
 
 // `input` is the child of the kWindow node that computes `t`.
 bool WindowTargetSafeToDrop(const Memo& m, const LogicalNode& input,
-                            const NE& t) {
+                            const NE& t, const CteBodyMap* ctes = nullptr) {
   if (t.name.empty() || !t.expression) {
     return false;
   }
@@ -10257,10 +10341,10 @@ bool WindowTargetSafeToDrop(const Memo& m, const LogicalNode& input,
       (rd::OneOf(SV(fn), "FIRST_VALUE", "LAST_VALUE") &&
        call.args.size() == 1 && call.args[0] != nullptr) ||
       (rd::OneOf(SV(fn), "MIN", "MAX") && call.args.size() == 1 &&
-       ExtremumCannotRaise(m, input, call.args[0])) ||
+       ExtremumCannotRaise(m, input, call.args[0], ctes)) ||
       (rd::OneOf(SV(fn), "BIT_AND", "BIT_OR", "BIT_XOR") &&
        call.args.size() == 1 &&
-       BitAggregateCannotRaise(m, input, call.args[0])) ||
+       BitAggregateCannotRaise(m, input, call.args[0], ctes)) ||
       (fn == "SUM" && call.args.size() == 1 &&
        IsUnitSignedInt64Const(call.args[0])) ||
       (lead_lag && (call.args.size() == 1 ||
@@ -10270,7 +10354,11 @@ bool WindowTargetSafeToDrop(const Memo& m, const LogicalNode& input,
     return false;
   }
   const auto expr_ok = [&](const Expr& x) {
-    return !x || rd::SafePlannerExpression(m, x);
+    return rd::SafePlannerExpression(m, x);
+  };
+  // PARTITION BY only groups peers, so it accepts mixed collations.
+  const auto order_ok = [&](const Expr& x) {
+    return SortKeyCannotRaise(m, input, x, ctes);
   };
   const auto bound_ok = [&](const WindowFrameBound& fb) {
     if (!fb.offset) {
@@ -10285,9 +10373,8 @@ bool WindowTargetSafeToDrop(const Memo& m, const LogicalNode& input,
            call.order_by.empty()) &&
          rg::all_of(call.args, expr_ok) &&
          rg::all_of(call.partition_by, expr_ok) &&
-         rg::all_of(call.order_by,
-                    [&](const auto& o) { return expr_ok(o.expression); }) &&
-         expr_ok(call.where_filter) &&
+         rg::all_of(call.order_by, order_ok, &WindowOrderTerm::expression) &&
+         (!call.where_filter || expr_ok(call.where_filter)) &&
          (!call.has_frame ||
           (bound_ok(call.frame_start) && bound_ok(call.frame_end)));
 }
@@ -10708,15 +10795,30 @@ size_t SimplifyWindowsRec(const Memo& m,
                           PropCache& props,  // NOLINT(misc-no-recursion)
                           NodePtr& node,
                           const std::optional<std::vector<Col>>& req_above,
-                          bool* eliminated_window) {
+                          bool* eliminated_window, CteBodyMap* ctes) {
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
   const std::optional<std::vector<Col>> child_req =
       ChildRequiredColsForWindowElim(*node, req_above);
   size_t rw = 0;
+  std::optional<CteBodyMap> outer_ctes;
+  if (node->expr.operation == LO::kCteAnchor) {
+    outer_ctes = *ctes;
+  }
   for (auto& kid : node->kids) {
-    rw += SimplifyWindowsRec(m, props, kid, child_req, eliminated_window);
+    rw += SimplifyWindowsRec(m, props, kid, child_req, eliminated_window, ctes);
+    // The producer comes first, so its consumers see the rewritten body.
+    if (kid && kid->expr.operation == LO::kCteProducer &&
+        kid->kids.size() == 1 && kid->kids[0]) {
+      const auto* meta = m.Ctes().Find(node->expr.cte_id);
+      if (meta != nullptr && !meta->is_recursive) {
+        (*ctes)[node->expr.cte_id] = kid->kids[0].get();
+      }
+    }
+  }
+  if (outer_ctes) {
+    *ctes = std::move(*outer_ctes);
   }
   if (node->kids.size() != 1) {
     return rw;
@@ -10857,8 +10959,8 @@ size_t SimplifyWindowsRec(const Memo& m,
                     rg::all_of(win_node.expr.target_list, [&](const NE& other) {
                       if (!other.expression ||
                           other.expression->Type() != TT::kWindowFunctionExp ||
-                          !WindowTargetSafeToDrop(m, *win_node.kids[0],
-                                                  other)) {
+                          !WindowTargetSafeToDrop(m, *win_node.kids[0], other,
+                                                  ctes)) {
                         return false;
                       }
                       const auto& oc =
@@ -10943,7 +11045,7 @@ size_t SimplifyWindowsRec(const Memo& m,
                           oc.exclusion == WindowFrameExclusion::kNone &&
                           oc.inner_order_by.empty() && !oc.inner_limit &&
                           WindowStableUnderTrunc(oc) &&
-                          WindowTargetSafeToDrop(m, *win_node.kids[0], t);
+                          WindowTargetSafeToDrop(m, *win_node.kids[0], t, ctes);
                  })) {
         TVec topn_keys;
         std::vector<bool> asc;
@@ -11351,7 +11453,7 @@ size_t SimplifyWindowsRec(const Memo& m,
         StrSet outer_outs;
         for (const NE& t : w_inner->expr.target_list) {
           if (t.name.empty() ||
-              !WindowTargetSafeToDrop(m, *w_inner->kids[0], t)) {
+              !WindowTargetSafeToDrop(m, *w_inner->kids[0], t, ctes)) {
             names_and_safe_ok = false;
             break;
           }
@@ -11359,7 +11461,7 @@ size_t SimplifyWindowsRec(const Memo& m,
         }
         for (const NE& t : w_outer->expr.target_list) {
           if (!names_and_safe_ok || t.name.empty() ||
-              !WindowTargetSafeToDrop(m, *w_outer->kids[0], t)) {
+              !WindowTargetSafeToDrop(m, *w_outer->kids[0], t, ctes)) {
             names_and_safe_ok = false;
             break;
           }
@@ -11408,7 +11510,7 @@ size_t SimplifyWindowsRec(const Memo& m,
            node->kids[0]->kids.size() == 1) {
       const LE& win = node->kids[0]->expr;
       if (!rg::all_of(win.target_list, [&](const NE& t) {
-            return WindowTargetSafeToDrop(m, *node->kids[0]->kids[0], t);
+            return WindowTargetSafeToDrop(m, *node->kids[0]->kids[0], t, ctes);
           })) {
         break;
       }
@@ -15266,8 +15368,9 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
     const Memo& m = ContextMemo(t);
     PropCache props(t, m);
     bool eliminated_window = false;
-    size_t rw =
-        SimplifyWindowsRec(m, props, t.root, std::nullopt, &eliminated_window);
+    CteBodyMap cte_bodies;
+    size_t rw = SimplifyWindowsRec(m, props, t.root, std::nullopt,
+                                   &eliminated_window, &cte_bodies);
     if (eliminated_window) {
       rw += MergeAdjacentProjectionsRec(m, t.root);
     }
