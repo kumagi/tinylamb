@@ -3210,5 +3210,156 @@ TEST(LambSsaTest, L25ChainU32PrefetchZeroPrefetchAndNoDeadL26Wrapper) {
   }
 }
 
+TEST(LambSsaTest, P2MultiResultNoDuplicateRegionResultsAndElseParent) {
+  LambSsaBuilder b("p2_multi_rr", SsaType::I64(), "p2_multi_rr");
+  const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+  const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+  const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                             .type = SsaType::Ptr(a_k),
+                                             .noalias = true,
+                                             .readonly = true});
+  const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                             .type = SsaType::Ptr(a_t),
+                                             .noalias = true,
+                                             .readonly = true});
+  const SsaValueId p_mask =
+      b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId p_ws =
+      b.AddParam(SsaParam{.name = "ws", .type = SsaType::I64()});
+  const SsaValueId p_flag =
+      b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+  const SsaValueId z = b.ConstI64(0);
+  auto lp =
+      b.BeginLoop(SsaRegionKind::kLoopVec, "m2", z, p_n, std::array{z, z}, 1);
+  b.Program().regions[lp.region].working_set_bytes_val = p_ws;
+  b.Program().regions[lp.region].l3_per_core_bytes = kDefaultL3PerCoreBytes;
+  const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+  auto iff = b.BeginIf("fl", p_flag, std::array{SsaType::I64()});
+  const SsaValueId s1 = b.And(b.HashInt64(k), p_mask);
+  b.BeginElse(iff, std::array{s1});
+  const SsaValueId slot = b.EndIf(iff, std::array{b.And(k, p_mask)})[0];
+  const SsaValueId v = b.LoadAt(p_t, slot, SsaType::I64());
+  const auto out = b.EndLoop(
+      lp,
+      std::array{b.Add(lp.carried[0], v), b.Add(lp.carried[1], b.ConstI64(1))});
+  b.Return(b.Add(out[0], out[1]));
+
+  LambSsaProgram prog = std::move(b).Finish();
+  LambSsaOptOptions opts;
+  opts.target_vec_lanes_64 = 4;
+  opts.enable_gvn_dce = false;  // Keep any duplicate kRegionResults visible.
+  const auto st = OptimizeLambSsa(prog, opts);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().micro_buffers_inserted, 1U);
+  EXPECT_GE(st.Value().regime_dispatches_inserted, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  // Every reachable `kIf` region's `else_region.parent` matches `then.parent`,
+  // and no region contains duplicate `kRegionResult(op, aux)` pairs.
+  auto check_reg = [&](auto&& self, SsaRegionId rid) -> void {
+    const auto& reg = prog.regions[rid];
+    std::set<std::pair<SsaValueId, uint32_t>> seen_rr;
+    for (const SsaInstId iid : reg.insts) {
+      const auto& in = prog.insts[iid];
+      if (in.op == SsaOp::kRegionResult && in.op_count == 1U) {
+        EXPECT_TRUE(seen_rr.emplace(prog.Operand(iid, 0), in.aux).second)
+            << "duplicate kRegionResult in " << reg.tag;
+      } else if (in.op == SsaOp::kRegion) {
+        const SsaRegionId sub = in.sub_region;
+        if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+            prog.regions[sub].else_region != kInvalidSsaRegion) {
+          EXPECT_EQ(prog.regions[prog.regions[sub].else_region].parent,
+                    prog.regions[sub].parent)
+              << "else_region.parent mismatch for " << prog.regions[sub].tag;
+          self(self, prog.regions[sub].else_region);
+        }
+        self(self, sub);
+      }
+    }
+  };
+  check_reg(check_reg, prog.entry_region);
+}
+
+TEST(LambSsaTest, P2LatticeFoldMasksNonCanonicalBoolLikeCodegen) {
+  auto make_prog = [](int64_t raw_false, int64_t raw_true) {
+    LambSsaBuilder b("p2_bool_mask", SsaType::I64(), "p2_bm");
+    const SsaValueId p_x =
+        b.AddParam(SsaParam{.name = "x", .type = SsaType::Bool(1)});
+    const SsaValueId bf =
+        b.Emit(SsaOp::kConstInt, SsaType::Bool(1), {}, raw_false);
+    const SsaValueId bt =
+        b.Emit(SsaOp::kConstInt, SsaType::Bool(1), {}, raw_true);
+    const SsaValueId n_f = b.Not(bf);  // !false -> true (1)
+    const SsaValueId n_t = b.Not(bt);  // !true  -> false (0)
+    const SsaValueId a_ft = b.And(bf, bt);
+    const SsaValueId a_xf = b.And(p_x, bf);  // false (0)
+    const SsaValueId a_xt = b.And(p_x, bt);  // p_x
+    const SsaValueId o_xt = b.Or(p_x, bt);   // true (1)
+    const SsaValueId o_xf = b.Or(p_x, bf);   // p_x
+    const SsaValueId x_ft = b.Xor(bf, bt);   // true (1)
+    const SsaValueId sel_f =
+        b.Select(bf, b.ConstBool(true), b.ConstBool(false));  // false (0)
+    const SsaValueId sel_t =
+        b.Select(bt, b.ConstBool(true), b.ConstBool(false));  // true (1)
+    auto if_f = b.BeginIf("nc_if_f", bf, std::array{SsaType::Bool(1)});
+    b.BeginElse(if_f, std::array{b.ConstBool(true)});
+    const SsaValueId if_f_res =
+        b.EndIf(if_f, std::array{b.ConstBool(false)})[0];  // false (0)
+    auto if_t = b.BeginIf("nc_if_t", bt, std::array{SsaType::Bool(1)});
+    b.BeginElse(if_t, std::array{b.ConstBool(true)});
+    const SsaValueId if_t_res =
+        b.EndIf(if_t, std::array{b.ConstBool(false)})[0];  // true (1)
+    auto bit = [&](SsaValueId v, int64_t sh) {
+      return b.Shl(b.ZExt(v, SsaType::I64()), b.ConstI64(sh));
+    };
+    SsaValueId res = bit(n_f, 0);
+    res = b.Or(res, bit(n_t, 1));
+    res = b.Or(res, bit(a_ft, 2));
+    res = b.Or(res, bit(a_xf, 3));
+    res = b.Or(res, bit(a_xt, 4));
+    res = b.Or(res, bit(o_xt, 5));
+    res = b.Or(res, bit(o_xf, 6));
+    res = b.Or(res, bit(x_ft, 7));
+    res = b.Or(res, bit(sel_f, 8));
+    res = b.Or(res, bit(sel_t, 9));
+    res = b.Or(res, bit(if_f_res, 10));
+    res = b.Or(res, bit(if_t_res, 11));
+    b.Return(res);
+    return std::move(b).Finish();
+  };
+
+  LambSsaProgram prog = make_prog(/*raw_false=*/2, /*raw_true=*/3);
+  const auto st = OptimizeLambSsa(prog);
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GT(st.Value().constants_folded, 0U);
+  EXPECT_GE(st.Value().dead_regions_removed, 2U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  LambSsaOptOptions no_opt;
+  no_opt.enable_lattice_fold = false;
+  auto mod_opt = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
+                                      "p2_bm_opt");
+  auto mod_raw = CompileLambSsaModule(
+      make_prog(2, 3), jit_detail::JitCompileTier::kTierD, "p2_bm_raw", no_opt);
+  ASSERT_TRUE(mod_opt.Valid());
+  ASSERT_TRUE(mod_raw.Valid());
+  using Fn = int64_t (*)(bool);
+  auto fn_opt = reinterpret_cast<Fn>(mod_opt.Address("p2_bool_mask"));
+  auto fn_raw = reinterpret_cast<Fn>(mod_raw.Address("p2_bool_mask"));
+  ASSERT_NE(fn_opt, nullptr);
+  ASSERT_NE(fn_raw, nullptr);
+  EXPECT_EQ(fn_opt(false), fn_raw(false));
+  EXPECT_EQ(fn_opt(true), fn_raw(true));
+  EXPECT_EQ(fn_opt(false),
+            (1 << 0) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11));
+  EXPECT_EQ(fn_opt(true), (1 << 0) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) |
+                              (1 << 9) | (1 << 11));
+}
+
 }  // namespace
 }  // namespace tinylamb

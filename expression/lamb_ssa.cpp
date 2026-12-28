@@ -1458,8 +1458,12 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
       SsaInst& inst = prog.insts[id];
 
       if (inst.op == SsaOp::kConstInt) {
-        const_i[id] = inst.imm;
-        ranges[id] = IntRange{inst.imm, inst.imm};
+        const int64_t val =
+            inst.type.kind == SsaScalarKind::kBool
+                ? static_cast<int64_t>(static_cast<uint64_t>(inst.imm) & 1ULL)
+                : inst.imm;
+        const_i[id] = val;
+        ranges[id] = IntRange{val, val};
         continue;
       }
       if (inst.op == SsaOp::kConstF64) {
@@ -1543,18 +1547,25 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         }
       }
 
-      // Constant folding & identities for boolean ops (`kBool`).
+      // Constant folding & identities for boolean ops (`kBool`), masking
+      // truthiness to bit 0 to match `lamb_ssa_codegen.cpp` (`raw &= 1ULL`).
       if (inst.type.kind == SsaScalarKind::kBool) {
+        auto bool_val = [](int64_t raw) noexcept {
+          return (static_cast<uint64_t>(raw) & 1ULL) != 0ULL;
+        };
+        auto fold_const_bool = [&](bool val) {
+          const int64_t iv = val ? 1 : 0;
+          inst.op = SsaOp::kConstInt;
+          inst.op_count = 0;
+          inst.imm = iv;
+          const_i[id] = iv;
+          ranges[id] = IntRange{iv, iv};
+          ++stats.constants_folded;
+        };
         if (inst.op == SsaOp::kNot && inst.op_count == 1U) {
           const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
           if (const_i[a]) {
-            const int64_t iv = (*const_i[a] == 0) ? 1 : 0;
-            inst.op = SsaOp::kConstInt;
-            inst.op_count = 0;
-            inst.imm = iv;
-            const_i[id] = iv;
-            ranges[id] = IntRange{iv, iv};
-            ++stats.constants_folded;
+            fold_const_bool(!bool_val(*const_i[a]));
             continue;
           }
         } else if (inst.op_count == 2U &&
@@ -1565,34 +1576,32 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
           const auto ca = const_i[a];
           const auto cb = const_i[b];
           if (ca && cb) {
-            const bool ba = *ca != 0;
-            const bool bb = *cb != 0;
+            const bool ba = bool_val(*ca);
+            const bool bb = bool_val(*cb);
             const bool res =
                 inst.op == SsaOp::kAnd
                     ? (ba && bb)
                     : (inst.op == SsaOp::kOr ? (ba || bb) : (ba != bb));
-            const int64_t iv = res ? 1 : 0;
-            inst.op = SsaOp::kConstInt;
-            inst.op_count = 0;
-            inst.imm = iv;
-            const_i[id] = iv;
-            ranges[id] = IntRange{iv, iv};
-            ++stats.constants_folded;
+            fold_const_bool(res);
             continue;
           }
           if (inst.op == SsaOp::kAnd) {
-            if ((ca && *ca == 0) || (cb && *cb == 0)) {
-              const SsaValueId zero_id = (ca && *ca == 0) ? a : b;
-              subst.Bind(id, zero_id);
-              ++stats.constants_folded;
+            if ((ca && !bool_val(*ca)) || (cb && !bool_val(*cb))) {
+              const SsaValueId zero_id = (ca && !bool_val(*ca)) ? a : b;
+              if (prog.insts[zero_id].imm == 0) {
+                subst.Bind(id, zero_id);
+                ++stats.constants_folded;
+              } else {
+                fold_const_bool(false);
+              }
               continue;
             }
-            if (cb && *cb != 0) {
+            if (cb && bool_val(*cb)) {
               subst.Bind(id, a);
               ++stats.strength_reduced;
               continue;
             }
-            if (ca && *ca != 0) {
+            if (ca && bool_val(*ca)) {
               subst.Bind(id, b);
               ++stats.strength_reduced;
               continue;
@@ -1603,18 +1612,22 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
               continue;
             }
           } else if (inst.op == SsaOp::kOr) {
-            if ((ca && *ca != 0) || (cb && *cb != 0)) {
-              const SsaValueId one_id = (ca && *ca != 0) ? a : b;
-              subst.Bind(id, one_id);
-              ++stats.constants_folded;
+            if ((ca && bool_val(*ca)) || (cb && bool_val(*cb))) {
+              const SsaValueId one_id = (ca && bool_val(*ca)) ? a : b;
+              if (prog.insts[one_id].imm == 1) {
+                subst.Bind(id, one_id);
+                ++stats.constants_folded;
+              } else {
+                fold_const_bool(true);
+              }
               continue;
             }
-            if (cb && *cb == 0) {
+            if (cb && !bool_val(*cb)) {
               subst.Bind(id, a);
               ++stats.strength_reduced;
               continue;
             }
-            if (ca && *ca == 0) {
+            if (ca && !bool_val(*ca)) {
               subst.Bind(id, b);
               ++stats.strength_reduced;
               continue;
@@ -2520,7 +2533,7 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
     if (src.kind == SsaRegionKind::kIf &&
         src.else_region != kInvalidSsaRegion) {
       const SsaRegionId new_else =
-          self_reg(self_reg, self_insts, src.else_region, dst_r, vmap,
+          self_reg(self_reg, self_insts, src.else_region, new_parent, vmap,
                    forced_if_region, forced_if_taken);
       prog.regions[dst_r].else_region = new_else;
     }
@@ -2917,7 +2930,7 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
     const auto if_else_r = static_cast<SsaRegionId>(prog.regions.size());
     SsaRegion if_else;
     if_else.kind = SsaRegionKind::kBlock;
-    if_else.parent = if_then_r;
+    if_else.parent = parent_r;
     if_else.tag = unsw_tag + ".else";
     if_else.result_types = res_types;
     prog.regions.push_back(std::move(if_else));
@@ -3038,7 +3051,8 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
         if (cond != kInvalidSsaValue &&
             prog.insts[cond].op == SsaOp::kConstInt &&
             prog.insts[cond].type == SsaType::Bool(1)) {
-          const bool taken = prog.insts[cond].imm != 0;
+          const bool taken =
+              (static_cast<uint64_t>(prog.insts[cond].imm) & 1ULL) != 0ULL;
           const SsaRegionId chosen =
               taken ? sub_id : prog.regions[sub_id].else_region;
           std::vector<SsaInstId> spliced;
@@ -3586,7 +3600,7 @@ void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
         const SsaInst& bin = prog.insts[bi];
         const SsaValueId inner_c = prog.Operand(bi, 0);
         if (prog.insts[inner_c].op == SsaOp::kConstInt &&
-            prog.insts[inner_c].imm != 0 &&
+            (static_cast<uint64_t>(prog.insts[inner_c].imm) & 1ULL) != 0ULL &&
             bin.op_count == 1U + reg.carried_inits.size()) {
           ++break_count;
           break_pos = k;
@@ -4245,17 +4259,10 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
       if (!orig_res.empty()) {
         wrap_subst.Bind(r_inst, tile_reg_id);
       }
-      std::vector<SsaInstId> insert_seq{tile_reg_id};
-      for (size_t c = 1; c < orig_res.size(); ++c) {
-        insert_seq.push_back(
-            AppendSsaInst(prog, kInvalidSsaRegion,
-                          SsaInst{.op = SsaOp::kRegionResult,
-                                  .type = orig_res[c],
-                                  .aux = static_cast<uint32_t>(c)},
-                          std::array{tile_reg_id}));
-      }
+      // `wrap_subst.Apply` rewrites all pre-existing external
+      // `kRegionResult(r_inst, aux=c)` operands to `tile_reg_id` in place.
       wrap_subst.Apply(prog);
-      // Wait: restore inner `r_inst` inside `tile_r`'s yield operand (since
+      // Restore inner `r_inst` inside `tile_r`'s yield operand (since
       // `wrap_subst.Apply` replaced uses of `r_inst` globally).
       if (!orig_res.empty()) {
         for (const SsaInstId tid : prog.regions[tile_r].insts) {
@@ -4268,26 +4275,8 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
           }
         }
       }
-      // Also update any pre-existing external `kRegionResult`s referencing
-      // `r_inst` outside `tile_r` to reference `tile_reg_id`.
-      for (size_t k = 0; k < prog.insts.size(); ++k) {
-        auto& in = prog.insts[k];
-        if (in.op == SsaOp::kRegionResult && in.op_count == 1U &&
-            prog.operand_pool[in.op_begin] == r_inst) {
-          const bool inside_tile =
-              std::ranges::find(prog.regions[tile_r].insts,
-                                static_cast<SsaInstId>(k)) !=
-              prog.regions[tile_r].insts.end();
-          if (!inside_tile) {
-            prog.operand_pool[in.op_begin] = tile_reg_id;
-          }
-        }
-      }
       auto& pinsts = prog.regions[rid].insts;
-      pinsts.erase(pinsts.begin() + static_cast<ptrdiff_t>(pos));
-      pinsts.insert(pinsts.begin() + static_cast<ptrdiff_t>(pos),
-                    insert_seq.begin(), insert_seq.end());
-      pos += insert_seq.size() - 1U;
+      pinsts[pos] = tile_reg_id;
     }
   }
 
@@ -4684,7 +4673,7 @@ SsaRegionId CloneIfSubtree(LambSsaProgram& prog, SsaRegionId src_r,
   }
   if (src.kind == SsaRegionKind::kIf && src.else_region != kInvalidSsaRegion) {
     const SsaRegionId new_else =
-        CloneIfSubtree(prog, src.else_region, dst_r, vmap);
+        CloneIfSubtree(prog, src.else_region, new_parent, vmap);
     prog.regions[dst_r].else_region = new_else;
   }
   for (const SsaRegionId ss : src.sub_stages) {
@@ -6455,14 +6444,9 @@ bool WrapLoopWithRuntimeRegimeDispatch(LambSsaProgram& prog,
 
   SsaSubstTable subst(prog.insts.size());
   if (!orig.result_types.empty()) subst.Bind(reg_inst_id, if_id);
-  std::vector<SsaInstId> insert_seq{c_thr, cmp_exceeds, if_id};
-  for (size_t c = 1; c < orig.result_types.size(); ++c) {
-    insert_seq.push_back(AppendSsaInst(prog, kInvalidSsaRegion,
-                                       SsaInst{.op = SsaOp::kRegionResult,
-                                               .type = orig.result_types[c],
-                                               .aux = static_cast<uint32_t>(c)},
-                                       std::array{if_id}));
-  }
+  // `subst.Apply` rewrites all pre-existing external
+  // `kRegionResult(reg_inst_id, aux=c)` operands to `if_id` in place.
+  const std::array<SsaInstId, 3> insert_seq{c_thr, cmp_exceeds, if_id};
   subst.Apply(prog);
   // Restore internal `then_r` references to `reg_inst_id`.
   if (!orig.result_types.empty()) {
@@ -6474,16 +6458,6 @@ bool WrapLoopWithRuntimeRegimeDispatch(LambSsaProgram& prog,
                  prog.operand_pool[tin.op_begin] == if_id) {
         prog.operand_pool[tin.op_begin] = reg_inst_id;
       }
-    }
-  }
-  for (size_t k = 0; k < prog.insts.size(); ++k) {
-    auto& in = prog.insts[k];
-    if (in.op == SsaOp::kRegionResult && in.op_count == 1U &&
-        prog.operand_pool[in.op_begin] == reg_inst_id) {
-      const bool inside_then = std::ranges::find(prog.regions[then_r].insts,
-                                                 static_cast<SsaInstId>(k)) !=
-                               prog.regions[then_r].insts.end();
-      if (!inside_then) prog.operand_pool[in.op_begin] = if_id;
     }
   }
 
