@@ -4000,4 +4000,95 @@ TEST_F(PlanTest, LiveRowsWiringForRemainingPlansAndFilteredEstimate) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(PlanTest, SetOperationPlanIgnoresEmptyMeasuredStatsForLiveTables) {
+  const auto make_hll = [](uint64_t begin, uint64_t end) {
+    auto hll = std::make_shared<stats::HllSketch>();
+    for (uint64_t i = begin; i <= end; ++i) {
+      uint64_t x = i + 0x9E3779B97F4A7C15ULL;
+      x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+      hll->AddHash(x ^ (x >> 31U));
+    }
+    return hll;
+  };
+  const Schema sc1("t1", {Column("k", ValueType::kInt64)});
+  const Schema sc2(
+      "t2", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  Table t1(sc1, 1);
+  Table t2(sc2, 2);
+
+  const auto make_empty_live_st = [](const Schema& sc, size_t live_rows) {
+    TableStatistics st(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {},
+                                               {}, {}, {}, 0.0, 0.0, 0.0, 8.0,
+                                               0, false, true));
+    }
+    st.Assign(0, std::move(cols), 1, true);
+    st.SetModificationCount(live_rows);
+    return st;
+  };
+
+  TableStatistics st1_meas(sc1);
+  st1_meas.Assign(
+      1000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0, 0, false, true, false,
+                                 1000, make_hll(1, 1000))},
+      1, true);
+  const Plan p1_live =
+      std::make_shared<FullScanPlan>(t1, make_empty_live_st(sc1, 1000));
+  const Plan p1_meas = std::make_shared<FullScanPlan>(t1, st1_meas);
+
+  const SetOperationPlan u1({p1_meas, p1_live}, SetOperationKind::kUnion);
+  const SetOperationPlan i1({p1_meas, p1_live}, SetOperationKind::kIntersect);
+  const SetOperationPlan e1({p1_live, p1_meas}, SetOperationKind::kExcept);
+
+  EXPECT_EQ(u1.EmitRowCount(), 2000U);
+  EXPECT_EQ(i1.EmitRowCount(), 1000U);
+  EXPECT_EQ(e1.EmitRowCount(), 1000U);
+  EXPECT_FALSE(u1.GetStats().IsMeasured());
+  EXPECT_TRUE(u1.GetStats().Column(0).Unmeasured());
+  EXPECT_FALSE(i1.GetStats().IsMeasured());
+  EXPECT_TRUE(i1.GetStats().Column(0).Unmeasured());
+  EXPECT_FALSE(e1.GetStats().IsMeasured());
+  EXPECT_TRUE(e1.GetStats().Column(0).Unmeasured());
+
+  TableStatistics st2_meas(sc2);
+  const auto h2 = make_hll(1, 1000);
+  st2_meas.Assign(1000,
+                  {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000,
+                                             {}, {}, {}, {}, 0.0, 0.0, 0.0, 8.0,
+                                             0, false, true, false, 1000, h2),
+                   ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000,
+                                             {}, {}, {}, {}, 0.0, 0.0, 0.0, 8.0,
+                                             0, false, true, false, 1000, h2)},
+                  1, true);
+  const Plan p2_live =
+      std::make_shared<FullScanPlan>(t2, make_empty_live_st(sc2, 1000));
+  const Plan p2_meas = std::make_shared<FullScanPlan>(t2, st2_meas);
+
+  const SetOperationPlan u2({p2_meas, p2_live}, SetOperationKind::kUnion);
+  const SetOperationPlan i2({p2_meas, p2_live}, SetOperationKind::kIntersect);
+  const SetOperationPlan e2({p2_live, p2_meas}, SetOperationKind::kExcept);
+
+  EXPECT_EQ(u2.EmitRowCount(), 2000U);
+  EXPECT_EQ(i2.EmitRowCount(), 1000U);
+  EXPECT_EQ(e2.EmitRowCount(), 1000U);
+  EXPECT_FALSE(u2.GetStats().IsMeasured());
+  EXPECT_TRUE(u2.GetStats().Column(0).Unmeasured());
+  EXPECT_TRUE(u2.GetStats().Column(1).Unmeasured());
+
+  // Truly empty measured table (live_rows == 0, stats->Rows() == 0) keeps
+  // measured empty-sketch semantics.
+  const Plan p1_empty =
+      std::make_shared<FullScanPlan>(t1, make_empty_live_st(sc1, 0));
+  const SetOperationPlan i1_empty({p1_meas, p1_empty},
+                                  SetOperationKind::kIntersect);
+  EXPECT_EQ(i1_empty.EmitRowCount(), 0U);
+  EXPECT_TRUE(i1_empty.GetStats().IsMeasured());
+}
+
 }  // namespace tinylamb

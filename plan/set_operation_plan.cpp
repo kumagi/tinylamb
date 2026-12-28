@@ -519,8 +519,8 @@ size_t SetOperationPlan::EstimateOutputRows(
   const bool all_have_stats =
       ncols > 0 && std::ranges::all_of(branches, [&](const auto& b) {
         return b.stats != nullptr && b.schema != nullptr &&
-               b.stats->IsMeasured() && b.schema->ColumnCount() == ncols &&
-               b.stats->Columns() >= ncols;
+               b.stats->IsMeasured() && (b.rows == 0 || b.stats->Rows() > 0) &&
+               b.schema->ColumnCount() == ncols && b.stats->Columns() >= ncols;
       });
 
   if (operation == SetOperationKind::kUnion) {
@@ -790,9 +790,11 @@ TableStatistics SetOperationPlan::GenerateStats() const {
                             operation_ == SetOperationKind::kIntersectAll;
   const bool is_distinct = EnforcesDistinct();
   const bool single_col = ncols == 1;
-  const bool all_branches_measured = std::ranges::all_of(
-      children_,
-      [](const Plan& c) { return c != nullptr && c->GetStats().IsMeasured(); });
+  const bool all_branches_measured =
+      std::ranges::all_of(children_, [](const Plan& c) {
+        return c != nullptr && c->GetStats().IsMeasured() &&
+               (c->EmitRowCount() == 0 || c->GetStats().Rows() > 0);
+      });
 
   const auto is_nan = [](const Value& v) {
     return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
@@ -826,7 +828,8 @@ TableStatistics SetOperationPlan::GenerateStats() const {
     for (const Plan& ch : children_) {
       if (ch == nullptr || ch->GetSchema().ColumnCount() != ncols ||
           i >= ch->GetStats().Columns() ||
-          !ch->GetStats().Column(i).IsMeasured()) {
+          !ch->GetStats().Column(i).IsMeasured() ||
+          (ch->EmitRowCount() > 0 && ch->GetStats().Rows() == 0)) {
         all_col_measured = false;
         break;
       }
