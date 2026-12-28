@@ -3907,15 +3907,35 @@ ExecOr ExecuteAnalyze(Database& database, Txn& ctx,
 optional<Executor> ServeCompiledInsert(Txn& ctx, const CompiledPlan& compiled,
                                        vector<Value> parameters) {
   const auto& shape = *compiled.insert_shape;
-  auto values = make_shared<const PreparedValues>(std::move(parameters));
+  std::shared_ptr<const PreparedValues> values;
+  const Row empty_row;
+  const Schema empty_schema;
   vector<Row> rows;
   rows.reserve(shape.cells.size());
   for (const auto& cells : shape.cells) {
     vector<Value> eval;
     eval.reserve(cells.size());
     for (const Expr& cell : cells) {
-      auto v =
-          CloneWithPreparedValues(cell, values)->TryEvaluate(Row(), Schema());
+      if (!cell) {
+        return nullopt;
+      }
+      if (cell->Type() == TypeTag::kConstantValue) {
+        if (const auto* slot = dynamic_cast<const ParameterSlot*>(cell.get());
+            slot != nullptr && slot->UsesPreparedValues()) {
+          if (slot->Index() >= parameters.size()) {
+            return nullopt;
+          }
+          eval.push_back(parameters[slot->Index()]);
+        } else {
+          eval.push_back(cell->AsConstantValue().GetValue());
+        }
+        continue;
+      }
+      if (!values) {
+        values = make_shared<const PreparedValues>(parameters);
+      }
+      auto v = CloneWithPreparedValues(cell, values)
+                   ->TryEvaluate(empty_row, empty_schema);
       if (!v) {
         return nullopt;  // Slow path surfaces the diagnostic.
       }
