@@ -8752,5 +8752,225 @@ TEST(PostgresServerTest,
   }
 }
 
+TEST(PostgresServerTest,
+     ExtendedQueryLiteralCacheRespectsFormatDescribeAndTxnState) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL parser unavailable";
+  }
+  auto frame = [](char tag, const std::string& body) {
+    std::string out(1, tag);
+    pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+    out.append(body);
+    return out;
+  };
+  auto parse_msg = [&](const std::string& name, const std::string& sql) {
+    std::string body = name;
+    body.push_back('\0');
+    body.append(sql);
+    body.push_back('\0');
+    pgwire::AppendUint16(&body, 0);
+    return frame('P', body);
+  };
+  auto bind_msg = [&](const std::string& portal, const std::string& stmt,
+                      const std::vector<uint16_t>& fmts) {
+    std::string body = portal;
+    body.push_back('\0');
+    body.append(stmt);
+    body.push_back('\0');
+    pgwire::AppendUint16(&body, 0);
+    pgwire::AppendUint16(&body, 0);
+    pgwire::AppendUint16(&body, static_cast<uint16_t>(fmts.size()));
+    for (const uint16_t f : fmts) {
+      pgwire::AppendUint16(&body, f);
+    }
+    return frame('B', body);
+  };
+  auto desc_msg = [&](char target, const std::string& name) {
+    std::string body(1, target);
+    body.append(name);
+    body.push_back('\0');
+    return frame('D', body);
+  };
+  auto exec_msg = [&](const std::string& portal, uint32_t max_rows = 0) {
+    std::string body = portal;
+    body.push_back('\0');
+    pgwire::AppendUint32(&body, max_rows);
+    return frame('E', body);
+  };
+  auto count_tag = [](const std::string& bytes, char tag) {
+    size_t n = 0;
+    size_t cursor = 0;
+    while (cursor + 5 <= bytes.size()) {
+      const auto len = pgwire::ReadUint32(bytes, cursor + 1);
+      if (!len.HasValue() || len.Value() < 4 ||
+          cursor + 1 + len.Value() > bytes.size()) {
+        break;
+      }
+      if (bytes[cursor] == tag) {
+        ++n;
+      }
+      cursor += 1 + len.Value();
+    }
+    return n;
+  };
+  auto ready_status = [](const std::string& bytes) -> char {
+    char status = '\0';
+    size_t cursor = 0;
+    while (cursor + 5 <= bytes.size()) {
+      const auto len = pgwire::ReadUint32(bytes, cursor + 1);
+      if (!len.HasValue() || len.Value() < 4 ||
+          cursor + 1 + len.Value() > bytes.size()) {
+        break;
+      }
+      if (bytes[cursor] == 'Z' && len.Value() == 5) {
+        status = bytes[cursor + 5];
+      }
+      cursor += 1 + len.Value();
+    }
+    return status;
+  };
+
+  for (const size_t workers : {size_t{2}, size_t{0}}) {
+    SCOPED_TRACE(workers);
+    const std::string path = "pg_ext_lit_cache-" + RandomString();
+    {
+      PostgresServerOptions options;
+      options.port = 0;
+      options.read_worker_threads = workers;
+      PostgresServer server(path, options);
+      std::string error;
+      ASSERT_TRUE(server.Listen(&error)) << error;
+      std::jthread worker([&] { (void)server.Run(&error); });
+      StopGuard stop_guard{&server};
+
+      const int c1 = ConnectClient(server.BoundPort());
+      const int c2 = ConnectClient(server.BoundPort());
+      ASSERT_GE(c1, 0);
+      ASSERT_GE(c2, 0);
+
+      auto run_ext = [&](int fd, const std::string& sql,
+                         const std::vector<uint16_t>& fmts, bool describe) {
+        std::string msg = parse_msg("", sql) + bind_msg("", "", fmts);
+        if (describe) {
+          msg += desc_msg('P', "");
+        }
+        msg += exec_msg("") + frame('S', {});
+        EXPECT_TRUE(SendAll(fd, msg));
+        return ReadUntilReady(fd);
+      };
+
+      const std::string sql = "SELECT 1 AS a, 'hi' AS b";
+      const uint64_t h0 = server.CachedLiteralReplyCount();
+      const std::string text_cold = run_ext(c1, sql, {0}, false);
+      ASSERT_EQ(ErrorPayloads(text_cold), "") << text_cold;
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0);
+      const std::string text_warm = run_ext(c1, sql, {0}, false);
+      EXPECT_EQ(text_warm, text_cold);
+      EXPECT_EQ(count_tag(text_warm, 'T'), 1U);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 1);
+
+      const std::string bin_cold = run_ext(c1, sql, {1}, false);
+      ASSERT_EQ(ErrorPayloads(bin_cold), "") << bin_cold;
+      EXPECT_NE(bin_cold, text_cold);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 1);
+      const std::string bin_warm = run_ext(c1, sql, {1}, false);
+      EXPECT_EQ(bin_warm, bin_cold);
+      EXPECT_EQ(count_tag(bin_warm, 'T'), 1U);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 2);
+
+      const std::string desc_cold = run_ext(c1, sql, {1}, true);
+      ASSERT_EQ(ErrorPayloads(desc_cold), "") << desc_cold;
+      EXPECT_EQ(count_tag(desc_cold, 'T'), 1U);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 2);
+      const std::string desc_warm = run_ext(c1, sql, {1}, true);
+      EXPECT_EQ(desc_warm, desc_cold);
+      EXPECT_EQ(count_tag(desc_warm, 'T'), 1U);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 3);
+
+      const std::string mixed_cold = run_ext(c1, sql, {1, 0}, false);
+      ASSERT_EQ(ErrorPayloads(mixed_cold), "") << mixed_cold;
+      EXPECT_NE(mixed_cold, bin_cold);
+      const std::string mixed_warm = run_ext(c1, sql, {1, 0}, false);
+      EXPECT_EQ(mixed_warm, mixed_cold);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 4);
+
+      const std::string bad_fmt = run_ext(c1, sql, {0, 1, 0}, false);
+      EXPECT_NE(ErrorPayloads(bad_fmt).find("08P01"), std::string::npos);
+
+      const std::string c2_cold = run_ext(c2, sql, {1}, false);
+      EXPECT_EQ(c2_cold, bin_cold);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 4);
+
+      std::string nul_q(1, 'Q');
+      std::string nul_payload;
+      nul_payload.push_back('\0');
+      nul_payload.append("E1");
+      pgwire::AppendUint16(&nul_payload, 1);
+      pgwire::AppendUint16(&nul_payload, 1);
+      nul_payload.append(sql);
+      nul_payload.push_back('\0');
+      pgwire::AppendUint32(&nul_q,
+                           static_cast<uint32_t>(4 + nul_payload.size()));
+      nul_q.append(nul_payload);
+      ASSERT_TRUE(SendAll(c1, nul_q));
+      const std::string nul_reply = ReadUntilReady(c1);
+      EXPECT_EQ(ready_status(nul_reply), 'I');
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 4);
+
+      ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN;")));
+      ASSERT_EQ(ready_status(ReadUntilReady(c1)), 'T');
+      const std::string in_blk = run_ext(c1, sql, {1}, false);
+      EXPECT_EQ(ErrorPayloads(in_blk), "");
+      EXPECT_EQ(ready_status(in_blk), 'T');
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 4);
+      ASSERT_TRUE(SendAll(c1, QueryMessage("SELECT missing_col;")));
+      ASSERT_EQ(ready_status(ReadUntilReady(c1)), 'E');
+      const std::string aborted = run_ext(c1, sql, {1}, false);
+      EXPECT_NE(ErrorPayloads(aborted).find("25P02"), std::string::npos);
+      EXPECT_EQ(ready_status(aborted), 'E');
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 4);
+      ASSERT_TRUE(SendAll(c1, QueryMessage("ROLLBACK;")));
+      ASSERT_EQ(ready_status(ReadUntilReady(c1)), 'I');
+
+      const std::string after_rb = run_ext(c1, sql, {1}, false);
+      EXPECT_EQ(after_rb, bin_cold);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 5);
+
+      const std::string r1 = run_ext(c1, "SELECT RAND()", {0}, false);
+      const std::string r2 = run_ext(c1, "SELECT RAND()", {0}, false);
+      EXPECT_NE(r1, r2);
+      const std::string e1 = run_ext(c1, "SELECT 1 / 0", {0}, false);
+      const std::string e2 = run_ext(c1, "SELECT 1 / 0", {0}, false);
+      EXPECT_FALSE(ErrorPayloads(e1).empty());
+      EXPECT_EQ(e1, e2);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 5);
+
+      auto run_param = [&](const std::string& val) {
+        std::string bbody(2, '\0');
+        pgwire::AppendUint16(&bbody, 0);
+        pgwire::AppendUint16(&bbody, 1);
+        pgwire::AppendUint32(&bbody, static_cast<uint32_t>(val.size()));
+        bbody.append(val);
+        pgwire::AppendUint16(&bbody, 0);
+        EXPECT_TRUE(SendAll(c1, parse_msg("", "SELECT $1") + frame('B', bbody) +
+                                    exec_msg("") + frame('S', {})));
+        return ReadUntilReady(c1);
+      };
+      const std::string p1 = run_param("42");
+      const std::string p2 = run_param("99");
+      EXPECT_EQ(ErrorPayloads(p1), "");
+      EXPECT_EQ(ErrorPayloads(p2), "");
+      EXPECT_NE(p1, p2);
+      EXPECT_EQ(server.CachedLiteralReplyCount(), h0 + 5);
+
+      close(c1);
+      close(c2);
+      server.RequestStop();
+      worker.join();
+    }
+    Database::Create(path).MoveValue()->DeleteAll();
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

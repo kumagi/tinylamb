@@ -2180,6 +2180,7 @@ class PostgresServer::Impl {
     std::string application_name;
     std::unordered_map<std::string, std::string, SqlTextHash, std::equal_to<>>
         lit_cache;
+    std::optional<std::pair<std::string, std::string>> pending_ext_lit;
     std::unordered_map<std::string, PreparedStatementState> prepared_statements;
     std::unordered_map<std::string, PortalState> portals;
     platform::SocketFd fd;
@@ -4411,6 +4412,23 @@ class PostgresServer::Impl {
     }
   }
 
+  static std::string MakeExtendedLiteralCacheKey(
+      std::string_view sql, bool emit_desc,
+      const std::vector<uint16_t>& result_formats) {
+    // Leading NUL keeps Extended Query keys disjoint from Simple Query SQL.
+    std::string key;
+    key.reserve(5 + result_formats.size() * 2 + sql.size());
+    key.push_back('\0');
+    key.push_back('E');
+    key.push_back(emit_desc ? '1' : '0');
+    pgwire::AppendUint16(&key, static_cast<uint16_t>(result_formats.size()));
+    for (const uint16_t fmt : result_formats) {
+      pgwire::AppendUint16(&key, fmt);
+    }
+    key.append(sql);
+    return key;
+  }
+
   bool TryCachedQueryPacket(Client& c, std::string_view packet) {
     if (!c.ready || c.closing || c.cancel_requested || c.overflow ||
         c.in_flight || c.cur_stream != nullptr || c.ext_failed ||
@@ -4425,7 +4443,11 @@ class PostgresServer::Impl {
         static_cast<size_t>(length.Value()) + 1 != packet.size()) {
       return false;
     }
-    const auto found = c.lit_cache.find(packet.substr(5, packet.size() - 6));
+    const std::string_view sql = packet.substr(5, packet.size() - 6);
+    if (sql.find('\0') != std::string_view::npos) {
+      return false;
+    }
+    const auto found = c.lit_cache.find(sql);
     if (found == c.lit_cache.end()) {
       return false;
     }
@@ -5488,7 +5510,8 @@ class PostgresServer::Impl {
                         SqlEngine* pooled_engine, ReplySocket* cancel_socket,
                         bool* cancelled_out, OnResult&& on_result,
                         std::string* err_msg, std::string_view* err_state,
-                        std::optional<size_t>* err_pos) {
+                        std::optional<size_t>* err_pos,
+                        bool* is_literal_constant = nullptr) {
     try {
       SqlCpuGuard sql_affinity;
       UdfScope udf_scope(c.id);
@@ -5509,6 +5532,9 @@ class PostgresServer::Impl {
             engine, executed.GetStatus(), stmt, meta_sql, &ctx, cancel_socket,
             cancelled_out, err_msg, err_state, err_pos));
         return false;
+      }
+      if (is_literal_constant != nullptr) {
+        *is_literal_constant = engine.LastQueryIsLiteralConstant();
       }
       std::optional<QueryResult> result(std::move(executed.Value()));
       const auto st = result->Statement();
@@ -5532,7 +5558,8 @@ class PostgresServer::Impl {
                           std::string_view portal_name, uint32_t max_rows,
                           bool in_worker, ReplySocket* cancel_socket,
                           bool* cancelled_out,
-                          std::unique_ptr<SelectStream> stream) {
+                          std::unique_ptr<SelectStream> stream,
+                          std::string* capture_complete_wire = nullptr) {
     auto fail_stream = [&](std::string_view msg, std::string_view st) {
       AbortStream(c, stream);
       portal.completed = true;
@@ -5622,6 +5649,9 @@ class PostgresServer::Impl {
       }
       if (!in_worker || !c.can_defer) {
         c.dur_lsn = 0;
+      }
+      if (capture_complete_wire != nullptr && c.dur_lsn == 0) {
+        *capture_complete_wire = wire;
       }
       portal.completed = true;
       portal.completed_tag = "SELECT 0";
@@ -6105,6 +6135,28 @@ class PostgresServer::Impl {
       fail_portal("catalog change requires quiescent sessions; retry", "55006");
       return;
     }
+    const bool emit_desc = !(portal.described && portal.is_select);
+    const bool ext_lit_eligible =
+        allow_read_only_implicit && c.tx_st == 'I' &&
+        c.transaction == nullptr && c.ext_txn == nullptr && !c.blk_ddl &&
+        !c.ext_ddl && !c.has_temp && c.dur_lsn == 0 && msg.max_rows == 0 &&
+        !HasOpenPortalStream(c) && !portal.has_bound_params &&
+        !portal.source_has_params && portal.result_formats.size() <= 64 &&
+        IsReadOnly(split.Value());
+    if (ext_lit_eligible && !c.lit_cache.empty()) {
+      const std::string key = MakeExtendedLiteralCacheKey(
+          stmt.text, emit_desc, portal.result_formats);
+      if (const auto found = c.lit_cache.find(key);
+          found != c.lit_cache.end() &&
+          c.ext_queued + (c.output.size() - c.out_off) + found->second.size() <=
+              kMaxQueuedOutputBytes) {
+        portal.completed = true;
+        portal.completed_tag = "SELECT 0";
+        Queue(c, found->second);
+        cached_cnt_.fetch_add(1, kMoRlx);
+        return;
+      }
+    }
     TxCtx* ctx = c.transaction.get();
     if (ctx == nullptr) {
       if (c.ext_txn == nullptr) {
@@ -6139,6 +6191,7 @@ class PostgresServer::Impl {
     bool drained_non_select = false;
     StatementType executed_type{};
     int64_t affected_rows = 0;
+    bool is_lit_const = false;
     const bool ok = RunSqlWithEngine(
         c, *ctx, stmt, meta_sql, exec_params, true, pooled_engine,
         cancel_socket, cancelled_out,
@@ -6192,19 +6245,37 @@ class PostgresServer::Impl {
           drained_non_select = drained;
           return drained;
         },
-        &err_msg, &err_state, &err_pos);
+        &err_msg, &err_state, &err_pos,
+        ext_lit_eligible ? &is_lit_const : nullptr);
     if (!ok) {
       fail_portal(err_msg, err_state, err_pos);
       return;
     }
     if (stream != nullptr) {
+      std::string captured_wire;
       try {
-        StreamPortalSelect(c, portal, msg.portal_name, msg.max_rows, in_worker,
-                           cancel_socket, cancelled_out, std::move(stream));
+        StreamPortalSelect(
+            c, portal, msg.portal_name, msg.max_rows, in_worker, cancel_socket,
+            cancelled_out, std::move(stream),
+            (ext_lit_eligible && is_lit_const) ? &captured_wire : nullptr);
       } catch (...) {
         const Status f =
             StatusFromCurrentException("statement execution failed");
         fail_portal(f.GetMessage(), SqlStateForStatus(f, "XX000"));
+        return;
+      }
+      if (ext_lit_eligible && is_lit_const && !captured_wire.empty() &&
+          !c.ext_failed && c.dur_lsn == 0 && c.ext_txn != nullptr &&
+          c.ext_txn->txn_.DurabilityDependence() == 0) {
+        std::string key = MakeExtendedLiteralCacheKey(stmt.text, emit_desc,
+                                                      portal.result_formats);
+        if (key.size() + captured_wire.size() <= 65536) {
+          if (in_worker) {
+            c.pending_ext_lit.emplace(std::move(key), std::move(captured_wire));
+          } else {
+            FileLiteralConstantReply(c, key, captured_wire);
+          }
+        }
       }
       return;
     }
@@ -7730,6 +7801,11 @@ class PostgresServer::Impl {
               stray != clients_.end() && stray->second.id == task.client_id) {
             Client& sc = stray->second;
             sc.in_flight = false;
+            if (is_ext) {
+              lit_bytes_ -= std::min(lit_bytes_, sc.lit_bytes);
+              sc.lit_bytes = 0;
+              sc.lit_cache.clear();
+            }
             if (sc.tx_st != 'I') {
               sc.tx_st = 'E';
             }
@@ -7850,6 +7926,9 @@ class PostgresServer::Impl {
     s->ext_txn = std::move(c.ext_txn);
     s->prepared_statements = std::move(c.prepared_statements);
     s->portals = std::move(c.portals);
+    s->lit_cache = std::move(c.lit_cache);
+    s->lit_bytes = c.lit_bytes;
+    s->pending_ext_lit.reset();
     s->ext_ddl = std::exchange(c.ext_ddl, false);
     s->ext_failed = c.ext_failed;
     s->has_temp = c.has_temp;
@@ -9197,6 +9276,14 @@ class PostgresServer::Impl {
         c.prepared_statements = std::move(src.prepared_statements);
         c.portals = std::move(src.portals);
         c.ext_txn = std::move(src.ext_txn);
+        if (c.lit_bytes == src.lit_bytes) {
+          c.lit_cache = std::move(src.lit_cache);
+        } else {
+          src.lit_cache.clear();
+          c.lit_cache.clear();
+          src.lit_bytes = 0;
+        }
+        src.pending_ext_lit.reset();
         c.ext_ddl = std::exchange(src.ext_ddl, false);
         c.ext_failed = src.ext_failed;
         c.dur_lsn = std::exchange(src.dur_lsn, 0);
@@ -9267,6 +9354,11 @@ class PostgresServer::Impl {
       }
       pending_.fetch_sub(1, kMoAcqRel);
       Client& c = found->second;
+      std::optional<std::pair<std::string, std::string>> pending_ext_lit;
+      if (comp.session && comp.session->pending_ext_lit.has_value()) {
+        pending_ext_lit = std::move(comp.session->pending_ext_lit);
+        comp.session->pending_ext_lit.reset();
+      }
       if (!comp.literal_constant_sql.empty() && !comp.cur_stream &&
           !c.has_temp && c.dur_lsn == 0 &&
           (!comp.session || comp.session->dur_lsn == 0)) {
@@ -9274,6 +9366,12 @@ class PostgresServer::Impl {
       }
       ApplyWorkerCompletionToClient(c, comp);
       const bool cancelled = std::exchange(c.cancel_requested, false);
+      if (pending_ext_lit.has_value() && !comp.cur_stream && !comp.dur.active &&
+          !comp.worker_cancelled && !cancelled && !c.has_temp && !c.closing &&
+          !c.ext_failed && c.dur_lsn == 0 && c.tx_st == 'I') {
+        FileLiteralConstantReply(c, pending_ext_lit->first,
+                                 pending_ext_lit->second);
+      }
       if (comp.kind == TaskKind::kPumpStream) {
         HandlePumpStreamCompletion(c, comp, cancelled);
       } else if (comp.dur.active) {
