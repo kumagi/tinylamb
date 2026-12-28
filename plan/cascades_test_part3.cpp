@@ -5959,6 +5959,20 @@ TEST(CascadesTest, SafePlannerPushdownExpressionGuardsLikePatterns) {
       memo,
       like(col("bin"), slot(0, Value("a%").WithCollation(static_cast<uint8_t>(
                                    Collation::kCaseInsensitive))))));
+  // Collations > Collation::kCaseInsensitive are rejected by Value/Column
+  // setters; verify the public boundary rejects non-collated JSON tags and
+  // preserves valid binary/none comparisons while failing closed on conflicts.
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, BinaryExpressionExp(col("bin"), BinaryOperation::kEquals,
+                                slot(0, Value("a")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, BinaryExpressionExp(col("bin"), BinaryOperation::kEquals,
+                                slot(0, Value("\"a\"").WithJson()))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo,
+      BinaryExpressionExp(col("bin"), BinaryOperation::kEquals,
+                          slot(0, Value("a").WithCollation(static_cast<uint8_t>(
+                                      Collation::kCaseInsensitive))))));
 }
 
 TEST(CascadesTest, FilterImpliesEqOrAndScanMergeDeduplicateInAndOr) {

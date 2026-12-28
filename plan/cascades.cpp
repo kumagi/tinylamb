@@ -7432,8 +7432,14 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
                  VT::kVarChar, VT::kBytes, VT::kTimestamp, VT::kDatetime,
                  VT::kTime, VT::kInterval);
   };
-  const auto comparable = [](const SafeType& a, const SafeType& b) {
-    if (a.is_json || b.is_json ||
+  constexpr uint32_t kMaxCollation =
+      static_cast<uint32_t>(Collation::kCaseInsensitive);
+  const auto valid_collation = [kMaxCollation](uint32_t c) {
+    return c <= kMaxCollation;
+  };
+  const auto comparable = [&](const SafeType& a, const SafeType& b) {
+    if (a.is_json || b.is_json || !valid_collation(a.collation) ||
+        !valid_collation(b.collation) ||
         (a.collation != 0 && b.collation != 0 && a.collation != b.collation)) {
       return false;
     }
@@ -7465,13 +7471,16 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
           if (!is_base_type(v.type) || v.IsVector()) {
             return std::nullopt;
           }
+          const uint32_t coll =
+              v.type == VT::kVarChar && !v.IsJson() ? v.Collation() : 0U;
+          if (!valid_collation(coll)) {
+            return std::nullopt;
+          }
           return SafeType{.type = v.type,
                           .is_bool = false,
                           .is_unsigned = v.IsUnsigned(),
                           .is_json = v.IsJson(),
-                          .collation = v.type == VT::kVarChar && !v.IsJson()
-                                           ? v.Collation()
-                                           : 0U};
+                          .collation = coll};
         }
         const Value& v = ValOf(x);
         if (v.IsNull()) {
@@ -7482,13 +7491,16 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
         }
         const bool is_b = v.type == VT::kInt64 && !v.IsUnsigned() &&
                           (v.value.int_value == 0 || v.value.int_value == 1);
+        const uint32_t coll =
+            v.type == VT::kVarChar && !v.IsJson() ? v.Collation() : 0U;
+        if (!valid_collation(coll)) {
+          return std::nullopt;
+        }
         return SafeType{.type = v.type,
                         .is_bool = is_b,
                         .is_unsigned = v.IsUnsigned(),
                         .is_json = v.IsJson(),
-                        .collation = v.type == VT::kVarChar && !v.IsJson()
-                                         ? v.Collation()
-                                         : 0U};
+                        .collation = coll};
       }
       case TT::kColumnValue: {
         const Col& col = ColOf(x);
@@ -7496,12 +7508,16 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
         if (c == nullptr || !is_base_type(c->Type())) {
           return std::nullopt;
         }
-        return SafeType{
-            .type = c->Type(),
-            .is_bool = c->IsBool(),
-            .is_unsigned = c->IsUnsigned(),
-            .is_json = false,
-            .collation = c->Type() == VT::kVarChar ? c->GetCollation() : 0U};
+        const uint32_t coll =
+            c->Type() == VT::kVarChar ? c->GetCollation() : 0U;
+        if (!valid_collation(coll)) {
+          return std::nullopt;
+        }
+        return SafeType{.type = c->Type(),
+                        .is_bool = c->IsBool(),
+                        .is_unsigned = c->IsUnsigned(),
+                        .is_json = false,
+                        .collation = coll};
       }
       case TT::kUnaryExp: {
         const auto& u = x->AsUnaryExpression();
