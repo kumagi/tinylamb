@@ -429,8 +429,11 @@ TEST_F(SqlEngineExtraTest, SubqueryRegionsUseOneInstructionSpace) {
 
 TEST_F(SqlEngineExtraTest, CommandInputsShareTheCommandInstructionSpace) {
   engine_->SetCapturePipelineExplain(true);
-  auto result = engine_->Prepare(
-      *context_, "INSERT INTO t (k,s,f) SELECT 4, 'c', (SELECT MAX(f) FROM t)");
+  // Wrap the scalar subquery in IFERROR so it remains an un-unnested call=%
+  // edge on op=map even though FROM-less SELECT now lowers via kDummyScan.
+  auto result = engine_->Prepare(*context_,
+                                 "INSERT INTO t (k,s,f) SELECT 4, 'c', "
+                                 "IFERROR((SELECT MAX(f) / 1.0 FROM t), 0.0)");
   ASSERT_TRUE(result.HasValue()) << engine_->LastError();
   auto exec = result.MoveValue();
 
@@ -4728,12 +4731,21 @@ TEST_F(SqlEngineExtraTest,
   RunSql(engine_.get(), &ctx_an, "ANALYZE corr_stale");
   ASSERT_EQ(ctx_an.PreCommit(), Status::kSuccess);
 
-  // Make corr_stale stats stale (10 analyzed -> 500 actual).
+  // Make corr_stale column-value stats stale (10 analyzed -> 500 actual, with
+  // all 490 new rows carrying a = 0 so a = 0 has 492 actual rows vs ~100 est).
   auto ctx_stale = database_->BeginContext();
   RunSql(engine_.get(), &ctx_stale,
-         "INSERT INTO corr_stale SELECT 10 + n, MOD(n, 5) "
+         "INSERT INTO corr_stale SELECT 10 + n, 0 "
          "FROM UNNEST(GENERATE_ARRAY(0, 489)) AS n");
   ASSERT_EQ(ctx_stale.PreCommit(), Status::kSuccess);
+  // Warm in-memory table scan state before measuring pre/post-feedback cost so
+  // the first-read drop in base scan cost does not mask the Projection
+  // increase.
+  {
+    auto ctx_warm = database_->BeginReadOnlyContext();
+    (void)RunSql(engine_.get(), &ctx_warm, "SELECT COUNT(*) FROM corr_stale");
+    ASSERT_EQ(ctx_warm.PreCommit(), Status::kSuccess);
+  }
   engine_->CeFeedback().Clear();
 
   struct ExplainMetrics {
@@ -4819,8 +4831,10 @@ TEST_F(SqlEngineExtraTest,
     return before;
   };
 
-  // 1. Unfiltered stale kScan (10 -> 500).
-  (void)check_feedback("SELECT id FROM corr_stale", 500U, true);
+  // 1. Stale kScan: unfiltered scan uses LiveRows() (exact 500), while a = 0
+  // still uses the stale pre-insert histogram until feedback corrects it.
+  EXPECT_EQ(explain_json(&ctx, "SELECT id FROM corr_stale").est_rows, 500U);
+  (void)check_feedback("SELECT id FROM corr_stale WHERE a = 0", 492U, true);
 
   // 2. Filtered kScan: correlated hit (FORMAT is outside IsSafeForSampleEval,
   // so stats-v8 cannot collapse it to exact 100 before feedback) and correlated
@@ -4895,7 +4909,7 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(engine_->CeFeedback().HitCount(), hits_post_before);
   EXPECT_GT(engine_->CeFeedback().TemplateHitCount(), tmpl_hits_post_before);
   EXPECT_GT(scan_post.est_rows, scan_hit_before.est_rows);
-  (void)explain_json(&ctx_post, "SELECT id FROM corr_stale");
+  (void)explain_json(&ctx_post, "SELECT id FROM corr_stale WHERE a = 0");
   const uint64_t hits_after_stale = engine_->CeFeedback().HitCount();
   EXPECT_GT(hits_after_stale, hits_post_before);
   // Verify all three surviving corr_b build-side entries are genuine 100-row
@@ -11247,12 +11261,12 @@ TEST_F(SqlEngineExtraTest, NonLogicalSelectSharesAndPersistsCeFeedback) {
       RunSql(&s1, &ctx, "INSERT INTO nlc_u VALUES (1, 100), (2, 200)");
       ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 
-      // JOIN ... USING bypasses OptimizeLogical and runs ExecuteSelectImpl.
+      // SELECT AS STRUCT bypasses OptimizeLogical and runs ExecuteSelectImpl.
       auto ro = db->BeginReadOnlyContext();
       const auto r1 =
           RunSql(&s1, &ro,
-                 "SELECT nlc_t.id, k, nlc_t.v, nlc_u.w FROM nlc_t JOIN nlc_u "
-                 "USING (k) WHERE nlc_t.v >= 20");
+                 "SELECT AS STRUCT nlc_t.id, nlc_t.k, nlc_t.v, nlc_u.w FROM "
+                 "nlc_t JOIN nlc_u ON nlc_t.k = nlc_u.k WHERE nlc_t.v >= 20");
       ASSERT_EQ(r1.size(), 3U);
       EXPECT_GE(s1.CeFeedback().Size(), 1U);
       ASSERT_EQ(ro.PreCommit(), Status::kSuccess);

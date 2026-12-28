@@ -320,17 +320,19 @@ TEST_F(ExecutorTest, RelationalExplainResultOnlyAndDerivedAlias) {
 }
 
 TEST_F(ExecutorTest, RelationalExplainWithClauseCteScan) {
-  // After retiring legacy CTE pre-inlining, both references to the 2-use CTE
-  // read a single producer via SharedCteScan.
+  // After retiring legacy CTE pre-inlining, both references to the 2-use
+  // table-backed CTE read a single producer via SharedCteScan.
   constexpr const char* kSql =
-      "WITH w AS (SELECT 1 AS x) SELECT * FROM w AS a JOIN w AS b ON "
-      "a.x = b.x;";
+      "WITH w AS (SELECT key AS x FROM SampleTable) SELECT * FROM w AS a JOIN "
+      "w AS b ON a.x = b.x ORDER BY a.x;";
   const auto rows = RelationalRun(*rs_, kSql);
   const std::string plan = RelationalExplain(*rs_, kSql);
 
-  ASSERT_EQ(rows.size(), 1U);
-  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
-  EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+  ASSERT_EQ(rows.size(), 4U);
+  for (int64_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(rows[static_cast<size_t>(i)][0], Value(i));
+    EXPECT_EQ(rows[static_cast<size_t>(i)][1], Value(i));
+  }
   EXPECT_EQ(plan.find("CteOrMissingScan"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("ValuesExecutor"), std::string::npos) << plan;
   EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
