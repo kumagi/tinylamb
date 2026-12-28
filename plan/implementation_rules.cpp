@@ -1319,9 +1319,15 @@ struct DepthGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
 };
 
 template <typename Fn>
-Expr RewriteColumns(const Expr& e, Fn&& fn) {
+Expr RewriteColumns(const Expr& e, Fn&& fn, bool* truncated = nullptr) {
   DepthGuard guard;
-  if (!e || !guard.entered) {
+  if (!e) {
+    return e;
+  }
+  if (!guard.entered) {
+    if (truncated != nullptr) {
+      *truncated = true;
+    }
     return e;
   }
   if (e->Type() == TT::kColumnValue) {
@@ -1332,7 +1338,7 @@ Expr RewriteColumns(const Expr& e, Fn&& fn) {
   out.reserve(orig.size());
   bool changed = false;
   for (const Expr& ch : orig) {
-    Expr next = RewriteColumns(ch, fn);
+    Expr next = RewriteColumns(ch, fn, truncated);
     changed |= next.get() != ch.get();
     out.push_back(std::move(next));
   }
@@ -1409,6 +1415,154 @@ bool SameFilterIgnoringQualifier(const Expr& l, const Expr& r,
     return out;
   };
   return canon_runs(lc, lsc) == canon_runs(rc, rsc);
+}
+
+bool HasAmbiguousUnqualifiedCol(const Schema& sc, const CN& col, int first) {
+  if (first < 0 || !col.schema.empty()) {
+    return false;
+  }
+  for (size_t i = ToSz(first) + 1; i < sc.ColumnCount(); ++i) {
+    if (IdentifierEquals(sc.GetColumn(i).Name().name, col.name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ChildAlreadyEnforcesPredicate(const Plan& child, const Expr& pred) {
+  if (!child || !pred || ContainsVolatileCall(pred)) {
+    return false;
+  }
+  // `RewriteColumns` / `ExpressionChildren` treats `kLambdaExp` as opaque, so
+  // never remap a predicate containing a lambda through a rename or projection.
+  const bool has_lambda = SummarizeEffects(pred).has_lambda;
+  Plan ip = child;
+  Expr cur = pred;
+  bool remapped = false;
+  while (ip) {
+    const PlanKind k = ip->NodeKind();
+    if (k == PlanKind::kRelationRename) {
+      const auto& ren = static_cast<const RelationRenamePlan&>(*ip);
+      const Plan& src = ren.GetSource();
+      if (!src) {
+        return false;
+      }
+      const Schema& rsc = ren.GetSchema();
+      const Schema& ssc = src->GetSchema();
+      if (rsc.ColumnCount() == ssc.ColumnCount() && !has_lambda &&
+          !ExpressionContainsQuery(cur)) {
+        bool ok = true;
+        bool truncated = false;
+        Expr next = RewriteColumns(
+            cur,
+            [&](const Expr& e, const CN& col) {
+              if (!ok) {
+                return e;
+              }
+              const int off = rsc.Offset(col);
+              if (HasAmbiguousUnqualifiedCol(rsc, col, off)) {
+                ok = false;
+                return e;
+              }
+              if (off >= 0 && ToSz(off) < ssc.ColumnCount()) {
+                return ColumnValueExp(ssc.GetColumn(ToSz(off)).Name());
+              }
+              if (const int soff = ssc.Offset(col);
+                  !remapped && soff >= 0 &&
+                  !HasAmbiguousUnqualifiedCol(ssc, col, soff)) {
+                return e;
+              }
+              ok = false;
+              return e;
+            },
+            &truncated);
+        if (ok && !truncated) {
+          cur = std::move(next);
+          remapped = true;
+        } else if (remapped) {
+          return false;
+        }
+      } else if (remapped) {
+        return false;
+      }
+      ip = src;
+      continue;
+    }
+    if (k == PlanKind::kProjection) {
+      if (has_lambda || ExpressionContainsQuery(cur)) {
+        return false;
+      }
+      const auto& pr = static_cast<const ProjectionPlan&>(*ip);
+      const Plan& src = pr.GetSource();
+      if (!src) {
+        return false;
+      }
+      const Schema& psc = pr.GetSchema();
+      const Schema& ssc = src->GetSchema();
+      const NEs& pcols = pr.Columns();
+      if (psc.ColumnCount() != pcols.size()) {
+        return false;
+      }
+      bool ok = true;
+      bool truncated = false;
+      Expr next = RewriteColumns(
+          cur,
+          [&](const Expr& e, const CN& col) {
+            if (!ok) {
+              return e;
+            }
+            const int off = psc.Offset(col);
+            if (off < 0 || HasAmbiguousUnqualifiedCol(psc, col, off) ||
+                ToSz(off) >= pcols.size() ||
+                !IsCol(pcols[ToSz(off)].expression)) {
+              ok = false;
+              return e;
+            }
+            const CN& src_col = AsCol(pcols[ToSz(off)].expression);
+            const int soff = ssc.Offset(src_col);
+            if (soff < 0 || HasAmbiguousUnqualifiedCol(ssc, src_col, soff)) {
+              ok = false;
+              return e;
+            }
+            return ColumnValueExp(ssc.GetColumn(ToSz(soff)).Name());
+          },
+          &truncated);
+      if (!ok || truncated) {
+        return false;
+      }
+      cur = std::move(next);
+      remapped = true;
+      ip = src;
+      continue;
+    }
+    const Schema& cur_sc = remapped ? ip->GetSchema() : child->GetSchema();
+    const auto matches = [&](const Expr& enforced) {
+      return enforced && !IsConstTrue(enforced) &&
+             !ContainsVolatileCall(enforced) &&
+             SameFilterIgnoringQualifier(enforced, cur, ip->GetSchema(),
+                                         cur_sc);
+    };
+    if (k == PlanKind::kSelection) {
+      const auto& sel = static_cast<const SelectionPlan&>(*ip);
+      if (matches(sel.Predicate())) {
+        return true;
+      }
+      ip = sel.Src();
+      continue;
+    }
+    if (k == PlanKind::kIndexScan) {
+      return matches(static_cast<const IndexScanPlan&>(*ip).ScanPredicate());
+    }
+    if (k == PlanKind::kIndexOnlyScan) {
+      return matches(
+          static_cast<const IndexOnlyScanPlan&>(*ip).ScanPredicate());
+    }
+    if (k == PlanKind::kBitmapScan) {
+      return matches(static_cast<const BitmapScanPlan&>(*ip).Where());
+    }
+    return false;
+  }
+  return false;
 }
 
 Plan RenameToRelation(Plan p, const std::string& rel, std::string_view phys) {
@@ -11959,15 +12113,7 @@ Alts ImplSelection(const RuleArgs& a) {
   if (IsConstFalseOrNull(pred)) {
     return One(make_shared<EmptyPlan>(ch.plan), 0, 0);
   }
-  Plan ip = ch.plan;
-  while (const auto* ren = dynamic_cast<const RelationRenamePlan*>(ip.get())) {
-    ip = ren->GetSource();
-  }
-  if (const auto* sel = dynamic_cast<const SelectionPlan*>(ip.get());
-      sel != nullptr && !ContainsVolatileCall(pred) &&
-      !ContainsVolatileCall(sel->Predicate()) &&
-      SameFilterIgnoringQualifier(sel->Predicate(), pred, ip->GetSchema(),
-                                  ch.plan->GetSchema())) {
+  if (ChildAlreadyEnforcesPredicate(ch.plan, pred)) {
     return One(ch.plan, 0, ch.estimated_rows);
   }
   Plan s = WrapSel(ch.plan, pred);
@@ -15618,16 +15764,7 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
       if (IsConstFalseOrNull(pred)) {
         return make_gc(0.0);
       }
-      Plan ip = ch.plan;
-      while (const auto* ren =
-                 dynamic_cast<const RelationRenamePlan*>(ip.get())) {
-        ip = ren->GetSource();
-      }
-      if (const auto* sel = dynamic_cast<const SelectionPlan*>(ip.get());
-          sel != nullptr && !ContainsVolatileCall(pred) &&
-          !ContainsVolatileCall(sel->Predicate()) &&
-          SameFilterIgnoringQualifier(sel->Predicate(), pred, ip->GetSchema(),
-                                      ch.plan->GetSchema())) {
+      if (ChildAlreadyEnforcesPredicate(ch.plan, pred)) {
         return make_gc(ch.estimated_rows);
       }
       const TS& cst = ch.plan->GetStats();

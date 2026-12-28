@@ -33,6 +33,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/lambda_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
@@ -4230,6 +4231,167 @@ TEST(PlanExtraTest, PointAndRangeIndexScanFilterCpuExcludesOnlyLeadingKeys) {
   (void)r7;
   (void)p8;
   (void)p9;
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
+TEST(PlanExtraTest, ImplSelectionElidesDuplicateThroughProjectionAndScans) {
+  const std::string path = "impl_sel_dup_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const std::string tname = "t_sel";
+  const Schema sc(
+      tname, {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  TransactionContext tx = db->BeginContext();
+  ASSERT_SUCCESS(db->CreateTable(tx, sc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_xy", {0}, {1}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_v, db->GetTable(tx, tname));
+  auto tbl = std::make_shared<Table>(std::move(tbl_v));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(1000,
+             {plan_detail::MakeUniformIntRangeStats(0, 999, 1000, 0),
+              plan_detail::MakeUniformIntRangeStats(0, 999, 1000, 0)},
+             1, true);
+  const Index& idx = tbl->GetIndex(0);
+
+  auto gt5 = [](const ColumnName& cn) {
+    return BinaryExpressionExp(ColumnValueExp(cn),
+                               BinaryOperation::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{5})));
+  };
+  const Expression inner_pred = gt5(ColumnName(tname, "x"));
+
+  auto run_sel = [&](const Plan& child, const Expression& pred) {
+    cascades::Memo memo;
+    const cascades::GroupId g = memo.Build({tname}, {});
+    cascades::RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    const cascades::LogicalExpression le{
+        .operation = cascades::LogicalOperator::kSelection,
+        .children = {g},
+        .predicate = pred};
+    return FindImplRule("selection")
+        .Apply(memo, g, le,
+               {cascades::BestPlan{
+                   .plan = child, .estimated_rows = 500.0, .group = g}},
+               cascades::PhysicalProperties{}, rctx);
+  };
+
+  // Projection(Selection(FullScan)) with identity (preserving qualifier) and
+  // explicitly aliased pass-through columns.
+  const Plan fs = std::make_shared<FullScanPlan>(*tbl, *st);
+  const Plan sel_fs = std::make_shared<SelectionPlan>(fs, inner_pred);
+  const Plan proj_id = std::make_shared<ProjectionPlan>(
+      sel_fs,
+      std::vector<ColumnName>{ColumnName(tname, "x"), ColumnName(tname, "y")});
+  const auto r_id = run_sel(proj_id, inner_pred);
+  ASSERT_EQ(r_id.size(), 1U);
+  EXPECT_EQ(r_id[0].plan.get(), proj_id.get());
+  EXPECT_DOUBLE_EQ(r_id[0].local_cost, 0.0);
+
+  const Plan proj_alias = std::make_shared<ProjectionPlan>(
+      sel_fs,
+      std::vector<NamedExpression>{
+          NamedExpression("x", ColumnValueExp(ColumnName(tname, "x"))),
+          NamedExpression("y", ColumnValueExp(ColumnName(tname, "y")))});
+  const auto r_alias = run_sel(proj_alias, gt5(ColumnName("", "x")));
+  ASSERT_EQ(r_alias.size(), 1U);
+  EXPECT_EQ(r_alias[0].plan.get(), proj_alias.get());
+  EXPECT_DOUBLE_EQ(r_alias[0].local_cost, 0.0);
+
+  const Plan proj_swap = std::make_shared<ProjectionPlan>(
+      sel_fs,
+      std::vector<NamedExpression>{
+          NamedExpression("y", ColumnValueExp(ColumnName(tname, "x"))),
+          NamedExpression("x", ColumnValueExp(ColumnName(tname, "y")))});
+  const auto r_swap_match = run_sel(proj_swap, gt5(ColumnName("", "y")));
+  ASSERT_EQ(r_swap_match.size(), 1U);
+  EXPECT_EQ(r_swap_match[0].plan.get(), proj_swap.get());
+  const auto r_swap_miss = run_sel(proj_swap, gt5(ColumnName("", "x")));
+  ASSERT_EQ(r_swap_miss.size(), 1U);
+  EXPECT_EQ(r_swap_miss[0].plan->NodeKind(), PlanKind::kSelection);
+
+  // Non-pass-through projection expression must NOT be elided.
+  const Plan proj_expr = std::make_shared<ProjectionPlan>(
+      sel_fs,
+      std::vector<NamedExpression>{NamedExpression(
+          "a", BinaryExpressionExp(ColumnValueExp(ColumnName(tname, "x")),
+                                   BinaryOperation::kAdd,
+                                   ConstantValueExp(Value(int64_t{1}))))});
+  const auto r_expr = run_sel(proj_expr, gt5(ColumnName("", "a")));
+  ASSERT_EQ(r_expr.size(), 1U);
+  EXPECT_EQ(r_expr[0].plan->NodeKind(), PlanKind::kSelection);
+
+  // IndexScan, IndexOnlyScan, and BitmapScan (with optional Projection+Rename).
+  const Plan is = std::make_shared<IndexScanPlan>(
+      *tbl, idx, *st, std::vector<Value>{}, std::vector<Value>{}, true,
+      inner_pred, std::vector<ColumnName>{});
+  const Plan ren_is = std::make_shared<RelationRenamePlan>(is, "a", tname);
+  const auto r_is = run_sel(ren_is, gt5(ColumnName("a", "x")));
+  ASSERT_EQ(r_is.size(), 1U);
+  EXPECT_EQ(r_is[0].plan.get(), ren_is.get());
+
+  const Plan ios = std::make_shared<IndexOnlyScanPlan>(
+      *tbl, idx, *st, std::vector<Value>{}, std::vector<Value>{}, true,
+      inner_pred, std::vector<ColumnName>{});
+  const Plan proj_ios = std::make_shared<ProjectionPlan>(
+      ios, std::vector<NamedExpression>{
+               NamedExpression("id", ColumnValueExp(ColumnName(tname, "x")))});
+  const auto r_ios = run_sel(proj_ios, gt5(ColumnName("", "id")));
+  ASSERT_EQ(r_ios.size(), 1U);
+  EXPECT_EQ(r_ios[0].plan.get(), proj_ios.get());
+
+  const Plan bm = std::make_shared<BitmapScanPlan>(
+      *tbl, *st, std::vector<BitmapIndexRange>{}, BitmapCombine::kAnd,
+      inner_pred, 500, 500);
+  const Plan proj_bm = std::make_shared<ProjectionPlan>(
+      bm, std::vector<NamedExpression>{
+              NamedExpression("k", ColumnValueExp(ColumnName(tname, "x")))});
+  const Plan ren_bm = std::make_shared<RelationRenamePlan>(proj_bm, "b", "");
+  const auto r_bm = run_sel(ren_bm, gt5(ColumnName("b", "k")));
+  ASSERT_EQ(r_bm.size(), 1U);
+  EXPECT_EQ(r_bm[0].plan.get(), ren_bm.get());
+
+  // Different predicate on BitmapScan stays wrapped.
+  const auto r_bm_diff = run_sel(bm, gt5(ColumnName(tname, "y")));
+  ASSERT_EQ(r_bm_diff.size(), 1U);
+  EXPECT_EQ(r_bm_diff[0].plan->NodeKind(), PlanKind::kSelection);
+
+  // Lambda capturing a column renamed by Projection (e.g. [x, y AS x]) must
+  // NOT be elided because RewriteColumns treats kLambdaExp as opaque.
+  const Expression lam = std::make_shared<LambdaExpression>(
+      std::vector<std::string>{"e"},
+      BinaryExpressionExp(ColumnValueExp(ColumnName("", "e")),
+                          BinaryOperation::kGreaterThan,
+                          ColumnValueExp(ColumnName("", "x"))));
+  const Expression lam_pred = std::make_shared<FunctionCallExpression>(
+      "ARRAY_EXISTS",
+      std::vector<Expression>{ColumnValueExp(ColumnName("", "arr")), lam});
+  const Schema lsc(
+      tname, {Column("arr", ValueType::kArray), Column("x", ValueType::kInt64),
+              Column("y", ValueType::kInt64)});
+  TableStatistics lst(lsc);
+  lst.Assign(10,
+             {ColumnStats(ValueType::kArray),
+              plan_detail::MakeUniformIntRangeStats(0, 9, 10, 0),
+              plan_detail::MakeUniformIntRangeStats(0, 9, 10, 0)},
+             1, true);
+  const Plan lam_sel = std::make_shared<SelectionPlan>(
+      std::make_shared<StubStatsPlan>(lsc, std::move(lst)), lam_pred);
+  const Plan lam_proj = std::make_shared<ProjectionPlan>(
+      lam_sel,
+      std::vector<NamedExpression>{
+          NamedExpression("arr", ColumnValueExp(ColumnName(tname, "arr"))),
+          NamedExpression("x", ColumnValueExp(ColumnName(tname, "y")))});
+  const auto r_lam = run_sel(lam_proj, lam_pred);
+  ASSERT_EQ(r_lam.size(), 1U);
+  EXPECT_EQ(r_lam[0].plan->NodeKind(), PlanKind::kSelection);
+  const Plan lam_ren = std::make_shared<RelationRenamePlan>(lam_proj, "s", "");
+  const auto r_lam_ren = run_sel(lam_ren, lam_pred);
+  ASSERT_EQ(r_lam_ren.size(), 1U);
+  EXPECT_EQ(r_lam_ren[0].plan->NodeKind(), PlanKind::kSelection);
+
   ASSERT_SUCCESS(tx.Abort());
   db->DeleteAll();
 }
