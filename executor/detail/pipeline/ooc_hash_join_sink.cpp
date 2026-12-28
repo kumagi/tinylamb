@@ -8565,6 +8565,48 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
 
 static_assert(FlatAoS16Slot::kEmpty == PipelineJoinHashIndex::kNil);
 
+namespace {
+constexpr size_t kParallelInitMinBytes = size_t{2} << 20;
+constexpr size_t kParallelInitBytesPerWorker = size_t{512} << 10;
+
+template <class T>
+Status FillRangeParallel(T* data, size_t count, const T& value, size_t dop,
+                         const PipelineContext* ctx = nullptr) {
+  RETURN_IF_FAIL(CheckOocCancel(ctx));
+  if (count == 0) return Status::kSuccess;
+  if (count > SIZE_MAX / sizeof(T)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "hash index fill size overflow");
+  }
+  const size_t bytes = count * sizeof(T);
+  const size_t workers =
+      (dop > 1 && bytes >= kParallelInitMinBytes)
+          ? std::min(dop,
+                     std::max<size_t>(1, bytes / kParallelInitBytesPerWorker))
+          : 1;
+  if (workers <= 1) {
+    std::fill_n(data, count, value);
+    return Status::kSuccess;
+  }
+  constexpr size_t kPageElems = std::max<size_t>(1, 4096 / sizeof(T));
+  const size_t stride = (count / workers) + (count % workers != 0);
+  const size_t aligned_stride =
+      ((stride + kPageElems - 1) / kPageElems) * kPageElems;
+  const size_t tasks = (count + aligned_stride - 1) / aligned_stride;
+  if (tasks <= 1) {
+    std::fill_n(data, count, value);
+    return Status::kSuccess;
+  }
+  return RunParallelTasks(tasks, [&](size_t w) {
+    const size_t lo = w * aligned_stride;
+    const size_t hi = std::min(count, lo + aligned_stride);
+    if (lo < hi) {
+      std::fill_n(data + lo, hi - lo, value);
+    }
+  });
+}
+}  // namespace
+
 size_t PipelineJoinHashIndex::EstimateFixedBytes(uint64_t rows,
                                                  KeyMode mode) noexcept {
   const size_t slots = JoinSlotCount(rows);
@@ -8589,7 +8631,70 @@ size_t PipelineJoinHashIndex::AllocatedBytes() const {
          (arena_.empty() ? 0 : arena_.capacity());
 }
 
+Status PipelineJoinHashIndex::InitInt64(size_t expected_entries, size_t dop,
+                                        const PipelineContext* ctx) {
+  mode_ = KeyMode::kInt64;
+  direct_mode_ = DirectMode::kNone;
+  direct_min_ = 0;
+  direct_span_minus_1_ = 0;
+  first_valid_row_ = 0;
+  singleton_key_ = 0;
+  singleton_entry_ = kNil;
+  FreeContainer(direct_heads_);
+  FreeContainer(direct_bits_);
+  // A new build can carry a smaller grant than the previous one.
+  FreeContainer(arena_);
+  FreeContainer(slots_);
+  FreeContainer(byte_ctrl_);
+  FreeContainer(slot_byte_keys_);
+  entries_.clear();
+  if (entries_.capacity() > expected_entries) FreeContainer(entries_);
+  const size_t slots = JoinSlotCount(expected_entries);
+  if (slots == SIZE_MAX) {
+    FreeContainer(int_slots_);
+    FreeContainer(entries_);
+    mask_ = 0;
+    occupied_slots_ = 0;
+    unique_keys_ = true;
+    swiss16_int64_ = false;
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "hash index slot count overflow");
+  }
+  int_slots_.clear();
+  if (int_slots_.capacity() > slots) FreeContainer(int_slots_);
+  mask_ = 0;
+  occupied_slots_ = 0;
+  unique_keys_ = true;
+  swiss16_int64_ = false;
+  RETURN_IF_FAIL(RunAllocSafeWithRollback(
+      [&] {
+        int_slots_.ResizeForOverwrite(slots);
+        entries_.reserve(expected_entries);
+      },
+      [&]() noexcept {
+        FreeContainer(int_slots_);
+        FreeContainer(entries_);
+      },
+      "hash index allocation failed"));
+  if (const Status fill_st = FillRangeParallel(int_slots_.data(), slots,
+                                               FlatAoS16Slot{}, dop, ctx);
+      !fill_st.ok()) {
+    FreeContainer(int_slots_);
+    FreeContainer(entries_);
+    return fill_st;
+  }
+  mask_ = slots - 1;
+  return Status::kSuccess;
+}
+
 void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
+  if (mode == KeyMode::kInt64) {
+    const Status st = InitInt64(expected_entries, 1, nullptr);
+    if (!st.ok()) {
+      throw std::bad_alloc();
+    }
+    return;
+  }
   mode_ = mode;
   direct_mode_ = DirectMode::kNone;
   direct_min_ = 0;
@@ -8604,21 +8709,13 @@ void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
   entries_.clear();
   if (entries_.capacity() > expected_entries) FreeContainer(entries_);
   const size_t slots = JoinSlotCount(expected_entries);
-  if (mode_ == KeyMode::kInt64) {
-    if (int_slots_.capacity() > slots) FreeContainer(int_slots_);
-    int_slots_.assign(slots, FlatAoS16Slot{});
-    FreeContainer(slots_);
-    FreeContainer(byte_ctrl_);
-    FreeContainer(slot_byte_keys_);
-  } else {
-    FreeContainer(int_slots_);
-    if (slots_.capacity() > slots) FreeContainer(slots_);
-    if (byte_ctrl_.capacity() > slots) FreeContainer(byte_ctrl_);
-    if (slot_byte_keys_.capacity() > slots) FreeContainer(slot_byte_keys_);
-    slots_.assign(slots, kNil);
-    byte_ctrl_.assign(slots, SwissGroup16::kEmpty);
-    slot_byte_keys_.assign(slots, {0, 0});
-  }
+  FreeContainer(int_slots_);
+  if (slots_.capacity() > slots) FreeContainer(slots_);
+  if (byte_ctrl_.capacity() > slots) FreeContainer(byte_ctrl_);
+  if (slot_byte_keys_.capacity() > slots) FreeContainer(slot_byte_keys_);
+  slots_.assign(slots, kNil);
+  byte_ctrl_.assign(slots, SwissGroup16::kEmpty);
+  slot_byte_keys_.assign(slots, {0, 0});
   mask_ = slots - 1;
   occupied_slots_ = 0;
   unique_keys_ = true;
@@ -8974,8 +9071,16 @@ Status PipelineJoinHashIndex::BuildIntegers(
         }
       } else {
         direct_mode_ = DirectMode::kArray;
-        RETURN_IF_FAIL(
-            RunAllocSafe([&] { direct_heads_.assign(span, kDirectNil); }));
+        RETURN_IF_FAIL(RunAllocSafeWithRollback(
+            [&] { direct_heads_.ResizeForOverwrite(span); },
+            [&]() noexcept { FreeContainer(direct_heads_); },
+            "direct hash heads allocation failed"));
+        if (const Status fill_st = FillRangeParallel(
+                direct_heads_.data(), span, kDirectNil, direct_workers, ctx);
+            !fill_st.ok()) {
+          FreeContainer(direct_heads_);
+          return fill_st;
+        }
         if (direct_workers > 1) {
           struct alignas(64) ArrPart {
             size_t occupied{0};
@@ -9074,11 +9179,12 @@ Status PipelineJoinHashIndex::BuildIntegers(
                         }
                       }));
                 } else {
-                  std::fill(direct_heads_.begin(), direct_heads_.end(),
-                            kDirectNil);
+                  std::fill_n(direct_heads_.data(), direct_heads_.size(),
+                              kDirectNil);
                 }
               }
-              RETURN_IF_FAIL(RunAllocSafe([&] { entries_.resize(n); }));
+              RETURN_IF_FAIL(
+                  RunAllocSafe([&] { entries_.ResizeForOverwrite(n); }));
               // Partition [0, span) into disjoint cache-line-aligned (16 x u32)
               // ranges so each worker links direct_heads_ with plain writes and
               // zero atomic exchange contention on hot duplicate keys.
@@ -9261,7 +9367,8 @@ Status PipelineJoinHashIndex::BuildIntegers(
             } else {
               if (unique_keys_) {
                 unique_keys_ = false;
-                RETURN_IF_FAIL(RunAllocSafe([&] { entries_.resize(n); }));
+                RETURN_IF_FAIL(
+                    RunAllocSafe([&] { entries_.ResizeForOverwrite(n); }));
                 for (size_t i = 0; i < n; ++i) {
                   entries_[i] = Entry{.row = i, .next = kNil};
                 }
@@ -9307,7 +9414,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
       return Status::kSuccess;
     }
   }
-  Init(KeyMode::kInt64, n);
+  RETURN_IF_FAIL(InitInt64(n, dop, ctx));
   const size_t cap = int_slots_.size();
   // K12 Swiss16 Pareto-dominance path: for large sparse existence-only
   // (Semi/Anti/Mark) INT64 tables exceeding L2 where DirectBitset/DirectArray
@@ -9391,7 +9498,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
     if (flat_keys != nullptr && n > 0 && n * 10 < cap * 7) {
       // F2: 1T compiled `ht.insert_build` over flat non-null INT64 keys
       // (preserving `reverse_insert` chain order via entry row assignment).
-      entries_.resize(n);
+      RETURN_IF_FAIL(RunAllocSafe([&] { entries_.ResizeForOverwrite(n); }));
       for (size_t step = 0; step < n; ++step) {
         entries_[step] =
             Entry{.row = reverse_insert ? (n - 1U - step) : step, .next = kNil};
@@ -9502,7 +9609,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
   // Count in input order. Until linking, next is the source row's
   // destination and row is the exclusive scatter target. Both are already
   // charged to the index and have disjoint scalar storage.
-  entries_.resize(n);
+  RETURN_IF_FAIL(RunAllocSafe([&] { entries_.ResizeForOverwrite(n); }));
   const size_t part_size = cap / kParts;
   const auto shift = static_cast<unsigned>(std::countr_zero(part_size));
   const size_t stride = n / workers + (n % workers != 0);
@@ -9771,7 +9878,9 @@ void PipelineJoinHashIndex::Grow() {
   const size_t new_count = JoinSlotCount(occupied_slots_ + 1);
   const size_t new_mask = new_count - 1;
   if (mode_ == KeyMode::kInt64) {
-    std::vector<FlatAoS16Slot> new_slots(new_count);
+    RawBuffer<FlatAoS16Slot> new_slots;
+    new_slots.ResizeForOverwrite(new_count);
+    std::fill_n(new_slots.data(), new_count, FlatAoS16Slot{});
     for (size_t old = 0; old <= mask_; ++old) {
       const FlatAoS16Slot& s = int_slots_[old];
       if (s.head == FlatAoS16Slot::kEmpty) continue;

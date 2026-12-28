@@ -15,12 +15,16 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/flat_hash_map.hpp"
@@ -1104,6 +1108,109 @@ class PipelineJoinHashIndex {
 
  private:
   using Entry = LowProbe::Entry;
+  template <class T>
+  class RawBuffer {
+    static_assert(std::is_trivially_copyable_v<T>);
+    static_assert(std::is_trivially_destructible_v<T>);
+
+   public:
+    RawBuffer() noexcept = default;
+    ~RawBuffer() noexcept { reset(); }
+    RawBuffer(const RawBuffer&) = delete;
+    RawBuffer& operator=(const RawBuffer&) = delete;
+    RawBuffer(RawBuffer&& other) noexcept
+        : data_(std::exchange(other.data_, nullptr)),
+          size_(std::exchange(other.size_, 0)),
+          capacity_(std::exchange(other.capacity_, 0)) {}
+    RawBuffer& operator=(RawBuffer&& other) noexcept {
+      if (this != &other) {
+        reset();
+        data_ = std::exchange(other.data_, nullptr);
+        size_ = std::exchange(other.size_, 0);
+        capacity_ = std::exchange(other.capacity_, 0);
+      }
+      return *this;
+    }
+
+    void swap(RawBuffer& other) noexcept {
+      std::swap(data_, other.data_);
+      std::swap(size_, other.size_);
+      std::swap(capacity_, other.capacity_);
+    }
+    void reset() noexcept {
+      if (data_ != nullptr) {
+        std::allocator<T>{}.deallocate(data_, capacity_);
+        data_ = nullptr;
+      }
+      size_ = 0;
+      capacity_ = 0;
+    }
+    void clear() noexcept { size_ = 0; }
+    void reserve(size_t n) {
+      if (n <= capacity_) return;
+      T* next = std::allocator<T>{}.allocate(n);
+      if (size_ > 0) {
+        std::memcpy(next, data_, size_ * sizeof(T));
+      }
+      if (data_ != nullptr) {
+        std::allocator<T>{}.deallocate(data_, capacity_);
+      }
+      data_ = next;
+      capacity_ = n;
+    }
+    void ResizeForOverwrite(size_t n) {
+      if (n > capacity_) {
+        reserve(n);
+      }
+      size_ = n;
+    }
+    template <class... Args>
+    void emplace_back(Args&&... args) {
+      if (size_ == capacity_) {
+        GrowOne();
+      }
+      new (data_ + size_) T(std::forward<Args>(args)...);
+      ++size_;
+    }
+    void push_back(const T& value) { emplace_back(value); }
+    [[nodiscard]] T* data() noexcept { return data_; }
+    [[nodiscard]] const T* data() const noexcept { return data_; }
+    [[nodiscard]] size_t size() const noexcept { return size_; }
+    [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] T& operator[](size_t i) noexcept { return data_[i]; }
+    [[nodiscard]] const T& operator[](size_t i) const noexcept {
+      return data_[i];
+    }
+
+   private:
+    void GrowOne() {
+      const size_t max_sz = std::allocator_traits<std::allocator<T>>::max_size(
+          std::allocator<T>{});
+      if (size_ == max_sz) {
+        throw std::length_error("RawBuffer: capacity overflow");
+      }
+      const size_t needed = size_ + 1;
+      const size_t doubled =
+          capacity_ > max_sz / 2 ? max_sz : std::max<size_t>(1, capacity_ * 2);
+      const size_t target = std::max(needed, doubled);
+      if (target == needed) {
+        reserve(needed);
+        return;
+      }
+      try {
+        reserve(target);
+      } catch (const std::bad_alloc&) {
+        reserve(needed);
+      }
+    }
+
+    T* data_{nullptr};
+    size_t size_{0};
+    size_t capacity_{0};
+  };
+  Status InitInt64(size_t expected_entries, size_t dop,
+                   const PipelineContext* ctx);
   template <class KeyAt>
   Status BuildIntegers(size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
                        PipelineContext* ctx, KeyAt key_at, bool existence_only,
@@ -1120,16 +1227,16 @@ class PipelineJoinHashIndex {
   uint32_t first_valid_row_{0};
   int64_t singleton_key_{0};
   size_t singleton_entry_{kNil};
-  std::vector<uint32_t> direct_heads_;
+  RawBuffer<uint32_t> direct_heads_;
   std::vector<uint64_t> direct_bits_;
-  std::vector<FlatAoS16Slot> int_slots_;
+  RawBuffer<FlatAoS16Slot> int_slots_;
   std::vector<size_t> slots_;
   std::vector<uint8_t> byte_ctrl_;
   size_t mask_{0};
   size_t occupied_slots_{0};
   bool unique_keys_{true};
   bool swiss16_int64_{false};
-  std::vector<Entry> entries_;
+  RawBuffer<Entry> entries_;
   std::string arena_;
   std::vector<LowProbe::Slice> slot_byte_keys_;
 };
