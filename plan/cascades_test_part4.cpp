@@ -14676,6 +14676,42 @@ TEST(CascadesTest,
     search.ExploreForTest(semi);
     EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
   }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId sampled_w = m.EnsureDerivedGroup({"l"}, "l_sample_weight");
+    ASSERT_TRUE(m.AddExpression(
+        sampled_w,
+        LogicalExpression{.operation = LogicalOperator::kSample,
+                          .children = {gl},
+                          .sample_size = ConstantValueExp(Value(100.0)),
+                          .sample_with_weight = true,
+                          .sample_weight_alias = "w"}));
+    expect_semi_blocked(m, sampled_w, gr, "semi_sample_with_weight");
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId sampled = m.EnsureDerivedGroup({"l"}, "l_sample_noweight");
+    ASSERT_TRUE(m.AddExpression(
+        sampled,
+        LogicalExpression{.operation = LogicalOperator::kSample,
+                          .children = {gl},
+                          .sample_size = ConstantValueExp(Value(100.0)),
+                          .sample_with_weight = false}));
+    const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, "semi_sample");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {sampled, gr},
+                                .predicate = eq_lr()}));
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
 }
 
 TEST(CascadesTest,

@@ -1562,4 +1562,35 @@ TEST_F(AggSmallCov, ColumnPruningPreservesInvalidWindowFrames) {
   EXPECT_EQ(valid_plan.find("WindowExecutor"), std::string::npos) << valid_plan;
 }
 
+TEST_F(AggSmallCov, TablesampleWithWeightExistsSemiJoin) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE l(k INT64, v INT64);").GetStatus());
+  ASSERT_SUCCESS(
+      run("CREATE TABLE r(k INT64 PRIMARY KEY, tag INT64);").GetStatus());
+  ASSERT_SUCCESS(
+      run("INSERT INTO l VALUES "
+          "(1,10),(2,20),(3,30),(4,40),(5,50),(6,60),(7,70),(8,80),(9,90),"
+          "(10,100);")
+          .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO r VALUES (1, 1);").GetStatus());
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, weighted,
+      run("SELECT l.k, w FROM l TABLESAMPLE BERNOULLI (100 PERCENT) WITH "
+          "WEIGHT AS w WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND r.tag "
+          "= 1) ORDER BY l.k;"));
+  ASSERT_EQ(weighted.size(), 1U);
+  EXPECT_EQ(weighted[0][0], Value(int64_t{1}));
+  EXPECT_EQ(weighted[0][1], Value(1.0));
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, unweighted,
+      run("SELECT l.k FROM l TABLESAMPLE BERNOULLI (100 PERCENT) WHERE EXISTS "
+          "(SELECT 1 FROM r WHERE r.k = l.k AND r.tag = 1) ORDER BY l.k;"));
+  ASSERT_EQ(unweighted.size(), 1U);
+  EXPECT_EQ(unweighted[0][0], Value(int64_t{1}));
+}
+
 }  // namespace tinylamb

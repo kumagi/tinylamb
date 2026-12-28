@@ -7879,8 +7879,11 @@ bool GroupHasSchemaChangingOp(const Memo& m, GroupId c,
         continue;
       }
       if (OneOf(x.operation, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit,
-                LO::kDistinct, LO::kSample, LO::kCteProducer, LO::kEmpty) &&
+                LO::kDistinct, LO::kCteProducer, LO::kEmpty) &&
           x.children.size() == 1) {
+        stack.push_back(x.children[0]);
+      } else if (x.operation == LO::kSample && !x.sample_with_weight &&
+                 x.children.size() == 1) {
         stack.push_back(x.children[0]);
       } else if (OneOf(x.operation, LO::kSemiJoin, LO::kAntiJoin) &&
                  x.children.size() == 2) {
