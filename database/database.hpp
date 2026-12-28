@@ -293,6 +293,7 @@ class Database final : public CatalogReader {
     uint64_t layout_epoch{1};
     uint64_t stats_epoch{0};
     int64_t analyzed_at_ms{0};
+    uint64_t drift_epoch{0};
   };
   struct SharedCeFeedbackExactEntry {
     uint64_t plan_signature{0};
@@ -609,6 +610,17 @@ class Database final : public CatalogReader {
     bool needs_auto_analyze{false};
     bool in_flight{false};
   };
+  struct TableCeFreshnessSnapshot {
+    uint64_t analyzed_rows{0};
+    uint64_t committed_mutations{0};
+    uint64_t committed_deleted_mutations{0};
+    uint64_t stats_epoch{0};
+    uint64_t drift_epoch{0};
+    int64_t analyzed_at_ms{0};
+  };
+  [[nodiscard]] TableCeFreshnessSnapshot ReadTableCeFreshness(
+      std::string_view canonical) const;
+
   void MarkTableStatsPublished(std::string_view canonical_name,
                                page_id_t first_pid, uint64_t layout_generation,
                                uint64_t rows,

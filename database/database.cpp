@@ -6046,6 +6046,26 @@ int64_t Database::TablePersistedAnalyzedAtMs(std::string_view canonical) const {
   return it != stats_freshness_.end() ? it->second.persisted_analyzed_at_ms : 0;
 }
 
+Database::TableCeFreshnessSnapshot Database::ReadTableCeFreshness(
+    std::string_view canonical) const {
+  const std::string key = AsciiToLower(canonical);
+  std::scoped_lock lock(stats_freshness_mu_);
+  const auto it = stats_freshness_.find(key);
+  if (it == stats_freshness_.end()) {
+    return {};
+  }
+  const TableStatsFreshness& e = it->second;
+  return TableCeFreshnessSnapshot{
+      .analyzed_rows = e.analyzed_rows,
+      .committed_mutations = e.committed_mutations,
+      .committed_deleted_mutations =
+          std::min(e.committed_deleted_mutations, e.committed_mutations),
+      .stats_epoch = e.analyze_generation,
+      .drift_epoch = e.ce_feedback_drift_epoch,
+      .analyzed_at_ms = e.persisted_analyzed_at_ms,
+  };
+}
+
 std::string Database::TableLastAutoAnalyzeError(
     std::string_view table_name) const {
   const std::string key = AsciiToLower(table_name);
@@ -8800,34 +8820,50 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
   if (snap.exact_entries.empty() && snap.template_entries.empty()) {
     return;
   }
-  // Validate table metadata against live layout_epoch & stats_epoch outside
-  // shared_ce_feedback_mu_ so shared_ce_feedback_mu_ stays a strict leaf lock.
-  std::unordered_map<std::string, SharedCeFeedbackTableMeta> valid_metas;
-  std::unordered_set<std::string> invalid_tables;
+  // Validate table metadata against live layout_epoch & freshness epochs
+  // outside shared_ce_feedback_mu_ so shared_ce_feedback_mu_ stays a strict
+  // leaf lock. Exact entries require matching layout_epoch; template entries
+  // survive small DML across layout_epoch changes as long as (stats_epoch,
+  // analyzed_at_ms, drift_epoch) still match.
+  std::unordered_map<std::string, SharedCeFeedbackTableMeta> exact_valid_metas;
+  std::unordered_map<std::string, SharedCeFeedbackTableMeta>
+      template_valid_metas;
+  std::unordered_set<std::string> exact_invalid_tables;
+  std::unordered_set<std::string> template_invalid_tables;
   for (const SharedCeFeedbackTableMeta& m : snap.table_metas) {
     if (m.table.empty() || m.table.size() > kMaxCeFeedbackTableNameBytes) {
       continue;
     }
     const std::string lower = AsciiToLower(m.table);
     const uint64_t live_layout = TableLayoutEpoch(m.first_pid);
-    const uint64_t live_stats = TableStatsEpoch(lower);
-    const int64_t live_analyzed = TablePersistedAnalyzedAtMs(lower);
-    if (live_layout != m.layout_epoch || live_stats != m.stats_epoch ||
-        live_analyzed != m.analyzed_at_ms) {
-      invalid_tables.insert(lower);
+    const TableCeFreshnessSnapshot fresh = ReadTableCeFreshness(lower);
+    if (fresh.stats_epoch != m.stats_epoch ||
+        fresh.analyzed_at_ms != m.analyzed_at_ms ||
+        fresh.drift_epoch != m.drift_epoch) {
+      exact_invalid_tables.insert(lower);
+      template_invalid_tables.insert(lower);
       continue;
     }
     SharedCeFeedbackTableMeta copy = m;
     copy.table = lower;
-    valid_metas.insert_or_assign(lower, std::move(copy));
+    template_valid_metas.insert_or_assign(lower, copy);
+    if (live_layout == m.layout_epoch) {
+      exact_valid_metas.insert_or_assign(lower, std::move(copy));
+    } else {
+      exact_invalid_tables.insert(lower);
+    }
   }
-  auto tables_valid = [&](const std::vector<std::string>& tables) -> bool {
+  auto tables_valid =
+      [](const std::vector<std::string>& tables,
+         const std::unordered_map<std::string, SharedCeFeedbackTableMeta>&
+             valid,
+         const std::unordered_set<std::string>& invalid) -> bool {
     if (tables.empty() || tables.size() > kMaxSharedCeFeedbackTablesPerEntry) {
       return false;
     }
     for (const std::string& t : tables) {
       const std::string lower = AsciiToLower(t);
-      if (invalid_tables.contains(lower) || !valid_metas.contains(lower)) {
+      if (invalid.contains(lower) || !valid.contains(lower)) {
         return false;
       }
     }
@@ -8851,7 +8887,8 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
        ++it) {
     if (!std::isfinite(it->observed_rows) || it->observed_rows < 0.0 ||
         !std::isfinite(it->estimated_rows) || it->estimated_rows < 0.0 ||
-        it->sample_count == 0 || !tables_valid(it->tables)) {
+        it->sample_count == 0 ||
+        !tables_valid(it->tables, exact_valid_metas, exact_invalid_tables)) {
       continue;
     }
     SharedCeFeedbackExactEntry entry = *it;
@@ -8897,14 +8934,15 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
     for (const std::string& t : shared_ce_exact_lru_.front().tables) {
       if (shared_ce_table_metas_.size() < kMaxCeFeedbackTableMetas ||
           shared_ce_table_metas_.contains(t)) {
-        shared_ce_table_metas_.insert_or_assign(t, valid_metas.at(t));
+        shared_ce_table_metas_.insert_or_assign(t, exact_valid_metas.at(t));
       }
     }
   }
   for (auto it = snap.template_entries.rbegin();
        it != snap.template_entries.rend(); ++it) {
     if (!std::isfinite(it->log_ratio_ema) || it->sample_count == 0 ||
-        !tables_valid(it->tables)) {
+        !tables_valid(it->tables, template_valid_metas,
+                      template_invalid_tables)) {
       continue;
     }
     SharedCeFeedbackTemplateEntry entry = *it;
@@ -8964,9 +9002,18 @@ void Database::MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap) {
       changed = true;
     }
     for (const std::string& t : shared_ce_template_lru_.front().tables) {
-      if (shared_ce_table_metas_.size() < kMaxCeFeedbackTableMetas ||
-          shared_ce_table_metas_.contains(t)) {
-        shared_ce_table_metas_.insert_or_assign(t, valid_metas.at(t));
+      const SharedCeFeedbackTableMeta& cand = template_valid_metas.at(t);
+      auto mit = shared_ce_table_metas_.find(t);
+      if (mit == shared_ce_table_metas_.end()) {
+        if (shared_ce_table_metas_.size() < kMaxCeFeedbackTableMetas) {
+          shared_ce_table_metas_.emplace(t, cand);
+        }
+      } else if (mit->second.first_pid != cand.first_pid ||
+                 mit->second.stats_epoch != cand.stats_epoch ||
+                 mit->second.analyzed_at_ms != cand.analyzed_at_ms ||
+                 mit->second.drift_epoch != cand.drift_epoch ||
+                 mit->second.layout_epoch < cand.layout_epoch) {
+        mit->second = cand;
       }
     }
   }
@@ -9439,36 +9486,75 @@ Status Database::LoadSharedCeFeedback() {
                "CE feedback sidecar has trailing garbage");
   }
 
-  // Validate persisted tables against current catalog and layout epochs; drop
-  // stale entries cleanly without failing DB open.
-  std::unordered_map<std::string, SharedCeFeedbackTableMeta> live_metas;
+  // Validate persisted tables against current catalog and freshness state; drop
+  // stale entries cleanly without failing DB open. Exact entries require a
+  // matching layout_epoch; template entries survive below the DML drift
+  // threshold (and not all-deleted) and re-seed shared_ce_dml_deltas_.
+  std::unordered_map<std::string, SharedCeFeedbackTableMeta> exact_valid_metas;
+  std::unordered_map<std::string, SharedCeFeedbackTableMeta>
+      template_valid_metas;
+  std::unordered_set<std::string> exact_invalid_tables;
+  std::unordered_set<std::string> template_invalid_tables;
+  std::unordered_map<std::string, SharedCeDmlDelta> seeded_deltas;
   {
     TransactionContext ro = BeginReadOnlyContext();
     for (SharedCeFeedbackTableMeta& m : persisted_metas) {
       auto cat_or = ReadTableCatalogEntry(ro, m.table);
       if (!cat_or.HasValue()) {
+        exact_invalid_tables.insert(m.table);
+        template_invalid_tables.insert(m.table);
         continue;
       }
       Table tbl;
       if (!Deserialize(cat_or.Value(), &tbl) ||
           tbl.FirstPageId() != m.first_pid) {
+        exact_invalid_tables.insert(m.table);
+        template_invalid_tables.insert(m.table);
         continue;
       }
       const uint64_t live_layout = TableLayoutEpoch(m.first_pid);
-      const int64_t live_analyzed = TablePersistedAnalyzedAtMs(m.table);
-      if (live_layout != m.layout_epoch || live_analyzed != m.analyzed_at_ms) {
+      const TableCeFreshnessSnapshot fresh = ReadTableCeFreshness(m.table);
+      if (fresh.analyzed_at_ms != m.analyzed_at_ms) {
+        exact_invalid_tables.insert(m.table);
+        template_invalid_tables.insert(m.table);
         continue;
       }
-      m.stats_epoch = TableStatsEpoch(m.table);
-      live_metas.insert_or_assign(m.table, std::move(m));
+      m.stats_epoch = fresh.stats_epoch;
+      m.drift_epoch = fresh.drift_epoch;
+      const uint64_t ce_threshold = std::max<uint64_t>(
+          kSharedCeDmlDriftMinRows,
+          fresh.analyzed_rows / kSharedCeDmlDriftDenominator);
+      const bool wiped_all =
+          fresh.analyzed_rows > 0 &&
+          fresh.committed_deleted_mutations >= fresh.analyzed_rows;
+      if (fresh.committed_mutations < ce_threshold && !wiped_all) {
+        template_valid_metas.insert_or_assign(m.table, m);
+        if (fresh.committed_mutations > 0) {
+          seeded_deltas.insert_or_assign(
+              m.table,
+              SharedCeDmlDelta{.total = fresh.committed_mutations,
+                               .deleted = fresh.committed_deleted_mutations});
+        }
+      } else {
+        template_invalid_tables.insert(m.table);
+      }
+      if (live_layout == m.layout_epoch) {
+        exact_valid_metas.insert_or_assign(m.table, std::move(m));
+      } else {
+        exact_invalid_tables.insert(m.table);
+      }
     }
   }
-  auto tables_live = [&](const std::vector<std::string>& tables) {
-    return !tables.empty() &&
-           std::ranges::all_of(tables, [&](const std::string& t) {
-             return live_metas.contains(t);
-           });
-  };
+  auto tables_live =
+      [](const std::vector<std::string>& tables,
+         const std::unordered_map<std::string, SharedCeFeedbackTableMeta>&
+             valid,
+         const std::unordered_set<std::string>& invalid) {
+        return !tables.empty() &&
+               std::ranges::all_of(tables, [&](const std::string& t) {
+                 return !invalid.contains(t) && valid.contains(t);
+               });
+      };
   std::scoped_lock lock(shared_ce_feedback_mu_);
   shared_ce_exact_lru_.clear();
   shared_ce_exact_index_.clear();
@@ -9480,7 +9566,7 @@ Status Database::LoadSharedCeFeedback() {
   shared_ce_feedback_dirty_ = false;
   ++shared_ce_feedback_gen_;
   for (SharedCeFeedbackExactEntry& e : exact_entries) {
-    if (!tables_live(e.tables)) {
+    if (!tables_live(e.tables, exact_valid_metas, exact_invalid_tables)) {
       continue;
     }
     const uint64_t mk = CeFeedbackMapKey(e.plan_signature, e.layout_generation);
@@ -9489,13 +9575,13 @@ Status Database::LoadSharedCeFeedback() {
       continue;
     }
     for (const std::string& t : e.tables) {
-      shared_ce_table_metas_.insert_or_assign(t, live_metas.at(t));
+      shared_ce_table_metas_.insert_or_assign(t, exact_valid_metas.at(t));
     }
     shared_ce_exact_lru_.push_back(std::move(e));
     shared_ce_exact_index_[mk] = std::prev(shared_ce_exact_lru_.end());
   }
   for (SharedCeFeedbackTemplateEntry& e : template_entries) {
-    if (!tables_live(e.tables)) {
+    if (!tables_live(e.tables, template_valid_metas, template_invalid_tables)) {
       continue;
     }
     const uint64_t mk = CeFeedbackMapKey(e.plan_signature, e.layout_generation);
@@ -9504,7 +9590,13 @@ Status Database::LoadSharedCeFeedback() {
       continue;
     }
     for (const std::string& t : e.tables) {
-      shared_ce_table_metas_.insert_or_assign(t, live_metas.at(t));
+      shared_ce_table_metas_.try_emplace(t, template_valid_metas.at(t));
+      if (auto dit = seeded_deltas.find(t);
+          dit != seeded_deltas.end() &&
+          (shared_ce_dml_deltas_.size() < kMaxCeFeedbackTableMetas ||
+           shared_ce_dml_deltas_.contains(t))) {
+        shared_ce_dml_deltas_.insert_or_assign(t, dit->second);
+      }
     }
     shared_ce_template_lru_.push_back(std::move(e));
     shared_ce_template_index_[mk] = std::prev(shared_ce_template_lru_.end());

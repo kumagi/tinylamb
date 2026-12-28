@@ -12556,4 +12556,166 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
 }
 
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackTemplateReloadMergeDriftAndZeroRowTruncate) {
+  const std::string path = "sql_cefb_r2p0_" + RandomString(12);
+  const ScopeExit cleanup_cache([] { PreparedPlanCache::Instance().Clear(); });
+  const std::string q7 =
+      "SELECT id FROM htap_t WHERE a = 7 AND FORMAT('%d', b) = '7'";
+  const std::string q8 =
+      "SELECT id FROM htap_t WHERE a = 8 AND FORMAT('%d', b) = '8'";
+  auto has_table_entry = [](const Database::SharedCeFeedbackSnapshot& snap,
+                            std::string_view tbl) {
+    return std::ranges::any_of(snap.template_entries, [&](const auto& e) {
+      return std::ranges::find(e.tables, tbl) != e.tables.end();
+    });
+  };
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    db->SetAutoAnalyzeEnabled(false);
+    page_id_t empty_pid = 0;
+    {
+      SqlEngine init(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&init, &ctx,
+             "CREATE TABLE htap_t (id INT64 NOT NULL, a INT64 NOT NULL, "
+             "b INT64 NOT NULL)");
+      RunSql(&init, &ctx,
+             "INSERT INTO htap_t SELECT n, MOD(n, 50), MOD(n, 50) "
+             "FROM UNNEST(GENERATE_ARRAY(0, 999)) AS n");
+      RunSql(&init, &ctx,
+             "CREATE TABLE empty_t (id INT64 NOT NULL, a INT64 NOT NULL, "
+             "b INT64 NOT NULL)");
+      ASSIGN_OR_ASSERT_FAIL(Table, et, db->GetTable(ctx, "empty_t"));
+      empty_pid = et.FirstPageId();
+      RunSql(&init, &ctx, "ANALYZE htap_t");
+      RunSql(&init, &ctx, "ANALYZE empty_t");
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Cumulative 1-row DMLs without a shared LRU entry still evict s1 on sync.
+    {
+      SqlEngine s1(*db);
+      SqlEngine s2(*db);
+      s1.CeFeedback().Clear();
+      s2.CeFeedback().Clear();
+      db->ClearSharedCeFeedback();
+      {
+        auto ro = db->BeginReadOnlyContext();
+        ASSERT_EQ(RunSql(&s1, &ro, q7).size(), 20U);
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+      ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+      db->ClearSharedCeFeedback();
+      for (int i = 0; i < 100; ++i) {
+        auto w = db->BeginContext();
+        RunSql(&s2, &w,
+               "INSERT INTO htap_t VALUES (" + std::to_string(30000 + i) +
+                   ", 1, 1)");
+        ASSERT_SUCCESS(w.PreCommit());
+      }
+      {
+        auto ro = db->BeginReadOnlyContext();
+        (void)RunSql(&s1, &ro, "EXPLAIN " + q8);
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+      EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+    }
+
+    // 1-row DML + cross-session merge drops exact and preserves template.
+    {
+      SqlEngine init(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&init, &ctx, "ANALYZE htap_t");
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_EQ(db->TableAnalyzedRows("htap_t"), 1100U);
+
+    {
+      SqlEngine sa(*db);
+      SqlEngine sb(*db);
+      sa.CeFeedback().Clear();
+      sb.CeFeedback().Clear();
+      db->ClearSharedCeFeedback();
+      {
+        auto ro = db->BeginReadOnlyContext();
+        ASSERT_EQ(RunSql(&sa, &ro, q7).size(), 20U);
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+      ASSERT_GE(sa.CeFeedback().Size(), 1U);
+      ASSERT_GE(sa.CeFeedback().TemplateSize(), 1U);
+      db->ClearSharedCeFeedback();
+
+      {
+        auto w = db->BeginContext();
+        RunSql(&sb, &w, "INSERT INTO htap_t VALUES (40000, 1, 1)");
+        ASSERT_SUCCESS(w.PreCommit());
+      }
+      sa.FlushCeFeedbackToDatabase();
+      const auto merged = db->ExportSharedCeFeedback();
+      EXPECT_TRUE(merged.exact_entries.empty());
+      EXPECT_TRUE(has_table_entry(merged, "htap_t"));
+    }
+
+    // 0-row TRUNCATE bumps drift_epoch without changing layout_epoch and blocks
+    // stale-session template resurrection.
+    {
+      SqlEngine st1(*db);
+      SqlEngine st2(*db);
+      st1.CeFeedback().Clear();
+      st2.CeFeedback().Clear();
+      {
+        auto ro = db->BeginReadOnlyContext();
+        ASSERT_TRUE(
+            RunSql(&st1, &ro,
+                   "SELECT id FROM empty_t WHERE a = 1 AND FORMAT('%d', b) = "
+                   "'1'")
+                .empty());
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+      ASSERT_GE(st1.CeFeedback().TemplateSize(), 1U);
+      const uint64_t layout_before = db->TableLayoutEpoch(empty_pid);
+      const uint64_t drift_before = db->TableCeFeedbackDriftEpoch("empty_t");
+      {
+        auto w = db->BeginContext();
+        RunSql(&st2, &w, "TRUNCATE TABLE empty_t");
+        ASSERT_SUCCESS(w.PreCommit());
+      }
+      EXPECT_EQ(db->TableLayoutEpoch(empty_pid), layout_before);
+      EXPECT_GT(db->TableCeFeedbackDriftEpoch("empty_t"), drift_before);
+      st1.FlushCeFeedbackToDatabase();
+      EXPECT_FALSE(has_table_entry(db->ExportSharedCeFeedback(), "empty_t"));
+    }
+  }
+
+  // Reopen after the single-row INSERT keeps htap_t's template and tracks the
+  // remaining 109 mutations toward threshold 110 (1100 / 10).
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2, Database::Create(path));
+  const ScopeExit cleanup_db2([&] { db2->DeleteAll(); });
+  db2->SetAutoAnalyzeEnabled(false);
+  const auto reopened_snap = db2->ExportSharedCeFeedback();
+  EXPECT_TRUE(reopened_snap.exact_entries.empty());
+  EXPECT_TRUE(has_table_entry(reopened_snap, "htap_t"));
+  EXPECT_FALSE(has_table_entry(reopened_snap, "empty_t"));
+
+  SqlEngine sr(*db2);
+  EXPECT_GE(sr.CeFeedback().TemplateSize(), 1U);
+  {
+    auto w = db2->BeginContext();
+    RunSql(&sr, &w,
+           "INSERT INTO htap_t SELECT 50000 + n, MOD(n, 50), MOD(n, 50) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 107)) AS n");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_TRUE(has_table_entry(db2->ExportSharedCeFeedback(), "htap_t"));
+  {
+    auto w = db2->BeginContext();
+    RunSql(&sr, &w, "INSERT INTO htap_t VALUES (60000, 1, 1)");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_FALSE(has_table_entry(db2->ExportSharedCeFeedback(), "htap_t"));
+}
+
 }  // namespace tinylamb

@@ -1573,15 +1573,12 @@ void WarnOnUnexpectedOptimizerFailure(const Status& status,
 
 namespace {
 
-using SharedCeMetaMap =
-    std::unordered_map<std::string,
-                       std::tuple<page_id_t, uint64_t, uint64_t, int64_t>>;
+using SharedCeMetaMap = std::unordered_map<
+    std::string, std::tuple<page_id_t, uint64_t, uint64_t, int64_t, uint64_t>>;
 
-void ExportCeFeedbackToDatabase(
-    Database* db, const feedback::CeFeedbackCache* cache,
-    const std::unordered_map<
-        std::string, std::tuple<page_id_t, uint64_t, uint64_t, int64_t>>&
-        metas) {
+void ExportCeFeedbackToDatabase(Database* db,
+                                const feedback::CeFeedbackCache* cache,
+                                const SharedCeMetaMap& metas) {
   if (db == nullptr || cache == nullptr) {
     return;
   }
@@ -1595,12 +1592,13 @@ void ExportCeFeedbackToDatabase(
       src.has_schema_epoch ? src.schema_epoch : db->SchemaEpoch();
   dst.table_metas.reserve(metas.size());
   for (const auto& [name, info] : metas) {
-    dst.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
-        .table = name,
-        .first_pid = std::get<0>(info),
-        .layout_epoch = std::get<1>(info),
-        .stats_epoch = std::get<2>(info),
-        .analyzed_at_ms = std::get<3>(info)});
+    dst.table_metas.push_back(
+        Database::SharedCeFeedbackTableMeta{.table = name,
+                                            .first_pid = std::get<0>(info),
+                                            .layout_epoch = std::get<1>(info),
+                                            .stats_epoch = std::get<2>(info),
+                                            .analyzed_at_ms = std::get<3>(info),
+                                            .drift_epoch = std::get<4>(info)});
   }
   dst.exact_entries.reserve(src.exact_entries.size());
   for (const auto& e : src.exact_entries) {
@@ -1658,17 +1656,33 @@ SqlEngine::SqlEngine(Database& database) : database_(&database) {
                   .sample_count = e.sample_count},
               .tables = e.tables});
     }
-    if (database_->CeFeedbackDriftEvents() != 0) {
-      for (const auto& m : shared.table_metas) {
-        (void)ce_feedback_->SyncTableDriftEpoch(
-            m.table, database_->TableCeFeedbackDriftEpoch(m.table));
+    const bool has_drift_events = database_->CeFeedbackDriftEvents() != 0;
+    for (const auto& m : shared.table_metas) {
+      if (m.drift_epoch != 0 || has_drift_events) {
+        (void)ce_feedback_->SyncTableDriftEpoch(m.table, m.drift_epoch);
       }
     }
     if (ce_feedback_->ImportSnapshot(dst)) {
+      std::unordered_set<std::string> drifted;
+      if (database_->CeFeedbackDriftEvents() != 0) {
+        for (const auto& m : shared.table_metas) {
+          const uint64_t live_drift =
+              database_->TableCeFeedbackDriftEpoch(m.table);
+          if (live_drift != m.drift_epoch) {
+            (void)ce_feedback_->InvalidateTable(m.table);
+            (void)ce_feedback_->SyncTableDriftEpoch(m.table, live_drift);
+            drifted.insert(m.table);
+          }
+        }
+      }
       std::scoped_lock lock(*ce_feedback_meta_mu_);
       for (const auto& m : shared.table_metas) {
-        (*ce_feedback_table_metas_)[m.table] = std::make_tuple(
-            m.first_pid, m.layout_epoch, m.stats_epoch, m.analyzed_at_ms);
+        if (drifted.contains(m.table)) {
+          continue;
+        }
+        (*ce_feedback_table_metas_)[m.table] =
+            std::make_tuple(m.first_pid, m.layout_epoch, m.stats_epoch,
+                            m.analyzed_at_ms, m.drift_epoch);
       }
     }
   }
@@ -2242,13 +2256,11 @@ class CeFeedbackAbortClearHook final : public TransactionFinishHook {
 
 class CeFeedbackCommitFlushHook final : public TransactionFinishHook {
  public:
-  CeFeedbackCommitFlushHook(
-      Database* db, std::weak_ptr<feedback::CeFeedbackCache> cache,
-      std::weak_ptr<std::unordered_map<
-          std::string, std::tuple<page_id_t, uint64_t, uint64_t, int64_t>>>
-          metas,
-      std::weak_ptr<std::mutex> meta_mu,
-      std::weak_ptr<std::atomic<uint64_t>> dirty_txns)
+  CeFeedbackCommitFlushHook(Database* db,
+                            std::weak_ptr<feedback::CeFeedbackCache> cache,
+                            std::weak_ptr<SharedCeMetaMap> metas,
+                            std::weak_ptr<std::mutex> meta_mu,
+                            std::weak_ptr<std::atomic<uint64_t>> dirty_txns)
       : db_(db),
         cache_(std::move(cache)),
         metas_(std::move(metas)),
@@ -2300,13 +2312,16 @@ void SqlEngine::RegisterCeFeedbackMetadataAndHooks(
       const uint64_t layout_ep = database_->TableLayoutEpoch(fpid);
       const uint64_t stats_ep = database_->TableStatsEpoch(lower);
       const int64_t analyzed_ms = database_->TablePersistedAnalyzedAtMs(lower);
-      if (ce_feedback_ != nullptr && database_->CeFeedbackDriftEvents() != 0) {
-        (void)ce_feedback_->SyncTableDriftEpoch(
-            lower, database_->TableCeFeedbackDriftEpoch(lower));
+      const uint64_t drift_ep =
+          database_->CeFeedbackDriftEvents() != 0
+              ? database_->TableCeFeedbackDriftEpoch(lower)
+              : 0;
+      if (ce_feedback_ != nullptr && drift_ep != 0) {
+        (void)ce_feedback_->SyncTableDriftEpoch(lower, drift_ep);
       }
       std::scoped_lock lock(*ce_feedback_meta_mu_);
       (*ce_feedback_table_metas_)[lower] =
-          std::make_tuple(fpid, layout_ep, stats_ep, analyzed_ms);
+          std::make_tuple(fpid, layout_ep, stats_ep, analyzed_ms, drift_ep);
     }
   }
   const txn_id_t tid = ctx.txn_.ID();
