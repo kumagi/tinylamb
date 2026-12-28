@@ -3287,11 +3287,15 @@ bool AccumulateLogicalProperties(
               rg::for_each(fd.determinant, record_src);
               rg::for_each(fd.dependent, record_src);
             }
+            // A source relation without a known schema may hide a column that
+            // makes any bare name ambiguous, so nothing can be remapped.
+            bool unknown_src_schema = false;
             if (srels.size() > 1) {
               for (const std::string& srel : srels) {
                 const auto sit = table_schemas.find(srel);
                 if (sit == table_schemas.end()) {
-                  continue;
+                  unknown_src_schema = true;
+                  break;
                 }
                 for (size_t ci = 0; ci < sit->second.ColumnCount(); ++ci) {
                   const std::string& cn = sit->second.GetColumn(ci).Name().name;
@@ -3305,7 +3309,7 @@ bool AccumulateLogicalProperties(
                 [&](const std::string& s) -> std::optional<std::string> {
               const auto [qual, bare] = split_col(s);
               (void)qual;
-              if (bare.empty()) {
+              if (bare.empty() || unknown_src_schema) {
                 return std::nullopt;
               }
               const std::string low = AsciiToLower(bare);

@@ -8365,6 +8365,53 @@ TEST(CascadesTest, TwoChildJoinsDropUnqualifiedCandidateKeys) {
   EXPECT_FALSE(m.Get(gx).logical_properties.IsUniqueOn({"k"}));
 }
 
+TEST(CascadesTest, CteConsumerRemapFailsClosedOnUnknownSourceSchema) {
+  Column only_t("only_t", ValueType::kInt64);
+  only_t.SetNotNull(true);
+  const Schema tsc("t", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         only_t});
+  const Schema inner_sc("inner_cte", {Column("id", ValueType::kInt64)});
+  const Schema cons_sc("c", {Column("id", ValueType::kInt64),
+                             Column("only_t", ValueType::kInt64)});
+
+  // `inner_cte` (e.g. a nested CTE added through RegisterAuxRelation) may
+  // expose its own nullable, non-unique `id` / `only_t` that the producer's
+  // properties never mention.
+  for (const bool schema_known : {false, true}) {
+    Memo m;
+    if (schema_known) {
+      m.SetTableSchemas({{"t", tsc}, {"inner_cte", inner_sc}});
+    } else {
+      m.SetTableSchemas({{"t", tsc}});
+    }
+    (void)m.Build({"t"});
+    ASSERT_TRUE(m.RegisterAuxRelation("inner_cte"));
+    ASSERT_TRUE(m.RegisterAuxRelation("c"));
+    LogicalProperties src;
+    src.candidate_keys = {{"t.id"}, {"t.only_t"}};
+    src.not_null_columns = {"t.id", "t.only_t"};
+    src.constant_columns = {"t.only_t"};
+    src.max_1_row = true;
+    const std::vector<std::string> src_rels{"t", "inner_cte"};
+    const std::vector<std::string> cons_rels{"c"};
+
+    const LogicalProperties p = DeriveNodeLogicalProperties(
+        m, cons_rels, Expression{},
+        LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                          .children = {m.EnsureGroup({"t"})},
+                          .table = "c",
+                          .output_schema = cons_sc},
+        {LogicalChildView{.props = &src, .relations = &src_rels}});
+
+    EXPECT_FALSE(p.IsNotNull("c.id")) << schema_known;
+    EXPECT_EQ(p.IsNotNull("c.only_t"), schema_known);
+    EXPECT_EQ(p.IsConstant("c.only_t"), schema_known);
+    EXPECT_EQ(p.candidate_keys.size(), schema_known ? 1U : 0U);
+    EXPECT_TRUE(p.max_1_row) << schema_known;
+  }
+}
+
 TEST(CascadesTest, OuterJoinBindsEqAndKeyToSideFdsFailClosed) {
   Column l_b("b", ValueType::kInt64);
   l_b.SetBool(true);
