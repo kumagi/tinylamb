@@ -1366,6 +1366,52 @@ bool CanShareCompiledPlanGlobally(const TxnCtx& ctx, const Database* database,
   return true;
 }
 
+// True when `compiled` is a single-table full scan over a table with zero
+// indexes (no LSM/search/vector index) and no joins, set-ops, subqueries, or
+// windows whose access path or join order could flip under OOR row-count drift.
+bool IsSingleTableIndexFreeScanPlan(const CompiledPlan& compiled) {
+  if ((compiled.kind != CompiledPlan::Kind::kSelect &&
+       compiled.kind != CompiledPlan::Kind::kGroupedSelect) ||
+      compiled.program == nullptr || !compiled.program->transfers.empty() ||
+      !compiled.program->CanRetain()) {
+    return false;
+  }
+  size_t scan_count = 0;
+  for (const LambOp& n : compiled.program->program.Instructions()) {
+    if (!n.regions.empty() || n.shared_cte != 0) {
+      return false;
+    }
+    switch (n.op) {
+      case HighOp::kScan: {
+        const auto& scan = n.Scan();
+        if (scan == nullptr || scan->table == nullptr || scan->lock_rows ||
+            scan->search_index.has_value() || scan->vector_search.has_value() ||
+            scan->table->IndexCount() != 0 ||
+            scan->table->SearchIndexCount() != 0 ||
+            scan->table->VectorIndexCount() != 0) {
+          return false;
+        }
+        ++scan_count;
+        break;
+      }
+      case HighOp::kFilter:
+      case HighOp::kMap:
+      case HighOp::kAlias:
+      case HighOp::kSlice:
+      case HighOp::kReduce:
+      case HighOp::kDistinct:
+      case HighOp::kUniqueAdjacent:
+      case HighOp::kTopN:
+      case HighOp::kOrder:
+      case HighOp::kIncrementalSort:
+        break;
+      default:
+        return false;
+    }
+  }
+  return scan_count == 1;
+}
+
 void StoreCompiledPlanWithPsp(
     TxnCtx& ctx, const Database* database, const string& fingerprint,
     uint64_t fill_catalog_id, uint64_t fill_epoch,
@@ -1379,6 +1425,7 @@ void StoreCompiledPlanWithPsp(
   const uint64_t opt_bits = compiled->opt_bits;
   const bool share_global = CanShareCompiledPlanGlobally(
       ctx, database, *compiled, allow_global_share);
+  const bool skip_oor_tracking = IsSingleTableIndexFreeScanPlan(*compiled);
   const string meta_key = PlanCacheKeyWithSettings(fingerprint, opt_bits, mem);
   string store_fp = fingerprint;
   bool store_thread_plan = true;
@@ -1447,9 +1494,11 @@ void StoreCompiledPlanWithPsp(
         fresh.table_stats_epochs = fill_stats_epochs;
         fresh.predicates = std::move(psp_preds);
         meta = &psp_reg.Put(meta_key, std::move(fresh));
-        SqlEngine::RecordPlanCacheOorBaseline(meta_key, database,
-                                              fill_catalog_id, fill_epoch,
-                                              fill_stats_epochs, ctx);
+        if (!skip_oor_tracking) {
+          SqlEngine::RecordPlanCacheOorBaseline(meta_key, database,
+                                                fill_catalog_id, fill_epoch,
+                                                fill_stats_epochs, ctx);
+        }
       }
     }
     if (psp_bucket.has_value()) {
@@ -1480,14 +1529,16 @@ void StoreCompiledPlanWithPsp(
     }
   }
   if (store_thread_plan) {
-    if (compiled->immutable_exact_read) {
+    if (!skip_oor_tracking) {
+      if (compiled->immutable_exact_read) {
+        SqlEngine::RecordPlanCacheOorBaseline(
+            PlanCacheKeyWithSettings(fingerprint, opt_bits, mem), database,
+            fill_catalog_id, fill_epoch, fill_stats_epochs, ctx);
+      }
       SqlEngine::RecordPlanCacheOorBaseline(
-          PlanCacheKeyWithSettings(fingerprint, opt_bits, mem), database,
+          PlanCacheKeyWithSettings(store_fp, opt_bits, mem), database,
           fill_catalog_id, fill_epoch, fill_stats_epochs, ctx);
     }
-    SqlEngine::RecordPlanCacheOorBaseline(
-        PlanCacheKeyWithSettings(store_fp, opt_bits, mem), database,
-        fill_catalog_id, fill_epoch, fill_stats_epochs, ctx);
     if (share_global) {
       // Publish the OOR baseline and compiled plan before the shared PSP
       // descriptor so concurrent readers resolving the bucket see the plan.

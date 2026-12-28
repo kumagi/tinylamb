@@ -12047,4 +12047,116 @@ TEST_F(SqlEngineExtraTest,
   }
 }
 
+TEST_F(SqlEngineExtraTest,
+       PlanCacheOorSkipsSingleTableIndexFreeScansButEvictsJoinsAndIndexed) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  context_.reset();
+  database_->SetAutoAnalyzeEnabled(false);
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([&] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx,
+           "CREATE TABLE oor_plain (batch_id INT64, sym INT64, bid INT64)");
+    RunSql(engine_.get(), &ctx,
+           "CREATE TABLE oor_plain2 (sym INT64, weight INT64)");
+    std::string vals;
+    for (int i = 0; i < 128; ++i) {
+      if (i > 0) vals += ", ";
+      vals += "(0, " + std::to_string(i % 8) + ", " + std::to_string(i) + ")";
+    }
+    RunSql(engine_.get(), &ctx, "INSERT INTO oor_plain VALUES " + vals);
+    RunSql(engine_.get(), &ctx,
+           "INSERT INTO oor_plain2 VALUES (0, 1), (1, 2), (2, 3)");
+    RunSql(engine_.get(), &ctx, "ANALYZE oor_plain");
+    RunSql(engine_.get(), &ctx, "ANALYZE oor_plain2");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::string q_agg =
+      "SELECT COUNT(*), SUM(bid) FROM oor_plain WHERE batch_id < 1 AND sym = 0";
+  const std::string q_grp =
+      "SELECT sym, COUNT(*), SUM(bid) FROM oor_plain WHERE batch_id = 0 "
+      "GROUP BY sym";
+  const std::string q_self =
+      "SELECT COUNT(*) FROM oor_plain a JOIN oor_plain b ON a.sym = b.sym "
+      "WHERE a.batch_id >= 0";
+  const std::string q_join =
+      "SELECT COUNT(*) FROM oor_plain a JOIN oor_plain2 b ON a.sym = b.sym "
+      "WHERE a.batch_id >= 0";
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_agg).size(), 1U);
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_grp).size(), 8U);
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_self).size(), 1U);
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_join).size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  const uint64_t warm_rep = PlanCacheStats().replays.load();
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_self).size(), 1U);
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_join).size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(PlanCacheStats().replays.load(), warm_rep + 2U);
+
+  // Large OOR mutation delta on index-free table must not evict single-table
+  // full-scan queries, while still evicting self-join and two-table join plans.
+  database_->RecordTableDmlCommitted("oor_plain", 500, /*is_delete=*/false);
+  const uint64_t inv0 = PlanCacheStats().epoch_invalidations.load();
+  const uint64_t rep0 = PlanCacheStats().replays.load();
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_agg).size(), 1U);
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_grp).size(), 8U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(PlanCacheStats().epoch_invalidations.load(), inv0);
+  EXPECT_EQ(PlanCacheStats().replays.load(), rep0 + 2U);
+
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_self).size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  const uint64_t inv_after_self = PlanCacheStats().epoch_invalidations.load();
+  EXPECT_GT(inv_after_self, inv0);
+
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_join).size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_after_self);
+
+  // Adding an index re-enables OOR eviction for the single-table query.
+  {
+    auto ddl = database_->BeginContext();
+    RunSql(engine_.get(), &ddl, "CREATE INDEX oor_plain_sym ON oor_plain(sym)");
+    RunSql(engine_.get(), &ddl, "ANALYZE oor_plain");
+    ASSERT_SUCCESS(ddl.PreCommit());
+  }
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_agg).size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  const uint64_t inv_idx = PlanCacheStats().epoch_invalidations.load();
+  database_->RecordTableDmlCommitted("oor_plain", 500, /*is_delete=*/false);
+  {
+    auto ro = database_->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(engine_.get(), &ro, q_agg).size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_idx);
+}
+
 }  // namespace tinylamb
