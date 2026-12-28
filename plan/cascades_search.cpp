@@ -193,9 +193,10 @@ std::optional<plan_ir::ColumnId> ResolveScopedOrSyntheticColumnId(
   if (col.schema.empty() && !col.name.empty()) {
     const auto& reg = memo.Columns();
     if (const auto cid = reg.FindColumn("", col.name)) {
-      if (const auto* info = reg.LookupColumn(*cid); info != nullptr &&
-                                                     !info->table_occ.Valid() &&
-                                                     info->qualifier.empty()) {
+      const auto* info = reg.LookupColumn(*cid);
+      if (info != nullptr && !info->table_occ.Valid() &&
+          info->qualifier.empty() &&
+          memo.SyntheticAliasOwner(col.name) != kInvalidGroup) {
         return cid;
       }
     }
@@ -228,10 +229,51 @@ bool NameShadowsTableColumn(const SchemaMap& table_schemas,
   return false;
 }
 
-plan_ir::ColumnMeta InferAggOutputMeta(const LE& e, size_t idx,
-                                       const std::string& name,
-                                       const Memo& memo,
-                                       const StrVec& relations) {
+bool DefinesOutputAliases(LO op) noexcept {
+  return OneOf(op, LO::kAggregation, LO::kProjection, LO::kWindow);
+}
+// `a AS a` over an unqualified input column forwards the child's own alias
+// instead of defining a new one.
+bool IsPassThroughAlias(const NE& t) {
+  return t.expression && IsCol(t.expression) &&
+         ColOf(t.expression).schema.empty() &&
+         IdentifierEquals(t.name, ColOf(t.expression).name);
+}
+
+// Column metadata of source column `cc` within `relations` (kNull type when
+// unknown or ambiguous).
+plan_ir::ColumnMeta InferSourceColumnMeta(const Col& cc, const Memo& memo,
+                                          const StrVec& relations) {
+  if (const auto cid = memo.ResolveColumnId(cc, &relations)) {
+    if (const auto* info = memo.Columns().LookupColumn(*cid);
+        info != nullptr && info->meta.type != VT::kNull) {
+      return info->meta;
+    }
+  }
+  if (!cc.schema.empty()) {
+    const Column* col = FindCol(memo.GetTableSchemas(), cc.schema, cc.name);
+    return col != nullptr ? plan_ir::ColumnMeta::FromColumn(*col)
+                          : plan_ir::ColumnMeta{};
+  }
+  const Column* hit = nullptr;
+  for (const std::string& r : relations) {
+    if (const Column* col = FindCol(memo.GetTableSchemas(), r, cc.name)) {
+      if (hit != nullptr) {
+        return {};
+      }
+      hit = col;
+    }
+  }
+  return hit != nullptr ? plan_ir::ColumnMeta::FromColumn(*hit)
+                        : plan_ir::ColumnMeta{};
+}
+
+// Metadata of the output alias `name` (`e.target_list[idx]`) of a
+// kAggregation / kProjection / kWindow expression (kNull type when unknown).
+plan_ir::ColumnMeta InferOutputAliasMeta(const LE& e, size_t idx,
+                                         const std::string& name,
+                                         const Memo& memo,
+                                         const StrVec& relations) {
   if (idx < e.output_schema.ColumnCount()) {
     const Column& oc = e.output_schema.GetColumn(idx);
     if (IdentifierEquals(oc.Name().name, name) && oc.Type() != VT::kNull) {
@@ -243,6 +285,11 @@ plan_ir::ColumnMeta InferAggOutputMeta(const LE& e, size_t idx,
     if (IdentifierEquals(oc.Name().name, name) && oc.Type() != VT::kNull) {
       return plan_ir::ColumnMeta::FromColumn(oc);
     }
+  }
+  if (idx < e.target_list.size() && e.target_list[idx].expression &&
+      IsCol(e.target_list[idx].expression)) {
+    return InferSourceColumnMeta(ColOf(e.target_list[idx].expression), memo,
+                                 relations);
   }
   if (idx < e.target_list.size() && e.target_list[idx].expression &&
       e.target_list[idx].expression->Type() == TT::kAggregateExp) {
@@ -273,35 +320,7 @@ plan_ir::ColumnMeta InferAggOutputMeta(const LE& e, size_t idx,
       case AggregationType::kMax:
       case AggregationType::kAnyValue:
         if (ae.Child() && IsCol(ae.Child())) {
-          const Col& cc = ColOf(ae.Child());
-          if (const auto cid = memo.ResolveColumnId(cc, &relations)) {
-            if (const auto* info = memo.Columns().LookupColumn(*cid);
-                info != nullptr && info->meta.type != VT::kNull) {
-              return info->meta;
-            }
-          }
-          if (!cc.schema.empty()) {
-            if (const Column* col =
-                    FindCol(memo.GetTableSchemas(), cc.schema, cc.name)) {
-              return plan_ir::ColumnMeta::FromColumn(*col);
-            }
-          } else {
-            const Column* hit = nullptr;
-            bool ambiguous = false;
-            for (const std::string& r : relations) {
-              if (const Column* col =
-                      FindCol(memo.GetTableSchemas(), r, cc.name)) {
-                if (hit != nullptr) {
-                  ambiguous = true;
-                  break;
-                }
-                hit = col;
-              }
-            }
-            if (hit != nullptr && !ambiguous) {
-              return plan_ir::ColumnMeta::FromColumn(*hit);
-            }
-          }
+          return InferSourceColumnMeta(ColOf(ae.Child()), memo, relations);
         }
         break;
       default:
@@ -315,14 +334,15 @@ plan_ir::ColumnMeta InferAggOutputMeta(const LE& e, size_t idx,
 // explicitly proven `und:ci`, `kBinary` when explicitly proven non-`und:ci`,
 // and `std::nullopt` when unknown or ambiguous (callers fail closed).
 // Checks base table schemas first, then the group's own logical output schemas
-// / kAggregation outputs, then unambiguous synthetic ColumnRegistry metadata,
-// and finally `plan_sc` (setting `*used_plan_sc = true` only on that last
+// / kAggregation, kProjection, and kWindow output aliases (following aliased
+// source columns into the child group), then unambiguous synthetic
+// ColumnRegistry metadata (never for an alias the group itself defines), and
+// finally `plan_sc` (setting `*used_plan_sc = true` only on that last
 // fallback).
-std::optional<Collation> ResolveFdColCollation(const Memo& memo,
-                                               const Group& grp,
-                                               const Schema* plan_sc,
-                                               const std::string& name,
-                                               bool* used_plan_sc = nullptr) {
+std::optional<Collation> ResolveFdColCollation(  // NOLINT(misc-no-recursion)
+    const Memo& memo, const Group& grp, const Schema* plan_sc,
+    const std::string& name, bool* used_plan_sc = nullptr,
+    size_t alias_depth = 0) {
   constexpr uint8_t kCiByte = static_cast<uint8_t>(Collation::kCaseInsensitive);
   const auto from_col = [&](const Column* c) -> std::optional<Collation> {
     if (c == nullptr || c->Type() == VT::kNull) {
@@ -363,7 +383,7 @@ std::optional<Collation> ResolveFdColCollation(const Memo& memo,
       return from_col(hit);
     }
   }
-  bool matched_agg_alias = false;
+  bool matched_alias = false;
   const Group* cur = &grp;
   for (size_t depth = 0; cur != nullptr && depth < 4; ++depth) {
     const Group* next = nullptr;
@@ -389,24 +409,36 @@ std::optional<Collation> ResolveFdColCollation(const Memo& memo,
                                                 : Collation::kBinary;
         }
       }
-      if (e.operation == LO::kAggregation) {
+      if (DefinesOutputAliases(e.operation)) {
         for (size_t ti = 0; ti < e.target_list.size(); ++ti) {
-          if (IdentifierEquals(e.target_list[ti].name, name) &&
-              !(e.target_list[ti].expression &&
-                IsCol(e.target_list[ti].expression))) {
-            matched_agg_alias = true;
-            const plan_ir::ColumnMeta meta =
-                InferAggOutputMeta(e, ti, name, memo, cur->relations);
-            if (meta.type != VT::kNull) {
-              return meta.collation == kCiByte ? Collation::kCaseInsensitive
-                                               : Collation::kBinary;
+          const NE& t = e.target_list[ti];
+          if (!IdentifierEquals(t.name, name) || IsPassThroughAlias(t)) {
+            continue;
+          }
+          matched_alias = true;
+          const plan_ir::ColumnMeta meta =
+              InferOutputAliasMeta(e, ti, name, memo, cur->relations);
+          if (meta.type != VT::kNull) {
+            return meta.collation == kCiByte ? Collation::kCaseInsensitive
+                                             : Collation::kBinary;
+          }
+          if (t.expression && IsCol(t.expression) && alias_depth < 4 &&
+              e.children.size() == 1 && e.children[0] < memo.GroupCount()) {
+            const GroupId cg = memo.FindGroup(e.children[0]);
+            if (cg != cur->id) {
+              if (const auto src = ResolveFdColCollation(
+                      memo, memo.Get(cg), /*plan_sc=*/nullptr,
+                      ColOf(t.expression).ToString(), /*used_plan_sc=*/nullptr,
+                      alias_depth + 1)) {
+                return src;
+              }
             }
           }
         }
       }
       if (next == nullptr &&
           OneOf(e.operation, LO::kProjection, LO::kSelection, LO::kLimit,
-                LO::kSort, LO::kTopN) &&
+                LO::kSort, LO::kTopN, LO::kWindow) &&
           e.children.size() == 1 && e.children[0] < memo.GroupCount()) {
         const GroupId cg = memo.FindGroup(e.children[0]);
         if (cg != cur->id) {
@@ -414,12 +446,12 @@ std::optional<Collation> ResolveFdColCollation(const Memo& memo,
         }
       }
     }
-    if (matched_agg_alias) {
+    if (matched_alias) {
       break;
     }
     cur = next;
   }
-  if (!matched_agg_alias) {
+  if (!matched_alias) {
     const auto& reg = memo.Columns();
     if (const auto cid = reg.FindColumn("", name)) {
       if (const auto* info = reg.LookupColumn(*cid);
@@ -1956,13 +1988,11 @@ namespace {
 
 template <typename ExprAtFn, typename ChildCountFn, typename ChildAtFn,
           typename CteProducerAtFn>
-bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
-                                 const Expr& filter, size_t first_expr,
-                                 size_t expr_count, bool rebuild,
-                                 ExprAtFn&& expr_at, ChildCountFn&& child_count,
-                                 ChildAtFn&& child_at,
-                                 CteProducerAtFn&& cte_producer_at,
-                                 LogicalProperties& props) {
+bool AccumulateLogicalProperties(
+    const Memo& ctx_memo, GroupId self_group, const StrVec& relations,
+    const Expr& filter, size_t first_expr, size_t expr_count, bool rebuild,
+    ExprAtFn&& expr_at, ChildCountFn&& child_count, ChildAtFn&& child_at,
+    CteProducerAtFn&& cte_producer_at, LogicalProperties& props) {
   const auto& table_schemas = ctx_memo.GetTableSchemas();
   const auto& table_unique_keys = ctx_memo.GetTableUniqueKeys();
   const auto& column_registry = ctx_memo.Columns();
@@ -2247,6 +2277,13 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
     }
     (void)PushUnique(props.equivalence_classes, seen_ec, std::move(s), 2);
     changed = true;
+  };
+  // True when `name` is an ambiguous synthetic alias or one owned by another
+  // group, so it must not name this group's output properties.
+  const auto foreign_alias = [&](const std::string& name) {
+    const auto owner = ctx_memo.SyntheticAliasOwner(name);
+    return owner.has_value() &&
+           (*owner == kInvalidGroup || *owner != self_group);
   };
   const auto push_ck = [&](StrSet s) {
     if (PushUnique(props.candidate_keys, seen_ck, std::move(s), 1)) {
@@ -2971,7 +3008,8 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
               if (key_aliased &&
                   (out_name.find('.') != std::string::npos ||
                    NameShadowsTableColumn(table_schemas, column_registry,
-                                          out_name))) {
+                                          out_name) ||
+                   foreign_alias(out_name))) {
                 emit_key_ok = false;
               }
             }
@@ -3023,7 +3061,7 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
                   continue;
                 }
                 const plan_ir::ColumnMeta meta =
-                    InferAggOutputMeta(e, ti, t.name, ctx_memo, relations);
+                    InferOutputAliasMeta(e, ti, t.name, ctx_memo, relations);
                 if (meta.type == VT::kNull || meta.collation == kCiByte) {
                   dep_ci.insert(t.name);
                 } else {
@@ -3823,7 +3861,8 @@ LogicalProperties DeriveNodeLogicalProperties(
     const LE& expr, const std::vector<LogicalChildView>& children) {
   LogicalProperties props;
   (void)AccumulateLogicalProperties(
-      ctx_memo, relations, filter, /*first_expr=*/0, /*expr_count=*/1,
+      ctx_memo, /*self_group=*/kInvalidGroup, relations, filter,
+      /*first_expr=*/0, /*expr_count=*/1,
       /*rebuild=*/true, [&](size_t) -> const LE& { return expr; },
       [&](const LE&) -> size_t { return children.size(); },
       [&](const LE&, size_t ci) -> LogicalChildView {
@@ -3833,7 +3872,149 @@ LogicalProperties DeriveNodeLogicalProperties(
   return props;
 }
 
+std::optional<GroupId> Memo::SyntheticAliasOwner(std::string_view name) const {
+  const auto it = synthetic_alias_owner_.find(AsciiToLower(name));
+  if (it == synthetic_alias_owner_.end()) {
+    return std::nullopt;
+  }
+  return it->second < groups_.size() ? FindGroup(it->second) : kInvalidGroup;
+}
+
+// Claims every bare output alias defined by `group`'s kAggregation,
+// kProjection, and kWindow expressions from `first_expr` on. The first owner of
+// a kAggregation alias gets a synthetic ColumnId (idempotent across rebuilds)
+// so `k -> agg_alias` FDs and ungrouped scalar constants carry ColumnIds for
+// OrderDfsa without shadowing base columns; kProjection / kWindow aliases only
+// use an id that is already registered. A second owner makes the alias
+// ambiguous for good, so no group can bind another group's ColumnId.
+void Memo::ClaimSyntheticAliases(GroupId group, size_t first_expr) {
+  const Group& grp = groups_[group];
+  for (size_t i = first_expr; i < grp.expressions.size(); ++i) {
+    const LE& e = grp.expressions[i];
+    if (!DefinesOutputAliases(e.operation) || e.target_list.empty()) {
+      continue;
+    }
+    std::unordered_map<std::string, size_t> out_counts;
+    out_counts.reserve(e.target_list.size());
+    for (const NE& t : e.target_list) {
+      if (!t.name.empty()) {
+        ++out_counts[AsciiToLower(t.name)];
+      } else if (t.expression && IsCol(t.expression)) {
+        ++out_counts[AsciiToLower(ColOf(t.expression).name)];
+      }
+    }
+    for (size_t ti = 0; ti < e.target_list.size(); ++ti) {
+      const NE& t = e.target_list[ti];
+      if (t.name.empty() || t.name.find('.') != std::string::npos ||
+          IsPassThroughAlias(t)) {
+        continue;
+      }
+      const std::string low = AsciiToLower(t.name);
+      const auto owner_it = synthetic_alias_owner_.find(low);
+      const bool owned = owner_it != synthetic_alias_owner_.end();
+      if (owned && owner_it->second == kInvalidGroup) {
+        continue;
+      }
+      if (NameShadowsTableColumn(table_schemas_, column_registry_, t.name)) {
+        continue;
+      }
+      const bool duplicate = out_counts[low] != 1;
+      const GroupId prev_owner =
+          owned ? FindGroupCompress(owner_it->second) : group;
+      const bool has_id = column_registry_.FindColumn("", t.name).has_value();
+      if (prev_owner != group || duplicate) {
+        // Allocate a separate synthetic entry so `bare_col_to_id_` turns
+        // ambiguous, and drop the previous owner's stale ColumnId everywhere.
+        synthetic_alias_owner_[low] = kInvalidGroup;
+        if (has_id) {
+          (void)column_registry_.RegisterSynthetic(
+              t.name, "",
+              InferOutputAliasMeta(e, ti, t.name, *this, grp.relations));
+        }
+        if (owned) {
+          InvalidateSyntheticAliasOwner(prev_owner);
+        }
+        continue;
+      }
+      if (!has_id) {
+        bool ambiguous = false;
+        for (size_t ci = 0; ci < column_registry_.ColumnCount(); ++ci) {
+          const auto* info = column_registry_.LookupColumn(
+              plan_ir::ColumnId{static_cast<uint32_t>(ci)});
+          if (info != nullptr && !info->table_occ.Valid() &&
+              info->qualifier.empty() && IdentifierEquals(info->name, t.name)) {
+            ambiguous = true;
+            break;
+          }
+        }
+        if (ambiguous) {
+          synthetic_alias_owner_[low] = kInvalidGroup;
+          continue;
+        }
+        if (e.operation == LO::kAggregation) {
+          (void)column_registry_.RegisterSynthetic(
+              t.name, "",
+              InferOutputAliasMeta(e, ti, t.name, *this, grp.relations));
+        }
+      }
+      synthetic_alias_owner_[low] = group;
+    }
+  }
+}
+
+// `owner`'s alias became ambiguous: its properties, and those of every group
+// that transitively derives from them, may still carry the stale ColumnId.
+// Bumps `revision_` / `merge_epoch` so order contexts keyed on them rebuild,
+// reports the groups as invalidated so the search drops cached plans and
+// re-queues tasks holding the old epoch, and schedules the re-derivation.
+void Memo::InvalidateSyntheticAliasOwner(GroupId owner) {
+  std::vector<GroupId> stale{owner};
+  std::unordered_set<GroupId> seen{owner};
+  for (size_t i = 0; i < stale.size(); ++i) {
+    Group& grp = groups_[stale[i]];
+    grp.logical_properties_stale = true;
+    ++grp.merge_epoch;
+    for (GroupId raw_dep : grp.logical_property_dependents) {
+      if (raw_dep >= groups_.size()) {
+        continue;
+      }
+      const GroupId dep = FindGroupCompress(raw_dep);
+      if (seen.insert(dep).second) {
+        stale.push_back(dep);
+      }
+    }
+  }
+  ++revision_;
+  invalidated_groups_.insert(invalidated_groups_.end(), stale.begin(),
+                             stale.end());
+  alias_rederive_queue_.insert(alias_rederive_queue_.end(), stale.begin(),
+                               stale.end());
+}
+
 void Memo::DeriveLogicalProperties(GroupId group) {
+  DeriveGroupProperties(group);
+  // Re-derive groups invalidated by alias collisions once no derivation is on
+  // the stack, so readers without EnsureLogicalProperties() never see them
+  // stale. Every alias turns ambiguous at most once, so the queue drains.
+  if (draining_alias_rederive_ || !logical_prop_in_progress_.empty() ||
+      alias_rederive_queue_.empty()) {
+    return;
+  }
+  struct DrainGuard {
+    bool& draining;
+    std::vector<GroupId>& queue;
+    ~DrainGuard() {
+      draining = false;
+      queue.clear();
+    }
+  } guard{draining_alias_rederive_, alias_rederive_queue_};
+  draining_alias_rederive_ = true;
+  for (size_t i = 0; i < alias_rederive_queue_.size(); ++i) {
+    EnsureLogicalProperties(alias_rederive_queue_[i]);
+  }
+}
+
+void Memo::DeriveGroupProperties(GroupId group) {
   if (group >= groups_.size()) {
     return;
   }
@@ -3883,6 +4064,16 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     }
     return found;
   };
+  // Claim aliases before reading any child: a collision may invalidate a
+  // descendant whose properties are about to be consumed.
+  {
+    const Group& cg = groups_[group];
+    const auto& cnt = cg.logical_properties_expression_count;
+    ClaimSyntheticAliases(group, (!cnt || *cnt > cg.expressions.size() ||
+                                  cg.logical_properties_stale)
+                                     ? 0
+                                     : *cnt);
+  }
   // Resolve stale children and unique non-recursive CTE producers BEFORE
   // clearing `logical_properties_stale` or starting derivation (skipping any
   // group already on the active stack so cycles never overflow).
@@ -3928,94 +4119,12 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   // Clear stale flag before deriving so any re-entrant invalidation flips it
   // back to true instead of being overwritten at exit.
   grp.logical_properties_stale = false;
-  // Register unambiguous, non-shadowing kAggregation output aliases in this
-  // Memo's per-Memo ColumnRegistry once (idempotent across rebuilds) so
-  // `k -> agg_alias` FDs and ungrouped scalar constants carry ColumnIds for
-  // OrderDfsa without mutating global state or shadowing base columns.
   const size_t first = rebuild ? 0 : *prev_cnt;
-  for (size_t i = first; i < grp.expressions.size(); ++i) {
-    const LE& e = grp.expressions[i];
-    if (e.operation != LO::kAggregation || e.target_list.empty()) {
-      continue;
-    }
-    std::unordered_map<std::string, size_t> out_counts;
-    out_counts.reserve(e.target_list.size());
-    for (const NE& t : e.target_list) {
-      if (!t.name.empty()) {
-        ++out_counts[AsciiToLower(t.name)];
-      } else if (t.expression && IsCol(t.expression)) {
-        ++out_counts[AsciiToLower(ColOf(t.expression).name)];
-      }
-    }
-    for (size_t ti = 0; ti < e.target_list.size(); ++ti) {
-      const NE& t = e.target_list[ti];
-      if (t.name.empty() || t.name.find('.') != std::string::npos ||
-          (t.expression && IsCol(t.expression))) {
-        continue;
-      }
-      const std::string low = AsciiToLower(t.name);
-      if (out_counts[low] != 1 ||
-          NameShadowsTableColumn(table_schemas_, column_registry_, t.name)) {
-        continue;
-      }
-      if (auto owner_it = synthetic_agg_alias_owner_.find(low);
-          owner_it != synthetic_agg_alias_owner_.end()) {
-        if (owner_it->second == kInvalidGroup) {
-          continue;
-        }
-        const GroupId prev_owner = owner_it->second < groups_.size()
-                                       ? FindGroupCompress(owner_it->second)
-                                       : kInvalidGroup;
-        owner_it->second = prev_owner;
-        if (prev_owner == group) {
-          continue;
-        }
-        // A distinct kAggregation group claims the same bare alias: allocate a
-        // separate synthetic entry so ColumnRegistry transitions
-        // `bare_col_to_id_` to ambiguous (fail-closed) and invalidate the prior
-        // owner so it drops any stale synthetic ColumnId on next derivation.
-        owner_it->second = kInvalidGroup;
-        (void)column_registry_.RegisterSynthetic(
-            t.name, "",
-            InferAggOutputMeta(e, ti, t.name, *this, grp.relations));
-        if (prev_owner != kInvalidGroup) {
-          groups_[prev_owner].logical_properties_stale = true;
-          InvalidateLogicalPropertyDependents(prev_owner);
-        }
-        continue;
-      }
-      if (const auto existing = column_registry_.FindColumn("", t.name)) {
-        const auto* info = column_registry_.LookupColumn(*existing);
-        if (info != nullptr && !info->table_occ.Valid() &&
-            info->qualifier.empty()) {
-          synthetic_agg_alias_owner_.emplace(low, group);
-        }
-        continue;
-      }
-      bool exists_synthetic = false;
-      for (size_t ci = 0; ci < column_registry_.ColumnCount(); ++ci) {
-        const auto* info = column_registry_.LookupColumn(
-            plan_ir::ColumnId{static_cast<uint32_t>(ci)});
-        if (info != nullptr && !info->table_occ.Valid() &&
-            info->qualifier.empty() && IdentifierEquals(info->name, t.name)) {
-          exists_synthetic = true;
-          break;
-        }
-      }
-      if (exists_synthetic) {
-        synthetic_agg_alias_owner_.emplace(low, kInvalidGroup);
-        continue;
-      }
-      (void)column_registry_.RegisterSynthetic(
-          t.name, "", InferAggOutputMeta(e, ti, t.name, *this, grp.relations));
-      synthetic_agg_alias_owner_.emplace(low, group);
-    }
-  }
   LogicalProperties prev_props =
       rebuild ? std::exchange(props, LogicalProperties{}) : LogicalProperties{};
   const bool inc_changed = AccumulateLogicalProperties(
-      *this, grp.relations, grp.filter, first, grp.expressions.size(), rebuild,
-      [&](size_t i) -> const LE& { return grp.expressions[i]; },
+      *this, group, grp.relations, grp.filter, first, grp.expressions.size(),
+      rebuild, [&](size_t i) -> const LE& { return grp.expressions[i]; },
       [](const LE& e) -> size_t { return e.children.size(); },
       [&](const LE& e, size_t ci) -> LogicalChildView {
         const GroupId raw = e.children[ci];
