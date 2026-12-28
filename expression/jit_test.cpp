@@ -30140,4 +30140,159 @@ TEST(JitTest, GroupedAggSoaSparseTouchedAndStats) {
                   "\"tier\":\"D\"");
 }
 
+TEST(JitTest, GroupedAggSoaTinyNdvLanePrivateAndExactParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  const JitGroupAggSpec specs[] = {
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kCountExpr, .nullable = true, .needs_count = true},
+      {.kind = Agg::kSumInt64,
+       .meta_kind_byte = 1,
+       .nullable = true,
+       .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+      {.kind = Agg::kMinInt64,
+       .meta_kind_byte = 1,
+       .nullable = true,
+       .needs_count = true},
+      {.kind = Agg::kMaxDouble,
+       .meta_kind_byte = 4,
+       .nullable = true,
+       .needs_count = true},
+  };
+
+  auto check_case = [&](size_t num_groups, int pattern) {
+    auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k);
+    const AggStateLayout& layout = k->AggLayout();
+    constexpr size_t kRows = 2500;
+
+    std::vector<uint32_t> gids(kRows, 0);
+    std::vector<int64_t> c_vals(kRows, 0), s_i64(kRows, 0), mn_i64(kRows, 0);
+    std::vector<double> s_f64(kRows, 0.0), mx_f64(kRows, 0.0);
+    std::vector<uint64_t> nulls((kRows + 63U) / 64U, 0);
+
+    for (size_t i = 0; i < kRows; ++i) {
+      if (pattern == 0) {
+        gids[i] = 0;  // All identical consecutive gid (max store-forwarding).
+      } else if (pattern == 1) {
+        gids[i] = static_cast<uint32_t>((i / 4U) % num_groups);  // 4x runs.
+      } else {
+        gids[i] = static_cast<uint32_t>(i % num_groups);
+      }
+      if (i % 11U == 0U) nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+      c_vals[i] = static_cast<int64_t>(i);
+      s_i64[i] = static_cast<int64_t>(i % 113U) - 56;
+      mn_i64[i] = 10000 - static_cast<int64_t>(i % 3001U);
+      switch (i % 6U) {
+        case 0:
+          s_f64[i] = 1e16;
+          break;
+        case 1:
+          s_f64[i] = 1.0;
+          break;
+        case 2:
+          s_f64[i] = -1e16;
+          break;
+        case 3:
+          s_f64[i] = std::numeric_limits<double>::denorm_min();
+          break;
+        case 4:
+          s_f64[i] = -0.0;
+          break;
+        default:
+          s_f64[i] = 0.25;
+          break;
+      }
+      // Exercise -0.0 vs +0.0 first-seen tie order on kMaxDouble.
+      mx_f64[i] = (i % 5U == 0U) ? -0.0 : ((i % 5U == 1U) ? 0.0 : -1.0);
+    }
+
+    const int64_t* cv[] = {
+        nullptr,       c_vals.data(),
+        s_i64.data(),  reinterpret_cast<const int64_t*>(s_f64.data()),
+        mn_i64.data(), reinterpret_cast<const int64_t*>(mx_f64.data())};
+    const uint64_t* cn[] = {nullptr,      nulls.data(), nulls.data(),
+                            nulls.data(), nulls.data(), nulls.data()};
+
+    AggStateBuf state(layout, num_groups);
+    AggStateBuf ref(layout, num_groups);
+    std::vector<std::unique_ptr<ExactF64Sum>> act_ex(num_groups),
+        ref_ex(num_groups);
+    for (size_t g = 0; g < num_groups; ++g) {
+      act_ex[g] = std::make_unique<ExactF64Sum>();
+      ref_ex[g] = std::make_unique<ExactF64Sum>();
+      state.SetExact(g, 3, act_ex[g].get());
+      ref.SetExact(g, 3, ref_ex[g].get());
+    }
+    const size_t sb_bytes =
+        num_groups * static_cast<size_t>(layout.record_bytes);
+    ASSERT_EQ(k->RunGroupedAggStage({
+                  .gids = gids.data(),
+                  .col_vals = cv,
+                  .col_nulls = cn,
+                  .state_buf = state.data(),
+                  .state_bytes = sb_bytes,
+                  .count = kRows,
+              }),
+              kRows)
+        << "G=" << num_groups << " pat=" << pattern;
+
+    // Compare bit-exact against Tier D reference kernel.
+    const ScopedEnvVar tier_d("TINYLAMB_JIT_TIER", "d");
+    auto k_ref = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k_ref);
+    ASSERT_EQ(k_ref->RunGroupedAggStage({
+                  .gids = gids.data(),
+                  .col_vals = cv,
+                  .col_nulls = cn,
+                  .state_buf = ref.data(),
+                  .state_bytes = sb_bytes,
+                  .count = kRows,
+              }),
+              kRows)
+        << "G=" << num_groups << " pat=" << pattern;
+
+    for (size_t g = 0; g < num_groups; ++g) {
+      for (size_t a = 0; a < 6U; ++a) {
+        EXPECT_EQ(state.Count(g, a), ref.Count(g, a))
+            << "G=" << num_groups << " pat=" << pattern << " g=" << g
+            << " a=" << a;
+      }
+      if (ref.Count(g, 2) > 0) {
+        EXPECT_EQ(state.IntTotal(g, 2), ref.IntTotal(g, 2));
+        EXPECT_EQ(AggStateLayout::LoadI64(state.Group(g),
+                                          layout.fields[4].value_offset),
+                  AggStateLayout::LoadI64(ref.Group(g),
+                                          layout.fields[4].value_offset));
+      }
+      std::string a_s, r_s;
+      act_ex[g]->Append(&a_s);
+      ref_ex[g]->Append(&r_s);
+      EXPECT_EQ(a_s, r_s) << "G=" << num_groups << " pat=" << pattern
+                          << " g=" << g;
+      if (ref.Count(g, 5) > 0) {
+        EXPECT_EQ(AggStateLayout::LoadI64(state.Group(g),
+                                          layout.fields[5].value_offset),
+                  AggStateLayout::LoadI64(ref.Group(g),
+                                          layout.fields[5].value_offset))
+            << "max double sign mismatch G=" << num_groups << " g=" << g;
+      }
+    }
+  };
+
+  for (const size_t g :
+       {size_t{1}, size_t{2}, size_t{4}, size_t{8}, size_t{16}}) {
+    check_case(g, 0);
+    check_case(g, 1);
+    check_case(g, 2);
+  }
+}
+
 }  // namespace tinylamb

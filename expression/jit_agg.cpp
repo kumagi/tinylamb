@@ -604,15 +604,38 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
   // For `num_groups > kSoaSparseMinGroups` (K16), track distinct touched gids
   // in `touched_meta` so Phase 1 and Phase 3 only touch active groups instead
   // of all `0..num_groups` every tile.
+  // For tiny NDV (`1 <= G <= kSoaSparseMinGroups`, L9), replicate slots
+  // updated by a width-W SIMD `soa.v` loop across 2 independent banks to break
+  // back-to-back store-to-load forwarding stalls on repeated gids with
+  // compile-time constant bank offsets (zero extra registers in scalar loops,
+  // keeping `ExactF64Sum` limbs bit-exact and `inline_sum` / FP extremes on
+  // lane 0).
   using Impl = JitInt64Kernels::Impl;
+  const bool hoist_col_ptrs = sl.col_ptrs <= 3U;
+  const bool hoist_vec_all =
+      hoist_col_ptrs && sl.num_inl == 0U && sl.num_k5b > 0U;
+  auto slot_is_laned = [&](size_t a) {
+    if (slots[a].inline_sum || AggStateLayout::IsDoubleExtreme(specs[a].kind)) {
+      return false;
+    }
+    return hoist_vec_all || slots[a].window_sum;
+  };
+  bool any_laned = false;
+  for (size_t a = 0; a < specs.size(); ++a) any_laned |= slot_is_laned(a);
+  size_t soa_lanes = 1U;
+  if (!sparse_touched && any_laned && W >= 2U &&
+      sl.stride * Impl::kSoaSparseMinGroups * 2U <= Impl::kSoaScratchWords) {
+    soa_lanes = 2U;
+  }
+  const uint32_t group_stride_bytes =
+      static_cast<uint32_t>(sl.stride * soa_lanes * 8U);
   const SsaValueId num_groups = b.DescLoad(env.desc, 3U * 8U, SsaType::I64());
   const SsaValueId soa_buf =
       b.DescLoad(env.desc, 4U * 8U, SsaType::Ptr(env.dom_scr));
   auto scratch_of = [&](SsaValueId g) {
-    return b.Gep(soa_buf, g, static_cast<uint32_t>(sl.stride * 8U));
+    return b.Gep(soa_buf, g, group_stride_bytes);
   };
-  auto zero_and_seed_group = [&](SsaValueId g) {
-    const SsaValueId p = scratch_of(g);
+  auto zero_words = [&](SsaValueId p) {
     for (size_t w = 0; w < sl.stride;) {
       const size_t n = std::min<size_t>(W, std::bit_floor(sl.stride - w));
       b.StoreAt(p, b.ConstI64(static_cast<int64_t>(w)),
@@ -620,6 +643,10 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
                 alignof(int64_t));
       w += n;
     }
+  };
+  auto seed_inline_sums = [&](SsaValueId g) {
+    if (sl.num_inl == 0U) return;
+    const SsaValueId p = scratch_of(g);
     const SsaAggRecord rec{
         b, layout,
         b.Gep(env.state_buf, g, static_cast<uint32_t>(layout.record_bytes))};
@@ -636,6 +663,10 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
                    rec.Load64(f.value_offset)),
           8);
     }
+  };
+  auto zero_and_seed_group = [&](SsaValueId g) {
+    zero_words(scratch_of(g));
+    seed_inline_sums(g);
   };
   SsaValueId cm_end = num_groups;
   if (sparse_touched) {
@@ -673,6 +704,18 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
     b.BeginElse(ft_if, std::array{b.Add(tlp.carried[0], b.ConstI64(1))});
     const SsaValueId next_tc = b.EndIf(ft_if, std::array{tlp.carried[0]})[0];
     cm_end = b.EndLoop(tlp, std::array{next_tc})[0];
+  } else if (soa_lanes > 1U) {
+    auto zlp = b.BeginLoop(SsaRegionKind::kLoopVec, "soa.z", b.ConstI64(0),
+                           num_groups, {}, 1);
+    const SsaValueId gbase = scratch_of(zlp.iv);
+    for (size_t l = 0; l < soa_lanes; ++l) {
+      zero_words(
+          l == 0U ? gbase
+                  : b.Gep(gbase,
+                          b.ConstI64(static_cast<int64_t>(l * sl.stride)), 8));
+    }
+    seed_inline_sums(zlp.iv);
+    b.EndLoop(zlp, {});
   } else {
     auto zlp = b.BeginLoop(SsaRegionKind::kLoopVec, "soa.z", b.ConstI64(0),
                            num_groups, {}, 1);
@@ -682,7 +725,6 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
 
   // Phase 2: accumulate into `soa_buf`.
   SsaAggColumns cols{b, env.desc, env.dom_in, specs};
-  const bool hoist_col_ptrs = sl.col_ptrs <= 3U;
   const bool folded_offset = hoist_col_ptrs && !sl.any_nullable;
   vector<SsaValueId> w0(specs.size(), kInvalidSsaValue);
   if (hoist_col_ptrs) {
@@ -734,7 +776,7 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
     return x;
   };
 
-  auto commit_lane = [&](size_t a, const Lanes& x, uint8_t k,
+  auto commit_lane = [&](size_t a, const Lanes& x, uint8_t k, size_t lane,
                          SsaValueId group) {
     auto extract = [&](SsaValueId v) -> SsaValueId {
       if (v == kInvalidSsaValue) return kInvalidSsaValue;
@@ -743,8 +785,11 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
     };
     const SoaAggSlot& slot = slots[a];
     const Agg kind = specs[a].kind;
+    const size_t lane_off = slot_is_laned(a) ? lane * sl.stride : 0U;
     auto word_ptr = [&](size_t off) {
-      return b.Gep(group, b.ConstI64(static_cast<int64_t>(slot.off + off)), 8);
+      return b.Gep(group,
+                   b.ConstI64(static_cast<int64_t>(lane_off + slot.off + off)),
+                   8);
     };
     auto bump = [&](size_t off, SsaValueId d) {
       const SsaValueId p = word_ptr(off);
@@ -815,13 +860,14 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
       x.reserve(batch.size());
       for (const size_t a : batch) x.push_back(read_lanes(a, width, row));
       for (uint8_t k = 0; k < width; ++k) {
+        const size_t lane = width == 1U ? 0U : (size_t{k} & (soa_lanes - 1U));
         const SsaValueId group =
             single_grp != kInvalidSsaValue
                 ? single_grp
                 : scratch_of(b.ZExt(b.ExtractLane(gid, k, SsaType::U32()),
                                     SsaType::I64()));
         for (size_t i = 0; i < batch.size(); ++i) {
-          commit_lane(batch[i], x[i], k, group);
+          commit_lane(batch[i], x[i], k, lane, group);
         }
       }
     }
@@ -922,19 +968,25 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
           const SsaType ty = b.Program().insts[v].type;
           return ty.IsVector() ? b.ExtractLane(v, k, ty.Scalar()) : v;
         };
-        const uint32_t stride_bytes = static_cast<uint32_t>(sl.stride * 8U);
         const SsaValueId single_base =
-            width == 1U
-                ? b.Gep(col_soa, b.ZExt(gid, SsaType::I64()), stride_bytes)
-                : kInvalidSsaValue;
+            width == 1U ? b.Gep(col_soa, b.ZExt(gid, SsaType::I64()),
+                                group_stride_bytes)
+                        : kInvalidSsaValue;
         for (uint8_t k = 0; k < width; ++k) {
-          const SsaValueId base =
+          const size_t lane = width == 1U ? 0U : (size_t{k} & (soa_lanes - 1U));
+          const SsaValueId gbase =
               single_base != kInvalidSsaValue
                   ? single_base
                   : b.Gep(col_soa,
                           b.ZExt(b.ExtractLane(gid, k, SsaType::U32()),
                                  SsaType::I64()),
-                          stride_bytes);
+                          group_stride_bytes);
+          const SsaValueId base =
+              lane == 0U
+                  ? gbase
+                  : b.Gep(gbase,
+                          b.ConstI64(static_cast<int64_t>(lane * sl.stride)),
+                          8);
           auto bump = [&](size_t woff, SsaValueId d) {
             const SsaValueId p =
                 woff == 0U
@@ -978,6 +1030,39 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
       emit_homog_k5b_loop(k5b_nn_aggs, /*has_nulls=*/false, "soa.k5b.d");
     } else {
       for (const size_t a : k5b_nn_aggs) rem_chunks.push_back({a});
+    }
+    if (!sparse_touched) {
+      // Horizontally pack non-K5b, non-inline_sum aggregates across K5b
+      // boundaries so tiny-NDV kernels do fewer passes over `gids[]`, and keep
+      // `inline_sum` isolated so sibling aggregates stay on the width-W loop.
+      vector<vector<size_t>> packed;
+      vector<size_t> inl_chunks;
+      vector<size_t> cur_pack;
+      size_t cur_ptrs = 0;
+      for (const auto& chunk : rem_chunks) {
+        for (const size_t a : chunk) {
+          if (slots[a].inline_sum) {
+            inl_chunks.push_back(a);
+            continue;
+          }
+          if (slots[a].window_sum) {
+            packed.push_back({a});
+            continue;
+          }
+          const size_t ap =
+              size_t{cols.HasNulls(a)} + size_t{ReadsAggValue(specs[a].kind)};
+          if (!cur_pack.empty() && cur_ptrs + ap > 3U) {
+            packed.push_back(std::move(cur_pack));
+            cur_pack.clear();
+            cur_ptrs = 0;
+          }
+          cur_pack.push_back(a);
+          cur_ptrs += ap;
+        }
+      }
+      if (!cur_pack.empty()) packed.push_back(std::move(cur_pack));
+      for (const size_t a : inl_chunks) packed.push_back({a});
+      rem_chunks = std::move(packed);
     }
     for (const auto& chunk : rem_chunks) {
       cols.HoistSubset(chunk);
@@ -1035,12 +1120,60 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
     for (size_t a = 0; a < specs.size(); ++a) {
       const auto& f = layout.fields[a];
       const JitStageAggKind kind = specs[a].kind;
-      auto word = [&](size_t off) {
+      const size_t reduce_lanes = slot_is_laned(a) ? soa_lanes : 1U;
+      auto word_at = [&](size_t lane, size_t off) {
         return b.LoadAt(scratch,
-                        b.ConstI64(static_cast<int64_t>(slots[a].off + off)),
+                        b.ConstI64(static_cast<int64_t>(lane * sl.stride +
+                                                        slots[a].off + off)),
                         SsaType::I64(), 8);
       };
-      const SsaValueId meta = word(slots[a].count_word);
+      auto word = [&](size_t off) { return word_at(0U, off); };
+      SsaValueId meta = word(slots[a].count_word);
+      SsaValueId win_l0 = kInvalidSsaValue;
+      SsaValueId win_l1 = kInvalidSsaValue;
+      SsaValueId win_l2 = kInvalidSsaValue;
+      SsaValueId sum128_red = kInvalidSsaValue;
+      SsaValueId ext_red = kInvalidSsaValue;
+      if (slots[a].window_sum) {
+        win_l0 = word(0);
+        win_l1 = word(1);
+        win_l2 = word(2);
+        for (size_t l = 1; l < reduce_lanes; ++l) {
+          win_l0 = b.Add(win_l0, word_at(l, 0));
+          win_l1 = b.Add(win_l1, word_at(l, 1));
+          win_l2 = b.Add(win_l2, word_at(l, 2));
+          meta = b.Add(meta, word_at(l, slots[a].count_word));
+        }
+      } else if (kind == Agg::kSumInt64) {
+        sum128_red = b.Load(
+            b.Gep(scratch, b.ConstI64(static_cast<int64_t>(slots[a].off)), 8),
+            SsaType::I128(), 8);
+        for (size_t l = 1; l < reduce_lanes; ++l) {
+          sum128_red =
+              b.Add(sum128_red, b.Load(b.Gep(scratch,
+                                             b.ConstI64(static_cast<int64_t>(
+                                                 l * sl.stride + slots[a].off)),
+                                             8),
+                                       SsaType::I128(), 8));
+          meta = b.Add(meta, word_at(l, slots[a].count_word));
+        }
+      } else if (IsAggExtreme(kind) && !AggStateLayout::IsDoubleExtreme(kind)) {
+        ext_red = word(0);
+        for (size_t l = 1; l < reduce_lanes; ++l) {
+          const SsaValueId lv = word_at(l, 0);
+          const SsaValueId lc = word_at(l, slots[a].count_word);
+          const SsaValueId take =
+              b.And(b.ICmp(SsaCmpPred::kNe, lc, b.ConstI64(0)),
+                    b.Or(b.ICmp(SsaCmpPred::kEq, meta, b.ConstI64(0)),
+                         EmitExtremeBetterSsa(b, kind, lv, ext_red)));
+          ext_red = b.Select(take, lv, ext_red);
+          meta = b.Add(meta, lc);
+        }
+      } else if (!ReadsAggValue(kind)) {
+        for (size_t l = 1; l < reduce_lanes; ++l) {
+          meta = b.Add(meta, word_at(l, slots[a].count_word));
+        }
+      }
       const SsaValueId rows =
           slots[a].window_sum
               ? b.And(meta, b.ConstI64(static_cast<int64_t>(UINT32_MAX)))
@@ -1067,7 +1200,7 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
             w0_per_agg, b.ConstI64(static_cast<int64_t>(a)), SsaType::I64(), 8);
         const SsaValueId dst =
             b.Load(rec.At(f.value_offset), SsaType::Ptr(env.dom_exact), 8);
-        EmitExactAddWindowSsa(b, env.ex, dst, w0_val, word(0), word(1), word(2),
+        EmitExactAddWindowSsa(b, env.ex, dst, w0_val, win_l0, win_l1, win_l2,
                               flags);
         rec.MarkNonEmpty(f, b.ConstBool(true));
       } else {
@@ -1075,12 +1208,8 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
         const SsaValueId first = rec.Empty(f, tag, prior_count);
         const bool is_sum = kind == Agg::kSumInt64;
         const SsaValueId payload =
-            is_sum
-                ? b.Load(
-                      b.Gep(scratch,
-                            b.ConstI64(static_cast<int64_t>(slots[a].off)), 8),
-                      SsaType::I128(), 8)
-                : word(0);
+            is_sum ? sum128_red
+                   : (ext_red != kInvalidSsaValue ? ext_red : word(0));
         const SsaValueId in_sc =
             (is_sum && IsDec64SumSpec(specs[a]))
                 ? b.LoadAt(col_scales_ptr, b.ConstI64(static_cast<int64_t>(a)),
