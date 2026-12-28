@@ -13395,5 +13395,51 @@ TEST(PipelineP3aTest,
   }
 }
 
+TEST(PipelineP3aTest, TypedTileCallPreservesVectorConstantTag) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_vec_const_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine engine(*db);
+  auto exec_ok = [&](TransactionContext& tc,
+                     std::string_view sql) -> std::vector<Row> {
+    auto r = engine.Execute(tc, sql);
+    if (!r.HasValue()) {
+      ADD_FAILURE() << sql << ": " << engine.LastError();
+      return {};
+    }
+    return r.Value().Collect();
+  };
+
+  auto w = db->BeginContext();
+  exec_ok(w, "CREATE TABLE tv (id INT64, v VECTOR(2))");
+  exec_ok(w, "INSERT INTO tv VALUES (1, CAST('[1,0]' AS VECTOR(2)))");
+  ASSERT_SUCCESS(w.PreCommit());
+
+  auto ro = db->BeginReadOnlyContext();
+  const auto tbl_rows =
+      exec_ok(ro,
+              "SELECT id, JSON_ARRAY(id, CAST('[1,0]' AS VECTOR(2))), "
+              "CAST('[1,0]' AS VECTOR(2)), JSON_ARRAY(id, CAST('hi' AS BYTES)) "
+              "FROM tv");
+  const auto const_rows =
+      exec_ok(ro,
+              "SELECT JSON_ARRAY(1, CAST('[1,0]' AS VECTOR(2))), "
+              "CAST('[1,0]' AS VECTOR(2))");
+  ASSERT_SUCCESS(ro.Abort());
+
+  ASSERT_EQ(tbl_rows.size(), 1U);
+  EXPECT_EQ(tbl_rows[0][0], Value(int64_t{1}));
+  EXPECT_TRUE(tbl_rows[0][1].IsJson());
+  EXPECT_EQ(tbl_rows[0][1].AsStringView(), "[1,\"[1,0]\"]");
+  EXPECT_TRUE(tbl_rows[0][2].IsVector());
+  EXPECT_TRUE(tbl_rows[0][3].IsJson());
+  EXPECT_EQ(tbl_rows[0][3].AsStringView(), "[1,\"aGk=\"]");
+
+  ASSERT_EQ(const_rows.size(), 1U);
+  EXPECT_TRUE(const_rows[0][0].IsJson());
+  EXPECT_EQ(const_rows[0][0].AsStringView(), "[1,\"[1,0]\"]");
+  EXPECT_TRUE(const_rows[0][1].IsVector());
+}
+
 }  // namespace
 }  // namespace tinylamb

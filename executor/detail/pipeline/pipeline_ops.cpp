@@ -15913,8 +15913,7 @@ struct TypedTileOutSpec {
                          .flags = kTileColFlagConstant};
     case ValueType::kVarChar:
     case ValueType::kBytes: {
-      const bool plain =
-          v.type == ValueType::kBytes || (!v.IsJson() && v.Collation() == 0U);
+      const bool plain = !v.IsVector() && !v.IsJson() && v.Collation() == 0U;
       const std::string_view sv(v.value.varchar_value);
       if (plain && sv.size() <= UINT32_MAX) {
         slot->slice = sv.size() <= StringSlice::kInlineLimit
