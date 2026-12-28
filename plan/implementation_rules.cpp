@@ -12387,13 +12387,33 @@ struct RuleArgs {
   const RC& ctx;
 };
 
+// A FALSE selection may skip its input only if the input cannot raise. Stage 1b
+// folds every larger subtree it proves safe, so only plain scans are left.
+bool FalseSelectionMaySkipInput(const RuleArgs& a) {
+  if (a.ch[0].plan->NodeKind() == PlanKind::kEmpty) {
+    return true;
+  }
+  if (a.le.children.size() != 1 || a.le.children[0] >= a.m.GroupCount()) {
+    return false;
+  }
+  const c::Group& in = a.m.Get(a.m.FindGroup(a.le.children[0]));
+  return !in.expressions.empty() &&
+         rg::all_of(in.expressions,
+                    [](const LE& e) {
+                      return e.operation == LO::kScan ||
+                             e.operation == LO::kDummyScan;
+                    }) &&
+         (!in.filter ||
+          cascades::rule_detail::SafePlannerExpression(a.m, in.filter));
+}
+
 Alts ImplSelection(const RuleArgs& a) {
   if (!a.le.predicate) {
     return {};
   }
   const BP& ch = a.ch[0];
   const Expr& pred = *a.le.predicate;
-  if (IsConstFalseOrNull(pred)) {
+  if (IsConstFalseOrNull(pred) && FalseSelectionMaySkipInput(a)) {
     return One(make_shared<EmptyPlan>(ch.plan), 0, 0);
   }
   if (ChildAlreadyEnforcesPredicate(ch.plan, pred)) {

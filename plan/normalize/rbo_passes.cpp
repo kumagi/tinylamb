@@ -977,10 +977,17 @@ Expr DropSubsumedScanEqOr(const Memo& m, const StrVec& rels, const Expr& pred) {
   return rd::CanonicalizeConjuncts(CombineConjuncts(kept));
 }
 
+bool SubtreeSafeToDrop(const Memo& m, const LogicalNode& n, size_t depth = 0);
+
 MergeScanResult MergeFilterIntoScanSlot(const Memo& m, NodePtr& slot,
                                         const Expr& pred, bool branch_local) {
   if (!slot || !IsFilterableLeaf(*slot) || slot->relations.size() != 1 ||
       slot->sample_barrier || !pred || ExpressionContainsQuery(pred)) {
+    return MergeScanResult::kRejected;
+  }
+  // Beside a FALSE conjunct, an unsafe filter or CTE body would never raise.
+  if (EvalConstPred(pred) == ConstTruth::kFalseOrNull &&
+      !SubtreeSafeToDrop(m, *slot)) {
     return MergeScanResult::kRejected;
   }
   Expr next = rd::CanonicalizeConjuncts(
@@ -992,6 +999,9 @@ MergeScanResult MergeFilterIntoScanSlot(const Memo& m, NodePtr& slot,
   next = DropSubsumedScanEqOr(m, slot->relations, next);
   const ConstTruth ct = EvalConstPred(next);
   if (ct == ConstTruth::kFalseOrNull) {
+    if (!SubtreeSafeToDrop(m, *slot)) {
+      return MergeScanResult::kRejected;
+    }
     // Leave scan_filter intact inside kEmpty's schema-bearing child.
     slot = MakeEmpty(std::move(slot), branch_local, false);
     return MergeScanResult::kFoldedFalse;
@@ -1955,9 +1965,13 @@ bool SortKeyCannotRaise(const Memo& m, const LogicalNode& input,
          ProveExprDomain(m, input, key, ctes).uniform_scalar;
 }
 
+bool AggTargetSafeToDrop(const Memo& m, const LogicalNode& input, const NE& t);
+
+// True when no operator below `n`, including `n`, can raise, so that folding it
+// away unread hides no error.
 bool SubtreeSafeToDrop(const Memo& m,
                        const LogicalNode& n,  // NOLINT(misc-no-recursion)
-                       size_t depth = 0) {
+                       size_t depth) {
   if (depth > 64 || n.sample_barrier) {
     return false;
   }
@@ -1988,34 +2002,16 @@ bool SubtreeSafeToDrop(const Memo& m,
        !rd::SafePlannerExpression(m, *e.demand_guard))) {
     return false;
   }
-  if (op == LO::kAggregation) {
-    for (const NE& t : e.target_list) {
-      if (!t.expression) {
-        continue;
-      }
-      if (t.expression->Type() == TT::kAggregateExp) {
-        const auto& agg = t.expression->AsAggregateExpression();
-        if (!rd::SimpleAgg(agg) ||
-            agg.GetNullHandling() != NullHandling::kDefault ||
-            !rd::OneOf(agg.GetType(), AT::kCount, AT::kMin, AT::kMax,
-                       AT::kAnyValue) ||
-            (agg.GetType() != AT::kCount && !agg.Child()) ||
-            (agg.Child() && !rd::SafePlannerExpression(m, agg.Child())) ||
-            (rd::OneOf(agg.GetType(), AT::kMin, AT::kMax) &&
-             (n.kids.size() != 1 || !n.kids[0] ||
-              !ExtremumCannotRaise(m, *n.kids[0], agg.Child())))) {
-          return false;
-        }
-      } else if (rd::ContainsAggregate(t.expression) ||
-                 !rd::SafePlannerExpression(m, t.expression)) {
-        return false;
-      }
-    }
-  } else {
-    for (const NE& t : e.target_list) {
-      if (t.expression && !rd::SafePlannerExpression(m, t.expression)) {
-        return false;
-      }
+  const bool sorts = rd::OneOf(op, LO::kSort, LO::kTopN);
+  if ((sorts || op == LO::kAggregation) &&
+      (n.kids.size() != 1 || n.kids[0] == nullptr)) {
+    return false;
+  }
+  for (const NE& t : e.target_list) {
+    if (op == LO::kAggregation ? !AggTargetSafeToDrop(m, *n.kids[0], t)
+        : sorts ? !SortKeyCannotRaise(m, *n.kids[0], t.expression)
+                : t.expression && !rd::SafePlannerExpression(m, t.expression)) {
+      return false;
     }
   }
   for (const Expr& g : e.grouping_sets) {
@@ -2030,6 +2026,12 @@ bool SubtreeSafeToDrop(const Memo& m,
   }
   return rg::all_of(n.kids, [&](const NodePtr& k) {
     return k != nullptr && SubtreeSafeToDrop(m, *k, depth + 1);
+  });
+}
+
+bool KidsSafeToDrop(const Memo& m, const LogicalNode& n) {
+  return rg::all_of(n.kids, [&](const NodePtr& k) {
+    return k != nullptr && SubtreeSafeToDrop(m, *k);
   });
 }
 
@@ -3141,7 +3143,8 @@ size_t SimplifySelAndJoinsRec(
     // merge_selections
     while (node->kids[0]->expr.operation == LO::kSelection &&
            node->kids[0]->kids.size() == 1 && rd::HasPred(node->expr) &&
-           rd::HasPred(node->kids[0]->expr)) {
+           rd::HasPred(node->kids[0]->expr) &&
+           EvalConstPred(node->expr.predicate) != ConstTruth::kFalseOrNull) {
       NodePtr inner = std::move(node->kids[0]);
       node->expr.predicate = rd::CanonicalizeConjuncts(BinaryExpressionExp(
           *inner->expr.predicate, BO::kAnd, *node->expr.predicate));
@@ -3152,7 +3155,7 @@ size_t SimplifySelAndJoinsRec(
       ++rw;
     }
     const ConstTruth ct = EvalConstPred(node->expr.predicate);
-    if (ct == ConstTruth::kFalseOrNull &&
+    if (ct == ConstTruth::kFalseOrNull && KidsSafeToDrop(m, *node) &&
         !EnclosingFoldRefsAnti(m, enclosing_fold, *node)) {
       // eliminate_false_selection
       node = MakeEmpty(std::move(node->kids[0]), node->branch_local,
@@ -3468,7 +3471,8 @@ size_t SimplifySelAndJoinsRec(
   if (!sample_safe && node->kids.size() == 2) {
     // join_on_false_to_empty
     if (node->expr.operation == LO::kJoin && node->expr.join_type == 0 &&
-        EvalConstPred(node->expr.predicate) == ConstTruth::kFalseOrNull) {
+        EvalConstPred(node->expr.predicate) == ConstTruth::kFalseOrNull &&
+        KidsSafeToDrop(m, *node)) {
       node = MakeEmpty(std::move(node));
       return rw + 1;
     }
@@ -3479,8 +3483,9 @@ size_t SimplifySelAndJoinsRec(
       const bool preserves_left =
           node->expr.operation == LO::kAntiJoin ||
           (node->expr.operation == LO::kJoin && node->expr.join_type != 0);
-      if (node->kids[0]->expr.operation == LO::kEmpty ||
-          (!preserves_left && node->kids[1]->expr.operation == LO::kEmpty)) {
+      if ((node->kids[0]->expr.operation == LO::kEmpty ||
+           (!preserves_left && node->kids[1]->expr.operation == LO::kEmpty)) &&
+          KidsSafeToDrop(m, *node)) {
         node = MakeEmpty(std::move(node));
         return rw + 1;
       }
@@ -4773,6 +4778,11 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
     node->expr.predicate = folded_pred;
   }
   const Expr pred = *node->expr.predicate;
+  // Below its input, a FALSE filter would hide that input's errors.
+  if (EvalConstPred(pred) == ConstTruth::kFalseOrNull &&
+      !KidsSafeToDrop(m, *node)) {
+    return false;
+  }
   const bool bl = node->branch_local;
   LogicalNode& child = *node->kids[0];
   const LO cop = child.expr.operation;
@@ -9427,11 +9437,15 @@ size_t SimplifySortsAndLimitsRec(const Memo& m, PropCache& props,
                                  &off)) {
         break;
       }
+      const bool skips_all = in.limit_count.has_value() &&
+                             node->expr.limit_offset >= *in.limit_count;
+      if (skips_all && !KidsSafeToDrop(m, *node->kids[0])) {
+        break;
+      }
       NodePtr inner = std::move(node->kids[0]);
       const bool bl = node->branch_local || inner->branch_local;
       const bool sb = node->sample_barrier || inner->sample_barrier;
-      if (inner->expr.limit_count.has_value() &&
-          node->expr.limit_offset >= *inner->expr.limit_count) {
+      if (skips_all) {
         node = MakeEmpty(std::move(inner->kids[0]), bl, sb);
         return rw + 1;
       }
@@ -13362,12 +13376,12 @@ size_t SimplifySetopsUnnestCteRec(
       return k->expr.operation == LO::kEmpty;
     };
     if (rd::OneOf(sop, LO::kIntersect, LO::kIntersectAll)) {
-      if (rg::any_of(node->kids, is_empty)) {
+      if (rg::any_of(node->kids, is_empty) && KidsSafeToDrop(m, *node)) {
         node = MakeEmpty(std::move(node));
         return rw + 1;
       }
     } else if (rd::OneOf(sop, LO::kExcept, LO::kExceptAll)) {
-      if (is_empty(node->kids.front())) {
+      if (is_empty(node->kids.front()) && KidsSafeToDrop(m, *node)) {
         node = MakeEmpty(std::move(node));
         return rw + 1;
       }

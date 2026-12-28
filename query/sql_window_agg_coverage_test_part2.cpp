@@ -1657,6 +1657,84 @@ TEST_F(AggSmallCov, WindowDropPreservesMixedCollationOrderErrors) {
   }
 }
 
+TEST_F(AggSmallCov, EmptyFoldPreservesErrorsBelow) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE tw (id INT64 PRIMARY KEY, a ARRAY<INT64>, "
+                     "ci VARCHAR COLLATE 'und:ci', bin VARCHAR COLLATE "
+                     "'binary');")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO tw VALUES (1, [1], 'a', 'b'), "
+                     "(2, [2], 'A', 'B');")
+                     .GetStatus());
+  // MIN raises on the ARRAY; ANY_VALUE does not.
+  const auto agg = [](const std::string& fn) {
+    return "(SELECT COUNT(*) AS c, " + fn + "(a) AS m FROM tw)";
+  };
+  const auto empty_folds = [&](const std::string& fn) {
+    const std::string q = agg(fn) + " q";
+    return std::vector<std::string>{
+        "SELECT COUNT(*) AS c, " + fn +
+            "(a) AS m FROM tw HAVING COUNT(*) = 1 AND COUNT(*) = 2;",
+        "SELECT c, m FROM " + q + " WHERE FALSE;",
+        "SELECT t.id, q.m FROM tw t JOIN " + q + " ON FALSE;",
+        "SELECT t.id, q.m FROM (SELECT id FROM tw WHERE FALSE) t JOIN " + q +
+            " ON t.id = q.c;",
+        "SELECT t.id, q.m FROM (SELECT id FROM tw WHERE FALSE) t CROSS JOIN " +
+            q + ";",
+        "SELECT c, m FROM (SELECT c, m FROM " + q +
+            " LIMIT 1) p LIMIT 1 OFFSET 1;",
+        "WITH q AS " + agg(fn) + " SELECT c, m FROM q WHERE FALSE;",
+        "WITH q AS " + agg(fn) +
+            " SELECT c, m FROM q WHERE c = 1 AND c = 2 UNION ALL SELECT c, m "
+            "FROM q WHERE FALSE;",
+        "SELECT id FROM tw WHERE FALSE EXCEPT DISTINCT SELECT c FROM " + q +
+            " WHERE m IS NOT NULL;",
+        "SELECT c FROM " + q +
+            " WHERE m IS NOT NULL INTERSECT DISTINCT SELECT id FROM tw WHERE "
+            "FALSE;",
+    };
+  };
+
+  for (const std::string& sql : empty_folds("MIN")) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+  EXPECT_EQ(DrainStatus(engine_.get(), context_.get(),
+                        "SELECT id FROM (SELECT id, IF(id = 1, ci, bin) AS s "
+                        "FROM tw ORDER BY s LIMIT 2) q WHERE FALSE;"),
+            Status::kInvalidArgument);
+  // A FALSE filter must not skip the filter that divides by zero.
+  const std::string divides = "SELECT id FROM tw WHERE 1 / (id - 1) = 2";
+  for (const std::string& sql :
+       {"SELECT * FROM (" + divides + ") q WHERE FALSE;",
+        "SELECT id FROM (" + divides + " LIMIT 5) q WHERE FALSE;",
+        "SELECT id, COUNT(*) FROM (" + divides +
+            ") q GROUP BY id HAVING FALSE;"}) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kIsInfinity)
+        << sql;
+  }
+
+  for (const std::string& sql : empty_folds("ANY_VALUE")) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_TRUE(rows.empty()) << sql;
+  }
+  // A scan cannot raise, and nothing above it runs on zero rows.
+  for (const std::string sql :
+       {"SELECT 1 / 0 FROM tw WHERE FALSE;",
+        "SELECT MIN(a) FROM tw WHERE id = 1 AND id = 2 GROUP BY id;",
+        "SELECT id FROM (SELECT id, ci FROM tw ORDER BY ci LIMIT 2) q WHERE "
+        "FALSE;"}) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_TRUE(rows.empty()) << sql;
+    const std::string plan = ExplainText(engine_.get(), context_.get(), sql);
+    EXPECT_NE(plan.find("EmptyResult"), std::string::npos) << plan;
+  }
+}
+
 TEST_F(AggSmallCov, TablesampleWithWeightExistsSemiJoin) {
   const auto run = [&](const std::string& sql) {
     return TryRunSql(engine_.get(), context_.get(), sql);

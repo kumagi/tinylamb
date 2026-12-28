@@ -709,11 +709,12 @@ TEST(RboSargPropagationTest, SubtreeSafeToDropChecksSetOpBranchDomains) {
 
   Schema t_sc("t", {Column(ColumnName("t", "id"), ValueType::kInt64)});
   auto check_agg_drop = [&](AggregationType agg_type, Expression child,
-                            NullHandling null_handling =
-                                NullHandling::kDefault) {
+                            NullHandling null_handling = NullHandling::kDefault,
+                            bool distinct = false) {
     cascades::Memo memo;
     memo.SetTableSchemas({{"t", t_sc}});
-    auto agg_expr = std::make_shared<AggregateExpression>(agg_type, child);
+    auto agg_expr =
+        std::make_shared<AggregateExpression>(agg_type, child, distinct);
     agg_expr->SetNullHandling(null_handling);
     std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
     kids.push_back(make_scan("t", t_sc));
@@ -734,6 +735,34 @@ TEST(RboSargPropagationTest, SubtreeSafeToDropChecksSetOpBranchDomains) {
                               NullHandling::kIgnore));
   EXPECT_FALSE(
       check_agg_drop(AggregationType::kCount, id_col, NullHandling::kRespect));
+  // The same rules as for dropping one unread target.
+  EXPECT_TRUE(check_agg_drop(AggregationType::kCount, id_col,
+                             NullHandling::kDefault, /*distinct=*/true));
+  EXPECT_FALSE(check_agg_drop(AggregationType::kCount, Expression{},
+                              NullHandling::kDefault, /*distinct=*/true));
+
+  // Sorting raises on a key that mixes collations.
+  Column ci_col(ColumnName("t", "ci"), ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sort_sc(
+      "t", {ci_col, Column(ColumnName("t", "bin"), ValueType::kVarChar),
+            Column(ColumnName("t", "arr"), ValueType::kArray)});
+  const auto check_sort_drop = [&](const Expression& key) {
+    cascades::Memo memo;
+    memo.SetTableSchemas({{"t", sort_sc}});
+    auto node = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSort,
+            .target_list = {NamedExpression("", key)}},
+        make_scan("t", sort_sc));
+    return normalize::LogicalSubtreeSafeToDrop(memo, *node);
+  };
+  const Expression ci = ColumnValueExp(ColumnName("t", "ci"));
+  EXPECT_TRUE(check_sort_drop(ci));
+  EXPECT_FALSE(check_sort_drop(ColumnValueExp(ColumnName("t", "arr"))));
+  EXPECT_FALSE(check_sort_drop(FunctionCallExp(
+      "coalesce", {ci, ColumnValueExp(ColumnName("t", "bin"))})));
+  EXPECT_FALSE(check_sort_drop(Expression{}));
 }
 
 TEST(RboSargPropagationTest,
@@ -1475,6 +1504,60 @@ TEST(RboSargPropagationTest, Stage1bRearmsOneShotRboFlagsWhenInputChanges) {
               std::optional<size_t>{4});
     EXPECT_EQ(tree.root->kids[0]->kids[1]->expr.limit_count,
               std::optional<size_t>{4});
+  }
+}
+
+TEST(RboSargPropagationTest, FalseFilterStaysAboveFilterThatMayRaise) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  cascades::Memo memo;
+  memo.SetTableSchemas(
+      {{"t", Schema("t", {Column(ColumnName("t", "a"), ValueType::kInt64)})}});
+  const Expression a = ColumnValueExp(ColumnName("t", "a"));
+  const Expression one = ConstantValueExp(Value(int64_t{1}));
+  const Expression divides = BinaryExpressionExp(
+      BinaryExpressionExp(one, BO::kDivide, a), BO::kEquals, one);
+  const Expression positive = BinaryExpressionExp(a, BO::kGreaterThan, one);
+  const auto select = [](std::unique_ptr<normalize::LogicalNode> input,
+                         const Expression& predicate) {
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = predicate},
+        std::move(input));
+  };
+  // Operators from the root down after filtering `inner` rows by FALSE.
+  const auto shape = [&](const Expression& inner, bool in_scan, bool project) {
+    auto node = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t"});
+    if (in_scan) {
+      node->scan_filter = inner;
+    } else {
+      node = select(std::move(node), inner);
+    }
+    if (project) {
+      node = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection,
+             .target_list = {NamedExpression("a", a)}},
+          std::move(node));
+    }
+    normalize::LogicalTree tree{
+        .root = select(std::move(node), ConstantValueExp(Value(false))),
+        .context_memo = &memo};
+    EXPECT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+    std::vector<LO> ops;
+    for (const auto* n = tree.root.get(); n != nullptr;
+         n = n->kids.empty() ? nullptr : n->kids[0].get()) {
+      ops.push_back(n->expr.operation);
+    }
+    return ops;
+  };
+
+  for (const bool in_scan : {false, true}) {
+    EXPECT_EQ(shape(divides, in_scan, false),
+              (std::vector<LO>{LO::kSelection, LO::kScan}));
+    EXPECT_EQ(shape(divides, in_scan, true),
+              (std::vector<LO>{LO::kSelection, LO::kProjection, LO::kScan}));
+    EXPECT_EQ(shape(positive, in_scan, false).front(), LO::kEmpty);
   }
 }
 
