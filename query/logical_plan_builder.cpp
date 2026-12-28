@@ -1393,6 +1393,9 @@ bool ShouldDeferGroupedWindowAstSplit(const SelectStatement& select) {
     return false;
   }
   for (const NamedExpression& ne : select.SelectList()) {
+    // Keep star_modifiers deferred here: TryOptimizeGroupedWindowSelect runs
+    // with allow_star=false and sql_engine.cpp gates it on !has_star_modifiers
+    // (TryOptimizeLogicalSelect lowers * EXCEPT/REPLACE earlier).
     if (!ne.expression || ne.star_modifiers != nullptr ||
         select_rewrite_detail::ContainsQueryExpression(ne.expression)) {
       return false;
@@ -3905,7 +3908,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   std::vector<NamedExpression> expanded_select;
   expanded_select.reserve(select.SelectList().size());
   for (const NamedExpression& ne : select.SelectList()) {
-    if (!ne.expression || ne.star_modifiers != nullptr) {
+    if (!ne.expression) {
       return Status::kNotImplemented;
     }
     if (ne.expression->Type() == TypeTag::kColumnValue &&
@@ -3916,24 +3919,45 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       const std::string& qual =
           ne.expression->AsColumnValue().GetColumnName().schema;
       size_t matched_srcs = 0;
+      std::unordered_set<std::string> resolved_except;
+      std::unordered_set<std::string> resolved_replace;
       for (const GwSourceSchema& src : sources) {
         if (!qual.empty() && !IdentifierEquals(qual, src.user_alias)) {
           continue;
         }
         ++matched_srcs;
         for (size_t ci = 0; ci < src.schema.ColumnCount(); ++ci) {
-          const std::string& cn = src.schema.GetColumn(ci).Name().name;
-          if (cn.empty()) {
+          if (src.schema.GetColumn(ci).Name().name.empty()) {
             return Status::kNotImplemented;
           }
-          expanded_select.emplace_back(
-              cn, ColumnValueExp(ColumnName(src.user_alias, cn)));
+        }
+        if (ne.star_modifiers != nullptr) {
+          ExpandStarWithModifiers(ne, src.user_alias, src.schema,
+                                  &expanded_select, &resolved_except,
+                                  &resolved_replace);
+        } else {
+          for (size_t ci = 0; ci < src.schema.ColumnCount(); ++ci) {
+            const std::string& cn = src.schema.GetColumn(ci).Name().name;
+            expanded_select.emplace_back(
+                cn, ColumnValueExp(ColumnName(src.user_alias, cn)));
+          }
         }
       }
       if (matched_srcs == 0) {
         return Status::kNotImplemented;
       }
+      if (ne.star_modifiers != nullptr &&
+          (resolved_except.size() != ne.star_modifiers->except_columns.size() ||
+           resolved_replace.size() !=
+               ne.star_modifiers->replace_items.size())) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "star modifier column not present in any FROM relation");
+      }
       continue;
+    }
+    if (ne.star_modifiers != nullptr) {
+      return Status::kNotImplemented;
     }
     expanded_select.push_back(ne);
   }

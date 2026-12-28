@@ -1162,6 +1162,84 @@ TEST_F(LogicalSubqueryEntryTest, FromLessSelectLowersViaDummyScan) {
             std::string::npos);
 }
 
+TEST_F(LogicalSubqueryEntryTest, StarModifiersLowerDirectly) {
+  for (const std::string& sql : {
+           "SELECT * EXCEPT (v) FROM o ORDER BY id",
+           "SELECT * EXCEPT (V) FROM o ORDER BY id",
+           "SELECT o.* EXCEPT (v) FROM o ORDER BY id",
+           "SELECT x.* EXCEPT (v) FROM o AS x ORDER BY id",
+           "SELECT * REPLACE (k * 2 AS k) FROM o ORDER BY id",
+           "SELECT * EXCEPT (v) REPLACE (k + 1 AS k) FROM o ORDER BY id",
+           "SELECT v, * EXCEPT (v) REPLACE (k * 10 AS k) FROM o ORDER BY id",
+           "SELECT * EXCEPT (k) FROM o JOIN i ON o.k = i.k ORDER BY id, w",
+           "SELECT o.* EXCEPT (v), i.* REPLACE (w + 1 AS w) "
+           "FROM o JOIN i ON o.k = i.k ORDER BY id, i.w",
+           "SELECT * EXCEPT (v) FROM (SELECT id, k, v FROM o) AS d ORDER BY id",
+           "WITH c AS (SELECT id, k, v FROM o) "
+           "SELECT * REPLACE (COALESCE(v, -1) AS v) FROM c ORDER BY id",
+           "SELECT * EXCEPT (id, k, v), 7 AS c FROM o WHERE id = 1",
+           "SELECT * EXCEPT (k) FROM o WHERE id = 1 "
+           "UNION ALL SELECT * EXCEPT (k) FROM o WHERE id = 3",
+           "SELECT * REPLACE (k + 100 AS k) FROM o ORDER BY k DESC",
+           "SELECT * REPLACE ((SELECT MAX(w) FROM i WHERE i.k = o.k) AS v) "
+           "FROM o ORDER BY id",
+       }) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows("SELECT * EXCEPT (v) FROM o ORDER BY id"),
+            "1|10;2|20;3|30;4|NULL");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"id", "k"}));
+  EXPECT_EQ(Rows("SELECT x.* EXCEPT (V) FROM o AS x WHERE id = 1"), "1|10");
+  EXPECT_EQ(Rows("SELECT * REPLACE (k * 2 AS k) FROM o ORDER BY id"),
+            "1|20|5;2|40|NULL;3|60|7;4|NULL|1");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"id", "k", "v"}));
+  EXPECT_EQ(Rows("SELECT v, * EXCEPT (v) REPLACE (k * 10 AS k) "
+                 "FROM o WHERE id = 1"),
+            "5|1|100");
+  EXPECT_EQ(Rows("SELECT * EXCEPT (k) FROM o JOIN i ON o.k = i.k "
+                 "ORDER BY id, w"),
+            "1|5|100;1|5|101;2|NULL|200;3|7|50");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"id", "v", "w"}));
+  EXPECT_EQ(Rows("SELECT o.* EXCEPT (v), i.* REPLACE (w + 1 AS w) "
+                 "FROM o JOIN i ON o.k = i.k WHERE o.id = 2"),
+            "2|20|20|201");
+  EXPECT_EQ(Rows("SELECT * EXCEPT (id, k, v), 7 AS c FROM o WHERE id = 1"),
+            "7");
+  EXPECT_EQ(Rows("SELECT * EXCEPT (k) FROM o WHERE id = 1 "
+                 "UNION ALL SELECT * EXCEPT (k) FROM o WHERE id = 3 "
+                 "ORDER BY id"),
+            "1|5;3|7");
+  EXPECT_EQ(Rows("SELECT * REPLACE ((SELECT MAX(w) FROM i WHERE i.k = o.k) "
+                 "AS v) FROM o ORDER BY id"),
+            "1|10|101;2|20|200;3|30|50;4|NULL|NULL");
+  EXPECT_TRUE(HasNoCallRegion(
+      "SELECT * REPLACE ((SELECT MAX(w) FROM i WHERE i.k = o.k) AS v) "
+      "FROM o ORDER BY id"));
+
+  EXPECT_EQ(Rows("SELECT * EXCEPT (v) FROM o WHERE id = 1"), "1|10");
+  EXPECT_EQ(Rows("SELECT * EXCEPT (v) FROM o WHERE id = 3"), "3|30");
+  EXPECT_EQ(Rows("SELECT * REPLACE (k + 1 AS k) FROM o WHERE id = 1"),
+            "1|11|5");
+  EXPECT_EQ(Rows("SELECT * REPLACE (k + 2 AS k) FROM o WHERE id = 1"),
+            "1|12|5");
+
+  EXPECT_NE(ErrorOf("SELECT * EXCEPT (missing) FROM o").find("not present"),
+            std::string::npos);
+  EXPECT_NE(
+      ErrorOf("SELECT * REPLACE (1 AS missing) FROM o").find("not present"),
+      std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT * EXCEPT (a, a) FROM (SELECT 1 AS a, 2 AS b) t")
+                .find("duplicate"),
+            std::string::npos);
+  EXPECT_NE(
+      ErrorOf("SELECT * REPLACE (1 AS k, 2 AS k) FROM o").find("duplicate"),
+      std::string::npos);
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder("SELECT * EXCEPT (missing) FROM o"));
+  EXPECT_FALSE(
+      LowersViaLogicalPlanBuilder("SELECT * REPLACE (1 AS missing) FROM o"));
+}
+
 }  // namespace
 
 }  // namespace tinylamb
