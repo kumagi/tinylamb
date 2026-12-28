@@ -581,6 +581,9 @@ void AccumulateStageOptStats(StageOptStats& acc,
 void RecordLambSsaStats(
     const std::shared_ptr<const CompiledModuleHandle>& handle,
     const JitLambSsaStats& s) noexcept;
+void RecordMonomorphicProbeSpecStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    uint64_t count = 1) noexcept;
 bool SubmitAsyncJitTask(std::function<void()> task) noexcept;
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit);
 #endif

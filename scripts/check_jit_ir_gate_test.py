@@ -3708,6 +3708,95 @@ ga.loop.b:
       ])
       self.assertEqual(rc_neg_strict, 1)
 
+  def test_k17_specialized_probe_suffixes_counted_in_ht_probe(self):
+    spec_ir = """
+define i64 @tinylamb_ht_probe_star_step_direct_s10(ptr readonly %0) {
+  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)
+  ret i64 0
+}
+define i64 @tinylamb_ht_probe_composite_s27048(ptr readonly %0) {
+  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)
+  ret i64 0
+}
+define i64 @tinylamb_ht_probe_composite_sZZ(ptr readonly %0) {
+  ret i64 0
+}
+"""
+    m = jg.parse_ir_module("tinylamb_ht_probe_star_step_direct_s10", spec_ir)
+    self.assertEqual(m["ht_probe_fns"], 2)
+    self.assertEqual(m["ht_probe_stage_fns"], 2)
+    self.assertEqual(m["ht_probe_prefetch_req_fns"], 2)
+    self.assertEqual(m["ht_probe_prefetch_fns"], 2)
+
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_ht_probe_star_step_direct_s10-0.ll").write_text(
+          "define i64 @tinylamb_ht_probe_star_step_direct_s10(ptr readonly %0) {\n"
+          "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+          "  ret i64 0\n"
+          "}\n",
+          encoding="utf-8",
+      )
+      (d / "tinylamb_ht_probe_composite_s27048-1.ll").write_text(
+          "define i64 @tinylamb_ht_probe_composite_s27048(ptr readonly %0) {\n"
+          "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+          "  ret i64 0\n"
+          "}\n",
+          encoding="utf-8",
+      )
+      (d / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [
+                  {
+                      "name": "tinylamb_ht_probe_star_step_direct_s10-0",
+                      "tag": "tinylamb_ht_probe_star_step_direct_s10",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 2,
+                      "rows": 512,
+                      "compile_us": {"total": 1000},
+                      "lamb_ssa": {"monomorphic_probe_spec": 1},
+                  },
+                  {
+                      "name": "tinylamb_ht_probe_composite_s27048-1",
+                      "tag": "tinylamb_ht_probe_composite_s27048",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 1,
+                      "rows": 256,
+                      "compile_us": {"total": 2000},
+                      "lamb_ssa": {"monomorphic_probe_spec": 1},
+                  },
+              ],
+          }),
+          encoding="utf-8",
+      )
+      out_json = d / "rep.json"
+      rc = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--json",
+          str(out_json),
+      ])
+      self.assertEqual(rc, 0)
+      rep = json.loads(out_json.read_text(encoding="utf-8"))
+      totals = rep["corpora"]["default"]["totals"]
+      self.assertEqual(totals["ht_probe_fns"], 2)
+      self.assertEqual(totals["ht_probe_prefetch_fns"], 2)
+      self.assertEqual(
+          rep["corpora"]["default"]["jit_stats"]["ht_probe_compile_ms"][
+              "count"
+          ],
+          2,
+      )
+      dp = rep["scale_up_report"]["corpora"]["default"]["dead_pass_counters"]
+      self.assertEqual(dp["counters"]["K17"], 2)
+      self.assertNotIn("K17", dp["dead_passes"])
+
 
 if __name__ == "__main__":
   unittest.main()

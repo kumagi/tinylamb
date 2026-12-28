@@ -145,23 +145,25 @@ _CALL_OR_INVOKE_RE = re.compile(r"\b(?:call|invoke)\b")
 # entry points and the subset requiring L7 software prefetch (`@llvm.prefetch`).
 _HT_PROBE_FN_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|bitset|singleton|"
-    r"swiss16|star_step(?:_(?:direct|bitset|singleton))?|u128|multi_i64|"
-    r"composite)|tinylamb_ht_build_flat16|tinylamb_enc_dict_probe)$"
+    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|u128|"
+    r"multi_i64|composite(?:_s[0-9a-f]+)?)|tinylamb_ht_build_flat16|"
+    r"tinylamb_enc_dict_probe)$"
 )
 _HT_PROBE_STAGE_FN_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|bitset|singleton|"
-    r"swiss16|star_step(?:_(?:direct|bitset|singleton))?|u128|multi_i64|"
-    r"composite)|tinylamb_ht_build_flat16)$"
+    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|u128|"
+    r"multi_i64|composite(?:_s[0-9a-f]+)?)|tinylamb_ht_build_flat16)$"
 )
 _HT_PROBE_KERNEL_TAG_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:stage|heads|pairs|first_hit|direct|bitset|"
-    r"singleton|swiss16|star_step(?:_(?:direct|bitset|singleton))?|u128|"
-    r"multi_i64|composite)|tinylamb_ht_build_flat16)$"
+    r"singleton|swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|"
+    r"singleton))?|u128|multi_i64|composite(?:_s[0-9a-f]+)?)|"
+    r"tinylamb_ht_build_flat16)$"
 )
 _HT_PROBE_PREFETCH_REQ_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|swiss16|"
-    r"star_step(?:_direct)?|u128|multi_i64|composite)"
-    r"|tinylamb_ht_build_flat16)$"
+    r"star_step(?:_direct(?:_s[0-9a-f]+)?)?|u128|multi_i64|"
+    r"composite(?:_s[0-9a-f]+)?)|tinylamb_ht_build_flat16)$"
 )
 _PREFETCH_CALL_RE = re.compile(r"\bcall\s+void\s+@llvm\.prefetch")
 _NON_INTRINSIC_CALL_RE = re.compile(r"\b(?:call|invoke)\b[^@\n]*@(?!llvm\.)")

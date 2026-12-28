@@ -1014,6 +1014,17 @@ class JitStatsRegistry {
     entry->lamb_ssa = s;
   }
 
+  void RecordMonomorphicProbeSpec(
+      const std::shared_ptr<const CompiledModuleHandle>& handle,
+      uint64_t count) noexcept {
+    if (!handle || !handle->StatsEntry() || count == 0) return;
+    std::scoped_lock lk(mu_);
+    const auto& entry = handle->StatsEntry();
+    if (entry->tier == JitCompileTier::kTierD) return;
+    entry->has_lamb_ssa = true;
+    entry->lamb_ssa.monomorphic_probe_spec += count;
+  }
+
   void Flush() noexcept {
     try {
       struct EntrySnapshot {
@@ -2460,6 +2471,11 @@ void RecordLambSsaStats(
     const std::shared_ptr<const CompiledModuleHandle>& handle,
     const JitLambSsaStats& s) noexcept {
   JitStatsRegistry::Global().RecordLambSsa(handle, s);
+}
+void RecordMonomorphicProbeSpecStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    uint64_t count) noexcept {
+  JitStatsRegistry::Global().RecordMonomorphicProbeSpec(handle, count);
 }
 #endif
 void FlushJitStatsForTest() noexcept {

@@ -119,10 +119,6 @@ uint64_t MakeCompositeSpecKey(uint8_t tier_opt,
   return EncodeCompositeSpecKey(s);
 }
 
-// K17: local counter ready to wire into
-// JitKernelStatsEntry::monomorphic_probe_spec once jit_runtime.hpp is unlocked.
-std::atomic<uint64_t> g_k17_monomorphic_probe_spec_compiles{0};
-
 constexpr array<const char*, kStarDirectSpecCount> kStarDirectSpecSyms{{
     "tinylamb_ht_probe_star_step_direct_s00",
     "tinylamb_ht_probe_star_step_direct_s01",
@@ -2265,8 +2261,8 @@ class StarStepDirectSpecCache {
               LambSsaOptOptions opt;
               opt.target_vec_lanes_64 = simd_w;
               auto mod = CompileLambSsaProgram(*prog, tier, sym, opt);
-              if (mod) {
-                g_k17_monomorphic_probe_spec_compiles.fetch_add(1, kRlx);
+              if (mod && tier != JitCompileTier::kTierD) {
+                jit_detail::RecordMonomorphicProbeSpecStats(mod);
               }
               return mod;
             },
@@ -2363,8 +2359,8 @@ class CompositeSpecCache {
               LambSsaOptOptions opt;
               opt.target_vec_lanes_64 = simd_w;
               auto mod = CompileLambSsaProgram(*prog, tier, local_sym, opt);
-              if (mod) {
-                g_k17_monomorphic_probe_spec_compiles.fetch_add(1, kRlx);
+              if (mod && tier != JitCompileTier::kTierD) {
+                jit_detail::RecordMonomorphicProbeSpecStats(mod);
               }
               return mod;
             },
@@ -2832,6 +2828,11 @@ size_t JitHtProbeStage::ProbeStarStep(
       const uint8_t spec_bits = StarStepDirectSpecBits(
           active_in != nullptr, key_row_map != nullptr, key_nulls != nullptr,
           invert_anti, out_build_row != nullptr);
+      CompiledModPtr spec_h = StarStepDirectSpecs().LookupOrAcquire(spec_bits);
+      DescRetFn spec_f = spec_h != nullptr
+                             ? reinterpret_cast<DescRetFn>(spec_h->LookupRaw(
+                                   kStarDirectSpecSyms[spec_bits & 31U]))
+                             : nullptr;
       auto* gen_f = reinterpret_cast<DescRetFn>(fn_);
       size_t total_n = 0;
       for (size_t off = 0; off < count; off += kProbeMicroBufRows) {
@@ -2852,15 +2853,10 @@ size_t JitHtProbeStage::ProbeStarStep(
                                                 ? out_build_row + total_n
                                                 : nullptr,
                                .mbuf = mbuf.data()};
-        if (CompiledModPtr spec_h =
-                StarStepDirectSpecs().LookupOrAcquire(spec_bits)) {
-          if (void* sfn =
-                  spec_h->LookupRaw(kStarDirectSpecSyms[spec_bits & 31U])) {
-            spec_h->RecordExecution(chunk);
-            total_n += static_cast<size_t>(
-                CallJit(reinterpret_cast<DescRetFn>(sfn), &desc));
-            continue;
-          }
+        if (spec_f != nullptr) {
+          spec_h->RecordExecution(chunk);
+          total_n += static_cast<size_t>(CallJit(spec_f, &desc));
+          continue;
         }
         pin_->RecordExecution(chunk);
         total_n += static_cast<size_t>(CallJit(gen_f, &desc));
