@@ -1328,6 +1328,35 @@ TEST_F(SqlGroupingSetsTest,
   EXPECT_EQ(hav_grp[1][3], Value(int64_t{0}));
 }
 
+TEST_F(SqlGroupingSetsTest, RollupGroupingGuardsGrandTotalFinalization) {
+  Run("CREATE TABLE overflow_total (k INT64, v INT64)");
+  Run("INSERT INTO overflow_total VALUES "
+      "(1, 9223372036854775807), (2, 1), (3, 5)");
+  const std::string sql =
+      "SELECT k, SUM(v) FROM overflow_total GROUP BY ROLLUP(k) "
+      "HAVING GROUPING(k) = ";
+
+  const auto rows = Run(sql + "0 ORDER BY k");
+  const auto with_sum = Run(sql + "0 AND SUM(v) > 0 ORDER BY k");
+  const auto with_count = Run(sql + "0 AND COUNT(*) > 0 ORDER BY k");
+  const auto null_guard =
+      Run("SELECT k, SUM(v) FROM overflow_total GROUP BY ROLLUP(k) "
+          "HAVING IF(GROUPING(k) = 1, NULL, TRUE) ORDER BY k");
+
+  const std::vector<Row> expected = {Row({Value(1), Value(INT64_MAX)}),
+                                     Row({Value(2), Value(1)}),
+                                     Row({Value(3), Value(5)})};
+  EXPECT_EQ(rows, expected);
+  EXPECT_EQ(with_sum, expected);
+  EXPECT_EQ(with_count, expected);
+  EXPECT_EQ(null_guard, expected);
+
+  auto result = engine_->Execute(*context_, sql + "1 ORDER BY k");
+  ASSERT_TRUE(result.HasValue()) << engine_->LastError();
+  result.Value().Drain();
+  EXPECT_EQ(result.Value().GetStatus(), Status::kIsInfinity);
+}
+
 TEST_F(SqlGroupingSetsTest, NonFullKeyGroupingSetsUseVirtualSupersetLattice) {
   Run("CREATE TABLE gset3 (a INT64, b INT64, c INT64, x INT64)");
   Run("INSERT INTO gset3 VALUES "

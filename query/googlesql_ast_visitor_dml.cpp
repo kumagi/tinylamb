@@ -2204,7 +2204,30 @@ bool TryBuildGroupingSetLattice(
       br.SetGroupBy({});
       br.SetGroupAll(false);
     } else {
-      br.SetWhereClause(nullptr);
+      // GROUPING becomes constant per branch. A false prefix of HAVING
+      // can reject a level before FINAL converts an overflowing partial SUM.
+      // Never move a guard past a potentially raising expression. NULL
+      // rejects the whole predicate, but a NULL prefix still needs its RHS.
+      // Keep HAVING since a grand total emits a row even on empty input.
+      Expression guard;
+      if (has_partial_agg && ContainsGroupingCall(orig_having)) {
+        const auto terms = SplitConjuncts(rewritten_having);
+        ExprVec prefix;
+        for (const auto& term : terms) {
+          if (!SafeToReduceEvaluationCount(term) ||
+              !term->TouchedColumns().empty()) {
+            break;
+          }
+          prefix.push_back(term);
+        }
+        if (prefix.size() == terms.size()) {
+          guard = rewritten_having;
+        } else if (!prefix.empty()) {
+          guard = UnaryExpressionExp(CombineConjuncts(prefix),
+                                     UnaryOperation::kIsNotFalse);
+        }
+      }
+      br.SetWhereClause(std::move(guard));
       br.SetHaving(std::move(rewritten_having));
       if (mask == 0) {
         br.SetGroupBy({ConstantValueExp(Value(int64_t{0}))});
