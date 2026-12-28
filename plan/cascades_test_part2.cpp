@@ -8365,6 +8365,274 @@ TEST(CascadesTest, TwoChildJoinsDropUnqualifiedCandidateKeys) {
   EXPECT_FALSE(m.Get(gx).logical_properties.IsUniqueOn({"k"}));
 }
 
+TEST(CascadesTest, TwoChildJoinsDropUnqualifiedColumnProperties) {
+  const Schema lsc(
+      "l", {Column("id", ValueType::kInt64), Column("x", ValueType::kInt64),
+            Column("y", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64)});
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const plan_ir::ColumnId a_id = m.MutableColumns().RegisterSynthetic("a");
+  const auto l_id = m.ResolveColumnId(ColumnName("l", "id"));
+  const auto l_x = m.ResolveColumnId(ColumnName("l", "x"));
+  const auto l_y = m.ResolveColumnId(ColumnName("l", "y"));
+  ASSERT_TRUE(l_id && l_x && l_y);
+  // Every property once over qualified names only and once touching `a`.
+  LogicalProperties src;
+  src.not_null_columns = {"l.id", "a"};
+  src.not_null_column_ids.Set(l_id->value);
+  src.not_null_column_ids.Set(a_id.value);
+  src.constant_columns = {"l.x", "a"};
+  src.constant_value_keys = {{"l.x", "7"}, {"a", "8"}};
+  src.constant_column_ids.Set(l_x->value);
+  src.constant_column_ids.Set(a_id.value);
+  src.functional_dependencies = {
+      FunctionalDependency{.determinant = {"l.id"},
+                           .dependent = {"l.y", "a"},
+                           .determinant_ids = {*l_id},
+                           .dependent_ids = {*l_y, a_id}},
+      FunctionalDependency{.determinant = {"a"},
+                           .dependent = {"l.x"},
+                           .determinant_ids = {a_id},
+                           .dependent_ids = {*l_x}},
+      FunctionalDependency{.determinant = {"l.x"},
+                           .dependent = {"a"},
+                           .determinant_ids = {*l_x},
+                           .dependent_ids = {a_id}}};
+  src.equivalence_classes = {{"l.id", "l.y", "a"}, {"l.x", "b"}};
+  src.typed_equivalence_classes = {
+      TypedEquivalenceClass{.column_ids = {*l_id, *l_y, a_id},
+                            .columns = {"a", "l.id", "l.y"},
+                            .type = ValueType::kInt64},
+      TypedEquivalenceClass{.column_ids = {*l_x},
+                            .columns = {"b", "l.x"},
+                            .type = ValueType::kInt64}};
+  const LogicalProperties empty;
+  const std::vector<std::string> l_rels{"l"};
+  const std::vector<std::string> r_rels{"r"};
+  const std::vector<std::string> lr_rels{"l", "r"};
+  struct Case {
+    LogicalOperator op;
+    uint8_t join_type;
+    bool src_left;
+    bool keeps_ecs;
+  };
+  const auto kind = [](JoinKind k) { return static_cast<uint8_t>(k); };
+  // kOuterJoin join_type 0 / 1 = LEFT / RIGHT.
+  const std::vector<Case> cases{
+      {LogicalOperator::kCrossJoin, 0, true, false},
+      {LogicalOperator::kCrossJoin, 0, false, false},
+      {LogicalOperator::kJoin, 0, true, true},
+      {LogicalOperator::kJoin, 0, false, true},
+      {LogicalOperator::kJoin, kind(JoinKind::kSingle), true, false},
+      {LogicalOperator::kJoin, kind(JoinKind::kMark), true, false},
+      {LogicalOperator::kOuterJoin, 0, true, false},
+      {LogicalOperator::kOuterJoin, 1, false, false},
+      {LogicalOperator::kApply, kind(JoinKind::kInner), true, false},
+      {LogicalOperator::kApply, kind(JoinKind::kLeftOuter), true, false},
+      {LogicalOperator::kApply, kind(JoinKind::kMark), true, false},
+      {LogicalOperator::kApply, kind(JoinKind::kSingle), true, false},
+  };
+  const auto derive = [&](LogicalOperator op, uint8_t join_type,
+                          bool src_left) {
+    const LogicalChildView src_view{.props = &src, .relations = &l_rels};
+    const LogicalChildView other{.props = &empty, .relations = &r_rels};
+    return DeriveNodeLogicalProperties(
+        m, lr_rels, Expression{},
+        LogicalExpression{
+            .operation = op, .children = {gl, gr}, .join_type = join_type},
+        src_left ? std::vector<LogicalChildView>{src_view, other}
+                 : std::vector<LogicalChildView>{other, src_view});
+  };
+
+  for (const Case& c : cases) {
+    const LogicalProperties p = derive(c.op, c.join_type, c.src_left);
+
+    const std::string label = std::to_string(static_cast<int>(c.op)) + "/" +
+                              std::to_string(c.join_type) + "/" +
+                              std::to_string(c.src_left);
+    EXPECT_EQ(p.not_null_columns, (std::unordered_set<std::string>{"l.id"}))
+        << label;
+    EXPECT_TRUE(p.not_null_column_ids.Test(l_id->value)) << label;
+    EXPECT_FALSE(p.not_null_column_ids.Test(a_id.value)) << label;
+    EXPECT_EQ(p.constant_columns, (std::unordered_set<std::string>{"l.x"}))
+        << label;
+    EXPECT_FALSE(p.constant_value_keys.contains("a")) << label;
+    EXPECT_EQ(p.constant_value_keys.at("l.x"), "7") << label;
+    EXPECT_TRUE(p.constant_column_ids.Test(l_x->value)) << label;
+    EXPECT_FALSE(p.constant_column_ids.Test(a_id.value)) << label;
+    ASSERT_EQ(p.functional_dependencies.size(), 1U) << label;
+    const FunctionalDependency& fd = p.functional_dependencies.front();
+    EXPECT_EQ(fd.determinant, (std::unordered_set<std::string>{"l.id"}))
+        << label;
+    EXPECT_EQ(fd.dependent, (std::unordered_set<std::string>{"l.y"})) << label;
+    EXPECT_EQ(fd.determinant_ids, (std::vector<plan_ir::ColumnId>{*l_id}))
+        << label;
+    EXPECT_EQ(fd.dependent_ids, (std::vector<plan_ir::ColumnId>{*l_y}))
+        << label;
+    ASSERT_EQ(p.equivalence_classes.size(), c.keeps_ecs ? 1U : 0U) << label;
+    ASSERT_EQ(p.typed_equivalence_classes.size(), c.keeps_ecs ? 1U : 0U)
+        << label;
+    if (c.keeps_ecs) {
+      EXPECT_EQ(p.equivalence_classes.front(),
+                (std::unordered_set<std::string>{"l.id", "l.y"}))
+          << label;
+      const auto& tec = p.typed_equivalence_classes.front();
+      EXPECT_EQ(tec.columns, (std::vector<std::string>{"l.id", "l.y"}))
+          << label;
+      EXPECT_EQ(tec.column_ids, (std::vector<plan_ir::ColumnId>{*l_id, *l_y}))
+          << label;
+    }
+  }
+
+  // Semi / anti joins expose the left side only: its bare aliases stay valid
+  // and nothing of the right side is copied.
+  for (const LogicalOperator op :
+       {LogicalOperator::kSemiJoin, LogicalOperator::kAntiJoin}) {
+    const LogicalProperties left = derive(op, 0, /*src_left=*/true);
+    const LogicalProperties right = derive(op, 0, /*src_left=*/false);
+
+    EXPECT_TRUE(left.IsConstant("a"));
+    EXPECT_TRUE(left.IsNotNull("a"));
+    EXPECT_TRUE(left.AreEqual("l.id", "a"));
+    EXPECT_TRUE(right.not_null_columns.empty());
+    EXPECT_TRUE(right.not_null_column_ids.Empty());
+    EXPECT_TRUE(right.constant_columns.empty());
+    EXPECT_TRUE(right.constant_column_ids.Empty());
+    EXPECT_TRUE(right.constant_value_keys.empty());
+    EXPECT_TRUE(right.functional_dependencies.empty());
+    EXPECT_TRUE(right.equivalence_classes.empty());
+    EXPECT_TRUE(right.typed_equivalence_classes.empty());
+    EXPECT_TRUE(right.candidate_keys.empty());
+    EXPECT_TRUE(right.nullable_candidate_keys.empty());
+  }
+}
+
+TEST(CascadesTest, TwoChildJoinsNeverLinkSidesThroughSharedBareAlias) {
+  const Schema lsc("l", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("v", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("x", ValueType::kInt64)});
+  const Schema csc("c", {Column("a", ValueType::kInt64)});
+  const auto project = [](GroupId child, std::vector<NamedExpression> targets) {
+    return LogicalExpression{.operation = LogicalOperator::kProjection,
+                             .children = {child},
+                             .target_list = std::move(targets)};
+  };
+
+  // 1. {l.id, a} and {r.x, a} must not merge into l.id = r.x.
+  {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+    (void)m.Build({"l", "r"});
+    const GroupId pl = m.EnsureDerivedGroup({"l"}, "pl");
+    ASSERT_TRUE(m.AddExpression(
+        pl, project(m.EnsureGroup({"l"}),
+                    {NamedExpression("", ColumnValueExp("l.id")),
+                     NamedExpression("a", ColumnValueExp("l.id"))})));
+    const GroupId pr = m.EnsureDerivedGroup({"r"}, "pr");
+    ASSERT_TRUE(m.AddExpression(
+        pr, project(m.EnsureGroup({"r"}),
+                    {NamedExpression("", ColumnValueExp("r.x")),
+                     NamedExpression("a", ColumnValueExp("r.x"))})));
+    ASSERT_TRUE(m.Get(pl).logical_properties.AreEqual("l.id", "a"));
+    ASSERT_TRUE(m.Get(pr).logical_properties.AreEqual("r.x", "a"));
+    const GroupId gj = m.EnsureDerivedGroup({"l", "r"}, "join");
+
+    ASSERT_TRUE(m.AddExpression(
+        gj, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {pl, pr}}));
+
+    EXPECT_FALSE(m.Get(gj).logical_properties.AreEqual("l.id", "r.x"));
+    EXPECT_FALSE(m.Get(gj).logical_properties.AreEqual("l.id", "a"));
+  }
+
+  // 2. l.id -> a and a -> r.x must not chain into l.id -> r.x.
+  {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+    (void)m.Build({"l", "r"});
+    const GroupId pl = m.EnsureDerivedGroup({"l"}, "pl");
+    ASSERT_TRUE(m.AddExpression(
+        pl, project(m.EnsureGroup({"l"}),
+                    {NamedExpression("", ColumnValueExp("l.id")),
+                     NamedExpression(
+                         "a", BinaryExpressionExp(ColumnValueExp("l.v"),
+                                                  BinaryOperation::kAdd,
+                                                  ColumnValueExp("l.id"))),
+                     NamedExpression("", ColumnValueExp("l.v"))})));
+    const GroupId pr = m.EnsureDerivedGroup({"r"}, "pr");
+    ASSERT_TRUE(m.AddExpression(
+        pr, project(m.EnsureGroup({"r"}),
+                    {NamedExpression("a", ColumnValueExp("r.id")),
+                     NamedExpression("", ColumnValueExp("r.x"))})));
+    ASSERT_TRUE(m.Get(pl).logical_properties.Determines({"l.id"}, {"a"}));
+    ASSERT_TRUE(m.Get(pr).logical_properties.Determines({"a"}, {"r.x"}));
+    const GroupId gx = m.EnsureDerivedGroup({"l", "r"}, "cross");
+
+    ASSERT_TRUE(m.AddExpression(
+        gx, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                              .children = {pl, pr}}));
+
+    EXPECT_FALSE(m.Get(gx).logical_properties.Determines({"l.id"}, {"r.x"}));
+    EXPECT_FALSE(m.Get(gx).logical_properties.Determines({"l.id"}, {"a"}));
+    EXPECT_TRUE(m.Get(gx).logical_properties.Determines({"l.id"}, {"l.v"}));
+  }
+
+  // 3. The left side's constant NOT NULL `a` must not become `c.a`, which may
+  // be the right side's nullable `r.x AS a`.
+  {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc}, {"r", rsc}, {"c", csc}});
+    (void)m.Build({"l", "r"});
+    ASSERT_TRUE(m.RegisterAuxRelation("c"));
+    const GroupId pl = m.EnsureDerivedGroup({"l"}, "pl");
+    ASSERT_TRUE(m.AddExpression(
+        pl,
+        project(m.EnsureGroup({"l"}),
+                {NamedExpression("", ColumnValueExp("l.id")),
+                 NamedExpression("b", ConstantValueExp(Value(int64_t{7})))})));
+    ASSERT_TRUE(m.Get(pl).logical_properties.IsConstant("b"));
+    // `a` shadows the consumer's own column, so inject the bare properties the
+    // same way a producer over an unrelated memo relation would carry them.
+    LogicalProperties left = m.Get(pl).logical_properties;
+    left.constant_columns.insert("a");
+    left.not_null_columns.insert("a");
+    const LogicalProperties right;
+    const std::vector<std::string> l_rels{"l"};
+    const std::vector<std::string> r_rels{"r"};
+    const std::vector<std::string> lr_rels{"l", "r"};
+    const std::vector<std::string> c_rels{"c"};
+    const LogicalProperties cross = DeriveNodeLogicalProperties(
+        m, lr_rels, Expression{},
+        LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                          .children = {pl, m.EnsureGroup({"r"})}},
+        {LogicalChildView{.props = &left, .relations = &l_rels},
+         LogicalChildView{.props = &right, .relations = &r_rels}});
+
+    const LogicalProperties p = DeriveNodeLogicalProperties(
+        m, c_rels, Expression{},
+        LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                          .children = {pl},
+                          .table = "c",
+                          .output_schema = csc},
+        {LogicalChildView{.props = &cross, .relations = &lr_rels}});
+
+    const auto c_a = m.ResolveColumnId(ColumnName("c", "a"));
+    ASSERT_TRUE(c_a.has_value());
+    EXPECT_FALSE(cross.IsConstant("b"));
+    EXPECT_FALSE(p.IsConstant("c.a"));
+    EXPECT_FALSE(p.IsNotNull("c.a"));
+    EXPECT_FALSE(p.constant_column_ids.Test(c_a->value));
+    EXPECT_FALSE(p.not_null_column_ids.Test(c_a->value));
+  }
+}
+
 TEST(CascadesTest, CteConsumerRemapFailsClosedOnUnknownSourceSchema) {
   Column only_t("only_t", ValueType::kInt64);
   only_t.SetNotNull(true);

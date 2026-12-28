@@ -2299,18 +2299,103 @@ bool AccumulateLogicalProperties(
     rg::for_each(s.candidate_keys, push_ck);
     rg::for_each(s.nullable_candidate_keys, push_nck);
   };
-  const auto all_qualified = [](const StrSet& key) {
-    return rg::all_of(key, [](const std::string& col) {
-      return col.find('.') != std::string::npos;
+  const auto is_qualified = [](const std::string& col) {
+    return col.find('.') != std::string::npos;
+  };
+  const auto all_qualified = [&](const StrSet& key) {
+    return rg::all_of(key, is_qualified);
+  };
+  const auto table_bound = [&](plan_ir::ColumnId id) {
+    const auto* info = column_registry.LookupColumn(id);
+    return info != nullptr && info->table_occ.Valid();
+  };
+  const auto or_table_bound_bits = [&](plan_ir::IdBitSet& dst,
+                                       const plan_ir::IdBitSet& src) {
+    src.ForEachBit([&](size_t bit) {
+      const plan_ir::ColumnId id{static_cast<uint32_t>(bit)};
+      if (table_bound(id)) {
+        set_bit(dst, id);
+      }
     });
   };
-  // Two-child joins expose both sides' columns, so a bare key such as {"k"}
-  // could name a non-unique column of the other side; only fully qualified keys
-  // survive.
+  // Two-child joins expose both sides' columns, so a bare output alias such as
+  // `k` may also name an unrelated column of the other side. The
+  // `copy_qualified_*` helpers let only `relation.column` names and
+  // table-bound ColumnIds cross such a join; the plain `copy_*` helpers are for
+  // operators that expose a single child's columns.
   const auto copy_qualified_cks = [&](const LogicalProperties& s) {
     rg::for_each(rg::views::filter(s.candidate_keys, all_qualified), push_ck);
     rg::for_each(rg::views::filter(s.nullable_candidate_keys, all_qualified),
                  push_nck);
+  };
+  const auto copy_qualified_nn = [&](const LogicalProperties& s) {
+    for (const std::string& col : s.not_null_columns) {
+      if (is_qualified(col)) {
+        mark_not_null(col, /*bind_col_id=*/false);
+      }
+    }
+    or_table_bound_bits(props.not_null_column_ids, s.not_null_column_ids);
+  };
+  const auto copy_qualified_consts = [&](const LogicalProperties& s) {
+    for (const std::string& col : s.constant_columns) {
+      if (is_qualified(col)) {
+        const auto vit = s.constant_value_keys.find(col);
+        mark_constant(col,
+                      vit != s.constant_value_keys.end() ? vit->second : "",
+                      /*bind_col_id=*/false);
+      }
+    }
+    or_table_bound_bits(props.constant_column_ids, s.constant_column_ids);
+  };
+  const auto copy_qualified_fds = [&](const LogicalProperties& s) {
+    for (const auto& fd : s.functional_dependencies) {
+      if (!all_qualified(fd.determinant)) {
+        continue;
+      }
+      if (all_qualified(fd.dependent) &&
+          rg::all_of(fd.determinant_ids, table_bound) &&
+          rg::all_of(fd.dependent_ids, table_bound)) {
+        push_fd(fd);
+        continue;
+      }
+      // `X -> {r.y, a}` still implies `X -> {r.y}`; push_fd() re-resolves the
+      // ColumnIds of the surviving names.
+      FunctionalDependency kept{.determinant = fd.determinant};
+      rg::copy_if(fd.dependent,
+                  std::inserter(kept.dependent, kept.dependent.end()),
+                  is_qualified);
+      push_fd(std::move(kept));
+    }
+  };
+  const auto copy_qualified_ecs = [&](const LogicalProperties& s) {
+    for (const StrSet& ec : s.equivalence_classes) {
+      StrSet kept;
+      rg::copy_if(ec, std::inserter(kept, kept.end()), is_qualified);
+      push_ec(std::move(kept));
+    }
+    for (const TypedEquivalenceClass& tec : s.typed_equivalence_classes) {
+      TypedEquivalenceClass kept = tec;
+      if (std::erase_if(kept.columns, [&](const std::string& col) {
+            return !is_qualified(col);
+          }) != 0) {
+        kept.column_ids.clear();
+        for (const std::string& col : kept.columns) {
+          if (const auto cid = resolve_col_id(col);
+              cid && !Has(kept.column_ids, *cid)) {
+            kept.column_ids.push_back(*cid);
+          }
+        }
+      }
+      std::erase_if(kept.column_ids,
+                    [&](plan_ir::ColumnId id) { return !table_bound(id); });
+      push_typed_ec(kept);
+    }
+  };
+  const auto copy_qualified_ec_nn = [&](const LogicalProperties& s) {
+    copy_qualified_ecs(s);
+    copy_qualified_nn(s);
+    copy_qualified_consts(s);
+    copy_qualified_fds(s);
   };
   const auto copy_nn = [&](const LogicalProperties& s) {
     const size_t before = props.not_null_columns.size();
@@ -3503,9 +3588,9 @@ bool AccumulateLogicalProperties(
           const bool left_nullable =
               jk == JoinKind::kRightOuter || jk == JoinKind::kFullOuter;
           if (!left_nullable) {
-            copy_nn(lp);
-            copy_consts(lp);
-            copy_fds(lp);
+            copy_qualified_nn(lp);
+            copy_qualified_consts(lp);
+            copy_qualified_fds(lp);
             set_flag(props.is_empty, lp.is_empty);
           }
           // INNER and LEFT/RIGHT/FULL OUTER can expand an outer row 1:N, so
@@ -3553,12 +3638,12 @@ bool AccumulateLogicalProperties(
       }
       const auto& lp = *c0.props;
       const auto& rp = *c1.props;
-      copy_nn(lp);
-      copy_nn(rp);
-      copy_consts(lp);
-      copy_consts(rp);
-      copy_fds(lp);
-      copy_fds(rp);
+      copy_qualified_nn(lp);
+      copy_qualified_nn(rp);
+      copy_qualified_consts(lp);
+      copy_qualified_consts(rp);
+      copy_qualified_fds(lp);
+      copy_qualified_fds(rp);
       set_flag(props.max_1_row, lp.max_1_row && rp.max_1_row);
       set_flag(props.min_1_row, lp.min_1_row && rp.min_1_row);
       set_flag(props.is_empty, lp.is_empty || rp.is_empty);
@@ -3646,8 +3731,8 @@ bool AccumulateLogicalProperties(
       or_bits(props.free_variables, lp.free_variables);
       or_bits(props.free_variables, rp.free_variables);
       if (op == LO::kJoin && e.join_type == 0) {
-        copy_ec_nn(lp);
-        copy_ec_nn(rp);
+        copy_qualified_ec_nn(lp);
+        copy_qualified_ec_nn(rp);
         set_flag(props.max_1_row, lp.max_1_row && rp.max_1_row);
         set_flag(props.is_empty, lp.is_empty || rp.is_empty);
         StrSet lc, rc;
@@ -3687,9 +3772,9 @@ bool AccumulateLogicalProperties(
       } else if (op == LO::kJoin) {
         // kMark / kSingle preserve the left side; do not propagate right-side
         // NOT NULL or inner-join equivalence classes.
-        copy_nn(lp);
-        copy_consts(lp);
-        copy_fds(lp);
+        copy_qualified_nn(lp);
+        copy_qualified_consts(lp);
+        copy_qualified_fds(lp);
         copy_qualified_cks(lp);
         set_flag(props.max_1_row, lp.max_1_row);
         set_flag(props.min_1_row, lp.min_1_row);
@@ -3704,9 +3789,9 @@ bool AccumulateLogicalProperties(
                                                 const StrVec& pres_r,
                                                 const LogicalProperties& null_p,
                                                 const StrVec& null_r) {
-          copy_nn(pres_p);
-          copy_consts(pres_p);
-          copy_fds(pres_p);
+          copy_qualified_nn(pres_p);
+          copy_qualified_consts(pres_p);
+          copy_qualified_fds(pres_p);
           set_flag(props.min_1_row, pres_p.min_1_row);
           set_flag(props.is_empty, pres_p.is_empty);
           const auto same_bool_domain = [&](const Col& a, const Col& b) {
