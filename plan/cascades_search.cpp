@@ -2295,15 +2295,20 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
       return;
     }
     for (const std::string& d : det) {
-      const auto dot = d.find('.');
+      const auto dot = d.rfind('.');
       const Col dc = dot == std::string::npos
                          ? Col("", d)
                          : Col(d.substr(0, dot), d.substr(dot + 1));
-      if (const auto dom = resolve_col_domain(dc);
-          dom &&
-          (OneOf(dom->type, VT::kNull, VT::kDouble, VT::kArray, VT::kStruct) ||
-           (dom->type == VT::kNumeric &&
-            dom->numeric_scale == Column::kUnspecifiedNumericScale))) {
+      const auto dom = resolve_col_domain(dc);
+      if (!dom) {
+        if (!table_schemas.empty()) {
+          return;
+        }
+        continue;
+      }
+      if (OneOf(dom->type, VT::kNull, VT::kDouble, VT::kArray, VT::kStruct) ||
+          (dom->type == VT::kNumeric &&
+           dom->numeric_scale == Column::kUnspecifiedNumericScale)) {
         return;
       }
     }
@@ -3653,6 +3658,11 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
           copy_fds(pres_p);
           set_flag(props.min_1_row, pres_p.min_1_row);
           set_flag(props.is_empty, pres_p.is_empty);
+          const auto same_bool_domain = [&](const Col& a, const Col& b) {
+            const auto da = resolve_col_domain(a);
+            const auto db = resolve_col_domain(b);
+            return !da || !db || da->is_bool == db->is_bool;
+          };
           const auto binds_eq = [&](const Col& ncol, const Expr& other,
                                     bool* is_pres_col) -> bool {
             *is_pres_col = false;
@@ -3663,13 +3673,23 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
                 return false;
               }
               const auto nc = resolve_col_domain(ncol);
-              return !nc ||
-                     (nc->type == cv.type &&
-                      nc->is_unsigned == cv.IsUnsigned() && nc->collation == 0);
+              if (!nc) {
+                return table_schemas.empty();
+              }
+              if (nc->type != cv.type || nc->is_unsigned != cv.IsUnsigned() ||
+                  nc->collation != 0) {
+                return false;
+              }
+              if (nc->is_bool && cv.value.int_value != 0 &&
+                  cv.value.int_value != 1) {
+                return false;
+              }
+              return true;
             }
             if (IsCol(other) && !ColOf(other).schema.empty() &&
                 Has(pres_r, ColOf(other).schema) &&
-                ec_compatible(ncol, ColOf(other), nullptr)) {
+                ec_compatible(ncol, ColOf(other), nullptr) &&
+                same_bool_domain(ncol, ColOf(other))) {
               *is_pres_col = true;
               return true;
             }
@@ -3679,7 +3699,8 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
                                     const Expr& other) -> bool {
             return IsCol(other) && !ColOf(other).schema.empty() &&
                    Has(pres_r, ColOf(other).schema) &&
-                   ec_compatible(ncol, ColOf(other), nullptr);
+                   ec_compatible(ncol, ColOf(other), nullptr) &&
+                   same_bool_domain(ncol, ColOf(other));
           };
           StrSet null_eq_cols;
           StrSet null_all_cols;

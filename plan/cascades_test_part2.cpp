@@ -7900,4 +7900,120 @@ TEST(CascadesTest, CrossJoinSkipsUnqualifiedAndOverlappingCandidateKeys) {
   EXPECT_TRUE(m.Get(g_ok).logical_properties.IsUniqueOn({"l.id", "r.id"}));
 }
 
+TEST(CascadesTest, OuterJoinBindsEqAndKeyToSideFdsFailClosed) {
+  Column l_b("b", ValueType::kInt64);
+  l_b.SetBool(true);
+  Column r_b("b", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+  r_b.SetBool(true);
+  const Schema lsc("l", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("x", ValueType::kInt64), l_b});
+  const Schema rsc("r", {r_b, Column("v", ValueType::kInt64)});
+  const Schema r_miss_sc("rm", {Column("v", ValueType::kInt64)});
+  const Schema dot_sc(
+      "s.l",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("d", ValueType::kDouble, Constraint(Constraint::kUnique))});
+
+  Memo m;
+  m.SetTableSchemas(
+      {{"l", lsc}, {"r", rsc}, {"rm", r_miss_sc}, {"s.l", dot_sc}});
+  m.SetTableUniqueKeys({{"rm", {{"missing"}}}});
+  (void)m.Build({"l", "r", "rm", "s.l"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const GroupId grm = m.EnsureGroup({"rm"});
+  const GroupId gdot = m.EnsureGroup({"s.l"});
+
+  // `binds_eq`: unresolved column `rm.missing` fails closed when table_schemas
+  // is populated.
+  const GroupId g_miss = m.EnsureDerivedGroup({"l", "rm"}, "loj_miss");
+  ASSERT_TRUE(m.AddExpression(
+      g_miss,
+      Memo::NewOuterJoin(gl, grm, EqExp("rm.missing", Value(int64_t{1})), 0)));
+  EXPECT_FALSE(m.Get(g_miss).logical_properties.IsUniqueOn({"l.id"}));
+
+  // `binds_eq` / `binds_ns`: INT64 vs BOOL mismatch fails closed; BOOL vs BOOL
+  // succeeds.
+  const GroupId g_bool_mm = m.EnsureDerivedGroup({"l", "r"}, "loj_bool_mm");
+  ASSERT_TRUE(m.AddExpression(
+      g_bool_mm,
+      Memo::NewOuterJoin(
+          gl, gr,
+          BinaryExpressionExp(ColumnValueExp("l.x"), BinaryOperation::kEquals,
+                              ColumnValueExp("r.b")),
+          0)));
+  EXPECT_FALSE(m.Get(g_bool_mm).logical_properties.IsUniqueOn({"l.id"}));
+
+  const GroupId g_bool_ns_mm =
+      m.EnsureDerivedGroup({"l", "r"}, "loj_bool_ns_mm");
+  ASSERT_TRUE(m.AddExpression(
+      g_bool_ns_mm, Memo::NewOuterJoin(
+                        gl, gr,
+                        BinaryExpressionExp(ColumnValueExp("l.x"),
+                                            BinaryOperation::kIsNotDistinctFrom,
+                                            ColumnValueExp("r.b")),
+                        0)));
+  EXPECT_FALSE(m.Get(g_bool_ns_mm).logical_properties.IsUniqueOn({"l.id"}));
+
+  const GroupId g_bool_lit_bad =
+      m.EnsureDerivedGroup({"l", "r"}, "loj_bool_lit_bad");
+  ASSERT_TRUE(m.AddExpression(
+      g_bool_lit_bad,
+      Memo::NewOuterJoin(gl, gr, EqExp("r.b", Value(int64_t{2})), 0)));
+  EXPECT_FALSE(m.Get(g_bool_lit_bad).logical_properties.IsUniqueOn({"l.id"}));
+
+  const GroupId g_bool_ok = m.EnsureDerivedGroup({"l", "r"}, "loj_bool_ok");
+  ASSERT_TRUE(m.AddExpression(
+      g_bool_ok,
+      Memo::NewOuterJoin(
+          gl, gr,
+          BinaryExpressionExp(ColumnValueExp("l.b"), BinaryOperation::kEquals,
+                              ColumnValueExp("r.b")),
+          0)));
+  EXPECT_TRUE(m.Get(g_bool_ok).logical_properties.IsUniqueOn({"l.id"}));
+
+  // `emit_key_to_side_fds`: unresolved aliased determinant fails closed when
+  // table_schemas is non-empty.
+  const GroupId gl_alias = m.EnsureDerivedGroup({"l"}, "agg_l_unk");
+  ASSERT_TRUE(m.AddExpression(
+      gl_alias,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gl},
+          .target_list = {
+              NamedExpression("alias_k", ColumnValueExp(ColumnName("l", "id"))),
+              NamedExpression("b", AggregateExpressionExp(
+                                       AggregationType::kMin,
+                                       ColumnValueExp(ColumnName("l", "b"))))},
+          .grouping_sets = {ColumnValueExp(ColumnName("l", "id"))}}));
+  const GroupId g_unk_det = m.EnsureDerivedGroup({"l", "r"}, "loj_unk_det");
+  ASSERT_TRUE(m.AddExpression(
+      g_unk_det,
+      Memo::NewOuterJoin(gl_alias, gr, EqExp("r.b", Value(int64_t{1})), 0)));
+  EXPECT_FALSE(
+      m.Get(g_unk_det).logical_properties.Determines({"alias_k"}, {"r.v"}));
+
+  // `emit_key_to_side_fds`: `rfind('.')` resolves dotted relation alias `s.l`
+  // so DOUBLE `s.l.d` is rejected while INT64 `s.l.id` emits `s.l.id -> r.v`.
+  Column dot_d_nn("d", ValueType::kDouble, Constraint(Constraint::kPrimaryKey));
+  const Schema dot_d_sc("s.ld", {dot_d_nn});
+  m.RegisterAuxTableSchema("s.ld", dot_d_sc);
+  const GroupId gdot_d = m.EnsureGroup({"s.ld"});
+
+  const GroupId g_dot_id = m.EnsureDerivedGroup({"s.l", "r"}, "loj_dot_id");
+  ASSERT_TRUE(m.AddExpression(
+      g_dot_id,
+      Memo::NewOuterJoin(gdot, gr, EqExp("r.b", Value(int64_t{1})), 0)));
+  EXPECT_TRUE(
+      m.Get(g_dot_id).logical_properties.Determines({"s.l.id"}, {"r.v"}));
+
+  const GroupId g_dot_d = m.EnsureDerivedGroup({"s.ld", "r"}, "loj_dot_d");
+  ASSERT_TRUE(m.AddExpression(
+      g_dot_d,
+      Memo::NewOuterJoin(gdot_d, gr, EqExp("r.b", Value(int64_t{1})), 0)));
+  EXPECT_FALSE(
+      m.Get(g_dot_d).logical_properties.Determines({"s.ld.d"}, {"r.v"}));
+}
+
 }  // namespace tinylamb::cascades
