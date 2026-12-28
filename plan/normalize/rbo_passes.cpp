@@ -94,6 +94,13 @@ const ExpressionRuleSet& Stage1bPredRules() {
   static const ExpressionRuleSet kRules = [] {
     ExpressionRuleSet rs = ExpressionRuleSet::Default();
     rs.Remove("inner_join_not_null_inference");
+    // Keep Stage 1b re-simplification restricted to idempotent algebraic,
+    // SARG, and constant-folding rules; re-running distribution, factoring, or
+    // OR-envelope wrapping inside the loop inflates multi-arm DNF filters into
+    // CNF and breaks flat DNF disjunction pushdown.
+    rs.Remove("distribute_or_over_and_budgeted");
+    rs.Remove("factor_or_common_and");
+    rs.Remove("or_scalar_in_envelope");
     return rs;
   }();
   return kRules;

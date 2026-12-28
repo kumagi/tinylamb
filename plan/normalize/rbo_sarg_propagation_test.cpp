@@ -1623,5 +1623,97 @@ TEST(RboSargPropagationTest, LogicalWindowTopKThroughSimpleProjection) {
   EXPECT_FALSE(err.HasValue());
 }
 
+TEST(RboSargPropagationTest, Stage1bPredRulesSkipsDnfExpansionAndFactoring) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+
+  const auto col = [](const char* c) {
+    return ColumnValueExp(ColumnName("t", c));
+  };
+  const auto lit = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto eq = [&](const char* c, int64_t v) {
+    return BinaryExpressionExp(col(c), BO::kEquals, lit(v));
+  };
+  const auto land = [](Expression l, Expression r) {
+    return BinaryExpressionExp(std::move(l), BO::kAnd, std::move(r));
+  };
+  const auto lor = [](Expression l, Expression r) {
+    return BinaryExpressionExp(std::move(l), BO::kOr, std::move(r));
+  };
+
+  Schema tsc("t", {Column(ColumnName("t", "a"), ValueType::kInt64),
+                   Column(ColumnName("t", "b"), ValueType::kInt64),
+                   Column(ColumnName("t", "c"), ValueType::kInt64),
+                   Column(ColumnName("t", "d"), ValueType::kInt64)});
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"t", tsc}});
+
+  normalize::RboOptions simp_only;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "simplify_selections_and_joins") {
+      simp_only.disabled_passes.insert(name);
+    }
+  }
+
+  auto run = [&](Expression pred) {
+    auto scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t"});
+    auto dirty = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = ConstantValueExp(Value(true))},
+        std::move(scan));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection, .predicate = std::move(pred)},
+            std::move(dirty)),
+        .context_memo = &memo};
+    EXPECT_TRUE(normalize::NormalizeLogicalTree(tree, simp_only).HasValue());
+    EXPECT_EQ(tree.root->expr.operation, LO::kSelection);
+    EXPECT_TRUE(tree.root->expr.predicate.has_value());
+    return *tree.root->expr.predicate;
+  };
+
+  // 1. distribute_or_over_and_budgeted stays disabled: `(a=1 AND b=2) OR c=3`
+  //    remains an OR (not distributed into CNF).
+  const Expression dist_out =
+      run(lor(land(eq("a", 1), eq("b", 2)), eq("c", 3)));
+  EXPECT_EQ(dist_out->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(dist_out->AsBinaryExpression().Op(), BO::kOr)
+      << dist_out->ToString();
+
+  // 2. factor_or_common_and stays disabled: partial common factor `a=1` in a
+  //    3-arm DNF stays unfactored rather than breaking flat DNF pushdown.
+  const Expression dnf3 =
+      lor(lor(land(eq("a", 1), eq("b", 10)), land(eq("a", 1), eq("c", 20))),
+          land(eq("d", 3), eq("b", 30)));
+  const Expression fact_out = run(dnf3);
+  EXPECT_EQ(fact_out->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(fact_out->AsBinaryExpression().Op(), BO::kOr)
+      << fact_out->ToString();
+  EXPECT_EQ(fact_out->ToString(), dnf3->ToString());
+
+  // 3. or_scalar_in_envelope stays disabled: `(a=1 AND b=2) OR (a=3 AND c=4)`
+  //    does not acquire a wrapped `a IN (1, 3)` conjunct.
+  const Expression env_in =
+      lor(land(eq("a", 1), eq("b", 2)), land(eq("a", 3), eq("c", 4)));
+  const Expression env_out = run(env_in);
+  EXPECT_EQ(env_out->ToString().find("IN"), std::string::npos)
+      << env_out->ToString();
+  EXPECT_EQ(env_out->AsBinaryExpression().Op(), BO::kOr) << env_out->ToString();
+
+  // 4. Idempotent SARG simplification and constant folding still execute.
+  const Expression sarg_out = run(
+      land(BinaryExpressionExp(col("a"), BO::kGreaterThan, lit(0)),
+           BinaryExpressionExp(col("a"), BO::kGreaterThan,
+                               BinaryExpressionExp(lit(2), BO::kAdd, lit(3)))));
+  EXPECT_NE(sarg_out->ToString().find("5"), std::string::npos)
+      << sarg_out->ToString();
+  EXPECT_EQ(sarg_out->ToString().find("0"), std::string::npos)
+      << sarg_out->ToString();
+  EXPECT_EQ(sarg_out->ToString().find('+'), std::string::npos)
+      << sarg_out->ToString();
+}
+
 }  // namespace
 }  // namespace tinylamb
