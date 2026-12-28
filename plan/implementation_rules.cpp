@@ -1651,6 +1651,34 @@ bool IsConsumedRangeConj(const Expr& conj, const Schema& sc,
          plan_detail::BoundForCol(sc.GetColumn(ToSz(off)), *val).has_value();
 }
 
+bool IsConsumedEqConj(const Expr& conj, const Schema& sc,
+                      const SlotSet& slots) {
+  return IsBin(conj) && conj->AsBinaryExpression().Op() == BO::kEquals &&
+         IsConsumedRangeConj(conj, sc, slots);
+}
+
+bool IsConsumedInConj(const Expr& conj, const Schema& sc, slot_t in_slot) {
+  if (!conj || conj->Type() != TT::kInExp) {
+    return false;
+  }
+  const auto& in = conj->AsInExpression();
+  if (in.list_.empty() || !IsCol(in.child_)) {
+    return false;
+  }
+  const int off = sc.Offset(AsCol(in.child_));
+  if (off < 0 || ToSlot(off) != in_slot) {
+    return false;
+  }
+  const Column& col = sc.GetColumn(ToSz(off));
+  return rg::all_of(in.list_, [&](const Expr& item) {
+    if (!IsConst(item) || ContainsParameterSlot(item)) {
+      return false;
+    }
+    const Value& v = AsConst(item);
+    return v.IsNull() || plan_detail::BoundForCol(col, v).has_value();
+  });
+}
+
 double EstimateResidualScanFilterCpu(Exprs res_conjs, const Schema& sc,
                                      const TS& st, double eval_rows,
                                      double min_sel, bool allow_reorder,
@@ -2400,7 +2428,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
               ctx.query->order_ascending_.size() >= req.ordering.size() &&
               !ctx.query->order_ascending_.front()));
   const auto push_pts = [&](const Index& idx, std::vector<KeyRange> rs,
-                            std::optional<double> er) {
+                            std::optional<double> er,
+                            const SlotSet& eq_pref_slots,
+                            std::optional<slot_t> in_slot, bool disj_consumed) {
     const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
     const double bloat = IndexBloatFactor(st, idx);
     const bool covering_pts =
@@ -2408,6 +2438,35 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         !idx.sc_.HasCaseInsensitiveKey() &&
         Covered(idx.CoveredColumns(),
                 CollectTouchedSlots(scan_pred, fb_sel, sc));
+    Exprs pts_res;
+    if (filter) {
+      for (const Expr& conj : SplitConjuncts(filter)) {
+        if (!conj || IsConstTrue(conj)) {
+          continue;
+        }
+        if (disj_consumed) {
+          const bool is_consumed_disj =
+              IsBin(conj) && conj->AsBinaryExpression().Op() == BO::kOr &&
+              rg::all_of(relational_detail::SplitDisjuncts(conj),
+                         [&](const Expr& part) {
+                           return rg::all_of(
+                               SplitConjuncts(part), [&](const Expr& pc) {
+                                 return !pc || IsConstTrue(pc) ||
+                                        IsConsumedEqConj(pc, sc, eq_pref_slots);
+                               });
+                         });
+          if (is_consumed_disj) {
+            continue;
+          }
+        } else if (IsConsumedEqConj(conj, sc, eq_pref_slots) ||
+                   (in_slot.has_value() &&
+                    IsConsumedInConj(conj, sc, *in_slot))) {
+          continue;
+        }
+        pts_res.push_back(conj);
+      }
+    }
+    const bool allow_reorder = filter && !ContainsVolatileCall(filter);
     for (const bool asc : {true, false}) {
       if (!asc && !wants_desc) {
         break;
@@ -2436,26 +2495,16 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           covering_pts ? kCoveringIndexCostFactor : heap_fetch;
       const double leaf_io =
           IndexLeafPageIoCost(st, idx, acc_est, ToD(st.Rows()), bloat);
-      double pts_fcpu = 0.0;
-      if (filter) {
-        double res_per_row = 0.0;
-        for (const Expr& conj : SplitConjuncts(filter)) {
-          if (!conj || IsConstTrue(conj)) {
-            continue;
-          }
-          const bool key_only =
-              rg::all_of(conj->TouchedColumns(), [&](const CN& col) {
-                const int off = sc.Offset(col);
-                return off >= 0 && rg::find(idx.sc_.key_, ToSlot(off)) !=
-                                       idx.sc_.key_.end();
-              });
-          if (!key_only) {
-            res_per_row += std::max(cost_model::kDefaultWeights.expr_eval_unit,
-                                    EstimateExprEvalCost(conj));
-          }
-        }
-        pts_fcpu = acc_est * res_per_row;
-      }
+      const double pts_out_est =
+          (st.IsMeasured() && st.Rows() > 0 && !card_ov.has_value())
+              ? std::min(emit_est, ToD(st.Rows()) * fsel)
+              : emit_est;
+      const double pts_min_sel =
+          (st.IsMeasured() && st.Rows() > 0 && acc_est > 0.0)
+              ? std::clamp(pts_out_est / acc_est, 0.0, 1.0)
+              : 0.0;
+      const double pts_fcpu = EstimateResidualScanFilterCpu(
+          pts_res, sc, st, acc_est, pts_min_sel, allow_reorder, ctx);
       push(std::move(p),
            std::max(1.0, ((acc_est * per_row * bloat) + leaf_io) *
                              scan_uncertainty_mult(covering_pts)),
@@ -2584,13 +2633,27 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         rs.emplace_back(p, p);
         acc += EqualityPrefixRows(st, idx, p);
       }
-      push_pts(idx, std::move(rs), acc);
+      SlotSet pref_slots;
+      const size_t plen = rs.empty() ? 0 : rs.front().first.size();
+      for (size_t k = 0; k < plen && k < ks.size(); ++k) {
+        pref_slots.insert(ks[k]);
+      }
+      push_pts(idx, std::move(rs), acc, pref_slots, std::nullopt,
+               /*disj_consumed=*/true);
     }
     Vals eq_vals;
     if (auto rs = plan_detail::BuildIndexPointRanges(idx, ranges, pt_sets,
                                                      can_pre, &eq_vals);
         !rs.empty()) {
-      push_pts(idx, std::move(rs), std::nullopt);
+      SlotSet eq_pref_slots;
+      for (size_t k = 0; k < eq_vals.size() && k < ks.size(); ++k) {
+        eq_pref_slots.insert(ks[k]);
+      }
+      const std::optional<slot_t> in_slot =
+          eq_vals.size() < ks.size() ? std::optional<slot_t>(ks[eq_vals.size()])
+                                     : std::nullopt;
+      push_pts(idx, std::move(rs), std::nullopt, eq_pref_slots, in_slot,
+               /*disj_consumed=*/false);
     }
     Vals beg, end;
     SlotSet consumed, eq_slots;
@@ -2742,24 +2805,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       const size_t acc = p->AccessRowCount();
       const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
       const auto is_consumed_conj = [&](const Expr& conj) {
-        if (!conj || conj->Type() != TT::kBinaryExp) {
-          return false;
-        }
-        const auto& b = conj->AsBinaryExpression();
-        if (b.Op() != BO::kEquals && b.Op() != BO::kLessThan &&
-            b.Op() != BO::kLessThanEquals && b.Op() != BO::kGreaterThan &&
-            b.Op() != BO::kGreaterThanEquals) {
-          return false;
-        }
-        const Expr col_e = IsCol(b.Left())
-                               ? b.Left()
-                               : (IsCol(b.Right()) ? b.Right() : Expr{});
-        const Expr& val_e = IsCol(b.Left()) ? b.Right() : b.Left();
-        if (!col_e || !val_e || val_e->Type() != TT::kConstantValue) {
-          return false;
-        }
-        const int off = ColOff(col_e, sc);
-        return off >= 0 && consumed.contains(ToSlot(off));
+        return IsConsumedRangeConj(conj, sc, consumed);
       };
       const bool range_covers_filter =
           fcov || (one_disj && disjs.empty() && pt_sets.empty() &&
@@ -2781,18 +2827,27 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           (cost * (cov ? kCoveringIndexCostFactor : 1.0) * bloat) +
               IndexLeafPageIoCost(st, idx, eff_acc, ToD(st.Rows()), bloat));
       cost *= scan_uncertainty_mult(cov);
+      const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
       double rng_fcpu = 0.0;
-      if (filter && !range_covers_filter) {
-        double res_per_row = 0.0;
+      if (filter) {
+        Exprs rng_res;
         for (const Expr& conj : SplitConjuncts(filter)) {
           if (conj && !IsConstTrue(conj) && !is_consumed_conj(conj)) {
-            res_per_row += std::max(cost_model::kDefaultWeights.expr_eval_unit,
-                                    EstimateExprEvalCost(conj));
+            rng_res.push_back(conj);
           }
         }
-        rng_fcpu = eff_acc * res_per_row;
+        const double rng_out_est =
+            (st.IsMeasured() && st.Rows() > 0 && !card_ov.has_value())
+                ? std::min(rows, ToD(st.Rows()) * fsel)
+                : rows;
+        const double rng_min_sel =
+            (st.IsMeasured() && st.Rows() > 0 && eff_acc > 0.0)
+                ? std::clamp(rng_out_est / eff_acc, 0.0, 1.0)
+                : 0.0;
+        rng_fcpu = EstimateResidualScanFilterCpu(
+            std::move(rng_res), sc, st, eff_acc, rng_min_sel,
+            !ContainsVolatileCall(filter), ctx);
       }
-      const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
       push(std::move(p), cost, rows, cov, rng_fcpu);
     }
   }

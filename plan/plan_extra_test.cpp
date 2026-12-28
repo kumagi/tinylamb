@@ -4090,4 +4090,148 @@ TEST(PlanExtraTest, BitmapSkipAndMultiIndexScansChargeResidualFilterCpu) {
   db->DeleteAll();
 }
 
+TEST(PlanExtraTest, PointAndRangeIndexScanFilterCpuExcludesOnlyLeadingKeys) {
+  const std::string path = "idx_pts_fcpu_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const std::string tname = "t_pts";
+  const Schema sc(
+      tname,
+      {Column("k0", ValueType::kVarChar), Column("k1", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  TransactionContext tx = db->BeginContext();
+  ASSERT_SUCCESS(db->CreateTable(tx, sc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_k01", {0, 1}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_v, db->GetTable(tx, tname));
+  auto tbl = std::make_shared<Table>(std::move(tbl_v));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(
+      20000,
+      {ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 2, {},
+                                 {ValueFrequency{Value("a"), 10000, false}},
+                                 {ValueFrequency{Value("b"), 10000, false}},
+                                 {ValueFrequency{Value("a"), 10000, false},
+                                  ValueFrequency{Value("b"), 10000, false}},
+                                 0.0, 0.0, 10000.0, 8.0),
+       plan_detail::MakeUniformIntRangeStats(0, 99, 20000, 0),
+       plan_detail::MakeUniformIntRangeStats(0, 99, 20000, 0),
+       ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000, {}, {},
+                                 {}, {}, 0.0, 0.0, 1.0, 16.0)},
+      1, true);
+
+  const Expression k0 = ColumnValueExp(ColumnName(tname, "k0"));
+  const Expression k1 = ColumnValueExp(ColumnName(tname, "k1"));
+  const Expression c = ColumnValueExp(ColumnName(tname, "c"));
+  const Expression s = ColumnValueExp(ColumnName(tname, "s"));
+  auto mk_and = [](const Expression& l, const Expression& r) {
+    return BinaryExpressionExp(l, BinaryOperation::kAnd, r);
+  };
+  const Expression k0_in = InExpressionExp(
+      k0, {ConstantValueExp(Value("a")), ConstantValueExp(Value("b"))});
+  const Expression k0_eq = BinaryExpressionExp(k0, BinaryOperation::kEquals,
+                                               ConstantValueExp(Value("a")));
+  const Expression k1_in =
+      InExpressionExp(k1, {ConstantValueExp(Value(int64_t{1})),
+                           ConstantValueExp(Value(int64_t{2}))});
+  const Expression k1_eq = BinaryExpressionExp(
+      k1, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression c_eq = BinaryExpressionExp(
+      c, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression regex_k0 = std::make_shared<FunctionCallExpression>(
+      "REGEXP_CONTAINS",
+      std::vector<Expression>{k0, ConstantValueExp(Value("^a$"))});
+  const Expression regex_s = std::make_shared<FunctionCallExpression>(
+      "REGEXP_CONTAINS",
+      std::vector<Expression>{s, ConstantValueExp(Value("a.*b"))});
+  const Expression zero_udf = std::make_shared<FunctionCallExpression>(
+      "CUSTOM_ZERO_ARG_UDF", std::vector<Expression>{});
+
+  auto run_idx_alts = [&](const Expression& pred) {
+    cascades::Memo memo;
+    const cascades::GroupId g = memo.Build({tname}, {{pred, {tname}}});
+    cascades::RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = 1;
+    std::vector<cascades::PlanAlternative> pts;
+    std::vector<cascades::PlanAlternative> rng;
+    for (const auto& a :
+         FindImplRule("scan").Apply(memo, g, memo.Get(g).expressions.front(),
+                                    {}, cascades::PhysicalProperties{}, rctx)) {
+      const PlanBase* p = a.plan.get();
+      if (p->NodeKind() == PlanKind::kSelection) {
+        p = static_cast<const SelectionPlan*>(p)->Src().get();
+      }
+      if (p->NodeKind() == PlanKind::kIndexScan) {
+        const auto* is = static_cast<const IndexScanPlan*>(p);
+        if (!is->PointRanges().empty()) {
+          pts.push_back(a);
+        } else if (is->SkipPrefixCols() == 0) {
+          rng.push_back(a);
+        }
+      }
+    }
+    return std::pair{pts, rng};
+  };
+
+  // Pure leading IN and eq+IN consume all conjuncts -> 0 residual CPU.
+  const auto [pts_only, rng_unused] = run_idx_alts(k0_in);
+  ASSERT_EQ(pts_only.size(), 1U);
+  EXPECT_DOUBLE_EQ(pts_only[0].cost_breakdown.cpu, 0.0);
+  const auto [pts_eq_in, rng_unused2] = run_idx_alts(mk_and(k0_eq, k1_in));
+  ASSERT_EQ(pts_eq_in.size(), 1U);
+  EXPECT_DOUBLE_EQ(pts_eq_in[0].cost_breakdown.cpu, 0.0);
+
+  // REGEXP_CONTAINS(key_col), 0-col UDF, and non-leading k1=1 are NOT skipped.
+  const auto [pts_rx, r1] = run_idx_alts(mk_and(k0_in, regex_k0));
+  ASSERT_EQ(pts_rx.size(), 1U);
+  EXPECT_GT(pts_rx[0].cost_breakdown.cpu, 1000.0);
+  const auto [pts_udf, r2] = run_idx_alts(mk_and(k0_in, zero_udf));
+  ASSERT_EQ(pts_udf.size(), 1U);
+  EXPECT_GT(pts_udf[0].cost_breakdown.cpu, 1000.0);
+  const auto [pts_k1, r3] = run_idx_alts(mk_and(k0_in, k1_eq));
+  ASSERT_EQ(pts_k1.size(), 1U);
+  EXPECT_GT(pts_k1[0].cost_breakdown.cpu, 0.0);
+
+  // Range/eq IndexScan also charges REGEXP_CONTAINS(key_col) and 0-col UDF.
+  const auto [p4, rng_rx] = run_idx_alts(mk_and(k0_eq, regex_k0));
+  ASSERT_EQ(rng_rx.size(), 1U);
+  EXPECT_GT(rng_rx[0].cost_breakdown.cpu, 1000.0);
+  const auto [p5, rng_udf] = run_idx_alts(mk_and(k0_eq, zero_udf));
+  ASSERT_EQ(rng_udf.size(), 1U);
+  EXPECT_GT(rng_udf[0].cost_breakdown.cpu, 1000.0);
+
+  // Short-circuit decay: selective `c = 1` (1%) attenuates trailing `regex_s`
+  // on both point and range IndexScan (matching FullScan).
+  const auto [pts_heavy, r6] = run_idx_alts(mk_and(k0_in, regex_s));
+  const auto [pts_decay, r7] =
+      run_idx_alts(mk_and(k0_in, mk_and(c_eq, regex_s)));
+  ASSERT_EQ(pts_heavy.size(), 1U);
+  ASSERT_EQ(pts_decay.size(), 1U);
+  EXPECT_LT(pts_decay[0].cost_breakdown.cpu,
+            pts_heavy[0].cost_breakdown.cpu * 0.25);
+
+  const auto [p8, rng_heavy] = run_idx_alts(mk_and(k0_eq, regex_s));
+  const auto [p9, rng_decay] =
+      run_idx_alts(mk_and(k0_eq, mk_and(c_eq, regex_s)));
+  ASSERT_EQ(rng_heavy.size(), 1U);
+  ASSERT_EQ(rng_decay.size(), 1U);
+  EXPECT_LT(rng_decay[0].cost_breakdown.cpu,
+            rng_heavy[0].cost_breakdown.cpu * 0.25);
+
+  (void)rng_unused;
+  (void)rng_unused2;
+  (void)r1;
+  (void)r2;
+  (void)r3;
+  (void)p4;
+  (void)p5;
+  (void)r6;
+  (void)r7;
+  (void)p8;
+  (void)p9;
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
