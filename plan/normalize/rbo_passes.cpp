@@ -13329,6 +13329,1550 @@ size_t SimplifySetopsUnnestCteRec(
   return rw;
 }
 
+// ============================================================================
+// Top-down required-column pruning (R2-P1-25)
+// ============================================================================
+
+struct RequiredCols {
+  bool need_all{false};
+  // Lowercased bare column names (e.g. "a" from `a` or `a.field`).
+  StrSet bare{};
+  // Lowercased qualified names (e.g. "t.a" from `t.a` or `t.a.field`).
+  StrSet qualified{};
+  // Lowercased column-name suffixes of entries in `qualified`.
+  StrSet qualified_names{};
+
+  static RequiredCols All() { return RequiredCols{.need_all = true}; }
+  static RequiredCols None() { return RequiredCols{}; }
+
+  void MarkAll() {
+    need_all = true;
+    bare.clear();
+    qualified.clear();
+    qualified_names.clear();
+  }
+
+  void AddBare(Str name_low) {
+    if (!need_all && !name_low.empty()) {
+      bare.insert(std::move(name_low));
+    }
+  }
+
+  void AddQualified(const Str& qual_low, const Str& name_low) {
+    if (!need_all && !qual_low.empty() && !name_low.empty()) {
+      qualified.insert(qual_low + "." + name_low);
+      qualified_names.insert(name_low);
+    }
+  }
+
+  void MergeFrom(const RequiredCols& o) {
+    if (need_all) {
+      return;
+    }
+    if (o.need_all) {
+      MarkAll();
+      return;
+    }
+    bare.insert(o.bare.begin(), o.bare.end());
+    qualified.insert(o.qualified.begin(), o.qualified.end());
+    qualified_names.insert(o.qualified_names.begin(), o.qualified_names.end());
+  }
+
+  [[nodiscard]] bool MentionsDollarCol() const {
+    const auto has_pfx = [](const Str& s) { return s.starts_with("$col"); };
+    return rg::any_of(bare, has_pfx) || rg::any_of(qualified_names, has_pfx);
+  }
+};
+
+constexpr size_t kMaxColPruneDepth = 256;
+
+bool IsUnqualifiedCountStar(const Expr& e) {
+  return e != nullptr && rd::IsCol(e) && rd::ColOf(e).schema.empty() &&
+         rd::ColOf(e).name == "*";
+}
+
+void AddRequiredExpr(const Expr& e, const StrSet& known_quals,
+                     RequiredCols* req, size_t depth = 0);
+
+bool HasNonCountStar(const Expr& e) {
+  if (!e) {
+    return false;
+  }
+  RequiredCols tmp;
+  const StrSet empty_quals;
+  AddRequiredExpr(e, empty_quals, &tmp, 0);
+  return tmp.need_all;
+}
+
+void CollectVisibleQualifiersRec(  // NOLINT(misc-no-recursion)
+    const LogicalNode& n, StrSet* out, size_t depth) {
+  if (depth > 64) {
+    return;
+  }
+  const auto add_low = [&](SV s) {
+    if (!s.empty()) {
+      out->insert(AsciiToLower(s));
+    }
+  };
+  for (const Str& r : n.relations) {
+    add_low(r);
+  }
+  const LE& e = n.expr;
+  add_low(e.table);
+  add_low(e.cte_name);
+  add_low(e.unnest_alias);
+  add_low(e.offset_alias);
+  add_low(e.mark_column.schema);
+  add_low(e.output_schema.Name());
+  if (e.operation == LO::kCteAnchor) {
+    if (n.kids.size() == 2 && n.kids[1]) {
+      CollectVisibleQualifiersRec(*n.kids[1], out, depth + 1);
+    }
+    return;
+  }
+  if (e.operation == LO::kCteConsumer && n.kids.size() == 1) {
+    return;
+  }
+  for (const NodePtr& k : n.kids) {
+    if (k) {
+      CollectVisibleQualifiersRec(*k, out, depth + 1);
+    }
+  }
+}
+
+StrSet CollectVisibleQualifiers(const LogicalNode& n) {
+  StrSet out;
+  CollectVisibleQualifiersRec(n, &out, 0);
+  return out;
+}
+
+StrSet CollectConsumerAliasesLower(const LogicalNode& n) {
+  StrSet out;
+  if (!n.expr.table.empty()) {
+    out.insert(AsciiToLower(n.expr.table));
+  }
+  if (n.relations.size() == 1 && !n.relations[0].empty()) {
+    out.insert(AsciiToLower(n.relations[0]));
+  }
+  if (!n.expr.cte_name.empty()) {
+    out.insert(AsciiToLower(n.expr.cte_name));
+  }
+  return out;
+}
+
+void AddRequiredCol(const Col& c, const StrSet& known_quals,
+                    RequiredCols* req) {
+  if (req->need_all) {
+    return;
+  }
+  if (c.name.empty() || c.name == "*" || c.schema == "*" ||
+      c.name.find('*') != Str::npos || c.schema.find('*') != Str::npos) {
+    req->MarkAll();
+    return;
+  }
+  const size_t ndot = c.name.find('.');
+  const Str lead =
+      AsciiToLower(ndot == Str::npos ? SV(c.name) : SV(c.name).substr(0, ndot));
+  if (lead.empty() || lead == "*") {
+    req->MarkAll();
+    return;
+  }
+  if (c.schema.empty()) {
+    req->AddBare(lead);
+    return;
+  }
+  const Str sc_low = AsciiToLower(c.schema);
+  if (const size_t sdot = sc_low.find('.'); sdot != Str::npos) {
+    const Str head = sc_low.substr(0, sdot);
+    const Str rest = sc_low.substr(sdot + 1);
+    const size_t sdot2 = rest.find('.');
+    const Str top = sdot2 == Str::npos ? rest : rest.substr(0, sdot2);
+    if (head.empty() || head == "*" || top.empty() || top == "*") {
+      req->MarkAll();
+      return;
+    }
+    req->AddQualified(head, top);
+    if (!known_quals.contains(head)) {
+      req->AddBare(head);
+    }
+    return;
+  }
+  req->AddQualified(sc_low, lead);
+  if (!known_quals.contains(sc_low)) {
+    req->AddBare(sc_low);
+  }
+}
+
+void AddRequiredExpr(const Expr& e, const StrSet& known_quals,
+                     RequiredCols* req,  // NOLINT(misc-no-recursion)
+                     size_t depth) {
+  if (!e || req->need_all) {
+    return;
+  }
+  if (depth > kMaxColPruneDepth) {
+    req->MarkAll();
+    return;
+  }
+  const TT tt = e->Type();
+  if (tt == TT::kQueryExp || tt == TT::kLambdaExp) {
+    req->MarkAll();
+    return;
+  }
+  if (tt == TT::kColumnValue) {
+    AddRequiredCol(rd::ColOf(e), known_quals, req);
+    return;
+  }
+  if (tt == TT::kAggregateExp) {
+    const auto& a = e->AsAggregateExpression();
+    const bool count_star = a.GetType() == AT::kCount && !a.Distinct() &&
+                            IsUnqualifiedCountStar(a.Child());
+    if (!count_star) {
+      AddRequiredExpr(a.Child(), known_quals, req, depth + 1);
+    }
+    AddRequiredExpr(a.HavingCondition(), known_quals, req, depth + 1);
+    AddRequiredExpr(a.WhereFilter(), known_quals, req, depth + 1);
+    AddRequiredExpr(a.SecondaryArg(), known_quals, req, depth + 1);
+    for (const Expr& x : a.TrailingArgs()) {
+      AddRequiredExpr(x, known_quals, req, depth + 1);
+    }
+    for (const Expr& x : a.InnerGroupBy()) {
+      AddRequiredExpr(x, known_quals, req, depth + 1);
+    }
+    for (const auto& o : a.InnerOrderBy()) {
+      AddRequiredExpr(o.expression, known_quals, req, depth + 1);
+    }
+    return;
+  }
+  if (tt == TT::kWindowFunctionExp) {
+    const auto& w = e->AsWindowFunctionCallExpression();
+    const bool count_star = AsciiToUpper(w.function) == "COUNT" &&
+                            !w.distinct && w.args.size() == 1 &&
+                            IsUnqualifiedCountStar(w.args[0]);
+    if (!count_star) {
+      for (const Expr& arg : w.args) {
+        AddRequiredExpr(arg, known_quals, req, depth + 1);
+      }
+    }
+    AddRequiredExpr(w.where_filter, known_quals, req, depth + 1);
+    AddRequiredExpr(w.frame_start.offset, known_quals, req, depth + 1);
+    AddRequiredExpr(w.frame_end.offset, known_quals, req, depth + 1);
+    for (const Expr& p : w.partition_by) {
+      AddRequiredExpr(p, known_quals, req, depth + 1);
+    }
+    for (const auto& o : w.order_by) {
+      AddRequiredExpr(o.expression, known_quals, req, depth + 1);
+    }
+    for (const auto& o : w.inner_order_by) {
+      AddRequiredExpr(o.expression, known_quals, req, depth + 1);
+    }
+    return;
+  }
+  for (const Expr& ch : ExpressionChildren(e)) {
+    AddRequiredExpr(ch, known_quals, req, depth + 1);
+    if (req->need_all) {
+      return;
+    }
+  }
+}
+
+void AddNodeLocalGuardExprs(const LogicalNode& n, const StrSet& known_quals,
+                            RequiredCols* req) {
+  AddRequiredExpr(n.scan_filter, known_quals, req);
+  if (rd::HasPred(n.expr)) {
+    AddRequiredExpr(*n.expr.predicate, known_quals, req);
+  }
+  if (n.expr.demand_guard) {
+    AddRequiredExpr(*n.expr.demand_guard, known_quals, req);
+  }
+}
+
+void CollectSubtreeColumnRefs(  // NOLINT(misc-no-recursion)
+    const LogicalNode& n, RequiredCols* req, size_t depth = 0) {
+  if (req->need_all) {
+    return;
+  }
+  if (depth > kMaxColPruneDepth || n.sample_barrier ||
+      n.expr.relational_statement != nullptr) {
+    req->MarkAll();
+    return;
+  }
+  const LO op = n.expr.operation;
+  if (rd::OneOf(op, LO::kDerivedPlan, LO::kVectorSearch, LO::kRecursiveCte,
+                LO::kSample, LO::kApply, LO::kCteConsumer)) {
+    req->MarkAll();
+    return;
+  }
+  const StrSet empty_quals;
+  AddNodeLocalGuardExprs(n, empty_quals, req);
+  for (const NE& t : n.expr.target_list) {
+    AddRequiredExpr(t.expression, empty_quals, req);
+  }
+  for (const Expr& g : n.expr.grouping_sets) {
+    AddRequiredExpr(g, empty_quals, req);
+  }
+  for (const Expr& p : n.expr.partition_by) {
+    AddRequiredExpr(p, empty_quals, req);
+  }
+  for (const Col& cc : n.expr.correlated_columns) {
+    AddRequiredCol(cc, empty_quals, req);
+  }
+  for (const NodePtr& k : n.kids) {
+    if (k) {
+      CollectSubtreeColumnRefs(*k, req, depth + 1);
+      if (req->need_all) {
+        return;
+      }
+    }
+  }
+}
+
+struct TargetCands {
+  // Lowercased (qualifier, name) pairs that may refer to this output slot.
+  std::vector<std::pair<Str, Str>> pairs{};
+  // True when `t.name.empty()` and `t.expression` is an unqualified column,
+  // whose runtime qualifier is inherited from the child schema.
+  bool bare_unaliased_col{false};
+  bool force_keep{false};
+
+  void AddPair(Str q_low, Str n_low) {
+    if (n_low.empty() || n_low == "*" || q_low == "*" ||
+        n_low.find('*') != Str::npos || n_low.find('.') != Str::npos ||
+        q_low.find('*') != Str::npos) {
+      force_keep = true;
+      return;
+    }
+    for (const auto& [eq, en] : pairs) {
+      if (eq == q_low && en == n_low) {
+        return;
+      }
+    }
+    pairs.emplace_back(std::move(q_low), std::move(n_low));
+  }
+
+  [[nodiscard]] bool MatchesBare(const Str& b_low) const {
+    return rg::any_of(pairs, [&](const auto& p) { return p.second == b_low; });
+  }
+
+  [[nodiscard]] bool MatchesQualified(const Str& q_low,
+                                      const Str& n_low) const {
+    return rg::any_of(pairs, [&](const auto& p) {
+      if (p.second != n_low) {
+        return false;
+      }
+      return p.first == q_low || (bare_unaliased_col && p.first.empty());
+    });
+  }
+};
+
+void AddSchemaColToCands(const Column* sc_col, const Str& sc_name_low,
+                         TargetCands* out) {
+  if (sc_col == nullptr) {
+    return;
+  }
+  const Col& sn = sc_col->Name();
+  if (sn.name.empty()) {
+    return;
+  }
+  const Str sq = AsciiToLower(sn.schema);
+  const Str snm = AsciiToLower(sn.name);
+  out->AddPair(sq, snm);
+  if (sq.empty() && !sc_name_low.empty()) {
+    out->AddPair(sc_name_low, snm);
+  }
+}
+
+TargetCands BuildNamedTargetCands(const NE& t, size_t idx, const Column* sc_col,
+                                  const Str& sc_name_low) {
+  TargetCands out;
+  if (!t.name.empty()) {
+    const Col cn(t.name);
+    out.AddPair(AsciiToLower(cn.schema), AsciiToLower(cn.name));
+    if (rd::IsCol(t.expression)) {
+      const Col& ec = rd::ColOf(t.expression);
+      if (cn.schema.empty() && !ec.schema.empty() &&
+          IdentifierEquals(cn.name, ec.name)) {
+        out.AddPair(AsciiToLower(ec.schema), AsciiToLower(ec.name));
+      }
+    }
+  } else if (rd::IsCol(t.expression)) {
+    const Col& ec = rd::ColOf(t.expression);
+    const Str eq = AsciiToLower(ec.schema);
+    out.AddPair(eq, AsciiToLower(ec.name));
+    if (eq.empty()) {
+      out.bare_unaliased_col = true;
+    }
+  } else {
+    out.AddPair("", "$col" + std::to_string(idx));
+  }
+  AddSchemaColToCands(sc_col, sc_name_low, &out);
+  return out;
+}
+
+// Returns false (fail closed) if any required name is ambiguous (>= 2 matching
+// slots) or if `require_all_matched` is true and a required name matches 0.
+bool MatchRequiredAgainstSlots(const std::vector<TargetCands>& slots,
+                               const RequiredCols& req,
+                               bool require_all_matched,
+                               std::vector<bool>* matched_out) {
+  if (req.need_all) {
+    return false;
+  }
+  for (const Str& b : req.bare) {
+    size_t hits = 0;
+    size_t last = 0;
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].MatchesBare(b)) {
+        ++hits;
+        last = i;
+        if (hits >= 2) {
+          return false;
+        }
+      }
+    }
+    if (hits == 1 && matched_out != nullptr && last < matched_out->size()) {
+      (*matched_out)[last] = true;
+    } else if (hits == 0 && require_all_matched) {
+      return false;
+    }
+  }
+  for (const Str& qn : req.qualified) {
+    const size_t dot = qn.find('.');
+    if (dot == Str::npos || dot == 0 || dot + 1 >= qn.size()) {
+      return false;
+    }
+    const Str rq = qn.substr(0, dot);
+    const Str rn = qn.substr(dot + 1);
+    size_t hits = 0;
+    size_t last = 0;
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].MatchesQualified(rq, rn)) {
+        ++hits;
+        last = i;
+        if (hits >= 2) {
+          return false;
+        }
+      }
+    }
+    if (hits == 1 && matched_out != nullptr && last < matched_out->size()) {
+      (*matched_out)[last] = true;
+    } else if (hits == 0 && require_all_matched) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HasAnonComputedTarget(const TVec& targets) {
+  return rg::any_of(targets, [](const NE& t) {
+    return t.name.empty() && !rd::IsCol(t.expression);
+  });
+}
+
+bool ProjTargetSafeToDrop(const Memo& m, const NE& t) {
+  return t.expression != nullptr && !HasNonCountStar(t.expression) &&
+         rd::SafePlannerExpression(m, t.expression);
+}
+
+bool AggTargetSafeToDrop(const Memo& m, const NE& t) {
+  if (!t.expression || HasNonCountStar(t.expression)) {
+    return false;
+  }
+  if (t.expression->Type() == TT::kAggregateExp) {
+    const auto& a = t.expression->AsAggregateExpression();
+    if (!rd::SimpleAgg(a) || a.GetNullHandling() != NullHandling::kDefault) {
+      return false;
+    }
+    if (!rd::OneOf(a.GetType(), AT::kCount, AT::kMin, AT::kMax,
+                   AT::kAnyValue)) {
+      return false;
+    }
+    if (a.GetType() == AT::kCount && !a.Distinct() &&
+        (!a.Child() || IsUnqualifiedCountStar(a.Child()))) {
+      return true;
+    }
+    return a.Child() != nullptr && rd::SafePlannerExpression(m, a.Child());
+  }
+  if (rd::ContainsAggregate(t.expression)) {
+    return false;
+  }
+  return rd::SafePlannerExpression(m, t.expression);
+}
+
+Schema FilterSchemaByMask(const Schema& sc, const std::vector<bool>& keep) {
+  std::vector<Column> cols;
+  cols.reserve(keep.size());
+  for (size_t i = 0; i < keep.size() && i < sc.ColumnCount(); ++i) {
+    if (keep[i]) {
+      cols.push_back(sc.GetColumn(i));
+    }
+  }
+  return Schema(Str(sc.Name()), std::move(cols));
+}
+
+template <typename T>
+std::vector<T> FilterVecByMask(const std::vector<T>& v,
+                               const std::vector<bool>& keep) {
+  std::vector<T> out;
+  out.reserve(keep.size());
+  for (size_t i = 0; i < keep.size() && i < v.size(); ++i) {
+    if (keep[i]) {
+      out.push_back(v[i]);
+    }
+  }
+  return out;
+}
+
+// True when `n` produces an explicit, self-contained output list (projection,
+// aggregation, or aligned union-all, optionally wrapped in unary/CTE
+// pass-through nodes) so shrinking an inner child cannot silently alter `n`'s
+// output schema without propagating `kept_mask`. When `expected_cols` is set,
+// also checks that `n`'s output arity equals `*expected_cols`.
+bool CanShrinkWrapperOutputSchema(  // NOLINT(misc-no-recursion)
+    const LogicalNode& n, std::optional<size_t> expected_cols,
+    size_t depth = 0) {
+  if (depth > 64 || n.sample_barrier ||
+      n.expr.relational_statement != nullptr) {
+    return false;
+  }
+  const auto matches_cols = [&](size_t cnt) {
+    return !expected_cols.has_value() || cnt == *expected_cols;
+  };
+  const LO op = n.expr.operation;
+  if (op == LO::kProjection && n.kids.size() == 1 && n.kids[0] &&
+      !n.expr.target_list.empty()) {
+    const size_t nt = n.expr.target_list.size();
+    return matches_cols(nt) && (n.expr.output_schema.ColumnCount() == 0 ||
+                                n.expr.output_schema.ColumnCount() == nt);
+  }
+  if (op == LO::kAggregation && n.kids.size() == 1 && n.kids[0] &&
+      !n.expr.target_list.empty()) {
+    const auto& gkeys = n.expr.grouping_sets.empty() ? n.expr.partition_by
+                                                     : n.expr.grouping_sets;
+    const size_t total = gkeys.size() + n.expr.target_list.size();
+    return matches_cols(total) && (n.expr.output_schema.ColumnCount() == 0 ||
+                                   n.expr.output_schema.ColumnCount() == total);
+  }
+  if (op == LO::kUnionAll && n.kids.size() >= 2) {
+    const size_t sc = n.expr.output_schema.ColumnCount();
+    const std::optional<size_t> next_exp =
+        sc > 0 ? std::optional<size_t>(sc) : expected_cols;
+    return (sc == 0 || matches_cols(sc)) && n.kids[0] != nullptr &&
+           CanShrinkWrapperOutputSchema(*n.kids[0], next_exp, depth + 1);
+  }
+  if (rd::OneOf(op, LO::kSelection, LO::kLimit, LO::kSort, LO::kTopN) &&
+      n.kids.size() == 1 && n.kids[0]) {
+    const size_t sc = n.expr.output_schema.ColumnCount();
+    const std::optional<size_t> next_exp =
+        sc > 0 ? std::optional<size_t>(sc) : expected_cols;
+    return (sc == 0 || matches_cols(sc)) &&
+           CanShrinkWrapperOutputSchema(*n.kids[0], next_exp, depth + 1);
+  }
+  if (op == LO::kCteAnchor && n.kids.size() == 2 && n.kids[1]) {
+    return CanShrinkWrapperOutputSchema(*n.kids[1], expected_cols, depth + 1);
+  }
+  if (op == LO::kCteConsumer && n.kids.size() == 1 && n.kids[0]) {
+    const size_t sc = n.expr.output_schema.ColumnCount();
+    const std::optional<size_t> next_exp =
+        sc > 0 ? std::optional<size_t>(sc) : expected_cols;
+    return (sc == 0 || matches_cols(sc)) &&
+           CanShrinkWrapperOutputSchema(*n.kids[0], next_exp, depth + 1);
+  }
+  return false;
+}
+
+RequiredCols TranslateConsumerReqToProducer(const RequiredCols& local_req,
+                                            const StrSet& aliases) {
+  if (local_req.need_all || aliases.empty()) {
+    return RequiredCols::All();
+  }
+  RequiredCols out;
+  for (const Str& b : local_req.bare) {
+    out.AddBare(b);
+  }
+  for (const Str& qn : local_req.qualified) {
+    const size_t dot = qn.find('.');
+    if (dot == Str::npos || dot == 0 || dot + 1 >= qn.size()) {
+      return RequiredCols::All();
+    }
+    const Str q = qn.substr(0, dot);
+    const Str n = qn.substr(dot + 1);
+    if (aliases.contains(q)) {
+      out.AddBare(n);
+    }
+  }
+  return out;
+}
+
+struct CteDemandEntry {
+  RequiredCols demand{RequiredCols::None()};
+  size_t seen_consumers{0};
+};
+
+using CteDemandScope = std::unordered_map<plan_ir::CteId, CteDemandEntry*>;
+
+void MarkAllActiveCtesNeedAll(CteDemandScope* scope) {
+  for (auto& [cid, entry] : *scope) {
+    (void)cid;
+    if (entry != nullptr) {
+      entry->demand.MarkAll();
+    }
+  }
+}
+
+struct UnionBranchWrapperReq {
+  LogicalNode* proj{nullptr};
+  RequiredCols req{};
+};
+
+bool CollectUnionBranchPrunables(  // NOLINT(misc-no-recursion)
+    LogicalNode& n, size_t ncols, std::vector<LogicalNode*>* projs,
+    std::vector<LogicalNode*>* inner_unions,
+    std::vector<LogicalNode*>* wrappers,
+    std::vector<UnionBranchWrapperReq>* wrapper_reqs, RequiredCols wreq,
+    size_t depth) {
+  if (depth > 64 || n.sample_barrier ||
+      n.expr.relational_statement != nullptr ||
+      n.tag_hint.starts_with("or_union_branch:")) {
+    return false;
+  }
+  const LO op = n.expr.operation;
+  if (rd::OneOf(op, LO::kSelection, LO::kLimit, LO::kSort, LO::kTopN) &&
+      n.kids.size() == 1 && n.kids[0] &&
+      n.expr.output_schema.ColumnCount() == 0) {
+    const StrSet known = CollectVisibleQualifiers(*n.kids[0]);
+    AddNodeLocalGuardExprs(n, known, &wreq);
+    for (const NE& t : n.expr.target_list) {
+      AddRequiredExpr(t.expression, known, &wreq);
+    }
+    for (const Expr& p : n.expr.partition_by) {
+      AddRequiredExpr(p, known, &wreq);
+    }
+    for (const Expr& g : n.expr.grouping_sets) {
+      AddRequiredExpr(g, known, &wreq);
+    }
+    if (wreq.need_all) {
+      return false;
+    }
+    wrappers->push_back(&n);
+    return CollectUnionBranchPrunables(*n.kids[0], ncols, projs, inner_unions,
+                                       wrappers, wrapper_reqs, std::move(wreq),
+                                       depth + 1);
+  }
+  if (op == LO::kUnionAll && n.kids.size() >= 2 && wreq.bare.empty() &&
+      wreq.qualified.empty() && !n.scan_filter && !rd::HasPred(n.expr) &&
+      !n.expr.demand_guard &&
+      (n.expr.output_schema.ColumnCount() == 0 ||
+       n.expr.output_schema.ColumnCount() == ncols) &&
+      (n.expr.target_list.empty() || n.expr.target_list.size() == ncols)) {
+    inner_unions->push_back(&n);
+    return rg::all_of(n.kids, [&](const NodePtr& k) {
+      return k != nullptr && CollectUnionBranchPrunables(
+                                 *k, ncols, projs, inner_unions, wrappers,
+                                 wrapper_reqs, RequiredCols::None(), depth + 1);
+    });
+  }
+  if (op == LO::kProjection && n.kids.size() == 1 && n.kids[0] &&
+      !n.scan_filter && n.expr.target_list.size() == ncols &&
+      (n.expr.output_schema.ColumnCount() == 0 ||
+       n.expr.output_schema.ColumnCount() == ncols)) {
+    projs->push_back(&n);
+    if (!wreq.bare.empty() || !wreq.qualified.empty()) {
+      wrapper_reqs->push_back(
+          UnionBranchWrapperReq{.proj = &n, .req = std::move(wreq)});
+    }
+    return true;
+  }
+  return false;
+}
+
+std::vector<TargetCands> BuildProjectionSlotCands(const LE& e,
+                                                  const Schema* eff_sc) {
+  const bool has_sc =
+      eff_sc != nullptr && eff_sc->ColumnCount() == e.target_list.size();
+  const Str sc_name_low = has_sc ? AsciiToLower(eff_sc->Name()) : Str{};
+  std::vector<TargetCands> slots;
+  slots.reserve(e.target_list.size());
+  for (size_t i = 0; i < e.target_list.size(); ++i) {
+    const Column* sc_col = has_sc ? &eff_sc->GetColumn(i) : nullptr;
+    slots.push_back(
+        BuildNamedTargetCands(e.target_list[i], i, sc_col, sc_name_low));
+  }
+  return slots;
+}
+
+struct ColPruneResult {
+  size_t rewrites{0};
+  bool schema_changed{false};
+  std::vector<bool> kept_mask{};
+};
+
+ColPruneResult PruneUnusedColumnsRec(  // NOLINT(misc-no-recursion)
+    const Memo& m, NodePtr& node, const RequiredCols& req,
+    const Schema* inherited_sc, CteDemandScope* cte_scope, size_t depth) {
+  if (!node) {
+    return {};
+  }
+  if (depth > kMaxColPruneDepth) {
+    MarkAllActiveCtesNeedAll(cte_scope);
+    return {};
+  }
+  LE& e = node->expr;
+  const LO op = e.operation;
+
+  const auto recurse_all_kids = [&]() -> ColPruneResult {
+    size_t rw = 0;
+    for (NodePtr& k : node->kids) {
+      if (k) {
+        rw += PruneUnusedColumnsRec(m, k, RequiredCols::All(), nullptr,
+                                    cte_scope, depth + 1)
+                  .rewrites;
+      }
+    }
+    return {.rewrites = rw, .schema_changed = false};
+  };
+
+  if (e.relational_statement != nullptr) {
+    if (op == LO::kApply) {
+      MarkAllActiveCtesNeedAll(cte_scope);
+    }
+    return recurse_all_kids();
+  }
+  if (node->sample_barrier || op == LO::kSample) {
+    return recurse_all_kids();
+  }
+
+  switch (op) {
+    case LO::kScan:
+    case LO::kValues:
+    case LO::kDummyScan:
+    case LO::kRecursiveCte:
+    case LO::kDerivedPlan:
+    case LO::kVectorSearch:
+      return {};
+
+    case LO::kEmpty:
+    case LO::kSample:
+      return recurse_all_kids();
+
+    case LO::kCteConsumer: {
+      const StrSet aliases = CollectConsumerAliasesLower(*node);
+      RequiredCols local_req = req;
+      AddNodeLocalGuardExprs(*node, aliases, &local_req);
+      RequiredCols prod_req =
+          TranslateConsumerReqToProducer(local_req, aliases);
+      if (node->kids.empty()) {
+        if (const auto it = cte_scope->find(e.cte_id);
+            it != cte_scope->end() && it->second != nullptr) {
+          it->second->demand.MergeFrom(prod_req);
+          ++it->second->seen_consumers;
+        }
+        return {};
+      }
+      if (node->kids.size() != 1 || !node->kids[0]) {
+        return recurse_all_kids();
+      }
+      const size_t sc_cnt = e.output_schema.ColumnCount();
+      if (sc_cnt > 0 && !CanShrinkWrapperOutputSchema(*node->kids[0], sc_cnt)) {
+        prod_req.MarkAll();
+      }
+      const Schema* pass_sc = sc_cnt > 0 ? &e.output_schema : nullptr;
+      ColPruneResult cres = PruneUnusedColumnsRec(
+          m, node->kids[0], prod_req, pass_sc, cte_scope, depth + 1);
+      if (cres.schema_changed) {
+        if (sc_cnt > 0) {
+          e.output_schema =
+              cres.kept_mask.size() == sc_cnt
+                  ? FilterSchemaByMask(e.output_schema, cres.kept_mask)
+                  : Schema{};
+        }
+        node->rbo_flags |= kRboCteColPruned;
+        node->is_base_group = false;
+      }
+      return cres;
+    }
+
+    case LO::kCteAnchor: {
+      if (node->kids.size() != 2 || !node->kids[0] || !node->kids[1]) {
+        return recurse_all_kids();
+      }
+      const plan_ir::CteId cid = e.cte_id;
+      std::vector<NodePtr*> consumers;
+      CollectCteConsumerSlots(node->kids[1], cid, &consumers);
+      const size_t expected_consumers = consumers.size();
+
+      CteDemandEntry entry;
+      CteDemandEntry* prev_entry = nullptr;
+      bool had_prev = false;
+      if (const auto it = cte_scope->find(cid); it != cte_scope->end()) {
+        prev_entry = it->second;
+        had_prev = true;
+      }
+      (*cte_scope)[cid] = &entry;
+      ColPruneResult body_res = PruneUnusedColumnsRec(
+          m, node->kids[1], req, inherited_sc, cte_scope, depth + 1);
+      if (had_prev) {
+        (*cte_scope)[cid] = prev_entry;
+      } else {
+        cte_scope->erase(cid);
+      }
+
+      LogicalNode& prod = *node->kids[0];
+      if (prod.expr.operation != LO::kCteProducer || prod.kids.size() != 1 ||
+          !prod.kids[0]) {
+        const size_t prw =
+            PruneUnusedColumnsRec(m, node->kids[0], RequiredCols::All(),
+                                  nullptr, cte_scope, depth + 1)
+                .rewrites;
+        body_res.rewrites += prw;
+        return body_res;
+      }
+      RequiredCols prod_req = entry.demand;
+      bool cte_blocked = expected_consumers == 0 ||
+                         entry.seen_consumers != expected_consumers ||
+                         prod.sample_barrier ||
+                         prod.expr.relational_statement != nullptr;
+      Schema meta_sc_copy;
+      if (const auto* meta = m.Ctes().Find(cid)) {
+        if (meta->is_recursive || meta->has_sample) {
+          cte_blocked = true;
+        }
+        if (meta->output_schema.ColumnCount() > 0) {
+          meta_sc_copy = meta->output_schema;
+        }
+      }
+      LogicalNode& prod_body = *prod.kids[0];
+      const size_t prod_sc_cnt = prod.expr.output_schema.ColumnCount();
+      const size_t ref_sc_cnt =
+          prod_sc_cnt > 0 ? prod_sc_cnt : meta_sc_copy.ColumnCount();
+      const std::optional<size_t> ref_sc_opt =
+          ref_sc_cnt > 0 ? std::optional<size_t>(ref_sc_cnt) : std::nullopt;
+      // Require an explicit fixed-output producer (projection/agg/union-all) so
+      // an unprojected pass-through CTE (e.g. `kCteProducer(kCteConsumer(ia))`)
+      // cannot silently lose columns when an outer CTE is narrowed without
+      // setting `kRboCteColPruned` on this anchor.
+      if (!CanShrinkWrapperOutputSchema(prod_body, ref_sc_opt)) {
+        cte_blocked = true;
+      }
+      if (cte_blocked) {
+        prod_req.MarkAll();
+      }
+      const Schema* prod_pass_sc =
+          prod_sc_cnt > 0
+              ? &prod.expr.output_schema
+              : (meta_sc_copy.ColumnCount() > 0 ? &meta_sc_copy : nullptr);
+      ColPruneResult prod_res = PruneUnusedColumnsRec(
+          m, prod.kids[0], prod_req, prod_pass_sc, cte_scope, depth + 1);
+      if (prod_res.schema_changed) {
+        LogicalNode& new_body = *prod.kids[0];
+        if (prod_sc_cnt > 0 && prod_res.kept_mask.size() == prod_sc_cnt) {
+          prod.expr.output_schema =
+              FilterSchemaByMask(prod.expr.output_schema, prod_res.kept_mask);
+          if (new_body.expr.output_schema.ColumnCount() == 0) {
+            new_body.expr.output_schema = prod.expr.output_schema;
+          }
+        } else if (meta_sc_copy.ColumnCount() > 0 &&
+                   prod_res.kept_mask.size() == meta_sc_copy.ColumnCount()) {
+          Schema filtered =
+              FilterSchemaByMask(meta_sc_copy, prod_res.kept_mask);
+          if (new_body.expr.output_schema.ColumnCount() == 0) {
+            new_body.expr.output_schema = filtered;
+          }
+          prod.expr.output_schema = std::move(filtered);
+        } else if (new_body.expr.output_schema.ColumnCount() > 0) {
+          prod.expr.output_schema = new_body.expr.output_schema;
+        } else {
+          prod.expr.output_schema = Schema{};
+        }
+        prod.is_base_group = false;
+        node->rbo_flags |= kRboCteColPruned;
+        if (!prod_res.kept_mask.empty()) {
+          std::vector<NodePtr*> live_consumers;
+          CollectCteConsumerSlots(node->kids[1], cid, &live_consumers);
+          for (NodePtr* cslot : live_consumers) {
+            if (*cslot && (*cslot)->expr.output_schema.ColumnCount() ==
+                              prod_res.kept_mask.size()) {
+              (*cslot)->expr.output_schema = FilterSchemaByMask(
+                  (*cslot)->expr.output_schema, prod_res.kept_mask);
+              (*cslot)->is_base_group = false;
+            }
+          }
+        }
+      }
+      body_res.rewrites += prod_res.rewrites;
+      return body_res;
+    }
+
+    case LO::kCteProducer:
+      return recurse_all_kids();
+
+    case LO::kProjection: {
+      if (node->kids.size() != 1 || !node->kids[0] || e.target_list.empty()) {
+        return recurse_all_kids();
+      }
+      const size_t n = e.target_list.size();
+      const size_t own_sc_cnt = e.output_schema.ColumnCount();
+      const bool own_has_sc = own_sc_cnt == n;
+      const bool own_sc_ok = own_sc_cnt == 0 || own_has_sc;
+      const Schema* eff_sc =
+          own_has_sc ? &e.output_schema
+                     : ((own_sc_cnt == 0 && inherited_sc != nullptr &&
+                         inherited_sc->ColumnCount() == n)
+                            ? inherited_sc
+                            : nullptr);
+      const bool any_star = rg::any_of(e.target_list, [](const NE& t) {
+        return !t.expression || HasNonCountStar(t.expression);
+      });
+      size_t rw = 0;
+      bool self_changed = false;
+      std::vector<bool> kept_mask;
+      if (!req.need_all && n >= 2 && own_sc_ok && !any_star &&
+          !(req.MentionsDollarCol() && HasAnonComputedTarget(e.target_list))) {
+        const std::vector<TargetCands> slots =
+            BuildProjectionSlotCands(e, eff_sc);
+        std::vector<bool> keep(n, false);
+        if (MatchRequiredAgainstSlots(slots, req,
+                                      /*require_all_matched=*/false, &keep)) {
+          size_t kept = 0;
+          for (size_t i = 0; i < n; ++i) {
+            if (slots[i].force_keep ||
+                !ProjTargetSafeToDrop(m, e.target_list[i])) {
+              keep[i] = true;
+            }
+            if (keep[i]) {
+              ++kept;
+            }
+          }
+          if (kept == 0) {
+            keep[0] = true;
+            kept = 1;
+          }
+          if (kept < n) {
+            e.target_list = FilterVecByMask(e.target_list, keep);
+            if (own_has_sc) {
+              e.output_schema = FilterSchemaByMask(e.output_schema, keep);
+            }
+            node->is_base_group = false;
+            rw += 1;
+            self_changed = true;
+            kept_mask = std::move(keep);
+          }
+        }
+      }
+      RequiredCols child_req =
+          any_star ? RequiredCols::All() : RequiredCols::None();
+      if (!child_req.need_all) {
+        const StrSet known = CollectVisibleQualifiers(*node->kids[0]);
+        AddNodeLocalGuardExprs(*node, known, &child_req);
+        for (const NE& t : e.target_list) {
+          AddRequiredExpr(t.expression, known, &child_req);
+        }
+      }
+      const ColPruneResult cres = PruneUnusedColumnsRec(
+          m, node->kids[0], child_req, nullptr, cte_scope, depth + 1);
+      return {.rewrites = rw + cres.rewrites,
+              .schema_changed = self_changed,
+              .kept_mask = std::move(kept_mask)};
+    }
+
+    case LO::kSelection:
+    case LO::kLimit:
+    case LO::kSort:
+    case LO::kTopN: {
+      if (node->kids.size() != 1 || !node->kids[0]) {
+        return recurse_all_kids();
+      }
+      const size_t sc_cnt = e.output_schema.ColumnCount();
+      RequiredCols child_req = req;
+      if (sc_cnt > 0 && !CanShrinkWrapperOutputSchema(*node->kids[0], sc_cnt)) {
+        child_req.MarkAll();
+      }
+      if (!child_req.need_all) {
+        const StrSet known = CollectVisibleQualifiers(*node->kids[0]);
+        AddNodeLocalGuardExprs(*node, known, &child_req);
+        for (const NE& t : e.target_list) {
+          AddRequiredExpr(t.expression, known, &child_req);
+        }
+        for (const Expr& p : e.partition_by) {
+          AddRequiredExpr(p, known, &child_req);
+        }
+        for (const Expr& g : e.grouping_sets) {
+          AddRequiredExpr(g, known, &child_req);
+        }
+      }
+      const Schema* pass_sc = sc_cnt > 0 ? &e.output_schema : inherited_sc;
+      ColPruneResult cres = PruneUnusedColumnsRec(
+          m, node->kids[0], child_req, pass_sc, cte_scope, depth + 1);
+      if (cres.schema_changed) {
+        if (sc_cnt > 0) {
+          e.output_schema =
+              cres.kept_mask.size() == sc_cnt
+                  ? FilterSchemaByMask(e.output_schema, cres.kept_mask)
+                  : Schema{};
+        }
+        node->is_base_group = false;
+      }
+      return cres;
+    }
+
+    case LO::kDistinct:
+      return recurse_all_kids();
+
+    case LO::kAggregation: {
+      if (node->kids.size() != 1 || !node->kids[0] || e.target_list.empty()) {
+        return recurse_all_kids();
+      }
+      const auto& gkeys =
+          e.grouping_sets.empty() ? e.partition_by : e.grouping_sets;
+      const size_t ng = gkeys.size();
+      const size_t nt = e.target_list.size();
+      const bool has_agg = rg::any_of(e.target_list, [](const NE& t) {
+        return t.expression && rd::ContainsAggregate(t.expression);
+      });
+      const size_t own_sc_cnt = e.output_schema.ColumnCount();
+      const bool own_has_sc = has_agg && own_sc_cnt == ng + nt;
+      const bool own_sc_ok = own_sc_cnt == 0 || own_has_sc;
+      const Schema* eff_sc =
+          own_has_sc ? &e.output_schema
+                     : ((own_sc_cnt == 0 && inherited_sc != nullptr &&
+                         inherited_sc->ColumnCount() == ng + nt)
+                            ? inherited_sc
+                            : nullptr);
+      size_t rw = 0;
+      bool self_changed = false;
+      std::vector<bool> kept_mask;
+      const StrSet known = CollectVisibleQualifiers(*node->kids[0]);
+      if (!req.need_all && has_agg && nt >= 2 && own_sc_ok &&
+          !(req.MentionsDollarCol() && HasAnonComputedTarget(e.target_list))) {
+        RequiredCols agg_req = req;
+        AddNodeLocalGuardExprs(*node, known, &agg_req);
+        if (!agg_req.need_all) {
+          const Str sc_name_low =
+              eff_sc != nullptr ? AsciiToLower(eff_sc->Name()) : Str{};
+          std::vector<TargetCands> slots;
+          slots.reserve(ng + nt);
+          bool gkeys_ok = true;
+          for (size_t i = 0; i < ng; ++i) {
+            if (!gkeys[i]) {
+              gkeys_ok = false;
+              break;
+            }
+            TargetCands gc;
+            if (rd::IsCol(gkeys[i])) {
+              const Col& c = rd::ColOf(gkeys[i]);
+              gc.AddPair(AsciiToLower(c.schema), AsciiToLower(c.name));
+              if (!c.schema.empty()) {
+                gc.AddPair("", AsciiToLower(c.name));
+              }
+            } else {
+              gc.AddPair("", "group_key_" + std::to_string(i));
+            }
+            if (eff_sc != nullptr) {
+              AddSchemaColToCands(&eff_sc->GetColumn(i), sc_name_low, &gc);
+            }
+            slots.push_back(std::move(gc));
+          }
+          for (size_t i = 0; i < nt; ++i) {
+            const Column* sc_col =
+                eff_sc != nullptr ? &eff_sc->GetColumn(ng + i) : nullptr;
+            slots.push_back(BuildNamedTargetCands(e.target_list[i], i, sc_col,
+                                                  sc_name_low));
+          }
+          std::vector<bool> keep_all(ng + nt, false);
+          if (gkeys_ok && MatchRequiredAgainstSlots(
+                              slots, agg_req,
+                              /*require_all_matched=*/false, &keep_all)) {
+            for (size_t i = 0; i < ng; ++i) {
+              keep_all[i] = true;
+            }
+            size_t kept_t = 0;
+            size_t kept_agg_t = 0;
+            size_t first_agg_idx = nt;
+            for (size_t i = 0; i < nt; ++i) {
+              const bool is_agg_t =
+                  e.target_list[i].expression &&
+                  rd::ContainsAggregate(e.target_list[i].expression);
+              if (is_agg_t && first_agg_idx == nt) {
+                first_agg_idx = i;
+              }
+              if (slots[ng + i].force_keep ||
+                  !AggTargetSafeToDrop(m, e.target_list[i])) {
+                keep_all[ng + i] = true;
+              }
+              if (keep_all[ng + i]) {
+                ++kept_t;
+                if (is_agg_t) {
+                  ++kept_agg_t;
+                }
+              }
+            }
+            // ImplAggregation requires at least one aggregate target when
+            // lowering through AggregationPlan (and non-empty target_list).
+            if (kept_agg_t == 0 && first_agg_idx < nt) {
+              keep_all[ng + first_agg_idx] = true;
+              ++kept_t;
+            } else if (kept_t == 0) {
+              keep_all[ng] = true;
+              kept_t = 1;
+            }
+            if (kept_t < nt) {
+              std::vector<bool> keep_t(
+                  keep_all.begin() + static_cast<std::ptrdiff_t>(ng),
+                  keep_all.end());
+              e.target_list = FilterVecByMask(e.target_list, keep_t);
+              if (own_has_sc) {
+                e.output_schema = FilterSchemaByMask(e.output_schema, keep_all);
+              }
+              node->is_base_group = false;
+              rw += 1;
+              self_changed = true;
+              kept_mask = std::move(keep_all);
+            }
+          }
+        }
+      }
+      RequiredCols child_req = RequiredCols::None();
+      AddNodeLocalGuardExprs(*node, known, &child_req);
+      for (const Expr& g : e.grouping_sets) {
+        AddRequiredExpr(g, known, &child_req);
+      }
+      for (const Expr& p : e.partition_by) {
+        AddRequiredExpr(p, known, &child_req);
+      }
+      for (const NE& t : e.target_list) {
+        AddRequiredExpr(t.expression, known, &child_req);
+      }
+      const ColPruneResult cres = PruneUnusedColumnsRec(
+          m, node->kids[0], child_req, nullptr, cte_scope, depth + 1);
+      return {.rewrites = rw + cres.rewrites,
+              .schema_changed = self_changed,
+              .kept_mask = std::move(kept_mask)};
+    }
+
+    case LO::kWindow: {
+      if (node->kids.size() != 1 || !node->kids[0] || e.target_list.empty()) {
+        return recurse_all_kids();
+      }
+      // WindowPlan appends `target_list` onto child schema; tests occasionally
+      // store child-only `output_schema` on kWindow, so fail closed when set.
+      if (e.output_schema.ColumnCount() > 0) {
+        return recurse_all_kids();
+      }
+      const size_t n = e.target_list.size();
+      const bool has_rank_limit = e.ranking_limit.has_value();
+      const bool rank_slot_valid =
+          !has_rank_limit ||
+          (e.ranking_limit_slot.has_value() && *e.ranking_limit_slot < n);
+      size_t rw = 0;
+      bool self_changed = false;
+      if (!req.need_all && rank_slot_valid &&
+          !(req.MentionsDollarCol() && HasAnonComputedTarget(e.target_list))) {
+        const std::vector<TargetCands> slots =
+            BuildProjectionSlotCands(e, nullptr);
+        std::vector<bool> keep(n, false);
+        if (MatchRequiredAgainstSlots(slots, req,
+                                      /*require_all_matched=*/false, &keep)) {
+          size_t kept = 0;
+          for (size_t i = 0; i < n; ++i) {
+            const bool must_rank = has_rank_limit && i == *e.ranking_limit_slot;
+            // Match SimplifyWindowsRec's no_op_window_elimination: keep a
+            // window output whose bare alias collides with any required
+            // column's unqualified name (including qualified `t.a`).
+            const bool name_used_qualified =
+                !e.target_list[i].name.empty() &&
+                req.qualified_names.contains(
+                    AsciiToLower(e.target_list[i].name));
+            if (must_rank || name_used_qualified || slots[i].force_keep ||
+                !WindowTargetSafeToDrop(m, e.target_list[i]) ||
+                ContainsParameterSlot(e.target_list[i].expression)) {
+              keep[i] = true;
+            }
+            if (keep[i]) {
+              ++kept;
+            }
+          }
+          const bool can_eliminate_node =
+              kept == 0 && !has_rank_limit && !node->scan_filter &&
+              !rd::HasPred(e) && !e.demand_guard &&
+              (node->rbo_flags &
+               (kRboWindowPrefixPushed | kRboWindowHaloPushed)) == 0;
+          if (can_eliminate_node) {
+            NodePtr wn = std::move(node);
+            const bool bl = wn->branch_local;
+            const bool sb = wn->sample_barrier;
+            node = std::move(wn->kids[0]);
+            PropagateFlags(*node, bl, sb);
+            const ColPruneResult cres = PruneUnusedColumnsRec(
+                m, node, req, nullptr, cte_scope, depth + 1);
+            return {.rewrites = 1 + cres.rewrites,
+                    .schema_changed = true,
+                    .kept_mask = {}};
+          }
+          if (kept == 0) {
+            keep[0] = true;
+            kept = 1;
+          }
+          if (kept < n) {
+            if (has_rank_limit) {
+              size_t new_slot = 0;
+              for (size_t i = 0; i < *e.ranking_limit_slot; ++i) {
+                if (keep[i]) {
+                  ++new_slot;
+                }
+              }
+              e.ranking_limit_slot = new_slot;
+            }
+            e.target_list = FilterVecByMask(e.target_list, keep);
+            node->is_base_group = false;
+            rw += 1;
+            self_changed = true;
+          }
+        }
+      }
+      RequiredCols child_req = req;
+      if (!child_req.need_all) {
+        const StrSet known = CollectVisibleQualifiers(*node->kids[0]);
+        AddNodeLocalGuardExprs(*node, known, &child_req);
+        for (const NE& t : e.target_list) {
+          AddRequiredExpr(t.expression, known, &child_req);
+        }
+        for (const Expr& p : e.partition_by) {
+          AddRequiredExpr(p, known, &child_req);
+        }
+      }
+      const ColPruneResult cres = PruneUnusedColumnsRec(
+          m, node->kids[0], child_req, nullptr, cte_scope, depth + 1);
+      if (cres.schema_changed) {
+        node->is_base_group = false;
+      }
+      return {.rewrites = rw + cres.rewrites,
+              .schema_changed = self_changed || cres.schema_changed,
+              .kept_mask = {}};
+    }
+
+    case LO::kJoin:
+    case LO::kOuterJoin:
+    case LO::kCrossJoin:
+    case LO::kSemiJoin:
+    case LO::kAntiJoin: {
+      if (node->kids.size() != 2 || !node->kids[0] || !node->kids[1] ||
+          e.output_schema.ColumnCount() > 0) {
+        return recurse_all_kids();
+      }
+      const StrSet left_quals = CollectVisibleQualifiers(*node->kids[0]);
+      const StrSet right_quals = CollectVisibleQualifiers(*node->kids[1]);
+      StrSet all_quals = left_quals;
+      all_quals.insert(right_quals.begin(), right_quals.end());
+      RequiredCols local_req = RequiredCols::None();
+      AddNodeLocalGuardExprs(*node, all_quals, &local_req);
+      for (const NE& t : e.target_list) {
+        AddRequiredExpr(t.expression, all_quals, &local_req);
+      }
+      for (const Col& cc : e.correlated_columns) {
+        AddRequiredCol(cc, all_quals, &local_req);
+      }
+      RequiredCols left_req = RequiredCols::None();
+      RequiredCols right_req = RequiredCols::None();
+      const auto route_req = [&](const RequiredCols& src, bool bare_to_right) {
+        if (src.need_all) {
+          left_req.MarkAll();
+          right_req.MarkAll();
+          return;
+        }
+        for (const Str& b : src.bare) {
+          left_req.AddBare(b);
+          if (bare_to_right) {
+            right_req.AddBare(b);
+          }
+        }
+        for (const Str& qn : src.qualified) {
+          const size_t dot = qn.find('.');
+          if (dot == Str::npos || dot == 0 || dot + 1 >= qn.size()) {
+            left_req.MarkAll();
+            right_req.MarkAll();
+            return;
+          }
+          const Str q = qn.substr(0, dot);
+          const Str n = qn.substr(dot + 1);
+          const bool in_l = left_quals.contains(q);
+          const bool in_r = right_quals.contains(q);
+          if (in_l && !in_r) {
+            left_req.AddQualified(q, n);
+          } else if (in_r && !in_l) {
+            right_req.AddQualified(q, n);
+          } else {
+            left_req.AddQualified(q, n);
+            if (bare_to_right) {
+              right_req.AddQualified(q, n);
+            }
+          }
+        }
+      };
+      // kSemiJoin never emits right-side columns to its parent. Keep bare
+      // parent references flowing to kAntiJoin's right side for
+      // TryFoldAntiTargets safety.
+      route_req(req, /*bare_to_right=*/op != LO::kSemiJoin);
+      route_req(local_req, /*bare_to_right=*/true);
+      const ColPruneResult lres = PruneUnusedColumnsRec(
+          m, node->kids[0], left_req, nullptr, cte_scope, depth + 1);
+      const ColPruneResult rres = PruneUnusedColumnsRec(
+          m, node->kids[1], right_req, nullptr, cte_scope, depth + 1);
+      const bool ch = lres.schema_changed || rres.schema_changed;
+      if (ch) {
+        node->is_base_group = false;
+      }
+      return {.rewrites = lres.rewrites + rres.rewrites,
+              .schema_changed = ch,
+              .kept_mask = {}};
+    }
+
+    case LO::kApply: {
+      if (node->kids.size() != 2 || !node->kids[0] || !node->kids[1] ||
+          e.output_schema.ColumnCount() > 0 || req.need_all) {
+        return recurse_all_kids();
+      }
+      const StrSet left_quals = CollectVisibleQualifiers(*node->kids[0]);
+      RequiredCols left_req = req;
+      AddNodeLocalGuardExprs(*node, left_quals, &left_req);
+      for (const Col& cc : e.correlated_columns) {
+        AddRequiredCol(cc, left_quals, &left_req);
+      }
+      // LogicalPlanBuilder::Apply leaves `correlated_columns` empty, so also
+      // collect every column touched anywhere inside the inner subtree.
+      CollectSubtreeColumnRefs(*node->kids[1], &left_req);
+      const ColPruneResult lres = PruneUnusedColumnsRec(
+          m, node->kids[0], left_req, nullptr, cte_scope, depth + 1);
+      const ColPruneResult rres = PruneUnusedColumnsRec(
+          m, node->kids[1], RequiredCols::All(), nullptr, cte_scope, depth + 1);
+      if (lres.schema_changed) {
+        node->is_base_group = false;
+      }
+      return {.rewrites = lres.rewrites + rres.rewrites,
+              .schema_changed = lres.schema_changed,
+              .kept_mask = {}};
+    }
+
+    case LO::kUnnest: {
+      if (node->kids.size() != 1 || !node->kids[0]) {
+        return recurse_all_kids();
+      }
+      RequiredCols child_req = req;
+      if (!child_req.need_all) {
+        const StrSet known = CollectVisibleQualifiers(*node->kids[0]);
+        AddNodeLocalGuardExprs(*node, known, &child_req);
+        for (const NE& t : e.target_list) {
+          AddRequiredExpr(t.expression, known, &child_req);
+        }
+        for (const Expr& p : e.partition_by) {
+          AddRequiredExpr(p, known, &child_req);
+        }
+      }
+      // BuildUnnestSchema concatenates `child->GetSchema() + e.output_schema`,
+      // so `e.output_schema` holds only the unnest section and remains valid.
+      const ColPruneResult cres = PruneUnusedColumnsRec(
+          m, node->kids[0], child_req, nullptr, cte_scope, depth + 1);
+      if (cres.schema_changed) {
+        node->is_base_group = false;
+      }
+      return {.rewrites = cres.rewrites,
+              .schema_changed = cres.schema_changed,
+              .kept_mask = {}};
+    }
+
+    case LO::kUnionAll: {
+      if (node->kids.size() < 2) {
+        return recurse_all_kids();
+      }
+      size_t rw = 0;
+      bool self_changed = false;
+      std::vector<bool> kept_mask;
+      if (!req.need_all && !node->scan_filter && !rd::HasPred(e) &&
+          !e.demand_guard) {
+        const auto names = NodeUnionOutputNames(m, *node);
+        const size_t ncols = names ? names->size() : 0;
+        const size_t own_sc_cnt = e.output_schema.ColumnCount();
+        const bool own_has_sc = ncols > 0 && own_sc_cnt == ncols;
+        const bool own_sc_ok = own_sc_cnt == 0 || own_has_sc;
+        const bool tl_ok =
+            e.target_list.empty() || e.target_list.size() == ncols;
+        if (ncols >= 2 && own_sc_ok && tl_ok) {
+          std::vector<LogicalNode*> projs;
+          std::vector<LogicalNode*> inner_unions;
+          std::vector<LogicalNode*> wrappers;
+          std::vector<UnionBranchWrapperReq> wrapper_reqs;
+          const bool all_prunable =
+              rg::all_of(node->kids, [&](const NodePtr& k) {
+                return k != nullptr &&
+                       CollectUnionBranchPrunables(
+                           *k, ncols, &projs, &inner_unions, &wrappers,
+                           &wrapper_reqs, RequiredCols::None(), 0);
+              });
+          if (all_prunable && !projs.empty()) {
+            const Schema* eff_sc =
+                own_has_sc ? &e.output_schema
+                           : ((own_sc_cnt == 0 && inherited_sc != nullptr &&
+                               inherited_sc->ColumnCount() == ncols)
+                                  ? inherited_sc
+                                  : nullptr);
+            const Str sc_name_low =
+                eff_sc != nullptr ? AsciiToLower(eff_sc->Name()) : Str{};
+            const LE& b0 = projs[0]->expr;
+            const bool b0_has_sc = b0.output_schema.ColumnCount() == ncols;
+            std::vector<TargetCands> pos_cands(ncols);
+            for (size_t i = 0; i < ncols; ++i) {
+              if (!(*names)[i].empty()) {
+                const Col cn((*names)[i]);
+                pos_cands[i].AddPair(AsciiToLower(cn.schema),
+                                     AsciiToLower(cn.name));
+              }
+              if (eff_sc != nullptr) {
+                AddSchemaColToCands(&eff_sc->GetColumn(i), sc_name_low,
+                                    &pos_cands[i]);
+              }
+              if (e.target_list.size() == ncols &&
+                  !e.target_list[i].name.empty()) {
+                const Col cn(e.target_list[i].name);
+                pos_cands[i].AddPair(AsciiToLower(cn.schema),
+                                     AsciiToLower(cn.name));
+              }
+              const TargetCands bc0 = BuildNamedTargetCands(
+                  b0.target_list[i], i,
+                  b0_has_sc ? &b0.output_schema.GetColumn(i) : nullptr,
+                  b0_has_sc ? AsciiToLower(b0.output_schema.Name()) : Str{});
+              for (const auto& [q, nm] : bc0.pairs) {
+                pos_cands[i].AddPair(q, nm);
+              }
+              pos_cands[i].bare_unaliased_col =
+                  pos_cands[i].bare_unaliased_col || bc0.bare_unaliased_col;
+              pos_cands[i].force_keep =
+                  pos_cands[i].force_keep || bc0.force_keep;
+            }
+            const bool dollar_ok = !(req.MentionsDollarCol() &&
+                                     HasAnonComputedTarget(b0.target_list));
+            std::vector<bool> keep_pos(ncols, false);
+            bool ok = dollar_ok &&
+                      MatchRequiredAgainstSlots(pos_cands, req,
+                                                /*require_all_matched=*/false,
+                                                &keep_pos);
+            for (const UnionBranchWrapperReq& wr : wrapper_reqs) {
+              if (!ok) {
+                break;
+              }
+              const LE& pe = wr.proj->expr;
+              if (wr.req.MentionsDollarCol() &&
+                  HasAnonComputedTarget(pe.target_list)) {
+                ok = false;
+                break;
+              }
+              const Schema* psc = pe.output_schema.ColumnCount() == ncols
+                                      ? &pe.output_schema
+                                      : nullptr;
+              const std::vector<TargetCands> bslots =
+                  BuildProjectionSlotCands(pe, psc);
+              if (!MatchRequiredAgainstSlots(bslots, wr.req,
+                                             /*require_all_matched=*/true,
+                                             &keep_pos)) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) {
+              for (const LogicalNode* bp : projs) {
+                for (size_t i = 0; i < ncols; ++i) {
+                  const NE& bt = bp->expr.target_list[i];
+                  if (!bt.expression || HasNonCountStar(bt.expression)) {
+                    ok = false;
+                    break;
+                  }
+                  if (!keep_pos[i] && !ProjTargetSafeToDrop(m, bt)) {
+                    keep_pos[i] = true;
+                  }
+                }
+                if (!ok) {
+                  break;
+                }
+              }
+            }
+            if (ok) {
+              size_t kept = 0;
+              for (size_t i = 0; i < ncols; ++i) {
+                if (pos_cands[i].force_keep) {
+                  keep_pos[i] = true;
+                }
+                if (keep_pos[i]) {
+                  ++kept;
+                }
+              }
+              if (kept == 0) {
+                keep_pos[0] = true;
+                kept = 1;
+              }
+              if (kept < ncols) {
+                for (LogicalNode* bp : projs) {
+                  bp->expr.target_list =
+                      FilterVecByMask(bp->expr.target_list, keep_pos);
+                  if (bp->expr.output_schema.ColumnCount() == ncols) {
+                    bp->expr.output_schema =
+                        FilterSchemaByMask(bp->expr.output_schema, keep_pos);
+                  }
+                  bp->is_base_group = false;
+                }
+                for (LogicalNode* wn : wrappers) {
+                  wn->is_base_group = false;
+                }
+                for (LogicalNode* iu : inner_unions) {
+                  if (iu->expr.output_schema.ColumnCount() == ncols) {
+                    iu->expr.output_schema =
+                        FilterSchemaByMask(iu->expr.output_schema, keep_pos);
+                  }
+                  if (iu->expr.target_list.size() == ncols) {
+                    iu->expr.target_list =
+                        FilterVecByMask(iu->expr.target_list, keep_pos);
+                  }
+                  iu->is_base_group = false;
+                }
+                if (own_has_sc) {
+                  e.output_schema =
+                      FilterSchemaByMask(e.output_schema, keep_pos);
+                }
+                if (e.target_list.size() == ncols) {
+                  e.target_list = FilterVecByMask(e.target_list, keep_pos);
+                }
+                node->is_base_group = false;
+                rw += 1;
+                self_changed = true;
+                kept_mask = std::move(keep_pos);
+              }
+            }
+          }
+        }
+      }
+      const ColPruneResult kres = recurse_all_kids();
+      return {.rewrites = rw + kres.rewrites,
+              .schema_changed = self_changed,
+              .kept_mask = std::move(kept_mask)};
+    }
+
+    case LO::kUnion:
+    case LO::kIntersect:
+    case LO::kIntersectAll:
+    case LO::kExcept:
+    case LO::kExceptAll:
+      // Distinct and bag set-ops depend on every output column of each branch.
+      return recurse_all_kids();
+  }
+  return recurse_all_kids();
+}
+
+size_t PruneUnusedColumnsTopDown(const Memo& m, NodePtr& root) {
+  if (!root) {
+    return 0;
+  }
+  CteDemandScope cte_scope;
+  return PruneUnusedColumnsRec(m, root, RequiredCols::All(), nullptr,
+                               &cte_scope, 0)
+      .rewrites;
+}
+
 }  // namespace
 
 const std::vector<std::string>& DefaultLogicalRboPassNames() {
@@ -13425,6 +14969,10 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
   add("simplify_projections", [](LogicalTree& t) -> StatusOr<size_t> {
     const Memo& m = ContextMemo(t);
     size_t rw = SimplifyProjectionsRec(m, t.root);
+    const size_t pruned = PruneUnusedColumnsTopDown(m, t.root);
+    if (pruned > 0) {
+      rw += pruned + MergeAdjacentProjectionsRec(m, t.root);
+    }
     size_t ejk_seq = 0;
     CteBodyMap cte_bodies;
     const size_t promoted =
