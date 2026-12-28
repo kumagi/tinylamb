@@ -15931,7 +15931,8 @@ struct TypedTileOutSpec {
     }
     case ValueType::kTimestamp:
     case ValueType::kDatetime:
-      slot->ts = v.AsTimestamp();
+      slot->ts =
+          v.type == ValueType::kDatetime ? v.AsDatetime() : v.AsTimestamp();
       return TileColView{.data = &slot->ts,
                          .null_bitmap = nullptr,
                          .type = v.type,
