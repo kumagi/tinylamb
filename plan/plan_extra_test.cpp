@@ -4396,4 +4396,152 @@ TEST(PlanExtraTest, ImplSelectionElidesDuplicateThroughProjectionAndScans) {
   db->DeleteAll();
 }
 
+TEST(PlanExtraTest, IndexJoinTwoColIntervalUsesBoundsAndInclusionExclusion) {
+  const std::string path = "ij_interval_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const std::string rname = "r_iv";
+  const Schema rsc(
+      rname, {Column("k", ValueType::kInt64), Column("dt", ValueType::kInt64),
+              Column("p", ValueType::kInt64)});
+  TransactionContext tx = db->BeginContext();
+  ASSERT_SUCCESS(db->CreateTable(tx, rsc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, rname, IndexSchema("idx_riv", {0, 1}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, rtbl_v, db->GetTable(tx, rname));
+  auto rtbl = std::make_shared<Table>(std::move(rtbl_v));
+  IndexStats ridx_st;
+  ridx_st.index_name = rtbl->GetIndex(0).sc_.name_;
+  ridx_st.kind = IndexStatKind::kLsm;
+  ridx_st.root_pid = static_cast<uint64_t>(rtbl->GetIndex(0).Root());
+  ridx_st.entry_count = 100000;
+  ridx_st.live_entries = 100000;
+  ridx_st.has_clustering_stats = true;
+  ridx_st.clustering_factor_val = 1.0;
+
+  auto make_rstats = [&](size_t r_nulls) {
+    auto rst = std::make_shared<TableStatistics>(rsc);
+    rst->Assign(100000,
+                {plan_detail::MakeUniformIntRangeStats(0, 9, 100000, 0),
+                 plan_detail::MakeUniformIntRangeStats(0, 364, 100000 - r_nulls,
+                                                       r_nulls),
+                 plan_detail::MakeUniformIntRangeStats(0, 999, 100000, 0)},
+                1, true);
+    rst->SetIndexStats({ridx_st});
+    return rst;
+  };
+  const auto rst_full = make_rstats(0);
+  const auto rst_half_null = make_rstats(50000);
+
+  const Schema lsc("l", {Column("k", ValueType::kInt64),
+                         Column("start_dt", ValueType::kInt64),
+                         Column("end_dt", ValueType::kInt64)});
+  auto lookup_cost = [&](const ColumnStats& cs_lo, const ColumnStats& cs_hi,
+                         bool l_measured,
+                         const std::shared_ptr<TableStatistics>& rst,
+                         bool lo_inc, bool hi_inc) -> double {
+    TableStatistics lst(lsc);
+    lst.Assign(
+        10, {plan_detail::MakeUniformIntRangeStats(0, 9, 10, 0), cs_lo, cs_hi},
+        l_measured ? 1 : 0, l_measured);
+    const Plan lplan = std::make_shared<StubStatsPlan>(lsc, std::move(lst));
+    const Plan rplan = std::make_shared<FullScanPlan>(*rtbl, *rst);
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(rname, "k")));
+    const Expression ge =
+        BinaryExpressionExp(ColumnValueExp(ColumnName(rname, "dt")),
+                            lo_inc ? BinaryOperation::kGreaterThanEquals
+                                   : BinaryOperation::kGreaterThan,
+                            ColumnValueExp(ColumnName("l", "start_dt")));
+    const Expression le = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(rname, "dt")),
+        hi_inc ? BinaryOperation::kLessThanEquals : BinaryOperation::kLessThan,
+        ColumnValueExp(ColumnName("l", "end_dt")));
+    const Expression pred =
+        BinaryExpressionExp(BinaryExpressionExp(eq, BinaryOperation::kAnd, ge),
+                            BinaryOperation::kAnd, le);
+    cascades::Memo memo;
+    const cascades::GroupId g =
+        memo.Build({"l", rname}, {{pred, {"l", rname}}});
+    const cascades::GroupId gl = memo.FindGroup({"l"});
+    const cascades::GroupId gr = memo.FindGroup({rname});
+    const cascades::LogicalExpression le_node{
+        .operation = cascades::LogicalOperator::kJoin,
+        .children = {gl, gr},
+        .predicate = pred};
+    cascades::RuleContext rctx;
+    rctx.tables = {{rname, rtbl}};
+    rctx.statistics = {{rname, rst}};
+    const auto alts =
+        FindImplRule("index_join")
+            .Apply(
+                memo, g, le_node,
+                {cascades::BestPlan{
+                     .plan = lplan, .estimated_rows = 10.0, .group = gl},
+                 cascades::BestPlan{
+                     .plan = rplan, .estimated_rows = 100000.0, .group = gr}},
+                cascades::PhysicalProperties{}, rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+
+  // 7-day window over 365 days (~1.92%) beats unmeasured (1/9 = 11.1%) and
+  // broad 200-day window (not naive 0.51 * 0.51 = 26%).
+  const ColumnStats s7 = plan_detail::MakeUniformIntRangeStats(0, 358, 100, 0);
+  const ColumnStats e7 = plan_detail::MakeUniformIntRangeStats(6, 364, 100, 0);
+  const ColumnStats s200 =
+      plan_detail::MakeUniformIntRangeStats(0, 165, 100, 0);
+  const ColumnStats e200 =
+      plan_detail::MakeUniformIntRangeStats(199, 364, 100, 0);
+  const ColumnStats unmeas(ValueType::kInt64);
+
+  const double c_7 = lookup_cost(s7, e7, true, rst_full, true, true);
+  const double c_7_strict = lookup_cost(s7, e7, true, rst_full, false, false);
+  const double c_200 = lookup_cost(s200, e200, true, rst_full, true, true);
+  const double c_unmeas =
+      lookup_cost(unmeas, unmeas, false, rst_full, true, true);
+  const double c_partial_unmeas =
+      lookup_cost(s7, unmeas, true, rst_full, true, true);
+  EXPECT_LT(c_7, c_unmeas * 0.35);
+  EXPECT_LT(c_7, c_200 * 0.10);
+  EXPECT_LT(c_7_strict, c_7);
+  EXPECT_GT(c_partial_unmeas, c_7);
+
+  // Disjoint inverted interval, touching strict bound, and adjacent discrete
+  // strict-strict bound all yield 0 selectivity (minimum fetch cost).
+  const double c_disjoint =
+      lookup_cost(plan_detail::MakeUniformIntRangeStats(200, 300, 100, 0),
+                  plan_detail::MakeUniformIntRangeStats(0, 100, 100, 0), true,
+                  rst_full, true, true);
+  const double c_touch_strict =
+      lookup_cost(plan_detail::MakeUniformIntRangeStats(100, 200, 100, 0),
+                  plan_detail::MakeUniformIntRangeStats(0, 100, 100, 0), true,
+                  rst_full, false, true);
+  const double c_adj_strict =
+      lookup_cost(plan_detail::MakeUniformIntRangeStats(100, 200, 100, 0),
+                  plan_detail::MakeUniformIntRangeStats(0, 101, 100, 0), true,
+                  rst_full, false, false);
+  EXPECT_LT(c_disjoint, c_7 * 0.15);
+  EXPECT_DOUBLE_EQ(c_touch_strict, c_disjoint);
+  EXPECT_DOUBLE_EQ(c_adj_strict, c_disjoint);
+
+  // Nullable R.dt reduces selectivity cleanly; nullable L endpoints stay
+  // positive instead of falsely collapsing `p_lo + p_hi - nn_r` to 0.
+  const double c_null_r = lookup_cost(s7, e7, true, rst_half_null, true, true);
+  EXPECT_GT(c_null_r, c_disjoint);
+  EXPECT_LT(c_null_r, c_7);
+
+  const ColumnStats s7_null =
+      plan_detail::MakeUniformIntRangeStats(0, 358, 50, 50);
+  const ColumnStats e7_null =
+      plan_detail::MakeUniformIntRangeStats(6, 364, 50, 50);
+  const double c_null_l =
+      lookup_cost(s7_null, e7_null, true, rst_full, true, true);
+  EXPECT_GT(c_null_l, c_disjoint);
+  EXPECT_LT(c_null_l, c_7);
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

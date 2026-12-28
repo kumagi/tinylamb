@@ -8445,27 +8445,138 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
         }
         ++it->count;
       }
-      for (const LeftColBand& b : bands) {
-        std::optional<double> sel;
-        if (r_ok && lst.IsMeasured() && b.loff >= 0 &&
-            ToSz(b.loff) < lst.Columns() && ToSz(b.loff) < lsc.ColumnCount() &&
-            !lst.Column(ToSz(b.loff)).Unmeasured()) {
-          const Column& lcol = lsc.GetColumn(ToSz(b.loff));
-          const Column& rcol = phys.GetColumn(ToSz(rslot));
-          if (lcol.Type() == rcol.Type() &&
-              lcol.IsUnsigned() == rcol.IsUnsigned()) {
-            const bool discrete = lcol.Type() == VT::kInt64 ||
-                                  lcol.Type() == VT::kDate ||
-                                  lcol.Type() == VT::kTime;
-            sel = EstimateAffineBandSelectivity(
-                lst.Column(ToSz(b.loff)), rst->Column(ToSz(rslot)), discrete,
-                b.has_lo, /*d_lo=*/0.0L, b.lo_inc, b.has_hi, /*d_hi=*/0.0L,
-                b.hi_inc);
+      const auto eval_band_sel =
+          [&](const LeftColBand& b) -> std::optional<double> {
+        if (!r_ok || !lst.IsMeasured() || b.loff < 0 ||
+            ToSz(b.loff) >= lst.Columns() ||
+            ToSz(b.loff) >= lsc.ColumnCount() ||
+            lst.Column(ToSz(b.loff)).Unmeasured()) {
+          return std::nullopt;
+        }
+        const Column& lcol = lsc.GetColumn(ToSz(b.loff));
+        const Column& rcol = phys.GetColumn(ToSz(rslot));
+        if (lcol.Type() != rcol.Type() ||
+            lcol.IsUnsigned() != rcol.IsUnsigned()) {
+          return std::nullopt;
+        }
+        const bool discrete = lcol.Type() == VT::kInt64 ||
+                              lcol.Type() == VT::kDate ||
+                              lcol.Type() == VT::kTime;
+        return EstimateAffineBandSelectivity(lst.Column(ToSz(b.loff)),
+                                             rst->Column(ToSz(rslot)), discrete,
+                                             b.has_lo, /*d_lo=*/0.0L, b.lo_inc,
+                                             b.has_hi, /*d_hi=*/0.0L, b.hi_inc);
+      };
+      bool handled_interval_pair = false;
+      if (bands.size() == 2 && bands[0].loff >= 0 && bands[1].loff >= 0 &&
+          bands[0].loff != bands[1].loff && lst.IsMeasured()) {
+        // `has_hi && !has_lo` is `R >= L_lo` / `R > L_lo` (lower bound on R);
+        // `has_lo && !has_hi` is `R <= L_hi` / `R < L_hi` (upper bound on R).
+        const LeftColBand* lo_b = nullptr;
+        const LeftColBand* hi_b = nullptr;
+        for (const LeftColBand& b : bands) {
+          if (b.has_hi && !b.has_lo) {
+            lo_b = &b;
+          } else if (b.has_lo && !b.has_hi) {
+            hi_b = &b;
           }
         }
-        const double fallback =
-            std::pow(1.0 / 3.0, static_cast<double>(b.count));
-        range_sel *= std::clamp(sel.value_or(fallback), 0.0, 1.0);
+        if (lo_b != nullptr && hi_b != nullptr &&
+            ToSz(lo_b->loff) < lst.Columns() &&
+            ToSz(hi_b->loff) < lst.Columns()) {
+          const ColumnStats& lcs_lo = lst.Column(ToSz(lo_b->loff));
+          const ColumnStats& lcs_hi = lst.Column(ToSz(hi_b->loff));
+          const bool r_lo_inc = lo_b->hi_inc;
+          const bool r_hi_inc = hi_b->lo_inc;
+          const auto col_bounds = [](const ColumnStats& cs)
+              -> std::optional<std::pair<Value, Value>> {
+            if (cs.Unmeasured() || cs.NonNullCount() == 0 ||
+                cs.HasTruncatedValues()) {
+              return std::nullopt;
+            }
+            if (const auto& mm = cs.MinMax(); mm.has_value() &&
+                                              !mm->min_value.IsNull() &&
+                                              !mm->max_value.IsNull()) {
+              return std::pair{mm->min_value, mm->max_value};
+            }
+            if (!cs.LowestValues().empty() && !cs.HighestValues().empty()) {
+              const Value& lo_v = cs.LowestValues().front().value;
+              const Value& hi_v = cs.HighestValues().back().value;
+              if (!lo_v.IsNull() && !hi_v.IsNull()) {
+                return std::pair{lo_v, hi_v};
+              }
+            }
+            return std::nullopt;
+          };
+          bool disjoint = false;
+          if (const auto b_lo = col_bounds(lcs_lo), b_hi = col_bounds(lcs_hi);
+              b_lo.has_value() && b_hi.has_value() &&
+              b_lo->first.type == b_hi->second.type &&
+              b_lo->first.type != VT::kDouble &&
+              b_lo->first.IsUnsigned() == b_hi->second.IsUnsigned()) {
+            const int cmp = CompareForOrderBy(b_lo->first, b_hi->second);
+            if (cmp > 0 || (cmp == 0 && (!r_lo_inc || !r_hi_inc))) {
+              disjoint = true;
+            } else if (!r_lo_inc && !r_hi_inc &&
+                       (b_lo->first.type == VT::kInt64 ||
+                        b_lo->first.type == VT::kDate ||
+                        b_lo->first.type == VT::kTime)) {
+              const int64_t a = b_lo->first.value.int_value;
+              const int64_t b = b_hi->second.value.int_value;
+              if (b_lo->first.IsUnsigned()) {
+                disjoint =
+                    static_cast<uint64_t>(a) <
+                        std::numeric_limits<uint64_t>::max() &&
+                    static_cast<uint64_t>(a) + 1U == static_cast<uint64_t>(b);
+              } else {
+                disjoint =
+                    a < std::numeric_limits<int64_t>::max() && a + 1 == b;
+              }
+            }
+          }
+          if (disjoint) {
+            range_sel = 0.0;
+            handled_interval_pair = true;
+          } else {
+            const std::optional<double> sel_lo = eval_band_sel(*lo_b);
+            const std::optional<double> sel_hi = eval_band_sel(*hi_b);
+            if (sel_lo.has_value() && sel_hi.has_value()) {
+              handled_interval_pair = true;
+              const auto nn_frac = [](const ColumnStats& cs) noexcept {
+                const double nn = ToD(cs.NonNullCount());
+                const double tot = nn + ToD(cs.NullCount());
+                return tot > 0.0 ? std::clamp(nn / tot, 0.0, 1.0) : 0.0;
+              };
+              const double nn_r = nn_frac(rst->Column(ToSz(rslot)));
+              const double nn_lo = nn_frac(lcs_lo);
+              const double nn_hi = nn_frac(lcs_hi);
+              if (*sel_lo <= 0.0 || *sel_hi <= 0.0 || !(nn_r > 0.0) ||
+                  !(nn_lo > 0.0) || !(nn_hi > 0.0)) {
+                range_sel = 0.0;
+              } else {
+                // Condition on all three columns being non-null so nullable
+                // interval endpoints do not falsely collapse `p_lo + p_hi -
+                // nn_r` to 0; reduces identically to `max(0, p_lo + p_hi -
+                // nn_r)` when `nn_lo == nn_hi == 1`.
+                const double q_lo =
+                    std::clamp(*sel_lo / (nn_lo * nn_r), 0.0, 1.0);
+                const double q_hi =
+                    std::clamp(*sel_hi / (nn_hi * nn_r), 0.0, 1.0);
+                range_sel = std::clamp(
+                    nn_r * nn_lo * nn_hi * std::max(0.0, (q_lo + q_hi) - 1.0),
+                    0.0, std::min(*sel_lo, *sel_hi));
+              }
+            }
+          }
+        }
+      }
+      if (!handled_interval_pair) {
+        for (const LeftColBand& b : bands) {
+          const std::optional<double> sel = eval_band_sel(b);
+          const double fallback =
+              std::pow(1.0 / 3.0, static_cast<double>(b.count));
+          range_sel *= std::clamp(sel.value_or(fallback), 0.0, 1.0);
+        }
       }
       const double per = std::max(1.0, base_per * range_sel);
       const double crows =
