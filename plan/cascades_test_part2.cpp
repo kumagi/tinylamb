@@ -8540,6 +8540,116 @@ TEST(CascadesTest, FdCollationOfForwardedAliasNeverUsesAnotherGroupsColumn) {
   EXPECT_EQ(with_plan(two), Collation::kBinary);
 }
 
+TEST(CascadesTest, FdCollationRequiresTheScanThatOwnsTheBaseColumn) {
+  using LO = LogicalOperator;
+  Column ci("ci", ValueType::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column unnest_col("unnest", ValueType::kVarChar);
+  unnest_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema rsc("r", {ci, Column("s", ValueType::kVarChar), unnest_col});
+  const Schema lsc("l", {Column("id", ValueType::kInt64)});
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId left = m.EnsureGroup({"l"});
+  const GroupId right = m.EnsureGroup({"r"});
+  const auto add = [&](const std::string& tag, LogicalExpression expr) {
+    const GroupId g = m.EnsureDerivedGroup({"r"}, tag);
+    EXPECT_TRUE(m.AddExpression(g, std::move(expr))) << tag;
+    return g;
+  };
+  // r.s AS ci shadows r.ci. The second output proves we actually read the
+  // child/schema rather than simply treating every non-scan as unknown.
+  const GroupId project =
+      add("project",
+          {.operation = LO::kProjection,
+           .children = {right},
+           .target_list = {NamedExpression("ci", ColumnValueExp("r.s")),
+                           NamedExpression("folded", ColumnValueExp("r.ci"))}});
+  Column folded(ColumnName("out", "folded"), ValueType::kVarChar);
+  folded.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema output(
+      "out", {Column(ColumnName("out", "ci"), ValueType::kVarChar), folded});
+  const auto shared =
+      m.MutableCtes().Register(plan_ir::CteMeta{.name = "shared"});
+  const auto typed = m.MutableCtes().Register(
+      plan_ir::CteMeta{.name = "typed", .output_schema = output});
+  add("producer",
+      {.operation = LO::kCteProducer, .children = {project}, .cte_id = shared});
+  const GroupId consumer =
+      add("consumer",
+          {.operation = LO::kCteConsumer, .table = "r", .cte_id = shared});
+  const GroupId inlined =
+      add("inlined",
+          {.operation = LO::kCteConsumer, .children = {project}, .table = "r"});
+  const GroupId unknown =
+      add("unknown",
+          {.operation = LO::kCteConsumer,
+           .children = {right},
+           .table = "x",
+           .output_schema = Schema("x", {Column("ci", ValueType::kNull),
+                                         Column("z", ValueType::kInt64)})});
+  const GroupId declared =
+      add("declared",
+          {.operation = LO::kCteConsumer, .table = "r", .cte_id = typed});
+  const GroupId derived =
+      add("derived", {.operation = LO::kDerivedPlan,
+                      .derived_plan = std::make_shared<ValuesPlan>(
+                          output, std::vector<Row>{})});
+  const GroupId values = add("values", {.operation = LO::kValues});
+  const GroupId dummy = add("dummy", {.operation = LO::kDummyScan});
+  const GroupId search =
+      add("search", {.operation = LO::kVectorSearch,
+                     .table = "r",
+                     .vector_search = std::make_shared<VectorSearchLogicalSpec>(
+                         VectorSearchLogicalSpec{
+                             .table = "r", .index_name = "idx", .top_k = 1})});
+  const GroupId empty = m.EnsureDerivedGroup({"r"}, "empty");
+  const GroupId implicit_unnest =
+      add("implicit", {.operation = LO::kUnnest, .children = {right}});
+  const GroupId unnest = add(
+      "unnest", {.operation = LO::kUnnest,
+                 .children = {right},
+                 .output_schema = Schema("u", {Column("ci", ValueType::kNull)}),
+                 .unnest_alias = "u"});
+
+  // Supply IDs independently of alias resolution, as in the forwarding test.
+  const auto det = m.MutableColumns().RegisterSynthetic("det");
+  const auto dep = m.MutableColumns().RegisterSynthetic("dep");
+  const auto check = [&](GroupId g, const std::string& name,
+                         Collation expected) {
+    Group group = m.Get(g);
+    SCOPED_TRACE(group.tag + ":" + name);
+    group.logical_properties.functional_dependencies = {
+        FunctionalDependency{.determinant = {name},
+                             .dependent = {"sy"},
+                             .determinant_ids = {det},
+                             .dependent_ids = {dep}}};
+    OrderDfsa::GroupContext ctx;
+    PopulateOrderDfsaGroupContext(m, group, nullptr, &ctx);
+
+    ASSERT_EQ(ctx.fds.size(), 1U);
+    EXPECT_EQ(ctx.fds.front().det_collation, expected);
+  };
+
+  check(right, "ci", Collation::kCaseInsensitive);
+  check(implicit_unnest, "unnest", Collation::kBinary);
+  for (const auto g : {consumer, inlined, unknown, declared, derived, values,
+                       dummy, search, empty, unnest}) {
+    check(g, "ci", Collation::kBinary);
+  }
+  for (const auto g : {inlined, declared, derived}) {
+    check(g, "folded", Collation::kCaseInsensitive);
+  }
+  for (const LO op : {LO::kSemiJoin, LO::kAntiJoin}) {
+    const GroupId join =
+        m.EnsureDerivedGroup({"l", "r"}, op == LO::kSemiJoin ? "semi" : "anti");
+    ASSERT_TRUE(
+        m.AddExpression(join, {.operation = op, .children = {left, right}}));
+    check(join, "ci", Collation::kBinary);
+  }
+}
+
 TEST(CascadesTest, AggregateOverForwardedAliasKeepsOrderTieBreaker) {
   using LO = LogicalOperator;
   Column ci_col("ci", ValueType::kVarChar);

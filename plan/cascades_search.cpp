@@ -499,9 +499,9 @@ plan_ir::ColumnMeta InferOutputAliasMeta(const LE& e, size_t idx,
 // A bare name is followed through the operators that define or forward it
 // (including `a AS a` and unprojected grouping keys) down to its source column
 // or declared schema. The group's base tables answer only when the walk ends at
-// a leaf without meeting a redefinition; joins and truncated walks may hide
-// one. The global ColumnRegistry is never consulted: its entry for a bare alias
-// may describe another group's column. `plan_sc` is the last resort (setting
+// scans of that very column without meeting a redefinition. The global
+// ColumnRegistry is never consulted: its entry for a bare alias may describe
+// another group's column. `plan_sc` is the last resort (setting
 // `*used_plan_sc = true`).
 std::optional<Collation> ResolveFdColCollation(  // NOLINT(misc-no-recursion)
     const Memo& memo, const Group& grp, const Schema* plan_sc,
@@ -591,13 +591,22 @@ std::optional<Collation> ResolveFdColCollation(  // NOLINT(misc-no-recursion)
                          depth < kMaxForwardDepth;
        ++depth) {
     const Group* next = nullptr;
-    at_leaf = rg::all_of(cur->expressions, [](const LE& e) {
-      return e.children.empty() || e.operation == LO::kCteConsumer;
-    });
+    // The original scope can include a hidden relation (e.g. the RHS of a
+    // semi join). Only a scan of the same schema entry proves provenance.
+    at_leaf = base != nullptr && !cur->expressions.empty() &&
+              rg::all_of(cur->expressions, [&](const LE& e) {
+                return e.operation == LO::kScan &&
+                       FindCol(tschemas, e.table, name) == base;
+              });
     for (const LE& e : cur->expressions) {
+      const Schema& schema = EffectiveExprSchema(e, memo.Ctes());
+      if (e.operation == LO::kCteConsumer && e.children.empty() &&
+          schema.ColumnCount() == 0) {
+        return std::nullopt;  // A materialized consumer may reuse a base alias.
+      }
       const Column* hit = nullptr;
-      for (size_t si = 0; si < e.output_schema.ColumnCount(); ++si) {
-        const Column& oc = e.output_schema.GetColumn(si);
+      for (size_t si = 0; si < schema.ColumnCount(); ++si) {
+        const Column& oc = schema.GetColumn(si);
         if (IdentifierEquals(oc.Name().name, name)) {
           if (hit != nullptr) {
             return std::nullopt;
@@ -609,9 +618,18 @@ std::optional<Collation> ResolveFdColCollation(  // NOLINT(misc-no-recursion)
       if (found.has_value()) {
         break;
       }
+      // Even an unknown-typed output can rename a different child column.
+      // UnnestPlan also appends a default `unnest` field without a schema.
+      if ((hit != nullptr &&
+           (DefinesSchemaAliases(e.operation) || e.operation == LO::kUnnest)) ||
+          (e.operation == LO::kUnnest && schema.ColumnCount() == 0 &&
+           e.unnest_alias.empty() && IdentifierEquals(name, "unnest"))) {
+        redefined = true;
+        continue;
+      }
       bool forwards = OneOf(e.operation, LO::kSelection, LO::kLimit, LO::kSort,
                             LO::kTopN, LO::kDistinct, LO::kSample, LO::kUnnest,
-                            LO::kCteProducer, LO::kEmpty);
+                            LO::kCteProducer, LO::kCteConsumer, LO::kEmpty);
       if (DefinesTargetAliases(e.operation)) {
         bool emitted = false;
         for (size_t ti = 0; ti < e.target_list.size() && !found.has_value();
@@ -632,7 +650,8 @@ std::optional<Collation> ResolveFdColCollation(  // NOLINT(misc-no-recursion)
         redefined = redefined || emitted;
         // Only kWindow keeps the child's other columns.
         forwards = e.operation == LO::kWindow || e.target_list.empty();
-      } else {
+      } else if (!DefinesSchemaAliases(e.operation)) {
+        // Schema-only aliases were checked above, including qualified names.
         for (const OwnAlias& a : CollectOwnAliases(e, memo.Ctes())) {
           if (IdentifierEquals(a.name, name)) {
             redefined = true;
@@ -674,7 +693,7 @@ std::optional<Collation> ResolveFdColCollation(  // NOLINT(misc-no-recursion)
     if (cur != nullptr) {
       return std::nullopt;  // Truncated: a deeper operator may redefine it.
     }
-    if (base != nullptr && at_leaf) {
+    if (at_leaf) {
       return from_col(base);
     }
   }
