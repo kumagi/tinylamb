@@ -8995,6 +8995,68 @@ TEST(HighProgramTest, DerivedInputRejectsMissingReductionSpec) {
   EXPECT_FALSE(high.GetStatus().ok());
 }
 
+TEST(HighProgramTest, DerivedInputCardinalityFollowsLiveRows) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const Table table(schema, 1);
+  const auto column = [](size_t n) {
+    return ColumnStats::FromRawParts(ValueType::kInt64, n, 0, n, {}, {}, {}, {},
+                                     0.0);
+  };
+  LambOp slice;
+  slice.op = HighOp::kSlice;
+  slice.attrs = LambSlice{10, 0};
+  slice.schema = schema;
+  LambOp top;
+  top.op = HighOp::kTopN;
+  top.attrs = LambSlice{10, 0};
+  top.schema = schema;
+  LambOp order;
+  order.op = HighOp::kOrder;
+  order.schema = schema;
+  order.attrs.emplace<LambOrdering>().keys.push_back(
+      {{}, true, false, Collation::kBinary, 0});
+  LambOp reduce;
+  reduce.op = HighOp::kReduce;
+  auto spec = std::make_shared<LambReduceSpec>();
+  spec->groups = {{"k", ColumnValueExp("t.k")}};
+  reduce.attrs = std::move(spec);
+  reduce.schema = schema;
+  LambOp widen;
+  widen.op = HighOp::kWindow;
+  widen.schema = Schema(
+      "", {Column("k", ValueType::kInt64), Column("rn", ValueType::kInt64)});
+  LambOp alias;
+  alias.op = HighOp::kAlias;
+  alias.attrs = std::make_shared<HighSource>();
+  alias.schema = schema;
+  // {analyzed rows, mutations, deletions}.
+  for (const auto& [analyzed, mods, deleted] :
+       std::vector<std::array<size_t, 3>>{
+           {0, 16, 0}, {400, 380, 380}, {20, 380, 0}, {20, 0, 0}, {0, 0, 0}}) {
+    SCOPED_TRACE(testing::Message()
+                 << "analyzed=" << analyzed << " mods=" << mods);
+    TableStatistics stats(schema);
+    stats.Assign(analyzed, {column(analyzed)}, 0, true);
+    stats.SetModificationCount(mods);
+    stats.SetDeletedModificationCount(deleted);
+    const size_t live = stats.LiveRows();
+    const Plan scan = std::make_shared<FullScanPlan>(table, stats);
+    const auto rows = [&](const LambOp& op) {
+      return BindHighInput(scan, {op})->EmitRowCount();
+    };
+
+    EXPECT_EQ(scan->EmitRowCount(), live);
+    EXPECT_EQ(rows(alias), live);
+    EXPECT_EQ(rows(order), live);
+    EXPECT_EQ(rows(widen), live);
+    EXPECT_EQ(rows(reduce), live);
+    EXPECT_EQ(rows(slice), std::min<size_t>(10, live));
+    EXPECT_EQ(rows(top), std::min<size_t>(10, live));
+    EXPECT_EQ(BindHighInput(scan, {order, slice})->EmitRowCount(),
+              std::min<size_t>(10, live));
+  }
+}
+
 TEST(HighProgramTest, DerivedInputReleasesPlanAndRebasesNestedOperands) {
   Plan producer = Input("t");
   std::weak_ptr<PlanBase> prior = producer;

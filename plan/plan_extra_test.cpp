@@ -47,6 +47,7 @@
 #include "plan/band_join_plan.hpp"
 #include "plan/bitmap_scan_plan.hpp"
 #include "plan/cascades.hpp"
+#include "plan/derived_input_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -1457,6 +1458,28 @@ TEST(PlanExtraTest, CrossStatsScaleBothInputsToLiveProduct) {
   EXPECT_FALSE(reversed.GetStats().Column(0).IsMeasured());
   EXPECT_EQ(reversed.GetStats().Column(1).NonNullCount(), 10000U);
   EXPECT_GT(filtered.EmitRowCount(), 0U);
+}
+
+TEST(PlanExtraTest, DerivedInputEmitsLiveRows) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const auto rows = [&](size_t analyzed, uint64_t mods, uint64_t deleted) {
+    TableStatistics stats(schema);
+    stats.Assign(analyzed,
+                 {ColumnStats::FromRawParts(ValueType::kInt64, analyzed, 0,
+                                            analyzed, {}, {}, {}, {}, 0.0)},
+                 0, true);
+    stats.SetModificationCount(mods);
+    stats.SetDeletedModificationCount(deleted);
+    return DerivedInputPlan(nullptr,
+                            {.schema = schema, .stats = std::move(stats)})
+        .EmitRowCount();
+  };
+
+  EXPECT_EQ(rows(0, 0, 0), 0U);
+  EXPECT_EQ(rows(0, 16, 0), 16U);
+  EXPECT_EQ(rows(400, 380, 380), 20U);
+  EXPECT_EQ(rows(20, 380, 0), 400U);
+  EXPECT_EQ(rows(20, 0, 0), 20U);
 }
 
 TEST(PlanExtraTest, JoinedStatsIgnoresEmptyAnalyzeAfterInserts) {

@@ -150,7 +150,7 @@ DerivedInputPlan::Properties InputProperties(const Plan& child,
       const auto estimated =
           groups.empty()
               ? 1
-              : (spec->group_domain ? spec->group_domain : stats.Rows());
+              : (spec->group_domain ? spec->group_domain : stats.LiveRows());
       stats = plan_detail::GroupedStats(stats, *source, groups, op.schema,
                                         estimated);
       grouped = true;
@@ -163,14 +163,14 @@ DerivedInputPlan::Properties InputProperties(const Plan& child,
     } else if (op.op == HighOp::kSlice || op.op == HighOp::kTopN ||
                op.op == HighOp::kOrder) {
       transparent = false;
-      stats = stats.ScaleCardinality(op.Bounds().Apply(stats.Rows()));
+      stats = stats.ScaleCardinality(op.Bounds().Apply(stats.LiveRows()));
     } else {
       transparent &= op.op == HighOp::kAlias || op.op == HighOp::kFilter ||
                      (op.op == HighOp::kDistinct && op.Distinct() &&
                       op.Distinct()->KeySlots().empty() &&
                       op.Distinct()->Readers().empty());
       if (op.schema.ColumnCount() != stats.Columns())
-        stats = plan_detail::MakeSchemaStats(op.schema, stats.Rows());
+        stats = plan_detail::MakeSchemaStats(op.schema, stats.LiveRows());
     }
     source = &op.schema;
   }
