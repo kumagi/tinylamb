@@ -1416,7 +1416,6 @@ class SsaSubstTable {
     case SsaOp::kAnd:
     case SsaOp::kOr:
     case SsaOp::kXor:
-    case SsaOp::kHashCombine64:
       return true;
     case SsaOp::kICmp:
       return pred == SsaCmpPred::kEq || pred == SsaCmpPred::kNe;

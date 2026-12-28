@@ -3361,5 +3361,41 @@ TEST(LambSsaTest, P2LatticeFoldMasksNonCanonicalBoolLikeCodegen) {
                               (1 << 9) | (1 << 11));
 }
 
+TEST(LambSsaTest, GvnDoesNotCommuteHashCombine64) {
+  LambSsaBuilder b("gvn_hash_combine_order", SsaType::I64(), "gvn_hc");
+  const SsaValueId p_kh =
+      b.AddParam(SsaParam{.name = "kh", .type = SsaType::I64()});
+  const SsaValueId p_h =
+      b.AddParam(SsaParam{.name = "h", .type = SsaType::I64()});
+  // `p_h > p_kh` by SsaValueId so GVN would previously swap operands.
+  ASSERT_GT(p_h, p_kh);
+  const SsaValueId hc = b.HashCombine64(p_h, p_kh);
+  b.Return(hc);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  const auto st = OptimizeLambSsa(prog);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+  EXPECT_EQ(prog.Operand(hc, 0), p_h);
+  EXPECT_EQ(prog.Operand(hc, 1), p_kh);
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  auto mod = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
+                                  "gvn_hc_mod");
+  ASSERT_TRUE(mod.Valid());
+  using Fn = int64_t (*)(int64_t, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("gvn_hash_combine_order"));
+  ASSERT_NE(fn, nullptr);
+  constexpr uint64_t kSeed = 0x9E3779B97F4A7C15ULL;
+  const uint64_t kh = 12345ULL;
+  const uint64_t expected =
+      kSeed ^ (kh + kSeed + (kSeed << 6U) + (kSeed >> 2U));
+  EXPECT_EQ(static_cast<uint64_t>(
+                fn(static_cast<int64_t>(kh), static_cast<int64_t>(kSeed))),
+            expected);
+}
+
 }  // namespace
 }  // namespace tinylamb
