@@ -102,6 +102,7 @@ struct StatsFilterCache {
     size_t cols{0};
     uint64_t layout_gen{0};
     uint64_t mod_count{0};
+    uint64_t deleted_mod_count{0};
     bool measured{false};
     bool sampled{false};
 
@@ -112,6 +113,7 @@ struct StatsFilterCache {
              fds.get() == st.FunctionalDepsPtr().get() && rows == st.Rows() &&
              cols == st.Columns() && layout_gen == st.LayoutGeneration() &&
              mod_count == st.ModificationCount() &&
+             deleted_mod_count == st.DeletedModificationCount() &&
              measured == st.IsMeasured() && sampled == st.IsSampled();
     }
   };
@@ -698,6 +700,7 @@ StatsFilterCache::StatsIdentity CaptureStatsIdentity(
       .cols = st.Columns(),
       .layout_gen = st.LayoutGeneration(),
       .mod_count = st.ModificationCount(),
+      .deleted_mod_count = st.DeletedModificationCount(),
       .measured = st.IsMeasured(),
       .sampled = st.IsSampled(),
   };
@@ -921,6 +924,56 @@ double Selectivity(const TS& st, const Schema& sc, const Expr& pred,
                    const RC* ctx = nullptr) {
   return CachedSelectivity(ctx, st, sc, pred);
 }
+// Estimates filtered row count over `st.LiveRows()` without double-scaling
+// appended OOR rows: `EstimateSelectivity` already adds
+// `OorModificationCount()` extrapolation into its numerator divided by
+// `Rows()`.
+double LiveFilteredRows(const TS& st, const Schema& sc, const Expr& pred,
+                        const RC* ctx = nullptr) {
+  const size_t base = st.Rows();
+  const size_t live = st.LiveRows();
+  if (live == 0) {
+    return 0.0;
+  }
+  if (!pred || IsConstTrue(pred)) {
+    return ToD(live);
+  }
+  if (IsConstFalseOrNull(pred)) {
+    return 0.0;
+  }
+  if (live == base) {
+    return ToD(CachedFilterStats(ctx, st, sc, pred).Rows());
+  }
+  const double sel = Selectivity(st, sc, pred, ctx);
+  if (!(sel > 0.0) || !std::isfinite(sel)) {
+    return 0.0;
+  }
+  if (base == 0 || st.OorModificationCount() == 0) {
+    return std::clamp(ToD(live) * sel, 0.0, ToD(live));
+  }
+  // Keep `ModificationCount()` unchanged while zeroing `OorModificationCount()`
+  // so exact full-sample guards in `EstimateSelectivity` stay identical.
+  TS no_oor = st;
+  no_oor.SetDeletedModificationCount(st.ModificationCount());
+  const double sel_no_oor = Selectivity(no_oor, sc, pred, nullptr);
+  if (sel > sel_no_oor + 1e-12) {
+    return std::clamp(std::max(ToD(base) * sel, ToD(live) * sel_no_oor), 0.0,
+                      ToD(live));
+  }
+  return std::clamp(ToD(live) * sel, 0.0, ToD(live));
+}
+TS LiveFilterStats(const RC* ctx, const TS& st, const Schema& sc,
+                   const Expr& pred) {
+  TS res = CachedFilterStats(ctx, st, sc, pred);
+  const size_t live = st.LiveRows();
+  if (live == st.Rows() || (st.Rows() > 0 && res.Rows() == 0)) {
+    return res;
+  }
+  const double est = LiveFilteredRows(st, sc, pred, ctx);
+  const size_t target =
+      est > 0.0 ? std::clamp<size_t>(RowEstimate(est), 1, live) : size_t{0};
+  return res.ScaleCardinality(target, /*is_subset=*/target <= res.Rows());
+}
 Expr CombineOrNull(const Exprs& es) {
   return es.empty() ? nullptr : CombineConjuncts(es);
 }
@@ -1082,9 +1135,9 @@ cost_model::PlanCost ComputeFullScanPlanCost(
   }
   const bool can_parallel =
       !req.require_row_position && scan_limit == kNoLimit &&
-      st.Rows() >= kParallelScanMinRows &&
+      st.LiveRows() >= kParallelScanMinRows &&
       !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN");
-  const double dop_rows = std::max(ToD(st.Rows()), ToD(blks) * 16384.0);
+  const double dop_rows = std::max(ToD(st.LiveRows()), ToD(blks) * 16384.0);
   const size_t dop = EffectivePlannerDop(ctx, dop_rows, can_parallel);
   const double dfac =
       dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
@@ -1121,7 +1174,7 @@ SearchIndexEstimate EstimateSearchIndexSelectivity(const TS& st,
     return {};
   }
   const double rows =
-      std::max(1.0, nominal_rows > 0.0 ? nominal_rows : ToD(st.Rows()));
+      std::max(1.0, nominal_rows > 0.0 ? nominal_rows : ToD(st.LiveRows()));
   const double min_sel = std::max(1.0 / rows, 0.0005);
   if (col_slot < st.Columns()) {
     const ColumnStats& cs = st.Column(col_slot);
@@ -1167,14 +1220,15 @@ std::optional<SearchIndexCandidate> ChooseSearchIndexCandidate(
     const RC& ctx) {
   const bool measured = st.IsMeasured();
   if (tbl.SearchIndexCount() == 0 || !filter || req.require_row_position ||
-      (measured && st.Rows() == 0) ||
+      (measured && st.LiveRows() == 0) ||
       platform::EnvTruthy("TINYLAMB_DISABLE_SEARCH_INDEX")) {
     return std::nullopt;
   }
   // Un-analyzed tables have Rows() == 0; rank matching search indexes using a
   // nominal row floor without altering FullScan's cost estimate.
   constexpr double kUnmeasuredNominalRows = 10000.0;
-  const double est_rows = measured ? ToD(st.Rows()) : kUnmeasuredNominalRows;
+  const double est_rows =
+      measured ? ToD(st.LiveRows()) : kUnmeasuredNominalRows;
   const Schema& sc = tbl.GetSchema();
   std::optional<SearchIndexCandidate> best;
   for (const Expr& conj : SplitConjuncts(filter)) {
@@ -1740,19 +1794,26 @@ double IndexLeafProbeScale(const TS& st, const Index& idx) {
 }
 
 double EqualityPrefixRows(const TS& st, const Index& idx, const Vals& eq_vals) {
-  if (st.Rows() == 0) {
+  const size_t live_sz = st.LiveRows();
+  if (live_sz == 0) {
     return 0;
   }
-  const double total = ToD(st.Rows());
-  double rows = total;
-  double min_single = total;
+  const double live = ToD(live_sz);
   const size_t n = std::min(eq_vals.size(), idx.sc_.key_.size());
+  if (st.Rows() == 0) {
+    return std::min(live, std::max(1.0, live * std::pow(0.1, ToD(n))));
+  }
+  // Keep analyzed `st.Rows()` as the `ColumnStats` ratio denominator.
+  const double base_total = ToD(st.Rows());
+  double rows = live;
+  double min_single = live;
   for (size_t k = 0; k < n && idx.sc_.key_[k] < st.Columns(); ++k) {
     const ColumnStats& cs = st.Column(idx.sc_.key_[k]);
     const double sel = std::clamp(
-        cs.Unmeasured() ? 1.0 : cs.EstimateEqual(eq_vals[k]) / total, 0.0, 1.0);
+        cs.Unmeasured() ? 1.0 : cs.EstimateEqual(eq_vals[k]) / base_total, 0.0,
+        1.0);
     rows *= sel;
-    min_single = std::min(min_single, total * sel);
+    min_single = std::min(min_single, live * sel);
   }
   if (n >= 2 && rows > 0.0) {
     if (const IndexStats* is = FindIndexStats(st, idx);
@@ -1762,7 +1823,7 @@ double EqualityPrefixRows(const TS& st, const Index& idx, const Vals& eq_vals) {
       // under-estimation without inflating above any single-column estimate,
       // while still preserving exact 0-row and MCV skew.
       const double pndv_rows =
-          std::min(min_single, total / ToD(is->prefix_ndv[n - 1]));
+          std::min(min_single, live / ToD(is->prefix_ndv[n - 1]));
       rows = std::max(rows, pndv_rows);
     }
   }
@@ -1923,8 +1984,10 @@ double EstimateBitmapRangeRows(const TS& st, const BitmapIndexRange& r) {
   if (!lo.IsNull() && !hi.IsNull() && lo == hi) {
     return std::max(1.0, EqualityPrefixRows(st, *r.index, {lo}));
   }
-  const double total = std::max(1.0, ToD(st.Rows()));
-  if (st.Rows() == 0 || ToSz(s) >= st.Columns() || st.Column(s).Unmeasured()) {
+  const size_t live_sz = st.LiveRows();
+  const double total = std::max(1.0, ToD(live_sz));
+  if (live_sz == 0 || st.Rows() == 0 || ToSz(s) >= st.Columns() ||
+      st.Column(s).Unmeasured()) {
     return total;
   }
   double est = st.EstimateCount(static_cast<int>(s), lo, hi);
@@ -1933,6 +1996,9 @@ double EstimateBitmapRangeRows(const TS& st, const BitmapIndexRange& r) {
   }
   if (lo.IsNull() && !hi.IsNull()) {
     est += ToD(st.Column(s).NullCount());
+  }
+  if (live_sz != st.Rows()) {
+    est *= ToD(live_sz) / ToD(st.Rows());
   }
   return std::clamp(est, 1.0, total);
 }
@@ -2054,13 +2120,15 @@ std::optional<Alt> BuildMultiIndexCovering(
   if (chosen.size() < 2) {
     return std::nullopt;
   }
+  const size_t live_sz = st.LiveRows();
+  const double live = ToD(live_sz);
   const auto rrows = [&](const BitmapIndexRange& r) {
     return (!r.begin_key.empty() && r.begin_key == r.end_key)
                ? EqualityPrefixRows(st, *r.index, r.begin_key)
-               : ToD(st.Rows()) * fsel;
+               : live * fsel;
   };
   rg::stable_sort(chosen, {}, rrows);
-  const double crows = std::max(1.0, ToD(st.Rows()) * fsel);
+  const double crows = std::max(1.0, live * fsel);
   double access = 0.0;
   double index_io = 0.0;
   double min_rr = std::numeric_limits<double>::infinity();
@@ -2091,15 +2159,14 @@ std::optional<Alt> BuildMultiIndexCovering(
     }
   }
   const double cov_eval_rows =
-      (st.Rows() > 0 && !consumed_conjs.empty())
-          ? std::clamp(
-                ToD(st.Rows()) *
-                    Selectivity(st, sc, CombineConjuncts(consumed_conjs), &ctx),
-                crows, std::max(crows, ToD(st.Rows())))
+      (live_sz > 0 && !consumed_conjs.empty())
+          ? std::clamp(LiveFilteredRows(st, sc,
+                                        CombineConjuncts(consumed_conjs), &ctx),
+                       crows, std::max(crows, live))
           : std::max(crows, min_rr);
   const double cov_min_sel =
-      (st.IsMeasured() && st.Rows() > 0 && cov_eval_rows > 0.0)
-          ? std::clamp((ToD(st.Rows()) * fsel) / cov_eval_rows, 0.0, 1.0)
+      (st.IsMeasured() && live_sz > 0 && cov_eval_rows > 0.0)
+          ? std::clamp((live * fsel) / cov_eval_rows, 0.0, 1.0)
           : 0.0;
   const double filter_cpu = EstimateResidualScanFilterCpu(
       std::move(res_conjs), sc, st, cov_eval_rows, cov_min_sel,
@@ -2253,10 +2320,20 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
         }
       }
     }
+    const bool dml_shifted = st.LiveRows() != st.Rows();
+    const bool precompute_full =
+        CanCacheStatsPred(st, filter) ||
+        (dml_shifted && !ContainsParameterSlot(filter) &&
+         !ContainsVolatileCall(filter) && !ExpressionContainsQuery(filter));
+    const bool precompute_eff =
+        eff_pred && (CanCacheStatsPred(st, eff_pred) ||
+                     (dml_shifted && !ContainsParameterSlot(eff_pred) &&
+                      !ContainsVolatileCall(eff_pred) &&
+                      !ExpressionContainsQuery(eff_pred)));
     if (!eff_pred) {
       fs = Plan(base);
-    } else if (narrow && CanCacheStatsPred(st, filter)) {
-      const TS full_filt = CachedFilterStats(&ctx, st, sc, filter);
+    } else if (narrow && precompute_full) {
+      const TS full_filt = LiveFilterStats(&ctx, st, sc, filter);
       std::vector<Column> pcols;
       std::vector<ColumnStats> cstats;
       std::vector<int> out_to_src;
@@ -2280,8 +2357,8 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
                            full_filt.FunctionalDeps(), out_to_src));
       fs = make_shared<SelectionPlan>(base, eff_pred, std::move(proj_filt),
                                       SelectionPlan::PrecomputedStatsTag{});
-    } else if (!narrow && CanCacheStatsPred(st, eff_pred)) {
-      TS pre = CachedFilterStats(&ctx, st, sc, eff_pred);
+    } else if (!narrow && precompute_eff) {
+      TS pre = LiveFilterStats(&ctx, st, sc, eff_pred);
       fs = make_shared<SelectionPlan>(base, eff_pred, std::move(pre),
                                       SelectionPlan::PrecomputedStatsTag{});
     } else {
@@ -2308,8 +2385,9 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
       tbl, st, *base, fs_access_rows, narrow, req, lim, ctx, &zm_int_peeks,
       &zm_vc_peeks, &zm_surv, &scan_dfac);
   const double min_filter_sel =
-      (st.IsMeasured() && st.Rows() > 0)
-          ? std::clamp(ToD(fs->GetStats().Rows()) / ToD(st.Rows()), 0.0, 1.0)
+      (st.IsMeasured() && st.LiveRows() > 0)
+          ? std::clamp(ToD(fs->GetStats().LiveRows()) / ToD(st.LiveRows()), 0.0,
+                       1.0)
           : 0.0;
   const double filter_per_row =
       EstimateScanFilterPerRow(eff_pred, sc, st, min_filter_sel, &ctx);
@@ -2365,7 +2443,7 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
   }
   double cost = chosen.total;
   const double rows = ctx.cardinality_override.value_or(
-      ctx.group_rows.value_or(ToD(fs->GetStats().Rows())));
+      ctx.group_rows.value_or(ToD(fs->GetStats().LiveRows())));
   if (used_search_index && std::isfinite(cost)) {
     cost = std::max(cost, chosen.startup);
   }
@@ -2425,11 +2503,18 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
   const std::optional<double> card_ov = ctx.cardinality_override;
   const std::optional<double> known_rows =
       card_ov.has_value() ? card_ov : ctx.group_rows;
-  const double fsel = !filter ? 1.0
-                      : (known_rows.has_value() && st.Rows() > 0 &&
-                         (card_ov.has_value() || *known_rows > 0.0))
-                          ? std::clamp(*known_rows / ToD(st.Rows()), 0.0, 1.0)
-                          : Selectivity(st, sc, filter, &ctx);
+  const size_t live_rows_sz = st.LiveRows();
+  const double live_rows = ToD(live_rows_sz);
+  const double fsel =
+      !filter ? 1.0
+      : (known_rows.has_value() && live_rows_sz > 0 &&
+         (card_ov.has_value() || *known_rows > 0.0))
+          ? std::clamp(*known_rows / live_rows, 0.0, 1.0)
+          : (live_rows_sz > 0 && live_rows_sz != st.Rows()
+                 ? std::clamp(
+                       LiveFilteredRows(st, sc, filter, &ctx) / live_rows, 0.0,
+                       1.0)
+                 : Selectivity(st, sc, filter, &ctx));
   if (!inc_idx) {
     return inc_fs ? Alts{BuildFullScanAlt(tbl, st, filter, fb_sel, out_rel, req,
                                           ctx)}
@@ -2480,8 +2565,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           r.index != nullptr ? IndexBloatFactor(st, *r.index) : 1.0;
       bloat_sum += r_bloat;
       if (r.index != nullptr) {
-        leaf_io += IndexLeafPageIoCost(st, *r.index, per_idx_acc,
-                                       ToD(st.Rows()), r_bloat);
+        leaf_io +=
+            IndexLeafPageIoCost(st, *r.index, per_idx_acc, live_rows, r_bloat);
         if (!r.index->sc_.key_.empty()) {
           bm_slots.insert(r.index->sc_.key_.front());
         }
@@ -2520,17 +2605,16 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     }
     double bm_eval_rows = br_rows;
     if (comb == BitmapCombine::kOr && consumed_disj && !bm_res.empty()) {
-      const double cap = st.Rows() > 0 ? std::min(acc, ToD(st.Rows())) : acc;
+      const double cap = live_rows_sz > 0 ? std::min(acc, live_rows) : acc;
       const double union_est =
-          (disj_consumed && st.Rows() > 0)
-              ? std::min(cap, ToD(st.Rows()) *
-                                  Selectivity(st, sc, consumed_disj, &ctx))
+          (disj_consumed && live_rows_sz > 0)
+              ? std::min(cap, LiveFilteredRows(st, sc, consumed_disj, &ctx))
               : cap;
       bm_eval_rows = std::max(br_rows, union_est);
     }
     const double bm_min_sel =
-        (st.IsMeasured() && st.Rows() > 0 && bm_eval_rows > 0.0)
-            ? std::clamp((ToD(st.Rows()) * fsel) / bm_eval_rows, 0.0, 1.0)
+        (st.IsMeasured() && live_rows_sz > 0 && bm_eval_rows > 0.0)
+            ? std::clamp((live_rows * fsel) / bm_eval_rows, 0.0, 1.0)
             : 0.0;
     const double bm_fcpu = EstimateResidualScanFilterCpu(
         std::move(bm_res), sc, st, bm_eval_rows, bm_min_sel,
@@ -2554,7 +2638,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     // density rises, while still paying calibrated row-width heap-fetch cost.
     const double heap_fetch = CalibratedHeapFetchCost(ctx, sc);
     const double density =
-        st.Rows() > 0 ? std::clamp(br_rows / ToD(st.Rows()), 0.0, 1.0) : 0.0;
+        live_rows_sz > 0 ? std::clamp(br_rows / live_rows, 0.0, 1.0) : 0.0;
     const double fetch_io =
         br_rows * heap_fetch * (1.0 - (0.5 * std::sqrt(density)));
     const double u_mult = scan_uncertainty_mult(/*covering=*/false);
@@ -2648,13 +2732,13 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       const double per_row =
           covering_pts ? kCoveringIndexCostFactor : heap_fetch;
       const double leaf_io =
-          IndexLeafPageIoCost(st, idx, acc_est, ToD(st.Rows()), bloat);
+          IndexLeafPageIoCost(st, idx, acc_est, live_rows, bloat);
       const double pts_out_est =
-          (st.IsMeasured() && st.Rows() > 0 && !card_ov.has_value())
-              ? std::min(emit_est, ToD(st.Rows()) * fsel)
+          (st.IsMeasured() && live_rows_sz > 0 && !card_ov.has_value())
+              ? std::min(emit_est, live_rows * fsel)
               : emit_est;
       const double pts_min_sel =
-          (st.IsMeasured() && st.Rows() > 0 && acc_est > 0.0)
+          (st.IsMeasured() && live_rows_sz > 0 && acc_est > 0.0)
               ? std::clamp(pts_out_est / acc_est, 0.0, 1.0)
               : 0.0;
       const double pts_fcpu = EstimateResidualScanFilterCpu(
@@ -2692,7 +2776,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         const double unmeasured_rows =
             (!st.IsMeasured() && st.Rows() == 0)
                 ? ToD(plan_detail::EstimateUnmeasuredTableRows(tbl))
-                : ToD(st.Rows());
+                : live_rows;
         const double base_rows =
             (!filter && card_ov.has_value()) ? *card_ov : unmeasured_rows;
         double cost = base_rows * (cov ? kCoveringIndexCostFactor
@@ -2704,9 +2788,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           const double raw_ndv =
               st.EstimateDistinctRows({ks.begin(), ks.end()});
           const double ndv =
-              (!st.IsMeasured() && st.Rows() == 0 && raw_ndv <= 0.0)
-                  ? unmeasured_rows
-                  : raw_ndv;
+              (st.Rows() == 0 && raw_ndv <= 0.0) ? unmeasured_rows : raw_ndv;
           cost +=
               1.0 * ((!filter && card_ov.has_value()) ? std::min(ndv, base_rows)
                                                       : ndv);
@@ -2744,8 +2826,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           }
         }
         const double br = std::max(
-            1.0, ToD(st.Rows()) *
-                     Selectivity(st, sc, CombineConjuncts(ipreds), &ctx));
+            1.0, LiveFilteredRows(st, sc, CombineConjuncts(ipreds), &ctx));
         double acc = 0.0;
         for (const BitmapIndexRange& r : ar) {
           acc += EstimateBitmapRangeRows(st, r);
@@ -2775,8 +2856,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
             acc += EstimateBitmapRangeRows(st, r);
           }
           push_bm(std::move(ors), BitmapCombine::kOr,
-                  std::max(1.0, fsel * ToD(st.Rows())), std::max(1.0, acc),
-                  disj);
+                  std::max(1.0, fsel * live_rows), std::max(1.0, acc), disj);
         }
       }
     }
@@ -2847,7 +2927,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           const double lead_ndv =
               std::max(1.0, ToD(st.Column(ks[0]).Distinct()) +
                                 (st.Column(ks[0]).NullCount() > 0 ? 1.0 : 0.0));
-          if (lead_ndv <= 100.0 && lead_ndv * 4.0 < ToD(st.Rows())) {
+          if (lead_ndv <= 100.0 && lead_ndv * 4.0 < live_rows) {
             Vals sbeg, send;
             if (s1_it->second.min) {
               sbeg.push_back(*s1_it->second.min);
@@ -2862,17 +2942,16 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                 /*skip_prefix_cols=*/1);
             const double acc = ToD(sp->AccessRowCount());
             const double emit_rows =
-                card_ov.value_or(ToD(sp->GetStats().Rows()));
+                card_ov.value_or(ToD(sp->GetStats().LiveRows()));
             const double heap_fetch =
                 CalibratedHeapFetchCost(ctx, tbl.GetSchema());
             const double bloat = IndexBloatFactor(st, idx);
             const double seek_cpu =
-                lead_ndv *
-                std::max(1.0, std::log2(std::max(2.0, ToD(st.Rows())))) *
+                lead_ndv * std::max(1.0, std::log2(std::max(2.0, live_rows))) *
                 IndexLeafProbeScale(st, idx) * bloat;
             const double fetch_io =
                 (acc * heap_fetch * IndexClusteringPenalty(st, idx) * bloat) +
-                IndexLeafPageIoCost(st, idx, acc, ToD(st.Rows()), bloat);
+                IndexLeafPageIoCost(st, idx, acc, live_rows, bloat);
             const SlotSet skip_consumed{ks[1]};
             Exprs skip_res;
             for (const Expr& conj : SplitConjuncts(filter)) {
@@ -2882,11 +2961,11 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
               }
             }
             const double skip_out_est =
-                (st.IsMeasured() && st.Rows() > 0 && !card_ov.has_value())
-                    ? std::min(emit_rows, ToD(st.Rows()) * fsel)
+                (st.IsMeasured() && live_rows_sz > 0 && !card_ov.has_value())
+                    ? std::min(emit_rows, live_rows * fsel)
                     : emit_rows;
             const double skip_min_sel =
-                (st.IsMeasured() && st.Rows() > 0 && acc > 0.0)
+                (st.IsMeasured() && live_rows_sz > 0 && acc > 0.0)
                     ? std::clamp(skip_out_est / acc, 0.0, 1.0)
                     : 0.0;
             const double skip_fcpu = EstimateResidualScanFilterCpu(
@@ -2947,10 +3026,16 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                     : ColumnStats(out_sc.GetColumn(i).Type()));
           }
           TableStatistics projected(Schema("", {}));
-          projected.Assign(st.Rows(), std::move(proj_cols));
-          p = make_shared<SelectionPlan>(std::move(p), filter, projected);
+          projected.Assign(st.Rows(), std::move(proj_cols),
+                           /*layout_generation=*/0, st.IsMeasured());
+          projected.SetModificationCount(st.ModificationCount());
+          projected.SetDeletedModificationCount(st.DeletedModificationCount());
+          TS cov_pre = LiveFilterStats(&ctx, projected, out_sc, filter);
+          p = make_shared<SelectionPlan>(std::move(p), filter,
+                                         std::move(cov_pre),
+                                         SelectionPlan::PrecomputedStatsTag{});
         } else {
-          TS pre = CachedFilterStats(&ctx, st, p->GetSchema(), filter);
+          TS pre = LiveFilterStats(&ctx, st, p->GetSchema(), filter);
           p = make_shared<SelectionPlan>(std::move(p), filter, std::move(pre),
                                          SelectionPlan::PrecomputedStatsTag{});
         }
@@ -2977,11 +3062,10 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                         ? eff_acc * (cov ? 1.0 : rpen * heap_fetch)
                         : std::max(1.0, eff_acc) * (cov ? 1.0 : heap_fetch);
       cost = std::max(
-          1.0,
-          (cost * (cov ? kCoveringIndexCostFactor : 1.0) * bloat) +
-              IndexLeafPageIoCost(st, idx, eff_acc, ToD(st.Rows()), bloat));
+          1.0, (cost * (cov ? kCoveringIndexCostFactor : 1.0) * bloat) +
+                   IndexLeafPageIoCost(st, idx, eff_acc, live_rows, bloat));
       cost *= scan_uncertainty_mult(cov);
-      const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
+      const double rows = card_ov.value_or(ToD(p->GetStats().LiveRows()));
       double rng_fcpu = 0.0;
       if (filter) {
         Exprs rng_res;
@@ -2991,11 +3075,11 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           }
         }
         const double rng_out_est =
-            (st.IsMeasured() && st.Rows() > 0 && !card_ov.has_value())
-                ? std::min(rows, ToD(st.Rows()) * fsel)
+            (st.IsMeasured() && live_rows_sz > 0 && !card_ov.has_value())
+                ? std::min(rows, live_rows * fsel)
                 : rows;
         const double rng_min_sel =
-            (st.IsMeasured() && st.Rows() > 0 && eff_acc > 0.0)
+            (st.IsMeasured() && live_rows_sz > 0 && eff_acc > 0.0)
                 ? std::clamp(rng_out_est / eff_acc, 0.0, 1.0)
                 : 0.0;
         rng_fcpu = EstimateResidualScanFilterCpu(
@@ -3030,8 +3114,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           }
           const double est =
               r->IsEq() ? EqualityPrefixRows(st, cand_idx, {*r->min})
-                        : std::max(1.0, ToD(st.Rows()) *
-                                            Selectivity(st, sc, part, &ctx));
+                        : std::max(1.0, LiveFilteredRows(st, sc, part, &ctx));
           if (est < best_est) {
             best_est = est;
             best_idx = &cand_idx;
@@ -3048,8 +3131,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       }
       if (ors.size() == parts.size() && used_idxs.size() >= 2) {
         push_bm(std::move(ors), BitmapCombine::kOr,
-                std::max(1.0, fsel * ToD(st.Rows())),
-                std::max(1.0, sum_part_rows), disj);
+                std::max(1.0, fsel * live_rows), std::max(1.0, sum_part_rows),
+                disj);
       }
     }
   }
@@ -3610,10 +3693,10 @@ double FindCompositeUniqueBaseRows(const BP& side, const ColPairs& eqs,
       leaf->NodeKind() == PlanKind::kFullScan) {
     base_st = &leaf->GetStats();
   }
-  if (base_st == nullptr || base_st->Rows() == 0) {
+  if (base_st == nullptr || base_st->LiveRows() == 0) {
     return 0.0;
   }
-  const double rows = ToD(base_st->Rows());
+  const double rows = ToD(base_st->LiveRows());
   for (size_t i = 0; i < base_tbl->IndexCount(); ++i) {
     const Index& idx = base_tbl->GetIndex(i);
     if (idx.IsUnique() && idx.sc_.key_.size() >= 2 &&
@@ -7183,7 +7266,7 @@ double EffectiveBuildDomain(const Plan& build, const Cols& bcols,
     // unscaled base relation (`Rows() == AccessRowCount()`) to avoid
     // double-scaling already-filtered stats.
     if (brows < base_rows &&
-        build->GetStats().Rows() == build->AccessRowCount()) {
+        build->GetStats().LiveRows() == build->AccessRowCount()) {
       bd = ScaleNdvForFilterD(bd, base_rows, brows);
     }
     return std::min(bd, brows);
@@ -10016,7 +10099,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
     return {};
   }
   const double lr = left.estimated_rows;
-  const double rr = inf ? std::max(right.estimated_rows, ToD(rst->Rows()))
+  const double rr = inf ? std::max(right.estimated_rows, ToD(rst->LiveRows()))
                         : right.estimated_rows;
   // Gate on physical table width so projection pushdown narrowing `rsc` to
   // {key, payload} on a wide table does not disable late materialization.
@@ -10084,13 +10167,13 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
     }
     const double probe_scale =
         (inf && right.estimated_rows > 0.0)
-            ? std::max(1.0, ToD(rst->Rows()) / right.estimated_rows)
+            ? std::max(1.0, ToD(rst->LiveRows()) / right.estimated_rows)
             : 1.0;
     double cands = std::max(
         est,
         JoinCardinality(left, right, probe_eqs, nullptr, nullptr, &ctx, &memo) *
             probe_scale);
-    if (inf && right.estimated_rows <= 0.0 && rst->Rows() > 0 && lr > 0.0) {
+    if (inf && right.estimated_rows <= 0.0 && rst->LiveRows() > 0 && lr > 0.0) {
       // An unmeasured or 0-row filtered right side still forces the index
       // probe to inspect matching base-table entries before applying `inf`.
       cands = std::max(cands, lr * per);
@@ -13114,10 +13197,10 @@ Alts ImplSkipScanDistinct(const RuleArgs& a) {
   const double total_rows =
       (!ist.IsMeasured() && ist.Rows() == 0)
           ? ToD(plan_detail::EstimateUnmeasuredTableRows(*tbl))
-          : ToD(ist.Rows());
+          : ToD(ist.LiveRows());
   double rows = ist.EstimateDistinctRows({0});
   rows = (!std::isfinite(rows) || rows < 0.0) ? 0.0 : rows;
-  if (!ist.IsMeasured() && ist.Rows() == 0 && rows <= 0.0) {
+  if (ist.Rows() == 0 && rows <= 0.0) {
     rows = total_rows;
   }
   const TS* bloat_st = &ist;
@@ -14636,15 +14719,20 @@ Alts ImplVectorSearch(const RuleArgs& a) {
   const size_t eff_ef = std::max({spec.top_k, spec.ef_search, base_ef});
   const double base_rows =
       st.IsMeasured()
-          ? ToD(st.Rows())
+          ? ToD(st.LiveRows())
           : (st.Rows() > 0
                  ? ToD(st.Rows())
                  : ToD(plan_detail::EstimateUnmeasuredTableRows(tbl)));
-  const double sel =
+  const double est_matches =
       pushed_where
-          ? std::clamp(Selectivity(st, sc, pushed_where, &a.ctx), 0.0, 1.0)
-          : 1.0;
-  const double est_matches = base_rows * sel;
+          ? ((st.IsMeasured() && st.LiveRows() != st.Rows())
+                 ? LiveFilteredRows(st, sc, pushed_where, &a.ctx)
+                 : base_rows *
+                       std::clamp(Selectivity(st, sc, pushed_where, &a.ctx),
+                                  0.0, 1.0))
+          : base_rows;
+  const double sel =
+      base_rows > 0.0 ? std::clamp(est_matches / base_rows, 0.0, 1.0) : 0.0;
   const double pre_post_filter_rows =
       std::min(ToD(spec.top_k), std::max(0.0, est_matches));
   double out_rows = a.ctx.cardinality_override.value_or(
@@ -14678,7 +14766,7 @@ Alts ImplVectorSearch(const RuleArgs& a) {
   const double d_cost =
       1.0 + (cost_model::kDefaultWeights.expr_eval_unit * dim_units);
   const bool recall_collapse = pushed_where != nullptr && st.IsMeasured() &&
-                               st.Rows() > 0 &&
+                               st.LiveRows() > 0 &&
                                (ToD(eff_ef) * sel < ToD(spec.top_k) * 2.0);
 
   auto wrap_post_filter = [&](Plan p, double* cpu_io, double* cost_io) -> Plan {
@@ -15745,7 +15833,7 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
         const Schema& sc = tbl->GetSchema();
         const double base =
             st->IsMeasured()
-                ? ToD(st->Rows())
+                ? ToD(st->LiveRows())
                 : (st->Rows() > 0
                        ? ToD(st->Rows())
                        : ToD(plan_detail::EstimateUnmeasuredTableRows(*tbl)));
@@ -15753,8 +15841,12 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
         if (expr.vector_search->pushed_where &&
             !IsConstTrue(expr.vector_search->pushed_where)) {
           filtered =
-              base *
-              Selectivity(*st, sc, expr.vector_search->pushed_where, &context);
+              (st->IsMeasured() && st->LiveRows() != st->Rows())
+                  ? LiveFilteredRows(*st, sc, expr.vector_search->pushed_where,
+                                     &context)
+                  : base * Selectivity(*st, sc,
+                                       expr.vector_search->pushed_where,
+                                       &context);
         }
         est = std::min(est, std::max(0.0, filtered));
       }
@@ -15810,8 +15902,8 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
                    ? std::max(0.0, base * Selectivity(st, sc, filter, &context))
                    : base;
       } else {
-        rows = filter ? ToD(CachedFilterStats(&context, st, sc, filter).Rows())
-                      : ToD(st.Rows());
+        rows = filter ? LiveFilteredRows(st, sc, filter, &context)
+                      : ToD(st.LiveRows());
       }
       return c::GroupCardinality{.rows = rows,
                                  .filter_version = grp.filter_version,
@@ -15884,9 +15976,9 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
       }
       const TS& cst = ch.plan->GetStats();
       const Schema& csc = ch.plan->GetSchema();
-      if (cst.IsMeasured() && cst.Rows() > 0 &&
-          std::fabs(ToD(cst.Rows()) - ch.estimated_rows) < 0.5) {
-        return make_gc(ToD(CachedFilterStats(&context, cst, csc, pred).Rows()));
+      if (cst.IsMeasured() && cst.LiveRows() > 0 &&
+          std::fabs(ToD(cst.LiveRows()) - ch.estimated_rows) < 0.5) {
+        return make_gc(LiveFilteredRows(cst, csc, pred, &context));
       }
       return make_gc(ch.estimated_rows * Selectivity(cst, csc, pred, &context));
     }

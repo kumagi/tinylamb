@@ -12451,6 +12451,9 @@ TEST_F(ImplementationRulesTest,
                                           measured, measured)},
                1, measured);
     ts->SetModificationCount(mods);
+    // Keep net LiveRows() equal to analyzed Rows() so `cardinality_override`
+    // compares pure staleness uncertainty without changing live table size.
+    ts->SetDeletedModificationCount(mods / 2);
     return ts;
   };
   const auto st_fresh = mk_st(true, 0);
@@ -14995,6 +14998,151 @@ TEST_F(ImplementationRulesTest,
   EXPECT_FALSE(build_tri(16.0, 10000, 100.0, 45000.0, 0.0,
                          static_cast<double>(size_t{64} << 20))
                    .has_value());
+}
+
+TEST_F(ImplementationRulesTest,
+       LiveRowsWiringCoversLeafScansDopAndAvoidsOorDoubleScaling) {
+  const std::string tname = "r2p13_" + RandomString(6);
+  const Schema sc(
+      tname, {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  TransactionContext tx = db_->BeginContext();
+  ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+  ASSERT_SUCCESS(
+      db_->CreateIndex(tx, tname, IndexSchema("idx_k_" + tname, {0})));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable(tname));
+  const Index& idx = tbl->GetIndex(0);
+
+  auto make_stats = [&](size_t rows, uint64_t mods, uint64_t dels) {
+    auto st = std::make_shared<TableStatistics>(sc);
+    std::vector<HistogramBucket> hist;
+    std::vector<ValueFrequency> lo;
+    std::vector<ValueFrequency> hi;
+    if (rows > 0) {
+      hist.push_back(HistogramBucket{.lower = Value(int64_t{1}),
+                                     .upper = Value(static_cast<int64_t>(rows)),
+                                     .count = rows,
+                                     .distinct = rows});
+      lo.push_back({.value = Value(int64_t{1}), .count = 1});
+      hi.push_back({.value = Value(static_cast<int64_t>(rows)), .count = 1});
+    }
+    st->Assign(
+        rows,
+        {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows, hist, lo,
+                                   hi, {}, /*correlation=*/1.0, 0.0,
+                                   rows > 0 ? 1.0 : 0.0, 8.0, 0, true, true,
+                                   /*is_non_decreasing=*/true),
+         ColumnStats::FromRawParts(
+             ValueType::kInt64, rows, 0,
+             rows > 0 ? std::min<size_t>(10, rows) : 0, {}, {}, {}, {}, 0.0,
+             0.0, rows > 0 ? static_cast<double>(rows) / 10.0 : 0.0, 8.0, 0,
+             true, true)},
+        tbl->LayoutGeneration(), /*is_measured=*/true);
+    st->SetModificationCount(mods);
+    st->SetDeletedModificationCount(dels);
+    return st;
+  };
+
+  auto leaf_card = [&](const std::shared_ptr<TableStatistics>& st,
+                       const Expression& pred) {
+    Memo memo;
+    const GroupId g =
+        pred ? memo.Build({tname}, {{pred, {tname}}}) : memo.Build({tname});
+    RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    const auto gc = EstimateLogicalLeafCardinality(
+        memo, g, memo.Get(g).expressions[0], rctx);
+    EXPECT_TRUE(gc.has_value());
+    return gc ? gc->rows : -1.0;
+  };
+
+  const Expression in_range = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(tname, "v")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{5})));
+  const Expression oor_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName(tname, "k")), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(int64_t{1000})));
+
+  const auto base_st = make_stats(1000, 0, 0);
+  const auto grown_st = make_stats(1000, 500, 0);
+  const auto shrunk_st = make_stats(1000, 900, 900);
+  const auto empty_grown_st = make_stats(0, 500, 0);
+
+  // Unfiltered leaf cardinality tracks LiveRows() (including empty-analyzed +
+  // inserts and net deletes), and in-range filters scale proportionally.
+  EXPECT_DOUBLE_EQ(leaf_card(base_st, nullptr), 1000.0);
+  EXPECT_DOUBLE_EQ(leaf_card(grown_st, nullptr), 1500.0);
+  EXPECT_DOUBLE_EQ(leaf_card(shrunk_st, nullptr), 100.0);
+  EXPECT_DOUBLE_EQ(leaf_card(empty_grown_st, nullptr), 500.0);
+  EXPECT_GT(leaf_card(empty_grown_st, in_range), 0.0);
+  EXPECT_NEAR(leaf_card(grown_st, in_range), leaf_card(base_st, in_range) * 1.5,
+              1e-6);
+
+  // OOR predicate (`k > 1000` with 500 appended rows above max=1000) must NOT
+  // be double-scaled by `LiveRows() / Rows()` (expected ~500, not 750).
+  const double sel_oor = grown_st->EstimateSelectivity(sc, oor_pred);
+  const double oor_rows = leaf_card(grown_st, oor_pred);
+  EXPECT_GT(sel_oor, 0.4);
+  EXPECT_NEAR(oor_rows, 1000.0 * sel_oor, 1e-6);
+  EXPECT_LE(oor_rows, 500.0);
+
+  // IndexScanPlan and IndexOnlyScanPlan reflect LiveRows() while keeping
+  // analyzed `Rows()` on the stats struct.
+  const IndexScanPlan is_grown(*tbl, idx, *grown_st, {}, {}, true, nullptr, {});
+  const IndexOnlyScanPlan ios_grown(*tbl, idx, *grown_st, {}, {}, true, nullptr,
+                                    {});
+  const IndexScanPlan is_empty_grown(*tbl, idx, *empty_grown_st,
+                                     {Value(int64_t{1})}, {Value(int64_t{10})},
+                                     true, nullptr, {});
+  EXPECT_EQ(is_grown.EmitRowCount(), 1500U);
+  EXPECT_EQ(is_grown.GetStats().Rows(), 1000U);
+  EXPECT_EQ(ios_grown.EmitRowCount(), 1500U);
+  EXPECT_EQ(ios_grown.GetStats().Rows(), 1000U);
+  EXPECT_GT(is_empty_grown.EmitRowCount(), 0U);
+
+  // FullScan cost scales with LiveRows() (both up and down), and
+  // `effective_dop` switches to parallel once LiveRows() crosses
+  // kParallelScanMinRows.
+  auto full_scan_cost = [&](const std::shared_ptr<TableStatistics>& st,
+                            size_t dop) {
+    Memo memo;
+    const GroupId g = memo.Build({tname});
+    RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = dop;
+    for (const auto& alt : FindRule("scan").Apply(
+             memo, g, memo.Get(g).expressions[0], {}, {}, rctx)) {
+      if (LeafScanKind(alt.plan.get()) == PlanKind::kFullScan) {
+        return alt.local_cost;
+      }
+    }
+    return -1.0;
+  };
+  EXPECT_GT(full_scan_cost(grown_st, 1), full_scan_cost(base_st, 1));
+  EXPECT_LT(full_scan_cost(shrunk_st, 1), full_scan_cost(base_st, 1));
+  const auto big_grown_st = make_stats(1000, 100000, 0);
+  EXPECT_LT(full_scan_cost(big_grown_st, 4), full_scan_cost(big_grown_st, 1));
+
+  // StatsFilterCache invalidates when DeletedModificationCount changes under
+  // identical ModificationCount.
+  auto cache = MakeStatsFilterCache();
+  RuleContext cctx;
+  cctx.tables = {{tname, tbl}};
+  auto mut_st = make_stats(1000, 500, 0);
+  cctx.statistics = {{tname, mut_st}};
+  cctx.stats_filter_cache = cache;
+  Memo cm;
+  const GroupId cg = cm.Build({tname}, {{oor_pred, {tname}}});
+  const auto gc1 =
+      EstimateLogicalLeafCardinality(cm, cg, cm.Get(cg).expressions[0], cctx);
+  mut_st->SetDeletedModificationCount(500);
+  const auto gc2 =
+      EstimateLogicalLeafCardinality(cm, cg, cm.Get(cg).expressions[0], cctx);
+  ASSERT_TRUE(gc1 && gc2);
+  EXPECT_GT(gc1->rows, gc2->rows);
+
+  ASSERT_SUCCESS(tx.Abort());
 }
 
 }  // namespace

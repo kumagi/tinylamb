@@ -5888,8 +5888,8 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
       if (!lead_keys[i].empty()) {
         any_indexed = true;
         double brows = i < hg.base_rows.size() ? hg.base_rows[i] : 1.0;
-        if (st != nullptr && st->Rows() > 0) {
-          brows = std::max(brows, static_cast<double>(st->Rows()));
+        if (st != nullptr && st->LiveRows() > 0) {
+          brows = std::max(brows, static_cast<double>(st->LiveRows()));
         }
         leaf_index_base_rows[i] = std::max(1.0, brows);
       }

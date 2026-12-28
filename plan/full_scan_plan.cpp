@@ -118,6 +118,10 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
                               base.stats_.RowSampleDataPtr().get(), out_to_src),
                           plan_detail::RemapFunctionalDeps(
                               base.stats_.FunctionalDeps(), out_to_src));
+  projected_stats_.SetModificationCount(base.stats_.ModificationCount());
+  projected_stats_.SetDeletedModificationCount(
+      base.stats_.DeletedModificationCount());
+  projected_stats_.SetUnanalyzedDeltaUpper(base.stats_.UnanalyzedDeltaUpper());
 }
 
 void FullScanPlan::SetEmitRowPositionColumns(std::string page_id_col,
@@ -147,11 +151,14 @@ void FullScanPlan::SetEmitRowPositionColumns(std::string page_id_col,
                     base_stats.LayoutGeneration(), base_stats.IsMeasured(),
                     base_stats.RowSampleDataPtr(),
                     base_stats.FunctionalDepsPtr());
+  pos_stats_.SetModificationCount(base_stats.ModificationCount());
+  pos_stats_.SetDeletedModificationCount(base_stats.DeletedModificationCount());
+  pos_stats_.SetUnanalyzedDeltaUpper(base_stats.UnanalyzedDeltaUpper());
   emit_row_position_ = true;
 }
 
 size_t FullScanPlan::AccessRowCount() const {
-  return std::min(stats_.Rows(), max_rows_);
+  return std::min(stats_.LiveRows(), max_rows_);
 }
 size_t FullScanPlan::EmitRowCount() const { return AccessRowCount(); }
 

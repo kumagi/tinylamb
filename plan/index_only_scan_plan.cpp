@@ -59,6 +59,9 @@ TableStatistics IndexOnlyStats(const TableStatistics& src, const Schema& sc,
                                 src.RowSampleDataPtr().get(), out_to_src)
                           : nullptr,
       plan_detail::RemapFunctionalDeps(src.FunctionalDeps(), out_to_src));
+  res.SetModificationCount(src.ModificationCount());
+  res.SetDeletedModificationCount(src.DeletedModificationCount());
+  res.SetUnanalyzedDeltaUpper(src.UnanalyzedDeltaUpper());
   return res;
 }
 
@@ -126,9 +129,9 @@ size_t IndexOnlyScanPlan::EmitRowCount() const {
     return (begin_key_.empty() &&
             plan_detail::AllUniquePointRanges(index_, point_ranges_))
                ? point_ranges_.size()
-               : stats_.Rows();
+               : stats_.LiveRows();
   }
-  return IsUniquePoint(index_, begin_key_, end_key_) ? 1 : stats_.Rows();
+  return IsUniquePoint(index_, begin_key_, end_key_) ? 1 : stats_.LiveRows();
 }
 
 bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& expressions,
