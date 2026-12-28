@@ -310,37 +310,56 @@ plan_ir::ColumnMeta InferAggOutputMeta(const LE& e, size_t idx,
   return {};
 }
 
-// Resolves whether an FD column `name` is case-insensitive (`und:ci`) or has
-// unknown collation (fail-closed). Checks base table schemas first, then the
-// group's own logical output schemas / kAggregation outputs, then unambiguous
-// synthetic ColumnRegistry metadata, and finally `plan_sc` (setting
-// `*used_plan_sc = true` only on that last fallback).
-bool IsFdColCaseInsensitiveOrUnknown(const Memo& memo, const Group& grp,
-                                     const Schema* plan_sc,
-                                     const std::string& name,
-                                     bool* used_plan_sc = nullptr) {
+// Resolves an FD column's collation: returns `kCaseInsensitive` only when
+// explicitly proven `und:ci`, `kBinary` when explicitly proven non-`und:ci`,
+// and `std::nullopt` when unknown or ambiguous (callers fail closed).
+// Checks base table schemas first, then the group's own logical output schemas
+// / kAggregation outputs, then unambiguous synthetic ColumnRegistry metadata,
+// and finally `plan_sc` (setting `*used_plan_sc = true` only on that last
+// fallback).
+std::optional<Collation> ResolveFdColCollation(const Memo& memo,
+                                               const Group& grp,
+                                               const Schema* plan_sc,
+                                               const std::string& name,
+                                               bool* used_plan_sc = nullptr) {
   constexpr uint8_t kCiByte = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const auto from_col = [&](const Column* c) -> std::optional<Collation> {
+    if (c == nullptr || c->Type() == VT::kNull) {
+      return std::nullopt;
+    }
+    return c->GetCollation() == kCiByte ? Collation::kCaseInsensitive
+                                        : Collation::kBinary;
+  };
   const auto& tschemas = memo.GetTableSchemas();
-  const auto dot = name.find('.');
-  const Column* col = nullptr;
+  const auto dot = name.rfind('.');
   if (dot != std::string::npos) {
     const std::string rel = name.substr(0, dot);
     const std::string cname = name.substr(dot + 1);
-    col = FindCol(tschemas, rel, cname);
-    if (col == nullptr && plan_sc != nullptr) {
+    if (const Column* col = FindCol(tschemas, rel, cname)) {
+      return from_col(col);
+    }
+    if (plan_sc != nullptr) {
       if (used_plan_sc != nullptr) {
         *used_plan_sc = true;
       }
       if (const int off = plan_sc->Offset(Col(rel, cname)); off >= 0) {
-        col = &plan_sc->GetColumn(static_cast<size_t>(off));
+        return from_col(&plan_sc->GetColumn(static_cast<size_t>(off)));
       }
     }
-    return col == nullptr || col->GetCollation() == kCiByte;
+    return std::nullopt;
   }
-  for (const std::string& r : grp.relations) {
-    col = FindCol(tschemas, r, name);
-    if (col != nullptr) {
-      return col->GetCollation() == kCiByte;
+  {
+    const Column* hit = nullptr;
+    for (const std::string& r : grp.relations) {
+      if (const Column* col = FindCol(tschemas, r, name)) {
+        if (hit != nullptr) {
+          return std::nullopt;
+        }
+        hit = col;
+      }
+    }
+    if (hit != nullptr) {
+      return from_col(hit);
     }
   }
   bool matched_agg_alias = false;
@@ -361,8 +380,12 @@ bool IsFdColCaseInsensitiveOrUnknown(const Memo& memo, const Group& grp,
             hit = &oc;
           }
         }
-        if (hit != nullptr && !amb && hit->Type() != VT::kNull) {
-          return hit->GetCollation() == kCiByte;
+        if (amb) {
+          return std::nullopt;
+        }
+        if (hit != nullptr && hit->Type() != VT::kNull) {
+          return hit->GetCollation() == kCiByte ? Collation::kCaseInsensitive
+                                                : Collation::kBinary;
         }
       }
       if (e.operation == LO::kAggregation) {
@@ -374,7 +397,8 @@ bool IsFdColCaseInsensitiveOrUnknown(const Memo& memo, const Group& grp,
             const plan_ir::ColumnMeta meta =
                 InferAggOutputMeta(e, ti, name, memo, cur->relations);
             if (meta.type != VT::kNull) {
-              return meta.collation == kCiByte;
+              return meta.collation == kCiByte ? Collation::kCaseInsensitive
+                                               : Collation::kBinary;
             }
           }
         }
@@ -400,7 +424,8 @@ bool IsFdColCaseInsensitiveOrUnknown(const Memo& memo, const Group& grp,
       if (const auto* info = reg.LookupColumn(*cid);
           info != nullptr && !info->table_occ.Valid() &&
           info->qualifier.empty() && info->meta.type != VT::kNull) {
-        return info->meta.collation == kCiByte;
+        return info->meta.collation == kCiByte ? Collation::kCaseInsensitive
+                                               : Collation::kBinary;
       }
     }
   }
@@ -409,10 +434,36 @@ bool IsFdColCaseInsensitiveOrUnknown(const Memo& memo, const Group& grp,
       *used_plan_sc = true;
     }
     if (const int off = plan_sc->Offset(Col("", name)); off >= 0) {
-      col = &plan_sc->GetColumn(static_cast<size_t>(off));
+      return from_col(&plan_sc->GetColumn(static_cast<size_t>(off)));
     }
   }
-  return col == nullptr || col->GetCollation() == kCiByte;
+  return std::nullopt;
+}
+
+// Fail-closed LHS/RHS FD collation resolution: LHS is `kCaseInsensitive` only
+// when every determinant column is explicitly proven `und:ci` (binary or
+// unknown stays `kBinary`, the strictest guard); RHS is `kCaseInsensitive`
+// whenever any dependent column is `und:ci` or unknown, without weakening LHS.
+std::pair<Collation, Collation> ResolveFdCollations(
+    const Memo& memo, const Group& grp, const Schema* plan_sc,
+    const FunctionalDependency& fd, bool* used_plan_sc = nullptr) {
+  Collation det_c = Collation::kCaseInsensitive;
+  for (const std::string& d : fd.determinant) {
+    if (ResolveFdColCollation(memo, grp, plan_sc, d, used_plan_sc) !=
+        Collation::kCaseInsensitive) {
+      det_c = Collation::kBinary;
+      break;
+    }
+  }
+  Collation dep_c = Collation::kBinary;
+  for (const std::string& d : fd.dependent) {
+    const auto cc = ResolveFdColCollation(memo, grp, plan_sc, d, used_plan_sc);
+    if (!cc.has_value() || *cc == Collation::kCaseInsensitive) {
+      dep_c = Collation::kCaseInsensitive;
+      break;
+    }
+  }
+  return {det_c, dep_c};
 }
 
 template <typename R>
@@ -1631,25 +1682,13 @@ bool OrderSatisfiedByPlan(const Memo& memo, const Group& grp, const Plan& plan,
         fd.dependent_ids.size() != fd.dependent.size()) {
       continue;
     }
-    Collation fc = Collation::kBinary;
-    for (const std::string& d : fd.determinant) {
-      if (IsFdColCaseInsensitiveOrUnknown(memo, grp, &plan->GetSchema(), d)) {
-        fc = Collation::kCaseInsensitive;
-        break;
-      }
-    }
-    if (fc == Collation::kBinary) {
-      for (const std::string& d : fd.dependent) {
-        if (IsFdColCaseInsensitiveOrUnknown(memo, grp, &plan->GetSchema(), d)) {
-          fc = Collation::kCaseInsensitive;
-          break;
-        }
-      }
-    }
+    const auto [det_c, dep_c] =
+        ResolveFdCollations(memo, grp, &plan->GetSchema(), fd);
     oeq.AddFunctionalDep(ColumnFunctionalDep{
         .determinant = fd.determinant_ids,
         .dependent = fd.dependent_ids,
-        .collation = fc,
+        .det_collation = det_c,
+        .dep_collation = dep_c,
     });
   }
   return oeq.Satisfies(prov_specs, req_specs, lp.not_null_column_ids);
@@ -2287,7 +2326,7 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
         if (det.contains(qname)) {
           continue;
         }
-        if (col.GetCollation() == kCiByte) {
+        if (col.Type() == VT::kNull || col.GetCollation() == kCiByte) {
           dep_ci.insert(std::move(qname));
         } else {
           dep_bin.insert(std::move(qname));
@@ -2940,7 +2979,8 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
                   continue;
                 }
                 const auto dom = resolve_col_domain(sc);
-                if (dom && dom->collation == kCiByte) {
+                if (!dom || dom->type == VT::kNull ||
+                    dom->collation == kCiByte) {
                   dep_ci.insert(t.name);
                 } else {
                   dep_bin.insert(t.name);
@@ -10579,27 +10619,13 @@ void PopulateOrderDfsaGroupContext(const Memo& memo, const Group& grp,
         fd.dependent_ids.size() != fd.dependent.size()) {
       continue;
     }
-    Collation fc = Collation::kBinary;
-    for (const std::string& d : fd.determinant) {
-      if (IsFdColCaseInsensitiveOrUnknown(memo, grp, plan_sc, d,
-                                          used_plan_sc)) {
-        fc = Collation::kCaseInsensitive;
-        break;
-      }
-    }
-    if (fc == Collation::kBinary) {
-      for (const std::string& d : fd.dependent) {
-        if (IsFdColCaseInsensitiveOrUnknown(memo, grp, plan_sc, d,
-                                            used_plan_sc)) {
-          fc = Collation::kCaseInsensitive;
-          break;
-        }
-      }
-    }
+    const auto [det_c, dep_c] =
+        ResolveFdCollations(memo, grp, plan_sc, fd, used_plan_sc);
     out->AddFunctionalDep(ColumnFunctionalDep{
         .determinant = fd.determinant_ids,
         .dependent = fd.dependent_ids,
-        .collation = fc,
+        .det_collation = det_c,
+        .dep_collation = dep_c,
     });
   }
 }

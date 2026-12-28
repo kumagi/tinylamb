@@ -6930,8 +6930,10 @@ TEST(CascadesTest, LogicalPropertiesAggregationColumnIdAndOrderDfsa) {
   ASSERT_EQ(scalar_sort_alts.size(), 1U);
   EXPECT_EQ(scalar_sort_alts[0].plan.get(), scalar_agg.get());
 
-  // Negative cases: und:ci group key, binary key sorted under und:ci, DOUBLE
-  // group key, UNION ALL (expanded GROUPING SETS), and mismatched grouping.
+  // und:ci group key: GROUP BY folds t.ci under und:ci, so t.ci (und:ci)
+  // determines binary sum_x_ci, while min_ci_g keeps dep_collation = und:ci
+  // (binary tie-breaker on min_ci_g is retained; und:ci is dropped). Use
+  // distinct aliases per aggregation group so each remains unambiguous.
   const GroupId gci = m.EnsureDerivedGroup({"t"}, "agg_ci");
   ASSERT_TRUE(m.AddExpression(
       gci, LogicalExpression{
@@ -6939,17 +6941,28 @@ TEST(CascadesTest, LogicalPropertiesAggregationColumnIdAndOrderDfsa) {
                .children = {gt},
                .target_list = {
                    NamedExpression("ci", ColumnValueExp(ColumnName("t", "ci"))),
-                   NamedExpression("sum_x", sum_x_expr)},
+                   NamedExpression("sum_x_ci", sum_x_expr),
+                   NamedExpression("min_ci_g", max_ci_expr)},
                .grouping_sets = {ColumnValueExp(ColumnName("t", "ci"))}}));
   const auto ci_cid = m.ResolveColumnId(ColumnName("t", "ci"));
-  ASSERT_TRUE(ci_cid.has_value());
+  const auto sum_ci_cid = m.Columns().FindColumn("", "sum_x_ci");
+  const auto min_ci_g_cid = m.Columns().FindColumn("", "min_ci_g");
+  ASSERT_TRUE(ci_cid && sum_ci_cid && min_ci_g_cid);
   OrderDfsa::GroupContext ci_ctx;
   PopulateOrderDfsaGroupContext(m, m.Get(gci), nullptr, &ci_ctx);
+  const uint32_t s_ci_only = dfsa.Intern(std::array<OrderAtom, 1>{
+      {OrderAtom{*ci_cid, true, true, Collation::kCaseInsensitive}}});
   const uint32_t s_ci_sum = dfsa.Intern(std::array<OrderAtom, 2>{
       {OrderAtom{*ci_cid, true, true, Collation::kCaseInsensitive},
-       OrderAtom{*sum_cid, true, true, Collation::kBinary}}});
-  EXPECT_EQ(dfsa.ReduceRequired(ci_ctx, s_ci_sum), s_ci_sum);
+       OrderAtom{*sum_ci_cid, true, true, Collation::kBinary}}});
+  const uint32_t s_ci_min_bin = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*ci_cid, true, true, Collation::kCaseInsensitive},
+       OrderAtom{*min_ci_g_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(ci_ctx, s_ci_sum), s_ci_only);
+  EXPECT_EQ(dfsa.ReduceRequired(ci_ctx, s_ci_min_bin), s_ci_min_bin);
 
+  // Binary key sorted under und:ci, DOUBLE group key, UNION ALL (expanded
+  // GROUPING SETS), and mismatched grouping.
   const GroupId gs = m.EnsureDerivedGroup({"t"}, "agg_s");
   ASSERT_TRUE(m.AddExpression(
       gs, LogicalExpression{
@@ -6957,22 +6970,39 @@ TEST(CascadesTest, LogicalPropertiesAggregationColumnIdAndOrderDfsa) {
               .children = {gt},
               .target_list = {
                   NamedExpression("s", ColumnValueExp(ColumnName("t", "s"))),
-                  NamedExpression("sum_x", sum_x_expr)},
+                  NamedExpression("sum_x_s", sum_x_expr),
+                  NamedExpression("max_ci_s", max_ci_expr)},
               .grouping_sets = {ColumnValueExp(ColumnName("t", "s"))}}));
   const auto s_cid = m.ResolveColumnId(ColumnName("t", "s"));
-  ASSERT_TRUE(s_cid.has_value());
+  const auto sum_s_cid = m.Columns().FindColumn("", "sum_x_s");
+  const auto max_ci_s_cid = m.Columns().FindColumn("", "max_ci_s");
+  ASSERT_TRUE(s_cid && sum_s_cid && max_ci_s_cid);
   OrderDfsa::GroupContext s_ctx;
   PopulateOrderDfsaGroupContext(m, m.Get(gs), nullptr, &s_ctx);
   const uint32_t s_bin_s_sum = dfsa.Intern(std::array<OrderAtom, 2>{
       {OrderAtom{*s_cid, true, true, Collation::kBinary},
-       OrderAtom{*sum_cid, true, true, Collation::kBinary}}});
+       OrderAtom{*sum_s_cid, true, true, Collation::kBinary}}});
   const uint32_t s_bin_s = dfsa.Intern(std::array<OrderAtom, 1>{
       {OrderAtom{*s_cid, true, true, Collation::kBinary}}});
   EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_bin_s_sum), s_bin_s);
   const uint32_t s_ci_req_sum = dfsa.Intern(std::array<OrderAtom, 2>{
       {OrderAtom{*s_cid, true, true, Collation::kCaseInsensitive},
-       OrderAtom{*sum_cid, true, true, Collation::kBinary}}});
+       OrderAtom{*sum_s_cid, true, true, Collation::kBinary}}});
   EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_ci_req_sum), s_ci_req_sum);
+  // Binary LHS -> und:ci RHS must keep det_collation = kBinary so coarse
+  // und:ci ordering on `s` never drops `max_ci_s`.
+  const uint32_t s_ci_req_max_ci = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kCaseInsensitive},
+       OrderAtom{*max_ci_s_cid, false, false, Collation::kCaseInsensitive}}});
+  const uint32_t s_bin_req_max_ci = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kBinary},
+       OrderAtom{*max_ci_s_cid, false, false, Collation::kCaseInsensitive}}});
+  const uint32_t s_bin_req_max_bin = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kBinary},
+       OrderAtom{*max_ci_s_cid, false, false, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_ci_req_max_ci), s_ci_req_max_ci);
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_bin_req_max_ci), s_bin_s);
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_bin_req_max_bin), s_bin_req_max_bin);
 
   const GroupId gd = m.EnsureDerivedGroup({"t"}, "agg_d");
   ASSERT_TRUE(m.AddExpression(
@@ -7443,6 +7473,124 @@ TEST(CascadesTest, LogicalPropertiesJoinFdAndCkPropagationAndOrderDfsa) {
   EXPECT_EQ(r_foj[3][0], Value(int64_t{10}));
   EXPECT_EQ(r_foj[3][1], Value(int64_t{50}));
   ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
+TEST(CascadesTest, FdCollationDoesNotDowngradeDeterminantFromDependent) {
+  Column r_ci("ci", ValueType::kVarChar);
+  r_ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema lsc("l", {Column("s", ValueType::kVarChar,
+                                Constraint(Constraint::kPrimaryKey)),
+                         r_ci});
+  const Schema rsc("r", {Column("id", ValueType::kVarChar,
+                                Constraint(Constraint::kPrimaryKey)),
+                         r_ci, Column("v", ValueType::kInt64)});
+
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const GroupId gloj = m.EnsureDerivedGroup({"l", "r"}, "loj_s_ci");
+  ASSERT_TRUE(m.AddExpression(
+      gloj, Memo::NewOuterJoin(gl, gr,
+                               BinaryExpressionExp(ColumnValueExp("l.s"),
+                                                   BinaryOperation::kEquals,
+                                                   ColumnValueExp("r.id")),
+                               0)));
+
+  const auto l_s = m.ResolveColumnId(ColumnName("l", "s"));
+  const auto l_ci = m.ResolveColumnId(ColumnName("l", "ci"));
+  const auto r_ci_id = m.ResolveColumnId(ColumnName("r", "ci"));
+  const auto r_v = m.ResolveColumnId(ColumnName("r", "v"));
+  ASSERT_TRUE(l_s && l_ci && r_ci_id && r_v);
+
+  // Unknown-collation determinant and mixed (und:ci, binary) determinant must
+  // both fail closed to det_collation = kBinary.
+  const plan_ir::ColumnId unk_id = m.MutableColumns().RegisterSynthetic("unk");
+  m.Get(gloj).logical_properties.functional_dependencies.push_back(
+      FunctionalDependency{.determinant = {"unk"},
+                           .dependent = {"r.ci"},
+                           .determinant_ids = {unk_id},
+                           .dependent_ids = {*r_ci_id}});
+  m.Get(gloj).logical_properties.functional_dependencies.push_back(
+      FunctionalDependency{.determinant = {"l.ci", "l.s"},
+                           .dependent = {"r.v"},
+                           .determinant_ids = {*l_ci, *l_s},
+                           .dependent_ids = {*r_v}});
+
+  OrderDfsa dfsa;
+  OrderDfsa::GroupContext ctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gloj), nullptr, &ctx);
+
+  const uint32_t ls_ci_rci_ci = dfsa.Intern(std::vector<OrderAtom>{
+      {*l_s, true, true, Collation::kCaseInsensitive},
+      {*r_ci_id, false, false, Collation::kCaseInsensitive}});
+  const uint32_t ls_bin = dfsa.Intern(
+      std::vector<OrderAtom>{{*l_s, true, true, Collation::kBinary}});
+  const uint32_t ls_bin_rci_ci = dfsa.Intern(std::vector<OrderAtom>{
+      {*l_s, true, true, Collation::kBinary},
+      {*r_ci_id, false, false, Collation::kCaseInsensitive}});
+  const uint32_t unk_ci_rci_ci = dfsa.Intern(std::vector<OrderAtom>{
+      {unk_id, true, true, Collation::kCaseInsensitive},
+      {*r_ci_id, false, false, Collation::kCaseInsensitive}});
+  const uint32_t mix_ci_rv = dfsa.Intern(
+      std::vector<OrderAtom>{{*l_ci, true, true, Collation::kCaseInsensitive},
+                             {*l_s, true, true, Collation::kCaseInsensitive},
+                             {*r_v, false, false, Collation::kBinary}});
+
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, ls_ci_rci_ci), ls_ci_rci_ci);
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, ls_bin_rci_ci), ls_bin);
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, unk_ci_rci_ci), unk_ci_rci_ci);
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, mix_ci_rv), mix_ci_rv);
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+  auto db = Database::Create("fd_coll_dir_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  engine.SetBypassPlanCache(true);
+  engine.SetBypassTemplateCache(true);
+  auto run = [&](TransactionContext& tc, const std::string& sql) {
+    StatusOr<Executor> prep = engine.Prepare(tc, sql);
+    EXPECT_TRUE(prep.HasValue()) << sql << "\n" << engine.LastError();
+    std::vector<Row> rows;
+    if (prep.HasValue()) {
+      Row row;
+      while (prep.Value()->Next(&row, nullptr)) {
+        rows.push_back(row);
+      }
+    }
+    return rows;
+  };
+  {
+    TransactionContext tc = db->BeginContext();
+    (void)run(
+        tc, "CREATE TABLE fc (s STRING, ci STRING COLLATE 'und:ci', x INT64)");
+    (void)run(
+        tc,
+        "INSERT INTO fc VALUES ('A', 'a', 10), ('a', 'Z', 5), ('b', 'm', 1)");
+    ASSERT_SUCCESS(tc.PreCommit());
+  }
+  TransactionContext tc = db->BeginContext();
+  const auto r_min =
+      run(tc,
+          "SELECT s, MIN(ci) AS min_ci FROM fc GROUP BY s "
+          "ORDER BY s COLLATE 'und:ci' ASC, min_ci COLLATE 'und:ci' DESC");
+  ASSERT_EQ(r_min.size(), 3U);
+  EXPECT_EQ(r_min[0][0], Value("a"));
+  EXPECT_EQ(r_min[0][1], Value("Z"));
+  EXPECT_EQ(r_min[1][0], Value("A"));
+  EXPECT_EQ(r_min[1][1], Value("a"));
+
+  const auto r_ci_grp = run(tc,
+                            "SELECT ci, SUM(x) AS sum_x FROM fc GROUP BY ci "
+                            "ORDER BY ci COLLATE 'und:ci' ASC, sum_x DESC");
+  ASSERT_EQ(r_ci_grp.size(), 3U);
+  EXPECT_EQ(r_ci_grp[0][1], Value(int64_t{10}));
+  EXPECT_EQ(r_ci_grp[1][1], Value(int64_t{1}));
+  EXPECT_EQ(r_ci_grp[2][1], Value(int64_t{5}));
+  ASSERT_SUCCESS(tc.Abort());
   db->DeleteAll();
 }
 
