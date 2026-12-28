@@ -3124,6 +3124,53 @@ std::optional<Column> LookupNodeOutputColumn(
   return std::nullopt;
 }
 
+bool ExprCannotThrowWithNodes(const cascades::Memo* ctx_memo,
+                              const LogicalNode& outer,
+                              const LogicalNode& inner, const Expr& e) {
+  if (!e) {
+    return true;
+  }
+  if (ExprCannotThrow(ctx_memo, e)) {
+    return true;
+  }
+  if (ContainsParameterSlot(e) || ContainsVolatileCall(e) ||
+      relational_detail::ContainsQuery(e)) {
+    return false;
+  }
+  // `std::unordered_map` values are pointer-stable across inserts, keeping the
+  // `const Column*` returned to `SummarizeEffects` valid for the entire walk.
+  std::unordered_map<Str, std::optional<Column>> cache;
+  const EffectSummary eff =
+      SummarizeEffects(e, [&](const ColumnName& col) -> const Column* {
+        if (col.name.empty() || col.name == "*") {
+          return nullptr;
+        }
+        if (ctx_memo != nullptr) {
+          if (const Column* meta = rd::LookupMemoCol(*ctx_memo, col)) {
+            return meta;
+          }
+        }
+        Str key = AsciiToLower(col.schema);
+        key.push_back('\0');
+        key += AsciiToLower(col.name);
+        if (const auto it = cache.find(key); it != cache.end()) {
+          return it->second ? &*it->second : nullptr;
+        }
+        std::optional<Column> out_col =
+            LookupNodeOutputColumn(outer, col, ctx_memo);
+        std::optional<Column> in_col =
+            LookupNodeOutputColumn(inner, col, ctx_memo);
+        std::optional<Column> resolved;
+        if (out_col.has_value() != in_col.has_value()) {
+          resolved =
+              out_col.has_value() ? std::move(out_col) : std::move(in_col);
+        }
+        auto [it, _] = cache.emplace(std::move(key), std::move(resolved));
+        return it->second ? &*it->second : nullptr;
+      });
+  return eff.IsPure() && !eff.has_param_slot && !eff.may_throw;
+}
+
 Schema BuildDomainSchema(const LogicalNode* outer,
                          const std::vector<Col>& corr_cols, const Str& col_pfx,
                          const cascades::Memo* ctx_memo) {
@@ -4512,8 +4559,8 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
     return false;
   }
   if (uncorrelated_guard && rd::HasPred(node->expr) &&
-      !(kind == JoinKind::kMark && options.mark_null_aware) &&
-      !ExprCannotThrow(ctx_memo, *node->expr.predicate)) {
+      !ExprCannotThrowWithNodes(ctx_memo, outer, inner,
+                                *node->expr.predicate)) {
     return false;
   }
   rg::sort(corr_cols, [](const Col& a, const Col& b) {

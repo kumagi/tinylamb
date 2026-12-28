@@ -3223,5 +3223,88 @@ TEST(DecorrelateTest, UncorrelatedDemandGuardExecutesEndToEnd) {
   EXPECT_EQ(explain_err.find("Apply"), std::string::npos) << explain_err;
 }
 
+TEST(DecorrelateTest, UncorrelatedMarkGuardChecksResolvedPredicateThrowSafety) {
+  cascades::Memo memo = MakeSchemaMemo();
+  auto schemas = memo.GetTableSchemas();
+  schemas["rs"] = Schema("rs", {Column("s", ValueType::kVarChar)});
+  memo.SetTableSchemas(std::move(schemas));
+  const Expression guard = UnaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("o", "x")), BO::kEquals,
+                          ConstantValueExp(Value(int64_t{0}))),
+      UO::kIsNotTrue);
+  auto make_mark_apply = [&](std::unique_ptr<LogicalNode> inner,
+                             Expression pred) {
+    auto apply =
+        MakeApply(MakeScan("o"), std::move(inner),
+                  static_cast<uint8_t>(JoinKind::kMark), std::move(pred));
+    apply->expr.mark_column = ColumnName("", "__mk");
+    apply->expr.mark_null_aware = true;
+    apply->expr.demand_guard = guard;
+    return apply;
+  };
+  const Expression safe_pred =
+      BinaryExpressionExp(ColumnValueExp(ColumnName("o", "k")), BO::kEquals,
+                          ColumnValueExp(ColumnName("", "__sq_0")));
+  const Expression div_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                          ColumnValueExp(ColumnName("o", "x"))),
+      BO::kEquals, ColumnValueExp(ColumnName("", "__sq_0")));
+
+  auto safe_inner = MakeUnaryLogicalNode(
+      LE{.operation = LO::kProjection,
+         .target_list = {
+             NamedExpression("__sq_0", ColumnValueExp(ColumnName("r", "v")))}},
+      MakeScan("r"));
+  LogicalTree throwing_lhs{
+      .root =
+          make_mark_apply(CloneRenamedLogicalNode(*safe_inner, {}), div_pred),
+      .context_memo = &memo};
+  EXPECT_EQ(DecorrelateTree(throwing_lhs.root, &memo), 0U);
+  EXPECT_TRUE(ContainsOp(*throwing_lhs.root, LO::kApply));
+
+  LogicalTree safe_resolved{
+      .root = make_mark_apply(std::move(safe_inner), safe_pred),
+      .context_memo = &memo};
+  EXPECT_EQ(DecorrelateTree(safe_resolved.root, &memo), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(safe_resolved));
+  EXPECT_FALSE(ContainsOp(*safe_resolved.root, LO::kApply));
+
+  auto mismatch_inner = MakeUnaryLogicalNode(
+      LE{.operation = LO::kProjection,
+         .target_list = {
+             NamedExpression("__sq_0", ColumnValueExp(ColumnName("rs", "s")))}},
+      MakeScan("rs"));
+  LogicalTree mismatch{
+      .root = make_mark_apply(std::move(mismatch_inner), safe_pred),
+      .context_memo = &memo};
+  EXPECT_EQ(DecorrelateTree(mismatch.root, &memo), 0U);
+  EXPECT_TRUE(ContainsOp(*mismatch.root, LO::kApply));
+
+  const Expression inner_div =
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                          ColumnValueExp(ColumnName("r", "v")));
+  auto untyped_inner = MakeUnaryLogicalNode(
+      LE{.operation = LO::kProjection,
+         .target_list = {NamedExpression("__sq_0", inner_div)}},
+      MakeScan("r"));
+  LogicalTree untyped{
+      .root = make_mark_apply(std::move(untyped_inner), safe_pred),
+      .context_memo = &memo};
+  EXPECT_EQ(DecorrelateTree(untyped.root, &memo), 0U);
+  EXPECT_TRUE(ContainsOp(*untyped.root, LO::kApply));
+
+  auto typed_inner = MakeUnaryLogicalNode(
+      LE{.operation = LO::kProjection,
+         .target_list = {NamedExpression("__sq_0", inner_div)},
+         .output_schema = Schema(
+             "", {Column(ColumnName("", "__sq_0"), ValueType::kDouble)})},
+      MakeScan("r"));
+  LogicalTree typed{.root = make_mark_apply(std::move(typed_inner), safe_pred),
+                    .context_memo = &memo};
+  EXPECT_EQ(DecorrelateTree(typed.root, &memo), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(typed));
+  EXPECT_FALSE(ContainsOp(*typed.root, LO::kApply));
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize

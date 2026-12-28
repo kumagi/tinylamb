@@ -979,6 +979,69 @@ TEST_F(LogicalSubqueryEntryTest, UnnamedDistinctExpressionSubqueriesUnnest) {
       << Explain(const_nonempty_err);
 }
 
+TEST_F(LogicalSubqueryEntryTest, ShortCircuitInSubqueryGuardsThrowingLhs) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE sc_o (id INT64, x INT64);",
+           "INSERT INTO sc_o VALUES (1, 0), (2, 1);",
+           "CREATE TABLE sc_oz (id INT64, x INT64);",
+           "INSERT INTO sc_oz VALUES (1, 0), (2, 0);",
+           "CREATE TABLE sc_r (v INT64);",
+           "INSERT INTO sc_r VALUES (5);",
+           "CREATE TABLE sc_oc (id INT64, x INT64, k INT64);",
+           "INSERT INTO sc_oc VALUES (1, 0, 10), (2, 1, 10);",
+           "CREATE TABLE sc_rc (k INT64, v INT64);",
+           "INSERT INTO sc_rc VALUES (10, 5);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x = 0 OR "
+                 "(1 / x) IN (SELECT v FROM sc_r) ORDER BY id"),
+            "1");
+  EXPECT_EQ(Rows("SELECT id FROM sc_oz WHERE x = 0 OR "
+                 "(1 / x) IN (SELECT v FROM sc_r) ORDER BY id"),
+            "1;2");
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x = 0 OR "
+                 "(1 / x) NOT IN (SELECT v FROM sc_r) ORDER BY id"),
+            "1;2");
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x = 0 OR "
+                 "(1 / x) = ANY (SELECT v FROM sc_r) ORDER BY id"),
+            "1");
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x = 0 OR "
+                 "(1 / x) < ALL (SELECT v FROM sc_r) ORDER BY id"),
+            "1;2");
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x != 0 AND "
+                 "(1 / x) IN (SELECT v FROM sc_r) ORDER BY id"),
+            "");
+  EXPECT_EQ(Rows("SELECT id FROM sc_oc WHERE x = 0 OR "
+                 "(1 / x) IN (SELECT v FROM sc_rc WHERE sc_rc.k = sc_oc.k) "
+                 "ORDER BY id"),
+            "1");
+
+  EXPECT_NE(ErrorOf("SELECT id FROM sc_o WHERE x = 1 OR "
+                    "(1 / x) IN (SELECT v FROM sc_r)")
+                .find("division by zero"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT id FROM sc_o WHERE x = 1 OR "
+                    "(1 / x) NOT IN (SELECT v FROM sc_r)")
+                .find("division by zero"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT id FROM sc_o WHERE x = 1 OR "
+                    "(1 / x) = ANY (SELECT v FROM sc_r)")
+                .find("division by zero"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT id FROM sc_o WHERE x = 1 OR "
+                    "(1 / x) < ALL (SELECT v FROM sc_r)")
+                .find("division by zero"),
+            std::string::npos);
+}
+
 }  // namespace
 
 }  // namespace tinylamb

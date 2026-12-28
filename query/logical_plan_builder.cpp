@@ -2823,10 +2823,36 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         uncorr_scalar_candidate &&
         ((!scalar_at_most_one && !sub.may_throw && allow_defer_all) ||
          defer_err_proj != nullptr);
+    Expression qualified_test;
+    bool test_may_throw = false;
+    if (!qe.Exists() && qe.Test() != nullptr) {
+      qualified_test =
+          QualifyInputExpr(qe.Test(), sources, /*allow_star=*/false, &ok,
+                           lopts.outer_frames, &synth_cols, &used_outer);
+      if (!ok || !qualified_test) {
+        return Status::kNotImplemented;
+      }
+      test_may_throw =
+          !SafeToReduceEvaluationCountWithSchema(qualified_test, scope_schema);
+      if (!test_may_throw && in_short_circuit) {
+        Column rhs_col =
+            plan_ir::ColumnMeta::FromColumn(sub.output_schema.GetColumn(0))
+                .ToColumn(ColumnName("", "__sq_cmp_probe__"));
+        Schema rhs_part("", {std::move(rhs_col)});
+        Schema cmp_schema = scope_schema.ColumnCount() == 0
+                                ? std::move(rhs_part)
+                                : (scope_schema + rhs_part);
+        Expression probe_cmp = BinaryExpressionExp(
+            qualified_test, qe.Op(),
+            ColumnValueExp(ColumnName("", "__sq_cmp_probe__")));
+        test_may_throw =
+            !SafeToReduceEvaluationCountWithSchema(probe_cmp, cmp_schema);
+      }
+    }
     const bool need_guard = (!qe.Exists() && qe.Test() == nullptr &&
                              !scalar_at_most_one && !defer_uncorr_scalar) ||
                             (sub.may_throw && defer_err_proj == nullptr) ||
-                            is_array_subq;
+                            test_may_throw || is_array_subq;
     if (error_catch_depth > 0 &&
         (sub.may_throw || qe.Test() != nullptr || is_array_subq ||
          (!qe.Exists() && !scalar_at_most_one))) {
@@ -2840,7 +2866,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       eff_guard = cur_guard;
     }
-    if ((sub.may_throw && defer_err_proj == nullptr) || is_array_subq ||
+    if ((sub.may_throw && defer_err_proj == nullptr) || test_may_throw ||
+        is_array_subq ||
         (!qe.Exists() && !qe.Test() && !scalar_at_most_one &&
          !defer_uncorr_scalar)) {
       may_throw = true;
@@ -2917,17 +2944,11 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           negate_result = !negate_result;
         }
       }
-      Expression test_q =
-          QualifyInputExpr(qe.Test(), sources, /*allow_star=*/false, &ok,
-                           lopts.outer_frames, &synth_cols, &used_outer);
-      if (!ok || !test_q) {
-        return Status::kNotImplemented;
-      }
-      track_safe(test_q, scope_schema);
       const std::string sub_col = "__sq_" + std::to_string(state->sq_seq++);
       rename_single_output_col(&sub, sub_col);
-      Expression eq = BinaryExpressionExp(
-          std::move(test_q), cmp_op, ColumnValueExp(ColumnName("", sub_col)));
+      Expression eq =
+          BinaryExpressionExp(std::move(qualified_test), cmp_op,
+                              ColumnValueExp(ColumnName("", sub_col)));
       if (wrap_inner_not) {
         eq = UnaryExpressionExp(std::move(eq), UnaryOperation::kNot);
       }
