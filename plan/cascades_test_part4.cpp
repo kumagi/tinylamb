@@ -14714,6 +14714,41 @@ TEST(CascadesTest,
   }
 }
 
+TEST(CascadesTest, UniqueSemiToInnerRejectsSampleWeightShadowingUniqueKey) {
+  const auto to_inner = [](bool with_weight, const std::string& alias) {
+    Memo m;
+    (void)m.Build({"l", "r"});
+    m.SetTableSchemas(
+        {{"l", Schema("l", {Column("x", ValueType::kInt64)})},
+         {"r", Schema("r", {Column("w", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId sample = m.EnsureDerivedGroup({"r"}, "r_sample");
+    EXPECT_TRUE(m.AddExpression(
+        sample, LogicalExpression{.operation = LogicalOperator::kSample,
+                                  .children = {m.EnsureGroup({"r"})},
+                                  .sample_size = ConstantValueExp(Value(100.0)),
+                                  .sample_with_weight = with_weight,
+                                  .sample_weight_alias = alias}));
+    const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, "semi_sample_key");
+    EXPECT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {m.EnsureGroup({"l"}), sample},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("l", "x")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("r", "w")))}));
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    return search.AppliedRuleNames().contains("unique_semi_to_inner");
+  };
+
+  EXPECT_FALSE(to_inner(true, "w"));
+  EXPECT_FALSE(to_inner(true, "W"));
+  EXPECT_FALSE(to_inner(true, ""));
+  EXPECT_TRUE(to_inner(true, "weight"));
+  EXPECT_TRUE(to_inner(false, ""));
+}
+
 TEST(CascadesTest,
      ExtractCdcJoinBlockRejectsIneligibleAndPredicatelessNonInnerJoins) {
   auto eq_cols = [](const char* lrel, const char* rrel) {

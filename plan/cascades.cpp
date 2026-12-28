@@ -8820,6 +8820,12 @@ ResolvedOutputColumn ResolveGroupOutputColumn(  // NOLINT(misc-no-recursion)
               })) {
             return {};
           }
+          // WITH WEIGHT appends a column that may shadow the child's.
+          if (ex.operation == LO::kSample && ex.sample_with_weight &&
+              (ex.sample_weight_alias.empty() ||
+               IdentifierEquals(ex.sample_weight_alias, rc.name))) {
+            return {};
+          }
           if (schema_hit != nullptr &&
               !schema_compatible(*schema_hit, *hit.col)) {
             return {};
