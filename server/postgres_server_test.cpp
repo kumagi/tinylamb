@@ -32,6 +32,7 @@
 #include "executor/executor_base.hpp"
 #include "expression/statement.hpp"
 #include "gtest/gtest.h"
+#include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "server/postgres_protocol.hpp"
@@ -7612,6 +7613,199 @@ TEST(PostgresServerTest, PgWireR8UnionAllBindAndDescribeProbeComparison) {
     EXPECT_EQ(count_data_rows(r6), 2U);
     EXPECT_NE(r1.find('T'), std::string::npos);
     EXPECT_NE(r5.find('T'), std::string::npos);
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest,
+     ExtendedQueryParseReusesTemplateCacheAcrossRotatingLiterals) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL parser unavailable";
+  }
+  const std::string path = "pg_ext_parse_tpl_cache-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 2;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { (void)server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage(
+            "CREATE TABLE ext_tpl_qr (batch_id INT64, sym INT64, n INT64, "
+            "total INT64, tag VARCHAR);"
+            "INSERT INTO ext_tpl_qr VALUES "
+            "(1, 0, 2, 20, 'alpha'), (2, 1, 3, 30, 'beta'), "
+            "(3, 2, 4, 40, 'gamma'), (4, 3, 5, 50, 'delta'), "
+            "(5, 4, 6, 60, 'epsilon');")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out(1, tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out.append(body);
+      return out;
+    };
+    auto exec_ext = [&](const std::string& sql) {
+      std::string parse_body(1, '\0');
+      parse_body.append(sql);
+      parse_body.push_back('\0');
+      pgwire::AppendUint16(&parse_body, 0);
+
+      std::string bind_body(2, '\0');
+      pgwire::AppendUint16(&bind_body, 0);
+      pgwire::AppendUint16(&bind_body, 0);
+      pgwire::AppendUint16(&bind_body, 0);
+
+      std::string exec_body(1, '\0');
+      pgwire::AppendUint32(&exec_body, 0);
+
+      EXPECT_TRUE(SendAll(client, frame('P', parse_body) +
+                                      frame('B', bind_body) +
+                                      frame('E', exec_body) + frame('S', {})));
+      return ReadUntilReady(client);
+    };
+
+    ASSERT_EQ(
+        ErrorPayloads(exec_ext("SELECT SUM(n), SUM(total) FROM ext_tpl_qr "
+                               "WHERE batch_id < 6 AND sym = 0")),
+        "");
+    ASSERT_EQ(ErrorPayloads(
+                  exec_ext("SELECT sym FROM ext_tpl_qr WHERE tag = 'alpha'")),
+              "");
+    const size_t cached_before =
+        GoogleSqlFrontend::CachedStatementCountForTest();
+
+    std::vector<std::string> agg_replies;
+    for (int sym = 1; sym <= 4; ++sym) {
+      agg_replies.push_back(exec_ext(
+          "SELECT SUM(n), SUM(total) FROM ext_tpl_qr WHERE batch_id < 10 "
+          "AND sym = " +
+          std::to_string(sym)));
+    }
+    std::vector<std::string> str_replies;
+    for (const char* tag : {"beta", "gamma", "delta", "epsilon"}) {
+      str_replies.push_back(exec_ext(
+          std::string("SELECT sym FROM ext_tpl_qr WHERE tag = '") + tag + "'"));
+    }
+    const size_t cached_after =
+        GoogleSqlFrontend::CachedStatementCountForTest();
+
+    EXPECT_EQ(cached_after, cached_before);
+    for (int sym = 1; sym <= 4; ++sym) {
+      const std::string& reply = agg_replies[static_cast<size_t>(sym - 1)];
+      EXPECT_EQ(ErrorPayloads(reply), "") << reply;
+      EXPECT_NE(
+          reply.find(pgwire::DataRow(
+              Row({Value(int64_t{sym + 2}), Value(int64_t{(sym + 2) * 10})}))),
+          std::string::npos)
+          << reply;
+    }
+    for (int sym = 1; sym <= 4; ++sym) {
+      const std::string& reply = str_replies[static_cast<size_t>(sym - 1)];
+      EXPECT_EQ(ErrorPayloads(reply), "") << reply;
+      EXPECT_NE(reply.find(pgwire::DataRow(Row({Value(int64_t{sym})}))),
+                std::string::npos)
+          << reply;
+    }
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest,
+     ExtendedQueryParseFailsClosedOnInvalidAndUnsafeTemplateSyntax) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL parser unavailable";
+  }
+  const std::string path = "pg_ext_parse_unsafe_tpl-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { (void)server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("CREATE TABLE ext_unsafe_t (k INT64, s VARCHAR);"
+                     "INSERT INTO ext_unsafe_t VALUES (1, 'ok_val');")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out(1, tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out.append(body);
+      return out;
+    };
+    auto parse_only = [&](const std::string& sql) {
+      std::string parse_body(1, '\0');
+      parse_body.append(sql);
+      parse_body.push_back('\0');
+      pgwire::AppendUint16(&parse_body, 0);
+      EXPECT_TRUE(SendAll(client, frame('P', parse_body) + frame('S', {})));
+      return ReadUntilReady(client);
+    };
+
+    ASSERT_EQ(ErrorPayloads(parse_only("SELECT 'ok'")), "");
+    ASSERT_EQ(ErrorPayloads(parse_only("SELECT r'ok'")), "");
+    ASSERT_EQ(ErrorPayloads(parse_only("SELECT ''")), "");
+    ASSERT_EQ(ErrorPayloads(parse_only("SELECT 1 # 'a'")), "");
+    ASSERT_EQ(ErrorPayloads(
+                  parse_only("SELECT k FROM ext_unsafe_t WHERE s LIKE 'ok%'")),
+              "");
+    const size_t before_safe_like =
+        GoogleSqlFrontend::CachedStatementCountForTest();
+    ASSERT_EQ(ErrorPayloads(parse_only(
+                  "SELECT k FROM ext_unsafe_t WHERE s LIKE 'other%'")),
+              "");
+    const size_t after_safe_like =
+        GoogleSqlFrontend::CachedStatementCountForTest();
+
+    const std::string like_bad_backslash =
+        parse_only("SELECT k FROM ext_unsafe_t WHERE s LIKE 'bad\\\\'");
+    const size_t after_unsafe_like =
+        GoogleSqlFrontend::CachedStatementCountForTest();
+
+    const std::vector<std::string> invalid_sqls = {
+        "SELECT FROM",       "SELECT s LIKE 'bad\\' FROM ext_unsafe_t",
+        "SELECT 'a\nb'",     "SELECT 'a\\z'",
+        "SELECT 'a\\uzzzz'", "SELECT ''''",
+        "SELECT r'ab\\'",    "SELECT 1 # '\nINVALID '",
+        "SELECT 1e",         "SELECT 'a\rb'",
+    };
+    std::vector<std::string> invalid_errors;
+    for (const std::string& sql : invalid_sqls) {
+      invalid_errors.push_back(ErrorPayloads(parse_only(sql)));
+    }
+    const std::string unclosed_comment_err =
+        ErrorPayloads(parse_only("SELECT 1 /* unclosed"));
+
+    EXPECT_EQ(after_safe_like, before_safe_like);
+    EXPECT_GT(after_unsafe_like, after_safe_like) << like_bad_backslash;
+    for (size_t i = 0; i < invalid_sqls.size(); ++i) {
+      EXPECT_NE(invalid_errors[i].find("42601"), std::string::npos)
+          << "sql=" << invalid_sqls[i] << " err=" << invalid_errors[i];
+    }
+    EXPECT_NE(unclosed_comment_err.find("54000"), std::string::npos)
+        << unclosed_comment_err;
 
     close(client);
     server.RequestStop();

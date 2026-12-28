@@ -630,6 +630,124 @@ std::vector<uint32_t> ExtractBareParamSelectColumnOids(
   return any_nonzero ? oids : std::vector<uint32_t>{};
 }
 
+// Returns true when `sql` uses only literal and comment syntax whose lexical
+// validity matches `ExtractSqlTemplate`'s scanner and cannot turn a valid
+// template fingerprint into a parse error under a different literal value.
+// Any construct where GoogleSQL's lexer is stricter than `ExtractSqlTemplate`
+// (such as `#` line comments, dollar-quoted strings, raw/bytes string prefixes,
+// triple-quoted literals, adjacent/doubled quotes, raw newlines, non-ASCII
+// bytes in single-quoted literals, non-standard escapes, backslashes inside
+// double-quoted or backtick-quoted spans, or unclosed literals/comments) fails
+// closed so `GoogleSqlFrontend::Parse` validates the exact SQL text.
+bool IsSafeForTemplateParseCache(std::string_view sql) noexcept {
+  constexpr std::string_view kSimpleEscapes = "'\"`\\?abfnrtv";
+  for (size_t i = 0; i < sql.size();) {
+    const char ch = sql[i];
+    if (ch == '#' || ch == '$' || ch == '\0') {
+      return false;
+    }
+    if (ch == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+      i += 2;
+      while (i < sql.size() && sql[i] != '\n') {
+        if (sql[i] == '\0' ||
+            (sql[i] == '\r' && (i + 1 >= sql.size() || sql[i + 1] != '\n'))) {
+          return false;
+        }
+        ++i;
+      }
+      if (i < sql.size()) {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+      const size_t end = sql.find("*/", i + 2);
+      if (end == std::string_view::npos) {
+        return false;
+      }
+      i = end + 2;
+      continue;
+    }
+    if (ch == '\'') {
+      size_t prefix = i;
+      while (i - prefix < 2 && prefix > 0) {
+        const char prev = AsciiToUpper(sql[prefix - 1]);
+        if (prev != 'R' && prev != 'B') {
+          break;
+        }
+        --prefix;
+      }
+      if (prefix < i &&
+          (prefix == 0 || !pgwire::IsSqlIdentChar(
+                              static_cast<unsigned char>(sql[prefix - 1])))) {
+        return false;
+      }
+      if (i + 2 < sql.size() && sql[i + 1] == '\'' && sql[i + 2] == '\'') {
+        return false;
+      }
+      ++i;
+      bool closed = false;
+      while (i < sql.size()) {
+        const unsigned char uc = static_cast<unsigned char>(sql[i]);
+        if (uc == '\n' || uc == '\r' || uc == '\0' || uc >= 0x80U) {
+          return false;
+        }
+        if (uc == '\\') {
+          if (i + 1 >= sql.size() ||
+              kSimpleEscapes.find(sql[i + 1]) == std::string_view::npos) {
+            return false;
+          }
+          i += 2;
+          continue;
+        }
+        if (uc == '\'') {
+          ++i;
+          if (i < sql.size() && sql[i] == '\'') {
+            return false;
+          }
+          closed = true;
+          break;
+        }
+        ++i;
+      }
+      if (!closed) {
+        return false;
+      }
+      continue;
+    }
+    if (ch == '"' || ch == '`') {
+      if (ch == '"' && i + 2 < sql.size() && sql[i + 1] == '"' &&
+          sql[i + 2] == '"') {
+        return false;
+      }
+      const char quote = ch;
+      ++i;
+      bool closed = false;
+      while (i < sql.size()) {
+        const unsigned char uc = static_cast<unsigned char>(sql[i]);
+        if (uc == '\\' || uc == '\n' || uc == '\r' || uc == '\0') {
+          return false;
+        }
+        if (sql[i] == quote) {
+          ++i;
+          if (i < sql.size() && sql[i] == quote) {
+            return false;
+          }
+          closed = true;
+          break;
+        }
+        ++i;
+      }
+      if (!closed) {
+        return false;
+      }
+      continue;
+    }
+    ++i;
+  }
+  return true;
+}
+
 template <typename ValueT>
 class ShardedFingerprintCache {
  public:
@@ -4585,6 +4703,46 @@ class PostgresServer::Impl {
     return true;
   }
 
+  bool ValidateParsedSyntax(std::string_view sql, std::string_view cmd,
+                            std::string* error_out) {
+    static constexpr uint8_t kValidatedExact = 1;
+    static constexpr uint8_t kValidatedTemplate = 2;
+    std::string cache_key;
+    uint8_t required_kind = 0;
+    if (!IsCatalogCommand(cmd) && IsSafeForTemplateParseCache(sql)) {
+      try {
+        const SqlTemplate tpl = ExtractSqlTemplate(sql);
+        if (tpl.templatable && !tpl.fingerprint.empty()) {
+          cache_key = tpl.fingerprint;
+          required_kind = kValidatedTemplate;
+        } else if (tpl.parameters.empty() && !sql.empty()) {
+          cache_key = std::string(sql);
+          required_kind = kValidatedExact;
+        }
+      } catch (const std::exception&) {
+        required_kind = 0;
+      }
+    }
+    const bool cache_eligible =
+        required_kind != 0 &&
+        cache_key.size() <= ShardedFingerprintCache<uint8_t>::kMaxKeyBytes;
+    if (cache_eligible) {
+      if (const auto cached = validated_parse_cache_.Find(cache_key);
+          cached.has_value() && *cached >= required_kind) {
+        return true;
+      }
+    }
+    const GoogleSqlParseResult chk = GoogleSqlFrontend::Parse(sql);
+    if (!chk.ok && !chk.retryable) {
+      *error_out = chk.error.empty() ? "syntax error" : chk.error;
+      return false;
+    }
+    if (chk.ok && cache_eligible) {
+      validated_parse_cache_.Store(cache_key, required_kind);
+    }
+    return true;
+  }
+
   void HandleParseMessage(Client& c, std::string_view payload,
                           bool in_worker = false,
                           SqlEngine* pooled_engine = nullptr,
@@ -4654,9 +4812,9 @@ class PostgresServer::Impl {
           return;
         }
         if (cmd != "EXPLAIN") {
-          const GoogleSqlParseResult chk = GoogleSqlFrontend::Parse(check_sql);
-          if (!chk.ok && !chk.retryable) {
-            FailExt(c, chk.error.empty() ? "syntax error" : chk.error, "42601");
+          std::string parse_err;
+          if (!ValidateParsedSyntax(check_sql, cmd, &parse_err)) {
+            FailExt(c, parse_err, "42601");
             return;
           }
         }
@@ -9220,6 +9378,7 @@ class PostgresServer::Impl {
   alignas(64) std::mutex read_completion_mutex_;
   std::condition_variable durability_ready_;
   std::unordered_map<platform::SocketFd, Client> clients_;
+  ShardedFingerprintCache<uint8_t> validated_parse_cache_;
   std::unordered_map<uint32_t, platform::SocketFd> secret_to_fd_;
 #ifdef TINYLAMB_HAS_OPENSSL
   std::unique_ptr<SSL_CTX, SslCtxDeleter> ssl_ctx_;
