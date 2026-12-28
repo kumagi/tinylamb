@@ -12159,4 +12159,222 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_idx);
 }
 
+TEST_F(SqlEngineExtraTest,
+       PlanCacheReplayRecordsIntermediateCeFeedbackAndSharesConcurrently) {
+  const std::string path = "sql_pc_interm_cefb_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const ScopeExit cleanup_db([&] {
+    PreparedPlanCache::Instance().Clear();
+    db->DeleteAll();
+  });
+  db->SetAutoAnalyzeEnabled(false);
+
+  {
+    SqlEngine init(*db);
+    auto ctx = db->BeginContext();
+    RunSql(&init, &ctx,
+           "CREATE TABLE pcr_a (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(&init, &ctx,
+           "CREATE TABLE pcr_b (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(&init, &ctx,
+           "CREATE TABLE pcr_c (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    const std::string fill_rows =
+        "SELECT n, MOD(n, 20), MOD(n, 20) "
+        "FROM UNNEST(GENERATE_ARRAY(0, 199)) AS n";
+    RunSql(&init, &ctx, "INSERT INTO pcr_a " + fill_rows);
+    RunSql(&init, &ctx, "INSERT INTO pcr_b " + fill_rows);
+    RunSql(&init, &ctx, "INSERT INTO pcr_c " + fill_rows);
+    RunSql(&init, &ctx, "ANALYZE pcr_a");
+    RunSql(&init, &ctx, "ANALYZE pcr_b");
+    RunSql(&init, &ctx, "ANALYZE pcr_c");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  uint64_t ep_a = 1;
+  uint64_t ep_b = 1;
+  uint64_t ep_c = 1;
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ro.GetTable("pcr_a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ro.GetTable("pcr_b"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ro.GetTable("pcr_c"));
+    ep_a = ro.TableLayoutEpoch(*ta);
+    ep_b = ro.TableLayoutEpoch(*tb);
+    ep_c = ro.TableLayoutEpoch(*tc);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  const auto make_inst = [](const std::string& alias, const std::string& tbl,
+                            uint64_t ep) {
+    return feedback::RelationInstance{
+        .alias = alias, .physical_table = tbl, .layout_generation = ep};
+  };
+  const auto eq_c = [](const std::string& col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  const auto eq_cc = [](const std::string& l, const std::string& r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  const auto build_join_key = [](std::vector<feedback::RelationInstance> insts,
+                                 std::vector<Expression> preds) {
+    return feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(cascades::LogicalOperator::kJoin), insts, preds);
+  };
+  const auto make_join_key = [&](int64_t val, bool ab) {
+    if (ab) {
+      return build_join_key(
+          {make_inst("a", "pcr_a", ep_a), make_inst("b", "pcr_b", ep_b)},
+          {eq_c("a.k", val), eq_c("a.m", val), eq_c("b.k", val),
+           eq_c("b.m", val), eq_cc("a.id", "b.id")});
+    }
+    return build_join_key(
+        {make_inst("b", "pcr_b", ep_b), make_inst("c", "pcr_c", ep_c)},
+        {eq_c("b.k", val), eq_c("b.m", val), eq_c("c.k", val),
+         eq_cc("b.id", "c.id")});
+  };
+  const auto ab_key_7 = make_join_key(7, true);
+  const auto bc_key_7 = make_join_key(7, false);
+  const auto abc_key_7 = build_join_key(
+      {make_inst("a", "pcr_a", ep_a), make_inst("b", "pcr_b", ep_b),
+       make_inst("c", "pcr_c", ep_c)},
+      {eq_c("a.k", 7), eq_c("a.m", 7), eq_c("b.k", 7), eq_c("b.m", 7),
+       eq_c("c.k", 7), eq_cc("a.id", "b.id"), eq_cc("b.id", "c.id"),
+       eq_cc("a.id", "c.id")});
+  ASSERT_TRUE(ab_key_7.has_value());
+  ASSERT_TRUE(bc_key_7.has_value());
+  ASSERT_TRUE(abc_key_7.has_value());
+
+  const std::string join_sql =
+      "SELECT a.id FROM pcr_a a JOIN pcr_b b ON a.id = b.id "
+      "JOIN pcr_c c ON b.id = c.id "
+      "WHERE a.k = 7 AND a.m = 7 AND b.k = 7 AND b.m = 7 AND c.k = 7";
+  const std::string agg_join_sql =
+      "SELECT COUNT(*) FROM pcr_a a JOIN pcr_b b ON a.id = b.id "
+      "JOIN pcr_c c ON b.id = c.id "
+      "WHERE a.k = 7 AND a.m = 7 AND b.k = 7 AND b.m = 7 AND c.k = 7";
+  const std::string limit_join_sql = join_sql + " LIMIT 3";
+
+  PreparedPlanSessionCache primary_session;
+  ScopedPreparedPlanSession primary_scope(&primary_session);
+  SqlEngine s1(*db);
+
+  // Warm the 3-way join plan, then wipe feedback so only replay can populate.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, join_sql).size(), 10U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, join_sql).size(), 10U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+  const auto root_obs = s1.CeFeedback().Peek(*abc_key_7);
+  ASSERT_TRUE(root_obs.has_value());
+  EXPECT_DOUBLE_EQ(root_obs->observed_rows, 10.0);
+  const auto ab_obs = s1.CeFeedback().Peek(*ab_key_7);
+  const auto bc_obs = s1.CeFeedback().Peek(*bc_key_7);
+  EXPECT_TRUE(ab_obs.has_value() || bc_obs.has_value());
+  if (ab_obs.has_value()) EXPECT_DOUBLE_EQ(ab_obs->observed_rows, 10.0);
+  if (bc_obs.has_value()) EXPECT_DOUBLE_EQ(bc_obs->observed_rows, 10.0);
+
+  // Grouped/aggregate replay without a root feedback spec still records
+  // intermediate join observations.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    const auto rows = RunSql(&s1, &ro, agg_join_sql);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{10}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+  const uint64_t agg_replays_before = PlanCacheStats().replays.load();
+  {
+    auto ro = db->BeginReadOnlyContext();
+    const auto rows = RunSql(&s1, &ro, agg_join_sql);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{10}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), agg_replays_before);
+  EXPECT_GE(s1.CeFeedback().Size(), 1U);
+  const auto agg_ab = s1.CeFeedback().Peek(*ab_key_7);
+  const auto agg_bc = s1.CeFeedback().Peek(*bc_key_7);
+  if (agg_ab.has_value()) EXPECT_DOUBLE_EQ(agg_ab->observed_rows, 10.0);
+  if (agg_bc.has_value()) EXPECT_DOUBLE_EQ(agg_bc->observed_rows, 10.0);
+
+  // Early-stop (partial) and LIMIT replays must not record feedback.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, limit_join_sql).size(), 3U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  s1.CeFeedback().Clear();
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, limit_join_sql).size(), 3U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().Size(), 0U);
+  {
+    auto ro = db->BeginReadOnlyContext();
+    auto exec_or = s1.Prepare(ro, join_sql);
+    ASSERT_TRUE(exec_or.HasValue());
+    DataChunk chunk;
+    (void)exec_or.Value()->NextBatch(&chunk, 1);
+    exec_or.Value().reset();
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().Size(), 0U);
+
+  // Concurrent cross-thread replay of the globally shared CompiledPlan must be
+  // race-free and record accurate intermediate feedback in each session.
+  db->ClearSharedCeFeedback();
+  const uint64_t conc_replays_before = PlanCacheStats().replays.load();
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  workers.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&] {
+      PreparedPlanSessionCache session;
+      ScopedPreparedPlanSession scope(&session);
+      SqlEngine eng(*db);
+      eng.CeFeedback().Clear();
+      for (int iter = 0; iter < 6; ++iter) {
+        auto ro = db->BeginReadOnlyContext();
+        const auto rows = RunSql(&eng, &ro, join_sql);
+        if (rows.size() != 10U || ro.PreCommit() != Status::kSuccess) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+      }
+      const auto r_obs = eng.CeFeedback().Peek(*abc_key_7);
+      const auto i_ab = eng.CeFeedback().Peek(*ab_key_7);
+      const auto i_bc = eng.CeFeedback().Peek(*bc_key_7);
+      if (!r_obs.has_value() || r_obs->observed_rows != 10.0 ||
+          (!i_ab.has_value() && !i_bc.has_value()) ||
+          (i_ab.has_value() && i_ab->observed_rows != 10.0) ||
+          (i_bc.has_value() && i_bc->observed_rows != 10.0)) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (std::thread& w : workers) {
+    w.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+  EXPECT_GT(PlanCacheStats().replays.load(), conc_replays_before);
+}
+
 }  // namespace tinylamb

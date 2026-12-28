@@ -1134,4 +1134,51 @@ TEST(PlanCacheToggleInvalidationTest,
   }
 }
 
+TEST(PlanCacheTest, CeFeedbackNodeSpecsAreSizedAndClonedImmutably) {
+  auto slot = std::make_shared<ParameterSlot>(0, Value(int64_t{10}));
+  Expression pred = BinaryExpressionExp(ColumnValueExp("a.k"),
+                                        BinaryOperation::kEquals, slot);
+  CompiledPlan base;
+  base.select_shape = std::make_shared<CompiledPlan::SelectShape>();
+  const size_t empty_bytes = EstimateCompiledPlanBytes("fp", base);
+
+  CompiledPlan::SelectShape with_nodes;
+  with_nodes.ce_feedback_nodes.push_back(
+      CompiledPlan::SelectShape::CeFeedbackNodeSpec{
+          .resource_id = 42,
+          .spec = CompiledPlan::SelectShape::CeFeedbackSpec{
+              .root_op = 1,
+              .aliases = {"a", "b"},
+              .phys_tables = {"t_a", "t_b"},
+              .conjuncts = {pred},
+              .estimated_rows = 12.0,
+              .raw_estimated_rows = 15.0,
+          },
+          .exact_params_only = false,
+      });
+  CompiledPlan populated;
+  populated.select_shape =
+      std::make_shared<const CompiledPlan::SelectShape>(with_nodes);
+  const size_t with_nodes_bytes = EstimateCompiledPlanBytes("fp", populated);
+  EXPECT_GT(with_nodes_bytes, empty_bytes);
+
+  const auto cloned =
+      CloneSelectShapeForExecution(with_nodes, Vals({Value(int64_t{99})}));
+  ASSERT_EQ(cloned->ce_feedback_nodes.size(), 1U);
+  EXPECT_EQ(cloned->ce_feedback_nodes[0].resource_id, 42U);
+  ASSERT_EQ(cloned->ce_feedback_nodes[0].spec.conjuncts.size(), 1U);
+  const Expression& cloned_rhs = cloned->ce_feedback_nodes[0]
+                                     .spec.conjuncts[0]
+                                     ->AsBinaryExpression()
+                                     .Right();
+  EXPECT_NE(cloned_rhs.get(), slot.get());
+  if (const auto* cloned_slot =
+          dynamic_cast<const ParameterSlot*>(cloned_rhs.get());
+      cloned_slot != nullptr) {
+    EXPECT_FALSE(cloned_slot->UsesPreparedValues());
+  }
+  EXPECT_EQ(cloned_rhs->AsConstantValue().GetValue(), Value(int64_t{99}));
+  EXPECT_EQ(slot->GetValue(), Value(int64_t{10}));
+}
+
 }  // namespace tinylamb
