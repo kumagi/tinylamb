@@ -16,7 +16,9 @@
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/normalize/logical_tree.hpp"
+#include "plan/order_util.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "table/table.hpp"
@@ -6478,6 +6480,254 @@ TEST(CascadesTest,
     EXPECT_GT(saw_ab_cb, 0U);
     EXPECT_FALSE(saw_opaque_d_in_cb);
   }
+}
+
+TEST(CascadesTest, LogicalPropertiesCteConsumerPropagationAndOrderDfsa) {
+  const Schema tsc(
+      "t",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("v", ValueType::kInt64),
+       Column("u", ValueType::kInt64, Constraint(Constraint::kUnique))});
+  const Schema csc(
+      "c1", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+             Column("b", ValueType::kInt64), Column("c", ValueType::kInt64),
+             Column("v", ValueType::kInt64), Column("u", ValueType::kInt64)});
+  const Schema c2sc(
+      "c2", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+             Column("b", ValueType::kInt64), Column("c", ValueType::kInt64),
+             Column("v", ValueType::kInt64), Column("u", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("w", ValueType::kInt64)});
+  const Schema dup_sc(
+      "dup_c",
+      {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+       Column("b", ValueType::kInt64), Column("c", ValueType::kInt64),
+       Column("v", ValueType::kInt64), Column("u", ValueType::kInt64),
+       Column("id", ValueType::kInt64), Column("w", ValueType::kInt64)});
+
+  Memo m;
+  m.SetTableSchemas({{"t", tsc},
+                     {"t$ci1", tsc},
+                     {"c1", csc},
+                     {"c2", c2sc},
+                     {"r", rsc},
+                     {"dup_c", dup_sc},
+                     {"rec_c", csc},
+                     {"unres_c", csc}});
+  (void)m.Build({"t", "t$ci1", "c1", "c2", "r", "dup_c", "rec_c", "unres_c"});
+  const plan_ir::CteId cid_shared = m.MutableCtes().Register(
+      plan_ir::CteMeta{.name = "shared_cte", .output_schema = csc});
+  const plan_ir::CteId cid_rec = m.MutableCtes().Register(plan_ir::CteMeta{
+      .name = "rec_cte", .is_recursive = true, .output_schema = csc});
+  const plan_ir::CteId cid_unres = m.MutableCtes().Register(
+      plan_ir::CteMeta{.name = "unres_cte", .output_schema = csc});
+
+  const GroupId gt = m.EnsureGroup({"t"});
+  const GroupId gt_ci = m.EnsureGroup({"t$ci1"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const Expression pred = CombineConjuncts(
+      {EqExp("t.c", Value(int64_t{7})),
+       BinaryExpressionExp(ColumnValueExp("t.a"), BinaryOperation::kEquals,
+                           ColumnValueExp("t.b"))});
+  const Expression pred_ci = CombineConjuncts(
+      {EqExp("t$ci1.c", Value(int64_t{7})),
+       BinaryExpressionExp(ColumnValueExp("t$ci1.a"), BinaryOperation::kEquals,
+                           ColumnValueExp("t$ci1.b")),
+       EqExp("t$ci1.v", Value(int64_t{99}))});
+  const GroupId gsel = m.EnsureDerivedGroup({"t"}, "cte_sel");
+  ASSERT_TRUE(m.AddExpression(
+      gsel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {gt},
+                              .predicate = pred}));
+  const GroupId gsel_ci = m.EnsureDerivedGroup({"t$ci1"}, "cte_sel_ci");
+  ASSERT_TRUE(m.AddExpression(
+      gsel_ci, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                 .children = {gt_ci},
+                                 .predicate = pred_ci}));
+
+  // Register 0-child consumer c2 BEFORE producer to verify invalidation.
+  const GroupId gc2 = m.EnsureDerivedGroup({"c2"}, "cons2");
+  ASSERT_TRUE(m.AddExpression(
+      gc2, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                             .table = "c2",
+                             .cte_id = cid_shared}));
+  EXPECT_FALSE(m.Get(gc2).logical_properties.IsUniqueOn({"c2.id"}));
+
+  const GroupId gprod = m.EnsureDerivedGroup({"t"}, "prod_shared");
+  ASSERT_TRUE(m.AddExpression(
+      gprod, LogicalExpression{.operation = LogicalOperator::kCteProducer,
+                               .children = {gsel},
+                               .cte_id = cid_shared}));
+  m.EnsureLogicalProperties(gc2);
+
+  // 1-child inlined consumer c1 (over cloned t$ci1) keeps distinct constants
+  // without leaking t$ci1.v = 99 into c2.
+  const GroupId gc1 = m.EnsureDerivedGroup({"c1"}, "cons1");
+  ASSERT_TRUE(m.AddExpression(
+      gc1, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                             .children = {gsel_ci},
+                             .table = "c1",
+                             .cte_id = cid_shared}));
+  m.EnsureLogicalProperties(gc1);
+
+  const auto& p1 = m.Get(gc1).logical_properties;
+  const auto& p2 = m.Get(gc2).logical_properties;
+  for (const auto& [lp, alias] :
+       std::array<std::pair<const LogicalProperties&, std::string>, 2>{
+           {{p1, "c1"}, {p2, "c2"}}}) {
+    EXPECT_TRUE(lp.IsUniqueOn({alias + ".id"})) << alias;
+    EXPECT_FALSE(lp.IsUniqueOn({alias + ".u"}, /*null_rejecting=*/false))
+        << alias;
+    EXPECT_TRUE(lp.IsUniqueOn({alias + ".u"}, /*null_rejecting=*/true))
+        << alias;
+    EXPECT_TRUE(lp.IsNotNull(alias + ".id")) << alias;
+    EXPECT_TRUE(lp.IsConstant(alias + ".c")) << alias;
+    EXPECT_TRUE(lp.AreEqual(alias + ".a", alias + ".b")) << alias;
+    EXPECT_TRUE(lp.Determines({alias + ".id"}, {alias + ".v"})) << alias;
+    const auto id_cid = m.ResolveColumnId(ColumnName(alias, "id"));
+    const auto v_cid = m.ResolveColumnId(ColumnName(alias, "v"));
+    const auto c_cid = m.ResolveColumnId(ColumnName(alias, "c"));
+    ASSERT_TRUE(id_cid && v_cid && c_cid);
+    EXPECT_TRUE(lp.not_null_column_ids.Test(id_cid->value)) << alias;
+    EXPECT_TRUE(lp.constant_column_ids.Test(c_cid->value)) << alias;
+    const bool has_id_v =
+        std::ranges::any_of(lp.functional_dependencies, [&](const auto& fd) {
+          return std::ranges::find(fd.determinant_ids, *id_cid) !=
+                     fd.determinant_ids.end() &&
+                 std::ranges::find(fd.dependent_ids, *v_cid) !=
+                     fd.dependent_ids.end();
+        });
+    EXPECT_TRUE(has_id_v) << alias;
+  }
+  EXPECT_TRUE(p1.IsConstant("c1.v"));
+  EXPECT_FALSE(p2.IsConstant("c2.v"));
+  EXPECT_FALSE(p1.AreEqual("c1.id", "c2.id"));
+  EXPECT_FALSE(p2.AreEqual("c1.id", "c2.id"));
+
+  // Duplicate bare column name in producer join fails closed for `id`.
+  const GroupId gj = m.EnsureDerivedGroup({"t", "r"}, "dup_j");
+  ASSERT_TRUE(m.AddExpression(
+      gj, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gt, gr},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp("t.a"), BinaryOperation::kEquals,
+                                ColumnValueExp("r.id"))}));
+  const GroupId gdup = m.EnsureDerivedGroup({"dup_c"}, "dup_cons");
+  ASSERT_TRUE(m.AddExpression(
+      gdup, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                              .children = {gj},
+                              .table = "dup_c",
+                              .output_schema = dup_sc}));
+  m.EnsureLogicalProperties(gdup);
+  const auto& pdup = m.Get(gdup).logical_properties;
+  EXPECT_FALSE(pdup.IsNotNull("dup_c.id"));
+  EXPECT_FALSE(pdup.IsUniqueOn({"dup_c.id"}));
+  EXPECT_FALSE(pdup.AreEqual("dup_c.a", "dup_c.id"));
+
+  // Recursive and unresolved CTE consumers fail closed.
+  const GroupId grec = m.EnsureDerivedGroup({"rec_c"}, "rec_cons");
+  ASSERT_TRUE(m.AddExpression(
+      grec, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                              .children = {gsel},
+                              .table = "rec_c",
+                              .cte_id = cid_rec}));
+  m.EnsureLogicalProperties(grec);
+  EXPECT_FALSE(m.Get(grec).logical_properties.IsUniqueOn({"rec_c.id"}));
+  EXPECT_FALSE(m.Get(grec).logical_properties.IsNotNull("rec_c.id"));
+  EXPECT_FALSE(m.Get(grec).logical_properties.IsConstant("rec_c.c"));
+
+  const GroupId gunres = m.EnsureDerivedGroup({"unres_c"}, "unres_cons");
+  ASSERT_TRUE(m.AddExpression(
+      gunres, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                                .table = "unres_c",
+                                .cte_id = cid_unres}));
+  m.EnsureLogicalProperties(gunres);
+  EXPECT_FALSE(m.Get(gunres).logical_properties.IsUniqueOn({"unres_c.id"}));
+
+  // OrderDfsa elides Sort over an inlined CTE consumer using remapped FD
+  // (c1.id -> c1.a, where c1.a is non-constant), even when wrapped in
+  // RelationRenamePlan(Projection(...)), while keeping Sort when shared_cte is
+  // true or when the non-constant key c1.a comes first.
+  const Plan leaf = std::make_shared<ValuesPlan>(tsc, std::vector<Row>{});
+  const Plan sorted_id = std::make_shared<SortPlan>(
+      leaf, std::vector<SortKey>{
+                SortKey{.expression = ColumnValueExp(ColumnName("t", "id")),
+                        .ascending = true,
+                        .nulls_first = true}});
+  const Plan inner_rn =
+      std::make_shared<RelationRenamePlan>(sorted_id, "t$ci1", "t");
+  const Plan inner_proj = std::make_shared<ProjectionPlan>(
+      inner_rn,
+      std::vector<NamedExpression>{
+          NamedExpression("id", ColumnValueExp(ColumnName("t$ci1", "id"))),
+          NamedExpression("a", ColumnValueExp(ColumnName("t$ci1", "a"))),
+          NamedExpression("b", ColumnValueExp(ColumnName("t$ci1", "b"))),
+          NamedExpression("c", ColumnValueExp(ColumnName("t$ci1", "c"))),
+          NamedExpression("v", ColumnValueExp(ColumnName("t$ci1", "v"))),
+          NamedExpression("u", ColumnValueExp(ColumnName("t$ci1", "u")))});
+  auto inlined_rn = std::make_shared<RelationRenamePlan>(inner_proj, "c1", "");
+  inlined_rn->SetSharedCte(false);
+  auto shared_rn = std::make_shared<RelationRenamePlan>(inner_proj, "c2", "");
+  shared_rn->SetSharedCte(true);
+
+  const ImplementationRuleSet impl = DefaultImplementationRules();
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const auto run_sort = [&](GroupId child_g, const Plan& child_plan,
+                            const std::string& alias, const std::string& col1,
+                            const std::string& col2, std::string_view tag) {
+    LogicalExpression le{
+        .operation = LogicalOperator::kSort,
+        .children = {child_g},
+        .target_list = {
+            NamedExpression(col1, ColumnValueExp(ColumnName(alias, col1))),
+            NamedExpression(col2, ColumnValueExp(ColumnName(alias, col2)))},
+        .sort_ascending = {true, true},
+        .sort_nulls_first = {true, true}};
+    const std::vector<BestPlan> ch{BestPlan{
+        .plan = child_plan, .estimated_rows = 100.0, .group = child_g}};
+    const GroupId sg = m.EnsureDerivedGroup({alias}, tag);
+    for (const auto& rule : impl.Rules()) {
+      if (rule.Name() == "sort") {
+        return rule.Apply(m, sg, le, ch, PhysicalProperties{}, rctx);
+      }
+    }
+    return std::vector<PlanAlternative>{};
+  };
+
+  OrderDfsa dfsa;
+  OrderDfsa::GroupContext gctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gc1), &inlined_rn->GetSchema(), &gctx);
+  const auto c1_id = m.ResolveColumnId(ColumnName("c1", "id"));
+  const auto c1_a = m.ResolveColumnId(ColumnName("c1", "a"));
+  ASSERT_TRUE(c1_id && c1_a);
+  EXPECT_EQ(dfsa.ReduceRequired(
+                gctx, dfsa.Intern(std::array<OrderAtom, 2>{
+                          {OrderAtom{*c1_id, true, true, Collation::kBinary},
+                           OrderAtom{*c1_a, true, true, Collation::kBinary}}})),
+            dfsa.Intern(std::array<OrderAtom, 1>{
+                {OrderAtom{*c1_id, true, true, Collation::kBinary}}}));
+
+  const auto inl_alts = run_sort(gc1, inlined_rn, "c1", "id", "a", "sort_c1_a");
+  ASSERT_EQ(inl_alts.size(), 1U);
+  EXPECT_EQ(inl_alts[0].plan.get(), inlined_rn.get());
+  EXPECT_DOUBLE_EQ(inl_alts[0].local_cost, 0.0);
+
+  const auto sh_alts = run_sort(gc2, shared_rn, "c2", "id", "a", "sort_c2_a");
+  ASSERT_FALSE(sh_alts.empty());
+  EXPECT_EQ(sh_alts[0].plan->NodeKind(), PlanKind::kSort);
+
+  // Ordering on non-key `c1.a` first is not satisfied by `c1.id` order, and
+  // mismatched target ColumnId fails closed through nested RelationRenamePlan.
+  const auto rev_alts =
+      run_sort(gc1, inlined_rn, "c1", "a", "id", "sort_c1_rev");
+  ASSERT_FALSE(rev_alts.empty());
+  EXPECT_NE(rev_alts[0].plan.get(), inlined_rn.get());
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      m, m.Get(gc1), *inlined_rn, ColumnName("c1", "id"), *c1_a));
 }
 
 }  // namespace tinylamb::cascades

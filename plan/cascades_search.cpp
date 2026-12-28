@@ -1610,6 +1610,13 @@ void Memo::RefreshLogicalProperties() {
       }
     }
   }
+  // Re-derive any groups invalidated during the pass (e.g. a 0-child
+  // kCteConsumer whose kCteProducer was visited later in group-id order).
+  for (size_t g = 0; g < groups_.size(); ++g) {
+    if (groups_[g].logical_properties_stale) {
+      EnsureLogicalProperties(static_cast<GroupId>(g));
+    }
+  }
 }
 
 void Memo::InvalidateLogicalPropertyDependents(GroupId g) {
@@ -1689,12 +1696,14 @@ void Memo::EnsureLogicalProperties(GroupId root) {
 
 namespace {
 
-template <typename ExprAtFn, typename ChildCountFn, typename ChildAtFn>
+template <typename ExprAtFn, typename ChildCountFn, typename ChildAtFn,
+          typename CteProducerAtFn>
 bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
                                  const Expr& filter, size_t first_expr,
                                  size_t expr_count, bool rebuild,
                                  ExprAtFn&& expr_at, ChildCountFn&& child_count,
                                  ChildAtFn&& child_at,
+                                 CteProducerAtFn&& cte_producer_at,
                                  LogicalProperties& props) {
   const auto& table_schemas = ctx_memo.GetTableSchemas();
   const auto& table_unique_keys = ctx_memo.GetTableUniqueKeys();
@@ -2689,12 +2698,256 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
         }
       }
     } else if (op == LO::kCteConsumer) {
-      if (nkids == 1) {
-        if (const LogicalChildView c0 = child_at(e, 0); valid_child(c0)) {
-          set_flag(props.max_1_row, c0.props->max_1_row);
-          set_flag(props.min_1_row, c0.props->min_1_row);
-          set_flag(props.is_empty, c0.props->is_empty);
-          or_bits(props.free_variables, c0.props->free_variables);
+      const plan_ir::CteMeta* meta = e.cte_id != plan_ir::kInvalidCteId
+                                         ? ctx_memo.Ctes().Find(e.cte_id)
+                                         : nullptr;
+      const bool is_recursive = meta != nullptr && meta->is_recursive;
+      if (!is_recursive) {
+        LogicalChildView src{};
+        if (nkids == 1) {
+          src = child_at(e, 0);
+        } else if (nkids == 0 && e.cte_id != plan_ir::kInvalidCteId) {
+          src = cte_producer_at(e.cte_id);
+        }
+        if (valid_child(src)) {
+          const auto& sp = *src.props;
+          const auto& srels = *src.relations;
+          set_flag(props.max_1_row, sp.max_1_row);
+          set_flag(props.min_1_row, sp.min_1_row);
+          set_flag(props.is_empty, sp.is_empty);
+          if (nkids == 1) {
+            or_bits(props.free_variables, sp.free_variables);
+          }
+          const std::string alias =
+              !e.table.empty()
+                  ? e.table
+                  : (relations.size() == 1 ? relations[0] : e.cte_name);
+          if (!alias.empty()) {
+            const Schema* cons_sc = nullptr;
+            if (e.output_schema.ColumnCount() > 0) {
+              cons_sc = &e.output_schema;
+            } else if (const auto sit = table_schemas.find(alias);
+                       sit != table_schemas.end() &&
+                       sit->second.ColumnCount() > 0) {
+              cons_sc = &sit->second;
+            } else if (meta != nullptr &&
+                       meta->output_schema.ColumnCount() > 0) {
+              cons_sc = &meta->output_schema;
+            }
+            std::unordered_map<std::string, std::string> cons_bare;
+            std::unordered_map<std::string, size_t> cons_counts;
+            if (cons_sc != nullptr) {
+              for (size_t ci = 0; ci < cons_sc->ColumnCount(); ++ci) {
+                const std::string& cn = cons_sc->GetColumn(ci).Name().name;
+                if (cn.empty()) {
+                  continue;
+                }
+                const std::string low = AsciiToLower(cn);
+                ++cons_counts[low];
+                cons_bare.try_emplace(low, cn);
+              }
+            }
+            std::unordered_map<std::string, size_t> single_src_counts;
+            if (cons_sc == nullptr && srels.size() == 1) {
+              if (const auto sit = table_schemas.find(srels[0]);
+                  sit != table_schemas.end()) {
+                for (size_t ci = 0; ci < sit->second.ColumnCount(); ++ci) {
+                  const std::string& cn = sit->second.GetColumn(ci).Name().name;
+                  if (!cn.empty()) {
+                    ++single_src_counts[AsciiToLower(cn)];
+                  }
+                }
+              }
+            }
+            const auto split_col = [](std::string_view s)
+                -> std::pair<std::string_view, std::string_view> {
+              const size_t dot = s.rfind('.');
+              return dot == std::string_view::npos
+                         ? std::pair{std::string_view{}, s}
+                         : std::pair{s.substr(0, dot), s.substr(dot + 1)};
+            };
+            // Track distinct normalized source qualifiers per case-folded bare
+            // name so ambiguous multi-relation producer columns (e.g. a.id and
+            // b.id) never merge onto one consumer column alias.id.
+            std::unordered_map<std::string, std::string> src_qual;
+            std::unordered_map<std::string, std::string> src_case;
+            StrSet ambiguous_bare;
+            const std::string single_rel_low =
+                srels.size() == 1 ? AsciiToLower(srels[0]) : std::string{};
+            const auto record_src = [&](const std::string& s) {
+              const auto [qual, bare] = split_col(s);
+              if (bare.empty()) {
+                return;
+              }
+              const std::string low = AsciiToLower(bare);
+              const std::string nqual =
+                  !qual.empty() ? AsciiToLower(qual) : single_rel_low;
+              const auto [qit, qins] = src_qual.try_emplace(low, nqual);
+              if (!qins && qit->second != nqual) {
+                ambiguous_bare.insert(low);
+              }
+              if (cons_sc == nullptr) {
+                const auto [cit, cins] =
+                    src_case.try_emplace(low, std::string(bare));
+                if (!cins && cit->second != bare) {
+                  ambiguous_bare.insert(low);
+                }
+              }
+            };
+            rg::for_each(sp.not_null_columns, record_src);
+            rg::for_each(sp.constant_columns, record_src);
+            for (const auto& ck : sp.candidate_keys) {
+              rg::for_each(ck, record_src);
+            }
+            for (const auto& nck : sp.nullable_candidate_keys) {
+              rg::for_each(nck, record_src);
+            }
+            for (const auto& ec : sp.equivalence_classes) {
+              rg::for_each(ec, record_src);
+            }
+            for (const auto& tec : sp.typed_equivalence_classes) {
+              rg::for_each(tec.columns, record_src);
+            }
+            for (const auto& fd : sp.functional_dependencies) {
+              rg::for_each(fd.determinant, record_src);
+              rg::for_each(fd.dependent, record_src);
+            }
+            const auto remap_bare =
+                [&](const std::string& s) -> std::optional<std::string> {
+              const auto [qual, bare] = split_col(s);
+              (void)qual;
+              if (bare.empty()) {
+                return std::nullopt;
+              }
+              const std::string low = AsciiToLower(bare);
+              if (ambiguous_bare.contains(low)) {
+                return std::nullopt;
+              }
+              if (cons_sc != nullptr) {
+                const auto cit = cons_counts.find(low);
+                if (cit == cons_counts.end() || cit->second != 1) {
+                  return std::nullopt;
+                }
+                return cons_bare.at(low);
+              }
+              if (srels.size() != 1) {
+                return std::nullopt;
+              }
+              if (const auto scit = single_src_counts.find(low);
+                  scit != single_src_counts.end() && scit->second > 1) {
+                return std::nullopt;
+              }
+              return std::string(bare);
+            };
+            const auto qualify_alias = [&](const std::string& bare) {
+              return alias + "." + bare;
+            };
+            for (const std::string& col : sp.not_null_columns) {
+              if (const auto bare = remap_bare(col)) {
+                mark_not_null(qualify_alias(*bare));
+              }
+            }
+            for (const std::string& col : sp.constant_columns) {
+              if (const auto bare = remap_bare(col)) {
+                const auto vit = sp.constant_value_keys.find(col);
+                mark_constant(
+                    qualify_alias(*bare),
+                    vit != sp.constant_value_keys.end() ? vit->second : "");
+              }
+            }
+            const auto remap_keys = [&](const std::vector<StrSet>& keys,
+                                        auto&& push_fn) {
+              for (const StrSet& key : keys) {
+                if (key.empty()) {
+                  continue;
+                }
+                StrSet mapped;
+                bool ok = true;
+                for (const std::string& col : key) {
+                  const auto bare = remap_bare(col);
+                  if (!bare) {
+                    ok = false;
+                    break;
+                  }
+                  mapped.insert(qualify_alias(*bare));
+                }
+                if (ok) {
+                  push_fn(std::move(mapped));
+                }
+              }
+            };
+            remap_keys(sp.candidate_keys, push_ck);
+            remap_keys(sp.nullable_candidate_keys, push_nck);
+            for (const StrSet& ec : sp.equivalence_classes) {
+              StrSet mapped;
+              for (const std::string& col : ec) {
+                if (const auto bare = remap_bare(col)) {
+                  mapped.insert(qualify_alias(*bare));
+                }
+              }
+              push_ec(std::move(mapped));
+            }
+            for (const TypedEquivalenceClass& tec :
+                 sp.typed_equivalence_classes) {
+              TypedEquivalenceClass mtec;
+              mtec.type = tec.type;
+              mtec.is_unsigned = tec.is_unsigned;
+              mtec.collation = tec.collation;
+              mtec.numeric_scale = tec.numeric_scale;
+              for (const std::string& col : tec.columns) {
+                const auto bare = remap_bare(col);
+                if (!bare) {
+                  continue;
+                }
+                const std::string qname = qualify_alias(*bare);
+                if (Has(mtec.columns, qname)) {
+                  continue;
+                }
+                if (const auto dm = resolve_col_domain(Col(alias, *bare));
+                    dm && (dm->type != tec.type ||
+                           dm->is_unsigned != tec.is_unsigned ||
+                           dm->collation != tec.collation ||
+                           dm->numeric_scale != tec.numeric_scale)) {
+                  continue;
+                }
+                mtec.columns.push_back(qname);
+                if (const auto cid =
+                        ctx_memo.ResolveColumnId(Col(alias, *bare), &relations);
+                    cid && !Has(mtec.column_ids, *cid)) {
+                  mtec.column_ids.push_back(*cid);
+                }
+              }
+              push_typed_ec(mtec);
+            }
+            for (const FunctionalDependency& fd : sp.functional_dependencies) {
+              StrSet mdet;
+              bool ok = !fd.determinant.empty();
+              for (const std::string& col : fd.determinant) {
+                const auto bare = remap_bare(col);
+                if (!bare) {
+                  ok = false;
+                  break;
+                }
+                mdet.insert(qualify_alias(*bare));
+              }
+              if (!ok || mdet.empty()) {
+                continue;
+              }
+              StrSet mdep;
+              for (const std::string& col : fd.dependent) {
+                if (const auto bare = remap_bare(col)) {
+                  std::string qname = qualify_alias(*bare);
+                  if (!mdet.contains(qname)) {
+                    mdep.insert(std::move(qname));
+                  }
+                }
+              }
+              if (!mdep.empty()) {
+                push_fd(FunctionalDependency{.determinant = std::move(mdet),
+                                             .dependent = std::move(mdep)});
+              }
+            }
+          }
         }
       }
       if (filter != nullptr) {
@@ -3002,7 +3255,7 @@ LogicalProperties DeriveNodeLogicalProperties(
       [&](const LE&, size_t ci) -> LogicalChildView {
         return ci < children.size() ? children[ci] : LogicalChildView{};
       },
-      props);
+      [](plan_ir::CteId) -> LogicalChildView { return {}; }, props);
   return props;
 }
 
@@ -3021,10 +3274,46 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   };
   logical_prop_in_progress_.insert(group);
   InProgressGuard guard{logical_prop_in_progress_, group};
-  // Resolve stale children BEFORE clearing `logical_properties_stale` or
-  // starting derivation (skipping any child already on the active stack so
-  // cycles never overflow).
+  auto find_unique_cte_producer =
+      [&](plan_ir::CteId cid) -> std::optional<GroupId> {
+    if (cid == plan_ir::kInvalidCteId) {
+      return std::nullopt;
+    }
+    if (const auto* meta = ctes_.Find(cid);
+        meta != nullptr && meta->is_recursive) {
+      return std::nullopt;
+    }
+    GroupId found = kInvalidGroup;
+    for (size_t raw_g = 0; raw_g < groups_.size(); ++raw_g) {
+      const GroupId cg = FindGroup(static_cast<GroupId>(raw_g));
+      if (cg != raw_g || cg == group) {
+        continue;
+      }
+      const bool is_prod =
+          rg::any_of(groups_[cg].expressions, [&](const LE& pe) {
+            return pe.operation == LO::kCteProducer && pe.cte_id == cid;
+          });
+      if (!is_prod) {
+        continue;
+      }
+      if (found != kInvalidGroup && found != cg) {
+        return std::nullopt;
+      }
+      found = cg;
+    }
+    if (found == kInvalidGroup || logical_prop_in_progress_.contains(found) ||
+        rg::any_of(groups_[found].expressions, [](const LE& pe) {
+          return pe.operation == LO::kRecursiveCte;
+        })) {
+      return std::nullopt;
+    }
+    return found;
+  };
+  // Resolve stale children and unique non-recursive CTE producers BEFORE
+  // clearing `logical_properties_stale` or starting derivation (skipping any
+  // group already on the active stack so cycles never overflow).
   std::vector<GroupId> stale_children;
+  std::unordered_map<plan_ir::CteId, GroupId> cte_producers;
   for (const LE& e : groups_[group].expressions) {
     for (GroupId raw_ch : e.children) {
       if (raw_ch >= groups_.size()) {
@@ -3034,6 +3323,20 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       if (ch != group && !logical_prop_in_progress_.contains(ch) &&
           groups_[ch].logical_properties_stale && !Has(stale_children, ch)) {
         stale_children.push_back(ch);
+      }
+    }
+    if (e.operation == LO::kCteConsumer && e.children.empty() &&
+        e.cte_id != plan_ir::kInvalidCteId &&
+        !cte_producers.contains(e.cte_id)) {
+      if (const auto pg = find_unique_cte_producer(e.cte_id)) {
+        cte_producers.emplace(e.cte_id, *pg);
+        if (!Has(groups_[*pg].logical_property_dependents, group)) {
+          groups_[*pg].logical_property_dependents.push_back(group);
+        }
+        if (groups_[*pg].logical_properties_stale &&
+            !Has(stale_children, *pg)) {
+          stale_children.push_back(*pg);
+        }
       }
     }
   }
@@ -3067,10 +3370,47 @@ void Memo::DeriveLogicalProperties(GroupId group) {
         return LogicalChildView{.props = &groups_[cg].logical_properties,
                                 .relations = &groups_[cg].relations};
       },
+      [&](plan_ir::CteId cid) -> LogicalChildView {
+        const auto it = cte_producers.find(cid);
+        if (it == cte_producers.end()) {
+          return {};
+        }
+        const GroupId pg = FindGroup(it->second);
+        if (pg >= groups_.size() || pg == group ||
+            logical_prop_in_progress_.contains(pg)) {
+          return {};
+        }
+        return LogicalChildView{.props = &groups_[pg].logical_properties,
+                                .relations = &groups_[pg].relations};
+      },
       props);
   grp.logical_properties_expression_count = grp.expressions.size();
   const bool did_change = rebuild ? !(props == prev_props) : inc_changed;
   if (did_change) {
+    for (const LE& pe : grp.expressions) {
+      if (pe.operation != LO::kCteProducer ||
+          pe.cte_id == plan_ir::kInvalidCteId) {
+        continue;
+      }
+      if (const auto* meta = ctes_.Find(pe.cte_id);
+          meta != nullptr && meta->is_recursive) {
+        continue;
+      }
+      for (size_t raw_g = 0; raw_g < groups_.size(); ++raw_g) {
+        const GroupId cg = FindGroup(static_cast<GroupId>(raw_g));
+        if (cg != raw_g || cg == group) {
+          continue;
+        }
+        const bool consumes =
+            rg::any_of(groups_[cg].expressions, [&](const LE& ce) {
+              return ce.operation == LO::kCteConsumer && ce.children.empty() &&
+                     ce.cte_id == pe.cte_id;
+            });
+        if (consumes && !Has(grp.logical_property_dependents, cg)) {
+          grp.logical_property_dependents.push_back(cg);
+        }
+      }
+    }
     InvalidateLogicalPropertyDependents(group);
   }
 }
@@ -8883,10 +9223,25 @@ bool PlanPreservesColumnIdentityRec(  // NOLINT(misc-no-recursion)
       const Col src_col = ColOf(cols[uoff].expression);
       const auto src_id = ResolveOrderColumnId(
           memo, grp, src_col, pr.GetSource()->GetSchema().Name(), rel_hint);
-      if (!src_id.has_value() || *src_id != req_cid) {
+      if (!src_id.has_value()) {
         return false;
       }
-      return recurse_single(pr.GetSource().get(), src_col, rel_hint);
+      if (*src_id == req_cid) {
+        return recurse_single(pr.GetSource().get(), src_col, rel_hint);
+      }
+      if (rel_hint.has_value() && !src_col.schema.empty() &&
+          !Has(grp.relations, src_col.schema) &&
+          Has(grp.relations, *rel_hint) &&
+          IdentifierEquals(src_col.name, col_name.name)) {
+        const auto outer_cid = memo.ResolveColumnId(
+            Col(std::string(*rel_hint), col_name.name), &grp.relations);
+        if (outer_cid.has_value() && *outer_cid == req_cid) {
+          return PlanPreservesColumnIdentityRec(memo, grp, *pr.GetSource(),
+                                                src_col, *src_id, std::nullopt,
+                                                depth + 1);
+        }
+      }
+      return false;
     }
     case PlanKind::kSelection:
       return recurse_single(static_cast<const SelectionPlan&>(plan).Src().get(),
@@ -8950,6 +9305,23 @@ bool PlanPreservesColumnIdentityRec(  // NOLINT(misc-no-recursion)
       const Schema& ssc = src->GetSchema();
       if (off >= 0 && static_cast<size_t>(off) < ssc.ColumnCount()) {
         next_col = Col("", ssc.GetColumn(static_cast<size_t>(off)).Name().name);
+      }
+      if (rel_hint.has_value() && !rr.RelationName().empty() &&
+          !IdentifierEquals(rr.RelationName(), *rel_hint) &&
+          !Has(grp.relations, rr.RelationName()) &&
+          Has(grp.relations, *rel_hint) &&
+          IdentifierEquals(next_col.name, col_name.name)) {
+        const auto outer_cid = memo.ResolveColumnId(
+            Col(std::string(*rel_hint), col_name.name), &grp.relations);
+        const auto inner_cid = ResolveOrderColumnId(
+            memo, grp, Col(rr.RelationName(), next_col.name), "", std::nullopt);
+        if (!outer_cid.has_value() || *outer_cid != req_cid ||
+            !inner_cid.has_value()) {
+          return false;
+        }
+        return PlanPreservesColumnIdentityRec(memo, grp, *src, next_col,
+                                              *inner_cid, rr.RelationName(),
+                                              depth + 1);
       }
       return recurse_single(src.get(), next_col, rr.RelationName());
     }
@@ -9384,9 +9756,37 @@ bool ExtractProvidedOrderAtoms(  // NOLINT(misc-no-recursion)
     }
     case PlanKind::kRelationRename: {
       const auto& rr = static_cast<const RelationRenamePlan&>(plan);
-      return !rr.IsSharedCte() && rr.GetSource() &&
-             ExtractProvidedOrderAtoms(memo, grp, *rr.GetSource(), out,
-                                       rr.RelationName());
+      if (rr.IsSharedCte() || !rr.GetSource()) {
+        return false;
+      }
+      std::vector<OrderAtom> src_atoms;
+      if (!ExtractProvidedOrderAtoms(memo, grp, *rr.GetSource(), &src_atoms,
+                                     rr.RelationName())) {
+        return false;
+      }
+      const std::string& alias = rr.RelationName();
+      const bool remap_inner = !alias.empty() && Has(grp.relations, alias);
+      for (OrderAtom& atom : src_atoms) {
+        if (remap_inner) {
+          const auto* info = memo.Columns().LookupColumn(atom.column);
+          if (info != nullptr && !info->qualifier.empty() &&
+              !IdentifierEquals(info->qualifier, alias) &&
+              !Has(grp.relations, info->qualifier) && !info->name.empty()) {
+            const int off =
+                LookupUnambiguousOffset(rr.GetSchema(), Col(alias, info->name));
+            const auto mapped_id =
+                off >= 0 ? memo.ResolveColumnId(Col(alias, info->name),
+                                                &grp.relations)
+                         : std::nullopt;
+            if (!mapped_id.has_value()) {
+              break;
+            }
+            atom.column = *mapped_id;
+          }
+        }
+        out->push_back(atom);
+      }
+      return !out->empty();
     }
     case PlanKind::kProjection: {
       const auto& pr = static_cast<const ProjectionPlan&>(plan);
@@ -9407,8 +9807,9 @@ bool ExtractProvidedOrderAtoms(  // NOLINT(misc-no-recursion)
           if (!IsCol(cols[i].expression)) {
             continue;
           }
-          const auto src_id = ResolveOrderColumnId(
-              memo, grp, ColOf(cols[i].expression), src_sc, rel_hint);
+          const Col& src_col = ColOf(cols[i].expression);
+          const auto src_id =
+              ResolveOrderColumnId(memo, grp, src_col, src_sc, rel_hint);
           if (!src_id.has_value() || *src_id != ck.column) {
             continue;
           }
@@ -9432,7 +9833,13 @@ bool ExtractProvidedOrderAtoms(  // NOLINT(misc-no-recursion)
           // Only preserve unambiguous identity pass-through columns; renaming
           // `a AS b` onto a distinct base column `b` must not inherit `b`'s
           // ECs, constants, or FDs in `grp`.
-          if (out_id.has_value() && *out_id == *src_id) {
+          const bool cte_alias_passthrough =
+              rel_hint.has_value() && !src_col.schema.empty() &&
+              !Has(grp.relations, src_col.schema) &&
+              Has(grp.relations, *rel_hint) &&
+              IdentifierEquals(src_col.name, out_col.name);
+          if (out_id.has_value() &&
+              (*out_id == *src_id || cte_alias_passthrough)) {
             out->push_back(
                 OrderAtom{*out_id, ck.ascending, ck.nulls_first, ck.collation});
             mapped = true;
