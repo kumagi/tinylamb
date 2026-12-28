@@ -5071,6 +5071,44 @@ LambSsaProgram BuildFusedGroupAggSsa(
       !fg_ops.empty() ? span<const StageProgram::Op>{fg_ops}
                       : span<const StageProgram::Op>{stage_ir.ops};
 
+  // K7: compute cross-operator hash-reuse candidates once per stage.
+  std::vector<uint32_t> hash_reuse;
+  if (!grouped.is_dense && k_star > 0U) {
+    std::vector<std::optional<HashEquivKey>> op_hash_keys(ops.size());
+    for (size_t i = 0; i < ops.size(); ++i) {
+      if (ops[i].kind == StageProgram::OpKind::kHtProbe) {
+        const auto& step = grouped.star_steps[ops[i].scalar_id];
+        if (step.layout == StageProgram::HtLayout::kFlatAoS16 &&
+            !step.is_anti) {
+          op_hash_keys[i] = HashEquivKey::Single(0, HashNormRule::kInt64Exact,
+                                                 step.key_source, 64, false);
+        }
+      } else if (ops[i].kind == StageProgram::OpKind::kHash && ng == 1U) {
+        const auto& kb = grouped.keys[0];
+        if (kb.expr_index ==
+            JitInt64Kernels::StageGroupKeyBinding::kDirectInput) {
+          op_hash_keys[i] =
+              HashEquivKey::Single(0,
+                                   kb.is_double ? HashNormRule::kDoubleCanonical
+                                                : HashNormRule::kInt64Exact,
+                                   kb.row_source, 64, false);
+        }
+      }
+    }
+    if (!fg_ops.empty()) {
+      StageProgram reuse_prog;
+      reuse_prog.domains =
+          stage_ir.domains.empty()
+              ? std::vector<StageProgram::Domain>{{0, DomainKind::kBase,
+                                                   LambScalar::kRootMask}}
+              : stage_ir.domains;
+      reuse_prog.ops = fg_ops;
+      hash_reuse = PlanStageHashReuse(reuse_prog, op_hash_keys);
+    } else {
+      hash_reuse = PlanStageHashReuse(stage_ir, op_hash_keys);
+    }
+  }
+
   auto bump_counter = [&](SsaValueId buf, size_t desc_off, size_t s) {
     const SsaValueId idx = b.ConstI64(static_cast<int64_t>(s));
     if (direct_star_counts) {
@@ -5109,6 +5147,14 @@ LambSsaProgram BuildFusedGroupAggSsa(
     std::vector<SsaValueId> row_for_src(k_star + 1U, row);
     std::vector<SsaValueId> expr_col_rows;
     std::vector<std::vector<SsaExprVal>> evals(programs.size());
+    struct ProbedKeyHash {
+      SsaValueId keys_ptr{kInvalidSsaValue};
+      SsaValueId key_val{kInvalidSsaValue};
+      SsaValueId hash_val{kInvalidSsaValue};
+      HashEquivKey equiv{};
+    };
+    std::vector<ProbedKeyHash> probed_hashes;
+    std::vector<SsaValueId> key_hashes_ready(ng, kInvalidSsaValue);
     std::vector<SsaValueId> keys;
     SsaValueId key_null_mask = kInvalidSsaValue;
     SsaValueId hash_v = kInvalidSsaValue;
@@ -5128,10 +5174,12 @@ LambSsaProgram BuildFusedGroupAggSsa(
             key_is_null = env.Band(has_sel, b.ICmp(SsaCmpPred::kEq, krow,
                                                    b.ConstI64(kNullRowIndex)));
           }
-          auto run_probe_body = [&]() -> SsaValueId {
-            const SsaValueId key =
-                b.LoadAt(ld_in(st_p, offsetof(StRt, keys), SsaType::Ptr(in_a)),
-                         krow, SsaType::I64());
+          auto run_probe_body = [&](SsaValueId* out_keys_ptr,
+                                    SsaValueId* out_key_val,
+                                    SsaValueId* out_hash) -> SsaValueId {
+            const SsaValueId keys_ptr =
+                ld_in(st_p, offsetof(StRt, keys), SsaType::Ptr(in_a));
+            const SsaValueId key = b.LoadAt(keys_ptr, krow, SsaType::I64());
             const SsaValueId p0 =
                 ld_in(st_p, offsetof(StRt, param0), SsaType::I64());
             const bool need_brow = !step.is_semi && !step.is_anti;
@@ -5145,9 +5193,15 @@ LambSsaProgram BuildFusedGroupAggSsa(
                  (step.layout == L::kSingleton && need_brow))
                     ? ld_in(st_p, offsetof(StRt, param1), SsaType::I64())
                     : kInvalidSsaValue;
+            const SsaValueId key_hash = step.layout == L::kFlatAoS16
+                                            ? b.HashInt64(key)
+                                            : kInvalidSsaValue;
             const SsaValueId start = step.layout == L::kFlatAoS16
-                                         ? b.And(b.HashInt64(key), p0)
+                                         ? b.And(key_hash, p0)
                                          : kInvalidSsaValue;
+            if (out_keys_ptr != nullptr) *out_keys_ptr = keys_ptr;
+            if (out_key_val != nullptr) *out_key_val = key;
+            if (out_hash != nullptr) *out_hash = key_hash;
             const SsaValueId head =
                 EmitHtLookupScalarSsa(b, step.layout, tbl, p0, p1, key, start);
             const SsaValueId hit = b.ICmp(
@@ -5175,6 +5229,9 @@ LambSsaProgram BuildFusedGroupAggSsa(
             return b.ZExt(brow, SsaType::I64());
           };
 
+          SsaValueId probed_keys_ptr = kInvalidSsaValue;
+          SsaValueId probed_key_val = kInvalidSsaValue;
+          SsaValueId probed_hash = kInvalidSsaValue;
           if (!fg_assume_nn && (step.key_source == 0U || step.key_nullable)) {
             if (step.key_nullable) {
               const SsaValueId bm_null = EmitIfElse1(
@@ -5197,7 +5254,8 @@ LambSsaProgram BuildFusedGroupAggSsa(
                     b.BreakIf(btrue);
                   },
                   SsaBranchHint::kUnlikely);
-              const SsaValueId brow64 = run_probe_body();
+              const SsaValueId brow64 = run_probe_body(
+                  &probed_keys_ptr, &probed_key_val, &probed_hash);
               if (!step.is_semi) row_for_src[s + 1U] = brow64;
             } else {
               (void)EmitIfElse1(
@@ -5209,11 +5267,24 @@ LambSsaProgram BuildFusedGroupAggSsa(
                                  s);
                     return z64;
                   },
-                  run_probe_body, SsaBranchHint::kUnlikely);
+                  [&] { return run_probe_body(nullptr, nullptr, nullptr); },
+                  SsaBranchHint::kUnlikely);
             }
           } else {
-            const SsaValueId brow64 = run_probe_body();
+            const SsaValueId brow64 =
+                run_probe_body(&probed_keys_ptr, &probed_key_val, &probed_hash);
             if (!step.is_semi && !step.is_anti) row_for_src[s + 1U] = brow64;
+          }
+          if (!grouped.is_dense && !step.is_anti &&
+              step.layout == StageProgram::HtLayout::kFlatAoS16 &&
+              probed_hash != kInvalidSsaValue) {
+            probed_hashes.push_back(ProbedKeyHash{
+                .keys_ptr = probed_keys_ptr,
+                .key_val = probed_key_val,
+                .hash_val = probed_hash,
+                .equiv = HashEquivKey::Single(0, HashNormRule::kInt64Exact,
+                                              step.key_source, 64, false),
+            });
           }
           break;
         }
@@ -5264,6 +5335,7 @@ LambSsaProgram BuildFusedGroupAggSsa(
         }
         case StageProgram::OpKind::kKeyPack: {
           keys.assign(ng, kInvalidSsaValue);
+          key_hashes_ready.assign(ng, kInvalidSsaValue);
           SsaValueId nm = b.ConstI(SsaType::U16(), 0);
           for (size_t k = 0; k < ng; ++k) {
             const auto& kb = grouped.keys[k];
@@ -5282,7 +5354,47 @@ LambSsaProgram BuildFusedGroupAggSsa(
               const SsaValueId dkn =
                   fg_dk_n[k] != kInvalidSsaValue ? fg_dk_n[k] : get_dk_n(k);
               is_null = read_bm_null(dkn, kr);
-              if (IsConstFalse(b.Program(), is_null)) {
+              const ProbedKeyHash* matched_ph = nullptr;
+              if (!grouped.is_dense && !kb.is_double &&
+                  !probed_hashes.empty()) {
+                const HashEquivKey probe_target = HashEquivKey::Single(
+                    0, HashNormRule::kInt64Exact, kb.row_source, 64, false);
+                for (const auto& ph : probed_hashes) {
+                  if (ph.equiv.Matches(probe_target)) {
+                    matched_ph = &ph;
+                    break;
+                  }
+                }
+              }
+              if (matched_ph != nullptr) {
+                const SsaValueId dkv =
+                    fg_dk_v[k] != kInvalidSsaValue ? fg_dk_v[k] : get_dk_v(k);
+                const SsaValueId same_ptr =
+                    b.ICmp(SsaCmpPred::kEq, dkv, matched_ph->keys_ptr);
+                const SsaValueId guard = IsConstFalse(b.Program(), is_null)
+                                             ? same_ptr
+                                             : b.And(same_ptr, b.Not(is_null));
+                const std::array<SsaType, 2> rts{SsaType::I64(),
+                                                 SsaType::I64()};
+                auto ih =
+                    b.BeginIf("fg.hreuse", guard, rts, SsaBranchHint::kLikely);
+                const std::array<SsaValueId, 2> ty{matched_ph->key_val,
+                                                   matched_ph->hash_val};
+                b.BeginElse(ih, ty);
+                const SsaValueId loaded =
+                    IsConstFalse(b.Program(), is_null)
+                        ? b.LoadAt(dkv, kr, SsaType::I64())
+                        : EmitIfElse1(
+                              b, is_null, "fg.dk", SsaType::I64(),
+                              [&] { return z64; },
+                              [&] {
+                                return b.LoadAt(dkv, kr, SsaType::I64());
+                              });
+                const std::array<SsaValueId, 2> fy{loaded, b.HashInt64(loaded)};
+                const auto res = b.EndIf(ih, fy);
+                bits = res[0];
+                key_hashes_ready[k] = res[1];
+              } else if (IsConstFalse(b.Program(), is_null)) {
                 const SsaValueId dkv =
                     fg_dk_v[k] != kInvalidSsaValue ? fg_dk_v[k] : get_dk_v(k);
                 bits = b.LoadAt(dkv, kr, SsaType::I64());
@@ -5317,11 +5429,30 @@ LambSsaProgram BuildFusedGroupAggSsa(
         }
         case StageProgram::OpKind::kHash: {
           if (grouped.is_dense) break;
+          const size_t hash_op_idx = static_cast<size_t>(&op - ops.data());
+          const bool use_prehashed =
+              hash_op_idx < hash_reuse.size() &&
+              hash_reuse[hash_op_idx] != HashEquivMap::kNoHashValue;
           SsaValueId h =
               b.Xor(b.ConstI64(std::bit_cast<int64_t>(0x9E3779B97F4A7C15ULL)),
                     b.ZExt(key_null_mask, SsaType::I64()));
-          for (const SsaValueId kv : keys) {
-            h = b.HashCombine64(h, b.HashInt64(kv));
+          HashEquivMap key_hashes;
+          for (size_t k = 0; k < ng; ++k) {
+            const auto& kb = grouped.keys[k];
+            const HashNormRule norm = kb.is_double
+                                          ? HashNormRule::kDoubleCanonical
+                                          : HashNormRule::kInt64Exact;
+            const HashEquivKey key_spec =
+                HashEquivKey::Single(0, norm, keys[k], 64, false);
+            SsaValueId kh = key_hashes.Lookup(key_spec);
+            if (kh == HashEquivMap::kNoHashValue) {
+              kh = ((use_prehashed || ng > 1U) &&
+                    key_hashes_ready[k] != kInvalidSsaValue)
+                       ? key_hashes_ready[k]
+                       : b.HashInt64(keys[k]);
+              (void)key_hashes.Record(key_spec, kh);
+            }
+            h = b.HashCombine64(h, kh);
           }
           hash_v = b.HashInt64(h);
           break;

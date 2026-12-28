@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/ir_editor.hpp"
 #include "expression/jit.hpp"
@@ -3944,6 +3945,98 @@ TEST(StageOptTest, P05FrameLiteralPow2ModAndDoubleZoneMapUnchecked) {
   EXPECT_EQ(fp_res.facts[3].unchecked, FactStrength::kGuarded);
   EXPECT_EQ(fp_res.facts[4].unchecked, FactStrength::kGuarded);
   EXPECT_TRUE(fp_res.facts[4].double_range.IsFiniteNoNan());
+}
+
+TEST(StageOptTest, K7HashEquivReuseRequiresExactSeedNormWidthAndOrder) {
+  HashEquivKey base = HashEquivKey::Single(0, HashNormRule::kInt64Exact,
+                                           /*col_id=*/7, 64, false);
+  HashEquivKey diff_seed = HashEquivKey::Single(1, HashNormRule::kInt64Exact,
+                                                /*col_id=*/7, 64, false);
+  HashEquivKey diff_width = HashEquivKey::Single(0, HashNormRule::kInt64Exact,
+                                                 /*col_id=*/7, 32, false);
+  HashEquivKey diff_sign = HashEquivKey::Single(0, HashNormRule::kInt64Exact,
+                                                /*col_id=*/7, 64, true);
+  HashEquivKey bytes_bin = HashEquivKey::Single(0, HashNormRule::kBytesBinary,
+                                                /*col_id=*/7, 64, false);
+  HashEquivKey bytes_ci = HashEquivKey::Single(0, HashNormRule::kBytesAsciiCi,
+                                               /*col_id=*/7, 64, false);
+  HashEquivKey dbl_canon = HashEquivKey::Single(
+      0, HashNormRule::kDoubleCanonical, /*col_id=*/7, 64, false);
+  HashEquivKey null_sent = HashEquivKey::Single(0, HashNormRule::kNullSentinel,
+                                                /*col_id=*/7, 64, false);
+
+  HashEquivMap map;
+  ASSERT_TRUE(map.Record(base, 10U));
+  EXPECT_FALSE(map.Record(base, 20U));
+  EXPECT_EQ(map.Lookup(base), 10U);
+  EXPECT_EQ(map.Lookup(diff_seed), HashEquivMap::kNoHashValue);
+  EXPECT_EQ(map.Lookup(diff_width), HashEquivMap::kNoHashValue);
+  EXPECT_EQ(map.Lookup(diff_sign), HashEquivMap::kNoHashValue);
+  EXPECT_EQ(map.Lookup(dbl_canon), HashEquivMap::kNoHashValue);
+  EXPECT_EQ(map.Lookup(null_sent), HashEquivMap::kNoHashValue);
+
+  ASSERT_TRUE(map.Record(bytes_bin, 30U));
+  EXPECT_EQ(map.Lookup(bytes_bin), 30U);
+  EXPECT_EQ(map.Lookup(bytes_ci), HashEquivMap::kNoHashValue);
+
+  HashEquivKey pair_ab;
+  pair_ab.key_count = 2;
+  pair_ab.key_cols[0] = 3;
+  pair_ab.key_cols[1] = 7;
+  HashEquivKey pair_ba = pair_ab;
+  pair_ba.key_cols[0] = 7;
+  pair_ba.key_cols[1] = 3;
+  ASSERT_TRUE(map.Record(pair_ab, 40U));
+  EXPECT_EQ(map.Lookup(pair_ab), 40U);
+  EXPECT_EQ(map.Lookup(pair_ba), HashEquivMap::kNoHashValue);
+
+  // Double -0.0 and NaN payloads fold identically under kDoubleCanonical,
+  // while never matching kInt64Exact.
+  const double neg_zero = -0.0;
+  const double pos_zero = +0.0;
+  const double nan_a = std::bit_cast<double>(uint64_t{0x7FF8000000000001ULL});
+  const double nan_b = std::bit_cast<double>(uint64_t{0xFFF8000000000042ULL});
+
+  EXPECT_EQ(HashDouble64(neg_zero), HashDouble64(pos_zero));
+  EXPECT_EQ(HashDouble64(nan_a), HashDouble64(nan_b));
+  EXPECT_NE(HashDouble64(neg_zero),
+            HashUint64(std::bit_cast<uint64_t>(neg_zero)));
+  EXPECT_FALSE(dbl_canon.Matches(base));
+}
+
+TEST(StageOptTest, K7PlanStageHashReuseRespectsDomainDominance) {
+  StageProgram stage;
+  stage.domains = {
+      {.parent = 0,
+       .kind = DomainKind::kBase,
+       .mask_id = LambScalar::kRootMask},
+      {.parent = 0, .kind = DomainKind::kSubset, .mask_id = 1},
+      {.parent = 0, .kind = DomainKind::kSubset, .mask_id = 2},
+  };
+  stage.ops = {
+      {.kind = StageProgram::OpKind::kHtProbe, .domain_in = 0, .domain_out = 0},
+      {.kind = StageProgram::OpKind::kHash, .domain_in = 1, .domain_out = 1},
+      {.kind = StageProgram::OpKind::kHtProbe, .domain_in = 1, .domain_out = 1},
+      {.kind = StageProgram::OpKind::kHash, .domain_in = 2, .domain_out = 2},
+      {.kind = StageProgram::OpKind::kHash, .domain_in = 1, .domain_out = 1},
+  };
+  const HashEquivKey k_int =
+      HashEquivKey::Single(0, HashNormRule::kInt64Exact, 0, 64, false);
+  const HashEquivKey k_ci =
+      HashEquivKey::Single(0, HashNormRule::kBytesAsciiCi, 1, 64, false);
+  const HashEquivKey k_bin =
+      HashEquivKey::Single(0, HashNormRule::kBytesBinary, 1, 64, false);
+  const std::array<std::optional<HashEquivKey>, 5> keys{k_int, k_int, k_ci,
+                                                        k_ci, k_bin};
+
+  const std::vector<uint32_t> reuse = PlanStageHashReuse(stage, keys);
+
+  ASSERT_EQ(reuse.size(), 5U);
+  EXPECT_EQ(reuse[0], HashEquivMap::kNoHashValue);
+  EXPECT_EQ(reuse[1], 0U);  // Child domain reuses ancestor kHtProbe hash.
+  EXPECT_EQ(reuse[2], HashEquivMap::kNoHashValue);
+  EXPECT_EQ(reuse[3], HashEquivMap::kNoHashValue);  // Sibling domain blocked.
+  EXPECT_EQ(reuse[4], HashEquivMap::kNoHashValue);  // und:ci != binary.
 }
 
 }  // namespace

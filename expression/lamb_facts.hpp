@@ -3,6 +3,7 @@
 #define TINYLAMB_EXPRESSION_LAMB_FACTS_HPP
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <compare>
@@ -687,6 +688,101 @@ struct KnownBits {
                              std::bit_cast<int64_t>(umax));
   }
   constexpr bool operator==(const KnownBits&) const noexcept = default;
+};
+
+// K7: exact hash normalization rules controlling cross-operator hash reuse.
+enum class HashNormRule : uint8_t {
+  kInt64Exact = 0,
+  kDoubleCanonical = 1,  // -0.0 -> +0.0, NaN -> kCanonicalNanHashBits
+  kBytesBinary = 2,
+  kBytesAsciiCi = 3,
+  kNullSentinel = 4,
+};
+
+// K7: canonical cross-operator hash equivalence key. Hash values may be reused
+// across operators (e.g. Join probe -> GroupAgg HT) iff seed, normalization
+// rule, integer width/signedness, and ordered key columns match exactly.
+struct HashEquivKey {
+  static constexpr size_t kMaxKeys = 16;
+
+  uint64_t seed{0};
+  HashNormRule norm{HashNormRule::kInt64Exact};
+  uint8_t width_bits{64};
+  bool is_unsigned{false};
+  uint8_t key_count{0};
+  std::array<uint32_t, kMaxKeys> key_cols{};
+
+  [[nodiscard]] static constexpr HashEquivKey Single(
+      uint64_t hash_seed, HashNormRule norm_rule, uint32_t col_id,
+      uint8_t bits = 64, bool is_unsigned_val = false) noexcept {
+    HashEquivKey k;
+    k.seed = hash_seed;
+    k.norm = norm_rule;
+    k.width_bits = bits;
+    k.is_unsigned = is_unsigned_val;
+    k.key_count = 1;
+    k.key_cols[0] = col_id;
+    return k;
+  }
+
+  [[nodiscard]] constexpr bool Matches(
+      const HashEquivKey& other) const noexcept {
+    if (key_count == 0 || key_count > kMaxKeys ||
+        key_count != other.key_count) {
+      return false;
+    }
+    if (seed != other.seed || norm != other.norm ||
+        width_bits != other.width_bits || is_unsigned != other.is_unsigned) {
+      return false;
+    }
+    for (uint8_t i = 0; i < key_count; ++i) {
+      if (key_cols[i] != other.key_cols[i]) return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] constexpr bool operator==(
+      const HashEquivKey& other) const noexcept = default;
+};
+
+// K7: bounded inline table mapping exact HashEquivKey -> hash_value_id.
+// Linear lookup guarantees exact equality with zero heap allocation and zero
+// false-positive reuse.
+class HashEquivMap {
+ public:
+  static constexpr uint32_t kNoHashValue = UINT32_MAX;
+  static constexpr size_t kMaxEntries = 32;
+
+  [[nodiscard]] uint32_t Lookup(const HashEquivKey& key) const noexcept {
+    if (key.key_count == 0 || key.key_count > HashEquivKey::kMaxKeys) {
+      return kNoHashValue;
+    }
+    for (size_t i = 0; i < count_; ++i) {
+      if (entries_[i].key.Matches(key)) return entries_[i].hash_value_id;
+    }
+    return kNoHashValue;
+  }
+
+  bool Record(const HashEquivKey& key, uint32_t hash_value_id) noexcept {
+    if (key.key_count == 0 || key.key_count > HashEquivKey::kMaxKeys ||
+        hash_value_id == kNoHashValue) {
+      return false;
+    }
+    for (size_t i = 0; i < count_; ++i) {
+      if (entries_[i].key.Matches(key)) return false;
+    }
+    if (count_ >= kMaxEntries) return false;
+    entries_[count_++] = {key, hash_value_id};
+    return true;
+  }
+
+ private:
+  struct Entry {
+    HashEquivKey key{};
+    uint32_t hash_value_id{kNoHashValue};
+  };
+  std::array<Entry, kMaxEntries> entries_{};
+  size_t count_{0};
 };
 
 }  // namespace tinylamb

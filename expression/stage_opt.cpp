@@ -4914,6 +4914,43 @@ MaskRepr ChooseMaskRepr(uint32_t tile_rows, double selectivity,
   return MaskRepr::kBitmask;
 }
 
+std::vector<uint32_t> PlanStageHashReuse(
+    const StageProgram& stage,
+    std::span<const std::optional<HashEquivKey>> op_hash_keys) {
+  std::vector<uint32_t> reuse(stage.ops.size(), HashEquivMap::kNoHashValue);
+  if (op_hash_keys.size() != stage.ops.size()) return reuse;
+  auto domain_descends_from = [&](uint32_t dom, uint32_t ancestor) noexcept {
+    if (dom == ancestor) return true;
+    for (size_t steps = 0; steps < stage.domains.size(); ++steps) {
+      if (dom >= stage.domains.size()) return false;
+      const uint32_t parent = stage.domains[dom].parent;
+      if (parent == dom) return false;
+      dom = parent;
+      if (dom == ancestor) return true;
+    }
+    return false;
+  };
+  HashEquivMap map;
+  for (size_t i = 0; i < stage.ops.size(); ++i) {
+    const auto& op = stage.ops[i];
+    if (op.kind != StageProgram::OpKind::kHtProbe &&
+        op.kind != StageProgram::OpKind::kHash) {
+      continue;
+    }
+    if (!op_hash_keys[i].has_value()) continue;
+    const HashEquivKey& key = *op_hash_keys[i];
+    const uint32_t existing = map.Lookup(key);
+    if (existing != HashEquivMap::kNoHashValue) {
+      if (domain_descends_from(op.domain_in, stage.ops[existing].domain_in)) {
+        reuse[i] = existing;
+      }
+      continue;
+    }
+    (void)map.Record(key, static_cast<uint32_t>(i));
+  }
+  return reuse;
+}
+
 BranchStrategy ChooseBranchStrategy(bool has_volatile_or_corr,
                                     bool pure_and_light,
                                     double active_density) noexcept {
