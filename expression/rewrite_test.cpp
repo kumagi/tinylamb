@@ -3397,6 +3397,91 @@ TEST(ExpressionRewriteTest, DistributeOrOverAndBudgeted) {
   EXPECT_EQ(distributed->AsBinaryExpression().Right()->Type(),
             TypeTag::kBinaryExp);
 }
+
+TEST(ExpressionRewriteTest,
+     DistributeOrOverAndRejectsOrOperandAndAstNodeBlowup) {
+  const Schema schema(
+      "t", {BooleanColumn("a"), BooleanColumn("b"), BooleanColumn("c"),
+            BooleanColumn("d"), BooleanColumn("e"), BooleanColumn("f"),
+            Column("k", ValueType::kInt64)});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  auto col = [](const char* n) { return ColumnValueExp(n); };
+  auto land = [](Expression l, Expression r) {
+    return BinaryExpressionExp(std::move(l), BinaryOperation::kAnd,
+                               std::move(r));
+  };
+  auto lor = [](Expression l, Expression r) {
+    return BinaryExpressionExp(std::move(l), BinaryOperation::kOr,
+                               std::move(r));
+  };
+  auto eq = [&](const char* n, int64_t v) {
+    return BinaryExpressionExp(col(n), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+
+  // Multi-arm OR operand must not be distributed across AND (R2-P0-1).
+  const Expression simple_or_arm =
+      lor(land(col("a"), col("b")), lor(col("c"), col("d")));
+  const Expression dnf3_left =
+      lor(lor(land(col("a"), col("b")), land(col("c"), col("d"))),
+          land(col("e"), col("f")));
+  const Expression dnf3_right =
+      lor(land(col("a"), col("b")),
+          lor(land(col("c"), col("d")), land(col("e"), col("f"))));
+
+  // Oversized single non-OR operand (IN list > operand node cap).
+  std::vector<Expression> big_in_items;
+  for (int64_t i = 0; i < 15; ++i) {
+    big_in_items.push_back(ConstantValueExp(Value(i)));
+  }
+  const Expression big_in = InExpressionExp(col("k"), std::move(big_in_items));
+  const Expression big_in_or_and = lor(land(col("a"), col("b")), big_in);
+
+  // Result AST cap: 4-conjunct AND with 8-node IN operand (32 + 3 * 9 = 59 >
+  // 48).
+  std::vector<Expression> mid_in_items;
+  for (int64_t i = 0; i < 6; ++i) {
+    mid_in_items.push_back(ConstantValueExp(Value(i)));
+  }
+  const Expression mid_in = InExpressionExp(col("k"), std::move(mid_in_items));
+  const Expression wide_and =
+      land(land(lor(col("a"), eq("k", 10)), lor(col("b"), eq("k", 20))),
+           land(lor(col("c"), eq("k", 30)), lor(col("d"), eq("k", 40))));
+  const Expression wide_or_mid = lor(wide_and, mid_in);
+
+  for (const Expression& expr :
+       {simple_or_arm, dnf3_left, dnf3_right, big_in_or_and, wide_or_mid}) {
+    const Expression out = rewriter.Rewrite(expr, RewriteContext::kValue);
+    ASSERT_EQ(out->Type(), TypeTag::kBinaryExp) << out->ToString();
+    EXPECT_EQ(out->AsBinaryExpression().Op(), BinaryOperation::kOr)
+        << out->ToString();
+  }
+
+  // Verify 3VL parity across representative rows.
+  const std::vector<Row> rows = {
+      Row({Value(), Value(int64_t{0}), Value(int64_t{0}), Value(int64_t{1}),
+           Value(int64_t{1}), Value(), Value(int64_t{5})}),
+      Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{0}),
+           Value(int64_t{0}), Value(int64_t{0}), Value(int64_t{0}),
+           Value(int64_t{100})}),
+      Row({Value(int64_t{0}), Value(int64_t{0}), Value(int64_t{0}),
+           Value(int64_t{0}), Value(int64_t{0}), Value(int64_t{0}),
+           Value(int64_t{999})}),
+  };
+  for (const Expression& expr :
+       {simple_or_arm, dnf3_left, dnf3_right, big_in_or_and, wide_or_mid}) {
+    const Expression out = rewriter.Rewrite(expr, RewriteContext::kPredicate);
+    for (const Row& row : rows) {
+      const auto expected = expr->TryEvaluate(row, schema);
+      const auto actual = out->TryEvaluate(row, schema);
+      ASSERT_TRUE(expected.HasValue());
+      ASSERT_TRUE(actual.HasValue());
+      EXPECT_EQ(!expected.Value().IsNull() && expected.Value().Truthy(),
+                !actual.Value().IsNull() && actual.Value().Truthy());
+    }
+  }
+}
 TEST(ExpressionRewriteTest, PowIdentitiesFold) {
   // pow(x, 1) -> CAST(x AS FLOAT64): value-preserving for every x including
   // NULL, and it keeps pow's declared DOUBLE result type (a bare column

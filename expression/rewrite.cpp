@@ -3928,6 +3928,22 @@ E R_CanonBool(const E& expr) {
   }
   return Un(s, UO::kNot);
 }
+size_t CountAstNodesCapped(const E& expr,  // NOLINT(misc-no-recursion)
+                           size_t cap) {
+  if (!expr || cap == 0) {
+    return 0;
+  }
+  size_t count = 1;
+  (void)EachKid(expr, [&](const E& ch) {
+    if (count >= cap) {
+      return false;
+    }
+    count += CountAstNodesCapped(ch, cap - count);
+    return count < cap;
+  });
+  return count;
+}
+
 E R_DistOrAnd(const E& expr) {
   const auto& bin = AsBin(expr);
   const VE l = SplitConjuncts(bin.Left()), r = SplitConjuncts(bin.Right());
@@ -3938,8 +3954,24 @@ E R_DistOrAnd(const E& expr) {
   }
   const VE& and_s = la ? l : r;
   const E& o = la ? bin.Right() : bin.Left();
-  if (and_s.size() > 4 || !SafeBooleanOperand(o) || !SafeDup(o) ||
-      !AllOf(and_s, SafeBooleanOperand)) {
+  // Reject multi-arm OR operands (SplitConjuncts(D1 OR D2).size() == 1) so
+  // 3+-arm DNF predicates are not duplicated across every conjunct into CNF
+  // blowup, and bound duplicated/total AST node count.
+  constexpr size_t kMaxDistributeOperandNodes = 12;
+  constexpr size_t kMaxDistributeResultNodes = 48;
+  if (and_s.size() > 4 || IsBinOp(o, BO::kOr) || !SafeBooleanOperand(o) ||
+      !SafeDup(o) || !AllOf(and_s, SafeBooleanOperand)) {
+    return {};
+  }
+  const size_t o_nodes = CountAstNodesCapped(o, kMaxDistributeOperandNodes + 1);
+  if (o_nodes > kMaxDistributeOperandNodes) {
+    return {};
+  }
+  const size_t added_nodes = (and_s.size() - 1) * (o_nodes + 1);
+  if (added_nodes >= kMaxDistributeResultNodes ||
+      CountAstNodesCapped(expr, kMaxDistributeResultNodes - added_nodes + 1) +
+              added_nodes >
+          kMaxDistributeResultNodes) {
     return {};
   }
   VE dist;
