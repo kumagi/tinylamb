@@ -25,6 +25,7 @@
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
@@ -1909,8 +1910,10 @@ bool SubtreeSafeToDrop(const Memo& m,
       if (t.expression->Type() == TT::kAggregateExp) {
         const auto& agg = t.expression->AsAggregateExpression();
         if (!rd::SimpleAgg(agg) ||
+            agg.GetNullHandling() != NullHandling::kDefault ||
             !rd::OneOf(agg.GetType(), AT::kCount, AT::kMin, AT::kMax,
                        AT::kAnyValue) ||
+            (agg.GetType() != AT::kCount && !agg.Child()) ||
             (agg.Child() && !rd::SafePlannerExpression(m, agg.Child())) ||
             (rd::OneOf(agg.GetType(), AT::kMin, AT::kMax) &&
              (n.kids.size() != 1 || !n.kids[0] ||
@@ -10249,8 +10252,10 @@ bool WindowTargetSafeToDrop(const Memo& m, const LogicalNode& input,
   }
   const bool safe_fn =
       rd::OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK",
-                "CUME_DIST", "COUNT", "FIRST_VALUE", "LAST_VALUE", "ANY_VALUE",
-                "LOGICAL_AND", "LOGICAL_OR") ||
+                "CUME_DIST", "COUNT", "ANY_VALUE", "LOGICAL_AND",
+                "LOGICAL_OR") ||
+      (rd::OneOf(SV(fn), "FIRST_VALUE", "LAST_VALUE") &&
+       call.args.size() == 1 && call.args[0] != nullptr) ||
       (rd::OneOf(SV(fn), "MIN", "MAX") && call.args.size() == 1 &&
        ExtremumCannotRaise(m, input, call.args[0])) ||
       (rd::OneOf(SV(fn), "BIT_AND", "BIT_OR", "BIT_XOR") &&
@@ -10269,12 +10274,16 @@ bool WindowTargetSafeToDrop(const Memo& m, const LogicalNode& input,
   };
   const auto bound_ok = [&](const WindowFrameBound& fb) {
     if (!fb.offset) {
-      return true;
+      return fb.type != WindowFrameBoundType::kOffsetPreceding &&
+             fb.type != WindowFrameBoundType::kOffsetFollowing;
     }
     return call.frame_unit == WindowFrameUnit::kRows &&
            TryNonNegInt64Const(fb.offset).has_value();
   };
-  return rg::all_of(call.args, expr_ok) &&
+  return relational_detail::ValidateWindowFunctionCall(call).ok() &&
+         !(call.has_frame && call.frame_unit == WindowFrameUnit::kGroups &&
+           call.order_by.empty()) &&
+         rg::all_of(call.args, expr_ok) &&
          rg::all_of(call.partition_by, expr_ok) &&
          rg::all_of(call.order_by,
                     [&](const auto& o) { return expr_ok(o.expression); }) &&

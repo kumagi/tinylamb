@@ -1520,4 +1520,46 @@ TEST_F(AggSmallCov, ColumnPruningPreservesArgumentTypeErrors) {
   EXPECT_EQ(win_plan.find("WindowExecutor"), std::string::npos) << win_plan;
 }
 
+TEST_F(AggSmallCov, ColumnPruningPreservesInvalidWindowFrames) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE ta (id INT64, grp INT64);").GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO ta VALUES (1, 1), (2, 1);").GetStatus());
+
+  for (const std::string sql : {
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING) AS fv FROM "
+           "ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED PRECEDING) AS fv FROM "
+           "ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN CURRENT ROW AND 1 PRECEDING) AS fv FROM ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN 1 FOLLOWING AND CURRENT ROW) AS fv FROM ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN 2 FOLLOWING AND 1 PRECEDING) AS fv FROM ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE() OVER (ORDER BY id) AS v "
+           "FROM ta) sub;",
+           "SELECT id FROM (SELECT id, LAST_VALUE() OVER (ORDER BY id) AS v "
+           "FROM ta) sub;",
+       }) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+
+  const std::string valid_sql =
+      "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+      "BETWEEN 1 PRECEDING AND CURRENT ROW) AS fv FROM ta) sub ORDER BY id;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(valid_sql));
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+  const std::string valid_plan =
+      ExplainText(engine_.get(), context_.get(), valid_sql);
+  EXPECT_EQ(valid_plan.find("WindowExecutor"), std::string::npos) << valid_plan;
+}
+
 }  // namespace tinylamb

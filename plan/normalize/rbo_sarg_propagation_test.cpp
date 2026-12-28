@@ -706,6 +706,34 @@ TEST(RboSargPropagationTest, SubtreeSafeToDropChecksSetOpBranchDomains) {
     EXPECT_FALSE(check_setop(op, i64_sc, empty_sc));
     EXPECT_FALSE(check_setop(op, i64_sc, i64_sc, date_sc));
   }
+
+  Schema t_sc("t", {Column(ColumnName("t", "id"), ValueType::kInt64)});
+  auto check_agg_drop = [&](AggregationType agg_type, Expression child,
+                            NullHandling null_handling =
+                                NullHandling::kDefault) {
+    cascades::Memo memo;
+    memo.SetTableSchemas({{"t", t_sc}});
+    auto agg_expr = std::make_shared<AggregateExpression>(agg_type, child);
+    agg_expr->SetNullHandling(null_handling);
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(make_scan("t", t_sc));
+    auto node = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {NamedExpression("a", Expression(agg_expr))}},
+        std::move(kids), {"t"});
+    return normalize::LogicalSubtreeSafeToDrop(memo, *node);
+  };
+  const Expression id_col = ColumnValueExp(ColumnName("t", "id"));
+  EXPECT_TRUE(check_agg_drop(AggregationType::kCount, Expression{}));
+  EXPECT_TRUE(check_agg_drop(AggregationType::kAnyValue, id_col));
+  EXPECT_FALSE(check_agg_drop(AggregationType::kAnyValue, Expression{}));
+  EXPECT_FALSE(check_agg_drop(AggregationType::kMin, Expression{}));
+  EXPECT_FALSE(check_agg_drop(AggregationType::kMax, Expression{}));
+  EXPECT_FALSE(check_agg_drop(AggregationType::kAnyValue, id_col,
+                              NullHandling::kIgnore));
+  EXPECT_FALSE(
+      check_agg_drop(AggregationType::kCount, id_col, NullHandling::kRespect));
 }
 
 TEST(RboSargPropagationTest,
@@ -1841,6 +1869,93 @@ TEST(RboSargPropagationTest, LogicalWindowTopKChecksWindowTargetSafeToDrop) {
                     1),
             std::optional<size_t>{1});
   EXPECT_EQ(run_win({{"$win0", safe_rn}}, 0), std::optional<size_t>{0});
+
+  const auto make_framed_fv = [&](WindowFrameUnit unit, WindowFrameBound start,
+                                  WindowFrameBound end,
+                                  bool with_order_by = true) {
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "FIRST_VALUE";
+    wf->args.push_back(ColumnValueExp(ColumnName("t", "id")));
+    wf->partition_by.push_back(ColumnValueExp(ColumnName("t", "g")));
+    if (with_order_by) {
+      wf->order_by.push_back(
+          WindowOrderTerm{.expression = ColumnValueExp(ColumnName("t", "id")),
+                          .ascending = true});
+    }
+    wf->has_frame = true;
+    wf->frame_unit = unit;
+    wf->frame_start = std::move(start);
+    wf->frame_end = std::move(end);
+    return Expression(std::move(wf));
+  };
+  const auto one = []() { return ConstantValueExp(Value(int64_t{1})); };
+  const auto two = []() { return ConstantValueExp(Value(int64_t{2})); };
+  using WFBT = WindowFrameBoundType;
+  using WFU = WindowFrameUnit;
+
+  for (const Expression& bad_frame : {
+           make_framed_fv(WFU::kRows, {WFBT::kUnboundedFollowing, {}},
+                          {WFBT::kUnboundedFollowing, {}}),
+           make_framed_fv(WFU::kRows, {WFBT::kUnboundedPreceding, {}},
+                          {WFBT::kUnboundedPreceding, {}}),
+           make_framed_fv(WFU::kRows, {WFBT::kCurrentRow, {}},
+                          {WFBT::kOffsetPreceding, one()}),
+           make_framed_fv(WFU::kRows, {WFBT::kOffsetFollowing, one()},
+                          {WFBT::kCurrentRow, {}}),
+           make_framed_fv(WFU::kRows, {WFBT::kOffsetFollowing, two()},
+                          {WFBT::kOffsetPreceding, one()}),
+           make_framed_fv(WFU::kGroups, {WFBT::kCurrentRow, {}},
+                          {WFBT::kCurrentRow, {}}, /*with_order_by=*/false),
+           make_framed_fv(WFU::kRows, {WFBT::kOffsetPreceding, {}},
+                          {WFBT::kCurrentRow, {}}),
+           make_framed_fv(WFU::kRows, {WFBT::kCurrentRow, {}},
+                          {WFBT::kOffsetFollowing, {}}),
+       }) {
+    EXPECT_FALSE(
+        run_win({{"$win0", safe_rn}, {"$win1", bad_frame}}, 1).has_value());
+  }
+  EXPECT_EQ(run_win({{"$win0", safe_rn},
+                     {"$win1", make_framed_fv(WFU::kRows,
+                                              {WFBT::kOffsetPreceding, one()},
+                                              {WFBT::kCurrentRow, {}})}},
+                    1),
+            std::optional<size_t>{1});
+
+  const auto make_nav = [&](const std::string& fn,
+                            std::vector<Expression> args) {
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = fn;
+    wf->args = std::move(args);
+    wf->partition_by.push_back(ColumnValueExp(ColumnName("t", "g")));
+    wf->order_by.push_back(
+        WindowOrderTerm{.expression = ColumnValueExp(ColumnName("t", "id")),
+                        .ascending = true});
+    wf->has_frame = true;
+    wf->frame_unit = WFU::kRows;
+    wf->frame_start = {WFBT::kUnboundedPreceding, {}};
+    wf->frame_end = {WFBT::kCurrentRow, {}};
+    return Expression(std::move(wf));
+  };
+  const Expression id_col = ColumnValueExp(ColumnName("t", "id"));
+  for (const Expression& bad_nav : {
+           make_nav("FIRST_VALUE", {}),
+           make_nav("LAST_VALUE", {}),
+           make_nav("FIRST_VALUE", {Expression{}}),
+           make_nav("LAST_VALUE", {Expression{}}),
+           make_nav("FIRST_VALUE", {id_col, id_col}),
+           make_nav("LAST_VALUE", {id_col, id_col}),
+       }) {
+    EXPECT_FALSE(
+        run_win({{"$win0", safe_rn}, {"$win1", bad_nav}}, 1).has_value());
+  }
+  EXPECT_EQ(run_win({{"$win0", safe_rn},
+                     {"$win1", make_nav("FIRST_VALUE", {id_col})}},
+                    1),
+            std::optional<size_t>{1});
+  EXPECT_EQ(
+      run_win({{"$win0", safe_rn}, {"$win1", make_nav("LAST_VALUE", {id_col})}},
+              1),
+      std::optional<size_t>{1});
 }
 
 TEST(RboSargPropagationTest, Stage1bUsesValueContextForThreeValuedJoins) {
