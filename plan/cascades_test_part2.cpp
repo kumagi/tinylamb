@@ -8266,6 +8266,105 @@ TEST(CascadesTest, CrossJoinSkipsUnqualifiedAndOverlappingCandidateKeys) {
   EXPECT_TRUE(m.Get(g_ok).logical_properties.IsUniqueOn({"l.id", "r.id"}));
 }
 
+TEST(CascadesTest, TwoChildJoinsDropUnqualifiedCandidateKeys) {
+  const Schema lsc("l", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("x", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey))});
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  // SELECT l.id AS k FROM l GROUP BY l.id  x  SELECT COUNT(*) AS k FROM r:
+  // `k` is unique on the left only.
+  LogicalProperties keyed;
+  keyed.candidate_keys = {{"k"}, {"l.id"}, {"l.x", "k"}};
+  keyed.nullable_candidate_keys = {{"n"}, {"l.x"}};
+  LogicalProperties one_row;
+  one_row.max_1_row = true;
+  const std::vector<std::string> l_rels{"l"};
+  const std::vector<std::string> r_rels{"r"};
+  const std::vector<std::string> lr_rels{"l", "r"};
+  const auto derive = [&](LogicalOperator op, JoinKind kind, bool keyed_left) {
+    const LogicalChildView keyed_view{
+        .props = &keyed, .relations = keyed_left ? &l_rels : &r_rels};
+    const LogicalChildView one_view{
+        .props = &one_row, .relations = keyed_left ? &r_rels : &l_rels};
+    return DeriveNodeLogicalProperties(
+        m, lr_rels, Expression{},
+        LogicalExpression{.operation = op,
+                          .children = {gl, gr},
+                          .join_type = static_cast<uint8_t>(kind)},
+        keyed_left ? std::vector<LogicalChildView>{keyed_view, one_view}
+                   : std::vector<LogicalChildView>{one_view, keyed_view});
+  };
+  struct Case {
+    LogicalOperator op;
+    JoinKind kind;
+    bool keyed_left;
+  };
+  const std::vector<Case> cases{
+      {LogicalOperator::kCrossJoin, JoinKind::kInner, true},
+      {LogicalOperator::kCrossJoin, JoinKind::kInner, false},
+      {LogicalOperator::kJoin, JoinKind::kInner, true},
+      {LogicalOperator::kJoin, JoinKind::kInner, false},
+      {LogicalOperator::kJoin, JoinKind::kSingle, true},
+      {LogicalOperator::kJoin, JoinKind::kMark, true},
+      {LogicalOperator::kApply, JoinKind::kSingle, true},
+      {LogicalOperator::kApply, JoinKind::kMark, true},
+  };
+
+  for (const Case& c : cases) {
+    const LogicalProperties p = derive(c.op, c.kind, c.keyed_left);
+    const std::string label = std::to_string(static_cast<int>(c.op)) + "/" +
+                              std::to_string(static_cast<int>(c.kind)) + "/" +
+                              std::to_string(c.keyed_left);
+    EXPECT_FALSE(p.IsUniqueOn({"k"})) << label;
+    EXPECT_EQ(p.candidate_keys,
+              (std::vector<std::unordered_set<std::string>>{{"l.id"}}))
+        << label;
+    EXPECT_EQ(p.nullable_candidate_keys,
+              (std::vector<std::unordered_set<std::string>>{{"l.x"}}))
+        << label;
+  }
+
+  // kOuterJoin join_type 0 / 1 = LEFT / RIGHT with the keyed side preserved.
+  for (const bool left : {true, false}) {
+    const LogicalProperties p = derive(
+        LogicalOperator::kOuterJoin, static_cast<JoinKind>(left ? 0 : 1), left);
+    EXPECT_FALSE(p.IsUniqueOn({"k"})) << left;
+    EXPECT_TRUE(p.IsUniqueOn({"l.id"})) << left;
+    EXPECT_EQ(p.candidate_keys.size(), 1U) << left;
+    EXPECT_EQ(p.nullable_candidate_keys.size(), 1U) << left;
+  }
+
+  // The reported shape through the Memo.
+  const GroupId gl_agg = m.EnsureDerivedGroup({"l"}, "agg_l_bare");
+  ASSERT_TRUE(m.AddExpression(
+      gl_agg, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gl},
+                  .target_list = {NamedExpression(
+                      "k", ColumnValueExp(ColumnName("l", "id")))},
+                  .grouping_sets = {ColumnValueExp(ColumnName("l", "id"))}}));
+  const GroupId gr_cnt = m.EnsureDerivedGroup({"r"}, "agg_r_cnt");
+  ASSERT_TRUE(m.AddExpression(
+      gr_cnt, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gr},
+                  .target_list = {NamedExpression(
+                      "k", AggregateExpressionExp(
+                               AggregationType::kCount,
+                               ColumnValueExp(ColumnName("r", "id"))))}}));
+  const GroupId gx = m.EnsureDerivedGroup({"l", "r"}, "x_max1");
+  ASSERT_TRUE(m.AddExpression(
+      gx, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                            .children = {gl_agg, gr_cnt}}));
+  EXPECT_FALSE(m.Get(gx).logical_properties.IsUniqueOn({"k"}));
+}
+
 TEST(CascadesTest, OuterJoinBindsEqAndKeyToSideFdsFailClosed) {
   Column l_b("b", ValueType::kInt64);
   l_b.SetBool(true);

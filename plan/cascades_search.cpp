@@ -2299,6 +2299,19 @@ bool AccumulateLogicalProperties(
     rg::for_each(s.candidate_keys, push_ck);
     rg::for_each(s.nullable_candidate_keys, push_nck);
   };
+  const auto all_qualified = [](const StrSet& key) {
+    return rg::all_of(key, [](const std::string& col) {
+      return col.find('.') != std::string::npos;
+    });
+  };
+  // Two-child joins expose both sides' columns, so a bare key such as {"k"}
+  // could name a non-unique column of the other side; only fully qualified keys
+  // survive.
+  const auto copy_qualified_cks = [&](const LogicalProperties& s) {
+    rg::for_each(rg::views::filter(s.candidate_keys, all_qualified), push_ck);
+    rg::for_each(rg::views::filter(s.nullable_candidate_keys, all_qualified),
+                 push_nck);
+  };
   const auto copy_nn = [&](const LogicalProperties& s) {
     const size_t before = props.not_null_columns.size();
     props.not_null_columns.insert(s.not_null_columns.begin(),
@@ -2329,7 +2342,7 @@ bool AccumulateLogicalProperties(
   };
   const auto emit_key_to_side_fds = [&](const StrSet& det,
                                         const StrVec& target_rels) {
-    if (det.empty() || target_rels.empty()) {
+    if (det.empty() || target_rels.empty() || !all_qualified(det)) {
       return;
     }
     for (const std::string& d : det) {
@@ -3494,7 +3507,7 @@ bool AccumulateLogicalProperties(
           // INNER and LEFT/RIGHT/FULL OUTER can expand an outer row 1:N, so
           // only semi/anti/mark/single preserve left keys and max_1_row.
           if (IsSemiOrAntiJoinKind(jk) || IsMarkOrSingleJoinKind(jk)) {
-            copy_cks(lp);
+            copy_qualified_cks(lp);
             set_flag(props.max_1_row, lp.max_1_row);
           }
           if (jk == JoinKind::kLeftOuter || jk == JoinKind::kFullOuter ||
@@ -3548,18 +3561,13 @@ bool AccumulateLogicalProperties(
       or_bits(props.free_variables, lp.free_variables);
       or_bits(props.free_variables, rp.free_variables);
       if (rp.max_1_row) {
-        copy_cks(lp);
+        copy_qualified_cks(lp);
       }
       if (lp.max_1_row) {
-        copy_cks(rp);
+        copy_qualified_cks(rp);
       }
       if (!rp.max_1_row && !lp.max_1_row) {
         constexpr size_t kMaxCrossJoinCks = 16;
-        const auto all_qualified = [](const StrSet& ck) {
-          return rg::all_of(ck, [](const std::string& col) {
-            return col.find('.') != std::string::npos;
-          });
-        };
         for (const StrSet& lck : lp.candidate_keys) {
           if (lck.empty() || !all_qualified(lck) ||
               props.candidate_keys.size() >= kMaxCrossJoinCks) {
@@ -3664,12 +3672,12 @@ bool AccumulateLogicalProperties(
         // match per outer row.
         if (rp.max_1_row ||
             (!rc.empty() && rp.IsUniqueOn(rc, /*null_rejecting=*/true))) {
-          copy_cks(lp);
+          copy_qualified_cks(lp);
           set_flag(props.max_1_row, lp.max_1_row);
         }
         if (lp.max_1_row ||
             (!lc.empty() && lp.IsUniqueOn(lc, /*null_rejecting=*/true))) {
-          copy_cks(rp);
+          copy_qualified_cks(rp);
           set_flag(props.max_1_row, rp.max_1_row);
         }
       } else if (op == LO::kJoin) {
@@ -3678,7 +3686,7 @@ bool AccumulateLogicalProperties(
         copy_nn(lp);
         copy_consts(lp);
         copy_fds(lp);
-        copy_cks(lp);
+        copy_qualified_cks(lp);
         set_flag(props.max_1_row, lp.max_1_row);
         set_flag(props.min_1_row, lp.min_1_row);
         set_flag(props.is_empty, lp.is_empty);
@@ -3810,7 +3818,7 @@ bool AccumulateLogicalProperties(
               (!null_all_cols.empty() &&
                null_p.IsUniqueOn(null_all_cols, /*null_rejecting=*/false));
           if (at_most_one) {
-            copy_cks(pres_p);
+            copy_qualified_cks(pres_p);
             set_flag(props.max_1_row, pres_p.max_1_row);
             for (const StrSet& ck : pres_p.candidate_keys) {
               emit_key_to_side_fds(ck, null_r);
