@@ -17707,9 +17707,9 @@ TEST(HighProgramTest, R11PreservesOrAndErrorOrdering) {
     ASSERT_FALSE(st.ok());
   }
 
-  // (d) Pure cross-side residual still emits both masks and pre-filters;
-  // q58-like safe_add stays conservative on its own branch until ResolveFnSB
-  // models safe_* as total while still rewriting pure sibling branches.
+  // (d) Pure cross-side residual and total q58-like safe_add residuals (modeled
+  // in ResolveFnSB by ea7973cd6) both emit masks and pre-filters safely, even
+  // when safe_add overflows on a surviving or pre-filtered row.
   {
     const Expression pure_cross =
         or_e(and_e(eq("l.a", 1), eq("r.b", 10)),
@@ -17747,18 +17747,20 @@ TEST(HighProgramTest, R11PreservesOrAndErrorOrdering) {
     const Expression pred =
         or_e(and_e(eq("l.a", 1), eq("r.b", 10)),
              and_e(and_e(eq("l.a", 2), eq("r.b", 20)), safe_or));
-    auto prog = build_join({Row({Value(int64_t{1}), Value(int64_t{5})}),
+    auto prog = build_join({Row({Value(), Value(int64_t{5})}),
+                            Row({Value(int64_t{1}), Value(int64_t{5})}),
                             Row({Value(int64_t{2}), Value(int64_t{10})})},
                            {Row({Value(int64_t{10}), Value(int64_t{1})}),
-                            Row({Value(int64_t{20}), Value(int64_t{9})})},
+                            Row({Value(int64_t{20}), Value(int64_t{9})}),
+                            Row({Value(int64_t{20}), Value(kMaxI)})},
                            JoinKind::kInner, pred);
     ASSERT_SUCCESS(prog.GetStatus());
     EXPECT_NE(prog.Explain().find("lamb:R11=1"), std::string::npos)
         << prog.Explain();
     EXPECT_TRUE(has_label(prog, "DisjunctiveMaskL"));
     EXPECT_TRUE(has_label(prog, "DisjunctiveMaskR"));
-    EXPECT_FALSE(has_label(prog, "DisjunctivePreFilterL"));
-    EXPECT_FALSE(has_label(prog, "DisjunctivePreFilterR"));
+    EXPECT_TRUE(has_label(prog, "DisjunctivePreFilterL"));
+    EXPECT_TRUE(has_label(prog, "DisjunctivePreFilterR"));
     EXPECT_TRUE(has_label(prog, "DisjunctiveUnmask"));
     out.clear();
     ASSERT_SUCCESS(run_exec(std::move(prog), &out));
