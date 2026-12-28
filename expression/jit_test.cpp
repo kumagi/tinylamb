@@ -5182,7 +5182,22 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   ASSERT_EQ(lit_params.size(), 2U) << lit_decl;
   EXPECT_TRUE(HasNoCaptureAttr(lit_params[0])) << lit_decl;
   EXPECT_FALSE(HasNoCaptureAttr(lit_params[1])) << lit_decl;
-  EXPECT_NE(all_pre.find("arena.rewind:"), std::string::npos);
+  bool saw_finish_lane_call = false;
+  for (size_t pos = 0; pos < all_pre.size();) {
+    const size_t nl = all_pre.find('\n', pos);
+    const std::string_view line(
+        all_pre.data() + pos,
+        (nl == std::string::npos ? all_pre.size() : nl) - pos);
+    if (line.find("call ") != std::string_view::npos &&
+        line.find("@TinylambFinishLane(") != std::string_view::npos) {
+      saw_finish_lane_call = true;
+      break;
+    }
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
+  EXPECT_TRUE(saw_finish_lane_call)
+      << "expected unconditional call to @TinylambFinishLane( in pre-opt IR";
 }
 
 TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
