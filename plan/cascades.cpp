@@ -7851,7 +7851,8 @@ LE MakeProj(GroupId c, std::vector<NE> tl, Schema sc = {}) {
 }
 using Bld = RuleBuilder;
 
-bool GroupHasSchemaChangingOp(const Memo& m, GroupId c) {
+bool GroupHasSchemaChangingOp(const Memo& m, GroupId c,
+                              std::string_view expected_rel) {
   std::vector<GroupId> stack{m.FindGroup(c)};
   std::unordered_set<GroupId> visited;
   while (!stack.empty()) {
@@ -7866,26 +7867,32 @@ bool GroupHasSchemaChangingOp(const Memo& m, GroupId c) {
     if (visited.size() > 64) {
       return true;
     }
-    for (const LE& x : m.Get(gid).expressions) {
-      if (OneOf(x.operation, LO::kScan, LO::kEmpty)) {
+    const Group& g = m.Get(gid);
+    if (g.expressions.empty()) {
+      return true;
+    }
+    for (const LE& x : g.expressions) {
+      if (x.operation == LO::kScan) {
+        if (!IdentifierEquals(x.table, expected_rel)) {
+          return true;
+        }
         continue;
       }
       if (OneOf(x.operation, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit,
-                LO::kDistinct, LO::kSample, LO::kCteProducer) &&
+                LO::kDistinct, LO::kSample, LO::kCteProducer, LO::kEmpty) &&
           x.children.size() == 1) {
         stack.push_back(x.children[0]);
       } else if (OneOf(x.operation, LO::kSemiJoin, LO::kAntiJoin) &&
                  x.children.size() == 2) {
-        stack.push_back(x.children[0]);
-      } else if (rule_detail::IsSetOp(x.operation) && !x.children.empty()) {
         stack.push_back(x.children[0]);
       } else if (x.operation == LO::kCteAnchor && x.children.size() >= 2) {
         stack.push_back(x.children[1]);
       } else {
         // Schema-changing operators (kProjection, kAggregation, kWindow,
         // kUnnest, kApply, kCteConsumer, kValues, kDummyScan, kDerivedPlan,
-        // kVectorSearch, kRecursiveCte, joins) or malformed children cannot
-        // safely fall back to `table_schemas[rels[0]]`.
+        // kVectorSearch, kRecursiveCte, set ops, joins) or malformed children
+        // (including 0-child kEmpty or mismatched kScan) cannot safely fall
+        // back to `table_schemas[rels[0]]`.
         return true;
       }
     }
@@ -7904,7 +7911,7 @@ Schema ResolveGroupSchema(const Memo& m, GroupId c) {
   Schema s = it != ex.end() ? it->output_schema : Schema();
   const StrVec& rels = m.Get(c).relations;
   if (s.ColumnCount() == 0 && rels.size() == 1 &&
-      !GroupHasSchemaChangingOp(m, c)) {
+      !GroupHasSchemaChangingOp(m, c, rels[0])) {
     if (const auto si = m.GetTableSchemas().find(rels[0]);
         si != m.GetTableSchemas().end()) {
       s = si->second;
