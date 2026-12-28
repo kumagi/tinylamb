@@ -55,6 +55,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
@@ -14313,11 +14314,11 @@ TEST(PipelineP3bTest, DenseRankLimitKeepsWholePeerGroupsAcrossWorkersAndSpill) {
 TEST(PipelineP3bTest, RankingLimitAdmitsOnlyPrefixClosedRunningAggregates) {
   const Schema schema(
       "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
-  const auto running = [](const std::string& fn,
-                          std::optional<WindowFrameUnit> unit) {
+  const auto running_expr = [](const std::string& fn, Expression arg,
+                               std::optional<WindowFrameUnit> unit) {
     auto call = RankingCall(fn, true);
     call->function = fn;
-    call->args = {ColumnValueExp("v")};
+    call->args = {std::move(arg)};
     if (unit.has_value()) {
       call->has_frame = true;
       call->frame_unit = *unit;
@@ -14326,25 +14327,59 @@ TEST(PipelineP3bTest, RankingLimitAdmitsOnlyPrefixClosedRunningAggregates) {
     }
     return call;
   };
+  const auto running = [&](const std::string& fn,
+                           std::optional<WindowFrameUnit> unit) {
+    return running_expr(fn, ColumnValueExp("v"), unit);
+  };
   auto whole = running("SUM", std::nullopt);
   whole->order_by.clear();
+  auto bad_order = RankingCall("ROW_NUMBER", true);
+  bad_order->order_by[0].expression =
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide, ColumnValueExp("v"));
   const NamedExpression rn{"rn", RankingCall("ROW_NUMBER", true)};
   const NamedExpression rk{"rk", RankingCall("RANK", true)};
   const NamedExpression dr{"dr", RankingCall("DENSE_RANK", true)};
   const NamedExpression rows_sum{"s", running("SUM", WindowFrameUnit::kRows)};
+  const NamedExpression rows_sum_one{
+      "s1", running_expr("SUM", ConstantValueExp(Value(int64_t{1})),
+                         WindowFrameUnit::kRows)};
+  const NamedExpression rows_sum_two{
+      "s2", running_expr("SUM", ConstantValueExp(Value(int64_t{2})),
+                         WindowFrameUnit::kRows)};
+  const NamedExpression rows_sum_div{
+      "sd", running_expr("SUM",
+                         BinaryExpressionExp(
+                             ConstantValueExp(Value(int64_t{1})),
+                             BinaryOperation::kDivide, ColumnValueExp("v")),
+                         WindowFrameUnit::kRows)};
+  const NamedExpression rows_sum_rand{
+      "sr",
+      running_expr("SUM", FunctionCallExp("RAND", {}), WindowFrameUnit::kRows)};
+  const NamedExpression rows_avg{"av", running("AVG", WindowFrameUnit::kRows)};
+  const NamedExpression rows_min{"mn", running("MIN", WindowFrameUnit::kRows)};
   const NamedExpression peer_count{"c", running("COUNT", std::nullopt)};
   const NamedExpression range_max{"m", running("MAX", WindowFrameUnit::kRange)};
   const NamedExpression lead{"l", running("LEAD", std::nullopt)};
   const NamedExpression whole_sum{"w", whole};
+  const NamedExpression rn_bad_order{"rb", std::move(bad_order)};
   using Outs = std::vector<NamedExpression>;
 
-  EXPECT_TRUE(HighRankingLimit::Supports(Outs{rn, rows_sum}, 0, 3));
+  EXPECT_TRUE(HighRankingLimit::Supports(Outs{rn, rows_min}, 0, 3));
+  EXPECT_TRUE(HighRankingLimit::Supports(Outs{rn, rows_sum_one}, 0, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum}, 0, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum_two}, 0, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum_div}, 0, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum_rand}, 0, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_avg}, 0, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn_bad_order}, 0, 0));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn_bad_order}, 0, 3));
   EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, peer_count}, 0, 3));
   EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, range_max}, 0, 3));
   EXPECT_TRUE(
       HighRankingLimit::Supports(Outs{rk, peer_count, range_max}, 0, 3));
   EXPECT_TRUE(HighRankingLimit::Supports(Outs{rn, dr, peer_count}, 1, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum}, 1, 3));
+  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_min}, 1, 3));
   EXPECT_FALSE(HighRankingLimit::Supports(Outs{rk, lead}, 0, 3));
   EXPECT_FALSE(HighRankingLimit::Supports(Outs{rk, whole_sum}, 0, 3));
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -14357,7 +14392,8 @@ TEST(PipelineP3bTest, RankingLimitAdmitsOnlyPrefixClosedRunningAggregates) {
     const Schema output(
         "w", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
               Column("r", ValueType::kInt64), Column("a", ValueType::kInt64)});
-    const Outs outs = dense_limit ? Outs{dr, peer_count} : Outs{rn, rows_sum};
+    const Outs outs =
+        dense_limit ? Outs{dr, peer_count} : Outs{rn, rows_sum_one};
     PipelineContext ctx(&ro, QueryMemoryGrant(), 1);
     OocWindowSink sink(schema, output, outs, false, true, 1U << 20);
     ASSERT_TRUE(sink.TryEnableRankingLimit(0, dense_limit ? 2 : 3));
@@ -14382,14 +14418,14 @@ TEST(PipelineP3bTest, RankingLimitAdmitsOnlyPrefixClosedRunningAggregates) {
       EXPECT_EQ(rows[1][3].AsInt64(), 2);
       EXPECT_EQ(rows[2][3].AsInt64(), 3);
     } else {
-      // Ascending 1, 1, 2: running sums 1, 2, 4.
+      // Ascending 1, 1, 2: running SUM(1) yields 1, 2, 3.
       ASSERT_EQ(rows.size(), 3U);
       for (size_t i = 0; i < 3; ++i) {
         EXPECT_EQ(rows[i][2].AsInt64(), static_cast<int64_t>(i) + 1);
       }
       EXPECT_EQ(rows[0][3].AsInt64(), 1);
       EXPECT_EQ(rows[1][3].AsInt64(), 2);
-      EXPECT_EQ(rows[2][3].AsInt64(), 4);
+      EXPECT_EQ(rows[2][3].AsInt64(), 3);
     }
   }
   ASSERT_SUCCESS(ro.Abort());

@@ -1252,4 +1252,123 @@ TEST_F(AggSmallCov, PercentileDiscUsesGoogleSqlCumeDistRank) {
   EXPECT_EQ(respect_nulls_res[0][0], Value("a"));
 }
 
+TEST_F(AggSmallCov, WindowTopKPreservesErrorsAndBoundsSafeRunningCalls) {
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "CREATE TABLE wt_t (id INT64, g INT64, b INT64);")
+                     .GetStatus());
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "INSERT INTO wt_t VALUES (1, 1, 1), (2, 1, 0);")
+                     .GetStatus());
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "CREATE TABLE wt_ovf (id INT64, g INT64, v INT64);")
+                     .GetStatus());
+  ASSERT_SUCCESS(
+      TryRunSql(
+          engine_.get(), context_.get(),
+          "INSERT INTO wt_ovf VALUES (1, 1, 1), (2, 1, 9223372036854775807);")
+          .GetStatus());
+
+  auto explain_text = [&](const std::string& sql) {
+    auto res = TryRunSql(engine_.get(), context_.get(), "EXPLAIN " + sql);
+    if (!res.HasValue()) return std::string();
+    std::string out;
+    for (const Row& r : res.Value()) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  const std::string div_sql =
+      "SELECT id, rn, s FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         SUM(1 / b) OVER (PARTITION BY g ORDER BY id "
+      "                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS s "
+      "  FROM wt_t"
+      ") WHERE rn <= 1;";
+  auto div_res = TryRunSql(engine_.get(), context_.get(), div_sql);
+  EXPECT_FALSE(div_res.HasValue());
+  EXPECT_NE(div_res.GetStatus().GetMessage().find("division by zero"),
+            std::string::npos)
+      << div_res.GetStatus().GetMessage();
+  EXPECT_EQ(explain_text(div_sql).find("ranking_limit("), std::string::npos)
+      << explain_text(div_sql);
+
+  auto div_zero_k = TryRunSql(
+      engine_.get(), context_.get(),
+      "SELECT id, rn, s FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         SUM(1 / b) OVER (PARTITION BY g ORDER BY id "
+      "                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS s "
+      "  FROM wt_t"
+      ") WHERE rn <= 0;");
+  EXPECT_FALSE(div_zero_k.HasValue());
+
+  const std::string ovf_sql =
+      "SELECT id, rn, s FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         SUM(v) OVER (PARTITION BY g ORDER BY id "
+      "                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS s "
+      "  FROM wt_ovf"
+      ") WHERE rn <= 1;";
+  auto ovf_res = TryRunSql(engine_.get(), context_.get(), ovf_sql);
+  EXPECT_FALSE(ovf_res.HasValue());
+  EXPECT_EQ(explain_text(ovf_sql).find("ranking_limit("), std::string::npos)
+      << explain_text(ovf_sql);
+
+  const std::string safe_sum1 =
+      "SELECT id, rn, s FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         SUM(1) OVER (PARTITION BY g ORDER BY id "
+      "                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS s "
+      "  FROM wt_t"
+      ") WHERE rn <= 1;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, sum1_rows,
+                        TryRunSql(engine_.get(), context_.get(), safe_sum1));
+  ASSERT_EQ(sum1_rows.size(), 1U);
+  EXPECT_EQ(sum1_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(sum1_rows[0][1], Value(int64_t{1}));
+  EXPECT_EQ(sum1_rows[0][2], Value(int64_t{1}));
+  EXPECT_NE(explain_text(safe_sum1).find("ranking_limit(slot=0,limit=1)"),
+            std::string::npos)
+      << explain_text(safe_sum1);
+
+  const std::string safe_cnt =
+      "SELECT id, rn, c FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         COUNT(*) OVER (PARTITION BY g ORDER BY id "
+      "                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS c "
+      "  FROM wt_t"
+      ") WHERE rn <= 1;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, cnt_rows,
+                        TryRunSql(engine_.get(), context_.get(), safe_cnt));
+  ASSERT_EQ(cnt_rows.size(), 1U);
+  EXPECT_EQ(cnt_rows[0][2], Value(int64_t{1}));
+  EXPECT_NE(explain_text(safe_cnt).find("ranking_limit(slot=0,limit=1)"),
+            std::string::npos)
+      << explain_text(safe_cnt);
+
+  const std::string safe_rn =
+      "SELECT id, rn FROM ("
+      "  SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn "
+      "  FROM wt_t"
+      ") WHERE rn <= 1;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rn_rows,
+                        TryRunSql(engine_.get(), context_.get(), safe_rn));
+  ASSERT_EQ(rn_rows.size(), 1U);
+  EXPECT_NE(explain_text(safe_rn).find("ranking_limit(slot=0,limit=1)"),
+            std::string::npos)
+      << explain_text(safe_rn);
+}
+
 }  // namespace tinylamb

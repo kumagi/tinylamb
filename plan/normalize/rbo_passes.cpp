@@ -9735,6 +9735,18 @@ std::optional<size_t> TryNonNegInt64Const(const Expr& e) {
              : std::nullopt;
 }
 
+// Signed INT64 constants in {-1, 0, 1}: SUM(c) is bounded by row count (the
+// same 64-bit invariant as COUNT(*)) and can neither overflow nor fail type
+// checks, regardless of input schema.
+bool IsUnitSignedInt64Const(const Expr& e) {
+  if (!rd::IsConst(e) || ContainsParameterSlot(e)) {
+    return false;
+  }
+  const Value& v = rd::ValOf(e);
+  return !v.IsNull() && v.type == VT::kInt64 && !v.IsUnsigned() &&
+         v.value.int_value >= -1 && v.value.int_value <= 1;
+}
+
 Str WindowSpecSig(const WindowFunctionCallExpression& call) {
   Str sig = std::to_string(call.partition_by.size()) + ":";
   for (const Expr& k : call.partition_by) {
@@ -9973,6 +9985,8 @@ bool WindowTargetSafeToDrop(const Memo& m, const NE& t) {
                 "CUME_DIST", "COUNT", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE",
                 "ANY_VALUE", "LOGICAL_AND", "LOGICAL_OR", "BIT_AND", "BIT_OR",
                 "BIT_XOR") ||
+      (fn == "SUM" && call.args.size() == 1 &&
+       IsUnitSignedInt64Const(call.args[0])) ||
       (lead_lag && (call.args.size() == 1 ||
                     (call.args.size() >= 2 && call.args.size() <= 3 &&
                      TryNonNegInt64Const(call.args[1]).has_value())));
@@ -10562,18 +10576,21 @@ size_t SimplifyWindowsRec(const Memo& m,
                 const bool all_compat =
                     rg::all_of(win_node.expr.target_list, [&](const NE& other) {
                       if (!other.expression ||
-                          other.expression->Type() != TT::kWindowFunctionExp) {
+                          other.expression->Type() != TT::kWindowFunctionExp ||
+                          !WindowTargetSafeToDrop(m, other)) {
                         return false;
                       }
                       const auto& oc =
                           other.expression->AsWindowFunctionCallExpression();
-                      if (WindowPartitionOrderKey(oc) != expected_key) {
+                      if (WindowPartitionOrderKey(oc) != expected_key ||
+                          oc.exclusion != WindowFrameExclusion::kNone) {
                         return false;
                       }
                       const Str ofn = AsciiToUpper(oc.function);
                       if (rd::OneOf(SV(ofn), "ROW_NUMBER", "RANK",
                                     "DENSE_RANK")) {
                         return (ofn == "ROW_NUMBER" || !oc.order_by.empty()) &&
+                               oc.args.empty() && !oc.has_frame &&
                                oc.where_filter == nullptr && !oc.distinct &&
                                !oc.ignore_nulls;
                       }

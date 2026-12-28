@@ -1715,5 +1715,131 @@ TEST(RboSargPropagationTest, Stage1bPredRulesSkipsDnfExpansionAndFactoring) {
       << sarg_out->ToString();
 }
 
+TEST(RboSargPropagationTest, LogicalWindowTopKChecksWindowTargetSafeToDrop) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+
+  Schema tsc("t", {Column(ColumnName("t", "id"), ValueType::kInt64),
+                   Column(ColumnName("t", "g"), ValueType::kInt64),
+                   Column(ColumnName("t", "b"), ValueType::kInt64)});
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"t", tsc}});
+
+  normalize::RboOptions win_only;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "simplify_and_schedule_windows") {
+      win_only.disabled_passes.insert(name);
+    }
+  }
+
+  const auto make_rn = [&](Expression part_expr, Expression ord_expr) {
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "ROW_NUMBER";
+    if (part_expr) {
+      wf->partition_by.push_back(std::move(part_expr));
+    }
+    wf->order_by.push_back(
+        WindowOrderTerm{.expression = std::move(ord_expr), .ascending = true});
+    return wf;
+  };
+  const auto make_rows_agg =
+      [&](const std::string& fn, std::vector<Expression> args,
+          WindowFrameExclusion excl = WindowFrameExclusion::kNone) {
+        auto wf = make_rn(ColumnValueExp(ColumnName("t", "g")),
+                          ColumnValueExp(ColumnName("t", "id")));
+        wf->function = fn;
+        wf->args = std::move(args);
+        wf->has_frame = true;
+        wf->frame_unit = WindowFrameUnit::kRows;
+        wf->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+        wf->frame_end.type = WindowFrameBoundType::kCurrentRow;
+        wf->exclusion = excl;
+        return Expression(std::move(wf));
+      };
+  const auto div_one_b = []() {
+    return BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                               ColumnValueExp(ColumnName("t", "b")));
+  };
+  const auto run_win = [&](std::vector<NamedExpression> targets,
+                           int64_t bound) {
+    auto scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t"});
+    auto win = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kWindow, .target_list = std::move(targets)},
+        std::move(scan));
+    auto sel = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("", "$win0")), BO::kLessThanEquals,
+               ConstantValueExp(Value(bound)))},
+        std::move(win));
+    normalize::LogicalTree tree{.root = std::move(sel), .context_memo = &memo};
+    EXPECT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+    return tree.root->kids[0]->expr.ranking_limit;
+  };
+
+  const Expression safe_rn = make_rn(ColumnValueExp(ColumnName("t", "g")),
+                                     ColumnValueExp(ColumnName("t", "id")));
+
+  EXPECT_FALSE(run_win({{"$win0", safe_rn},
+                        {"$win1", make_rows_agg("SUM", {div_one_b()})}},
+                       1)
+                   .has_value());
+  EXPECT_FALSE(
+      run_win({{"$win0", safe_rn},
+               {"$win1",
+                make_rows_agg("SUM", {ColumnValueExp(ColumnName("t", "b"))})}},
+              1)
+          .has_value());
+  EXPECT_FALSE(
+      run_win({{"$win0", safe_rn},
+               {"$win1",
+                make_rows_agg("SUM", {ConstantValueExp(Value(int64_t{10}))})}},
+              1)
+          .has_value());
+  EXPECT_FALSE(
+      run_win({{"$win0", safe_rn},
+               {"$win1",
+                make_rows_agg("AVG", {ColumnValueExp(ColumnName("t", "b"))})}},
+              1)
+          .has_value());
+  EXPECT_FALSE(run_win({{"$win0", safe_rn},
+                        {"$win1", make_rows_agg("COUNT", {div_one_b()})}},
+                       1)
+                   .has_value());
+  EXPECT_FALSE(run_win({{"$win0", safe_rn},
+                        {"$win1", make_rows_agg(
+                                      "COUNT", {FunctionCallExp("RAND", {})})}},
+                       1)
+                   .has_value());
+  EXPECT_FALSE(run_win({{"$win0", safe_rn},
+                        {"$win1", make_rows_agg("COUNT", {ColumnValueExp("*")},
+                                                WindowFrameExclusion::kTies)}},
+                       1)
+                   .has_value());
+  EXPECT_FALSE(run_win({{"$win0", make_rn(ColumnValueExp(ColumnName("t", "g")),
+                                          div_one_b())}},
+                       0)
+                   .has_value());
+  EXPECT_FALSE(
+      run_win({{"$win0",
+                make_rn(div_one_b(), ColumnValueExp(ColumnName("t", "id")))}},
+              1)
+          .has_value());
+
+  EXPECT_EQ(
+      run_win({{"$win0", safe_rn},
+               {"$win1",
+                make_rows_agg("SUM", {ConstantValueExp(Value(int64_t{1}))})}},
+              1),
+      std::optional<size_t>{1});
+  EXPECT_EQ(run_win({{"$win0", safe_rn},
+                     {"$win1", make_rows_agg("COUNT", {ColumnValueExp("*")})}},
+                    1),
+            std::optional<size_t>{1});
+  EXPECT_EQ(run_win({{"$win0", safe_rn}}, 0), std::optional<size_t>{0});
+}
+
 }  // namespace
 }  // namespace tinylamb

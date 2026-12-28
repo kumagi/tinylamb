@@ -55,6 +55,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/rewrite.hpp"
 #include "expression/tier_c0.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
@@ -8233,6 +8234,20 @@ bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
   if (!IsRankingWindowFunction(limiting.function)) {
     return false;
   }
+  const auto is_safe_expr = [](const Expression& expr) {
+    if (!expr) return true;
+    const EffectSummary eff = SummarizeEffects(expr);
+    return eff.IsPure() && !eff.may_throw && !eff.has_param_slot;
+  };
+  const auto is_unit_signed_int64_const = [](const Expression& expr) {
+    if (!expr || expr->Type() != TypeTag::kConstantValue ||
+        SummarizeEffects(expr).has_param_slot) {
+      return false;
+    }
+    const Value& v = expr->AsConstantValue().GetValue();
+    return !v.IsNull() && v.type == VT::kInt64 && !v.IsUnsigned() &&
+           v.value.int_value >= -1 && v.value.int_value <= 1;
+  };
   // ROW_NUMBER may cut a peer group; RANK and DENSE_RANK keep it whole.
   const bool keeps_peers = limiting.function != "ROW_NUMBER";
   const std::string expected_key =
@@ -8243,11 +8258,19 @@ bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
       return false;
     }
     const auto& call = expr->AsWindowFunctionCallExpression();
-    if (WindowOrderTermsKey(call.partition_by, call.order_by) != expected_key) {
+    if (WindowOrderTermsKey(call.partition_by, call.order_by) != expected_key ||
+        !call.inner_order_by.empty() || call.inner_limit.has_value() ||
+        call.exclusion != WFE::kNone || !is_safe_expr(call.where_filter) ||
+        !std::ranges::all_of(call.args, is_safe_expr) ||
+        !std::ranges::all_of(call.partition_by, is_safe_expr) ||
+        !std::ranges::all_of(call.order_by, [&](const WindowOrderTerm& term) {
+          return is_safe_expr(term.expression);
+        })) {
       return false;
     }
     if (IsRankingWindowFunction(call.function)) {
       if ((call.function != "ROW_NUMBER" && call.order_by.empty()) ||
+          !call.args.empty() || call.has_frame ||
           call.where_filter != nullptr || call.distinct || call.ignore_nulls) {
         return false;
       }
@@ -8256,6 +8279,19 @@ bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
     const RunningFrame frame = ClassifyRunningAggregate(call);
     if (frame == RunningFrame::kNone ||
         (frame == RunningFrame::kPeers && !keeps_peers)) {
+      return false;
+    }
+    // Without schema/range proofs, SUM/AVG can overflow (INT64/UINT64/NUMERIC)
+    // or fail numeric type checks on truncated rows. Stay aligned with
+    // WindowTargetSafeToDrop: admit COUNT, MIN, MAX, and SUM of unit INT64
+    // literals {-1, 0, 1}.
+    const std::string_view fn = call.function;
+    const bool safe_agg =
+        (fn == "COUNT" && call.args.size() <= 1) ||
+        ((fn == "MIN" || fn == "MAX") && call.args.size() == 1) ||
+        (fn == "SUM" && call.args.size() == 1 &&
+         is_unit_signed_int64_const(call.args[0]));
+    if (!safe_agg) {
       return false;
     }
   }
