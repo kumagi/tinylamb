@@ -702,9 +702,11 @@ class Memo {
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
   plan_ir::ColumnRegistry column_registry_;
-  // Owning group per case-folded bare output alias defined by a kAggregation,
-  // kProjection, or kWindow; set to `kInvalidGroup` once two distinct groups
-  // claim the same alias so its `column_registry_` lookup stays ambiguous.
+  // Owning group per case-folded bare output alias an operator defines itself
+  // (projected / aggregated / window targets, unnest, mark, and sample-weight
+  // columns, and unqualified VALUES / derived / set-operation columns); set to
+  // `kInvalidGroup` once two distinct groups claim the same alias so its
+  // `column_registry_` lookup stays ambiguous.
   std::unordered_map<std::string, GroupId> synthetic_alias_owner_;
   // Groups whose properties an alias collision made stale, re-derived when the
   // outermost DeriveLogicalProperties() finishes.
