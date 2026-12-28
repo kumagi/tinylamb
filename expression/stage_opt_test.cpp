@@ -4419,5 +4419,346 @@ TEST(StageOptTest, BcHelpersStringSliceAndInWithNullsParityAcrossTiers) {
   }
 }
 
+TEST(StageOptTest, E21DoubleRangeIeee754AndKnownBitsAndNoLaundering) {
+  using MO = LambScalar::MaskOp;
+  using SF = ScalarFunctionId;
+
+  // 1. Overflow (DBL_MAX * 2.0), 0/0, NaN, and -0.0 preservation.
+  const double dbl_max = std::numeric_limits<double>::max();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const LambScalar ovf_mul{
+      {{Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kMultiply, VT::kDouble}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(dbl_max), std::bit_cast<int64_t>(2.0)},
+  };
+  const LambScalar zero_div_zero{
+      {{Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kDivide, VT::kDouble}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(0.0), std::bit_cast<int64_t>(-0.0)},
+  };
+  const LambScalar nan_add{
+      {{Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(qnan), std::bit_cast<int64_t>(1.0)},
+  };
+  const LambScalar inf_neg{
+      {{Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kUnary, 0, 0, {}, VT::kDouble, UnaryOperation::kMinus}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(inf)},
+  };
+  const LambScalar neg_zero_abs{
+      {{Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kDouble, {}, SF::kAbs, 1}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(-0.0)},
+  };
+  const auto r_ovf = AnalyzeLambScalar(ovf_mul);
+  const auto r_zdz = AnalyzeLambScalar(zero_div_zero);
+  const auto r_nan = AnalyzeLambScalar(nan_add);
+  const auto r_inf = AnalyzeLambScalar(inf_neg);
+  const auto r_nz_abs = AnalyzeLambScalar(neg_zero_abs);
+
+  EXPECT_FALSE(r_ovf.facts[2].double_range.IsFiniteNoNan());
+  EXPECT_TRUE(r_ovf.facts[2].double_range.may_be_nan);
+  EXPECT_EQ(r_ovf.facts[2].unchecked, FactStrength::kNone);
+  EXPECT_FALSE(r_zdz.facts[2].double_range.IsFiniteNoNan());
+  EXPECT_TRUE(r_zdz.facts[2].double_range.may_be_nan);
+  EXPECT_EQ(r_zdz.facts[2].unchecked, FactStrength::kNone);
+  EXPECT_FALSE(r_nan.facts[2].double_range.IsFiniteNoNan());
+  EXPECT_TRUE(r_nan.facts[2].double_range.may_be_nan);
+  EXPECT_EQ(r_nan.facts[2].unchecked, FactStrength::kNone);
+  EXPECT_FALSE(r_inf.facts[1].double_range.IsFiniteNoNan());
+  EXPECT_EQ(r_inf.facts[1].double_range.lo, -inf);
+  EXPECT_EQ(r_inf.facts[1].double_range.hi, -inf);
+  EXPECT_FALSE(std::signbit(r_nz_abs.facts[1].double_range.lo));
+  EXPECT_TRUE(r_nz_abs.facts[1].double_range.IsFiniteNoNan());
+
+  // 2. Path-sensitive DoubleRange narrowing: kIsTrue(x >= 0.0) widens lo to
+  //    -0.0 and proves sqrt(x) unchecked (even on nullable x!); kIsNotTrue
+  //    MUST keep may_be_nan=true because NaN takes the ELSE branch.
+  const LambScalar if_ge0_sqrt{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kGreaterThanEquals},
+       Inst::MakeMask(MO::kIsTrue, 2),
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kDouble, {}, SF::kSqrt, 1},
+       Inst::MakeMask(MO::kIsNotTrue, 2),
+       {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble},
+       {Kind::kSelect, 2, 0, {}, VT::kDouble}},
+      {},
+      {0, 0, 0, 0, 4, 0, 6, 0},
+      {4, 6},
+      {std::bit_cast<int64_t>(0.0)},
+  };
+  ASSERT_TRUE(if_ge0_sqrt.Valid());
+  const auto r_ge0 = AnalyzeLambScalar(if_ge0_sqrt);
+  EXPECT_EQ(r_ge0.facts[4].unchecked, FactStrength::kProven);
+  EXPECT_EQ(r_ge0.facts[4].null_state, NullState::kNotNull);
+  EXPECT_TRUE(std::signbit(r_ge0.facts[4].double_range.lo));
+  EXPECT_EQ(r_ge0.facts[4].double_range.hi, inf);
+  EXPECT_FALSE(r_ge0.facts[4].double_range.may_be_nan);
+  EXPECT_EQ(r_ge0.facts[6].unchecked, FactStrength::kNone);
+  EXPECT_TRUE(r_ge0.facts[6].double_range.may_be_nan);
+  EXPECT_EQ(r_ge0.facts[0].null_state, NullState::kMayNull);
+
+  // 3. Bounded ZoneMap x in [-10.0, 10.0] narrowed by kIsTrue(x >= 1.0) stays
+  //    kGuarded (never laundered to kProven) and flows into unchecked_guarded.
+  //    Also verify x > -Inf && x < +Inf proves finite no-NaN (kProven), and
+  //    NOT ISNAN(x) && NOT ISINF(x) proves finite no-NaN (kProven).
+  const LambScalar between_add{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kGreaterThanEquals},
+       Inst::MakeMask(MO::kIsTrue, 2),
+       {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble},
+       {Kind::kSelect, 2, 0, {}, VT::kDouble}},
+      {},
+      {0, 0, 0, 0, 4, 0},
+      {4, 1},
+      {std::bit_cast<int64_t>(1.0)},
+  };
+  ASSERT_TRUE(between_add.Valid());
+  ZoneMap zm_d;
+  zm_d.AddDoubleRange(-10.0, 10.0, /*has_bounds=*/true, /*saw_nan=*/false, 8);
+  const Guard<const ZoneMap*> g_d[] = {Guard<const ZoneMap*>{&zm_d}};
+  const auto r_zm_n = AnalyzeLambScalar(between_add, {}, {.zone_maps = g_d});
+  EXPECT_EQ(r_zm_n.facts[4].double_range.lo, 2.0);
+  EXPECT_EQ(r_zm_n.facts[4].double_range.hi, 11.0);
+  EXPECT_TRUE(r_zm_n.facts[4].double_range.IsFiniteNoNan());
+  EXPECT_EQ(r_zm_n.facts[4].range_strength, FactStrength::kGuarded);
+  EXPECT_EQ(r_zm_n.facts[4].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(r_zm_n.stats.unchecked_guarded, 1U);
+  EXPECT_EQ(r_zm_n.stats.unchecked_proven, 0U);
+
+  const LambScalar finite_pair{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},
+       Inst::MakeMask(MO::kIsTrue, 3),
+       {Kind::kBinary, 0, 2, Op::kLessThan},
+       Inst::MakeMask(MO::kIsTrue, 5),
+       {Kind::kBinary, 0, 0, Op::kAdd, VT::kDouble},
+       {Kind::kImm, 2, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 8, Op::kAdd, VT::kDouble},
+       {Kind::kBinary, 7, 9, Op::kAdd, VT::kDouble},
+       {Kind::kSelect, 5, 0, {}, VT::kDouble},
+       {Kind::kSelect, 3, 2, {}, VT::kDouble}},
+      {},
+      {0, 0, 0, 0, 0, 5, 5, 7, 0, 7, 7, 5, 0},
+      {10, 8, 11, 8},
+      {std::bit_cast<int64_t>(-inf), std::bit_cast<int64_t>(inf),
+       std::bit_cast<int64_t>(0.0)},
+  };
+  ASSERT_TRUE(finite_pair.Valid());
+  const auto r_fp = AnalyzeLambScalar(finite_pair);
+  EXPECT_FALSE(r_fp.facts[7].double_range.IsFiniteNoNan());
+  EXPECT_EQ(r_fp.facts[7].unchecked, FactStrength::kNone);
+  EXPECT_TRUE(r_fp.facts[9].double_range.IsFiniteNoNan());
+  EXPECT_EQ(r_fp.facts[9].unchecked, FactStrength::kProven);
+
+  // x == x and NOT (x != x) prove non-NaN (still possibly +/-Inf);
+  // x == 0.0 widens to [-0.0, +0.0] to preserve signed zero.
+  const LambScalar self_eq{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 0, Op::kEquals},
+       Inst::MakeMask(MO::kIsTrue, 1),
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kUnary, 0, 0, {}, VT::kDouble, UnaryOperation::kMinus},
+       {Kind::kSelect, 1, 0, {}, VT::kDouble}},
+      {},
+      {0, 0, 0, 0, 3, 0},
+      {4, 3},
+      {std::bit_cast<int64_t>(0.0)},
+  };
+  const LambScalar not_self_ne{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 0, Op::kNotEquals},
+       Inst::MakeMask(MO::kIsNotTrue, 1),
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kUnary, 0, 0, {}, VT::kDouble, UnaryOperation::kMinus},
+       {Kind::kSelect, 1, 0, {}, VT::kDouble}},
+      {},
+      {0, 0, 0, 0, 3, 0},
+      {3, 4},
+      {std::bit_cast<int64_t>(0.0)},
+  };
+  const LambScalar eq_zero{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kEquals},
+       Inst::MakeMask(MO::kIsTrue, 2),
+       {Kind::kUnary, 0, 0, {}, VT::kDouble, UnaryOperation::kMinus},
+       {Kind::kSelect, 2, 0, {}, VT::kDouble}},
+      {},
+      {0, 0, 0, 0, 4, 0},
+      {4, 1},
+      {std::bit_cast<int64_t>(0.0)},
+  };
+  ASSERT_TRUE(self_eq.Valid());
+  ASSERT_TRUE(not_self_ne.Valid());
+  ASSERT_TRUE(eq_zero.Valid());
+  const auto r_seq = AnalyzeLambScalar(self_eq);
+  const auto r_nsn = AnalyzeLambScalar(not_self_ne);
+  const auto r_eqz = AnalyzeLambScalar(eq_zero);
+  EXPECT_FALSE(r_seq.facts[4].double_range.may_be_nan);
+  EXPECT_FALSE(r_seq.facts[4].double_range.IsFiniteNoNan());
+  EXPECT_FALSE(r_nsn.facts[4].double_range.may_be_nan);
+  EXPECT_FALSE(r_nsn.facts[4].double_range.IsFiniteNoNan());
+  EXPECT_TRUE(r_eqz.facts[4].double_range.IsFiniteNoNan());
+  EXPECT_TRUE(std::signbit(r_eqz.facts[4].double_range.lo));
+  EXPECT_FALSE(std::signbit(r_eqz.facts[4].double_range.hi));
+
+  const LambScalar tight_pair{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kGreaterThanEquals},
+       Inst::MakeMask(MO::kIsTrue, 3),
+       {Kind::kBinary, 0, 2, Op::kLessThanEquals},
+       Inst::MakeMask(MO::kIsTrue, 5),
+       {Kind::kBinary, 0, 0, Op::kAdd, VT::kDouble},
+       {Kind::kSelect, 5, 0, {}, VT::kDouble},
+       {Kind::kSelect, 3, 2, {}, VT::kDouble}},
+      {},
+      {0, 0, 0, 0, 0, 5, 5, 7, 5, 0},
+      {7, 1, 8, 1},
+      {std::bit_cast<int64_t>(-10.0), std::bit_cast<int64_t>(10.0)},
+  };
+  ASSERT_TRUE(tight_pair.Valid());
+  const auto r_tp = AnalyzeLambScalar(tight_pair);
+  EXPECT_TRUE(r_tp.facts[7].double_range.IsFiniteNoNan());
+  EXPECT_EQ(r_tp.facts[7].double_range.lo, -20.0);
+  EXPECT_EQ(r_tp.facts[7].double_range.hi, 20.0);
+  EXPECT_EQ(r_tp.facts[7].range_strength, FactStrength::kProven);
+  EXPECT_EQ(r_tp.facts[7].unchecked, FactStrength::kProven);
+  EXPECT_GE(r_tp.stats.unchecked_proven, 1U);
+
+  const LambScalar not_nan_inf{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kIsNan, 1},
+       {Kind::kUnary, 1, 0, {}, VT::kInt64, UnaryOperation::kNot},
+       Inst::MakeMask(MO::kIsTrue, 2),
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kIsInf, 1},
+       {Kind::kUnary, 4, 0, {}, VT::kInt64, UnaryOperation::kNot},
+       Inst::MakeMask(MO::kIsTrue, 5),
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kDouble, {}, SF::kFloor, 1},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 7, 8, Op::kAdd, VT::kDouble},
+       {Kind::kSelect, 5, 0, {}, VT::kDouble},
+       {Kind::kSelect, 2, 2, {}, VT::kDouble}},
+      {},
+      {0, 0, 0, 0, 4, 4, 4, 7, 0, 7, 4, 0},
+      {9, 8, 10, 8},
+      {std::bit_cast<int64_t>(0.0)},
+  };
+  ASSERT_TRUE(not_nan_inf.Valid());
+  const auto r_nni = AnalyzeLambScalar(not_nan_inf);
+  EXPECT_TRUE(r_nni.facts[7].double_range.IsFiniteNoNan());
+  EXPECT_EQ(r_nni.facts[9].unchecked, FactStrength::kProven);
+
+  // 4. Bounded INT64 -> DOUBLE cast and ceil/trunc/round -0.0 preservation.
+  const LambScalar int_to_dbl{
+      {{Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kCast, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 1, 2, Op::kAdd, VT::kDouble}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(0.5)},
+  };
+  ZoneMap zm_i;
+  zm_i.AddIntRange(0, 100, 4);
+  const Guard<const ZoneMap*> g_i[] = {Guard<const ZoneMap*>{&zm_i}};
+  const auto r_i2d = AnalyzeLambScalar(int_to_dbl, {}, {.zone_maps = g_i});
+  EXPECT_EQ(r_i2d.facts[1].double_range.lo, 0.0);
+  EXPECT_EQ(r_i2d.facts[1].double_range.hi, 100.0);
+  EXPECT_EQ(r_i2d.facts[1].range_strength, FactStrength::kGuarded);
+  EXPECT_EQ(r_i2d.facts[3].unchecked, FactStrength::kGuarded);
+
+  const LambScalar ceil_neg_zero{
+      {{Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kDouble, {}, SF::kCeil, 1}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(-0.5)},
+  };
+  const auto r_cnz = AnalyzeLambScalar(ceil_neg_zero);
+  EXPECT_EQ(r_cnz.facts[1].double_range.lo, 0.0);
+  EXPECT_TRUE(std::signbit(r_cnz.facts[1].double_range.lo));
+  EXPECT_TRUE(r_cnz.facts[1].double_range.IsFiniteNoNan());
+
+  // 5. KnownBits through Add/Sub/Mul and singleton kFrameSlot shift.
+  const LambScalar kb_arith{
+      {{Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kImm, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 1, Op::kMultiply},
+       {Kind::kImm, 1, 0, {}, VT::kInt64},
+       {Kind::kBinary, 2, 3, Op::kAdd},
+       {Kind::kImm, 2, 0, {}, VT::kInt64},
+       {Kind::kBinary, 4, 5, Op::kSubtract},
+       {Kind::kImm, 3, 0, {}, VT::kInt64},
+       {Kind::kCallBuiltin, 6, 7, {}, VT::kInt64, {}, SF::kInternalBitAnd, 2}},
+      {},
+      {},
+      {},
+      {4, 1, 1, 3},
+  };
+  ASSERT_TRUE(kb_arith.Valid());
+  const auto r_kba = AnalyzeLambScalar(kb_arith);
+  EXPECT_EQ(r_kba.facts[8].int_range, IntRange::Singleton(0));
+  EXPECT_EQ(r_kba.facts[8].range_strength, FactStrength::kProven);
+
+  const LambScalar kb_slot_shift{
+      {{Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 1, Op::kShiftRight}},
+  };
+  ASSERT_TRUE(kb_slot_shift.Valid());
+  const int64_t sh_lits[] = {63};
+  const auto r_kbs =
+      AnalyzeLambScalar(kb_slot_shift, {}, {.frame_literals = sh_lits});
+  EXPECT_EQ(r_kbs.facts[2].int_range, IntRange::Bounded(0, 1));
+  EXPECT_EQ(r_kbs.facts[2].range_strength, FactStrength::kGuarded);
+  EXPECT_EQ(r_kbs.facts[2].bool_canonical, FactStrength::kGuarded);
+  EXPECT_EQ(r_kbs.facts[2].unchecked, FactStrength::kGuarded);
+
+  // 6. IEEE_DIVIDE propagates finite DoubleRange without SQL overflow check.
+  const LambScalar ieee_div{
+      {{Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 1, 0, {}, VT::kDouble},
+       {Kind::kCallBuiltin, 0, 1, {}, VT::kDouble, {}, SF::kIeeeDivide, 2}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(10.0), std::bit_cast<int64_t>(2.0)},
+  };
+  ASSERT_TRUE(ieee_div.Valid());
+  const auto r_idiv = AnalyzeLambScalar(ieee_div);
+  EXPECT_TRUE(r_idiv.facts[2].double_range.IsFiniteNoNan());
+  EXPECT_EQ(r_idiv.facts[2].double_range.lo, 5.0);
+  EXPECT_EQ(r_idiv.facts[2].double_range.hi, 5.0);
+}
+
 }  // namespace
 }  // namespace tinylamb

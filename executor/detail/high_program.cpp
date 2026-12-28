@@ -5527,17 +5527,40 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         static_cast<double>(*out_rows) / static_cast<double>(*in_rows);
     return Estimate<double>(std::clamp(ratio, 0.0, 1.0));
   };
+  auto is_base_scan_schema = [&](size_t idx) noexcept {
+    for (size_t steps = 0; steps < nodes_.size() && idx < nodes_.size();
+         ++steps) {
+      const auto& cur = nodes_[idx];
+      if (cur.op == HighOp::kScan || cur.op == HighOp::kVectorScan ||
+          cur.op == HighOp::kIndexScan || cur.op == HighOp::kIndexOnlyScan) {
+        return true;
+      }
+      if ((cur.op == HighOp::kFilter ||
+           (cur.op == HighOp::kAlias && cur.shared_cte == 0 &&
+            cur.projection.empty())) &&
+          cur.inputs.size() == 1 && cur.inputs.front().producer < idx &&
+          cur.schema.ColumnCount() ==
+              nodes_[cur.inputs.front().producer].schema.ColumnCount()) {
+        idx = cur.inputs.front().producer;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  };
   auto plan_stage =
       [&](StageProgram& sp, const LambProjectionStage::Item* filter_item,
           std::span<const LambProjectionStage::Item> proj_items,
-          const Schema& schema, std::optional<size_t> filter_node_idx,
-          size_t out_count) {
+          const Schema& schema, size_t schema_node_idx,
+          std::optional<size_t> filter_node_idx, size_t out_count) {
+        const bool trust_not_null = is_base_scan_schema(schema_node_idx);
         std::vector<const LambScalar*> frames;
         frames.reserve((filter_item ? 1U : 0U) + proj_items.size());
         if (filter_item) frames.push_back(&filter_item->program);
         for (const auto& it : proj_items) frames.push_back(&it.program);
         std::vector<StageOptResult> analyses;
         analyses.reserve(frames.size());
+        std::vector<Proven<bool>> not_null_guards;
         for (size_t fi = 0; fi < frames.size(); ++fi) {
           const bool is_filter = filter_item != nullptr && fi == 0;
           const auto& item =
@@ -5546,7 +5569,17 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
           StageOptOptions opt;
           opt.root_true_only = is_filter;
           opt.input_columns = item.inputs;
-          analyses.push_back(AnalyzeLambScalar(*frames[fi], opt));
+          StageInputGuards guards;
+          if (trust_not_null && !item.inputs.empty()) {
+            not_null_guards.clear();
+            not_null_guards.reserve(item.inputs.size());
+            for (const size_t col : item.inputs) {
+              not_null_guards.emplace_back(col < schema.ColumnCount() &&
+                                           schema.GetColumn(col).IsNotNull());
+            }
+            guards.not_null = not_null_guards;
+          }
+          analyses.push_back(AnalyzeLambScalar(*frames[fi], opt, guards));
           passes_.stage_opt_unchecked += analyses.back().stats.unchecked_proven;
           passes_.stage_opt_in_range += analyses.back().stats.in_range_detected;
         }
@@ -5634,7 +5667,8 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         stage->stage_program =
             stage->BuildStageProgram(fused_filter, passthrough);
         plan_stage(stage->stage_program, fused_filter, stage->items, schema,
-                   fused_filter_idx, stage->OutputCount());
+                   node.inputs.front().producer, fused_filter_idx,
+                   stage->OutputCount());
         node.attrs = LambStage{node.inputs.front().Rows(), std::move(stage)};
       }
     }
@@ -5643,7 +5677,7 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
       const auto& schema = nodes_[node.inputs.front().producer].schema;
       if (auto filter = LambFilterStage::Match(node.predicate, schema)) {
         plan_stage(filter->stage_program, filter->predicate.get(), {}, schema,
-                   node_idx, 1U);
+                   node.inputs.front().producer, node_idx, 1U);
         node.attrs = LambStage{node.inputs.front().Rows(), std::move(*filter)};
       }
     }

@@ -121,6 +121,70 @@ static_assert(std::chrono::sys_days{std::chrono::year{1} /
   return MeetFactStrength(sa, sb);
 }
 
+[[nodiscard]] inline double WidenZeroLo(double d) noexcept {
+  return d == 0.0 ? -0.0 : d;
+}
+
+[[nodiscard]] inline double WidenZeroHi(double d) noexcept {
+  return d == 0.0 ? 0.0 : d;
+}
+
+[[nodiscard]] inline DoubleRange IntersectDoubleRange(DoubleRange a,
+                                                      DoubleRange b) noexcept {
+  if (a.is_empty || b.is_empty) return DoubleRange::Empty();
+  if (std::isnan(a.lo) || std::isnan(a.hi) || std::isnan(b.lo) ||
+      std::isnan(b.hi)) {
+    return DoubleRange::Full();
+  }
+  const bool nan = a.may_be_nan && b.may_be_nan;
+  const double lo = DoubleRange::MaxBound(a.lo, b.lo);
+  const double hi = DoubleRange::MinBound(a.hi, b.hi);
+  const bool numeric_empty = lo > hi || (lo == 0.0 && hi == 0.0 &&
+                                         !std::signbit(lo) && std::signbit(hi));
+  if (numeric_empty) {
+    return nan ? a : DoubleRange::Empty();
+  }
+  return {lo, hi, nan, false};
+}
+
+[[nodiscard]] constexpr KnownBits KnownBitsAdd(KnownBits a,
+                                               KnownBits b) noexcept {
+  const uint64_t a_max = ~a.zero;
+  const uint64_t b_max = ~b.zero;
+  const uint64_t sum_max = a_max + b_max;
+  const uint64_t sum_min = a.one + b.one;
+  const uint64_t carry_zero = ~(sum_max ^ a_max ^ b_max);
+  const uint64_t carry_one = sum_min ^ a.one ^ b.one;
+  return KnownBits::Xor(KnownBits::Xor(a, b), KnownBits{carry_zero, carry_one});
+}
+
+[[nodiscard]] constexpr KnownBits KnownBitsSub(KnownBits a,
+                                               KnownBits b) noexcept {
+  const uint64_t a_max = ~a.zero;
+  const uint64_t b_max = ~b.one;
+  const uint64_t sum_max = a_max + b_max + 1ULL;
+  const uint64_t sum_min = a.one + b.zero + 1ULL;
+  const uint64_t carry_zero = ~(sum_max ^ a_max ^ b_max);
+  const uint64_t carry_one = sum_min ^ a.one ^ b.zero;
+  return KnownBits::Xor(KnownBits::Xor(a, KnownBits::Not(b)),
+                        KnownBits{carry_zero, carry_one});
+}
+
+[[nodiscard]] constexpr KnownBits KnownBitsMul(KnownBits a,
+                                               KnownBits b) noexcept {
+  if (a.zero == ~uint64_t{0} || b.zero == ~uint64_t{0}) {
+    return KnownBits::Constant(0);
+  }
+  if ((a.zero | a.one) == ~uint64_t{0} && (b.zero | b.one) == ~uint64_t{0}) {
+    return KnownBits::Constant(std::bit_cast<int64_t>(a.one * b.one));
+  }
+  const int tz =
+      std::min(64, std::countr_zero(~a.zero) + std::countr_zero(~b.zero));
+  if (tz == 64) return KnownBits::Constant(0);
+  if (tz == 0) return KnownBits::Unknown();
+  return KnownBits{(uint64_t{1} << tz) - 1U, 0};
+}
+
 [[nodiscard]] uint8_t PositivePow2Shift(int64_t value) noexcept {
   if (value <= 1) return ScalarInstFacts::kNoPow2Shift;
   const auto u = static_cast<uint64_t>(value);
@@ -1010,6 +1074,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
     uint32_t ssa_id{UINT32_MAX};
     IntRange ir{IntRange::Full()};
     FactStrength ir_s{FactStrength::kNone};
+    DoubleRange dr{DoubleRange::Full()};
+    FactStrength dr_s{FactStrength::kNone};
     NullState ns{NullState::kMayNull};
     FactStrength ns_s{FactStrength::kNone};
     int64_t ne_val{0};
@@ -1058,6 +1124,20 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
           out.int_range = inter;
         }
+        if (r.dr_s != FactStrength::kNone &&
+            program.code[id].type == ValueType::kDouble) {
+          const DoubleRange inter =
+              IntersectDoubleRange(out.double_range, r.dr);
+          const FactStrength met = MeetFactStrength(out.range_strength, r.dr_s);
+          if (inter == r.dr && inter == out.double_range) {
+            out.range_strength = JoinFactStrength(out.range_strength, r.dr_s);
+          } else if (inter == r.dr) {
+            out.range_strength = JoinFactStrength(met, r.dr_s);
+          } else if (inter != out.double_range) {
+            out.range_strength = met;
+          }
+          out.double_range = inter;
+        }
         if (r.ne_s != FactStrength::kNone) {
           if (r.ne_val == 0 && nonzero_s_out != nullptr) {
             *nonzero_s_out = JoinFactStrength(*nonzero_s_out, r.ne_s);
@@ -1078,9 +1158,15 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
       }
       cur = program.MaskOf(cur - 1U);
     }
-    if (out.null_state == NullState::kAlwaysNull && !out.int_range.is_empty) {
-      out.int_range = IntRange::Empty();
-      out.range_strength = out.null_strength;
+    if (out.null_state == NullState::kAlwaysNull) {
+      if (!out.int_range.is_empty) {
+        out.int_range = IntRange::Empty();
+        out.range_strength = out.null_strength;
+      }
+      if (!out.double_range.is_empty) {
+        out.double_range = DoubleRange::Empty();
+        out.range_strength = out.null_strength;
+      }
     }
     if (program.code[id].type == ValueType::kInt64 && !out.int_range.is_empty &&
         out.int_range.IsBoolCanonical()) {
@@ -1095,8 +1181,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
     auto push = [&](const MaskRefine& mr) {
       if (dst.count >= dst.items.size()) return;
       if (LambScalar::IsLiteralLeaf(program.code[mr.ssa_id].kind)) return;
-      if (mr.ir_s == FactStrength::kNone && mr.ns_s == FactStrength::kNone &&
-          mr.ne_s == FactStrength::kNone) {
+      if (mr.ir_s == FactStrength::kNone && mr.dr_s == FactStrength::kNone &&
+          mr.ns_s == FactStrength::kNone && mr.ne_s == FactStrength::kNone) {
         return;
       }
       dst.items[dst.count++] = mr;
@@ -1111,6 +1197,10 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
       mr.ns_s = FactStrength::kProven;
       mr.ir = IntRange::Empty();
       mr.ir_s = FactStrength::kProven;
+      if (program.code[minst.lhs].type == ValueType::kDouble) {
+        mr.dr = DoubleRange::Empty();
+        mr.dr_s = FactStrength::kProven;
+      }
       push(mr);
       return;
     }
@@ -1147,6 +1237,31 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
       if (is_null_res) {
         mr.ir = IntRange::Empty();
         mr.ir_s = FactStrength::kProven;
+        if (program.code[pi.lhs].type == ValueType::kDouble) {
+          mr.dr = DoubleRange::Empty();
+          mr.dr_s = FactStrength::kProven;
+        }
+      }
+      push(mr);
+      return;
+    }
+    if (!want_true && pi.kind == Kind::kCallBuiltin && pi.arity == 1 &&
+        (pi.builtin == ScalarFunctionId::kIsNan ||
+         pi.builtin == ScalarFunctionId::kIsInf) &&
+        program.code[pi.lhs].type == ValueType::kDouble) {
+      MaskRefine mr;
+      mr.ssa_id = pi.lhs;
+      if (!allow_null) {
+        mr.ns = NullState::kNotNull;
+        mr.ns_s = FactStrength::kProven;
+      }
+      if (pi.builtin == ScalarFunctionId::kIsNan) {
+        mr.dr = {-DoubleRange::kInf, DoubleRange::kInf, false, false};
+        mr.dr_s = FactStrength::kProven;
+      } else {
+        const double mx = std::numeric_limits<double>::max();
+        mr.dr = {-mx, mx, true, false};
+        mr.dr_s = FactStrength::kProven;
       }
       push(mr);
       return;
@@ -1194,6 +1309,91 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
     if (pi.kind != Kind::kBinary || !IsComparison(pi.op)) return;
     const Inst& ai = program.code[pi.lhs];
     const Inst& bi = program.code[pi.rhs];
+    auto flip_cmp = [](BinaryOperation op) noexcept {
+      using enum BinaryOperation;
+      switch (op) {
+        case kLessThan:
+          return kGreaterThan;
+        case kLessThanEquals:
+          return kGreaterThanEquals;
+        case kGreaterThan:
+          return kLessThan;
+        case kGreaterThanEquals:
+          return kLessThanEquals;
+        default:
+          return op;
+      }
+    };
+    if (ai.type == ValueType::kDouble && bi.type == ValueType::kDouble &&
+        !LambScalar::Predicate(ai) && !LambScalar::Predicate(bi)) {
+      using enum BinaryOperation;
+      const bool eff_eq_from_ne = !want_true && pi.op == kNotEquals;
+      if ((!want_true && !eff_eq_from_ne) ||
+          (want_true && pi.op == kNotEquals) || LambScalar::IsDistinct(pi.op)) {
+        return;
+      }
+      const bool same_self = (pi.lhs == pi.rhs);
+      auto emit_dbl_side = [&](uint32_t x, uint32_t y, BinaryOperation cmp_op) {
+        const ScalarInstFacts yf = fact_at(y, parent_m);
+        MaskRefine mr;
+        mr.ssa_id = x;
+        if (!allow_null) {
+          mr.ns = NullState::kNotNull;
+          mr.ns_s = FactStrength::kProven;
+        }
+        const bool y_non_null_ok =
+            !allow_null || yf.null_state == NullState::kNotNull;
+        const FactStrength nan_free_s =
+            !allow_null ? FactStrength::kProven
+                        : (same_self ? FactStrength::kProven
+                                     : (y_non_null_ok ? yf.null_strength
+                                                      : FactStrength::kNone));
+        const FactStrength base_s =
+            !allow_null
+                ? yf.range_strength
+                : (y_non_null_ok
+                       ? MeetFactStrength(yf.range_strength, yf.null_strength)
+                       : FactStrength::kNone);
+        const BinaryOperation eff = eff_eq_from_ne ? kEquals : cmp_op;
+        const DoubleRange& yr = yf.double_range;
+        const double dbl_max = std::numeric_limits<double>::max();
+        if (base_s != FactStrength::kNone && !yr.may_be_nan &&
+            !std::isnan(yr.lo) && !std::isnan(yr.hi)) {
+          if (yr.is_empty) {
+            mr.dr = DoubleRange::Empty();
+            mr.dr_s = base_s;
+          } else if (eff == kEquals) {
+            mr.dr = {WidenZeroLo(yr.lo), WidenZeroHi(yr.hi), false, false};
+            mr.dr_s = base_s;
+          } else if (eff == kLessThan || eff == kLessThanEquals) {
+            const double hi = (eff == kLessThan && yr.hi == DoubleRange::kInf)
+                                  ? dbl_max
+                                  : WidenZeroHi(yr.hi);
+            mr.dr = {-DoubleRange::kInf, hi, false, false};
+            mr.dr_s = base_s;
+          } else if (eff == kGreaterThan || eff == kGreaterThanEquals) {
+            const double lo =
+                (eff == kGreaterThan && yr.lo == -DoubleRange::kInf)
+                    ? -dbl_max
+                    : WidenZeroLo(yr.lo);
+            mr.dr = {lo, DoubleRange::kInf, false, false};
+            mr.dr_s = base_s;
+          }
+        } else if (nan_free_s != FactStrength::kNone &&
+                   (eff == kEquals || eff == kLessThan ||
+                    eff == kLessThanEquals || eff == kGreaterThan ||
+                    eff == kGreaterThanEquals)) {
+          // IEEE-754 ordered comparisons evaluate FALSE on NaN; entering the
+          // true branch proves x is not NaN even when y's bounds are unknown.
+          mr.dr = {-DoubleRange::kInf, DoubleRange::kInf, false, false};
+          mr.dr_s = nan_free_s;
+        }
+        push(mr);
+      };
+      emit_dbl_side(pi.lhs, pi.rhs, pi.op);
+      if (!same_self) emit_dbl_side(pi.rhs, pi.lhs, flip_cmp(pi.op));
+      return;
+    }
     if (ai.type != bi.type || !IsIntegerLike(ai.type) ||
         LambScalar::Predicate(ai) || LambScalar::Predicate(bi)) {
       return;
@@ -1213,21 +1413,6 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           return kLessThanEquals;
         case kGreaterThanEquals:
           return kLessThan;
-        default:
-          return op;
-      }
-    };
-    auto flip_cmp = [](BinaryOperation op) noexcept {
-      using enum BinaryOperation;
-      switch (op) {
-        case kLessThan:
-          return kGreaterThan;
-        case kLessThanEquals:
-          return kGreaterThanEquals;
-        case kGreaterThan:
-          return kLessThan;
-        case kGreaterThanEquals:
-          return kLessThanEquals;
         default:
           return op;
       }
@@ -1554,7 +1739,9 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             set_checked_err(f, lf.error_state, lf.error_strength, f.unchecked);
           } else if (inst.type == ValueType::kDouble) {
             f.double_range = DoubleRange::Neg(lf.double_range);
-            f.range_strength = lf.range_strength;
+            f.range_strength = f.double_range == DoubleRange::Full()
+                                   ? FactStrength::kProven
+                                   : lf.range_strength;
             f.unchecked = FactStrength::kProven;
             set_err(f, lf.error_state, lf.error_strength);
           } else {
@@ -1666,14 +1853,25 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           apply_strict_null();
           if (inst.op == BinaryOperation::kShiftLeft ||
               inst.op == BinaryOperation::kShiftRight) {
+            const bool is_shl = inst.op == BinaryOperation::kShiftLeft;
             const auto rv = Int64ImmValue(program, inst.rhs);
             if (rv && *rv >= 0) {
               const auto sh = static_cast<uint64_t>(*rv);
-              const bool is_shl = inst.op == BinaryOperation::kShiftLeft;
               cur_kb_p = is_shl ? KnownBits::Shl(kb_proven[inst.lhs], sh)
                                 : KnownBits::Lshr(kb_proven[inst.lhs], sh);
               cur_kb_g = is_shl ? KnownBits::Shl(kb_best[inst.lhs].value, sh)
                                 : KnownBits::Lshr(kb_best[inst.lhs].value, sh);
+            } else if (rf.range_strength != FactStrength::kNone &&
+                       !rf.int_range.is_empty &&
+                       rf.int_range.lo == rf.int_range.hi &&
+                       rf.int_range.lo >= 0) {
+              const auto sh = static_cast<uint64_t>(rf.int_range.lo);
+              cur_kb_g = is_shl ? KnownBits::Shl(kb_best[inst.lhs].value, sh)
+                                : KnownBits::Lshr(kb_best[inst.lhs].value, sh);
+              if (rf.range_strength == FactStrength::kProven) {
+                cur_kb_p = is_shl ? KnownBits::Shl(kb_proven[inst.lhs], sh)
+                                  : KnownBits::Lshr(kb_proven[inst.lhs], sh);
+              }
             }
             if (rv && *rv >= 0 && *rv < 64) {
               f.unchecked = FactStrength::kProven;
@@ -1697,6 +1895,21 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             checked = IntRange::Mul(lf.int_range, rf.int_range);
           } else {
             checked = IntRange::Mod(lf.int_range, rf.int_range);
+          }
+          if (li.type == ValueType::kInt64 && ri.type == ValueType::kInt64) {
+            if (inst.op == BinaryOperation::kAdd) {
+              cur_kb_p = KnownBitsAdd(kb_proven[inst.lhs], kb_proven[inst.rhs]);
+              cur_kb_g = KnownBitsAdd(kb_best[inst.lhs].value,
+                                      kb_best[inst.rhs].value);
+            } else if (inst.op == BinaryOperation::kSubtract) {
+              cur_kb_p = KnownBitsSub(kb_proven[inst.lhs], kb_proven[inst.rhs]);
+              cur_kb_g = KnownBitsSub(kb_best[inst.lhs].value,
+                                      kb_best[inst.rhs].value);
+            } else if (inst.op == BinaryOperation::kMultiply) {
+              cur_kb_p = KnownBitsMul(kb_proven[inst.lhs], kb_proven[inst.rhs]);
+              cur_kb_g = KnownBitsMul(kb_best[inst.lhs].value,
+                                      kb_best[inst.rhs].value);
+            }
           }
           f.int_range = IntRange::FromChecked(checked);
           const FactStrength s = BinaryEmptyAwareStrength(
@@ -1856,11 +2069,86 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
           if (inst.type == ValueType::kDouble) {
             f.double_range = DoubleRange::Abs(lf.double_range);
-            f.range_strength = lf.range_strength;
+            f.range_strength = f.double_range == DoubleRange::Full()
+                                   ? FactStrength::kProven
+                                   : lf.range_strength;
             f.unchecked = FactStrength::kProven;
-            set_err(f, child_err, child_err_s);
+            set_err(f, lf.error_state, lf.error_strength);
             break;
           }
+        }
+        if (inst.builtin == kSqrt && inst.arity == 1 &&
+            inst.type == ValueType::kDouble &&
+            (program.code[inst.lhs].type == ValueType::kDouble ||
+             program.code[inst.lhs].type == ValueType::kInt64)) {
+          const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
+          const DoubleRange arg_r =
+              program.code[inst.lhs].type == ValueType::kDouble
+                  ? lf.double_range
+                  : DoubleRange::FromIntRange(lf.int_range);
+          if (arg_r.is_empty) {
+            f.double_range = DoubleRange::Empty();
+            f.range_strength = lf.range_strength;
+            f.unchecked = lf.range_strength;
+            set_checked_err(f, child_err, child_err_s, f.unchecked);
+            break;
+          }
+          if (!arg_r.may_be_nan && !std::isnan(arg_r.lo) &&
+              !std::isnan(arg_r.hi) && arg_r.lo >= 0.0) {
+            f.double_range = {std::sqrt(arg_r.lo), std::sqrt(arg_r.hi), false,
+                              false};
+            f.range_strength = lf.range_strength;
+            f.unchecked = lf.range_strength;
+            set_checked_err(f, child_err, child_err_s, f.unchecked);
+            break;
+          }
+        }
+        if ((inst.builtin == kFloor || inst.builtin == kCeil ||
+             inst.builtin == kCeiling || inst.builtin == kTrunc ||
+             inst.builtin == kTruncate || inst.builtin == kRound) &&
+            inst.arity == 1 && inst.type == ValueType::kDouble &&
+            program.code[inst.lhs].type == ValueType::kDouble) {
+          const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
+          const DoubleRange& arg_r = lf.double_range;
+          if (arg_r.is_empty) {
+            f.double_range = DoubleRange::Empty();
+            f.range_strength = lf.range_strength;
+          } else if (!std::isnan(arg_r.lo) && !std::isnan(arg_r.hi)) {
+            auto apply_round = [&](double v) noexcept {
+              if (inst.builtin == kFloor) return std::floor(v);
+              if (inst.builtin == kCeil || inst.builtin == kCeiling)
+                return std::ceil(v);
+              if (inst.builtin == kRound) return std::round(v);
+              return std::trunc(v);
+            };
+            f.double_range = {apply_round(arg_r.lo), apply_round(arg_r.hi),
+                              arg_r.may_be_nan, false};
+            f.range_strength = f.double_range == DoubleRange::Full()
+                                   ? FactStrength::kProven
+                                   : lf.range_strength;
+          }
+        }
+        if (inst.builtin == kIeeeDivide && inst.arity == 2 &&
+            inst.type == ValueType::kDouble &&
+            (program.code[inst.lhs].type == ValueType::kDouble ||
+             program.code[inst.lhs].type == ValueType::kInt64) &&
+            (program.code[inst.rhs].type == ValueType::kDouble ||
+             program.code[inst.rhs].type == ValueType::kInt64)) {
+          const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
+          const ScalarInstFacts rf = fact_at(inst.rhs, cur_m);
+          const DoubleRange lr =
+              program.code[inst.lhs].type == ValueType::kDouble
+                  ? lf.double_range
+                  : DoubleRange::FromIntRange(lf.int_range);
+          const DoubleRange rr =
+              program.code[inst.rhs].type == ValueType::kDouble
+                  ? rf.double_range
+                  : DoubleRange::FromIntRange(rf.int_range);
+          f.double_range = DoubleRange::FromChecked(DoubleRange::Div(lr, rr));
+          const FactStrength s = BinaryEmptyAwareStrength(
+              lr.is_empty, lf.range_strength, rr.is_empty, rf.range_strength);
+          f.range_strength =
+              f.double_range == DoubleRange::Full() ? FactStrength::kProven : s;
         }
         if ((inst.builtin == kDiv || inst.builtin == kMod) && inst.arity == 2 &&
             inst.type == ValueType::kInt64) {
@@ -1897,14 +2185,25 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
              inst.builtin == kInternalShiftRight) &&
             inst.arity == 2 && inst.type == ValueType::kInt64) {
           const ScalarInstFacts rf = fact_at(inst.rhs, cur_m);
+          const bool is_shl = inst.builtin == kInternalShiftLeft;
           const auto rv = Int64ImmValue(program, inst.rhs);
           if (rv && *rv >= 0) {
             const auto sh = static_cast<uint64_t>(*rv);
-            const bool is_shl = inst.builtin == kInternalShiftLeft;
             cur_kb_p = is_shl ? KnownBits::Shl(kb_proven[inst.lhs], sh)
                               : KnownBits::Lshr(kb_proven[inst.lhs], sh);
             cur_kb_g = is_shl ? KnownBits::Shl(kb_best[inst.lhs].value, sh)
                               : KnownBits::Lshr(kb_best[inst.lhs].value, sh);
+          } else if (rf.range_strength != FactStrength::kNone &&
+                     !rf.int_range.is_empty &&
+                     rf.int_range.lo == rf.int_range.hi &&
+                     rf.int_range.lo >= 0) {
+            const auto sh = static_cast<uint64_t>(rf.int_range.lo);
+            cur_kb_g = is_shl ? KnownBits::Shl(kb_best[inst.lhs].value, sh)
+                              : KnownBits::Lshr(kb_best[inst.lhs].value, sh);
+            if (rf.range_strength == FactStrength::kProven) {
+              cur_kb_p = is_shl ? KnownBits::Shl(kb_proven[inst.lhs], sh)
+                                : KnownBits::Lshr(kb_proven[inst.lhs], sh);
+            }
           }
           if (rv && *rv >= 0 && *rv < 64) {
             f.unchecked = FactStrength::kProven;
