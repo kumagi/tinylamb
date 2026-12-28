@@ -1985,5 +1985,172 @@ TEST(RboSargPropagationTest, Stage1bUsesValueContextForThreeValuedJoins) {
   }
 }
 
+TEST(RboSargPropagationTest, MergeLimitsAndWindowsPreserveRboInputFingerprint) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+
+  Schema tsc("t", {Column(ColumnName("t", "a"), ValueType::kInt64),
+                   Column(ColumnName("t", "b"), ValueType::kInt64)});
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"t", tsc}});
+
+  const auto total_rewrites = [](const std::vector<normalize::PassStats>& st) {
+    size_t sum = 0;
+    for (const auto& ps : st) {
+      sum += ps.rewrites;
+    }
+    return sum;
+  };
+
+  // 1. Limit(3) -> Limit(10) -> UnionAll tightens pushed branch limits to 3.
+  {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"u1"}));
+    kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"u2"}));
+    auto ua = normalize::MakeLogicalNode(LE{.operation = LO::kUnionAll},
+                                         std::move(kids), {"u1", "u2"});
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kLimit, .limit_count = size_t{10}},
+            std::move(ua)),
+        .context_memo = &memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+    ASSERT_EQ(tree.root->kids[0]->kids[0]->expr.limit_count,
+              std::optional<size_t>{10});
+    ASSERT_EQ(tree.root->kids[0]->kids[1]->expr.limit_count,
+              std::optional<size_t>{10});
+
+    tree.root = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kLimit, .limit_count = size_t{3}},
+        std::move(tree.root));
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+
+    EXPECT_EQ(tree.root->expr.operation, LO::kLimit);
+    EXPECT_EQ(tree.root->expr.limit_count, std::optional<size_t>{3});
+    EXPECT_NE(tree.root->rbo_flags & normalize::kRboUnionLimitPushed, 0U);
+    EXPECT_EQ(tree.root->rbo_input_fingerprint, 3U);
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.limit_count,
+              std::optional<size_t>{3});
+    EXPECT_EQ(tree.root->kids[0]->kids[1]->expr.limit_count,
+              std::optional<size_t>{3});
+
+    // Looser outer limit stays at 3 and stabilizes without oscillating.
+    tree.root = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kLimit, .limit_count = size_t{15}},
+        std::move(tree.root));
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+    EXPECT_EQ(tree.root->expr.limit_count, std::optional<size_t>{3});
+    EXPECT_EQ(tree.root->rbo_input_fingerprint, 3U);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<normalize::PassStats>, st2,
+                          normalize::NormalizeLogicalTree(tree));
+    EXPECT_EQ(total_rewrites(st2), 0U);
+  }
+
+  // 2. Limit(3) -> Limit(10) -> LeftJoin tightens pushed left limit to 3.
+  {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t1"}));
+    kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t2"}));
+    auto lj = normalize::MakeLogicalNode(
+        LE{.operation = LO::kOuterJoin, .join_type = 0}, std::move(kids),
+        {"t1", "t2"});
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kLimit, .limit_count = size_t{10}},
+            std::move(lj)),
+        .context_memo = &memo};
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+    ASSERT_EQ(tree.root->kids[0]->kids[0]->expr.limit_count,
+              std::optional<size_t>{10});
+
+    tree.root = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kLimit, .limit_count = size_t{3}},
+        std::move(tree.root));
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree).HasValue());
+
+    EXPECT_EQ(tree.root->expr.limit_count, std::optional<size_t>{3});
+    EXPECT_NE(tree.root->rbo_flags & normalize::kRboLeftJoinLimitPushed, 0U);
+    EXPECT_EQ(tree.root->rbo_input_fingerprint, 3U);
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.limit_count,
+              std::optional<size_t>{3});
+  }
+
+  // 3. merge_adjacent_windows preserves kRboWindowPrefixPushed's fingerprint
+  //    so subsequent tightening (`Selection(rn <= 3)`) still shrinks TopN(10).
+  {
+    auto rn_wf = std::make_shared<WindowFunctionCallExpression>();
+    rn_wf->function = "ROW_NUMBER";
+    rn_wf->order_by.push_back(WindowOrderTerm{
+        .expression = ColumnValueExp(ColumnName("t", "a")), .ascending = true});
+    auto cnt_wf = std::make_shared<WindowFunctionCallExpression>();
+    cnt_wf->function = "COUNT";
+    cnt_wf->args = {ColumnValueExp("*")};
+    cnt_wf->order_by.push_back(WindowOrderTerm{
+        .expression = ColumnValueExp(ColumnName("t", "a")), .ascending = true});
+    cnt_wf->has_frame = true;
+    cnt_wf->frame_unit = WindowFrameUnit::kRows;
+    cnt_wf->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+    cnt_wf->frame_end.type = WindowFrameBoundType::kCurrentRow;
+
+    auto scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t"});
+    auto topn = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kTopN,
+           .target_list = {
+               NamedExpression("", ColumnValueExp(ColumnName("t", "a")))},
+           .sort_ascending = {true},
+           .sort_nulls_first = {std::nullopt},
+           .limit_count = size_t{10},
+           .limit_offset = 0},
+        std::move(scan), "window-topk-push:");
+    auto w_inner = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kWindow,
+           .target_list = {NamedExpression("$win0", rn_wf)}},
+        std::move(topn), "window-prefix-window:");
+    w_inner->rbo_flags |= normalize::kRboWindowPrefixPushed;
+    w_inner->rbo_input_fingerprint = 10U;
+    auto w_outer = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kWindow,
+           .target_list = {NamedExpression("$win1", cnt_wf)}},
+        std::move(w_inner));
+    normalize::LogicalTree tree{.root = std::move(w_outer),
+                                .context_memo = &memo};
+
+    normalize::RboOptions win_only;
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      if (name != "simplify_and_schedule_windows") {
+        win_only.disabled_passes.insert(name);
+      }
+    }
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+
+    ASSERT_EQ(tree.root->expr.operation, LO::kWindow);
+    EXPECT_EQ(tree.root->expr.target_list.size(), 2U);
+    EXPECT_NE(tree.root->rbo_flags & normalize::kRboWindowPrefixPushed, 0U);
+    EXPECT_EQ(tree.root->rbo_input_fingerprint, 10U);
+
+    tree.root = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("", "$win0")), BO::kLessThanEquals,
+               ConstantValueExp(Value(int64_t{3})))},
+        std::move(tree.root));
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+
+    const auto& merged_win = *tree.root->kids[0];
+    EXPECT_EQ(merged_win.expr.ranking_limit, std::optional<size_t>{3});
+    EXPECT_EQ(merged_win.rbo_input_fingerprint, 3U);
+    EXPECT_EQ(merged_win.kids[0]->expr.operation, LO::kTopN);
+    EXPECT_EQ(merged_win.kids[0]->expr.limit_count, std::optional<size_t>{3});
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -9141,6 +9141,16 @@ size_t SimplifySortsAndLimitsRec(const Memo& m, PropCache& props,
                                         *node->expr.limit_count, *rem)));
       node->expr.limit_count = cnt;
       node->expr.limit_offset = off;
+      constexpr uint32_t kLimitPushFlags = kRboUnionLimitPushed |
+                                           kRboLeftJoinLimitPushed |
+                                           kRboOneToOneLimitPushed;
+      const uint32_t inner_push_flags = inner->rbo_flags & kLimitPushFlags;
+      node->rbo_flags = (node->rbo_flags & ~kLimitPushFlags) | inner_push_flags;
+      node->rbo_input_fingerprint =
+          (inner_push_flags &
+           (kRboUnionLimitPushed | kRboLeftJoinLimitPushed)) != 0
+              ? inner->rbo_input_fingerprint
+              : 0U;
       node->kids[0] = std::move(inner->kids[0]);
       node->is_base_group = false;
       PropagateFlags(*node, bl, sb);
@@ -11042,6 +11052,9 @@ size_t SimplifyWindowsRec(const Memo& m,
       }
       node->rbo_flags |=
           (inner->rbo_flags & (kRboWindowPrefixPushed | kRboWindowHaloPushed));
+      if ((inner->rbo_flags & kRboWindowPrefixPushed) != 0) {
+        node->rbo_input_fingerprint = inner->rbo_input_fingerprint;
+      }
       PropagateFlags(*node, inner->branch_local, inner->sample_barrier);
       node->kids[0] = std::move(inner->kids[0]);
       node->is_base_group = false;
