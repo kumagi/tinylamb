@@ -2250,6 +2250,59 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
       push_fd(fd);
     }
   };
+  const auto emit_key_to_side_fds = [&](const StrSet& det,
+                                        const StrVec& target_rels) {
+    if (det.empty() || target_rels.empty()) {
+      return;
+    }
+    for (const std::string& d : det) {
+      const auto dot = d.find('.');
+      const Col dc = dot == std::string::npos
+                         ? Col("", d)
+                         : Col(d.substr(0, dot), d.substr(dot + 1));
+      if (const auto dom = resolve_col_domain(dc);
+          dom &&
+          (OneOf(dom->type, VT::kNull, VT::kDouble, VT::kArray, VT::kStruct) ||
+           (dom->type == VT::kNumeric &&
+            dom->numeric_scale == Column::kUnspecifiedNumericScale))) {
+        return;
+      }
+    }
+    StrSet dep_bin;
+    StrSet dep_ci;
+    constexpr uint8_t kCiByte =
+        static_cast<uint8_t>(Collation::kCaseInsensitive);
+    for (const std::string& rel : target_rels) {
+      const auto sit = table_schemas.find(rel);
+      if (sit == table_schemas.end()) {
+        continue;
+      }
+      const Schema& sc = sit->second;
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        const Column& col = sc.GetColumn(i);
+        if (col.Name().name.empty()) {
+          continue;
+        }
+        std::string qname = rel + "." + col.Name().name;
+        if (det.contains(qname)) {
+          continue;
+        }
+        if (col.GetCollation() == kCiByte) {
+          dep_ci.insert(std::move(qname));
+        } else {
+          dep_bin.insert(std::move(qname));
+        }
+      }
+    }
+    if (!dep_bin.empty()) {
+      push_fd(FunctionalDependency{.determinant = det,
+                                   .dependent = std::move(dep_bin)});
+    }
+    if (!dep_ci.empty()) {
+      push_fd(FunctionalDependency{.determinant = det,
+                                   .dependent = std::move(dep_ci)});
+    }
+  };
   const auto copy_ec_nn = [&](const LogicalProperties& s) {
     rg::for_each(s.equivalence_classes, push_ec);
     rg::for_each(s.typed_equivalence_classes, push_typed_ec);
@@ -3314,6 +3367,7 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
           if (!left_nullable) {
             copy_nn(lp);
             copy_consts(lp);
+            copy_fds(lp);
             set_flag(props.is_empty, lp.is_empty);
           }
           // INNER and LEFT/RIGHT/FULL OUTER can expand an outer row 1:N, so
@@ -3331,6 +3385,12 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
       }
       if (nkids == 2) {
         if (const LogicalChildView c1 = child_at(e, 1); valid_child(c1)) {
+          if (valid_child(c0) &&
+              e.join_type == static_cast<uint8_t>(JoinKind::kSingle)) {
+            for (const StrSet& ck : c0.props->candidate_keys) {
+              emit_key_to_side_fds(ck, *c1.relations);
+            }
+          }
           c1.props->free_variables.ForEachBit([&](size_t bit) {
             const plan_ir::ColumnId fv{static_cast<uint32_t>(bit)};
             const auto* info = column_registry.LookupColumn(fv);
@@ -3359,6 +3419,8 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
       copy_nn(rp);
       copy_consts(lp);
       copy_consts(rp);
+      copy_fds(lp);
+      copy_fds(rp);
       set_flag(props.max_1_row, lp.max_1_row && rp.max_1_row);
       set_flag(props.min_1_row, lp.min_1_row && rp.min_1_row);
       set_flag(props.is_empty, lp.is_empty || rp.is_empty);
@@ -3369,6 +3431,25 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
       }
       if (lp.max_1_row) {
         copy_cks(rp);
+      }
+      if (!rp.max_1_row && !lp.max_1_row) {
+        constexpr size_t kMaxCrossJoinCks = 16;
+        for (const StrSet& lck : lp.candidate_keys) {
+          if (lck.empty() || props.candidate_keys.size() >= kMaxCrossJoinCks) {
+            continue;
+          }
+          for (const StrSet& rck : rp.candidate_keys) {
+            if (rck.empty()) {
+              continue;
+            }
+            if (props.candidate_keys.size() >= kMaxCrossJoinCks) {
+              break;
+            }
+            StrSet combined = lck;
+            combined.insert(rck.begin(), rck.end());
+            push_ck(std::move(combined));
+          }
+        }
       }
     } else if (OneOf(op, LO::kLimit, LO::kSelection, LO::kSemiJoin,
                      LO::kAntiJoin, LO::kDistinct, LO::kSort, LO::kTopN,
@@ -3466,60 +3547,143 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
         // NOT NULL or inner-join equivalence classes.
         copy_nn(lp);
         copy_consts(lp);
+        copy_fds(lp);
         copy_cks(lp);
         set_flag(props.max_1_row, lp.max_1_row);
         set_flag(props.min_1_row, lp.min_1_row);
         set_flag(props.is_empty, lp.is_empty);
-      } else if (e.join_type == 1) {
-        copy_nn(rp);
-        copy_consts(rp);
-        set_flag(props.min_1_row, rp.min_1_row);
-        set_flag(props.is_empty, rp.is_empty);
-      } else if (e.join_type == 2) {
-        set_flag(props.min_1_row, lp.min_1_row || rp.min_1_row);
-        set_flag(props.is_empty, lp.is_empty && rp.is_empty);
-      } else if (e.join_type == 0) {
-        copy_nn(lp);
-        copy_consts(lp);
-        set_flag(props.min_1_row, lp.min_1_row);
-        set_flag(props.is_empty, lp.is_empty);
-        const auto binds = [&](const Col& rcol, const Expr& other) {
-          if (other->Type() == TT::kConstantValue) {
-            const Value& cv = other->AsConstantValue().GetValue();
-            if (ContainsParameterSlot(other) || cv.IsNull() ||
-                cv.Collation() != 0) {
-              return false;
-            }
-            const auto rc = resolve_col_domain(rcol);
-            return !rc ||
-                   (rc->type == cv.type && rc->is_unsigned == cv.IsUnsigned() &&
-                    rc->collation == 0);
+        if (e.join_type == static_cast<uint8_t>(JoinKind::kSingle)) {
+          for (const StrSet& ck : lp.candidate_keys) {
+            emit_key_to_side_fds(ck, rr);
           }
-          return IsCol(other) && !ColOf(other).schema.empty() &&
-                 Has(lr, ColOf(other).schema) &&
-                 ec_compatible(rcol, ColOf(other), nullptr);
-        };
-        StrSet rcols;
-        if (e.predicate && *e.predicate) {
-          for (const Expr& c : SplitConjuncts(*e.predicate)) {
-            const auto* b = AsEq(c);
-            if (b == nullptr) {
-              continue;
+        }
+      } else if (e.join_type == 0 || e.join_type == 1) {
+        const auto derive_one_sided_outer = [&](const LogicalProperties& pres_p,
+                                                const StrVec& pres_r,
+                                                const LogicalProperties& null_p,
+                                                const StrVec& null_r) {
+          copy_nn(pres_p);
+          copy_consts(pres_p);
+          copy_fds(pres_p);
+          set_flag(props.min_1_row, pres_p.min_1_row);
+          set_flag(props.is_empty, pres_p.is_empty);
+          const auto binds_eq = [&](const Col& ncol, const Expr& other,
+                                    bool* is_pres_col) -> bool {
+            *is_pres_col = false;
+            if (other->Type() == TT::kConstantValue) {
+              const Value& cv = other->AsConstantValue().GetValue();
+              if (ContainsParameterSlot(other) || cv.IsNull() ||
+                  cv.Collation() != 0) {
+                return false;
+              }
+              const auto nc = resolve_col_domain(ncol);
+              return !nc ||
+                     (nc->type == cv.type &&
+                      nc->is_unsigned == cv.IsUnsigned() && nc->collation == 0);
             }
-            for (const auto& [x, o] :
-                 std::array<std::pair<const Expr&, const Expr&>, 2>{
-                     {{b->Left(), b->Right()}, {b->Right(), b->Left()}}}) {
-              if (IsCol(x) && !ColOf(x).schema.empty() &&
-                  Has(rr, ColOf(x).schema) && binds(ColOf(x), o)) {
-                rcols.insert(ColOf(x).ToString());
+            if (IsCol(other) && !ColOf(other).schema.empty() &&
+                Has(pres_r, ColOf(other).schema) &&
+                ec_compatible(ncol, ColOf(other), nullptr)) {
+              *is_pres_col = true;
+              return true;
+            }
+            return false;
+          };
+          const auto binds_ns = [&](const Col& ncol,
+                                    const Expr& other) -> bool {
+            return IsCol(other) && !ColOf(other).schema.empty() &&
+                   Has(pres_r, ColOf(other).schema) &&
+                   ec_compatible(ncol, ColOf(other), nullptr);
+          };
+          StrSet null_eq_cols;
+          StrSet null_all_cols;
+          StrSet pres_eq_cols;
+          bool has_residual = false;
+          if (e.predicate && *e.predicate) {
+            for (const Expr& c : SplitConjuncts(*e.predicate)) {
+              if (!c) {
+                continue;
+              }
+              if (c->Type() == TT::kConstantValue &&
+                  !ContainsParameterSlot(c)) {
+                const Value& cv = c->AsConstantValue().GetValue();
+                if (!cv.IsNull() && cv.Truthy()) {
+                  continue;
+                }
+                has_residual = true;
+                continue;
+              }
+              bool matched = false;
+              if (const auto* b = AsEq(c)) {
+                for (const auto& [x, o] :
+                     std::array<std::pair<const Expr&, const Expr&>, 2>{
+                         {{b->Left(), b->Right()}, {b->Right(), b->Left()}}}) {
+                  bool is_pres_col = false;
+                  if (IsCol(x) && !ColOf(x).schema.empty() &&
+                      Has(null_r, ColOf(x).schema) &&
+                      binds_eq(ColOf(x), o, &is_pres_col)) {
+                    const std::string ns = ColOf(x).ToString();
+                    null_eq_cols.insert(ns);
+                    null_all_cols.insert(ns);
+                    if (is_pres_col) {
+                      pres_eq_cols.insert(ColOf(o).ToString());
+                    }
+                    matched = true;
+                    break;
+                  }
+                }
+              } else if (c->Type() == TT::kBinaryExp &&
+                         c->AsBinaryExpression().Op() ==
+                             BinaryOperation::kIsNotDistinctFrom &&
+                         c->AsBinaryExpression().Left() &&
+                         c->AsBinaryExpression().Right()) {
+                const auto& nb = c->AsBinaryExpression();
+                for (const auto& [x, o] :
+                     std::array<std::pair<const Expr&, const Expr&>, 2>{
+                         {{nb.Left(), nb.Right()}, {nb.Right(), nb.Left()}}}) {
+                  if (IsCol(x) && !ColOf(x).schema.empty() &&
+                      Has(null_r, ColOf(x).schema) && binds_ns(ColOf(x), o)) {
+                    null_all_cols.insert(ColOf(x).ToString());
+                    pres_eq_cols.insert(ColOf(o).ToString());
+                    matched = true;
+                    break;
+                  }
+                }
+              }
+              if (!matched) {
+                has_residual = true;
               }
             }
           }
+          // Standard `=` is null-rejecting so nullable UNIQUE guarantees
+          // <= 1 match; IS NOT DISTINCT FROM requires a non-nullable CK.
+          const bool at_most_one =
+              null_p.max_1_row || null_p.is_empty ||
+              (!null_eq_cols.empty() &&
+               null_p.IsUniqueOn(null_eq_cols, /*null_rejecting=*/true)) ||
+              (!null_all_cols.empty() &&
+               null_p.IsUniqueOn(null_all_cols, /*null_rejecting=*/false));
+          if (at_most_one) {
+            copy_cks(pres_p);
+            set_flag(props.max_1_row, pres_p.max_1_row);
+            for (const StrSet& ck : pres_p.candidate_keys) {
+              emit_key_to_side_fds(ck, null_r);
+            }
+            // Gate `pres.join_keys -> null.*` on empty residual because a
+            // residual can turn one of two equal-key rows into NULL-pad.
+            if (!has_residual && !pres_eq_cols.empty()) {
+              emit_key_to_side_fds(pres_eq_cols, null_r);
+            }
+          }
+        };
+        if (e.join_type == 0) {
+          derive_one_sided_outer(lp, lr, rp, rr);
+        } else {
+          derive_one_sided_outer(rp, rr, lp, lr);
         }
-        if (!rcols.empty() && rp.IsUniqueOn(rcols, /*null_rejecting=*/true)) {
-          copy_cks(lp);
-          set_flag(props.max_1_row, lp.max_1_row);
-        }
+      } else if (e.join_type == 2) {
+        set_flag(props.min_1_row, lp.min_1_row || rp.min_1_row);
+        set_flag(props.is_empty, lp.is_empty && rp.is_empty);
       }
     }
   }

@@ -7071,4 +7071,379 @@ TEST(CascadesTest, LogicalPropertiesAggregationColumnIdAndOrderDfsa) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, LogicalPropertiesJoinFdAndCkPropagationAndOrderDfsa) {
+  auto eq_cols = [](std::string_view l, std::string_view r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  auto is_ndf_cols = [](std::string_view l, std::string_view r) {
+    return BinaryExpressionExp(ColumnValueExp(l),
+                               BinaryOperation::kIsNotDistinctFrom,
+                               ColumnValueExp(r));
+  };
+  Column r_ci("ci", ValueType::kVarChar);
+  r_ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema lsc(
+      "l",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("fk", ValueType::kInt64), Column("x", ValueType::kInt64),
+       Column("non_key", ValueType::kInt64)});
+  const Schema rsc(
+      "r",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("fk", ValueType::kInt64), Column("v", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("non_key", ValueType::kInt64),
+       Column("u", ValueType::kInt64, Constraint(Constraint::kUnique)), r_ci});
+
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const GroupId gr_const = m.EnsureDerivedGroup({"r"}, "r_const");
+  ASSERT_TRUE(m.AddExpression(
+      gr_const,
+      LogicalExpression{.operation = LogicalOperator::kSelection,
+                        .children = {gr},
+                        .predicate = EqExp("r.c", Value(int64_t{5}))}));
+
+  const auto has_direct_fd = [](const LogicalProperties& lp,
+                                const std::string& det,
+                                const std::string& dep) {
+    return std::ranges::any_of(lp.functional_dependencies, [&](const auto& fd) {
+      return fd.determinant == std::unordered_set<std::string>{det} &&
+             fd.dependent.contains(dep);
+    });
+  };
+
+  // 1. kCrossJoin: union of FDs, CK = ck_L U ck_R (never ck_L alone), capped.
+  const GroupId gcross = m.EnsureDerivedGroup({"l", "r"}, "cross_lr");
+  ASSERT_TRUE(m.AddExpression(
+      gcross, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                .children = {gl, gr}}));
+  const auto& pc = m.Get(gcross).logical_properties;
+  EXPECT_TRUE(pc.Determines({"l.id"}, {"l.x"}));
+  EXPECT_TRUE(pc.Determines({"r.id"}, {"r.v"}));
+  EXPECT_FALSE(pc.IsUniqueOn({"l.id"}));
+  EXPECT_FALSE(pc.IsUniqueOn({"r.id"}));
+  EXPECT_TRUE(pc.IsUniqueOn({"l.id", "r.id"}));
+  {
+    std::vector<Column> many_cols;
+    for (int i = 0; i < 6; ++i) {
+      Column col("k" + std::to_string(i), ValueType::kInt64,
+                 Constraint(Constraint::kUnique));
+      col.SetNotNull(true);
+      many_cols.push_back(std::move(col));
+    }
+    const Schema msc("m", many_cols);
+    Memo cm;
+    cm.SetTableSchemas({{"m1", msc}, {"m2", msc}});
+    (void)cm.Build({"m1", "m2"});
+    const GroupId gx = cm.EnsureDerivedGroup({"m1", "m2"}, "cross_cap");
+    ASSERT_TRUE(cm.AddExpression(
+        gx, LogicalExpression{
+                .operation = LogicalOperator::kCrossJoin,
+                .children = {cm.EnsureGroup({"m1"}), cm.EnsureGroup({"m2"})}}));
+    EXPECT_LE(cm.Get(gx).logical_properties.candidate_keys.size(), 16U);
+    EXPECT_EQ(cm.Get(gx).logical_properties.candidate_keys.size(), 16U);
+  }
+
+  // 2. LEFT OUTER on PK without residual.
+  const GroupId gloj = m.EnsureDerivedGroup({"l", "r"}, "loj_pk");
+  ASSERT_TRUE(m.AddExpression(
+      gloj, Memo::NewOuterJoin(gl, gr_const, eq_cols("l.fk", "r.id"), 0)));
+  const auto& ploj = m.Get(gloj).logical_properties;
+  EXPECT_TRUE(ploj.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(ploj.IsNotNull("l.id"));
+  EXPECT_FALSE(ploj.IsNotNull("r.id"));
+  EXPECT_FALSE(ploj.IsConstant("r.c"));
+  EXPECT_FALSE(has_direct_fd(ploj, "r.id", "r.v"));
+  EXPECT_TRUE(ploj.Determines({"l.id"}, {"l.x"}));
+  EXPECT_TRUE(ploj.Determines({"l.id"}, {"r.v"}));
+  EXPECT_TRUE(ploj.Determines({"l.fk"}, {"r.v"}));
+
+  // Verify binary r.v FD is not downgraded by sibling r.ci.
+  const auto l_fk_cid = m.ResolveColumnId(ColumnName("l", "fk"));
+  const auto r_v_cid = m.ResolveColumnId(ColumnName("r", "v"));
+  ASSERT_TRUE(l_fk_cid && r_v_cid);
+  OrderDfsa dfsa;
+  OrderDfsa::GroupContext loj_ctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gloj), nullptr, &loj_ctx);
+  const uint32_t s_lfk = dfsa.Intern(std::array<OrderAtom, 1>{
+      {OrderAtom{*l_fk_cid, true, true, Collation::kBinary}}});
+  const uint32_t s_lfk_rv = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*l_fk_cid, true, true, Collation::kBinary},
+       OrderAtom{*r_v_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(loj_ctx, s_lfk_rv), s_lfk);
+
+  // LEFT OUTER on nullable UNIQUE: `=` is null-rejecting (safe), IS NOT
+  // DISTINCT FROM is not (fails closed).
+  const GroupId gloj_u = m.EnsureDerivedGroup({"l", "r"}, "loj_u_eq");
+  ASSERT_TRUE(m.AddExpression(
+      gloj_u, Memo::NewOuterJoin(gl, gr, eq_cols("l.fk", "r.u"), 0)));
+  EXPECT_TRUE(m.Get(gloj_u).logical_properties.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(m.Get(gloj_u).logical_properties.Determines({"l.fk"}, {"r.v"}));
+
+  const GroupId gloj_u_ns = m.EnsureDerivedGroup({"l", "r"}, "loj_u_ns");
+  ASSERT_TRUE(m.AddExpression(
+      gloj_u_ns, Memo::NewOuterJoin(gl, gr, is_ndf_cols("l.fk", "r.u"), 0)));
+  EXPECT_FALSE(m.Get(gloj_u_ns).logical_properties.IsUniqueOn({"l.id"}));
+  EXPECT_FALSE(
+      m.Get(gloj_u_ns).logical_properties.Determines({"l.fk"}, {"r.v"}));
+  EXPECT_FALSE(
+      m.Get(gloj_u_ns).logical_properties.Determines({"l.id"}, {"r.v"}));
+
+  const GroupId gloj_pk_ns = m.EnsureDerivedGroup({"l", "r"}, "loj_pk_ns");
+  ASSERT_TRUE(m.AddExpression(
+      gloj_pk_ns, Memo::NewOuterJoin(gl, gr, is_ndf_cols("l.fk", "r.id"), 0)));
+  EXPECT_TRUE(m.Get(gloj_pk_ns).logical_properties.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(
+      m.Get(gloj_pk_ns).logical_properties.Determines({"l.fk"}, {"r.v"}));
+
+  // LEFT OUTER with residual: l.id -> r.v still holds, l.fk -> r.v does NOT.
+  const Expression res_pred = CombineConjuncts(
+      {eq_cols("l.fk", "r.id"),
+       BinaryExpressionExp(ColumnValueExp("l.x"), BinaryOperation::kGreaterThan,
+                           ConstantValueExp(Value(int64_t{0})))});
+  const GroupId gloj_res = m.EnsureDerivedGroup({"l", "r"}, "loj_res");
+  ASSERT_TRUE(
+      m.AddExpression(gloj_res, Memo::NewOuterJoin(gl, gr, res_pred, 0)));
+  const auto& ploj_res = m.Get(gloj_res).logical_properties;
+  EXPECT_TRUE(ploj_res.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(ploj_res.Determines({"l.id"}, {"r.v"}));
+  EXPECT_FALSE(ploj_res.Determines({"l.fk"}, {"r.v"}));
+
+  // LEFT OUTER on non-key right column: l.id -> l.x holds, no CK or r.* FD.
+  const GroupId gloj_nk = m.EnsureDerivedGroup({"l", "r"}, "loj_nk");
+  ASSERT_TRUE(m.AddExpression(
+      gloj_nk, Memo::NewOuterJoin(gl, gr, eq_cols("l.fk", "r.non_key"), 0)));
+  const auto& ploj_nk = m.Get(gloj_nk).logical_properties;
+  EXPECT_TRUE(ploj_nk.Determines({"l.id"}, {"l.x"}));
+  EXPECT_FALSE(ploj_nk.IsUniqueOn({"l.id"}));
+  EXPECT_FALSE(ploj_nk.Determines({"l.id"}, {"r.v"}));
+  EXPECT_FALSE(ploj_nk.Determines({"l.fk"}, {"r.v"}));
+
+  // RIGHT OUTER symmetric mirror (with and without residual).
+  const GroupId groj = m.EnsureDerivedGroup({"l", "r"}, "roj_pk");
+  ASSERT_TRUE(m.AddExpression(
+      groj, Memo::NewOuterJoin(gl, gr, eq_cols("r.fk", "l.id"), 1)));
+  const auto& proj = m.Get(groj).logical_properties;
+  EXPECT_TRUE(proj.IsUniqueOn({"r.id"}));
+  EXPECT_TRUE(proj.IsNotNull("r.id"));
+  EXPECT_FALSE(proj.IsNotNull("l.id"));
+  EXPECT_FALSE(has_direct_fd(proj, "l.id", "l.x"));
+  EXPECT_TRUE(proj.Determines({"r.id"}, {"r.v"}));
+  EXPECT_TRUE(proj.Determines({"r.id"}, {"l.x"}));
+  EXPECT_TRUE(proj.Determines({"r.fk"}, {"l.x"}));
+
+  const Expression r_res_pred = CombineConjuncts(
+      {eq_cols("r.fk", "l.id"),
+       BinaryExpressionExp(ColumnValueExp("r.v"), BinaryOperation::kGreaterThan,
+                           ConstantValueExp(Value(int64_t{0})))});
+  const GroupId groj_res = m.EnsureDerivedGroup({"l", "r"}, "roj_res");
+  ASSERT_TRUE(
+      m.AddExpression(groj_res, Memo::NewOuterJoin(gl, gr, r_res_pred, 1)));
+  EXPECT_TRUE(m.Get(groj_res).logical_properties.IsUniqueOn({"r.id"}));
+  EXPECT_TRUE(m.Get(groj_res).logical_properties.Determines({"r.id"}, {"l.x"}));
+  EXPECT_FALSE(
+      m.Get(groj_res).logical_properties.Determines({"r.fk"}, {"l.x"}));
+
+  // FULL OUTER: neither side's FDs, NOT NULLs, or constants propagate.
+  const GroupId gfoj = m.EnsureDerivedGroup({"l", "r"}, "foj_pk");
+  ASSERT_TRUE(m.AddExpression(
+      gfoj, Memo::NewOuterJoin(gl, gr_const, eq_cols("l.id", "r.id"), 2)));
+  const auto& pfoj = m.Get(gfoj).logical_properties;
+  EXPECT_TRUE(pfoj.functional_dependencies.empty());
+  EXPECT_FALSE(pfoj.IsNotNull("l.id"));
+  EXPECT_FALSE(pfoj.IsNotNull("r.id"));
+  EXPECT_FALSE(pfoj.IsConstant("r.c"));
+
+  // 3. kMark and kSingle (on kJoin).
+  const GroupId gmark = m.EnsureDerivedGroup({"l", "r"}, "join_mark");
+  ASSERT_TRUE(m.AddExpression(
+      gmark,
+      LogicalExpression{.operation = LogicalOperator::kJoin,
+                        .children = {gl, gr},
+                        .join_type = static_cast<uint8_t>(JoinKind::kMark)}));
+  EXPECT_TRUE(m.Get(gmark).logical_properties.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(m.Get(gmark).logical_properties.Determines({"l.id"}, {"l.x"}));
+  EXPECT_FALSE(m.Get(gmark).logical_properties.Determines({"l.id"}, {"r.v"}));
+
+  const GroupId gsingle = m.EnsureDerivedGroup({"l", "r"}, "join_single");
+  ASSERT_TRUE(m.AddExpression(
+      gsingle,
+      LogicalExpression{.operation = LogicalOperator::kJoin,
+                        .children = {gl, gr},
+                        .predicate = res_pred,
+                        .join_type = static_cast<uint8_t>(JoinKind::kSingle)}));
+  const auto& psing = m.Get(gsingle).logical_properties;
+  EXPECT_TRUE(psing.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(psing.Determines({"l.id"}, {"l.x"}));
+  EXPECT_TRUE(psing.Determines({"l.id"}, {"r.v"}));
+  EXPECT_FALSE(psing.IsNotNull("r.id"));
+
+  // 4. kApply across join kinds.
+  for (const JoinKind jk :
+       {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kNullAwareAnti,
+        JoinKind::kMark, JoinKind::kSingle, JoinKind::kInner,
+        JoinKind::kLeftOuter, JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+    const GroupId gap = m.EnsureDerivedGroup(
+        {"l", "r"}, "apply_fd_" + std::to_string(static_cast<unsigned>(jk)));
+    ASSERT_TRUE(m.AddExpression(
+        gap, LogicalExpression{.operation = LogicalOperator::kApply,
+                               .children = {gl, gr},
+                               .join_type = static_cast<uint8_t>(jk)}));
+    const auto& pa = m.Get(gap).logical_properties;
+    const bool left_preserved =
+        jk != JoinKind::kRightOuter && jk != JoinKind::kFullOuter;
+    const bool keeps_ck =
+        IsSemiOrAntiJoinKind(jk) || IsMarkOrSingleJoinKind(jk);
+    EXPECT_EQ(pa.Determines({"l.id"}, {"l.x"}), left_preserved)
+        << static_cast<unsigned>(jk);
+    EXPECT_EQ(pa.IsUniqueOn({"l.id"}), keeps_ck) << static_cast<unsigned>(jk);
+    EXPECT_EQ(pa.Determines({"l.id"}, {"r.v"}), jk == JoinKind::kSingle)
+        << static_cast<unsigned>(jk);
+  }
+
+  // 5. OrderDfsa Sort elimination over MergeJoinPlan (LEFT OUTER): elides
+  // Sort(l.fk, r.v) without residual, keeps Sort with residual.
+  const Plan l_leaf = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan r_leaf = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Plan l_sorted = std::make_shared<SortPlan>(
+      l_leaf, std::vector<SortKey>{
+                  SortKey{.expression = ColumnValueExp(ColumnName("l", "fk")),
+                          .ascending = true,
+                          .nulls_first = true}});
+  const Plan r_sorted = std::make_shared<SortPlan>(
+      r_leaf, std::vector<SortKey>{
+                  SortKey{.expression = ColumnValueExp(ColumnName("r", "id")),
+                          .ascending = true,
+                          .nulls_first = true}});
+  const Plan mj_loj = std::make_shared<MergeJoinPlan>(
+      l_sorted, std::vector<ColumnName>{ColumnName("l", "fk")}, r_sorted,
+      std::vector<ColumnName>{ColumnName("r", "id")}, JoinKind::kLeftOuter);
+  const ImplementationRuleSet impl = DefaultImplementationRules();
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const auto apply_join_sort = [&](GroupId jg, std::string_view tag) {
+    LogicalExpression le{
+        .operation = LogicalOperator::kSort,
+        .children = {jg},
+        .target_list = {
+            NamedExpression("fk", ColumnValueExp(ColumnName("l", "fk"))),
+            NamedExpression("v", ColumnValueExp(ColumnName("r", "v")))},
+        .sort_ascending = {true, true},
+        .sort_nulls_first = {true, true}};
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = mj_loj, .estimated_rows = 100.0, .group = jg}};
+    const GroupId sg = m.EnsureDerivedGroup({"l", "r"}, tag);
+    for (const auto& rule : impl.Rules()) {
+      if (rule.Name() == "sort") {
+        return rule.Apply(m, sg, le, ch, PhysicalProperties{}, rctx);
+      }
+    }
+    return std::vector<PlanAlternative>{};
+  };
+  const auto no_res_alts = apply_join_sort(gloj, "sort_loj_elide");
+  ASSERT_EQ(no_res_alts.size(), 1U);
+  EXPECT_EQ(no_res_alts[0].plan.get(), mj_loj.get());
+  EXPECT_DOUBLE_EQ(no_res_alts[0].local_cost, 0.0);
+
+  const auto with_res_alts = apply_join_sort(gloj_res, "sort_loj_keep");
+  ASSERT_FALSE(with_res_alts.empty());
+  for (const auto& alt : with_res_alts) {
+    EXPECT_NE(alt.plan.get(), mj_loj.get());
+  }
+
+  // 6. Live SQL ORDER BY tie parity.
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+  auto db = Database::Create("join_fd_od_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  engine.SetBypassPlanCache(true);
+  engine.SetBypassTemplateCache(true);
+  auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    StatusOr<Executor> prep = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(prep.HasValue()) << sql << "\n" << engine.LastError();
+    std::vector<Row> rows;
+    if (prep.HasValue()) {
+      Row row;
+      while (prep.Value()->Next(&row, nullptr)) {
+        rows.push_back(row);
+      }
+    }
+    return rows;
+  };
+  {
+    TransactionContext ctx = db->BeginContext();
+    (void)run(ctx, "CREATE TABLE jl (id INT64 PRIMARY KEY, fk INT64, x INT64)");
+    (void)run(ctx, "CREATE TABLE jr (id INT64 PRIMARY KEY, u INT64, v INT64)");
+    (void)run(ctx, "CREATE UNIQUE INDEX idx_jr_u ON jr (u)");
+    (void)run(ctx, "CREATE INDEX idx_jl_fk ON jl (fk)");
+    (void)run(ctx,
+              "INSERT INTO jl VALUES (1, 10, 1), (2, 10, -1), (3, NULL, 1)");
+    (void)run(ctx,
+              "INSERT INTO jr VALUES (10, 10, 50), (20, NULL, 100), "
+              "(30, NULL, 200)");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  // Residual turns row (2, 10, -1) into NULL-pad: r.v NULLS FIRST must put
+  // NULL before 50.
+  const auto r_res =
+      run(ctx,
+          "SELECT jl.id, jl.fk, jr.v FROM jl LEFT JOIN jr "
+          "ON jl.fk = jr.id AND jl.x > 0 "
+          "ORDER BY jl.fk ASC NULLS FIRST, jr.v ASC NULLS FIRST");
+  ASSERT_EQ(r_res.size(), 3U);
+  EXPECT_EQ(r_res[0][0], Value(int64_t{3}));
+  EXPECT_TRUE(r_res[0][2].IsNull());
+  EXPECT_EQ(r_res[1][0], Value(int64_t{2}));
+  EXPECT_TRUE(r_res[1][2].IsNull());
+  EXPECT_EQ(r_res[2][0], Value(int64_t{1}));
+  EXPECT_EQ(r_res[2][2], Value(int64_t{50}));
+
+  // Same query with r.v DESC NULLS LAST must flip (1, 50) before (2, NULL).
+  const auto r_res_desc =
+      run(ctx,
+          "SELECT jl.id, jl.fk, jr.v FROM jl LEFT JOIN jr "
+          "ON jl.fk = jr.id AND jl.x > 0 "
+          "ORDER BY jl.fk ASC NULLS FIRST, jr.v DESC NULLS LAST");
+  ASSERT_EQ(r_res_desc.size(), 3U);
+  EXPECT_EQ(r_res_desc[1][0], Value(int64_t{1}));
+  EXPECT_EQ(r_res_desc[1][2], Value(int64_t{50}));
+  EXPECT_EQ(r_res_desc[2][0], Value(int64_t{2}));
+  EXPECT_TRUE(r_res_desc[2][2].IsNull());
+
+  // IS NOT DISTINCT FROM on nullable UNIQUE r.u matches both NULL rows for
+  // jl.id = 3; ORDER BY jl.id, jr.v DESC must keep 200 before 100.
+  const auto r_ns = run(ctx,
+                        "SELECT jl.id, jr.v FROM jl LEFT JOIN jr "
+                        "ON jl.fk IS NOT DISTINCT FROM jr.u "
+                        "WHERE jl.id = 3 ORDER BY jl.id ASC, jr.v DESC");
+  ASSERT_EQ(r_ns.size(), 2U);
+  EXPECT_EQ(r_ns[0][1], Value(int64_t{200}));
+  EXPECT_EQ(r_ns[1][1], Value(int64_t{100}));
+
+  // FULL OUTER JOIN: unmatched jr rows NULL-pad jl.fk and jl.x; ORDER BY
+  // jl.fk NULLS FIRST, jr.v DESC preserves tie ordering among NULL jl.fk rows.
+  const auto r_foj =
+      run(ctx,
+          "SELECT jl.fk, jr.v FROM jl FULL OUTER JOIN jr ON jl.fk = jr.id "
+          "ORDER BY jl.fk ASC NULLS FIRST, jr.v DESC NULLS LAST");
+  ASSERT_EQ(r_foj.size(), 5U);
+  EXPECT_TRUE(r_foj[0][0].IsNull());
+  EXPECT_EQ(r_foj[0][1], Value(int64_t{200}));
+  EXPECT_TRUE(r_foj[1][0].IsNull());
+  EXPECT_EQ(r_foj[1][1], Value(int64_t{100}));
+  EXPECT_TRUE(r_foj[2][0].IsNull());
+  EXPECT_TRUE(r_foj[2][1].IsNull());
+  EXPECT_EQ(r_foj[3][0], Value(int64_t{10}));
+  EXPECT_EQ(r_foj[3][1], Value(int64_t{50}));
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb::cascades
