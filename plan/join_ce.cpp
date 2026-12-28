@@ -1459,7 +1459,15 @@ std::optional<double> EstimateSubsetCs2(
     if (direct_overflow || (direct_total_w > 0.0L && direct_eval_w == 0.0L)) {
       mark_all_uncovered();
     } else if (direct_eval_w > 0.0L) {
-      eff_matched_w = direct_pass_w * (direct_total_w / direct_eval_w);
+      // Sampled CS2 (thresh < UINT64_MAX) can observe 0 passing pairs on a
+      // selective residual by chance; apply Laplace smoothing (0.5 pseudocount)
+      // instead of returning exact 0.0, while keeping exact unsampled CS2 at 0.
+      const long double pass_w =
+          (thresh < std::numeric_limits<uint64_t>::max() &&
+           direct_pass_w == 0.0L)
+              ? std::min(0.5L, direct_eval_w)
+              : direct_pass_w;
+      eff_matched_w = pass_w * (direct_total_w / direct_eval_w);
     } else {
       eff_matched_w = 0.0L;
     }
