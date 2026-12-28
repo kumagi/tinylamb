@@ -696,5 +696,95 @@ TEST(JoinCeTest, TightenRangeConditionalLpRelaxesByUnanalyzedDelta) {
   db->DeleteAll();
 }
 
+TEST(JoinCeTest, BuildSnapshotDeduplicatesNonEqsAndDropsConstTrue) {
+  const std::string path = "jce_dedup_noneq_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("ra", {Column("k", ValueType::kInt64),
+                                           Column("dt", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("rb", {Column("k", ValueType::kInt64),
+                                           Column("dt", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "ra", IndexSchema("idx_ra_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "rb", IndexSchema("idx_rb_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, ra, db->GetTable(ctx, "ra"));
+    ASSIGN_OR_ASSERT_FAIL(Table, rb, db->GetTable(ctx, "rb"));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          ra.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+      ASSERT_SUCCESS(
+          rb.Insert(ctx.txn_, Row({Value(i), Value((i * 2) + 1)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ra"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "rb"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ra, ro.GetTable("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rb, ro.GetTable("rb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sra,
+                        ro.GetStats("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, srb,
+                        ro.GetStats("rb"));
+  // Strip CS2 so residual non-equi predicates go through
+  // EstimateResidualNonEqSelectivity, where duplicates would square sel.
+  TableStatistics no_cs2_a = *sra;
+  no_cs2_a.SetExtendedStats({});
+  const auto sa_ptr = std::make_shared<TableStatistics>(no_cs2_a);
+
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp("ra.k"), BinaryOperation::kEquals, ColumnValueExp("rb.k"));
+  const Expression lt =
+      BinaryExpressionExp(ColumnValueExp("ra.dt"), BinaryOperation::kLessThan,
+                          ColumnValueExp("rb.dt"));
+  const Expression lt_clone =
+      BinaryExpressionExp(ColumnValueExp("ra.dt"), BinaryOperation::kLessThan,
+                          ColumnValueExp("rb.dt"));
+  const Expression ctrue = ConstantValueExp(Value(true));
+  const Expression nested =
+      BinaryExpressionExp(BinaryExpressionExp(lt, BinaryOperation::kAnd, ctrue),
+                          BinaryOperation::kAnd, lt_clone);
+
+  cascades::Memo memo;
+  ASSERT_SUCCESS(
+      memo.TryBuild({"ra", "rb"}, {{eq, {"ra", "rb"}}, {lt, {"ra", "rb"}}})
+          .GetStatus());
+  cascades::RuleContext rctx;
+  rctx.transaction = &ro;
+  rctx.tables = {{"ra", ra}, {"rb", rb}};
+  rctx.statistics = {{"ra", sa_ptr}, {"rb", srb}};
+  const plan_ir::RelBitSet all_bits = memo.RelBits({"ra", "rb"});
+
+  auto eval_primed = [&](const std::vector<Expression>& conjs) {
+    auto cache = MakeJoinCeCache();
+    EXPECT_TRUE(
+        PrimeJoinCeCache(*cache, memo, {"ra", "rb"}, conjs, rctx, false));
+    return EvalCachedJoinCeAndLpBound(*cache, all_bits, true, false);
+  };
+
+  const JoinCeOutcome base = eval_primed({eq, lt});
+  const JoinCeOutcome duped =
+      eval_primed({eq, lt, lt_clone, ctrue, nested, ctrue});
+  const JoinCeOutcome local = TryEvalCachedOrLocalJoinCeAndLpBound(
+      nullptr, memo, {"ra", "rb"}, {eq, lt, lt_clone, ctrue, nested}, all_bits,
+      true, true, false, rctx);
+
+  EXPECT_NE(base.ce.source, JoinCeSource::kNone);
+  EXPECT_GT(base.ce.rows, 8.5);
+  EXPECT_LT(base.ce.rows, 12.5);
+  EXPECT_DOUBLE_EQ(duped.ce.rows, base.ce.rows);
+  EXPECT_DOUBLE_EQ(local.ce.rows, base.ce.rows);
+
+  ASSERT_SUCCESS(ro.PreCommit());
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

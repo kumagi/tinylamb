@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <span>
 #include <string>
 #include <tuple>
@@ -70,6 +71,11 @@ bool IsMaskBitOn(std::span<const uint8_t> mask, uint64_t bit) noexcept {
   const size_t byte = static_cast<size_t>(bit >> 3U);
   return byte < mask.size() &&
          (mask[byte] & static_cast<uint8_t>(1U << (bit & 7U))) != 0;
+}
+
+bool IsConstTrue(const Expression& e) {
+  return e != nullptr && e->Type() == TypeTag::kConstantValue &&
+         !ContainsParameterSlot(e) && e->AsConstantValue().GetValue().Truthy();
 }
 
 bool IsNullOrNan(const Value& v) noexcept {
@@ -742,8 +748,9 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
       flat.push_back(fc);
     }
   }
+  std::set<std::pair<uint16_t, std::string>> seen_non_eqs;
   for (const Expression& c : flat) {
-    if (!c) {
+    if (!c || IsConstTrue(c)) {
       continue;
     }
     if (c->Type() == TypeTag::kBinaryExp &&
@@ -776,7 +783,8 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
       }
     }
     const uint16_t mask = expr_rel_mask(c);
-    if (std::popcount(mask) >= 2) {
+    if (std::popcount(mask) >= 2 &&
+        seen_non_eqs.emplace(mask, c->ToString()).second) {
       snap->non_eqs.push_back(JoinCeNonEq{mask, c});
     }
   }
