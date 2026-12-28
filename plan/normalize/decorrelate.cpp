@@ -1017,11 +1017,10 @@ bool CanCloneForMagicDomain(const LogicalNode& node) {
          SubtreeWithinDepth(node, kMaxUnnestDepth, kMaxSubExprDepth);
 }
 
-bool DemandGuardSafeToDuplicate(const Expr& guard) {
-  return !guard ||
-         (ExprWithinDepth(guard, kMaxSubExprDepth) &&
-          !ContainsVolatileCall(guard) && !ContainsParameterSlot(guard) &&
-          !relational_detail::ContainsQuery(guard));
+bool DemandGuardSafeToDuplicate(const cascades::Memo* ctx_memo,
+                                const Expr& guard) {
+  return !guard || (ExprWithinDepth(guard, kMaxSubExprDepth) &&
+                    ExprCannotThrow(ctx_memo, guard));
 }
 
 struct MagicDomain {
@@ -2022,7 +2021,7 @@ bool TryDecorrelateSelection(NodePtr& node, JoinKind kind,
     if (kind == JoinKind::kInner || kind == JoinKind::kAnti ||
         kind == JoinKind::kNullAwareAnti ||
         !CanCloneForMagicDomain(*node->kids[0]) ||
-        !DemandGuardSafeToDuplicate(options.demand_guard)) {
+        !DemandGuardSafeToDuplicate(ctx_memo, options.demand_guard)) {
       return false;
     }
     std::vector<CorrEq> eqs;
@@ -2475,8 +2474,9 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
       options.enable_cost_based_magic_sets &&
       ShouldUseMagicSetDomain(dom_rows, in_rows, in_cost, inner_vol, in_ndv,
                               outer_scan_rows);
-  const bool can_magic = CanCloneForMagicDomain(*node->kids[0]) &&
-                         DemandGuardSafeToDuplicate(options.demand_guard);
+  const bool can_magic =
+      CanCloneForMagicDomain(*node->kids[0]) &&
+      DemandGuardSafeToDuplicate(ctx_memo, options.demand_guard);
   const bool use_magic =
       (need_magic_for_having || need_magic_for_guard || use_magic_cost) &&
       can_magic;
@@ -2904,7 +2904,11 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
 bool SameSimpleColumnType(const Column& a, const Column& b) {
   if (a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
       a.IntegerBits() != b.IntegerBits() || a.IsBool() != b.IsBool() ||
-      a.IsVector() != b.IsVector() || a.GetCollation() != b.GetCollation()) {
+      a.IsVector() != b.IsVector() || a.GetCollation() != b.GetCollation() ||
+      a.GetDeclaredNumericKind() != b.GetDeclaredNumericKind() ||
+      a.MaxLength() != b.MaxLength() ||
+      a.NumericPrecision() != b.NumericPrecision() ||
+      a.NumericScale() != b.NumericScale()) {
     return false;
   }
   switch (a.Type()) {
@@ -4538,7 +4542,7 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
     return false;
   }
   if (!CanCloneForMagicDomain(outer) ||
-      !DemandGuardSafeToDuplicate(options.demand_guard) ||
+      !DemandGuardSafeToDuplicate(ctx_memo, options.demand_guard) ||
       !SubtreeWithinDepth(inner, kMaxUnnestDepth, kMaxSubExprDepth) ||
       SubtreeHasVolatileOrSample(inner) || SubtreeHasQueryOrParam(inner) ||
       SubtreeHasOpaqueOp(inner)) {

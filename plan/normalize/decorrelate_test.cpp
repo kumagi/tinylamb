@@ -3336,5 +3336,237 @@ TEST(DecorrelateTest, CloneRenamedLogicalNodePreservesRboFlagsAndFingerprint) {
             0x123456789ABCDEF0ULL);
 }
 
+TEST(DecorrelateTest, SameSimpleColumnTypeRejectsDeclaredWidthAndNumericKind) {
+  auto make_f32 = [](const char* name) {
+    Column c(name, ValueType::kDouble);
+    c.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+    return c;
+  };
+  auto make_f64 = [](const char* name) {
+    return Column(name, ValueType::kDouble);
+  };
+  auto make_vc = [](const char* name, uint64_t len) {
+    Column c(name, ValueType::kVarChar);
+    c.SetMaxLength(len);
+    return c;
+  };
+  auto make_vec = [](const char* name, uint16_t dim) {
+    Column c(name, ValueType::kBytes);
+    c.SetVectorDimension(dim);
+    return c;
+  };
+  auto make_num_dbl = [](const char* name, uint8_t p, uint8_t s) {
+    Column c(name, ValueType::kDouble);
+    c.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+    c.SetNumericParameters(p, s);
+    return c;
+  };
+
+  auto run_coalesce_share = [&](const Column& a, const Column& b) {
+    cascades::Memo memo;
+    memo.SetTableSchemas({{"o", Schema("o", {a, b})},
+                          {"r", Schema("r", {Column("v", a.Type())})}});
+    auto outer = MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression(
+               "__djfo_0",
+               FunctionCallExp("COALESCE",
+                               {ColumnValueExp(ColumnName("o", "a")),
+                                ColumnValueExp(ColumnName("o", "b"))}))}},
+        MakeScan("o"));
+    const Expression pred = UnaryExpressionExp(
+        ColumnValueExp(ColumnName("", "__djfo_0")), UO::kIsNotNull);
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = pred}, MakeScan("r"));
+    auto agg = MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression(
+               "cnt", AggregateExpressionExp(
+                          AT::kCount, ColumnValueExp(ColumnName("r", "v"))))}},
+        std::move(sel));
+    LogicalTree t{.root = MakeApply(std::move(outer), std::move(agg),
+                                    static_cast<uint8_t>(JoinKind::kSingle)),
+                  .context_memo = &memo};
+    DecorrelateOptions opts{.cte_registry = &memo.MutableCtes()};
+    EXPECT_EQ(DecorrelateTree(t.root, &memo, opts), 1U);
+    EXPECT_SUCCESS(VerifyLogicalTree(t));
+    EXPECT_FALSE(ContainsOp(*t.root, LO::kApply));
+
+    size_t anchors = 0;
+    size_t consumers = 0;
+    std::optional<Column> cte_col;
+    auto walk = [&](auto& self, const LogicalNode& cur) -> void {
+      if (cur.expr.operation == LO::kCteAnchor) {
+        ++anchors;
+        if (const auto* meta = memo.Ctes().Find(cur.expr.cte_id);
+            meta != nullptr && meta->output_schema.ColumnCount() == 1U) {
+          cte_col = meta->output_schema.GetColumn(0);
+        }
+      } else if (cur.expr.operation == LO::kCteConsumer) {
+        ++consumers;
+      }
+      for (const auto& k : cur.kids) {
+        if (k) {
+          self(self, *k);
+        }
+      }
+    };
+    walk(walk, *t.root);
+    return std::tuple{anchors, consumers, cte_col};
+  };
+
+  {
+    const auto [a, c, col] = run_coalesce_share(make_f32("a"), make_f64("b"));
+    EXPECT_EQ(a, 0U);
+    EXPECT_EQ(c, 0U);
+    EXPECT_FALSE(col.has_value());
+  }
+  {
+    const auto [a, c, col] = run_coalesce_share(make_f32("a"), make_f32("b"));
+    EXPECT_EQ(a, 1U);
+    EXPECT_EQ(c, 2U);
+    ASSERT_TRUE(col.has_value());
+    EXPECT_EQ(col->GetDeclaredNumericKind(), DeclaredNumericKind::kFloat32);
+  }
+  {
+    const auto [a, c, col] =
+        run_coalesce_share(make_vc("a", 4), make_vc("b", 100));
+    EXPECT_EQ(a, 0U);
+    EXPECT_EQ(c, 0U);
+    EXPECT_FALSE(col.has_value());
+  }
+  {
+    const auto [a, c, col] =
+        run_coalesce_share(make_vc("a", 4), make_vc("b", 4));
+    EXPECT_EQ(a, 1U);
+    EXPECT_EQ(c, 2U);
+    ASSERT_TRUE(col.has_value());
+    EXPECT_EQ(col->MaxLength(), 4U);
+  }
+  {
+    const auto [a, c, col] =
+        run_coalesce_share(make_vec("a", 4), make_vec("b", 8));
+    EXPECT_EQ(a, 0U);
+    EXPECT_EQ(c, 0U);
+    EXPECT_FALSE(col.has_value());
+  }
+  {
+    const auto [a, c, col] =
+        run_coalesce_share(make_vec("a", 4), make_vec("b", 4));
+    EXPECT_EQ(a, 1U);
+    EXPECT_EQ(c, 2U);
+    ASSERT_TRUE(col.has_value());
+    EXPECT_TRUE(col->IsVector());
+    EXPECT_EQ(col->VectorDimension(), 4U);
+  }
+  {
+    const auto [a, c, col] =
+        run_coalesce_share(make_num_dbl("a", 10, 2), make_num_dbl("b", 20, 2));
+    EXPECT_EQ(a, 0U);
+    EXPECT_EQ(c, 0U);
+    EXPECT_FALSE(col.has_value());
+  }
+  {
+    const auto [a, c, col] =
+        run_coalesce_share(make_num_dbl("a", 10, 2), make_num_dbl("b", 10, 2));
+    EXPECT_EQ(a, 1U);
+    EXPECT_EQ(c, 2U);
+    ASSERT_TRUE(col.has_value());
+    EXPECT_EQ(col->NumericPrecision(), 10U);
+    EXPECT_EQ(col->NumericScale(), 2U);
+  }
+}
+
+TEST(DecorrelateTest, ThrowingDemandGuardBlocksDuplicationAndSentinelDomain) {
+  cascades::Memo memo = MakeSchemaMemo();
+  const Expression bad_guard = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                          ColumnValueExp(ColumnName("o", "x"))),
+      BO::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+  const Expression good_guard = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("o", "x")), BO::kGreaterThan,
+      ConstantValueExp(Value(int64_t{0})));
+
+  // Uncorrelated sentinel domain (Limit(1)) must reject throwing or untyped
+  // demand_guard, while allowing a provably non-throwing guard.
+  {
+    LogicalTree bad{.root = MakeApply(MakeScan("o"), MakeScan("r"),
+                                      static_cast<uint8_t>(JoinKind::kSingle)),
+                    .context_memo = &memo};
+    EXPECT_EQ(DecorrelateTree(bad.root, &memo,
+                              DecorrelateOptions{.demand_guard = bad_guard}),
+              0U);
+    EXPECT_TRUE(ContainsOp(*bad.root, LO::kApply));
+
+    LogicalTree no_memo{.root =
+                            MakeApply(MakeScan("o"), MakeScan("r"),
+                                      static_cast<uint8_t>(JoinKind::kSingle))};
+    EXPECT_EQ(DecorrelateTree(no_memo.root, nullptr,
+                              DecorrelateOptions{.demand_guard = good_guard}),
+              0U);
+    EXPECT_TRUE(ContainsOp(*no_memo.root, LO::kApply));
+
+    LogicalTree good{.root = MakeApply(MakeScan("o"), MakeScan("r"),
+                                       static_cast<uint8_t>(JoinKind::kSingle)),
+                     .context_memo = &memo};
+    EXPECT_EQ(DecorrelateTree(good.root, &memo,
+                              DecorrelateOptions{.demand_guard = good_guard}),
+              1U);
+    EXPECT_SUCCESS(VerifyLogicalTree(good));
+    EXPECT_FALSE(ContainsOp(*good.root, LO::kApply));
+  }
+
+  // Correlated simple selection, global aggregate, and general D-join paths
+  // must also reject a throwing demand_guard.
+  {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+        MakeScan("r"));
+    LogicalTree simple{
+        .root = MakeApply(MakeScan("o"), std::move(sel),
+                          static_cast<uint8_t>(JoinKind::kSingle)),
+        .context_memo = &memo};
+    EXPECT_EQ(DecorrelateTree(simple.root, &memo,
+                              DecorrelateOptions{.demand_guard = bad_guard}),
+              0U);
+    EXPECT_TRUE(ContainsOp(*simple.root, LO::kApply));
+  }
+  {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+        MakeScan("r"));
+    auto agg = MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression(
+               "cnt", AggregateExpressionExp(
+                          AT::kCount, ConstantValueExp(Value(int64_t{1}))))}},
+        std::move(sel));
+    LogicalTree grouped{
+        .root = MakeApply(MakeScan("o"), std::move(agg),
+                          static_cast<uint8_t>(JoinKind::kSingle)),
+        .context_memo = &memo};
+    EXPECT_EQ(DecorrelateTree(grouped.root, &memo,
+                              DecorrelateOptions{.demand_guard = bad_guard}),
+              0U);
+    EXPECT_TRUE(ContainsOp(*grouped.root, LO::kApply));
+  }
+  {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("r", "v")), BO::kLessThan,
+               ColumnValueExp(ColumnName("o", "x")))},
+        MakeScan("r"));
+    LogicalTree djoin{
+        .root = MakeApply(MakeScan("o"), std::move(sel),
+                          static_cast<uint8_t>(JoinKind::kSingle)),
+        .context_memo = &memo};
+    EXPECT_EQ(DecorrelateTree(djoin.root, &memo,
+                              DecorrelateOptions{.demand_guard = bad_guard}),
+              0U);
+    EXPECT_TRUE(ContainsOp(*djoin.root, LO::kApply));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize
