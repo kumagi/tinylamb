@@ -8,10 +8,12 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/executor_base.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/lambda_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/merge_join_plan.hpp"
@@ -21,6 +23,8 @@
 #include "plan/relation_rename_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "query/googlesql_frontend.hpp"
+#include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "type/collation.hpp"
 
@@ -6728,6 +6732,343 @@ TEST(CascadesTest, LogicalPropertiesCteConsumerPropagationAndOrderDfsa) {
   EXPECT_NE(rev_alts[0].plan.get(), inlined_rn.get());
   EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
       m, m.Get(gc1), *inlined_rn, ColumnName("c1", "id"), *c1_a));
+}
+
+TEST(CascadesTest, LogicalPropertiesAggregationColumnIdAndOrderDfsa) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
+            Column("s", ValueType::kVarChar), ci_col,
+            Column("d", ValueType::kDouble)});
+
+  Memo m;
+  m.SetTableSchemas({{"t", tsc}});
+  const GroupId gt = m.Build({"t"});
+
+  // Grouped aggregation registers non-shadowing output aliases once per Memo,
+  // splits binary vs und:ci dependents, and drops redundant `sum_x` in
+  // OrderDfsa even when `plan_sc == nullptr`.
+  const GroupId gagg = m.EnsureDerivedGroup({"t"}, "agg_k");
+  const Expression sum_x_expr = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression max_ci_expr = AggregateExpressionExp(
+      AggregationType::kMax, ColumnValueExp(ColumnName("t", "ci")));
+  ASSERT_TRUE(m.AddExpression(
+      gagg, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {gt},
+                .target_list = {
+                    NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                    NamedExpression("sum_x", sum_x_expr),
+                    NamedExpression("max_ci", max_ci_expr)},
+                .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  const size_t reg_count_after_first = m.Columns().ColumnCount();
+  const auto k_cid = m.ResolveColumnId(ColumnName("t", "k"));
+  const auto sum_cid = m.Columns().FindColumn("", "sum_x");
+  ASSERT_TRUE(k_cid && sum_cid);
+  EXPECT_FALSE(m.Columns().LookupColumn(*sum_cid)->table_occ.Valid());
+
+  // Re-deriving is idempotent and does not inflate ColumnRegistry.
+  m.Get(gagg).logical_properties_stale = true;
+  m.EnsureLogicalProperties(gagg);
+  EXPECT_EQ(m.Columns().ColumnCount(), reg_count_after_first);
+  EXPECT_EQ(m.Columns().FindColumn("", "sum_x"), sum_cid);
+
+  // Separate Memo has independent per-Memo ColumnRegistry state.
+  Memo other_memo;
+  other_memo.SetTableSchemas({{"t", tsc}});
+  (void)other_memo.Build({"t"});
+  EXPECT_FALSE(other_memo.Columns().FindColumn("", "sum_x").has_value());
+
+  OrderDfsa dfsa;
+  OrderDfsa::GroupContext gctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gagg), /*plan_sc=*/nullptr, &gctx);
+  const uint32_t s_k = dfsa.Intern(std::array<OrderAtom, 1>{
+      {OrderAtom{*k_cid, true, true, Collation::kBinary}}});
+  const uint32_t s_k_sum = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*k_cid, true, true, Collation::kBinary},
+       OrderAtom{*sum_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(gctx, s_k_sum), s_k);
+
+  // Shadowing a base column (`SUM(t.x) AS x`) must not attach `t.x` or inflate
+  // the registry with an alias for `x`.
+  const auto x_cid = m.ResolveColumnId(ColumnName("t", "x"));
+  ASSERT_TRUE(x_cid.has_value());
+  const GroupId gshadow = m.EnsureDerivedGroup({"t"}, "agg_shadow");
+  ASSERT_TRUE(m.AddExpression(
+      gshadow,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("x", sum_x_expr)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_FALSE(m.Get(gshadow).logical_properties.Determines({"t.k"}, {"x"}));
+  EXPECT_FALSE(m.Get(gshadow).logical_properties.Determines({"t.k"}, {"t.x"}));
+
+  // ImplSort elides Sort(t.k, sum_x) over StreamAggregate ordered by t.k.
+  const Plan leaf = std::make_shared<ValuesPlan>(tsc, std::vector<Row>{});
+  const Plan sorted_k = std::make_shared<SortPlan>(
+      leaf, std::vector<SortKey>{
+                SortKey{.expression = ColumnValueExp(ColumnName("t", "k")),
+                        .ascending = true,
+                        .nulls_first = true}});
+  AggregatePayload payload;
+  payload.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName("t", "k")))};
+  payload.aggregates = {NamedExpression("sum_x", sum_x_expr),
+                        NamedExpression("max_ci", max_ci_expr)};
+  const Plan stream_agg = std::make_shared<StreamAggregatePlan>(
+      sorted_k, payload, /*order_proven_by_planner=*/true);
+  const Plan hash_agg = std::make_shared<HashAggregatePlan>(leaf, payload);
+  const ImplementationRuleSet impl = DefaultImplementationRules();
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const auto apply_sort = [&](GroupId cg, const Plan& cp,
+                              std::vector<ColumnName> cols,
+                              std::string_view tag) {
+    LogicalExpression le{.operation = LogicalOperator::kSort, .children = {cg}};
+    for (const ColumnName& cn : cols) {
+      le.target_list.emplace_back(cn.name, ColumnValueExp(cn));
+      le.sort_ascending.push_back(true);
+      le.sort_nulls_first.push_back(true);
+    }
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = cp, .estimated_rows = 100.0, .group = cg}};
+    const GroupId sg = m.EnsureDerivedGroup({"t"}, tag);
+    for (const auto& rule : impl.Rules()) {
+      if (rule.Name() == "sort") {
+        return rule.Apply(m, sg, le, ch, PhysicalProperties{}, rctx);
+      }
+    }
+    return std::vector<PlanAlternative>{};
+  };
+  const auto elided_alts = apply_sort(
+      gagg, stream_agg, {ColumnName("t", "k"), ColumnName("", "sum_x")},
+      "sort_agg_elide");
+  ASSERT_EQ(elided_alts.size(), 1U);
+  EXPECT_EQ(elided_alts[0].plan.get(), stream_agg.get());
+  EXPECT_DOUBLE_EQ(elided_alts[0].local_cost, 0.0);
+
+  const auto rev_agg_alts = apply_sort(
+      gagg, stream_agg, {ColumnName("", "sum_x"), ColumnName("t", "k")},
+      "sort_agg_rev");
+  ASSERT_FALSE(rev_agg_alts.empty());
+  EXPECT_NE(rev_agg_alts[0].plan.get(), stream_agg.get());
+
+  // SearchEngine enforcer drops redundant `sum_x` when sorting HashAggregate.
+  {
+    Memo em;
+    em.SetTableSchemas({{"t", tsc}});
+    const GroupId egt = em.Build({"t"});
+    const GroupId egagg = em.EnsureDerivedGroup({"t"}, "eagg");
+    ASSERT_TRUE(em.AddExpression(
+        egagg,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {egt},
+            .target_list = {
+                NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                NamedExpression("sum_x", sum_x_expr)},
+            .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+    ImplementationRuleSet custom_impl;
+    custom_impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = leaf, .local_cost = 1.0, .estimated_rows = 100.0}};
+        },
+        LogicalOperator::kScan));
+    custom_impl.Add(ImplementationRule(
+        "agg", Pattern::Op(LogicalOperator::kAggregation, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = hash_agg, .local_cost = 10.0, .estimated_rows = 50.0}};
+        },
+        LogicalOperator::kAggregation));
+    const RuleSet empty_rules;
+    SearchEngine se(std::move(em), empty_rules);
+    PhysicalProperties req;
+    req.ordering = {ColumnName("t", "k"), ColumnName("", "sum_x")};
+    req.sort_ascending = {true, true};
+    req.sort_nulls_first = {true, true};
+    req.ordering_required = true;
+    const auto best = se.Optimize(egagg, req, custom_impl, rctx);
+    ASSERT_TRUE(best.has_value());
+    ASSERT_EQ(best->plan->NodeKind(), PlanKind::kSort);
+    const auto& sp = static_cast<const SortPlan&>(*best->plan);
+    EXPECT_EQ(sp.Keys().size(), 1U);
+  }
+
+  // Ungrouped scalar aggregation marks output alias constant (not NOT NULL)
+  // and elides Sort over HashAggregate.
+  const GroupId gscalar = m.EnsureDerivedGroup({"t"}, "agg_scalar");
+  ASSERT_TRUE(m.AddExpression(
+      gscalar, LogicalExpression{
+                   .operation = LogicalOperator::kAggregation,
+                   .children = {gt},
+                   .target_list = {NamedExpression("total_x", sum_x_expr)}}));
+  const auto total_cid = m.Columns().FindColumn("", "total_x");
+  ASSERT_TRUE(total_cid.has_value());
+  const auto& sp = m.Get(gscalar).logical_properties;
+  EXPECT_TRUE(sp.IsConstant("total_x"));
+  EXPECT_TRUE(sp.Determines({}, {"total_x"}));
+  EXPECT_TRUE(sp.constant_column_ids.Test(total_cid->value));
+  EXPECT_FALSE(sp.IsNotNull("total_x"));
+  AggregatePayload spayload;
+  spayload.aggregates = {NamedExpression("total_x", sum_x_expr)};
+  const Plan scalar_agg = std::make_shared<HashAggregatePlan>(leaf, spayload);
+  const auto scalar_sort_alts = apply_sort(
+      gscalar, scalar_agg, {ColumnName("", "total_x")}, "sort_scalar_elide");
+  ASSERT_EQ(scalar_sort_alts.size(), 1U);
+  EXPECT_EQ(scalar_sort_alts[0].plan.get(), scalar_agg.get());
+
+  // Negative cases: und:ci group key, binary key sorted under und:ci, DOUBLE
+  // group key, UNION ALL (expanded GROUPING SETS), and mismatched grouping.
+  const GroupId gci = m.EnsureDerivedGroup({"t"}, "agg_ci");
+  ASSERT_TRUE(m.AddExpression(
+      gci, LogicalExpression{
+               .operation = LogicalOperator::kAggregation,
+               .children = {gt},
+               .target_list = {
+                   NamedExpression("ci", ColumnValueExp(ColumnName("t", "ci"))),
+                   NamedExpression("sum_x", sum_x_expr)},
+               .grouping_sets = {ColumnValueExp(ColumnName("t", "ci"))}}));
+  const auto ci_cid = m.ResolveColumnId(ColumnName("t", "ci"));
+  ASSERT_TRUE(ci_cid.has_value());
+  OrderDfsa::GroupContext ci_ctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gci), nullptr, &ci_ctx);
+  const uint32_t s_ci_sum = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*ci_cid, true, true, Collation::kCaseInsensitive},
+       OrderAtom{*sum_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(ci_ctx, s_ci_sum), s_ci_sum);
+
+  const GroupId gs = m.EnsureDerivedGroup({"t"}, "agg_s");
+  ASSERT_TRUE(m.AddExpression(
+      gs, LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {gt},
+              .target_list = {
+                  NamedExpression("s", ColumnValueExp(ColumnName("t", "s"))),
+                  NamedExpression("sum_x", sum_x_expr)},
+              .grouping_sets = {ColumnValueExp(ColumnName("t", "s"))}}));
+  const auto s_cid = m.ResolveColumnId(ColumnName("t", "s"));
+  ASSERT_TRUE(s_cid.has_value());
+  OrderDfsa::GroupContext s_ctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gs), nullptr, &s_ctx);
+  const uint32_t s_bin_s_sum = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kBinary},
+       OrderAtom{*sum_cid, true, true, Collation::kBinary}}});
+  const uint32_t s_bin_s = dfsa.Intern(std::array<OrderAtom, 1>{
+      {OrderAtom{*s_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_bin_s_sum), s_bin_s);
+  const uint32_t s_ci_req_sum = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kCaseInsensitive},
+       OrderAtom{*sum_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_ci_req_sum), s_ci_req_sum);
+
+  const GroupId gd = m.EnsureDerivedGroup({"t"}, "agg_d");
+  ASSERT_TRUE(m.AddExpression(
+      gd, LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {gt},
+              .target_list = {
+                  NamedExpression("d", ColumnValueExp(ColumnName("t", "d"))),
+                  NamedExpression("sum_x", sum_x_expr)},
+              .grouping_sets = {ColumnValueExp(ColumnName("t", "d"))}}));
+  EXPECT_TRUE(m.Get(gd).logical_properties.functional_dependencies.empty());
+
+  const GroupId gua = m.EnsureDerivedGroup({"t"}, "agg_gsets_ua");
+  ASSERT_TRUE(m.AddExpression(
+      gua, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                             .children = {gagg, gagg}}));
+  EXPECT_TRUE(m.Get(gua).logical_properties.functional_dependencies.empty());
+
+  const GroupId gmis = m.EnsureDerivedGroup({"t"}, "agg_mismatch");
+  ASSERT_TRUE(m.AddExpression(
+      gmis, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {gt},
+                .target_list = {
+                    NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                    NamedExpression("sum_x", sum_x_expr)},
+                .partition_by = {ColumnValueExp(ColumnName("t", "x"))},
+                .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_TRUE(m.Get(gmis).logical_properties.functional_dependencies.empty());
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+  auto db = Database::Create("agg_fd_od_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  engine.SetBypassPlanCache(true);
+  engine.SetBypassTemplateCache(true);
+  auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    StatusOr<Executor> prep = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(prep.HasValue()) << sql << "\n" << engine.LastError();
+    std::vector<Row> rows;
+    if (prep.HasValue()) {
+      Row row;
+      while (prep.Value()->Next(&row, nullptr)) {
+        rows.push_back(row);
+      }
+    }
+    return rows;
+  };
+  {
+    TransactionContext ctx = db->BeginContext();
+    (void)run(ctx,
+              "CREATE TABLE ag (k INT64, x INT64, s STRING, "
+              "ci STRING COLLATE 'und:ci')");
+    (void)run(ctx,
+              "INSERT INTO ag VALUES (1, 10, 'A', 'A'), (1, 5, 'a', 'a'), "
+              "(NULL, 7, 'a', 'a'), (2, 100, 'b', 'b')");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  // Binary GROUP BY s yields ('A', 10) and ('a', 12); ORDER BY s COLLATE
+  // 'und:ci', sum_x DESC must put ('a', 12) before ('A', 10).
+  const auto r_ci_tie = run(ctx,
+                            "SELECT s, SUM(x) AS sum_x FROM ag GROUP BY s "
+                            "ORDER BY s COLLATE 'und:ci' ASC, sum_x DESC");
+  ASSERT_EQ(r_ci_tie.size(), 3U);
+  EXPECT_EQ(r_ci_tie[0][0], Value("a"));
+  EXPECT_EQ(r_ci_tie[0][1], Value(int64_t{12}));
+  EXPECT_EQ(r_ci_tie[1][0], Value("A"));
+  EXPECT_EQ(r_ci_tie[1][1], Value(int64_t{10}));
+
+  // GROUPING SETS ((k), ()) yields two NULL-key rows (7 and 122); ORDER BY k,
+  // sum_x DESC must order 122 before 7.
+  const auto r_gs =
+      run(ctx,
+          "SELECT k, SUM(x) AS sum_x FROM ag GROUP BY GROUPING SETS ((k), ()) "
+          "ORDER BY k ASC NULLS FIRST, sum_x DESC");
+  ASSERT_EQ(r_gs.size(), 4U);
+  EXPECT_TRUE(r_gs[0][0].IsNull());
+  EXPECT_EQ(r_gs[0][1], Value(int64_t{122}));
+  EXPECT_TRUE(r_gs[1][0].IsNull());
+  EXPECT_EQ(r_gs[1][1], Value(int64_t{7}));
+
+  // Standard GROUP BY k ORDER BY k, sum_x preserves exact grouped totals.
+  const auto r_k = run(
+      ctx,
+      "SELECT k, SUM(x) AS sum_x FROM ag GROUP BY k ORDER BY k ASC, sum_x ASC");
+  ASSERT_EQ(r_k.size(), 3U);
+  EXPECT_TRUE(r_k[0][0].IsNull());
+  EXPECT_EQ(r_k[0][1], Value(int64_t{7}));
+  EXPECT_EQ(r_k[1][0], Value(int64_t{1}));
+  EXPECT_EQ(r_k[1][1], Value(int64_t{15}));
+  EXPECT_EQ(r_k[2][0], Value(int64_t{2}));
+  EXPECT_EQ(r_k[2][1], Value(int64_t{100}));
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades
