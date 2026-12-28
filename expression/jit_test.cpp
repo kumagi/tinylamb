@@ -29250,4 +29250,361 @@ TEST(JitTest, TinylambCompareTextOrdDirectByteSliceParity) {
   }
 }
 
+TEST(JitTest, Phase1W3BNoVolatileLoadsAndK17StatsEmitted) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitHtProbeStage::Kernel;
+  using M = JitHtProbeStage::CompositeMode;
+  using CCol = JitHtProbeStage::CompositeKeyCol;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  IrDumpCapture dump;
+  const auto star_d = JitHtProbeStage::Acquire(K::kStarStepDirect);
+  const auto star_b = JitHtProbeStage::Acquire(K::kStarStepBitset);
+  const auto star_s = JitHtProbeStage::Acquire(K::kStarStepSingleton);
+  const auto build_f = JitHtProbeStage::Acquire(K::kInsertBuildFlat16);
+  const auto comp = JitHtProbeStage::Acquire(K::kTupleComposite);
+  ASSERT_TRUE(star_d && star_b && star_s && build_f && comp);
+
+  std::vector<uint32_t> heads(20000, UINT32_MAX);
+  heads[7] = 42U;
+  std::vector<int64_t> keys(300, 7);
+  for (int pass = 0; pass < 2; ++pass) {
+    std::vector<uint16_t> out_p(300);
+    std::vector<uint32_t> out_b(300);
+    ASSERT_EQ(star_d->ProbeStarStep(StageProgram::HtLayout::kDirectArray,
+                                    heads.data(), 0, 19999, nullptr,
+                                    keys.data(), nullptr, nullptr, nullptr, 300,
+                                    false, out_p.data(), out_b.data()),
+              300U);
+  }
+
+  const std::array<uint64_t, 2> dhash{HashBytes64("x"), HashBytes64("y")};
+  std::vector<uint8_t> bbuf(16, 0);
+  const int64_t bk0 = 5;
+  std::memcpy(bbuf.data(), &bk0, sizeof(bk0));
+  const std::array<const uint8_t*, 1> bptrs{bbuf.data()};
+  const std::array<uint32_t, 1> bcodes{0};
+  std::vector<uint32_t> cheads(16, UINT32_MAX);
+  const uint64_t ch = HashCombine64(HashInt64(bk0), dhash[0]);
+  cheads[ch & 15U] = 0;
+  const std::array<uint32_t, 1> cnext{UINT32_MAX};
+  const std::array<uint16_t, 1> csalt{HashSpec::Salt16(ch)};
+  const std::array<int64_t, 4> pk0{5, 6, 5, 5};
+  const std::array<uint8_t, 4> pk1{0, 0, 1, 0};
+  const std::array<CCol, 2> cols{{
+      {.code_bytes = 8,
+       .data = pk0.data(),
+       .null_bm = nullptr,
+       .remap = nullptr,
+       .dict_size = 0,
+       .build_offset = 0,
+       .dict_hashes = nullptr,
+       .build_codes = nullptr},
+      {.code_bytes = 1,
+       .data = pk1.data(),
+       .null_bm = nullptr,
+       .remap = nullptr,
+       .dict_size = 2,
+       .build_offset = 0,
+       .dict_hashes = dhash.data(),
+       .build_codes = bcodes.data()},
+  }};
+  for (int pass = 0; pass < 2; ++pass) {
+    std::array<uint32_t, 4> op{}, ob{};
+    size_t cc = 0;
+    ASSERT_EQ(comp->ProbeTupleComposite(
+                  M::kInner, cheads.data(), cnext.data(), csalt.data(),
+                  bptrs.data(), 15, cols.data(), 2, nullptr, 0, 4, op.data(),
+                  ob.data(), nullptr, nullptr, &cc),
+              2U);
+  }
+
+  // Direct-input dense BuildFusedGroupAggSsa must also emit zero load volatile.
+  // (Deferred expression-input hash fused agg retains jit_scalar.cpp:3190
+  // pin_defer until LICM preserves register pressure on wide scalar loops.)
+  const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> gkeys{{
+      {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput},
+  }};
+  const std::array<StageAggBinding, 1> gaggs{{
+      {.spec = {.kind = JitStageAggKind::kSumInt64,
+                .meta_kind_byte = 1,
+                .nullable = false,
+                .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+  }};
+  const auto fused = JitInt64Kernels::CompileFusedGroupedAggStage(gkeys, gaggs);
+  ASSERT_TRUE(fused.has_value());
+  {
+    const AggStateLayout& sl = fused->AggLayout();
+    const std::array<uint32_t, 2> dgids{0, 1};
+    const std::array<int64_t, 4> gk{0, 1, 0, 1};
+    const std::array<int64_t, 4> av{10, 20, 30, 40};
+    const int64_t* dkv[] = {gk.data()};
+    const uint64_t* dkn[] = {nullptr};
+    const int64_t* dav[] = {av.data()};
+    const uint64_t* dan[] = {nullptr};
+    std::vector<uint8_t> state(2 * sl.record_bytes, 0);
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dkv;
+    args.direct_key_nulls = dkn;
+    args.direct_agg_vals = dav;
+    args.direct_agg_nulls = dan;
+    args.dense_gids = dgids.data();
+    args.dense_span = 2;
+    args.state_buf = state.data();
+    args.num_groups = 2;
+    args.count = 4;
+    args.is_dense = true;
+    ASSERT_EQ(fused->RunFusedGroupedAggStage(args), 4U);
+  }
+  jit_detail::FlushJitStatsForTest();
+
+  auto check_no_volatile = [&](std::string_view prefix) {
+    const auto irs = dump.ReadMatching(prefix, ".ll");
+    ASSERT_FALSE(irs.empty()) << prefix;
+    for (const std::string& ir : irs) {
+      EXPECT_EQ(ir.find("load volatile"), std::string::npos) << prefix;
+    }
+  };
+  check_no_volatile("tinylamb_ht_probe_star_step_direct-");
+  check_no_volatile("tinylamb_ht_probe_star_step_direct_s10-");
+  check_no_volatile("tinylamb_ht_probe_star_step_bitset-");
+  check_no_volatile("tinylamb_ht_probe_star_step_singleton-");
+  check_no_volatile("tinylamb_ht_build_flat16-");
+  check_no_volatile("tinylamb_ht_probe_composite-");
+  check_no_volatile("tinylamb_ht_probe_composite_s");
+  check_no_volatile("tinylamb_group_agg_fused_dense");
+
+  const auto stats_path =
+      dump.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  std::ifstream in(stats_path);
+  ASSERT_TRUE(in.is_open()) << stats_path;
+  const std::string json((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  auto expect_k17_entry = [&](std::string_view tag_substr) {
+    const size_t pos = json.find(tag_substr);
+    ASSERT_NE(pos, std::string::npos) << tag_substr << "\n" << json;
+    size_t obj_end = json.find("},{\"name\":", pos);
+    if (obj_end == std::string::npos) obj_end = json.find("}],", pos);
+    ASSERT_NE(obj_end, std::string::npos) << tag_substr << "\n" << json;
+    const std::string_view rec(json.data() + pos, obj_end - pos + 1U);
+    EXPECT_NE(rec.find("\"monomorphic_probe_spec\":1"), std::string_view::npos)
+        << rec;
+  };
+  expect_k17_entry("\"tag\":\"tinylamb_ht_probe_star_step_direct_s10\"");
+  expect_k17_entry("\"tag\":\"tinylamb_ht_probe_composite_s");
+}
+
+TEST(JitTest, Phase1W3BProbeStarStepHoistedLookupMultiChunkAndEpochSwitch) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitHtProbeStage::Kernel;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  constexpr size_t kRows = 1024;
+  constexpr size_t kSpan = 20000;
+  std::vector<uint32_t> heads(kSpan, UINT32_MAX);
+  for (size_t i = 0; i < kSpan; i += 4U) {
+    heads[i] = static_cast<uint32_t>(i + 100U);
+  }
+  std::vector<int64_t> keys(kRows);
+  std::vector<uint64_t> nulls((kRows + 63U) / 64U, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    keys[i] = static_cast<int64_t>((i * 23U) % (kSpan + 50U)) - 10;
+    if ((i % 11U) == 0U) nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+  }
+
+  auto check_flags = [&](const JitHtProbeStage& st, const uint64_t* nbm,
+                         bool anti, bool with_build) {
+    std::vector<uint16_t> jp(kRows), cp(kRows);
+    std::vector<uint32_t> jb(kRows, 0xCAFEBABEU), cb(kRows, 0xCAFEBABEU);
+    const size_t jn = st.ProbeStarStep(
+        StageProgram::HtLayout::kDirectArray, heads.data(), 0, kSpan - 1U,
+        nullptr, keys.data(), nbm, nullptr, nullptr, kRows, anti, jp.data(),
+        with_build ? jb.data() : nullptr);
+    const size_t cn = ProbeStarStepTierC0(
+        StageProgram::HtLayout::kDirectArray, heads.data(), 0, kSpan - 1U,
+        nullptr, keys.data(), nbm, nullptr, nullptr, kRows, anti, cp.data(),
+        with_build ? cb.data() : nullptr);
+    ASSERT_EQ(jn, cn);
+    jp.resize(jn);
+    cp.resize(cn);
+    EXPECT_EQ(jp, cp);
+    if (with_build) {
+      jb.resize(jn);
+      cb.resize(cn);
+      EXPECT_EQ(jb, cb);
+    }
+  };
+
+  auto star = JitHtProbeStage::Acquire(K::kStarStepDirect);
+  ASSERT_TRUE(star.has_value());
+  for (int i = 0; i < 3; ++i) check_flags(*star, nullptr, false, true);
+  for (int i = 0; i < 2; ++i) check_flags(*star, nulls.data(), true, true);
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  star = JitHtProbeStage::Acquire(K::kStarStepDirect);
+  ASSERT_TRUE(star.has_value());
+  for (int i = 0; i < 2; ++i) check_flags(*star, nullptr, false, true);
+  for (int i = 0; i < 2; ++i) check_flags(*star, nulls.data(), true, true);
+}
+
+TEST(JitTest, Phase1W3BGuardedNullInputsAndTierParityWithMicroBuffer) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitHtProbeStage::Kernel;
+  using M = JitHtProbeStage::CompositeMode;
+  using CCol = JitHtProbeStage::CompositeKeyCol;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  constexpr size_t kRows = 300;
+  std::vector<int64_t> oob_keys(kRows, 5);
+  std::vector<uint32_t> heads(20000, UINT32_MAX);
+  heads[5] = 99U;
+  std::vector<uint8_t> bbuf(8, 0);
+  const int64_t bk0 = 5;
+  std::memcpy(bbuf.data(), &bk0, sizeof(bk0));
+  const std::array<const uint8_t*, 1> bptrs{bbuf.data()};
+  std::vector<uint32_t> cheads(16, UINT32_MAX);
+  const uint64_t ch = HashInt64(bk0);
+  cheads[ch & 15U] = 0;
+  const std::array<uint32_t, 1> cnext{UINT32_MAX};
+  const std::array<uint16_t, 1> csalt{HashSpec::Salt16(ch)};
+  const std::array<CCol, 1> ccols{{
+      {.code_bytes = 8,
+       .data = oob_keys.data(),
+       .null_bm = nullptr,
+       .remap = nullptr,
+       .dict_size = 0,
+       .build_offset = 0,
+       .dict_hashes = nullptr,
+       .build_codes = nullptr},
+  }};
+
+  for (const char* tier : {"d", "a", "b"}) {
+    const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    std::filesystem::path tier_d_dir;
+    std::optional<ScopedEnvVar> tier_d_dump_env;
+    if (std::string_view(tier) == "d") {
+      tier_d_dir = std::filesystem::temp_directory_path() /
+                   ("lamb-tierd-k17-" + RandomString());
+      std::filesystem::create_directories(tier_d_dir);
+      tier_d_dump_env.emplace("TINYLAMB_JIT_DUMP_DIR",
+                              tier_d_dir.string().c_str());
+    }
+
+    const auto star_b = JitHtProbeStage::Acquire(K::kStarStepBitset);
+    const auto star_d = JitHtProbeStage::Acquire(K::kStarStepDirect);
+    const auto comp = JitHtProbeStage::Acquire(K::kTupleComposite);
+    const auto ref = JitHtProbeStage::Acquire(K::kTupleU128);
+    ASSERT_TRUE(star_b && star_d && comp && ref) << tier;
+
+    // Dropped is_volatile on bitset descriptor load must not dereference null
+    // table_ptr when every key is outside [min_key, min_key + span - 1].
+    std::vector<uint16_t> bs_out(kRows);
+    EXPECT_EQ(star_b->ProbeStarStep(StageProgram::HtLayout::kBitset,
+                                    /*table_ptr=*/nullptr, 1000, 10, nullptr,
+                                    oob_keys.data(), nullptr, nullptr, nullptr,
+                                    kRows, false, bs_out.data(), nullptr),
+              0U)
+        << tier;
+
+    for (int pass = 0; pass < 2; ++pass) {
+      std::vector<uint16_t> jp(kRows), cp(kRows);
+      const size_t jn = star_d->ProbeStarStep(
+          StageProgram::HtLayout::kDirectArray, heads.data(), 0, 19999, nullptr,
+          oob_keys.data(), nullptr, nullptr, nullptr, kRows, false, jp.data(),
+          nullptr);
+      const size_t cn = ProbeStarStepTierC0(
+          StageProgram::HtLayout::kDirectArray, heads.data(), 0, 19999, nullptr,
+          oob_keys.data(), nullptr, nullptr, nullptr, kRows, false, cp.data(),
+          nullptr);
+      ASSERT_EQ(jn, cn) << tier;
+      jp.resize(jn);
+      cp.resize(cn);
+      EXPECT_EQ(jp, cp) << tier;
+
+      std::vector<uint32_t> jcp(kRows), rcp(kRows);
+      const size_t jcn = comp->ProbeTupleComposite(
+          M::kSemi, cheads.data(), cnext.data(), csalt.data(), bptrs.data(), 15,
+          ccols.data(), 1, nullptr, 0, kRows, jcp.data(), nullptr, nullptr,
+          nullptr, nullptr);
+      const size_t rcn = ref->ProbeTupleComposite(
+          M::kSemi, cheads.data(), cnext.data(), csalt.data(), bptrs.data(), 15,
+          ccols.data(), 1, nullptr, 0, kRows, rcp.data(), nullptr, nullptr,
+          nullptr, nullptr);
+      ASSERT_EQ(jcn, rcn) << tier;
+      jcp.resize(jcn);
+      rcp.resize(rcn);
+      EXPECT_EQ(jcp, rcp) << tier;
+    }
+
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> gkeys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput},
+    }};
+    const std::array<StageAggBinding, 1> gaggs{{
+        {.spec = {.kind = JitStageAggKind::kSumInt64,
+                  .meta_kind_byte = 1,
+                  .nullable = false,
+                  .needs_count = true},
+         .expr_index = StageAggBinding::kDirectInput},
+    }};
+    const auto fused =
+        JitInt64Kernels::CompileFusedGroupedAggStage(gkeys, gaggs);
+    ASSERT_TRUE(fused.has_value()) << tier;
+    const AggStateLayout& sl = fused->AggLayout();
+    const std::array<uint32_t, 2> dgids{0, 1};
+    const std::array<int64_t, 4> gk{0, 1, 0, 1};
+    const std::array<int64_t, 4> av{10, 20, 30, 40};
+    const int64_t* dkv[] = {gk.data()};
+    const uint64_t* dkn[] = {nullptr};
+    const int64_t* dav[] = {av.data()};
+    const uint64_t* dan[] = {nullptr};
+    std::vector<uint8_t> state(2 * sl.record_bytes, 0);
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dkv;
+    args.direct_key_nulls = dkn;
+    args.direct_agg_vals = dav;
+    args.direct_agg_nulls = dan;
+    args.dense_gids = dgids.data();
+    args.dense_span = 2;
+    args.state_buf = state.data();
+    args.num_groups = 2;
+    args.count = 0;
+    args.is_dense = true;
+    EXPECT_EQ(fused->RunFusedGroupedAggStage(args), 0U) << tier;
+    args.count = 4;
+    if (std::string_view(tier) == "d") {
+      // RunFusedGroupedAggStage intentionally declines Tier D.
+      EXPECT_EQ(fused->RunFusedGroupedAggStage(args), 0U) << tier;
+    } else {
+      ASSERT_EQ(fused->RunFusedGroupedAggStage(args), 4U) << tier;
+      EXPECT_EQ(
+          AggStateLayout::LoadI64(state.data(), sl.fields[0].value_offset), 40)
+          << tier;
+      EXPECT_EQ(AggStateLayout::LoadI64(state.data() + sl.record_bytes,
+                                        sl.fields[0].value_offset),
+                60)
+          << tier;
+    }
+    if (tier_d_dump_env.has_value()) {
+      jit_detail::FlushJitStatsForTest();
+      const auto stats_path =
+          tier_d_dir /
+          ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+      std::ifstream in(stats_path);
+      ASSERT_TRUE(in.is_open()) << stats_path;
+      const std::string json((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+      EXPECT_NE(json.find("\"tier\":\"D\""), std::string::npos) << json;
+      EXPECT_EQ(json.find("\"monomorphic_probe_spec\":1"), std::string::npos)
+          << json;
+      tier_d_dump_env.reset();
+      std::error_code ignored;
+      std::filesystem::remove_all(tier_d_dir, ignored);
+    }
+  }
+}
+
 }  // namespace tinylamb
