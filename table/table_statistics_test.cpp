@@ -3094,6 +3094,68 @@ TEST(TableStatisticsCeTest, ContainsSubstrAndRegexpUseBigramDfStats) {
   EXPECT_NEAR(p_not_common, 1.0 - p_common - 0.30, 1e-6);
 }
 
+TEST(TableStatisticsCeTest,
+     NotRegexpContainsSkipsBigramDfStatsForAsciiLetters) {
+  const Schema sc("logs", {Column("msg", ValueType::kVarChar)});
+  StreamingStatsCollector collector(sc);
+  for (int i = 0; i < 1000; ++i) {
+    if (i < 620) {
+      collector.AddRow(
+          Row({Value("normal heartbeat 202699 ok " + std::to_string(i))}));
+    } else if (i < 700) {
+      collector.AddRow(Row({Value("other event " + std::to_string(i))}));
+    } else {
+      collector.AddRow(Row({Value()}));
+    }
+  }
+  TableStatistics ts(sc);
+  ts.Assign(1000, collector.FinishStats(), 1, true);
+  ASSERT_NE(ts.Column(0).BigramDf(), nullptr);
+
+  auto re_call = [](const Value& pat) {
+    return FunctionCallExp("REGEXP_CONTAINS",
+                           {ColumnValueExp("msg"), ConstantValueExp(pat)});
+  };
+  const Expression cs_upper = FunctionCallExp(
+      "CONTAINS_SUBSTR",
+      {ColumnValueExp("msg"), ConstantValueExp(Value("HEARTBEAT"))});
+
+  const double p_re_upper =
+      ts.EstimateSelectivity(sc, re_call(Value("HEARTBEAT")));
+  const double p_not_re_upper = ts.EstimateSelectivity(
+      sc,
+      UnaryExpressionExp(re_call(Value("HEARTBEAT")), UnaryOperation::kNot));
+  const double p_not_re_lower = ts.EstimateSelectivity(
+      sc,
+      UnaryExpressionExp(re_call(Value("heartbeat")), UnaryOperation::kNot));
+  const double p_re_digits =
+      ts.EstimateSelectivity(sc, re_call(Value("202699")));
+  const double p_not_re_digits = ts.EstimateSelectivity(
+      sc, UnaryExpressionExp(re_call(Value("202699")), UnaryOperation::kNot));
+  const double p_not_re_empty = ts.EstimateSelectivity(
+      sc, UnaryExpressionExp(re_call(Value("")), UnaryOperation::kNot));
+  const double p_not_re_null = ts.EstimateSelectivity(
+      sc, UnaryExpressionExp(re_call(Value()), UnaryOperation::kNot));
+  const double p_cs_upper = ts.EstimateSelectivity(sc, cs_upper);
+  const double p_not_cs_upper = ts.EstimateSelectivity(
+      sc, UnaryExpressionExp(cs_upper, UnaryOperation::kNot));
+
+  // Positive side keeps BigramDfStats as a case-folded upper bound.
+  EXPECT_GT(p_re_upper, 0.50);
+  // Negated side skips BigramDfStats when ASCII letters are present.
+  EXPECT_DOUBLE_EQ(p_not_re_upper, 0.75);
+  EXPECT_DOUBLE_EQ(p_not_re_lower, 0.75);
+  // Case-insensitive CONTAINS_SUBSTR and letter-free REGEXP_CONTAINS still use
+  // it.
+  EXPECT_GT(p_re_digits, 0.50);
+  EXPECT_NEAR(p_not_re_digits, 1.0 - p_re_digits - 0.30, 1e-6);
+  EXPECT_GT(p_cs_upper, 0.50);
+  EXPECT_NEAR(p_not_cs_upper, 1.0 - p_cs_upper - 0.30, 1e-6);
+  // Exact empty and NULL patterns remain 0.0 under NOT.
+  EXPECT_NEAR(p_not_re_empty, 0.0, 1e-12);
+  EXPECT_DOUBLE_EQ(p_not_re_null, 0.0);
+}
+
 TEST(TableStatisticsCeTest, StreamingCollectorIncludesSchemaIndexAndFkForCs2) {
   const Schema sc(
       "fact",

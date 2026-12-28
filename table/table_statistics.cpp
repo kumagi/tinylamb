@@ -7879,6 +7879,12 @@ bool IsPureAscii(std::string_view sv) noexcept {
       sv, [](char c) { return static_cast<unsigned char>(c) < 0x80U; });
 }
 
+bool HasAsciiLetter(std::string_view sv) noexcept {
+  return std::ranges::any_of(sv, [](char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+  });
+}
+
 // Extracts mandatory ASCII literal fragments from trivial regexes (no
 // alternation, groups, character classes, or backreferences) for BigramDfStats.
 std::optional<std::string> ExtractTrivialRegexpBigramQuery(
@@ -8100,7 +8106,7 @@ std::optional<Value> ParsePrintedScalarLiteral(std::string_view sv) {
 
 std::optional<double> EstimateScalarFunctionPredicate(
     const TableStatistics& table, const Schema& schema, const Expression& expr,
-    double* unknown_frac_out = nullptr) {
+    double* unknown_frac_out = nullptr, bool negated = false) {
   if (!expr || expr->Type() != TypeTag::kFunctionCallExp) {
     return std::nullopt;
   }
@@ -8161,6 +8167,13 @@ std::optional<double> EstimateScalarFunctionPredicate(
       }
       query = pat;
     } else {
+      // BigramDfStats is ASCII-lowercased while REGEXP_CONTAINS is
+      // case-sensitive. Keep it on the positive side as a safe upper bound,
+      // but disable it under NOT whenever the pattern contains ASCII letters so
+      // case folding cannot invert an upper bound into an under-estimate.
+      if (negated && HasAsciiLetter(pat)) {
+        return std::nullopt;
+      }
       query = ExtractTrivialRegexpBigramQuery(pat);
     }
     if (!query.has_value()) {
@@ -9744,9 +9757,16 @@ double EstimatePredicate(const TableStatistics& table,
         unknown_frac = *comp_unk;
       } else if (ch && ch->Type() == TypeTag::kFunctionCallExp) {
         double fn_unk = 0.0;
-        if (EstimateScalarFunctionPredicate(table, schema, ch, &fn_unk)
-                .has_value()) {
-          unknown_frac = fn_unk;
+        if (const auto fn_sel = EstimateScalarFunctionPredicate(
+                table, schema, ch, &fn_unk, /*negated=*/true);
+            fn_sel.has_value()) {
+          return ClampProbability(1.0 - *fn_sel - fn_unk);
+        }
+        if (!ExtractCompositeAccessor(table, schema, ch).has_value()) {
+          if (is_blind_fallback != nullptr) {
+            *is_blind_fallback = true;
+          }
+          return 0.75;
         }
       }
       return ClampProbability(
