@@ -10511,5 +10511,192 @@ TEST(PipelineP3aTest, JoinPartitionChainBuildSideRuntimeCiSpillParity) {
   EXPECT_EQ(resident.size(), 7U);
 }
 
+TEST(PipelineP3aTest, SingleIntBatchResolveAndDoubleVsIntHavingParity) {
+  const std::string db_name = "p3a_sint_hav_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  auto exec_sql = [&](const std::string& sql,
+                      std::vector<Row>* rows_out = nullptr) -> Status {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_RETURN(QueryResult, res, SqlEngine(*db).Execute(tx, sql));
+    std::vector<Row> collected = res.Collect();
+    RETURN_IF_FAIL(res.GetStatus());
+    if (rows_out != nullptr) *rows_out = std::move(collected);
+    return tx.PreCommit();
+  };
+  auto explain_text = [&](const std::string& sql) -> std::string {
+    std::vector<Row> rows;
+    EXPECT_SUCCESS(exec_sql("EXPLAIN ANALYZE " + sql, &rows));
+    std::string out;
+    for (const Row& r : rows) {
+      if (r.Size() > 0 && r[0].type == ValueType::kVarChar) {
+        out += r[0].value.varchar_value;
+        out.push_back('\n');
+      }
+    }
+    return out;
+  };
+
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE t (k INT64, v DOUBLE, keep INT64)"));
+  {
+    // 20,000 distinct keys (> kMaxDenseSpan=16384 to force non-dense hash table
+    // and multiple rehashes) with sorted runs, scattered duplicates, NULL keys,
+    // INT64_MIN/INT64_MAX, and a selection column `keep`.
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable("t"));
+    for (int64_t i = 0; i < 20000; ++i) {
+      const int64_t key = i * 4 + 1;
+      const double val = (i % 1000 == 0) ? 160.0 : 10.0;
+      ASSERT_SUCCESS(
+          tbl->Insert(tx.txn_, Row({Value(key), Value(val), Value(int64_t{1})}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          tbl->Insert(tx.txn_, Row({Value(key), Value(val), Value(int64_t{1})}))
+              .GetStatus());
+      if (i % 500 == 0) {
+        ASSERT_SUCCESS(tbl->Insert(tx.txn_, Row({Value(key), Value(1000.0),
+                                                 Value(int64_t{0})}))
+                           .GetStatus());
+      }
+    }
+    // Scattered duplicate across earlier key and boundary INT64/NULL keys.
+    ASSERT_SUCCESS(tbl->Insert(tx.txn_, Row({Value(int64_t{5}), Value(285.0),
+                                             Value(int64_t{1})}))
+                       .GetStatus());
+    ASSERT_SUCCESS(
+        tbl->Insert(tx.txn_, Row({Value(std::numeric_limits<int64_t>::min()),
+                                  Value(300.0), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl->Insert(tx.txn_, Row({Value(std::numeric_limits<int64_t>::max()),
+                                  Value(301.0), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl->Insert(tx.txn_, Row({Value(), Value(200.0), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl->Insert(tx.txn_, Row({Value(), Value(200.0), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "t"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  const std::string q_gt =
+      "SELECT k FROM t WHERE keep = 1 GROUP BY k HAVING SUM(v) > 300 "
+      "ORDER BY k";
+  const std::string q_flipped =
+      "SELECT k FROM t WHERE keep = 1 GROUP BY k HAVING 300 < SUM(v) "
+      "ORDER BY k";
+  const std::string q_ne =
+      "SELECT COUNT(*) FROM (SELECT k FROM t WHERE keep = 1 GROUP BY k "
+      "HAVING SUM(v) != 20)";
+  const std::string q_distinct = "SELECT COUNT(DISTINCT k) FROM t";
+
+  std::vector<Row> gt_1t;
+  std::vector<Row> gt_4t;
+  std::vector<Row> flipped_1t;
+  std::vector<Row> gt_nojit;
+  std::vector<Row> gt_spill;
+  std::vector<Row> ne_rows;
+  std::vector<Row> dist_rows;
+  std::string ea_1t;
+  std::string ea_4t;
+  {
+    const ScopedEnvVar threads("TINYLAMB_MAX_THREADS", "1");
+    ASSERT_SUCCESS(exec_sql(q_gt, &gt_1t));
+    ASSERT_SUCCESS(exec_sql(q_flipped, &flipped_1t));
+    ASSERT_SUCCESS(exec_sql(q_ne, &ne_rows));
+    ASSERT_SUCCESS(exec_sql(q_distinct, &dist_rows));
+    ea_1t = explain_text(q_gt);
+  }
+  {
+    const ScopedEnvVar threads("TINYLAMB_MAX_THREADS", "4");
+    ASSERT_SUCCESS(exec_sql(q_gt, &gt_4t));
+    ea_4t = explain_text(q_gt);
+  }
+  {
+    const ScopedEnvVar nojit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    ASSERT_SUCCESS(exec_sql(q_gt, &gt_nojit));
+  }
+  {
+    const bool prev = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+    const ScopeExit restore(
+        [prev] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev); });
+    ASSERT_SUCCESS(exec_sql(q_gt, &gt_spill));
+  }
+
+  // 20 keys (i = 0, 1000, ..., 19000 -> 320.0) + key 5 (305.0) + INT64_MAX
+  // (301.0) + NULL (400.0) = 23 keys; INT64_MIN (300.0) is excluded.
+  EXPECT_EQ(gt_1t.size(), 23U);
+  EXPECT_EQ(gt_4t, gt_1t);
+  EXPECT_EQ(flipped_1t, gt_1t);
+  EXPECT_EQ(gt_nojit, gt_1t);
+  EXPECT_EQ(gt_spill, gt_1t);
+  // 23 above 300 + INT64_MIN (300.0) = 24 keys with SUM(v) != 20.
+  ASSERT_EQ(ne_rows.size(), 1U);
+  EXPECT_EQ(ne_rows[0][0], Value(int64_t{24}));
+  ASSERT_EQ(dist_rows.size(), 1U);
+  EXPECT_EQ(dist_rows[0][0], Value(int64_t{20002}));
+  if (!ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    EXPECT_NE(ea_1t.find("r16_pruned_groups="), std::string::npos) << ea_1t;
+    EXPECT_NE(ea_4t.find("r16_pruned_groups="), std::string::npos) << ea_4t;
+  }
+
+  // Tight memory budget fallback still produces exact parity.
+  {
+    const ScopedEnvVar tight("TINYLAMB_QUERY_MEMORY_BYTES", "524288");
+    std::vector<Row> gt_tight;
+    ASSERT_SUCCESS(exec_sql(q_gt, &gt_tight));
+    EXPECT_EQ(gt_tight, gt_1t);
+  }
+
+  // Exact 2^53 boundary vs inexact 2^53 + 1, -0.0, NaN, and pruned-group SUM
+  // overflow preservation.
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE e (k INT64, v DOUBLE)"));
+  ASSERT_SUCCESS(
+      exec_sql("INSERT INTO e VALUES "
+               "(1, 9007199254740992.0), "
+               "(2, 9007199254740992.0), (2, 2.0), "
+               "(3, -0.0), (3, 0.0), "
+               "(4, CAST('NaN' AS DOUBLE))"));
+  const std::string q_exact_b =
+      "SELECT k FROM e GROUP BY k HAVING SUM(v) = 9007199254740992 ORDER BY k";
+  const std::string q_inexact_b =
+      "SELECT k FROM e GROUP BY k HAVING SUM(v) = 9007199254740993 ORDER BY k";
+  const std::string q_zero =
+      "SELECT k FROM e GROUP BY k HAVING SUM(v) = 0 ORDER BY k";
+  std::vector<Row> r_exact;
+  std::vector<Row> r_inexact;
+  std::vector<Row> r_zero;
+  ASSERT_SUCCESS(exec_sql(q_exact_b, &r_exact));
+  ASSERT_SUCCESS(exec_sql(q_inexact_b, &r_inexact));
+  ASSERT_SUCCESS(exec_sql(q_zero, &r_zero));
+  const std::string ea_inexact = explain_text(q_inexact_b);
+
+  ASSERT_EQ(r_exact.size(), 1U);
+  EXPECT_EQ(r_exact[0][0], Value(int64_t{1}));
+  // 2^53 + 1 rounds to 2^53 in double, so ExtractHavingBounds must fall back
+  // (no r16_pruned_groups) and match TryEvaluateBinary's ToDouble semantics.
+  EXPECT_EQ(ea_inexact.find("r16_pruned_groups="), std::string::npos)
+      << ea_inexact;
+  ASSERT_EQ(r_zero.size(), 1U);
+  EXPECT_EQ(r_zero[0][0], Value(int64_t{3}));
+
+  // Finite SUM(DOUBLE) overflow on a group excluded by HAVING must still fail.
+  ASSERT_SUCCESS(exec_sql("CREATE TABLE ov (k INT64, v DOUBLE)"));
+  ASSERT_SUCCESS(
+      exec_sql("INSERT INTO ov VALUES (1, 1e308), (1, 1e308), (2, -5.0)"));
+  for (const char* threads_val : {"1", "4"}) {
+    const ScopedEnvVar threads("TINYLAMB_MAX_THREADS", threads_val);
+    std::vector<Row> ov_rows;
+    const Status ov_st = exec_sql(
+        "SELECT k FROM ov GROUP BY k HAVING SUM(v) < 0 ORDER BY k", &ov_rows);
+    EXPECT_FALSE(ov_st.ok());
+  }
+  (void)r_inexact;
+}
+
 }  // namespace
 }  // namespace tinylamb
