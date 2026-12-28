@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -32,6 +33,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -50,12 +52,16 @@
 #include "expression/expression.hpp"
 #include "index/index.hpp"
 #include "plan/aggregation_plan.hpp"
+#include "plan/distinct_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/constraint.hpp"
 #include "type/row.hpp"
@@ -824,6 +830,763 @@ TEST_F(HashSemiReductionSqlTest,
   EXPECT_EQ(rows[0][0], Value(int64_t{0}));
   EXPECT_EQ(rows[1][0], Value(int64_t{1}));
   EXPECT_EQ(rows[2][0], Value(int64_t{2}));
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST_F(HashSemiReductionSqlTest,
+       CompositeKeyDynamicFilterKeepsLSTableScanAndExactParity) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, fact,
+      database_->CreateTable(
+          setup, Schema("fact2", {Column("k1", ValueType::kInt64),
+                                  Column("k2", ValueType::kInt64),
+                                  Column("v", ValueType::kInt64)})));
+  for (int64_t i = 0; i < 9000; ++i) {
+    ASSERT_SUCCESS(fact.Insert(setup.txn_, Row({Value(i % 20),
+                                                Value((i * 7) % 15), Value(i)}))
+                       .GetStatus());
+  }
+  ASSERT_SUCCESS(
+      fact.Insert(setup.txn_, Row({Value{}, Value(int64_t{3}), Value(999)}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      fact.Insert(setup.txn_, Row({Value(int64_t{1}), Value{}, Value(1000)}))
+          .GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ro.txn_.SweepCommittedVersionChains();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl, ro.GetTable("fact2"));
+  const Schema dim_schema("dim2", {Column("k1", ValueType::kInt64),
+                                   Column("k2", ValueType::kInt64)});
+  const std::vector<Row> dim_rows{
+      Row({Value(int64_t{1}), Value(int64_t{7})}),
+      Row({Value(int64_t{2}), Value(int64_t{3})}),
+      Row({Value{}, Value(int64_t{3})}),
+  };
+  TableStatistics stats(fact_tbl->GetSchema());
+  ASSERT_SUCCESS(stats.Update(ro.txn_, *fact_tbl));
+  ro.txn_.SweepCommittedVersionChains();
+  Plan left = std::make_shared<FullScanPlan>(*fact_tbl, stats);
+  Plan right = std::make_shared<ValuesPlan>(dim_schema, dim_rows);
+  auto join = std::make_shared<ProductPlan>(
+      left,
+      std::vector<ColumnName>{ColumnName("fact2", "k1"),
+                              ColumnName("fact2", "k2")},
+      right,
+      std::vector<ColumnName>{ColumnName("dim2", "k1"),
+                              ColumnName("dim2", "k2")},
+      JoinKind::kInner);
+  join->PreferDynamicFilter(/*build_left=*/false);
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(join, ro, opts));
+  std::vector<Row> rows = Drain(exec.get());
+  ASSERT_SUCCESS(exec->GetStatus());
+  std::ostringstream explain;
+  exec->Dump(explain, 0);
+  const std::string plan = explain.str();
+
+  std::vector<int64_t> got_v;
+  got_v.reserve(rows.size());
+  for (const Row& r : rows) {
+    got_v.push_back(r[2].AsInt64());
+  }
+  std::sort(got_v.begin(), got_v.end());
+  std::vector<int64_t> want_v;
+  for (int64_t i = 0; i < 9000; ++i) {
+    const int64_t k1 = i % 20;
+    const int64_t k2 = (i * 7) % 15;
+    if ((k1 == 1 && k2 == 7) || (k1 == 2 && k2 == 3)) {
+      want_v.push_back(i);
+    }
+  }
+  EXPECT_EQ(got_v, want_v);
+  EXPECT_NE(fact_tbl->GetLSTableStore(), nullptr);
+  EXPECT_NE(plan.find("tuple("), std::string::npos) << plan;
+  EXPECT_NE(plan.find("ranges=lstable"), std::string::npos) << plan;
+
+  // All-NULL build side still opens the probe scan, publishes
+  // tuple(reject_all), keeps ranges=lstable, and prunes every probe row.
+  Plan null_right = std::make_shared<ValuesPlan>(
+      dim_schema, std::vector<Row>{Row({Value{}, Value(int64_t{3})})});
+  auto null_join = std::make_shared<ProductPlan>(
+      left,
+      std::vector<ColumnName>{ColumnName("fact2", "k1"),
+                              ColumnName("fact2", "k2")},
+      null_right,
+      std::vector<ColumnName>{ColumnName("dim2", "k1"),
+                              ColumnName("dim2", "k2")},
+      JoinKind::kInner);
+  null_join->PreferDynamicFilter(/*build_left=*/false);
+  ASSIGN_OR_ASSERT_FAIL(Executor, null_exec,
+                        PipelineLowering::LowerToExecutor(null_join, ro, opts));
+  EXPECT_TRUE(Drain(null_exec.get()).empty());
+  ASSERT_SUCCESS(null_exec->GetStatus());
+  std::ostringstream null_explain;
+  null_exec->Dump(null_explain, 0);
+  EXPECT_NE(null_explain.str().find("tuple(reject_all"), std::string::npos)
+      << null_explain.str();
+  EXPECT_NE(null_explain.str().find("ranges=lstable"), std::string::npos)
+      << null_explain.str();
+  EXPECT_NE(null_explain.str().find("actual_probe_rows=0"), std::string::npos)
+      << null_explain.str();
+
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST_F(HashSemiReductionSqlTest,
+       DistinctPropagatesScanOriginAndPushesDynamicFilter) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, fact,
+      database_->CreateTable(
+          setup, Schema("dist_fact", {Column("k", ValueType::kInt64),
+                                      Column("s", ValueType::kVarChar),
+                                      Column("v", ValueType::kInt64)})));
+  for (int64_t k = 0; k < 200; ++k) {
+    const std::string tag = "tag_" + std::to_string(k);
+    ASSERT_SUCCESS(
+        fact.Insert(setup.txn_, Row({Value(k), Value(tag.c_str()), Value(k)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        fact.Insert(setup.txn_, Row({Value(k), Value(tag.c_str()), Value(k)}))
+            .GetStatus());
+    ASSERT_SUCCESS(fact.Insert(setup.txn_, Row({Value(k), Value(tag.c_str()),
+                                                Value(k + 1000)}))
+                       .GetStatus());
+  }
+  ASSERT_SUCCESS(
+      fact.Insert(setup.txn_, Row({Value{}, Value("null_k"), Value(1)}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      fact.Insert(setup.txn_, Row({Value(int64_t{3}), Value("tag_3"), Value{}}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      fact.Insert(setup.txn_, Row({Value(int64_t{3}), Value("tag_3"), Value{}}))
+          .GetStatus());
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "dist_fact"));
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl,
+                        ro.GetTable("dist_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_stats,
+                        ro.GetStats("dist_fact"));
+  Plan scan = std::make_shared<FullScanPlan>(*fact_tbl, *fact_stats);
+  Plan distinct = std::make_shared<DistinctPlan>(scan);
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+
+  const Schema ls("dim", {Column("k", ValueType::kInt64)});
+  Plan left = std::make_shared<ValuesPlan>(
+      ls, std::vector<Row>{Row({Value(int64_t{3})}), Row({Value(int64_t{7})}),
+                           Row({Value{}})});
+  auto int_join = std::make_shared<ProductPlan>(
+      left, std::vector<ColumnName>{ColumnName("dim", "k")}, distinct,
+      std::vector<ColumnName>{ColumnName("dist_fact", "k")}, JoinKind::kInner);
+  int_join->PreferDynamicFilter(/*build_left=*/true);
+  ASSIGN_OR_ASSERT_FAIL(Executor, int_exec,
+                        PipelineLowering::LowerToExecutor(int_join, ro, opts));
+  std::vector<Row> int_rows = Drain(int_exec.get());
+  ASSERT_SUCCESS(int_exec->GetStatus());
+  std::ostringstream int_exp;
+  int_exec->Dump(int_exp, 0);
+
+  const Schema sls("sdim", {Column("s", ValueType::kVarChar)});
+  Plan sleft = std::make_shared<ValuesPlan>(
+      sls, std::vector<Row>{Row({Value("tag_7")}), Row({Value("TAG_7")})});
+  auto str_join = std::make_shared<ProductPlan>(
+      sleft, std::vector<ColumnName>{ColumnName("sdim", "s")}, distinct,
+      std::vector<ColumnName>{ColumnName("dist_fact", "s")}, JoinKind::kInner);
+  str_join->PreferDynamicFilter(/*build_left=*/true);
+  ASSIGN_OR_ASSERT_FAIL(Executor, str_exec,
+                        PipelineLowering::LowerToExecutor(str_join, ro, opts));
+  std::vector<Row> str_rows = Drain(str_exec.get());
+  ASSERT_SUCCESS(str_exec->GetStatus());
+  std::ostringstream str_exp;
+  str_exec->Dump(str_exp, 0);
+
+  if (!ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    EXPECT_NE(
+        int_exp.str().find("DynamicFilter build_side=left published=scan"),
+        std::string::npos)
+        << int_exp.str();
+  }
+  EXPECT_EQ(int_exp.str().find("no_probe_target"), std::string::npos)
+      << int_exp.str();
+  std::vector<std::string> int_text = Text(int_rows);
+  std::sort(int_text.begin(), int_text.end());
+  EXPECT_EQ(int_text,
+            (std::vector<std::string>{
+                "3|3|\"tag_3\"|1003", "3|3|\"tag_3\"|3", "3|3|\"tag_3\"|NULL",
+                "7|7|\"tag_7\"|1007", "7|7|\"tag_7\"|7"}));
+  if (!ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    EXPECT_NE(
+        str_exp.str().find("DynamicFilter build_side=left published=scan"),
+        std::string::npos)
+        << str_exp.str();
+  }
+  EXPECT_EQ(str_exp.str().find("no_probe_target"), std::string::npos)
+      << str_exp.str();
+  std::vector<std::string> str_text = Text(str_rows);
+  std::sort(str_text.begin(), str_text.end());
+  EXPECT_EQ(str_text, (std::vector<std::string>{"\"tag_7\"|7|\"tag_7\"|1007",
+                                                "\"tag_7\"|7|\"tag_7\"|7"}));
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST_F(HashSemiReductionSqlTest,
+       DistinctSkipsScanOriginForUnsafeShapesAndCollations) {
+  TransactionContext setup = database_->BeginContext();
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema sc("dist_guard",
+                  {Column("k", ValueType::kInt64), ci_col, bin_col,
+                   Column("d", ValueType::kDouble), u_col});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->CreateTable(setup, sc));
+  ASSERT_SUCCESS(tbl.Insert(setup.txn_, Row({Value(int64_t{1}), Value("Foo"),
+                                             Value("Foo"), Value(-0.0),
+                                             Value(int64_t{5}).WithUnsigned()}))
+                     .GetStatus());
+  ASSERT_SUCCESS(tbl.Insert(setup.txn_,
+                            Row({Value(int64_t{1}), Value("foo"), Value("Foo"),
+                                 Value(0.0), Value(int64_t{5}).WithUnsigned()}))
+                     .GetStatus());
+  ASSERT_SUCCESS(
+      tbl.Insert(setup.txn_,
+                 Row({Value(int64_t{2}), Value("Bar"), Value("Bar"),
+                      Value(std::numeric_limits<double>::quiet_NaN()),
+                      Value(int64_t{6}).WithUnsigned()}))
+          .GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_ptr,
+                        ro.GetTable("dist_guard"));
+  Plan scan = std::make_shared<FullScanPlan>(*tbl_ptr, TableStatistics(sc));
+  Plan full_dist = std::make_shared<DistinctPlan>(scan);
+  Plan dist_on = std::make_shared<DistinctPlan>(
+      scan,
+      std::vector<Expression>{ColumnValueExp(ColumnName("dist_guard", "k"))});
+  Plan lim_below =
+      std::make_shared<DistinctPlan>(std::make_shared<LimitPlan>(scan, 2, 0));
+  Plan lim_above = std::make_shared<LimitPlan>(full_dist, 2, 0);
+
+  auto lower_origin = [&](const Plan& p) {
+    PipelineGraph g;
+    LoweredStream s;
+    EXPECT_EQ(PipelineLowering::LowerNode(p, ro, HighBinder{}, &g, &s),
+              Status::kSuccess);
+    return s.scan_origin;
+  };
+  const auto full_origin = lower_origin(full_dist);
+  const auto on_origin = lower_origin(dist_on);
+  const auto below_origin = lower_origin(lim_below);
+  const auto above_origin = lower_origin(lim_above);
+
+  const Schema dls("ddim", {Column("d", ValueType::kDouble)});
+  Plan dleft = std::make_shared<ValuesPlan>(
+      dls,
+      std::vector<Row>{Row({Value(0.0)}),
+                       Row({Value(std::numeric_limits<double>::quiet_NaN())})});
+  auto djoin = std::make_shared<ProductPlan>(
+      dleft, std::vector<ColumnName>{ColumnName("ddim", "d")}, full_dist,
+      std::vector<ColumnName>{ColumnName("dist_guard", "d")}, JoinKind::kInner);
+  djoin->PreferDynamicFilter(/*build_left=*/true);
+  ASSIGN_OR_ASSERT_FAIL(Executor, dexec,
+                        PipelineLowering::LowerToExecutor(djoin, ro));
+  const std::vector<Row> drows = Drain(dexec.get());
+  ASSERT_SUCCESS(dexec->GetStatus());
+
+  ASSERT_TRUE(full_origin.has_value());
+  ASSERT_EQ(full_origin->size(), 5U);
+  EXPECT_FALSE((*full_origin)[0].empty());
+  EXPECT_TRUE((*full_origin)[1].empty());
+  EXPECT_FALSE((*full_origin)[2].empty());
+  EXPECT_TRUE((*full_origin)[3].empty());
+  EXPECT_TRUE((*full_origin)[4].empty());
+  EXPECT_FALSE(on_origin.has_value());
+  EXPECT_FALSE(below_origin.has_value());
+  EXPECT_FALSE(above_origin.has_value());
+  EXPECT_EQ(drows.size(), 1U);
+  EXPECT_DOUBLE_EQ(drows[0][4].AsDouble(), 0.0);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST_F(HashSemiReductionSqlTest,
+       L1bWaveBoundarySkipsSubtreeInsideDynamicFilterProbe) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, fact,
+      database_->CreateTable(
+          setup, Schema("l1b_fact", {Column("k", ValueType::kInt64),
+                                     Column("s", ValueType::kInt64)})));
+  for (int64_t k = 0; k < 400; ++k) {
+    ASSERT_SUCCESS(
+        fact.Insert(setup.txn_, Row({Value(k), Value(k % 3)})).GetStatus());
+    ASSERT_SUCCESS(fact.Insert(setup.txn_, Row({Value(k), Value((k + 1) % 3)}))
+                       .GetStatus());
+  }
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "l1b_fact"));
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl,
+                        ro.GetTable("l1b_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_stats,
+                        ro.GetStats("l1b_fact"));
+  auto make_agg_over_distinct = [&]() -> Plan {
+    Plan scan = std::make_shared<FullScanPlan>(*fact_tbl, *fact_stats);
+    Plan distinct = std::make_shared<DistinctPlan>(scan);
+    AggregatePayload payload{
+        .group_keys = {{"k", ColumnValueExp(ColumnName("l1b_fact", "k"))}},
+        .aggregates = {{"cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp(ColumnName(
+                                                          "l1b_fact", "s")))}},
+        .estimated_groups = 400.0,
+    };
+    return std::make_shared<HashAggregatePlan>(distinct, std::move(payload));
+  };
+  const Schema ls("dim", {Column("k", ValueType::kInt64)});
+  Plan small = std::make_shared<ValuesPlan>(
+      ls, std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})})});
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+
+  Plan right_probe = make_agg_over_distinct();
+  auto build_left_join = std::make_shared<ProductPlan>(
+      small, std::vector<ColumnName>{ColumnName("dim", "k")}, right_probe,
+      std::vector<ColumnName>{right_probe->GetSchema().GetColumn(0).Name()},
+      JoinKind::kInner);
+  build_left_join->PreferDynamicFilter(/*build_left=*/true);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, exec_bl,
+      PipelineLowering::LowerToExecutor(build_left_join, ro, opts));
+  const std::vector<Row> rows_bl = Drain(exec_bl.get());
+  ASSERT_SUCCESS(exec_bl->GetStatus());
+  std::ostringstream exp_bl;
+  exec_bl->Dump(exp_bl, 0);
+
+  Plan left_probe = make_agg_over_distinct();
+  auto build_right_join = std::make_shared<ProductPlan>(
+      left_probe,
+      std::vector<ColumnName>{left_probe->GetSchema().GetColumn(0).Name()},
+      small, std::vector<ColumnName>{ColumnName("dim", "k")}, JoinKind::kInner);
+  build_right_join->PreferDynamicFilter(/*build_left=*/false);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, exec_br,
+      PipelineLowering::LowerToExecutor(build_right_join, ro, opts));
+  const std::vector<Row> rows_br = Drain(exec_br.get());
+  ASSERT_SUCCESS(exec_br->GetStatus());
+  std::ostringstream exp_br;
+  exec_br->Dump(exp_br, 0);
+
+  Plan build_breaker = make_agg_over_distinct();
+  auto df_from_breaker = std::make_shared<ProductPlan>(
+      small, std::vector<ColumnName>{ColumnName("dim", "k")}, build_breaker,
+      std::vector<ColumnName>{build_breaker->GetSchema().GetColumn(0).Name()},
+      JoinKind::kInner);
+  df_from_breaker->PreferDynamicFilter(/*build_left=*/false);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, exec_bb,
+      PipelineLowering::LowerToExecutor(df_from_breaker, ro, opts));
+  const std::vector<Row> rows_bb = Drain(exec_bb.get());
+  ASSERT_SUCCESS(exec_bb->GetStatus());
+
+  EXPECT_EQ(dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec_bl.get()),
+            nullptr);
+  if (!ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    EXPECT_NE(exp_bl.str().find("DynamicFilter build_side=left published=scan"),
+              std::string::npos)
+        << exp_bl.str();
+  }
+  EXPECT_EQ(exp_bl.str().find("no_probe_target"), std::string::npos)
+      << exp_bl.str();
+  EXPECT_EQ(rows_bl.size(), 2U);
+  EXPECT_EQ(dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec_br.get()),
+            nullptr);
+  if (!ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    EXPECT_NE(
+        exp_br.str().find("DynamicFilter build_side=right published=scan"),
+        std::string::npos)
+        << exp_br.str();
+  }
+  EXPECT_EQ(exp_br.str().find("no_probe_target"), std::string::npos)
+      << exp_br.str();
+  EXPECT_EQ(rows_br.size(), 2U);
+  EXPECT_NE(dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec_bb.get()),
+            nullptr);
+  EXPECT_EQ(rows_bb.size(), 2U);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST_F(HashSemiReductionSqlTest,
+       L1bWaveReoptPreservesJoinCardinalityWhenNotDiverged) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, ta,
+      database_->CreateTable(setup,
+                             Schema("ce_a", {Column("k", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tb,
+      database_->CreateTable(setup,
+                             Schema("ce_b", {Column("k", ValueType::kInt64),
+                                             Column("w", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tc,
+      database_->CreateTable(setup,
+                             Schema("ce_c", {Column("k", ValueType::kInt64),
+                                             Column("z", ValueType::kInt64)})));
+  for (int64_t i = 0; i < 200; ++i) {
+    ASSERT_SUCCESS(
+        ta.Insert(setup.txn_, Row({Value(i), Value(i)})).GetStatus());
+  }
+  for (int64_t i = 0; i < 500; ++i) {
+    ASSERT_SUCCESS(
+        tb.Insert(setup.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+  }
+  for (int64_t i = 0; i < 400; ++i) {
+    ASSERT_SUCCESS(
+        tc.Insert(setup.txn_, Row({Value(i), Value(i * 3)})).GetStatus());
+  }
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "ce_a"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "ce_b"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "ce_c"));
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pa, ro.GetTable("ce_a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pb, ro.GetTable("ce_b"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pc, ro.GetTable("ce_c"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                        ro.GetStats("ce_a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                        ro.GetStats("ce_b"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sc,
+                        ro.GetStats("ce_c"));
+  Plan scan_a = std::make_shared<FullScanPlan>(*pa, *sa);
+  AggregatePayload p1{
+      .group_keys = {{"k", ColumnValueExp(ColumnName("ce_a", "k"))}},
+      .aggregates = {{"cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                    Expression{})}},
+      .estimated_groups = 180.0,
+  };
+  Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
+  Plan scan_b = std::make_shared<FullScanPlan>(*pb, *sb);
+  Plan scan_c = std::make_shared<FullScanPlan>(*pc, *sc);
+  auto j1 = std::make_shared<ProductPlan>(
+      wave1, std::vector<ColumnName>{wave1->GetSchema().GetColumn(0).Name()},
+      scan_b, std::vector<ColumnName>{ColumnName("ce_b", "k")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  j1->ApplyJoinCardinality(15, std::nullopt, std::nullopt, false, false);
+  auto j2 = std::make_shared<ProductPlan>(
+      j1, std::vector<ColumnName>{ColumnName("ce_b", "k")}, scan_c,
+      std::vector<ColumnName>{ColumnName("ce_c", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  j2->ApplyJoinCardinality(12, std::nullopt, std::nullopt, false, false);
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(j2, ro, opts));
+  auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+  ASSERT_NE(l1b, nullptr);
+  const std::vector<Row> rows = Drain(exec.get());
+  ASSERT_SUCCESS(exec->GetStatus());
+  std::ostringstream exp;
+  exec->Dump(exp, 0);
+  const std::string dump = exp.str();
+
+  auto loj = std::make_shared<ProductPlan>(
+      scan_b, std::vector<ColumnName>{ColumnName("ce_b", "k")}, wave1,
+      std::vector<ColumnName>{wave1->GetSchema().GetColumn(0).Name()},
+      HashJoinMode::kInMemory, JoinKind::kLeftOuter);
+  loj->ApplyJoinCardinality(500, std::nullopt, std::nullopt, false, false);
+  ASSIGN_OR_ASSERT_FAIL(Executor, lexec,
+                        PipelineLowering::LowerToExecutor(loj, ro, opts));
+  auto* ll1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(lexec.get());
+  ASSERT_NE(ll1b, nullptr);
+  const std::vector<Row> lrows = Drain(lexec.get());
+  ASSERT_SUCCESS(lexec->GetStatus());
+  std::ostringstream lexp;
+  lexec->Dump(lexp, 0);
+  const std::string ldump = lexp.str();
+
+  EXPECT_EQ(rows.size(), 200U);
+  EXPECT_EQ(l1b->LastStats().triggered, 0U);
+  EXPECT_NE(dump.find("rows_est=15 "), std::string::npos) << dump;
+  EXPECT_NE(dump.find("rows_est=12 "), std::string::npos) << dump;
+  EXPECT_EQ(dump.find("rows_est=100000"), std::string::npos) << dump;
+  EXPECT_EQ(dump.find("rows_est=40000000"), std::string::npos) << dump;
+  EXPECT_EQ(lrows.size(), 500U);
+  EXPECT_EQ(ll1b->LastStats().triggered, 0U);
+  EXPECT_NE(ldump.find("rows_est=500 "), std::string::npos) << ldump;
+  EXPECT_EQ(ldump.find("rows_est=100000"), std::string::npos) << ldump;
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST_F(HashSemiReductionSqlTest,
+       L1bWaveReoptScalesJoinCardinalityAndBoundsAggWhenDiverged) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, fact,
+      database_->CreateTable(
+          setup, Schema("df_fact", {Column("k", ValueType::kInt64),
+                                    Column("g", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, keys,
+      database_->CreateTable(
+          setup, Schema("df_keys", {Column("k", ValueType::kInt64)})));
+  for (int64_t i = 0; i < 400; ++i) {
+    ASSERT_SUCCESS(
+        fact.Insert(setup.txn_, Row({Value(i), Value(i % 5), Value(i)}))
+            .GetStatus());
+  }
+  for (int64_t i = 0; i < 80; ++i) {
+    ASSERT_SUCCESS(keys.Insert(setup.txn_, Row({Value(i)})).GetStatus());
+  }
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "df_fact"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "df_keys"));
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pf, ro.GetTable("df_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pk, ro.GetTable("df_keys"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sf,
+                        ro.GetStats("df_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sk,
+                        ro.GetStats("df_keys"));
+  auto make_wave1 = [&](double est_groups, bool empty_filter) -> Plan {
+    Plan scan_k = std::make_shared<FullScanPlan>(*pk, *sk);
+    if (empty_filter) {
+      Expression pred = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("df_keys", "k")),
+          BinaryOperation::kLessThan, ConstantValueExp(Value(int64_t{0})));
+      scan_k = std::make_shared<SelectionPlan>(scan_k, pred, *sk);
+    }
+    AggregatePayload p1{
+        .group_keys = {{"k", ColumnValueExp(ColumnName("df_keys", "k"))}},
+        .aggregates = {{"cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      Expression{})}},
+        .estimated_groups = est_groups,
+    };
+    return std::make_shared<HashAggregatePlan>(scan_k, std::move(p1));
+  };
+  Plan scan_f = std::make_shared<FullScanPlan>(*pf, *sf);
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+
+  Plan w_up = make_wave1(/*est_groups=*/1.0, /*empty_filter=*/false);
+  auto semi = std::make_shared<ProductPlan>(
+      scan_f, std::vector<ColumnName>{ColumnName("df_fact", "k")}, w_up,
+      std::vector<ColumnName>{w_up->GetSchema().GetColumn(0).Name()},
+      HashJoinMode::kInMemory, JoinKind::kSemi);
+  semi->ApplyJoinCardinality(2, std::nullopt, std::nullopt, false, false);
+  AggregatePayload outer_p{
+      .group_keys = {{"g", ColumnValueExp(ColumnName("df_fact", "g"))}},
+      .aggregates = {
+          {"c", AggregateExpressionExp(AggregationType::kCount, Expression{})}},
+      .estimated_groups = 2.0,
+  };
+  Plan root_semi =
+      std::make_shared<HashAggregatePlan>(semi, std::move(outer_p));
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec_semi,
+                        PipelineLowering::LowerToExecutor(root_semi, ro, opts));
+  auto* l1b_semi = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec_semi.get());
+  ASSERT_NE(l1b_semi, nullptr);
+  const std::vector<Row> rows_semi = Drain(exec_semi.get());
+  ASSERT_SUCCESS(exec_semi->GetStatus());
+  std::ostringstream exp_semi;
+  exec_semi->Dump(exp_semi, 0);
+  const std::string dump_semi = exp_semi.str();
+
+  auto semi_cap = std::make_shared<ProductPlan>(
+      scan_f, std::vector<ColumnName>{ColumnName("df_fact", "k")}, w_up,
+      std::vector<ColumnName>{w_up->GetSchema().GetColumn(0).Name()},
+      HashJoinMode::kInMemory, JoinKind::kSemi);
+  semi_cap->ApplyJoinCardinality(10, std::nullopt, std::nullopt, false, false);
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec_cap,
+                        PipelineLowering::LowerToExecutor(semi_cap, ro, opts));
+  const std::vector<Row> rows_cap = Drain(exec_cap.get());
+  ASSERT_SUCCESS(exec_cap->GetStatus());
+  std::ostringstream exp_cap;
+  exec_cap->Dump(exp_cap, 0);
+
+  Plan w_empty = make_wave1(/*est_groups=*/100.0, /*empty_filter=*/true);
+  auto semi_e = std::make_shared<ProductPlan>(
+      scan_f, std::vector<ColumnName>{ColumnName("df_fact", "k")}, w_empty,
+      std::vector<ColumnName>{w_empty->GetSchema().GetColumn(0).Name()},
+      HashJoinMode::kInMemory, JoinKind::kSemi);
+  semi_e->ApplyJoinCardinality(100, std::nullopt, std::nullopt, false, false);
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec_se,
+                        PipelineLowering::LowerToExecutor(semi_e, ro, opts));
+  const std::vector<Row> rows_se = Drain(exec_se.get());
+  ASSERT_SUCCESS(exec_se->GetStatus());
+  std::ostringstream exp_se;
+  exec_se->Dump(exp_se, 0);
+
+  auto anti_e = std::make_shared<ProductPlan>(
+      scan_f, std::vector<ColumnName>{ColumnName("df_fact", "k")}, w_empty,
+      std::vector<ColumnName>{w_empty->GetSchema().GetColumn(0).Name()},
+      HashJoinMode::kInMemory, JoinKind::kAnti);
+  anti_e->ApplyJoinCardinality(300, std::nullopt, std::nullopt, false, false);
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec_ae,
+                        PipelineLowering::LowerToExecutor(anti_e, ro, opts));
+  const std::vector<Row> rows_ae = Drain(exec_ae.get());
+  ASSERT_SUCCESS(exec_ae->GetStatus());
+  std::ostringstream exp_ae;
+  exec_ae->Dump(exp_ae, 0);
+
+  auto anti_up = std::make_shared<ProductPlan>(
+      scan_f, std::vector<ColumnName>{ColumnName("df_fact", "k")}, w_up,
+      std::vector<ColumnName>{w_up->GetSchema().GetColumn(0).Name()},
+      HashJoinMode::kInMemory, JoinKind::kAnti);
+  anti_up->ApplyJoinCardinality(300, std::nullopt, std::nullopt, false, false);
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec_au,
+                        PipelineLowering::LowerToExecutor(anti_up, ro, opts));
+  const std::vector<Row> rows_au = Drain(exec_au.get());
+  ASSERT_SUCCESS(exec_au->GetStatus());
+
+  Plan w_zero = make_wave1(/*est_groups=*/0.0, /*empty_filter=*/false);
+  auto inner_z = std::make_shared<ProductPlan>(
+      scan_f, std::vector<ColumnName>{ColumnName("df_fact", "k")}, w_zero,
+      std::vector<ColumnName>{w_zero->GetSchema().GetColumn(0).Name()},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  inner_z->ApplyJoinCardinality(0, std::nullopt, std::nullopt, false, false);
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec_iz,
+                        PipelineLowering::LowerToExecutor(inner_z, ro, opts));
+  const std::vector<Row> rows_iz = Drain(exec_iz.get());
+  ASSERT_SUCCESS(exec_iz->GetStatus());
+
+  EXPECT_EQ(rows_semi.size(), 5U);
+  EXPECT_EQ(l1b_semi->LastStats().triggered, 1U);
+  EXPECT_EQ(l1b_semi->LastStats().adapted_aggs, 1U);
+  EXPECT_NE(dump_semi.find("rows_est=160 "), std::string::npos) << dump_semi;
+  EXPECT_NE(dump_semi.find("rows_est=5 "), std::string::npos) << dump_semi;
+  EXPECT_EQ(rows_cap.size(), 80U);
+  EXPECT_NE(exp_cap.str().find("rows_est=400 "), std::string::npos)
+      << exp_cap.str();
+  EXPECT_EQ(exp_cap.str().find("rows_est=800"), std::string::npos)
+      << exp_cap.str();
+  EXPECT_TRUE(rows_se.empty());
+  EXPECT_NE(exp_se.str().find("rows_est=0 "), std::string::npos)
+      << exp_se.str();
+  EXPECT_EQ(rows_ae.size(), 400U);
+  EXPECT_NE(exp_ae.str().find("rows_est=400 "), std::string::npos)
+      << exp_ae.str();
+  EXPECT_EQ(rows_au.size(), 320U);
+  EXPECT_EQ(rows_iz.size(), 80U);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST_F(HashSemiReductionSqlTest, L1bWaveReoptOuterJoinDynamicFilterDirection) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, fact,
+      database_->CreateTable(
+          setup, Schema("oj_fact", {Column("k", ValueType::kInt64),
+                                    Column("g", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, keys,
+      database_->CreateTable(
+          setup, Schema("oj_keys", {Column("k", ValueType::kInt64)})));
+  for (int64_t i = 0; i < 400; ++i) {
+    ASSERT_SUCCESS(
+        fact.Insert(setup.txn_, Row({Value(i), Value(i % 5), Value(i)}))
+            .GetStatus());
+  }
+  for (int64_t i = 0; i < 80; ++i) {
+    ASSERT_SUCCESS(keys.Insert(setup.txn_, Row({Value(i)})).GetStatus());
+  }
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "oj_fact"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "oj_keys"));
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pf, ro.GetTable("oj_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pk, ro.GetTable("oj_keys"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sf,
+                        ro.GetStats("oj_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sk,
+                        ro.GetStats("oj_keys"));
+
+  auto run_outer = [&](JoinKind kind, bool wave_on_left) {
+    Plan scan_f = std::make_shared<FullScanPlan>(*pf, *sf);
+    Plan scan_k = std::make_shared<FullScanPlan>(*pk, *sk);
+    AggregatePayload p1{
+        .group_keys = {{"k", ColumnValueExp(ColumnName("oj_keys", "k"))}},
+        .aggregates = {{"cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      Expression{})}},
+        .estimated_groups = 1.0,
+    };
+    Plan w_up = std::make_shared<HashAggregatePlan>(scan_k, std::move(p1));
+    Plan left = wave_on_left ? w_up : scan_f;
+    Plan right = wave_on_left ? scan_f : w_up;
+    ColumnName lkey = wave_on_left ? w_up->GetSchema().GetColumn(0).Name()
+                                   : ColumnName("oj_fact", "k");
+    ColumnName rkey = wave_on_left ? ColumnName("oj_fact", "k")
+                                   : w_up->GetSchema().GetColumn(0).Name();
+    auto join = std::make_shared<ProductPlan>(
+        left, std::vector<ColumnName>{lkey}, right,
+        std::vector<ColumnName>{rkey}, HashJoinMode::kInMemory, kind);
+    join->ApplyJoinCardinality(80, std::nullopt, std::nullopt, false, false);
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    auto exec_or = PipelineLowering::LowerToExecutor(join, ro, opts);
+    EXPECT_TRUE(exec_or.HasValue()) << exec_or.GetStatus();
+    std::pair<size_t, std::string> out{0, {}};
+    if (!exec_or.HasValue()) {
+      return out;
+    }
+    Executor exec = exec_or.MoveValue();
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    EXPECT_NE(l1b, nullptr);
+    const std::vector<Row> rows = Drain(exec.get());
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    EXPECT_NE(l1b, nullptr);
+    if (l1b != nullptr) {
+      EXPECT_EQ(l1b->LastStats().triggered, 1U);
+    }
+    std::ostringstream exp;
+    exec->Explain(exp, 0);
+    out.first = rows.size();
+    out.second = exp.str();
+    return out;
+  };
+
+  // Preserved side on probe (invalid DF directions): must not enable DF or drop
+  // unmatched preserved rows.
+  const auto [lo_bad_rows, lo_bad_exp] =
+      run_outer(JoinKind::kLeftOuter, /*wave_on_left=*/false);
+  const auto [ro_bad_rows, ro_bad_exp] =
+      run_outer(JoinKind::kRightOuter, /*wave_on_left=*/true);
+  // Preserved side on build (valid DF directions): DF stays eligible.
+  const auto [lo_ok_rows, lo_ok_exp] =
+      run_outer(JoinKind::kLeftOuter, /*wave_on_left=*/true);
+  const auto [ro_ok_rows, ro_ok_exp] =
+      run_outer(JoinKind::kRightOuter, /*wave_on_left=*/false);
+
+  EXPECT_EQ(lo_bad_rows, 400U);
+  EXPECT_EQ(lo_bad_exp.find("DynamicFilter"), std::string::npos) << lo_bad_exp;
+  EXPECT_EQ(ro_bad_rows, 400U);
+  EXPECT_EQ(ro_bad_exp.find("DynamicFilter"), std::string::npos) << ro_bad_exp;
+  EXPECT_EQ(lo_ok_rows, 80U);
+  EXPECT_NE(lo_ok_exp.find("DynamicFilter build_side=left"), std::string::npos)
+      << lo_ok_exp;
+  EXPECT_EQ(ro_ok_rows, 80U);
+  EXPECT_NE(ro_ok_exp.find("DynamicFilter build_side=right"), std::string::npos)
+      << ro_ok_exp;
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 

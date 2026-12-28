@@ -28,6 +28,7 @@
 
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
+#include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/process.hpp"
 #include "common/statement_deadline.hpp"
@@ -60,6 +61,7 @@
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
+#include "type/date.hpp"
 #include "type/interval.hpp"
 #include "type/value.hpp"
 
@@ -381,9 +383,88 @@ std::vector<std::pair<std::string, Expr>> ExtractOrLocalEnvelopes(
   return out;
 }
 
+struct NonNullConstEqSet {
+  std::string col_key;
+  StrSet vals;
+  uint8_t rank{2};  // 0 = single '=', 1 = IN, 2 = multi-branch OR.
+};
+
+std::optional<NonNullConstEqSet> ExtractNonNullConstEqSet(
+    const Expr& e, bool match_unqualified_name) {
+  if (!e) {
+    return std::nullopt;
+  }
+  const auto col_key = [match_unqualified_name](const Expr& c) -> std::string {
+    if (!c || c->Type() != TT::kColumnValue) {
+      return {};
+    }
+    return match_unqualified_name ? c->AsColumnValue().GetColumnName().name
+                                  : ExpressionIdentity(c);
+  };
+  const auto is_non_null_const = [](const Expr& v) {
+    return v && v->Type() == TT::kConstantValue && !ContainsParameterSlot(v) &&
+           !v->AsConstantValue().GetValue().IsNull();
+  };
+  if (e->Type() == TT::kInExp) {
+    const auto& in = e->AsInExpression();
+    const std::string ck = col_key(in.child_);
+    if (ck.empty() || in.list_.empty()) {
+      return std::nullopt;
+    }
+    NonNullConstEqSet out{.col_key = ck, .vals = {}, .rank = 1};
+    out.vals.reserve(in.list_.size());
+    for (const Expr& item : in.list_) {
+      if (!is_non_null_const(item)) {
+        return std::nullopt;
+      }
+      out.vals.insert(ExpressionIdentity(item));
+    }
+    return out;
+  }
+  const auto disjs = relational_detail::SplitDisjuncts(e);
+  if (disjs.empty()) {
+    return std::nullopt;
+  }
+  NonNullConstEqSet out{
+      .col_key = {},
+      .vals = {},
+      .rank = static_cast<uint8_t>(disjs.size() == 1 ? 0 : 2)};
+  out.vals.reserve(disjs.size());
+  for (const Expr& d : disjs) {
+    if (!d || d->Type() != TT::kBinaryExp ||
+        d->AsBinaryExpression().Op() != BO::kEquals) {
+      return std::nullopt;
+    }
+    const auto& b = d->AsBinaryExpression();
+    std::string ck;
+    const Expr* val = nullptr;
+    if (b.Left() && b.Left()->Type() == TT::kColumnValue &&
+        is_non_null_const(b.Right())) {
+      ck = col_key(b.Left());
+      val = &b.Right();
+    } else if (b.Right() && b.Right()->Type() == TT::kColumnValue &&
+               is_non_null_const(b.Left())) {
+      ck = col_key(b.Right());
+      val = &b.Left();
+    } else {
+      return std::nullopt;
+    }
+    if (ck.empty() || (!out.col_key.empty() && out.col_key != ck)) {
+      return std::nullopt;
+    }
+    out.col_key = std::move(ck);
+    out.vals.insert(ExpressionIdentity(*val));
+  }
+  return out;
+}
+
 bool FilterImpliesEqOr(const Expr& filter, const Expr& env,
                        bool match_unqualified_name) {
   if (!filter || !env) {
+    return false;
+  }
+  const auto env_set = ExtractNonNullConstEqSet(env, match_unqualified_name);
+  if (!env_set || env_set->vals.empty()) {
     return false;
   }
   const auto col_key = [match_unqualified_name](const Expr& c) -> std::string {
@@ -393,47 +474,26 @@ bool FilterImpliesEqOr(const Expr& filter, const Expr& env,
     return match_unqualified_name ? c->AsColumnValue().GetColumnName().name
                                   : ExpressionIdentity(c);
   };
-  const auto match_eq = [&](const Expr& e, std::string* col_id,
-                            std::string* val_id) {
-    if (!e || e->Type() != TT::kBinaryExp ||
-        e->AsBinaryExpression().Op() != BO::kEquals) {
-      return false;
-    }
-    const auto& b = e->AsBinaryExpression();
-    const auto m = [&](const Expr& c, const Expr& v) {
-      if (!c || c->Type() != TT::kColumnValue || !v ||
-          v->Type() != TT::kConstantValue || ContainsParameterSlot(v) ||
-          v->AsConstantValue().GetValue().IsNull()) {
-        return false;
-      }
-      *col_id = col_key(c);
-      *val_id = ExpressionIdentity(v);
-      return !col_id->empty();
-    };
-    return m(b.Left(), b.Right()) || m(b.Right(), b.Left());
+  const auto is_subset = [&](const StrSet& sub) {
+    return !sub.empty() && sub.size() <= env_set->vals.size() &&
+           rg::all_of(sub, [&](const std::string& v) {
+             return env_set->vals.contains(v);
+           });
   };
-  std::string env_col;
-  StrSet env_vals;
-  for (const Expr& d : relational_detail::SplitDisjuncts(env)) {
-    std::string col_id;
-    std::string val_id;
-    if (!match_eq(d, &col_id, &val_id) ||
-        (!env_col.empty() && col_id != env_col)) {
-      return false;
-    }
-    env_col = std::move(col_id);
-    env_vals.insert(std::move(val_id));
-  }
-  if (env_col.empty() || env_vals.empty()) {
-    return false;
-  }
   for (const Expr& cand : SplitConjuncts(filter)) {
     if (!cand) {
       continue;
     }
+    if (const auto cs = ExtractNonNullConstEqSet(cand, match_unqualified_name);
+        cs && cs->col_key == env_set->col_key && is_subset(cs->vals)) {
+      return true;
+    }
+    // Predicate-context IN with NULL entries still rejects every value outside
+    // its non-null subset, so skip emitting a redundant wider envelope.
     if (cand->Type() == TT::kInExp) {
       const auto& in = cand->AsInExpression();
-      if (!in.child_ || col_key(in.child_) != env_col || in.list_.empty()) {
+      if (!in.child_ || col_key(in.child_) != env_set->col_key ||
+          in.list_.empty()) {
         continue;
       }
       bool has_non_null = false;
@@ -448,28 +508,12 @@ bool FilterImpliesEqOr(const Expr& filter, const Expr& env,
           continue;
         }
         has_non_null = true;
-        if (!env_vals.contains(ExpressionIdentity(item))) {
+        if (!env_set->vals.contains(ExpressionIdentity(item))) {
           all_in = false;
           break;
         }
       }
       if (has_non_null && all_in) {
-        return true;
-      }
-    } else {
-      bool ok = true;
-      bool any = false;
-      for (const Expr& d : relational_detail::SplitDisjuncts(cand)) {
-        std::string col_id;
-        std::string val_id;
-        if (!match_eq(d, &col_id, &val_id) || col_id != env_col ||
-            !env_vals.contains(val_id)) {
-          ok = false;
-          break;
-        }
-        any = true;
-      }
-      if (ok && any) {
         return true;
       }
     }
@@ -2656,8 +2700,71 @@ bool Memo::MergeScanFilter(GroupId group, const Expr& pred) {
               << tgt.relations.size() << " (tag=" << tgt.tag << ")";
     return false;
   }
-  const Expr next = CanonicalizeConjuncts(
+  Expr next = CanonicalizeConjuncts(
       tgt.filter ? BinaryExpressionExp(tgt.filter, BO::kAnd, pred) : pred);
+  if (auto cs = SplitConjuncts(next); cs.size() >= 2) {
+    std::vector<uint8_t> drop(cs.size(), 0);
+    bool any_dropped = false;
+    for (size_t lo = 0; lo < cs.size();) {
+      if (!SafePlannerPushdownExpression(*this, cs[lo])) {
+        ++lo;
+        continue;
+      }
+      size_t hi = lo + 1;
+      while (hi < cs.size() && SafePlannerPushdownExpression(*this, cs[hi])) {
+        ++hi;
+      }
+      if (hi - lo >= 2) {
+        std::vector<std::optional<NonNullConstEqSet>> sets(hi - lo);
+        size_t count = 0;
+        for (size_t k = lo; k < hi; ++k) {
+          sets[k - lo] =
+              ExtractNonNullConstEqSet(cs[k], /*match_unqualified_name=*/true);
+          if (sets[k - lo].has_value()) {
+            ++count;
+          }
+        }
+        if (count >= 2) {
+          for (size_t i = lo; i < hi; ++i) {
+            const auto& si = sets[i - lo];
+            if (!si.has_value()) {
+              continue;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              if (i == j || drop[j] != 0 || !sets[j - lo].has_value()) {
+                continue;
+              }
+              const auto& sj = *sets[j - lo];
+              if (sj.col_key != si->col_key ||
+                  sj.vals.size() > si->vals.size() ||
+                  !rg::all_of(sj.vals, [&](const std::string& v) {
+                    return si->vals.contains(v);
+                  })) {
+                continue;
+              }
+              if (sj.vals.size() < si->vals.size() || sj.rank < si->rank ||
+                  (sj.rank == si->rank && j < i)) {
+                drop[i] = 1;
+                any_dropped = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      lo = hi;
+    }
+    if (any_dropped) {
+      std::vector<Expr> kept;
+      kept.reserve(cs.size());
+      for (size_t i = 0; i < cs.size(); ++i) {
+        if (drop[i] == 0) {
+          kept.push_back(std::move(cs[i]));
+        }
+      }
+      next = CanonicalizeConjuncts(CombineConjuncts(kept));
+    }
+  }
   if (!SameExpr(tgt.filter, next)) {
     const GroupId gid = tgt.id;
     EraseGroupCongruence(gid);
@@ -4023,6 +4130,203 @@ bool IsUnsafeCdcPredicate(const Memo& m, const Expr& e, const StrVec& scope) {
   return eff.may_throw && SummarizeEffects(e).may_throw;
 }
 
+const Column* LookupCdcScopeCol(const Memo& m, const Col& col,
+                                const StrVec& scope) {
+  if (col.name == "*") {
+    return nullptr;
+  }
+  if (!col.schema.empty()) {
+    return LookupMemoCol(m, col);
+  }
+  const auto& schemas = m.GetTableSchemas();
+  const Column* hit = nullptr;
+  for (const std::string& r : scope) {
+    const auto sit = schemas.find(r);
+    if (sit == schemas.end()) {
+      return nullptr;
+    }
+    if (const Column* c = LookupSchemaCol(sit->second, col.name)) {
+      if (hit != nullptr) {
+        return nullptr;
+      }
+      hit = c;
+    }
+  }
+  return hit;
+}
+
+bool IsDateScopeCol(const Memo& m, const Expr& e, const StrVec& scope) {
+  if (!e || e->Type() != TT::kColumnValue) {
+    return false;
+  }
+  const Column* c =
+      LookupCdcScopeCol(m, e->AsColumnValue().GetColumnName(), scope);
+  return c != nullptr && c->Type() == VT::kDate && !c->IsUnsigned() &&
+         !c->IsBool();
+}
+
+// Matches a constant day-only shift of a DATE column (`d +/- k`, `k + d`,
+// `d +/- INTERVAL`, `INTERVAL + d`, or `DATE_ADD`/`DATE_SUB` with DAY/WEEK).
+bool ExtractCdcDateDayShift(const Memo& m, const Expr& expr,
+                            const StrVec& scope, Expr* out_col,
+                            int64_t* out_days) {
+  using I128 = __int128_t;
+  constexpr int64_t kMaxSpan = kDateMaxDays - kDateMinDays;
+  if (!expr || ContainsParameterSlot(expr)) {
+    return false;
+  }
+  auto check_span = [](I128 d, int64_t* out) -> bool {
+    if (d < -kMaxSpan || d > kMaxSpan) {
+      return false;
+    }
+    *out = static_cast<int64_t>(d);
+    return true;
+  };
+  if (expr->Type() == TT::kFunctionCallExp) {
+    const auto& fn = expr->AsFunctionCallExpression();
+    const std::string low = AsciiToLower(fn.FuncName());
+    if ((low != "date_add" && low != "date_sub") || fn.Args().size() != 2 ||
+        !IsDateScopeCol(m, fn.Args()[0], scope) ||
+        fn.Args()[1]->Type() != TT::kIntervalExp) {
+      return false;
+    }
+    const auto& iv = fn.Args()[1]->AsIntervalExpression();
+    if (!iv.RawAmount().empty() ||
+        (low == "date_sub" &&
+         iv.Amount() == std::numeric_limits<int64_t>::min())) {
+      return false;
+    }
+    const I128 amt = low == "date_sub" ? -static_cast<I128>(iv.Amount())
+                                       : static_cast<I128>(iv.Amount());
+    const std::string unit = AsciiToUpper(iv.Unit());
+    I128 days = 0;
+    if (unit == "DAY" || unit == "DAYS") {
+      days = amt;
+    } else if (unit == "WEEK" || unit == "WEEKS") {
+      days = amt * 7;
+    } else {
+      return false;
+    }
+    if (!check_span(days, out_days)) {
+      return false;
+    }
+    *out_col = fn.Args()[0];
+    return true;
+  }
+  if (expr->Type() != TT::kBinaryExp) {
+    return false;
+  }
+  const auto& b = expr->AsBinaryExpression();
+  if (b.Op() != BO::kAdd && b.Op() != BO::kSubtract) {
+    return false;
+  }
+  const bool sub = b.Op() == BO::kSubtract;
+  auto extract_days = [&](const Expr& off, int64_t* days) -> bool {
+    if (!off || ContainsParameterSlot(off)) {
+      return false;
+    }
+    if (off->Type() == TT::kConstantValue) {
+      const Value& v = off->AsConstantValue().GetValue();
+      if (v.IsNull()) {
+        return false;
+      }
+      if (v.type == VT::kInt64) {
+        const I128 raw =
+            v.IsUnsigned()
+                ? static_cast<I128>(static_cast<uint64_t>(v.value.int_value))
+                : static_cast<I128>(v.value.int_value);
+        return check_span(sub ? -raw : raw, days);
+      }
+      if (v.type == VT::kInterval) {
+        const IntervalValue& iv = v.AsInterval();
+        if (iv.months != 0 || iv.nanos != 0) {
+          return false;
+        }
+        const I128 raw = static_cast<I128>(iv.days);
+        return check_span(sub ? -raw : raw, days);
+      }
+      return false;
+    }
+    if (off->Type() == TT::kIntervalExp) {
+      const auto& iv_exp = off->AsIntervalExpression();
+      if (!iv_exp.RawAmount().empty()) {
+        return false;
+      }
+      const IntervalValue iv = iv_exp.GetIntervalValue();
+      if (iv.months != 0 || iv.nanos != 0) {
+        return false;
+      }
+      const I128 raw = static_cast<I128>(iv.days);
+      return check_span(sub ? -raw : raw, days);
+    }
+    return false;
+  };
+  if (IsDateScopeCol(m, b.Left(), scope) && extract_days(b.Right(), out_days)) {
+    *out_col = b.Left();
+    return true;
+  }
+  if (!sub && IsDateScopeCol(m, b.Right(), scope) &&
+      extract_days(b.Left(), out_days)) {
+    *out_col = b.Right();
+    return true;
+  }
+  return false;
+}
+
+// Builds a total (non-throwing) predicate implied by `e` for early inner-join
+// filtering while leaving `e` itself in the residual to preserve exact SQL
+// error semantics:
+//   `d_other op (d_base + delta)`  ==>  `(d_base overflows) OR ((d_other -
+//   d_base) op delta)`
+// For every stored DATE in `[kDateMinDays, kDateMaxDays]`:
+//   - when `d_base + delta` is in range, the guard is FALSE and the difference
+//     comparison has the identical 3VL value (including NULL propagation);
+//   - when `d_base + delta` overflows/underflows, the guard is TRUE (even if
+//     `d_other` is NULL), so the row survives to the original residual (which
+//     throws iff it survives all remaining inner joins, and never throws if a
+//     later inner join eliminates it);
+//   - when `d_base` is NULL, both disjuncts are NULL (dropped cleanly).
+Expr TryBuildSafeImpliedCdcPredicate(const Memo& m, const Expr& e,
+                                     const StrVec& scope) {
+  if (!e || e->Type() != TT::kBinaryExp || ContainsParameterSlot(e)) {
+    return {};
+  }
+  const auto& b = e->AsBinaryExpression();
+  BO op = b.Op();
+  if (!OneOf(op, BO::kEquals, BO::kNotEquals, BO::kLessThan,
+             BO::kLessThanEquals, BO::kGreaterThan, BO::kGreaterThanEquals)) {
+    return {};
+  }
+  Expr d_base;
+  Expr d_other;
+  int64_t delta = 0;
+  if (IsDateScopeCol(m, b.Left(), scope) &&
+      ExtractCdcDateDayShift(m, b.Right(), scope, &d_base, &delta)) {
+    d_other = b.Left();
+  } else if (IsDateScopeCol(m, b.Right(), scope) &&
+             ExtractCdcDateDayShift(m, b.Left(), scope, &d_base, &delta)) {
+    d_other = b.Right();
+    op = FlipComparison(op);
+  } else {
+    return {};
+  }
+  if (delta == 0) {
+    return BinaryExpressionExp(d_other, op, d_base);
+  }
+  const Expr diff = BinaryExpressionExp(d_other, BO::kSubtract, d_base);
+  const Expr cmp =
+      BinaryExpressionExp(diff, op, ConstantValueExp(Value(delta)));
+  const Expr guard =
+      delta > 0
+          ? BinaryExpressionExp(
+                d_base, BO::kGreaterThan,
+                ConstantValueExp(Value::DateFromDays(kDateMaxDays - delta)))
+          : BinaryExpressionExp(
+                d_base, BO::kLessThan,
+                ConstantValueExp(Value::DateFromDays(kDateMinDays - delta)));
+  return BinaryExpressionExp(guard, BO::kOr, cmp);
+}
+
 struct CdcJoinBlock {
   struct MarkMeta {
     Col mark_column{};
@@ -4495,7 +4799,7 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
         rec.node->required_pred_ids.empty() &&
         (!cur_has_non_inner || !rec.node->unsafe_pred)) {
       const auto conjs = SplitConjuncts(pred);
-      if (conjs.size() >= 2) {
+      if (!conjs.empty()) {
         struct PendingSplit {
           Expr expr;
           plan_ir::RelBitSet ses;
@@ -4539,8 +4843,51 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
           }
           const plan_ir::RelBitSet c_left = c_ses.Intersect(left_leaf_bits);
           const plan_ir::RelBitSet c_right = c_ses.Intersect(right_leaf_bits);
+          const bool unsafe_c = IsUnsafeCdcPredicate(m, c, scope);
           if (c_ses.PopCount() != 2 || c_left.PopCount() != 1 ||
-              c_right.PopCount() != 1 || IsUnsafeCdcPredicate(m, c, scope)) {
+              c_right.PopCount() != 1 || unsafe_c) {
+            if (!cur_has_non_inner && c_ses.PopCount() == 2 && unsafe_c) {
+              if (Expr implied = TryBuildSafeImpliedCdcPredicate(m, c, scope)) {
+                const bool dup =
+                    rg::any_of(conjs,
+                               [&](const Expr& x) {
+                                 return x && SameExpr(x, implied);
+                               }) ||
+                    rg::any_of(pending, [&](const PendingSplit& p) {
+                      return p.expr && SameExpr(p.expr, implied);
+                    });
+                if (!dup && !IsUnsafeCdcPredicate(m, implied, scope)) {
+                  const size_t b0 = *c_ses.MinBit();
+                  plan_ir::RelBitSet rem_bits = c_ses;
+                  rem_bits.Reset(b0);
+                  const size_t b1 = *rem_bits.MinBit();
+                  plan_ir::RelBitSet lbit;
+                  plan_ir::RelBitSet rbit;
+                  if (left_leaf_bits.Test(b1) && right_leaf_bits.Test(b0)) {
+                    lbit.Set(b1);
+                    rbit.Set(b0);
+                  } else {
+                    lbit.Set(b0);
+                    rbit.Set(b1);
+                  }
+                  const size_t li = *lbit.MinBit();
+                  const size_t ri = *rbit.MinBit();
+                  const double cl_rows =
+                      li < blk.leaf_rows.size() ? blk.leaf_rows[li] : lrows;
+                  const double cr_rows =
+                      ri < blk.leaf_rows.size() ? blk.leaf_rows[ri] : rrows;
+                  const double sel =
+                      EstimateEdgeSelectivity(m, implied, cl_rows, cr_rows);
+                  pending.push_back(PendingSplit{
+                      .expr = std::move(implied),
+                      .ses = c_ses,
+                      .left = std::move(lbit),
+                      .right = std::move(rbit),
+                      .selectivity = sel,
+                  });
+                }
+              }
+            }
             residual.push_back(c);
             continue;
           }
@@ -6712,6 +7059,16 @@ bool TryEmitTreeCuts(Memo& m, GroupId g, const StrVec& rels,
   return true;
 }
 
+size_t UntaggedGroupCount(const Memo& m) {
+  size_t count = 0;
+  for (GroupId i = 0; i < m.GroupCount(); ++i) {
+    if (m.FindGroup(i) == i && m.Get(i).tag.empty()) {
+      ++count;
+    }
+  }
+  return count;
+}
+
 void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   g = m.FindGroup(g);
   if (m.Get(g).tag.starts_with("mv_")) {
@@ -6739,7 +7096,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     m.AddExpression(g, m.NewJoin(e.children[1], e.children[0]));
   };
   const bool cap = m.RelationCount() > 10 && n < m.RelationCount();
-  if (cap && m.GroupCount() >= 256) {
+  if (cap && UntaggedGroupCount(m) >= 256) {
     m.MarkJoinEnumerationDegraded();
     commute();
     return;
@@ -6848,7 +7205,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
       const size_t total_cmasks = size_t{1} << comps.size();
       size_t emitted = 0;
       for (size_t cm = 1; cm + 1 < total_cmasks; cm += 2) {
-        if (emitted >= max_pairs || (cap && m.GroupCount() >= 256)) {
+        if (emitted >= max_pairs || (cap && UntaggedGroupCount(m) >= 256)) {
           m.MarkJoinEnumerationDegraded();
           break;
         }
@@ -6870,7 +7227,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     size_t emitted = 0;
     const bool prune_disc = !connected && m.HasBinarySpanningGraph();
     for (size_t loc = 1; loc + 1 < total_locs; loc += 2) {
-      if (emitted >= max_pairs || (cap && m.GroupCount() >= 256)) {
+      if (emitted >= max_pairs || (cap && UntaggedGroupCount(m) >= 256)) {
         m.MarkJoinEnumerationDegraded();
         break;
       }
@@ -7075,8 +7432,14 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
                  VT::kVarChar, VT::kBytes, VT::kTimestamp, VT::kDatetime,
                  VT::kTime, VT::kInterval);
   };
-  const auto comparable = [](const SafeType& a, const SafeType& b) {
-    if (a.is_json || b.is_json ||
+  constexpr uint32_t kMaxCollation =
+      static_cast<uint32_t>(Collation::kCaseInsensitive);
+  const auto valid_collation = [kMaxCollation](uint32_t c) {
+    return c <= kMaxCollation;
+  };
+  const auto comparable = [&](const SafeType& a, const SafeType& b) {
+    if (a.is_json || b.is_json || !valid_collation(a.collation) ||
+        !valid_collation(b.collation) ||
         (a.collation != 0 && b.collation != 0 && a.collation != b.collation)) {
       return false;
     }
@@ -7108,13 +7471,16 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
           if (!is_base_type(v.type) || v.IsVector()) {
             return std::nullopt;
           }
+          const uint32_t coll =
+              v.type == VT::kVarChar && !v.IsJson() ? v.Collation() : 0U;
+          if (!valid_collation(coll)) {
+            return std::nullopt;
+          }
           return SafeType{.type = v.type,
                           .is_bool = false,
                           .is_unsigned = v.IsUnsigned(),
                           .is_json = v.IsJson(),
-                          .collation = v.type == VT::kVarChar && !v.IsJson()
-                                           ? v.Collation()
-                                           : 0U};
+                          .collation = coll};
         }
         const Value& v = ValOf(x);
         if (v.IsNull()) {
@@ -7125,13 +7491,16 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
         }
         const bool is_b = v.type == VT::kInt64 && !v.IsUnsigned() &&
                           (v.value.int_value == 0 || v.value.int_value == 1);
+        const uint32_t coll =
+            v.type == VT::kVarChar && !v.IsJson() ? v.Collation() : 0U;
+        if (!valid_collation(coll)) {
+          return std::nullopt;
+        }
         return SafeType{.type = v.type,
                         .is_bool = is_b,
                         .is_unsigned = v.IsUnsigned(),
                         .is_json = v.IsJson(),
-                        .collation = v.type == VT::kVarChar && !v.IsJson()
-                                         ? v.Collation()
-                                         : 0U};
+                        .collation = coll};
       }
       case TT::kColumnValue: {
         const Col& col = ColOf(x);
@@ -7139,12 +7508,16 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
         if (c == nullptr || !is_base_type(c->Type())) {
           return std::nullopt;
         }
-        return SafeType{
-            .type = c->Type(),
-            .is_bool = c->IsBool(),
-            .is_unsigned = c->IsUnsigned(),
-            .is_json = false,
-            .collation = c->Type() == VT::kVarChar ? c->GetCollation() : 0U};
+        const uint32_t coll =
+            c->Type() == VT::kVarChar ? c->GetCollation() : 0U;
+        if (!valid_collation(coll)) {
+          return std::nullopt;
+        }
+        return SafeType{.type = c->Type(),
+                        .is_bool = c->IsBool(),
+                        .is_unsigned = c->IsUnsigned(),
+                        .is_json = false,
+                        .collation = coll};
       }
       case TT::kUnaryExp: {
         const auto& u = x->AsUnaryExpression();
@@ -7179,6 +7552,45 @@ bool SafePlannerPushdownExpression(const Memo& m, const Expr& e) {
                   BO::kLessThanEquals, BO::kGreaterThan, BO::kGreaterThanEquals,
                   BO::kIsDistinctFrom, BO::kIsNotDistinctFrom) &&
             comparable(*lt, *rt)) {
+          return SafeType{.type = VT::kInt64, .is_bool = true};
+        }
+        if (OneOf(b.Op(), BO::kLike, BO::kNotLike)) {
+          if (lt->is_json || rt->is_json ||
+              !OneOf(lt->type, VT::kVarChar, VT::kNull) ||
+              !OneOf(rt->type, VT::kVarChar, VT::kNull) ||
+              (lt->collation != 0 && rt->collation != 0 &&
+               lt->collation != rt->collation)) {
+            return std::nullopt;
+          }
+          if (lt->type == VT::kNull || rt->type == VT::kNull) {
+            return SafeType{.type = VT::kInt64, .is_bool = true};
+          }
+          // Only allow a direct literal or non-prepared ParameterSlot pattern
+          // (prepared-value slots are already rejected above). Expressions like
+          // TRIM($1), COALESCE(...), or column RHS can synthesize a throwing
+          // trailing '\' at runtime.
+          if (b.Right()->Type() != TT::kConstantValue) {
+            return std::nullopt;
+          }
+          const Value& pat = ValOf(b.Right());
+          if (pat.type != VT::kVarChar ||
+              HasTrailingUnescapedBackslash(pat.value.varchar_value)) {
+            return std::nullopt;
+          }
+          const bool is_slot =
+              dynamic_cast<const ParameterSlot*>(b.Right().get()) != nullptr;
+          const bool ci = CollationOf(static_cast<uint8_t>(lt->collation)) ==
+                              Collation::kCaseInsensitive ||
+                          CollationOf(static_cast<uint8_t>(rt->collation)) ==
+                              Collation::kCaseInsensitive;
+          // Fail closed on case-insensitive parameterized LIKE and on any
+          // unescaped '_' in a case-insensitive or slotted pattern (matches
+          // SqlTemplate's extraction/bind guard).
+          if ((is_slot && ci) ||
+              ((ci || is_slot) &&
+               HasUnescapedLikeUnderscore(pat.value.varchar_value))) {
+            return std::nullopt;
+          }
           return SafeType{.type = VT::kInt64, .is_bool = true};
         }
         return std::nullopt;

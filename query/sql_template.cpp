@@ -13,7 +13,9 @@
 #include <initializer_list>
 #include <utility>
 
+#include "common/literal_like_pattern.hpp"
 #include "common/string_util.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
@@ -27,6 +29,7 @@ using std::make_shared, std::nullopt, std::optional, std::to_string,
     std::vector;
 using TT = TypeTag;
 using VT = ValueType;
+using BO = BinaryOperation;
 using Expr = Expression;
 using Stmt = SelectStatement;
 using Src = SelectSource;
@@ -72,6 +75,15 @@ bool KeywordAt(SV sql, size_t pos, SV kw) {
   }
   return std::equal(kw.begin(), kw.end(), sql.data() + pos,
                     [](char k, char s) { return AsciiToUpper(s) == k; });
+}
+
+// SqlTemplate has no schema/collation context, so reject patterns with a
+// trailing unescaped '\' (always throws in LIKE/NOT LIKE) or an unescaped '_'
+// (throws under und:ci collation, including runtime-tagged values). Such
+// queries fall back to exact/fresh planning without cached LIKE pushdown.
+bool IsSafeLikeTemplatePattern(SV pattern) noexcept {
+  return !HasTrailingUnescapedBackslash(pattern) &&
+         !HasUnescapedLikeUnderscore(pattern);
 }
 
 // Rebinds template constants strictly in SQL text order so parameter positions
@@ -191,7 +203,20 @@ struct Binder {
       }
       case TT::kColumnValue:
         return ColumnValueExp(expr->AsColumnValue().GetColumnName());
-      case TT::kBinaryExp:
+      case TT::kBinaryExp: {
+        auto children = ExpressionChildren(expr);
+        RETURN_IF_FAIL(Bind(children));
+        const BO op = expr->AsBinaryExpression().Op();
+        if ((op == BO::kLike || op == BO::kNotLike) && children.size() == 2 &&
+            children[1] && children[1]->Type() == TT::kConstantValue) {
+          const Value& pat = children[1]->AsConstantValue().GetValue();
+          if (!pat.IsNull() && pat.type == VT::kVarChar &&
+              !IsSafeLikeTemplatePattern(pat.value.varchar_value)) {
+            return InvArg("SQL template LIKE pattern requires parsing");
+          }
+        }
+        return WithExpressionChildren(expr, std::move(children));
+      }
       case TT::kUnaryExp:
       case TT::kCaseExp:
       case TT::kInExp:
@@ -536,6 +561,24 @@ struct SqlScanner {
   size_t i{0};
   size_t last_non_trivia_end{0};
   bool at_stmt_start{true};
+  // Tracks `(CAST|SAFE_CAST) '('+ ['+'|'-']* (number|$param) ')'* AS` so
+  // direct numeric-literal casts to DECIMAL/NUMERIC (which the AST visitor
+  // stores as StrConst to keep exact decimal text and unary sign) stay out of
+  // the template cache.
+  uint8_t dec_cast_stage{0};
+  // Tracks LIKE/ILIKE RHS so throwing or collation-sensitive patterns (and
+  // user `$N` slots, which would otherwise enter ThreadParameterizedSpecCache
+  // without re-checking the pattern on replay) stay out of the template cache:
+  // 0 = outside, 1 = immediately after LIKE/ILIKE [ANY|ALL|SOME], 2 = inside
+  // parenthesized RHS with nesting depth `like_paren_depth`.
+  uint8_t like_stage{0};
+  size_t like_paren_depth{0};
+
+  void FinishDirectLikeRhs() noexcept {
+    if (like_stage == 1) {
+      like_stage = 0;
+    }
+  }
 
   void EmitRaw(SV sv) {
     if (dollar_params != nullptr) {
@@ -612,7 +655,8 @@ struct SqlScanner {
     SV parse_lit = expanded_lit, fp_lit = expanded_lit;
     optional<Value> bind_default;
     const bool can_bind =
-        allow_slot && !val.IsNull() && val.type != VT::kNull &&
+        allow_slot && like_stage == 0 && !val.IsNull() &&
+        val.type != VT::kNull &&
         !EndsWithAnyKeyword(last_non_trivia_end,
                             {"DATETIME", "TIME", "NUMERIC", "DECIMAL",
                              "BIGNUMERIC", "BIGDECIMAL"});
@@ -660,6 +704,55 @@ struct SqlScanner {
       dst->append(lit);
     }
     i = last_non_trivia_end = end;
+    dec_cast_stage = (dec_cast_stage == 2 || dec_cast_stage == 3) ? 4 : 0;
+    FinishDirectLikeRhs();
+    return true;
+  }
+
+  // Consumes optional `(p[, s])` precision/scale digits after `AS DECIMAL` /
+  // `AS NUMERIC` verbatim into the fingerprint without creating parameter
+  // slots.
+  bool TryConsumeDecimalTypeParams() {
+    size_t p = i;
+    const auto skip_ws = [&] {
+      while (p < sql.size() && IsSpace(sql[p])) {
+        ++p;
+      }
+    };
+    const auto read_digits = [&] {
+      const size_t d0 = p;
+      while (p < sql.size() && IsDigit(sql[p])) {
+        ++p;
+      }
+      return p > d0;
+    };
+    skip_ws();
+    if (p < sql.size() && sql[p] == ')') {
+      return true;
+    }
+    if (p >= sql.size() || sql[p] != '(') {
+      return false;
+    }
+    ++p;
+    skip_ws();
+    if (!read_digits()) {
+      return false;
+    }
+    skip_ws();
+    if (p < sql.size() && sql[p] == ',') {
+      ++p;
+      skip_ws();
+      if (!read_digits()) {
+        return false;
+      }
+      skip_ws();
+    }
+    if (p >= sql.size() || sql[p] != ')') {
+      return false;
+    }
+    ++p;
+    Emit(sql.substr(i, p - i));
+    i = p;
     return true;
   }
 
@@ -739,11 +832,21 @@ struct SqlScanner {
       }
       last_non_trivia_end = i;
     }
+    if (like_stage != 0) {
+      if (!decode_ok || is_bytes || parsed_ts.has_value() ||
+          !IsSafeLikeTemplatePattern(literal)) {
+        out.templatable = false;
+      }
+      // Keep like_stage == 1 across adjacent string literals (GoogleSQL
+      // concatenates e.g. `LIKE 'a' 'bad\\'`); any following keyword,
+      // operator, or delimiter resets it.
+    }
     Value inline_val = parsed_ts.has_value() ? Value::Timestamp(*parsed_ts)
                        : (decode_ok && is_bytes)
                            ? Value::Bytes(std::move(literal))
                            : Value(std::move(literal));
     AppendInline(std::move(inline_val), "'?'");
+    dec_cast_stage = 0;
   }
 
   Status ScanWord(bool was_stmt_start) {
@@ -763,6 +866,27 @@ struct SqlScanner {
       }
       up = {up_buf.data(), raw.size()};
     }
+    const bool after_lit_as = (dec_cast_stage == 5);
+    const bool after_as = EndsWithKeyword(last_non_trivia_end, "AS");
+    if (up == "CAST" || up == "SAFE_CAST") {
+      dec_cast_stage = 1;
+    } else if (up == "AS") {
+      dec_cast_stage = (dec_cast_stage == 4) ? 5 : 0;
+    } else {
+      dec_cast_stage = 0;
+    }
+    const bool is_str_prefix =
+        (up == "R" || up == "B" || up == "RB" || up == "BR") &&
+        i < sql.size() && (sql[i] == '\'' || sql[i] == '"');
+    if (like_stage != 2) {
+      if (up == "LIKE" || up == "ILIKE") {
+        like_stage = 1;
+        like_paren_depth = 0;
+      } else if (like_stage == 1 && up != "ANY" && up != "ALL" &&
+                 up != "SOME" && !is_str_prefix) {
+        like_stage = 0;
+      }
+    }
     Emit(up == "ASSERT_ROWS_MODIFIED" ? up : raw);
     if (up == "FETCH") {
       EmitSpaces();
@@ -776,8 +900,12 @@ struct SqlScanner {
                up == "ASSERT_ROWS_MODIFIED") {
       RETURN_IF_FAIL(
           ConsumeStructuralArg(up != "ASSERT_ROWS_MODIFIED", up == "INTERVAL"));
-    } else if (up == "TRUE" || up == "FALSE" || up == "NUMERIC" ||
-               up == "DECIMAL" || up == "BIGNUMERIC" || up == "BIGDECIMAL" ||
+    } else if (up == "NUMERIC" || up == "DECIMAL") {
+      if (after_lit_as || !after_as || !TryConsumeDecimalTypeParams()) {
+        out.templatable = false;
+      }
+    } else if (up == "TRUE" || up == "FALSE" || up == "BIGNUMERIC" ||
+               up == "BIGDECIMAL" ||
                (was_stmt_start && (up == "CREATE" || up == "DROP"))) {
       out.templatable = false;
     }
@@ -796,6 +924,8 @@ struct SqlScanner {
         out.templatable = false;
         Emit(sql.substr(i, h - i));
         i = last_non_trivia_end = h;
+        dec_cast_stage = 0;
+        FinishDirectLikeRhs();
         return;
       }
     }
@@ -823,6 +953,8 @@ struct SqlScanner {
       out.fingerprint.append(token);
     }
     last_non_trivia_end = i;
+    dec_cast_stage = (dec_cast_stage == 2 || dec_cast_stage == 3) ? 4 : 0;
+    FinishDirectLikeRhs();
   }
 
   StatusOr<ParameterizedTemplatePlan> Run() {
@@ -847,6 +979,12 @@ struct SqlScanner {
         i = stop;
         continue;
       }
+      if (ch == '#' && like_stage != 0) {
+        // GoogleSQL `# ... \n` line comments are not stripped above; fail
+        // closed whenever `#` appears inside a LIKE/ILIKE RHS so it cannot
+        // terminate like_stage or hide a `)` that closes a parenthesized RHS.
+        out.templatable = false;
+      }
       const bool was_stmt_start = std::exchange(at_stmt_start, false);
       const size_t dbl_run =
           ch == '"' ? std::min(sql.find_first_not_of('"', i), sql.size()) - i
@@ -858,10 +996,17 @@ struct SqlScanner {
         continue;
       }
       if (ch == '"' || ch == '`') {
+        if (ch == '"' && like_stage != 0) {
+          // GoogleSQL double-quoted strings concatenate with adjacent single-
+          // quoted strings (e.g. `LIKE "" 'bad\\'`); fail closed inside LIKE.
+          out.templatable = false;
+        }
         const size_t start = i;
         AdvanceQuoted(ch, false);
         Emit(sql.substr(start, i - start));
         last_non_trivia_end = i;
+        dec_cast_stage = 0;
+        FinishDirectLikeRhs();
         continue;
       }
       if (ch == '$') {
@@ -872,10 +1017,14 @@ struct SqlScanner {
           const size_t next_i =
               close == kNpos ? sql.size() : close + delim.size();
           EmitRaw(sql.substr(i, next_i - i));
-          AppendInline(Value(Str(sql.substr(
-                           d_end, std::min(close, sql.size()) - d_end))),
-                       "'?'");
+          Str dq(sql.substr(d_end, std::min(close, sql.size()) - d_end));
+          if (like_stage != 0 &&
+              (close == kNpos || !IsSafeLikeTemplatePattern(dq))) {
+            out.templatable = false;
+          }
+          AppendInline(Value(std::move(dq)), "'?'");
           i = last_non_trivia_end = next_i;
+          dec_cast_stage = 0;
           continue;
         }
         ASSIGN_OR_RETURN(bool, handled, TryConsumeDollarParam(true));
@@ -893,6 +1042,41 @@ struct SqlScanner {
         continue;
       }
       at_stmt_start = (ch == ';');
+      if (ch == '(') {
+        dec_cast_stage = (dec_cast_stage == 1 || dec_cast_stage == 2) ? 2
+                         : (dec_cast_stage == 3)                      ? 3
+                                                                      : 0;
+      } else if (ch == '+' || ch == '-') {
+        dec_cast_stage = (dec_cast_stage == 2 || dec_cast_stage == 3) ? 3 : 0;
+      } else if (ch == ')') {
+        dec_cast_stage = (dec_cast_stage == 4) ? 4 : 0;
+      } else {
+        dec_cast_stage = 0;
+      }
+      if (ch == ';') {
+        like_stage = 0;
+        like_paren_depth = 0;
+      } else if (ch == '(') {
+        if (like_stage == 1) {
+          like_stage = 2;
+          like_paren_depth = 1;
+        } else if (like_stage == 2) {
+          ++like_paren_depth;
+        }
+      } else if (ch == ')') {
+        if (like_stage == 2) {
+          if (like_paren_depth > 1) {
+            --like_paren_depth;
+          } else {
+            like_paren_depth = 0;
+            like_stage = 0;
+          }
+        } else {
+          FinishDirectLikeRhs();
+        }
+      } else {
+        FinishDirectLikeRhs();
+      }
       Emit(sql.substr(i++, 1));
       last_non_trivia_end = i;
     }

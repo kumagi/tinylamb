@@ -914,6 +914,71 @@ TEST(RuntimeFilterTest,
   EXPECT_NEAR(bypass_group->ObservedPassRate(), 1.0, 1e-9);
 }
 
+TEST(RuntimeFilterTest,
+     RecordSampleRejectedBatchTransitionsActiveWithoutBypassOrDoubleCount) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 100; ++k) {
+    builder.Observe(k);
+  }
+  const auto group = builder.Build();
+  ASSERT_NE(group, nullptr);
+  group->EnableDynamicBypass(/*sample_window=*/2048,
+                             /*max_useful_pass_rate=*/0.80);
+
+  // Small pre-FilterBatch rejections batch in TLS and flush cleanly without
+  // mutating RejectedRows().
+  group->RecordSampleRejectedBatch(0);
+  group->RecordSampleRejectedBatch(32);
+  EXPECT_NEAR(group->ObservedPassRate(), 0.0, 1e-9);
+  EXPECT_EQ(group->RejectedRows(), 0U);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  // Large block-level rejection flushes prior TLS sample + batch and crosses
+  // the 2,048-row window into kActive (0% pass rate).
+  group->RecordRejected(2016);
+  group->RecordSampleRejectedBatch(2016);
+  EXPECT_EQ(group->RejectedRows(), 2016U);
+  EXPECT_NEAR(group->ObservedPassRate(), 0.0, 1e-9);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  // A subsequent 2,048-row block where every row passes must not trip kBypassed
+  // because sampling already finalized at kActive.
+  std::vector<int64_t> keys(2048, 42);
+  std::vector<uint32_t> sel;
+  group->FilterBatch(keys.data(), nullptr, keys.size(), /*first=*/true, &sel);
+  EXPECT_EQ(sel.size(), 2048U);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+  EXPECT_NEAR(group->ObservedPassRate(), 0.0, 1e-9);
+  EXPECT_EQ(group->DynamicBypassSavedProbes(), 0U);
+  EXPECT_EQ(group->RejectedRows(), 2016U);
+}
+
+TEST(RuntimeFilterTest,
+     RecordSampleRejectedBatchFlushesPriorPassedTlsWithoutDropping) {
+  RuntimeFilterBuilder builder;
+  for (int64_t k = 0; k < 100; ++k) {
+    builder.Observe(k);
+  }
+  const auto group = builder.Build();
+  ASSERT_NE(group, nullptr);
+  group->EnableDynamicBypass(/*sample_window=*/100,
+                             /*max_useful_pass_rate=*/0.50);
+
+  // 60 passing rows sit unflushed in TLS (< 64 flush stride).
+  std::vector<int64_t> keys(60, 42);
+  std::vector<uint32_t> sel;
+  group->FilterBatch(keys.data(), nullptr, keys.size(), /*first=*/true, &sel);
+  EXPECT_EQ(sel.size(), 60U);
+  EXPECT_FALSE(group->IsDynamicallyBypassed());
+
+  // A 40-row rejected batch completes the 100-row window with 60/100 = 60% >
+  // 50%, so the unflushed TLS passes must be preserved and trip kBypassed.
+  group->RecordSampleRejectedBatch(40);
+  EXPECT_TRUE(group->IsDynamicallyBypassed());
+  EXPECT_NEAR(group->ObservedPassRate(), 0.60, 1e-9);
+  EXPECT_EQ(group->RejectedRows(), 0U);
+}
+
 TEST(RuntimeFilterTest, BudgetedSplitBlockBloomMergeOrGrantAndSaturation) {
   QueryMemoryCoordinator coordinator(&ProcessMemoryBudget::Global());
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
@@ -1074,6 +1139,225 @@ TEST(RuntimeFilterTest, FromBlockedBloomStringZeroFalseNegativesAndCiFolding) {
   EXPECT_EQ(RuntimeFilterGroup::FromBlockedBloomString(
                 std::move(disabled), /*case_insensitive=*/false, 2000),
             nullptr);
+}
+
+TEST(RuntimeFilterTest, FilterBatchMatchesScalarRejectAcrossAllModesAndBounds) {
+  static_assert(noexcept(std::declval<const RuntimeFilterGroup&>().FilterBatch(
+      nullptr, nullptr, 0, true, nullptr)));
+
+  auto expect_parity =
+      [](const RuntimeFilterGroup& grp, const std::vector<int64_t>& keys,
+         const std::vector<uint8_t>* nulls,
+         const std::vector<uint32_t>& init_sel, bool first, bool prereserve) {
+        std::vector<uint32_t> expected;
+        if (first) {
+          for (size_t i = 0; i < keys.size(); ++i) {
+            const bool non_null = (nulls == nullptr) || ((*nulls)[i] == 0U);
+            if (non_null && !grp.Reject(keys[i])) {
+              expected.push_back(static_cast<uint32_t>(i));
+            }
+          }
+        } else {
+          for (const uint32_t r : init_sel) {
+            const bool non_null = (nulls == nullptr) || ((*nulls)[r] == 0U);
+            if (non_null && !grp.Reject(keys[r])) {
+              expected.push_back(r);
+            }
+          }
+        }
+
+        std::vector<uint32_t> actual = init_sel;
+        if (prereserve && actual.capacity() < keys.size()) {
+          actual.reserve(keys.size());
+        }
+        grp.FilterBatch(keys.data(), nulls == nullptr ? nullptr : nulls->data(),
+                        keys.size(), first, &actual);
+
+        EXPECT_EQ(actual, expected);
+      };
+
+  auto check_all_shapes = [&](const RuntimeFilterGroup& grp,
+                              const std::vector<int64_t>& pool) {
+    std::mt19937_64 rng(9001);  // NOLINT(cert-msc32-c,cert-msc51-cpp)
+    for (const size_t n : {size_t{0}, size_t{1}, size_t{1000}, size_t{4096}}) {
+      std::vector<int64_t> keys(n);
+      std::vector<uint8_t> nulls(n, 0);
+      for (size_t i = 0; i < n; ++i) {
+        keys[i] = pool[i % pool.size()];
+        nulls[i] = (i % 5 == 0) ? 1U : 0U;
+      }
+      if (n >= 4) {
+        std::shuffle(keys.begin(), keys.end(), rng);
+      }
+
+      std::vector<uint32_t> dup_sel;
+      if (n > 0) {
+        for (size_t i = 0; i < n; i += 3) {
+          dup_sel.push_back(static_cast<uint32_t>(i));
+          dup_sel.push_back(static_cast<uint32_t>(i));
+        }
+        dup_sel.push_back(static_cast<uint32_t>(n - 1));
+      }
+
+      for (const bool prereserve : {false, true}) {
+        expect_parity(grp, keys, nullptr, {}, true, prereserve);
+        expect_parity(grp, keys, &nulls, {}, true, prereserve);
+      }
+      expect_parity(grp, keys, nullptr, dup_sel, false, false);
+      expect_parity(grp, keys, &nulls, dup_sel, false, false);
+      expect_parity(grp, keys, nullptr, {}, false, false);
+      expect_parity(grp, keys, &nulls, {}, false, false);
+    }
+  };
+
+  // Dense bitmap with interior holes and extreme signed boundaries.
+  {
+    RuntimeFilterBuilder builder;
+    for (int64_t i = -50; i <= 500; i += 3) {
+      builder.Observe(i);
+    }
+    const auto dense = builder.Build();
+    ASSERT_NE(dense, nullptr);
+    ASSERT_TRUE(dense->has_dense_bits());
+    check_all_shapes(*dense, {kMinI64, kMinI64 + 1, -51, -50, -49, 0, 1, 2, 3,
+                              499, 500, 501, kMaxI64 - 1, kMaxI64});
+  }
+
+  // Dense bitmap anchored at INT64_MIN and INT64_MAX.
+  {
+    RuntimeFilterBuilder low_b;
+    for (int64_t i = 0; i < 128; i += 2) {
+      low_b.Observe(kMinI64 + i);
+    }
+    const auto low_dense = low_b.Build();
+    ASSERT_NE(low_dense, nullptr);
+    ASSERT_TRUE(low_dense->has_dense_bits());
+    check_all_shapes(*low_dense,
+                     {kMinI64, kMinI64 + 1, kMinI64 + 2, kMinI64 + 126,
+                      kMinI64 + 127, kMinI64 + 128, -1, 0, 1, kMaxI64});
+
+    RuntimeFilterBuilder high_b;
+    for (int64_t i = 0; i < 128; i += 2) {
+      high_b.Observe(kMaxI64 - i);
+    }
+    const auto high_dense = high_b.Build();
+    ASSERT_NE(high_dense, nullptr);
+    ASSERT_TRUE(high_dense->has_dense_bits());
+    check_all_shapes(*high_dense,
+                     {kMinI64, -1, 0, 1, kMaxI64 - 128, kMaxI64 - 127,
+                      kMaxI64 - 126, kMaxI64 - 2, kMaxI64 - 1, kMaxI64});
+  }
+
+  // Single-key dense bitmap (lo == hi).
+  {
+    std::vector<std::unique_ptr<RuntimeFilter>> parts;
+    parts.push_back(std::make_unique<MinMaxRuntimeFilter>(42, 42, 1));
+    const RuntimeFilterGroup single(std::move(parts),
+                                    std::vector<uint64_t>{uint64_t{1}}, 42, 42);
+    ASSERT_TRUE(single.has_dense_bits());
+    check_all_shapes(single, {kMinI64, 41, 42, 43, kMaxI64});
+  }
+
+  // Bounded BlockedBloom spanning full [INT64_MIN, INT64_MAX] range.
+  {
+    std::vector<int64_t> keys = {kMinI64, -100, 0, 100, kMaxI64};
+    std::vector<std::unique_ptr<RuntimeFilter>> parts;
+    parts.push_back(std::make_unique<MinMaxRuntimeFilter>(kMinI64, kMaxI64, 5));
+    parts.push_back(
+        BlockedBloomRuntimeFilter::BuildFromKeys(keys, keys.size()));
+    const RuntimeFilterGroup grp(std::move(parts));
+    ASSERT_TRUE(grp.IsInlineBlockedBloom());
+    ASSERT_TRUE(grp.has_bounds());
+    check_all_shapes(grp, {kMinI64, kMinI64 + 1, -100, -101, 0, 1, 99, 100,
+                           kMaxI64 - 1, kMaxI64});
+  }
+
+  // Bounded BlockedBloom with narrow lo == hi and with interior bounds.
+  {
+    std::vector<int64_t> keys = {77};
+    std::vector<std::unique_ptr<RuntimeFilter>> parts;
+    parts.push_back(std::make_unique<MinMaxRuntimeFilter>(77, 77, 1));
+    parts.push_back(
+        BlockedBloomRuntimeFilter::BuildFromKeys(keys, keys.size()));
+    const RuntimeFilterGroup single_bb(std::move(parts));
+    ASSERT_TRUE(single_bb.IsInlineBlockedBloom());
+    check_all_shapes(single_bb, {kMinI64, 76, 77, 78, kMaxI64});
+
+    std::vector<std::unique_ptr<RuntimeFilter>> unbounded_parts;
+    const std::vector<int64_t> bb_keys = {10, 20, 30, 40, 50};
+    unbounded_parts.push_back(
+        BlockedBloomRuntimeFilter::BuildFromKeys(bb_keys, bb_keys.size()));
+    const RuntimeFilterGroup unbounded_bb(std::move(unbounded_parts));
+    ASSERT_TRUE(unbounded_bb.IsInlineBlockedBloom());
+    ASSERT_FALSE(unbounded_bb.has_bounds());
+    check_all_shapes(unbounded_bb,
+                     {kMinI64, 9, 10, 15, 20, 30, 40, 50, 51, kMaxI64});
+  }
+
+  // RejectAll clears both first == true and first == false with/without nulls.
+  {
+    const auto reject_all = RuntimeFilterBuilder().Build(true);
+    ASSERT_NE(reject_all, nullptr);
+    ASSERT_TRUE(reject_all->RejectsAll());
+    check_all_shapes(*reject_all, {kMinI64, 0, kMaxI64});
+  }
+
+  // Bypassed mode never dereferences keys and updates saved-probe counters.
+  {
+    RuntimeFilterBuilder builder;
+    for (int64_t i = 0; i < 100; ++i) {
+      builder.Observe(i);
+    }
+    const auto bypassed = builder.Build();
+    ASSERT_NE(bypassed, nullptr);
+    bypassed->EnableDynamicBypass(/*sample_window=*/64,
+                                  /*max_useful_pass_rate=*/0.5);
+    for (int i = 0; i < 64; ++i) {
+      ASSERT_FALSE(bypassed->Reject(0));
+    }
+    ASSERT_TRUE(bypassed->IsDynamicallyBypassed());
+    const uint64_t saved_before = bypassed->DynamicBypassSavedProbes();
+
+    std::vector<uint32_t> sel;
+    bypassed->FilterBatch(nullptr, nullptr, 12, true, &sel);
+    ASSERT_EQ(sel.size(), 12U);
+    for (uint32_t i = 0; i < 12U; ++i) {
+      EXPECT_EQ(sel[i], i);
+    }
+
+    const std::vector<uint8_t> nulls = {0, 1, 0, 1, 1, 0, 0, 1};
+    bypassed->FilterBatch(nullptr, nulls.data(), nulls.size(), true, &sel);
+    EXPECT_EQ(sel, (std::vector<uint32_t>{0, 2, 5, 6}));
+
+    sel = {0, 1, 2, 3, 5, 7};
+    bypassed->FilterBatch(nullptr, nulls.data(), nulls.size(), false, &sel);
+    EXPECT_EQ(sel, (std::vector<uint32_t>{0, 2, 5}));
+
+    EXPECT_EQ(bypassed->DynamicBypassSavedProbes(), saved_before + 12 + 8 + 6);
+  }
+
+  // Sampling ignores NULL rows and matches scalar Reject transitions.
+  {
+    RuntimeFilterBuilder builder;
+    for (int64_t i = 0; i < 50; ++i) {
+      builder.Observe(i);
+    }
+    const auto sampling = builder.Build();
+    ASSERT_NE(sampling, nullptr);
+    sampling->EnableDynamicBypass(/*sample_window=*/100,
+                                  /*max_useful_pass_rate=*/0.5);
+    std::vector<int64_t> keys(200, 1000);
+    std::vector<uint8_t> nulls(200, 1);
+    for (size_t i = 0; i < 50; ++i) {
+      keys[i] = 10;
+      nulls[i] = 0;
+    }
+    std::vector<uint32_t> sel;
+    sampling->FilterBatch(keys.data(), nulls.data(), keys.size(), true, &sel);
+    EXPECT_EQ(sel.size(), 50U);
+    EXPECT_FALSE(sampling->IsDynamicallyBypassed());
+    EXPECT_NEAR(sampling->ObservedPassRate(), 1.0, 1e-9);
+  }
 }
 
 }  // namespace

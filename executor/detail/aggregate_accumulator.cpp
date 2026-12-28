@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "common/digest.hpp"
+#include "common/flat_hash_map.hpp"
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/endian.hpp"
@@ -51,6 +52,17 @@ using SV = std::string_view;
 using VV = std::vector<Value>;
 Status Ok() { return Status::kSuccess; }
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr uint64_t kCanonicalQNaNBits = 0x7ff8000000000000ULL;
+
+[[nodiscard]] uint64_t CanonicalDistinctDoubleBits(double d) noexcept {
+  if (std::isnan(d)) {
+    return kCanonicalQNaNBits;
+  }
+  if (d == 0.0) {
+    return 0ULL;
+  }
+  return std::bit_cast<uint64_t>(d);
+}
 constexpr SV kSketchMagic = "TLHX1";
 
 template <typename T, typename... Ts>
@@ -951,10 +963,37 @@ Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
 }
 
 struct Acc::DistinctValueState {
+  using DoubleSet = FlatHashMap<uint64_t, uint8_t>;
+  static constexpr size_t kInlineDoubleCapacity = 8;
   std::unique_ptr<DistinctValueSet> set;
+  std::unique_ptr<DoubleSet> double_set;
   size_t inline_value_count{0};
+  size_t inline_double_count{0};
   size_t retained_value_bytes{0};
   std::array<Value, kInlineDistinctValueCapacity> inline_values{};
+  std::array<uint64_t, kInlineDoubleCapacity> inline_doubles{};
+
+  bool InsertDoubleBits(uint64_t bits) {
+    if (double_set) {
+      return double_set->try_emplace(bits, uint8_t{0}).second;
+    }
+    for (size_t i = 0; i < inline_double_count; ++i) {
+      if (inline_doubles[i] == bits) {
+        return false;
+      }
+    }
+    if (inline_double_count < kInlineDoubleCapacity) {
+      inline_doubles[inline_double_count++] = bits;
+      return true;
+    }
+    double_set = std::make_unique<DoubleSet>();
+    double_set->reserve(kInlineDoubleCapacity * 2);
+    for (size_t i = 0; i < inline_double_count; ++i) {
+      double_set->try_emplace(inline_doubles[i], uint8_t{0});
+    }
+    inline_double_count = 0;
+    return double_set->try_emplace(bits, uint8_t{0}).second;
+  }
 };
 
 struct Acc::ColdState {
@@ -1300,7 +1339,9 @@ Status Acc::TryApplyCore(const Value& value, const VV& trailing_values,
   if (distinct_mode_ &&
       !(OneOf(value.type, kInt64, kDate, kTime)
             ? InsertDistinctInt(value.value.int_value)
-            : InsertDistinctValue(CanonicalDistinctValue(value)))) {
+            : (value.type == kDouble
+                   ? InsertDistinctDouble(value.value.double_value)
+                   : InsertDistinctValue(CanonicalDistinctValue(value))))) {
     return Ok();
   }
   switch (t) {
@@ -1963,6 +2004,101 @@ bool Acc::InsertDistinctInt(int64_t raw) {
   return inserted;
 }
 
+void Acc::AddDistinctIntBatch(const int64_t* values, size_t n,
+                              std::span<const uint64_t> nulls, bool has_nulls,
+                              std::span<const uint32_t> selected) {
+  const size_t active_n = selected.empty() ? n : selected.size();
+  int64_t added = 0;
+  for (size_t i = 0; i < active_n; ++i) {
+    const size_t r = selected.empty() ? i : selected[i];
+    if (has_nulls && (r >> 6U) < nulls.size() &&
+        ((nulls[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL) {
+      continue;
+    }
+    if (InsertDistinctInt(values[r])) {
+      ++added;
+    }
+  }
+  count += added;
+}
+
+size_t Acc::DistinctDoubleCount() const {
+  return !distinct_values_              ? 0
+         : distinct_values_->double_set ? distinct_values_->double_set->size()
+                                        : distinct_values_->inline_double_count;
+}
+
+bool Acc::InsertDistinctDouble(double raw) {
+  return EnsurePtr(distinct_values_)
+      .InsertDoubleBits(CanonicalDistinctDoubleBits(raw));
+}
+
+void Acc::AddDistinctDoubleBatch(const void* values, size_t n,
+                                 std::span<const uint64_t> nulls,
+                                 bool has_nulls,
+                                 std::span<const uint32_t> selected) {
+  const size_t active_n = selected.empty() ? n : selected.size();
+  if (active_n == 0) {
+    return;
+  }
+  const auto* bytes = static_cast<const std::byte*>(values);
+  auto read_bits = [bytes](size_t r) noexcept -> uint64_t {
+    double d = 0.0;
+    std::memcpy(&d, bytes + r * sizeof(double), sizeof(double));
+    return CanonicalDistinctDoubleBits(d);
+  };
+  DistinctValueState& dv = EnsurePtr(distinct_values_);
+  int64_t added = 0;
+  size_t i = 0;
+  while (i < active_n && !dv.double_set) {
+    const size_t r = selected.empty() ? i : selected[i];
+    ++i;
+    if (has_nulls && (r >> 6U) < nulls.size() &&
+        ((nulls[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL) {
+      continue;
+    }
+    if (dv.InsertDoubleBits(read_bits(r))) {
+      ++added;
+    }
+  }
+  if (i < active_n) {
+    auto& set = *dv.double_set;
+    if (selected.empty()) {
+      if (!has_nulls) {
+        for (; i < active_n; ++i) {
+          added += static_cast<int64_t>(
+              set.try_emplace(read_bits(i), uint8_t{0}).second);
+        }
+      } else {
+        for (; i < active_n; ++i) {
+          if ((i >> 6U) < nulls.size() &&
+              ((nulls[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL) {
+            continue;
+          }
+          added += static_cast<int64_t>(
+              set.try_emplace(read_bits(i), uint8_t{0}).second);
+        }
+      }
+    } else if (!has_nulls) {
+      for (; i < active_n; ++i) {
+        added += static_cast<int64_t>(
+            set.try_emplace(read_bits(selected[i]), uint8_t{0}).second);
+      }
+    } else {
+      for (; i < active_n; ++i) {
+        const size_t r = selected[i];
+        if ((r >> 6U) < nulls.size() &&
+            ((nulls[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL) {
+          continue;
+        }
+        added += static_cast<int64_t>(
+            set.try_emplace(read_bits(r), uint8_t{0}).second);
+      }
+    }
+  }
+  count += added;
+}
+
 size_t Acc::DistinctValueCount() const {
   return !distinct_values_       ? 0
          : distinct_values_->set ? distinct_values_->set->size()
@@ -1987,6 +2123,10 @@ size_t Acc::DistinctRetainedBytes() const {
     bytes = dv.retained_value_bytes > kMax - bytes
                 ? kMax
                 : bytes + dv.retained_value_bytes;
+    if (dv.double_set) {
+      const size_t dbl_bytes = dv.double_set->MemoryBytes();
+      bytes = dbl_bytes > kMax - bytes ? kMax : bytes + dbl_bytes;
+    }
     if (dv.set) {
       const size_t n_val = dv.set->size();
       const size_t ovh = n_val > kMax / kNode ? kMax : n_val * kNode;
@@ -1997,6 +2137,9 @@ size_t Acc::DistinctRetainedBytes() const {
 }
 
 bool Acc::InsertDistinctValue(Value canonical) {
+  if (canonical.type == kDouble) {
+    return InsertDistinctDouble(canonical.value.double_value);
+  }
   constexpr size_t kMax = std::numeric_limits<size_t>::max();
   DistinctValueState& dv = EnsurePtr(distinct_values_);
   const size_t val_bytes = EstimateValueMemoryBytes(canonical);
@@ -2050,6 +2193,54 @@ Status Acc::Merge(const Acc& other) {
     }
     if (other.distinct_values_) {
       const auto& dv = *other.distinct_values_;
+      const size_t other_dbl = other.DistinctDoubleCount();
+      if (other_dbl > 0) {
+        DistinctValueState& dst_dv = EnsurePtr(distinct_values_);
+        const size_t cur_dbl = DistinctDoubleCount();
+        const size_t target =
+            other_dbl > std::numeric_limits<size_t>::max() - cur_dbl
+                ? std::numeric_limits<size_t>::max()
+                : cur_dbl + other_dbl;
+        if (target > DistinctValueState::kInlineDoubleCapacity ||
+            dst_dv.double_set) {
+          if (!dst_dv.double_set) {
+            dst_dv.double_set =
+                std::make_unique<DistinctValueState::DoubleSet>();
+          }
+          dst_dv.double_set->reserve(target);
+          auto& dst_set = *dst_dv.double_set;
+          for (size_t i = 0; i < dst_dv.inline_double_count; ++i) {
+            dst_set.try_emplace(dst_dv.inline_doubles[i], uint8_t{0});
+          }
+          dst_dv.inline_double_count = 0;
+          if (dv.double_set) {
+            for (const auto& [bits, unused] : *dv.double_set) {
+              (void)unused;
+              dst_set.try_emplace(bits, uint8_t{0});
+            }
+          } else {
+            for (size_t i = 0; i < dv.inline_double_count; ++i) {
+              dst_set.try_emplace(dv.inline_doubles[i], uint8_t{0});
+            }
+          }
+        } else {
+          for (size_t i = 0; i < dv.inline_double_count; ++i) {
+            dst_dv.InsertDoubleBits(dv.inline_doubles[i]);
+          }
+        }
+      }
+      const size_t other_val = other.DistinctValueCount();
+      if (other_val > 16 && distinct_values_ && distinct_values_->set) {
+        const size_t cur_val = distinct_values_->set->size();
+        const size_t needed =
+            other_val > std::numeric_limits<size_t>::max() - cur_val
+                ? std::numeric_limits<size_t>::max()
+                : cur_val + other_val;
+        const size_t grown = cur_val > std::numeric_limits<size_t>::max() / 2
+                                 ? needed
+                                 : std::max(cur_val * 2, needed);
+        distinct_values_->set->reserve(grown);
+      }
       ForEachDistinct(dv.set, dv.inline_values, dv.inline_value_count,
                       [&](const Value& v) { InsertDistinctValue(v); });
     }
@@ -2061,7 +2252,8 @@ Status Acc::Merge(const Acc& other) {
       ForEachDistinct(other.distinct_ints, other.inline_distinct_ints,
                       other.inline_distinct_int_count, visit_int);
     }
-    count = static_cast<int64_t>(DistinctIntCount() + DistinctValueCount());
+    count = static_cast<int64_t>(DistinctIntCount() + DistinctDoubleCount() +
+                                 DistinctValueCount());
     return Ok();
   }
   if (t == kAnyValue) {
@@ -2104,7 +2296,7 @@ Status Acc::SerializePartialState(std::string* dst) const {
       ForEachDistinct(distinct_ints, inline_distinct_ints,
                       inline_distinct_int_count, append_int);
     }
-    const uint64_t n_vals = DistinctValueCount();
+    const uint64_t n_vals = DistinctValueCount() + DistinctDoubleCount();
     AppendPods(dst, n_vals);
     if (distinct_values_) {
       Status enc_st = Ok();
@@ -2115,6 +2307,21 @@ Status Acc::SerializePartialState(std::string* dst) const {
                           enc_st = EncodeSpillValue(v, dst);
                         }
                       });
+      if (enc_st.ok()) {
+        if (dv.double_set) {
+          for (const auto& [bits, unused] : *dv.double_set) {
+            (void)unused;
+            enc_st = EncodeSpillValue(Value(std::bit_cast<double>(bits)), dst);
+            if (!enc_st.ok()) break;
+          }
+        } else {
+          for (size_t i = 0; i < dv.inline_double_count; ++i) {
+            enc_st = EncodeSpillValue(
+                Value(std::bit_cast<double>(dv.inline_doubles[i])), dst);
+            if (!enc_st.ok()) break;
+          }
+        }
+      }
       RETURN_IF_FAIL(enc_st);
     }
     return Ok();
@@ -2180,7 +2387,8 @@ Status Acc::MergeSerializedPartialState(SV* src, const Shape& shape) {
       ASSIGN_OR_RETURN(Value, v, DecodeSpillValue(src));
       InsertDistinctValue(std::move(v));
     }
-    count = static_cast<int64_t>(DistinctIntCount() + DistinctValueCount());
+    count = static_cast<int64_t>(DistinctIntCount() + DistinctDoubleCount() +
+                                 DistinctValueCount());
     return Ok();
   }
   if (OneOf(core_type_, kCount, kCountIf)) {

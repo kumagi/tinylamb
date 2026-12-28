@@ -8460,4 +8460,90 @@ TEST(ExpressionRewriteTest, RowConstructorRangeAndInExpand) {
       << rw_in->ToString();
 }
 
+TEST(ExpressionRewriteTest, ResolveFnSBRecognizesSafeArithmetic) {
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema schema(
+      "t",
+      {Column("i", ValueType::kInt64), u_col, Column("d", ValueType::kDouble),
+       Column("n", ValueType::kNumeric), Column("s", ValueType::kVarChar)});
+  const Expression i = ColumnValueExp("i");
+  const Expression u = ColumnValueExp("u");
+  const Expression d = ColumnValueExp("d");
+  const Expression n = ColumnValueExp("n");
+  const Expression s = ColumnValueExp("s");
+  const Expression null_v = ConstantValueExp(Value{});
+
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_add", {i, i}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_subtract", {u, u}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_multiply", {i, d}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_multiply", {n, u}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_add", {null_v, i}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_divide", {i, i}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_divide", {i, u}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_divide", {n, i}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_divide", {n, d}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_divide", {null_v, d}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_negate", {i}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_negate", {u}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_negate", {d}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_negate", {n}), schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_negate", {null_v}), schema));
+  // Unsignedness must be preserved for safe_add(u, u) and safe_negate(u) so
+  // substr(s, ...) still rejects unsigned position arguments.
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("substr", {s, FunctionCallExp("safe_add", {u, u})}),
+      schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("substr", {s, FunctionCallExp("safe_add", {i, i})}),
+      schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("substr", {s, FunctionCallExp("safe_negate", {u})}),
+      schema));
+
+  // Mixed signed/unsigned sign depends on the runtime value for add/sub/mul.
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_add", {i, u}), schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_subtract", {u, i}), schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_multiply", {i, u}), schema));
+
+  // Non-numeric operands, wrong arity, and throwing children stay rejected.
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_add", {s, i}), schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_add", {null_v, s}), schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_divide", {s, d}), schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_negate", {s}), schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_add", {i}), schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp("safe_negate", {i, i}), schema));
+  EXPECT_FALSE(SafeToReduceEvaluationCountWithSchema(
+      FunctionCallExp(
+          "safe_add",
+          {i, BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                  BinaryOperation::kDivide,
+                                  ConstantValueExp(Value(int64_t{0})))}),
+      schema));
+}
+
 }  // namespace tinylamb

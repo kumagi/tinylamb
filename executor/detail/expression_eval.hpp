@@ -223,6 +223,14 @@ struct AggregateAccumulator {
                                                    const Shape& shape);
   [[nodiscard]] size_t DistinctIntCount() const;
   bool InsertDistinctInt(int64_t raw);
+  void AddDistinctIntBatch(const int64_t* values, size_t n,
+                           std::span<const uint64_t> nulls, bool has_nulls,
+                           std::span<const uint32_t> selected);
+  [[nodiscard]] size_t DistinctDoubleCount() const;
+  bool InsertDistinctDouble(double raw);
+  void AddDistinctDoubleBatch(const void* values, size_t n,
+                              std::span<const uint64_t> nulls, bool has_nulls,
+                              std::span<const uint32_t> selected);
   [[nodiscard]] size_t DistinctValueCount() const;
   [[nodiscard]] size_t DistinctRetainedBytes() const;
   bool InsertDistinctValue(Value canonical);

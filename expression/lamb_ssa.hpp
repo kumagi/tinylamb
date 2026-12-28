@@ -487,6 +487,7 @@ struct LambSsaProgram {
   SsaType return_type2{SsaType::Void()};  // Non-void => `{ret1, ret2}` struct.
   bool is_explicit_simd{false};  // Selects Tier A-Vec vs Tier A-Scalar.
   bool is_internal{false};       // InternalLinkage helper inside a module.
+  bool use_c_cc{false};          // Keep default C calling conv on internal fn.
   bool no_inline{false};
   bool cold{false};
   bool preserve_most{false};
@@ -750,8 +751,8 @@ class LambSsaBuilder {
   IfHandle BeginIf(std::string tag, SsaValueId cond,
                    std::span<const SsaType> result_types = {},
                    SsaBranchHint hint = SsaBranchHint::kNone);
-  void BeginElse(IfHandle& handle,
-                 std::span<const SsaValueId> then_yields = {});
+  void BeginElse(IfHandle& handle, std::span<const SsaValueId> then_yields = {},
+                 std::string else_tag = {});
   std::vector<SsaValueId> EndIf(IfHandle& handle,
                                 std::span<const SsaValueId> branch_yields = {});
 

@@ -91,6 +91,144 @@ TEST(PaxChunkCodecsTest, PackedViewBorrowsTheContainingNumericSubregion) {
   EXPECT_FALSE(FindPaxPackedView(raw, UINT32_MAX));
 }
 
+TEST(PaxChunkCodecsTest, PackedIndexMatchesFindPaxPackedViewAcrossOrders) {
+  using namespace pax_detail;
+  const auto bytes = EncForBp({-42, 0, 100000});
+  const auto woven = EncBitWeaveI64({-7, -2, -5, 0, -6});
+  const auto runs = EncRleI64({9, 9});
+  const auto dict = EncDictI64({42, -5, 42, 7});
+  const auto delta = EncDeltaFp({10, 20, 30, 40});
+  std::vector<char> plain;
+  AppendLE64(plain, UINT64_MAX);
+  AppendLE64(plain, 13);
+  const PaxNativeBlock block{
+      .type = ValueType::kInt64,
+      .total_rows = 22,
+      .subs = {{Scheme::kDeltaFp, delta.param, 4, delta.buf},
+               {Scheme::kConst, 0, 2, EncConstI64(-9).buf},
+               {Scheme::kForBp, bytes.param, 3, bytes.buf},
+               {Scheme::kDeltaFp, delta.param, 4, delta.buf},
+               {Scheme::kRle, runs.param, 2, runs.buf},
+               {Scheme::kBitWeave, woven.param, 5, woven.buf},
+               {Scheme::kPlain, 0, 2, plain}}};
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+
+  PaxPackedIndex index;
+  bool oom = true;
+  ASSERT_TRUE(BuildPaxPackedIndex(raw, &index, &oom));
+  EXPECT_FALSE(oom);
+  EXPECT_TRUE(index.valid);
+  EXPECT_EQ(index.total_rows, block.total_rows);
+  EXPECT_EQ(index.views.size(), 5U);
+
+  auto check_same = [&](uint32_t row, size_t* cursor) {
+    const auto got = index.Find(row, cursor);
+    const auto ref = FindPaxPackedView(raw, row);
+    ASSERT_EQ(got.has_value(), ref.has_value()) << "row=" << row;
+    if (got.has_value()) {
+      EXPECT_EQ(got->deltas.data(), ref->deltas.data());
+      EXPECT_EQ(got->deltas.size(), ref->deltas.size());
+      EXPECT_EQ(got->start_row, ref->start_row);
+      EXPECT_EQ(got->row_count, ref->row_count);
+      EXPECT_EQ(got->base, ref->base);
+      EXPECT_EQ(got->bits, ref->bits);
+      EXPECT_EQ(got->msb_first, ref->msb_first);
+      EXPECT_EQ(got->fastlanes, ref->fastlanes);
+      EXPECT_EQ(got->dictionary.data(), ref->dictionary.data());
+      EXPECT_EQ(got->dictionary.size(), ref->dictionary.size());
+      EXPECT_EQ(got->runs.data(), ref->runs.data());
+      EXPECT_EQ(got->runs.size(), ref->runs.size());
+    }
+  };
+
+  size_t seq_cursor = 0;
+  for (uint32_t row = 0; row <= block.total_rows; ++row) {
+    check_same(row, &seq_cursor);
+    check_same(row, nullptr);
+  }
+  size_t rev_cursor = index.views.size() - 1U;
+  for (uint32_t i = 0; i < block.total_rows; ++i) {
+    check_same(block.total_rows - 1U - i, &rev_cursor);
+  }
+  check_same(UINT32_MAX, &seq_cursor);
+
+  const PaxNativeBlock dict_block{
+      .type = ValueType::kInt64,
+      .total_rows = 4,
+      .subs = {{Scheme::kDict, dict.param, 4, dict.buf}}};
+  std::vector<uint8_t> dict_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(dict_block, &dict_raw));
+  ASSERT_TRUE(BuildPaxPackedIndex(dict_raw, &index, &oom));
+  EXPECT_FALSE(oom);
+  const auto dv = index.Find(3);
+  ASSERT_TRUE(dv.has_value());
+  EXPECT_EQ(dv->dictionary.size(), dict_block.subs[0].bytes.size() - 2U - 1U);
+}
+
+TEST(PaxChunkCodecsTest, PackedIndexRejectsCorruptAndTruncatedBlocks) {
+  using namespace pax_detail;
+  const auto runs = EncRleI64({-1, -1, 5});
+  const auto woven = EncBitWeaveI64({0, 7});
+  PaxNativeBlock block{.type = ValueType::kInt64,
+                       .total_rows = 5,
+                       .subs = {{Scheme::kBitWeave, woven.param, 2, woven.buf},
+                                {Scheme::kRle, runs.param, 3, runs.buf}}};
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+
+  PaxPackedIndex index;
+  bool oom = false;
+  ASSERT_TRUE(BuildPaxPackedIndex(raw, &index, &oom));
+  EXPECT_FALSE(oom);
+  EXPECT_TRUE(index.valid);
+
+  for (size_t n = 0; n < raw.size(); ++n) {
+    EXPECT_FALSE(BuildPaxPackedIndex(std::span(raw).first(n), &index, &oom));
+    EXPECT_FALSE(oom);
+    EXPECT_FALSE(index.valid);
+    EXPECT_TRUE(index.views.empty());
+  }
+
+  auto with_tail = raw;
+  with_tail.push_back(0);
+  EXPECT_FALSE(BuildPaxPackedIndex(with_tail, &index, &oom));
+  EXPECT_FALSE(index.valid);
+
+  auto bad_ver = raw;
+  bad_ver[0] = kPaxNativeWireVersion + 1U;
+  EXPECT_FALSE(BuildPaxPackedIndex(bad_ver, &index, &oom));
+  EXPECT_FALSE(index.valid);
+
+  auto bad_type = raw;
+  bad_type[1] = static_cast<uint8_t>(ValueType::kDouble);
+  EXPECT_FALSE(BuildPaxPackedIndex(bad_type, &index, &oom));
+  EXPECT_FALSE(index.valid);
+
+  auto bad_sub_count = raw;
+  bad_sub_count[2] = 0xFFU;
+  bad_sub_count[3] = 0xFFU;
+  EXPECT_FALSE(BuildPaxPackedIndex(bad_sub_count, &index, &oom));
+  EXPECT_FALSE(oom);
+  EXPECT_FALSE(index.valid);
+  EXPECT_TRUE(index.views.empty());
+
+  PaxNativeBlock bad_rle = block;
+  bad_rle.subs.back().bytes.back() = 99;
+  ASSERT_TRUE(SerializePaxNativeBlock(bad_rle, &raw));
+  EXPECT_FALSE(BuildPaxPackedIndex(raw, &index, &oom));
+  EXPECT_FALSE(index.valid);
+  EXPECT_TRUE(index.views.empty());
+  EXPECT_FALSE(index.Find(0).has_value());
+
+  PaxNativeBlock fsst_blk{.type = ValueType::kInt64,
+                          .total_rows = 2,
+                          .subs = {{Scheme::kFsst, 0, 2, {1, 2, 3, 4}}}};
+  ASSERT_TRUE(SerializePaxNativeBlock(fsst_blk, &raw));
+  EXPECT_FALSE(BuildPaxPackedIndex(raw, &index, &oom));
+  EXPECT_FALSE(index.valid);
+}
+
 TEST(PaxChunkCodecsTest, PackedRunCursorBorrowsWholeSubregionFromAnyRow) {
   using namespace pax_detail;
   const auto runs =

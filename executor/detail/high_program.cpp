@@ -1671,7 +1671,7 @@ LambAggregateTraits LambAggregateTraits::Analyze(const AggregateExpression& agg,
   if (kind == A::kAvg) return out;
   if (!direct && !CountStar(agg))
     out.use = Use::kEvaluatedRuns;
-  else if (extreme || kind == A::kCount ||
+  else if (extreme || kind == A::kAnyValue || kind == A::kCount ||
            (kind == A::kSum && direct && direct->Type() == ValueType::kInt64 &&
             !direct->IsUnsigned() && !direct->IsBool()))
     out.use = Use::kRuns;
@@ -1786,6 +1786,7 @@ LambEvaluation LambOp::Evaluation(const Schema& input) const {
 // also include lookup keys, which by themselves do not need a payload.
 std::optional<HighRepeat> LambOp::Repeat() const {
   if (op != HighOp::kJoin || !Join() || inputs.size() != 2 || predicate ||
+      !Join()->safe_key_guards.empty() ||
       (Join()->kind != JoinKind::kInner &&
        Join()->kind != JoinKind::kLeftOuter &&
        Join()->kind != JoinKind::kRightOuter &&
@@ -1878,6 +1879,11 @@ bool LambOp::ContainsParameterSlots() const {
       spec && (ContainsParameterSlot(spec->having) ||
                std::ranges::any_of(spec->outputs, has_slot) ||
                std::ranges::any_of(spec->groups, has_slot)))
+    return true;
+  if (const auto& j = Join();
+      j && std::ranges::any_of(j->safe_key_guards, [](const auto& g) {
+        return ContainsParameterSlot(g.orig_side_expr);
+      }))
     return true;
   if (std::ranges::any_of(columns, has_slot)) return true;
   if (std::ranges::any_of(OrderKeys(), has_slot) ||
@@ -2211,6 +2217,14 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
           equi && n.Join()->build_left ? src : n.inputs[1].producer;
       const auto& build = high.Cardinality(side);
       const size_t extra = equi ? 32 : 0;
+      const size_t schema_cols = code[side].schema.ColumnCount();
+      // PipelineLowering prunes dead build columns via liveness; fall back to
+      // schema width when liveness has not populated `side` yet (e.g. inside
+      // BindRegions before AnalyzeLiveness runs).
+      const size_t live_cols = code[side].live.size() == schema_cols
+                                   ? LambColumnDemand::Count(code[side].live)
+                                   : 0;
+      const size_t build_cols = live_cols > 0 ? live_cols : schema_cols;
       const bool reliable_build =
           !build.KnownEmpty() &&
           build.basis != LambCardinality::Basis::kUnknown &&
@@ -2221,9 +2235,9 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       if (IsFreshMeasuredEmptyScan(code[side])) {
         total = 0;
       } else if (small_bounded) {
-        const size_t est = EstimateRowSetMemoryBytes(
-            *build.upper_bound, code[side].schema.ColumnCount(), extra);
-        total = SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
+        const size_t est =
+            EstimateRowSetMemoryBytes(*build.upper_bound, build_cols, extra);
+        total = SaturatingMul(est, 2);
       } else if (!build.KnownEmpty() &&
                  (build.basis == LambCardinality::Basis::kUnknown ||
                   (!reliable_build && build.rows.value_or(0) <= 16))) {
@@ -2231,8 +2245,13 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
         // bounded initial floor instead of 64 MiB * 4/16 (R1-1).
         total = size_t{4} << 20;
       } else {
-        const size_t est = floor(side, bytes(side, extra));
-        total = SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
+        const size_t raw = EstimateRowSetMemoryBytes(build.rows.value_or(0),
+                                                     build_cols, extra);
+        const size_t est = floor(side, raw);
+        // 2x covers OocHashBuildSink's B_op / 2 spill threshold; TryGrow (MB-3)
+        // expands from idle headroom on multi-join cardinality underestimates,
+        // avoiding the stale 16x/4x pre-reservation.
+        total = SaturatingMul(est, 2);
       }
       // Each resident hash build holds an ActiveConsumerGuard (dividing the
       // query grant across concurrent consumers) and needs >= 2 MiB of
@@ -2275,14 +2294,24 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
     case HighOp::kReduce: {
       const auto& spec = *n.ReduceSpec();
       const Schema& in_schema = code[src].schema;
-      const bool retain =
-          std::ranges::any_of(spec.outputs, [&](const auto& col) {
-            if (!col.expression ||
-                col.expression->Type() != TypeTag::kAggregateExp)
-              return false;
-            return !OocGroupAggSink::IsBoundedAggregate(
-                col.expression->AsAggregateExpression(), in_schema);
-          });
+      bool has_collection_retain = false;
+      bool has_distinct_retain = false;
+      for (const auto& col : spec.outputs) {
+        if (!col.expression || col.expression->Type() != TypeTag::kAggregateExp)
+          continue;
+        const auto& agg = col.expression->AsAggregateExpression();
+        if (OocGroupAggSink::IsBoundedAggregate(agg, in_schema)) continue;
+        const auto t = agg.GetType();
+        if (agg.Distinct() && !agg.HasInnerGroupBy() &&
+            !agg.NeedsGroupContext() &&
+            (t == AggregationType::kCount || t == AggregationType::kSum ||
+             t == AggregationType::kAvg)) {
+          has_distinct_retain = true;
+        } else {
+          has_collection_retain = true;
+        }
+      }
+      const bool retain = has_collection_retain || has_distinct_retain;
       if (spec.groups.empty() && !retain) return 0;
       const size_t width = n.schema.ColumnCount();
       const size_t access = in.access_rows.value_or(0);
@@ -2290,41 +2319,139 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       constexpr size_t kPerWorkerFloor = size_t{2} << 20;
       const size_t groups = out.rows.value_or(0);
       size_t est = EstimateRowSetMemoryBytes(groups, width, 64);
+      const bool unreliable_src = HasUnreliableBuildCardinality(high, src);
+      const bool reliable_groups =
+          !in.KnownEmpty() && out.rows.has_value() &&
+          out.basis != LambCardinality::Basis::kUnknown && !unreliable_src;
+      const size_t groups_upper =
+          reliable_groups
+              ? std::max<size_t>(
+                    1, rows > 0
+                           ? std::min(std::max(groups, spec.group_domain), rows)
+                           : std::max(groups, spec.group_domain))
+              : std::max(groups, std::max(rows, access));
+      size_t group_table_est = est;
       // Worker-local buffers and merging still need space when the expected
       // number of distinct keys is very small, without reserving O(input_rows)
       // for low-NDV GROUP BY (MA-10, XC-09b).
       if (!in.KnownEmpty()) {
-        const bool reliable_groups =
-            out.rows.has_value() &&
-            out.basis != LambCardinality::Basis::kUnknown &&
-            !HasUnreliableBuildCardinality(high, src);
-        const size_t groups_upper =
-            reliable_groups
-                ? std::max<size_t>(
-                      1,
-                      rows > 0
-                          ? std::min(std::max(groups, spec.group_domain), rows)
-                          : std::max(groups, spec.group_domain))
-                : std::max(groups, std::max(rows, access));
         const size_t row_bytes =
             EstimateRowSetMemoryBytes(1, std::max<size_t>(1, width), 64);
         const size_t dop = std::max<size_t>(
             1, ParallelWorkerCount(std::max<size_t>(1, rows / 4096)));
         if (reliable_groups) {
-          est = std::max(est, SaturatingMul(groups_upper, row_bytes));
+          // Each parallel worker maintains its own partial group table bounded
+          // by both the group domain and its share of input rows. Skip scaling
+          // ungrouped, DISTINCT, and collection aggregates so their working
+          // sets stay bounded by their dedicated estimators below.
+          size_t table_groups = groups_upper;
+          if (!spec.groups.empty() && !has_distinct_retain &&
+              !has_collection_retain && dop > 1) {
+            const size_t per_worker_groups =
+                rows > 0 ? std::min(groups_upper, 1 + (rows - 1) / dop)
+                         : groups_upper;
+            table_groups = SaturatingMul(per_worker_groups, dop);
+          }
+          group_table_est =
+              std::max(group_table_est, SaturatingMul(table_groups, row_bytes));
         } else {
           // Avoid 4-19x over-reservation on unreliable cardinality (NA-3);
           // TryGrow expands from this initial estimate if needed.
-          est =
-              std::max(est, EstimateRowSetMemoryBytes(groups_upper, width, 24));
+          group_table_est =
+              std::max(group_table_est,
+                       EstimateRowSetMemoryBytes(groups_upper, width, 24));
         }
-        est = std::max(est, std::max(kMinReduceFloor,
-                                     SaturatingMul(dop, kPerWorkerFloor)));
+        est = std::max(
+            group_table_est,
+            std::max(kMinReduceFloor, SaturatingMul(dop, kPerWorkerFloor)));
       }
-      if (retain) {
+      if (has_collection_retain) {
         est = std::max(est, SaturatingMul(bytes(src, 128), 4));
         est = std::max(est, SaturatingMul(std::max(rows, access / 2),
                                           SaturatingMul(cols, 128)));
+      } else if (has_distinct_retain && !in.KnownEmpty()) {
+        // Size pure DISTINCT aggregates from their actual distinct-input
+        // columns and estimated NDV (instead of all scan columns * access/2),
+        // keeping 4x headroom for B_op/2 spill thresholds and worker merge.
+        const bool reliable_input =
+            in.rows.has_value() &&
+            in.basis != LambCardinality::Basis::kUnknown && !unreliable_src;
+        const size_t row_upper = reliable_input ? rows : std::max(rows, access);
+        auto resolve_scan_ndv = [&](size_t slot) -> std::optional<size_t> {
+          size_t cur = src;
+          while (true) {
+            const auto& op = code[cur];
+            if (op.op == HighOp::kFilter) {
+              if (op.inputs.empty()) return std::nullopt;
+              cur = op.inputs.front().producer;
+              continue;
+            }
+            if (op.op == HighOp::kAlias) {
+              if (op.inputs.empty()) return std::nullopt;
+              const size_t parent = op.inputs.front().producer;
+              if (code[parent].schema.ColumnCount() != op.schema.ColumnCount())
+                return std::nullopt;
+              cur = parent;
+              continue;
+            }
+            if (op.op == HighOp::kMap) {
+              if (op.inputs.empty() || slot >= op.columns.size())
+                return std::nullopt;
+              const size_t parent = op.inputs.front().producer;
+              auto mapped = high_detail::ResolveColumnExprOffset(
+                  code[parent].schema, op.columns[slot].expression);
+              if (!mapped) return std::nullopt;
+              slot = *mapped;
+              cur = parent;
+              continue;
+            }
+            if ((op.op == HighOp::kScan || op.op == HighOp::kIndexScan ||
+                 op.op == HighOp::kIndexOnlyScan) &&
+                op.Scan() && op.Scan()->stats_measured &&
+                slot < op.Scan()->column_ndv.size() &&
+                op.Scan()->column_ndv[slot] > 0) {
+              return op.Scan()->column_ndv[slot];
+            }
+            return std::nullopt;
+          }
+        };
+        auto distinct_entry_bytes = [](const Column& c) -> size_t {
+          if (c.Type() == ValueType::kDouble) return 32;
+          if ((c.Type() == ValueType::kInt64 && !c.IsUnsigned()) ||
+              c.Type() == ValueType::kDate || c.Type() == ValueType::kTime) {
+            return 40;
+          }
+          return EstimateRowSetMemoryBytes(1, 1, 64);
+        };
+        size_t distinct_bytes = 0;
+        for (const auto& col : spec.outputs) {
+          if (!col.expression ||
+              col.expression->Type() != TypeTag::kAggregateExp)
+            continue;
+          const auto& agg = col.expression->AsAggregateExpression();
+          if (!agg.Distinct() ||
+              OocGroupAggSink::IsBoundedAggregate(agg, in_schema))
+            continue;
+          const auto slot =
+              high_detail::ResolveColumnExprOffset(in_schema, agg.Child());
+          const size_t entry_bytes =
+              slot ? distinct_entry_bytes(in_schema.GetColumn(*slot))
+                   : EstimateRowSetMemoryBytes(1, 1, 64);
+          size_t items = row_upper;
+          if (slot && reliable_input) {
+            if (const auto ndv = resolve_scan_ndv(*slot)) {
+              if (spec.groups.empty()) {
+                items = std::min(items, *ndv);
+              } else if (reliable_groups) {
+                items = std::min(items, SaturatingMul(groups_upper, *ndv));
+              }
+            }
+          }
+          distinct_bytes =
+              SaturatingAdd(distinct_bytes, SaturatingMul(items, entry_bytes));
+        }
+        est = std::max(est, SaturatingAdd(group_table_est,
+                                          SaturatingMul(distinct_bytes, 4)));
       } else if (spec.having && rows) {
         // HAVING filters after construction of the group table.
         est = std::max(est, EstimateRowSetMemoryBytes(
@@ -4822,11 +4949,13 @@ Expression CombineExprs(std::vector<Expression> parts, BinaryOperation op) {
 }  // namespace
 
 // R11 (DisjunctiveBranchMask, k <= 64): precompute per-side bitmasks over
-// total (no-throw, non-volatile) single-side conjuncts in Inner/LeftOuter ON
-// predicates. Inner joins pre-reject mask == 0 on both sides; LeftOuter joins
-// pre-reject r_mask == 0 on the right side only so left rows with l_mask == 0
-// remain in the stream and are NULL-padded. Cross-side and non-total residual
-// terms remain guarded by their branch bit via CASE.
+// total (no-throw, non-volatile) single-side conjuncts in pure branches of
+// Inner/LeftOuter ON predicates. Inner joins pre-reject mask == 0 on both
+// sides; LeftOuter joins pre-reject r_mask == 0 on the right side only so left
+// rows with l_mask == 0 remain in the stream and are NULL-padded. Pure
+// cross-side residuals remain guarded by their branch bit via CASE, while
+// non-total branches stay intact and flush preceding pure mask runs in branch
+// order to preserve OR/AND short-circuit and error semantics.
 StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
   RETURN_IF_FAIL(status_);
   if (nodes_.empty() || !IsAlive(root_)) return size_t{0};
@@ -4852,7 +4981,8 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
     if (n.op != HighOp::kJoin || n.inputs.size() != 2 || !join ||
         join->lookup.has_value() || join->semi_reduction ||
         join->table != nullptr || join->index != nullptr ||
-        !join->projection.empty() || join->comparison != BinaryOperation{} ||
+        !join->projection.empty() || !join->safe_key_guards.empty() ||
+        join->comparison != BinaryOperation{} ||
         (join->kind != JoinKind::kInner &&
          join->kind != JoinKind::kLeftOuter) ||
         !n.predicate || !n.regions.empty() || n.ContainsParameterSlots() ||
@@ -4919,6 +5049,7 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
       std::vector<Expression> l_parts;
       std::vector<Expression> r_parts;
       std::vector<Expression> c_parts;
+      bool branch_pure = true;
       for (auto& conj : SplitConjuncts(branches[i])) {
         const SideRef side = ClassifyConjunctSides(conj, lschema, rschema);
         if (side == SideRef::kInvalid) {
@@ -4934,10 +5065,21 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
                        .CanDiscard(LambEvaluation::Scope::kRow)) {
           r_parts.push_back(std::move(conj));
         } else {
+          if ((side != SideRef::kBoth && side != SideRef::kNone) ||
+              !LambEvaluation::Scalar(conj, orig_schema)
+                   .CanDiscard(LambEvaluation::Scope::kRow)) {
+            branch_pure = false;
+          }
           c_parts.push_back(std::move(conj));
         }
       }
       if (!eligible) break;
+      if (!branch_pure) {
+        always_l |= bit;
+        always_r |= bit;
+        residuals[i] = branches[i];
+        continue;
+      }
       if (!l_parts.empty()) {
         l_terms[i] = CombineExprs(std::move(l_parts), BinaryOperation::kAnd);
       } else {
@@ -5049,16 +5191,24 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
           BinaryExpressionExp(base_mask, BinaryOperation::kNotEquals, zero_i64);
     } else {
       std::vector<Expression> pred_terms;
-      if (pure_mask != 0) {
+      uint64_t pending_pure_mask = 0;
+      auto flush_pure = [&]() {
+        if (pending_pure_mask == 0) return;
         pred_terms.push_back(BinaryExpressionExp(
-            FunctionCallExp("__bit_and",
-                            {base_mask, ConstantValueExp(Value(
-                                            static_cast<int64_t>(pure_mask)))}),
+            FunctionCallExp(
+                "__bit_and",
+                {base_mask, ConstantValueExp(Value(
+                                static_cast<int64_t>(pending_pure_mask)))}),
             BinaryOperation::kNotEquals, zero_i64));
-      }
+        pending_pure_mask = 0;
+      };
       for (size_t i = 0; i < residuals.size(); ++i) {
-        if (!residuals[i]) continue;
         const uint64_t bit = uint64_t{1} << i;
+        if (!residuals[i]) {
+          pending_pure_mask |= bit;
+          continue;
+        }
+        flush_pure();
         if ((always_l & always_r & bit) != 0) {
           pred_terms.push_back(residuals[i]);
           continue;
@@ -5071,6 +5221,7 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
         pred_terms.push_back(CaseExpressionExp(
             {{std::move(bit_test), residuals[i]}}, false_lit));
       }
+      flush_pure();
       new_pred = CombineExprs(std::move(pred_terms), BinaryOperation::kOr);
     }
 
@@ -5321,8 +5472,8 @@ void HighProgram::BindBlockingStages() {
         join != nullptr && !join->allow_build_side_flip &&
         join->dynamic_filter && join->kind == JoinKind::kInner &&
         !join->lookup && !join->nested_loop && !join->semi_reduction &&
-        !node.predicate && node.inputs.size() == 2 &&
-        !node.inputs[0].keys.empty() &&
+        join->safe_key_guards.empty() && !node.predicate &&
+        node.inputs.size() == 2 && !node.inputs[0].keys.empty() &&
         node.inputs[0].keys.size() == node.inputs[1].keys.size() &&
         std::ranges::none_of(join->null_safe, [](bool safe) { return safe; })) {
       auto updated = std::make_shared<HighJoin>(*join);
@@ -8053,6 +8204,18 @@ void HighProgram::Propagate(LambOp& node) {
       return;
     }
     case HighOp::kJoin: {
+      auto mark_guard_srcs = [&](size_t side, std::vector<uint8_t>& req_mask) {
+        const Schema& side_sc = nodes_[node.inputs[side].producer].schema;
+        for (const auto& g : node.Join()->safe_key_guards) {
+          if ((side == 0) != g.on_left) continue;
+          for (const ColumnName& cn : g.src_cols) {
+            if (const auto off = high_detail::ResolveColumnOffset(side_sc, cn);
+                off && *off < req_mask.size()) {
+              req_mask[*off] |= LambColumnDemand::kValue;
+            }
+          }
+        }
+      };
       if (node.HasHashBuild() && node.Join()->OutputsLeftOnly()) {
         const auto& right = node.inputs[1];
         if (node.predicate || !node.regions.empty() ||
@@ -8064,6 +8227,7 @@ void HighProgram::Propagate(LambOp& node) {
         All(in);
         for (auto key : right.keys)
           node.inputs[1].required[key] |= LambColumnDemand::kValue;
+        mark_guard_srcs(1, node.inputs[1].required);
         return;
       }
       if (node.inputs.size() != 2 ||
@@ -8095,6 +8259,8 @@ void HighProgram::Propagate(LambOp& node) {
       for (auto& edge : node.inputs)
         for (auto key : edge.keys)
           edge.required[key] |= LambColumnDemand::kValue;
+      mark_guard_srcs(0, in);
+      mark_guard_srcs(1, right);
       return;
     }
     case HighOp::kFilter:

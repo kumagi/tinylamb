@@ -504,6 +504,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     std::shared_ptr<const void> owned_nulls_;
     std::span<const uint8_t> raw_;
     std::span<const uint8_t> nulls_;
+    PaxPackedIndex pax_index_;
     uint32_t row_count_{0};
     ValueType type_{ValueType::kNull};
     TlcsColumnEncoding encoding_{TlcsColumnEncoding::kConstNull};

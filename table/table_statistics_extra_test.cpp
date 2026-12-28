@@ -8128,4 +8128,116 @@ TEST(StatsV9CollectionTest,
   EXPECT_NEAR(st.EstimateDistinctExprs(sc, grp), 1.0, 0.01);
 }
 
+TEST(StatsV9CollectionTest,
+     EstimateDistinctRowsUsesOriginSamplesCardenasAndTransitiveFds) {
+  const Schema sc_a(
+      "a", {Column("a1", ValueType::kInt64), Column("a2", ValueType::kInt64),
+            Column("a3", ValueType::kInt64)});
+  const Schema sc_b(
+      "b", {Column("b1", ValueType::kInt64), Column("b2", ValueType::kInt64)});
+  const Schema sc_c("c", {Column("c1", ValueType::kInt64)});
+  std::vector<Row> rows_a;
+  rows_a.reserve(100);
+  for (int64_t i = 0; i < 100; ++i) {
+    rows_a.emplace_back(
+        std::vector<Value>{Value(i % 10), Value(i % 20), Value(i / 5)});
+  }
+  std::vector<Row> rows_b;
+  rows_b.reserve(12);
+  for (int64_t i = 0; i < 12; ++i) {
+    rows_b.emplace_back(std::vector<Value>{Value(int64_t{1}), Value(i)});
+  }
+  TableStatistics ta(sc_a);
+  ta.Assign(100,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 10, {}, {},
+                                       {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 20, {}, {},
+                                       {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 20, {}, {},
+                                       {}, {}, 0.0)},
+            1, true);
+  ta.SetRowSampleForTesting(rows_a);
+  TableStatistics tb(sc_b);
+  // Stale per-column NDV=6 on b1 while the exact sample only holds 1 distinct
+  // value (models a correlated filter like d_month_seq -> d_year).
+  tb.Assign(12,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 12, 0, 6, {}, {}, {},
+                                       {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 12, 0, 12, {}, {}, {},
+                                       {}, 0.0)},
+            1, true);
+  tb.SetRowSampleForTesting(rows_b);
+  TableStatistics tc(sc_c);
+  tc.Assign(10,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {}, {}, {},
+                                       {}, 0.0)},
+            1, true);
+
+  std::vector<ColumnStats> la{ta.Column(0), ta.Column(1), ta.Column(2)};
+  std::vector<ColumnStats> rb{tb.Column(0), tb.Column(1)};
+  TableStatistics::AssignDisjointOrigins(ta, &la, false, tb, &rb, false);
+  std::vector<ColumnStats> ab_cols;
+  ab_cols.reserve(5);
+  ab_cols.insert(ab_cols.end(), la.begin(), la.end());
+  ab_cols.insert(ab_cols.end(), rb.begin(), rb.end());
+  TableStatistics tab(sc_a + sc_b);
+  tab.Assign(10000, ab_cols, 0, true);
+  std::vector<ColumnStats> rc{tc.Column(0)};
+  TableStatistics::AssignDisjointOrigins(tab, &ab_cols, false, tc, &rc, false);
+  std::vector<ColumnStats> abc_cols;
+  abc_cols.reserve(6);
+  abc_cols.insert(abc_cols.end(), ab_cols.begin(), ab_cols.end());
+  abc_cols.insert(abc_cols.end(), rc.begin(), rc.end());
+  TableStatistics tabc(sc_a + sc_b + sc_c);
+  tabc.Assign(10000, abc_cols, 0, true);
+
+  const double ndv_a = tabc.EstimateDistinctRows({0, 1, 2});
+  const double ndv_ab1 = tabc.EstimateDistinctRows({0, 1, 2, 3});
+  const double ndv_abc = tabc.EstimateDistinctRows({0, 1, 2, 3, 4, 5});
+
+  EXPECT_NEAR(ndv_a, 100.0, 1.0);
+  EXPECT_NEAR(ndv_ab1, 100.0, 1.0);
+  // Domain = 100 * 12 * 10 = 12,000 over N = 10,000 => ~6,784 via Cardenas
+  // (global 0.5^k exponential backoff would collapse this to ~680).
+  EXPECT_GT(ndv_abc, 6000.0);
+  EXPECT_LT(ndv_abc, 7500.0);
+
+  // Post-join Filter touching origin `b` clears only `b`'s origin sample.
+  const TableStatistics filtered =
+      tabc.Filter(sc_a + sc_b + sc_c,
+                  BinaryExpressionExp(ColumnValueExp(ColumnName("b", "b2")),
+                                      BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{3}))));
+  EXPECT_NE(filtered.Column(0).OriginSample(), nullptr);
+  EXPECT_EQ(filtered.Column(3).OriginSample(), nullptr);
+
+  // UntransformedPrior clears lineage metadata.
+  const ColumnStats prior = tabc.Column(0).UntransformedPrior();
+  EXPECT_EQ(prior.OriginGroup(), 0U);
+  EXPECT_EQ(prior.OriginSample(), nullptr);
+
+  // Synthesized group-0 columns on an already-joined side stay in group 0.
+  std::vector<ColumnStats> mixed_l{tabc.Column(0), prior};
+  std::vector<ColumnStats> plain_r{tabc.Column(0).UntransformedPrior()};
+  TableStatistics::AssignDisjointOrigins(tabc, &mixed_l, false, ta, &plain_r,
+                                         false);
+  EXPECT_NE(mixed_l[0].OriginGroup(), 0U);
+  EXPECT_EQ(mixed_l[1].OriginGroup(), 0U);
+  EXPECT_EQ(mixed_l[1].OriginSample(), nullptr);
+  EXPECT_NE(plain_r[0].OriginGroup(), 0U);
+
+  // Transitive FD closure: 0 -> 1 and 1 -> 2 collapses {0, 2} to {0}.
+  TableStatistics tfd(sc_a);
+  tfd.Assign(100000,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 50, {},
+                                        {}, {}, {}, 0.0),
+              ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 50, {},
+                                        {}, {}, {}, 0.0),
+              ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0, 50, {},
+                                        {}, {}, {}, 0.0)},
+             0, true);
+  tfd.SetFunctionalDepsForTesting({{{0}, 1, 1.0}, {{1}, 2, 1.0}});
+  EXPECT_NEAR(tfd.EstimateDistinctRows({0, 2}), 50.0, 1.0);
+}
+
 }  // namespace tinylamb

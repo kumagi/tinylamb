@@ -7949,6 +7949,390 @@ BP QualifyExistenceInput(const OptExpr& cond, const BP& left, const BP& right) {
   return out;
 }
 
+bool SchemaHasUniqueCols(const Schema& sc) {
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    if (sc.Offset(sc.GetColumn(i).Name()) != static_cast<int>(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CanStripJoinedSchema(const Schema& lsc, const Schema& rsc, JK kind,
+                          const CN& mark_column) {
+  if (kind == JK::kSemi || kind == JK::kAnti || kind == JK::kNullAwareAnti) {
+    return SchemaHasUniqueCols(lsc);
+  }
+  if (kind == JK::kMark) {
+    return SchemaHasUniqueCols(lsc) && lsc.Offset(mark_column) < 0;
+  }
+  return SchemaHasUniqueCols(lsc + rsc);
+}
+
+bool ExprTouchesUnsigned(const Expr& e, const Schema& sc, int depth = 0) {
+  if (!e || depth > 16) return true;
+  switch (e->Type()) {
+    case TT::kColumnValue: {
+      const Column* c = FindCol(sc, AsCol(e));
+      return c == nullptr || c->IsUnsigned();
+    }
+    case TT::kConstantValue:
+      return e->AsConstantValue().GetValue().IsUnsigned();
+    case TT::kUnaryExp:
+      return ExprTouchesUnsigned(e->AsUnaryExpression().Child(), sc, depth + 1);
+    case TT::kBinaryExp:
+      return ExprTouchesUnsigned(e->AsBinaryExpression().Left(), sc,
+                                 depth + 1) ||
+             ExprTouchesUnsigned(e->AsBinaryExpression().Right(), sc,
+                                 depth + 1);
+    case TT::kFunctionCallExp:
+      return rg::any_of(
+          e->AsFunctionCallExpression().Args(),
+          [&](const Expr& a) { return ExprTouchesUnsigned(a, sc, depth + 1); });
+    case TT::kCastExp: {
+      const std::string& t = e->AsCastExpression().TargetTypeName();
+      if (IdentifierEquals(t, "UINT64") || IdentifierEquals(t, "UINT32") ||
+          IdentifierEquals(t, "BOOL") || IdentifierEquals(t, "BOOLEAN") ||
+          IdentifierEquals(t, "BIGNUMERIC")) {
+        return true;
+      }
+      return ExprTouchesUnsigned(e->AsCastExpression().Child(), sc, depth + 1);
+    }
+    default:
+      return true;
+  }
+}
+
+VT StaticLiftValueType(const Expr& e, const Schema& sc, bool* is_unsigned_out,
+                       int depth = 0) {
+  if (!e || depth > 16) return VT::kNull;
+  if (IsCol(e)) {
+    const Column* c = FindCol(sc, AsCol(e));
+    if (c == nullptr) return VT::kNull;
+    if (is_unsigned_out != nullptr) *is_unsigned_out = c->IsUnsigned();
+    return c->Type();
+  }
+  if (e->Type() == TT::kConstantValue) {
+    const Value& v = e->AsConstantValue().GetValue();
+    if (v.IsNull()) return VT::kNull;
+    if (is_unsigned_out != nullptr) *is_unsigned_out = v.IsUnsigned();
+    return v.type;
+  }
+  if (e->Type() == TT::kFunctionCallExp) {
+    const auto& fn = e->AsFunctionCallExpression();
+    if (IdentifierEquals(fn.FuncName(), "collate") && !fn.Args().empty()) {
+      return StaticLiftValueType(fn.Args()[0], sc, is_unsigned_out, depth + 1);
+    }
+    if (fn.FuncId() == ScalarFunctionId::kInternalStructJson) {
+      return VT::kNull;
+    }
+  }
+  if (e->Type() == TT::kCastExp) {
+    const std::string& t = e->AsCastExpression().TargetTypeName();
+    if (IdentifierEquals(t, "BOOL") || IdentifierEquals(t, "BOOLEAN") ||
+        IdentifierEquals(t, "BIGNUMERIC") || IdentifierEquals(t, "UINT64")) {
+      return VT::kNull;
+    }
+  }
+  if (is_unsigned_out != nullptr) *is_unsigned_out = false;
+  if (ExprTouchesUnsigned(e, sc)) return VT::kNull;
+  try {
+    switch (e->ResultType(sc).GetType()) {
+      case TT::kInteger:
+      case TT::kBigInt:
+        return VT::kInt64;
+      case TT::kDouble:
+        return VT::kDouble;
+      case TT::kNumeric:
+        return VT::kNumeric;
+      case TT::kDate:
+        return VT::kDate;
+      case TT::kTime:
+        return VT::kTime;
+      case TT::kTimestamp:
+        return VT::kTimestamp;
+      case TT::kDatetime:
+        return VT::kDatetime;
+      case TT::kVarChar:
+        return VT::kVarChar;
+      case TT::kBytes:
+        return VT::kBytes;
+      default:
+        return VT::kNull;
+    }
+  } catch (const std::exception&) {
+    return VT::kNull;
+  }
+}
+
+Expr TryRewriteToSafeKeyExpr(const Expr& e, const Schema& sc,
+                             bool allow_safe_arith, bool* used_safe,
+                             int depth = 0) {
+  if (!e || depth > 16) return nullptr;
+  const EffectSummary eff = SummarizeEffects(e, &sc);
+  if (eff.SafeToPushDown()) {
+    *used_safe = false;
+    return e;
+  }
+  if (!allow_safe_arith) return nullptr;
+  switch (e->Type()) {
+    case TT::kColumnValue: {
+      const Column* c = FindCol(sc, AsCol(e));
+      if (c == nullptr || c->IsUnsigned() ||
+          (c->Type() != VT::kInt64 && c->Type() != VT::kDouble)) {
+        return nullptr;
+      }
+      *used_safe = false;
+      return e;
+    }
+    case TT::kConstantValue: {
+      const Value& v = e->AsConstantValue().GetValue();
+      if (v.IsNull() || v.IsUnsigned() ||
+          (v.type != VT::kInt64 && v.type != VT::kDouble)) {
+        return nullptr;
+      }
+      *used_safe = false;
+      return e;
+    }
+    case TT::kUnaryExp: {
+      const auto& u = e->AsUnaryExpression();
+      if (u.Op() != UnaryOperation::kMinus) return nullptr;
+      bool cu = false;
+      const VT ct = StaticLiftValueType(u.Child(), sc, &cu);
+      if (cu || (ct != VT::kInt64 && ct != VT::kDouble)) return nullptr;
+      bool child_safe = false;
+      Expr sc_child =
+          TryRewriteToSafeKeyExpr(u.Child(), sc, true, &child_safe, depth + 1);
+      if (!sc_child) return nullptr;
+      *used_safe = true;
+      return std::make_shared<FunctionCallExpression>(
+          "safe_negate", Exprs{std::move(sc_child)});
+    }
+    case TT::kBinaryExp: {
+      const auto& b = e->AsBinaryExpression();
+      const char* fn_name = nullptr;
+      if (b.Op() == BO::kAdd) {
+        fn_name = "safe_add";
+      } else if (b.Op() == BO::kSubtract) {
+        fn_name = "safe_subtract";
+      } else if (b.Op() == BO::kMultiply) {
+        fn_name = "safe_multiply";
+      } else {
+        return nullptr;
+      }
+      bool lu = false, ru = false;
+      const VT lt = StaticLiftValueType(b.Left(), sc, &lu);
+      const VT rt = StaticLiftValueType(b.Right(), sc, &ru);
+      if (lu || ru || lt != rt || (lt != VT::kInt64 && lt != VT::kDouble)) {
+        return nullptr;
+      }
+      bool ls = false, rs = false;
+      Expr sl = TryRewriteToSafeKeyExpr(b.Left(), sc, true, &ls, depth + 1);
+      Expr sr = TryRewriteToSafeKeyExpr(b.Right(), sc, true, &rs, depth + 1);
+      if (!sl || !sr) return nullptr;
+      *used_safe = true;
+      return std::make_shared<FunctionCallExpression>(
+          fn_name, Exprs{std::move(sl), std::move(sr)});
+    }
+    default:
+      return nullptr;
+  }
+}
+
+CN MakeUniqueEjkName(std::string_view prefix, const Schema& lsc,
+                     const Schema& rsc, const NEs& extra_left,
+                     const NEs& extra_right, size_t* counter) {
+  while (true) {
+    const std::string cand = std::string(prefix) + std::to_string((*counter)++);
+    const CN cn("", cand);
+    const bool in_extra =
+        rg::any_of(extra_left, [&](const NE& ne) { return ne.name == cand; }) ||
+        rg::any_of(extra_right, [&](const NE& ne) { return ne.name == cand; });
+    if (lsc.Offset(cn) < 0 && rsc.Offset(cn) < 0 && !in_extra) {
+      return cn;
+    }
+  }
+}
+
+Plan WrapExtraProj(const Plan& child, const NEs& extras) {
+  if (extras.empty()) return child;
+  const Schema& sc = child->GetSchema();
+  NEs items;
+  items.reserve(sc.ColumnCount() + extras.size());
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    items.emplace_back("", ColumnValueExp(sc.GetColumn(i).Name()));
+  }
+  for (const NE& ne : extras) {
+    items.push_back(ne);
+  }
+  return make_shared<ProjectionPlan>(child, std::move(items));
+}
+
+Plan StripEjkOutput(Plan p, const Schema& lsc, const Schema& rsc, JK kind,
+                    const CN& mark_column) {
+  const bool left_only = kind == JK::kSemi || kind == JK::kAnti ||
+                         kind == JK::kNullAwareAnti || kind == JK::kMark;
+  NEs items;
+  items.reserve(lsc.ColumnCount() + (left_only ? 1 : rsc.ColumnCount()));
+  for (size_t i = 0; i < lsc.ColumnCount(); ++i) {
+    items.emplace_back("", ColumnValueExp(lsc.GetColumn(i).Name()));
+  }
+  if (!left_only) {
+    for (size_t i = 0; i < rsc.ColumnCount(); ++i) {
+      items.emplace_back("", ColumnValueExp(rsc.GetColumn(i).Name()));
+    }
+  } else if (kind == JK::kMark) {
+    items.emplace_back("", ColumnValueExp(mark_column));
+  }
+  return make_shared<ProjectionPlan>(std::move(p), std::move(items));
+}
+
+void LiftExpressionEquiKeys(JK kind, bool mark_null_aware, const CN& mark_col,
+                            const Schema& lsc, const Schema& rsc, EquiSplit* eq,
+                            NEs* extra_left, NEs* extra_right,
+                            std::vector<JoinSafeKeyGuard>* safe_guards) {
+  if (eq == nullptr || eq->residuals.empty()) return;
+  const bool left_only = kind == JK::kSemi || kind == JK::kAnti ||
+                         kind == JK::kNullAwareAnti || kind == JK::kMark;
+  const bool can_strip_out = CanStripJoinedSchema(lsc, rsc, kind, mark_col);
+  const bool l_unique_cols = SchemaHasUniqueCols(lsc);
+  const bool r_unique_cols = SchemaHasUniqueCols(rsc);
+  const Schema joined_sc = lsc + rsc;
+  const bool allow_safe_for_kind =
+      kind != JK::kNullAwareAnti && !(kind == JK::kMark && mark_null_aware);
+  size_t name_counter = 0;
+  Exprs kept_residuals;
+  kept_residuals.reserve(eq->residuals.size());
+  bool saw_prior_throwing = false;
+  bool saw_prior_residual = false;
+  for (const Expr& conj : eq->residuals) {
+    bool lifted_this = false;
+    if (conj && IsBin(conj) && !(kind != JK::kInner && saw_prior_throwing)) {
+      const auto& bin = conj->AsBinaryExpression();
+      const BO op = bin.Op();
+      if ((op == BO::kEquals || op == BO::kIsNotDistinctFrom) &&
+          !ExpressionContainsQuery(bin.Left()) &&
+          !ExpressionContainsQuery(bin.Right()) &&
+          !ContainsVolatileCall(bin.Left()) &&
+          !ContainsVolatileCall(bin.Right())) {
+        const auto lt = bin.Left()->TouchedColumns();
+        const auto rt = bin.Right()->TouchedColumns();
+        auto side_only = [](const auto& cols, const Schema& in_sc,
+                            const Schema& out_sc) {
+          return !cols.empty() && rg::all_of(cols, [&](const CN& c) {
+            return in_sc.Offset(c) >= 0 && out_sc.Offset(c) < 0;
+          });
+        };
+        const bool fwd = side_only(lt, lsc, rsc) && side_only(rt, rsc, lsc);
+        const bool rev =
+            !fwd && side_only(lt, rsc, lsc) && side_only(rt, lsc, rsc);
+        if (fwd || rev) {
+          const Expr& lexpr = fwd ? bin.Left() : bin.Right();
+          const Expr& rexpr = fwd ? bin.Right() : bin.Left();
+          const bool need_l = !IsCol(lexpr);
+          const bool need_r = !IsCol(rexpr);
+          const bool need_strip = need_l || (need_r && !left_only);
+          if ((need_l || need_r) && (!need_l || l_unique_cols) &&
+              (!need_r || r_unique_cols) && (!need_strip || can_strip_out)) {
+            bool lu = false, ru = false;
+            const VT lvt = StaticLiftValueType(lexpr, lsc, &lu);
+            const VT rvt = StaticLiftValueType(rexpr, rsc, &ru);
+            if (lvt != VT::kNull && rvt != VT::kNull) {
+              Column lc("__ejk_l", lvt);
+              Column rc("__ejk_r", rvt);
+              if (lu) lc.SetUnsigned(true);
+              if (ru) rc.SetUnsigned(true);
+              if (const Collation c = CollationOfExpression(lexpr, lsc);
+                  c != Collation::kNone) {
+                lc.SetCollation(static_cast<uint8_t>(c));
+              }
+              if (const Collation c = CollationOfExpression(rexpr, rsc);
+                  c != Collation::kNone) {
+                rc.SetCollation(static_cast<uint8_t>(c));
+              }
+              if (SamePhysicalJoinColumn(
+                      lc, rc, 0, false,
+                      /*require_equal_top_collation=*/false)) {
+                const bool allow_safe =
+                    allow_safe_for_kind && op == BO::kEquals;
+                bool l_rewrote = false, r_rewrote = false;
+                const Expr l_safe =
+                    need_l ? TryRewriteToSafeKeyExpr(lexpr, lsc, allow_safe,
+                                                     &l_rewrote)
+                           : lexpr;
+                const Expr r_safe =
+                    need_r ? TryRewriteToSafeKeyExpr(rexpr, rsc, allow_safe,
+                                                     &r_rewrote)
+                           : rexpr;
+                const bool safe_types_match =
+                    l_safe && r_safe &&
+                    (!l_rewrote ||
+                     StaticLiftValueType(l_safe, lsc, nullptr) == lvt) &&
+                    (!r_rewrote ||
+                     StaticLiftValueType(r_safe, rsc, nullptr) == rvt);
+                if (safe_types_match) {
+                  const CN lkey = need_l ? MakeUniqueEjkName(
+                                               "__ejk_l", lsc, rsc, *extra_left,
+                                               *extra_right, &name_counter)
+                                         : AsCol(lexpr);
+                  const CN rkey = need_r ? MakeUniqueEjkName(
+                                               "__ejk_r", lsc, rsc, *extra_left,
+                                               *extra_right, &name_counter)
+                                         : AsCol(rexpr);
+                  if (need_l) extra_left->emplace_back(lkey.name, l_safe);
+                  if (need_r) extra_right->emplace_back(rkey.name, r_safe);
+                  const size_t key_idx = eq->lcols.size();
+                  eq->lcols.push_back(lkey);
+                  eq->rcols.push_back(rkey);
+                  eq->pairs.emplace_back(lkey, rkey);
+                  eq->null_safe.push_back(op == BO::kIsNotDistinctFrom);
+                  eq->equi.push_back(conj);
+                  if (l_rewrote) {
+                    const auto src_set = lexpr->TouchedColumns();
+                    safe_guards->push_back(JoinSafeKeyGuard{
+                        .on_left = true,
+                        .key_index = key_idx,
+                        .safe_col = lkey,
+                        .src_cols = Cols(src_set.begin(), src_set.end()),
+                        .orig_side_expr = lexpr,
+                        .check_residual_first = saw_prior_residual,
+                    });
+                  }
+                  if (r_rewrote) {
+                    const auto src_set = rexpr->TouchedColumns();
+                    safe_guards->push_back(JoinSafeKeyGuard{
+                        .on_left = false,
+                        .key_index = key_idx,
+                        .safe_col = rkey,
+                        .src_cols = Cols(src_set.begin(), src_set.end()),
+                        .orig_side_expr = rexpr,
+                        .check_residual_first = saw_prior_residual,
+                    });
+                  }
+                  lifted_this = true;
+                  if (l_rewrote || r_rewrote) {
+                    // Preserve R-JOIN-02: never lift past a throwing conjunct
+                    // on non-INNER joins (already lifted this one safely).
+                    saw_prior_throwing = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!lifted_this) {
+      kept_residuals.push_back(conj);
+      saw_prior_residual = true;
+      if (conj && SummarizeEffects(conj, &joined_sc).may_throw) {
+        saw_prior_throwing = true;
+      }
+    }
+  }
+  eq->residuals = std::move(kept_residuals);
+}
+
 Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                       const BP& left, const BP& right, const RC& ctx, bool hash,
                       bool index, bool cross, JK kind = JK::kInner,
@@ -8020,6 +8404,19 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           ? SplitNonInnerEquiJoin(pred, lsc, rsc, true, false, left.plan,
                                   right.plan)
           : SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan);
+  const EquiSplit orig_eq = eq;
+  NEs extra_left, extra_right;
+  std::vector<JoinSafeKeyGuard> safe_guards;
+  if (hash && pred && !eq.residuals.empty()) {
+    LiftExpressionEquiKeys(kind, mark_null_aware, mark_column, lsc, rsc, &eq,
+                           &extra_left, &extra_right, &safe_guards);
+  }
+  const bool lifted_keys = !extra_left.empty() || !extra_right.empty();
+  const bool outputs_left_only = kind == JK::kSemi || kind == JK::kAnti ||
+                                 kind == JK::kNullAwareAnti ||
+                                 kind == JK::kMark;
+  const bool need_strip_ejk =
+      !extra_left.empty() || (!extra_right.empty() && !outputs_left_only);
   // Three-valued kMark hash join (OocHashJoinSink::ValidateMarkSingleSpec)
   // requires either all hash keys null-safe (correlation bucket keys, with
   // the IN comparison evaluated as a residual to track per-group UNKNOWN) or a
@@ -8157,9 +8554,20 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       card_res.push_back(conj);
     }
   }
+  const Plan lchild_unlifted = lchild;
+  if (lifted_keys) {
+    lchild = WrapExtraProj(lchild, extra_left);
+    rchild = WrapExtraProj(rchild, extra_right);
+  }
+  BP left_est = left;
+  BP right_est = right;
+  if (lifted_keys) {
+    left_est.plan = WrapExtraProj(left.plan, extra_left);
+    right_est.plan = WrapExtraProj(right.plan, extra_right);
+  }
   const bool need_equi_jce = !eq.equi.empty();
   const JoinCardEstimate jce =
-      need_equi_jce ? EstimateJoinOutput(kind, left, right, eq.pairs,
+      need_equi_jce ? EstimateJoinOutput(kind, left_est, right_est, eq.pairs,
                                          CombineOrNull(card_res), &eq.null_safe,
                                          &ctx, &memo)
                     : JoinCardEstimate{};
@@ -8210,10 +8618,13 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     return out;
   }
   if (hash) {
+    const Schema& lsc_hj = lchild->GetSchema();
+    const Schema& rsc_hj = rchild->GetSchema();
     const bool df_key_ok =
+        safe_guards.empty() &&
         rg::any_of(std::views::iota(size_t{0}, eq.lcols.size()), [&](size_t i) {
-          const Column* b = FindCol(lsc, eq.lcols[i]);
-          const Column* p = FindCol(rsc, eq.rcols[i]);
+          const Column* b = FindCol(lsc_hj, eq.lcols[i]);
+          const Column* p = FindCol(rsc_hj, eq.rcols[i]);
           return b && p && !b->IsUnsigned() && !p->IsUnsigned() &&
                  b->Type() == p->Type() &&
                  (b->Type() == VT::kInt64 || b->Type() == VT::kDate ||
@@ -8222,6 +8633,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     auto pp =
         make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
                                  HashJoinMode::kInMemory, kind, equi_rows);
+    if (!safe_guards.empty()) {
+      pp->SetSafeKeyGuards(safe_guards);
+    }
     if (kind == JK::kMark) {
       pp->SetMarkMetadata(mark_column, mark_null_aware);
     }
@@ -8253,7 +8667,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     const size_t hj_dop = EffectivePlannerDop(ctx, br + pr, br + pr >= 1024.0);
     const double hj_dfac =
         hj_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(hj_dop, 0.88));
-    double cost = (build_work + probe_work + emit_work) * hj_dfac;
+    const double lift_cost = lifted_keys ? (((ToD(extra_left.size()) * lr) +
+                                             (ToD(extra_right.size()) * rr)) *
+                                            0.25 * hj_dfac)
+                                         : 0.0;
+    double cost = (build_work + probe_work + emit_work) * hj_dfac + lift_cost;
     const auto orientation_tie_breaker = [&](bool builds_left) {
       if (kind != JK::kInner) {
         return 0.0;
@@ -8356,13 +8774,13 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       std::optional<DfCandidate> best_df;
       if (df_can_build_left && !l_hyb &&
           CanAcceptDynamicFilterProbe(memo, right)) {
-        best_df =
-            eval_df(true, left.plan, eq.lcols, lr, right.plan, eq.rcols, rr);
+        best_df = eval_df(true, left_est.plan, eq.lcols, lr, right_est.plan,
+                          eq.rcols, rr);
       }
       if (df_can_build_right && !r_hyb &&
           CanAcceptDynamicFilterProbe(memo, left)) {
-        auto right_df =
-            eval_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
+        auto right_df = eval_df(false, right_est.plan, eq.rcols, rr,
+                                left_est.plan, eq.lcols, lr);
         if (right_df.has_value() &&
             (!best_df.has_value() || right_df->cost < best_df->cost)) {
           best_df = std::move(right_df);
@@ -8427,7 +8845,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                                           double spill_floor,
                                           double* target_cost) {
       if ((kind != JK::kInner && kind != JK::kSemi) || any_ns ||
-          eq.lcols.empty()) {
+          !safe_guards.empty() || eq.lcols.empty()) {
         return;
       }
       auto apply_dir = [&](bool child_is_left, double surv) {
@@ -8451,24 +8869,24 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           *target_cost = std::max(min_cost, *target_cost - credit);
         }
       };
-      apply_dir(true,
-                EstimateParachuteSurvivalOneDir(memo, left, eq.lcols, right,
-                                                eq.rcols, eq.null_safe, rgrp));
+      apply_dir(true, EstimateParachuteSurvivalOneDir(memo, left_est, eq.lcols,
+                                                      right_est, eq.rcols,
+                                                      eq.null_safe, rgrp));
       if (kind == JK::kInner) {
-        apply_dir(false, EstimateParachuteSurvivalOneDir(memo, right, eq.rcols,
-                                                         left, eq.lcols,
-                                                         eq.null_safe, lgrp));
+        apply_dir(false, EstimateParachuteSurvivalOneDir(
+                             memo, right_est, eq.rcols, left_est, eq.lcols,
+                             eq.null_safe, lgrp));
       }
     };
     const auto apply_join_rpt = [&](bool builds_left, bool is_in_memory,
                                     bool df_enabled, double spill_floor,
                                     double* target_cost) {
       if ((kind != JK::kInner && kind != JK::kSemi) || any_ns ||
-          !is_in_memory || eq.lcols.empty()) {
+          !safe_guards.empty() || !is_in_memory || eq.lcols.empty()) {
         return;
       }
-      const BP& rpt_build = builds_left ? left : right;
-      const BP& rpt_probe = builds_left ? right : left;
+      const BP& rpt_build = builds_left ? left_est : right_est;
+      const BP& rpt_probe = builds_left ? right_est : left_est;
       const Cols& rpt_bcols = builds_left ? eq.lcols : eq.rcols;
       const Cols& rpt_pcols = builds_left ? eq.rcols : eq.lcols;
       const double rpt_brows = builds_left ? lr : rr;
@@ -8507,11 +8925,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                    pp->PrefersDynamicFilter(), df_flip_spill, &cost);
     if ((kind == JK::kSemi || kind == JK::kAnti ||
          kind == JK::kNullAwareAnti) &&
-        !any_ns && !pp_builds_left &&
-        SemiReductionProfitable(left.plan, eq.lcols, right.plan, eq.rcols)) {
+        !any_ns && safe_guards.empty() && !pp_builds_left &&
+        SemiReductionProfitable(left_est.plan, eq.lcols, right_est.plan,
+                                eq.rcols)) {
       const double kept = SemiReductionKeptRows(
-          lr, rr, JoinKeyDomainEstimate(left.plan, eq.lcols),
-          JoinKeyDomainEstimate(right.plan, eq.rcols));
+          lr, rr, JoinKeyDomainEstimate(left_est.plan, eq.lcols),
+          JoinKeyDomainEstimate(right_est.plan, eq.rcols));
       pp->PreferSemiReduction();
       const double sr_row_bytes =
           df_flipped ? probe_row_bytes : build_row_bytes;
@@ -8526,9 +8945,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     }
     const bool allow_build_side_flip =
         kind == JK::kInner && !eq.lcols.empty() && !any_ns &&
-        (!residual || wrap_inner_res) && !pp->HasExplicitBuildSide() &&
-        !pp->PrefersDynamicFilter() && !pp->PrefersSemiReduction() &&
-        !pp->PrefersBatchNestedLoop();
+        safe_guards.empty() && (!residual || wrap_inner_res) &&
+        !pp->HasExplicitBuildSide() && !pp->PrefersDynamicFilter() &&
+        !pp->PrefersSemiReduction() && !pp->PrefersBatchNestedLoop();
     pp->SetAllowBuildSideFlip(allow_build_side_flip);
     ProductPlan* raw_pp = pp.get();
     Plan p =
@@ -8540,6 +8959,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       } else {
         raw_pp->SetJoinNotes(eq.null_safe, Expr{});
       }
+    }
+    if (need_strip_ejk) {
+      p = StripEjkOutput(std::move(p), lsc, rsc, kind, mark_column);
     }
     if (JoinCardinalityDebug()) {
       std::ostringstream ld, rd;
@@ -8615,6 +9037,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           lchild, eq.lcols, rchild, eq.rcols,
           l_hyb ? HashJoinMode::kHybrid : HashJoinMode::kInMemory, kind,
           equi_rows);
+      if (!safe_guards.empty()) {
+        rpp->SetSafeKeyGuards(safe_guards);
+      }
       if (kind == JK::kMark) {
         rpp->SetMarkMetadata(mark_column, mark_null_aware);
       }
@@ -8634,12 +9059,13 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                                             rchild->GetSchema(), ctx, lbudget)
                 : 0.0;
       const double lspill = l_hyb ? (l_hspill + (lr * 0.05)) : 0.0;
-      double lcost = ((lb_work + lp_work) * hj_dfac) + lspill;
+      double lcost = ((lb_work + lp_work) * hj_dfac) + lspill + lift_cost;
       if ((kind == JK::kSemi || (kind == JK::kMark && !mark_null_aware)) &&
           !l_hyb && df_key_ok && CanAcceptDynamicFilterProbe(memo, right)) {
         double df_delta = 0.0;
-        if (DynamicFilterIsProfitable(left.plan, eq.lcols, lr, right.plan,
-                                      eq.rcols, rr, ctx, &df_delta)) {
+        if (DynamicFilterIsProfitable(left_est.plan, eq.lcols, lr,
+                                      right_est.plan, eq.rcols, rr, ctx,
+                                      &df_delta)) {
           rpp->PreferDynamicFilter(true);
           const double df_floor = std::min(
               lcost,
@@ -8653,7 +9079,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                            lb_work, lp_work, lspill, &lcost);
       apply_join_rpt(/*builds_left=*/true, !l_hyb, rpp->PrefersDynamicFilter(),
                      /*spill_floor=*/0.0, &lcost);
-      c::PlanAlternative lb_alt = MkAlt(Plan(std::move(rpp)), lcost, est);
+      Plan lb_plan = Plan(std::move(rpp));
+      if (need_strip_ejk) {
+        lb_plan =
+            StripEjkOutput(std::move(lb_plan), lsc, rsc, kind, mark_column);
+      }
+      c::PlanAlternative lb_alt = MkAlt(std::move(lb_plan), lcost, est);
       if (std::isfinite(lcost) && lcost >= 0.0) {
         const double lb_spill =
             std::isfinite(l_hspill) ? std::clamp(l_hspill, 0.0, lcost) : 0.0;
@@ -8696,9 +9127,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       out.push_back(std::move(lb_alt));
     }
   }
-  if (index_eligible && !any_ns) {
-    AddIndexJoinAlts(memo, rgrp, pred, left, right, lchild, eq, lpushed,
-                     rpushed, equi_est, equi_rows, ctx, &out, kind, lgrp);
+  const bool orig_any_ns =
+      rg::any_of(orig_eq.null_safe, [](bool b) { return b; });
+  if (index_eligible && !orig_any_ns && !orig_eq.equi.empty()) {
+    AddIndexJoinAlts(memo, rgrp, pred, left, right, lchild_unlifted, orig_eq,
+                     lpushed, rpushed, equi_est, equi_rows, ctx, &out, kind,
+                     lgrp);
   }
   return out;
 }
@@ -11267,7 +11701,12 @@ Alts ImplAggregation(const RuleArgs& a) {
     scan_expr_for_noncompact(scan_expr_for_noncompact, t.expression);
     if (t.expression && t.expression->Type() == TT::kAggregateExp) {
       const auto& ag = t.expression->AsAggregateExpression();
-      carg += (ag.GetType() == AggregationType::kCount && ag.Child())
+      const bool is_nonnull_row_count =
+          ag.GetType() == AggregationType::kCount && !ag.Distinct() &&
+          (!ag.Child() ||
+           (IsCol(ag.Child()) && AsCol(ag.Child()).name == "*") ||
+           (IsConst(ag.Child()) && !AsConst(ag.Child()).IsNull()));
+      carg += (ag.GetType() == AggregationType::kCount && !is_nonnull_row_count)
                   ? rows * 0.1
                   : 0.0;
       if (ag.Distinct()) {
@@ -14190,6 +14629,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               !p.LeftKeys().empty() &&
               p.LeftKeys().size() == p.RightKeys().size() &&
               !p.HasPinnedBuildSide() && !p.PrefersBatchNestedLoop() &&
+              p.SafeKeyGuards().empty() &&
               !rg::any_of(p.KeyNullSafe(), std::identity{}) &&
               (!p.ResidualNote() ||
                (!ExpressionContainsQuery(p.ResidualNote()) &&

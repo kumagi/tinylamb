@@ -151,7 +151,7 @@ enum class TileBuiltinKind : uint8_t {
   kUnsupported = 0,        // kUnknown or out-of-range enum value.
   kDedicatedControl = 1,   // 7 IDs lowered to dedicated IR ops (short-circuit /
                            // error capture / NULLIF).
-  kDirect = 2,             // 265 IDs with fixed name and eager value arguments.
+  kDirect = 2,             // 266 IDs with fixed name and eager value arguments.
   kNeedsFunctionName = 3,  // 2 dynamic EXTRACT IDs.
   kNeedsIntervalArg = 4,   // 11 temporal-interval IDs.
   kNeedsRowSchema = 5,     // 1 row-struct ID (kInternalRowStruct).

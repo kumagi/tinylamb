@@ -8,14 +8,14 @@
 
 ## 1. 一つの LambIR を四つの観点から操作する
 
-物理プランを LambIR に落とし、同じステージから CodegenBuilder が直接 LLVM IR を生成する。PipelineExecutor が状態、実行フレーム、継続、再開を管理する。Tier 間の直列変換、独立した Low IR の命令列・検証器・インタプリタは作らない。
+物理プランを LambIR に落とし、同じステージから単一の `LambSSA`（[expression/lamb_ssa.hpp](../../expression/lamb_ssa.hpp)・[lamb_ssa_codegen.cpp](../../expression/lamb_ssa_codegen.cpp)）およびビルド時組込みビットコード（[jit_runtime_bc.cpp](../../expression/jit_runtime_bc.cpp)）を経由して単一汎用バックエンド `EmitLambSsaToLlvm` で LLVM IR を生成する（旧 14 特化エミッタおよび `CodegenBuilder` は撤去済み）。PipelineExecutor が状態、実行フレーム、継続、再開を管理する。
 
 | 観点 | 所有する情報 | 結果の利用者 |
 |---|---|---|
 | Tier R | 関係 DAG、入出力スロット、行ドメイン、重み、状態の完了・公開・読者 | ステージ構築、PipelineExecutor |
-| Tier S | ステージ内の複数出力 SSA、選択、NULL、エラー、キー、状態更新、書込先 | 式評価、演算子、CodegenBuilder |
+| Tier S | ステージ内の複数出力 SSA、選択、NULL、エラー、キー、状態更新、書込先 | 式評価、演算子、`LambSSA` コード生成 |
 | Tier E | 同じ SSA 上の符号化ビュー、辞書、表現変換、所有権 | 走査、Tier S の利用者 |
-| Tier L | ステージに付く構造化領域と反復・バッファの属性 | CodegenBuilder、タイル境界を扱う実行器 |
+| Tier L | ステージに付く構造化領域と反復・バッファの属性 | `LambSSA` コード生成、タイル境界を扱う実行器 |
 
 ### 3 層の責務境界
 

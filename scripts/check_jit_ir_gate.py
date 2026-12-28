@@ -131,6 +131,12 @@ _HT_PROBE_PREFETCH_REQ_RE = re.compile(
 )
 _PREFETCH_CALL_RE = re.compile(r"\bcall\s+void\s+@llvm\.prefetch")
 _NON_INTRINSIC_CALL_RE = re.compile(r"\b(?:call|invoke)\b[^@\n]*@(?!llvm\.)")
+# A7-2 / A8-3: Embedded LLVM bitcode runtime helpers (`expression/jit_runtime_bc.cpp`).
+# Every `@TinylambBc*` call in non-Tier-D modules must be inlined away by the
+# middle-end so zero residual calls survive into `.ll`.
+_BC_HELPER_CALL_RE = re.compile(
+    r'\b(?:call|invoke)\b[^\n]*@"?TinylambBc[A-Za-z0-9_]*"?\s*\('
+)
 # C3/S1-S5 encoded-read, F5 window, and K15 sort stage entry points.
 _ENCODED_READ_FN_RE = re.compile(
     r"^(?:tinylamb_encoded_stage|tinylamb_enc_(?:dict_filter_u8|"
@@ -1141,6 +1147,11 @@ def parse_ir_module(
   dead_empty_loop_fns: list[str] = []
   non_align_ptrtoint = 0
   non_align_ptrtoint_fns: list[str] = []
+  bc_calls_pre = (
+      len(_BC_HELPER_CALL_RE.findall(pre_ir)) if pre_ir is not None else 0
+  )
+  bc_calls_post = 0
+  bc_unlined_fns: list[str] = []
   for fn_name, _hdr, body in _iter_ir_functions_with_header(post_ir):
     defined_fns += 1
     # `_warm` / `_gen` kernels loop over rows too, so no suffix is exempt.
@@ -1154,6 +1165,10 @@ def parse_ir_module(
     if fn_non_align_pti > 0:
       non_align_ptrtoint += fn_non_align_pti
       non_align_ptrtoint_fns.append(fn_name)
+    fn_bc_calls = len(_BC_HELPER_CALL_RE.findall(body))
+    if fn_bc_calls > 0:
+      bc_calls_post += fn_bc_calls
+      bc_unlined_fns.append(fn_name)
     base_name = _MANGLE_SUFFIX_RE.sub("", fn_name)
     if _HT_PROBE_FN_RE.match(base_name):
       ht_probe_fns += 1
@@ -1339,6 +1354,9 @@ def parse_ir_module(
       "scalar_stage_non_align_ptrtoint": scalar_stage_non_align_ptrtoint,
       "scalar_stage_non_align_ptrtoint_fns": scalar_stage_non_align_ptrtoint_fns,
       "scalar_stage_numeric_ptrtoint": scalar_stage_numeric_ptrtoint,
+      "bc_calls_pre": bc_calls_pre,
+      "bc_calls_post": bc_calls_post,
+      "bc_unlined_fns": bc_unlined_fns,
   }
 
 
@@ -1839,6 +1857,7 @@ def analyze_dump_dir(
   dead_empty_loop_fns: list[str] = []
   scalar_stage_non_align_ptrtoint_fns: list[str] = []
   scalar_stage_alloca_mods: list[str] = []
+  bc_unlined_fns: list[str] = []
   has_avx512f = False
   target_cpu = ""
   hot_fns: list[dict[str, Any]] = []
@@ -1992,6 +2011,13 @@ def analyze_dump_dir(
       totals["scalar_stage_numeric_ptrtoint"] += int(
           ir_m["scalar_stage_numeric_ptrtoint"]
       )
+      bc_pre = int(ir_m["bc_calls_pre"])
+      bc_post = int(ir_m["bc_calls_post"])
+      totals["bc_calls_pre"] += bc_pre
+      totals["bc_calls_post"] += bc_post
+      totals["bc_calls_inlined"] += max(0, bc_pre - bc_post)
+      for bfn in ir_m["bc_unlined_fns"]:
+        bc_unlined_fns.append(f"{stem}:{bfn}")
       if kind == "ht_probe":
         if ir_m["has_alias_scope"]:
           totals["ht_probe_alias_scope_mods"] += 1
@@ -2216,6 +2242,7 @@ def analyze_dump_dir(
       "dead_empty_loop_fns": dead_empty_loop_fns,
       "scalar_stage_non_align_ptrtoint_fns": scalar_stage_non_align_ptrtoint_fns,
       "scalar_stage_alloca_mods": scalar_stage_alloca_mods,
+      "bc_unlined_fns": bc_unlined_fns,
       "totals": {
           k: totals[k]
           for k in (
@@ -2258,6 +2285,9 @@ def analyze_dump_dir(
               "ht_probe_missing_alias_scope_mods",
               "window_alias_scope_mods",
               "window_missing_alias_scope_mods",
+              "bc_calls_pre",
+              "bc_calls_post",
+              "bc_calls_inlined",
           )
       },
       "by_tag": tag_summary,
@@ -2780,6 +2810,14 @@ def evaluate_gate(
             f"(non-alignment ptrtoint in non-NUMERIC scalar_stage must be 0 "
             f"at {gate}{pti_fns_s})"
         )
+      bc_res = int(t.get("bc_calls_post", 0))
+      if bc_res > 0:
+        bc_fns_s = _format_fn_list(c.get("bc_unlined_fns") or [])
+        failures.append(
+            f"[{label}] residual embedded-bitcode helper calls={bc_res} "
+            f"(@TinylambBc* must be fully inlined in non-Tier-D modules at "
+            f"{gate}{bc_fns_s})"
+        )
 
     if require_ht_window_alias_scope:
       miss_ht = int(t.get("ht_probe_missing_alias_scope_mods", 0))
@@ -3090,7 +3128,14 @@ def format_summary(report: dict[str, Any]) -> str:
         f"dead_loops={t.get('dead_empty_loops', 0)} "
         f"pti={t.get('scalar_stage_non_align_ptrtoint', 0)}"
         f"(num={t.get('scalar_stage_numeric_ptrtoint', 0)})"
-        f"{probe_ex_s}"
+        + (
+            f" bc_inl={t.get('bc_calls_inlined', 0)}"
+            f"(res={t.get('bc_calls_post', 0)})"
+            if int(t.get("bc_calls_pre", 0)) > 0
+            or int(t.get("bc_calls_post", 0)) > 0
+            else ""
+        )
+        + f"{probe_ex_s}"
     )
     mf_by_kind = c.get("max_fns_per_module_by_kind") or {}
     cm_by_kind = js.get("compile_ms_by_kind") or {}

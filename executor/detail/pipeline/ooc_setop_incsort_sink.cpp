@@ -8,9 +8,11 @@
 
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/high_utils.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
@@ -19,6 +21,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/rewrite.hpp"
 #include "index/index.hpp"
 #include "index/index_scan_iterator.hpp"
@@ -228,6 +231,277 @@ void ResetTileBuilderForRow(TileBuilder& builder, TileArena& arena,
   }
 }
 
+Status TryCoerceColumnInPlace(TileView* tile, size_t c, TileArena& arena,
+                              const Schema& output_schema,
+                              ValueType target_type) {
+  const TileColumnView& col = tile->Col(c);
+  const uint32_t phys_rows = tile->PhysicalSize();
+
+  // 1. Untyped NULL column adopts its resolved target type in O(1).
+  if (col.logical_type == ValueType::kNull && !col.is_heterogeneous &&
+      target_type != ValueType::kNull) {
+    bool is_unsigned = false;
+    bool is_bool = false;
+    bool is_vector = false;
+    uint8_t precision = 0;
+    uint8_t scale = kUnspecifiedDecimalScale;
+    DecimalLayout dl = DecimalLayout::kNone;
+    Collation coll = Collation::kNone;
+    if (c < output_schema.ColumnCount()) {
+      const Column& sc = output_schema.GetColumn(c);
+      is_unsigned = target_type == ValueType::kInt64 && sc.IsUnsigned();
+      if (sc.Type() == target_type) {
+        is_bool = sc.IsBool();
+        is_vector = sc.IsVector();
+        precision = sc.NumericPrecision();
+        dl = DeclaredDecimalLayout(sc, &scale);
+        if (target_type == ValueType::kVarChar) {
+          coll = static_cast<Collation>(sc.GetCollation());
+        }
+      }
+    }
+    const PhysType pt =
+        is_vector ? PhysType{.kind = PhysTypeKind::kBoxedValue}
+                  : PhysType::FromLogical(target_type, is_unsigned, dl, scale);
+    ASSIGN_OR_RETURN(TileColumnView, typed,
+                     TileColumnView::MakeConstNull(target_type, pt, phys_rows,
+                                                   arena, col.repr.alias_set));
+    typed.collation = coll;
+    typed.precision = precision;
+    typed.is_bool = is_bool;
+    typed.is_heterogeneous = is_vector;
+    tile->SetColumn(c, typed);
+    return Status::kSuccess;
+  }
+
+  if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef) {
+    return Status::kSuccess;
+  }
+
+  // 2. INT64 -> DOUBLE widening (zero-boxing; O(1) for kConst / all-NULL).
+  if (col.logical_type == ValueType::kInt64 &&
+      target_type == ValueType::kDouble) {
+    const PhysType pt = PhysType::FromLogical(ValueType::kDouble);
+    if (col.IsAllNull()) {
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstNull(ValueType::kDouble, pt, phys_rows,
+                                        arena, col.repr.alias_set));
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    if (col.encoding == TileEncoding::kConst) {
+      const Value v = col.ValueAtPhysical(0);
+      const double d =
+          v.IsUnsigned()
+              ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+              : static_cast<double>(v.value.int_value);
+      ASSIGN_OR_RETURN(TileColumnView, widened,
+                       TileColumnView::MakeConstValue(
+                           Value(d), phys_rows, arena, col.repr.alias_set));
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    TileColumnWriter::Options opts;
+    opts.alias_set = col.repr.alias_set;
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, w,
+        TileColumnWriter::BeginFlat(arena, ValueType::kDouble, pt, phys_rows,
+                                    col.HasNulls(), opts));
+    ScopeExit abort_w([&]() noexcept { w.Abort(); });
+    if (col.HasNulls()) {
+      std::memcpy(w.NullBitmap(), col.null_bm,
+                  TileNullWords(phys_rows) * sizeof(uint64_t));
+    }
+    auto* dst = w.DataAs<double>();
+    if (col.encoding == TileEncoding::kFlat &&
+        col.phys_type.kind == PhysTypeKind::kI64) {
+      const auto* src = col.As<int64_t>();
+      if (col.IsUnsigned()) {
+        for (uint32_t r = 0; r < phys_rows; ++r) {
+          dst[r] = static_cast<double>(static_cast<uint64_t>(src[r]));
+        }
+      } else {
+        for (uint32_t r = 0; r < phys_rows; ++r) {
+          dst[r] = static_cast<double>(src[r]);
+        }
+      }
+    } else {
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        if (col.IsNullPhysical(r)) {
+          dst[r] = 0.0;
+          continue;
+        }
+        const Value v = col.ValueAtPhysical(r);
+        dst[r] =
+            v.IsUnsigned()
+                ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+                : static_cast<double>(v.value.int_value);
+      }
+    }
+    abort_w.Release();
+    tile->SetColumn(c, w.Commit(phys_rows, col.null_count));
+    return Status::kSuccess;
+  }
+
+  // 3. NUMERIC -> DOUBLE widening (zero-boxing; O(1) for kConst / all-NULL).
+  if (col.logical_type == ValueType::kNumeric &&
+      target_type == ValueType::kDouble) {
+    const PhysType pt = PhysType::FromLogical(ValueType::kDouble);
+    if (col.IsAllNull()) {
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstNull(ValueType::kDouble, pt, phys_rows,
+                                        arena, col.repr.alias_set));
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    if (col.encoding == TileEncoding::kConst) {
+      const Value v = col.ValueAtPhysical(0);
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstValue(Value(v.AsNumeric().ToDouble()),
+                                         phys_rows, arena, col.repr.alias_set));
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    TileColumnWriter::Options opts;
+    opts.alias_set = col.repr.alias_set;
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, w,
+        TileColumnWriter::BeginFlat(arena, ValueType::kDouble, pt, phys_rows,
+                                    col.HasNulls(), opts));
+    ScopeExit abort_w([&]() noexcept { w.Abort(); });
+    if (col.HasNulls()) {
+      std::memcpy(w.NullBitmap(), col.null_bm,
+                  TileNullWords(phys_rows) * sizeof(uint64_t));
+    }
+    auto* dst = w.DataAs<double>();
+    if (col.encoding == TileEncoding::kFlat &&
+        col.phys_type.kind == PhysTypeKind::kDec64) {
+      const auto* src = col.As<int64_t>();
+      const uint8_t scale = col.Scale();
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        dst[r] = col.IsNullPhysical(r)
+                     ? 0.0
+                     : Decimal64ToNumeric(src[r], scale).ToDouble();
+      }
+    } else if (col.encoding == TileEncoding::kFlat &&
+               col.phys_type.kind == PhysTypeKind::kDec128) {
+      const auto* src = col.As<Decimal128Bits>();
+      const uint8_t scale = col.Scale();
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        dst[r] =
+            col.IsNullPhysical(r) ? 0.0 : src[r].ToNumeric(scale).ToDouble();
+      }
+    } else {
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        dst[r] = col.IsNullPhysical(r)
+                     ? 0.0
+                     : col.ValueAtPhysical(r).AsNumeric().ToDouble();
+      }
+    }
+    abort_w.Release();
+    tile->SetColumn(c, w.Commit(phys_rows, col.null_count));
+    return Status::kSuccess;
+  }
+
+  // 4. INT64 -> NUMERIC widening (Dec128 scale 0 holds all INT64 & UINT64).
+  if (col.logical_type == ValueType::kInt64 &&
+      target_type == ValueType::kNumeric) {
+    uint8_t precision = 0;
+    if (c < output_schema.ColumnCount() &&
+        output_schema.GetColumn(c).Type() == ValueType::kNumeric) {
+      precision = output_schema.GetColumn(c).NumericPrecision();
+    }
+    const PhysType pt = PhysType::FromLogical(ValueType::kNumeric, false,
+                                              DecimalLayout::kDec128, 0);
+    if (col.IsAllNull()) {
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstNull(ValueType::kNumeric, pt, phys_rows,
+                                        arena, col.repr.alias_set));
+      widened.precision = precision;
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    if (col.encoding == TileEncoding::kConst) {
+      const Value v = col.ValueAtPhysical(0);
+      const Numeric128 n =
+          v.IsUnsigned()
+              ? Numeric128::FromUint64(static_cast<uint64_t>(v.value.int_value))
+              : Numeric128::FromInt64(v.value.int_value);
+      ASSIGN_OR_RETURN(
+          TileColumnView, widened,
+          TileColumnView::MakeConstValue(Value::Numeric(n), phys_rows, arena,
+                                         col.repr.alias_set));
+      widened.precision = precision;
+      tile->SetColumn(c, widened);
+      return Status::kSuccess;
+    }
+    TileColumnWriter::Options opts;
+    opts.precision = precision;
+    opts.alias_set = col.repr.alias_set;
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, w,
+        TileColumnWriter::BeginFlat(arena, ValueType::kNumeric, pt, phys_rows,
+                                    col.HasNulls(), opts));
+    ScopeExit abort_w([&]() noexcept { w.Abort(); });
+    if (col.HasNulls()) {
+      std::memcpy(w.NullBitmap(), col.null_bm,
+                  TileNullWords(phys_rows) * sizeof(uint64_t));
+    }
+    auto* dst = w.DataAs<Decimal128Bits>();
+    if (col.encoding == TileEncoding::kFlat &&
+        col.phys_type.kind == PhysTypeKind::kI64) {
+      const auto* src = col.As<int64_t>();
+      if (col.IsUnsigned()) {
+        for (uint32_t r = 0; r < phys_rows; ++r) {
+          dst[r] = Decimal128Bits{static_cast<uint64_t>(src[r]), int64_t{0}};
+        }
+      } else {
+        for (uint32_t r = 0; r < phys_rows; ++r) {
+          dst[r] = Decimal128Bits::FromInt64(src[r]);
+        }
+      }
+    } else {
+      for (uint32_t r = 0; r < phys_rows; ++r) {
+        if (col.IsNullPhysical(r)) {
+          dst[r] = Decimal128Bits{};
+          continue;
+        }
+        const Value v = col.ValueAtPhysical(r);
+        dst[r] = v.IsUnsigned()
+                     ? Decimal128Bits{static_cast<uint64_t>(v.value.int_value),
+                                      int64_t{0}}
+                     : Decimal128Bits::FromInt64(v.value.int_value);
+      }
+    }
+    abort_w.Release();
+    tile->SetColumn(c, w.Commit(phys_rows, col.null_count));
+    return Status::kSuccess;
+  }
+
+  // 5. VARCHAR collation adoption on non-boxed string columns in O(1).
+  if (col.logical_type == ValueType::kVarChar &&
+      (target_type == ValueType::kNull || target_type == ValueType::kVarChar) &&
+      !col.is_json && !col.has_mixed_collation &&
+      col.collation == Collation::kNone &&
+      col.phys_type.kind == PhysTypeKind::kSlice16 &&
+      c < output_schema.ColumnCount() &&
+      output_schema.GetColumn(c).GetCollation() != 0) {
+    TileColumnView tagged = col;
+    tagged.collation =
+        static_cast<Collation>(output_schema.GetColumn(c).GetCollation());
+    if (tagged.encoding == TileEncoding::kDict &&
+        tagged.collation == Collation::kCaseInsensitive) {
+      tagged.meta.dict.ordered = false;
+    }
+    tile->SetColumn(c, tagged);
+  }
+  return Status::kSuccess;
+}
+
 Status CoerceTileToSchema(TileView* tile, TileArena& arena,
                           const Schema& output_schema, const TypeVec& types) {
   if (tile->Empty()) {
@@ -236,46 +510,13 @@ Status CoerceTileToSchema(TileView* tile, TileArena& arena,
   if (tile->ColumnCount() != types.size()) {
     return InvalidArg(kColCountErr);
   }
-  // An untyped NULL column can adopt its resolved type without boxing
-  // the other columns or changing physical row indices and selections.
+  // Widen compatible scalar columns (NULL, INT64->DOUBLE/NUMERIC,
+  // NUMERIC->DOUBLE) and adopt VARCHAR collation in-place without boxing
+  // sibling columns or changing physical row indices and selections.
   bool needs_values = false;
   for (size_t c = 0; c < types.size(); ++c) {
-    const TileColumnView& col = tile->Col(c);
-    if (col.logical_type == ValueType::kNull && !col.is_heterogeneous &&
-        types[c] != ValueType::kNull) {
-      bool is_unsigned = false;
-      bool is_bool = false;
-      bool is_vector = false;
-      uint8_t precision = 0;
-      uint8_t scale = kUnspecifiedDecimalScale;
-      DecimalLayout dl = DecimalLayout::kNone;
-      Collation coll = Collation::kNone;
-      if (c < output_schema.ColumnCount()) {
-        const Column& sc = output_schema.GetColumn(c);
-        is_unsigned = types[c] == ValueType::kInt64 && sc.IsUnsigned();
-        if (sc.Type() == types[c]) {
-          is_bool = sc.IsBool();
-          is_vector = sc.IsVector();
-          precision = sc.NumericPrecision();
-          dl = DeclaredDecimalLayout(sc, &scale);
-          if (types[c] == ValueType::kVarChar) {
-            coll = static_cast<Collation>(sc.GetCollation());
-          }
-        }
-      }
-      const PhysType pt =
-          is_vector ? PhysType{.kind = PhysTypeKind::kBoxedValue}
-                    : PhysType::FromLogical(types[c], is_unsigned, dl, scale);
-      ASSIGN_OR_RETURN(
-          TileColumnView, typed,
-          TileColumnView::MakeConstNull(types[c], pt, tile->PhysicalSize(),
-                                        arena, col.repr.alias_set));
-      typed.collation = coll;
-      typed.precision = precision;
-      typed.is_bool = is_bool;
-      typed.is_heterogeneous = is_vector;
-      tile->SetColumn(c, typed);
-    }
+    RETURN_IF_FAIL(
+        TryCoerceColumnInPlace(tile, c, arena, output_schema, types[c]));
     const TileColumnView& cur = tile->Col(c);
     const bool struct_as_varchar = cur.logical_type == ValueType::kStruct &&
                                    types[c] == ValueType::kVarChar &&
@@ -1614,7 +1855,347 @@ OocConcatSource::OocConcatSource(std::vector<OocSetOpInputStream> inputs,
   }
 }
 
-std::optional<size_t> OocConcatSource::MaxParallelWorkers(PipelineContext*) {
+bool OocConcatSource::EmitsUncollatedVarchar(slot_t slot) const noexcept {
+  if (!common_type_status_.ok() || stage_dynamic_ || inputs_.empty() ||
+      slot >= output_schema_.ColumnCount() ||
+      slot >= base_common_types_.size()) {
+    return false;
+  }
+  const Column& out_col = output_schema_.GetColumn(slot);
+  if (out_col.Type() != ValueType::kVarChar || out_col.GetCollation() != 0 ||
+      base_common_types_[slot] != ValueType::kVarChar) {
+    return false;
+  }
+  for (const OocSetOpInputStream& in : inputs_) {
+    if (slot >= in.schema.ColumnCount()) return false;
+    const Column& in_col = in.schema.GetColumn(slot);
+    if (in_col.GetCollation() != 0) return false;
+    if (slot < in.provably_null_cols.size() &&
+        in.provably_null_cols[slot] != 0) {
+      continue;
+    }
+    if (in_col.Type() != ValueType::kVarChar || !in.source) return false;
+    slot_t cur = slot;
+    bool resolved_const = false;
+    bool ok = true;
+    for (size_t i = in.operators.size(); i > 0; --i) {
+      const auto& op = in.operators[i - 1];
+      if (!op) {
+        ok = false;
+        break;
+      }
+      if (!op->BlocksRuntimeFilterPushdown()) {
+        continue;
+      }
+      const auto* proj = dynamic_cast<const ProjectOp*>(op.get());
+      if (!proj || cur >= proj->Expressions().size()) {
+        ok = false;
+        break;
+      }
+      const Expression& expr = proj->Expressions()[cur].expression;
+      if (!expr) {
+        ok = false;
+        break;
+      }
+      if (expr->Type() == TypeTag::kConstantValue) {
+        const Value& v = expr->AsConstantValue().GetValue();
+        if (v.IsNull() || (v.type == ValueType::kVarChar && !v.IsJson() &&
+                           v.Collation() == 0)) {
+          resolved_const = true;
+          break;
+        }
+        ok = false;
+        break;
+      }
+      std::optional<size_t> off;
+      try {
+        off = high_detail::ResolveColumnExprOffset(proj->InputSchema(), expr);
+      } catch (...) {
+        return false;
+      }
+      if (!off.has_value()) {
+        ok = false;
+        break;
+      }
+      const Column& src_col =
+          proj->InputSchema().GetColumn(static_cast<slot_t>(*off));
+      if (src_col.Type() != ValueType::kVarChar ||
+          src_col.GetCollation() != 0) {
+        ok = false;
+        break;
+      }
+      cur = static_cast<slot_t>(*off);
+    }
+    if (!ok) return false;
+    if (!resolved_const && !in.source->EmitsUncollatedVarchar(cur)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct OocConcatSource::ParallelBranchState {
+  explicit ParallelBranchState(size_t workers) noexcept
+      : remaining_workers(workers) {}
+  std::atomic<size_t> remaining_workers{0};
+  std::atomic<bool> any_incomplete{false};
+};
+
+struct alignas(64) OocConcatSource::ParallelWorkerState {
+  explicit ParallelWorkerState(size_t branch_count)
+      : branch_ops(branch_count),
+        branch_eof(branch_count, uint8_t{0}),
+        branch_released(branch_count, uint8_t{0}) {}
+  size_t branch_idx{0};
+  std::vector<OpVec> branch_ops;
+  std::vector<uint8_t> branch_eof;
+  std::vector<uint8_t> branch_released;
+};
+
+namespace {
+[[nodiscard]] bool IsInfallibleSetWidening(const Column& from,
+                                           const Column& to) noexcept {
+  if (from.Type() == ValueType::kInt64 && !from.IsBool()) {
+    if (to.Type() == ValueType::kDouble) return true;
+    if (to.Type() == ValueType::kNumeric) {
+      if (to.NumericPrecision() == 0) return true;
+      const uint8_t scale = to.HasNumericScale() ? to.NumericScale() : 0;
+      return to.NumericPrecision() >= scale &&
+             (to.NumericPrecision() - scale) >= 20;
+    }
+  }
+  return from.Type() == ValueType::kNumeric && to.Type() == ValueType::kDouble;
+}
+
+[[nodiscard]] bool IsSafeFilterExpression(const Expression& expr,
+                                          const Schema& schema) {
+  return !expr || (!ContainsVolatileCall(expr) &&
+                   SafeToReduceEvaluationCountWithSchema(expr, schema));
+}
+
+[[nodiscard]] bool ResolveBranchFilterColumns(
+    const OocSetOpInputStream& in, const Schema& output_schema,
+    std::span<const slot_t> output_cols, std::vector<slot_t>* mapped_out) {
+  if (!in.source || in.schema.ColumnCount() != output_schema.ColumnCount()) {
+    return false;
+  }
+  const size_t width = output_schema.ColumnCount();
+  for (size_t c = 0; c < width; ++c) {
+    const Column& from = in.schema.GetColumn(static_cast<slot_t>(c));
+    const Column& to = output_schema.GetColumn(static_cast<slot_t>(c));
+    if (high_detail::SameSetDomain(from, to)) continue;
+    const bool provably_null = from.Type() == ValueType::kNull &&
+                               c < in.provably_null_cols.size() &&
+                               in.provably_null_cols[c] != 0;
+    if (!provably_null && !IsInfallibleSetWidening(from, to)) {
+      return false;
+    }
+  }
+  if (const auto* scan =
+          dynamic_cast<const ParallelTableScanSource*>(in.source.get());
+      scan != nullptr && scan->HasRowFilter()) {
+    const auto& conjs = scan->RowFilterConjuncts();
+    if (conjs.empty()) return false;
+    for (const Expression& conj : conjs) {
+      if (!conj || ContainsVolatileCall(conj) ||
+          !SafeToReduceEvaluationCountWithSchema(conj, scan->OutputSchema())) {
+        return false;
+      }
+    }
+  }
+  mapped_out->clear();
+  mapped_out->reserve(output_cols.size());
+  std::vector<Column> cur_cols;
+  cur_cols.reserve(output_cols.size());
+  for (const slot_t s : output_cols) {
+    if (s >= width) return false;
+    const Column& from = in.schema.GetColumn(s);
+    const Column& to = output_schema.GetColumn(s);
+    if (!high_detail::SameSetDomain(from, to) || from.GetCollation() != 0 ||
+        from.IsBool() || from.IsUnsigned()) {
+      return false;
+    }
+    mapped_out->push_back(s);
+    cur_cols.push_back(from);
+  }
+  for (size_t i = in.operators.size(); i > 0; --i) {
+    const auto& op = in.operators[i - 1];
+    if (!op) return false;
+    if (dynamic_cast<const RenameOp*>(op.get()) != nullptr) continue;
+    if (const auto* flt = dynamic_cast<const FilterOp*>(op.get())) {
+      if (!IsSafeFilterExpression(flt->Predicate(), flt->InputSchema())) {
+        return false;
+      }
+      continue;
+    }
+    if (const auto* proj = dynamic_cast<const ProjectOp*>(op.get())) {
+      for (const NamedExpression& ne : proj->Expressions()) {
+        if (!IsSafeFilterExpression(ne.expression, proj->InputSchema())) {
+          return false;
+        }
+      }
+      for (size_t k = 0; k < mapped_out->size(); ++k) {
+        const slot_t cur = (*mapped_out)[k];
+        if (cur >= proj->Expressions().size()) return false;
+        const auto off = high_detail::ResolveColumnExprOffset(
+            proj->InputSchema(), proj->Expressions()[cur].expression);
+        if (!off.has_value()) return false;
+        const Column& src_col =
+            proj->InputSchema().GetColumn(static_cast<slot_t>(*off));
+        if (!high_detail::SameSetDomain(src_col, cur_cols[k])) return false;
+        (*mapped_out)[k] = static_cast<slot_t>(*off);
+        cur_cols[k] = src_col;
+      }
+      continue;
+    }
+    if (!op->IsPassThrough()) return false;
+  }
+  return true;
+}
+}  // namespace
+
+OocConcatSource::~OocConcatSource() { ResetParallelState(); }
+
+void OocConcatSource::ResetParallelState() noexcept {
+  for (size_t w = 0; w < parallel_workers_.size(); ++w) {
+    ReleaseParallelWorker(w);
+  }
+  parallel_workers_.clear();
+  parallel_branches_.clear();
+  parallel_active_ = false;
+}
+
+bool OocConcatSource::AttachRuntimeFilter(
+    const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+    ValueType type) {
+  std::lock_guard<std::mutex> lock(runtime_filter_mu_);
+  if (opened_.load(std::memory_order_acquire) || !common_type_status_.ok() ||
+      stage_dynamic_ || inputs_.empty() || !group || group->empty() ||
+      column >= output_schema_.ColumnCount() ||
+      column >= base_common_types_.size()) {
+    return false;
+  }
+  const Column& out_col = output_schema_.GetColumn(column);
+  if (out_col.Type() == ValueType::kNull ||
+      base_common_types_[column] != out_col.Type() ||
+      out_col.GetCollation() != 0 || out_col.IsBool() || out_col.IsUnsigned()) {
+    return false;
+  }
+  if (type != ValueType::kNull && type != out_col.Type() &&
+      !group->RejectsAll()) {
+    return false;
+  }
+  const bool need_uncollated_str = out_col.Type() == ValueType::kVarChar &&
+                                   group->HasStringFilter() &&
+                                   !group->StringCaseInsensitive();
+  bool any_attached = false;
+  std::vector<slot_t> mapped;
+  const std::array<slot_t, 1> cols{column};
+  for (OocSetOpInputStream& in : inputs_) {
+    if (!ResolveBranchFilterColumns(in, output_schema_, cols, &mapped)) {
+      continue;
+    }
+    if (need_uncollated_str && !in.source->EmitsUncollatedVarchar(mapped[0])) {
+      continue;
+    }
+    if (in.source->AttachRuntimeFilter(group, mapped[0], type)) {
+      any_attached = true;
+    }
+  }
+  if (any_attached) {
+    has_runtime_filter_.store(true, std::memory_order_release);
+    NoteRuntimeFilterAttached();
+  }
+  return any_attached;
+}
+
+bool OocConcatSource::AttachCompositeRuntimeFilter(
+    const std::shared_ptr<const RuntimeFilterGroup>& group,
+    const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+    const std::vector<bool>& case_insensitive) {
+  std::lock_guard<std::mutex> lock(runtime_filter_mu_);
+  if (opened_.load(std::memory_order_acquire) || !common_type_status_.ok() ||
+      stage_dynamic_ || inputs_.empty() || !group || group->empty() ||
+      columns.size() < 2 || columns.size() != types.size() ||
+      columns.size() != case_insensitive.size()) {
+    return false;
+  }
+  for (size_t k = 0; k < columns.size(); ++k) {
+    const slot_t c = columns[k];
+    if (c >= output_schema_.ColumnCount() || c >= base_common_types_.size()) {
+      return false;
+    }
+    const Column& out_col = output_schema_.GetColumn(c);
+    if (out_col.Type() == ValueType::kNull ||
+        base_common_types_[c] != out_col.Type() ||
+        out_col.GetCollation() != 0 || out_col.IsBool() ||
+        out_col.IsUnsigned()) {
+      return false;
+    }
+    if (types[k] != ValueType::kNull && types[k] != out_col.Type() &&
+        !group->RejectsAll()) {
+      return false;
+    }
+  }
+  bool any_attached = false;
+  std::vector<slot_t> mapped;
+  for (OocSetOpInputStream& in : inputs_) {
+    if (!ResolveBranchFilterColumns(in, output_schema_, columns, &mapped)) {
+      continue;
+    }
+    bool str_ok = true;
+    if (group->HasStringFilter()) {
+      for (size_t k = 0; k < columns.size(); ++k) {
+        if (output_schema_.GetColumn(columns[k]).Type() ==
+                ValueType::kVarChar &&
+            !case_insensitive[k] &&
+            !in.source->EmitsUncollatedVarchar(mapped[k])) {
+          str_ok = false;
+          break;
+        }
+      }
+    }
+    if (!str_ok) continue;
+    if (in.source->AttachCompositeRuntimeFilter(group, mapped, types,
+                                                case_insensitive)) {
+      any_attached = true;
+    }
+  }
+  if (any_attached) {
+    has_runtime_filter_.store(true, std::memory_order_release);
+    NoteRuntimeFilterAttached();
+  }
+  return any_attached;
+}
+
+bool OocConcatSource::HasRuntimeFilterDependency() const noexcept {
+  if (has_runtime_filter_.load(std::memory_order_acquire)) return true;
+  return std::ranges::any_of(inputs_, [](const OocSetOpInputStream& in) {
+    return in.source != nullptr && in.source->HasRuntimeFilterDependency();
+  });
+}
+
+bool OocConcatSource::SupportsParallelPull() const noexcept {
+  if (!common_type_status_.ok() || stage_dynamic_ || inputs_.empty()) {
+    return false;
+  }
+  for (const OocSetOpInputStream& in : inputs_) {
+    if (!in.source) return false;
+    if (const auto* deferred =
+            dynamic_cast<const DeferredPipelineSource*>(in.source.get());
+        deferred != nullptr && deferred->OnDemand()) {
+      return false;
+    }
+    if (!in.source->SupportsParallelPull()) return false;
+    for (const auto& op : in.operators) {
+      if (!op || !op->IsParallelSafe()) return false;
+    }
+  }
+  return true;
+}
+
+std::optional<size_t> OocConcatSource::MaxParallelWorkers(
+    PipelineContext* ctx) {
   if (stage_dynamic_) return 1;
   // Open() publishes the first input before worker dispatch. Later inputs
   // are opened inside the serialized pull. Leave workers available to those
@@ -1624,21 +2205,194 @@ std::optional<size_t> OocConcatSource::MaxParallelWorkers(PipelineContext*) {
         dynamic_cast<const DeferredPipelineSource*>(inputs_[i].source.get());
     if (deferred && deferred->OnDemand()) return 1;
   }
-  return std::nullopt;
+  if (!SupportsParallelPull()) return std::nullopt;
+  size_t max_w = 1;
+  for (const OocSetOpInputStream& in : inputs_) {
+    const auto child_w = in.source->MaxParallelWorkers(ctx);
+    if (!child_w.has_value()) return std::nullopt;
+    max_w = std::max(max_w, *child_w);
+  }
+  return max_w;
 }
 
 Status OocConcatSource::Open(PipelineContext* ctx) {
   RETURN_IF_FAIL(common_type_status_);
-  opened_ = true;
+  ResetParallelState();
+  opened_.store(true, std::memory_order_release);
   active_idx_ = 0;
   cur_child_eof_ = false;
   staged_ = false;
   staged_store_.reset();
   common_types_ = base_common_types_;
   seen_non_null_varchar_.clear();
+  common_types_mutated_.store(false, std::memory_order_relaxed);
   return inputs_.empty()
              ? Status::kSuccess
              : OpenStreamChain(ctx, inputs_[0].source, inputs_[0].operators);
+}
+
+Status OocConcatSource::OpenParallel(PipelineContext* ctx,
+                                     size_t worker_count) {
+  RETURN_IF_FAIL(common_type_status_);
+  ResetParallelState();
+  const size_t nworkers = std::max<size_t>(1, worker_count);
+  if (nworkers == 1 || !SupportsParallelPull()) {
+    return Open(ctx);
+  }
+  common_types_ = base_common_types_;
+  seen_non_null_varchar_.assign(base_common_types_.size(), uint8_t{0});
+  common_types_mutated_.store(false, std::memory_order_relaxed);
+  if (seen_varchar_count_ != base_common_types_.size()) {
+    seen_varchar_count_ = base_common_types_.size();
+    seen_varchar_atomic_ =
+        seen_varchar_count_ > 0
+            ? std::make_unique<std::atomic<uint8_t>[]>(seen_varchar_count_)
+            : nullptr;
+  }
+  for (size_t c = 0; c < seen_varchar_count_; ++c) {
+    seen_varchar_atomic_[c].store(0, std::memory_order_relaxed);
+  }
+  const size_t nbranches = inputs_.size();
+  size_t opened_branches = 0;
+  ScopeExit rollback([&]() noexcept {
+    for (size_t w = 0; w < parallel_workers_.size(); ++w) {
+      auto& pw = *parallel_workers_[w];
+      for (size_t bi = 0; bi < opened_branches; ++bi) {
+        if (!pw.branch_released[bi]) {
+          pw.branch_released[bi] = 1;
+          inputs_[bi].source->ReleaseParallelWorker(w);
+        }
+        for (const auto& op : pw.branch_ops[bi]) {
+          if (op) op->ReleaseScratch();
+        }
+        pw.branch_ops[bi].clear();
+      }
+    }
+    parallel_workers_.clear();
+    parallel_branches_.clear();
+    parallel_active_ = false;
+  });
+  RETURN_IF_FAIL(RunAllocSafe([&] {
+    parallel_branches_.reserve(nbranches);
+    for (size_t bi = 0; bi < nbranches; ++bi) {
+      parallel_branches_.push_back(
+          std::make_unique<ParallelBranchState>(nworkers));
+    }
+    parallel_workers_.reserve(nworkers);
+    for (size_t w = 0; w < nworkers; ++w) {
+      parallel_workers_.push_back(
+          std::make_unique<ParallelWorkerState>(nbranches));
+    }
+  }));
+  for (size_t bi = 0; bi < nbranches; ++bi) {
+    OocSetOpInputStream& in = inputs_[bi];
+    RETURN_IF_FAIL(in.source->OpenParallel(ctx, nworkers));
+    in.source->MarkObservedStarted();
+    ++opened_branches;
+    for (const auto& op : in.operators) {
+      bool opened_shared = false;
+      for (size_t w = 0; w < nworkers; ++w) {
+        if (auto cloned = op->CloneForWorker(); cloned != nullptr) {
+          cloned->SetRuntimeFactCounter(op->RuntimeFactCounterPtr());
+          std::shared_ptr<PipelineOperator> shared_clone(std::move(cloned));
+          RETURN_IF_FAIL(shared_clone->Open(ctx));
+          parallel_workers_[w]->branch_ops[bi].push_back(
+              std::move(shared_clone));
+        } else {
+          if (!opened_shared) {
+            RETURN_IF_FAIL(op->Open(ctx));
+            opened_shared = true;
+          }
+          parallel_workers_[w]->branch_ops[bi].push_back(op);
+        }
+      }
+      op->MarkObservedStarted();
+    }
+  }
+  parallel_active_ = true;
+  opened_.store(true, std::memory_order_release);
+  rollback.Release();
+  return Status::kSuccess;
+}
+
+bool OocConcatSource::NeedsDynamicTypeCheck(
+    const TileView& batch) const noexcept {
+  if (common_types_mutated_.load(std::memory_order_acquire)) return true;
+  if (batch.ColumnCount() != base_common_types_.size()) return true;
+  for (size_t c = 0; c < base_common_types_.size(); ++c) {
+    const TileColumnView& col = batch.Col(static_cast<slot_t>(c));
+    if (col.IsAllNull() ||
+        (col.logical_type == ValueType::kNull && !col.is_heterogeneous)) {
+      continue;
+    }
+    if (col.is_heterogeneous) return true;
+    const ValueType ct = base_common_types_[c];
+    const ValueType bt = col.logical_type;
+    if (bt == ValueType::kVarChar) {
+      if (ct != ValueType::kVarChar && !IsTemporalTextTarget(ct)) return true;
+      if (c >= seen_varchar_count_ ||
+          seen_varchar_atomic_[c].load(std::memory_order_acquire) == 0) {
+        return true;
+      }
+      continue;
+    }
+    if (bt == ct) continue;
+    if ((bt == ValueType::kInt64 &&
+         (ct == ValueType::kDouble || ct == ValueType::kNumeric)) ||
+        (bt == ValueType::kNumeric && ct == ValueType::kDouble)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+void OocConcatSource::FinishWorkerBranch(ParallelWorkerState& pw,
+                                         size_t worker_id, size_t bi,
+                                         bool reached_eof) noexcept {
+  if (bi >= inputs_.size() || pw.branch_released[bi] != 0) return;
+  pw.branch_released[bi] = 1;
+  pw.branch_eof[bi] = 1;
+  inputs_[bi].source->ReleaseParallelWorker(worker_id);
+  const auto& proto_ops = inputs_[bi].operators;
+  for (size_t oi = 0; oi < pw.branch_ops[bi].size(); ++oi) {
+    const auto& op = pw.branch_ops[bi][oi];
+    if (op && (oi >= proto_ops.size() || op.get() != proto_ops[oi].get())) {
+      op->ReleaseScratch();
+    }
+  }
+  pw.branch_ops[bi].clear();
+  ParallelBranchState& bs = *parallel_branches_[bi];
+  if (!reached_eof) {
+    bs.any_incomplete.store(true, std::memory_order_release);
+  }
+  if (bs.remaining_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    for (const auto& op : proto_ops) {
+      if (op) op->ReleaseScratch();
+    }
+    if (!bs.any_incomplete.load(std::memory_order_acquire)) {
+      inputs_[bi].source->MarkObservedComplete();
+      for (const auto& op : proto_ops) {
+        if (op) {
+          op->MarkObservedComplete();
+          op->OnInputDrained();
+        }
+      }
+    }
+  }
+}
+
+void OocConcatSource::ReleaseParallelWorker(size_t worker_id) noexcept {
+  if (!parallel_active_ || worker_id >= parallel_workers_.size() ||
+      !parallel_workers_[worker_id]) {
+    return;
+  }
+  ParallelWorkerState& pw = *parallel_workers_[worker_id];
+  for (size_t bi = 0; bi < inputs_.size(); ++bi) {
+    FinishWorkerBranch(pw, worker_id, bi,
+                       /*reached_eof=*/pw.branch_eof[bi] != 0);
+  }
+  pw.branch_idx = inputs_.size();
 }
 
 Status OocConcatSource::StageDynamicInputs(PipelineContext* ctx) {
@@ -1684,7 +2438,7 @@ Status OocConcatSource::StageDynamicInputs(PipelineContext* ctx) {
 StatusOr<bool> OocConcatSource::NextTile(PipelineContext* ctx, TileArena& arena,
                                          TileView* out, size_t max_rows) {
   out->Reset();
-  if (!opened_) {
+  if (!opened_.load(std::memory_order_acquire)) {
     RETURN_IF_FAIL(Open(ctx));
   }
   if (max_rows == 0) {
@@ -1754,6 +2508,87 @@ StatusOr<bool> OocConcatSource::NextTile(PipelineContext* ctx, TileArena& arena,
       RETURN_IF_FAIL(OpenStreamChain(ctx, inputs_[active_idx_].source,
                                      inputs_[active_idx_].operators));
     }
+  }
+  return false;
+}
+
+StatusOr<bool> OocConcatSource::NextTileParallel(PipelineContext* ctx,
+                                                 size_t worker_id,
+                                                 TileArena& arena,
+                                                 TileView* out,
+                                                 size_t max_rows) {
+  if (!parallel_active_) {
+    std::scoped_lock lk(serial_fallback_mu_);
+    return NextTile(ctx, arena, out, max_rows);
+  }
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  if (worker_id >= parallel_workers_.size() || !parallel_workers_[worker_id]) {
+    return InvalidArg("OocConcatSource worker_id out of range");
+  }
+  ParallelWorkerState& pw = *parallel_workers_[worker_id];
+  while (pw.branch_idx < inputs_.size()) {
+    const size_t bi = pw.branch_idx;
+    if (pw.branch_eof[bi] == 0) {
+      const TileArena::Watermark mark = arena.Mark();
+      TileView batch;
+      bool eof = false;
+      StatusOr<bool> got_or =
+          PullStreamTile(ctx, inputs_[bi].source.get(), pw.branch_ops[bi],
+                         arena, &batch, max_rows, &eof, worker_id);
+      if (!got_or.HasValue()) {
+        arena.Rewind(mark);
+        FinishWorkerBranch(pw, worker_id, bi, /*reached_eof=*/false);
+        return got_or.GetStatus();
+      }
+      if (eof) {
+        pw.branch_eof[bi] = 1;
+      }
+      if (got_or.Value() && !batch.Empty()) {
+        Status coerce_st = Status::kSuccess;
+        if (!NeedsDynamicTypeCheck(batch)) {
+          coerce_st = CoerceTileToSchema(&batch, arena, output_schema_,
+                                         base_common_types_);
+        } else {
+          std::vector<ValueType> local_types;
+          {
+            std::lock_guard<std::mutex> lock(type_mu_);
+            const Status obs_st = ObserveAndUpdateDynamicCommonTypes(
+                batch, &common_types_, &seen_non_null_varchar_);
+            if (!obs_st.ok()) {
+              arena.Rewind(mark);
+              FinishWorkerBranch(pw, worker_id, bi, /*reached_eof=*/false);
+              return obs_st;
+            }
+            for (size_t c = 0;
+                 c < seen_varchar_count_ && c < seen_non_null_varchar_.size();
+                 ++c) {
+              if (seen_non_null_varchar_[c] != 0) {
+                seen_varchar_atomic_[c].store(1, std::memory_order_release);
+              }
+            }
+            if (common_types_ != base_common_types_) {
+              common_types_mutated_.store(true, std::memory_order_release);
+            }
+            local_types = common_types_;
+          }
+          coerce_st =
+              CoerceTileToSchema(&batch, arena, output_schema_, local_types);
+        }
+        if (!coerce_st.ok()) {
+          arena.Rewind(mark);
+          FinishWorkerBranch(pw, worker_id, bi, /*reached_eof=*/false);
+          return coerce_st;
+        }
+        *out = std::move(batch);
+        return true;
+      }
+      arena.Rewind(mark);
+    }
+    FinishWorkerBranch(pw, worker_id, bi, /*reached_eof=*/true);
+    ++pw.branch_idx;
   }
   return false;
 }

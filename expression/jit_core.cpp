@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "expression/jit_internal.hpp"
+#include "expression/partial_sum_avg_header.hpp"
 #ifdef TINYLAMB_HAS_LLVM
 #include <sys/mman.h>
 #include <unistd.h>
@@ -97,6 +98,47 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
     ASSIGN_OR_RETURN(std::string_view, part,
                      SubstringView(input, bytes, id, arg, length));
     result = Borrow(part);
+  } else if (id == ScalarFunctionId::kInternalScalePartialSum) {
+    if (!bytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "__scale_partial_sum requires a BYTES state");
+    }
+    PartialSumAvgHeader hdr;
+    if (arg >= 0 && input.size() == PartialSumAvgHeader::kByteSize &&
+        TryDecodePartialSumAvgHeader(input, &hdr) &&
+        (IsValidSignedInt64Partial(hdr) || IsValidUint64Partial(hdr))) {
+      if (arg == 0 || hdr.count == 0) {
+        return static_cast<const StringSlice*>(nullptr);
+      }
+      if (arg == 1) {
+        result = Borrow(input);
+      } else {
+        const auto uw = static_cast<uint64_t>(arg);
+        platform::Int128 new_total = 0;
+        if (uw > static_cast<uint64_t>(INT64_MAX) /
+                     static_cast<uint64_t>(hdr.count) ||
+            __builtin_mul_overflow(hdr.int_total,
+                                   static_cast<platform::Int128>(arg),
+                                   &new_total)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "aggregate count overflow");
+        }
+        const auto new_count =
+            static_cast<int64_t>(static_cast<uint64_t>(hdr.count) * uw);
+        result = MakeSlice(PartialSumAvgHeader::kByteSize, [&](char* dst) {
+          EncodePartialSumAvgHeader(dst, new_count, new_total, hdr.flags);
+        });
+      }
+    } else {
+      ASSIGN_OR_RETURN(Value, scaled, ScalePartialSumAvgBlob(input, arg));
+      if (scaled.IsNull()) {
+        return static_cast<const StringSlice*>(nullptr);
+      }
+      const std::string_view sv = scaled.value.varchar_value;
+      result = MakeSlice(sv.size(), [&](char* dst) {
+        std::memcpy(dst, sv.data(), sv.size());
+      });
+    }
   } else {
     return Status::kCorrupt;
   }
@@ -602,17 +644,17 @@ inline constexpr llvm::StringLiteral kTierAVecPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
     "loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm),"
-    "simplifycfg,loop(loop-idiom,loop-deletion),"
+    "simplifycfg,loop(loop-deletion),"
     "sccp,correlated-propagation,constraint-elimination,"
     "dse,bdce,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierAScalarPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
-    "loop-mssa(loop-rotate,licm,simple-loop-unswitch<nontrivial>,licm),"
-    "simplifycfg,loop(loop-idiom,loop-deletion),"
-    "sccp,correlated-propagation,constraint-elimination,gvn,"
-    "slp-vectorizer,loop-unroll,"
-    "instcombine<no-verify-fixpoint>,dse,bdce,adce,simplifycfg)";
+    "loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm),"
+    "simplifycfg,loop(loop-deletion),"
+    "sccp,correlated-propagation,constraint-elimination,"
+    "early-cse<memssa>,instcombine<no-verify-fixpoint>,slp-vectorizer,"
+    "loop-unroll,instcombine<no-verify-fixpoint>,dse,bdce,adce,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
 
 // A7-2: Selectively links and internalizes embedded runtime bitcode helpers

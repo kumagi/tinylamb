@@ -4348,19 +4348,19 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
     return nullptr;
   }
   const StageRecipe& r = *recipe;
-  CodegenBuilder::StageVariant sv = CodegenBuilder::StageVariant::kSingleHot;
+  ScalarStageVariant sv = ScalarStageVariant::kSingleHot;
   const char* sym = "tinylamb_scalar_stage";
   const char* dump_tag = sym;
   if (v == Variant::kWarm) {
-    sv = CodegenBuilder::StageVariant::kSingleWarm;
+    sv = ScalarStageVariant::kSingleWarm;
     sym = "tinylamb_scalar_stage_warm";
     dump_tag = sym;
   } else if (v == Variant::kGen) {
-    sv = CodegenBuilder::StageVariant::kSingleGen;
+    sv = ScalarStageVariant::kSingleGen;
     sym = "tinylamb_scalar_stage_gen";
     dump_tag = sym;
   } else if (v == Variant::kDenseScalar) {
-    sv = CodegenBuilder::StageVariant::kSingleWarm;
+    sv = ScalarStageVariant::kSingleWarm;
     sym = "tinylamb_scalar_stage_warm";
     dump_tag = "tinylamb_scalar_stage_dense_scalar";
   }
@@ -4412,13 +4412,12 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
           : p_opts;
   const bool eff_wp = r.wp_all_unchecked || wp_override;
   auto compile_mod = [&]() -> CompiledModPtr {
-    IrUnit unit(dump_tag);
-    CodegenBuilder(unit).EmitStage(
+    const LambSsaProgram prog = BuildScalarStageSsa(
         progs, flt, r.links, r.decimal_spans, r.stage_ir, v_simd_w,
-        r.use_opt_facts, nullptr, {}, sv, nullptr, eff_wp, flt_opt, eff_p_opts,
-        shape_specs, 0ULL, false, false, false, r.decimal_outputs);
-    ApplyPreferVectorWidth(*unit.mod, v_tier, r.prefer_vector_width);
-    return unit.Compile(dump_tag, v_tier);
+        r.use_opt_facts, nullptr, {}, sv, eff_wp, flt_opt, eff_p_opts,
+        shape_specs, static_cast<uint16_t>(r.prefer_vector_width),
+        r.decimal_outputs);
+    return CompileLambSsaProgram(prog, v_tier, dump_tag);
   };
   CompiledModPtr handle;
   if (has_shapes && !shape_cache_suffix.empty()) {

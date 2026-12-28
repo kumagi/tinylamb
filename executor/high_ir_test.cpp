@@ -15922,6 +15922,89 @@ TEST(HighProgramTest, ReduceWorkingSetBoundsSmallGroupsNotInputRows) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(HighProgramTest, DistinctReduceWorkingSetUsesDistinctColumnAndNdv) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("distinct_ws_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "t", {Column("q", ValueType::kInt64), Column("p", ValueType::kDouble),
+            Column("c", ValueType::kDouble), Column("w", ValueType::kDouble)});
+  {
+    auto tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+
+  auto hs = std::make_shared<HighScan>();
+  hs->table = &tbl;
+  hs->schema = sc;
+  hs->stats_rows = 300000;
+  hs->stats_measured = true;
+  hs->generation = tbl.LayoutGeneration();
+  hs->column_ndv = {100, 10000, 5000, 5000};
+  LambOp scan;
+  scan.op = HighOp::kScan;
+  scan.schema = sc;
+  scan.planned_rows = 300000;
+  scan.access_rows = 300000;
+  scan.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+
+  LambOp filter;
+  filter.op = HighOp::kFilter;
+  filter.schema = sc;
+  filter.planned_rows = 75000;
+  filter.access_rows = 300000;
+  filter.inputs = {{0, {}, {}}};
+  filter.predicate =
+      BinaryExpressionExp(ColumnValueExp("t.q"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{10})));
+
+  auto make_reduce = [&](Expression agg_expr, ValueType out_type,
+                         size_t filter_rows) {
+    LambOp f = filter;
+    f.planned_rows = filter_rows;
+    auto rspec = std::make_shared<LambReduceSpec>();
+    rspec->outputs.emplace_back("out", std::move(agg_expr));
+    LambOp reduce;
+    reduce.op = HighOp::kReduce;
+    reduce.schema = Schema("g", {Column("out", out_type)});
+    reduce.planned_rows = 1;
+    reduce.inputs = {{1, {}, {}}};
+    reduce.attrs = std::shared_ptr<const LambReduceSpec>(std::move(rspec));
+    const HighProgram prog({scan, f, reduce});
+    EXPECT_TRUE(prog.GetStatus().ok()) << prog.GetStatus().GetMessage();
+    return prog.Instructions().back().working_set_bytes;
+  };
+
+  const ScopedEnvVar one_t("TINYLAMB_MAX_THREADS", "1");
+  const size_t ws_distinct =
+      make_reduce(std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                        ColumnValueExp("t.p"),
+                                                        /*distinct=*/true),
+                  ValueType::kInt64, 75000);
+  const size_t ws_array = make_reduce(
+      AggregateExpressionExp(AggregationType::kArrayAgg, ColumnValueExp("t.p")),
+      ValueType::kArray, 75000);
+  // Bounded by column_ndv (10k * 32 * 4 = 1.28 MB) -> 4 MiB floor instead of
+  // 75k * 4 cols * 128 * 4 (~115 MB) charged for full-row collection aggs.
+  EXPECT_EQ(ws_distinct, size_t{4} << 20);
+  EXPECT_GT(ws_array, size_t{64} << 20);
+
+  // Even for an expression without direct column NDV, DISTINCT only scales by
+  // its own input rows and single entry width, not access/2 * all cols.
+  const size_t ws_expr = make_reduce(
+      std::make_shared<AggregateExpression>(
+          AggregationType::kCount,
+          BinaryExpressionExp(ColumnValueExp("t.p"), BinaryOperation::kAdd,
+                              ConstantValueExp(Value(1.0))),
+          /*distinct=*/true),
+      ValueType::kInt64, 1);
+  EXPECT_EQ(ws_expr, size_t{4} << 20);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
   if (!StageEvalEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
@@ -17241,18 +17324,15 @@ TEST(HighProgramTest, R11DisjunctiveBranchMasksInnerLeftOuterAndGuards) {
     };
     const std::vector<Row> rrows{
         Row({Value(int64_t{10}), Value(int64_t{10})}),
-        Row({Value(int64_t{20}), Value(int64_t{60})}),
+        Row({Value(int64_t{20}), Value(int64_t{40})}),
         Row({Value(int64_t{30}), Value(int64_t{0})}),
         Row({Value(), Value(int64_t{0})}),
     };
-    auto pred = or_e(
-        and_e(eq("l.a", 1), eq("r.b", 10)),
-        and_e(and_e(eq("l.a", 2), eq("r.b", 20)),
-              BinaryExpressionExp(BinaryExpressionExp(ColumnValueExp("l.c"),
-                                                      BinaryOperation::kAdd,
-                                                      ColumnValueExp("r.d")),
-                                  BinaryOperation::kEquals,
-                                  ConstantValueExp(Value(int64_t{100})))));
+    auto pred = or_e(and_e(eq("l.a", 1), eq("r.b", 10)),
+                     and_e(and_e(eq("l.a", 2), eq("r.b", 20)),
+                           BinaryExpressionExp(ColumnValueExp("l.c"),
+                                               BinaryOperation::kEquals,
+                                               ColumnValueExp("r.d"))));
     auto prog = build_join(lrows, rrows, JoinKind::kInner, pred);
     ASSERT_SUCCESS(prog.GetStatus());
     EXPECT_TRUE(has_label(prog, "DisjunctiveMaskL"));
@@ -17265,7 +17345,7 @@ TEST(HighProgramTest, R11DisjunctiveBranchMasksInnerLeftOuterAndGuards) {
     EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{1}),
                             Value(int64_t{10}), Value(int64_t{10})}));
     EXPECT_EQ(rows[1], Row({Value(int64_t{2}), Value(int64_t{40}),
-                            Value(int64_t{20}), Value(int64_t{60})}));
+                            Value(int64_t{20}), Value(int64_t{40})}));
   }
 
   // 2. Left outer join: filters right side only; preserves l_mask == 0 rows
@@ -17357,6 +17437,334 @@ TEST(HighProgramTest, R11DisjunctiveBranchMasksInnerLeftOuterAndGuards) {
     ASSERT_SUCCESS(non_total_prog.GetStatus());
     EXPECT_FALSE(has_label(non_total_prog, "DisjunctiveMaskL"));
     EXPECT_FALSE(has_label(non_total_prog, "DisjunctiveMaskR"));
+  }
+}
+
+TEST(HighProgramTest, R11PreservesOrAndErrorOrdering) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_r11_order_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema lschema("l", {Column(ColumnName("l", "a"), ValueType::kInt64),
+                             Column(ColumnName("l", "c"), ValueType::kInt64)});
+  const Schema rschema("r", {Column(ColumnName("r", "b"), ValueType::kInt64),
+                             Column(ColumnName("r", "d"), ValueType::kInt64)});
+  auto make_values = [](const Schema& sc, std::vector<Row> rows) {
+    LambOp op;
+    op.op = HighOp::kValues;
+    op.schema = sc;
+    op.attrs = std::make_shared<const std::vector<Row>>(std::move(rows));
+    return op;
+  };
+  auto build_join = [&](std::vector<Row> lrows, std::vector<Row> rrows,
+                        JoinKind kind, Expression pred) {
+    HighProgram::Tail code;
+    code.push_back(make_values(lschema, std::move(lrows)));
+    code.push_back(make_values(rschema, std::move(rrows)));
+    LambOp join;
+    join.op = HighOp::kJoin;
+    join.schema = lschema + rschema;
+    join.inputs = {{0, {}, {}}, {1, {}, {}}};
+    join.predicate = std::move(pred);
+    auto meta = std::make_shared<HighJoin>();
+    meta->kind = kind;
+    meta->nested_loop = true;
+    join.attrs = std::move(meta);
+    code.push_back(std::move(join));
+    return LambEditor(std::move(code), {}, LambBinding::kStatement).Finish();
+  };
+  auto has_label = [](const HighProgram& p, std::string_view label) {
+    return std::ranges::any_of(
+        p.Instructions(), [&](const LambOp& op) { return op.label == label; });
+  };
+  auto find_join = [](const HighProgram& p) -> const LambOp* {
+    for (const LambOp& op : p.Instructions()) {
+      if (op.op == HighOp::kJoin) return &op;
+    }
+    return nullptr;
+  };
+  auto split_or = [](const Expression& expr) {
+    std::vector<Expression> out;
+    std::vector<Expression> stack{expr};
+    while (!stack.empty()) {
+      Expression cur = std::move(stack.back());
+      stack.pop_back();
+      if (cur && cur->Type() == TypeTag::kBinaryExp &&
+          cur->AsBinaryExpression().Op() == BinaryOperation::kOr) {
+        stack.push_back(cur->AsBinaryExpression().Right());
+        stack.push_back(cur->AsBinaryExpression().Left());
+        continue;
+      }
+      out.push_back(std::move(cur));
+    }
+    return out;
+  };
+  auto run_exec = [&](HighProgram prog, std::vector<Row>* out) -> Status {
+    HighQuery query{std::move(prog), {}, {}};
+    PipelineGraph graph;
+    RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    while (exec.NextBatch(&batch) > 0) {
+      for (size_t i = 0; i < batch.Size(); ++i) out->push_back(batch.RowAt(i));
+    }
+    return exec.GetStatus();
+  };
+  auto eq = [](const char* col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  auto and_e = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kAnd,
+                               std::move(b));
+  };
+  auto or_e = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kOr,
+                               std::move(b));
+  };
+  const Expression div_zero_l = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide, ColumnValueExp("l.c")),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+
+  // (a) Throwing branch before pure branch in OR: throwing term stays first and
+  // is not bypassed when the pure branch matches.
+  {
+    const Expression case_div = BinaryExpressionExp(
+        ColumnValueExp("l.a"), BinaryOperation::kEquals,
+        CaseExpressionExp(
+            {{BinaryExpressionExp(ColumnValueExp("r.d"),
+                                  BinaryOperation::kGreaterThan,
+                                  ConstantValueExp(Value(int64_t{0}))),
+              BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                  BinaryOperation::kDivide,
+                                  ConstantValueExp(Value(int64_t{0})))}},
+            ConstantValueExp(Value(int64_t{1}))));
+    const Expression pred = or_e(case_div, eq("l.c", 1));
+
+    auto throw_prog = build_join({Row({Value(int64_t{2}), Value(int64_t{1})})},
+                                 {Row({Value(int64_t{10}), Value(int64_t{1})})},
+                                 JoinKind::kInner, pred);
+    ASSERT_SUCCESS(throw_prog.GetStatus());
+    EXPECT_TRUE(has_label(throw_prog, "DisjunctiveMaskL"));
+    EXPECT_FALSE(has_label(throw_prog, "DisjunctivePreFilterL"));
+    const LambOp* join_op = find_join(throw_prog);
+    ASSERT_NE(join_op, nullptr);
+    const auto disj = split_or(join_op->predicate);
+    ASSERT_EQ(disj.size(), 2U);
+    EXPECT_EQ(disj[0]->ToString(), case_div->ToString());
+
+    std::vector<Row> out;
+    const Status st = run_exec(std::move(throw_prog), &out);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.GetMessage().find("zero"), std::string::npos)
+        << st.GetMessage();
+
+    auto ok_prog = build_join({Row({Value(int64_t{2}), Value(int64_t{1})}),
+                               Row({Value(), Value(int64_t{1})})},
+                              {Row({Value(int64_t{10}), Value(int64_t{0})})},
+                              JoinKind::kInner, pred);
+    ASSERT_SUCCESS(ok_prog.GetStatus());
+    out.clear();
+    ASSERT_SUCCESS(run_exec(std::move(ok_prog), &out));
+    EXPECT_EQ(out.size(), 2U);
+  }
+
+  // (b) Consecutive pure runs before and after a throwing barrier merge within
+  // each run without crossing the barrier.
+  {
+    const Expression pred = or_e(
+        or_e(or_e(or_e(eq("l.a", 1), eq("l.a", 2)), div_zero_l), eq("l.a", 3)),
+        eq("l.a", 4));
+
+    auto short_prog = build_join({Row({Value(int64_t{1}), Value(int64_t{0})}),
+                                  Row({Value(int64_t{2}), Value(int64_t{0})})},
+                                 {Row({Value(int64_t{10}), Value(int64_t{0})})},
+                                 JoinKind::kInner, pred);
+    ASSERT_SUCCESS(short_prog.GetStatus());
+    EXPECT_TRUE(has_label(short_prog, "DisjunctiveMaskL"));
+    EXPECT_FALSE(has_label(short_prog, "DisjunctivePreFilterL"));
+    const LambOp* join_op = find_join(short_prog);
+    ASSERT_NE(join_op, nullptr);
+    const auto disj = split_or(join_op->predicate);
+    ASSERT_EQ(disj.size(), 3U);
+    EXPECT_NE(disj[0]->ToString().find("3"), std::string::npos)
+        << disj[0]->ToString();
+    EXPECT_EQ(disj[1]->ToString(), div_zero_l->ToString());
+    EXPECT_NE(disj[2]->ToString().find("24"), std::string::npos)
+        << disj[2]->ToString();
+
+    std::vector<Row> out;
+    ASSERT_SUCCESS(run_exec(std::move(short_prog), &out));
+    EXPECT_EQ(out.size(), 2U);
+
+    auto throw_after_prog = build_join(
+        {Row({Value(int64_t{3}), Value(int64_t{0})})},
+        {Row({Value(int64_t{10}), Value(int64_t{0})})}, JoinKind::kInner, pred);
+    ASSERT_SUCCESS(throw_after_prog.GetStatus());
+    out.clear();
+    const Status throw_st = run_exec(std::move(throw_after_prog), &out);
+    ASSERT_FALSE(throw_st.ok());
+    EXPECT_NE(throw_st.GetMessage().find("zero"), std::string::npos)
+        << throw_st.GetMessage();
+
+    auto match_after_prog = build_join(
+        {Row({Value(int64_t{3}), Value(int64_t{2})}),
+         Row({Value(), Value(int64_t{2})})},
+        {Row({Value(int64_t{10}), Value(int64_t{0})})}, JoinKind::kInner, pred);
+    ASSERT_SUCCESS(match_after_prog.GetStatus());
+    out.clear();
+    ASSERT_SUCCESS(run_exec(std::move(match_after_prog), &out));
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0][0].value.int_value, 3);
+  }
+
+  // (c) Non-CanDiscard conjunct inside a branch skips single-side extraction
+  // so NULL AND (1/0) and (1/0) AND FALSE still throw rather than collapsing.
+  {
+    const Expression left_then_div =
+        or_e(and_e(eq("l.a", 1), div_zero_l), eq("l.a", 2));
+    auto null_and_throw =
+        build_join({Row({Value(), Value(int64_t{0})})},
+                   {Row({Value(int64_t{10}), Value(int64_t{0})})},
+                   JoinKind::kInner, left_then_div);
+    ASSERT_SUCCESS(null_and_throw.GetStatus());
+    EXPECT_FALSE(has_label(null_and_throw, "DisjunctivePreFilterL"));
+    std::vector<Row> out;
+    Status st = run_exec(std::move(null_and_throw), &out);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.GetMessage().find("zero"), std::string::npos)
+        << st.GetMessage();
+
+    auto false_short =
+        build_join({Row({Value(int64_t{2}), Value(int64_t{0})})},
+                   {Row({Value(int64_t{10}), Value(int64_t{0})})},
+                   JoinKind::kInner, left_then_div);
+    ASSERT_SUCCESS(false_short.GetStatus());
+    out.clear();
+    ASSERT_SUCCESS(run_exec(std::move(false_short), &out));
+    EXPECT_EQ(out.size(), 1U);
+
+    const Expression div_then_left =
+        or_e(and_e(div_zero_l, eq("l.a", 1)), eq("l.a", 2));
+    auto throw_then_false =
+        build_join({Row({Value(int64_t{2}), Value(int64_t{0})})},
+                   {Row({Value(int64_t{10}), Value(int64_t{0})})},
+                   JoinKind::kInner, div_then_left);
+    ASSERT_SUCCESS(throw_then_false.GetStatus());
+    EXPECT_FALSE(has_label(throw_then_false, "DisjunctivePreFilterL"));
+    out.clear();
+    st = run_exec(std::move(throw_then_false), &out);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.GetMessage().find("zero"), std::string::npos)
+        << st.GetMessage();
+
+    // Right-side guard must not be extracted ahead of a throwing left term.
+    const Expression div_then_right = or_e(and_e(div_zero_l, eq("r.b", 10)),
+                                           and_e(eq("l.a", 2), eq("r.b", 20)));
+    auto right_after_throw =
+        build_join({Row({Value(int64_t{2}), Value(int64_t{0})})},
+                   {Row({Value(int64_t{20}), Value(int64_t{0})})},
+                   JoinKind::kInner, div_then_right);
+    ASSERT_SUCCESS(right_after_throw.GetStatus());
+    EXPECT_FALSE(has_label(right_after_throw, "DisjunctivePreFilterR"));
+    out.clear();
+    st = run_exec(std::move(right_after_throw), &out);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.GetMessage().find("zero"), std::string::npos)
+        << st.GetMessage();
+
+    const Expression right_then_div = or_e(and_e(eq("r.b", 10), div_zero_l),
+                                           and_e(eq("l.a", 2), eq("r.b", 20)));
+    auto right_null_throw = build_join(
+        {Row({Value(int64_t{2}), Value(int64_t{0})})},
+        {Row({Value(), Value(int64_t{0})})}, JoinKind::kInner, right_then_div);
+    ASSERT_SUCCESS(right_null_throw.GetStatus());
+    EXPECT_FALSE(has_label(right_null_throw, "DisjunctivePreFilterR"));
+    out.clear();
+    st = run_exec(std::move(right_null_throw), &out);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(st.GetMessage().find("zero"), std::string::npos)
+        << st.GetMessage();
+
+    // Throwing cross-side INT64 addition must not pre-filter NULL guard rows.
+    const Expression overflow_branch = or_e(
+        and_e(eq("l.a", 1), eq("r.b", 10)),
+        and_e(and_e(eq("l.a", 2), eq("r.b", 20)),
+              BinaryExpressionExp(BinaryExpressionExp(ColumnValueExp("l.c"),
+                                                      BinaryOperation::kAdd,
+                                                      ColumnValueExp("r.d")),
+                                  BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{100})))));
+    auto ovf_prog =
+        build_join({Row({Value(), Value(std::numeric_limits<int64_t>::max())})},
+                   {Row({Value(int64_t{20}), Value(int64_t{1})})},
+                   JoinKind::kInner, overflow_branch);
+    ASSERT_SUCCESS(ovf_prog.GetStatus());
+    EXPECT_FALSE(has_label(ovf_prog, "DisjunctivePreFilterL"));
+    EXPECT_FALSE(has_label(ovf_prog, "DisjunctivePreFilterR"));
+    out.clear();
+    st = run_exec(std::move(ovf_prog), &out);
+    ASSERT_FALSE(st.ok());
+  }
+
+  // (d) Pure cross-side residual and total q58-like safe_add residuals (modeled
+  // in ResolveFnSB by ea7973cd6) both emit masks and pre-filters safely, even
+  // when safe_add overflows on a surviving or pre-filtered row.
+  {
+    const Expression pure_cross =
+        or_e(and_e(eq("l.a", 1), eq("r.b", 10)),
+             and_e(and_e(eq("l.a", 2), eq("r.b", 20)),
+                   BinaryExpressionExp(ColumnValueExp("l.c"),
+                                       BinaryOperation::kLessThanEquals,
+                                       ColumnValueExp("r.d"))));
+    auto pure_prog = build_join({Row({Value(int64_t{1}), Value(int64_t{5})}),
+                                 Row({Value(int64_t{2}), Value(int64_t{8})})},
+                                {Row({Value(int64_t{10}), Value(int64_t{1})}),
+                                 Row({Value(int64_t{20}), Value(int64_t{9})})},
+                                JoinKind::kInner, pure_cross);
+    ASSERT_SUCCESS(pure_prog.GetStatus());
+    EXPECT_NE(pure_prog.Explain().find("lamb:R11=1"), std::string::npos)
+        << pure_prog.Explain();
+    EXPECT_TRUE(has_label(pure_prog, "DisjunctiveMaskL"));
+    EXPECT_TRUE(has_label(pure_prog, "DisjunctiveMaskR"));
+    EXPECT_TRUE(has_label(pure_prog, "DisjunctivePreFilterL"));
+    EXPECT_TRUE(has_label(pure_prog, "DisjunctivePreFilterR"));
+    EXPECT_TRUE(has_label(pure_prog, "DisjunctiveUnmask"));
+    std::vector<Row> out;
+    ASSERT_SUCCESS(run_exec(std::move(pure_prog), &out));
+    EXPECT_EQ(out.size(), 2U);
+
+    constexpr int64_t kMaxI = std::numeric_limits<int64_t>::max();
+    const Expression safe_cmp = BinaryExpressionExp(
+        ColumnValueExp("l.c"), BinaryOperation::kLessThanEquals,
+        FunctionCallExp("safe_add", {ColumnValueExp("r.d"),
+                                     ConstantValueExp(Value(int64_t{2}))}));
+    const Expression safe_or =
+        or_e(BinaryExpressionExp(ColumnValueExp("l.c"),
+                                 BinaryOperation::kGreaterThan,
+                                 ConstantValueExp(Value(kMaxI - 2))),
+             safe_cmp);
+    const Expression pred =
+        or_e(and_e(eq("l.a", 1), eq("r.b", 10)),
+             and_e(and_e(eq("l.a", 2), eq("r.b", 20)), safe_or));
+    auto prog = build_join({Row({Value(), Value(int64_t{5})}),
+                            Row({Value(int64_t{1}), Value(int64_t{5})}),
+                            Row({Value(int64_t{2}), Value(int64_t{10})})},
+                           {Row({Value(int64_t{10}), Value(int64_t{1})}),
+                            Row({Value(int64_t{20}), Value(int64_t{9})}),
+                            Row({Value(int64_t{20}), Value(kMaxI)})},
+                           JoinKind::kInner, pred);
+    ASSERT_SUCCESS(prog.GetStatus());
+    EXPECT_NE(prog.Explain().find("lamb:R11=1"), std::string::npos)
+        << prog.Explain();
+    EXPECT_TRUE(has_label(prog, "DisjunctiveMaskL"));
+    EXPECT_TRUE(has_label(prog, "DisjunctiveMaskR"));
+    EXPECT_TRUE(has_label(prog, "DisjunctivePreFilterL"));
+    EXPECT_TRUE(has_label(prog, "DisjunctivePreFilterR"));
+    EXPECT_TRUE(has_label(prog, "DisjunctiveUnmask"));
+    out.clear();
+    ASSERT_SUCCESS(run_exec(std::move(prog), &out));
+    EXPECT_EQ(out.size(), 2U);
   }
 }
 
@@ -22188,6 +22596,90 @@ TEST(HighProgramTest, CompoundAggWithTopKHintJoinsL12ChainWithoutFactoryHint) {
   EXPECT_GE(tight_tel->partitions_executed.load(), 1U);
 
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(HighProgramTest, JoinWorkingSetUsesLiveColumnsAndBoundedMultiplier) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("join_ws_live_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  std::vector<Column> wide_cols;
+  wide_cols.reserve(20);
+  wide_cols.emplace_back("k", ValueType::kInt64);
+  for (int i = 1; i < 20; ++i) {
+    wide_cols.emplace_back("v" + std::to_string(i), ValueType::kInt64);
+  }
+  const Schema a_sc("a", wide_cols);
+  const Schema b_sc("b", {Column("k", ValueType::kInt64)});
+  const Schema c_sc("c", {Column("k", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(w, a_sc).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(w, b_sc).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(w, c_sc).GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ro, "a"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ro, "b"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tc, db->GetTable(ro, "c"));
+  auto make_scan = [](const Table& t, const Schema& sc, size_t rows) {
+    auto hs = std::make_shared<HighScan>();
+    hs->table = &t;
+    hs->schema = sc;
+    hs->stats_rows = rows;
+    hs->stats_measured = true;
+    hs->generation = t.LayoutGeneration();
+    LambOp op;
+    op.op = HighOp::kScan;
+    op.schema = sc;
+    op.planned_rows = rows;
+    op.access_rows = rows;
+    op.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+    return op;
+  };
+  auto hj1 = std::make_shared<HighJoin>();
+  hj1->kind = JoinKind::kInner;
+  hj1->left_keys = {ColumnName("a", "k")};
+  hj1->right_keys = {ColumnName("b", "k")};
+  LambOp j1;
+  j1.op = HighOp::kJoin;
+  j1.schema = a_sc + b_sc;
+  j1.planned_rows = 20000;
+  j1.inputs = {{0, {}, {}}, {1, {}, {}}};
+  j1.attrs = std::shared_ptr<const HighJoin>(std::move(hj1));
+
+  auto hj2 = std::make_shared<HighJoin>();
+  hj2->kind = JoinKind::kInner;
+  hj2->left_keys = {ColumnName("c", "k")};
+  hj2->right_keys = {ColumnName("a", "k")};
+  LambOp j2;
+  j2.op = HighOp::kJoin;
+  j2.schema = c_sc + a_sc + b_sc;
+  j2.planned_rows = 20000;
+  j2.inputs = {{2, {}, {}}, {3, {}, {}}};
+  j2.attrs = std::shared_ptr<const HighJoin>(std::move(hj2));
+
+  // Project only 2 columns from j2 (c.k and a.v1), leaving 2/21 columns of j1
+  // live (a.k for join + a.v1 for output).
+  LambOp proj;
+  proj.op = HighOp::kMap;
+  proj.schema = Schema(
+      "out", {Column("k", ValueType::kInt64), Column("v1", ValueType::kInt64)});
+  proj.columns = {NamedExpression("k", ColumnValueExp("c.k")),
+                  NamedExpression("v1", ColumnValueExp("a.v1"))};
+  proj.inputs = {{4, {}, {}}};
+
+  const HighProgram prog({make_scan(ta, a_sc, 20000), make_scan(tb, b_sc, 100),
+                          make_scan(tc, c_sc, 100000), j1, j2, proj});
+
+  ASSERT_SUCCESS(prog.GetStatus());
+  const size_t expected =
+      std::max(size_t{4} << 20,
+               high_detail::EstimateRowSetMemoryBytes(20000, 2, 32) * 2);
+  EXPECT_EQ(prog.Instructions()[4].working_set_bytes, expected);
+  // Previously 20000 * (21*48 + 96) * 16 = 353 MiB.
+  EXPECT_LT(prog.Instructions()[4].working_set_bytes, size_t{16} << 20);
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 }  // namespace

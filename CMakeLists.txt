@@ -625,7 +625,6 @@ tinylamb_add_layer(tinylamb_expression
         expression/jit_helpers.cpp
         expression/jit_probe.cpp
         expression/jit_scalar.cpp
-        expression/jit_scalar_ssa.cpp
         expression/jit_window_sort.cpp
         expression/lamb_ssa.cpp
         expression/lamb_ssa_codegen.cpp

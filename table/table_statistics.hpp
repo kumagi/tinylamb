@@ -494,6 +494,16 @@ struct RowSampleData {
   }
 };
 
+// Immutable reference to a single pre-join relation's row sample, shared by
+// columns originating from that relation across joins and projections.
+struct OriginTableSample {
+  std::shared_ptr<const RowSampleData> row_sample;
+  size_t row_count{0};
+  size_t col_count{0};
+  size_t effective_rows{0};
+  bool is_sampled{false};
+};
+
 class ColumnStats {
  public:
   ColumnStats() = default;
@@ -693,6 +703,26 @@ class ColumnStats {
   }
   [[nodiscard]] double AvgWidthBytes() const { return avg_width_bytes_; }
   [[nodiscard]] uint8_t CollationId() const { return collation_; }
+  // Transient join-lineage metadata (not serialized, excluded from operator==).
+  // 0 means unjoined or unknown/synthesized origin.
+  [[nodiscard]] uint16_t OriginGroup() const noexcept { return origin_group_; }
+  [[nodiscard]] uint16_t OriginColumn() const noexcept { return origin_col_; }
+  [[nodiscard]] bool OriginNullPadded() const noexcept {
+    return origin_null_padded_;
+  }
+  [[nodiscard]] const std::shared_ptr<const OriginTableSample>& OriginSample()
+      const noexcept {
+    return origin_sample_;
+  }
+  void SetOrigin(uint16_t group, uint16_t col,
+                 std::shared_ptr<const OriginTableSample> sample = nullptr,
+                 bool null_padded = false) noexcept {
+    origin_group_ = group;
+    origin_col_ = col;
+    origin_sample_ = std::move(sample);
+    origin_null_padded_ = null_padded;
+  }
+  void ClearOriginSample() noexcept { origin_sample_.reset(); }
   [[nodiscard]] double EstimateRange(const std::optional<Value>& lower,
                                      bool lower_inclusive,
                                      const std::optional<Value>& upper,
@@ -770,10 +800,14 @@ class ColumnStats {
   bool is_unsigned_{false};
   bool is_json_{false};
   bool is_bool_{false};
+  uint16_t origin_group_{0};
+  uint16_t origin_col_{0};
+  bool origin_null_padded_{false};
   std::optional<VectorColumnStatistics> vector_stats_;
   std::shared_ptr<const stats::HllSketch> hll_;
   std::shared_ptr<const BigramDfStats> bigram_df_;
   std::shared_ptr<const CompositeColumnStats> composite_stats_;
+  std::shared_ptr<const OriginTableSample> origin_sample_;
 };
 
 inline constexpr uint64_t kExtStatDefMagicV2 = 0x544C455344454632ULL;
@@ -1049,6 +1083,14 @@ class TableStatistics {
                                                  bool is_subset = false) const;
 
   void Concat(const TableStatistics& rhs);
+  // Assigns disjoint non-zero OriginGroup IDs to `lcols` and `rcols` while
+  // preserving per-origin pre-join row samples and outer-join null-padding.
+  static void AssignDisjointOrigins(const TableStatistics& left,
+                                    std::vector<ColumnStats>* lcols,
+                                    bool left_null_padded,
+                                    const TableStatistics& right,
+                                    std::vector<ColumnStats>* rcols,
+                                    bool right_null_padded);
   TableStatistics operator*(size_t multiplier) const;
 
   // Rebuild from per-column catalog or derived entries.

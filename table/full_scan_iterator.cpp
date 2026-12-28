@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <ostream>
@@ -617,6 +618,27 @@ IteratorBase& FullScanIterator::operator++() {
   }
   if (lstable_store_ != nullptr) {
     if (!CheckLSTableResume()) return *this;
+    if (lstable_match_block_idx_ != SIZE_MAX) {
+      ++lstable_match_cursor_;
+      if (lstable_match_cursor_ < lstable_match_rows_.size()) {
+        lstable_row_cursor_ = lstable_match_rows_[lstable_match_cursor_];
+        if (const LSTablePageBlock* blk = CurrentLSTableBlock();
+            blk != nullptr &&
+            LSTableBlockIndex(blk) == lstable_match_block_idx_ &&
+            lstable_row_cursor_ < blk->row_count) {
+          pos_ = RowPosition(blk->page_id, blk->SlotAt(lstable_row_cursor_));
+          lstable_row_materialized_ = false;
+          return *this;
+        }
+        ClearLSTableMatchCache();
+        SeekLSTableRow();
+        return *this;
+      }
+      lstable_row_cursor_ = lstable_match_scanned_end_;
+      ClearLSTableMatchCache();
+      SeekLSTableRow();
+      return *this;
+    }
     ++lstable_row_cursor_;
     SeekLSTableRow();
     return *this;
@@ -1620,6 +1642,7 @@ void FullScanIterator::AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
   }
   varchar_runtime_filters_.push_back({.group = group, .column = column});
   RefreshLSTableStoreForFilterColumns();
+  ClearLSTableMatchCache();
   if (EnforcesVarcharRuntimeFilters()) {
     ReseekWithRuntimeFilters();
   }
@@ -1658,6 +1681,7 @@ void FullScanIterator::AddCompositeRuntimeFilter(
   }
   composite_runtime_filters_.push_back({group, columns, case_insensitive});
   RefreshLSTableStoreForFilterColumns();
+  ClearLSTableMatchCache();
   if (EnforcesCompositeRuntimeFilters()) {
     ReseekWithRuntimeFilters();
   }
@@ -2183,6 +2207,13 @@ size_t FullScanIterator::LSTableBlockIndex(
              : static_cast<size_t>(blk - lstable_store_->blocks.data());
 }
 
+void FullScanIterator::ClearLSTableMatchCache() const noexcept {
+  lstable_match_block_idx_ = SIZE_MAX;
+  lstable_match_scanned_end_ = 0;
+  lstable_match_cursor_ = 0;
+  lstable_match_rows_.clear();
+}
+
 void FullScanIterator::ResetLSTableLazyCache(size_t bi) const noexcept {
   if (lstable_lazy_transient_ != nullptr) {
     lstable_lazy_transient_->transient.clear();
@@ -2193,6 +2224,9 @@ void FullScanIterator::ResetLSTableLazyCache(size_t bi) const noexcept {
     std::ranges::fill(lstable_lazy_cols_, nullptr);
   }
   lstable_lazy_block_idx_ = bi;
+  if (bi == SIZE_MAX || lstable_match_block_idx_ != bi) {
+    ClearLSTableMatchCache();
+  }
 }
 
 const LSTableColumnBlock* FullScanIterator::ResolveLSTableColumn(
@@ -2253,9 +2287,460 @@ bool FullScanIterator::ResolveLSTableColumns(
 }
 
 bool FullScanIterator::ResolveLSTableFilterColumns(size_t bi) const {
+  if (lstable_lazy_block_idx_ != bi) {
+    ResetLSTableLazyCache(bi);
+  }
   return FullScanInternal::ForEachFilterColumn(*this, false, [&](slot_t col) {
     return ResolveLSTableColumn(bi, col) != nullptr || status_.ok();
   });
+}
+
+namespace {
+
+[[nodiscard]] inline bool IsLSTableIntFilterType(ValueType type) noexcept {
+  return type == ValueType::kInt64 || type == ValueType::kDate ||
+         type == ValueType::kTime;
+}
+
+template <typename KeepFn>
+void FilterSelIndices(size_t n, bool& first, std::vector<uint32_t>* sel,
+                      KeepFn&& keep) noexcept {
+  size_t out_n = 0;
+  if (first) {
+    sel->resize(n);
+    uint32_t* __restrict out = sel->data();
+    for (size_t i = 0; i < n; ++i) {
+      out[out_n] = static_cast<uint32_t>(i);
+      out_n += static_cast<size_t>(keep(i));
+    }
+    sel->resize(out_n);
+    first = false;
+    return;
+  }
+  uint32_t* __restrict out = sel->data();
+  const size_t in_n = sel->size();
+  for (size_t i = 0; i < in_n; ++i) {
+    const uint32_t r = out[i];
+    out[out_n] = r;
+    out_n += static_cast<size_t>(keep(r));
+  }
+  sel->resize(out_n);
+}
+
+[[nodiscard]] inline bool CanBatchIntColumn(const LSTableColumnBlock* col,
+                                            size_t slice_end) noexcept {
+  if (col == nullptr || !IsLSTableIntFilterType(col->type)) {
+    return true;
+  }
+  if (col->has_null && col->Nulls().size() < slice_end) {
+    return false;
+  }
+  if (!col->int_cells.empty()) {
+    return col->int_cells.size() >= slice_end;
+  }
+  if (col->for_width == 1 || col->for_width == 2 || col->for_width == 4) {
+    return col->for_bytes.size() / col->for_width >= slice_end;
+  }
+  return true;
+}
+
+[[nodiscard]] inline const int64_t* LoadLSTableIntSlice(
+    const LSTableColumnBlock& col, uint32_t r0, size_t slice_len, bool first,
+    const std::vector<uint32_t>& sel, int64_t* __restrict tmp_ints) noexcept {
+  if (!col.int_cells.empty()) {
+    return col.int_cells.data() + r0;
+  }
+  if (!first && (sel.size() * 4U) < slice_len) {
+    const auto base_u = static_cast<uint64_t>(col.for_base);
+    const auto gather_for = [&]<typename T>() noexcept {
+      const uint8_t* __restrict src =
+          col.for_bytes.data() + (static_cast<size_t>(r0) * sizeof(T));
+      for (const uint32_t r : sel) {
+        T offset = 0;
+        std::memcpy(&offset, src + (static_cast<size_t>(r) * sizeof(T)),
+                    sizeof(T));
+        tmp_ints[r] = static_cast<int64_t>(base_u + offset);
+      }
+    };
+    if (col.for_width == 0) {
+      for (const uint32_t r : sel) {
+        tmp_ints[r] = col.for_base;
+      }
+    } else if (col.for_width == 1) {
+      gather_for.template operator()<uint8_t>();
+    } else if (col.for_width == 2) {
+      gather_for.template operator()<uint16_t>();
+    } else if (col.for_width == 4) {
+      gather_for.template operator()<uint32_t>();
+    } else {
+      for (const uint32_t r : sel) {
+        tmp_ints[r] = 0;
+      }
+    }
+    return tmp_ints;
+  }
+  col.MaterializeIntSlice(r0, slice_len, tmp_ints);
+  return tmp_ints;
+}
+
+template <BinaryOperation Op, bool IsUnsigned>
+void ApplyIntPeekOp(const int64_t* __restrict keys,
+                    const uint8_t* __restrict nulls, size_t n, int64_t constant,
+                    bool& first, std::vector<uint32_t>* sel) noexcept {
+  if (nulls == nullptr) {
+    FilterSelIndices(n, first, sel, [keys, constant](size_t r) noexcept {
+      return MatchIntegerCompare(keys[r], Op, constant, IsUnsigned);
+    });
+  } else {
+    FilterSelIndices(n, first, sel, [keys, nulls, constant](size_t r) noexcept {
+      return nulls[r] == 0U &&
+             MatchIntegerCompare(keys[r], Op, constant, IsUnsigned);
+    });
+  }
+}
+
+template <bool IsUnsigned>
+void DispatchIntPeekOp(BinaryOperation op, const int64_t* __restrict keys,
+                       const uint8_t* __restrict nulls, size_t n,
+                       int64_t constant, bool& first,
+                       std::vector<uint32_t>* sel) noexcept {
+  switch (op) {
+    case BinaryOperation::kEquals:
+      ApplyIntPeekOp<BinaryOperation::kEquals, IsUnsigned>(
+          keys, nulls, n, constant, first, sel);
+      return;
+    case BinaryOperation::kNotEquals:
+      ApplyIntPeekOp<BinaryOperation::kNotEquals, IsUnsigned>(
+          keys, nulls, n, constant, first, sel);
+      return;
+    case BinaryOperation::kLessThan:
+      ApplyIntPeekOp<BinaryOperation::kLessThan, IsUnsigned>(
+          keys, nulls, n, constant, first, sel);
+      return;
+    case BinaryOperation::kLessThanEquals:
+      ApplyIntPeekOp<BinaryOperation::kLessThanEquals, IsUnsigned>(
+          keys, nulls, n, constant, first, sel);
+      return;
+    case BinaryOperation::kGreaterThan:
+      ApplyIntPeekOp<BinaryOperation::kGreaterThan, IsUnsigned>(
+          keys, nulls, n, constant, first, sel);
+      return;
+    case BinaryOperation::kGreaterThanEquals:
+      ApplyIntPeekOp<BinaryOperation::kGreaterThanEquals, IsUnsigned>(
+          keys, nulls, n, constant, first, sel);
+      return;
+    default:
+      sel->clear();
+      first = false;
+      return;
+  }
+}
+
+}  // namespace
+
+FullScanIterator::LSTableSliceFilterResult FullScanIterator::FilterLSTableSlice(
+    uint32_t r0, size_t slice_len, std::vector<uint32_t>* out_sel) noexcept {
+  out_sel->clear();
+  if (slice_len == 0) {
+    return LSTableSliceFilterResult::kSelection;
+  }
+  const size_t slice_end = static_cast<size_t>(r0) + slice_len;
+  const LSTableColumnBlock* const* const lazy_cols = lstable_lazy_cols_.data();
+  const size_t lazy_count = lstable_lazy_cols_.size();
+  const auto resolve_any_col =
+      [lazy_cols,
+       lazy_count](slot_t col_idx) noexcept -> const LSTableColumnBlock* {
+    return col_idx < lazy_count ? lazy_cols[col_idx] : nullptr;
+  };
+  const auto resolve_int_col =
+      [&](slot_t col_idx) noexcept -> const LSTableColumnBlock* {
+    const LSTableColumnBlock* col = resolve_any_col(col_idx);
+    return (col != nullptr && IsLSTableIntFilterType(col->type)) ? col
+                                                                 : nullptr;
+  };
+
+  // Validate column spans and reserve output capacity before mutating any
+  // filter rejection/sampling counters so fallback never double-counts.
+  if (slice_len > kLSTableFilterChunk) {
+    return LSTableSliceFilterResult::kFallbackPerRow;
+  }
+  if ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
+      key_column_.has_value() &&
+      !CanBatchIntColumn(resolve_any_col(*key_column_), slice_end)) {
+    return LSTableSliceFilterResult::kFallbackPerRow;
+  }
+  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
+    if (!CanBatchIntColumn(resolve_any_col(filter.column), slice_end)) {
+      return LSTableSliceFilterResult::kFallbackPerRow;
+    }
+  }
+  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+    if (lstable_store_ != nullptr && !lstable_store_->HasColumn(vf.column)) {
+      continue;
+    }
+    const LSTableColumnBlock* col = resolve_any_col(vf.column);
+    if (col != nullptr && col->type == ValueType::kVarChar && col->has_null &&
+        col->Nulls().size() < slice_end) {
+      return LSTableSliceFilterResult::kFallbackPerRow;
+    }
+  }
+  if (peek_compares_ != nullptr) {
+    for (const IntegerPeekCompare& pred : *peek_compares_) {
+      if (!CanBatchIntColumn(resolve_any_col(pred.column), slice_end)) {
+        return LSTableSliceFilterResult::kFallbackPerRow;
+      }
+    }
+  }
+  if (out_sel->capacity() < slice_len) {
+    try {
+      const size_t grown =
+          std::min<size_t>(kLSTableFilterChunk, out_sel->capacity() * 2U);
+      out_sel->reserve(std::max<size_t>(slice_len, grown));
+    } catch (const std::bad_alloc&) {
+      return LSTableSliceFilterResult::kFallbackPerRow;
+    }
+  }
+
+  std::array<int64_t, kLSTableFilterChunk> tmp_ints;
+  bool first = true;
+  auto apply_int_rf = [&](slot_t col_idx, const RuntimeFilterGroup* grp,
+                          const std::unordered_set<int64_t>* kf,
+                          uint64_t* pending_rejected,
+                          bool count_invalid_or_null) noexcept -> bool {
+    const size_t before = first ? slice_len : out_sel->size();
+    if (before == 0) {
+      return false;
+    }
+    const LSTableColumnBlock* col = resolve_int_col(col_idx);
+    if (col == nullptr) {
+      if (count_invalid_or_null) {
+        *pending_rejected += before;
+      }
+      out_sel->clear();
+      first = false;
+      return false;
+    }
+    const uint8_t* nulls = col->has_null ? (col->Nulls().data() + r0) : nullptr;
+    if (grp != nullptr && grp->RejectsAll()) {
+      if (count_invalid_or_null || nulls == nullptr) {
+        *pending_rejected += before;
+      } else {
+        FilterSelIndices(slice_len, first, out_sel,
+                         [nulls](size_t r) noexcept { return nulls[r] == 0U; });
+        *pending_rejected += out_sel->size();
+      }
+      out_sel->clear();
+      first = false;
+      return false;
+    }
+    size_t non_null = before;
+    if (nulls != nullptr) {
+      FilterSelIndices(slice_len, first, out_sel,
+                       [nulls](size_t r) noexcept { return nulls[r] == 0U; });
+      non_null = out_sel->size();
+      if (count_invalid_or_null) {
+        *pending_rejected += before - non_null;
+      }
+      if (non_null == 0) {
+        return false;
+      }
+    }
+    if (grp != nullptr) {
+      const int64_t* keys =
+          grp->IsDynamicallyBypassed()
+              ? (col->int_cells.empty() ? tmp_ints.data()
+                                        : col->int_cells.data() + r0)
+              : LoadLSTableIntSlice(*col, r0, slice_len, first, *out_sel,
+                                    tmp_ints.data());
+      grp->FilterBatch(keys, nullptr, slice_len, first, out_sel);
+      first = false;
+      *pending_rejected += non_null - out_sel->size();
+    } else {
+      const int64_t* keys = LoadLSTableIntSlice(*col, r0, slice_len, first,
+                                                *out_sel, tmp_ints.data());
+      FilterSelIndices(
+          slice_len, first, out_sel,
+          [keys, kf](size_t r) noexcept { return kf->contains(keys[r]); });
+    }
+    return !out_sel->empty();
+  };
+
+  if ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
+      key_column_.has_value()) {
+    if (!apply_int_rf(*key_column_, runtime_filter_, key_filter_,
+                      &pending_rf_rejected_,
+                      /*count_invalid_or_null=*/false)) {
+      return LSTableSliceFilterResult::kSelection;
+    }
+  }
+  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
+    if (!apply_int_rf(filter.column, filter.group, nullptr,
+                      &filter.pending_rejected,
+                      /*count_invalid_or_null=*/true)) {
+      return LSTableSliceFilterResult::kSelection;
+    }
+  }
+  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+    if (lstable_store_ != nullptr && !lstable_store_->HasColumn(vf.column)) {
+      continue;
+    }
+    const size_t before = first ? slice_len : out_sel->size();
+    const LSTableColumnBlock* col = resolve_any_col(vf.column);
+    if (col == nullptr || col->type != ValueType::kVarChar ||
+        vf.group->RejectsAll()) {
+      vf.pending_rejected += before;
+      out_sel->clear();
+      return LSTableSliceFilterResult::kSelection;
+    }
+    const uint8_t* nulls = col->has_null ? (col->Nulls().data() + r0) : nullptr;
+    if (col->dict != nullptr && col->dict->active && col->is_const_code) {
+      if (vf.group->RejectString(col->dict->StringEntryAt(col->const_code))) {
+        vf.pending_rejected += before;
+        out_sel->clear();
+        return LSTableSliceFilterResult::kSelection;
+      }
+      if (nulls != nullptr) {
+        FilterSelIndices(slice_len, first, out_sel,
+                         [nulls](size_t r) noexcept { return nulls[r] == 0U; });
+        vf.pending_rejected += before - out_sel->size();
+        if (out_sel->empty()) {
+          return LSTableSliceFilterResult::kSelection;
+        }
+      }
+      continue;
+    }
+    if (col->dict != nullptr && col->dict->active &&
+        col->dict_codes.size() >= slice_end &&
+        col->dict->StringEntryCount() <= LSTableColumnDictionary::kMaxEntries &&
+        before > (col->dict->StringEntryCount() * 2U) + 8U) {
+      const size_t dsz = col->dict->StringEntryCount();
+      std::array<uint64_t, 4> allow_mask{};
+      for (size_t c = 0; c < dsz; ++c) {
+        if (!vf.group->RejectString(col->dict->StringEntryAt(c))) {
+          allow_mask[c >> 6U] |= (uint64_t{1} << (c & 63U));
+        }
+      }
+      if (!vf.group->RejectString(std::string_view{})) {
+        for (size_t c = dsz; c < 256U; ++c) {
+          allow_mask[c >> 6U] |= (uint64_t{1} << (c & 63U));
+        }
+      }
+      const uint8_t* __restrict codes = col->dict_codes.data() + r0;
+      if (nulls == nullptr) {
+        FilterSelIndices(
+            slice_len, first, out_sel, [codes, allow_mask](size_t r) noexcept {
+              const uint8_t c = codes[r];
+              return (allow_mask[c >> 6U] & (uint64_t{1} << (c & 63U))) != 0U;
+            });
+      } else {
+        FilterSelIndices(
+            slice_len, first, out_sel,
+            [codes, nulls, allow_mask](size_t r) noexcept {
+              if (nulls[r] != 0U) {
+                return false;
+              }
+              const uint8_t c = codes[r];
+              return (allow_mask[c >> 6U] & (uint64_t{1} << (c & 63U))) != 0U;
+            });
+      }
+    } else if (nulls == nullptr) {
+      FilterSelIndices(slice_len, first, out_sel,
+                       [col, grp = vf.group, r0](size_t r) noexcept {
+                         return !grp->RejectString(col->VarcharAt(r0 + r));
+                       });
+    } else {
+      FilterSelIndices(slice_len, first, out_sel,
+                       [col, nulls, grp = vf.group, r0](size_t r) noexcept {
+                         return nulls[r] == 0U &&
+                                !grp->RejectString(col->VarcharAt(r0 + r));
+                       });
+    }
+    vf.pending_rejected += before - out_sel->size();
+    if (out_sel->empty()) {
+      return LSTableSliceFilterResult::kSelection;
+    }
+  }
+  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+    if (lstable_store_ != nullptr &&
+        !std::ranges::all_of(cf.columns, [&](slot_t c) {
+          return lstable_store_->HasColumn(c);
+        })) {
+      continue;
+    }
+    const size_t before = first ? slice_len : out_sel->size();
+    const bool all_types_ok = std::ranges::all_of(cf.columns, [&](slot_t c) {
+      const LSTableColumnBlock* col = resolve_any_col(c);
+      return col != nullptr && (IsLSTableIntFilterType(col->type) ||
+                                col->type == ValueType::kVarChar);
+    });
+    if (!all_types_ok) {
+      cf.pending_rejected += before;
+      out_sel->clear();
+      return LSTableSliceFilterResult::kSelection;
+    }
+    uint64_t rejected = 0;
+    FilterSelIndices(slice_len, first, out_sel, [&](size_t r) noexcept {
+      bool oom_fail_open = false;
+      if (!FullScanInternal::EvalCompositeFilter(
+              cf, r0 + static_cast<uint32_t>(r), resolve_any_col,
+              composite_tuple_scratch_, &oom_fail_open) &&
+          !oom_fail_open) {
+        ++rejected;
+        return false;
+      }
+      return true;
+    });
+    cf.pending_rejected += rejected;
+    if (out_sel->empty()) {
+      return LSTableSliceFilterResult::kSelection;
+    }
+  }
+  if (peek_compares_ != nullptr) {
+    for (const IntegerPeekCompare& pred : *peek_compares_) {
+      const LSTableColumnBlock* col = resolve_int_col(pred.column);
+      if (col == nullptr) {
+        out_sel->clear();
+        return LSTableSliceFilterResult::kSelection;
+      }
+      if (!col->has_null && col->has_min_max && !col->is_unsigned &&
+          RangeAlwaysSatisfies(pred.op, col->min_int, col->max_int,
+                               pred.constant)) {
+        continue;
+      }
+      const uint8_t* nulls =
+          col->has_null ? (col->Nulls().data() + r0) : nullptr;
+      if (col->int_cells.empty() && col->for_width == 0) {
+        if (!MatchIntegerCompare(col->for_base, pred.op, pred.constant,
+                                 col->is_unsigned)) {
+          out_sel->clear();
+          return LSTableSliceFilterResult::kSelection;
+        }
+        if (nulls != nullptr) {
+          FilterSelIndices(
+              slice_len, first, out_sel,
+              [nulls](size_t r) noexcept { return nulls[r] == 0U; });
+          if (out_sel->empty()) {
+            return LSTableSliceFilterResult::kSelection;
+          }
+        }
+        continue;
+      }
+      const int64_t* keys = LoadLSTableIntSlice(*col, r0, slice_len, first,
+                                                *out_sel, tmp_ints.data());
+      if (col->is_unsigned) {
+        DispatchIntPeekOp<true>(pred.op, keys, nulls, slice_len, pred.constant,
+                                first, out_sel);
+      } else {
+        DispatchIntPeekOp<false>(pred.op, keys, nulls, slice_len, pred.constant,
+                                 first, out_sel);
+      }
+      if (out_sel->empty()) {
+        return LSTableSliceFilterResult::kSelection;
+      }
+    }
+  }
+  return first ? LSTableSliceFilterResult::kAllMatched
+               : LSTableSliceFilterResult::kSelection;
 }
 
 bool FullScanIterator::LSTableRowMatches(uint32_t row) const noexcept {
@@ -2300,6 +2785,19 @@ void FullScanIterator::SeekLSTableRow(bool force_zone_maps) {
     finish();
     return;
   }
+  if (force_zone_maps) {
+    ClearLSTableMatchCache();
+  } else if (lstable_match_block_idx_ != SIZE_MAX) {
+    const LSTablePageBlock* blk = CurrentLSTableBlock();
+    if (blk != nullptr && LSTableBlockIndex(blk) == lstable_match_block_idx_ &&
+        lstable_match_cursor_ < lstable_match_rows_.size() &&
+        lstable_match_rows_[lstable_match_cursor_] == lstable_row_cursor_) {
+      pos_ = RowPosition(blk->page_id, blk->SlotAt(lstable_row_cursor_));
+      lstable_row_materialized_ = false;
+      return;
+    }
+    ClearLSTableMatchCache();
+  }
   const size_t total_pages =
       pages_.has_value() ? pages_->size() : lstable_store_->blocks.size();
   while (lstable_page_cursor_ < total_pages) {
@@ -2324,16 +2822,62 @@ void FullScanIterator::SeekLSTableRow(bool force_zone_maps) {
       return;
     }
     if (lstable_row_cursor_ < blk->row_count) {
-      if (!ResolveLSTableFilterColumns(LSTableBlockIndex(blk))) {
+      const size_t bi = LSTableBlockIndex(blk);
+      if (!ResolveLSTableFilterColumns(bi)) {
         finish();
         return;
       }
-      for (; lstable_row_cursor_ < blk->row_count; ++lstable_row_cursor_) {
+      constexpr uint32_t kSeekLinearProbe = 32;
+      const uint32_t probe_end =
+          lstable_row_cursor_ +
+          std::min<uint32_t>(blk->row_count - lstable_row_cursor_,
+                             kSeekLinearProbe);
+      for (; lstable_row_cursor_ < probe_end; ++lstable_row_cursor_) {
         if (LSTableRowMatches(lstable_row_cursor_)) {
           pos_ = RowPosition(blk->page_id, blk->SlotAt(lstable_row_cursor_));
           lstable_row_materialized_ = false;
           return;
         }
+      }
+      while (lstable_row_cursor_ < blk->row_count) {
+        const uint32_t chunk_r0 = lstable_row_cursor_;
+        const size_t slice_len =
+            std::min<size_t>(blk->row_count - chunk_r0, kLSTableFilterChunk);
+        const LSTableSliceFilterResult res =
+            FilterLSTableSlice(chunk_r0, slice_len, &lstable_match_rows_);
+        if (res == LSTableSliceFilterResult::kFallbackPerRow) {
+          const uint32_t end_r = chunk_r0 + static_cast<uint32_t>(slice_len);
+          for (; lstable_row_cursor_ < end_r; ++lstable_row_cursor_) {
+            if (LSTableRowMatches(lstable_row_cursor_)) {
+              pos_ =
+                  RowPosition(blk->page_id, blk->SlotAt(lstable_row_cursor_));
+              lstable_row_materialized_ = false;
+              return;
+            }
+          }
+          continue;
+        }
+        if (res == LSTableSliceFilterResult::kAllMatched) {
+          pos_ = RowPosition(blk->page_id, blk->SlotAt(chunk_r0));
+          lstable_row_materialized_ = false;
+          return;
+        }
+        if (!lstable_match_rows_.empty()) {
+          if (chunk_r0 != 0) {
+            for (uint32_t& off : lstable_match_rows_) {
+              off += chunk_r0;
+            }
+          }
+          lstable_match_block_idx_ = bi;
+          lstable_match_scanned_end_ =
+              chunk_r0 + static_cast<uint32_t>(slice_len);
+          lstable_match_cursor_ = 0;
+          lstable_row_cursor_ = lstable_match_rows_[0];
+          pos_ = RowPosition(blk->page_id, blk->SlotAt(lstable_row_cursor_));
+          lstable_row_materialized_ = false;
+          return;
+        }
+        lstable_row_cursor_ = chunk_r0 + static_cast<uint32_t>(slice_len);
       }
     }
     ++lstable_page_cursor_;
@@ -2673,6 +3217,9 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
         }
         if (!gather(r0, rows)) return stop_decode(0, true);
         selection->applied = count != 0;
+        if (lstable_match_block_idx_ != SIZE_MAX) {
+          ClearLSTableMatchCache();
+        }
         lstable_row_cursor_ += static_cast<uint32_t>(consumed);
         advance_block_if_done(blk->row_count);
         continue;
@@ -2680,20 +3227,100 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
     }
     // Never append unfiltered rows to an already filtered batch.
     if (selection && selection->applied) break;
-    if (!blk->has_any_null && !batch->capture_positions && all) {
-      if (!ResolveLSTableColumns(bi, typed_keep_slots_) ||
-          !EmitColumnarSlice<true>(batch, count, r0, nullptr, take,
+    auto emit_dense_slice = [&](uint32_t start, size_t n) {
+      if (!ResolveLSTableColumns(bi, typed_keep_slots_)) return false;
+      if (blk->has_any_null) {
+        for (size_t i = 0; i < n; ++i) {
+          if (!emit_row(start + static_cast<uint32_t>(i))) return false;
+        }
+        return true;
+      }
+      if (!EmitColumnarSlice<true>(batch, count, start, nullptr, n,
                                    typed_keep_slots_, typed_varchar_slot_,
                                    resolve, &status_)) {
+        return false;
+      }
+      if (batch->capture_positions) {
+        for (size_t i = 0; i < n; ++i) {
+          batch->positions.emplace_back(
+              blk->page_id, blk->SlotAt(start + static_cast<uint32_t>(i)));
+        }
+      }
+      count += n;
+      return true;
+    };
+    if (all) {
+      if (lstable_match_block_idx_ != SIZE_MAX) {
+        ClearLSTableMatchCache();
+      }
+      if (!emit_dense_slice(r0, take)) {
         return stop_decode(0, true);
       }
-      count += take;
       lstable_row_cursor_ = static_cast<uint32_t>(r0 + take);
       advance_block_if_done(blk->row_count);
       continue;
     }
+    if (lstable_match_block_idx_ == bi && lstable_lazy_block_idx_ == bi &&
+        lstable_match_cursor_ < lstable_match_rows_.size() &&
+        lstable_match_rows_[lstable_match_cursor_] == lstable_row_cursor_) {
+      const size_t avail = lstable_match_rows_.size() - lstable_match_cursor_;
+      const size_t emit_n = std::min(avail, max_rows - count);
+      if (!gather(0, std::span(lstable_match_rows_)
+                         .subspan(lstable_match_cursor_, emit_n))) {
+        return stop_decode(0, true);
+      }
+      lstable_match_cursor_ += emit_n;
+      if (lstable_match_cursor_ < lstable_match_rows_.size()) {
+        lstable_row_cursor_ = lstable_match_rows_[lstable_match_cursor_];
+      } else {
+        lstable_row_cursor_ = lstable_match_scanned_end_;
+        ClearLSTableMatchCache();
+      }
+      advance_block_if_done(blk->row_count);
+      continue;
+    }
+    if (lstable_match_block_idx_ != SIZE_MAX) {
+      ClearLSTableMatchCache();
+    }
     if (!ResolveLSTableFilterColumns(bi)) {
       return stop_decode(0, true);
+    }
+    const size_t slice_len =
+        std::min<size_t>(blk->row_count - r0, kLSTableFilterChunk);
+    const LSTableSliceFilterResult filter_res =
+        FilterLSTableSlice(r0, slice_len, &lstable_match_rows_);
+    if (filter_res == LSTableSliceFilterResult::kAllMatched) {
+      const size_t emit_n = std::min(slice_len, max_rows - count);
+      if (!emit_dense_slice(r0, emit_n)) {
+        return stop_decode(0, true);
+      }
+      lstable_row_cursor_ = r0 + static_cast<uint32_t>(emit_n);
+      advance_block_if_done(blk->row_count);
+      continue;
+    }
+    if (filter_res == LSTableSliceFilterResult::kSelection) {
+      const size_t remaining = max_rows - count;
+      if (lstable_match_rows_.size() <= remaining) {
+        if (!gather(r0, lstable_match_rows_)) {
+          return stop_decode(0, true);
+        }
+        lstable_row_cursor_ = r0 + static_cast<uint32_t>(slice_len);
+      } else {
+        if (!gather(r0, std::span(lstable_match_rows_).first(remaining))) {
+          return stop_decode(0, true);
+        }
+        if (r0 != 0) {
+          for (size_t i = remaining; i < lstable_match_rows_.size(); ++i) {
+            lstable_match_rows_[i] += r0;
+          }
+        }
+        lstable_match_block_idx_ = bi;
+        lstable_match_scanned_end_ = r0 + static_cast<uint32_t>(slice_len);
+        lstable_match_cursor_ = remaining;
+        lstable_row_cursor_ = lstable_match_rows_[remaining];
+      }
+      advance_block_if_done(blk->row_count);
+      continue;
     }
     if (!blk->has_any_null && !batch->capture_positions) {
       std::array<uint32_t, 2048> match_rows{};

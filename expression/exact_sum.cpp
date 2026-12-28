@@ -120,6 +120,7 @@ struct ExactF64Sum::Wide {
 };
 
 static_assert(std::is_standard_layout_v<ExactF64Sum>);
+size_t ExactF64Sum::WideBufferBytes() noexcept { return sizeof(Wide); }
 ExactF64Sum::Storage::~Storage() { delete buffer; }
 ExactF64Sum::ExactF64Sum() noexcept = default;
 ExactF64Sum::~ExactF64Sum() = default;

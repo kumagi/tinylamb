@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -47,6 +48,7 @@
 #include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
+#include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
@@ -27539,6 +27541,1277 @@ TEST(JitTest, WideReduceStageSplitRestoresMissBufOnError) {
   EXPECT_EQ(
       AggStateLayout::LoadI64(state.data(), rlayout.fields[3].value_offset),
       static_cast<int64_t>(kN * 3));
+}
+
+TEST(JitTest, GroupedAggStageInlineLazyPromotionHighNdvAndMapping) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+
+  struct SumPool {
+    std::deque<ExactF64Sum> storage;
+    bool allow{true};
+    size_t limit{SIZE_MAX};
+    size_t calls{0};
+    bool return_null{false};
+  };
+  auto alloc_cb = [](void* ctx, size_t need,
+                     ExactF64Sum** out) noexcept -> bool {
+    auto* p = static_cast<SumPool*>(ctx);
+    ++p->calls;
+    if (!p->allow || p->storage.size() + need > p->limit) return false;
+    for (size_t i = 0; i < need; ++i) {
+      out[i] = p->return_null ? nullptr : &p->storage.emplace_back();
+    }
+    return true;
+  };
+
+  auto check_sum_slot = [](const AggStateLayout& layout, const uint8_t* state,
+                           size_t g, size_t a, bool expect_empty,
+                           int64_t expect_cnt, double expect_val,
+                           bool expect_neg_zero, bool expect_exact) {
+    const uint8_t* rec = state + g * layout.record_bytes;
+    const auto& f = layout.fields[a];
+    const int64_t cnt =
+        f.has_count ? AggStateLayout::LoadI64(rec, f.count_offset) : 0;
+    if (f.has_count) EXPECT_EQ(cnt, expect_cnt) << "g=" << g;
+    const bool is_empty =
+        f.has_tag ? (rec[f.tag_offset] & 0x0FU) == 0U
+                  : (f.has_count
+                         ? cnt == 0
+                         : !AggStateLayout::TestBit(
+                               rec, layout.non_empty_offset, f.non_empty_bit));
+    ASSERT_EQ(is_empty, expect_empty) << "g=" << g;
+    if (expect_empty) return;
+    const bool is_exact =
+        f.has_tag
+            ? (rec[f.tag_offset] & 0x0FU) == 5U
+            : AggStateLayout::TestBit(rec, layout.exact_offset, f.exact_bit);
+    EXPECT_EQ(is_exact, expect_exact) << "g=" << g;
+    double got = 0.0;
+    if (is_exact) {
+      const ExactF64Sum* ptr = nullptr;
+      std::memcpy(&ptr, rec + f.value_offset, sizeof(ptr));
+      ASSERT_NE(ptr, nullptr) << "g=" << g;
+      got = ptr->Round();
+    } else {
+      got = std::bit_cast<double>(AggStateLayout::LoadI64(rec, f.value_offset));
+    }
+    if (std::isnan(expect_val)) {
+      EXPECT_TRUE(std::isnan(got)) << "g=" << g << " got=" << got;
+    } else {
+      EXPECT_EQ(got, expect_val) << "g=" << g;
+      if (expect_val == 0.0) {
+        EXPECT_EQ(std::signbit(got), expect_neg_zero) << "g=" << g;
+      }
+    }
+  };
+
+  for (const bool polymorphic : {false, true}) {
+    for (const bool needs_count : {false, true}) {
+      for (const bool use_mapping : {false, true}) {
+        const std::array<JitGroupAggSpec, 1> specs{{
+            {.kind = Agg::kSumDouble,
+             .meta_kind_byte = 3,
+             .nullable = true,
+             .lazy_exact_f64 = true,
+             .needs_count = needs_count,
+             .polymorphic = polymorphic},
+        }};
+        const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+        ASSERT_TRUE(kern);
+        const AggStateLayout& layout = kern->AggLayout();
+
+        constexpr size_t kGroups = 320;
+        constexpr size_t kOffset = 5;
+        std::vector<uint32_t> gids;
+        std::vector<double> vals;
+        std::vector<bool> is_null;
+        auto push = [&](uint32_t g, double v, bool n = false) {
+          gids.push_back(g);
+          vals.push_back(v);
+          is_null.push_back(n);
+        };
+        // 0: all-NULL (stays empty).
+        push(0, 0.0, true);
+        push(0, 0.0, true);
+        // 1: singleton exact.
+        push(1, 3.25);
+        // 2: multi-row exact (powers of 2).
+        push(2, 1.0);
+        push(2, 2.0);
+        push(2, 4.0);
+        // 3: -0.0 + -0.0 -> -0.0 (stays inline).
+        push(3, -0.0);
+        push(3, -0.0);
+        // 4: -0.0 + +0.0 -> +0.0 (stays inline).
+        push(4, -0.0);
+        push(4, 0.0);
+        // 5: cancellation 1e16 + 1.0 + (-1e16) -> 1.0 (promotes on 2nd row).
+        push(5, 1e16);
+        push(5, 1.0);
+        push(5, -1e16);
+        // 6: NaN starting from empty.
+        push(6, std::numeric_limits<double>::quiet_NaN());
+        push(6, 5.0);
+        // 7: +Inf starting from inline double.
+        push(7, 2.0);
+        push(7, std::numeric_limits<double>::infinity());
+        // 8: -Inf then +Inf -> NaN.
+        push(8, -std::numeric_limits<double>::infinity());
+        push(8, std::numeric_limits<double>::infinity());
+        // 9: -0.0 then 0.1 then 0.2 (promotes on 3rd row).
+        push(9, -0.0);
+        push(9, 0.1);
+        push(9, 0.2);
+        // 10..319: interleaved fractional values (every group promotes).
+        for (uint32_t g = 10; g < kGroups; ++g) {
+          push(g, 12.34 + static_cast<double>(g % 7U));
+          if (g % 5U == 0U) push(g, 0.0, true);
+          push(g, 56.78 + static_cast<double>(g % 11U));
+        }
+
+        const size_t n = gids.size();
+        const size_t phys_len = n * 2U + kOffset + 3U;
+        std::vector<int64_t> col(phys_len, bits(999.0));
+        std::vector<uint64_t> null_bm((phys_len + 63U) / 64U, 0);
+        std::vector<uint32_t> mapping(kOffset + n, 0);
+        for (size_t i = 0; i < n; ++i) {
+          const size_t dst =
+              use_mapping ? (phys_len - 1U - i * 2U) : (kOffset + i);
+          mapping[kOffset + i] = static_cast<uint32_t>(dst);
+          col[dst] = bits(vals[i]);
+          if (is_null[i]) null_bm[dst >> 6U] |= uint64_t{1} << (dst & 63U);
+        }
+        const int64_t* vp[] = {col.data()};
+        const uint64_t* np[] = {null_bm.data()};
+
+        std::vector<uint8_t> state_no_cb(kGroups * layout.record_bytes, 0);
+        JitInt64Kernels::GroupedAggStageArgs args{};
+        args.gids = gids.data();
+        args.col_vals = vp;
+        args.col_nulls = np;
+        args.state_buf = state_no_cb.data();
+        args.mapping = use_mapping ? mapping.data() : nullptr;
+        args.offset = kOffset;
+        args.state_bytes = state_no_cb.size();
+        args.count = n;
+        EXPECT_LT(kern->RunGroupedAggStage(args), n);
+
+        std::vector<uint8_t> state(kGroups * layout.record_bytes, 0);
+        SumPool pool;
+        args.state_buf = state.data();
+        args.state_bytes = state.size();
+        args.alloc_exact_sums = alloc_cb;
+        args.alloc_exact_sums_ctx = &pool;
+
+        const size_t done = kern->RunGroupedAggStage(args);
+
+        ASSERT_EQ(done, n);
+        // Groups 5, 6, 7, 8, 9 plus 10..319 (310) = 315 promoted groups.
+        EXPECT_EQ(pool.storage.size(), 315U);
+        check_sum_slot(layout, state.data(), 0, 0, true, 0, 0.0, false, false);
+        check_sum_slot(layout, state.data(), 1, 0, false, 1, 3.25, false,
+                       false);
+        check_sum_slot(layout, state.data(), 2, 0, false, 3, 7.0, false, false);
+        check_sum_slot(layout, state.data(), 3, 0, false, 2, -0.0, true, false);
+        check_sum_slot(layout, state.data(), 4, 0, false, 2, 0.0, false, false);
+        check_sum_slot(layout, state.data(), 5, 0, false, 3, 1.0, false, true);
+        check_sum_slot(layout, state.data(), 6, 0, false, 2,
+                       std::numeric_limits<double>::quiet_NaN(), false, true);
+        check_sum_slot(layout, state.data(), 7, 0, false, 2,
+                       std::numeric_limits<double>::infinity(), false, true);
+        check_sum_slot(layout, state.data(), 8, 0, false, 2,
+                       std::numeric_limits<double>::quiet_NaN(), false, true);
+        ExactF64Sum ref9;
+        ref9.Add(-0.0);
+        ref9.Add(0.1);
+        ref9.Add(0.2);
+        check_sum_slot(layout, state.data(), 9, 0, false, 3, ref9.Round(),
+                       false, true);
+        for (uint32_t g = 10; g < kGroups; ++g) {
+          ExactF64Sum ref;
+          ref.Add(12.34 + static_cast<double>(g % 7U));
+          ref.Add(56.78 + static_cast<double>(g % 11U));
+          check_sum_slot(layout, state.data(), g, 0, false, 2, ref.Round(),
+                         false, true);
+        }
+      }
+    }
+  }
+
+  // Budget refusal stops atomically at the first denied promotion.
+  const std::array<JitGroupAggSpec, 2> rspecs{{
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .lazy_exact_f64 = true,
+       .needs_count = true,
+       .polymorphic = true},
+  }};
+  const auto rkern = JitInt64Kernels::CompileGroupedAggStage(rspecs);
+  ASSERT_TRUE(rkern);
+  const AggStateLayout& rlayout = rkern->AggLayout();
+  const uint32_t rgids[] = {0, 0, 1, 1};
+  const int64_t rvals[] = {bits(0.1), bits(0.2), bits(0.1), bits(0.2)};
+  const int64_t* rvp[] = {nullptr, rvals};
+  AggStateBuf rst(rlayout, 2);
+  SumPool rpool;
+  rpool.limit = 1;
+  JitInt64Kernels::GroupedAggStageArgs rargs{};
+  rargs.gids = rgids;
+  rargs.col_vals = rvp;
+  rargs.state_buf = rst.data();
+  rargs.state_bytes = 0;
+  rargs.count = 4;
+  rargs.alloc_exact_sums = alloc_cb;
+  rargs.alloc_exact_sums_ctx = &rpool;
+
+  EXPECT_EQ(rkern->RunGroupedAggStage(rargs), 3U);
+  EXPECT_EQ(rst.Count(0, 0), 2);
+  EXPECT_EQ(rst.Count(1, 0), 1);
+  EXPECT_DOUBLE_EQ(rst.F64(1, 1), 0.1);
+
+  // Allocator returning `true` with a nullptr entry also stops atomically.
+  {
+    AggStateBuf nst(rlayout, 1);
+    const uint32_t ngids[] = {0, 0};
+    const int64_t nvals[] = {bits(0.1), bits(0.2)};
+    const int64_t* nvp[] = {nullptr, nvals};
+    SumPool npool;
+    npool.return_null = true;
+    JitInt64Kernels::GroupedAggStageArgs nargs{};
+    nargs.gids = ngids;
+    nargs.col_vals = nvp;
+    nargs.state_buf = nst.data();
+    nargs.state_bytes = 0;
+    nargs.count = 2;
+    nargs.alloc_exact_sums = alloc_cb;
+    nargs.alloc_exact_sums_ctx = &npool;
+    EXPECT_EQ(rkern->RunGroupedAggStage(nargs), 1U);
+    EXPECT_EQ(npool.calls, 1U);
+    EXPECT_EQ(nst.Count(0, 0), 1);
+    EXPECT_DOUBLE_EQ(nst.F64(0, 1), 0.1);
+  }
+
+  // Wide ExactF64Sum OOM during promotion propagates SIZE_MAX.
+  {
+    auto& budget = ProcessMemoryBudget::Global();
+    QueryMemoryCoordinator coordinator(&budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(1U << 20));
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics, &grant);
+    QueryMemoryGrant::LocalBatchCache blocker(&grant, 0);
+    ASSERT_TRUE(blocker.Reserve(grant.GrantedBytes()));
+    const uint32_t ogids[] = {0, 0};
+    const int64_t ovals[] = {bits(1.0),
+                             bits(std::numeric_limits<double>::denorm_min())};
+    const int64_t* ovp[] = {nullptr, ovals};
+    AggStateBuf ost(rlayout, 1);
+    SumPool opool;
+    JitInt64Kernels::GroupedAggStageArgs oargs{};
+    oargs.gids = ogids;
+    oargs.col_vals = ovp;
+    oargs.state_buf = ost.data();
+    oargs.state_bytes = 0;
+    oargs.count = 2;
+    oargs.alloc_exact_sums = alloc_cb;
+    oargs.alloc_exact_sums_ctx = &opool;
+    EXPECT_EQ(rkern->RunGroupedAggStage(oargs), SIZE_MAX);
+    blocker.ReleaseAll();
+  }
+
+  // Polymorphic INT64 tag (1) bails cleanly without invoking allocator.
+  AggStateBuf pst(rlayout, 1);
+  pst.Group(0)[rlayout.fields[1].tag_offset] = 1U;
+  AggStateLayout::StoreI64(pst.Group(0), rlayout.fields[1].value_offset, 42);
+  const uint32_t pgids[] = {0};
+  const int64_t pvals[] = {bits(std::numeric_limits<double>::quiet_NaN())};
+  const int64_t* pvp[] = {nullptr, pvals};
+  SumPool ppool;
+  rargs.gids = pgids;
+  rargs.col_vals = pvp;
+  rargs.state_buf = pst.data();
+  rargs.count = 1;
+  rargs.alloc_exact_sums_ctx = &ppool;
+
+  EXPECT_EQ(rkern->RunGroupedAggStage(rargs), 0U);
+  EXPECT_EQ(ppool.calls, 0U);
+  EXPECT_EQ(pst.Group(0)[rlayout.fields[1].tag_offset], 1U);
+  EXPECT_EQ(
+      AggStateLayout::LoadI64(pst.Group(0), rlayout.fields[1].value_offset),
+      42);
+
+  // Tier D also promotes and completes the full batch in one call.
+  const ScopedEnvVar tier_d("TINYLAMB_JIT_TIER", "d");
+  const auto dkern = JitInt64Kernels::CompileGroupedAggStage(rspecs);
+  ASSERT_TRUE(dkern);
+  AggStateBuf dst(dkern->AggLayout(), 2);
+  SumPool dpool;
+  rargs.gids = rgids;
+  rargs.col_vals = rvp;
+  rargs.state_buf = dst.data();
+  rargs.count = 4;
+  rargs.alloc_exact_sums_ctx = &dpool;
+
+  EXPECT_EQ(dkern->RunGroupedAggStage(rargs), 4U);
+  EXPECT_EQ(dpool.storage.size(), 2U);
+}
+
+TEST(JitTest, GroupedAggStageInlineLazyPromotionSoaDenseAndWide) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+
+  struct SumPool {
+    std::deque<ExactF64Sum> storage;
+  };
+  auto alloc_cb = [](void* ctx, size_t need,
+                     ExactF64Sum** out) noexcept -> bool {
+    auto* p = static_cast<SumPool*>(ctx);
+    for (size_t i = 0; i < need; ++i) out[i] = &p->storage.emplace_back();
+    return true;
+  };
+
+  // 1. SoA (8 groups): promotes during 64-row probe without compiling `_inl`,
+  //    then runs full batch in 1 call and switches cleanly to K5b SoA.
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    IrDumpCapture dump;
+    const std::array<JitGroupAggSpec, 1> specs{{
+        {.kind = Agg::kSumDouble, .meta_kind_byte = 3, .lazy_exact_f64 = true},
+    }};
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& layout = kern->AggLayout();
+    constexpr size_t kG = 8;
+    constexpr size_t kN = 1024;
+    std::vector<uint32_t> gids(kN);
+    std::vector<int64_t> vals(kN);
+    std::array<ExactF64Sum, kG> refs{};
+    for (size_t i = 0; i < kN; ++i) {
+      gids[i] = static_cast<uint32_t>(i % kG);
+      const double v = 12.34 + static_cast<double>(i % 7U);
+      vals[i] = bits(v);
+      refs[i % kG].Add(v);
+    }
+    const int64_t* vp[] = {vals.data()};
+    std::vector<uint8_t> state(kG * layout.record_bytes, 0);
+    SumPool pool;
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.gids = gids.data();
+    args.col_vals = vp;
+    args.state_buf = state.data();
+    args.state_bytes = state.size();
+    args.count = kN;
+    args.alloc_exact_sums = alloc_cb;
+    args.alloc_exact_sums_ctx = &pool;
+
+    ASSERT_EQ(kern->RunGroupedAggStage(args), kN);
+    EXPECT_EQ(pool.storage.size(), kG);
+    for (const auto& ir : dump.ReadMatching("tinylamb_group_agg", ".ll")) {
+      EXPECT_EQ(ir.find("@tinylamb_group_agg_soa_inl("), std::string::npos);
+    }
+    for (size_t g = 0; g < kG; ++g) {
+      const uint8_t* rec = state.data() + g * layout.record_bytes;
+      const ExactF64Sum* ptr = nullptr;
+      std::memcpy(&ptr, rec + layout.fields[0].value_offset, sizeof(ptr));
+      ASSERT_NE(ptr, nullptr);
+      EXPECT_DOUBLE_EQ(ptr->Round(), refs[g].Round());
+    }
+  }
+
+  // 2. SoA `_inl` -> mid-batch promotion does not re-enter `_inl` on later
+  //    tiles; covers 3072 rows in 1 call.
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    const std::array<JitGroupAggSpec, 1> specs{{
+        {.kind = Agg::kSumDouble, .meta_kind_byte = 3, .lazy_exact_f64 = true},
+    }};
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& layout = kern->AggLayout();
+    constexpr size_t kG = 4;
+    constexpr size_t kN = 3072;
+    std::vector<uint32_t> gids(kN);
+    std::vector<int64_t> vals(kN, bits(1.0));
+    std::array<ExactF64Sum, kG> refs{};
+    vals[1050] = bits(0.1);
+    for (size_t i = 0; i < kN; ++i) {
+      gids[i] = static_cast<uint32_t>(i % kG);
+      refs[i % kG].Add(std::bit_cast<double>(vals[i]));
+    }
+    const int64_t* vp[] = {vals.data()};
+    std::vector<uint8_t> state(kG * layout.record_bytes, 0);
+    SumPool pool;
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.gids = gids.data();
+    args.col_vals = vp;
+    args.state_buf = state.data();
+    args.state_bytes = state.size();
+    args.count = kN;
+    args.alloc_exact_sums = alloc_cb;
+    args.alloc_exact_sums_ctx = &pool;
+
+    ASSERT_EQ(kern->RunGroupedAggStage(args), kN);
+    EXPECT_EQ(pool.storage.size(), 1U);
+    const uint32_t pg = static_cast<uint32_t>(1050U % kG);
+    const uint8_t* rec = state.data() + pg * layout.record_bytes;
+    const ExactF64Sum* ptr = nullptr;
+    std::memcpy(&ptr, rec + layout.fields[0].value_offset, sizeof(ptr));
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_DOUBLE_EQ(ptr->Round(), refs[pg].Round());
+
+    // Subsequent `any_mixed_lazy` batch > kSoaTileRows (2048) also finishes in
+    // 1 call.
+    std::vector<uint32_t> mgids(2048);
+    std::vector<int64_t> mvals(2048, bits(0.1));
+    for (size_t i = 0; i < 2048U; ++i) {
+      mgids[i] = static_cast<uint32_t>(i % kG);
+      refs[i % kG].Add(0.1);
+    }
+    const int64_t* mvp[] = {mvals.data()};
+    args.gids = mgids.data();
+    args.col_vals = mvp;
+    args.count = 2048U;
+    ASSERT_EQ(kern->RunGroupedAggStage(args), 2048U);
+    EXPECT_EQ(pool.storage.size(), kG);
+    for (size_t g = 0; g < kG; ++g) {
+      const uint8_t* grec = state.data() + g * layout.record_bytes;
+      const ExactF64Sum* gptr = nullptr;
+      std::memcpy(&gptr, grec + layout.fields[0].value_offset, sizeof(gptr));
+      ASSERT_NE(gptr, nullptr);
+      EXPECT_DOUBLE_EQ(gptr->Round(), refs[g].Round());
+    }
+  }
+
+  // 3. Narrow kDense with mapping, misses, and interleaved promotions.
+  {
+    const std::array<JitGroupAggSpec, 2> specs{{
+        {.kind = Agg::kCountStar, .needs_count = true},
+        {.kind = Agg::kSumDouble, .meta_kind_byte = 3, .lazy_exact_f64 = true},
+    }};
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& layout = kern->AggLayout();
+    const int64_t dkeys[] = {10, 99, 10, 11, 88, 11, 10};
+    const uint32_t dgids[] = {0, 1};
+    const uint32_t map[] = {0, 0, 1, 2, 3, 4, 5, 6};
+    const int64_t vals[] = {bits(0.1), bits(5.0), bits(0.2), bits(1e16),
+                            bits(9.0), bits(1.0), bits(0.3)};
+    const int64_t* vp[] = {nullptr, vals};
+    std::array<uint16_t, 8> miss{};
+    uint32_t miss_cnt = 0;
+    AggStateBuf st(layout, 2);
+    SumPool pool;
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.dense_keys = dkeys;
+    args.dense_gids = dgids;
+    args.dense_base = 10;
+    args.dense_span = 2;
+    args.miss_rows = miss.data();
+    args.miss_cap = static_cast<uint32_t>(miss.size());
+    args.miss_count = &miss_cnt;
+    args.col_vals = vp;
+    args.mapping = map;
+    args.offset = 1;
+    args.state_buf = st.data();
+    args.state_bytes = 2 * layout.record_bytes;
+    args.count = 7;
+    args.alloc_exact_sums = alloc_cb;
+    args.alloc_exact_sums_ctx = &pool;
+
+    ASSERT_EQ(kern->RunGroupedAggStage(args), 7U);
+    ASSERT_EQ(miss_cnt, 2U);
+    EXPECT_EQ(miss[0], 1U);
+    EXPECT_EQ(miss[1], 4U);
+    EXPECT_EQ(pool.storage.size(), 2U);
+    EXPECT_EQ(st.Count(0, 0), 3);
+    EXPECT_EQ(st.Count(1, 0), 2);
+  }
+
+  // 4. Wide tile_split_lazy (6 specs, 2 lazy SUM(DOUBLE)) promotes in place and
+  //    still stops on kMinDouble NaN.
+  {
+    const std::array<JitGroupAggSpec, 6> specs{{
+        {.kind = Agg::kCountStar, .needs_count = true},
+        {.kind = Agg::kSumDouble, .meta_kind_byte = 3, .lazy_exact_f64 = true},
+        {.kind = Agg::kSumDouble,
+         .meta_kind_byte = 3,
+         .lazy_exact_f64 = true,
+         .needs_count = true},
+        {.kind = Agg::kMinDouble, .meta_kind_byte = 3},
+        {.kind = Agg::kMaxDouble, .meta_kind_byte = 3},
+        {.kind = Agg::kSumInt64, .meta_kind_byte = 1},
+    }};
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& layout = kern->AggLayout();
+    const uint32_t gids[] = {0, 1, 0, 1, 0};
+    const int64_t s1[] = {bits(0.1), bits(1.0), bits(0.2), bits(2.0),
+                          bits(0.3)};
+    const int64_t s2[] = {bits(1e16), bits(0.1), bits(1.0), bits(0.2),
+                          bits(-1e16)};
+    const int64_t mn[] = {bits(5.0), bits(4.0), bits(3.0), bits(2.0),
+                          bits(1.0)};
+    const int64_t mx[] = {bits(1.0), bits(2.0), bits(3.0), bits(4.0),
+                          bits(5.0)};
+    const int64_t zi[] = {1, 2, 3, 4, 5};
+    const int64_t* vp[] = {nullptr, s1, s2, mn, mx, zi};
+    AggStateBuf st(layout, 2);
+    SumPool pool;
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.gids = gids;
+    args.col_vals = vp;
+    args.state_buf = st.data();
+    args.state_bytes = 0;
+    args.count = 5;
+    args.alloc_exact_sums = alloc_cb;
+    args.alloc_exact_sums_ctx = &pool;
+
+    ASSERT_EQ(kern->RunGroupedAggStage(args), 5U);
+    EXPECT_EQ(pool.storage.size(), 3U);  // g0.s1, g0.s2, g1.s2; g1.s1 exact
+    EXPECT_EQ(st.Count(0, 0), 3);
+    EXPECT_EQ(st.Count(1, 0), 2);
+    EXPECT_DOUBLE_EQ(st.F64(1, 1), 3.0);
+    const ExactF64Sum* g0_s2 = nullptr;
+    std::memcpy(&g0_s2, st.Group(0) + layout.fields[2].value_offset,
+                sizeof(g0_s2));
+    ASSERT_NE(g0_s2, nullptr);
+    EXPECT_DOUBLE_EQ(g0_s2->Round(), 1.0);
+
+    // kMinDouble NaN still bails atomically at the NaN row.
+    const uint32_t ngids[] = {1, 1};
+    const int64_t ns1[] = {bits(0.1), bits(0.2)};
+    const int64_t ns2[] = {bits(1.0), bits(1.0)};
+    const int64_t nmn[] = {bits(std::numeric_limits<double>::quiet_NaN()),
+                           bits(1.0)};
+    const int64_t nmx[] = {bits(1.0), bits(2.0)};
+    const int64_t nzi[] = {1, 2};
+    const int64_t* nvp[] = {nullptr, ns1, ns2, nmn, nmx, nzi};
+    args.gids = ngids;
+    args.col_vals = nvp;
+    args.count = 2;
+    const size_t pool_before = pool.storage.size();
+    EXPECT_EQ(kern->RunGroupedAggStage(args), 0U);
+    EXPECT_EQ(pool.storage.size(), pool_before);
+
+    // Wide kDense promotes in place without putting promotions in miss_rows.
+    const int64_t wdkeys[] = {10, 99, 10};
+    const uint32_t wdgids[] = {0};
+    const int64_t ws1[] = {bits(0.1), bits(5.0), bits(0.2)};
+    const int64_t ws2[] = {bits(1.0), bits(5.0), bits(2.0)};
+    const int64_t wmn[] = {bits(5.0), bits(5.0), bits(3.0)};
+    const int64_t wmx[] = {bits(1.0), bits(5.0), bits(4.0)};
+    const int64_t wzi[] = {1, 5, 2};
+    const int64_t* wvp[] = {nullptr, ws1, ws2, wmn, wmx, wzi};
+    std::array<uint16_t, 4> wmiss{};
+    uint32_t wmiss_cnt = 0;
+    AggStateBuf wst(layout, 1);
+    SumPool wpool;
+    JitInt64Kernels::GroupedAggStageArgs wdargs{};
+    wdargs.dense_keys = wdkeys;
+    wdargs.dense_gids = wdgids;
+    wdargs.dense_base = 10;
+    wdargs.dense_span = 1;
+    wdargs.miss_rows = wmiss.data();
+    wdargs.miss_cap = static_cast<uint32_t>(wmiss.size());
+    wdargs.miss_count = &wmiss_cnt;
+    wdargs.col_vals = wvp;
+    wdargs.state_buf = wst.data();
+    wdargs.state_bytes = 0;  // Bypass SoA so wide `kDense` runs.
+    wdargs.count = 3;
+    wdargs.alloc_exact_sums = alloc_cb;
+    wdargs.alloc_exact_sums_ctx = &wpool;
+    ASSERT_EQ(kern->RunGroupedAggStage(wdargs), 3U);
+    ASSERT_EQ(wmiss_cnt, 1U);
+    EXPECT_EQ(wmiss[0], 1U);
+    EXPECT_EQ(wpool.storage.size(), 1U);
+    EXPECT_EQ(wst.Count(0, 0), 2);
+  }
+
+  // 5. kSingle (`gids == nullptr`) hands off to `kGen` and completes in 1 call.
+  {
+    const std::array<JitGroupAggSpec, 1> specs{{
+        {.kind = Agg::kSumDouble, .meta_kind_byte = 3, .lazy_exact_f64 = true},
+    }};
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& layout = kern->AggLayout();
+    const int64_t vals[] = {bits(1e16), bits(1.0), bits(-1e16), bits(0.25)};
+    const int64_t* vp[] = {vals};
+    std::vector<uint8_t> state(layout.record_bytes, 0);
+    SumPool pool;
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.col_vals = vp;
+    args.state_buf = state.data();
+    args.state_bytes = state.size();
+    args.count = 4;
+    args.alloc_exact_sums = alloc_cb;
+    args.alloc_exact_sums_ctx = &pool;
+
+    ASSERT_EQ(kern->RunGroupedAggStage(args), 4U);
+    EXPECT_EQ(pool.storage.size(), 1U);
+    const ExactF64Sum* ptr = nullptr;
+    std::memcpy(&ptr, state.data() + layout.fields[0].value_offset,
+                sizeof(ptr));
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_DOUBLE_EQ(ptr->Round(), 1.25);
+  }
+}
+
+TEST(JitTest, LiteralStringEqCapInlinesShortImmAndHeaderedSlots) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using DK = LambScalar::DerivedKind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  const auto make_slice = [](const std::string& s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+  const auto push_imm_str = [](LambScalar& p, std::string_view sv) {
+    const auto off = static_cast<uint32_t>(p.imm_words.size());
+    const size_t nwords = (sv.size() + 7U) / 8U;
+    p.imm_words.resize(p.imm_words.size() + nwords, 0);
+    if (!sv.empty()) {
+      std::memcpy(p.imm_words.data() + off, sv.data(), sv.size());
+    }
+    const auto id = static_cast<uint32_t>(p.code.size());
+    p.code.push_back(
+        {kImm, off, static_cast<uint32_t>(sv.size()), {}, VT::kVarChar});
+    return id;
+  };
+  const auto make_slot_frame =
+      [](const LambScalar& prog,
+         std::span<const std::string_view> lits) -> std::vector<int64_t> {
+    const size_t header = lits.size() + static_cast<size_t>(prog.num_derived) *
+                                            LambScalar::kDerivedSlotWords;
+    size_t body_words = 0;
+    for (const auto sv : lits) body_words += 1U + (sv.size() + 7U) / 8U;
+    std::vector<int64_t> frame(header + body_words, 0);
+    size_t cur = header;
+    for (size_t i = 0; i < lits.size(); ++i) {
+      frame[i] = static_cast<int64_t>(cur);
+      frame[cur] = static_cast<int64_t>(lits[i].size());
+      if (!lits[i].empty()) {
+        std::memcpy(frame.data() + cur + 1U, lits[i].data(), lits[i].size());
+      }
+      cur += 1U + (lits[i].size() + 7U) / 8U;
+    }
+    EXPECT_TRUE(PopulateLambDerivedFrame(prog, frame));
+    return frame;
+  };
+
+  const std::string nul_a("a\0b", 3);
+  const std::string nul_b("a\0c", 3);
+  const std::string nul_med("123456789012\0x", 14);
+  const std::string nul_long("1234567890123456\0z", 18);
+  const std::string long_a = "12345678901234567";
+  const std::string long_b = "12345678901234568";
+  const std::vector<std::string> samples = {
+      "",
+      "a",
+      "Sunday",
+      "Monday",
+      "Tuesday",
+      "Wednesday",
+      "Thursday",
+      "Friday",
+      "Saturday",
+      "sunday",
+      "123456789012",
+      "1234567890123",
+      "1234567890123456",
+      long_a,
+      long_b,
+      nul_a,
+      nul_b,
+      nul_med,
+      nul_long,
+      "\x7f",
+      "\x80",
+      "\xff",
+      "caf\xC3\xA9",
+  };
+  constexpr size_t kRows = 72;
+  std::vector<std::string> storage(kRows);
+  std::vector<StringSlice> slices(kRows);
+  std::vector<uint32_t> sel(kRows);
+  std::array<uint64_t, 2> nulls{};
+  for (size_t r = 0; r < kRows; ++r) {
+    storage[r] = samples[r % samples.size()];
+    slices[r] = make_slice(storage[r]);
+    sel[r] = static_cast<uint32_t>(r);
+    if (r % 9U == 0U) nulls[r >> 6U] |= uint64_t{1} << (r & 63U);
+  }
+  const auto is_null_row = [&](size_t r) {
+    return ((nulls[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+  };
+
+  const Schema schema("t", {Column("s", VT::kVarChar)});
+  const auto eval_ast = [&](size_t r, Op op, std::string_view lit,
+                            bool lit_on_lhs) -> std::optional<int64_t> {
+    if (is_null_row(r)) return std::nullopt;
+    const Row row({Value(std::string(storage[r]))});
+    const Expression col = ColumnValueExp("s");
+    const Expression cst = ConstantValueExp(Value(std::string(lit)));
+    const Expression expr = lit_on_lhs ? BinaryExpressionExp(cst, op, col)
+                                       : BinaryExpressionExp(col, op, cst);
+    const Value v = expr->Evaluate(row, schema);
+    if (v.IsNull()) return std::nullopt;
+    return v.Truthy() ? 1 : 0;
+  };
+  const auto verify_outputs =
+      [&](const LambScalar& prog, const std::optional<JitInt64Kernels>& kernel,
+          const int64_t* lits,
+          std::span<const std::tuple<Op, std::string_view, bool>> specs,
+          const char* label) {
+        ASSERT_TRUE(kernel.has_value()) << label;
+        const LambScalar::Input in{slices.data(), nulls.data()};
+        const size_t nout = specs.size();
+        for (const uint32_t* sel_ptr :
+             std::array<const uint32_t*, 2>{sel.data(), nullptr}) {
+          std::vector<std::array<int64_t, kRows>> got(nout);
+          std::vector<std::array<int64_t, kRows>> ref(nout);
+          std::vector<std::array<uint64_t, 2>> got_n(nout);
+          std::vector<std::array<uint64_t, 2>> ref_n(nout);
+          std::vector<LambScalar::Output> ob(nout), rb(nout);
+          for (size_t o = 0; o < nout; ++o) {
+            got[o].fill(-1);
+            ref[o].fill(-1);
+            got_n[o].fill(0);
+            ref_n[o].fill(0);
+            ob[o] = {o == 0 ? &in : nullptr, o == 0 ? lits : nullptr,
+                     got[o].data(), got_n[o].data()};
+            rb[o] = {o == 0 ? &in : nullptr, o == 0 ? lits : nullptr,
+                     ref[o].data(), ref_n[o].data()};
+          }
+          const LambScalar* const projs[1] = {&prog};
+          ASSERT_EQ(kernel->RunStage(ob, sel_ptr, kRows), kRows) << label;
+          ASSERT_EQ(RunStageTierC0(projs, nullptr, rb, sel_ptr, 0, kRows,
+                                   nullptr, nullptr, nullptr, nullptr),
+                    kRows)
+              << label;
+          for (size_t o = 0; o < nout; ++o) {
+            const auto [op, lit, lit_lhs] = specs[o];
+            for (size_t r = 0; r < kRows; ++r) {
+              const bool gn = ((got_n[o][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+              const bool rn = ((ref_n[o][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+              const auto ast = eval_ast(r, op, lit, lit_lhs);
+              EXPECT_EQ(gn, !ast.has_value())
+                  << label << " o=" << o << " r=" << r;
+              EXPECT_EQ(gn, rn) << label << " o=" << o << " r=" << r;
+              if (ast.has_value()) {
+                EXPECT_EQ(got[o][r], *ast) << label << " o=" << o << " r=" << r;
+                EXPECT_EQ(got[o][r], ref[o][r])
+                    << label << " o=" << o << " r=" << r;
+              }
+            }
+          }
+        }
+      };
+
+  // 8 short/medium kImm equalities (empty, inline <=12B, embedded NUL, 13B,
+  // 16B, and symmetric lit = col) inline via EmitFixedLenBytesEq with zero
+  // TinylambCompareTextOrd calls and no EmitAffixMatch loops.
+  {
+    const std::array<std::tuple<Op, std::string_view, bool>, 8> specs{{
+        {Op::kEquals, "", false},
+        {Op::kEquals, "Sunday", false},
+        {Op::kNotEquals, "123456789012", false},
+        {Op::kEquals, "1234567890123", false},
+        {Op::kEquals, "1234567890123456", false},
+        {Op::kEquals, std::string_view("a\0b", 3), false},
+        {Op::kEquals, std::string_view("123456789012\0x", 14), true},
+        {Op::kNotEquals, "Wednesday", true},
+    }};
+    LambScalar prog;
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (const auto& [op, lit, lit_lhs] : specs) {
+      const uint32_t lid = push_imm_str(prog, lit);
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back(
+          {kBinary, lit_lhs ? lid : 0U, lit_lhs ? 0U : lid, op});
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_EQ(pres[0].find("TinylambCompareText"), std::string::npos);
+    EXPECT_NE(pres[0].find("flcmp"), std::string::npos);
+    EXPECT_EQ(pres[0].find("affix.w8"), std::string::npos);
+    verify_outputs(prog, kernel, nullptr, specs, "imm_short_8");
+
+    const ScopedTier tier_d(Tier::kTierD);
+    verify_outputs(prog, JitInt64Kernels::CompileStage(prog), nullptr, specs,
+                   "imm_short_8_tier_d");
+  }
+
+  // 8 kFrameSlot literals backed by kSliceHeader8 (including empty, inline,
+  // 13B/16B/17B out-of-line, and embedded NUL) inline via
+  // EmitStringSliceComparison on scalar path; also verify relocated frame copy.
+  {
+    const std::array<std::string_view, 8> lits = {
+        "",
+        "Sunday",
+        "123456789012",
+        "1234567890123",
+        "1234567890123456",
+        long_a,
+        std::string_view("a\0b", 3),
+        std::string_view("123456789012\0x", 14),
+    };
+    const std::array<std::tuple<Op, std::string_view, bool>, 8> specs{{
+        {Op::kEquals, lits[0], false},
+        {Op::kEquals, lits[1], false},
+        {Op::kNotEquals, lits[2], false},
+        {Op::kEquals, lits[3], false},
+        {Op::kEquals, lits[4], false},
+        {Op::kEquals, lits[5], false},
+        {Op::kEquals, lits[6], true},
+        {Op::kNotEquals, lits[7], true},
+    }};
+    LambScalar prog;
+    for (uint32_t i = 0; i < lits.size(); ++i) {
+      prog.code.push_back(
+          LambScalar::Inst::MakeDerived(DK::kSliceHeader8, i, i, VT::kVarChar));
+    }
+    const auto col_id = static_cast<uint32_t>(prog.code.size());
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (uint32_t i = 0; i < lits.size(); ++i) {
+      const auto slot_id = static_cast<uint32_t>(prog.code.size());
+      prog.code.push_back({kFrameSlot, i, i, {}, VT::kVarChar});
+      const auto [op, unused_lit, lit_lhs] = specs[i];
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back({kBinary, lit_lhs ? slot_id : col_id,
+                           lit_lhs ? col_id : slot_id, op});
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+    const std::vector<int64_t> frame = make_slot_frame(prog, lits);
+    const std::vector<int64_t> relocated(frame);
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_EQ(pres[0].find("TinylambCompareText"), std::string::npos);
+    EXPECT_NE(pres[0].find("slice.eq.head"), std::string::npos);
+    verify_outputs(prog, kernel, relocated.data(), specs, "slot_hdr_8");
+  }
+
+  // 7 isomorphic q2/q59-style weekday equality roots backed by kSliceHeader8.
+  {
+    const std::array<std::string_view, 7> days = {
+        "Sunday",   "Monday", "Tuesday",  "Wednesday",
+        "Thursday", "Friday", "Saturday",
+    };
+    const std::array<std::tuple<Op, std::string_view, bool>, 7> specs{{
+        {Op::kEquals, days[0], false},
+        {Op::kEquals, days[1], false},
+        {Op::kEquals, days[2], false},
+        {Op::kEquals, days[3], false},
+        {Op::kEquals, days[4], false},
+        {Op::kEquals, days[5], false},
+        {Op::kEquals, days[6], false},
+    }};
+    LambScalar prog;
+    for (uint32_t i = 0; i < days.size(); ++i) {
+      prog.code.push_back(
+          LambScalar::Inst::MakeDerived(DK::kSliceHeader8, i, i, VT::kVarChar));
+    }
+    const auto col_id = static_cast<uint32_t>(prog.code.size());
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (uint32_t i = 0; i < days.size(); ++i) {
+      const auto slot_id = static_cast<uint32_t>(prog.code.size());
+      prog.code.push_back({kFrameSlot, i, i, {}, VT::kVarChar});
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back({kBinary, col_id, slot_id, Op::kEquals});
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+    const std::vector<int64_t> frame = make_slot_frame(prog, days);
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_EQ(pres[0].find("TinylambCompareText"), std::string::npos);
+    EXPECT_NE(pres[0].find("slice.eq.head"), std::string::npos);
+    verify_outputs(prog, kernel, frame.data(), specs, "slot_hdr_days_7");
+  }
+
+  // 7 kImm kLong (>16B) equalities stay on TinylambCompareTextOrd (no 7x
+  // EmitAffixMatch loops).
+  {
+    const std::array<std::tuple<Op, std::string_view, bool>, 7> specs{{
+        {Op::kEquals, long_a, false},
+        {Op::kEquals, long_b, false},
+        {Op::kEquals, nul_long, false},
+        {Op::kNotEquals, long_a, false},
+        {Op::kEquals, "abcdefghijklmnopq", false},
+        {Op::kEquals, "abcdefghijklmnopqr", false},
+        {Op::kEquals, "abcdefghijklmnopqrs", true},
+    }};
+    LambScalar prog;
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (const auto& [op, lit, lit_lhs] : specs) {
+      const uint32_t lid = push_imm_str(prog, lit);
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back(
+          {kBinary, lit_lhs ? lid : 0U, lit_lhs ? 0U : lid, op});
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_FALSE(ExtractIrDeclare(pres[0], "TinylambCompareTextOrd").empty());
+    EXPECT_EQ(pres[0].find("affix.w8"), std::string::npos);
+    verify_outputs(prog, kernel, nullptr, specs, "imm_long_7");
+  }
+
+  // 17 short kImm equalities exceed kMaxInlineLitStrEqs (16) and fall back to
+  // TinylambCompareTextOrd.
+  {
+    std::vector<std::string> lits;
+    std::vector<std::tuple<Op, std::string_view, bool>> specs;
+    lits.reserve(17);
+    specs.reserve(17);
+    LambScalar prog;
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (size_t i = 0; i < 17U; ++i) {
+      lits.push_back("k" + std::to_string(i));
+      const uint32_t lid = push_imm_str(prog, lits.back());
+      prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+      prog.code.push_back({kBinary, 0U, lid, Op::kEquals});
+      specs.emplace_back(Op::kEquals, lits.back(), false);
+    }
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+
+    IrDumpCapture dump;
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+    const auto pres =
+        dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_FALSE(ExtractIrDeclare(pres[0], "TinylambCompareTextOrd").empty());
+    verify_outputs(prog, kernel, nullptr, specs, "imm_short_17_cap");
+  }
+
+  // 3 ordered literal comparisons (< / > / <=) remain capped at <= 2U and route
+  // to TinylambCompareTextOrd; mixing 4 short literal equalities with 3 ordered
+  // comparisons still inlines the equalities via flcmp.
+  {
+    const std::array<std::tuple<Op, std::string_view, bool>, 3> ord_specs{{
+        {Op::kLessThan, "Monday", false},
+        {Op::kGreaterThan, "\x80", false},
+        {Op::kLessThanEquals, std::string_view("a\0b", 3), false},
+    }};
+    LambScalar ord_prog;
+    ord_prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (const auto& [op, lit, lit_lhs] : ord_specs) {
+      const uint32_t lid = push_imm_str(ord_prog, lit);
+      ord_prog.outputs.push_back(static_cast<uint32_t>(ord_prog.code.size()));
+      ord_prog.code.push_back(
+          {kBinary, lit_lhs ? lid : 0U, lit_lhs ? 0U : lid, op});
+    }
+    ord_prog.SyncSlotCounts();
+    ASSERT_TRUE(ord_prog.Valid());
+
+    IrDumpCapture ord_dump;
+    auto ord_kernel = JitInt64Kernels::CompileStage(ord_prog);
+    ASSERT_TRUE(WarmStage(ord_kernel, /*variant=*/2));
+    const auto ord_pres =
+        ord_dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(ord_pres.size(), 1U);
+    EXPECT_FALSE(
+        ExtractIrDeclare(ord_pres[0], "TinylambCompareTextOrd").empty());
+    EXPECT_EQ(ord_pres[0].find("slice.ord.pfx"), std::string::npos);
+    verify_outputs(ord_prog, ord_kernel, nullptr, ord_specs, "ord_lit_3");
+
+    const std::array<std::tuple<Op, std::string_view, bool>, 7> mix_specs{{
+        {Op::kEquals, "Sunday", false},
+        {Op::kNotEquals, "1234567890123", false},
+        {Op::kEquals, "", false},
+        {Op::kEquals, std::string_view("a\0b", 3), true},
+        {Op::kLessThan, "Monday", false},
+        {Op::kGreaterThan, "\x80", false},
+        {Op::kLessThanEquals, std::string_view("a\0b", 3), false},
+    }};
+    LambScalar mix_prog;
+    mix_prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    for (const auto& [op, lit, lit_lhs] : mix_specs) {
+      const uint32_t lid = push_imm_str(mix_prog, lit);
+      mix_prog.outputs.push_back(static_cast<uint32_t>(mix_prog.code.size()));
+      mix_prog.code.push_back(
+          {kBinary, lit_lhs ? lid : 0U, lit_lhs ? 0U : lid, op});
+    }
+    mix_prog.SyncSlotCounts();
+    ASSERT_TRUE(mix_prog.Valid());
+
+    IrDumpCapture mix_dump;
+    auto mix_kernel = JitInt64Kernels::CompileStage(mix_prog);
+    ASSERT_TRUE(WarmStage(mix_kernel, /*variant=*/2));
+    const auto mix_pres =
+        mix_dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+    ASSERT_EQ(mix_pres.size(), 1U);
+    EXPECT_FALSE(
+        ExtractIrDeclare(mix_pres[0], "TinylambCompareTextOrd").empty());
+    EXPECT_NE(mix_pres[0].find("flcmp"), std::string::npos);
+    verify_outputs(mix_prog, mix_kernel, nullptr, mix_specs, "mix_eq4_ord3");
+  }
+
+  // und:ci collated columns and literals stay off LambProjectionStage and
+  // preserve case-insensitive semantics and collation-conflict errors on AST.
+  {
+    const auto ci_id = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    Column ci_col("s", VT::kVarChar);
+    ci_col.SetCollation(ci_id);
+    const Schema ci_schema("t_ci", {ci_col});
+    const Expression ci_col_eq = BinaryExpressionExp(
+        ColumnValueExp("s"), Op::kEquals, ConstantValueExp(Value("SUNDAY")));
+    LambLiteralFrame lit_frame;
+    EXPECT_FALSE(LambProjectionStage::Match(0, ci_col_eq, ci_schema, &lit_frame)
+                     .has_value());
+    EXPECT_EQ(ci_col_eq->Evaluate(Row({Value("sunday").WithCollation(ci_id)}),
+                                  ci_schema),
+              Value(true));
+
+    const Expression ci_lit_eq = BinaryExpressionExp(
+        ColumnValueExp("s"), Op::kEquals,
+        ConstantValueExp(Value("SUNDAY").WithCollation(ci_id)));
+    EXPECT_FALSE(LambProjectionStage::Match(0, ci_lit_eq, schema, &lit_frame)
+                     .has_value());
+    EXPECT_EQ(ci_lit_eq->Evaluate(Row({Value("sunday")}), schema), Value(true));
+
+    const Expression conflict = BinaryExpressionExp(
+        ConstantValueExp(
+            Value("a").WithCollation(static_cast<uint8_t>(Collation::kBinary))),
+        Op::kEquals, ConstantValueExp(Value("A").WithCollation(ci_id)));
+    EXPECT_FALSE(conflict->TryEvaluate(Row({}), Schema("e", {})).HasValue());
+  }
+}
+
+TEST(JitTest, TinylambCompareTextOrdDirectByteSliceParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+
+  const auto make_slice = [](const std::string& s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+  const std::vector<std::string> vals = {
+      "",
+      "a",
+      std::string("\0", 1),
+      std::string("a\0", 2),
+      std::string("a\0a", 3),
+      std::string("a\0b", 3),
+      "a\x7f",
+      "a\x80",
+      "a\xff",
+      "123456789012",
+      "1234567890123",
+      "01234567890123456789_a",
+      std::string("01234567890123456789\0a", 22),
+      "01234567890123456789\xff",
+  };
+  constexpr std::array<Op, 6> kOps = {
+      Op::kEquals,         Op::kNotEquals,   Op::kLessThan,
+      Op::kLessThanEquals, Op::kGreaterThan, Op::kGreaterThanEquals,
+  };
+
+  std::vector<std::string> lhs_s;
+  std::vector<std::string> rhs_s;
+  for (const auto& a : vals) {
+    for (const auto& b : vals) {
+      lhs_s.push_back(a);
+      rhs_s.push_back(b);
+    }
+  }
+  const size_t nrows = lhs_s.size();
+  std::vector<StringSlice> lhs_sl(nrows);
+  std::vector<StringSlice> rhs_sl(nrows);
+  std::vector<uint32_t> sel(nrows);
+  for (size_t i = 0; i < nrows; ++i) {
+    lhs_sl[i] = make_slice(lhs_s[i]);
+    rhs_sl[i] = make_slice(rhs_s[i]);
+    sel[i] = static_cast<uint32_t>(i);
+  }
+  const size_t nwords = (nrows + 63U) / 64U;
+  std::vector<uint64_t> ln(nwords, 0);
+  std::vector<uint64_t> rn(nwords, 0);
+  ln[0] |= uint64_t{1} << 3U;
+  rn[0] |= uint64_t{1} << 5U;
+  ln[0] |= uint64_t{1} << 7U;
+  rn[0] |= uint64_t{1} << 7U;
+
+  // 6 column-vs-column relational ops (> 2U) route through
+  // TinylambCompareTextOrd (not TinylambCompareText).
+  const LambScalar prog({{kInput, 0, 0, {}, VT::kVarChar},
+                         {kInput, 1, 0, {}, VT::kVarChar},
+                         {kBinary, 0, 1, Op::kEquals, VT::kInt64},
+                         {kBinary, 0, 1, Op::kNotEquals, VT::kInt64},
+                         {kBinary, 0, 1, Op::kLessThan, VT::kInt64},
+                         {kBinary, 0, 1, Op::kLessThanEquals, VT::kInt64},
+                         {kBinary, 0, 1, Op::kGreaterThan, VT::kInt64},
+                         {kBinary, 0, 1, Op::kGreaterThanEquals, VT::kInt64}},
+                        {2, 3, 4, 5, 6, 7});
+  ASSERT_TRUE(prog.Valid());
+
+  IrDumpCapture dump;
+  auto kernel = JitInt64Kernels::CompileStage(prog);
+  ASSERT_TRUE(WarmStage(kernel, /*variant=*/2));
+  const auto pres = dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+
+  ASSERT_EQ(pres.size(), 1U);
+  EXPECT_FALSE(ExtractIrDeclare(pres[0], "TinylambCompareTextOrd").empty());
+  EXPECT_EQ(pres[0].find("@TinylambCompareText("), std::string::npos);
+
+  const LambScalar::Input in[2] = {{lhs_sl.data(), ln.data()},
+                                   {rhs_sl.data(), rn.data()}};
+  std::array<std::vector<int64_t>, 6> out;
+  std::array<std::vector<uint64_t>, 6> on;
+  std::array<LambScalar::Output, 6> binds{};
+  for (size_t o = 0; o < 6U; ++o) {
+    out[o].assign(nrows, -1);
+    on[o].assign(nwords, 0);
+    binds[o] = {o == 0 ? in : nullptr, nullptr, out[o].data(), on[o].data()};
+  }
+
+  ASSERT_EQ(kernel->RunStage(binds, sel.data(), nrows), nrows);
+
+  for (size_t r = 0; r < nrows; ++r) {
+    const bool is_n = (((ln[r >> 6U] | rn[r >> 6U]) >> (r & 63U)) & 1ULL) != 0;
+    for (size_t o = 0; o < 6U; ++o) {
+      const bool gn = ((on[o][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      EXPECT_EQ(gn, is_n) << "o=" << o << " r=" << r;
+      if (!is_n) {
+        const auto ref =
+            CompareUncollatedSlice(kOps[o], false, lhs_s[r], rhs_s[r]);
+        ASSERT_TRUE(ref.HasValue());
+        EXPECT_EQ(out[o][r], ref.Value().Truthy() ? 1 : 0)
+            << "o=" << o << " r=" << r;
+      }
+    }
+  }
+
+  // Exercise literal_mask bits 1, 2, 3 via 3+ kLong kImm equalities, plus
+  // LIKE (matching and invalid trailing backslash) via TinylambCompareText.
+  {
+    const auto push_imm_str = [](LambScalar& p, std::string_view sv) {
+      const auto off = static_cast<uint32_t>(p.imm_words.size());
+      const size_t nwords = (sv.size() + 7U) / 8U;
+      p.imm_words.resize(p.imm_words.size() + nwords, 0);
+      if (!sv.empty()) {
+        std::memcpy(p.imm_words.data() + off, sv.data(), sv.size());
+      }
+      const auto id = static_cast<uint32_t>(p.code.size());
+      p.code.push_back(
+          {kImm, off, static_cast<uint32_t>(sv.size()), {}, VT::kVarChar});
+      return id;
+    };
+    const std::string_view kLong1 = "01234567890123456789_a";
+    const std::string_view kLong2("01234567890123456789\0a", 22);
+    LambScalar mprog;
+    mprog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    const uint32_t l1 = push_imm_str(mprog, kLong1);
+    const uint32_t l2 = push_imm_str(mprog, kLong2);
+    mprog.outputs.push_back(static_cast<uint32_t>(mprog.code.size()));
+    mprog.code.push_back({kBinary, 0, l1, Op::kEquals});  // mask 2
+    mprog.outputs.push_back(static_cast<uint32_t>(mprog.code.size()));
+    mprog.code.push_back({kBinary, l2, 0, Op::kLessThan});  // mask 1
+    mprog.outputs.push_back(static_cast<uint32_t>(mprog.code.size()));
+    mprog.code.push_back({kBinary, l1, l2, Op::kGreaterThan});  // mask 3
+    mprog.SyncSlotCounts();
+    ASSERT_TRUE(mprog.Valid());
+
+    auto mk = JitInt64Kernels::CompileStage(mprog);
+    ASSERT_TRUE(WarmStage(mk, /*variant=*/2));
+    const LambScalar::Input min{lhs_sl.data(), nullptr};
+    std::array<std::vector<int64_t>, 3> mout;
+    std::array<std::vector<uint64_t>, 3> mon;
+    std::array<LambScalar::Output, 3> mbinds{};
+    for (size_t o = 0; o < 3U; ++o) {
+      mout[o].assign(nrows, -1);
+      mon[o].assign(nwords, 0);
+      mbinds[o] = {o == 0 ? &min : nullptr, nullptr, mout[o].data(),
+                   mon[o].data()};
+    }
+
+    ASSERT_EQ(mk->RunStage(mbinds, sel.data(), nrows), nrows);
+
+    for (size_t r = 0; r < nrows; ++r) {
+      EXPECT_EQ(mout[0][r], lhs_s[r] == kLong1 ? 1 : 0) << r;
+      EXPECT_EQ(mout[1][r], kLong2 < lhs_s[r] ? 1 : 0) << r;
+      EXPECT_EQ(mout[2][r], kLong1 > kLong2 ? 1 : 0) << r;
+    }
+
+    const LambScalar bad_like{{{kInput, 0, 0, {}, VT::kVarChar},
+                               {kInput, 1, 0, {}, VT::kVarChar},
+                               {kBinary, 0, 1, Op::kLike, VT::kInt64}}};
+    ASSERT_TRUE(bad_like.Valid());
+    IrDumpCapture ldump;
+    auto lk = JitInt64Kernels::CompileStage(bad_like);
+    ASSERT_TRUE(WarmStage(lk, /*variant=*/2));
+    const auto lpres =
+        ldump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll");
+    ASSERT_EQ(lpres.size(), 1U);
+    EXPECT_NE(lpres[0].find("@TinylambCompareText("), std::string::npos);
+
+    const std::string pat_ok = "a%";
+    const std::string pat_bad = "abc\\";
+    const StringSlice lrow = StringSlice::MakeInline("abc");
+    const StringSlice pok = StringSlice::MakeInline(pat_ok);
+    const StringSlice pbad = StringSlice::MakeInline(pat_bad);
+    int64_t lout = -1;
+    uint64_t lnull = 0;
+    const uint32_t lsel = 0;
+    const LambScalar::Input lin_ok[2] = {{&lrow, nullptr}, {&pok, nullptr}};
+    const LambScalar::Output lbind_ok{lin_ok, nullptr, &lout, &lnull};
+    ASSERT_EQ(lk->RunStage(std::span(&lbind_ok, 1), &lsel, 1), 1U);
+    EXPECT_EQ(lout, 1);
+    EXPECT_EQ(lnull, 0ULL);
+
+    const LambScalar::Input lin_bad[2] = {{&lrow, nullptr}, {&pbad, nullptr}};
+    const LambScalar::Output lbind_bad{lin_bad, nullptr, &lout, &lnull};
+    EXPECT_EQ(lk->RunStage(std::span(&lbind_bad, 1), &lsel, 1), UINT64_MAX);
+  }
 }
 
 }  // namespace tinylamb
