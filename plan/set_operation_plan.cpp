@@ -243,27 +243,73 @@ void MergeMultiColSummary(MultiColHllSummary* acc, const ColumnStats& cs) {
   }
   acc->non_null = plan_detail::SatAdd(acc->non_null, cs.NonNullCount());
   acc->null_count = plan_detail::SatAdd(acc->null_count, cs.NullCount());
+  const size_t sum_distinct = plan_detail::SatAdd(acc->distinct, cs.Distinct());
+  const size_t max_distinct = std::max(acc->distinct, cs.Distinct());
   if (cs.NonNullCount() > 0 && cs.Hll() != nullptr) {
     acc->owned_hll.Merge(*cs.Hll());
     acc->has_hll = true;
+    acc->distinct = std::min(sum_distinct,
+                             std::max(max_distinct, acc->owned_hll.Estimate()));
+  } else {
+    acc->distinct = sum_distinct;
   }
 }
 
-// Per-column HLL min-fraction bound for multi-column set operations.
+bool HasSingleColExactFd(const TableStatistics* stats, size_t ncols) {
+  if (stats == nullptr || ncols < 2 || stats->FunctionalDeps() == nullptr) {
+    return false;
+  }
+  const auto& fds = *stats->FunctionalDeps();
+  for (size_t det = 0; det < ncols; ++det) {
+    std::vector<uint8_t> covered(ncols, 0);
+    covered[det] = 1;
+    size_t covered_count = 1;
+    bool changed = true;
+    while (changed && covered_count < ncols) {
+      changed = false;
+      for (const auto& fd : fds) {
+        if (fd.degree < 1.0 || !fd.exact_full_scan ||
+            fd.determinant_cols.size() != 1 || fd.dependent_col >= ncols ||
+            covered[fd.dependent_col] != 0) {
+          continue;
+        }
+        const size_t src = fd.determinant_cols[0];
+        if (src < ncols && covered[src] != 0) {
+          covered[fd.dependent_col] = 1;
+          ++covered_count;
+          changed = true;
+        }
+      }
+    }
+    if (covered_count == ncols) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Per-column HLL overlap bound for multi-column set operations.
 // When `use_difference` is false (INTERSECT / INTERSECT ALL): bounds the
-// fraction of min(|lhs|, |rhs|) and skips incompatible/noisy/mixed-NULL
-// columns so min_frac stays conservatively high (toward 1.0).
+// fraction of min(|lhs|, |rhs|) with min_i(frac_i) and skips
+// incompatible/noisy/mixed-NULL columns so the bound stays conservatively high.
 // When `use_difference` is true (UNION / EXCEPT / EXCEPT ALL): uses
 // EstimateHllDifference(lhs, rhs) so dense disjoint sketches stay at 0%
-// overlap/removal instead of subtracting 0.5*SE noise, while dense identical
-// sketches still report ~99% overlap/removal; returns nullopt whenever any
-// column lacks sound evidence (incompatible, noisy, empty sketch on non-null
-// column, or mixed all-NULL vs NULL+non-NULL).
+// overlap/removal instead of subtracting 0.5*SE noise, and returns nullopt
+// whenever any column lacks sound evidence (incompatible, noisy, empty sketch
+// on non-null column, or mixed all-NULL vs NULL+non-NULL). For multi-column
+// subtraction without an exact single-column FD determinant on LHS, decays
+// from the marginal upper bound min_i(frac_i) to the independence product
+// (prod_i frac_i) * min(1, rhs_distinct / prod_i rhs_col_ndv) so disjoint
+// tuples sharing per-column domains (e.g. (n, n) vs (n, n%100+1)) cannot
+// collapse EXCEPT to 0 or UNION to one side.
 std::optional<double> EstimateMultiColOverlapFraction(
     std::span<const MultiColHllSummary> lhs,
     std::span<const MultiColHllSummary> rhs,
-    std::span<const uint8_t> col_compat, bool use_difference) {
+    std::span<const uint8_t> col_compat, bool use_difference,
+    bool lhs_has_single_col_fd = false, size_t rhs_distinct = 0) {
   double min_frac = 1.0;
+  double prod_frac = 1.0;
+  double prod_rhs_ndv = 1.0;
   for (size_t i = 0; i < lhs.size(); ++i) {
     if (col_compat[i] == 0) {
       if (use_difference) {
@@ -319,7 +365,23 @@ std::optional<double> EstimateMultiColOverlapFraction(
               std::min(col_frac, static_cast<double>(c0.non_null) / total_lhs);
         }
       }
+      if (!std::isfinite(col_frac)) {
+        return std::nullopt;
+      }
+      col_frac = std::clamp(col_frac, 0.0, 1.0);
+      if (col_frac == 0.0) {
+        return 0.0;
+      }
       min_frac = std::min(min_frac, col_frac);
+      prod_frac *= col_frac;
+      const double rhs_col_ndv =
+          std::max(1.0, static_cast<double>(c1.distinct) +
+                            (c1.null_count > 0 ? 1.0 : 0.0));
+      if (prod_rhs_ndv > 1e300 / rhs_col_ndv) {
+        prod_rhs_ndv = std::numeric_limits<double>::infinity();
+      } else {
+        prod_rhs_ndv *= rhs_col_ndv;
+      }
     } else {
       const auto inter_opt = EstimateHllIntersection(*h0, *h1);
       if (!inter_opt.has_value()) {
@@ -332,7 +394,19 @@ std::optional<double> EstimateMultiColOverlapFraction(
       min_frac = std::min(min_frac, (inter_ndv + shared_null) / denom);
     }
   }
-  return std::clamp(min_frac, 0.0, 1.0);
+  if (!use_difference || lhs.size() < 2 || lhs_has_single_col_fd) {
+    return std::clamp(min_frac, 0.0, 1.0);
+  }
+  double density_cap = 1.0;
+  if (rhs_distinct > 0) {
+    const double ratio = static_cast<double>(rhs_distinct) / prod_rhs_ndv;
+    density_cap = std::isfinite(ratio) ? std::clamp(ratio, 0.0, 1.0) : 0.0;
+  }
+  const double joint_frac = prod_frac * density_cap;
+  if (!std::isfinite(joint_frac)) {
+    return std::nullopt;
+  }
+  return std::clamp(std::min(min_frac, joint_frac), 0.0, 1.0);
 }
 
 std::optional<std::vector<uint8_t>> AllColumnsHllCompat(
@@ -581,7 +655,8 @@ size_t SetOperationPlan::EstimateOutputRows(
             continue;
           }
           const auto frac_opt = EstimateMultiColOverlapFraction(
-              cur, acc, *col_compat, /*use_difference=*/true);
+              cur, acc, *col_compat, /*use_difference=*/true,
+              HasSingleColExactFd(b.stats, ncols), cur_distinct);
           const size_t overlap =
               frac_opt.has_value()
                   ? std::min({cur_distinct, b_distinct,
@@ -751,7 +826,8 @@ size_t SetOperationPlan::EstimateOutputRows(
         return base;
       }
       const auto frac_opt = EstimateMultiColOverlapFraction(
-          lhs, rhs, *col_compat, /*use_difference=*/true);
+          lhs, rhs, *col_compat, /*use_difference=*/true,
+          HasSingleColExactFd(branches.front().stats, ncols), rhs_distinct_cap);
       if (frac_opt.has_value()) {
         const size_t lhs_distinct = BranchDistinctRows(branches.front());
         const size_t removed_keys = std::min(
