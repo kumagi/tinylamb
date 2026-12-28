@@ -695,6 +695,10 @@ class Memo {
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
   plan_ir::ColumnRegistry column_registry_;
+  // Owning canonical kAggregation group per case-folded unqualified synthetic
+  // aggregation alias in `column_registry_`; set to `kInvalidGroup` once two
+  // distinct groups claim the same bare alias so lookup stays ambiguous.
+  std::unordered_map<std::string, GroupId> synthetic_agg_alias_owner_;
   FlatHashMap<std::string, plan_ir::TableOccId> table_occ_by_rel_;
   plan_ir::RelBitSet aux_relation_bits_;
   std::vector<Expression> conjuncts_;

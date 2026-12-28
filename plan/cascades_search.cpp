@@ -3922,11 +3922,43 @@ void Memo::DeriveLogicalProperties(GroupId group) {
           (t.expression && IsCol(t.expression))) {
         continue;
       }
-      if (out_counts[AsciiToLower(t.name)] != 1 ||
+      const std::string low = AsciiToLower(t.name);
+      if (out_counts[low] != 1 ||
           NameShadowsTableColumn(table_schemas_, column_registry_, t.name)) {
         continue;
       }
-      if (column_registry_.FindColumn("", t.name).has_value()) {
+      if (auto owner_it = synthetic_agg_alias_owner_.find(low);
+          owner_it != synthetic_agg_alias_owner_.end()) {
+        if (owner_it->second == kInvalidGroup) {
+          continue;
+        }
+        const GroupId prev_owner = owner_it->second < groups_.size()
+                                       ? FindGroupCompress(owner_it->second)
+                                       : kInvalidGroup;
+        owner_it->second = prev_owner;
+        if (prev_owner == group) {
+          continue;
+        }
+        // A distinct kAggregation group claims the same bare alias: allocate a
+        // separate synthetic entry so ColumnRegistry transitions
+        // `bare_col_to_id_` to ambiguous (fail-closed) and invalidate the prior
+        // owner so it drops any stale synthetic ColumnId on next derivation.
+        owner_it->second = kInvalidGroup;
+        (void)column_registry_.RegisterSynthetic(
+            t.name, "",
+            InferAggOutputMeta(e, ti, t.name, *this, grp.relations));
+        if (prev_owner != kInvalidGroup) {
+          groups_[prev_owner].logical_properties_stale = true;
+          InvalidateLogicalPropertyDependents(prev_owner);
+        }
+        continue;
+      }
+      if (const auto existing = column_registry_.FindColumn("", t.name)) {
+        const auto* info = column_registry_.LookupColumn(*existing);
+        if (info != nullptr && !info->table_occ.Valid() &&
+            info->qualifier.empty()) {
+          synthetic_agg_alias_owner_.emplace(low, group);
+        }
         continue;
       }
       bool exists_synthetic = false;
@@ -3940,10 +3972,12 @@ void Memo::DeriveLogicalProperties(GroupId group) {
         }
       }
       if (exists_synthetic) {
+        synthetic_agg_alias_owner_.emplace(low, kInvalidGroup);
         continue;
       }
       (void)column_registry_.RegisterSynthetic(
           t.name, "", InferAggOutputMeta(e, ti, t.name, *this, grp.relations));
+      synthetic_agg_alias_owner_.emplace(low, group);
     }
   }
   LogicalProperties prev_props =

@@ -7714,4 +7714,125 @@ TEST(CascadesTest, AggregationAliasedKeyAndCteConsumerSchemaCollision) {
   EXPECT_TRUE(cjp.IsNotNull("c_join.only_t"));
 }
 
+TEST(CascadesTest, SyntheticAggAliasCollisionAcrossGroupsFailsClosed) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
+            Column("y", ValueType::kInt64), Column("s", ValueType::kVarChar),
+            ci_col});
+  const Expression sum_x = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression sum_y = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "y")));
+  const Expression min_ci = AggregateExpressionExp(
+      AggregationType::kMin, ColumnValueExp(ColumnName("t", "ci")));
+  const Expression max_s = AggregateExpressionExp(
+      AggregationType::kMax, ColumnValueExp(ColumnName("t", "s")));
+
+  // 1. Scalar agg + grouped agg sharing `__gw_agg_0`: distinct ColumnId is
+  // allocated, bare lookup becomes ambiguous, stale constant_column_ids bit is
+  // invalidated on the prior owner, and a 3rd group does not inflate the count.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId g_scalar = m.EnsureDerivedGroup({"t"}, "agg_scalar_gw");
+    ASSERT_TRUE(m.AddExpression(
+        g_scalar, LogicalExpression{
+                      .operation = LogicalOperator::kAggregation,
+                      .children = {gt},
+                      .target_list = {NamedExpression("__gw_agg_0", sum_x)}}));
+    const auto cid1 = m.Columns().FindColumn("", "__gw_agg_0");
+    ASSERT_TRUE(cid1.has_value());
+    EXPECT_TRUE(m.Get(g_scalar).logical_properties.constant_column_ids.Test(
+        cid1->value));
+    const size_t cnt_after_1 = m.Columns().ColumnCount();
+
+    const GroupId g_grp = m.EnsureDerivedGroup({"t"}, "agg_grp_gw");
+    ASSERT_TRUE(m.AddExpression(
+        g_grp,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gt},
+            .target_list = {
+                NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                NamedExpression("__gw_agg_0", sum_y)},
+            .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+    EXPECT_EQ(m.Columns().ColumnCount(), cnt_after_1 + 1);
+    EXPECT_FALSE(m.Columns().FindColumn("", "__gw_agg_0").has_value());
+    EXPECT_FALSE(
+        m.Get(g_grp).logical_properties.constant_column_ids.Test(cid1->value));
+
+    m.EnsureLogicalProperties(g_scalar);
+    EXPECT_FALSE(m.Get(g_scalar).logical_properties.constant_column_ids.Test(
+        cid1->value));
+
+    const GroupId g_third = m.EnsureDerivedGroup({"t"}, "agg_third_gw");
+    ASSERT_TRUE(m.AddExpression(
+        g_third, LogicalExpression{
+                     .operation = LogicalOperator::kAggregation,
+                     .children = {gt},
+                     .target_list = {NamedExpression("__gw_agg_0", sum_x)}}));
+    EXPECT_EQ(m.Columns().ColumnCount(), cnt_after_1 + 1);
+  }
+
+  // 2. Both derivation orders of und:ci vs binary `__gw_agg_0` fail closed.
+  for (const bool ci_first : {true, false}) {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const auto add_agg = [&](std::string_view tag, const Expression& expr) {
+      const GroupId g = m.EnsureDerivedGroup({"t"}, tag);
+      EXPECT_TRUE(m.AddExpression(
+          g, LogicalExpression{
+                 .operation = LogicalOperator::kAggregation,
+                 .children = {gt},
+                 .target_list = {
+                     NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                     NamedExpression("__gw_agg_0", expr)},
+                 .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+      return g;
+    };
+    const GroupId g1 =
+        ci_first ? add_agg("agg_ci_gw", min_ci) : add_agg("agg_bin_gw", max_s);
+    const auto first_cid = m.Columns().FindColumn("", "__gw_agg_0");
+    ASSERT_TRUE(first_cid.has_value()) << ci_first;
+    const GroupId g2 =
+        ci_first ? add_agg("agg_bin_gw", max_s) : add_agg("agg_ci_gw", min_ci);
+    (void)g1;
+    (void)g2;
+    EXPECT_FALSE(m.Columns().FindColumn("", "__gw_agg_0").has_value())
+        << ci_first;
+  }
+
+  // 3. Pre-registered synthetic (as from SyncMemoColumnRegistry) still detects
+  // collisions across distinct kAggregation groups.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const plan_ir::ColumnId pre =
+        m.MutableColumns().RegisterSynthetic("__gw_agg_0");
+    const size_t cnt_pre = m.Columns().ColumnCount();
+    const GroupId g1 = m.EnsureDerivedGroup({"t"}, "agg_pre_1");
+    ASSERT_TRUE(m.AddExpression(
+        g1, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {gt},
+                .target_list = {NamedExpression("__gw_agg_0", sum_x)}}));
+    EXPECT_EQ(m.Columns().ColumnCount(), cnt_pre);
+    EXPECT_EQ(m.Columns().FindColumn("", "__gw_agg_0"), pre);
+
+    const GroupId g2 = m.EnsureDerivedGroup({"t"}, "agg_pre_2");
+    ASSERT_TRUE(m.AddExpression(
+        g2, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {gt},
+                .target_list = {NamedExpression("__gw_agg_0", sum_y)}}));
+    EXPECT_EQ(m.Columns().ColumnCount(), cnt_pre + 1);
+    EXPECT_FALSE(m.Columns().FindColumn("", "__gw_agg_0").has_value());
+  }
+}
+
 }  // namespace tinylamb::cascades
