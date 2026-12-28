@@ -5518,23 +5518,172 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     return Err(SC::kInvalidArgument, "Unsupported join join shape");
   }
   if (kind == HighOp::kWindow) {
-    RETURN_IF_FAIL(lower.Input(out, output_slots));
+    const auto& window = *ins.Window();
+    vector<size_t> window_chain;
+    window_chain.push_back(id);
+    if (frame == nullptr && !ins.shared_cte &&
+        !ins.partition_chain.has_value() && ins.regions.empty() &&
+        ins.inputs.size() == 1 && ins.inputs[0].result == 0 &&
+        !window.ranking_limit.has_value() && !window.partition_ordered &&
+        window.spec != nullptr) {
+      auto is_single_use_in_program =
+          [&](size_t target, size_t expected_user) noexcept -> bool {
+        if (target >= code.size() || target == expected_user ||
+            target == high.Output().producer) {
+          return false;
+        }
+        size_t uses = 0;
+        for (size_t ui = 0; ui < code.size(); ++ui) {
+          const LambOp& u = code[ui];
+          for (const auto& edge : u.inputs) {
+            if (edge.producer == target) {
+              if (ui != expected_user || edge.result != 0 || ++uses > 1) {
+                return false;
+              }
+            }
+          }
+          for (const auto& reg : u.regions) {
+            if (reg.caller == target || reg.root == target) {
+              return false;
+            }
+          }
+        }
+        return uses == 1;
+      };
+      // Fuse adjacent single-use independent kWindow stages into one
+      // OocWindowSink (preserving W1 -> W2 output order) so distinct-partition
+      // sibling windows avoid redundant tuple-materialization passes and can
+      // share compatible sorts in OocWindowSink::TryFinalizeTupleWindow.
+      size_t cur_id = id;
+      while (true) {
+        const LambOp& cur = code[cur_id];
+        if (cur.inputs.size() != 1 || cur.inputs[0].result != 0) break;
+        const size_t prev_id = cur.inputs[0].producer;
+        if (!is_single_use_in_program(prev_id, cur_id)) break;
+        const LambOp& prev = code[prev_id];
+        if (prev.op != HighOp::kWindow || prev.shared_cte ||
+            prev.partition_chain.has_value() || !prev.regions.empty() ||
+            prev.inputs.size() != 1 || prev.inputs[0].result != 0 ||
+            prev.inputs[0].producer >= code.size()) {
+          break;
+        }
+        const auto* pw = prev.Window();
+        if (pw == nullptr || pw->spec == nullptr ||
+            pw->ranking_limit.has_value() || pw->partition_ordered ||
+            pw->ordered != window.ordered ||
+            pw->spec->spill_capable != window.spec->spill_capable ||
+            pw->spec->budget != window.spec->budget) {
+          break;
+        }
+        const Schema& base_schema = code[prev.inputs[0].producer].schema;
+        const size_t base_cols = base_schema.ColumnCount();
+        if (prev.schema.ColumnCount() != base_cols + pw->spec->outputs.size() ||
+            cur.schema.ColumnCount() !=
+                prev.schema.ColumnCount() +
+                    cur.Window()->spec->outputs.size()) {
+          break;
+        }
+        bool prefix_matches = true;
+        for (size_t c = 0; c < base_cols; ++c) {
+          const Column& pc = prev.schema.GetColumn(c);
+          const Column& bc = base_schema.GetColumn(c);
+          if (pc.Name() != bc.Name() || pc.Type() != bc.Type() ||
+              pc.IsUnsigned() != bc.IsUnsigned() ||
+              pc.GetCollation() != bc.GetCollation() ||
+              pc.IsBool() != bc.IsBool()) {
+            prefix_matches = false;
+            break;
+          }
+        }
+        if (!prefix_matches) break;
+        const auto& prev_req = prev.inputs[0].required;
+        const size_t prev_req_cnt = LambColumnDemand::Count(prev_req);
+        const bool prev_narrow = output_slots != nullptr && prev_req_cnt > 0 &&
+                                 prev_req_cnt != prev_req.size();
+        // Every window call above `prev` must resolve solely to the exact same
+        // slot in `base_schema` (never `prev`'s added window outputs or a
+        // shadowed column name), with no nested subqueries.
+        bool all_independent = true;
+        for (size_t wi_id : window_chain) {
+          for (const NamedExpression& ne :
+               code[wi_id].Window()->spec->outputs) {
+            if (ne.expression == nullptr ||
+                ne.expression->Type() != TypeTag::kWindowFunctionExp ||
+                ContainsQuery(ne.expression)) {
+              all_independent = false;
+              break;
+            }
+            for (const ColumnName& col : ne.expression->TouchedColumns()) {
+              const int base_off = base_schema.Offset(col);
+              const int prev_off = prev.schema.Offset(col);
+              if (base_off < 0 || static_cast<size_t>(base_off) >= base_cols ||
+                  prev_off != base_off ||
+                  (prev_narrow &&
+                   (static_cast<size_t>(base_off) >= prev_req.size() ||
+                    prev_req[static_cast<size_t>(base_off)] == 0))) {
+                all_independent = false;
+                break;
+              }
+            }
+            if (!all_independent) break;
+          }
+          if (!all_independent) break;
+        }
+        if (!all_independent) break;
+        bool prev_clean = true;
+        for (const NamedExpression& ne : pw->spec->outputs) {
+          if (ne.expression == nullptr ||
+              ne.expression->Type() != TypeTag::kWindowFunctionExp ||
+              ContainsQuery(ne.expression)) {
+            prev_clean = false;
+            break;
+          }
+        }
+        if (!prev_clean) break;
+        window_chain.push_back(prev_id);
+        cur_id = prev_id;
+      }
+      rg::reverse(window_chain);
+    }
+    const size_t base_win_id = window_chain.front();
+    const size_t base_in_cols =
+        code[code[base_win_id].inputs[0].producer].schema.ColumnCount();
+    if (window_chain.size() == 1) {
+      RETURN_IF_FAIL(lower.Input(out, output_slots));
+    } else {
+      LowerCtx base_lower = lower;
+      base_lower.consumer = &code[base_win_id];
+      RETURN_IF_FAIL(base_lower.Input(out, output_slots));
+    }
     const optional<vector<size_t>> in_layout =
         (output_slots && !output_slots->empty())
             ? optional<vector<size_t>>(*output_slots)
             : nullopt;
     const Schema window_in_schema = out->schema;
     if (output_slots && !output_slots->empty()) {
-      for (size_t i = input_schema().ColumnCount();
-           i < ins.schema.ColumnCount(); ++i)
+      for (size_t i = base_in_cols; i < ins.schema.ColumnCount(); ++i)
         output_slots->push_back(i);
     }
     const auto window_schema =
         output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
-    const auto& window = *ins.Window();
+    vector<NamedExpression> combined_outputs;
+    if (window_chain.size() > 1) {
+      size_t total_outs = 0;
+      for (size_t wi_id : window_chain) {
+        total_outs += code[wi_id].Window()->spec->outputs.size();
+      }
+      combined_outputs.reserve(total_outs);
+      for (size_t wi_id : window_chain) {
+        const auto& w_outs = code[wi_id].Window()->spec->outputs;
+        combined_outputs.insert(combined_outputs.end(), w_outs.begin(),
+                                w_outs.end());
+      }
+    }
     auto sink = MakeState<OocWindowSink>(
-        graph, out->schema, window_schema, window.spec->outputs, window.ordered,
-        window.spec->spill_capable, window.spec->budget,
+        graph, out->schema, window_schema,
+        window_chain.size() == 1 ? window.spec->outputs
+                                 : std::move(combined_outputs),
+        window.ordered, window.spec->spill_capable, window.spec->budget,
         window.partition_ordered);
     if (window.ranking_limit) {
       ConfigureState(*graph, sink,

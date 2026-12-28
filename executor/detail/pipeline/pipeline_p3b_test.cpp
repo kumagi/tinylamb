@@ -8341,5 +8341,132 @@ TEST(PipelineP3bTest, MultiGroupTupleWindowParityAndSortReuse) {
   }
 }
 
+TEST(PipelineP3bTest, PipelineLoweringFusesAdjacentIndependentWindows) {
+  const std::string prefix = "p3b_win_fuse_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  {
+    TransactionContext w = db->BeginContext();
+    auto r1 =
+        eng.Execute(w,
+                    "CREATE TABLE wf (id INT64, cat STRING, brand STRING, "
+                    "yr INT64, mo INT64, amt DOUBLE, cnt INT64);");
+    ASSERT_TRUE(r1.HasValue()) << eng.LastError();
+    (void)r1.Value().Collect();
+    std::string ins = "INSERT INTO wf VALUES ";
+    for (int i = 0; i < 600; ++i) {
+      if (i > 0) ins += ", ";
+      const std::string cat =
+          (i % 23 == 0) ? "NULL" : ("'cat_" + std::to_string(i % 5) + "'");
+      const std::string brand =
+          (i % 19 == 0) ? "NULL"
+                        : ("'brand_prefix_" + std::to_string(i % 7) + "'");
+      const int yr = 1998 + (i % 3);
+      const int mo = (i % 12) + 1;
+      const double amt = static_cast<double>((i * 13) % 100) * 0.5;
+      ins += "(" + std::to_string(i) + ", " + cat + ", " + brand + ", " +
+             std::to_string(yr) + ", " + std::to_string(mo) + ", " +
+             std::to_string(amt) + ", " + std::to_string(i % 11) + ")";
+    }
+    ins += ";";
+    auto r2 = eng.Execute(w, ins);
+    ASSERT_TRUE(r2.HasValue()) << eng.LastError();
+    (void)r2.Value().Collect();
+    ASSERT_EQ(w.PreCommit(), Status::kSuccess);
+  }
+
+  auto count_substr = [](const std::string& hay, const std::string& needle) {
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::string::npos) {
+      ++count;
+      pos += needle.size();
+    }
+    return count;
+  };
+  auto explain_pipeline = [&](const std::string& sql) {
+    TransactionContext ro = db->BeginContext();
+    std::string out;
+    auto res = eng.Execute(ro, "EXPLAIN (PIPELINE) " + sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+    if (res.HasValue()) {
+      for (const Row& row : res.Value().Collect()) {
+        out += std::string(row[0].value.varchar_value) + "\n";
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    }
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+    return out;
+  };
+
+  // q47-like 2-group distinct partition prefix fuses into one WindowExecutor.
+  const std::string q2 =
+      "SELECT id, "
+      "AVG(amt) OVER (PARTITION BY cat, brand, yr) AS a, "
+      "RANK() OVER (PARTITION BY cat, brand ORDER BY yr, mo) AS r "
+      "FROM wf ORDER BY id;";
+  const std::string plan2 = explain_pipeline(q2);
+  EXPECT_NE(plan2.find("WindowExecutor(outputs=2)"), std::string::npos)
+      << plan2;
+  EXPECT_EQ(count_substr(plan2, "(Window):"), 1U) << plan2;
+
+  // 3 distinct partitions fuse into a single WindowExecutor(outputs=3).
+  const std::string q3 =
+      "SELECT id, "
+      "SUM(cnt) OVER (PARTITION BY cat) AS s1, "
+      "SUM(cnt) OVER (PARTITION BY brand) AS s2, "
+      "ROW_NUMBER() OVER (PARTITION BY yr ORDER BY mo, id) AS rn3 "
+      "FROM wf ORDER BY id;";
+  const std::string plan3 = explain_pipeline(q3);
+  EXPECT_NE(plan3.find("WindowExecutor(outputs=3)"), std::string::npos)
+      << plan3;
+  EXPECT_EQ(count_substr(plan3, "(Window):"), 1U) << plan3;
+
+  // Dependent stacked window (reads outer window column from inner subquery)
+  // must stay unfused and match spilled execution.
+  const std::string q_dep =
+      "SELECT id, r1, "
+      "ROW_NUMBER() OVER (PARTITION BY cat ORDER BY r1 DESC, id ASC) AS r2 "
+      "FROM (SELECT id, cat, "
+      "      SUM(cnt) OVER (PARTITION BY brand) AS r1 FROM wf) sub "
+      "ORDER BY id;";
+  const std::string plan_dep = explain_pipeline(q_dep);
+  EXPECT_EQ(plan_dep.find("WindowExecutor(outputs=2)"), std::string::npos)
+      << plan_dep;
+
+  // Exact parity across resident JIT, C0, and forced-spill modes.
+  auto run_mode = [&](const std::string& sql, bool spill, bool no_jit) {
+    const TestKnobsGuard knobs(spill ? (64U << 10) : 0U, spill);
+    const ScopedEnvVar jit_env("TINYLAMB_DISABLE_STAGE_JIT",
+                               no_jit ? "1" : nullptr);
+    TransactionContext ro = db->BeginContext();
+    std::vector<Row> rows;
+    auto res = eng.Execute(ro, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+    if (res.HasValue()) {
+      rows = res.Value().Collect();
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+    return rows;
+  };
+  for (const std::string& sql : {q2, q3, q_dep}) {
+    const auto r_jit = run_mode(sql, false, false);
+    const auto r_c0 = run_mode(sql, false, true);
+    const auto r_spill = run_mode(sql, true, false);
+    ASSERT_EQ(r_jit.size(), 600U) << sql;
+    ASSERT_EQ(r_c0.size(), 600U) << sql;
+    ASSERT_EQ(r_spill.size(), 600U) << sql;
+    for (size_t i = 0; i < 600U; ++i) {
+      EXPECT_TRUE(pipeline_p3b_test::RowsApproxEqual(r_jit[i], r_spill[i]))
+          << sql << " row=" << i;
+      EXPECT_TRUE(pipeline_p3b_test::RowsApproxEqual(r_c0[i], r_spill[i]))
+          << sql << " row=" << i;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
