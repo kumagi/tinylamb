@@ -302,9 +302,13 @@ struct GuardedStageKernel {
   struct FrameGuardSpec {
     std::vector<SlotBound> bounds;
     std::vector<int64_t> frame_literals;
+    // Per-slot `Proven<bool>(true)` NOT NULL requirements supplied via
+    // `StageInputGuards::not_null` (1 = required non-null; 0 = unconstrained).
+    std::vector<uint8_t> not_null;
   };
   std::vector<SlotBound> bounds;
   std::vector<int64_t> frame_literals;
+  std::vector<uint8_t> not_null;
   JitInt64Kernels kernel;
 };
 
@@ -386,6 +390,13 @@ void TryBuildGuardedStage(const TileView& input,
                           const StageProgram* sp, bool is_selection,
                           bool compile_on_miss, const JitCompileSink& sink,
                           std::optional<GuardedStageKernel>* out);
+
+[[nodiscard]] bool GuardsSatisfyFrameGuardSpec(
+    const StageInputGuards& guards,
+    const GuardedStageKernel::FrameGuardSpec& spec);
+
+[[nodiscard]] bool BuildFrameGuardSpecFromGuards(
+    const StageInputGuards& guards, GuardedStageKernel::FrameGuardSpec* out);
 
 [[nodiscard]] bool CollectFrameInputGuards(
     const TileView& input, const LambProjectionStage::Bound& bound,

@@ -3096,11 +3096,16 @@ bool ZoneMapSatisfiesSlotBound(const ZoneMap* zm,
          zm->Maximum()->value.int_value <= sb.hi;
 }
 
+}  // namespace
+
 bool GuardsSatisfyFrameGuardSpec(
     const StageInputGuards& guards,
     const GuardedStageKernel::FrameGuardSpec& spec) {
-  if (!guards.not_null.empty() || !guards.bool_canonical.empty() ||
-      guards.zone_maps.size() != spec.bounds.size()) {
+  const size_t nslots = spec.bounds.size();
+  if (!guards.bool_canonical.empty() ||
+      (!guards.zone_maps.empty() && guards.zone_maps.size() != nslots) ||
+      (!guards.not_null.empty() && guards.not_null.size() != nslots) ||
+      (!spec.not_null.empty() && spec.not_null.size() != nslots)) {
     return false;
   }
   if (!spec.frame_literals.empty()) {
@@ -3110,9 +3115,24 @@ bool GuardsSatisfyFrameGuardSpec(
       return false;
     }
   }
-  for (size_t s = 0; s < spec.bounds.size(); ++s) {
+  for (size_t s = 0; s < nslots; ++s) {
+    const ZoneMap* zm =
+        s < guards.zone_maps.size() ? guards.zone_maps[s].value : nullptr;
+    const bool proven_nn =
+        s < guards.not_null.size() && guards.not_null[s].value;
+    if (proven_nn && zm != nullptr && zm->EnvelopeTrusted() &&
+        zm->NullCount() != 0) {
+      return false;
+    }
+    if (s < spec.not_null.size() && spec.not_null[s] != 0) {
+      const bool zm_nn =
+          zm != nullptr && zm->EnvelopeTrusted() && zm->NullCount() == 0;
+      if (!proven_nn && !zm_nn) {
+        return false;
+      }
+    }
     if (spec.bounds[s].active &&
-        !ZoneMapSatisfiesSlotBound(guards.zone_maps[s].value, spec.bounds[s])) {
+        !ZoneMapSatisfiesSlotBound(zm, spec.bounds[s])) {
       return false;
     }
   }
@@ -3121,13 +3141,31 @@ bool GuardsSatisfyFrameGuardSpec(
 
 bool BuildFrameGuardSpecFromGuards(const StageInputGuards& guards,
                                    GuardedStageKernel::FrameGuardSpec* out) {
-  if (!guards.not_null.empty() || !guards.bool_canonical.empty()) {
+  if (!out || !guards.bool_canonical.empty()) {
     return false;
   }
-  out->bounds.assign(guards.zone_maps.size(), {});
+  if (!guards.zone_maps.empty() && !guards.not_null.empty() &&
+      guards.zone_maps.size() != guards.not_null.size()) {
+    return false;
+  }
+  const size_t nslots =
+      std::max(guards.zone_maps.size(), guards.not_null.size());
+  out->bounds.assign(nslots, {});
+  out->not_null.assign(nslots, 0);
   out->frame_literals.assign(guards.frame_literals.begin(),
                              guards.frame_literals.end());
   bool any_active = false;
+  for (size_t s = 0; s < guards.not_null.size(); ++s) {
+    if (!guards.not_null[s].value) continue;
+    if (s < guards.zone_maps.size()) {
+      const ZoneMap* zm = guards.zone_maps[s].value;
+      if (zm != nullptr && zm->EnvelopeTrusted() && zm->NullCount() != 0) {
+        return false;
+      }
+    }
+    out->not_null[s] = 1;
+    any_active = true;
+  }
   for (size_t s = 0; s < guards.zone_maps.size(); ++s) {
     const ZoneMap* zm = guards.zone_maps[s].value;
     if (!zm || !zm->EnvelopeTrusted() || zm->ValueCount() == 0 ||
@@ -3161,8 +3199,11 @@ bool BuildFrameGuardSpecFromGuards(const StageInputGuards& guards,
   return any_active;
 }
 
+namespace {
+
 const ZoneMap* BuildWidenedZoneMapGuard(const ZoneMap* zm, ZoneMap* wz_out,
-                                        GuardedStageKernel::SlotBound* sb_out) {
+                                        GuardedStageKernel::SlotBound* sb_out,
+                                        bool preserve_no_null = false) {
   constexpr int64_t kSafeInt30 = int64_t{1} << 30;
   constexpr int64_t kSafeIntQuarter = std::numeric_limits<int64_t>::max() / 4;
   constexpr double kSafeDbl = 1e100;
@@ -3172,6 +3213,7 @@ const ZoneMap* BuildWidenedZoneMapGuard(const ZoneMap* zm, ZoneMap* wz_out,
     return nullptr;
   }
   const ValueType vt = zm->Minimum()->type;
+  const bool no_null = preserve_no_null && zm->NullCount() == 0;
   if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
       vt == ValueType::kTime) {
     if (zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned()) {
@@ -3198,18 +3240,21 @@ const ZoneMap* BuildWidenedZoneMapGuard(const ZoneMap* zm, ZoneMap* wz_out,
         hi = kSafeIntQuarter;
       }
     }
-    // Include a dummy null in the widened synthetic ZoneMap so stage_opt
-    // never latches `kNotNull` from tile 0 (kHot gets non-null directly
-    // from `in.nulls == nullptr`), avoiding guard misses on later tiles.
+    // Include a dummy null unless the caller requests `preserve_no_null`
+    // (when a ZoneMap already reports zero nulls and non-null actually unlocks
+    // a guarded fact), so range-only guards never spuriously miss on later
+    // nullable tiles.
     *wz_out = ZoneMap{};
-    wz_out->AddNulls(1);
+    if (!no_null) {
+      wz_out->AddNulls(1);
+    }
     if (vt == ValueType::kDate) {
       wz_out->AddDateRange(lo, hi, 1);
     } else {
       wz_out->AddIntRange(lo, hi, 1);
     }
     *sb_out = {
-        .type = vt, .lo = lo, .hi = hi, .no_null = false, .active = true};
+        .type = vt, .lo = lo, .hi = hi, .no_null = no_null, .active = true};
     return wz_out;
   }
   if (vt == ValueType::kDouble && !zm->HasNan() &&
@@ -3225,10 +3270,12 @@ const ZoneMap* BuildWidenedZoneMapGuard(const ZoneMap* zm, ZoneMap* wz_out,
       dhi = kSafeDbl;
     }
     *wz_out = ZoneMap{};
-    wz_out->AddNulls(1);
+    if (!no_null) {
+      wz_out->AddNulls(1);
+    }
     wz_out->AddDoubleRange(dlo, dhi, /*has_bounds=*/true, /*saw_nan=*/false, 1);
     *sb_out = {
-        .type = vt, .dlo = dlo, .dhi = dhi, .no_null = false, .active = true};
+        .type = vt, .dlo = dlo, .dhi = dhi, .no_null = no_null, .active = true};
     return wz_out;
   }
   return nullptr;
@@ -3334,9 +3381,12 @@ EncodedResolveResult ResolveEncodedStage(
         const StageInputGuards* active_guards =
             build_guards(&guards, &cand_spec, &active_spec);
         if (active_guards != nullptr && active_spec != nullptr &&
-            active_guards->not_null.empty() &&
             active_guards->bool_canonical.empty() &&
-            active_guards->zone_maps.size() == specs.size() &&
+            (active_guards->zone_maps.empty() ||
+             active_guards->zone_maps.size() == specs.size()) &&
+            (active_guards->not_null.empty() ||
+             active_guards->not_null.size() == specs.size()) &&
+            active_spec->bounds.size() == specs.size() &&
             GuardsSatisfyFrameGuardSpec(*active_guards, *active_spec)) {
           std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
           if (ctx != nullptr &&
@@ -3365,9 +3415,12 @@ EncodedResolveResult ResolveEncodedStage(
       const StageInputGuards* active_guards =
           build_guards(&guards, &cand_spec, &active_spec);
       if (active_guards != nullptr && active_spec != nullptr &&
-          active_guards->not_null.empty() &&
           active_guards->bool_canonical.empty() &&
-          active_guards->zone_maps.size() == specs.size() &&
+          (active_guards->zone_maps.empty() ||
+           active_guards->zone_maps.size() == specs.size()) &&
+          (active_guards->not_null.empty() ||
+           active_guards->not_null.size() == specs.size()) &&
+          active_spec->bounds.size() == specs.size() &&
           GuardsSatisfyFrameGuardSpec(*active_guards, *active_spec)) {
         if (auto cached = JitEncodedStage::Lookup(prog, bound_specs, is_filter,
                                                   active_guards);
@@ -8417,9 +8470,14 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
           }
           for (size_t k = 0; k < prog.num_inputs; ++k) {
             const auto& sb = spec.bounds[k];
-            if (!sb.active) continue;
             const auto& cb = *columns[predicate->input_columns[k]];
-            if (cb.type != sb.type || (sb.no_null && cb.has_null)) {
+            const bool need_nn = sb.no_null || (k < spec.not_null.size() &&
+                                                spec.not_null[k] != 0);
+            if (need_nn && cb.has_null) {
+              return false;
+            }
+            if (!sb.active) continue;
+            if (cb.type != sb.type) {
               return false;
             }
             if (sb.type == ValueType::kDouble) {
@@ -8445,54 +8503,77 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
                 GuardedStageKernel::FrameGuardSpec* out_spec_buf,
                 const GuardedStageKernel::FrameGuardSpec** out_spec)
             -> const StageInputGuards* {
-          enc_zm_storage.assign(prog.num_inputs, ZoneMap{});
-          enc_g_zms.assign(prog.num_inputs, Guard<const ZoneMap*>(nullptr));
-          out_spec_buf->bounds.assign(prog.num_inputs, {});
-          out_spec_buf->frame_literals.clear();
-          bool any_enc_zm = false;
-          for (size_t k = 0; k < prog.num_inputs; ++k) {
-            const auto& cb = *columns[predicate->input_columns[k]];
-            ZoneMap raw_zm;
-            if (!cb.is_unsigned && cb.has_min_max &&
-                (cb.type == ValueType::kInt64 || cb.type == ValueType::kDate ||
-                 cb.type == ValueType::kTime) &&
-                cb.min_int <= cb.max_int) {
-              if (cb.type == ValueType::kDate) {
-                raw_zm.AddDateRange(cb.min_int, cb.max_int, 1);
+          auto populate_packed = [&](bool preserve_no_null, bool* any_no_null) {
+            enc_zm_storage.assign(prog.num_inputs, ZoneMap{});
+            enc_g_zms.assign(prog.num_inputs, Guard<const ZoneMap*>(nullptr));
+            out_spec_buf->bounds.assign(prog.num_inputs, {});
+            out_spec_buf->not_null.clear();
+            out_spec_buf->frame_literals.clear();
+            bool any_enc_zm = false;
+            *any_no_null = false;
+            for (size_t k = 0; k < prog.num_inputs; ++k) {
+              const auto& cb = *columns[predicate->input_columns[k]];
+              ZoneMap raw_zm;
+              if (!cb.is_unsigned && cb.has_min_max &&
+                  (cb.type == ValueType::kInt64 ||
+                   cb.type == ValueType::kDate ||
+                   cb.type == ValueType::kTime) &&
+                  cb.min_int <= cb.max_int) {
+                if (cb.type == ValueType::kDate) {
+                  raw_zm.AddDateRange(cb.min_int, cb.max_int, 1);
+                } else {
+                  raw_zm.AddIntRange(cb.min_int, cb.max_int, 1);
+                }
+              } else if (cb.type == ValueType::kDouble &&
+                         cb.has_double_min_max && !cb.has_nan &&
+                         std::isfinite(cb.min_double) &&
+                         std::isfinite(cb.max_double) &&
+                         cb.min_double <= cb.max_double) {
+                raw_zm.AddDoubleRange(cb.min_double, cb.max_double,
+                                      /*has_bounds=*/true, /*saw_nan=*/false,
+                                      1);
               } else {
-                raw_zm.AddIntRange(cb.min_int, cb.max_int, 1);
+                continue;
               }
-            } else if (cb.type == ValueType::kDouble && cb.has_double_min_max &&
-                       !cb.has_nan && std::isfinite(cb.min_double) &&
-                       std::isfinite(cb.max_double) &&
-                       cb.min_double <= cb.max_double) {
-              raw_zm.AddDoubleRange(cb.min_double, cb.max_double,
-                                    /*has_bounds=*/true, /*saw_nan=*/false, 1);
-            } else {
-              continue;
+              if (cb.has_null) {
+                raw_zm.AddNulls(1);
+              } else {
+                *any_no_null = true;
+              }
+              if (const ZoneMap* wz = BuildWidenedZoneMapGuard(
+                      &raw_zm, &enc_zm_storage[k], &out_spec_buf->bounds[k],
+                      preserve_no_null)) {
+                enc_g_zms[k] = Guard<const ZoneMap*>(wz);
+                any_enc_zm = true;
+              }
             }
-            if (const ZoneMap* wz = BuildWidenedZoneMapGuard(
-                    &raw_zm, &enc_zm_storage[k], &out_spec_buf->bounds[k])) {
-              enc_g_zms[k] = Guard<const ZoneMap*>(wz);
-              any_enc_zm = true;
+            if (!any_enc_zm) return false;
+            const size_t nframe = std::min<size_t>(
+                predicate->cold.literals.words.size(), prog.num_frame_slots);
+            if (nframe > 0) {
+              out_spec_buf->frame_literals.assign(
+                  predicate->cold.literals.words.begin(),
+                  predicate->cold.literals.words.begin() +
+                      static_cast<std::ptrdiff_t>(nframe));
             }
-          }
-          if (!any_enc_zm) return nullptr;
-          const size_t nframe = std::min<size_t>(
-              predicate->cold.literals.words.size(), prog.num_frame_slots);
-          if (nframe > 0) {
-            out_spec_buf->frame_literals.assign(
-                predicate->cold.literals.words.begin(),
-                predicate->cold.literals.words.begin() +
-                    static_cast<std::ptrdiff_t>(nframe));
-          }
-          *out_guards = StageInputGuards{
-              .zone_maps = std::span(enc_g_zms).first(prog.num_inputs),
-              .frame_literals = out_spec_buf->frame_literals,
+            *out_guards = StageInputGuards{
+                .zone_maps = std::span(enc_g_zms).first(prog.num_inputs),
+                .frame_literals = out_spec_buf->frame_literals,
+            };
+            return true;
           };
+          bool any_no_null = false;
+          if (!populate_packed(/*preserve_no_null=*/false, &any_no_null)) {
+            return nullptr;
+          }
           if (!StageGuardUnlocksFact(prog, /*is_selection=*/true,
                                      *out_guards)) {
-            return nullptr;
+            if (!any_no_null ||
+                !populate_packed(/*preserve_no_null=*/true, &any_no_null) ||
+                !StageGuardUnlocksFact(prog, /*is_selection=*/true,
+                                       *out_guards)) {
+              return nullptr;
+            }
           }
           *out_spec = out_spec_buf;
           return out_guards;
@@ -14372,12 +14453,23 @@ bool BatchSatisfiesSlotBounds(
     const TileView& input, std::span<const size_t> slot_inputs,
     std::span<const int64_t> literals,
     std::span<const GuardedStageKernel::SlotBound> bounds,
-    std::span<const int64_t> expected_literals) {
-  if (bounds.size() != slot_inputs.size()) return false;
+    std::span<const int64_t> expected_literals,
+    std::span<const uint8_t> not_null) {
+  if (bounds.size() != slot_inputs.size() ||
+      (!not_null.empty() && not_null.size() != slot_inputs.size())) {
+    return false;
+  }
   if (!expected_literals.empty()) {
     if (literals.size() < expected_literals.size() ||
         !std::equal(expected_literals.begin(), expected_literals.end(),
                     literals.begin())) {
+      return false;
+    }
+  }
+  for (size_t s = 0; s < not_null.size(); ++s) {
+    if (not_null[s] == 0) continue;
+    const ZoneMap* zm = input.ZoneMapAt(slot_inputs[s]);
+    if (!zm || !zm->EnvelopeTrusted() || zm->NullCount() != 0) {
       return false;
     }
   }
@@ -14397,7 +14489,7 @@ bool BatchSatisfiesGuardedStage(const TileView& input,
                                 std::span<const int64_t> literals,
                                 const GuardedStageKernel& gs) {
   return BatchSatisfiesSlotBounds(input, slot_inputs, literals, gs.bounds,
-                                  gs.frame_literals);
+                                  gs.frame_literals, gs.not_null);
 }
 
 bool BatchSatisfiesFrameGuards(
@@ -14411,7 +14503,8 @@ bool BatchSatisfiesFrameGuards(
   }
   for (size_t fi = 0; fi < specs.size(); ++fi) {
     if (!BatchSatisfiesSlotBounds(input, frame_inputs[fi], frame_literals[fi],
-                                  specs[fi].bounds, specs[fi].frame_literals)) {
+                                  specs[fi].bounds, specs[fi].frame_literals,
+                                  specs[fi].not_null)) {
       return false;
     }
   }
@@ -14428,34 +14521,54 @@ bool CollectFrameInputGuards(const TileView& input,
                              bool* unlocks_fact_out) {
   *unlocks_fact_out = false;
   const size_t nslots = bound.stage.inputs.size();
-  zm_storage->clear();
-  zm_storage->resize(nslots);
-  g_zms->clear();
-  g_zms->reserve(nslots);
-  spec->bounds.assign(nslots, {});
-  spec->frame_literals.clear();
-  bool any_zm = false;
-  for (size_t s = 0; s < nslots; ++s) {
-    const ZoneMap* active_zm =
-        BuildWidenedZoneMapGuard(input.ZoneMapAt(bound.stage.inputs[s]),
-                                 &(*zm_storage)[s], &spec->bounds[s]);
-    if (active_zm != nullptr) any_zm = true;
-    g_zms->emplace_back(active_zm);
-  }
-  const size_t nframe = std::min<size_t>(bound.literals.words.size(),
-                                         bound.stage.program.num_frame_slots);
-  if (nframe > 0) {
-    spec->frame_literals.assign(
-        bound.literals.words.begin(),
-        bound.literals.words.begin() + static_cast<std::ptrdiff_t>(nframe));
-  }
-  *guard_out = StageInputGuards{
-      .zone_maps = *g_zms,
-      .frame_literals = spec->frame_literals,
+  auto populate = [&](bool preserve_no_null, bool* any_zm_out,
+                      bool* any_no_null_out) {
+    zm_storage->clear();
+    zm_storage->resize(nslots);
+    g_zms->clear();
+    g_zms->reserve(nslots);
+    spec->bounds.assign(nslots, {});
+    spec->not_null.clear();
+    spec->frame_literals.clear();
+    *any_zm_out = false;
+    *any_no_null_out = false;
+    for (size_t s = 0; s < nslots; ++s) {
+      const ZoneMap* raw_zm = input.ZoneMapAt(bound.stage.inputs[s]);
+      if (raw_zm != nullptr && raw_zm->EnvelopeTrusted() &&
+          raw_zm->NullCount() == 0) {
+        *any_no_null_out = true;
+      }
+      const ZoneMap* active_zm = BuildWidenedZoneMapGuard(
+          raw_zm, &(*zm_storage)[s], &spec->bounds[s], preserve_no_null);
+      if (active_zm != nullptr) *any_zm_out = true;
+      g_zms->emplace_back(active_zm);
+    }
+    const size_t nframe = std::min<size_t>(bound.literals.words.size(),
+                                           bound.stage.program.num_frame_slots);
+    if (nframe > 0) {
+      spec->frame_literals.assign(
+          bound.literals.words.begin(),
+          bound.literals.words.begin() + static_cast<std::ptrdiff_t>(nframe));
+    }
+    *guard_out = StageInputGuards{
+        .zone_maps = *g_zms,
+        .frame_literals = spec->frame_literals,
+    };
   };
+  bool any_zm = false;
+  bool any_no_null = false;
+  populate(/*preserve_no_null=*/false, &any_zm, &any_no_null);
   if (!any_zm) return false;
   *unlocks_fact_out =
       StageGuardUnlocksFact(bound.stage.program, is_selection, *guard_out);
+  if (!*unlocks_fact_out && any_no_null) {
+    populate(/*preserve_no_null=*/true, &any_zm, &any_no_null);
+    *unlocks_fact_out =
+        StageGuardUnlocksFact(bound.stage.program, is_selection, *guard_out);
+    if (!*unlocks_fact_out) {
+      populate(/*preserve_no_null=*/false, &any_zm, &any_no_null);
+    }
+  }
   return true;
 }
 
@@ -14491,7 +14604,7 @@ void TryBuildGuardedStage(const TileView& input,
     if (compile_on_miss) sink.RecordIfFresh(gk);
     out->emplace(GuardedStageKernel{std::move(spec.bounds),
                                     std::move(spec.frame_literals),
-                                    std::move(*gk)});
+                                    std::move(spec.not_null), std::move(*gk)});
   }
 }
 
@@ -14872,7 +14985,7 @@ bool TryBindEncodedStageInputs(
           return has_zm &&
                  BatchSatisfiesSlotBounds(input, filter.stage.inputs,
                                           filter.literals.words, spec.bounds,
-                                          spec.frame_literals);
+                                          spec.frame_literals, spec.not_null);
         },
         [&](StageInputGuards* out_guards,
             GuardedStageKernel::FrameGuardSpec* out_spec_buf,
@@ -15201,7 +15314,7 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
             return has_zm &&
                    BatchSatisfiesSlotBounds(input, filter.stage.inputs,
                                             filter.literals.words, spec.bounds,
-                                            spec.frame_literals);
+                                            spec.frame_literals, spec.not_null);
           },
           [&](StageInputGuards* out_guards,
               GuardedStageKernel::FrameGuardSpec* out_spec_buf,
@@ -16802,7 +16915,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                 return has_zm &&
                        BatchSatisfiesSlotBounds(
                            input, bitem.stage.inputs, bitem.literals.words,
-                           spec.bounds, spec.frame_literals);
+                           spec.bounds, spec.frame_literals, spec.not_null);
               },
               [&](StageInputGuards* out_guards,
                   GuardedStageKernel::FrameGuardSpec* out_spec_buf,
