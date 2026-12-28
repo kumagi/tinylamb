@@ -437,6 +437,7 @@ struct CompiledPlan {
     std::vector<Expression> column_name_expressions;
     std::vector<ValueType> column_types;
     std::vector<Column> columns;
+    bool is_literal_constant{false};
     // Immutable descriptor enabling session-scoped CeFeedbackCache recording on
     // compiled-plan replay without mutating the cached LambProgram or freezing
     // a stale LayoutGeneration (docs/ir/74-lambir.md §4.12).

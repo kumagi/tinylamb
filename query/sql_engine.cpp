@@ -10442,6 +10442,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       if (setop_audit.search_exact_only) {
         shape->bounded_search_sql = plan_cache_source_sql_;
       }
+      shape->is_literal_constant = last_query_is_literal_constant_;
       shape->column_names = result_column_names_;
       shape->column_types = result_column_types_;
       shape->columns = result_columns_;
@@ -12026,6 +12027,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       if (reuse == SearchReuse::kExact || bounded_cte) {
         shape->bounded_search_sql = plan_cache_source_sql_;
       }
+      shape->is_literal_constant = last_query_is_literal_constant_;
       shape->column_names = result_column_names_;
       shape->column_types = result_column_types_;
       shape->columns = result_columns_;
@@ -17893,6 +17895,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         if (reuse == SearchReuse::kExact) {
           shape->bounded_search_sql = plan_cache_source_sql_;
         }
+        shape->is_literal_constant = last_query_is_literal_constant_;
         shape->column_names = result_column_names_;
         if (allow_logical_param && !installed_slots.empty() &&
             logical_slotted_select.size() == sel.SelectList().size()) {
@@ -22020,6 +22023,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
       shape->bounded_search_sql = plan_cache_source_sql_;
     }
+    shape->is_literal_constant = last_query_is_literal_constant_;
     shape->column_names = result_column_names_;
     if (!exact_only_select_cache &&
         slotted_select.size() == sel.SelectList().size()) {
@@ -22518,6 +22522,8 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
             return nullopt;
           }
           last_statement_type_ = ST::kSelect;
+          last_query_is_literal_constant_ =
+              compiled->select_shape->is_literal_constant;
           result_column_names_ = compiled->select_shape->column_names;
           result_column_types_ = compiled->select_shape->column_types;
           result_columns_ = compiled->select_shape->columns;
