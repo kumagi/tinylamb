@@ -802,7 +802,7 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
                  size_t{slots[a].window_sum};
         },
         [&](size_t a) { return slots[a].window_sum; });
-    // Fold >=2 homogeneous single-aggregate K5b window chunks into a single
+    // Fold >=3 homogeneous single-aggregate K5b window chunks into a single
     // loop indexed by a constant `(agg_idx, slot_word_off)` table so wide
     // multi-SUM(DOUBLE) queries (e.g. 7x SUM in TPC-DS q2/q59) emit ONE
     // AVX/scalar K5b loop instead of N copies (7x lower compile latency and
@@ -834,7 +834,7 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
           b.LoadAt(pair_ptr, b.Or(pair_off, b.ConstI64(1)), SsaType::I64(), 8);
       const SsaValueId vals_arr =
           b.DescLoad(env.desc, 0U, SsaType::Ptr(env.dom_in));
-      const SsaValueId col_val =
+      SsaValueId col_val =
           b.LoadAt(vals_arr, a_idx, SsaType::Ptr(env.dom_in), 8);
       const SsaValueId col_null =
           has_nulls
@@ -844,13 +844,14 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
       const SsaValueId col_w0 =
           b.LoadAt(b.DescLoad(env.desc, 5U * 8U, SsaType::Ptr(env.dom_in)),
                    a_idx, SsaType::I64(), 8);
+      if (!has_nulls) col_val = b.Gep(col_val, offset, 8);
 
       const SsaValueId col_soa = b.Gep(soa_buf, s_off, 8);
       auto run_k5b_pass = [&](uint8_t width, SsaValueId begin, SsaValueId end,
                               const char* ptag) {
         auto lp =
             b.BeginLoop(SsaRegionKind::kLoopVec, ptag, begin, end, {}, width);
-        const SsaValueId row = b.Add(offset, lp.iv);
+        const SsaValueId row = has_nulls ? b.Add(offset, lp.iv) : lp.iv;
         const SsaValueId gid = b.LoadAt(gids, lp.iv, SsaType::U32(width), 4);
         const SsaValueId valid =
             has_nulls ? b.Not(b.LoadBit(col_null, row, width, true))
@@ -921,12 +922,12 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
         rem_chunks.push_back(chunk);
       }
     }
-    if (k5b_null_aggs.size() >= 2U) {
+    if (k5b_null_aggs.size() >= 3U) {
       emit_homog_k5b_loop(k5b_null_aggs, /*has_nulls=*/true, "soa.k5b.n");
     } else {
       for (const size_t a : k5b_null_aggs) rem_chunks.push_back({a});
     }
-    if (k5b_nn_aggs.size() >= 2U) {
+    if (k5b_nn_aggs.size() >= 3U) {
       emit_homog_k5b_loop(k5b_nn_aggs, /*has_nulls=*/false, "soa.k5b.d");
     } else {
       for (const size_t a : k5b_nn_aggs) rem_chunks.push_back({a});
@@ -1032,6 +1033,21 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
   }
   b.Return(env.count);
   return std::move(b).Finish();
+}
+
+// Computes overflow-safe `num_groups * stride_bytes` (saturating to
+// UINT64_MAX) from `GroupAggDesc::flags >> 2` in the caller's outer region.
+[[nodiscard]] SsaValueId EmitGroupAggWorkingSetBytesSsa(LambSsaBuilder& b,
+                                                        SsaValueId flags_val,
+                                                        uint64_t stride_bytes) {
+  if (stride_bytes == 0U) return b.ConstI64(0);
+  const SsaValueId num_groups = b.LShr(flags_val, b.ConstI64(2));
+  const SsaValueId max_groups = b.ConstI64(static_cast<int64_t>(
+      std::numeric_limits<uint64_t>::max() / stride_bytes));
+  const SsaValueId prod =
+      b.Mul(num_groups, b.ConstI64(static_cast<int64_t>(stride_bytes)));
+  const SsaValueId ovf = b.ICmp(SsaCmpPred::kUGt, num_groups, max_groups);
+  return b.Select(ovf, b.ConstI64(-1), prod);
 }
 
 // Longest lazy list whose per-row steps are emitted straight-line.
@@ -2127,9 +2143,15 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
   if (is_dense_mode) dense_word[1] = dense_key_word(1);
 
   const SsaValueId offset = b.DescLoad(desc, 4U * 8U, SsaType::I64());
-  const SsaValueId flags = ((is_entry && !row_atomic_lazy) || weighted)
-                               ? b.DescLoad(desc, 5U * 8U, SsaType::I64())
-                               : kInvalidSsaValue;
+  const SsaValueId flags =
+      ((is_entry && (!row_atomic_lazy || tile_split)) || weighted)
+          ? b.DescLoad(desc, 5U * 8U, SsaType::I64())
+          : kInvalidSsaValue;
+  const SsaValueId ws_bytes =
+      (tile_split && is_entry && flags != kInvalidSsaValue)
+          ? EmitGroupAggWorkingSetBytesSsa(
+                b, flags, static_cast<uint64_t>(layout.record_bytes))
+          : kInvalidSsaValue;
   const SsaValueId packed_runs =
       weighted
           ? b.ICmp(SsaCmpPred::kNe, b.And(flags, b.ConstI64(1)), b.ConstI64(0))
@@ -2229,6 +2251,11 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         const SsaValueId max_ok = b.Sub(b.ConstI64(kI64Max), count);
         auto clp = b.BeginLoop(SsaRegionKind::kLoopVec, "ga.chk", b.ConstI64(0),
                                count, std::array{b.ConstBool(false)}, 1);
+        if (ws_bytes != kInvalidSsaValue) {
+          b.Program().regions[clp.region].working_set_bytes_val = ws_bytes;
+          b.Program().regions[clp.region].l3_per_core_bytes =
+              kDefaultL3PerCoreBytes;
+        }
         const SsaAggRecord rec = record_of(load_row_gid(clp.iv));
         SsaValueId bad = clp.carried[0];
         for (const size_t a : checked_cnts) {
@@ -2513,6 +2540,11 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         }
         auto clp =
             b.BeginLoop(SsaRegionKind::kLoopVec, "ga.ck", begin, end, {}, 1);
+        if (ws_bytes != kInvalidSsaValue) {
+          b.Program().regions[clp.region].working_set_bytes_val = ws_bytes;
+          b.Program().regions[clp.region].l3_per_core_bytes =
+              kDefaultL3PerCoreBytes;
+        }
         const SsaValueId logical =
             row_atomic_lazy
                 ? clp.iv
@@ -3206,6 +3238,19 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileGroupedAggStage(
 #endif
 
 namespace {
+// Packs `(base_flags & 3)` together with `num_groups` (clamped to 62 bits) in
+// `GroupAggDesc::flags` bits [2, 64) for L26 runtime working-set dispatch.
+[[nodiscard]] uint64_t PackGroupAggFlags(uint64_t base_flags,
+                                         size_t state_bytes,
+                                         size_t record_bytes) noexcept {
+  constexpr uint64_t kMaxPackedGroups = (uint64_t{1} << 62U) - 1U;
+  const uint64_t num_groups =
+      record_bytes > 0U
+          ? std::min<uint64_t>(state_bytes / record_bytes, kMaxPackedGroups)
+          : 0ULL;
+  return (base_flags & 3ULL) | (num_groups << 2U);
+}
+
 struct SoaInspectResult {
   bool can_soa{true};
   bool any_mixed_lazy{false};
@@ -3866,6 +3911,8 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       const uint64_t pf_flag =
           args.state_bytes > TileSizingOptions::kDefaultL2PerCoreBytes ? 2ULL
                                                                        : 0ULL;
+      const uint64_t packed_flags =
+          PackGroupAggFlags(pf_flag, args.state_bytes, layout.record_bytes);
       size_t pos = 0;
       uint32_t total_miss = 0;
       while (pos < args.count) {
@@ -3932,7 +3979,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
               .weights = nullptr,
               // Kernels read `mapping[offset + i]` for the hit at `gids[i]`.
               .offset = U64(compact ? done_hits : args.offset + first),
-              .flags = pf_flag,
+              .flags = packed_flags,
               .col_scales = args.col_scales,
               .undo_buf = need_undo ? undo_buf.data() : nullptr,
               .fallback = fallback.data(),
@@ -4065,7 +4112,8 @@ size_t JitInt64Kernels::RunGroupedAggStage(
   const uint64_t pf_flag =
       args.state_bytes > TileSizingOptions::kDefaultL2PerCoreBytes ? 2ULL
                                                                    : 0ULL;
-  const uint64_t flags = U64(args.encoding) | pf_flag;
+  const uint64_t flags = PackGroupAggFlags(
+      U64(args.encoding) | pf_flag, args.state_bytes, layout.record_bytes);
   Impl::GroupAggVariant variant = Impl::GroupAggVariant::kExec;
   if (args.multiplicities != nullptr) {
     variant = Impl::GroupAggVariant::kWeighted;
