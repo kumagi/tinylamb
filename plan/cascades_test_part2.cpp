@@ -8016,4 +8016,77 @@ TEST(CascadesTest, OuterJoinBindsEqAndKeyToSideFdsFailClosed) {
       m.Get(g_dot_d).logical_properties.Determines({"s.ld.d"}, {"r.v"}));
 }
 
+TEST(CascadesTest, ExtractProvidedOrderAtomsTruncatesRenamedAggGroupKey) {
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema csc(
+      "c1", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+
+  Memo m;
+  m.SetTableSchemas({{"t", tsc}, {"c1", csc}});
+  (void)m.Build({"t", "c1"});
+  const GroupId gt = m.EnsureGroup({"t"});
+  const GroupId gc = m.EnsureGroup({"c1"});
+  const auto tk = m.ResolveColumnId(ColumnName("t", "k"));
+  const auto tx = m.ResolveColumnId(ColumnName("t", "x"));
+  const auto ck = m.ResolveColumnId(ColumnName("c1", "k"));
+  const auto cx = m.ResolveColumnId(ColumnName("c1", "x"));
+  ASSERT_TRUE(tk && tx && ck && cx);
+
+  const Plan leaf = std::make_shared<ValuesPlan>(tsc, std::vector<Row>{});
+  const auto make_sorted = [&](const std::string& first,
+                               const std::string& second) {
+    return std::make_shared<SortPlan>(
+        leaf, std::vector<SortKey>{
+                  SortKey{.expression = ColumnValueExp(ColumnName("t", first)),
+                          .ascending = true,
+                          .nulls_first = true},
+                  SortKey{.expression = ColumnValueExp(ColumnName("t", second)),
+                          .ascending = true,
+                          .nulls_first = true}});
+  };
+
+  // Swapped aliases `[t.x AS k, t.k AS x]` must truncate at index 0 so
+  // RelationRenamePlan cannot invert the ordering to `[c1.x, c1.k]`.
+  AggregatePayload swapped_payload;
+  swapped_payload.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName("t", "x"))),
+      NamedExpression("x", ColumnValueExp(ColumnName("t", "k")))};
+  const Plan swapped_agg = std::make_shared<StreamAggregatePlan>(
+      make_sorted("x", "k"), swapped_payload, /*order_proven_by_planner=*/true);
+  const Plan swapped_rn =
+      std::make_shared<RelationRenamePlan>(swapped_agg, "c1", "");
+  std::vector<OrderAtom> atoms;
+  EXPECT_FALSE(ExtractProvidedOrderAtoms(m, m.Get(gt), *swapped_agg, &atoms));
+  EXPECT_TRUE(atoms.empty());
+  EXPECT_FALSE(ExtractProvidedOrderAtoms(m, m.Get(gc), *swapped_rn, &atoms));
+  EXPECT_TRUE(atoms.empty());
+
+  // Partially renamed `[t.k AS k, t.x AS y]` keeps only the unrenamed prefix.
+  AggregatePayload partial_payload;
+  partial_payload.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+      NamedExpression("y", ColumnValueExp(ColumnName("t", "x")))};
+  const Plan partial_agg = std::make_shared<StreamAggregatePlan>(
+      make_sorted("k", "x"), partial_payload, /*order_proven_by_planner=*/true);
+  atoms.clear();
+  ASSERT_TRUE(ExtractProvidedOrderAtoms(m, m.Get(gt), *partial_agg, &atoms));
+  ASSERT_EQ(atoms.size(), 1U);
+  EXPECT_EQ(atoms[0].column, *tk);
+
+  // Case-only identity `[t.k AS K, t.x AS X]` preserves both keys and remaps.
+  AggregatePayload id_payload;
+  id_payload.group_keys = {
+      NamedExpression("K", ColumnValueExp(ColumnName("t", "k"))),
+      NamedExpression("X", ColumnValueExp(ColumnName("t", "x")))};
+  const Plan id_agg = std::make_shared<StreamAggregatePlan>(
+      make_sorted("k", "x"), id_payload, /*order_proven_by_planner=*/true);
+  const Plan id_rn = std::make_shared<RelationRenamePlan>(id_agg, "c1", "");
+  atoms.clear();
+  ASSERT_TRUE(ExtractProvidedOrderAtoms(m, m.Get(gc), *id_rn, &atoms));
+  ASSERT_EQ(atoms.size(), 2U);
+  EXPECT_EQ(atoms[0].column, *ck);
+  EXPECT_EQ(atoms[1].column, *cx);
+}
+
 }  // namespace tinylamb::cascades

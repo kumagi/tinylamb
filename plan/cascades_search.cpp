@@ -10249,8 +10249,18 @@ bool ExtractProvidedOrderAtoms(  // NOLINT(misc-no-recursion)
       }
       const auto& gks = agg.GroupKeys();
       for (size_t i = 0; i < gks.size(); ++i) {
-        if (!push_expr_atom(gks[i].expression, true, true,
-                            agg.OrderCollationAt(i))) {
+        const Collation coll = agg.OrderCollationAt(i);
+        const ExpressionBase* u =
+            coll != Collation::kNone
+                ? plan_detail::UnwrapCollateKey(gks[i].expression)
+                : gks[i].expression.get();
+        if (!gks[i].name.empty() && u != nullptr &&
+            u->Type() == TT::kColumnValue &&
+            !IdentifierEquals(gks[i].name,
+                              u->AsColumnValue().GetColumnName().name)) {
+          break;
+        }
+        if (!push_expr_atom(gks[i].expression, true, true, coll)) {
           break;
         }
       }
