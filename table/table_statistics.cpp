@@ -10402,6 +10402,17 @@ double EstimatePredicate(const TableStatistics& table,
       } else if (l.Unmeasured() || r.Unmeasured()) {
         const size_t known_ndv = l.Unmeasured() ? r.Distinct() : l.Distinct();
         eq_sel = both_nn / Dbl(std::max<size_t>(1, known_ndv));
+      } else if ((op == BinaryOperation::kEquals ||
+                  op == BinaryOperation::kNotEquals) &&
+                 rows > 0.0 && l.Type() == r.Type() &&
+                 l.IsJson() == r.IsJson() && SameStatsCollation(l, r)) {
+        const double l_fin =
+            std::max(0.0, Dbl(l.NonNullCount()) - EstimateNaNCount(l)) / rows;
+        const double r_fin =
+            std::max(0.0, Dbl(r.NonNullCount()) - EstimateNaNCount(r)) / rows;
+        const double both_fin = std::clamp(l_fin * r_fin, 0.0, both_nn);
+        const double matches = l.EstimateJoinMatches(r, /*null_safe=*/false);
+        eq_sel = std::clamp(matches / (rows * rows), 0.0, both_fin);
       } else {
         const size_t max_ndv = std::max(l.Distinct(), r.Distinct());
         eq_sel = max_ndv == 0 ? 0.0 : both_nn / Dbl(max_ndv);

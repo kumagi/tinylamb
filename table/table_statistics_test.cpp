@@ -2813,6 +2813,91 @@ TEST(TableStatisticsCeTest, ColLessThanColUsesHistogramAndMcvOverMinMax) {
   EXPECT_NEAR(p_fb, 0.5, 0.01);
 }
 
+TEST(TableStatisticsCeTest, ColEqualsAndNotEqualsUseHistogramAndMcvOverlap) {
+  const Schema sc("pairs", {Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64)});
+  const Expression a_eq_b = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kEquals, ColumnValueExp("b"));
+  const Expression a_ne_b = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kNotEquals, ColumnValueExp("b"));
+
+  // Disjoint domains with NULLs: a in [1,10] (80% nn), b in [100,110] (50% nn).
+  ColumnStats a_disj = ColumnStats::FromRawParts(
+      ValueType::kInt64, 800, 200, 10,
+      {{Value(int64_t{1}), Value(int64_t{10}), 800, 10, 80}},
+      {{Value(int64_t{1}), 80, false}}, {{Value(int64_t{10}), 80, false}}, {},
+      1.0);
+  ColumnStats b_disj = ColumnStats::FromRawParts(
+      ValueType::kInt64, 500, 500, 10,
+      {{Value(int64_t{100}), Value(int64_t{110}), 500, 10, 50}},
+      {{Value(int64_t{100}), 50, false}}, {{Value(int64_t{110}), 50, false}},
+      {}, 1.0);
+  TableStatistics ts_disj(sc);
+  ts_disj.Assign(1000, {a_disj, b_disj}, 1, true);
+  EXPECT_DOUBLE_EQ(ts_disj.EstimateSelectivity(sc, a_eq_b), 0.0);
+  EXPECT_NEAR(ts_disj.EstimateSelectivity(sc, a_ne_b), 0.4, 1e-9);
+
+  // Heavy overlapping MCV: 90% value 1, 10% uniform in [2, 100] (NDV 100).
+  ColumnStats skew = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 100,
+      {{Value(int64_t{2}), Value(int64_t{100}), 100, 99, 1}},
+      {{Value(int64_t{1}), 900, false}}, {{Value(int64_t{100}), 1, false}},
+      {{Value(int64_t{1}), 900, false}}, 0.0);
+  TableStatistics ts_skew(sc);
+  ts_skew.Assign(1000, {skew, skew}, 1, true);
+  EXPECT_GT(ts_skew.EstimateSelectivity(sc, a_eq_b), 0.80);
+  EXPECT_LT(ts_skew.EstimateSelectivity(sc, a_ne_b), 0.20);
+  EXPECT_NEAR(ts_skew.EstimateSelectivity(sc, a_eq_b) +
+                  ts_skew.EstimateSelectivity(sc, a_ne_b),
+              1.0, 1e-9);
+
+  // All-NaN DOUBLE columns: NaN = NaN is FALSE, NaN != NaN is TRUE.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Schema dsc("dpairs", {Column("x", ValueType::kDouble),
+                              Column("y", ValueType::kDouble)});
+  StreamingStatsCollector dc(dsc);
+  for (int i = 0; i < 100; ++i) {
+    dc.AddRow(Row({Value(nan), i < 50 ? Value(nan) : Value()}));
+  }
+  TableStatistics ts_nan(dsc);
+  ts_nan.Assign(100, dc.FinishStats(), 1, true);
+  EXPECT_DOUBLE_EQ(ts_nan.EstimateSelectivity(
+                       dsc, BinaryExpressionExp(ColumnValueExp("x"),
+                                                BinaryOperation::kEquals,
+                                                ColumnValueExp("y"))),
+                   0.0);
+  EXPECT_NEAR(ts_nan.EstimateSelectivity(
+                  dsc, BinaryExpressionExp(ColumnValueExp("x"),
+                                           BinaryOperation::kNotEquals,
+                                           ColumnValueExp("y"))),
+              0.5, 1e-9);
+
+  // Empty measured table stays 0.0 for both = and !=.
+  TableStatistics ts_empty(sc);
+  ts_empty.Assign(
+      0, {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)}, 1,
+      true);
+  EXPECT_DOUBLE_EQ(ts_empty.EstimateSelectivity(sc, a_eq_b), 0.0);
+  EXPECT_DOUBLE_EQ(ts_empty.EstimateSelectivity(sc, a_ne_b), 0.0);
+
+  // Mismatched collation falls back to 1 / max(ndv).
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema csc("cpairs", {Column("bin", ValueType::kVarChar), ci_col});
+  StreamingStatsCollector cc(csc);
+  for (int i = 0; i < 100; ++i) {
+    cc.AddRow(Row({Value("a"), Value("Z").WithCollation(static_cast<uint8_t>(
+                                   Collation::kCaseInsensitive))}));
+  }
+  TableStatistics ts_coll(csc);
+  ts_coll.Assign(100, cc.FinishStats(), 1, true);
+  EXPECT_DOUBLE_EQ(ts_coll.EstimateSelectivity(
+                       csc, BinaryExpressionExp(ColumnValueExp("bin"),
+                                                BinaryOperation::kEquals,
+                                                ColumnValueExp("ci"))),
+                   1.0);
+}
+
 TEST(TableStatisticsCeTest, ArrayLengthAndMembershipUseArrayColumnStats) {
   const Schema sc("docs", {Column("tags", ValueType::kArray)});
   ArrayColumnStats acs;
