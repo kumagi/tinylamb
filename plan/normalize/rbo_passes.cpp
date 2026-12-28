@@ -10421,14 +10421,92 @@ size_t SimplifyWindowsRec(const Memo& m,
     return rw;
   }
 
-  // logical_window_topk: Selection(rn <= K) over kWindow attaches ranking_limit
-  // for Cascades cost estimation, and pushes TopN(K) beneath unpartitioned
-  // ROW_NUMBER windows so IndexScan can early-stop.
-  if (node->expr.operation == LO::kSelection && rd::HasPred(node->expr) &&
-      node->kids[0]->expr.operation == LO::kWindow &&
-      node->kids[0]->kids.size() == 1 &&
-      !node->kids[0]->expr.target_list.empty()) {
-    LogicalNode& win_node = *node->kids[0];
+  // logical_window_topk: Selection(rn <= K) over [simple kProjection ->]
+  // kWindow attaches ranking_limit for Cascades cost estimation, and pushes
+  // TopN(K) beneath unpartitioned ROW_NUMBER windows so IndexScan can
+  // early-stop.
+  if (node->expr.operation == LO::kSelection && rd::HasPred(node->expr)) {
+    std::vector<const LogicalNode*> projs;
+    LogicalNode* cur = node->kids[0].get();
+    bool proj_ok = true;
+    while (cur != nullptr && cur->expr.operation == LO::kProjection) {
+      if (cur->sample_barrier || cur->kids.size() != 1 || !cur->kids[0] ||
+          cur->expr.target_list.empty() || projs.size() >= 8) {
+        proj_ok = false;
+        break;
+      }
+      // Require every projected item to be a non-star column ref or a pure
+      // non-throwing expression so pruning rows via ranking_limit / TopN never
+      // suppresses a projection error or alters volatile evaluation order.
+      for (const NE& pt : cur->expr.target_list) {
+        if (!pt.expression) {
+          proj_ok = false;
+          break;
+        }
+        if (rd::IsCol(pt.expression)) {
+          if (rd::ColOf(pt.expression).name == "*") {
+            proj_ok = false;
+            break;
+          }
+          continue;
+        }
+        if (!rd::SafePlannerExpression(m, pt.expression)) {
+          proj_ok = false;
+          break;
+        }
+      }
+      if (!proj_ok) {
+        break;
+      }
+      projs.push_back(cur);
+      cur = cur->kids[0].get();
+    }
+    if (!proj_ok || cur == nullptr || cur->expr.operation != LO::kWindow ||
+        cur->kids.size() != 1 || cur->expr.target_list.empty()) {
+      return rw;
+    }
+    auto resolve_win_col = [&](const Col& col) -> std::optional<Str> {
+      if (col.name.empty()) {
+        return std::nullopt;
+      }
+      Col cur_col = col;
+      for (const LogicalNode* p : projs) {
+        const auto& tls = p->expr.target_list;
+        const bool has_sc = p->expr.output_schema.ColumnCount() == tls.size();
+        size_t match_idx = tls.size();
+        size_t matches = 0;
+        for (size_t i = 0; i < tls.size(); ++i) {
+          const NE& pt = tls[i];
+          bool matched = false;
+          if (cur_col.schema.empty()) {
+            const SV out_name = !pt.name.empty()
+                                    ? SV(pt.name)
+                                    : (rd::IsCol(pt.expression)
+                                           ? SV(rd::ColOf(pt.expression).name)
+                                           : SV{});
+            matched =
+                !out_name.empty() && IdentifierEquals(out_name, cur_col.name);
+          } else if (has_sc) {
+            const Col& sc_col = p->expr.output_schema.GetColumn(i).Name();
+            matched = IdentifierEquals(sc_col.schema, cur_col.schema) &&
+                      IdentifierEquals(sc_col.name, cur_col.name);
+          }
+          if (matched) {
+            match_idx = i;
+            ++matches;
+          }
+        }
+        if (matches != 1 || !rd::IsCol(tls[match_idx].expression)) {
+          return std::nullopt;
+        }
+        cur_col = rd::ColOf(tls[match_idx].expression);
+      }
+      if (!cur_col.schema.empty() || cur_col.name.empty()) {
+        return std::nullopt;
+      }
+      return cur_col.name;
+    };
+    LogicalNode& win_node = *cur;
     std::optional<size_t> best_cap;
     std::optional<size_t> best_slot;
     const WindowFunctionCallExpression* best_call = nullptr;
@@ -10447,8 +10525,10 @@ size_t SimplifyWindowsRec(const Memo& m,
           const bool cmp_ok =
               strict || bop == BO::kEquals ||
               bop == (flipped ? BO::kGreaterThanEquals : BO::kLessThanEquals);
-          if (cmp_ok && !ContainsParameterSlot(lit) && col.schema.empty() &&
-              !col.name.empty()) {
+          const std::optional<Str> win_col_name =
+              (cmp_ok && !ContainsParameterSlot(lit)) ? resolve_win_col(col)
+                                                      : std::nullopt;
+          if (win_col_name.has_value()) {
             const Value& v = rd::ValOf(lit);
             if (!v.IsNull() && v.type == VT::kInt64 && !v.IsUnsigned()) {
               const int64_t bound = v.value.int_value;
@@ -10459,7 +10539,7 @@ size_t SimplifyWindowsRec(const Memo& m,
                 const NE& wt = win_node.expr.target_list[wi];
                 if (!wt.expression ||
                     wt.expression->Type() != TT::kWindowFunctionExp ||
-                    !IdentifierEquals(wt.name, col.name)) {
+                    !IdentifierEquals(wt.name, *win_col_name)) {
                   continue;
                 }
                 const auto& call =
@@ -10580,8 +10660,11 @@ size_t SimplifyWindowsRec(const Memo& m,
         NodePtr tn = MakeUnaryLogicalNode(std::move(topn_le),
                                           std::move(win_node.kids[0]),
                                           "window-topk-push:");
-        tn->branch_local =
-            tn->branch_local || node->branch_local || win_node.branch_local;
+        bool topn_bl = node->branch_local || win_node.branch_local;
+        for (const LogicalNode* p : projs) {
+          topn_bl = topn_bl || p->branch_local;
+        }
+        tn->branch_local = tn->branch_local || topn_bl;
         win_node.kids[0] = std::move(tn);
         win_node.tag_hint = "window-prefix-window:";
         win_node.rbo_flags |= kRboWindowPrefixPushed;

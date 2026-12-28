@@ -24,6 +24,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/unary_expression.hpp"
+#include "expression/window_function_expression.hpp"
 #include "plan/cascades.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/rbo_passes.hpp"
@@ -1445,6 +1446,181 @@ TEST(RboSargPropagationTest, Stage1bRearmsOneShotRboFlagsWhenInputChanges) {
     EXPECT_EQ(tree.root->kids[0]->kids[1]->expr.limit_count,
               std::optional<size_t>{4});
   }
+}
+
+TEST(RboSargPropagationTest, LogicalWindowTopKThroughSimpleProjection) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+
+  auto make_rn = [](bool partitioned) {
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "ROW_NUMBER";
+    if (partitioned) {
+      wf->partition_by.push_back(ColumnValueExp(ColumnName("t", "g")));
+    }
+    wf->order_by.push_back(WindowOrderTerm{
+        .expression = ColumnValueExp(ColumnName("t", "a")), .ascending = true});
+    return Expression(std::move(wf));
+  };
+  Schema tsc("t", {Column(ColumnName("t", "g"), ValueType::kInt64),
+                   Column(ColumnName("t", "a"), ValueType::kInt64),
+                   Column(ColumnName("t", "b"), ValueType::kInt64),
+                   Column(ColumnName("t", "rn"), ValueType::kInt64)});
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"t", tsc}});
+
+  normalize::RboOptions win_only;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "simplify_and_schedule_windows") {
+      win_only.disabled_passes.insert(name);
+    }
+  }
+
+  auto build_tree = [&](std::vector<NamedExpression> proj_targets,
+                        bool partitioned, ColumnName pred_col,
+                        Schema proj_out_sc = {}) {
+    auto scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "t"}, {}, {"t"});
+    auto win = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kWindow,
+           .target_list = {NamedExpression("$win0", make_rn(partitioned))}},
+        std::move(scan));
+    auto proj = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = std::move(proj_targets),
+           .output_schema = std::move(proj_out_sc)},
+        std::move(win));
+    auto sel = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(std::move(pred_col)), BO::kLessThanEquals,
+               ConstantValueExp(Value(int64_t{5})))},
+        std::move(proj));
+    return normalize::LogicalTree{.root = std::move(sel),
+                                  .context_memo = &memo};
+  };
+
+  // 1. Simple alias projection over unpartitioned ROW_NUMBER attaches
+  //    ranking_limit=5 and pushes TopN(5) below kWindow.
+  {
+    auto tree = build_tree(
+        {NamedExpression("a", ColumnValueExp(ColumnName("t", "a"))),
+         NamedExpression("rn", ColumnValueExp(ColumnName("", "$win0")))},
+        /*partitioned=*/false, ColumnName("", "rn"));
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+
+    const auto& win = *tree.root->kids[0]->kids[0];
+    EXPECT_EQ(win.expr.ranking_limit, std::optional<size_t>{5});
+    EXPECT_EQ(win.expr.ranking_limit_slot, std::optional<size_t>{0});
+    EXPECT_EQ(win.kids[0]->expr.operation, LO::kTopN);
+    EXPECT_EQ(win.kids[0]->expr.limit_count, std::optional<size_t>{5});
+  }
+
+  // 2. Partitioned ROW_NUMBER with qualified derived-table output_schema and
+  //    safe constant attaches ranking_limit=5 without pushing TopN.
+  {
+    Schema sub_sc("sub", {Column(ColumnName("sub", "g"), ValueType::kInt64),
+                          Column(ColumnName("sub", "one"), ValueType::kInt64),
+                          Column(ColumnName("sub", "rn"), ValueType::kInt64)});
+    auto tree = build_tree(
+        {NamedExpression("g", ColumnValueExp(ColumnName("t", "g"))),
+         NamedExpression("one", ConstantValueExp(Value(int64_t{1}))),
+         NamedExpression("rn", ColumnValueExp(ColumnName("", "$win0")))},
+        /*partitioned=*/true, ColumnName("sub", "rn"), sub_sc);
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+
+    const auto& win = *tree.root->kids[0]->kids[0];
+    EXPECT_EQ(win.expr.ranking_limit, std::optional<size_t>{5});
+    EXPECT_EQ(win.expr.ranking_limit_slot, std::optional<size_t>{0});
+    EXPECT_EQ(win.kids[0]->expr.operation, LO::kScan);
+  }
+
+  // 3. Throwing projection (1 / t.b) MUST NOT attach ranking_limit or TopN.
+  {
+    auto tree = build_tree(
+        {NamedExpression(
+             "bad", BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                        BO::kDivide,
+                                        ColumnValueExp(ColumnName("t", "b")))),
+         NamedExpression("rn", ColumnValueExp(ColumnName("", "$win0")))},
+        /*partitioned=*/false, ColumnName("", "rn"));
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+
+    const auto& win = *tree.root->kids[0]->kids[0];
+    EXPECT_FALSE(win.expr.ranking_limit.has_value());
+    EXPECT_EQ(win.kids[0]->expr.operation, LO::kScan);
+  }
+
+  // 4. Volatile projection (RAND()) MUST NOT attach ranking_limit.
+  {
+    auto tree = build_tree(
+        {NamedExpression("rnd", FunctionCallExp("RAND", {})),
+         NamedExpression("rn", ColumnValueExp(ColumnName("", "$win0")))},
+        /*partitioned=*/false, ColumnName("", "rn"));
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+
+    EXPECT_FALSE(tree.root->kids[0]->kids[0]->expr.ranking_limit.has_value());
+  }
+
+  // 5. Transformed ranking column ($win0 + 1 AS rn) MUST NOT attach.
+  {
+    auto tree = build_tree(
+        {NamedExpression(
+            "rn", BinaryExpressionExp(ColumnValueExp(ColumnName("", "$win0")),
+                                      BO::kAdd,
+                                      ConstantValueExp(Value(int64_t{1}))))},
+        /*partitioned=*/false, ColumnName("", "rn"));
+
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+
+    EXPECT_FALSE(tree.root->kids[0]->kids[0]->expr.ranking_limit.has_value());
+  }
+
+  // 6. Shadowed base column (t.rn AS rn) and duplicate output name MUST NOT.
+  {
+    auto shadowed = build_tree(
+        {NamedExpression("rn", ColumnValueExp(ColumnName("t", "rn"))),
+         NamedExpression("rn2", ColumnValueExp(ColumnName("", "$win0")))},
+        /*partitioned=*/false, ColumnName("", "rn"));
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(shadowed, win_only).HasValue());
+    EXPECT_FALSE(
+        shadowed.root->kids[0]->kids[0]->expr.ranking_limit.has_value());
+
+    auto dup = build_tree(
+        {NamedExpression("rn", ColumnValueExp(ColumnName("t", "rn"))),
+         NamedExpression("rn", ColumnValueExp(ColumnName("", "$win0")))},
+        /*partitioned=*/false, ColumnName("", "rn"));
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(dup, win_only).HasValue());
+    EXPECT_FALSE(dup.root->kids[0]->kids[0]->expr.ranking_limit.has_value());
+  }
+
+  // 7. Live SQL E2E check: derived-table ROW_NUMBER() <= 2 returns exact rows
+  //    and throwing projection on a pruned row still errors.
+  SargSql sql;
+  sql.Exec("CREATE TABLE wt_t (id INT64, g INT64, b INT64);");
+  sql.Exec(
+      "INSERT INTO wt_t VALUES (1, 1, 1), (2, 1, 1), (3, 1, 0), "
+      "(4, 2, 1);");
+  EXPECT_EQ(sql.Count("SELECT COUNT(*) FROM "
+                      "(SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn "
+                      " FROM wt_t) WHERE rn <= 2"),
+            2);
+  EXPECT_EQ(sql.Count("SELECT COUNT(*) FROM "
+                      "(SELECT id, g, "
+                      " ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn "
+                      " FROM wt_t) sub WHERE sub.rn <= 1"),
+            2);
+  auto err = sql.TryQuery(
+      "SELECT id, bad FROM "
+      "(SELECT id, 1 / b AS bad, "
+      " ROW_NUMBER() OVER (ORDER BY id) AS rn "
+      " FROM wt_t) WHERE rn <= 1");
+  EXPECT_FALSE(err.HasValue());
 }
 
 }  // namespace
