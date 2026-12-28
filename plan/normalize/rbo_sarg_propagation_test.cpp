@@ -3701,5 +3701,448 @@ TEST(RboSargPropagationTest, CtePredicatePullupBlocksContradictionPushdown) {
   EXPECT_TRUE(run_case(/*inlined=*/true));
 }
 
+TEST(RboSargPropagationTest, RefreshAncestorRelationsThroughCteBoundariesSql) {
+  auto run_all = [](bool reopen_after_load) {
+    const std::string dbname = "rbo_cte_anchor_elim_test-" + RandomString();
+    std::unique_ptr<Database> db = Database::Create(dbname).MoveValue();
+    auto exec = [&](const std::string& sql) {
+      TransactionContext ctx = db->BeginContext();
+      SqlEngine engine(*db);
+      StatusOr<QueryResult> r = engine.Execute(ctx, sql);
+      ASSERT_TRUE(r.HasValue()) << sql << " -> " << r.GetStatus().GetMessage();
+      r.Value().ForEach([](const Row&) {});
+      ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+      ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess) << sql;
+    };
+    auto query = [&](const std::string& sql) {
+      TransactionContext ctx = db->BeginContext();
+      SqlEngine engine(*db);
+      std::vector<Row> rows;
+      StatusOr<QueryResult> r = engine.Execute(ctx, sql);
+      EXPECT_TRUE(r.HasValue()) << sql << " -> " << r.GetStatus().GetMessage();
+      if (r.HasValue()) {
+        r.Value().ForEach([&](const Row& row) { rows.push_back(row); });
+        EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+      }
+      EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+      return rows;
+    };
+    auto explain = [&](const std::string& sql) {
+      std::string text;
+      for (const Row& row : query("EXPLAIN " + sql)) {
+        for (const Value& v : row.values_) {
+          text += v.AsString();
+          text += "\n";
+        }
+      }
+      return text;
+    };
+    auto expect_10_300 = [&](const std::string& sql, bool expect_elim,
+                             const std::string& drop_table = "d") {
+      const std::vector<Row> rows = query(sql);
+      ASSERT_EQ(rows.size(), 1U) << sql;
+      ASSERT_EQ(rows[0].values_.size(), 2U) << sql;
+      EXPECT_EQ(rows[0].values_[0].value.int_value, 10) << sql;
+      EXPECT_EQ(rows[0].values_[1].value.int_value, 300) << sql;
+      const std::string plan = explain(sql);
+      const bool scans_drop =
+          plan.find("Scan " + drop_table) != std::string::npos ||
+          plan.find("Scan(" + drop_table) != std::string::npos ||
+          plan.find("table=" + drop_table) != std::string::npos;
+      if (expect_elim) {
+        EXPECT_FALSE(scans_drop) << sql << "\n" << plan;
+        EXPECT_EQ(plan.find("Join"), std::string::npos) << sql << "\n" << plan;
+      } else {
+        EXPECT_NE(plan.find("Join"), std::string::npos) << sql << "\n" << plan;
+      }
+    };
+
+    exec("CREATE TABLE tw (id INT64 PRIMARY KEY, g INT64, v INT64);");
+    exec("CREATE TABLE d (id INT64 PRIMARY KEY, z INT64);");
+    exec("CREATE TABLE d_dup (id INT64, z INT64);");
+    exec(
+        "CREATE TABLE fk_child (cid INT64 PRIMARY KEY, "
+        "did INT64 NOT NULL REFERENCES d(id), v INT64);");
+    exec("INSERT INTO tw VALUES (1, 10, 100), (2, 10, 200);");
+    exec("INSERT INTO d VALUES (1, 999);");
+    exec("INSERT INTO d_dup VALUES (1, 11), (1, 22), (2, 33);");
+    exec("INSERT INTO fk_child VALUES (1, 1, 100), (2, 1, 200);");
+
+    if (reopen_after_load) {
+      ASSERT_TRUE(db->WriteCheckpoint().HasValue());
+      db.reset();
+      db = Database::Create(dbname).MoveValue();
+    }
+
+    // Round 7 R7-P1-1 repro queries.
+    expect_10_300(
+        "SELECT l.g, SUM(l.v) AS s "
+        "FROM (SELECT id, g, v FROM tw) l "
+        "LEFT JOIN d r ON l.id = r.id GROUP BY l.g",
+        /*expect_elim=*/true);
+    expect_10_300(
+        "WITH c AS (SELECT id, g, v FROM tw) "
+        "SELECT c.g, SUM(c.v) FROM c "
+        "LEFT JOIN d r ON c.id = r.id GROUP BY c.g",
+        /*expect_elim=*/true);
+    expect_10_300(
+        "SELECT r.g, SUM(r.v) AS s "
+        "FROM d l RIGHT JOIN (SELECT id, g, v FROM tw) r "
+        "ON l.id = r.id GROUP BY r.g",
+        /*expect_elim=*/true);
+
+    // Nested 2-level CTEs with unused LEFT JOIN + GROUP BY.
+    expect_10_300(
+        "WITH c1 AS (SELECT id, g, v FROM tw), "
+        "c2 AS (SELECT id, g, v FROM c1) "
+        "SELECT c2.g, SUM(c2.v) AS s FROM c2 "
+        "LEFT JOIN d r ON c2.id = r.id GROUP BY c2.g",
+        /*expect_elim=*/true);
+
+    // Unused LEFT JOIN inside a CTE producer.
+    expect_10_300(
+        "WITH c AS (SELECT l.g, SUM(l.v) AS s "
+        "FROM tw l LEFT JOIN d r ON l.id = r.id GROUP BY l.g) "
+        "SELECT c.g, c.s FROM c",
+        /*expect_elim=*/true);
+
+    // Multi-ref CTE + unused LEFT JOIN + GROUP BY.
+    {
+      const std::string sql =
+          "WITH c AS (SELECT id, g, v FROM tw) "
+          "SELECT a.g, SUM(a.v) AS s FROM c a "
+          "LEFT JOIN d r ON a.id = r.id GROUP BY a.g "
+          "UNION ALL "
+          "SELECT b.g, SUM(b.v) AS s FROM c b "
+          "LEFT JOIN d r2 ON b.id = r2.id GROUP BY b.g";
+      const std::vector<Row> rows = query(sql);
+      ASSERT_EQ(rows.size(), 2U) << sql;
+      for (const Row& row : rows) {
+        ASSERT_EQ(row.values_.size(), 2U) << sql;
+        EXPECT_EQ(row.values_[0].value.int_value, 10) << sql;
+        EXPECT_EQ(row.values_[1].value.int_value, 300) << sql;
+      }
+      const std::string plan = explain(sql);
+      EXPECT_EQ(plan.find("Join"), std::string::npos) << sql << "\n" << plan;
+    }
+
+    // Non-PK LEFT JOIN with MIN/MAX under CTE scope.
+    {
+      const std::string sql =
+          "WITH c AS (SELECT id, g, v FROM tw) "
+          "SELECT c.g, MIN(c.v), MAX(c.v) FROM c "
+          "LEFT JOIN d_dup r ON c.id = r.id GROUP BY c.g";
+      const std::vector<Row> rows = query(sql);
+      ASSERT_EQ(rows.size(), 1U) << sql;
+      ASSERT_EQ(rows[0].values_.size(), 3U) << sql;
+      EXPECT_EQ(rows[0].values_[0].value.int_value, 10);
+      EXPECT_EQ(rows[0].values_[1].value.int_value, 100);
+      EXPECT_EQ(rows[0].values_[2].value.int_value, 200);
+      const std::string plan = explain(sql);
+      EXPECT_EQ(plan.find("Join"), std::string::npos) << sql << "\n" << plan;
+    }
+
+    // Same alias `r` inside CTE producer vs outer eliminated LEFT JOIN d r.
+    expect_10_300(
+        "WITH c AS (SELECT r.id, r.g, r.v FROM tw r) "
+        "SELECT c.g, SUM(c.v) FROM c "
+        "LEFT JOIN d r ON c.id = r.id GROUP BY c.g",
+        /*expect_elim=*/true);
+
+    // Negative case: referenced r.z must preserve the join and return 999.
+    {
+      const std::string sql =
+          "WITH c AS (SELECT id, g, v FROM tw) "
+          "SELECT c.g, SUM(c.v), MAX(r.z) FROM c "
+          "LEFT JOIN d r ON c.id = r.id GROUP BY c.g";
+      const std::vector<Row> rows = query(sql);
+      ASSERT_EQ(rows.size(), 1U) << sql;
+      ASSERT_EQ(rows[0].values_.size(), 3U) << sql;
+      EXPECT_EQ(rows[0].values_[0].value.int_value, 10);
+      EXPECT_EQ(rows[0].values_[1].value.int_value, 300);
+      EXPECT_EQ(rows[0].values_[2].value.int_value, 999);
+      const std::string plan = explain(sql);
+      EXPECT_NE(plan.find("Join"), std::string::npos) << sql << "\n" << plan;
+    }
+
+    // PK-FK INNER JOIN, self-join, FK semi-join, and FK anti-join under CTE.
+    {
+      const std::string fk_inner =
+          "WITH c AS (SELECT cid, did, v FROM fk_child) "
+          "SELECT c.cid, c.v FROM c JOIN d r ON c.did = r.id ORDER BY c.cid";
+      const std::vector<Row> fk_rows = query(fk_inner);
+      ASSERT_EQ(fk_rows.size(), 2U) << fk_inner;
+      EXPECT_EQ(fk_rows[0].values_[0].value.int_value, 1);
+      EXPECT_EQ(fk_rows[0].values_[1].value.int_value, 100);
+      EXPECT_EQ(fk_rows[1].values_[0].value.int_value, 2);
+      EXPECT_EQ(fk_rows[1].values_[1].value.int_value, 200);
+
+      const std::string self_join =
+          "WITH c AS (SELECT id, g, v FROM tw) "
+          "SELECT a.g, SUM(a.v) FROM "
+          "(SELECT a1.id, a1.g, a1.v FROM tw a1 JOIN tw b1 ON a1.id = b1.id) a "
+          "JOIN c ON a.id = c.id GROUP BY a.g";
+      const std::vector<Row> sj_rows = query(self_join);
+      ASSERT_EQ(sj_rows.size(), 1U) << self_join;
+      EXPECT_EQ(sj_rows[0].values_[0].value.int_value, 10);
+      EXPECT_EQ(sj_rows[0].values_[1].value.int_value, 300);
+
+      const std::string fk_semi =
+          "WITH c AS (SELECT cid, did, v FROM fk_child) "
+          "SELECT c.cid, c.v FROM c "
+          "WHERE EXISTS (SELECT 1 FROM d r WHERE r.id = c.did) "
+          "ORDER BY c.cid";
+      const std::vector<Row> semi_rows = query(fk_semi);
+      ASSERT_EQ(semi_rows.size(), 2U) << fk_semi;
+      EXPECT_EQ(semi_rows[0].values_[0].value.int_value, 1);
+      EXPECT_EQ(semi_rows[1].values_[0].value.int_value, 2);
+
+      const std::string fk_anti =
+          "WITH c AS (SELECT cid, did, v FROM fk_child) "
+          "SELECT c.cid, c.v FROM c "
+          "WHERE NOT EXISTS (SELECT 1 FROM d r WHERE r.id = c.did)";
+      EXPECT_TRUE(query(fk_anti).empty()) << fk_anti;
+    }
+  };
+
+  run_all(/*reopen_after_load=*/false);
+  run_all(/*reopen_after_load=*/true);
+}
+
+TEST(RboSargPropagationTest,
+     RefreshAncestorRelationsPreservesInlinedCteConsumerAndBoundsProducer) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using NodePtr = std::unique_ptr<normalize::LogicalNode>;
+
+  const auto eq = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kEquals, std::move(b));
+  };
+  const auto make_memo = [&]() {
+    cascades::Memo memo;
+    const Schema tw("tw", {Column(ColumnName("tw", "id"), ValueType::kInt64),
+                           Column(ColumnName("tw", "g"), ValueType::kInt64),
+                           Column(ColumnName("tw", "v"), ValueType::kInt64)});
+    const Schema d("d", {Column(ColumnName("d", "id"), ValueType::kInt64),
+                         Column(ColumnName("d", "z"), ValueType::kInt64)});
+    memo.SetTableSchemas(
+        {{"tw", tw}, {"tw2", tw}, {"d", d}, {"r", d}, {"c1", tw}});
+    memo.SetTableUniqueKeys({{"tw", {{"id"}}},
+                             {"tw2", {{"id"}}},
+                             {"d", {{"id"}}},
+                             {"r", {{"id"}}},
+                             {"c1", {{"id"}}}});
+    return memo;
+  };
+  const auto make_outer_agg = [&](const std::string& l_rel,
+                                  const std::string& r_rel, NodePtr left,
+                                  NodePtr right) {
+    std::vector<NodePtr> kids;
+    kids.push_back(std::move(left));
+    kids.push_back(std::move(right));
+    NodePtr oj = normalize::MakeLogicalNode(
+        LE{.operation = LO::kOuterJoin,
+           .predicate = eq(ColumnValueExp(ColumnName(l_rel, "id")),
+                           ColumnValueExp(ColumnName(r_rel, "id"))),
+           .join_type = 0},
+        std::move(kids), {l_rel, r_rel});
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {
+               NamedExpression("g", ColumnValueExp(ColumnName(l_rel, "g"))),
+               NamedExpression(
+                   "s", AggregateExpressionExp(
+                            AggregationType::kSum,
+                            ColumnValueExp(ColumnName(l_rel, "v")), false))},
+           .grouping_sets = {ColumnValueExp(ColumnName(l_rel, "g"))}},
+        std::move(oj));
+  };
+
+  // Case A: 1-child inlined kCteConsumer over eliminated kOuterJoin retains its
+  // consumer alias ("l") instead of being overwritten by child relations.
+  {
+    cascades::Memo memo = make_memo();
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    NodePtr inner = make_outer_agg(
+        "tw", "r",
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "tw"},
+                                   {}, {"tw"}),
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "r"}, {},
+                                   {"r"}));
+    NodePtr cons =
+        normalize::MakeUnaryLogicalNode(LE{.operation = LO::kCteConsumer,
+                                           .table = "l",
+                                           .cte_name = "c",
+                                           .cte_id = cid},
+                                        std::move(inner));
+    cons->relations = {"l"};
+    normalize::LogicalTree tree{.root = std::move(cons), .context_memo = &memo};
+
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+
+    ASSERT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    ASSERT_EQ(tree.root->expr.operation, LO::kCteConsumer);
+    EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"l"}));
+    ASSERT_EQ(tree.root->kids.size(), 1U);
+    EXPECT_EQ(tree.root->kids[0]->expr.operation, LO::kAggregation);
+    EXPECT_EQ(tree.root->kids[0]->relations, (std::vector<std::string>{"tw"}));
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->expr.operation, LO::kScan);
+  }
+
+  // Case B: 1-child inlined kCteConsumer directly over kAntiJoin(tw, kEmpty)
+  // retains its consumer alias when the empty-RHS anti-join folds away.
+  {
+    cascades::Memo memo = make_memo();
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    std::vector<NodePtr> anti_kids;
+    anti_kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "tw"}, {}, {"tw"}));
+    anti_kids.push_back(normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kEmpty},
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "r"}, {},
+                                   {"r"})));
+    NodePtr anti = normalize::MakeLogicalNode(
+        LE{.operation = LO::kAntiJoin,
+           .predicate = eq(ColumnValueExp(ColumnName("tw", "id")),
+                           ColumnValueExp(ColumnName("r", "id"))),
+           .join_type = 0},
+        std::move(anti_kids), {"tw", "r"});
+    NodePtr cons =
+        normalize::MakeUnaryLogicalNode(LE{.operation = LO::kCteConsumer,
+                                           .table = "l",
+                                           .cte_name = "c",
+                                           .cte_id = cid},
+                                        std::move(anti));
+    cons->relations = {"l"};
+    normalize::LogicalTree tree{.root = std::move(cons), .context_memo = &memo};
+
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+
+    ASSERT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    ASSERT_EQ(tree.root->expr.operation, LO::kCteConsumer);
+    EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"l"}));
+  }
+
+  // Case C: producer-side join elimination shrinks kCteProducer without
+  // overwriting enclosing kCteAnchor relations.
+  {
+    cascades::Memo memo = make_memo();
+    plan_ir::CteMeta meta;
+    meta.name = "c";
+    const plan_ir::CteId cid = memo.MutableCtes().Register(std::move(meta));
+    NodePtr prod_body = make_outer_agg(
+        "tw", "r",
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "tw"},
+                                   {}, {"tw"}),
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "r"}, {},
+                                   {"r"}));
+    NodePtr prod = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kCteProducer, .cte_name = "c", .cte_id = cid},
+        std::move(prod_body));
+    std::vector<NodePtr> u_kids;
+    u_kids.push_back(
+        normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                      .table = "c1",
+                                      .cte_name = "c",
+                                      .cte_id = cid},
+                                   {}, {"c1"}));
+    u_kids.push_back(
+        normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                      .table = "tw2",
+                                      .cte_name = "c",
+                                      .cte_id = cid},
+                                   {}, {"tw2"}));
+    NodePtr body = normalize::MakeLogicalNode(LE{.operation = LO::kUnionAll},
+                                              std::move(u_kids), {"c1", "tw2"});
+    std::vector<NodePtr> anchor_kids;
+    anchor_kids.push_back(std::move(prod));
+    anchor_kids.push_back(std::move(body));
+    NodePtr anchor = normalize::MakeLogicalNode(
+        LE{.operation = LO::kCteAnchor, .cte_name = "c", .cte_id = cid},
+        std::move(anchor_kids), {"c1", "tw2"});
+    normalize::LogicalTree tree{.root = std::move(anchor),
+                                .context_memo = &memo};
+
+    const auto stats = normalize::NormalizeLogicalTree(tree);
+
+    ASSERT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    ASSERT_EQ(tree.root->expr.operation, LO::kCteAnchor);
+    EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"c1", "tw2"}));
+    EXPECT_EQ(tree.root->kids[0]->relations, (std::vector<std::string>{"tw"}));
+    EXPECT_EQ(tree.root->kids[0]->kids[0]->kids[0]->expr.operation, LO::kScan);
+  }
+
+  // Case D & E: nested 2-level kCteAnchor inside kJoin refreshes both anchors
+  // and the enclosing join when the consumer scope drops `r`.
+  {
+    cascades::Memo memo = make_memo();
+    plan_ir::CteMeta m1;
+    m1.name = "c_outer";
+    const plan_ir::CteId id1 = memo.MutableCtes().Register(std::move(m1));
+    plan_ir::CteMeta m2;
+    m2.name = "c_inner";
+    const plan_ir::CteId id2 = memo.MutableCtes().Register(std::move(m2));
+    auto make_prod = [&](const std::string& name, plan_ir::CteId cid) {
+      return normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kCteProducer, .cte_name = name, .cte_id = cid},
+          normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "tw"},
+                                     {}, {"tw"}));
+    };
+    auto make_leaf_cons = [&](const std::string& alias, const std::string& name,
+                              plan_ir::CteId cid) {
+      return normalize::MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                           .table = alias,
+                                           .cte_name = name,
+                                           .cte_id = cid},
+                                        {}, {alias});
+    };
+    NodePtr agg = make_outer_agg(
+        "c1", "r", make_leaf_cons("c1", "c_outer", id1),
+        normalize::MakeLogicalNode(LE{.operation = LO::kScan, .table = "r"}, {},
+                                   {"r"}));
+    std::vector<NodePtr> inner_kids;
+    inner_kids.push_back(make_prod("c_inner", id2));
+    inner_kids.push_back(std::move(agg));
+    NodePtr inner_anchor = normalize::MakeLogicalNode(
+        LE{.operation = LO::kCteAnchor, .cte_name = "c_inner", .cte_id = id2},
+        std::move(inner_kids), {"c1", "r"});
+    std::vector<NodePtr> outer_kids;
+    outer_kids.push_back(make_prod("c_outer", id1));
+    outer_kids.push_back(std::move(inner_anchor));
+    NodePtr outer_anchor = normalize::MakeLogicalNode(
+        LE{.operation = LO::kCteAnchor, .cte_name = "c_outer", .cte_id = id1},
+        std::move(outer_kids), {"c1", "r"});
+    std::vector<NodePtr> join_kids;
+    join_kids.push_back(std::move(outer_anchor));
+    join_kids.push_back(normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = "tw2"}, {}, {"tw2"}));
+    NodePtr top_join = normalize::MakeLogicalNode(
+        LE{.operation = LO::kJoin,
+           .predicate = eq(ColumnValueExp(ColumnName("c1", "g")),
+                           ColumnValueExp(ColumnName("tw2", "g"))),
+           .join_type = 0},
+        std::move(join_kids), {"c1", "r", "tw2"});
+    normalize::LogicalTree tree{.root = std::move(top_join),
+                                .context_memo = &memo};
+
+    normalize::RboOptions opts;
+    opts.disabled_passes = {"simplify_setops_unnest_cte"};
+    const auto stats = normalize::NormalizeLogicalTree(tree, opts);
+
+    ASSERT_TRUE(stats.HasValue()) << normalize::VerifyLogicalTree(tree);
+    EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"c1", "tw2"}));
+    ASSERT_EQ(tree.root->kids[0]->expr.operation, LO::kCteAnchor);
+    EXPECT_EQ(tree.root->kids[0]->relations, (std::vector<std::string>{"c1"}));
+    ASSERT_EQ(tree.root->kids[0]->kids[1]->expr.operation, LO::kCteAnchor);
+    EXPECT_EQ(tree.root->kids[0]->kids[1]->relations,
+              (std::vector<std::string>{"c1"}));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

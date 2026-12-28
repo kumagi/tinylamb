@@ -2195,6 +2195,25 @@ void RefreshAncestorRelations(const std::vector<AntiAncestor>& ancestors) {
   for (size_t i = ancestors.size(); i-- > 0;) {
     LogicalNode& an = *ancestors[i].node;
     const LO op = an.expr.operation;
+    if (op == LO::kCteConsumer) {
+      break;
+    }
+    if (op == LO::kCteProducer) {
+      if (an.kids.size() == 1 && an.kids[0] != nullptr) {
+        an.relations = an.kids[0]->relations;
+        an.is_base_group = false;
+      }
+      break;
+    }
+    if (op == LO::kCteAnchor) {
+      if (ancestors[i].child_idx == 1 && an.kids.size() == 2 &&
+          an.kids[1] != nullptr) {
+        an.relations = an.kids[1]->relations;
+        an.is_base_group = false;
+        continue;
+      }
+      break;
+    }
     if (an.kids.size() == 1 && an.kids[0] != nullptr && op != LO::kApply) {
       an.relations = an.kids[0]->relations;
       an.is_base_group = false;
