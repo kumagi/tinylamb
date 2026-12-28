@@ -1013,6 +1013,34 @@ TEST_F(LogicalSubqueryEntryTest, UnnamedDistinctExpressionSubqueriesUnnest) {
       << Explain(const_nonempty_err);
 }
 
+TEST_F(LogicalSubqueryEntryTest, ShortCircuitGuardsNestedComparisonErrors) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE outer_t (x INT64)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO outer_t VALUES (0)"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE t (id INT64)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO t VALUES (1)"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE u (s VARCHAR)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO u VALUES ('not_an_int')"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  for (const std::string op : {"IN", "NOT IN", "< ALL", "= ANY"}) {
+    SCOPED_TRACE(op);
+    const std::string scalar =
+        "(SELECT COUNT(*) FROM t WHERE t.id " + op + " (SELECT u.s FROM u))";
+
+    EXPECT_EQ(Rows("SELECT CASE WHEN outer_t.x = 0 THEN 0 ELSE " + scalar +
+                   " END FROM outer_t"),
+              "0");
+    EXPECT_EQ(Rows("SELECT x FROM outer_t WHERE x = 0 OR " + scalar + " > 0"),
+              "0");
+    EXPECT_NE(ErrorOf("SELECT CASE WHEN outer_t.x = 1 THEN 0 ELSE " + scalar +
+                      " END FROM outer_t")
+                  .find("InvalidArgument"),
+              std::string::npos);
+  }
+}
+
 TEST_F(LogicalSubqueryEntryTest, ShortCircuitInSubqueryGuardsThrowingLhs) {
   ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
   for (const char* sql : {

@@ -4195,7 +4195,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       test_may_throw =
           !SafeToReduceEvaluationCountWithSchema(qualified_test, scope_schema);
-      if (!test_may_throw && in_short_circuit) {
+      // Even an unconditional comparison here may be inside a guarded
+      // scalar subquery. Propagate comparison errors to its enclosing scope.
+      if (!test_may_throw) {
         Column rhs_col =
             plan_ir::ColumnMeta::FromColumn(sub.output_schema.GetColumn(0))
                 .ToColumn(ColumnName("", "__sq_cmp_probe__"));
