@@ -9,12 +9,14 @@
 #include <string>
 #include <vector>
 
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/constant_executor.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/statement.hpp"
 #include "plan/values_plan.hpp"
@@ -561,6 +563,518 @@ TEST_F(SqlEngineCoverageTest, PlanCacheReusesTemplateAndStaysCorrect) {
       << "repeated identical queries invalidated the cache epoch";
   RunSql(engine_.get(), context_.get(), "DROP TABLE t2");
   EXPECT_THROW(Rows("SELECT b FROM t2 WHERE a = 1"), std::runtime_error);
+}
+
+TEST_F(SqlEngineCoverageTest, SetOperationPlanCacheReplaysAndInvalidates) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE td (k INT64, d DOUBLE);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO td (k, d) VALUES (1, 1.5), (2, 2.5);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+  // Mixed INT64/DOUBLE UNION ALL bypasses TryOptimizeLogicalSelect and routes
+  // through ExecuteSetOperation.
+  const std::string sql_a =
+      "SELECT b, a AS v FROM t WHERE a >= 2 "
+      "UNION ALL "
+      "SELECT 'd' AS b, d AS v FROM td WHERE k = 1 "
+      "ORDER BY v";
+  const std::string sql_b =
+      "SELECT b, a AS v FROM t WHERE a >= 3 "
+      "UNION ALL "
+      "SELECT 'd' AS b, d AS v FROM td WHERE k = 1 "
+      "ORDER BY v";
+
+  const auto first = Rows(sql_a);
+  ASSERT_EQ(first.size(), 3U);
+  const auto names_first = engine_->ResultColumnNames();
+  ASSERT_EQ(session.plans.size(), 1U);
+  const auto entry = session.plans.begin()->second;
+  EXPECT_TRUE(entry->parameter_slots.empty());
+  ASSERT_TRUE(entry->select_shape);
+  ASSERT_EQ(entry->select_shape->column_types.size(), 2U);
+  EXPECT_EQ(entry->select_shape->column_types[1], ValueType::kDouble);
+  const uint64_t hits_before = PlanCacheStats().hits.load();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const auto second = Rows(sql_a);
+  EXPECT_EQ(second, first);
+  EXPECT_EQ(engine_->ResultColumnNames(), names_first);
+  EXPECT_EQ(second[0][1].type, ValueType::kDouble);
+  EXPECT_GT(PlanCacheStats().hits.load(), hits_before);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+  // Different literal must not replay the exact-parameter cached plan.
+  const uint64_t replays_before_diff = PlanCacheStats().replays.load();
+  const uint64_t mismatch_before = PlanCacheStats().parameter_mismatches.load();
+  const auto diff = Rows(sql_b);
+  ASSERT_EQ(diff.size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before_diff);
+  EXPECT_GT(PlanCacheStats().parameter_mismatches.load(), mismatch_before);
+
+  // Re-prime sql_b and verify replay sees newly committed rows and invalidates
+  // on ANALYZE (stats epoch) and DDL (schema epoch).
+  const uint64_t replays_before_dml = PlanCacheStats().replays.load();
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO td (k, d) VALUES (1, 0.5);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  EXPECT_EQ(Rows(sql_b).size(), 3U);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before_dml);
+
+  RunSql(engine_.get(), context_.get(), "ANALYZE TABLE td");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t inv_before_stats = PlanCacheStats().epoch_invalidations.load();
+  const uint64_t replays_before_stats = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(sql_b).size(), 3U);
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_before_stats);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before_stats);
+
+  RunSql(engine_.get(), context_.get(), "DROP TABLE td");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE td (k INT64, d DOUBLE);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO td (k, d) VALUES (1, 9.0)");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t replays_before_ddl = PlanCacheStats().replays.load();
+  const auto after_ddl = Rows(sql_b);
+  ASSERT_EQ(after_ddl.size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before_ddl);
+
+  // WITH + ROLLUP / mixed UNION ALL shared CTE and BY NAME (Q5 shape) replay
+  // cleanly, while WITH RECURSIVE stays uncached.
+  const std::string rollup_sql =
+      "WITH s AS ("
+      "  SELECT b, a AS v FROM t "
+      "  UNION ALL "
+      "  SELECT 'd' AS b, d AS v FROM td"
+      ") SELECT b, SUM(v) FROM s GROUP BY ROLLUP(b) ORDER BY b";
+  const auto r1 = Rows(rollup_sql);
+  ASSERT_EQ(r1.size(), 5U);
+  const uint64_t replays_before_rollup = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(rollup_sql), r1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before_rollup);
+
+  const std::string by_name_sql =
+      "SELECT b, a AS v FROM t WHERE a = 1 "
+      "UNION ALL BY NAME "
+      "SELECT d AS v, 'd' AS b FROM td ORDER BY v";
+  const auto bn1 = Rows(by_name_sql);
+  ASSERT_EQ(bn1.size(), 2U);
+  const uint64_t replays_before_bn = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(by_name_sql), bn1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before_bn);
+
+  const std::string rec_sql =
+      "WITH RECURSIVE r AS ("
+      "  SELECT 1 AS n FROM t WHERE a = 1 "
+      "  UNION ALL "
+      "  SELECT n + 1 FROM r WHERE n < 3"
+      ") SELECT n FROM r ORDER BY n";
+  const auto rec1 = Rows(rec_sql);
+  ASSERT_EQ(rec1.size(), 3U);
+  const uint64_t replays_before_rec = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(rec_sql), rec1);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before_rec);
+
+  // Truncated DISTINCT ON / grouped-DISTINCT-ON set-op branches wrap the
+  // optimized plan before BindHighInput; SearchIncomplete must survive and skip
+  // caching, then cache and replay once the budget is removed.
+  engine_->SetSearchStepBudgetForTest(1);
+  const std::string distinct_on_sql =
+      "(SELECT DISTINCT ON (t1.b) t1.b, t1.a AS v "
+      " FROM t t1 JOIN t t2 ON t1.a = t2.a WHERE t1.a >= 1 "
+      " ORDER BY t1.b, t1.a) "
+      "UNION ALL "
+      "(SELECT 'd' AS b, d AS v FROM td)";
+  const std::string distinct_on_grouped_sql =
+      "(SELECT DISTINCT ON (t1.b) t1.b, SUM(t1.a) AS v "
+      " FROM t t1 JOIN t t2 ON t1.a = t2.a WHERE t1.a >= 1 "
+      " GROUP BY t1.b ORDER BY t1.b, v) "
+      "UNION ALL "
+      "(SELECT 'd' AS b, d AS v FROM td)";
+  for (const std::string& trunc_sql :
+       {distinct_on_sql, distinct_on_grouped_sql}) {
+    const size_t plans_before = session.plans.size();
+    const uint64_t replays_before_trunc = PlanCacheStats().replays.load();
+    EXPECT_FALSE(Rows(trunc_sql).empty());
+    EXPECT_FALSE(Rows(trunc_sql).empty());
+    EXPECT_EQ(session.plans.size(), plans_before) << trunc_sql;
+    EXPECT_EQ(PlanCacheStats().replays.load(), replays_before_trunc)
+        << trunc_sql;
+  }
+  // A direct TryOptimizeLogicalSelect branch with bounded step-budget
+  // truncation records bounded_search_sql for exact session-only replay.
+  const std::string bounded_grouped_sql =
+      "(SELECT t1.b, SUM(t1.a) AS v "
+      " FROM t t1 JOIN t t2 ON t1.a = t2.a WHERE t1.a >= 1 "
+      " GROUP BY t1.b) "
+      "UNION ALL "
+      "(SELECT 'd' AS b, d AS v FROM td)";
+  const auto bg1 = Rows(bounded_grouped_sql);
+  ASSERT_FALSE(bg1.empty());
+  const bool found_bounded =
+      std::ranges::any_of(session.plans, [&](const auto& kv) {
+        return kv.second && kv.second->select_shape &&
+               kv.second->select_shape->bounded_search_sql ==
+                   bounded_grouped_sql;
+      });
+  EXPECT_TRUE(found_bounded);
+  engine_->SetSearchStepBudgetForTest(0);
+  EXPECT_FALSE(Rows(distinct_on_sql).empty());
+  const uint64_t replays_before_ok = PlanCacheStats().replays.load();
+  EXPECT_FALSE(Rows(distinct_on_sql).empty());
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before_ok);
+}
+
+TEST_F(SqlEngineCoverageTest, SyntacticAndSchemaRewritesKeepExactPlanCache) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE td (a INT64, b VARCHAR(10), c FLOAT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO td VALUES (1, 'p', 10.0), (2, 'q', 20.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  const auto expect_exact_replay = [&](const std::string& sql_a,
+                                       const std::string& sql_b,
+                                       const char* label) {
+    SCOPED_TRACE(label);
+    const auto first = Rows(sql_a);
+    ASSERT_FALSE(first.empty());
+    ASSERT_FALSE(session.plans.empty());
+    for (const auto& [_, entry] : session.plans) {
+      ASSERT_NE(entry, nullptr);
+      EXPECT_TRUE(entry->parameter_slots.empty());
+    }
+    const uint64_t replays_before = PlanCacheStats().replays.load();
+
+    const auto second = Rows(sql_a);
+
+    EXPECT_EQ(second, first);
+    EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+    const uint64_t replays_diff = PlanCacheStats().replays.load();
+    const uint64_t mismatch_before =
+        PlanCacheStats().parameter_mismatches.load();
+    (void)Rows(sql_b);
+    EXPECT_EQ(PlanCacheStats().replays.load(), replays_diff);
+    EXPECT_GT(PlanCacheStats().parameter_mismatches.load(), mismatch_before);
+  };
+
+  // HoistDuplicateDerivedTablesToCte (q65/q44 shape).
+  session.plans.clear();
+  const std::string hoist_a =
+      "SELECT d1.b, d1.s, d2.s FROM "
+      "(SELECT b, SUM(c) AS s FROM t WHERE a >= 1 GROUP BY b) d1 "
+      "JOIN (SELECT b, SUM(c) AS s FROM t WHERE a >= 1 GROUP BY b) d2 "
+      "ON d1.b = d2.b ORDER BY d1.b";
+  const std::string hoist_b =
+      "SELECT d1.b, d1.s, d2.s FROM "
+      "(SELECT b, SUM(c) AS s FROM t WHERE a >= 2 GROUP BY b) d1 "
+      "JOIN (SELECT b, SUM(c) AS s FROM t WHERE a >= 2 GROUP BY b) d2 "
+      "ON d1.b = d2.b ORDER BY d1.b";
+  expect_exact_replay(hoist_a, hoist_b, "HoistDuplicateDerivedTablesToCte");
+
+  // FuseSiblingDerivedAggregates (and toggle isolation via opt_bits).
+  session.plans.clear();
+  const std::string fuse_a =
+      "SELECT m.a, m.n, o.tot FROM "
+      "(SELECT a, COUNT(*) AS n FROM t GROUP BY a) m "
+      "JOIN (SELECT a, SUM(c) AS tot FROM t WHERE c > 0.5 GROUP BY a) o "
+      "ON m.a = o.a ORDER BY m.a";
+  const std::string fuse_b =
+      "SELECT m.a, m.n, o.tot FROM "
+      "(SELECT a, COUNT(*) AS n FROM t GROUP BY a) m "
+      "JOIN (SELECT a, SUM(c) AS tot FROM t WHERE c > 1.5 GROUP BY a) o "
+      "ON m.a = o.a ORDER BY m.a";
+  const auto fused_rows = Rows(fuse_a);
+  EXPECT_EQ(engine_->LastFusedSiblingAggregates(), 1U);
+  expect_exact_replay(fuse_a, fuse_b, "FuseSiblingDerivedAggregates");
+  {
+    const char* prev = platform::GetEnv("TINYLAMB_FUSE_SIBLING_AGG");
+    const std::string saved = prev != nullptr ? prev : "";
+    const bool had_prev = prev != nullptr;
+    platform::SetEnv("TINYLAMB_FUSE_SIBLING_AGG", "0", 1);
+    const uint64_t replays_toggle = PlanCacheStats().replays.load();
+    const auto unfused_rows = Rows(fuse_a);
+    if (had_prev) {
+      platform::SetEnv("TINYLAMB_FUSE_SIBLING_AGG", saved.c_str(), 1);
+    } else {
+      platform::UnsetEnv("TINYLAMB_FUSE_SIBLING_AGG");
+    }
+    EXPECT_EQ(unfused_rows, fused_rows);
+    EXPECT_EQ(PlanCacheStats().replays.load(), replays_toggle);
+  }
+
+  // RewriteDistributeJoinOverUnionAll (schema-only; must replay and not mark
+  // the fingerprint volatile, and must invalidate on DDL).
+  session.plans.clear();
+  const std::string dist_a =
+      "SELECT u.a, u.b, d.c FROM "
+      "(SELECT a, b FROM t UNION ALL SELECT a, b FROM td) u "
+      "JOIN td d ON u.a = d.a WHERE d.a >= 1 ORDER BY u.a, u.b";
+  const std::string dist_b =
+      "SELECT u.a, u.b, d.c FROM "
+      "(SELECT a, b FROM t UNION ALL SELECT a, b FROM td) u "
+      "JOIN td d ON u.a = d.a WHERE d.a >= 2 ORDER BY u.a, u.b";
+  expect_exact_replay(dist_a, dist_b, "RewriteDistributeJoinOverUnionAll");
+
+  RunSql(engine_.get(), context_.get(), "DROP TABLE td");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE td (a INT64, b VARCHAR(10), c FLOAT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO td VALUES (1, 'p', 1.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t replays_ddl = PlanCacheStats().replays.load();
+  const auto after_ddl = Rows(dist_a);
+  EXPECT_EQ(after_ddl.size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_ddl);
+}
+
+TEST_F(SqlEngineCoverageTest, LocalCtePlanCacheReplaysAndInvalidates) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE sales (grp VARCHAR(10), yr INT64, mo INT64, amt "
+         "FLOAT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO sales VALUES "
+         "('a', 2000, 1, 10.0), ('a', 2000, 2, 20.0), ('a', 2000, 3, 30.0), "
+         "('b', 2000, 1, 15.0), ('b', 2000, 2, 25.0), ('b', 2000, 3, 35.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  // Grouped + window CTE self-join (q47/q57 shape) exercises local CTEs moved
+  // into inherited_shared_ctes_ and cached via ExecuteSelectImpl.
+  const std::string q47_shape_a =
+      "WITH v1 AS ("
+      "  SELECT grp, yr, mo, SUM(amt) AS sum_amt, "
+      "         AVG(SUM(amt)) OVER (PARTITION BY grp, yr) AS avg_amt, "
+      "         RANK() OVER (PARTITION BY grp ORDER BY yr, mo) AS rn "
+      "  FROM sales WHERE yr = 2000 GROUP BY grp, yr, mo"
+      ") "
+      "SELECT cur.grp, cur.mo, cur.sum_amt, prev.sum_amt AS prev_amt "
+      "FROM v1 cur, v1 prev "
+      "WHERE cur.grp = prev.grp AND cur.rn = prev.rn + 1 AND cur.mo >= 2 "
+      "ORDER BY cur.grp, cur.mo";
+  const std::string q47_shape_b =
+      "WITH v1 AS ("
+      "  SELECT grp, yr, mo, SUM(amt) AS sum_amt, "
+      "         AVG(SUM(amt)) OVER (PARTITION BY grp, yr) AS avg_amt, "
+      "         RANK() OVER (PARTITION BY grp ORDER BY yr, mo) AS rn "
+      "  FROM sales WHERE yr = 2000 GROUP BY grp, yr, mo"
+      ") "
+      "SELECT cur.grp, cur.mo, cur.sum_amt, prev.sum_amt AS prev_amt "
+      "FROM v1 cur, v1 prev "
+      "WHERE cur.grp = prev.grp AND cur.rn = prev.rn + 1 AND cur.mo >= 3 "
+      "ORDER BY cur.grp, cur.mo";
+
+  const auto r1 = Rows(q47_shape_a);
+  ASSERT_EQ(r1.size(), 4U);
+  const auto names1 = engine_->ResultColumnNames();
+  ASSERT_EQ(session.plans.size(), 1U);
+  EXPECT_TRUE(session.plans.begin()->second->parameter_slots.empty());
+  const uint64_t hits_before = PlanCacheStats().hits.load();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const auto r2 = Rows(q47_shape_a);
+  EXPECT_EQ(r2, r1);
+  EXPECT_EQ(engine_->ResultColumnNames(), names1);
+  EXPECT_EQ(r2[0][2].type, ValueType::kDouble);
+  EXPECT_GT(PlanCacheStats().hits.load(), hits_before);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+  // Different literal must not replay the exact-parameter entry.
+  const uint64_t replays_diff = PlanCacheStats().replays.load();
+  const uint64_t mm_before = PlanCacheStats().parameter_mismatches.load();
+  const auto rb = Rows(q47_shape_b);
+  ASSERT_EQ(rb.size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_diff);
+  EXPECT_GT(PlanCacheStats().parameter_mismatches.load(), mm_before);
+
+  // DML visibility on replay, then ANALYZE (stats epoch) invalidation, then
+  // DDL (schema epoch) invalidation.
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO sales VALUES ('a', 2000, 3, 5.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t replays_dml = PlanCacheStats().replays.load();
+  const auto rb_dml = Rows(q47_shape_b);
+  ASSERT_EQ(rb_dml.size(), 2U);
+  EXPECT_DOUBLE_EQ(rb_dml[0][2].value.double_value, 35.0);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_dml);
+
+  RunSql(engine_.get(), context_.get(), "ANALYZE TABLE sales");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t inv_before = PlanCacheStats().epoch_invalidations.load();
+  const uint64_t replays_stats = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q47_shape_b), rb_dml);
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_before);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_stats);
+
+  // Shared grouped CTE self-join (q39 shape) and grouped outer over local CTE.
+  session.plans.clear();
+  const std::string q39_shape =
+      "WITH inv AS ("
+      "  SELECT grp, mo, SUM(amt) AS tot FROM sales WHERE yr = 2000 "
+      "  GROUP BY grp, mo HAVING SUM(amt) > 0"
+      ") "
+      "SELECT i1.grp, i1.mo, i2.mo FROM inv i1, inv i2 "
+      "WHERE i1.grp = i2.grp AND i1.mo = 1 AND i2.mo = 2 ORDER BY i1.grp";
+  const auto i1 = Rows(q39_shape);
+  ASSERT_EQ(i1.size(), 2U);
+  const uint64_t replays_q39 = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q39_shape), i1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_q39);
+
+  // q58 shape: three CTEs joined with arithmetic range.
+  session.plans.clear();
+  const std::string q58_shape =
+      "WITH c1 AS (SELECT grp, SUM(amt) AS s1 FROM sales WHERE mo = 1 GROUP BY "
+      "grp), "
+      "c2 AS (SELECT grp, SUM(amt) AS s2 FROM sales WHERE mo = 2 GROUP BY grp) "
+      "SELECT c1.grp, c1.s1, c2.s2 FROM c1, c2 "
+      "WHERE c1.grp = c2.grp AND c1.s1 BETWEEN 0.1 * c2.s2 AND 10.0 * c2.s2 "
+      "ORDER BY c1.grp";
+  const auto m1 = Rows(q58_shape);
+  ASSERT_EQ(m1.size(), 2U);
+  const uint64_t replays_q58 = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q58_shape), m1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_q58);
+
+  // Chained CTE with grouped outer (q54 shape without scalar subquery region).
+  session.plans.clear();
+  const std::string q54_shape =
+      "WITH base AS ("
+      "  SELECT grp, amt FROM sales WHERE mo = 1 "
+      "  UNION ALL "
+      "  SELECT grp, amt FROM sales WHERE mo = 2"
+      "), agg AS ("
+      "  SELECT grp, SUM(amt) AS rev FROM base GROUP BY grp"
+      "), seg AS ("
+      "  SELECT CAST(rev AS INT64) AS s FROM agg"
+      ") SELECT s, COUNT(*) AS cnt FROM seg GROUP BY s ORDER BY s";
+  const auto g1 = Rows(q54_shape);
+  ASSERT_EQ(g1.size(), 2U);
+  const uint64_t replays_q54 = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q54_shape), g1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_q54);
+
+  // q61 shape: two scalar-agg derived tables with DECIMAL(15, 4) casts.
+  session.plans.clear();
+  const std::string q61_shape =
+      "SELECT p, tot, CAST(p AS DECIMAL(15, 4)) / CAST(tot AS DECIMAL(15, 4)) "
+      "* 100 FROM "
+      "(SELECT SUM(amt) AS p FROM sales WHERE mo = 1) a, "
+      "(SELECT SUM(amt) AS tot FROM sales WHERE yr = 2000) b "
+      "ORDER BY p, tot LIMIT 10";
+  const auto d1 = Rows(q61_shape);
+  ASSERT_EQ(d1.size(), 1U);
+  const uint64_t replays_q61 = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(q61_shape), d1);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_q61);
+
+  // WITH RECURSIVE paired with a plain CTE (topo-CTE path) stays uncached.
+  session.plans.clear();
+  const std::string rec_sql =
+      "WITH RECURSIVE seed AS (SELECT 1 AS n FROM sales WHERE mo = 1 LIMIT 1), "
+      "r AS (SELECT n FROM seed UNION ALL SELECT n + 1 FROM r WHERE n < 3) "
+      "SELECT n FROM r ORDER BY n";
+  const auto rec1 = Rows(rec_sql);
+  ASSERT_EQ(rec1.size(), 3U);
+  const uint64_t replays_rec = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(rec_sql), rec1);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_rec);
+
+  // TABLESAMPLE inside a local CTE stays uncached.
+  session.plans.clear();
+  const std::string sample_sql =
+      "WITH v1 AS (SELECT grp, SUM(amt) AS s FROM sales TABLESAMPLE "
+      "BERNOULLI (100 PERCENT) WHERE yr = 2000 GROUP BY grp) "
+      "SELECT a.grp, b.s FROM v1 a, v1 b WHERE a.grp = b.grp ORDER BY a.grp";
+  ASSERT_EQ(Rows(sample_sql).size(), 2U);
+  const uint64_t replays_sample = PlanCacheStats().replays.load();
+  ASSERT_EQ(Rows(sample_sql).size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_sample);
+
+  // Clock-folded CTE stays uncached.
+  session.plans.clear();
+  const std::string now_sql =
+      "WITH v1 AS (SELECT grp, CURRENT_TIMESTAMP() AS ts FROM sales WHERE mo = "
+      "1) SELECT a.grp FROM v1 a, v1 b WHERE a.grp = b.grp ORDER BY a.grp";
+  ASSERT_EQ(Rows(now_sql).size(), 2U);
+  const uint64_t replays_now = PlanCacheStats().replays.load();
+  ASSERT_EQ(Rows(now_sql).size(), 2U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_now);
+
+  // Bounded step-budget truncation inside a CTE either skips caching or tags
+  // bounded_search_sql with the exact source text.
+  session.plans.clear();
+  engine_->SetSearchStepBudgetForTest(1);
+  ASSERT_EQ(Rows(q47_shape_a).size(), 4U);
+  for (const auto& [_, entry] : session.plans) {
+    ASSERT_NE(entry, nullptr);
+    ASSERT_NE(entry->select_shape, nullptr);
+    if (!entry->select_shape->bounded_search_sql.empty()) {
+      EXPECT_EQ(entry->select_shape->bounded_search_sql, q47_shape_a);
+    }
+  }
+  engine_->SetSearchStepBudgetForTest(0);
+
+  // DDL invalidates cached local-CTE plan.
+  session.plans.clear();
+  ASSERT_EQ(Rows(q39_shape).size(), 2U);
+  RunSql(engine_.get(), context_.get(), "DROP TABLE sales");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE sales (grp VARCHAR(10), yr INT64, mo INT64, amt "
+         "FLOAT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO sales VALUES ('c', 2000, 1, 1.0), ('c', 2000, 2, 2.0);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const uint64_t replays_ddl = PlanCacheStats().replays.load();
+  ASSERT_EQ(Rows(q39_shape).size(), 1U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_ddl);
+
+  // Materialized view presence disables caching of local-CTE plans.
+  RunSql(engine_.get(), context_.get(),
+         "CREATE MATERIALIZED VIEW mv_sales AS "
+         "SELECT grp, SUM(amt) AS s FROM sales GROUP BY grp");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  session.plans.clear();
+  const uint64_t replays_mv = PlanCacheStats().replays.load();
+  ASSERT_EQ(Rows(q39_shape).size(), 1U);
+  ASSERT_EQ(Rows(q39_shape).size(), 1U);
+  EXPECT_EQ(session.plans.size(), 0U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_mv);
+  RunSql(engine_.get(), context_.get(), "DROP MATERIALIZED VIEW mv_sales");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+
+  // Outer-inherited prebuilt CTE stays uncached and never pollutes session.
+  session.plans.clear();
+  auto prebuilt = std::make_shared<OocSharedCteState>(
+      Schema("ext_cte", {Column("grp", ValueType::kVarChar)}));
+  prebuilt->published.store(true);
+  SqlEngine prebuilt_engine(*database_);
+  ASSERT_SUCCESS(prebuilt_engine.RegisterPrebuiltCte("ext_cte", prebuilt));
+  const uint64_t replays_ext = PlanCacheStats().replays.load();
+  EXPECT_TRUE(RunSql(&prebuilt_engine, context_.get(),
+                     "WITH v1 AS (SELECT grp FROM ext_cte) "
+                     "SELECT a.grp FROM v1 a, v1 b WHERE a.grp = b.grp")
+                  .empty());
+  EXPECT_EQ(session.plans.size(), 0U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_ext);
 }
 
 // --------------------------------------------------------- runtime stats ----

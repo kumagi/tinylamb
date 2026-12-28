@@ -27,9 +27,19 @@
 #else
 #define TINYLAMB_FASTLANES_AVX2 0
 #endif
+#define TINYLAMB_FASTLANES_RUNTIME_AVX2 0
+#define TINYLAMB_FASTLANES_SIMD_TARGET
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+#include <immintrin.h>
+#define TINYLAMB_FASTLANES_AVX512 0
+#define TINYLAMB_FASTLANES_AVX2 0
+#define TINYLAMB_FASTLANES_RUNTIME_AVX2 1
+#define TINYLAMB_FASTLANES_SIMD_TARGET __attribute__((target("avx2")))
 #else
 #define TINYLAMB_FASTLANES_AVX512 0
 #define TINYLAMB_FASTLANES_AVX2 0
+#define TINYLAMB_FASTLANES_RUNTIME_AVX2 0
+#define TINYLAMB_FASTLANES_SIMD_TARGET
 #endif
 
 #include "common/platform/endian.hpp"
@@ -199,7 +209,8 @@ struct SimdBackend {
     }
   }
 };
-#elif TINYLAMB_FASTLANES_AVX512 || TINYLAMB_FASTLANES_AVX2
+#elif TINYLAMB_FASTLANES_AVX512 || TINYLAMB_FASTLANES_AVX2 || \
+    TINYLAMB_FASTLANES_RUNTIME_AVX2
 struct SimdBackend {
 #if TINYLAMB_FASTLANES_AVX512
 #define TL_MM(fn) _mm512_##fn
@@ -226,40 +237,48 @@ struct SimdBackend {
   using Vec = __m256i;
   static constexpr uint32_t kLanes32 = 8U;
   static constexpr uint32_t kLanes64 = 4U;
-  static Vec LoadV(const uint8_t* p) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec LoadV(const uint8_t* p) noexcept {
     return _mm256_loadu_si256(reinterpret_cast<const Vec*>(p));
   }
-  static void StoreV(void* p, Vec v) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static void StoreV(void* p, Vec v) noexcept {
     _mm256_storeu_si256(reinterpret_cast<Vec*>(p), v);
   }
-  static Vec Set64(uint64_t x) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec Set64(uint64_t x) noexcept {
     return _mm256_set1_epi64x(static_cast<long long>(x));
   }
-  static Vec CvtLo(Vec v) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec CvtLo(Vec v) noexcept {
     return _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v));
   }
-  static Vec CvtHi(Vec v) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec CvtHi(Vec v) noexcept {
     return _mm256_cvtepu32_epi64(_mm256_extracti128_si256(v, 1));
   }
 #endif
   using Vec32 = Vec;
   using Vec64 = Vec;
-  static Vec Set32(uint32_t x) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec Set32(uint32_t x) noexcept {
     return TL_MM(set1_epi32)(static_cast<int>(x));
   }
-  static Vec Load32(const uint8_t* p) noexcept { return LoadV(p); }
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec Load32(const uint8_t* p) noexcept {
+    return LoadV(p);
+  }
   template <unsigned S>
-  static Vec Srli32(Vec v) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec Srli32(Vec v) noexcept {
     return TL_MM(srli_epi32)(v, S);
   }
   template <unsigned S>
-  static Vec Slli32(Vec v) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec Slli32(Vec v) noexcept {
     return TL_MM(slli_epi32)(v, S);
   }
-  static Vec And32(Vec a, Vec b) noexcept { return TL_AND(a, b); }
-  static Vec Or32(Vec a, Vec b) noexcept { return TL_OR(a, b); }
-  static Vec Extract64(const uint8_t* w0, const uint8_t* w1, unsigned off,
-                       unsigned bw, Vec vmask) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec And32(Vec a, Vec b) noexcept {
+    return TL_AND(a, b);
+  }
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec Or32(Vec a, Vec b) noexcept {
+    return TL_OR(a, b);
+  }
+  TINYLAMB_FASTLANES_SIMD_TARGET static Vec Extract64(const uint8_t* w0,
+                                                      const uint8_t* w1,
+                                                      unsigned off, unsigned bw,
+                                                      Vec vmask) noexcept {
     Vec r =
         TL_MM(srl_epi64)(LoadV(w0), _mm_cvtsi32_si128(static_cast<int>(off)));
     if (off + bw > 64U) {
@@ -270,27 +289,28 @@ struct SimdBackend {
     return TL_AND(r, vmask);
   }
   template <bool kUnit>
-  static void Emit32(Vec v, Vec vbase, uint64_t /*base_u*/,
-                     [[maybe_unused]] uint64_t stride,
-                     int64_t* out_p) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static void Emit32(
+      Vec v, Vec vbase, uint64_t /*base_u*/, [[maybe_unused]] uint64_t stride,
+      int64_t* out_p) noexcept {
     const Vec lo = CvtLo(v), hi = CvtHi(v);
     if constexpr (kUnit) {
       StoreV(out_p, TL_MM(add_epi64)(vbase, lo));
       StoreV(out_p + (kLanes32 / 2U), TL_MM(add_epi64)(vbase, hi));
     } else {
       const Vec slo = Set64(stride & 0xFFFFFFFFULL), shi = Set64(stride >> 32U);
-      auto mul = [&](Vec q) noexcept {
-        return TL_MM(add_epi64)(
-            vbase,
-            TL_MM(add_epi64)(TL_MM(mul_epu32)(q, slo),
-                             TL_MM(slli_epi64)(TL_MM(mul_epu32)(q, shi), 32)));
-      };
-      StoreV(out_p, mul(lo));
-      StoreV(out_p + (kLanes32 / 2U), mul(hi));
+      const Vec lo_prod =
+          TL_MM(add_epi64)(TL_MM(mul_epu32)(lo, slo),
+                           TL_MM(slli_epi64)(TL_MM(mul_epu32)(lo, shi), 32));
+      const Vec hi_prod =
+          TL_MM(add_epi64)(TL_MM(mul_epu32)(hi, slo),
+                           TL_MM(slli_epi64)(TL_MM(mul_epu32)(hi, shi), 32));
+      StoreV(out_p, TL_MM(add_epi64)(vbase, lo_prod));
+      StoreV(out_p + (kLanes32 / 2U), TL_MM(add_epi64)(vbase, hi_prod));
     }
   }
-  static void Emit64(Vec v, Vec vbase, [[maybe_unused]] uint64_t base_u,
-                     uint64_t stride, bool unit, int64_t* out_p) noexcept {
+  TINYLAMB_FASTLANES_SIMD_TARGET static void Emit64(
+      Vec v, Vec vbase, [[maybe_unused]] uint64_t base_u, uint64_t stride,
+      bool unit, int64_t* out_p) noexcept {
     if (unit) {
       StoreV(out_p, TL_MM(add_epi64)(vbase, v));
       return;
@@ -313,54 +333,68 @@ struct SimdBackend {
 #endif
 
 #if TINYLAMB_FASTLANES_NEON || TINYLAMB_FASTLANES_AVX512 || \
-    TINYLAMB_FASTLANES_AVX2
-template <unsigned BW, bool kUnitStride>
-void UnpackTile1024U32Simd(const uint8_t* __restrict src, uint64_t base_u,
-                           uint64_t stride, int64_t* __restrict dst) noexcept {
+    TINYLAMB_FASTLANES_AVX2 || TINYLAMB_FASTLANES_RUNTIME_AVX2
+template <unsigned BW, bool kUnitStride, uint32_t Step>
+TINYLAMB_FASTLANES_SIMD_TARGET inline void UnpackTile1024U32Step(
+    const uint8_t* __restrict src, SimdBackend::Vec32 vmask,
+    SimdBackend::Vec64 vbase, uint64_t base_u, uint64_t stride,
+    int64_t* __restrict dst) noexcept {
+  constexpr uint32_t bit_pos = Step * BW;
+  constexpr unsigned off = bit_pos & 31U;
+  const uint8_t* w0 = src + (static_cast<size_t>(bit_pos >> 5U) * 128U);
+  int64_t* out_row = dst + (static_cast<size_t>(Step) * 32U);
+  for (uint32_t g = 0; g < 32U; g += SimdBackend::kLanes32) {
+    const size_t boff = size_t{g} * 4U;
+    auto v = SimdBackend::Load32(w0 + boff);
+    if constexpr (BW < 32U && off + BW <= 32U) {
+      if constexpr (off > 0U) {
+        v = SimdBackend::Srli32<off>(v);
+      }
+      if constexpr (off + BW < 32U) {
+        v = SimdBackend::And32(v, vmask);
+      }
+    } else if constexpr (BW < 32U) {
+      v = SimdBackend::Srli32<off>(v);
+      const auto hi =
+          SimdBackend::Slli32<32U - off>(SimdBackend::Load32(w0 + 128U + boff));
+      v = SimdBackend::And32(SimdBackend::Or32(v, hi), vmask);
+    }
+    SimdBackend::Emit32<kUnitStride>(v, vbase, base_u, stride, out_row + g);
+  }
+}
+
+template <unsigned BW, bool kUnitStride, size_t... Steps>
+TINYLAMB_FASTLANES_SIMD_TARGET inline void UnpackTile1024U32Steps(
+    const uint8_t* __restrict src, uint64_t base_u, uint64_t stride,
+    int64_t* __restrict dst, std::index_sequence<Steps...> /*seq*/) noexcept {
   const auto vmask = SimdBackend::Set32(BitMask<uint32_t>(BW));
   const auto vbase = SimdBackend::Set64(base_u);
-  auto run_step = [&]<uint32_t Step>() noexcept {
-    constexpr uint32_t bit_pos = Step * BW;
-    constexpr unsigned off = bit_pos & 31U;
-    const uint8_t* w0 = src + (static_cast<size_t>(bit_pos >> 5U) * 128U);
-    int64_t* out_row = dst + (static_cast<size_t>(Step) * 32U);
-    for (uint32_t g = 0; g < 32U; g += SimdBackend::kLanes32) {
-      const size_t boff = size_t{g} * 4U;
-      auto v = SimdBackend::Load32(w0 + boff);
-      if constexpr (BW < 32U && off + BW <= 32U) {
-        if constexpr (off > 0U) {
-          v = SimdBackend::Srli32<off>(v);
-        }
-        if constexpr (off + BW < 32U) {
-          v = SimdBackend::And32(v, vmask);
-        }
-      } else if constexpr (BW < 32U) {
-        v = SimdBackend::Srli32<off>(v);
-        const auto hi = SimdBackend::Slli32<32U - off>(
-            SimdBackend::Load32(w0 + 128U + boff));
-        v = SimdBackend::And32(SimdBackend::Or32(v, hi), vmask);
-      }
-      SimdBackend::Emit32<kUnitStride>(v, vbase, base_u, stride, out_row + g);
-    }
-  };
-  [&]<size_t... Steps>(std::index_sequence<Steps...>) noexcept {
-    (run_step.template operator()<static_cast<uint32_t>(Steps)>(), ...);
-  }(std::make_index_sequence<32>{});
+  (UnpackTile1024U32Step<BW, kUnitStride, static_cast<uint32_t>(Steps)>(
+       src, vmask, vbase, base_u, stride, dst),
+   ...);
+}
+
+template <unsigned BW, bool kUnitStride>
+TINYLAMB_FASTLANES_SIMD_TARGET void UnpackTile1024U32Simd(
+    const uint8_t* __restrict src, uint64_t base_u, uint64_t stride,
+    int64_t* __restrict dst) noexcept {
+  UnpackTile1024U32Steps<BW, kUnitStride>(src, base_u, stride, dst,
+                                          std::make_index_sequence<32>{});
 }
 
 template <bool kUnitStride, size_t... BWs>
-void DispatchUnpackU32Table(const uint8_t* src, unsigned bw, uint64_t base_u,
-                            uint64_t stride, int64_t* dst,
-                            std::index_sequence<BWs...> /*seq*/) noexcept {
+TINYLAMB_FASTLANES_SIMD_TARGET void DispatchUnpackU32Table(
+    const uint8_t* src, unsigned bw, uint64_t base_u, uint64_t stride,
+    int64_t* dst, std::index_sequence<BWs...> /*seq*/) noexcept {
   using Fn = void (*)(const uint8_t*, uint64_t, uint64_t, int64_t*) noexcept;
   static constexpr std::array<Fn, sizeof...(BWs)> kTable = {
       &UnpackTile1024U32Simd<static_cast<unsigned>(BWs + 1U), kUnitStride>...};
   kTable[bw - 1U](src, base_u, stride, dst);
 }
 
-void UnpackTile1024U64Simd(const uint8_t* __restrict src, unsigned bw,
-                           uint64_t base_u, uint64_t stride,
-                           int64_t* __restrict dst) noexcept {
+TINYLAMB_FASTLANES_SIMD_TARGET void UnpackTile1024U64Simd(
+    const uint8_t* __restrict src, unsigned bw, uint64_t base_u,
+    uint64_t stride, int64_t* __restrict dst) noexcept {
   const auto vmask = SimdBackend::Set64(BitMask<uint64_t>(bw));
   const auto vbase = SimdBackend::Set64(base_u);
   const bool unit = (stride == 1ULL);
@@ -378,6 +412,29 @@ void UnpackTile1024U64Simd(const uint8_t* __restrict src, unsigned bw,
     }
   }
 }
+
+TINYLAMB_FASTLANES_SIMD_TARGET void UnpackTile1024ForI64Simd(
+    const uint8_t* src, unsigned bw, uint64_t base_u, uint64_t stride,
+    int64_t* dst) noexcept {
+  if (bw <= 32U) {
+    if (stride == 1ULL) {
+      DispatchUnpackU32Table<true>(src, bw, base_u, 1ULL, dst,
+                                   std::make_index_sequence<32>{});
+    } else {
+      DispatchUnpackU32Table<false>(src, bw, base_u, stride, dst,
+                                    std::make_index_sequence<32>{});
+    }
+    return;
+  }
+  UnpackTile1024U64Simd(src, bw, base_u, stride, dst);
+}
+
+#if TINYLAMB_FASTLANES_RUNTIME_AVX2
+[[nodiscard]] inline bool HasRuntimeAvx2() noexcept {
+  static const bool kAvx2 = __builtin_cpu_supports("avx2") != 0;
+  return kAvx2;
+}
+#endif
 #endif
 
 }  // namespace
@@ -422,20 +479,17 @@ void UnpackTile1024ForI64(const uint8_t* src, unsigned bw, uint64_t base_u,
     return;
   }
 #if TINYLAMB_FASTLANES_NEON || TINYLAMB_FASTLANES_AVX512 || \
-    TINYLAMB_FASTLANES_AVX2
+    TINYLAMB_FASTLANES_AVX2 || TINYLAMB_FASTLANES_RUNTIME_AVX2
   if constexpr (std::endian::native == std::endian::little) {
-    if (bw <= 32U) {
-      if (stride == 1ULL) {
-        DispatchUnpackU32Table<true>(src, bw, base_u, 1ULL, dst,
-                                     std::make_index_sequence<32>{});
-      } else {
-        DispatchUnpackU32Table<false>(src, bw, base_u, stride, dst,
-                                      std::make_index_sequence<32>{});
-      }
+#if TINYLAMB_FASTLANES_RUNTIME_AVX2
+    if (HasRuntimeAvx2()) {
+      UnpackTile1024ForI64Simd(src, bw, base_u, stride, dst);
       return;
     }
-    UnpackTile1024U64Simd(src, bw, base_u, stride, dst);
+#else
+    UnpackTile1024ForI64Simd(src, bw, base_u, stride, dst);
     return;
+#endif
   }
 #endif
   UnpackTile1024ForI64Scalar(src, bw, base_u, stride, dst);

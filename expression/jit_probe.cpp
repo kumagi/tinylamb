@@ -199,7 +199,9 @@ std::optional<LambSsaProgram> BuildHtProbeSsa(const StageProgram& stage,
     return b.DescLoad(desc, off, SsaType::Ptr(alias));
   };
 
-  const SsaValueId table = load_ptr(offsetof(Desc, table), a_table);
+  const SsaValueId table = (star && bitset)
+                               ? kInvalidSsaValue
+                               : load_ptr(offsetof(Desc, table), a_table);
   const SsaValueId p0 = load_u64(offsetof(Desc, param0));
   const SsaValueId p1 = (direct || bitset || singleton)
                             ? load_u64(offsetof(Desc, param1))
@@ -233,24 +235,30 @@ std::optional<LambSsaProgram> BuildHtProbeSsa(const StageProgram& stage,
 
     const SsaValueId row_map = load_ptr(offsetof(Desc, key_row_map), a_in);
     const SsaValueId has_map = b.IsNotNullPtr(row_map);
-    auto ih_map = b.BeginIf("htp.map", has_map, std::array{SsaType::I64()});
+    // Compare `r32 == UINT32_MAX` in 32-bit so x86-64 uses `cmp r32, -1`
+    // (imm8) instead of burning a GPR on 64-bit `0x00000000FFFFFFFF`, and
+    // avoid a second `has_map` branch for `is_nr`.
+    auto ih_map = b.BeginIf("htp.map", has_map,
+                            std::array{SsaType::I64(), SsaType::Bool()});
     const SsaValueId r32 = b.LoadAt(row_map, logical[0], SsaType::U32(), 4);
-    b.BeginElse(ih_map, std::array{b.ZExt(r32, SsaType::I64())});
-    const auto row = b.EndIf(ih_map, std::array{logical[0]});
+    const SsaValueId r32_null =
+        b.ICmp(SsaCmpPred::kEq, r32,
+               b.ConstI(SsaType::U32(), static_cast<int64_t>(kNullRowIndex)));
+    b.BeginElse(ih_map, std::array{b.ZExt(r32, SsaType::I64()), r32_null});
+    const auto mapped =
+        b.EndIf(ih_map, std::array{logical[0], b.ConstBool(false)});
+    const SsaValueId row = mapped[0];
+    const SsaValueId is_nr = mapped[1];
 
-    const SsaValueId is_nr =
-        b.And(has_map, b.ICmp(SsaCmpPred::kEq, row[0],
-                              b.ConstI64(static_cast<int64_t>(kNullRowIndex))));
     auto ih_nr = b.BeginIf("htp.nr", is_nr, std::array{SsaType::Bool()});
     b.BeginElse(ih_nr, std::array{b.ConstBool(true)});
     const SsaValueId key_nulls = load_ptr(offsetof(Desc, key_nulls), a_in);
-    const SsaValueId kbit =
-        b.LoadBit(key_nulls, row[0], 1, /*maybe_absent=*/true);
+    const SsaValueId kbit = b.LoadBit(key_nulls, row, 1, /*maybe_absent=*/true);
     const auto is_null = b.EndIf(ih_nr, std::array{kbit});
 
     auto ih_k = b.BeginIf("htp.k", is_null[0], std::array{SsaType::I64()});
     b.BeginElse(ih_k, std::array{c_zero});
-    const SsaValueId kv = b.LoadAt(keys, row[0], SsaType::I64(), 8);
+    const SsaValueId kv = b.LoadAt(keys, row, SsaType::I64(), 8);
     const auto key = b.EndIf(ih_k, std::array{kv});
     return {is_null[0], key[0]};
   };
@@ -293,8 +301,13 @@ std::optional<LambSsaProgram> BuildHtProbeSsa(const StageProgram& stage,
     const SsaValueId slot = b.Sub(key, p0);
     const SsaValueId ok = b.ICmp(SsaCmpPred::kULe, slot, p1);
     auto ih = b.BeginIf("bs.rng", ok, std::array{SsaType::I64()});
+    const SsaValueId bs_tbl =
+        table != kInvalidSsaValue
+            ? table
+            : b.DescLoad(desc, offsetof(Desc, table), SsaType::Ptr(a_table),
+                         /*is_volatile=*/true);
     const SsaValueId word =
-        b.LoadAt(table, b.LShr(slot, b.ConstI64(6)), SsaType::I64(), 8);
+        b.LoadAt(bs_tbl, b.LShr(slot, b.ConstI64(6)), SsaType::I64(), 8);
     const SsaValueId bit =
         b.And(b.LShr(word, b.And(slot, b.ConstI64(63))), c_one);
     const SsaValueId res =

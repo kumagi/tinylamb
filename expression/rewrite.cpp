@@ -1179,6 +1179,10 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
     if (name == "sign" && num_or_null) {
       return MakeSB(t0);
     }
+    if (name == "safe_negate" && num_or_null) {
+      return t0 == VT::kNull ? NullBoolSB()
+                             : MakeSB(t0, false, ats[0].is_unsigned);
+    }
     if ((name == "is_nan" || name == "is_inf") && num_or_null) {
       return BoolSB();
     }
@@ -1196,6 +1200,33 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
     };
     if (fp_in(ats[0].type) && fp_in(ats[1].type)) {
       return MakeSB(VT::kDouble);
+    }
+  }
+  if (ats.size() == 2 &&
+      WordIn(" safe_add safe_subtract safe_multiply safe_divide ", name)) {
+    const VT t0 = ats[0].type, t1 = ats[1].type;
+    const auto num_or_null = [](VT t) {
+      return t == VT::kInt64 || t == VT::kDouble || t == VT::kNumeric ||
+             t == VT::kNull;
+    };
+    if (num_or_null(t0) && num_or_null(t1)) {
+      if (t0 == VT::kNull || t1 == VT::kNull) {
+        return NullBoolSB();
+      }
+      if (t0 == VT::kDouble || t1 == VT::kDouble || name == "safe_divide") {
+        return (name == "safe_divide" && t0 != VT::kDouble &&
+                t1 != VT::kDouble && (t0 == VT::kNumeric || t1 == VT::kNumeric))
+                   ? MakeSB(VT::kNumeric)
+                   : MakeSB(VT::kDouble);
+      }
+      if (t0 == VT::kNumeric || t1 == VT::kNumeric) {
+        return MakeSB(VT::kNumeric);
+      }
+      // Mixed INT64/UINT64 sign depends on the runtime result value.
+      if (ats[0].is_unsigned != ats[1].is_unsigned) {
+        return std::nullopt;
+      }
+      return MakeSB(VT::kInt64, false, ats[0].is_unsigned);
     }
   }
   if ((name == "starts_with" || name == "ends_with") && ats.size() == 2 &&

@@ -4,12 +4,18 @@
 
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/random_string.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/implementation_rules.hpp"
+#include "plan/join_ce.hpp"
 #include "plan/values_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -4494,6 +4500,381 @@ TEST(CascadesTest, EagerAggInnerJoinCrossTableGroupByWithNonUniquePartner) {
   EXPECT_FALSE(pre_has_rg);
 }
 
+TEST(CascadesTest, EagerAggTwoSidedInnerJoinOffersScaledPreAggAndGuards) {
+  auto ci_col = [](const char* n) {
+    Column c(n, ValueType::kVarChar);
+    c.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    return c;
+  };
+  auto u64_col = [](const char* n) {
+    Column c(n, ValueType::kInt64);
+    c.SetUnsigned(true);
+    return c;
+  };
+  struct InspectResult {
+    bool has_two_sided{false};
+    bool has_scale_proj{false};
+    bool has_scale_fn{false};
+    bool has_outer_coalesce{false};
+  };
+  auto run_case = [&](std::vector<Expression> gkeys,
+                      std::vector<NamedExpression> targets,
+                      Expression join_pred,
+                      LogicalOperator join_op = LogicalOperator::kJoin,
+                      bool both_pk = false,
+                      std::optional<Expression> having = std::nullopt) {
+    Memo memo;
+    (void)memo.Build({"x", "y"});
+    Column xk("k", ValueType::kInt64);
+    Column yk("k", ValueType::kInt64);
+    if (both_pk) {
+      xk = Column("k", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+      yk = Column("k", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    }
+    memo.SetTableSchemas(
+        {{"x", Schema("x", {xk, Column("g", ValueType::kInt64),
+                            Column("v1", ValueType::kInt64),
+                            Column("kd", ValueType::kDouble), ci_col("sc"),
+                            Column("sb", ValueType::kVarChar), u64_col("vu")})},
+         {"y",
+          Schema("y", {yk, Column("g", ValueType::kInt64),
+                       Column("v2", ValueType::kInt64),
+                       Column("kd", ValueType::kDouble), ci_col("sc"),
+                       Column("sb", ValueType::kVarChar), u64_col("vu")})}});
+    const GroupId gx = memo.EnsureGroup({"x"});
+    const GroupId gy = memo.EnsureGroup({"y"});
+    const GroupId jg = memo.EnsureDerivedGroup({"x", "y"}, "j");
+    memo.AddExpression(jg, LogicalExpression{.operation = join_op,
+                                             .children = {gx, gy},
+                                             .predicate = std::move(join_pred),
+                                             .join_type = 0});
+    const GroupId root = memo.EnsureDerivedGroup({"x", "y"}, "agg");
+    memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kAggregation,
+                                .children = {jg},
+                                .predicate = std::move(having),
+                                .target_list = std::move(targets),
+                                .grouping_sets = std::move(gkeys)});
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(root);
+
+    const Memo& m = search.GetMemo();
+    InspectResult res;
+    auto check_agg_input = [&](GroupId gid) {
+      const Group& cg = m.Get(gid);
+      if (cg.tag.starts_with("eager_scale_proj:")) {
+        res.has_scale_proj = true;
+        for (const LogicalExpression& pe : cg.expressions) {
+          if (pe.operation != LogicalOperator::kProjection ||
+              pe.children.size() != 1) {
+            continue;
+          }
+          for (const NamedExpression& pt : pe.target_list) {
+            if (pt.expression &&
+                pt.expression->ToString().find("__scale_partial_sum") !=
+                    std::string::npos) {
+              res.has_scale_fn = true;
+            }
+          }
+          for (const LogicalExpression& je :
+               m.Get(pe.children[0]).expressions) {
+            if (je.operation == LogicalOperator::kJoin &&
+                je.children.size() == 2 &&
+                m.Get(je.children[0]).tag.starts_with("eager_pre_agg:") &&
+                m.Get(je.children[1]).tag.starts_with("eager_pre_agg:")) {
+              res.has_two_sided = true;
+            }
+          }
+        }
+      } else if (cg.tag.starts_with("eager_agg_join:")) {
+        for (const LogicalExpression& je : cg.expressions) {
+          if (je.operation == LogicalOperator::kJoin &&
+              je.children.size() == 2 &&
+              m.Get(je.children[0]).tag.starts_with("eager_pre_agg:") &&
+              m.Get(je.children[1]).tag.starts_with("eager_pre_agg:")) {
+            res.has_two_sided = true;
+          }
+        }
+      }
+    };
+    for (const LogicalExpression& e : m.Get(root).expressions) {
+      if (e.operation == LogicalOperator::kAggregation &&
+          e.children.size() == 1) {
+        check_agg_input(e.children[0]);
+      } else if (e.operation == LogicalOperator::kProjection &&
+                 e.children.size() == 1 &&
+                 m.Get(e.children[0]).tag.starts_with("eager_final_agg:")) {
+        for (const NamedExpression& t : e.target_list) {
+          if (t.expression &&
+              t.expression->ToString().find("coalesce") != std::string::npos) {
+            res.has_outer_coalesce = true;
+          }
+        }
+        for (const LogicalExpression& fe : m.Get(e.children[0]).expressions) {
+          if (fe.operation == LogicalOperator::kAggregation &&
+              fe.children.size() == 1) {
+            check_agg_input(fe.children[0]);
+          }
+        }
+      }
+    }
+    return res;
+  };
+  const Expression eq_k = BinaryExpressionExp(
+      ColumnValueExp("x.k"), BinaryOperation::kEquals, ColumnValueExp("y.k"));
+
+  const auto both_sum = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("g", ColumnValueExp("x.g")),
+       NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2"))),
+       NamedExpression(
+           "n", AggregateExpressionExp(AggregationType::kCount, nullptr)),
+       NamedExpression("mn", AggregateExpressionExp(AggregationType::kMin,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k);
+  const auto one_sum_mn = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("g", ColumnValueExp("x.g")),
+       NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1")))},
+      eq_k);
+  const auto pure_minmax = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("g", ColumnValueExp("x.g")),
+       NamedExpression("mn", AggregateExpressionExp(AggregationType::kMin,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("mx", AggregateExpressionExp(AggregationType::kMax,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k);
+  const auto ungrouped = run_case(
+      {},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2"))),
+       NamedExpression(
+           "n", AggregateExpressionExp(AggregationType::kCount, nullptr))},
+      eq_k);
+  const auto cross_expr = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("s", AggregateExpressionExp(
+                                AggregationType::kSum,
+                                BinaryExpressionExp(ColumnValueExp("x.v1"),
+                                                    BinaryOperation::kAdd,
+                                                    ColumnValueExp("y.v2"))))},
+      eq_k);
+  const auto dist_agg = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("s", AggregateExpressionExp(AggregationType::kSum,
+                                                   ColumnValueExp("x.v1"),
+                                                   /*distinct=*/true))},
+      eq_k);
+  const auto non_equi = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      BinaryExpressionExp(ColumnValueExp("x.k"), BinaryOperation::kLessThan,
+                          ColumnValueExp("y.k")));
+  const auto outer_join = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k, LogicalOperator::kOuterJoin);
+  const auto unique_both = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k, LogicalOperator::kJoin, /*both_pk=*/true);
+  const auto with_having = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k, LogicalOperator::kJoin, false,
+      BinaryExpressionExp(ColumnValueExp("sx"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0))));
+  const auto mixed_type = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      BinaryExpressionExp(ColumnValueExp("x.k"), BinaryOperation::kEquals,
+                          ColumnValueExp("y.kd")));
+  const auto mixed_coll = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      BinaryExpressionExp(ColumnValueExp("x.sc"), BinaryOperation::kEquals,
+                          ColumnValueExp("y.sb")));
+  const auto same_ci_coll = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("sx", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("x.v1"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      BinaryExpressionExp(ColumnValueExp("x.sc"), BinaryOperation::kEquals,
+                          ColumnValueExp("y.sc")));
+  const auto u64_minmax = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("mn", AggregateExpressionExp(AggregationType::kMin,
+                                                    ColumnValueExp("x.vu"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k);
+  const auto ci_minmax = run_case(
+      {ColumnValueExp("x.g")},
+      {NamedExpression("mn", AggregateExpressionExp(AggregationType::kMin,
+                                                    ColumnValueExp("x.sc"))),
+       NamedExpression("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("y.v2")))},
+      eq_k);
+
+  EXPECT_TRUE(both_sum.has_two_sided);
+  EXPECT_TRUE(both_sum.has_scale_proj);
+  EXPECT_TRUE(both_sum.has_scale_fn);
+  EXPECT_FALSE(both_sum.has_outer_coalesce);
+  EXPECT_TRUE(one_sum_mn.has_two_sided);
+  EXPECT_TRUE(one_sum_mn.has_scale_fn);
+  EXPECT_TRUE(pure_minmax.has_two_sided);
+  EXPECT_FALSE(pure_minmax.has_scale_proj);
+  EXPECT_TRUE(ungrouped.has_two_sided);
+  EXPECT_TRUE(ungrouped.has_outer_coalesce);
+  EXPECT_TRUE(same_ci_coll.has_two_sided);
+  EXPECT_FALSE(cross_expr.has_two_sided);
+  EXPECT_FALSE(dist_agg.has_two_sided);
+  EXPECT_FALSE(non_equi.has_two_sided);
+  EXPECT_FALSE(outer_join.has_two_sided);
+  EXPECT_FALSE(unique_both.has_two_sided);
+  EXPECT_FALSE(with_having.has_two_sided);
+  EXPECT_FALSE(mixed_type.has_two_sided);
+  EXPECT_FALSE(mixed_coll.has_two_sided);
+  EXPECT_FALSE(u64_minmax.has_two_sided);
+  EXPECT_FALSE(ci_minmax.has_two_sided);
+}
+
+TEST(CascadesTest, EagerAggTwoSidedCanonicalizesCommutedInnerJoinGroups) {
+  Memo memo;
+  (void)memo.Build({"x", "y"});
+  memo.SetTableSchemas({{"x", Schema("x", {Column("k", ValueType::kInt64),
+                                           Column("v", ValueType::kInt64)})},
+                        {"y", Schema("y", {Column("k", ValueType::kInt64),
+                                           Column("v", ValueType::kInt64)})}});
+  const GroupId gx = memo.EnsureGroup({"x"});
+  const GroupId gy = memo.EnsureGroup({"y"});
+  const GroupId jg = memo.EnsureDerivedGroup({"x", "y"}, "j");
+  memo.AddExpression(
+      jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gx, gy},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("x", "k")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("y", "k"))),
+                            .join_type = 0});
+  memo.AddExpression(
+      jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gy, gx},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("y", "k")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("x", "k"))),
+                            .join_type = 0});
+  const GroupId root = memo.EnsureDerivedGroup({"x", "y"}, "agg");
+  memo.AddExpression(
+      root,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {jg},
+          .target_list = {NamedExpression(
+              "c", AggregateExpressionExp(AggregationType::kCount, nullptr))}});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.ExploreForTest(root);
+
+  const Memo& m = search.GetMemo();
+  size_t eager_joins = 0;
+  size_t eager_projs = 0;
+  size_t eager_finals = 0;
+  for (GroupId gid = 0; gid < m.GroupCount(); ++gid) {
+    if (m.FindGroup(gid) != gid) {
+      continue;
+    }
+    const std::string& tag = m.Get(gid).tag;
+    eager_joins += static_cast<size_t>(tag.starts_with("eager_agg_join:"));
+    eager_projs += static_cast<size_t>(tag.starts_with("eager_scale_proj:"));
+    eager_finals += static_cast<size_t>(tag.starts_with("eager_final_agg:"));
+  }
+  EXPECT_EQ(eager_joins, 1U);
+  EXPECT_EQ(eager_projs, 1U);
+  EXPECT_EQ(eager_finals, 1U);
+}
+
+TEST(CascadesTest, JoinEnumerationCapIgnoresTaggedDerivedGroups) {
+  Memo memo;
+  std::vector<std::string> rels;
+  rels.reserve(12);
+  for (int i = 0; i < 12; ++i) {
+    rels.push_back("t" + std::to_string(i));
+  }
+  (void)memo.Build(rels);
+  std::unordered_map<std::string, Schema> schemas;
+  for (const std::string& r : rels) {
+    schemas.emplace(r, Schema(r, {Column("k", ValueType::kInt64)}));
+  }
+  memo.SetTableSchemas(std::move(schemas));
+  const auto eq = [](const std::string& a, const std::string& b) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(a, "k")),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(b, "k")));
+  };
+  const GroupId g0 = memo.EnsureGroup({"t0"});
+  const GroupId g1 = memo.EnsureGroup({"t1"});
+  const GroupId g2 = memo.EnsureGroup({"t2"});
+  const GroupId g01 = memo.EnsureGroup({"t0", "t1"});
+  memo.AddExpression(g01, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                            .children = {g0, g1},
+                                            .predicate = eq("t0", "t1"),
+                                            .join_type = 0});
+  const GroupId g012 = memo.EnsureGroup({"t0", "t1", "t2"});
+  memo.AddExpression(g012,
+                     LogicalExpression{.operation = LogicalOperator::kJoin,
+                                       .children = {g01, g2},
+                                       .predicate = eq("t1", "t2"),
+                                       .join_type = 0});
+  for (int i = 0; i < 260; ++i) {
+    ASSERT_NE(memo.EnsureDerivedGroup({"t0"},
+                                      "eager_pre_agg:pad_" + std::to_string(i)),
+              kInvalidGroup);
+  }
+  ASSERT_GE(memo.GroupCount(), 256U);
+
+  RuleSet rules;
+  for (const auto& r : RuleSet::Default().Rules()) {
+    if (r.Name() == "join_enumeration") {
+      rules.Add(r);
+      break;
+    }
+  }
+  SearchEngine search(std::move(memo), rules);
+  search.ExploreForTest(g012);
+
+  EXPECT_TRUE(search.AppliedRuleNames().contains("join_enumeration"));
+  EXPECT_FALSE(search.GetMemo().JoinEnumerationDegraded());
+}
+
 TEST(CascadesTest, CloneAggregatePreservesPartialMode) {
   for (PartialAggMode mode :
        {PartialAggMode::kNone, PartialAggMode::kPartial,
@@ -5507,6 +5888,321 @@ TEST(CascadesTest,
 
   EXPECT_EQ(exact_narrow_groups, 0U);
   EXPECT_GT(extra_filter_col_groups, 0U);
+}
+
+TEST(CascadesTest, SafePlannerPushdownExpressionGuardsLikePatterns) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema sx(
+      "x", {Column("s", ValueType::kVarChar), Column("s2", ValueType::kVarChar),
+            ci_col, bin_col, Column("i", ValueType::kInt64),
+            Column("b", ValueType::kBytes)});
+  Memo memo;
+  (void)memo.Build({"x"});
+  memo.SetTableSchemas({{"x", sx}});
+
+  const auto col = [](const char* name) {
+    return ColumnValueExp(ColumnName("x", name));
+  };
+  const auto slot = [](size_t idx, Value v) {
+    return std::make_shared<ParameterSlot>(idx, std::move(v));
+  };
+  const auto prep_slot = [](size_t idx) {
+    return std::make_shared<ParameterSlot>(idx, ValueType::kVarChar, nullptr);
+  };
+  const auto like = [](Expression lhs, Expression rhs,
+                       BinaryOperation op = BinaryOperation::kLike) {
+    return BinaryExpressionExp(std::move(lhs), op, std::move(rhs));
+  };
+
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("%tomato%")))));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo,
+      like(col("s"), slot(0, Value("%tomato%")), BinaryOperation::kNotLike)));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("bin"), slot(0, Value("a\\\\b\\%")))));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("a\\_b")))));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), ConstantValueExp(Value()))));
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(ConstantValueExp(Value()), slot(0, Value("a\\")))));
+
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("a\\")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("a_")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("ci"), slot(0, Value("%tomato%")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), prep_slot(0))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), col("s2"))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), FunctionCallExp("trim", {slot(0, Value("a\\ "))}))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), FunctionCallExp("coalesce",
+                                           {slot(0, Value("a%")),
+                                            ConstantValueExp(Value("b%"))}))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("i"), slot(0, Value("a%")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("b"), slot(0, Value::Bytes("a%")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value(int64_t{1})))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, like(col("s"), slot(0, Value("\"a\"").WithJson()))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo,
+      like(col("bin"), slot(0, Value("a%").WithCollation(static_cast<uint8_t>(
+                                   Collation::kCaseInsensitive))))));
+  // Collations > Collation::kCaseInsensitive are rejected by Value/Column
+  // setters; verify the public boundary rejects non-collated JSON tags and
+  // preserves valid binary/none comparisons while failing closed on conflicts.
+  EXPECT_TRUE(rule_detail::SafePlannerPushdownExpression(
+      memo, BinaryExpressionExp(col("bin"), BinaryOperation::kEquals,
+                                slot(0, Value("a")))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo, BinaryExpressionExp(col("bin"), BinaryOperation::kEquals,
+                                slot(0, Value("\"a\"").WithJson()))));
+  EXPECT_FALSE(rule_detail::SafePlannerPushdownExpression(
+      memo,
+      BinaryExpressionExp(col("bin"), BinaryOperation::kEquals,
+                          slot(0, Value("a").WithCollation(static_cast<uint8_t>(
+                                      Collation::kCaseInsensitive))))));
+}
+
+TEST(CascadesTest, FilterImpliesEqOrAndScanMergeDeduplicateInAndOr) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sn("nation", {Column("n_nationkey", ValueType::kInt64),
+                             Column("n_name", ValueType::kVarChar),
+                             Column("u", ValueType::kInt64), ci_col});
+  Memo memo;
+  const GroupId gn1 = memo.Build({"n1"});
+  memo.SetTableSchemas({{"n1", sn}});
+
+  const auto col = [](const char* rel, const char* name) {
+    return ColumnValueExp(ColumnName(rel, name));
+  };
+  const auto eq = [](Expression c, Value v) {
+    return BinaryExpressionExp(std::move(c), BinaryOperation::kEquals,
+                               ConstantValueExp(std::move(v)));
+  };
+  const Expression sa_or_uk = BinaryExpressionExp(
+      eq(col("n1", "n_name"), Value("SA")), BinaryOperation::kOr,
+      eq(col("n1", "n_name"), Value("UK")));
+  const Expression sa_in_uk = InExpressionExp(
+      col("n1", "n_name"),
+      {ConstantValueExp(Value("SA")), ConstantValueExp(Value("UK"))});
+  const Expression sa_only = eq(col("n1", "n_name"), Value("SA"));
+  const Expression sa_in_null = InExpressionExp(
+      col("n1", "n_name"),
+      {ConstantValueExp(Value("SA")), ConstantValueExp(Value())});
+  const Expression in_u_signed =
+      InExpressionExp(col("n1", "u"), {ConstantValueExp(Value(int64_t{1}))});
+  const Expression eq_u_unsigned =
+      eq(col("n1", "u"), Value(int64_t{1}).WithUnsigned());
+  const Expression eq_ci_plain = eq(col("n1", "ci"), Value("a"));
+  const Expression eq_ci_upper = eq(col("n1", "ci"), Value("A"));
+  const Expression eq_ci_bin =
+      eq(col("n1", "ci"),
+         Value("a").WithCollation(static_cast<uint8_t>(Collation::kBinary)));
+
+  EXPECT_TRUE(rule_detail::FilterImpliesEqOr(sa_in_uk, sa_or_uk, false));
+  EXPECT_TRUE(rule_detail::FilterImpliesEqOr(sa_or_uk, sa_in_uk, false));
+  EXPECT_TRUE(rule_detail::FilterImpliesEqOr(sa_only, sa_in_uk, false));
+  EXPECT_FALSE(rule_detail::FilterImpliesEqOr(sa_in_uk, sa_only, false));
+  EXPECT_FALSE(rule_detail::FilterImpliesEqOr(sa_in_uk, sa_in_null, false));
+  EXPECT_FALSE(
+      rule_detail::FilterImpliesEqOr(in_u_signed, eq_u_unsigned, false));
+  EXPECT_FALSE(rule_detail::FilterImpliesEqOr(eq_ci_plain, eq_ci_upper, false));
+  EXPECT_FALSE(rule_detail::FilterImpliesEqOr(eq_ci_plain, eq_ci_bin, false));
+
+  ASSERT_TRUE(memo.MergeScanFilter(gn1, sa_or_uk));
+  ASSERT_TRUE(memo.MergeScanFilter(gn1, sa_in_uk));
+  ASSERT_NE(memo.Get(gn1).filter, nullptr);
+  EXPECT_EQ(memo.Get(gn1).filter->Type(), TypeTag::kInExp)
+      << memo.Get(gn1).filter->ToString();
+
+  ASSERT_TRUE(memo.MergeScanFilter(gn1, sa_or_uk));
+  EXPECT_EQ(memo.Get(gn1).filter->Type(), TypeTag::kInExp)
+      << memo.Get(gn1).filter->ToString();
+
+  ASSERT_TRUE(memo.MergeScanFilter(gn1, sa_only));
+  EXPECT_EQ(memo.Get(gn1).filter->Type(), TypeTag::kBinaryExp)
+      << memo.Get(gn1).filter->ToString();
+
+  Memo memo_null;
+  const GroupId gn_null = memo_null.Build({"n1"});
+  memo_null.SetTableSchemas({{"n1", sn}});
+  ASSERT_TRUE(memo_null.MergeScanFilter(gn_null, sa_or_uk));
+  ASSERT_TRUE(memo_null.MergeScanFilter(gn_null, sa_in_null));
+  EXPECT_EQ(SplitConjuncts(memo_null.Get(gn_null).filter).size(), 2U)
+      << memo_null.Get(gn_null).filter->ToString();
+
+  // RBO PushSingleRelConjunctsIntoJoin -> MergeFilterIntoScanSlot (Q07 path):
+  // OR envelope already on scan n1, then IN arrives on non-base inner join.
+  Memo memo_rbo;
+  (void)memo_rbo.Build({"n1", "n2"});
+  const GroupId rscan1 = memo_rbo.EnsureGroup({"n1"});
+  const GroupId rscan2 = memo_rbo.EnsureGroup({"n2"});
+  memo_rbo.SetTableSchemas({{"n1", sn}, {"n2", sn}});
+  ASSERT_TRUE(memo_rbo.MergeScanFilter(rscan1, sa_or_uk));
+  const GroupId rjoin = memo_rbo.EnsureDerivedGroup({"n1", "n2"}, "join_in");
+  ASSERT_TRUE(memo_rbo.AddExpression(
+      rjoin, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {rscan1, rscan2},
+                               .predicate = sa_in_uk}));
+  const normalize::NormalizedMemoRoot norm =
+      RunRbo(memo_rbo, rjoin, {}, /*allow_strengthen_base_scans=*/true);
+  const auto& jexprs = memo_rbo.Get(norm.root).expressions;
+  ASSERT_FALSE(jexprs.empty());
+  bool found_dedup_n1 = false;
+  for (GroupId gid = 0; gid < memo_rbo.GroupCount(); ++gid) {
+    const Group& g = memo_rbo.Get(gid);
+    if (g.relations == std::vector<std::string>{"n1"} && g.filter != nullptr) {
+      EXPECT_EQ(SplitConjuncts(g.filter).size(), 1U) << g.filter->ToString();
+      if (g.filter->Type() == TypeTag::kInExp) {
+        found_dedup_n1 = true;
+      }
+    }
+  }
+  EXPECT_TRUE(found_dedup_n1);
+
+  Memo memo_throw;
+  const GroupId gt = memo_throw.Build({"n1"});
+  memo_throw.SetTableSchemas({{"n1", sn}});
+  const Expression div0 = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide, col("n1", "n_nationkey")),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+  ASSERT_TRUE(memo_throw.MergeScanFilter(gt, sa_or_uk));
+  ASSERT_TRUE(memo_throw.MergeScanFilter(gt, div0));
+  ASSERT_TRUE(memo_throw.MergeScanFilter(gt, sa_in_uk));
+  EXPECT_EQ(SplitConjuncts(memo_throw.Get(gt).filter).size(), 3U)
+      << memo_throw.Get(gt).filter->ToString();
+}
+
+TEST(CascadesTest, FactorJoinCompositeKeyConditionalSelectivity) {
+  const std::string prefix = "cascades_fj_comp_" + RandomString();
+  auto db_or = Database::Create(prefix);
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+
+  const Schema sp(
+      "p", {Column("pk", ValueType::kInt64), Column("tag", ValueType::kInt64)});
+  const Schema sps(
+      "ps", {Column("pk", ValueType::kInt64), Column("sk", ValueType::kInt64)});
+  const Schema sli(
+      "li", {Column("pk", ValueType::kInt64), Column("sk", ValueType::kInt64)});
+  const Schema sdisj("ps_disj", {Column("pk", ValueType::kInt64),
+                                 Column("sk", ValueType::kInt64)});
+  constexpr int64_t kParts = 500;
+  constexpr int64_t kSupps = 400;
+  constexpr int64_t kSuppsPerPart = 4;
+  constexpr int64_t kRowsPerPair = 5;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tp, db->CreateTable(tx, sp));
+    ASSIGN_OR_ASSERT_FAIL(Table, tps, db->CreateTable(tx, sps));
+    ASSIGN_OR_ASSERT_FAIL(Table, tli, db->CreateTable(tx, sli));
+    ASSIGN_OR_ASSERT_FAIL(Table, tdisj, db->CreateTable(tx, sdisj));
+    for (int64_t pk = 1; pk <= kParts; ++pk) {
+      ASSERT_SUCCESS(
+          tp.Insert(tx.txn_, Row({Value(pk), Value(int64_t{pk <= 50 ? 1 : 0})}))
+              .GetStatus());
+      for (int64_t s = 0; s < kSuppsPerPart; ++s) {
+        const int64_t sk = ((pk + s * 100) % kSupps) + 1;
+        ASSERT_SUCCESS(
+            tps.Insert(tx.txn_, Row({Value(pk), Value(sk)})).GetStatus());
+        ASSERT_SUCCESS(tdisj.Insert(tx.txn_, Row({Value(pk), Value(sk + 1000)}))
+                           .GetStatus());
+        for (int64_t r = 0; r < kRowsPerPair; ++r) {
+          ASSERT_SUCCESS(
+              tli.Insert(tx.txn_, Row({Value(pk), Value(sk)})).GetStatus());
+        }
+      }
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "p"));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "ps"));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "li"));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "ps_disj"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tp, tx.GetTable("p"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tps, tx.GetTable("ps"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tli, tx.GetTable("li"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tdisj, tx.GetTable("ps_disj"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stp,
+                        tx.GetStats("p"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stps,
+                        tx.GetStats("ps"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stli,
+                        tx.GetStats("li"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stdisj,
+                        tx.GetStats("ps_disj"));
+
+  const auto eval_three = [&](const char* a_li, const char* a_ps,
+                              const std::shared_ptr<Table>& ps_tbl,
+                              const std::shared_ptr<TableStatistics>& ps_st) {
+    Memo memo;
+    const Expression eq_lp = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(a_li, "pk")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("p", "pk")));
+    const Expression eq_psp = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(a_ps, "pk")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("p", "pk")));
+    const Expression eq_lps_pk = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(a_li, "pk")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(a_ps, "pk")));
+    const Expression eq_lps_sk = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(a_li, "sk")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(a_ps, "sk")));
+    const Expression filt_p = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("p", "tag")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    (void)memo.Build({a_li, a_ps, "p"}, {{eq_lp, {a_li, "p"}},
+                                         {eq_psp, {a_ps, "p"}},
+                                         {eq_lps_pk, {a_li, a_ps}},
+                                         {eq_lps_sk, {a_li, a_ps}},
+                                         {filt_p, {"p"}}});
+    memo.SetTableSchemas({{a_li, sli}, {a_ps, ps_tbl->GetSchema()}, {"p", sp}});
+    RuleContext rc;
+    rc.tables = {{a_li, tli}, {a_ps, ps_tbl}, {"p", tp}};
+    rc.statistics = {{a_li, stli}, {a_ps, ps_st}, {"p", stp}};
+    auto cache = MakeJoinCeCache();
+    EXPECT_TRUE(PrimeJoinCeCache(*cache, memo, {a_li, a_ps, "p"},
+                                 {eq_lp, eq_psp, eq_lps_pk, eq_lps_sk}, rc,
+                                 false));
+    return EvalCachedJoinCeAndLpBound(*cache, memo.RelBits({a_li, a_ps, "p"}),
+                                      true, false);
+  };
+
+  // True cardinality: 50 * 4 * 5 = 1000 (independent 1-col product gave ~10).
+  const JoinCeOutcome matched = eval_three("li", "ps", tps, stps);
+  EXPECT_EQ(matched.ce.source, JoinCeSource::kFactorJoin);
+  EXPECT_GT(matched.ce.rows, 400.0);
+  EXPECT_LT(matched.ce.rows, 2500.0);
+
+  // Reversed alias order must produce the same order-of-magnitude estimate.
+  const JoinCeOutcome reversed = eval_three("z_li", "a_ps", tps, stps);
+  EXPECT_EQ(reversed.ce.source, JoinCeSource::kFactorJoin);
+  EXPECT_GT(reversed.ce.rows, 400.0);
+  EXPECT_LT(reversed.ce.rows, 2500.0);
+
+  // Disjoint secondary key ranges must remain 0 (not inflated by sel_cond).
+  const JoinCeOutcome disjoint = eval_three("li", "ps_disj", tdisj, stdisj);
+  EXPECT_EQ(disjoint.ce.source, JoinCeSource::kFactorJoin);
+  EXPECT_DOUBLE_EQ(disjoint.ce.rows, 0.0);
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

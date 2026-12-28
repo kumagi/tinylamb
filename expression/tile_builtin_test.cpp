@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -19,11 +21,13 @@
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/evaluation_context.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/lamb_stage_arena.hpp"
+#include "expression/partial_sum_avg_header.hpp"
 #include "gtest/gtest.h"
 #include "type/collation.hpp"
 #include "type/column.hpp"
@@ -160,8 +164,8 @@ void ExpectTileMatchesAstValues(ScalarFunctionId id,
 TEST(TileBuiltinTest, RegistryCoversAll286DeclaredIdsAndRejectsMissingSpecs) {
   using enum ScalarFunctionId;
 
-  EXPECT_EQ(TileBuiltinRegistry::kTotalDeclaredCount, 287U);
-  EXPECT_EQ(TileBuiltinRegistry::Entries().size(), 287U);
+  EXPECT_EQ(TileBuiltinRegistry::kTotalDeclaredCount, 288U);
+  EXPECT_EQ(TileBuiltinRegistry::Entries().size(), 288U);
   EXPECT_FALSE(SupportsTileBuiltin(kUnknown));
   EXPECT_EQ(DescribeTileBuiltin(kUnknown).kind, TileBuiltinKind::kUnsupported);
   EXPECT_FALSE(SupportsTileBuiltin(static_cast<ScalarFunctionId>(9999)));
@@ -2176,6 +2180,86 @@ TEST(TileBuiltinTest, TypedUint64AndTimestampIntervalExtractMatchAst) {
       auto ast = ExecuteFunction(fn, {Value::Interval(ivs[r])});
       ASSERT_TRUE(ast.HasValue()) << fn << " row=" << r;
       EXPECT_EQ(dst[r], ast.Value().value.int_value) << fn << " row=" << r;
+    }
+  }
+}
+
+TEST(TileBuiltinTest, ScalePartialSumMatchesAstAcrossTypedTileAndArena) {
+  auto make_int = [](int64_t count, platform::Int128 total, uint8_t flags) {
+    std::string buf(PartialSumAvgHeader::kByteSize, '\0');
+    EncodePartialSumAvgHeader(buf.data(), count, total, flags);
+    return buf;
+  };
+  ExactF64Sum nz;
+  nz.Add(-0.0);
+  std::string dbl_buf(PartialSumAvgHeader::kByteSize, '\0');
+  EncodePartialSumAvgHeader(
+      dbl_buf.data(), 1, 0,
+      PartialSumAvgHeader::kFlagDouble | PartialSumAvgHeader::kFlagHasExact);
+  nz.Append(&dbl_buf);
+
+  const std::array<std::string, 8> blobs = {
+      make_int(1, INT64_MAX, 0),
+      make_int(1, INT64_MIN, 0),
+      make_int(1, UINT64_MAX, PartialSumAvgHeader::kFlagUint64),
+      make_int(2, 10, 0),
+      make_int(0, 0, 0),
+      dbl_buf,
+      make_int(INT64_MAX / 2 + 1, 0, 0),
+      make_int(1, 5, 0),
+  };
+  const std::array<int64_t, 8> weights = {3, 1, 4, 0, 5, 7, 2, -1};
+  LambStageArena arena;
+  std::array<StringSlice, 8> in_slices{};
+  for (size_t i = 0; i < blobs.size(); ++i) {
+    const StringSlice* s = arena.Borrow(blobs[i]);
+    ASSERT_NE(s, nullptr);
+    in_slices[i] = *s;
+  }
+  const std::array<TileColView, 2> args = {
+      TileColView{.data = in_slices.data(),
+                  .type = ValueType::kBytes,
+                  .encoding = TileColEncoding::kStringSlice},
+      TileColView{.data = weights.data(),
+                  .type = ValueType::kInt64,
+                  .encoding = TileColEncoding::kInt64},
+  };
+  std::array<StringSlice, 8> dst{};
+  uint64_t out_null = ~uint64_t{0};
+  uint64_t err_mask = ~uint64_t{0};
+  TileColOut out{.data = dst.data(),
+                 .null_bitmap = &out_null,
+                 .type = ValueType::kBytes,
+                 .encoding = TileColEncoding::kStringSlice};
+  Status first_err;
+
+  const uint32_t rc = TinylambCallBuiltinTileWithSpec(
+      ScalarFunctionId::kInternalScalePartialSum, nullptr, args.data(), 2,
+      nullptr, 8, &out, &err_mask, &arena, nullptr, &first_err);
+
+  ASSERT_EQ(rc, kTileBuiltinOk);
+  EXPECT_EQ(err_mask, (uint64_t{1} << 6) | (uint64_t{1} << 7));
+  EXPECT_EQ(first_err.GetCode(), StatusCode::kIsInfinity);
+  for (uint32_t r = 0; r < 8; ++r) {
+    const auto ast = ExecuteFunction(
+        "__scale_partial_sum", {Value::Bytes(blobs[r]), Value(weights[r])});
+    const auto tr = arena.TextResult(ScalarFunctionId::kInternalScalePartialSum,
+                                     /*bytes=*/true, blobs[r], std::nullopt,
+                                     weights[r], std::nullopt, std::nullopt);
+    if (!ast.HasValue()) {
+      EXPECT_TRUE(((err_mask >> r) & 1U) != 0U) << r;
+      EXPECT_TRUE(((out_null >> r) & 1U) != 0U) << r;
+      EXPECT_EQ(tr.GetStatus().GetCode(), ast.GetStatus().GetCode()) << r;
+    } else if (ast.Value().IsNull()) {
+      EXPECT_TRUE(((out_null >> r) & 1U) != 0U) << r;
+      ASSERT_TRUE(tr.HasValue()) << r;
+      EXPECT_EQ(tr.Value(), nullptr) << r;
+    } else {
+      EXPECT_EQ((out_null >> r) & 1U, 0U) << r;
+      EXPECT_EQ(dst[r].View(), ast.Value().value.varchar_value) << r;
+      ASSERT_TRUE(tr.HasValue()) << r;
+      ASSERT_NE(tr.Value(), nullptr) << r;
+      EXPECT_EQ(tr.Value()->View(), ast.Value().value.varchar_value) << r;
     }
   }
 }

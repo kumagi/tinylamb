@@ -6,6 +6,7 @@
 
 #include "common/join_kind.hpp"
 #include "common/late_materialization.hpp"
+#include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/high_program.hpp"
 #include "expression/lookup_seek.hpp"
 #include "expression/statement.hpp"
@@ -91,6 +92,7 @@ struct HighJoin {
   LateMaterializationIdentity identity{};
   LateMaterializationRowIdBinding row_id{};
   std::vector<slot_t> projection;
+  std::vector<JoinSafeKeyGuard> safe_key_guards;
 };
 struct HighFreeJoin {
   struct Atom {

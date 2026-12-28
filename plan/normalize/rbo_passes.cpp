@@ -428,18 +428,174 @@ enum class MergeScanResult : uint8_t {
   kFoldedFalse,
 };
 
-MergeScanResult MergeFilterIntoScanSlot(NodePtr& slot, const Expr& pred,
-                                        bool branch_local) {
+Expr QualifyConjunct(const Memo& m, const StrVec& rels, const Expr& conjunct);
+
+struct ConstEqSet {
+  Str col_key;
+  StrSet vals;
+  uint8_t rank{2};  // 0 = single '=', 1 = IN, 2 = multi-branch OR.
+};
+
+// Matches `col = c1 [OR col = c2 ...]` or `col IN (c1, c2, ...)` when every
+// constant is non-null and not a ParameterSlot. Excluding NULL preserves exact
+// 3VL (FALSE vs NULL) even if a throwing conjunct follows this safe run.
+std::optional<ConstEqSet> ExtractNonNullConstEqSet(const Expr& e) {
+  if (!e) {
+    return std::nullopt;
+  }
+  const auto col_name = [](const Expr& c) -> Str {
+    return (c && c->Type() == TT::kColumnValue)
+               ? c->AsColumnValue().GetColumnName().name
+               : Str{};
+  };
+  const auto is_non_null_const = [](const Expr& v) {
+    return v && v->Type() == TT::kConstantValue && !ContainsParameterSlot(v) &&
+           !v->AsConstantValue().GetValue().IsNull();
+  };
+  if (e->Type() == TT::kInExp) {
+    const auto& in = e->AsInExpression();
+    const Str ck = col_name(in.child_);
+    if (ck.empty() || in.list_.empty()) {
+      return std::nullopt;
+    }
+    ConstEqSet out{.col_key = ck, .vals = {}, .rank = 1};
+    out.vals.reserve(in.list_.size());
+    for (const Expr& item : in.list_) {
+      if (!is_non_null_const(item)) {
+        return std::nullopt;
+      }
+      out.vals.insert(rd::ExpressionIdentity(item));
+    }
+    return out;
+  }
+  const auto disjs = SplitDisjuncts(e);
+  if (disjs.empty()) {
+    return std::nullopt;
+  }
+  ConstEqSet out{.col_key = {},
+                 .vals = {},
+                 .rank = static_cast<uint8_t>(disjs.size() == 1 ? 0 : 2)};
+  out.vals.reserve(disjs.size());
+  for (const Expr& d : disjs) {
+    if (!d || d->Type() != TT::kBinaryExp ||
+        d->AsBinaryExpression().Op() != BO::kEquals) {
+      return std::nullopt;
+    }
+    const auto& b = d->AsBinaryExpression();
+    Str ck;
+    const Expr* val = nullptr;
+    if (b.Left() && b.Left()->Type() == TT::kColumnValue &&
+        is_non_null_const(b.Right())) {
+      ck = col_name(b.Left());
+      val = &b.Right();
+    } else if (b.Right() && b.Right()->Type() == TT::kColumnValue &&
+               is_non_null_const(b.Left())) {
+      ck = col_name(b.Right());
+      val = &b.Left();
+    } else {
+      return std::nullopt;
+    }
+    if (ck.empty() || (!out.col_key.empty() && out.col_key != ck)) {
+      return std::nullopt;
+    }
+    out.col_key = std::move(ck);
+    out.vals.insert(rd::ExpressionIdentity(*val));
+  }
+  return out;
+}
+
+// Drops subsumed single-column `=` / `IN` / eq-`OR` conjuncts within each
+// contiguous non-throwing, pure run of a single-relation scan filter (keeping
+// the stricter set, or `=` > `IN` > multi-branch `OR` on equal literal sets).
+Expr DropSubsumedScanEqOr(const Memo& m, const StrVec& rels, const Expr& pred) {
+  auto cs = SplitConjuncts(pred);
+  if (cs.size() < 2) {
+    return pred;
+  }
+  const auto is_safe = [&](const Expr& c) {
+    if (!c) {
+      return false;
+    }
+    const bool unqual = rg::any_of(
+        c->TouchedColumns(), [](const Col& x) { return x.schema.empty(); });
+    const Expr q = unqual ? QualifyConjunct(m, rels, c) : c;
+    return q != nullptr && rd::SafePlannerPushdownExpression(m, q);
+  };
+  std::vector<uint8_t> drop(cs.size(), 0);
+  bool any_dropped = false;
+  for (size_t lo = 0; lo < cs.size();) {
+    if (!is_safe(cs[lo])) {
+      ++lo;
+      continue;
+    }
+    size_t hi = lo + 1;
+    while (hi < cs.size() && is_safe(cs[hi])) {
+      ++hi;
+    }
+    if (hi - lo >= 2) {
+      std::vector<std::optional<ConstEqSet>> sets(hi - lo);
+      size_t count = 0;
+      for (size_t k = lo; k < hi; ++k) {
+        sets[k - lo] = ExtractNonNullConstEqSet(cs[k]);
+        if (sets[k - lo].has_value()) {
+          ++count;
+        }
+      }
+      if (count >= 2) {
+        for (size_t i = lo; i < hi; ++i) {
+          const auto& si = sets[i - lo];
+          if (!si.has_value()) {
+            continue;
+          }
+          for (size_t j = lo; j < hi; ++j) {
+            if (i == j || drop[j] != 0 || !sets[j - lo].has_value()) {
+              continue;
+            }
+            const auto& sj = *sets[j - lo];
+            if (sj.col_key != si->col_key || sj.vals.size() > si->vals.size() ||
+                !rg::all_of(sj.vals, [&](const Str& v) {
+                  return si->vals.contains(v);
+                })) {
+              continue;
+            }
+            if (sj.vals.size() < si->vals.size() || sj.rank < si->rank ||
+                (sj.rank == si->rank && j < i)) {
+              drop[i] = 1;
+              any_dropped = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    lo = hi;
+  }
+  if (!any_dropped) {
+    return pred;
+  }
+  std::vector<Expr> kept;
+  kept.reserve(cs.size());
+  for (size_t i = 0; i < cs.size(); ++i) {
+    if (drop[i] == 0) {
+      kept.push_back(std::move(cs[i]));
+    }
+  }
+  return rd::CanonicalizeConjuncts(CombineConjuncts(kept));
+}
+
+MergeScanResult MergeFilterIntoScanSlot(const Memo& m, NodePtr& slot,
+                                        const Expr& pred, bool branch_local) {
   if (!slot || !IsFilterableLeaf(*slot) || slot->relations.size() != 1 ||
       slot->sample_barrier || !pred || ExpressionContainsQuery(pred)) {
     return MergeScanResult::kRejected;
   }
-  const Expr next = rd::CanonicalizeConjuncts(
+  Expr next = rd::CanonicalizeConjuncts(
       slot->scan_filter ? BinaryExpressionExp(slot->scan_filter, BO::kAnd, pred)
                         : pred);
   if (!next) {
     return MergeScanResult::kRejected;
   }
+  next = DropSubsumedScanEqOr(m, slot->relations, next);
   const ConstTruth ct = EvalConstPred(next);
   if (ct == ConstTruth::kFalseOrNull) {
     // Leave scan_filter intact inside kEmpty's schema-bearing child.
@@ -499,7 +655,7 @@ size_t PushOrEnvelopesIntoSubtree(const Memo& m, NodePtr& subtree,
                                 /*match_unqualified_name=*/true)) {
         continue;
       }
-      const auto r = MergeFilterIntoScanSlot(*slot, env, branch_local);
+      const auto r = MergeFilterIntoScanSlot(m, *slot, env, branch_local);
       if (r == MergeScanResult::kMerged || r == MergeScanResult::kFoldedFalse) {
         ++rewrites;
       }
@@ -4936,7 +5092,7 @@ void PushSingleRelConjunctsIntoJoin(const Memo& m, NodePtr& join,
       if (touched.size() == 1 && rd::Has(join->relations, *touched.begin()) &&
           rd::SafePlannerPushdownExpression(m, cand)) {
         if (NodePtr* slot = LookupUniqueScanSlot(join, *touched.begin())) {
-          const auto res = MergeFilterIntoScanSlot(*slot, cand, bl);
+          const auto res = MergeFilterIntoScanSlot(m, *slot, cand, bl);
           if (res != MergeScanResult::kRejected) {
             *changed = true;
             continue;
@@ -4974,7 +5130,7 @@ size_t PushFilterToScanRec(const Memo& m,
         return c.schema.empty() || c.schema == rel;
       });
       if (within) {
-        const auto res = MergeFilterIntoScanSlot(child, pred, bl);
+        const auto res = MergeFilterIntoScanSlot(m, child, pred, bl);
         if (res != MergeScanResult::kRejected) {
           Str hint = std::move(node->tag_hint);
           node = std::move(child);
@@ -5365,7 +5521,7 @@ size_t TransferInequalityBounds(const Memo& m, PropCache& props, NodePtr& node,
     if (!pred) {
       continue;
     }
-    const auto res = MergeFilterIntoScanSlot(*slot, pred, bl);
+    const auto res = MergeFilterIntoScanSlot(m, *slot, pred, bl);
     if (res == MergeScanResult::kMerged ||
         res == MergeScanResult::kFoldedFalse) {
       ++rw;
@@ -5410,7 +5566,7 @@ size_t TreeEquivPropRec(const Memo& m,
               [&](const Col& col, bool is_eq, const auto& mk) {
                 if (col == from && !(is_eq && inferred_eq) &&
                     CanTransferConjunct(m, fc, from, to)) {
-                  const auto res = MergeFilterIntoScanSlot(*ts, mk(to), bl);
+                  const auto res = MergeFilterIntoScanSlot(m, *ts, mk(to), bl);
                   if (res == MergeScanResult::kMerged ||
                       res == MergeScanResult::kFoldedFalse) {
                     inferred_eq |= is_eq;
@@ -5517,7 +5673,7 @@ size_t TreeEquivPropRec(const Memo& m,
                   CanTransferConjunct(m, fc, lcol, rcol)) {
                 const Expr pushed = mk(rcol);
                 if (rd::SafePlannerPushdownExpression(m, pushed)) {
-                  const auto res = MergeFilterIntoScanSlot(*ts, pushed, bl);
+                  const auto res = MergeFilterIntoScanSlot(m, *ts, pushed, bl);
                   if (res == MergeScanResult::kMerged ||
                       res == MergeScanResult::kFoldedFalse) {
                     inferred_eq |= is_eq;
@@ -12497,10 +12653,14 @@ size_t OptimizeCteAnchorNode(const Memo& m,
           for (const Str& r : br_rels) {
             rel_map.emplace(r, "__cte_sp_" + std::to_string(tag_id) + "_" + r);
           }
-          NodePtr cloned = CloneRenamedLogicalNode(br, rel_map);
+          // Keep original relation aliases while pushing residual filters and
+          // pruning outputs so Memo-backed schema checks (SafePlannerExpression
+          // / SafePlannerPushdownExpression / OuterJoinReduceRec) resolve every
+          // table occurrence; the fresh `__cte_sp_*` aliases are not registered
+          // in `m` until ImportLogicalTreeIntoMemo runs after Stage 1b.
+          NodePtr cloned = CloneRenamedLogicalNode(br, {});
           if (dec.residual_pred) {
-            Expr rpred = RewriteExprRelsInTree(dec.residual_pred, rel_map);
-            rpred = FoldPureConstCmpOperands(rpred);
+            Expr rpred = FoldPureConstCmpOperands(dec.residual_pred);
             cloned = MakeSelNode(std::move(cloned), std::move(rpred),
                                  "cte-spec-filter:", cons->branch_local);
           }
@@ -12521,11 +12681,6 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               !cloned->kids[0]->kids[0]->sample_barrier) {
             LogicalNode& sp = *cloned->kids[0];
             LogicalNode& sa = *sp.kids[0];
-            std::unordered_map<Str, Str> rev_map;
-            rev_map.reserve(rel_map.size());
-            for (const auto& [orig, fresh] : rel_map) {
-              rev_map.emplace(fresh, orig);
-            }
             std::vector<Expr> push_down, keep_up;
             for (const Expr& sc : SplitConjuncts(*cloned->expr.predicate)) {
               if (!sc) {
@@ -12553,10 +12708,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
                                   IdentifierEquals(gc.schema, tc.schema));
                         });
                   });
-              // Base table schemas are keyed by physical table names, so check
-              // safety with original (unrenamed) aliases if needed.
-              const Expr cand_check = RewriteExprRelsInTree(cand_a, rev_map);
-              if (all_gcols && rd::SafePlannerExpression(m, cand_check)) {
+              if (all_gcols && rd::SafePlannerExpression(m, cand_a)) {
                 push_down.push_back(cand_a);
               } else {
                 keep_up.push_back(sc);
@@ -12575,8 +12727,15 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               }
             }
           }
-          (void)PushFilterThroughOpsRec(m, cloned);
-          (void)PushFilterToScanRec(m, cloned);
+          for (size_t round = 0; round < 4; ++round) {
+            const size_t pushed = OuterJoinReduceRec(m, cloned) +
+                                  NormalizeRightOuterJoinRec(cloned) +
+                                  PushFilterThroughOpsRec(m, cloned) +
+                                  PushFilterToScanRec(m, cloned);
+            if (pushed == 0) {
+              break;
+            }
+          }
 
           // Prune unused output columns of `cloned` and any PK-determined
           // unused GROUP BY columns on an immediate kProjection ->
@@ -12816,6 +12975,7 @@ size_t OptimizeCteAnchorNode(const Memo& m,
               }
             }
           }
+          cloned = CloneRenamedLogicalNode(*cloned, rel_map);
           cons->kids.push_back(std::move(cloned));
           cons->is_base_group = false;
           if (cons_pruned) {

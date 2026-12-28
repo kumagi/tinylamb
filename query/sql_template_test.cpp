@@ -13,9 +13,14 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/random_string.hpp"
+#include "common/test_util.hpp"
 #include "common/value_type.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/interval_expression.hpp"
@@ -25,6 +30,8 @@
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/plan_cache.hpp"
+#include "query/sql_engine.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/vector.hpp"
@@ -1450,6 +1457,415 @@ TEST(SqlTemplateTest, NativeTemporalLiteralFormattingAndBinding) {
   for (const Value& bad : {ts, dt, tm, iv}) {
     EXPECT_FALSE(BindStatementLiterals(str_stmt, {bad}).HasValue());
   }
+}
+
+TEST(SqlTemplateTest, DecimalAndNumericCastTypeParamsStayStructural) {
+  const SqlTemplate dec_15_4 = ExtractSqlTemplate(
+      "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+  const SqlTemplate dec_15_4_b = ExtractSqlTemplate(
+      "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 2;");
+  const SqlTemplate dec_15_2 = ExtractSqlTemplate(
+      "SELECT CAST(x AS DECIMAL(15, 2)) FROM t WHERE a = 1;");
+  const SqlTemplate dec_15 =
+      ExtractSqlTemplate("SELECT CAST(x AS DECIMAL(15)) FROM t WHERE a = 1;");
+  const SqlTemplate dec_bare =
+      ExtractSqlTemplate("SELECT CAST(x AS DECIMAL) FROM t WHERE a = 1;");
+  const SqlTemplate num_15_4 = ExtractSqlTemplate(
+      "SELECT CAST(x AS NUMERIC(15, 4)) FROM t WHERE a = 1;");
+  const SqlTemplate safe_dec = ExtractSqlTemplate(
+      "SELECT SAFE_CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+  const SqlTemplate expr_dec = ExtractSqlTemplate(
+      "SELECT CAST(x + 1 AS DECIMAL(15, 4)) FROM t WHERE a = 2;");
+
+  for (const SqlTemplate* tpl : {&dec_15_4, &dec_15_4_b, &dec_15_2, &dec_15,
+                                 &dec_bare, &num_15_4, &safe_dec}) {
+    EXPECT_TRUE(tpl->templatable) << tpl->fingerprint;
+    ASSERT_EQ(tpl->parameters.size(), 1U) << tpl->fingerprint;
+  }
+  EXPECT_EQ(dec_15_4.fingerprint,
+            "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 0;");
+  EXPECT_EQ(dec_15_4.fingerprint, dec_15_4_b.fingerprint);
+  EXPECT_NE(dec_15_4.fingerprint, dec_15_2.fingerprint);
+  EXPECT_NE(dec_15_4.fingerprint, dec_15.fingerprint);
+  EXPECT_NE(dec_15_4.fingerprint, dec_bare.fingerprint);
+  EXPECT_NE(dec_15_4.fingerprint, num_15_4.fingerprint);
+  EXPECT_EQ(dec_15_2.fingerprint,
+            "SELECT CAST(x AS DECIMAL(15, 2)) FROM t WHERE a = 0;");
+  EXPECT_EQ(num_15_4.fingerprint,
+            "SELECT CAST(x AS NUMERIC(15, 4)) FROM t WHERE a = 0;");
+  EXPECT_TRUE(expr_dec.templatable);
+  EXPECT_EQ(expr_dec.parameters, (std::vector<Value>{Value(1), Value(2)}));
+
+  // Typed literals, BIGNUMERIC/BIGDECIMAL, malformed type params, and direct
+  // numeric-literal casts (which the AST visitor keeps as StrConst to retain
+  // exact decimal text and unary sign) must remain non-templatable.
+  for (std::string_view sql : {
+           "SELECT NUMERIC '1.23';",
+           "SELECT DECIMAL '1.23' FROM t WHERE a = 1;",
+           "SELECT BIGNUMERIC '1.23';",
+           "SELECT BIGDECIMAL '1.23';",
+           "SELECT CAST(x AS BIGNUMERIC(15, 4)) FROM t WHERE a = 1;",
+           "SELECT CAST(x AS BIGDECIMAL) FROM t WHERE a = 1;",
+           "SELECT CAST(1.23 AS DECIMAL(15, 4));",
+           "SELECT CAST(-1.23 AS DECIMAL(15, 4));",
+           "SELECT CAST((-(5)) AS NUMERIC(10, 2));",
+           "SELECT CAST(123 AS DECIMAL(15, 4));",
+           "SELECT SAFE_CAST(1.5 AS DECIMAL(10, 2));",
+           "SELECT CAST(1.23 /* c */ AS DECIMAL(15, 4));",
+           "SELECT CAST(x AS DECIMAL(-5, 2)) FROM t WHERE a = 1;",
+           "SELECT CAST(x AS DECIMAL(15, 4, 2)) FROM t WHERE a = 1;",
+           "SELECT CAST(x AS ARRAY<DECIMAL(15, 4)>) FROM t WHERE a = 1;",
+           "CREATE TABLE dt (x DECIMAL(15, 4));",
+       }) {
+    EXPECT_FALSE(ExtractSqlTemplate(sql).templatable) << sql;
+  }
+
+  auto exp_ok = ExpandDollarParameters(
+      "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = $1;", {Value(7)});
+  ASSERT_TRUE(exp_ok.HasValue()) << exp_ok.GetStatus();
+  EXPECT_TRUE(exp_ok.Value().templatable);
+  EXPECT_EQ(exp_ok.Value().fingerprint,
+            "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 0;");
+  EXPECT_EQ(exp_ok.Value().expanded_sql,
+            "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 7;");
+
+  auto exp_lit = ExpandDollarParameters("SELECT CAST($1 AS DECIMAL(15, 4));",
+                                        {Value(1.25)});
+  ASSERT_TRUE(exp_lit.HasValue()) << exp_lit.GetStatus();
+  EXPECT_FALSE(exp_lit.Value().templatable);
+
+  auto exp_param_scale = ExpandDollarParameters(
+      "SELECT CAST(x AS DECIMAL(15, $1)) FROM t WHERE a = 1;", {Value(4)});
+  ASSERT_TRUE(exp_param_scale.HasValue()) << exp_param_scale.GetStatus();
+  EXPECT_FALSE(exp_param_scale.Value().templatable);
+  EXPECT_EQ(exp_param_scale.Value().expanded_sql,
+            "SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+
+  auto parsed =
+      ParseSql("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+  ASSERT_NE(parsed, nullptr);
+  auto rebound_or = BindStatementLiterals(*parsed, {Value(9)});
+  ASSERT_TRUE(rebound_or.HasValue()) << rebound_or.GetStatus();
+  const auto& rebound =
+      dynamic_cast<const SelectStatement&>(*rebound_or.Value());
+  ASSERT_EQ(rebound.SelectList().size(), 1U);
+  ASSERT_EQ(rebound.SelectList()[0].expression->Type(), TypeTag::kCastExp);
+  EXPECT_EQ(
+      rebound.SelectList()[0].expression->AsCastExpression().TargetTypeName(),
+      "DECIMAL(15, 4)");
+  EXPECT_EQ(rebound.WhereClause()->ToString(), "(a = 9)");
+
+  auto db_or = Database::Create("sql_template_decimal-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  const auto cleanup = [&] { db->DeleteAll(); };
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  auto exec_ok = [&](std::string_view sql) {
+    auto res = engine.Execute(ctx, sql);
+    ASSERT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    auto q = res.MoveValue();
+    (void)q.Collect();
+    ASSERT_EQ(q.GetStatus(), Status::kSuccess) << sql << ": " << q.GetStatus();
+  };
+  exec_ok("CREATE TABLE t (a INT64, x FLOAT64);");
+  exec_ok("INSERT INTO t VALUES (1, 1.23456), (2, 2.34567);");
+  ASSERT_SUCCESS(ctx.PreCommit());
+  ctx = db->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  const auto run_one = [&](std::string_view sql) -> Value {
+    auto res = engine.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+    if (!res.HasValue()) {
+      return {};
+    }
+    auto rows = res.MoveValue().Collect();
+    EXPECT_EQ(rows.size(), 1U);
+    return rows.empty() ? Value{} : rows[0][0];
+  };
+  const uint64_t fills_before = PlanCacheStats().template_fills.load();
+  const Value v1 =
+      run_one("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;");
+  EXPECT_EQ(v1.AsString(), "1.2346");
+  EXPECT_GT(PlanCacheStats().template_fills.load(), fills_before);
+
+  // Exact repeat replays from PlanCache; a different literal safely hits the
+  // template cache (SlotizeLiterals keeps CAST plans exact-parameter only) and
+  // its subsequent repeat replays from PlanCache.
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  const uint64_t thits_before = PlanCacheStats().template_hits.load();
+  const uint64_t mm_before = PlanCacheStats().parameter_mismatches.load();
+  EXPECT_EQ(run_one("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 1;")
+                .AsString(),
+            "1.2346");
+  const uint64_t replays_after_a1 = PlanCacheStats().replays.load();
+  EXPECT_GT(replays_after_a1, replays_before);
+
+  EXPECT_EQ(run_one("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 2;")
+                .AsString(),
+            "2.3457");
+  EXPECT_GT(PlanCacheStats().template_hits.load(), thits_before);
+  EXPECT_GT(PlanCacheStats().parameter_mismatches.load(), mm_before);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_after_a1);
+
+  EXPECT_EQ(run_one("SELECT CAST(x AS DECIMAL(15, 4)) FROM t WHERE a = 2;")
+                .AsString(),
+            "2.3457");
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_after_a1);
+
+  const uint64_t replays_before_s2 = PlanCacheStats().replays.load();
+  EXPECT_EQ(run_one("SELECT CAST(x AS DECIMAL(15, 2)) FROM t WHERE a = 1;")
+                .AsString(),
+            "1.23");
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before_s2);
+
+  // Direct numeric-literal negative cast keeps its sign (not templatable).
+  EXPECT_EQ(run_one("SELECT CAST(-1.23 AS DECIMAL(15, 4));").AsString(),
+            "-1.23");
+  cleanup();
+}
+
+TEST(SqlTemplateTest, RejectsUnsafeLikePatternsAndDollarSlots) {
+  for (std::string_view safe_sql : {
+           "SELECT * FROM t WHERE s LIKE '%tomato%';",
+           "SELECT * FROM t WHERE s NOT LIKE '%unusual%packages%';",
+           "SELECT * FROM t WHERE s LIKE 'a\\\\\\\\';",
+           "SELECT * FROM t WHERE s LIKE 'a\\\\_b';",
+           "SELECT * FROM t WHERE s LIKE ('%ok%');",
+           "SELECT * FROM t WHERE s LIKE ANY ('a%', 'b%');",
+           "SELECT * FROM t WHERE s LIKE 'a%' AND other = 'b\\\\';",
+           "SELECT * FROM t WHERE s LIKE r'a\\\\';",
+           "SELECT * FROM t WHERE s LIKE 'a%' 'b%';",
+           "SELECT * FROM t WHERE s LIKE 'a%' AND other = # c\n 'bad\\\\';",
+       }) {
+    EXPECT_TRUE(ExtractSqlTemplate(safe_sql).templatable) << safe_sql;
+  }
+
+  for (std::string_view unsafe_sql : {
+           "SELECT * FROM t WHERE s LIKE 'a\\\\';",
+           "SELECT * FROM t WHERE s NOT LIKE 'a\\\\';",
+           "SELECT * FROM t WHERE s ILIKE 'a\\\\';",
+           "SELECT * FROM t WHERE s NOT ILIKE 'a\\\\';",
+           "SELECT * FROM t WHERE s LIKE /*c*/ 'a\\\\';",
+           "SELECT * FROM t WHERE s LIKE ('a\\\\');",
+           "SELECT * FROM t WHERE s LIKE ANY ('a%', 'b\\\\');",
+           "SELECT * FROM t WHERE s LIKE ALL ('a%', 'b\\\\');",
+           "SELECT * FROM t WHERE s LIKE r'a\\';",
+           "SELECT * FROM t WHERE s LIKE $$a\\$$;",
+           "SELECT * FROM t WHERE s LIKE 'a_b';",
+           "SELECT * FROM t WHERE s LIKE 'a\\\\\\\\_b';",
+           "SELECT * FROM t WHERE s LIKE b'a%';",
+           "SELECT * FROM t WHERE s LIKE '%ok%' AND s2 LIKE 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE # c\n '%tomato%';",
+           "SELECT * FROM t WHERE s LIKE # c\n 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE ( # )\n 'bad\\\\' );",
+           "SELECT * FROM t WHERE s LIKE ANY # c\n ('a%', 'bad\\\\');",
+           "SELECT * FROM t WHERE s LIKE ANY # c\n ('a%', '%b%');",
+           "SELECT * FROM t WHERE s LIKE \"\" '%tomato%';",
+           "SELECT * FROM t WHERE s LIKE \"\" 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE r\"\" '%tomato%';",
+           "SELECT * FROM t WHERE s LIKE 'a' 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE 'a' # c\n 'bad\\\\';",
+           "SELECT * FROM t WHERE s LIKE 'a' /* c */ 'bad\\\\';",
+       }) {
+    EXPECT_FALSE(ExtractSqlTemplate(unsafe_sql).templatable) << unsafe_sql;
+  }
+
+  const auto dollar_like = ExpandDollarParameters(
+      "SELECT * FROM t WHERE s LIKE $1;", {Value("%tomato%")});
+  ASSERT_TRUE(dollar_like.HasValue());
+  EXPECT_FALSE(dollar_like.Value().templatable);
+  EXPECT_EQ(dollar_like.Value().expanded_sql,
+            "SELECT * FROM t WHERE s LIKE '%tomato%';");
+
+  for (std::string_view dollar_sql : {
+           "SELECT * FROM t WHERE s LIKE ($1);",
+           "SELECT * FROM t WHERE s LIKE ANY ('a%', $1);",
+           "SELECT * FROM t WHERE s LIKE # c\n $1;",
+           "SELECT * FROM t WHERE s LIKE ( # )\n $1 );",
+           "SELECT * FROM t WHERE s LIKE ANY # c\n ('a%', $1);",
+           "SELECT * FROM t WHERE s LIKE \"\" $1;",
+       }) {
+    const auto dp = ExpandDollarParameters(dollar_sql, {Value("%tomato%")});
+    ASSERT_TRUE(dp.HasValue()) << dollar_sql;
+    EXPECT_FALSE(dp.Value().templatable) << dollar_sql;
+  }
+
+  const auto inline_like_other_param = ExpandDollarParameters(
+      "SELECT * FROM t WHERE s LIKE '%tomato%' AND k = $1;",
+      {Value(int64_t{7})});
+  ASSERT_TRUE(inline_like_other_param.HasValue());
+  EXPECT_TRUE(inline_like_other_param.Value().templatable);
+
+  auto stmt = ParseSql("SELECT * FROM t WHERE s LIKE 'a%';");
+  ASSERT_NE(stmt, nullptr);
+  EXPECT_TRUE(BindStatementLiterals(*stmt, {Value("%ok%")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(*stmt, {Value("bad\\")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(*stmt, {Value("a_b")}).HasValue());
+
+  auto not_stmt = ParseSql("SELECT * FROM t WHERE s NOT LIKE 'a%';");
+  ASSERT_NE(not_stmt, nullptr);
+  EXPECT_FALSE(BindStatementLiterals(*not_stmt, {Value("bad\\")}).HasValue());
+  EXPECT_FALSE(BindStatementLiterals(*not_stmt, {Value("a_b")}).HasValue());
+
+  auto db_or = Database::Create("sql_template_like_safe-" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  const auto cleanup = [&] { db->DeleteAll(); };
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  auto exec_rows = [&](std::string_view sql) -> StatusOr<std::vector<Row>> {
+    auto res = engine.Execute(ctx, sql);
+    if (!res.HasValue()) {
+      return res.GetStatus();
+    }
+    auto q = res.MoveValue();
+    auto rows = q.Collect();
+    if (!q.GetStatus().ok()) {
+      return q.GetStatus();
+    }
+    return rows;
+  };
+  ASSERT_TRUE(exec_rows("CREATE TABLE a (id INT64, s STRING, ci STRING COLLATE "
+                        "'und:ci');")
+                  .HasValue());
+  ASSERT_TRUE(exec_rows("CREATE TABLE b (id INT64);").HasValue());
+  ASSERT_TRUE(exec_rows("CREATE TABLE c (id INT64);").HasValue());
+  ASSERT_TRUE(
+      exec_rows("INSERT INTO a VALUES (1, 'red tomato', 'Alpha'), (2, NULL, "
+                "NULL), (3, 'blue berry', 'Beta');")
+          .HasValue());
+  ASSERT_TRUE(exec_rows("INSERT INTO c VALUES (1), (2), (3);").HasValue());
+  ASSERT_SUCCESS(ctx.PreCommit());
+  ctx = db->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  // Fill PlanCache with safe LIKE pushdown, then verify replay & exact rows.
+  const auto r1 = exec_rows(
+      "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE '%tomato%';");
+  ASSERT_TRUE(r1.HasValue()) << r1.GetStatus();
+  EXPECT_TRUE(r1.Value().empty());
+
+  const auto r_match = exec_rows(
+      "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.s LIKE '%tomato%';");
+  ASSERT_TRUE(r_match.HasValue()) << r_match.GetStatus();
+  ASSERT_EQ(r_match.Value().size(), 1U);
+  EXPECT_EQ(r_match.Value()[0][0], Value(int64_t{1}));
+
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  const auto r_replay = exec_rows(
+      "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.s LIKE '%berry%';");
+  ASSERT_TRUE(r_replay.HasValue()) << r_replay.GetStatus();
+  ASSERT_EQ(r_replay.Value().size(), 1U);
+  EXPECT_EQ(r_replay.Value()[0][0], Value(int64_t{3}));
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+
+  // Trailing backslash must NOT reuse the pushed-down cached plan and must not
+  // throw when b is empty or guarded by FALSE.
+  const auto r_bs_empty = exec_rows(
+      "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE 'bad\\\\';");
+  ASSERT_TRUE(r_bs_empty.HasValue()) << engine.LastError();
+  EXPECT_TRUE(r_bs_empty.Value().empty());
+
+  const auto r_false_bs =
+      exec_rows("SELECT a.id FROM a WHERE FALSE AND (a.s LIKE 'bad\\\\');");
+  ASSERT_TRUE(r_false_bs.HasValue()) << engine.LastError();
+  EXPECT_TRUE(r_false_bs.Value().empty());
+
+  const auto r_bs_throw = exec_rows(
+      "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.s LIKE 'bad\\\\';");
+  EXPECT_FALSE(r_bs_throw.HasValue());
+
+  // Parameterized PGWire path: safe $1 then throwing $1.
+  {
+    auto p_ok = engine.ExecuteParameterized(
+        ctx, "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE $1;",
+        {Value("%tomato%")});
+    ASSERT_TRUE(p_ok.HasValue()) << engine.LastError();
+    auto q = p_ok.MoveValue();
+    EXPECT_TRUE(q.Collect().empty());
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess);
+
+    auto p_bad = engine.ExecuteParameterized(
+        ctx, "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE $1;",
+        {Value("bad\\")});
+    ASSERT_TRUE(p_bad.HasValue()) << engine.LastError();
+    auto qb = p_bad.MoveValue();
+    EXPECT_TRUE(qb.Collect().empty());
+    EXPECT_EQ(qb.GetStatus(), Status::kSuccess);
+
+    auto p_null = engine.ExecuteParameterized(
+        ctx, "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.s LIKE $1;",
+        {Value()});
+    ASSERT_TRUE(p_null.HasValue()) << engine.LastError();
+    auto qn = p_null.MoveValue();
+    EXPECT_TRUE(qn.Collect().empty());
+    EXPECT_EQ(qn.GetStatus(), Status::kSuccess);
+  }
+
+  // Case-insensitive und:ci column: safe '%' then throwing '_'.
+  const auto r_ci_ok = exec_rows(
+      "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.ci LIKE 'alp%';");
+  ASSERT_TRUE(r_ci_ok.HasValue()) << engine.LastError();
+  EXPECT_TRUE(r_ci_ok.Value().empty());
+
+  const auto r_ci_us_empty = exec_rows(
+      "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.ci LIKE 'a_';");
+  ASSERT_TRUE(r_ci_us_empty.HasValue()) << engine.LastError();
+  EXPECT_TRUE(r_ci_us_empty.Value().empty());
+
+  const auto r_ci_us_throw = exec_rows(
+      "SELECT a.id FROM a JOIN c ON a.id = c.id WHERE a.ci LIKE 'a_';");
+  EXPECT_FALSE(r_ci_us_throw.HasValue());
+
+  // GoogleSQL `#` line comments and adjacent double-quoted strings inside LIKE
+  // RHS must not cache/replay a pushed-down plan onto a throwing pattern.
+  for (const auto& [prime_sql, replay_sql] :
+       std::vector<std::pair<std::string_view, std::string_view>>{
+           {"SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE # c\n "
+            "'%tomato%';",
+            "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE # c\n "
+            "'bad\\\\';"},
+           {"SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE ( # )\n "
+            "'%a%' );",
+            "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE ( # )\n "
+            "'bad\\\\' );"},
+           {"SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE \"\" "
+            "'%tomato%';",
+            "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE \"\" "
+            "'bad\\\\';"},
+       }) {
+    const auto rp = exec_rows(prime_sql);
+    ASSERT_TRUE(rp.HasValue()) << prime_sql << " err=" << engine.LastError();
+    EXPECT_TRUE(rp.Value().empty()) << prime_sql;
+    const auto rr = exec_rows(replay_sql);
+    ASSERT_TRUE(rr.HasValue()) << replay_sql << " err=" << engine.LastError();
+    EXPECT_TRUE(rr.Value().empty()) << replay_sql;
+  }
+  {
+    constexpr std::string_view kHashParam =
+        "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.s LIKE # c\n $1;";
+    auto p_ok = engine.ExecuteParameterized(ctx, kHashParam, {Value("%a%")});
+    ASSERT_TRUE(p_ok.HasValue()) << engine.LastError();
+    auto q = p_ok.MoveValue();
+    EXPECT_TRUE(q.Collect().empty());
+    EXPECT_EQ(q.GetStatus(), Status::kSuccess);
+
+    auto p_bad = engine.ExecuteParameterized(ctx, kHashParam, {Value("bad\\")});
+    ASSERT_TRUE(p_bad.HasValue()) << engine.LastError();
+    auto qb = p_bad.MoveValue();
+    EXPECT_TRUE(qb.Collect().empty());
+    EXPECT_EQ(qb.GetStatus(), Status::kSuccess);
+  }
+
+  cleanup();
 }
 
 }  // namespace

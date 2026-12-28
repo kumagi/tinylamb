@@ -93,6 +93,8 @@ class ExactF64Sum {
   // True once the full 72-limb Wide buffer is allocated; subsequent Add,
   // TryAddBits, TryAddWindow3, and Merge calls never allocate or fail.
   [[nodiscard]] bool IsWide() const noexcept { return wide_.buffer != nullptr; }
+  // Grant reservation size (in bytes) of a single heap-allocated Wide buffer.
+  [[nodiscard]] static size_t WideBufferBytes() noexcept;
   [[nodiscard]] bool InfiniteInput() const {
     return flags_ & (kPosInf | kNegInf);
   }

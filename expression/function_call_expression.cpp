@@ -68,9 +68,11 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/json_doc.hpp"
 #include "expression/json_text.hpp"
+#include "expression/partial_sum_avg_header.hpp"
 #include "expression/proto_schema.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/rewrite.hpp"
@@ -79,6 +81,7 @@
 #include "type/column_name.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -2503,6 +2506,13 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
     return IsInt(av[0]) ? Value(Iv(av[0]) != 0 ? int64_t{1} : int64_t{0})
                               .WithCollation(4)
                         : av[0];
+  }
+  if (id == SF::kInternalScalePartialSum) {
+    PREP(2, "__scale_partial_sum");
+    FAIL_IF(!IsByt(av[0]), "__scale_partial_sum requires a BYTES state");
+    FAIL_IF(!IsInt(av[1]) || av[1].IsUnsigned(),
+            "__scale_partial_sum requires a signed INT64 weight");
+    return ScalePartialSumAvgBlob(Sv(av[0]), Iv(av[1]));
   }
   if (id == SF::kInternalStructJson) {
     bool triple = av.size() % 3 == 0;
@@ -5406,6 +5416,200 @@ ValOr ExecuteMathBuiltin(SF id, std::span<const Value> args) {
   return result;
 }
 
+StatusOr<Value> ScalePartialSumAvgBlob(std::string_view blob,
+                                       int64_t weight) try {
+  using H = PartialSumAvgHeader;
+  if (weight < 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "__scale_partial_sum weight must be non-negative");
+  }
+  H hdr;
+  if (!TryDecodePartialSumAvgHeader(blob, &hdr)) {
+    return Status::kCorrupt;
+  }
+  const uint8_t flags = hdr.flags;
+  const bool is_uint64 = (flags & H::kFlagUint64) != 0U;
+  const bool is_double = (flags & H::kFlagDouble) != 0U;
+  const bool is_inf_in = (flags & H::kFlagInfiniteInput) != 0U;
+  const bool is_numeric = (flags & H::kFlagNumeric) != 0U;
+  const bool has_exact = (flags & H::kFlagHasExact) != 0U;
+  const bool is_wide = (flags & H::kFlagWideNumeric) != 0U;
+  if ((is_wide && (!is_numeric || is_double)) ||
+      (is_uint64 && (is_double || is_numeric)) || (is_double && is_numeric)) {
+    return Status::kCorrupt;
+  }
+  const auto check_new_count = [&](uint64_t uw) -> StatusOr<int64_t> {
+    if (uw >
+        static_cast<uint64_t>(INT64_MAX) / static_cast<uint64_t>(hdr.count)) {
+      return StatusError(StatusCode::kIsInfinity, "aggregate count overflow");
+    }
+    return static_cast<int64_t>(static_cast<uint64_t>(hdr.count) * uw);
+  };
+  if (flags == 0U || flags == H::kFlagUint64) {
+    if (flags == 0U ? !IsValidSignedInt64Partial(hdr)
+                    : !IsValidUint64Partial(hdr)) {
+      return Status::kCorrupt;
+    }
+    if (weight == 0 || hdr.count == 0) {
+      return Value();
+    }
+    if (weight == 1) {
+      return Value::Bytes(std::string(blob));
+    }
+    const auto uw = static_cast<uint64_t>(weight);
+    ASSIGN_OR_RETURN(int64_t, new_count, check_new_count(uw));
+    platform::Int128 new_total = 0;
+    if (__builtin_mul_overflow(
+            hdr.int_total, static_cast<platform::Int128>(weight), &new_total)) {
+      return StatusError(StatusCode::kIsInfinity, "aggregate count overflow");
+    }
+    std::string out(H::kByteSize, '\0');
+    EncodePartialSumAvgHeader(out.data(), new_count, new_total, flags);
+    return Value::Bytes(std::move(out));
+  }
+  if (is_double) {
+    if (!has_exact || hdr.int_total != 0) {
+      return Status::kCorrupt;
+    }
+    ExactF64Sum src;
+    std::string_view tail = hdr.tail;
+    try {
+      if (!src.Read(&tail) || !tail.empty()) {
+        return Status::kCorrupt;
+      }
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
+    }
+    if (is_inf_in && !src.InfiniteInput()) {
+      return Status::kCorrupt;
+    }
+    if (weight == 0 || hdr.count == 0) {
+      return Value();
+    }
+    if (weight == 1) {
+      return Value::Bytes(std::string(blob));
+    }
+    const auto uw = static_cast<uint64_t>(weight);
+    ASSIGN_OR_RETURN(int64_t, new_count, check_new_count(uw));
+    ExactF64Sum scaled;
+    if (!scaled.TryAddScaled(src, uw)) {
+      return Status::kMemoryLimitExceeded;
+    }
+    try {
+      std::string out(H::kByteSize, '\0');
+      EncodePartialSumAvgHeader(out.data(), new_count, platform::Int128{0},
+                                flags);
+      scaled.Append(&out);
+      return Value::Bytes(std::move(out));
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
+    }
+  }
+  if (is_numeric) {
+    if (has_exact || is_inf_in || hdr.int_total != 0) {
+      return Status::kCorrupt;
+    }
+    constexpr platform::UInt128 kMaxBound = []() consteval {
+      platform::UInt128 v = 1;
+      for (int i = 0; i < Numeric128::kMaxPrecision; ++i) v *= 10;
+      return v;
+    }();
+    std::array<uint64_t, 6> limbs{};
+    uint8_t scale = 0;
+    bool neg = false;
+    if (is_wide) {
+      constexpr size_t kWideBytes = 6U * sizeof(uint64_t) + 2U;
+      if (hdr.tail.size() != kWideBytes) {
+        return Status::kCorrupt;
+      }
+      std::memcpy(limbs.data(), hdr.tail.data(), 6U * sizeof(uint64_t));
+      scale = static_cast<uint8_t>(hdr.tail[6U * sizeof(uint64_t)]);
+      const auto neg_byte =
+          static_cast<uint8_t>(hdr.tail[6U * sizeof(uint64_t) + 1U]);
+      const bool zero =
+          std::ranges::all_of(limbs, [](uint64_t l) { return l == 0; });
+      if (scale > Numeric128::kMaxScale || neg_byte > 1U ||
+          (neg_byte == 1U && zero)) {
+        return Status::kCorrupt;
+      }
+      neg = (neg_byte == 1U);
+    } else {
+      constexpr size_t kCompactBytes = sizeof(int64_t) + sizeof(uint64_t) + 1U;
+      if (hdr.tail.size() != kCompactBytes) {
+        return Status::kCorrupt;
+      }
+      int64_t hi = 0;
+      uint64_t lo = 0;
+      std::memcpy(&hi, hdr.tail.data(), sizeof(hi));
+      std::memcpy(&lo, hdr.tail.data() + sizeof(hi), sizeof(lo));
+      scale = static_cast<uint8_t>(hdr.tail[sizeof(hi) + sizeof(lo)]);
+      const platform::UInt128 bits =
+          (static_cast<platform::UInt128>(static_cast<uint64_t>(hi)) << 64) |
+          lo;
+      neg = hi < 0;
+      const platform::UInt128 mag = neg ? (platform::UInt128{0} - bits) : bits;
+      if (scale > Numeric128::kMaxScale || mag >= kMaxBound) {
+        return Status::kCorrupt;
+      }
+      neg = neg && mag != 0;
+      limbs[0] = static_cast<uint64_t>(mag);
+      limbs[1] = static_cast<uint64_t>(mag >> 64);
+    }
+    if (weight == 0 || hdr.count == 0) {
+      return Value();
+    }
+    if (weight == 1) {
+      return Value::Bytes(std::string(blob));
+    }
+    const auto uw = static_cast<uint64_t>(weight);
+    ASSIGN_OR_RETURN(int64_t, new_count, check_new_count(uw));
+    platform::UInt128 carry = 0;
+    for (uint64_t& limb : limbs) {
+      const platform::UInt128 prod = static_cast<platform::UInt128>(limb) *
+                                         static_cast<platform::UInt128>(uw) +
+                                     carry;
+      limb = static_cast<uint64_t>(prod);
+      carry = prod >> 64;
+    }
+    if (carry != 0) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "NUMERIC overflow in addition");
+    }
+    const bool zero =
+        std::ranges::all_of(limbs, [](uint64_t l) { return l == 0; });
+    if (zero) neg = false;
+    const bool fits_compact =
+        limbs[2] == 0 && limbs[3] == 0 && limbs[4] == 0 && limbs[5] == 0 &&
+        ((static_cast<platform::UInt128>(limbs[1]) << 64) | limbs[0]) <
+            kMaxBound;
+    if (fits_compact) {
+      const platform::UInt128 mag =
+          (static_cast<platform::UInt128>(limbs[1]) << 64) | limbs[0];
+      const platform::UInt128 tc = neg ? (platform::UInt128{0} - mag) : mag;
+      const auto hi = static_cast<int64_t>(static_cast<uint64_t>(tc >> 64));
+      const auto lo = static_cast<uint64_t>(tc);
+      std::string out(H::kByteSize + sizeof(hi) + sizeof(lo) + 1U, '\0');
+      EncodePartialSumAvgHeader(out.data(), new_count, platform::Int128{0},
+                                H::kFlagNumeric);
+      std::memcpy(out.data() + H::kByteSize, &hi, sizeof(hi));
+      std::memcpy(out.data() + H::kByteSize + sizeof(hi), &lo, sizeof(lo));
+      out[H::kByteSize + sizeof(hi) + sizeof(lo)] = static_cast<char>(scale);
+      return Value::Bytes(std::move(out));
+    }
+    std::string out(H::kByteSize + 6U * sizeof(uint64_t) + 2U, '\0');
+    EncodePartialSumAvgHeader(out.data(), new_count, platform::Int128{0},
+                              H::kFlagNumeric | H::kFlagWideNumeric);
+    std::memcpy(out.data() + H::kByteSize, limbs.data(), 6U * sizeof(uint64_t));
+    out[H::kByteSize + 6U * sizeof(uint64_t)] = static_cast<char>(scale);
+    out[H::kByteSize + 6U * sizeof(uint64_t) + 1U] =
+        static_cast<char>(neg ? 1U : 0U);
+    return Value::Bytes(std::move(out));
+  }
+  return Status::kCorrupt;
+} catch (const std::bad_alloc&) {
+  return Status::kMemoryLimitExceeded;
+}
+
 ValOr ExecuteFunction(const string& name, const Vals& values) {
   return ExecuteBuiltin(name, values, LookupScalarFunctionId(name));
 }
@@ -6298,6 +6502,7 @@ bool FunctionCallExpression::IsSafeForSampleEval(int max_depth) const {
     case ScalarFunctionId::kGenerateTimestampArray:
     case ScalarFunctionId::kInternalCastVector:
     case ScalarFunctionId::kInternalSafeCastVector:
+    case ScalarFunctionId::kInternalScalePartialSum:
     case ScalarFunctionId::kInternalQuantified:
     case ScalarFunctionId::kInternalProtoNew:
     case ScalarFunctionId::kInternalProtoSet:

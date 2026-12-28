@@ -1414,4 +1414,229 @@ TEST_F(SqlGroupingSetsTest, NonFullKeyGroupingSetsUseVirtualSupersetLattice) {
   EXPECT_EQ(empty_with_grand[0][6], Value(int64_t{7}));
 }
 
+TEST_F(SqlGroupingSetsTest,
+       RollupSumAvgLatticeWideningCoalesceAndIfnullParity) {
+  Run("CREATE TABLE cw_t (a INT64, b INT64, d DOUBLE, q INT64, n NUMERIC, "
+      "u UINT64, i INT64)");
+  Run("INSERT INTO cw_t VALUES "
+      "(1, 1, 2.5, 2, NUMERIC '1.25', CAST(9223372036854775808 AS UINT64), 3), "
+      "(1, 1, NULL, 4, NULL, NULL, 5), "
+      "(1, 2, NULL, 3, NULL, NULL, 7), "
+      "(2, 1, -0.0, 1, NUMERIC '2.75', CAST(4 AS UINT64), 1), "
+      "(2, 2, CAST('NaN' AS FLOAT64), 1, NULL, NULL, 2)");
+  Run("CREATE TABLE cw_ovf (a INT64, b INT64, d DOUBLE, v INT64)");
+  Run("INSERT INTO cw_ovf VALUES "
+      "(1, 1, 1.5, 9223372036854775807), "
+      "(1, 1, 2.5, 1), "
+      "(1, 2, 3.0, -9223372036854775807), "
+      "(1, 2, 4.0, -1)");
+
+  const auto explain_str = [&](const std::string& sql) {
+    std::string out;
+    for (const Row& row : Run("EXPLAIN " + sql)) {
+      out += row[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+  const auto expect_uses_lattice = [&](const std::string& sql, bool expected) {
+    const std::string plan = explain_str(sql);
+    EXPECT_EQ(plan.find("__tinylamb_gset_lat_") != std::string::npos, expected)
+        << sql << "\n"
+        << plan;
+  };
+
+  // Q67 shape: DOUBLE * INT64 coalesced with INT64 literal 0.
+  const std::string q67_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, "
+      "SUM(COALESCE(d * q, 0)) AS sd, AVG(COALESCE(d * q, 0)) AS ad, "
+      "SUM(IFNULL(d, 0)) AS si "
+      "FROM cw_t WHERE a = 1 GROUP BY ROLLUP(a, b) "
+      "ORDER BY gid, a NULLS LAST, b NULLS LAST";
+  expect_uses_lattice(q67_sql, true);
+  const auto q67_rows = Run(q67_sql);
+  ASSERT_EQ(q67_rows.size(), 4U);
+  // (1, 1): 5.0 + 0.0 = 5.0, avg = 2.5, ifnull sum = 2.5.
+  EXPECT_EQ(q67_rows[0][3].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(q67_rows[0][3].value.double_value, 5.0);
+  EXPECT_EQ(q67_rows[0][4].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(q67_rows[0][4].value.double_value, 2.5);
+  EXPECT_EQ(q67_rows[0][5].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(q67_rows[0][5].value.double_value, 2.5);
+  // (1, 2): all-NULL d must still emit FLOAT64 0.0, not INT64 0.
+  EXPECT_EQ(q67_rows[1][3].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(q67_rows[1][3].value.double_value, 0.0);
+  EXPECT_EQ(q67_rows[1][4].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(q67_rows[1][4].value.double_value, 0.0);
+  EXPECT_EQ(q67_rows[1][5].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(q67_rows[1][5].value.double_value, 0.0);
+  // Grand total (): 5.0 / 3.
+  EXPECT_EQ(q67_rows[3][3].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(q67_rows[3][3].value.double_value, 5.0);
+  EXPECT_EQ(q67_rows[3][4].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(q67_rows[3][4].value.double_value, 5.0 / 3.0);
+
+  // DOUBLE + non-zero INT64 column, typed CAST(NULL AS FLOAT64), nested
+  // COALESCE, and binary arithmetic over widening COALESCE.
+  const std::string dbl_col_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, "
+      "SUM(COALESCE(d, i)) AS sdi, "
+      "SUM(COALESCE(CAST(NULL AS FLOAT64), 0)) AS snz, "
+      "SUM(COALESCE(COALESCE(d, 0), 1) * 2) AS snest "
+      "FROM cw_t WHERE a = 1 GROUP BY ROLLUP(a, b) "
+      "ORDER BY gid, a NULLS LAST, b NULLS LAST";
+  expect_uses_lattice(dbl_col_sql, true);
+  const auto dbl_col_rows = Run(dbl_col_sql);
+  ASSERT_EQ(dbl_col_rows.size(), 4U);
+  // (1, 1): 2.5 + 5 = 7.5; (1, 2): all-NULL d -> 7.0 (DOUBLE).
+  EXPECT_EQ(dbl_col_rows[0][3].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(dbl_col_rows[0][3].value.double_value, 7.5);
+  EXPECT_EQ(dbl_col_rows[1][3].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(dbl_col_rows[1][3].value.double_value, 7.0);
+  EXPECT_EQ(dbl_col_rows[1][4].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(dbl_col_rows[1][4].value.double_value, 0.0);
+  EXPECT_EQ(dbl_col_rows[3][3].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(dbl_col_rows[3][3].value.double_value, 14.5);
+  EXPECT_EQ(dbl_col_rows[3][5].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(dbl_col_rows[3][5].value.double_value, 5.0);
+
+  // NaN and -0.0 preservation through widening COALESCE.
+  const std::string nan_nz_plain_sql =
+      "SELECT SUM(COALESCE(d, 0)), AVG(COALESCE(d, 0)) "
+      "FROM cw_t WHERE a = 2 AND b = 1";
+  const std::string nan_nz_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, "
+      "SUM(COALESCE(d, 0)) AS sd, AVG(COALESCE(d, 0)) AS ad "
+      "FROM cw_t WHERE a = 2 GROUP BY ROLLUP(a, b) "
+      "ORDER BY gid, a NULLS LAST, b NULLS LAST";
+  expect_uses_lattice(nan_nz_sql, true);
+  const auto nan_nz_plain = Run(nan_nz_plain_sql);
+  const auto nan_nz_rows = Run(nan_nz_sql);
+  ASSERT_EQ(nan_nz_plain.size(), 1U);
+  ASSERT_EQ(nan_nz_rows.size(), 4U);
+  EXPECT_EQ(nan_nz_rows[0][3].type, ValueType::kDouble);
+  EXPECT_EQ(nan_nz_rows[0][3].value.double_value, 0.0);
+  EXPECT_EQ(std::signbit(nan_nz_rows[0][3].value.double_value),
+            std::signbit(nan_nz_plain[0][0].value.double_value));
+  EXPECT_TRUE(std::isnan(nan_nz_rows[1][3].value.double_value));
+  EXPECT_TRUE(std::isnan(nan_nz_rows[1][4].value.double_value));
+  EXPECT_TRUE(std::isnan(nan_nz_rows[3][3].value.double_value));
+  EXPECT_TRUE(std::isnan(nan_nz_rows[3][4].value.double_value));
+
+  // Short-circuit preserved: overflowing fallback is never evaluated when the
+  // first DOUBLE argument is non-NULL.
+  const std::string sc_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, "
+      "SUM(COALESCE(d, 9223372036854775807 + 1)) AS s "
+      "FROM cw_t WHERE a = 2 GROUP BY ROLLUP(a, b) ORDER BY gid, b NULLS LAST";
+  expect_uses_lattice(sc_sql, true);
+  const auto sc_rows = Run(sc_sql);
+  ASSERT_EQ(sc_rows.size(), 4U);
+  EXPECT_EQ(sc_rows[0][3].type, ValueType::kDouble);
+  EXPECT_TRUE(std::isnan(sc_rows[3][3].value.double_value));
+
+  // NUMERIC + INT64 (including all-NULL first arg and typed NULL).
+  const std::string num_int_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, "
+      "SUM(COALESCE(n, 0)) AS sn, AVG(COALESCE(n, 0)) AS an, "
+      "SUM(IFNULL(n, i)) AS sni, "
+      "SUM(COALESCE(CAST(NULL AS NUMERIC), 0)) AS snz "
+      "FROM cw_t WHERE a = 1 GROUP BY ROLLUP(a, b) "
+      "ORDER BY gid, a NULLS LAST, b NULLS LAST";
+  expect_uses_lattice(num_int_sql, true);
+  const auto num_int_rows = Run(num_int_sql);
+  ASSERT_EQ(num_int_rows.size(), 4U);
+  // (1, 1): 1.25 + 0 = 1.25, avg = 0.625, ifnull(n, i) = 1.25 + 5 = 6.25.
+  EXPECT_EQ(num_int_rows[0][3].type, ValueType::kNumeric);
+  EXPECT_EQ(num_int_rows[0][3].AsNumeric().ToString(), "1.25");
+  EXPECT_EQ(num_int_rows[0][4].type, ValueType::kNumeric);
+  EXPECT_EQ(num_int_rows[0][4].AsNumeric().ToString(), "0.625");
+  EXPECT_EQ(num_int_rows[0][5].type, ValueType::kNumeric);
+  EXPECT_EQ(num_int_rows[0][5].AsNumeric().ToString(), "6.25");
+  // (1, 2): all-NULL n must still emit NUMERIC 0, not INT64 0.
+  EXPECT_EQ(num_int_rows[1][3].type, ValueType::kNumeric);
+  EXPECT_EQ(num_int_rows[1][3].AsNumeric().ToString(), "0");
+  EXPECT_EQ(num_int_rows[1][4].type, ValueType::kNumeric);
+  EXPECT_EQ(num_int_rows[1][4].AsNumeric().ToString(), "0");
+  EXPECT_EQ(num_int_rows[1][5].type, ValueType::kNumeric);
+  EXPECT_EQ(num_int_rows[1][5].AsNumeric().ToString(), "7");
+  EXPECT_EQ(num_int_rows[1][6].type, ValueType::kNumeric);
+  EXPECT_EQ(num_int_rows[1][6].AsNumeric().ToString(), "0");
+  EXPECT_EQ(num_int_rows[3][5].type, ValueType::kNumeric);
+  EXPECT_EQ(num_int_rows[3][5].AsNumeric().ToString(), "13.25");
+
+  // NUMERIC + FLOAT64 (and 3-arg NUMERIC + FLOAT64 + INT64).
+  const std::string num_dbl_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, "
+      "SUM(COALESCE(n, d)) AS snd, AVG(COALESCE(n, d)) AS andv, "
+      "SUM(COALESCE(n, d, 0)) AS s3 "
+      "FROM cw_t WHERE a = 1 GROUP BY ROLLUP(a, b) "
+      "ORDER BY gid, a NULLS LAST, b NULLS LAST";
+  expect_uses_lattice(num_dbl_sql, true);
+  const auto num_dbl_rows = Run(num_dbl_sql);
+  ASSERT_EQ(num_dbl_rows.size(), 4U);
+  EXPECT_EQ(num_dbl_rows[0][3].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(num_dbl_rows[0][3].value.double_value, 1.25);
+  EXPECT_TRUE(num_dbl_rows[1][3].IsNull());
+  EXPECT_EQ(num_dbl_rows[1][5].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(num_dbl_rows[1][5].value.double_value, 0.0);
+  EXPECT_EQ(num_dbl_rows[3][4].type, ValueType::kDouble);
+  EXPECT_DOUBLE_EQ(num_dbl_rows[3][4].value.double_value, 1.25);
+
+  // UINT64 + FLOAT64 widens to FLOAT64 preserving large unsigned magnitude.
+  const std::string u_dbl_plain_sql =
+      "SELECT SUM(COALESCE(u, d)) FROM cw_t WHERE a = 1";
+  const std::string u_dbl_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, SUM(COALESCE(u, d)) AS sud "
+      "FROM cw_t WHERE a = 1 GROUP BY ROLLUP(a, b) ORDER BY gid, b NULLS LAST";
+  expect_uses_lattice(u_dbl_sql, true);
+  const auto u_dbl_plain = Run(u_dbl_plain_sql);
+  const auto u_dbl_rows = Run(u_dbl_sql);
+  ASSERT_EQ(u_dbl_plain.size(), 1U);
+  ASSERT_EQ(u_dbl_rows.size(), 4U);
+  EXPECT_EQ(u_dbl_rows[0][3].type, ValueType::kDouble);
+  EXPECT_EQ(u_dbl_rows[0][3].type, u_dbl_plain[0][0].type);
+  EXPECT_DOUBLE_EQ(u_dbl_rows[0][3].value.double_value,
+                   u_dbl_plain[0][0].value.double_value);
+  EXPECT_DOUBLE_EQ(u_dbl_rows[0][3].value.double_value, std::ldexp(1.0, 63));
+
+  // ROLLUP with HAVING over widening COALESCE and HAVING GROUPING(...) pruning
+  // an overflowing partial state before finalization.
+  const std::string hav_sum_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, SUM(COALESCE(d * q, 0)) AS sd "
+      "FROM cw_t WHERE a = 1 GROUP BY ROLLUP(a, b) "
+      "HAVING SUM(COALESCE(d * q, 0)) >= 5.0 "
+      "ORDER BY gid, a NULLS LAST, b NULLS LAST";
+  expect_uses_lattice(hav_sum_sql, true);
+  const auto hav_sum_rows = Run(hav_sum_sql);
+  ASSERT_EQ(hav_sum_rows.size(), 3U);
+  EXPECT_EQ(hav_sum_rows[0][2], Value(int64_t{0}));
+  EXPECT_DOUBLE_EQ(hav_sum_rows[0][3].value.double_value, 5.0);
+  EXPECT_EQ(hav_sum_rows[2][2], Value(int64_t{3}));
+  EXPECT_DOUBLE_EQ(hav_sum_rows[2][3].value.double_value, 5.0);
+
+  const std::string hav_grp_sql =
+      "SELECT a, b, GROUPING(a, b) AS gid, SUM(COALESCE(d, 0)) AS sd, "
+      "SUM(v) AS sv FROM cw_ovf GROUP BY ROLLUP(a, b) "
+      "HAVING GROUPING(b) = 1 ORDER BY gid, a NULLS LAST";
+  expect_uses_lattice(hav_grp_sql, true);
+  const auto hav_grp_rows = Run(hav_grp_sql);
+  ASSERT_EQ(hav_grp_rows.size(), 2U);
+  EXPECT_DOUBLE_EQ(hav_grp_rows[0][3].value.double_value, 11.0);
+  EXPECT_EQ(hav_grp_rows[0][4], Value(int64_t{0}));
+  EXPECT_DOUBLE_EQ(hav_grp_rows[1][3].value.double_value, 11.0);
+  EXPECT_EQ(hav_grp_rows[1][4], Value(int64_t{0}));
+
+  // Fail closed on mixed UINT64 + INT64, UINT64 + NUMERIC, and all-NULL args.
+  expect_uses_lattice(
+      "SELECT a, b, SUM(COALESCE(u, i)) FROM cw_t GROUP BY ROLLUP(a, b)",
+      false);
+  expect_uses_lattice(
+      "SELECT a, b, SUM(COALESCE(u, n)) FROM cw_t GROUP BY ROLLUP(a, b)",
+      false);
+  expect_uses_lattice(
+      "SELECT a, b, SUM(COALESCE(NULL, NULL)) FROM cw_t GROUP BY ROLLUP(a, b)",
+      false);
+}
+
 }  // namespace tinylamb

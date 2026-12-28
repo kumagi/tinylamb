@@ -19,6 +19,9 @@
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/work_table_index.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
@@ -3314,16 +3317,21 @@ Status CheckProbeSourceKind(const OocCrossJoinContext& ctx) {
 }
 
 Status BuildSingleBroadcastTile(const OocCrossJoinContext& cross_ctx,
-                                TileView&& left_tile, bool has_single_row,
+                                TileView&& other_tile, bool has_single_row,
                                 const Row& single_row, TileArena& arena,
-                                TileView* out) {
+                                TileView* out, bool broadcast_left = false,
+                                RowPosition scalar_pos = {}) {
   const size_t left_w = cross_ctx.left_width;
   const size_t right_w = cross_ctx.right_width;
-  uint32_t phys_rows = left_tile.PhysicalSize();
-  bool has_sel = left_tile.HasSelection();
-  const uint32_t* sel_ptr = left_tile.SelectionData();
-  uint32_t sel_count = left_tile.Size();
-  const RowPosition* pos_ptr = left_tile.Positions();
+  const size_t scalar_w = broadcast_left ? left_w : right_w;
+  const size_t other_w = broadcast_left ? right_w : left_w;
+  const size_t scalar_col_base = broadcast_left ? 0 : left_w;
+  uint32_t phys_rows = other_tile.PhysicalSize();
+  bool has_sel = other_tile.HasSelection();
+  const uint32_t* sel_ptr = other_tile.SelectionData();
+  uint32_t sel_count = other_tile.Size();
+  const RowPosition* pos_ptr =
+      broadcast_left ? nullptr : other_tile.Positions();
   if (has_sel) {
     bool has_null_sel = false;
     for (uint32_t i = 0; i < sel_count; ++i) {
@@ -3334,15 +3342,15 @@ Status BuildSingleBroadcastTile(const OocCrossJoinContext& cross_ctx,
     }
     if (has_null_sel) {
       TileView compacted;
-      RETURN_IF_FAIL(left_tile.CompactInto(arena, &compacted,
-                                           /*copy_strings=*/true,
-                                           /*preserve_dict=*/true));
-      left_tile = std::move(compacted);
-      phys_rows = left_tile.PhysicalSize();
-      has_sel = left_tile.HasSelection();
-      sel_ptr = left_tile.SelectionData();
-      sel_count = left_tile.Size();
-      pos_ptr = left_tile.Positions();
+      RETURN_IF_FAIL(other_tile.CompactInto(arena, &compacted,
+                                            /*copy_strings=*/true,
+                                            /*preserve_dict=*/true));
+      other_tile = std::move(compacted);
+      phys_rows = other_tile.PhysicalSize();
+      has_sel = other_tile.HasSelection();
+      sel_ptr = other_tile.SelectionData();
+      sel_count = other_tile.Size();
+      pos_ptr = broadcast_left ? nullptr : other_tile.Positions();
     }
   }
   std::vector<TileColumnView> out_cols;
@@ -3352,52 +3360,887 @@ Status BuildSingleBroadcastTile(const OocCrossJoinContext& cross_ctx,
         return Status::kSuccess;
       },
       "cross join single broadcast column allocation failed"));
+  auto append_scalar_cols = [&]() -> Status {
+    for (size_t c = 0; c < scalar_w; ++c) {
+      const Column& sc = cross_ctx.output_schema.GetColumn(
+          static_cast<slot_t>(scalar_col_base + c));
+      if (has_single_row && c < single_row.Count() && !single_row[c].IsNull()) {
+        ASSIGN_OR_RETURN(
+            TileColumnView, cv,
+            TileColumnView::MakeConstValue(single_row[c], phys_rows, arena));
+        if (cv.collation == Collation::kBinary && sc.GetCollation() != 0) {
+          cv.collation = static_cast<Collation>(sc.GetCollation());
+        }
+        cv.precision = sc.NumericPrecision();
+        cv.is_bool = sc.IsBool();
+        cv.is_heterogeneous = sc.IsVector();
+        out_cols.push_back(cv);
+      } else {
+        const bool is_bool = sc.IsBool();
+        const bool is_vec = sc.IsVector();
+        uint8_t scale = 0;
+        const DecimalLayout dl = DeclaredDecimalLayout(sc, &scale);
+        const PhysType pt = is_vec ? PhysType{.kind = PhysTypeKind::kBoxedValue}
+                                   : PhysType::FromLogical(
+                                         sc.Type(), sc.IsUnsigned(), dl, scale);
+        ASSIGN_OR_RETURN(
+            TileColumnView, cv,
+            TileColumnView::MakeConstNull(sc.Type(), pt, phys_rows, arena));
+        cv.collation = static_cast<Collation>(sc.GetCollation());
+        cv.precision = sc.NumericPrecision();
+        cv.is_bool = is_bool;
+        cv.is_heterogeneous = is_vec;
+        out_cols.push_back(cv);
+      }
+    }
+    return Status::kSuccess;
+  };
+  if (broadcast_left) {
+    RETURN_IF_FAIL(append_scalar_cols());
+    for (size_t c = 0; c < other_w; ++c) {
+      out_cols.push_back(other_tile.Col(c));
+    }
+    if (scalar_pos.IsValid() && phys_rows > 0) {
+      ASSIGN_OR_RETURN(RowPosition*, pbuf,
+                       arena.AllocTypedPadded<RowPosition>(phys_rows, false));
+      std::fill_n(pbuf, phys_rows, scalar_pos);
+      pos_ptr = pbuf;
+    }
+  } else {
+    for (size_t c = 0; c < other_w; ++c) {
+      out_cols.push_back(other_tile.Col(c));
+    }
+    RETURN_IF_FAIL(append_scalar_cols());
+  }
+  *out = std::move(other_tile);
+  if (broadcast_left) {
+    out->SetZoneMaps({});
+  }
+  out->SetColumns(phys_rows, std::move(out_cols));
+  if (has_sel) {
+    out->SetSelection(sel_ptr, sel_count);
+  }
+  out->SetPositions(pos_ptr);
+  return Status::kSuccess;
+}
+
+Status BuildSingleMarkTile(const OocCrossJoinContext& cross_ctx,
+                           TileView&& left_tile, const Value& mark_val,
+                           TileArena& arena, TileView* out) {
+  const size_t left_w = cross_ctx.left_width;
+  uint32_t phys_rows = left_tile.PhysicalSize();
+  bool has_sel = left_tile.HasSelection();
+  const uint32_t* sel_ptr = left_tile.SelectionData();
+  uint32_t sel_count = left_tile.Size();
+  const RowPosition* pos_ptr = left_tile.Positions();
+  if (has_sel) {
+    for (uint32_t i = 0; i < sel_count; ++i) {
+      if (sel_ptr[i] == kNullRowIndex) {
+        TileView compacted;
+        RETURN_IF_FAIL(left_tile.CompactInto(arena, &compacted,
+                                             /*copy_strings=*/true,
+                                             /*preserve_dict=*/true));
+        left_tile = std::move(compacted);
+        phys_rows = left_tile.PhysicalSize();
+        has_sel = left_tile.HasSelection();
+        sel_ptr = left_tile.SelectionData();
+        sel_count = left_tile.Size();
+        pos_ptr = left_tile.Positions();
+        break;
+      }
+    }
+  }
+  std::vector<TileColumnView> out_cols;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() -> Status {
+        out_cols.reserve(left_w + 1);
+        return Status::kSuccess;
+      },
+      "cross join mark broadcast column allocation failed"));
   for (size_t c = 0; c < left_w; ++c) {
     out_cols.push_back(left_tile.Col(c));
   }
-  for (size_t c = 0; c < right_w; ++c) {
-    const Column& sc =
-        cross_ctx.output_schema.GetColumn(static_cast<slot_t>(left_w + c));
-    if (has_single_row && c < single_row.Count() && !single_row[c].IsNull()) {
-      ASSIGN_OR_RETURN(
-          TileColumnView, cv,
-          TileColumnView::MakeConstValue(single_row[c], phys_rows, arena));
-      if (cv.collation == Collation::kBinary && sc.GetCollation() != 0) {
-        cv.collation = static_cast<Collation>(sc.GetCollation());
-      }
-      cv.precision = sc.NumericPrecision();
-      cv.is_bool = sc.IsBool();
-      cv.is_heterogeneous = sc.IsVector();
-      out_cols.push_back(cv);
-    } else {
-      const bool is_bool = sc.IsBool();
-      const bool is_vec = sc.IsVector();
-      uint8_t scale = 0;
-      const DecimalLayout dl = DeclaredDecimalLayout(sc, &scale);
-      const PhysType pt =
-          is_vec ? PhysType{.kind = PhysTypeKind::kBoxedValue}
-                 : PhysType::FromLogical(sc.Type(), sc.IsUnsigned(), dl, scale);
-      ASSIGN_OR_RETURN(
-          TileColumnView, cv,
-          TileColumnView::MakeConstNull(sc.Type(), pt, phys_rows, arena));
-      cv.collation = static_cast<Collation>(sc.GetCollation());
-      cv.precision = sc.NumericPrecision();
-      cv.is_bool = is_bool;
-      cv.is_heterogeneous = is_vec;
-      out_cols.push_back(cv);
-    }
+  const Column& sc =
+      cross_ctx.output_schema.GetColumn(static_cast<slot_t>(left_w));
+  TileColumnView cv;
+  if (mark_val.IsNull()) {
+    const PhysType pt = PhysType::FromLogical(ValueType::kInt64, false,
+                                              DecimalLayout::kNone, 0);
+    ASSIGN_OR_RETURN(
+        TileColumnView, null_cv,
+        TileColumnView::MakeConstNull(ValueType::kInt64, pt, phys_rows, arena));
+    cv = null_cv;
+  } else {
+    ASSIGN_OR_RETURN(
+        TileColumnView, val_cv,
+        TileColumnView::MakeConstValue(mark_val, phys_rows, arena));
+    cv = val_cv;
   }
+  cv.collation = static_cast<Collation>(sc.GetCollation());
+  cv.precision = sc.NumericPrecision();
+  cv.is_bool = sc.IsBool();
+  out_cols.push_back(cv);
   *out = std::move(left_tile);
   out->SetColumns(phys_rows, std::move(out_cols));
   if (has_sel) {
     out->SetSelection(sel_ptr, sel_count);
   }
-  if (pos_ptr != nullptr) {
-    out->SetPositions(pos_ptr);
+  out->SetPositions(pos_ptr);
+  return Status::kSuccess;
+}
+
+Status ComposeTileSelection(TileView* tile,
+                            std::span<const uint32_t> logical_rows,
+                            TileArena& arena) {
+  const uint32_t n = tile->Size();
+  if (logical_rows.size() == n) {
+    return Status::kSuccess;
+  }
+  if (logical_rows.empty()) {
+    tile->SetEmptySelection();
+    return Status::kSuccess;
+  }
+  ASSIGN_OR_RETURN(
+      uint32_t*, sel,
+      arena.AllocTypedPadded<uint32_t>(logical_rows.size(), false));
+  if (tile->HasSelection()) {
+    const uint32_t* prev = tile->SelectionData();
+    for (size_t i = 0; i < logical_rows.size(); ++i) {
+      sel[i] = prev[logical_rows[i]];
+    }
+  } else {
+    std::memcpy(sel, logical_rows.data(),
+                logical_rows.size() * sizeof(uint32_t));
+  }
+  tile->SetSelection(sel, static_cast<uint32_t>(logical_rows.size()));
+  return Status::kSuccess;
+}
+
+Status EmitSingleUnmatchedRightTile(const OocCrossJoinContext& cross_ctx,
+                                    const Row& right_row, RowPosition right_pos,
+                                    TileArena& arena, TileView* out) {
+  StagedRowTileBuffer staged;
+  OutTileBuilder out_b(staged, arena, cross_ctx.output_schema, 1);
+  RETURN_IF_FAIL(out_b.Reserve());
+  RETURN_IF_FAIL(out_b.AppendNullPadded(right_row, cross_ctx.left_width,
+                                        /*null_on_left=*/true, right_pos));
+  ASSIGN_OR_RETURN(bool, emitted, out_b.Finish(out));
+  return emitted ? Status::kSuccess
+                 : StatusError(StatusCode::kRuntimeError,
+                               "failed to emit unmatched right row");
+}
+
+enum class ScalarPredKind : uint8_t {
+  kAlwaysTrue = 0,
+  kAlwaysFalse = 1,
+  kAlwaysUnknown = 2,
+  kStageFilter = 3,
+  kStageThreeValued = 4,
+  kAstFallback = 5,
+};
+
+bool IsConstantPredicate(const Expression& pred) noexcept {
+  return pred == nullptr || pred->Type() == TypeTag::kConstantValue;
+}
+
+bool IsConstantTruthyPredicate(const Expression& pred) noexcept {
+  if (pred == nullptr) {
+    return true;
+  }
+  if (pred->Type() != TypeTag::kConstantValue) {
+    return false;
+  }
+  const Value& v = pred->AsConstantValue().GetValue();
+  return !v.IsNull() && v.Truthy();
+}
+
+ScalarPredKind ClassifyConstantValue(const Value& v) noexcept {
+  if (v.IsNull()) {
+    return ScalarPredKind::kAlwaysUnknown;
+  }
+  return v.Truthy() ? ScalarPredKind::kAlwaysTrue
+                    : ScalarPredKind::kAlwaysFalse;
+}
+
+bool CanUseScalarFastPath(const OocCrossJoinContext& ctx,
+                          bool scalar_is_left) noexcept {
+  if (ctx.left_width + ctx.right_width != ctx.combined_schema.ColumnCount() ||
+      ctx.left_width != ctx.left_schema.ColumnCount() ||
+      ctx.right_width != ctx.right_schema.ColumnCount()) {
+    return false;
+  }
+  if (ctx.residual != nullptr &&
+      (relational_detail::ContainsQuery(ctx.residual) ||
+       ContainsVolatileCall(ctx.residual))) {
+    return false;
+  }
+  const size_t ow = ctx.output_schema.ColumnCount();
+  if (scalar_is_left) {
+    return ctx.kind == JoinKind::kInner &&
+           ow == ctx.left_width + ctx.right_width;
+  }
+  switch (ctx.kind) {
+    case JoinKind::kInner:
+    case JoinKind::kLeftOuter:
+    case JoinKind::kRightOuter:
+    case JoinKind::kFullOuter:
+    case JoinKind::kSingle:
+      return ow == ctx.left_width + ctx.right_width;
+    case JoinKind::kSemi:
+    case JoinKind::kAnti:
+    case JoinKind::kNullAwareAnti:
+      return ow == ctx.left_width;
+    case JoinKind::kMark:
+      return ow == ctx.left_width + 1 &&
+             ctx.output_schema.GetColumn(static_cast<slot_t>(ctx.left_width))
+                     .Type() == ValueType::kInt64;
+  }
+  return false;
+}
+
+// Substitutes columns from the 1-row scalar side with implicit-collation
+// `BoundColumnExp` literals so `ExpressionRewriter` can fold away side-only
+// branches (e.g. R11 bitmasks and constant arithmetic) without changing
+// collation precedence or column resolution on the remaining side.
+std::optional<Expression> TrySubstituteScalarSide(  // NOLINT(misc-no-recursion)
+    const Expression& expr, const Schema& combined_schema,
+    const Schema& other_schema, size_t left_width, bool scalar_is_left,
+    const Row& scalar_row, size_t depth = 0) {
+  if (expr == nullptr || depth > 128) {
+    return std::nullopt;
+  }
+  switch (expr->Type()) {
+    case TypeTag::kConstantValue:
+      return expr;
+    case TypeTag::kColumnValue: {
+      const ColumnName& cn = expr->AsColumnValue().GetColumnName();
+      const int idx = combined_schema.Offset(cn);
+      if (idx < 0 ||
+          static_cast<size_t>(idx) >= combined_schema.ColumnCount()) {
+        return std::nullopt;
+      }
+      const auto uidx = static_cast<size_t>(idx);
+      const bool in_left = uidx < left_width;
+      const size_t local = in_left ? uidx : (uidx - left_width);
+      const Column& cc = combined_schema.GetColumn(static_cast<slot_t>(uidx));
+      if (in_left == scalar_is_left) {
+        if (local >= scalar_row.Count() || cc.HasNestedType() ||
+            cc.IsVector()) {
+          return std::nullopt;
+        }
+        Value v = scalar_row[local];
+        const auto schema_coll = static_cast<Collation>(cc.GetCollation());
+        if (v.IsNull()) {
+          if (schema_coll != Collation::kNone) {
+            // Untyped NULL drops implicit column collation (e.g. und:ci).
+            return std::nullopt;
+          }
+          return BoundColumnExp(Value());
+        }
+        if (v.type != cc.Type() || v.IsJson() || v.type == ValueType::kArray ||
+            v.type == ValueType::kStruct) {
+          return std::nullopt;
+        }
+        if (v.type == ValueType::kInt64 &&
+            (v.IsUnsigned() != cc.IsUnsigned() || cc.IsBool())) {
+          return std::nullopt;
+        }
+        if (v.type == ValueType::kVarChar && v.Collation() == 0 &&
+            schema_coll != Collation::kNone) {
+          v = v.WithCollation(cc.GetCollation());
+        }
+        return BoundColumnExp(std::move(v));
+      }
+      if (local >= other_schema.ColumnCount() ||
+          other_schema.Offset(cn) != static_cast<int>(local)) {
+        return std::nullopt;
+      }
+      const Column& oc = other_schema.GetColumn(static_cast<slot_t>(local));
+      if (cc.Type() != oc.Type() || cc.IsUnsigned() != oc.IsUnsigned() ||
+          cc.GetCollation() != oc.GetCollation() ||
+          cc.IsBool() != oc.IsBool()) {
+        return std::nullopt;
+      }
+      return expr;
+    }
+    case TypeTag::kQueryExp:
+    case TypeTag::kAggregateExp:
+    case TypeTag::kWindowFunctionExp:
+    case TypeTag::kLambdaExp:
+      return std::nullopt;
+    default: {
+      std::vector<Expression> kids = ExpressionChildren(expr);
+      bool changed = false;
+      for (Expression& child : kids) {
+        if (child == nullptr) {
+          continue;
+        }
+        auto mapped = TrySubstituteScalarSide(
+            child, combined_schema, other_schema, left_width, scalar_is_left,
+            scalar_row, depth + 1);
+        if (!mapped.has_value()) {
+          return std::nullopt;
+        }
+        changed |= mapped->get() != child.get();
+        child = std::move(*mapped);
+      }
+      return changed ? WithExpressionChildren(expr, std::move(kids)) : expr;
+    }
+  }
+}
+
+struct ScalarPredicatePlan {
+  ScalarPredKind kind{ScalarPredKind::kAstFallback};
+  bool scalar_is_left{false};
+  Schema other_schema;
+  std::optional<LambProjectionStage::Bound> stage;
+  LambSelectionKernel sel_kernel;
+  std::unique_ptr<const BatchExpression> three_val_expr;
+};
+
+struct ScalarWorkerScratch {
+  std::vector<uint32_t> sel;
+  std::vector<uint32_t> comp;
+  std::vector<uint32_t> gather_left;
+  std::vector<uint32_t> gather_right;
+  std::vector<uint8_t> truth;
+  std::optional<BatchExpression> three_val_expr;
+  bool local_matched_right{false};
+  bool eof_accounted{false};
+};
+
+struct MultiRowWorkerCursor {
+  TileArena left_arena{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView left_tile;
+  size_t left_idx{0};
+  bool left_eof{false};
+  bool has_cur_left{false};
+  Row cur_left_row;
+  RowPosition cur_left_pos;
+  bool cur_left_matched{false};
+  bool cur_left_unknown{false};
+  size_t cur_left_matches{0};
+  uint64_t cur_right_gidx{0};
+  uint8_t right_phase{0};
+  StagedRowTileBuffer pending_out;
+};
+
+void BuildScalarPredicatePlan(const OocCrossJoinContext& ctx,
+                              bool scalar_is_left, const Row& scalar_row,
+                              ScalarPredicatePlan* out) noexcept {
+  try {
+    out->kind = ScalarPredKind::kAstFallback;
+    out->scalar_is_left = scalar_is_left;
+    out->other_schema = scalar_is_left ? ctx.right_schema : ctx.left_schema;
+    out->stage.reset();
+    out->three_val_expr.reset();
+    if (ctx.residual == nullptr) {
+      out->kind = ScalarPredKind::kAlwaysTrue;
+      return;
+    }
+    if (ctx.residual->Type() == TypeTag::kConstantValue) {
+      out->kind =
+          ClassifyConstantValue(ctx.residual->AsConstantValue().GetValue());
+      return;
+    }
+    if (!StageEvalEnabled()) {
+      return;
+    }
+    const std::optional<Expression> sub = TrySubstituteScalarSide(
+        ctx.residual, ctx.combined_schema, out->other_schema, ctx.left_width,
+        scalar_is_left, scalar_row);
+    if (!sub.has_value() || *sub == nullptr) {
+      return;
+    }
+    Expression folded = *sub;
+    const bool three_valued = ctx.ThreeValued();
+    const bool avoid_not_cmp =
+        ContainsNotOfOrderedDoubleComparison(*sub, out->other_schema);
+    const ExpressionRuleSet& rules =
+        avoid_not_cmp ? NotComparisonFreeRules() : ExpressionRuleSet::Default();
+    ExpressionRewriter rewriter(rules);
+    rewriter.set_schema(&out->other_schema, /*trust_not_null=*/false);
+    // Never surface a rewrite-time error as a query failure; fall back to
+    // evaluating the unrewritten AST (and original EvalJoinPair on error).
+    const StatusOr<Expression> rw =
+        rewriter.TryRewrite(*sub, three_valued ? RewriteContext::kValue
+                                               : RewriteContext::kPredicate);
+    if (rw.HasValue() && rw.Value() != nullptr) {
+      folded = rw.Value();
+    }
+    if (folded->Type() == TypeTag::kConstantValue) {
+      out->kind = ClassifyConstantValue(folded->AsConstantValue().GetValue());
+      return;
+    }
+    if (three_valued) {
+      auto bound =
+          std::make_unique<const BatchExpression>(folded, out->other_schema);
+      if (!bound->Empty()) {
+        out->three_val_expr = std::move(bound);
+        out->kind = ScalarPredKind::kStageThreeValued;
+      }
+      return;
+    }
+    LambLiteralFrame literals;
+    if (auto item = LambProjectionStage::Match(std::nullopt, folded,
+                                               out->other_schema, &literals)) {
+      out->stage.emplace(LambProjectionStage::Bound{
+          std::move(*item), std::move(literals), std::nullopt});
+      out->kind = ScalarPredKind::kStageFilter;
+    }
+  } catch (...) {
+    out->kind = ScalarPredKind::kAstFallback;
+    out->stage.reset();
+    out->three_val_expr.reset();
+  }
+}
+
+Status ReplayScalarRows2Val(const PipelineContext* pctx,
+                            const OocCrossJoinContext& ctx,
+                            const TileView& other_tile, bool scalar_is_left,
+                            const Row& scalar_row,
+                            std::vector<uint32_t>* matched) {
+  matched->clear();
+  const uint32_t n = other_tile.Size();
+  matched->reserve(n);
+  size_t evals = 1;
+  for (uint32_t i = 0; i < n; ++i) {
+    RETURN_IF_FAIL(PollCancel(pctx, evals, 1023U));
+    const Row other_row = other_tile.RowAt(i);
+    ASSIGN_OR_RETURN(
+        bool, ok,
+        scalar_is_left
+            ? EvalJoinPair(ctx.kind, ctx.residual, ctx.residual_conjuncts,
+                           ctx.combined_schema, scalar_row, other_row)
+            : EvalJoinPair(ctx.kind, ctx.residual, ctx.residual_conjuncts,
+                           ctx.combined_schema, other_row, scalar_row));
+    if (ok) {
+      matched->push_back(i);
+    }
   }
   return Status::kSuccess;
 }
+
+Status ReplayScalarRows3Val(const PipelineContext* pctx,
+                            const OocCrossJoinContext& ctx,
+                            const TileView& left_tile, const Row& right_row,
+                            std::vector<uint8_t>* truth_out) {
+  const uint32_t n = left_tile.Size();
+  truth_out->resize(n);
+  size_t evals = 1;
+  for (uint32_t i = 0; i < n; ++i) {
+    RETURN_IF_FAIL(PollCancel(pctx, evals, 1023U));
+    ASSIGN_OR_RETURN(PairTruth, t,
+                     EvalJoinPairTruth(ctx.residual, ctx.combined_schema,
+                                       left_tile.RowAt(i), right_row));
+    (*truth_out)[i] = static_cast<uint8_t>(t);
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<bool> ApplyScalarJoinToTileImpl(
+    PipelineContext* pctx, const OocCrossJoinContext& ctx,
+    TileView&& other_tile, bool scalar_is_left, bool has_scalar_row,
+    const Row& scalar_row, RowPosition scalar_pos, ScalarPredicatePlan* plan,
+    ScalarWorkerScratch* scratch, size_t jit_threshold,
+    size_t jit_early_threshold, TileArena& arena, TileView* out,
+    bool* any_match_out, std::atomic<size_t>* jit_batches_out) {
+  if (any_match_out != nullptr) {
+    *any_match_out = false;
+  }
+  const uint32_t n = other_tile.Size();
+  if (n == 0) {
+    out->Reset();
+    return false;
+  }
+  if (!has_scalar_row) {
+    switch (ctx.kind) {
+      case JoinKind::kInner:
+      case JoinKind::kSemi:
+      case JoinKind::kRightOuter:
+        out->Reset();
+        return false;
+      case JoinKind::kLeftOuter:
+      case JoinKind::kFullOuter:
+      case JoinKind::kSingle:
+        RETURN_IF_FAIL(BuildSingleBroadcastTile(ctx, std::move(other_tile),
+                                                /*has_single_row=*/false, Row(),
+                                                arena, out));
+        return true;
+      case JoinKind::kAnti:
+      case JoinKind::kNullAwareAnti:
+        *out = std::move(other_tile);
+        return true;
+      case JoinKind::kMark:
+        RETURN_IF_FAIL(BuildSingleMarkTile(ctx, std::move(other_tile),
+                                           Value(int64_t{0}), arena, out));
+        return true;
+    }
+  }
+  const bool three_valued = ctx.ThreeValued();
+  bool all_true = false;
+  bool all_false = false;
+  bool all_unknown = false;
+  const ScalarPredKind pk =
+      plan != nullptr ? plan->kind : ScalarPredKind::kAstFallback;
+  if (pk == ScalarPredKind::kAlwaysTrue) {
+    all_true = true;
+  } else if (pk == ScalarPredKind::kAlwaysFalse) {
+    all_false = true;
+  } else if (pk == ScalarPredKind::kAlwaysUnknown) {
+    all_unknown = true;
+  } else if (!three_valued) {
+    if (pk == ScalarPredKind::kStageFilter && plan->stage.has_value()) {
+      const TileView* eval_tile = &other_tile;
+      TileView compacted;
+      if (other_tile.HasSelection()) {
+        const uint32_t* sp = other_tile.SelectionData();
+        for (uint32_t i = 0; i < n; ++i) {
+          if (sp[i] == kNullRowIndex) {
+            RETURN_IF_FAIL(other_tile.CompactInto(arena, &compacted,
+                                                  /*copy_strings=*/true,
+                                                  /*preserve_dict=*/true));
+            other_tile = std::move(compacted);
+            eval_tile = &other_tile;
+            break;
+          }
+        }
+      }
+      bool ran_native = false;
+      const StatusOr<bool> ran = SelectStageRows(
+          pctx, *eval_tile, plan->other_schema, *plan->stage, plan->sel_kernel,
+          jit_threshold, scratch->sel, nullptr, nullptr, &ran_native);
+      if (ran.HasValue()) {
+        if (jit_batches_out != nullptr && ran.Value()) {
+          jit_batches_out->fetch_add(1, std::memory_order_relaxed);
+        }
+      } else if (IsJoinPredicateError(ran.GetStatus())) {
+        RETURN_IF_FAIL(ReplayScalarRows2Val(
+            pctx, ctx, other_tile, scalar_is_left, scalar_row, &scratch->sel));
+      } else {
+        return ran.GetStatus();
+      }
+    } else {
+      RETURN_IF_FAIL(ReplayScalarRows2Val(pctx, ctx, other_tile, scalar_is_left,
+                                          scalar_row, &scratch->sel));
+    }
+    if (scratch->sel.size() == n) {
+      all_true = true;
+    } else if (scratch->sel.empty()) {
+      all_false = true;
+    }
+  } else {
+    // 3VL (kNullAwareAnti or null-aware kMark): scalar side is always right.
+    bool evaluated = false;
+    if (pk == ScalarPredKind::kStageThreeValued &&
+        plan->three_val_expr != nullptr) {
+      if (!scratch->three_val_expr.has_value()) {
+        scratch->three_val_expr.emplace(plan->three_val_expr->CloneForWorker());
+      }
+      size_t jit_batches = 0;
+      const StatusOr<ColumnVector> res = scratch->three_val_expr->Evaluate(
+          other_tile, plan->other_schema, jit_threshold, jit_early_threshold,
+          jit_batches, pctx ? pctx->JitSink() : JitCompileSink{});
+      if (res.HasValue()) {
+        if (jit_batches_out != nullptr && jit_batches > 0) {
+          jit_batches_out->fetch_add(jit_batches, std::memory_order_relaxed);
+        }
+        const ColumnVector& col = res.Value();
+        scratch->truth.resize(n);
+        uint32_t cnt_t = 0;
+        uint32_t cnt_f = 0;
+        uint32_t cnt_u = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+          if (col.IsNull(i)) {
+            scratch->truth[i] = static_cast<uint8_t>(PairTruth::kUnknown);
+            ++cnt_u;
+          } else if (col.ValueAt(i).Truthy()) {
+            scratch->truth[i] = static_cast<uint8_t>(PairTruth::kTrue);
+            ++cnt_t;
+          } else {
+            scratch->truth[i] = static_cast<uint8_t>(PairTruth::kFalse);
+            ++cnt_f;
+          }
+        }
+        all_true = cnt_t == n;
+        all_false = cnt_f == n;
+        all_unknown = cnt_u == n;
+        evaluated = true;
+      } else if (!IsJoinPredicateError(res.GetStatus())) {
+        return res.GetStatus();
+      }
+    }
+    if (!evaluated) {
+      RETURN_IF_FAIL(ReplayScalarRows3Val(pctx, ctx, other_tile, scalar_row,
+                                          &scratch->truth));
+      uint32_t cnt_t = 0;
+      uint32_t cnt_f = 0;
+      uint32_t cnt_u = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+        const auto t = static_cast<PairTruth>(scratch->truth[i]);
+        cnt_t += t == PairTruth::kTrue;
+        cnt_f += t == PairTruth::kFalse;
+        cnt_u += t == PairTruth::kUnknown;
+      }
+      all_true = cnt_t == n;
+      all_false = cnt_f == n;
+      all_unknown = cnt_u == n;
+    }
+  }
+  const bool matched_any =
+      all_true || (!all_false && !all_unknown &&
+                   (!three_valued ? !scratch->sel.empty() : true));
+  if (any_match_out != nullptr) {
+    *any_match_out = matched_any;
+  }
+  switch (ctx.kind) {
+    case JoinKind::kInner:
+    case JoinKind::kRightOuter:
+      if (all_false || all_unknown) {
+        out->Reset();
+        return false;
+      }
+      if (!all_true) {
+        RETURN_IF_FAIL(ComposeTileSelection(&other_tile, scratch->sel, arena));
+      }
+      RETURN_IF_FAIL(BuildSingleBroadcastTile(
+          ctx, std::move(other_tile), /*has_single_row=*/true, scalar_row,
+          arena, out, scalar_is_left, scalar_pos));
+      return true;
+    case JoinKind::kSemi:
+      if (all_false || all_unknown) {
+        out->Reset();
+        return false;
+      }
+      if (!all_true) {
+        RETURN_IF_FAIL(ComposeTileSelection(&other_tile, scratch->sel, arena));
+      }
+      *out = std::move(other_tile);
+      return true;
+    case JoinKind::kAnti:
+      if (all_true) {
+        out->Reset();
+        return false;
+      }
+      if (!all_false && !all_unknown) {
+        scratch->comp.clear();
+        scratch->comp.reserve(n - scratch->sel.size());
+        size_t si = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+          if (si < scratch->sel.size() && scratch->sel[si] == i) {
+            ++si;
+          } else {
+            scratch->comp.push_back(i);
+          }
+        }
+        RETURN_IF_FAIL(ComposeTileSelection(&other_tile, scratch->comp, arena));
+      }
+      *out = std::move(other_tile);
+      return true;
+    case JoinKind::kNullAwareAnti:
+      if (all_true || all_unknown) {
+        out->Reset();
+        return false;
+      }
+      if (!all_false) {
+        scratch->comp.clear();
+        scratch->comp.reserve(n);
+        for (uint32_t i = 0; i < n; ++i) {
+          if (scratch->truth[i] == static_cast<uint8_t>(PairTruth::kFalse)) {
+            scratch->comp.push_back(i);
+          }
+        }
+        if (scratch->comp.empty()) {
+          out->Reset();
+          return false;
+        }
+        RETURN_IF_FAIL(ComposeTileSelection(&other_tile, scratch->comp, arena));
+      }
+      *out = std::move(other_tile);
+      return true;
+    case JoinKind::kLeftOuter:
+    case JoinKind::kSingle:
+    case JoinKind::kFullOuter: {
+      if (all_true) {
+        RETURN_IF_FAIL(BuildSingleBroadcastTile(ctx, std::move(other_tile),
+                                                /*has_single_row=*/true,
+                                                scalar_row, arena, out));
+        return true;
+      }
+      if (all_false || all_unknown) {
+        RETURN_IF_FAIL(BuildSingleBroadcastTile(ctx, std::move(other_tile),
+                                                /*has_single_row=*/false, Row(),
+                                                arena, out));
+        return true;
+      }
+      TileView single_tile;
+      RETURN_IF_FAIL(PackRowSpanToTile(ctx.right_schema,
+                                       std::span<const Row>(&scalar_row, 1),
+                                       arena, &single_tile));
+      scratch->gather_left.resize(n);
+      scratch->gather_right.assign(n, kNullRowIndex);
+      for (uint32_t i = 0; i < n; ++i) {
+        scratch->gather_left[i] = i;
+      }
+      for (const uint32_t r : scratch->sel) {
+        scratch->gather_right[r] = 0;
+      }
+      TileBuilder builder;
+      ScopeExit abort_b([&]() { builder.Abort(); });
+      builder.Reset(arena, ctx.output_schema, n, other_tile.HasPositions(),
+                    /*exact_capacity=*/true);
+      RETURN_IF_FAIL(builder.AppendJoinedGather(
+          other_tile, scratch->gather_left, single_tile, scratch->gather_right,
+          std::nullopt, std::nullopt, /*copy_strings=*/true,
+          TileJoinPositionSide::kLeft));
+      RETURN_IF_FAIL(builder.Finish(out));
+      return true;
+    }
+    case JoinKind::kMark: {
+      if (all_true) {
+        RETURN_IF_FAIL(BuildSingleMarkTile(ctx, std::move(other_tile),
+                                           Value(int64_t{1}), arena, out));
+        return true;
+      }
+      if (all_false || (!three_valued && all_unknown)) {
+        RETURN_IF_FAIL(BuildSingleMarkTile(ctx, std::move(other_tile),
+                                           Value(int64_t{0}), arena, out));
+        return true;
+      }
+      if (three_valued && all_unknown) {
+        RETURN_IF_FAIL(BuildSingleMarkTile(ctx, std::move(other_tile), Value(),
+                                           arena, out));
+        return true;
+      }
+      if (other_tile.HasSelection()) {
+        TileView compacted;
+        RETURN_IF_FAIL(other_tile.CompactInto(arena, &compacted,
+                                              /*copy_strings=*/true,
+                                              /*preserve_dict=*/true));
+        other_tile = std::move(compacted);
+      }
+      ASSIGN_OR_RETURN(int64_t*, marks,
+                       arena.AllocTypedPadded<int64_t>(n, /*zero_init=*/true));
+      uint64_t* null_bm = nullptr;
+      uint32_t null_count = 0;
+      if (!three_valued) {
+        for (const uint32_t r : scratch->sel) {
+          marks[r] = 1;
+        }
+      } else {
+        for (uint32_t i = 0; i < n; ++i) {
+          const auto t = static_cast<PairTruth>(scratch->truth[i]);
+          if (t == PairTruth::kTrue) {
+            marks[i] = 1;
+          } else if (t == PairTruth::kUnknown) {
+            if (null_bm == nullptr) {
+              ASSIGN_OR_RETURN(uint64_t*, bm, arena.AllocNullBitmap(n, true));
+              null_bm = bm;
+            }
+            null_bm[i >> 6U] |= (uint64_t{1} << (i & 63U));
+            ++null_count;
+          }
+        }
+      }
+      const size_t left_w = ctx.left_width;
+      const Column& sc =
+          ctx.output_schema.GetColumn(static_cast<slot_t>(left_w));
+      TileColumnView mark_col;
+      mark_col.data = marks;
+      mark_col.null_bm = null_count > 0 ? null_bm : nullptr;
+      mark_col.phys_rows = n;
+      mark_col.null_count = null_count;
+      mark_col.logical_type = ValueType::kInt64;
+      mark_col.phys_type =
+          PhysType{.kind = PhysTypeKind::kI64, .byte_width = 8};
+      mark_col.encoding = TileEncoding::kFlat;
+      mark_col.repr = {.alignment = 64, .tail_padding_bytes = 64};
+      mark_col.collation = static_cast<Collation>(sc.GetCollation());
+      mark_col.precision = sc.NumericPrecision();
+      mark_col.is_bool = sc.IsBool();
+      std::vector<TileColumnView> out_cols;
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() -> Status {
+            out_cols.reserve(left_w + 1);
+            return Status::kSuccess;
+          },
+          "cross join mark column allocation failed"));
+      for (size_t c = 0; c < left_w; ++c) {
+        out_cols.push_back(other_tile.Col(c));
+      }
+      out_cols.push_back(mark_col);
+      const RowPosition* pos_ptr = other_tile.Positions();
+      *out = std::move(other_tile);
+      out->SetColumns(n, std::move(out_cols));
+      out->SetPositions(pos_ptr);
+      return true;
+    }
+  }
+  return false;
+}
+
+StatusOr<bool> ApplyScalarJoinToTile(
+    PipelineContext* pctx, const OocCrossJoinContext& ctx,
+    TileView&& other_tile, bool scalar_is_left, bool has_scalar_row,
+    const Row& scalar_row, RowPosition scalar_pos, ScalarPredicatePlan* plan,
+    ScalarWorkerScratch* scratch, size_t jit_threshold,
+    size_t jit_early_threshold, TileArena& arena, TileView* out,
+    bool* any_match_out = nullptr,
+    std::atomic<size_t>* jit_batches_out = nullptr) noexcept {
+  try {
+    return ApplyScalarJoinToTileImpl(
+        pctx, ctx, std::move(other_tile), scalar_is_left, has_scalar_row,
+        scalar_row, scalar_pos, plan, scratch, jit_threshold,
+        jit_early_threshold, arena, out, any_match_out, jit_batches_out);
+  } catch (const std::bad_alloc&) {
+    out->Reset();
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "cross join scalar buffer allocation failed");
+  }
+}
+
+void EnsureScalarPlan(std::unique_ptr<ScalarPredicatePlan>* slot,
+                      const OocCrossJoinContext& ctx, bool scalar_is_left,
+                      const Row& scalar_row) noexcept {
+  try {
+    auto plan = std::make_unique<ScalarPredicatePlan>();
+    BuildScalarPredicatePlan(ctx, scalar_is_left, scalar_row, plan.get());
+    *slot = std::move(plan);
+  } catch (const std::bad_alloc&) {
+    slot->reset();
+  }
+}
 }  // namespace
+
+struct OocScalarCrossState {
+  static constexpr uint8_t kStateUnchecked = 0;
+  static constexpr uint8_t kStateReady = 1;
+  static constexpr uint8_t kStateError = 2;
+  static constexpr uint8_t kStateMultiRow = 3;
+
+  std::atomic<uint8_t> right_state{kStateUnchecked};
+  std::once_flag right_plan_once;
+  std::unique_ptr<ScalarPredicatePlan> right_plan;
+  std::unique_ptr<ScalarPredicatePlan> left_row_plan;
+  bool probe_scalar_active{false};
+  uint8_t probe_right_rows{0};
+  Row probe_right_row;
+  RowPosition probe_right_pos;
+  size_t probe_right_row_bytes{0};
+  bool parallel_right_outer{false};
+  std::atomic<bool> right_matched_any{false};
+  std::atomic<size_t> remaining_workers{0};
+  bool serial_right_outer_done{false};
+  size_t jit_threshold{SIZE_MAX};
+  size_t jit_early_threshold{SIZE_MAX};
+  size_t prefetch_offset{0};
+  ScalarWorkerScratch serial_scratch;
+  std::vector<std::unique_ptr<ScalarWorkerScratch>> worker_scratch;
+  std::vector<std::unique_ptr<MultiRowWorkerCursor>> multi_workers;
+  std::optional<size_t> last_multi_worker;
+  bool use_multi_worker_pull{false};
+  size_t multi_worker_id_for_pull{0};
+};
 
 void OocCrossJoinContext::BindResidual(Expression predicate) {
   residual = std::move(predicate);
@@ -3573,6 +4416,10 @@ void OocCrossJoinBuildSink::DumpExplain(std::ostream& out, int indent) const {
 
 void OocCrossJoinProbeSource::ResetProbeState(PipelineContext* ctx) {
   parallel_workers_.clear();
+  if (scalar_state_ != nullptr) {
+    ReleaseCacheBytes(grant_cache_, scalar_state_->probe_right_row_bytes);
+    scalar_state_.reset();
+  }
   parallel_serial_fallback_ = left_eof_ = right_cached_ = scanning_right_ =
       right_pass_at_start_ = flushing_left_unmatched_ =
           flushing_right_unmatched_ = right_outer_done_ = false;
@@ -3600,6 +4447,10 @@ OocCrossJoinProbeSource::OocCrossJoinProbeSource(
 
 OocCrossJoinProbeSource::~OocCrossJoinProbeSource() {
   parallel_workers_.clear();
+  if (scalar_state_ != nullptr) {
+    ReleaseCacheBytes(grant_cache_, scalar_state_->probe_right_row_bytes);
+    scalar_state_.reset();
+  }
   left_block_.clear();
   ReleaseBitsetBudget(&right_matched_bits_, &right_bits_charged_bytes_,
                       &grant_cache_);
@@ -3671,6 +4522,50 @@ Status OocCrossJoinProbeSource::InitRightState(PipelineContext* ctx) {
     RETURN_IF_FAIL(cross_ctx_->right_store->ResetCursor());
   }
   right_outer_done_ = false;
+  if (!AlwaysSpill() &&
+      CanUseScalarFastPath(*cross_ctx_, /*scalar_is_left=*/false)) {
+    const uint64_t rcount = cross_ctx_->right_store->RowCount();
+    if (rcount == 0 || (rcount == 1 && right_cached_)) {
+      auto state = std::make_unique<OocScalarCrossState>();
+      const bool disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+      state->jit_threshold = disabled ? SIZE_MAX : JitDefaultThresholdRows();
+      state->jit_early_threshold =
+          disabled ? SIZE_MAX : JitEarlyPromotionRows();
+      state->probe_right_rows = static_cast<uint8_t>(rcount);
+      bool ok_to_enable = true;
+      if (rcount == 1) {
+        size_t single_chunk = right_cache_.size();
+        for (size_t ci = 0; ci < right_cache_.size(); ++ci) {
+          if (right_cache_[ci].Size() > 0) {
+            single_chunk = ci;
+            break;
+          }
+        }
+        if (single_chunk < right_cache_.size()) {
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                state->probe_right_row = right_cache_[single_chunk].RowAt(0);
+                state->probe_right_pos =
+                    right_cache_[single_chunk].PositionAt(0);
+                return Status::kSuccess;
+              },
+              "cross join single row allocation failed"));
+          const size_t rb = EstimateRowMemoryBytes(state->probe_right_row);
+          if (grant_cache_.has_value() && !grant_cache_->Reserve(rb)) {
+            ok_to_enable = false;
+          } else {
+            state->probe_right_row_bytes = rb;
+          }
+        } else {
+          ok_to_enable = false;
+        }
+      }
+      if (ok_to_enable) {
+        state->probe_scalar_active = true;
+        scalar_state_ = std::move(state);
+      }
+    }
+  }
   return Status::kSuccess;
 }
 
@@ -3689,7 +4584,8 @@ bool OocCrossJoinProbeSource::SupportsParallelPull() const noexcept {
   if (cross_ctx_ == nullptr || cross_ctx_->right_store == nullptr ||
       cross_ctx_->right_store->Spilled() || AlwaysSpill() ||
       left_.source == nullptr || !left_.source->SupportsParallelPull() ||
-      IsRightOuter(cross_ctx_->kind) ||
+      (IsRightOuter(cross_ctx_->kind) &&
+       cross_ctx_->right_store->RowCount() > 1) ||
       (cross_ctx_->residual &&
        (relational_detail::ContainsQuery(cross_ctx_->residual) ||
         ContainsVolatileCall(cross_ctx_->residual)))) {
@@ -3711,11 +4607,28 @@ Status OocCrossJoinProbeSource::OpenParallel(PipelineContext* ctx,
       [&]() -> Status {
         ResetProbeState(ctx);
         RETURN_IF_FAIL(InitRightState(ctx));
-        if (!right_cached_ && !cross_ctx_->right_store->Empty()) {
+        if ((!right_cached_ && !cross_ctx_->right_store->Empty()) ||
+            (IsRightOuter(cross_ctx_->kind) &&
+             (scalar_state_ == nullptr ||
+              !scalar_state_->probe_scalar_active))) {
           parallel_serial_fallback_ = true;
           return OpenStream(ctx, left_);
         }
         const size_t nworkers = std::max<size_t>(1, worker_count);
+        if (scalar_state_ != nullptr && scalar_state_->probe_scalar_active) {
+          scalar_state_->worker_scratch.reserve(nworkers);
+          for (size_t w = 0; w < nworkers; ++w) {
+            scalar_state_->worker_scratch.push_back(
+                std::make_unique<ScalarWorkerScratch>());
+          }
+          if (IsRightOuter(cross_ctx_->kind)) {
+            scalar_state_->parallel_right_outer = true;
+            scalar_state_->remaining_workers.store(nworkers,
+                                                   std::memory_order_relaxed);
+            scalar_state_->right_matched_any.store(false,
+                                                   std::memory_order_relaxed);
+          }
+        }
         parallel_workers_.reserve(nworkers);
         for (size_t w = 0; w < nworkers; ++w) {
           parallel_workers_.push_back(std::make_unique<ParallelWorkerState>());
@@ -3762,6 +4675,78 @@ StatusOr<bool> OocCrossJoinProbeSource::NextTileParallel(PipelineContext* ctx,
   const JoinKind kind = cross_ctx_->kind;
   const bool semi = kind == JoinKind::kSemi;
   const bool anti = kind == JoinKind::kAnti;
+  if (scalar_state_ != nullptr && scalar_state_->probe_scalar_active &&
+      pw.pending_out.Empty() && !pw.has_cur_left &&
+      pw.left_idx >= pw.left_tile.Size()) {
+    ScalarWorkerScratch& ws = *scalar_state_->worker_scratch[worker_id];
+    const bool has_right = scalar_state_->probe_right_rows == 1;
+    if (!has_right && (kind == JoinKind::kInner || kind == JoinKind::kSemi ||
+                       kind == JoinKind::kRightOuter)) {
+      pw.eof = true;
+      ResetWireTile(ctx, pw.left_arena, pw.left_tile, /*release=*/true);
+      return false;
+    }
+    const size_t cap = std::min(max_rows, kDefaultVectorSize);
+    const TileArena::Watermark mark = arena.Mark();
+    while (true) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      out->Reset();
+      arena.Rewind(mark);
+      if (pw.eof) {
+        return false;
+      }
+      TileView left_tile;
+      ASSIGN_OR_RETURN(bool, got,
+                       PullStreamTile(ctx, left_.source.get(), pw.ops, arena,
+                                      &left_tile, cap, &pw.eof, worker_id));
+      if (!got || left_tile.Empty()) {
+        pw.eof = true;
+        if (scalar_state_->parallel_right_outer && !ws.eof_accounted) {
+          ws.eof_accounted = true;
+          if (ws.local_matched_right) {
+            scalar_state_->right_matched_any.store(true,
+                                                   std::memory_order_release);
+          }
+          if (scalar_state_->remaining_workers.fetch_sub(
+                  1, std::memory_order_acq_rel) == 1 &&
+              has_right &&
+              !scalar_state_->right_matched_any.load(
+                  std::memory_order_acquire)) {
+            RETURN_IF_FAIL(EmitSingleUnmatchedRightTile(
+                *cross_ctx_, scalar_state_->probe_right_row,
+                scalar_state_->probe_right_pos, arena, out));
+            return true;
+          }
+        }
+        return false;
+      }
+      if (left_tile.ColumnCount() != cross_ctx_->left_width) {
+        return InvalidArg("cross join probe left tile width mismatch");
+      }
+      if (has_right) {
+        std::call_once(scalar_state_->right_plan_once, [&]() {
+          EnsureScalarPlan(&scalar_state_->right_plan, *cross_ctx_,
+                           /*scalar_is_left=*/false,
+                           scalar_state_->probe_right_row);
+        });
+      }
+      bool any_match = false;
+      ASSIGN_OR_RETURN(
+          bool, produced,
+          ApplyScalarJoinToTile(
+              ctx, *cross_ctx_, std::move(left_tile), /*scalar_is_left=*/false,
+              has_right, scalar_state_->probe_right_row,
+              scalar_state_->probe_right_pos, scalar_state_->right_plan.get(),
+              &ws, scalar_state_->jit_threshold,
+              scalar_state_->jit_early_threshold, arena, out, &any_match));
+      if (any_match && scalar_state_->parallel_right_outer) {
+        ws.local_matched_right = true;
+      }
+      if (produced) {
+        return true;
+      }
+    }
+  }
   if (cross_ctx_->right_store->Empty() && kind != JoinKind::kLeftOuter &&
       kind != JoinKind::kSingle && !anti) {
     pw.eof = true;
@@ -3932,6 +4917,67 @@ StatusOr<bool> OocCrossJoinProbeSource::NextTile(PipelineContext* ctx,
   out->Reset();
   if (max_rows == 0) {
     return false;
+  }
+  if (scalar_state_ != nullptr && scalar_state_->probe_scalar_active &&
+      pending_out_.Empty() && left_block_.empty() &&
+      !flushing_left_unmatched_ && !flushing_right_unmatched_ &&
+      !scanning_right_ && in_left_idx_ >= in_left_tile_.Size()) {
+    if (scalar_state_->serial_right_outer_done) {
+      return false;
+    }
+    const JoinKind skind = cross_ctx_->kind;
+    const bool has_right = scalar_state_->probe_right_rows == 1;
+    if (!has_right && (skind == JoinKind::kInner || skind == JoinKind::kSemi ||
+                       skind == JoinKind::kRightOuter)) {
+      scalar_state_->serial_right_outer_done = true;
+      return false;
+    }
+    const size_t cap = std::min(max_rows, kDefaultVectorSize);
+    const TileArena::Watermark mark = arena.Mark();
+    while (true) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      out->Reset();
+      arena.Rewind(mark);
+      TileView left_tile;
+      ASSIGN_OR_RETURN(bool, got,
+                       PullStreamTile(ctx, left_.source.get(), left_.operators,
+                                      arena, &left_tile, cap, &left_eof_));
+      if (!got || left_tile.Empty()) {
+        left_eof_ = true;
+        scalar_state_->serial_right_outer_done = true;
+        if (IsRightOuter(skind) && has_right &&
+            !GetBit(right_matched_bits_, 0)) {
+          RETURN_IF_FAIL(EmitSingleUnmatchedRightTile(
+              *cross_ctx_, scalar_state_->probe_right_row,
+              scalar_state_->probe_right_pos, arena, out));
+          return true;
+        }
+        return false;
+      }
+      if (left_tile.ColumnCount() != cross_ctx_->left_width) {
+        return InvalidArg("cross join probe left tile width mismatch");
+      }
+      if (has_right && scalar_state_->right_plan == nullptr) {
+        EnsureScalarPlan(&scalar_state_->right_plan, *cross_ctx_,
+                         /*scalar_is_left=*/false,
+                         scalar_state_->probe_right_row);
+      }
+      bool any_match = false;
+      ASSIGN_OR_RETURN(
+          bool, produced,
+          ApplyScalarJoinToTile(
+              ctx, *cross_ctx_, std::move(left_tile), /*scalar_is_left=*/false,
+              has_right, scalar_state_->probe_right_row,
+              scalar_state_->probe_right_pos, scalar_state_->right_plan.get(),
+              &scalar_state_->serial_scratch, scalar_state_->jit_threshold,
+              scalar_state_->jit_early_threshold, arena, out, &any_match));
+      if (any_match && IsRightOuter(skind)) {
+        SetBit(&right_matched_bits_, 0);
+      }
+      if (produced) {
+        return true;
+      }
+    }
   }
   OutTileBuilder out_b(pending_out_, arena, cross_ctx_->output_schema,
                        max_rows);
@@ -4138,6 +5184,7 @@ OocLazyCrossJoinSource::OocLazyCrossJoinSource(
 
 OocLazyCrossJoinSource::~OocLazyCrossJoinSource() {
   parallel_workers_.clear();
+  scalar_state_.reset();
   right_cache_.reset();
   single_right_row_ = Row();
   ReleaseCacheBytes(single_grant_cache_, single_right_bytes_);
@@ -4148,22 +5195,35 @@ OocLazyCrossJoinSource::~OocLazyCrossJoinSource() {
 void OocLazyCrossJoinSource::ResetState(PipelineContext* ctx) {
   budget_bytes_ = JoinBudget(ctx);
   const bool use_single_broadcast =
-      cross_ctx_ != nullptr && cross_ctx_->kind == JoinKind::kSingle &&
-      cross_ctx_->residual == nullptr &&
-      cross_ctx_->pair_predicate == nullptr &&
-      cross_ctx_->left_width + cross_ctx_->right_width ==
-          cross_ctx_->output_schema.ColumnCount() &&
-      !AlwaysSpill();
+      cross_ctx_ != nullptr && !AlwaysSpill() &&
+      !IsRightOuter(cross_ctx_->kind) &&
+      CanUseScalarFastPath(*cross_ctx_, /*scalar_is_left=*/false);
   serial_single_broadcast_ = use_single_broadcast;
-  ReleaseCacheBytes(single_grant_cache_, single_right_bytes_);
   if (use_single_broadcast) {
+    try {
+      scalar_state_ = std::make_unique<OocScalarCrossState>();
+      const bool disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+      scalar_state_->jit_threshold =
+          disabled ? SIZE_MAX : JitDefaultThresholdRows();
+      scalar_state_->jit_early_threshold =
+          disabled ? SIZE_MAX : JitEarlyPromotionRows();
+    } catch (const std::bad_alloc&) {
+      serial_single_broadcast_ = false;
+      scalar_state_.reset();
+    }
+  } else {
+    scalar_state_.reset();
+  }
+  ReleaseCacheBytes(single_grant_cache_, single_right_bytes_);
+  if (serial_single_broadcast_) {
     ResetGrantCache(ctx, single_grant_guard_, single_grant_cache_,
                     ComputeOocGrantRefillBytes(budget_bytes_));
   } else {
     ReleaseCache(single_grant_cache_, true);
     single_grant_guard_.reset();
   }
-  right_cache_ = MakeAppendStore(ctx, budget_bytes_ / 2, !use_single_broadcast);
+  right_cache_ =
+      MakeAppendStore(ctx, budget_bytes_ / 2, !serial_single_broadcast_);
   left_eof_ = has_cur_left_ = cur_left_matched_ = cur_left_unknown_ =
       right_opened_ = right_stream_eof_ = right_cursor_needs_reseek_ = false;
   in_left_idx_ = cur_left_matches_ = cur_right_idx_ = 0;
@@ -4189,13 +5249,14 @@ void OocLazyCrossJoinSource::ResetState(PipelineContext* ctx) {
 }
 
 bool OocLazyCrossJoinSource::CanParallelLeftSingle() const noexcept {
-  if (cross_ctx_ == nullptr || cross_ctx_->kind != JoinKind::kSingle ||
-      cross_ctx_->residual != nullptr ||
-      cross_ctx_->pair_predicate != nullptr ||
-      cross_ctx_->left_width + cross_ctx_->right_width !=
-          cross_ctx_->output_schema.ColumnCount() ||
-      AlwaysSpill() || left_.source == nullptr || right_.source == nullptr ||
+  if (cross_ctx_ == nullptr || AlwaysSpill() ||
+      IsRightOuter(cross_ctx_->kind) ||
+      !CanUseScalarFastPath(*cross_ctx_, /*scalar_is_left=*/false) ||
+      left_.source == nullptr || right_.source == nullptr ||
       !left_.source->SupportsParallelPull()) {
+    return false;
+  }
+  if (!IsConstantPredicate(cross_ctx_->residual) && !StageEvalEnabled()) {
     return false;
   }
   return std::ranges::all_of(left_.operators, [](const auto& op) {
@@ -4220,8 +5281,14 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
   if (state == SingleBroadcastState::kError) {
     return single_broadcast_error_;
   }
+  const bool strict_single = cross_ctx_->kind == JoinKind::kSingle &&
+                             IsConstantTruthyPredicate(cross_ctx_->residual);
   auto fail = [&](Status st) -> Status {
     single_broadcast_error_ = st;
+    if (scalar_state_ != nullptr) {
+      scalar_state_->right_state.store(OocScalarCrossState::kStateError,
+                                       std::memory_order_release);
+    }
     single_broadcast_state_.store(SingleBroadcastState::kError,
                                   std::memory_order_release);
     return st;
@@ -4234,10 +5301,32 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
   uint8_t seen = 0;
   Row captured;
   size_t captured_bytes = 0;
+  std::vector<TileView> pulled_tiles;
   ScopeExit cleanup([&]() {
+    pulled_tiles.clear();
     ResetWireTile(ctx, pull_arena, tile, /*release=*/true);
     ReleaseCacheBytes(single_grant_cache_, captured_bytes);
   });
+  auto handoff_multi_row = [&](const TileView& cur_tile) -> Status {
+    for (const TileView& pt : pulled_tiles) {
+      if (const Status ast = right_cache_->AppendTile(pt); !ast.ok()) {
+        return fail(ast);
+      }
+    }
+    if (!cur_tile.Empty()) {
+      if (const Status ast = right_cache_->AppendTile(cur_tile); !ast.ok()) {
+        return fail(ast);
+      }
+    }
+    single_right_rows_ = 2;
+    if (scalar_state_ != nullptr) {
+      scalar_state_->right_state.store(OocScalarCrossState::kStateMultiRow,
+                                       std::memory_order_release);
+    }
+    single_broadcast_state_.store(SingleBroadcastState::kReady,
+                                  std::memory_order_release);
+    return Status::kSuccess;
+  };
   while (!right_stream_eof_) {
     if (const Status cancel_st = CheckOocCancel(ctx); !cancel_st.ok()) {
       return fail(cancel_st);
@@ -4254,7 +5343,10 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
     }
     const size_t sz = tile.Size();
     if (sz > static_cast<size_t>(1 - seen)) {
-      return fail(InvalidArg("single join matched more than one row"));
+      if (strict_single) {
+        return fail(InvalidArg("single join matched more than one row"));
+      }
+      return handoff_multi_row(tile);
     }
     if (const Status row_st = RunAllocSafe(
             [&]() -> Status {
@@ -4268,8 +5360,28 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
     const size_t row_bytes = EstimateRowMemoryBytes(captured);
     if (single_grant_cache_.has_value() &&
         !single_grant_cache_->Reserve(row_bytes)) {
-      return fail(StatusError(StatusCode::kMemoryLimitExceeded,
-                              "cross join single row exceeds operator grant"));
+      if (strict_single) {
+        return fail(
+            StatusError(StatusCode::kMemoryLimitExceeded,
+                        "cross join single row exceeds operator grant"));
+      }
+      return handoff_multi_row(tile);
+    }
+    if (!strict_single && !right_stream_eof_) {
+      TileView pinned_first;
+      const Status cst = CloneTileToPinned(tile, &pinned_first);
+      if (!cst.ok()) {
+        return fail(cst);
+      }
+      const Status push_st = RunAllocSafe(
+          [&]() -> Status {
+            pulled_tiles.push_back(std::move(pinned_first));
+            return Status::kSuccess;
+          },
+          "cross join right tile buffer allocation failed");
+      if (!push_st.ok()) {
+        return fail(push_st);
+      }
     }
     captured_bytes = row_bytes;
     seen = 1;
@@ -4278,6 +5390,10 @@ Status OocLazyCrossJoinSource::EnsureSingleBroadcastRight(
   single_right_row_ = std::move(captured);
   single_right_bytes_ = captured_bytes;
   captured_bytes = 0;
+  if (scalar_state_ != nullptr) {
+    scalar_state_->right_state.store(OocScalarCrossState::kStateReady,
+                                     std::memory_order_release);
+  }
   single_broadcast_state_.store(SingleBroadcastState::kReady,
                                 std::memory_order_release);
   return Status::kSuccess;
@@ -4308,27 +5424,62 @@ bool OocLazyCrossJoinSource::SupportsParallelPull() const noexcept {
 std::optional<size_t> OocLazyCrossJoinSource::MaxParallelWorkers(
     PipelineContext* ctx) {
   if (CanParallelLeftSingle() && left_.source != nullptr) {
-    return left_.source->MaxParallelWorkers(ctx);
+    if (cross_ctx_->kind != JoinKind::kInner) {
+      return left_.source->MaxParallelWorkers(ctx);
+    }
+    const bool right_par =
+        right_.source != nullptr && right_.source->SupportsParallelPull() &&
+        std::ranges::all_of(right_.operators, [](const auto& op) {
+          return op != nullptr && op->IsParallelSafe();
+        });
+    const auto le = left_.source->EstimatedRowCount();
+    const auto re = right_.source != nullptr
+                        ? right_.source->EstimatedRowCount()
+                        : std::nullopt;
+    if (!right_par ||
+        (le.has_value() && *le > 16 && (!re.has_value() || *re <= 1))) {
+      return left_.source->MaxParallelWorkers(ctx);
+    }
   }
   return std::nullopt;
 }
 
 Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
                                             size_t worker_count) {
-  if (CanParallelLeftSingle()) {
+  const bool left_par = CanParallelLeftSingle();
+  bool prefer_parallel_left = false;
+  if (left_par) {
+    if (cross_ctx_->kind != JoinKind::kInner) {
+      prefer_parallel_left = true;
+    } else {
+      const bool right_par =
+          right_.source != nullptr && right_.source->SupportsParallelPull() &&
+          std::ranges::all_of(right_.operators, [](const auto& op) {
+            return op != nullptr && op->IsParallelSafe();
+          });
+      const auto le = left_.source->EstimatedRowCount();
+      const auto re = right_.source->EstimatedRowCount();
+      prefer_parallel_left = !right_par || (le.has_value() && *le > 16 &&
+                                            (!re.has_value() || *re <= 1));
+    }
+  }
+  if (prefer_parallel_left) {
     return RunExceptionSafe(
         [&]() -> Status {
           ResetState(ctx);
-          if (!serial_single_broadcast_) {
+          if (!serial_single_broadcast_ || scalar_state_ == nullptr) {
             parallel_serial_fallback_ = true;
             return OpenStream(ctx, left_);
           }
           parallel_left_single_ = true;
           const size_t nworkers = std::max<size_t>(1, worker_count);
           parallel_workers_.reserve(nworkers);
+          scalar_state_->worker_scratch.reserve(nworkers);
           for (size_t w = 0; w < nworkers; ++w) {
             parallel_workers_.push_back(
                 std::make_unique<ParallelRightWorker>());
+            scalar_state_->worker_scratch.push_back(
+                std::make_unique<ScalarWorkerScratch>());
           }
           RETURN_IF_FAIL(left_.source->OpenParallel(ctx, nworkers));
           for (const auto& op : left_.operators) {
@@ -4349,7 +5500,7 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
           }
           return Status::kSuccess;
         },
-        "lazy cross join kSingle open parallel failed unexpectedly");
+        "lazy cross join scalar-right open parallel failed unexpectedly");
   }
   if (!SupportsParallelPull()) {
     RETURN_IF_FAIL(Open(ctx));
@@ -4388,7 +5539,31 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
         }
         parallel_left_tile_.Reset();
         const auto& residual = cross_ctx_->pair_predicate;
-        if (cross_ctx_->residual && !residual) {
+        bool use_left_scalar_plan = false;
+        if (total_left_rows == 1 && scalar_state_ != nullptr &&
+            CanUseScalarFastPath(*cross_ctx_, /*scalar_is_left=*/true)) {
+          Row left0;
+          RowPosition left0_pos;
+          for (const TileView& lt : left_prefetch_) {
+            if (lt.Size() > 0) {
+              left0 = lt.RowAt(0);
+              left0_pos = lt.PositionAt(0);
+              break;
+            }
+          }
+          EnsureScalarPlan(&scalar_state_->left_row_plan, *cross_ctx_,
+                           /*scalar_is_left=*/true, left0);
+          if (scalar_state_->left_row_plan != nullptr &&
+              scalar_state_->left_row_plan->kind !=
+                  ScalarPredKind::kAstFallback) {
+            scalar_state_->probe_right_row = std::move(left0);
+            scalar_state_->probe_right_pos = left0_pos;
+            use_left_scalar_plan = true;
+          } else {
+            scalar_state_->left_row_plan.reset();
+          }
+        }
+        if (cross_ctx_->residual && !residual && !use_left_scalar_plan) {
           left_eof_ = left_done;
           parallel_serial_fallback_ = true;
           return Status::kSuccess;
@@ -4423,10 +5598,19 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
         }
         const size_t nworkers = std::max<size_t>(1, worker_count);
         parallel_workers_.reserve(nworkers);
+        if (use_left_scalar_plan && scalar_state_ != nullptr) {
+          scalar_state_->worker_scratch.reserve(nworkers);
+        }
         for (size_t w = 0; w < nworkers; ++w) {
           auto worker = std::make_unique<ParallelRightWorker>();
-          if (residual) worker->residual = residual->CloneForWorker();
+          if (residual && !use_left_scalar_plan) {
+            worker->residual = residual->CloneForWorker();
+          }
           parallel_workers_.push_back(std::move(worker));
+          if (use_left_scalar_plan && scalar_state_ != nullptr) {
+            scalar_state_->worker_scratch.push_back(
+                std::make_unique<ScalarWorkerScratch>());
+          }
         }
         const bool disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
         residual_threshold_ = disabled ? SIZE_MAX : JitDefaultThresholdRows();
@@ -4468,26 +5652,141 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
       return InvalidArg("lazy cross join worker_id out of range");
     }
     ParallelRightWorker& pw = *parallel_workers_[worker_id];
-    if (pw.eof) {
-      return false;
+    auto run_multi = [&](std::optional<TileView> first_left) -> StatusOr<bool> {
+      std::scoped_lock lk(parallel_fallback_mu_);
+      if (scalar_state_->multi_workers.empty()) {
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() -> Status {
+              scalar_state_->multi_workers.reserve(parallel_workers_.size());
+              for (size_t i = 0; i < parallel_workers_.size(); ++i) {
+                scalar_state_->multi_workers.push_back(
+                    std::make_unique<MultiRowWorkerCursor>());
+              }
+              return Status::kSuccess;
+            },
+            "lazy cross join multi-row worker allocation failed"));
+      }
+      MultiRowWorkerCursor& mw = *scalar_state_->multi_workers[worker_id];
+      if (first_left.has_value()) {
+        RETURN_IF_FAIL(CloneTileToPinned(*first_left, &mw.left_tile));
+        mw.left_idx = 0;
+        mw.left_eof = pw.eof;
+      }
+      auto swap_cursor = [&]() {
+        std::swap(in_left_arena_, mw.left_arena);
+        std::swap(in_left_tile_, mw.left_tile);
+        std::swap(in_left_idx_, mw.left_idx);
+        std::swap(left_eof_, mw.left_eof);
+        std::swap(has_cur_left_, mw.has_cur_left);
+        std::swap(cur_left_row_, mw.cur_left_row);
+        std::swap(cur_left_pos_, mw.cur_left_pos);
+        std::swap(cur_left_matched_, mw.cur_left_matched);
+        std::swap(cur_left_unknown_, mw.cur_left_unknown);
+        std::swap(cur_left_matches_, mw.cur_left_matches);
+        std::swap(cur_right_gidx_, mw.cur_right_gidx);
+        const uint8_t cur_p = static_cast<uint8_t>(right_phase_);
+        right_phase_ = static_cast<RightScanPhase>(mw.right_phase);
+        mw.right_phase = cur_p;
+        std::swap(pending_out_, mw.pending_out);
+      };
+      const bool saved_serial = serial_single_broadcast_;
+      serial_single_broadcast_ = false;
+      scalar_state_->use_multi_worker_pull = true;
+      scalar_state_->multi_worker_id_for_pull = worker_id;
+      swap_cursor();
+      if (scalar_state_->last_multi_worker != worker_id) {
+        if (right_phase_ == RightScanPhase::kReplayCache) {
+          right_cursor_needs_reseek_ = true;
+        }
+        ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
+        cur_right_idx_ = 0;
+      }
+      scalar_state_->last_multi_worker = worker_id;
+      ScopeExit restore([&]() {
+        if (right_phase_ == RightScanPhase::kStreamRight) {
+          const size_t rem = cur_right_idx_ < cur_right_tile_.Size()
+                                 ? (cur_right_tile_.Size() - cur_right_idx_)
+                                 : 0;
+          const uint64_t rc = right_cache_->RowCount();
+          cur_right_gidx_ = rc >= rem ? (rc - rem) : 0;
+          right_phase_ = RightScanPhase::kReplayCache;
+          right_cursor_needs_reseek_ = true;
+          ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
+          cur_right_idx_ = 0;
+        } else if (right_phase_ == RightScanPhase::kReplayCache) {
+          right_cursor_needs_reseek_ = true;
+          ResetWireTile(ctx, cur_right_arena_, cur_right_tile_);
+          cur_right_idx_ = 0;
+        }
+        swap_cursor();
+        pw.eof = mw.left_eof;
+        scalar_state_->use_multi_worker_pull = false;
+        serial_single_broadcast_ = saved_serial;
+      });
+      return NextTile(ctx, arena, out, max_rows);
+    };
+    uint8_t st = scalar_state_->right_state.load(std::memory_order_acquire);
+    if (st == OocScalarCrossState::kStateMultiRow) {
+      return run_multi(std::nullopt);
     }
-    RETURN_IF_FAIL(CheckOocCancel(ctx));
-    TileView left_tile;
-    ASSIGN_OR_RETURN(bool, got,
-                     PullStreamTile(ctx, left_.source.get(), pw.ops, arena,
-                                    &left_tile, max_rows, &pw.eof, worker_id));
-    if (!got || left_tile.Empty()) {
-      pw.eof = true;
-      return false;
+    if (st == OocScalarCrossState::kStateError) {
+      return single_broadcast_error_;
     }
-    if (left_tile.ColumnCount() != cross_ctx_->left_width) {
-      return InvalidArg("lazy cross join kSingle left tile width mismatch");
+    const size_t cap = std::min(max_rows, kDefaultVectorSize);
+    const TileArena::Watermark mark = arena.Mark();
+    ScalarWorkerScratch& ws = *scalar_state_->worker_scratch[worker_id];
+    const JoinKind kind = cross_ctx_->kind;
+    while (true) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      out->Reset();
+      arena.Rewind(mark);
+      if (pw.eof) {
+        return false;
+      }
+      if (st == OocScalarCrossState::kStateReady && single_right_rows_ == 0 &&
+          (kind == JoinKind::kInner || kind == JoinKind::kSemi)) {
+        pw.eof = true;
+        return false;
+      }
+      TileView left_tile;
+      ASSIGN_OR_RETURN(bool, got,
+                       PullStreamTile(ctx, left_.source.get(), pw.ops, arena,
+                                      &left_tile, cap, &pw.eof, worker_id));
+      if (!got || left_tile.Empty()) {
+        pw.eof = true;
+        return false;
+      }
+      if (left_tile.ColumnCount() != cross_ctx_->left_width) {
+        return InvalidArg("lazy cross join scalar left tile width mismatch");
+      }
+      if (st == OocScalarCrossState::kStateUnchecked) {
+        RETURN_IF_FAIL(EnsureSingleBroadcastRight(ctx));
+        st = scalar_state_->right_state.load(std::memory_order_acquire);
+        if (st == OocScalarCrossState::kStateMultiRow) {
+          return run_multi(std::move(left_tile));
+        }
+        if (st == OocScalarCrossState::kStateError) {
+          return single_broadcast_error_;
+        }
+      }
+      if (single_right_rows_ == 1) {
+        std::call_once(scalar_state_->right_plan_once, [&]() {
+          EnsureScalarPlan(&scalar_state_->right_plan, *cross_ctx_,
+                           /*scalar_is_left=*/false, single_right_row_);
+        });
+      }
+      ASSIGN_OR_RETURN(
+          bool, produced,
+          ApplyScalarJoinToTile(
+              ctx, *cross_ctx_, std::move(left_tile), /*scalar_is_left=*/false,
+              single_right_rows_ == 1, single_right_row_, RowPosition{},
+              scalar_state_->right_plan.get(), &ws,
+              scalar_state_->jit_threshold, scalar_state_->jit_early_threshold,
+              arena, out, nullptr, &residual_jit_batches_));
+      if (produced) {
+        return true;
+      }
     }
-    RETURN_IF_FAIL(EnsureSingleBroadcastRight(ctx));
-    RETURN_IF_FAIL(BuildSingleBroadcastTile(*cross_ctx_, std::move(left_tile),
-                                            single_right_rows_ == 1,
-                                            single_right_row_, arena, out));
-    return true;
   }
   if (parallel_serial_fallback_) {
     std::scoped_lock lk(parallel_fallback_mu_);
@@ -4503,8 +5802,45 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTileParallel(PipelineContext* ctx,
   ParallelRightWorker& pw = *parallel_workers_[worker_id];
   const size_t lcount = parallel_left_tile_.Size();
   const size_t cap = std::min(max_rows, kDefaultVectorSize);
-  const size_t right_cap = std::max<size_t>(1, cap / lcount);
   const TileArena::Watermark mark = arena.Mark();
+  if (lcount == 1 && scalar_state_ != nullptr &&
+      scalar_state_->left_row_plan != nullptr &&
+      worker_id < scalar_state_->worker_scratch.size()) {
+    ScalarWorkerScratch& ws = *scalar_state_->worker_scratch[worker_id];
+    const size_t eff_threshold =
+        std::min(residual_threshold_, residual_early_threshold_);
+    while (true) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      out->Reset();
+      arena.Rewind(mark);
+      if (pw.eof) {
+        return false;
+      }
+      TileView right_tile;
+      ASSIGN_OR_RETURN(bool, got,
+                       PullStreamTile(ctx, right_.source.get(), pw.ops, arena,
+                                      &right_tile, cap, &pw.eof, worker_id));
+      if (!got || right_tile.Empty()) {
+        pw.eof = true;
+        return false;
+      }
+      if (right_tile.ColumnCount() != cross_ctx_->right_width) {
+        return InvalidArg("lazy cross join scalar right tile width mismatch");
+      }
+      ASSIGN_OR_RETURN(
+          bool, produced,
+          ApplyScalarJoinToTile(
+              ctx, *cross_ctx_, std::move(right_tile), /*scalar_is_left=*/true,
+              /*has_scalar_row=*/true, scalar_state_->probe_right_row,
+              scalar_state_->probe_right_pos,
+              scalar_state_->left_row_plan.get(), &ws, eff_threshold,
+              eff_threshold, arena, out, nullptr, &residual_jit_batches_));
+      if (produced) {
+        return true;
+      }
+    }
+  }
+  const size_t right_cap = std::max<size_t>(1, cap / lcount);
   while (true) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     if (pw.next_pair == 0) {
@@ -4636,16 +5972,27 @@ Status OocLazyCrossJoinSource::PullNextLeftRow(PipelineContext* ctx) {
     ResetWireTile(ctx, in_left_arena_, in_left_tile_, /*release=*/true);
     in_left_tile_ = std::move(left_prefetch_[left_prefetch_idx_++]);
     in_left_idx_ = 0;
+    if (scalar_state_ != nullptr && scalar_state_->prefetch_offset > 0) {
+      in_left_idx_ = scalar_state_->prefetch_offset;
+      scalar_state_->prefetch_offset = 0;
+    }
     if (left_prefetch_idx_ >= left_prefetch_.size()) {
       left_prefetch_.clear();
       left_prefetch_idx_ = 0;
     }
   }
   if (in_left_idx_ >= in_left_tile_.Size()) {
+    const bool use_worker =
+        scalar_state_ != nullptr && scalar_state_->use_multi_worker_pull;
+    const size_t wid = use_worker ? scalar_state_->multi_worker_id_for_pull : 0;
+    const OpVec& lops =
+        use_worker ? parallel_workers_[wid]->ops : left_.operators;
     ASSIGN_OR_RETURN(
         bool, ok,
-        EnsureTileRow(ctx, left_.source.get(), left_.operators, &in_left_arena_,
-                      &in_left_tile_, &in_left_idx_, &left_eof_));
+        EnsureTileRow(ctx, left_.source.get(), lops, &in_left_arena_,
+                      &in_left_tile_, &in_left_idx_, &left_eof_,
+                      kDefaultVectorSize,
+                      use_worker ? std::optional<size_t>(wid) : std::nullopt));
     if (!ok) {
       has_cur_left_ = false;
       return Status::kSuccess;
@@ -4673,28 +6020,99 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
   if (max_rows == 0) {
     return false;
   }
-  // Zero-copy broadcast for residual-free kSingle (latched in Open so
-  // mid-query AlwaysSpill flips cannot strand EOF state).
-  if (serial_single_broadcast_ && pending_out_.Empty() &&
-      left_prefetch_.empty() && !has_cur_left_ &&
+  // Zero-copy broadcast and specialized predicate evaluation for 0/1-row right
+  // side (latched in Open so mid-query AlwaysSpill flips cannot strand EOF).
+  if (serial_single_broadcast_ && scalar_state_ != nullptr &&
+      pending_out_.Empty() && !has_cur_left_ &&
       in_left_idx_ >= in_left_tile_.Size() &&
       right_phase_ == RightScanPhase::kIdle) {
-    RETURN_IF_FAIL(CheckOocCancel(ctx));
-    TileView left_tile;
-    ASSIGN_OR_RETURN(bool, got,
-                     PullStreamTile(ctx, left_.source.get(), left_.operators,
-                                    arena, &left_tile, max_rows, &left_eof_));
-    if (!got || left_tile.Empty()) {
-      return false;
+    const bool strict_single = cross_ctx_->kind == JoinKind::kSingle &&
+                               IsConstantTruthyPredicate(cross_ctx_->residual);
+    uint8_t st = scalar_state_->right_state.load(std::memory_order_relaxed);
+    if (max_rows == 1 && !strict_single &&
+        st == OocScalarCrossState::kStateUnchecked) {
+      serial_single_broadcast_ = false;
+    } else {
+      const size_t cap = std::min(max_rows, kDefaultVectorSize);
+      const TileArena::Watermark mark = arena.Mark();
+      const JoinKind kind = cross_ctx_->kind;
+      auto pull_next_left_tile = [&](TileView* tile_out) -> StatusOr<bool> {
+        while (left_prefetch_idx_ < left_prefetch_.size()) {
+          const TileView& pref = left_prefetch_[left_prefetch_idx_];
+          const size_t off = scalar_state_->prefetch_offset;
+          if (off >= pref.Size()) {
+            scalar_state_->prefetch_offset = 0;
+            ++left_prefetch_idx_;
+            continue;
+          }
+          const size_t take = std::min(cap, pref.Size() - off);
+          *tile_out = pref;
+          if (off != 0 || take != pref.Size()) {
+            RETURN_IF_FAIL(tile_out->SliceInPlace(static_cast<uint32_t>(off),
+                                                  static_cast<uint32_t>(take),
+                                                  arena));
+          }
+          scalar_state_->prefetch_offset = off + take;
+          if (scalar_state_->prefetch_offset >= pref.Size()) {
+            scalar_state_->prefetch_offset = 0;
+            ++left_prefetch_idx_;
+          }
+          if (left_prefetch_idx_ >= left_prefetch_.size()) {
+            left_prefetch_.clear();
+            left_prefetch_idx_ = 0;
+          }
+          return true;
+        }
+        return PullStreamTile(ctx, left_.source.get(), left_.operators, arena,
+                              tile_out, cap, &left_eof_);
+      };
+      while (true) {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+        out->Reset();
+        arena.Rewind(mark);
+        if (st == OocScalarCrossState::kStateReady && single_right_rows_ == 0 &&
+            (kind == JoinKind::kInner || kind == JoinKind::kSemi)) {
+          return false;
+        }
+        TileView left_tile;
+        ASSIGN_OR_RETURN(bool, got, pull_next_left_tile(&left_tile));
+        if (!got || left_tile.Empty()) {
+          return false;
+        }
+        if (left_tile.ColumnCount() != cross_ctx_->left_width) {
+          return InvalidArg("lazy cross join scalar left tile width mismatch");
+        }
+        if (st == OocScalarCrossState::kStateUnchecked) {
+          RETURN_IF_FAIL(EnsureSingleBroadcastRight(ctx));
+          st = scalar_state_->right_state.load(std::memory_order_relaxed);
+          if (st == OocScalarCrossState::kStateMultiRow) {
+            RETURN_IF_FAIL(CloneTileToPinned(left_tile, &in_left_tile_));
+            in_left_idx_ = 0;
+            serial_single_broadcast_ = false;
+            out->Reset();
+            arena.Rewind(mark);
+            break;
+          }
+        }
+        if (single_right_rows_ == 1 && scalar_state_->right_plan == nullptr) {
+          EnsureScalarPlan(&scalar_state_->right_plan, *cross_ctx_,
+                           /*scalar_is_left=*/false, single_right_row_);
+        }
+        ASSIGN_OR_RETURN(
+            bool, produced,
+            ApplyScalarJoinToTile(
+                ctx, *cross_ctx_, std::move(left_tile),
+                /*scalar_is_left=*/false, single_right_rows_ == 1,
+                single_right_row_, RowPosition{},
+                scalar_state_->right_plan.get(), &scalar_state_->serial_scratch,
+                scalar_state_->jit_threshold,
+                scalar_state_->jit_early_threshold, arena, out, nullptr,
+                &residual_jit_batches_));
+        if (produced) {
+          return true;
+        }
+      }
     }
-    if (left_tile.ColumnCount() != cross_ctx_->left_width) {
-      return InvalidArg("lazy cross join kSingle left tile width mismatch");
-    }
-    RETURN_IF_FAIL(EnsureSingleBroadcastRight(ctx));
-    RETURN_IF_FAIL(BuildSingleBroadcastTile(*cross_ctx_, std::move(left_tile),
-                                            single_right_rows_ == 1,
-                                            single_right_row_, arena, out));
-    return true;
   }
   OutTileBuilder out_b(pending_out_, arena, cross_ctx_->output_schema,
                        max_rows);
@@ -4717,6 +6135,9 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
   auto finish_left = [&](bool emit_unmatched) -> Status {
     if (emit_unmatched) {
       RETURN_IF_FAIL(emit_unmatched_left());
+    }
+    if (scalar_state_ != nullptr) {
+      scalar_state_->left_row_plan.reset();
     }
     has_cur_left_ = false;
     right_phase_ = RightScanPhase::kIdle;
@@ -4870,6 +6291,67 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
     }
     if (right_phase_ == RightScanPhase::kStreamRight) {
       RETURN_IF_FAIL(EnsureRightOpened(ctx));
+      if (cross_ctx_->kind == JoinKind::kInner && scalar_state_ != nullptr &&
+          !scalar_state_->use_multi_worker_pull &&
+          cur_right_idx_ >= cur_right_tile_.Size() &&
+          CanUseScalarFastPath(*cross_ctx_, /*scalar_is_left=*/true) &&
+          !right_cache_->WillSpillOnAppend()) {
+        if (!out_b.Empty()) {
+          return out_b.Finish(out);
+        }
+        const size_t cap = std::min(max_rows, kDefaultVectorSize);
+        const TileArena::Watermark mark = arena.Mark();
+        if (cur_left_row_.Count() != in_left_tile_.ColumnCount()) {
+          cur_left_row_ =
+              in_left_tile_.RowAt(static_cast<uint32_t>(in_left_idx_ - 1));
+        }
+        while (true) {
+          if ((!left_eof_ || in_left_idx_ < in_left_tile_.Size() ||
+               left_prefetch_idx_ < left_prefetch_.size()) &&
+              right_cache_->WillSpillOnAppend()) {
+            break;
+          }
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+          out->Reset();
+          arena.Rewind(mark);
+          TileView right_tile;
+          ASSIGN_OR_RETURN(
+              bool, got,
+              PullStreamTile(ctx, right_.source.get(), right_.operators, arena,
+                             &right_tile, cap, &right_stream_eof_));
+          if (!got || right_tile.Empty()) {
+            right_stream_eof_ = true;
+            RETURN_IF_FAIL(finish_left(false));
+            break;
+          }
+          if (right_tile.ColumnCount() != cross_ctx_->right_width) {
+            return InvalidArg(
+                "lazy cross join scalar right tile width mismatch");
+          }
+          if (!left_eof_ || in_left_idx_ < in_left_tile_.Size() ||
+              left_prefetch_idx_ < left_prefetch_.size()) {
+            RETURN_IF_FAIL(right_cache_->AppendTile(right_tile));
+          }
+          if (scalar_state_->left_row_plan == nullptr) {
+            EnsureScalarPlan(&scalar_state_->left_row_plan, *cross_ctx_,
+                             /*scalar_is_left=*/true, cur_left_row_);
+          }
+          ASSIGN_OR_RETURN(
+              bool, produced,
+              ApplyScalarJoinToTile(
+                  ctx, *cross_ctx_, std::move(right_tile),
+                  /*scalar_is_left=*/true, /*has_scalar_row=*/true,
+                  cur_left_row_, cur_left_pos_,
+                  scalar_state_->left_row_plan.get(),
+                  &scalar_state_->serial_scratch, scalar_state_->jit_threshold,
+                  scalar_state_->jit_early_threshold, arena, out, nullptr,
+                  &residual_jit_batches_));
+          if (produced) {
+            return true;
+          }
+        }
+        continue;
+      }
       bool done = false;
       size_t evals = 1;
       while (out_b.Size() < out_b.Cap()) {
@@ -4898,7 +6380,9 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
             done = true;
             break;
           }
-          if (!left_eof_ || in_left_idx_ < in_left_tile_.Size() ||
+          if ((scalar_state_ != nullptr &&
+               scalar_state_->use_multi_worker_pull) ||
+              !left_eof_ || in_left_idx_ < in_left_tile_.Size() ||
               left_prefetch_idx_ < left_prefetch_.size()) {
             RETURN_IF_FAIL(right_cache_->AppendTile(cur_right_tile_));
           }
@@ -6021,6 +7505,21 @@ void OocApplySource::DumpExplain(std::ostream& out, int indent) const {
 
 // --- 6. OocSharedCteState / OocSharedCteSink / OocSharedCteSource ---
 
+namespace {
+[[nodiscard]] bool IsUncollatedVarcharTileColumn(
+    const TileColumnView& col) noexcept {
+  if (col.IsAllNull() ||
+      (col.logical_type == ValueType::kNull && !col.is_heterogeneous)) {
+    return true;
+  }
+  return col.logical_type == ValueType::kVarChar && !col.is_json &&
+         !col.is_heterogeneous && !col.has_mixed_collation &&
+         col.collation == Collation::kNone &&
+         col.encoding != TileEncoding::kRowRef &&
+         col.phys_type.kind == PhysTypeKind::kSlice16;
+}
+}  // namespace
+
 void OocSharedCteState::ReleasePayload() noexcept {
   if (released.exchange(true, std::memory_order_acq_rel)) {
     return;
@@ -6110,13 +7609,16 @@ Status OocSharedCteSink::Init(PipelineContext* ctx, size_t worker_count) {
   }
   state_->published.store(false, std::memory_order_relaxed);
   state_->released.store(false, std::memory_order_relaxed);
+  state_->uncollated_varchar_cols.clear();
   const size_t wcount = std::max<size_t>(1, worker_count);
   auto* owner = state_->owner ? state_->owner : ctx;
   guard_.emplace(&owner->grant);
   workers_.clear();
   workers_.resize(wcount);
+  const size_t ncols = state_->schema.ColumnCount();
   for (WorkerBuf& w : workers_) {
     w.grant_cache.emplace(&owner->grant);
+    w.uncollated_varchar.assign(ncols, uint8_t{1});
   }
   return Status::kSuccess;
 }
@@ -6156,6 +7658,17 @@ Status OocSharedCteSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   }
   WorkerBuf& w = workers_[worker_id];
   w.rows += input.Size();
+  const size_t ncols = input.ColumnCount();
+  if (ncols != w.uncollated_varchar.size()) {
+    std::ranges::fill(w.uncollated_varchar, uint8_t{0});
+  } else {
+    for (size_t c = 0; c < ncols; ++c) {
+      if (w.uncollated_varchar[c] != 0 &&
+          !IsUncollatedVarcharTileColumn(input.Col(static_cast<slot_t>(c)))) {
+        w.uncollated_varchar[c] = 0;
+      }
+    }
+  }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (!w.spilled && !AlwaysSpill()) {
     // Compact any selection and flatten encodings into an immutable,
@@ -6210,6 +7723,23 @@ Status OocSharedCteSink::Combine(PipelineContext* ctx) {
     any_spilled = any_spilled || w.spilled;
   }
   state_->total_rows = total_rows;
+  const size_t ncols = state_->schema.ColumnCount();
+  state_->uncollated_varchar_cols.assign(ncols, uint8_t{0});
+  for (size_t c = 0; c < ncols; ++c) {
+    const Column& col = state_->schema.GetColumn(static_cast<slot_t>(c));
+    if (col.Type() != ValueType::kVarChar || col.GetCollation() != 0) {
+      continue;
+    }
+    bool all_ok = true;
+    for (const WorkerBuf& w : workers_) {
+      if (w.rows == 0) continue;
+      if (c >= w.uncollated_varchar.size() || w.uncollated_varchar[c] == 0) {
+        all_ok = false;
+        break;
+      }
+    }
+    state_->uncollated_varchar_cols[c] = all_ok ? uint8_t{1} : uint8_t{0};
+  }
   auto* owner = state_->owner ? state_->owner : ctx;
   state_->spill_store = &owner->spill_store;
   if (any_spilled) {
@@ -6287,6 +7817,15 @@ Status OocSharedCteSource::Open(PipelineContext* /*ctx*/) {
     serial_.chunk_end = state_->tiles.empty() ? state_->spill_segments.size()
                                               : state_->tiles.size();
   return Status::kSuccess;
+}
+
+bool OocSharedCteSource::EmitsUncollatedVarchar(slot_t slot) const noexcept {
+  if (!state_ || !state_->published.load(std::memory_order_acquire) ||
+      state_->released.load(std::memory_order_acquire)) {
+    return false;
+  }
+  return slot < state_->uncollated_varchar_cols.size() &&
+         state_->uncollated_varchar_cols[slot] != 0;
 }
 
 bool OocSharedCteSource::SupportsParallelPull() const noexcept {

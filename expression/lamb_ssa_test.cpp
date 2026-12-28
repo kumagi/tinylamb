@@ -491,8 +491,12 @@ TEST(LambSsaTest, InternalHelperConstTableAndReturn2) {
   const SsaValueId r1 = b.RegionResult(r0, 1, SsaType::I64());
   b.Return(b.Add(r0, r1));
 
+  LambSsaProgram prog = std::move(b).Finish();
+  ASSERT_TRUE(VerifyLambSsa(prog).ok());
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
   auto mod = CompileLambSsaModule(
-      std::move(b).Finish(), jit_detail::JitCompileTier::kTierA, "pair_tbl");
+      std::move(prog), jit_detail::JitCompileTier::kTierA, "pair_tbl");
   ASSERT_TRUE(mod.Valid());
   using Fn = int64_t (*)(int64_t, int64_t);
   auto fn = reinterpret_cast<Fn>(mod.Address("pair_lookup"));
@@ -501,6 +505,110 @@ TEST(LambSsaTest, InternalHelperConstTableAndReturn2) {
   EXPECT_EQ(fn(0, 10), 30 + 13);
   EXPECT_EQ(fn(2, 5), 55 + 16);
   EXPECT_EQ(fn(3, 4), 76 + 23);
+}
+
+TEST(LambSsaTest, LatticeFoldPow2InNestedRegionsSurvivesInstReallocation) {
+  LambSsaBuilder b("nested_pow2", SsaType::I64(), "nested_pow2");
+  const SsaValueId p_flag =
+      b.AddParam(SsaParam{.name = "flag", .type = SsaType::I64()});
+  const SsaValueId p_x =
+      b.AddParam(SsaParam{.name = "x", .type = SsaType::I64()});
+  const SsaValueId cond = b.ICmp(SsaCmpPred::kNe, p_flag, b.ConstI64(0));
+
+  auto iff = b.BeginIf("branch", cond, std::array{SsaType::I64()});
+  SsaValueId acc = p_x;
+  // Emit enough pow2 multiplications inside the nested region to guarantee
+  // multiple `prog.insts` reallocations while the parent kRegion frame holds
+  // its loop index.
+  for (int i = 0; i < 64; ++i) {
+    acc = b.Add(acc, b.Mul(p_x, b.ConstI64(2)));
+  }
+  b.BeginElse(iff, std::array{acc});
+  SsaValueId else_acc = p_x;
+  for (int i = 0; i < 32; ++i) {
+    else_acc = b.Add(else_acc, b.Mul(b.ConstI64(4), p_x));
+  }
+  const auto res = b.EndIf(iff, std::array{else_acc});
+  b.Return(res[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  prog.insts.shrink_to_fit();
+  const auto st = OptimizeLambSsa(prog);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().strength_reduced, 96U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  auto mod = CompileLambSsaModule(std::move(prog),
+                                  jit_detail::JitCompileTier::kTierA, "npow2");
+  ASSERT_TRUE(mod.Valid());
+  using Fn = int64_t (*)(int64_t, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("nested_pow2"));
+  ASSERT_NE(fn, nullptr);
+  EXPECT_EQ(fn(1, 3), 3 + 64 * 6);
+  EXPECT_EQ(fn(0, 3), 3 + 32 * 12);
+}
+
+TEST(LambSsaTest, MicroBufferWithMultipleSplattedInvariants) {
+  LambSsaBuilder b("mbuf_splat", SsaType::Void(), "mbuf_splat");
+  const uint8_t d_in = b.AddAliasDomain("in", /*readonly=*/true);
+  const uint8_t d_out = b.AddAliasDomain("out", /*readonly=*/false);
+  const SsaValueId p_in =
+      b.AddParam(SsaParam{.name = "in", .type = SsaType::Ptr(d_in)});
+  const SsaValueId p_out =
+      b.AddParam(SsaParam{.name = "out", .type = SsaType::Ptr(d_out)});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId p_k1 =
+      b.AddParam(SsaParam{.name = "k1", .type = SsaType::I64()});
+  const SsaValueId p_k2 =
+      b.AddParam(SsaParam{.name = "k2", .type = SsaType::I64()});
+
+  const SsaValueId zero = b.ConstI64(0);
+  auto tile = b.BeginLoop(SsaRegionKind::kLoopTile, "tile", zero, p_n, {}, 1,
+                          /*tile_rows=*/256);
+  const SsaValueId tend_raw =
+      b.Add(tile.iv, b.ConstI64(256), SsaCheckMode::kNuw);
+  const SsaValueId tend =
+      b.Select(b.ICmp(SsaCmpPred::kULt, tend_raw, p_n), tend_raw, p_n);
+  auto inner = b.BeginLoop(SsaRegionKind::kLoopVec, "inner", tile.iv, tend, {},
+                           /*lanes=*/1);
+  const SsaValueId v = b.LoadAt(p_in, inner.iv, SsaType::I64());
+  // Combine two loop-invariant scalars in one prefix instruction so
+  // `RunMicroBufferPass` emits multiple `kSplat` ops while iterating
+  // `old_ops`.
+  const SsaValueId mixed = b.Xor(b.Add(v, p_k1), p_k2);
+  const SsaValueId h = b.HashCombine64(b.HashInt64(mixed), p_k1);
+  b.StoreAt(p_out, inner.iv, h);
+  b.EndLoop(inner, {});
+  b.EndLoop(tile, {});
+  b.Return();
+
+  LambSsaProgram prog = std::move(b).Finish();
+  prog.operand_pool.shrink_to_fit();
+  LambSsaOptOptions opts;
+  opts.target_vec_lanes_64 = 4;
+  const auto st = OptimizeLambSsa(prog, opts);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().micro_buffers_inserted, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  auto mod = CompileLambSsaModule(std::move(prog),
+                                  jit_detail::JitCompileTier::kTierA, "mbsp");
+  ASSERT_TRUE(mod.Valid());
+  using Fn = void (*)(const int64_t*, int64_t*, int64_t, int64_t, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("mbuf_splat"));
+  ASSERT_NE(fn, nullptr);
+  std::vector<int64_t> in(300), out(300, 0);
+  for (int64_t i = 0; i < 300; ++i) in[static_cast<size_t>(i)] = i * 7 - 50;
+  fn(in.data(), out.data(), 300, 17, 41);
+  EXPECT_NE(out[0], out[1]);
+  EXPECT_NE(out[299], 0);
 }
 
 }  // namespace

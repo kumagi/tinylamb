@@ -305,12 +305,14 @@ class SqlEngine {
     plan_cache_fingerprint_ = std::move(fp);
     plan_cache_parameters_ = std::move(params);
     plan_cache_exact_only_ = false;
+    local_cte_cache_ = {};
   }
   void clear_plan_cache_candidate() {
     plan_cache_source_sql_ = {};
     plan_cache_fingerprint_.clear();
     plan_cache_parameters_.clear();
     plan_cache_exact_only_ = false;
+    local_cte_cache_.active = false;
   }
   class PlanCacheCandidateGuard {
    public:
@@ -350,6 +352,18 @@ class SqlEngine {
   // Borrowed only inside PrepareImpl's PlanCacheCandidateGuard.
   std::string_view plan_cache_source_sql_;
   bool plan_cache_exact_only_{false};
+  struct LocalCteCacheSnapshot {
+    bool has_outer_inherited{false};
+    bool active{false};
+    bool unsafe{false};
+    bool search_incomplete{false};
+    bool search_exact_only{false};
+    uint64_t catalog_id{0};
+    uint64_t schema_epoch{0};
+    std::vector<std::pair<std::string, uint64_t>> table_stats_epochs;
+    std::unordered_set<std::string> table_set;
+  };
+  LocalCteCacheSnapshot local_cte_cache_;
   size_t fused_sibling_aggregates_{0};
   size_t cte_restriction_pushdowns_{0};
   std::chrono::steady_clock::duration eager_execution_duration_{
@@ -436,7 +450,9 @@ class SqlEngine {
     explicit NestedPrepareState(SqlEngine& engine)
         : e_(engine),
           saved_(TieStmtState(engine)),
+          saved_cte_cache_(std::move(engine.local_cte_cache_)),
           fold_(engine.dml_fold_applied_) {
+      e_.local_cte_cache_ = {};
       e_.clear_plan_cache_candidate();
     }
     NestedPrepareState(const NestedPrepareState&) = delete;
@@ -445,12 +461,14 @@ class SqlEngine {
     NestedPrepareState& operator=(NestedPrepareState&&) = delete;
     ~NestedPrepareState() {
       TieStmtState(e_) = std::move(saved_);
+      e_.local_cte_cache_ = std::move(saved_cte_cache_);
       e_.dml_fold_applied_ = fold_ || e_.dml_fold_applied_;
     }
 
    private:
     SqlEngine& e_;
     Saved saved_;
+    LocalCteCacheSnapshot saved_cte_cache_;
     bool fold_;
   };
 };

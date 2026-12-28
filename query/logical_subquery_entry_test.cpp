@@ -20,6 +20,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -101,6 +102,51 @@ class LogicalSubqueryEntryTest : public ::testing::Test {
       }
     }
     return out;
+  }
+
+  // Returns the formatted error string (empty when the statement succeeds).
+  std::string ErrorOf(const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    if (!r.HasValue()) {
+      return engine_->LastError().empty() ? ToString(r.GetStatus())
+                                          : engine_->LastError();
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+    }
+    const Status st = r.Value().GetStatus();
+    if (st.ok()) {
+      return {};
+    }
+    return std::string(ToString(st.GetCode())) + ": " +
+           std::string(st.GetMessage());
+  }
+
+  std::string ExplainAnalyze(const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, "EXPLAIN ANALYZE " + sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError() << " for " << sql;
+    std::string out;
+    if (r.HasValue()) {
+      for (const Row& row : r.Value().Collect()) {
+        out += row[0].AsString();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  }
+
+  // True when the plan carries no per-row QueryExpression or HighIR call
+  // region (including uncorrelated scalars lowered directly via CrossJoin).
+  bool HasNoCallRegion(const std::string& sql, bool analyze = true) {
+    const std::string plan = analyze ? ExplainAnalyze(sql) : Explain(sql);
+    for (const char* marker :
+         {"call=%", "SCALAR_SUBQUERY(", "EXISTS(", " IN(...)", "ANY(...)",
+          "ALL(...)", "ARRAY_SUBQUERY("}) {
+      if (plan.find(marker) != std::string::npos) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // True when the plan carries no per-row QueryExpression (the subquery was
@@ -531,6 +577,406 @@ TEST_F(LogicalSubqueryEntryTest, CheckConstraintDropsTautologyRespectsNull) {
   EXPECT_EQ(taut_plan.find("Selection:"), std::string::npos) << taut_plan;
   const std::string keep_plan = Explain(keep_sql);
   EXPECT_NE(keep_plan.find("x > 0"), std::string::npos) << keep_plan;
+}
+
+TEST_F(LogicalSubqueryEntryTest,
+       CteWithHavingScalarSubqueryReferencingSiblingCte) {
+  // i sums: k=10 -> 201, k=20 -> 200, k=30 -> 50. max=201, 0.5*201=100.5.
+  const std::string sql =
+      "WITH max_s AS ("
+      "  SELECT MAX(s) AS m FROM (SELECT k, SUM(w) AS s FROM i GROUP BY k) x"
+      "), best AS ("
+      "  SELECT k, SUM(w) AS s FROM i GROUP BY k "
+      "  HAVING SUM(w) > 0.5 * (SELECT * FROM max_s)"
+      ") SELECT k, s FROM best ORDER BY k";
+  const std::string empty_sibling_sql =
+      "WITH max_s AS (SELECT w FROM i WHERE k = 999), "
+      "best AS ("
+      "  SELECT k, SUM(w) AS s FROM i GROUP BY k "
+      "  HAVING SUM(w) > (SELECT * FROM max_s)"
+      ") SELECT k, s FROM best ORDER BY k";
+  const std::string dup_sibling_sql =
+      "WITH multi AS (SELECT w FROM i WHERE k = 10), "
+      "best AS ("
+      "  SELECT k, SUM(w) AS s FROM i GROUP BY k "
+      "  HAVING SUM(w) > (SELECT * FROM multi)"
+      ") SELECT k FROM best";
+
+  EXPECT_EQ(Rows(sql), "10|201;20|200");
+  EXPECT_TRUE(Unnested(sql)) << Explain(sql);
+  EXPECT_EQ(Rows(empty_sibling_sql), "");
+  EXPECT_TRUE(Unnested(empty_sibling_sql)) << Explain(empty_sibling_sql);
+  EXPECT_EQ(Rows(dup_sibling_sql), "ERROR");
+}
+
+TEST_F(LogicalSubqueryEntryTest,
+       CteDerivedAndSetOpBranchesLowerSubqueriesAndShareCtes) {
+  // Exercises cte_opts, sub_opts, and br_opts together (Q23a shape).
+  const std::string q23_shape =
+      "WITH high_k AS ("
+      "  SELECT k, COUNT(*) AS cnt FROM i GROUP BY k HAVING COUNT(*) >= 1"
+      "), max_w AS ("
+      "  SELECT MAX(w) AS mw FROM i"
+      "), best AS ("
+      "  SELECT k, SUM(w) AS s FROM i GROUP BY k "
+      "  HAVING SUM(w) > 0.5 * (SELECT * FROM max_w)"
+      ") "
+      "SELECT SUM(val) FROM ("
+      "  SELECT id * 1 AS val FROM o WHERE k IN (SELECT k FROM high_k) "
+      "    AND k IN (SELECT k FROM best) "
+      "  UNION ALL "
+      "  SELECT id * 10 AS val FROM o WHERE k IN (SELECT k FROM high_k) "
+      "    AND k IN (SELECT k FROM best)"
+      ") y";
+  const std::string nested_exists_cte =
+      "WITH max_w AS (SELECT MAX(w) AS mw FROM i), "
+      "top_o AS ("
+      "  SELECT o.id FROM o WHERE EXISTS ("
+      "    SELECT 1 FROM i WHERE i.k = o.k AND i.w >= "
+      "      0.5 * (SELECT * FROM max_w))"
+      ") SELECT id FROM top_o ORDER BY id";
+  const std::string not_in_null_sql =
+      "WITH keys AS (SELECT k FROM o WHERE id IN (1, 4)), "
+      "kept AS (SELECT k FROM i WHERE k NOT IN (SELECT k FROM keys)) "
+      "SELECT k FROM kept ORDER BY k";
+  const std::string select_sq_sql =
+      "WITH sib AS (SELECT k, MAX(w) AS mw FROM i GROUP BY k), "
+      "c AS (SELECT o.id, (SELECT mw FROM sib WHERE sib.k = o.k) AS mw FROM o) "
+      "SELECT id, mw FROM c ORDER BY id";
+
+  // best yields k=10 (201) and k=20 (200), matching o.id 1 and 2.
+  // (1 + 2) + (10 + 20) = 33.
+  EXPECT_EQ(Rows(q23_shape), "33");
+  const std::string plan = Explain(q23_shape);
+  EXPECT_TRUE(Unnested(q23_shape)) << plan;
+  EXPECT_EQ(plan.find("call=%"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("SharedCte"), std::string::npos) << plan;
+  EXPECT_EQ(Rows(nested_exists_cte), "1;2");
+  EXPECT_TRUE(Unnested(nested_exists_cte)) << Explain(nested_exists_cte);
+  EXPECT_EQ(Rows(not_in_null_sql), "");
+  EXPECT_TRUE(Unnested(not_in_null_sql)) << Explain(not_in_null_sql);
+  EXPECT_EQ(Rows(select_sq_sql), "1|101;2|200;3|50;4|NULL");
+  EXPECT_TRUE(Unnested(select_sq_sql)) << Explain(select_sq_sql);
+}
+
+TEST_F(LogicalSubqueryEntryTest,
+       CteSubqueryRespectsDemandGuardErrorCatchShadowingAndVolatility) {
+  const std::string guarded_sql =
+      "WITH c AS ("
+      "  SELECT id, COALESCE(v, (SELECT w FROM i WHERE i.k = o.k)) AS r FROM o"
+      ") SELECT id, r FROM c ORDER BY id";
+  const std::string iferror_sql =
+      "WITH c AS ("
+      "  SELECT id, IFERROR((SELECT w FROM i WHERE i.k = o.k), -1) AS r FROM o"
+      ") SELECT id, r FROM c ORDER BY id";
+  const std::string shadow_sql =
+      "WITH i AS (SELECT 10 AS k, 999 AS w FROM o WHERE id = 1), "
+      "c AS (SELECT o.id, (SELECT w FROM i WHERE i.k = o.k) AS w FROM o) "
+      "SELECT id, w FROM c ORDER BY id";
+  const std::string volatile_sql =
+      "WITH c AS ("
+      "  SELECT id FROM o WHERE EXISTS ("
+      "    SELECT 1 FROM i WHERE i.k = o.k AND RAND() >= 0.0)"
+      ") SELECT id FROM c ORDER BY id";
+  const std::string corr_derived_in_sq =
+      "SELECT o.id FROM o WHERE EXISTS ("
+      "  SELECT 1 FROM ("
+      "    SELECT k FROM i WHERE k IN (SELECT k FROM i WHERE w >= 100)"
+      "  ) d WHERE d.k = o.k"
+      ") ORDER BY o.id";
+
+  EXPECT_EQ(Rows(guarded_sql), "1|5;2|200;3|7;4|1");
+  EXPECT_TRUE(Unnested(guarded_sql)) << Explain(guarded_sql);
+  EXPECT_EQ(Rows(iferror_sql), "1|-1;2|200;3|50;4|NULL");
+  EXPECT_EQ(Rows(shadow_sql), "1|999;2|NULL;3|NULL;4|NULL");
+  EXPECT_TRUE(Unnested(shadow_sql)) << Explain(shadow_sql);
+  EXPECT_EQ(Rows(volatile_sql), "1;2;3");
+  EXPECT_EQ(Rows(corr_derived_in_sq), "1;2");
+  EXPECT_TRUE(Unnested(corr_derived_in_sq)) << Explain(corr_derived_in_sq);
+}
+
+TEST_F(LogicalSubqueryEntryTest,
+       PairedThrowingUncorrScalarSubqueriesPreserveSemanticsAndCache) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE sq_o (m INT64);",
+           "INSERT INTO sq_o VALUES (5), (6), (10), (13), (20);",
+           "CREATE TABLE sq_o1 (m INT64);",
+           "INSERT INTO sq_o1 VALUES (10);",
+           "CREATE TABLE sq_empty_o (m INT64);",
+           "CREATE TABLE sq_d (y INT64, x INT64);",
+           "INSERT INTO sq_d VALUES (2000, 9), (2000, 9), (2001, 5), "
+           "(2002, 100), (2003, 1), (2004, 1), (2004, 2), "
+           "(2005, 9223372036854775807), (2006, 0), (2007, NULL), "
+           "(2007, NULL), (2008, 1), (2008, 2), "
+           "(2008, 9223372036854775807);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string between_2000 =
+      "SELECT m FROM sq_o WHERE m BETWEEN "
+      "(SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2000) AND "
+      "(SELECT DISTINCT x + 4 FROM sq_d WHERE y = 2000) ORDER BY m";
+  const std::string between_2001 =
+      "SELECT m FROM sq_o WHERE m BETWEEN "
+      "(SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2001) AND "
+      "(SELECT DISTINCT x + 4 FROM sq_d WHERE y = 2001) ORDER BY m";
+
+  // PlanCache hit on repeated run and accurate replay with different literals.
+  EXPECT_EQ(Rows(between_2000), "10;13");
+  const uint64_t hits_before = PlanCacheStats().hits.load();
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  EXPECT_EQ(Rows(between_2000), "10;13");
+  EXPECT_GT(PlanCacheStats().hits.load(), hits_before);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+  EXPECT_EQ(Rows(between_2001), "6");
+  EXPECT_TRUE(HasNoCallRegion(between_2000)) << ExplainAnalyze(between_2000);
+  EXPECT_TRUE(HasNoCallRegion(between_2001)) << ExplainAnalyze(between_2001);
+
+  // Empty outer table must never raise for single or paired throwing scalars.
+  const std::string empty_single_aliased =
+      "SELECT m FROM sq_empty_o WHERE m >= "
+      "(SELECT DISTINCT x + 1 AS v FROM sq_d WHERE y = 2005)";
+  const std::string empty_single_unnamed =
+      "SELECT m FROM sq_empty_o WHERE m >= "
+      "(SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2005)";
+  const std::string empty_pair =
+      "SELECT m FROM sq_empty_o WHERE m BETWEEN "
+      "(SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2005) AND "
+      "(SELECT DISTINCT 1 / x FROM sq_d WHERE y = 2006)";
+  EXPECT_EQ(Rows(empty_single_aliased), "");
+  EXPECT_EQ(Rows(empty_single_unnamed), "");
+  EXPECT_EQ(Rows(empty_pair), "");
+  EXPECT_TRUE(HasNoCallRegion(empty_single_aliased))
+      << ExplainAnalyze(empty_single_aliased);
+  EXPECT_TRUE(HasNoCallRegion(empty_single_unnamed))
+      << ExplainAnalyze(empty_single_unnamed);
+  EXPECT_TRUE(HasNoCallRegion(empty_pair)) << ExplainAnalyze(empty_pair);
+
+  // Clean FALSE or NULL sibling conjuncts suppress errors in either position.
+  EXPECT_EQ(Rows("SELECT m FROM sq_o1 WHERE "
+                 "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2005) AND "
+                 "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2003)"),
+            "");
+  EXPECT_EQ(Rows("SELECT m FROM sq_o1 WHERE "
+                 "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2002) AND "
+                 "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2005)"),
+            "");
+  EXPECT_EQ(Rows("SELECT m FROM sq_o1 WHERE "
+                 "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2005) AND "
+                 "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 9999)"),
+            "");
+  EXPECT_EQ(Rows("SELECT m FROM sq_o1 WHERE "
+                 "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2004) AND "
+                 "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 9999)"),
+            "");
+  EXPECT_EQ(Rows("SELECT m FROM sq_o1 WHERE "
+                 "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2007) AND "
+                 "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2002)"),
+            "");
+  EXPECT_EQ(Rows("SELECT m FROM sq_o1 WHERE "
+                 "m >= (SELECT DISTINCT x FROM sq_d WHERE y = 2004) AND "
+                 "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2003)"),
+            "");
+
+  // Exact left-to-right error ordering when no conjunct rejects the row.
+  const std::string err_ovf_then_multi =
+      "SELECT m FROM sq_o1 WHERE "
+      "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2005) AND "
+      "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2004)";
+  const std::string err_multi_then_ovf =
+      "SELECT m FROM sq_o1 WHERE "
+      "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2004) AND "
+      "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2005)";
+  const std::string err_ovf_then_div0 =
+      "SELECT m FROM sq_o1 WHERE "
+      "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2005) AND "
+      "m <= (SELECT DISTINCT 1 / x FROM sq_d WHERE y = 2006)";
+  const std::string err_div0_then_ovf =
+      "SELECT m FROM sq_o1 WHERE "
+      "m >= (SELECT DISTINCT 1 / x FROM sq_d WHERE y = 2006) AND "
+      "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2005)";
+  const std::string err_bare_multi_then_ovf =
+      "SELECT m FROM sq_o1 WHERE "
+      "m >= (SELECT DISTINCT x FROM sq_d WHERE y = 2004) AND "
+      "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2005)";
+  const std::string err_multi_then_max_ovf =
+      "SELECT m FROM sq_o1 WHERE "
+      "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2004) AND "
+      "m <= (SELECT MAX(x) + 1 FROM sq_d WHERE y = 2005)";
+  const std::string err_mix_proj_before_multi =
+      "SELECT m FROM sq_o1 WHERE "
+      "m >= (SELECT DISTINCT x + 1 FROM sq_d WHERE y = 2008) AND "
+      "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2002)";
+  const std::string err_null_arg_throw =
+      "SELECT m FROM sq_o1 WHERE "
+      "m >= (SELECT DISTINCT IF(x IS NULL, 1 / 0, x) FROM sq_d "
+      "      WHERE y = 2007) AND "
+      "m <= (SELECT DISTINCT x + 3 FROM sq_d WHERE y = 2002)";
+
+  EXPECT_NE(ErrorOf(err_ovf_then_multi).find("integer overflow"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf(err_multi_then_ovf)
+                .find("Scalar subquery produced more than one row"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf(err_ovf_then_div0).find("integer overflow"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf(err_div0_then_ovf).find("division by zero"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf(err_bare_multi_then_ovf)
+                .find("Scalar subquery produced more than one row"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf(err_multi_then_max_ovf)
+                .find("Scalar subquery produced more than one row"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf(err_mix_proj_before_multi).find("integer overflow"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf(err_null_arg_throw).find("division by zero"),
+            std::string::npos);
+  for (const std::string& sql :
+       {err_ovf_then_multi, err_multi_then_ovf, err_ovf_then_div0,
+        err_div0_then_ovf, err_bare_multi_then_ovf, err_multi_then_max_ovf,
+        err_mix_proj_before_multi, err_null_arg_throw}) {
+    EXPECT_TRUE(HasNoCallRegion(sql, /*analyze=*/false)) << Explain(sql);
+  }
+}
+
+TEST_F(LogicalSubqueryEntryTest,
+       DeferredUncorrScalarInOrLhsPreservesErrorOrder) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE or_o (a INT64, b INT64);",
+           "INSERT INTO or_o VALUES (1, 1);",
+           "CREATE TABLE or_empty (a INT64, b INT64);",
+           "CREATE TABLE or_zero (x INT64);",
+           "INSERT INTO or_zero VALUES (0);",
+           "CREATE TABLE or_two (x INT64);",
+           "INSERT INTO or_two VALUES (1), (2);",
+           "CREATE TABLE or_ok (x INT64);",
+           "INSERT INTO or_ok VALUES (1);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::vector<std::string> div0_templates = {
+      "SELECT a FROM %T% WHERE "
+      "(a = (SELECT DISTINCT 1 / x FROM or_zero)) OR (b = 1)",
+      "SELECT a FROM %T% WHERE "
+      "(a = (SELECT DISTINCT 1 / x AS v FROM or_zero)) OR (b = 1)",
+      "SELECT a FROM %T% WHERE "
+      "((a = (SELECT DISTINCT 1 / x FROM or_zero)) OR (b = 1)) AND (a = 1)",
+      "SELECT a FROM %T% WHERE "
+      "(COALESCE((SELECT DISTINCT 1 / x FROM or_zero), 1) = 1) OR (b = 1)",
+      "SELECT a FROM %T% WHERE "
+      "CASE WHEN (SELECT DISTINCT 1 / x FROM or_zero) = 1 THEN 1 ELSE 0 END "
+      "= 1 OR b = 1",
+      "SELECT a FROM %T% WHERE "
+      "IF((SELECT DISTINCT 1 / x FROM or_zero) = 1, 1, 0) = 1 OR b = 1",
+      "SELECT a FROM %T% WHERE "
+      "(SAFE_ADD(a, (SELECT DISTINCT 1 / x FROM or_zero)) = 1) OR (b = 1)",
+      "SELECT a FROM %T% WHERE "
+      "((SELECT DISTINCT 1 / x FROM or_zero) IN (1, 2)) OR (b = 1)",
+      "SELECT a FROM %T% WHERE "
+      "(a = (SELECT DISTINCT 1 / x FROM or_zero)) OR "
+      "(a = (SELECT DISTINCT x FROM or_two))",
+  };
+  for (const std::string& tmpl : div0_templates) {
+    auto instantiate = [&](const char* tbl) {
+      std::string s = tmpl;
+      s.replace(s.find("%T%"), 3, tbl);
+      return s;
+    };
+    const std::string non_empty = instantiate("or_o");
+    const std::string empty = instantiate("or_empty");
+    EXPECT_NE(ErrorOf(non_empty).find("division by zero"), std::string::npos)
+        << non_empty << " -> " << ErrorOf(non_empty);
+    EXPECT_EQ(Rows(empty), "") << empty;
+  }
+
+  // Tolerant sibling conjunct FALSE still suppresses the OR-LHS error, and a
+  // pure RHS still matches when the LHS evaluates cleanly to FALSE.
+  EXPECT_EQ(Rows("SELECT a FROM or_o WHERE "
+                 "((a = (SELECT DISTINCT 1 / x FROM or_zero)) OR (b = 1)) "
+                 "AND (a = 999)"),
+            "");
+  EXPECT_EQ(Rows("SELECT a FROM or_o WHERE "
+                 "(a = (SELECT DISTINCT x + 1 FROM or_ok)) OR (b = 1)"),
+            "1");
+  // Left-to-right error order when an eager sibling before the scalar throws.
+  EXPECT_NE(ErrorOf("SELECT a FROM or_o WHERE "
+                    "1 / (a - 1) = (SELECT DISTINCT 9223372036854775807 + x "
+                    "FROM or_ok) AND a <= (SELECT DISTINCT x + 10 FROM or_ok)")
+                .find("division by zero"),
+            std::string::npos);
+}
+
+TEST_F(LogicalSubqueryEntryTest, UnnamedDistinctExpressionSubqueriesUnnest) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE ud_t (a INT64, b INT64);",
+           "INSERT INTO ud_t VALUES (10, 5), (10, 5), (20, 3);",
+           "CREATE TABLE ud_empty (a INT64);",
+           "CREATE TABLE ud_nulls (a INT64);",
+           "INSERT INTO ud_nulls VALUES (NULL), (NULL);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string in_sql =
+      "SELECT id FROM o WHERE k IN (SELECT DISTINCT a * 2 FROM ud_t) "
+      "ORDER BY id";
+  const std::string select_sql =
+      "SELECT id, (SELECT DISTINCT a + b FROM ud_t WHERE a = 10) "
+      "FROM o ORDER BY id";
+  const std::string two_col_scalar =
+      "SELECT id FROM o WHERE v = "
+      "(SELECT DISTINCT a - b FROM ud_t WHERE a = 10) ORDER BY id";
+  const std::string const_empty_pair =
+      "SELECT id FROM o WHERE "
+      "id >= (SELECT DISTINCT 1 / 0 FROM ud_empty) AND "
+      "id <= (SELECT DISTINCT 10 FROM ud_t) ORDER BY id";
+  const std::string const_null_select =
+      "SELECT id, (SELECT DISTINCT a + 1 FROM ud_nulls) FROM o ORDER BY id";
+  const std::string const_nonempty_err =
+      "SELECT id FROM o WHERE "
+      "id >= (SELECT DISTINCT 1 / 0 FROM ud_t) AND "
+      "id <= (SELECT DISTINCT 10 FROM ud_t)";
+  const std::string array_sql =
+      "SELECT ARRAY_LENGTH(ARRAY(SELECT DISTINCT a + b FROM ud_t WHERE a = 10))"
+      " FROM o WHERE id = 1";
+
+  EXPECT_EQ(Rows(in_sql), "2");
+  EXPECT_EQ(Rows(select_sql), "1|15;2|15;3|15;4|15");
+  EXPECT_EQ(Rows(two_col_scalar), "1");
+  EXPECT_EQ(Rows(const_empty_pair), "");
+  EXPECT_EQ(Rows(const_null_select), "1|NULL;2|NULL;3|NULL;4|NULL");
+  EXPECT_EQ(Rows(array_sql), "1");
+  EXPECT_NE(ErrorOf(const_nonempty_err).find("division by zero"),
+            std::string::npos);
+
+  for (const std::string& sql :
+       {in_sql, select_sql, two_col_scalar, const_empty_pair, const_null_select,
+        array_sql}) {
+    EXPECT_TRUE(HasNoCallRegion(sql)) << sql << "\n" << ExplainAnalyze(sql);
+  }
+  EXPECT_TRUE(HasNoCallRegion(const_nonempty_err, /*analyze=*/false))
+      << Explain(const_nonempty_err);
 }
 
 }  // namespace

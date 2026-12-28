@@ -521,6 +521,10 @@ TableStatistics plan_detail::JoinedStats(
           const double l2_est = dst.DegreeL2Est();
           const bool exact_u = dst.NormsExactUpper();
           const bool linf_u = dst.LinfExactUpper();
+          const uint16_t orig_grp = dst.OriginGroup();
+          const uint16_t orig_col = dst.OriginColumn();
+          const bool orig_pad = dst.OriginNullPadded();
+          auto orig_smp = dst.OriginSample();
           auto vstats = dst.VectorStats();
           dst = ColumnStats::FromRawParts(
               dst.Type(), dst.NonNullCount(), dst.NullCount(), dst.Distinct(),
@@ -529,6 +533,7 @@ TableStatistics plan_detail::JoinedStats(
               /*is_measured=*/true, /*is_non_decreasing=*/false,
               dst.BaseDomainNdv(), nullptr, dst.HasTruncatedValues());
           dst.SetNormsV9(l1, l2, l4, linf, l2_est, exact_u, linf_u);
+          dst.SetOrigin(orig_grp, orig_col, std::move(orig_smp), orig_pad);
           if (vstats.has_value()) {
             dst.SetVectorStats(std::move(vstats));
           }
@@ -561,6 +566,81 @@ TableStatistics plan_detail::JoinedStats(
   add_null_pad(lcols, pad_l);
   if (kind != kMark) {
     add_null_pad(rcols, pad_r);
+  }
+  if (!semi_or_anti && kind != kMark) {
+    TableStatistics::AssignDisjointOrigins(left, &lcols, pad_l > 0, right,
+                                           &rcols, pad_r > 0);
+  }
+  // When an inner/semi equi-join strictly shrinks a key's NDV, record the
+  // reduced effective population on that key's origin sample so multi-column
+  // NDV over the remaining attributes of that relation scales down via Yao.
+  if (refine_left || refine_right) {
+    auto shrink_origin_sample = [&](std::vector<ColumnStats>* cols, uint16_t og,
+                                    size_t orig_ndv, size_t cap_ndv) {
+      if (og == 0 || orig_ndv == 0 || cap_ndv >= orig_ndv) {
+        return;
+      }
+      const double ratio =
+          static_cast<double>(cap_ndv) / static_cast<double>(orig_ndv);
+      std::shared_ptr<const OriginTableSample> updated;
+      const OriginTableSample* prev_ptr = nullptr;
+      for (ColumnStats& c : *cols) {
+        if (c.OriginGroup() != og) {
+          continue;
+        }
+        const auto& cur = c.OriginSample();
+        if (cur == nullptr || cur->row_count == 0) {
+          continue;
+        }
+        if (cur.get() != prev_ptr) {
+          prev_ptr = cur.get();
+          const size_t base_eff =
+              cur->effective_rows > 0 ? cur->effective_rows : cur->row_count;
+          const double scaled_d = static_cast<double>(base_eff) * ratio;
+          // Clamp to >= 1 because effective_rows == 0 means "use row_count".
+          const size_t next_eff =
+              scaled_d <= 1.0
+                  ? size_t{1}
+                  : std::min(base_eff,
+                             static_cast<size_t>(std::floor(scaled_d + 0.5)));
+          if (next_eff < base_eff) {
+            auto copy = std::make_shared<OriginTableSample>(*cur);
+            copy->effective_rows = next_eff;
+            updated = std::move(copy);
+          } else {
+            updated = cur;
+          }
+        }
+        if (updated != nullptr && updated.get() != cur.get()) {
+          c.SetOrigin(c.OriginGroup(), c.OriginColumn(), updated,
+                      c.OriginNullPadded());
+        }
+      }
+    };
+    for (size_t k = 0; k < nkeys; ++k) {
+      const int loff = ResolveColOffset(left_schema, left_keys[k]);
+      const int roff = ResolveColOffset(right_schema, right_keys[k]);
+      if (loff < 0 || static_cast<size_t>(loff) >= left.Columns() || roff < 0 ||
+          static_cast<size_t>(roff) >= right.Columns()) {
+        continue;
+      }
+      const ColumnStats& ol = left.Column(static_cast<size_t>(loff));
+      const ColumnStats& or_ = right.Column(static_cast<size_t>(roff));
+      if (!ol.IsMeasured() || !or_.IsMeasured()) {
+        continue;
+      }
+      const size_t cap = std::min(ol.Distinct(), or_.Distinct());
+      if (refine_left && static_cast<size_t>(loff) < lcols.size()) {
+        shrink_origin_sample(&lcols,
+                             lcols[static_cast<size_t>(loff)].OriginGroup(),
+                             ol.Distinct(), cap);
+      }
+      if (refine_right && static_cast<size_t>(roff) < rcols.size()) {
+        shrink_origin_sample(&rcols,
+                             rcols[static_cast<size_t>(roff)].OriginGroup(),
+                             or_.Distinct(), cap);
+      }
+    }
   }
 
   const bool out_measured =
@@ -633,6 +713,47 @@ TableStatistics plan_detail::JoinedStats(
   if (!semi_or_anti && kind != kMark) {
     append_side_fds(right, right_schema, r_count, /*offset=*/l_count,
                     right_null_supplying);
+  }
+  if (kind == kInner) {
+    auto add_eq_fd = [&](size_t det, size_t dep) {
+      const bool exists = std::ranges::any_of(merged_fds, [&](const auto& fd) {
+        return fd.determinant_cols.size() == 1 &&
+               fd.determinant_cols[0] == det && fd.dependent_col == dep &&
+               fd.degree >= 1.0;
+      });
+      if (!exists) {
+        stats::FunctionalDependencyStat fd;
+        fd.determinant_cols = {det};
+        fd.dependent_col = dep;
+        fd.degree = 1.0;
+        fd.support_rows = out_rows;
+        fd.exact_full_scan = true;
+        merged_fds.push_back(std::move(fd));
+      }
+    };
+    for (size_t k = 0; k < nkeys; ++k) {
+      const int loff = ResolveColOffset(left_schema, left_keys[k]);
+      const int roff = ResolveColOffset(right_schema, right_keys[k]);
+      if (loff < 0 || static_cast<size_t>(loff) >= l_count || roff < 0 ||
+          static_cast<size_t>(roff) >= r_count ||
+          static_cast<size_t>(loff) >= left_schema.ColumnCount() ||
+          static_cast<size_t>(roff) >= right_schema.ColumnCount()) {
+        continue;
+      }
+      const Column& lc = left_schema.GetColumn(static_cast<size_t>(loff));
+      const Column& rc = right_schema.GetColumn(static_cast<size_t>(roff));
+      if (lc.Type() == rc.Type() && lc.Type() != ValueType::kNull &&
+          lc.Type() != ValueType::kArray && lc.Type() != ValueType::kStruct &&
+          lc.GetCollation() == rc.GetCollation() &&
+          lc.IsBool() == rc.IsBool() &&
+          (lc.Type() != ValueType::kInt64 ||
+           lc.IsUnsigned() == rc.IsUnsigned())) {
+        const size_t li = static_cast<size_t>(loff);
+        const size_t ri = l_count + static_cast<size_t>(roff);
+        add_eq_fd(li, ri);
+        add_eq_fd(ri, li);
+      }
+    }
   }
   std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>> out_fds;
   if (!merged_fds.empty()) {
@@ -1250,15 +1371,26 @@ std::string ProductPlan::ToString() const {
 bool ProductPlan::ContainsParameterSlots() const {
   return left_src_->ContainsParameterSlots() ||
          (right_src_ && right_src_->ContainsParameterSlots()) ||
-         ContainsParameterSlot(residual_note_);
+         ContainsParameterSlot(residual_note_) ||
+         std::ranges::any_of(safe_key_guards_, [](const JoinSafeKeyGuard& g) {
+           return ContainsParameterSlot(g.orig_side_expr);
+         });
 }
 
 bool ProductPlan::InstallParameterSlots(const std::vector<Value>& parameters,
                                         size_t* cursor, Exprs* slots) {
-  return left_src_->InstallParameterSlots(parameters, cursor, slots) &&
-         (!right_src_ ||
-          right_src_->InstallParameterSlots(parameters, cursor, slots)) &&
-         CollectParameterSlots(&residual_note_, slots);
+  if (!left_src_->InstallParameterSlots(parameters, cursor, slots) ||
+      (right_src_ &&
+       !right_src_->InstallParameterSlots(parameters, cursor, slots)) ||
+      !CollectParameterSlots(&residual_note_, slots)) {
+    return false;
+  }
+  for (auto& g : safe_key_guards_) {
+    if (!CollectParameterSlots(&g.orig_side_expr, slots)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace tinylamb

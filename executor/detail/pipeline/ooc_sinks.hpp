@@ -15,12 +15,16 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/flat_hash_map.hpp"
@@ -575,6 +579,8 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] bool CompactCapableForTest() const noexcept {
     return compact_capable_;
   }
+  [[nodiscard]] bool CompactDenseActiveForTest(
+      size_t worker_id = 0) const noexcept;
   [[nodiscard]] uint64_t SurrogateFastRows() const noexcept {
     return surrogate_fast_rows_;
   }
@@ -1102,6 +1108,109 @@ class PipelineJoinHashIndex {
 
  private:
   using Entry = LowProbe::Entry;
+  template <class T>
+  class RawBuffer {
+    static_assert(std::is_trivially_copyable_v<T>);
+    static_assert(std::is_trivially_destructible_v<T>);
+
+   public:
+    RawBuffer() noexcept = default;
+    ~RawBuffer() noexcept { reset(); }
+    RawBuffer(const RawBuffer&) = delete;
+    RawBuffer& operator=(const RawBuffer&) = delete;
+    RawBuffer(RawBuffer&& other) noexcept
+        : data_(std::exchange(other.data_, nullptr)),
+          size_(std::exchange(other.size_, 0)),
+          capacity_(std::exchange(other.capacity_, 0)) {}
+    RawBuffer& operator=(RawBuffer&& other) noexcept {
+      if (this != &other) {
+        reset();
+        data_ = std::exchange(other.data_, nullptr);
+        size_ = std::exchange(other.size_, 0);
+        capacity_ = std::exchange(other.capacity_, 0);
+      }
+      return *this;
+    }
+
+    void swap(RawBuffer& other) noexcept {
+      std::swap(data_, other.data_);
+      std::swap(size_, other.size_);
+      std::swap(capacity_, other.capacity_);
+    }
+    void reset() noexcept {
+      if (data_ != nullptr) {
+        std::allocator<T>{}.deallocate(data_, capacity_);
+        data_ = nullptr;
+      }
+      size_ = 0;
+      capacity_ = 0;
+    }
+    void clear() noexcept { size_ = 0; }
+    void reserve(size_t n) {
+      if (n <= capacity_) return;
+      T* next = std::allocator<T>{}.allocate(n);
+      if (size_ > 0) {
+        std::memcpy(next, data_, size_ * sizeof(T));
+      }
+      if (data_ != nullptr) {
+        std::allocator<T>{}.deallocate(data_, capacity_);
+      }
+      data_ = next;
+      capacity_ = n;
+    }
+    void ResizeForOverwrite(size_t n) {
+      if (n > capacity_) {
+        reserve(n);
+      }
+      size_ = n;
+    }
+    template <class... Args>
+    void emplace_back(Args&&... args) {
+      if (size_ == capacity_) {
+        GrowOne();
+      }
+      new (data_ + size_) T(std::forward<Args>(args)...);
+      ++size_;
+    }
+    void push_back(const T& value) { emplace_back(value); }
+    [[nodiscard]] T* data() noexcept { return data_; }
+    [[nodiscard]] const T* data() const noexcept { return data_; }
+    [[nodiscard]] size_t size() const noexcept { return size_; }
+    [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] T& operator[](size_t i) noexcept { return data_[i]; }
+    [[nodiscard]] const T& operator[](size_t i) const noexcept {
+      return data_[i];
+    }
+
+   private:
+    void GrowOne() {
+      const size_t max_sz = std::allocator_traits<std::allocator<T>>::max_size(
+          std::allocator<T>{});
+      if (size_ == max_sz) {
+        throw std::length_error("RawBuffer: capacity overflow");
+      }
+      const size_t needed = size_ + 1;
+      const size_t doubled =
+          capacity_ > max_sz / 2 ? max_sz : std::max<size_t>(1, capacity_ * 2);
+      const size_t target = std::max(needed, doubled);
+      if (target == needed) {
+        reserve(needed);
+        return;
+      }
+      try {
+        reserve(target);
+      } catch (const std::bad_alloc&) {
+        reserve(needed);
+      }
+    }
+
+    T* data_{nullptr};
+    size_t size_{0};
+    size_t capacity_{0};
+  };
+  Status InitInt64(size_t expected_entries, size_t dop,
+                   const PipelineContext* ctx);
   template <class KeyAt>
   Status BuildIntegers(size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
                        PipelineContext* ctx, KeyAt key_at, bool existence_only,
@@ -1118,16 +1227,16 @@ class PipelineJoinHashIndex {
   uint32_t first_valid_row_{0};
   int64_t singleton_key_{0};
   size_t singleton_entry_{kNil};
-  std::vector<uint32_t> direct_heads_;
+  RawBuffer<uint32_t> direct_heads_;
   std::vector<uint64_t> direct_bits_;
-  std::vector<FlatAoS16Slot> int_slots_;
+  RawBuffer<FlatAoS16Slot> int_slots_;
   std::vector<size_t> slots_;
   std::vector<uint8_t> byte_ctrl_;
   size_t mask_{0};
   size_t occupied_slots_{0};
   bool unique_keys_{true};
   bool swiss16_int64_{false};
-  std::vector<Entry> entries_;
+  RawBuffer<Entry> entries_;
   std::string arena_;
   std::vector<LowProbe::Slice> slot_byte_keys_;
 };
@@ -1188,6 +1297,15 @@ struct OocHashJoinSpec {
   // whenever the build side spills via Grace partitioning.
   bool preserve_probe_order{false};
   size_t partition_count_hint{0};
+  struct SafeKeyGuard {
+    bool on_left{false};
+    size_t key_index{0};
+    slot_t safe_slot{0};
+    std::vector<slot_t> src_slots;
+    Expression orig_side_expr;
+    bool check_residual_first{false};
+  };
+  std::vector<SafeKeyGuard> safe_key_guards;
 };
 
 struct OocBuildSpillBucket {
@@ -1367,6 +1485,14 @@ struct OocHashJoinContext {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> semi_domain_guard;
   std::optional<QueryMemoryGrant::LocalBatchCache> semi_domain_grant_cache;
   mutable std::mutex materialize_mu;
+  struct SafeKeyOverflowRecord {
+    size_t guard_index{0};
+    Row row;
+    Status error{Status::kSuccess};
+  };
+  mutable std::mutex safe_key_overflow_mu;
+  std::atomic<bool> build_safe_key_overflow_seen{false};
+  std::vector<SafeKeyOverflowRecord> build_safe_key_overflows;
   // A gather row must never alias the NULL extension marker. The tuple
   // build also stages 32-bit bucket IDs for bit_ceil(2 * rows) buckets.
   static constexpr bool FitsGather(uint64_t rows) noexcept {
@@ -1545,6 +1671,14 @@ class OocHashBuildSink final : public PipelineSink {
     std::string codec_scratch;
   };
   void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
+  [[nodiscard]] bool CanGrowBudget(const PipelineContext* ctx,
+                                   size_t cur_budget) const noexcept;
+  [[nodiscard]] size_t TryGrowBudget(PipelineContext* ctx, size_t needed_total,
+                                     size_t alloc_bytes) noexcept;
+  [[nodiscard]] bool EnsureWorkerBudget(PipelineContext* ctx, WorkerState* w,
+                                        size_t cur_mem, size_t add_bytes,
+                                        size_t idx_bytes, size_t alloc_bytes,
+                                        size_t* effective_budget) noexcept;
   [[nodiscard]] Status TransitionToSpill(PipelineContext* ctx,
                                          bool allow_hybrid_p0 = true);
   [[nodiscard]] Status SpillHybridPartitionZero(PipelineContext* ctx);
@@ -1558,7 +1692,8 @@ class OocHashBuildSink final : public PipelineSink {
   std::shared_ptr<OocHashJoinContext> join_ctx_;
   std::string label_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  size_t budget_bytes_{0};
+  std::atomic<size_t> budget_bytes_{0};
+  std::mutex budget_grow_mu_;
   size_t worker_count_{1};
   size_t mem_bytes_{0};
   ooc::PartitionBudget partition_budget_;
@@ -1796,6 +1931,77 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
                           PipelineWeights* weights) override;
   bool BindOutputColumns(const std::vector<size_t>& slots,
                          size_t input_width) override;
+  [[nodiscard]] bool EmitsUncollatedVarchar(
+      slot_t slot) const noexcept override {
+    if (!join_ctx_ || emit_surrogate_ids_ || emit_build_row_ids_) return false;
+    const auto& spec = join_ctx_->spec;
+    size_t logical = slot;
+    if (!join_ctx_->output_layout.slots.empty()) {
+      if (slot >= join_ctx_->output_layout.slots.size()) return false;
+      logical = join_ctx_->output_layout.slots[slot];
+    }
+    const bool pair_out =
+        spec.kind == JoinKind::kInner || spec.kind == JoinKind::kLeftOuter ||
+        spec.kind == JoinKind::kRightOuter || spec.kind == JoinKind::kFullOuter;
+    const bool left_only =
+        spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti ||
+        spec.kind == JoinKind::kNullAwareAnti || spec.kind == JoinKind::kMark;
+    if (!pair_out && !left_only) return false;
+    const size_t lw = spec.left_schema.ColumnCount();
+    const bool from_left = logical < lw;
+    if (!from_left && !pair_out) return false;
+    const size_t side_slot = from_left ? logical : (logical - lw);
+    const Schema& side_schema =
+        from_left ? spec.left_schema : spec.right_schema;
+    if (side_slot >= side_schema.ColumnCount()) return false;
+    const Column& col = side_schema.GetColumn(static_cast<slot_t>(side_slot));
+    if (col.Type() != ValueType::kVarChar || col.GetCollation() != 0) {
+      return false;
+    }
+    const bool from_probe = from_left ? !spec.build_left : spec.build_left;
+    if (from_probe) {
+      if (!probe_source_ || !probe_source_->EmitsUncollatedVarchar(
+                                static_cast<slot_t>(side_slot))) {
+        return false;
+      }
+      return std::ranges::all_of(probe_ops_, [](const auto& op) {
+        return op != nullptr && !op->BlocksRuntimeFilterPushdown();
+      });
+    }
+    if (join_ctx_->finalized && !join_ctx_->spilled) {
+      if (join_ctx_->BuildRowCount() == 0) return true;
+      if (join_ctx_->build_tuples.has_value() &&
+          join_ctx_->build_rows.empty() && !join_ctx_->build_tile.has_value()) {
+        const auto& layout = join_ctx_->build_tuples->Layout();
+        return side_slot < layout.ColumnCount() &&
+               (layout.TypeAt(side_slot) == ValueType::kVarChar ||
+                layout.TypeAt(side_slot) == ValueType::kNull);
+      }
+      if (join_ctx_->build_tile.has_value() &&
+          side_slot < join_ctx_->build_tile->ColumnCount()) {
+        const TileColumnView& bc =
+            join_ctx_->build_tile->Col(static_cast<slot_t>(side_slot));
+        if (bc.IsAllNull() ||
+            (bc.logical_type == ValueType::kNull && !bc.is_heterogeneous)) {
+          return true;
+        }
+        return bc.logical_type == ValueType::kVarChar && !bc.is_json &&
+               !bc.is_heterogeneous && !bc.has_mixed_collation &&
+               bc.collation == Collation::kNone &&
+               bc.encoding != TileEncoding::kRowRef &&
+               bc.phys_type.kind == PhysTypeKind::kSlice16;
+      }
+    }
+    if (auto bs = join_ctx_->build_source_weak.lock()) {
+      return bs->EmitsUncollatedVarchar(static_cast<slot_t>(side_slot)) &&
+             std::ranges::all_of(
+                 join_ctx_->build_ops_explain, [](const auto& ref) {
+                   auto op = ref.op.lock();
+                   return op != nullptr && !op->BlocksRuntimeFilterPushdown();
+                 });
+    }
+    return false;
+  }
   Status Open(PipelineContext* ctx) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override;
   [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
@@ -2250,11 +2456,28 @@ class OocConcatSource final : public PipelineSource {
  public:
   OocConcatSource(std::vector<OocSetOpInputStream> inputs, Schema output_schema,
                   const std::vector<ValueType>& common_types = {});
+  ~OocConcatSource() override;
+  [[nodiscard]] bool EmitsUncollatedVarchar(
+      slot_t slot) const noexcept override;
+  bool AttachRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+      ValueType type) override;
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) override;
+  [[nodiscard]] bool HasRuntimeFilterDependency() const noexcept override;
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override;
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext*) override;
   Status Open(PipelineContext* ctx) override;
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(PipelineContext* ctx, size_t worker_id,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows) override;
+  void ReleaseParallelWorker(size_t worker_id) noexcept override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return stage_dynamic_;
   }
@@ -2267,20 +2490,37 @@ class OocConcatSource final : public PipelineSource {
   }
 
  private:
+  struct ParallelBranchState;
+  struct ParallelWorkerState;
   Status StageDynamicInputs(PipelineContext* ctx);
+  [[nodiscard]] bool NeedsDynamicTypeCheck(
+      const TileView& batch) const noexcept;
+  void FinishWorkerBranch(ParallelWorkerState& pw, size_t worker_id, size_t bi,
+                          bool reached_eof) noexcept;
+  void ResetParallelState() noexcept;
 
   std::vector<OocSetOpInputStream> inputs_;
   Schema output_schema_;
   std::vector<ValueType> base_common_types_;
   std::vector<ValueType> common_types_;
   std::vector<uint8_t> seen_non_null_varchar_;
+  std::unique_ptr<std::atomic<uint8_t>[]> seen_varchar_atomic_;
+  size_t seen_varchar_count_{0};
+  std::atomic<bool> common_types_mutated_{false};
+  std::mutex type_mu_;
+  std::mutex runtime_filter_mu_;
+  std::mutex serial_fallback_mu_;
+  std::atomic<bool> has_runtime_filter_{false};
   std::unique_ptr<SpillableStore> staged_store_;
   Status common_type_status_{Status::kSuccess};
   size_t active_idx_{0};
-  bool opened_{false};
+  std::atomic<bool> opened_{false};
+  bool parallel_active_{false};
   bool cur_child_eof_{false};
   bool stage_dynamic_{false};
   bool staged_{false};
+  std::vector<std::unique_ptr<ParallelBranchState>> parallel_branches_;
+  std::vector<std::unique_ptr<ParallelWorkerState>> parallel_workers_;
 };
 
 class OocMergeAppendSource final : public PipelineSource {
@@ -2976,6 +3216,8 @@ class OocCrossJoinBuildSink final : public PipelineSink {
   std::vector<std::unique_ptr<SpillableStore>> worker_stores_;
 };
 
+struct OocScalarCrossState;
+
 class
     OocCrossJoinProbeSource final  // NOLINT(cppcoreguidelines-special-member-functions):
     : public PipelineSource {
@@ -3061,6 +3303,7 @@ class
   std::mutex parallel_fallback_mu_;
   bool parallel_serial_fallback_{false};
   StagedRowTileBuffer pending_out_;
+  std::unique_ptr<OocScalarCrossState> scalar_state_;
 };
 
 class OocLazyCrossJoinSource final : public PipelineSource {
@@ -3159,6 +3402,7 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   uint64_t cur_right_gidx_{0};
   bool right_cursor_needs_reseek_{false};
   StagedRowTileBuffer pending_out_;
+  std::unique_ptr<OocScalarCrossState> scalar_state_;
 };
 
 struct RecursiveTerms {
@@ -3338,6 +3582,11 @@ struct OocSharedCteState {
   std::vector<SpillSegmentId> spill_segments;
   SpillStore* spill_store{nullptr};
   uint64_t total_rows{0};
+  // Per-column proof (indexed by `schema` slot): 1 iff every consumed value in
+  // the column is proven to be uncollated non-JSON VARCHAR (or NULL) and the
+  // declared schema column is VARCHAR with collation 0. Populated in
+  // OocSharedCteSink::Combine before `published` is release-stored.
+  std::vector<uint8_t> uncollated_varchar_cols;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard;
   std::vector<QueryMemoryGrant::LocalBatchCache> charges;
 };
@@ -3375,6 +3624,7 @@ class OocSharedCteSink final : public PipelineSink {
     std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
     uint64_t rows{0};
     bool spilled{false};
+    std::vector<uint8_t> uncollated_varchar;
   };
 
   Status SpillWorker(PipelineContext* ctx, WorkerBuf* w);
@@ -3398,6 +3648,8 @@ class OocSharedCteSource final : public PipelineSource {
   // Explicitly marks this reader kDone (idempotent with destruction).
   void MarkDone() noexcept;
 
+  [[nodiscard]] bool EmitsUncollatedVarchar(
+      slot_t slot) const noexcept override;
   [[nodiscard]] bool CanReset() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
   Status Reset(PipelineContext* ctx) override { return Open(ctx); }

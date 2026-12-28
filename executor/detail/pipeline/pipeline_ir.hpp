@@ -941,6 +941,10 @@ class DeferredPipelineSource final : public PipelineSource {
   Status Reset(PipelineContext* ctx) override;
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
+  [[nodiscard]] bool EmitsUncollatedVarchar(
+      slot_t slot) const noexcept override {
+    return bound_ != nullptr && bound_->EmitsUncollatedVarchar(slot);
+  }
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
     return bound_ != nullptr && bound_->SupportsParallelPull();
   }

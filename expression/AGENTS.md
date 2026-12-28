@@ -58,30 +58,44 @@ after clearing null-supplying columns via `Column::Projected`.
     `CompileStage`), singleflight slot scheduling (`EnsureCompiledSlot`,
     `TryScheduleAsyncSlot`, `ChargeCompiledHandle`), and LLVM-OFF fallbacks.
   - `jit_core.cpp` — ORC JIT engine, `CompilerPool`, tiered `M5` pass
-    pipelines (Tier A/B/D), `JitCacheRegistry`, stats, and module dumping.
-  - `jit_helpers.cpp` — shared IR/lane/numeric/hash/alias/descriptor helpers
-    (`EmitRegion`, `EmitRegionOp`, `EmitUnarySsa`, `EmitBinarySsa`,
-    `EmitNumericBuiltin`, `EmitLaneLoad`/`EmitLaneNulls`, `EmitAppendPair`,
-    `EmitIsFiniteBits`, `DisjointTags`/`TagDisjointMemOps`, `OpenDescFn`).
-  - `jit_scalar.cpp` — `CodegenBuilder::EmitStage` (scalar, SIMD, packed,
-    reduce, and fused star-join/grouped-agg stage lowering).
-  - `jit_agg.cpp` — grouped-aggregate SoA/record emission (`AggRecordIr`,
-    `AggColumnsIr`, `EmitGroupedAggSoa`, `EmitGroupedAggStage`) and dispatch.
-  - `jit_probe.cpp` — `JitHtProbeStage` (`EmitHtProbeStage`, `EmitHtLookup*`,
-    `HtTupleCommonDesc`, `KeyWriter`) and composite/star-join probe dispatch.
-  - `jit_encoded.cpp` — `JitEncodedStage` and `JitEncodedCodecStage`
-    (FastLanes/Dict/ForBp/Rle codecs, `LookupOrCompileEncodedStage`).
-  - `jit_window_sort.cpp` — `JitWindowStage` (`EmitWindowKernel`,
-    `EvalWindowScanCommon`, outlined `ws.{dbl,daba}.step` bounded DABA helper)
-    and K15 sort/Top-N stage kernels (`SortKeySink`, `EmitSortKey`).
+    pipelines (Tier A/B/D with embedded `.bc` runtime bitcode linking),
+    `JitCacheRegistry`, stats, and module dumping.
+  - `lamb_ssa.{hpp,cpp}` — unified true-SSA IR (`LambSsaProgram`,
+    `LambSsaBuilder`, `VerifyLambSsa`) and orthogonal optimization passes
+    (`OptimizeLambSsa`: lattice folding / `IntRange` overflow elision,
+    dominator-scoped GVN + effect-aware DCE, structured LICM, `A3-3` L1
+    micro-buffer decoupled fusion, `A5-1` AMAC state-machine prep, and
+    error-barrier sinking).
+  - `lamb_ssa_codegen.{hpp,cpp}` — single generic LLVM backend
+    (`EmitLambSsaToLlvm` / `CompileLambSsaProgram`), `!alias.scope`/`!noalias`
+    domain emission, and selective embedded `.bc` linking/inlining (replacing
+    the retired `CodegenBuilder`).
+  - `jit_helpers.cpp` — low-level LLVM IR primitives used by
+    `lamb_ssa_codegen.cpp` (`EmitBitUnpackCode`, `EmitFastLanesCodes`,
+    `DisjointTags`/`TagDisjointMemOps`, `HelperMemoryEffects`, ORC
+    `absoluteSymbols` helper registration).
+  - `jit_runtime_bc.cpp` — hot-path runtime helpers (`TinylambBc*`:
+    `ExactF64Sum`, `Hash*`, `StringSlice` compare/CI, `CompiledInPhysicalView`,
+    `Dec64MulDiv`) compiled to LLVM bitcode (`.bc`) at build time and inlined
+    into non-Tier-D JIT modules (`A7-2`; verified 0 residual calls at G5).
+  - `jit_scalar.cpp` — LambSSA lowerers for scalar, SIMD, packed-selection,
+    ungrouped reduce, and fused star-join/grouped-agg stages.
+  - `jit_agg.cpp` — LambSSA grouped-aggregate SoA/record lowerers and dispatch.
+  - `jit_probe.cpp` — `JitHtProbeStage` LambSSA probe/build lowerers across all
+    15 hash-join layouts and composite/star-join probe dispatch.
+  - `jit_encoded.cpp` — `JitEncodedStage` and `JitEncodedCodecStage` LambSSA
+    lowerers (FastLanes/Dict/ForBp/Rle codecs, `LookupOrCompileEncodedStage`).
+  - `jit_window_sort.cpp` — `JitWindowStage` LambSSA lowerers (17 window
+    kernels + outlined bounded DABA helper) and K15 sort/Top-N stage kernels.
   **Canonical JIT scope (Q7=A, `docs/ir/77-optimization-rules.md`)**:
   per-operator and query-shape-specific JIT kernels are **prohibited**; all JIT
   compilation converges on a **single unified `StageProgram` (18 first-class op
-  families, `PhysType`, `TileView`) → single lane-width-parameterized
-  `EmitRegion<W>`** (`W ∈ {1, 2, 4, 8, 16, 32, 64}`), paired with the
+  families, `PhysType`, `TileView`) → unified `LambSSA` IR (`OptimizeLambSsa`)
+  → single generic `EmitLambSsaToLlvm` backend**, paired with the
   vectorized C++ `Tier C0` executor over the same `StageProgram` (serving
   LLVM-OFF, short-lived OLTP, `replay`, and async tier-up wait; the legacy
-  `BytecodeProgram` stack VM was retired and deleted in W2.3).
+  `BytecodeProgram` stack VM was retired and deleted in W2.3, and the legacy
+  `CodegenBuilder` was deleted after LambSSA unification).
   Standalone `JitProbe` / `EmitProbe` / `EmitProbeBatch` LLVM codegen is
   **deleted** (replaced in Phase 1 by zero-LLVM `Tier C0` AOT C++
   `ProbeFlatAoS16Batch` over `FlatAoS16Slot` in `state_ir.hpp`, replacing
@@ -117,33 +131,17 @@ after clearing null-supplying columns via `Column::Projected`.
   `JitBranchlessProgram` / `BranchlessCache` / `TINYLAMB_DISABLE_FAST_COMPOSE`
   are already retired, and `JitBatchKernel` in `jit_batch.hpp` is a thin C++
   control loop with no LLVM codegen.
-  - **`EmitRegion` walker & `RegionValueEnv` (P1-1 / L-P1-4)**:
-    `CodegenBuilder::EmitRegion(width, …, stage, op_begin, op_end, …,
-    RegionHooks)` emits one `[op_begin, op_end)` slice of a `StageProgram` as a
-    loop of `width`-lane groups over a shared `RegionValueEnv` carrying
-    `width`, `lane`, `row`, `state`, `keys`, `key_null_mask`, `hash`,
-    `group_ptr`, `gid`, `row_for_src`, `cont_bb`, and `bail_bb`.
-    `EmitRegionOp` is its only (exhaustive) op switch, and an emitter supplies
-    physical access through `RegionHooks` (with `NoRegionBegin` /
-    `NoRegionOp` / `DefaultRegionEnd` defaults) covering `read` (`kDecode` /
-    `kScanCol`), `filter`, `project`, `key_pack`, `key_norm`, `hash`,
-    `ht_probe`, `ht_upsert_hit`, `ht_insert_build`, `topn_fence`, `agg_update`,
-    `agg_finalize`, `out_store`, and `barrier`. Every loop goes through `EmitLoopRegion(width, …)`,
-    `EmitTiledLoopRegion` (tiles of a planned region) or
-    `EmitWord64LoopRegion` (one NULL word per step) — never hand-write a loop or
-    a separate scalar tail: call the same body with `width == 1`. Lane helpers
-    take their integer, mask, and constant types from the operands (`LaneC`,
-    `LaneB`, `LaneTy`, `EmitUnarySsa`, `EmitBinarySsa`, `EmitNumericBuiltin`,
-    `InViewIr`), so scalar `evaluate` and SIMD `eval_vec` share one definition
-    of SQL semantics. Also shared: `EmitLaneLoad` / `EmitLaneNulls` (bitmap bits
-    of a lane group), `EmitAppendRows` / `EmitAppendPair` (compaction),
-    `EmitFastLanesCodes` / `EmitFrameLanes` (codecs), `DisjointTags` /
-    `TagDisjointMemOps` (the only builder of `!alias.scope` domains),
-    `OpenDescFn` + `DescField(&Desc::member)` (descriptor kernels; no
-    hand-written offsets), `AggRecordIr` / `AggColumnsIr` (grouped aggregation),
-    and `SortKeySink` / `EmitSortKey` (sort keys). A row-invariant filter must
-    branch around its loop instead of masking it: LLVM unswitches the mask into
-    an empty counted loop, which the G5 gate reports as `dead_loops`.
+  - **Unified `LambSSA` IR & single LLVM backend**:
+    Every JIT emitter builds a verified `LambSsaProgram` via `LambSsaBuilder`,
+    runs `OptimizeLambSsa` (lattice fold / `IntRange` overflow check elision,
+    GVN + effect-aware DCE, structured LICM, L1 micro-buffer decoupled fusion,
+    AMAC state-machine prep, and error-barrier sinking), and lowers through the
+    single generic `EmitLambSsaToLlvm` / `CompileLambSsaProgram` backend in
+    `lamb_ssa_codegen.cpp` (with embedded `.bc` runtime helper inlining from
+    `jit_runtime_bc.cpp`, `!alias.scope`/`!noalias` domains, descriptor field
+    offsets, and zero `inttoptr`). A row-invariant filter must branch around
+    its loop instead of masking it: LLVM unswitches the mask into an empty
+    counted loop, which the G5 gate reports as `dead_loops`.
   - **L5a tiles**: `PlanStageRegions` sizes each region from the row width of
     its own frames (distinct input columns plus output roots;
     `StagePlanOptions::bytes_per_row` overrides) against half of L2, or half of
@@ -306,11 +304,13 @@ after clearing null-supplying columns via `Column::Projected`.
 ## Rules for new operators
 
 AST first (`Expression::Evaluate` is the semantic reference), then the
-canonical `StageProgram` / `Tier C0` path, then `EmitRegion<W>` in `jit.cpp`
-(general `StageProgram` ops only — never a standalone per-operator or
+canonical `StageProgram` / `Tier C0` path, then `LambSSA` lowering into
+`EmitLambSsaToLlvm` (`expression/lamb_ssa.{hpp,cpp}`, `lamb_ssa_codegen.cpp` —
+general `StageProgram` ops only, never a standalone per-operator or
 query-shape JIT kernel; keep AVX2/NEON symmetry and 4-way parity across AST /
-`Tier C0` / `Tier D` / `Tier A-B`). Run `differential_test`, `stage_opt_test`,
-`scalar_utils_test`, `jit_test`, `rewrite_test`, `expression_test`,
-`function_call_test` (and `executor/data_chunk_test.cpp` for `DataChunk` /
-`SelectionVector` / `ZoneMap`), plus `scripts/check_wiring.py --strict-stale`
-and (for JIT edits) `scripts/check_jit_ir_gate.py`.
+`Tier C0` / `Tier D` / `Tier A-B`). Run `differential_test`, `lamb_ssa_test`,
+`stage_opt_test`, `scalar_utils_test`, `jit_test`, `rewrite_test`,
+`expression_test`, `function_call_test` (and `executor/data_chunk_test.cpp` for
+`DataChunk` / `SelectionVector` / `ZoneMap`), plus
+`scripts/check_wiring.py --strict-stale` and (for JIT edits)
+`scripts/check_jit_ir_gate.py`.

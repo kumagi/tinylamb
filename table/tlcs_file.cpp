@@ -4176,7 +4176,7 @@ std::optional<TlcsFile::ForBpSliceView> TlcsFile::PinnedForBpBlock::SliceAt(
     };
   }
   if (encoding_ == Enc::kPaxNativeNumeric) {
-    const auto pv = FindPaxPackedView(raw_, row);
+    const auto pv = pax_index_.Find(row);
     if (!pv.has_value() || !pv->dictionary.empty() || !pv->runs.empty() ||
         row < pv->start_row || pv->bits == 0U ||
         (pv->bits == 64U && !pv->fastlanes && pv->base == 0) ||
@@ -4328,7 +4328,15 @@ StatusOr<std::optional<TlcsFile::PinnedForBpBlock>> TlcsFile::TryPinBlockForBp(
     pin.bp_stride_ = stride;
     pin.bp_full_tiles_ = ft;
   } else if (m.encoding == Enc::kPaxNativeNumeric) {
-    const auto pv = FindPaxPackedView(pin.raw_, 0);
+    bool oom = false;
+    if (!BuildPaxPackedIndex(pin.raw_, &pin.pax_index_, &oom)) {
+      if (oom) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "out of memory indexing tlcs pax forbp block");
+      }
+      return Corrupt("tlcs corrupt pax forbp block");
+    }
+    const auto pv = pin.pax_index_.Find(0);
     if (!pv.has_value()) {
       return Corrupt("tlcs corrupt pax forbp block");
     }
@@ -6136,10 +6144,10 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
     CopyBlockStats(entry.blocks[block_idx], &m);
   }
 
+  const bool entry_pinned =
+      entry.backing_mmap != nullptr && entry.backing_mmap->IsValid();
   const MmapPtr pin =
-      entry.backing_mmap != nullptr && entry.backing_mmap->IsValid()
-          ? entry.backing_mmap
-          : Helper::EnsureResidentMmap(this);
+      entry_pinned ? entry.backing_mmap : Helper::EnsureResidentMmap(this);
   const bool um = (pin != nullptr && pin->IsValid());
   const auto info =
       InspectBlockLayout(m, bm.row_count, um, entry.dictionary.active);
@@ -6161,6 +6169,11 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
                             nullptr, nullptr, &alt_n, &alt_a)
            .ok()) {
     return false;
+  }
+  if (!entry_pinned) {
+    // Only expose zero-copy PAX slices when entry.backing_mmap pins them for
+    // the full scan lifetime (prevents unpinned-pointer reuse/ABA in caches).
+    lazy->block.pax_native_bytes = {};
   }
   if (m.encoding == Enc::kNarrowDict &&
       dict_kinds_[col] == TlcsDictKind::kCompleteNarrow) {

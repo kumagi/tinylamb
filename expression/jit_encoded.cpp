@@ -1858,32 +1858,74 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
       const SsaValueId begin = cf.extra[0];
       const SsaValueId end = cf.extra[1];
       const SsaValueId out = cf.extra[2];
-      auto sel_if = cf.b.BeginIf("ec.sel", cf.b.IsNotNullPtr(cf.sel));
-      cf.b.Return(emit_rows(cf, scalar_shape, begin, end, out, cf.b.ConstI64(0),
-                            /*with_sel=*/true,
-                            /*in_place=*/!conj_helper_ids.empty(),
-                            conjuncts[ci], "ec.sl", extra)
-                      .first);
-      cf.b.BeginElse(sel_if);
-      if (ci == 0U && is_order_simd_ok(cf.order)) {
-        int64_t clo = 0;
-        int64_t chi = 0;
-        const SsaLaneShape cnarrow = pick_narrow(cf.order, &clo, &chi);
-        const auto [tail, at] =
-            emit_simd_range(cf, begin, end, out, conjuncts[0], cnarrow, clo,
-                            chi, UINT32_MAX, "ec", extra);
-        cf.b.Return(emit_rows(cf, scalar_shape, tail, end, at.first,
-                              cf.b.ConstI64(0), false, false, conjuncts[0],
-                              "ec.dl", extra)
-                        .first);
+      const bool conj_in_place = !conj_helper_ids.empty();
+      const bool conj_all_const =
+          std::ranges::all_of(cf.order, [&](uint32_t id) {
+            const auto& ins = program.code[id];
+            return ins.kind != LK::kInput ||
+                   read_specs[ins.lhs].kind == EK::kConst;
+          });
+      if (conj_all_const) {
+        // Row-invariant conjunct: evaluate once outside any loop so constant
+        // FALSE returns `out` in O(1) without leaving an empty counted loop.
+        vector<SsaLaneVal> cin(read_specs.size());
+        for (size_t c = 0; c < read_specs.size(); ++c) {
+          if (cf.needed[c]) {
+            cin[c] = read_col(cf, scalar_shape, c, cf.b.ConstI64(0), false,
+                              kInvalidSsaValue);
+          }
+        }
+        vector<SsaLaneVal> cvals;
+        const SsaValueId cerr = EmitLambScalarToSsa(
+            cf.b, program, opt, cf.order, scalar_shape, cin, cf.lit, &cvals);
+        emit_bail(cf, cerr);
+        SsaValueId ckeep = passes(cf.b, cvals[conjuncts[ci]]);
+        for (const uint32_t er : extra) {
+          ckeep = cf.b.And(ckeep, passes(cf.b, cvals[er]));
+        }
+        auto ck_if = cf.b.BeginIf("ec.ck", ckeep);
+        const SsaValueId n_rows = cf.b.Sub(end, begin);
+        auto copy_lp = cf.b.BeginLoop(SsaRegionKind::kLoopVec, "ec.cp", begin,
+                                      end, std::array{out}, 1);
+        const SsaValueId row =
+            conj_in_place ? cf.b.LoadAt(cf.rows, copy_lp.iv, SsaType::U32(), 4)
+                          : cf.b.Trunc(copy_lp.iv, SsaType::U32());
+        cf.b.StoreAt(cf.rows, copy_lp.carried[0], row, 4);
+        const SsaValueId nxt_out =
+            cf.b.Add(copy_lp.carried[0], cf.b.ConstI64(1), SsaCheckMode::kNuw);
+        (void)cf.b.EndLoop(copy_lp, std::array{nxt_out});
+        cf.b.Return(cf.b.Add(out, n_rows, SsaCheckMode::kNuw));
+        cf.b.BeginElse(ck_if);
+        cf.b.Return(out);
+        cf.b.EndIf(ck_if);
       } else {
-        cf.b.Return(emit_rows(cf, scalar_shape, begin, end, out,
-                              cf.b.ConstI64(0), false,
-                              /*in_place=*/!conj_helper_ids.empty(),
-                              conjuncts[ci], "ec.dl", extra)
-                        .first);
+        auto sel_if = cf.b.BeginIf("ec.sel", cf.b.IsNotNullPtr(cf.sel));
+        cf.b.Return(
+            emit_rows(cf, scalar_shape, begin, end, out, cf.b.ConstI64(0),
+                      /*with_sel=*/true,
+                      /*in_place=*/conj_in_place, conjuncts[ci], "ec.sl", extra)
+                .first);
+        cf.b.BeginElse(sel_if);
+        if (ci == 0U && is_order_simd_ok(cf.order)) {
+          int64_t clo = 0;
+          int64_t chi = 0;
+          const SsaLaneShape cnarrow = pick_narrow(cf.order, &clo, &chi);
+          const auto [tail, at] =
+              emit_simd_range(cf, begin, end, out, conjuncts[0], cnarrow, clo,
+                              chi, UINT32_MAX, "ec", extra);
+          cf.b.Return(emit_rows(cf, scalar_shape, tail, end, at.first,
+                                cf.b.ConstI64(0), false, false, conjuncts[0],
+                                "ec.dl", extra)
+                          .first);
+        } else {
+          cf.b.Return(emit_rows(cf, scalar_shape, begin, end, out,
+                                cf.b.ConstI64(0), false,
+                                /*in_place=*/conj_in_place, conjuncts[ci],
+                                "ec.dl", extra)
+                          .first);
+        }
+        cf.b.EndIf(sel_if);
       }
-      cf.b.EndIf(sel_if);
       const auto hid = static_cast<uint32_t>(pending_helpers.size());
       pending_helpers.push_back(std::move(cf.b).Finish());
       conj_helper_ids.push_back(hid);

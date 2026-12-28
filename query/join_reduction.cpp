@@ -1072,40 +1072,79 @@ bool LiftArraySubqueries(Stmt* select, Txn& ctx) {
   };
   return walk(walk, select, {});
 }
-bool RewriteDistributeJoinOverUnionAll(Stmt* st, Txn& ctx) {
+bool IsSafeConstBranchExpr(const Expr& e) {
+  if (!e || HasCplx(e) || !e->TouchedColumns().empty()) {
+    return false;
+  }
+  const EffectSummary eff = SummarizeEffects(e);
+  return eff.SafeToDuplicateOrDrop() && !eff.has_param_slot && !eff.has_query &&
+         !eff.has_aggregate && !eff.has_window && !eff.has_lambda;
+}
+
+bool RewriteDistributeJoinOverUnionAllImpl(Stmt* st, const StrSet& active_ctes,
+                                           Txn& ctx) {
   if (st == nullptr) {
     return false;
   }
   bool ch = false;
+  StrSet body_ctes = active_ctes;
   for (const Str& wn : st->WithQueryOrder()) {
-    if (auto it = st->WithQueries().find(wn); it != st->WithQueries().end()) {
-      ch |= RewriteDistributeJoinOverUnionAll(it->second.get(), ctx);
+    if (st->IsRecursiveWith(wn)) {
+      body_ctes.insert(Low(wn));
     }
+    if (auto it = st->WithQueries().find(wn); it != st->WithQueries().end()) {
+      ch |= RewriteDistributeJoinOverUnionAllImpl(it->second.get(), body_ctes,
+                                                  ctx);
+    }
+    body_ctes.insert(Low(wn));
   }
   for (const auto& br : st->UnionAll()) {
-    ch |= RewriteDistributeJoinOverUnionAll(br.get(), ctx);
+    ch |= RewriteDistributeJoinOverUnionAllImpl(br.get(), body_ctes, ctx);
   }
   for (const auto& s : st->Sources()) {
-    ch |= RewriteDistributeJoinOverUnionAll(s.query.get(), ctx);
+    ch |= RewriteDistributeJoinOverUnionAllImpl(s.query.get(), body_ctes, ctx);
   }
   const auto& srcs = st->Sources();
   const auto& sl = st->SelectList();
-  if (srcs.size() < 2 || !NoGroupOrLimit(*st) || !st->OrderBy().empty() ||
-      IsSetOp(*st) || st->AsStruct() || st->ForUpdate() || sl.empty() ||
-      HasCplx(st->WhereClause())) {
+  const auto& gb = st->GroupBy();
+  const auto has_bad_op = [](const Expr& e) {
+    return AnyExpressionNode(e, [](const Expr& n) {
+      return WinOrQ(n) || n->Type() == TT::kLambdaExp;
+    });
+  };
+  const auto has_cplx_or_lambda = [](const Expr& e) {
+    return AnyExpressionNode(e, [](const Expr& n) {
+      return Cplx(n) || n->Type() == TT::kLambdaExp;
+    });
+  };
+  if (srcs.size() < 2 || st->Having() || st->Qualify() || st->HasLimit() ||
+      st->Offset() != 0 || st->WithTies() || !st->OrderBy().empty() ||
+      IsSetOp(*st) || st->AsStruct() || st->ForUpdate() || st->IsGroupAll() ||
+      st->IsGroupByAll() || st->HasDistinctOn() || sl.empty() ||
+      has_cplx_or_lambda(st->WhereClause()) ||
+      rg::any_of(st->GroupByOrdinals(), [](size_t o) { return o != 0; }) ||
+      rg::any_of(gb,
+                 [&](const Expr& g) { return !g || has_cplx_or_lambda(g); })) {
     return ch;
   }
+  bool has_agg = false;
   for (const auto& it : sl) {
-    if (!it.expression || HasCplx(it.expression) ||
-        IsStarColumn(it.expression)) {
+    if (!it.expression || it.star_modifiers != nullptr ||
+        IsStarColumn(it.expression) || has_bad_op(it.expression)) {
       return ch;
     }
+    has_agg |= rd::ContainsAggregate(it.expression);
   }
+  bool has_join_or_where = st->WhereClause() != nullptr;
   for (const Src& s : srcs) {
-    if (!IsInner(s.join_type) || s.unnest || s.sample ||
-        !s.using_columns.empty() || HasCplx(s.join_condition)) {
+    if (!IsInner(s.join_type) || !IsPlainSlot(s) || !s.nested_sources.empty() ||
+        has_cplx_or_lambda(s.join_condition)) {
       return ch;
     }
+    has_join_or_where |= s.join_condition != nullptr;
+  }
+  if ((!gb.empty() || has_agg) && !has_join_or_where) {
+    return ch;
   }
   vector<const Stmt*> branches;
   size_t ui = 0;
@@ -1119,122 +1158,454 @@ bool RewriteDistributeJoinOverUnionAll(Stmt* st, Txn& ctx) {
       !BuildOutIdx(*branches[0], true, &umap)) {
     return ch;
   }
+  struct TypeSig {
+    VT type{VT::kNull};
+    bool is_unsigned{false};
+    bool is_vector{false};
+    uint8_t collation{0};
+    bool operator==(const TypeSig&) const noexcept = default;
+  };
+  struct BranchSrc {
+    Src orig;
+    Str eff;
+    Str fresh_alias;
+    std::shared_ptr<Table> tbl;
+  };
+  struct BranchCol {
+    bool is_col{false};
+    size_t src_idx{0};
+    Str col_name;
+    Expr const_expr;
+    bool is_null_const{false};
+    optional<TypeSig> sig;
+  };
   struct BInfo {
-    Str table, alias;
-    vector<Str> cols;
+    vector<BranchSrc> bsrcs;
+    vector<BranchCol> cols;
     Expr where;
   };
+  const size_t ncols = umap.size();
+  vector<bool> has_const_col(ncols, false);
   vector<BInfo> binfos;
-  for (const Stmt* br : branches) {
-    if (br->Sources().size() != 1 || !NoGroupOrLimit(*br) ||
-        !br->WithQueries().empty() || br->Distinct() ||
+  binfos.reserve(branches.size());
+  for (size_t bi = 0; bi < branches.size(); ++bi) {
+    const Stmt* br = branches[bi];
+    if (br->Sources().empty() || br->Sources().size() > 4 ||
+        !NoGroupOrLimit(*br) || !br->WithQueries().empty() || br->Distinct() ||
+        br->HasDistinctOn() || br->IsGroupAll() || br->IsGroupByAll() ||
+        br->WithTies() || br->AsStruct() || br->ForUpdate() ||
         !br->OrderBy().empty() || HasCplx(br->WhereClause()) ||
-        br->SelectList().size() != umap.size()) {
+        br->SelectList().size() != ncols) {
       return ch;
     }
-    const Src& bs = br->Sources()[0];
-    if (bs.query || bs.unnest || bs.sample || bs.table.empty()) {
-      return ch;
-    }
-    auto tbl = ctx.GetTable(bs.table);
-    if (!tbl.HasValue()) {
-      return ch;
-    }
-    BInfo inf{.table = bs.table,
-              .alias = SourceEffectiveName(bs),
-              .cols = {},
-              .where = br->WhereClause()};
-    for (const auto& it : br->SelectList()) {
-      if (!IsCol(it.expression)) {
+    BInfo inf;
+    inf.bsrcs.reserve(br->Sources().size());
+    StrSet br_effs;
+    for (size_t si = 0; si < br->Sources().size(); ++si) {
+      const Src& bs = br->Sources()[si];
+      if (bs.query || !IsPlainSlot(bs) || !bs.nested_sources.empty() ||
+          bs.table.empty() || body_ctes.contains(Low(bs.table)) ||
+          (si == 0 && bs.join_condition) || HasCplx(bs.join_condition)) {
         return ch;
       }
-      const auto& cn = Col(it.expression);
-      if (BadName(cn.name) || !QualOk(cn.schema, inf.alias, inf.table) ||
-          tbl.Value()->GetSchema().Offset({"", cn.name}) < 0) {
+      auto tbl = ctx.GetTable(bs.table);
+      if (!tbl.HasValue()) {
         return ch;
       }
-      inf.cols.push_back(cn.name);
+      Str eff = SourceEffectiveName(bs);
+      if (eff.empty() || !br_effs.insert(Low(eff)).second) {
+        return ch;
+      }
+      inf.bsrcs.push_back(BranchSrc{
+          .orig = bs,
+          .eff = std::move(eff),
+          .fresh_alias = "__du_b" + to_string(bi) + "_" + to_string(si),
+          .tbl = tbl.MoveValue()});
+    }
+    const auto resolve_br_col =
+        [&](const CN& cn) -> optional<std::pair<size_t, const Column*>> {
+      if (BadName(cn.name)) {
+        return nullopt;
+      }
+      if (!cn.schema.empty()) {
+        for (size_t si = 0; si < inf.bsrcs.size(); ++si) {
+          if (IdEq(cn.schema, inf.bsrcs[si].eff)) {
+            const Schema& sc = inf.bsrcs[si].tbl->GetSchema();
+            const int off = sc.Offset({"", cn.name});
+            return off >= 0 ? optional(std::pair{
+                                  si, &sc.GetColumn(static_cast<size_t>(off))})
+                            : nullopt;
+          }
+        }
+        return nullopt;
+      }
+      optional<std::pair<size_t, const Column*>> hit;
+      for (size_t si = 0; si < inf.bsrcs.size(); ++si) {
+        const Schema& sc = inf.bsrcs[si].tbl->GetSchema();
+        const int off = sc.Offset({"", cn.name});
+        if (off >= 0) {
+          if (hit.has_value()) {
+            return nullopt;
+          }
+          hit = {si, &sc.GetColumn(static_cast<size_t>(off))};
+        }
+      }
+      return hit;
+    };
+    bool br_ok = true;
+    auto rw_br = [&](const Expr& e) {
+      return MapExpression(e, Always, [&](const Expr& n) {
+        if (!IsCol(n) || Col(n).name == "*") {
+          return n;
+        }
+        auto hit = resolve_br_col(Col(n));
+        if (!hit) {
+          br_ok = false;
+          return n;
+        }
+        return ColExp(inf.bsrcs[hit->first].fresh_alias,
+                      hit->second->Name().name);
+      });
+    };
+    for (BranchSrc& bsrc : inf.bsrcs) {
+      if (bsrc.orig.join_condition) {
+        bsrc.orig.join_condition = rw_br(bsrc.orig.join_condition);
+      }
+    }
+    if (br->WhereClause()) {
+      inf.where = rw_br(br->WhereClause());
+    }
+    if (!br_ok) {
+      return ch;
+    }
+    inf.cols.reserve(ncols);
+    for (size_t ci = 0; ci < ncols; ++ci) {
+      const Expr& e = br->SelectList()[ci].expression;
+      if (IsCol(e)) {
+        auto hit = resolve_br_col(Col(e));
+        if (!hit) {
+          return ch;
+        }
+        const Column& col = *hit->second;
+        optional<TypeSig> sig;
+        if (!col.IsBool() &&
+            !In(col.Type(), VT::kNull, VT::kArray, VT::kStruct)) {
+          sig = TypeSig{.type = col.Type(),
+                        .is_unsigned = col.IsUnsigned(),
+                        .is_vector = col.IsVector(),
+                        .collation = col.Type() == VT::kVarChar
+                                         ? col.GetCollation()
+                                         : uint8_t{0}};
+        }
+        BranchCol bc;
+        bc.is_col = true;
+        bc.src_idx = hit->first;
+        bc.col_name = col.Name().name;
+        bc.sig = sig;
+        inf.cols.push_back(std::move(bc));
+      } else if (IsSafeConstBranchExpr(e)) {
+        BranchCol bc;
+        bc.const_expr = e;
+        if (IsNonParamConstant(e)) {
+          const Value& v = Val(e);
+          if (v.IsNull()) {
+            bc.is_null_const = true;
+          } else if (!v.IsJson() &&
+                     !In(v.type, VT::kNull, VT::kArray, VT::kStruct)) {
+            bc.sig = TypeSig{.type = v.type,
+                             .is_unsigned = v.IsUnsigned(),
+                             .is_vector = v.IsVector(),
+                             .collation = v.type == VT::kVarChar ? v.Collation()
+                                                                 : uint8_t{0}};
+          }
+        }
+        has_const_col[ci] = true;
+        inf.cols.push_back(std::move(bc));
+      } else {
+        return ch;
+      }
     }
     binfos.push_back(std::move(inf));
   }
-  StrSet other_cols, used;
+  // A constant-bearing UNION ALL column may only be substituted into WHERE/ON
+  // when every non-NULL branch has an identical exact scalar type/collation so
+  // skipping the UNION ALL widening boundary cannot alter predicate semantics.
+  vector<bool> const_col_pred_ok(ncols, true);
+  for (size_t ci = 0; ci < ncols; ++ci) {
+    if (!has_const_col[ci]) {
+      continue;
+    }
+    optional<TypeSig> common;
+    bool match = true;
+    for (const BInfo& inf : binfos) {
+      const BranchCol& bc = inf.cols[ci];
+      if (!bc.is_col && bc.is_null_const) {
+        continue;
+      }
+      if (!bc.sig.has_value()) {
+        match = false;
+        break;
+      }
+      if (!common.has_value()) {
+        common = bc.sig;
+      } else if (*common != *bc.sig) {
+        match = false;
+        break;
+      }
+    }
+    const_col_pred_ok[ci] = match;
+  }
+  struct OuterSrc {
+    Str eff;
+    bool schema_known{false};
+    std::unordered_map<Str, Str> cols;  // lower -> canonical
+  };
+  const Str& u_alias = srcs[ui].alias;
+  StrSet used{Low(u_alias)};
+  vector<OuterSrc> outer_srcs(srcs.size());
+  bool all_outer_known = true;
   for (size_t i = 0; i < srcs.size(); ++i) {
     AddSrcNames(srcs[i], &used);
     if (i == ui) {
       continue;
     }
-    if (!srcs[i].query && !srcs[i].table.empty()) {
+    Str eff = SourceEffectiveName(srcs[i]);
+    if (eff.empty() || IdEq(eff, u_alias)) {
+      return ch;
+    }
+    for (size_t prev = 0; prev < i; ++prev) {
+      if (prev != ui && IdEq(eff, outer_srcs[prev].eff)) {
+        return ch;
+      }
+    }
+    OuterSrc os;
+    os.eff = std::move(eff);
+    if (!srcs[i].query && !srcs[i].table.empty() &&
+        !body_ctes.contains(Low(srcs[i].table))) {
       if (auto ot = ctx.GetTable(srcs[i].table); ot.HasValue()) {
-        AddColsLower(ot.Value()->GetSchema(), &other_cols);
+        os.schema_known = true;
+        const Schema& sc = ot.Value()->GetSchema();
+        for (size_t c = 0; c < sc.ColumnCount(); ++c) {
+          const Str& nm = sc.GetColumn(c).Name().name;
+          os.cols.emplace(Low(nm), nm);
+        }
       }
     } else if (srcs[i].query) {
+      os.schema_known = true;
       for (const auto& it : srcs[i].query->SelectList()) {
         if (Str nm = OutName(it); !BadName(nm)) {
-          other_cols.insert(Low(nm));
+          os.cols.emplace(Low(nm), nm);
+        } else {
+          os.schema_known = false;
+          break;
         }
       }
     }
+    all_outer_known &= os.schema_known;
+    outer_srcs[i] = std::move(os);
   }
   if (used.contains("__du_union")) {
     return ch;
   }
-  for (size_t bi = 0; bi < binfos.size(); ++bi) {
-    if (used.contains("__du_b" + to_string(bi))) {
-      return ch;
+  for (const BInfo& inf : binfos) {
+    for (const BranchSrc& bsrc : inf.bsrcs) {
+      if (used.contains(Low(bsrc.fresh_alias))) {
+        return ch;
+      }
     }
   }
-  const Str& u_alias = srcs[ui].alias;
+  struct ResolvedOuter {
+    bool is_union{false};
+    size_t idx{0};
+    Str src_eff;
+    Str col_name;
+  };
+  const auto resolve_outer = [&](const CN& cn) -> optional<ResolvedOuter> {
+    if (BadName(cn.name)) {
+      return nullopt;
+    }
+    const Str nl = Low(cn.name);
+    if (!cn.schema.empty()) {
+      if (IdEq(cn.schema, u_alias)) {
+        auto it = umap.find(nl);
+        return it != umap.end() ? optional(ResolvedOuter{.is_union = true,
+                                                         .idx = it->second})
+                                : nullopt;
+      }
+      for (size_t i = 0; i < srcs.size(); ++i) {
+        if (i == ui || !IdEq(cn.schema, outer_srcs[i].eff)) {
+          continue;
+        }
+        if (!outer_srcs[i].schema_known) {
+          return ResolvedOuter{.is_union = false,
+                               .src_eff = outer_srcs[i].eff,
+                               .col_name = cn.name};
+        }
+        auto it = outer_srcs[i].cols.find(nl);
+        return it != outer_srcs[i].cols.end()
+                   ? optional(ResolvedOuter{.is_union = false,
+                                            .src_eff = outer_srcs[i].eff,
+                                            .col_name = it->second})
+                   : nullopt;
+      }
+      return nullopt;
+    }
+    if (!all_outer_known) {
+      return nullopt;
+    }
+    optional<ResolvedOuter> hit;
+    if (auto it = umap.find(nl); it != umap.end()) {
+      hit = ResolvedOuter{.is_union = true, .idx = it->second};
+    }
+    for (size_t i = 0; i < srcs.size(); ++i) {
+      if (i == ui) {
+        continue;
+      }
+      if (auto it = outer_srcs[i].cols.find(nl);
+          it != outer_srcs[i].cols.end()) {
+        if (hit.has_value()) {
+          return nullopt;
+        }
+        hit = ResolvedOuter{.is_union = false,
+                            .src_eff = outer_srcs[i].eff,
+                            .col_name = it->second};
+      }
+    }
+    return hit;
+  };
+  StrSet shadow_aliases;
+  for (const auto& it : sl) {
+    if (!it.name.empty() &&
+        !(IsCol(it.expression) && IdEq(Col(it.expression).name, it.name))) {
+      shadow_aliases.insert(Low(it.name));
+    }
+  }
+  struct ProjItem {
+    bool is_union{false};
+    size_t idx{0};
+    Str src_eff;
+    Str col_name;
+    Str alias;
+  };
+  vector<ProjItem> proj_items;
+  StrIdx proj_idx;
+  const auto intern_proj = [&](const ResolvedOuter& ro) -> const Str& {
+    Str key = ro.is_union ? ("u:" + to_string(ro.idx))
+                          : ("s:" + Low(ro.src_eff) + "." + Low(ro.col_name));
+    auto [it, inserted] = proj_idx.emplace(std::move(key), proj_items.size());
+    if (inserted) {
+      proj_items.push_back(ProjItem{.is_union = ro.is_union,
+                                    .idx = ro.idx,
+                                    .src_eff = ro.src_eff,
+                                    .col_name = ro.col_name,
+                                    .alias = "__du_c" + to_string(it->second)});
+    }
+    return proj_items[it->second].alias;
+  };
   bool ok = true;
+  const auto rw_outer = [&](const Expr& expr, bool check_shadow) {
+    return MapExpression(expr, Always, [&](const Expr& n) {
+      if (!IsCol(n) || Col(n).name == "*") {
+        return n;
+      }
+      if (check_shadow && Col(n).schema.empty() &&
+          shadow_aliases.contains(Low(Col(n).name))) {
+        ok = false;
+        return n;
+      }
+      auto hit = resolve_outer(Col(n));
+      if (!hit) {
+        ok = false;
+        return n;
+      }
+      return ColExp("__du_union", intern_proj(*hit));
+    });
+  };
+  vector<NE> osel;
+  osel.reserve(sl.size());
+  for (const auto& it : sl) {
+    Str out_nm = !it.name.empty() ? it.name : OutName(it);
+    osel.emplace_back(std::move(out_nm), rw_outer(it.expression, false));
+  }
+  ExprVec ogb;
+  ogb.reserve(gb.size());
+  for (const Expr& g : gb) {
+    ogb.push_back(rw_outer(g, true));
+  }
+  if (!ok) {
+    return ch;
+  }
+  const auto branch_expr_for = [](const BInfo& inf, size_t ci) -> Expr {
+    const BranchCol& bc = inf.cols[ci];
+    return bc.is_col ? ColExp(inf.bsrcs[bc.src_idx].fresh_alias, bc.col_name)
+                     : bc.const_expr;
+  };
   vector<StmtPtr> built;
+  built.reserve(binfos.size());
   for (size_t bi = 0; bi < binfos.size(); ++bi) {
     const BInfo& inf = binfos[bi];
-    const Str ba = "__du_b" + to_string(bi);
-    auto rw = [&](const Expr& expr) {
+    auto rw_pred = [&](const Expr& expr) {
       return MapExpression(expr, Always, [&](const Expr& n) {
-        if (!IsCol(n)) {
+        if (!IsCol(n) || Col(n).name == "*") {
           return n;
         }
-        bool is_u = IdEq(Col(n).schema, u_alias);
-        if (!is_u && !Col(n).schema.empty()) {
+        auto hit = resolve_outer(Col(n));
+        if (!hit) {
+          ok = false;
           return n;
         }
-        Str nl = Low(Col(n).name);
-        auto it = umap.find(nl);
-        if (it == umap.end() || (!is_u && other_cols.contains(nl))) {
-          if (is_u || it != umap.end()) {
+        if (hit->is_union) {
+          if (has_const_col[hit->idx] && !const_col_pred_ok[hit->idx]) {
             ok = false;
+            return n;
           }
-          return n;
+          return branch_expr_for(inf, hit->idx);
         }
-        return ColExp(ba, inf.cols[it->second]);
+        return ColExp(hit->src_eff, hit->col_name);
       });
     };
     vector<NE> bsel;
-    for (size_t si = 0; si < sl.size(); ++si) {
-      Str al = OutName(sl[si]);
-      bsel.emplace_back(al.empty() ? "__du_c" + to_string(si) : std::move(al),
-                        rw(sl[si].expression));
+    if (proj_items.empty()) {
+      bsel.emplace_back("__du_c0", ConstantValueExp(Value(int64_t{1})));
+    } else {
+      bsel.reserve(proj_items.size());
+      for (const ProjItem& pi : proj_items) {
+        bsel.emplace_back(pi.alias, pi.is_union
+                                        ? branch_expr_for(inf, pi.idx)
+                                        : ColExp(pi.src_eff, pi.col_name));
+      }
     }
     ExprVec wp;
     if (st->WhereClause()) {
-      wp.push_back(rw(st->WhereClause()));
+      wp.push_back(rw_pred(st->WhereClause()));
+    }
+    if (srcs[ui].join_condition) {
+      wp.push_back(rw_pred(srcs[ui].join_condition));
     }
     if (inf.where) {
-      wp.push_back(MapExpression(inf.where, Always, [&](const Expr& n) {
-        return IsCol(n) && QualOk(Col(n).schema, inf.alias, inf.table)
-                   ? ColExp(ba, Col(n).name)
-                   : n;
-      }));
+      wp.push_back(inf.where);
     }
-    auto bsrcs = srcs;
-    if (auto& jc = bsrcs[ui].join_condition) {
-      wp.push_back(rw(jc));
+    vector<Src> bsrcs;
+    bsrcs.reserve(inf.bsrcs.size() + srcs.size() - 1);
+    for (const BranchSrc& bsrc : inf.bsrcs) {
+      Src s = bsrc.orig;
+      s.alias = bsrc.fresh_alias;
+      bsrcs.push_back(std::move(s));
     }
-    bsrcs[ui] = Src(inf.table, ba);
-    for (Src& s : bsrcs) {
-      if (s.join_condition) {
-        s.join_condition = rw(s.join_condition);
+    for (size_t i = 0; i < srcs.size(); ++i) {
+      if (i == ui) {
+        continue;
       }
+      Src s = srcs[i];
+      if (s.join_condition) {
+        s.join_condition = rw_pred(s.join_condition);
+        if (i == 0) {
+          s.join_type = JT::kInner;
+        }
+      } else if (i == 0) {
+        s.join_type = JT::kCross;
+      }
+      bsrcs.push_back(std::move(s));
     }
     if (!ok) {
       return ch;
@@ -1251,16 +1622,17 @@ bool RewriteDistributeJoinOverUnionAll(Stmt* st, Txn& ctx) {
   for (size_t bi = 1; bi < built.size(); ++bi) {
     usub->AddUnionAll(built[bi]);
   }
-  vector<NE> osel;
-  for (size_t si = 0; si < sl.size(); ++si) {
-    const Str& cn = built[0]->SelectList()[si].name;
-    osel.emplace_back(sl[si].name.empty() ? cn : sl[si].name,
-                      ColExp("__du_union", cn));
-  }
   st->SetSelectList(std::move(osel));
+  if (!gb.empty()) {
+    st->SetGroupBy(std::move(ogb));
+  }
   st->SetSources({Src("", "__du_union", std::move(usub))});
   st->SetWhereClause(nullptr);
   return true;
+}
+
+bool RewriteDistributeJoinOverUnionAll(Stmt* st, Txn& ctx) {
+  return RewriteDistributeJoinOverUnionAllImpl(st, {}, ctx);
 }
 
 }  // namespace tinylamb

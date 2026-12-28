@@ -4,6 +4,7 @@
 
 #include "common/join_kind.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -13671,6 +13672,442 @@ TEST(CascadesTest, MakeGroupPropKeyIsolatesShadowedUnqualifiedAndEcColumns) {
     EXPECT_EQ(seen[0].get(), seen[1].get());
     EXPECT_EQ(seen[0].get(), seen[2].get());
   }
+}
+
+TEST(CascadesTest,
+     CdcDateShiftEmitsOverflowGuardedImpliedEdgeAndPreservesResidual) {
+  auto eq_cols = [](const std::string& l, const std::string& r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  Memo m;
+  m.SetTableSchemas({
+      {"d1", Schema("d1", {Column("k", ValueType::kInt64),
+                           Column("dt", ValueType::kDate)})},
+      {"d3", Schema("d3", {Column("k", ValueType::kInt64),
+                           Column("dt", ValueType::kDate)})},
+      {"w", Schema("w", {Column("k", ValueType::kInt64)})},
+  });
+  m.SetRelationRows({{"d1", 100.0}, {"d3", 100.0}, {"w", 10.0}});
+  ASSERT_SUCCESS(m.TryBuild({"d1", "d3", "w"}, {}).GetStatus());
+  const GroupId gd1 = m.EnsureGroup({"d1"});
+  const GroupId gd3 = m.EnsureGroup({"d3"});
+  const GroupId gw = m.EnsureGroup({"w"});
+  const GroupId g1w = m.EnsureDerivedGroup({"d1", "w"}, "j1w");
+  ASSERT_TRUE(m.AddExpression(g1w, m.NewJoin(gd1, gw, eq_cols("d1.k", "w.k"))));
+
+  // Pure inner block: d3.dt > d1.dt + INTERVAL 5 day emits a total implied
+  // binary edge on {d1, d3} while keeping the original throwing predicate in
+  // the residual over all 3 relations.
+  const Expression shift_pred = BinaryExpressionExp(
+      ColumnValueExp("d3.dt"), BinaryOperation::kGreaterThan,
+      BinaryExpressionExp(
+          ColumnValueExp("d1.dt"), BinaryOperation::kAdd,
+          ConstantValueExp(Value::Interval(IntervalValue{.days = 5}))));
+  const Expression top_pred = BinaryExpressionExp(
+      eq_cols("d1.k", "d3.k"), BinaryOperation::kAnd, shift_pred);
+  const GroupId gtop = m.EnsureDerivedGroup({"d1", "d3", "w"}, "jtop");
+  ASSERT_TRUE(m.AddExpression(gtop, m.NewJoin(g1w, gd3, top_pred)));
+
+  std::vector<Expression> preds;
+  const auto cdc = m.GenerateCdcForRoot(gtop, {"d1", "d3", "w"}, {}, &preds);
+
+  ASSERT_TRUE(cdc.has_value());
+  bool saw_implied_d1_d3 = false;
+  bool saw_original_residual = false;
+  const Schema pair_sc = Schema("d1", {Column("dt", ValueType::kDate)}) +
+                         Schema("d3", {Column("dt", ValueType::kDate)});
+  for (const join_order::CdcEdge& ce : *cdc) {
+    if (ce.pred_id >= preds.size() || !preds[ce.pred_id]) {
+      continue;
+    }
+    const Expression& p = preds[ce.pred_id];
+    if (!ce.residual && ce.ses.PopCount() == 2 && ce.ses.Test(0) &&
+        ce.ses.Test(1) && !ExprStructEquals(p, eq_cols("d1.k", "d3.k"))) {
+      saw_implied_d1_d3 = true;
+      EXPECT_TRUE(rule_detail::SafePlannerExpression(m, p)) << p->ToString();
+      // Normal in-range match and non-match.
+      EXPECT_EQ(
+          p->Evaluate(Row({Value::DateFromDays(10), Value::DateFromDays(20)}),
+                      pair_sc),
+          Value(int64_t{1}));
+      EXPECT_EQ(
+          p->Evaluate(Row({Value::DateFromDays(10), Value::DateFromDays(15)}),
+                      pair_sc),
+          Value(int64_t{0}));
+      // Overflowing d1 (kDateMaxDays) MUST evaluate to TRUE (even if d3 is
+      // NULL) so the original residual runs if later joins keep the row.
+      EXPECT_EQ(p->Evaluate(Row({Value::DateFromDays(kDateMaxDays),
+                                 Value::DateFromDays(0)}),
+                            pair_sc),
+                Value(int64_t{1}));
+      EXPECT_EQ(p->Evaluate(Row({Value::DateFromDays(kDateMaxDays), Value()}),
+                            pair_sc),
+                Value(int64_t{1}));
+      // NULL d1 stays NULL (dropped cleanly, never throws).
+      EXPECT_TRUE(p->Evaluate(Row({Value(), Value::DateFromDays(20)}), pair_sc)
+                      .IsNull());
+    }
+    if (ce.residual && ce.tes.PopCount() == 3 &&
+        ExprStructEquals(p, shift_pred)) {
+      saw_original_residual = true;
+    }
+  }
+  EXPECT_TRUE(saw_implied_d1_d3);
+  EXPECT_TRUE(saw_original_residual);
+
+  // Underflow variant (d1.dt - INTERVAL 5 day) keeps kDateMinDays surviving.
+  const Expression sub_pred = BinaryExpressionExp(
+      ColumnValueExp("d3.dt"), BinaryOperation::kLessThan,
+      BinaryExpressionExp(
+          ColumnValueExp("d1.dt"), BinaryOperation::kSubtract,
+          ConstantValueExp(Value::Interval(IntervalValue{.days = 5}))));
+  const GroupId gsub = m.EnsureDerivedGroup({"d1", "d3", "w"}, "jtop_sub");
+  ASSERT_TRUE(m.AddExpression(
+      gsub, m.NewJoin(g1w, gd3,
+                      BinaryExpressionExp(eq_cols("d1.k", "d3.k"),
+                                          BinaryOperation::kAnd, sub_pred))));
+  std::vector<Expression> sub_preds;
+  const auto sub_cdc =
+      m.GenerateCdcForRoot(gsub, {"d1", "d3", "w"}, {}, &sub_preds);
+  ASSERT_TRUE(sub_cdc.has_value());
+  bool saw_sub_implied = false;
+  for (const join_order::CdcEdge& ce : *sub_cdc) {
+    if (!ce.residual && ce.pred_id < sub_preds.size() &&
+        sub_preds[ce.pred_id] && ce.ses.PopCount() == 2 && ce.ses.Test(0) &&
+        ce.ses.Test(1) &&
+        !ExprStructEquals(sub_preds[ce.pred_id], eq_cols("d1.k", "d3.k"))) {
+      saw_sub_implied = true;
+      EXPECT_EQ(sub_preds[ce.pred_id]->Evaluate(
+                    Row({Value::DateFromDays(kDateMinDays), Value()}), pair_sc),
+                Value(int64_t{1}));
+      EXPECT_EQ(
+          sub_preds[ce.pred_id]->Evaluate(
+              Row({Value::DateFromDays(10), Value::DateFromDays(10)}), pair_sc),
+          Value(int64_t{0}));
+    }
+  }
+  EXPECT_TRUE(saw_sub_implied);
+
+  // Never split across a descendant LEFT OUTER JOIN (`cur_has_non_inner`).
+  const GroupId glo = m.EnsureDerivedGroup({"d1", "w"}, "jlo");
+  ASSERT_TRUE(m.AddExpression(
+      glo, Memo::NewOuterJoin(gd1, gw, eq_cols("d1.k", "w.k"), 0)));
+  const GroupId glo_top = m.EnsureDerivedGroup({"d1", "d3", "w"}, "jlo_top");
+  ASSERT_TRUE(m.AddExpression(glo_top, m.NewJoin(glo, gd3, top_pred)));
+  std::vector<Expression> lo_preds;
+  const auto lo_cdc =
+      m.GenerateCdcForRoot(glo_top, {"d1", "d3", "w"}, {}, &lo_preds);
+  ASSERT_TRUE(lo_cdc.has_value());
+  for (const join_order::CdcEdge& ce : *lo_cdc) {
+    if (ce.kind == JoinKind::kInner) {
+      EXPECT_TRUE(ce.tes.Test(2));
+    }
+  }
+
+  // End-to-end SQL parity: an overflowing/underflowing DATE row filtered out
+  // by an inner join must NOT throw, while a surviving row MUST throw even when
+  // d3.dt is NULL (including across PlanCache replay).
+  if (GoogleSqlFrontend::Available()) {
+    const std::string db_name = "cdc_date_ovf_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    SqlEngine engine(*db);
+    auto exec_dml = [&](TransactionContext& ctx, const std::string& stmt) {
+      auto r = engine.Execute(ctx, stmt);
+      ASSERT_TRUE(r.HasValue()) << stmt << ": " << engine.LastError();
+      (void)r.Value().Drain();
+      ASSERT_SUCCESS(r.Value().GetStatus()) << stmt;
+    };
+    auto expect_fails = [&](const std::string& stmt) {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto r = engine.Execute(ro, stmt);
+      bool failed = !r.HasValue();
+      if (!failed) {
+        (void)r.Value().Drain();
+        failed = !r.Value().GetStatus().ok();
+      }
+      EXPECT_TRUE(failed) << stmt;
+      ASSERT_SUCCESS(ro.Abort());
+    };
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSERT_NO_FATAL_FAILURE(
+          exec_dml(tx, "CREATE TABLE d1 (k INT64, dt DATE)"));
+      ASSERT_NO_FATAL_FAILURE(
+          exec_dml(tx, "CREATE TABLE d3 (k INT64, dt DATE)"));
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx, "CREATE TABLE w (k INT64)"));
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx, "CREATE TABLE p (k INT64)"));
+      ASSERT_NO_FATAL_FAILURE(
+          exec_dml(tx,
+                   "INSERT INTO d1 VALUES "
+                   "(1, DATE '1970-01-01' + INTERVAL 11000000 day), "
+                   "(2, DATE '9999-12-31'), "
+                   "(3, NULL), "
+                   "(4, DATE '2020-01-01'), "
+                   "(5, DATE '1970-01-01' - INTERVAL 11000000 day)"));
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx,
+                                       "INSERT INTO d3 VALUES "
+                                       "(1, NULL), "
+                                       "(2, DATE '9999-12-31'), "
+                                       "(3, DATE '2020-01-10'), "
+                                       "(4, DATE '2020-01-10'), "
+                                       "(5, NULL)"));
+      // w contains only k=2,3,4 (filtering out k=1 overflow and k=5 underflow).
+      ASSERT_NO_FATAL_FAILURE(
+          exec_dml(tx, "INSERT INTO w VALUES (2), (3), (4)"));
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+
+    const std::string sql =
+        "SELECT d1.k FROM d1 "
+        "JOIN w ON d1.k = w.k "
+        "JOIN d3 ON d1.k = d3.k "
+        "LEFT OUTER JOIN p ON d1.k = p.k "
+        "WHERE d3.dt > d1.dt + INTERVAL 5 day";
+    const std::string sql_sub =
+        "SELECT d1.k FROM d1 "
+        "JOIN w ON d1.k = w.k "
+        "JOIN d3 ON d1.k = d3.k "
+        "LEFT OUTER JOIN p ON d1.k = p.k "
+        "WHERE d3.dt < d1.dt - INTERVAL 5 day";
+    for (int iter = 0; iter < 2; ++iter) {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto res_ok = engine.Execute(ro, sql);
+      ASSERT_TRUE(res_ok.HasValue()) << engine.LastError();
+      const std::vector<Row> rows_ok = res_ok.Value().Collect();
+      ASSERT_SUCCESS(res_ok.Value().GetStatus());
+      ASSERT_EQ(rows_ok.size(), 1U);
+      EXPECT_EQ(rows_ok[0][0], Value(int64_t{4}));
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto res_exp = engine.Execute(ro, "EXPLAIN " + sql);
+      ASSERT_TRUE(res_exp.HasValue()) << engine.LastError();
+      std::string plan_text;
+      for (const Row& r : res_exp.Value().Collect()) {
+        if (r.Count() > 0) {
+          plan_text += r[0].AsString();
+          plan_text.push_back('\n');
+        }
+      }
+      EXPECT_NE(plan_text.find("(d3.dt - d1.dt) > 5"), std::string::npos)
+          << plan_text;
+      EXPECT_NE(plan_text.find("d1.dt + INTERVAL 5 day"), std::string::npos)
+          << plan_text;
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto res_sub = engine.Execute(ro, sql_sub);
+      ASSERT_TRUE(res_sub.HasValue()) << engine.LastError();
+      const std::vector<Row> rows_sub = res_sub.Value().Collect();
+      ASSERT_SUCCESS(res_sub.Value().GetStatus());
+      EXPECT_TRUE(rows_sub.empty());
+      ASSERT_SUCCESS(ro.Abort());
+    }
+
+    // Insert k=1 (overflow with NULL d3.dt) -> sql throws; sql_sub still ok.
+    {
+      TransactionContext tx2 = db->BeginContext();
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx2, "INSERT INTO w VALUES (1)"));
+      ASSERT_SUCCESS(tx2.PreCommit());
+    }
+    expect_fails(sql);
+
+    // Insert k=5 (underflow with NULL d3.dt) -> sql_sub throws.
+    {
+      TransactionContext tx3 = db->BeginContext();
+      ASSERT_NO_FATAL_FAILURE(exec_dml(tx3, "INSERT INTO w VALUES (5)"));
+      ASSERT_SUCCESS(tx3.PreCommit());
+    }
+    expect_fails(sql_sub);
+  }
+}
+
+TEST(CascadesTest, SpecializedDiscriminatedUnionAllCtePushesFilterBelowJoin) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL frontend unavailable";
+  }
+  const std::string db_name = "cte_spec_push_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine engine(*db);
+  auto exec_dml = [&](TransactionContext& tx, std::string_view sql) {
+    auto r = engine.Execute(tx, sql);
+    ASSERT_TRUE(r.HasValue()) << engine.LastError() << " for " << sql;
+    (void)r.Value().Collect();
+    ASSERT_SUCCESS(r.Value().GetStatus()) << sql;
+  };
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "CREATE TABLE c (c_sk INT64 PRIMARY KEY, c_id INT64)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "CREATE TABLE s (s_csk INT64, s_dsk INT64, s_amt INT64)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "CREATE TABLE w (w_csk INT64, w_dsk INT64, w_amt INT64)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "CREATE TABLE d (d_sk INT64, d_year INT64)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx, "INSERT INTO c VALUES (1, 100), (2, 200)"));
+    ASSERT_NO_FATAL_FAILURE(exec_dml(
+        tx,
+        "INSERT INTO d VALUES (10, 1999), (20, 2000), (30, 2001), (99, 0)"));
+    ASSERT_NO_FATAL_FAILURE(
+        exec_dml(tx,
+                 "INSERT INTO s VALUES (1, 10, 50), (1, 20, 70), "
+                 "(2, 10, 10), (2, 999, 5)"));
+    ASSERT_NO_FATAL_FAILURE(exec_dml(
+        tx, "INSERT INTO w VALUES (1, 10, 5), (1, 20, 80), (2, 30, 9)"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  auto query_rows = [&](std::string_view sql) {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    auto r = engine.Execute(ro, sql);
+    EXPECT_TRUE(r.HasValue()) << engine.LastError() << " for " << sql;
+    std::vector<Row> rows;
+    if (r.HasValue()) {
+      rows = r.Value().Collect();
+      EXPECT_SUCCESS(r.Value().GetStatus()) << sql;
+    }
+    EXPECT_SUCCESS(ro.Abort());
+    return rows;
+  };
+  auto explain = [&](std::string_view sql) {
+    std::string out;
+    for (const Row& r : query_rows("EXPLAIN " + std::string(sql))) {
+      if (r.Count() > 0) {
+        out += r[0].AsString();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  };
+
+  // Inner-join + GROUP BY discriminated UNION ALL CTE: d_year = 1999 / 2000
+  // must push all the way down into the `d` scan instead of stopping above
+  // HashJoin as `Selection: (__cte_sp_...d_year = ...)`.
+  constexpr std::string_view kInnerSql =
+      "WITH yt AS ("
+      "  SELECT c_id, d_year AS dyear, SUM(s_amt) AS total, 's' AS kind "
+      "  FROM c, s, d WHERE c_sk = s_csk AND s_dsk = d_sk "
+      "  GROUP BY c_id, d_year "
+      "  UNION ALL "
+      "  SELECT c_id, d_year AS dyear, SUM(w_amt) AS total, 'w' AS kind "
+      "  FROM c, w, d WHERE c_sk = w_csk AND w_dsk = d_sk "
+      "  GROUP BY c_id, d_year"
+      ") "
+      "SELECT a.c_id, a.total, b.total "
+      "FROM yt a, yt b "
+      "WHERE a.c_id = b.c_id AND a.kind = 's' AND b.kind = 'w' "
+      "  AND a.dyear = 1999 AND b.dyear = 2000 "
+      "ORDER BY a.c_id";
+  const std::string inner_plan = explain(kInnerSql);
+  EXPECT_NE(inner_plan.find("__cte_sp_"), std::string::npos) << inner_plan;
+  EXPECT_EQ(inner_plan.find("Selection: (__cte_sp_"), std::string::npos)
+      << inner_plan;
+  EXPECT_NE(inner_plan.find("peek: [d_year = 1999]"), std::string::npos)
+      << inner_plan;
+  EXPECT_NE(inner_plan.find("peek: [d_year = 2000]"), std::string::npos)
+      << inner_plan;
+  const std::vector<Row> inner_rows = query_rows(kInnerSql);
+  ASSERT_EQ(inner_rows.size(), 1U);
+  EXPECT_EQ(inner_rows[0][0], Value(int64_t{100}));
+  EXPECT_EQ(inner_rows[0][1], Value(int64_t{50}));
+  EXPECT_EQ(inner_rows[0][2], Value(int64_t{80}));
+
+  // Non-null-rejecting predicate on the nullable side of a LEFT JOIN must stay
+  // above the outer join and preserve unmatched rows (s.s_dsk = 999).
+  constexpr std::string_view kLeftNullSql =
+      "WITH yt AS ("
+      "  SELECT c_id, d_year AS dyear, SUM(s_amt) AS total, 's' AS kind "
+      "  FROM c JOIN s ON c_sk = s_csk LEFT OUTER JOIN d ON s_dsk = d_sk "
+      "  GROUP BY c_id, d_year "
+      "  UNION ALL "
+      "  SELECT c_id, d_year AS dyear, SUM(w_amt) AS total, 'w' AS kind "
+      "  FROM c JOIN w ON c_sk = w_csk LEFT OUTER JOIN d ON w_dsk = d_sk "
+      "  GROUP BY c_id, d_year"
+      ") "
+      "SELECT a.c_id, a.total FROM yt a, yt b "
+      "WHERE a.kind = 's' AND b.kind = 'w' "
+      "  AND a.dyear IS NULL AND b.dyear = 2001 "
+      "ORDER BY a.c_id";
+  const std::string left_null_plan = explain(kLeftNullSql);
+  EXPECT_EQ(left_null_plan.find("Selection: (IS NULL d.d_year)"),
+            std::string::npos)
+      << left_null_plan;
+  const std::vector<Row> left_null_rows = query_rows(kLeftNullSql);
+  ASSERT_EQ(left_null_rows.size(), 1U);
+  EXPECT_EQ(left_null_rows[0][0], Value(int64_t{200}));
+  EXPECT_EQ(left_null_rows[0][1], Value(int64_t{5}));
+
+  // Null-rejecting predicate on the nullable side of a LEFT JOIN preserves
+  // inner-join semantics and excludes unmatched rows.
+  constexpr std::string_view kLeftEqSql =
+      "WITH yt AS ("
+      "  SELECT c_id, d_year AS dyear, SUM(s_amt) AS total, 's' AS kind "
+      "  FROM c JOIN s ON c_sk = s_csk LEFT OUTER JOIN d ON s_dsk = d_sk "
+      "  GROUP BY c_id, d_year "
+      "  UNION ALL "
+      "  SELECT c_id, d_year AS dyear, SUM(w_amt) AS total, 'w' AS kind "
+      "  FROM c JOIN w ON c_sk = w_csk LEFT OUTER JOIN d ON w_dsk = d_sk "
+      "  GROUP BY c_id, d_year"
+      ") "
+      "SELECT a.c_id, a.total FROM yt a, yt b "
+      "WHERE a.c_id = b.c_id AND a.kind = 's' AND b.kind = 'w' "
+      "  AND a.dyear = 1999 AND b.dyear = 2000";
+  const std::vector<Row> left_eq_rows = query_rows(kLeftEqSql);
+  ASSERT_EQ(left_eq_rows.size(), 1U);
+  EXPECT_EQ(left_eq_rows[0][0], Value(int64_t{100}));
+  EXPECT_EQ(left_eq_rows[0][1], Value(int64_t{50}));
+
+  // FULL OUTER JOIN with non-null-rejecting IS NULL predicate must preserve
+  // unmatched rows on both sides without pushing IS NULL below the join.
+  constexpr std::string_view kFullNullSql =
+      "WITH yt AS ("
+      "  SELECT s_amt AS amt, d_year AS dyear, 's' AS kind "
+      "  FROM s FULL OUTER JOIN d ON s_dsk = d_sk "
+      "  UNION ALL "
+      "  SELECT w_amt AS amt, d_year AS dyear, 'w' AS kind "
+      "  FROM w FULL OUTER JOIN d ON w_dsk = d_sk"
+      ") "
+      "SELECT a.amt, b.dyear FROM yt a, yt b "
+      "WHERE a.kind = 's' AND b.kind = 'w' "
+      "  AND a.dyear IS NULL AND b.dyear = 2000";
+  const std::vector<Row> full_null_rows = query_rows(kFullNullSql);
+  ASSERT_EQ(full_null_rows.size(), 1U);
+  EXPECT_EQ(full_null_rows[0][0], Value(int64_t{5}));
+  EXPECT_EQ(full_null_rows[0][1], Value(int64_t{2000}));
+
+  // Throwing predicate on d_year must stay above the join: `d` contains an
+  // unmatched row (99, 0) that would raise division-by-zero if pushed into the
+  // `d` scan before joining with `s`.
+  constexpr std::string_view kThrowingSql =
+      "WITH yt AS ("
+      "  SELECT c_id, d_year AS dyear, SUM(s_amt) AS total, 's' AS kind "
+      "  FROM c, s, d WHERE c_sk = s_csk AND s_dsk = d_sk "
+      "  GROUP BY c_id, d_year "
+      "  UNION ALL "
+      "  SELECT c_id, d_year AS dyear, SUM(w_amt) AS total, 'w' AS kind "
+      "  FROM c, w, d WHERE c_sk = w_csk AND w_dsk = d_sk "
+      "  GROUP BY c_id, d_year"
+      ") "
+      "SELECT a.c_id, a.total FROM yt a, yt b "
+      "WHERE a.c_id = b.c_id AND a.kind = 's' AND b.kind = 'w' "
+      "  AND DIV(1999, a.dyear) = 1 AND b.dyear = 2000";
+  const std::string throwing_plan = explain(kThrowingSql);
+  EXPECT_EQ(throwing_plan.find("Selection: (DIV(1999, d.d_year)"),
+            std::string::npos)
+      << throwing_plan;
+  const std::vector<Row> throwing_rows = query_rows(kThrowingSql);
+  ASSERT_EQ(throwing_rows.size(), 1U);
+  EXPECT_EQ(throwing_rows[0][0], Value(int64_t{100}));
+  EXPECT_EQ(throwing_rows[0][1], Value(int64_t{50}));
 }
 
 }  // namespace tinylamb::cascades

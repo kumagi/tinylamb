@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <initializer_list>
 #include <iterator>
@@ -313,6 +314,8 @@ void JoinToSemiIdemAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       Tagged(m, in_id, "idempotent_agg_semi:") ||
       Tagged(m, in_id, "eager_agg_join:") ||
       Tagged(m, in_id, "eager_agg_left_join:") ||
+      Tagged(m, in_id, "eager_scale_proj:") ||
+      Tagged(m, in_id, "eager_final_agg:") ||
       rg::any_of(m.Get(in_id).expressions,
                  [](const LE& c) { return c.operation == Op::kSemiJoin; }) ||
       rg::any_of(expr.target_list, [](const NE& t) { return !t.expression; })) {
@@ -357,10 +360,13 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   const auto& oexprs =
       expr.grouping_sets.empty() ? expr.partition_by : expr.grouping_sets;
-  if (expr.target_list.empty() || HasPred(expr) || oexprs.empty() ||
-      in_id == g || Tagged(m, g, "eager_pre_agg:") ||
-      Tagged(m, g, "lazy_agg:") || Tagged(m, in_id, "eager_agg_join:") ||
+  const bool is_ungrouped = oexprs.empty();
+  if (expr.target_list.empty() || HasPred(expr) || in_id == g ||
+      Tagged(m, g, "eager_pre_agg:") || Tagged(m, g, "lazy_agg:") ||
+      Tagged(m, in_id, "eager_agg_join:") ||
       Tagged(m, in_id, "eager_agg_left_join:") ||
+      Tagged(m, in_id, "eager_scale_proj:") ||
+      Tagged(m, in_id, "eager_final_agg:") ||
       Tagged(m, in_id, "idempotent_agg_semi:")) {
     return;
   }
@@ -381,6 +387,9 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     std::optional<Col> strict_count_col;
     bool nonnull_row_count{false};
     bool is_partial_sum_avg{false};
+    bool min_max_lossless{false};
+    StrSet reqs;
+    const AggregateExpression* raw{nullptr};
   };
   TVec pre_tgts, fin_tgts;
   std::vector<AggItem> agg_items;
@@ -396,28 +405,45 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return;
     }
     const auto& a = t.expression->AsAggregateExpression();
+    StrSet item_reqs;
     if (a.Distinct() || !SimpleAgg(a) ||
         a.GetPartialMode() != PartialAggMode::kNone ||
         (a.Child() && !IsCol(a.Child()) &&
          !SafePlannerExpression(m, a.Child())) ||
-        !CollectSchemas(t.expression, &agg_reqs, /*allow_star=*/true)) {
+        !CollectSchemas(t.expression, &item_reqs, /*allow_star=*/true)) {
       return;
     }
+    agg_reqs.insert(item_reqs.begin(), item_reqs.end());
     const bool is_sum_avg =
         (a.GetType() == AT::kSum || a.GetType() == AT::kAvg);
     if (!is_sum_avg && a.GetType() != AT::kCount && a.GetType() != AT::kMin &&
         a.GetType() != AT::kMax) {
       return;
     }
-    // Fail closed on NUMERIC SUM/AVG (per-row checked Numeric128::Add) and
-    // unknown/non-INT64/UINT64/DOUBLE SUM/AVG. INT64, UINT64, and DOUBLE
-    // SUM/AVG use exact kPartial (ValueType::kBytes: Int128 / ExactF64Sum /
-    // count) -> kFinal (single final range/Inf check and single division).
+    // Fail closed on unknown/non-INT64/UINT64/DOUBLE/NUMERIC SUM/AVG.
+    // Supported SUM/AVG use exact kPartial (ValueType::kBytes: Int128 /
+    // ExactF64Sum / WideNumericSum / count) -> kFinal (single final range/Inf
+    // check and single division).
     Str elem_type = a.ArrayElementSqlType();
     if (is_sum_avg) {
       elem_type = ResolveSumAvgElemType(m, a.Child());
       if (elem_type.empty()) {
         return;
+      }
+    }
+    bool mm_lossless = false;
+    if (OneOf(a.GetType(), AT::kMin, AT::kMax) && IsCol(a.Child())) {
+      if (const Column* mc = LookupMemoCol(m, ColOf(a.Child()));
+          mc != nullptr) {
+        // AggregationPlan::GenerateSchema drops IsBool / IsUnsigned /
+        // Collation on MIN/MAX outputs; keep two-sided MIN/MAX restricted to
+        // plain signed/binary scalar columns so metadata survives pre_agg.
+        mm_lossless =
+            !mc->IsBool() && !mc->IsUnsigned() && !mc->IsVector() &&
+            mc->GetCollation() == static_cast<uint8_t>(Collation::kNone) &&
+            OneOf(mc->Type(), VT::kInt64, VT::kDouble, VT::kNumeric,
+                  VT::kVarChar, VT::kBytes, VT::kDate, VT::kTimestamp,
+                  VT::kDatetime, VT::kTime, VT::kInterval);
       }
     }
     AggItem item{.out_name = t.name,
@@ -426,7 +452,10 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                  .array_elem_type = elem_type,
                  .strict_count_col = std::nullopt,
                  .nonnull_row_count = false,
-                 .is_partial_sum_avg = is_sum_avg};
+                 .is_partial_sum_avg = is_sum_avg,
+                 .min_max_lossless = mm_lossless,
+                 .reqs = std::move(item_reqs),
+                 .raw = &a};
     if (a.GetType() == AT::kCount) {
       if (!a.Child() || (IsConst(a.Child()) && !ValOf(a.Child()).IsNull())) {
         item.nonnull_row_count = true;
@@ -614,6 +643,306 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
           fin_tgts));
     }
   };
+  // Two-sided Yan-Larson eager aggregation over inner equi-joins: pre-aggregate
+  // both sides on `(group_keys_on_side ∪ join_keys_on_side)`, join the compact
+  // partial groups, scale each side's partial SUM/AVG state (via
+  // `__scale_partial_sum` in exact Int128 / ExactF64Sum / 384-bit NUMERIC) and
+  // COUNT by the partner's row multiplicity `COUNT(*)`, and finalize once.
+  auto try_both = [&](const LE& j, GId lid, const StrVec& lv, const StrSet& lr,
+                      GId rid, const StrVec& rv, const StrSet& rr,
+                      const std::vector<std::pair<Col, Col>>& eqs) {
+    if (j.operation != Op::kJoin || j.join_type != 0) {
+      return;
+    }
+    const std::array<GId, 2> sids = {lid, rid};
+    if (Tagged(m, sids[0], "eager_pre_agg:") ||
+        Tagged(m, sids[1], "eager_pre_agg:")) {
+      return;
+    }
+    for (const auto& [lc, rc] : eqs) {
+      if (!ColumnsProvenSameEcType(m, lc, rc)) {
+        return;
+      }
+      const Column* lcol = LookupMemoCol(m, lc);
+      const Column* rcol = LookupMemoCol(m, rc);
+      if (lcol == nullptr || rcol == nullptr ||
+          lcol->IsBool() != rcol->IsBool()) {
+        return;
+      }
+    }
+    const std::array<const StrSet*, 2> srs = {&lr, &rr};
+    const std::array<const StrVec*, 2> svs = {&lv, &rv};
+    std::array<std::vector<Col>, 2> pkeys;
+    std::array<std::vector<Expr>, 2> pgrp, nn;
+    std::array<Str, 2> ktag;
+    std::array<bool, 2> covers_ck = {false, false};
+    for (int s = 0; s < 2; ++s) {
+      StrSet seen_lower, kstrs;
+      auto add_key = [&](const Col& c) {
+        if (const bool dup = Has(pkeys[s], c);
+            dup || !seen_lower.insert(AsciiToLower(c.name)).second) {
+          return dup;
+        }
+        pkeys[s].push_back(c);
+        const Str cs = c.ToString();
+        kstrs.insert(cs);
+        pgrp[s].push_back(ColumnValueExp(c));
+        ktag[s] += cs + ",";
+        return true;
+      };
+      const auto& lp = m.Get(sids[s]).logical_properties;
+      for (const Col& c : okeys) {
+        if (srs[s]->contains(c.schema) && !add_key(c)) {
+          return;
+        }
+      }
+      for (const auto& p : eqs) {
+        const Col& col = s == 0 ? p.first : p.second;
+        if (!lp.IsNotNull(col.ToString())) {
+          nn[s].push_back(UnaryExpressionExp(ColumnValueExp(col),
+                                             UnaryOperation::kIsNotNull));
+        }
+        if (!add_key(col)) {
+          return;
+        }
+      }
+      if (pgrp[s].empty()) {
+        return;
+      }
+      covers_ck[s] = rg::any_of(lp.candidate_keys, [&](const auto& ck) {
+        return !ck.empty() && AllIn(ck, kstrs);
+      });
+    }
+    if (covers_ck[0] && covers_ck[1]) {
+      return;
+    }
+    // Single-sided `try_side` already emits the strictly cheaper unscaled plan
+    // when the opposite side is unique on the join keys and holds no aggs.
+    if (!is_ungrouped &&
+        ((!covers_ck[0] && covers_ck[1] && AllIn(agg_reqs, lr)) ||
+         (!covers_ck[1] && covers_ck[0] && AllIn(agg_reqs, rr)))) {
+      return;
+    }
+    std::vector<int> agg_side(agg_items.size(), -1);
+    std::array<bool, 2> needs_cnt = {false, false};
+    bool any_count = false;
+    bool needs_scale_proj = false;
+    for (size_t i = 0; i < agg_items.size(); ++i) {
+      const AggItem& item = agg_items[i];
+      if (item.type == AT::kCount) {
+        any_count = true;
+      }
+      if (item.nonnull_row_count) {
+        agg_side[i] = -1;
+        needs_cnt[0] = true;
+        needs_cnt[1] = true;
+        needs_scale_proj = true;
+        continue;
+      }
+      const bool in_l = AllIn(item.reqs, lr);
+      const bool in_r = AllIn(item.reqs, rr);
+      if (!in_l && !in_r) {
+        return;
+      }
+      const int s = in_l ? 0 : 1;
+      agg_side[i] = s;
+      if (OneOf(item.type, AT::kMin, AT::kMax)) {
+        if (!item.min_max_lossless) {
+          return;
+        }
+      } else {
+        needs_cnt[1 - s] = true;
+        needs_scale_proj = true;
+      }
+    }
+    const StrVec in_rels = m.Get(in_id).relations;
+    StrSet used_names;
+    const auto& table_schemas = m.GetTableSchemas();
+    for (const Str& rel : in_rels) {
+      if (const auto it = table_schemas.find(rel); it != table_schemas.end()) {
+        for (size_t ci = 0; ci < it->second.ColumnCount(); ++ci) {
+          used_names.insert(AsciiToLower(it->second.GetColumn(ci).Name().name));
+        }
+      }
+    }
+    for (const Col& c : okeys) {
+      used_names.insert(AsciiToLower(c.name));
+    }
+    for (const NE& t : expr.target_list) {
+      if (!t.name.empty()) {
+        used_names.insert(AsciiToLower(t.name));
+      }
+    }
+    size_t synth_seq = 0;
+    auto fresh_name = [&](SV prefix) -> Str {
+      while (true) {
+        Str cand = Str(prefix) + IntegerToString(synth_seq++);
+        if (used_names.insert(AsciiToLower(cand)).second) {
+          return cand;
+        }
+      }
+    };
+    std::array<TVec, 2> side_tgts;
+    std::vector<Str> pre_names(agg_items.size());
+    for (size_t i = 0; i < agg_items.size(); ++i) {
+      if (agg_side[i] < 0) {
+        continue;
+      }
+      const AggItem& item = agg_items[i];
+      auto pre = CloneAggregate(*item.raw, false);
+      if (item.is_partial_sum_avg) {
+        pre->SetPartialMode(PartialAggMode::kPartial);
+        pre->SetArrayElementSqlType(item.array_elem_type);
+      }
+      pre_names[i] = fresh_name("$ea_pre_");
+      side_tgts[agg_side[i]].emplace_back(pre_names[i], std::move(pre));
+    }
+    std::array<Str, 2> cnt_names;
+    for (int s = 0; s < 2; ++s) {
+      if (needs_cnt[s]) {
+        cnt_names[s] = fresh_name(s == 0 ? "$ea_cnt_l_" : "$ea_cnt_r_");
+        side_tgts[s].emplace_back(cnt_names[s],
+                                  AggregateExpressionExp(AT::kCount, nullptr));
+      }
+    }
+    if (side_tgts[0].empty() || side_tgts[1].empty()) {
+      return;
+    }
+    std::array<GId, 2> pre_agg = {kInvalidGroup, kInvalidGroup};
+    for (int s = 0; s < 2; ++s) {
+      const GId nng = nn[s].empty()
+                          ? kInvalidGroup
+                          : b.DeriveSel(*svs[s], "eager_nn_filter:", sids[s],
+                                        Canon(nn[s]), {sids[s]}, true);
+      const GId pre_in = nng != kInvalidGroup ? nng : sids[s];
+      pre_agg[s] = b.Derive(*svs[s],
+                            "eager_pre_agg:" + GroupIdsTag({pre_in}) + ktag[s] +
+                                TargetListFingerprint(side_tgts[s]),
+                            {.operation = Op::kAggregation,
+                             .children = {pre_in},
+                             .target_list = std::move(side_tgts[s]),
+                             .grouping_sets = std::move(pgrp[s])},
+                            {in_id, sids[0], sids[1]}, true);
+      if (pre_agg[s] == kInvalidGroup) {
+        return;
+      }
+    }
+    std::vector<Expr> eq_preds;
+    eq_preds.reserve(eqs.size());
+    for (const auto& [lc, rc] : eqs) {
+      eq_preds.push_back(BinaryExpressionExp(ColumnValueExp(lc), BO::kEquals,
+                                             ColumnValueExp(rc)));
+    }
+    const GId join_g = b.DeriveBin(in_rels, "eager_agg_join:", Op::kJoin,
+                                   pre_agg[0], pre_agg[1], Canon(eq_preds),
+                                   {in_id, pre_agg[0], pre_agg[1]});
+    if (join_g == kInvalidGroup) {
+      return;
+    }
+    GId agg_in = join_g;
+    std::vector<Str> fin_arg_names(agg_items.size());
+    if (needs_scale_proj) {
+      TVec proj_tgts;
+      std::vector<Col> emitted_okeys;
+      for (const Col& c : okeys) {
+        if (!Has(emitted_okeys, c)) {
+          emitted_okeys.push_back(c);
+          // Empty alias preserves the qualified ColumnName (and collation /
+          // signedness) across ProjectionPlan::CalcSchema.
+          proj_tgts.emplace_back("", ColumnValueExp(c));
+        }
+      }
+      Str shared_star_name;
+      for (size_t i = 0; i < agg_items.size(); ++i) {
+        const AggItem& item = agg_items[i];
+        if (agg_side[i] < 0) {
+          if (shared_star_name.empty()) {
+            shared_star_name = fresh_name("$ea_scl_");
+            proj_tgts.emplace_back(
+                shared_star_name,
+                BinaryExpressionExp(ColumnValueExp(Col("", cnt_names[0])),
+                                    BO::kMultiply,
+                                    ColumnValueExp(Col("", cnt_names[1]))));
+          }
+          fin_arg_names[i] = shared_star_name;
+        } else if (item.is_partial_sum_avg) {
+          fin_arg_names[i] = fresh_name("$ea_scl_");
+          proj_tgts.emplace_back(
+              fin_arg_names[i],
+              FunctionCallExp(
+                  "__scale_partial_sum",
+                  {ColumnValueExp(Col("", pre_names[i])),
+                   ColumnValueExp(Col("", cnt_names[1 - agg_side[i]]))}));
+        } else if (item.type == AT::kCount) {
+          fin_arg_names[i] = fresh_name("$ea_scl_");
+          proj_tgts.emplace_back(
+              fin_arg_names[i],
+              BinaryExpressionExp(
+                  ColumnValueExp(Col("", pre_names[i])), BO::kMultiply,
+                  ColumnValueExp(Col("", cnt_names[1 - agg_side[i]]))));
+        } else {
+          fin_arg_names[i] = pre_names[i];
+          proj_tgts.emplace_back("", ColumnValueExp(Col("", pre_names[i])));
+        }
+      }
+      agg_in =
+          b.Derive(in_rels,
+                   "eager_scale_proj:" + GroupIdsTag({join_g}) +
+                       TargetListFingerprint(proj_tgts),
+                   MakeLE(Op::kProjection, {join_g}, {}, std::move(proj_tgts)),
+                   {in_id, join_g}, true);
+      if (agg_in == kInvalidGroup) {
+        return;
+      }
+    } else {
+      fin_arg_names = pre_names;
+    }
+    const bool needs_out_coalesce = is_ungrouped && any_count;
+    TVec both_fin_tgts, out_proj_tgts;
+    size_t aidx = 0;
+    for (const NE& t : expr.target_list) {
+      if (IsCol(t.expression) && Has(okeys, ColOf(t.expression))) {
+        both_fin_tgts.push_back(t);
+        continue;
+      }
+      const size_t i = aidx++;
+      const AggItem& item = agg_items[i];
+      const Str fin_name =
+          needs_out_coalesce ? fresh_name("$ea_fin_") : item.out_name;
+      auto fa = std::make_shared<AggregateExpression>(
+          item.type == AT::kCount ? AT::kSum : item.type,
+          ColumnValueExp(Col("", fin_arg_names[i])), false);
+      if (item.is_partial_sum_avg) {
+        fa->SetPartialMode(PartialAggMode::kFinal);
+      }
+      fa->SetArrayElementSqlType(item.array_elem_type);
+      both_fin_tgts.emplace_back(fin_name, std::move(fa));
+      if (needs_out_coalesce) {
+        Expr pe = ColumnValueExp(Col("", fin_name));
+        if (item.type == AT::kCount) {
+          // Ungrouped COUNT over an empty join returns 0, whereas SUM is NULL.
+          pe = FunctionCallExp(
+              "coalesce", {std::move(pe), ConstantValueExp(Value(int64_t{0}))});
+        }
+        out_proj_tgts.emplace_back(item.out_name, std::move(pe));
+      }
+    }
+    if (needs_out_coalesce) {
+      LE fin_agg = WithChild(expr, agg_in, std::move(both_fin_tgts));
+      fin_agg.output_schema = Schema{};
+      const GId fin_gid =
+          b.Derive(in_rels,
+                   "eager_final_agg:" + GroupIdsTag({agg_in}) +
+                       TargetListFingerprint(fin_agg.target_list),
+                   std::move(fin_agg), {in_id, agg_in}, true);
+      if (fin_gid != kInvalidGroup) {
+        b.Emit(MakeLE(Op::kProjection, {fin_gid}, {}, std::move(out_proj_tgts),
+                      expr.output_schema));
+      }
+    } else {
+      b.Emit(WithChild(expr, agg_in, std::move(both_fin_tgts)));
+    }
+  };
   auto visit_join = [&](const LE& j) {
     if (j.join_type != 0 || !SafePlannerExpression(m, *j.predicate)) {
       return;
@@ -635,8 +964,34 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       eqs.emplace_back(l2r ? lc : rc, l2r ? rc : lc);
     }
     if (!eqs.empty()) {
-      try_side(j, 0, lv, lr, eqs);
-      try_side(j, 1, rv, rr, eqs);
+      if (!is_ungrouped) {
+        try_side(j, 0, lv, lr, eqs);
+        try_side(j, 1, rv, rr, eqs);
+      }
+      // Canonicalize inner-join operand and equi-conjunct order so commuted
+      // `(L, R)` and `(R, L)` inputs share one derived eager-agg chain instead
+      // of doubling `eager_agg_join` / `eager_scale_proj` / `eager_final_agg`.
+      const GId jl = m.FindGroup(j.children[0]);
+      const GId jr = m.FindGroup(j.children[1]);
+      std::vector<std::pair<Col, Col>> canon_eqs;
+      canon_eqs.reserve(eqs.size());
+      if (jl > jr) {
+        for (const auto& [lc, rc] : eqs) {
+          canon_eqs.emplace_back(rc, lc);
+        }
+      } else {
+        canon_eqs = eqs;
+      }
+      rg::sort(canon_eqs, [](const auto& a, const auto& b) {
+        const Str al = a.first.ToString();
+        const Str bl = b.first.ToString();
+        return al != bl ? al < bl : a.second.ToString() < b.second.ToString();
+      });
+      if (jl > jr) {
+        try_both(j, jr, rv, rr, jl, lv, lr, canon_eqs);
+      } else {
+        try_both(j, jl, lv, lr, jr, rv, rr, canon_eqs);
+      }
     }
   };
   ForEachAggInputJoin(m, in_id, Op::kJoin, visit_join);

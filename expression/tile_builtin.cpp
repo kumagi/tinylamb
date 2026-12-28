@@ -32,6 +32,7 @@
 #include "expression/function_registry.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/lamb_stage_arena.hpp"
+#include "expression/partial_sum_avg_header.hpp"
 #include "transaction/transaction.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
@@ -2104,6 +2105,60 @@ uint32_t TryExecuteTypedBuiltinTile(ScalarFunctionId id,
                 return handle_slice_view_result(
                     row, SubstringView(s.View(), is_bytes, id, n, std::nullopt),
                     recorded);
+              });
+        }
+        if (id == kInternalScalePartialSum && is_bytes) {
+          *handled = true;
+          return RunBinaryFallible<StringSlice, int64_t, StringSlice>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, const StringSlice& s, int64_t weight,
+                  StringSlice* /*dst*/, bool& recorded) -> uint32_t {
+                const std::string_view sv = s.View();
+                PartialSumAvgHeader hdr;
+                if (weight >= 0 &&
+                    sv.size() == PartialSumAvgHeader::kByteSize &&
+                    TryDecodePartialSumAvgHeader(sv, &hdr) &&
+                    (IsValidSignedInt64Partial(hdr) ||
+                     IsValidUint64Partial(hdr))) {
+                  if (weight == 0 || hdr.count == 0) {
+                    WriteNullLane(out, row);
+                    return kTileBuiltinOk;
+                  }
+                  if (weight == 1) {
+                    return handle_slice_view_result(row, sv, recorded);
+                  }
+                  const auto uw = static_cast<uint64_t>(weight);
+                  platform::Int128 new_total = 0;
+                  if (uw > static_cast<uint64_t>(INT64_MAX) /
+                               static_cast<uint64_t>(hdr.count) ||
+                      __builtin_mul_overflow(
+                          hdr.int_total, static_cast<platform::Int128>(weight),
+                          &new_total)) {
+                    RecordRowError(row,
+                                   StatusError(StatusCode::kIsInfinity,
+                                               "aggregate count overflow"),
+                                   out, err_mask, first_error, &recorded);
+                    return kTileBuiltinOk;
+                  }
+                  const auto new_count = static_cast<int64_t>(
+                      static_cast<uint64_t>(hdr.count) * uw);
+                  std::array<char, PartialSumAvgHeader::kByteSize> buf{};
+                  EncodePartialSumAvgHeader(buf.data(), new_count, new_total,
+                                            hdr.flags);
+                  return handle_slice_view_result(
+                      row, std::string_view(buf.data(), buf.size()), recorded);
+                }
+                StatusOr<Value> scaled = ScalePartialSumAvgBlob(sv, weight);
+                if (!scaled.HasValue()) {
+                  return handle_slice_view_result(row, scaled.GetStatus(),
+                                                  recorded);
+                }
+                if (scaled.Value().IsNull()) {
+                  WriteNullLane(out, row);
+                  return kTileBuiltinOk;
+                }
+                return handle_slice_view_result(
+                    row, scaled.Value().value.varchar_value, recorded);
               });
         }
       }

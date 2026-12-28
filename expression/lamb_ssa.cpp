@@ -899,15 +899,17 @@ LambSsaBuilder::IfHandle LambSsaBuilder::BeginIf(
 }
 
 void LambSsaBuilder::BeginElse(IfHandle& handle,
-                               std::span<const SsaValueId> then_yields) {
+                               std::span<const SsaValueId> then_yields,
+                               std::string else_tag) {
   cur_reg_ = handle.then_reg;
   if (prog_.regions[cur_reg_].insts.empty() ||
       !prog_.insts[prog_.regions[cur_reg_].insts.back()].IsTerminator()) {
     Yield(then_yields);
   }
-  const SsaRegionId else_r =
-      CreateRegion(SsaRegionKind::kBlock, handle.parent,
-                   prog_.regions[handle.then_reg].tag + ".else");
+  const SsaRegionId else_r = CreateRegion(
+      SsaRegionKind::kBlock, handle.parent,
+      else_tag.empty() ? prog_.regions[handle.then_reg].tag + ".else"
+                       : std::move(else_tag));
   prog_.regions[handle.then_reg].else_region = else_r;
   handle.else_reg = else_r;
   cur_reg_ = else_r;
@@ -1293,8 +1295,12 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         continue;
       }
       if (inst.op == SsaOp::kRegion) {
-        self(self, inst.sub_region);
-        const SsaRegion& sub = prog.regions[inst.sub_region];
+        // Copy `sub_region` before recursing: nested strength reduction may
+        // append new shift-constant instructions to `prog.insts`, reallocating
+        // its backing storage and invalidating `inst`.
+        const SsaRegionId sub_id = inst.sub_region;
+        self(self, sub_id);
+        const SsaRegion& sub = prog.regions[sub_id];
         if (sub.kind == SsaRegionKind::kIf &&
             sub.else_region != kInvalidSsaRegion) {
           self(self, sub.else_region);
@@ -1550,8 +1556,12 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
     for (const SsaInstId id : reg.insts) {
       SsaInst& inst = prog.insts[id];
       if (inst.op == SsaOp::kRegion) {
-        self(self, inst.sub_region);
-        const SsaRegion& sub = prog.regions[inst.sub_region];
+        // Copy `sub_region` before recursing: nested strength reduction may
+        // append new shift-constant instructions to `prog.insts`, reallocating
+        // its backing storage and invalidating `inst`.
+        const SsaRegionId sub_id = inst.sub_region;
+        self(self, sub_id);
+        const SsaRegion& sub = prog.regions[sub_id];
         if (sub.kind == SsaRegionKind::kIf &&
             sub.else_region != kInvalidSsaRegion) {
           self(self, sub.else_region);
@@ -2016,7 +2026,11 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
           SsaInst cloned = old_inst;
           cloned.type = old_inst.type.WithLanes(lane_w);
           std::vector<SsaValueId> new_ops;
-          const auto old_ops = prog.Operands(old_id);
+          // Snapshot operands before emitting splat helpers, which append to
+          // `prog.operand_pool` and may invalidate a `std::span` into it.
+          const auto old_ops_span = prog.Operands(old_id);
+          const std::vector<SsaValueId> old_ops(old_ops_span.begin(),
+                                                old_ops_span.end());
           new_ops.reserve(old_ops.size());
           for (size_t oi = 0; oi < old_ops.size(); ++oi) {
             const SsaValueId ov = old_ops[oi];

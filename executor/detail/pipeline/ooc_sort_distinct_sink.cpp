@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -2059,6 +2060,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::TryFinalizeTupleSort(
   }
 
   const std::span<const JitSortKeySpec> jit_keys(tuple_jit_keys_);
+  static_assert(kMaxSortStageKeys <= 32, "overflow_mask uses uint32_t bitmask");
   // One-shot finalize: synchronous CompileSortStage costs 13-35 ms (measured
   // break-even > 1M rows vs Tier C0), so reuse cached kernels via Lookup and
   // compile only for very large sorts.
@@ -2073,83 +2075,361 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::TryFinalizeTupleSort(
   if (sort_jit != nullptr && sort_jit->SortLayout() != tuple_sort_layout_) {
     sort_jit = nullptr;
   }
-  uint8_t needs_tiebreak = tuple_any_varchar_key_ ? 1 : 0;
-  const SortRowArgs args{
-      .row_ptrs = row_ptrs.data(),
-      .count = n,
-      .out_keys = norm_keys.data(),
-      .out_diff_mask = diff_mask.data(),
-      .out_needs_tiebreak = &needs_tiebreak,
+  std::array<size_t, kMaxSortStageKeys> varchar_key_indices{};
+  size_t num_varchar_keys = 0;
+  uint32_t all_varchar_mask = 0;
+  for (size_t k = 0; k < jit_keys.size(); ++k) {
+    if (jit_keys[k].kind == JitSortKeyKind::kVarChar) {
+      varchar_key_indices[num_varchar_keys++] = k;
+      all_varchar_mask |= (uint32_t{1} << k);
+    }
+  }
+  auto compute_overflow_mask = [&](const uint8_t* const* ptrs,
+                                   size_t count) noexcept -> uint32_t {
+    uint32_t remaining = all_varchar_mask;
+    uint32_t overflow = 0;
+    for (size_t r = 0; r < count && remaining != 0U; ++r) {
+      const uint8_t* rp = ptrs[r];
+      for (size_t vi = 0; vi < num_varchar_keys; ++vi) {
+        const size_t k = varchar_key_indices[vi];
+        const uint32_t bit = uint32_t{1} << k;
+        if ((remaining & bit) == 0U) {
+          continue;
+        }
+        const JitSortKeySpec& spec = jit_keys[k];
+        if (spec.nullable &&
+            ooc::TupleRowLayout::IsNullBit(rp, spec.null_bit_index)) {
+          continue;
+        }
+        StringSlice sl;
+        std::memcpy(&sl, rp + spec.row_byte_offset, sizeof(StringSlice));
+        const std::string_view sv = sl.View();
+        if (sv.size() > spec.str_prefix_len ||
+            sv.find('\0') != std::string_view::npos) {
+          overflow |= bit;
+          remaining &= ~bit;
+        }
+      }
+    }
+    return overflow;
   };
-  const bool enc_ok = sort_jit != nullptr
-                          ? sort_jit->EncodeSortKeysRows(args)
-                          : EncodeSortKeysRowsTierC0(jit_keys, args);
+
+  constexpr size_t kMinDopBudget = size_t{64} << 10;
+  const size_t budget_dop =
+      op_budget >= kMinDopBudget ? (op_budget / kMinDopBudget) : size_t{1};
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  size_t enc_workers =
+      n >= kDefaultVectorSize * 2U
+          ? std::min(budget_dop, ParallelWorkerCount(n / kDefaultVectorSize))
+          : size_t{1};
+  uint8_t needs_tiebreak = 0;
+  uint32_t overflow_mask = 0;
+  bool enc_ok = false;
+  if (enc_workers > 1) {
+    std::vector<uint8_t> worker_diffs;
+    BatchCache diff_cache(&ctx->grant, 0);
+    const size_t diff_bytes = enc_workers * full_key_width;
+    const bool diff_budget_ok =
+        !WillAddExceedRaw(total_tuple_bytes + scratch_bytes, diff_bytes,
+                          op_budget) &&
+        diff_cache.Reserve(diff_bytes);
+    if (!diff_budget_ok) {
+      enc_workers = 1;
+    } else {
+      std::vector<uint8_t> worker_ok;
+      std::vector<uint8_t> worker_tb;
+      std::vector<uint32_t> worker_ovf;
+      std::vector<Status> worker_st;
+      const Status diff_alloc_st = RunAllocSafe(
+          [&]() {
+            worker_diffs.assign(diff_bytes, 0);
+            worker_ok.assign(enc_workers, 0);
+            worker_tb.assign(enc_workers, 0);
+            worker_ovf.assign(enc_workers, 0);
+            worker_st.assign(enc_workers, Status::kSuccess);
+          },
+          "tuple sort parallel encode scratch allocation failed",
+          StatusCode::kMemoryLimitExceeded);
+      if (!diff_alloc_st.ok()) {
+        enc_workers = 1;
+      } else {
+        auto slice_bound = [&](size_t t) noexcept {
+          return (n / enc_workers) * t + std::min(t, n % enc_workers);
+        };
+        RETURN_IF_FAIL(RunParallelTasks(enc_workers, [&](size_t t) {
+          Transaction::ScopedThreadStatementDeadline deadline_guard(
+              deadline_ns);
+          OocQueryScope worker_scope(&ctx->ooc_metrics, &ctx->grant);
+          const size_t lo = slice_bound(t);
+          const size_t hi = slice_bound(t + 1);
+          if (lo >= hi) {
+            worker_ok[t] = 1;
+            return;
+          }
+          if (Status st = CheckOocCancel(ctx); !st.ok()) {
+            worker_st[t] = std::move(st);
+            return;
+          }
+          uint8_t local_tb = 0;
+          const SortRowArgs sargs{
+              .row_ptrs = row_ptrs.data() + lo,
+              .count = hi - lo,
+              .out_keys = norm_keys.data() + lo * full_key_width,
+              .out_diff_mask = worker_diffs.data() + t * full_key_width,
+              .out_needs_tiebreak = &local_tb,
+          };
+          const bool ok = sort_jit != nullptr
+                              ? sort_jit->EncodeSortKeysRows(sargs)
+                              : EncodeSortKeysRowsTierC0(jit_keys, sargs);
+          worker_ok[t] = ok ? 1 : 0;
+          worker_tb[t] = local_tb;
+          if (ok && tuple_any_varchar_key_ && local_tb != 0) {
+            worker_ovf[t] =
+                compute_overflow_mask(row_ptrs.data() + lo, hi - lo);
+          }
+        }));
+        enc_ok = true;
+        const uint8_t* first_key = norm_keys.data();
+        for (size_t t = 0; t < enc_workers; ++t) {
+          RETURN_IF_FAIL(worker_st[t]);
+          if (worker_ok[t] == 0) {
+            enc_ok = false;
+          }
+          const size_t lo = slice_bound(t);
+          if (lo >= slice_bound(t + 1)) {
+            continue;
+          }
+          needs_tiebreak |= worker_tb[t];
+          overflow_mask |= worker_ovf[t];
+          const uint8_t* ld = worker_diffs.data() + t * full_key_width;
+          const uint8_t* sk = norm_keys.data() + lo * full_key_width;
+          for (size_t b = 0; b < full_key_width; ++b) {
+            diff_mask[b] |=
+                static_cast<uint8_t>(ld[b] | (first_key[b] ^ sk[b]));
+          }
+        }
+      }
+    }
+  }
+  if (enc_workers <= 1) {
+    const SortRowArgs args{
+        .row_ptrs = row_ptrs.data(),
+        .count = n,
+        .out_keys = norm_keys.data(),
+        .out_diff_mask = diff_mask.data(),
+        .out_needs_tiebreak = &needs_tiebreak,
+    };
+    enc_ok = sort_jit != nullptr ? sort_jit->EncodeSortKeysRows(args)
+                                 : EncodeSortKeysRowsTierC0(jit_keys, args);
+    if (enc_ok && tuple_any_varchar_key_ && needs_tiebreak != 0) {
+      overflow_mask = compute_overflow_mask(row_ptrs.data(), n);
+    }
+  }
   if (!enc_ok) {
     return std::shared_ptr<PipelineSource>{};
   }
-  ooc::RadixSortRowIndices(norm_keys.data(), n, full_key_width, &order,
-                           diff_mask.data());
+  const Status radix_st = RunAllocSafe(
+      [&]() {
+        ooc::RadixSortRowIndices(norm_keys.data(), n, full_key_width, &order,
+                                 diff_mask.data());
+      },
+      "tuple sort radix scratch allocation failed",
+      StatusCode::kMemoryLimitExceeded);
+  if (!radix_st.ok()) {
+    return radix_st.GetCode() == StatusCode::kMemoryLimitExceeded
+               ? StatusOr<std::shared_ptr<PipelineSource>>(
+                     std::shared_ptr<PipelineSource>{})
+               : StatusOr<std::shared_ptr<PipelineSource>>(radix_st);
+  }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
   if (tuple_any_varchar_key_ && needs_tiebreak != 0 && n > 1) {
-    size_t first_varchar_idx = jit_keys.size();
-    for (size_t k = 0; k < jit_keys.size(); ++k) {
-      if (jit_keys[k].kind == JitSortKeyKind::kVarChar) {
-        first_varchar_idx = k;
+    size_t first_tb_idx = jit_keys.size();
+    for (size_t vi = 0; vi < num_varchar_keys; ++vi) {
+      const size_t k = varchar_key_indices[vi];
+      if ((overflow_mask & (uint32_t{1} << k)) != 0U) {
+        first_tb_idx = k;
         break;
       }
     }
-    const size_t tie_prefix_width =
-        first_varchar_idx + 1 == jit_keys.size()
-            ? full_key_width
-            : tuple_sort_layout_.offsets[first_varchar_idx + 1];
-    auto cmp_rows = [&](uint32_t ia, uint32_t ib) noexcept -> bool {
-      const uint8_t* ra = row_ptrs[ia];
-      const uint8_t* rb = row_ptrs[ib];
-      const int32_t c = sort_jit != nullptr
-                            ? sort_jit->CompareSortRows(ra, rb)
-                            : CompareSortRowsTierC0(jit_keys, ra, rb);
-      return c < 0;
-    };
-    size_t run_lo = 0;
-    while (run_lo + 1 < n) {
-      if ((run_lo & 4095U) == 0) {
-        RETURN_IF_FAIL(CheckOocCancel(ctx));
-      }
-      size_t run_hi = run_lo + 1;
-      while (run_hi < n &&
-             std::memcmp(norm_keys.data() + static_cast<size_t>(order[run_lo]) *
-                                                full_key_width,
-                         norm_keys.data() + static_cast<size_t>(order[run_hi]) *
-                                                full_key_width,
-                         tie_prefix_width) == 0) {
-        ++run_hi;
-      }
-      if (run_hi - run_lo > 1) {
+    if (first_tb_idx < jit_keys.size()) {
+      const size_t tie_prefix_width =
+          first_tb_idx + 1 == jit_keys.size()
+              ? full_key_width
+              : tuple_sort_layout_.offsets[first_tb_idx + 1];
+      const std::span<const JitSortKeySpec> tail_keys =
+          jit_keys.subspan(first_tb_idx);
+      auto cmp_rows = [&](uint32_t ia, uint32_t ib) noexcept -> bool {
+        const uint8_t* ra = row_ptrs[ia];
+        const uint8_t* rb = row_ptrs[ib];
+        const int32_t c = sort_jit != nullptr
+                              ? sort_jit->CompareSortRows(ra, rb)
+                              : CompareSortRowsTierC0(tail_keys, ra, rb);
+        return c < 0;
+      };
+      struct TieRun {
+        uint32_t lo;
+        uint32_t hi;
+      };
+      auto process_run = [&](const TieRun& run) {
         bool needs_exact_sort = false;
-        for (size_t r = run_lo; r < run_hi && !needs_exact_sort; ++r) {
+        for (size_t r = run.lo; r < run.hi && !needs_exact_sort; ++r) {
           const uint8_t* rp = row_ptrs[order[r]];
-          for (size_t k = first_varchar_idx; k < tuple_key_specs_.size(); ++k) {
-            const size_t col_idx = tuple_key_specs_[k].col_idx;
-            if (tuple_layout_.TypeAt(col_idx) == ValueType::kVarChar &&
-                !ooc::TupleRowLayout::IsNullBit(rp, col_idx)) {
-              StringSlice sl;
-              std::memcpy(&sl, rp + tuple_layout_.OffsetAt(col_idx),
-                          sizeof(StringSlice));
-              if (sl.View().size() > 12 ||
-                  sl.View().find('\0') != std::string_view::npos) {
-                needs_exact_sort = true;
-                break;
-              }
+          for (size_t vi = 0; vi < num_varchar_keys; ++vi) {
+            const size_t k = varchar_key_indices[vi];
+            if (k < first_tb_idx ||
+                (overflow_mask & (uint32_t{1} << k)) == 0U) {
+              continue;
+            }
+            const JitSortKeySpec& spec = jit_keys[k];
+            if (spec.nullable &&
+                ooc::TupleRowLayout::IsNullBit(rp, spec.null_bit_index)) {
+              continue;
+            }
+            StringSlice sl;
+            std::memcpy(&sl, rp + spec.row_byte_offset, sizeof(StringSlice));
+            const std::string_view sv = sl.View();
+            if (sv.size() > spec.str_prefix_len ||
+                sv.find('\0') != std::string_view::npos) {
+              needs_exact_sort = true;
+              break;
             }
           }
         }
         if (needs_exact_sort) {
-          std::stable_sort(order.begin() + static_cast<std::ptrdiff_t>(run_lo),
-                           order.begin() + static_cast<std::ptrdiff_t>(run_hi),
-                           cmp_rows);
+          const size_t rlen = static_cast<size_t>(run.hi - run.lo);
+          if (rlen <= 32) {
+            uint32_t* arr = order.data() + run.lo;
+            for (size_t i = 1; i < rlen; ++i) {
+              const uint32_t val = arr[i];
+              size_t j = i;
+              while (j > 0 && cmp_rows(val, arr[j - 1])) {
+                arr[j] = arr[j - 1];
+                --j;
+              }
+              arr[j] = val;
+            }
+          } else {
+            std::stable_sort(
+                order.begin() + static_cast<std::ptrdiff_t>(run.lo),
+                order.begin() + static_cast<std::ptrdiff_t>(run.hi), cmp_rows);
+          }
+        }
+      };
+
+      // Bound buffered tiebreak runs to a grant-reserved fixed batch (32 KiB)
+      // so wide low-cardinality tie sets never allocate O(n) extra memory.
+      constexpr size_t kTieRunBatchCap = 4096;
+      constexpr size_t kTieRunBatchBytes = kTieRunBatchCap * sizeof(TieRun);
+      BatchCache runs_cache(&ctx->grant, 0);
+      std::vector<TieRun> runs;
+      bool can_batch = budget_dop > 1 &&
+                       !WillAddExceedRaw(total_tuple_bytes + scratch_bytes,
+                                         kTieRunBatchBytes, op_budget) &&
+                       runs_cache.Reserve(kTieRunBatchBytes);
+      if (can_batch) {
+        const Status runs_alloc_st =
+            RunAllocSafe([&]() { runs.reserve(kTieRunBatchCap); },
+                         "tuple sort tiebreak batch allocation failed",
+                         StatusCode::kMemoryLimitExceeded);
+        if (!runs_alloc_st.ok()) {
+          can_batch = false;
+          runs_cache.ReleaseAll();
         }
       }
-      run_lo = run_hi;
+      size_t batch_tied_rows = 0;
+      auto flush_runs = [&]() -> Status {
+        if (runs.empty()) {
+          return Status::kSuccess;
+        }
+        size_t tb_workers =
+            (runs.size() > 1 && batch_tied_rows >= 1024 && budget_dop > 1)
+                ? std::min({budget_dop, runs.size(),
+                            ParallelWorkerCount(
+                                std::max<size_t>(1, batch_tied_rows / 1024))})
+                : size_t{1};
+        std::vector<Status> worker_st;
+        if (tb_workers > 1) {
+          const Status st_alloc = RunAllocSafe(
+              [&]() { worker_st.assign(tb_workers, Status::kSuccess); },
+              "tuple sort tiebreak worker status allocation failed",
+              StatusCode::kMemoryLimitExceeded);
+          if (!st_alloc.ok()) {
+            tb_workers = 1;
+          }
+        }
+        if (tb_workers > 1) {
+          std::sort(runs.begin(), runs.end(),
+                    [](const TieRun& a, const TieRun& b) {
+                      return (a.hi - a.lo) > (b.hi - b.lo);
+                    });
+          std::atomic<size_t> next_run{0};
+          RETURN_IF_FAIL(RunParallelTasks(tb_workers, [&](size_t t) {
+            Transaction::ScopedThreadStatementDeadline deadline_guard(
+                deadline_ns);
+            OocQueryScope worker_scope(&ctx->ooc_metrics, &ctx->grant);
+            for (;;) {
+              const size_t ri =
+                  next_run.fetch_add(1, std::memory_order_relaxed);
+              if (ri >= runs.size()) {
+                break;
+              }
+              if ((ri & 63U) == 0 || (runs[ri].hi - runs[ri].lo) >= 64) {
+                if (Status st = CheckOocCancel(ctx); !st.ok()) {
+                  worker_st[t] = std::move(st);
+                  return;
+                }
+              }
+              process_run(runs[ri]);
+            }
+          }));
+          for (const Status& st : worker_st) {
+            RETURN_IF_FAIL(st);
+          }
+        } else {
+          for (size_t ri = 0; ri < runs.size(); ++ri) {
+            if ((ri & 63U) == 0) {
+              RETURN_IF_FAIL(CheckOocCancel(ctx));
+            }
+            process_run(runs[ri]);
+          }
+        }
+        runs.clear();
+        batch_tied_rows = 0;
+        return Status::kSuccess;
+      };
+      size_t run_lo = 0;
+      while (run_lo + 1 < n) {
+        if ((run_lo & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        const uint8_t* lo_key =
+            norm_keys.data() +
+            static_cast<size_t>(order[run_lo]) * full_key_width;
+        size_t run_hi = run_lo + 1;
+        while (run_hi < n && std::memcmp(lo_key,
+                                         norm_keys.data() + static_cast<size_t>(
+                                                                order[run_hi]) *
+                                                                full_key_width,
+                                         tie_prefix_width) == 0) {
+          ++run_hi;
+        }
+        if (run_hi - run_lo > 1) {
+          const TieRun run{static_cast<uint32_t>(run_lo),
+                           static_cast<uint32_t>(run_hi)};
+          if (can_batch) {
+            runs.push_back(run);
+            batch_tied_rows += (run_hi - run_lo);
+            if (runs.size() == kTieRunBatchCap) {
+              RETURN_IF_FAIL(flush_runs());
+            }
+          } else {
+            process_run(run);
+          }
+        }
+        run_lo = run_hi;
+      }
+      RETURN_IF_FAIL(flush_runs());
+      FreeVec(runs);
     }
   }
 

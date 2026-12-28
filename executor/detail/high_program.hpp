@@ -527,7 +527,7 @@ struct LambAggregateTraits {
   [[nodiscard]] static bool CompactKind(AggregationType kind) {
     using A = AggregationType;
     return kind == A::kCount || kind == A::kSum || kind == A::kAvg ||
-           kind == A::kMin || kind == A::kMax;
+           kind == A::kMin || kind == A::kMax || kind == A::kAnyValue;
   }
   [[nodiscard]] static bool CountStar(const AggregateExpression& agg);
   [[nodiscard]] static LambAggregateTraits Analyze(

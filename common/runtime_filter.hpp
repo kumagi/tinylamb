@@ -273,6 +273,16 @@ class
   }
   [[nodiscard]] uint64_t DynamicBypassSavedProbes() const noexcept;
   [[nodiscard]] double ObservedPassRate() const noexcept;
+  // Counts `n` rows skipped before FilterBatch (e.g. block-level all-NULL or
+  // RejectRange pruning) in the adaptive sample window. Does not update
+  // RejectedRows(); callers pair it with RecordRejected(n).
+  void RecordSampleRejectedBatch(uint64_t n) const noexcept {
+    if (n == 0 || adaptive_mode_.load(std::memory_order_acquire) !=
+                      Mode(AdaptiveMode::kSampling)) {
+      return;
+    }
+    RecordSampleRejectedBatchSlow(n);
+  }
 
   [[nodiscard]] bool Reject(int64_t key) const noexcept {
     if (reject_all_) [[unlikely]] {
@@ -319,32 +329,84 @@ class
       return;
     }
     const uint8_t amode = adaptive_mode_.load(std::memory_order_acquire);
+    auto write_first = [&](auto&& eval_row) noexcept {
+      if (n == 0) {
+        out_sel->clear();
+        return;
+      }
+      constexpr size_t kChunk = 1024;
+      std::array<uint32_t, kChunk> buf;
+      if (n <= kChunk) {
+        size_t out_n = 0;
+        for (size_t i = 0; i < n; ++i) {
+          buf[out_n] = static_cast<uint32_t>(i);
+          out_n += static_cast<size_t>(eval_row(i));
+        }
+        out_sel->assign(buf.data(), buf.data() + out_n);
+        return;
+      }
+      out_sel->clear();
+      for (size_t base = 0; base < n; base += kChunk) {
+        const size_t take = std::min(kChunk, n - base);
+        size_t out_n = 0;
+        for (size_t i = 0; i < take; ++i) {
+          const size_t idx = base + i;
+          buf[out_n] = static_cast<uint32_t>(idx);
+          out_n += static_cast<size_t>(eval_row(idx));
+        }
+        if (out_n != 0) {
+          out_sel->insert(out_sel->end(), buf.data(), buf.data() + out_n);
+        }
+      }
+    };
+    auto compact_sel = [&](auto&& eval_row) noexcept {
+      const size_t in_n = out_sel->size();
+      if (in_n == 0) {
+        return;
+      }
+      uint32_t* dst = out_sel->data();
+      size_t out_n = 0;
+      for (size_t i = 0; i < in_n; ++i) {
+        const uint32_t r = dst[i];
+        dst[out_n] = r;
+        out_n += static_cast<size_t>(eval_row(r));
+      }
+      out_sel->resize(out_n);
+    };
+    auto run_branchless = [&](auto&& keep_key) noexcept {
+      if (first) {
+        if (nulls == nullptr) {
+          write_first([&](size_t r) noexcept { return keep_key(keys[r]); });
+        } else {
+          write_first([&](size_t r) noexcept {
+            return static_cast<size_t>(nulls[r] == 0U) & keep_key(keys[r]);
+          });
+        }
+      } else {
+        if (nulls == nullptr) {
+          compact_sel([&](size_t r) noexcept { return keep_key(keys[r]); });
+        } else {
+          compact_sel([&](size_t r) noexcept {
+            return static_cast<size_t>(nulls[r] == 0U) & keep_key(keys[r]);
+          });
+        }
+      }
+    };
     if (amode == Mode(AdaptiveMode::kBypassed)) {
       const size_t cnt = first ? n : out_sel->size();
       adaptive_bypass_saved_.fetch_add(cnt, std::memory_order_relaxed);
       if (first) {
-        out_sel->resize(n);
         if (nulls == nullptr) {
+          out_sel->resize(n);
+          uint32_t* dst = out_sel->data();
           for (size_t i = 0; i < n; ++i) {
-            (*out_sel)[i] = static_cast<uint32_t>(i);
+            dst[i] = static_cast<uint32_t>(i);
           }
         } else {
-          size_t out_n = 0;
-          for (size_t i = 0; i < n; ++i) {
-            if (nulls[i] == 0U) {
-              (*out_sel)[out_n++] = static_cast<uint32_t>(i);
-            }
-          }
-          out_sel->resize(out_n);
+          write_first([nulls](size_t r) noexcept { return nulls[r] == 0U; });
         }
       } else if (nulls != nullptr) {
-        size_t out_n = 0;
-        for (const uint32_t r : *out_sel) {
-          if (nulls[r] == 0U) {
-            (*out_sel)[out_n++] = r;
-          }
-        }
-        out_sel->resize(out_n);
+        compact_sel([nulls](size_t r) noexcept { return nulls[r] == 0U; });
       }
       return;
     }
@@ -389,15 +451,35 @@ class
     const bool bounds = has_bounds_;
     const int64_t lo = lo_;
     const int64_t hi = hi_;
+    if (bounds && lo > hi) [[unlikely]] {
+      out_sel->clear();
+      return;
+    }
     if (has_dense_bits_) {
-      const uint64_t* __restrict bits = dense_bits_.data();
       const uint64_t lo_u = static_cast<uint64_t>(lo);
-      run_loop([bounds, lo, hi, lo_u, bits](int64_t k) noexcept {
+      const uint64_t span = static_cast<uint64_t>(hi) - lo_u;
+      if (bounds && !dense_bits_.empty() && (span >> 6) < dense_bits_.size())
+          [[likely]] {
+        const uint64_t* __restrict bits = dense_bits_.data();
+        run_branchless([lo_u, span, bits](int64_t k) noexcept {
+          const uint64_t off = static_cast<uint64_t>(k) - lo_u;
+          const bool in_range = off <= span;
+          const uint64_t word = bits[in_range ? (off >> 6) : 0];
+          return static_cast<size_t>(in_range) &
+                 static_cast<size_t>((word >> (off & 63U)) & 1ULL);
+        });
+        return;
+      }
+      run_loop([this, bounds, lo, hi](int64_t k) noexcept {
         if (bounds && (k < lo || k > hi)) {
           return false;
         }
-        const uint64_t off = static_cast<uint64_t>(k) - lo_u;
-        return (bits[off >> 6] & (uint64_t{1} << (off & 63U))) != 0;
+        for (const auto& part : parts_) {
+          if (part->Reject(k)) {
+            return false;
+          }
+        }
+        return true;
       });
       return;
     }
@@ -420,17 +502,27 @@ class
       });
       return;
     }
-    if (blocked_bloom_only_) {
+    if (blocked_bloom_only_ && blocked_bloom_words_ != nullptr) {
       const uint64_t* __restrict words = blocked_bloom_words_;
       const uint64_t mask = blocked_bloom_mask_;
-      run_loop([bounds, lo, hi, words, mask](int64_t k) noexcept {
-        if (bounds && (k < lo || k > hi)) {
-          return false;
-        }
-        const uint64_t z = BlockedBloomRuntimeFilter::MixKey(k);
-        const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
-        return (words[(z >> 32U) & mask] & m) == m;
-      });
+      if (bounds) {
+        const uint64_t lo_u = static_cast<uint64_t>(lo);
+        const uint64_t span = static_cast<uint64_t>(hi) - lo_u;
+        run_branchless([lo_u, span, words, mask](int64_t k) noexcept {
+          const bool in_range = (static_cast<uint64_t>(k) - lo_u) <= span;
+          const uint64_t z = BlockedBloomRuntimeFilter::MixKey(k);
+          const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
+          const uint64_t w = words[in_range ? ((z >> 32U) & mask) : 0];
+          return static_cast<size_t>(in_range) &
+                 static_cast<size_t>((w & m) == m);
+        });
+      } else {
+        run_branchless([words, mask](int64_t k) noexcept {
+          const uint64_t z = BlockedBloomRuntimeFilter::MixKey(k);
+          const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
+          return static_cast<size_t>((words[(z >> 32U) & mask] & m) == m);
+        });
+      }
       return;
     }
     run_loop([this, bounds, lo, hi](int64_t k) noexcept {
@@ -562,6 +654,9 @@ class
   }
   void InitSampleSlot(ThreadSampleSlot& slot, uint64_t gid) const noexcept;
   void FlushSampleSlot(ThreadSampleSlot& slot) const noexcept;
+  void FlushSampleDelta(uint64_t dp, uint64_t dpass,
+                        ThreadSampleSlot& slot) const noexcept;
+  void RecordSampleRejectedBatchSlow(uint64_t n) const noexcept;
   void RecordBypassSavedProbe() const noexcept {
     const uint64_t gid = bypass_group_id_.load(std::memory_order_acquire);
     if (gid == 0) [[unlikely]] {

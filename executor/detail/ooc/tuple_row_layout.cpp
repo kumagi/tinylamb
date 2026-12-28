@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -15,7 +16,6 @@
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
-#include "executor/detail/ooc/swc_buffer.hpp"
 #include "executor/detail/ooc/tile_builder.hpp"
 #include "page/row_position.hpp"
 #include "type/numeric.hpp"
@@ -1732,6 +1732,285 @@ bool BuildJitSortKeySpecs(const TupleRowLayout& layout,
   return true;
 }
 
+namespace {
+
+constexpr size_t kRadixInsCutoff = 16;
+
+struct MsdFrame {
+  size_t lo;
+  size_t hi;
+  size_t pass_idx;
+  bool in_tmp;
+};
+
+void InsertionSortRowIndices(const uint8_t* norm_keys, size_t key_width,
+                             size_t start_pass, size_t end_pass, uint32_t* arr,
+                             size_t n) noexcept {
+  for (size_t i = 1; i < n; ++i) {
+    const uint32_t val = arr[i];
+    const uint8_t* vk = norm_keys + static_cast<size_t>(val) * key_width;
+    size_t j = i;
+    while (j > 0) {
+      const uint32_t prev = arr[j - 1];
+      const uint8_t* pk = norm_keys + static_cast<size_t>(prev) * key_width;
+      bool gt = false;
+      for (size_t p = start_pass; p < end_pass; ++p) {
+        if (pk[p] != vk[p]) {
+          gt = pk[p] > vk[p];
+          break;
+        }
+      }
+      if (!gt) break;
+      arr[j] = prev;
+      --j;
+    }
+    arr[j] = val;
+  }
+}
+
+void RadixLsdSubRange(const uint8_t* norm_keys, size_t count, size_t key_width,
+                      const size_t* active, size_t num_active,
+                      uint32_t* out_base, uint32_t* tmp_base,
+                      bool in_tmp) noexcept {
+  uint32_t* src = in_tmp ? tmp_base : out_base;
+  uint32_t* dst = in_tmp ? out_base : tmp_base;
+  std::array<size_t, 256> counts{};
+  for (size_t ai = num_active; ai-- > 0;) {
+    const size_t pass = active[ai];
+    counts.fill(0);
+    for (size_t i = 0; i < count; ++i) {
+      ++counts[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
+    }
+    size_t non_zero_buckets = 0;
+    size_t sum = 0;
+    for (size_t b = 0; b < 256; ++b) {
+      const size_t c = counts[b];
+      if (c > 0) {
+        ++non_zero_buckets;
+      }
+      counts[b] = sum;
+      sum += c;
+    }
+    if (non_zero_buckets <= 1) {
+      continue;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t idx = src[i];
+      const uint8_t byte =
+          norm_keys[static_cast<size_t>(idx) * key_width + pass];
+      dst[counts[byte]++] = idx;
+    }
+    std::swap(src, dst);
+  }
+  if (src != out_base) {
+    std::memcpy(out_base, src, count * sizeof(uint32_t));
+  }
+}
+
+void EmitSplitChildren(const MsdFrame& f, size_t next_pi, size_t num_active,
+                       bool dst_in_tmp, const std::array<size_t, 256>& counts,
+                       const std::array<size_t, 256>& end_offsets,
+                       uint32_t* out_base, uint32_t* tmp_base,
+                       std::vector<MsdFrame>& out_frames) {
+  const size_t push_base = out_frames.size();
+  size_t max_len = 0;
+  size_t max_idx = push_base;
+  for (size_t b = 256; b-- > 0;) {
+    const size_t c = counts[b];
+    if (c == 0) continue;
+    const size_t chi = f.lo + end_offsets[b];
+    const size_t clo = chi - c;
+    if (c == 1 || next_pi >= num_active) {
+      if (dst_in_tmp) {
+        std::memcpy(out_base + clo, tmp_base + clo, c * sizeof(uint32_t));
+      }
+    } else {
+      if (c > max_len) {
+        max_len = c;
+        max_idx = out_frames.size();
+      }
+      out_frames.push_back(MsdFrame{clo, chi, next_pi, dst_in_tmp});
+    }
+  }
+  // Keep the largest child deepest so stack size stays small under skew.
+  if (out_frames.size() > push_base + 1 && max_idx != push_base) {
+    std::swap(out_frames[push_base], out_frames[max_idx]);
+  }
+}
+
+void RadixMsdSubRange(const uint8_t* norm_keys, size_t key_width,
+                      const size_t* active, size_t num_active,
+                      uint32_t* out_base, uint32_t* tmp_base,
+                      const MsdFrame& init,
+                      std::vector<MsdFrame>& stack) noexcept {
+  stack.clear();
+  try {
+    ReserveGeometric(stack, std::max<size_t>(256, size_t{1}));
+    stack.push_back(init);
+  } catch (const std::bad_alloc&) {
+    RadixLsdSubRange(norm_keys, init.hi - init.lo, key_width,
+                     active + init.pass_idx, num_active - init.pass_idx,
+                     out_base + init.lo, tmp_base + init.lo, init.in_tmp);
+    return;
+  } catch (const std::length_error&) {
+    RadixLsdSubRange(norm_keys, init.hi - init.lo, key_width,
+                     active + init.pass_idx, num_active - init.pass_idx,
+                     out_base + init.lo, tmp_base + init.lo, init.in_tmp);
+    return;
+  }
+  std::array<size_t, 256> counts{};
+  std::array<size_t, 256> offsets{};
+  const size_t end_pass = active[num_active - 1] + 1;
+  while (!stack.empty()) {
+    const MsdFrame f = stack.back();
+    stack.pop_back();
+    const size_t len = f.hi - f.lo;
+    if (len <= 1 || f.pass_idx >= num_active) {
+      if (f.in_tmp && len > 0) {
+        std::memcpy(out_base + f.lo, tmp_base + f.lo, len * sizeof(uint32_t));
+      }
+      continue;
+    }
+    if (len <= kRadixInsCutoff) {
+      uint32_t* target = (f.in_tmp ? tmp_base : out_base) + f.lo;
+      InsertionSortRowIndices(norm_keys, key_width, active[f.pass_idx],
+                              end_pass, target, len);
+      if (f.in_tmp) {
+        std::memcpy(out_base + f.lo, target, len * sizeof(uint32_t));
+      }
+      continue;
+    }
+    const size_t rem_active = num_active - f.pass_idx;
+    if (rem_active <= 2) {
+      RadixLsdSubRange(norm_keys, len, key_width, active + f.pass_idx,
+                       rem_active, out_base + f.lo, tmp_base + f.lo, f.in_tmp);
+      continue;
+    }
+    size_t pi = f.pass_idx;
+    const uint32_t* src = (f.in_tmp ? tmp_base : out_base) + f.lo;
+    size_t non_zero = 0;
+    size_t pass = 0;
+    while (pi < num_active) {
+      pass = active[pi];
+      counts.fill(0);
+      for (size_t i = 0; i < len; ++i) {
+        ++counts[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
+      }
+      non_zero = 0;
+      size_t sum = 0;
+      for (size_t b = 0; b < 256; ++b) {
+        const size_t c = counts[b];
+        if (c > 0) ++non_zero;
+        offsets[b] = sum;
+        sum += c;
+      }
+      if (non_zero > 1) break;
+      ++pi;
+    }
+    if (non_zero <= 1) {
+      if (f.in_tmp) {
+        std::memcpy(out_base + f.lo, tmp_base + f.lo, len * sizeof(uint32_t));
+      }
+      continue;
+    }
+    // Reserve capacity for child frames before mutating dst so a bad_alloc
+    // falls back cleanly to zero-alloc LSD on untouched src.
+    bool reserved_ok = true;
+    try {
+      ReserveGeometric(stack, non_zero);
+    } catch (const std::bad_alloc&) {
+      reserved_ok = false;
+    } catch (const std::length_error&) {
+      reserved_ok = false;
+    }
+    if (!reserved_ok) {
+      RadixLsdSubRange(norm_keys, len, key_width, active + pi, num_active - pi,
+                       out_base + f.lo, tmp_base + f.lo, f.in_tmp);
+      continue;
+    }
+    const bool dst_in_tmp = !f.in_tmp;
+    uint32_t* dst = (dst_in_tmp ? tmp_base : out_base) + f.lo;
+    for (size_t i = 0; i < len; ++i) {
+      const uint32_t idx = src[i];
+      dst[offsets[norm_keys[static_cast<size_t>(idx) * key_width + pass]]++] =
+          idx;
+    }
+    EmitSplitChildren(f, pi + 1, num_active, dst_in_tmp, counts, offsets,
+                      out_base, tmp_base, stack);
+  }
+}
+
+bool SplitFrameParallel(const uint8_t* norm_keys, size_t key_width,
+                        const size_t* active, size_t num_active,
+                        const MsdFrame& f, size_t workers, uint32_t* out_base,
+                        uint32_t* tmp_base,
+                        std::vector<std::array<size_t, 256>>& worker_counts,
+                        std::vector<MsdFrame>& out_frames) {
+  const size_t len = f.hi - f.lo;
+  const uint32_t* src = (f.in_tmp ? tmp_base : out_base) + f.lo;
+  std::array<size_t, 256> totals{};
+  std::array<size_t, 256> end_offsets{};
+  size_t pi = f.pass_idx;
+  size_t pass = 0;
+  size_t non_zero = 0;
+  while (pi < num_active) {
+    pass = active[pi];
+    const Status hist_st = RunParallelTasks(workers, [&](size_t t) {
+      auto& local = worker_counts[t];
+      local.fill(0);
+      const size_t start = (t * len) / workers;
+      const size_t end = ((t + 1) * len) / workers;
+      for (size_t i = start; i < end; ++i) {
+        ++local[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
+      }
+    });
+    if (!hist_st.ok()) return false;
+    non_zero = 0;
+    size_t sum = 0;
+    for (size_t b = 0; b < 256; ++b) {
+      size_t bucket_total = 0;
+      for (size_t t = 0; t < workers; ++t) {
+        const size_t c = worker_counts[t][b];
+        worker_counts[t][b] = sum;
+        sum += c;
+        bucket_total += c;
+      }
+      totals[b] = bucket_total;
+      end_offsets[b] = sum;
+      if (bucket_total > 0) ++non_zero;
+    }
+    if (non_zero > 1) break;
+    ++pi;
+  }
+  if (non_zero <= 1) {
+    if (f.in_tmp) {
+      std::memcpy(out_base + f.lo, tmp_base + f.lo, len * sizeof(uint32_t));
+    }
+    return true;
+  }
+  const bool dst_in_tmp = !f.in_tmp;
+  uint32_t* dst = (dst_in_tmp ? tmp_base : out_base) + f.lo;
+  const Status scat_st = RunParallelTasks(workers, [&](size_t t) {
+    auto& offsets = worker_counts[t];
+    const size_t start = (t * len) / workers;
+    const size_t end = ((t + 1) * len) / workers;
+    for (size_t i = start; i < end; ++i) {
+      const uint32_t idx = src[i];
+      dst[offsets[norm_keys[static_cast<size_t>(idx) * key_width + pass]]++] =
+          idx;
+    }
+  });
+  if (!scat_st.ok()) {
+    // Restore original order in src? src is untouched, only dst was written.
+    return false;
+  }
+  EmitSplitChildren(f, pi + 1, num_active, dst_in_tmp, totals, end_offsets,
+                    out_base, tmp_base, out_frames);
+  return true;
+}
+
+}  // namespace
+
 void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
                          size_t key_width, std::vector<uint32_t>* out_order,
                          const uint8_t* diff_mask) {
@@ -1740,108 +2019,160 @@ void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
   if (count <= 1 || key_width == 0) {
     return;
   }
-  std::vector<uint32_t> tmp(count);
-  uint32_t* src = out_order->data();
-  uint32_t* dst = tmp.data();
+  std::vector<size_t> active;
+  active.reserve(key_width);
+  for (size_t p = 0; p < key_width; ++p) {
+    if (diff_mask == nullptr || diff_mask[p] != 0) {
+      active.push_back(p);
+    }
+  }
+  if (active.empty()) {
+    return;
+  }
+  if (count <= kRadixInsCutoff) {
+    InsertionSortRowIndices(norm_keys, key_width, active.front(),
+                            active.back() + 1, out_order->data(), count);
+    return;
+  }
 
+  std::vector<uint32_t> tmp(count);
+  uint32_t* out_base = out_order->data();
+  uint32_t* tmp_base = tmp.data();
+
+  // Gate parallelism on total byte-pass work so tiny sorts stay serial while
+  // medium/large multi-byte sorts (e.g. 8k-32k+ rows) run across workers.
+  constexpr size_t kMinParallelRows = 4096;
+  constexpr size_t kMinParallelWork = 65536;
+  const bool want_parallel =
+      count >= kMinParallelRows && active.size() >= 2 &&
+      active.size() >= (kMinParallelWork + count - 1) / count;
   const size_t workers =
-      count >= 32768 ? ParallelWorkerCount(count / 8192) : size_t{1};
+      want_parallel ? ParallelWorkerCount(std::max<size_t>(1, count / 1024))
+                    : size_t{1};
   if (workers <= 1) {
-    std::array<size_t, 256> counts{};
-    for (size_t pass = key_width; pass-- > 0;) {
-      if (diff_mask != nullptr && diff_mask[pass] == 0) {
+    if (active.size() <= 3 && count >= 256) {
+      RadixLsdSubRange(norm_keys, count, key_width, active.data(),
+                       active.size(), out_base, tmp_base, /*in_tmp=*/false);
+      return;
+    }
+    std::vector<MsdFrame> stack;
+    stack.reserve(256);
+    RadixMsdSubRange(norm_keys, key_width, active.data(), active.size(),
+                     out_base, tmp_base,
+                     MsdFrame{0, count, 0, /*in_tmp=*/false}, stack);
+    return;
+  }
+
+  constexpr size_t kParallelSplitMinRows = 65536;
+  constexpr size_t kMaxInitialSplits = 16;
+  std::vector<MsdFrame> work;
+  work.reserve(512);
+  work.push_back(MsdFrame{0, count, 0, /*in_tmp=*/false});
+  const size_t target_buckets = workers * 4;
+  std::array<size_t, 256> counts{};
+  std::array<size_t, 256> offsets{};
+  std::vector<std::array<size_t, 256>> worker_counts;
+  for (size_t sp = 0; sp < kMaxInitialSplits && work.size() < target_buckets;
+       ++sp) {
+    size_t best = work.size();
+    size_t best_len = 0;
+    for (size_t i = 0; i < work.size(); ++i) {
+      const size_t len = work[i].hi - work[i].lo;
+      if (len > 512 && work[i].pass_idx < active.size() && len > best_len) {
+        best = i;
+        best_len = len;
+      }
+    }
+    if (best == work.size() ||
+        best_len <= std::max<size_t>(512, count / (workers * 2))) {
+      break;
+    }
+    const MsdFrame f = work[best];
+    work[best] = work.back();
+    work.pop_back();
+    if (best_len >= kParallelSplitMinRows) {
+      if (worker_counts.empty()) {
+        worker_counts.resize(workers);
+      }
+      if (SplitFrameParallel(norm_keys, key_width, active.data(), active.size(),
+                             f, workers, out_base, tmp_base, worker_counts,
+                             work)) {
         continue;
       }
+    }
+    const size_t len = f.hi - f.lo;
+    const uint32_t* src = (f.in_tmp ? tmp_base : out_base) + f.lo;
+    size_t pi = f.pass_idx;
+    size_t non_zero = 0;
+    size_t pass = 0;
+    while (pi < active.size()) {
+      pass = active[pi];
       counts.fill(0);
-      for (size_t i = 0; i < count; ++i) {
+      for (size_t i = 0; i < len; ++i) {
         ++counts[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
       }
-      size_t non_zero_buckets = 0;
+      non_zero = 0;
       size_t sum = 0;
       for (size_t b = 0; b < 256; ++b) {
         const size_t c = counts[b];
-        if (c > 0) {
-          ++non_zero_buckets;
-        }
-        counts[b] = sum;
+        if (c > 0) ++non_zero;
+        offsets[b] = sum;
         sum += c;
       }
-      if (non_zero_buckets <= 1) {
-        continue;
-      }
-      for (size_t i = 0; i < count; ++i) {
-        const uint32_t idx = src[i];
-        const uint8_t byte =
-            norm_keys[static_cast<size_t>(idx) * key_width + pass];
-        dst[counts[byte]++] = idx;
-      }
-      std::swap(src, dst);
+      if (non_zero > 1) break;
+      ++pi;
     }
-  } else {
-    std::vector<std::array<size_t, 256>> worker_counts(workers);
-    OocQueryScope* scope = OocQueryScope::CurrentScope();
-    std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
-    const bool use_swc = SwcPolicy::TryReserve(
-        workers, 256, scope != nullptr ? scope->Grant() : nullptr, &swc_cache);
-    for (size_t pass = key_width; pass-- > 0;) {
-      if (diff_mask != nullptr && diff_mask[pass] == 0) {
-        continue;
+    if (non_zero <= 1) {
+      if (f.in_tmp) {
+        std::memcpy(out_base + f.lo, tmp_base + f.lo, len * sizeof(uint32_t));
       }
-      RunParallelTasks(workers, [&](size_t t) {
-        auto& local = worker_counts[t];
-        local.fill(0);
-        const size_t start = (t * count) / workers;
-        const size_t end = ((t + 1) * count) / workers;
-        for (size_t i = start; i < end; ++i) {
-          ++local[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
-        }
-      });
-      size_t non_zero_buckets = 0;
-      size_t sum = 0;
-      for (size_t b = 0; b < 256; ++b) {
-        size_t bucket_total = 0;
-        for (size_t t = 0; t < workers; ++t) {
-          const size_t c = worker_counts[t][b];
-          worker_counts[t][b] = sum;
-          sum += c;
-          bucket_total += c;
-        }
-        if (bucket_total > 0) {
-          ++non_zero_buckets;
-        }
-      }
-      if (non_zero_buckets <= 1) {
-        continue;
-      }
-      RunParallelTasks(workers, [&](size_t t) {
-        auto& offsets = worker_counts[t];
-        const size_t start = (t * count) / workers;
-        const size_t end = ((t + 1) * count) / workers;
-        if (use_swc) {
-          SwcPartitionScatter<uint32_t, 256> swc(dst, offsets.data());
-          if (swc.Init()) {
-            for (size_t i = start; i < end; ++i) {
-              const uint32_t idx = src[i];
-              const uint8_t byte =
-                  norm_keys[static_cast<size_t>(idx) * key_width + pass];
-              swc.Push(byte, idx);
-            }
-            swc.FlushAll();
-            return;
-          }
-        }
-        for (size_t i = start; i < end; ++i) {
-          const uint32_t idx = src[i];
-          const uint8_t byte =
-              norm_keys[static_cast<size_t>(idx) * key_width + pass];
-          dst[offsets[byte]++] = idx;
-        }
-      });
-      std::swap(src, dst);
+      continue;
     }
+    const bool dst_in_tmp = !f.in_tmp;
+    uint32_t* dst = (dst_in_tmp ? tmp_base : out_base) + f.lo;
+    for (size_t i = 0; i < len; ++i) {
+      const uint32_t idx = src[i];
+      dst[offsets[norm_keys[static_cast<size_t>(idx) * key_width + pass]]++] =
+          idx;
+    }
+    EmitSplitChildren(f, pi + 1, active.size(), dst_in_tmp, counts, offsets,
+                      out_base, tmp_base, work);
   }
-  if (src != out_order->data()) {
-    std::memcpy(out_order->data(), src, count * sizeof(uint32_t));
+  if (work.empty()) {
+    return;
+  }
+  if (work.size() == 1) {
+    std::vector<MsdFrame> stack;
+    stack.reserve(256);
+    RadixMsdSubRange(norm_keys, key_width, active.data(), active.size(),
+                     out_base, tmp_base, work[0], stack);
+    return;
+  }
+  std::sort(work.begin(), work.end(), [](const MsdFrame& a, const MsdFrame& b) {
+    return (a.hi - a.lo) > (b.hi - b.lo);
+  });
+  std::vector<uint8_t> started(work.size(), 0);
+  std::atomic<size_t> next{0};
+  const size_t run_workers = std::min(workers, work.size());
+  const Status par_st = RunParallelTasks(run_workers, [&](size_t) {
+    std::vector<MsdFrame> stack;
+    for (;;) {
+      const size_t wi = next.fetch_add(1, std::memory_order_relaxed);
+      if (wi >= work.size()) break;
+      started[wi] = 1;
+      RadixMsdSubRange(norm_keys, key_width, active.data(), active.size(),
+                       out_base, tmp_base, work[wi], stack);
+    }
+  });
+  if (!par_st.ok()) {
+    std::vector<MsdFrame> stack;
+    for (size_t wi = 0; wi < work.size(); ++wi) {
+      if (started[wi] == 0) {
+        started[wi] = 1;
+        RadixMsdSubRange(norm_keys, key_width, active.data(), active.size(),
+                         out_base, tmp_base, work[wi], stack);
+      }
+    }
   }
 }
 

@@ -1232,6 +1232,10 @@ struct LambScalar {
           return input;
       }
     }
+    if (builtin == ScalarFunctionId::kInternalScalePartialSum &&
+        input == ValueType::kBytes && second == ValueType::kInt64 && !third) {
+      return ValueType::kBytes;
+    }
     if ((builtin == ScalarFunctionId::kLpad ||
          builtin == ScalarFunctionId::kRpad) &&
         SliceInput(input) && second == ValueType::kInt64 &&

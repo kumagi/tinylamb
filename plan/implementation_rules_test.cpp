@@ -11759,15 +11759,18 @@ TEST_F(ImplementationRulesTest,
   const std::vector<ColumnName> lk{ColumnName("l", "pk")};
   const std::vector<ColumnName> rk{ColumnName("r", "pk")};
 
-  // Inner join preserves all FDs on both sides (right remapped by +3).
+  // Inner join preserves all FDs on both sides (right remapped by +3) plus the
+  // exact bidirectional equi-join key FDs (0 <-> 3).
   const TableStatistics inner =
       plan_detail::JoinedStats(ls, lsc, rs, rsc, JoinKind::kInner, 100, lk, rk);
   ASSERT_NE(inner.FunctionalDeps(), nullptr);
-  EXPECT_EQ(inner.FunctionalDeps()->size(), 6U);
+  EXPECT_EQ(inner.FunctionalDeps()->size(), 8U);
   EXPECT_TRUE(has_fd(inner, {0}, 2));
   EXPECT_TRUE(has_fd(inner, {1}, 2));
   EXPECT_TRUE(has_fd(inner, {3}, 5));
   EXPECT_TRUE(has_fd(inner, {4}, 5));
+  EXPECT_TRUE(has_fd(inner, {0}, 3));
+  EXPECT_TRUE(has_fd(inner, {3}, 0));
 
   // Left outer and Single preserve all left FDs; on right (null-supplying),
   // keep exact NOT NULL determinant (3 -> 5), drop nullable (4 -> 5) and
@@ -13989,6 +13992,51 @@ TEST_F(ImplementationRulesTest, ImplSetOpModelsR17CompactGroupAggDelegation) {
   EXPECT_GT(inter_big_ndv.cost_breakdown.spill_io, 0.0);
 
   ASSERT_SUCCESS(tx.Abort());
+}
+
+TEST_F(ImplementationRulesTest, CountStarFormsShareZeroArgCost) {
+  const ImplementationRule& rule = FindRule("aggregation");
+  const Expression kcol = ColumnValueExp(ColumnName("fact", "k"));
+  const Expression vcol = ColumnValueExp(ColumnName("fact", "v"));
+  const Plan leaf_plan = MakeValuesLeaf("fact");
+  Memo memo;
+  const GroupId leaf = memo.Build({"fact"});
+  const GroupId agg_g = memo.EnsureDerivedGroup({"fact"}, "agg");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = leaf_plan, .estimated_rows = 200.0}};
+
+  auto local_cost = [&](Expression count_expr) -> double {
+    LogicalExpression le{
+        .operation = LogicalOperator::kAggregation,
+        .children = {leaf},
+        .target_list = {NamedExpression("c", std::move(count_expr))},
+        .grouping_sets = {kcol}};
+    const auto alts = rule.Apply(memo, agg_g, le, children,
+                                 PhysicalProperties{}, RuleContext::Empty());
+    EXPECT_FALSE(alts.empty());
+    return alts.empty() ? -1.0 : alts.front().local_cost;
+  };
+
+  const double c_null_child =
+      local_cost(AggregateExpressionExp(AggregationType::kCount, nullptr));
+  const double c_star = local_cost(
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")));
+  const double c_one = local_cost(AggregateExpressionExp(
+      AggregationType::kCount, ConstantValueExp(Value(int64_t{1}))));
+  const double c_col =
+      local_cost(AggregateExpressionExp(AggregationType::kCount, vcol));
+  const double c_null_lit = local_cost(AggregateExpressionExp(
+      AggregationType::kCount, ConstantValueExp(Value())));
+  const double c_distinct_one =
+      local_cost(std::make_shared<AggregateExpression>(
+          AggregationType::kCount, ConstantValueExp(Value(int64_t{1})),
+          /*distinct=*/true));
+
+  EXPECT_DOUBLE_EQ(c_star, c_null_child);
+  EXPECT_DOUBLE_EQ(c_one, c_null_child);
+  EXPECT_DOUBLE_EQ(c_col, c_null_child + 20.0);
+  EXPECT_DOUBLE_EQ(c_null_lit, c_null_child + 20.0);
+  EXPECT_GT(c_distinct_one, c_null_child);
 }
 
 }  // namespace

@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -17,6 +18,7 @@
 
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/unwind_guard.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -892,6 +894,10 @@ TEST(PlanCacheParameterSlotTest,
      RebindPlanParametersAndCloneCompiledPlanRespectSlotMutability) {
   auto mutable_plan = std::make_shared<CompiledPlan>();
   mutable_plan->kind = CompiledPlan::Kind::kSelect;
+  mutable_plan->database = reinterpret_cast<const Database*>(0x500501);
+  mutable_plan->epoch = 9;
+  mutable_plan->opt_bits = CurrentPlanOptToggleBits();
+  mutable_plan->memory_settings = PlanMemorySettings::Current();
   mutable_plan->parameters = {Value(int64_t{1}), Value(std::string("a"))};
   auto slot0 = std::make_shared<ParameterSlot>(0, Value(int64_t{1}));
   auto slot1 = std::make_shared<ParameterSlot>(1, Value(std::string("a")));
@@ -920,6 +926,18 @@ TEST(PlanCacheParameterSlotTest,
       *mutable_plan, {Value(int64_t{42}), Value(std::string("b"))});
   const CompiledPlanPtr mutable_clone = CloneCompiledPlanForExecution(
       *mutable_plan, {Value(int64_t{7}), Value(std::string("c"))});
+  cache.Store("mutable_no_program_fp", mutable_plan);
+  EXPECT_EQ(cache.Find("mutable_no_program_fp", mutable_plan->database,
+                       mutable_plan->epoch, mutable_plan->opt_bits,
+                       mutable_plan->memory_settings),
+            nullptr);
+  mutable_plan->program = std::make_shared<const HighQuery>(
+      HighQuery{.program = HighProgram(std::vector<LambOp>{}),
+                .transfers = {},
+                .memory = {}});
+  EXPECT_FALSE(RebindPlanParameters(
+      *mutable_plan, {Value(int64_t{99}), Value(std::string("z"))}));
+  EXPECT_EQ(slot0->GetValue(), Value(int64_t{42}));
   cache.Store("imm_select_fp", immutable_plan);
   const CompiledPlanPtr fetched = cache.Find(
       "imm_select_fp", immutable_plan->database, immutable_plan->epoch,
@@ -1041,6 +1059,79 @@ TEST(PlanCacheParameterSlotTest,
   EXPECT_FALSE(check(Value::Bytes(std::string(4, '\0')), v_vec));
   EXPECT_FALSE(check(n1, n2));
   EXPECT_TRUE(check(n1, Value::Numeric(Numeric128::FromInt64(5, 1))));
+}
+
+TEST(PlanCacheToggleInvalidationTest,
+     EffectiveDopIgnoresTransientConcurrencyAndTracksConfiguredCap) {
+  std::string saved_max;
+  bool had_saved_max = false;
+  if (const char* cur = platform::GetEnv("TINYLAMB_MAX_THREADS")) {
+    saved_max = cur;
+    had_saved_max = true;
+  }
+  const UnwindGuard restore_env([&] {
+    if (had_saved_max) {
+      (void)platform::SetEnv("TINYLAMB_MAX_THREADS", saved_max.c_str(), 1);
+    } else {
+      (void)platform::UnsetEnv("TINYLAMB_MAX_THREADS");
+    }
+  });
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+  auto& global = PreparedPlanCache::Instance();
+  global.Clear();
+  const UnwindGuard cleanup([&] { global.Clear(); });
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MAX_THREADS", "1", 1), 0);
+  const PlanMemorySettings mem_1 = PlanMemorySettings::Current();
+  EXPECT_EQ(mem_1.effective_dop, 1U);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MAX_THREADS", "8", 1), 0);
+  const size_t hw_cap_8 = ParallelWorkerCount(8);
+  const PlanMemorySettings mem_8 = PlanMemorySettings::Current();
+  EXPECT_EQ(mem_8.effective_dop, hw_cap_8);
+  if (hw_cap_8 >= 2U) {
+    EXPECT_NE(mem_1, mem_8);
+    EXPECT_NE(PlanCacheKeyWithSettings("dop-fp", 0, mem_1),
+              PlanCacheKeyWithSettings("dop-fp", 0, mem_8));
+  }
+
+  // Transient active/snapshot_reads fluctuations inside a fixed coordinator
+  // budget must leave effective_dop and cache lookups unchanged.
+  std::atomic<size_t> outstanding{1};
+  std::atomic<size_t> reads{1};
+  {
+    ScopedQueryParallelismBudget budget(&outstanding, 8, &reads);
+    const PlanMemorySettings solo = PlanMemorySettings::Current();
+    EXPECT_EQ(solo.effective_dop, hw_cap_8);
+
+    auto plan = std::make_shared<CompiledPlan>();
+    plan->memory_settings = solo;
+    plan->opt_bits = CurrentPlanOptToggleBits();
+    StoreThreadCompiledPlan("dop-fp", plan);
+    global.Store("dop-fp", plan);
+
+    for (const auto [act, rd] : std::vector<std::pair<size_t, size_t>>{
+             {1, 1}, {2, 2}, {5, 4}, {8, 8}, {16, 4}, {3, 1}, {4, 4}}) {
+      outstanding.store(act, std::memory_order_relaxed);
+      reads.store(rd, std::memory_order_relaxed);
+      EXPECT_EQ(PlanMemorySettings::Current(), solo)
+          << "act=" << act << " rd=" << rd;
+      EXPECT_EQ(FindThreadCompiledPlan("dop-fp", nullptr, 0), plan)
+          << "act=" << act << " rd=" << rd;
+      EXPECT_EQ(global.Find("dop-fp", nullptr, 0), plan)
+          << "act=" << act << " rd=" << rd;
+    }
+  }
+
+  // A tighter configured coordinator cpu_slots cap still yields a distinct key.
+  if (hw_cap_8 >= 2U) {
+    ScopedQueryParallelismBudget tight(&outstanding, 1, &reads);
+    const PlanMemorySettings mem_slot1 = PlanMemorySettings::Current();
+    EXPECT_EQ(mem_slot1.effective_dop, 1U);
+    EXPECT_EQ(FindThreadCompiledPlan("dop-fp", nullptr, 0), nullptr);
+    EXPECT_EQ(global.Find("dop-fp", nullptr, 0), nullptr);
+  }
 }
 
 }  // namespace tinylamb
