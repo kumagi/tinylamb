@@ -576,7 +576,7 @@ std::optional<ColumnStats> TryDeriveAggregateStats(
   }
   const ValueType vt = out_col.Type();
   const AggregationType at = ae.GetType();
-  if (in_stats.Rows() == 0) {
+  if (in_stats.LiveRows() == 0) {
     if (!is_scalar || out_rows != 1) {
       return std::nullopt;
     }
@@ -590,16 +590,22 @@ std::optional<ColumnStats> TryDeriveAggregateStats(
 
   const bool is_count_star =
       at == AggregationType::kCount && !ae.Distinct() &&
-      (!ae.Child() || (ae.Child()->Type() == TypeTag::kConstantValue &&
-                       !ContainsParameterSlot(ae.Child()) &&
-                       !ae.Child()->AsConstantValue().GetValue().IsNull()));
+      (!ae.Child() ||
+       (ae.Child()->Type() == TypeTag::kColumnValue &&
+        ae.Child()->AsColumnValue().GetColumnName().name == "*") ||
+       (ae.Child()->Type() == TypeTag::kConstantValue &&
+        !ContainsParameterSlot(ae.Child()) &&
+        !ae.Child()->AsConstantValue().GetValue().IsNull()));
   if (is_count_star) {
     return plan_detail::MakeBoundedNormalStats(ValueType::kInt64, out_rows, 0,
                                                gsd.k_avg, gsd.var_k, gsd.k_min,
                                                gsd.k_max, out_rows);
   }
 
-  if (!ae.Child() || ae.Child()->Type() != TypeTag::kColumnValue) {
+  // An empty ANALYZE followed by inserts tells us group sizes but nothing
+  // about the distribution (including nullability) of any argument.
+  if (in_stats.Rows() == 0 || !ae.Child() ||
+      ae.Child()->Type() != TypeTag::kColumnValue) {
     return std::nullopt;
   }
   const int off = in_sc.Offset(ae.Child()->AsColumnValue().GetColumnName());
@@ -1095,9 +1101,11 @@ TableStatistics plan_detail::GroupedStats(
   std::vector<ColumnStats> cols;
   cols.reserve(output.ColumnCount());
   std::vector<int> out_to_src(output.ColumnCount(), -1);
+  const size_t live_rows = in_stats.LiveRows();
+  const bool empty_baseline = in_stats.Rows() == 0 && live_rows > 0;
   const bool single_key = keys.size() == 1;
   const ColumnStats* single_key_col = nullptr;
-  if (single_key && keys[0].expression &&
+  if (!empty_baseline && single_key && keys[0].expression &&
       keys[0].expression->Type() == TypeTag::kColumnValue) {
     const int off =
         in_sc.Offset(keys[0].expression->AsColumnValue().GetColumnName());
@@ -1106,11 +1114,11 @@ TableStatistics plan_detail::GroupedStats(
       single_key_col = &in_stats.Column(static_cast<size_t>(off));
     }
   }
-  const GroupSizeDist gsd = ComputeGroupSizeDist(in_stats.Rows(), out_rows,
-                                                 keys.empty(), single_key_col);
+  const GroupSizeDist gsd =
+      ComputeGroupSizeDist(live_rows, out_rows, keys.empty(), single_key_col);
   for (size_t i = 0; i < output.ColumnCount(); ++i) {
     const ValueType vt = output.GetColumn(i).Type();
-    if (i < keys.size() && out_rows > 0) {
+    if (i < keys.size() && out_rows > 0 && !empty_baseline) {
       const ColumnStats* child_col = nullptr;
       if (keys[i].expression &&
           keys[i].expression->Type() == TypeTag::kColumnValue) {
@@ -1212,8 +1220,12 @@ TableStatistics plan_detail::GroupedStats(
     cols.emplace_back(vt);
   }
   TableStatistics stats(output);
+  // Without a baseline, let Assign infer measurement solely from derived
+  // columns (COUNT(*) can still be estimated from the live cardinality).
   stats.Assign(out_rows, std::move(cols), /*layout_generation=*/0,
-               in_stats.IsMeasured() ? std::optional<bool>(true) : std::nullopt,
+               in_stats.IsMeasured() && !empty_baseline
+                   ? std::optional<bool>(true)
+                   : std::nullopt,
                /*row_sample=*/nullptr,
                RemapFunctionalDeps(in_stats.FunctionalDeps(), out_to_src));
   return stats;

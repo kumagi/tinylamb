@@ -19,6 +19,7 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "plan/plan.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
@@ -316,6 +317,29 @@ TEST_F(LogicalSubqueryEntryTest, InListElementsAfterFirstAreDemandEvaluated) {
   EXPECT_EQ(max_rows, "2;3;4");
   EXPECT_TRUE(Unnested(max_sql)) << Explain(max_sql);
   EXPECT_EQ(raising_rows, "1");
+}
+
+TEST_F(LogicalSubqueryEntryTest, ScalarAggregateEstimatesAfterEmptyAnalyze) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE t (k INT64)"), "");
+  ASSERT_EQ(ErrorOf("ANALYZE t"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO t VALUES (1), (2), (3)"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  for (const std::string agg : {"MIN(k)", "MAX(k)", "SUM(k)", "COUNT(*)"}) {
+    SCOPED_TRACE(agg);
+    const std::string sql =
+        "SELECT * FROM (SELECT " + agg + " AS n FROM t) a WHERE n > 0";
+    const auto plan = TryLowerLogical(sql);
+
+    ASSERT_TRUE(plan.HasValue());
+    ASSERT_NE(plan.Value(), nullptr);
+    // EXPLAIN rounds positive fractional estimates to the nearest integer.
+    EXPECT_GT(plan.Value()->ExplainInfo().estimated_rows.value_or(0.0), 0.0);
+    EXPECT_EQ(plan.Value()->EmitRowCount(), 1U);
+    EXPECT_NE(ExplainAnalyze(sql).find("Actual Rows: 1"), std::string::npos);
+  }
 }
 
 TEST_F(LogicalSubqueryEntryTest, HavingSubqueriesUnnestAfterAggregation) {

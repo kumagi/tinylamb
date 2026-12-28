@@ -54,6 +54,7 @@
 #include "plan/limit_plan.hpp"
 #include "plan/normalize/rbo_passes.hpp"
 #include "plan/plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -1035,6 +1036,63 @@ TEST_F(AggregateShapeTest, AGroupedNodeWithAHavingCarriesTheFilter) {
                          children, positioned, RuleContext::Empty())
                   .empty());
   EXPECT_TRUE(DefaultImplementationRules().Contains("aggregation"));
+}
+
+TEST_F(AggregateShapeTest, ScalarStatsDistinguishEmptyAnalyzeFromEmptyInput) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  Table table(schema, 1);
+  TableStatistics stats(schema);
+  stats.Assign(0,
+               {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {},
+                                          {}, {}, 0.0)},
+               1, true);
+  const auto empty = std::make_shared<FullScanPlan>(table, stats);
+  stats.SetModificationCount(50);
+  const auto grown = std::make_shared<FullScanPlan>(table, stats);
+  const auto positive =
+      BinaryExpressionExp(ColumnValueExp("n"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0)));
+
+  for (const auto type : {AggregationType::kSum, AggregationType::kMin,
+                          AggregationType::kMax, AggregationType::kCount}) {
+    const std::vector<NamedExpression> targets{
+        {"n", AggregateExpressionExp(type, K())}};
+    const auto agg = std::make_shared<AggregationPlan>(grown, targets);
+    const AggregationPlan empty_agg(empty, targets);
+
+    EXPECT_FALSE(agg->GetStats().IsMeasured());
+    EXPECT_TRUE(agg->GetStats().Column(0).Unmeasured());
+    EXPECT_EQ(SelectionPlan(agg, positive).EmitRowCount(), 1U);
+    EXPECT_TRUE(empty_agg.GetStats().IsMeasured());
+    EXPECT_EQ(empty_agg.GetStats().Column(0).NullCount(),
+              type == AggregationType::kCount ? 0U : 1U);
+  }
+
+  const AggregationPlan grouped(
+      grown,
+      AggregatePayload{.group_keys = {{"k", K()}},
+                       .aggregates = {{"n", AggregateExpressionExp(
+                                                AggregationType::kMax, K())}},
+                       .estimated_groups = 5.0},
+      AggregationStrategy::kHash);
+
+  EXPECT_FALSE(grouped.GetStats().IsMeasured());
+  EXPECT_TRUE(grouped.GetStats().Column(0).Unmeasured());
+  EXPECT_TRUE(grouped.GetStats().Column(1).Unmeasured());
+
+  for (const auto& count :
+       {CountStar(),
+        NamedExpression("n", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("*")))}) {
+    const auto agg = std::make_shared<AggregationPlan>(
+        grown, std::vector<NamedExpression>{count});
+
+    ASSERT_TRUE(agg->GetStats().IsMeasured());
+    const auto& mcv = agg->GetStats().Column(0).MostCommonValues();
+    ASSERT_EQ(mcv.size(), 1U);
+    EXPECT_EQ(mcv.front().value, Value(50));
+    EXPECT_EQ(SelectionPlan(agg, positive).EmitRowCount(), 1U);
+  }
 }
 
 TEST_F(AggregateShapeTest, TheGroupedEstimateIsTheDistinctKeyCount) {
