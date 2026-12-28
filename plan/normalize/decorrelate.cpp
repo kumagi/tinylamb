@@ -963,6 +963,7 @@ NodePtr CloneRenamedNode(const LogicalNode& src,  // NOLINT(misc-no-recursion)
   out->is_base_group = false;
   out->tag_hint = src.tag_hint;
   out->rbo_flags = src.rbo_flags;
+  out->rbo_input_fingerprint = src.rbo_input_fingerprint;
   out->kids.reserve(src.kids.size());
   for (const NodePtr& k : src.kids) {
     out->kids.push_back(CloneRenamedNode(*k, rel_map));

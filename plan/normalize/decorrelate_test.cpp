@@ -3306,5 +3306,35 @@ TEST(DecorrelateTest, UncorrelatedMarkGuardChecksResolvedPredicateThrowSafety) {
   EXPECT_FALSE(ContainsOp(*typed.root, LO::kApply));
 }
 
+TEST(DecorrelateTest, CloneRenamedLogicalNodePreservesRboFlagsAndFingerprint) {
+  auto leaf = MakeScan("o");
+  leaf->rbo_flags = kRboCteColPruned | kRboCteDisjPushed;
+  leaf->rbo_input_fingerprint = 0x123456789ABCDEF0ULL;
+  auto limit = MakeUnaryLogicalNode(
+      LE{.operation = LO::kLimit, .limit_count = size_t{10}}, std::move(leaf));
+  limit->rbo_flags = kRboUnionLimitPushed;
+  limit->rbo_input_fingerprint = 10U;
+
+  auto same_clone = CloneRenamedLogicalNode(*limit, {});
+  auto renamed_clone = CloneRenamedLogicalNode(*limit, {{"o", "o_copy"}});
+
+  ASSERT_NE(same_clone, nullptr);
+  ASSERT_EQ(same_clone->kids.size(), 1U);
+  EXPECT_EQ(same_clone->rbo_flags, kRboUnionLimitPushed);
+  EXPECT_EQ(same_clone->rbo_input_fingerprint, 10U);
+  EXPECT_EQ(same_clone->kids[0]->rbo_flags,
+            kRboCteColPruned | kRboCteDisjPushed);
+  EXPECT_EQ(same_clone->kids[0]->rbo_input_fingerprint, 0x123456789ABCDEF0ULL);
+
+  ASSERT_NE(renamed_clone, nullptr);
+  ASSERT_EQ(renamed_clone->kids.size(), 1U);
+  EXPECT_EQ(renamed_clone->rbo_flags, kRboUnionLimitPushed);
+  EXPECT_EQ(renamed_clone->rbo_input_fingerprint, 10U);
+  EXPECT_EQ(renamed_clone->kids[0]->rbo_flags,
+            kRboCteColPruned | kRboCteDisjPushed);
+  EXPECT_EQ(renamed_clone->kids[0]->rbo_input_fingerprint,
+            0x123456789ABCDEF0ULL);
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize
