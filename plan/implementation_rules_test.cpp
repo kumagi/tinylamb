@@ -15172,6 +15172,40 @@ TEST_F(ImplementationRulesTest,
   EXPECT_NEAR(oor_rows, 1000.0 * sel_oor, 1e-6);
   EXPECT_LE(oor_rows, 500.0);
 
+  // Neither projection nor a parameterized filter (no precomputed stats)
+  // may revert to the ANALYZE population.
+  const auto param_pred = BinaryExpressionExp(
+      ColumnValueExp("v"), BinaryOperation::kEquals,
+      std::make_shared<ParameterSlot>(0, Value(int64_t{5})));
+  for (const auto& st : {grown_st, shrunk_st, empty_grown_st}) {
+    st->SetUnanalyzedDeltaUpper(st->ModificationCount());
+    const Plan projected = std::make_shared<ProjectionPlan>(
+        std::make_shared<FullScanPlan>(*tbl, *st),
+        std::vector<NamedExpression>{
+            NamedExpression("v", ColumnValueExp("v"))});
+    const auto& ps = projected->GetStats();
+    const SelectionPlan lazy(projected, param_pred);
+    const SelectionPlan eager(projected, param_pred, ps);
+    const double expected = plan_detail::EstimateLiveFilteredRows(
+        ps, projected->GetSchema(), param_pred);
+
+    EXPECT_EQ(ps.Rows(), st->Rows());
+    EXPECT_EQ(ps.LiveRows(), st->LiveRows());
+    EXPECT_EQ(ps.OorModificationCount(), st->OorModificationCount());
+    EXPECT_EQ(ps.LayoutGeneration(), 0U);
+    EXPECT_FALSE(ps.UnanalyzedDeltaUpper().has_value());
+    EXPECT_GT(expected, 0.0);
+    EXPECT_EQ(lazy.EmitRowCount(), std::ceil(expected));
+    EXPECT_EQ(eager.EmitRowCount(), lazy.EmitRowCount());
+    EXPECT_EQ(lazy.GetStats().LiveRows(), lazy.EmitRowCount());
+    if (st->Rows() == 0) {
+      EXPECT_FALSE(lazy.GetStats().Column(0).IsMeasured());
+    }
+  }
+  const Plan grown_scan = std::make_shared<FullScanPlan>(*tbl, *grown_st);
+  EXPECT_EQ(SelectionPlan(grown_scan, oor_pred).EmitRowCount(),
+            std::ceil(oor_rows));
+
   // IndexScanPlan and IndexOnlyScanPlan reflect LiveRows() while keeping
   // analyzed `Rows()` on the stats struct.
   const IndexScanPlan is_grown(*tbl, idx, *grown_st, {}, {}, true, nullptr, {});

@@ -2,6 +2,7 @@
 
 #include "plan/selection_plan.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <mutex>
 #include <ostream>
@@ -15,10 +16,37 @@
 #include "plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/product_plan.hpp"
 #include "table/table_statistics.hpp"
 
 namespace tinylamb {
+namespace {
+
+TableStatistics FilteredStats(const TableStatistics& input, const Schema& sc,
+                              const Expression& pred) {
+  TableStatistics filtered = input.Filter(sc, pred);
+  const size_t live = input.LiveRows();
+  // Keep contradictions proven by Filter, but not a zero that came only
+  // from an empty ANALYZE snapshot followed by inserts.
+  if (live == input.Rows() || (input.Rows() != 0 && filtered.Rows() == 0)) {
+    return filtered;
+  }
+  const double rows =
+      std::ceil(plan_detail::EstimateLiveFilteredRows(input, sc, pred));
+  const size_t target =
+      rows >= static_cast<double>(live) ? live : static_cast<size_t>(rows);
+  return filtered.ScaleCardinality(target,
+                                   /*is_subset=*/target <= filtered.Rows());
+}
+
+}  // namespace
+
+SelectionPlan::SelectionPlan(Plan src, Expression exp,
+                             const TableStatistics& stat)
+    : src_(std::move(src)),
+      exp_(std::move(exp)),
+      stats_(FilteredStats(stat, src_->GetSchema(), exp_)) {}
 
 // EmitExecutor lives in the relational factory
 // (executor/relational_factory.cpp).
@@ -30,7 +58,7 @@ size_t SelectionPlan::AccessRowCount() const { return src_->AccessRowCount(); }
 const TableStatistics& SelectionPlan::GetStats() const {
   std::scoped_lock lock(stats_mu_);
   if (!stats_.has_value()) {
-    stats_.emplace(src_->GetStats().Filter(src_->GetSchema(), exp_));
+    stats_.emplace(FilteredStats(src_->GetStats(), src_->GetSchema(), exp_));
   }
   return *stats_;
 }

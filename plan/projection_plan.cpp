@@ -1375,6 +1375,10 @@ TableStatistics plan_detail::ProjectedStats(
              ProjectRowSample(src.RowSampleDataPtr().get(), src_sc, targets,
                               out_to_src),
              RemapFunctionalDeps(src.FunctionalDeps(), out_to_src));
+  // Projection preserves the population, but not the layout proof (or its
+  // associated UnanalyzedDeltaUpper).
+  res.SetModificationCount(src.ModificationCount());
+  res.SetDeletedModificationCount(src.DeletedModificationCount());
   return res;
 }
 
