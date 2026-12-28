@@ -2315,6 +2315,89 @@ TEST_F(FullScanIteratorTest,
 }
 
 TEST_F(FullScanIteratorTest,
+       MidScanVarcharAndCompositeRuntimeFilterClearCachedMatches) {
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema("MidRfCacheTbl",
+                        {Column("id", ValueType::kInt64),
+                         Column("label", ValueType::kVarChar)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "MidRfCacheTbl"));
+    for (int64_t i = 0; i < 64; ++i) {
+      const char* lbl = (i % 4 == 0) ? "keep" : "drop";
+      ASSERT_SUCCESS(
+          table.Insert(setup.txn_, Row({Value(i), Value(lbl)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "MidRfCacheTbl"));
+  ASSERT_NE(BuildLSTableStore(reader.txn_, table), nullptr);
+
+  // Build an INT64 runtime filter so SeekLSTableRow populates the block match
+  // cache before mid-scan VARCHAR / composite filters are attached.
+  std::vector<int64_t> id_keys;
+  for (int64_t i = 0; i < 64; i += 2) {
+    id_keys.push_back(i);
+  }
+  std::vector<std::unique_ptr<RuntimeFilter>> id_preds;
+  id_preds.push_back(std::make_unique<ExactSetRuntimeFilter>(id_keys, true));
+  RuntimeFilterGroup id_rf(std::move(id_preds), &id_keys);
+
+  StringRuntimeFilterBuilder vbuilder;
+  vbuilder.Observe("keep");
+  const std::shared_ptr<const RuntimeFilterGroup> vrf = vbuilder.Build();
+
+  StringRuntimeFilterBuilder cbuilder(true);
+  std::string keep_key;
+  AppendTupleKeyInt64(&keep_key, 8);
+  AppendTupleKeyString(&keep_key, "keep", false);
+  cbuilder.Observe(keep_key);
+  const std::shared_ptr<const RuntimeFilterGroup> crf = cbuilder.Build();
+
+  TableScanOptions opts;
+  opts.runtime_filter = &id_rf;
+  opts.key_column = 0;
+  opts.runtime_filter_type = ValueType::kInt64;
+
+  Iterator vit = table.BeginFullScan(reader.txn_, opts);
+  ASSERT_TRUE(vit.IsValid());
+  ASSERT_EQ((*vit)[0].AsInt64(), 0);
+  ++vit;
+  ASSERT_TRUE(vit.IsValid());
+  ASSERT_EQ((*vit)[0].AsInt64(), 2);
+  vit.AddVarcharRuntimeFilter(vrf.get(), 1);
+  std::vector<int64_t> v_ids;
+  while (vit.IsValid()) {
+    v_ids.push_back((*vit)[0].AsInt64());
+    ++vit;
+  }
+  EXPECT_EQ(v_ids.size(), 15U);
+  for (int64_t id : v_ids) {
+    EXPECT_EQ(id % 4, 0);
+    EXPECT_GE(id, 4);
+  }
+
+  Iterator cit = table.BeginFullScan(reader.txn_, opts);
+  ASSERT_TRUE(cit.IsValid());
+  ASSERT_EQ((*cit)[0].AsInt64(), 0);
+  ++cit;
+  ASSERT_TRUE(cit.IsValid());
+  ASSERT_EQ((*cit)[0].AsInt64(), 2);
+  cit.AddCompositeRuntimeFilter(crf.get(), {0, 1}, {0, 0});
+  std::vector<int64_t> c_ids;
+  while (cit.IsValid()) {
+    c_ids.push_back((*cit)[0].AsInt64());
+    ++cit;
+  }
+  ASSERT_EQ(c_ids.size(), 1U);
+  EXPECT_EQ(c_ids[0], 8);
+
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST_F(FullScanIteratorTest,
        ProjectedScanWithUnprojectedCollatedColumnUsesRowPlanAndMatches) {
   {
     auto setup = db_->BeginContext();

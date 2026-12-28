@@ -1642,6 +1642,7 @@ void FullScanIterator::AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
   }
   varchar_runtime_filters_.push_back({.group = group, .column = column});
   RefreshLSTableStoreForFilterColumns();
+  ClearLSTableMatchCache();
   if (EnforcesVarcharRuntimeFilters()) {
     ReseekWithRuntimeFilters();
   }
@@ -1680,6 +1681,7 @@ void FullScanIterator::AddCompositeRuntimeFilter(
   }
   composite_runtime_filters_.push_back({group, columns, case_insensitive});
   RefreshLSTableStoreForFilterColumns();
+  ClearLSTableMatchCache();
   if (EnforcesCompositeRuntimeFilters()) {
     ReseekWithRuntimeFilters();
   }
