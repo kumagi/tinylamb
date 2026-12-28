@@ -4903,8 +4903,9 @@ LambSsaProgram BuildFusedGroupAggSsa(
   const uint8_t miss_a = b.AddAliasDomain("miss", /*readonly=*/false);
   const uint8_t cnt_a = b.AddAliasDomain("star_cnt", /*readonly=*/false);
 
-  // Omit `deref_bytes` on fg_desc so LICM does not speculatively hoist cold
-  // `miss`/`table`/`agg` descriptor loads across the fused row loop.
+  // Keep deref_bytes=0: LLVM LICM hoists cold `miss`/`table`/`agg` descriptor
+  // loads into the preheader, stripping !alias.scope/!noalias and spilling
+  // %rsp past G5's 8% worst-fn limit.
   const SsaValueId fg_desc = b.AddParam({.name = "fg_desc",
                                          .type = SsaType::Ptr(in_a),
                                          .align = alignof(FgDesc),

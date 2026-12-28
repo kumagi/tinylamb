@@ -469,8 +469,7 @@ std::optional<LambSsaProgram> BuildHtProbeSsa(const StageProgram& stage,
     const SsaValueId bs_tbl =
         table != kInvalidSsaValue
             ? table
-            : b.DescLoad(desc, offsetof(Desc, table), SsaType::Ptr(a_table),
-                         /*is_volatile=*/true);
+            : b.DescLoad(desc, offsetof(Desc, table), SsaType::Ptr(a_table));
     const SsaValueId word =
         b.LoadAt(bs_tbl, b.LShr(slot, b.ConstI64(6)), SsaType::I64(), 8);
     const SsaValueId bit =
@@ -946,6 +945,9 @@ std::optional<LambSsaProgram> BuildHtInsertBuildSsa(const StageProgram& stage,
       .name = "desc",
       .type = SsaType::Ptr(a_desc),
       .align = alignof(void*),
+      // Keep deref_bytes=0: LLVM LICM hoists descriptor loads across the
+      // insert loop, pushing Tier A tinylamb_ht_build_flat16 %rsp from 3.77%
+      // to 8.54% (> 8.00% G5 limit).
       .deref_bytes = 0,
       .nonnull = true,
       .noalias = true,
@@ -1130,7 +1132,9 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
       .name = "desc",
       .type = SsaType::Ptr(a_desc),
       .align = alignof(void*),
-      .deref_bytes = 0,  // Omit deref so LICM does not hoist cold pointers.
+      // Keep deref_bytes=0: LLVM LICM hoists cold descriptor loads into
+      // *.lr.ph, stripping !alias.scope/!noalias and spilling %rsp (17-20%).
+      .deref_bytes = 0,
       .nonnull = true,
       .noalias = true,
       .readonly = true,
@@ -1218,7 +1222,8 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
   if (is_u128) {
     // Compact single-pass u128 probe: `deref_bytes = 0` keeps input pointers
     // dead during the salted chain walk and output pointers dead during key
-    // extraction -> minimal live GPRs and near-zero `%rsp` spills.
+    // extraction (avoids LICM hoisting that strips alias metadata and spills
+    // %rsp to ~20%).
     auto rl = b.BeginLoop(SsaRegionKind::kLoopVec, "u128.r", begin, end,
                           std::array{c_zero}, 1, 0, 0, true, true);
     const SsaValueId r = rl.iv;
@@ -1830,7 +1835,10 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSpecSsa(
       .name = "desc",
       .type = SsaType::Ptr(a_desc),
       .align = alignof(void*),
-      .deref_bytes = 0,  // Omit deref so LICM does not hoist cold pointers.
+      // Keep deref_bytes=0: LLVM LICM hoists cold descriptor loads across the
+      // probe loop, pushing composite_s* avg %rsp to 8.42% and worst to 12.63%
+      // (sc00) / 10.81% (s8008) vs 2.6% / 5.31% with deref_bytes=0.
+      .deref_bytes = 0,
       .nonnull = true,
       .noalias = true,
       .readonly = true,
@@ -2193,7 +2201,9 @@ CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel, JitCompileTier tier) {
   }
   if (!prog) return nullptr;
   // Micro-buffers are explicitly constructed over caller-provided L1 stack
-  // arrays (zero JIT allocas); run all other orthogonal LambSSA passes.
+  // arrays (zero JIT allocas); keeping L25 off here avoids double-wrapping
+  // `star_step_direct`'s hand-built mbuf/prefetch loops (26 allocas, 14.1%
+  // rsp).
   LambSsaOptOptions opt;
   opt.target_vec_lanes_64 = simd_w;
   opt.enable_micro_buffer = false;
@@ -2254,7 +2264,6 @@ class StarStepDirectSpecCache {
               if (!prog) return nullptr;
               LambSsaOptOptions opt;
               opt.target_vec_lanes_64 = simd_w;
-              opt.enable_micro_buffer = false;
               auto mod = CompileLambSsaProgram(*prog, tier, sym, opt);
               if (mod) {
                 g_k17_monomorphic_probe_spec_compiles.fetch_add(1, kRlx);
@@ -2353,7 +2362,6 @@ class CompositeSpecCache {
               if (!prog) return nullptr;
               LambSsaOptOptions opt;
               opt.target_vec_lanes_64 = simd_w;
-              opt.enable_micro_buffer = false;
               auto mod = CompileLambSsaProgram(*prog, tier, local_sym, opt);
               if (mod) {
                 g_k17_monomorphic_probe_spec_compiles.fetch_add(1, kRlx);
