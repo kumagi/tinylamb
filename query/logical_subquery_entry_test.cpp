@@ -1320,6 +1320,129 @@ TEST_F(LogicalSubqueryEntryTest, ParenthesizedJoinsPreserveAssociativity) {
             "2;3");
 }
 
+TEST_F(LogicalSubqueryEntryTest, JoinUsingLowersDirectlyForAllJoinKinds) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE u_l (lv INT64, k INT64, k2 INT64);",
+           "INSERT INTO u_l VALUES (10, 1, 100), (20, 2, 200), (30, NULL, "
+           "300);",
+           "CREATE TABLE u_r (rv INT64, k INT64, k2 INT64);",
+           "INSERT INTO u_r VALUES (11, 1, 100), (22, 2, 999), (44, 4, 400), "
+           "(55, NULL, 500);",
+           "CREATE TABLE u_m (k INT64, mv INT64);",
+           "INSERT INTO u_m VALUES (1, 1000), (5, 5000);",
+           "CREATE TABLE u_plain (pid INT64);",
+           "INSERT INTO u_plain VALUES (1);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string inner_sql =
+      "SELECT * FROM u_l JOIN u_r USING (k, k2) ORDER BY k";
+  const std::string left_sql =
+      "SELECT k, u_l.k AS lk, u_r.k AS rk, lv, rv FROM u_l LEFT JOIN u_r "
+      "USING (k) ORDER BY k NULLS LAST";
+  const std::string right_sql =
+      "SELECT k, u_l.k AS lk, u_r.k AS rk, lv, rv FROM u_l RIGHT JOIN u_r "
+      "USING (k) ORDER BY k NULLS LAST";
+  const std::string full_sql =
+      "SELECT k, u_l.k AS lk, u_r.k AS rk, lv, rv FROM u_l FULL JOIN u_r "
+      "USING (k) ORDER BY k NULLS LAST, lv NULLS LAST, rv NULLS LAST";
+  const std::string full_star_sql =
+      "SELECT * FROM u_l FULL JOIN u_m USING (k) "
+      "ORDER BY k NULLS LAST, lv NULLS LAST";
+  const std::string chained_full_sql =
+      "SELECT k, lv, u_r.rv, mv FROM u_l FULL JOIN u_r USING (k) "
+      "FULL JOIN u_m USING (k) "
+      "ORDER BY k NULLS LAST, lv NULLS LAST, u_r.rv NULLS LAST";
+  const std::string qual_star_sql =
+      "SELECT u_l.*, u_m.* FROM u_l JOIN u_m USING (k) ORDER BY u_l.k";
+  const std::string except_sql =
+      "SELECT * EXCEPT (k) FROM u_l JOIN u_m USING (k) ORDER BY lv";
+  const std::string replace_sql =
+      "SELECT * REPLACE (k * 10 AS k) FROM u_l FULL JOIN u_m USING (k) "
+      "WHERE k IS NOT NULL ORDER BY k";
+  const std::string group_full_sql =
+      "SELECT k, COUNT(*) FROM u_l FULL JOIN u_m USING (k) "
+      "GROUP BY k ORDER BY k NULLS LAST";
+  const std::string on_after_using_sql =
+      "SELECT k, pid FROM u_l JOIN u_m USING (k) JOIN u_plain ON k = pid";
+  const std::string paren_using_sql =
+      "SELECT * FROM u_l LEFT JOIN (u_r JOIN u_m USING (k)) USING (k) "
+      "ORDER BY k NULLS LAST";
+  const std::string order_hidden_using =
+      "SELECT lv, mv FROM u_l FULL JOIN u_m USING (k) "
+      "WHERE k IS NOT NULL ORDER BY k";
+  const std::string corr_subq_using =
+      "SELECT k FROM u_l FULL JOIN u_m USING (k) "
+      "WHERE EXISTS (SELECT 1 FROM u_plain WHERE u_plain.pid = k)";
+
+  for (const std::string& sql :
+       {inner_sql, left_sql, right_sql, full_sql, full_star_sql,
+        chained_full_sql, qual_star_sql, except_sql, replace_sql,
+        group_full_sql, on_after_using_sql, paren_using_sql, order_hidden_using,
+        corr_subq_using}) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows(inner_sql), "1|100|10|11");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"k", "k2", "lv", "rv"}));
+  EXPECT_EQ(Rows(left_sql), "1|1|1|10|11;2|2|2|20|22;NULL|NULL|NULL|30|NULL");
+  EXPECT_EQ(Rows(right_sql),
+            "1|1|1|10|11;2|2|2|20|22;4|NULL|4|NULL|44;NULL|NULL|NULL|NULL|55");
+  EXPECT_EQ(Rows(full_sql),
+            "1|1|1|10|11;2|2|2|20|22;4|NULL|4|NULL|44;"
+            "NULL|NULL|NULL|30|NULL;NULL|NULL|NULL|NULL|55");
+  EXPECT_EQ(Rows(full_star_sql),
+            "1|10|100|1000;2|20|200|NULL;5|NULL|NULL|5000;"
+            "NULL|30|300|NULL");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"k", "lv", "k2", "mv"}));
+  EXPECT_EQ(Rows(chained_full_sql),
+            "1|10|11|1000;2|20|22|NULL;4|NULL|44|NULL;5|NULL|NULL|5000;"
+            "NULL|30|NULL|NULL;NULL|NULL|55|NULL");
+  EXPECT_EQ(Rows(qual_star_sql), "10|1|100|1|1000");
+  EXPECT_EQ(ColumnNames(),
+            (std::vector<std::string>{"lv", "k", "k2", "k", "mv"}));
+  EXPECT_EQ(Rows(except_sql), "10|100|1000");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"lv", "k2", "mv"}));
+  EXPECT_EQ(Rows(replace_sql),
+            "10|10|100|1000;20|20|200|NULL;50|NULL|NULL|5000");
+  EXPECT_EQ(Rows(group_full_sql), "1|1;2|1;5|1;NULL|1");
+  EXPECT_EQ(Rows(on_after_using_sql), "1|1");
+  EXPECT_EQ(Rows(paren_using_sql),
+            "1|10|100|11|100|1000;2|20|200|NULL|NULL|NULL;"
+            "NULL|30|300|NULL|NULL|NULL");
+  EXPECT_EQ(Rows(order_hidden_using), "10|1000;20|NULL;NULL|5000");
+  EXPECT_EQ(Rows(corr_subq_using), "1");
+  EXPECT_TRUE(HasNoCallRegion(corr_subq_using));
+  EXPECT_NE(ErrorOf("SELECT u_l.k, u_m.k FROM u_l FULL JOIN u_m USING (k) "
+                    "ORDER BY k")
+                .find("ambiguous"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT u_l.*, u_m.* FROM u_l JOIN u_m USING (k) "
+                    "ORDER BY k")
+                .find("ambiguous"),
+            std::string::npos);
+
+  // Missing and ambiguous USING columns fail cleanly.
+  EXPECT_NE(
+      ErrorOf("SELECT * FROM u_l JOIN u_m USING (no_col)").find("not found"),
+      std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT * FROM u_l JOIN u_m USING (mv)").find("left"),
+            std::string::npos);
+  EXPECT_FALSE(
+      ErrorOf("SELECT k FROM u_l JOIN u_m USING (k) CROSS JOIN u_r").empty());
+  EXPECT_FALSE(
+      LowersViaLogicalPlanBuilder("SELECT * FROM u_l JOIN u_m USING (no_col)"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT k FROM u_l JOIN u_m USING (k) CROSS JOIN u_r"));
+}
+
 }  // namespace
 
 }  // namespace tinylamb

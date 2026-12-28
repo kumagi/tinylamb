@@ -836,14 +836,18 @@ bool ExprContainsAggregate(  // NOLINT(misc-no-recursion)
 }
 
 bool IsSupportedGwSource(const SelectSource& src, bool allow_derived,
-                         bool allow_nested = false) {
-  if (src.unnest || src.is_lateral || src.sample.has_value() ||
-      !src.using_columns.empty()) {
+                         bool allow_nested = false, bool allow_using = false) {
+  if (src.unnest || src.is_lateral || src.sample.has_value()) {
+    return false;
+  }
+  const bool has_using = !src.using_columns.empty();
+  if (has_using && (!allow_using || src.join_type == JoinType::kCross)) {
     return false;
   }
   if (!allow_nested && (src.from_nested_join || !src.nested_sources.empty())) {
     return false;
   }
+  const bool has_pred = src.join_condition != nullptr || has_using;
   if (!src.nested_sources.empty()) {
     return src.query == nullptr && src.table.empty() &&
            !src.vector_search.has_value() &&
@@ -852,7 +856,7 @@ bool IsSupportedGwSource(const SelectSource& src, bool allow_derived,
             ((src.join_type == JoinType::kLeft ||
               src.join_type == JoinType::kRight ||
               src.join_type == JoinType::kFull) &&
-             src.join_condition != nullptr));
+             has_pred));
   }
   if (src.vector_search.has_value()) {
     return src.join_type == JoinType::kInner ||
@@ -860,7 +864,7 @@ bool IsSupportedGwSource(const SelectSource& src, bool allow_derived,
            ((src.join_type == JoinType::kLeft ||
              src.join_type == JoinType::kRight ||
              src.join_type == JoinType::kFull) &&
-            src.join_condition != nullptr);
+            has_pred);
   }
   if (src.query != nullptr && !allow_derived) {
     return false;
@@ -870,7 +874,7 @@ bool IsSupportedGwSource(const SelectSource& src, bool allow_derived,
   }
   if (src.join_type == JoinType::kLeft || src.join_type == JoinType::kRight ||
       src.join_type == JoinType::kFull) {
-    return src.join_condition != nullptr;
+    return has_pred;
   }
   return src.join_type == JoinType::kInner || src.join_type == JoinType::kCross;
 }
@@ -940,14 +944,41 @@ ColumnName SourceColumnName(const GwSourceSchema& src, size_t ci) {
   return ColumnName(src.internal_alias, src.schema.GetColumn(ci).Name().name);
 }
 
+struct UsingBindings {
+  // Maps lowercase bare USING column name to its internal-aliased expression
+  // (`l.k` for INNER/LEFT, `r.k` for RIGHT, `COALESCE(l.k, r.k)` for FULL).
+  std::unordered_map<std::string, Expression> coalesced;
+  // Lowercase USING column names made ambiguous by a later non-USING source.
+  std::unordered_set<std::string> ambiguous;
+};
+
 struct GwScopeFrame {
   std::vector<GwSourceSchema> sources;
   // Pre-aggregation FROM sources kept as a shadow frame so post-agg subqueries
   // reject non-grouped local columns instead of leaking to outer scopes (R7).
   std::vector<GwSourceSchema> shadow_sources;
+  UsingBindings using_bindings{};
 };
 
 using OuterScopeFrames = std::vector<GwScopeFrame>;
+
+Expression LookupUsingBinding(const UsingBindings* ub, const ColumnName& col,
+                              bool* blocked_ambiguous = nullptr) {
+  if (ub == nullptr || !col.schema.empty() || col.name.empty()) {
+    return {};
+  }
+  const std::string low = AsciiToLower(col.name);
+  if (ub->ambiguous.contains(low)) {
+    if (blocked_ambiguous != nullptr) {
+      *blocked_ambiguous = true;
+    }
+    return {};
+  }
+  if (const auto it = ub->coalesced.find(low); it != ub->coalesced.end()) {
+    return it->second;
+  }
+  return {};
+}
 
 bool ResolveInSourceList(std::span<const GwSourceSchema> sources,
                          const ColumnName& col, ColumnName* out,
@@ -975,36 +1006,55 @@ bool ResolveInSourceList(std::span<const GwSourceSchema> sources,
   return false;
 }
 
-bool ResolveInputColumn(
+Expression ResolveInputColumnExpr(
     std::span<const GwSourceSchema> sources, const ColumnName& col,
-    ColumnName* out, const OuterScopeFrames* outer_frames = nullptr,
+    const OuterScopeFrames* outer_frames = nullptr,
     const std::unordered_set<std::string>* synth_cols = nullptr,
-    bool* used_outer = nullptr) {
+    bool* used_outer = nullptr, const UsingBindings* using_bindings = nullptr) {
   if (col.name.empty() || col.name == "*") {
-    return false;
+    return {};
   }
   if (col.schema.empty() && synth_cols != nullptr &&
       synth_cols->contains(AsciiToLower(col.name))) {
-    *out = col;
-    return true;
+    return ColumnValueExp(col);
   }
+  bool using_ambig = false;
+  if (Expression uexpr =
+          LookupUsingBinding(using_bindings, col, &using_ambig)) {
+    return uexpr;
+  }
+  if (using_ambig) {
+    return {};
+  }
+  ColumnName out;
   bool ambiguous = false;
-  if (ResolveInSourceList(sources, col, out, &ambiguous)) {
-    return true;
+  if (ResolveInSourceList(sources, col, &out, &ambiguous)) {
+    return ColumnValueExp(std::move(out));
   }
   if (ambiguous) {
-    return false;
+    return {};
   }
   if (outer_frames != nullptr) {
     for (auto it = outer_frames->rbegin(); it != outer_frames->rend(); ++it) {
-      if (ResolveInSourceList(it->sources, col, out, &ambiguous)) {
+      bool outer_using_ambig = false;
+      if (Expression ouexpr = LookupUsingBinding(&it->using_bindings, col,
+                                                 &outer_using_ambig)) {
         if (used_outer != nullptr) {
           *used_outer = true;
         }
-        return true;
+        return ouexpr;
+      }
+      if (outer_using_ambig) {
+        return {};
+      }
+      if (ResolveInSourceList(it->sources, col, &out, &ambiguous)) {
+        if (used_outer != nullptr) {
+          *used_outer = true;
+        }
+        return ColumnValueExp(std::move(out));
       }
       if (ambiguous) {
-        return false;
+        return {};
       }
       if (!it->shadow_sources.empty()) {
         ColumnName shadowed;
@@ -1012,12 +1062,12 @@ bool ResolveInputColumn(
         if (ResolveInSourceList(it->shadow_sources, col, &shadowed,
                                 &shadow_ambig) ||
             shadow_ambig) {
-          return false;
+          return {};
         }
       }
     }
   }
-  return false;
+  return {};
 }
 
 bool IsProvenAtMostOneRow(
@@ -1071,7 +1121,7 @@ Expression QualifyInputExpr(  // NOLINT(misc-no-recursion)
     const Expression& expr, std::span<const GwSourceSchema> sources,
     bool allow_star, bool* ok, const OuterScopeFrames* outer_frames = nullptr,
     const std::unordered_set<std::string>* synth_cols = nullptr,
-    bool* used_outer = nullptr) {
+    bool* used_outer = nullptr, const UsingBindings* using_bindings = nullptr) {
   if (!*ok || !expr) {
     return expr;
   }
@@ -1090,19 +1140,19 @@ Expression QualifyInputExpr(  // NOLINT(misc-no-recursion)
       }
       return expr;
     }
-    ColumnName resolved;
-    if (!ResolveInputColumn(sources, cn, &resolved, outer_frames, synth_cols,
-                            used_outer)) {
+    Expression resolved = ResolveInputColumnExpr(
+        sources, cn, outer_frames, synth_cols, used_outer, using_bindings);
+    if (!resolved) {
       *ok = false;
       return {};
     }
-    return ColumnValueExp(std::move(resolved));
+    return resolved;
   }
   std::vector<Expression> kids = ExpressionChildren(expr);
   bool changed = false;
   for (Expression& k : kids) {
     Expression nk = QualifyInputExpr(k, sources, allow_star, ok, outer_frames,
-                                     synth_cols, used_outer);
+                                     synth_cols, used_outer, using_bindings);
     if (!*ok) {
       return {};
     }
@@ -1974,10 +2024,107 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   bool used_outer = false;
   bool ok = true;
   std::vector<Expression> on_subq_conjs;
+  struct UsingExprPair {
+    Expression user_expr;
+    Expression internal_expr;
+  };
+  struct UsingSubtree {
+    std::unordered_map<std::string, UsingExprPair> coalesced;
+    // Ordered columns for unqualified `*` (USING columns first, then remaining
+    // left columns, then remaining right columns), using user-aliased
+    // expressions so downstream rewriting resolves them like explicit items.
+    std::vector<NamedExpression> star;
+    std::unordered_set<std::string> ambiguous;
+    size_t src_begin{0};
+    size_t src_end{0};
+  };
+  bool has_using = false;
+  auto has_duplicate_col_in_part = [&](const UsingSubtree& p,
+                                       std::string_view ucol) -> bool {
+    for (size_t k = p.src_begin; k < p.src_end; ++k) {
+      size_t count = 0;
+      for (size_t c = 0; c < sources[k].schema.ColumnCount(); ++c) {
+        if (IdentifierEquals(sources[k].schema.GetColumn(c).Name().name,
+                             ucol) &&
+            ++count > 1) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  auto find_in_using_part =
+      [&](const UsingSubtree& p, std::string_view ucol,
+          bool* ambiguous_out) -> std::optional<UsingExprPair> {
+    const std::string key = AsciiToLower(ucol);
+    if (p.ambiguous.contains(key)) {
+      *ambiguous_out = true;
+      return std::nullopt;
+    }
+    if (const auto it = p.coalesced.find(key); it != p.coalesced.end()) {
+      return it->second;
+    }
+    size_t matches = 0;
+    std::optional<UsingExprPair> found;
+    for (size_t k = p.src_begin; k < p.src_end; ++k) {
+      const GwSourceSchema& src = sources[k];
+      for (size_t c = 0; c < src.schema.ColumnCount(); ++c) {
+        const std::string& cn = src.schema.GetColumn(c).Name().name;
+        if (IdentifierEquals(cn, ucol)) {
+          found = UsingExprPair{
+              .user_expr = ColumnValueExp(ColumnName(src.user_alias, cn)),
+              .internal_expr = ColumnValueExp(SourceColumnName(src, c))};
+          ++matches;
+        }
+      }
+    }
+    if (matches > 1) {
+      *ambiguous_out = true;
+      return std::nullopt;
+    }
+    return found;
+  };
+  auto part_has_using_col = [&](const UsingSubtree& p,
+                                std::string_view ucol) -> bool {
+    bool amb = false;
+    return find_in_using_part(p, ucol, &amb).has_value() || amb;
+  };
+  auto build_active_using_bindings =
+      [&](const UsingSubtree& acc_u,
+          const std::unordered_map<std::string, std::unordered_set<size_t>>&
+              key_srcs,
+          const std::vector<UsingSubtree>& parts_u) -> UsingBindings {
+    UsingBindings out;
+    out.ambiguous = acc_u.ambiguous;
+    for (const UsingSubtree& p : parts_u) {
+      out.ambiguous.insert(p.ambiguous.begin(), p.ambiguous.end());
+    }
+    for (const auto& [k, pair] : acc_u.coalesced) {
+      if (out.ambiguous.contains(k)) {
+        continue;
+      }
+      const auto kit = key_srcs.find(k);
+      bool collides = false;
+      for (size_t j = 0; j < parts_u.size(); ++j) {
+        if ((kit == key_srcs.end() || !kit->second.contains(j)) &&
+            part_has_using_col(parts_u[j], k)) {
+          collides = true;
+          break;
+        }
+      }
+      if (collides) {
+        out.ambiguous.insert(k);
+      } else {
+        out.coalesced.emplace(k, pair.internal_expr);
+      }
+    }
+    return out;
+  };
   auto prepare_on_condition =
       [&](const SelectSource& src, size_t si, size_t nested_depth,
           size_t list_src_begin,
           std::optional<size_t> list_last_right_or_full_src,
+          const UsingBindings* on_using,
           Expression* out_qualified_on) -> Status {
     Expression on_cond = src.join_condition;
     if (on_cond != nullptr && src.join_type == JoinType::kInner &&
@@ -2024,7 +2171,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       const std::span<const GwSourceSchema> scope_slice(
           sources.data() + list_src_begin, sources.size() - list_src_begin);
       Expression qualified =
-          QualifyInputExpr(on_cond, scope_slice, /*allow_star=*/false, &ok);
+          QualifyInputExpr(on_cond, scope_slice, /*allow_star=*/false, &ok,
+                           /*outer_frames=*/nullptr, /*synth_cols=*/nullptr,
+                           /*used_outer=*/nullptr, on_using);
       if (!ok || !qualified) {
         return Status::kNotImplemented;
       }
@@ -2034,8 +2183,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   };
   auto prepare_source_list =
       [&](auto&& self, const std::vector<SelectSource>& src_list,
-          size_t nested_depth,
-          std::vector<PreparedGwSource>* out_prepared) -> Status {
+          size_t nested_depth, std::vector<PreparedGwSource>* out_prepared,
+          UsingSubtree* out_using) -> Status {
     if (nested_depth > kMaxDepth || src_list.empty()) {
       return Status::kNotImplemented;
     }
@@ -2053,18 +2202,186 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         }
       }
     }
+    std::vector<UsingSubtree> parts;
+    parts.reserve(src_list.size());
+    UsingSubtree acc_using;
+    std::unordered_map<std::string, std::unordered_set<size_t>> key_sources;
+    auto finalize_join_part = [&](const SelectSource& src, size_t si,
+                                  UsingSubtree&& part,
+                                  Expression* out_qualified_on) -> Status {
+      if (si == 0) {
+        if (!src.using_columns.empty()) {
+          return Status::kNotImplemented;
+        }
+        acc_using = part;
+        for (const auto& [k, _] : part.coalesced) {
+          key_sources[k].insert(0);
+        }
+        parts.push_back(std::move(part));
+        return Status::kSuccess;
+      }
+      if (!src.using_columns.empty()) {
+        has_using = true;
+        if (src.join_type == JoinType::kLeft ||
+            src.join_type == JoinType::kRight ||
+            src.join_type == JoinType::kFull) {
+          has_outer_join = true;
+        }
+        std::unordered_set<std::string> seen_ucols;
+        Expression new_cond;
+        for (const std::string& ucol : src.using_columns) {
+          const std::string key = AsciiToLower(ucol);
+          if (!seen_ucols.insert(key).second) {
+            return Status::kNotImplemented;
+          }
+          if (has_duplicate_col_in_part(part, ucol) ||
+              std::ranges::any_of(parts, [&](const UsingSubtree& p) {
+                return has_duplicate_col_in_part(p, ucol);
+              })) {
+            return StatusError(StatusCode::kAmbiguousQuery,
+                               "ambiguous column " + ucol);
+          }
+          bool rhs_amb = false;
+          const std::optional<UsingExprPair> rhs =
+              find_in_using_part(part, ucol, &rhs_amb);
+          if (rhs_amb) {
+            return Status::kNotImplemented;
+          }
+          if (!rhs.has_value()) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "column " + ucol +
+                                   " in USING clause not found on the right "
+                                   "side of the join");
+          }
+          if (acc_using.ambiguous.contains(key)) {
+            return Status::kNotImplemented;
+          }
+          std::optional<UsingExprPair> lhs;
+          if (const auto it = acc_using.coalesced.find(key);
+              it != acc_using.coalesced.end()) {
+            const auto kit = key_sources.find(key);
+            for (size_t j = 0; j < parts.size(); ++j) {
+              if ((kit == key_sources.end() || !kit->second.contains(j)) &&
+                  part_has_using_col(parts[j], ucol)) {
+                return Status::kNotImplemented;
+              }
+            }
+            lhs = it->second;
+          } else {
+            size_t lhs_matches = 0;
+            size_t matched_j = 0;
+            for (size_t j = 0; j < parts.size(); ++j) {
+              bool amb = false;
+              auto cand = find_in_using_part(parts[j], ucol, &amb);
+              if (amb) {
+                return Status::kNotImplemented;
+              }
+              if (cand.has_value()) {
+                lhs = std::move(cand);
+                matched_j = j;
+                ++lhs_matches;
+              }
+            }
+            if (lhs_matches > 1) {
+              return Status::kNotImplemented;
+            }
+            if (lhs_matches == 1) {
+              key_sources[key].insert(matched_j);
+            }
+          }
+          if (!lhs.has_value()) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "column " + ucol +
+                                   " in USING clause not found on the left "
+                                   "side of the join");
+          }
+          key_sources[key].insert(si);
+          Expression eq = BinaryExpressionExp(
+              lhs->internal_expr, BinaryOperation::kEquals, rhs->internal_expr);
+          new_cond = new_cond ? BinaryExpressionExp(std::move(new_cond),
+                                                    BinaryOperation::kAnd,
+                                                    std::move(eq))
+                              : std::move(eq);
+          UsingExprPair merged = *lhs;
+          if (src.join_type == JoinType::kRight) {
+            merged = *rhs;
+          } else if (src.join_type == JoinType::kFull) {
+            merged = UsingExprPair{
+                .user_expr = FunctionCallExp("COALESCE",
+                                             {lhs->user_expr, rhs->user_expr}),
+                .internal_expr = FunctionCallExp(
+                    "COALESCE", {lhs->internal_expr, rhs->internal_expr})};
+          }
+          acc_using.coalesced.insert_or_assign(key, std::move(merged));
+        }
+        auto take_star = [](std::vector<NamedExpression>* from,
+                            std::string_view name) -> bool {
+          const auto it =
+              std::ranges::find_if(*from, [&](const NamedExpression& c) {
+                return IdentifierEquals(c.name, name);
+              });
+          if (it == from->end()) {
+            return false;
+          }
+          from->erase(it);
+          return true;
+        };
+        std::vector<NamedExpression> rhs_star = part.star;
+        std::vector<NamedExpression> merged_star;
+        merged_star.reserve(acc_using.star.size() + rhs_star.size());
+        for (const std::string& ucol : src.using_columns) {
+          if (!take_star(&acc_using.star, ucol) ||
+              !take_star(&rhs_star, ucol)) {
+            return Status::kNotImplemented;
+          }
+          merged_star.emplace_back(
+              ucol, acc_using.coalesced.at(AsciiToLower(ucol)).user_expr);
+        }
+        merged_star.insert(merged_star.end(),
+                           std::make_move_iterator(acc_using.star.begin()),
+                           std::make_move_iterator(acc_using.star.end()));
+        merged_star.insert(merged_star.end(),
+                           std::make_move_iterator(rhs_star.begin()),
+                           std::make_move_iterator(rhs_star.end()));
+        acc_using.star = std::move(merged_star);
+        *out_qualified_on = std::move(new_cond);
+        parts.push_back(std::move(part));
+        return Status::kSuccess;
+      }
+      acc_using.star.insert(acc_using.star.end(), part.star.begin(),
+                            part.star.end());
+      for (const auto& [k, pair] : part.coalesced) {
+        if (!acc_using.coalesced.contains(k)) {
+          acc_using.coalesced.emplace(k, pair);
+          key_sources[k].insert(si);
+        }
+      }
+      parts.push_back(std::move(part));
+      const UsingBindings on_using =
+          build_active_using_bindings(acc_using, key_sources, parts);
+      const UsingBindings* on_using_ptr =
+          (on_using.coalesced.empty() && on_using.ambiguous.empty())
+              ? nullptr
+              : &on_using;
+      return prepare_on_condition(src, si, nested_depth, list_src_begin,
+                                  list_last_right_or_full_src, on_using_ptr,
+                                  out_qualified_on);
+    };
     for (size_t si = 0; si < src_list.size(); ++si) {
       const SelectSource& src = src_list[si];
       if (!src.nested_sources.empty()) {
         if (!IsSupportedGwSource(src, /*allow_derived=*/true,
-                                 /*allow_nested=*/true) ||
-            (si == 0 && src.join_condition != nullptr)) {
+                                 /*allow_nested=*/true,
+                                 /*allow_using=*/true) ||
+            (si == 0 &&
+             (src.join_condition != nullptr || !src.using_columns.empty()))) {
           return Status::kNotImplemented;
         }
         const size_t part_src_begin = sources.size();
         std::vector<PreparedGwSource> child_prepared;
-        RETURN_IF_FAIL(
-            self(self, src.nested_sources, nested_depth + 1, &child_prepared));
+        UsingSubtree child_using;
+        RETURN_IF_FAIL(self(self, src.nested_sources, nested_depth + 1,
+                            &child_prepared, &child_using));
         const size_t part_src_end = sources.size();
         if (src.join_type == JoinType::kRight ||
             src.join_type == JoinType::kFull) {
@@ -2085,8 +2402,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         }
         Expression qualified_on;
         RETURN_IF_FAIL(
-            prepare_on_condition(src, si, nested_depth, list_src_begin,
-                                 list_last_right_or_full_src, &qualified_on));
+            finalize_join_part(src, si, std::move(child_using), &qualified_on));
         PreparedGwSource nested_ps;
         nested_ps.lower_aliases = std::move(sub_aliases);
         nested_ps.join_type = src.join_type;
@@ -2108,13 +2424,15 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         SelectSource as_derived = src;
         as_derived.is_lateral = false;
         if (!IsSupportedGwSource(as_derived, /*allow_derived=*/true,
-                                 /*allow_nested=*/true) ||
+                                 /*allow_nested=*/true,
+                                 /*allow_using=*/true) ||
             src.join_type == JoinType::kRight ||
             src.join_type == JoinType::kFull) {
           return Status::kNotImplemented;
         }
       } else if (!IsSupportedGwSource(src, /*allow_derived=*/true,
-                                      /*allow_nested=*/true)) {
+                                      /*allow_nested=*/true,
+                                      /*allow_using=*/true)) {
         return Status::kNotImplemented;
       }
       std::string alias = select_rewrite_detail::SourceEffectiveName(src);
@@ -2140,8 +2458,11 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           lateral_frames = *lopts.outer_frames;
         }
         if (!sources.empty()) {
-          lateral_frames.push_back(
-              GwScopeFrame{.sources = sources, .shadow_sources = {}});
+          lateral_frames.push_back(GwScopeFrame{
+              .sources = sources,
+              .shadow_sources = {},
+              .using_bindings =
+                  build_active_using_bindings(acc_using, key_sources, parts)});
         }
         LowerSelectOptions lat_opts;
         lat_opts.allow_with = true;
@@ -2380,15 +2701,25 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       const bool leaf_nullable =
           src.join_type == JoinType::kLeft || src.join_type == JoinType::kFull;
+      const size_t leaf_idx = sources.size();
       sources.push_back(GwSourceSchema{.user_alias = alias,
                                        .internal_alias = internal_alias,
                                        .schema = std::move(leaf_schema),
                                        .nullable_side = leaf_nullable,
                                        .bare_names = std::move(bare_names)});
+      UsingSubtree leaf_using;
+      leaf_using.src_begin = leaf_idx;
+      leaf_using.src_end = leaf_idx + 1;
+      const GwSourceSchema& pushed_src = sources[leaf_idx];
+      leaf_using.star.reserve(pushed_src.schema.ColumnCount());
+      for (size_t ci = 0; ci < pushed_src.schema.ColumnCount(); ++ci) {
+        const std::string& cn = pushed_src.schema.GetColumn(ci).Name().name;
+        leaf_using.star.emplace_back(
+            cn, ColumnValueExp(ColumnName(pushed_src.user_alias, cn)));
+      }
       Expression qualified_on;
-      RETURN_IF_FAIL(prepare_on_condition(src, si, nested_depth, list_src_begin,
-                                          list_last_right_or_full_src,
-                                          &qualified_on));
+      RETURN_IF_FAIL(
+          finalize_join_part(src, si, std::move(leaf_using), &qualified_on));
       const std::string lower_internal = AsciiToLower(internal_alias);
       PreparedGwSource leaf_ps;
       leaf_ps.alias = internal_alias;
@@ -2403,12 +2734,34 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       leaf_ps.vector_search_phys_table = std::move(prepared_vs_phys);
       out_prepared->push_back(std::move(leaf_ps));
     }
+    UsingBindings finalized =
+        build_active_using_bindings(acc_using, key_sources, parts);
+    out_using->coalesced = std::move(acc_using.coalesced);
+    out_using->star = std::move(acc_using.star);
+    out_using->ambiguous = std::move(finalized.ambiguous);
+    out_using->src_begin = list_src_begin;
+    out_using->src_end = sources.size();
     return Status::kSuccess;
   };
+  UsingBindings top_using_bindings;
+  std::vector<NamedExpression> using_star;
   if (!select.Sources().empty()) {
+    UsingSubtree root_using;
     RETURN_IF_FAIL(prepare_source_list(prepare_source_list, select.Sources(),
-                                       /*nested_depth=*/0, &prepared));
+                                       /*nested_depth=*/0, &prepared,
+                                       &root_using));
+    if (has_using) {
+      top_using_bindings.ambiguous = std::move(root_using.ambiguous);
+      for (auto& [k, pair] : root_using.coalesced) {
+        if (!top_using_bindings.ambiguous.contains(k)) {
+          top_using_bindings.coalesced.emplace(k,
+                                               std::move(pair.internal_expr));
+        }
+      }
+      using_star = std::move(root_using.star);
+    }
   }
+  const UsingBindings* active_using = has_using ? &top_using_bindings : nullptr;
 
   Schema combined_schema;
   for (size_t si = 0; si < sources.size(); ++si) {
@@ -2615,7 +2968,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       const Expression plain_where = combine_and(plain_raw);
       Expression qualified_where = QualifyInputExpr(
           plain_where, sources, /*allow_star=*/false, &ok, lopts.outer_frames,
-          /*synth_cols=*/nullptr, &used_outer);
+          /*synth_cols=*/nullptr, &used_outer, active_using);
       if (!ok || !qualified_where) {
         return Status::kNotImplemented;
       }
@@ -3067,8 +3420,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (lopts.outer_frames != nullptr) {
       child_frames = *lopts.outer_frames;
     }
-    child_frames.push_back(GwScopeFrame{
-        .sources = sources, .shadow_sources = post_agg_shadow_sources});
+    child_frames.push_back(
+        GwScopeFrame{.sources = sources,
+                     .shadow_sources = post_agg_shadow_sources,
+                     .using_bindings = top_using_bindings});
     LowerSelectOptions sq_opts;
     sq_opts.allow_with = true;
     sq_opts.allow_inline_derived = true;
@@ -3178,9 +3533,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     Expression qualified_test;
     bool test_may_throw = false;
     if (!qe.Exists() && qe.Test() != nullptr) {
-      qualified_test =
-          QualifyInputExpr(qe.Test(), sources, /*allow_star=*/false, &ok,
-                           lopts.outer_frames, &synth_cols, &used_outer);
+      qualified_test = QualifyInputExpr(
+          qe.Test(), sources, /*allow_star=*/false, &ok, lopts.outer_frames,
+          &synth_cols, &used_outer, active_using);
       if (!ok || !qualified_test) {
         return Status::kNotImplemented;
       }
@@ -3490,7 +3845,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     if (!select_rewrite_detail::ContainsQueryExpression(expr)) {
       return QualifyInputExpr(expr, sources, /*allow_star=*/false, &ok,
-                              lopts.outer_frames, &synth_cols, &used_outer);
+                              lopts.outer_frames, &synth_cols, &used_outer,
+                              active_using);
     }
     if (tt == TypeTag::kFunctionCallExp) {
       // Mirrors EvalCall (expression/function_call_expression.cpp): IF,
@@ -4047,6 +4403,46 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       const std::string& qual =
           ne.expression->AsColumnValue().GetColumnName().schema;
+      if (has_using && qual.empty()) {
+        std::vector<NamedExpression> star_cols = using_star;
+        if (std::ranges::any_of(star_cols, [](const NamedExpression& c) {
+              return c.name.empty();
+            })) {
+          return Status::kNotImplemented;
+        }
+        if (ne.star_modifiers != nullptr) {
+          for (const std::string& ex : ne.star_modifiers->except_columns) {
+            if (ex.find('.') != std::string::npos) {
+              return Status::kNotImplemented;
+            }
+            if (std::erase_if(star_cols, [&](const NamedExpression& c) {
+                  return IdentifierEquals(c.name, ex);
+                }) == 0) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "star modifier column not present in any FROM relation");
+            }
+          }
+          for (const StarReplaceItem& rep : ne.star_modifiers->replace_items) {
+            bool found = false;
+            for (NamedExpression& c : star_cols) {
+              if (IdentifierEquals(c.name, rep.column)) {
+                c.expression = rep.expression;
+                found = true;
+              }
+            }
+            if (!found) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "star modifier column not present in any FROM relation");
+            }
+          }
+        }
+        expanded_select.insert(expanded_select.end(),
+                               std::make_move_iterator(star_cols.begin()),
+                               std::make_move_iterator(star_cols.end()));
+        continue;
+      }
       size_t matched_srcs = 0;
       std::unordered_set<std::string> resolved_except;
       std::unordered_set<std::string> resolved_replace;
@@ -4132,6 +4528,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   const bool any_post_from_subquery =
       has_select_subquery || has_order_subquery || has_having_subquery;
   const bool defer_select_subquery_post_agg = any_post_from_subquery && has_agg;
+  if (defer_select_subquery_post_agg && has_using) {
+    return Status::kNotImplemented;
+  }
   if (any_post_from_subquery) {
     if (!lopts.allow_subquery) {
       return Status::kNotImplemented;
@@ -4174,26 +4573,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   if (!select.IsGroupAll()) {
     group_keys.reserve(select.GroupBy().size());
     std::unordered_set<std::string> group_key_expr_seen;
-    for (const Expression& k : select.GroupBy()) {
-      if (k->Type() == TypeTag::kConstantValue) {
-        group_keys.push_back(k);
-        continue;
-      }
-      if (k->Type() == TypeTag::kColumnValue) {
-        ColumnName resolved;
-        if (!ResolveInputColumn(sources, k->AsColumnValue().GetColumnName(),
-                                &resolved)) {
-          return Status::kNotImplemented;
-        }
-        if (group_key_set.insert(CanonicalColKey(resolved)).second) {
-          group_keys.push_back(ColumnValueExp(std::move(resolved)));
-        }
-        continue;
-      }
-      Expression qk = QualifyInputExpr(k, sources, /*allow_star=*/false, &ok);
-      if (!ok || !qk) {
-        return Status::kNotImplemented;
-      }
+    auto add_expr_group_key = [&](Expression qk) -> Status {
       const std::string key_str = qk->ToString();
       if (group_key_expr_seen.insert(key_str).second) {
         const std::string synth_name =
@@ -4216,6 +4596,36 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         group_key_synth_names.insert(AsciiToLower(synth_name));
         group_keys.push_back(std::move(qk));
       }
+      return Status::kSuccess;
+    };
+    for (const Expression& k : select.GroupBy()) {
+      if (k->Type() == TypeTag::kConstantValue) {
+        group_keys.push_back(k);
+        continue;
+      }
+      if (k->Type() == TypeTag::kColumnValue) {
+        Expression resolved =
+            ResolveInputColumnExpr(sources, k->AsColumnValue().GetColumnName(),
+                                   nullptr, nullptr, nullptr, active_using);
+        if (!resolved) {
+          return Status::kNotImplemented;
+        }
+        if (resolved->Type() == TypeTag::kColumnValue) {
+          const ColumnName& rcn = resolved->AsColumnValue().GetColumnName();
+          if (group_key_set.insert(CanonicalColKey(rcn)).second) {
+            group_keys.push_back(std::move(resolved));
+          }
+        } else {
+          RETURN_IF_FAIL(add_expr_group_key(std::move(resolved)));
+        }
+        continue;
+      }
+      Expression qk = QualifyInputExpr(k, sources, /*allow_star=*/false, &ok,
+                                       nullptr, nullptr, nullptr, active_using);
+      if (!ok || !qk) {
+        return Status::kNotImplemented;
+      }
+      RETURN_IF_FAIL(add_expr_group_key(std::move(qk)));
     }
   }
 
@@ -4282,14 +4692,15 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
             agg.Child(), sources,
             /*allow_star=*/agg.GetType() == AggregationType::kCount &&
                 !agg.Distinct(),
-            &ok);
+            &ok, nullptr, nullptr, nullptr, active_using);
         if (!ok) {
           return {};
         }
       }
       Expression qfilter = agg.WhereFilter();
       if (qfilter != nullptr) {
-        qfilter = QualifyInputExpr(qfilter, sources, /*allow_star=*/false, &ok);
+        qfilter = QualifyInputExpr(qfilter, sources, /*allow_star=*/false, &ok,
+                                   nullptr, nullptr, nullptr, active_using);
         if (!ok || !qfilter) {
           ok = false;
           return {};
@@ -4328,7 +4739,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         !select_rewrite_detail::ContainsQueryExpression(expr)) {
       bool qok = true;
       Expression qexpr =
-          QualifyInputExpr(expr, sources, /*allow_star=*/false, &qok);
+          QualifyInputExpr(expr, sources, /*allow_star=*/false, &qok, nullptr,
+                           nullptr, nullptr, active_using);
       if (qok && qexpr) {
         if (const auto git = group_key_exprs.find(qexpr->ToString());
             git != group_key_exprs.end()) {
@@ -4346,14 +4758,30 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
            group_key_synth_names.contains(AsciiToLower(cn.name)))) {
         return expr;
       }
-      ColumnName resolved;
-      if (!ResolveInputColumn(sources, cn, &resolved, lopts.outer_frames,
-                              &synth_cols, &used_outer) ||
-          (has_agg && !group_key_set.contains(CanonicalColKey(resolved)))) {
+      Expression resolved =
+          ResolveInputColumnExpr(sources, cn, lopts.outer_frames, &synth_cols,
+                                 &used_outer, active_using);
+      if (!resolved) {
         ok = false;
         return {};
       }
-      return ColumnValueExp(std::move(resolved));
+      if (has_agg) {
+        if (resolved->Type() == TypeTag::kColumnValue) {
+          if (!group_key_set.contains(
+                  CanonicalColKey(resolved->AsColumnValue().GetColumnName()))) {
+            ok = false;
+            return {};
+          }
+        } else {
+          const auto git = group_key_exprs.find(resolved->ToString());
+          if (git == group_key_exprs.end()) {
+            ok = false;
+            return {};
+          }
+          return ColumnValueExp(git->second);
+        }
+      }
+      return resolved;
     }
     std::vector<Expression> kids = ExpressionChildren(expr);
     bool changed = false;
