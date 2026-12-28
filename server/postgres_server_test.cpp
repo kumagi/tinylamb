@@ -7814,5 +7814,460 @@ TEST(PostgresServerTest,
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest,
+     ExtendedQueryParseSkipsEagerProbeAndCachesDescribeAcrossCalls) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL parser unavailable";
+  }
+  const std::string path = "pg_ext_lazy_describe-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 2;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { (void)server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("CREATE TABLE ext_lazy_t (k INT64, label VARCHAR);"
+                             "INSERT INTO ext_lazy_t VALUES (7, 'seven'), "
+                             "(42, 'forty-two');")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out(1, tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out.append(body);
+      return out;
+    };
+    auto parse_msg = [&](const std::string& name, const std::string& sql,
+                         const std::vector<uint32_t>& oids = {}) {
+      std::string body = name;
+      body.push_back('\0');
+      body.append(sql);
+      body.push_back('\0');
+      pgwire::AppendUint16(&body, static_cast<uint16_t>(oids.size()));
+      for (const uint32_t oid : oids) {
+        pgwire::AppendUint32(&body, oid);
+      }
+      return frame('P', body);
+    };
+    auto bind_msg = [&](const std::string& portal, const std::string& stmt,
+                        const std::vector<std::string>& params,
+                        const std::vector<uint16_t>& rfmts) {
+      std::string body = portal;
+      body.push_back('\0');
+      body.append(stmt);
+      body.push_back('\0');
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, static_cast<uint16_t>(params.size()));
+      for (const std::string& p : params) {
+        pgwire::AppendUint32(&body, static_cast<uint32_t>(p.size()));
+        body.append(p);
+      }
+      pgwire::AppendUint16(&body, static_cast<uint16_t>(rfmts.size()));
+      for (const uint16_t fmt : rfmts) {
+        pgwire::AppendUint16(&body, fmt);
+      }
+      return frame('B', body);
+    };
+    auto desc_msg = [&](char target, const std::string& name) {
+      std::string body(1, target);
+      body.append(name);
+      body.push_back('\0');
+      return frame('D', body);
+    };
+    auto exec_msg = [&](const std::string& portal) {
+      std::string body = portal;
+      body.push_back('\0');
+      pgwire::AppendUint32(&body, 0);
+      return frame('E', body);
+    };
+    auto parse_frames = [](const std::string& wire) {
+      std::vector<std::pair<char, std::string>> out;
+      size_t pos = 0;
+      while (pos + 5 <= wire.size()) {
+        const char tag = wire[pos];
+        const auto len = pgwire::ReadUint32(wire, pos + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            pos + 1 + len.Value() > wire.size()) {
+          break;
+        }
+        out.emplace_back(tag, wire.substr(pos + 5, len.Value() - 4));
+        pos += 1 + len.Value();
+      }
+      return out;
+    };
+    auto probes = []() {
+      return PlanCacheStats().pgwire_probe_executions.load(
+          std::memory_order_relaxed);
+    };
+
+    const uint64_t p0 = probes();
+    ASSERT_TRUE(SendAll(
+        client,
+        parse_msg("", "SELECT k, label FROM ext_lazy_t WHERE k = 42") +
+            bind_msg("", "", {}, {0}) + exec_msg("") +
+            parse_msg("", "SELECT k, label FROM ext_lazy_t WHERE k = 42") +
+            bind_msg("", "", {}, {1}) + exec_msg("") +
+            parse_msg("s_param",
+                      "SELECT k, label FROM ext_lazy_t WHERE k = $1") +
+            parse_msg("s_noparam",
+                      "SELECT k, label FROM ext_lazy_t WHERE k = 7") +
+            parse_msg("s_explain", "EXPLAIN SELECT k FROM ext_lazy_t") +
+            frame('S', {})));
+    const std::string no_desc_reply = ReadUntilReady(client);
+    const uint64_t p1 = probes();
+
+    ASSERT_EQ(ErrorPayloads(no_desc_reply), "") << no_desc_reply;
+    EXPECT_EQ(p1, p0);
+    const auto nd_frames = parse_frames(no_desc_reply);
+    std::vector<std::string> data_rows;
+    for (const auto& [tag, body] : nd_frames) {
+      if (tag == 'D') {
+        data_rows.push_back(body);
+      }
+    }
+    ASSERT_EQ(data_rows.size(), 2U);
+    EXPECT_NE(no_desc_reply.find(pgwire::DataRow(
+                  Row({Value(int64_t{42}), Value(std::string("forty-two"))}))),
+              std::string::npos);
+    EXPECT_EQ(pgwire::ReadUint32(data_rows[1], 2).Value(), 8U);
+    EXPECT_EQ(pgwire::ReadUint32(data_rows[1], 10).Value(), 42U);
+    EXPECT_EQ(pgwire::ReadUint32(data_rows[1], 14).Value(), 9U);
+    EXPECT_EQ(data_rows[1].substr(18, 9), "forty-two");
+
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_param") + frame('S', {})));
+    const std::string desc_param_1 = ReadUntilReady(client);
+    const uint64_t p2 = probes();
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_param") + frame('S', {})));
+    const std::string desc_param_2 = ReadUntilReady(client);
+    const uint64_t p3 = probes();
+
+    ASSERT_EQ(ErrorPayloads(desc_param_1), "") << desc_param_1;
+    EXPECT_EQ(desc_param_2, desc_param_1);
+    EXPECT_EQ(p2, p1 + 1U);
+    EXPECT_EQ(p3, p2);
+    const auto dp_frames = parse_frames(desc_param_1);
+    ASSERT_GE(dp_frames.size(), 3U);
+    EXPECT_EQ(dp_frames[0].first, 't');
+    EXPECT_EQ(pgwire::ReadUint16(dp_frames[0].second, 0).Value(), 1U);
+    EXPECT_EQ(pgwire::ReadUint32(dp_frames[0].second, 2).Value(), 20U);
+    EXPECT_EQ(dp_frames[1].first, 'T');
+
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_noparam") + frame('S', {})));
+    const std::string desc_np = ReadUntilReady(client);
+    const uint64_t p4 = probes();
+    ASSERT_TRUE(SendAll(client, bind_msg("p_ok", "s_noparam", {}, {1, 0}) +
+                                    desc_msg('P', "p_ok") + exec_msg("p_ok") +
+                                    frame('S', {})));
+    const std::string cached_portal_reply = ReadUntilReady(client);
+    const uint64_t p5 = probes();
+    ASSERT_TRUE(SendAll(client, bind_msg("p_bad", "s_noparam", {}, {0, 0, 0}) +
+                                    frame('S', {})));
+    const std::string bad_rfmt_reply = ReadUntilReady(client);
+    const uint64_t p6 = probes();
+
+    ASSERT_EQ(ErrorPayloads(desc_np), "") << desc_np;
+    ASSERT_EQ(ErrorPayloads(cached_portal_reply), "") << cached_portal_reply;
+    EXPECT_EQ(p4, p3 + 1U);
+    EXPECT_EQ(p5, p4);
+    EXPECT_EQ(p6, p5);
+    std::string cp_tags;
+    for (const auto& [tag, _] : parse_frames(cached_portal_reply)) {
+      cp_tags.push_back(tag);
+    }
+    EXPECT_EQ(cp_tags, "2TDCZ");
+    EXPECT_NE(ErrorPayloads(bad_rfmt_reply).find("08P01"), std::string::npos)
+        << bad_rfmt_reply;
+
+    ASSERT_TRUE(SendAll(
+        client,
+        parse_msg("s_bad_exp1", "EXPLAIN (BOGUS) SELECT 1") + frame('S', {})));
+    const std::string bad_exp1 = ErrorPayloads(ReadUntilReady(client));
+    ASSERT_TRUE(SendAll(client, parse_msg("s_bad_exp2", "EXPLAIN SELECT FROM") +
+                                    frame('S', {})));
+    const std::string bad_exp2 = ErrorPayloads(ReadUntilReady(client));
+
+    EXPECT_NE(bad_exp1.find("42601"), std::string::npos) << bad_exp1;
+    EXPECT_NE(bad_exp2.find("42601"), std::string::npos) << bad_exp2;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest,
+     ExtendedQueryDescribeCacheInvalidatesOnDdlAndRespectsAbortedTxn) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL parser unavailable";
+  }
+  const std::string path = "pg_ext_desc_ddl_inv-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { (void)server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("CREATE TABLE ext_ddl_inv (a INT64);"
+                                     "INSERT INTO ext_ddl_inv VALUES (7);")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out(1, tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out.append(body);
+      return out;
+    };
+    auto parse_msg = [&](const std::string& name, const std::string& sql) {
+      std::string body = name;
+      body.push_back('\0');
+      body.append(sql);
+      body.push_back('\0');
+      pgwire::AppendUint16(&body, 0);
+      return frame('P', body);
+    };
+    auto bind_msg = [&](const std::string& portal, const std::string& stmt) {
+      std::string body = portal;
+      body.push_back('\0');
+      body.append(stmt);
+      body.push_back('\0');
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, 0);
+      return frame('B', body);
+    };
+    auto desc_msg = [&](char target, const std::string& name) {
+      std::string body(1, target);
+      body.append(name);
+      body.push_back('\0');
+      return frame('D', body);
+    };
+    auto exec_msg = [&](const std::string& portal) {
+      std::string body = portal;
+      body.push_back('\0');
+      pgwire::AppendUint32(&body, 0);
+      return frame('E', body);
+    };
+    auto close_msg = [&](char target, const std::string& name) {
+      std::string body(1, target);
+      body.append(name);
+      body.push_back('\0');
+      return frame('C', body);
+    };
+    auto row_desc_cols = [](const std::string& wire)
+        -> std::vector<std::pair<std::string, uint32_t>> {
+      size_t pos = 0;
+      while (pos + 5 <= wire.size()) {
+        const char tag = wire[pos];
+        const auto len = pgwire::ReadUint32(wire, pos + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            pos + 1 + len.Value() > wire.size()) {
+          break;
+        }
+        const size_t body_start = pos + 5;
+        const size_t body_end = pos + 1 + len.Value();
+        if (tag == 'T') {
+          const uint16_t ncols = pgwire::ReadUint16(wire, body_start).Value();
+          size_t off = body_start + 2;
+          std::vector<std::pair<std::string, uint32_t>> cols;
+          for (uint16_t i = 0; i < ncols && off < body_end; ++i) {
+            const size_t nul = wire.find('\0', off);
+            const std::string name = wire.substr(off, nul - off);
+            const uint32_t oid = pgwire::ReadUint32(wire, nul + 1 + 6).Value();
+            cols.emplace_back(name, oid);
+            off = nul + 1 + 18;
+          }
+          return cols;
+        }
+        pos = body_end;
+      }
+      return {};
+    };
+    auto probes = []() {
+      return PlanCacheStats().pgwire_probe_executions.load(
+          std::memory_order_relaxed);
+    };
+
+    const uint64_t p0 = probes();
+    ASSERT_TRUE(SendAll(
+        client,
+        parse_msg("s_star", "SELECT * FROM ext_ddl_inv") + frame('S', {})));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    const uint64_t p_after_parse = probes();
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_star") + frame('S', {})));
+    const std::string d1 = ReadUntilReady(client);
+    const uint64_t p1 = probes();
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_star") + frame('S', {})));
+    const std::string d2 = ReadUntilReady(client);
+    const uint64_t p2 = probes();
+
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("ALTER TABLE ext_ddl_inv RENAME COLUMN a TO a_renamed;")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_star") +
+                                    bind_msg("", "s_star") + exec_msg("") +
+                                    frame('S', {})));
+    const std::string after_alter = ReadUntilReady(client);
+    const uint64_t p3 = probes();
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN; SELECT 1 / 0;")));
+    ASSERT_FALSE(ErrorPayloads(ReadUntilReady(client)).empty());
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_star") + frame('S', {})));
+    const std::string aborted_desc = ErrorPayloads(ReadUntilReady(client));
+    const uint64_t p4 = probes();
+    ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("BEGIN; ALTER TABLE ext_ddl_inv RENAME COLUMN a_renamed "
+                     "TO a_tx;")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_star") + frame('S', {})));
+    const std::string in_txn_alter_desc = ReadUntilReady(client);
+    ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_star") + frame('S', {})));
+    const std::string after_rb_desc = ReadUntilReady(client);
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("DROP TABLE ext_ddl_inv;")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_star") + frame('S', {})));
+    const std::string after_drop = ErrorPayloads(ReadUntilReady(client));
+
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("CREATE TABLE ext_ddl_inv (a VARCHAR, b INT64);")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_star") + frame('S', {})));
+    const std::string after_recreate = ReadUntilReady(client);
+
+    ASSERT_TRUE(SendAll(client, close_msg('S', "s_star") +
+                                    desc_msg('S', "s_star") + frame('S', {})));
+    const std::string after_close = ErrorPayloads(ReadUntilReady(client));
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN;")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(
+        client, parse_msg("", "SELECT 1 AS c1") + bind_msg("p_named_keep", "") +
+                    parse_msg("", "SELECT 1 AS x, 2 AS y") + desc_msg('S', "") +
+                    desc_msg('P', "p_named_keep") + frame('S', {})));
+    const std::string reparse_reply = ReadUntilReady(client);
+    ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+
+    EXPECT_EQ(p_after_parse, p0);
+    EXPECT_EQ(row_desc_cols(d1).size(), 1U);
+    EXPECT_EQ(d2, d1);
+    EXPECT_EQ(p1, p0 + 1U);
+    EXPECT_EQ(p2, p1);
+    ASSERT_EQ(ErrorPayloads(after_alter), "") << after_alter;
+    EXPECT_EQ(p3, p2 + 1U);
+    const auto alter_cols = row_desc_cols(after_alter);
+    ASSERT_EQ(alter_cols.size(), 1U);
+    EXPECT_EQ(alter_cols[0].first, "a_renamed");
+    EXPECT_NE(after_alter.find(pgwire::DataRow(Row({Value(int64_t{7})}))),
+              std::string::npos);
+    EXPECT_NE(aborted_desc.find("25P02"), std::string::npos) << aborted_desc;
+    EXPECT_EQ(p4, p3);
+    ASSERT_EQ(ErrorPayloads(in_txn_alter_desc), "") << in_txn_alter_desc;
+    ASSERT_EQ(row_desc_cols(in_txn_alter_desc).size(), 1U);
+    EXPECT_EQ(row_desc_cols(in_txn_alter_desc)[0].first, "a_tx");
+    ASSERT_EQ(ErrorPayloads(after_rb_desc), "") << after_rb_desc;
+    ASSERT_EQ(row_desc_cols(after_rb_desc).size(), 1U);
+    EXPECT_EQ(row_desc_cols(after_rb_desc)[0].first, "a_renamed");
+    EXPECT_NE(after_drop.find("42P01"), std::string::npos) << after_drop;
+    ASSERT_EQ(ErrorPayloads(after_recreate), "") << after_recreate;
+    const auto rec_cols = row_desc_cols(after_recreate);
+    ASSERT_EQ(rec_cols.size(), 2U);
+    EXPECT_EQ(rec_cols[0].second,
+              pgwire::ValueTypeToPgTypeOid(ValueType::kVarChar));
+    EXPECT_EQ(rec_cols[1].second, 20U);
+    EXPECT_NE(after_close.find("26000"), std::string::npos) << after_close;
+    ASSERT_EQ(ErrorPayloads(reparse_reply), "") << reparse_reply;
+    std::string second_t_suffix;
+    for (size_t pos = 0, seen_t = 0; pos + 5 <= reparse_reply.size();) {
+      const char tag = reparse_reply[pos];
+      const uint32_t len = pgwire::ReadUint32(reparse_reply, pos + 1).Value();
+      if (tag == 'T' && ++seen_t == 2U) {
+        second_t_suffix = reparse_reply.substr(pos);
+        break;
+      }
+      pos += 1U + len;
+    }
+    const auto kept_cols = row_desc_cols(second_t_suffix);
+    ASSERT_EQ(kept_cols.size(), 1U);
+    EXPECT_EQ(kept_cols[0].first, "c1");
+
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("CREATE TABLE ext_rb_type (a INT64);"
+                                     "INSERT INTO ext_rb_type VALUES (42);")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(
+        client,
+        parse_msg("s_rb_type", "SELECT a FROM ext_rb_type") + frame('S', {})));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("BEGIN; DROP TABLE ext_rb_type;"
+                                     "CREATE TABLE ext_rb_type (a VARCHAR);")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(client, desc_msg('S', "s_rb_type") + frame('S', {})));
+    const std::string rb_in_txn_desc = ReadUntilReady(client);
+    ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(
+        client, bind_msg("", "s_rb_type") + exec_msg("") + frame('S', {})));
+    const std::string rb_after_exec = ReadUntilReady(client);
+
+    ASSERT_EQ(ErrorPayloads(rb_in_txn_desc), "") << rb_in_txn_desc;
+    ASSERT_EQ(row_desc_cols(rb_in_txn_desc).size(), 1U);
+    EXPECT_EQ(row_desc_cols(rb_in_txn_desc)[0].second,
+              pgwire::ValueTypeToPgTypeOid(ValueType::kVarChar));
+    ASSERT_EQ(ErrorPayloads(rb_after_exec), "") << rb_after_exec;
+    EXPECT_NE(rb_after_exec.find(pgwire::DataRow(Row({Value(int64_t{42})}))),
+              std::string::npos);
+
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("CREATE TEMP TABLE ext_tmp_type (a INT64);")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(
+        SendAll(client, parse_msg("s_tmp_type", "SELECT a FROM ext_tmp_type") +
+                            desc_msg('S', "s_tmp_type") + frame('S', {})));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("DROP TABLE ext_tmp_type;"
+                             "CREATE TEMP TABLE ext_tmp_type (a VARCHAR);"
+                             "INSERT INTO ext_tmp_type VALUES ('hi');")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(
+        client, bind_msg("", "s_tmp_type") + exec_msg("") + frame('S', {})));
+    const std::string tmp_after_exec = ReadUntilReady(client);
+
+    ASSERT_EQ(ErrorPayloads(tmp_after_exec), "") << tmp_after_exec;
+    EXPECT_NE(
+        tmp_after_exec.find(pgwire::DataRow(Row({Value(std::string("hi"))}))),
+        std::string::npos);
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

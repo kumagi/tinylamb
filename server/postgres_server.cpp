@@ -2114,10 +2114,18 @@ class PostgresServer::Impl {
   };
 
   struct Client {
+    struct CachedDescribeState {
+      uint64_t schema_epoch{0};
+      bool is_select{false};
+      std::vector<pgwire::ColumnDescription> columns;
+      std::vector<ValueType> result_column_types;
+    };
     struct PreparedStatementState {
       std::string query;
       std::vector<uint32_t> param_types;
       std::optional<std::vector<ValueType>> result_column_types;
+      std::optional<uint64_t> result_column_types_epoch;
+      std::optional<CachedDescribeState> cached_describe;
     };
     struct PortalState {
       std::string statement_name;
@@ -2126,6 +2134,7 @@ class PostgresServer::Impl {
       bool has_bound_params{false};
       std::vector<uint16_t> result_formats;
       std::optional<std::vector<ValueType>> result_column_types;
+      std::optional<uint64_t> result_column_types_epoch;
       std::vector<uint32_t> select_param_oids;
       bool source_has_params{false};
       bool described{false};
@@ -4743,12 +4752,45 @@ class PostgresServer::Impl {
     return true;
   }
 
+  static bool CanCacheDescribe(const Client& c) noexcept {
+    return !c.blk_ddl && !c.ext_ddl && !c.has_temp;
+  }
+
+  void InvalidateStalePreparedMetadata(
+      Client::PreparedStatementState& ps) const noexcept {
+    const uint64_t epoch = database_->SchemaEpoch();
+    if (ps.cached_describe.has_value() &&
+        ps.cached_describe->schema_epoch != epoch) {
+      ps.cached_describe.reset();
+    }
+    if (ps.result_column_types.has_value() &&
+        (!ps.result_column_types_epoch.has_value() ||
+         *ps.result_column_types_epoch != epoch)) {
+      ps.result_column_types.reset();
+      ps.result_column_types_epoch.reset();
+    }
+  }
+
+  void InvalidateStaleUndescribedPortalTypes(
+      const Client& c, Client::PortalState& portal) const noexcept {
+    if (!portal.described && portal.result_column_types.has_value() &&
+        (!CanCacheDescribe(c) ||
+         !portal.result_column_types_epoch.has_value() ||
+         *portal.result_column_types_epoch != database_->SchemaEpoch())) {
+      portal.result_column_types.reset();
+      portal.result_column_types_epoch.reset();
+    }
+  }
+
   void HandleParseMessage(Client& c, std::string_view payload,
                           bool in_worker = false,
                           SqlEngine* pooled_engine = nullptr,
                           ReplySocket* cancel_socket = nullptr,
                           bool* cancelled_out = nullptr) {
     (void)in_worker;
+    (void)pooled_engine;
+    (void)cancel_socket;
+    (void)cancelled_out;
     pgwire::ParseMessage msg;
     if (!ParseExt(c, payload, pgwire::ParseParseMessage, &msg) ||
         !CheckNotAbortedExtended(c, msg.query)) {
@@ -4790,68 +4832,46 @@ class PostgresServer::Impl {
       return;
     }
     msg.param_types.resize(max_inferred, 0U);
-    std::optional<std::vector<ValueType>> result_column_types;
     if (stmts.size() == 1) {
       const std::string& stmt_sql = stmts[0].text;
       const std::string cmd = UppercaseCommand(stmt_sql);
       if (!IsBeginStatement(stmt_sql) &&
           !SvEqualsAny(cmd, {"COMMIT", "END", "ROLLBACK", "ABORT", "SET"})) {
-        const size_t param_count = msg.param_types.size();
-        if (param_count > 0) {
-          InferPreparedParamTypes(c, stmt_sql, param_count, &msg.param_types);
-        }
-        bool has_untyped_param = false;
-        const std::vector<Value> dummy_params =
-            param_count > 0
-                ? DummyDescribeParamValues(msg.param_types, &has_untyped_param)
-                : std::vector<Value>{};
-        const std::string check_sql =
-            ExpandParameterizedMetadataSql(stmt_sql, &dummy_params);
         if (cmd == "COPY") {
           FailExt(c, "COPY is not supported", "0A000");
           return;
         }
-        if (cmd != "EXPLAIN") {
-          std::string parse_err;
-          if (!ValidateParsedSyntax(check_sql, cmd, &parse_err)) {
-            FailExt(c, parse_err, "42601");
-            return;
+        const size_t param_count = msg.param_types.size();
+        std::string expanded_sql;
+        std::string_view check_sql = stmt_sql;
+        if (param_count > 0) {
+          InferPreparedParamTypes(c, stmt_sql, param_count, &msg.param_types);
+          const std::vector<Value> dummy_params =
+              DummyDescribeParamValues(msg.param_types, nullptr);
+          expanded_sql =
+              ExpandParameterizedMetadataSql(stmt_sql, &dummy_params);
+          check_sql = expanded_sql;
+        }
+        std::string_view syntax_sql = check_sql;
+        std::string syntax_cmd = cmd;
+        if (cmd == "EXPLAIN") {
+          if (const auto exp = ParseExplain(check_sql); exp.has_value()) {
+            if (!exp->error.empty()) {
+              FailExt(c, exp->error, "42601");
+              return;
+            }
+            if (exp->query.empty()) {
+              FailExt(c, "EXPLAIN requires a statement", "42601");
+              return;
+            }
+            syntax_sql = exp->query;
+            syntax_cmd = UppercaseCommand(exp->query);
           }
         }
-        if (IsSelectStatement(stmts)) {
-          const bool ro = IsReadOnly(stmts);
-          const std::string probe_sql = BuildDescribeProbeSql(stmt_sql, ro);
-          const std::string meta_sql = BuildDescribeProbeSql(check_sql, ro);
-          if (!ExecuteExtendedProbe(
-                  c, probe_sql, &dummy_params, true,
-                  "statement parse probe failed", false, pooled_engine,
-                  cancel_socket, cancelled_out,
-                  [&](QueryResult& res, TxCtx& ctx) {
-                    if (const auto st = res.Statement();
-                        st.has_value() && *st == StatementType::kSelect) {
-                      std::vector<ValueType> probed = res.ColumnTypes();
-                      ResolveDescribeMetadata(meta_sql, ctx, false, nullptr,
-                                              &probed);
-                      result_column_types = std::move(probed);
-                    }
-                    return true;
-                  },
-                  [&](const Status& st, const SqlEngine& engine, TxCtx& ctx) {
-                    std::string error = engine.LastError().empty()
-                                            ? StatusMessage(st)
-                                            : engine.LastError();
-                    if (!has_untyped_param ||
-                        IsSchemaOrSyntaxError(st, error)) {
-                      ReportExtendedProbeError(c, st, engine, &ctx, meta_sql,
-                                               std::move(error));
-                      return false;
-                    }
-                    return true;
-                  },
-                  /*probe_cancelled_out=*/nullptr,
-                  /*bypass_plan_cache=*/param_count > 0)) {
-            return;
-          }
+        std::string parse_err;
+        if (!ValidateParsedSyntax(syntax_sql, syntax_cmd, &parse_err)) {
+          FailExt(c, parse_err, "42601");
+          return;
         }
       }
     }
@@ -4860,7 +4880,7 @@ class PostgresServer::Impl {
         Client::PreparedStatementState{
             .query = std::move(msg.query),
             .param_types = std::move(msg.param_types),
-            .result_column_types = std::move(result_column_types),
+            .result_column_types = std::nullopt,
         });
     Queue(c, pgwire::ParseComplete());
   }
@@ -4875,7 +4895,7 @@ class PostgresServer::Impl {
     if (!ParseExt(c, payload, pgwire::ParseBindMessage, &msg)) {
       return;
     }
-    const auto it = c.prepared_statements.find(msg.statement_name);
+    auto it = c.prepared_statements.find(msg.statement_name);
     if (it == c.prepared_statements.end()) {
       FailMissingPreparedOrPortal(c, 'S', msg.statement_name);
       return;
@@ -4883,6 +4903,7 @@ class PostgresServer::Impl {
     if (!CheckNotAbortedExtended(c, it->second.query)) {
       return;
     }
+    InvalidateStalePreparedMetadata(it->second);
     if (!msg.portal_name.empty() && c.portals.contains(msg.portal_name)) {
       FailExt(c, "cursor \"" + msg.portal_name + "\" already exists", "42P03");
       return;
@@ -4917,46 +4938,63 @@ class PostgresServer::Impl {
     }
     std::vector<Value> bound_params = std::move(bound_or).MoveValue();
     if (msg.result_formats.size() > 1) {
-      std::vector<pgwire::SqlStatement> stmts;
-      if (!SplitExt(c, it->second.query, &stmts)) {
-        return;
+      bool checked_from_cache = false;
+      if (CanCacheDescribe(c) && it->second.cached_describe.has_value()) {
+        const auto& cached = *it->second.cached_describe;
+        checked_from_cache = true;
+        if (cached.is_select &&
+            msg.result_formats.size() != cached.columns.size()) {
+          FailExt(c,
+                  "bind message has " +
+                      std::to_string(msg.result_formats.size()) +
+                      " result formats but query has " +
+                      std::to_string(cached.columns.size()) + " columns",
+                  "08P01");
+          return;
+        }
       }
-      if (stmts.size() == 1 && IsSelectStatement(stmts)) {
-        const std::string probe_sql =
-            BuildDescribeProbeSql(stmts[0].text, IsReadOnly(stmts));
-        const std::string meta_sql =
-            ExpandParameterizedMetadataSql(probe_sql, &bound_params);
-        bool format_mismatch = false, probe_cancelled = false;
-        size_t col_count = 0;
-        if (!ExecuteExtendedProbe(
-                c, probe_sql, &bound_params, false, "statement bind probe",
-                true, pooled_engine, cancel_socket, cancelled_out,
-                [&](QueryResult& result, TxCtx&) {
-                  if (result.Statement() &&
-                      *result.Statement() == StatementType::kSelect) {
-                    const size_t n =
-                        ResolveResultColumnNames(meta_sql, result).size();
-                    if (msg.result_formats.size() != n) {
-                      format_mismatch = true;
-                      col_count = n;
-                      return false;
+      if (!checked_from_cache) {
+        std::vector<pgwire::SqlStatement> stmts;
+        if (!SplitExt(c, it->second.query, &stmts)) {
+          return;
+        }
+        if (stmts.size() == 1 && IsSelectStatement(stmts)) {
+          const std::string probe_sql =
+              BuildDescribeProbeSql(stmts[0].text, IsReadOnly(stmts));
+          const std::string meta_sql =
+              ExpandParameterizedMetadataSql(probe_sql, &bound_params);
+          bool format_mismatch = false, probe_cancelled = false;
+          size_t col_count = 0;
+          if (!ExecuteExtendedProbe(
+                  c, probe_sql, &bound_params, false, "statement bind probe",
+                  true, pooled_engine, cancel_socket, cancelled_out,
+                  [&](QueryResult& result, TxCtx&) {
+                    if (result.Statement() &&
+                        *result.Statement() == StatementType::kSelect) {
+                      const size_t n =
+                          ResolveResultColumnNames(meta_sql, result).size();
+                      if (msg.result_formats.size() != n) {
+                        format_mismatch = true;
+                        col_count = n;
+                        return false;
+                      }
                     }
-                  }
-                  return true;
-                },
-                [](const Status&, const SqlEngine&, TxCtx&) { return true; },
-                &probe_cancelled)) {
-          if (probe_cancelled) {
-            return;
-          }
-          if (format_mismatch) {
-            FailExt(c,
-                    "bind message has " +
-                        std::to_string(msg.result_formats.size()) +
-                        " result formats but query has " +
-                        std::to_string(col_count) + " columns",
-                    "08P01");
-            return;
+                    return true;
+                  },
+                  [](const Status&, const SqlEngine&, TxCtx&) { return true; },
+                  &probe_cancelled)) {
+            if (probe_cancelled) {
+              return;
+            }
+            if (format_mismatch) {
+              FailExt(c,
+                      "bind message has " +
+                          std::to_string(msg.result_formats.size()) +
+                          " result formats but query has " +
+                          std::to_string(col_count) + " columns",
+                      "08P01");
+              return;
+            }
           }
         }
       }
@@ -4967,7 +5005,12 @@ class PostgresServer::Impl {
     portal.bound_params = std::move(bound_params);
     portal.has_bound_params = (expected_params > 0);
     portal.result_formats = std::move(msg.result_formats);
-    portal.result_column_types = it->second.result_column_types;
+    if (CanCacheDescribe(c) && it->second.result_column_types.has_value() &&
+        it->second.result_column_types_epoch.has_value() &&
+        *it->second.result_column_types_epoch == database_->SchemaEpoch()) {
+      portal.result_column_types = it->second.result_column_types;
+      portal.result_column_types_epoch = it->second.result_column_types_epoch;
+    }
     portal.select_param_oids = ExtractBareParamSelectColumnOids(
         it->second.query, it->second.param_types);
     portal.source_has_params = (expected_params > 0);
@@ -5103,7 +5146,8 @@ class PostgresServer::Impl {
       const std::vector<uint16_t>& result_formats,
       const std::optional<std::vector<ValueType>>& expected_types,
       bool enforce_type_match, std::vector<ValueType>* probed_types_out,
-      std::string* row_desc_wire_out, bool* is_select_out) {
+      std::string* row_desc_wire_out, bool* is_select_out,
+      std::vector<pgwire::ColumnDescription>* col_descs_out = nullptr) {
     *is_select_out = false;
     const auto stmt_type = result.Statement();
     if (!stmt_type.has_value() || *stmt_type != StatementType::kSelect) {
@@ -5134,10 +5178,13 @@ class PostgresServer::Impl {
     std::vector<Column> probed_columns = result.Columns();
     AnnotateBooleanColumnsFromSql(metadata_sql, col_names, probed_types,
                                   &probed_columns);
-    *row_desc_wire_out = pgwire::RowDescription(
+    std::vector<pgwire::ColumnDescription> col_descs =
         BuildColumnDescriptions(col_names, Row(), col_count, probed_types,
-                                probed_columns, param_col_oids),
-        result_formats);
+                                probed_columns, param_col_oids);
+    *row_desc_wire_out = pgwire::RowDescription(col_descs, result_formats);
+    if (col_descs_out != nullptr) {
+      *col_descs_out = std::move(col_descs);
+    }
     *probed_types_out = std::move(probed_types);
     return true;
   }
@@ -5153,7 +5200,7 @@ class PostgresServer::Impl {
       return;
     }
     if (msg.target == 'S') {
-      const auto it = c.prepared_statements.find(msg.name);
+      auto it = c.prepared_statements.find(msg.name);
       if (it == c.prepared_statements.end()) {
         FailMissingPreparedOrPortal(c, 'S', msg.name);
         return;
@@ -5161,10 +5208,18 @@ class PostgresServer::Impl {
       if (!CheckNotAbortedExtended(c, it->second.query)) {
         return;
       }
+      InvalidateStalePreparedMetadata(it->second);
       const std::vector<uint32_t>& param_oids = it->second.param_types;
       const size_t param_count = param_oids.size();
       if (param_count > kMaxBindParameterIndex) {
         FailExt(c, "bind parameter index out of range", "08P01");
+        return;
+      }
+      if (CanCacheDescribe(c) && it->second.cached_describe.has_value()) {
+        const auto& cached = *it->second.cached_describe;
+        Queue(c, pgwire::ParameterDescription(param_oids));
+        Queue(c, cached.is_select ? pgwire::RowDescription(cached.columns, {})
+                                  : pgwire::NoData());
         return;
       }
       auto split = pgwire::SplitSqlStatementsWithPositions(it->second.query);
@@ -5183,6 +5238,8 @@ class PostgresServer::Impl {
           split.Value()[0].text, IsReadOnly(split.Value()));
       const std::string meta_sql =
           ExpandParameterizedMetadataSql(probe_sql, &dummy);
+      const bool can_cache = CanCacheDescribe(c);
+      const uint64_t epoch_before = database_->SchemaEpoch();
       static_cast<void>(ExecuteExtendedProbe(
           c, probe_sql, &dummy, true, "statement describe failed", false,
           pooled_engine, cancel_socket, cancelled_out,
@@ -5190,21 +5247,34 @@ class PostgresServer::Impl {
             bool is_select = false;
             std::string row_desc_wire;
             std::vector<ValueType> probed_types;
+            std::vector<pgwire::ColumnDescription> col_descs;
             const auto param_col_oids = ExtractBareParamSelectColumnOids(
                 it->second.query, it->second.param_types);
             if (!ProbeDescribeRowDescription(
                     c, result, ctx, meta_sql, param_count > 0, param_col_oids,
                     {}, std::nullopt, false, &probed_types, &row_desc_wire,
-                    &is_select)) {
+                    &is_select, &col_descs)) {
               return false;
+            }
+            const bool store_cache = can_cache && CanCacheDescribe(c) &&
+                                     database_->SchemaEpoch() == epoch_before;
+            if (store_cache) {
+              it->second.cached_describe = Client::CachedDescribeState{
+                  .schema_epoch = epoch_before,
+                  .is_select = is_select,
+                  .columns = std::move(col_descs),
+                  .result_column_types =
+                      is_select ? probed_types : std::vector<ValueType>{},
+              };
             }
             Queue(c, pgwire::ParameterDescription(param_oids));
             if (!is_select) {
               Queue(c, pgwire::NoData());
               return true;
             }
-            if (!it->second.result_column_types.has_value()) {
+            if (store_cache) {
               it->second.result_column_types = std::move(probed_types);
+              it->second.result_column_types_epoch = epoch_before;
             }
             Queue(c, row_desc_wire);
             return true;
@@ -5236,6 +5306,42 @@ class PostgresServer::Impl {
     if (!CheckNotAbortedExtended(c, portal.query)) {
       return;
     }
+    InvalidateStaleUndescribedPortalTypes(c, portal);
+    if (!portal.has_bound_params && CanCacheDescribe(c)) {
+      if (auto sit = c.prepared_statements.find(portal.statement_name);
+          sit != c.prepared_statements.end() &&
+          sit->second.query == portal.query) {
+        InvalidateStalePreparedMetadata(sit->second);
+        if (sit->second.cached_describe.has_value()) {
+          const auto& cached = *sit->second.cached_describe;
+          if (!cached.is_select) {
+            portal.described = true;
+            portal.is_select = false;
+            Queue(c, pgwire::NoData());
+            return;
+          }
+          if (portal.result_column_types.has_value() &&
+              !ResultTypesMatch(*portal.result_column_types,
+                                cached.result_column_types)) {
+            FailExt(c, "cached plan must not change result type", "XX000");
+            return;
+          }
+          if (portal.result_formats.size() > 1 &&
+              portal.result_formats.size() != cached.columns.size()) {
+            FailExt(c, "result format count does not match column count",
+                    "08P01");
+            return;
+          }
+          portal.described = true;
+          portal.is_select = true;
+          portal.result_column_types = cached.result_column_types;
+          portal.result_column_types_epoch = cached.schema_epoch;
+          Queue(c,
+                pgwire::RowDescription(cached.columns, portal.result_formats));
+          return;
+        }
+      }
+    }
     std::vector<pgwire::SqlStatement> stmts;
     if (!SplitExt(c, portal.query, &stmts)) {
       return;
@@ -5252,6 +5358,8 @@ class PostgresServer::Impl {
         portal.has_bound_params ? &portal.bound_params : nullptr;
     const std::string meta_sql =
         ExpandParameterizedMetadataSql(probe_sql, exec_params);
+    const bool can_cache = !portal.has_bound_params && CanCacheDescribe(c);
+    const uint64_t epoch_before = database_->SchemaEpoch();
     static_cast<void>(ExecuteExtendedProbe(
         c, probe_sql, exec_params, true, "portal describe failed", false,
         pooled_engine, cancel_socket, cancelled_out,
@@ -5259,12 +5367,32 @@ class PostgresServer::Impl {
           bool is_select = false;
           std::string row_desc_wire;
           std::vector<ValueType> probed_types;
+          std::vector<pgwire::ColumnDescription> col_descs;
           if (!ProbeDescribeRowDescription(
                   c, result, ctx, meta_sql, portal.source_has_params,
                   portal.select_param_oids, portal.result_formats,
                   portal.result_column_types, true, &probed_types,
-                  &row_desc_wire, &is_select)) {
+                  &row_desc_wire, &is_select, &col_descs)) {
             return false;
+          }
+          const bool store_cache = can_cache && CanCacheDescribe(c) &&
+                                   database_->SchemaEpoch() == epoch_before;
+          if (store_cache) {
+            if (auto sit = c.prepared_statements.find(portal.statement_name);
+                sit != c.prepared_statements.end() &&
+                sit->second.query == portal.query) {
+              sit->second.cached_describe = Client::CachedDescribeState{
+                  .schema_epoch = epoch_before,
+                  .is_select = is_select,
+                  .columns = std::move(col_descs),
+                  .result_column_types =
+                      is_select ? probed_types : std::vector<ValueType>{},
+              };
+              if (is_select) {
+                sit->second.result_column_types = probed_types;
+                sit->second.result_column_types_epoch = epoch_before;
+              }
+            }
           }
           portal.described = true;
           portal.is_select = is_select;
@@ -5273,6 +5401,8 @@ class PostgresServer::Impl {
             return true;
           }
           portal.result_column_types = std::move(probed_types);
+          portal.result_column_types_epoch =
+              store_cache ? std::optional(epoch_before) : std::nullopt;
           Queue(c, row_desc_wire);
           return true;
         },
@@ -5961,13 +6091,19 @@ class PostgresServer::Impl {
           executed_type = type;
           if (type == StatementType::kSelect) {
             txn_guard.Reset();
+            InvalidateStaleUndescribedPortalTypes(c, portal);
             const std::vector<ValueType>* exp_types = nullptr;
             if (portal.result_column_types.has_value()) {
               exp_types = &*portal.result_column_types;
             } else if (const auto sit =
                            c.prepared_statements.find(portal.statement_name);
                        sit != c.prepared_statements.end() &&
-                       sit->second.result_column_types.has_value()) {
+                       sit->second.query == portal.query &&
+                       sit->second.result_column_types.has_value() &&
+                       CanCacheDescribe(c) &&
+                       sit->second.result_column_types_epoch.has_value() &&
+                       *sit->second.result_column_types_epoch ==
+                           database_->SchemaEpoch()) {
               exp_types = &*sit->second.result_column_types;
             }
             std::string mismatch;
