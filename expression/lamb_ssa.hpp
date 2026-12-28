@@ -795,6 +795,7 @@ struct LambSsaOptOptions {
   bool enable_lattice_fold{true};
   bool enable_gvn_dce{true};
   bool enable_licm{true};
+  bool enable_unswitch{true};
   bool enable_micro_buffer{true};
   bool enable_amac_lower{true};
   bool enable_error_sink{true};
@@ -802,19 +803,23 @@ struct LambSsaOptOptions {
 
 struct LambSsaOptStats {
   size_t constants_folded{0};
+  size_t const_cmp_folded{0};
   size_t strength_reduced{0};
   size_t ovf_checks_elided{0};
   size_t gvn_eliminated{0};
   size_t dce_eliminated{0};
   size_t hoisted_licm{0};
+  size_t dead_regions_removed{0};
+  size_t loop_unswitch{0};
   size_t micro_buffers_inserted{0};
   size_t amac_loops_lowered{0};
   size_t error_barriers_sunk{0};
 };
 
 // Runs the orthogonal LambSSA IR-to-IR optimization pipeline in fixed phase
-// order: LatticeFold -> GvnDce -> Licm -> MicroBuffer(A3-3) -> AmacLower(A5-1)
-// -> ErrorSink(A4-5) -> final GvnDce + Verify.
+// order: LatticeFold -> GvnDce -> Licm -> Unswitch/DeadRegion ->
+// MicroBuffer(A3-3) -> AmacLower(A5-1) -> ErrorSink(A4-5) -> final GvnDce +
+// Verify.
 [[nodiscard]] StatusOr<LambSsaOptStats> OptimizeLambSsa(
     LambSsaProgram& prog, const LambSsaOptOptions& opts = {});
 

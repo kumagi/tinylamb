@@ -1237,19 +1237,162 @@ Status VerifyLambSsa(const LambSsaProgram& prog) {
 
 namespace {
 
-// Replaces every operand reference `from` with `to` throughout the program.
-void ReplaceAllUses(LambSsaProgram& prog, SsaValueId from, SsaValueId to) {
-  if (from == to) return;
-  for (SsaValueId& op : prog.operand_pool) {
-    if (op == from) op = to;
-  }
-  for (auto& reg : prog.regions) {
-    if (reg.loop_begin == from) reg.loop_begin = to;
-    if (reg.loop_end == from) reg.loop_end = to;
-    if (reg.loop_step == from) reg.loop_step = to;
-    for (SsaValueId& c : reg.carried_inits) {
-      if (c == from) c = to;
+// O(1)-amortized batched RAUW using disjoint-set path compression so passes
+// never scan `operand_pool` / `regions` per replacement (replaces O(N^2)
+// ReplaceAllUses).
+class SsaSubstTable {
+ public:
+  explicit SsaSubstTable(size_t initial_size = 0) : parent_(initial_size) {
+    for (size_t i = 0; i < initial_size; ++i) {
+      parent_[i] = static_cast<SsaValueId>(i);
     }
+  }
+
+  void Bind(SsaValueId from, SsaValueId to) {
+    if (from == to || from == kInvalidSsaValue || to == kInvalidSsaValue) {
+      return;
+    }
+    const size_t need = static_cast<size_t>(std::max(from, to)) + 1U;
+    if (need > parent_.size()) {
+      const size_t old = parent_.size();
+      parent_.resize(need);
+      for (size_t i = old; i < need; ++i) {
+        parent_[i] = static_cast<SsaValueId>(i);
+      }
+    }
+    const SsaValueId rf = Resolve(from);
+    const SsaValueId rt = Resolve(to);
+    if (rf == rt) return;
+    parent_[rf] = rt;
+    touched_.push_back(rf);
+    dirty_ = true;
+  }
+
+  [[nodiscard]] SsaValueId Resolve(SsaValueId v) {
+    if (!dirty_ || v == kInvalidSsaValue || v >= parent_.size()) return v;
+    SsaValueId root = v;
+    while (parent_[root] != root) {
+      root = parent_[root];
+    }
+    SsaValueId cur = v;
+    while (parent_[cur] != root) {
+      const SsaValueId next = parent_[cur];
+      parent_[cur] = root;
+      cur = next;
+    }
+    return root;
+  }
+
+  void Apply(LambSsaProgram& prog) {
+    if (!dirty_) return;
+    for (SsaValueId& op : prog.operand_pool) {
+      op = Resolve(op);
+    }
+    for (auto& reg : prog.regions) {
+      if (reg.loop_begin != kInvalidSsaValue) {
+        reg.loop_begin = Resolve(reg.loop_begin);
+      }
+      if (reg.loop_end != kInvalidSsaValue) {
+        reg.loop_end = Resolve(reg.loop_end);
+      }
+      if (reg.loop_step != kInvalidSsaValue) {
+        reg.loop_step = Resolve(reg.loop_step);
+      }
+      for (SsaValueId& c : reg.carried_inits) {
+        c = Resolve(c);
+      }
+    }
+    for (const SsaValueId v : touched_) {
+      parent_[v] = v;
+    }
+    touched_.clear();
+    dirty_ = false;
+  }
+
+  [[nodiscard]] bool Dirty() const noexcept { return dirty_; }
+
+ private:
+  std::vector<SsaValueId> parent_;
+  std::vector<SsaValueId> touched_;
+  bool dirty_{false};
+};
+
+[[nodiscard]] uint64_t MaskToBits(uint64_t u, unsigned bits) noexcept {
+  if (bits == 0U || bits >= 64U) return u;
+  return u & ((uint64_t{1} << bits) - 1ULL);
+}
+
+[[nodiscard]] int64_t SignExtendBits(uint64_t u, unsigned bits) noexcept {
+  u = MaskToBits(u, bits);
+  if (bits == 0U || bits >= 64U) return static_cast<int64_t>(u);
+  const uint64_t sign_bit = uint64_t{1} << (bits - 1U);
+  if ((u & sign_bit) != 0ULL) {
+    u |= ~((uint64_t{1} << bits) - 1ULL);
+  }
+  return static_cast<int64_t>(u);
+}
+
+[[nodiscard]] bool EvalConstICmp(SsaCmpPred pred, int64_t a, int64_t b,
+                                 unsigned bits) noexcept {
+  const uint64_t ua = MaskToBits(static_cast<uint64_t>(a), bits);
+  const uint64_t ub = MaskToBits(static_cast<uint64_t>(b), bits);
+  const int64_t sa = SignExtendBits(ua, bits);
+  const int64_t sb = SignExtendBits(ub, bits);
+  switch (pred) {
+    case SsaCmpPred::kEq:
+      return ua == ub;
+    case SsaCmpPred::kNe:
+      return ua != ub;
+    case SsaCmpPred::kSLt:
+      return sa < sb;
+    case SsaCmpPred::kSLe:
+      return sa <= sb;
+    case SsaCmpPred::kSGt:
+      return sa > sb;
+    case SsaCmpPred::kSGe:
+      return sa >= sb;
+    case SsaCmpPred::kULt:
+      return ua < ub;
+    case SsaCmpPred::kULe:
+      return ua <= ub;
+    case SsaCmpPred::kUGt:
+      return ua > ub;
+    case SsaCmpPred::kUGe:
+      return ua >= ub;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] std::optional<bool> EvalConstFCmp(SsaCmpPred pred,
+                                                uint64_t a_bits,
+                                                uint64_t b_bits) noexcept {
+  const double a = std::bit_cast<double>(a_bits);
+  const double b = std::bit_cast<double>(b_bits);
+  const bool nan = std::isnan(a) || std::isnan(b);
+  switch (pred) {
+    case SsaCmpPred::kOEq:
+      return !nan && (a == b);
+    case SsaCmpPred::kONe:
+      return !nan && (a != b);
+    case SsaCmpPred::kOLt:
+      return !nan && (a < b);
+    case SsaCmpPred::kOLe:
+      return !nan && (a <= b);
+    case SsaCmpPred::kOGt:
+      return !nan && (a > b);
+    case SsaCmpPred::kOGe:
+      return !nan && (a >= b);
+    case SsaCmpPred::kUEq:
+      return nan || (a == b);
+    case SsaCmpPred::kUNe:
+      return nan || (a != b);
+    case SsaCmpPred::kOrd:
+      return !nan;
+    case SsaCmpPred::kUno:
+      return nan;
+    default:
+      return std::nullopt;
   }
 }
 
@@ -1277,21 +1420,37 @@ void ReplaceAllUses(LambSsaProgram& prog, SsaValueId from, SsaValueId to) {
   return true;
 }
 
-// Pass 1: Constant folding, algebraic identities, pow2 strength reduction,
-// and IntRange-proven overflow check elimination (A1-2, A1-3, A1-5).
+// Pass 1: Constant folding (incl. strict SQL/IEEE icmp/fcmp + bool logic),
+// algebraic identities, pow2 strength reduction, and IntRange-proven overflow
+// check elimination (A1-2, A1-3, A1-5, E22).
 void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   std::vector<std::optional<int64_t>> const_i(prog.insts.size());
+  std::vector<std::optional<uint64_t>> const_f64(prog.insts.size());
   std::vector<IntRange> ranges(prog.insts.size(), IntRange::Full());
+  SsaSubstTable subst(prog.insts.size());
+
+  // Pre-index overflow-bit `kRegionResult(prod, aux=1)` so elision is O(1).
+  std::unordered_map<SsaInstId, std::vector<SsaInstId>> ovf_res_of;
+  for (size_t k = 0; k < prog.insts.size(); ++k) {
+    const auto& ri = prog.insts[k];
+    if (ri.op == SsaOp::kRegionResult && ri.op_count == 1U && ri.aux == 1U) {
+      ovf_res_of[prog.operand_pool[ri.op_begin]].push_back(
+          static_cast<SsaInstId>(k));
+    }
+  }
 
   auto walk = [&](auto&& self, SsaRegionId rid) -> void {
-    SsaRegion& reg = prog.regions[rid];
-    for (size_t idx = 0; idx < reg.insts.size(); ++idx) {
-      const SsaInstId id = reg.insts[idx];
+    for (size_t idx = 0; idx < prog.regions[rid].insts.size(); ++idx) {
+      const SsaInstId id = prog.regions[rid].insts[idx];
       SsaInst& inst = prog.insts[id];
 
       if (inst.op == SsaOp::kConstInt) {
         const_i[id] = inst.imm;
         ranges[id] = IntRange{inst.imm, inst.imm};
+        continue;
+      }
+      if (inst.op == SsaOp::kConstF64) {
+        const_f64[id] = static_cast<uint64_t>(inst.imm);
         continue;
       }
       if (inst.op == SsaOp::kRegion) {
@@ -1300,32 +1459,179 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         // its backing storage and invalidating `inst`.
         const SsaRegionId sub_id = inst.sub_region;
         self(self, sub_id);
-        const SsaRegion& sub = prog.regions[sub_id];
-        if (sub.kind == SsaRegionKind::kIf &&
-            sub.else_region != kInvalidSsaRegion) {
-          self(self, sub.else_region);
+        const SsaRegionId else_id =
+            prog.regions[sub_id].kind == SsaRegionKind::kIf
+                ? prog.regions[sub_id].else_region
+                : kInvalidSsaRegion;
+        if (else_id != kInvalidSsaRegion) {
+          self(self, else_id);
         }
-        for (const SsaRegionId sr : sub.sub_stages) self(self, sr);
+        const std::vector<SsaRegionId> stages = prog.regions[sub_id].sub_stages;
+        for (const SsaRegionId sr : stages) self(self, sr);
         continue;
       }
+
+      // Constant-fold null-ptr checks against kConstNullPtr (scalar only).
+      if ((inst.op == SsaOp::kIsNullPtr || inst.op == SsaOp::kIsNotNullPtr) &&
+          inst.op_count == 1U && inst.type.kind == SsaScalarKind::kBool &&
+          inst.type.lanes == 1U) {
+        const SsaValueId p = subst.Resolve(prog.Operand(id, 0));
+        if (prog.insts[p].op == SsaOp::kConstNullPtr) {
+          const int64_t val = inst.op == SsaOp::kIsNullPtr ? 1 : 0;
+          inst.op = SsaOp::kConstInt;
+          inst.op_count = 0;
+          inst.imm = val;
+          const_i[id] = val;
+          ranges[id] = IntRange{val, val};
+          ++stats.const_cmp_folded;
+          continue;
+        }
+      }
+
+      // Strict constant folding for scalar/uniform-splat `kICmp` (preserves
+      // signed/unsigned semantics and bit-width truncation).
+      if (inst.op == SsaOp::kICmp && inst.op_count == 2U) {
+        const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
+        const SsaValueId b = subst.Resolve(prog.Operand(id, 1));
+        const SsaType op_ty = prog.insts[a].type;
+        if ((op_ty.kind == SsaScalarKind::kBool ||
+             (op_ty.IsInt() && op_ty.ScalarBits() <= 64U)) &&
+            const_i[a] && const_i[b]) {
+          const bool res = EvalConstICmp(inst.cmp_pred, *const_i[a],
+                                         *const_i[b], op_ty.ScalarBits());
+          const int64_t iv = res ? 1 : 0;
+          inst.op = SsaOp::kConstInt;
+          inst.op_count = 0;
+          inst.imm = iv;
+          const_i[id] = iv;
+          ranges[id] = IntRange{iv, iv};
+          ++stats.const_cmp_folded;
+          continue;
+        }
+      }
+
+      // Strict IEEE-754 constant folding for scalar/uniform-splat `kFCmp`
+      // (preserves NaN ordering and -0.0 == +0.0 without fast-math flags).
+      if (inst.op == SsaOp::kFCmp && inst.op_count == 2U) {
+        const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
+        const SsaValueId b = subst.Resolve(prog.Operand(id, 1));
+        if (const_f64[a] && const_f64[b]) {
+          if (const auto res =
+                  EvalConstFCmp(inst.cmp_pred, *const_f64[a], *const_f64[b])) {
+            const int64_t iv = *res ? 1 : 0;
+            inst.op = SsaOp::kConstInt;
+            inst.op_count = 0;
+            inst.imm = iv;
+            const_i[id] = iv;
+            ranges[id] = IntRange{iv, iv};
+            ++stats.const_cmp_folded;
+            continue;
+          }
+        }
+      }
+
+      // Constant folding & identities for boolean ops (`kBool`).
+      if (inst.type.kind == SsaScalarKind::kBool) {
+        if (inst.op == SsaOp::kNot && inst.op_count == 1U) {
+          const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
+          if (const_i[a]) {
+            const int64_t iv = (*const_i[a] == 0) ? 1 : 0;
+            inst.op = SsaOp::kConstInt;
+            inst.op_count = 0;
+            inst.imm = iv;
+            const_i[id] = iv;
+            ranges[id] = IntRange{iv, iv};
+            ++stats.constants_folded;
+            continue;
+          }
+        } else if (inst.op_count == 2U &&
+                   (inst.op == SsaOp::kAnd || inst.op == SsaOp::kOr ||
+                    inst.op == SsaOp::kXor)) {
+          const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
+          const SsaValueId b = subst.Resolve(prog.Operand(id, 1));
+          const auto ca = const_i[a];
+          const auto cb = const_i[b];
+          if (ca && cb) {
+            const bool ba = *ca != 0;
+            const bool bb = *cb != 0;
+            const bool res =
+                inst.op == SsaOp::kAnd
+                    ? (ba && bb)
+                    : (inst.op == SsaOp::kOr ? (ba || bb) : (ba != bb));
+            const int64_t iv = res ? 1 : 0;
+            inst.op = SsaOp::kConstInt;
+            inst.op_count = 0;
+            inst.imm = iv;
+            const_i[id] = iv;
+            ranges[id] = IntRange{iv, iv};
+            ++stats.constants_folded;
+            continue;
+          }
+          if (inst.op == SsaOp::kAnd) {
+            if ((ca && *ca == 0) || (cb && *cb == 0)) {
+              const SsaValueId zero_id = (ca && *ca == 0) ? a : b;
+              subst.Bind(id, zero_id);
+              ++stats.constants_folded;
+              continue;
+            }
+            if (cb && *cb != 0) {
+              subst.Bind(id, a);
+              ++stats.strength_reduced;
+              continue;
+            }
+            if (ca && *ca != 0) {
+              subst.Bind(id, b);
+              ++stats.strength_reduced;
+              continue;
+            }
+            if (a == b) {
+              subst.Bind(id, a);
+              ++stats.strength_reduced;
+              continue;
+            }
+          } else if (inst.op == SsaOp::kOr) {
+            if ((ca && *ca != 0) || (cb && *cb != 0)) {
+              const SsaValueId one_id = (ca && *ca != 0) ? a : b;
+              subst.Bind(id, one_id);
+              ++stats.constants_folded;
+              continue;
+            }
+            if (cb && *cb == 0) {
+              subst.Bind(id, a);
+              ++stats.strength_reduced;
+              continue;
+            }
+            if (ca && *ca == 0) {
+              subst.Bind(id, b);
+              ++stats.strength_reduced;
+              continue;
+            }
+            if (a == b) {
+              subst.Bind(id, a);
+              ++stats.strength_reduced;
+              continue;
+            }
+          }
+        }
+      }
+
       if (inst.op_count == 2U && inst.type.IsInt()) {
-        const SsaValueId a = prog.Operand(id, 0);
-        const SsaValueId b = prog.Operand(id, 1);
+        const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
+        const SsaValueId b = subst.Resolve(prog.Operand(id, 1));
         const auto ca = const_i[a];
         const auto cb = const_i[b];
 
         // Propagate IntRange and elide proven-safe checked overflow.
         auto clear_ovf_results = [&](SsaInstId prod) {
-          for (size_t k = 0; k < prog.insts.size(); ++k) {
+          const auto it = ovf_res_of.find(prod);
+          if (it == ovf_res_of.end()) return;
+          for (const SsaInstId k : it->second) {
             auto& ri = prog.insts[k];
-            if (ri.op == SsaOp::kRegionResult && ri.op_count == 1U &&
-                prog.operand_pool[ri.op_begin] == prod && ri.aux == 1U) {
-              ri.op = SsaOp::kConstInt;
-              ri.op_count = 0;
-              ri.imm = 0;
-              const_i[k] = 0;
-              ranges[k] = IntRange{0, 0};
-            }
+            ri.op = SsaOp::kConstInt;
+            ri.op_count = 0;
+            ri.imm = 0;
+            const_i[k] = 0;
+            ranges[k] = IntRange{0, 0};
           }
         };
         if (inst.op == SsaOp::kAdd && !inst.type.IsUnsigned() &&
@@ -1409,27 +1715,27 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         // Algebraic identities & power-of-two strength reduction.
         if (inst.check_mode != SsaCheckMode::kCheckedOvf) {
           if (inst.op == SsaOp::kAdd && cb && *cb == 0) {
-            ReplaceAllUses(prog, id, a);
+            subst.Bind(id, a);
             ++stats.strength_reduced;
             continue;
           }
           if (inst.op == SsaOp::kAdd && ca && *ca == 0) {
-            ReplaceAllUses(prog, id, b);
+            subst.Bind(id, b);
             ++stats.strength_reduced;
             continue;
           }
           if (inst.op == SsaOp::kSub && cb && *cb == 0) {
-            ReplaceAllUses(prog, id, a);
+            subst.Bind(id, a);
             ++stats.strength_reduced;
             continue;
           }
           if (inst.op == SsaOp::kMul && cb && *cb == 1) {
-            ReplaceAllUses(prog, id, a);
+            subst.Bind(id, a);
             ++stats.strength_reduced;
             continue;
           }
           if (inst.op == SsaOp::kMul && ca && *ca == 1) {
-            ReplaceAllUses(prog, id, b);
+            subst.Bind(id, b);
             ++stats.strength_reduced;
             continue;
           }
@@ -1447,8 +1753,10 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
               sh_c.imm = static_cast<int64_t>(sh);
               prog.insts.push_back(sh_c);
               const_i.push_back(static_cast<int64_t>(sh));
+              const_f64.push_back(std::nullopt);
               ranges.push_back(
                   IntRange{static_cast<int64_t>(sh), static_cast<int64_t>(sh)});
+              SsaRegion& reg = prog.regions[rid];
               reg.insts.insert(reg.insts.begin() + static_cast<ptrdiff_t>(idx),
                                sh_id);
               ++idx;
@@ -1462,12 +1770,12 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
             }
           }
           if (inst.op == SsaOp::kAnd && a == b) {
-            ReplaceAllUses(prog, id, a);
+            subst.Bind(id, a);
             ++stats.strength_reduced;
             continue;
           }
           if (inst.op == SsaOp::kOr && a == b) {
-            ReplaceAllUses(prog, id, a);
+            subst.Bind(id, a);
             ++stats.strength_reduced;
             continue;
           }
@@ -1476,20 +1784,21 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
 
       // Select(cond, x, x) -> x; Select(const_bool, t, f) -> t/f.
       if (inst.op == SsaOp::kSelect && inst.op_count == 3U) {
-        const SsaValueId c = prog.Operand(id, 0);
-        const SsaValueId t = prog.Operand(id, 1);
-        const SsaValueId f = prog.Operand(id, 2);
+        const SsaValueId c = subst.Resolve(prog.Operand(id, 0));
+        const SsaValueId t = subst.Resolve(prog.Operand(id, 1));
+        const SsaValueId f = subst.Resolve(prog.Operand(id, 2));
         if (t == f) {
-          ReplaceAllUses(prog, id, t);
+          subst.Bind(id, t);
           ++stats.strength_reduced;
         } else if (const_i[c]) {
-          ReplaceAllUses(prog, id, *const_i[c] != 0 ? t : f);
+          subst.Bind(id, *const_i[c] != 0 ? t : f);
           ++stats.constants_folded;
         }
       }
     }
   };
   walk(walk, prog.entry_region);
+  subst.Apply(prog);
 }
 
 // Pass 2: Dominator-tree scoped hash-consing GVN + effect-aware DCE (A1-4).
@@ -1550,15 +1859,14 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   };
 
   std::unordered_map<ExprKey, SsaValueId, ExprHash> table;
+  SsaSubstTable subst(prog.insts.size());
   auto gvn_walk = [&](auto&& self, SsaRegionId rid) -> void {
     std::vector<ExprKey> inserted;
     SsaRegion& reg = prog.regions[rid];
     for (const SsaInstId id : reg.insts) {
       SsaInst& inst = prog.insts[id];
       if (inst.op == SsaOp::kRegion) {
-        // Copy `sub_region` before recursing: nested strength reduction may
-        // append new shift-constant instructions to `prog.insts`, reallocating
-        // its backing storage and invalidating `inst`.
+        // Copy `sub_region` before recursing: nested passes may mutate storage.
         const SsaRegionId sub_id = inst.sub_region;
         self(self, sub_id);
         const SsaRegion& sub = prog.regions[sub_id];
@@ -1571,13 +1879,6 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
       }
       if (!is_gvn_eligible(inst)) continue;
 
-      // Logical AND/OR (`flags & 1`) is non-commutative (`select a, b, 0`).
-      if (inst.op_count == 2U && (inst.flags & 1U) == 0U &&
-          IsCommutative(inst.op, inst.cmp_pred)) {
-        SsaValueId& lhs = prog.operand_pool[inst.op_begin];
-        SsaValueId& rhs = prog.operand_pool[inst.op_begin + 1U];
-        if (lhs > rhs) std::swap(lhs, rhs);
-      }
       ExprKey key;
       key.op = inst.op;
       key.type = inst.type;
@@ -1587,10 +1888,18 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
       key.aux = inst.aux;
       key.imm = inst.imm;
       const auto ops = prog.Operands(id);
-      key.ops.assign(ops.begin(), ops.end());
+      key.ops.reserve(ops.size());
+      for (const SsaValueId v : ops) key.ops.push_back(subst.Resolve(v));
+      // Logical AND/OR (`flags & 1`) is non-commutative (`select a, b, 0`).
+      if (key.ops.size() == 2U && (inst.flags & 1U) == 0U &&
+          IsCommutative(inst.op, inst.cmp_pred) && key.ops[0] > key.ops[1]) {
+        std::swap(key.ops[0], key.ops[1]);
+        std::swap(prog.operand_pool[inst.op_begin],
+                  prog.operand_pool[inst.op_begin + 1U]);
+      }
 
       if (const auto it = table.find(key); it != table.end()) {
-        ReplaceAllUses(prog, id, it->second);
+        subst.Bind(id, it->second);
         ++stats.gvn_eliminated;
       } else {
         table.emplace(key, id);
@@ -1600,6 +1909,7 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
     for (const auto& k : inserted) table.erase(k);
   };
   gvn_walk(gvn_walk, prog.entry_region);
+  subst.Apply(prog);
 
   // Mark-and-sweep effect-aware DCE.
   std::vector<uint8_t> live(prog.insts.size(), 0);
@@ -1619,7 +1929,7 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
     for (const SsaInstId id : reg.insts) {
       const SsaInst& inst = prog.insts[id];
       if (inst.HasSideEffect() || inst.op == SsaOp::kArg ||
-          inst.op == SsaOp::kRegionArg || inst.op == SsaOp::kRegionResult) {
+          inst.op == SsaOp::kRegionArg) {
         mark(id);
       }
       if (inst.op == SsaOp::kRegion) {
@@ -1744,6 +2054,647 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   licm(licm, prog.entry_region);
 }
 
+// Pass 3.5 (E22): Structured dead-region elimination (constant `kIf`
+// flattening, proven-0-trip / dead effect-free loop removal) and bounded
+// structured loop unswitching for provably loop-invariant pure boolean
+// conditions in `kLoopTile`/`kLoopVec`/`kLoopWhile`.
+void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
+                                  LambSsaOptStats& stats) {
+  constexpr size_t kMaxUnswitchBodyInsts = 48U;
+  constexpr uint32_t kMaxUnswitchPerLoop = 2U;
+
+  auto is_unswitchable_loop = [](SsaRegionKind k) noexcept {
+    return k == SsaRegionKind::kLoopTile || k == SsaRegionKind::kLoopVec ||
+           k == SsaRegionKind::kLoopWhile;
+  };
+  auto is_counted_loop = [](SsaRegionKind k) noexcept {
+    return k == SsaRegionKind::kLoopTile || k == SsaRegionKind::kLoopWord64 ||
+           k == SsaRegionKind::kLoopVec || k == SsaRegionKind::kLoopRun;
+  };
+
+  auto has_observable_effect = [&](auto&& self, SsaRegionId rid) -> bool {
+    const SsaRegion& reg = prog.regions[rid];
+    for (const SsaInstId id : reg.insts) {
+      const SsaInst& inst = prog.insts[id];
+      if (inst.op == SsaOp::kYield || inst.op == SsaOp::kBreakIf) continue;
+      if (inst.op == SsaOp::kRegion) {
+        const SsaRegionId sub = inst.sub_region;
+        if (self(self, sub)) return true;
+        if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+            prog.regions[sub].else_region != kInvalidSsaRegion) {
+          if (self(self, prog.regions[sub].else_region)) return true;
+        }
+        for (const SsaRegionId ss : prog.regions[sub].sub_stages) {
+          if (self(self, ss)) return true;
+        }
+        continue;
+      }
+      if (inst.HasSideEffect() || inst.op == SsaOp::kSDiv ||
+          inst.op == SsaOp::kSRem || inst.op == SsaOp::kUDiv ||
+          inst.op == SsaOp::kURem || inst.op == SsaOp::kLoad ||
+          inst.op == SsaOp::kLoadAt || inst.op == SsaOp::kDescLoad ||
+          inst.op == SsaOp::kLoadBit || inst.op == SsaOp::kGather ||
+          inst.op == SsaOp::kMaskedLoad) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto count_region_insts = [&](auto&& self, SsaRegionId rid,
+                                bool* has_alloca) -> size_t {
+    size_t n = 0;
+    const SsaRegion& reg = prog.regions[rid];
+    for (const SsaInstId id : reg.insts) {
+      const SsaInst& inst = prog.insts[id];
+      if (inst.op == SsaOp::kAllocaScratch) {
+        *has_alloca = true;
+      }
+      if (inst.op == SsaOp::kRegionArg || inst.op == SsaOp::kYield) continue;
+      ++n;
+      if (inst.op == SsaOp::kRegion) {
+        const SsaRegionId sub = inst.sub_region;
+        n += self(self, sub, has_alloca);
+        if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+            prog.regions[sub].else_region != kInvalidSsaRegion) {
+          n += self(self, prog.regions[sub].else_region, has_alloca);
+        }
+        for (const SsaRegionId ss : prog.regions[sub].sub_stages) {
+          n += self(self, ss, has_alloca);
+        }
+      }
+    }
+    return n;
+  };
+
+  // Pre-compute use counts and secondary `kRegionResult` mappings so dead-loop
+  // checks and region flattening stay linear.
+  std::vector<uint32_t> use_count(prog.insts.size(), 0);
+  std::unordered_map<SsaInstId, std::vector<SsaInstId>> region_results;
+  auto rebuild_uses = [&]() {
+    use_count.assign(prog.insts.size(), 0);
+    region_results.clear();
+    auto scan = [&](auto&& self, SsaRegionId rid) -> void {
+      const SsaRegion& reg = prog.regions[rid];
+      auto bump = [&](SsaValueId v) {
+        if (v < use_count.size()) ++use_count[v];
+      };
+      if (reg.loop_begin != kInvalidSsaValue) bump(reg.loop_begin);
+      if (reg.loop_end != kInvalidSsaValue) bump(reg.loop_end);
+      if (reg.loop_step != kInvalidSsaValue) bump(reg.loop_step);
+      for (const SsaValueId c : reg.carried_inits) bump(c);
+      for (const SsaInstId id : reg.insts) {
+        const SsaInst& inst = prog.insts[id];
+        if (inst.op == SsaOp::kRegionResult && inst.op_count == 1U) {
+          region_results[prog.Operand(id, 0)].push_back(id);
+        }
+        for (const SsaValueId op : prog.Operands(id)) bump(op);
+        if (inst.op == SsaOp::kRegion) {
+          const SsaRegionId sub = inst.sub_region;
+          self(self, sub);
+          if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+              prog.regions[sub].else_region != kInvalidSsaRegion) {
+            self(self, prog.regions[sub].else_region);
+          }
+          for (const SsaRegionId ss : prog.regions[sub].sub_stages) {
+            self(self, ss);
+          }
+        }
+      }
+    };
+    scan(scan, prog.entry_region);
+  };
+
+  auto region_outputs_used = [&](SsaInstId reg_inst_id) -> bool {
+    // Secondary kRegionResult nodes themselves count as uses of `reg_inst_id`,
+    // so check whether any consumer other than those kRegionResults exists.
+    const auto it = region_results.find(reg_inst_id);
+    const uint32_t rr_count = it != region_results.end()
+                                  ? static_cast<uint32_t>(it->second.size())
+                                  : 0U;
+    if (use_count[reg_inst_id] > rr_count) return true;
+    if (it != region_results.end()) {
+      for (const SsaInstId rr : it->second) {
+        if (use_count[rr] > 0U) return true;
+      }
+    }
+    return false;
+  };
+
+  SsaSubstTable subst(prog.insts.size());
+
+  auto bind_region_outputs = [&](SsaRegionId parent_r, SsaInstId reg_inst_id,
+                                 const std::vector<SsaValueId>& vals) {
+    if (!vals.empty()) {
+      subst.Bind(reg_inst_id, vals[0]);
+    }
+    const auto it = region_results.find(reg_inst_id);
+    if (it != region_results.end()) {
+      std::unordered_set<SsaInstId> dead_rr;
+      for (const SsaInstId rr : it->second) {
+        const uint32_t out_idx = prog.insts[rr].aux;
+        if (out_idx < vals.size()) {
+          subst.Bind(rr, vals[out_idx]);
+        }
+        dead_rr.insert(rr);
+      }
+      std::erase_if(prog.regions[parent_r].insts,
+                    [&](SsaInstId x) { return dead_rr.contains(x); });
+    }
+  };
+
+  auto collect_defs = [&](auto&& rec, SsaRegionId r,
+                          std::unordered_set<SsaValueId>& out) -> void {
+    for (const SsaInstId id : prog.regions[r].insts) {
+      out.insert(id);
+      if (prog.insts[id].op == SsaOp::kRegion) {
+        const SsaRegionId sub = prog.insts[id].sub_region;
+        rec(rec, sub, out);
+        if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+            prog.regions[sub].else_region != kInvalidSsaRegion) {
+          rec(rec, prog.regions[sub].else_region, out);
+        }
+        for (const SsaRegionId ss : prog.regions[sub].sub_stages) {
+          rec(rec, ss, out);
+        }
+      }
+    }
+  };
+
+  // Clones a region subtree into fresh regions/instructions. When
+  // `forced_if_region` is encountered as a `kRegion`, splices the forced branch
+  // (`forced_if_taken`) directly into the enclosing cloned region.
+  auto clone_insts =
+      [&](auto&& self_insts, auto&& self_reg, SsaRegionId src_r,
+          SsaRegionId dst_r, std::unordered_map<SsaValueId, SsaValueId>& vmap,
+          SsaRegionId forced_if_region, bool forced_if_taken, bool strip_yield,
+          std::vector<SsaValueId>* yield_out) -> void {
+    auto remap_val = [&](SsaValueId v) -> SsaValueId {
+      if (v == kInvalidSsaValue) return v;
+      v = subst.Resolve(v);
+      if (const auto it = vmap.find(v); it != vmap.end()) return it->second;
+      return v;
+    };
+    const std::vector<SsaInstId> src_insts = prog.regions[src_r].insts;
+    for (const SsaInstId old_id : src_insts) {
+      const SsaInst old_inst = prog.insts[old_id];
+      if (old_inst.op == SsaOp::kYield && strip_yield) {
+        if (yield_out != nullptr) {
+          yield_out->clear();
+          const auto ops = prog.Operands(old_id);
+          yield_out->reserve(ops.size());
+          for (const SsaValueId ov : ops) yield_out->push_back(remap_val(ov));
+        }
+        continue;
+      }
+      if (old_inst.op == SsaOp::kRegion &&
+          old_inst.sub_region == forced_if_region) {
+        const SsaRegionId branch_r =
+            forced_if_taken ? old_inst.sub_region
+                            : prog.regions[old_inst.sub_region].else_region;
+        std::vector<SsaValueId> br_yields;
+        if (branch_r != kInvalidSsaRegion) {
+          self_insts(self_insts, self_reg, branch_r, dst_r, vmap,
+                     kInvalidSsaRegion, false, /*strip_yield=*/true,
+                     &br_yields);
+        }
+        if (!br_yields.empty()) {
+          vmap[old_id] = br_yields[0];
+          const auto it = region_results.find(old_id);
+          if (it != region_results.end()) {
+            for (const SsaInstId rr : it->second) {
+              const uint32_t out_idx = prog.insts[rr].aux;
+              if (out_idx < br_yields.size()) vmap[rr] = br_yields[out_idx];
+            }
+          }
+        }
+        continue;
+      }
+      if (old_inst.op == SsaOp::kRegionResult && old_inst.op_count == 1U) {
+        const SsaValueId src_reg_inst = subst.Resolve(prog.Operand(old_id, 0));
+        if (prog.insts[src_reg_inst].op == SsaOp::kRegion &&
+            prog.insts[src_reg_inst].sub_region == forced_if_region) {
+          // Already mapped to the forced branch's yielded value above.
+          continue;
+        }
+      }
+      SsaInst ni = old_inst;
+      if (old_inst.op == SsaOp::kRegion) {
+        ni.sub_region =
+            self_reg(self_reg, self_insts, old_inst.sub_region, dst_r, vmap,
+                     forced_if_region, forced_if_taken);
+      }
+      const auto ops_span = prog.Operands(old_id);
+      std::vector<SsaValueId> new_ops;
+      new_ops.reserve(ops_span.size());
+      for (const SsaValueId ov : ops_span) new_ops.push_back(remap_val(ov));
+      ni.op_begin = static_cast<uint32_t>(prog.operand_pool.size());
+      ni.op_count = static_cast<uint32_t>(new_ops.size());
+      prog.operand_pool.insert(prog.operand_pool.end(), new_ops.begin(),
+                               new_ops.end());
+      const auto new_id = static_cast<SsaInstId>(prog.insts.size());
+      prog.insts.push_back(ni);
+      prog.regions[dst_r].insts.push_back(new_id);
+      vmap[old_id] = new_id;
+    }
+  };
+
+  auto clone_region = [&](auto&& self_reg, auto&& self_insts, SsaRegionId src_r,
+                          SsaRegionId new_parent,
+                          std::unordered_map<SsaValueId, SsaValueId>& vmap,
+                          SsaRegionId forced_if_region,
+                          bool forced_if_taken) -> SsaRegionId {
+    auto remap_val = [&](SsaValueId v) -> SsaValueId {
+      if (v == kInvalidSsaValue) return v;
+      v = subst.Resolve(v);
+      if (const auto it = vmap.find(v); it != vmap.end()) return it->second;
+      return v;
+    };
+    const SsaRegion src = prog.regions[src_r];
+    const auto dst_r = static_cast<SsaRegionId>(prog.regions.size());
+    SsaRegion dst;
+    dst.kind = src.kind;
+    dst.parent = new_parent;
+    dst.tag = forced_if_taken ? src.tag : (src.tag + ".uf");
+    dst.lanes = src.lanes;
+    dst.tile_rows = src.tile_rows;
+    dst.trip_hint = src.trip_hint;
+    dst.amac_ring_size = src.amac_ring_size;
+    dst.disable_vec_unroll = src.disable_vec_unroll;
+    dst.nuw_step = src.nuw_step;
+    dst.branch_hint = src.branch_hint;
+    dst.loop_begin = remap_val(src.loop_begin);
+    dst.loop_end = remap_val(src.loop_end);
+    dst.loop_step = remap_val(src.loop_step);
+    dst.carried_inits.reserve(src.carried_inits.size());
+    for (const SsaValueId c : src.carried_inits) {
+      dst.carried_inits.push_back(remap_val(c));
+    }
+    dst.result_types = src.result_types;
+    prog.regions.push_back(std::move(dst));
+
+    self_insts(self_insts, self_reg, src_r, dst_r, vmap, forced_if_region,
+               forced_if_taken, /*strip_yield=*/false, nullptr);
+    if (src.kind == SsaRegionKind::kIf &&
+        src.else_region != kInvalidSsaRegion) {
+      const SsaRegionId new_else =
+          self_reg(self_reg, self_insts, src.else_region, dst_r, vmap,
+                   forced_if_region, forced_if_taken);
+      prog.regions[dst_r].else_region = new_else;
+    }
+    for (const SsaRegionId ss : src.sub_stages) {
+      const SsaRegionId new_ss = self_reg(self_reg, self_insts, ss, dst_r, vmap,
+                                          forced_if_region, forced_if_taken);
+      prog.regions[dst_r].sub_stages.push_back(new_ss);
+    }
+    return dst_r;
+  };
+
+  auto try_remove_dead_or_empty_loop = [&](SsaRegionId parent_r, size_t idx,
+                                           SsaInstId reg_inst_id,
+                                           SsaRegionId loop_r) -> bool {
+    const SsaRegion& lp = prog.regions[loop_r];
+    // Case A: Proven 0 trip count on counted loop (matches codegen `Ult`).
+    if (is_counted_loop(lp.kind) && lp.loop_begin != kInvalidSsaValue &&
+        lp.loop_end != kInvalidSsaValue) {
+      const SsaValueId lb = subst.Resolve(lp.loop_begin);
+      const SsaValueId le = subst.Resolve(lp.loop_end);
+      if (prog.insts[lb].op == SsaOp::kConstInt &&
+          prog.insts[le].op == SsaOp::kConstInt &&
+          static_cast<uint64_t>(prog.insts[lb].imm) >=
+              static_cast<uint64_t>(prog.insts[le].imm)) {
+        std::vector<SsaValueId> inits;
+        inits.reserve(lp.carried_inits.size());
+        for (const SsaValueId c : lp.carried_inits) {
+          inits.push_back(subst.Resolve(c));
+        }
+        bind_region_outputs(parent_r, reg_inst_id, inits);
+        prog.regions[parent_r].insts.erase(
+            prog.regions[parent_r].insts.begin() + static_cast<ptrdiff_t>(idx));
+        ++stats.dead_regions_removed;
+        return true;
+      }
+    }
+    // Case B: Effect-free counted loop with unused outputs or identity yield.
+    if (is_counted_loop(lp.kind) &&
+        !has_observable_effect(has_observable_effect, loop_r)) {
+      bool identity_yield = false;
+      if (lp.carried_inits.empty()) {
+        identity_yield = true;
+      } else {
+        std::vector<SsaValueId> carried_args(lp.carried_inits.size(),
+                                             kInvalidSsaValue);
+        std::vector<SsaValueId> yield_ops;
+        for (const SsaInstId iid : lp.insts) {
+          const SsaInst& in = prog.insts[iid];
+          if (in.op == SsaOp::kRegionArg && in.aux > 0U &&
+              in.aux - 1U < carried_args.size()) {
+            carried_args[in.aux - 1U] = iid;
+          } else if (in.op == SsaOp::kYield) {
+            const auto ops = prog.Operands(iid);
+            yield_ops.assign(ops.begin(), ops.end());
+          }
+        }
+        if (yield_ops.size() == carried_args.size()) {
+          identity_yield = true;
+          for (size_t k = 0; k < carried_args.size(); ++k) {
+            if (subst.Resolve(yield_ops[k]) != carried_args[k]) {
+              identity_yield = false;
+              break;
+            }
+          }
+          // Any `kBreakIf` targeting this loop (directly or via nested
+          // `kIf`/`kBlock`) must also yield the unmodified carried args.
+          if (identity_yield) {
+            auto breaks_are_identity = [&](auto&& self, SsaRegionId r) -> bool {
+              for (const SsaInstId iid : prog.regions[r].insts) {
+                const SsaInst& in = prog.insts[iid];
+                if (in.op == SsaOp::kBreakIf) {
+                  const auto bops = prog.Operands(iid);
+                  if (bops.size() != 1U + carried_args.size()) return false;
+                  for (size_t k = 0; k < carried_args.size(); ++k) {
+                    if (subst.Resolve(bops[1U + k]) != carried_args[k]) {
+                      return false;
+                    }
+                  }
+                } else if (in.op == SsaOp::kRegion) {
+                  const SsaRegionId sub = in.sub_region;
+                  const SsaRegionKind sk = prog.regions[sub].kind;
+                  if (sk == SsaRegionKind::kIf || sk == SsaRegionKind::kBlock) {
+                    if (!self(self, sub)) return false;
+                    if (sk == SsaRegionKind::kIf &&
+                        prog.regions[sub].else_region != kInvalidSsaRegion &&
+                        !self(self, prog.regions[sub].else_region)) {
+                      return false;
+                    }
+                  }
+                }
+              }
+              return true;
+            };
+            identity_yield = breaks_are_identity(breaks_are_identity, loop_r);
+          }
+        }
+      }
+      if (identity_yield || !region_outputs_used(reg_inst_id)) {
+        std::vector<SsaValueId> inits;
+        if (identity_yield) {
+          inits.reserve(lp.carried_inits.size());
+          for (const SsaValueId c : lp.carried_inits) {
+            inits.push_back(subst.Resolve(c));
+          }
+        }
+        // Always erase secondary `kRegionResult`s so outer unswitching cannot
+        // clone a dangling `kRegionResult`.
+        bind_region_outputs(parent_r, reg_inst_id, inits);
+        prog.regions[parent_r].insts.erase(
+            prog.regions[parent_r].insts.begin() + static_cast<ptrdiff_t>(idx));
+        ++stats.dead_regions_removed;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto try_unswitch_loop = [&](SsaRegionId parent_r, size_t idx,
+                               SsaInstId reg_inst_id, SsaRegionId loop_r,
+                               uint32_t* budget) -> bool {
+    if (*budget == 0U || !is_unswitchable_loop(prog.regions[loop_r].kind)) {
+      return false;
+    }
+    bool has_alloca = false;
+    if (count_region_insts(count_region_insts, loop_r, &has_alloca) >
+            kMaxUnswitchBodyInsts ||
+        has_alloca) {
+      return false;
+    }
+    std::unordered_set<SsaValueId> defs_in_loop;
+    collect_defs(collect_defs, loop_r, defs_in_loop);
+
+    SsaRegionId candidate_if = kInvalidSsaRegion;
+    SsaValueId candidate_cond = kInvalidSsaValue;
+    for (const SsaInstId iid : prog.regions[loop_r].insts) {
+      const SsaInst& in = prog.insts[iid];
+      if (in.op != SsaOp::kRegion) continue;
+      const SsaRegion& sr = prog.regions[in.sub_region];
+      if (sr.kind != SsaRegionKind::kIf) continue;
+      const SsaValueId cond = subst.Resolve(sr.loop_begin);
+      if (cond == kInvalidSsaValue) continue;
+      const SsaInst& ci = prog.insts[cond];
+      if (ci.type != SsaType::Bool(1) || ci.op == SsaOp::kConstInt) continue;
+      if (defs_in_loop.contains(cond)) continue;
+      candidate_if = in.sub_region;
+      candidate_cond = cond;
+      break;
+    }
+    if (candidate_if == kInvalidSsaRegion) return false;
+
+    const std::vector<SsaType> res_types = prog.regions[loop_r].result_types;
+    const std::string unsw_tag = prog.regions[candidate_if].tag;
+
+    const auto if_then_r = static_cast<SsaRegionId>(prog.regions.size());
+    SsaRegion if_then;
+    if_then.kind = SsaRegionKind::kIf;
+    if_then.parent = parent_r;
+    if_then.tag = unsw_tag;
+    if_then.loop_begin = candidate_cond;
+    if_then.result_types = res_types;
+    prog.regions.push_back(std::move(if_then));
+
+    const auto if_else_r = static_cast<SsaRegionId>(prog.regions.size());
+    SsaRegion if_else;
+    if_else.kind = SsaRegionKind::kBlock;
+    if_else.parent = if_then_r;
+    if_else.tag = unsw_tag + ".else";
+    if_else.result_types = res_types;
+    prog.regions.push_back(std::move(if_else));
+    prog.regions[if_then_r].else_region = if_else_r;
+
+    std::unordered_map<SsaValueId, SsaValueId> map_t;
+    const SsaRegionId true_loop_r =
+        clone_region(clone_region, clone_insts, loop_r, if_then_r, map_t,
+                     candidate_if, /*forced_if_taken=*/true);
+    std::unordered_map<SsaValueId, SsaValueId> map_f;
+    const SsaRegionId false_loop_r =
+        clone_region(clone_region, clone_insts, loop_r, if_else_r, map_f,
+                     candidate_if, /*forced_if_taken=*/false);
+
+    auto wrap_loop_in_branch = [&](SsaRegionId br_r, SsaRegionId lp_r) {
+      SsaInst lp_inst;
+      lp_inst.op = SsaOp::kRegion;
+      lp_inst.type = res_types.empty() ? SsaType::Void() : res_types[0];
+      lp_inst.sub_region = lp_r;
+      const auto lp_id = static_cast<SsaInstId>(prog.insts.size());
+      prog.insts.push_back(lp_inst);
+      prog.regions[br_r].insts.push_back(lp_id);
+
+      std::vector<SsaValueId> yvals;
+      if (!res_types.empty()) {
+        yvals.push_back(lp_id);
+        for (size_t k = 1; k < res_types.size(); ++k) {
+          SsaInst rr;
+          rr.op = SsaOp::kRegionResult;
+          rr.type = res_types[k];
+          rr.aux = static_cast<uint32_t>(k);
+          rr.op_begin = static_cast<uint32_t>(prog.operand_pool.size());
+          rr.op_count = 1U;
+          prog.operand_pool.push_back(lp_id);
+          const auto rr_id = static_cast<SsaInstId>(prog.insts.size());
+          prog.insts.push_back(rr);
+          prog.regions[br_r].insts.push_back(rr_id);
+          yvals.push_back(rr_id);
+        }
+        SsaInst y;
+        y.op = SsaOp::kYield;
+        y.type = SsaType::Void();
+        y.op_begin = static_cast<uint32_t>(prog.operand_pool.size());
+        y.op_count = static_cast<uint32_t>(yvals.size());
+        prog.operand_pool.insert(prog.operand_pool.end(), yvals.begin(),
+                                 yvals.end());
+        const auto y_id = static_cast<SsaInstId>(prog.insts.size());
+        prog.insts.push_back(y);
+        prog.regions[br_r].insts.push_back(y_id);
+      }
+    };
+    wrap_loop_in_branch(if_then_r, true_loop_r);
+    wrap_loop_in_branch(if_else_r, false_loop_r);
+
+    // Replace the original loop `kRegion` with the new unswitched `kIf`
+    // (and emit fresh `kRegionResult`s for multi-result loops).
+    SsaInst if_inst;
+    if_inst.op = SsaOp::kRegion;
+    if_inst.type = res_types.empty() ? SsaType::Void() : res_types[0];
+    if_inst.sub_region = if_then_r;
+    const auto new_if_id = static_cast<SsaInstId>(prog.insts.size());
+    prog.insts.push_back(if_inst);
+
+    std::vector<SsaValueId> new_outs;
+    std::vector<SsaInstId> insert_seq;
+    insert_seq.push_back(new_if_id);
+    if (!res_types.empty()) {
+      new_outs.push_back(new_if_id);
+      for (size_t k = 1; k < res_types.size(); ++k) {
+        SsaInst rr;
+        rr.op = SsaOp::kRegionResult;
+        rr.type = res_types[k];
+        rr.aux = static_cast<uint32_t>(k);
+        rr.op_begin = static_cast<uint32_t>(prog.operand_pool.size());
+        rr.op_count = 1U;
+        prog.operand_pool.push_back(new_if_id);
+        const auto rr_id = static_cast<SsaInstId>(prog.insts.size());
+        prog.insts.push_back(rr);
+        insert_seq.push_back(rr_id);
+        new_outs.push_back(rr_id);
+      }
+    }
+    auto& p_insts = prog.regions[parent_r].insts;
+    p_insts.erase(p_insts.begin() + static_cast<ptrdiff_t>(idx));
+    p_insts.insert(p_insts.begin() + static_cast<ptrdiff_t>(idx),
+                   insert_seq.begin(), insert_seq.end());
+    bind_region_outputs(parent_r, reg_inst_id, new_outs);
+    --(*budget);
+    ++stats.loop_unswitch;
+    return true;
+  };
+
+  rebuild_uses();
+  std::unordered_map<SsaRegionId, uint32_t> loop_budget;
+
+  auto walk = [&](auto&& self, SsaRegionId rid) -> void {
+    for (size_t idx = 0; idx < prog.regions[rid].insts.size();) {
+      const SsaInstId id = prog.regions[rid].insts[idx];
+      if (prog.insts[id].op != SsaOp::kRegion) {
+        ++idx;
+        continue;
+      }
+      const SsaRegionId sub_id = prog.insts[id].sub_region;
+      const SsaRegionKind sub_kind = prog.regions[sub_id].kind;
+      // Recurse into children first (bottom-up).
+      self(self, sub_id);
+      if (sub_kind == SsaRegionKind::kIf &&
+          prog.regions[sub_id].else_region != kInvalidSsaRegion) {
+        self(self, prog.regions[sub_id].else_region);
+      }
+      const std::vector<SsaRegionId> stages = prog.regions[sub_id].sub_stages;
+      for (const SsaRegionId ss : stages) self(self, ss);
+
+      // Dead `kIf` flattening for proven-constant scalar boolean condition.
+      if (sub_kind == SsaRegionKind::kIf) {
+        const SsaValueId cond = subst.Resolve(prog.regions[sub_id].loop_begin);
+        if (cond != kInvalidSsaValue &&
+            prog.insts[cond].op == SsaOp::kConstInt &&
+            prog.insts[cond].type == SsaType::Bool(1)) {
+          const bool taken = prog.insts[cond].imm != 0;
+          const SsaRegionId chosen =
+              taken ? sub_id : prog.regions[sub_id].else_region;
+          std::vector<SsaInstId> spliced;
+          std::vector<SsaValueId> yield_ops;
+          if (chosen != kInvalidSsaRegion) {
+            const std::vector<SsaInstId> ch_insts = prog.regions[chosen].insts;
+            spliced.reserve(ch_insts.size());
+            for (const SsaInstId cid : ch_insts) {
+              if (prog.insts[cid].op == SsaOp::kYield) {
+                const auto ops = prog.Operands(cid);
+                yield_ops.assign(ops.begin(), ops.end());
+                for (SsaValueId& yv : yield_ops) yv = subst.Resolve(yv);
+              } else {
+                if (prog.insts[cid].op == SsaOp::kRegion) {
+                  prog.regions[prog.insts[cid].sub_region].parent = rid;
+                }
+                spliced.push_back(cid);
+              }
+            }
+          }
+          auto& p_insts = prog.regions[rid].insts;
+          p_insts.erase(p_insts.begin() + static_cast<ptrdiff_t>(idx));
+          p_insts.insert(p_insts.begin() + static_cast<ptrdiff_t>(idx),
+                         spliced.begin(), spliced.end());
+          bind_region_outputs(rid, id, yield_ops);
+          ++stats.dead_regions_removed;
+          // Re-inspect the newly spliced instructions at `idx`.
+          continue;
+        }
+        ++idx;
+        continue;
+      }
+
+      if (try_remove_dead_or_empty_loop(rid, idx, id, sub_id)) {
+        continue;
+      }
+
+      auto [bit, inserted] = loop_budget.emplace(sub_id, kMaxUnswitchPerLoop);
+      (void)inserted;
+      if (try_unswitch_loop(rid, idx, id, sub_id, &bit->second)) {
+        // Carry remaining budget onto the newly cloned loops (already reduced),
+        // then re-visit the new `kIf` at `idx` to simplify empty cloned loops.
+        const SsaRegionId new_if_r =
+            prog.insts[prog.regions[rid].insts[idx]].sub_region;
+        const SsaRegionId new_else_r = prog.regions[new_if_r].else_region;
+        for (const SsaInstId ti : prog.regions[new_if_r].insts) {
+          if (prog.insts[ti].op == SsaOp::kRegion) {
+            loop_budget[prog.insts[ti].sub_region] = bit->second;
+          }
+        }
+        if (new_else_r != kInvalidSsaRegion) {
+          for (const SsaInstId ei : prog.regions[new_else_r].insts) {
+            if (prog.insts[ei].op == SsaOp::kRegion) {
+              loop_budget[prog.insts[ei].sub_region] = bit->second;
+            }
+          }
+        }
+        // Refresh `region_results` for newly cloned regions before recursing.
+        subst.Apply(prog);
+        rebuild_uses();
+        continue;
+      }
+
+      ++idx;
+    }
+  };
+  walk(walk, prog.entry_region);
+  subst.Apply(prog);
+}
+
 // Pass 4: L1 Micro-Buffer Decoupled Fusion (A3-3).
 // Recognizes a `kLoopVec(lanes=1)` inside a `kLoopTile(tile_rows<=1024)` that
 // computes a pure vectorizable prefix (`LoadAt` from readonly domains + ALU +
@@ -1787,6 +2738,7 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
   };
 
   const size_t initial_region_count = prog.regions.size();
+  SsaSubstTable mbuf_subst(prog.insts.size());
   for (size_t rid = 0; rid < initial_region_count; ++rid) {
     if (prog.regions[rid].kind != SsaRegionKind::kLoopTile ||
         prog.regions[rid].tile_rows == 0 ||
@@ -2099,7 +3051,7 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
         prog.operand_pool.push_back(suf_rel);
         prog.insts.push_back(ld);
         new_suffix_insts.push_back(ld_id);
-        ReplaceAllUses(prog, cut_vals[c], ld_id);
+        mbuf_subst.Bind(cut_vals[c], ld_id);
       }
       for (size_t k = split_at; k < loop_insts.size(); ++k) {
         new_suffix_insts.push_back(loop_insts[k]);
@@ -2114,6 +3066,7 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
       ++stats.micro_buffers_inserted;
     }
   }
+  mbuf_subst.Apply(prog);
 }
 
 // Pass 5: AMAC State-Machine accounting & ring validation (A5-1).
@@ -2374,6 +3327,7 @@ StatusOr<LambSsaOptStats> OptimizeLambSsa(LambSsaProgram& prog,
     if (opts.enable_lattice_fold) RunLatticeFoldPass(p, stats);
     if (opts.enable_gvn_dce) RunGvnDcePass(p, stats);
     if (opts.enable_licm) RunLicmPass(p, stats);
+    if (opts.enable_unswitch) RunUnswitchAndDeadRegionPass(p, stats);
     if (opts.enable_micro_buffer) RunMicroBufferPass(p, opts, stats);
     if (opts.enable_amac_lower) RunAmacPrepPass(p, stats);
     if (opts.enable_error_sink) RunErrorSinkPass(p, stats);

@@ -611,5 +611,236 @@ TEST(LambSsaTest, MicroBufferWithMultipleSplattedInvariants) {
   EXPECT_NE(out[299], 0);
 }
 
+TEST(LambSsaTest, E22ConstCmpFoldPreservesNaNMinusZeroAndSignedness) {
+  LambSsaBuilder b("e22_const_cmp", SsaType::I64(), "e22_cmp");
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double pos_zero = 0.0;
+  const double neg_zero = -0.0;
+
+  // Signed vs unsigned comparison of -1 vs 1.
+  const SsaValueId m1 = b.ConstI(SsaType::I8(), -1);
+  const SsaValueId p1 = b.ConstI(SsaType::I8(), 1);
+  const SsaValueId slt = b.ICmp(SsaCmpPred::kSLt, m1, p1);  // true
+  const SsaValueId ult = b.ICmp(SsaCmpPred::kULt, m1, p1);  // false (255 < 1)
+
+  // Strict IEEE-754 float comparisons: NaN and -0.0 == +0.0.
+  const SsaValueId c_nan = b.ConstF64(nan);
+  const SsaValueId c_one = b.ConstF64(1.0);
+  const SsaValueId c_pz = b.ConstF64(pos_zero);
+  const SsaValueId c_nz = b.ConstF64(neg_zero);
+  const SsaValueId nan_eq = b.FCmp(SsaCmpPred::kOEq, c_nan, c_nan);  // false
+  const SsaValueId nan_un = b.FCmp(SsaCmpPred::kUNe, c_nan, c_one);  // true
+  const SsaValueId nan_on = b.FCmp(SsaCmpPred::kONe, c_nan, c_one);  // false
+  const SsaValueId z_eq = b.FCmp(SsaCmpPred::kOEq, c_nz, c_pz);      // true
+  const SsaValueId z_lt = b.FCmp(SsaCmpPred::kOLt, c_nz, c_pz);      // false
+
+  const SsaValueId c_zero = b.ConstI64(0);
+  auto add_bit = [&](SsaValueId acc, SsaValueId bit, int shift) {
+    return b.Or(acc, b.Shl(b.ZExt(bit, SsaType::I64()), b.ConstI64(shift)));
+  };
+  SsaValueId mask = c_zero;
+  mask = add_bit(mask, slt, 0);
+  mask = add_bit(mask, ult, 1);
+  mask = add_bit(mask, nan_eq, 2);
+  mask = add_bit(mask, nan_un, 3);
+  mask = add_bit(mask, nan_on, 4);
+  mask = add_bit(mask, z_eq, 5);
+  mask = add_bit(mask, z_lt, 6);
+  b.Return(mask);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  const auto st = OptimizeLambSsa(prog);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_EQ(st.Value().const_cmp_folded, 7U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  auto check_const_bool = [&](SsaValueId id, bool expected) {
+    ASSERT_EQ(prog.insts[id].op, SsaOp::kConstInt);
+    EXPECT_EQ(prog.insts[id].imm, expected ? 1 : 0);
+  };
+  check_const_bool(slt, true);
+  check_const_bool(ult, false);
+  check_const_bool(nan_eq, false);
+  check_const_bool(nan_un, true);
+  check_const_bool(nan_on, false);
+  check_const_bool(z_eq, true);
+  check_const_bool(z_lt, false);
+}
+
+TEST(LambSsaTest, E22DeadIfFlatteningAndEmptyLoopRemoval) {
+  LambSsaBuilder b("e22_dead_regions", SsaType::I64(), "e22_dead");
+  const uint8_t a_out = b.AddAliasDomain("out", /*readonly=*/false);
+  const SsaValueId p_out =
+      b.AddParam(SsaParam{.name = "out", .type = SsaType::Ptr(a_out)});
+  const SsaValueId p_flag =
+      b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+  const SsaValueId zero = b.ConstI64(0);
+
+  // Constant-true kIf should flatten to its then branch.
+  auto true_if = b.BeginIf("always_t", b.ICmp(SsaCmpPred::kEq, zero, zero),
+                           std::array{SsaType::I64()});
+  b.BeginElse(true_if, std::array{b.ConstI64(42)});
+  const auto flat_res = b.EndIf(true_if, std::array{b.ConstI64(99)});
+
+  // Side-effecting non-constant kIf must be preserved.
+  auto live_if = b.BeginIf("live_store", p_flag);
+  b.StoreAt(p_out, zero, flat_res[0]);
+  b.EndIf(live_if);
+
+  // Proven 0-trip loop with side effect must be removed.
+  auto zero_trip = b.BeginLoop(SsaRegionKind::kLoopVec, "zt", b.ConstI64(5),
+                               b.ConstI64(5), std::array{flat_res[0]}, 1);
+  b.StoreAt(p_out, zero_trip.iv, b.ConstI64(7));
+  const auto zt_out = b.EndLoop(zero_trip, std::array{b.ConstI64(123)});
+
+  // Non-empty loop with an error barrier must be preserved.
+  auto err_lp = b.BeginLoop(SsaRegionKind::kLoopVec, "err_keep", zero,
+                            b.ConstI64(4), std::array{zt_out[0]}, 1);
+  (void)b.Emit(SsaOp::kErrorBarrier, SsaType::Void(),
+               std::array{p_flag, b.ConstI64(-1)}, 0,
+               static_cast<uint32_t>(StageProgram::BarrierMode::kPerLane));
+  const auto err_out = b.EndLoop(err_lp, std::array{err_lp.carried[0]});
+
+  // Effect-free counted loop with unused result must be removed.
+  auto dead_lp = b.BeginLoop(SsaRegionKind::kLoopVec, "dead_pure", zero,
+                             b.ConstI64(8), std::array{zero}, 1);
+  const auto dead_next = b.Add(dead_lp.carried[0], dead_lp.iv);
+  (void)b.EndLoop(dead_lp, std::array{dead_next});
+
+  b.Return(err_out[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  const auto st = OptimizeLambSsa(prog);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().dead_regions_removed, 3U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  bool saw_live_if = false;
+  bool saw_err_loop = false;
+  for (const SsaInstId id : prog.regions[prog.entry_region].insts) {
+    if (prog.insts[id].op != SsaOp::kRegion) continue;
+    const auto& r = prog.regions[prog.insts[id].sub_region];
+    if (r.tag == "live_store") saw_live_if = true;
+    if (r.tag == "err_keep") saw_err_loop = true;
+    EXPECT_NE(r.tag, "always_t");
+    EXPECT_NE(r.tag, "zt");
+    EXPECT_NE(r.tag, "dead_pure");
+  }
+  EXPECT_TRUE(saw_live_if);
+  EXPECT_TRUE(saw_err_loop);
+}
+
+TEST(LambSsaTest, E22LoopUnswitchBoundsAndParity) {
+  auto make_prog = [](bool add_padding, bool invariant_cond) {
+    LambSsaBuilder b("e22_unsw", SsaType::I64(), "e22_unsw");
+    const SsaValueId p_flag =
+        b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId zero = b.ConstI64(0);
+    const SsaValueId one = b.ConstI64(1);
+
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "lp", zero, p_n,
+                          std::array{zero}, 1);
+    const SsaValueId cond =
+        invariant_cond ? p_flag
+                       : b.ICmp(SsaCmpPred::kEq, b.And(lp.iv, one), zero);
+    SsaValueId acc = lp.carried[0];
+    if (add_padding) {
+      for (int k = 0; k < 56; ++k) {
+        acc = b.Xor(acc, b.Add(lp.iv, b.ConstI64(k + 1)));
+      }
+    }
+    auto iff = b.BeginIf("sel_mode", cond, std::array{SsaType::I64()});
+    const SsaValueId t_val = b.Add(acc, b.ConstI64(10));
+    b.BeginElse(iff, std::array{t_val});
+    const SsaValueId f_val = b.Add(acc, b.ConstI64(1));
+    const auto br_out = b.EndIf(iff, std::array{f_val});
+    const auto lp_out = b.EndLoop(lp, std::array{br_out[0]});
+    b.Return(lp_out[0]);
+    return std::move(b).Finish();
+  };
+
+  // Invariant small loop unswitches and preserves execution semantics.
+  LambSsaProgram unsw = make_prog(/*add_padding=*/false,
+                                  /*invariant_cond=*/true);
+  const auto st_unsw = OptimizeLambSsa(unsw);
+  ASSERT_TRUE(st_unsw.HasValue()) << st_unsw.GetStatus().GetMessage();
+  EXPECT_EQ(st_unsw.Value().loop_unswitch, 1U);
+  EXPECT_TRUE(VerifyLambSsa(unsw).ok());
+
+  // Non-invariant condition must NOT be unswitched.
+  LambSsaProgram non_inv = make_prog(/*add_padding=*/false,
+                                     /*invariant_cond=*/false);
+  const auto st_non_inv = OptimizeLambSsa(non_inv);
+  ASSERT_TRUE(st_non_inv.HasValue()) << st_non_inv.GetStatus().GetMessage();
+  EXPECT_EQ(st_non_inv.Value().loop_unswitch, 0U);
+
+  // Oversized loop body must NOT be unswitched.
+  LambSsaProgram big = make_prog(/*add_padding=*/true,
+                                 /*invariant_cond=*/true);
+  const auto st_big = OptimizeLambSsa(big);
+  ASSERT_TRUE(st_big.HasValue()) << st_big.GetStatus().GetMessage();
+  EXPECT_EQ(st_big.Value().loop_unswitch, 0U);
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  auto mod = CompileLambSsaModule(unsw, jit_detail::JitCompileTier::kTierA,
+                                  "e22_unsw_mod");
+  ASSERT_TRUE(mod.Valid());
+  using Fn = int64_t (*)(bool, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("e22_unsw"));
+  ASSERT_NE(fn, nullptr);
+  EXPECT_EQ(fn(true, 0), 0);
+  EXPECT_EQ(fn(false, 0), 0);
+  EXPECT_EQ(fn(true, 7), 70);
+  EXPECT_EQ(fn(false, 7), 7);
+}
+
+TEST(LambSsaTest, E22NestedLoopUnswitchAndO1Rauw) {
+  LambSsaBuilder b("e22_nested", SsaType::I64(), "e22_nested");
+  const SsaValueId p_flag =
+      b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId zero = b.ConstI64(0);
+  const SsaValueId c64 = b.ConstI64(64);
+
+  auto tile = b.BeginLoop(SsaRegionKind::kLoopTile, "outer", zero, p_n,
+                          std::array{zero}, 1, /*tile_rows=*/64);
+  const SsaValueId tend_raw = b.Add(tile.iv, c64, SsaCheckMode::kNuw);
+  const SsaValueId tend =
+      b.Select(b.ICmp(SsaCmpPred::kULt, tend_raw, p_n), tend_raw, p_n);
+  auto inner = b.BeginLoop(SsaRegionKind::kLoopVec, "inner", tile.iv, tend,
+                           std::array{tile.carried[0]}, 1);
+  auto iff = b.BeginIf("nested_inv", p_flag, std::array{SsaType::I64()});
+  b.BeginElse(iff, std::array{b.Add(inner.carried[0], b.ConstI64(3))});
+  const auto br_out =
+      b.EndIf(iff, std::array{b.Add(inner.carried[0], b.ConstI64(1))});
+  const auto in_out = b.EndLoop(inner, std::array{br_out[0]});
+  const auto out = b.EndLoop(tile, std::array{in_out[0]});
+  b.Return(out[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  const auto st = OptimizeLambSsa(prog);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().loop_unswitch, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  auto mod = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
+                                  "e22_nested_mod");
+  ASSERT_TRUE(mod.Valid());
+  using Fn = int64_t (*)(bool, int64_t);
+  auto fn = reinterpret_cast<Fn>(mod.Address("e22_nested"));
+  ASSERT_NE(fn, nullptr);
+  EXPECT_EQ(fn(true, 130), 390);
+  EXPECT_EQ(fn(false, 130), 130);
+}
+
 }  // namespace
 }  // namespace tinylamb
