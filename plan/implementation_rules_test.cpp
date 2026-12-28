@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -2367,6 +2368,91 @@ TEST_F(ImplementationRulesTest,
     sum_1x->Dump(oss, 0);
     return oss.str();
   }();
+}
+
+TEST_F(ImplementationRulesTest, SelectionPreservesStricterOuterCollation) {
+  SqlEngine engine(*db_);
+  for (const char* sql : {"CREATE TABLE ts (s VARCHAR)",
+                          "INSERT INTO ts VALUES ('abc'), ('ABC'), ('def')"}) {
+    auto tx = db_->BeginContext();
+    auto setup = engine.Execute(tx, sql);
+    ASSERT_SUCCESS(setup.GetStatus());
+    setup.Value().ForEach([](const Row&) {});
+    ASSERT_SUCCESS(setup.Value().GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  auto tx = db_->BeginContext();
+  auto result = engine.Execute(tx, R"sql(
+    SELECT s, z FROM (
+      SELECT s, 1 / (CASE WHEN s = 'bad' THEN 0 ELSE 1 END) AS z
+      FROM ts WHERE s = COLLATE('abc', 'und:ci')
+    ) WHERE s = 'abc'
+  )sql");
+  ASSERT_SUCCESS(result.GetStatus());
+  std::vector<Row> rows;
+  result.Value().ForEach([&](const Row& row) { rows.push_back(row); });
+
+  ASSERT_SUCCESS(result.Value().GetStatus());
+  ASSERT_SUCCESS(tx.PreCommit());
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value("abc"));
+  EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+}
+
+TEST_F(ImplementationRulesTest, SelectionRequiresStructuralFilterEquality) {
+  const Schema sc("t", {Column("k", ValueType::kInt64)});
+  const Plan leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  Memo m;
+  const GroupId g = m.Build({"t"});
+  const auto elided = [&](const Expression& inner, const Expression& outer) {
+    const Plan child = std::make_shared<SelectionPlan>(
+        leaf, inner, leaf->GetStats(), SelectionPlan::PrecomputedStatsTag{});
+    const LogicalExpression le{.operation = LogicalOperator::kSelection,
+                               .children = {g},
+                               .predicate = outer};
+    const auto alts = FindRule("selection")
+                          .Apply(m, g, le, {BestPlan{.plan = child}}, {},
+                                 RuleContext::Empty());
+    EXPECT_EQ(alts.size(), 1U);
+    return !alts.empty() && alts[0].plan == child;
+  };
+  const auto eq = [](const Value& v) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("t", "k")),
+                               BinaryOperation::kEquals, ConstantValueExp(v));
+  };
+  const Value one(int64_t{1});
+  const Value abc("abc");
+  const Value nan(std::bit_cast<double>(UINT64_C(0x7ff8000000000001)));
+  const Value other_nan(std::bit_cast<double>(UINT64_C(0x7ff8000000000002)));
+  const auto nested = [](const Value& v) {
+    return Value::Struct({{"a", Value::Array({v}, "DOUBLE")}});
+  };
+  const auto both = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kAnd,
+                               std::move(b));
+  };
+  Expression deep = eq(one);
+  for (int i = 0; i < 513; ++i) {
+    deep = UnaryExpressionExp(deep, UnaryOperation::kIsNotNull);
+  }
+
+  EXPECT_TRUE(elided(eq(one), eq(one)));
+  EXPECT_FALSE(elided(eq(abc.WithCollation(2)), eq(abc)));
+  EXPECT_FALSE(elided(eq(one.WithUnsigned()), eq(one)));
+  EXPECT_FALSE(elided(eq(one.WithCollation(4)), eq(one)));  // STRUCT BOOL
+  EXPECT_FALSE(elided(eq(abc.WithJson()), eq(abc)));
+  EXPECT_FALSE(elided(eq(Value(-0.0)), eq(Value(+0.0))));
+  EXPECT_TRUE(elided(eq(nan), eq(nan)));
+  EXPECT_FALSE(elided(eq(nan), eq(other_nan)));
+  EXPECT_FALSE(elided(eq(nested(nan)), eq(nested(other_nan))));
+  EXPECT_FALSE(elided(eq(Value::Numeric(Numeric128::FromInt64(1, 2))),
+                      eq(Value::Numeric(Numeric128::FromInt64(1, 3)))));
+  EXPECT_TRUE(elided(both(eq(one), eq(Value(int64_t{2}))),
+                     both(eq(Value(int64_t{2})), eq(one))));
+  EXPECT_FALSE(elided(both(eq(one.WithUnsigned()), eq(Value(int64_t{2}))),
+                      both(eq(Value(int64_t{2})), eq(one))));
+  EXPECT_FALSE(elided(deep, deep));
 }
 
 TEST_F(ImplementationRulesTest,

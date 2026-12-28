@@ -8,6 +8,7 @@
 #include <mutex>
 #include <ranges>
 #include <set>
+#include <span>
 #include <sstream>
 #include <tuple>
 
@@ -33,6 +34,7 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/search_predicate.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
@@ -1413,83 +1415,117 @@ Expr RewriteQualifiers(const Expr& e, std::string_view from,
   });
 }
 
-Expr CanonicalizeFilterColumns(const Expr& e, const Schema& sc) {
-  return RewriteColumns(e, [&](const Expr&, const CN& col) {
-    const int off = sc.Offset(col);
-    return ColumnValueExp(
-        CN("", off >= 0 ? "#" + std::to_string(off) : "?" + col.ToString()));
-  });
-}
-
-bool SameFilterIgnoringQualifier(const Expr& l, const Expr& r,
-                                 const Schema& lsc, const Schema& rsc) {
-  if (!l || !r) {
-    return !l && !r;
-  }
-  if (l->ToString() == r->ToString()) {
-    return true;
-  }
-  const Expr cl = CanonicalizeFilterColumns(l, lsc);
-  const Expr cr = CanonicalizeFilterColumns(r, rsc);
-  if (cl->ToString() == cr->ToString()) {
-    return true;
-  }
-  // WrapSel may reorder contiguous pure, non-throwing, parameter-slot-free
-  // conjunct runs by PredicateRank; test safety on the raw conjuncts (before
-  // CanonicalizeFilterColumns rewrites columns to `#<slot>`) and compare
-  // canonicalized texts ignoring order inside each safe run.
-  const Exprs lc = SplitConjuncts(l);
-  const Exprs rc = SplitConjuncts(r);
-  if (lc.size() != rc.size() || lc.size() < 2) {
-    return false;
-  }
-  const auto canon_runs = [](const Exprs& cs, const Schema& sc) {
-    const auto is_safe = [&](const Expr& e) {
-      return e && !ContainsParameterSlot(e) &&
-             SafeToReduceEvaluationCountWithSchema(e, sc);
-    };
-    const auto canon_text = [&](const Expr& e) {
-      return e ? CanonicalizeFilterColumns(e, sc)->ToString() : std::string{};
-    };
-    std::vector<std::string> out;
-    out.reserve(cs.size());
-    for (size_t i = 0; i < cs.size();) {
-      if (!is_safe(cs[i])) {
-        out.push_back(canon_text(cs[i]));
-        ++i;
-        continue;
-      }
-      const size_t start = out.size();
-      while (i < cs.size() && is_safe(cs[i])) {
-        out.push_back(canon_text(cs[i]));
-        ++i;
-      }
-      std::sort(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
-    }
-    return out;
-  };
-  return canon_runs(lc, lsc) == canon_runs(rc, rsc);
-}
-
-bool HasAmbiguousUnqualifiedCol(const Schema& sc, const CN& col, int first) {
-  if (first < 0 || !col.schema.empty()) {
+bool HasAmbiguousColumn(const Schema& sc, const CN& col, int first) {
+  if (first < 0) {
     return false;
   }
   for (size_t i = ToSz(first) + 1; i < sc.ColumnCount(); ++i) {
-    if (IdentifierEquals(sc.GetColumn(i).Name().name, col.name)) {
+    const CN& other = sc.GetColumn(i).Name();
+    if (IdentifierEquals(other.name, col.name) &&
+        (col.schema.empty() || IdentifierEquals(other.schema, col.schema))) {
       return true;
     }
   }
   return false;
 }
 
-bool ChildAlreadyEnforcesPredicate(const Plan& child, const Expr& pred) {
-  if (!child || !pred || ContainsVolatileCall(pred)) {
+// Check before any remapping: opaque nodes (including lambdas/subqueries)
+// and incomplete walks cannot prove that two filters bind the same columns.
+bool ComparableFilter(const Expr& e) {
+  DepthGuard guard;
+  if (!guard.entered || !e) {
     return false;
   }
-  // `RewriteColumns` / `ExpressionChildren` treats `kLambdaExp` as opaque, so
-  // never remap a predicate containing a lambda through a rename or projection.
-  const bool has_lambda = SummarizeEffects(pred).has_lambda;
+  switch (e->Type()) {
+    case TT::kColumnValue:
+    case TT::kIntervalExp:
+      return true;
+    case TT::kConstantValue:
+      // ExprStructEquals checks the typed payload but not collation provenance.
+      return !e->AsConstantValue().FromColumn();
+    case TT::kCaseExp:
+      // WithExpressionChildren rebuilds a CASE without its IF marker.
+      if (e->AsCaseExpression().IsFromIf()) {
+        return false;
+      }
+      [[fallthrough]];
+    case TT::kBinaryExp:
+    case TT::kUnaryExp:
+    case TT::kFunctionCallExp:
+    case TT::kCastExp:
+    case TT::kInExp:
+    case TT::kArrayExp:
+      return rg::all_of(ExpressionChildren(e), ComparableFilter);
+    default:
+      return false;
+  }
+}
+
+Expr CanonicalizeFilterColumns(const Expr& e, const Schema& sc) {
+  bool incomplete = false;
+  Expr result = RewriteColumns(
+      e,
+      [&](const Expr& ref, const CN& col) {
+        const int off = sc.Offset(col);
+        if (off < 0 || HasAmbiguousColumn(sc, col, off)) {
+          incomplete = true;
+          return ref;
+        }
+        return ColumnValueExp(CN("", "#" + std::to_string(off)));
+      },
+      &incomplete);
+  return incomplete ? nullptr : result;
+}
+
+bool SameFilterIgnoringQualifier(const Expr& l, const Expr& r,
+                                 const Schema& lsc, const Schema& rsc) {
+  const Expr cl = CanonicalizeFilterColumns(l, lsc);
+  const Expr cr = CanonicalizeFilterColumns(r, rsc);
+  if (!cl || !cr) {
+    return false;
+  }
+  // Rendering loses Value tags (including BOOL), collation, floating-point
+  // bits and parameter identity. Use the memo's recursive structural equality.
+  if (c::ExprStructEquals(cl, cr)) {
+    return true;
+  }
+  // WrapSel may reorder contiguous safe runs. Check safety on the original
+  // columns and compare the corresponding canonical multisets, never moving
+  // a predicate across a potentially throwing or parameterized barrier.
+  const Exprs lc = SplitConjuncts(l);
+  const Exprs rc = SplitConjuncts(r);
+  if (lc.size() != rc.size() || lc.size() < 2) {
+    return false;
+  }
+  const Exprs left = SplitConjuncts(cl);
+  const Exprs right = SplitConjuncts(cr);
+  const auto safe = [](const Expr& e, const Schema& sc) {
+    return !ContainsParameterSlot(e) &&
+           SafeToReduceEvaluationCountWithSchema(e, sc);
+  };
+  for (size_t i = 0; i < lc.size();) {
+    const size_t start = i;
+    while (i < lc.size() && safe(lc[i], lsc) && safe(rc[i], rsc)) {
+      ++i;
+    }
+    if (i == start) {
+      if (!c::ExprStructEquals(left[i], right[i])) {
+        return false;
+      }
+      ++i;
+    } else if (!rg::is_permutation(std::span(left).subspan(start, i - start),
+                                   std::span(right).subspan(start, i - start),
+                                   c::ExprStructEquals)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ChildAlreadyEnforcesPredicate(const Plan& child, const Expr& pred) {
+  if (!child || !ComparableFilter(pred) || ContainsVolatileCall(pred)) {
+    return false;
+  }
   Plan ip = child;
   Expr cur = pred;
   bool remapped = false;
@@ -1503,8 +1539,7 @@ bool ChildAlreadyEnforcesPredicate(const Plan& child, const Expr& pred) {
       }
       const Schema& rsc = ren.GetSchema();
       const Schema& ssc = src->GetSchema();
-      if (rsc.ColumnCount() == ssc.ColumnCount() && !has_lambda &&
-          !ExpressionContainsQuery(cur)) {
+      if (rsc.ColumnCount() == ssc.ColumnCount()) {
         bool ok = true;
         bool truncated = false;
         Expr next = RewriteColumns(
@@ -1514,7 +1549,7 @@ bool ChildAlreadyEnforcesPredicate(const Plan& child, const Expr& pred) {
                 return e;
               }
               const int off = rsc.Offset(col);
-              if (HasAmbiguousUnqualifiedCol(rsc, col, off)) {
+              if (HasAmbiguousColumn(rsc, col, off)) {
                 ok = false;
                 return e;
               }
@@ -1523,29 +1558,25 @@ bool ChildAlreadyEnforcesPredicate(const Plan& child, const Expr& pred) {
               }
               if (const int soff = ssc.Offset(col);
                   !remapped && soff >= 0 &&
-                  !HasAmbiguousUnqualifiedCol(ssc, col, soff)) {
+                  !HasAmbiguousColumn(ssc, col, soff)) {
                 return e;
               }
               ok = false;
               return e;
             },
             &truncated);
-        if (ok && !truncated) {
-          cur = std::move(next);
-          remapped = true;
-        } else if (remapped) {
+        if (!ok || truncated) {
           return false;
         }
-      } else if (remapped) {
+        cur = std::move(next);
+        remapped = true;
+      } else {
         return false;
       }
       ip = src;
       continue;
     }
     if (k == PlanKind::kProjection) {
-      if (has_lambda || ExpressionContainsQuery(cur)) {
-        return false;
-      }
       const auto& pr = static_cast<const ProjectionPlan&>(*ip);
       const Plan& src = pr.GetSource();
       if (!src) {
@@ -1566,7 +1597,7 @@ bool ChildAlreadyEnforcesPredicate(const Plan& child, const Expr& pred) {
               return e;
             }
             const int off = psc.Offset(col);
-            if (off < 0 || HasAmbiguousUnqualifiedCol(psc, col, off) ||
+            if (off < 0 || HasAmbiguousColumn(psc, col, off) ||
                 ToSz(off) >= pcols.size() ||
                 !IsCol(pcols[ToSz(off)].expression)) {
               ok = false;
@@ -1574,7 +1605,7 @@ bool ChildAlreadyEnforcesPredicate(const Plan& child, const Expr& pred) {
             }
             const CN& src_col = AsCol(pcols[ToSz(off)].expression);
             const int soff = ssc.Offset(src_col);
-            if (soff < 0 || HasAmbiguousUnqualifiedCol(ssc, src_col, soff)) {
+            if (soff < 0 || HasAmbiguousColumn(ssc, src_col, soff)) {
               ok = false;
               return e;
             }
@@ -1591,7 +1622,7 @@ bool ChildAlreadyEnforcesPredicate(const Plan& child, const Expr& pred) {
     }
     const Schema& cur_sc = remapped ? ip->GetSchema() : child->GetSchema();
     const auto matches = [&](const Expr& enforced) {
-      return enforced && !IsConstTrue(enforced) &&
+      return ComparableFilter(enforced) && !IsConstTrue(enforced) &&
              !ContainsVolatileCall(enforced) &&
              SameFilterIgnoringQualifier(enforced, cur, ip->GetSchema(),
                                          cur_sc);
