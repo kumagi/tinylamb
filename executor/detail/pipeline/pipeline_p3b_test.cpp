@@ -8,8 +8,10 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -36,6 +38,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
+#include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -56,6 +59,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
+#include "expression/tier_c0.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -8466,6 +8470,122 @@ TEST(PipelineP3bTest, PipelineLoweringFusesAdjacentIndependentWindows) {
           << sql << " row=" << i;
     }
   }
+}
+
+TEST(PipelineP3bTest, RadixSortRowIndicesHybridMsdParityAndTightBudget) {
+  const Schema schema(
+      "rsort",
+      {Column("cat", ValueType::kVarChar), Column("k", ValueType::kInt64),
+       Column("s", ValueType::kVarChar), Column("d", ValueType::kDouble)});
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(schema));
+  const std::vector<ooc::RadixSortKeySpec> key_specs{
+      {.col_idx = 0, .ascending = true, .nulls_first = true},
+      {.col_idx = 1, .ascending = false, .nulls_first = false},
+      {.col_idx = 2, .ascending = true, .nulls_first = true},
+      {.col_idx = 3, .ascending = true, .nulls_first = false},
+  };
+  std::vector<JitSortKeySpec> jit_specs;
+  ASSERT_TRUE(ooc::BuildJitSortKeySpecs(layout, key_specs, &jit_specs));
+  const SortKeyLayout sort_layout = SortKeyLayout::Build(jit_specs);
+  ASSERT_TRUE(sort_layout.Valid());
+
+  auto run_case = [&](size_t n, bool all_equal, bool skewed_prefix) {
+    ooc::TupleDataCollection tuples(layout);
+    DataChunk chunk(schema, 512);
+    const std::string p_base = "PREFIX12BYTE";
+    for (size_t i = 0; i < n; ++i) {
+      if (all_equal) {
+        chunk.Append(Row({Value("cat_same"), Value(int64_t{7}),
+                          Value("same_short"), Value(1.5)}));
+      } else {
+        const Value cat =
+            (i % 19 == 0)
+                ? Value()
+                : Value(skewed_prefix ? "cat_0"
+                                      : ("cat_" + std::to_string(i % 10)));
+        const Value k = (i % 13 == 0)
+                            ? Value()
+                            : Value(static_cast<int64_t>((i * 37) % 101) - 50);
+        const std::string s_val =
+            (i % 3 == 0)
+                ? (p_base + "_long_suffix_" + std::to_string(i % 17))
+                : ((i % 3 == 1) ? (p_base + std::string("\0z", 2)) : "short");
+        const Value s = (i % 11 == 0) ? Value() : Value(std::string(s_val));
+        const Value d =
+            (i % 23 == 0)
+                ? Value()
+                : Value((i % 29 == 0) ? -0.0
+                                      : static_cast<double>(i % 7) * 0.25);
+        chunk.Append(Row({cat, k, s, d}));
+      }
+      if (chunk.Size() == 512 || i + 1 == n) {
+        ASSERT_TRUE(tuples.AppendChunk(chunk));
+        chunk.Reset();
+      }
+    }
+    std::vector<const uint8_t*> ptrs;
+    tuples.BuildRowIndex(&ptrs);
+    std::vector<uint8_t> norm(n * sort_layout.key_width);
+    std::vector<uint8_t> diff_mask(sort_layout.key_width, 0);
+    ASSERT_TRUE(EncodeSortKeysRowsTierC0(jit_specs,
+                                         {.row_ptrs = ptrs.data(),
+                                          .count = n,
+                                          .out_keys = norm.data(),
+                                          .out_diff_mask = diff_mask.data()}));
+
+    std::vector<uint32_t> expected(n);
+    std::iota(expected.begin(), expected.end(), uint32_t{0});
+    std::stable_sort(
+        expected.begin(), expected.end(), [&](uint32_t a, uint32_t b) {
+          return std::memcmp(norm.data() +
+                                 static_cast<size_t>(a) * sort_layout.key_width,
+                             norm.data() +
+                                 static_cast<size_t>(b) * sort_layout.key_width,
+                             sort_layout.key_width) < 0;
+        });
+
+    std::vector<uint32_t> order_1t;
+    std::vector<uint32_t> order_8t;
+    std::vector<uint32_t> order_nomask;
+    std::vector<uint32_t> order_tight;
+    {
+      const ScopedEnvVar env("TINYLAMB_MAX_THREADS", "1");
+      ooc::RadixSortRowIndices(norm.data(), n, sort_layout.key_width, &order_1t,
+                               diff_mask.data());
+    }
+    {
+      const ScopedEnvVar env("TINYLAMB_MAX_THREADS", "8");
+      ooc::RadixSortRowIndices(norm.data(), n, sort_layout.key_width, &order_8t,
+                               diff_mask.data());
+      ooc::RadixSortRowIndices(norm.data(), n, sort_layout.key_width,
+                               &order_nomask, nullptr);
+    }
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tight_grant,
+                          coord.AcquireGrant(4096, 4096, 50));
+    {
+      const ScopedEnvVar env("TINYLAMB_MAX_THREADS", "8");
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics, &tight_grant);
+      ooc::RadixSortRowIndices(norm.data(), n, sort_layout.key_width,
+                               &order_tight, diff_mask.data());
+    }
+
+    EXPECT_EQ(order_1t, expected) << "n=" << n << " eq=" << all_equal;
+    EXPECT_EQ(order_8t, expected) << "n=" << n << " eq=" << all_equal;
+    EXPECT_EQ(order_nomask, expected) << "n=" << n << " eq=" << all_equal;
+    EXPECT_EQ(order_tight, expected) << "n=" << n << " eq=" << all_equal;
+    EXPECT_EQ(tight_grant.UsedBytes(), 0U);
+  };
+
+  for (const size_t n :
+       {size_t{0}, size_t{1}, size_t{16}, size_t{17}, size_t{8192},
+        size_t{16384}, size_t{30833}, size_t{65536}}) {
+    run_case(n, /*all_equal=*/false, /*skewed_prefix=*/false);
+  }
+  run_case(16384, /*all_equal=*/false, /*skewed_prefix=*/true);
+  run_case(8192, /*all_equal=*/true, /*skewed_prefix=*/false);
 }
 
 }  // namespace
