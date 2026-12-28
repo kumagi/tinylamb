@@ -2900,6 +2900,208 @@ ga.loop.b:
           ["tinylamb_ht_probe_stage-1:tinylamb_ht_probe_stage"],
       )
 
+  def test_l25_amac_and_mbuf_ir_marker_variants_and_negatives(self) -> None:
+    positives = {
+        "nodot_go": (
+            "define i64 @f_nodot_go(ptr %0) {\n"
+            "entry:\n"
+            "  br label %ga.ck.uf.am.go274\n"
+            "ga.ck.uf.am.go274:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  ret i64 0\n"
+            "}\n",
+            ["f_nodot_go"],
+            [],
+        ),
+        "folded_single_go": (
+            "define i64 @f_folded_go(ptr %0) {\n"
+            "entry:\n"
+            "  br label %ec.sl.am.go\n"
+            "ec.sl.am.go:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  ret i64 0\n"
+            "}\n",
+            ["f_folded_go"],
+            [],
+        ),
+        "folded_single_exit": (
+            "define i64 @f_folded_x(ptr %0) {\n"
+            "entry:\n"
+            "  br label %ec.sl.am.x\n"
+            "ec.sl.am.x:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  ret i64 0\n"
+            "}\n",
+            ["f_folded_x"],
+            [],
+        ),
+        "dotted_go": (
+            "define i64 @f_dotted_go(ptr %0) {\n"
+            "entry:\n"
+            "  br label %ga.am.go.1\n"
+            "ga.am.go.1:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  ret i64 0\n"
+            "}\n",
+            ["f_dotted_go"],
+            [],
+        ),
+        "folded_stage_body": (
+            "define i64 @f_stage_body(ptr %0) {\n"
+            "entry:\n"
+            "  br label %ec.sl.am.s1.j12\n"
+            "ec.sl.am.s1.j12:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  ret i64 0\n"
+            "}\n",
+            ["f_stage_body"],
+            [],
+        ),
+        "nodot_mbuf": (
+            "define i64 @f_nodot_mbuf(ptr %0) {\n"
+            "entry:\n"
+            "  br label %ga.mbuf_v42\n"
+            "ga.mbuf_v42:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  ret i64 0\n"
+            "}\n",
+            [],
+            ["f_nodot_mbuf"],
+        ),
+        "mbuf_sublabels_and_cfg": (
+            "define i64 @f_mbuf_sub(ptr %0) {\n"
+            "entry:\n"
+            "  br label %inner.mbuf_v.b\n"
+            "inner.mbuf_v.b:\n"
+            "  br label %inner.mbuf_t.h.preheader\n"
+            "inner.mbuf_t.h.preheader:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  ret i64 0\n"
+            "}\n",
+            [],
+            ["f_mbuf_sub"],
+        ),
+        "while_chain_sublabels_and_cfg": (
+            "define i64 @f_wc_sub(ptr %0) {\n"
+            "entry:\n"
+            "  br label %lp.am.ring.b\n"
+            "lp.am.ring.b:\n"
+            "  br label %lp.am.init.h\n"
+            "lp.am.init.h:\n"
+            "  br label %lp.am.fill.t\n"
+            "lp.am.fill.t:\n"
+            "  br label %lp.am.stepchk.e\n"
+            "lp.am.stepchk.e:\n"
+            "  br label %lp.am.done.m\n"
+            "lp.am.done.m:\n"
+            "  br label %lp.am.reinj.t\n"
+            "lp.am.reinj.t:\n"
+            "  br label %lp.am.ret.t\n"
+            "lp.am.ret.t:\n"
+            "  br label %lp.am.ret.skip.d\n"
+            "lp.am.ret.skip.d:\n"
+            "  br label %ga.ck.uf.am.go274.loopexit\n"
+            "ga.ck.uf.am.go274.loopexit:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  ret i64 0\n"
+            "}\n",
+            ["f_wc_sub"],
+            [],
+        ),
+        "label_ref_only": (
+            "define i64 @f_label_ref(ptr %0) {\n"
+            "entry:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  br label %ga.ck.uf.am.go274\n"
+            "}\n",
+            ["f_label_ref"],
+            [],
+        ),
+        "loop_metadata": (
+            "define i64 @f_md(ptr %0) {\n"
+            "entry:\n"
+            "  br label %loop\n"
+            "loop:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  br label %loop, !llvm.loop !10\n"
+            "}\n"
+            "define i64 @f_mbuf_md(ptr %0) {\n"
+            "entry:\n"
+            "  br label %loop\n"
+            "loop:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  br label %loop, !llvm.loop !20\n"
+            "}\n"
+            "!10 = distinct !{!10, !11}\n"
+            '!11 = !{!"tinylamb.l25.amac"}\n'
+            "!20 = distinct !{!20, !21}\n"
+            '!21 = !{!"tinylamb.l25.mbuf"}\n',
+            ["f_md"],
+            ["f_mbuf_md"],
+        ),
+    }
+    for name, (ir, want_amac, want_mbuf) in positives.items():
+      res = jg._detect_l25_ir_markers(ir)
+      self.assertEqual(res["amac_state_machine_fns"], want_amac, name)
+      self.assertEqual(res["mbuf_label_fns"], want_mbuf, name)
+      self.assertTrue(res["has_l25_ir_marker"], name)
+
+    negatives = {
+        "unrelated_param_good_and_stream_go": (
+            "define i64 @f_neg(ptr %0) {\n"
+            "entry:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  br label %param_good\n"
+            "param_good:\n"
+            "  br label %stream.go\n"
+            "stream.go:\n"
+            "  br label %foo.am.good\n"
+            "foo.am.good:\n"
+            "  br label %foo.am.go.next\n"
+            "foo.am.go.next:\n"
+            "  br label %foo.mbuf_val\n"
+            "foo.mbuf_val:\n"
+            "  br label %foo.mbuf_v.extra\n"
+            "foo.mbuf_v.extra:\n"
+            "  br label %foo.mbuf_v.b.extra\n"
+            "foo.mbuf_v.b.extra:\n"
+            "  ret i64 0\n"
+            "}\n"
+        ),
+        "md_ref_inside_string_literal": (
+            "define i64 @f_md_str(ptr %0) {\n"
+            "entry:\n"
+            "  br label %loop\n"
+            "loop:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  br label %loop, !llvm.loop !10\n"
+            "}\n"
+            '!10 = distinct !{!10, !"fake !11"}\n'
+            '!11 = !{!"tinylamb.l25.amac"}\n'
+        ),
+        "comment_and_string_literals": (
+            '@s = private constant [24 x i8] c"label %ga.ck.uf.am.go1\\00"\n'
+            '@m = private constant [20 x i8] c"label %ga.mbuf_v42\\00"\n'
+            "define i64 @f_comment(ptr %0) {\n"
+            "entry:\n"
+            "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+            "  ; ga.ck.uf.am.go274:\n"
+            "  ; br label %ga.ck.uf.am.go274\n"
+            "  ; ga.mbuf_v1:\n"
+            "  %p = getelementptr [24 x i8], ptr @s, i64 0, i64 0\n"
+            '  call void @log(ptr c"ga.ck.uf.am.go274: label %ga.mbuf_v1")\n'
+            "  ret i64 0\n"
+            "}\n"
+            '!1 = !{!"unrelated"} ; !"tinylamb.l25.amac"\n'
+            '!2 = !{!"tinylamb.l25.amac"}\n'
+        ),
+    }
+    for name, ir in negatives.items():
+      res = jg._detect_l25_ir_markers(ir)
+      self.assertEqual(res["amac_state_machine_fns"], [], name)
+      self.assertEqual(res["mbuf_label_fns"], [], name)
+      self.assertFalse(res["has_l25_ir_marker"], name)
+
   def test_scale_up_cli_report_only_strict_and_g5_unchanged(self) -> None:
     clean_ir = (
         "define i64 @tinylamb_scalar_stage(ptr readonly %0) {\n"

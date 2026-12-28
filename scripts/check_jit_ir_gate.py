@@ -84,9 +84,33 @@ _SCALE_UP_KEY_TO_RULE: dict[str, str] = {
     "partition_chains_wired": "L12",
 }
 _L25_MBUF_META_RE = re.compile(r'!"(?:l1_)?mbuf(?:_\d+)?"')
-_L25_MBUF_LABEL_RE = re.compile(r"^[A-Za-z0-9_.$-]*\.mbuf_[vt](?:\.\d+)?:", re.M)
-_L25_AMAC_GO_LABEL_RE = re.compile(r"^[A-Za-z0-9_.$-]*\.am\.go(?:\.\d+)?:", re.M)
-_L25_AMAC_EXIT_LABEL_RE = re.compile(r"^[A-Za-z0-9_.$-]*\.am\.x(?:\.\d+)?:", re.M)
+_L25_AMAC_LOOP_META_RE = re.compile(r'!"tinylamb\.l25\.amac"')
+_L25_MBUF_LOOP_META_RE = re.compile(r'!"tinylamb\.l25\.mbuf"')
+_IR_STR_OR_COMMENT_RE = re.compile(r'"[^"]*"|;[^\n]*')
+_IR_MD_DEF_RE = re.compile(r"^!(\d+)\s*=\s*(?:distinct\s+)?!\{(.*)\}\s*$", re.M)
+_IR_MD_REF_RE = re.compile(r"!(\d+)\b")
+_IR_LOOP_MD_ATTACH_RE = re.compile(r"!llvm\.loop\s+!(\d+)\b")
+_LLVM_CFG_SUFFIX = (
+    r"(?:\.(?:preheader|loopexit|lr\.ph|split|critedge|us)(?:\.\d+|\d+)?)*"
+)
+_L25_MBUF_SUFFIX = (
+    rf"\.mbuf_[vt](?:\.\d+|\d+)?(?:\.[hbx])?(?:\.\d+|\d+)?{_LLVM_CFG_SUFFIX}"
+)
+_L25_MBUF_LABEL_RE = re.compile(
+    rf"^(?:[A-Za-z0-9_.$-]*{_L25_MBUF_SUFFIX}:)"
+    rf"|\blabel\s+%[A-Za-z0-9_.$-]*{_L25_MBUF_SUFFIX}(?![A-Za-z0-9_.$-])",
+    re.M,
+)
+_L25_AMAC_SUFFIX = (
+    r"\.am\.(?:go|x|b|h|d|s\d+(?:\.j)?|init|ring|fill|stepchk|step|done|"
+    rf"reinj|ret(?:\.skip)?)(?:\.\d+|\d+)?(?:\.[hbxtemd])?(?:\.\d+|\d+)?"
+    rf"{_LLVM_CFG_SUFFIX}"
+)
+_L25_AMAC_LABEL_RE = re.compile(
+    rf"^(?:[A-Za-z0-9_.$-]*{_L25_AMAC_SUFFIX}:)"
+    rf"|\blabel\s+%[A-Za-z0-9_.$-]*{_L25_AMAC_SUFFIX}(?![A-Za-z0-9_.$-])",
+    re.M,
+)
 _SCALE_UP_LOG_RULE_RE = re.compile(
     r"\b(L25|E21|E22|K16|K17|L12)\s*=\s*(-?\d+)\b", re.I
 )
@@ -3401,13 +3425,60 @@ def _find_unhoisted_descriptor_loads(hdr: str, body: str) -> dict[str, Any]:
   }
 
 
+def _strip_ir_comments_and_strings(ir: str) -> str:
+  """Remove LLVM IR comments and string literal contents for token scanning."""
+  return _IR_STR_OR_COMMENT_RE.sub(
+      lambda m: '""' if m.group(0).startswith('"') else "", ir
+  )
+
+
+def _collect_loop_md_ids(post_ir: str, marker_re: re.Pattern[str]) -> set[str]:
+  """Return `!llvm.loop` metadata node IDs that transitively cite `marker_re`."""
+  parents: dict[str, set[str]] = defaultdict(set)
+  matched: set[str] = set()
+  for raw in post_ir.splitlines():
+    if not raw.startswith("!"):
+      continue
+    # Strip trailing `;` comment outside quoted strings.
+    code = _IR_STR_OR_COMMENT_RE.sub(
+        lambda m: m.group(0) if m.group(0).startswith('"') else "", raw
+    )
+    m = _IR_MD_DEF_RE.match(code)
+    if not m:
+      continue
+    node_id, body = m.group(1), m.group(2)
+    if marker_re.search(body):
+      matched.add(node_id)
+    body_no_strs = _IR_STR_OR_COMMENT_RE.sub(
+        lambda sm: '""' if sm.group(0).startswith('"') else "", body
+    )
+    for ref in _IR_MD_REF_RE.findall(body_no_strs):
+      if ref != node_id:
+        parents[ref].add(node_id)
+  if not matched:
+    return set()
+  closure = set(matched)
+  stack = list(matched)
+  while stack:
+    cur = stack.pop()
+    for par in parents.get(cur, ()):
+      if par not in closure:
+        closure.add(par)
+        stack.append(par)
+  return closure
+
+
 def _detect_l25_ir_markers(post_ir: str) -> dict[str, Any]:
   """Inspect post-opt LLVM IR for L25 auto AMAC / Micro-Buffer markers.
 
   Distinguishes hand-written `mbuf` metadata + `@llvm.prefetch` (already
   present in `jit_probe.cpp`) from LambSSA auto-pass markers:
-    - `.mbuf_v` / `.mbuf_t` basic-block labels (`RunMicroBufferPass`)
-    - `.am.go` and `.am.x` basic-block labels (`kLoopStateMachine`)
+    - `.mbuf_v` / `.mbuf_t` basic-block labels (`RunMicroBufferPass`), allowing
+      LLVM deduplication suffixes with or without a dot (`.1` or `12`)
+    - `.am.*` basic-block labels (`kLoopStateMachine` / `LowerWhileChainToAmacRing`),
+      including post-`simplifycfg` layouts where `.am.go` or `.am.x` is folded
+    - Durable loop metadata `!"tinylamb.l25.amac"` / `!"tinylamb.l25.mbuf"`
+      referenced via `!llvm.loop !<id>`
   """
   prefetch_calls = 0
   for raw in post_ir.splitlines():
@@ -3415,14 +3486,20 @@ def _detect_l25_ir_markers(post_ir: str) -> dict[str, Any]:
     if _PREFETCH_CALL_RE.search(code):
       prefetch_calls += 1
   has_mbuf_meta = bool(_L25_MBUF_META_RE.search(post_ir))
+  amac_md_ids = _collect_loop_md_ids(post_ir, _L25_AMAC_LOOP_META_RE)
+  mbuf_md_ids = _collect_loop_md_ids(post_ir, _L25_MBUF_LOOP_META_RE)
   mbuf_label_fns: list[str] = []
   amac_sm_fns: list[str] = []
   for fn_name, body in _iter_ir_functions(post_ir):
-    if _L25_MBUF_LABEL_RE.search(body):
+    code = _strip_ir_comments_and_strings(body)
+    loop_ids = (
+        set(_IR_LOOP_MD_ATTACH_RE.findall(code))
+        if (amac_md_ids or mbuf_md_ids)
+        else set()
+    )
+    if _L25_MBUF_LABEL_RE.search(code) or (loop_ids & mbuf_md_ids):
       mbuf_label_fns.append(fn_name)
-    if _L25_AMAC_GO_LABEL_RE.search(body) and _L25_AMAC_EXIT_LABEL_RE.search(
-        body
-    ):
+    if _L25_AMAC_LABEL_RE.search(code) or (loop_ids & amac_md_ids):
       amac_sm_fns.append(fn_name)
   has_auto_marker = bool(mbuf_label_fns or amac_sm_fns)
   return {
