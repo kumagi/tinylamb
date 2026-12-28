@@ -5787,14 +5787,22 @@ std::vector<Expr> SplitNonNullConjuncts(const std::vector<Expr>& preds) {
   return out;
 }
 
+// Per-lookup memoization of canonical FeedbackGroupNode keyed by
+// (canonical GroupId << 32) | depth. Entries whose subtree truncated on a cycle
+// are excluded so stack-dependent results never poison other call paths.
+using FeedbackGroupCache =
+    std::unordered_map<uint64_t, std::optional<FeedbackGroupNode>>;
+
 std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForGroup(
     const Memo& memo, GroupId gid, const RuleContext& ctx, uint32_t depth,
-    std::vector<GroupId>* on_stack);
+    std::vector<GroupId>* on_stack, FeedbackGroupCache* cache = nullptr,
+    bool* hit_cycle_out = nullptr);
 
 std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForExpr(
     const Memo& memo, const LE& e, const RuleContext& ctx, uint32_t depth,
     std::vector<GroupId>* on_stack, bool allow_agg_root,
-    bool* is_empty_agg_out = nullptr) {  // NOLINT(misc-no-recursion)
+    bool* is_empty_agg_out = nullptr, FeedbackGroupCache* cache = nullptr,
+    bool* hit_cycle_out = nullptr) {  // NOLINT(misc-no-recursion)
   if (is_empty_agg_out != nullptr) {
     *is_empty_agg_out = false;
   }
@@ -5803,10 +5811,10 @@ std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForExpr(
   }
   if (const auto jk = DecodeFeedbackJoinKind(e);
       jk.has_value() && e.children.size() == 2) {
-    auto left = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
-                                             depth + 1, on_stack);
-    auto right = TryBuildFeedbackNodeForGroup(memo, e.children[1], ctx,
-                                              depth + 1, on_stack);
+    auto left = TryBuildFeedbackNodeForGroup(
+        memo, e.children[0], ctx, depth + 1, on_stack, cache, hit_cycle_out);
+    auto right = TryBuildFeedbackNodeForGroup(
+        memo, e.children[1], ctx, depth + 1, on_stack, cache, hit_cycle_out);
     if (!left || !right || !left->node || !right->node ||
         left->node->kind == feedback::FeedbackNode::Kind::kAggregation ||
         right->node->kind == feedback::FeedbackNode::Kind::kAggregation) {
@@ -5842,8 +5850,8 @@ std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForExpr(
     if (!ExtractFeedbackAggKeys(e, &gkeys)) {
       return std::nullopt;
     }
-    auto child = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
-                                              depth + 1, on_stack);
+    auto child = TryBuildFeedbackNodeForGroup(
+        memo, e.children[0], ctx, depth + 1, on_stack, cache, hit_cycle_out);
     if (!child || !child->node ||
         child->node->kind == feedback::FeedbackNode::Kind::kAggregation) {
       return std::nullopt;
@@ -5870,14 +5878,25 @@ std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForExpr(
 
 std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForGroup(
     const Memo& memo, GroupId gid, const RuleContext& ctx, uint32_t depth,
-    std::vector<GroupId>* on_stack) {  // NOLINT(misc-no-recursion)
+    std::vector<GroupId>* on_stack, FeedbackGroupCache* cache,
+    bool* hit_cycle_out) {  // NOLINT(misc-no-recursion)
   if (depth > feedback::detail::kMaxFeedbackTreeDepth ||
       gid >= memo.GroupCount()) {
     return std::nullopt;
   }
   gid = memo.FindGroup(gid);
   if (rg::find(*on_stack, gid) != on_stack->end()) {
+    if (hit_cycle_out != nullptr) {
+      *hit_cycle_out = true;
+    }
     return std::nullopt;
+  }
+  const uint64_t cache_key =
+      (static_cast<uint64_t>(gid) << 32) | static_cast<uint64_t>(depth);
+  if (cache != nullptr) {
+    if (const auto it = cache->find(cache_key); it != cache->end()) {
+      return it->second;
+    }
   }
   const Group& g = memo.Get(gid);
   if (g.sample_barrier || g.relations.empty()) {
@@ -5929,6 +5948,7 @@ std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForGroup(
   }
   on_stack->push_back(gid);
   const auto pop_guard = [&]() { on_stack->pop_back(); };
+  bool sub_hit_cycle = false;
   struct Candidate {
     int rank{0};
     uint64_t sig{0};
@@ -5961,8 +5981,8 @@ std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForGroup(
       }
     } else if (e.operation == LO::kSelection && e.children.size() == 1 &&
                g.tag != "having" && g.tag != "qualify") {
-      auto ch = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
-                                             depth + 1, on_stack);
+      auto ch = TryBuildFeedbackNodeForGroup(
+          memo, e.children[0], ctx, depth + 1, on_stack, cache, &sub_hit_cycle);
       if (ch && ch->node &&
           ch->node->kind == feedback::FeedbackNode::Kind::kLeafSpj) {
         std::vector<Expr> conjs = ch->node->conjuncts;
@@ -6000,9 +6020,9 @@ std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForGroup(
     } else if (e.operation == LO::kJoin && e.join_type == 0 &&
                e.children.size() == 2) {
       auto l = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx, depth + 1,
-                                            on_stack);
+                                            on_stack, cache, &sub_hit_cycle);
       auto r = TryBuildFeedbackNodeForGroup(memo, e.children[1], ctx, depth + 1,
-                                            on_stack);
+                                            on_stack, cache, &sub_hit_cycle);
       if (l && r && l->node && r->node &&
           l->node->kind == feedback::FeedbackNode::Kind::kLeafSpj &&
           r->node->kind == feedback::FeedbackNode::Kind::kLeafSpj) {
@@ -6052,8 +6072,8 @@ std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForGroup(
         }
       }
     } else if (e.operation == LO::kProjection && e.children.size() == 1) {
-      auto ch = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
-                                             depth + 1, on_stack);
+      auto ch = TryBuildFeedbackNodeForGroup(
+          memo, e.children[0], ctx, depth + 1, on_stack, cache, &sub_hit_cycle);
       FeedbackColRenameMap composed;
       if (ch && ch->node &&
           TryComposeProjectionColRenames(e.target_list, ch->col_renames,
@@ -6063,19 +6083,29 @@ std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForGroup(
                                    .col_renames = std::move(composed)});
       }
     } else if (e.operation == LO::kSort && e.children.size() == 1) {
-      consider(2, TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
-                                               depth + 1, on_stack));
+      consider(2,
+               TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx, depth + 1,
+                                            on_stack, cache, &sub_hit_cycle));
     } else if (OneOf(e.operation, LO::kOuterJoin, LO::kSemiJoin,
                      LO::kAntiJoin) &&
                e.children.size() == 2) {
-      consider(1, TryBuildFeedbackNodeForExpr(memo, e, ctx, depth, on_stack,
-                                              /*allow_agg_root=*/false));
+      consider(1, TryBuildFeedbackNodeForExpr(
+                      memo, e, ctx, depth, on_stack, /*allow_agg_root=*/false,
+                      /*is_empty_agg_out=*/nullptr, cache, &sub_hit_cycle));
     }
   }
   pop_guard();
-  return best.has_value()
-             ? std::optional<FeedbackGroupNode>(std::move(best->val))
-             : std::nullopt;
+  std::optional<FeedbackGroupNode> result =
+      best.has_value() ? std::optional<FeedbackGroupNode>(std::move(best->val))
+                       : std::nullopt;
+  if (sub_hit_cycle) {
+    if (hit_cycle_out != nullptr) {
+      *hit_cycle_out = true;
+    }
+  } else if (cache != nullptr) {
+    cache->emplace(cache_key, result);
+  }
+  return result;
 }
 
 std::optional<double> LookupExternalCardinalityOverride(
@@ -6090,7 +6120,8 @@ std::optional<double> LookupExternalCardinalityOverride(
     }
     return std::nullopt;
   }
-  if (ctx.ce_feedback == nullptr || mg.sample_barrier || mg.relations.empty()) {
+  if (ctx.ce_feedback == nullptr || ctx.ce_feedback->Size() == 0 ||
+      mg.sample_barrier || mg.relations.empty()) {
     return std::nullopt;
   }
   const bool base_card = mg.HasBaseCardinality();
@@ -6190,12 +6221,14 @@ std::optional<double> LookupExternalCardinalityOverride(
   if (!ext_exprs.empty()) {
     std::vector<std::pair<feedback::FeedbackKey, double>> ext_hits;
     std::vector<GroupId> on_stack;
+    FeedbackGroupCache cache;
     if (mg.id != kInvalidGroup && mg.id < memo.GroupCount()) {
       on_stack.push_back(memo.FindGroup(mg.id));
     }
     for (const LE* ee : ext_exprs) {
-      auto built = TryBuildFeedbackNodeForExpr(memo, *ee, ctx, 0, &on_stack,
-                                               /*allow_agg_root=*/true);
+      auto built = TryBuildFeedbackNodeForExpr(
+          memo, *ee, ctx, 0, &on_stack, /*allow_agg_root=*/true,
+          /*is_empty_agg_out=*/nullptr, &cache);
       if (!built || !built->node) {
         continue;
       }
@@ -6318,13 +6351,15 @@ std::optional<double> LookupExternalTemplateMultiplier(const Memo& memo,
   if (!ext_exprs.empty()) {
     std::vector<std::pair<feedback::FeedbackKey, double>> ext_hits;
     std::vector<GroupId> on_stack;
+    FeedbackGroupCache cache;
     if (mg.id != kInvalidGroup && mg.id < memo.GroupCount()) {
       on_stack.push_back(memo.FindGroup(mg.id));
     }
     for (const LE* ee : ext_exprs) {
       bool is_empty_agg = false;
-      auto built = TryBuildFeedbackNodeForExpr(
-          memo, *ee, ctx, 0, &on_stack, /*allow_agg_root=*/true, &is_empty_agg);
+      auto built = TryBuildFeedbackNodeForExpr(memo, *ee, ctx, 0, &on_stack,
+                                               /*allow_agg_root=*/true,
+                                               &is_empty_agg, &cache);
       // Ungrouped scalar aggregation without HAVING always yields 1 row.
       if (!built || !built->node || is_empty_agg) {
         continue;
