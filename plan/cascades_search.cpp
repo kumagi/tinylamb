@@ -3334,14 +3334,23 @@ bool AccumulateLogicalProperties(
             StrSet ambiguous_bare;
             const std::string single_rel_low =
                 srels.size() == 1 ? AsciiToLower(srels[0]) : std::string{};
+            // Relations differing only in ASCII case (e.g. {"A", "a"}) must
+            // keep distinct qualifiers.
+            const bool fold_quals =
+                rg::none_of(srels, [&](const std::string& a) {
+                  return rg::any_of(srels, [&](const std::string& b) {
+                    return a != b && IdentifierEquals(a, b);
+                  });
+                });
             const auto record_src = [&](const std::string& s) {
               const auto [qual, bare] = split_col(s);
               if (bare.empty()) {
                 return;
               }
               const std::string low = AsciiToLower(bare);
-              const std::string nqual =
-                  !qual.empty() ? AsciiToLower(qual) : single_rel_low;
+              const std::string nqual = qual.empty() ? single_rel_low
+                                        : fold_quals ? AsciiToLower(qual)
+                                                     : std::string(qual);
               const auto [qit, qins] = src_qual.try_emplace(low, nqual);
               if (!qins && qit->second != nqual) {
                 ambiguous_bare.insert(low);
@@ -3372,14 +3381,20 @@ bool AccumulateLogicalProperties(
               rg::for_each(fd.determinant, record_src);
               rg::for_each(fd.dependent, record_src);
             }
-            // A source relation without a known schema may hide a column that
-            // makes any bare name ambiguous, so nothing can be remapped.
+            // A source relation without a known schema (absent or an empty
+            // placeholder) may hide a column that makes any bare name
+            // ambiguous, so nothing can be remapped. A single source relation
+            // only matters when no consumer schema proves names unique.
             bool unknown_src_schema = false;
-            if (srels.size() > 1) {
+            if (srels.size() > 1 || (cons_sc == nullptr && srels.size() == 1)) {
               for (const std::string& srel : srels) {
                 const auto sit = table_schemas.find(srel);
-                if (sit == table_schemas.end()) {
+                if (sit == table_schemas.end() ||
+                    sit->second.ColumnCount() == 0) {
                   unknown_src_schema = true;
+                  break;
+                }
+                if (srels.size() == 1) {
                   break;
                 }
                 for (size_t ci = 0; ci < sit->second.ColumnCount(); ++ci) {
@@ -3393,8 +3408,10 @@ bool AccumulateLogicalProperties(
             const auto remap_bare =
                 [&](const std::string& s) -> std::optional<std::string> {
               const auto [qual, bare] = split_col(s);
-              (void)qual;
-              if (bare.empty() || unknown_src_schema) {
+              // A bare producer name over several relations does not say which
+              // side's column it is.
+              if (bare.empty() || unknown_src_schema ||
+                  (qual.empty() && srels.size() > 1)) {
                 return std::nullopt;
               }
               const std::string low = AsciiToLower(bare);

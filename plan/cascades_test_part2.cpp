@@ -8680,6 +8680,111 @@ TEST(CascadesTest, CteConsumerRemapFailsClosedOnUnknownSourceSchema) {
   }
 }
 
+TEST(CascadesTest, CteConsumerRemapRejectsEmptySchemasAndBareProducerColumns) {
+  const Schema tsc("t", {Column("id", ValueType::kInt64),
+                         Column("only_t", ValueType::kInt64)});
+  const Schema usc("u", {Column("id", ValueType::kInt64)});
+  const Schema cons_sc("c", {Column("id", ValueType::kInt64),
+                             Column("only_t", ValueType::kInt64),
+                             Column("a", ValueType::kInt64)});
+  const GroupId any_child = 0;
+  LogicalProperties src;
+  src.candidate_keys = {{"t.only_t"}, {"a"}};
+  src.nullable_candidate_keys = {{"a", "t.only_t"}};
+  src.not_null_columns = {"t.only_t", "a"};
+  src.constant_columns = {"t.only_t", "a"};
+  src.equivalence_classes = {{"t.only_t", "a"}};
+  src.functional_dependencies = {
+      FunctionalDependency{.determinant = {"a"}, .dependent = {"t.only_t"}}};
+  const std::vector<std::string> cons_rels{"c"};
+  // `with_schema`: whether the consumer declares its own output schema.
+  const auto derive = [&](std::unordered_map<std::string, Schema> schemas,
+                          const std::vector<std::string>& src_rels,
+                          bool with_schema) {
+    Memo m;
+    m.SetTableSchemas(std::move(schemas));
+    EXPECT_EQ(m.Build({"t"}), any_child);
+    EXPECT_TRUE(m.RegisterAuxRelation("u"));
+    EXPECT_TRUE(m.RegisterAuxRelation("c"));
+    LogicalExpression consumer{.operation = LogicalOperator::kCteConsumer,
+                               .children = {any_child},
+                               .table = "c"};
+    if (with_schema) {
+      consumer.output_schema = cons_sc;
+    }
+    return DeriveNodeLogicalProperties(
+        m, cons_rels, Expression{}, consumer,
+        {LogicalChildView{.props = &src, .relations = &src_rels}});
+  };
+  const auto expect_nothing = [](const LogicalProperties& p,
+                                 const char* label) {
+    EXPECT_TRUE(p.not_null_columns.empty()) << label;
+    EXPECT_TRUE(p.constant_columns.empty()) << label;
+    EXPECT_TRUE(p.candidate_keys.empty()) << label;
+    EXPECT_TRUE(p.nullable_candidate_keys.empty()) << label;
+    EXPECT_TRUE(p.equivalence_classes.empty()) << label;
+    EXPECT_TRUE(p.functional_dependencies.empty()) << label;
+  };
+
+  // An empty Schema() placeholder is as unknown as a missing entry.
+  expect_nothing(derive({{"t", tsc}, {"u", Schema()}}, {"t", "u"}, true),
+                 "multi/empty");
+  expect_nothing(derive({{"t", tsc}}, {"t", "u"}, true), "multi/missing");
+  expect_nothing(derive({{"t", Schema()}}, {"t"}, false), "single/empty");
+  expect_nothing(derive({{"u", usc}}, {"t"}, false), "single/missing");
+
+  // Several relations: `t.only_t` is unambiguous, the bare `a` is not.
+  const LogicalProperties multi =
+      derive({{"t", tsc}, {"u", usc}}, {"t", "u"}, true);
+  EXPECT_TRUE(multi.IsNotNull("c.only_t"));
+  EXPECT_TRUE(multi.IsConstant("c.only_t"));
+  EXPECT_FALSE(multi.IsNotNull("c.a"));
+  EXPECT_FALSE(multi.IsConstant("c.a"));
+  EXPECT_EQ(multi.candidate_keys,
+            (std::vector<std::unordered_set<std::string>>{{"c.only_t"}}));
+  EXPECT_TRUE(multi.nullable_candidate_keys.empty());
+  EXPECT_TRUE(multi.equivalence_classes.empty());
+  EXPECT_TRUE(multi.functional_dependencies.empty());
+
+  // A single known source keeps remapping both spellings.
+  for (const bool with_schema : {true, false}) {
+    const LogicalProperties single = derive({{"t", tsc}}, {"t"}, with_schema);
+    EXPECT_TRUE(single.IsNotNull("c.only_t")) << with_schema;
+    EXPECT_TRUE(single.IsConstant("c.a")) << with_schema;
+    EXPECT_EQ(single.candidate_keys.size(), 2U) << with_schema;
+    EXPECT_TRUE(single.AreEqual("c.only_t", "c.a")) << with_schema;
+  }
+}
+
+TEST(CascadesTest, CteConsumerRemapDistinguishesCaseVariantRelations) {
+  const Schema upper_sc("A", {Column("id", ValueType::kInt64),
+                              Column("only_upper", ValueType::kInt64)});
+  const Schema lower_sc("a", {Column("id", ValueType::kInt64)});
+  const Schema cons_sc("c", {Column("id", ValueType::kInt64),
+                             Column("only_upper", ValueType::kInt64)});
+  Memo m;
+  m.SetTableSchemas({{"A", upper_sc}, {"a", lower_sc}});
+  const GroupId child = m.Build({"A"});
+  ASSERT_TRUE(m.RegisterAuxRelation("c"));
+  LogicalProperties src;
+  src.not_null_columns = {"A.id", "A.only_upper"};
+  src.candidate_keys = {{"A.id"}};
+  const std::vector<std::string> src_rels{"A", "a"};
+  const std::vector<std::string> cons_rels{"c"};
+
+  const LogicalProperties p = DeriveNodeLogicalProperties(
+      m, cons_rels, Expression{},
+      LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                        .children = {child},
+                        .table = "c",
+                        .output_schema = cons_sc},
+      {LogicalChildView{.props = &src, .relations = &src_rels}});
+
+  EXPECT_FALSE(p.IsNotNull("c.id"));
+  EXPECT_TRUE(p.candidate_keys.empty());
+  EXPECT_TRUE(p.IsNotNull("c.only_upper"));
+}
+
 TEST(CascadesTest, OuterJoinBindsEqAndKeyToSideFdsFailClosed) {
   Column l_b("b", ValueType::kInt64);
   l_b.SetBool(true);
