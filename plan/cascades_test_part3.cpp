@@ -6594,4 +6594,486 @@ TEST(CascadesTest, ExtractCdcJoinBlockReordersSingleJoinAndPreservesSemantics) {
   }
 }
 
+TEST(CascadesTest, UniqueSemiToInnerRespectsCandidateKeysAndGuards) {
+  auto bool_col = [](const char* name) {
+    Column c(name, ValueType::kInt64);
+    c.SetBool(true);
+    return c;
+  };
+  auto uint_col = [](const char* name) {
+    Column c(name, ValueType::kInt64);
+    c.SetUnsigned(true);
+    return c;
+  };
+  auto ci_col = [](const char* name) {
+    Column c(name, ValueType::kVarChar);
+    c.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    return c;
+  };
+
+  // 1. GROUP BY k on non-unique t fires for both `=` and `IS NOT DISTINCT FROM`
+  // (at most 1 NULL row in GROUP BY output).
+  for (const BinaryOperation op :
+       {BinaryOperation::kEquals, BinaryOperation::kIsNotDistinctFrom}) {
+    Memo m;
+    (void)m.Build({"o", "t"});
+    m.SetTableSchemas({{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+                       {"t", Schema("t", {Column("k", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId agg = m.EnsureDerivedGroup({"t"}, "t_grp");
+    ASSERT_TRUE(m.AddExpression(
+        agg, LogicalExpression{
+                 .operation = LogicalOperator::kAggregation,
+                 .children = {gt},
+                 .target_list = {NamedExpression(
+                     "k", ColumnValueExp(ColumnName("t", "k")))},
+                 .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+    const GroupId semi = m.EnsureDerivedGroup({"o", "t"}, "semi_grp");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {go, agg},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("o", "x")), op,
+                                    ColumnValueExp(ColumnName("t", "k")))}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"))
+        << "op=" << static_cast<int>(op);
+  }
+
+  // 2. Multi-table GROUP BY a.k (rr.size() == 2) fires when matched on a.k.
+  {
+    Memo m;
+    const Expression j_ab = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "id")));
+    (void)m.Build({"a", "b", "o"}, {{j_ab, {"a", "b"}}});
+    m.SetTableSchemas({{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+                       {"a", Schema("a", {Column("id", ValueType::kInt64),
+                                          Column("k", ValueType::kInt64)})},
+                       {"b", Schema("b", {Column("id", ValueType::kInt64)})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gab = m.EnsureGroup({"a", "b"});
+    const GroupId agg = m.EnsureDerivedGroup({"a", "b"}, "ab_grp");
+    ASSERT_TRUE(m.AddExpression(
+        agg, LogicalExpression{
+                 .operation = LogicalOperator::kAggregation,
+                 .children = {gab},
+                 .target_list = {NamedExpression(
+                     "k", ColumnValueExp(ColumnName("a", "k")))},
+                 .grouping_sets = {ColumnValueExp(ColumnName("a", "k"))}}));
+    const GroupId semi = m.EnsureDerivedGroup({"a", "b", "o"}, "semi_ab_grp");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {go, agg},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("o", "x")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("a", "k")))}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+
+  // 3. Composite GROUP BY requires all grouping keys; COUNT(*) is NOT a key
+  // when grouped, and keyless COUNT(*) fires only on matching INT64 (not BOOL).
+  {
+    Memo m;
+    (void)m.Build({"o", "t"});
+    m.SetTableSchemas(
+        {{"o", Schema("o", {Column("x", ValueType::kInt64),
+                            Column("y", ValueType::kInt64), bool_col("b")})},
+         {"t", Schema("t", {Column("k1", ValueType::kInt64),
+                            Column("k2", ValueType::kInt64)})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId agg = m.EnsureDerivedGroup({"t"}, "t_grp2");
+    ASSERT_TRUE(m.AddExpression(
+        agg,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gt},
+            .target_list = {
+                NamedExpression("k1", ColumnValueExp(ColumnName("t", "k1"))),
+                NamedExpression("k2", ColumnValueExp(ColumnName("t", "k2"))),
+                NamedExpression(
+                    "cnt", AggregateExpressionExp(
+                               AggregationType::kCount,
+                               ConstantValueExp(Value(int64_t{1})), false))},
+            .output_schema = Schema("", {Column("k1", ValueType::kInt64),
+                                         Column("k2", ValueType::kInt64),
+                                         Column("cnt", ValueType::kInt64)}),
+            .grouping_sets = {ColumnValueExp(ColumnName("t", "k1")),
+                              ColumnValueExp(ColumnName("t", "k2"))}}));
+    const GroupId semi_partial =
+        m.EnsureDerivedGroup({"o", "t"}, "semi_partial");
+    ASSERT_TRUE(m.AddExpression(
+        semi_partial,
+        LogicalExpression{
+            .operation = LogicalOperator::kSemiJoin,
+            .children = {go, agg},
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("o", "x")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("t", "k1")))}));
+    const GroupId semi_cnt = m.EnsureDerivedGroup({"o", "t"}, "semi_cnt");
+    ASSERT_TRUE(m.AddExpression(
+        semi_cnt,
+        LogicalExpression{
+            .operation = LogicalOperator::kSemiJoin,
+            .children = {go, agg},
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("o", "x")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("", "cnt")))}));
+    const GroupId semi_full = m.EnsureDerivedGroup({"o", "t"}, "semi_full");
+    ASSERT_TRUE(m.AddExpression(
+        semi_full,
+        LogicalExpression{
+            .operation = LogicalOperator::kSemiJoin,
+            .children = {go, agg},
+            .predicate = BinaryExpressionExp(
+                BinaryExpressionExp(ColumnValueExp(ColumnName("o", "x")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("t", "k1"))),
+                BinaryOperation::kAnd,
+                BinaryExpressionExp(ColumnValueExp(ColumnName("o", "y")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("t", "k2"))))}));
+    const GroupId scalar_agg = m.EnsureDerivedGroup({"t"}, "t_cnt_only");
+    ASSERT_TRUE(m.AddExpression(
+        scalar_agg,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gt},
+            .target_list = {NamedExpression(
+                "cnt", AggregateExpressionExp(
+                           AggregationType::kCount,
+                           ConstantValueExp(Value(int64_t{1})), false))},
+            .output_schema = Schema("", {Column("cnt", ValueType::kInt64)})}));
+    const GroupId semi_scalar_ok =
+        m.EnsureDerivedGroup({"o", "t"}, "semi_scalar_ok");
+    ASSERT_TRUE(m.AddExpression(
+        semi_scalar_ok,
+        LogicalExpression{
+            .operation = LogicalOperator::kSemiJoin,
+            .children = {go, scalar_agg},
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("o", "x")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("", "cnt")))}));
+    const GroupId semi_scalar_bool =
+        m.EnsureDerivedGroup({"o", "t"}, "semi_scalar_bool");
+    ASSERT_TRUE(m.AddExpression(
+        semi_scalar_bool,
+        LogicalExpression{
+            .operation = LogicalOperator::kSemiJoin,
+            .children = {go, scalar_agg},
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("o", "b")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("", "cnt")))}));
+
+    SearchEngine s_partial(m, RuleSet::Default());
+    s_partial.ExploreForTest(semi_partial);
+    EXPECT_FALSE(s_partial.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    SearchEngine s_cnt(m, RuleSet::Default());
+    s_cnt.ExploreForTest(semi_cnt);
+    EXPECT_FALSE(s_cnt.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    SearchEngine s_full(m, RuleSet::Default());
+    s_full.ExploreForTest(semi_full);
+    EXPECT_TRUE(s_full.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    SearchEngine s_scalar_ok(m, RuleSet::Default());
+    s_scalar_ok.ExploreForTest(semi_scalar_ok);
+    EXPECT_TRUE(
+        s_scalar_ok.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    SearchEngine s_scalar_bool(std::move(m), RuleSet::Default());
+    s_scalar_bool.ExploreForTest(semi_scalar_bool);
+    EXPECT_FALSE(
+        s_scalar_bool.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+
+  // 4. Nullable UNIQUE rejects IS NOT DISTINCT FROM (multiple NULLs allowed).
+  {
+    Memo m;
+    (void)m.Build({"o", "t"});
+    m.SetTableSchemas(
+        {{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+         {"t", Schema("t", {Column("k", ValueType::kInt64,
+                                   Constraint(Constraint::kUnique))})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId semi_ns = m.EnsureDerivedGroup({"o", "t"}, "semi_nullsafe");
+    ASSERT_TRUE(m.AddExpression(
+        semi_ns, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                   .children = {go, gt},
+                                   .predicate = BinaryExpressionExp(
+                                       ColumnValueExp(ColumnName("o", "x")),
+                                       BinaryOperation::kIsNotDistinctFrom,
+                                       ColumnValueExp(ColumnName("t", "k")))}));
+    const GroupId semi_eq = m.EnsureDerivedGroup({"o", "t"}, "semi_eq");
+    ASSERT_TRUE(m.AddExpression(
+        semi_eq, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                   .children = {go, gt},
+                                   .predicate = BinaryExpressionExp(
+                                       ColumnValueExp(ColumnName("o", "x")),
+                                       BinaryOperation::kEquals,
+                                       ColumnValueExp(ColumnName("t", "k")))}));
+
+    SearchEngine s_ns(m, RuleSet::Default());
+    s_ns.ExploreForTest(semi_ns);
+    EXPECT_FALSE(s_ns.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    SearchEngine s_eq(std::move(m), RuleSet::Default());
+    s_eq.ExploreForTest(semi_eq);
+    EXPECT_TRUE(s_eq.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+
+  // 5. Negative type/collation cases on GROUP BY k (und:ci, UINT64, DOUBLE,
+  // BOOL) and plain non-unique scan must NOT fire.
+  auto check_grp_rejected = [](Column lcol, Column rcol, bool with_group_by) {
+    Memo m;
+    (void)m.Build({"o", "t"});
+    m.SetTableSchemas({{"o", Schema("o", {lcol})}, {"t", Schema("t", {rcol})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    GroupId rhs = gt;
+    if (with_group_by) {
+      rhs = m.EnsureDerivedGroup({"t"}, "t_grp");
+      ASSERT_TRUE(m.AddExpression(
+          rhs, LogicalExpression{
+                   .operation = LogicalOperator::kAggregation,
+                   .children = {gt},
+                   .target_list = {NamedExpression(
+                       "k", ColumnValueExp(ColumnName("t", "k")))},
+                   .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+    }
+    const GroupId semi = m.EnsureDerivedGroup({"o", "t"}, "semi_neg");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {go, rhs},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("o", "x")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("t", "k")))}));
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  };
+  check_grp_rejected(ci_col("x"), ci_col("k"), true);
+  check_grp_rejected(ci_col("x"), Column("k", ValueType::kVarChar), true);
+  check_grp_rejected(uint_col("x"), Column("k", ValueType::kInt64), true);
+  check_grp_rejected(Column("x", ValueType::kDouble),
+                     Column("k", ValueType::kInt64), true);
+  check_grp_rejected(bool_col("x"), Column("k", ValueType::kInt64), true);
+  check_grp_rejected(Column("x", ValueType::kInt64),
+                     Column("k", ValueType::kInt64), false);
+
+  // 6. Shadowed base column via COUNT(*) AS k (no output_schema) and
+  // idempotent_agg_semi: tag must NOT fire.
+  {
+    Memo m;
+    (void)m.Build({"o", "t"});
+    m.SetTableSchemas(
+        {{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+         {"t", Schema("t", {Column("k", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("v", ValueType::kInt64)})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId agg = m.EnsureDerivedGroup({"t"}, "t_shadow");
+    ASSERT_TRUE(m.AddExpression(
+        agg, LogicalExpression{
+                 .operation = LogicalOperator::kAggregation,
+                 .children = {gt},
+                 .target_list = {
+                     NamedExpression("v", ColumnValueExp(ColumnName("t", "v"))),
+                     NamedExpression(
+                         "k", AggregateExpressionExp(
+                                  AggregationType::kCount,
+                                  ConstantValueExp(Value(int64_t{1})), false))},
+                 .grouping_sets = {ColumnValueExp(ColumnName("t", "v"))}}));
+    const GroupId semi_shadow = m.EnsureDerivedGroup({"o", "t"}, "semi_shadow");
+    ASSERT_TRUE(m.AddExpression(
+        semi_shadow,
+        LogicalExpression{
+            .operation = LogicalOperator::kSemiJoin,
+            .children = {go, agg},
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("o", "x")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("", "k")))}));
+    const GroupId semi_idem =
+        m.EnsureDerivedGroup({"o", "t"}, "idempotent_agg_semi:0_1");
+    ASSERT_TRUE(m.AddExpression(
+        semi_idem,
+        LogicalExpression{
+            .operation = LogicalOperator::kSemiJoin,
+            .children = {go, gt},
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("o", "x")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("t", "k")))}));
+
+    SearchEngine s_shadow(m, RuleSet::Default());
+    s_shadow.ExploreForTest(semi_shadow);
+    EXPECT_FALSE(s_shadow.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    SearchEngine s_idem(std::move(m), RuleSet::Default());
+    s_idem.ExploreForTest(semi_idem);
+    EXPECT_FALSE(s_idem.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+
+  // 7. Reuses canonical untagged inner-join group when predicate matches stored
+  // join condition, and enables DPhyp enumeration on 3-table (o JOIN l) JOIN
+  // agg_t when predicate is not stored.
+  {
+    Memo m;
+    const Expression eq_ot = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("o", "x")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("t", "k")));
+    (void)m.Build({"o", "t"}, {{eq_ot, {"o", "t"}}});
+    m.SetTableSchemas(
+        {{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+         {"t", Schema("t", {Column("k", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId base_ot = m.EnsureGroup({"o", "t"});
+    const GroupId semi = m.EnsureDerivedGroup({"o", "t"}, "semi_canon");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {go, gt},
+                                .predicate = eq_ot}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    const Memo& out = search.GetMemo();
+
+    const bool reused_base = std::ranges::any_of(
+        out.Get(semi).expressions, [&](const LogicalExpression& ex) {
+          return ex.operation == LogicalOperator::kProjection &&
+                 ex.children.size() == 1 &&
+                 out.FindGroup(ex.children[0]) == out.FindGroup(base_ot) &&
+                 out.Get(ex.children[0]).tag.empty();
+        });
+    EXPECT_TRUE(reused_base);
+  }
+  {
+    Memo m;
+    const Expression j_ol = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("o", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("l", "oid")));
+    (void)m.Build({"l", "o", "t"}, {{j_ol, {"l", "o"}}});
+    m.SetTableSchemas({{"o", Schema("o", {Column("id", ValueType::kInt64),
+                                          Column("x", ValueType::kInt64)})},
+                       {"l", Schema("l", {Column("oid", ValueType::kInt64)})},
+                       {"t", Schema("t", {Column("k", ValueType::kInt64)})}});
+    const GroupId gol = m.EnsureGroup({"l", "o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId agg = m.EnsureDerivedGroup({"t"}, "t_grp");
+    ASSERT_TRUE(m.AddExpression(
+        agg, LogicalExpression{
+                 .operation = LogicalOperator::kAggregation,
+                 .children = {gt},
+                 .target_list = {NamedExpression(
+                     "k", ColumnValueExp(ColumnName("t", "k")))},
+                 .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+    const GroupId semi = m.EnsureDerivedGroup({"l", "o", "t"}, "semi_3t");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {gol, agg},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("o", "x")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("t", "k")))}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    const Memo& out = search.GetMemo();
+
+    bool saw_reordered_ot = false;
+    for (const LogicalExpression& pe : out.Get(semi).expressions) {
+      if (pe.operation != LogicalOperator::kProjection ||
+          pe.children.size() != 1) {
+        continue;
+      }
+      for (const LogicalExpression& je : out.Get(pe.children[0]).expressions) {
+        if (je.operation == LogicalOperator::kJoin && je.join_type == 0 &&
+            je.children.size() == 2) {
+          const auto& lr = out.Get(je.children[0]).relations;
+          const auto& rr = out.Get(je.children[1]).relations;
+          const std::vector<std::string> ot{"o", "t"};
+          if (lr == ot || rr == ot) {
+            saw_reordered_ot = true;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(saw_reordered_ot);
+  }
+
+  // 8. End-to-end SQL check for IN (SELECT k FROM t GROUP BY k).
+  if (GoogleSqlFrontend::Available()) {
+    auto db_or = Database::Create("semi_ck_e2e_" + RandomString());
+    ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus().GetMessage();
+    auto db = db_or.MoveValue();
+    SqlEngine engine(*db);
+    auto run_sql = [&](TransactionContext& ctx, const std::string& sql) {
+      auto prep = engine.Prepare(ctx, sql);
+      if (!prep.HasValue() && engine.LastError().empty()) {
+        prep = engine.Prepare(ctx, sql);
+      }
+      EXPECT_TRUE(prep.HasValue()) << sql << ": " << engine.LastError();
+      std::vector<Row> rows;
+      if (!prep.HasValue()) {
+        return rows;
+      }
+      Row row;
+      while (prep.Value()->Next(&row, nullptr)) {
+        rows.push_back(row);
+        row = Row();
+      }
+      EXPECT_EQ(prep.Value()->GetStatus(), Status::kSuccess) << sql;
+      return rows;
+    };
+    {
+      TransactionContext setup = db->BeginContext();
+      (void)run_sql(setup, "CREATE TABLE sc_o (x INT64)");
+      (void)run_sql(setup, "CREATE TABLE sc_t (k INT64, v INT64)");
+      (void)run_sql(setup, "INSERT INTO sc_o VALUES (1), (1), (2), (NULL)");
+      (void)run_sql(setup,
+                    "INSERT INTO sc_t VALUES (1, 10), (1, 20), (3, 30), "
+                    "(NULL, 40), (NULL, 50)");
+      ASSERT_SUCCESS(setup.txn_.PreCommit());
+    }
+    {
+      TransactionContext tx = db->BeginContext();
+      const std::string sql =
+          "SELECT o.x FROM sc_o o "
+          "WHERE o.x IN (SELECT t.k FROM sc_t t GROUP BY t.k) ORDER BY o.x";
+      const std::vector<Row> rows = run_sql(tx, sql);
+      ASSERT_EQ(rows.size(), 2U);
+      EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+      EXPECT_EQ(rows[1][0], Value(int64_t{1}));
+
+      const std::vector<Row> cnt_rows =
+          run_sql(tx,
+                  "SELECT o.x FROM sc_o o "
+                  "WHERE o.x IN (SELECT COUNT(*) FROM sc_t t GROUP BY t.k) "
+                  "ORDER BY o.x");
+      ASSERT_EQ(cnt_rows.size(), 3U);
+      EXPECT_EQ(cnt_rows[0][0], Value(int64_t{1}));
+      EXPECT_EQ(cnt_rows[1][0], Value(int64_t{1}));
+      EXPECT_EQ(cnt_rows[2][0], Value(int64_t{2}));
+      ASSERT_SUCCESS(tx.Abort());
+    }
+    db->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb::cascades

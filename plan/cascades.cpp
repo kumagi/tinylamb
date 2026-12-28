@@ -8399,10 +8399,165 @@ bool GroupPreservesSingleTableUniqueness(  // NOLINT(misc-no-recursion)
   return false;
 }
 
-bool HasUniqueRightKeyEquality(const Memo& memo, const Expr& pred,
+const Column* ResolveGroupOutputColumn(  // NOLINT(misc-no-recursion)
+    const Memo& m, GroupId g, const Col& rc, int depth = 0) {
+  if (depth > 8 || g == kInvalidGroup || g >= m.GroupCount() ||
+      rc.name.empty()) {
+    return nullptr;
+  }
+  const GroupId canon = m.FindGroup(g);
+  const Group& grp = m.Get(canon);
+  const bool single_rel = grp.relations.size() == 1;
+  const auto lookup_in_schema = [&](const Schema& sc) -> const Column* {
+    if (!rc.schema.empty()) {
+      if (const int off = sc.Offset(rc); off >= 0) {
+        return &sc.GetColumn(static_cast<size_t>(off));
+      }
+      if (!single_rel || grp.relations[0] != rc.schema) {
+        return nullptr;
+      }
+    }
+    const Column* hit = nullptr;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      const Column& c = sc.GetColumn(i);
+      if (!rc.schema.empty() && !c.Name().schema.empty() &&
+          c.Name().schema != rc.schema) {
+        continue;
+      }
+      if (IdentifierEquals(c.Name().name, rc.name)) {
+        if (hit != nullptr) {
+          return nullptr;
+        }
+        hit = &c;
+      }
+    }
+    return hit;
+  };
+  for (const LE& ex : grp.expressions) {
+    if (ex.output_schema.ColumnCount() > 0) {
+      // An explicit output_schema defines the group's output columns; do not
+      // fall through to a shadowed base-table column when `rc` is absent.
+      return lookup_in_schema(ex.output_schema);
+    }
+  }
+  for (const LE& ex : grp.expressions) {
+    if (!OneOf(ex.operation, LO::kProjection, LO::kAggregation)) {
+      continue;
+    }
+    if (!ex.target_list.empty()) {
+      const NE* exact = nullptr;
+      const NE* by_name = nullptr;
+      bool ambiguous = false;
+      for (const NE& ne : ex.target_list) {
+        const bool same_out_name =
+            ne.name.empty() || IdentifierEquals(ne.name, rc.name);
+        if (!rc.schema.empty() && same_out_name && IsCol(ne.expression) &&
+            ColOf(ne.expression) == rc) {
+          exact = &ne;
+          break;
+        }
+        const bool name_match =
+            !ne.name.empty()
+                ? IdentifierEquals(ne.name, rc.name)
+                : (IsCol(ne.expression) &&
+                   IdentifierEquals(ColOf(ne.expression).name, rc.name) &&
+                   (rc.schema.empty() || ColOf(ne.expression).schema.empty() ||
+                    ColOf(ne.expression).schema == rc.schema));
+        if (name_match) {
+          if (by_name != nullptr) {
+            ambiguous = true;
+          }
+          by_name = &ne;
+        }
+      }
+      const NE* chosen =
+          exact != nullptr ? exact : (ambiguous ? nullptr : by_name);
+      if (chosen != nullptr) {
+        if (!IsCol(chosen->expression) || ex.children.size() != 1) {
+          return nullptr;
+        }
+        const GroupId child = m.FindGroup(ex.children[0]);
+        return child != canon
+                   ? ResolveGroupOutputColumn(
+                         m, child, ColOf(chosen->expression), depth + 1)
+                   : nullptr;
+      }
+    } else if (ex.operation == LO::kAggregation && ex.children.size() == 1) {
+      for (const Expr& gs : ex.grouping_sets) {
+        if (!IsCol(gs)) {
+          continue;
+        }
+        const Col& gc = ColOf(gs);
+        if (IdentifierEquals(gc.name, rc.name) &&
+            (rc.schema.empty() || gc.schema.empty() ||
+             gc.schema == rc.schema)) {
+          const GroupId child = m.FindGroup(ex.children[0]);
+          return child != canon
+                     ? ResolveGroupOutputColumn(m, child, gc, depth + 1)
+                     : nullptr;
+        }
+      }
+    }
+    return nullptr;
+  }
+  for (const LE& ex : grp.expressions) {
+    if (ex.operation == LO::kScan) {
+      if (rc.schema.empty() || rc.schema == ex.table) {
+        if (const Column* hit = FindCol(m, ex.table, rc.name)) {
+          return hit;
+        }
+      }
+      continue;
+    }
+    if (OneOf(ex.operation, LO::kSelection, LO::kSort, LO::kLimit, LO::kTopN,
+              LO::kDistinct, LO::kWindow) &&
+        ex.children.size() == 1) {
+      const GroupId child = m.FindGroup(ex.children[0]);
+      if (child != canon) {
+        if (const Column* hit =
+                ResolveGroupOutputColumn(m, child, rc, depth + 1)) {
+          return hit;
+        }
+      }
+      continue;
+    }
+    if (OneOf(ex.operation, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin) &&
+        ex.children.size() == 2 && !rc.schema.empty() &&
+        Has(grp.relations, rc.schema)) {
+      const bool mark_join =
+          ex.operation == LO::kJoin &&
+          ex.join_type == static_cast<uint8_t>(JoinKind::kMark);
+      const size_t limit = mark_join ? 1U : 2U;
+      for (size_t i = 0; i < limit; ++i) {
+        const GroupId ch = m.FindGroup(ex.children[i]);
+        if (ch != canon && Has(m.Get(ch).relations, rc.schema)) {
+          if (const Column* hit =
+                  ResolveGroupOutputColumn(m, ch, rc, depth + 1)) {
+            return hit;
+          }
+        }
+      }
+      continue;
+    }
+    if (OneOf(ex.operation, LO::kSemiJoin, LO::kAntiJoin) &&
+        ex.children.size() == 2) {
+      const GroupId ch = m.FindGroup(ex.children[0]);
+      if (ch != canon) {
+        if (const Column* hit =
+                ResolveGroupOutputColumn(m, ch, rc, depth + 1)) {
+          return hit;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool HasUniqueRightKeyEquality(const Memo& memo, GroupId r, const Expr& pred,
                                const StrVec& lr, const Schema& ls,
-                               const std::string& rrel) {
-  if (!pred || lr.empty() || rrel.empty()) {
+                               const StrVec& rr,
+                               bool single_table_unique_preserved) {
+  if (!pred || lr.empty() || rr.empty()) {
     return false;
   }
   const auto cs = SplitConjuncts(pred);
@@ -8412,58 +8567,127 @@ bool HasUniqueRightKeyEquality(const Memo& memo, const Expr& pred,
   if (cs.size() > 1 && !SafePlannerExpression(memo, pred)) {
     return false;
   }
-  std::vector<std::string> matched_rcols;
+  const auto side_of = [&](const Col& c) -> int {
+    if (!c.schema.empty()) {
+      const bool in_l = Has(lr, c.schema);
+      const bool in_r = Has(rr, c.schema);
+      if (in_l && !in_r) {
+        return 1;
+      }
+      if (in_r && !in_l) {
+        return 2;
+      }
+      return 0;
+    }
+    // Attribute bare right-side aliases (e.g. from GROUP BY / Projection) only
+    // when they cannot collide with any left-side column name.
+    if (LookupSchemaCol(ls, c.name) != nullptr) {
+      return 0;
+    }
+    for (const std::string& lrel : lr) {
+      if (FindCol(memo, lrel, c.name) != nullptr) {
+        return 0;
+      }
+    }
+    return ResolveGroupOutputColumn(memo, r, c) != nullptr ? 2 : 0;
+  };
+  const auto cols_compat = [](const Column& oc, const Column& uc) {
+    if (OneOf(uc.Type(), VT::kNull, VT::kArray, VT::kStruct) || uc.IsVector() ||
+        oc.IsVector()) {
+      return false;
+    }
+    if (CollationOf(uc.GetCollation()) == Collation::kCaseInsensitive ||
+        CollationOf(oc.GetCollation()) == Collation::kCaseInsensitive) {
+      return false;
+    }
+    return uc.Type() == oc.Type() && uc.IsUnsigned() == oc.IsUnsigned() &&
+           uc.IsBool() == oc.IsBool() &&
+           uc.GetDeclaredNumericKind() == oc.GetDeclaredNumericKind() &&
+           uc.GetCollation() == oc.GetCollation();
+  };
+  std::vector<std::string> matched_eq_rnames;
+  std::unordered_set<std::string> matched_eq_rcols;
+  std::unordered_set<std::string> matched_all_rcols;
   for (const Expr& c : cs) {
-    const auto eq = MatchColEq(c);
-    if (!eq) {
+    if (!c || c->Type() != TT::kBinaryExp) {
       continue;
     }
-    const auto& [c1, c2] = *eq;
+    const auto& bin = c->AsBinaryExpression();
+    if (!OneOf(bin.Op(), BO::kEquals, BO::kIsNotDistinctFrom) ||
+        !IsCol(bin.Left()) || !IsCol(bin.Right())) {
+      continue;
+    }
+    const bool null_safe = bin.Op() == BO::kIsNotDistinctFrom;
+    const Col& c1 = ColOf(bin.Left());
+    const Col& c2 = ColOf(bin.Right());
+    const int s1 = side_of(c1);
+    const int s2 = side_of(c2);
     Col lc;
     Col rc;
-    if (Has(lr, c1.schema) && c2.schema == rrel) {
+    if (s1 == 1 && s2 == 2) {
       lc = c1;
       rc = c2;
-    } else if (Has(lr, c2.schema) && c1.schema == rrel) {
+    } else if (s1 == 2 && s2 == 1) {
       lc = c2;
       rc = c1;
     } else {
       continue;
     }
-    const Column* uc = FindCol(memo, rrel, rc.name);
-    if (uc == nullptr ||
-        CollationOf(uc->GetCollation()) == Collation::kCaseInsensitive) {
+    const Column* uc = ResolveGroupOutputColumn(memo, r, rc);
+    if (uc == nullptr) {
       continue;
     }
     const Column* oc = nullptr;
     if (const int off = ls.Offset(lc); off >= 0) {
       oc = &ls.GetColumn(static_cast<size_t>(off));
-    } else {
+    } else if (!lc.schema.empty()) {
       oc = FindCol(memo, lc.schema, lc.name);
     }
-    if (oc == nullptr || uc->Type() != oc->Type() ||
-        uc->IsUnsigned() != oc->IsUnsigned() ||
-        uc->GetCollation() != oc->GetCollation() ||
-        CollationOf(oc->GetCollation()) == Collation::kCaseInsensitive) {
+    if (oc == nullptr || !cols_compat(*oc, *uc)) {
       continue;
     }
-    if (uc->GetConstraint().IsUnique()) {
+    if (single_table_unique_preserved && uc->GetConstraint().IsUnique() &&
+        (!null_safe || uc->GetConstraint().ctype == Constraint::kPrimaryKey ||
+         uc->IsNotNull())) {
       return true;
     }
-    matched_rcols.push_back(rc.name);
+    const auto insert_key = [&](std::unordered_set<std::string>& dst) {
+      dst.insert(rc.ToString());
+      if (!uc->Name().name.empty() &&
+          IdentifierEquals(rc.name, uc->Name().name)) {
+        dst.insert(rc.schema.empty() ? uc->Name().name
+                                     : (rc.schema + "." + uc->Name().name));
+      }
+    };
+    insert_key(matched_all_rcols);
+    if (!null_safe) {
+      matched_eq_rnames.push_back(rc.name);
+      insert_key(matched_eq_rcols);
+    }
   }
-  if (matched_rcols.empty()) {
+  if (matched_all_rcols.empty()) {
     return false;
   }
-  const auto& uks = memo.GetTableUniqueKeys();
-  if (const auto it = uks.find(rrel); it != uks.end()) {
-    for (const std::vector<std::string>& key_cols : it->second) {
-      if (!key_cols.empty() && rg::all_of(key_cols, [&](const std::string& kc) {
-            return rg::any_of(matched_rcols, [&](const std::string& mc) {
-              return IdentifierEquals(kc, mc);
-            });
-          })) {
-        return true;
+  const LogicalProperties& rlp = memo.Get(r).logical_properties;
+  if (!matched_eq_rcols.empty() &&
+      rlp.IsUniqueOn(matched_eq_rcols, /*null_rejecting=*/true)) {
+    return true;
+  }
+  if (rlp.IsUniqueOn(matched_all_rcols, /*null_rejecting=*/false)) {
+    return true;
+  }
+  if (single_table_unique_preserved && !matched_eq_rnames.empty()) {
+    const auto& uks = memo.GetTableUniqueKeys();
+    if (const auto it = uks.find(rr[0]); it != uks.end()) {
+      for (const std::vector<std::string>& key_cols : it->second) {
+        if (!key_cols.empty() &&
+            rg::all_of(key_cols, [&](const std::string& kc) {
+              return rg::any_of(matched_eq_rnames, [&](const std::string& mc) {
+                return IdentifierEquals(kc, mc);
+              });
+            })) {
+          return true;
+        }
       }
     }
   }
@@ -8515,17 +8739,32 @@ const RuleSet& RuleSet::Default() {
             {LO::kIntersect, LO::kExcept});
     add("unique_semi_to_inner", SemiJoin(Any("left"), Any("right")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
-          if (e.operation != LO::kSemiJoin || e.children.size() != 2 ||
-              !e.predicate) {
+          if (e.operation != LO::kSemiJoin || e.join_type != 0 ||
+              e.mark_null_aware || !e.correlated_columns.empty() ||
+              e.demand_guard.has_value() || e.children.size() != 2 ||
+              !e.predicate || !*e.predicate ||
+              m.Get(g).tag.starts_with("idempotent_agg_semi:")) {
             return;
           }
-          const GroupId l = b.at("left"), r = b.at("right");
+          const GroupId l = m.FindGroup(b.at("left"));
+          GroupId r = m.FindGroup(b.at("right"));
+          m.EnsureLogicalProperties(r);
+          r = m.FindGroup(r);
           const StrVec lr = m.Get(l).relations;
           const StrVec rr = m.Get(r).relations;
           const StrVec grels = m.Get(g).relations;
-          if (lr.empty() || rr.size() != 1 || !RelsDisjoint(lr, rr) ||
-              UnionRels(lr, rr) != grels ||
-              !GroupPreservesSingleTableUniqueness(m, r, rr[0])) {
+          if (lr.empty() || rr.empty() || !RelsDisjoint(lr, rr) ||
+              UnionRels(lr, rr) != grels) {
+            return;
+          }
+          const bool single_table_unique_preserved =
+              rr.size() == 1 &&
+              GroupPreservesSingleTableUniqueness(m, r, rr[0]);
+          const LogicalProperties& rlp = m.Get(r).logical_properties;
+          const bool has_lp_uniqueness = rlp.max_1_row || rlp.is_empty ||
+                                         !rlp.candidate_keys.empty() ||
+                                         !rlp.nullable_candidate_keys.empty();
+          if (!single_table_unique_preserved && !has_lp_uniqueness) {
             return;
           }
           Schema ls = ResolveGroupSchema(m, l);
@@ -8566,7 +8805,8 @@ const RuleSet& RuleSet::Default() {
             }
           }
           if (ls.ColumnCount() == 0 ||
-              !HasUniqueRightKeyEquality(m, *e.predicate, lr, ls, rr[0])) {
+              !HasUniqueRightKeyEquality(m, r, *e.predicate, lr, ls, rr,
+                                         single_table_unique_preserved)) {
             return;
           }
           std::vector<NE> proj_tl;
@@ -8578,13 +8818,39 @@ const RuleSet& RuleSet::Default() {
             }
             proj_tl.emplace_back(cn);
           }
+          const LE join_expr =
+              MakeBin(LO::kJoin, l, r, e.predicate, {}, Schema{});
+          const GroupId canon_g = m.FindGroup(g);
+          GroupId jg = kInvalidGroup;
+          if (!m.Get(canon_g).branch_local && !m.Get(canon_g).sample_barrier &&
+              rule_detail::IsBaseInnerJoinGroup(m, l) &&
+              rule_detail::IsBaseInnerJoinGroup(m, r) &&
+              rule_detail::HasCanonicalStoredJoinPred(m, l, r, join_expr)) {
+            const GroupId cand = m.EnsureGroup(grels);
+            if (cand != kInvalidGroup) {
+              const GroupId ccand = m.FindGroup(cand);
+              const Group& cg = m.Get(ccand);
+              if (ccand != canon_g && ccand != l && ccand != r &&
+                  cg.tag.empty() && !cg.branch_local && !cg.sample_barrier &&
+                  cg.filter == nullptr &&
+                  (cg.expressions.empty() ||
+                   rule_detail::IsBaseInnerJoinGroup(m, ccand))) {
+                m.AddExpression(ccand, m.NewJoin(l, r));
+                const GroupId merged = m.FindGroup(ccand);
+                if (merged != m.FindGroup(canon_g) &&
+                    merged != m.FindGroup(l) && merged != m.FindGroup(r)) {
+                  jg = merged;
+                }
+              }
+            }
+          }
           const Bld bld{m, g};
-          const GroupId jg = bld.Derive(
-              grels,
-              "unique_semi_inner:" + GroupIdsTag({l, r}) +
-                  PredicateTag(e.predicate),
-              MakeBin(LO::kJoin, l, r, e.predicate, {}, Schema{}), {l, r},
-              /*inherit=*/true);
+          if (jg == kInvalidGroup) {
+            jg = bld.Derive(grels,
+                            "unique_semi_inner:" + GroupIdsTag({l, r}) +
+                                PredicateTag(e.predicate),
+                            join_expr, {l, r}, /*inherit=*/true);
+          }
           if (jg == kInvalidGroup) {
             return;
           }
