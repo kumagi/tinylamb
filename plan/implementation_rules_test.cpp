@@ -14039,5 +14039,151 @@ TEST_F(ImplementationRulesTest, CountStarFormsShareZeroArgCost) {
   EXPECT_GT(c_distinct_one, c_null_child);
 }
 
+TEST_F(ImplementationRulesTest,
+       CascadesJoinCeHandlesNonEquiResidualWithoutDoubleCounting) {
+  const std::string path = "join_ce_res_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("ra", {Column("k", ValueType::kInt64),
+                                           Column("dt", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("rb", {Column("k", ValueType::kInt64),
+                                           Column("dt", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "ra", IndexSchema("idx_ra_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "rb", IndexSchema("idx_rb_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, ra, db->GetTable(ctx, "ra"));
+    ASSIGN_OR_ASSERT_FAIL(Table, rb, db->GetTable(ctx, "rb"));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          ra.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+      ASSERT_SUCCESS(
+          rb.Insert(ctx.txn_, Row({Value(i), Value((i * 2) + 1)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ra"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "rb"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ra, ctx.GetTable("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rb, ctx.GetTable("rb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sra,
+                        ctx.GetStats("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, srb,
+                        ctx.GetStats("rb"));
+
+  const Expression eq = MakeEq("ra", "k", "rb", "k");
+  const Expression lt =
+      MakeEq("ra", "dt", "rb", "dt", BinaryOperation::kLessThan);
+  const Expression gt =
+      MakeEq("ra", "dt", "rb", "dt", BinaryOperation::kGreaterThan);
+  const Plan pa = std::make_shared<FullScanPlan>(*ra, *sra);
+  const Plan pb = std::make_shared<FullScanPlan>(*rb, *srb);
+
+  auto eval_card = [&](const std::vector<Expression>& memo_conjs,
+                       const Expression& pred,
+                       const std::shared_ptr<TableStatistics>& sa,
+                       const std::shared_ptr<JoinCeCache>& cache) -> double {
+    Memo memo;
+    std::vector<cascades::ConjunctInfo> mc;
+    for (const Expression& c : memo_conjs) {
+      mc.push_back(cascades::ConjunctInfo{c, {"ra", "rb"}});
+    }
+    const auto g_or = memo.TryBuild({"ra", "rb"}, mc);
+    EXPECT_TRUE(g_or.HasValue());
+    if (!g_or.HasValue()) {
+      return -1.0;
+    }
+    const GroupId ga = memo.FindGroup({"ra"});
+    const GroupId gb = memo.FindGroup({"rb"});
+    const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                               .children = {ga, gb},
+                               .predicate = pred};
+    RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {{"ra", ra}, {"rb", rb}};
+    rctx.statistics = {{"ra", sa}, {"rb", srb}};
+    rctx.ce_cache = cache;
+    const auto gc = EstimateLogicalOperatorCardinality(
+        memo, g_or.Value(), le,
+        {BestPlan{.plan = pa, .estimated_rows = 20.0, .group = ga},
+         BestPlan{.plan = pb, .estimated_rows = 20.0, .group = gb}},
+        rctx);
+    EXPECT_TRUE(gc.has_value());
+    return gc.has_value() ? gc->rows : -1.0;
+  };
+
+  // Correlated (k, dt): all 20 matched pairs satisfy ra.dt < rb.dt (2k < 2k+1)
+  // and 0 satisfy ra.dt > rb.dt; CS2 must run instead of falling back to ~10.
+  const Expression eq_and_lt =
+      BinaryExpressionExp(eq, BinaryOperation::kAnd, lt);
+  const Expression eq_and_gt =
+      BinaryExpressionExp(eq, BinaryOperation::kAnd, gt);
+  EXPECT_DOUBLE_EQ(eval_card({eq, lt}, eq_and_lt, sra, nullptr), 20.0);
+  EXPECT_DOUBLE_EQ(eval_card({eq, gt}, eq_and_gt, sra, nullptr), 0.0);
+
+  // Primed cache with the residual is reused (cache hit) and stays exact.
+  {
+    Memo pm;
+    ASSERT_SUCCESS(
+        pm.TryBuild({"ra", "rb"}, {{eq, {"ra", "rb"}}, {lt, {"ra", "rb"}}})
+            .GetStatus());
+    RuleContext pctx;
+    pctx.transaction = &ctx;
+    pctx.tables = {{"ra", ra}, {"rb", rb}};
+    pctx.statistics = {{"ra", sra}, {"rb", srb}};
+    auto fresh_cache = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*fresh_cache, pm, {"ra", "rb"}, {eq, lt}, pctx,
+                                 /*want_lp=*/true));
+    EXPECT_DOUBLE_EQ(eval_card({eq, lt}, eq_and_lt, sra, fresh_cache), 20.0);
+    EXPECT_EQ(fresh_cache->ce_cache.size(), 1U);
+  }
+
+  // Primed cache missing the residual must not return a stale residual-less 20.
+  {
+    Memo pm;
+    ASSERT_SUCCESS(pm.TryBuild({"ra", "rb"}, {{eq, {"ra", "rb"}}}).GetStatus());
+    RuleContext pctx;
+    pctx.transaction = &ctx;
+    pctx.tables = {{"ra", ra}, {"rb", rb}};
+    pctx.statistics = {{"ra", sra}, {"rb", srb}};
+    auto stale_cache = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*stale_cache, pm, {"ra", "rb"}, {eq}, pctx,
+                                 /*want_lp=*/true));
+    EXPECT_DOUBLE_EQ(eval_card({eq}, eq_and_gt, sra, stale_cache), 0.0);
+  }
+
+  // IBJS fallback (CS2 stripped) applies residual selectivity once (~0.525 ->
+  // ~10.5 on 20 rows), NOT squared (~5.5) when `lt` is in both memo and `pred`.
+  TableStatistics no_cs2 = *sra;
+  no_cs2.SetExtendedStats({});
+  const auto no_cs2_ptr = std::make_shared<TableStatistics>(no_cs2);
+  const double ibjs_rows = eval_card({eq, lt}, eq_and_lt, no_cs2_ptr, nullptr);
+  EXPECT_GT(ibjs_rows, 8.5);
+  EXPECT_LT(ibjs_rows, 12.5);
+
+  // Unpushed single-relation and constant-false residuals must not be silently
+  // dropped by join_ce (which would return the unfiltered 20.0).
+  const Expression unpushed_false = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("ra", "dt")), BinaryOperation::kLessThan,
+      ConstantValueExp(Value(int64_t{0})));
+  const Expression eq_and_unpushed =
+      BinaryExpressionExp(eq, BinaryOperation::kAnd, unpushed_false);
+  EXPECT_LE(eval_card({eq}, eq_and_unpushed, sra, nullptr), 1.0);
+  const Expression eq_and_false = BinaryExpressionExp(
+      eq, BinaryOperation::kAnd, ConstantValueExp(Value(false)));
+  EXPECT_DOUBLE_EQ(eval_card({eq}, eq_and_false, sra, nullptr), 0.0);
+}
+
 }  // namespace
 }  // namespace tinylamb

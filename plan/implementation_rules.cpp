@@ -2,6 +2,7 @@
 #include "plan/implementation_rules.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <iterator>
 #include <mutex>
@@ -15406,11 +15407,19 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
       mg.relations.size() <= stats::kMaxLpQueryRels) {
     // Verify the logical subtree contains only pure inner/cross joins over
     // base scans (so empty outer/anti-join sides cannot make an inner-join
-    // CE/LpBound unsound).
-    Exprs lp_preds = memo.ConjunctsWithin(mg.rel_bits);
-    if (pred) {
-      lp_preds.push_back(pred);
+    // CE/LpBound unsound). Flatten and deduplicate conjuncts because
+    // `BuildJoinCeSnapshot` does not deduplicate `non_eqs`.
+    Exprs lp_preds;
+    StrSet seen_lp;
+    const auto add_lp_pred = [&](const Expr& e) {
+      if (e) {
+        DedupAppend(&lp_preds, &seen_lp, SplitConjuncts(e));
+      }
+    };
+    for (const Expr& c : memo.ConjunctsWithin(mg.rel_bits)) {
+      add_lp_pred(c);
     }
+    add_lp_pred(pred);
     auto is_pure_inner = [&](auto&& self, GroupId g, int depth) -> bool {
       if (g == c::kInvalidGroup || g >= memo.GroupCount() || depth > 24) {
         return false;
@@ -15444,18 +15453,119 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
         return false;
       }
       if (chosen->predicate && *chosen->predicate) {
-        lp_preds.push_back(*chosen->predicate);
+        add_lp_pred(*chosen->predicate);
       }
       return self(self, chosen->children[0], depth + 1) &&
              self(self, chosen->children[1], depth + 1);
     };
     if (is_pure_inner(is_pure_inner, left.group, 0) &&
         is_pure_inner(is_pure_inner, right.group, 0)) {
-      const bool want_ce = card_res.empty() && !any_null_safe &&
+      // `join_ce` handles cross-relation non-equi residuals (via CS2 direct
+      // pair evaluation and `EstimateResidualNonEqSelectivity`, matching
+      // DPhyp) plus base-group scan filters, so only keep `want_ce` off when a
+      // residual conjunct is constant, volatile/subquery, or an unpushed
+      // single-relation filter that `BuildJoinCeSnapshot` would drop.
+      bool card_res_covered = true;
+      Exprs multi_rel_res;
+      for (const Expr& conj : card_res) {
+        if (!conj || IsConstTrue(conj)) {
+          continue;
+        }
+        if (IsConstFalseOrNull(conj) || ExpressionContainsQuery(conj) ||
+            ContainsVolatileCall(conj)) {
+          card_res_covered = false;
+          break;
+        }
+        uint16_t mask = 0;
+        for (const CN& cn : conj->TouchedColumns()) {
+          if (cn.name.empty() || cn.name == "*") {
+            continue;
+          }
+          if (!cn.schema.empty()) {
+            const auto it = rg::find(mg.relations, cn.schema);
+            if (it != mg.relations.end()) {
+              const auto tit = context.tables.find(*it);
+              if (tit != context.tables.end() && tit->second != nullptr &&
+                  tit->second->GetSchema().Offset(CN("", cn.name)) >= 0) {
+                mask |=
+                    static_cast<uint16_t>(uint16_t{1} << static_cast<size_t>(
+                                              it - mg.relations.begin()));
+              }
+            }
+          } else {
+            size_t found = mg.relations.size();
+            bool ambig = false;
+            for (size_t ri = 0; ri < mg.relations.size(); ++ri) {
+              const auto tit = context.tables.find(mg.relations[ri]);
+              if (tit != context.tables.end() && tit->second != nullptr &&
+                  tit->second->GetSchema().Offset(CN("", cn.name)) >= 0) {
+                if (found < mg.relations.size()) {
+                  ambig = true;
+                  break;
+                }
+                found = ri;
+              }
+            }
+            if (!ambig && found < mg.relations.size()) {
+              mask |= static_cast<uint16_t>(uint16_t{1} << found);
+            }
+          }
+        }
+        const int rel_cnt = std::popcount(mask);
+        if (rel_cnt >= 2) {
+          multi_rel_res.push_back(conj);
+          continue;
+        }
+        bool in_base_filter = false;
+        if (rel_cnt == 1) {
+          const size_t ri = static_cast<size_t>(std::countr_zero(mask));
+          const GroupId sg = memo.FindGroup({mg.relations[ri]});
+          if (sg != c::kInvalidGroup && sg < memo.GroupCount() &&
+              memo.Get(sg).filter) {
+            const StrSet base_texts =
+                ExprTextSet(SplitConjuncts(memo.Get(sg).filter));
+            in_base_filter = base_texts.contains(conj->ToString());
+          }
+        }
+        if (!in_base_filter) {
+          card_res_covered = false;
+          break;
+        }
+      }
+      const bool want_ce = card_res_covered && !any_null_safe &&
                            !static_cast<bool>(context.cardinality_oracle);
+      bool cache_untagged = mg.tag.empty();
+      if (want_ce && cache_untagged && !multi_rel_res.empty() &&
+          context.ce_cache != nullptr) {
+        bool was_primed = false;
+        Exprs primed;
+        {
+          std::lock_guard<std::mutex> lk(context.ce_cache->mu);
+          was_primed = context.ce_cache->primed;
+          if (was_primed) {
+            primed = context.ce_cache->primed_conjs;
+          }
+        }
+        if (was_primed) {
+          StrSet primed_texts;
+          for (const Expr& pc : primed) {
+            for (const Expr& fc : SplitConjuncts(pc)) {
+              if (fc) {
+                primed_texts.insert(fc->ToString());
+              }
+            }
+          }
+          for (const Expr& conj : multi_rel_res) {
+            if (!primed_texts.contains(conj->ToString())) {
+              cache_untagged = false;
+              break;
+            }
+          }
+        }
+      }
       const JoinCeOutcome outcome = TryEvalCachedOrLocalJoinCeAndLpBound(
           context.ce_cache, memo, mg.relations, lp_preds, mg.rel_bits,
-          mg.tag.empty(), want_ce, want_lp, context);
+          cache_untagged, want_ce, want_lp, context);
       if (want_ce && outcome.ce.source != JoinCeSource::kNone &&
           std::isfinite(outcome.ce.rows) && outcome.ce.rows >= 0.0) {
         out_rows = outcome.ce.rows;
