@@ -7764,13 +7764,60 @@ LE MakeProj(GroupId c, std::vector<NE> tl, Schema sc = {}) {
 }
 using Bld = RuleBuilder;
 
+bool GroupHasSchemaChangingOp(const Memo& m, GroupId c) {
+  std::vector<GroupId> stack{m.FindGroup(c)};
+  std::unordered_set<GroupId> visited;
+  while (!stack.empty()) {
+    const GroupId gid = m.FindGroup(stack.back());
+    stack.pop_back();
+    if (gid == kInvalidGroup || gid >= m.GroupCount()) {
+      return true;
+    }
+    if (!visited.insert(gid).second) {
+      continue;
+    }
+    if (visited.size() > 64) {
+      return true;
+    }
+    for (const LE& x : m.Get(gid).expressions) {
+      if (OneOf(x.operation, LO::kScan, LO::kEmpty)) {
+        continue;
+      }
+      if (OneOf(x.operation, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit,
+                LO::kDistinct, LO::kSample, LO::kCteProducer) &&
+          x.children.size() == 1) {
+        stack.push_back(x.children[0]);
+      } else if (OneOf(x.operation, LO::kSemiJoin, LO::kAntiJoin) &&
+                 x.children.size() == 2) {
+        stack.push_back(x.children[0]);
+      } else if (rule_detail::IsSetOp(x.operation) && !x.children.empty()) {
+        stack.push_back(x.children[0]);
+      } else if (x.operation == LO::kCteAnchor && x.children.size() >= 2) {
+        stack.push_back(x.children[1]);
+      } else {
+        // Schema-changing operators (kProjection, kAggregation, kWindow,
+        // kUnnest, kApply, kCteConsumer, kValues, kDummyScan, kDerivedPlan,
+        // kVectorSearch, kRecursiveCte, joins) or malformed children cannot
+        // safely fall back to `table_schemas[rels[0]]`.
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 Schema ResolveGroupSchema(const Memo& m, GroupId c) {
+  if (c == kInvalidGroup || c >= m.GroupCount()) {
+    return Schema();
+  }
+  c = m.FindGroup(c);
   const auto& ex = m.Get(c).expressions;
   const auto it = rg::find_if(
       ex, [](const LE& x) { return x.output_schema.ColumnCount() != 0; });
   Schema s = it != ex.end() ? it->output_schema : Schema();
   const StrVec& rels = m.Get(c).relations;
-  if (s.ColumnCount() == 0 && rels.size() == 1) {
+  if (s.ColumnCount() == 0 && rels.size() == 1 &&
+      !GroupHasSchemaChangingOp(m, c)) {
     if (const auto si = m.GetTableSchemas().find(rels[0]);
         si != m.GetTableSchemas().end()) {
       s = si->second;
