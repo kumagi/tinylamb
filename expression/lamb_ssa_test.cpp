@@ -1051,5 +1051,223 @@ TEST(LambSsaTest, M13InvariantLoadLoopRolesColdAttrsAndExactParity) {
       std::isnan(fn(ro_vals.data(), ro_vals.data(), rw_vals.data(), 4, false)));
 }
 
+TEST(LambSsaTest, JitStatsRecordsPerKernelLambSsaCounters) {
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  LambSsaBuilder b("stats_kernel", SsaType::I64(), "stats_k");
+  const uint8_t a_desc = b.AddAliasDomain("desc", /*readonly=*/true);
+  const SsaValueId p_desc = b.AddParam(SsaParam{.name = "desc",
+                                                .type = SsaType::Ptr(a_desc),
+                                                .deref_bytes = 16,
+                                                .nonnull = true,
+                                                .noalias = true,
+                                                .readonly = true});
+  const SsaValueId p_flag =
+      b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId zero = b.ConstI64(0);
+  auto dead_if = b.BeginIf("const_t", b.ICmp(SsaCmpPred::kEq, zero, zero),
+                           std::array{SsaType::I64()});
+  b.BeginElse(dead_if, std::array{b.ConstI64(1)});
+  const auto di_out = b.EndIf(dead_if, std::array{b.ConstI64(2)});
+  auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "lp", zero, p_n,
+                        std::array{di_out[0]}, 1);
+  const SsaValueId d = b.DescLoad(p_desc, 0, SsaType::I64());
+  auto iff = b.BeginIf("inv", p_flag, std::array{SsaType::I64()});
+  b.BeginElse(iff, std::array{b.Add(lp.carried[0], d)});
+  const auto br = b.EndIf(iff, std::array{lp.carried[0]});
+  const auto out = b.EndLoop(lp, std::array{br[0]});
+  b.Return(out[0]);
+
+  SsaIrDumpCapture dump;
+  auto mod = CompileLambSsaModule(std::move(b).Finish(),
+                                  jit_detail::JitCompileTier::kTierA,
+                                  "stats_kernel_tag");
+  ASSERT_TRUE(mod.Valid());
+  jit_detail::FlushJitStatsForTest();
+
+  std::string stats_json;
+  for (const auto& entry : std::filesystem::directory_iterator(dump.dir)) {
+    const auto name = entry.path().filename().string();
+    if (name.starts_with("jit_stats-") && name.ends_with(".json")) {
+      std::ifstream ifs(entry.path());
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      stats_json = oss.str();
+      break;
+    }
+  }
+  ASSERT_FALSE(stats_json.empty());
+  EXPECT_NE(stats_json.find("\"tier\":\"A\""), std::string::npos);
+  EXPECT_NE(stats_json.find("\"lamb_ssa\":{"), std::string::npos);
+  EXPECT_NE(stats_json.find("\"amac_loops_lowered\":0"), std::string::npos);
+  EXPECT_NE(stats_json.find("\"micro_buffers_inserted\":0"), std::string::npos);
+  EXPECT_NE(stats_json.find("\"double_range_proven\":0"), std::string::npos);
+  EXPECT_NE(stats_json.find("\"loop_unswitch\":1"), std::string::npos);
+  EXPECT_NE(stats_json.find("\"dead_regions_removed\":2"), std::string::npos);
+  EXPECT_NE(stats_json.find("\"sparse_touched_soa\":0"), std::string::npos);
+  EXPECT_NE(stats_json.find("\"monomorphic_probe_spec\":0"), std::string::npos);
+  EXPECT_NE(stats_json.find("\"m13_licm_hoisted\":1"), std::string::npos);
+}
+
+TEST(LambSsaTest, M13LicmDoesNotHoistLoadPastNestedBreakIfOrDiv) {
+  LambSsaBuilder b("m13_no_spec_break", SsaType::I64(), "m13_nb");
+  const uint8_t a_ro = b.AddAliasDomain("ro", /*readonly=*/true);
+  const SsaValueId p_ro = b.AddParam(SsaParam{.name = "ro",
+                                              .type = SsaType::Ptr(a_ro),
+                                              .deref_bytes = 0,
+                                              .nonnull = false,
+                                              .noalias = true,
+                                              .readonly = true});
+  const SsaValueId p_d =
+      b.AddParam(SsaParam{.name = "d", .type = SsaType::I64()});
+  const SsaValueId zero = b.ConstI64(0);
+  const SsaValueId four = b.ConstI64(4);
+
+  auto lp1 = b.BeginLoop(SsaRegionKind::kLoopVec, "brk_guard", zero, four,
+                         std::array{zero}, 1);
+  auto null_if = b.BeginIf("null_chk", b.IsNullPtr(p_ro));
+  b.BreakIf(b.ConstBool(true), std::array{lp1.carried[0]});
+  b.EndIf(null_if);
+  const SsaValueId ld1 = b.LoadAt(p_ro, zero, SsaType::I64(), 8);
+  const auto out1 = b.EndLoop(lp1, std::array{b.Add(lp1.carried[0], ld1)});
+
+  auto lp2 = b.BeginLoop(SsaRegionKind::kLoopVec, "div_guard", zero, four,
+                         std::array{out1[0]}, 1);
+  const SsaValueId q = b.SDiv(four, p_d);
+  const SsaValueId ld2 = b.LoadAt(p_ro, zero, SsaType::I64(), 8);
+  const auto out2 =
+      b.EndLoop(lp2, std::array{b.Add(lp2.carried[0], b.Add(q, ld2))});
+  b.Return(out2[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  LambSsaOptOptions opts;
+  opts.enable_gvn_dce = false;
+  const auto st = OptimizeLambSsa(prog, opts);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_EQ(st.Value().m13_licm_hoisted, 0U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  auto contains_inst = [&](SsaRegionId rid, SsaValueId target) {
+    return std::ranges::find(prog.regions[rid].insts, target) !=
+           prog.regions[rid].insts.end();
+  };
+  EXPECT_TRUE(contains_inst(lp1.region, ld1));
+  EXPECT_TRUE(contains_inst(lp2.region, ld2));
+}
+
+TEST(LambSsaTest, E22FlattenedIfInsideUnswitchedLoopAndBreakIfPreserved) {
+  // 1) A constant `kIf` flattened inside a loop before the same loop is
+  //    unswitched must remap through `subst.Resolve` before `vmap` lookup.
+  LambSsaBuilder b("e22_flat_then_unsw", SsaType::I64(), "e22_ftu");
+  const SsaValueId p_flag =
+      b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId zero = b.ConstI64(0);
+
+  auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "lp", zero, p_n,
+                        std::array{zero}, 1);
+  auto const_if =
+      b.BeginIf("always_t", b.ConstBool(true), std::array{SsaType::I64()});
+  b.BeginElse(const_if, std::array{b.Add(lp.iv, b.ConstI64(1))});
+  const auto flat = b.EndIf(const_if, std::array{zero});
+  auto inv_if = b.BeginIf("mode", p_flag, std::array{SsaType::I64()});
+  b.BeginElse(inv_if, std::array{b.Add(lp.carried[0], flat[0])});
+  const auto br = b.EndIf(inv_if, std::array{lp.carried[0]});
+  const auto out = b.EndLoop(lp, std::array{br[0]});
+  b.Return(out[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  const auto st = OptimizeLambSsa(prog);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().dead_regions_removed, 1U);
+  EXPECT_EQ(st.Value().loop_unswitch, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  // 2) An identity-yield loop with a nested `kBreakIf` carrying a non-identity
+  //    value must NOT be deleted.
+  LambSsaBuilder b2("e22_break_keep", SsaType::I64(), "e22_bk");
+  const SsaValueId z2 = b2.ConstI64(0);
+  auto lp2 = b2.BeginLoop(SsaRegionKind::kLoopVec, "bk_lp", z2, b2.ConstI64(10),
+                          std::array{z2}, 1);
+  auto hit =
+      b2.BeginIf("hit3", b2.ICmp(SsaCmpPred::kEq, lp2.iv, b2.ConstI64(3)));
+  b2.BreakIf(b2.ConstBool(true), std::array{b2.ConstI64(42)});
+  b2.EndIf(hit);
+  const auto out2 = b2.EndLoop(lp2, std::array{lp2.carried[0]});
+  b2.Return(out2[0]);
+
+  LambSsaProgram prog2 = std::move(b2).Finish();
+  const auto st2 = OptimizeLambSsa(prog2);
+
+  ASSERT_TRUE(st2.HasValue()) << st2.GetStatus().GetMessage();
+  EXPECT_EQ(st2.Value().dead_regions_removed, 0U);
+  EXPECT_TRUE(VerifyLambSsa(prog2).ok());
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  auto mod1 = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
+                                   "e22_ftu_mod");
+  ASSERT_TRUE(mod1.Valid());
+  using Fn1 = int64_t (*)(bool, int64_t);
+  auto fn1 = reinterpret_cast<Fn1>(mod1.Address("e22_flat_then_unsw"));
+  ASSERT_NE(fn1, nullptr);
+  EXPECT_EQ(fn1(true, 5), 15);
+  EXPECT_EQ(fn1(false, 5), 0);
+
+  auto mod2 = CompileLambSsaModule(prog2, jit_detail::JitCompileTier::kTierA,
+                                   "e22_bk_mod");
+  ASSERT_TRUE(mod2.Valid());
+  using Fn2 = int64_t (*)();
+  auto fn2 = reinterpret_cast<Fn2>(mod2.Address("e22_break_keep"));
+  ASSERT_NE(fn2, nullptr);
+  EXPECT_EQ(fn2(), 42);
+}
+
+TEST(LambSsaTest, E22SubstCycleSafeAndUnusedMultiResultLoopErasesRegionRes) {
+  // Verify repeated `RunLatticeFoldPass` + `RunGvnDcePass` + dead multi-result
+  // loop removal inside an unswitched outer loop never leaves a dangling
+  // `kRegionResult` or hits a substitution cycle.
+  LambSsaBuilder b("e22_multi_dead", SsaType::I64(), "e22_md");
+  const SsaValueId p_flag =
+      b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId zero = b.ConstI64(0);
+  const SsaValueId one = b.ConstI64(1);
+
+  auto outer = b.BeginLoop(SsaRegionKind::kLoopVec, "outer", zero, p_n,
+                           std::array{zero}, 1);
+  auto dead_multi = b.BeginLoop(SsaRegionKind::kLoopVec, "dead2", zero,
+                                b.ConstI64(4), std::array{zero, one}, 1);
+  (void)b.EndLoop(dead_multi, std::array{b.Add(dead_multi.carried[0], one),
+                                         b.Add(dead_multi.carried[1], one)});
+  auto iff = b.BeginIf("sel", p_flag, std::array{SsaType::I64()});
+  b.BeginElse(iff, std::array{b.Add(outer.carried[0], one)});
+  const auto br = b.EndIf(iff, std::array{outer.carried[0]});
+  const auto out = b.EndLoop(outer, std::array{br[0]});
+  b.Return(out[0]);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  LambSsaOptOptions opts;
+  opts.enable_gvn_dce = false;  // Ensure E22 itself cleans up kRegionResult.
+  const auto st = OptimizeLambSsa(prog, opts);
+
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().dead_regions_removed, 1U);
+  EXPECT_EQ(st.Value().loop_unswitch, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+  for (const auto& reg : prog.regions) {
+    for (const SsaInstId iid : reg.insts) {
+      EXPECT_NE(prog.insts[iid].op, SsaOp::kRegionResult)
+          << "dangling kRegionResult survived in " << reg.tag;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

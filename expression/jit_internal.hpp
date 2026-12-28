@@ -578,6 +578,9 @@ void DisableFnLoopVectorization(llvm::Function& fn);
 void RecordStageOptStats(const StageOptStats& s) noexcept;
 void AccumulateStageOptStats(StageOptStats& acc,
                              const StageOptStats& s) noexcept;
+void RecordLambSsaStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    const JitLambSsaStats& s) noexcept;
 bool SubmitAsyncJitTask(std::function<void()> task) noexcept;
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit);
 #endif

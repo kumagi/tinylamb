@@ -2036,8 +2036,20 @@ std::shared_ptr<const jit_detail::CompiledModuleHandle> CompileLambSsaProgram(
   const auto shape = prog.is_explicit_simd
                          ? jit_detail::JitPipelineShape::kExplicitVec
                          : jit_detail::JitPipelineShape::kScalar;
-  return u.Compile(dump_tag.empty() ? std::string_view(prog.fn_name) : dump_tag,
-                   tier, shape);
+  auto handle =
+      u.Compile(dump_tag.empty() ? std::string_view(prog.fn_name) : dump_tag,
+                tier, shape);
+  if (handle != nullptr) {
+    const auto& st = opt_res.Value();
+    jit_detail::JitLambSsaStats ls;
+    ls.amac_loops_lowered = st.amac_loops_lowered;
+    ls.micro_buffers_inserted = st.micro_buffers_inserted;
+    ls.loop_unswitch = st.loop_unswitch;
+    ls.dead_regions_removed = st.dead_regions_removed;
+    ls.m13_licm_hoisted = st.m13_licm_hoisted;
+    jit_detail::RecordLambSsaStats(handle, ls);
+  }
+  return handle;
 }
 #endif  // TINYLAMB_HAS_LLVM
 

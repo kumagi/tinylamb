@@ -1005,20 +1005,40 @@ class JitStatsRegistry {
     }
   }
 
+  void RecordLambSsa(const std::shared_ptr<const CompiledModuleHandle>& handle,
+                     const JitLambSsaStats& s) noexcept {
+    if (!handle || !handle->StatsEntry()) return;
+    std::scoped_lock lk(mu_);
+    const auto& entry = handle->StatsEntry();
+    entry->has_lamb_ssa = true;
+    entry->lamb_ssa = s;
+  }
+
   void Flush() noexcept {
     try {
-      vector<shared_ptr<JitKernelStatsEntry>> snapshot;
+      struct EntrySnapshot {
+        shared_ptr<JitKernelStatsEntry> entry;
+        bool has_lamb_ssa{false};
+        JitLambSsaStats lamb_ssa{};
+      };
+      vector<EntrySnapshot> snapshot;
       std::unordered_map<string, StageOptStats> opt_snapshot;
       {
         std::scoped_lock lk(mu_);
         if (entries_.empty()) return;
-        snapshot = entries_;
+        snapshot.reserve(entries_.size());
+        for (auto& e : entries_) {
+          snapshot.push_back(EntrySnapshot{
+              .entry = e,
+              .has_lamb_ssa = e->has_lamb_ssa,
+              .lamb_ssa = e->lamb_ssa,
+          });
+        }
         opt_snapshot = stage_opt_by_dir_;
       }
-      std::unordered_map<string, vector<shared_ptr<JitKernelStatsEntry>>>
-          by_dir;
-      for (auto& e : snapshot) {
-        by_dir[e->dump_dir].push_back(e);
+      std::unordered_map<string, vector<EntrySnapshot>> by_dir;
+      for (auto& s : snapshot) {
+        by_dir[s.entry->dump_dir].push_back(std::move(s));
       }
       const string fname =
           "jit_stats-" + std::to_string(platform::GetPid()) + ".json";
@@ -1029,7 +1049,8 @@ class JitStatsRegistry {
         json.reserve(64 + list.size() * 200);
         json.append("{\"schema\":1,\"kernels\":[");
         for (size_t i = 0; i < list.size(); ++i) {
-          const auto& e = *list[i];
+          const auto& snap = list[i];
+          const auto& e = *snap.entry;
           if (i > 0) json.push_back(',');
           const string seq_s = std::to_string(e.seq);
           const auto& cu = e.compile_us;
@@ -1061,7 +1082,28 @@ class JitStatsRegistry {
           json.append(std::to_string(cu.jitlink));
           json.append(",\"total\":");
           json.append(std::to_string(cu.total));
-          json.append("}}");
+          json.push_back('}');
+          if (snap.has_lamb_ssa) {
+            const auto& ls = snap.lamb_ssa;
+            json.append(",\"lamb_ssa\":{\"amac_loops_lowered\":");
+            json.append(std::to_string(ls.amac_loops_lowered));
+            json.append(",\"micro_buffers_inserted\":");
+            json.append(std::to_string(ls.micro_buffers_inserted));
+            json.append(",\"double_range_proven\":");
+            json.append(std::to_string(ls.double_range_proven));
+            json.append(",\"loop_unswitch\":");
+            json.append(std::to_string(ls.loop_unswitch));
+            json.append(",\"dead_regions_removed\":");
+            json.append(std::to_string(ls.dead_regions_removed));
+            json.append(",\"sparse_touched_soa\":");
+            json.append(std::to_string(ls.sparse_touched_soa));
+            json.append(",\"monomorphic_probe_spec\":");
+            json.append(std::to_string(ls.monomorphic_probe_spec));
+            json.append(",\"m13_licm_hoisted\":");
+            json.append(std::to_string(ls.m13_licm_hoisted));
+            json.push_back('}');
+          }
+          json.push_back('}');
         }
         const auto opt_it = opt_snapshot.find(dir);
         const StageOptStats so =
@@ -2413,6 +2455,11 @@ void RecordStageOptStats(const StageOptStats& s) noexcept {
 void AccumulateStageOptStats(StageOptStats& acc,
                              const StageOptStats& s) noexcept {
   JitStatsRegistry::AccumulateStageOpt(acc, s);
+}
+void RecordLambSsaStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    const JitLambSsaStats& s) noexcept {
+  JitStatsRegistry::Global().RecordLambSsa(handle, s);
 }
 #endif
 void FlushJitStatsForTest() noexcept {
