@@ -588,6 +588,8 @@ class Database final : public CatalogReader {
     uint64_t committed_deleted_mutations{0};
     uint64_t analyze_generation{0};
     uint64_t ce_feedback_drift_epoch{0};
+    uint64_t ce_drift_base_mutations{0};
+    uint64_t ce_drift_base_deleted{0};
     uint64_t layout_generation{0};
     int64_t persisted_analyzed_at_ms{0};
     // Monotonic (steady_clock) timestamp in ms; may be negative after reopen
@@ -720,7 +722,8 @@ class Database final : public CatalogReader {
   };
   bool RecordSharedCeFeedbackDml(std::string_view canonical,
                                  uint64_t mutated_rows, uint64_t baseline_rows,
-                                 bool is_delete);
+                                 bool is_delete,
+                                 bool force_evict_templates = false);
   std::unordered_map<std::string, SharedCeFeedbackTableMeta>
       shared_ce_table_metas_;
   std::unordered_map<std::string, SharedCeDmlDelta> shared_ce_dml_deltas_;

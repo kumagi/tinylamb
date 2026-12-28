@@ -8036,4 +8036,109 @@ TEST_F(DatabaseExtraTest,
   EXPECT_GE(reads.load(), 2000U);
 }
 
+TEST_F(DatabaseExtraTest,
+       SharedCeFeedbackDriftEpochBumpsWithoutSharedTemplate) {
+  const std::string path = "cefb_drift_nolru_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  db->SetAutoAnalyzeEnabled(false);
+  page_id_t pid_big = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, big,
+        db->CreateTable(ctx,
+                        Schema("big_t", {Column("id", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 1000; ++i) {
+      ASSERT_SUCCESS(big.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    pid_big = big.FirstPageId();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, small,
+        db->CreateTable(ctx,
+                        Schema("small_t", {Column("id", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(small.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "big_t"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "small_t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->ClearSharedCeFeedback();
+  ASSERT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+
+  const uint64_t big_d0 = db->TableCeFeedbackDriftEpoch("big_t");
+  for (int i = 0; i < 99; ++i) {
+    db->RecordTableDmlCommitted("big_t", 1);
+  }
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("big_t"), big_d0);
+
+  db->RecordTableDmlCommitted("big_t", 1);
+  const uint64_t big_d1 = db->TableCeFeedbackDriftEpoch("big_t");
+  EXPECT_EQ(big_d1, big_d0 + 1);
+
+  for (int i = 0; i < 99; ++i) {
+    db->RecordTableDmlCommitted("big_t", 1);
+  }
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("big_t"), big_d1);
+  db->RecordTableDmlCommitted("big_t", 1);
+  const uint64_t big_d2 = db->TableCeFeedbackDriftEpoch("big_t");
+  EXPECT_EQ(big_d2, big_d1 + 1);
+
+  const uint64_t small_d0 = db->TableCeFeedbackDriftEpoch("small_t");
+  for (int i = 0; i < 9; ++i) {
+    db->RecordTableDmlCommitted("small_t", 1, /*is_delete=*/true);
+  }
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("small_t"), small_d0);
+  db->RecordTableDmlCommitted("small_t", 1, /*is_delete=*/true);
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("small_t"), small_d0 + 1);
+
+  for (int i = 0; i < 50; ++i) {
+    db->RecordTableDmlCommitted("big_t", 1);
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "big_t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  for (int i = 0; i < 99; ++i) {
+    db->RecordTableDmlCommitted("big_t", 1);
+  }
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("big_t"), big_d2);
+  db->RecordTableDmlCommitted("big_t", 1);
+  const uint64_t big_d3 = db->TableCeFeedbackDriftEpoch("big_t");
+  EXPECT_EQ(big_d3, big_d2 + 1);
+
+  // Mid-window merge after 50 DMLs still evicts when cumulative delta hits 100.
+  for (int i = 0; i < 50; ++i) {
+    db->RecordTableDmlCommitted("big_t", 1);
+  }
+  Database::SharedCeFeedbackSnapshot snap;
+  snap.has_schema_epoch = true;
+  snap.schema_epoch = db->SchemaEpoch();
+  snap.table_metas.push_back(Database::SharedCeFeedbackTableMeta{
+      .table = "big_t",
+      .first_pid = pid_big,
+      .layout_epoch = db->TableLayoutEpoch(pid_big),
+      .stats_epoch = db->TableStatsEpoch("big_t"),
+      .analyzed_at_ms = db->TablePersistedAnalyzedAtMs("big_t")});
+  snap.template_entries.push_back(
+      Database::SharedCeFeedbackTemplateEntry{.plan_signature = 0x555ULL,
+                                              .layout_generation = 0,
+                                              .log_ratio_ema = 1.25,
+                                              .sample_count = 1,
+                                              .tables = {"big_t"}});
+  db->MergeSharedCeFeedback(snap);
+  ASSERT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+
+  for (int i = 0; i < 49; ++i) {
+    db->RecordTableDmlCommitted("big_t", 1);
+  }
+  EXPECT_EQ(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+  db->RecordTableDmlCommitted("big_t", 1);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("big_t"), big_d3 + 1);
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

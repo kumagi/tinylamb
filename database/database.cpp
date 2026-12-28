@@ -1014,6 +1014,15 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       entry.analyzed_rows = s.rows;
       entry.committed_mutations = s.mods;
       entry.committed_deleted_mutations = s.del_mods;
+      const uint64_t ce_threshold = std::max<uint64_t>(
+          kSharedCeDmlDriftMinRows, s.rows / kSharedCeDmlDriftDenominator);
+      if (s.mods >= ce_threshold || (s.rows > 0 && s.del_mods >= s.rows)) {
+        entry.ce_drift_base_mutations = s.mods;
+        entry.ce_drift_base_deleted = s.del_mods;
+      } else {
+        entry.ce_drift_base_mutations = 0;
+        entry.ce_drift_base_deleted = 0;
+      }
       if (!was_dirty && s.mods > 0) {
         database->dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
       } else if (was_dirty && s.mods == 0) {
@@ -5817,6 +5826,8 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
       entry.committed_mutations = 0;
       entry.committed_deleted_mutations = 0;
     }
+    entry.ce_drift_base_mutations = 0;
+    entry.ce_drift_base_deleted = 0;
     entry.pending_publish_run_token = 0;
     entry.pending_publish_captured_mods = 0;
     entry.pending_publish_captured_del_mods = 0;
@@ -5869,21 +5880,20 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
   const int64_t now_ms = SteadyNowMs();
   const std::string key = AsciiToLower(table_name);
   uint64_t analyzed_rows = 0;
+  bool drift_crossed = false;
   {
     std::scoped_lock lock(stats_freshness_mu_);
     auto& entry = stats_freshness_[key];
     analyzed_rows = entry.analyzed_rows;
     const bool was_dirty = entry.committed_mutations > 0;
-    entry.committed_mutations =
-        entry.committed_mutations >
-                std::numeric_limits<uint64_t>::max() - mutated_rows
-            ? std::numeric_limits<uint64_t>::max()
-            : entry.committed_mutations + mutated_rows;
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    entry.committed_mutations = entry.committed_mutations > kMax - mutated_rows
+                                    ? kMax
+                                    : entry.committed_mutations + mutated_rows;
     if (is_delete) {
       entry.committed_deleted_mutations =
-          entry.committed_deleted_mutations >
-                  std::numeric_limits<uint64_t>::max() - mutated_rows
-              ? std::numeric_limits<uint64_t>::max()
+          entry.committed_deleted_mutations > kMax - mutated_rows
+              ? kMax
               : entry.committed_deleted_mutations + mutated_rows;
     }
     if (!was_dirty && entry.committed_mutations > 0) {
@@ -5898,14 +5908,29 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
         pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    const uint64_t drift_total =
+        entry.committed_mutations >= entry.ce_drift_base_mutations
+            ? entry.committed_mutations - entry.ce_drift_base_mutations
+            : entry.committed_mutations;
+    const uint64_t drift_deleted =
+        entry.committed_deleted_mutations >= entry.ce_drift_base_deleted
+            ? entry.committed_deleted_mutations - entry.ce_drift_base_deleted
+            : entry.committed_deleted_mutations;
+    const uint64_t ce_threshold = std::max<uint64_t>(
+        kSharedCeDmlDriftMinRows, analyzed_rows / kSharedCeDmlDriftDenominator);
+    const bool wiped_all =
+        is_delete && analyzed_rows > 0 &&
+        (drift_deleted >= analyzed_rows || mutated_rows >= analyzed_rows);
+    if (drift_total >= ce_threshold || mutated_rows >= ce_threshold ||
+        wiped_all) {
+      drift_crossed = true;
+      entry.ce_drift_base_mutations = entry.committed_mutations;
+      entry.ce_drift_base_deleted = entry.committed_deleted_mutations;
+    }
   }
-  const bool template_evicted =
-      RecordSharedCeFeedbackDml(key, mutated_rows, analyzed_rows, is_delete);
-  const uint64_t ce_threshold = std::max<uint64_t>(
-      kSharedCeDmlDriftMinRows, analyzed_rows / kSharedCeDmlDriftDenominator);
-  const bool wiped_all =
-      is_delete && analyzed_rows > 0 && mutated_rows >= analyzed_rows;
-  if (template_evicted || mutated_rows >= ce_threshold || wiped_all) {
+  const bool template_evicted = RecordSharedCeFeedbackDml(
+      key, mutated_rows, analyzed_rows, is_delete, drift_crossed);
+  if (template_evicted || drift_crossed) {
     BumpTableCeFeedbackDriftEpoch(key);
   }
 }
@@ -5996,7 +6021,10 @@ void Database::BumpTableCeFeedbackDriftEpoch(std::string_view canonical) {
   const std::string key = AsciiToLower(canonical);
   {
     std::scoped_lock lock(stats_freshness_mu_);
-    ++stats_freshness_[key].ce_feedback_drift_epoch;
+    auto& entry = stats_freshness_[key];
+    ++entry.ce_feedback_drift_epoch;
+    entry.ce_drift_base_mutations = entry.committed_mutations;
+    entry.ce_drift_base_deleted = entry.committed_deleted_mutations;
   }
   ce_feedback_drift_events_.fetch_add(1, std::memory_order_release);
 }
@@ -9003,8 +9031,8 @@ void Database::InvalidateSharedCeFeedbackTable(std::string_view canonical,
 
 bool Database::RecordSharedCeFeedbackDml(std::string_view canonical,
                                          uint64_t mutated_rows,
-                                         uint64_t baseline_rows,
-                                         bool is_delete) {
+                                         uint64_t baseline_rows, bool is_delete,
+                                         bool force_evict_templates) {
   if (canonical.empty() || mutated_rows == 0) {
     return false;
   }
@@ -9030,8 +9058,26 @@ bool Database::RecordSharedCeFeedbackDml(std::string_view canonical,
       });
   bool template_evicted = false;
   bool keep_template_meta = has_template;
+  auto erase_table_templates = [&]() {
+    for (auto it = shared_ce_template_lru_.begin();
+         it != shared_ce_template_lru_.end();) {
+      if (std::find(it->tables.begin(), it->tables.end(), lower) !=
+          it->tables.end()) {
+        shared_ce_template_index_.erase(
+            CeFeedbackMapKey(it->plan_signature, it->layout_generation));
+        it = shared_ce_template_lru_.erase(it);
+        template_evicted = true;
+      } else {
+        ++it;
+      }
+    }
+    shared_ce_dml_deltas_.erase(lower);
+    keep_template_meta = false;
+  };
   if (!has_template) {
     shared_ce_dml_deltas_.erase(lower);
+  } else if (force_evict_templates) {
+    erase_table_templates();
   } else if (!shared_ce_dml_deltas_.contains(lower) &&
              shared_ce_dml_deltas_.size() >= kMaxCeFeedbackTableMetas) {
     template_evicted = !shared_ce_template_lru_.empty();
@@ -9063,20 +9109,7 @@ bool Database::RecordSharedCeFeedbackDml(std::string_view canonical,
     const bool wiped_all =
         is_delete && baseline_rows > 0 && delta.deleted >= baseline_rows;
     if (delta.total >= threshold || wiped_all) {
-      for (auto it = shared_ce_template_lru_.begin();
-           it != shared_ce_template_lru_.end();) {
-        if (std::find(it->tables.begin(), it->tables.end(), lower) !=
-            it->tables.end()) {
-          shared_ce_template_index_.erase(
-              CeFeedbackMapKey(it->plan_signature, it->layout_generation));
-          it = shared_ce_template_lru_.erase(it);
-          template_evicted = true;
-        } else {
-          ++it;
-        }
-      }
-      shared_ce_dml_deltas_.erase(lower);
-      keep_template_meta = false;
+      erase_table_templates();
     }
   }
   const bool meta_erased =
