@@ -1433,13 +1433,662 @@ class SsaSubstTable {
 }
 
 // Pass 1: Constant folding (incl. strict SQL/IEEE icmp/fcmp + bool logic),
-// algebraic identities, pow2 strength reduction, and IntRange-proven overflow
-// check elimination (A1-2, A1-3, A1-5, E22).
+// algebraic identities, pow2 strength reduction, KnownBits/IntRange/DoubleRange
+// lattice propagation (with path-sensitive `kIf` narrowing), and proven
+// overflow / FP comparison elimination (A1-2, A1-3, A1-5, E21, E22).
 void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
-  std::vector<std::optional<int64_t>> const_i(prog.insts.size());
-  std::vector<std::optional<uint64_t>> const_f64(prog.insts.size());
-  std::vector<IntRange> ranges(prog.insts.size(), IntRange::Full());
-  SsaSubstTable subst(prog.insts.size());
+  const size_t init_n = prog.insts.size();
+  std::vector<std::optional<int64_t>> const_i(init_n);
+  std::vector<std::optional<uint64_t>> const_f64(init_n);
+  std::vector<IntRange> ranges(init_n, IntRange::Full());
+  std::vector<KnownBits> known_bits(init_n, KnownBits::Unknown());
+  std::vector<DoubleRange> d_ranges(init_n, DoubleRange::Full());
+  SsaSubstTable subst(init_n);
+
+  auto is_int_up_to_64 = [](SsaType ty) noexcept -> bool {
+    return ty.kind == SsaScalarKind::kBool ||
+           (ty.IsInt() && ty.ScalarBits() > 0U && ty.ScalarBits() <= 64U);
+  };
+  auto is_narrow_unsigned_or_64 = [](SsaType ty) noexcept -> bool {
+    return ty.kind == SsaScalarKind::kBool ||
+           (ty.IsInt() && (ty.ScalarBits() == 64U ||
+                           (ty.IsUnsigned() && ty.ScalarBits() < 64U)));
+  };
+  auto init_type_facts = [&](SsaValueId id, SsaType ty) noexcept {
+    switch (ty.kind) {
+      case SsaScalarKind::kBool:
+        ranges[id] = IntRange::Bounded(0, 1);
+        known_bits[id] = {~uint64_t{1}, 0};
+        break;
+      case SsaScalarKind::kU8:
+        ranges[id] = IntRange::Bounded(0, UINT8_MAX);
+        known_bits[id] = {~uint64_t{UINT8_MAX}, 0};
+        break;
+      case SsaScalarKind::kU16:
+        ranges[id] = IntRange::Bounded(0, UINT16_MAX);
+        known_bits[id] = {~uint64_t{UINT16_MAX}, 0};
+        break;
+      case SsaScalarKind::kU32:
+        ranges[id] = IntRange::Bounded(0, UINT32_MAX);
+        known_bits[id] = {~uint64_t{UINT32_MAX}, 0};
+        break;
+      case SsaScalarKind::kI8:
+        ranges[id] = IntRange::Bounded(INT8_MIN, INT8_MAX);
+        break;
+      case SsaScalarKind::kI16:
+        ranges[id] = IntRange::Bounded(INT16_MIN, INT16_MAX);
+        break;
+      case SsaScalarKind::kI32:
+        ranges[id] = IntRange::Bounded(INT32_MIN, INT32_MAX);
+        break;
+      default:
+        break;
+    }
+  };
+  auto make_bool_kb = [](int64_t raw) noexcept -> KnownBits {
+    const uint64_t b = static_cast<uint64_t>(raw) & 1ULL;
+    return {(~b) | ~uint64_t{1}, b};
+  };
+  auto make_int_kb = [](SsaType ty, int64_t val) noexcept -> KnownBits {
+    const uint32_t bits = ty.ScalarBits();
+    if (bits == 0U || bits > 64U) return KnownBits::Unknown();
+    const uint64_t mask = MaskToBits(~uint64_t{0}, bits);
+    const uint64_t u = MaskToBits(static_cast<uint64_t>(val), bits);
+    return {((~u) & mask) | ~mask, u};
+  };
+  auto masked_kb = [&](SsaValueId v) noexcept -> KnownBits {
+    const uint32_t bits = prog.insts[v].type.ScalarBits();
+    if (bits == 0U || bits > 64U) return KnownBits::Unknown();
+    const uint64_t mask = MaskToBits(~uint64_t{0}, bits);
+    KnownBits kb = known_bits[v];
+    if ((kb.zero & kb.one) != 0ULL) return {~mask, 0};
+    kb.zero = (kb.zero & mask) | ~mask;
+    kb.one &= mask;
+    return kb;
+  };
+  auto set_kb_safe = [&](SsaValueId id, KnownBits kb) noexcept {
+    if ((kb.zero & kb.one) != 0ULL) {
+      known_bits[id] = KnownBits::Unknown();
+      return;
+    }
+    known_bits[id] = kb;
+  };
+  auto refine_int_from_kb = [&](SsaValueId id, SsaType ty) noexcept {
+    if (!is_narrow_unsigned_or_64(ty)) return;
+    if (ty.kind == SsaScalarKind::kU64) return;
+    const IntRange kbr = masked_kb(id).ToIntRange();
+    if (!kbr.is_empty) {
+      const IntRange inter = IntRange::Intersect(ranges[id], kbr);
+      if (!inter.is_empty) ranges[id] = inter;
+    }
+  };
+  auto is_known_no_nan = [&](SsaValueId v) noexcept -> bool {
+    const DoubleRange& dr = d_ranges[v];
+    return !dr.is_empty && !dr.may_be_nan && !std::isnan(dr.lo) &&
+           !std::isnan(dr.hi);
+  };
+  auto peek_f64_from_bits = [&](SsaValueId bits_id) noexcept -> SsaValueId {
+    const SsaValueId r = subst.Resolve(bits_id);
+    const SsaInst& bi = prog.insts[r];
+    if (bi.op == SsaOp::kBitCast && bi.op_count == 1U) {
+      const SsaValueId src = subst.Resolve(prog.Operand(r, 0));
+      if (prog.insts[src].type.kind == SsaScalarKind::kF64) return src;
+    }
+    return kInvalidSsaValue;
+  };
+  auto signed_max_for_bits = [](uint32_t bits) noexcept -> uint64_t {
+    if (bits == 0U) return 0ULL;
+    if (bits >= 64U) return static_cast<uint64_t>(IntRange::kMax);
+    return (uint64_t{1} << (bits - 1U)) - 1ULL;
+  };
+  auto is_signed_icmp_pred = [](SsaCmpPred p) noexcept -> bool {
+    return p == SsaCmpPred::kSLt || p == SsaCmpPred::kSLe ||
+           p == SsaCmpPred::kSGt || p == SsaCmpPred::kSGe;
+  };
+  auto eval_range_icmp = [&](SsaCmpPred pred, IntRange ra, IntRange rb,
+                             bool allow_unsigned, uint32_t bits,
+                             bool is_u) -> std::optional<bool> {
+    if (ra.is_empty || rb.is_empty) return std::nullopt;
+    // LLVM scalar types for u8/u16/u32/bool are signless i8/i16/i32/i1, so
+    // signed predicates treat MSB=1 as negative (matching EvalConstICmp).
+    if (is_signed_icmp_pred(pred) && is_u && bits < 64U) {
+      const uint64_t smax = signed_max_for_bits(bits);
+      if (ra.lo < 0 || rb.lo < 0 || static_cast<uint64_t>(ra.hi) > smax ||
+          static_cast<uint64_t>(rb.hi) > smax) {
+        return std::nullopt;
+      }
+    }
+    switch (pred) {
+      case SsaCmpPred::kEq:
+        if (ra.hi < rb.lo || ra.lo > rb.hi) return false;
+        if (ra.lo == ra.hi && rb.lo == rb.hi && ra.lo == rb.lo) return true;
+        return std::nullopt;
+      case SsaCmpPred::kNe:
+        if (ra.hi < rb.lo || ra.lo > rb.hi) return true;
+        if (ra.lo == ra.hi && rb.lo == rb.hi && ra.lo == rb.lo) return false;
+        return std::nullopt;
+      case SsaCmpPred::kSLt:
+        if (ra.hi < rb.lo) return true;
+        if (ra.lo >= rb.hi) return false;
+        return std::nullopt;
+      case SsaCmpPred::kSLe:
+        if (ra.hi <= rb.lo) return true;
+        if (ra.lo > rb.hi) return false;
+        return std::nullopt;
+      case SsaCmpPred::kSGt:
+        if (ra.lo > rb.hi) return true;
+        if (ra.hi <= rb.lo) return false;
+        return std::nullopt;
+      case SsaCmpPred::kSGe:
+        if (ra.lo >= rb.hi) return true;
+        if (ra.hi < rb.lo) return false;
+        return std::nullopt;
+      case SsaCmpPred::kULt:
+        if (!allow_unsigned || ra.lo < 0 || rb.lo < 0) return std::nullopt;
+        if (ra.hi < rb.lo) return true;
+        if (ra.lo >= rb.hi) return false;
+        return std::nullopt;
+      case SsaCmpPred::kULe:
+        if (!allow_unsigned || ra.lo < 0 || rb.lo < 0) return std::nullopt;
+        if (ra.hi <= rb.lo) return true;
+        if (ra.lo > rb.hi) return false;
+        return std::nullopt;
+      case SsaCmpPred::kUGt:
+        if (!allow_unsigned || ra.lo < 0 || rb.lo < 0) return std::nullopt;
+        if (ra.lo > rb.hi) return true;
+        if (ra.hi <= rb.lo) return false;
+        return std::nullopt;
+      case SsaCmpPred::kUGe:
+        if (!allow_unsigned || ra.lo < 0 || rb.lo < 0) return std::nullopt;
+        if (ra.lo >= rb.hi) return true;
+        if (ra.hi < rb.lo) return false;
+        return std::nullopt;
+      default:
+        return std::nullopt;
+    }
+  };
+  auto eval_range_fcmp = [&](SsaCmpPred pred, SsaValueId a_id,
+                             SsaValueId b_id) -> std::optional<bool> {
+    const DoubleRange& a = d_ranges[a_id];
+    const DoubleRange& b = d_ranges[b_id];
+    if (a.is_empty || b.is_empty) return std::nullopt;
+    const bool no_nan = is_known_no_nan(a_id) && is_known_no_nan(b_id);
+    if (pred == SsaCmpPred::kOrd && no_nan) return true;
+    if (pred == SsaCmpPred::kUno && no_nan) return false;
+    if (a_id == b_id && no_nan) {
+      switch (pred) {
+        case SsaCmpPred::kOEq:
+        case SsaCmpPred::kUEq:
+        case SsaCmpPred::kOLe:
+        case SsaCmpPred::kOGe:
+          return true;
+        case SsaCmpPred::kONe:
+        case SsaCmpPred::kUNe:
+        case SsaCmpPred::kOLt:
+        case SsaCmpPred::kOGt:
+          return false;
+        default:
+          break;
+      }
+    }
+    if (!no_nan) return std::nullopt;
+    if (a.hi < b.lo) {
+      switch (pred) {
+        case SsaCmpPred::kOLt:
+        case SsaCmpPred::kOLe:
+        case SsaCmpPred::kONe:
+        case SsaCmpPred::kUNe:
+          return true;
+        case SsaCmpPred::kOEq:
+        case SsaCmpPred::kUEq:
+        case SsaCmpPred::kOGt:
+        case SsaCmpPred::kOGe:
+          return false;
+        default:
+          return std::nullopt;
+      }
+    }
+    if (a.lo > b.hi) {
+      switch (pred) {
+        case SsaCmpPred::kOGt:
+        case SsaCmpPred::kOGe:
+        case SsaCmpPred::kONe:
+        case SsaCmpPred::kUNe:
+          return true;
+        case SsaCmpPred::kOEq:
+        case SsaCmpPred::kUEq:
+        case SsaCmpPred::kOLt:
+        case SsaCmpPred::kOLe:
+          return false;
+        default:
+          return std::nullopt;
+      }
+    }
+    if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) {
+      switch (pred) {
+        case SsaCmpPred::kOEq:
+        case SsaCmpPred::kUEq:
+        case SsaCmpPred::kOLe:
+        case SsaCmpPred::kOGe:
+          return true;
+        case SsaCmpPred::kONe:
+        case SsaCmpPred::kUNe:
+        case SsaCmpPred::kOLt:
+        case SsaCmpPred::kOGt:
+          return false;
+        default:
+          return std::nullopt;
+      }
+    }
+    if (a.hi <= b.lo) {
+      if (pred == SsaCmpPred::kOLe) return true;
+      if (pred == SsaCmpPred::kOGt) return false;
+    }
+    if (a.lo >= b.hi) {
+      if (pred == SsaCmpPred::kOGe) return true;
+      if (pred == SsaCmpPred::kOLt) return false;
+    }
+    return std::nullopt;
+  };
+  auto flip_cmp_operand_order = [](SsaCmpPred p) noexcept -> SsaCmpPred {
+    switch (p) {
+      case SsaCmpPred::kSLt:
+        return SsaCmpPred::kSGt;
+      case SsaCmpPred::kSLe:
+        return SsaCmpPred::kSGe;
+      case SsaCmpPred::kSGt:
+        return SsaCmpPred::kSLt;
+      case SsaCmpPred::kSGe:
+        return SsaCmpPred::kSLe;
+      case SsaCmpPred::kULt:
+        return SsaCmpPred::kUGt;
+      case SsaCmpPred::kULe:
+        return SsaCmpPred::kUGe;
+      case SsaCmpPred::kUGt:
+        return SsaCmpPred::kULt;
+      case SsaCmpPred::kUGe:
+        return SsaCmpPred::kULe;
+      case SsaCmpPred::kOLt:
+        return SsaCmpPred::kOGt;
+      case SsaCmpPred::kOLe:
+        return SsaCmpPred::kOGe;
+      case SsaCmpPred::kOGt:
+        return SsaCmpPred::kOLt;
+      case SsaCmpPred::kOGe:
+        return SsaCmpPred::kOLe;
+      default:
+        return p;
+    }
+  };
+  auto negate_icmp_pred = [](SsaCmpPred p) noexcept -> SsaCmpPred {
+    switch (p) {
+      case SsaCmpPred::kEq:
+        return SsaCmpPred::kNe;
+      case SsaCmpPred::kNe:
+        return SsaCmpPred::kEq;
+      case SsaCmpPred::kSLt:
+        return SsaCmpPred::kSGe;
+      case SsaCmpPred::kSLe:
+        return SsaCmpPred::kSGt;
+      case SsaCmpPred::kSGt:
+        return SsaCmpPred::kSLe;
+      case SsaCmpPred::kSGe:
+        return SsaCmpPred::kSLt;
+      case SsaCmpPred::kULt:
+        return SsaCmpPred::kUGe;
+      case SsaCmpPred::kULe:
+        return SsaCmpPred::kUGt;
+      case SsaCmpPred::kUGt:
+        return SsaCmpPred::kULe;
+      case SsaCmpPred::kUGe:
+        return SsaCmpPred::kULt;
+      default:
+        return p;
+    }
+  };
+
+  struct NarrowUndo {
+    SsaValueId id;
+    IntRange old_ir;
+    KnownBits old_kb;
+    DoubleRange old_dr;
+  };
+  auto save_undo = [&](std::vector<NarrowUndo>& undo, SsaValueId id) {
+    undo.push_back({id, ranges[id], known_bits[id], d_ranges[id]});
+  };
+  auto restore_undo = [&](const std::vector<NarrowUndo>& undo) {
+    for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+      ranges[it->id] = it->old_ir;
+      known_bits[it->id] = it->old_kb;
+      d_ranges[it->id] = it->old_dr;
+    }
+  };
+  auto intersect_dr = [&](std::vector<NarrowUndo>& undo, SsaValueId x,
+                          double lo_cap, double hi_cap, bool clear_nan) {
+    DoubleRange cur = d_ranges[x];
+    if (cur.is_empty) return;
+    if (clear_nan) cur.may_be_nan = false;
+    if (!std::isnan(lo_cap) && !std::isnan(cur.lo)) {
+      cur.lo = DoubleRange::MaxBound(cur.lo, lo_cap);
+    }
+    if (!std::isnan(hi_cap) && !std::isnan(cur.hi)) {
+      cur.hi = DoubleRange::MinBound(cur.hi, hi_cap);
+    }
+    if (std::isnan(cur.lo) || std::isnan(cur.hi) || cur.lo > cur.hi) return;
+    if (cur == d_ranges[x]) return;
+    save_undo(undo, x);
+    d_ranges[x] = cur;
+  };
+  auto narrow_for_cond = [&](auto&& self, SsaValueId raw_cond, bool truth,
+                             std::vector<NarrowUndo>& undo, int depth) -> void {
+    if (depth > 8 || raw_cond == kInvalidSsaValue) return;
+    const SsaValueId cond = subst.Resolve(raw_cond);
+    const SsaInst& ci = prog.insts[cond];
+    if (ci.type != SsaType::Bool(1)) return;
+    if (ci.op == SsaOp::kNot && ci.op_count == 1U) {
+      self(self, prog.Operand(cond, 0), !truth, undo, depth + 1);
+      return;
+    }
+    if (ci.op == SsaOp::kAnd && ci.op_count == 2U && truth) {
+      self(self, prog.Operand(cond, 0), true, undo, depth + 1);
+      self(self, prog.Operand(cond, 1), true, undo, depth + 1);
+      return;
+    }
+    if (ci.op == SsaOp::kOr && ci.op_count == 2U && !truth) {
+      self(self, prog.Operand(cond, 0), false, undo, depth + 1);
+      self(self, prog.Operand(cond, 1), false, undo, depth + 1);
+      return;
+    }
+    if (ci.op == SsaOp::kIsNaN && ci.op_count == 1U && !truth) {
+      const SsaValueId x = subst.Resolve(prog.Operand(cond, 0));
+      if (!std::isnan(d_ranges[x].lo) && !std::isnan(d_ranges[x].hi)) {
+        intersect_dr(undo, x, -DoubleRange::kInf, DoubleRange::kInf,
+                     /*clear_nan=*/true);
+      }
+      return;
+    }
+    if (ci.op == SsaOp::kIsFinite && ci.op_count == 1U && truth) {
+      const SsaValueId fx = peek_f64_from_bits(prog.Operand(cond, 0));
+      if (fx != kInvalidSsaValue) {
+        constexpr double kMaxF64 = std::numeric_limits<double>::max();
+        intersect_dr(undo, fx, -kMaxF64, kMaxF64, /*clear_nan=*/true);
+      }
+      return;
+    }
+    if (ci.op == SsaOp::kIsInf && ci.op_count == 1U && !truth) {
+      const SsaValueId fx = peek_f64_from_bits(prog.Operand(cond, 0));
+      if (fx != kInvalidSsaValue && is_known_no_nan(fx)) {
+        constexpr double kMaxF64 = std::numeric_limits<double>::max();
+        intersect_dr(undo, fx, -kMaxF64, kMaxF64, /*clear_nan=*/true);
+      }
+      return;
+    }
+    if (ci.op == SsaOp::kFCmp && ci.op_count == 2U) {
+      const SsaValueId a = subst.Resolve(prog.Operand(cond, 0));
+      const SsaValueId b = subst.Resolve(prog.Operand(cond, 1));
+      if (a == b) {
+        if (truth && (ci.cmp_pred == SsaCmpPred::kOrd ||
+                      ci.cmp_pred == SsaCmpPred::kOEq ||
+                      ci.cmp_pred == SsaCmpPred::kOLe ||
+                      ci.cmp_pred == SsaCmpPred::kOGe)) {
+          intersect_dr(undo, a, -DoubleRange::kInf, DoubleRange::kInf,
+                       /*clear_nan=*/true);
+        } else if (!truth && ci.cmp_pred == SsaCmpPred::kUno) {
+          intersect_dr(undo, a, -DoubleRange::kInf, DoubleRange::kInf,
+                       /*clear_nan=*/true);
+        }
+        return;
+      }
+      SsaValueId x = kInvalidSsaValue;
+      double c = 0.0;
+      SsaCmpPred pred = ci.cmp_pred;
+      if (const_f64[b]) {
+        x = a;
+        c = std::bit_cast<double>(*const_f64[b]);
+      } else if (const_f64[a]) {
+        x = b;
+        c = std::bit_cast<double>(*const_f64[a]);
+        pred = flip_cmp_operand_order(pred);
+      } else {
+        return;
+      }
+      if (std::isnan(c)) return;
+      const bool x_no_nan = is_known_no_nan(x);
+      if (!truth) {
+        // NaN takes the false branch of ordered FCmp, so only negate ordered
+        // predicates when `x` is already proven non-NaN.
+        switch (pred) {
+          case SsaCmpPred::kUno:
+            intersect_dr(undo, x, -DoubleRange::kInf, DoubleRange::kInf,
+                         /*clear_nan=*/true);
+            return;
+          case SsaCmpPred::kUEq:
+            intersect_dr(undo, x, -DoubleRange::kInf, DoubleRange::kInf,
+                         /*clear_nan=*/true);
+            return;
+          case SsaCmpPred::kUNe: {
+            const double lo = c == 0.0 ? -0.0 : c;
+            const double hi = c == 0.0 ? 0.0 : c;
+            intersect_dr(undo, x, lo, hi, /*clear_nan=*/true);
+            return;
+          }
+          case SsaCmpPred::kOEq:
+            if (!x_no_nan) return;
+            pred = SsaCmpPred::kONe;
+            break;
+          case SsaCmpPred::kONe:
+            if (!x_no_nan) return;
+            pred = SsaCmpPred::kOEq;
+            break;
+          case SsaCmpPred::kOLt:
+            if (!x_no_nan) return;
+            pred = SsaCmpPred::kOGe;
+            break;
+          case SsaCmpPred::kOLe:
+            if (!x_no_nan) return;
+            pred = SsaCmpPred::kOGt;
+            break;
+          case SsaCmpPred::kOGt:
+            if (!x_no_nan) return;
+            pred = SsaCmpPred::kOLe;
+            break;
+          case SsaCmpPred::kOGe:
+            if (!x_no_nan) return;
+            pred = SsaCmpPred::kOLt;
+            break;
+          default:
+            return;
+        }
+      }
+      switch (pred) {
+        case SsaCmpPred::kOEq: {
+          const double lo = c == 0.0 ? -0.0 : c;
+          const double hi = c == 0.0 ? 0.0 : c;
+          intersect_dr(undo, x, lo, hi, /*clear_nan=*/true);
+          break;
+        }
+        case SsaCmpPred::kOLt: {
+          if (c == -DoubleRange::kInf) return;
+          const double hi = std::nextafter(c, -DoubleRange::kInf);
+          intersect_dr(undo, x, -DoubleRange::kInf, hi, /*clear_nan=*/true);
+          break;
+        }
+        case SsaCmpPred::kOLe: {
+          const double hi = c == 0.0 ? 0.0 : c;
+          intersect_dr(undo, x, -DoubleRange::kInf, hi, /*clear_nan=*/true);
+          break;
+        }
+        case SsaCmpPred::kOGt: {
+          if (c == DoubleRange::kInf) return;
+          const double lo = std::nextafter(c, DoubleRange::kInf);
+          intersect_dr(undo, x, lo, DoubleRange::kInf, /*clear_nan=*/true);
+          break;
+        }
+        case SsaCmpPred::kOGe: {
+          const double lo = c == 0.0 ? -0.0 : c;
+          intersect_dr(undo, x, lo, DoubleRange::kInf, /*clear_nan=*/true);
+          break;
+        }
+        case SsaCmpPred::kONe:
+        case SsaCmpPred::kOrd:
+          intersect_dr(undo, x, -DoubleRange::kInf, DoubleRange::kInf,
+                       /*clear_nan=*/true);
+          break;
+        default:
+          break;
+      }
+      return;
+    }
+    if (ci.op == SsaOp::kICmp && ci.op_count == 2U) {
+      const SsaValueId a = subst.Resolve(prog.Operand(cond, 0));
+      const SsaValueId b = subst.Resolve(prog.Operand(cond, 1));
+      const SsaType op_ty = prog.insts[a].type;
+      if (!is_int_up_to_64(op_ty) || op_ty.lanes != 1U) return;
+      SsaValueId x = kInvalidSsaValue;
+      int64_t raw_c = 0;
+      SsaCmpPred pred = ci.cmp_pred;
+      if (const_i[b]) {
+        x = a;
+        raw_c = *const_i[b];
+      } else if (const_i[a]) {
+        x = b;
+        raw_c = *const_i[a];
+        pred = flip_cmp_operand_order(pred);
+      } else {
+        return;
+      }
+      if (!truth) pred = negate_icmp_pred(pred);
+      const uint32_t bits = op_ty.ScalarBits();
+      const bool is_u =
+          op_ty.IsUnsigned() || op_ty.kind == SsaScalarKind::kBool;
+      IntRange bound = IntRange::Full();
+      if (pred == SsaCmpPred::kULt || pred == SsaCmpPred::kULe ||
+          pred == SsaCmpPred::kUGt || pred == SsaCmpPred::kUGe) {
+        const uint64_t uc = MaskToBits(static_cast<uint64_t>(raw_c), bits);
+        if (uc > static_cast<uint64_t>(IntRange::kMax)) return;
+        const auto sc = static_cast<int64_t>(uc);
+        switch (pred) {
+          case SsaCmpPred::kULe:
+            if (!is_u && uc > signed_max_for_bits(bits)) return;
+            bound = IntRange::Bounded(0, sc);
+            break;
+          case SsaCmpPred::kULt:
+            if (uc == 0ULL) return;
+            if (!is_u && uc > signed_max_for_bits(bits)) return;
+            bound = IntRange::Bounded(0, sc - 1);
+            break;
+          case SsaCmpPred::kUGe:
+            // Negative / MSB=1 values satisfy unsigned >= sc.
+            if (ranges[x].is_empty || ranges[x].lo < 0) return;
+            bound = IntRange::Bounded(sc, IntRange::kMax);
+            break;
+          case SsaCmpPred::kUGt:
+            if (ranges[x].is_empty || ranges[x].lo < 0 ||
+                sc == IntRange::kMax) {
+              return;
+            }
+            bound = IntRange::Bounded(sc + 1, IntRange::kMax);
+            break;
+          default:
+            return;
+        }
+      } else {
+        if (is_u && bits == 64U &&
+            (pred == SsaCmpPred::kEq || pred == SsaCmpPred::kNe)) {
+          // Signed IntRange cannot represent u64 values >= 2^63 cleanly.
+          return;
+        }
+        if (is_signed_icmp_pred(pred) && is_u && bits < 64U) {
+          const uint64_t smax = signed_max_for_bits(bits);
+          const uint64_t uc = MaskToBits(static_cast<uint64_t>(raw_c), bits);
+          if (ranges[x].is_empty || ranges[x].lo < 0 ||
+              static_cast<uint64_t>(ranges[x].hi) > smax || uc > smax) {
+            return;
+          }
+        }
+        const int64_t c =
+            is_u ? static_cast<int64_t>(
+                       MaskToBits(static_cast<uint64_t>(raw_c), bits))
+                 : SignExtendBits(static_cast<uint64_t>(raw_c), bits);
+        switch (pred) {
+          case SsaCmpPred::kEq:
+            bound = IntRange::Singleton(c);
+            break;
+          case SsaCmpPred::kSLe:
+            bound = IntRange::Bounded(IntRange::kMin, c);
+            break;
+          case SsaCmpPred::kSLt:
+            if (c == IntRange::kMin) return;
+            bound = IntRange::Bounded(IntRange::kMin, c - 1);
+            break;
+          case SsaCmpPred::kSGe:
+            bound = IntRange::Bounded(c, IntRange::kMax);
+            break;
+          case SsaCmpPred::kSGt:
+            if (c == IntRange::kMax) return;
+            bound = IntRange::Bounded(c + 1, IntRange::kMax);
+            break;
+          default:
+            return;
+        }
+      }
+      const IntRange inter = IntRange::Intersect(ranges[x], bound);
+      if (inter.is_empty || inter == ranges[x]) return;
+      save_undo(undo, x);
+      ranges[x] = inter;
+      if (is_narrow_unsigned_or_64(op_ty) &&
+          op_ty.kind != SsaScalarKind::kU64) {
+        const KnownBits inter_kb =
+            KnownBits::Intersect(masked_kb(x), KnownBits::FromIntRange(inter));
+        set_kb_safe(x, inter_kb);
+      }
+    }
+  };
+
+  auto compute_counted_iv_range = [&](SsaRegionId rid) -> IntRange {
+    const SsaRegion& reg = prog.regions[rid];
+    const bool is_counted = reg.kind == SsaRegionKind::kLoopTile ||
+                            reg.kind == SsaRegionKind::kLoopWord64 ||
+                            reg.kind == SsaRegionKind::kLoopVec ||
+                            reg.kind == SsaRegionKind::kLoopRun;
+    if (!is_counted || reg.loop_step != kInvalidSsaValue ||
+        reg.loop_begin == kInvalidSsaValue ||
+        reg.loop_end == kInvalidSsaValue) {
+      return IntRange::Full();
+    }
+    const SsaValueId lb_id = subst.Resolve(reg.loop_begin);
+    const SsaValueId le_id = subst.Resolve(reg.loop_end);
+    if (!const_i[lb_id] || !const_i[le_id]) return IntRange::Full();
+    const SsaType iv_ty = prog.insts[lb_id].type;
+    if (!is_int_up_to_64(iv_ty) || iv_ty.lanes != 1U ||
+        iv_ty.ScalarBits() != 64U) {
+      return IntRange::Full();
+    }
+    const uint32_t bits = iv_ty.ScalarBits();
+    const uint64_t type_umax = MaskToBits(~uint64_t{0}, bits);
+    const uint64_t step =
+        reg.kind == SsaRegionKind::kLoopWord64
+            ? 64ULL
+            : (reg.kind == SsaRegionKind::kLoopTile
+                   ? static_cast<uint64_t>(reg.tile_rows)
+                   : static_cast<uint64_t>(std::max<uint8_t>(reg.lanes, 1U)));
+    const uint64_t lb =
+        MaskToBits(static_cast<uint64_t>(*const_i[lb_id]), bits);
+    const uint64_t le =
+        MaskToBits(static_cast<uint64_t>(*const_i[le_id]), bits);
+    if (step == 0ULL || lb >= le ||
+        le > static_cast<uint64_t>(IntRange::kMax) || le > type_umax) {
+      return IntRange::Full();
+    }
+    const uint64_t k = (le - 1ULL - lb) / step;
+    const uint64_t max_iv = lb + k * step;
+    if (max_iv > type_umax || step > type_umax - max_iv) {
+      // Next IV increment would wrap past 2^bits.
+      return IntRange::Full();
+    }
+    return IntRange::Bounded(static_cast<int64_t>(lb),
+                             static_cast<int64_t>(max_iv));
+  };
 
   // Pre-index overflow-bit `kRegionResult(prod, aux=1)` so elision is O(1).
   std::unordered_map<SsaInstId, std::vector<SsaInstId>> ovf_res_of;
@@ -1452,21 +2101,60 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   }
 
   auto walk = [&](auto&& self, SsaRegionId rid) -> void {
+    const IntRange counted_iv_range = compute_counted_iv_range(rid);
     for (size_t idx = 0; idx < prog.regions[rid].insts.size(); ++idx) {
       const SsaInstId id = prog.regions[rid].insts[idx];
       SsaInst& inst = prog.insts[id];
+      const SsaType inst_ty = inst.type;
 
+      init_type_facts(id, inst_ty);
+
+      if (inst.op == SsaOp::kRegionArg) {
+        // Induction variable (aux==0) gets proven counted bounds; loop-carried
+        // values (aux>=1) stay conservatively top (never seeded from inits).
+        if (inst.aux == 0U && !counted_iv_range.is_empty &&
+            !counted_iv_range.IsFull()) {
+          ranges[id] = counted_iv_range;
+          if (is_narrow_unsigned_or_64(inst_ty) &&
+              inst_ty.kind != SsaScalarKind::kU64) {
+            set_kb_safe(id, KnownBits::FromIntRange(counted_iv_range));
+          }
+        }
+        continue;
+      }
       if (inst.op == SsaOp::kConstInt) {
         const int64_t val =
-            inst.type.kind == SsaScalarKind::kBool
+            inst_ty.kind == SsaScalarKind::kBool
                 ? static_cast<int64_t>(static_cast<uint64_t>(inst.imm) & 1ULL)
                 : inst.imm;
         const_i[id] = val;
-        ranges[id] = IntRange{val, val};
+        if (inst_ty.kind == SsaScalarKind::kBool) {
+          ranges[id] = IntRange::Singleton(val);
+          known_bits[id] = make_bool_kb(val);
+        } else if (is_int_up_to_64(inst_ty)) {
+          const uint32_t bits = inst_ty.ScalarBits();
+          const int64_t rv =
+              inst_ty.IsUnsigned() && bits < 64U
+                  ? static_cast<int64_t>(
+                        MaskToBits(static_cast<uint64_t>(val), bits))
+                  : (bits < 64U
+                         ? SignExtendBits(static_cast<uint64_t>(val), bits)
+                         : val);
+          ranges[id] = IntRange::Singleton(rv);
+          known_bits[id] = make_int_kb(inst_ty, val);
+        }
         continue;
       }
       if (inst.op == SsaOp::kConstF64) {
-        const_f64[id] = static_cast<uint64_t>(inst.imm);
+        const auto bits = static_cast<uint64_t>(inst.imm);
+        const_f64[id] = bits;
+        d_ranges[id] = DoubleRange::Singleton(std::bit_cast<double>(bits));
+        continue;
+      }
+      if (inst.op == SsaOp::kLoadAt && inst_ty.kind == SsaScalarKind::kF64 &&
+          (inst.flags & 2U) != 0U) {
+        constexpr double kMaxF64 = std::numeric_limits<double>::max();
+        d_ranges[id] = DoubleRange::Finite(-kMaxF64, kMaxF64);
         continue;
       }
       if (inst.op == SsaOp::kRegion) {
@@ -1474,59 +2162,167 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         // append new shift-constant instructions to `prog.insts`, reallocating
         // its backing storage and invalidating `inst`.
         const SsaRegionId sub_id = inst.sub_region;
-        self(self, sub_id);
-        const SsaRegionId else_id =
-            prog.regions[sub_id].kind == SsaRegionKind::kIf
-                ? prog.regions[sub_id].else_region
-                : kInvalidSsaRegion;
-        if (else_id != kInvalidSsaRegion) {
-          self(self, else_id);
+        const SsaRegionKind sub_kind = prog.regions[sub_id].kind;
+        if (sub_kind == SsaRegionKind::kIf) {
+          const SsaValueId cond = prog.regions[sub_id].loop_begin;
+          const SsaRegionId else_id = prog.regions[sub_id].else_region;
+          std::vector<NarrowUndo> undo_then;
+          narrow_for_cond(narrow_for_cond, cond, /*truth=*/true, undo_then, 0);
+          self(self, sub_id);
+          restore_undo(undo_then);
+          if (else_id != kInvalidSsaRegion) {
+            std::vector<NarrowUndo> undo_else;
+            narrow_for_cond(narrow_for_cond, cond, /*truth=*/false, undo_else,
+                            0);
+            self(self, else_id);
+            restore_undo(undo_else);
+          }
+          continue;
         }
+        self(self, sub_id);
         const std::vector<SsaRegionId> stages = prog.regions[sub_id].sub_stages;
         for (const SsaRegionId sr : stages) self(self, sr);
         continue;
       }
 
+      auto fold_to_bool = [&](bool val, bool via_double_range) {
+        const int64_t iv = val ? 1 : 0;
+        inst.op = SsaOp::kConstInt;
+        inst.op_count = 0;
+        inst.imm = iv;
+        const_i[id] = iv;
+        ranges[id] = IntRange::Singleton(iv);
+        known_bits[id] = make_bool_kb(iv);
+        ++stats.const_cmp_folded;
+        if (via_double_range) ++stats.double_range_proven;
+      };
+      auto fold_to_int = [&](int64_t val) {
+        inst.op = SsaOp::kConstInt;
+        inst.op_count = 0;
+        inst.imm = val;
+        const_i[id] = val;
+        const uint32_t bits = inst_ty.ScalarBits();
+        const int64_t rv =
+            inst_ty.kind == SsaScalarKind::kBool
+                ? static_cast<int64_t>(static_cast<uint64_t>(val) & 1ULL)
+                : (inst_ty.IsUnsigned() && bits < 64U
+                       ? static_cast<int64_t>(
+                             MaskToBits(static_cast<uint64_t>(val), bits))
+                       : (bits < 64U
+                              ? SignExtendBits(static_cast<uint64_t>(val), bits)
+                              : val));
+        ranges[id] = IntRange::Singleton(rv);
+        known_bits[id] = inst_ty.kind == SsaScalarKind::kBool
+                             ? make_bool_kb(val)
+                             : make_int_kb(inst_ty, val);
+        ++stats.constants_folded;
+      };
+      auto try_fold_from_kb = [&]() -> bool {
+        if (!is_int_up_to_64(inst_ty) || inst.op == SsaOp::kConstInt ||
+            inst.check_mode == SsaCheckMode::kCheckedOvf) {
+          return false;
+        }
+        const uint32_t bits = inst_ty.ScalarBits();
+        const uint64_t mask = MaskToBits(~uint64_t{0}, bits);
+        const KnownBits kb = known_bits[id];
+        if ((kb.zero & kb.one) != 0ULL || ((kb.zero | kb.one) & mask) != mask) {
+          return false;
+        }
+        const uint64_t uval = kb.one & mask;
+        const int64_t sval =
+            (inst_ty.IsUnsigned() || inst_ty.kind == SsaScalarKind::kBool ||
+             bits == 64U)
+                ? static_cast<int64_t>(uval)
+                : SignExtendBits(uval, bits);
+        fold_to_int(sval);
+        return true;
+      };
+
       // Constant-fold null-ptr checks against kConstNullPtr (scalar only).
       if ((inst.op == SsaOp::kIsNullPtr || inst.op == SsaOp::kIsNotNullPtr) &&
-          inst.op_count == 1U && inst.type.kind == SsaScalarKind::kBool &&
-          inst.type.lanes == 1U) {
+          inst.op_count == 1U && inst_ty.kind == SsaScalarKind::kBool &&
+          inst_ty.lanes == 1U) {
         const SsaValueId p = subst.Resolve(prog.Operand(id, 0));
         if (prog.insts[p].op == SsaOp::kConstNullPtr) {
-          const int64_t val = inst.op == SsaOp::kIsNullPtr ? 1 : 0;
-          inst.op = SsaOp::kConstInt;
-          inst.op_count = 0;
-          inst.imm = val;
-          const_i[id] = val;
-          ranges[id] = IntRange{val, val};
-          ++stats.const_cmp_folded;
+          fold_to_bool(inst.op == SsaOp::kIsNullPtr,
+                       /*via_double_range=*/false);
           continue;
         }
       }
 
-      // Strict constant folding for scalar/uniform-splat `kICmp` (preserves
-      // signed/unsigned semantics and bit-width truncation).
+      // Constant & DoubleRange folding for kIsNaN / kIsInf / kIsFinite.
+      if (inst.op == SsaOp::kIsNaN && inst.op_count == 1U &&
+          inst_ty.kind == SsaScalarKind::kBool) {
+        const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
+        if (const_f64[a]) {
+          fold_to_bool(std::isnan(std::bit_cast<double>(*const_f64[a])),
+                       /*via_double_range=*/false);
+          continue;
+        }
+        if (is_known_no_nan(a)) {
+          fold_to_bool(false, /*via_double_range=*/true);
+          continue;
+        }
+      }
+      if ((inst.op == SsaOp::kIsFinite || inst.op == SsaOp::kIsInf) &&
+          inst.op_count == 1U && inst_ty.kind == SsaScalarKind::kBool) {
+        const SsaValueId fx = peek_f64_from_bits(prog.Operand(id, 0));
+        if (fx != kInvalidSsaValue) {
+          if (const_f64[fx]) {
+            const double dv = std::bit_cast<double>(*const_f64[fx]);
+            fold_to_bool(inst.op == SsaOp::kIsFinite ? std::isfinite(dv)
+                                                     : std::isinf(dv),
+                         /*via_double_range=*/false);
+            continue;
+          }
+          if (d_ranges[fx].IsFiniteNoNan() && !d_ranges[fx].is_empty) {
+            fold_to_bool(inst.op == SsaOp::kIsFinite,
+                         /*via_double_range=*/true);
+            continue;
+          }
+        }
+      }
+
+      // Strict constant, KnownBits, and IntRange folding for `kICmp`.
       if (inst.op == SsaOp::kICmp && inst.op_count == 2U) {
         const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
         const SsaValueId b = subst.Resolve(prog.Operand(id, 1));
         const SsaType op_ty = prog.insts[a].type;
-        if ((op_ty.kind == SsaScalarKind::kBool ||
-             (op_ty.IsInt() && op_ty.ScalarBits() <= 64U)) &&
-            const_i[a] && const_i[b]) {
-          const bool res = EvalConstICmp(inst.cmp_pred, *const_i[a],
-                                         *const_i[b], op_ty.ScalarBits());
-          const int64_t iv = res ? 1 : 0;
-          inst.op = SsaOp::kConstInt;
-          inst.op_count = 0;
-          inst.imm = iv;
-          const_i[id] = iv;
-          ranges[id] = IntRange{iv, iv};
-          ++stats.const_cmp_folded;
-          continue;
+        if (is_int_up_to_64(op_ty)) {
+          if (const_i[a] && const_i[b]) {
+            fold_to_bool(EvalConstICmp(inst.cmp_pred, *const_i[a], *const_i[b],
+                                       op_ty.ScalarBits()),
+                         /*via_double_range=*/false);
+            continue;
+          }
+          const uint64_t mask = MaskToBits(~uint64_t{0}, op_ty.ScalarBits());
+          const KnownBits ka = masked_kb(a);
+          const KnownBits kb = masked_kb(b);
+          if (((ka.one & kb.zero) | (ka.zero & kb.one)) & mask) {
+            if (inst.cmp_pred == SsaCmpPred::kEq) {
+              fold_to_bool(false, /*via_double_range=*/false);
+              continue;
+            }
+            if (inst.cmp_pred == SsaCmpPred::kNe) {
+              fold_to_bool(true, /*via_double_range=*/false);
+              continue;
+            }
+          }
+          const bool allow_unsigned = op_ty.IsUnsigned() ||
+                                      op_ty.kind == SsaScalarKind::kBool ||
+                                      (ranges[a].lo >= 0 && ranges[b].lo >= 0);
+          const bool is_u =
+              op_ty.IsUnsigned() || op_ty.kind == SsaScalarKind::kBool;
+          if (const auto res =
+                  eval_range_icmp(inst.cmp_pred, ranges[a], ranges[b],
+                                  allow_unsigned, op_ty.ScalarBits(), is_u)) {
+            fold_to_bool(*res, /*via_double_range=*/false);
+            continue;
+          }
         }
       }
 
-      // Strict IEEE-754 constant folding for scalar/uniform-splat `kFCmp`
+      // Strict IEEE-754 constant & DoubleRange folding for `kFCmp`
       // (preserves NaN ordering and -0.0 == +0.0 without fast-math flags).
       if (inst.op == SsaOp::kFCmp && inst.op_count == 2U) {
         const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
@@ -1534,39 +2330,118 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         if (const_f64[a] && const_f64[b]) {
           if (const auto res =
                   EvalConstFCmp(inst.cmp_pred, *const_f64[a], *const_f64[b])) {
-            const int64_t iv = *res ? 1 : 0;
-            inst.op = SsaOp::kConstInt;
-            inst.op_count = 0;
-            inst.imm = iv;
-            const_i[id] = iv;
-            ranges[id] = IntRange{iv, iv};
-            ++stats.const_cmp_folded;
+            fold_to_bool(*res, /*via_double_range=*/false);
             continue;
           }
+        } else if (const auto res = eval_range_fcmp(inst.cmp_pred, a, b)) {
+          fold_to_bool(*res, /*via_double_range=*/true);
+          continue;
         }
+      }
+
+      // DoubleRange propagation for floating-point ALU and int->float casts.
+      if (inst_ty.kind == SsaScalarKind::kF64) {
+        switch (inst.op) {
+          case SsaOp::kFAdd:
+            if (inst.op_count == 2U) {
+              d_ranges[id] = DoubleRange::FromChecked(DoubleRange::Add(
+                  d_ranges[subst.Resolve(prog.Operand(id, 0))],
+                  d_ranges[subst.Resolve(prog.Operand(id, 1))]));
+            }
+            break;
+          case SsaOp::kFSub:
+            if (inst.op_count == 2U) {
+              d_ranges[id] = DoubleRange::FromChecked(DoubleRange::Sub(
+                  d_ranges[subst.Resolve(prog.Operand(id, 0))],
+                  d_ranges[subst.Resolve(prog.Operand(id, 1))]));
+            }
+            break;
+          case SsaOp::kFMul:
+            if (inst.op_count == 2U) {
+              d_ranges[id] = DoubleRange::FromChecked(DoubleRange::Mul(
+                  d_ranges[subst.Resolve(prog.Operand(id, 0))],
+                  d_ranges[subst.Resolve(prog.Operand(id, 1))]));
+            }
+            break;
+          case SsaOp::kFDiv:
+            if (inst.op_count == 2U) {
+              d_ranges[id] = DoubleRange::FromChecked(DoubleRange::Div(
+                  d_ranges[subst.Resolve(prog.Operand(id, 0))],
+                  d_ranges[subst.Resolve(prog.Operand(id, 1))]));
+            }
+            break;
+          case SsaOp::kFNeg:
+            if (inst.op_count == 1U) {
+              d_ranges[id] = DoubleRange::Neg(
+                  d_ranges[subst.Resolve(prog.Operand(id, 0))]);
+            }
+            break;
+          case SsaOp::kFAbs:
+            if (inst.op_count == 1U) {
+              d_ranges[id] = DoubleRange::Abs(
+                  d_ranges[subst.Resolve(prog.Operand(id, 0))]);
+            }
+            break;
+          case SsaOp::kSIToFP:
+            if (inst.op_count == 1U) {
+              const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
+              if (is_int_up_to_64(prog.insts[a].type)) {
+                d_ranges[id] = DoubleRange::FromIntRange(ranges[a]);
+              }
+            }
+            break;
+          case SsaOp::kUIToFP:
+            if (inst.op_count == 1U) {
+              const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
+              const SsaType src_ty = prog.insts[a].type;
+              if (is_int_up_to_64(src_ty)) {
+                if (ranges[a].lo >= 0) {
+                  d_ranges[id] = DoubleRange::FromIntRange(ranges[a]);
+                } else {
+                  const uint64_t umax =
+                      MaskToBits(~uint64_t{0}, src_ty.ScalarBits());
+                  d_ranges[id] =
+                      DoubleRange::Finite(0.0, static_cast<double>(umax));
+                }
+              }
+            }
+            break;
+          case SsaOp::kSelect:
+            if (inst.op_count == 3U) {
+              const SsaValueId c = subst.Resolve(prog.Operand(id, 0));
+              const SsaValueId t = subst.Resolve(prog.Operand(id, 1));
+              const SsaValueId f = subst.Resolve(prog.Operand(id, 2));
+              if (t == f) {
+                subst.Bind(id, t);
+                ++stats.strength_reduced;
+              } else if (const_i[c]) {
+                subst.Bind(id, *const_i[c] != 0 ? t : f);
+                ++stats.constants_folded;
+              } else {
+                d_ranges[id] = DoubleRange::Union(d_ranges[t], d_ranges[f]);
+              }
+            }
+            break;
+          default:
+            break;
+        }
+        continue;
       }
 
       // Constant folding & identities for boolean ops (`kBool`), masking
       // truthiness to bit 0 to match `lamb_ssa_codegen.cpp` (`raw &= 1ULL`).
-      if (inst.type.kind == SsaScalarKind::kBool) {
+      if (inst_ty.kind == SsaScalarKind::kBool) {
         auto bool_val = [](int64_t raw) noexcept {
           return (static_cast<uint64_t>(raw) & 1ULL) != 0ULL;
         };
-        auto fold_const_bool = [&](bool val) {
-          const int64_t iv = val ? 1 : 0;
-          inst.op = SsaOp::kConstInt;
-          inst.op_count = 0;
-          inst.imm = iv;
-          const_i[id] = iv;
-          ranges[id] = IntRange{iv, iv};
-          ++stats.constants_folded;
-        };
+        auto fold_const_bool = [&](bool val) { fold_to_int(val ? 1 : 0); };
         if (inst.op == SsaOp::kNot && inst.op_count == 1U) {
           const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
           if (const_i[a]) {
             fold_const_bool(!bool_val(*const_i[a]));
             continue;
           }
+          set_kb_safe(id, KnownBits::Not(masked_kb(a)));
         } else if (inst.op_count == 2U &&
                    (inst.op == SsaOp::kAnd || inst.op == SsaOp::kOr ||
                     inst.op == SsaOp::kXor)) {
@@ -1610,6 +2485,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
               ++stats.strength_reduced;
               continue;
             }
+            set_kb_safe(id, KnownBits::And(masked_kb(a), masked_kb(b)));
           } else if (inst.op == SsaOp::kOr) {
             if ((ca && bool_val(*ca)) || (cb && bool_val(*cb))) {
               const SsaValueId one_id = (ca && bool_val(*ca)) ? a : b;
@@ -1636,15 +2512,54 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
               ++stats.strength_reduced;
               continue;
             }
+            set_kb_safe(id, KnownBits::Or(masked_kb(a), masked_kb(b)));
+          } else if (inst.op == SsaOp::kXor) {
+            set_kb_safe(id, KnownBits::Xor(masked_kb(a), masked_kb(b)));
           }
+          if (try_fold_from_kb()) continue;
         }
       }
 
-      if (inst.op_count == 2U && inst.type.IsInt()) {
+      // Unary integer transfer: `kZExt`.
+      if (inst.op == SsaOp::kZExt && inst.op_count == 1U &&
+          is_int_up_to_64(inst_ty)) {
+        const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
+        const SsaType src_ty = prog.insts[a].type;
+        const uint32_t src_bits = src_ty.ScalarBits();
+        const uint32_t dst_bits = inst_ty.ScalarBits();
+        if (is_int_up_to_64(src_ty) && src_bits <= dst_bits) {
+          if (const_i[a]) {
+            const uint64_t zval =
+                MaskToBits(static_cast<uint64_t>(*const_i[a]), src_bits);
+            fold_to_int(static_cast<int64_t>(zval));
+            continue;
+          }
+          const KnownBits ka = masked_kb(a);
+          set_kb_safe(id, ka);
+          if (src_bits < 64U && src_bits < dst_bits) {
+            const uint64_t src_mask = MaskToBits(~uint64_t{0}, src_bits);
+            IntRange zr = IntRange::Bounded(0, static_cast<int64_t>(src_mask));
+            if (!ranges[a].is_empty && ranges[a].lo >= 0 &&
+                static_cast<uint64_t>(ranges[a].hi) <= src_mask) {
+              const IntRange inter = IntRange::Intersect(zr, ranges[a]);
+              if (!inter.is_empty) zr = inter;
+            }
+            ranges[id] = zr;
+          }
+          refine_int_from_kb(id, inst_ty);
+          if (try_fold_from_kb()) continue;
+        }
+        continue;
+      }
+
+      if (inst.op_count == 2U && inst_ty.IsInt() &&
+          inst_ty.ScalarBits() <= 64U) {
         const SsaValueId a = subst.Resolve(prog.Operand(id, 0));
         const SsaValueId b = subst.Resolve(prog.Operand(id, 1));
         const auto ca = const_i[a];
         const auto cb = const_i[b];
+        const uint32_t bits = inst_ty.ScalarBits();
+        const uint64_t type_mask = MaskToBits(~uint64_t{0}, bits);
 
         // Propagate IntRange and elide proven-safe checked overflow.
         auto clear_ovf_results = [&](SsaInstId prod) {
@@ -1656,36 +2571,85 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
             ri.op_count = 0;
             ri.imm = 0;
             const_i[k] = 0;
-            ranges[k] = IntRange{0, 0};
+            ranges[k] = IntRange::Singleton(0);
+            known_bits[k] = make_bool_kb(0);
           }
         };
-        if (inst.op == SsaOp::kAdd && !inst.type.IsUnsigned() &&
-            inst.type.ScalarBits() == 64U) {
-          __extension__ using I128 = __int128;
-          const I128 lo = static_cast<I128>(ranges[a].lo) + ranges[b].lo;
-          const I128 hi = static_cast<I128>(ranges[a].hi) + ranges[b].hi;
-          if (lo >= INT64_MIN && hi <= INT64_MAX) {
-            ranges[id] =
-                IntRange{static_cast<int64_t>(lo), static_cast<int64_t>(hi)};
+        if (inst.op == SsaOp::kAdd && !inst_ty.IsUnsigned() && bits == 64U) {
+          const CheckedIntRange res = IntRange::Add(ranges[a], ranges[b]);
+          if (res.overflow_free && !res.is_empty) {
+            ranges[id] = IntRange::FromChecked(res);
+            set_kb_safe(id, KnownBits::FromIntRange(ranges[id]));
             if (inst.check_mode == SsaCheckMode::kCheckedOvf) {
               inst.check_mode = SsaCheckMode::kNsw;
               clear_ovf_results(id);
               ++stats.ovf_checks_elided;
             }
           }
-        } else if (inst.op == SsaOp::kSub && !inst.type.IsUnsigned() &&
-                   inst.type.ScalarBits() == 64U) {
-          __extension__ using I128 = __int128;
-          const I128 lo = static_cast<I128>(ranges[a].lo) - ranges[b].hi;
-          const I128 hi = static_cast<I128>(ranges[a].hi) - ranges[b].lo;
-          if (lo >= INT64_MIN && hi <= INT64_MAX) {
-            ranges[id] =
-                IntRange{static_cast<int64_t>(lo), static_cast<int64_t>(hi)};
+        } else if (inst.op == SsaOp::kSub && !inst_ty.IsUnsigned() &&
+                   bits == 64U) {
+          const CheckedIntRange res = IntRange::Sub(ranges[a], ranges[b]);
+          if (res.overflow_free && !res.is_empty) {
+            ranges[id] = IntRange::FromChecked(res);
+            set_kb_safe(id, KnownBits::FromIntRange(ranges[id]));
             if (inst.check_mode == SsaCheckMode::kCheckedOvf) {
               inst.check_mode = SsaCheckMode::kNsw;
               clear_ovf_results(id);
               ++stats.ovf_checks_elided;
             }
+          }
+        } else if (inst.op == SsaOp::kMul && !inst_ty.IsUnsigned() &&
+                   bits == 64U) {
+          const CheckedIntRange res = IntRange::Mul(ranges[a], ranges[b]);
+          if (res.overflow_free && !res.is_empty) {
+            ranges[id] = IntRange::FromChecked(res);
+            set_kb_safe(id, KnownBits::FromIntRange(ranges[id]));
+            if (inst.check_mode == SsaCheckMode::kCheckedOvf) {
+              inst.check_mode = SsaCheckMode::kNsw;
+              clear_ovf_results(id);
+              ++stats.ovf_checks_elided;
+            }
+          }
+        } else if (inst.op == SsaOp::kAnd) {
+          set_kb_safe(id, KnownBits::And(masked_kb(a), masked_kb(b)));
+          if (!ranges[a].is_empty && !ranges[b].is_empty) {
+            if (ranges[a].lo >= 0 && ranges[b].lo >= 0) {
+              ranges[id] =
+                  IntRange::Bounded(0, std::min(ranges[a].hi, ranges[b].hi));
+            } else if (ranges[b].lo >= 0) {
+              ranges[id] = IntRange::Bounded(0, ranges[b].hi);
+            } else if (ranges[a].lo >= 0) {
+              ranges[id] = IntRange::Bounded(0, ranges[a].hi);
+            }
+          }
+          refine_int_from_kb(id, inst_ty);
+        } else if (inst.op == SsaOp::kOr) {
+          set_kb_safe(id, KnownBits::Or(masked_kb(a), masked_kb(b)));
+          refine_int_from_kb(id, inst_ty);
+        } else if (inst.op == SsaOp::kXor) {
+          set_kb_safe(id, KnownBits::Xor(masked_kb(a), masked_kb(b)));
+          refine_int_from_kb(id, inst_ty);
+        } else if (inst.op == SsaOp::kShl && cb) {
+          const uint64_t sh = static_cast<uint64_t>(*cb);
+          if (sh < bits) {
+            set_kb_safe(id, KnownBits::Shl(masked_kb(a), sh));
+            refine_int_from_kb(id, inst_ty);
+          }
+        } else if (inst.op == SsaOp::kLShr && cb) {
+          const uint64_t sh = static_cast<uint64_t>(*cb);
+          if (sh < bits) {
+            set_kb_safe(id, KnownBits::Lshr(masked_kb(a), sh));
+            if (!ranges[a].is_empty && ranges[a].lo >= 0 &&
+                (bits < 64U ? static_cast<uint64_t>(ranges[a].hi) <= type_mask
+                            : true)) {
+              ranges[id] =
+                  IntRange::Bounded(ranges[a].lo >> sh, ranges[a].hi >> sh);
+            } else if (sh > 0U && (type_mask >> sh) <=
+                                      static_cast<uint64_t>(IntRange::kMax)) {
+              ranges[id] =
+                  IntRange::Bounded(0, static_cast<int64_t>(type_mask >> sh));
+            }
+            refine_int_from_kb(id, inst_ty);
           }
         }
 
@@ -1714,28 +2678,26 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
               folded = static_cast<int64_t>(ua ^ ub);
               break;
             case SsaOp::kShl:
-              if (ub < inst.type.ScalarBits()) {
+              if (ub < bits) {
                 folded = static_cast<int64_t>(ua << ub);
               }
               break;
             case SsaOp::kLShr:
-              if (ub < inst.type.ScalarBits()) {
-                folded = static_cast<int64_t>(ua >> ub);
+              if (ub < bits) {
+                folded = static_cast<int64_t>(MaskToBits(ua, bits) >> ub);
               }
               break;
             default:
               break;
           }
           if (folded) {
-            inst.op = SsaOp::kConstInt;
-            inst.op_count = 0;
-            inst.imm = *folded;
-            const_i[id] = *folded;
-            ranges[id] = IntRange{*folded, *folded};
-            ++stats.constants_folded;
+            fold_to_int(*folded);
             continue;
           }
         }
+
+        // Fold integer ops whose result is fully determined by KnownBits.
+        if (try_fold_from_kb()) continue;
 
         // Algebraic identities & power-of-two strength reduction.
         if (inst.check_mode != SsaCheckMode::kCheckedOvf) {
@@ -1754,6 +2716,11 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
             ++stats.strength_reduced;
             continue;
           }
+          if (inst.op == SsaOp::kMul &&
+              ((cb && *cb == 0) || (ca && *ca == 0))) {
+            fold_to_int(0);
+            continue;
+          }
           if (inst.op == SsaOp::kMul && cb && *cb == 1) {
             subst.Bind(id, a);
             ++stats.strength_reduced;
@@ -1768,19 +2735,20 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
             const bool from_lhs = !cb && ca.has_value();
             const int64_t factor = from_lhs ? *ca : *cb;
             unsigned sh = 0;
-            if (IsPow2Positive(factor, &sh) && sh > 0 &&
-                sh < inst.type.ScalarBits()) {
+            if (IsPow2Positive(factor, &sh) && sh > 0 && sh < bits) {
               // Replace `mul x, 2^sh` (or `mul 2^sh, x`) -> `shl x, sh`.
               const auto sh_id = static_cast<SsaValueId>(prog.insts.size());
               SsaInst sh_c;
               sh_c.op = SsaOp::kConstInt;
-              sh_c.type = inst.type;
+              sh_c.type = inst_ty;
               sh_c.imm = static_cast<int64_t>(sh);
               prog.insts.push_back(sh_c);
               const_i.push_back(static_cast<int64_t>(sh));
               const_f64.push_back(std::nullopt);
-              ranges.push_back(
-                  IntRange{static_cast<int64_t>(sh), static_cast<int64_t>(sh)});
+              ranges.push_back(IntRange::Singleton(static_cast<int64_t>(sh)));
+              known_bits.push_back(
+                  make_int_kb(inst_ty, static_cast<int64_t>(sh)));
+              d_ranges.push_back(DoubleRange::Full());
               SsaRegion& reg = prog.regions[rid];
               reg.insts.insert(reg.insts.begin() + static_cast<ptrdiff_t>(idx),
                                sh_id);
@@ -1807,7 +2775,8 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         }
       }
 
-      // Select(cond, x, x) -> x; Select(const_bool, t, f) -> t/f.
+      // Select(cond, x, x) -> x; Select(const_bool, t, f) -> t/f; otherwise
+      // join IntRange & KnownBits across arms.
       if (inst.op == SsaOp::kSelect && inst.op_count == 3U) {
         const SsaValueId c = subst.Resolve(prog.Operand(id, 0));
         const SsaValueId t = subst.Resolve(prog.Operand(id, 1));
@@ -1818,6 +2787,11 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         } else if (const_i[c]) {
           subst.Bind(id, *const_i[c] != 0 ? t : f);
           ++stats.constants_folded;
+        } else if (is_int_up_to_64(inst_ty)) {
+          ranges[id] = IntRange::Union(ranges[t], ranges[f]);
+          set_kb_safe(id, KnownBits::Union(masked_kb(t), masked_kb(f)));
+          refine_int_from_kb(id, inst_ty);
+          (void)try_fold_from_kb();
         }
       }
     }

@@ -2042,6 +2042,12 @@ std::shared_ptr<const jit_detail::CompiledModuleHandle> CompileLambSsaProgram(
     std::string_view dump_tag, const LambSsaOptOptions& opt) {
   LambSsaProgram prog = input_prog;
   LambSsaOptOptions eff_opt = opt;
+  if (tier == jit_detail::JitCompileTier::kTierD) {
+    // Keep diagnostic Tier D free of lattice/range folding (matching jit.cpp's
+    // skip of LowerLambScalarForExec on kTierD) so it remains an unoptimized
+    // reference oracle.
+    eff_opt.enable_lattice_fold = false;
+  }
   if (prog.fn_name.starts_with("tinylamb_scalar_stage") ||
       dump_tag.starts_with("tinylamb_scalar_stage")) {
     eff_opt.allow_stack_scratch = false;
@@ -2072,6 +2078,7 @@ std::shared_ptr<const jit_detail::CompiledModuleHandle> CompileLambSsaProgram(
     jit_detail::JitLambSsaStats ls;
     ls.amac_loops_lowered = st.amac_loops_lowered;
     ls.micro_buffers_inserted = st.micro_buffers_inserted;
+    ls.double_range_proven += st.double_range_proven;
     ls.loop_unswitch = st.loop_unswitch;
     ls.dead_regions_removed = st.dead_regions_removed;
     ls.m13_licm_hoisted = st.m13_licm_hoisted;

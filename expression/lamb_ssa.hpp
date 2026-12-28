@@ -873,6 +873,7 @@ struct LambSsaOptStats {
   size_t amac_loops_lowered{0};
   size_t error_barriers_sunk{0};
   size_t regime_dispatches_inserted{0};
+  uint64_t double_range_proven = 0;
   SsaWorkingSetRegime resolved_regime{SsaWorkingSetRegime::kFitsL3Serial};
 };
 

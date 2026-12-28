@@ -3397,5 +3397,365 @@ TEST(LambSsaTest, GvnDoesNotCommuteHashCombine64) {
             expected);
 }
 
+TEST(LambSsaTest, E21DoubleRangeKnownBitsAndIntRangeLattice) {
+  auto count_op = [](const LambSsaProgram& prog, SsaOp op) -> size_t {
+    size_t n = 0;
+    auto walk = [&](auto&& self, SsaRegionId rid) -> void {
+      for (const SsaInstId id : prog.regions[rid].insts) {
+        if (prog.insts[id].op == op) ++n;
+        if (prog.insts[id].op == SsaOp::kRegion) {
+          const SsaRegionId sub = prog.insts[id].sub_region;
+          self(self, sub);
+          if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+              prog.regions[sub].else_region != kInvalidSsaRegion) {
+            self(self, prog.regions[sub].else_region);
+          }
+        }
+      }
+    };
+    walk(walk, prog.entry_region);
+    return n;
+  };
+
+  // 1. Trivial constant FP comparisons must NOT inflate double_range_proven.
+  {
+    LambSsaBuilder b("e21_trivial_fp_const", SsaType::Bool(1), "e21_tc");
+    const SsaValueId c1 = b.ConstF64(1.0);
+    const SsaValueId c2 = b.ConstF64(2.0);
+    const SsaValueId cmp = b.FCmp(SsaCmpPred::kOLt, c1, c2);
+    const SsaValueId fin = b.IsFinite(b.BitCast(c1, SsaType::I64()));
+    b.Return(b.And(cmp, fin));
+
+    LambSsaProgram prog = std::move(b).Finish();
+    const auto st = OptimizeLambSsa(prog);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().double_range_proven, 0U);
+    EXPECT_GE(st.Value().const_cmp_folded, 2U);
+  }
+
+  // 2. KnownBits folding: (x|0xF)&0xF==0xF, (x&1)&2==0, (x&0xF)==0x10->false,
+  //    ((zext u8)->i64)>>8==0, xor/shl/select.
+  {
+    LambSsaBuilder b("e21_known_bits", SsaType::I64(), "e21_kb");
+    const SsaValueId x =
+        b.AddParam(SsaParam{.name = "x", .type = SsaType::I64()});
+    const SsaValueId u =
+        b.AddParam(SsaParam{.name = "u", .type = SsaType::U8()});
+    const SsaValueId cond =
+        b.AddParam(SsaParam{.name = "c", .type = SsaType::Bool(1)});
+    const SsaValueId low_f = b.And(b.Or(x, b.ConstI64(0xF)), b.ConstI64(0xF));
+    const SsaValueId zero_a = b.And(b.And(x, b.ConstI64(1)), b.ConstI64(2));
+    const SsaValueId disj_eq =
+        b.ICmp(SsaCmpPred::kEq, b.And(x, b.ConstI64(0xF)), b.ConstI64(0x10));
+    const SsaValueId disj_ne =
+        b.ICmp(SsaCmpPred::kNe, b.And(x, b.ConstI64(0xF)), b.ConstI64(0x10));
+    const SsaValueId zu = b.ZExt(u, SsaType::I64());
+    const SsaValueId shifted = b.LShr(zu, b.ConstI64(8));
+    const SsaValueId xor_k = b.And(
+        b.Xor(b.Or(x, b.ConstI64(0x2)), b.And(x, b.ConstI64(~int64_t{0x2}))),
+        b.ConstI64(0x2));
+    const SsaValueId shl_eq =
+        b.ICmp(SsaCmpPred::kEq, b.Shl(x, b.ConstI64(2)), b.ConstI64(1));
+    const SsaValueId sel =
+        b.Select(cond, b.And(x, b.ConstI64(0x3)), b.And(x, b.ConstI64(0x7)));
+    const SsaValueId sel_cmp = b.ICmp(SsaCmpPred::kSLt, sel, b.ConstI64(8));
+    SsaValueId out = b.Add(low_f, zero_a);
+    out = b.Add(out, shifted);
+    out = b.Add(out, xor_k);
+    out = b.Add(out, b.ZExt(shl_eq, SsaType::I64()));
+    out = b.Add(out, b.ZExt(disj_eq, SsaType::I64()));
+    out = b.Add(out, b.ZExt(disj_ne, SsaType::I64()));
+    out = b.Add(out, b.ZExt(sel_cmp, SsaType::I64()));
+    b.Return(out);
+
+    LambSsaProgram prog = std::move(b).Finish();
+    const auto st = OptimizeLambSsa(prog);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+    EXPECT_EQ(count_op(prog, SsaOp::kICmp), 0U);
+    EXPECT_EQ(prog.insts[low_f].op, SsaOp::kConstInt);
+    EXPECT_EQ(prog.insts[low_f].imm, 0xF);
+    EXPECT_EQ(prog.insts[zero_a].op, SsaOp::kConstInt);
+    EXPECT_EQ(prog.insts[zero_a].imm, 0);
+    EXPECT_EQ(prog.insts[shifted].op, SsaOp::kConstInt);
+    EXPECT_EQ(prog.insts[shifted].imm, 0);
+    EXPECT_EQ(prog.insts[xor_k].op, SsaOp::kConstInt);
+    EXPECT_EQ(prog.insts[xor_k].imm, 0x2);
+    EXPECT_EQ(prog.insts[shl_eq].imm, 0);
+    EXPECT_EQ(prog.insts[disj_eq].imm, 0);
+    EXPECT_EQ(prog.insts[disj_ne].imm, 1);
+    EXPECT_EQ(prog.insts[sel_cmp].imm, 1);
+  }
+
+  // 3. IntRange kMul/IV bounds elide safe checked overflow, while
+  //    INT64_MIN * -1 and loop-carried values stay conservatively checked.
+  {
+    LambSsaBuilder b("e21_int_range_iv", SsaType::I64(), "e21_ir");
+    const SsaValueId p_a =
+        b.AddParam(SsaParam{.name = "a", .type = SsaType::I64()});
+    const SsaValueId p_init =
+        b.AddParam(SsaParam{.name = "init", .type = SsaType::I64()});
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "iv", b.ConstI64(0),
+                          b.ConstI64(100), std::array{b.ConstI64(0)}, 4);
+    const SsaValueId safe_mul =
+        b.Mul(lp.iv, b.ConstI64(10), SsaCheckMode::kCheckedOvf);
+    const SsaValueId safe_and = b.And(p_a, b.ConstI64(0xFF));
+    const SsaValueId safe_add =
+        b.Add(safe_mul, safe_and, SsaCheckMode::kCheckedOvf);
+    // Loop-carried value starts at 0, but must NOT be assumed constant 0.
+    const SsaValueId carried_mul =
+        b.Mul(lp.carried[0], b.ConstI64(10), SsaCheckMode::kCheckedOvf);
+    const SsaValueId next = b.Add(safe_add, carried_mul);
+    const auto out = b.EndLoop(lp, std::array{next});
+
+    // INT64_MIN * -1 can overflow signed i64; must remain kCheckedOvf.
+    auto neg_if =
+        b.BeginIf("le_zero", b.ICmp(SsaCmpPred::kSLe, p_init, b.ConstI64(0)),
+                  std::array{SsaType::I64()});
+    const SsaValueId risky_mul =
+        b.Mul(p_init, b.ConstI64(-1), SsaCheckMode::kCheckedOvf);
+    b.BeginElse(neg_if, std::array{risky_mul});
+    const SsaValueId res = b.EndIf(neg_if, std::array{p_init})[0];
+    b.Return(b.Add(out[0], res));
+
+    LambSsaProgram prog = std::move(b).Finish();
+    const auto st = OptimizeLambSsa(prog);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+    EXPECT_GE(st.Value().ovf_checks_elided, 2U);
+    EXPECT_EQ(prog.insts[safe_mul].check_mode, SsaCheckMode::kNsw);
+    EXPECT_EQ(prog.insts[safe_add].check_mode, SsaCheckMode::kNsw);
+    EXPECT_EQ(prog.insts[carried_mul].check_mode, SsaCheckMode::kCheckedOvf);
+    EXPECT_EQ(prog.insts[risky_mul].check_mode, SsaCheckMode::kCheckedOvf);
+  }
+
+  // 4. DoubleRange overflow / NaN / div-by-zero / -0.0 / ±Inf soundness and
+  //    path-sensitive kIf narrowing (incl. NaN falling into else of OLT/OEQ).
+  auto make_fp_prog = []() {
+    LambSsaBuilder b("e21_fp_lattice", SsaType::I64(), "e21_fp");
+    const SsaValueId x =
+        b.AddParam(SsaParam{.name = "x", .type = SsaType::F64()});
+    const SsaValueId y =
+        b.AddParam(SsaParam{.name = "y", .type = SsaType::F64()});
+    const SsaValueId i32 =
+        b.AddParam(SsaParam{.name = "i", .type = SsaType::I32()});
+
+    // Narrow x via nested checks: x >= 0.0 && x <= 10.0 => x+x finite, no NaN.
+    auto ge0 = b.BeginIf("ge0", b.FCmp(SsaCmpPred::kOGe, x, b.ConstF64(0.0)),
+                         std::array{SsaType::I64()});
+    auto le10 = b.BeginIf("le10", b.FCmp(SsaCmpPred::kOLe, x, b.ConstF64(10.0)),
+                          std::array{SsaType::I64()});
+    const SsaValueId xx = b.FAdd(x, x);
+    const SsaValueId fin_xx = b.IsFinite(b.BitCast(xx, SsaType::I64()));
+    const SsaValueId lt0_x = b.FCmp(SsaCmpPred::kOLt, x, b.ConstF64(0.0));
+    const SsaValueId eq_self = b.FCmp(SsaCmpPred::kOEq, x, x);
+    const SsaValueId abs_lt0 =
+        b.FCmp(SsaCmpPred::kOLt, b.FAbs(x), b.ConstF64(0.0));
+    const SsaValueId bit0 = b.ZExt(fin_xx, SsaType::I64());
+    const SsaValueId bit1 = b.Shl(b.ZExt(lt0_x, SsaType::I64()), b.ConstI64(1));
+    const SsaValueId bit2 =
+        b.Shl(b.ZExt(eq_self, SsaType::I64()), b.ConstI64(2));
+    const SsaValueId bit3 =
+        b.Shl(b.ZExt(abs_lt0, SsaType::I64()), b.ConstI64(3));
+    b.BeginElse(le10, std::array{b.Or(b.Or(bit0, bit1), b.Or(bit2, bit3))});
+    // Inside else of le10, x is already proven non-NaN by ge0 -> x > 10.0!
+    const SsaValueId le10_again = b.FCmp(SsaCmpPred::kOLe, x, b.ConstF64(10.0));
+    const SsaValueId b_else_le10 =
+        b.Shl(b.ZExt(le10_again, SsaType::I64()), b.ConstI64(4));
+    const SsaValueId r_ge0 = b.EndIf(le10, std::array{b_else_le10})[0];
+    b.BeginElse(ge0, std::array{r_ge0});
+    // NaN enters else of OGe! `x == x` must remain false for NaN.
+    const SsaValueId nan_eq_self = b.FCmp(SsaCmpPred::kOEq, x, x);
+    const SsaValueId r_x =
+        b.EndIf(ge0, std::array{b.Shl(b.ZExt(nan_eq_self, SsaType::I64()),
+                                      b.ConstI64(5))})[0];
+
+    // Overflowing DBL_MAX + DBL_MAX and 0.0 / 0.0 and y / [-1,1] stay unproved.
+    const SsaValueId dmax = b.ConstF64(std::numeric_limits<double>::max());
+    const SsaValueId ovf_sum = b.FAdd(dmax, dmax);
+    const SsaValueId ovf_fin = b.IsFinite(b.BitCast(ovf_sum, SsaType::I64()));
+    const SsaValueId zero_div = b.FDiv(b.ConstF64(0.0), y);
+    const SsaValueId zdiv_eq = b.FCmp(SsaCmpPred::kOEq, zero_div, zero_div);
+    auto ge_max = b.BeginIf("ge_max", b.FCmp(SsaCmpPred::kOGe, x, dmax),
+                            std::array{SsaType::I64()});
+    const SsaValueId x_ovf_fin =
+        b.IsFinite(b.BitCast(b.FAdd(x, x), SsaType::I64()));
+    b.BeginElse(ge_max, std::array{b.Shl(b.ZExt(x_ovf_fin, SsaType::I64()),
+                                         b.ConstI64(11))});
+    const SsaValueId r_ovf = b.EndIf(ge_max, std::array{b.ConstI64(0)})[0];
+    // Ordered self-check inside `if (y < 5.0) ... else`: NaN takes else!
+    auto lt5 = b.BeginIf("lt5", b.FCmp(SsaCmpPred::kOLt, y, b.ConstF64(5.0)),
+                         std::array{SsaType::I64()});
+    b.BeginElse(lt5, std::array{b.ConstI64(0)});
+    const SsaValueId y_self_else = b.FCmp(SsaCmpPred::kOEq, y, y);
+    const SsaValueId r_y =
+        b.EndIf(lt5, std::array{b.Shl(b.ZExt(y_self_else, SsaType::I64()),
+                                      b.ConstI64(6))})[0];
+    // SIToFP(i32) is always finite non-NaN.
+    const SsaValueId fp_i = b.SIToFP(i32, SsaType::F64());
+    const SsaValueId fp_i_ord = b.FCmp(SsaCmpPred::kOrd, fp_i, fp_i);
+    // -0.0 == +0.0 narrowing must keep -0.0 compatible.
+    auto eq0 = b.BeginIf("eq0", b.FCmp(SsaCmpPred::kOEq, y, b.ConstF64(0.0)),
+                         std::array{SsaType::I64()});
+    const SsaValueId y_eq_neg0 = b.FCmp(SsaCmpPred::kOEq, y, b.ConstF64(-0.0));
+    b.BeginElse(eq0, std::array{b.Shl(b.ZExt(y_eq_neg0, SsaType::I64()),
+                                      b.ConstI64(7))});
+    const SsaValueId r_eq0 = b.EndIf(eq0, std::array{b.ConstI64(0)})[0];
+
+    SsaValueId out = b.Or(r_x, r_y);
+    out = b.Or(out, r_eq0);
+    out = b.Or(out, r_ovf);
+    out = b.Or(out, b.Shl(b.ZExt(ovf_fin, SsaType::I64()), b.ConstI64(8)));
+    out = b.Or(out, b.Shl(b.ZExt(zdiv_eq, SsaType::I64()), b.ConstI64(9)));
+    out = b.Or(out, b.Shl(b.ZExt(fp_i_ord, SsaType::I64()), b.ConstI64(10)));
+    b.Return(out);
+    return std::move(b).Finish();
+  };
+
+  LambSsaProgram fp_prog = make_fp_prog();
+  const auto fp_st = OptimizeLambSsa(fp_prog);
+  ASSERT_TRUE(fp_st.HasValue()) << fp_st.GetStatus().GetMessage();
+  EXPECT_TRUE(VerifyLambSsa(fp_prog).ok());
+  EXPECT_GE(fp_st.Value().double_range_proven, 6U);
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  SsaIrDumpCapture cap;
+  LambSsaOptOptions no_opt;
+  no_opt.enable_lattice_fold = false;
+  auto mod_opt = CompileLambSsaModule(
+      make_fp_prog(), jit_detail::JitCompileTier::kTierB, "e21_fp_opt");
+  auto mod_raw = CompileLambSsaModule(
+      make_fp_prog(), jit_detail::JitCompileTier::kTierD, "e21_fp_raw", no_opt);
+  ASSERT_TRUE(mod_opt.Valid());
+  ASSERT_TRUE(mod_raw.Valid());
+
+  const std::string ll = cap.ReadSingleLl("e21_fp_opt");
+  ASSERT_FALSE(ll.empty());
+  for (const std::string_view bad :
+       {" fast ", " reassoc ", " contract ", " nsz ", " nnan ", " ninf "}) {
+    EXPECT_EQ(ll.find(bad), std::string::npos) << "unexpected FMF " << bad;
+  }
+
+  using Fn = int64_t (*)(double, double, int32_t);
+  auto fn_opt = reinterpret_cast<Fn>(mod_opt.Address("e21_fp_lattice"));
+  auto fn_raw = reinterpret_cast<Fn>(mod_raw.Address("e21_fp_lattice"));
+  ASSERT_NE(fn_opt, nullptr);
+  ASSERT_NE(fn_raw, nullptr);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const double sub = std::numeric_limits<double>::denorm_min();
+  const double dmax = std::numeric_limits<double>::max();
+  const std::array<double, 9> vals{nan, -inf, -0.0, +0.0, sub,
+                                   5.0, 12.0, dmax, inf};
+  for (const double xv : vals) {
+    for (const double yv : vals) {
+      for (const int32_t iv : {INT32_MIN, -1, 0, 1, INT32_MAX}) {
+        EXPECT_EQ(fn_opt(xv, yv, iv), fn_raw(xv, yv, iv))
+            << "mismatch for x=" << xv << " y=" << yv << " i=" << iv;
+      }
+    }
+  }
+
+  // 5. Regression checks for signed/unsigned narrowing & comparison soundness:
+  //    (a) else of `x ult 10` on i64 admits x = -1 and INT64_MIN (must not fold
+  //        `x slt 0` to false or elide `x - 1` kCheckedOvf);
+  //    (b) `x ult 250` on i8 admits x = -56 (200u);
+  //    (c) `u8 slt 0` and `bool slt 0` follow LLVM signless comparisons (must
+  //        not fold to false).
+  {
+    auto make_signed_unsigned_prog = []() {
+      LambSsaBuilder b("e21_signed_unsigned_reg", SsaType::I64(), "e21_sur");
+      const SsaValueId xi64 =
+          b.AddParam(SsaParam{.name = "xi64", .type = SsaType::I64()});
+      const SsaValueId xi8 =
+          b.AddParam(SsaParam{.name = "xi8", .type = SsaType::I8()});
+      const SsaValueId xu8 =
+          b.AddParam(SsaParam{.name = "xu8", .type = SsaType::U8()});
+      const SsaValueId xb =
+          b.AddParam(SsaParam{.name = "xb", .type = SsaType::Bool(1)});
+
+      auto ult10 =
+          b.BeginIf("ult10", b.ICmp(SsaCmpPred::kULt, xi64, b.ConstI64(10)),
+                    std::array{SsaType::I64(), SsaType::I64()});
+      b.BeginElse(ult10, std::array{b.ConstI64(0), b.ConstI64(0)});
+      const SsaValueId neg_after_ult =
+          b.ICmp(SsaCmpPred::kSLt, xi64, b.ConstI64(0));
+      const SsaValueId sub_after_ult =
+          b.Sub(xi64, b.ConstI64(1), SsaCheckMode::kCheckedOvf);
+      const auto r_ult10 = b.EndIf(
+          ult10,
+          std::array{b.ZExt(neg_after_ult, SsaType::I64()), sub_after_ult});
+
+      auto i8_ult = b.BeginIf(
+          "i8_ult", b.ICmp(SsaCmpPred::kULt, xi8, b.ConstI(SsaType::I8(), -6)),
+          std::array{SsaType::I64()});
+      const SsaValueId i8_neg =
+          b.ICmp(SsaCmpPred::kSLt, xi8, b.ConstI(SsaType::I8(), 0));
+      b.BeginElse(i8_ult, std::array{b.ZExt(i8_neg, SsaType::I64())});
+      const SsaValueId r_i8 = b.EndIf(i8_ult, std::array{b.ConstI64(0)})[0];
+
+      const SsaValueId u8_slt =
+          b.ICmp(SsaCmpPred::kSLt, xu8, b.ConstI(SsaType::U8(), 0));
+      const SsaValueId b_slt = b.ICmp(SsaCmpPred::kSLt, xb, b.ConstBool(false));
+
+      SsaValueId out = r_ult10[0];
+      out = b.Or(out, b.Shl(r_i8, b.ConstI64(1)));
+      out = b.Or(out, b.Shl(b.ZExt(u8_slt, SsaType::I64()), b.ConstI64(2)));
+      out = b.Or(out, b.Shl(b.ZExt(b_slt, SsaType::I64()), b.ConstI64(3)));
+      out = b.Xor(out, b.And(r_ult10[1], b.ConstI64(0x10)));
+      b.Return(out);
+      return std::move(b).Finish();
+    };
+
+    LambSsaProgram reg_prog = make_signed_unsigned_prog();
+    const auto st = OptimizeLambSsa(reg_prog);
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_TRUE(VerifyLambSsa(reg_prog).ok());
+    EXPECT_EQ(count_op(reg_prog, SsaOp::kICmp), 6U);
+    bool saw_checked_sub = false;
+    for (const auto& in : reg_prog.insts) {
+      if (in.op == SsaOp::kSub && in.check_mode == SsaCheckMode::kCheckedOvf) {
+        saw_checked_sub = true;
+      }
+    }
+    EXPECT_TRUE(saw_checked_sub);
+
+    auto mod_opt =
+        CompileLambSsaModule(make_signed_unsigned_prog(),
+                             jit_detail::JitCompileTier::kTierB, "e21_sur_opt");
+    auto mod_raw =
+        CompileLambSsaModule(make_signed_unsigned_prog(),
+                             jit_detail::JitCompileTier::kTierD, "e21_sur_raw");
+    ASSERT_TRUE(mod_opt.Valid());
+    ASSERT_TRUE(mod_raw.Valid());
+    using RegFn = int64_t (*)(int64_t, int8_t, uint8_t, bool);
+    auto fn_opt =
+        reinterpret_cast<RegFn>(mod_opt.Address("e21_signed_unsigned_reg"));
+    auto fn_raw =
+        reinterpret_cast<RegFn>(mod_raw.Address("e21_signed_unsigned_reg"));
+    ASSERT_NE(fn_opt, nullptr);
+    ASSERT_NE(fn_raw, nullptr);
+    for (const int64_t xi64 : {INT64_MIN, int64_t{-1}, int64_t{0}, int64_t{9},
+                               int64_t{10}, INT64_MAX}) {
+      for (const int8_t xi8 :
+           {int8_t{-128}, int8_t{-56}, int8_t{0}, int8_t{127}}) {
+        for (const uint8_t xu8 : {uint8_t{0}, uint8_t{127}, uint8_t{200}}) {
+          for (const bool xb : {false, true}) {
+            EXPECT_EQ(fn_opt(xi64, xi8, xu8, xb), fn_raw(xi64, xi8, xu8, xb))
+                << "xi64=" << xi64 << " xi8=" << static_cast<int>(xi8)
+                << " xu8=" << static_cast<int>(xu8) << " xb=" << xb;
+          }
+        }
+      }
+    }
+    EXPECT_EQ(fn_opt(-1, -56, 200, true), 0x1F);
+    EXPECT_EQ(fn_opt(INT64_MIN, -56, 200, true), 0x1F);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
