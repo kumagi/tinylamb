@@ -432,6 +432,30 @@ enum class SsaLoopRole : uint8_t {
   kAmacRing,
 };
 
+enum class SsaWorkingSetRegime : uint8_t {
+  kAuto = 0,
+  kFitsL3Serial,
+  kExceedsL3Amac,
+};
+
+inline constexpr size_t kDefaultL3PerCoreBytes = 2ULL * 1024ULL * 1024ULL;
+
+struct SsaWorkingSetDispatch {
+  size_t working_set_bytes{0};
+  size_t l3_per_core_bytes{kDefaultL3PerCoreBytes};
+  SsaWorkingSetRegime regime{SsaWorkingSetRegime::kAuto};
+};
+
+[[nodiscard]] constexpr SsaWorkingSetRegime ResolveWorkingSetRegime(
+    const SsaWorkingSetDispatch& ws) noexcept {
+  if (ws.regime != SsaWorkingSetRegime::kAuto) return ws.regime;
+  if (ws.working_set_bytes > 0U &&
+      ws.working_set_bytes <= ws.l3_per_core_bytes) {
+    return SsaWorkingSetRegime::kFitsL3Serial;
+  }
+  return SsaWorkingSetRegime::kExceedsL3Amac;
+}
+
 struct SsaRegion {
   SsaRegionKind kind{SsaRegionKind::kBlock};
   SsaRegionId parent{kInvalidSsaRegion};
@@ -461,6 +485,12 @@ struct SsaRegion {
   // For `kLoopStateMachine`: `sub_stages` holds S0..S_{K-1} stage regions.
   SsaRegionId else_region{kInvalidSsaRegion};
   std::vector<SsaRegionId> sub_stages;
+
+  // L26 (Stage D of L25): optional runtime working-set byte count SSA value
+  // compared against `l3_per_core_bytes` to dispatch between serial/SIMD and
+  // AMAC ring variants.
+  SsaValueId working_set_bytes_val{kInvalidSsaValue};
+  uint64_t l3_per_core_bytes{kDefaultL3PerCoreBytes};
 
   bool operator==(const SsaRegion&) const = default;
 };
@@ -826,6 +856,7 @@ struct LambSsaOptOptions {
   bool enable_amac_lower{true};
   bool enable_error_sink{true};
   bool allow_stack_scratch{true};  // False on scalar_stage for G5 alloca=0.
+  SsaWorkingSetDispatch working_set{};
 };
 
 struct LambSsaOptStats {
@@ -842,6 +873,8 @@ struct LambSsaOptStats {
   size_t micro_buffers_inserted{0};
   size_t amac_loops_lowered{0};
   size_t error_barriers_sunk{0};
+  size_t regime_dispatches_inserted{0};
+  SsaWorkingSetRegime resolved_regime{SsaWorkingSetRegime::kExceedsL3Amac};
 };
 
 // Runs the orthogonal LambSSA IR-to-IR optimization pipeline in fixed phase

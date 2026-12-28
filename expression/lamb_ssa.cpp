@@ -1119,6 +1119,13 @@ Status VerifyLambSsaImpl(const LambSsaProgram& prog, size_t shared_const_tables,
         return st;
       }
     }
+    if (reg.working_set_bytes_val != kInvalidSsaValue) {
+      if (auto st = check_use(reg.working_set_bytes_val,
+                              "region.working_set_bytes_val");
+          !st.ok()) {
+        return st;
+      }
+    }
     for (const SsaValueId init : reg.carried_inits) {
       if (auto st = check_use(init, "region.carried_inits"); !st.ok()) {
         return st;
@@ -1300,6 +1307,9 @@ class SsaSubstTable {
       }
       if (reg.loop_step != kInvalidSsaValue) {
         reg.loop_step = Resolve(reg.loop_step);
+      }
+      if (reg.working_set_bytes_val != kInvalidSsaValue) {
+        reg.working_set_bytes_val = Resolve(reg.working_set_bytes_val);
       }
       for (SsaValueId& c : reg.carried_inits) {
         c = Resolve(c);
@@ -1928,6 +1938,9 @@ void RunGvnDcePass(LambSsaProgram& prog, LambSsaOptStats& stats) {
     if (reg.loop_begin != kInvalidSsaValue) mark(reg.loop_begin);
     if (reg.loop_end != kInvalidSsaValue) mark(reg.loop_end);
     if (reg.loop_step != kInvalidSsaValue) mark(reg.loop_step);
+    if (reg.working_set_bytes_val != kInvalidSsaValue) {
+      mark(reg.working_set_bytes_val);
+    }
     for (const SsaValueId c : reg.carried_inits) mark(c);
     for (const SsaInstId id : reg.insts) {
       const SsaInst& inst = prog.insts[id];
@@ -4317,8 +4330,8 @@ void RunMicroBufferPass(LambSsaProgram& prog, const LambSsaOptOptions& opts,
   mbuf_subst.Apply(prog);
 }
 
-// L25 helper: clones a pure/load/store `kIf` subtree into `dst_r` with
-// remapped SSA values and proper `.parent` links.
+// L25/L26 helper: clones a structured region subtree (`kIf`/`kLoop*`/`kBlock`)
+// into `new_parent` with remapped SSA values and intact `.parent`/`.loop_role`.
 SsaRegionId CloneIfSubtree(LambSsaProgram& prog, SsaRegionId src_r,
                            SsaRegionId new_parent,
                            std::unordered_map<SsaValueId, SsaValueId>& vmap) {
@@ -4334,9 +4347,24 @@ SsaRegionId CloneIfSubtree(LambSsaProgram& prog, SsaRegionId src_r,
   dst.parent = new_parent;
   dst.tag = src.tag;
   dst.lanes = src.lanes;
+  dst.tile_rows = src.tile_rows;
+  dst.trip_hint = src.trip_hint;
+  dst.amac_ring_size = src.amac_ring_size;
+  dst.loop_role = src.loop_role;
+  dst.disable_vec_unroll = src.disable_vec_unroll;
+  dst.nuw_step = src.nuw_step;
+  dst.pre_lowered_ring = src.pre_lowered_ring;
   dst.branch_hint = src.branch_hint;
   dst.loop_begin = remap(src.loop_begin);
+  dst.loop_end = remap(src.loop_end);
+  dst.loop_step = remap(src.loop_step);
+  dst.carried_inits.reserve(src.carried_inits.size());
+  for (const SsaValueId c : src.carried_inits) {
+    dst.carried_inits.push_back(remap(c));
+  }
   dst.result_types = src.result_types;
+  dst.working_set_bytes_val = kInvalidSsaValue;
+  dst.l3_per_core_bytes = src.l3_per_core_bytes;
   prog.regions.push_back(std::move(dst));
 
   const std::vector<SsaInstId> src_insts = src.insts;
@@ -4355,6 +4383,10 @@ SsaRegionId CloneIfSubtree(LambSsaProgram& prog, SsaRegionId src_r,
     const SsaRegionId new_else =
         CloneIfSubtree(prog, src.else_region, dst_r, vmap);
     prog.regions[dst_r].else_region = new_else;
+  }
+  for (const SsaRegionId ss : src.sub_stages) {
+    const SsaRegionId new_ss = CloneIfSubtree(prog, ss, dst_r, vmap);
+    prog.regions[dst_r].sub_stages.push_back(new_ss);
   }
   return dst_r;
 }
@@ -5788,6 +5820,153 @@ void RunAmacPrepPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   }
 }
 
+// L26 (Stage D of L25): wraps an eligible loop carrying a runtime
+// `working_set_bytes_val` in `if (working_set_bytes_val > l3_per_core_bytes)`
+// so the AMAC ring runs only when the working set exceeds L3 per core.
+bool WrapLoopWithRuntimeRegimeDispatch(LambSsaProgram& prog,
+                                       SsaRegionId parent_r,
+                                       SsaInstId reg_inst_id,
+                                       SsaRegionId loop_r,
+                                       SsaRegionId* amac_loop_out) {
+  const SsaRegion orig = prog.regions[loop_r];
+  if (orig.working_set_bytes_val == kInvalidSsaValue) return false;
+  if (orig.carried_inits.size() != orig.result_types.size()) return false;
+  const SsaValueId ws_val = orig.working_set_bytes_val;
+  const SsaType ws_ty = prog.insts[ws_val].type;
+  if (ws_ty != SsaType::I64() && ws_ty != SsaType::U64()) return false;
+
+  const auto erase_it =
+      std::ranges::find(prog.regions[parent_r].insts, reg_inst_id);
+  if (erase_it == prog.regions[parent_r].insts.end()) return false;
+  const size_t insert_pos =
+      static_cast<size_t>(erase_it - prog.regions[parent_r].insts.begin());
+
+  const SsaValueId c_thr = AppendSsaInst(
+      prog, kInvalidSsaRegion,
+      SsaInst{.op = SsaOp::kConstInt,
+              .type = ws_ty,
+              .imm = static_cast<int64_t>(orig.l3_per_core_bytes)},
+      {});
+  const SsaValueId cmp_exceeds =
+      AppendSsaInst(prog, kInvalidSsaRegion,
+                    SsaInst{.op = SsaOp::kICmp,
+                            .type = SsaType::Bool(1),
+                            .cmp_pred = SsaCmpPred::kUGt},
+                    std::array{ws_val, c_thr});
+
+  const auto then_r = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion tr;
+  tr.kind = SsaRegionKind::kIf;
+  tr.parent = parent_r;
+  tr.tag = orig.tag + ".l26_amac";
+  tr.loop_begin = cmp_exceeds;
+  tr.result_types = orig.result_types;
+  prog.regions.push_back(std::move(tr));
+
+  const auto else_r = static_cast<SsaRegionId>(prog.regions.size());
+  SsaRegion er;
+  er.kind = SsaRegionKind::kBlock;
+  er.parent = parent_r;
+  er.tag = orig.tag + ".l26_serial";
+  er.result_types = orig.result_types;
+  prog.regions.push_back(std::move(er));
+  prog.regions[then_r].else_region = else_r;
+
+  // Move original loop into `then_r` (to be lowered into AMAC by Stage C).
+  prog.regions[loop_r].parent = then_r;
+  prog.regions[loop_r].working_set_bytes_val = kInvalidSsaValue;
+  prog.regions[then_r].insts.push_back(reg_inst_id);
+  std::vector<SsaValueId> then_yields;
+  if (!orig.result_types.empty()) {
+    then_yields.push_back(reg_inst_id);
+    for (size_t c = 1; c < orig.result_types.size(); ++c) {
+      then_yields.push_back(
+          AppendSsaInst(prog, then_r,
+                        SsaInst{.op = SsaOp::kRegionResult,
+                                .type = orig.result_types[c],
+                                .aux = static_cast<uint32_t>(c)},
+                        std::array{reg_inst_id}));
+    }
+  }
+  (void)AppendSsaInst(prog, then_r,
+                      SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                      then_yields);
+
+  // Clone original loop into `else_r` (stays tight serial/SIMD, no AMAC).
+  std::unordered_map<SsaValueId, SsaValueId> vmap;
+  const SsaRegionId serial_loop_r = CloneIfSubtree(prog, loop_r, else_r, vmap);
+  prog.regions[serial_loop_r].tag = orig.tag + ".serial";
+  SsaInst serial_inst;
+  serial_inst.op = SsaOp::kRegion;
+  serial_inst.type =
+      orig.result_types.empty() ? SsaType::Void() : orig.result_types[0];
+  serial_inst.sub_region = serial_loop_r;
+  const SsaValueId serial_reg_id = AppendSsaInst(prog, else_r, serial_inst, {});
+  std::vector<SsaValueId> else_yields;
+  if (!orig.result_types.empty()) {
+    else_yields.push_back(serial_reg_id);
+    for (size_t c = 1; c < orig.result_types.size(); ++c) {
+      else_yields.push_back(
+          AppendSsaInst(prog, else_r,
+                        SsaInst{.op = SsaOp::kRegionResult,
+                                .type = orig.result_types[c],
+                                .aux = static_cast<uint32_t>(c)},
+                        std::array{serial_reg_id}));
+    }
+  }
+  (void)AppendSsaInst(prog, else_r,
+                      SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                      else_yields);
+
+  SsaInst if_inst;
+  if_inst.op = SsaOp::kRegion;
+  if_inst.type =
+      orig.result_types.empty() ? SsaType::Void() : orig.result_types[0];
+  if_inst.sub_region = then_r;
+  const SsaValueId if_id = AppendSsaInst(prog, kInvalidSsaRegion, if_inst, {});
+
+  SsaSubstTable subst(prog.insts.size());
+  if (!orig.result_types.empty()) subst.Bind(reg_inst_id, if_id);
+  std::vector<SsaInstId> insert_seq{c_thr, cmp_exceeds, if_id};
+  for (size_t c = 1; c < orig.result_types.size(); ++c) {
+    insert_seq.push_back(AppendSsaInst(prog, kInvalidSsaRegion,
+                                       SsaInst{.op = SsaOp::kRegionResult,
+                                               .type = orig.result_types[c],
+                                               .aux = static_cast<uint32_t>(c)},
+                                       std::array{if_id}));
+  }
+  subst.Apply(prog);
+  // Restore internal `then_r` references to `reg_inst_id`.
+  if (!orig.result_types.empty()) {
+    for (const SsaInstId tid : prog.regions[then_r].insts) {
+      const SsaInst& tin = prog.insts[tid];
+      if (tin.op == SsaOp::kYield && tin.op_count > 0U) {
+        prog.operand_pool[tin.op_begin] = reg_inst_id;
+      } else if (tin.op == SsaOp::kRegionResult && tin.op_count == 1U &&
+                 prog.operand_pool[tin.op_begin] == if_id) {
+        prog.operand_pool[tin.op_begin] = reg_inst_id;
+      }
+    }
+  }
+  for (size_t k = 0; k < prog.insts.size(); ++k) {
+    auto& in = prog.insts[k];
+    if (in.op == SsaOp::kRegionResult && in.op_count == 1U &&
+        prog.operand_pool[in.op_begin] == reg_inst_id) {
+      const bool inside_then = std::ranges::find(prog.regions[then_r].insts,
+                                                 static_cast<SsaInstId>(k)) !=
+                               prog.regions[then_r].insts.end();
+      if (!inside_then) prog.operand_pool[in.op_begin] = if_id;
+    }
+  }
+
+  auto& pinsts = prog.regions[parent_r].insts;
+  pinsts.erase(pinsts.begin() + static_cast<ptrdiff_t>(insert_pos));
+  pinsts.insert(pinsts.begin() + static_cast<ptrdiff_t>(insert_pos),
+                insert_seq.begin(), insert_seq.end());
+  *amac_loop_out = then_r;
+  return true;
+}
+
 // L25 (`RunAutoAmacAndMicroBufferPass`): unified generic loop transformation
 // pass replacing hand-written AMAC/micro-buffer lowering.
 //   - Stage A: automatic locality classification & 5-precondition fail-closed
@@ -5795,9 +5974,13 @@ void RunAmacPrepPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
 //   - Stage B: N-stage L1 Micro-Buffer split (`RunMicroBufferPass`).
 //   - Stage C: K-stage AMAC ring synthesis (fixed-depth 3-phase pipeline +
 //     `kLoopWhile` collision-chain dynamic ring).
+//   - Stage D (L26): compile-time & runtime `working_set_bytes >
+//     l3_per_core_bytes` regime dispatch.
 void RunAutoAmacAndMicroBufferPass(LambSsaProgram& prog,
                                    const LambSsaOptOptions& opts,
                                    LambSsaOptStats& stats) {
+  const SsaWorkingSetRegime regime = ResolveWorkingSetRegime(opts.working_set);
+  stats.resolved_regime = regime;
   const bool allow_auto = opts.enable_micro_buffer &&
                           opts.allow_stack_scratch &&
                           !prog.fn_name.starts_with("tinylamb_scalar_stage");
@@ -5805,8 +5988,10 @@ void RunAutoAmacAndMicroBufferPass(LambSsaProgram& prog,
     // Stage B (N-stage L1 micro-buffer split).
     RunMicroBufferPass(prog, opts, stats);
 
-    // Stage C (generic K-stage AMAC ring lowering).
-    if (opts.enable_amac_lower) {
+    // Stage C + Stage D (L26): skip AMAC ring lowering when compile-time
+    // working set fits in L3 per core.
+    if (opts.enable_amac_lower &&
+        regime == SsaWorkingSetRegime::kExceedsL3Amac) {
       const size_t initial_regions = prog.regions.size();
       for (size_t rid = 0; rid < initial_regions; ++rid) {
         if (prog.regions[rid].kind == SsaRegionKind::kLoopStateMachine) {
@@ -5823,12 +6008,23 @@ void RunAutoAmacAndMicroBufferPass(LambSsaProgram& prog,
           }
           const L25LoopAnalysis ana = AnalyzeAutoAmacLoop(prog, loop_r);
           if (!ana.eligible || !ana.has_irregular) continue;
+
+          SsaRegionId target_parent = static_cast<SsaRegionId>(rid);
+          if (prog.regions[loop_r].working_set_bytes_val != kInvalidSsaValue) {
+            SsaRegionId dispatch_then = kInvalidSsaRegion;
+            if (WrapLoopWithRuntimeRegimeDispatch(
+                    prog, static_cast<SsaRegionId>(rid), r_inst, loop_r,
+                    &dispatch_then)) {
+              target_parent = dispatch_then;
+              ++stats.regime_dispatches_inserted;
+            }
+          }
           if (ana.has_chained_while) {
-            (void)LowerWhileChainToAmacRing(prog, static_cast<SsaRegionId>(rid),
-                                            r_inst, loop_r, ana);
+            (void)LowerWhileChainToAmacRing(prog, target_parent, r_inst, loop_r,
+                                            ana);
           } else {
-            (void)LowerCountedLoopToAmacRing(
-                prog, static_cast<SsaRegionId>(rid), r_inst, loop_r, ana);
+            (void)LowerCountedLoopToAmacRing(prog, target_parent, r_inst,
+                                             loop_r, ana);
           }
         }
       }

@@ -2300,5 +2300,246 @@ TEST(LambSsaTest, L25VerifierRegressionCases) {
   }
 }
 
+TEST(LambSsaTest, L26AdaptiveWorkingSetRegimeDispatchParity) {
+  auto make_prog = [](bool with_runtime_ws) {
+    LambSsaBuilder b("l26_probe_sum", SsaType::I64(), "l26_ws");
+    const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+    const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+    const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                               .type = SsaType::Ptr(a_k),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                               .type = SsaType::Ptr(a_t),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_mask =
+        b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    SsaValueId p_ws = kInvalidSsaValue;
+    if (with_runtime_ws) {
+      p_ws = b.AddParam(SsaParam{.name = "ws_bytes", .type = SsaType::I64()});
+    }
+    const SsaValueId z = b.ConstI64(0);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "ws_lp", z, p_n, std::array{z}, 1);
+    if (with_runtime_ws) {
+      b.Program().regions[lp.region].working_set_bytes_val = p_ws;
+      b.Program().regions[lp.region].l3_per_core_bytes = kDefaultL3PerCoreBytes;
+    }
+    const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+    const SsaValueId slot = b.And(b.HashInt64(k), p_mask);
+    const SsaValueId v = b.LoadAt(p_t, slot, SsaType::I64());
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], v)});
+    b.Return(out[0]);
+    return std::move(b).Finish();
+  };
+
+  // 1) Compile-time dispatch: fits in L3 -> serial (0 AMAC loops).
+  LambSsaOptOptions fit_opt;
+  fit_opt.target_vec_lanes_64 = 1;  // Keep serial loop untouched for assertion.
+  fit_opt.working_set = SsaWorkingSetDispatch{
+      .working_set_bytes = kDefaultL3PerCoreBytes / 2U,
+      .l3_per_core_bytes = kDefaultL3PerCoreBytes,
+  };
+  LambSsaProgram prog_fit = make_prog(/*with_runtime_ws=*/false);
+  const auto st_fit = OptimizeLambSsa(prog_fit, fit_opt);
+  ASSERT_TRUE(st_fit.HasValue()) << st_fit.GetStatus().GetMessage();
+  EXPECT_EQ(st_fit.Value().resolved_regime, SsaWorkingSetRegime::kFitsL3Serial);
+  EXPECT_EQ(st_fit.Value().amac_loops_lowered, 0U);
+  EXPECT_TRUE(VerifyLambSsa(prog_fit).ok());
+
+  // 2) Compile-time dispatch: exceeds L3 -> AMAC ring lowered.
+  LambSsaOptOptions big_opt;
+  big_opt.target_vec_lanes_64 = 1;
+  big_opt.working_set = SsaWorkingSetDispatch{
+      .working_set_bytes = kDefaultL3PerCoreBytes * 4U,
+      .l3_per_core_bytes = kDefaultL3PerCoreBytes,
+  };
+  LambSsaProgram prog_big = make_prog(/*with_runtime_ws=*/false);
+  const auto st_big = OptimizeLambSsa(prog_big, big_opt);
+  ASSERT_TRUE(st_big.HasValue()) << st_big.GetStatus().GetMessage();
+  EXPECT_EQ(st_big.Value().resolved_regime,
+            SsaWorkingSetRegime::kExceedsL3Amac);
+  EXPECT_EQ(st_big.Value().amac_loops_lowered, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog_big).ok());
+
+  // 3) Boundary compile-time values: 0 (unknown) and SIZE_MAX ->
+  // kExceedsL3Amac.
+  EXPECT_EQ(ResolveWorkingSetRegime(SsaWorkingSetDispatch{
+                .working_set_bytes = 0U,
+                .l3_per_core_bytes = kDefaultL3PerCoreBytes,
+            }),
+            SsaWorkingSetRegime::kExceedsL3Amac);
+  EXPECT_EQ(ResolveWorkingSetRegime(SsaWorkingSetDispatch{
+                .working_set_bytes = std::numeric_limits<size_t>::max(),
+                .l3_per_core_bytes = kDefaultL3PerCoreBytes,
+            }),
+            SsaWorkingSetRegime::kExceedsL3Amac);
+  EXPECT_EQ(ResolveWorkingSetRegime(SsaWorkingSetDispatch{
+                .working_set_bytes = kDefaultL3PerCoreBytes,
+                .l3_per_core_bytes = kDefaultL3PerCoreBytes,
+            }),
+            SsaWorkingSetRegime::kFitsL3Serial);
+
+  // 4) Runtime dispatch (Stage D of L25): emits both AMAC and serial branches.
+  LambSsaOptOptions rt_opt;
+  rt_opt.target_vec_lanes_64 = 1;
+  LambSsaProgram prog_rt = make_prog(/*with_runtime_ws=*/true);
+  const auto st_rt = OptimizeLambSsa(prog_rt, rt_opt);
+  ASSERT_TRUE(st_rt.HasValue()) << st_rt.GetStatus().GetMessage();
+  EXPECT_EQ(st_rt.Value().regime_dispatches_inserted, 1U);
+  EXPECT_EQ(st_rt.Value().amac_loops_lowered, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog_rt).ok());
+
+  // Verify else_region.parent aligns with the enclosing region (not then_r).
+  bool checked_else_parent = false;
+  for (const auto& reg : prog_rt.regions) {
+    if (reg.tag == "ws_lp.l26_amac") {
+      ASSERT_NE(reg.else_region, kInvalidSsaRegion);
+      EXPECT_EQ(prog_rt.regions[reg.else_region].parent, reg.parent);
+      checked_else_parent = true;
+    }
+  }
+  EXPECT_TRUE(checked_else_parent);
+
+  // 5) SsaSubstTable remaps working_set_bytes_val across GVN + DCE.
+  {
+    LambSsaBuilder b("l26_ws_gvn", SsaType::I64(), "l26_ws_gvn");
+    const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+    const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+    const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                               .type = SsaType::Ptr(a_k),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                               .type = SsaType::Ptr(a_t),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_mask =
+        b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId p_ws =
+        b.AddParam(SsaParam{.name = "ws_bytes", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId ws_dup = b.Add(p_ws, z);
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "ws_gvn", z, p_n,
+                          std::array{z}, 1);
+    b.Program().regions[lp.region].working_set_bytes_val = ws_dup;
+    b.Program().regions[lp.region].l3_per_core_bytes = kDefaultL3PerCoreBytes;
+    const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+    const SsaValueId slot = b.And(b.HashInt64(k), p_mask);
+    const SsaValueId v = b.LoadAt(p_t, slot, SsaType::I64());
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], v)});
+    b.Return(out[0]);
+    LambSsaProgram prog = std::move(b).Finish();
+    const auto st = OptimizeLambSsa(prog, rt_opt);
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().regime_dispatches_inserted, 1U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+  }
+
+  // 6) Narrow (I16) working_set_bytes_val is rejected cleanly without
+  // truncating l3_per_core_bytes.
+  {
+    LambSsaBuilder b("l26_ws_i16", SsaType::I64(), "l26_ws_i16");
+    const uint8_t a_k = b.AddAliasDomain("k", /*readonly=*/true);
+    const uint8_t a_t = b.AddAliasDomain("t", /*readonly=*/true);
+    const SsaValueId p_k = b.AddParam(SsaParam{.name = "k",
+                                               .type = SsaType::Ptr(a_k),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_t = b.AddParam(SsaParam{.name = "t",
+                                               .type = SsaType::Ptr(a_t),
+                                               .noalias = true,
+                                               .readonly = true});
+    const SsaValueId p_mask =
+        b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId p_ws16 =
+        b.AddParam(SsaParam{.name = "ws16", .type = SsaType::I16()});
+    const SsaValueId z = b.ConstI64(0);
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "ws_i16", z, p_n,
+                          std::array{z}, 1);
+    b.Program().regions[lp.region].working_set_bytes_val = p_ws16;
+    b.Program().regions[lp.region].l3_per_core_bytes = kDefaultL3PerCoreBytes;
+    const SsaValueId k = b.LoadAt(p_k, lp.iv, SsaType::I64());
+    const SsaValueId slot = b.And(b.HashInt64(k), p_mask);
+    const SsaValueId v = b.LoadAt(p_t, slot, SsaType::I64());
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], v)});
+    b.Return(out[0]);
+    LambSsaProgram prog = std::move(b).Finish();
+    const auto st = OptimizeLambSsa(prog, rt_opt);
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().regime_dispatches_inserted, 0U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+  }
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  SsaIrDumpCapture dump;
+  auto mod_fit =
+      CompileLambSsaModule(make_prog(false), jit_detail::JitCompileTier::kTierA,
+                           "l26_fit_mod", fit_opt);
+  auto mod_big =
+      CompileLambSsaModule(make_prog(false), jit_detail::JitCompileTier::kTierA,
+                           "l26_big_mod", big_opt);
+  auto mod_rt =
+      CompileLambSsaModule(make_prog(true), jit_detail::JitCompileTier::kTierA,
+                           "l26_rt_mod", rt_opt);
+  ASSERT_TRUE(mod_fit.Valid());
+  ASSERT_TRUE(mod_big.Valid());
+  ASSERT_TRUE(mod_rt.Valid());
+
+  using Fn = int64_t (*)(const int64_t*, const int64_t*, int64_t, int64_t);
+  using RtFn =
+      int64_t (*)(const int64_t*, const int64_t*, int64_t, int64_t, int64_t);
+  auto fn_fit = reinterpret_cast<Fn>(mod_fit.Address("l26_probe_sum"));
+  auto fn_big = reinterpret_cast<Fn>(mod_big.Address("l26_probe_sum"));
+  auto fn_rt = reinterpret_cast<RtFn>(mod_rt.Address("l26_probe_sum"));
+  ASSERT_NE(fn_fit, nullptr);
+  ASSERT_NE(fn_big, nullptr);
+  ASSERT_NE(fn_rt, nullptr);
+
+  constexpr int64_t kMask = 255;
+  std::vector<int64_t> tbl(kMask + 1);
+  for (int64_t i = 0; i <= kMask; ++i) tbl[static_cast<size_t>(i)] = i * 29 + 3;
+
+  for (const int64_t n : {0LL, 1LL, 7LL, 16LL, 17LL, 65LL}) {
+    std::vector<int64_t> keys(static_cast<size_t>(n));
+    int64_t expected = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      keys[static_cast<size_t>(i)] = i * 997 + 13;
+      const uint64_t h =
+          HashUint64(static_cast<uint64_t>(keys[static_cast<size_t>(i)]));
+      expected += tbl[static_cast<size_t>(h & kMask)];
+    }
+    EXPECT_EQ(fn_fit(keys.data(), tbl.data(), kMask, n), expected) << "n=" << n;
+    EXPECT_EQ(fn_big(keys.data(), tbl.data(), kMask, n), expected) << "n=" << n;
+    EXPECT_EQ(fn_rt(keys.data(), tbl.data(), kMask, n, 0), expected)
+        << "n=" << n;
+    EXPECT_EQ(fn_rt(keys.data(), tbl.data(), kMask, n,
+                    static_cast<int64_t>(kDefaultL3PerCoreBytes / 2U)),
+              expected)
+        << "n=" << n;
+    EXPECT_EQ(fn_rt(keys.data(), tbl.data(), kMask, n,
+                    static_cast<int64_t>(kDefaultL3PerCoreBytes * 4U)),
+              expected)
+        << "n=" << n;
+    EXPECT_EQ(fn_rt(keys.data(), tbl.data(), kMask, n, -1 /*UINT64_MAX*/),
+              expected)
+        << "n=" << n;
+  }
+
+  const std::string ll_rt = dump.ReadSingleLl("l26_rt_mod");
+  ASSERT_FALSE(ll_rt.empty());
+  EXPECT_NE(ll_rt.find(".am.go"), std::string::npos);
+  EXPECT_NE(ll_rt.find("llvm.prefetch"), std::string::npos);
+  EXPECT_NE(ll_rt.find("ws_lp.serial"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace tinylamb
