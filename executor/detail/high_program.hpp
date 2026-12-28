@@ -582,8 +582,11 @@ struct CosineRangeFilter;
 struct HighRankingLimit {
   size_t slot, limit;
   bool from_consumer{false};
+  // `input_schema` types the MIN/MAX arguments, whose accumulators reject some
+  // domains; without it only literals are provable.
   [[nodiscard]] static bool Supports(std::span<const NamedExpression> outputs,
-                                     size_t slot, size_t limit = 0);
+                                     size_t slot, size_t limit = 0,
+                                     const Schema* input_schema = nullptr);
 };
 struct LambWindow {
   struct Spec {

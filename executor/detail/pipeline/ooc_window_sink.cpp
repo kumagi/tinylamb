@@ -8224,7 +8224,8 @@ OocWindowSink::OocWindowSink(Schema input_schema, Schema output_schema,
 OocWindowSink::~OocWindowSink() = default;
 
 bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
-                                size_t win_idx, size_t /*limit*/) {
+                                size_t win_idx, size_t /*limit*/,
+                                const Schema* input_schema) {
   if (win_idx >= outputs.size() || !outputs[win_idx].expression ||
       outputs[win_idx].expression->Type() != TypeTag::kWindowFunctionExp) {
     return false;
@@ -8247,6 +8248,45 @@ bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
     const Value& v = expr->AsConstantValue().GetValue();
     return !v.IsNull() && v.type == VT::kInt64 && !v.IsUnsigned() &&
            v.value.int_value >= -1 && v.value.int_value <= 1;
+  };
+  // MIN/MAX raise on ARRAY inputs and on incomparable STRUCT contents, so the
+  // argument must have a statically known scalar domain. Computed expressions
+  // stay out: their static type is best-effort (unknown builtins default to
+  // VARCHAR even when they return an ARRAY, and so do CASTs to STRUCT).
+  const auto is_safe_extremum_arg = [input_schema](const Expression& arg) {
+    if (!arg) return false;
+    VT type = VT::kNull;
+    if (arg->Type() == TypeTag::kConstantValue) {
+      const Value& v = arg->AsConstantValue().GetValue();
+      if (!v.IsJson() && !v.IsVector()) type = v.type;
+    } else if (arg->Type() == TypeTag::kColumnValue &&
+               input_schema != nullptr) {
+      const int offset =
+          input_schema->Offset(arg->AsColumnValue().GetColumnName());
+      if (offset >= 0) {
+        const Column& column =
+            input_schema->GetColumn(static_cast<size_t>(offset));
+        if (!column.IsVector()) type = column.Type();
+      }
+    }
+    switch (type) {
+      case VT::kInt64:
+      case VT::kVarChar:
+      case VT::kDouble:
+      case VT::kDate:
+      case VT::kBytes:
+      case VT::kNumeric:
+      case VT::kTimestamp:
+      case VT::kDatetime:
+      case VT::kTime:
+      case VT::kInterval:
+        return true;
+      case VT::kNull:
+      case VT::kArray:
+      case VT::kStruct:
+        return false;
+    }
+    return false;
   };
   // ROW_NUMBER may cut a peer group; RANK and DENSE_RANK keep it whole.
   const bool keeps_peers = limiting.function != "ROW_NUMBER";
@@ -8283,12 +8323,13 @@ bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
     }
     // Without schema/range proofs, SUM/AVG can overflow (INT64/UINT64/NUMERIC)
     // or fail numeric type checks on truncated rows. Stay aligned with
-    // WindowTargetSafeToDrop: admit COUNT, MIN, MAX, and SUM of unit INT64
-    // literals {-1, 0, 1}.
+    // WindowTargetSafeToDrop: admit COUNT, MIN and MAX over proven scalars, and
+    // SUM of unit INT64 literals {-1, 0, 1}.
     const std::string_view fn = call.function;
     const bool safe_agg =
         (fn == "COUNT" && call.args.size() <= 1) ||
-        ((fn == "MIN" || fn == "MAX") && call.args.size() == 1) ||
+        ((fn == "MIN" || fn == "MAX") && call.args.size() == 1 &&
+         is_safe_extremum_arg(call.args[0])) ||
         (fn == "SUM" && call.args.size() == 1 &&
          is_unit_signed_int64_const(call.args[0]));
     if (!safe_agg) {
@@ -8299,7 +8340,9 @@ bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
 }
 
 bool OocWindowSink::TryEnableRankingLimit(size_t win_idx, size_t limit) {
-  if (!HighRankingLimit::Supports(outputs_, win_idx, limit)) return false;
+  if (!HighRankingLimit::Supports(outputs_, win_idx, limit, &input_schema_)) {
+    return false;
+  }
   const std::string& fn =
       outputs_[win_idx].expression->AsWindowFunctionCallExpression().function;
   if (ranking_limit_.has_value() && fn != ranking_function_) return false;

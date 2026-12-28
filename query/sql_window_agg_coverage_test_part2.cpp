@@ -1371,4 +1371,113 @@ TEST_F(AggSmallCov, WindowTopKPreservesErrorsAndBoundsSafeRunningCalls) {
       << explain_text(safe_rn);
 }
 
+// The engine's own status; TryRunSql reports every error as kRuntimeError.
+static Status DrainStatus(SqlEngine* engine, TransactionContext* context,
+                          const std::string& sql) {
+  StatusOr<Executor> prepared = engine->Prepare(*context, sql);
+  if (!prepared.HasValue()) {
+    return prepared.GetStatus();
+  }
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+    row = Row();
+  }
+  return prepared.Value()->GetStatus();
+}
+
+static std::string ExplainText(SqlEngine* engine, TransactionContext* context,
+                               const std::string& sql) {
+  auto res = TryRunSql(engine, context, "EXPLAIN " + sql);
+  EXPECT_TRUE(res.HasValue()) << res.GetStatus().GetMessage();
+  std::string out;
+  if (res.HasValue()) {
+    for (const Row& r : res.Value()) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+  }
+  return out;
+}
+
+TEST_F(AggSmallCov, WindowTopKPreservesArgumentTypeErrors) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE ta (id INT64, grp INT64, arr ARRAY<INT64>, "
+                     "s VARCHAR);")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO ta VALUES (1, 1, NULL, NULL), "
+                     "(2, 1, [10, 20], 'notint');")
+                     .GetStatus());
+  // `call` runs beside ROW_NUMBER over `from`, and only rank 1 is kept.
+  const auto top1 = [](const std::string& partition, const std::string& call,
+                       const std::string& from) {
+    const std::string over = " OVER (" + partition + "ORDER BY id";
+    return "SELECT id, rn, a FROM (SELECT id, ROW_NUMBER()" + over +
+           ") AS rn, " + call + over +
+           " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS a FROM " +
+           from + ") sub WHERE rn <= 1;";
+  };
+  const std::string by_grp = "PARTITION BY grp ";
+
+  // Row 2 raises although only row 1 survives the filter.
+  for (const std::string& sql : {
+           top1(by_grp, "MIN(arr)", "ta"),
+           top1("", "BIT_AND(s)", "ta"),
+           top1("", "MAX(arr)", "ta"),
+           // An alias or computed column must not borrow a scalar type.
+           top1(by_grp, "MIN(s)", "(SELECT id, grp, arr AS s FROM ta)"),
+           top1("", "MIN(s)", "(SELECT id, arr AS s FROM ta)"),
+           top1(by_grp, "MIN(x)",
+                "(SELECT id, grp, ARRAY_CONCAT(arr, arr) AS x FROM ta)"),
+           top1("", "MIN(x)",
+                "(SELECT id, ARRAY_CONCAT(arr, arr) AS x FROM ta)"),
+           top1(by_grp, "MIN(x)",
+                "(SELECT id, grp, IF(id = 1, 1, arr) AS x FROM ta)"),
+           top1(by_grp, "MIN(x)",
+                "(SELECT DISTINCT id, grp, ARRAY_CONCAT(arr, arr) AS x "
+                "FROM ta)"),
+       }) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+
+  // A STRUCT compares member by member, so its CAST must not pass as VARCHAR.
+  const std::string struct_sql =
+      top1(by_grp, "MIN(x)",
+           "(SELECT id, grp, CAST(STRUCT(arr AS a) AS STRUCT<a ARRAY<INT64>>) "
+           "AS x FROM ta)");
+  const std::string struct_plan =
+      ExplainText(engine_.get(), context_.get(), struct_sql);
+  EXPECT_NE(struct_plan.find("WindowExecutor"), std::string::npos)
+      << struct_plan;
+  EXPECT_EQ(struct_plan.find("ranking_limit("), std::string::npos)
+      << struct_plan;
+
+  // Aggregates that cannot raise keep the bound.
+  for (const std::string& sql : {
+           top1(by_grp, "MIN(id)", "ta"),
+           top1(by_grp, "MAX(s)", "ta"),
+           top1(by_grp, "COUNT(*)", "ta"),
+           top1(by_grp, "MIN(y)", "(SELECT id, grp, s AS y FROM ta)"),
+           top1(by_grp, "MIN(y)",
+                "(SELECT id, grp, MAX(s) AS y FROM ta GROUP BY id, grp)"),
+       }) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    ASSERT_EQ(rows.size(), 1U) << sql;
+    EXPECT_EQ(rows[0][0], Value(int64_t{1})) << sql;
+    const std::string plan = ExplainText(engine_.get(), context_.get(), sql);
+    EXPECT_NE(plan.find("ranking_limit(slot=0,limit=1)"), std::string::npos)
+        << plan;
+  }
+  const std::string bit_sql = top1("", "BIT_AND(id)", "ta");
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, bit_rows, run(bit_sql));
+  ASSERT_EQ(bit_rows.size(), 1U);
+  EXPECT_EQ(bit_rows[0][2], Value(int64_t{1}));
+  const std::string bit_plan =
+      ExplainText(engine_.get(), context_.get(), bit_sql);
+  EXPECT_NE(bit_plan.find("TopN"), std::string::npos) << bit_plan;
+}
+
 }  // namespace tinylamb

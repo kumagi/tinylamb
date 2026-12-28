@@ -1651,6 +1651,223 @@ std::optional<std::vector<Column>> ResolveSetBranchColumns(
   return std::nullopt;
 }
 
+// ============================================================================
+// Statically proven column domains (error-preserving aggregate elimination)
+// ============================================================================
+
+// Domain of a column or expression over one node's output: nullopt when the
+// node has no such column, kNull when the domain cannot be proven.
+using ProvenDomain = std::optional<VT>;
+
+ProvenDomain MergeProvenDomains(const ProvenDomain& a, const ProvenDomain& b) {
+  if (!a || !b) {
+    return a ? a : b;
+  }
+  return *a == *b ? *a : VT::kNull;
+}
+
+ProvenDomain ProveColumnDomain(const Memo& m, const LogicalNode& node,
+                               const Col& col, size_t depth);
+
+// Only columns and literals are proofs. The planner types any other computed
+// expression best-effort: unknown builtins default to VARCHAR even when they
+// return an ARRAY, a branch reports only one of its arms, and a CAST reports
+// VARCHAR for STRUCT targets and INT64 for names it does not know.
+VT ProveExprDomain(const Memo& m,  // NOLINT(misc-no-recursion)
+                   const LogicalNode& input, const Expr& e, size_t depth = 0) {
+  if (!e || ContainsParameterSlot(e)) {
+    return VT::kNull;
+  }
+  if (rd::IsConst(e)) {
+    const Value& v = rd::ValOf(e);
+    return v.IsJson() || v.IsVector() ? VT::kNull : v.type;
+  }
+  return rd::IsCol(e) ? ProveColumnDomain(m, input, rd::ColOf(e), depth + 1)
+                            .value_or(VT::kNull)
+                      : VT::kNull;
+}
+
+// Resolves `col` against the output of `node` itself rather than the global
+// table schemas, because a projected alias may shadow a stored column of a
+// different type.
+ProvenDomain ProveColumnDomain(const Memo& m,  // NOLINT(misc-no-recursion)
+                               const LogicalNode& node, const Col& col,
+                               size_t depth) {
+  const LE& e = node.expr;
+  const LO op = e.operation;
+  if (depth > 64 || col.name.empty() || col.name == "*" ||
+      rg::any_of(node.kids, [](const NodePtr& k) { return !k; })) {
+    return VT::kNull;
+  }
+  const auto from_kid = [&](size_t i, const Col& c) {
+    return ProveColumnDomain(m, *node.kids[i], c, depth + 1);
+  };
+  const auto from_expr = [&](const Expr& x) {
+    return ProvenDomain(ProveExprDomain(m, *node.kids[0], x, depth));
+  };
+  if (op == LO::kScan && node.relations.size() == 1) {
+    if (!col.schema.empty() &&
+        !IdentifierEquals(col.schema, node.relations[0])) {
+      return std::nullopt;
+    }
+    const auto it = m.GetTableSchemas().find(node.relations[0]);
+    if (it == m.GetTableSchemas().end()) {
+      return VT::kNull;
+    }
+    ProvenDomain out;
+    for (size_t i = 0; i < it->second.ColumnCount(); ++i) {
+      const Column& c = it->second.GetColumn(i);
+      if (IdentifierEquals(c.Name().name, col.name)) {
+        out = MergeProvenDomains(out, c.IsVector() ? VT::kNull : c.Type());
+      }
+    }
+    return out;
+  }
+  if (rd::OneOf(op, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit) ||
+      (op == LO::kDistinct && e.target_list.empty())) {
+    return node.kids.size() == 1 && e.output_schema.ColumnCount() == 0
+               ? from_kid(0, col)
+               : VT::kNull;
+  }
+  if (op == LO::kCteConsumer && node.kids.size() == 1 &&
+      node.relations.size() == 1 && e.output_schema.ColumnCount() == 0) {
+    return col.schema.empty() || IdentifierEquals(col.schema, node.relations[0])
+               ? from_kid(0, Col("", col.name))
+               : std::nullopt;
+  }
+  if (rd::OneOf(op, LO::kSemiJoin, LO::kAntiJoin) && node.kids.size() == 2 &&
+      e.target_list.empty() && e.output_schema.ColumnCount() == 0) {
+    return from_kid(0, col);
+  }
+  if ((rd::OneOf(op, LO::kCrossJoin, LO::kOuterJoin) ||
+       (op == LO::kJoin && e.join_type == 0)) &&
+      node.kids.size() == 2 && e.target_list.empty() &&
+      e.output_schema.ColumnCount() == 0) {
+    return MergeProvenDomains(from_kid(0, col), from_kid(1, col));
+  }
+  if (node.kids.size() != 1 ||
+      !rd::OneOf(op, LO::kProjection, LO::kWindow, LO::kAggregation)) {
+    return VT::kNull;
+  }
+
+  // An output answers to its alias, to a bare column's own name, and to its
+  // recorded output column.
+  const auto add_output = [&](const NE& t, const Column* recorded,
+                              const auto& prove, ProvenDomain* out) {
+    const auto names = [&](const Col& c) {
+      return IdentifierEquals(c.name, col.name) &&
+             (col.schema.empty() || IdentifierEquals(c.schema, col.schema));
+    };
+    const Col own = !t.name.empty()           ? Col("", t.name)
+                    : rd::IsCol(t.expression) ? rd::ColOf(t.expression)
+                                              : Col();
+    if (names(own) || (recorded != nullptr && names(recorded->Name()))) {
+      *out = MergeProvenDomains(*out, prove());
+    } else if (own.schema.empty() && IdentifierEquals(own.name, col.name)) {
+      // `x.a` may still mean this output through an alias recorded elsewhere.
+      *out = VT::kNull;
+    }
+  };
+  if (op == LO::kWindow) {
+    if (e.output_schema.ColumnCount() > 0) {
+      return VT::kNull;
+    }
+    ProvenDomain out = from_kid(0, col);
+    if (!col.schema.empty()) {
+      return out;  // Window outputs carry no qualifier.
+    }
+    for (const NE& t : e.target_list) {
+      add_output(
+          t, nullptr,
+          [&] {
+            if (!t.expression ||
+                t.expression->Type() != TT::kWindowFunctionExp) {
+              return VT::kNull;
+            }
+            const Str fn = AsciiToUpper(
+                t.expression->AsWindowFunctionCallExpression().function);
+            return rd::OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK",
+                             "COUNT")
+                       ? VT::kInt64
+                       : VT::kNull;
+          },
+          &out);
+    }
+    return out;
+  }
+  ProvenDomain out;
+  if (op == LO::kProjection) {
+    const size_t recorded = e.output_schema.ColumnCount();
+    if (recorded != 0 && recorded != e.target_list.size()) {
+      return VT::kNull;
+    }
+    for (size_t i = 0; i < e.target_list.size(); ++i) {
+      const NE& t = e.target_list[i];
+      if (rd::IsCol(t.expression) && rd::ColOf(t.expression).name == "*") {
+        return VT::kNull;
+      }
+      add_output(
+          t, recorded != 0 ? &e.output_schema.GetColumn(i) : nullptr,
+          [&] { return from_expr(t.expression); }, &out);
+    }
+    return out;
+  }
+  // kAggregation: group keys first, then the target list. A key-only grouping
+  // emits just its targets, which repeat the keys.
+  const auto& keys = e.grouping_sets.empty() ? e.partition_by : e.grouping_sets;
+  const size_t nk = keys.size();
+  const size_t recorded = e.output_schema.ColumnCount();
+  if (recorded != 0 && recorded != nk + e.target_list.size()) {
+    return VT::kNull;
+  }
+  const auto recorded_col = [&](size_t i) {
+    return recorded != 0 ? &e.output_schema.GetColumn(i) : nullptr;
+  };
+  for (size_t i = 0; i < nk; ++i) {
+    add_output(
+        NE("", keys[i]), recorded_col(i), [&] { return from_expr(keys[i]); },
+        &out);
+  }
+  for (size_t i = 0; i < e.target_list.size(); ++i) {
+    const NE& t = e.target_list[i];
+    add_output(
+        t, recorded_col(nk + i),
+        [&]() -> ProvenDomain {
+          if (!t.expression || t.expression->Type() != TT::kAggregateExp) {
+            return from_expr(t.expression);
+          }
+          const auto& a = t.expression->AsAggregateExpression();
+          if (a.GetPartialMode() != PartialAggMode::kNone) {
+            return VT::kNull;
+          }
+          if (a.GetType() == AT::kCount) {
+            return VT::kInt64;
+          }
+          return rd::OneOf(a.GetType(), AT::kMin, AT::kMax, AT::kAnyValue)
+                     ? from_expr(a.Child())
+                     : VT::kNull;
+        },
+        &out);
+  }
+  return out;
+}
+
+// MIN/MAX raise on ARRAY and on incomparable STRUCT contents. Every scalar
+// domain (including JSON text and mixed collations) compares without error.
+bool ExtremumCannotRaise(const Memo& m, const LogicalNode& input,
+                         const Expr& arg) {
+  return rd::OneOf(ProveExprDomain(m, input, arg), VT::kInt64, VT::kVarChar,
+                   VT::kDouble, VT::kDate, VT::kBytes, VT::kNumeric,
+                   VT::kTimestamp, VT::kDatetime, VT::kTime, VT::kInterval);
+}
+
+// BIT_AND/BIT_OR/BIT_XOR raise unless every value is INT64 (UINT64 and BOOL
+// share that representation).
+bool BitAggregateCannotRaise(const Memo& m, const LogicalNode& input,
+                             const Expr& arg) {
+  return ProveExprDomain(m, input, arg) == VT::kInt64;
+}
+
 bool SubtreeSafeToDrop(const Memo& m,
                        const LogicalNode& n,  // NOLINT(misc-no-recursion)
                        size_t depth = 0) {
@@ -10010,7 +10227,9 @@ bool WindowNodePartitionMatchesCalls(const LE& win) {
   });
 }
 
-bool WindowTargetSafeToDrop(const Memo& m, const NE& t) {
+// `input` is the child of the kWindow node that computes `t`.
+bool WindowTargetSafeToDrop(const Memo& m, const LogicalNode& input,
+                            const NE& t) {
   if (t.name.empty() || !t.expression) {
     return false;
   }
@@ -10027,9 +10246,13 @@ bool WindowTargetSafeToDrop(const Memo& m, const NE& t) {
   }
   const bool safe_fn =
       rd::OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK",
-                "CUME_DIST", "COUNT", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE",
-                "ANY_VALUE", "LOGICAL_AND", "LOGICAL_OR", "BIT_AND", "BIT_OR",
-                "BIT_XOR") ||
+                "CUME_DIST", "COUNT", "FIRST_VALUE", "LAST_VALUE", "ANY_VALUE",
+                "LOGICAL_AND", "LOGICAL_OR") ||
+      (rd::OneOf(SV(fn), "MIN", "MAX") && call.args.size() == 1 &&
+       ExtremumCannotRaise(m, input, call.args[0])) ||
+      (rd::OneOf(SV(fn), "BIT_AND", "BIT_OR", "BIT_XOR") &&
+       call.args.size() == 1 &&
+       BitAggregateCannotRaise(m, input, call.args[0])) ||
       (fn == "SUM" && call.args.size() == 1 &&
        IsUnitSignedInt64Const(call.args[0])) ||
       (lead_lag && (call.args.size() == 1 ||
@@ -10622,7 +10845,8 @@ size_t SimplifyWindowsRec(const Memo& m,
                     rg::all_of(win_node.expr.target_list, [&](const NE& other) {
                       if (!other.expression ||
                           other.expression->Type() != TT::kWindowFunctionExp ||
-                          !WindowTargetSafeToDrop(m, other)) {
+                          !WindowTargetSafeToDrop(m, *win_node.kids[0],
+                                                  other)) {
                         return false;
                       }
                       const auto& oc =
@@ -10707,7 +10931,7 @@ size_t SimplifyWindowsRec(const Memo& m,
                           oc.exclusion == WindowFrameExclusion::kNone &&
                           oc.inner_order_by.empty() && !oc.inner_limit &&
                           WindowStableUnderTrunc(oc) &&
-                          WindowTargetSafeToDrop(m, t);
+                          WindowTargetSafeToDrop(m, *win_node.kids[0], t);
                  })) {
         TVec topn_keys;
         std::vector<bool> asc;
@@ -11114,7 +11338,8 @@ size_t SimplifyWindowsRec(const Memo& m,
         StrSet inner_outs;
         StrSet outer_outs;
         for (const NE& t : w_inner->expr.target_list) {
-          if (t.name.empty() || !WindowTargetSafeToDrop(m, t)) {
+          if (t.name.empty() ||
+              !WindowTargetSafeToDrop(m, *w_inner->kids[0], t)) {
             names_and_safe_ok = false;
             break;
           }
@@ -11122,7 +11347,7 @@ size_t SimplifyWindowsRec(const Memo& m,
         }
         for (const NE& t : w_outer->expr.target_list) {
           if (!names_and_safe_ok || t.name.empty() ||
-              !WindowTargetSafeToDrop(m, t)) {
+              !WindowTargetSafeToDrop(m, *w_outer->kids[0], t)) {
             names_and_safe_ok = false;
             break;
           }
@@ -11171,7 +11396,7 @@ size_t SimplifyWindowsRec(const Memo& m,
            node->kids[0]->kids.size() == 1) {
       const LE& win = node->kids[0]->expr;
       if (!rg::all_of(win.target_list, [&](const NE& t) {
-            return WindowTargetSafeToDrop(m, t);
+            return WindowTargetSafeToDrop(m, *node->kids[0]->kids[0], t);
           })) {
         break;
       }
@@ -14482,7 +14707,7 @@ ColPruneResult PruneUnusedColumnsRec(  // NOLINT(misc-no-recursion)
                 req.qualified_names.contains(
                     AsciiToLower(e.target_list[i].name));
             if (must_rank || name_used_qualified || slots[i].force_keep ||
-                !WindowTargetSafeToDrop(m, e.target_list[i]) ||
+                !WindowTargetSafeToDrop(m, *node->kids[0], e.target_list[i]) ||
                 ContainsParameterSlot(e.target_list[i].expression)) {
               keep[i] = true;
             }

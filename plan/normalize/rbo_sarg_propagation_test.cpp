@@ -2976,5 +2976,129 @@ TEST(RboSargPropagationTest,
   }
 }
 
+Schema MixedDomainSchema() {
+  return Schema("t", {Column(ColumnName("t", "id"), ValueType::kInt64),
+                      Column(ColumnName("t", "arr"), ValueType::kArray),
+                      Column(ColumnName("t", "st"), ValueType::kStruct),
+                      Column(ColumnName("t", "s"), ValueType::kVarChar),
+                      Column(ColumnName("t", "d"), ValueType::kDouble)});
+}
+
+Expression MixedDomainCol(const char* name) {
+  return ColumnValueExp(ColumnName("t", name));
+}
+
+std::unique_ptr<normalize::LogicalNode> MixedDomainScan() {
+  return normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation = cascades::LogicalOperator::kScan,
+                                  .table = "t"},
+      {}, {"t"});
+}
+
+// A ranking call, or a running ROWS aggregate when `args` is not empty.
+Expression OrderedWindowCall(const std::string& fn,
+                             std::vector<Expression> args, Expression order) {
+  auto wf = std::make_shared<WindowFunctionCallExpression>();
+  wf->function = fn;
+  wf->order_by.push_back(
+      WindowOrderTerm{.expression = std::move(order), .ascending = true});
+  if (!args.empty()) {
+    wf->has_frame = true;
+    wf->frame_unit = WindowFrameUnit::kRows;
+    wf->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+    wf->frame_end.type = WindowFrameBoundType::kCurrentRow;
+  }
+  wf->args = std::move(args);
+  return Expression(std::move(wf));
+}
+
+TEST(RboSargPropagationTest, WindowTopKNeedsProvenArgumentDomain) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"t", MixedDomainSchema()}});
+
+  // `rn <= 1` may cut rows below `fn(arg)` only if it cannot raise on them.
+  normalize::RboOptions win_only;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "simplify_and_schedule_windows") {
+      win_only.disabled_passes.insert(name);
+    }
+  }
+  const auto bounded = [&](const std::string& fn, Expression arg,
+                           std::vector<NamedExpression> projected = {}) {
+    auto input = MixedDomainScan();
+    const Expression order =
+        projected.empty() ? MixedDomainCol("id") : ColumnValueExp("id");
+    if (!projected.empty()) {
+      input = normalize::MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection, .target_list = std::move(projected)},
+          std::move(input));
+    }
+    auto win = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kWindow,
+           .target_list = {
+               NamedExpression("$win0",
+                               OrderedWindowCall("ROW_NUMBER", {}, order)),
+               NamedExpression(
+                   "$win1", OrderedWindowCall(fn, {std::move(arg)}, order))}},
+        std::move(input));
+    normalize::LogicalTree tree{
+        .root = normalize::MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection,
+               .predicate = BinaryExpressionExp(
+                   ColumnValueExp(ColumnName("", "$win0")), BO::kLessThanEquals,
+                   ConstantValueExp(Value(int64_t{1})))},
+            std::move(win)),
+        .context_memo = &memo};
+    EXPECT_TRUE(normalize::NormalizeLogicalTree(tree, win_only).HasValue());
+    const auto& out = *tree.root->kids[0];
+    const bool limited = out.expr.ranking_limit.has_value();
+    EXPECT_EQ(out.kids[0]->expr.operation == LO::kTopN, limited);
+    return limited;
+  };
+
+  EXPECT_FALSE(bounded("MIN", MixedDomainCol("arr")));
+  EXPECT_FALSE(bounded("MAX", MixedDomainCol("st")));
+  EXPECT_FALSE(bounded("BIT_AND", MixedDomainCol("s")));
+  EXPECT_FALSE(bounded("BIT_OR", MixedDomainCol("d")));
+  EXPECT_FALSE(bounded("MIN", ColumnValueExp(ColumnName("u", "id"))));
+  EXPECT_TRUE(bounded("MIN", MixedDomainCol("id")));
+  EXPECT_TRUE(bounded("MAX", MixedDomainCol("s")));
+  EXPECT_TRUE(bounded("BIT_XOR", MixedDomainCol("id")));
+  // The projected alias decides, not a stored column of the same name.
+  EXPECT_FALSE(bounded("MIN", ColumnValueExp("s"),
+                       {NamedExpression("id", MixedDomainCol("id")),
+                        NamedExpression("s", MixedDomainCol("arr"))}));
+  EXPECT_TRUE(bounded("MIN", ColumnValueExp("arr"),
+                      {NamedExpression("id", MixedDomainCol("id")),
+                       NamedExpression("arr", MixedDomainCol("s"))}));
+  EXPECT_FALSE(bounded(
+      "MIN", ColumnValueExp("x"),
+      {NamedExpression("id", MixedDomainCol("id")),
+       NamedExpression(
+           "x", FunctionCallExp("ARRAY_CONCAT", {MixedDomainCol("arr"),
+                                                 MixedDomainCol("arr")}))}));
+  // CastExpression reports VARCHAR for STRUCT targets and INT64 for unknown
+  // ones, so its static type is no proof either.
+  for (const char* target : {"STRUCT<a ARRAY<INT64>>", "SomeEnum"}) {
+    for (const std::string fn : {"MIN", "BIT_AND"}) {
+      const Expression cast = CastExpressionExp(MixedDomainCol("s"), target,
+                                                /*return_null_on_error=*/true);
+      EXPECT_FALSE(bounded(fn, cast)) << fn << " " << target;
+      EXPECT_FALSE(bounded(fn, ColumnValueExp("x"),
+                           {NamedExpression("id", MixedDomainCol("id")),
+                            NamedExpression("x", cast)}))
+          << fn << " " << target;
+    }
+  }
+  EXPECT_FALSE(bounded("MIN", ColumnValueExp("x"),
+                       {NamedExpression("id", MixedDomainCol("id")),
+                        NamedExpression("x", MixedDomainCol("id")),
+                        NamedExpression("x", MixedDomainCol("arr"))}));
+}
+
 }  // namespace
 }  // namespace tinylamb

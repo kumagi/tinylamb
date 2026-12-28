@@ -14366,24 +14366,26 @@ TEST(PipelineP3bTest, RankingLimitAdmitsOnlyPrefixClosedRunningAggregates) {
   const NamedExpression whole_sum{"w", whole};
   const NamedExpression rn_bad_order{"rb", std::move(bad_order)};
   using Outs = std::vector<NamedExpression>;
+  const auto supports = [&](const Outs& outs, size_t slot, size_t limit) {
+    return HighRankingLimit::Supports(outs, slot, limit, &schema);
+  };
 
-  EXPECT_TRUE(HighRankingLimit::Supports(Outs{rn, rows_min}, 0, 3));
-  EXPECT_TRUE(HighRankingLimit::Supports(Outs{rn, rows_sum_one}, 0, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum}, 0, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum_two}, 0, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum_div}, 0, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_sum_rand}, 0, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_avg}, 0, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn_bad_order}, 0, 0));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn_bad_order}, 0, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, peer_count}, 0, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, range_max}, 0, 3));
-  EXPECT_TRUE(
-      HighRankingLimit::Supports(Outs{rk, peer_count, range_max}, 0, 3));
-  EXPECT_TRUE(HighRankingLimit::Supports(Outs{rn, dr, peer_count}, 1, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rn, rows_min}, 1, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rk, lead}, 0, 3));
-  EXPECT_FALSE(HighRankingLimit::Supports(Outs{rk, whole_sum}, 0, 3));
+  EXPECT_TRUE(supports(Outs{rn, rows_min}, 0, 3));
+  EXPECT_TRUE(supports(Outs{rn, rows_sum_one}, 0, 3));
+  EXPECT_FALSE(supports(Outs{rn, rows_sum}, 0, 3));
+  EXPECT_FALSE(supports(Outs{rn, rows_sum_two}, 0, 3));
+  EXPECT_FALSE(supports(Outs{rn, rows_sum_div}, 0, 3));
+  EXPECT_FALSE(supports(Outs{rn, rows_sum_rand}, 0, 3));
+  EXPECT_FALSE(supports(Outs{rn, rows_avg}, 0, 3));
+  EXPECT_FALSE(supports(Outs{rn_bad_order}, 0, 0));
+  EXPECT_FALSE(supports(Outs{rn_bad_order}, 0, 3));
+  EXPECT_FALSE(supports(Outs{rn, peer_count}, 0, 3));
+  EXPECT_FALSE(supports(Outs{rn, range_max}, 0, 3));
+  EXPECT_TRUE(supports(Outs{rk, peer_count, range_max}, 0, 3));
+  EXPECT_TRUE(supports(Outs{rn, dr, peer_count}, 1, 3));
+  EXPECT_FALSE(supports(Outs{rn, rows_min}, 1, 3));
+  EXPECT_FALSE(supports(Outs{rk, lead}, 0, 3));
+  EXPECT_FALSE(supports(Outs{rk, whole_sum}, 0, 3));
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p3b_running_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -14431,6 +14433,63 @@ TEST(PipelineP3bTest, RankingLimitAdmitsOnlyPrefixClosedRunningAggregates) {
     }
   }
   ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3bTest, RankingLimitRequiresProvenScalarExtremumArgument) {
+  Column vec("vec", ValueType::kBytes);
+  vec.SetVectorDimension(2);
+  const Schema schema(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("s", ValueType::kVarChar), Column("arr", ValueType::kArray),
+            Column("st", ValueType::kStruct), vec,
+            Column("unknown", ValueType::kNull)});
+  const auto supports = [](const std::string& fn, Expression arg,
+                           const Schema* input_schema) {
+    auto call = RankingCall(fn, true);
+    call->args = {std::move(arg)};
+    call->has_frame = true;
+    call->frame_unit = WindowFrameUnit::kRows;
+    call->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+    call->frame_end.type = WindowFrameBoundType::kCurrentRow;
+    const std::vector<NamedExpression> outs = {
+        NamedExpression("rn", RankingCall("ROW_NUMBER", true)),
+        NamedExpression("a", std::move(call))};
+    return HighRankingLimit::Supports(outs, 0, 1, input_schema);
+  };
+
+  for (const std::string fn : {"MIN", "MAX"}) {
+    SCOPED_TRACE(fn);
+    EXPECT_TRUE(supports(fn, ColumnValueExp("v"), &schema));
+    EXPECT_TRUE(supports(fn, ColumnValueExp("s"), &schema));
+    for (const char* col : {"arr", "st", "vec", "unknown", "missing"}) {
+      EXPECT_FALSE(supports(fn, ColumnValueExp(col), &schema)) << col;
+    }
+    // A builtin with no recorded result type is reported as VARCHAR.
+    EXPECT_FALSE(supports(
+        fn,
+        FunctionCallExp("ARRAY_CONCAT",
+                        {ColumnValueExp("arr"), ColumnValueExp("arr")}),
+        &schema));
+
+    // CastExpression reports VARCHAR for a STRUCT target.
+    EXPECT_FALSE(supports(
+        fn, CastExpressionExp(ColumnValueExp("st"), "STRUCT<a ARRAY<INT64>>"),
+        &schema));
+
+    // Without a schema only literals prove their own type.
+    EXPECT_FALSE(supports(fn, ColumnValueExp("v"), nullptr));
+    EXPECT_TRUE(supports(fn, ConstantValueExp(Value(int64_t{7})), nullptr));
+    EXPECT_FALSE(supports(fn, ConstantValueExp(Value()), nullptr));
+    EXPECT_FALSE(supports(
+        fn, ConstantValueExp(Value::Array({Value(int64_t{1})}, "INT64")),
+        nullptr));
+    EXPECT_FALSE(
+        supports(fn, ConstantValueExp(Value("1").WithJson()), nullptr));
+  }
+  for (const std::string fn : {"BIT_AND", "BIT_OR", "BIT_XOR"}) {
+    EXPECT_FALSE(supports(fn, ColumnValueExp("s"), &schema)) << fn;
+  }
+  EXPECT_TRUE(supports("COUNT", ColumnValueExp("arr"), nullptr));
 }
 
 TEST(PipelineP3bTest, TransferFilterSpillDemotesToBlockedBloomAcrossWorkers) {

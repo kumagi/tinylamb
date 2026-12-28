@@ -2458,6 +2458,10 @@ size_t Importer::Add(const Plan& binding) {
           ins.WindowOutputs(), ins.Memory().memory_budget_bytes,
           ins.SpillCapable());
       if (const auto cap = ins.RankingLimit(); cap.has_value()) {
+        // Only a preliminary check: PlanConsumerHints revalidates the limit
+        // against types traced through the imported producers.
+        const Schema* const input_schema =
+            ins.GetSource() ? &ins.GetSource()->GetSchema() : nullptr;
         std::optional<size_t> slot = ins.RankingLimitSlot();
         if (!slot.has_value()) {
           std::optional<size_t> unique_slot;
@@ -2471,7 +2475,8 @@ size_t Importer::Add(const Plan& binding) {
             if (fn != "ROW_NUMBER" && fn != "RANK" && fn != "DENSE_RANK") {
               continue;
             }
-            if (!HighRankingLimit::Supports(win.spec->outputs, i, *cap)) {
+            if (!HighRankingLimit::Supports(win.spec->outputs, i, *cap,
+                                            input_schema)) {
               ambiguous = true;
               break;
             }
@@ -2486,7 +2491,8 @@ size_t Importer::Add(const Plan& binding) {
           if (!ambiguous) slot = unique_slot;
         }
         if (slot.has_value() &&
-            HighRankingLimit::Supports(win.spec->outputs, *slot, *cap)) {
+            HighRankingLimit::Supports(win.spec->outputs, *slot, *cap,
+                                       input_schema)) {
           win.ranking_limit = HighRankingLimit{*slot, *cap};
         }
       }

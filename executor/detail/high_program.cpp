@@ -3446,7 +3446,8 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       if (window->ranking_limit &&
           !HighRankingLimit::Supports(window->spec->outputs,
                                       window->ranking_limit->slot,
-                                      window->ranking_limit->limit))
+                                      window->ranking_limit->limit,
+                                      &code[n.inputs.front().producer].schema))
         return invalid("unsupported window ranking limit");
       if (window->partition_ordered &&
           !CoversPartition(n, code[n.inputs.front().producer]))
@@ -7913,6 +7914,165 @@ void HighProgram::AnalyzeOrder() {
   }
 }
 
+namespace {
+// Schemas of computed outputs are best-effort: unknown builtins default to
+// VARCHAR, a branch expression reports only one of its arms, and a CAST reports
+// VARCHAR for STRUCT targets. A declared type is proven only when the output
+// traces to a stored column, a literal, or an integer counter.
+bool OutputTypeProven(std::span<const LambOp> code, size_t id, size_t slot) {
+  for (;;) {
+    const LambOp& op = code[id];
+    if (slot >= op.schema.ColumnCount()) return false;
+    const Column& declared = op.schema.GetColumn(slot);
+    const auto literal_type_proven = [&](const Expression& e) {
+      if (!e || e->Type() != TypeTag::kConstantValue ||
+          ContainsParameterSlot(e))
+        return false;
+      const Value& v = e->AsConstantValue().GetValue();
+      return !v.IsJson() && !v.IsVector() && v.type == declared.Type();
+    };
+    const auto counter_output = [&](const Expression& e) {
+      if (!e || declared.Type() != ValueType::kInt64) return false;
+      if (e->Type() == TypeTag::kAggregateExp)
+        return e->AsAggregateExpression().GetType() ==
+                   AggregationType::kCount &&
+               e->AsAggregateExpression().GetPartialMode() ==
+                   PartialAggMode::kNone;
+      if (e->Type() != TypeTag::kWindowFunctionExp) return false;
+      const auto& fn = e->AsWindowFunctionCallExpression().function;
+      return fn == "ROW_NUMBER" || fn == "RANK" || fn == "DENSE_RANK" ||
+             fn == "COUNT";
+    };
+    std::optional<std::pair<size_t, size_t>> next;
+    switch (op.op) {
+      case HighOp::kScan:
+      case HighOp::kIndexScan:
+      case HighOp::kIndexOnlyScan:
+      case HighOp::kBitmapScan:
+      case HighOp::kMultiIndexCoveringScan: {
+        const auto scan = op.Scan();
+        if (!scan || !scan->table || scan->vector_search) return false;
+        if (scan->select.empty()) return true;
+        if (scan->select.size() != op.schema.ColumnCount()) return false;
+        const auto& e = scan->select[slot].expression;
+        if (!e || e->Type() != TypeTag::kColumnValue) {
+          return literal_type_proven(e);
+        }
+        // One table, so the bare name identifies the stored column.
+        const auto& stored = scan->table->GetSchema();
+        const auto from = high_detail::ResolveColumnOffset(
+            stored, ColumnName("", e->AsColumnValue().GetColumnName().name));
+        return from && stored.GetColumn(*from).Type() == declared.Type();
+      }
+      case HighOp::kFilter:
+      case HighOp::kAlias:
+      case HighOp::kSlice:
+      case HighOp::kOrder:
+      case HighOp::kIncrementalSort:
+      case HighOp::kTopN:
+      case HighOp::kDistinct:
+      case HighOp::kUniqueAdjacent:
+        if (code[op.inputs[0].producer].schema.ColumnCount() !=
+            op.schema.ColumnCount())
+          return false;
+        next.emplace(op.inputs[0].producer, slot);
+        break;
+      case HighOp::kMap: {
+        const size_t source = op.inputs[0].producer;
+        const auto from = MapInputSlot(op, code[source].schema, slot);
+        if (!from) {
+          return slot < op.columns.size() &&
+                 literal_type_proven(op.columns[slot].expression);
+        }
+        next.emplace(source, *from);
+        break;
+      }
+      case HighOp::kWindow: {
+        const size_t source = op.inputs[0].producer;
+        const size_t width = code[source].schema.ColumnCount();
+        if (slot >= width) {
+          const auto* window = op.Window();
+          return window && window->spec &&
+                 slot - width < window->spec->outputs.size() &&
+                 counter_output(window->spec->outputs[slot - width].expression);
+        }
+        next.emplace(source, slot);
+        break;
+      }
+      case HighOp::kReduce: {
+        const auto spec = op.ReduceSpec();
+        const auto reduction = op.Reduction();
+        if (!spec || (reduction && !reduction->finalizers.empty()) ||
+            spec->groups.size() + spec->outputs.size() !=
+                op.schema.ColumnCount())
+          return false;
+        const bool group = slot < spec->groups.size();
+        Expression source =
+            group ? spec->groups[slot].expression
+                  : spec->outputs[slot - spec->groups.size()].expression;
+        if (!group) {
+          if (counter_output(source)) return true;
+          if (!source || source->Type() != TypeTag::kAggregateExp) return false;
+          const auto& agg = source->AsAggregateExpression();
+          const auto type = agg.GetType();
+          if (agg.GetPartialMode() != PartialAggMode::kNone ||
+              (type != AggregationType::kMin && type != AggregationType::kMax &&
+               type != AggregationType::kAnyValue))
+            return false;
+          source = agg.Child();  // These return one of their inputs.
+        }
+        const auto from = high_detail::ResolveColumnExprOffset(
+            code[op.inputs[0].producer].schema, source);
+        if (!from) return literal_type_proven(source);
+        next.emplace(op.inputs[0].producer, *from);
+        break;
+      }
+      case HighOp::kJoin:
+      case HighOp::kMergeJoin:
+      case HighOp::kBandJoin: {
+        if (op.inputs.size() != 2) return false;
+        const size_t left = op.inputs[0].producer;
+        const size_t right = op.inputs[1].producer;
+        const size_t left_width = code[left].schema.ColumnCount();
+        if (slot < left_width) {
+          next.emplace(left, slot);
+        } else if (op.schema.ColumnCount() ==
+                   left_width + code[right].schema.ColumnCount()) {
+          next.emplace(right, slot - left_width);
+        } else {
+          return false;
+        }
+        // Positional only when the output really is a concatenation.
+        if (code[next->first].schema.GetColumn(next->second).Name() !=
+            declared.Name())
+          return false;
+        break;
+      }
+      default:
+        return false;
+    }
+    if (next->second >= code[next->first].schema.ColumnCount() ||
+        code[next->first].schema.GetColumn(next->second).Type() !=
+            declared.Type())
+      return false;
+    std::tie(id, slot) = *next;
+  }
+}
+
+// The producer's schema with every unproven output type reset to unknown.
+Schema ProvenTypeSchema(std::span<const LambOp> code, size_t id) {
+  const Schema& schema = code[id].schema;
+  std::vector<Column> columns;
+  columns.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    columns.push_back(schema.GetColumn(i));
+    if (!OutputTypeProven(code, id, i))
+      columns.back().SetType(ValueType::kNull);
+  }
+  return {schema.Name(), std::move(columns)};
+}
+}  // namespace
+
 void HighProgram::DiscardStatementHints() {
   for (auto& node : nodes_) {
     if (auto* window = node.Window(); window && window->ranking_limit &&
@@ -7932,10 +8092,15 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
   // window sits on a private single-user chain and still passes `Supports`.
   for (size_t i = 0; i < nodes_.size(); ++i) {
     if (auto* window = nodes_[i].Window(); window && window->ranking_limit) {
-      if (edit.Users(i).size() != 1 || nodes_[i].shared_cte || !window->spec ||
-          !HighRankingLimit::Supports(window->spec->outputs,
+      if (edit.Users(i).size() != 1 || nodes_[i].shared_cte || !window->spec) {
+        window->ranking_limit.reset();
+        continue;
+      }
+      const Schema proven =
+          ProvenTypeSchema(nodes_, nodes_[i].inputs.front().producer);
+      if (!HighRankingLimit::Supports(window->spec->outputs,
                                       window->ranking_limit->slot,
-                                      window->ranking_limit->limit)) {
+                                      window->ranking_limit->limit, &proven)) {
         window->ranking_limit.reset();
       }
     }
@@ -8004,6 +8169,7 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
     }
     if (target.op == HighOp::kWindow) {
       const auto width = nodes_[target.inputs[0].producer].schema.ColumnCount();
+      const Schema proven = ProvenTypeSchema(nodes_, target.inputs[0].producer);
       std::optional<HighRankingLimit> best_limit;
       const auto conjuncts = SplitConjuncts(n.predicate);
       for (size_t ci = 0; ci < conjuncts.size(); ++ci) {
@@ -8031,7 +8197,7 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
                   bound <= 0 ? 0 : static_cast<size_t>(bound) - size_t(strict);
               if (slot && *slot >= width &&
                   HighRankingLimit::Supports(target.Window()->spec->outputs,
-                                             *slot - width, cap)) {
+                                             *slot - width, cap, &proven)) {
                 if (!best_limit || cap < best_limit->limit) {
                   best_limit = HighRankingLimit{*slot - width, cap};
                 }
