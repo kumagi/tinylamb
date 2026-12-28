@@ -63,6 +63,7 @@
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "plan/order_util.hpp"
 #include "plan/output_statistics.hpp"
 #include "plan/product_plan.hpp"
@@ -5490,6 +5491,591 @@ double ClampLogicalRows(double rows, const Group& mg,
   return rows;
 }
 
+std::optional<JoinKind> DecodeFeedbackJoinKind(const LE& e) noexcept {
+  if (e.operation == LO::kOuterJoin) {
+    if (e.join_type == 0) return JoinKind::kLeftOuter;
+    if (e.join_type == 1) return JoinKind::kRightOuter;
+    if (e.join_type == 2) return JoinKind::kFullOuter;
+    return std::nullopt;
+  }
+  if (e.operation == LO::kSemiJoin) {
+    return JoinKind::kSemi;
+  }
+  if (e.operation == LO::kAntiJoin) {
+    return e.join_type == 0 ? JoinKind::kAnti : JoinKind::kNullAwareAnti;
+  }
+  return std::nullopt;
+}
+
+void InspectFeedbackAggExpr(const Expr& expr, size_t* agg_count,
+                            bool* has_partial) {  // NOLINT(misc-no-recursion)
+  if (!expr || *has_partial) {
+    return;
+  }
+  if (expr->Type() == TT::kAggregateExp) {
+    const auto pm = expr->AsAggregateExpression().GetPartialMode();
+    if (pm == PartialAggMode::kPartial || pm == PartialAggMode::kCombine) {
+      *has_partial = true;
+      return;
+    }
+    ++(*agg_count);
+    return;
+  }
+  for (const Expr& ch : ExpressionChildren(expr)) {
+    InspectFeedbackAggExpr(ch, agg_count, has_partial);
+  }
+}
+
+bool ExtractFeedbackAggKeys(const LE& e, std::vector<Expr>* gkeys_out) {
+  if (e.operation != LO::kAggregation || e.children.size() != 1) {
+    return false;
+  }
+  if (e.predicate.has_value() && *e.predicate) {
+    return false;
+  }
+  if (!e.grouping_sets.empty() && !e.partition_by.empty() &&
+      (e.grouping_sets.size() != e.partition_by.size() ||
+       !std::equal(e.grouping_sets.begin(), e.grouping_sets.end(),
+                   e.partition_by.begin(), ExprStructEquals))) {
+    return false;
+  }
+  size_t agg_count = 0;
+  bool has_partial = false;
+  for (const NE& t : e.target_list) {
+    if (t.name.starts_with("$pre_agg_")) {
+      return false;
+    }
+    InspectFeedbackAggExpr(t.expression, &agg_count, &has_partial);
+    if (has_partial) {
+      return false;
+    }
+  }
+  if (agg_count == 0) {
+    return false;
+  }
+  const auto& gkeys =
+      e.grouping_sets.empty() ? e.partition_by : e.grouping_sets;
+  if (rg::any_of(gkeys, [](const Expr& k) { return !k; })) {
+    return false;
+  }
+  if (gkeys_out != nullptr) {
+    *gkeys_out = gkeys;
+  }
+  return true;
+}
+
+using FeedbackColRenameMap = std::unordered_map<std::string, Col>;
+
+struct FeedbackGroupNode {
+  std::shared_ptr<const feedback::FeedbackNode> node;
+  // Maps lowercased projected bare output column name -> underlying source
+  // column when traversing a column-only renaming kProjection (e.g.
+  // `b.nk AS __sq_0` inserted for IN / NOT IN subqueries).
+  FeedbackColRenameMap col_renames;
+};
+
+Expr SubstituteFeedbackColRenames(const Expr& expr,
+                                  const FeedbackColRenameMap& renames,
+                                  bool* ok_out) {  // NOLINT(misc-no-recursion)
+  if (!expr || renames.empty()) {
+    return expr;
+  }
+  if (expr->Type() == TT::kColumnValue) {
+    const Col& cn = expr->AsColumnValue().GetColumnName();
+    if (cn.schema.empty()) {
+      if (const auto it = renames.find(AsciiToLower(cn.name));
+          it != renames.end()) {
+        if (it->second.name.empty()) {
+          if (ok_out != nullptr) *ok_out = false;
+          return expr;
+        }
+        return ColumnValueExp(it->second);
+      }
+    }
+    return expr;
+  }
+  auto kids = ExpressionChildren(expr);
+  if (kids.empty()) {
+    return expr;
+  }
+  bool changed = false;
+  for (Expr& k : kids) {
+    Expr nk = SubstituteFeedbackColRenames(k, renames, ok_out);
+    if (nk.get() != k.get()) {
+      k = std::move(nk);
+      changed = true;
+    }
+  }
+  return changed ? WithExpressionChildren(expr, kids) : expr;
+}
+
+bool TryComposeProjectionColRenames(const std::vector<NE>& targets,
+                                    const FeedbackColRenameMap& child_renames,
+                                    FeedbackColRenameMap* out_renames) {
+  if (targets.empty()) {
+    return false;
+  }
+  bool all_identity = true;
+  FeedbackColRenameMap composed;
+  composed.reserve(targets.size());
+  for (const NE& t : targets) {
+    if (!IsCol(t.expression)) {
+      return false;
+    }
+    Col src = ColOf(t.expression);
+    if (src.name.empty() || src.name == "*") {
+      return false;
+    }
+    const std::string_view out_name =
+        t.name.empty() ? std::string_view(src.name) : std::string_view(t.name);
+    if (out_name.empty() || out_name == "*") {
+      return false;
+    }
+    if (!t.name.empty() && !IdentifierEquals(t.name, src.name)) {
+      all_identity = false;
+    }
+    if (src.schema.empty() && !child_renames.empty()) {
+      if (const auto it = child_renames.find(AsciiToLower(src.name));
+          it != child_renames.end()) {
+        if (it->second.name.empty()) {
+          return false;
+        }
+        src = it->second;
+      }
+    }
+    if (!composed.emplace(AsciiToLower(out_name), std::move(src)).second) {
+      return false;
+    }
+  }
+  *out_renames = all_identity && child_renames.empty() ? FeedbackColRenameMap{}
+                                                       : std::move(composed);
+  return true;
+}
+
+FeedbackColRenameMap MergeFeedbackColRenames(
+    const FeedbackColRenameMap& left, const FeedbackColRenameMap& right) {
+  if (left.empty()) return right;
+  if (right.empty()) return left;
+  FeedbackColRenameMap merged = left;
+  for (const auto& [k, v] : right) {
+    auto [it, inserted] = merged.emplace(k, v);
+    if (!inserted) {
+      it->second = Col{};
+    }
+  }
+  return merged;
+}
+
+void CollectExposedFeedbackRels(const feedback::FeedbackNode& node,
+                                std::vector<feedback::RelationInstance>*
+                                    out) {  // NOLINT(misc-no-recursion)
+  if (node.kind == feedback::FeedbackNode::Kind::kLeafSpj) {
+    for (const auto& inst : node.instances) {
+      out->push_back(inst);
+    }
+    return;
+  }
+  if (node.kind == feedback::FeedbackNode::Kind::kKindedJoin) {
+    if (node.left) {
+      CollectExposedFeedbackRels(*node.left, out);
+    }
+    if (node.right && !IsSemiOrAntiJoinKind(node.join_kind)) {
+      CollectExposedFeedbackRels(*node.right, out);
+    }
+  }
+}
+
+std::optional<feedback::RelationInstance> BuildFeedbackRelInstance(
+    const std::string& alias, std::string_view fallback_table,
+    const RuleContext& ctx) {
+  auto tit = ctx.tables.find(alias);
+  if ((tit == ctx.tables.end() || tit->second == nullptr) &&
+      !fallback_table.empty()) {
+    tit = ctx.tables.find(std::string(fallback_table));
+  }
+  if (tit == ctx.tables.end() || tit->second == nullptr) {
+    return std::nullopt;
+  }
+  const Table& tbl = *tit->second;
+  return feedback::RelationInstance{
+      .alias = alias,
+      .physical_table = std::string(tbl.GetSchema().Name()),
+      .layout_generation = ctx.transaction != nullptr
+                               ? ctx.transaction->TableLayoutEpoch(tbl)
+                               : tbl.LayoutGeneration(),
+  };
+}
+
+Expr QualifyFeedbackExpr(const Expr& expr,
+                         const std::vector<feedback::RelationInstance>& rels,
+                         const RuleContext& ctx) {  // NOLINT(misc-no-recursion)
+  if (!expr) {
+    return expr;
+  }
+  if (expr->Type() == TT::kColumnValue) {
+    const Col& cn = expr->AsColumnValue().GetColumnName();
+    if (cn.schema.empty() && rels.size() > 1) {
+      std::string matched;
+      size_t hits = 0;
+      for (const auto& r : rels) {
+        auto tit = ctx.tables.find(r.alias);
+        if (tit == ctx.tables.end() || tit->second == nullptr) {
+          tit = ctx.tables.find(r.physical_table);
+        }
+        if (tit != ctx.tables.end() && tit->second != nullptr &&
+            tit->second->GetSchema().Offset(Col("", cn.name)) >= 0) {
+          matched = r.alias;
+          if (++hits > 1) {
+            break;
+          }
+        }
+      }
+      if (hits == 1) {
+        return ColumnValueExp(Col(std::move(matched), cn.name));
+      }
+    } else if (!cn.schema.empty()) {
+      const bool matches_alias = rg::any_of(rels, [&](const auto& r) {
+        return IdentifierEquals(r.alias, cn.schema);
+      });
+      if (!matches_alias) {
+        std::string matched;
+        size_t hits = 0;
+        for (const auto& r : rels) {
+          if (IdentifierEquals(r.physical_table, cn.schema)) {
+            matched = r.alias;
+            if (++hits > 1) {
+              break;
+            }
+          }
+        }
+        if (hits == 1) {
+          return ColumnValueExp(Col(std::move(matched), cn.name));
+        }
+      }
+    }
+    return expr;
+  }
+  auto kids = ExpressionChildren(expr);
+  if (kids.empty()) {
+    return expr;
+  }
+  bool changed = false;
+  for (Expr& k : kids) {
+    Expr nk = QualifyFeedbackExpr(k, rels, ctx);
+    if (nk.get() != k.get()) {
+      k = std::move(nk);
+      changed = true;
+    }
+  }
+  return changed ? WithExpressionChildren(expr, kids) : expr;
+}
+
+std::vector<Expr> SplitNonNullConjuncts(const std::vector<Expr>& preds) {
+  std::vector<Expr> out;
+  for (const Expr& p : preds) {
+    if (!p) {
+      continue;
+    }
+    for (const Expr& c : SplitConjuncts(p)) {
+      if (c) {
+        out.push_back(c);
+      }
+    }
+  }
+  return out;
+}
+
+std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForGroup(
+    const Memo& memo, GroupId gid, const RuleContext& ctx, uint32_t depth,
+    std::vector<GroupId>* on_stack);
+
+std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForExpr(
+    const Memo& memo, const LE& e, const RuleContext& ctx, uint32_t depth,
+    std::vector<GroupId>* on_stack, bool allow_agg_root,
+    bool* is_empty_agg_out = nullptr) {  // NOLINT(misc-no-recursion)
+  if (is_empty_agg_out != nullptr) {
+    *is_empty_agg_out = false;
+  }
+  if (depth > feedback::detail::kMaxFeedbackTreeDepth) {
+    return std::nullopt;
+  }
+  if (const auto jk = DecodeFeedbackJoinKind(e);
+      jk.has_value() && e.children.size() == 2) {
+    auto left = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
+                                             depth + 1, on_stack);
+    auto right = TryBuildFeedbackNodeForGroup(memo, e.children[1], ctx,
+                                              depth + 1, on_stack);
+    if (!left || !right || !left->node || !right->node ||
+        left->node->kind == feedback::FeedbackNode::Kind::kAggregation ||
+        right->node->kind == feedback::FeedbackNode::Kind::kAggregation) {
+      return std::nullopt;
+    }
+    std::vector<feedback::RelationInstance> both_rels;
+    CollectExposedFeedbackRels(*left->node, &both_rels);
+    CollectExposedFeedbackRels(*right->node, &both_rels);
+    FeedbackColRenameMap merged_renames =
+        MergeFeedbackColRenames(left->col_renames, right->col_renames);
+    std::vector<Expr> on_conjs;
+    if (e.predicate.has_value() && *e.predicate) {
+      for (const Expr& c : SplitConjuncts(*e.predicate)) {
+        if (!c) continue;
+        bool sub_ok = true;
+        Expr sub = SubstituteFeedbackColRenames(c, merged_renames, &sub_ok);
+        if (!sub_ok) {
+          return std::nullopt;
+        }
+        on_conjs.push_back(QualifyFeedbackExpr(sub, both_rels, ctx));
+      }
+    }
+    FeedbackColRenameMap out_renames = IsSemiOrAntiJoinKind(*jk)
+                                           ? std::move(left->col_renames)
+                                           : std::move(merged_renames);
+    return FeedbackGroupNode{.node = feedback::FeedbackNode::KindedJoin(
+                                 *jk, std::move(left->node),
+                                 std::move(right->node), std::move(on_conjs)),
+                             .col_renames = std::move(out_renames)};
+  }
+  if (allow_agg_root && e.operation == LO::kAggregation) {
+    std::vector<Expr> gkeys;
+    if (!ExtractFeedbackAggKeys(e, &gkeys)) {
+      return std::nullopt;
+    }
+    auto child = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
+                                              depth + 1, on_stack);
+    if (!child || !child->node ||
+        child->node->kind == feedback::FeedbackNode::Kind::kAggregation) {
+      return std::nullopt;
+    }
+    std::vector<feedback::RelationInstance> child_rels;
+    CollectExposedFeedbackRels(*child->node, &child_rels);
+    for (Expr& gk : gkeys) {
+      bool sub_ok = true;
+      Expr sub = SubstituteFeedbackColRenames(gk, child->col_renames, &sub_ok);
+      if (!sub_ok) {
+        return std::nullopt;
+      }
+      gk = QualifyFeedbackExpr(sub, child_rels, ctx);
+    }
+    if (is_empty_agg_out != nullptr) {
+      *is_empty_agg_out = gkeys.empty();
+    }
+    return FeedbackGroupNode{.node = feedback::FeedbackNode::Aggregation(
+                                 std::move(child->node), std::move(gkeys)),
+                             .col_renames = {}};
+  }
+  return std::nullopt;
+}
+
+std::optional<FeedbackGroupNode> TryBuildFeedbackNodeForGroup(
+    const Memo& memo, GroupId gid, const RuleContext& ctx, uint32_t depth,
+    std::vector<GroupId>* on_stack) {  // NOLINT(misc-no-recursion)
+  if (depth > feedback::detail::kMaxFeedbackTreeDepth ||
+      gid >= memo.GroupCount()) {
+    return std::nullopt;
+  }
+  gid = memo.FindGroup(gid);
+  if (rg::find(*on_stack, gid) != on_stack->end()) {
+    return std::nullopt;
+  }
+  const Group& g = memo.Get(gid);
+  if (g.sample_barrier || g.relations.empty()) {
+    return std::nullopt;
+  }
+  const bool has_opaque_leaf = rg::any_of(g.expressions, [](const LE& e) {
+    return OneOf(e.operation, LO::kDerivedPlan, LO::kCteConsumer, LO::kValues,
+                 LO::kDummyScan, LO::kVectorSearch, LO::kSample, LO::kEmpty,
+                 LO::kUnnest, LO::kRecursiveCte, LO::kApply, LO::kLimit,
+                 LO::kTopN, LO::kDistinct, LO::kWindow, LO::kUnion,
+                 LO::kUnionAll, LO::kIntersect, LO::kIntersectAll, LO::kExcept,
+                 LO::kExceptAll);
+  });
+  if (g.HasBaseCardinality() && !has_opaque_leaf) {
+    const bool is_scan =
+        g.relations.size() == 1 && rg::any_of(g.expressions, [](const LE& e) {
+          return e.operation == LO::kScan;
+        });
+    const bool is_join =
+        g.relations.size() >= 2 && rg::any_of(g.expressions, [](const LE& e) {
+          return e.operation == LO::kJoin && e.join_type == 0;
+        });
+    if (is_scan || is_join) {
+      std::vector<feedback::RelationInstance> insts;
+      insts.reserve(g.relations.size());
+      std::string_view scan_tbl;
+      if (is_scan) {
+        for (const LE& e : g.expressions) {
+          if (e.operation == LO::kScan && !e.table.empty()) {
+            scan_tbl = e.table;
+            break;
+          }
+        }
+      }
+      for (const std::string& rel : g.relations) {
+        auto inst = BuildFeedbackRelInstance(rel, is_scan ? scan_tbl : "", ctx);
+        if (!inst.has_value()) {
+          return std::nullopt;
+        }
+        insts.push_back(std::move(*inst));
+      }
+      std::vector<Expr> conjs =
+          is_scan ? SplitNonNullConjuncts({g.filter})
+                  : SplitNonNullConjuncts(memo.ConjunctsWithin(g.rel_bits));
+      return FeedbackGroupNode{.node = feedback::FeedbackNode::Spj(
+                                   std::move(insts), std::move(conjs)),
+                               .col_renames = {}};
+    }
+  }
+  on_stack->push_back(gid);
+  const auto pop_guard = [&]() { on_stack->pop_back(); };
+  struct Candidate {
+    int rank{0};
+    uint64_t sig{0};
+    FeedbackGroupNode val;
+  };
+  std::optional<Candidate> best;
+  auto consider = [&](int rank, std::optional<FeedbackGroupNode> cand) {
+    if (!cand || !cand->node) {
+      return;
+    }
+    const auto key = feedback::BuildCanonicalFeedbackTreeKey(*cand->node);
+    if (!key.has_value()) {
+      return;
+    }
+    if (!best.has_value() || rank < best->rank ||
+        (rank == best->rank && key->plan_signature < best->sig)) {
+      best = Candidate{
+          .rank = rank, .sig = key->plan_signature, .val = std::move(*cand)};
+    }
+  };
+  for (const LE& e : g.expressions) {
+    if (e.operation == LO::kScan && g.relations.size() == 1 &&
+        !has_opaque_leaf) {
+      auto inst = BuildFeedbackRelInstance(g.relations[0], e.table, ctx);
+      if (inst.has_value()) {
+        consider(0, FeedbackGroupNode{.node = feedback::FeedbackNode::Spj(
+                                          {std::move(*inst)},
+                                          SplitNonNullConjuncts({g.filter})),
+                                      .col_renames = {}});
+      }
+    } else if (e.operation == LO::kSelection && e.children.size() == 1 &&
+               g.tag != "having" && g.tag != "qualify") {
+      auto ch = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
+                                             depth + 1, on_stack);
+      if (ch && ch->node &&
+          ch->node->kind == feedback::FeedbackNode::Kind::kLeafSpj) {
+        std::vector<Expr> conjs = ch->node->conjuncts;
+        bool sub_ok = true;
+        if (e.predicate.has_value() && *e.predicate) {
+          for (const Expr& c : SplitConjuncts(*e.predicate)) {
+            if (!c) continue;
+            Expr sub =
+                SubstituteFeedbackColRenames(c, ch->col_renames, &sub_ok);
+            if (!sub_ok) break;
+            conjs.push_back(QualifyFeedbackExpr(sub, ch->node->instances, ctx));
+          }
+        }
+        if (sub_ok) {
+          if (ch->node->instances.size() >= 3) {
+            SchemaMap sm;
+            for (const auto& r : ch->node->instances) {
+              const auto tit = ctx.tables.find(r.alias);
+              if (tit != ctx.tables.end() && tit->second != nullptr) {
+                sm.try_emplace(r.alias, tit->second->GetSchema());
+              }
+            }
+            if (sm.size() == ch->node->instances.size()) {
+              for (Expr& eq : normalize::TransitiveEquiJoinClosure(conjs, sm)) {
+                conjs.push_back(std::move(eq));
+              }
+            }
+          }
+          consider(
+              1, FeedbackGroupNode{.node = feedback::FeedbackNode::Spj(
+                                       ch->node->instances, std::move(conjs)),
+                                   .col_renames = std::move(ch->col_renames)});
+        }
+      }
+    } else if (e.operation == LO::kJoin && e.join_type == 0 &&
+               e.children.size() == 2) {
+      auto l = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx, depth + 1,
+                                            on_stack);
+      auto r = TryBuildFeedbackNodeForGroup(memo, e.children[1], ctx, depth + 1,
+                                            on_stack);
+      if (l && r && l->node && r->node &&
+          l->node->kind == feedback::FeedbackNode::Kind::kLeafSpj &&
+          r->node->kind == feedback::FeedbackNode::Kind::kLeafSpj) {
+        std::vector<feedback::RelationInstance> insts;
+        insts.reserve(l->node->instances.size() + r->node->instances.size());
+        insts.insert(insts.end(), l->node->instances.begin(),
+                     l->node->instances.end());
+        insts.insert(insts.end(), r->node->instances.begin(),
+                     r->node->instances.end());
+        std::vector<Expr> conjs;
+        conjs.reserve(l->node->conjuncts.size() + r->node->conjuncts.size() +
+                      2);
+        conjs.insert(conjs.end(), l->node->conjuncts.begin(),
+                     l->node->conjuncts.end());
+        conjs.insert(conjs.end(), r->node->conjuncts.begin(),
+                     r->node->conjuncts.end());
+        FeedbackColRenameMap merged_renames =
+            MergeFeedbackColRenames(l->col_renames, r->col_renames);
+        bool sub_ok = true;
+        if (e.predicate.has_value() && *e.predicate) {
+          for (const Expr& c : SplitConjuncts(*e.predicate)) {
+            if (!c) continue;
+            Expr sub = SubstituteFeedbackColRenames(c, merged_renames, &sub_ok);
+            if (!sub_ok) break;
+            conjs.push_back(QualifyFeedbackExpr(sub, insts, ctx));
+          }
+        }
+        if (sub_ok) {
+          if (insts.size() >= 3) {
+            SchemaMap sm;
+            for (const auto& ri : insts) {
+              const auto tit = ctx.tables.find(ri.alias);
+              if (tit != ctx.tables.end() && tit->second != nullptr) {
+                sm.try_emplace(ri.alias, tit->second->GetSchema());
+              }
+            }
+            if (sm.size() == insts.size()) {
+              for (Expr& eq : normalize::TransitiveEquiJoinClosure(conjs, sm)) {
+                conjs.push_back(std::move(eq));
+              }
+            }
+          }
+          consider(1,
+                   FeedbackGroupNode{.node = feedback::FeedbackNode::Spj(
+                                         std::move(insts), std::move(conjs)),
+                                     .col_renames = std::move(merged_renames)});
+        }
+      }
+    } else if (e.operation == LO::kProjection && e.children.size() == 1) {
+      auto ch = TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
+                                             depth + 1, on_stack);
+      FeedbackColRenameMap composed;
+      if (ch && ch->node &&
+          TryComposeProjectionColRenames(e.target_list, ch->col_renames,
+                                         &composed)) {
+        consider(composed.empty() ? 2 : 3,
+                 FeedbackGroupNode{.node = std::move(ch->node),
+                                   .col_renames = std::move(composed)});
+      }
+    } else if (e.operation == LO::kSort && e.children.size() == 1) {
+      consider(2, TryBuildFeedbackNodeForGroup(memo, e.children[0], ctx,
+                                               depth + 1, on_stack));
+    } else if (OneOf(e.operation, LO::kOuterJoin, LO::kSemiJoin,
+                     LO::kAntiJoin) &&
+               e.children.size() == 2) {
+      consider(1, TryBuildFeedbackNodeForExpr(memo, e, ctx, depth, on_stack,
+                                              /*allow_agg_root=*/false));
+    }
+  }
+  pop_guard();
+  return best.has_value()
+             ? std::optional<FeedbackGroupNode>(std::move(best->val))
+             : std::nullopt;
+}
+
 std::optional<double> LookupExternalCardinalityOverride(
     const Memo& memo, const Group& mg, const RuleContext& ctx) {
   if (ctx.cardinality_oracle) {
@@ -5508,6 +6094,7 @@ std::optional<double> LookupExternalCardinalityOverride(
   const bool base_card = mg.HasBaseCardinality();
   bool has_scan = false, has_join = false;
   std::vector<const LE*> sels;
+  std::vector<const LE*> ext_exprs;
   for (const LE& e : mg.expressions) {
     if (e.operation == LO::kScan && base_card && mg.relations.size() == 1) {
       has_scan = true;
@@ -5516,91 +6103,114 @@ std::optional<double> LookupExternalCardinalityOverride(
     } else if (e.operation == LO::kSelection && mg.tag != "having" &&
                mg.tag != "qualify") {
       sels.push_back(&e);
+    } else if ((OneOf(e.operation, LO::kOuterJoin, LO::kSemiJoin,
+                      LO::kAntiJoin) &&
+                e.children.size() == 2) ||
+               (e.operation == LO::kAggregation && e.children.size() == 1)) {
+      ext_exprs.push_back(&e);
     }
   }
-  if (!has_scan && !has_join && sels.empty()) {
+  if (!has_scan && !has_join && sels.empty() && ext_exprs.empty()) {
     return std::nullopt;
   }
-  std::vector<feedback::RelationInstance> instances;
-  instances.reserve(mg.relations.size());
-  for (const std::string& rel : mg.relations) {
-    const auto tit = ctx.tables.find(rel);
-    if (tit == ctx.tables.end() || tit->second == nullptr) {
-      return std::nullopt;
+  if (has_scan || has_join || !sels.empty()) {
+    std::vector<feedback::RelationInstance> instances;
+    instances.reserve(mg.relations.size());
+    bool all_found = true;
+    for (const std::string& rel : mg.relations) {
+      const auto tit = ctx.tables.find(rel);
+      if (tit == ctx.tables.end() || tit->second == nullptr) {
+        all_found = false;
+        break;
+      }
+      instances.push_back(feedback::RelationInstance{
+          .alias = rel,
+          .physical_table = std::string(tit->second->GetSchema().Name()),
+          .layout_generation =
+              ctx.transaction != nullptr
+                  ? ctx.transaction->TableLayoutEpoch(*tit->second)
+                  : tit->second->LayoutGeneration(),
+      });
     }
-    instances.push_back(feedback::RelationInstance{
-        .alias = rel,
-        .physical_table = std::string(tit->second->GetSchema().Name()),
-        .layout_generation =
-            ctx.transaction != nullptr
-                ? ctx.transaction->TableLayoutEpoch(*tit->second)
-                : tit->second->LayoutGeneration(),
-    });
+    if (all_found) {
+      const auto lookup =
+          [&](LO op, const std::vector<Expr>& preds) -> std::optional<double> {
+        const auto conjs = SplitNonNullConjuncts(preds);
+        const auto key = feedback::BuildCanonicalFeedbackKey(
+            static_cast<uint8_t>(op), instances, conjs);
+        if (!key.has_value()) {
+          return std::nullopt;
+        }
+        if (const auto obs = ctx.ce_feedback->Lookup(*key);
+            obs.has_value() && std::isfinite(obs->observed_rows) &&
+            obs->observed_rows >= 0.0) {
+          return obs->observed_rows;
+        }
+        return std::nullopt;
+      };
+      if (has_scan) {
+        if (const auto hit = lookup(LO::kScan, {mg.filter})) {
+          return hit;
+        }
+      }
+      if (has_join) {
+        if (const auto hit =
+                lookup(LO::kJoin, memo.ConjunctsWithin(mg.rel_bits))) {
+          return hit;
+        }
+      }
+      if (!sels.empty()) {
+        std::vector<std::pair<feedback::FeedbackKey, double>> sel_hits;
+        for (const LE* se : sels) {
+          std::vector<Expr> conjs =
+              (se->predicate.has_value() && *se->predicate)
+                  ? SplitNonNullConjuncts({*se->predicate})
+                  : std::vector<Expr>{};
+          const auto key = feedback::BuildCanonicalFeedbackKey(
+              static_cast<uint8_t>(LO::kSelection), instances, conjs);
+          if (key.has_value()) {
+            if (const auto obs = ctx.ce_feedback->Lookup(*key);
+                obs.has_value() && std::isfinite(obs->observed_rows) &&
+                obs->observed_rows >= 0.0) {
+              sel_hits.emplace_back(*key, obs->observed_rows);
+            }
+          }
+        }
+        if (!sel_hits.empty()) {
+          rg::sort(sel_hits, [](const auto& a, const auto& b) {
+            return a.first.plan_signature < b.first.plan_signature;
+          });
+          return sel_hits.front().second;
+        }
+      }
+    }
   }
-  const auto lookup =
-      [&](LO op, const std::vector<Expr>& preds) -> std::optional<double> {
-    std::vector<Expr> conjs;
-    for (const Expr& p : preds) {
-      if (!p) {
+  if (!ext_exprs.empty()) {
+    std::vector<std::pair<feedback::FeedbackKey, double>> ext_hits;
+    std::vector<GroupId> on_stack;
+    if (mg.id != kInvalidGroup && mg.id < memo.GroupCount()) {
+      on_stack.push_back(memo.FindGroup(mg.id));
+    }
+    for (const LE* ee : ext_exprs) {
+      auto built = TryBuildFeedbackNodeForExpr(memo, *ee, ctx, 0, &on_stack,
+                                               /*allow_agg_root=*/true);
+      if (!built || !built->node) {
         continue;
       }
-      for (const Expr& c : SplitConjuncts(p)) {
-        if (c) {
-          conjs.push_back(c);
-        }
-      }
-    }
-    const auto key = feedback::BuildCanonicalFeedbackKey(
-        static_cast<uint8_t>(op), instances, conjs);
-    if (!key.has_value()) {
-      return std::nullopt;
-    }
-    if (const auto obs = ctx.ce_feedback->Lookup(*key);
-        obs.has_value() && std::isfinite(obs->observed_rows) &&
-        obs->observed_rows >= 0.0) {
-      return obs->observed_rows;
-    }
-    return std::nullopt;
-  };
-  if (has_scan) {
-    if (const auto hit = lookup(LO::kScan, {mg.filter})) {
-      return hit;
-    }
-  }
-  if (has_join) {
-    if (const auto hit = lookup(LO::kJoin, memo.ConjunctsWithin(mg.rel_bits))) {
-      return hit;
-    }
-  }
-  if (!sels.empty()) {
-    std::vector<std::pair<feedback::FeedbackKey, double>> sel_hits;
-    for (const LE* se : sels) {
-      std::vector<Expr> ps;
-      if (se->predicate.has_value()) {
-        ps.push_back(*se->predicate);
-      }
-      std::vector<Expr> conjs;
-      for (const Expr& p : ps) {
-        if (!p) continue;
-        for (const Expr& c : SplitConjuncts(p)) {
-          if (c) conjs.push_back(c);
-        }
-      }
-      const auto key = feedback::BuildCanonicalFeedbackKey(
-          static_cast<uint8_t>(LO::kSelection), instances, conjs);
+      const auto key = feedback::BuildCanonicalFeedbackTreeKey(*built->node);
       if (key.has_value()) {
         if (const auto obs = ctx.ce_feedback->Lookup(*key);
             obs.has_value() && std::isfinite(obs->observed_rows) &&
             obs->observed_rows >= 0.0) {
-          sel_hits.emplace_back(*key, obs->observed_rows);
+          ext_hits.emplace_back(*key, obs->observed_rows);
         }
       }
     }
-    if (!sel_hits.empty()) {
-      rg::sort(sel_hits, [](const auto& a, const auto& b) {
+    if (!ext_hits.empty()) {
+      rg::sort(ext_hits, [](const auto& a, const auto& b) {
         return a.first.plan_signature < b.first.plan_signature;
       });
-      return sel_hits.front().second;
+      return ext_hits.front().second;
     }
   }
   return std::nullopt;
@@ -5617,6 +6227,7 @@ std::optional<double> LookupExternalTemplateMultiplier(const Memo& memo,
   const bool base_card = mg.HasBaseCardinality();
   bool has_scan = false, has_join = false;
   std::vector<const LE*> sels;
+  std::vector<const LE*> ext_exprs;
   for (const LE& e : mg.expressions) {
     if (e.operation == LO::kScan && base_card && mg.relations.size() == 1) {
       has_scan = true;
@@ -5625,76 +6236,110 @@ std::optional<double> LookupExternalTemplateMultiplier(const Memo& memo,
     } else if (e.operation == LO::kSelection && mg.tag != "having" &&
                mg.tag != "qualify") {
       sels.push_back(&e);
+    } else if ((OneOf(e.operation, LO::kOuterJoin, LO::kSemiJoin,
+                      LO::kAntiJoin) &&
+                e.children.size() == 2) ||
+               (e.operation == LO::kAggregation && e.children.size() == 1)) {
+      ext_exprs.push_back(&e);
     }
   }
-  if (!has_scan && !has_join && sels.empty()) {
+  if (!has_scan && !has_join && sels.empty() && ext_exprs.empty()) {
     return std::nullopt;
   }
-  std::vector<feedback::RelationInstance> instances;
-  instances.reserve(mg.relations.size());
-  for (const std::string& rel : mg.relations) {
-    const auto tit = ctx.tables.find(rel);
-    if (tit == ctx.tables.end() || tit->second == nullptr) {
-      return std::nullopt;
-    }
-    instances.push_back(feedback::RelationInstance{
-        .alias = rel,
-        .physical_table = std::string(tit->second->GetSchema().Name()),
-        .layout_generation =
-            ctx.transaction != nullptr
-                ? ctx.transaction->TableLayoutEpoch(*tit->second)
-                : tit->second->LayoutGeneration(),
-    });
-  }
-  const auto lookup =
-      [&](LO op, const std::vector<Expr>& preds) -> std::optional<double> {
-    std::vector<Expr> conjs;
-    for (const Expr& p : preds) {
-      if (!p) continue;
-      for (const Expr& c : SplitConjuncts(p)) {
-        if (c) conjs.push_back(c);
+  if (has_scan || has_join || !sels.empty()) {
+    std::vector<feedback::RelationInstance> instances;
+    instances.reserve(mg.relations.size());
+    bool all_found = true;
+    for (const std::string& rel : mg.relations) {
+      const auto tit = ctx.tables.find(rel);
+      if (tit == ctx.tables.end() || tit->second == nullptr) {
+        all_found = false;
+        break;
       }
+      instances.push_back(feedback::RelationInstance{
+          .alias = rel,
+          .physical_table = std::string(tit->second->GetSchema().Name()),
+          .layout_generation =
+              ctx.transaction != nullptr
+                  ? ctx.transaction->TableLayoutEpoch(*tit->second)
+                  : tit->second->LayoutGeneration(),
+      });
     }
-    const auto tkey = feedback::BuildTemplateFeedbackKey(
-        static_cast<uint8_t>(op), instances, conjs);
-    if (!tkey.has_value()) {
-      return std::nullopt;
-    }
-    return ctx.ce_feedback->LookupTemplateMultiplier(*tkey);
-  };
-  if (has_scan) {
-    if (const auto hit = lookup(LO::kScan, {mg.filter})) {
-      return hit;
-    }
-  }
-  if (has_join) {
-    if (const auto hit = lookup(LO::kJoin, memo.ConjunctsWithin(mg.rel_bits))) {
-      return hit;
-    }
-  }
-  if (!sels.empty()) {
-    std::vector<std::pair<feedback::FeedbackKey, double>> sel_hits;
-    for (const LE* se : sels) {
-      std::vector<Expr> conjs;
-      if (se->predicate.has_value() && *se->predicate) {
-        for (const Expr& c : SplitConjuncts(*se->predicate)) {
-          if (c) conjs.push_back(c);
+    if (all_found) {
+      const auto lookup =
+          [&](LO op, const std::vector<Expr>& preds) -> std::optional<double> {
+        const auto conjs = SplitNonNullConjuncts(preds);
+        const auto tkey = feedback::BuildTemplateFeedbackKey(
+            static_cast<uint8_t>(op), instances, conjs);
+        if (!tkey.has_value()) {
+          return std::nullopt;
+        }
+        return ctx.ce_feedback->LookupTemplateMultiplier(*tkey);
+      };
+      if (has_scan) {
+        if (const auto hit = lookup(LO::kScan, {mg.filter})) {
+          return hit;
         }
       }
-      const auto tkey = feedback::BuildTemplateFeedbackKey(
-          static_cast<uint8_t>(LO::kSelection), instances, conjs);
+      if (has_join) {
+        if (const auto hit =
+                lookup(LO::kJoin, memo.ConjunctsWithin(mg.rel_bits))) {
+          return hit;
+        }
+      }
+      if (!sels.empty()) {
+        std::vector<std::pair<feedback::FeedbackKey, double>> sel_hits;
+        for (const LE* se : sels) {
+          std::vector<Expr> conjs =
+              (se->predicate.has_value() && *se->predicate)
+                  ? SplitNonNullConjuncts({*se->predicate})
+                  : std::vector<Expr>{};
+          const auto tkey = feedback::BuildTemplateFeedbackKey(
+              static_cast<uint8_t>(LO::kSelection), instances, conjs);
+          if (tkey.has_value()) {
+            if (const auto mult =
+                    ctx.ce_feedback->LookupTemplateMultiplier(*tkey);
+                mult.has_value() && std::isfinite(*mult) && *mult > 0.0) {
+              sel_hits.emplace_back(*tkey, *mult);
+            }
+          }
+        }
+        if (!sel_hits.empty()) {
+          rg::sort(sel_hits, [](const auto& a, const auto& b) {
+            return a.first.plan_signature < b.first.plan_signature;
+          });
+          return sel_hits.front().second;
+        }
+      }
+    }
+  }
+  if (!ext_exprs.empty()) {
+    std::vector<std::pair<feedback::FeedbackKey, double>> ext_hits;
+    std::vector<GroupId> on_stack;
+    if (mg.id != kInvalidGroup && mg.id < memo.GroupCount()) {
+      on_stack.push_back(memo.FindGroup(mg.id));
+    }
+    for (const LE* ee : ext_exprs) {
+      bool is_empty_agg = false;
+      auto built = TryBuildFeedbackNodeForExpr(
+          memo, *ee, ctx, 0, &on_stack, /*allow_agg_root=*/true, &is_empty_agg);
+      // Ungrouped scalar aggregation without HAVING always yields 1 row.
+      if (!built || !built->node || is_empty_agg) {
+        continue;
+      }
+      const auto tkey = feedback::BuildTemplateFeedbackTreeKey(*built->node);
       if (tkey.has_value()) {
         if (const auto mult = ctx.ce_feedback->LookupTemplateMultiplier(*tkey);
             mult.has_value() && std::isfinite(*mult) && *mult > 0.0) {
-          sel_hits.emplace_back(*tkey, *mult);
+          ext_hits.emplace_back(*tkey, *mult);
         }
       }
     }
-    if (!sel_hits.empty()) {
-      rg::sort(sel_hits, [](const auto& a, const auto& b) {
+    if (!ext_hits.empty()) {
+      rg::sort(ext_hits, [](const auto& a, const auto& b) {
         return a.first.plan_signature < b.first.plan_signature;
       });
-      return sel_hits.front().second;
+      return ext_hits.front().second;
     }
   }
   return std::nullopt;
@@ -9293,15 +9938,40 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             if (const auto mult =
                     LookupExternalTemplateMultiplier(memo_, mg, ctx)) {
               double scaled = est_gc->rows * *mult;
+              const auto valid_rows = [](double r) noexcept {
+                return std::isfinite(r) && r >= 0.0;
+              };
               if (e.operation == LO::kSelection && !f.kids.empty() &&
-                  std::isfinite(f.kids[0].estimated_rows) &&
-                  f.kids[0].estimated_rows >= 0.0) {
+                  valid_rows(f.kids[0].estimated_rows)) {
                 scaled = std::min(scaled, f.kids[0].estimated_rows);
+              } else if (e.operation == LO::kAggregation && !f.kids.empty()) {
+                const bool empty_gk =
+                    e.grouping_sets.empty() && e.partition_by.empty();
+                if (empty_gk && (!e.predicate.has_value() || !*e.predicate)) {
+                  scaled = 1.0;
+                } else if (valid_rows(f.kids[0].estimated_rows)) {
+                  scaled = std::min(scaled, f.kids[0].estimated_rows);
+                }
+              } else if (OneOf(e.operation, LO::kSemiJoin, LO::kAntiJoin) &&
+                         f.kids.size() == 2 &&
+                         valid_rows(f.kids[0].estimated_rows)) {
+                scaled = std::min(scaled, f.kids[0].estimated_rows);
+              } else if (e.operation == LO::kOuterJoin && f.kids.size() == 2 &&
+                         valid_rows(f.kids[0].estimated_rows) &&
+                         valid_rows(f.kids[1].estimated_rows)) {
+                const double lr = f.kids[0].estimated_rows;
+                const double rr = f.kids[1].estimated_rows;
+                if (e.join_type == 0) {
+                  scaled = std::clamp(scaled, lr, lr * std::max(1.0, rr));
+                } else if (e.join_type == 1) {
+                  scaled = std::clamp(scaled, rr, std::max(1.0, lr) * rr);
+                } else if (e.join_type == 2) {
+                  scaled = std::clamp(scaled, std::max(lr, rr),
+                                      std::max(lr * rr, lr + rr));
+                }
               } else if (e.operation == LO::kJoin && f.kids.size() == 2) {
-                if (std::isfinite(f.kids[0].estimated_rows) &&
-                    std::isfinite(f.kids[1].estimated_rows) &&
-                    f.kids[0].estimated_rows >= 0.0 &&
-                    f.kids[1].estimated_rows >= 0.0) {
+                if (valid_rows(f.kids[0].estimated_rows) &&
+                    valid_rows(f.kids[1].estimated_rows)) {
                   scaled = std::min(scaled, f.kids[0].estimated_rows *
                                                 f.kids[1].estimated_rows);
                 }

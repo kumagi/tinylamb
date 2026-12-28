@@ -8,6 +8,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/ce_feedback.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/interval_expression.hpp"
@@ -8087,6 +8088,397 @@ TEST(CascadesTest, ExtractProvidedOrderAtomsTruncatesRenamedAggGroupKey) {
   ASSERT_EQ(atoms.size(), 2U);
   EXPECT_EQ(atoms[0].column, *ck);
   EXPECT_EQ(atoms[1].column, *cx);
+}
+
+TEST(CascadesTest,
+     CeFeedbackTreeKeysCoverAggregationAndDirectionalNonInnerJoins) {
+  const feedback::RelationInstance a{
+      .alias = "a", .physical_table = "Orders", .layout_generation = 10};
+  const feedback::RelationInstance b{
+      .alias = "b", .physical_table = "LineItem", .layout_generation = 20};
+  const feedback::RelationInstance x{
+      .alias = "x", .physical_table = "Orders", .layout_generation = 10};
+  const feedback::RelationInstance y{
+      .alias = "y", .physical_table = "LineItem", .layout_generation = 20};
+
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp("a.id"), BinaryOperation::kEquals, ColumnValueExp("b.id"));
+  const Expression eq_xy = BinaryExpressionExp(
+      ColumnValueExp("x.id"), BinaryOperation::kEquals, ColumnValueExp("y.id"));
+  const Expression fa1 = EqExp("a.k", Value(int64_t{1}));
+  const Expression fa2 = EqExp("a.k", Value(int64_t{2}));
+  const Expression fb5 = EqExp("b.m", Value(int64_t{5}));
+
+  const auto spj_a = feedback::FeedbackNode::Spj({a}, {});
+  const auto spj_b = feedback::FeedbackNode::Spj({b}, {});
+  const auto spj_x = feedback::FeedbackNode::Spj({x}, {});
+  const auto spj_y = feedback::FeedbackNode::Spj({y}, {});
+
+  // GROUP BY keys: non-collision across keys, empty marker, and bare scan;
+  // order- and duplicate-insensitive; alias-independent.
+  const std::vector<feedback::RelationInstance> inst_a{a};
+  const std::vector<feedback::RelationInstance> inst_ab{a, b};
+  const std::vector<Expression> empty_conjs{};
+  const std::vector<Expression> eq_ab_conjs{eq_ab};
+  const auto bare_scan = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst_a, empty_conjs);
+  const auto agg_empty = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {}));
+  const auto agg_k = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.k")}));
+  const auto agg_v = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.v")}));
+  const auto agg_x_k = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_x, {ColumnValueExp("x.k")}));
+  const auto agg_kv = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          spj_a, {ColumnValueExp("a.k"), ColumnValueExp("a.v")}));
+  const auto agg_vk_dup = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          spj_a, {ColumnValueExp("a.v"), ColumnValueExp("a.k"),
+                  ColumnValueExp("a.k")}));
+  ASSERT_TRUE(bare_scan && agg_empty && agg_k && agg_v && agg_x_k && agg_kv &&
+              agg_vk_dup);
+  EXPECT_NE(*agg_empty, *bare_scan);
+  EXPECT_NE(*agg_k, *bare_scan);
+  EXPECT_NE(*agg_k, *agg_empty);
+  EXPECT_NE(*agg_k, *agg_v);
+  EXPECT_EQ(*agg_k, *agg_x_k);
+  EXPECT_EQ(*agg_kv, *agg_vk_dup);
+  EXPECT_NE(*agg_k, *agg_kv);
+
+  // Template keys generalize child filter literals, NEVER GROUP BY literals
+  // (MOD(a, 2) vs MOD(a, 100)) or COLLATE specs.
+  const Expression mod2 = FunctionCallExp(
+      "mod", {ColumnValueExp("a.k"), ConstantValueExp(Value(int64_t{2}))});
+  const Expression mod100 = FunctionCallExp(
+      "mod", {ColumnValueExp("a.k"), ConstantValueExp(Value(int64_t{100}))});
+  const auto t_agg_f1_m2 = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa1}), {mod2}));
+  const auto t_agg_f2_m2 = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa2}), {mod2}));
+  const auto t_agg_f1_m100 = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa1}), {mod100}));
+  ASSERT_TRUE(t_agg_f1_m2 && t_agg_f2_m2 && t_agg_f1_m100);
+  EXPECT_EQ(*t_agg_f1_m2, *t_agg_f2_m2);
+  EXPECT_NE(*t_agg_f1_m2, *t_agg_f1_m100);
+  EXPECT_EQ(t_agg_f1_m2->layout_generation, 0U);
+  EXPECT_FALSE(feedback::BuildTemplateFeedbackTreeKey(
+                   *feedback::FeedbackNode::Aggregation(spj_a, {mod2}))
+                   .has_value());
+
+  const Expression col_ci = FunctionCallExp(
+      "collate", {ColumnValueExp("a.s"), ConstantValueExp(Value("und:ci"))});
+  const Expression col_bin = FunctionCallExp(
+      "collate", {ColumnValueExp("a.s"), ConstantValueExp(Value("binary"))});
+  const auto t_col_ci = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa1}), {col_ci}));
+  const auto t_col_bin = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa1}), {col_bin}));
+  ASSERT_TRUE(t_col_ci && t_col_bin);
+  EXPECT_NE(*t_col_ci, *t_col_bin);
+
+  // Directional non-inner joins: LEFT/SEMI/ANTI/NAA are asymmetric; RIGHT
+  // normalizes to swapped LEFT; FULL is symmetric; all distinct from INNER.
+  std::vector<std::string> left_tables;
+  const auto k_inner = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kJoin), inst_ab, eq_ab_conjs);
+  const auto k_left_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_a, spj_b,
+                                          {eq_ab}),
+      &left_tables);
+  const auto k_left_xy = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_x, spj_y,
+                                          {eq_xy}));
+  const auto k_left_ba = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_b, spj_a,
+                                          {eq_ab}));
+  const auto k_right_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kRightOuter, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_full_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kFullOuter, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_full_ba = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kFullOuter, spj_b, spj_a,
+                                          {eq_ab}));
+  const auto k_semi_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kSemi, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_semi_ba = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kSemi, spj_b, spj_a,
+                                          {eq_ab}));
+  const auto k_anti_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kAnti, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_anti_ba = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kAnti, spj_b, spj_a,
+                                          {eq_ab}));
+  const auto k_naa_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kNullAwareAnti, spj_a,
+                                          spj_b, {eq_ab}));
+  ASSERT_TRUE(k_inner && k_left_ab && k_left_xy && k_left_ba && k_right_ab &&
+              k_full_ab && k_full_ba && k_semi_ab && k_semi_ba && k_anti_ab &&
+              k_anti_ba && k_naa_ab);
+  EXPECT_EQ(left_tables, (std::vector<std::string>{"lineitem", "orders"}));
+  EXPECT_EQ(*k_left_ab, *k_left_xy);
+  EXPECT_NE(*k_left_ab, *k_left_ba);
+  EXPECT_EQ(*k_right_ab, *k_left_ba);
+  EXPECT_EQ(*k_full_ab, *k_full_ba);
+  EXPECT_NE(*k_semi_ab, *k_semi_ba);
+  EXPECT_NE(*k_anti_ab, *k_anti_ba);
+  EXPECT_NE(*k_left_ab, *k_inner);
+  EXPECT_NE(*k_left_ab, *k_full_ab);
+  EXPECT_NE(*k_left_ab, *k_semi_ab);
+  EXPECT_NE(*k_left_ab, *k_anti_ab);
+  EXPECT_NE(*k_semi_ab, *k_anti_ab);
+  EXPECT_NE(*k_anti_ab, *k_naa_ab);
+
+  // Predicate placement on LEFT JOIN: WHERE a.k = 1 != ON ... AND a.k = 1.
+  const auto k_left_where_a = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(
+          JoinKind::kLeftOuter, feedback::FeedbackNode::Spj({a}, {fa1}),
+          feedback::FeedbackNode::Spj({b}, {fb5}), {eq_ab}));
+  const auto k_left_on_a = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(
+          JoinKind::kLeftOuter, spj_a, feedback::FeedbackNode::Spj({b}, {fb5}),
+          {eq_ab, fa1}));
+  ASSERT_TRUE(k_left_where_a && k_left_on_a);
+  EXPECT_NE(*k_left_where_a, *k_left_on_a);
+
+  // 3VL kNullAwareAnti preserves IS NOT NULL distinction, while non-NAA joins
+  // fold implied IS NOT NULL from strict equality.
+  const Expression a_nn =
+      UnaryExpressionExp(ColumnValueExp("a.id"), UnaryOperation::kIsNotNull);
+  const auto k_left_nn = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_a, spj_b,
+                                          {eq_ab, a_nn}));
+  const auto k_naa_nn = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kNullAwareAnti, spj_a,
+                                          spj_b, {eq_ab, a_nn}));
+  ASSERT_TRUE(k_left_nn && k_naa_nn);
+  EXPECT_EQ(*k_left_ab, *k_left_nn);
+  EXPECT_NE(*k_naa_ab, *k_naa_nn);
+}
+
+TEST(CascadesTest,
+     SearchEngineCeFeedbackLookupCoversAggAndNonInnerJoinsWithGuards) {
+  const std::string db_name = "ce_fb_ext_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  {
+    TransactionContext w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ta,
+        db->CreateTable(w, Schema("CfA", {Column("id", ValueType::kInt64),
+                                          Column("k", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tb,
+        db->CreateTable(w, Schema("CfB", {Column("id", ValueType::kInt64),
+                                          Column("m", ValueType::kInt64)})));
+    for (int i = 0; i < 40; ++i) {
+      ASSERT_SUCCESS(ta.Insert(w.txn_, Row({Value(i), Value(i % 5), Value(i)}))
+                         .GetStatus());
+    }
+    for (int i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          tb.Insert(w.txn_, Row({Value(i), Value(i % 4)})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    TransactionContext st = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "CfA"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "CfB"));
+    ASSERT_SUCCESS(st.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("CfA"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("CfB"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                        ctx.GetStats("CfA"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                        ctx.GetStats("CfB"));
+  const uint64_t ep_a = ctx.TableLayoutEpoch(*ta);
+  const uint64_t ep_b = ctx.TableLayoutEpoch(*tb);
+  const feedback::RelationInstance ia{
+      .alias = "a", .physical_table = "CfA", .layout_generation = ep_a};
+  const feedback::RelationInstance ib{
+      .alias = "b", .physical_table = "CfB", .layout_generation = ep_b};
+  const auto spj_a = feedback::FeedbackNode::Spj({ia}, {});
+  const auto spj_b = feedback::FeedbackNode::Spj({ib}, {});
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp("a.id"), BinaryOperation::kEquals, ColumnValueExp("b.id"));
+
+  RuleContext base_rc;
+  base_rc.transaction = &ctx;
+  base_rc.tables = {{"a", ta}, {"b", tb}};
+  base_rc.statistics = {{"a", sa}, {"b", sb}};
+  const RuleSet empty_rules;
+
+  // Aggregation lookup honors kNone/kFinal, rejects kPartial/kCombine,
+  // DISTINCT-only, $pre_agg_, HAVING, and sample_barrier.
+  feedback::CeFeedbackCache agg_cache;
+  const auto k_agg_k = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.k")}));
+  ASSERT_TRUE(k_agg_k.has_value());
+  agg_cache.Record(*k_agg_k, 5.0, 17.0);
+  RuleContext agg_rc = base_rc;
+  agg_rc.ce_feedback = &agg_cache;
+
+  auto run_agg = [&](std::optional<PartialAggMode> mode, std::string out_name,
+                     bool with_having, bool barrier,
+                     const std::string& gcol) -> double {
+    Memo m;
+    const GroupId ga = m.Build({"a"});
+    const GroupId g = m.EnsureDerivedGroup({"a"}, "agg");
+    m.Get(g).sample_barrier = barrier;
+    LogicalExpression le{.operation = LogicalOperator::kAggregation,
+                         .children = {ga},
+                         .grouping_sets = {ColumnValueExp(gcol)}};
+    if (mode.has_value()) {
+      auto agg_e = std::make_shared<AggregateExpression>(
+          AggregationType::kSum, ColumnValueExp("a.v"), false);
+      agg_e->SetPartialMode(*mode);
+      le.target_list = {NamedExpression(std::move(out_name), std::move(agg_e))};
+    } else {
+      le.target_list = {NamedExpression("k", ColumnValueExp(gcol))};
+    }
+    if (with_having) {
+      le.predicate = EqExp(gcol, Value(int64_t{1}));
+    }
+    (void)m.AddExpression(g, std::move(le));
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(g, PhysicalProperties{},
+                                   DefaultImplementationRules(), agg_rc);
+    EXPECT_TRUE(best.has_value());
+    return best ? best->estimated_rows : -1.0;
+  };
+  EXPECT_DOUBLE_EQ(run_agg(PartialAggMode::kNone, "sv", false, false, "a.k"),
+                   17.0);
+  EXPECT_DOUBLE_EQ(run_agg(PartialAggMode::kFinal, "sv", false, false, "a.k"),
+                   17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kPartial, "sv", false, false, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kCombine, "sv", false, false, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kNone, "$pre_agg_0", false, false, "a.k"),
+            17.0);
+  EXPECT_NE(run_agg(std::nullopt, "k", false, false, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kNone, "sv", true, false, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kNone, "sv", false, true, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kNone, "sv", false, false, "a.v"), 17.0);
+
+  // Directional non-inner joins: exact hits respect side orientation and kind.
+  feedback::CeFeedbackCache jcache;
+  const auto record_join = [&](JoinKind jk, double obs) {
+    const auto k = feedback::BuildCanonicalFeedbackTreeKey(
+        *feedback::FeedbackNode::KindedJoin(jk, spj_a, spj_b, {eq_ab}));
+    ASSERT_TRUE(k.has_value());
+    jcache.Record(*k, 10.0, obs);
+  };
+  record_join(JoinKind::kLeftOuter, 111.0);
+  record_join(JoinKind::kFullOuter, 222.0);
+  record_join(JoinKind::kSemi, 13.0);
+  record_join(JoinKind::kAnti, 27.0);
+  record_join(JoinKind::kNullAwareAnti, 9.0);
+  RuleContext jrc = base_rc;
+  jrc.ce_feedback = &jcache;
+
+  auto run_join = [&](LogicalOperator op, uint8_t jt, const std::string& l,
+                      const std::string& r) -> double {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    const GroupId gl = m.FindGroup({l});
+    const GroupId gr = m.FindGroup({r});
+    const GroupId gj = m.EnsureDerivedGroup({l, r}, "kj");
+    (void)m.AddExpression(gj, LogicalExpression{.operation = op,
+                                                .children = {gl, gr},
+                                                .predicate = eq_ab,
+                                                .join_type = jt});
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(gj, PhysicalProperties{},
+                                   DefaultImplementationRules(), jrc);
+    EXPECT_TRUE(best.has_value());
+    return best ? best->estimated_rows : -1.0;
+  };
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kOuterJoin, 0, "a", "b"), 111.0);
+  EXPECT_NE(run_join(LogicalOperator::kOuterJoin, 0, "b", "a"), 111.0);
+  // RIGHT JOIN(b, a) normalizes to LEFT JOIN(a, b) and hits 111.0.
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kOuterJoin, 1, "b", "a"), 111.0);
+  // FULL JOIN is symmetric.
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kOuterJoin, 2, "a", "b"), 222.0);
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kOuterJoin, 2, "b", "a"), 222.0);
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kSemiJoin, 0, "a", "b"), 13.0);
+  EXPECT_NE(run_join(LogicalOperator::kSemiJoin, 0, "b", "a"), 13.0);
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kAntiJoin, 0, "a", "b"), 27.0);
+  EXPECT_DOUBLE_EQ(
+      run_join(LogicalOperator::kAntiJoin,
+               static_cast<uint8_t>(JoinKind::kNullAwareAnti), "a", "b"),
+      9.0);
+
+  // Template multiplier clamping: LEFT JOIN never drops below left rows;
+  // SEMI JOIN never exceeds left rows.
+  feedback::CeFeedbackCache tcache;
+  const Expression fa1 = EqExp("a.v", Value(int64_t{1}));
+  const Expression fa2 = EqExp("a.v", Value(int64_t{2}));
+  const auto tk_left = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(
+          JoinKind::kLeftOuter, feedback::FeedbackNode::Spj({ia}, {}),
+          feedback::FeedbackNode::Spj({ib}, {EqExp("b.m", Value(int64_t{1}))}),
+          {eq_ab}));
+  const auto tk_semi = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(
+          JoinKind::kSemi, feedback::FeedbackNode::Spj({ia}, {fa1}), spj_b,
+          {eq_ab}));
+  ASSERT_TRUE(tk_left && tk_semi);
+  for (int i = 0; i < 8; ++i) {
+    tcache.RecordTemplate(*tk_left, 1000.0, 0.0);
+    tcache.RecordTemplate(*tk_semi, 1.0, 1000.0);
+  }
+  RuleContext trc = base_rc;
+  trc.ce_feedback = &tcache;
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    const GroupId ga = m.FindGroup({"a"});
+    const GroupId gb = m.FindGroup({"b"});
+    (void)m.MergeScanFilter(gb, EqExp("b.m", Value(int64_t{2})));
+    const GroupId gj = m.EnsureDerivedGroup({"a", "b"}, "lj_clamp");
+    (void)m.AddExpression(
+        gj, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                              .children = {ga, gb},
+                              .predicate = eq_ab,
+                              .join_type = 0});
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(gj, PhysicalProperties{},
+                                   DefaultImplementationRules(), trc);
+    ASSERT_TRUE(best.has_value());
+    EXPECT_GE(best->estimated_rows, 40.0);
+  }
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    const GroupId ga = m.FindGroup({"a"});
+    (void)m.MergeScanFilter(ga, fa2);
+    const GroupId gb = m.FindGroup({"b"});
+    const GroupId gj = m.EnsureDerivedGroup({"a", "b"}, "sj_clamp");
+    (void)m.AddExpression(
+        gj, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                              .children = {ga, gb},
+                              .predicate = eq_ab});
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(gj, PhysicalProperties{},
+                                   DefaultImplementationRules(), trc);
+    ASSERT_TRUE(best.has_value());
+    EXPECT_LE(best->estimated_rows, 40.0);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 }  // namespace tinylamb::cascades
