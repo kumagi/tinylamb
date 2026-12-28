@@ -8399,31 +8399,70 @@ bool GroupPreservesSingleTableUniqueness(  // NOLINT(misc-no-recursion)
   return false;
 }
 
-const Column* ResolveGroupOutputColumn(  // NOLINT(misc-no-recursion)
+struct ResolvedOutputColumn {
+  const Column* col{nullptr};
+  bool is_computed{false};
+  bool is_renamed{false};
+  bool shadows_input_name{false};
+  std::optional<Col> source_col{};
+};
+
+ResolvedOutputColumn ResolveGroupOutputColumn(  // NOLINT(misc-no-recursion)
     const Memo& m, GroupId g, const Col& rc, int depth = 0) {
   if (depth > 8 || g == kInvalidGroup || g >= m.GroupCount() ||
       rc.name.empty()) {
-    return nullptr;
+    return {};
   }
   const GroupId canon = m.FindGroup(g);
   const Group& grp = m.Get(canon);
   const bool single_rel = grp.relations.size() == 1;
+  const auto schema_compatible = [](const Column& a, const Column& b) {
+    return a.Type() == b.Type() && a.IsUnsigned() == b.IsUnsigned() &&
+           a.IsBool() == b.IsBool() &&
+           a.GetDeclaredNumericKind() == b.GetDeclaredNumericKind() &&
+           a.GetCollation() == b.GetCollation();
+  };
   const auto lookup_in_schema = [&](const Schema& sc) -> const Column* {
     if (!rc.schema.empty()) {
-      if (const int off = sc.Offset(rc); off >= 0) {
-        return &sc.GetColumn(static_cast<size_t>(off));
-      }
-      if (!single_rel || grp.relations[0] != rc.schema) {
+      if (!sc.Name().empty() && !IdentifierEquals(sc.Name(), rc.schema)) {
         return nullptr;
       }
+      const Column* exact = nullptr;
+      size_t exact_count = 0;
+      const Column* bare = nullptr;
+      size_t bare_count = 0;
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        const Column& c = sc.GetColumn(i);
+        if (!IdentifierEquals(c.Name().name, rc.name)) {
+          continue;
+        }
+        if (c.Name().schema.empty()) {
+          bare = &c;
+          ++bare_count;
+        } else if (IdentifierEquals(c.Name().schema, rc.schema)) {
+          exact = &c;
+          ++exact_count;
+        }
+      }
+      if (exact_count > 1) {
+        return nullptr;
+      }
+      if (exact_count == 1) {
+        if (bare_count > 0 && single_rel &&
+            IdentifierEquals(grp.relations[0], rc.schema)) {
+          return nullptr;
+        }
+        return exact;
+      }
+      if (single_rel && IdentifierEquals(grp.relations[0], rc.schema) &&
+          bare_count == 1) {
+        return bare;
+      }
+      return nullptr;
     }
     const Column* hit = nullptr;
     for (size_t i = 0; i < sc.ColumnCount(); ++i) {
       const Column& c = sc.GetColumn(i);
-      if (!rc.schema.empty() && !c.Name().schema.empty() &&
-          c.Name().schema != rc.schema) {
-        continue;
-      }
       if (IdentifierEquals(c.Name().name, rc.name)) {
         if (hit != nullptr) {
           return nullptr;
@@ -8433,91 +8472,220 @@ const Column* ResolveGroupOutputColumn(  // NOLINT(misc-no-recursion)
     }
     return hit;
   };
+  const Schema* explicit_schema = nullptr;
   for (const LE& ex : grp.expressions) {
     if (ex.output_schema.ColumnCount() > 0) {
-      // An explicit output_schema defines the group's output columns; do not
-      // fall through to a shadowed base-table column when `rc` is absent.
-      return lookup_in_schema(ex.output_schema);
+      explicit_schema = &ex.output_schema;
+      break;
     }
+  }
+  const Column* schema_hit =
+      explicit_schema != nullptr ? lookup_in_schema(*explicit_schema) : nullptr;
+  if (explicit_schema != nullptr && schema_hit == nullptr) {
+    // An explicit output_schema defines the group's output columns; do not
+    // fall through to a shadowed base-table column when `rc` is absent or
+    // ambiguous.
+    return {};
   }
   for (const LE& ex : grp.expressions) {
     if (!OneOf(ex.operation, LO::kProjection, LO::kAggregation)) {
       continue;
     }
+    const Column* ex_schema_hit = schema_hit;
+    if (ex.output_schema.ColumnCount() > 0) {
+      ex_schema_hit = lookup_in_schema(ex.output_schema);
+      if (ex_schema_hit == nullptr) {
+        return {};
+      }
+    }
     if (!ex.target_list.empty()) {
-      const NE* exact = nullptr;
-      const NE* by_name = nullptr;
-      bool ambiguous = false;
-      for (const NE& ne : ex.target_list) {
-        const bool same_out_name =
-            ne.name.empty() || IdentifierEquals(ne.name, rc.name);
-        if (!rc.schema.empty() && same_out_name && IsCol(ne.expression) &&
-            ColOf(ne.expression) == rc) {
-          exact = &ne;
-          break;
-        }
-        const bool name_match =
-            !ne.name.empty()
-                ? IdentifierEquals(ne.name, rc.name)
-                : (IsCol(ne.expression) &&
-                   IdentifierEquals(ColOf(ne.expression).name, rc.name) &&
-                   (rc.schema.empty() || ColOf(ne.expression).schema.empty() ||
-                    ColOf(ne.expression).schema == rc.schema));
-        if (name_match) {
-          if (by_name != nullptr) {
-            ambiguous = true;
+      const NE* matched = nullptr;
+      size_t match_count = 0;
+      std::string_view matched_bare;
+      for (size_t i = 0; i < ex.target_list.size(); ++i) {
+        const NE& ne = ex.target_list[i];
+        std::string_view out_qual;
+        std::string_view out_bare;
+        if (!ne.name.empty()) {
+          const std::string_view sv(ne.name);
+          const size_t dot = sv.rfind('.');
+          if (dot != std::string_view::npos) {
+            out_qual = sv.substr(0, dot);
+            out_bare = sv.substr(dot + 1);
+          } else {
+            out_bare = sv;
           }
-          by_name = &ne;
+        } else if (IsCol(ne.expression)) {
+          out_qual = ColOf(ne.expression).schema;
+          out_bare = ColOf(ne.expression).name;
+        } else if (i < ex.output_schema.ColumnCount()) {
+          out_qual = ex.output_schema.GetColumn(i).Name().schema;
+          out_bare = ex.output_schema.GetColumn(i).Name().name;
+        }
+        if (out_bare == "*") {
+          return {};
+        }
+        if (!IdentifierEquals(out_bare, rc.name)) {
+          continue;
+        }
+        if (!rc.schema.empty() && !out_qual.empty() &&
+            !IdentifierEquals(out_qual, rc.schema)) {
+          continue;
+        }
+        matched = &ne;
+        matched_bare = out_bare;
+        ++match_count;
+      }
+      if (match_count != 1) {
+        return {};
+      }
+      if (!IsCol(matched->expression)) {
+        // A computed/aggregate output (e.g. SUM(x) AS k or COUNT(*) AS cnt) is
+        // never a qualified input column and must not bind to a base/group CK.
+        if (!rc.schema.empty() || ex_schema_hit == nullptr) {
+          return {};
+        }
+        return ResolvedOutputColumn{.col = ex_schema_hit, .is_computed = true};
+      }
+      if (ex.children.size() != 1) {
+        return {};
+      }
+      const Col& src = ColOf(matched->expression);
+      const bool renamed = !IdentifierEquals(src.name, matched_bare);
+      if (!rc.schema.empty()) {
+        const bool same_qual = IdentifierEquals(src.schema, rc.schema) ||
+                               (src.schema.empty() && single_rel &&
+                                IdentifierEquals(grp.relations[0], rc.schema));
+        if (renamed || !same_qual) {
+          return {};
         }
       }
-      const NE* chosen =
-          exact != nullptr ? exact : (ambiguous ? nullptr : by_name);
-      if (chosen != nullptr) {
-        if (!IsCol(chosen->expression) || ex.children.size() != 1) {
-          return nullptr;
-        }
-        const GroupId child = m.FindGroup(ex.children[0]);
-        return child != canon
-                   ? ResolveGroupOutputColumn(
-                         m, child, ColOf(chosen->expression), depth + 1)
-                   : nullptr;
+      const GroupId child = m.FindGroup(ex.children[0]);
+      if (child == canon) {
+        return {};
       }
-    } else if (ex.operation == LO::kAggregation && ex.children.size() == 1) {
+      ResolvedOutputColumn child_res =
+          ResolveGroupOutputColumn(m, child, src, depth + 1);
+      if (child_res.col == nullptr) {
+        return {};
+      }
+      if (ex_schema_hit != nullptr &&
+          !schema_compatible(*ex_schema_hit, *child_res.col)) {
+        return {};
+      }
+      if (renamed) {
+        child_res.is_renamed = true;
+        child_res.source_col.reset();
+        const std::string out_name_str(matched_bare);
+        if (rg::any_of(grp.relations, [&](const std::string& rel) {
+              return FindCol(m, rel, out_name_str) != nullptr;
+            })) {
+          child_res.shadows_input_name = true;
+        }
+        if (ex.operation == LO::kAggregation) {
+          for (const Expr& gs : ex.grouping_sets) {
+            if (IsCol(gs) && IdentifierEquals(ColOf(gs).name, matched_bare)) {
+              child_res.shadows_input_name = true;
+              break;
+            }
+          }
+        }
+      }
+      return child_res;
+    }
+    if (ex.operation == LO::kAggregation && ex.children.size() == 1) {
+      std::optional<Col> matched_gc;
+      bool ambiguous = false;
       for (const Expr& gs : ex.grouping_sets) {
         if (!IsCol(gs)) {
           continue;
         }
         const Col& gc = ColOf(gs);
-        if (IdentifierEquals(gc.name, rc.name) &&
-            (rc.schema.empty() || gc.schema.empty() ||
-             gc.schema == rc.schema)) {
-          const GroupId child = m.FindGroup(ex.children[0]);
-          return child != canon
-                     ? ResolveGroupOutputColumn(m, child, gc, depth + 1)
-                     : nullptr;
+        if (!IdentifierEquals(gc.name, rc.name)) {
+          continue;
         }
+        if (!rc.schema.empty()) {
+          const bool same_qual =
+              IdentifierEquals(gc.schema, rc.schema) ||
+              (gc.schema.empty() && single_rel &&
+               IdentifierEquals(grp.relations[0], rc.schema));
+          if (!same_qual) {
+            continue;
+          }
+        }
+        if (matched_gc.has_value() && *matched_gc != gc) {
+          ambiguous = true;
+          break;
+        }
+        matched_gc = gc;
+      }
+      if (ambiguous) {
+        return {};
+      }
+      if (matched_gc.has_value()) {
+        const GroupId child = m.FindGroup(ex.children[0]);
+        if (child == canon) {
+          return {};
+        }
+        ResolvedOutputColumn child_res =
+            ResolveGroupOutputColumn(m, child, *matched_gc, depth + 1);
+        if (child_res.col == nullptr) {
+          return {};
+        }
+        if (ex_schema_hit != nullptr &&
+            !schema_compatible(*ex_schema_hit, *child_res.col)) {
+          return {};
+        }
+        return child_res;
       }
     }
-    return nullptr;
+    if (ex_schema_hit != nullptr && rc.schema.empty()) {
+      return ResolvedOutputColumn{.col = ex_schema_hit, .is_computed = true};
+    }
+    return {};
   }
   for (const LE& ex : grp.expressions) {
     if (ex.operation == LO::kScan) {
       if (rc.schema.empty() || rc.schema == ex.table) {
         if (const Column* hit = FindCol(m, ex.table, rc.name)) {
-          return hit;
+          if (schema_hit != nullptr && !schema_compatible(*schema_hit, *hit)) {
+            return {};
+          }
+          return ResolvedOutputColumn{
+              .col = hit, .source_col = Col(ex.table, hit->Name().name)};
+        }
+        if (schema_hit != nullptr && !m.GetTableSchemas().contains(ex.table)) {
+          return ResolvedOutputColumn{
+              .col = schema_hit,
+              .source_col = Col(ex.table, schema_hit->Name().name)};
         }
       }
       continue;
     }
     if (OneOf(ex.operation, LO::kSelection, LO::kSort, LO::kLimit, LO::kTopN,
-              LO::kDistinct, LO::kWindow) &&
+              LO::kDistinct, LO::kWindow, LO::kSample) &&
         ex.children.size() == 1) {
       const GroupId child = m.FindGroup(ex.children[0]);
       if (child != canon) {
-        if (const Column* hit =
-                ResolveGroupOutputColumn(m, child, rc, depth + 1)) {
+        ResolvedOutputColumn hit =
+            ResolveGroupOutputColumn(m, child, rc, depth + 1);
+        if (hit.col != nullptr) {
+          if (ex.operation == LO::kWindow &&
+              rg::any_of(ex.target_list, [&](const NE& ne) {
+                return !ne.name.empty() && IdentifierEquals(ne.name, rc.name);
+              })) {
+            return {};
+          }
+          if (schema_hit != nullptr &&
+              !schema_compatible(*schema_hit, *hit.col)) {
+            return {};
+          }
           return hit;
         }
+      }
+      if (ex.operation == LO::kWindow && schema_hit != nullptr &&
+          rc.schema.empty()) {
+        return ResolvedOutputColumn{.col = schema_hit, .is_computed = true};
       }
       continue;
     }
@@ -8531,8 +8699,13 @@ const Column* ResolveGroupOutputColumn(  // NOLINT(misc-no-recursion)
       for (size_t i = 0; i < limit; ++i) {
         const GroupId ch = m.FindGroup(ex.children[i]);
         if (ch != canon && Has(m.Get(ch).relations, rc.schema)) {
-          if (const Column* hit =
-                  ResolveGroupOutputColumn(m, ch, rc, depth + 1)) {
+          ResolvedOutputColumn hit =
+              ResolveGroupOutputColumn(m, ch, rc, depth + 1);
+          if (hit.col != nullptr) {
+            if (schema_hit != nullptr &&
+                !schema_compatible(*schema_hit, *hit.col)) {
+              return {};
+            }
             return hit;
           }
         }
@@ -8543,14 +8716,25 @@ const Column* ResolveGroupOutputColumn(  // NOLINT(misc-no-recursion)
         ex.children.size() == 2) {
       const GroupId ch = m.FindGroup(ex.children[0]);
       if (ch != canon) {
-        if (const Column* hit =
-                ResolveGroupOutputColumn(m, ch, rc, depth + 1)) {
+        ResolvedOutputColumn hit =
+            ResolveGroupOutputColumn(m, ch, rc, depth + 1);
+        if (hit.col != nullptr) {
+          if (schema_hit != nullptr &&
+              !schema_compatible(*schema_hit, *hit.col)) {
+            return {};
+          }
           return hit;
         }
       }
     }
+    if (schema_hit != nullptr &&
+        !OneOf(ex.operation, LO::kScan, LO::kSelection, LO::kSort, LO::kLimit,
+               LO::kTopN, LO::kDistinct, LO::kWindow, LO::kSample, LO::kJoin,
+               LO::kOuterJoin, LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin)) {
+      return ResolvedOutputColumn{.col = schema_hit};
+    }
   }
-  return nullptr;
+  return {};
 }
 
 bool HasUniqueRightKeyEquality(const Memo& memo, GroupId r, const Expr& pred,
@@ -8589,7 +8773,7 @@ bool HasUniqueRightKeyEquality(const Memo& memo, GroupId r, const Expr& pred,
         return 0;
       }
     }
-    return ResolveGroupOutputColumn(memo, r, c) != nullptr ? 2 : 0;
+    return ResolveGroupOutputColumn(memo, r, c).col != nullptr ? 2 : 0;
   };
   const auto cols_compat = [](const Column& oc, const Column& uc) {
     if (OneOf(uc.Type(), VT::kNull, VT::kArray, VT::kStruct) || uc.IsVector() ||
@@ -8605,6 +8789,8 @@ bool HasUniqueRightKeyEquality(const Memo& memo, GroupId r, const Expr& pred,
            uc.GetDeclaredNumericKind() == oc.GetDeclaredNumericKind() &&
            uc.GetCollation() == oc.GetCollation();
   };
+  bool has_compat_eq = false;
+  bool any_renamed = false;
   std::vector<std::string> matched_eq_rnames;
   std::unordered_set<std::string> matched_eq_rcols;
   std::unordered_set<std::string> matched_all_rcols;
@@ -8633,7 +8819,8 @@ bool HasUniqueRightKeyEquality(const Memo& memo, GroupId r, const Expr& pred,
     } else {
       continue;
     }
-    const Column* uc = ResolveGroupOutputColumn(memo, r, rc);
+    const ResolvedOutputColumn rcol = ResolveGroupOutputColumn(memo, r, rc);
+    const Column* uc = rcol.col;
     if (uc == nullptr) {
       continue;
     }
@@ -8646,17 +8833,30 @@ bool HasUniqueRightKeyEquality(const Memo& memo, GroupId r, const Expr& pred,
     if (oc == nullptr || !cols_compat(*oc, *uc)) {
       continue;
     }
-    if (single_table_unique_preserved && uc->GetConstraint().IsUnique() &&
+    if (single_table_unique_preserved && !rcol.is_computed &&
+        !rcol.is_renamed && uc->GetConstraint().IsUnique() &&
         (!null_safe || uc->GetConstraint().ctype == Constraint::kPrimaryKey ||
          uc->IsNotNull())) {
       return true;
     }
+    has_compat_eq = true;
+    if (rcol.is_computed || rcol.shadows_input_name) {
+      continue;
+    }
+    if (rcol.is_renamed) {
+      any_renamed = true;
+    }
     const auto insert_key = [&](std::unordered_set<std::string>& dst) {
       dst.insert(rc.ToString());
-      if (!uc->Name().name.empty() &&
+      if (!rcol.is_renamed && !uc->Name().name.empty() &&
           IdentifierEquals(rc.name, uc->Name().name)) {
         dst.insert(rc.schema.empty() ? uc->Name().name
                                      : (rc.schema + "." + uc->Name().name));
+      }
+      if (!rcol.is_renamed && rc.schema.empty() &&
+          rcol.source_col.has_value() && !rcol.source_col->schema.empty() &&
+          IdentifierEquals(rc.name, rcol.source_col->name)) {
+        dst.insert(rcol.source_col->ToString());
       }
     };
     insert_key(matched_all_rcols);
@@ -8665,15 +8865,27 @@ bool HasUniqueRightKeyEquality(const Memo& memo, GroupId r, const Expr& pred,
       insert_key(matched_eq_rcols);
     }
   }
+  const LogicalProperties& rlp = memo.Get(r).logical_properties;
+  if (has_compat_eq && (rlp.max_1_row || rlp.is_empty)) {
+    return true;
+  }
   if (matched_all_rcols.empty()) {
     return false;
   }
-  const LogicalProperties& rlp = memo.Get(r).logical_properties;
+  // When any matched column was renamed (e.g. t.k AS a), disable
+  // single_relation dot-stripping so a bare alias cannot bind to a raw
+  // qualified base/group key.
+  std::optional<LogicalProperties> strict_rlp;
+  if (any_renamed && rlp.single_relation) {
+    strict_rlp = rlp;
+    strict_rlp->single_relation = false;
+  }
+  const LogicalProperties& check_rlp = strict_rlp ? *strict_rlp : rlp;
   if (!matched_eq_rcols.empty() &&
-      rlp.IsUniqueOn(matched_eq_rcols, /*null_rejecting=*/true)) {
+      check_rlp.IsUniqueOn(matched_eq_rcols, /*null_rejecting=*/true)) {
     return true;
   }
-  if (rlp.IsUniqueOn(matched_all_rcols, /*null_rejecting=*/false)) {
+  if (check_rlp.IsUniqueOn(matched_all_rcols, /*null_rejecting=*/false)) {
     return true;
   }
   if (single_table_unique_preserved && !matched_eq_rnames.empty()) {
