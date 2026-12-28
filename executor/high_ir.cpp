@@ -943,8 +943,8 @@ void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
   const bool df_kind_ok =
       orig.Kind() == JoinKind::kInner ||
       (orig.Kind() == JoinKind::kSemi && !want_build_left) ||
-      (orig.Kind() == JoinKind::kLeftOuter && !want_build_left) ||
-      (orig.Kind() == JoinKind::kRightOuter && want_build_left);
+      (orig.Kind() == JoinKind::kLeftOuter && want_build_left) ||
+      (orig.Kind() == JoinKind::kRightOuter && !want_build_left);
   if (mode == HashJoinMode::kInMemory && df_kind_ok &&
       orig.SafeKeyGuards().empty() &&
       AllJoinKeysNotNullSafe(orig.KeyNullSafe()) &&

@@ -1489,5 +1489,106 @@ TEST_F(HashSemiReductionSqlTest,
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST_F(HashSemiReductionSqlTest, L1bWaveReoptOuterJoinDynamicFilterDirection) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, fact,
+      database_->CreateTable(
+          setup, Schema("oj_fact", {Column("k", ValueType::kInt64),
+                                    Column("g", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, keys,
+      database_->CreateTable(
+          setup, Schema("oj_keys", {Column("k", ValueType::kInt64)})));
+  for (int64_t i = 0; i < 400; ++i) {
+    ASSERT_SUCCESS(
+        fact.Insert(setup.txn_, Row({Value(i), Value(i % 5), Value(i)}))
+            .GetStatus());
+  }
+  for (int64_t i = 0; i < 80; ++i) {
+    ASSERT_SUCCESS(keys.Insert(setup.txn_, Row({Value(i)})).GetStatus());
+  }
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "oj_fact"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(setup, "oj_keys"));
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pf, ro.GetTable("oj_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pk, ro.GetTable("oj_keys"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sf,
+                        ro.GetStats("oj_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sk,
+                        ro.GetStats("oj_keys"));
+
+  auto run_outer = [&](JoinKind kind, bool wave_on_left) {
+    Plan scan_f = std::make_shared<FullScanPlan>(*pf, *sf);
+    Plan scan_k = std::make_shared<FullScanPlan>(*pk, *sk);
+    AggregatePayload p1{
+        .group_keys = {{"k", ColumnValueExp(ColumnName("oj_keys", "k"))}},
+        .aggregates = {{"cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      Expression{})}},
+        .estimated_groups = 1.0,
+    };
+    Plan w_up = std::make_shared<HashAggregatePlan>(scan_k, std::move(p1));
+    Plan left = wave_on_left ? w_up : scan_f;
+    Plan right = wave_on_left ? scan_f : w_up;
+    ColumnName lkey = wave_on_left ? w_up->GetSchema().GetColumn(0).Name()
+                                   : ColumnName("oj_fact", "k");
+    ColumnName rkey = wave_on_left ? ColumnName("oj_fact", "k")
+                                   : w_up->GetSchema().GetColumn(0).Name();
+    auto join = std::make_shared<ProductPlan>(
+        left, std::vector<ColumnName>{lkey}, right,
+        std::vector<ColumnName>{rkey}, HashJoinMode::kInMemory, kind);
+    join->ApplyJoinCardinality(80, std::nullopt, std::nullopt, false, false);
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    auto exec_or = PipelineLowering::LowerToExecutor(join, ro, opts);
+    EXPECT_TRUE(exec_or.HasValue()) << exec_or.GetStatus();
+    std::pair<size_t, std::string> out{0, {}};
+    if (!exec_or.HasValue()) {
+      return out;
+    }
+    Executor exec = exec_or.MoveValue();
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    EXPECT_NE(l1b, nullptr);
+    const std::vector<Row> rows = Drain(exec.get());
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    EXPECT_NE(l1b, nullptr);
+    if (l1b != nullptr) {
+      EXPECT_EQ(l1b->LastStats().triggered, 1U);
+    }
+    std::ostringstream exp;
+    exec->Explain(exp, 0);
+    out.first = rows.size();
+    out.second = exp.str();
+    return out;
+  };
+
+  // Preserved side on probe (invalid DF directions): must not enable DF or drop
+  // unmatched preserved rows.
+  const auto [lo_bad_rows, lo_bad_exp] =
+      run_outer(JoinKind::kLeftOuter, /*wave_on_left=*/false);
+  const auto [ro_bad_rows, ro_bad_exp] =
+      run_outer(JoinKind::kRightOuter, /*wave_on_left=*/true);
+  // Preserved side on build (valid DF directions): DF stays eligible.
+  const auto [lo_ok_rows, lo_ok_exp] =
+      run_outer(JoinKind::kLeftOuter, /*wave_on_left=*/true);
+  const auto [ro_ok_rows, ro_ok_exp] =
+      run_outer(JoinKind::kRightOuter, /*wave_on_left=*/false);
+
+  EXPECT_EQ(lo_bad_rows, 400U);
+  EXPECT_EQ(lo_bad_exp.find("DynamicFilter"), std::string::npos) << lo_bad_exp;
+  EXPECT_EQ(ro_bad_rows, 400U);
+  EXPECT_EQ(ro_bad_exp.find("DynamicFilter"), std::string::npos) << ro_bad_exp;
+  EXPECT_EQ(lo_ok_rows, 80U);
+  EXPECT_NE(lo_ok_exp.find("DynamicFilter build_side=left"), std::string::npos)
+      << lo_ok_exp;
+  EXPECT_EQ(ro_ok_rows, 80U);
+  EXPECT_NE(ro_ok_exp.find("DynamicFilter build_side=right"), std::string::npos)
+      << ro_ok_exp;
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb
