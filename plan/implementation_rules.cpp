@@ -15254,15 +15254,13 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       std::erase_if(atom_groups, [](const auto& kv) {
         return kv.second == c::kInvalidGroup;
       });
-      const double fj_budget = ToD(c::EffectiveOperatorMemoryBudgetBytes(
-          a.ctx, c::DefaultPlannerOperatorMemoryBudgetBytes(
-                     a.ctx.concurrent_blocking_ops)));
+      const double fj_budget = ToD(EffectiveHashJoinMemoryBudgetBytes(a.ctx));
       auto built = TryBuildFreeJoinPlan(
           a.ch[0].plan, a.ch[1].plan, a.le.predicate.value_or(nullptr),
           est_rows, full_lp_ub, bin_inter_ub, hj_dfac, has_distinct_ub,
           cached_distinct_ub,
           (use_lp_cache && !has_distinct_ub) ? &computed_distinct_ub : nullptr,
-          fj_budget, atom_groups);
+          fj_budget, atom_groups, &a.ctx);
       if (use_lp_cache && !has_distinct_ub &&
           computed_distinct_ub.has_value()) {
         StoreCachedLpDistinctBound(a.ctx.ce_cache, a.m.Get(a.g).rel_bits,
@@ -15415,8 +15413,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                             : atom_rows);
           // Match `TryBuildFreeJoinPlan` resident footprint (tuple bytes +
           // row pointer + at least one COLT hash-trie level).
-          const double row_bytes = ToD(plan_detail::EstimatePlanRowBytes(
-              fa.input->GetSchema(), &fa.input->GetStats(), 64));
+          const double row_bytes = ToD(EstimateL12RowBytes(
+              fa.input->GetSchema(), fa.input->GetStats(), a.ctx, 64));
           const double atom_rb = row_bytes + ToD(sizeof(const uint8_t*)) + 24.0;
           worst_bytes += w_atom * atom_rb;
           u_fj = std::max(u_fj, u_atom);

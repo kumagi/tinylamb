@@ -20,6 +20,9 @@
 #include "type/schema.hpp"
 
 namespace tinylamb {
+namespace cascades {
+struct RuleContext;
+}  // namespace cascades
 
 // One base/derived input relation (atom) participating in a multi-way cyclic
 // Free Join. `key_vars`, `key_cols`, `key_types`, and `key_is_unsigned` are
@@ -125,8 +128,9 @@ struct FreeJoinBuildResult {
 // `ProductPlan` pair `(left, right)` plus root `root_predicate`.
 // Returns `std::nullopt` unless the decomposed graph has >= 3 atoms, is
 // strictly alpha-cyclic under GYO reduction, satisfies all key/residual safety
-// guards, and beats the binary join intermediate cost under LpBound/AGM with
-// a 10% hysteresis margin.
+// guards, and passes a loose cost sanity filter against the binary join
+// estimate (final winner selection, including DF/Parachute/RPT/IndexJoin, is
+// left to Cascades).
 [[nodiscard]] std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     const Plan& left, const Plan& right, const Expression& root_predicate,
     double root_estimated_rows,
@@ -136,7 +140,8 @@ struct FreeJoinBuildResult {
     std::optional<double> cached_distinct_trie_ub = std::nullopt,
     std::optional<double>* computed_distinct_trie_ub = nullptr,
     double operator_memory_budget_bytes = 0.0,
-    std::span<const std::pair<const PlanBase*, size_t>> atom_groups = {});
+    std::span<const std::pair<const PlanBase*, size_t>> atom_groups = {},
+    const cascades::RuleContext* rule_ctx = nullptr);
 
 }  // namespace tinylamb
 

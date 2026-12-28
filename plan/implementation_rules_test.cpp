@@ -5789,8 +5789,9 @@ TEST_F(ImplementationRulesTest,
                           ConstantValueExp(Value(0.0))));
   EXPECT_FALSE(TryBuildFreeJoinPlan(e12, e3, volatile_pred, 330.0).has_value());
 
-  // 5. Non-skewed uniform triangle (linf=1 -> binary pair UB 730 << AGM 19.7K)
-  //    stays on binary joins.
+  // 5. Non-skewed uniform triangle (linf=1 -> binary pair UB 730) is either
+  //    pruned by the sanity gate or priced strictly above the binary join so
+  //    Cascades stays on binary joins.
   const Plan s1 = make_edge("s1", 730, 730, 1);
   const Plan s2 = make_edge("s2", 730, 730, 1);
   const Plan s3 = make_edge("s3", 730, 730, 1);
@@ -5802,7 +5803,8 @@ TEST_F(ImplementationRulesTest,
   const Expression s_pred = BinaryExpressionExp(
       MakeEq("s2", "dst", "s3", "src"), BinaryOperation::kAnd,
       MakeEq("s3", "dst", "s1", "src"));
-  EXPECT_FALSE(TryBuildFreeJoinPlan(s12, s3, s_pred, 100.0).has_value());
+  const auto uni = TryBuildFreeJoinPlan(s12, s3, s_pred, 100.0);
+  EXPECT_TRUE(!uni.has_value() || uni->free_join_cost > uni->binary_inter_cost);
 
   // 6. ProductPlan::ResidualNote() is preserved on FreeJoinPlan::Residual().
   const auto e12_res = std::make_shared<ProductPlan>(
@@ -14640,7 +14642,7 @@ TEST_F(ImplementationRulesTest, FreeJoinPreGateIncludesBinaryRowWidthAndSpill) {
       MakeEq("q4", "dst", "q1", "src"));
   auto run_quad = [&](size_t budget_bytes) {
     return TryBuildFreeJoinPlan(
-        q12, q34, q_pred, 500.0, /*external_full_lp_ub=*/40000.0,
+        q12, q34, q_pred, 500.0, /*external_full_lp_ub=*/120000.0,
         /*external_binary_inter_ub=*/12000.0, /*binary_dop_factor=*/1.0,
         /*has_cached_distinct_trie_ub=*/true, std::nullopt, nullptr,
         static_cast<double>(budget_bytes));
@@ -14835,6 +14837,164 @@ TEST_F(ImplementationRulesTest,
     return alts[0].local_cost;
   };
   EXPECT_LT(run_topn(false), run_topn(true));
+}
+
+TEST_F(ImplementationRulesTest,
+       FreeJoinPreGateAlignsBinaryCpuProbeWidthBudgetSpillAndSanityRatio) {
+  struct BudgetGuard {
+    size_t prev_q{QueryMemoryBudget::Global().Limit()};
+    bool prev_spill{ProcessMemoryBudget::Global().AlwaysSpillEnabled()};
+    ~BudgetGuard() {
+      QueryMemoryBudget::Global().ResetForTest(prev_q);
+      ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill);
+    }
+  } guard;
+
+  auto make_edge = [](const std::string& name, size_t rows,
+                      double pad_w) -> Plan {
+    const Schema sc(name, {Column("src", ValueType::kInt64),
+                           Column("dst", ValueType::kInt64),
+                           Column("pad", ValueType::kVarChar)});
+    TableStatistics ts(sc);
+    ts.Assign(
+        rows,
+        {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, 200, {}, {}, {},
+                                   {}, 0.0, 0.0, 5.0, 8.0, 0, true, true),
+         ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, 200, {}, {}, {},
+                                   {}, 0.0, 0.0, 5.0, 8.0, 0, true, true),
+         ColumnStats::FromRawParts(ValueType::kVarChar, rows, 0, 200, {}, {},
+                                   {}, {}, 0.0, 0.0, 0.0, pad_w, 0, false,
+                                   true)},
+        /*layout_generation=*/1, /*is_measured=*/true);
+    return std::make_shared<CustomStatsStubPlan>(sc, std::move(ts));
+  };
+
+  auto build_tri = [&](double pad_w, size_t e12_rows, double root_est,
+                       double full_lp_ub, double bin_inter_ub,
+                       double budget_bytes, const RuleContext* rctx = nullptr) {
+    const Plan e1 = make_edge("a", 1000, pad_w);
+    const Plan e2 = make_edge("b", 1000, pad_w);
+    const Plan e3 = make_edge("c", 1000, pad_w);
+    const auto e12 = std::make_shared<ProductPlan>(
+        e1, std::vector<ColumnName>{ColumnName("a", "dst")}, e2,
+        std::vector<ColumnName>{ColumnName("b", "src")},
+        HashJoinMode::kInMemory, JoinKind::kInner);
+    e12->ApplyJoinCardinality(e12_rows, std::nullopt, std::nullopt, false,
+                              false);
+    const Expression pred = BinaryExpressionExp(MakeEq("b", "dst", "c", "src"),
+                                                BinaryOperation::kAnd,
+                                                MakeEq("c", "dst", "a", "src"));
+    return TryBuildFreeJoinPlan(e12, e3, pred, root_est, full_lp_ub,
+                                bin_inter_ub, /*binary_dop_factor=*/1.0,
+                                /*has_cached_distinct_trie_ub=*/true,
+                                std::nullopt, nullptr, budget_bytes, {}, rctx);
+  };
+
+  // (a) BinaryStep charges probe_rows CPU and only excess inter_rows emit:
+  // two non-expanding root outputs (100 vs 500 <= 1000 + 10000) yield equal
+  // binary_inter_cost matching JoinAlternatives, not hash_probe_row * inter.
+  const auto r100 = build_tri(16.0, 10000, 100.0, 2000.0, 0.0,
+                              static_cast<double>(size_t{64} << 20));
+  const auto r500 = build_tri(16.0, 10000, 500.0, 2000.0, 0.0,
+                              static_cast<double>(size_t{64} << 20));
+  ASSERT_TRUE(r100.has_value());
+  ASSERT_TRUE(r500.has_value());
+  EXPECT_DOUBLE_EQ(r100->binary_inter_cost, r500->binary_inter_cost);
+  const auto& w = cost_model::kDefaultWeights;
+  const double expected_bin =
+      ((1000.0 * w.hash_build_row) + (1000.0 * w.hash_probe_row) +
+       (8000.0 * w.seq_row_scan)) +
+      ((1000.0 * w.hash_build_row) + (10000.0 * w.hash_probe_row));
+  EXPECT_DOUBLE_EQ(r100->binary_inter_cost, expected_bin);
+
+  // (b) FreeJoin probe cost scales with WidthScale(row_bytes): adding 1000
+  // probe rows on wide atoms (2080 B) costs sqrt(2080/128)x more than narrow.
+  const auto n_lo = build_tri(16.0, 10000, 100.0, 2000.0, 0.0,
+                              static_cast<double>(size_t{64} << 20));
+  const auto n_hi = build_tri(16.0, 10000, 100.0, 3000.0, 0.0,
+                              static_cast<double>(size_t{64} << 20));
+  const auto w_lo = build_tri(2048.0, 10000, 100.0, 2000.0, 0.0,
+                              static_cast<double>(size_t{64} << 20));
+  const auto w_hi = build_tri(2048.0, 10000, 100.0, 3000.0, 0.0,
+                              static_cast<double>(size_t{64} << 20));
+  ASSERT_TRUE(n_lo && n_hi && w_lo && w_hi);
+  const double narrow_delta = n_hi->free_join_cost - n_lo->free_join_cost;
+  const double wide_delta = w_hi->free_join_cost - w_lo->free_join_cost;
+  EXPECT_NEAR(narrow_delta, 1000.0 * w.hash_probe_row, 1e-6);
+  EXPECT_NEAR(wide_delta, 1000.0 * w.hash_probe_row * std::sqrt(2080.0 / 128.0),
+              1e-3);
+
+  // (c) operator_memory_budget_bytes == 0 resolves via DefaultPlanner /
+  // Global().Limit() / 4 and AlwaysSpillEnabled (instead of infinite), and
+  // RuleContext provides row width fallback for unmeasured plans.
+  QueryMemoryBudget::Global().ResetForTest(0);
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);  // 256 KiB
+  // 3 narrow atoms x 1000 rows x (64 + 8 + 24*1.15) ~= 299 KiB > 256 KiB.
+  EXPECT_FALSE(build_tri(16.0, 10000, 100.0, 2000.0, 0.0, 0.0).has_value());
+  RuleContext roomy_ctx;
+  roomy_ctx.operator_memory_budget_bytes = size_t{64} << 20;
+  EXPECT_TRUE(
+      build_tri(16.0, 10000, 100.0, 2000.0, 0.0, 0.0, &roomy_ctx).has_value());
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
+  // Global query limit 512 KiB -> /4 = 128 KiB -> resident tries exceed grant.
+  QueryMemoryBudget::Global().ResetForTest(size_t{512} << 10);
+  EXPECT_FALSE(build_tri(16.0, 10000, 100.0, 2000.0, 0.0, 0.0).has_value());
+  QueryMemoryBudget::Global().ResetForTest(0);
+
+  // (c) eff_bin_inter propagates into bin_spill_io on a bushy 4-cycle when the
+  // sibling intermediate exceeds the budget (450 KiB fits all 4 atoms ~398 KiB,
+  // while 9000 x 64 B = 576 KiB spills and proportionally spills
+  // eff_bin_inter).
+  const Plan q1 = make_edge("qa", 1000, 16.0);
+  const Plan q2 = make_edge("qb", 1000, 16.0);
+  const Plan q3 = make_edge("qc", 1000, 16.0);
+  const Plan q4 = make_edge("qd", 1000, 16.0);
+  const auto q12 = std::make_shared<ProductPlan>(
+      q1, std::vector<ColumnName>{ColumnName("qa", "dst")}, q2,
+      std::vector<ColumnName>{ColumnName("qb", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  q12->ApplyJoinCardinality(9000, std::nullopt, std::nullopt, false, false);
+  const auto q34 = std::make_shared<ProductPlan>(
+      q3, std::vector<ColumnName>{ColumnName("qc", "dst")}, q4,
+      std::vector<ColumnName>{ColumnName("qd", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  q34->ApplyJoinCardinality(9000, std::nullopt, std::nullopt, false, false);
+  const Expression q_pred = BinaryExpressionExp(
+      MakeEq("qb", "dst", "qc", "src"), BinaryOperation::kAnd,
+      MakeEq("qd", "dst", "qa", "src"));
+  const auto quad_roomy = TryBuildFreeJoinPlan(
+      q12, q34, q_pred, 500.0, 2000.0, 50000.0, 1.0, true, std::nullopt,
+      nullptr, static_cast<double>(size_t{64} << 20));
+  const auto quad_tight_lo = TryBuildFreeJoinPlan(
+      q12, q34, q_pred, 500.0, 2000.0, 10000.0, 1.0, true, std::nullopt,
+      nullptr, static_cast<double>(size_t{450} << 10));
+  const auto quad_tight_hi = TryBuildFreeJoinPlan(
+      q12, q34, q_pred, 500.0, 2000.0, 50000.0, 1.0, true, std::nullopt,
+      nullptr, static_cast<double>(size_t{450} << 10));
+  ASSERT_TRUE(quad_roomy && quad_tight_lo && quad_tight_hi);
+  // Larger eff_bin_inter adds extra probe spill beyond CPU growth alone.
+  const double spill_hi =
+      quad_tight_hi->binary_inter_cost - quad_roomy->binary_inter_cost;
+  const auto quad_roomy_lo = TryBuildFreeJoinPlan(
+      q12, q34, q_pred, 500.0, 2000.0, 10000.0, 1.0, true, std::nullopt,
+      nullptr, static_cast<double>(size_t{64} << 20));
+  ASSERT_TRUE(quad_roomy_lo.has_value());
+  const double spill_lo =
+      quad_tight_lo->binary_inter_cost - quad_roomy_lo->binary_inter_cost;
+  EXPECT_GT(spill_hi, spill_lo);
+
+  // (d) Relaxed 2.0x sanity ratio keeps resident FreeJoin candidates between
+  // 0.90x and 2.0x alive for Cascades while rejecting >= 2.0x.
+  // expected_bin = 22000, fj_build ~= 4950; full_lp_ub = 20000 -> fj ~= 24950
+  // (1.13x bin_cost, previously rejected by 0.90), while 45000 -> ~49950 (>2x).
+  const auto borderline = build_tri(16.0, 10000, 100.0, 20000.0, 0.0,
+                                    static_cast<double>(size_t{64} << 20));
+  ASSERT_TRUE(borderline.has_value());
+  EXPECT_GT(borderline->free_join_cost, borderline->binary_inter_cost * 0.90);
+  EXPECT_LT(borderline->free_join_cost, borderline->binary_inter_cost * 2.0);
+  EXPECT_FALSE(build_tri(16.0, 10000, 100.0, 45000.0, 0.0,
+                         static_cast<double>(size_t{64} << 20))
+                   .has_value());
 }
 
 }  // namespace
