@@ -2673,5 +2673,124 @@ TEST(LambSsaTest, L25PerFunctionScratchAndRingCap) {
   EXPECT_TRUE(VerifyLambSsa(wprog).ok());
 }
 
+TEST(LambSsaTest, E22PerFunctionUnswitchCapAndInvariantIdempotentCollapse) {
+  // 1) Per-function unswitch cap prevents 22x clone cascades in one function.
+  {
+    LambSsaBuilder b("e22_fn_cap", SsaType::I64(), "e22_fn_cap");
+    const SsaValueId p_flag =
+        b.AddParam(SsaParam{.name = "flag", .type = SsaType::Bool(1)});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    SsaValueId acc = b.ConstI64(0);
+    const SsaValueId z = b.ConstI64(0);
+    for (int i = 0; i < 10; ++i) {
+      auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "uc" + std::to_string(i),
+                            z, p_n, std::array{acc}, 1);
+      auto iff = b.BeginIf("inv" + std::to_string(i), p_flag,
+                           std::array{SsaType::I64()});
+      b.BeginElse(iff, std::array{b.Add(lp.carried[0], b.ConstI64(i + 1))});
+      const auto br = b.EndIf(iff, std::array{b.Add(lp.carried[0], lp.iv)});
+      acc = b.EndLoop(lp, std::array{br[0]})[0];
+    }
+    b.Return(acc);
+    LambSsaProgram prog = std::move(b).Finish();
+
+    const auto st = OptimizeLambSsa(prog);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_LE(st.Value().loop_unswitch, 2U);
+    EXPECT_GT(st.Value().loop_unswitch, 0U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+  }
+
+  // 2) `ga.chk` pattern: unswitching `is_single` produces an invariant
+  //    OR-reduction loop over group 0; Case C collapses it into a loop-free
+  //    `kIf(0 < count)` so no empty induction-only loop survives.
+  auto make_ga_chk = [](bool use_and) {
+    LambSsaBuilder b(use_and ? "e22_idem_and" : "e22_idem_or", SsaType::Bool(1),
+                     "e22_idem");
+    const uint8_t a_gid = b.AddAliasDomain("gid", /*readonly=*/true);
+    const uint8_t a_st = b.AddAliasDomain("st", /*readonly=*/true);
+    const SsaValueId p_gid = b.AddParam(SsaParam{.name = "gid",
+                                                 .type = SsaType::Ptr(a_gid),
+                                                 .noalias = true,
+                                                 .readonly = true});
+    const SsaValueId p_st = b.AddParam(SsaParam{.name = "st",
+                                                .type = SsaType::Ptr(a_st),
+                                                .noalias = true,
+                                                .readonly = true});
+    const SsaValueId p_single =
+        b.AddParam(SsaParam{.name = "is_single", .type = SsaType::Bool(1)});
+    const SsaValueId p_limit =
+        b.AddParam(SsaParam{.name = "limit", .type = SsaType::I64()});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId init = b.ConstBool(use_and);
+    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "ga.chk", z, p_n,
+                          std::array{init}, 1);
+    auto gif = b.BeginIf("gid", p_single, std::array{SsaType::I64()});
+    b.BeginElse(gif, std::array{z});
+    const SsaValueId g =
+        b.EndIf(gif, std::array{b.LoadAt(p_gid, lp.iv, SsaType::I64())})[0];
+    const SsaValueId cnt = b.LoadAt(p_st, g, SsaType::I64());
+    const SsaValueId cmp =
+        b.ICmp(use_and ? SsaCmpPred::kSLe : SsaCmpPred::kSGt, cnt, p_limit);
+    const SsaValueId next =
+        use_and ? b.And(lp.carried[0], cmp) : b.Or(lp.carried[0], cmp);
+    const auto out = b.EndLoop(lp, std::array{next});
+    b.Return(out[0]);
+    return std::move(b).Finish();
+  };
+
+  for (const bool use_and : {false, true}) {
+    LambSsaProgram prog = make_ga_chk(use_and);
+    const auto st = OptimizeLambSsa(prog);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_EQ(st.Value().loop_unswitch, 1U);
+    EXPECT_GE(st.Value().dead_regions_removed, 1U);
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+    bool found_collapsed_if = false;
+    for (const auto& reg : prog.regions) {
+      if (reg.tag == "ga.chk.idem") {
+        found_collapsed_if = true;
+      }
+      if (reg.tag == "gid" && reg.kind == SsaRegionKind::kIf) {
+        for (const SsaInstId iid : reg.insts) {
+          if (prog.insts[iid].op == SsaOp::kRegion) {
+            const auto& child = prog.regions[prog.insts[iid].sub_region];
+            EXPECT_NE(child.kind, SsaRegionKind::kLoopVec);
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(found_collapsed_if);
+
+    if (LambSsaJitEnabled()) {
+      auto mod = CompileLambSsaModule(
+          prog, jit_detail::JitCompileTier::kTierA,
+          use_and ? "e22_idem_and_mod" : "e22_idem_or_mod");
+      ASSERT_TRUE(mod.Valid());
+      using Fn =
+          bool (*)(const int64_t*, const int64_t*, bool, int64_t, int64_t);
+      auto fn = reinterpret_cast<Fn>(
+          mod.Address(use_and ? "e22_idem_and" : "e22_idem_or"));
+      ASSERT_NE(fn, nullptr);
+      const std::vector<int64_t> gids = {1, 2, 0, 1};
+      const std::vector<int64_t> st_ok = {5, 3, 2};
+      const std::vector<int64_t> st_bad0 = {99, 3, 2};
+      const std::vector<int64_t> st_bad1 = {5, 99, 2};
+      // n == 0 never reads st (must return init even on empty/small table).
+      EXPECT_EQ(fn(gids.data(), nullptr, true, 10, 0), use_and);
+      EXPECT_EQ(fn(gids.data(), st_ok.data(), true, 10, 4), use_and);
+      EXPECT_EQ(fn(gids.data(), st_bad0.data(), true, 10, 4), !use_and);
+      EXPECT_EQ(fn(gids.data(), st_bad1.data(), true, 10, 4), use_and);
+      EXPECT_EQ(fn(gids.data(), st_bad1.data(), false, 10, 4), !use_and);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

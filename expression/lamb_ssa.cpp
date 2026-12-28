@@ -2203,6 +2203,31 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   licm(licm, prog.entry_region);
 }
 
+[[nodiscard]] bool IsLoadOp(SsaOp op) noexcept {
+  return op == SsaOp::kLoad || op == SsaOp::kLoadAt || op == SsaOp::kDescLoad ||
+         op == SsaOp::kLoadBit || op == SsaOp::kGather ||
+         op == SsaOp::kMaskedLoad;
+}
+
+[[nodiscard]] bool IsTrappingDivRem(SsaOp op) noexcept {
+  return op == SsaOp::kSDiv || op == SsaOp::kSRem || op == SsaOp::kUDiv ||
+         op == SsaOp::kURem;
+}
+
+[[nodiscard]] SsaValueId AppendSsaInst(LambSsaProgram& prog, SsaRegionId dst_r,
+                                       SsaInst inst,
+                                       std::span<const SsaValueId> ops) {
+  const auto nid = static_cast<SsaValueId>(prog.insts.size());
+  inst.op_begin = static_cast<uint32_t>(prog.operand_pool.size());
+  inst.op_count = static_cast<uint32_t>(ops.size());
+  prog.operand_pool.insert(prog.operand_pool.end(), ops.begin(), ops.end());
+  prog.insts.push_back(inst);
+  if (dst_r != kInvalidSsaRegion) {
+    prog.regions[dst_r].insts.push_back(nid);
+  }
+  return nid;
+}
+
 // Pass 3.5 (E22): Structured dead-region elimination (constant `kIf`
 // flattening, proven-0-trip / dead effect-free loop removal) and bounded
 // structured loop unswitching for provably loop-invariant pure boolean
@@ -2210,7 +2235,8 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
 void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
                                   LambSsaOptStats& stats) {
   constexpr size_t kMaxUnswitchBodyInsts = 48U;
-  constexpr uint32_t kMaxUnswitchPerLoop = 2U;
+  constexpr uint32_t kMaxUnswitchPerLoop = 1U;
+  constexpr uint32_t kMaxUnswitchPerFunction = 2U;
 
   auto is_unswitchable_loop = [](SsaRegionKind k) noexcept {
     return k == SsaRegionKind::kLoopTile || k == SsaRegionKind::kLoopVec ||
@@ -2603,13 +2629,244 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
         return true;
       }
     }
+    // Case C: Loop-invariant idempotent OR/AND reduction on a counted loop
+    // (e.g. after E22 unswitches `gid == nullptr` on `ga.chk`). Guard with
+    // `begin < end` (unsigned, matching codegen `Ult`) so invariant loads
+    // never execute on 0-trip loops, and run the body once instead of leaving
+    // an empty induction-only loop.
+    if (is_counted_loop(lp.kind) && lp.lanes >= 1U && lp.nuw_step &&
+        lp.loop_step == kInvalidSsaValue && lp.loop_begin != kInvalidSsaValue &&
+        lp.loop_end != kInvalidSsaValue && !lp.carried_inits.empty() &&
+        lp.carried_inits.size() == lp.result_types.size()) {
+      const SsaValueId lb = subst.Resolve(lp.loop_begin);
+      const SsaValueId le = subst.Resolve(lp.loop_end);
+      const SsaType iv_ty = prog.insts[lb].type;
+      if (!iv_ty.IsInt() || iv_ty != prog.insts[le].type) return false;
+      const size_t n_car = lp.carried_inits.size();
+      std::vector<SsaValueId> carried_args(n_car, kInvalidSsaValue);
+      std::unordered_map<SsaValueId, size_t> carried_idx;
+      std::unordered_set<SsaValueId> invariant_insts;
+      std::unordered_map<SsaValueId, std::pair<size_t, SsaOp>> chain_of;
+      std::vector<std::optional<SsaOp>> carried_op(n_car);
+      std::vector<SsaInstId> body_clones;
+      std::vector<SsaValueId> yield_ops;
+      bool ok = true;
+      bool saw_reduction = false;
+      bool saw_yield = false;
+
+      std::unordered_set<SsaValueId> loop_defs;
+      for (const SsaInstId iid : lp.insts) loop_defs.insert(iid);
+
+      auto is_chain_op_for = [&](SsaValueId raw_v, SsaOp op,
+                                 size_t* idx_out) -> bool {
+        const SsaValueId v = subst.Resolve(raw_v);
+        if (const auto cit = carried_idx.find(v); cit != carried_idx.end()) {
+          const size_t k = cit->second;
+          if (carried_op[k] && *carried_op[k] != op) return false;
+          *idx_out = k;
+          return true;
+        }
+        if (const auto it = chain_of.find(v); it != chain_of.end()) {
+          if (it->second.second != op) return false;
+          *idx_out = it->second.first;
+          return true;
+        }
+        return false;
+      };
+      auto is_inv = [&](SsaValueId raw_v) -> bool {
+        const SsaValueId v = subst.Resolve(raw_v);
+        return !loop_defs.contains(v) || invariant_insts.contains(v);
+      };
+
+      for (const SsaInstId iid : lp.insts) {
+        const SsaInst& in = prog.insts[iid];
+        if (in.op == SsaOp::kRegionArg) {
+          if (in.aux == 0U) {
+            continue;
+          }
+          if (in.aux - 1U < n_car) {
+            carried_args[in.aux - 1U] = iid;
+            carried_idx[iid] = in.aux - 1U;
+          } else {
+            ok = false;
+            break;
+          }
+          continue;
+        }
+        if (in.op == SsaOp::kYield) {
+          const auto ops = prog.Operands(iid);
+          yield_ops.assign(ops.begin(), ops.end());
+          saw_yield = true;
+          continue;
+        }
+        if (in.op == SsaOp::kRegion || in.op == SsaOp::kBreakIf ||
+            in.op == SsaOp::kErrorBarrier || in.op == SsaOp::kGuardAssume ||
+            in.op == SsaOp::kAllocaScratch || in.op == SsaOp::kCallBc ||
+            in.op == SsaOp::kCallCold || in.op == SsaOp::kCallInternal ||
+            in.op == SsaOp::kReturn || in.HasSideEffect() ||
+            IsTrappingDivRem(in.op) ||
+            (IsLoadOp(in.op) && (in.flags & 1U) != 0U)) {
+          ok = false;
+          break;
+        }
+        const auto ops = prog.Operands(iid);
+        bool all_inv = true;
+        for (const SsaValueId op : ops) {
+          if (!is_inv(op)) {
+            all_inv = false;
+            break;
+          }
+        }
+        if (all_inv) {
+          invariant_insts.insert(iid);
+          body_clones.push_back(iid);
+          continue;
+        }
+        if ((in.op == SsaOp::kOr || in.op == SsaOp::kAnd) && ops.size() == 2U) {
+          size_t k0 = 0;
+          size_t k1 = 0;
+          const bool c0 = is_chain_op_for(ops[0], in.op, &k0);
+          const bool c1 = is_chain_op_for(ops[1], in.op, &k1);
+          const bool i0 = is_inv(ops[0]);
+          const bool i1 = is_inv(ops[1]);
+          if (c0 && i1 && in.type == lp.result_types[k0]) {
+            carried_op[k0] = in.op;
+            chain_of[iid] = {k0, in.op};
+            body_clones.push_back(iid);
+            saw_reduction = true;
+            continue;
+          }
+          if (i0 && c1 && in.type == lp.result_types[k1]) {
+            carried_op[k1] = in.op;
+            chain_of[iid] = {k1, in.op};
+            body_clones.push_back(iid);
+            saw_reduction = true;
+            continue;
+          }
+          if (c0 && c1 && k0 == k1 && in.type == lp.result_types[k0]) {
+            carried_op[k0] = in.op;
+            chain_of[iid] = {k0, in.op};
+            body_clones.push_back(iid);
+            saw_reduction = true;
+            continue;
+          }
+        }
+        ok = false;
+        break;
+      }
+      if (ok && saw_yield && saw_reduction && yield_ops.size() == n_car) {
+        for (size_t k = 0; k < n_car; ++k) {
+          if (carried_args[k] == kInvalidSsaValue) {
+            ok = false;
+            break;
+          }
+          const SsaValueId yv = subst.Resolve(yield_ops[k]);
+          if (yv == carried_args[k]) continue;
+          const auto it = chain_of.find(yv);
+          if (it == chain_of.end() || it->second.first != k) {
+            ok = false;
+            break;
+          }
+        }
+      } else {
+        ok = false;
+      }
+      if (ok) {
+        const std::vector<SsaType> res_types = lp.result_types;
+        const std::string lp_tag = lp.tag;
+        std::vector<SsaValueId> resolved_inits;
+        resolved_inits.reserve(n_car);
+        for (const SsaValueId c : lp.carried_inits) {
+          resolved_inits.push_back(subst.Resolve(c));
+        }
+        const SsaValueId cmp_lt =
+            AppendSsaInst(prog, kInvalidSsaRegion,
+                          SsaInst{.op = SsaOp::kICmp,
+                                  .type = SsaType::Bool(1),
+                                  .cmp_pred = SsaCmpPred::kULt},
+                          std::array{lb, le});
+        const auto then_r = static_cast<SsaRegionId>(prog.regions.size());
+        SsaRegion tr;
+        tr.kind = SsaRegionKind::kIf;
+        tr.parent = parent_r;
+        tr.tag = lp_tag + ".idem";
+        tr.loop_begin = cmp_lt;
+        tr.result_types = res_types;
+        prog.regions.push_back(std::move(tr));
+
+        const auto else_r = static_cast<SsaRegionId>(prog.regions.size());
+        SsaRegion er;
+        er.kind = SsaRegionKind::kBlock;
+        er.parent = parent_r;
+        er.tag = lp_tag + ".idem.empty";
+        er.result_types = res_types;
+        prog.regions.push_back(std::move(er));
+        prog.regions[then_r].else_region = else_r;
+
+        std::unordered_map<SsaValueId, SsaValueId> vmap;
+        for (size_t k = 0; k < n_car; ++k) {
+          vmap[carried_args[k]] = resolved_inits[k];
+        }
+        auto remap_v = [&](SsaValueId v) -> SsaValueId {
+          v = subst.Resolve(v);
+          if (const auto it = vmap.find(v); it != vmap.end()) return it->second;
+          return v;
+        };
+        for (const SsaInstId old_id : body_clones) {
+          SsaInst ni = prog.insts[old_id];
+          const auto ops = prog.Operands(old_id);
+          std::vector<SsaValueId> nops;
+          nops.reserve(ops.size());
+          for (const SsaValueId ov : ops) nops.push_back(remap_v(ov));
+          vmap[old_id] = AppendSsaInst(prog, then_r, ni, nops);
+        }
+        std::vector<SsaValueId> tyields;
+        tyields.reserve(n_car);
+        for (const SsaValueId yv : yield_ops) tyields.push_back(remap_v(yv));
+        (void)AppendSsaInst(
+            prog, then_r, SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+            tyields);
+        (void)AppendSsaInst(
+            prog, else_r, SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+            resolved_inits);
+
+        SsaInst if_inst;
+        if_inst.op = SsaOp::kRegion;
+        if_inst.type = res_types[0];
+        if_inst.sub_region = then_r;
+        const SsaValueId new_if_id =
+            AppendSsaInst(prog, kInvalidSsaRegion, if_inst, {});
+        std::vector<SsaValueId> new_outs{new_if_id};
+        std::vector<SsaInstId> insert_seq{cmp_lt, new_if_id};
+        for (size_t k = 1; k < n_car; ++k) {
+          const SsaValueId rr_id =
+              AppendSsaInst(prog, kInvalidSsaRegion,
+                            SsaInst{.op = SsaOp::kRegionResult,
+                                    .type = res_types[k],
+                                    .aux = static_cast<uint32_t>(k)},
+                            std::array{new_if_id});
+          insert_seq.push_back(rr_id);
+          new_outs.push_back(rr_id);
+        }
+        auto& p_insts = prog.regions[parent_r].insts;
+        p_insts.erase(p_insts.begin() + static_cast<ptrdiff_t>(idx));
+        p_insts.insert(p_insts.begin() + static_cast<ptrdiff_t>(idx),
+                       insert_seq.begin(), insert_seq.end());
+        bind_region_outputs(parent_r, reg_inst_id, new_outs);
+        ++stats.dead_regions_removed;
+        return true;
+      }
+    }
     return false;
   };
+
+  uint32_t fn_unswitch_budget = kMaxUnswitchPerFunction;
 
   auto try_unswitch_loop = [&](SsaRegionId parent_r, size_t idx,
                                SsaInstId reg_inst_id, SsaRegionId loop_r,
                                uint32_t* budget) -> bool {
-    if (*budget == 0U || !is_unswitchable_loop(prog.regions[loop_r].kind)) {
+    if (fn_unswitch_budget == 0U || *budget == 0U ||
+        !is_unswitchable_loop(prog.regions[loop_r].kind)) {
       return false;
     }
     bool has_alloca = false;
@@ -2743,6 +3000,7 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
                    insert_seq.begin(), insert_seq.end());
     bind_region_outputs(parent_r, reg_inst_id, new_outs);
     --(*budget);
+    --fn_unswitch_budget;
     ++stats.loop_unswitch;
     return true;
   };
@@ -2866,22 +3124,11 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
          op == SsaOp::kMaskedStore || op == SsaOp::kCompressStore;
 }
 
-[[nodiscard]] bool IsLoadOp(SsaOp op) noexcept {
-  return op == SsaOp::kLoad || op == SsaOp::kLoadAt || op == SsaOp::kDescLoad ||
-         op == SsaOp::kLoadBit || op == SsaOp::kGather ||
-         op == SsaOp::kMaskedLoad;
-}
-
 [[nodiscard]] bool IsRaisingOp(const SsaInst& inst) noexcept {
   return inst.check_mode == SsaCheckMode::kCheckedOvf ||
          inst.op == SsaOp::kSDiv || inst.op == SsaOp::kSRem ||
          inst.op == SsaOp::kUDiv || inst.op == SsaOp::kURem ||
          inst.op == SsaOp::kErrorAccum || inst.op == SsaOp::kErrorBarrier;
-}
-
-[[nodiscard]] bool IsTrappingDivRem(SsaOp op) noexcept {
-  return op == SsaOp::kSDiv || op == SsaOp::kSRem || op == SsaOp::kUDiv ||
-         op == SsaOp::kURem;
 }
 
 [[nodiscard]] uint8_t ChooseAmacRingSize(size_t bytes_per_slot,
@@ -2907,20 +3154,6 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
 [[nodiscard]] SsaType ScratchElemType(SsaType ty) noexcept {
   if (ty.kind == SsaScalarKind::kBool) return SsaType::U8();
   return ty.Scalar();
-}
-
-[[nodiscard]] SsaValueId AppendSsaInst(LambSsaProgram& prog, SsaRegionId dst_r,
-                                       SsaInst inst,
-                                       std::span<const SsaValueId> ops) {
-  const auto nid = static_cast<SsaValueId>(prog.insts.size());
-  inst.op_begin = static_cast<uint32_t>(prog.operand_pool.size());
-  inst.op_count = static_cast<uint32_t>(ops.size());
-  prog.operand_pool.insert(prog.operand_pool.end(), ops.begin(), ops.end());
-  prog.insts.push_back(inst);
-  if (dst_r != kInvalidSsaRegion) {
-    prog.regions[dst_r].insts.push_back(nid);
-  }
-  return nid;
 }
 
 constexpr size_t kMaxAmacScratchBytesPerFunction = 2048U;
