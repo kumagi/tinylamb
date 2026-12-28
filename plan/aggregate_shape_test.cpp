@@ -1095,6 +1095,165 @@ TEST_F(AggregateShapeTest, ScalarStatsDistinguishEmptyAnalyzeFromEmptyInput) {
   }
 }
 
+// One nullable INT64 column whose non-null values are 10, 11, ... with the
+// given frequencies, analyzed exactly and then changed by `added` / `deleted`
+// rows.
+TableStatistics KeyStatsAfterDml(const Schema& schema,
+                                 const std::vector<size_t>& counts,
+                                 size_t nulls, uint64_t added,
+                                 uint64_t deleted) {
+  std::vector<ValueFrequency> mcv;
+  size_t nn = 0;
+  for (size_t i = 0; i < counts.size(); ++i) {
+    mcv.push_back({Value(static_cast<int64_t>(10 + i)), counts[i], false});
+    nn += counts[i];
+  }
+  const std::vector<ValueFrequency> low{mcv.front()};
+  const std::vector<ValueFrequency> high{mcv.back()};
+  const auto linf = static_cast<double>(std::ranges::max(counts));
+  TableStatistics stats(schema);
+  stats.Assign(nn + nulls, {ColumnStats::FromRawParts(
+                               ValueType::kInt64, nn, nulls, counts.size(), {},
+                               low, high, std::move(mcv), 0.0, 0.0, linf, 8.0,
+                               0, /*norms_exact_upper=*/true, true)});
+  stats.SetModificationCount(added + deleted);
+  stats.SetDeletedModificationCount(deleted);
+  return stats;
+}
+
+TEST_F(AggregateShapeTest, GroupedEstimatesUseLiveRowsAfterDml) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  Table table(schema, 1);
+  const auto grouped = [&](const TableStatistics& stats, AggregationType type,
+                           BinaryOperation op, int64_t bound) {
+    return HashAggregatePlan(
+        std::make_shared<FullScanPlan>(table, stats),
+        AggregatePayload{
+            .group_keys = {{"k", K()}},
+            .aggregates = {{"n", AggregateExpressionExp(type, K())}},
+            .having = BinaryExpressionExp(ColumnValueExp("n"), op,
+                                          ConstantValueExp(Value(bound))),
+            .estimated_groups = 10.0});
+  };
+  constexpr auto kLess = BinaryOperation::kLessThan;
+  constexpr auto kGreater = BinaryOperation::kGreaterThan;
+
+  // Ten keys, 4 -> 80 rows each.
+  const auto grown =
+      KeyStatsAfterDml(schema, std::vector<size_t>(10, 4), 0, 760, 0);
+  // Ten keys, 200 -> 10 rows each.
+  const auto shrunk =
+      KeyStatsAfterDml(schema, std::vector<size_t>(10, 200), 0, 0, 1900);
+
+  EXPECT_GE(
+      grouped(grown, AggregationType::kCount, kGreater, 50).EmitRowCount(), 9U);
+  EXPECT_LE(grouped(grown, AggregationType::kCount, kLess, 50).EmitRowCount(),
+            1U);
+  EXPECT_GE(grouped(grown, AggregationType::kSum, kGreater, 600).EmitRowCount(),
+            9U);
+  EXPECT_GE(grouped(shrunk, AggregationType::kSum, kLess, 1000).EmitRowCount(),
+            9U);
+  EXPECT_LE(
+      grouped(shrunk, AggregationType::kSum, kGreater, 1000).EmitRowCount(),
+      1U);
+  EXPECT_GE(grouped(shrunk, AggregationType::kCount, kLess, 50).EmitRowCount(),
+            9U);
+}
+
+TEST_F(AggregateShapeTest, GroupSizeSkewScalesWithLiveRows) {
+  // k = 10 holds 110 of 200 rows; every other key and the NULL group hold 10.
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  Table table(schema, 1);
+  std::vector<size_t> counts(9, 10);
+  counts.front() = 110;
+  const auto fraction_above = [&](uint64_t added, uint64_t deleted,
+                                  double bound) {
+    const HashAggregatePlan agg(
+        std::make_shared<FullScanPlan>(
+            table, KeyStatsAfterDml(schema, counts, 10, added, deleted)),
+        AggregatePayload{.group_keys = {{"k", K()}},
+                         .aggregates = {CountStar()},
+                         .estimated_groups = 10.0});
+    const ColumnStats& n = agg.GetStats().Column(1);
+    return n.EstimateRange(Value(static_cast<int64_t>(bound)), false,
+                           std::nullopt, false) /
+           static_cast<double>(n.NonNullCount());
+  };
+
+  const double base = fraction_above(0, 0, 40);
+
+  EXPECT_GT(base, 0.05);
+  // Ten groups quantize the histogram, so allow one group of rounding.
+  EXPECT_NEAR(fraction_above(3800, 0, 800), base, 0.11);
+  EXPECT_NEAR(fraction_above(0, 100, 20), base, 0.11);
+}
+
+TEST_F(AggregateShapeTest, AggregateBoundsAndMeansStayInLiveRowUnits) {
+  // 100 distinct keys, 20% NULL: 1000 analyzed rows and every DML direction.
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  Table table(schema, 1);
+  const auto number = [](const ValueFrequency& vf) {
+    return vf.value.type == ValueType::kDouble
+               ? vf.value.value.double_value
+               : static_cast<double>(vf.value.value.int_value);
+  };
+  for (const auto& [added, deleted] :
+       std::vector<std::pair<uint64_t, uint64_t>>{
+           {0, 0}, {19000, 0}, {0, 950}, {0, 999}, {0, 1000}, {500, 500}}) {
+    SCOPED_TRACE("added=" + std::to_string(added) +
+                 " deleted=" + std::to_string(deleted));
+    const TableStatistics stats = KeyStatsAfterDml(
+        schema, std::vector<size_t>(100, 8), 200, added, deleted);
+    const auto live = static_cast<double>(stats.LiveRows());
+    const auto scan = std::make_shared<FullScanPlan>(table, stats);
+    const std::vector<NamedExpression> targets{
+        {"n", AggregateExpressionExp(AggregationType::kCount, K())},
+        {"s", AggregateExpressionExp(AggregationType::kSum, K())},
+        {"a", AggregateExpressionExp(AggregationType::kAvg, K())},
+        {"lo", AggregateExpressionExp(AggregationType::kMin, K())},
+        {"hi", AggregateExpressionExp(AggregationType::kMax, K())},
+        {"d", std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                    K(), /*distinct=*/true)}};
+
+    const AggregationPlan scalar(scan, targets);
+    const HashAggregatePlan grouped(scan,
+                                    AggregatePayload{.group_keys = {{"k", K()}},
+                                                     .aggregates = targets,
+                                                     .estimated_groups = 5.0});
+
+    const auto point = [&](size_t i) {
+      const auto& mcv = scalar.GetStats().Column(i).MostCommonValues();
+      return mcv.empty() ? -1.0 : number(mcv.front());
+    };
+    EXPECT_NEAR(point(0), live * 0.8, 0.5);
+    EXPECT_NEAR(point(1), std::max(1.0, live * 0.8) * 59.5, 1.0);
+    EXPECT_NEAR(point(2), 59.5, 0.01);
+    EXPECT_LE(point(5), std::max(1.0, live * 0.8));
+    EXPECT_LE(point(5), 100.0);
+    for (size_t i = 0; i < targets.size(); ++i) {
+      SCOPED_TRACE(targets[i].name);
+      const ColumnStats& c = grouped.GetStats().Column(1 + i);
+      ASSERT_TRUE(c.IsMeasured());
+      ASSERT_FALSE(c.LowestValues().empty());
+      ASSERT_FALSE(c.HighestValues().empty());
+      const double lo = number(c.LowestValues().front());
+      const double hi = number(c.HighestValues().back());
+      EXPECT_TRUE(std::isfinite(lo) && std::isfinite(hi));
+      EXPECT_LE(lo, hi);
+    }
+    // The expected group size sits inside the derived COUNT and SUM ranges.
+    const double groups = std::min(5.0, live);
+    const double mean = live * 0.8 / groups;
+    const auto covers = [&](size_t i, double v) {
+      const ColumnStats& c = grouped.GetStats().Column(i);
+      EXPECT_LE(number(c.LowestValues().front()), std::ceil(v));
+      EXPECT_GE(number(c.HighestValues().back()), std::floor(v));
+    };
+    covers(1, mean);
+    covers(2, std::max(1.0, mean) * 59.5);
+  }
+}
+
 TEST_F(AggregateShapeTest, TheGroupedEstimateIsTheDistinctKeyCount) {
   // A grouped node's row count is the number of groups, not the number of input
   // rows: the parent operators above it cost against the group count. A real
