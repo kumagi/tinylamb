@@ -3903,5 +3903,96 @@ TEST(LambSsaTest, P15EmitsDurableL25AmacAndMbufLoopMetadata) {
   EXPECT_EQ(manual_ll.find("!\"tinylamb.l25.amac\""), std::string::npos);
 }
 
+TEST(LambSsaTest, E7aConstSliceValidationAndHelperShift) {
+  constexpr std::string_view kText = "constant_slice_helper_shift_payload";
+  std::vector<uint8_t> raw(sizeof(int64_t) + kText.size(), 0U);
+  const auto len = static_cast<int64_t>(kText.size());
+  std::memcpy(raw.data(), &len, sizeof(len));
+  std::memcpy(raw.data() + sizeof(len), kText.data(), kText.size());
+  const std::array<uint8_t, 4> pfx{
+      static_cast<uint8_t>(kText[0]), static_cast<uint8_t>(kText[1]),
+      static_cast<uint8_t>(kText[2]), static_cast<uint8_t>(kText[3])};
+
+  LambSsaBuilder hb("slice_helper", SsaType::Ptr());
+  const uint8_t h_dom = hb.AddAliasDomain("in", /*readonly=*/true);
+  const uint32_t str_tid = hb.AddConstTableBytes("h.str", raw, h_dom);
+  const uint32_t sl_tid =
+      hb.AddConstSlice("h.slice", str_tid, sizeof(int64_t),
+                       static_cast<uint32_t>(kText.size()), pfx, h_dom);
+  hb.Return(hb.ConstTablePtr(sl_tid, h_dom));
+  LambSsaProgram helper = std::move(hb).Finish();
+  ASSERT_TRUE(VerifyLambSsa(helper).ok());
+
+  LambSsaBuilder parent("slice_parent", SsaType::Ptr());
+  const uint8_t p_dom = parent.AddAliasDomain("in", /*readonly=*/true);
+  (void)parent.AddConstTable64("pad", {1, 2}, p_dom);
+  const uint32_t hid = parent.AddHelper(std::move(helper));
+  parent.Return(parent.CallInternal(hid, {}, SsaType::Ptr(p_dom)));
+  LambSsaProgram prog = std::move(parent).Finish();
+  ASSERT_TRUE(VerifyLambSsa(prog).ok());
+  ASSERT_EQ(prog.const_tables.size(), 3U);
+  EXPECT_EQ(prog.const_tables[2].slice_target, 1U);
+
+  // Reject out-of-bounds target/offset/length, inline-length payloads, and
+  // un-hoisted helper slice_target referencing parent const_tables.
+  LambSsaBuilder bad("bad_slice", SsaType::Ptr());
+  const uint8_t b_dom = bad.AddAliasDomain("in", /*readonly=*/true);
+  const uint32_t b_str = bad.AddConstTableBytes("b.str", raw, b_dom);
+  (void)bad.AddConstSlice("b.short", b_str, sizeof(int64_t), 12U, pfx, b_dom);
+  bad.Return(bad.ConstNullPtr());
+  EXPECT_FALSE(VerifyLambSsa(std::move(bad).Finish()).ok());
+
+  LambSsaBuilder bad_off("bad_off", SsaType::Ptr());
+  const uint8_t bo_dom = bad_off.AddAliasDomain("in", /*readonly=*/true);
+  const uint32_t bo_str = bad_off.AddConstTableBytes("bo.str", raw, bo_dom);
+  (void)bad_off.AddConstSlice("bo.sl", bo_str,
+                              static_cast<uint32_t>(raw.size()),
+                              static_cast<uint32_t>(kText.size()), pfx, bo_dom);
+  bad_off.Return(bad_off.ConstNullPtr());
+  EXPECT_FALSE(VerifyLambSsa(std::move(bad_off).Finish()).ok());
+
+  LambSsaBuilder bad_len("bad_len", SsaType::Ptr());
+  const uint8_t bl_dom = bad_len.AddAliasDomain("in", /*readonly=*/true);
+  const uint32_t bl_str = bad_len.AddConstTableBytes("bl.str", raw, bl_dom);
+  (void)bad_len.AddConstSlice("bl.sl", bl_str, sizeof(int64_t),
+                              static_cast<uint32_t>(kText.size() + 1U), pfx,
+                              bl_dom);
+  bad_len.Return(bad_len.ConstNullPtr());
+  EXPECT_FALSE(VerifyLambSsa(std::move(bad_len).Finish()).ok());
+
+  LambSsaBuilder unhoisted_h("uh", SsaType::Ptr());
+  const uint8_t uh_dom = unhoisted_h.AddAliasDomain("in", /*readonly=*/true);
+  const uint32_t uh_sl = unhoisted_h.AddConstSlice(
+      "uh.sl", 0U, sizeof(int64_t), static_cast<uint32_t>(kText.size()), pfx,
+      uh_dom);
+  unhoisted_h.Return(unhoisted_h.ConstTablePtr(uh_sl, uh_dom));
+  LambSsaBuilder unhoisted_p("up", SsaType::Ptr());
+  const uint8_t up_dom = unhoisted_p.AddAliasDomain("in", /*readonly=*/true);
+  (void)unhoisted_p.AddConstTableBytes("up.str", raw, up_dom);
+  unhoisted_p.Program().helpers.push_back(std::move(unhoisted_h).Finish());
+  unhoisted_p.Program().helpers[0].is_internal = true;
+  unhoisted_p.Return(unhoisted_p.CallInternal(0U, {}, SsaType::Ptr(up_dom)));
+  EXPECT_FALSE(VerifyLambSsa(std::move(unhoisted_p).Finish()).ok());
+
+  // Cross-domain Select clears alias_set; same-domain Select preserves it.
+  LambSsaBuilder sel_b("sel_alias", SsaType::Ptr());
+  const uint8_t sa_in = sel_b.AddAliasDomain("in", /*readonly=*/true);
+  const uint8_t sa_ar = sel_b.AddAliasDomain("arena", /*readonly=*/false);
+  const SsaValueId sc =
+      sel_b.AddParam(SsaParam{.name = "c", .type = SsaType::Bool()});
+  const SsaValueId p_in =
+      sel_b.AddParam(SsaParam{.name = "pi", .type = SsaType::Ptr(sa_in)});
+  const SsaValueId p_in2 =
+      sel_b.AddParam(SsaParam{.name = "pi2", .type = SsaType::Ptr(sa_in)});
+  const SsaValueId p_ar =
+      sel_b.AddParam(SsaParam{.name = "pa", .type = SsaType::Ptr(sa_ar)});
+  const SsaValueId same_sel = sel_b.Select(sc, p_in, p_in2);
+  const SsaValueId mix_sel = sel_b.Select(sc, p_in, p_ar);
+  EXPECT_EQ(sel_b.Program().insts[same_sel].type.alias_set, sa_in);
+  EXPECT_EQ(sel_b.Program().insts[mix_sel].type.alias_set, 0U);
+  sel_b.Return(mix_sel);
+  EXPECT_TRUE(VerifyLambSsa(std::move(sel_b).Finish()).ok());
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -527,6 +527,11 @@ struct SsaConstTable {
   std::vector<uint64_t> words64{};
   std::vector<uint8_t> bytes{};
   std::vector<double> doubles{};
+  // Non-sentinel => 16B constant `StringSlice` `{i32 slice_len, [4 x i8] bytes,
+  // ptr @const_tables[slice_target] + slice_offset}`.
+  uint32_t slice_target{UINT32_MAX};
+  uint32_t slice_offset{0};
+  uint32_t slice_len{0};
   uint8_t alias_set{0};
   bool is_mutable{false};
   bool operator==(const SsaConstTable&) const = default;
@@ -608,6 +613,12 @@ class LambSsaBuilder {
                               uint8_t alias_set = 0);
   uint32_t AddConstTableF64(std::string name, std::vector<double> doubles,
                             uint8_t alias_set = 0);
+  // Registers a 16B constant `StringSlice` pointing at `target_table_idx +
+  // byte_offset` (payload length > StringSlice::kInlineLimit).
+  uint32_t AddConstSlice(std::string name, uint32_t target_table_idx,
+                         uint32_t byte_offset, uint32_t len,
+                         std::span<const uint8_t> prefix4,
+                         uint8_t alias_set = 0);
 
   // Registers an internal helper function inside this module.
   uint32_t AddHelper(LambSsaProgram helper);

@@ -210,7 +210,23 @@ class LambSsaEmitter {
     for (const SsaConstTable& ct : prog.const_tables) {
       llvm::Constant* init = nullptr;
       uint32_t align = 4U;
-      if (!ct.bytes.empty()) {
+      if (ct.slice_target != UINT32_MAX) {
+        static_assert(sizeof(StringSlice) == 16 &&
+                      offsetof(StringSlice, length) == 0 &&
+                      offsetof(StringSlice, prefix) == 4 &&
+                      offsetof(StringSlice, tail) == 8);
+        if (ct.slice_target >= const_table_gvs.size() ||
+            ct.bytes.size() != 4U) {
+          return nullptr;
+        }
+        llvm::Constant* ptr_expr = llvm::ConstantExpr::getInBoundsGetElementPtr(
+            u.b.getInt8Ty(), const_table_gvs[ct.slice_target],
+            u.I64(ct.slice_offset));
+        llvm::Constant* pfx_c = llvm::ConstantDataArray::get(*u.ctx, ct.bytes);
+        init = llvm::ConstantStruct::getAnon(
+            *u.ctx, {u.I32(ct.slice_len), pfx_c, ptr_expr});
+        align = 8U;
+      } else if (!ct.bytes.empty()) {
         init = llvm::ConstantDataArray::get(*u.ctx, ct.bytes);
         align = 8U;
       } else if (!ct.doubles.empty()) {

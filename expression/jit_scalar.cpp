@@ -1216,9 +1216,10 @@ struct SsaExprEnv {
         b.Gep(slot, b.ConstI64(offsetof(StringSlice, prefix)), 1);
     const SsaValueId tail =
         b.Gep(slot, b.ConstI64(offsetof(StringSlice, tail)), 1);
+    const uint8_t slot_alias = b.Program().insts[slot].type.alias_set;
     const SsaValueId data = Sel(
         b.ICmp(SsaCmpPred::kULe, len, b.ConstI64(StringSlice::kInlineLimit)),
-        pfx, b.Load(tail, SsaType::Ptr(in_alias)));
+        pfx, b.Load(tail, SsaType::Ptr(slot_alias)));
     return {len, data};
   }
 
@@ -3402,31 +3403,64 @@ struct SsaExprEnv {
                             8);
             value = {body, bfalse, false, true};
             if (!meta.empty() && meta[id].NeedsSliceDesc()) {
-              const SsaValueId active = call_active(value.is_null, failed);
-              mark_arena_dirty(active);
-              const uint32_t ls_sp =
-                  GetCallSpec("TinylambLiteralSlice",
-                              SsaExternalCallSpec{
-                                  .name = "TinylambLiteralSlice",
-                                  .ret_type = SsaType::Ptr(arena_alias),
-                                  .arg_types = {SsaType::Ptr(), SsaType::Ptr()},
-                                  .preserve_most = true,
-                                  .no_sync_no_free = false,
-                                  .readonly_args = {1},
-                                  .mem_mode = 5U,
-                                  .nocapture_args = {0},
-                                  .noalias_outputs = true,
-                              });
-              const SsaValueId slice = EmitIfElse1(
-                  b, active, "literal_slice", SsaType::Ptr(arena_alias),
-                  [&] {
-                    const std::array<SsaValueId, 2> args{arena_val, value.bits};
-                    return b.CallCold(ls_sp, args);
-                  },
-                  [&] { return NullPtr(arena_alias); });
-              const SsaValueId absent = b.IsNullPtr(slice);
-              note_runtime_failure(Band(active, absent));
-              value = {slice, absent, false, true};
+              bool emitted_const_slice = false;
+              if (is_imm && id < a.imm_str_globals.size() &&
+                  a.imm_str_globals[id] != kInvalidSsaValue) {
+                const std::string_view text = program.ImmText(inst);
+                if (text.size() <= StringSlice::kInlineLimit) {
+                  const StringSlice s = StringSlice::MakeInline(text);
+                  std::vector<uint8_t> raw(sizeof(s), 0U);
+                  std::memcpy(raw.data(), &s, sizeof(s));
+                  const uint32_t tid = b.AddConstTableBytes(
+                      "lamb.imm.slice", std::move(raw), in_alias);
+                  value = {b.ConstTablePtr(tid, in_alias), bfalse, false, true};
+                  emitted_const_slice = true;
+                } else if (text.size() <= UINT32_MAX) {
+                  const auto& ginst = b.Program().insts[a.imm_str_globals[id]];
+                  if (ginst.op == SsaOp::kConstTablePtr) {
+                    const std::array<uint8_t, 4> pfx{
+                        static_cast<uint8_t>(text[0]),
+                        static_cast<uint8_t>(text[1]),
+                        static_cast<uint8_t>(text[2]),
+                        static_cast<uint8_t>(text[3])};
+                    const uint32_t tid = b.AddConstSlice(
+                        "lamb.imm.slice", ginst.aux,
+                        static_cast<uint32_t>(sizeof(int64_t)),
+                        static_cast<uint32_t>(text.size()), pfx, in_alias);
+                    value = {b.ConstTablePtr(tid, in_alias), bfalse, false,
+                             true};
+                    emitted_const_slice = true;
+                  }
+                }
+              }
+              if (!emitted_const_slice) {
+                const SsaValueId active = call_active(value.is_null, failed);
+                mark_arena_dirty(active);
+                const uint32_t ls_sp = GetCallSpec(
+                    "TinylambLiteralSlice",
+                    SsaExternalCallSpec{
+                        .name = "TinylambLiteralSlice",
+                        .ret_type = SsaType::Ptr(arena_alias),
+                        .arg_types = {SsaType::Ptr(), SsaType::Ptr()},
+                        .preserve_most = true,
+                        .no_sync_no_free = false,
+                        .readonly_args = {1},
+                        .mem_mode = 5U,
+                        .nocapture_args = {0},
+                        .noalias_outputs = true,
+                    });
+                const SsaValueId slice = EmitIfElse1(
+                    b, active, "literal_slice", SsaType::Ptr(arena_alias),
+                    [&] {
+                      const std::array<SsaValueId, 2> args{arena_val,
+                                                           value.bits};
+                      return b.CallCold(ls_sp, args);
+                    },
+                    [&] { return NullPtr(arena_alias); });
+                const SsaValueId absent = b.IsNullPtr(slice);
+                note_runtime_failure(Band(active, absent));
+                value = {slice, absent, false, true};
+              }
             }
             break;
           }

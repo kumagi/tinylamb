@@ -30295,4 +30295,341 @@ TEST(JitTest, GroupedAggSoaTinyNdvLanePrivateAndExactParity) {
   }
 }
 
+TEST(JitTest, E7aConstImmSliceNoLiteralSliceCall) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  auto make_imm_str = [](std::string_view sv, std::vector<int64_t>& words,
+                         uint32_t& off) {
+    off = static_cast<uint32_t>(words.size());
+    const size_t nwords = (sv.size() + sizeof(int64_t) - 1U) / sizeof(int64_t);
+    words.resize(words.size() + nwords, 0);
+    if (!sv.empty()) {
+      std::memcpy(words.data() + off, sv.data(), sv.size());
+    }
+    return static_cast<uint32_t>(sv.size());
+  };
+  auto slice_to_sv = [](int64_t word) {
+    const auto* s = std::bit_cast<const StringSlice*>(word);
+    return s != nullptr ? s->View() : std::string_view{};
+  };
+
+  // CASE WHEN x = 1 THEN 'foo' WHEN x = 2 THEN 'bar' ELSE 'baz' END
+  std::vector<int64_t> words1 = {1, 2};
+  uint32_t o_foo = 0, o_bar = 0, o_baz = 0;
+  const uint32_t l_foo = make_imm_str("foo", words1, o_foo);
+  const uint32_t l_bar = make_imm_str("bar", words1, o_bar);
+  const uint32_t l_baz = make_imm_str("baz", words1, o_baz);
+  const LambScalar case_inline({{kInput, 0, 0, {}, VT::kInt64},
+                                {kImm, 0, 0, {}, VT::kInt64},
+                                {kBinary, 0, 1, Op::kEquals, VT::kInt64},
+                                {kImm, o_foo, l_foo, {}, VT::kVarChar},
+                                {kImm, 1, 0, {}, VT::kInt64},
+                                {kBinary, 0, 4, Op::kEquals, VT::kInt64},
+                                {kImm, o_bar, l_bar, {}, VT::kVarChar},
+                                {kImm, o_baz, l_baz, {}, VT::kVarChar},
+                                {kSelect, 5, 0, {}, VT::kVarChar},
+                                {kSelect, 2, 2, {}, VT::kVarChar}},
+                               {}, {}, {6, 7, 3, 8}, words1);
+
+  // >12B pointer-backed constant kImm literals exercising AddConstSlice.
+  std::vector<int64_t> words2 = {1};
+  uint32_t o_long1 = 0, o_long2 = 0;
+  constexpr std::string_view kLong1 = "constant_slice_long_branch_alpha_01";
+  constexpr std::string_view kLong2 = "constant_slice_long_branch_beta__02";
+  const uint32_t l_long1 = make_imm_str(kLong1, words2, o_long1);
+  const uint32_t l_long2 = make_imm_str(kLong2, words2, o_long2);
+  const LambScalar case_long({{kInput, 0, 0, {}, VT::kInt64},
+                              {kImm, 0, 0, {}, VT::kInt64},
+                              {kBinary, 0, 1, Op::kEquals, VT::kInt64},
+                              {kImm, o_long1, l_long1, {}, VT::kVarChar},
+                              {kImm, o_long2, l_long2, {}, VT::kVarChar},
+                              {kSelect, 2, 0, {}, VT::kVarChar}},
+                             {}, {}, {3, 4}, words2);
+
+  // Non-escaping CASE ... = 'foo' (reuse==true path): zero LiteralSlice and
+  // zero FinishLane calls.
+  std::vector<int64_t> words3 = words1;
+  uint32_t o_eq = 0;
+  const uint32_t l_eq = make_imm_str("foo", words3, o_eq);
+  const LambScalar case_cmp({{kInput, 0, 0, {}, VT::kInt64},
+                             {kImm, 0, 0, {}, VT::kInt64},
+                             {kBinary, 0, 1, Op::kEquals, VT::kInt64},
+                             {kImm, o_foo, l_foo, {}, VT::kVarChar},
+                             {kImm, o_bar, l_bar, {}, VT::kVarChar},
+                             {kSelect, 2, 0, {}, VT::kVarChar},
+                             {kImm, o_eq, l_eq, {}, VT::kVarChar},
+                             {kBinary, 5, 6, Op::kEquals, VT::kInt64}},
+                            {}, {}, {3, 4}, words3);
+
+  // COALESCE(input_varchar, 'fallback') mixing StringSlice* input and kImm.
+  std::vector<int64_t> words4;
+  uint32_t o_fb = 0;
+  const uint32_t l_fb = make_imm_str("fallback", words4, o_fb);
+  const LambScalar coalesce_imm({{kInput, 0, 0, {}, VT::kVarChar},
+                                 {kImm, o_fb, l_fb, {}, VT::kVarChar},
+                                 {kCoalesce, 0, 1, {}, VT::kVarChar}},
+                                {}, {}, {}, words4);
+
+  for (const auto* p : {&case_inline, &case_long, &case_cmp, &coalesce_imm}) {
+    ASSERT_TRUE(p->Valid());
+  }
+
+  const std::vector<int64_t> xs = {1, 2, 3, 1, 0, 2, 99, 1};
+  const uint64_t x_null = 0b00010000ULL;
+  const std::array<StringSlice, 8> s_in{
+      StringSlice::MakeInline("row0"), StringSlice::MakeInline("row1"),
+      StringSlice::MakeInline("row2"), StringSlice::MakeInline("row3"),
+      StringSlice::MakeInline("row4"), StringSlice::MakeInline("row5"),
+      StringSlice::MakeInline("row6"), StringSlice::MakeInline("row7")};
+  const uint64_t s_null = 0b01001010ULL;
+
+  auto run_str = [&](const LambScalar& p, bool is_str_in, Tier tier,
+                     std::vector<std::string>* out, std::vector<uint64_t>* nf,
+                     bool check_no_lit_slice) {
+    IrDumpCapture dump;
+    const ScopedTier scoped(tier);
+    auto k = JitInt64Kernels::CompileStage(p);
+    ASSERT_TRUE(k);
+    ASSERT_TRUE(WarmStage(k));
+    if (check_no_lit_slice) {
+      for (const char* suf : {".pre.ll", ".ll"}) {
+        for (const auto& ir : dump.ReadMatching("tinylamb_scalar_stage", suf)) {
+          EXPECT_EQ(ir.find("@TinylambLiteralSlice("), std::string::npos) << ir;
+          if (&p == &case_cmp) {
+            EXPECT_EQ(ir.find("@TinylambFinishLane("), std::string::npos) << ir;
+          }
+        }
+      }
+    }
+    std::vector<int64_t> vals(xs.size(), 0);
+    nf->assign(1, 0);
+    LambStageArena arena;
+    const LambScalar::Input in = is_str_in
+                                     ? LambScalar::Input{s_in.data(), &s_null}
+                                     : LambScalar::Input{xs.data(), &x_null};
+    ASSERT_EQ(k->RunStage(&in, nullptr, nullptr, xs.size(), vals.data(),
+                          nf->data(), nullptr, nullptr, nullptr, &arena),
+              xs.size());
+    out->clear();
+    for (size_t i = 0; i < xs.size(); ++i) {
+      if ((((*nf)[0] >> i) & 1ULL) != 0ULL) {
+        out->emplace_back("<NULL>");
+      } else {
+        out->emplace_back(slice_to_sv(vals[i]));
+      }
+    }
+  };
+
+  for (const auto& [p, is_str, expected] : std::vector<
+           std::tuple<const LambScalar*, bool, std::vector<std::string>>>{
+           {&case_inline,
+            false,
+            {"foo", "bar", "baz", "foo", "baz", "bar", "baz", "foo"}},
+           {&case_long,
+            false,
+            {std::string(kLong1), std::string(kLong2), std::string(kLong2),
+             std::string(kLong1), std::string(kLong2), std::string(kLong2),
+             std::string(kLong2), std::string(kLong1)}},
+           {&coalesce_imm,
+            true,
+            {"row0", "fallback", "row2", "fallback", "row4", "row5", "fallback",
+             "row7"}},
+       }) {
+    std::vector<std::string> out_b, out_d;
+    std::vector<uint64_t> nf_b, nf_d;
+    run_str(*p, is_str, Tier::kTierB, &out_b, &nf_b, true);
+    run_str(*p, is_str, Tier::kTierD, &out_d, &nf_d, true);
+    EXPECT_EQ(out_b, expected);
+    EXPECT_EQ(out_d, expected);
+    EXPECT_EQ(nf_b, nf_d);
+
+    std::vector<int64_t> c0_vals(xs.size(), 0);
+    std::vector<uint64_t> c0_nf(1, 0);
+    LambStageArena c0_arena;
+    const LambScalar::Input in = is_str
+                                     ? LambScalar::Input{s_in.data(), &s_null}
+                                     : LambScalar::Input{xs.data(), &x_null};
+    const LambScalar::Output c0_out{&in, nullptr, c0_vals.data(), c0_nf.data()};
+    const LambScalar* ps[] = {p};
+    ASSERT_EQ(RunStageTierC0(ps, nullptr, {&c0_out, 1}, nullptr, 0, xs.size(),
+                             nullptr, nullptr, nullptr, &c0_arena),
+              xs.size());
+    std::vector<std::string> out_c0;
+    for (size_t i = 0; i < xs.size(); ++i) {
+      out_c0.emplace_back(((c0_nf[0] >> i) & 1ULL) != 0ULL
+                              ? std::string("<NULL>")
+                              : std::string(slice_to_sv(c0_vals[i])));
+    }
+    EXPECT_EQ(out_c0, expected);
+  }
+
+  auto run_cmp = [&](Tier tier, std::vector<int64_t>* vals_out) {
+    IrDumpCapture dump;
+    const ScopedTier scoped(tier);
+    auto k = JitInt64Kernels::CompileStage(case_cmp);
+    ASSERT_TRUE(k);
+    ASSERT_TRUE(WarmStage(k));
+    for (const char* suf : {".pre.ll", ".ll"}) {
+      for (const auto& ir : dump.ReadMatching("tinylamb_scalar_stage", suf)) {
+        EXPECT_EQ(ir.find("@TinylambLiteralSlice("), std::string::npos) << ir;
+        EXPECT_EQ(ir.find("@TinylambFinishLane("), std::string::npos) << ir;
+      }
+    }
+    vals_out->assign(xs.size(), 0);
+    uint64_t nf = 9;
+    LambStageArena arena;
+    const LambScalar::Input in{xs.data(), &x_null};
+    ASSERT_EQ(k->RunStage(&in, nullptr, nullptr, xs.size(), vals_out->data(),
+                          &nf, nullptr, nullptr, nullptr, &arena),
+              xs.size());
+    EXPECT_EQ(nf, 0ULL);
+  };
+  const std::vector<int64_t> exp_cmp = {1, 0, 0, 1, 0, 0, 0, 1};
+  std::vector<int64_t> cmp_b, cmp_d;
+  run_cmp(Tier::kTierB, &cmp_b);
+  run_cmp(Tier::kTierD, &cmp_d);
+  EXPECT_EQ(cmp_b, exp_cmp);
+  EXPECT_EQ(cmp_d, exp_cmp);
+
+  std::vector<int64_t> c0_cmp(xs.size(), 0);
+  uint64_t c0_cmp_nf = 9;
+  LambStageArena c0_arena;
+  const LambScalar::Input cmp_in{xs.data(), &x_null};
+  const LambScalar::Output c0_out{&cmp_in, nullptr, c0_cmp.data(), &c0_cmp_nf};
+  const LambScalar* ps[] = {&case_cmp};
+  ASSERT_EQ(RunStageTierC0(ps, nullptr, {&c0_out, 1}, nullptr, 0, xs.size(),
+                           nullptr, nullptr, nullptr, &c0_arena),
+            xs.size());
+  EXPECT_EQ(c0_cmp_nf, 0ULL);
+  EXPECT_EQ(c0_cmp, exp_cmp);
+
+  // Boundary lengths: "" (len 0), len=12 (inline max), len=13 (pointer min),
+  // and embedded NUL.
+  std::vector<int64_t> words_b = {1, 2, 3};
+  uint32_t o_e0 = 0, o_12 = 0, o_13 = 0, o_nul = 0;
+  constexpr std::string_view kLen12 = "0123456789ab";
+  constexpr std::string_view kLen13 = "0123456789abc";
+  const std::string_view kNul("ab\0cd", 5);
+  const uint32_t l_e0 = make_imm_str("", words_b, o_e0);
+  const uint32_t l_12 = make_imm_str(kLen12, words_b, o_12);
+  const uint32_t l_13 = make_imm_str(kLen13, words_b, o_13);
+  const uint32_t l_nul = make_imm_str(kNul, words_b, o_nul);
+  const LambScalar case_boundary({{kInput, 0, 0, {}, VT::kInt64},
+                                  {kImm, 0, 0, {}, VT::kInt64},
+                                  {kBinary, 0, 1, Op::kEquals, VT::kInt64},
+                                  {kImm, o_e0, l_e0, {}, VT::kVarChar},
+                                  {kImm, 1, 0, {}, VT::kInt64},
+                                  {kBinary, 0, 4, Op::kEquals, VT::kInt64},
+                                  {kImm, o_12, l_12, {}, VT::kVarChar},
+                                  {kImm, 2, 0, {}, VT::kInt64},
+                                  {kBinary, 0, 7, Op::kEquals, VT::kInt64},
+                                  {kImm, o_13, l_13, {}, VT::kVarChar},
+                                  {kImm, o_nul, l_nul, {}, VT::kVarChar},
+                                  {kSelect, 8, 0, {}, VT::kVarChar},
+                                  {kSelect, 5, 2, {}, VT::kVarChar},
+                                  {kSelect, 2, 4, {}, VT::kVarChar}},
+                                 {}, {}, {9, 10, 6, 11, 3, 12}, words_b);
+  ASSERT_TRUE(case_boundary.Valid());
+  const std::vector<std::string> exp_boundary = {"",
+                                                 std::string(kLen12),
+                                                 std::string(kLen13),
+                                                 "",
+                                                 std::string(kNul),
+                                                 std::string(kLen12),
+                                                 std::string(kNul),
+                                                 ""};
+  std::vector<std::string> b_out_b, b_out_d;
+  std::vector<uint64_t> b_nf_b, b_nf_d;
+  run_str(case_boundary, false, Tier::kTierB, &b_out_b, &b_nf_b, true);
+  run_str(case_boundary, false, Tier::kTierD, &b_out_d, &b_nf_d, true);
+  EXPECT_EQ(b_out_b, exp_boundary);
+  EXPECT_EQ(b_out_d, exp_boundary);
+  EXPECT_EQ(b_nf_b, b_nf_d);
+
+  // Mixed alias domains: CASE WHEN x = 1 THEN <kImm 13B> ELSE CONCAT(s, '!')
+  // END consumed by BYTE_LENGTH(...) in a reuse==true stage must clear the
+  // slice header load's alias_set so it is NOT tagged !noalias against arena.
+  using SF = ScalarFunctionId;
+  std::vector<int64_t> words_m = {1};
+  uint32_t o_m13 = 0, o_bang = 0;
+  const uint32_t l_m13 = make_imm_str(kLen13, words_m, o_m13);
+  const uint32_t l_bang = make_imm_str("!", words_m, o_bang);
+  const LambScalar mixed_len(
+      {{kInput, 0, 0, {}, VT::kInt64},
+       {kImm, 0, 0, {}, VT::kInt64},
+       {kBinary, 0, 1, Op::kEquals, VT::kInt64},
+       {kImm, o_m13, l_m13, {}, VT::kVarChar},
+       {kInput, 1, 0, {}, VT::kVarChar},
+       {kImm, o_bang, l_bang, {}, VT::kVarChar},
+       {kCallBuiltin, 4, 5, {}, VT::kVarChar, {}, SF::kConcat, 2},
+       {kSelect, 2, 0, {}, VT::kVarChar},
+       {kCallBuiltin, 7, 0, {}, VT::kInt64, {}, SF::kByteLength, 1}},
+      {}, {}, {3, 6}, words_m);
+  ASSERT_TRUE(mixed_len.Valid());
+  auto run_mixed = [&](Tier tier, std::vector<int64_t>* out,
+                       std::vector<uint64_t>* nf, bool check_ir) {
+    IrDumpCapture dump;
+    const ScopedTier scoped(tier);
+    auto k = JitInt64Kernels::CompileStage(mixed_len);
+    ASSERT_TRUE(k);
+    ASSERT_TRUE(WarmStage(k));
+    if (check_ir) {
+      bool saw_finish = false;
+      bool saw_sel = false;
+      for (const auto& ir :
+           dump.ReadMatching("tinylamb_scalar_stage", ".pre.ll")) {
+        EXPECT_EQ(ir.find("@TinylambLiteralSlice("), std::string::npos) << ir;
+        if (ir.find("@TinylambFinishLane(") != std::string::npos) {
+          saw_finish = true;
+        }
+        std::istringstream iss(ir);
+        std::string line;
+        std::string sel_var;
+        while (std::getline(iss, line)) {
+          if (line.find("= select i1 ") != std::string::npos &&
+              line.find("lamb.imm.slice") != std::string::npos) {
+            const size_t eq = line.find('=');
+            const size_t pct = line.find('%');
+            if (pct != std::string::npos && eq != std::string::npos &&
+                pct < eq) {
+              sel_var = line.substr(pct, eq - pct);
+              while (!sel_var.empty() && sel_var.back() == ' ') {
+                sel_var.pop_back();
+              }
+              saw_sel = true;
+            }
+          } else if (!sel_var.empty() && line.find("load i32, ptr " + sel_var +
+                                                   ",") != std::string::npos) {
+            EXPECT_EQ(line.find("!noalias"), std::string::npos) << line;
+          }
+        }
+      }
+      EXPECT_TRUE(saw_finish);
+      EXPECT_TRUE(saw_sel);
+    }
+    const LambScalar::Input ins[2] = {{xs.data(), &x_null},
+                                      {s_in.data(), &s_null}};
+    out->assign(xs.size(), 0);
+    nf->assign(1, 0);
+    LambStageArena arena;
+    ASSERT_EQ(k->RunStage(ins, nullptr, nullptr, xs.size(), out->data(),
+                          nf->data(), nullptr, nullptr, nullptr, &arena),
+              xs.size());
+  };
+  std::vector<int64_t> m_b, m_d;
+  std::vector<uint64_t> mnf_b, mnf_d;
+  run_mixed(Tier::kTierB, &m_b, &mnf_b, true);
+  run_mixed(Tier::kTierD, &m_d, &mnf_d, false);
+  EXPECT_EQ(m_b, m_d);
+  EXPECT_EQ(mnf_b, mnf_d);
+  const std::vector<int64_t> exp_m = {13, 0, 5, 13, 5, 5, 0, 13};
+  EXPECT_EQ(m_b, exp_m);
+  EXPECT_EQ(mnf_b[0], s_null & ~uint64_t{0b10001001ULL});
+}
+
 }  // namespace tinylamb

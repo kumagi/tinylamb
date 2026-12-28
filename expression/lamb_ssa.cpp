@@ -160,11 +160,33 @@ uint32_t LambSsaBuilder::AddConstTableF64(std::string name,
   return id;
 }
 
+uint32_t LambSsaBuilder::AddConstSlice(std::string name,
+                                       uint32_t target_table_idx,
+                                       uint32_t byte_offset, uint32_t len,
+                                       std::span<const uint8_t> prefix4,
+                                       uint8_t alias_set) {
+  const auto id = static_cast<uint32_t>(prog_.const_tables.size());
+  prog_.const_tables.push_back(SsaConstTable{
+      .name = std::move(name),
+      .words = {},
+      .words64 = {},
+      .bytes = std::vector<uint8_t>(prefix4.begin(), prefix4.end()),
+      .doubles = {},
+      .slice_target = target_table_idx,
+      .slice_offset = byte_offset,
+      .slice_len = len,
+      .alias_set = alias_set,
+      .is_mutable = false,
+  });
+  return id;
+}
+
 uint32_t LambSsaBuilder::AddHelper(LambSsaProgram helper) {
   helper.is_internal = true;
   if (!helper.const_tables.empty()) {
     const auto base = static_cast<uint32_t>(prog_.const_tables.size());
     for (auto& ct : helper.const_tables) {
+      if (ct.slice_target != UINT32_MAX) ct.slice_target += base;
       prog_.const_tables.push_back(std::move(ct));
     }
     helper.const_tables.clear();
@@ -463,8 +485,15 @@ SsaValueId LambSsaBuilder::InRange(SsaValueId x, SsaValueId lo, SsaValueId hi,
 }
 
 SsaValueId LambSsaBuilder::Select(SsaValueId cond, SsaValueId t, SsaValueId f) {
+  SsaType ty = prog_.insts[t].type;
+  const SsaType fty = prog_.insts[f].type;
+  if (ty.kind == SsaScalarKind::kPtr && fty.kind == SsaScalarKind::kPtr &&
+      ty.alias_set != 0U && fty.alias_set != 0U &&
+      ty.alias_set != fty.alias_set) {
+    ty.alias_set = 0U;
+  }
   const std::array<SsaValueId, 3> ops{cond, t, f};
-  return Emit(SsaOp::kSelect, prog_.insts[t].type, ops);
+  return Emit(SsaOp::kSelect, ty, ops);
 }
 
 SsaValueId LambSsaBuilder::ZExt(SsaValueId a, SsaType dst) {
@@ -1053,6 +1082,23 @@ Status VerifyLambSsaImpl(const LambSsaProgram& prog, size_t shared_const_tables,
   const size_t total_const_tables =
       shared_const_tables + prog.const_tables.size();
   const size_t total_helpers = shared_helpers + prog.helpers.size();
+  for (size_t i = 0; i < prog.const_tables.size(); ++i) {
+    const SsaConstTable& ct = prog.const_tables[i];
+    if (ct.slice_target == UINT32_MAX) continue;
+    const size_t full_idx = shared_const_tables + i;
+    if (ct.slice_target < shared_const_tables || ct.slice_target >= full_idx ||
+        ct.is_mutable || ct.bytes.size() != 4U || ct.slice_len <= 12U) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: invalid const slice table");
+    }
+    const auto& tgt = prog.const_tables[ct.slice_target - shared_const_tables];
+    if (tgt.is_mutable || tgt.slice_target != UINT32_MAX ||
+        ct.slice_offset > tgt.bytes.size() ||
+        ct.slice_len > tgt.bytes.size() - ct.slice_offset) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: const slice target out of bounds");
+    }
+  }
   // Verify alias domain IDs are unique and non-zero.
   std::unordered_set<uint8_t> seen_alias;
   for (const auto& d : prog.alias_domains) {
@@ -2988,6 +3034,7 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   };
   auto const_table_bytes = [&](uint32_t tid) noexcept -> uint64_t {
     const SsaConstTable& ct = prog.const_tables[tid];
+    if (ct.slice_target != UINT32_MAX) return 16U;
     if (!ct.bytes.empty()) return ct.bytes.size();
     if (!ct.doubles.empty()) return ct.doubles.size() * sizeof(double);
     if (!ct.words64.empty()) return ct.words64.size() * sizeof(uint64_t);
