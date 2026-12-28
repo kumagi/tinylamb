@@ -34,6 +34,7 @@
 #include "plan/apply_plan.hpp"
 #include "plan/band_join_plan.hpp"
 #include "plan/bitmap_scan_plan.hpp"
+#include "plan/cascades.hpp"
 #include "plan/derived_input_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/free_join_plan.hpp"
@@ -1054,6 +1055,58 @@ Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
   return projected;
 }
 
+size_t CountDownstreamBlockingOps(const Plan& root,
+                                  const PlanBase* cut_target) {
+  size_t count = 0;
+  auto walk = [&](auto&& self,  // NOLINT(misc-no-recursion)
+                  const PlanBase* p) -> void {
+    if (p == nullptr || p == cut_target) {
+      return;
+    }
+    switch (p->NodeKind()) {
+      case PK::kProduct:
+        if (As<ProductPlan>(p)->RightTable() == nullptr) {
+          ++count;
+        }
+        break;
+      case PK::kAggregation:
+        if (As<AggregationPlan>(p)->Strategy() !=
+            AggregationStrategy::kStream) {
+          ++count;
+        }
+        break;
+      case PK::kSample:
+        if (As<SamplePlan>(p)->Spec().method == TableSampleMethod::kReservoir) {
+          ++count;
+        }
+        break;
+      case PK::kWindow:
+      case PK::kSort:
+      case PK::kTopN:
+      case PK::kDistinct:
+      case PK::kSortDistinct:
+      case PK::kMergeJoin:
+      case PK::kBandJoin:
+      case PK::kLateMaterializationJoin:
+      case PK::kGroupBy:
+      case PK::kSetOperation:
+      case PK::kApply:
+      case PK::kRecursiveCte:
+      case PK::kFreeJoin:
+      case PK::kVectorSearch:
+        ++count;
+        break;
+      default:
+        break;
+    }
+    for (const PlanBase* child : p->PlanChildren()) {
+      self(self, child);
+    }
+  };
+  walk(walk, root.get());
+  return std::max<size_t>(1, count);
+}
+
 struct AdaptedPlanResult {
   Plan plan;
   bool replaced{false};
@@ -1524,9 +1577,10 @@ Status AdaptiveWaveBoundaryExecutor::ExecuteWave1AndPrepareWave2() {
   Plan published_plan = BindHighInputWithStats(
       {}, {std::move(pub_leaf)}, HighBinder{}, std::move(pub_stats));
 
-  const size_t op_override =
-      ProcessMemoryBudget::Global().OpMemoryOverrideBytes();
-  const size_t op_budget = op_override > 0 ? op_override : (size_t{64} << 20);
+  const size_t concurrent_blocking_ops =
+      CountDownstreamBlockingOps(full_plan_, cut_plan_.get());
+  const size_t op_budget = cascades::DefaultPlannerOperatorMemoryBudgetBytes(
+      concurrent_blocking_ops);
   rid_remap_.clear();
   AdaptedPlanResult adapted = AdaptDownstreamPlanForL1b(
       full_plan_, cut_plan_.get(), published_plan, op_budget, diverged,

@@ -29,6 +29,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3b_test.hpp"
 #include "executor/detail/pipeline/pipeline_state.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/high_lowering.hpp"
@@ -22679,6 +22680,136 @@ TEST(HighProgramTest, JoinWorkingSetUsesLiveColumnsAndBoundedMultiplier) {
   EXPECT_EQ(prog.Instructions()[4].working_set_bytes, expected);
   // Previously 20000 * (21*48 + 96) * 16 = 353 MiB.
   EXPECT_LT(prog.Instructions()[4].working_set_bytes, size_t{16} << 20);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest, L1bWaveBoundaryUsesDefaultPlannerOperatorMemoryBudget) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("l1b_budget_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  Column pad_col("pad", ValueType::kVarChar);
+  pad_col.SetMaxLength(2000);
+  const Schema sc_a("ba", {Column("k", ValueType::kInt64), pad_col});
+  const Schema sc_b("bb", {Column("k", ValueType::kInt64), pad_col});
+  const std::string payload(1000, 'x');
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->CreateTable(w, sc_a));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(w, sc_b));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(
+          ta.Insert(w.txn_, Row({Value(i), Value(std::string(payload))}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(
+          tb.Insert(w.txn_, Row({Value(i), Value(std::string(payload))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "ba"));
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "bb"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ro, "ba"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ro, "bb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_a,
+                        ro.GetStats("ba"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_b,
+                        ro.GetStats("bb"));
+
+  auto make_plan = [&](size_t extra_blocking_ops) -> Plan {
+    Plan scan_a = std::make_shared<FullScanPlan>(ta, *st_a);
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("k", ColumnValueExp("ba.k")),
+                       NamedExpression("pad", ColumnValueExp("ba.pad"))},
+        .aggregates = {},
+        .estimated_groups = 10.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
+    Plan scan_b = std::make_shared<FullScanPlan>(tb, *st_b);
+    Plan cur = std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_b,
+        std::vector<ColumnName>{ColumnName("bb", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    for (size_t i = 0; i < extra_blocking_ops; ++i) {
+      cur = std::make_shared<DistinctPlan>(cur, std::vector<Expression>{});
+    }
+    return cur;
+  };
+
+  auto run_explain = [&](size_t extra_blocking_ops) -> std::string {
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    opts.requested_dop = 1;
+    auto exec_or = PipelineLowering::LowerToExecutor(
+        make_plan(extra_blocking_ops), ro, opts);
+    EXPECT_TRUE(exec_or.HasValue()) << exec_or.GetStatus();
+    if (!exec_or.HasValue()) {
+      return {};
+    }
+    Executor exec = exec_or.MoveValue();
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    EXPECT_NE(l1b, nullptr);
+    DataChunk ch;
+    size_t count = 0;
+    while (exec->NextBatch(&ch) > 0) {
+      count += ch.Size();
+    }
+    EXPECT_TRUE(exec->GetStatus().ok()) << exec->GetStatus();
+    EXPECT_EQ(count, 400U);
+    if (l1b != nullptr) {
+      EXPECT_EQ(l1b->LastStats().triggered, 1U);
+    }
+    std::ostringstream exp;
+    exec->Explain(exp, 0);
+    return exp.str();
+  };
+
+  auto& pb = ProcessMemoryBudget::Global();
+  auto& qm = QueryMemoryBudget::Global();
+  const size_t prev_pm = pb.Limit();
+  const size_t prev_ov = pb.OpMemoryOverrideBytes();
+  const bool prev_as = pb.AlwaysSpillEnabled();
+  const size_t prev_qm = qm.Limit();
+  const ScopeExit restore([&] {
+    pb.SetTestAlwaysSpill(prev_as);
+    pb.SetTestOpMemoryBytes(prev_ov);
+    pb.ResetForTest(prev_pm);
+    qm.ResetForTest(prev_qm);
+  });
+  pb.SetTestOpMemoryBytes(0);
+  pb.SetTestAlwaysSpill(false);
+
+  // Build side is ~409 KiB (400 rows * ~1048B). Under a 64 MiB query budget it
+  // stays in memory and attaches a dynamic filter.
+  qm.ResetForTest(size_t{64} << 20, /*isolate_from_process=*/true);
+  const std::string wide_exp = run_explain(/*extra_blocking_ops=*/0);
+
+  // Under a 256 KiB query budget (op_override unset), L1b must use
+  // DefaultPlannerOperatorMemoryBudgetBytes instead of hardcoded 64 MiB and
+  // switch to hybrid mode (suppressing the in-memory dynamic filter).
+  qm.ResetForTest(size_t{256} << 10, /*isolate_from_process=*/true);
+  const std::string tight_exp = run_explain(/*extra_blocking_ops=*/0);
+
+  // Under a 1 MiB query budget, 1 downstream blocking op gets 1 MiB (fits),
+  // while 4 downstream blocking ops split to 256 KiB (hybrid).
+  qm.ResetForTest(size_t{1} << 20, /*isolate_from_process=*/true);
+  const std::string split1_exp = run_explain(/*extra_blocking_ops=*/0);
+  const std::string split4_exp = run_explain(/*extra_blocking_ops=*/3);
+
+  // AlwaysSpillEnabled caps DefaultPlannerOperatorMemoryBudgetBytes at 256 KiB
+  // even under a 64 MiB query budget.
+  qm.ResetForTest(size_t{64} << 20, /*isolate_from_process=*/true);
+  pb.SetTestAlwaysSpill(true);
+  const std::string spill_exp = run_explain(/*extra_blocking_ops=*/0);
+
+  EXPECT_NE(wide_exp.find("DynamicFilter"), std::string::npos) << wide_exp;
+  EXPECT_EQ(tight_exp.find("DynamicFilter"), std::string::npos) << tight_exp;
+  EXPECT_NE(split1_exp.find("DynamicFilter"), std::string::npos) << split1_exp;
+  EXPECT_EQ(split4_exp.find("DynamicFilter"), std::string::npos) << split4_exp;
+  EXPECT_EQ(spill_exp.find("DynamicFilter"), std::string::npos) << spill_exp;
   ASSERT_SUCCESS(ro.Abort());
 }
 
