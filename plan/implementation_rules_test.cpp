@@ -14433,5 +14433,222 @@ TEST_F(ImplementationRulesTest,
   }
 }
 
+struct CustomStatsStubPlan final : public PlanBase {
+  Schema sc;
+  TableStatistics ts;
+  CustomStatsStubPlan(Schema s, TableStatistics t)
+      : sc(std::move(s)), ts(std::move(t)) {}
+  PlanKind NodeKind() const noexcept override { return PlanKind::kValues; }
+  const Table* ScanSource() const override { return nullptr; }
+  const Schema& GetSchema() const override { return sc; }
+  const TableStatistics& GetStats() const override { return ts; }
+  size_t AccessRowCount() const override { return ts.Rows(); }
+  size_t EmitRowCount() const override { return ts.Rows(); }
+  void Dump(std::ostream& o, int) const override { o << sc.Name(); }
+  std::string ToString() const override { return std::string(sc.Name()); }
+};
+
+TEST_F(ImplementationRulesTest,
+       IndexJoinUsesHistogramSelectivityForTrailingRange) {
+  const std::string rname = "ij_rng_" + RandomString(8);
+  const Schema rsc(
+      rname, {Column("k", ValueType::kInt64), Column("dt", ValueType::kInt64),
+              Column("p", ValueType::kInt64)});
+  TransactionContext tx = db_->BeginContext();
+  ASSERT_SUCCESS(db_->CreateTable(tx, rsc).GetStatus());
+  ASSERT_SUCCESS(db_->CreateIndex(
+      tx, rname,
+      IndexSchema("idx_" + rname, {0, 1}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, rtbl_val, db_->GetTable(tx, rname));
+  auto rtbl = std::make_shared<Table>(std::move(rtbl_val));
+  auto rst = std::make_shared<TableStatistics>(rsc);
+  rst->Assign(100000,
+              {plan_detail::MakeUniformIntRangeStats(0, 99, 100000, 0),
+               plan_detail::MakeUniformIntRangeStats(0, 999, 100000, 0),
+               plan_detail::MakeUniformIntRangeStats(0, 999, 100000, 0)},
+              /*layout_generation=*/1, /*is_measured=*/true);
+  IndexStats rst_idx;
+  rst_idx.index_name = rtbl->GetIndex(0).sc_.name_;
+  rst_idx.kind = IndexStatKind::kLsm;
+  rst_idx.root_pid = static_cast<uint64_t>(rtbl->GetIndex(0).Root());
+  rst_idx.entry_count = 100000;
+  rst_idx.live_entries = 100000;
+  rst_idx.has_clustering_stats = true;
+  rst_idx.clustering_factor_val = 1.0;
+  rst->SetIndexStats({rst_idx});
+
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("dt", ValueType::kInt64)});
+  const Plan rplan = std::make_shared<FullScanPlan>(*rtbl, *rst);
+  auto lookup_cost = [&](int64_t dt_lo, int64_t dt_hi, bool measured,
+                         bool contradictory = false) -> double {
+    TableStatistics lst(lsc);
+    if (measured) {
+      lst.Assign(10,
+                 {plan_detail::MakeUniformIntRangeStats(0, 99, 10, 0),
+                  plan_detail::MakeUniformIntRangeStats(dt_lo, dt_hi, 10, 0)},
+                 /*layout_generation=*/1, /*is_measured=*/true);
+    } else {
+      lst.Assign(
+          10, {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)},
+          /*layout_generation=*/0, /*is_measured=*/false);
+    }
+    const Plan lplan =
+        std::make_shared<CustomStatsStubPlan>(lsc, std::move(lst));
+    Expression pred = BinaryExpressionExp(
+        MakeEq("l", "k", rname, "k"), BinaryOperation::kAnd,
+        MakeEq(rname, "dt", "l", "dt", BinaryOperation::kGreaterThan));
+    if (contradictory) {
+      pred = BinaryExpressionExp(
+          pred, BinaryOperation::kAnd,
+          MakeEq(rname, "dt", "l", "dt", BinaryOperation::kLessThan));
+    }
+    Memo memo;
+    const GroupId g = memo.Build({"l", rname}, {{pred, {"l", rname}}});
+    const GroupId gl = memo.FindGroup({"l"});
+    const GroupId gr = memo.FindGroup({rname});
+    const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                               .children = {gl, gr},
+                               .predicate = pred};
+    RuleContext rctx;
+    rctx.tables = {{rname, rtbl}};
+    rctx.statistics = {{rname, rst}};
+    const auto alts =
+        FindRule("index_join")
+            .Apply(
+                memo, g, le,
+                {BestPlan{.plan = lplan, .estimated_rows = 10.0, .group = gl},
+                 BestPlan{
+                     .plan = rplan, .estimated_rows = 100000.0, .group = gr}},
+                PhysicalProperties{}, rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+
+  // r.dt in [0, 999]: l.dt in [990, 999] is ~0.5% selective, unmeasured falls
+  // back to 1/3, l.dt in [0, 9] is ~99.5% selective.
+  const double c_sel = lookup_cost(990, 999, /*measured=*/true);
+  const double c_unmeas = lookup_cost(990, 999, /*measured=*/false);
+  const double c_broad = lookup_cost(0, 9, /*measured=*/true);
+  const double c_empty =
+      lookup_cost(0, 999, /*measured=*/true, /*contradictory=*/true);
+  EXPECT_LT(c_sel, c_unmeas * 0.25);
+  EXPECT_LT(c_unmeas * 1.5, c_broad);
+  EXPECT_LE(c_empty, c_sel);
+
+  ASSERT_SUCCESS(tx.Abort());
+}
+
+TEST_F(ImplementationRulesTest, FreeJoinPreGateIncludesBinaryRowWidthAndSpill) {
+  auto make_wide_edge = [](const std::string& name, size_t rows,
+                           double pad_avg_w) -> Plan {
+    const Schema sc(name, {Column("src", ValueType::kInt64),
+                           Column("dst", ValueType::kInt64),
+                           Column("pad", ValueType::kVarChar)});
+    TableStatistics ts(sc);
+    std::vector<ValueFrequency> lo_vf{{.value = Value(int64_t{0}), .count = 1}};
+    std::vector<ValueFrequency> hi_vf{
+        {.value = Value(int64_t{199}), .count = 1}};
+    ts.Assign(
+        rows,
+        {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, 200, {}, lo_vf,
+                                   hi_vf, {}, 0.0, 0.0, 5.0, 8.0, 0,
+                                   /*norms_exact_upper=*/true,
+                                   /*is_measured=*/true),
+         ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, 200, {}, lo_vf,
+                                   hi_vf, {}, 0.0, 0.0, 5.0, 8.0, 0,
+                                   /*norms_exact_upper=*/true,
+                                   /*is_measured=*/true),
+         ColumnStats::FromRawParts(ValueType::kVarChar, rows, 0, 200, {}, {},
+                                   {}, {}, 0.0, 0.0, 0.0, pad_avg_w, 0,
+                                   /*norms_exact_upper=*/false,
+                                   /*is_measured=*/true)},
+        /*layout_generation=*/1, /*is_measured=*/true);
+    return std::make_shared<CustomStatsStubPlan>(sc, std::move(ts));
+  };
+
+  auto run_tri = [&](double pad_w, double full_lp_ub) {
+    const Plan e1 = make_wide_edge("w1", 1000, pad_w);
+    const Plan e2 = make_wide_edge("w2", 1000, pad_w);
+    const Plan e3 = make_wide_edge("w3", 1000, pad_w);
+    const auto e12 = std::make_shared<ProductPlan>(
+        e1, std::vector<ColumnName>{ColumnName("w1", "dst")}, e2,
+        std::vector<ColumnName>{ColumnName("w2", "src")},
+        HashJoinMode::kInMemory, JoinKind::kInner);
+    e12->ApplyJoinCardinality(10000, std::nullopt, std::nullopt, false, false);
+    const Expression root_pred = BinaryExpressionExp(
+        MakeEq("w2", "dst", "w3", "src"), BinaryOperation::kAnd,
+        MakeEq("w3", "dst", "w1", "src"));
+    return TryBuildFreeJoinPlan(
+        e12, e3, root_pred, 500.0, full_lp_ub,
+        /*external_binary_inter_ub=*/10000.0, /*binary_dop_factor=*/1.0,
+        /*has_cached_distinct_trie_ub=*/true, std::nullopt, nullptr,
+        /*operator_memory_budget_bytes=*/static_cast<double>(size_t{64} << 20));
+  };
+
+  // 1. Wide-row cyclic triangle: binary intermediate/build steps scale with
+  //    row width just like FreeJoin atoms and `JoinAlternatives`.
+  const auto narrow = run_tri(16.0, 4000.0);
+  const auto wide = run_tri(2048.0, 4000.0);
+  ASSERT_TRUE(narrow.has_value());
+  ASSERT_TRUE(wide.has_value());
+  EXPECT_GT(wide->binary_inter_cost, narrow->binary_inter_cost * 3.0);
+  // With `full_lp_ub = 18000`, FreeJoin was wrongly rejected without binary
+  // width scaling (since wide `fj_cost` ~39k exceeded unscaled `bin_cost` ~15k)
+  // but is accepted once binary steps account for row width (~75k).
+  EXPECT_TRUE(run_tri(2048.0, 18000.0).has_value());
+
+  // 2. Spilling bushy 4-cycle: when binary intermediates (12000 x 64B = 768 KB)
+  //    spill past a 512 KiB budget while all 4 FreeJoin atoms stay resident
+  //    (~398 KB), FreeJoin flips from rejected (at 64 MiB) to accepted, and is
+  //    still rejected when the budget drops below FreeJoin's own footprint.
+  auto make_narrow_edge = [](const std::string& name) -> Plan {
+    const Schema sc(name, {Column("src", ValueType::kInt64),
+                           Column("dst", ValueType::kInt64)});
+    TableStatistics ts(sc);
+    std::vector<ValueFrequency> lo_vf{{.value = Value(int64_t{0}), .count = 1}};
+    std::vector<ValueFrequency> hi_vf{
+        {.value = Value(int64_t{199}), .count = 1}};
+    ts.Assign(1000,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 200, {},
+                                         lo_vf, hi_vf, {}, 0.0, 0.0, 5.0, 8.0,
+                                         0, true, true),
+               ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 200, {},
+                                         lo_vf, hi_vf, {}, 0.0, 0.0, 5.0, 8.0,
+                                         0, true, true)},
+              /*layout_generation=*/1, /*is_measured=*/true);
+    return std::make_shared<CustomStatsStubPlan>(sc, std::move(ts));
+  };
+  const Plan q1 = make_narrow_edge("q1");
+  const Plan q2 = make_narrow_edge("q2");
+  const Plan q3 = make_narrow_edge("q3");
+  const Plan q4 = make_narrow_edge("q4");
+  const auto q12 = std::make_shared<ProductPlan>(
+      q1, std::vector<ColumnName>{ColumnName("q1", "dst")}, q2,
+      std::vector<ColumnName>{ColumnName("q2", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  q12->ApplyJoinCardinality(12000, std::nullopt, std::nullopt, false, false);
+  const auto q34 = std::make_shared<ProductPlan>(
+      q3, std::vector<ColumnName>{ColumnName("q3", "dst")}, q4,
+      std::vector<ColumnName>{ColumnName("q4", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  q34->ApplyJoinCardinality(12000, std::nullopt, std::nullopt, false, false);
+  const Expression q_pred = BinaryExpressionExp(
+      MakeEq("q2", "dst", "q3", "src"), BinaryOperation::kAnd,
+      MakeEq("q4", "dst", "q1", "src"));
+  auto run_quad = [&](size_t budget_bytes) {
+    return TryBuildFreeJoinPlan(
+        q12, q34, q_pred, 500.0, /*external_full_lp_ub=*/40000.0,
+        /*external_binary_inter_ub=*/12000.0, /*binary_dop_factor=*/1.0,
+        /*has_cached_distinct_trie_ub=*/true, std::nullopt, nullptr,
+        static_cast<double>(budget_bytes));
+  };
+  EXPECT_FALSE(run_quad(size_t{64} << 20).has_value());
+  const auto mid = run_quad(size_t{512} << 10);
+  ASSERT_TRUE(mid.has_value());
+  EXPECT_DOUBLE_EQ(mid->spill_io_cost, 0.0);
+  EXPECT_FALSE(run_quad(size_t{64} << 10).has_value());
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -7955,10 +7955,12 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
                                          *rst, decl_out, irows, kind);
     size_t adopted_count = 0;
     Cols adopted_range_left_cols;
+    std::vector<LookupRangeCand> adopted_ranges;
     for (const auto& r : lranges) {
       if (join->SetLookupRange(plen, r.left_col, r.right_phys, r.op)) {
         ++adopted_count;
         adopted_range_left_cols.push_back(r.left_col);
+        adopted_ranges.push_back(r);
         enforced.insert(r.conj->ToString());
       }
     }
@@ -8047,9 +8049,67 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     const double unadopted_cost = probe_cpu + unadopted_fetch;
     double fetch_cost = unadopted_fetch;
     double cost = unadopted_cost;
+    double range_sel = 1.0;
     if (adopted_count > 0) {
-      const double range_sel =
-          std::pow(1.0 / 3.0, static_cast<double>(adopted_count));
+      const TS& lst = left.plan->GetStats();
+      const bool r_ok = has_stats && rst->IsMeasured() &&
+                        ToSz(rslot) < rst->Columns() &&
+                        ToSz(rslot) < phys.ColumnCount() &&
+                        !rst->Column(ToSz(rslot)).Unmeasured();
+      struct LeftColBand {
+        int loff{-1};
+        bool has_lo{false};
+        bool lo_inc{false};
+        bool has_hi{false};
+        bool hi_inc{false};
+        size_t count{0};
+      };
+      std::vector<LeftColBand> bands;
+      for (const LookupRangeCand& r : adopted_ranges) {
+        const int loff = lsc.Offset(r.left_col);
+        // `r.op` is `R <op> L`, so `R < L` <=> `L - R > 0` (lower bound on
+        // L - R in `EstimateAffineBandSelectivity`).
+        const bool is_lo = r.op == BO::kLessThan || r.op == BO::kLessThanEquals;
+        const bool inc =
+            r.op == BO::kLessThanEquals || r.op == BO::kGreaterThanEquals;
+        auto it = rg::find_if(bands, [&](const LeftColBand& b) noexcept {
+          return b.loff == loff && loff >= 0;
+        });
+        if (it == bands.end()) {
+          bands.push_back(LeftColBand{.loff = loff});
+          it = bands.end() - 1;
+        }
+        if (is_lo) {
+          it->has_lo = true;
+          it->lo_inc = inc;
+        } else {
+          it->has_hi = true;
+          it->hi_inc = inc;
+        }
+        ++it->count;
+      }
+      for (const LeftColBand& b : bands) {
+        std::optional<double> sel;
+        if (r_ok && lst.IsMeasured() && b.loff >= 0 &&
+            ToSz(b.loff) < lst.Columns() && ToSz(b.loff) < lsc.ColumnCount() &&
+            !lst.Column(ToSz(b.loff)).Unmeasured()) {
+          const Column& lcol = lsc.GetColumn(ToSz(b.loff));
+          const Column& rcol = phys.GetColumn(ToSz(rslot));
+          if (lcol.Type() == rcol.Type() &&
+              lcol.IsUnsigned() == rcol.IsUnsigned()) {
+            const bool discrete = lcol.Type() == VT::kInt64 ||
+                                  lcol.Type() == VT::kDate ||
+                                  lcol.Type() == VT::kTime;
+            sel = EstimateAffineBandSelectivity(
+                lst.Column(ToSz(b.loff)), rst->Column(ToSz(rslot)), discrete,
+                b.has_lo, /*d_lo=*/0.0L, b.lo_inc, b.has_hi, /*d_hi=*/0.0L,
+                b.hi_inc);
+          }
+        }
+        const double fallback =
+            std::pow(1.0 / 3.0, static_cast<double>(b.count));
+        range_sel *= std::clamp(sel.value_or(fallback), 0.0, 1.0);
+      }
       const double per = std::max(1.0, base_per * range_sel);
       const double crows =
           std::max(equi_est * range_sel, std::max(1.0, l_rows) * per);
@@ -8099,8 +8159,6 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
               std::max(dhj_equi_est, inner_probe_rows * base_per) * heap_fetch *
               multi_row_cf_pen;
           if (adopted_count > 0) {
-            const double range_sel =
-                std::pow(1.0 / 3.0, static_cast<double>(adopted_count));
             const double per = std::max(1.0, base_per * range_sel);
             const double crows =
                 std::max(dhj_equi_est * range_sel, inner_probe_rows * per);
