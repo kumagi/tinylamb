@@ -2675,6 +2675,502 @@ ga.loop.b:
     self.assertEqual(c_td["totals"]["bc_calls_post"], 0)
     self.assertFalse(any("embedded-bitcode" in e for e in f_td))
 
+  def test_scale_up_report_volatile_and_unhoisted_descriptor_loads(self) -> None:
+    clean_ir = (
+        "define i64 @clean_fn(ptr readonly %desc, ptr %data, i64 %n) {\n"
+        "entry:\n"
+        "  %fp = getelementptr i8, ptr %desc, i64 8\n"
+        "  %arr = load ptr, ptr %fp\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]\n"
+        "  %ep = getelementptr i64, ptr %arr, i64 %i\n"
+        "  %v = load i64, ptr %ep\n"
+        "  %ni = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %ni, %n\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "exit:\n"
+        "  ret i64 %v\n"
+        "}\n"
+    )
+    dirty_ir = (
+        "define i64 @dirty_fn(ptr readonly %desc, ptr %mut, i64 %n) {\n"
+        "entry:\n"
+        "  %f0 = getelementptr i8, ptr %desc, i64 8\n"
+        "  %f1 = getelementptr i8, ptr %desc, i64 16\n"
+        "  %f2 = getelementptr i8, ptr %desc, i64 24\n"
+        "  %out_vol = load volatile i64, ptr %f0\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %latch ]\n"
+        "  %vl1 = load volatile ptr, ptr %f0\n"
+        "  %dom_ld = load i64, ptr %f1\n"
+        "  store i64 %i, ptr %mut\n"
+        "  %mut_ld = load i64, ptr %mut\n"
+        "  %ep = getelementptr i64, ptr %vl1, i64 %i\n"
+        "  %elem = load i64, ptr %ep\n"
+        "  %cond = icmp eq i64 %i, 0\n"
+        "  br i1 %cond, label %lazy.exact, label %latch\n"
+        "lazy.exact:\n"
+        "  %cond_ld = load ptr, ptr %f2\n"
+        "  %chain_ld = load i64, ptr %cond_ld\n"
+        "  %vl2 = load volatile i64, ptr %cond_ld\n"
+        "  %rc = call i64 @TinylambExactAddBits(ptr %cond_ld, i64 %chain_ld)\n"
+        "  br label %latch\n"
+        "latch:\n"
+        "  %ni = add i64 %i, 1\n"
+        "  %c = icmp ult i64 %ni, %n\n"
+        "  br i1 %c, label %loop, label %exit\n"
+        "exit:\n"
+        "  ret i64 %dom_ld\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_scalar_stage-0.ll").write_text(clean_ir, encoding="utf-8")
+      (d / "tinylamb_group_agg-1.ll").write_text(dirty_ir, encoding="utf-8")
+      (d / "tinylamb_group_agg-2.ll").write_text(dirty_ir, encoding="utf-8")
+      (d / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [
+                  {
+                      "name": "tinylamb_scalar_stage-0",
+                      "tag": "tinylamb_scalar_stage",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 1,
+                      "rows": 16,
+                  },
+                  {
+                      "name": "tinylamb_group_agg-1",
+                      "tag": "tinylamb_group_agg",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 1,
+                      "rows": 16,
+                  },
+                  {
+                      "name": "tinylamb_group_agg-2",
+                      "tag": "tinylamb_group_agg",
+                      "tier": "D",
+                      "compiled": 1,
+                      "executed": 1,
+                      "rows": 16,
+                  },
+              ],
+          }),
+          encoding="utf-8",
+      )
+      c = jg.analyze_dump_dir("sql", d, objdump_bin=None)
+      su, strict_fails = jg.build_scale_up_report(
+          {"sql": c},
+          stats_paths_by_label={"sql": []},
+          log_paths_by_label={"sql": []},
+          strict=True,
+      )
+
+    s = su["corpora"]["sql"]
+    vl = s["hot_loop_load_volatile"]
+    self.assertEqual(vl["total"], 6)
+    self.assertEqual(vl["in_loops"], 4)
+    self.assertEqual(vl["in_loops_non_tier_d"], 2)
+    self.assertNotIn("tinylamb_scalar_stage-0", vl["by_file"])
+    self.assertEqual(vl["by_file"]["tinylamb_group_agg-1"]["in_loops"], 2)
+    self.assertEqual(vl["by_file"]["tinylamb_group_agg-1"]["total"], 3)
+    self.assertEqual(vl["by_file"]["tinylamb_group_agg-2"]["tier"], "D")
+
+    ud = s["unhoisted_descriptor_loads"]
+    # Each dirty_fn has 3 unhoisted descriptor loads: %dom_ld, %cond_ld, %chain_ld.
+    # %mut_ld and %elem must NOT be flagged.
+    self.assertEqual(ud["total"], 6)
+    self.assertEqual(ud["non_tier_d_total"], 3)
+    self.assertEqual(ud["dominates_latch"], 2)
+    self.assertEqual(ud["conditional_in_loop"], 4)
+    self.assertEqual(ud["in_cold_bb"], 4)
+    self.assertNotIn("tinylamb_scalar_stage-0", ud["by_file"])
+    self.assertTrue(any("hot_loop_load_volatile=2" in e for e in strict_fails))
+    self.assertTrue(
+        any("unhoisted_descriptor_loads=3" in e for e in strict_fails)
+    )
+
+  def test_scale_up_report_l25_markers_and_stats(self) -> None:
+    handwritten_ir = (
+        "define i64 @tinylamb_ht_probe_star_step_direct(ptr readonly %0) {\n"
+        "entry:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        "  ret i64 0\n"
+        "}\n"
+        '!1 = !{!"mbuf", !2}\n'
+    )
+    auto_l25_ir = (
+        "define i64 @tinylamb_ht_probe_stage(ptr readonly %0) {\n"
+        "entry:\n"
+        "  br label %p.am.go\n"
+        "p.am.go:\n"
+        "  call void @llvm.prefetch.p0(ptr %0, i32 0, i32 1, i32 1)\n"
+        "  br label %p.mbuf_v\n"
+        "p.mbuf_v:\n"
+        "  br label %p.am.x\n"
+        "p.am.x:\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_ht_probe_star_step_direct-0.ll").write_text(
+          handwritten_ir, encoding="utf-8"
+      )
+      c = jg.analyze_dump_dir("sql", d, objdump_bin=None)
+      su_none, _ = jg.build_scale_up_report(
+          {"sql": c},
+          stats_paths_by_label={"sql": []},
+          log_paths_by_label={"sql": []},
+      )
+      l25_none = su_none["corpora"]["sql"]["l25_auto_amac_mbuf"]
+      self.assertFalse(l25_none["present"])
+      self.assertEqual(l25_none["stats_status"], "unavailable")
+      self.assertIsNone(l25_none["stats_count"])
+      self.assertEqual(l25_none["ir_prefetch_calls"], 1)
+      self.assertEqual(len(l25_none["ir_mbuf_metadata_modules"]), 1)
+      self.assertEqual(l25_none["ir_l25_marker_modules"], [])
+
+      stats_sub = d / "scale_up_sub.json"
+      stats_sub.write_text(
+          json.dumps({
+              "lamb_ssa": {
+                  "amac_loops_lowered": 2,
+                  "micro_buffers_inserted": 1,
+              }
+          }),
+          encoding="utf-8",
+      )
+      su_sub, _ = jg.build_scale_up_report(
+          {"sql": c},
+          stats_paths_by_label={"sql": [stats_sub]},
+          log_paths_by_label={"sql": []},
+      )
+      l25_sub = su_sub["corpora"]["sql"]["l25_auto_amac_mbuf"]
+      self.assertTrue(l25_sub["present"])
+      self.assertEqual(l25_sub["stats_status"], "available")
+      self.assertEqual(l25_sub["stats_count"], 3)
+      self.assertEqual(l25_sub["amac_loops_lowered"], 2)
+      self.assertEqual(l25_sub["micro_buffers_inserted"], 1)
+
+      # Explicit L25 must not double-count amac_loops_lowered / micro_buffers_inserted.
+      stats_explicit = d / "scale_up_explicit.json"
+      stats_explicit.write_text(
+          json.dumps({
+              "scale_up": {
+                  "L25": 3,
+                  "amac_loops_lowered": 2,
+                  "micro_buffers_inserted": 1,
+              }
+          }),
+          encoding="utf-8",
+      )
+      su_exp, _ = jg.build_scale_up_report(
+          {"sql": c},
+          stats_paths_by_label={"sql": [stats_explicit]},
+          log_paths_by_label={"sql": []},
+      )
+      self.assertEqual(
+          su_exp["corpora"]["sql"]["l25_auto_amac_mbuf"]["stats_count"], 3
+      )
+
+      (d / "tinylamb_ht_probe_stage-1.ll").write_text(
+          auto_l25_ir, encoding="utf-8"
+      )
+      su_ir, _ = jg.build_scale_up_report(
+          {"sql": c},
+          stats_paths_by_label={"sql": []},
+          log_paths_by_label={"sql": []},
+      )
+      l25_ir = su_ir["corpora"]["sql"]["l25_auto_amac_mbuf"]
+      self.assertTrue(l25_ir["present"])
+      self.assertEqual(
+          l25_ir["ir_l25_marker_modules"], ["tinylamb_ht_probe_stage-1"]
+      )
+      self.assertEqual(
+          l25_ir["ir_mbuf_label_fns"],
+          ["tinylamb_ht_probe_stage-1:tinylamb_ht_probe_stage"],
+      )
+      self.assertEqual(
+          l25_ir["ir_amac_state_machine_fns"],
+          ["tinylamb_ht_probe_stage-1:tinylamb_ht_probe_stage"],
+      )
+
+  def test_scale_up_cli_report_only_strict_and_g5_unchanged(self) -> None:
+    clean_ir = (
+        "define i64 @tinylamb_scalar_stage(ptr readonly %0) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_scalar_stage-0.ll").write_text(clean_ir, encoding="utf-8")
+      (d / "jit_stats-1.json").write_text(
+          json.dumps({
+              "schema": 1,
+              "kernels": [{
+                  "name": "tinylamb_scalar_stage-0",
+                  "tag": "tinylamb_scalar_stage",
+                  "tier": "A",
+                  "compiled": 1,
+                  "executed": 1,
+                  "rows": 32,
+              }],
+          }),
+          encoding="utf-8",
+      )
+      dead_stats = d / "dead_stats.json"
+      dead_stats.write_text(
+          json.dumps({"scale_up": {"L25": 0, "E21": 2, "E22": 0, "K16": 1}}),
+          encoding="utf-8",
+      )
+      dead_log = d / "explain.log"
+      dead_log.write_text(
+          "K17=0 partition_chains=3/4\n", encoding="utf-8"
+      )
+      rep_json = d / "report.json"
+
+      # Default invocation must NOT add scale_up_report.
+      rc_default = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--json",
+          str(rep_json),
+      ])
+      self.assertEqual(rc_default, 0)
+      default_data = json.loads(rep_json.read_text(encoding="utf-8"))
+      self.assertNotIn("scale_up_report", default_data)
+
+      # Report-only mode exits 0 even with dead passes.
+      rc_report = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--stats-json",
+          str(dead_stats),
+          "--stats-log",
+          str(dead_log),
+          "--json",
+          str(rep_json),
+      ])
+      self.assertEqual(rc_report, 0)
+      rep_data = json.loads(rep_json.read_text(encoding="utf-8"))
+      dp = rep_data["scale_up_report"]["corpora"]["default"][
+          "dead_pass_counters"
+      ]
+      self.assertEqual(
+          dp["counters"],
+          {"L25": 0, "E21": 2, "E22": 0, "K16": 1, "K17": 0, "L12": 3},
+      )
+      self.assertEqual(dp["dead_passes"], ["L25", "E22", "K17"])
+      self.assertEqual(dp["unavailable_rules"], [])
+
+      # Strict mode fails when dead passes exist.
+      rc_strict_fail = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--strict-scale-up",
+          "--stats-json",
+          str(dead_stats),
+          "--stats-log",
+          str(dead_log),
+          "--json",
+          str(rep_json),
+      ])
+      self.assertEqual(rc_strict_fail, 1)
+      strict_data = json.loads(rep_json.read_text(encoding="utf-8"))
+      self.assertTrue(
+          any("dead_passes=['L25', 'E22', 'K17']" in e for e in strict_data["failures"])
+      )
+
+      # Strict mode passes when all tracked rules fired and IR is clean.
+      live_stats = d / "live_stats.json"
+      live_stats.write_text(
+          json.dumps({
+              "scale_up": {
+                  "L25": 1,
+                  "E21": 2,
+                  "E22": 1,
+                  "K16": 1,
+                  "K17": 1,
+                  "L12": 1,
+              }
+          }),
+          encoding="utf-8",
+      )
+      rc_strict_ok = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--strict-scale-up",
+          "--stats-json",
+          str(live_stats),
+      ])
+      self.assertEqual(rc_strict_ok, 0)
+
+      # Malformed --stats-json fails cleanly with exit 2.
+      bad_json = d / "bad.json"
+      bad_json.write_text("{not valid json", encoding="utf-8")
+      rc_bad = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--stats-json",
+          str(bad_json),
+      ])
+      self.assertEqual(rc_bad, 2)
+
+      # NaN / Infinity in --stats-json fails cleanly with exit 2.
+      nan_json = d / "nan.json"
+      nan_json.write_text('{"scale_up": {"L25": NaN}}', encoding="utf-8")
+      rc_nan = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--stats-json",
+          str(nan_json),
+      ])
+      self.assertEqual(rc_nan, 2)
+
+      inf_json = d / "inf.json"
+      inf_json.write_text('{"scale_up": {"E21": Infinity}}', encoding="utf-8")
+      rc_inf = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--stats-json",
+          str(inf_json),
+      ])
+      self.assertEqual(rc_inf, 2)
+
+      # Non-jit_stats JSON (e.g. compiled: null) must not crash _load_jit_stats_full.
+      non_ks_json = d / "non_ks.json"
+      non_ks_json.write_text(
+          '{"name": "x", "compiled": null, "scale_up": {"L25": 1, "E21": 1, '
+          '"E22": 1, "K16": 1, "K17": 1, "L12": 1}}',
+          encoding="utf-8",
+      )
+      rc_non_ks = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--stats-json",
+          str(non_ks_json),
+      ])
+      self.assertEqual(rc_non_ks, 0)
+
+      # --stats-log must not double-count explicit L25/L12 with sub-counters/aliases.
+      dedup_log = d / "dedup.log"
+      dedup_log.write_text(
+          "L25=2 amac_loops_lowered=2 micro_buffers_inserted=0 "
+          "L12=3 partition_chains_wired=3 partition_chains=3/4 "
+          "E21=1 E22=1 K16=1 K17=1\n",
+          encoding="utf-8",
+      )
+      rc_dedup = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--stats-log",
+          str(dedup_log),
+          "--json",
+          str(rep_json),
+      ])
+      self.assertEqual(rc_dedup, 0)
+      dedup_dp = json.loads(rep_json.read_text(encoding="utf-8"))[
+          "scale_up_report"
+      ]["corpora"]["default"]["dead_pass_counters"]
+      self.assertEqual(dedup_dp["counters"]["L25"], 2)
+      self.assertEqual(dedup_dp["counters"]["L12"], 3)
+
+      # Negative counters must be treated as dead (report-only 0, strict 1).
+      neg_json = d / "neg.json"
+      neg_json.write_text(
+          json.dumps({
+              "scale_up": {
+                  "L25": 1,
+                  "E21": 1,
+                  "E22": 1,
+                  "K16": -1,
+                  "K17": 1,
+                  "L12": 1,
+              }
+          }),
+          encoding="utf-8",
+      )
+      rc_neg_ro = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--stats-json",
+          str(neg_json),
+          "--json",
+          str(rep_json),
+      ])
+      self.assertEqual(rc_neg_ro, 0)
+      self.assertEqual(
+          json.loads(rep_json.read_text(encoding="utf-8"))["scale_up_report"][
+              "corpora"
+          ]["default"]["dead_pass_counters"]["dead_passes"],
+          ["K16"],
+      )
+      rc_neg_strict = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--strict-scale-up",
+          "--stats-json",
+          str(neg_json),
+      ])
+      self.assertEqual(rc_neg_strict, 1)
+
+      # Missing explicit --stats-json / --stats-log fail closed with exit 2.
+      rc_miss_json = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--stats-json",
+          str(d / "does_not_exist.json"),
+      ])
+      self.assertEqual(rc_miss_json, 2)
+      rc_miss_log = jg.main([
+          "--dump-dir",
+          str(d),
+          "--skip-source-scan",
+          "--skip-objdump",
+          "--scale-up-report",
+          "--stats-log",
+          str(d / "does_not_exist.log"),
+      ])
+      self.assertEqual(rc_miss_log, 2)
+
 
 if __name__ == "__main__":
   unittest.main()
