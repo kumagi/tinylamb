@@ -486,12 +486,11 @@ TableStatistics BuildWindowStats(const Plan& child, const Schema& schema,
     }
   }
   TableStatistics out(schema);
-  out.Assign(
-      out_rows, std::move(cols), /*layout_generation=*/0,
-      child_stats.IsMeasured() ? std::optional<bool>(true) : std::nullopt,
-      /*row_sample=*/nullptr,
-      plan_detail::RemapFunctionalDeps(child_stats.FunctionalDeps(),
-                                       out_to_src));
+  out.Assign(out_rows, std::move(cols), /*layout_generation=*/0,
+             scaled.IsMeasured(),
+             /*row_sample=*/nullptr,
+             plan_detail::RemapFunctionalDeps(child_stats.FunctionalDeps(),
+                                              out_to_src));
   return out;
 }
 

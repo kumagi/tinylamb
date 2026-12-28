@@ -34,9 +34,11 @@
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/window_function_expression.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
@@ -110,6 +112,23 @@ TEST(WindowShapeTest, PolicyPicksTheShapeFromTheRowEstimate) {
   EXPECT_EQ(WindowPolicyForRows(std::numeric_limits<double>::quiet_NaN())
                 .memory_budget_bytes,
             0U);
+}
+
+TEST(WindowShapeTest, InsertsAfterEmptyAnalyzeDoNotRestoreMeasuredStats) {
+  const Schema sc = TwoColumnSchema();
+  Table table(sc, 1);
+  TableStatistics stats(sc);
+  const auto empty = ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {},
+                                               {}, {}, {}, 0.0);
+  stats.Assign(0, {empty, empty});
+  stats.SetModificationCount(20);
+
+  const WindowPlan window(std::make_shared<FullScanPlan>(table, stats),
+                          {Output("rn", RowNumber("g", true))});
+
+  EXPECT_EQ(window.GetStats().Rows(), 20U);
+  EXPECT_FALSE(window.GetStats().Column(0).IsMeasured());
+  EXPECT_FALSE(window.GetStats().IsMeasured());
 }
 
 TEST(WindowShapeTest, FixedWindowTypesSurvivePlanning) {
