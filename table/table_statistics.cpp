@@ -8196,20 +8196,36 @@ std::optional<double> EstimateScalarFunctionPredicate(
         lit_opt->IsNull() ? 1.0
                           : ClampProbability(Dbl(st.NullCount()) / total_rows);
   }
+  const double empty = std::min(nn, Dbl(arr->empty_count));
+  const double ne = std::max(0.0, nn - empty);
+  auto set_null_elem_unknown = [&](double match_rows) {
+    if (unknown_frac_out == nullptr || is_array_includes || !(ne > 0.0) ||
+        !(arr->avg_len > 0.0) || !(arr->elem_null_frac > 0.0)) {
+      return;
+    }
+    const double p_has_null =
+        arr->elem_null_frac >= 1.0
+            ? 1.0
+            : std::clamp(-std::expm1((nn * arr->avg_len / ne) *
+                                     std::log1p(-arr->elem_null_frac)),
+                         0.0, 1.0);
+    *unknown_frac_out = ClampProbability(
+        (std::max(0.0, ne - match_rows) * p_has_null) / total_rows);
+  };
   if (nn <= 0.0 || lit_opt->IsNull() || IsDoubleNaN(*lit_opt)) {
-    if (unknown_frac_out != nullptr && !is_array_includes &&
-        lit_opt->IsNull() && nn > 0.0) {
-      const double ne_null =
-          std::max(0.0, nn - std::min(nn, Dbl(arr->empty_count)));
-      *unknown_frac_out = ClampProbability(ne_null / total_rows);
+    if (unknown_frac_out != nullptr && !is_array_includes && nn > 0.0) {
+      if (lit_opt->IsNull()) {
+        *unknown_frac_out = ClampProbability(ne / total_rows);
+      } else {
+        set_null_elem_unknown(0.0);
+      }
     }
     return 0.0;
   }
-  const double empty = std::min(nn, Dbl(arr->empty_count));
-  const double ne = std::max(0.0, nn - empty);
   const double nn_elem_frac = std::clamp(1.0 - arr->elem_null_frac, 0.0, 1.0);
   const double total_nn_elems = nn * std::max(0.0, arr->avg_len) * nn_elem_frac;
   if (ne <= 0.0 || !(total_nn_elems > 0.0)) {
+    set_null_elem_unknown(0.0);
     return 0.0;
   }
   const double avg_nn_per_ne = total_nn_elems / ne;
@@ -8260,17 +8276,7 @@ std::optional<double> EstimateScalarFunctionPredicate(
       match_rows = 0.5;
     }
   }
-  if (unknown_frac_out != nullptr && !is_array_includes &&
-      arr->elem_null_frac > 0.0) {
-    const double p_has_null =
-        arr->elem_null_frac >= 1.0
-            ? 1.0
-            : std::clamp(-std::expm1((nn * std::max(0.0, arr->avg_len) / ne) *
-                                     std::log1p(-arr->elem_null_frac)),
-                         0.0, 1.0);
-    *unknown_frac_out = ClampProbability(
-        (std::max(0.0, ne - match_rows) * p_has_null) / total_rows);
-  }
+  set_null_elem_unknown(match_rows);
   return ClampProbability(match_rows / total_rows);
 }
 

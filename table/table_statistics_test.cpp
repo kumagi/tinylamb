@@ -2716,6 +2716,61 @@ TEST(TableStatisticsCeTest, ArrayLengthAndMembershipUseArrayColumnStats) {
   EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(sc, in_null), 0.0);
 }
 
+TEST(TableStatisticsCeTest,
+     NotInUnnestAccountsForNullElementsOnAllNullAndNaNEarlyReturns) {
+  const Schema sc("docs", {Column("arr", ValueType::kArray)});
+  auto make_stats = [&](size_t nn, size_t nulls, size_t empty_count,
+                        double avg_len, double elem_null_frac) {
+    ArrayColumnStats acs;
+    acs.empty_count = empty_count;
+    acs.min_len = empty_count > 0 ? 0 : 1;
+    acs.max_len = avg_len > 0.0 ? 4 : 0;
+    acs.avg_len = avg_len;
+    acs.elem_null_frac = elem_null_frac;
+    acs.elem_ndv = elem_null_frac < 1.0 ? 2 : 0;
+    ColumnStats cs = ColumnStats::FromRawParts(
+        ValueType::kArray, nn, nulls, nn > 0 ? 2 : 0, {}, {}, {}, {}, 1.0);
+    cs.SetCompositeStats(
+        std::make_shared<CompositeColumnStats>(CompositeColumnStats{acs}));
+    TableStatistics ts(sc);
+    ts.Assign(nn + nulls, {std::move(cs)}, 1, true);
+    return ts;
+  };
+  auto not_in_unnest = [](const Value& v) {
+    return UnaryExpressionExp(
+        FunctionCallExp(
+            "__quantified__",
+            {ConstantValueExp(v), ColumnValueExp("arr"),
+             ConstantValueExp(Value("=")), ConstantValueExp(Value("ANY"))}),
+        UnaryOperation::kNot);
+  };
+  const Value nan_val(std::numeric_limits<double>::quiet_NaN());
+
+  const TableStatistics all_null_elems = make_stats(800, 200, 200, 1.5, 1.0);
+  const TableStatistics all_null_zero_len = make_stats(800, 200, 200, 0.0, 1.0);
+  const TableStatistics half_null_elems = make_stats(1000, 0, 0, 2.0, 0.5);
+  const TableStatistics no_null_elems = make_stats(1000, 0, 0, 2.0, 0.0);
+  const TableStatistics all_null_arrays = make_stats(0, 1000, 0, 0.0, 1.0);
+
+  // 600 non-empty all-NULL arrays are UNKNOWN; 200 empty + 200 NULL are TRUE.
+  EXPECT_NEAR(
+      all_null_elems.EstimateSelectivity(sc, not_in_unnest(Value(int64_t{1}))),
+      0.4, 1e-9);
+  EXPECT_NEAR(all_null_elems.EstimateSelectivity(sc, not_in_unnest(nan_val)),
+              0.4, 1e-9);
+  // avg_len == 0 guards against fabricating NULL-element UNKNOWN mass.
+  EXPECT_DOUBLE_EQ(all_null_zero_len.EstimateSelectivity(
+                       sc, not_in_unnest(Value(int64_t{1}))),
+                   1.0);
+  // NaN with partial NULL elements: P(has NULL) = 1 - (1 - 0.5)^2 = 0.75.
+  EXPECT_NEAR(half_null_elems.EstimateSelectivity(sc, not_in_unnest(nan_val)),
+              0.25, 1e-9);
+  EXPECT_DOUBLE_EQ(
+      no_null_elems.EstimateSelectivity(sc, not_in_unnest(nan_val)), 1.0);
+  EXPECT_DOUBLE_EQ(
+      all_null_arrays.EstimateSelectivity(sc, not_in_unnest(nan_val)), 1.0);
+}
+
 TEST(TableStatisticsCeTest, ContainsSubstrAndRegexpUseBigramDfStats) {
   const Schema sc("logs", {Column("msg", ValueType::kVarChar)});
   StreamingStatsCollector collector(sc);
