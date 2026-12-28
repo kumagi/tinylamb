@@ -14549,4 +14549,160 @@ TEST(CascadesTest,
   }
 }
 
+TEST(CascadesTest,
+     ExtractCdcJoinBlockRejectsIneligibleAndPredicatelessNonInnerJoins) {
+  auto eq_cols = [](const char* lrel, const char* rrel) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(lrel, "k")),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(rrel, "k")));
+  };
+  auto k_schema = [](const char* name) {
+    return Schema(name, {Column("k", ValueType::kInt64)});
+  };
+
+  // 1. GenerateCdcForRoot (allow_opaque_leaves=false) fails closed on every
+  //    predicate-less non-inner join kind (both at root and nested below
+  //    inner).
+  const std::vector<std::pair<LogicalOperator, uint8_t>> non_inner_kinds = {
+      {LogicalOperator::kOuterJoin, 0},
+      {LogicalOperator::kOuterJoin, 1},
+      {LogicalOperator::kOuterJoin, 2},
+      {LogicalOperator::kSemiJoin, 0},
+      {LogicalOperator::kAntiJoin, 0},
+      {LogicalOperator::kAntiJoin, 1},
+      {LogicalOperator::kJoin, static_cast<uint8_t>(JoinKind::kMark)},
+      {LogicalOperator::kJoin, static_cast<uint8_t>(JoinKind::kSingle)},
+  };
+  for (const auto& [op, jt] : non_inner_kinds) {
+    for (const bool nested : {false, true}) {
+      Memo m;
+      (void)m.Build({"a", "b", "c"});
+      m.SetTableSchemas(
+          {{"a", k_schema("a")}, {"b", k_schema("b")}, {"c", k_schema("c")}});
+      const GroupId ga = m.EnsureGroup({"a"});
+      const GroupId gb = m.EnsureGroup({"b"});
+      const GroupId gc = m.EnsureGroup({"c"});
+      const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_nopred");
+      ASSERT_TRUE(m.AddExpression(
+          gab, LogicalExpression{
+                   .operation = op, .children = {ga, gb}, .join_type = jt}));
+      GroupId root = gab;
+      std::vector<std::string> rels = {"a", "b"};
+      if (nested) {
+        root = m.EnsureDerivedGroup({"a", "b", "c"}, "abc_top");
+        ASSERT_TRUE(
+            m.AddExpression(root, m.NewJoin(gab, gc, eq_cols("a", "c"))));
+        rels = {"a", "b", "c"};
+      }
+
+      EXPECT_FALSE(m.GenerateCdcForRoot(root, rels).has_value())
+          << "op=" << static_cast<int>(op) << " jt=" << static_cast<int>(jt)
+          << " nested=" << nested;
+    }
+  }
+
+  // 2. GenerateCdcForRoot fails closed on target_list, output_schema,
+  //    correlated_columns, and demand_guard even when a join has a predicate
+  //    (and even if an eligible sibling follows in the same group).
+  for (int mode = 0; mode < 4; ++mode) {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    m.SetTableSchemas({{"a", k_schema("a")}, {"b", k_schema("b")}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_inelig");
+    LogicalExpression inelig = m.NewJoin(ga, gb, eq_cols("a", "b"));
+    if (mode == 0) {
+      inelig.target_list = {
+          NamedExpression("k", ColumnValueExp(ColumnName("a", "k")))};
+    } else if (mode == 1) {
+      inelig.output_schema =
+          Schema("", {Column(ColumnName("a", "k"), ValueType::kInt64)});
+    } else if (mode == 2) {
+      inelig.correlated_columns = {ColumnName("outer", "x")};
+    } else {
+      inelig.demand_guard = ConstantValueExp(Value(int64_t{1}));
+    }
+    ASSERT_TRUE(m.AddExpression(gab, std::move(inelig)));
+    ASSERT_TRUE(m.AddExpression(gab, m.NewJoin(gb, ga, eq_cols("a", "b"))));
+
+    EXPECT_FALSE(m.GenerateCdcForRoot(gab, {"a", "b"}).has_value())
+        << "mode=" << mode;
+  }
+
+  // 3. Predicate-less inner / cross joins and predicated kSingle still succeed
+  //    in GenerateCdcForRoot.
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    m.SetTableSchemas({{"a", k_schema("a")}, {"b", k_schema("b")}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId g_cross = m.EnsureDerivedGroup({"a", "b"}, "ab_cross");
+    ASSERT_TRUE(m.AddExpression(
+        g_cross, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                   .children = {ga, gb}}));
+    const GroupId g_single = m.EnsureDerivedGroup({"a", "b"}, "ab_single_ok");
+    ASSERT_TRUE(m.AddExpression(
+        g_single, LogicalExpression{
+                      .operation = LogicalOperator::kJoin,
+                      .children = {ga, gb},
+                      .predicate = eq_cols("a", "b"),
+                      .join_type = static_cast<uint8_t>(JoinKind::kSingle)}));
+
+    EXPECT_TRUE(m.GenerateCdcForRoot(g_cross, {"a", "b"}).has_value());
+    EXPECT_TRUE(m.GenerateCdcForRoot(g_single, {"a", "b"}).has_value());
+  }
+
+  // 4. With allow_opaque_leaves=true, a predicate-less LEFT OUTER join stays
+  //    an opaque leaf so the enclosing 4-table block can still reorder around
+  //    it without pulling it apart.
+  {
+    Memo m;
+    (void)m.Build({"a", "b", "c", "d"});
+    m.SetTableSchemas({{"a", k_schema("a")},
+                       {"b", k_schema("b")},
+                       {"c", k_schema("c")},
+                       {"d", k_schema("d")}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gd = m.EnsureGroup({"d"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_lo_nopred");
+    ASSERT_TRUE(m.AddExpression(
+        gab, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                               .children = {ga, gb},
+                               .join_type = 0}));
+    const GroupId gabc = m.EnsureDerivedGroup({"a", "b", "c"}, "abc_in");
+    ASSERT_TRUE(m.AddExpression(gabc, m.NewJoin(gab, gc, eq_cols("a", "c"))));
+    const GroupId root = m.EnsureDerivedGroup({"a", "b", "c", "d"}, "abcd_in");
+    ASSERT_TRUE(m.AddExpression(root, m.NewJoin(gabc, gd, eq_cols("c", "d"))));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(root);
+    const Memo& out = search.GetMemo();
+
+    EXPECT_TRUE(out.JoinEnumerationClaimed(root));
+    bool saw_opaque_ab_with_cd = false;
+    bool saw_split_ab = false;
+    for (const LogicalExpression& e : out.Get(root).expressions) {
+      if (e.children.size() != 2) {
+        continue;
+      }
+      const auto& lr = out.Get(e.children[0]).relations;
+      const auto& rr = out.Get(e.children[1]).relations;
+      const std::vector<std::string> ab{"a", "b"};
+      const std::vector<std::string> cd{"c", "d"};
+      if ((lr == ab && rr == cd) || (lr == cd && rr == ab)) {
+        saw_opaque_ab_with_cd = true;
+      }
+      if (e.operation == LogicalOperator::kOuterJoin) {
+        saw_split_ab = true;
+      }
+    }
+    EXPECT_TRUE(saw_opaque_ab_with_cd);
+    EXPECT_FALSE(saw_split_ab);
+  }
+}
+
 }  // namespace tinylamb::cascades
