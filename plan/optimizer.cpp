@@ -4351,7 +4351,10 @@ bool LogicalSubtreeHasNullableSource(
   if (rd::OneOf(op, Op::kOuterJoin, Op::kApply, Op::kCteConsumer,
                 Op::kDerivedPlan, Op::kValues, Op::kUnnest,
                 Op::kRecursiveCte) ||
-      rd::IsSetOp(op)) {
+      rd::IsSetOp(op) ||
+      (op == Op::kJoin &&
+       (node->expr.join_type == static_cast<uint8_t>(JoinKind::kSingle) ||
+        node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark)))) {
     return true;
   }
   return rg::any_of(node->kids, [](const auto& k) {
@@ -4385,36 +4388,46 @@ void SimplifyLogicalTreeExpressions(
     return true;
   };
 
-  const auto rewrite_value_expr = [&](Expr& e) {
-    if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
-        rd::ContainsAggregate(e) || !all_cols_in_schema(e)) {
-      return;
-    }
-    const ScopedActiveRewriteSchema guard(&search_sc, trust_nn);
-    ExpressionRewriter val_rw(val_rules);
-    val_rw.set_schema(&search_sc, trust_nn);
-    auto rw1 = val_rw.TryRewrite(e, RewriteContext::kValue);
-    if (!rw1.HasValue() || !rw1.Value()) {
-      return;
-    }
-    Expr typed1 = RewriteTypedArithmetic(rw1.Value(), search_sc);
-    if (!typed1) {
-      return;
-    }
-    if (typed1.get() != rw1.Value().get()) {
-      auto rw2 = val_rw.TryRewrite(typed1, RewriteContext::kValue);
-      if (rw2.HasValue() && rw2.Value()) {
-        Expr typed2 = RewriteTypedArithmetic(rw2.Value(), search_sc);
-        if (typed2) {
-          typed1 = std::move(typed2);
+  const auto rewrite_value_expr =
+      [&](Expr& e, std::optional<bool> trust_override = std::nullopt) {
+        if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
+            rd::ContainsAggregate(e) || !all_cols_in_schema(e)) {
+          return;
         }
-      }
-    }
-    if (typed1.get() != e.get()) {
-      e = std::move(typed1);
-      node->is_base_group = false;
-    }
-  };
+        const bool val_trust_nn = trust_override.value_or(trust_nn);
+        const ScopedActiveRewriteSchema guard(&search_sc, val_trust_nn);
+        Opt<ExpressionRuleSet> val_no_not_cmp;
+        const ExpressionRuleSet* active_val_rules = &val_rules;
+        if (ContainsNotOfOrderedDoubleComparison(e, search_sc) &&
+            val_rules.Contains("not_comparison")) {
+          val_no_not_cmp = val_rules;
+          val_no_not_cmp->Remove("not_comparison");
+          active_val_rules = &*val_no_not_cmp;
+        }
+        ExpressionRewriter val_rw(*active_val_rules);
+        val_rw.set_schema(&search_sc, val_trust_nn);
+        auto rw1 = val_rw.TryRewrite(e, RewriteContext::kValue);
+        if (!rw1.HasValue() || !rw1.Value()) {
+          return;
+        }
+        Expr typed1 = RewriteTypedArithmetic(rw1.Value(), search_sc);
+        if (!typed1) {
+          return;
+        }
+        if (typed1.get() != rw1.Value().get()) {
+          auto rw2 = val_rw.TryRewrite(typed1, RewriteContext::kValue);
+          if (rw2.HasValue() && rw2.Value()) {
+            Expr typed2 = RewriteTypedArithmetic(rw2.Value(), search_sc);
+            if (typed2) {
+              typed1 = std::move(typed2);
+            }
+          }
+        }
+        if (typed1.get() != e.get()) {
+          e = std::move(typed1);
+          node->is_base_group = false;
+        }
+      };
 
   const auto rewrite_pred_expr = [&](Expr& e, bool pred_trust_nn) {
     if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
@@ -4448,14 +4461,29 @@ void SimplifyLogicalTreeExpressions(
     }
   };
 
-  const bool pred_trust_nn = trust_nn && op != Op::kOuterJoin;
+  const bool pred_trust_nn =
+      trust_nn && op != Op::kOuterJoin &&
+      !(op == Op::kJoin &&
+        (node->expr.join_type == static_cast<uint8_t>(JoinKind::kSingle) ||
+         node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark)));
+  const bool three_valued_join =
+      (op == Op::kAntiJoin &&
+       node->expr.join_type ==
+           static_cast<uint8_t>(JoinKind::kNullAwareAnti)) ||
+      (op == Op::kJoin &&
+       node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark) &&
+       node->expr.mark_null_aware);
   if (node->scan_filter) {
     rewrite_pred_expr(node->scan_filter, pred_trust_nn);
   }
   if (node->expr.predicate && *node->expr.predicate &&
       rd::OneOf(op, Op::kSelection, Op::kJoin, Op::kOuterJoin, Op::kSemiJoin,
                 Op::kAntiJoin)) {
-    rewrite_pred_expr(*node->expr.predicate, pred_trust_nn);
+    if (three_valued_join) {
+      rewrite_value_expr(*node->expr.predicate, pred_trust_nn);
+    } else {
+      rewrite_pred_expr(*node->expr.predicate, pred_trust_nn);
+    }
   }
   if (rd::OneOf(op, Op::kProjection, Op::kSort, Op::kTopN)) {
     for (Named& t : node->expr.target_list) {
@@ -4503,9 +4531,13 @@ void SimplifyLogicalTreeExpressions(
   for (size_t i = 0; i < node->kids.size(); ++i) {
     const bool kid_nullable =
         inside_nullable ||
-        (op == Op::kOuterJoin &&
-         ((node->expr.join_type == 0 && i == 1) ||
-          (node->expr.join_type == 1 && i == 0) || node->expr.join_type == 2));
+        (op == Op::kOuterJoin && ((node->expr.join_type == 0 && i == 1) ||
+                                  (node->expr.join_type == 1 && i == 0) ||
+                                  node->expr.join_type == 2)) ||
+        (op == Op::kJoin &&
+         (node->expr.join_type == static_cast<uint8_t>(JoinKind::kSingle) ||
+          node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark)) &&
+         i == 1);
     SimplifyLogicalTreeExpressions(node->kids[i].get(), search_sc, base_rules,
                                    kid_nullable, val_rules, pred_rules,
                                    pred_no_not_cmp);

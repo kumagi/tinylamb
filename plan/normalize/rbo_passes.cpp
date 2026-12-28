@@ -115,6 +115,21 @@ const ExpressionRuleSet& Stage1bPredNoNotCmpRules() {
   return kRules;
 }
 
+const ExpressionRuleSet& Stage1bValueRules() {
+  static const ExpressionRuleSet kRules =
+      Stage1bPredRules().FilterValueContext();
+  return kRules;
+}
+
+const ExpressionRuleSet& Stage1bValueNoNotCmpRules() {
+  static const ExpressionRuleSet kRules = [] {
+    ExpressionRuleSet rs = Stage1bValueRules();
+    rs.Remove("not_comparison");
+    return rs;
+  }();
+  return kRules;
+}
+
 // Per-PassManager state shared across Stage 1b fixed-point rounds so:
 // - expression re-simplification is completely skipped when no prior pass
 //   mutated the tree (`dirty == false`),
@@ -282,7 +297,15 @@ size_t SimplifyDirtyTreeExpressionsRec(
       !(op == LO::kJoin &&
         (node->expr.join_type == static_cast<uint8_t>(JoinKind::kSingle) ||
          node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark)));
-  const uint8_t ctx_bit = pred_trust_nn ? uint8_t{2} : uint8_t{1};
+  // Null-aware anti and 3VL mark joins observe FALSE vs UNKNOWN distinctly, so
+  // their join predicates must be simplified under value-context rules only.
+  const bool three_valued_join =
+      (op == LO::kAntiJoin &&
+       node->expr.join_type ==
+           static_cast<uint8_t>(JoinKind::kNullAwareAnti)) ||
+      (op == LO::kJoin &&
+       node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark) &&
+       node->expr.mark_null_aware);
   std::optional<bool> can_rename_opt;
   auto can_rename = [&]() -> bool {
     if (!can_rename_opt.has_value()) {
@@ -321,11 +344,16 @@ size_t SimplifyDirtyTreeExpressionsRec(
            });
   };
 
-  auto rewrite_pred = [&](Expr& e, bool preserve_base_group) -> bool {
+  auto rewrite_pred = [&](Expr& e, bool preserve_base_group,
+                          bool value_ctx) -> bool {
     if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
         rd::ContainsAggregate(e)) {
       return false;
     }
+    const uint8_t ctx_bit = static_cast<uint8_t>((pred_trust_nn ? 2U : 1U)
+                                                 << (value_ctx ? 2U : 0U));
+    const SV key_prefix = value_ctx ? (pred_trust_nn ? "v1:" : "v0:")
+                                    : (pred_trust_nn ? "p1:" : "p0:");
     if (const auto it = state.seen_ptrs.find(e.get());
         it != state.seen_ptrs.end() && (it->second & ctx_bit) != 0) {
       return false;
@@ -350,19 +378,23 @@ size_t SimplifyDirtyTreeExpressionsRec(
     const Expr before_canon = rd::CanonicalizeConjuncts(e);
     const Str before_id =
         rd::ExpressionIdentity(before_canon ? before_canon : e);
-    const Str before_key = (pred_trust_nn ? "1:" : "0:") + before_id;
+    const Str before_key = Str(key_prefix) + before_id;
     if (state.seen_pred_keys.contains(before_key)) {
       state.MarkSeenPtr(e, ctx_bit);
       return false;
     }
     const ScopedActiveRewriteSchema guard(&search_sc, pred_trust_nn);
+    const bool avoid_not_cmp =
+        ContainsNotOfOrderedDoubleComparison(e, search_sc);
     const ExpressionRuleSet& rules =
-        ContainsNotOfOrderedDoubleComparison(e, search_sc)
-            ? Stage1bPredNoNotCmpRules()
-            : Stage1bPredRules();
+        value_ctx
+            ? (avoid_not_cmp ? Stage1bValueNoNotCmpRules()
+                             : Stage1bValueRules())
+            : (avoid_not_cmp ? Stage1bPredNoNotCmpRules() : Stage1bPredRules());
     ExpressionRewriter pred_rw(rules);
     pred_rw.set_schema(&search_sc, pred_trust_nn);
-    auto rw_or = pred_rw.TryRewrite(e, RewriteContext::kPredicate);
+    auto rw_or = pred_rw.TryRewrite(
+        e, value_ctx ? RewriteContext::kValue : RewriteContext::kPredicate);
     if (!rw_or.HasValue() || !rw_or.Value()) {
       state.MarkSeenPtr(e, ctx_bit);
       state.MarkSeenKey(before_key);
@@ -383,7 +415,7 @@ size_t SimplifyDirtyTreeExpressionsRec(
       return false;
     }
     state.MarkSeenPtr(typed, ctx_bit);
-    state.MarkSeenKey((pred_trust_nn ? "1:" : "0:") + after_id);
+    state.MarkSeenKey(Str(key_prefix) + after_id);
     e = std::move(typed);
     if (!preserve_base_group) {
       node->is_base_group = false;
@@ -400,7 +432,8 @@ size_t SimplifyDirtyTreeExpressionsRec(
       rewrite_pred(node->scan_filter,
                    !node->branch_local &&
                        (op == LO::kScan ||
-                        (op == LO::kDerivedPlan && node->expr.derived_plan)))) {
+                        (op == LO::kDerivedPlan && node->expr.derived_plan)),
+                   /*value_ctx=*/false)) {
     if (EvalConstPred(node->scan_filter) == ConstTruth::kTrue) {
       node->scan_filter.reset();
       node->is_base_group = false;
@@ -410,7 +443,8 @@ size_t SimplifyDirtyTreeExpressionsRec(
   if (node->expr.predicate && *node->expr.predicate &&
       rd::OneOf(op, LO::kSelection, LO::kJoin, LO::kOuterJoin, LO::kSemiJoin,
                 LO::kAntiJoin) &&
-      rewrite_pred(*node->expr.predicate, /*preserve_base_group=*/false)) {
+      rewrite_pred(*node->expr.predicate, /*preserve_base_group=*/false,
+                   three_valued_join)) {
     ++rw;
   }
   for (size_t i = 0; i < node->kids.size(); ++i) {
@@ -420,7 +454,8 @@ size_t SimplifyDirtyTreeExpressionsRec(
                                   (node->expr.join_type == 1 && i == 0) ||
                                   node->expr.join_type == 2)) ||
         (op == LO::kJoin &&
-         node->expr.join_type == static_cast<uint8_t>(JoinKind::kSingle) &&
+         (node->expr.join_type == static_cast<uint8_t>(JoinKind::kSingle) ||
+          node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark)) &&
          i == 1);
     rw += SimplifyDirtyTreeExpressionsRec(node->kids[i].get(), search_sc,
                                           kid_nullable, state);

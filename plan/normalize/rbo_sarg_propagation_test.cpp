@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "common/join_kind.hpp"
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -1839,6 +1840,149 @@ TEST(RboSargPropagationTest, LogicalWindowTopKChecksWindowTargetSafeToDrop) {
                     1),
             std::optional<size_t>{1});
   EXPECT_EQ(run_win({{"$win0", safe_rn}}, 0), std::optional<size_t>{0});
+}
+
+TEST(RboSargPropagationTest, Stage1bUsesValueContextForThreeValuedJoins) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+
+  Schema lsc("l", {Column(ColumnName("l", "x"), ValueType::kInt64)});
+  Schema rsc("r", {Column(ColumnName("r", "y"), ValueType::kInt64)});
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+
+  normalize::RboOptions simp_only;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "simplify_selections_and_joins") {
+      simp_only.disabled_passes.insert(name);
+    }
+  }
+
+  const auto dirty_scan = [](const char* rel) {
+    auto scan = normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = rel}, {}, {rel});
+    return normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = ConstantValueExp(Value(true))},
+        std::move(scan));
+  };
+  const auto make_join = [&](LO op, JoinKind jk, bool mark_na,
+                             Expression pred) {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(dirty_scan("l"));
+    kids.push_back(dirty_scan("r"));
+    LE le{.operation = op,
+          .predicate = std::move(pred),
+          .join_type = static_cast<uint8_t>(jk),
+          .mark_null_aware = mark_na};
+    if (jk == JoinKind::kMark) {
+      le.mark_column = ColumnName("", "__mk");
+    }
+    return normalize::MakeLogicalNode(std::move(le), std::move(kids),
+                                      {"l", "r"});
+  };
+
+  // Include nullable `l.x = r.y` so `NullAwareAntiPredAlwaysTwoValued` keeps
+  // `kNullAwareAnti` three-valued instead of reducing it to 2VL `kAnti`.
+  const auto nullable_and = [](Expression rhs) {
+    return BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")), BO::kEquals,
+                            ColumnValueExp(ColumnName("r", "y"))),
+        BO::kAnd, std::move(rhs));
+  };
+  const auto indf_pred = [&]() {
+    return nullable_and(BinaryExpressionExp(
+        ColumnValueExp(ColumnName("l", "x")), BO::kIsNotDistinctFrom,
+        ConstantValueExp(Value(int64_t{1}))));
+  };
+  const auto coalesce_pred = [&]() {
+    return nullable_and(BinaryExpressionExp(
+        FunctionCallExp("COALESCE", {ColumnValueExp(ColumnName("l", "x")),
+                                     ConstantValueExp(Value(int64_t{1}))}),
+        BO::kEquals, ConstantValueExp(Value(int64_t{2}))));
+  };
+  const auto self_eq_pred = [&]() {
+    return nullable_and(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")), BO::kEquals,
+                            ColumnValueExp(ColumnName("l", "x"))));
+  };
+
+  // 1. Null-aware anti and 3VL mark joins preserve 3VL FALSE vs UNKNOWN.
+  for (const bool is_mark : {false, true}) {
+    const LO op = is_mark ? LO::kJoin : LO::kAntiJoin;
+    const JoinKind jk = is_mark ? JoinKind::kMark : JoinKind::kNullAwareAnti;
+
+    normalize::LogicalTree t_indf{
+        .root = make_join(op, jk, is_mark, indf_pred()), .context_memo = &memo};
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(t_indf, simp_only).HasValue());
+    EXPECT_EQ(t_indf.root->expr.join_type, static_cast<uint8_t>(jk));
+    EXPECT_NE(
+        (*t_indf.root->expr.predicate)->ToString().find("IS NOT DISTINCT"),
+        std::string::npos)
+        << (*t_indf.root->expr.predicate)->ToString();
+
+    normalize::LogicalTree t_coal{
+        .root = make_join(op, jk, is_mark, coalesce_pred()),
+        .context_memo = &memo};
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(t_coal, simp_only).HasValue());
+    EXPECT_EQ(t_coal.root->expr.join_type, static_cast<uint8_t>(jk));
+    EXPECT_NE((*t_coal.root->expr.predicate)->ToString().find("coalesce"),
+              std::string::npos)
+        << (*t_coal.root->expr.predicate)->ToString();
+
+    normalize::LogicalTree t_eq{
+        .root = make_join(op, jk, is_mark, self_eq_pred()),
+        .context_memo = &memo};
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(t_eq, simp_only).HasValue());
+    EXPECT_EQ(t_eq.root->expr.join_type, static_cast<uint8_t>(jk));
+    EXPECT_EQ((*t_eq.root->expr.predicate)->ToString().find("IS NOT NULL"),
+              std::string::npos)
+        << (*t_eq.root->expr.predicate)->ToString();
+  }
+
+  // 2. Non-3VL anti and non-null-aware mark joins still get predicate-context
+  //    simplification (`x IS NOT DISTINCT FROM 1 -> x = 1`).
+  for (const bool is_mark : {false, true}) {
+    const LO op = is_mark ? LO::kJoin : LO::kAntiJoin;
+    const JoinKind jk = is_mark ? JoinKind::kMark : JoinKind::kAnti;
+    normalize::LogicalTree t_2vl{.root = make_join(op, jk, false, indf_pred()),
+                                 .context_memo = &memo};
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(t_2vl, simp_only).HasValue());
+    EXPECT_EQ((*t_2vl.root->expr.predicate)->ToString().find("IS NOT DISTINCT"),
+              std::string::npos)
+        << (*t_2vl.root->expr.predicate)->ToString();
+  }
+
+  // 3. Shared Expr pointer between 2VL and 3VL joins does not collide in
+  //    RboRoundState seen_ptrs / seen_pred_keys in either traversal order.
+  for (const bool three_val_first : {false, true}) {
+    const Expression shared = indf_pred();
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    auto inner = make_join(LO::kJoin, JoinKind::kInner, false, shared);
+    auto naa =
+        make_join(LO::kAntiJoin, JoinKind::kNullAwareAnti, false, shared);
+    if (three_val_first) {
+      kids.push_back(std::move(naa));
+      kids.push_back(std::move(inner));
+    } else {
+      kids.push_back(std::move(inner));
+      kids.push_back(std::move(naa));
+    }
+    normalize::LogicalTree tree{
+        .root = normalize::MakeLogicalNode(LE{.operation = LO::kUnionAll},
+                                           std::move(kids), {"l", "r"}),
+        .context_memo = &memo};
+    ASSERT_TRUE(normalize::NormalizeLogicalTree(tree, simp_only).HasValue());
+    const auto& inner_node = *tree.root->kids[three_val_first ? 1 : 0];
+    const auto& naa_node = *tree.root->kids[three_val_first ? 0 : 1];
+    EXPECT_EQ((*inner_node.expr.predicate)->ToString().find("IS NOT DISTINCT"),
+              std::string::npos)
+        << (*inner_node.expr.predicate)->ToString();
+    EXPECT_NE((*naa_node.expr.predicate)->ToString().find("IS NOT DISTINCT"),
+              std::string::npos)
+        << (*naa_node.expr.predicate)->ToString();
+  }
 }
 
 }  // namespace

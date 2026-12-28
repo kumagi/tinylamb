@@ -11436,4 +11436,173 @@ TEST_F(OptimizerTest, ShadowedCteNamesNeverResolveToBaseTables) {
   EXPECT_EQ(exists_cte.find("$sub_"), std::string::npos) << exists_cte;
 }
 
+TEST_F(OptimizerTest, OptimizeLogicalUsesValueContextForThreeValuedJoins) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using UO = UnaryOperation;
+
+  TransactionContext setup = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, left_tbl,
+      rs_->CreateTable(setup,
+                       Schema("TvlLeft", {Column("x", ValueType::kInt64)})));
+  ASSERT_SUCCESS(left_tbl.Insert(setup.txn_, Row({Value()})).GetStatus());
+  ASSERT_SUCCESS(
+      left_tbl.Insert(setup.txn_, Row({Value(int64_t{1})})).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, right_tbl,
+      rs_->CreateTable(
+          setup,
+          Schema("TvlRight", {Column("y", ValueType::kInt64),
+                              Column("nn", ValueType::kInt64,
+                                     Constraint(Constraint::kNotNull))})));
+  ASSERT_SUCCESS(
+      right_tbl.Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+          .GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  const auto make_scan = [](const std::string& alias) {
+    return normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = alias}, {}, {alias});
+  };
+  const auto coalesce_eq = []() {
+    return BinaryExpressionExp(
+        FunctionCallExp("COALESCE", {ColumnValueExp(ColumnName("l", "x")),
+                                     ConstantValueExp(Value(int64_t{1}))}),
+        BO::kEquals, ConstantValueExp(Value(int64_t{2})));
+  };
+  const auto indf_eq = []() {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")),
+                               BO::kIsNotDistinctFrom,
+                               ConstantValueExp(Value(int64_t{2})));
+  };
+  const auto self_eq = []() {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")),
+                               BO::kEquals,
+                               ColumnValueExp(ColumnName("l", "x")));
+  };
+  const auto drain = [&](const Plan& plan, TransactionContext& ctx) {
+    Executor ex = plan->EmitExecutor(ctx);
+    std::vector<Row> out;
+    Row row;
+    while (ex->Next(&row, nullptr)) {
+      out.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(ex->GetStatus(), Status::kSuccess)
+        << ex->GetStatus().GetMessage();
+    return out;
+  };
+  const auto run_join = [&](LO op, JoinKind jk, bool mark_na, Expression pred,
+                            std::string* plan_text_out = nullptr) {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(make_scan("l"));
+    kids.push_back(make_scan("r"));
+    LE le{.operation = op,
+          .predicate = std::move(pred),
+          .join_type = static_cast<uint8_t>(jk),
+          .mark_null_aware = mark_na};
+    if (jk == JoinKind::kMark) {
+      le.mark_column = ColumnName("", "__mk");
+    }
+    LogicalQuery lq;
+    lq.tree.root =
+        normalize::MakeLogicalNode(std::move(le), std::move(kids), {"l", "r"});
+    lq.base_tables = {{"l", "TvlLeft"}, {"r", "TvlRight"}};
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    auto res = Optimizer::OptimizeLogical(std::move(lq), ctx);
+    EXPECT_TRUE(res.HasValue()) << res.GetStatus().GetMessage();
+    std::vector<Row> out;
+    if (res.HasValue()) {
+      if (plan_text_out != nullptr) {
+        *plan_text_out = PlanText(res.Value().plan);
+      }
+      out = drain(res.Value().plan, ctx);
+    }
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+    return out;
+  };
+
+  // For l.x = NULL, COALESCE(l.x, 1) = 2 and l.x IS NOT DISTINCT FROM 2 are
+  // FALSE (not UNKNOWN), so kNullAwareAnti keeps both rows.
+  std::string naa_coal_plan;
+  const std::vector<Row> naa_coal =
+      run_join(LO::kAntiJoin, JoinKind::kNullAwareAnti, false, coalesce_eq(),
+               &naa_coal_plan);
+  EXPECT_EQ(naa_coal.size(), 2U) << naa_coal_plan;
+
+  std::string naa_indf_plan;
+  const std::vector<Row> naa_indf =
+      run_join(LO::kAntiJoin, JoinKind::kNullAwareAnti, false, indf_eq(),
+               &naa_indf_plan);
+  EXPECT_EQ(naa_indf.size(), 2U) << naa_indf_plan;
+
+  // For l.x = NULL, l.x = l.x is UNKNOWN (not FALSE), so kNullAwareAnti MUST
+  // drop the NULL row (and also drops l.x = 1 because 1 = 1 is TRUE).
+  std::string naa_self_plan;
+  const std::vector<Row> naa_self =
+      run_join(LO::kAntiJoin, JoinKind::kNullAwareAnti, false, self_eq(),
+               &naa_self_plan);
+  EXPECT_EQ(naa_self.size(), 0U) << naa_self_plan;
+
+  // 3VL kMark keeps mark=0 (FALSE) for COALESCE(NULL, 1) = 2 and NULL for
+  // NULL = NULL.
+  const std::vector<Row> mk_coal =
+      run_join(LO::kJoin, JoinKind::kMark, true, coalesce_eq());
+  ASSERT_EQ(mk_coal.size(), 2U);
+  for (const Row& row : mk_coal) {
+    EXPECT_EQ(row[1], Value(int64_t{0}));
+  }
+
+  const std::vector<Row> mk_self =
+      run_join(LO::kJoin, JoinKind::kMark, true, self_eq());
+  ASSERT_EQ(mk_self.size(), 2U);
+  bool saw_null_mark = false;
+  bool saw_true_mark = false;
+  for (const Row& row : mk_self) {
+    if (row[0].IsNull()) {
+      saw_null_mark = row[1].IsNull();
+    } else if (row[0] == Value(int64_t{1})) {
+      saw_true_mark = row[1] == Value(int64_t{1});
+    }
+  }
+  EXPECT_TRUE(saw_null_mark);
+  EXPECT_TRUE(saw_true_mark);
+
+  // Aligning kid_nullable for kSingle / kMark suppresses NOT NULL folding on
+  // their right child inside SimplifyLogicalTreeExpressions.
+  for (const JoinKind jk : {JoinKind::kSingle, JoinKind::kMark}) {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(make_scan("l"));
+    auto rscan = make_scan("r");
+    rscan->scan_filter = UnaryExpressionExp(
+        ColumnValueExp(ColumnName("r", "nn")), UO::kIsNotNull);
+    kids.push_back(std::move(rscan));
+    LE le{.operation = LO::kJoin,
+          .predicate = BinaryExpressionExp(
+              ColumnValueExp(ColumnName("l", "x")), BO::kEquals,
+              ColumnValueExp(ColumnName("r", "y"))),
+          .join_type = static_cast<uint8_t>(jk),
+          .mark_null_aware = (jk == JoinKind::kMark)};
+    if (jk == JoinKind::kMark) {
+      le.mark_column = ColumnName("", "__mk");
+    }
+    LogicalQuery lq;
+    lq.tree.root =
+        normalize::MakeLogicalNode(std::move(le), std::move(kids), {"l", "r"});
+    lq.base_tables = {{"l", "TvlLeft"}, {"r", "TvlRight"}};
+    OptimizerOptions opts = OptimizerOptions::Default();
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      opts.disabled_rbo_passes.insert(name);
+    }
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx, opts));
+    const std::string ptxt = PlanText(res.plan);
+    EXPECT_NE(ptxt.find("IS NOT NULL"), std::string::npos) << ptxt;
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+}
+
 }  // namespace tinylamb
