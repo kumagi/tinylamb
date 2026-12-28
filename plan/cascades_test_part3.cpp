@@ -3,12 +3,15 @@
 #include <cstdlib>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/random_string.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
@@ -6200,6 +6203,137 @@ TEST(CascadesTest, FactorJoinCompositeKeyConditionalSelectivity) {
   const JoinCeOutcome disjoint = eval_three("li", "ps_disj", tdisj, stdisj);
   EXPECT_EQ(disjoint.ce.source, JoinCeSource::kFactorJoin);
   EXPECT_DOUBLE_EQ(disjoint.ce.rows, 0.0);
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
+TEST(CascadesTest, SolveJoinOrderResolvesZeroDopToConfiguredCapAndAlignsCost) {
+  const auto solve_pair = [](size_t dop, double out_rows) {
+    Memo m;
+    const Schema sc("t", {Column("k", ValueType::kInt64)});
+    m.SetTableSchemas({{"l", sc}, {"r", sc}});
+    m.SetRelationRows({{"l", 10000.0}, {"r", 10000.0}});
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("r", "k")));
+    EXPECT_TRUE(m.TryBuild({"l", "r"}, {{eq, {"l", "r"}}}).HasValue());
+    m.SetJoinCardinalityCallback(
+        [out_rows](const join_order::JoinCardinalityInput&) {
+          return out_rows;
+        });
+    m.SetJoinCostBudget(size_t{64} << 20, dop);
+    const auto res = m.SolveJoinOrder({"l", "r"});
+    EXPECT_NE(res.root, nullptr);
+    return res.root ? res.root->cost : -1.0;
+  };
+
+  size_t hw_cap = 1;
+  {
+    const ScopedQueryParallelismBudget uncontended(nullptr, 1);
+    hw_cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+  }
+  const size_t cap8 = std::min(hw_cap, size_t{8});
+  std::atomic<size_t> outstanding{16};
+  std::atomic<size_t> reads{8};
+
+  double auto_under_load = 0.0;
+  double explicit_cap8 = 0.0;
+  double auto_slot1 = 0.0;
+  double explicit_1 = 0.0;
+  {
+    const ScopedQueryParallelismBudget budget(&outstanding, 8, &reads);
+    auto_under_load = solve_pair(/*dop=*/0, /*out_rows=*/1000.0);
+    explicit_cap8 = solve_pair(/*dop=*/cap8, /*out_rows=*/1000.0);
+  }
+  {
+    const ScopedQueryParallelismBudget tight(&outstanding, 1, &reads);
+    auto_slot1 = solve_pair(/*dop=*/0, /*out_rows=*/1000.0);
+    explicit_1 = solve_pair(/*dop=*/1, /*out_rows=*/1000.0);
+  }
+  const double non_expanding_small = solve_pair(/*dop=*/1, /*out_rows=*/10.0);
+  const double non_expanding_mid = solve_pair(/*dop=*/1, /*out_rows=*/5000.0);
+  const double expanding = solve_pair(/*dop=*/1, /*out_rows=*/50000.0);
+
+  EXPECT_DOUBLE_EQ(auto_under_load, explicit_cap8);
+  EXPECT_DOUBLE_EQ(auto_slot1, explicit_1);
+  if (cap8 >= 2) {
+    EXPECT_LT(auto_under_load, explicit_1);
+  }
+  EXPECT_DOUBLE_EQ(non_expanding_small, non_expanding_mid);
+  EXPECT_GT(expanding, non_expanding_mid);
+  EXPECT_DOUBLE_EQ(
+      expanding - non_expanding_mid,
+      (50000.0 - 20000.0) * cost_model::kDefaultWeights.seq_row_scan);
+
+  auto db_or = Database::Create("dphyp_avgw_" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus().GetMessage();
+  auto db = db_or.MoveValue();
+  auto make_vschema = [](const char* name) {
+    return Schema(name, {Column("k", ValueType::kInt64),
+                         Column("payload", ValueType::kVarChar)});
+  };
+  {
+    TransactionContext setup = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(setup, make_vschema("a_wide")).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(setup, make_vschema("b_mid")).GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(setup, make_vschema("c_narrow")).GetStatus());
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, tx.GetTable("a_wide"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, tx.GetTable("b_mid"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, tx.GetTable("c_narrow"));
+  const auto make_st = [](const Schema& sc, double avg_w) {
+    auto st = std::make_shared<TableStatistics>(sc);
+    st->Assign(
+        1000,
+        {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                   {}, 0.0, 0.0, 0.0, 8.0),
+         ColumnStats::FromRawParts(ValueType::kVarChar, 1000, 0, 1000, {}, {},
+                                   {}, {}, 0.0, 0.0, 0.0, avg_w)},
+        0, true);
+    return st;
+  };
+  Memo wm;
+  // Alias `a_wide` as `aw` so columns still carry `a_wide.*` qualifier while
+  // stats are keyed under the query alias `aw`.
+  wm.SetTableSchemas({{"aw", ta->GetSchema()},
+                      {"b_mid", tb->GetSchema()},
+                      {"c_narrow", tc->GetSchema()}});
+  wm.SetRelationRows({{"aw", 1000.0}, {"b_mid", 1000.0}, {"c_narrow", 1000.0}});
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("aw", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b_mid", "k")));
+  const Expression eq_bc = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("b_mid", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("c_narrow", "k")));
+  ASSERT_TRUE(
+      wm.TryBuild({"aw", "b_mid", "c_narrow"},
+                  {{eq_ab, {"aw", "b_mid"}}, {eq_bc, {"b_mid", "c_narrow"}}})
+          .HasValue());
+  wm.SetJoinCardinalityCallback(
+      [](const join_order::JoinCardinalityInput&) { return 1000.0; });
+  wm.SetJoinCostBudget(size_t{64} << 20, /*effective_dop=*/1);
+  RuleContext rc;
+  rc.tables = {{"aw", ta}, {"b_mid", tb}, {"c_narrow", tc}};
+  rc.statistics = {{"aw", make_st(ta->GetSchema(), 4096.0)},
+                   {"b_mid", make_st(tb->GetSchema(), 8.0)},
+                   {"c_narrow", make_st(tc->GetSchema(), 8.0)}};
+  const auto unmeasured = wm.SolveJoinOrder({"aw", "b_mid", "c_narrow"});
+  wm.SetActiveRuleContext(&rc);
+  const auto measured = wm.SolveJoinOrder({"aw", "b_mid", "c_narrow"});
+  wm.SetActiveRuleContext(nullptr);
+
+  ASSERT_NE(unmeasured.root, nullptr);
+  ASSERT_NE(measured.root, nullptr);
+  EXPECT_GT(measured.root->cost, unmeasured.root->cost);
+  const auto& inner = measured.root->left->rels.PopCount() == 2
+                          ? measured.root->left
+                          : measured.root->right;
+  EXPECT_TRUE(inner->rels.Test(1));  // b_mid
+  EXPECT_TRUE(inner->rels.Test(2));  // c_narrow
 
   ASSERT_SUCCESS(tx.Abort());
   db->DeleteAll();

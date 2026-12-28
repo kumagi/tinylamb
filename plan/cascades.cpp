@@ -30,7 +30,9 @@
 #include "common/hash.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
@@ -4394,17 +4396,65 @@ double EstimateLeafGroupRows(const Memo& m, const Group& grp) {
   return std::max(1.0, rows);
 }
 
+// Matches PlanMemorySettings::ConfiguredEffectiveDop(): resolves 0 ("auto") to
+// the configured worker cap without dividing by transient in-flight counts.
+[[nodiscard]] size_t ConfiguredJoinCostDop(size_t effective_dop) noexcept {
+  if (effective_dop > 0) {
+    return effective_dop;
+  }
+  const auto budget = query_parallelism_budget;
+  size_t cap = 1;
+  if (budget.outstanding != nullptr) {
+    const ScopedQueryParallelismBudget uncontended(nullptr, 1);
+    cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+    cap = std::min(cap, std::max<size_t>(1, budget.cpu_slots));
+  } else {
+    cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+  }
+  return std::max<size_t>(1, cap);
+}
+
+double EstimateSingleRelPayloadBytes(const Memo& m, const std::string& rel) {
+  const auto& schemas = m.GetTableSchemas();
+  const auto it = schemas.find(rel);
+  if (it == schemas.end()) {
+    return 48.0;
+  }
+  const Schema& sc = it->second;
+  size_t raw = 0;
+  if (const RuleContext* rc = m.ActiveRuleContext();
+      rc != nullptr && !rc->statistics.empty() && sc.ColumnCount() > 0) {
+    const bool all_match_rel =
+        sc.Name() == rel &&
+        rg::all_of(
+            std::views::iota(size_t{0}, sc.ColumnCount()),
+            [&](size_t i) { return sc.GetColumn(i).Name().schema == rel; });
+    if (all_match_rel) {
+      raw = EffectiveEstimatedRowBytes(*rc, sc, 0);
+    } else {
+      std::vector<Column> cols;
+      cols.reserve(sc.ColumnCount());
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        Column c = sc.GetColumn(i);
+        c.Name() = Col(rel, c.Name().name);
+        cols.push_back(std::move(c));
+      }
+      raw = EffectiveEstimatedRowBytes(*rc, Schema(rel, std::move(cols)), 0);
+      if (raw == 0) {
+        raw = EffectiveEstimatedRowBytes(*rc, sc, 0);
+      }
+    }
+  }
+  if (raw == 0) {
+    raw = EstimateSchemaRowBytes(sc, 0);
+  }
+  return static_cast<double>(raw > 16 ? (raw - 16) : std::max<size_t>(8, raw));
+}
+
 double EstimateLeafPayloadBytes(const Memo& m, const StrVec& rels) {
   double bytes = 0.0;
-  const auto& schemas = m.GetTableSchemas();
   for (const std::string& r : rels) {
-    if (const auto it = schemas.find(r); it != schemas.end()) {
-      const size_t raw = EstimateSchemaRowBytes(it->second, 0);
-      bytes +=
-          static_cast<double>(raw > 16 ? (raw - 16) : std::max<size_t>(8, raw));
-    } else {
-      bytes += 48.0;
-    }
+    bytes += EstimateSingleRelPayloadBytes(m, r);
   }
   return bytes > 0.0 ? bytes : 48.0;
 }
@@ -5640,12 +5690,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
   } else {
     rel_payload_bytes.assign(rels.size(), 48.0);
     for (size_t i = 0; i < rels.size(); ++i) {
-      if (const auto it = table_schemas_.find(rels[i]);
-          it != table_schemas_.end()) {
-        const size_t raw = EstimateSchemaRowBytes(it->second, 0);
-        rel_payload_bytes[i] = static_cast<double>(
-            raw > 16 ? (raw - 16) : std::max<size_t>(8, raw));
-      }
+      rel_payload_bytes[i] = EstimateSingleRelPayloadBytes(*this, rels[i]);
     }
   }
   // Precompute leading-index probe eligibility per local leaf so DPhyp can
@@ -5946,7 +5991,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
   const double mem_budget = static_cast<double>(
       join_cost_mem_bytes_ > 0 ? join_cost_mem_bytes_
                                : DefaultPlannerOperatorMemoryBudgetBytes(1));
-  const size_t dop = join_cost_dop_;
+  const size_t dop = ConfiguredJoinCostDop(join_cost_dop_);
   opts.cost_fn = [rel_payload_bytes = std::move(rel_payload_bytes),
                   inner_indexed_from = std::move(inner_indexed_from),
                   inner_probe_meta = std::move(inner_probe_meta),
@@ -6001,7 +6046,9 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
         br * w.hash_build_row * std::sqrt(std::max(1.0, bb / 128.0));
     const double probe_work =
         pr * w.hash_probe_row * std::sqrt(std::max(1.0, pb / 128.0));
-    const double emit_work = out * w.seq_row_scan;
+    const double emit_excess =
+        (std::isfinite(out) && out > (lr + rr)) ? (out - (lr + rr)) : 0.0;
+    const double emit_work = emit_excess * w.seq_row_scan;
     double cpu = build_work + probe_work + emit_work;
     if (dop > 1 && (br + pr) >= 1024.0) {
       cpu /= cost_model::ParallelSpeedup(dop, 0.88);

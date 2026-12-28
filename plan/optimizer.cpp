@@ -18,7 +18,9 @@
 
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/check_constraint_codec.hpp"
@@ -78,6 +80,26 @@ using TT = TypeTag;
 using VT = ValueType;
 using LE = cascades::LogicalExpression;
 using Op = cascades::LogicalOperator;
+
+// Matches PlanMemorySettings::ConfiguredEffectiveDop(): resolves 0 ("auto") to
+// the configured worker cap (TINYLAMB_MAX_THREADS, CPU affinity/cgroup quota,
+// and any scoped coordinator `cpu_slots` ceiling) without dividing by transient
+// in-flight `outstanding` or `snapshot_reads` counts.
+[[nodiscard]] size_t ConfiguredJoinCostDop(size_t effective_dop) noexcept {
+  if (effective_dop > 0) {
+    return effective_dop;
+  }
+  const auto budget = query_parallelism_budget;
+  size_t cap = 1;
+  if (budget.outstanding != nullptr) {
+    const ScopedQueryParallelismBudget uncontended(nullptr, 1);
+    cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+    cap = std::min(cap, std::max<size_t>(1, budget.cpu_slots));
+  } else {
+    cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+  }
+  return std::max<size_t>(1, cap);
+}
 using GroupId = cascades::GroupId;
 using Expr = Expression;
 using Exprs = std::vector<Expr>;
@@ -8323,7 +8345,8 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   memo.SetRelationRows(std::move(rel_rows));
   memo.SetUnfilteredRelationRows(std::move(unfiltered_rows));
   memo.SetColumnNdvs(std::move(col_ndvs));
-  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes, rctx.effective_dop);
+  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes,
+                         ConfiguredJoinCostDop(rctx.effective_dop));
 
   Schema search_sc;
   {
@@ -9492,7 +9515,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   memo.SetRelationRows(std::move(rel_rows));
   memo.SetUnfilteredRelationRows(std::move(unfiltered_rows));
   memo.SetColumnNdvs(std::move(col_ndvs));
-  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes, rctx.effective_dop);
+  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes,
+                         ConfiguredJoinCostDop(rctx.effective_dop));
   log_prof("stats+schema+rewrites (pre memo.Build)");
   GroupId root = cascades::kInvalidGroup;
   if (!is_outer) {
