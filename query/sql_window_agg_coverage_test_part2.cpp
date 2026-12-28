@@ -1833,6 +1833,79 @@ TEST_F(AggSmallCov, ContradictionBesideRaisingConjunctKeepsErrorsBelow) {
   EXPECT_EQ(folded_case.size(), 2U);
 }
 
+TEST_F(AggSmallCov, ContradictionCleanCommittedDbAndReplay) {
+  ASSERT_SUCCESS(
+      TryRunSql(engine_.get(), context_.get(),
+                "CREATE TABLE twc (id INT64 PRIMARY KEY, g INT64, v INT64, "
+                "a ARRAY<INT64>);")
+          .GetStatus());
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "INSERT INTO twc VALUES (1, 1, 10, [1]), "
+                           "(2, 1, 20, [2]);")
+                     .GetStatus());
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const auto run_ro = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), &ro, sql);
+  };
+  const auto status_ro = [&](const std::string& sql) {
+    return DrainStatus(engine_.get(), &ro, sql);
+  };
+  const std::vector<std::string> raising = {
+      "SELECT g, COUNT(*) AS c, MIN(a) AS m FROM twc GROUP BY g "
+      "HAVING (1 / (COUNT(*) - 99) = 1) AND g = 1 AND g = 2;",
+      "SELECT g, MIN(a) FROM twc WHERE g = 1 GROUP BY g HAVING g = 2;",
+      "SELECT g, MIN(a) FROM twc GROUP BY g HAVING g = 1 AND g = 2;",
+      "SELECT g, COUNT(*) AS c, MIN(a) AS m FROM twc GROUP BY g "
+      "HAVING (1 / (COUNT(*) - 99) = 1) AND g > 5 AND g < 3;",
+      "SELECT g, MIN(a) FROM (SELECT id, g, a FROM twc WHERE g = 1) d "
+      "GROUP BY g HAVING g = 2;",
+      "SELECT l.g, MIN(r.a) FROM twc l JOIN twc r ON l.id = r.id AND l.g = 1 "
+      "GROUP BY l.g HAVING l.g = 2;",
+      "SELECT g, MIN(a) FROM twc GROUP BY g HAVING g = 1 AND g IS NULL;",
+      "SELECT g, MIN(a) FROM twc GROUP BY g HAVING g IN (1, 2) AND g = 3;"};
+  for (const std::string& sql : raising) {
+    EXPECT_EQ(status_ro(sql), Status::kInvalidArgument) << sql;
+  }
+
+  // Non-contradictory first execution must not cache a pushed $1/$2 plan that
+  // hides errors on replay with contradicting or NULL literals.
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, warm1,
+      run_ro("SELECT g, COUNT(*) AS c, MIN(a) AS m FROM twc GROUP BY g "
+             "HAVING (1 / (COUNT(*) - 99) = 1) AND g = 99 AND g = 99;"));
+  EXPECT_TRUE(warm1.empty());
+  EXPECT_EQ(
+      status_ro("SELECT g, COUNT(*) AS c, MIN(a) AS m FROM twc GROUP BY g "
+                "HAVING (1 / (COUNT(*) - 99) = 1) AND g = 1 AND g = 2;"),
+      Status::kInvalidArgument);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, warm2,
+      run_ro("SELECT g, MIN(a) FROM twc WHERE g = 99 GROUP BY g "
+             "HAVING g = 99;"));
+  EXPECT_TRUE(warm2.empty());
+  EXPECT_EQ(status_ro("SELECT g, MIN(a) FROM twc WHERE g = 1 GROUP BY g "
+                      "HAVING g = 2;"),
+            Status::kInvalidArgument);
+
+  // Concrete satisfiable HAVING g = 1 still pushes down on a clean DB.
+  for (const std::string agg : {"ANY_VALUE(a)", "SUM(v)"}) {
+    const std::string sql =
+        "SELECT g, " + agg + " FROM twc GROUP BY g HAVING g = 1;";
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run_ro(sql));
+    EXPECT_EQ(rows.size(), 1U) << sql;
+    const std::string plan = ExplainText(engine_.get(), &ro, sql);
+    const size_t agg_pos = plan.find("Aggregate:");
+    ASSERT_NE(agg_pos, std::string::npos) << plan;
+    EXPECT_EQ(plan.rfind("Selection:", agg_pos), std::string::npos) << plan;
+    EXPECT_NE(plan.find("Selection: (twc.g = 1)", agg_pos), std::string::npos)
+        << plan;
+  }
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 TEST_F(AggSmallCov, TablesampleWithWeightExistsSemiJoin) {
   const auto run = [&](const std::string& sql) {
     return TryRunSql(engine_.get(), context_.get(), sql);

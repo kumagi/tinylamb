@@ -3578,6 +3578,19 @@ TEST(RboSargPropagationTest, ContradictionStaysAboveInputThatMayRaise) {
                                 cmp(ci, BO::kEquals, text("b")))));
   EXPECT_TRUE(sinks(sort, both(cmp(ci, BO::kEquals, text("a")),
                                cmp(ci, BO::kEquals, text("A")))));
+
+  auto params = std::make_shared<const PreparedValues>(
+      std::vector<Value>{Value(int64_t{1}), Value(int64_t{2})});
+  const Expression p1 =
+      std::make_shared<ParameterSlot>(0, ValueType::kInt64, params);
+  const Expression p2 =
+      std::make_shared<ParameterSlot>(1, ValueType::kInt64, params);
+  for (const LE& op : {min_array, window, sort}) {
+    EXPECT_FALSE(sinks(op, cmp(g, BO::kEquals, p1)));
+    EXPECT_FALSE(
+        sinks(op, both(cmp(g, BO::kEquals, p1), cmp(g, BO::kEquals, p2))));
+    EXPECT_FALSE(sinks(op, g2, cmp(g, BO::kEquals, p1)));
+  }
 }
 
 }  // namespace

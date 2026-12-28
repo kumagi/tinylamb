@@ -17468,12 +17468,43 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     const bool logical_skip_disj_slots =
         (sel.Sources().size() > 1 || has_logical_grouping) &&
         HasDisjunctivePredicate(sel);
+    // Keep HAVING concrete unless it only compares aggregates against non-bool,
+    // non-null constants so pushable predicates cannot hide errors as $n slots.
+    const auto having_only_agg_comparisons = [](auto&& self,
+                                                const Expr& h) -> bool {
+      if (!h) {
+        return true;
+      }
+      if (h->Type() != TT::kBinaryExp) {
+        return false;
+      }
+      const auto& b = h->AsBinaryExpression();
+      if (b.Op() == BO::kAnd) {
+        return self(self, b.Left()) && self(self, b.Right());
+      }
+      if (!IsComparisonBinaryOp(b.Op()) && b.Op() != BO::kIsDistinctFrom &&
+          b.Op() != BO::kIsNotDistinctFrom) {
+        return false;
+      }
+      const auto is_plain_const = [](const Expr& e) {
+        if (!e || e->Type() != TT::kConstantValue) {
+          return false;
+        }
+        return !AsConst(e).IsNull();
+      };
+      const bool l_agg = b.Left() && b.Left()->Type() == TT::kAggregateExp;
+      const bool r_agg = b.Right() && b.Right()->Type() == TT::kAggregateExp;
+      return (l_agg && (r_agg || is_plain_const(b.Right()))) ||
+             (r_agg && is_plain_const(b.Left()));
+    };
     if (may_cache_logical && !plan_cache_exact_only_ &&
         !plan_cache_parameters_.empty() && sel.WithQueries().empty() &&
         !HasSetOps(sel) && !sel.HasDistinctOn() && !sel.AsStruct() &&
         !sel.HasLimit() && sel.Offset() == 0 && !sel.WithTies() &&
         !sel.IsGroupByAll() && sel.GroupingSets().empty() &&
         sel.GroupingSetKeys().empty() && sel.Qualify() == nullptr &&
+        having_only_agg_comparisons(having_only_agg_comparisons,
+                                    sel.Having()) &&
         logical_all_plain_sources && !logical_skip_disj_slots &&
         rg::all_of(sel.GroupByOrdinals(),
                    [](size_t ord) { return ord == 0; }) &&

@@ -1996,8 +1996,8 @@ bool SubtreeSafeToDrop(const Memo& m,
       e.join_type == static_cast<uint8_t>(JoinKind::kSingle)) {
     return false;
   }
-  if ((n.scan_filter && !rd::SafePlannerExpression(m, n.scan_filter)) ||
-      (rd::HasPred(e) && !rd::SafePlannerExpression(m, *e.predicate)) ||
+  if ((n.scan_filter && !rd::SafePlannerPushdownExpression(m, n.scan_filter)) ||
+      (rd::HasPred(e) && !rd::SafePlannerPushdownExpression(m, *e.predicate)) ||
       (e.demand_guard && *e.demand_guard &&
        !rd::SafePlannerExpression(m, *e.demand_guard))) {
     return false;
@@ -2827,7 +2827,8 @@ Expr SargGuaranteeExpr(const Col& col, const SargDomain& dom,
 void CollectPulledUpPredicates(
     const Memo& m,
     const LogicalNode& node,  // NOLINT(misc-no-recursion)
-    std::vector<Expr>* out, size_t depth = 0, PulledColMetas* metas = nullptr) {
+    std::vector<Expr>* out, size_t depth = 0, PulledColMetas* metas = nullptr,
+    bool* saw_param_slot = nullptr) {
   if (depth > 16 || node.sample_barrier) {
     return;
   }
@@ -2840,7 +2841,16 @@ void CollectPulledUpPredicates(
       if (out->size() >= kMaxPulled) {
         return;
       }
-      if (c && !ContainsParameterSlot(c) && rd::SafePlannerExpression(m, c)) {
+      if (!c) {
+        continue;
+      }
+      if (ContainsParameterSlot(c)) {
+        if (saw_param_slot != nullptr) {
+          *saw_param_slot = true;
+        }
+        continue;
+      }
+      if (rd::SafePlannerExpression(m, c)) {
         out->push_back(c);
       }
     }
@@ -2851,7 +2861,8 @@ void CollectPulledUpPredicates(
     return;
   }
   if (op == LO::kSelection && node.kids.size() == 1 && node.kids[0]) {
-    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
+    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
+                              saw_param_slot);
     if (rd::HasPred(node.expr)) {
       push_pred(*node.expr.predicate);
     }
@@ -2860,14 +2871,15 @@ void CollectPulledUpPredicates(
   if (rd::OneOf(op, LO::kSort, LO::kDistinct, LO::kLimit, LO::kTopN,
                 LO::kWindow) &&
       node.kids.size() == 1 && node.kids[0]) {
-    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
+    CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
+                              saw_param_slot);
     return;
   }
   if (op == LO::kProjection && node.kids.size() == 1 && node.kids[0]) {
     std::vector<Expr> child_preds;
     PulledColMetas child_metas;
     CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1,
-                              &child_metas);
+                              &child_metas, saw_param_slot);
     if (child_preds.empty()) {
       return;
     }
@@ -2949,7 +2961,7 @@ void CollectPulledUpPredicates(
     std::vector<Expr> child_preds;
     PulledColMetas child_metas;
     CollectPulledUpPredicates(m, *node.kids[0], &child_preds, depth + 1,
-                              &child_metas);
+                              &child_metas, saw_param_slot);
     if (child_preds.empty()) {
       return;
     }
@@ -3005,7 +3017,8 @@ void CollectPulledUpPredicates(
       }
       std::vector<Expr> bpreds;
       PulledColMetas bmetas;
-      CollectPulledUpPredicates(m, *k, &bpreds, depth + 1, &bmetas);
+      CollectPulledUpPredicates(m, *k, &bpreds, depth + 1, &bmetas,
+                                saw_param_slot);
       const auto meta_of = [&](const Col& c) {
         return ResolvePulledColMeta(m, bmetas, c);
       };
@@ -3089,8 +3102,10 @@ void CollectPulledUpPredicates(
       // ambiguous and stays unresolvable.
       PulledColMetas lm;
       PulledColMetas rm;
-      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, &lm);
-      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1, &rm);
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, &lm,
+                                saw_param_slot);
+      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1, &rm,
+                                saw_param_slot);
       for (const auto& [key, meta] : lm) {
         NotePulledColMeta(metas, key, rm.contains(key) ? nullptr : meta);
       }
@@ -3102,14 +3117,18 @@ void CollectPulledUpPredicates(
       }
     } else if (op == LO::kOuterJoin && node.expr.join_type == 0) {
       // LEFT OUTER preserves left-side predicates; right side may be NULL.
-      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
+                                saw_param_slot);
     } else if (op == LO::kOuterJoin && node.expr.join_type == 1) {
       // RIGHT OUTER preserves right-side predicates.
-      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1, metas);
+      CollectPulledUpPredicates(m, *node.kids[1], out, depth + 1, metas,
+                                saw_param_slot);
     } else if (op == LO::kSemiJoin) {
-      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
+                                saw_param_slot);
     } else if (op == LO::kAntiJoin) {
-      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas);
+      CollectPulledUpPredicates(m, *node.kids[0], out, depth + 1, metas,
+                                saw_param_slot);
     }
   }
 }
@@ -4720,11 +4739,20 @@ Expr FoldPureConstCmpOperands(const Expr& expr) {  // NOLINT(misc-no-recursion)
 
 // True when `pred` provably keeps no row of `input`. Conjuncts that may raise
 // prove nothing, but neither do they hide a contradiction among the others.
+// Runtime parameter slots may bind to NULL or contradict another predicate, so
+// they are treated conservatively when the input may raise.
 bool RejectsEveryRow(const Memo& m, const LogicalNode& input,
                      const Expr& pred) {
+  if (ContainsParameterSlot(pred)) {
+    return true;
+  }
   std::vector<Expr> held;
   PulledColMetas metas;
-  CollectPulledUpPredicates(m, input, &held, 0, &metas);
+  bool saw_param_slot = false;
+  CollectPulledUpPredicates(m, input, &held, 0, &metas, &saw_param_slot);
+  if (saw_param_slot) {
+    return true;
+  }
   held.push_back(pred);
   std::vector<Expr> safe;
   std::vector<Column> cols;
