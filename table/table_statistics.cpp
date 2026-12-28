@@ -9766,7 +9766,7 @@ double EstimatePredicate(const TableStatistics& table,
           if (is_blind_fallback != nullptr) {
             *is_blind_fallback = true;
           }
-          return 0.75;
+          return ClampProbability(0.75 * (1.0 - fn_unk));
         }
       }
       return ClampProbability(

@@ -3199,9 +3199,10 @@ TEST(TableStatisticsCeTest,
 
   // Positive side keeps BigramDfStats as a case-folded upper bound.
   EXPECT_GT(p_re_upper, 0.50);
-  // Negated side skips BigramDfStats when ASCII letters are present.
-  EXPECT_DOUBLE_EQ(p_not_re_upper, 0.75);
-  EXPECT_DOUBLE_EQ(p_not_re_lower, 0.75);
+  // Negated side skips BigramDfStats when ASCII letters are present, while
+  // scaling the fallback by (1 - null_frac) to respect the 3VL upper bound.
+  EXPECT_NEAR(p_not_re_upper, 0.75 * (1.0 - 0.30), 1e-12);
+  EXPECT_NEAR(p_not_re_lower, 0.75 * (1.0 - 0.30), 1e-12);
   // Case-insensitive CONTAINS_SUBSTR and letter-free REGEXP_CONTAINS still use
   // it.
   EXPECT_GT(p_re_digits, 0.50);
@@ -3211,6 +3212,27 @@ TEST(TableStatisticsCeTest,
   // Exact empty and NULL patterns remain 0.0 under NOT.
   EXPECT_NEAR(p_not_re_empty, 0.0, 1e-12);
   EXPECT_DOUBLE_EQ(p_not_re_null, 0.0);
+
+  // With 90% NULLs, the negated ASCII-letter fallback must stay <= 0.10.
+  StreamingStatsCollector sparse_collector(sc);
+  for (int i = 0; i < 1000; ++i) {
+    if (i < 100) {
+      sparse_collector.AddRow(
+          Row({Value("normal heartbeat " + std::to_string(i))}));
+    } else {
+      sparse_collector.AddRow(Row({Value()}));
+    }
+  }
+  TableStatistics sparse_ts(sc);
+  sparse_ts.Assign(1000, sparse_collector.FinishStats(), 1, true);
+  ASSERT_NE(sparse_ts.Column(0).BigramDf(), nullptr);
+
+  const double p_not_re_sparse = sparse_ts.EstimateSelectivity(
+      sc,
+      UnaryExpressionExp(re_call(Value("HEARTBEAT")), UnaryOperation::kNot));
+
+  EXPECT_LE(p_not_re_sparse, 0.10 + 1e-12);
+  EXPECT_NEAR(p_not_re_sparse, 0.75 * (1.0 - 0.90), 1e-12);
 }
 
 TEST(TableStatisticsCeTest, StreamingCollectorIncludesSchemaIndexAndFkForCs2) {
