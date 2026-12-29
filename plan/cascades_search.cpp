@@ -3296,6 +3296,12 @@ bool AccumulateLogicalProperties(
         }
       }
       if (gsets.empty()) {
+        if (nkids > 0) {
+          const LogicalChildView c0 = child_at(e, 0);
+          if (valid_child(c0)) {
+            or_bits(props.free_variables, c0.props->free_variables);
+          }
+        }
         set_flag(props.max_1_row, true);
         if (!rule_detail::HasPred(e)) {
           set_flag(props.min_1_row, true);
@@ -3313,40 +3319,48 @@ bool AccumulateLogicalProperties(
             mark_constant(t.name, /*val_key=*/"", /*bind_col_id=*/true);
           }
         }
-      } else if (rg::all_of(gsets, IsCol)) {
+      } else {
+        const LogicalProperties* child_props = nullptr;
         if (nkids > 0) {
           const LogicalChildView c0 = child_at(e, 0);
           if (valid_child(c0)) {
-            const auto& cp = *c0.props;
-            set_flag(props.is_empty, cp.is_empty);
+            child_props = c0.props;
+            set_flag(props.is_empty, child_props->is_empty);
             if (!rule_detail::HasPred(e)) {
-              set_flag(props.min_1_row, cp.min_1_row);
+              set_flag(props.min_1_row, child_props->min_1_row);
             }
-            or_bits(props.free_variables, cp.free_variables);
+            or_bits(props.free_variables, child_props->free_variables);
           }
         }
         // Grouping keys form a candidate key on the aggregation's output only
-        // when every grouping key is actually projected in target_list.
-        const bool all_keys_projected =
-            e.target_list.empty() || rg::all_of(gsets, [&](const Expr& g) {
-              const Col& gc = ColOf(g);
-              return rg::any_of(e.target_list, [&](const NE& t) {
-                return IsCol(t.expression) &&
-                       (ColOf(t.expression) == gc ||
-                        (ColOf(t.expression).schema.empty() &&
-                         ColOf(t.expression).name == gc.name));
-              });
-            });
-        if (all_keys_projected) {
-          StrSet gk;
-          StrSet aliased_gk;
-          bool any_aliased = false;
-          bool emit_key_ok = true;
-          bool gk_has_double = false;
-          for (const Expr& g : gsets) {
+        // when every grouping key is safely projected in target_list.
+        StrSet gk;
+        StrSet aliased_gk;
+        bool any_aliased = false;
+        bool all_keys_projected = true;
+        bool emit_key_ok = true;
+        bool gk_has_double = false;
+        std::vector<bool> target_is_key(e.target_list.size(), false);
+        struct ProjectedBareKey {
+          std::string raw_name;
+          std::string out_name;
+          size_t target_idx{0};
+          bool has_target{false};
+          bool is_double{false};
+        };
+        std::vector<ProjectedBareKey> projected_bare_keys;
+        for (const Expr& g : gsets) {
+          if (!g) {
+            all_keys_projected = false;
+            continue;
+          }
+          if (IsCol(g)) {
             const Col& gc = ColOf(g);
-            if (const auto dom = resolve_col_domain(gc);
-                dom && dom->type == VT::kDouble) {
+            const bool is_double = [&] {
+              const auto dom = resolve_col_domain(gc);
+              return dom && dom->type == VT::kDouble;
+            }();
+            if (is_double) {
               gk_has_double = true;
             }
             const std::string raw_name = gc.ToString();
@@ -3354,11 +3368,17 @@ bool AccumulateLogicalProperties(
             std::string out_name = raw_name;
             std::string bare_out = gc.name;
             bool key_aliased = false;
-            for (const NE& t : e.target_list) {
+            bool found_target = e.target_list.empty();
+            size_t match_ti = e.target_list.size();
+            for (size_t ti = 0; ti < e.target_list.size(); ++ti) {
+              const NE& t = e.target_list[ti];
               if (IsCol(t.expression) &&
                   (ColOf(t.expression) == gc ||
                    (ColOf(t.expression).schema.empty() &&
                     ColOf(t.expression).name == gc.name))) {
+                found_target = true;
+                match_ti = ti;
+                target_is_key[ti] = true;
                 if (!t.name.empty() && !IdentifierEquals(t.name, gc.name)) {
                   out_name = t.name;
                   bare_out = t.name;
@@ -3368,9 +3388,15 @@ bool AccumulateLogicalProperties(
                 break;
               }
             }
+            if (!found_target) {
+              all_keys_projected = false;
+              continue;
+            }
+            bool bare_ok = true;
             if (!e.target_list.empty()) {
               if (bare_out.empty() || out_counts[AsciiToLower(bare_out)] != 1) {
                 emit_key_ok = false;
+                bare_ok = false;
               }
               if (key_aliased &&
                   (out_name.find('.') != std::string::npos ||
@@ -3378,75 +3404,160 @@ bool AccumulateLogicalProperties(
                                           out_name) ||
                    foreign_alias(out_name))) {
                 emit_key_ok = false;
+                bare_ok = false;
               }
+            }
+            if (bare_ok) {
+              projected_bare_keys.push_back(ProjectedBareKey{
+                  .raw_name = raw_name,
+                  .out_name = out_name,
+                  .target_idx = match_ti,
+                  .has_target = match_ti < e.target_list.size(),
+                  .is_double = is_double});
             }
             aliased_gk.insert(std::move(out_name));
-          }
-          // Never leak raw `gk` once any group key is emitted under a different
-          // alias; downstream consumers (e.g. kCteConsumer) could otherwise
-          // bind the dropped name to an unrelated aggregate output such as
-          // `SUM(x) AS k`.
-          StrSet& out_gk = any_aliased ? aliased_gk : gk;
-          const bool can_emit_key = emit_key_ok && out_gk.size() == gk.size();
-          if (can_emit_key && !has_mismatched_grouping && !gk_has_double) {
-            // Split binary and und:ci/unknown dependents into separate FDs so a
-            // single und:ci aggregate does not downgrade binary determination.
-            StrSet dep_bin;
-            StrSet dep_ci;
-            constexpr uint8_t kCiByte =
-                static_cast<uint8_t>(Collation::kCaseInsensitive);
+          } else {
+            any_aliased = true;
+            if (e.target_list.empty() || !IsPureScalarExpression(g)) {
+              all_keys_projected = false;
+              continue;
+            }
+            size_t match_ti = e.target_list.size();
             for (size_t ti = 0; ti < e.target_list.size(); ++ti) {
               const NE& t = e.target_list[ti];
-              if (t.name.empty()) {
+              if (t.expression && ExprStructEquals(t.expression, g)) {
+                match_ti = ti;
+                break;
+              }
+            }
+            if (match_ti == e.target_list.size()) {
+              all_keys_projected = false;
+              continue;
+            }
+            target_is_key[match_ti] = true;
+            const std::string& out_name = e.target_list[match_ti].name;
+            if (out_name.empty() || out_name.find('.') != std::string::npos ||
+                out_counts[AsciiToLower(out_name)] != 1 ||
+                NameShadowsTableColumn(table_schemas, column_registry,
+                                       out_name) ||
+                foreign_alias(out_name)) {
+              emit_key_ok = false;
+              continue;
+            }
+            const plan_ir::ColumnMeta meta = InferOutputAliasMeta(
+                e, match_ti, out_name, ctx_memo, relations);
+            if (meta.type == VT::kNull || meta.type == VT::kDouble) {
+              gk_has_double = true;
+            }
+            aliased_gk.insert(out_name);
+          }
+        }
+        const auto emit_key_fds = [&](const StrSet& det_key,
+                                      bool det_has_double,
+                                      const std::vector<bool>& skip_targets) {
+          if (has_mismatched_grouping || det_has_double) {
+            return;
+          }
+          // Split binary and und:ci/unknown dependents into separate FDs so a
+          // single und:ci aggregate does not downgrade binary determination.
+          StrSet dep_bin;
+          StrSet dep_ci;
+          constexpr uint8_t kCiByte =
+              static_cast<uint8_t>(Collation::kCaseInsensitive);
+          for (size_t ti = 0; ti < e.target_list.size(); ++ti) {
+            const NE& t = e.target_list[ti];
+            if (t.name.empty() ||
+                (ti < skip_targets.size() && skip_targets[ti])) {
+              continue;
+            }
+            if (t.expression && IsCol(t.expression)) {
+              const Col& sc = ColOf(t.expression);
+              if (det_key.contains(t.name)) {
                 continue;
               }
-              if (t.expression && IsCol(t.expression)) {
-                const Col& sc = ColOf(t.expression);
-                if (gk.contains(sc.ToString()) &&
-                    (IdentifierEquals(t.name, sc.name) ||
-                     out_gk.contains(t.name))) {
-                  continue;
-                }
-                if (!IdentifierEquals(t.name, sc.name) &&
-                    (out_counts[AsciiToLower(t.name)] != 1 ||
-                     NameShadowsTableColumn(table_schemas, column_registry,
-                                            t.name))) {
-                  continue;
-                }
-                const auto dom = resolve_col_domain(sc);
-                if (!dom || dom->type == VT::kNull ||
-                    dom->collation == kCiByte) {
-                  dep_ci.insert(t.name);
-                } else {
-                  dep_bin.insert(t.name);
-                }
+              if (!IdentifierEquals(t.name, sc.name) &&
+                  (out_counts[AsciiToLower(t.name)] != 1 ||
+                   NameShadowsTableColumn(table_schemas, column_registry,
+                                          t.name))) {
+                continue;
+              }
+              const auto dom = resolve_col_domain(sc);
+              if (!dom || dom->type == VT::kNull || dom->collation == kCiByte) {
+                dep_ci.insert(t.name);
               } else {
-                if (t.name.find('.') != std::string::npos ||
-                    out_counts[AsciiToLower(t.name)] != 1 ||
-                    NameShadowsTableColumn(table_schemas, column_registry,
-                                           t.name)) {
-                  continue;
-                }
-                const plan_ir::ColumnMeta meta =
-                    InferOutputAliasMeta(e, ti, t.name, ctx_memo, relations);
-                if (meta.type == VT::kNull || meta.collation == kCiByte) {
-                  dep_ci.insert(t.name);
-                } else {
-                  dep_bin.insert(t.name);
-                }
+                dep_bin.insert(t.name);
+              }
+            } else {
+              if (det_key.contains(t.name) ||
+                  t.name.find('.') != std::string::npos ||
+                  out_counts[AsciiToLower(t.name)] != 1 ||
+                  NameShadowsTableColumn(table_schemas, column_registry,
+                                         t.name)) {
+                continue;
+              }
+              const plan_ir::ColumnMeta meta =
+                  InferOutputAliasMeta(e, ti, t.name, ctx_memo, relations);
+              if (meta.type == VT::kNull || meta.collation == kCiByte) {
+                dep_ci.insert(t.name);
+              } else {
+                dep_bin.insert(t.name);
               }
             }
-            if (!dep_bin.empty()) {
-              push_fd(FunctionalDependency{.determinant = out_gk,
-                                           .dependent = std::move(dep_bin)});
-            }
-            if (!dep_ci.empty()) {
-              push_fd(FunctionalDependency{.determinant = out_gk,
-                                           .dependent = std::move(dep_ci)});
-            }
           }
-          if (can_emit_key) {
-            push_ck(std::move(out_gk));
+          if (!dep_bin.empty()) {
+            push_fd(FunctionalDependency{.determinant = det_key,
+                                         .dependent = std::move(dep_bin)});
+          }
+          if (!dep_ci.empty()) {
+            push_fd(FunctionalDependency{.determinant = det_key,
+                                         .dependent = std::move(dep_ci)});
+          }
+        };
+        // Never leak raw `gk` once any group key is emitted under a different
+        // alias or non-column expression; downstream consumers (e.g.
+        // kCteConsumer) could otherwise bind the dropped name to an unrelated
+        // aggregate output such as `SUM(x) AS k`.
+        StrSet& out_gk = any_aliased ? aliased_gk : gk;
+        const bool can_emit_key = all_keys_projected && emit_key_ok &&
+                                  out_gk.size() == gsets.size() &&
+                                  !out_gk.empty();
+        if (can_emit_key) {
+          emit_key_fds(out_gk, gk_has_double, target_is_key);
+          push_ck(std::move(out_gk));
+        } else if (child_props != nullptr && !projected_bare_keys.empty()) {
+          // Even when a non-column GROUP BY expression is unprojected, any
+          // non-null input candidate key formed by projected bare-column group
+          // keys still identifies each output group uniquely.
+          for (const StrSet& ck : child_props->candidate_keys) {
+            if (ck.empty()) {
+              continue;
+            }
+            StrSet mapped_ck;
+            std::vector<bool> skip_ck_targets(e.target_list.size(), false);
+            bool ck_has_double = false;
+            bool ck_ok = true;
+            for (const std::string& k : ck) {
+              const auto it = rg::find_if(
+                  projected_bare_keys, [&](const ProjectedBareKey& pb) {
+                    return MatchPropCol(k, pb.raw_name,
+                                        child_props->single_relation);
+                  });
+              if (it == projected_bare_keys.end()) {
+                ck_ok = false;
+                break;
+              }
+              mapped_ck.insert(it->out_name);
+              if (it->has_target) {
+                skip_ck_targets[it->target_idx] = true;
+              }
+              if (it->is_double) {
+                ck_has_double = true;
+              }
+            }
+            if (ck_ok && !mapped_ck.empty()) {
+              emit_key_fds(mapped_ck, ck_has_double, skip_ck_targets);
+              push_ck(std::move(mapped_ck));
+            }
           }
         }
       }
@@ -4057,10 +4168,8 @@ bool AccumulateLogicalProperties(
         }
       } else if (op == LO::kJoin) {
         // kMark / kSingle preserve the left side; do not propagate right-side
-        // NOT NULL or inner-join equivalence classes.
-        copy_qualified_nn(lp);
-        copy_qualified_consts(lp);
-        copy_qualified_fds(lp);
+        // properties or inner-join equivalence classes.
+        copy_qualified_ec_nn(lp);
         copy_qualified_cks(lp);
         set_flag(props.max_1_row, lp.max_1_row);
         set_flag(props.min_1_row, lp.min_1_row);
@@ -4075,9 +4184,7 @@ bool AccumulateLogicalProperties(
                                                 const StrVec& pres_r,
                                                 const LogicalProperties& null_p,
                                                 const StrVec& null_r) {
-          copy_qualified_nn(pres_p);
-          copy_qualified_consts(pres_p);
-          copy_qualified_fds(pres_p);
+          copy_qualified_ec_nn(pres_p);
           set_flag(props.min_1_row, pres_p.min_1_row);
           set_flag(props.is_empty, pres_p.is_empty);
           const auto same_bool_domain = [&](const Col& a, const Col& b) {

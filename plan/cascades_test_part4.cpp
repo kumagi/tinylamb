@@ -15029,7 +15029,6 @@ TEST(CascadesTest, ProjectionRemapsTypedEquivalenceClasses) {
   m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
   (void)m.Build({"l", "r"});
   const GroupId gl = m.EnsureGroup({"l"});
-  const GroupId gr = m.EnsureGroup({"r"});
   const auto l_id = m.ResolveColumnId(ColumnName("l", "id"));
   const auto l_a = m.ResolveColumnId(ColumnName("l", "a"));
   const auto l_drop = m.ResolveColumnId(ColumnName("l", "drop_me"));
@@ -15107,6 +15106,138 @@ TEST(CascadesTest, ProjectionRemapsTypedEquivalenceClasses) {
                             "l.id", ColumnValueExp(ColumnName("l", "id")))}},
       {c0});
   EXPECT_TRUE(single_kept.typed_equivalence_classes.empty());
+}
+
+TEST(CascadesTest, LogicalPropertiesOuterMarkSingleAndAggregationGaps) {
+  const Schema lsc(
+      "l",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("z", ValueType::kInt64)});
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const auto l_id = m.ResolveColumnId(ColumnName("l", "id"));
+  const auto l_x = m.ResolveColumnId(ColumnName("l", "x"));
+  ASSERT_TRUE(l_id && l_x);
+
+  // (a) FULL OUTER drops both sides' ECs; LEFT/RIGHT/MARK/SINGLE keep only
+  // preserved-side qualified ECs (covered also by
+  // TwoChildJoinsDropUnqualifiedColumnProperties).
+  LogicalProperties lp;
+  lp.equivalence_classes = {{"l.id", "l.x"}};
+  lp.typed_equivalence_classes = {
+      TypedEquivalenceClass{.column_ids = {*l_id, *l_x},
+                            .columns = {"l.id", "l.x"},
+                            .type = ValueType::kInt64}};
+  LogicalProperties rp;
+  const auto r_id = m.ResolveColumnId(ColumnName("r", "id"));
+  const auto r_z = m.ResolveColumnId(ColumnName("r", "z"));
+  ASSERT_TRUE(r_id && r_z);
+  rp.equivalence_classes = {{"r.id", "r.z"}};
+  rp.typed_equivalence_classes = {
+      TypedEquivalenceClass{.column_ids = {*r_id, *r_z},
+                            .columns = {"r.id", "r.z"},
+                            .type = ValueType::kInt64}};
+  const std::vector<std::string> l_rels{"l"};
+  const std::vector<std::string> r_rels{"r"};
+  const std::vector<std::string> lr_rels{"l", "r"};
+  const LogicalChildView lv{.props = &lp, .relations = &l_rels};
+  const LogicalChildView rv{.props = &rp, .relations = &r_rels};
+  const LogicalProperties full_oj = DeriveNodeLogicalProperties(
+      m, lr_rels, Expression{},
+      LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                        .children = {gl, gr},
+                        .join_type = 2},
+      {lv, rv});
+  EXPECT_TRUE(full_oj.equivalence_classes.empty());
+  EXPECT_TRUE(full_oj.typed_equivalence_classes.empty());
+
+  // (b) Ungrouped scalar aggregation copies free_variables from its child.
+  LogicalProperties child_fv;
+  child_fv.free_variables.Set(r_id->value);
+  child_fv.is_empty = true;
+  child_fv.min_1_row = true;
+  const LogicalProperties scalar_agg = DeriveNodeLogicalProperties(
+      m, l_rels, Expression{},
+      LogicalExpression{.operation = LogicalOperator::kAggregation,
+                        .children = {gl},
+                        .target_list = {NamedExpression(
+                            "cnt", AggregateExpressionExp(
+                                       AggregationType::kCount,
+                                       ColumnValueExp(ColumnName("l", "x"))))}},
+      {LogicalChildView{.props = &child_fv, .relations = &l_rels}});
+  EXPECT_TRUE(scalar_agg.free_variables.Test(r_id->value));
+  EXPECT_FALSE(scalar_agg.is_empty);
+  EXPECT_TRUE(scalar_agg.min_1_row);
+
+  // (c) Non-column GROUP BY preserves is_empty, min_1_row, free_variables,
+  // candidate keys, and FDs.
+  LogicalProperties child_grp;
+  child_grp.is_empty = true;
+  child_grp.min_1_row = true;
+  child_grp.free_variables.Set(r_id->value);
+  child_grp.candidate_keys = {{"l.id"}};
+  child_grp.single_relation = true;
+  const Expression x_plus_1 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "x")), BinaryOperation::kAdd,
+      ConstantValueExp(Value(int64_t{1})));
+  const LogicalProperties expr_gb_all = DeriveNodeLogicalProperties(
+      m, l_rels, Expression{},
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gl},
+          .target_list = {NamedExpression("k_expr", x_plus_1),
+                          NamedExpression("cnt", AggregateExpressionExp(
+                                                     AggregationType::kCount,
+                                                     ColumnValueExp(ColumnName(
+                                                         "l", "y"))))},
+          .output_schema = Schema("", {Column("k_expr", ValueType::kInt64),
+                                       Column("cnt", ValueType::kInt64)}),
+          .grouping_sets = {x_plus_1}},
+      {LogicalChildView{.props = &child_grp, .relations = &l_rels}});
+  EXPECT_TRUE(expr_gb_all.is_empty);
+  EXPECT_TRUE(expr_gb_all.min_1_row);
+  EXPECT_TRUE(expr_gb_all.free_variables.Test(r_id->value));
+  ASSERT_EQ(expr_gb_all.candidate_keys.size(), 1U);
+  EXPECT_EQ(expr_gb_all.candidate_keys[0],
+            (std::unordered_set<std::string>{"k_expr"}));
+  ASSERT_EQ(expr_gb_all.functional_dependencies.size(), 1U);
+  EXPECT_EQ(expr_gb_all.functional_dependencies[0].determinant,
+            (std::unordered_set<std::string>{"k_expr"}));
+  EXPECT_EQ(expr_gb_all.functional_dependencies[0].dependent,
+            (std::unordered_set<std::string>{"cnt"}));
+
+  // Unprojected non-column GROUP BY still preserves child flags and any
+  // input non-null candidate key covered by projected bare-column group keys.
+  const LogicalProperties expr_gb_ck = DeriveNodeLogicalProperties(
+      m, l_rels, Expression{},
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gl},
+          .target_list = {
+              NamedExpression("id", ColumnValueExp(ColumnName("l", "id"))),
+              NamedExpression("cnt",
+                              AggregateExpressionExp(
+                                  AggregationType::kCount,
+                                  ColumnValueExp(ColumnName("l", "y"))))},
+          .grouping_sets = {ColumnValueExp(ColumnName("l", "id")), x_plus_1}},
+      {LogicalChildView{.props = &child_grp, .relations = &l_rels}});
+  EXPECT_TRUE(expr_gb_ck.is_empty);
+  EXPECT_TRUE(expr_gb_ck.min_1_row);
+  EXPECT_TRUE(expr_gb_ck.free_variables.Test(r_id->value));
+  ASSERT_EQ(expr_gb_ck.candidate_keys.size(), 1U);
+  EXPECT_EQ(expr_gb_ck.candidate_keys[0],
+            (std::unordered_set<std::string>{"l.id"}));
+  ASSERT_EQ(expr_gb_ck.functional_dependencies.size(), 1U);
+  EXPECT_EQ(expr_gb_ck.functional_dependencies[0].determinant,
+            (std::unordered_set<std::string>{"l.id"}));
+  EXPECT_EQ(expr_gb_ck.functional_dependencies[0].dependent,
+            (std::unordered_set<std::string>{"cnt"}));
 }
 
 }  // namespace tinylamb::cascades
