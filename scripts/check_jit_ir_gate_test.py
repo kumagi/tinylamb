@@ -5352,6 +5352,45 @@ define i64 @tinylamb_ht_probe_composite_sZZ(ptr readonly %0) {
       self.assertEqual(gp["ht_kernel_count"], 2)
       self.assertEqual(gp["pct_of_ht_kernels"], 50.0)
 
+  def test_detect_l29_gp_markers_scopes_prefetch_to_gp_function(self) -> None:
+    sibling_prefetch_ir = (
+        "define i64 @fn_gp_without_pf(ptr %d) {\n"
+        "entry:\n"
+        "  br label %p.gp.walk\n"
+        "p.gp.walk:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define i64 @fn_sibling_with_pf(ptr %d) {\n"
+        "entry:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1) #1\n"
+        "  ret i64 0\n"
+        "}\n"
+        "attributes #1 = { nocallback nofree nosync nounwind willreturn }\n"
+    )
+    neg = jg._detect_l29_gp_markers(sibling_prefetch_ir)
+    self.assertEqual(neg["gp_fns"], ["fn_gp_without_pf"])
+    self.assertEqual(neg["prefetch_calls"], 0)
+    self.assertFalse(neg["has_l29_gp_marker"])
+
+    same_fn_ir = (
+        "define i64 @fn_gp_with_pf(ptr %d) {\n"
+        "entry:\n"
+        "  br label %p.gp.walk\n"
+        "p.gp.walk:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1) #1\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define i64 @fn_unrelated(ptr %d) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "attributes #1 = { nocallback nofree nosync nounwind willreturn }\n"
+    )
+    pos = jg._detect_l29_gp_markers(same_fn_ir)
+    self.assertEqual(pos["gp_fns"], ["fn_gp_with_pf"])
+    self.assertEqual(pos["prefetch_calls"], 1)
+    self.assertTrue(pos["has_l29_gp_marker"])
+
 
 if __name__ == "__main__":
   unittest.main()

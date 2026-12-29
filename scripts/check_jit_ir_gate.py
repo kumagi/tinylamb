@@ -4162,13 +4162,9 @@ def _detect_l25_ir_markers(post_ir: str) -> dict[str, Any]:
 
 def _detect_l29_gp_markers(post_ir: str) -> dict[str, Any]:
   """Inspect post-opt LLVM IR for L29 2-stage AoS Group-Prefetch markers."""
-  prefetch_calls = 0
-  for raw in post_ir.splitlines():
-    code = raw.split(";", 1)[0]
-    if _PREFETCH_CALL_RE.search(code):
-      prefetch_calls += 1
   gp_md_ids = _collect_loop_md_ids(post_ir, _L29_GP_LOOP_META_RE)
   gp_fns: list[str] = []
+  prefetch_calls = 0
   for fn_name, body in _iter_ir_functions(post_ir):
     code = _strip_ir_comments_and_strings(body)
     loop_ids = (
@@ -4176,6 +4172,7 @@ def _detect_l29_gp_markers(post_ir: str) -> dict[str, Any]:
     )
     if _L29_GP_LABEL_RE.search(code) or (loop_ids & gp_md_ids):
       gp_fns.append(fn_name)
+      prefetch_calls += len(_PREFETCH_CALL_RE.findall(code))
   return {
       "prefetch_calls": prefetch_calls,
       "gp_fns": gp_fns,
