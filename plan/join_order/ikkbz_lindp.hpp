@@ -47,6 +47,9 @@ struct LargeJoinEdge {
   // Optional syntactic eligibility set; a merge that first unites it must
   // satisfy the edge's endpoints (see RelHyperEdge::ses).
   plan_ir::RelBitSet ses{};
+  // True for symmetric inner-join hyperedges with no conflict rules (see
+  // RelHyperEdge::symmetric).
+  bool symmetric{false};
 };
 
 // Bitmask-free join graph supporting arbitrary relation counts (N > 63).
@@ -1180,11 +1183,13 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
   struct HyperItem {
     plan_ir::RelBitSet left;
     plan_ir::RelBitSet right;
+    plan_ir::RelBitSet span;
     JoinKind kind{JoinKind::kInner};
     std::vector<RelConflictRule> rules;
     double log_sel{0.0};
     int32_t equiv_class{-1};
     plan_ir::RelBitSet ses;
+    bool symmetric{false};
     bool applied{false};
   };
   std::vector<HyperItem> edges;
@@ -1195,14 +1200,19 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
     if (!detail::NormalizeEdgeEndpoints(e, n, &lr, &rr)) {
       continue;
     }
+    const bool sym =
+        e.symmetric && e.kind == JoinKind::kInner && e.rules.empty();
+    plan_ir::RelBitSet span = lr.Union(rr);
     edges.push_back(HyperItem{
         .left = std::move(lr),
         .right = std::move(rr),
+        .span = std::move(span),
         .kind = e.kind,
         .rules = e.rules,
         .log_sel = std::log(detail::SanitizeSelectivity(e.selectivity)),
         .equiv_class = e.equiv_class,
         .ses = e.ses,
+        .symmetric = sym,
     });
   }
 
@@ -1251,6 +1261,32 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
       }
       HyperItem& e = edges[ei];
       if (e.applied) continue;
+      if (e.symmetric) {
+        size_t t1 = n;
+        size_t t2 = n;
+        bool more_than_two = false;
+        e.span.ForEachBit([&](size_t b) {
+          const size_t ow = owner[b];
+          if (t1 == n || ow == t1) {
+            t1 = ow;
+          } else if (t2 == n || ow == t2) {
+            t2 = ow;
+          } else {
+            more_than_two = true;
+          }
+        });
+        if (t2 == n && !more_than_two) {
+          e.applied = true;
+          continue;
+        }
+        any_spanning_unapplied = true;
+        if (more_than_two) continue;
+        entries.push_back(
+            PairEntry{.key = make_key(t1, t2), .ei = ei, .forward = true});
+        entries.push_back(
+            PairEntry{.key = make_key(t2, t1), .ei = ei, .forward = false});
+        continue;
+      }
       const size_t tl = single_owner(e.left);
       const size_t tr = single_owner(e.right);
       if (tl != n && tl == tr) {
@@ -1346,9 +1382,12 @@ inline void RemapLeaves(const std::shared_ptr<LinDpNode>& node,
               !e.ses.Intersects(trees[tb].rels)) {
             continue;
           }
-          const bool fwd = e.left.IsSubsetOf(trees[ta].rels) &&
-                           e.right.IsSubsetOf(trees[tb].rels);
-          const bool bwd = e.left.IsSubsetOf(trees[tb].rels) &&
+          const bool fwd = e.symmetric ? (e.span.IsSubsetOf(both) &&
+                                          e.span.Intersects(trees[ta].rels) &&
+                                          e.span.Intersects(trees[tb].rels))
+                                       : (e.left.IsSubsetOf(trees[ta].rels) &&
+                                          e.right.IsSubsetOf(trees[tb].rels));
+          const bool bwd = !e.symmetric && e.left.IsSubsetOf(trees[tb].rels) &&
                            e.right.IsSubsetOf(trees[ta].rels);
           if (!fwd && !bwd) {
             valid = false;

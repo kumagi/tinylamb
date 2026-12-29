@@ -548,6 +548,8 @@ class RelDpHypSolver {
       le.equiv_class = e.equiv_class;
       le.kind = e.kind;
       le.rules = e.rules;
+      le.symmetric = e.symmetric && e.kind == JoinKind::kInner &&
+                     e.rules.empty() && !e.residual;
       if (!e.residual && !e.ses.Empty() && *e.ses.MaxBit() < n) {
         le.ses = e.ses;
         non_inner_or_hyper =
