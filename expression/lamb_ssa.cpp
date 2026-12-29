@@ -4766,6 +4766,69 @@ void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
           continue;
         }
       }
+      // Support pure/readonly `kIf` subtrees (e.g. sentinel guard around
+      // chained salt/key/next loads).
+      if (sr.kind == SsaRegionKind::kIf) {
+        bool ok = true;
+        auto inspect_if = [&](auto&& self, SsaRegionId r) -> void {
+          const SsaRegion& rr = prog.regions[r];
+          for (const SsaInstId xi : rr.insts) {
+            const SsaInst& xin = prog.insts[xi];
+            if (IsUnknownSideEffectCall(prog, xin) ||
+                xin.op == SsaOp::kReturn || xin.op == SsaOp::kErrorBarrier ||
+                xin.op == SsaOp::kGuardAssume ||
+                xin.op == SsaOp::kAllocaScratch || xin.op == SsaOp::kBreakIf ||
+                IsStoreOp(xin.op) || IsTrappingDivRem(xin.op) ||
+                xin.check_mode == SsaCheckMode::kCheckedOvf ||
+                (IsLoadOp(xin.op) && (xin.flags & 1U) != 0U)) {
+              ok = false;
+              return;
+            }
+            if (IsReadonlyExternalCall(prog, xin)) *saw_readonly_call = true;
+            if (IsLoadOp(xin.op)) {
+              if (xin.op_count >= 1U) {
+                const uint8_t a =
+                    prog.insts[prog.Operand(xi, 0)].type.alias_set;
+                if (a == 0U) {
+                  *saw_untagged_load = true;
+                } else {
+                  read_aliases->insert(a);
+                  chain_read_aliases->insert(a);
+                }
+              }
+              if (ClassifyMemLocality(prog, xi, SsaRegionKind::kLoopWhile,
+                                      kInvalidSsaValue, carried_args,
+                                      w_defs) == SsaMemLocality::kChained) {
+                saw_chained = true;
+              }
+            }
+            if (xin.op == SsaOp::kRegion) {
+              const SsaRegion& csr = prog.regions[xin.sub_region];
+              if (csr.kind != SsaRegionKind::kIf) {
+                ok = false;
+                return;
+              }
+              self(self, xin.sub_region);
+              if (!ok) return;
+              if (csr.else_region != kInvalidSsaRegion) {
+                self(self, csr.else_region);
+                if (!ok) return;
+              }
+            }
+          }
+        };
+        inspect_if(inspect_if, in.sub_region);
+        if (ok && sr.else_region != kInvalidSsaRegion) {
+          inspect_if(inspect_if, sr.else_region);
+        }
+        if (!ok) return false;
+        if (break_count == 0) {
+          pre_insts.push_back(iid);
+        } else {
+          post_insts.push_back(iid);
+        }
+        continue;
+      }
       return false;
     }
     if (in.op == SsaOp::kYield) {
@@ -5122,8 +5185,9 @@ void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
     res.max_stage = std::max(res.max_stage, st);
   }
 
-  // Cap stage depth to keep ring L1 footprint bounded.
-  if (res.max_stage > 4U) return res;
+  // Cap stage depth for fixed-depth rings to keep L1 footprint bounded;
+  // `kLoopWhile` chains always collapse into a 3-phase (S0 / chain / S2) ring.
+  if (!res.has_chained_while && res.max_stage > 4U) return res;
 
   // Precondition 3: Ensure RMW loads and ALL stores sit in final commit stage
   // S_K (if any non-RMW store landed before S_K when `preserve_order` or
@@ -5184,7 +5248,7 @@ void CollectRegionDefs(const LambSsaProgram& prog, SsaRegionId rid,
       }
     }
     const uint32_t commit_stage = res.max_stage;
-    if (commit_stage > 4U) return res;
+    if (!res.has_chained_while && commit_stage > 4U) return res;
     for (const SsaInstId st_id : stores_seen) {
       if (res.stage_of[st_id] < commit_stage) {
         // Preconditions 3/4/5 & WAW safety: fail closed if any store would
@@ -6627,6 +6691,38 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
       return false;
     }
   }
+  auto walk_if_values = [&](SsaInstId iid, auto&& visit) -> bool {
+    if (prog.insts[iid].op != SsaOp::kRegion) return true;
+    const SsaRegionId root_sub = prog.insts[iid].sub_region;
+    if (prog.regions[root_sub].kind != SsaRegionKind::kIf) return true;
+    auto rec = [&](auto&& self, SsaRegionId r) -> bool {
+      const auto& rr = prog.regions[r];
+      if (rr.loop_begin != kInvalidSsaValue && !visit(rr.loop_begin)) {
+        return false;
+      }
+      for (const SsaInstId xi : rr.insts) {
+        for (const SsaValueId op : prog.Operands(xi)) {
+          if (!visit(op)) return false;
+        }
+        if (prog.insts[xi].op == SsaOp::kRegion) {
+          const SsaRegionId sub = prog.insts[xi].sub_region;
+          if (!self(self, sub)) return false;
+          if (prog.regions[sub].kind == SsaRegionKind::kIf &&
+              prog.regions[sub].else_region != kInvalidSsaRegion &&
+              !self(self, prog.regions[sub].else_region)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    if (!rec(rec, root_sub)) return false;
+    if (prog.regions[root_sub].else_region != kInvalidSsaRegion &&
+        !rec(rec, prog.regions[root_sub].else_region)) {
+      return false;
+    }
+    return true;
+  };
   auto uses_orig_carried = [&](SsaValueId v) {
     return orig_carried_set.contains(v);
   };
@@ -6643,6 +6739,7 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
     for (const SsaValueId op : prog.Operands(iid)) {
       if (!scan_chain_refs(op)) return false;
     }
+    if (!walk_if_values(iid, scan_chain_refs)) return false;
   }
   if (!scan_chain_refs(ana.chain_break_cond)) return false;
   for (const SsaValueId yv : ana.chain_break_yields) {
@@ -6652,6 +6749,7 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
     for (const SsaValueId op : prog.Operands(iid)) {
       if (!scan_chain_refs(op)) return false;
     }
+    if (!walk_if_values(iid, scan_chain_refs)) return false;
   }
   for (const SsaValueId yv : ana.chain_next_yields) {
     if (!scan_chain_refs(yv)) return false;
@@ -6665,46 +6763,34 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
       s0_live.push_back(v);
     }
   };
+  auto mark_s0_ok = [&](SsaValueId v) -> bool {
+    mark_s0(v);
+    return true;
+  };
   for (const SsaValueId c : worig.carried_inits) mark_s0(c);
   for (const SsaInstId iid : ana.chain_pre_insts) {
     for (const SsaValueId op : prog.Operands(iid)) mark_s0(op);
+    (void)walk_if_values(iid, mark_s0_ok);
   }
   mark_s0(ana.chain_break_cond);
   for (const SsaValueId yv : ana.chain_break_yields) mark_s0(yv);
   for (const SsaInstId iid : ana.chain_post_insts) {
     for (const SsaValueId op : prog.Operands(iid)) mark_s0(op);
+    (void)walk_if_values(iid, mark_s0_ok);
   }
   for (const SsaValueId yv : ana.chain_next_yields) mark_s0(yv);
   for (const SsaInstId iid : s2_insts) {
     for (const SsaValueId op : prog.Operands(iid)) mark_s0(op);
-    if (prog.insts[iid].op == SsaOp::kRegion &&
-        prog.regions[prog.insts[iid].sub_region].kind == SsaRegionKind::kIf) {
-      auto walk_if = [&](auto&& self, SsaRegionId r) -> void {
-        const auto& rr = prog.regions[r];
-        if (rr.loop_begin != kInvalidSsaValue) mark_s0(rr.loop_begin);
-        for (const SsaInstId xi : rr.insts) {
-          for (const SsaValueId op : prog.Operands(xi)) mark_s0(op);
-          if (prog.insts[xi].op == SsaOp::kRegion) {
-            const SsaRegionId sub = prog.insts[xi].sub_region;
-            self(self, sub);
-            if (prog.regions[sub].kind == SsaRegionKind::kIf &&
-                prog.regions[sub].else_region != kInvalidSsaRegion) {
-              self(self, prog.regions[sub].else_region);
-            }
-          }
-        }
-      };
-      walk_if(walk_if, prog.insts[iid].sub_region);
-      if (prog.regions[prog.insts[iid].sub_region].else_region !=
-          kInvalidSsaRegion) {
-        walk_if(walk_if, prog.regions[prog.insts[iid].sub_region].else_region);
-      }
-    }
+    (void)walk_if_values(iid, mark_s0_ok);
   }
   for (const SsaValueId yv : yield_ops) mark_s0(yv);
 
-  // Locate the first `kChained` load in `chain_pre_insts` for prefetching.
+  // Locate the first `kChained` load in `chain_pre_insts` (or inside a
+  // single-level `kIf` guard such as `if (cur != nil)`) for prefetching.
   SsaInstId chain_pf_load = kInvalidSsaValue;
+  SsaValueId chain_pf_guard_cond = kInvalidSsaValue;
+  bool chain_pf_guard_negate = false;
+  std::unordered_set<SsaInstId> chain_pf_scope_set;
   std::unordered_set<SsaValueId> w_defs;
   std::unordered_set<SsaValueId> w_carried_set(w_carried.begin(),
                                                w_carried.end());
@@ -6716,6 +6802,38 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
                             w_defs) == SsaMemLocality::kChained) {
       chain_pf_load = iid;
       break;
+    }
+  }
+  if (chain_pf_load == kInvalidSsaValue) {
+    auto find_in_branch = [&](SsaRegionId br, SsaValueId cond, bool negate) {
+      const auto& binsts = prog.regions[br].insts;
+      for (size_t idx = 0; idx < binsts.size(); ++idx) {
+        const SsaInstId xi = binsts[idx];
+        if (IsLoadOp(prog.insts[xi].op) &&
+            ClassifyMemLocality(prog, xi, SsaRegionKind::kLoopWhile,
+                                kInvalidSsaValue, w_carried_set,
+                                w_defs) == SsaMemLocality::kChained) {
+          chain_pf_load = xi;
+          chain_pf_guard_cond = cond;
+          chain_pf_guard_negate = negate;
+          chain_pf_scope_set.insert(
+              binsts.begin(), binsts.begin() + static_cast<ptrdiff_t>(idx));
+          return true;
+        }
+      }
+      return false;
+    };
+    for (const SsaInstId iid : ana.chain_pre_insts) {
+      if (prog.insts[iid].op != SsaOp::kRegion) continue;
+      const SsaRegion& sr = prog.regions[prog.insts[iid].sub_region];
+      if (sr.kind != SsaRegionKind::kIf) continue;
+      if (find_in_branch(prog.insts[iid].sub_region, sr.loop_begin, false)) {
+        break;
+      }
+      if (sr.else_region != kInvalidSsaRegion &&
+          find_in_branch(sr.else_region, sr.loop_begin, true)) {
+        break;
+      }
     }
   }
 
@@ -6820,6 +6938,7 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
                                               ana.chain_pre_insts.end());
   auto can_materialize_pf = [&](auto&& self, SsaValueId v,
                                 const std::unordered_set<SsaValueId>& avail,
+                                const std::unordered_set<SsaInstId>& allowed,
                                 std::unordered_set<SsaValueId>& active,
                                 std::unordered_set<SsaValueId>& ok_memo,
                                 uint32_t depth) -> bool {
@@ -6827,14 +6946,14 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
     if (avail.contains(v) || !w_defs.contains(v) || ok_memo.contains(v)) {
       return true;
     }
-    if (!chain_pre_set.contains(v) || !active.insert(v).second) return false;
+    if (!allowed.contains(v) || !active.insert(v).second) return false;
     const SsaInst& in = prog.insts[v];
     if (!IsPurePrefetchIndexOp(in.op)) {
       active.erase(v);
       return false;
     }
     for (const SsaValueId op : prog.Operands(v)) {
-      if (!self(self, op, avail, active, ok_memo, depth + 1U)) {
+      if (!self(self, op, avail, allowed, active, ok_memo, depth + 1U)) {
         active.erase(v);
         return false;
       }
@@ -6843,9 +6962,19 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
     ok_memo.insert(v);
     return true;
   };
+  std::unordered_set<SsaInstId> chain_pf_allowed = chain_pre_set;
+  chain_pf_allowed.insert(chain_pf_scope_set.begin(), chain_pf_scope_set.end());
   auto can_emit_chain_pf =
       [&](const std::unordered_set<SsaValueId>& avail) -> bool {
     if (chain_pf_load == kInvalidSsaValue) return false;
+    if (chain_pf_guard_cond != kInvalidSsaValue) {
+      std::unordered_set<SsaValueId> gactive;
+      std::unordered_set<SsaValueId> gok_memo;
+      if (!can_materialize_pf(can_materialize_pf, chain_pf_guard_cond, avail,
+                              chain_pre_set, gactive, gok_memo, 0U)) {
+        return false;
+      }
+    }
     const SsaInst& pf_in = prog.insts[chain_pf_load];
     if (pf_in.op_count == 0U) return false;
     const SsaValueId obase = prog.Operand(chain_pf_load, 0);
@@ -6856,8 +6985,8 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
       if (!CanWidenIndexToI64(prog.insts[oidx].type)) return false;
       std::unordered_set<SsaValueId> active;
       std::unordered_set<SsaValueId> ok_memo;
-      return can_materialize_pf(can_materialize_pf, oidx, avail, active,
-                                ok_memo, 0U);
+      return can_materialize_pf(can_materialize_pf, oidx, avail,
+                                chain_pf_allowed, active, ok_memo, 0U);
     }
     return false;
   };
@@ -7057,88 +7186,116 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
                         bops);
   }
 
-  auto emit_chain_prefetch =
-      [&](SsaRegionId dst_r,
-          const std::unordered_map<SsaValueId, SsaValueId>& map_c) {
-        if (chain_pf_load == kInvalidSsaValue) return;
-        const SsaInst pf_in = prog.insts[chain_pf_load];
-        if (pf_in.op_count == 0U) return;
-        const SsaValueId obase = prog.Operand(chain_pf_load, 0);
-        if (w_defs.contains(obase) && !map_c.contains(obase)) return;
-        const auto resolve_base = [&]() -> SsaValueId {
-          if (const auto it = map_c.find(obase); it != map_c.end()) {
-            return it->second;
-          }
-          return obase;
-        };
-        std::unordered_map<SsaValueId, SsaValueId> mat_cache;
-        std::unordered_set<SsaValueId> mat_active;
-        auto materialize_pf = [&](auto&& self, SsaValueId v,
-                                  uint32_t depth) -> SsaValueId {
-          if (depth > 8U) return kInvalidSsaValue;
-          if (const auto cit = mat_cache.find(v); cit != mat_cache.end()) {
-            return cit->second;
-          }
-          if (const auto mit = map_c.find(v); mit != map_c.end()) {
-            return mit->second;
-          }
-          if (!w_defs.contains(v)) return v;
-          if (!chain_pre_set.contains(v) || !mat_active.insert(v).second) {
-            return kInvalidSsaValue;
-          }
-          const SsaInst old_in = prog.insts[v];
-          if (!IsPurePrefetchIndexOp(old_in.op)) {
-            mat_active.erase(v);
-            return kInvalidSsaValue;
-          }
-          const auto span = prog.Operands(v);
-          const std::vector<SsaValueId> orig_ops(span.begin(), span.end());
-          std::vector<SsaValueId> nops;
-          nops.reserve(orig_ops.size());
-          for (const SsaValueId ov : orig_ops) {
-            const SsaValueId mv = self(self, ov, depth + 1U);
-            if (mv == kInvalidSsaValue) {
-              mat_active.erase(v);
-              return kInvalidSsaValue;
-            }
-            nops.push_back(mv);
-          }
+  auto emit_chain_prefetch = [&](SsaRegionId dst_r,
+                                 const std::unordered_map<SsaValueId,
+                                                          SsaValueId>& map_c) {
+    if (chain_pf_load == kInvalidSsaValue) return;
+    const SsaInst pf_in = prog.insts[chain_pf_load];
+    if (pf_in.op_count == 0U) return;
+    const SsaValueId obase = prog.Operand(chain_pf_load, 0);
+    if (w_defs.contains(obase) && !map_c.contains(obase)) return;
+    const auto resolve_base = [&]() -> SsaValueId {
+      if (const auto it = map_c.find(obase); it != map_c.end()) {
+        return it->second;
+      }
+      return obase;
+    };
+    std::unordered_map<SsaValueId, SsaValueId> mat_cache;
+    std::unordered_set<SsaValueId> mat_active;
+    auto materialize_pf = [&](auto&& self, SsaRegionId emit_r,
+                              const std::unordered_set<SsaInstId>& allowed,
+                              SsaValueId v, uint32_t depth) -> SsaValueId {
+      if (depth > 8U) return kInvalidSsaValue;
+      if (const auto cit = mat_cache.find(v); cit != mat_cache.end()) {
+        return cit->second;
+      }
+      if (const auto mit = map_c.find(v); mit != map_c.end()) {
+        return mit->second;
+      }
+      if (!w_defs.contains(v)) return v;
+      if (!allowed.contains(v) || !mat_active.insert(v).second) {
+        return kInvalidSsaValue;
+      }
+      const SsaInst old_in = prog.insts[v];
+      if (!IsPurePrefetchIndexOp(old_in.op)) {
+        mat_active.erase(v);
+        return kInvalidSsaValue;
+      }
+      const auto span = prog.Operands(v);
+      const std::vector<SsaValueId> orig_ops(span.begin(), span.end());
+      std::vector<SsaValueId> nops;
+      nops.reserve(orig_ops.size());
+      for (const SsaValueId ov : orig_ops) {
+        const SsaValueId mv = self(self, emit_r, allowed, ov, depth + 1U);
+        if (mv == kInvalidSsaValue) {
           mat_active.erase(v);
-          SsaInst ni = old_in;
-          ni.check_mode = SsaCheckMode::kWrap;
-          const SsaValueId nid = AppendSsaInst(prog, dst_r, ni, nops);
-          mat_cache[v] = nid;
-          return nid;
-        };
-        const SsaValueId base_v = resolve_base();
-        if (pf_in.op == SsaOp::kLoadAt && pf_in.op_count >= 2U) {
-          const SsaValueId oidx = prog.Operand(chain_pf_load, 1);
-          if (!CanWidenIndexToI64(prog.insts[oidx].type)) return;
-          const SsaValueId mat_idx = materialize_pf(materialize_pf, oidx, 0U);
-          if (mat_idx == kInvalidSsaValue) return;
-          const SsaValueId idx_v = WidenIndexToI64(prog, dst_r, mat_idx);
-          if (idx_v == kInvalidSsaValue) return;
-          const SsaValueId addr = AppendSsaInst(
-              prog, dst_r,
-              SsaInst{.op = SsaOp::kGep,
-                      .type = prog.insts[base_v].type,
-                      .flags = uint8_t{1},  // non-inbounds freeze: no poison.
-                      .imm = static_cast<int64_t>(
-                          std::max<uint32_t>(pf_in.type.ElemBytes(), 1U))},
-              std::array{base_v, idx_v});
-          (void)AppendSsaInst(
-              prog, dst_r,
-              SsaInst{
-                  .op = SsaOp::kPrefetch, .type = SsaType::Void(), .aux = 0},
-              std::array{addr});
-        } else if (pf_in.op == SsaOp::kLoad) {
-          (void)AppendSsaInst(
-              prog, dst_r,
-              SsaInst{
-                  .op = SsaOp::kPrefetch, .type = SsaType::Void(), .aux = 0},
-              std::array{base_v});
+          return kInvalidSsaValue;
         }
-      };
+        nops.push_back(mv);
+      }
+      mat_active.erase(v);
+      SsaInst ni = old_in;
+      ni.check_mode = SsaCheckMode::kWrap;
+      const SsaValueId nid = AppendSsaInst(prog, emit_r, ni, nops);
+      mat_cache[v] = nid;
+      return nid;
+    };
+    const SsaValueId base_v = resolve_base();
+    auto emit_pf_into = [&](SsaRegionId emit_r) {
+      if (pf_in.op == SsaOp::kLoadAt && pf_in.op_count >= 2U) {
+        const SsaValueId oidx = prog.Operand(chain_pf_load, 1);
+        if (!CanWidenIndexToI64(prog.insts[oidx].type)) return;
+        const SsaValueId mat_idx =
+            materialize_pf(materialize_pf, emit_r, chain_pf_allowed, oidx, 0U);
+        if (mat_idx == kInvalidSsaValue) return;
+        const SsaValueId idx_v = WidenIndexToI64(prog, emit_r, mat_idx);
+        if (idx_v == kInvalidSsaValue) return;
+        const SsaValueId addr = AppendSsaInst(
+            prog, emit_r,
+            SsaInst{.op = SsaOp::kGep,
+                    .type = prog.insts[base_v].type,
+                    .flags = uint8_t{1},  // non-inbounds freeze: no poison.
+                    .imm = static_cast<int64_t>(
+                        std::max<uint32_t>(pf_in.type.ElemBytes(), 1U))},
+            std::array{base_v, idx_v});
+        (void)AppendSsaInst(
+            prog, emit_r,
+            SsaInst{.op = SsaOp::kPrefetch, .type = SsaType::Void(), .aux = 0},
+            std::array{addr});
+      } else if (pf_in.op == SsaOp::kLoad) {
+        (void)AppendSsaInst(
+            prog, emit_r,
+            SsaInst{.op = SsaOp::kPrefetch, .type = SsaType::Void(), .aux = 0},
+            std::array{base_v});
+      }
+    };
+    if (chain_pf_guard_cond != kInvalidSsaValue) {
+      SsaValueId gcond = materialize_pf(materialize_pf, dst_r, chain_pre_set,
+                                        chain_pf_guard_cond, 0U);
+      if (gcond == kInvalidSsaValue) return;
+      if (chain_pf_guard_negate) {
+        gcond = AppendSsaInst(
+            prog, dst_r, SsaInst{.op = SsaOp::kNot, .type = SsaType::Bool(1)},
+            std::array{gcond});
+      }
+      const auto pf_then = static_cast<SsaRegionId>(prog.regions.size());
+      SsaRegion pfr;
+      pfr.kind = SsaRegionKind::kIf;
+      pfr.parent = dst_r;
+      pfr.tag = orig.tag + ".am.pf";
+      pfr.loop_begin = gcond;
+      prog.regions.push_back(std::move(pfr));
+      emit_pf_into(pf_then);
+      (void)AppendSsaInst(prog, pf_then,
+                          SsaInst{.op = SsaOp::kYield, .type = SsaType::Void()},
+                          {});
+      SsaInst pfi{.op = SsaOp::kRegion, .type = SsaType::Void()};
+      pfi.sub_region = pf_then;
+      (void)AppendSsaInst(prog, dst_r, pfi, {});
+    } else {
+      emit_pf_into(dst_r);
+    }
+  };
 
   const SsaValueId st_cur = AppendSsaInst(
       prog, ring_r,
@@ -7317,11 +7474,16 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
       for (const SsaInstId old_id : ana.chain_pre_insts) {
         const SsaInst old_inst = prog.insts[old_id];
         if (old_inst.op == SsaOp::kPrefetch) continue;
+        SsaInst ni = old_inst;
+        if (old_inst.op == SsaOp::kRegion) {
+          ni.sub_region =
+              CloneIfSubtree(prog, old_inst.sub_region, step_r, cmap);
+        }
         const auto span = prog.Operands(old_id);
         std::vector<SsaValueId> nops;
         nops.reserve(span.size());
         for (const SsaValueId ov : span) nops.push_back(crm(ov));
-        cmap[old_id] = AppendSsaInst(prog, step_r, old_inst, nops);
+        cmap[old_id] = AppendSsaInst(prog, step_r, ni, nops);
       }
       const SsaValueId dcond = crm(ana.chain_break_cond);
       const auto done_r = static_cast<SsaRegionId>(prog.regions.size());
@@ -7359,11 +7521,16 @@ bool LowerWhileChainToAmacRing(LambSsaProgram& prog, SsaRegionId parent_r,
       for (const SsaInstId old_id : ana.chain_post_insts) {
         const SsaInst old_inst = prog.insts[old_id];
         if (old_inst.op == SsaOp::kPrefetch) continue;
+        SsaInst ni = old_inst;
+        if (old_inst.op == SsaOp::kRegion) {
+          ni.sub_region =
+              CloneIfSubtree(prog, old_inst.sub_region, reinj_r, rmap);
+        }
         const auto span = prog.Operands(old_id);
         std::vector<SsaValueId> nops;
         nops.reserve(span.size());
         for (const SsaValueId ov : span) nops.push_back(rrm(ov));
-        rmap[old_id] = AppendSsaInst(prog, reinj_r, old_inst, nops);
+        rmap[old_id] = AppendSsaInst(prog, reinj_r, ni, nops);
       }
       // Build `next_pf_map` from only outer/s0_live/iv and the *next* carried
       // values `nv` (omitting `chain_pre_insts`/`chain_post_insts` so

@@ -4265,5 +4265,130 @@ TEST(LambSsaTest, L8aCallerSuppliedScratchArenaZeroAllocaFailClosedAndParity) {
 #endif
 }
 
+TEST(LambSsaTest, L25WhileChainWithPureIfGuardAndL8aScratch) {
+  auto make_guarded_chain = [&](const char* name) {
+    LambSsaBuilder b(name, SsaType::I64(), "l25_if_chain");
+    const uint8_t a_heads = b.AddAliasDomain("heads", /*readonly=*/true);
+    const uint8_t a_salt = b.AddAliasDomain("salt", /*readonly=*/true);
+    const uint8_t a_next = b.AddAliasDomain("next", /*readonly=*/true);
+    const uint8_t a_scr = b.AddAliasDomain("scr", /*readonly=*/false);
+
+    const SsaValueId p_heads =
+        b.AddParam(SsaParam{.name = "heads",
+                            .type = SsaType::Ptr(a_heads),
+                            .noalias = true,
+                            .readonly = true});
+    const SsaValueId p_salt = b.AddParam(SsaParam{.name = "salt",
+                                                  .type = SsaType::Ptr(a_salt),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_next = b.AddParam(SsaParam{.name = "next",
+                                                  .type = SsaType::Ptr(a_next),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const SsaValueId p_ws =
+        b.AddParam(SsaParam{.name = "ws", .type = SsaType::I64()});
+    const SsaValueId p_scr = b.AddParam(
+        SsaParam{.name = "scr", .type = SsaType::Ptr(a_scr), .noalias = true});
+
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId c_nil = b.ConstI(SsaType::U32(), -1);
+    const SsaValueId c_want = b.ConstI(SsaType::U16(), 7);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "gc", z, p_n, std::array{z}, 1);
+    const SsaValueId head = b.LoadAt(p_heads, lp.iv, SsaType::U32(), 4);
+    auto wl = b.BeginWhile("gc.ch", std::array{head});
+    const SsaValueId cur = wl.carried[0];
+    const SsaValueId is_nil = b.ICmp(SsaCmpPred::kEq, cur, c_nil);
+    auto ih =
+        b.BeginIf("gc.nn", is_nil, std::array{SsaType::Bool(), SsaType::U32()});
+    b.BeginElse(ih, std::array{b.ConstBool(true), c_nil});
+    const SsaValueId cur64 = b.ZExt(cur, SsaType::I64());
+    const SsaValueId s = b.LoadAt(p_salt, cur64, SsaType::U16(), 2);
+    const SsaValueId hit = b.ICmp(SsaCmpPred::kEq, s, c_want);
+    const SsaValueId nxt = b.LoadAt(p_next, cur64, SsaType::U32(), 4);
+    const auto step = b.EndIf(ih, std::array{hit, nxt});
+    b.BreakIf(step[0], std::array{cur});
+    const auto res = b.EndLoop(wl, std::array{step[1]});
+    const SsaValueId found =
+        b.Select(b.ICmp(SsaCmpPred::kNe, res[0], c_nil), b.ConstI64(1), z);
+    const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], found)});
+    auto& reg = b.Program().regions[lp.region];
+    reg.working_set_bytes_val = p_ws;
+    reg.l3_per_core_bytes = kDefaultL3PerCoreBytes;
+    reg.amac_scratch_base = p_scr;
+    reg.amac_scratch_capacity = 2048U;
+    reg.amac_scratch_alias = a_scr;
+    b.Return(out[0]);
+    return std::move(b).Finish();
+  };
+
+  LambSsaOptOptions opts;
+  opts.allow_stack_scratch = false;
+  LambSsaProgram prog = make_guarded_chain("gc_opt");
+  const auto st = OptimizeLambSsa(prog, opts);
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().amac_loops_lowered, 1U);
+  EXPECT_GE(st.Value().regime_dispatches_inserted, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+  for (const auto& in : prog.insts) {
+    EXPECT_NE(in.op, SsaOp::kAllocaScratch);
+  }
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+  SsaIrDumpCapture cap;
+  using Fn = int64_t (*)(const uint32_t*, const uint16_t*, const uint32_t*,
+                         int64_t, int64_t, uint8_t*);
+  LambSsaOptOptions d_opts;
+  d_opts.enable_micro_buffer = false;
+  d_opts.allow_stack_scratch = false;
+  auto a_mod =
+      CompileLambSsaModule(make_guarded_chain("gc_a"),
+                           jit_detail::JitCompileTier::kTierA, "gc_a", opts);
+  auto d_mod =
+      CompileLambSsaModule(make_guarded_chain("gc_d"),
+                           jit_detail::JitCompileTier::kTierD, "gc_d", d_opts);
+  ASSERT_TRUE(a_mod.Valid() && d_mod.Valid());
+  const std::string ll = cap.ReadSingleLl("gc_a");
+  EXPECT_NE(ll.find("!\"tinylamb.l25.amac\""), std::string::npos);
+  EXPECT_EQ(ll.find(" alloca "), std::string::npos);
+
+  alignas(64) std::array<uint8_t, 2048> scratch{};
+  auto fa = reinterpret_cast<Fn>(a_mod.Address("gc_a"));
+  auto fd = reinterpret_cast<Fn>(d_mod.Address("gc_d"));
+
+  // Empty table with null salt/next must not dereference.
+  const std::vector<uint32_t> empty_heads(32, UINT32_MAX);
+  const int64_t big_ws = static_cast<int64_t>(kDefaultL3PerCoreBytes * 2U);
+  EXPECT_EQ(
+      fa(empty_heads.data(), nullptr, nullptr, 32, big_ws, scratch.data()), 0);
+  EXPECT_EQ(fa(empty_heads.data(), nullptr, nullptr, 32, 1024, scratch.data()),
+            0);
+
+  std::vector<uint32_t> heads(64, UINT32_MAX), next;
+  std::vector<uint16_t> salt;
+  for (size_t i = 0; i < heads.size(); ++i) {
+    uint32_t prev = UINT32_MAX;
+    const size_t len = (i % 5 == 0) ? 0 : (i % 4) + 1;
+    for (size_t s = 0; s < len; ++s) {
+      const auto id = static_cast<uint32_t>(salt.size());
+      salt.push_back((s == 0 && (i % 2 == 0)) ? uint16_t{7} : uint16_t{3});
+      next.push_back(prev);
+      prev = id;
+    }
+    heads[i] = prev;
+  }
+  const int64_t want =
+      fd(heads.data(), salt.data(), next.data(), 64, big_ws, scratch.data());
+  EXPECT_EQ(
+      fa(heads.data(), salt.data(), next.data(), 64, big_ws, scratch.data()),
+      want);
+  EXPECT_EQ(
+      fa(heads.data(), salt.data(), next.data(), 64, 1024, scratch.data()),
+      want);
+}
+
 }  // namespace
 }  // namespace tinylamb

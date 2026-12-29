@@ -25319,6 +25319,229 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   }
 }
 
+TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitHtProbeStage::Kernel;
+  using M = JitHtProbeStage::CompositeMode;
+  constexpr uint32_t kNil = UINT32_MAX;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  {
+    const ScopedEnvVar te("TINYLAMB_JIT_TIER", "A");
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    IrDumpCapture dump;
+    const auto ku = JitHtProbeStage::Acquire(K::kTupleU128);
+    ASSERT_TRUE(ku.has_value());
+
+    const auto pre_irs =
+        dump.ReadMatching("tinylamb_ht_probe_u128-", ".pre.ll");
+    ASSERT_FALSE(pre_irs.empty());
+    EXPECT_NE(pre_irs.back().find("l26_amac"), std::string::npos);
+    EXPECT_NE(pre_irs.back().find("l26_serial"), std::string::npos);
+
+    const auto irs = dump.ReadMatching("tinylamb_ht_probe_u128-", ".ll");
+    ASSERT_FALSE(irs.empty());
+    const std::string& ir = irs.back();
+    EXPECT_NE(ir.find("!\"tinylamb.l25.amac\""), std::string::npos);
+    EXPECT_NE(ir.find("@llvm.prefetch"), std::string::npos);
+    EXPECT_NE(ir.find("!alias.scope"), std::string::npos);
+    EXPECT_NE(ir.find("!noalias"), std::string::npos);
+    EXPECT_EQ(ir.find(" = alloca "), std::string::npos);
+  }
+
+  constexpr size_t kMaxProbe = 513;
+  std::vector<int64_t> pk0(kMaxProbe), pk1(kMaxProbe);
+  std::vector<uint64_t> null0((kMaxProbe + 63) / 64, 0),
+      null1((kMaxProbe + 63) / 64, 0);
+  std::vector<uint32_t> sel(kMaxProbe);
+  for (size_t i = 0; i < kMaxProbe; ++i) {
+    switch (i % 7) {
+      case 0:
+        pk0[i] = 100;
+        pk1[i] = 200;
+        break;
+      case 1:
+        // High-half collision against (100, 200).
+        pk0[i] = 100;
+        pk1[i] = 201;
+        break;
+      case 2:
+        // Low-half collision against (100, 200).
+        pk0[i] = 101;
+        pk1[i] = 200;
+        break;
+      case 3:
+        pk0[i] = 300;
+        pk1[i] = 400;
+        break;
+      case 4:
+        pk0[i] = -7;
+        pk1[i] = 99999;
+        break;
+      default:
+        pk0[i] = static_cast<int64_t>(i * 13);
+        pk1[i] = static_cast<int64_t>(i * 29 + 3);
+        break;
+    }
+    if ((i % 19) == 0) null0[i >> 6] |= (uint64_t{1} << (i & 63U));
+    if ((i % 23) == 0) null1[i >> 6] |= (uint64_t{1} << (i & 63U));
+    sel[i] = (i % 29 == 0) ? kNullRowIndex : static_cast<uint32_t>(i);
+  }
+
+  auto run_and_check = [&](const char* tier, const JitHtProbeStage& ku,
+                           const JitHtProbeStage& ref, const uint32_t* heads,
+                           const uint32_t* next, const uint16_t* salt,
+                           const uint8_t* const* bptrs, size_t mask,
+                           const std::string& label,
+                           std::initializer_list<size_t> counts) {
+    for (const size_t count : counts) {
+      for (const bool use_sel : {false, true}) {
+        for (const M mode : {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti,
+                             M::kProbeOuter}) {
+          const bool pair = mode == M::kInner || mode == M::kProbeOuter;
+          std::vector<uint32_t> jp(count), jb(count), jcp(count), jcn(count),
+              rp(count), rb(count), rcp(count), rcn(count);
+          size_t jcc = 0, rcc = 0;
+          const size_t jn = ku.ProbeTupleU128(
+              mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
+              null0.data(), pk1.data(), null1.data(),
+              use_sel ? sel.data() : nullptr, 0, count, jp.data(),
+              pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
+              pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
+          const size_t rn = ref.ProbeTupleU128(
+              mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
+              null0.data(), pk1.data(), null1.data(),
+              use_sel ? sel.data() : nullptr, 0, count, rp.data(),
+              pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
+              pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
+          ASSERT_EQ(jn, rn)
+              << tier << " " << label << " count=" << count
+              << " sel=" << use_sel << " mode=" << static_cast<int>(mode);
+          EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
+                    std::vector(rp.begin(), rp.begin() + rn))
+              << tier << " " << label;
+          if (pair) {
+            EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
+                      std::vector(rb.begin(), rb.begin() + rn))
+                << tier << " " << label;
+            ASSERT_EQ(jcc, rcc) << tier << " " << label;
+            EXPECT_EQ(std::vector(jcp.begin(), jcp.begin() + jcc),
+                      std::vector(rcp.begin(), rcp.begin() + rcc))
+                << tier << " " << label;
+            EXPECT_EQ(std::vector(jcn.begin(), jcn.begin() + jcc),
+                      std::vector(rcn.begin(), rcn.begin() + rcc))
+                << tier << " " << label;
+          }
+        }
+      }
+    }
+  };
+
+  constexpr size_t kLargeMask = 262143;  // 262144 * 16 = 4 MiB > L3 (AMAC).
+  std::vector<uint32_t> heads(kLargeMask + 1, kNil);
+
+  for (const char* tier : {"A", "B", "D"}) {
+    const ScopedEnvVar te("TINYLAMB_JIT_TIER", tier);
+    const auto ku = JitHtProbeStage::Acquire(K::kTupleU128);
+    // Passing a non-kTupleU128 handle routes `ProbeTupleU128` to Tier C0.
+    const auto ref = JitHtProbeStage::Acquire(K::kTupleMultiInt64);
+    ASSERT_TRUE(ku && ref) << tier;
+
+    // Empty HT with null entry pointers (must never dereference or prefetch
+    // salt/bptrs on either l26_serial or l26_amac paths).
+    std::fill(heads.begin(), heads.begin() + 64, kNil);
+    run_and_check(tier, *ku, *ref, heads.data(), nullptr, nullptr, nullptr, 63,
+                  "empty_serial", {0, 1, 15, 64, 513});
+    std::fill(heads.begin(), heads.begin() + kLargeMask + 1, kNil);
+    run_and_check(tier, *ku, *ref, heads.data(), nullptr, nullptr, nullptr,
+                  kLargeMask, "empty_amac", {0, 1, 15, 64, 513});
+
+    for (const size_t mask :
+         {size_t{63}, size_t{4095}, size_t{131071}, kLargeMask}) {
+      std::fill(heads.begin(), heads.begin() + mask + 1, kNil);
+      for (const size_t chain_len :
+           {size_t{1}, size_t{2}, size_t{8}, size_t{64}}) {
+        // Reserve room for chain_len + duplicate match + half-collision + extra
+        // rows.
+        const size_t bn = chain_len + 4;
+        std::vector<uint8_t> rbuf(bn * 16 + 8, 0);
+        std::vector<const uint8_t*> bptrs(bn);
+        std::vector<uint32_t> next(bn, kNil);
+        std::vector<uint16_t> salt(bn, 0);
+        auto put_row = [&](size_t idx, int64_t k0, int64_t k1) {
+          uint8_t* p = rbuf.data() + idx * 16 + 1;  // Unaligned tuple pointer.
+          bptrs[idx] = p;
+          std::memcpy(p, &k0, 8);
+          std::memcpy(p + 8, &k1, 8);
+        };
+
+        const uint64_t h_target = HashCombine64(HashInt64(100), HashInt64(200));
+        const size_t b_target = h_target & mask;
+        const uint16_t ws_target = HashSpec::Salt16(h_target);
+
+        uint32_t prev = kNil;
+        // Tail entry is the matching (100, 200) row.
+        put_row(0, 100, 200);
+        salt[0] = ws_target;
+        next[0] = prev;
+        prev = 0;
+
+        for (size_t i = 1; i < chain_len; ++i) {
+          // Alternate matching-salt half-collisions and mismatching-salt
+          // decoys to exercise both salt filtering and full 128-bit compare.
+          if ((i % 3) == 0) {
+            put_row(i, 100, 200);  // Duplicate key for continuation lists.
+            salt[i] = ws_target;
+          } else if ((i % 2) == 0) {
+            put_row(i, 100, 201);
+            salt[i] = ws_target;
+          } else {
+            put_row(i, 101, 200);
+            salt[i] = static_cast<uint16_t>(ws_target ^ 1U);
+          }
+          next[i] = prev;
+          prev = static_cast<uint32_t>(i);
+        }
+        heads[b_target] = prev;
+
+        // Also insert an independent match for (300, 400) and (-7, 99999).
+        size_t extra_id = chain_len;
+        for (const auto& [ek0, ek1] : {std::pair<int64_t, int64_t>{300, 400},
+                                       {-7, 99999},
+                                       {100, 201},
+                                       {101, 200}}) {
+          put_row(extra_id, ek0, ek1);
+          const uint64_t eh = HashCombine64(HashInt64(ek0), HashInt64(ek1));
+          const size_t eb = eh & mask;
+          salt[extra_id] = HashSpec::Salt16(eh);
+          next[extra_id] = heads[eb];
+          heads[eb] = static_cast<uint32_t>(extra_id);
+          ++extra_id;
+        }
+
+        const std::string label = "mask=" + std::to_string(mask) +
+                                  " chain=" + std::to_string(chain_len);
+        const std::initializer_list<size_t> counts =
+            (chain_len == 64 && mask == kLargeMask)
+                ? std::initializer_list<size_t>{0, 1, 15, 64, 513}
+                : std::initializer_list<size_t>{15, 513};
+        run_and_check(tier, *ku, *ref, heads.data(), next.data(), salt.data(),
+                      bptrs.data(), mask, label, counts);
+
+        // Clear modified buckets before the next chain length.
+        heads[b_target] = kNil;
+        for (const auto& [ek0, ek1] : {std::pair<int64_t, int64_t>{300, 400},
+                                       {-7, 99999},
+                                       {100, 201},
+                                       {101, 200}}) {
+          const uint64_t eh = HashCombine64(HashInt64(ek0), HashInt64(ek1));
+          heads[eh & mask] = kNil;
+        }
+      }
+    }
+  }
+}
+
 TEST(JitTest, K17StarStepDirectAllFlagsParityNoDupKeyAndCacheIsolation) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using K = JitHtProbeStage::Kernel;
