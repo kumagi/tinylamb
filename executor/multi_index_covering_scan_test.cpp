@@ -237,16 +237,23 @@ TEST_F(MultiIndexCoveringScanTest, ZeroKeyIndexIsSkippedAsCoveringParticipant) {
 }
 
 // The chosen access path: the pair covers the predicate AND the projection,
-// no single index does, and the cost model prefers two index walks over a
-// clustering-penalized index seek plus every heap fetch the recheck needs.
+// no single index does, and the cost model prefers two selective index walks
+// over a full scan. kRangePredicate's wide 70%/60% legs legitimately lose to
+// FullScan once BuildMultiIndexCovering prices each leg via
+// EstimateBitmapRangeRows (B7).
 TEST_F(MultiIndexCoveringScanTest, PlanChoosesTheMultiIndexCoveringScan) {
-  const std::string plan =
-      Explain("SELECT region FROM parts WHERE " + std::string(kRangePredicate));
+  const std::string plan = Explain(
+      "SELECT region FROM parts WHERE part >= 40 AND part < 60 AND qty >= 30 "
+      "AND qty < 50 AND region >= 200 AND region < 260");
   EXPECT_NE(plan.find("MultiIndexCoveringScan"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("FullScan"), std::string::npos) << plan;
   // Both participants are named, so the shape is auditable from EXPLAIN.
   EXPECT_NE(plan.find("IdxPart"), std::string::npos) << plan;
   EXPECT_NE(plan.find("IdxQty"), std::string::npos) << plan;
+
+  const std::string wide_plan =
+      Explain("SELECT region FROM parts WHERE " + std::string(kRangePredicate));
+  EXPECT_NE(wide_plan.find("FullScan"), std::string::npos) << wide_plan;
 }
 
 // The access path may never change the answer: the identical rows in an
