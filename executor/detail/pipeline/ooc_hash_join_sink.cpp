@@ -2588,16 +2588,22 @@ Status GatherTuplePairs(const JoinCtx& jc, const TileView& probe_tile,
                         std::span<const uint8_t* const> bptrs_out,
                         const JoinOutputLayout* layout, TileArena& arena,
                         TileView* out, bool copy_probe_strings) {
+  if (psel.size() > TileBuilder::kMaxRows) {
+    return StatusError(StatusCode::kTooBigData,
+                       "GatherTuplePairs exceeds TileView row limit");
+  }
   const TileArena::Watermark mark = arena.Mark();
   ScopeExit rollback([&]() { arena.Rewind(mark); });
   TileView b_out;
   TileView p_out;
   const RowPosition* probe_only_pos = nullptr;
-  std::vector<TileColumnView> cols;
   if (layout) {
-    RETURN_IF_FAIL(jc.build_tuples->GatherRowsToTile(
-        bptrs_out, arena, &b_out, std::span<const size_t>(layout->build),
-        /*copy_strings=*/false));
+    const bool need_build_gather = !layout->build.empty() || jc.spec.build_left;
+    if (need_build_gather) {
+      RETURN_IF_FAIL(jc.build_tuples->GatherRowsToTile(
+          bptrs_out, arena, &b_out, std::span<const size_t>(layout->build),
+          /*copy_strings=*/false));
+    }
     // TileView::GatherInto treats an empty slot span as "all columns", so
     // skip it when the projection takes zero probe columns.
     if (!layout->probe.empty()) {
@@ -2609,25 +2615,72 @@ Status GatherTuplePairs(const JoinCtx& jc, const TileView& probe_tile,
       RETURN_IF_FAIL(
           GatherPositionsInto(probe_tile, psel, arena, &probe_only_pos));
     }
-    cols.reserve(layout->slots.size());
+    // Single-side projections already have columns in `layout->slots` order
+    // (see SetJoinLayout), avoiding a `cols` vector allocation and pin copy.
+    if (!need_build_gather) {
+      if (!layout->probe.empty()) {
+        rollback.Release();
+        *out = std::move(p_out);
+        return Status::kSuccess;
+      }
+      TileView empty_proj;
+      empty_proj.SetColumns(static_cast<uint32_t>(psel.size()), {});
+      empty_proj.SetPositions(probe_only_pos);
+      rollback.Release();
+      *out = std::move(empty_proj);
+      return Status::kSuccess;
+    }
+    if (layout->probe.empty()) {
+      if (!jc.spec.build_left) {
+        b_out.SetPositions(probe_only_pos);
+      }
+      rollback.Release();
+      *out = std::move(b_out);
+      return Status::kSuccess;
+    }
+    std::vector<TileColumnView> cols;
+    RETURN_IF_FAIL(
+        RunAllocSafe([&]() { cols.reserve(layout->slots.size()); },
+                     "GatherTuplePairs column vector allocation failed"));
     size_t bi = 0, pi = 0;
     for (size_t slot : layout->slots) {
       const bool build =
           (slot < jc.spec.left_schema.ColumnCount()) == jc.spec.build_left;
       cols.push_back(build ? b_out.Col(bi++) : p_out.Col(pi++));
     }
-  } else {
-    RETURN_IF_FAIL(jc.build_tuples->GatherRowsToTile(
-        bptrs_out, arena, &b_out, std::nullopt, /*copy_strings=*/false));
-    RETURN_IF_FAIL(TileView::GatherInto(probe_tile, psel, arena, &p_out, {},
-                                        copy_probe_strings,
-                                        /*preserve_dict=*/true));
-    cols.reserve(b_out.ColumnCount() + p_out.ColumnCount());
-    for (const TileView* part : {jc.spec.build_left ? &b_out : &p_out,
-                                 jc.spec.build_left ? &p_out : &b_out}) {
-      for (size_t i = 0; i < part->ColumnCount(); ++i) {
-        cols.push_back(part->Col(i));
+    TileView combined;
+    combined.SetColumns(static_cast<uint32_t>(psel.size()), std::move(cols));
+    if (jc.spec.build_left) {
+      combined.SetPositions(b_out.Positions());
+    } else {
+      combined.SetPositions(p_out.HasPositions() ? p_out.Positions()
+                                                 : probe_only_pos);
+    }
+    for (const BufferPin& pin : b_out.Pins()) {
+      combined.AddPin(pin);
+    }
+    if (!copy_probe_strings) {
+      for (const BufferPin& pin : p_out.Pins()) {
+        combined.AddPin(pin);
       }
+    }
+    rollback.Release();
+    *out = std::move(combined);
+    return Status::kSuccess;
+  }
+  RETURN_IF_FAIL(jc.build_tuples->GatherRowsToTile(
+      bptrs_out, arena, &b_out, std::nullopt, /*copy_strings=*/false));
+  RETURN_IF_FAIL(TileView::GatherInto(probe_tile, psel, arena, &p_out, {},
+                                      copy_probe_strings,
+                                      /*preserve_dict=*/true));
+  std::vector<TileColumnView> cols;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() { cols.reserve(b_out.ColumnCount() + p_out.ColumnCount()); },
+      "GatherTuplePairs column vector allocation failed"));
+  for (const TileView* part : {jc.spec.build_left ? &b_out : &p_out,
+                               jc.spec.build_left ? &p_out : &b_out}) {
+    for (size_t i = 0; i < part->ColumnCount(); ++i) {
+      cols.push_back(part->Col(i));
     }
   }
   TileView combined;
@@ -2698,6 +2751,19 @@ Status ProbeTupleBatch(
     bsel_out->clear();
     bsel_out->reserve(std::min(cap, n - *rcur));
   }
+
+  uint8_t* const matched_data =
+      (build_matched != nullptr && !build_matched->empty())
+          ? build_matched->data()
+          : nullptr;
+  auto mark_matched = [matched_data](uint32_t bi) noexcept {
+    if (matched_data != nullptr) {
+      std::atomic_ref<uint8_t> slot(matched_data[bi]);
+      if (slot.load(std::memory_order_relaxed) == 0) {
+        slot.store(1, std::memory_order_relaxed);
+      }
+    }
+  };
 
   const size_t start_r = *rcur;
   size_t r = start_r;
@@ -2828,224 +2894,306 @@ Status ProbeTupleBatch(
             zero_copy = false;
           }
         }
-        constexpr size_t kCompWin = 128;
-        std::array<std::array<int64_t, kCompWin>,
-                   JitHtProbeStage::kMaxCompositeKeys>
-            dec_vals;
-        std::array<std::array<uint32_t, kCompWin>,
-                   JitHtProbeStage::kMaxCompositeKeys>
-            dec_codes;
-        std::array<std::array<uint64_t, (kCompWin + 63) / 64>,
-                   JitHtProbeStage::kMaxCompositeKeys>
-            dec_nulls;
-        std::array<const int64_t*, JitHtProbeStage::kMaxCompositeKeys>
-            int_ptrs{};
-        std::array<const uint64_t*, JitHtProbeStage::kMaxCompositeKeys>
-            null_ptrs{};
-        std::array<JitHtProbeStage::CompositeKeyCol,
-                   JitHtProbeStage::kMaxCompositeKeys>
-            comp_cols{};
-        std::array<uint32_t, kCompWin> fh_p;
-        std::array<uint32_t, kCompWin> fh_b;
-        std::array<uint32_t, kCompWin> cp;
-        std::array<uint32_t, kCompWin> cn;
-        const uint32_t* probe_sel = probe_chunk.SelectionData();
-        const JitHtProbeStage::TupleTable tview = tt.View();
-        const uint8_t* const* bptrs_p = jc.build_tuple_ptrs.data();
-        const bool is_pair = !is_semi && !is_anti;
-        if (zero_copy) {
+        // Match K18a `kProbeMicroBufRows` (256 rows). Keep decoded key
+        // buffers in grant-tracked heap scratch allocated only when
+        // `!zero_copy` so stack stays ~6.2 KiB instead of ~54 KiB with
+        // `kMaxCompositeKeys == 16`.
+        constexpr size_t kCompWin = 256;
+        const size_t dec_win = std::min<size_t>({cap, n - r, kCompWin});
+        std::vector<int64_t> dec_vals;
+        std::vector<uint32_t> dec_codes;
+        std::array<size_t, JitHtProbeStage::kMaxCompositeKeys> dec_off{};
+        bool dec_ok = true;
+        if (!zero_copy) {
+          size_t int_dec_cols = 0;
+          size_t dict_dec_cols = 0;
           for (size_t k = 0; k < num_keys; ++k) {
-            const TileColumnView& pc = probe_chunk.Col(jc.tuple_probe_keys[k]);
             if (use_comp_dict && jc.composite_dict_index->cols[k].is_dict) {
-              const auto& dc = jc.composite_dict_index->cols[k];
-              comp_cols[k] = {pc.meta.dict.code_bytes,
-                              pc.data,
-                              pc.HasNulls() ? pc.null_bm : nullptr,
-                              remaps[k].data(),
-                              pc.meta.dict.dict_size,
-                              dc.entry_hashes.data(),
-                              dc.build_codes.data()};
+              dec_off[k] = dict_dec_cols * dec_win;
+              ++dict_dec_cols;
             } else {
-              int_ptrs[k] = pc.As<int64_t>();
-              null_ptrs[k] = pc.HasNulls() ? pc.null_bm : nullptr;
-              comp_cols[k] = {8, int_ptrs[k], null_ptrs[k], nullptr,
-                              0, nullptr,     nullptr};
+              dec_off[k] = int_dec_cols * dec_win;
+              ++int_dec_cols;
             }
+          }
+          const size_t dec_bytes = int_dec_cols * dec_win * sizeof(int64_t) +
+                                   dict_dec_cols * dec_win * sizeof(uint32_t);
+          if (ctx != nullptr) {
+            if (!use_comp_dict) {
+              remap_cache = BatchCache(&ctx->grant, 0);
+            }
+            dec_ok = remap_cache.Reserve(dec_bytes);
+          }
+          if (dec_ok) {
+            const Status dst = RunAllocSafe(
+                [&]() {
+                  if (int_dec_cols > 0) {
+                    dec_vals.resize(int_dec_cols * dec_win);
+                  }
+                  if (dict_dec_cols > 0) {
+                    dec_codes.resize(dict_dec_cols * dec_win);
+                  }
+                },
+                "composite probe decode scratch failed");
+            if (!dst.ok()) dec_ok = false;
           }
         }
-        auto hash_row = [&](size_t row_idx) noexcept -> uint64_t {
-          uint64_t h = 0;
-          const uint32_t pr =
-              probe_chunk.MapRow(static_cast<uint32_t>(row_idx));
-          for (size_t k = 0; k < num_keys; ++k) {
-            uint64_t hk = 0;
-            if (use_comp_dict && jc.composite_dict_index->cols[k].is_dict) {
-              const TileColumnView& pc =
-                  probe_chunk.Col(jc.tuple_probe_keys[k]);
-              const uint8_t cb = pc.meta.dict.code_bytes;
-              const uint32_t raw =
-                  cb == 1
-                      ? pc.As<uint8_t>()[pr]
-                      : (cb == 2 ? static_cast<uint32_t>(pc.As<uint16_t>()[pr])
-                                 : pc.As<uint32_t>()[pr]);
-              hk =
-                  jc.composite_dict_index->cols[k].entry_hashes[remaps[k][raw]];
-            } else if (zero_copy) {
-              hk = HashInt64(int_ptrs[k][pr]);
-            } else {
-              hk = HashInt64(dec_vals[k][row_idx - r]);
-            }
-            h = k == 0 ? hk : HashCombine64(h, hk);
-          }
-          return h;
-        };
-        auto mark_matched = [&](uint32_t bi) noexcept {
-          if (build_matched != nullptr && !build_matched->empty()) {
-            std::atomic_ref<uint8_t> slot((*build_matched)[bi]);
-            if (slot.load(std::memory_order_relaxed) == 0) {
-              slot.store(1, std::memory_order_relaxed);
-            }
-          }
-        };
-        while (r < n && psel->size() < cap) {
-          const size_t win =
-              std::min<size_t>({cap - psel->size(), n - r, kCompWin});
-          if (!zero_copy) {
+        if (dec_ok) {
+          std::array<std::array<uint64_t, (kCompWin + 63) / 64>,
+                     JitHtProbeStage::kMaxCompositeKeys>
+              dec_nulls;
+          std::array<const int64_t*, JitHtProbeStage::kMaxCompositeKeys>
+              int_ptrs{};
+          std::array<const uint64_t*, JitHtProbeStage::kMaxCompositeKeys>
+              null_ptrs{};
+          std::array<JitHtProbeStage::CompositeKeyCol,
+                     JitHtProbeStage::kMaxCompositeKeys>
+              comp_cols{};
+          std::array<uint32_t, kCompWin> fh_p;
+          std::array<uint32_t, kCompWin> fh_b;
+          std::array<uint32_t, kCompWin> cp;
+          std::array<uint32_t, kCompWin> cn;
+          const uint32_t* probe_sel = probe_chunk.SelectionData();
+          const JitHtProbeStage::TupleTable tview = tt.View();
+          const uint8_t* const* bptrs_p = jc.build_tuple_ptrs.data();
+          const bool is_pair = !is_semi && !is_anti;
+          if (zero_copy) {
             for (size_t k = 0; k < num_keys; ++k) {
               const TileColumnView& pc =
                   probe_chunk.Col(jc.tuple_probe_keys[k]);
-              dec_nulls[k].fill(0);
-              const bool all_null =
-                  pc.logical_type == ValueType::kNull ||
-                  pc.phys_type.kind == PhysTypeKind::kNull ||
-                  (pc.encoding == TileEncoding::kConst && pc.const_is_null);
-              const bool has_n = pc.HasNulls();
-              bool any_n = false;
-              const bool is_d =
-                  use_comp_dict && jc.composite_dict_index->cols[k].is_dict;
-              for (size_t i = 0; i < win; ++i) {
-                const uint32_t pr =
-                    probe_chunk.MapRow(static_cast<uint32_t>(r + i));
-                if (all_null || pr == kNullRowIndex ||
-                    (has_n && pc.IsNullPhysical(pr))) {
-                  dec_nulls[k][i >> 6U] |= (uint64_t{1} << (i & 63U));
-                  any_n = true;
-                  continue;
-                }
-                if (is_d) {
-                  const uint8_t cb = pc.meta.dict.code_bytes;
-                  dec_codes[k][i] =
-                      cb == 1
-                          ? pc.As<uint8_t>()[pr]
-                          : (cb == 2
-                                 ? static_cast<uint32_t>(pc.As<uint16_t>()[pr])
-                                 : pc.As<uint32_t>()[pr]);
-                } else {
-                  dec_vals[k][i] = tile_detail::ReadIntPhysical(pc, pr);
-                }
-              }
-              const uint64_t* nbm = any_n ? dec_nulls[k].data() : nullptr;
-              if (is_d) {
+              if (use_comp_dict && jc.composite_dict_index->cols[k].is_dict) {
                 const auto& dc = jc.composite_dict_index->cols[k];
-                comp_cols[k] = {4,
-                                dec_codes[k].data(),
-                                nbm,
+                comp_cols[k] = {pc.meta.dict.code_bytes,
+                                pc.data,
+                                pc.HasNulls() ? pc.null_bm : nullptr,
                                 remaps[k].data(),
                                 pc.meta.dict.dict_size,
                                 dc.entry_hashes.data(),
                                 dc.build_codes.data()};
               } else {
-                int_ptrs[k] = dec_vals[k].data();
-                null_ptrs[k] = nbm;
-                comp_cols[k] = {8, int_ptrs[k], nbm,    nullptr,
+                int_ptrs[k] = pc.As<int64_t>();
+                null_ptrs[k] = pc.HasNulls() ? pc.null_bm : nullptr;
+                comp_cols[k] = {8, int_ptrs[k], null_ptrs[k], nullptr,
                                 0, nullptr,     nullptr};
               }
             }
           }
-          const uint32_t* call_sel = zero_copy ? probe_sel : nullptr;
-          const size_t call_begin = zero_copy ? r : 0;
-          const uint32_t base_off = zero_copy ? 0U : static_cast<uint32_t>(r);
-          size_t cont_n = 0;
-          uint32_t* out_b = is_pair ? fh_b.data() : nullptr;
-          uint32_t* out_cp = is_pair ? cp.data() : nullptr;
-          uint32_t* out_cn = is_pair ? cn.data() : nullptr;
-          size_t* out_cc = is_pair ? &cont_n : nullptr;
-          size_t fh_n = 0;
-          if (kernel == JitHtProbeStage::Kernel::kTupleU128) {
-            fh_n = ht_jit->ProbeTupleU128(
-                cmode, tview, int_ptrs[0], null_ptrs[0], int_ptrs[1],
-                null_ptrs[1], call_sel, call_begin, win, fh_p.data(), out_b,
-                out_cp, out_cn, out_cc);
-          } else if (kernel == JitHtProbeStage::Kernel::kTupleMultiInt64) {
-            fh_n = ht_jit->ProbeTupleMultiInt64(
-                cmode, tview, static_cast<uint32_t>(num_keys), int_ptrs.data(),
-                null_ptrs.data(), call_sel, call_begin, win, fh_p.data(), out_b,
-                out_cp, out_cn, out_cc);
-          } else {
-            fh_n = ht_jit->ProbeTupleComposite(
-                cmode, tview, comp_cols.data(), static_cast<uint32_t>(num_keys),
-                call_sel, call_begin, win, fh_p.data(), out_b, out_cp, out_cn,
-                out_cc);
-          }
-          if (fh_n == SIZE_MAX) return Status::kCorrupt;
-          ++stats.jit_probe_batches;
-          if (!is_pair) {
-            for (size_t k = 0; k < fh_n; ++k) {
-              psel->push_back(fh_p[k] + base_off);
+          while (r < n && psel->size() < cap) {
+            const size_t win =
+                std::min<size_t>({cap - psel->size(), n - r, kCompWin});
+            if (!zero_copy) {
+              for (size_t k = 0; k < num_keys; ++k) {
+                const TileColumnView& pc =
+                    probe_chunk.Col(jc.tuple_probe_keys[k]);
+                dec_nulls[k].fill(0);
+                const bool all_null =
+                    pc.logical_type == ValueType::kNull ||
+                    pc.phys_type.kind == PhysTypeKind::kNull ||
+                    (pc.encoding == TileEncoding::kConst && pc.const_is_null);
+                const bool has_n = pc.HasNulls();
+                bool any_n = false;
+                const bool is_d =
+                    use_comp_dict && jc.composite_dict_index->cols[k].is_dict;
+                int64_t* dst_vals =
+                    is_d ? nullptr : (dec_vals.data() + dec_off[k]);
+                uint32_t* dst_codes =
+                    is_d ? (dec_codes.data() + dec_off[k]) : nullptr;
+                for (size_t i = 0; i < win; ++i) {
+                  const uint32_t pr =
+                      probe_chunk.MapRow(static_cast<uint32_t>(r + i));
+                  if (all_null || pr == kNullRowIndex ||
+                      (has_n && pc.IsNullPhysical(pr))) {
+                    dec_nulls[k][i >> 6U] |= (uint64_t{1} << (i & 63U));
+                    any_n = true;
+                    continue;
+                  }
+                  if (is_d) {
+                    const uint8_t cb = pc.meta.dict.code_bytes;
+                    dst_codes[i] = cb == 1
+                                       ? pc.As<uint8_t>()[pr]
+                                       : (cb == 2 ? static_cast<uint32_t>(
+                                                        pc.As<uint16_t>()[pr])
+                                                  : pc.As<uint32_t>()[pr]);
+                  } else {
+                    dst_vals[i] = tile_detail::ReadIntPhysical(pc, pr);
+                  }
+                }
+                const uint64_t* nbm = any_n ? dec_nulls[k].data() : nullptr;
+                if (is_d) {
+                  const auto& dc = jc.composite_dict_index->cols[k];
+                  comp_cols[k] = {4,
+                                  dst_codes,
+                                  nbm,
+                                  remaps[k].data(),
+                                  pc.meta.dict.dict_size,
+                                  dc.entry_hashes.data(),
+                                  dc.build_codes.data()};
+                } else {
+                  int_ptrs[k] = dst_vals;
+                  null_ptrs[k] = nbm;
+                  comp_cols[k] = {8, int_ptrs[k], nbm,    nullptr,
+                                  0, nullptr,     nullptr};
+                }
+              }
             }
-            matched_count += fh_n;
-            stats.ht_probe_llvm_rows += win;
-            r += win;
-            continue;
-          }
-          size_t consumed = win;
-          size_t ci = 0;
-          for (size_t k = 0; k < fh_n; ++k) {
-            const uint32_t pr = fh_p[k] + base_off;
-            if (psel->size() >= cap) {
-              consumed = static_cast<size_t>(pr) - r;
-              cur_entry = kTupleNil;
-              break;
+            const uint32_t* call_sel = zero_copy ? probe_sel : nullptr;
+            const size_t call_begin = zero_copy ? r : 0;
+            const uint32_t base_off = zero_copy ? 0U : static_cast<uint32_t>(r);
+            size_t cont_n = 0;
+            uint32_t* out_b = is_pair ? fh_b.data() : nullptr;
+            uint32_t* out_cp = is_pair ? cp.data() : nullptr;
+            uint32_t* out_cn = is_pair ? cn.data() : nullptr;
+            size_t* out_cc = is_pair ? &cont_n : nullptr;
+            size_t fh_n = 0;
+            if (kernel == JitHtProbeStage::Kernel::kTupleU128) {
+              fh_n = ht_jit->ProbeTupleU128(
+                  cmode, tview, int_ptrs[0], null_ptrs[0], int_ptrs[1],
+                  null_ptrs[1], call_sel, call_begin, win, fh_p.data(), out_b,
+                  out_cp, out_cn, out_cc);
+            } else if (kernel == JitHtProbeStage::Kernel::kTupleMultiInt64) {
+              fh_n = ht_jit->ProbeTupleMultiInt64(
+                  cmode, tview, static_cast<uint32_t>(num_keys),
+                  int_ptrs.data(), null_ptrs.data(), call_sel, call_begin, win,
+                  fh_p.data(), out_b, out_cp, out_cn, out_cc);
+            } else {
+              fh_n = ht_jit->ProbeTupleComposite(
+                  cmode, tview, comp_cols.data(),
+                  static_cast<uint32_t>(num_keys), call_sel, call_begin, win,
+                  fh_p.data(), out_b, out_cp, out_cn, out_cc);
             }
-            const uint32_t e0 = fh_b[k];
-            psel->push_back(pr);
-            if (e0 == kTupleNil) {
-              bptrs_out->push_back(nullptr);
-              if (emit_ids) bsel_out->push_back(kNullPadBuildIdx);
+            if (fh_n == SIZE_MAX) return Status::kCorrupt;
+            ++stats.jit_probe_batches;
+            if (fh_n == 0) {
+              stats.ht_probe_llvm_rows += win;
+              r += win;
               continue;
             }
-            bptrs_out->push_back(bptrs_p[e0]);
-            if (emit_ids) bsel_out->push_back(e0);
-            mark_matched(e0);
-            ++matched_count;
-            if (ci < cont_n && (cp[ci] + base_off) == pr) {
-              uint32_t ce = cn[ci++];
-              const uint16_t ws = HashSpec::Salt16(hash_row(pr));
-              while (ce != kTupleNil && psel->size() < cap) {
-                if (tt.Salt(ce) == ws &&
-                    ooc::TupleRowKeysEqual(bl, bptrs_p[ce], probe_chunk, pr,
-                                           jc.tuple_build_keys,
-                                           jc.tuple_probe_keys)) {
-                  psel->push_back(pr);
-                  bptrs_out->push_back(bptrs_p[ce]);
-                  if (emit_ids) bsel_out->push_back(ce);
-                  mark_matched(ce);
+            if (!is_pair) {
+              const size_t base = psel->size();
+              psel->resize(base + fh_n);
+              uint32_t* __restrict p_dst = psel->data() + base;
+              if (base_off == 0U) {
+                std::memcpy(p_dst, fh_p.data(), fh_n * sizeof(uint32_t));
+              } else {
+                for (size_t k = 0; k < fh_n; ++k) {
+                  p_dst[k] = fh_p[k] + base_off;
+                }
+              }
+              matched_count += fh_n;
+              stats.ht_probe_llvm_rows += win;
+              r += win;
+              continue;
+            }
+            if (cont_n == 0) {
+              const size_t base = psel->size();
+              const size_t next_sz = base + fh_n;
+              psel->resize(next_sz);
+              bptrs_out->resize(next_sz);
+              uint32_t* __restrict p_dst = psel->data() + base;
+              const uint8_t** __restrict b_dst = bptrs_out->data() + base;
+              if (base_off == 0U) {
+                std::memcpy(p_dst, fh_p.data(), fh_n * sizeof(uint32_t));
+              } else {
+                for (size_t k = 0; k < fh_n; ++k) {
+                  p_dst[k] = fh_p[k] + base_off;
+                }
+              }
+              uint32_t* __restrict id_dst = nullptr;
+              if (emit_ids) {
+                bsel_out->resize(next_sz);
+                id_dst = bsel_out->data() + base;
+              }
+              if (!is_probe_outer) {
+                for (size_t k = 0; k < fh_n; ++k) {
+                  b_dst[k] = bptrs_p[fh_b[k]];
+                }
+                if (emit_ids) {
+                  std::memcpy(id_dst, fh_b.data(), fh_n * sizeof(uint32_t));
+                }
+                if (matched_data != nullptr) {
+                  for (size_t k = 0; k < fh_n; ++k) {
+                    mark_matched(fh_b[k]);
+                  }
+                }
+                matched_count += fh_n;
+              } else {
+                for (size_t k = 0; k < fh_n; ++k) {
+                  const uint32_t e0 = fh_b[k];
+                  if (e0 == kTupleNil) {
+                    b_dst[k] = nullptr;
+                    if (emit_ids) id_dst[k] = kNullPadBuildIdx;
+                    continue;
+                  }
+                  b_dst[k] = bptrs_p[e0];
+                  if (emit_ids) id_dst[k] = e0;
+                  mark_matched(e0);
                   ++matched_count;
                 }
-                ce = tt.Next(ce);
               }
-              if (ce != kTupleNil) {
+              stats.ht_probe_llvm_rows += win;
+              r += win;
+              continue;
+            }
+            const size_t extra =
+                std::min<size_t>(cap - psel->size(), fh_n + cont_n);
+            RETURN_IF_FAIL(RunAllocSafe(
+                [&]() {
+                  ReserveGeometric(*psel, extra);
+                  ReserveGeometric(*bptrs_out, extra);
+                  if (emit_ids) ReserveGeometric(*bsel_out, extra);
+                },
+                "composite probe output reserve failed"));
+            size_t consumed = win;
+            size_t ci = 0;
+            for (size_t k = 0; k < fh_n; ++k) {
+              const uint32_t pr = fh_p[k] + base_off;
+              if (psel->size() >= cap) {
                 consumed = static_cast<size_t>(pr) - r;
-                cur_entry = ce;
+                cur_entry = kTupleNil;
                 break;
               }
+              const uint32_t e0 = fh_b[k];
+              psel->push_back(pr);
+              if (e0 == kTupleNil) {
+                bptrs_out->push_back(nullptr);
+                if (emit_ids) bsel_out->push_back(kNullPadBuildIdx);
+                continue;
+              }
+              bptrs_out->push_back(bptrs_p[e0]);
+              if (emit_ids) bsel_out->push_back(e0);
+              mark_matched(e0);
+              ++matched_count;
+              if (ci < cont_n && (cp[ci] + base_off) == pr) {
+                uint32_t ce = cn[ci++];
+                // `e0` already matched `pr` under exact non-CI equality, so its
+                // stored salt equals `HashSpec::Salt16(hash(pr))`.
+                const uint16_t ws = tt.Salt(e0);
+                while (ce != kTupleNil && psel->size() < cap) {
+                  if (tt.Salt(ce) == ws &&
+                      ooc::TupleRowKeysEqual(bl, bptrs_p[ce], probe_chunk, pr,
+                                             jc.tuple_build_keys,
+                                             jc.tuple_probe_keys)) {
+                    psel->push_back(pr);
+                    bptrs_out->push_back(bptrs_p[ce]);
+                    if (emit_ids) bsel_out->push_back(ce);
+                    mark_matched(ce);
+                    ++matched_count;
+                  }
+                  ce = tt.Next(ce);
+                }
+                if (ce != kTupleNil) {
+                  consumed = static_cast<size_t>(pr) - r;
+                  cur_entry = ce;
+                  break;
+                }
+              }
             }
+            stats.ht_probe_llvm_rows += consumed;
+            r += consumed;
+            if (cur_entry != kTupleNil) break;
           }
-          stats.ht_probe_llvm_rows += consumed;
-          r += consumed;
-          if (cur_entry != kTupleNil) break;
+          jit_done = true;
         }
-        jit_done = true;
       }
     }
   }
@@ -3141,12 +3289,7 @@ Status ProbeTupleBatch(
             bsel_out->push_back(cur_entry);
           }
         }
-        if (build_matched != nullptr && !build_matched->empty()) {
-          std::atomic_ref<uint8_t> slot((*build_matched)[cur_entry]);
-          if (slot.load(std::memory_order_relaxed) == 0) {
-            slot.store(1, std::memory_order_relaxed);
-          }
-        }
+        mark_matched(cur_entry);
         ++matched_count;
         matched = true;
       }
@@ -4141,6 +4284,19 @@ StatusOr<bool> TryProbeDictCodeBatch(
   const uint32_t* counts_ptr = idx.code_counts.data();
   const size_t heads_size = idx.code_heads.size();
 
+  uint8_t* const matched_data =
+      (build_matched != nullptr && !build_matched->empty())
+          ? build_matched->data()
+          : nullptr;
+  auto mark_matched = [matched_data](uint32_t bi) noexcept {
+    if (matched_data != nullptr) {
+      std::atomic_ref<uint8_t> slot(matched_data[bi]);
+      if (slot.load(std::memory_order_relaxed) == 0) {
+        slot.store(1, std::memory_order_relaxed);
+      }
+    }
+  };
+
   const size_t start_r = *rcur;
   size_t r = start_r;
   uint32_t cur_entry =
@@ -4223,12 +4379,7 @@ StatusOr<bool> TryProbeDictCodeBatch(
         while (e != kTupleNil && psel->size() < cap) {
           psel->push_back(fh_p[k]);
           bsel->push_back(e);
-          if (build_matched != nullptr && !build_matched->empty()) {
-            std::atomic_ref<uint8_t> slot((*build_matched)[e]);
-            if (slot.load(std::memory_order_relaxed) == 0) {
-              slot.store(1, std::memory_order_relaxed);
-            }
-          }
+          mark_matched(e);
           ++matched_count;
           e = next_ptr[e];
         }
@@ -4335,12 +4486,7 @@ StatusOr<bool> TryProbeDictCodeBatch(
       while (cur_entry != kTupleNil && psel->size() < cap) {
         psel->push_back(static_cast<uint32_t>(r));
         bsel->push_back(cur_entry);
-        if (build_matched != nullptr && !build_matched->empty()) {
-          std::atomic_ref<uint8_t> slot((*build_matched)[cur_entry]);
-          if (slot.load(std::memory_order_relaxed) == 0) {
-            slot.store(1, std::memory_order_relaxed);
-          }
-        }
+        mark_matched(cur_entry);
         ++matched_count;
         matched = true;
         cur_entry = next_ptr[cur_entry];

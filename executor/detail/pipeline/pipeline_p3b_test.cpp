@@ -9441,5 +9441,378 @@ TEST(PipelineP3bTest, K18aTupleTableStridePackedInlineKeysAndLoadFactor) {
   }
 }
 
+TEST(PipelineP3bTest, L27CompositeTupleJoinWindowBoundariesAndMarkMatched) {
+  auto run_tuple_join = [&](JoinKind kind, const Schema& lsc, const Schema& rsc,
+                            const std::vector<slot_t>& lkeys,
+                            const std::vector<slot_t>& rkeys, bool build_left,
+                            const std::vector<Row>& left_rows,
+                            const std::vector<Row>& right_rows,
+                            size_t out_batch_rows,
+                            const Expression& residual = nullptr,
+                            const std::vector<size_t>& bind_slots = {},
+                            bool encode_probe_rle = false,
+                            bool force_residual_replay = false) {
+    struct Out {
+      std::multiset<std::vector<std::optional<int64_t>>> rows;
+      bool tuple_ready{false};
+      bool spilled{false};
+    };
+    Out out;
+    constexpr size_t kGrantBytes = 64ULL << 20;
+    QueryMemoryCoordinator coord(nullptr);
+    auto grant = coord.AcquireGrant(kGrantBytes);
+    EXPECT_TRUE(grant.HasValue());
+    if (!grant.HasValue()) return out;
+    PipelineContext ctx(nullptr, std::move(grant.Value()), 1);
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.left_schema = lsc;
+    spec.right_schema = rsc;
+    spec.left_cols = lkeys;
+    spec.right_cols = rkeys;
+    spec.build_left = build_left;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    if (residual != nullptr) {
+      EXPECT_TRUE(jc->TryBindTupleResidual(residual, lsc + rsc));
+    }
+    OocHashBuildSink sink(jc, "L27Build");
+    EXPECT_SUCCESS(sink.Init(&ctx, 1));
+    const Schema& bsc = build_left ? lsc : rsc;
+    const std::vector<Row>& brows = build_left ? left_rows : right_rows;
+    for (size_t base = 0; base < brows.size(); base += kDefaultVectorSize) {
+      DataChunk ch(bsc, kDefaultVectorSize);
+      for (size_t i = base;
+           i < std::min(brows.size(), base + kDefaultVectorSize); ++i) {
+        ch.Append(brows[i]);
+      }
+      EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+    }
+    EXPECT_SUCCESS(sink.Combine(&ctx));
+    EXPECT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    out.tuple_ready = jc->tuple_index_ready;
+    out.spilled = jc->spilled;
+
+    const Schema& psc = build_left ? rsc : lsc;
+    const std::vector<Row>& prows = build_left ? right_rows : left_rows;
+    std::shared_ptr<PipelineSource> probe_src;
+    TileArena enc_arena(nullptr, TileArenaBilling::kExternallyAccounted, 65536);
+    if (encode_probe_rle && !prows.empty()) {
+      // Build a single RLE-encoded key column so ProbeTupleBatch takes the
+      // `!zero_copy` grant-tracked `dec_vals` path across window boundaries.
+      const uint32_t pn = static_cast<uint32_t>(prows.size());
+      std::vector<TileColumnView> cols;
+      cols.reserve(psc.ColumnCount());
+      for (size_t c = 0; c < psc.ColumnCount(); ++c) {
+        if (c == 0) {
+          std::vector<int64_t> vals;
+          std::vector<uint32_t> ends;
+          std::vector<uint8_t> is_null_run;
+          for (uint32_t i = 0; i < pn; ++i) {
+            const bool n = prows[i][c].IsNull();
+            const int64_t v = n ? 0 : prows[i][c].AsInt64();
+            if (vals.empty() || is_null_run.back() != static_cast<uint8_t>(n) ||
+                (!n && vals.back() != v)) {
+              vals.push_back(v);
+              is_null_run.push_back(static_cast<uint8_t>(n));
+              ends.push_back(i + 1);
+            } else {
+              ends.back() = i + 1;
+            }
+          }
+          const uint32_t nruns = static_cast<uint32_t>(vals.size());
+          auto rv = enc_arena.AllocTypedPadded<int64_t>(nruns, false);
+          auto re = enc_arena.AllocTypedPadded<uint32_t>(nruns, false);
+          EXPECT_TRUE(rv.HasValue() && re.HasValue());
+          std::memcpy(rv.Value(), vals.data(), nruns * sizeof(int64_t));
+          std::memcpy(re.Value(), ends.data(), nruns * sizeof(uint32_t));
+          uint64_t* nbm = nullptr;
+          uint32_t ncnt = 0;
+          auto nb_or = enc_arena.AllocNullBitmap(nruns, true);
+          EXPECT_TRUE(nb_or.HasValue());
+          for (uint32_t ri = 0; ri < nruns; ++ri) {
+            if (is_null_run[ri]) {
+              tile_detail::SetNullBit(nb_or.Value(), ri);
+              ++ncnt;
+            }
+          }
+          if (ncnt > 0) nbm = nb_or.Value();
+          TileColumnView col;
+          col.logical_type = ValueType::kInt64;
+          col.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+          col.encoding = TileEncoding::kRle;
+          col.phys_rows = pn;
+          col.data = rv.Value();
+          col.meta.rle.run_count = nruns;
+          col.meta.rle.run_ends = re.Value();
+          col.null_bm = nbm;
+          col.null_count = ncnt;
+          cols.push_back(col);
+        } else {
+          TileColumnWriter::Options wopts;
+          wopts.zero_null_bitmap = true;
+          auto w_or = TileColumnWriter::BeginFlat(
+              enc_arena, ValueType::kInt64,
+              PhysType{.kind = PhysTypeKind::kI64}, pn, true, wopts);
+          EXPECT_TRUE(w_or.HasValue());
+          auto w = std::move(w_or.Value());
+          auto* dst = w.DataAs<int64_t>();
+          uint32_t ncnt = 0;
+          for (uint32_t i = 0; i < pn; ++i) {
+            if (prows[i][c].IsNull()) {
+              tile_detail::SetNullBit(w.NullBitmap(), i);
+              ++ncnt;
+            } else {
+              dst[i] = prows[i][c].AsInt64();
+            }
+          }
+          cols.push_back(w.Commit(pn, ncnt));
+        }
+      }
+      TileView tile;
+      tile.SetColumns(pn, std::move(cols));
+      probe_src = std::make_shared<TileVectorSource>(
+          std::vector<TileView>{std::move(tile)}, "L27RleProbe");
+    } else {
+      std::vector<DataChunk> chunks;
+      for (size_t base = 0; base < prows.size(); base += kDefaultVectorSize) {
+        DataChunk ch(psc, kDefaultVectorSize);
+        for (size_t i = base;
+             i < std::min(prows.size(), base + kDefaultVectorSize); ++i) {
+          ch.Append(prows[i]);
+        }
+        chunks.push_back(std::move(ch));
+      }
+      probe_src = MakeTestTileSource(std::move(chunks), "L27Probe");
+    }
+    OocAdaptiveHashProbeSource src(jc, std::move(probe_src), {}, "L27ProbeOp");
+    if (!bind_slots.empty()) {
+      EXPECT_TRUE(src.BindOutputColumns(bind_slots,
+                                        lsc.ColumnCount() + rsc.ColumnCount()));
+    }
+    EXPECT_SUCCESS(src.Open(&ctx));
+    size_t held = 0;
+    if (force_residual_replay) {
+      const size_t used = ctx.grant.UsedBytes();
+      held = kGrantBytes > used ? kGrantBytes - used : 0;
+      EXPECT_TRUE(ctx.grant.TryConsume(held));
+    }
+    DataChunk chunk;
+    for (;;) {
+      auto more = TestNextChunk(src, &ctx, &chunk, out_batch_rows);
+      EXPECT_TRUE(more.HasValue());
+      if (!more.HasValue() || !more.Value()) break;
+      for (size_t i = 0; i < chunk.Size(); ++i) {
+        const Row r = chunk.RowAt(i);
+        std::vector<std::optional<int64_t>> vals;
+        vals.reserve(r.Count());
+        for (size_t c = 0; c < r.Count(); ++c) {
+          vals.push_back(r[c].IsNull()
+                             ? std::nullopt
+                             : std::optional<int64_t>(r[c].AsInt64()));
+        }
+        out.rows.insert(std::move(vals));
+      }
+    }
+    if (held > 0) ctx.grant.ReleaseConsumed(held);
+    return out;
+  };
+
+  auto expected_join = [&](JoinKind kind, const Schema& lsc, const Schema& rsc,
+                           const std::vector<slot_t>& lkeys,
+                           const std::vector<slot_t>& rkeys,
+                           const std::vector<Row>& left_rows,
+                           const std::vector<Row>& right_rows,
+                           const Expression& residual = nullptr,
+                           const std::vector<size_t>& bind_slots = {}) {
+    std::multiset<std::vector<std::optional<int64_t>>> want;
+    const size_t lw = lsc.ColumnCount();
+    const size_t rw = rsc.ColumnCount();
+    Schema combined = lsc + rsc;
+    auto key_eq = [&](const Row& l, const Row& r) {
+      for (size_t k = 0; k < lkeys.size(); ++k) {
+        const Value& lv = l[lkeys[k]];
+        const Value& rv = r[rkeys[k]];
+        if (lv.IsNull() || rv.IsNull() || lv.AsInt64() != rv.AsInt64()) {
+          return false;
+        }
+      }
+      return true;
+    };
+    auto emit_row = [&](const Row* l, const Row* r) {
+      auto read_col = [&](size_t slot) -> std::optional<int64_t> {
+        const bool is_left = slot < lw;
+        const Row* src = is_left ? l : r;
+        if (src == nullptr) return std::nullopt;
+        const Value& v = (*src)[is_left ? slot : slot - lw];
+        return v.IsNull() ? std::nullopt : std::optional<int64_t>(v.AsInt64());
+      };
+      std::vector<std::optional<int64_t>> out;
+      if (!bind_slots.empty()) {
+        for (size_t s : bind_slots) out.push_back(read_col(s));
+      } else if (kind == JoinKind::kSemi || kind == JoinKind::kAnti) {
+        for (size_t s = 0; s < lw; ++s) out.push_back(read_col(s));
+      } else {
+        for (size_t s = 0; s < lw + rw; ++s) out.push_back(read_col(s));
+      }
+      want.insert(std::move(out));
+    };
+    std::vector<bool> r_matched(right_rows.size(), false);
+    for (const Row& l : left_rows) {
+      bool l_matched = false;
+      for (size_t ri = 0; ri < right_rows.size(); ++ri) {
+        const Row& r = right_rows[ri];
+        if (!key_eq(l, r)) continue;
+        if (residual != nullptr) {
+          std::vector<Value> vals;
+          vals.reserve(lw + rw);
+          for (size_t c = 0; c < lw; ++c) vals.push_back(l[c]);
+          for (size_t c = 0; c < rw; ++c) vals.push_back(r[c]);
+          auto ev = residual->TryEvaluate(Row(std::move(vals)), combined);
+          EXPECT_TRUE(ev.HasValue());
+          if (!ev.HasValue() || ev.Value().IsNull() ||
+              ev.Value().AsInt64() == 0) {
+            continue;
+          }
+        }
+        l_matched = true;
+        r_matched[ri] = true;
+        if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter ||
+            kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter) {
+          emit_row(&l, &r);
+        }
+      }
+      if (kind == JoinKind::kSemi && l_matched) emit_row(&l, nullptr);
+      if (kind == JoinKind::kAnti && !l_matched) emit_row(&l, nullptr);
+      if ((kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter) &&
+          !l_matched) {
+        emit_row(&l, nullptr);
+      }
+    }
+    if (kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter) {
+      for (size_t ri = 0; ri < right_rows.size(); ++ri) {
+        if (!r_matched[ri]) emit_row(nullptr, &right_rows[ri]);
+      }
+    }
+    return want;
+  };
+
+  const Schema lsc(
+      "l", {Column("lk0", ValueType::kInt64), Column("lk1", ValueType::kInt64),
+            Column("lv", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("rk0", ValueType::kInt64), Column("rk1", ValueType::kInt64),
+            Column("rv", ValueType::kInt64)});
+  std::vector<Row> build_rows;
+  for (int64_t i = 0; i < 180; ++i) {
+    // Includes NULL keys, unmatched build rows (key0 >= 40), and 1:N dups.
+    const Value k0 = (i % 19 == 0) ? Value() : Value(i % 45);
+    const Value k1 = (i % 23 == 0) ? Value() : Value(i % 3);
+    build_rows.emplace_back(std::vector<Value>{k0, k1, Value(i)});
+  }
+  const Expression residual = BinaryExpressionExp(
+      ColumnValueExp("lv"), BinaryOperation::kLessThan, ColumnValueExp("rv"));
+
+  // Probe row counts crossing old/new kCompWin boundaries (128 and 256).
+  for (const size_t pcount : {size_t{127}, size_t{128}, size_t{255},
+                              size_t{256}, size_t{257}, size_t{1024}}) {
+    std::vector<Row> probe_rows;
+    probe_rows.reserve(pcount);
+    for (size_t i = 0; i < pcount; ++i) {
+      const int64_t v = static_cast<int64_t>(i);
+      const Value k0 = (v % 17 == 5) ? Value() : Value(v % 40);
+      const Value k1 = (v % 29 == 3) ? Value() : Value(v % 3);
+      probe_rows.emplace_back(std::vector<Value>{k0, k1, Value(10000 + v)});
+    }
+    const size_t batch = (pcount == 257) ? 13 : 1024;
+    for (const JoinKind kind :
+         {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kSemi,
+          JoinKind::kAnti, JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+      SCOPED_TRACE("pcount=" + std::to_string(pcount) +
+                   " kind=" + std::to_string(static_cast<int>(kind)));
+      const auto want =
+          expected_join(kind, lsc, rsc, {0, 1}, {0, 1}, probe_rows, build_rows);
+      const auto got = run_tuple_join(kind, lsc, rsc, {0, 1}, {0, 1}, false,
+                                      probe_rows, build_rows, batch);
+      ASSERT_TRUE(got.tuple_ready);
+      ASSERT_FALSE(got.spilled);
+      EXPECT_EQ(got.rows, want);
+    }
+    // Non-zero-copy RLE probe column exercising grant-tracked `dec_vals`.
+    {
+      SCOPED_TRACE("rle pcount=" + std::to_string(pcount));
+      const auto want = expected_join(JoinKind::kInner, lsc, rsc, {0, 1},
+                                      {0, 1}, probe_rows, build_rows);
+      const auto got =
+          run_tuple_join(JoinKind::kInner, lsc, rsc, {0, 1}, {0, 1}, false,
+                         probe_rows, build_rows, batch, nullptr, {},
+                         /*encode_probe_rle=*/true);
+      ASSERT_TRUE(got.tuple_ready);
+      EXPECT_EQ(got.rows, want);
+    }
+  }
+
+  // Residual predicate (both normal stage and forced low-credit replay), plus
+  // single-side output layouts (probe-only and build-only) in GatherTuplePairs.
+  std::vector<Row> probe_260;
+  for (int64_t i = 0; i < 260; ++i) {
+    probe_260.emplace_back(std::vector<Value>{
+        (i % 13 == 0) ? Value() : Value(i % 40),
+        (i % 11 == 0) ? Value() : Value(i % 3), Value(i % 200)});
+  }
+  {
+    const auto want = expected_join(JoinKind::kInner, lsc, rsc, {0, 1}, {0, 1},
+                                    probe_260, build_rows, residual);
+    const auto got = run_tuple_join(JoinKind::kInner, lsc, rsc, {0, 1}, {0, 1},
+                                    false, probe_260, build_rows, 19, residual);
+    const auto replay =
+        run_tuple_join(JoinKind::kInner, lsc, rsc, {0, 1}, {0, 1}, false,
+                       probe_260, build_rows, 19, residual, {}, false, true);
+    ASSERT_TRUE(got.tuple_ready && replay.tuple_ready);
+    EXPECT_EQ(got.rows, want);
+    EXPECT_EQ(replay.rows, want);
+  }
+  for (const bool build_left : {false, true}) {
+    for (const std::vector<size_t>& slots :
+         {std::vector<size_t>{2}, std::vector<size_t>{5}}) {
+      SCOPED_TRACE("build_left=" + std::to_string(build_left) +
+                   " slot=" + std::to_string(slots[0]));
+      const auto want =
+          expected_join(JoinKind::kInner, lsc, rsc, {0, 1}, {0, 1}, probe_260,
+                        build_rows, nullptr, slots);
+      const auto got =
+          run_tuple_join(JoinKind::kInner, lsc, rsc, {0, 1}, {0, 1}, build_left,
+                         probe_260, build_rows, 1024, nullptr, slots);
+      ASSERT_TRUE(got.tuple_ready);
+      EXPECT_EQ(got.rows, want);
+    }
+  }
+
+  // 3-key composite (kTupleMultiInt64) crossing 256 with cont_n == 0 and > 0.
+  const Schema lsc3(
+      "l3",
+      {Column("lk0", ValueType::kInt64), Column("lk1", ValueType::kInt64),
+       Column("lk2", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rsc3(
+      "r3",
+      {Column("rk0", ValueType::kInt64), Column("rk1", ValueType::kInt64),
+       Column("rk2", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  std::vector<Row> build3, probe3;
+  for (int64_t i = 0; i < 300; ++i) {
+    build3.emplace_back(std::vector<Value>{Value(i % 100), Value(i % 3),
+                                           Value(i % 2), Value(i)});
+  }
+  for (int64_t i = 0; i < 257; ++i) {
+    probe3.emplace_back(
+        std::vector<Value>{(i % 31 == 0) ? Value() : Value(i % 110),
+                           Value(i % 3), Value(i % 2), Value(5000 + i)});
+  }
+  const auto want3 = expected_join(JoinKind::kLeftOuter, lsc3, rsc3, {0, 1, 2},
+                                   {0, 1, 2}, probe3, build3);
+  const auto got3 = run_tuple_join(JoinKind::kLeftOuter, lsc3, rsc3, {0, 1, 2},
+                                   {0, 1, 2}, false, probe3, build3, 1024);
+  ASSERT_TRUE(got3.tuple_ready);
+  EXPECT_EQ(got3.rows, want3);
+}
+
 }  // namespace
 }  // namespace tinylamb
