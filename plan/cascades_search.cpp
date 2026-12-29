@@ -1647,29 +1647,37 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
       }
     }
   } else if (e.children.size() == 1 && e.operation == LO::kWindow &&
-             !e.target_list.empty() && e.target_list[0].expression &&
-             e.target_list[0].expression->Type() == TT::kWindowFunctionExp) {
-    const auto& wf =
-        e.target_list[0].expression->AsWindowFunctionCallExpression();
-    std::vector<Col> wcols;
-    std::vector<bool> wasc;
-    std::vector<std::optional<bool>> wnf;
-    std::vector<std::string> wcolls;
-    bool ok = true;
-    for (const Expr& pe : wf.partition_by) {
-      const Collation kc = CollationOfExpression(pe);
-      const ExpressionBase* u =
-          kc != Collation::kNone ? plan_detail::UnwrapCollateKey(pe) : pe.get();
-      if (!u || u->Type() != TT::kColumnValue) {
-        ok = false;
+             !e.target_list.empty()) {
+    for (const NE& ne : e.target_list) {
+      if (sets.size() >= kMaxOrderCands) {
         break;
       }
-      wcols.push_back(u->AsColumnValue().GetColumnName());
-      wasc.push_back(true);
-      wnf.push_back(true);
-      wcolls.emplace_back(CollationName(kc));
-    }
-    if (ok) {
+      if (!ne.expression || ne.expression->Type() != TT::kWindowFunctionExp) {
+        continue;
+      }
+      const auto& wf = ne.expression->AsWindowFunctionCallExpression();
+      std::vector<Col> wcols;
+      std::vector<bool> wasc;
+      std::vector<std::optional<bool>> wnf;
+      std::vector<std::string> wcolls;
+      bool ok = true;
+      for (const Expr& pe : wf.partition_by) {
+        const Collation kc = CollationOfExpression(pe);
+        const ExpressionBase* u = kc != Collation::kNone
+                                      ? plan_detail::UnwrapCollateKey(pe)
+                                      : pe.get();
+        if (!u || u->Type() != TT::kColumnValue) {
+          ok = false;
+          break;
+        }
+        wcols.push_back(u->AsColumnValue().GetColumnName());
+        wasc.push_back(true);
+        wnf.push_back(true);
+        wcolls.emplace_back(CollationName(kc));
+      }
+      if (!ok) {
+        continue;
+      }
       for (const WindowOrderTerm& term : wf.order_by) {
         const Expr& oe = term.expression;
         const Collation kc = CollationOfExpression(oe);
