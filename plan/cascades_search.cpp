@@ -1410,7 +1410,7 @@ TryResolveSetOpChildCols(  // NOLINT(misc-no-recursion)
       }
       if (base != nullptr && base->ColumnCount() > 0) {
         if (auto cols = from_schema(
-                base->Name() == ce.table ? *base : base->WithName(ce.table))) {
+                base->Name() == out_rel ? *base : base->WithName(out_rel))) {
           return cols;
         }
       }
