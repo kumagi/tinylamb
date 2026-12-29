@@ -21329,6 +21329,8 @@ TEST(HighProgramTest, L12PartitionChainBindsJoinToReduceAndDistinct) {
   expect_chained(left_outer_right, false);
   expect_chained(null_safe_inner, false);
 
+  // Mutating join at stage 0 to stage 1 without a chained predecessor still
+  // fails VerifyLamb (duplicate stage_index and missing chain predecessor).
   HighProgram::Tail bad(inner_left.Instructions().begin(),
                         inner_left.Instructions().end());
   for (LambOp& op : bad) {
@@ -21337,6 +21339,324 @@ TEST(HighProgramTest, L12PartitionChainBindsJoinToReduceAndDistinct) {
     }
   }
   EXPECT_FALSE(VerifyLamb(bad, inner_left.Output()).ok());
+
+  const Schema r2s("r2", {Column("r2k", ValueType::kInt64),
+                          Column("r2v", ValueType::kInt64)});
+  auto make_join_chain =
+      [&](JoinKind kind0, JoinKind kind1, const std::string& probe_tbl,
+          const std::string& probe_col, bool chain_on_build, bool build_left1,
+          bool null_safe1, bool empty_keys1) {
+        auto hj0 = std::make_shared<HighJoin>();
+        hj0->kind = kind0;
+        hj0->left_keys = {ColumnName("l", "lk")};
+        hj0->right_keys = {ColumnName("r", "rk")};
+        hj0->null_safe = {false};
+        LambOp join0;
+        join0.op = HighOp::kJoin;
+        join0.schema = hj0->OutputsLeftOnly() ? ls : (ls + rs);
+        join0.inputs = {{0, {}, {}}, {1, {}, {}}};
+        join0.attrs = std::shared_ptr<const HighJoin>(std::move(hj0));
+
+        auto hj1 = std::make_shared<HighJoin>();
+        hj1->kind = kind1;
+        hj1->build_left = build_left1;
+        if (!empty_keys1) {
+          hj1->left_keys = {ColumnName(probe_tbl, probe_col)};
+          hj1->right_keys = {chain_on_build ? ColumnName("l", "lk")
+                                            : ColumnName("r2", "r2k")};
+          hj1->null_safe = {null_safe1};
+        }
+        LambOp join1;
+        join1.op = HighOp::kJoin;
+        const Schema left1_schema = chain_on_build ? r2s : join0.schema;
+        const Schema right1_schema = chain_on_build ? join0.schema : r2s;
+        join1.schema = hj1->OutputsLeftOnly() ? left1_schema
+                                              : (left1_schema + right1_schema);
+        join1.attrs = std::shared_ptr<const HighJoin>(std::move(hj1));
+        if (chain_on_build) {
+          join1.inputs = {{2, {}, {}}, {3, {}, {}}};
+          return HighProgram({make_vals(ls), make_vals(rs), make_vals(r2s),
+                              std::move(join0), std::move(join1)});
+        }
+        join1.inputs = {{2, {}, {}}, {3, {}, {}}};
+        return HighProgram({make_vals(ls), make_vals(rs), std::move(join0),
+                            make_vals(r2s), std::move(join1)});
+      };
+
+  auto expect_join_pair = [](const HighProgram& hp, bool want) {
+    ASSERT_SUCCESS(hp.GetStatus()) << hp.Explain();
+    const auto code = hp.Instructions();
+    std::vector<size_t> joins;
+    for (size_t i = 0; i < code.size(); ++i) {
+      if (code[i].op == HighOp::kJoin) joins.push_back(i);
+    }
+    ASSERT_EQ(joins.size(), 2U);
+    EXPECT_EQ(code[joins[0]].partition_chain.has_value(), want) << hp.Explain();
+    EXPECT_EQ(code[joins[1]].partition_chain.has_value(), want) << hp.Explain();
+    if (want) {
+      EXPECT_EQ(code[joins[0]].partition_chain->stage_index, 0U);
+      EXPECT_EQ(code[joins[1]].partition_chain->stage_index, 1U);
+      EXPECT_EQ(code[joins[0]].partition_chain->chain_length, 2U);
+      EXPECT_EQ(code[joins[1]].partition_chain->chain_length, 2U);
+      EXPECT_SUCCESS(VerifyLamb(code, hp.Output()));
+    }
+  };
+
+  // Valid kJoin at stage_index == 1 on probe side (inputs[0]).
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lk", false, false, false, false),
+                   true);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kLeftOuter, "l",
+                                   "lk", false, false, false, false),
+                   true);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kSemi, "l", "lk",
+                                   false, false, false, false),
+                   true);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kAnti, "l", "lk",
+                                   false, false, false, false),
+                   true);
+  // kInner alt_out_slots lets downstream kJoin probe on r.rk.
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "r",
+                                   "rk", false, false, false, false),
+                   true);
+
+  // 3-stage chain: Reduce -> Join -> Reduce passes BindPartitionChains &
+  // Verify.
+  {
+    auto r0_spec = std::make_shared<LambReduceSpec>();
+    r0_spec->groups.emplace_back("lk", ColumnValueExp(ColumnName("l", "lk")));
+    r0_spec->outputs.emplace_back(
+        "s", AggregateExpressionExp(AggregationType::kSum,
+                                    ColumnValueExp(ColumnName("l", "lv"))));
+    LambOp r0;
+    r0.op = HighOp::kReduce;
+    r0.schema = Schema("r0", {Column("lk", ValueType::kInt64),
+                              Column("s", ValueType::kInt64)});
+    r0.inputs = {{0, {}, {}}};
+    r0.attrs = std::shared_ptr<const LambReduceSpec>(std::move(r0_spec));
+
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("lk")};
+    hj->right_keys = {ColumnName("r", "rk")};
+    hj->null_safe = {false};
+    LambOp j1;
+    j1.op = HighOp::kJoin;
+    j1.schema = r0.schema + rs;
+    j1.inputs = {{1, {}, {}}, {2, {}, {}}};
+    j1.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+
+    auto r2_spec = std::make_shared<LambReduceSpec>();
+    r2_spec->groups.emplace_back("lk", ColumnValueExp(ColumnName("lk")));
+    r2_spec->outputs.emplace_back(
+        "sv", AggregateExpressionExp(AggregationType::kSum,
+                                     ColumnValueExp(ColumnName("r", "rv"))));
+    LambOp r2;
+    r2.op = HighOp::kReduce;
+    r2.schema = Schema("r2", {Column("lk", ValueType::kInt64),
+                              Column("sv", ValueType::kInt64)});
+    r2.inputs = {{3, {}, {}}};
+    r2.attrs = std::shared_ptr<const LambReduceSpec>(std::move(r2_spec));
+
+    const HighProgram three({make_vals(ls), std::move(r0), make_vals(rs),
+                             std::move(j1), std::move(r2)});
+    ASSERT_SUCCESS(three.GetStatus()) << three.Explain();
+    const auto code = three.Instructions();
+    ASSERT_TRUE(code[1].partition_chain.has_value());
+    ASSERT_TRUE(code[3].partition_chain.has_value());
+    ASSERT_TRUE(code[4].partition_chain.has_value());
+    EXPECT_EQ(code[1].partition_chain->stage_index, 0U);
+    EXPECT_EQ(code[3].partition_chain->stage_index, 1U);
+    EXPECT_EQ(code[4].partition_chain->stage_index, 2U);
+    EXPECT_EQ(code[3].partition_chain->chain_length, 3U);
+    EXPECT_SUCCESS(VerifyLamb(code, three.Output()));
+
+    // Skipping stage_index (0 -> 2) must still fail VerifyLamb.
+    HighProgram::Tail skipped(code.begin(), code.end());
+    skipped[3].partition_chain->stage_index = 2U;
+    skipped[4].partition_chain.reset();
+    EXPECT_FALSE(VerifyLamb(skipped, three.Output()).ok());
+  }
+
+  // Negative cases: build-side chain, build_left, key mismatch, null_safe,
+  // cross, right/full/mark/null-aware-anti.
+  const HighProgram build_chained =
+      make_join_chain(JoinKind::kInner, JoinKind::kInner, "r2", "r2k", true,
+                      false, false, false);
+  expect_join_pair(build_chained, false);
+  {
+    HighProgram::Tail forced(build_chained.Instructions().begin(),
+                             build_chained.Instructions().end());
+    LambHashSpec spec;
+    spec.keys.push_back({0, ValueType::kInt64, false, Collation::kNone});
+    forced[3].partition_chain = LambPartitionChain{0U, 0U, 2U, spec};
+    forced[4].partition_chain = LambPartitionChain{0U, 1U, 2U, spec};
+    EXPECT_FALSE(VerifyLamb(forced, build_chained.Output()).ok());
+  }
+
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lk", false, true, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lv", false, false, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lk", false, false, true, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lk", false, false, false, true),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kRightOuter, "l",
+                                   "lk", false, false, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kFullOuter, "l",
+                                   "lk", false, false, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kMark, "l", "lk",
+                                   false, false, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kNullAwareAnti,
+                                   "l", "lk", false, false, false, false),
+                   false);
+
+  // Forced VerifyLamb failures for build_left, key mismatch, and full join.
+  for (const HighProgram& hp : {
+           make_join_chain(JoinKind::kInner, JoinKind::kInner, "l", "lk", false,
+                           true, false, false),
+           make_join_chain(JoinKind::kInner, JoinKind::kInner, "l", "lv", false,
+                           false, false, false),
+           make_join_chain(JoinKind::kInner, JoinKind::kFullOuter, "l", "lk",
+                           false, false, false, false),
+       }) {
+    HighProgram::Tail forced(hp.Instructions().begin(),
+                             hp.Instructions().end());
+    LambHashSpec spec;
+    spec.keys.push_back({0, ValueType::kInt64, false, Collation::kNone});
+    forced[2].partition_chain = LambPartitionChain{0U, 0U, 2U, spec};
+    forced[4].partition_chain = LambPartitionChain{0U, 1U, 2U, spec};
+    EXPECT_FALSE(VerifyLamb(forced, hp.Output()).ok());
+  }
+
+  // Build side carrying its own independent partition chain must be rejected.
+  {
+    auto b_red_spec = std::make_shared<LambReduceSpec>();
+    b_red_spec->groups.emplace_back("r2k",
+                                    ColumnValueExp(ColumnName("r2", "r2k")));
+    b_red_spec->outputs.emplace_back(
+        "s", AggregateExpressionExp(AggregationType::kSum,
+                                    ColumnValueExp(ColumnName("r2", "r2v"))));
+    LambOp b_red;
+    b_red.op = HighOp::kReduce;
+    b_red.schema = Schema("br", {Column("r2k", ValueType::kInt64),
+                                 Column("s", ValueType::kInt64)});
+    b_red.inputs = {{3, {}, {}}};
+    b_red.attrs = std::shared_ptr<const LambReduceSpec>(std::move(b_red_spec));
+
+    LambOp b_dist;
+    b_dist.op = HighOp::kDistinct;
+    b_dist.schema = b_red.schema;
+    b_dist.inputs = {{4, {}, {}}};
+    b_dist.attrs.emplace<LambDistinct>().keys = LambDistinct::Slots{0};
+
+    auto hj0 = std::make_shared<HighJoin>();
+    hj0->kind = JoinKind::kInner;
+    hj0->left_keys = {ColumnName("l", "lk")};
+    hj0->right_keys = {ColumnName("r", "rk")};
+    hj0->null_safe = {false};
+    LambOp join0;
+    join0.op = HighOp::kJoin;
+    join0.schema = ls + rs;
+    join0.inputs = {{0, {}, {}}, {1, {}, {}}};
+    join0.attrs = std::shared_ptr<const HighJoin>(std::move(hj0));
+
+    auto hj1 = std::make_shared<HighJoin>();
+    hj1->kind = JoinKind::kInner;
+    hj1->left_keys = {ColumnName("l", "lk")};
+    hj1->right_keys = {ColumnName("r2k")};
+    hj1->null_safe = {false};
+    LambOp join1;
+    join1.op = HighOp::kJoin;
+    join1.schema = join0.schema + b_dist.schema;
+    join1.inputs = {{2, {}, {}}, {5, {}, {}}};
+    join1.attrs = std::shared_ptr<const HighJoin>(std::move(hj1));
+
+    const HighProgram own_chain_build(
+        {make_vals(ls), make_vals(rs), std::move(join0), make_vals(r2s),
+         std::move(b_red), std::move(b_dist), std::move(join1)});
+    ASSERT_SUCCESS(own_chain_build.GetStatus()) << own_chain_build.Explain();
+    const auto code = own_chain_build.Instructions();
+    EXPECT_FALSE(code[2].partition_chain.has_value());
+    EXPECT_TRUE(code[4].partition_chain.has_value());
+    EXPECT_TRUE(code[5].partition_chain.has_value());
+    EXPECT_FALSE(code[6].partition_chain.has_value());
+
+    HighProgram::Tail forced(code.begin(), code.end());
+    LambHashSpec spec;
+    spec.keys.push_back({0, ValueType::kInt64, false, Collation::kNone});
+    const uint32_t new_cid = code[4].partition_chain->chain_id + 1U;
+    forced[2].partition_chain = LambPartitionChain{new_cid, 0U, 2U, spec};
+    forced[6].partition_chain = LambPartitionChain{new_cid, 1U, 2U, spec};
+    EXPECT_FALSE(VerifyLamb(forced, own_chain_build.Output()).ok());
+  }
+
+  // Incompatible collation (und:ci vs binary) on VARCHAR keys must not chain.
+  {
+    auto make_vc_col = [](const std::string& name, Collation coll) {
+      Column col(name, ValueType::kVarChar);
+      col.SetCollation(static_cast<uint8_t>(coll));
+      return col;
+    };
+    const Schema l_ci("lc", {make_vc_col("lk", Collation::kCaseInsensitive),
+                             Column("lv", ValueType::kInt64)});
+    const Schema r_ci("rc", {make_vc_col("rk", Collation::kCaseInsensitive)});
+    const Schema r2_bin("rb", {make_vc_col("r2k", Collation::kBinary)});
+    auto make_str_vals = [](const Schema& sc, std::string val) {
+      LambOp op;
+      op.op = HighOp::kValues;
+      op.schema = sc;
+      std::vector<Value> row{Value(std::move(val))};
+      if (sc.ColumnCount() == 2U) row.emplace_back(int64_t{1});
+      op.attrs = std::make_shared<const std::vector<Row>>(
+          std::vector<Row>{Row(std::move(row))});
+      return op;
+    };
+    auto hj0 = std::make_shared<HighJoin>();
+    hj0->kind = JoinKind::kInner;
+    hj0->left_keys = {ColumnName("lc", "lk")};
+    hj0->right_keys = {ColumnName("rc", "rk")};
+    hj0->null_safe = {false};
+    LambOp join0;
+    join0.op = HighOp::kJoin;
+    join0.schema = l_ci + r_ci;
+    join0.inputs = {{0, {}, {}}, {1, {}, {}}};
+    join0.attrs = std::shared_ptr<const HighJoin>(std::move(hj0));
+
+    auto hj1 = std::make_shared<HighJoin>();
+    hj1->kind = JoinKind::kInner;
+    hj1->left_keys = {ColumnName("lc", "lk")};
+    hj1->right_keys = {ColumnName("rb", "r2k")};
+    hj1->null_safe = {false};
+    LambOp join1;
+    join1.op = HighOp::kJoin;
+    join1.schema = join0.schema + r2_bin;
+    join1.inputs = {{2, {}, {}}, {3, {}, {}}};
+    join1.attrs = std::shared_ptr<const HighJoin>(std::move(hj1));
+
+    const HighProgram coll_conflict(
+        {make_str_vals(l_ci, "a"), make_str_vals(r_ci, "A"), std::move(join0),
+         make_str_vals(r2_bin, "a"), std::move(join1)});
+    ASSERT_SUCCESS(coll_conflict.GetStatus()) << coll_conflict.Explain();
+    EXPECT_FALSE(coll_conflict.Instructions()[2].partition_chain.has_value());
+    EXPECT_FALSE(coll_conflict.Instructions()[4].partition_chain.has_value());
+    HighProgram::Tail forced(coll_conflict.Instructions().begin(),
+                             coll_conflict.Instructions().end());
+    LambHashSpec spec;
+    spec.keys.push_back(
+        {0, ValueType::kVarChar, false, Collation::kCaseInsensitive});
+    forced[2].partition_chain = LambPartitionChain{0U, 0U, 2U, spec};
+    forced[4].partition_chain = LambPartitionChain{0U, 1U, 2U, spec};
+    EXPECT_FALSE(VerifyLamb(forced, coll_conflict.Output()).ok());
+  }
 }
 
 TEST(HighProgramTest, ComplexPredicateOnSmallScanSkipsWorkerFilterPushdown) {

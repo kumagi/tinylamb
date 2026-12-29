@@ -3183,13 +3183,15 @@ struct PartitionKeyInfo {
     for (size_t k = 0; k < n.inputs[0].keys.size(); ++k) {
       const size_t lk = n.inputs[0].keys[k];
       const size_t rk = n.inputs[1].keys[k];
-      if (lk >= left_cols || rk >= right_schema.ColumnCount()) {
+      if (lk >= left_cols || lk >= n.schema.ColumnCount() ||
+          rk >= right_schema.ColumnCount()) {
         return std::nullopt;
       }
       const Column& lc = in_schema.GetColumn(lk);
       const Column& rc = right_schema.GetColumn(rk);
       if (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
-          lc.GetCollation() != rc.GetCollation()) {
+          lc.GetCollation() != rc.GetCollation() ||
+          lc.GetCollation() != n.schema.GetColumn(lk).GetCollation()) {
         return std::nullopt;
       }
       if (!push_key(info, lk, lk, false)) return std::nullopt;
@@ -3279,6 +3281,34 @@ struct PartitionChainLink {
     return PartitionChainLink{cur, std::move(slots)};
   }
   return std::nullopt;
+}
+
+[[nodiscard]] bool HasPartitionChainOnInput(std::span<const LambOp> code,
+                                            size_t idx) noexcept {
+  size_t cur = idx;
+  while (cur < code.size()) {
+    const LambOp& node = code[cur];
+    if (node.partition_chain.has_value()) return true;
+    if ((node.op == HighOp::kAlias || node.op == HighOp::kMap) &&
+        node.inputs.size() == 1U && node.inputs[0].producer < cur) {
+      cur = node.inputs[0].producer;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+[[nodiscard]] bool CanJoinConsumePartitionChain(std::span<const LambOp> code,
+                                                size_t idx) noexcept {
+  const LambOp& n = code[idx];
+  if (n.op != HighOp::kJoin) return true;
+  const auto& j = n.Join();
+  if (!j || j->build_left || n.inputs.size() != 2U ||
+      n.inputs[0].producer == n.inputs[1].producer) {
+    return false;
+  }
+  return !HasPartitionChainOnInput(code, n.inputs[1].producer);
 }
 }  // namespace
 
@@ -3483,7 +3513,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         return invalid("duplicate L12 partition chain stage_index");
       entry.second.push_back(pc.stage_index);
       if (pc.stage_index > 0) {
-        if (n.op == HighOp::kJoin)
+        if (n.op == HighOp::kJoin && !CanJoinConsumePartitionChain(code, i))
           return invalid("kJoin cannot follow another L12 chain stage");
         auto count_uses = [&](size_t target) {
           size_t uses = output.producer == target ? 1U : 0U;
@@ -5431,7 +5461,7 @@ void HighProgram::BindPartitionChains() {
     nodes_[i].partition_chain.reset();
     key_info[i] = ExtractPartitionKeys(nodes_, i);
     if (!key_info[i] || nodes_[i].inputs.empty() ||
-        nodes_[i].op == HighOp::kJoin)
+        !CanJoinConsumePartitionChain(nodes_, i))
       continue;
     const auto link =
         FindPartitionChainPrev(nodes_, i, user_count, key_info[i]->in_slots);
