@@ -31596,4 +31596,233 @@ TEST(JitTest, GroupedAggK5bNonBailoutOowAndInlPromotion) {
   }
 }
 
+TEST(JitTest, SwcScatterParityAcrossTiersAndIrGates) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitSwcScatterStage::Kernel;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  constexpr uint32_t kMaxFanout = SwcScatterDesc::kMaxFanout;
+  constexpr uint32_t kSlots = SwcScatterDesc::kLineSlots;
+
+  auto run_ref = [](const SwcScatterDesc& d,
+                    std::vector<std::vector<uint32_t>>* buckets,
+                    uint32_t* out_rej) -> size_t {
+    const uint32_t fanout = 1U << d.fanout_bits;
+    const uint32_t mask = fanout - 1U;
+    buckets->assign(fanout, {});
+    uint32_t rej = 0;
+    size_t kept = 0;
+    for (uint32_t i = 0; i < d.count; ++i) {
+      const uint64_t h = d.hashes[i];
+      if (d.bloom_words != nullptr) {
+        const uint64_t bm = (uint64_t{1} << (h & 63U)) |
+                            (uint64_t{1} << ((h >> 6U) & 63U)) |
+                            (uint64_t{1} << ((h >> 12U) & 63U));
+        if ((d.bloom_words[(h >> 32U) & d.bloom_mask] & bm) != bm) {
+          ++rej;
+          continue;
+        }
+      }
+      const uint32_t b = static_cast<uint32_t>(h >> d.bit_offset) & mask;
+      const uint32_t row = d.phys_rows != nullptr ? d.phys_rows[i] : i;
+      (*buckets)[b].push_back(row);
+      ++kept;
+    }
+    *out_rej = rej;
+    return kept;
+  };
+
+  auto check_result = [&](const char* tier_name, const SwcScatterDesc& d,
+                          size_t got_kept, uint32_t got_rej,
+                          const std::vector<std::vector<uint32_t>>& exp_buckets,
+                          size_t exp_kept, uint32_t exp_rej) {
+    const uint32_t fanout = 1U << d.fanout_bits;
+    ASSERT_EQ(got_kept, exp_kept)
+        << tier_name << " n=" << d.count << " fb=" << d.fanout_bits
+        << " off=" << d.bit_offset;
+    if (d.out_rejected != nullptr) {
+      EXPECT_EQ(got_rej, exp_rej) << tier_name;
+    }
+    EXPECT_EQ(d.counts[0], 0U) << tier_name;
+    for (uint32_t b = 0; b < fanout; ++b) {
+      const uint32_t lo = d.counts[b];
+      const uint32_t hi = d.counts[b + 1U];
+      EXPECT_EQ(d.cursors[b], hi) << tier_name << " b=" << b;
+      EXPECT_EQ(d.swc_counts[b], 0U) << tier_name << " b=" << b;
+      ASSERT_EQ(hi - lo, exp_buckets[b].size()) << tier_name << " b=" << b;
+      for (uint32_t j = 0; j < hi - lo; ++j) {
+        ASSERT_EQ(d.scattered_out[lo + j], exp_buckets[b][j])
+            << tier_name << " b=" << b << " j=" << j;
+      }
+    }
+  };
+
+  const std::array<uint32_t, 11> counts_list{0,  1,  7,  15,   16,  17,
+                                             63, 64, 65, 1024, 4097};
+  const std::array<uint32_t, 4> offsets_list{0, 32, 48, 58};
+  const std::array<const char*, 3> tiers{"a", "b", "d"};
+
+  alignas(64) std::array<uint32_t, kMaxFanout * kSlots> swc_lines{};
+  std::array<uint32_t, kMaxFanout + 1U> counts{};
+  std::array<uint32_t, kMaxFanout> cursors{};
+  std::array<uint32_t, kMaxFanout> swc_counts{};
+
+  for (const char* tier : tiers) {
+    const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    std::optional<IrDumpCapture> dump;
+    if (std::string_view(tier) == "a") {
+      dump.emplace();
+    }
+
+    const auto k_id = JitSwcScatterStage::Acquire(K::kIdentity);
+    const auto k_phys = JitSwcScatterStage::Acquire(K::kPhysRows);
+    const auto k_bid = JitSwcScatterStage::Acquire(K::kBloomIdentity);
+    const auto k_bphys = JitSwcScatterStage::Acquire(K::kBloomPhysRows);
+    ASSERT_TRUE(k_id && k_phys && k_bid && k_bphys) << tier;
+
+    auto verify_case = [&](uint32_t n, uint32_t fb, uint32_t off, bool use_phys,
+                           const uint64_t* bloom, uint64_t bloom_mask,
+                           bool want_rej, const std::vector<uint64_t>& hashes,
+                           const std::vector<uint32_t>& phys) {
+      std::vector<uint32_t> out(n, 0xDEADBEEFU);
+      std::vector<uint32_t> ref_out(n, 0xCAFEBABEU);
+      uint32_t rej = 0x77777777U;
+      uint32_t ref_rej = 0x77777777U;
+      counts.fill(0x55555555U);
+      cursors.fill(0x55555555U);
+      swc_counts.fill(0x55555555U);
+
+      SwcScatterDesc d{};
+      d.hashes = n > 0 ? hashes.data() : nullptr;
+      d.phys_rows = (use_phys && n > 0) ? phys.data() : nullptr;
+      d.bloom_words = bloom;
+      d.bloom_mask = bloom_mask;
+      d.counts = counts.data();
+      d.cursors = cursors.data();
+      d.scattered_out = n > 0 ? out.data() : nullptr;
+      d.swc_lines = swc_lines.data();
+      d.swc_counts = swc_counts.data();
+      d.out_rejected = want_rej ? &rej : nullptr;
+      d.count = n;
+      d.fanout_bits = fb;
+      d.bit_offset = off;
+
+      std::vector<std::vector<uint32_t>> exp_buckets;
+      uint32_t exp_rej = 0;
+      const size_t exp_kept = run_ref(d, &exp_buckets, &exp_rej);
+
+      const auto& stage = (bloom != nullptr) ? (use_phys ? *k_bphys : *k_bid)
+                                             : (use_phys ? *k_phys : *k_id);
+      const size_t jit_kept = stage.Scatter(d);
+      check_result(tier, d, jit_kept, rej, exp_buckets, exp_kept, exp_rej);
+
+      d.scattered_out = n > 0 ? ref_out.data() : nullptr;
+      d.out_rejected = want_rej ? &ref_rej : nullptr;
+      counts.fill(0x55555555U);
+      cursors.fill(0x55555555U);
+      swc_counts.fill(0x55555555U);
+      const size_t c0_kept = ScatterRowIndicesTierC0(d);
+      check_result("tier_c0", d, c0_kept, ref_rej, exp_buckets, exp_kept,
+                   exp_rej);
+    };
+
+    // Full matrix across counts / fanout_bits / bit_offset / bloom modes.
+    for (const uint32_t n : counts_list) {
+      std::vector<uint64_t> hashes(n);
+      std::vector<uint32_t> phys(n);
+      std::array<uint64_t, 16> bloom_all{};
+      bloom_all.fill(~uint64_t{0});
+      std::array<uint64_t, 16> bloom_none{};
+      std::array<uint64_t, 16> bloom_partial{};
+      for (uint32_t i = 0; i < n; ++i) {
+        hashes[i] = HashUint64(static_cast<uint64_t>(i) * 0x9E3779B9ULL + 17U);
+        phys[i] = 5000U + i * 7U;
+        if ((i & 3U) == 0U) {
+          const uint64_t h = hashes[i];
+          bloom_partial[(h >> 32U) & 15U] |=
+              (uint64_t{1} << (h & 63U)) | (uint64_t{1} << ((h >> 6U) & 63U)) |
+              (uint64_t{1} << ((h >> 12U) & 63U));
+        }
+      }
+
+      if (n == 0 || n == 16 || n == 65 || n == 4097) {
+        for (uint32_t fb = 1; fb <= 6; ++fb) {
+          for (const uint32_t off : offsets_list) {
+            verify_case(n, fb, off, false, nullptr, 0, true, hashes, phys);
+            verify_case(n, fb, off, true, nullptr, 0, false, hashes, phys);
+            verify_case(n, fb, off, false, bloom_partial.data(), 15U, true,
+                        hashes, phys);
+            verify_case(n, fb, off, true, bloom_partial.data(), 15U, true,
+                        hashes, phys);
+          }
+        }
+      } else {
+        const uint32_t fb = (n % 6U) + 1U;
+        const uint32_t off = offsets_list[n % offsets_list.size()];
+        verify_case(n, fb, off, false, nullptr, 0, true, hashes, phys);
+        verify_case(n, fb, off, true, bloom_all.data(), 15U, true, hashes,
+                    phys);
+        verify_case(n, fb, off, false, bloom_none.data(), 15U, true, hashes,
+                    phys);
+        verify_case(n, fb, off, true, bloom_none.data(), 15U, false, hashes,
+                    phys);
+      }
+    }
+
+    // All-same-bucket skew (multiple full 64B SWC flushes + tail).
+    {
+      constexpr uint32_t kSkewN = 1025U;
+      std::vector<uint64_t> skew_h(kSkewN, uint64_t{0x3FULL << 58U});
+      std::vector<uint32_t> skew_p(kSkewN);
+      for (uint32_t i = 0; i < kSkewN; ++i) skew_p[i] = kSkewN - i;
+      verify_case(kSkewN, 6, 58, false, nullptr, 0, true, skew_h, skew_p);
+      verify_case(kSkewN, 6, 58, true, nullptr, 0, true, skew_h, skew_p);
+    }
+
+    // Mismatched kernel handle and unaligned swc_lines fall back safely to C0.
+    {
+      std::vector<uint64_t> h{HashUint64(1), HashUint64(2)};
+      std::vector<uint32_t> p{10, 20};
+      std::vector<uint32_t> out(2);
+      alignas(64) std::array<uint32_t, 64 * 16 + 1> unaligned{};
+      uint32_t rej = 99U;
+      SwcScatterDesc d{};
+      d.hashes = h.data();
+      d.phys_rows = p.data();
+      d.counts = counts.data();
+      d.cursors = cursors.data();
+      d.scattered_out = out.data();
+      d.swc_lines = unaligned.data() + 1;
+      d.swc_counts = swc_counts.data();
+      d.out_rejected = &rej;
+      d.count = 2;
+      d.fanout_bits = 2;
+      d.bit_offset = 62;
+      EXPECT_EQ(k_id->Scatter(d), 2U);
+      EXPECT_EQ(rej, 0U);
+      EXPECT_EQ(k_phys->Scatter(d), 2U);
+    }
+
+    if (dump.has_value()) {
+      for (const std::string_view prefix :
+           {"tinylamb_swc_scatter_id-", "tinylamb_swc_scatter_phys-",
+            "tinylamb_swc_scatter_bloom_id-",
+            "tinylamb_swc_scatter_bloom_phys-"}) {
+        const auto irs = dump->ReadMatching(prefix, ".ll");
+        ASSERT_FALSE(irs.empty()) << prefix;
+        for (const std::string& ir : irs) {
+          EXPECT_EQ(ir.find("alloca "), std::string::npos) << prefix;
+          EXPECT_EQ(ir.find("load volatile"), std::string::npos) << prefix;
+          EXPECT_EQ(ir.find("store volatile"), std::string::npos) << prefix;
+          EXPECT_EQ(ir.find("inttoptr"), std::string::npos) << prefix;
+          EXPECT_EQ(ir.find("fast "), std::string::npos) << prefix;
+          EXPECT_EQ(ir.find("reassoc "), std::string::npos) << prefix;
+          EXPECT_EQ(ir.find("contract "), std::string::npos) << prefix;
+          EXPECT_EQ(ir.find("nsz "), std::string::npos) << prefix;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace tinylamb

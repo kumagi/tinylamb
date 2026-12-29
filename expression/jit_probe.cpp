@@ -3128,6 +3128,333 @@ size_t JitHtProbeStage::ProbeTupleComposite(
       });
 }
 
+namespace {
+
+bool IsValidSwcScatterDesc(const SwcScatterDesc& desc) noexcept {
+  if (desc.fanout_bits < SwcScatterDesc::kMinFanoutBits ||
+      desc.fanout_bits > SwcScatterDesc::kMaxFanoutBits ||
+      desc.bit_offset > 64U - desc.fanout_bits || desc.counts == nullptr ||
+      desc.cursors == nullptr || desc.swc_lines == nullptr ||
+      desc.swc_counts == nullptr) {
+    return false;
+  }
+  return desc.count == 0U ||
+         (desc.hashes != nullptr && desc.scattered_out != nullptr);
+}
+
+#ifdef TINYLAMB_HAS_LLVM
+
+constexpr array<const char*, JitSwcScatterStage::kKernelCount> kSwcScatterSyms{{
+    "tinylamb_swc_scatter_id",
+    "tinylamb_swc_scatter_phys",
+    "tinylamb_swc_scatter_bloom_id",
+    "tinylamb_swc_scatter_bloom_phys",
+}};
+
+// L8b/L23: Builds a zero-alloca, zero-volatile, zero-FMF two-pass 64B SWC
+// radix scatter kernel over caller-supplied buffers (`SwcScatterDesc`).
+std::optional<LambSsaProgram> BuildSwcScatterSsa(bool has_bloom,
+                                                 bool has_phys_rows,
+                                                 string_view fn_name) {
+  using Desc = SwcScatterDesc;
+  LambSsaBuilder b(std::string(fn_name), SsaType::I64(), "tinylamb.swc");
+  const uint8_t a_desc = b.AddAliasDomain("desc", /*readonly=*/true);
+  const uint8_t a_hashes = b.AddAliasDomain("hashes", /*readonly=*/true);
+  const uint8_t a_phys = b.AddAliasDomain("phys_rows", /*readonly=*/true);
+  const uint8_t a_bloom = b.AddAliasDomain("bloom_words", /*readonly=*/true);
+  const uint8_t a_counts = b.AddAliasDomain("counts", /*readonly=*/false);
+  const uint8_t a_cursors = b.AddAliasDomain("cursors", /*readonly=*/false);
+  const uint8_t a_out = b.AddAliasDomain("scattered_out", /*readonly=*/false);
+  const uint8_t a_lines = b.AddAliasDomain("swc_lines", /*readonly=*/false);
+  const uint8_t a_sc = b.AddAliasDomain("swc_counts", /*readonly=*/false);
+  const uint8_t a_rej = b.AddAliasDomain("out_rejected", /*readonly=*/false);
+
+  const SsaValueId desc = b.AddParam(SsaParam{
+      .name = "desc",
+      .type = SsaType::Ptr(a_desc),
+      .align = alignof(void*),
+      .deref_bytes = static_cast<uint32_t>(sizeof(Desc)),
+      .nonnull = true,
+      .noalias = true,
+      .readonly = true,
+      .nocapture = true,
+  });
+
+  auto ld_u32_as_i64 = [&](uint32_t off) {
+    return b.ZExt(b.DescLoad(desc, off, SsaType::U32()), SsaType::I64());
+  };
+  auto ld_u64 = [&](uint32_t off) {
+    return b.DescLoad(desc, off, SsaType::I64());
+  };
+  auto ld_ptr = [&](uint32_t off, uint8_t alias) {
+    return b.DescLoad(desc, off, SsaType::Ptr(alias));
+  };
+
+  const SsaValueId c_zero = b.ConstI64(0);
+  const SsaValueId c_one = b.ConstI64(1);
+  const SsaValueId c_six = b.ConstI64(6);
+  const SsaValueId c_twelve = b.ConstI64(12);
+  const SsaValueId c_thirtytwo = b.ConstI64(32);
+  const SsaValueId c_sixtythree = b.ConstI64(63);
+  const SsaValueId c_zero_u32 = b.ConstI(SsaType::U32(), 0);
+  const SsaValueId c_one_u32 = b.ConstI(SsaType::U32(), 1);
+  const SsaValueId c_sixteen_u32 = b.ConstI(SsaType::U32(), Desc::kLineSlots);
+
+  const SsaValueId counts = ld_ptr(offsetof(Desc, counts), a_counts);
+  const SsaValueId cursors = ld_ptr(offsetof(Desc, cursors), a_cursors);
+  const SsaValueId swc_counts = ld_ptr(offsetof(Desc, swc_counts), a_sc);
+
+  {
+    const SsaValueId fanout_z =
+        b.Shl(c_one, ld_u32_as_i64(offsetof(Desc, fanout_bits)));
+    auto zl = b.BeginLoop(SsaRegionKind::kLoopVec, "swc.zero", c_zero, fanout_z,
+                          {}, 1, 0, 0, true, true);
+    b.StoreAt(counts, zl.iv, c_zero_u32, 4);
+    b.StoreAt(cursors, zl.iv, c_zero_u32, 4);
+    b.StoreAt(swc_counts, zl.iv, c_zero_u32, 4);
+    (void)b.EndLoop(zl, {});
+    b.StoreAt(counts, fanout_z, c_zero_u32, 4);
+  }
+
+  auto store_rejected = [&](SsaValueId rej_u32) {
+    const SsaValueId rej_p = ld_ptr(offsetof(Desc, out_rejected), a_rej);
+    auto ih_r = b.BeginIf("swc.rej", b.IsNotNullPtr(rej_p));
+    b.Store(rej_p, rej_u32, 4);
+    b.EndIf(ih_r);
+  };
+
+  const SsaValueId count = ld_u32_as_i64(offsetof(Desc, count));
+  auto ih_empty = b.BeginIf("swc.empty", b.ICmp(SsaCmpPred::kEq, count, c_zero),
+                            {}, SsaBranchHint::kUnlikely);
+  store_rejected(c_zero_u32);
+  b.Return(c_zero);
+  b.EndIf(ih_empty);
+
+  const SsaValueId fanout =
+      b.Shl(c_one, ld_u32_as_i64(offsetof(Desc, fanout_bits)));
+  const SsaValueId bucket_mask = b.Sub(fanout, c_one);
+  const SsaValueId bit_offset = ld_u32_as_i64(offsetof(Desc, bit_offset));
+  const SsaValueId hashes = ld_ptr(offsetof(Desc, hashes), a_hashes);
+  const SsaValueId bloom_words =
+      has_bloom ? ld_ptr(offsetof(Desc, bloom_words), a_bloom)
+                : kInvalidSsaValue;
+  const SsaValueId bloom_mask =
+      has_bloom ? ld_u64(offsetof(Desc, bloom_mask)) : kInvalidSsaValue;
+
+  auto emit_bloom_ok = [&](SsaValueId h) -> SsaValueId {
+    const SsaValueId widx = b.And(b.LShr(h, c_thirtytwo), bloom_mask);
+    const SsaValueId w = b.LoadAt(bloom_words, widx, SsaType::I64(), 8);
+    const SsaValueId b0 = b.And(h, c_sixtythree);
+    const SsaValueId b1 = b.And(b.LShr(h, c_six), c_sixtythree);
+    const SsaValueId b2 = b.And(b.LShr(h, c_twelve), c_sixtythree);
+    // Avoid keeping constant `1` pinned in a callee-saved GPR across Pass 2.
+    const SsaValueId bits =
+        b.And(b.And(b.LShr(w, b0), b.LShr(w, b1)), b.LShr(w, b2));
+    return b.ICmp(SsaCmpPred::kNe, b.And(bits, c_one), c_zero);
+  };
+
+  // Pass 1: per-bucket histogram (`counts[b + 1]++`).
+  auto p1 = b.BeginLoop(SsaRegionKind::kLoopVec, "swc.p1", c_zero, count, {}, 1,
+                        0, 0, true, true);
+  const SsaValueId h1 = b.LoadAt(hashes, p1.iv, SsaType::I64(), 8);
+  auto emit_hist = [&]() {
+    const SsaValueId bi = b.Add(b.And(b.LShr(h1, bit_offset), bucket_mask),
+                                c_one, SsaCheckMode::kNuw);
+    const SsaValueId cv = b.LoadAt(counts, bi, SsaType::U32(), 4);
+    b.StoreAt(counts, bi, b.Add(cv, c_one_u32, SsaCheckMode::kNuw), 4);
+  };
+  if (has_bloom) {
+    auto ih_ok = b.BeginIf("swc.p1k", emit_bloom_ok(h1));
+    emit_hist();
+    b.EndIf(ih_ok);
+  } else {
+    emit_hist();
+  }
+  (void)b.EndLoop(p1, {});
+
+  // Exclusive prefix sum into `cursors[0..fanout)` and inclusive offsets into
+  // `counts[1..fanout]`. `counts[0]` remains 0 from `swc.zero`.
+  auto ps = b.BeginLoop(SsaRegionKind::kLoopVec, "swc.ps", c_zero, fanout,
+                        std::array{c_zero_u32}, 1, 0, 0, true, true);
+  const SsaValueId next_idx = b.Add(ps.iv, c_one, SsaCheckMode::kNuw);
+  const SsaValueId next_cnt = b.LoadAt(counts, next_idx, SsaType::U32(), 4);
+  const SsaValueId running = ps.carried[0];
+  const SsaValueId sum = b.Add(running, next_cnt, SsaCheckMode::kNuw);
+  b.StoreAt(cursors, ps.iv, running, 4);
+  b.StoreAt(counts, next_idx, sum, 4);
+  const auto ps_out = b.EndLoop(ps, std::array{sum});
+
+  const SsaValueId kept_ps = b.ZExt(ps_out[0], SsaType::I64());
+  store_rejected(b.Trunc(b.Sub(count, kept_ps), SsaType::U32()));
+  if (has_bloom) {
+    auto ih_none =
+        b.BeginIf("swc.none", b.ICmp(SsaCmpPred::kEq, kept_ps, c_zero), {},
+                  SsaBranchHint::kUnlikely);
+    b.Return(c_zero);
+    b.EndIf(ih_none);
+  }
+
+  const SsaValueId phys_rows = has_phys_rows
+                                   ? ld_ptr(offsetof(Desc, phys_rows), a_phys)
+                                   : kInvalidSsaValue;
+  const SsaValueId swc_lines = ld_ptr(offsetof(Desc, swc_lines), a_lines);
+
+  // Pass 2: 64-byte SWC staging & portable 4 x <4 x u32> cache-line flushes.
+  // Load all 4 vectors before forming `dst_ptr` so `line_ptr` dies before
+  // `scattered_out`/`cursors[bk]` are loaded (keeps spills near 0%).
+  auto p2 = b.BeginLoop(SsaRegionKind::kLoopVec, "swc.p2", c_zero, count, {}, 1,
+                        0, 0, true, true);
+  const SsaValueId h2 = b.LoadAt(hashes, p2.iv, SsaType::I64(), 8);
+  auto emit_scatter = [&]() {
+    const SsaValueId bk = b.And(b.LShr(h2, bit_offset), bucket_mask);
+    const SsaValueId row = has_phys_rows
+                               ? b.LoadAt(phys_rows, p2.iv, SsaType::U32(), 4)
+                               : b.Trunc(p2.iv, SsaType::U32());
+    const SsaValueId sc = b.LoadAt(swc_counts, bk, SsaType::U32(), 4);
+    const SsaValueId line_ptr = b.Gep(swc_lines, bk, Desc::kLineSlots * 4U);
+    b.StoreAt(line_ptr, b.ZExt(sc, SsaType::I64()), row, 4);
+    const SsaValueId next_sc = b.Add(sc, c_one_u32, SsaCheckMode::kNuw);
+    auto ih_fl =
+        b.BeginIf("swc.fl", b.ICmp(SsaCmpPred::kEq, next_sc, c_sixteen_u32), {},
+                  SsaBranchHint::kUnlikely);
+    array<SsaValueId, 4> chunks{};
+    for (int chunk = 0; chunk < 4; ++chunk) {
+      chunks[chunk] =
+          b.LoadAt(line_ptr, b.ConstI64(chunk * 4), SsaType::U32(4), 16U);
+    }
+    const SsaValueId cur =
+        b.ZExt(b.LoadAt(cursors, bk, SsaType::U32(), 4), SsaType::I64());
+    const SsaValueId dst_ptr =
+        b.Gep(ld_ptr(offsetof(Desc, scattered_out), a_out), cur, 4U);
+    for (int chunk = 0; chunk < 4; ++chunk) {
+      b.StoreAt(dst_ptr, b.ConstI64(chunk * 4), chunks[chunk], 4U);
+    }
+    b.StoreAt(
+        cursors, bk,
+        b.Add(b.Trunc(cur, SsaType::U32()), c_sixteen_u32, SsaCheckMode::kNuw),
+        4);
+    b.StoreAt(swc_counts, bk, c_zero_u32, 4);
+    b.BeginElse(ih_fl);
+    b.StoreAt(swc_counts, bk, next_sc, 4);
+    b.EndIf(ih_fl);
+  };
+  if (has_bloom) {
+    auto ih_ok = b.BeginIf("swc.p2k", emit_bloom_ok(h2));
+    emit_scatter();
+    b.EndIf(ih_ok);
+  } else {
+    emit_scatter();
+  }
+  (void)b.EndLoop(p2, {});
+
+  // Tail flush of partial 64B SWC lines (`0 < swc_counts[b] < 16`).
+  const SsaValueId scattered_out_t =
+      ld_ptr(offsetof(Desc, scattered_out), a_out);
+  auto tf = b.BeginLoop(SsaRegionKind::kLoopVec, "swc.tf", c_zero, fanout, {},
+                        1, 0, 0, true, true);
+  const SsaValueId sc_t =
+      b.ZExt(b.LoadAt(swc_counts, tf.iv, SsaType::U32(), 4), SsaType::I64());
+  auto ih_tn = b.BeginIf("swc.tn", b.ICmp(SsaCmpPred::kNe, sc_t, c_zero));
+  const SsaValueId cur_t =
+      b.ZExt(b.LoadAt(cursors, tf.iv, SsaType::U32(), 4), SsaType::I64());
+  const SsaValueId line_t = b.Gep(swc_lines, tf.iv, Desc::kLineSlots * 4U);
+  const SsaValueId dst_t = b.Gep(scattered_out_t, cur_t, 4U);
+  auto tcopy = b.BeginLoop(SsaRegionKind::kLoopVec, "swc.tc", c_zero, sc_t, {},
+                           1, 0, 0, true, true);
+  const SsaValueId tv = b.LoadAt(line_t, tcopy.iv, SsaType::U32(), 4);
+  b.StoreAt(dst_t, tcopy.iv, tv, 4);
+  (void)b.EndLoop(tcopy, {});
+  b.StoreAt(cursors, tf.iv,
+            b.Add(b.Trunc(cur_t, SsaType::U32()), b.Trunc(sc_t, SsaType::U32()),
+                  SsaCheckMode::kNuw),
+            4);
+  b.StoreAt(swc_counts, tf.iv, c_zero_u32, 4);
+  b.EndIf(ih_tn);
+  (void)b.EndLoop(tf, {});
+
+  // After `swc.tf`, `cursors[fanout - 1] == counts[fanout] == kept`, so
+  // `counts` is dead across Pass 2 and tail flush (frees a callee-saved GPR).
+  b.Return(b.ZExt(b.LoadAt(cursors, bucket_mask, SsaType::U32(), 4),
+                  SsaType::I64()));
+  return std::move(b).Finish();
+}
+
+CompiledModPtr EmitSwcScatterKernelModule(uint8_t kernel, JitCompileTier tier) {
+  if (IsJitProcessExiting()) return nullptr;
+  if (kernel >= JitSwcScatterStage::kKernelCount) return nullptr;
+  InitializeLlvm();
+  const auto feats = tier != JitCompileTier::kTierD
+                         ? TryGetHostTargetFeaturesLE()
+                         : std::nullopt;
+  const uint8_t simd_w = static_cast<uint8_t>(
+      feats ? SimdLaneWidth64(*feats, PreferJitVectorWidth()) : 1U);
+  const bool has_bloom = (kernel & 2U) != 0U;
+  const bool has_phys_rows = (kernel & 1U) != 0U;
+  auto prog =
+      BuildSwcScatterSsa(has_bloom, has_phys_rows, kSwcScatterSyms[kernel]);
+  if (!prog) return nullptr;
+  LambSsaOptOptions opt;
+  opt.target_vec_lanes_64 = simd_w;
+  opt.enable_micro_buffer = false;
+  opt.allow_stack_scratch = false;
+  return CompileLambSsaProgram(*prog, tier, kSwcScatterSyms[kernel], opt);
+}
+
+LazyKernelFamily& SwcScatterKernels() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const family = new LazyKernelFamily(
+      kSwcScatterSyms, EmitSwcScatterKernelModule, JitCompileTier::kTierA);
+  return *family;
+}
+
+#endif  // TINYLAMB_HAS_LLVM
+
+}  // namespace
+
+#ifdef TINYLAMB_HAS_LLVM
+optional<JitSwcScatterStage> JitSwcScatterStage::Lookup(
+    Kernel kernel) noexcept {
+  const auto k = static_cast<uint8_t>(kernel);
+  CompiledModPtr handle = SwcScatterKernels().Lookup(k);
+  void* fn =
+      handle ? handle->Lookup<void*>(SwcScatterKernels().Sym(k)) : nullptr;
+  if (fn == nullptr) return std::nullopt;
+  return JitSwcScatterStage(std::move(handle), kernel, fn);
+}
+
+optional<JitSwcScatterStage> JitSwcScatterStage::Acquire(
+    Kernel kernel, bool allow_async_compile) noexcept {
+  const auto k = static_cast<uint8_t>(kernel);
+  CompiledModPtr handle = SwcScatterKernels().Acquire(k, allow_async_compile);
+  void* fn =
+      handle ? handle->Lookup<void*>(SwcScatterKernels().Sym(k)) : nullptr;
+  if (fn == nullptr) return std::nullopt;
+  return JitSwcScatterStage(std::move(handle), kernel, fn);
+}
+#else
+optional<JitSwcScatterStage> JitSwcScatterStage::Lookup(Kernel) noexcept {
+  return std::nullopt;
+}
+optional<JitSwcScatterStage> JitSwcScatterStage::Acquire(Kernel,
+                                                         bool) noexcept {
+  return std::nullopt;
+}
+#endif
+
+size_t JitSwcScatterStage::Scatter(const SwcScatterDesc& desc) const noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  const Kernel want = JitSwcScatterStage::SelectKernel(
+      desc.bloom_words != nullptr, desc.phys_rows != nullptr);
+  if (fn_ != nullptr && kernel_ == want && IsValidSwcScatterDesc(desc) &&
+      (reinterpret_cast<uintptr_t>(desc.swc_lines) & 63U) == 0U) {
+    pin_->RecordExecution(desc.count);
+    return static_cast<size_t>(
+        CallJit(reinterpret_cast<DescRetFn>(fn_), &desc));
+  }
+#endif
+  return ScatterRowIndicesTierC0(desc);
+}
+
 }  // namespace tinylamb
 
 #ifdef __clang__
