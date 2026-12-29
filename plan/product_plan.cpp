@@ -13,6 +13,7 @@
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
 #include "common/string_util.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "expression/op_traits.hpp"
@@ -1172,10 +1173,11 @@ size_t ProductPlan::AccessRowCount() const {
   if (hash_mode_ == HashJoinMode::kHybrid) {
     return SatAdd(base, base / 2);
   }
-  const size_t lim = QueryMemoryBudget::Global().Limit();
+  const size_t cap = cost_model::CapHashJoinMemoryBudgetBytes(
+      0, QueryMemoryBudget::Global().Limit());
   const size_t bytes =
       SatMul(right_src_->EmitRowCount(), kHashJoinRowBytesEstimate);
-  return (lim > 0 && bytes >= lim / 4) ? SatMul(base, 1000) : base;
+  return (cap > 0 && bytes >= cap) ? SatMul(base, 1000) : base;
 }
 
 bool ProductPlan::HasExplicitBuildSide() const noexcept {

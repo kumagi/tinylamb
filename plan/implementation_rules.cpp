@@ -6755,10 +6755,9 @@ size_t DefaultOpMemBudget(const RC& ctx) noexcept {
 size_t EffectiveHashJoinMemoryBudgetBytes(const RC& ctx) noexcept {
   const size_t bb =
       c::EffectiveOperatorMemoryBudgetBytes(ctx, DefaultOpMemBudget(ctx));
-  const size_t gl = ctx.operator_memory_budget_bytes == 0
-                        ? QueryMemoryBudget::Global().Limit()
-                        : 0;
-  return gl > 0 ? std::min(bb, gl / 4) : bb;
+  return cost_model::CapHashJoinMemoryBudgetBytes(
+      bb, QueryMemoryBudget::Global().Limit(),
+      ctx.operator_memory_budget_bytes > 0);
 }
 template <typename Policy>
 Policy MakeMemPolicy(const Schema& sc, const RC& ctx, size_t def_b,
@@ -7109,42 +7108,20 @@ bool ShouldUseHybridHashJoinForPlan(double brows, const Schema& bsc,
   if (bout != nullptr) {
     *bout = MakeMemBudget(lim, rb);
   }
-  const double bytes = brows * ToD(rb);
-  if (std::isnan(bytes)) {
-    return false;
-  }
-  return !std::isfinite(bytes) || bytes > ToD(lim);
+  return cost_model::ShouldUseHybridHashJoin(brows, ToD(rb), ToD(lim));
 }
 
 double EstimateHashJoinSpillCost(double br, const Schema& bsc, double pr,
                                  const Schema& psc, const RC& ctx,
                                  const c::MemoryBudget& ht_budget) {
-  const double mem = ht_budget.max_memory_bytes;
-  const size_t b_rb = HashJoinRowBytesForMemory(ctx, bsc);
-  c::MemoryBudget spill_budget = ht_budget;
-  spill_budget.row_size_bytes = ToD(b_rb);
-  double spill = SpillStreamCost(br, spill_budget);
-  const double build_bytes = br * ToD(b_rb);
-  if (mem > 0.0 && std::isfinite(build_bytes) && build_bytes > mem &&
-      std::isfinite(pr) && pr > 0.0 &&
-      std::isfinite(spill_budget.io_spill_cost_multiplier) &&
-      spill_budget.io_spill_cost_multiplier > 0.0) {
-    const double p_rb = ToD(HashJoinRowBytesForMemory(ctx, psc));
-    const double spill_frac =
-        std::clamp((build_bytes - mem) / build_bytes, 0.0, 1.0);
-    const double fan = std::clamp(mem / 65536.0, 2.0, 32.0);
-    const double passes = std::log(build_bytes / mem) / std::log(fan);
-    // Spilled build partitions also force the matching fraction of probe rows
-    // to be written out and read back during Grace/hybrid hash join.
-    const double probe_mult = cost_model::kDefaultWeights.spill_byte_factor *
-                              (spill_budget.io_spill_cost_multiplier / 3.5);
-    const double probe_spill =
-        pr * p_rb * spill_frac * (1.0 + passes) * probe_mult;
-    if (std::isfinite(probe_spill)) {
-      spill += probe_spill;
-    }
-  }
-  return spill;
+  return cost_model::EstimateHashJoinSpillCost(cost_model::HashJoinCostInput{
+      .build_rows = br,
+      .probe_rows = pr,
+      .build_row_bytes = ToD(HashJoinRowBytesForMemory(ctx, bsc)),
+      .probe_row_bytes = ToD(HashJoinRowBytesForMemory(ctx, psc)),
+      .mem_budget_bytes = ht_budget.max_memory_bytes,
+      .io_spill_cost_multiplier = ht_budget.io_spill_cost_multiplier,
+  });
 }
 
 double DynamicFilterSurvivalRate(const Plan& build, const Cols& bcols,
@@ -9622,22 +9599,16 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     const double br = bl ? lr : rr, pr = bl ? rr : lr;
     const Schema& bsc = bl ? lchild->GetSchema() : rchild->GetSchema();
     const Schema& psc = bl ? rchild->GetSchema() : lchild->GetSchema();
-    const double build_row_bytes =
-        ToD(c::EffectiveEstimatedRowBytes(ctx, bsc, kHashJoinRowBytesEstimate));
-    const double probe_row_bytes =
-        ToD(c::EffectiveEstimatedRowBytes(ctx, psc, kHashJoinRowBytesEstimate));
+    const double build_row_bytes = ToD(HashJoinRowBytesForMemory(ctx, bsc));
+    const double probe_row_bytes = ToD(HashJoinRowBytesForMemory(ctx, psc));
     const double build_work = br * cost_model::kDefaultWeights.hash_build_row *
-                              std::sqrt(std::max(1.0, build_row_bytes / 128.0));
+                              cost_model::WidthScale(build_row_bytes);
     const double probe_work = pr * cost_model::kDefaultWeights.hash_probe_row *
-                              std::sqrt(std::max(1.0, probe_row_bytes / 128.0));
+                              cost_model::WidthScale(probe_row_bytes);
     const double est =
         (kind == JK::kInner && ctx.cardinality_override.has_value())
             ? *ctx.cardinality_override
             : ToD(jce.out_rows);
-    const double emit_excess =
-        (std::isfinite(est) && est > lr + rr) ? (est - (lr + rr)) : 0.0;
-    const double emit_work =
-        emit_excess * cost_model::kDefaultWeights.seq_row_scan;
     const size_t hj_dop = EffectivePlannerDop(ctx, br + pr, br + pr >= 1024.0);
     const double hj_dfac =
         hj_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(hj_dop, 0.88));
@@ -9645,7 +9616,18 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                                              (ToD(extra_right.size()) * rr)) *
                                             0.25 * hj_dfac)
                                          : 0.0;
-    double cost = (build_work + probe_work + emit_work) * hj_dfac + lift_cost;
+    double cost =
+        cost_model::EstimateHashJoinCost(cost_model::HashJoinCostInput{
+                                             .build_rows = br,
+                                             .probe_rows = pr,
+                                             .build_row_bytes = build_row_bytes,
+                                             .probe_row_bytes = probe_row_bytes,
+                                             .emit_rows = est,
+                                             .mem_budget_bytes = 0.0,
+                                             .dop = hj_dop,
+                                         })
+            .total +
+        lift_cost;
     const auto orientation_tie_breaker = [&](bool builds_left) {
       if (kind != JK::kInner) {
         return 0.0;
@@ -9669,10 +9651,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     double hover = 0.0;
     if (pref_h) {
       // Price both build-side spill and the proportional probe-side spill
-      // using serialized row widths (kSortEstimatedRowBytes) against the exact
-      // effective memory limit returned by ShouldUseHybridHashJoinForPlan.
+      // using serialized row widths (kMinHashJoinRowBytes floor) against the
+      // exact effective memory limit returned by
+      // ShouldUseHybridHashJoinForPlan.
       hspill = EstimateHashJoinSpillCost(br, bsc, pr, psc, ctx, budget);
-      hover = hspill + (br * 0.05);
+      hover = hspill + (br * cost_model::kHybridHashJoinOverheadPerBuildRow);
     }
     pp->SetJoinNotes(eq.null_safe, residual);
     if (kind == JK::kInner) {
@@ -9738,7 +9721,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         const double df_build_work =
             build_l == bl ? build_work
                           : (b_r * cost_model::kDefaultWeights.hash_build_row *
-                             std::sqrt(std::max(1.0, probe_row_bytes / 128.0)));
+                             cost_model::WidthScale(probe_row_bytes));
         const double df_floor = std::min(
             cost, (df_build_work + (q_r * kDynamicFilterProbeMembershipCost)) *
                       hj_dfac);
@@ -9882,7 +9865,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         (pp_builds_left == bl)
             ? build_work
             : (pp_final_br * cost_model::kDefaultWeights.hash_build_row *
-               std::sqrt(std::max(1.0, pp_b_rb / 128.0)));
+               cost_model::WidthScale(pp_b_rb));
     apply_build_uncertainty(pp_builds_left, mode == HashJoinMode::kInMemory,
                             pp_b_rb, pp_risk_bwork, budget.max_memory_bytes,
                             &cost);
@@ -9908,9 +9891,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       pp->PreferSemiReduction();
       const double sr_row_bytes =
           df_flipped ? probe_row_bytes : build_row_bytes;
-      const double per_build_row =
-          cost_model::kDefaultWeights.hash_build_row *
-          std::sqrt(std::max(1.0, sr_row_bytes / 128.0));
+      const double per_build_row = cost_model::kDefaultWeights.hash_build_row *
+                                   cost_model::WidthScale(sr_row_bytes);
       const double sr_floor =
           std::min(cost, ((lr * 0.25) + (kept * per_build_row)) * hj_dfac);
       cost = std::max(sr_floor, cost + (((lr * 0.25) + (rr * 0.25) -
@@ -9956,8 +9938,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     if (df_flipped) {
       const double fbr = final_bl ? lr : rr;
       final_build_local = fbr * cost_model::kDefaultWeights.hash_build_row *
-                          std::sqrt(std::max(1.0, probe_row_bytes / 128.0)) *
-                          hj_dfac;
+                          cost_model::WidthScale(probe_row_bytes) * hj_dfac;
     } else if (mode == HashJoinMode::kHybrid) {
       final_build_local += hover;
     }
@@ -9974,9 +9955,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       const double final_rem = std::max(0.0, cost - final_spill);
       const double width_bw =
           ((fbr * cost_model::kDefaultWeights.hash_build_row *
-            (std::sqrt(std::max(1.0, fb_rb / 128.0)) - 1.0)) +
+            (cost_model::WidthScale(fb_rb) - 1.0)) +
            (fpr * cost_model::kDefaultWeights.hash_probe_row *
-            (std::sqrt(std::max(1.0, fp_rb / 128.0)) - 1.0))) *
+            (cost_model::WidthScale(fp_rb) - 1.0))) *
           hj_dfac;
       const double final_mem_bw =
           std::isfinite(width_bw) ? std::clamp(width_bw, 0.0, final_rem) : 0.0;
@@ -10030,15 +10011,25 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       const double l_rb = bl ? build_row_bytes : probe_row_bytes;
       const double r_rb = bl ? probe_row_bytes : build_row_bytes;
       const double lb_work = lr * cost_model::kDefaultWeights.hash_build_row *
-                             std::sqrt(std::max(1.0, l_rb / 128.0));
+                             cost_model::WidthScale(l_rb);
       const double lp_work = rr * cost_model::kDefaultWeights.hash_probe_row *
-                             std::sqrt(std::max(1.0, r_rb / 128.0));
-      const double l_hspill =
-          l_hyb ? EstimateHashJoinSpillCost(lr, lchild->GetSchema(), rr,
-                                            rchild->GetSchema(), ctx, lbudget)
+                             cost_model::WidthScale(r_rb);
+      const cost_model::PlanCost l_hj =
+          cost_model::EstimateHashJoinCost(cost_model::HashJoinCostInput{
+              .build_rows = lr,
+              .probe_rows = rr,
+              .build_row_bytes = l_rb,
+              .probe_row_bytes = r_rb,
+              .mem_budget_bytes = l_hyb ? lbudget.max_memory_bytes : 0.0,
+              .dop = hj_dop,
+              .io_spill_cost_multiplier = lbudget.io_spill_cost_multiplier,
+          });
+      const double l_hspill = l_hj.spill_io;
+      const double lspill =
+          l_hyb ? (l_hspill +
+                   (lr * cost_model::kHybridHashJoinOverheadPerBuildRow))
                 : 0.0;
-      const double lspill = l_hyb ? (l_hspill + (lr * 0.05)) : 0.0;
-      double lcost = ((lb_work + lp_work) * hj_dfac) + lspill + lift_cost;
+      double lcost = l_hj.total + lift_cost;
       if ((kind == JK::kSemi || (kind == JK::kMark && !mark_null_aware)) &&
           !l_hyb && df_key_ok && CanAcceptDynamicFilterProbe(memo, right)) {
         double df_delta = 0.0;
@@ -10070,9 +10061,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         const double lb_rem = std::max(0.0, lcost - lb_spill);
         const double lb_width_bw =
             ((lr * cost_model::kDefaultWeights.hash_build_row *
-              (std::sqrt(std::max(1.0, l_rb / 128.0)) - 1.0)) +
+              (cost_model::WidthScale(l_rb) - 1.0)) +
              (rr * cost_model::kDefaultWeights.hash_probe_row *
-              (std::sqrt(std::max(1.0, r_rb / 128.0)) - 1.0))) *
+              (cost_model::WidthScale(r_rb) - 1.0))) *
             hj_dfac;
         const double lb_mem_bw = std::isfinite(lb_width_bw)
                                      ? std::clamp(lb_width_bw, 0.0, lb_rem)

@@ -15735,5 +15735,183 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       UnifiedHashJoinCostMatchesAcrossImplDphypAndFreeJoin) {
+  const Schema lsc(
+      "ul", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rsc(
+      "ur", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Plan lp = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan rp = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Expression eq_lr = MakeEq("ul", "k", "ur", "k");
+
+  auto eval_impl = [&](double lr, double rr, double out_rows, size_t op_budget,
+                       size_t dop) {
+    Memo memo;
+    memo.SetTableSchemas({{"ul", lsc}, {"ur", rsc}});
+    const GroupId root = memo.Build({"ul", "ur"});
+    const GroupId gl = memo.EnsureGroup({"ul"});
+    const GroupId gr = memo.EnsureGroup({"ur"});
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.join_type = 0;
+    le.predicate = eq_lr;
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = lp, .estimated_rows = lr, .group = gl},
+        BestPlan{.plan = rp, .estimated_rows = rr, .group = gr}};
+    RuleContext rctx;
+    rctx.operator_memory_budget_bytes = op_budget;
+    rctx.effective_dop = dop;
+    rctx.cardinality_override = out_rows;
+    const auto alts =
+        FindRule("hash_join")
+            .Apply(memo, root, le, ch, PhysicalProperties{}, rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+
+  auto eval_dphyp = [&](double lr, double rr, double out_rows, size_t op_budget,
+                        size_t dop) {
+    Memo memo;
+    memo.SetTableSchemas({{"ul", lsc}, {"ur", rsc}});
+    memo.SetRelationRows({{"ul", lr}, {"ur", rr}});
+    EXPECT_TRUE(
+        memo.TryBuild({"ul", "ur"}, {{eq_lr, {"ul", "ur"}}}).HasValue());
+    memo.SetJoinCardinalityCallback(
+        [out_rows](const join_order::JoinCardinalityInput&) {
+          return out_rows;
+        });
+    RuleContext rctx;
+    rctx.operator_memory_budget_bytes = op_budget;
+    rctx.effective_dop = dop;
+    memo.SetJoinCostBudget(0, dop);
+    memo.SetActiveRuleContext(&rctx);
+    const auto res = memo.SolveJoinOrder({"ul", "ur"});
+    memo.SetActiveRuleContext(nullptr);
+    EXPECT_NE(res.root, nullptr);
+    return res.root ? res.root->cost : -1.0;
+  };
+
+  const double expected_fit =
+      cost_model::EstimateHashJoinCost(cost_model::HashJoinCostInput{
+                                           .build_rows = 1000.0,
+                                           .probe_rows = 1000.0,
+                                           .build_row_bytes = 64.0,
+                                           .probe_row_bytes = 64.0,
+                                           .emit_rows = 3000.0,
+                                           .mem_budget_bytes = 128.0 * 1024.0,
+                                           .dop = 1,
+                                       })
+          .total;
+  const double expected_spill =
+      cost_model::EstimateHashJoinCost(cost_model::HashJoinCostInput{
+                                           .build_rows = 1000.0,
+                                           .probe_rows = 1000.0,
+                                           .build_row_bytes = 64.0,
+                                           .probe_row_bytes = 64.0,
+                                           .emit_rows = 3000.0,
+                                           .mem_budget_bytes = 48.0 * 1024.0,
+                                           .dop = 1,
+                                       })
+          .total;
+
+  // Narrow 2-column INT64 relations use the shared 64-byte floor across
+  // ImplHashJoin and DPhyp (ImplHashJoin adds only its 1e-6 left-build
+  // tie-breaker on equal-size inner joins).
+  EXPECT_NEAR(eval_impl(1000.0, 1000.0, 3000.0, size_t{128} << 10, 1),
+              expected_fit, 1e-5);
+  EXPECT_DOUBLE_EQ(eval_dphyp(1000.0, 1000.0, 3000.0, size_t{128} << 10, 1),
+                   expected_fit);
+  EXPECT_NEAR(eval_impl(1000.0, 1000.0, 3000.0, size_t{48} << 10, 1),
+              expected_spill, 1e-5);
+  EXPECT_DOUBLE_EQ(eval_dphyp(1000.0, 1000.0, 3000.0, size_t{48} << 10, 1),
+                   expected_spill);
+
+  // Implicit global budget / 4 cap matches across ImplHashJoin, DPhyp, and
+  // FreeJoin (192 KiB global limit -> 48 KiB effective operator budget).
+  struct GlobalBudgetReset {
+    ~GlobalBudgetReset() { QueryMemoryBudget::Global().ResetForTest(0); }
+  } reset_budget;
+  QueryMemoryBudget::Global().ResetForTest(size_t{192} << 10);
+  EXPECT_NEAR(eval_impl(1000.0, 1000.0, 3000.0, 0, 1), expected_spill, 1e-5);
+  EXPECT_DOUBLE_EQ(eval_dphyp(1000.0, 1000.0, 3000.0, 0, 1), expected_spill);
+
+  struct StatsStubPlan final : public PlanBase {
+    Schema sc;
+    TableStatistics ts;
+    StatsStubPlan(Schema s, TableStatistics t)
+        : sc(std::move(s)), ts(std::move(t)) {}
+    PlanKind NodeKind() const noexcept override { return PlanKind::kValues; }
+    const Table* ScanSource() const override { return nullptr; }
+    const Schema& GetSchema() const override { return sc; }
+    const TableStatistics& GetStats() const override { return ts; }
+    size_t AccessRowCount() const override { return ts.Rows(); }
+    size_t EmitRowCount() const override { return ts.Rows(); }
+    void Dump(std::ostream& o, int) const override { o << sc.Name(); }
+    std::string ToString() const override { return std::string(sc.Name()); }
+  };
+  auto make_tri_leaf = [](const std::string& name, size_t rows) {
+    const Schema sc(name, {Column("src", ValueType::kInt64),
+                           Column("dst", ValueType::kInt64)});
+    TableStatistics ts(sc);
+    ts = ts.ScaleToRows(rows);
+    return Plan(std::make_shared<StatsStubPlan>(sc, std::move(ts)));
+  };
+  const Plan e1 = make_tri_leaf("e1", 1000);
+  const Plan e2 = make_tri_leaf("e2", 1000);
+  const Plan e3 = make_tri_leaf("e3", 1000);
+  const auto e12 = std::make_shared<ProductPlan>(
+      e1, std::vector<ColumnName>{ColumnName("e1", "dst")}, e2,
+      std::vector<ColumnName>{ColumnName("e2", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  e12->ApplyJoinCardinality(1000, std::nullopt, std::nullopt, false, false);
+  const Expression tri_pred = BinaryExpressionExp(
+      MakeEq("e2", "dst", "e3", "src"), BinaryOperation::kAnd,
+      MakeEq("e3", "dst", "e1", "src"));
+  // Under 192 KiB global limit (48 KiB effective cap), resident tries exceed
+  // the grant so both implicit and explicit FreeJoin reject identically.
+  EXPECT_FALSE(TryBuildFreeJoinPlan(
+                   e12, e3, tri_pred, 500.0, /*external_full_lp_ub=*/500.0,
+                   std::nullopt, /*binary_dop_factor=*/1.0, false, std::nullopt,
+                   nullptr, /*operator_memory_budget_bytes=*/0.0)
+                   .has_value());
+  EXPECT_FALSE(TryBuildFreeJoinPlan(e12, e3, tri_pred, 500.0,
+                                    /*external_full_lp_ub=*/500.0, std::nullopt,
+                                    /*binary_dop_factor=*/1.0, false,
+                                    std::nullopt, nullptr,
+                                    /*operator_memory_budget_bytes=*/
+                                    static_cast<double>(size_t{48} << 10))
+                   .has_value());
+  // Under 2048 KiB global limit (512 KiB effective cap), FreeJoin fits and its
+  // binary baseline equals 2 * EstimateHashJoinCost on the shared 64B floor.
+  QueryMemoryBudget::Global().ResetForTest(size_t{2048} << 10);
+  const auto fj_implicit = TryBuildFreeJoinPlan(
+      e12, e3, tri_pred, 500.0, /*external_full_lp_ub=*/500.0, std::nullopt,
+      /*binary_dop_factor=*/1.0, false, std::nullopt, nullptr,
+      /*operator_memory_budget_bytes=*/0.0);
+  QueryMemoryBudget::Global().ResetForTest(0);
+  const auto fj_explicit = TryBuildFreeJoinPlan(
+      e12, e3, tri_pred, 500.0, /*external_full_lp_ub=*/500.0, std::nullopt,
+      /*binary_dop_factor=*/1.0, false, std::nullopt, nullptr,
+      /*operator_memory_budget_bytes=*/static_cast<double>(size_t{512} << 10));
+  ASSERT_TRUE(fj_implicit.has_value());
+  ASSERT_TRUE(fj_explicit.has_value());
+  EXPECT_DOUBLE_EQ(fj_implicit->binary_inter_cost,
+                   fj_explicit->binary_inter_cost);
+  const double expected_two_steps =
+      2.0 *
+      cost_model::EstimateHashJoinCost(cost_model::HashJoinCostInput{
+                                           .build_rows = 1000.0,
+                                           .probe_rows = 1000.0,
+                                           .build_row_bytes = 64.0,
+                                           .probe_row_bytes = 64.0,
+                                           .emit_rows = 1000.0,
+                                           .mem_budget_bytes = 512.0 * 1024.0,
+                                           .dop = 1,
+                                       })
+          .total;
+  EXPECT_DOUBLE_EQ(fj_implicit->binary_inter_cost, expected_two_steps);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -172,5 +172,61 @@ TEST(CostModelTest, EstimateHashJoinCostMatchesCascadesAndSpillContinuity) {
   EXPECT_TRUE(EstimateHashJoinCost(inf, 10.0, 64.0, 64.0, mem).IsFinite());
 }
 
+TEST(CostModelTest, CapHashJoinMemoryBudgetBytesAndInputStructParity) {
+  EXPECT_EQ(CapHashJoinMemoryBudgetBytes(0, 0), 0U);
+  EXPECT_EQ(CapHashJoinMemoryBudgetBytes(1024, 0), 1024U);
+  EXPECT_EQ(CapHashJoinMemoryBudgetBytes(0, 4096), 1024U);
+  EXPECT_EQ(CapHashJoinMemoryBudgetBytes(2048, 4096), 1024U);
+  EXPECT_EQ(CapHashJoinMemoryBudgetBytes(512, 4096), 512U);
+  EXPECT_EQ(CapHashJoinMemoryBudgetBytes(2048, 4096, true), 2048U);
+
+  const auto& w = kDefaultWeights;
+  const double mem = 131072.0;
+  const PlanCost pos =
+      EstimateHashJoinCost(4096.0, 1024.0, 64.0, 128.0, mem, false, 4, w);
+  const HashJoinCostInput in{
+      .build_rows = 4096.0,
+      .probe_rows = 1024.0,
+      .build_row_bytes = 64.0,
+      .probe_row_bytes = 128.0,
+      .emit_rows = 0.0,
+      .mem_budget_bytes = mem,
+      .always_spill = false,
+      .dop = 4,
+      .io_spill_cost_multiplier = kDefaultIoSpillCostMultiplier,
+      .weights = &w,
+  };
+  const PlanCost by_struct = EstimateHashJoinCost(in);
+  EXPECT_DOUBLE_EQ(by_struct.startup, pos.startup);
+  EXPECT_DOUBLE_EQ(by_struct.total, pos.total);
+  EXPECT_DOUBLE_EQ(by_struct.cpu, pos.cpu);
+  EXPECT_DOUBLE_EQ(by_struct.mem_bw, pos.mem_bw);
+  EXPECT_DOUBLE_EQ(by_struct.spill_io, pos.spill_io);
+  EXPECT_DOUBLE_EQ(EstimateHashJoinSpillCost(in), pos.spill_io);
+
+  // emit_rows > build_rows + probe_rows charges excess at seq_row_scan * dfac.
+  HashJoinCostInput fanout_in = in;
+  fanout_in.emit_rows = 4096.0 + 1024.0 + 2000.0;
+  const PlanCost fanout = EstimateHashJoinCost(fanout_in);
+  const double dfac = 1.0 / ParallelSpeedup(4, 0.88);
+  EXPECT_NEAR(fanout.cpu - by_struct.cpu, 2000.0 * w.seq_row_scan * dfac, 1e-9);
+  EXPECT_DOUBLE_EQ(fanout.spill_io, by_struct.spill_io);
+
+  HashJoinCostInput nan_emit = in;
+  nan_emit.emit_rows = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_DOUBLE_EQ(EstimateHashJoinCost(nan_emit).total, by_struct.total);
+
+  // io_spill_cost_multiplier scales spill linearly around 3.5.
+  HashJoinCostInput scaled_spill = in;
+  scaled_spill.io_spill_cost_multiplier = 7.0;
+  EXPECT_NEAR(EstimateHashJoinSpillCost(scaled_spill), 2.0 * pos.spill_io,
+              1e-9);
+  scaled_spill.io_spill_cost_multiplier = 0.0;
+  EXPECT_DOUBLE_EQ(EstimateHashJoinSpillCost(scaled_spill), 0.0);
+  scaled_spill.io_spill_cost_multiplier =
+      std::numeric_limits<double>::infinity();
+  EXPECT_DOUBLE_EQ(EstimateHashJoinSpillCost(scaled_spill), 1e18);
+}
+
 }  // namespace
 }  // namespace tinylamb::cost_model

@@ -140,6 +140,22 @@ inline constexpr Weights kDefaultWeights{};
 // estimates, matching `plan_detail::EstimatePlanRowBytes`'s default 64-byte
 // floor and `kSortEstimatedRowBytes`.
 inline constexpr double kMinHashJoinRowBytes = 64.0;
+inline constexpr double kDefaultIoSpillCostMultiplier = 3.5;
+inline constexpr double kHybridHashJoinOverheadPerBuildRow = 0.05;
+inline constexpr size_t kHashJoinGlobalBudgetDivisor = 4;
+
+// Caps an implicit operator memory budget by `global_limit_bytes / 4` when no
+// explicit per-operator memory budget was configured.
+[[nodiscard]] inline size_t CapHashJoinMemoryBudgetBytes(
+    size_t operator_budget_bytes, size_t global_limit_bytes,
+    bool has_explicit_budget = false) noexcept {
+  if (has_explicit_budget || global_limit_bytes == 0) {
+    return operator_budget_bytes;
+  }
+  const size_t cap = global_limit_bytes / kHashJoinGlobalBudgetDivisor;
+  return operator_budget_bytes == 0 ? cap
+                                    : std::min(operator_budget_bytes, cap);
+}
 
 // Canonical per-row width scaling factor shared across Cascades, L1a, and L1b.
 [[nodiscard]] inline double WidthScale(double row_bytes) noexcept {
@@ -173,85 +189,145 @@ inline constexpr double kMinHashJoinRowBytes = 64.0;
   return !std::isfinite(build_bytes) || build_bytes > mem_budget_bytes;
 }
 
-// Estimates local hash-join build + probe + spill cost in canonical
+// Explicit inputs for the shared hash-join cost and spill estimators used by
+// `plan/` (Cascades `ImplHashJoin`, DPhyp, FreeJoin), `executor/detail/`
+// (L1a), and `executor/` (L1b).
+struct HashJoinCostInput {
+  double build_rows{0.0};
+  double probe_rows{0.0};
+  double build_row_bytes{kMinHashJoinRowBytes};
+  double probe_row_bytes{kMinHashJoinRowBytes};
+  // Optional output row estimate; when finite and > build_rows + probe_rows,
+  // prices excess emitted rows at `weights->seq_row_scan`.
+  double emit_rows{0.0};
+  // Effective build memory budget (0 = unbounded unless `always_spill`).
+  double mem_budget_bytes{0.0};
+  bool always_spill{false};
+  size_t dop{1};
+  double io_spill_cost_multiplier{kDefaultIoSpillCostMultiplier};
+  const Weights* weights{&kDefaultWeights};
+};
+
+// Prices explicit 1x per-stream build + proportional probe spill I/O (matching
+// `EstimateMemorySpillCost(kSort, ...)` per stream, unlike `kHashJoin`'s 2x
+// build-only shorthand). Excludes `kHybridHashJoinOverheadPerBuildRow`.
+[[nodiscard]] inline double EstimateHashJoinSpillCost(
+    const HashJoinCostInput& in) noexcept {
+  constexpr double kOverflowPenalty = 1e18;
+  if (std::isnan(in.build_rows) || std::isnan(in.probe_rows) ||
+      std::isnan(in.build_row_bytes) || std::isnan(in.probe_row_bytes)) {
+    return 0.0;
+  }
+  if ((in.build_rows > 0.0 && !std::isfinite(in.build_rows)) ||
+      (in.probe_rows > 0.0 && !std::isfinite(in.probe_rows)) ||
+      (in.build_rows > 0.0 && !std::isfinite(in.build_row_bytes)) ||
+      (in.probe_rows > 0.0 && !std::isfinite(in.probe_row_bytes))) {
+    return kOverflowPenalty;
+  }
+  const double br = std::max(0.0, in.build_rows);
+  const double pr = std::max(0.0, in.probe_rows);
+  const double brb =
+      std::max(kMinHashJoinRowBytes,
+               std::isfinite(in.build_row_bytes) ? in.build_row_bytes : 0.0);
+  const double prb =
+      std::max(kMinHashJoinRowBytes,
+               std::isfinite(in.probe_row_bytes) ? in.probe_row_bytes : 0.0);
+  if (!ShouldUseHybridHashJoin(br, brb, in.mem_budget_bytes, in.always_spill)) {
+    return 0.0;
+  }
+  if (!std::isfinite(in.io_spill_cost_multiplier)) {
+    return kOverflowPenalty;
+  }
+  const Weights& weights =
+      in.weights != nullptr ? *in.weights : kDefaultWeights;
+  const double io_scale =
+      in.io_spill_cost_multiplier > 0.0
+          ? (in.io_spill_cost_multiplier / kDefaultIoSpillCostMultiplier)
+          : 0.0;
+  const double spill_factor = (std::isfinite(weights.spill_byte_factor) &&
+                               weights.spill_byte_factor > 0.0)
+                                  ? (weights.spill_byte_factor * io_scale)
+                                  : 0.0;
+  const double build_bytes = br * brb;
+  if (!std::isfinite(build_bytes)) {
+    return kOverflowPenalty;
+  }
+  if (!(spill_factor > 0.0)) {
+    return 0.0;
+  }
+  const bool finite_budget =
+      std::isfinite(in.mem_budget_bytes) && in.mem_budget_bytes > 0.0;
+  double passes = 0.0;
+  if (finite_budget && build_bytes > in.mem_budget_bytes) {
+    const double fan = std::clamp(in.mem_budget_bytes / 65536.0, 2.0, 32.0);
+    passes = std::log(build_bytes / in.mem_budget_bytes) / std::log(fan);
+  }
+  // Under always_spill, every build and probe partition is forced out to disk
+  // (continuous at build_bytes == mem_budget_bytes); otherwise only the
+  // overflowing fraction spills.
+  const double spilled_bytes =
+      in.always_spill ? build_bytes
+                      : std::max(0.0, build_bytes - in.mem_budget_bytes);
+  const double spill_frac =
+      in.always_spill ? 1.0 : std::clamp(spilled_bytes / build_bytes, 0.0, 1.0);
+  const double raw_spill =
+      (spilled_bytes + (pr * prb * spill_frac)) * (1.0 + passes) * spill_factor;
+  return std::isfinite(raw_spill) ? raw_spill : kOverflowPenalty;
+}
+
+// Estimates local hash-join build + probe + emit + spill cost in canonical
 // sequential-row-scan units using plain numeric inputs so `plan/`,
 // `executor/detail/` (L1a), and `executor/` (L1b) share one formula without
-// upward layering edges. Matches Cascades `JoinAlternatives` and DPhyp
-// (`kDefaultWeights`, `WidthScale`, `ParallelSpeedup(dop, 0.88)` above 1024
-// rows, explicit 1x per-stream build + proportional probe spill I/O, and
-// `0.05 * build_rows` hybrid partitioning overhead).
+// upward layering edges. Uses `WidthScale`, `ParallelSpeedup(dop, 0.88)` above
+// 1024 rows, explicit 1x per-stream build + proportional probe spill I/O, and
+// `kHybridHashJoinOverheadPerBuildRow * build_rows` hybrid overhead.
 [[nodiscard]] inline PlanCost EstimateHashJoinCost(
-    double build_rows, double probe_rows, double build_row_bytes,
-    double probe_row_bytes, double mem_budget_bytes, bool always_spill = false,
-    size_t dop = 1, const Weights& weights = kDefaultWeights) noexcept {
+    const HashJoinCostInput& in) noexcept {
   constexpr double kOverflowPenalty = 1e18;
-  if (std::isnan(build_rows) || std::isnan(probe_rows) ||
-      std::isnan(build_row_bytes) || std::isnan(probe_row_bytes)) {
+  if (std::isnan(in.build_rows) || std::isnan(in.probe_rows) ||
+      std::isnan(in.build_row_bytes) || std::isnan(in.probe_row_bytes)) {
     return {};
   }
-  if ((build_rows > 0.0 && !std::isfinite(build_rows)) ||
-      (probe_rows > 0.0 && !std::isfinite(probe_rows)) ||
-      (build_rows > 0.0 && !std::isfinite(build_row_bytes)) ||
-      (probe_rows > 0.0 && !std::isfinite(probe_row_bytes))) {
+  if ((in.build_rows > 0.0 && !std::isfinite(in.build_rows)) ||
+      (in.probe_rows > 0.0 && !std::isfinite(in.probe_rows)) ||
+      (in.build_rows > 0.0 && !std::isfinite(in.build_row_bytes)) ||
+      (in.probe_rows > 0.0 && !std::isfinite(in.probe_row_bytes))) {
     return PlanCost{.startup = kOverflowPenalty,
                     .total = kOverflowPenalty,
                     .spill_io = kOverflowPenalty};
   }
-  const double br = std::max(0.0, build_rows);
-  const double pr = std::max(0.0, probe_rows);
+  const Weights& weights =
+      in.weights != nullptr ? *in.weights : kDefaultWeights;
+  const double br = std::max(0.0, in.build_rows);
+  const double pr = std::max(0.0, in.probe_rows);
   const double brb =
       std::max(kMinHashJoinRowBytes,
-               std::isfinite(build_row_bytes) ? build_row_bytes : 0.0);
+               std::isfinite(in.build_row_bytes) ? in.build_row_bytes : 0.0);
   const double prb =
       std::max(kMinHashJoinRowBytes,
-               std::isfinite(probe_row_bytes) ? probe_row_bytes : 0.0);
+               std::isfinite(in.probe_row_bytes) ? in.probe_row_bytes : 0.0);
   const double b_scale = WidthScale(brb);
   const double p_scale = WidthScale(prb);
-  const double dfac = (dop > 1 && (br + pr) >= 1024.0)
-                          ? (1.0 / ParallelSpeedup(dop, 0.88))
+  const double dfac = (in.dop > 1 && (br + pr) >= 1024.0)
+                          ? (1.0 / ParallelSpeedup(in.dop, 0.88))
                           : 1.0;
   const double build_cpu = br * weights.hash_build_row * dfac;
   const double probe_cpu = pr * weights.hash_probe_row * dfac;
   const double build_bw = br * weights.hash_build_row * (b_scale - 1.0) * dfac;
   const double probe_bw = pr * weights.hash_probe_row * (p_scale - 1.0) * dfac;
+  const double emit_excess =
+      (std::isfinite(in.emit_rows) && in.emit_rows > (br + pr))
+          ? (in.emit_rows - (br + pr))
+          : 0.0;
+  const double emit_cpu = emit_excess * weights.seq_row_scan * dfac;
 
   const bool hybrid =
-      ShouldUseHybridHashJoin(br, brb, mem_budget_bytes, always_spill);
-  double hybrid_overhead = 0.0;
-  double spill_io = 0.0;
-  if (hybrid) {
-    hybrid_overhead = br * 0.05;
-    const double spill_factor = (std::isfinite(weights.spill_byte_factor) &&
-                                 weights.spill_byte_factor > 0.0)
-                                    ? weights.spill_byte_factor
-                                    : 0.0;
-    const double build_bytes = br * brb;
-    const bool finite_budget =
-        std::isfinite(mem_budget_bytes) && mem_budget_bytes > 0.0;
-    if (!std::isfinite(build_bytes)) {
-      spill_io = kOverflowPenalty;
-    } else if (spill_factor > 0.0) {
-      double passes = 0.0;
-      if (finite_budget && build_bytes > mem_budget_bytes) {
-        const double fan = std::clamp(mem_budget_bytes / 65536.0, 2.0, 32.0);
-        passes = std::log(build_bytes / mem_budget_bytes) / std::log(fan);
-      }
-      // Under always_spill, every build and probe partition is forced out to
-      // disk (continuous at build_bytes == mem_budget_bytes); otherwise only
-      // the overflowing fraction spills, matching EstimateHashJoinSpillCost.
-      const double spilled_bytes =
-          always_spill ? build_bytes
-                       : std::max(0.0, build_bytes - mem_budget_bytes);
-      const double spill_frac =
-          always_spill ? 1.0
-                       : std::clamp(spilled_bytes / build_bytes, 0.0, 1.0);
-      const double raw_spill = (spilled_bytes + (pr * prb * spill_frac)) *
-                               (1.0 + passes) * spill_factor;
-      spill_io = std::isfinite(raw_spill) ? raw_spill : kOverflowPenalty;
-    }
-  }
+      ShouldUseHybridHashJoin(br, brb, in.mem_budget_bytes, in.always_spill);
+  const double hybrid_overhead =
+      hybrid ? (br * kHybridHashJoinOverheadPerBuildRow) : 0.0;
+  const double spill_io = hybrid ? EstimateHashJoinSpillCost(in) : 0.0;
 
-  const double cpu = build_cpu + probe_cpu + hybrid_overhead;
+  const double cpu = build_cpu + probe_cpu + emit_cpu + hybrid_overhead;
   const double mem_bw = build_bw + probe_bw;
   const double startup = build_cpu + build_bw + hybrid_overhead + spill_io;
   const double total = cpu + mem_bw + spill_io;
@@ -265,6 +341,22 @@ inline constexpr double kMinHashJoinRowBytes = 64.0;
                   .cpu = cpu,
                   .mem_bw = mem_bw,
                   .spill_io = spill_io};
+}
+
+[[nodiscard]] inline PlanCost EstimateHashJoinCost(
+    double build_rows, double probe_rows, double build_row_bytes,
+    double probe_row_bytes, double mem_budget_bytes, bool always_spill = false,
+    size_t dop = 1, const Weights& weights = kDefaultWeights) noexcept {
+  return EstimateHashJoinCost(HashJoinCostInput{
+      .build_rows = build_rows,
+      .probe_rows = probe_rows,
+      .build_row_bytes = build_row_bytes,
+      .probe_row_bytes = probe_row_bytes,
+      .mem_budget_bytes = mem_budget_bytes,
+      .always_spill = always_spill,
+      .dop = dop,
+      .weights = &weights,
+  });
 }
 
 }  // namespace tinylamb::cost_model

@@ -55,13 +55,14 @@ struct BinaryStep {
   double inter_rows{0.0};
   double build_rows{0.0};
   double probe_rows{0.0};
-  double build_row_bytes{64.0};
-  double probe_row_bytes{64.0};
-  double inter_row_bytes{64.0};
+  double build_row_bytes{cost_model::kMinHashJoinRowBytes};
+  double probe_row_bytes{cost_model::kMinHashJoinRowBytes};
+  double inter_row_bytes{cost_model::kMinHashJoinRowBytes};
 };
 
 double RowBytesOf(const Plan& plan, const cascades::RuleContext* rule_ctx,
-                  size_t floor_bytes = 64) noexcept {
+                  size_t floor_bytes = static_cast<size_t>(
+                      cost_model::kMinHashJoinRowBytes)) noexcept {
   if (!plan) {
     return static_cast<double>(floor_bytes);
   }
@@ -92,48 +93,29 @@ double ResolveFreeJoinMemoryBudgetBytes(
           : def_mem;
   const bool has_explicit_ctx_mem =
       rule_ctx != nullptr && rule_ctx->operator_memory_budget_bytes > 0;
-  const size_t gl =
-      has_explicit_ctx_mem ? 0 : QueryMemoryBudget::Global().Limit();
-  return static_cast<double>(gl > 0 ? std::min(bb, gl / 4) : bb);
+  return static_cast<double>(cost_model::CapHashJoinMemoryBudgetBytes(
+      bb, QueryMemoryBudget::Global().Limit(), has_explicit_ctx_mem));
 }
 
-double WidthScale(double row_bytes) {
-  return std::sqrt(std::max(1.0, row_bytes / 128.0));
-}
-
-// Mirrors `EstimateHashJoinSpillCost` + hybrid overhead in
-// `plan/implementation_rules.cpp` (build spill via `EstimateMemorySpillCost` +
-// proportional probe spill + `build_rows * 0.05` hybrid overhead).
-double EstimateBinaryStepSpill(double build_rows, double build_row_bytes,
-                               double probe_rows, double probe_row_bytes,
-                               double mem_bytes, double spill_byte_factor) {
-  constexpr double kPen = 1e18;
-  if (!(mem_bytes > 0.0) || !std::isfinite(mem_bytes) || !(build_rows > 0.0) ||
-      !std::isfinite(build_rows)) {
-    return 0.0;
-  }
-  const double build_bytes = build_rows * build_row_bytes;
-  if (!std::isfinite(build_bytes)) {
-    return kPen;
-  }
-  if (build_bytes <= mem_bytes) {
-    return 0.0;
-  }
-  cascades::MemoryBudget mb;
-  mb.max_memory_bytes = mem_bytes;
-  mb.row_size_bytes = build_row_bytes;
-  double spill = cascades::EstimateMemorySpillCost(
-                     cascades::OperatorCostKind::kSort, build_rows, mb) +
-                 (build_rows * 0.05);
-  if (std::isfinite(probe_rows) && probe_rows > 0.0) {
-    const double fan = std::clamp(mem_bytes / 65536.0, 2.0, 32.0);
-    const double passes = std::log(build_bytes / mem_bytes) / std::log(fan);
-    const double spill_frac =
-        std::clamp((build_bytes - mem_bytes) / build_bytes, 0.0, 1.0);
-    spill += probe_rows * probe_row_bytes * spill_frac * (1.0 + passes) *
-             spill_byte_factor;
-  }
-  return std::isfinite(spill) ? spill : kPen;
+double EstimateBinaryStepSpillWithOverhead(double build_rows,
+                                           double build_row_bytes,
+                                           double probe_rows,
+                                           double probe_row_bytes,
+                                           double mem_bytes) {
+  const double spill =
+      cost_model::EstimateHashJoinSpillCost(cost_model::HashJoinCostInput{
+          .build_rows = build_rows,
+          .probe_rows = probe_rows,
+          .build_row_bytes = build_row_bytes,
+          .probe_row_bytes = probe_row_bytes,
+          .mem_budget_bytes = mem_bytes,
+      });
+  const double hybrid_overhead =
+      cost_model::ShouldUseHybridHashJoin(build_rows, build_row_bytes,
+                                          mem_bytes)
+          ? (build_rows * cost_model::kHybridHashJoinOverheadPerBuildRow)
+          : 0.0;
+  return spill + hybrid_overhead;
 }
 
 struct DecomposedState {
@@ -1325,7 +1307,7 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   double min_atom_rows2 = std::numeric_limits<double>::infinity();
   double min_atom_bytes = std::numeric_limits<double>::infinity();
   double min_atom_bytes_rows = 0.0;
-  double min_atom_bytes_rb = 64.0;
+  double min_atom_bytes_rb = cost_model::kMinHashJoinRowBytes;
   for (size_t a = 0; a < m; ++a) {
     FreeJoinAtom fa;
     fa.input = st.atom_plans[a];
@@ -1366,7 +1348,7 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     }
     const double row_bytes = RowBytesOf(fa.input, rule_ctx);
     const double raw_row_bytes = RowBytesOf(fa.input, rule_ctx, 0);
-    const double wscale = WidthScale(row_bytes);
+    const double wscale = cost_model::WidthScale(row_bytes);
     const double atom_bytes = atom_rows * row_bytes;
     sum_atom_bytes += atom_bytes;
     sum_atom_build_weighted += atom_rows * wscale;
@@ -1403,19 +1385,20 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   double bin_cpu_serial = 0.0;
   double bin_spill_io = 0.0;
   for (const BinaryStep& step : st.binary_steps) {
-    const double build_work =
-        step.build_rows * w.hash_build_row * WidthScale(step.build_row_bytes);
-    const double probe_work =
-        step.probe_rows * w.hash_probe_row * WidthScale(step.probe_row_bytes);
-    const double in_sum = step.build_rows + step.probe_rows;
-    const double emit_excess =
-        (std::isfinite(step.inter_rows) && step.inter_rows > in_sum)
-            ? (step.inter_rows - in_sum)
-            : 0.0;
-    bin_cpu_serial += build_work + probe_work + (emit_excess * w.seq_row_scan);
-    bin_spill_io += EstimateBinaryStepSpill(
+    bin_cpu_serial += cost_model::EstimateHashJoinCost(
+                          cost_model::HashJoinCostInput{
+                              .build_rows = step.build_rows,
+                              .probe_rows = step.probe_rows,
+                              .build_row_bytes = step.build_row_bytes,
+                              .probe_row_bytes = step.probe_row_bytes,
+                              .emit_rows = step.inter_rows,
+                              .mem_budget_bytes = 0.0,
+                              .dop = 1,
+                          })
+                          .total;
+    bin_spill_io += EstimateBinaryStepSpillWithOverhead(
         step.build_rows, step.build_row_bytes, step.probe_rows,
-        step.probe_row_bytes, mem_budget, w.spill_byte_factor);
+        step.probe_row_bytes, mem_budget);
   }
   const double skew_pair_ub =
       EstimateSkewedBinaryUpperBound(st.atom_plans, atom_vars, atom_first_cols);
@@ -1424,8 +1407,9 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   if (eff_bin_inter > 0.0) {
     const double min_pair_rb =
         (std::isfinite(min_raw_rb1) && std::isfinite(min_raw_rb2))
-            ? std::max(64.0, min_raw_rb1 + min_raw_rb2 - 16.0)
-            : 64.0;
+            ? std::max(cost_model::kMinHashJoinRowBytes,
+                       min_raw_rb1 + min_raw_rb2 - 16.0)
+            : cost_model::kMinHashJoinRowBytes;
     const double min_pair_in =
         (std::isfinite(min_atom_rows1) && std::isfinite(min_atom_rows2))
             ? (min_atom_rows1 + min_atom_rows2)
@@ -1434,11 +1418,11 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
         (std::isfinite(eff_bin_inter) && eff_bin_inter > min_pair_in)
             ? (eff_bin_inter - min_pair_in)
             : 0.0;
-    bin_cpu_serial =
-        std::max(bin_cpu_serial,
-                 (eff_bin_inter * w.hash_probe_row * WidthScale(min_pair_rb)) +
-                     (sum_atom_build_weighted * w.hash_build_row) +
-                     (emit_excess * w.seq_row_scan));
+    bin_cpu_serial = std::max(bin_cpu_serial,
+                              (eff_bin_inter * w.hash_probe_row *
+                               cost_model::WidthScale(min_pair_rb)) +
+                                  (sum_atom_build_weighted * w.hash_build_row) +
+                                  (emit_excess * w.seq_row_scan));
     if (std::isfinite(min_atom_bytes) && min_atom_bytes_rows > 0.0) {
       const auto max_eff_spill = [&](double other_r, double other_rb) {
         if (!(other_r > 0.0) || !std::isfinite(other_r)) {
@@ -1452,10 +1436,9 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
         const double eff_brb = build_inter ? min_pair_rb : other_rb;
         const double eff_pr = build_inter ? other_r : eff_bin_inter;
         const double eff_prb = build_inter ? other_rb : min_pair_rb;
-        bin_spill_io =
-            std::max(bin_spill_io,
-                     EstimateBinaryStepSpill(eff_br, eff_brb, eff_pr, eff_prb,
-                                             mem_budget, w.spill_byte_factor));
+        bin_spill_io = std::max(
+            bin_spill_io, EstimateBinaryStepSpillWithOverhead(
+                              eff_br, eff_brb, eff_pr, eff_prb, mem_budget));
       };
       max_eff_spill(min_atom_bytes_rows, min_atom_bytes_rb);
       if (lrows_root * lbytes_root <= rrows_root * rbytes_root) {
@@ -1488,9 +1471,10 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   }
   const double fj_probe_dfac = exceeds_grant ? 1.0 : bin_dfac;
   const double fj_probe_row_bytes =
-      sum_atom_rows > 0.0 ? std::max(64.0, sum_atom_bytes / sum_atom_rows)
-                          : 64.0;
-  const double fj_probe_wscale = WidthScale(fj_probe_row_bytes);
+      sum_atom_rows > 0.0 ? std::max(cost_model::kMinHashJoinRowBytes,
+                                     sum_atom_bytes / sum_atom_rows)
+                          : cost_model::kMinHashJoinRowBytes;
+  const double fj_probe_wscale = cost_model::WidthScale(fj_probe_row_bytes);
   const auto compute_fj_costs = [&](double probe_rows) {
     const double cpu =
         (fj_build_rows * w.hash_build_row) +
