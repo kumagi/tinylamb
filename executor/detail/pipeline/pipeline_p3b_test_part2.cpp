@@ -59,6 +59,7 @@
 #include "expression/exact_sum.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/interval_expression.hpp"
+#include "expression/jit.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/scalar_utils.hpp"
@@ -30504,6 +30505,244 @@ TEST(PipelineP3bTest, R7aRejectAllBypassNullsParallelAndSmallRfCounts) {
 
     EXPECT_EQ(got, want);
     ASSERT_SUCCESS(ro2.Abort());
+  }
+}
+
+TEST(PipelineP3bTest, L8bGroupAggPartitionOwnedSwcJitParityAndFallbacks) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  const TestKnobsGuard no_override(0, false);
+
+  struct AggRow {
+    bool is_null{false};
+    int64_t key{0};
+    int64_t count{0};
+    double sum{0.0};
+    bool operator==(const AggRow&) const = default;
+  };
+  auto run_case = [&](size_t dop, int64_t num_keys, bool include_null,
+                      bool exact_f64_wide, bool disable_stage_jit,
+                      bool always_spill, bool tight_grant_fallback,
+                      std::string* explain_out) -> std::vector<AggRow> {
+    ScopedEnvVar sync_guard("TINYLAMB_JIT_SYNC", "1");
+    std::optional<ScopedEnvVar> disable_guard;
+    if (disable_stage_jit) {
+      disable_guard.emplace("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    }
+    const Schema in_sc(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
+    const Schema out_sc(
+        "g", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64),
+              Column("s", ValueType::kDouble)});
+    QueryMemoryCoordinator coord(&mb);
+    constexpr size_t kGrantBytes = size_t{64} << 20;
+    auto grant_or = coord.AcquireGrant(kGrantBytes, kGrantBytes, 50);
+    EXPECT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+    if (!grant_or.HasValue()) return {};
+    QueryMemoryGrant grant = grant_or.MoveValue();
+    grant.EnableAutoGrow(!tight_grant_fallback);
+
+    PipelineContext ctx(nullptr, std::move(grant), dop);
+    OocGroupAggSink sink(
+        in_sc, {ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kCount,
+                                   ColumnValueExp("*")),
+            AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        out_sc);
+    EXPECT_TRUE(sink.Init(&ctx, dop).ok());
+
+    for (size_t w = 0; w < dop; ++w) {
+      DataChunk chunk(in_sc, 1024);
+      auto flush_chunk = [&]() {
+        if (chunk.Size() == 0) return;
+        EXPECT_TRUE(TestConsumeChunk(sink, &ctx, w, chunk).ok());
+        chunk.Reset(in_sc, 1024);
+      };
+      if (include_null && num_keys > 0) {
+        if (exact_f64_wide) {
+          chunk.Append(Row({Value(), Value(1e20)}));
+          chunk.Append(Row({Value(), Value(2.0)}));
+          chunk.Append(Row({Value(), Value(-1e20)}));
+        } else {
+          chunk.Append(Row({Value(), Value(2.0)}));
+        }
+      }
+      for (int64_t k = 0; k < num_keys; ++k) {
+        if (exact_f64_wide) {
+          chunk.Append(Row({Value(k), Value(1e20)}));
+          chunk.Append(Row({Value(k), Value(1.0)}));
+          chunk.Append(Row({Value(k), Value(-1e20)}));
+        } else {
+          chunk.Append(Row({Value(k), Value(1.0)}));
+        }
+        if (chunk.Size() >= 1020) {
+          flush_chunk();
+        }
+      }
+      flush_chunk();
+    }
+    EXPECT_TRUE(sink.Combine(&ctx).ok());
+
+    size_t pinned = 0;
+    if (tight_grant_fallback) {
+      // Leave room for `meta_and_perm` (per-worker RadixGroups + permutation)
+      // while leaving < 1024B (`16 * 64B` SWC lines) so `SwcPolicy::TryReserve`
+      // declines and falls back cleanly without leaking grant bytes.
+      constexpr size_t kRangeWords = 16;
+      constexpr size_t kRadixGroupsBytes =
+          sizeof(std::unique_ptr<uint32_t[]>) + (64 + 2) * sizeof(size_t) +
+          64 * sizeof(size_t) + 64 * sizeof(size_t);
+      constexpr size_t kWorkerBytes = 2 * kRangeWords * sizeof(uint64_t) +
+                                      2 * sizeof(int64_t) +
+                                      2 * sizeof(uint8_t) + kRadixGroupsBytes;
+      const size_t total_groups =
+          dop * (static_cast<size_t>(num_keys) + (include_null ? 1U : 0U));
+      const size_t meta_and_perm =
+          dop * kWorkerBytes + total_groups * sizeof(uint32_t);
+      const size_t avail = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+      const size_t keep = meta_and_perm + 256;
+      if (avail > keep) {
+        pinned = avail - keep;
+        EXPECT_TRUE(ctx.grant.TryConsume(pinned));
+      }
+    }
+    const ScopeExit unpin([&] {
+      if (pinned > 0) ctx.grant.ReleaseConsumed(pinned);
+    });
+
+    std::optional<TestKnobsGuard> spill_guard;
+    if (always_spill) {
+      spill_guard.emplace(0, true);
+    }
+
+    auto src_or = sink.Finalize(&ctx);
+    EXPECT_TRUE(src_or.HasValue()) << src_or.GetStatus();
+    if (!src_or.HasValue()) return {};
+    std::shared_ptr<PipelineSource> src = src_or.MoveValue();
+    if (explain_out != nullptr) {
+      std::ostringstream explain;
+      sink.DumpExplain(explain, 0);
+      *explain_out = explain.str();
+    }
+
+    std::vector<AggRow> rows;
+    EXPECT_TRUE(src->Open(&ctx).ok());
+    for (;;) {
+      DataChunk out;
+      auto more_or = TestNextChunk(*src, &ctx, &out, 513);
+      EXPECT_TRUE(more_or.HasValue()) << more_or.GetStatus();
+      if (!more_or.HasValue() || !more_or.MoveValue()) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        const Row row = out.RowAt(r);
+        rows.push_back(AggRow{
+            .is_null = row[0].IsNull(),
+            .key = row[0].IsNull() ? 0 : row[0].AsInt64(),
+            .count = row[1].AsInt64(),
+            .sum = row[2].AsDouble(),
+        });
+      }
+    }
+    src.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), pinned);
+    std::ranges::sort(rows, [](const AggRow& a, const AggRow& b) {
+      if (a.is_null != b.is_null) return a.is_null > b.is_null;
+      return a.key < b.key;
+    });
+    return rows;
+  };
+
+  constexpr int64_t kGroups = 5000;
+  auto expect_rows = [](const std::vector<AggRow>& rows, size_t dop,
+                        int64_t num_keys, bool include_null,
+                        bool exact_f64_wide) {
+    const size_t expected_count = static_cast<size_t>(num_keys) +
+                                  ((include_null && num_keys > 0) ? 1 : 0);
+    ASSERT_EQ(rows.size(), expected_count);
+    size_t idx = 0;
+    if (include_null && num_keys > 0) {
+      EXPECT_TRUE(rows[idx].is_null);
+      EXPECT_EQ(rows[idx].count,
+                static_cast<int64_t>(dop * (exact_f64_wide ? 3U : 1U)));
+      EXPECT_EQ(rows[idx].sum, static_cast<double>(dop * 2U));
+      ++idx;
+    }
+    for (int64_t k = 0; k < num_keys; ++k, ++idx) {
+      ASSERT_FALSE(rows[idx].is_null);
+      EXPECT_EQ(rows[idx].key, k);
+      EXPECT_EQ(rows[idx].count,
+                static_cast<int64_t>(dop * (exact_f64_wide ? 3U : 1U)));
+      EXPECT_EQ(rows[idx].sum, static_cast<double>(dop));
+    }
+  };
+
+  // dop=4, > 4096 overlapping groups (both unified offset+scatter path and
+  // ExactF64Sum wide extra-metadata path), JIT vs TINYLAMB_DISABLE_STAGE_JIT=1.
+  for (const bool exact_f64_wide : {false, true}) {
+    SCOPED_TRACE(exact_f64_wide);
+    std::string explain_jit;
+    std::string explain_no_jit;
+    const auto got_jit = run_case(/*dop=*/4, kGroups, /*include_null=*/true,
+                                  exact_f64_wide, /*disable_stage_jit=*/false,
+                                  /*always_spill=*/false,
+                                  /*tight_grant_fallback=*/false, &explain_jit);
+    EXPECT_NE(explain_jit.find("write_plan=partition_owned("),
+              std::string::npos)
+        << explain_jit;
+    if (JitInt64Kernels::Available()) {
+      EXPECT_TRUE(
+          JitSwcScatterStage::Lookup(JitSwcScatterStage::Kernel::kIdentity)
+              .has_value());
+    }
+    const auto got_no_jit =
+        run_case(/*dop=*/4, kGroups, /*include_null=*/true, exact_f64_wide,
+                 /*disable_stage_jit=*/true, /*always_spill=*/false,
+                 /*tight_grant_fallback=*/false, &explain_no_jit);
+    EXPECT_NE(explain_no_jit.find("write_plan=partition_owned("),
+              std::string::npos)
+        << explain_no_jit;
+    expect_rows(got_jit, 4, kGroups, true, exact_f64_wide);
+    EXPECT_EQ(got_jit, got_no_jit);
+  }
+
+  // dop=1 parity, tight-grant SWC fallback, AlwaysSpillEnabled, and empty
+  // input.
+  {
+    const auto got_dop1 = run_case(
+        /*dop=*/1, kGroups, /*include_null=*/true,
+        /*exact_f64_wide=*/true, /*disable_stage_jit=*/false,
+        /*always_spill=*/false, /*tight_grant_fallback=*/false, nullptr);
+    expect_rows(got_dop1, 1, kGroups, true, true);
+
+    const auto got_tight = run_case(
+        /*dop=*/4, kGroups, /*include_null=*/true,
+        /*exact_f64_wide=*/false, /*disable_stage_jit=*/false,
+        /*always_spill=*/false, /*tight_grant_fallback=*/true, nullptr);
+    expect_rows(got_tight, 4, kGroups, true, false);
+
+    std::string explain_spill;
+    const auto got_spill = run_case(
+        /*dop=*/4, kGroups, /*include_null=*/true,
+        /*exact_f64_wide=*/true, /*disable_stage_jit=*/false,
+        /*always_spill=*/true, /*tight_grant_fallback=*/false, &explain_spill);
+    EXPECT_EQ(explain_spill.find("write_plan=partition_owned("),
+              std::string::npos)
+        << explain_spill;
+    expect_rows(got_spill, 4, kGroups, true, true);
+
+    const auto got_empty_1 = run_case(
+        /*dop=*/1, 0, /*include_null=*/false,
+        /*exact_f64_wide=*/false, /*disable_stage_jit=*/false,
+        /*always_spill=*/false, /*tight_grant_fallback=*/false, nullptr);
+    EXPECT_TRUE(got_empty_1.empty());
+
+    const auto got_empty_4 = run_case(
+        /*dop=*/4, 0, /*include_null=*/false,
+        /*exact_f64_wide=*/false, /*disable_stage_jit=*/false,
+        /*always_spill=*/false, /*tight_grant_fallback=*/false, nullptr);
+    EXPECT_TRUE(got_empty_4.empty());
   }
 }
 
