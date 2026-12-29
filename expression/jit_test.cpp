@@ -12923,6 +12923,125 @@ TEST(JitTest, GroupAggDenseHotColdMultiTileParity) {
   EXPECT_EQ(st_d64.data()[d_f0.scale_offset], 2U);
 }
 
+TEST(JitTest, GroupAggDenseInlineExactF64WindowBitExact) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Agg = JitStageAggKind;
+  const JitGroupAggSpec specs[] = {
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+  };
+  constexpr uint32_t kG0 = 0U;
+  std::vector<double> vals;
+  vals.push_back(1e200);
+  vals.push_back(1.0);
+  for (int i = 0; i < 1025; ++i) vals.push_back(0.125);
+  vals.push_back(-1e200);
+  vals.push_back(-0.0);
+  vals.push_back(std::numeric_limits<double>::denorm_min());
+  const std::vector<double> special_tails = {
+      0.0,
+      -0.0,
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::quiet_NaN(),
+  };
+
+  ExactF64Sum ref;
+  for (const double v : vals) ref.Add(v);
+  const uint64_t exp_bits = std::bit_cast<uint64_t>(ref.Round());
+
+  auto run_tier = [&](jit_detail::JitCompileTier tier, bool check_ir) {
+    const jit_detail::ScopedJitCompileTierForTest scoped(tier);
+    IrDumpCapture dump;
+    auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k);
+    std::vector<int64_t> keys(vals.size(), 10);
+    const int64_t* cv[] = {nullptr,
+                           reinterpret_cast<const int64_t*>(vals.data())};
+    ExactF64Sum pool[4];
+    size_t used = 0;
+    std::pair<ExactF64Sum*, size_t*> ctx{pool, &used};
+    auto alloc_cb = [](void* raw, size_t n,
+                       ExactF64Sum** out) noexcept -> bool {
+      auto* p = static_cast<std::pair<ExactF64Sum*, size_t*>*>(raw);
+      if (*p->second + n > 4U) return false;
+      for (size_t i = 0; i < n; ++i) out[i] = &p->first[(*p->second)++];
+      return true;
+    };
+    AggStateBuf sb(k->AggLayout(), 1);
+    std::vector<uint16_t> miss(4, 0);
+    uint32_t mc = 0;
+
+    const size_t done = k->RunGroupedAggStage({
+        .dense_keys = keys.data(),
+        .dense_gids = &kG0,
+        .dense_base = 10,
+        .dense_span = 1,
+        .miss_rows = miss.data(),
+        .miss_cap = static_cast<uint32_t>(miss.size()),
+        .miss_count = &mc,
+        .col_vals = cv,
+        .state_buf = sb.data(),
+        .count = vals.size(),
+        .alloc_exact_sums = alloc_cb,
+        .alloc_exact_sums_ctx = &ctx,
+    });
+
+    ASSERT_EQ(done, vals.size());
+    ASSERT_EQ(used, 1U);
+    EXPECT_EQ(mc, 0U);
+    const auto& f1 = k->AggLayout().fields[1];
+    auto* ex = reinterpret_cast<ExactF64Sum*>(sb.words[f1.value_offset / 8U]);
+    ASSERT_EQ(ex, &pool[0]);
+    EXPECT_EQ(std::bit_cast<uint64_t>(ex->Round()), exp_bits);
+
+    // Exercise special OOW tails (-0.0, +/-Inf, NaN) on the promoted group.
+    ExactF64Sum sref = *ex;
+    for (const double s : special_tails) sref.Add(s);
+    std::vector<int64_t> skeys(special_tails.size(), 10);
+    const int64_t* scv[] = {
+        nullptr, reinterpret_cast<const int64_t*>(special_tails.data())};
+
+    const size_t sdone = k->RunGroupedAggStage({
+        .dense_keys = skeys.data(),
+        .dense_gids = &kG0,
+        .dense_base = 10,
+        .dense_span = 1,
+        .col_vals = scv,
+        .state_buf = sb.data(),
+        .count = special_tails.size(),
+        .alloc_exact_sums = alloc_cb,
+        .alloc_exact_sums_ctx = &ctx,
+    });
+
+    ASSERT_EQ(sdone, special_tails.size());
+    EXPECT_EQ(std::bit_cast<uint64_t>(ex->Round()),
+              std::bit_cast<uint64_t>(sref.Round()));
+
+    if (check_ir) {
+      const auto opts = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+      std::string dense_ir;
+      for (const auto& ir : opts) {
+        const std::string fn =
+            ExtractIrFunction(ir, "tinylamb_group_agg_dense");
+        if (!fn.empty()) {
+          dense_ir = fn;
+          break;
+        }
+      }
+      ASSERT_FALSE(dense_ir.empty());
+      EXPECT_NE(dense_ir.find("ex.win"), std::string::npos);
+      EXPECT_EQ(dense_ir.find("@TinylambBcExactAddBits("), std::string::npos);
+    }
+  };
+
+  run_tier(jit_detail::JitCompileTier::kTierA, /*check_ir=*/true);
+  run_tier(jit_detail::JitCompileTier::kTierD, /*check_ir=*/false);
+}
+
 TEST(JitTest, LogicalAndOrShortCircuitsNonBoolRhsInScalarAndSimd) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

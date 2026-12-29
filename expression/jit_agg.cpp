@@ -3616,11 +3616,17 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         auto ex_if = b.BeginIf(
             "lazy.exact", b.And(phase1_valid[a], rec.IsExact(f, rec.Tag(f))),
             {}, SsaBranchHint::kUnlikely);
-        // Keep external `preserve_most` cold call in narrow non-tile-split
-        // loops so inlining `TinylambBcExactAddBits` does not spill live loop
-        // GPRs past G5's 8% %rsp budget.
-        EmitColdExactAddSsa(b, env.ex, env.dom_exact, rec.At(f.value_offset),
-                            raw_of(a));
+        if (is_dense_mode) {
+          const SsaValueId xdst =
+              b.Load(rec.At(f.value_offset), SsaType::Ptr(env.dom_exact), 8);
+          EmitInlineExactWinSsa(b, env.ex, env.dom_exact, xdst, raw_of(a));
+        } else {
+          // Keep external `preserve_most` cold call in narrow non-tile-split
+          // loops so inlining `TinylambBcExactAddBits` does not spill live loop
+          // GPRs past G5's 8% %rsp budget.
+          EmitColdExactAddSsa(b, env.ex, env.dom_exact, rec.At(f.value_offset),
+                              raw_of(a));
+        }
         b.EndIf(ex_if);
       }
     }
