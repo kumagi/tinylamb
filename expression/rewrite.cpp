@@ -3212,6 +3212,24 @@ E MergeArrays(const VE& arrays) {
   }
   return ArrExp(std::move(merged), et);
 }
+std::string StaticArrayElementSqlType(const E& e) {
+  if (!e) {
+    return {};
+  }
+  if (HasType(e, TT::kArrayExp)) {
+    return std::string(TrimAsciiWhitespace(AsArr(e).ElementSqlType()));
+  }
+  if (HasType(e, TT::kCastExp)) {
+    const std::string_view trimmed =
+        TrimAsciiWhitespace(AsCast(e).TargetTypeName());
+    const std::string u = AsciiToUpper(trimmed);
+    if (u.starts_with("ARRAY<") && u.ends_with(">")) {
+      return std::string(
+          TrimAsciiWhitespace(std::string_view(u).substr(6, u.size() - 7)));
+    }
+  }
+  return {};
+}
 E R_ArrFlat(const E& expr) {
   const auto& fn = AsFn(expr);
   if (IdEq(fn.FuncName(), "array_flatten") && fn.Args().size() == 1 &&
@@ -3241,10 +3259,21 @@ E R_ArrFlat(const E& expr) {
   const auto is_arr = [](const E& a) { return HasType(a, TT::kArrayExp); };
   if (flat.size() >= 2 && !AllOf(flat, is_arr)) {
     VE ne;
-    for (const E& a : flat) {
-      if (!is_arr(a) || !AsArr(a).Elements().empty()) {
-        ne.push_back(a);
+    bool has_prior_typed_arr = false;
+    for (size_t i = 0; i < flat.size(); ++i) {
+      const E& a = flat[i];
+      const std::string a_elem = StaticArrayElementSqlType(a);
+      if (is_arr(a) && AsArr(a).Elements().empty()) {
+        const std::string empty_elem = AsciiToUpper(a_elem);
+        const bool next_matches =
+            !empty_elem.empty() && i + 1 < flat.size() &&
+            AsciiToUpper(StaticArrayElementSqlType(flat[i + 1])) == empty_elem;
+        if (empty_elem.empty() || has_prior_typed_arr || next_matches) {
+          continue;
+        }
       }
+      has_prior_typed_arr |= !a_elem.empty();
+      ne.push_back(a);
     }
     if (ne.size() != flat.size()) {
       if (ne.size() != 1) {

@@ -2980,21 +2980,56 @@ TEST(ExpressionRewriteTest, ArrayFlattenOptimization) {
   ASSERT_EQ(rewritten_arrays->Type(), TypeTag::kArrayExp);
   EXPECT_EQ(rewritten_arrays->AsArrayExpression().Elements().size(), 4);
 
-  // array_concat(a, []) -> a when `a` is schema-proven ARRAY, while unknown
-  // or non-array operands keep the call so type errors are preserved.
+  // array_concat(a, []) -> a when `a` is schema-proven ARRAY and the empty
+  // literal is untyped (or matches the remaining element type). Unknown-element
+  // columns with typed empty literals and non-array operands keep the call.
+  Expression untyped_empty_arr = ArrayExpressionExp({}, "");
   Expression empty_arr = ArrayExpressionExp({}, "INT64");
+  Expression empty_str_arr = ArrayExpressionExp({}, "STRING");
+  Expression concat_untyped_empty =
+      FunctionCallExp("array_concat", {a, untyped_empty_arr});
   Expression concat_empty = FunctionCallExp("array_concat", {a, empty_arr});
+  EXPECT_EQ(rewriter.Rewrite(concat_untyped_empty)->Type(),
+            TypeTag::kFunctionCallExp);
   EXPECT_EQ(rewriter.Rewrite(concat_empty)->Type(), TypeTag::kFunctionCallExp);
   Schema arr_schema(
       "t", {Column("a", ValueType::kArray), Column("n", ValueType::kInt64)});
   ExpressionRewriter typed_rewriter(ExpressionRuleSet::Default());
   typed_rewriter.set_schema(&arr_schema);
-  EXPECT_EQ(typed_rewriter.Rewrite(concat_empty)->Type(),
+  EXPECT_EQ(typed_rewriter.Rewrite(concat_untyped_empty)->Type(),
             TypeTag::kColumnValue);
+  EXPECT_EQ(typed_rewriter.Rewrite(concat_empty)->Type(),
+            TypeTag::kFunctionCallExp);
   Expression concat_non_array =
       FunctionCallExp("array_concat", {ColumnValueExp("n"), empty_arr});
   EXPECT_EQ(typed_rewriter.Rewrite(concat_non_array)->Type(),
             TypeTag::kFunctionCallExp);
+
+  // Empty array element type preservation on CAST arms (R1-P1-8):
+  // ARRAY_CONCAT(ARRAY<STRING>[], CAST(a AS ARRAY<INT64>)) = ARRAY<STRING>[]
+  // evaluates to TRUE when `a` is empty and must NOT drop ARRAY<STRING>[].
+  const Expression cast_i64_arr = CastExpressionExp(a, "ARRAY<INT64>");
+  const Expression mismatch_concat_eq = BinaryExpressionExp(
+      FunctionCallExp("array_concat", {empty_str_arr, cast_i64_arr}),
+      BinaryOperation::kEquals, empty_str_arr);
+  const Expression mismatch_rw = typed_rewriter.Rewrite(mismatch_concat_eq);
+  const Row empty_i64_row({Value::Array({}, "INT64"), Value(int64_t{0})});
+  const StatusOr<Value> mismatch_before =
+      mismatch_concat_eq->TryEvaluate(empty_i64_row, arr_schema);
+  const StatusOr<Value> mismatch_after =
+      mismatch_rw->TryEvaluate(empty_i64_row, arr_schema);
+  ASSERT_TRUE(mismatch_before.HasValue());
+  ASSERT_TRUE(mismatch_after.HasValue());
+  EXPECT_EQ(mismatch_before.Value(), Value(true));
+  EXPECT_EQ(mismatch_after.Value(), mismatch_before.Value());
+  // Matching element type (and trailing typed empty after CAST) still folds.
+  const Expression match_concat =
+      FunctionCallExp("array_concat", {empty_arr, cast_i64_arr});
+  EXPECT_EQ(typed_rewriter.Rewrite(match_concat)->Type(), TypeTag::kCastExp);
+  const Expression trailing_diff_concat =
+      FunctionCallExp("array_concat", {cast_i64_arr, empty_str_arr});
+  EXPECT_EQ(typed_rewriter.Rewrite(trailing_diff_concat)->Type(),
+            TypeTag::kCastExp);
 
   // array_flatten([[1, 2], [3, 4]]) -> [1, 2, 3, 4]
   Expression nested_array = ArrayExpressionExp({arr1, arr2}, "ARRAY<INT64>");
