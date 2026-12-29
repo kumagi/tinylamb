@@ -1458,7 +1458,12 @@ void EmitTuplePassB(
   const SsaValueId mask = c.mask();
   const SsaValueId slab = c.slab();
   const SsaValueId stride = c.LoadStride();
-  auto ih_ahead = b.BeginIf("htc.dpf", do_pf);
+  const SsaValueId pf_en =
+      do_pf != kInvalidSsaValue
+          ? do_pf
+          : b.ICmp(SsaCmpPred::kUGe, mask,
+                   b.ConstI64(JitHtProbeStage::kPrefetchMinMask));
+  auto ih_ahead = b.BeginIf("htc.dpf", pf_en);
   const SsaValueId ahead =
       b.Add(dl.iv, b.ConstI64(JitHtProbeStage::kPrefetchRows));
   const SsaValueId pf_i =
@@ -1473,7 +1478,7 @@ void EmitTuplePassB(
   const SsaValueId dent = b.LoadAt(dir, b.And(h, mask), SsaType::I64(), 8);
   const SsaValueId head = EmitTupleDirHead(b, dent, h);
   auto ih_pf = b.BeginIf("htc.epf",
-                         b.And(do_pf, b.ICmp(SsaCmpPred::kNe, head, c_nil32)));
+                         b.And(pf_en, b.ICmp(SsaCmpPred::kNe, head, c_nil32)));
   b.Prefetch(c.Rec(slab, stride, head), false, 1);
   b.EndIf(ih_pf);
   const auto res = b.EndIf(ih, std::array{head});
@@ -2039,7 +2044,7 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
   };
   pc.prelude = {};
   EmitTuplePassB(
-      pc, tile_len, b.ConstBool(true), [&](const TupleMbuf& m, SsaValueId idx) {
+      pc, tile_len, kInvalidSsaValue, [&](const TupleMbuf& m, SsaValueId idx) {
         return b.ICmp(SsaCmpPred::kEq, b.LoadAt(m.st, idx, SsaType::U32(), 4),
                       c_nil32);
       });
@@ -2600,7 +2605,7 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSpecSsa(
   }
 
   EmitTuplePassB(
-      pc, tile_len, b.ConstBool(true), [&](const TupleMbuf& m, SsaValueId idx) {
+      pc, tile_len, kInvalidSsaValue, [&](const TupleMbuf& m, SsaValueId idx) {
         return b.ICmp(SsaCmpPred::kEq, b.LoadAt(m.st, idx, SsaType::U32(), 4),
                       c_nil32);
       });
