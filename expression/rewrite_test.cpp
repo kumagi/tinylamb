@@ -9199,4 +9199,89 @@ TEST(ExpressionRewriteTest, ExpandBetweenPureProbeMatchesAstSemantics) {
             "__between");
 }
 
+TEST(ExpressionRewriteTest, CoalesceStaticTypeParityAndErrorPreservation) {
+  Column nn_i("nn_i", ValueType::kInt64);
+  nn_i.SetNotNull(true);
+  Column nn_ts("nn_ts", ValueType::kTimestamp);
+  nn_ts.SetNotNull(true);
+  const Schema schema("t", {nn_i, nn_ts, Column("a", ValueType::kInt64),
+                            Column("dt1", ValueType::kDatetime),
+                            Column("dt2", ValueType::kDatetime),
+                            Column("ts1", ValueType::kTimestamp),
+                            Column("ts2", ValueType::kTimestamp)});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema, /*trust_not_null=*/true);
+  const Value ts_val1 = Value::TryTimestamp(100, 0).MoveValue();
+  const Value ts_val2 = Value::TryTimestamp(200, 0).MoveValue();
+  const Value ts_zero = Value::TryTimestamp(0, 0).MoveValue();
+  const Value dt_val1 = Value::TryDatetime(1000, 0).MoveValue();
+  const Value dt_zero = Value::TryDatetime(0, 0).MoveValue();
+  const Row row({Value(int64_t{7}), ts_val1, Value(int64_t{3}), dt_val1,
+                 dt_zero, ts_val2, ts_zero});
+  const auto expect_same_outcome = [&](const Expression& before,
+                                       const Expression& after) {
+    const StatusOr<Value> lhs = before->TryEvaluate(row, schema);
+    const StatusOr<Value> rhs = after->TryEvaluate(row, schema);
+    ASSERT_EQ(lhs.HasValue(), rhs.HasValue())
+        << before->ToString() << " vs " << after->ToString();
+    if (lhs.HasValue()) {
+      EXPECT_EQ(lhs.Value(), rhs.Value())
+          << before->ToString() << " vs " << after->ToString();
+    } else {
+      EXPECT_EQ(lhs.GetStatus().GetCode(), rhs.GetStatus().GetCode());
+    }
+  };
+
+  const Expression dt_diff = FunctionCallExp(
+      "datetime_diff", {ColumnValueExp("dt1"), ColumnValueExp("dt2"),
+                        ConstantValueExp(Value("DAY"))});
+  const Expression ts_diff = FunctionCallExp(
+      "timestamp_diff", {ColumnValueExp("ts1"), ColumnValueExp("ts2"),
+                         ConstantValueExp(Value("DAY"))});
+  EXPECT_EQ(dt_diff->ResultType(schema).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(ts_diff->ResultType(schema).GetType(), TypeTag::kBigInt);
+
+  const Expression coal_dt_null = UnaryExpressionExp(
+      FunctionCallExp("coalesce", {ColumnValueExp("a"), dt_diff}),
+      UnaryOperation::kIsNull);
+  const Expression coal_ts_null = UnaryExpressionExp(
+      FunctionCallExp("coalesce", {ColumnValueExp("a"), ts_diff}),
+      UnaryOperation::kIsNull);
+  const Expression coal_nn_dt =
+      FunctionCallExp("coalesce", {ColumnValueExp("nn_i"), dt_diff});
+  const Expression ifnull_nn_ts =
+      FunctionCallExp("ifnull", {ColumnValueExp("nn_i"), ts_diff});
+  expect_same_outcome(coal_dt_null,
+                      rw.Rewrite(coal_dt_null, RewriteContext::kPredicate));
+  expect_same_outcome(coal_ts_null,
+                      rw.Rewrite(coal_ts_null, RewriteContext::kPredicate));
+  expect_same_outcome(coal_nn_dt, rw.Rewrite(coal_nn_dt));
+  expect_same_outcome(ifnull_nn_ts, rw.Rewrite(ifnull_nn_ts));
+
+  // Unsupported TIMESTAMP/DATETIME +/- INTERVAL has BinaryResultType kBigInt
+  // and must never be dropped or rewritten away by COALESCE/IFNULL rules.
+  const Expression ts_plus_iv =
+      BinaryExpressionExp(ColumnValueExp("ts2"), BinaryOperation::kAdd,
+                          IntervalExpressionExp(1, "DAY"));
+  const Expression dt_plus_iv =
+      BinaryExpressionExp(ColumnValueExp("dt2"), BinaryOperation::kAdd,
+                          IntervalExpressionExp(1, "DAY"));
+  const Expression coal_ts_iv_null = UnaryExpressionExp(
+      FunctionCallExp("coalesce", {ColumnValueExp("ts1"), ts_plus_iv}),
+      UnaryOperation::kIsNull);
+  const Expression coal_dt_iv_null = UnaryExpressionExp(
+      FunctionCallExp("coalesce", {ColumnValueExp("dt1"), dt_plus_iv}),
+      UnaryOperation::kIsNull);
+  const Expression coal_nn_ts_iv =
+      FunctionCallExp("coalesce", {ColumnValueExp("nn_ts"), ts_plus_iv});
+  const Expression ifnull_nn_ts_iv =
+      FunctionCallExp("ifnull", {ColumnValueExp("nn_ts"), ts_plus_iv});
+  for (const Expression& expr :
+       {coal_ts_iv_null, coal_dt_iv_null, coal_nn_ts_iv, ifnull_nn_ts_iv}) {
+    const Expression out = rw.Rewrite(expr, RewriteContext::kPredicate);
+    ASSERT_FALSE(expr->TryEvaluate(row, schema).HasValue()) << expr->ToString();
+    expect_same_outcome(expr, out);
+  }
+}
+
 }  // namespace tinylamb

@@ -1154,16 +1154,6 @@ OSB ResolveBinSB(const BinaryExpression& bin, const SB& lt, const SB& rt,
              rt.type == VT::kDate)) {
           return MakeSB(VT::kDate);
         }
-        if ((lt.type == VT::kTimestamp && rt.type == VT::kInterval) ||
-            (op == BO::kAdd && lt.type == VT::kInterval &&
-             rt.type == VT::kTimestamp)) {
-          return MakeSB(VT::kTimestamp);
-        }
-        if ((lt.type == VT::kDatetime && rt.type == VT::kInterval) ||
-            (op == BO::kAdd && lt.type == VT::kInterval &&
-             rt.type == VT::kDatetime)) {
-          return MakeSB(VT::kDatetime);
-        }
         if (lt.type == VT::kInterval && rt.type == VT::kInterval) {
           return MakeSB(VT::kInterval);
         }
@@ -3052,11 +3042,45 @@ E SimpNullif(const E& expr, const E& a, const E& b, bool to_case) {
              ? CaseExp({{Bin(a, BO::kEquals, b), Lit()}}, a)
              : E{};
 }
+bool SBTypeMatchesRuntimeType(const SB& sb, TT rt) {
+  if (rt == TT::kInvalid) {
+    return sb.type == VT::kNull;
+  }
+  switch (sb.type) {
+    case VT::kNull:
+      return false;
+    case VT::kInt64:
+      return rt == TT::kBigInt || rt == TT::kInteger;
+    case VT::kDouble:
+      return rt == TT::kDouble;
+    case VT::kNumeric:
+      return rt == TT::kNumeric;
+    case VT::kDate:
+      return rt == TT::kDate;
+    case VT::kTimestamp:
+      return rt == TT::kTimestamp;
+    case VT::kDatetime:
+      return rt == TT::kDatetime;
+    case VT::kTime:
+      return rt == TT::kTime;
+    case VT::kInterval:
+      return rt == TT::kInterval;
+    case VT::kVarChar:
+      return rt == TT::kVarChar;
+    case VT::kBytes:
+      return rt == TT::kBytes;
+    case VT::kArray:
+      return rt == TT::kArray;
+    default:
+      return false;
+  }
+}
 bool AllArgsShareSBType(const VE& args, const Schema& schema) {
   OSB merged;
   for (const E& a : args) {
     const OSB sb = ResolveStaticType(a, schema);
-    if (!sb || !MergeSB(merged, *sb)) {
+    if (!sb || !MergeSB(merged, *sb) ||
+        !SBTypeMatchesRuntimeType(*sb, ResType(a, schema))) {
       return false;
     }
   }
