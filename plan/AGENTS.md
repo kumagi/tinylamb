@@ -218,16 +218,17 @@ Wave 10, resolving V4 layering debt).
   SARGable rewrites…) → Stage 1a RBO (`plan/optimizer.cpp`, 7 `PassManager`
   passes) → Stage 1b RBO (`plan/normalize/rbo_passes.cpp`, 17 `LogicalTree`
   passes, incl. `normalize_right_outer_join`) → `cascades::RuleSet::Default`
-  (19 logical CBO rules, incl. `cte_inline_consumer`, 2 pending Wave D single
-  Memo, 0 shadowed) → `implementation_rules.{hpp,cpp}`
-  (`DefaultImplementationRules`, 26 physical registrations using multi-op
+  (19 logical CBO rules, incl. `cte_inline_consumer`, all 19 firing in SQL,
+  0 shadowed) → `implementation_rules.{hpp,cpp}`
+  (`DefaultImplementationRules`, 27 physical registrations using multi-op
   `ImplementationRule::target_mask_`: single `scan` [Index/Bitmap/FullScan],
-  `selection`, `sample`, `projection`, `aggregation` [Stream/Hash/MinMaxIndex],
-  single `sort` [incremental + `BufferedSortPlan`/`ExternalMergeSortPlan`, see
-  `sort_plan.hpp`], `window`, `topn`, `empty`, single `distinct`
-  [hash/sort/skip-scan], single `set_operation`, `limit`, single `cte`
-  [anchor/producer/consumer], `hash_join` [inner/outer/semi/anti/mark/single,
-  single `HashJoinMode` candidate], `merge_join` [inner/outer/semi/anti],
+  `vector_search`, `selection`, `sample`, `projection`, `aggregation`
+  [Stream/Hash/MinMaxIndex], single `sort` [incremental +
+  `BufferedSortPlan`/`ExternalMergeSortPlan`, see `sort_plan.hpp`], `window`,
+  `topn`, `empty`, single `distinct` [hash/sort/skip-scan], single
+  `set_operation`, `limit`, single `cte` [anchor/producer/consumer],
+  `free_join`, `hash_join` [inner/outer/semi/anti/mark/single, single
+  `HashJoinMode` candidate], `merge_join` [inner/outer/semi/anti],
   `band_join`, `index_join`, `late_materialization_join`, `nested_loop_join`
   [inner/outer/semi/anti/cross], `dummy_scan`, `values`, `derived_plan`,
   `unnest`, `apply`, `recursive_cte`; all single-table queries, including exact
@@ -325,7 +326,7 @@ alias; without that merge the filter runs twice per row.  Revisit (a fused
 `CalcPlan`) only if profiling shows the Selection→Projection batch copy
 dominating.
 
-Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 26 physical
+Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 27 physical
 registrations. Exploration retries dependent parents after a child changes.
 `OptimizeGrouping` lowers the supported single-table grouped SQL slice into the
 same scan/aggregate memo; `QueryData::grouping_keys_` carries resolved keys.
