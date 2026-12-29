@@ -1102,6 +1102,8 @@ plan_detail::RemapFunctionalDeps(
     stats::FunctionalDependencyStat mapped;
     mapped.dependent_col = dep_it->second;
     mapped.degree = fd.degree;
+    mapped.support_rows = fd.support_rows;
+    mapped.exact_full_scan = fd.exact_full_scan;
     mapped.determinant_cols.reserve(fd.determinant_cols.size());
     bool ok = true;
     for (const size_t det : fd.determinant_cols) {

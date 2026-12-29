@@ -2579,10 +2579,16 @@ TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapFunctionalDeps) {
                                        {}, {}, 0.0, 0.0, 0.0, 8.0)},
             0, true);
   st.SetFunctionalDepsForTesting(
-      {stats::FunctionalDependencyStat{
-           .determinant_cols = {2}, .dependent_col = 1, .degree = 1.0},
-       stats::FunctionalDependencyStat{
-           .determinant_cols = {3}, .dependent_col = 1, .degree = 1.0}});
+      {stats::FunctionalDependencyStat{.determinant_cols = {2},
+                                       .dependent_col = 1,
+                                       .degree = 1.0,
+                                       .support_rows = 4000,
+                                       .exact_full_scan = true},
+       stats::FunctionalDependencyStat{.determinant_cols = {3},
+                                       .dependent_col = 1,
+                                       .degree = 1.0,
+                                       .support_rows = 4000,
+                                       .exact_full_scan = true}});
   const auto full = std::make_shared<FullScanPlan>(tbl, st);
   const Index idx("t_city_state", std::vector<slot_t>{2, 1}, 0);
 
@@ -2613,6 +2619,8 @@ TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapFunctionalDeps) {
             (std::vector<size_t>{1}));
   EXPECT_EQ((*narrowed->GetStats().FunctionalDeps())[0].dependent_col, 0U);
   EXPECT_DOUBLE_EQ((*narrowed->GetStats().FunctionalDeps())[0].degree, 1.0);
+  EXPECT_EQ((*narrowed->GetStats().FunctionalDeps())[0].support_rows, 4000U);
+  EXPECT_TRUE((*narrowed->GetStats().FunctionalDeps())[0].exact_full_scan);
   EXPECT_EQ(distinct_narrowed.EmitRowCount(), 50U);
   EXPECT_EQ(single_col.GetStats().FunctionalDeps(), nullptr);
   ASSERT_NE(ios.GetStats().FunctionalDeps(), nullptr);
@@ -2620,15 +2628,57 @@ TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapFunctionalDeps) {
   EXPECT_EQ((*ios.GetStats().FunctionalDeps())[0].determinant_cols,
             (std::vector<size_t>{0}));
   EXPECT_EQ((*ios.GetStats().FunctionalDeps())[0].dependent_col, 1U);
+  EXPECT_EQ((*ios.GetStats().FunctionalDeps())[0].support_rows, 4000U);
+  EXPECT_TRUE((*ios.GetStats().FunctionalDeps())[0].exact_full_scan);
   ASSERT_NE(proj_reordered.GetStats().FunctionalDeps(), nullptr);
   ASSERT_EQ(proj_reordered.GetStats().FunctionalDeps()->size(), 1U);
   EXPECT_EQ((*proj_reordered.GetStats().FunctionalDeps())[0].determinant_cols,
             (std::vector<size_t>{0}));
   EXPECT_EQ((*proj_reordered.GetStats().FunctionalDeps())[0].dependent_col, 1U);
+  EXPECT_EQ((*proj_reordered.GetStats().FunctionalDeps())[0].support_rows,
+            4000U);
+  EXPECT_TRUE((*proj_reordered.GetStats().FunctionalDeps())[0].exact_full_scan);
   EXPECT_DOUBLE_EQ(proj_reordered.GetStats().EstimateDistinctRows({0, 1}),
                    50.0);
   EXPECT_EQ(proj_computed.GetStats().FunctionalDeps(), nullptr);
   EXPECT_EQ(proj_dropped.GetStats().FunctionalDeps(), nullptr);
+
+  // An exact FD with a NOT NULL determinant survives projection into a
+  // null-supplying outer-join side via JoinedStats.
+  const Schema right_sc(
+      "r", {Column("city", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("state", ValueType::kInt64)});
+  TableStatistics right_st(right_sc);
+  right_st.Assign(4000,
+                  {ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 50, {},
+                                             {}, {}, {}, 0.0, 0.0, 0.0, 8.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 10, {},
+                                             {}, {}, {}, 0.0, 0.0, 0.0, 8.0)},
+                  0, true);
+  right_st.SetFunctionalDepsForTesting(
+      {stats::FunctionalDependencyStat{.determinant_cols = {0},
+                                       .dependent_col = 1,
+                                       .degree = 1.0,
+                                       .support_rows = 4000,
+                                       .exact_full_scan = true}});
+  Table right_tbl(right_sc, 2);
+  const auto right_proj = std::make_shared<ProjectionPlan>(
+      std::make_shared<FullScanPlan>(right_tbl, right_st),
+      std::vector<ColumnName>{ColumnName("r", "city"),
+                              ColumnName("r", "state")});
+  const TableStatistics joined = plan_detail::JoinedStats(
+      proj_reordered.GetStats(), proj_reordered.GetSchema(),
+      right_proj->GetStats(), right_proj->GetSchema(), JoinKind::kLeftOuter,
+      4000, {ColumnName("t", "city")}, {ColumnName("r", "city")});
+  ASSERT_NE(joined.FunctionalDeps(), nullptr);
+  ASSERT_EQ(joined.FunctionalDeps()->size(), 2U);
+  EXPECT_EQ((*joined.FunctionalDeps())[0].support_rows, 4000U);
+  EXPECT_TRUE((*joined.FunctionalDeps())[0].exact_full_scan);
+  EXPECT_EQ((*joined.FunctionalDeps())[1].determinant_cols,
+            (std::vector<size_t>{2}));
+  EXPECT_EQ((*joined.FunctionalDeps())[1].dependent_col, 3U);
+  EXPECT_EQ((*joined.FunctionalDeps())[1].support_rows, 4000U);
+  EXPECT_TRUE((*joined.FunctionalDeps())[1].exact_full_scan);
 }
 
 TEST(PlanExtraTest, MarkSingleSchemaStatsAndCardinalityCap) {
