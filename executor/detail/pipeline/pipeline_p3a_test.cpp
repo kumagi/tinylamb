@@ -14680,5 +14680,474 @@ TEST(PipelineP3aTest, S2P13S2P23NarrowIntDispatchAndZeroOnFalseScratch) {
   EXPECT_EQ(got, expected);
 }
 
+TEST(PipelineP3aTest, FusedMapGroupAggLargeMissQueueParity) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "16");
+
+  const Schema in_schema("fm_miss", {Column("k", ValueType::kInt64),
+                                     Column("price", ValueType::kDouble),
+                                     Column("qty", ValueType::kInt64)});
+  const Schema out_schema(
+      "fm_miss_out",
+      {Column("k", ValueType::kInt64), Column("s_p", ValueType::kDouble),
+       Column("s_q", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  const Expression price_mul =
+      BinaryExpressionExp(ColumnValueExp("price"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(1.5)));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, price_mul),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("qty")),
+      AggregateExpressionExp(AggregationType::kCount, nullptr)};
+
+  struct RowSpec {
+    std::optional<int64_t> k;
+    std::optional<double> price;
+    std::optional<int64_t> qty;
+  };
+  using AggMap = std::map<
+      std::optional<int64_t>,
+      std::tuple<std::optional<uint64_t>, std::optional<int64_t>, int64_t>>;
+
+  auto make_tile = [&](const std::vector<RowSpec>& specs, TileArena& arena,
+                       TileView* out_tile) -> Status {
+    DataChunk chunk(in_schema, specs.size());
+    for (const auto& r : specs) {
+      chunk.Append(Row({r.k.has_value() ? Value(*r.k) : Value(),
+                        r.price.has_value() ? Value(*r.price) : Value(),
+                        r.qty.has_value() ? Value(*r.qty) : Value()}));
+    }
+    return TileViewFromDataChunk(chunk, arena, out_tile);
+  };
+  auto run_case = [&](const std::vector<std::vector<RowSpec>>& tiles,
+                      bool force_ast, std::vector<uint64_t>* fused_after,
+                      AggMap* out_map) {
+    std::optional<ScopedEnvVar> ast;
+    if (force_ast) ast.emplace("TINYLAMB_JIT_TIER", "ast");
+    PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+    OocGroupAggSink sink(in_schema, {ColumnValueExp("k")}, aggs, out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    fused_after->clear();
+    for (const auto& specs : tiles) {
+      TileArena arena;
+      TileView tile;
+      ASSERT_SUCCESS(make_tile(specs, arena, &tile));
+      ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+      fused_after->push_back(ctx.fused_map_group_agg_batches.load());
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    fused_after->push_back(ctx.fused_map_group_agg_batches.load());
+    ASSERT_SUCCESS(src->Open(&ctx));
+    out_map->clear();
+    for (;;) {
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+      if (!more) break;
+      for (size_t i = 0; i < out.Size(); ++i) {
+        const Row r = out.RowAt(i);
+        const std::optional<int64_t> k =
+            r[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[0].AsInt64());
+        const std::optional<uint64_t> sp =
+            r[1].IsNull() ? std::nullopt
+                          : std::optional<uint64_t>(
+                                std::bit_cast<uint64_t>(r[1].AsDouble()));
+        const std::optional<int64_t> sq =
+            r[2].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[2].AsInt64());
+        (*out_map)[k] = {sp, sq, r[3].AsInt64()};
+      }
+    }
+  };
+  auto price_for = [](size_t i) -> std::optional<double> {
+    if (i % 13 == 0) return std::nullopt;
+    return 0.25 * static_cast<double>((i % 16) + 1);
+  };
+  auto qty_for = [](size_t i) -> std::optional<int64_t> {
+    if (i % 17 == 0) return std::nullopt;
+    return static_cast<int64_t>((i % 19) + 1);
+  };
+
+  // Case 1: >64 misses (772 misses across 128 new groups incl. NULL) stays
+  // fused across tiles 1, 2, and 3.
+  std::vector<RowSpec> c1_t1(kDefaultVectorSize);
+  std::vector<RowSpec> c1_t2(kDefaultVectorSize);
+  std::vector<RowSpec> c1_t3(kDefaultVectorSize);
+  for (size_t i = 0; i < kDefaultVectorSize; ++i) {
+    c1_t1[i] = {int64_t{0}, price_for(i), qty_for(i)};
+    if (i < 762) {
+      c1_t2[i] = {static_cast<int64_t>((i % 127) + 1), price_for(i + 1),
+                  qty_for(i + 1)};
+    } else if (i < 772) {
+      c1_t2[i] = {std::nullopt, price_for(i + 1), qty_for(i + 1)};
+    } else {
+      c1_t2[i] = {int64_t{0}, price_for(i + 1), qty_for(i + 1)};
+    }
+    const size_t mod = i % 129;
+    c1_t3[i] = {mod == 128 ? std::nullopt
+                           : std::optional<int64_t>(static_cast<int64_t>(mod)),
+                price_for(i + 2), qty_for(i + 2)};
+  }
+  std::vector<uint64_t> jit_batches;
+  std::vector<uint64_t> ast_batches;
+  AggMap jit_out;
+  AggMap ast_out;
+  run_case({c1_t1, c1_t2, c1_t3}, false, &jit_batches, &jit_out);
+  run_case({c1_t1, c1_t2, c1_t3}, true, &ast_batches, &ast_out);
+  ASSERT_EQ(jit_batches.size(), 4U);
+  EXPECT_EQ(jit_batches.back(), 3U);
+  EXPECT_EQ(ast_batches.back(), 0U);
+  EXPECT_EQ(jit_out.size(), 129U);
+  EXPECT_EQ(jit_out, ast_out);
+
+  // Case 2: 1024 distinct misses (1023 new keys + NULL) in a single full tile,
+  // followed by a post-256 tile mixing hits, NULLs, and additional new keys.
+  std::vector<RowSpec> c2_t1(kDefaultVectorSize);
+  std::vector<RowSpec> c2_t2(kDefaultVectorSize);
+  std::vector<RowSpec> c2_t3(kDefaultVectorSize);
+  for (size_t i = 0; i < kDefaultVectorSize; ++i) {
+    c2_t1[i] = {int64_t{0}, price_for(i), qty_for(i)};
+    c2_t2[i] = {i == 1023 ? std::nullopt
+                          : std::optional<int64_t>(static_cast<int64_t>(i + 1)),
+                price_for(i + 3), qty_for(i + 3)};
+    if (i % 11 == 0) {
+      c2_t3[i] = {std::nullopt, price_for(i + 5), qty_for(i + 5)};
+    } else if (i % 5 == 0) {
+      c2_t3[i] = {static_cast<int64_t>(1024 + (i % 77)), price_for(i + 5),
+                  qty_for(i + 5)};
+    } else {
+      c2_t3[i] = {static_cast<int64_t>(i % 1024), price_for(i + 5),
+                  qty_for(i + 5)};
+    }
+  }
+  run_case({c2_t1, c2_t2, c2_t3}, false, &jit_batches, &jit_out);
+  run_case({c2_t1, c2_t2, c2_t3}, true, &ast_batches, &ast_out);
+  ASSERT_EQ(jit_batches.size(), 4U);
+  // Tile 1 and the 1024-miss tile 2 must both commit on the fused JIT path.
+  EXPECT_EQ(jit_batches.back(), 2U);
+  EXPECT_EQ(ast_batches.back(), 0U);
+  EXPECT_GT(jit_out.size(), 1024U);
+  EXPECT_EQ(jit_out, ast_out);
+}
+
+TEST(PipelineP3aTest, FusedStarProbeGroupAggLargeMissQueueParity) {
+  if (!JitInt64Kernels::Available() || !StageEvalEnabled()) {
+    GTEST_SKIP() << "LLVM fused stage JIT unavailable";
+  }
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "16");
+
+  // Dim keys 0..1199 map to grp=k; key 1200 maps to grp=NULL.
+  constexpr int64_t kNullGrpKey = 1200;
+  constexpr size_t kDimRows = 1201;
+  const Schema dim_schema("fs_dim", {Column("k", ValueType::kInt64),
+                                     Column("grp", ValueType::kInt64),
+                                     Column("w", ValueType::kDouble)});
+  const Schema leaf_schema("fs_leaf", {Column("fk", ValueType::kInt64),
+                                       Column("price", ValueType::kDouble),
+                                       Column("qty", ValueType::kInt64)});
+  const Schema sink_schema(
+      "fs_in",
+      {Column("grp", ValueType::kInt64), Column("w", ValueType::kDouble),
+       Column("price", ValueType::kDouble), Column("qty", ValueType::kInt64)});
+  const Schema out_schema(
+      "fs_out",
+      {Column("grp", ValueType::kInt64), Column("s_pw", ValueType::kDouble),
+       Column("s_q", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  const Expression pw = BinaryExpressionExp(
+      ColumnValueExp("price"), BinaryOperation::kMultiply, ColumnValueExp("w"));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, pw),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("qty")),
+      AggregateExpressionExp(AggregationType::kCount, nullptr)};
+
+  DataChunk dim_chunk(dim_schema, kDimRows);
+  std::vector<uint32_t> dim_heads(kDimRows, UINT32_MAX);
+  std::vector<std::optional<int64_t>> dim_grp(kDimRows);
+  std::vector<double> dim_w(kDimRows);
+  for (size_t k = 0; k < kDimRows; ++k) {
+    dim_heads[k] = static_cast<uint32_t>(k);
+    dim_grp[k] = (static_cast<int64_t>(k) == kNullGrpKey)
+                     ? std::nullopt
+                     : std::optional<int64_t>(static_cast<int64_t>(k));
+    dim_w[k] = 0.5 * static_cast<double>((k % 4) + 1);
+    dim_chunk.Append(Row({Value(static_cast<int64_t>(k)),
+                          dim_grp[k].has_value() ? Value(*dim_grp[k]) : Value(),
+                          Value(dim_w[k])}));
+  }
+  TileArena dim_arena;
+  TileView dim_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(dim_chunk, dim_arena, &dim_tile));
+  const std::array<OocGroupAggSink::StarProbeLeafView::StepView, 1> steps{{
+      {.layout = StageProgram::HtLayout::kDirectArray,
+       .key_from_leaf = true,
+       .key_dim_idx = 0,
+       .key_col_idx = 0,
+       .table_ptr = dim_heads.data(),
+       .param0 = 0,
+       .param1 = static_cast<uint64_t>(kDimRows - 1),
+       .entries_ptr = nullptr,
+       .build_tile = &dim_tile,
+       .is_semi = false,
+       .is_anti = false},
+  }};
+  const std::array<OocGroupAggSink::StarProbeLeafView::ColOrigin, 4> out_cols{{
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = false, .dim_idx = 0, .col_idx = 2},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 1},
+      {.from_leaf = true, .dim_idx = 0, .col_idx = 2},
+  }};
+
+  struct FactSpec {
+    std::optional<int64_t> fk;
+    std::optional<double> price;
+    std::optional<int64_t> qty;
+  };
+  using AggMap = std::map<
+      std::optional<int64_t>,
+      std::tuple<std::optional<uint64_t>, std::optional<int64_t>, int64_t>>;
+
+  auto make_leaf_tile = [&](const std::vector<FactSpec>& specs,
+                            TileArena& arena, TileView* out_tile) -> Status {
+    DataChunk chunk(leaf_schema, specs.size());
+    for (const auto& r : specs) {
+      chunk.Append(Row({r.fk.has_value() ? Value(*r.fk) : Value(),
+                        r.price.has_value() ? Value(*r.price) : Value(),
+                        r.qty.has_value() ? Value(*r.qty) : Value()}));
+    }
+    return TileViewFromDataChunk(chunk, arena, out_tile);
+  };
+  auto run_jit = [&](const std::vector<std::vector<FactSpec>>& tiles,
+                     std::vector<std::pair<uint64_t, uint64_t>>* step_stats,
+                     std::vector<bool>* used_fused, uint64_t* fused_batches,
+                     AggMap* out_map) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+    OocGroupAggSink sink(sink_schema, {ColumnValueExp("grp")}, aggs,
+                         out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    ASSERT_TRUE(sink.CanConsumeStarProbeLeaf());
+    step_stats->clear();
+    used_fused->clear();
+    for (const auto& specs : tiles) {
+      TileArena arena;
+      TileView leaf;
+      ASSERT_SUCCESS(make_leaf_tile(specs, arena, &leaf));
+      OocGroupAggSink::StarProbeLeafView view{
+          .steps = steps,
+          .out_cols = out_cols,
+          .leaf = &leaf,
+          .leaf_row_map = nullptr,
+          .slice_n = specs.size(),
+      };
+      std::array<uint64_t, 1> hits{};
+      std::array<uint64_t, 1> nrej{};
+      ASSIGN_OR_ASSERT_FAIL(
+          std::optional<size_t>, matched,
+          sink.TryConsumeStarProbeLeaf(&ctx, 0, view, {}, hits, nrej));
+      if (matched.has_value()) {
+        EXPECT_EQ(*matched, static_cast<size_t>(hits[0]));
+        step_stats->push_back({hits[0], nrej[0]});
+        used_fused->push_back(true);
+      } else {
+        DataChunk joined(sink_schema, specs.size());
+        uint64_t fb_hits = 0;
+        uint64_t fb_nrej = 0;
+        for (const auto& r : specs) {
+          if (!r.fk.has_value()) {
+            ++fb_nrej;
+            continue;
+          }
+          const int64_t fk = *r.fk;
+          if (fk < 0 || static_cast<size_t>(fk) >= kDimRows) continue;
+          ++fb_hits;
+          const size_t d = static_cast<size_t>(fk);
+          joined.Append(Row(
+              {dim_grp[d].has_value() ? Value(*dim_grp[d]) : Value(),
+               Value(dim_w[d]), r.price.has_value() ? Value(*r.price) : Value(),
+               r.qty.has_value() ? Value(*r.qty) : Value()}));
+        }
+        step_stats->push_back({fb_hits, fb_nrej});
+        used_fused->push_back(false);
+        if (joined.Size() > 0) {
+          TileArena fb_arena;
+          TileView fb_tile;
+          ASSERT_SUCCESS(TileViewFromDataChunk(joined, fb_arena, &fb_tile));
+          ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, fb_tile));
+        }
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    *fused_batches = ctx.fused_star_group_agg_batches.load();
+    ASSERT_SUCCESS(src->Open(&ctx));
+    out_map->clear();
+    for (;;) {
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+      if (!more) break;
+      for (size_t i = 0; i < out.Size(); ++i) {
+        const Row r = out.RowAt(i);
+        const std::optional<int64_t> g =
+            r[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[0].AsInt64());
+        const std::optional<uint64_t> spw =
+            r[1].IsNull() ? std::nullopt
+                          : std::optional<uint64_t>(
+                                std::bit_cast<uint64_t>(r[1].AsDouble()));
+        const std::optional<int64_t> sq =
+            r[2].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[2].AsInt64());
+        (*out_map)[g] = {spw, sq, r[3].AsInt64()};
+      }
+    }
+  };
+  auto run_ast = [&](const std::vector<std::vector<FactSpec>>& tiles,
+                     std::vector<std::pair<uint64_t, uint64_t>>* step_stats,
+                     AggMap* out_map) {
+    const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+    PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+    OocGroupAggSink sink(sink_schema, {ColumnValueExp("grp")}, aggs,
+                         out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    step_stats->clear();
+    for (const auto& specs : tiles) {
+      DataChunk joined(sink_schema, specs.size());
+      uint64_t hits = 0;
+      uint64_t nrej = 0;
+      for (const auto& r : specs) {
+        if (!r.fk.has_value()) {
+          ++nrej;
+          continue;
+        }
+        const int64_t fk = *r.fk;
+        if (fk < 0 || static_cast<size_t>(fk) >= kDimRows) continue;
+        ++hits;
+        const size_t d = static_cast<size_t>(fk);
+        joined.Append(Row(
+            {dim_grp[d].has_value() ? Value(*dim_grp[d]) : Value(),
+             Value(dim_w[d]), r.price.has_value() ? Value(*r.price) : Value(),
+             r.qty.has_value() ? Value(*r.qty) : Value()}));
+      }
+      step_stats->push_back({hits, nrej});
+      if (joined.Size() > 0) {
+        TileArena arena;
+        TileView tile;
+        ASSERT_SUCCESS(TileViewFromDataChunk(joined, arena, &tile));
+        ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    EXPECT_EQ(ctx.fused_star_group_agg_batches.load(), 0U);
+    ASSERT_SUCCESS(src->Open(&ctx));
+    out_map->clear();
+    for (;;) {
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+      if (!more) break;
+      for (size_t i = 0; i < out.Size(); ++i) {
+        const Row r = out.RowAt(i);
+        const std::optional<int64_t> g =
+            r[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[0].AsInt64());
+        const std::optional<uint64_t> spw =
+            r[1].IsNull() ? std::nullopt
+                          : std::optional<uint64_t>(
+                                std::bit_cast<uint64_t>(r[1].AsDouble()));
+        const std::optional<int64_t> sq =
+            r[2].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[2].AsInt64());
+        (*out_map)[g] = {spw, sq, r[3].AsInt64()};
+      }
+    }
+  };
+  auto price_for = [](size_t i) -> std::optional<double> {
+    if (i % 13 == 0) return std::nullopt;
+    return 0.25 * static_cast<double>((i % 16) + 1);
+  };
+  auto qty_for = [](size_t i) -> std::optional<int64_t> {
+    if (i % 17 == 0) return std::nullopt;
+    return static_cast<int64_t>((i % 19) + 1);
+  };
+
+  // Case 1: >64 misses (772 misses across 128 new groups incl. NULL grp) stays
+  // fused across tiles 1, 2, and 3, with exact star-probe hit/null counts.
+  std::vector<FactSpec> c1_t1(kDefaultVectorSize);
+  std::vector<FactSpec> c1_t2(kDefaultVectorSize);
+  std::vector<FactSpec> c1_t3(kDefaultVectorSize);
+  for (size_t i = 0; i < kDefaultVectorSize; ++i) {
+    c1_t1[i] = {int64_t{0}, price_for(i), qty_for(i)};
+    if (i < 762) {
+      c1_t2[i] = {static_cast<int64_t>((i % 127) + 1), price_for(i + 1),
+                  qty_for(i + 1)};
+    } else if (i < 772) {
+      c1_t2[i] = {kNullGrpKey, price_for(i + 1), qty_for(i + 1)};
+    } else {
+      c1_t2[i] = {int64_t{0}, price_for(i + 1), qty_for(i + 1)};
+    }
+    if (i % 29 == 0) {
+      c1_t3[i] = {std::nullopt, price_for(i + 2), qty_for(i + 2)};
+    } else {
+      const size_t mod = i % 129;
+      c1_t3[i] = {mod == 128 ? kNullGrpKey : static_cast<int64_t>(mod),
+                  price_for(i + 2), qty_for(i + 2)};
+    }
+  }
+  std::vector<std::pair<uint64_t, uint64_t>> jit_stats;
+  std::vector<std::pair<uint64_t, uint64_t>> ast_stats;
+  std::vector<bool> used_fused;
+  uint64_t fused_batches = 0;
+  AggMap jit_out;
+  AggMap ast_out;
+  run_jit({c1_t1, c1_t2, c1_t3}, &jit_stats, &used_fused, &fused_batches,
+          &jit_out);
+  run_ast({c1_t1, c1_t2, c1_t3}, &ast_stats, &ast_out);
+  EXPECT_EQ(used_fused, (std::vector<bool>{true, true, true}));
+  EXPECT_EQ(fused_batches, 3U);
+  EXPECT_EQ(jit_stats, ast_stats);
+  EXPECT_EQ(jit_out.size(), 129U);
+  EXPECT_EQ(jit_out, ast_out);
+
+  // Case 2: 1024 distinct misses (1023 new groups + NULL grp) in a single full
+  // tile, followed by a post-256 tile with NULL fk and unmatched fk=9999.
+  std::vector<FactSpec> c2_t1(kDefaultVectorSize);
+  std::vector<FactSpec> c2_t2(kDefaultVectorSize);
+  std::vector<FactSpec> c2_t3(kDefaultVectorSize);
+  for (size_t i = 0; i < kDefaultVectorSize; ++i) {
+    c2_t1[i] = {int64_t{0}, price_for(i), qty_for(i)};
+    c2_t2[i] = {i == 1023 ? kNullGrpKey : static_cast<int64_t>(i + 1),
+                price_for(i + 3), qty_for(i + 3)};
+    if (i % 19 == 0) {
+      c2_t3[i] = {std::nullopt, price_for(i + 5), qty_for(i + 5)};
+    } else if (i % 23 == 0) {
+      c2_t3[i] = {int64_t{9999}, price_for(i + 5), qty_for(i + 5)};
+    } else if (i % 11 == 0) {
+      c2_t3[i] = {kNullGrpKey, price_for(i + 5), qty_for(i + 5)};
+    } else if (i % 5 == 0) {
+      c2_t3[i] = {static_cast<int64_t>(1024 + (i % 77)), price_for(i + 5),
+                  qty_for(i + 5)};
+    } else {
+      c2_t3[i] = {static_cast<int64_t>(i % 1024), price_for(i + 5),
+                  qty_for(i + 5)};
+    }
+  }
+  run_jit({c2_t1, c2_t2, c2_t3}, &jit_stats, &used_fused, &fused_batches,
+          &jit_out);
+  run_ast({c2_t1, c2_t2, c2_t3}, &ast_stats, &ast_out);
+  // Tile 1 and the 1024-miss tile 2 must both commit on the fused JIT path;
+  // tile 3 (>256 groups) cleanly returns not_fused for caller fallback.
+  EXPECT_EQ(used_fused, (std::vector<bool>{true, true, false}));
+  EXPECT_EQ(fused_batches, 2U);
+  EXPECT_EQ(jit_stats, ast_stats);
+  EXPECT_GT(jit_out.size(), 1024U);
+  EXPECT_EQ(jit_out, ast_out);
+}
+
 }  // namespace
 }  // namespace tinylamb

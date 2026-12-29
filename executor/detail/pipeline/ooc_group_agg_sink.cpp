@@ -17277,7 +17277,7 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
     for (size_t i = 0; i < run_n; ++i) run_sel[i] = phys_at(start + i);
     eff_sel = run_sel.data();
   }
-  std::array<uint16_t, 64> miss_rows{};
+  alignas(64) std::array<uint16_t, kDefaultVectorSize> miss_rows{};
   uint32_t miss_count = 0;
   std::array<uint64_t, JitInt64Kernels::kMaxFusedStarSteps> jit_hits{};
   std::array<uint64_t, JitInt64Kernels::kMaxFusedStarSteps> jit_nrej{};
@@ -17408,7 +17408,7 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
   ++group_agg_jit_batches_;
   ++fused_star_group_agg_batches_;
   if (miss_count > 0) {
-    std::array<uint32_t, 64> miss_log{};
+    std::array<uint32_t, kDefaultVectorSize> miss_log{};
     for (uint32_t m = 0; m < miss_count; ++m) {
       miss_log[m] =
           static_cast<uint32_t>(start + static_cast<size_t>(miss_rows[m]));
@@ -18004,7 +18004,7 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
     for (size_t i = 0; i < run_n; ++i) run_sel[i] = phys_at(start + i);
     eff_sel = run_sel.data();
   }
-  std::array<uint16_t, 64> miss_rows{};
+  alignas(64) std::array<uint16_t, kDefaultVectorSize> miss_rows{};
   uint32_t miss_count = 0;
   JitInt64Kernels::FusedGroupedAggArgs args{};
   args.expr_inputs = expr_in_ptrs.data();
@@ -18123,7 +18123,7 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
   ++group_agg_jit_batches_;
   ++fused_map_group_agg_batches_;
   if (miss_count > 0) {
-    std::array<uint32_t, 64> miss_phys{};
+    std::array<uint32_t, kDefaultVectorSize> miss_phys{};
     for (uint32_t m = 0; m < miss_count; ++m) {
       miss_phys[m] = phys_at(start + static_cast<size_t>(miss_rows[m]));
     }
