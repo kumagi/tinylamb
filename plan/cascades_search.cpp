@@ -1278,6 +1278,129 @@ size_t GroupMaxOrderPrefix(  // NOLINT(misc-no-recursion)
   return best;
 }
 
+struct SetOpChildCol {
+  Col col{};
+  Collation collation{Collation::kNone};
+};
+
+// Resolves a SetOp child group's ordered output columns and collations without
+// walking cycles so CandidateChildProps matches ImplSetOp's per-slot contract.
+std::optional<std::vector<SetOpChildCol>>
+TryResolveSetOpChildCols(  // NOLINT(misc-no-recursion)
+    const Memo& m, GroupId gid, const RuleContext& ctx, int depth,
+    std::unordered_set<GroupId>* visited) {
+  if (depth > 4 || gid >= m.GroupCount()) {
+    return std::nullopt;
+  }
+  gid = m.FindGroup(gid);
+  if (gid >= m.GroupCount() || !visited->insert(gid).second) {
+    return std::nullopt;
+  }
+  const auto from_schema =
+      [](const Schema& sc) -> std::optional<std::vector<SetOpChildCol>> {
+    if (sc.ColumnCount() == 0) {
+      return std::nullopt;
+    }
+    std::vector<SetOpChildCol> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      const Column& c = sc.GetColumn(i);
+      if (sc.Offset(c.Name()) != static_cast<int>(i)) {
+        return std::nullopt;
+      }
+      cols.push_back({c.Name(), static_cast<Collation>(c.GetCollation())});
+    }
+    return cols;
+  };
+  const Group& g = m.Get(gid);
+  for (const LE& ce : g.expressions) {
+    if (ce.operation == LO::kDerivedPlan && ce.derived_plan != nullptr) {
+      if (auto cols = from_schema(ce.derived_plan->GetSchema())) {
+        return cols;
+      }
+    }
+    if (OneOf(ce.operation, LO::kProjection, LO::kAggregation, LO::kWindow,
+              LO::kValues, LO::kDummyScan, LO::kVectorSearch, LO::kUnion,
+              LO::kUnionAll, LO::kIntersect, LO::kIntersectAll, LO::kExcept,
+              LO::kExceptAll) &&
+        ce.output_schema.ColumnCount() > 0) {
+      if (auto cols = from_schema(ce.output_schema)) {
+        return cols;
+      }
+    }
+    if (ce.operation == LO::kCteConsumer) {
+      if (ce.output_schema.ColumnCount() > 0) {
+        if (auto cols = from_schema(ce.output_schema)) {
+          return cols;
+        }
+      }
+      if (ce.cte_id != plan_ir::kInvalidCteId) {
+        if (const auto* meta = m.Ctes().Find(ce.cte_id);
+            meta != nullptr && meta->output_schema.ColumnCount() > 0) {
+          if (auto cols = from_schema(meta->output_schema)) {
+            return cols;
+          }
+        }
+      }
+    }
+    if (ce.operation == LO::kScan && !ce.table.empty()) {
+      if (const auto pit = ctx.scan_projections.find(ce.table);
+          pit != ctx.scan_projections.end() && !pit->second.empty()) {
+        std::vector<SetOpChildCol> cols;
+        cols.reserve(pit->second.size());
+        bool ok = true;
+        for (const NE& ne : pit->second) {
+          if (!IsCol(ne.expression)) {
+            ok = false;
+            break;
+          }
+          const Col& cn = ColOf(ne.expression);
+          Col out_col = cn.schema.empty() ? Col(ce.table, cn.name) : cn;
+          cols.push_back(
+              {std::move(out_col), CollationOfExpression(ne.expression)});
+        }
+        if (ok) {
+          for (size_t i = 0; i < cols.size() && ok; ++i) {
+            for (size_t j = i + 1; j < cols.size(); ++j) {
+              if (cols[i].col == cols[j].col) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (ok) {
+            return cols;
+          }
+        }
+        continue;
+      }
+      const Schema* base = nullptr;
+      if (const auto tit = ctx.tables.find(ce.table);
+          tit != ctx.tables.end() && tit->second != nullptr) {
+        base = &tit->second->GetSchema();
+      } else if (const auto sit = m.GetTableSchemas().find(ce.table);
+                 sit != m.GetTableSchemas().end()) {
+        base = &sit->second;
+      }
+      if (base != nullptr && base->ColumnCount() > 0) {
+        if (auto cols = from_schema(
+                base->Name() == ce.table ? *base : base->WithName(ce.table))) {
+          return cols;
+        }
+      }
+    }
+    if (OneOf(ce.operation, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit,
+              LO::kDistinct, LO::kEmpty) &&
+        ce.children.size() == 1 && ce.children[0] != gid) {
+      if (auto cols = TryResolveSetOpChildCols(m, ce.children[0], ctx,
+                                               depth + 1, visited)) {
+        return cols;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
                                                  const LE& e,
                                                  std::vector<PP> base,
@@ -1832,6 +1955,123 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
                         props.sort_nulls_first, props.sort_collations, base[i]);
     }
     add_cand(std::move(setop));
+  } else if (OneOf(e.operation, LO::kUnion, LO::kIntersect, LO::kIntersectAll,
+                   LO::kExcept, LO::kExceptAll) &&
+             e.children.size() >= 2 && base.size() == e.children.size()) {
+    std::vector<std::vector<SetOpChildCol>> child_cols;
+    child_cols.reserve(e.children.size());
+    bool all_ok = true;
+    size_t width = 0;
+    for (size_t i = 0; i < e.children.size(); ++i) {
+      std::unordered_set<GroupId> visited;
+      auto cols = TryResolveSetOpChildCols(m, e.children[i], ctx, 0, &visited);
+      if (!cols || cols->empty() || (i > 0 && cols->size() != width)) {
+        all_ok = false;
+        break;
+      }
+      width = cols->size();
+      child_cols.push_back(std::move(*cols));
+    }
+    if (all_ok) {
+      struct CandOrder {
+        std::vector<size_t> slots;
+        std::vector<bool> asc;
+        std::vector<std::optional<bool>> nf;
+      };
+      std::vector<CandOrder> cands;
+      const auto push_cand = [&](CandOrder co) {
+        if (!rg::any_of(cands, [&](const CandOrder& ex) {
+              return ex.slots == co.slots && ex.asc == co.asc && ex.nf == co.nf;
+            })) {
+          cands.push_back(std::move(co));
+        }
+      };
+      if (props.ordering.size() == width) {
+        CandOrder req_co;
+        req_co.slots.reserve(width);
+        req_co.asc.reserve(width);
+        req_co.nf.reserve(width);
+        std::vector<bool> seen(width, false);
+        bool perm_ok = true;
+        const Collation fb_coll = CollationFromName(props.collation);
+        for (size_t i = 0; i < width; ++i) {
+          const Col& rc = props.ordering[i];
+          int off = -1;
+          for (size_t j = 0; j < width; ++j) {
+            const Col& fc = child_cols[0][j].col;
+            if (!rc.schema.empty() ? (fc == rc)
+                                   : IdentifierEquals(fc.name, rc.name)) {
+              if (off >= 0) {
+                off = -1;
+                break;
+              }
+              off = static_cast<int>(j);
+            }
+          }
+          if (off < 0 || seen[static_cast<size_t>(off)]) {
+            perm_ok = false;
+            break;
+          }
+          seen[static_cast<size_t>(off)] = true;
+          const bool asc_i =
+              i < props.sort_ascending.size() ? props.sort_ascending[i] : true;
+          const std::optional<bool> nf_i = i < props.sort_nulls_first.size()
+                                               ? props.sort_nulls_first[i]
+                                               : std::optional<bool>(asc_i);
+          const Collation want_coll =
+              i < props.sort_collations.size()
+                  ? CollationFromName(props.sort_collations[i])
+                  : fb_coll;
+          const Collation col_coll =
+              child_cols[0][static_cast<size_t>(off)].collation;
+          if ((want_coll == Collation::kCaseInsensitive) !=
+              (col_coll == Collation::kCaseInsensitive)) {
+            perm_ok = false;
+            break;
+          }
+          req_co.slots.push_back(static_cast<size_t>(off));
+          req_co.asc.push_back(asc_i);
+          req_co.nf.push_back(nf_i);
+        }
+        if (perm_ok) {
+          push_cand(std::move(req_co));
+        }
+      }
+      for (bool dir : {true, false}) {
+        CandOrder nat;
+        nat.slots.reserve(width);
+        for (size_t c = 0; c < width; ++c) {
+          nat.slots.push_back(c);
+        }
+        nat.asc.assign(width, dir);
+        nat.nf.assign(width, dir);
+        push_cand(std::move(nat));
+      }
+      for (const CandOrder& co : cands) {
+        std::vector<PP> setop = base;
+        bool all_deliverable = true;
+        for (size_t bi = 0; bi < e.children.size(); ++bi) {
+          std::vector<Col> ccols;
+          std::vector<std::string> ccolls;
+          ccols.reserve(width);
+          ccolls.reserve(width);
+          for (size_t j = 0; j < width; ++j) {
+            const SetOpChildCol& scc = child_cols[bi][co.slots[j]];
+            ccols.push_back(scc.col);
+            ccolls.emplace_back(CollationName(scc.collation));
+          }
+          if (group_max_order_prefix(e.children[bi], ccols) != width) {
+            all_deliverable = false;
+            break;
+          }
+          setop[bi] = make_soft_ord(e.children[bi], std::move(ccols), co.asc,
+                                    co.nf, std::move(ccolls), base[bi]);
+        }
+        if (all_deliverable) {
+          add_cand(std::move(setop));
+        }
+      }
+    }
   }
   if (ctx.distribution &&
       OneOf(e.operation, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin,
