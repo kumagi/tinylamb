@@ -1674,6 +1674,15 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
     }
   } else if (e.children.size() == 1 && e.operation == LO::kWindow &&
              !e.target_list.empty()) {
+    // Emit parent ordering first so >= 7 window specs cannot starve it at
+    // kMaxOrderCands (8).
+    if (!props.ordering.empty() &&
+        group_max_order_prefix(e.children[0], props.ordering) ==
+            props.ordering.size()) {
+      add_cand({make_soft_ord(e.children[0], props.ordering,
+                              props.sort_ascending, props.sort_nulls_first,
+                              props.sort_collations, base[0])});
+    }
     for (const NE& ne : e.target_list) {
       if (sets.size() >= kMaxOrderCands) {
         break;
@@ -1724,13 +1733,6 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
             {make_soft_ord(e.children[0], std::move(wcols), std::move(wasc),
                            std::move(wnf), std::move(wcolls), base[0])});
       }
-    }
-    if (!props.ordering.empty() &&
-        group_max_order_prefix(e.children[0], props.ordering) ==
-            props.ordering.size()) {
-      add_cand({make_soft_ord(e.children[0], props.ordering,
-                              props.sort_ascending, props.sort_nulls_first,
-                              props.sort_collations, base[0])});
     }
   } else if (e.children.size() == 2 &&
              OneOf(e.operation, LO::kJoin, LO::kOuterJoin, LO::kSemiJoin,

@@ -15619,7 +15619,8 @@ TEST(CascadesTest, WindowCandidateChildPropsInspectsAllTargetsAndCaps) {
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, tx.GetTable("t"));
   const RuleSet empty_rules;
 
-  auto run_case = [&](std::vector<NamedExpression> targets) {
+  auto run_case = [&](std::vector<NamedExpression> targets,
+                      const PhysicalProperties& req = PhysicalProperties{}) {
     Memo memo;
     const GroupId g_scan = memo.Build({"t"});
     memo.SetTableSchemas({{"t", sc}});
@@ -15633,11 +15634,11 @@ TEST(CascadesTest, WindowCandidateChildPropsInspectsAllTargetsAndCaps) {
     impl.Add(ImplementationRule(
         "rec_scan", Pattern::Op(LogicalOperator::kScan, {}),
         [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
-            const std::vector<BestPlan>&, const PhysicalProperties& req,
+            const std::vector<BestPlan>&, const PhysicalProperties& r,
             const RuleContext&) -> std::vector<PlanAlternative> {
           std::vector<std::string> ord;
-          ord.reserve(req.ordering.size());
-          for (const ColumnName& cn : req.ordering) {
+          ord.reserve(r.ordering.size());
+          for (const ColumnName& cn : r.ordering) {
             ord.push_back(cn.name);
           }
           seen_orders.push_back(std::move(ord));
@@ -15664,7 +15665,7 @@ TEST(CascadesTest, WindowCandidateChildPropsInspectsAllTargetsAndCaps) {
     ctx.tables = {{"t", tbl}};
     ctx.implementation_rules = &impl;
     SearchEngine eng(std::move(memo), empty_rules);
-    const auto best = eng.Optimize(g_win, PhysicalProperties{}, impl, ctx);
+    const auto best = eng.Optimize(g_win, req, impl, ctx);
     EXPECT_TRUE(best.has_value());
     return seen_orders;
   };
@@ -15681,7 +15682,8 @@ TEST(CascadesTest, WindowCandidateChildPropsInspectsAllTargetsAndCaps) {
     return ord == std::vector<std::string>{"c2", "c3"};
   }));
 
-  // Ten distinct window specs must be capped at kMaxOrderCands (8 total).
+  // Ten distinct window specs must be capped at kMaxOrderCands (8 total), and
+  // parent req.ordering must not be starved by >= 7 window specs.
   std::vector<NamedExpression> ten_targets;
   ten_targets.reserve(10);
   for (int i = 0; i < 10; ++i) {
@@ -15691,13 +15693,21 @@ TEST(CascadesTest, WindowCandidateChildPropsInspectsAllTargetsAndCaps) {
         WindowFunctionCallExp("row_number", {},
                               {ColumnValueExp(ColumnName("t", col))}, {}));
   }
-  const auto seen_capped = run_case(std::move(ten_targets));
+  PhysicalProperties parent_req;
+  parent_req.ordering = {ColumnName("t", "c9")};
+  parent_req.sort_ascending = {true};
+  parent_req.sort_nulls_first = {true};
+  parent_req.ordering_required = false;
+  const auto seen_capped = run_case(std::move(ten_targets), parent_req);
   std::vector<std::vector<std::string>> unique_orders = seen_capped;
   std::ranges::sort(unique_orders);
   const auto dup = std::ranges::unique(unique_orders);
   unique_orders.erase(dup.begin(), dup.end());
   EXPECT_LE(unique_orders.size(), 8U);
   EXPECT_GT(unique_orders.size(), 2U);
+  EXPECT_TRUE(std::ranges::any_of(seen_capped, [](const auto& ord) {
+    return ord == std::vector<std::string>{"c9"};
+  }));
 }
 
 TEST(CascadesTest, EnforcerPrefixBranchAndBoundMatchesExhaustive) {
