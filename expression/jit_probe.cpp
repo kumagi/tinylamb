@@ -24,6 +24,11 @@ constexpr size_t kFlatPairsAmacScratchBytes = 2048U;
 static_assert(kFlatPairsAmacScratchBytes % 64U == 0U);
 constexpr size_t kFlatPairsMbufWords =
     kProbeMicroBufRows + (kFlatPairsAmacScratchBytes / sizeof(uint64_t));
+// Empirical Xeon sweep on FlatAoS16 linear probing (16B slots, 4/cacheline):
+// LowerWhileChainToAmacRing only breaks even with lookahead prefetch around
+// 512 MiB (lf=0.45, full 256-row tile: 52.8 vs 51.8 ns/row) and loses
+// 1.35x-4.75x on smaller tables, higher load factors, or short tiles.
+constexpr uint64_t kFlatPairsAmacMinBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr size_t kTupleU128MbufHOff = 0U;
 constexpr size_t kTupleU128MbufPrOff =
     kTupleU128MbufHOff + kProbeMicroBufRows * sizeof(uint64_t);
@@ -690,55 +695,76 @@ std::optional<LambSsaProgram> BuildHtProbeSsa(const StageProgram& stage,
     b.StoreAt(mbuf, b.Sub(ht.iv, begin), hs, 8);
     (void)b.EndLoop(ht, {});
 
-    // Phase B: `kFlatPairs` delegates L3-aware AMAC ring + prefetch dispatch
-    // to declarative L25/L26 using caller-supplied L8a scratch immediately
-    // following Phase A's hash micro-buffer; other layouts keep their
-    // existing L1/prefetch split until migrated.
+    // Phase B: `kFlatPairs` delegates L3/DRAM-aware AMAC ring dispatch to
+    // declarative L25/L26 using caller-supplied L8a scratch immediately
+    // following Phase A's hash micro-buffer, gated to full 256-row tiles and
+    // tables exceeding `kFlatPairsAmacMinBytes`. L1 tables and short tiles
+    // (e.g. partitioned Grace batches) stay on the tight loop / lookahead
+    // prefetch path, and `l26_serial` retains lookahead prefetch (stripped
+    // automatically from the `l26_amac` clone by L25).
+    const SsaValueId is_l1 = b.ICmp(
+        SsaCmpPred::kULt, p0, b.ConstI64(JitHtProbeStage::kPrefetchMinMask));
+    auto emit_probe_phase = [&](bool do_pf, const char* tag) -> SsaValueId {
+      auto sl = b.BeginLoop(SsaRegionKind::kLoopVec, tag, begin, end,
+                            std::array{c_zero}, 1, 0, 0, true, true);
+      const SsaValueId idx = b.Sub(sl.iv, begin);
+      if (do_pf) {
+        const SsaValueId ahead =
+            b.Add(sl.iv, b.ConstI64(JitHtProbeStage::kPrefetchRows));
+        const SsaValueId pf_r =
+            b.Select(b.ICmp(SsaCmpPred::kULt, ahead, end), ahead, sl.iv);
+        const SsaValueId pf_h =
+            b.LoadAt(mbuf, b.Sub(pf_r, begin), SsaType::I64(), 8);
+        const SsaValueId pf_ptr =
+            flat ? b.Gep(table, pf_h, 16)
+                 : b.Gep(table, b.And(pf_h, swiss_mask), 1);
+        b.Prefetch(pf_ptr, /*for_write=*/false, /*locality=*/1);
+      }
+      const SsaValueId h = b.LoadAt(mbuf, idx, SsaType::I64(), 8);
+      const SsaValueId k = b.LoadAt(keys, sl.iv, SsaType::I64(), 8);
+      const SsaValueId head =
+          flat ? emit_lookup_flat(k, h) : emit_lookup_swiss(k, h);
+      const SsaValueId nn = emit_store_hit(sl.iv, head, sl.carried[0]);
+      return b.EndLoop(sl, std::array{nn})[0];
+    };
     if (is_flat_pairs) {
       const SsaValueId ht_bytes = b.Shl(b.Add(p0, c_one), b.ConstI64(4));
+      const SsaValueId amac_tile_ok = b.ICmp(
+          SsaCmpPred::kUGe, b.Sub(end, begin), b.ConstI64(kProbeMicroBufRows));
+      auto ih_sz = b.BeginIf("htp.l1", is_l1, std::array{SsaType::I64()});
+      const SsaValueId s_n = emit_probe_phase(false, "htp.s");
+      b.BeginElse(ih_sz, std::array{s_n});
+      auto ih_am =
+          b.BeginIf("htp.am", amac_tile_ok, std::array{SsaType::I64()});
       const SsaValueId amac_scr =
           b.Gep(mbuf, b.ConstI64(kProbeMicroBufRows), 8);
       auto sl = b.BeginLoop(SsaRegionKind::kLoopVec, "htp.p", begin, end,
                             std::array{c_zero}, 1, 0, 0, true, true);
       const SsaValueId idx = b.Sub(sl.iv, begin);
+      const SsaValueId ahead =
+          b.Add(sl.iv, b.ConstI64(JitHtProbeStage::kPrefetchRows));
+      const SsaValueId pf_r =
+          b.Select(b.ICmp(SsaCmpPred::kULt, ahead, end), ahead, sl.iv);
+      const SsaValueId pf_h =
+          b.LoadAt(mbuf, b.Sub(pf_r, begin), SsaType::I64(), 8);
+      b.Prefetch(b.Gep(table, pf_h, 16), /*for_write=*/false, /*locality=*/1);
       const SsaValueId h = b.LoadAt(mbuf, idx, SsaType::I64(), 8);
       const SsaValueId k = b.LoadAt(keys, sl.iv, SsaType::I64(), 8);
       const SsaValueId head = emit_lookup_flat_single_break(k, h);
       const SsaValueId nn = emit_store_hit(sl.iv, head, sl.carried[0]);
-      body_n = b.EndLoop(sl, std::array{nn})[0];
+      const SsaValueId sl_n = b.EndLoop(sl, std::array{nn})[0];
       auto& sl_reg = b.Program().regions[sl.region];
       sl_reg.working_set_bytes_val = ht_bytes;
-      sl_reg.l3_per_core_bytes = kDefaultL3PerCoreBytes;
+      sl_reg.l3_per_core_bytes = kFlatPairsAmacMinBytes;
       sl_reg.amac_scratch_base = amac_scr;
       sl_reg.amac_scratch_capacity =
           static_cast<uint32_t>(kFlatPairsAmacScratchBytes);
       sl_reg.amac_scratch_alias = a_mbuf;
+      b.BeginElse(ih_am, std::array{sl_n});
+      const SsaValueId p_n = emit_probe_phase(true, "htp.pf");
+      const SsaValueId big_n = b.EndIf(ih_am, std::array{p_n})[0];
+      body_n = b.EndIf(ih_sz, std::array{big_n})[0];
     } else {
-      const SsaValueId is_l1 = b.ICmp(
-          SsaCmpPred::kULt, p0, b.ConstI64(JitHtProbeStage::kPrefetchMinMask));
-      auto emit_probe_phase = [&](bool do_pf, const char* tag) -> SsaValueId {
-        auto sl = b.BeginLoop(SsaRegionKind::kLoopVec, tag, begin, end,
-                              std::array{c_zero}, 1, 0, 0, true, true);
-        const SsaValueId idx = b.Sub(sl.iv, begin);
-        if (do_pf) {
-          const SsaValueId ahead =
-              b.Add(sl.iv, b.ConstI64(JitHtProbeStage::kPrefetchRows));
-          const SsaValueId pf_r =
-              b.Select(b.ICmp(SsaCmpPred::kULt, ahead, end), ahead, sl.iv);
-          const SsaValueId pf_h =
-              b.LoadAt(mbuf, b.Sub(pf_r, begin), SsaType::I64(), 8);
-          const SsaValueId pf_ptr =
-              flat ? b.Gep(table, pf_h, 16)
-                   : b.Gep(table, b.And(pf_h, swiss_mask), 1);
-          b.Prefetch(pf_ptr, /*for_write=*/false, /*locality=*/1);
-        }
-        const SsaValueId h = b.LoadAt(mbuf, idx, SsaType::I64(), 8);
-        const SsaValueId k = b.LoadAt(keys, sl.iv, SsaType::I64(), 8);
-        const SsaValueId head =
-            flat ? emit_lookup_flat(k, h) : emit_lookup_swiss(k, h);
-        const SsaValueId nn = emit_store_hit(sl.iv, head, sl.carried[0]);
-        return b.EndLoop(sl, std::array{nn})[0];
-      };
       auto ih_sz = b.BeginIf("htp.l1", is_l1, std::array{SsaType::I64()});
       const SsaValueId s_n = emit_probe_phase(false, "htp.s");
       b.BeginElse(ih_sz, std::array{s_n});
