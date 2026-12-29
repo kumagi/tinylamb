@@ -25495,9 +25495,8 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   constexpr uint32_t kNil = UINT32_MAX;
   const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
 
-  // Build a small salted tuple table with 32-byte rows holding:
-  //   off 0: int64 k0, off 8: int64 k1, off 16: int64 k2, dict code in
-  //   `bcodes`.
+  // Build a small salted tuple table with packed inline-key records holding
+  // raw INT64 keys (k0, k1, k2); dict codes live in `bcodes`.
   // Includes duplicates (1:N chain) and a deliberate bucket/salt collision.
   const std::vector<std::string_view> bdict{"alpha", "beta", "gamma"};
   std::vector<uint64_t> dhash(bdict.size());
@@ -25601,11 +25600,11 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
     }
     // Out-of-range dict code returns SIZE_MAX.
     const auto ct = build_ht(
-        15, 2,
+        15, 1,
         [&](uint32_t i) {
           return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k0));
         },
-        [&](uint32_t i, uint32_t k) { return k == 1 ? key_of(i, 0) : 0U; });
+        [&](uint32_t i, uint32_t) { return key_of(i, 0); });
     const uint8_t bad_code = 4;
     const CCol cols[2]{
         {1, &bad_code, nullptr, remap.data(), 4, dhash.data(), bcodes.data()},
@@ -25707,11 +25706,11 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
     //    kNullAwareAnti at row 10!).
     {
       const auto t = build_ht(
-          7, 2,
+          7, 1,
           [&](uint32_t i) {
             return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k1));
           },
-          [&](uint32_t i, uint32_t k) { return k == 1 ? key_of(i, 1) : 0U; });
+          [&](uint32_t i, uint32_t) { return key_of(i, 1); });
       const CCol cols[2]{
           {1, pd8.data(), nullptr, remap.data(), 4, dhash.data(),
            bcodes.data()},
@@ -26160,8 +26159,12 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   }
 
   auto build_ht = [&](size_t mask, const CCol* cols, uint32_t nk) {
+    std::vector<uint32_t> inline_cols;
+    for (uint32_t k = 0; k < nk; ++k) {
+      if (cols[k].code_bytes == 8) inline_cols.push_back(k);
+    }
     return MakeTupleTableForTest(
-        mask, nk, kB,
+        mask, static_cast<uint32_t>(inline_cols.size()), kB,
         [&](uint32_t i) {
           uint64_t h = 0;
           for (uint32_t k = 0; k < nk; ++k) {
@@ -26171,9 +26174,8 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
           }
           return h;
         },
-        [&](uint32_t i, uint32_t k) {
-          return cols[k].code_bytes == 8 ? static_cast<uint64_t>(bints[i][k])
-                                         : uint64_t{0};
+        [&](uint32_t i, uint32_t slot) {
+          return static_cast<uint64_t>(bints[i][inline_cols[slot]]);
         });
   };
 
@@ -30174,10 +30176,8 @@ TEST(JitTest, Phase1W3BNoVolatileLoadsAndK17StatsEmitted) {
   const std::array<uint32_t, 1> bcodes{0};
   const uint64_t ch = HashCombine64(HashInt64(bk0), dhash[0]);
   const auto ctable = MakeTupleTableForTest(
-      15, 2, 1, [&](uint32_t) { return ch; },
-      [&](uint32_t, uint32_t k) {
-        return k == 0 ? static_cast<uint64_t>(bk0) : uint64_t{0};
-      });
+      15, 1, 1, [&](uint32_t) { return ch; },
+      [&](uint32_t, uint32_t) { return static_cast<uint64_t>(bk0); });
   const std::array<int64_t, 4> pk0{5, 6, 5, 5};
   const std::array<uint8_t, 4> pk1{0, 0, 1, 0};
   const std::array<CCol, 2> cols{{

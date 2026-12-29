@@ -2047,29 +2047,29 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
     std::vector<const uint8_t*> ptrs;
     collection.BuildRowIndex(&ptrs);
 
-    // Tagged directory over bit_ceil(2 * rows) buckets plus one inline-key
-    // record per build row (raw 8 B INT64/DATE/TIME keys; others stay 0).
-    size_t nbuckets = 16;
-    while (nbuckets < bn * 2) {
-      nbuckets <<= 1;
-    }
+    // Tagged directory over bit_ceil(ceil(4/3 * rows)) buckets (load <= 0.75,
+    // matching FlatAoS16) plus one packed inline-key record per build row
+    // (raw 8 B INT64/DATE/TIME keys only; non-inline keys take zero words).
+    const size_t min_buckets = static_cast<size_t>(
+        (static_cast<unsigned __int128>(bn) * 4U + 2U) / 3U);
+    const size_t nbuckets =
+        std::max<size_t>(size_t{2}, std::bit_ceil(min_buckets));
     const size_t mask = nbuckets - 1;
     std::vector<size_t> bkey_cols(bcols.begin(), bcols.end());
     std::vector<size_t> pkey_cols(pcols.begin(), pcols.end());
     std::vector<size_t> key_ordinals(bkey_cols.size());
     std::iota(key_ordinals.begin(), key_ordinals.end(), size_t{0});
     const auto& tlayout = collection.Layout();
-    const uint32_t key_words =
-        bkey_cols.size() <= JitHtProbeStage::kMaxCompositeKeys
-            ? static_cast<uint32_t>(bkey_cols.size())
-            : 0U;
     std::array<size_t, JitHtProbeStage::kMaxCompositeKeys> inline_off{};
-    std::array<bool, JitHtProbeStage::kMaxCompositeKeys> inline_key{};
-    for (uint32_t k = 0; k < key_words; ++k) {
-      const ValueType t = tlayout.TypeAt(bkey_cols[k]);
-      inline_key[k] = t == ValueType::kInt64 || t == ValueType::kDate ||
-                      t == ValueType::kTime;
-      inline_off[k] = tlayout.OffsetAt(bkey_cols[k]);
+    uint32_t key_words = 0;
+    if (bkey_cols.size() <= JitHtProbeStage::kMaxCompositeKeys) {
+      for (const size_t bc : bkey_cols) {
+        const ValueType t = tlayout.TypeAt(bc);
+        if (t == ValueType::kInt64 || t == ValueType::kDate ||
+            t == ValueType::kTime) {
+          inline_off[key_words++] = tlayout.OffsetAt(bc);
+        }
+      }
     }
     const uint32_t stride = JitHtProbeStage::TupleRecordStride(key_words);
     const size_t table_bytes = TupleHashTable::Bytes(nbuckets, bn, stride);
@@ -2111,10 +2111,8 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
       std::memcpy(rec + JitHtProbeStage::kTupleRecSaltOff, &salt, sizeof(salt));
       if (null_key) return;
       for (uint32_t k = 0; k < key_words; ++k) {
-        if (inline_key[k]) {
-          std::memcpy(rec + JitHtProbeStage::kTupleRecKeyOff + 8U * k,
-                      ptrs[rid] + inline_off[k], sizeof(uint64_t));
-        }
+        std::memcpy(rec + JitHtProbeStage::kTupleRecKeyOff + 8U * k,
+                    ptrs[rid] + inline_off[k], sizeof(uint64_t));
       }
     };
     auto link = [&](size_t bucket, uint32_t rid) noexcept {
@@ -2716,8 +2714,7 @@ Status ProbeTupleBatch(
       kind != JoinKind::kMark &&
       !(kind == JoinKind::kNullAwareAnti && jc.build_has_null_key) &&
       num_keys >= 1 && num_keys <= JitHtProbeStage::kMaxCompositeKeys &&
-      num_keys == jc.tuple_build_keys.size() && !tt.Empty() &&
-      tt.key_words == num_keys;
+      num_keys == jc.tuple_build_keys.size() && !tt.Empty();
   auto is_tuple_int64 = [](ValueType vt) noexcept {
     return vt == ValueType::kInt64 || vt == ValueType::kDate ||
            vt == ValueType::kTime;
@@ -2726,10 +2723,13 @@ Status ProbeTupleBatch(
   bool use_comp_dict = comp_mode_ok && num_keys >= 2 &&
                        jc.composite_dict_index != nullptr &&
                        jc.composite_dict_index->cols.size() == num_keys;
+  uint32_t inline_key_words = 0U;
   for (size_t k = 0; k < num_keys && (all_int || use_comp_dict); ++k) {
     const TileColumnView& pc = probe_chunk.Col(jc.tuple_probe_keys[k]);
     const ValueType bt = bl.TypeAt(jc.tuple_build_keys[k]);
-    const bool p_int = is_tuple_int64(pc.logical_type) && is_tuple_int64(bt);
+    const bool b_int = is_tuple_int64(bt);
+    const bool p_int = is_tuple_int64(pc.logical_type) && b_int;
+    if (b_int) ++inline_key_words;
     if (!p_int) all_int = false;
     if (use_comp_dict) {
       const auto& dc = jc.composite_dict_index->cols[k];
@@ -2737,7 +2737,7 @@ Status ProbeTupleBatch(
         if (!p_int) use_comp_dict = false;
       } else {
         const uint8_t cb = pc.meta.dict.code_bytes;
-        if (pc.encoding != TileEncoding::kDict ||
+        if (b_int || pc.encoding != TileEncoding::kDict ||
             pc.phys_type.kind != PhysTypeKind::kSlice16 ||
             pc.logical_type != dc.type || pc.collation != Collation::kNone ||
             pc.is_json || pc.has_mixed_collation || pc.is_heterogeneous ||
@@ -2752,6 +2752,10 @@ Status ProbeTupleBatch(
     }
   }
   if (all_int) use_comp_dict = false;
+  if (tt.key_words != inline_key_words) {
+    all_int = false;
+    use_comp_dict = false;
+  }
   bool jit_done = false;
   if (all_int || use_comp_dict) {
     static_assert(kPaxDictCodeMiss == std::numeric_limits<uint32_t>::max());

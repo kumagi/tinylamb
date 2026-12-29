@@ -534,8 +534,9 @@ class JitHtProbeStage {
     kNullAwareAnti = 3,
     kProbeOuter = 4,
   };
-  // `code_bytes == 8` keys compare against inline record key `k` (the key's
-  // ordinal); dictionary keys compare remapped codes with `build_codes[rid]`.
+  // `code_bytes == 8` keys compare against packed inline record words (in key
+  // order among `code_bytes == 8` keys); dictionary keys compare remapped codes
+  // with `build_codes[rid]`.
   struct CompositeKeyCol {
     uint8_t code_bytes{8};
     const void* data{nullptr};
@@ -553,11 +554,13 @@ class JitHtProbeStage {
   //    `mixed == 0`, every record on the chain carries `salt16`, so a salt
   //    mismatch is a miss without touching the slab.
   //  - record `rid` at `slab + rid * stride`: `[u32 next | u16 salt | u16 0 |
-  //    u64 key[0 .. key_words)]`. Raw 8 B INT64/DATE/TIME keys are inline, so
-  //    the compiled probes compare keys without dereferencing the build tuple;
-  //    other key types store 0 and compare through the tuple row.
-  // A probe over `num_keys` keys requires `key_words == num_keys` and
-  // `stride == TupleRecordStride(num_keys)`.
+  //    u64 key[0 .. key_words)]`. Only raw 8 B INT64/DATE/TIME keys are packed
+  //    densely inline (in key order), so the compiled probes compare inline
+  //    keys without dereferencing the build tuple; other key types allocate no
+  //    slab word and compare through the tuple row or `build_codes`.
+  // A probe requires `key_words` to equal the count of inline
+  // (`code_bytes == 8` / INT64/DATE/TIME) keys and
+  // `stride == TupleRecordStride(key_words)`.
   struct TupleTable {
     const uint64_t* dir{nullptr};
     const uint8_t* slab{nullptr};
@@ -572,11 +575,10 @@ class JitHtProbeStage {
   static constexpr uint32_t kTupleRecNextOff = 0;
   static constexpr uint32_t kTupleRecSaltOff = 4;
   static constexpr uint32_t kTupleRecKeyOff = 8;
-  // Power-of-two records up to one cache line, then whole cache lines.
+  // Exact 8 B-aligned record stride: `[next:4 | salt:2 | pad:2 | key[kw]*8]`.
   [[nodiscard]] static constexpr uint32_t TupleRecordStride(
       uint32_t key_words) noexcept {
-    const uint32_t raw = kTupleRecKeyOff + 8U * key_words;
-    return raw <= 64U ? std::bit_ceil(raw) : (raw + 63U) & ~63U;
+    return kTupleRecKeyOff + 8U * key_words;
   }
   // Chain head of `entry` for a probe with `salt`, or `kTupleNil`.
   [[nodiscard]] static constexpr uint32_t TupleDirHead(uint64_t entry,

@@ -8998,8 +8998,7 @@ TEST(PipelineP3bTest, K18aColocatedTupleTableKernelsMatchTierC0AndBruteForce) {
         }
       }
     }
-    // A table whose records do not carry exactly 2 key words is rejected,
-    // even when the stride coincides (`TupleRecordStride(3) == 32`).
+    // A table whose records do not carry exactly 2 key words is rejected.
     Jit::TupleTable bad = t.View();
     bad.key_words = 3;
     std::vector<uint32_t> o(4);
@@ -9064,14 +9063,15 @@ TEST(PipelineP3bTest, K18aColocatedTupleTableKernelsMatchTierC0AndBruteForce) {
       remap[c] = c < 10 ? (c * 4) % kDict : Jit::kTupleNil;
     }
     std::vector<uint32_t> build_codes(kBuild);
-    K18aTable t(16, 2, kBuild);
+    K18aTable t(16, 1, kBuild);
     for (uint32_t i = 0; i < kBuild; ++i) {
       build_codes[i] = i % kDict;
       if (b_null[i]) continue;
       const uint64_t h =
           HashCombine64(dict_hashes[build_codes[i]], HashInt64(b1[i]));
-      // Dictionary keys keep a zero inline word; the probe compares codes.
-      t.Insert(i, h, {0, K18aU64(b1[i])}, {build_codes[i], K18aU64(b1[i])});
+      // Only raw 8 B INT64 keys occupy inline slab words; dict keys compare
+      // `build_codes`.
+      t.Insert(i, h, {K18aU64(b1[i])}, {build_codes[i], K18aU64(b1[i])});
     }
     std::vector<uint32_t> pcodes(kProbe);
     std::vector<std::optional<std::vector<uint64_t>>> pw(kProbe);
@@ -9130,6 +9130,8 @@ struct K18aJoinRun {
   bool tuple_ready{false};
   bool spilled{false};
   size_t charged{0};
+  size_t buckets{0};
+  uint32_t key_words{0};
   uint32_t stride{0};
   size_t jit_batches{0};
 };
@@ -9180,6 +9182,8 @@ K18aJoinRun RunK18aTupleJoin(JoinKind kind, const Schema& sc, size_t nk,
   res.tuple_ready = jc->tuple_index_ready;
   res.spilled = jc->spilled;
   res.charged = jc->tuple_table.charged_bytes;
+  res.buckets = jc->tuple_table.buckets;
+  res.key_words = jc->tuple_table.key_words;
   res.stride = jc->tuple_table.stride;
   std::vector<DataChunk> chunks;
   for (size_t base = 0; base < probe.size(); base += 333) {
@@ -9282,6 +9286,17 @@ TEST(PipelineP3bTest, K18aColocatedTupleJoinOneToManyNullsDoublesAndGrant) {
         if (eq) matches[pi].push_back(b[nk].AsInt64());
       }
     }
+    uint32_t inline_kw = 0;
+    for (const ValueType t : shape.keys) {
+      if (t == ValueType::kInt64 || t == ValueType::kDate ||
+          t == ValueType::kTime) {
+        ++inline_kw;
+      }
+    }
+    const size_t expected_buckets = std::max<size_t>(
+        size_t{2},
+        std::bit_ceil(static_cast<size_t>(
+            (static_cast<unsigned __int128>(build.size()) * 4U + 2U) / 3U)));
     for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
                                 JoinKind::kSemi, JoinKind::kAnti}) {
       std::multiset<std::pair<int64_t, int64_t>> want;
@@ -9307,16 +9322,21 @@ TEST(PipelineP3bTest, K18aColocatedTupleJoinOneToManyNullsDoublesAndGrant) {
           RunK18aTupleJoin(kind, sc, nk, build, probe, std::nullopt);
       EXPECT_TRUE(full.tuple_ready);
       EXPECT_FALSE(full.spilled);
-      EXPECT_EQ(full.stride,
-                JitHtProbeStage::TupleRecordStride(static_cast<uint32_t>(nk)));
+      EXPECT_EQ(full.key_words, inline_kw);
+      EXPECT_EQ(full.stride, JitHtProbeStage::TupleRecordStride(inline_kw));
+      EXPECT_EQ(full.buckets, expected_buckets);
+      EXPECT_LE(
+          static_cast<double>(build.size()) / static_cast<double>(full.buckets),
+          0.75);
       EXPECT_EQ(full.rows, want);
       if (nk != 9) continue;
-      // 9 inline key words (128 B records) outgrow the prepaid row-index
+      // 9 inline key words (80 B records) outgrow the prepaid row-index
       // estimate, so the excess is charged; leaving too little headroom
       // denies it and the build falls back to the row index or Grace.
       EXPECT_GT(full.charged, 0U);
       bool saw_fallback = false;
-      for (const size_t free_kib : {0, 64, 256, 512, 768, 1024, 4096}) {
+      for (const size_t free_kib :
+           {0, 64, 160, 192, 256, 512, 768, 1024, 4096}) {
         const K18aJoinRun r = RunK18aTupleJoin(kind, sc, nk, build, probe,
                                                size_t{free_kib} << 10);
         EXPECT_EQ(r.rows, want) << "free_kib=" << free_kib;
@@ -9324,6 +9344,100 @@ TEST(PipelineP3bTest, K18aColocatedTupleJoinOneToManyNullsDoublesAndGrant) {
       }
       EXPECT_TRUE(saw_fallback);
     }
+  }
+}
+
+TEST(PipelineP3bTest, K18aTupleTableStridePackedInlineKeysAndLoadFactor) {
+  EXPECT_EQ(JitHtProbeStage::TupleRecordStride(0U), 8U);
+  EXPECT_EQ(JitHtProbeStage::TupleRecordStride(1U), 16U);
+  EXPECT_EQ(JitHtProbeStage::TupleRecordStride(2U), 24U);
+  EXPECT_EQ(JitHtProbeStage::TupleRecordStride(3U), 32U);
+  EXPECT_EQ(JitHtProbeStage::TupleRecordStride(9U), 80U);
+
+  auto expected_buckets = [](size_t bn) {
+    return std::max<size_t>(
+        size_t{2}, std::bit_ceil(static_cast<size_t>(
+                       (static_cast<unsigned __int128>(bn) * 4U + 2U) / 3U)));
+  };
+
+  {
+    const Schema sc("mixed", {Column("s", ValueType::kVarChar),
+                              Column("k", ValueType::kInt64),
+                              Column("v", ValueType::kInt64)});
+    std::vector<Row> build;
+    std::vector<Row> probe;
+    for (int64_t i = 0; i < 6; ++i) {
+      build.emplace_back(std::vector<Value>{Value("k" + std::to_string(i % 4)),
+                                            Value(i % 3), Value(i)});
+    }
+    for (int64_t j = 0; j < 8; ++j) {
+      probe.emplace_back(std::vector<Value>{Value("k" + std::to_string(j % 5)),
+                                            Value(j % 3), Value(100 + j)});
+    }
+
+    const K18aJoinRun r =
+        RunK18aTupleJoin(JoinKind::kInner, sc, 2, build, probe, std::nullopt);
+
+    ASSERT_TRUE(r.tuple_ready);
+    EXPECT_FALSE(r.spilled);
+    EXPECT_EQ(r.key_words, 1U);
+    EXPECT_EQ(r.stride, 16U);
+    EXPECT_EQ(r.buckets, expected_buckets(build.size()));
+    EXPECT_EQ(r.buckets, 8U);
+    EXPECT_LE(
+        static_cast<double>(build.size()) / static_cast<double>(r.buckets),
+        0.75);
+    std::multiset<std::pair<int64_t, int64_t>> want;
+    for (const Row& p : probe) {
+      for (const Row& b : build) {
+        if (p[0].AsString() == b[0].AsString() &&
+            p[1].AsInt64() == b[1].AsInt64()) {
+          want.emplace(p[2].AsInt64(), b[2].AsInt64());
+        }
+      }
+    }
+    EXPECT_EQ(r.rows, want);
+  }
+
+  {
+    const Schema sc("strs", {Column("s0", ValueType::kVarChar),
+                             Column("s1", ValueType::kVarChar),
+                             Column("v", ValueType::kInt64)});
+    std::vector<Row> build;
+    std::vector<Row> probe;
+    for (int64_t i = 0; i < 7; ++i) {
+      build.emplace_back(std::vector<Value>{Value("a" + std::to_string(i % 3)),
+                                            Value("b" + std::to_string(i % 2)),
+                                            Value(i)});
+    }
+    for (int64_t j = 0; j < 6; ++j) {
+      probe.emplace_back(std::vector<Value>{Value("a" + std::to_string(j % 4)),
+                                            Value("b" + std::to_string(j % 2)),
+                                            Value(200 + j)});
+    }
+
+    const K18aJoinRun r =
+        RunK18aTupleJoin(JoinKind::kInner, sc, 2, build, probe, std::nullopt);
+
+    ASSERT_TRUE(r.tuple_ready);
+    EXPECT_FALSE(r.spilled);
+    EXPECT_EQ(r.key_words, 0U);
+    EXPECT_EQ(r.stride, 8U);
+    EXPECT_EQ(r.buckets, expected_buckets(build.size()));
+    EXPECT_EQ(r.buckets, 16U);
+    EXPECT_LE(
+        static_cast<double>(build.size()) / static_cast<double>(r.buckets),
+        0.75);
+    std::multiset<std::pair<int64_t, int64_t>> want;
+    for (const Row& p : probe) {
+      for (const Row& b : build) {
+        if (p[0].AsString() == b[0].AsString() &&
+            p[1].AsString() == b[1].AsString()) {
+          want.emplace(p[2].AsInt64(), b[2].AsInt64());
+        }
+      }
+    }
+    EXPECT_EQ(r.rows, want);
   }
 }
 

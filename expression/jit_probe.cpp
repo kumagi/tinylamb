@@ -318,7 +318,7 @@ static_assert(std::is_standard_layout_v<HtTupleU128Desc> &&
                   sizeof(HtTupleHotCommon) + 5 * sizeof(uint64_t));
 // `kTupleU128` tables always carry exactly 2 inline key words.
 constexpr uint32_t kTupleU128Stride = JitHtProbeStage::TupleRecordStride(2U);
-static_assert(kTupleU128Stride == 32U);
+static_assert(kTupleU128Stride == 24U);
 static_assert(JitHtProbeStage::kTupleRecNextOff == 0U &&
               JitHtProbeStage::kTupleRecSaltOff == 4U &&
               JitHtProbeStage::kTupleRecKeyOff == 8U);
@@ -2074,25 +2074,29 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
           return;
         }
         // Rows reaching pass C passed pass A's dictionary range and miss
-        // checks, so codes remap to valid build codes here.
+        // checks, so codes remap to valid build codes here. Inline 8 B keys
+        // are packed densely in key order, tracked by `in_idx`.
         const SsaValueId kcols = c_cols;
-        auto el =
-            b.BeginLoop(SsaRegionKind::kLoopVec, "htc.eh", c_zero, nk,
-                        std::array{b.ConstBool(true)}, 1, 0, 0, true, true);
+        auto el = b.BeginLoop(SsaRegionKind::kLoopVec, "htc.eh", c_zero, nk,
+                              std::array{b.ConstBool(true), c_zero}, 1, 0, 0,
+                              true, true);
+        const SsaValueId in_idx = el.carried[1];
         const SsaValueId cp = b.Gep(kcols, el.iv, sizeof(CCol));
         const SsaValueId cb =
             b.ZExt(b.Load(b.Gep(cp, b.ConstI64(offsetof(CCol, code_bytes)), 1),
                           SsaType::U8(), 1),
                    SsaType::I64());
+        const SsaValueId is_i64 = b.ICmp(SsaCmpPred::kEq, cb, b.ConstI64(8));
         const SsaValueId kdata =
             b.Load(b.Gep(cp, b.ConstI64(offsetof(CCol, data)), 1),
                    SsaType::Ptr(a_in), 8);
-        auto ih_cg =
-            b.BeginIf("htc.cg", b.ICmp(SsaCmpPred::kEq, cb, b.ConstI64(8)),
-                      std::array{SsaType::I64(), SsaType::I64()});
+        auto ih_cg = b.BeginIf(
+            "htc.cg", is_i64,
+            std::array{SsaType::I64(), SsaType::I64(), SsaType::I64()});
         b.BeginElse(ih_cg,
                     std::array{b.LoadAt(kdata, pr, SsaType::I64(), 8),
-                               b.LoadAt(rkeys, el.iv, SsaType::I64(), 8)});
+                               b.LoadAt(rkeys, in_idx, SsaType::I64(), 8),
+                               b.Add(in_idx, c_one, SsaCheckMode::kNuw)});
         auto ih_d1 = b.BeginIf("htc.d1", b.ICmp(SsaCmpPred::kEq, cb, c_one),
                                std::array{SsaType::I64()});
         b.BeginElse(ih_d1,
@@ -2123,10 +2127,10 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
         const SsaValueId bcv = b.ZExt(
             b.LoadAt(bc, b.ZExt(cur32, SsaType::I64()), SsaType::U32(), 4),
             SsaType::I64());
-        const auto pg = b.EndIf(ih_cg, std::array{bcode, bcv});
+        const auto pg = b.EndIf(ih_cg, std::array{bcode, bcv, in_idx});
         b.BreakIf(b.ICmp(SsaCmpPred::kNe, pg[0], pg[1]),
-                  std::array{b.ConstBool(false)});
-        const auto eq_ok = b.EndLoop(el, std::array{b.ConstBool(true)});
+                  std::array{b.ConstBool(false), pg[2]});
+        const auto eq_ok = b.EndLoop(el, std::array{b.ConstBool(true), pg[2]});
         b.BreakIf(eq_ok[0], std::array{cur32, cur32, nxt32});
       });
   pc.prelude = emit_prelude;
@@ -2407,11 +2411,14 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSpecSsa(
     return std::nullopt;
   }
   const bool is_pair = spec.mode == M::kInner || spec.mode == M::kProbeOuter;
+  uint32_t inline_key_words = 0U;
   for (uint32_t k = 0; k < spec.num_keys; ++k) {
     const uint8_t cb = spec.keys[k].code_bytes;
     if (cb != 1U && cb != 2U && cb != 4U && cb != 8U) return std::nullopt;
+    if (cb == 8U) ++inline_key_words;
   }
-  const uint32_t stride_c = JitHtProbeStage::TupleRecordStride(spec.num_keys);
+  const uint32_t stride_c =
+      JitHtProbeStage::TupleRecordStride(inline_key_words);
 
   LambSsaBuilder b(std::string(fn_name), SsaType::I64(), "tinylamb.ht_probe");
   const uint8_t a_desc = b.AddAliasDomain("desc", /*readonly=*/true);
@@ -2613,6 +2620,7 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSpecSsa(
             b.ConstI64(static_cast<int64_t>(JitHtProbeStage::kTupleRecKeyOff)),
             1);
         vector<LambSsaBuilder::IfHandle> eq_ifs;
+        uint32_t in_slot = 0U;
         for (uint32_t k = 0; k < spec.num_keys; ++k) {
           const CompositeKeySpec& ks = spec.keys[k];
           const SsaValueId kdata = col_ptr(k, offsetof(CCol, data));
@@ -2620,7 +2628,7 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSpecSsa(
           SsaValueId gv = c_zero;
           if (ks.code_bytes == 8U) {
             pv = b.LoadAt(kdata, pr, SsaType::I64(), 8);
-            gv = b.LoadAt(rkeys, b.ConstI64(k), SsaType::I64(), 8);
+            gv = b.LoadAt(rkeys, b.ConstI64(in_slot++), SsaType::I64(), 8);
           } else {
             pv = load_code(ks, kdata, pr);
             if (ks.has_remap) {
@@ -3169,14 +3177,13 @@ std::pair<HtTupleHotCommon, HtTupleColdCtx> MakeTupleDescPair(
       {U64(mode), out_probe, out_build, out_cont_probe, out_cont_next, ccnt}};
 }
 
-// A table is well-formed for a `num_keys`-key probe iff its records carry
-// exactly `num_keys` inline key words. `slab` may be null only for a table
-// without records (every directory slot empty); it is never dereferenced
-// then.
+// A table is well-formed for a probe iff its records carry exactly `key_words`
+// packed inline key words. `slab` may be null only for a table without records
+// (every directory slot empty); it is never dereferenced then.
 bool TupleTableMatches(const JitHtProbeStage::TupleTable& t,
-                       uint32_t num_keys) noexcept {
-  return t.dir != nullptr && t.key_words == num_keys &&
-         t.stride == JitHtProbeStage::TupleRecordStride(num_keys);
+                       uint32_t key_words) noexcept {
+  return t.dir != nullptr && t.key_words == key_words &&
+         t.stride == JitHtProbeStage::TupleRecordStride(key_words);
 }
 
 // Inline key word `k` of a K18a tuple record.
@@ -3732,11 +3739,13 @@ size_t JitHtProbeStage::ProbeTupleComposite(
     size_t* out_cont_count) const noexcept {
   SetOpt(out_cont_count, size_t{0});
   if (count == 0 || num_keys == 0 || num_keys > kMaxCompositeKeys) return 0;
-  if (!TupleTableMatches(table, num_keys)) return SIZE_MAX;
+  uint32_t inline_key_words = 0U;
   for (uint32_t k = 0; k < num_keys; ++k) {
     const uint8_t cb = key_cols[k].code_bytes;
     if (cb != 1 && cb != 2 && cb != 4 && cb != 8) return SIZE_MAX;
+    if (cb == 8) ++inline_key_words;
   }
+  if (!TupleTableMatches(table, inline_key_words)) return SIZE_MAX;
   array<uint64_t, kMaxCompositeKeys> scratch{};
   uint64_t ccnt = 0;
   const auto [c, cold] =
@@ -3810,10 +3819,11 @@ size_t JitHtProbeStage::ProbeTupleComposite(
         return is_miss ? CompositeKeyStatus::kMiss : CompositeKeyStatus::kOk;
       },
       [&](uint32_t e, const uint8_t* rec) noexcept {
+        uint32_t in_slot = 0U;
         for (uint32_t k = 0; k < num_keys; ++k) {
           const CompositeKeyCol& col = key_cols[k];
-          const uint64_t bv =
-              col.code_bytes == 8 ? TupleRecKey(rec, k) : col.build_codes[e];
+          const uint64_t bv = col.code_bytes == 8 ? TupleRecKey(rec, in_slot++)
+                                                  : col.build_codes[e];
           if (bv != scratch[k]) return false;
         }
         return true;
