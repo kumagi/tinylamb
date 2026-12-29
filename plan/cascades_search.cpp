@@ -3249,6 +3249,31 @@ bool AccumulateLogicalProperties(
         }
         push_ec(std::move(ec));
       }
+      for (const TypedEquivalenceClass& tec : cp.typed_equivalence_classes) {
+        TypedEquivalenceClass mtec;
+        mtec.type = tec.type;
+        mtec.is_unsigned = tec.is_unsigned;
+        mtec.collation = tec.collation;
+        mtec.numeric_scale = tec.numeric_scale;
+        for (const auto& c : cols) {
+          if (!safe_passthrough_col(c)) {
+            continue;
+          }
+          const bool in_tec =
+              rg::any_of(tec.columns, [&](const std::string& m) {
+                return MatchPropCol(m, c.first, cp.single_relation);
+              });
+          if (!in_tec || Has(mtec.columns, c.second)) {
+            continue;
+          }
+          mtec.columns.push_back(c.second);
+          if (const auto cid = resolve_col_id(c.second);
+              cid && !Has(mtec.column_ids, *cid)) {
+            mtec.column_ids.push_back(*cid);
+          }
+        }
+        push_typed_ec(mtec);
+      }
     } else if (op == LO::kAggregation) {
       // Note: LogicalExpression::grouping_sets is the flat list of GROUP BY
       // keys for a single grouping set (multi-set GROUPING SETS/ROLLUP/CUBE

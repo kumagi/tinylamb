@@ -15019,4 +15019,94 @@ TEST(CascadesTest, SolveJoinOrderAlignsFloorBudgetHybridProjAndAutoDop) {
                  std::min(cap8, size_t{2})));
 }
 
+TEST(CascadesTest, ProjectionRemapsTypedEquivalenceClasses) {
+  const Schema lsc(
+      "l", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+            Column("drop_me", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("rk", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const auto l_id = m.ResolveColumnId(ColumnName("l", "id"));
+  const auto l_a = m.ResolveColumnId(ColumnName("l", "a"));
+  const auto l_drop = m.ResolveColumnId(ColumnName("l", "drop_me"));
+  const auto r_rk = m.ResolveColumnId(ColumnName("r", "rk"));
+  ASSERT_TRUE(l_id && l_a && l_drop && r_rk);
+
+  LogicalProperties child_props;
+  child_props.single_relation = false;
+  child_props.equivalence_classes = {{"l.id", "l.a", "l.drop_me", "r.rk"}};
+  child_props.typed_equivalence_classes = {
+      TypedEquivalenceClass{.column_ids = {*l_id, *l_a, *l_drop, *r_rk},
+                            .columns = {"l.a", "l.drop_me", "l.id", "r.rk"},
+                            .type = ValueType::kInt64}};
+  const std::vector<std::string> lr_rels{"l", "r"};
+  const LogicalChildView c0{.props = &child_props, .relations = &lr_rels};
+
+  // Preserves passthrough members (with ColumnIds), drops l.drop_me and
+  // excludes computed expressions.
+  const LogicalProperties kept = DeriveNodeLogicalProperties(
+      m, lr_rels, Expression{},
+      LogicalExpression{
+          .operation = LogicalOperator::kProjection,
+          .children = {gl},
+          .target_list = {
+              NamedExpression("l.id", ColumnValueExp(ColumnName("l", "id"))),
+              NamedExpression("r.rk", ColumnValueExp(ColumnName("r", "rk"))),
+              NamedExpression(
+                  "expr_out",
+                  BinaryExpressionExp(ColumnValueExp(ColumnName("l", "a")),
+                                      BinaryOperation::kAdd,
+                                      ConstantValueExp(Value(int64_t{1}))))}},
+      {c0});
+  ASSERT_EQ(kept.typed_equivalence_classes.size(), 1U);
+  EXPECT_EQ(kept.typed_equivalence_classes[0].columns,
+            (std::vector<std::string>{"l.id", "r.rk"}));
+  EXPECT_EQ(kept.typed_equivalence_classes[0].column_ids,
+            (std::vector<plan_ir::ColumnId>{*l_id, *r_rk}));
+
+  // Aliased projections keep non-shadowing alias names without leaking raw
+  // ColumnIds under a renamed output.
+  const LogicalProperties aliased = DeriveNodeLogicalProperties(
+      m, lr_rels, Expression{},
+      LogicalExpression{
+          .operation = LogicalOperator::kProjection,
+          .children = {gl},
+          .target_list = {
+              NamedExpression("lid_alias",
+                              ColumnValueExp(ColumnName("l", "id"))),
+              NamedExpression("rrk_alias",
+                              ColumnValueExp(ColumnName("r", "rk")))}},
+      {c0});
+  ASSERT_EQ(aliased.typed_equivalence_classes.size(), 1U);
+  EXPECT_EQ(aliased.typed_equivalence_classes[0].columns,
+            (std::vector<std::string>{"lid_alias", "rrk_alias"}));
+  EXPECT_TRUE(aliased.typed_equivalence_classes[0].column_ids.empty());
+
+  // Duplicate output aliases fail closed.
+  const LogicalProperties dup_alias = DeriveNodeLogicalProperties(
+      m, lr_rels, Expression{},
+      LogicalExpression{
+          .operation = LogicalOperator::kProjection,
+          .children = {gl},
+          .target_list = {
+              NamedExpression("dup_x", ColumnValueExp(ColumnName("l", "id"))),
+              NamedExpression("dup_x", ColumnValueExp(ColumnName("r", "rk")))}},
+      {c0});
+  EXPECT_TRUE(dup_alias.typed_equivalence_classes.empty());
+
+  // Keeping fewer than 2 members drops the class.
+  const LogicalProperties single_kept = DeriveNodeLogicalProperties(
+      m, lr_rels, Expression{},
+      LogicalExpression{.operation = LogicalOperator::kProjection,
+                        .children = {gl},
+                        .target_list = {NamedExpression(
+                            "l.id", ColumnValueExp(ColumnName("l", "id")))}},
+      {c0});
+  EXPECT_TRUE(single_kept.typed_equivalence_classes.empty());
+}
+
 }  // namespace tinylamb::cascades
