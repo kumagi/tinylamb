@@ -4318,6 +4318,178 @@ TEST(DecorrelateTest, SemiAntiLimitSqlPreservesLimitAndAvoidsSpuriousThrow) {
                        "AND EXISTS (SELECT 1 / b.v FROM b "
                        "WHERE b.k = a.k ORDER BY b.k LIMIT 1)"),
             "");
+  EXPECT_EQ(query_rows("SELECT a.k FROM a WHERE a.k IS NULL "
+                       "AND a.x IN (SELECT 1 / b.v FROM b "
+                       "WHERE b.k = a.k ORDER BY b.v LIMIT 1)"),
+            "");
+}
+
+TEST(DecorrelateTest, LimitOrTopNRejectsThrowingPredAndOpaqueInnerOps) {
+  cascades::Memo memo = MakeMultiTableMemo();
+
+  auto find_tag = [](auto& self, const LogicalNode& n,
+                     const char* tag) -> const LogicalNode* {
+    if (n.tag_hint == tag) {
+      return &n;
+    }
+    for (const auto& k : n.kids) {
+      if (k != nullptr) {
+        if (const LogicalNode* hit = self(self, *k, tag)) {
+          return hit;
+        }
+      }
+    }
+    return nullptr;
+  };
+  auto mk_limit_tree = [&](std::unique_ptr<LogicalNode> base, JoinKind kind,
+                           Expression apply_pred = nullptr) {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("b", "k", "a", "k")},
+        std::move(base));
+    auto sort = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSort,
+           .target_list = {
+               NamedExpression("ord", ColumnValueExp(ColumnName("b", "v")))},
+           .sort_ascending = {true}},
+        std::move(sel));
+    auto lim = MakeUnaryLogicalNode(LE{.operation = LO::kLimit,
+                                       .limit_count = size_t{1},
+                                       .limit_offset = 0},
+                                    std::move(sort));
+    return LogicalTree{.root = MakeApply(MakeScan("a"), std::move(lim),
+                                         static_cast<uint8_t>(kind),
+                                         std::move(apply_pred))};
+  };
+
+  // Throwing / volatile / subquery / parameter residual predicates on kApply
+  // must not be folded into TryDecorrelateLimitOrTopN's ranking-window join.
+  const Expression div_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                          ColumnValueExp(ColumnName("b", "v"))),
+      BO::kEquals, ColumnValueExp(ColumnName("a", "v")));
+  const Expression vol_pred =
+      BinaryExpressionExp(FunctionCallExp("RAND", {}), BO::kEquals,
+                          ColumnValueExp(ColumnName("a", "v")));
+  const Expression query_pred = QueryExpressionExp(
+      std::make_shared<SelectStatement>(), ColumnValueExp(ColumnName("a", "v")),
+      /*exists=*/true, /*negated=*/false);
+  const Expression param_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("b", "v")), BO::kEquals,
+      std::make_shared<ParameterSlot>(0, Value(int64_t{1})));
+
+  for (const Expression& bad_pred :
+       {div_pred, vol_pred, query_pred, param_pred}) {
+    for (const JoinKind kind : {JoinKind::kSemi, JoinKind::kAnti,
+                                JoinKind::kLeftOuter, JoinKind::kSingle}) {
+      LogicalTree tree = mk_limit_tree(MakeScan("b"), kind, bad_pred);
+
+      const size_t rewrites = DecorrelateTree(tree.root, &memo);
+
+      EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+      EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_local"), nullptr);
+      if (rewrites > 0) {
+        ASSERT_NE(find_tag(find_tag, *tree.root, "djoin_limit_win"), nullptr);
+        const LogicalNode* rejoin =
+            find_tag(find_tag, *tree.root, "djoin_rejoin");
+        ASSERT_NE(rejoin, nullptr);
+        ASSERT_TRUE(rejoin->expr.predicate.has_value());
+      } else {
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      }
+    }
+  }
+
+  // SubtreeCannotThrow must conservatively reject kUnnest, kRecursiveCte, and
+  // kVectorSearch (and any node carrying vector_search metadata).
+  {
+    auto unnest = MakeUnaryLogicalNode(
+        LE{.operation = LO::kUnnest,
+           .predicate = ColumnValueExp(ColumnName("b", "v")),
+           .unnest_alias = "u"},
+        MakeScan("b"));
+    LogicalTree tree = mk_limit_tree(std::move(unnest), JoinKind::kSingle);
+
+    const size_t rewrites = DecorrelateTree(tree.root, &memo);
+
+    EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+    EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_local"), nullptr);
+    if (rewrites > 0) {
+      ASSERT_NE(find_tag(find_tag, *tree.root, "djoin_limit_win"), nullptr);
+      ASSERT_NE(find_tag(find_tag, *tree.root, "djoin_sel_join"), nullptr);
+    } else {
+      EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+    }
+  }
+  {
+    std::vector<std::unique_ptr<LogicalNode>> rkids;
+    rkids.push_back(MakeScan("b"));
+    rkids.push_back(MakeScan("b"));
+    auto rcte = MakeLogicalNode(LE{.operation = LO::kRecursiveCte},
+                                std::move(rkids), {"b"});
+    LogicalTree tree = mk_limit_tree(std::move(rcte), JoinKind::kSingle);
+
+    EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+
+    EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+    EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+  }
+  auto make_vsearch = [&](Expression pushed_where) {
+    auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>();
+    spec->table = "b";
+    spec->pushed_where = std::move(pushed_where);
+    return MakeLogicalNode(LE{.operation = LO::kVectorSearch,
+                              .table = "b",
+                              .vector_search = std::move(spec)},
+                           {}, {"b"});
+  };
+  {
+    LogicalTree tree = mk_limit_tree(make_vsearch(nullptr), JoinKind::kSingle);
+
+    EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+
+    EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+    EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+  }
+  {
+    LogicalTree tree = mk_limit_tree(
+        make_vsearch(std::make_shared<ParameterSlot>(0, Value(int64_t{1}))),
+        JoinKind::kSingle);
+
+    EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+
+    EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+    EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+  }
+
+  // SubtreeHasVolatileOrSample must inspect VectorSearchLogicalSpec::
+  // pushed_where (exercised via TryDecorrelateProjectionOverSelection).
+  auto mk_proj_sel_vsearch = [&](Expression pushed_where) {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("b", "k", "a", "k")},
+        make_vsearch(std::move(pushed_where)));
+    auto proj = MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("k", ColumnValueExp(ColumnName("b", "k")))}},
+        std::move(sel));
+    return LogicalTree{.root =
+                           MakeApply(MakeScan("a"), std::move(proj),
+                                     static_cast<uint8_t>(JoinKind::kSemi))};
+  };
+  {
+    LogicalTree clean = mk_proj_sel_vsearch(nullptr);
+
+    EXPECT_EQ(DecorrelateTree(clean.root, &memo), 1U);
+
+    EXPECT_FALSE(ContainsOp(*clean.root, LO::kApply));
+  }
+  {
+    LogicalTree volatile_vs = mk_proj_sel_vsearch(FunctionCallExp("RAND", {}));
+
+    EXPECT_EQ(DecorrelateTree(volatile_vs.root, &memo), 0U);
+
+    EXPECT_TRUE(ContainsOp(*volatile_vs.root, LO::kApply));
+  }
 }
 
 }  // namespace

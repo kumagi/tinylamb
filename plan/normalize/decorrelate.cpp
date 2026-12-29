@@ -380,7 +380,8 @@ bool SubtreeHasVolatileOrSample(
       (e.predicate && ExprHasVolatile(*e.predicate)) ||
       (e.demand_guard && ExprHasVolatile(*e.demand_guard)) ||
       ExprHasVolatile(e.sample_size) ||
-      (e.sample_seed && ExprHasVolatile(*e.sample_seed))) {
+      (e.sample_seed && ExprHasVolatile(*e.sample_seed)) ||
+      (e.vector_search && ExprHasVolatile(e.vector_search->pushed_where))) {
     return true;
   }
   if (rg::any_of(e.target_list, [](const NamedExpression& ne) {
@@ -421,7 +422,10 @@ bool SubtreeHasQueryOrParam(
   const LE& e = node.expr;
   if (ExprHasQueryOrParam(node.scan_filter) ||
       (e.predicate && ExprHasQueryOrParam(*e.predicate)) ||
-      (e.demand_guard && ExprHasQueryOrParam(*e.demand_guard))) {
+      (e.demand_guard && ExprHasQueryOrParam(*e.demand_guard)) ||
+      ExprHasQueryOrParam(e.sample_size) ||
+      (e.sample_seed && ExprHasQueryOrParam(*e.sample_seed)) ||
+      (e.vector_search && ExprHasQueryOrParam(e.vector_search->pushed_where))) {
     return true;
   }
   if (rg::any_of(e.target_list, [](const NamedExpression& ne) {
@@ -445,7 +449,9 @@ bool SubtreeCannotThrow(const LogicalNode& node,  // NOLINT(misc-no-recursion)
   if (node.sample_barrier || e.operation == LO::kSample ||
       e.operation == LO::kDerivedPlan || e.derived_plan != nullptr ||
       e.operation == LO::kCteAnchor || e.operation == LO::kCteProducer ||
-      e.operation == LO::kCteConsumer || e.operation == LO::kApply ||
+      e.operation == LO::kCteConsumer || e.operation == LO::kUnnest ||
+      e.operation == LO::kRecursiveCte || e.operation == LO::kVectorSearch ||
+      e.vector_search != nullptr || e.operation == LO::kApply ||
       (e.operation == LO::kJoin &&
        e.join_type == static_cast<uint8_t>(JoinKind::kSingle)) ||
       e.relational_statement != nullptr) {
@@ -2889,7 +2895,9 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   // WITH TIES + OFFSET > 0 cannot be expressed with RANK() alone (e.g.
   // [1,1,2] LIMIT 1 OFFSET 1 WITH TIES has RANK [1,1,3]).
   if (!CanRewriteLimitViaRankingWindow(limit_count, limit_offset, with_ties,
-                                       !order_terms.empty())) {
+                                       !order_terms.empty()) ||
+      (rd::HasPred(node->expr) &&
+       !ExprCannotThrow(ctx_memo, *node->expr.predicate))) {
     return false;
   }
   const bool exposes_rhs = kind == JoinKind::kInner ||
