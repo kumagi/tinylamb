@@ -14754,5 +14754,161 @@ TEST(PipelineP3aTest, S2P01DenseOnePassWithDispatchParity) {
       2, exp2, "ng=2");
 }
 
+TEST(PipelineP3aTest, S2P13S2P23NarrowIntDispatchAndZeroOnFalseScratch) {
+  const Schema in_schema(
+      "in", {Column("g", ValueType::kInt64), Column("d", ValueType::kInt64),
+             Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("g", ValueType::kInt64), Column("s10", ValueType::kInt64),
+       Column("s11", ValueType::kInt64), Column("s12", ValueType::kInt64),
+       Column("s13", ValueType::kInt64)});
+  auto make_arm = [](int64_t k) {
+    return AggregateExpressionExp(
+        AggregationType::kSum,
+        CaseExpressionExp(
+            {{BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(k))),
+              ColumnValueExp("v")}},
+            ConstantValueExp(Value(int64_t{0}))));
+  };
+  const std::vector<Expression> aggs{make_arm(10), make_arm(11), make_arm(12),
+                                     make_arm(13)};
+  std::vector<LambProjectionStage::Item> child_items;
+  for (size_t i = 0; i < aggs.size(); ++i) {
+    const auto* agg = static_cast<const AggregateExpression*>(aggs[i].get());
+    const auto item = LambProjectionStage::Match(i, agg->Child(), in_schema);
+    ASSERT_TRUE(item.has_value());
+    child_items.push_back(*item);
+  }
+
+  struct RowSpec {
+    int64_t g;
+    std::optional<int64_t> d;
+    std::optional<int64_t> v;
+  };
+  constexpr uint32_t kN = 128;
+  std::vector<RowSpec> tile1_rows;
+  std::vector<RowSpec> tile2_rows;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const int64_t g = i % 8;
+    const std::optional<int64_t> d =
+        (i % 19 == 0) ? std::nullopt
+                      : std::optional<int64_t>(10 + (i % 5));  // 14 unmatched
+    const std::optional<int64_t> v =
+        (i % 13 == 0) ? std::nullopt : std::optional<int64_t>(i + 1);
+    tile1_rows.push_back({g, d, v});
+  }
+  for (uint32_t i = 0; i < kN; ++i) {
+    const int64_t g = 4 + (i % 8);
+    const std::optional<int64_t> d =
+        (i % 17 == 0)
+            ? std::nullopt
+            : std::optional<int64_t>((i % 6 == 5) ? -5 : 10 + (i % 4));
+    const std::optional<int64_t> v =
+        (i % 11 == 0) ? std::nullopt : std::optional<int64_t>(i * 2 + 3);
+    tile2_rows.push_back({g, d, v});
+  }
+  // Single-row group 12 matching d=10 with v=NULL: ELSE 0 never taken -> NULL.
+  tile2_rows.push_back({12, 10, std::nullopt});
+
+  std::map<int64_t, std::array<std::optional<int64_t>, 4>> expected;
+  auto accum_expected = [&](const std::vector<RowSpec>& specs) {
+    for (const auto& r : specs) {
+      auto& arr = expected[r.g];
+      for (int a = 0; a < 4; ++a) {
+        if (r.d.has_value() && *r.d == 10 + a) {
+          if (r.v.has_value()) {
+            arr[a] = arr[a].value_or(0) + *r.v;
+          }
+        } else {
+          arr[a] = arr[a].value_or(0);
+        }
+      }
+    }
+  };
+  accum_expected(tile1_rows);
+  accum_expected(tile2_rows);
+
+  auto make_narrow_tile =
+      [&]<typename NarrowT>(
+          const std::vector<RowSpec>& specs, PhysTypeKind kind,
+          TileArena& arena, std::vector<NarrowT>& disc_buf,
+          std::vector<uint64_t>& disc_nulls, TileView* out_tile) -> Status {
+    const size_t n = specs.size();
+    DataChunk chunk(in_schema, n);
+    disc_buf.resize(n);
+    disc_nulls.assign((n + 63) / 64, 0);
+    size_t null_count = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const Value dv = specs[i].d.has_value() ? Value(*specs[i].d) : Value();
+      const Value vv = specs[i].v.has_value() ? Value(*specs[i].v) : Value();
+      chunk.Append(Row({Value(specs[i].g), dv, vv}));
+      if (specs[i].d.has_value()) {
+        disc_buf[i] = static_cast<NarrowT>(*specs[i].d);
+      } else {
+        disc_buf[i] = 0;
+        disc_nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+        ++null_count;
+      }
+    }
+    RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, out_tile));
+    TileColumnView dcol;
+    dcol.data = disc_buf.data();
+    dcol.null_bm = null_count > 0 ? disc_nulls.data() : nullptr;
+    dcol.phys_rows = static_cast<uint32_t>(n);
+    dcol.null_count = static_cast<uint32_t>(null_count);
+    dcol.logical_type = ValueType::kInt64;
+    dcol.phys_type = PhysType{.kind = kind};
+    dcol.encoding = TileEncoding::kFlat;
+    dcol.repr = ReprFacts{.alignment = alignof(NarrowT)};
+    out_tile->SetColumns(static_cast<uint32_t>(n),
+                         {out_tile->Col(0), dcol, out_tile->Col(2)});
+    return out_tile->Valid() ? Status::kSuccess : Status::kCorrupt;
+  };
+
+  PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+  OocGroupAggSink sink(in_schema, {ColumnValueExp("g")}, aggs, out_schema);
+  sink.BindReduction({}, {}, nullptr, child_items);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  TileArena a1;
+  TileArena a2;
+  std::vector<int32_t> d32;
+  std::vector<int16_t> d16;
+  std::vector<uint64_t> n1;
+  std::vector<uint64_t> n2;
+  TileView t1;
+  TileView t2;
+  ASSERT_SUCCESS(
+      make_narrow_tile(tile1_rows, PhysTypeKind::kI32, a1, d32, n1, &t1));
+  ASSERT_SUCCESS(
+      make_narrow_tile(tile2_rows, PhysTypeKind::kI16, a2, d16, n2, &t2));
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, t1));
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, t2));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  std::ostringstream explain;
+  sink.DumpExplain(explain, 0);
+  EXPECT_NE(explain.str().find("cond_agg_batches="), std::string::npos)
+      << explain.str();
+  ASSERT_SUCCESS(src->Open(&ctx));
+  std::map<int64_t, std::array<std::optional<int64_t>, 4>> got;
+  for (;;) {
+    DataChunk out;
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out));
+    if (!more) break;
+    for (size_t i = 0; i < out.Size(); ++i) {
+      const Row r = out.RowAt(i);
+      std::array<std::optional<int64_t>, 4> arr{};
+      for (int a = 0; a < 4; ++a) {
+        if (!r[1 + a].IsNull()) arr[a] = r[1 + a].AsInt64();
+      }
+      got[r[0].AsInt64()] = arr;
+    }
+  }
+  EXPECT_EQ(got, expected);
+}
+
 }  // namespace
 }  // namespace tinylamb
