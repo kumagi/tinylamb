@@ -9691,6 +9691,14 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           if (f.has_child_res) {
             f.has_child_res = false;
             f.any_cycle |= f.last_child_res.hit_cycle;
+            if (f.last_child_res.pruned) {
+              f.any_pruned = true;
+              const double clb = std::isfinite(f.last_child_res.pruned_lb)
+                                     ? f.last_child_res.pruned_lb
+                                     : std::min(f.ub, f.best_score);
+              f.min_pruned_lb = std::min(f.min_pruned_lb, clb);
+              f.min_skipped_lb = std::min(f.min_skipped_lb, clb);
+            }
             const size_t k = f.enforcer_prefix_lens[f.enforcer_prefix_idx - 1];
             if (f.last_child_res.best && f.last_child_res.best->plan) {
               PP pfx_props = f.props;
@@ -9720,10 +9728,13 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             PP pfx_props = f.props;
             TrimOrderProps(pfx_props, k);
             pfx_props.ordering_required = false;
+            const double cur = std::min(f.ub, f.best_score);
+            const double pfx_ub =
+                (branch_and_bound_active_ && std::isfinite(cur)) ? cur : kInf;
             const GroupId g = f.g;
             f.has_child_res = false;
             push_child_opt(cur_idx, TaskKind::kOptimizeGroup, g,
-                           std::move(pfx_props), kInf);
+                           std::move(pfx_props), pfx_ub);
             break;
           }
           f.stage = Stage::kFinalize;

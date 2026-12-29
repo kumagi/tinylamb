@@ -3,6 +3,7 @@
 #define TINYLAMB_PLAN_CASCADES_HPP
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -431,9 +432,17 @@ class Memo {
   [[nodiscard]] size_t PatternMatchTruncations() const noexcept {
     return pattern_match_truncations_;
   }
+  static constexpr size_t kMaxTrackedRules = 128;
+
   void MarkRuleApplied(GroupId group, size_t expr_index,
                        size_t rule_index) noexcept {
-    if (rule_index >= 128 || group >= groups_.size()) {
+    static_assert(
+        std::tuple_size_v<decltype(LogicalExpression::applied_rules_mask)> *
+            64 ==
+        kMaxTrackedRules);
+    assert(rule_index < kMaxTrackedRules &&
+           "applied_rules_mask supports at most 128 rules");
+    if (rule_index >= kMaxTrackedRules || group >= groups_.size()) {
       return;
     }
     group = FindGroup(group);
@@ -448,7 +457,9 @@ class Memo {
   }
   [[nodiscard]] bool IsRuleApplied(GroupId group, size_t expr_index,
                                    size_t rule_index) const noexcept {
-    if (rule_index >= 128 || group >= groups_.size()) {
+    assert(rule_index < kMaxTrackedRules &&
+           "applied_rules_mask supports at most 128 rules");
+    if (rule_index >= kMaxTrackedRules || group >= groups_.size()) {
       return false;
     }
     group = FindGroup(group);
