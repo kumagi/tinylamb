@@ -33887,14 +33887,17 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
   std::vector<uint8_t> fl_packed(fastlanes::TileByteSize(5));
   fastlanes::PackTile1024U64(fl_deltas.data(), 5, fl_packed.data());
 
-  // Make inactive rows trigger div-by-zero if evaluated without active_mask.
+  // Make inactive rows trigger signed-overflow trap (INT64_MAX + 1) if
+  // evaluated without active_mask, without emitting idiv/udiv.
   std::vector<uint64_t> partial_mask(kWords, 0);
   for (size_t i = 0; i < kRows; ++i) {
     if (i == 0 || i == 63 || i == 64 || i == 127 || i == 128 || i == 258 ||
         (i % 3 != 0 && i % 5 != 0)) {
       partial_mask[i >> 6U] |= uint64_t{1} << (i & 63U);
     } else {
-      flat_div[i] = 0;
+      flat_v[i] = 1;
+      flat_div[i] = std::numeric_limits<int64_t>::max();
+      flat_nulls[i >> 6U] &= ~(uint64_t{1} << (i & 63U));
     }
   }
   const std::vector<uint64_t> empty_mask(kWords, 0);
@@ -33951,7 +33954,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
     dense_words[off >> 6U] |= uint64_t{1} << (off & 63U);
   }
 
-  // Filter: (c0 / c1 >= -5) AND (c2 = 7)
+  // Filter: (c0 + c1 >= 0) AND (c2 = 7)
   LambScalar flt;
   auto push = [&](LambScalar::Inst ins) {
     const auto id = static_cast<uint32_t>(flt.code.size());
@@ -33967,9 +33970,9 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
     return push({K::kImm, w, 0, BO::kAdd, ValueType::kInt64});
   };
   const uint32_t q0 =
-      push({K::kBinary, i_c0, i_c1, BO::kModulo, ValueType::kInt64});
-  const uint32_t p0 = push(
-      {K::kBinary, q0, imm(-5), BO::kGreaterThanEquals, ValueType::kInt64});
+      push({K::kBinary, i_c0, i_c1, BO::kAdd, ValueType::kInt64});
+  const uint32_t p0 =
+      push({K::kBinary, q0, imm(0), BO::kGreaterThanEquals, ValueType::kInt64});
   const uint32_t p1 =
       push({K::kBinary, i_c2, imm(7), BO::kEquals, ValueType::kInt64});
   (void)push({K::kBinary, p0, p1, BO::kAnd, ValueType::kInt64});
@@ -34052,7 +34055,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
     const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier_str);
 
     // 1. active_mask only (partial/empty/full, dense + sel). Inactive rows hold
-    //    divisor 0, proving they are never evaluated.
+    //    INT64_MAX + 1, proving they are never evaluated.
     {
       const std::vector<StageProgram::EncodedReadSpec> m_specs(
           specs.begin(), specs.begin() + 3);
@@ -34060,9 +34063,9 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
           JitEncodedStage::Compile(flt, m_specs, /*is_filter=*/true, nullptr,
                                    {}, /*has_active_mask=*/true);
       ASSERT_TRUE(stg.has_value());
-      const auto cols_div0 = make_cols(flat_div);
+      const auto cols_ovf = make_cols(flat_div);
       const auto cols_safe = make_cols(safe_div);
-      const std::span<const EncodedColRuntime> m_div0(cols_div0.data(), 3);
+      const std::span<const EncodedColRuntime> m_ovf(cols_ovf.data(), 3);
       const std::span<const EncodedColRuntime> m_safe(cols_safe.data(), 3);
       for (const auto& [name, bm, use_safe, use_sel] :
            std::vector<std::tuple<const char*, const uint64_t*, bool, bool>>{
@@ -34075,7 +34078,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
         const uint32_t* sp = use_sel ? sel.data() : nullptr;
         std::vector<uint32_t> got(cnt), want;
         size_t out_n = 0;
-        ASSERT_TRUE(stg->Run(use_safe ? m_safe : m_div0, nullptr, sp, cnt,
+        ASSERT_TRUE(stg->Run(use_safe ? m_safe : m_ovf, nullptr, sp, cnt,
                              got.data(), nullptr, nullptr, &out_n, bm));
         got.resize(out_n);
         for (size_t i = 0; i < cnt; ++i) {
@@ -34083,8 +34086,8 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
           if (pr == kNullRowIndex || !bit_set(bm, pr)) continue;
           if (bit_set(flat_nulls.data(), pr)) continue;
           const int64_t d = use_safe ? safe_div[pr] : flat_div[pr];
-          ASSERT_NE(d, 0);
-          if (flat_v[pr] % d >= -5) want.push_back(static_cast<uint32_t>(i));
+          ASSERT_LT(d, 100);
+          if (flat_v[pr] + d >= 0) want.push_back(static_cast<uint32_t>(i));
         }
         EXPECT_EQ(got, want);
         if (std::string_view(name) == "empty") EXPECT_TRUE(got.empty());
@@ -34097,21 +34100,21 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
                             nullptr, nullptr, &out_n, nullptr));
     }
 
-    // 2. active_mask in projection mode (inactive rows emit 0/NULL, no div0).
+    // 2. active_mask in projection mode (inactive rows emit 0/NULL, no ovf).
     {
       LambScalar proj({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
                        {K::kInput, 1, 0, BO::kAdd, ValueType::kInt64},
-                       {K::kBinary, 0, 1, BO::kModulo, ValueType::kInt64}});
+                       {K::kBinary, 0, 1, BO::kAdd, ValueType::kInt64}});
       const std::vector<StageProgram::EncodedReadSpec> p_specs(
           specs.begin(), specs.begin() + 2);
       const auto stg = JitEncodedStage::Compile(
           proj, p_specs, /*is_filter=*/false, nullptr, {},
           /*has_active_mask=*/true);
       ASSERT_TRUE(stg.has_value());
-      const auto cols_div0 = make_cols(flat_div);
+      const auto cols_ovf = make_cols(flat_div);
       std::vector<uint64_t> vals(kRows, 123), nulls(kWords, 0);
       size_t out_n = 0;
-      ASSERT_TRUE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+      ASSERT_TRUE(stg->Run(std::span(cols_ovf.data(), 2), nullptr, nullptr,
                            kRows, nullptr, vals.data(), nulls.data(), &out_n,
                            partial_mask.data()));
       ASSERT_EQ(out_n, kRows);
@@ -34122,14 +34125,14 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
           EXPECT_EQ(vals[i], 0ULL) << "row=" << i;
         } else {
           EXPECT_FALSE(is_null) << "row=" << i;
-          EXPECT_EQ(static_cast<int64_t>(vals[i]), flat_v[i] % flat_div[i])
+          EXPECT_EQ(static_cast<int64_t>(vals[i]), flat_v[i] + flat_div[i])
               << "row=" << i;
         }
       }
-      EXPECT_FALSE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+      EXPECT_FALSE(stg->Run(std::span(cols_ovf.data(), 2), nullptr, nullptr,
                             kRows, nullptr, vals.data(), nullptr, &out_n,
                             partial_mask.data()));
-      EXPECT_FALSE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+      EXPECT_FALSE(stg->Run(std::span(cols_ovf.data(), 2), nullptr, nullptr,
                             kRows, nullptr, nullptr, nulls.data(), &out_n,
                             partial_mask.data()));
     }
@@ -34187,7 +34190,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
               if (with_mask && !bit_set(am, pr)) continue;
               if (bit_set(flat_nulls.data(), pr)) continue;
               const int64_t d = with_mask ? flat_div[pr] : safe_div[pr];
-              if (flat_v[pr] % d < -5) continue;
+              if (flat_v[pr] + d < 0) continue;
               bool pass = true;
               for (size_t r = 0; r < rf_specs.size() && pass; ++r) {
                 if (!ref_eval_rf(rf_specs[r], rts[r], pr)) {
@@ -34229,8 +34232,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
       size_t bad_row = kRows;
       for (size_t i = 0; i < kRows; ++i) {
         if (!bit_set(flat_nulls.data(), i) && !bit_set(dict_nulls.data(), i) &&
-            flat_v[i] % safe_div[i] >= -5 && flat_v[i] >= 0 &&
-            flat_v[i] <= 35) {
+            flat_v[i] + safe_div[i] >= 0 && flat_v[i] >= 0 && flat_v[i] <= 35) {
           bad_row = i;
           break;
         }
@@ -34273,18 +34275,35 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
           std::numeric_limits<int64_t>::min() + 100,
           std::numeric_limits<int64_t>::max(),
       };
-      const std::array<int64_t, 5> bnd_divs{1, 1, 1, 1, 1};
+      const std::array<int64_t, 5> bnd_divs{0, 0, 0, 0, 0};
       const uint64_t bnd_nulls = 0ULL;
       const std::array<EncodedColRuntime, 3> bnd_cols{{
           {.data = bnd_vals.data(), .null_bm = &bnd_nulls, .phys_rows = 5},
           {.data = bnd_divs.data(), .phys_rows = 5},
           {.param0 = 7, .phys_rows = 5},
       }};
+      LambScalar bnd_flt;
+      auto bpush = [&](LambScalar::Inst ins) {
+        const auto id = static_cast<uint32_t>(bnd_flt.code.size());
+        bnd_flt.code.push_back(ins);
+        return id;
+      };
+      const uint32_t bi_c0 =
+          bpush({K::kInput, 0, 0, BO::kAdd, ValueType::kInt64});
+      const uint32_t bi_c2 =
+          bpush({K::kInput, 2, 0, BO::kAdd, ValueType::kInt64});
+      const auto bimm_w = static_cast<uint32_t>(bnd_flt.imm_words.size());
+      bnd_flt.imm_words.push_back(7);
+      const uint32_t bi_7 =
+          bpush({K::kImm, bimm_w, 0, BO::kAdd, ValueType::kInt64});
+      (void)bpush({K::kBinary, bi_c2, bi_7, BO::kEquals, ValueType::kInt64});
+      (void)bi_c0;
+      bnd_flt.SyncSlotCounts();
       const std::array<uint64_t, 2> bnd_dense_words{uint64_t{1}, uint64_t{1}};
       const std::vector<StageProgram::EncodedRfSpec> bnd_dense_rf{
           {.col_idx = 0, .kind = RK::kDenseBits, .has_bounds = true}};
       const auto bnd_dense_stg = JitEncodedStage::Compile(
-          flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_dense_rf, false);
+          bnd_flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_dense_rf, false);
       ASSERT_TRUE(bnd_dense_stg.has_value());
       const EncodedRfRuntime bnd_dense_rt{
           .words = bnd_dense_words.data(),
@@ -34304,7 +34323,7 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
       const std::vector<StageProgram::EncodedRfSpec> bnd_mm_rf{
           {.col_idx = 0, .kind = RK::kMinMax, .has_bounds = true}};
       const auto bnd_mm_stg = JitEncodedStage::Compile(
-          flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_mm_rf, false);
+          bnd_flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_mm_rf, false);
       ASSERT_TRUE(bnd_mm_stg.has_value());
       const EncodedRfRuntime bnd_mm_min{
           .lo = std::numeric_limits<int64_t>::min(),

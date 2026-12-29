@@ -1153,9 +1153,11 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
     SsaValueId vals{kInvalidSsaValue};
     SsaValueId nulls{kInvalidSsaValue};
     SsaValueId active_mask{kInvalidSsaValue};
+    SsaValueId rfs{kInvalidSsaValue};
     vector<Column> col;
     vector<SsaValueId> lit;
     vector<uint8_t> needed;
+    vector<uint8_t> prog_needed;
     vector<uint32_t> order;
     vector<size_t> rle;
     bool is_dec_helper{false};
@@ -1282,13 +1284,19 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
           f.b.DescLoad(f.desc, offsetof(EncStageRunExtDesc, active_mask),
                        SsaType::Ptr(f.dom_in));
     }
+    if (!rf_specs.empty()) {
+      f.rfs = f.b.DescLoad(f.desc, offsetof(EncStageRunExtDesc, rfs),
+                           SsaType::Ptr(f.dom_in));
+    }
     f.order = std::move(order);
     f.col.resize(read_specs.size());
     f.needed.assign(read_specs.size(), 0);
+    f.prog_needed.assign(read_specs.size(), 0);
     f.lit.assign(program.num_frame_slots, kInvalidSsaValue);
     for (const uint32_t id : f.order) {
       const auto& inst = program.code[id];
-      if (inst.kind == LK::kInput && !f.needed[inst.lhs]) {
+      if (inst.kind == LK::kInput && !f.prog_needed[inst.lhs]) {
+        f.prog_needed[inst.lhs] = 1;
         f.needed[inst.lhs] = 1;
         if (read_specs[inst.lhs].kind == EK::kRle) f.rle.push_back(inst.lhs);
       } else if (inst.kind == LK::kFrameSlot &&
@@ -1296,6 +1304,9 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
         f.lit[inst.lhs] = f.b.LoadAt(f.lits, f.b.ConstI64(inst.lhs),
                                      SsaType::I64(), alignof(int64_t));
       }
+    }
+    for (const auto& rs : rf_specs) {
+      f.needed[rs.col_idx] = 1;
     }
     return f;
   };
@@ -1444,8 +1455,12 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
     return id;
   };
 
-  // Outlined internal runtime-filter chain keeps RF pointers, column pointers,
-  // and per-RF rejection counters out of the hot scan loop (zero GPR spill).
+  // Inline compact RF chains (1 RF, or <= 2 RFs on an RF-only stage) with
+  // columns and `rfs` hoisted once before the loop. Outline wider chains (3+
+  // RFs, or 2+ RFs alongside predicate columns) to keep hot-loop GPR spills
+  // below G5's %rsp limit.
+  const bool outline_rf =
+      rf_specs.size() > 2U || (rf_specs.size() > 1U && program.num_inputs > 0U);
   uint32_t rf_helper_id = UINT32_MAX;
   auto make_rf_helper = [&]() -> uint32_t {
     FnCtx f("tinylamb_enc_rf_check", SsaType::I64(), "tinylamb.encoded");
@@ -1556,7 +1571,7 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
     pending_helpers.push_back(std::move(f.b).Finish());
     return id;
   };
-  if (!rf_specs.empty()) {
+  if (outline_rf) {
     rf_helper_id = make_rf_helper();
   }
 
@@ -1763,11 +1778,12 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
           case OK::kDecode:
           case OK::kGather: {
             const size_t c = op.scalar_id;
-            if (!f.needed[c]) break;
+            if (!f.prog_needed[c]) break;
             if (op.kind == OK::kScanCol && read_specs[c].kind != EK::kFlat)
               break;
             SsaValueId run = kInvalidSsaValue;
-            if (carry_rle && f.needed[c] && read_specs[c].kind == EK::kRle) {
+            if (carry_rle && f.prog_needed[c] &&
+                read_specs[c].kind == EK::kRle) {
               const size_t k =
                   1U + static_cast<size_t>(std::ranges::find(f.rle, c) -
                                            f.rle.begin());
@@ -1782,7 +1798,7 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
             g.err = EmitLambScalarToSsa(b, program, opt, f.order, sh, g.in,
                                         f.lit, &g.val);
             seed_stage_facts(f, g.val);
-            if (rf_helper_id != UINT32_MAX) {
+            if (!rf_specs.empty()) {
               emit_bail(f, g.err);
               g.err = kInvalidSsaValue;
               rf_keep = passes(b, g.val[root]);
@@ -1802,6 +1818,106 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
                                                    b.ConstI64(0))});
               rf_keep =
                   b.EndIf(rf_if, std::array{b.ConstI(SsaType::Bool(), 0)})[0];
+            } else if (op.aux == 0U && !rf_specs.empty()) {
+              // Inline compact RF chains with columns and `rfs` hoisted once
+              // before the loop (no `no_inline`/`preserve_most` per-row call).
+              vector<SsaLaneVal> rf_vals = g.in;
+              vector<uint8_t> rf_ready = f.prog_needed;
+              const SsaValueId bfalse = b.ConstI(SsaType::Bool(), 0);
+              const SsaValueId btrue = b.ConstI(SsaType::Bool(), 1);
+              auto emit_rf_chain = [&](auto&& self, size_t r) -> SsaValueId {
+                if (r >= rf_specs.size()) return btrue;
+                const auto& rs = rf_specs[r];
+                const size_t c = rs.col_idx;
+                const bool was_ready = rf_ready[c] != 0;
+                if (!was_ready) {
+                  rf_vals[c] =
+                      read_col(f, sh, c, key, with_sel, kInvalidSsaValue);
+                  rf_ready[c] = 1;
+                }
+                const SsaLaneVal x = rf_vals[c];
+                const SsaValueId rp = b.Gep(f.rfs,
+                                            b.ConstI64(static_cast<int64_t>(
+                                                r * sizeof(EncodedRfRuntime))),
+                                            1);
+                auto check_val = [&]() -> SsaValueId {
+                  const SsaValueId bits = x.bits;
+                  auto check_kind = [&]() -> SsaValueId {
+                    if (rs.kind == RK::kMinMax) return btrue;
+                    const SsaValueId words =
+                        b.DescLoad(rp, offsetof(EncodedRfRuntime, words),
+                                   SsaType::Ptr(f.dom_in));
+                    const SsaValueId word_mask =
+                        b.DescLoad(rp, offsetof(EncodedRfRuntime, word_mask),
+                                   SsaType::I64());
+                    if (rs.kind == RK::kDenseBits) {
+                      const SsaValueId lo = b.DescLoad(
+                          rp, offsetof(EncodedRfRuntime, lo), SsaType::I64());
+                      const SsaValueId off = b.Sub(bits, lo);
+                      const SsaValueId widx = b.LShr(off, b.ConstI64(6));
+                      const SsaValueId word = b.LoadAt(
+                          words, widx, SsaType::I64(), alignof(uint64_t));
+                      const SsaValueId bit =
+                          b.And(b.LShr(word, b.And(off, b.ConstI64(63))),
+                                b.ConstI64(1));
+                      return b.ICmp(SsaCmpPred::kNe, bit, b.ConstI64(0));
+                    }
+                    const SsaValueId z = b.HashInt64(bits);
+                    const SsaValueId widx =
+                        b.And(b.LShr(z, b.ConstI64(32)), word_mask);
+                    const SsaValueId word = b.LoadAt(
+                        words, widx, SsaType::I64(), alignof(uint64_t));
+                    const SsaValueId bm = b.BloomWordMask(z);
+                    return b.ICmp(SsaCmpPred::kEq, b.And(word, bm), bm);
+                  };
+                  if (!rs.has_bounds) return check_kind();
+                  const SsaValueId lo = b.DescLoad(
+                      rp, offsetof(EncodedRfRuntime, lo), SsaType::I64());
+                  const SsaValueId hi = b.DescLoad(
+                      rp, offsetof(EncodedRfRuntime, hi), SsaType::I64());
+                  const SsaValueId in_bounds =
+                      b.And(b.ICmp(SsaCmpPred::kSGe, bits, lo),
+                            b.ICmp(SsaCmpPred::kSLe, bits, hi));
+                  if (rs.kind == RK::kMinMax) return in_bounds;
+                  auto bif = b.BeginIf("rf.bd", in_bounds,
+                                       std::array{SsaType::Bool()});
+                  const SsaValueId kpass = check_kind();
+                  b.BeginElse(bif, std::array{kpass});
+                  return b.EndIf(bif, std::array{bfalse})[0];
+                };
+                SsaValueId pass = kInvalidSsaValue;
+                if (is_const_false(b, x.is_null)) {
+                  pass = check_val();
+                } else {
+                  auto nif =
+                      b.BeginIf("rf.n", x.is_null, std::array{SsaType::Bool()});
+                  b.BeginElse(nif, std::array{bfalse});
+                  const SsaValueId ok = check_val();
+                  pass = b.EndIf(nif, std::array{ok})[0];
+                }
+                auto pif = b.BeginIf("rf.p", pass, std::array{SsaType::Bool()});
+                const SsaValueId rest = self(self, r + 1U);
+                b.BeginElse(pif, std::array{rest});
+                const SsaValueId rej_out =
+                    b.DescLoad(rp, offsetof(EncodedRfRuntime, rejected_out),
+                               SsaType::Ptr(f.dom_out));
+                auto rj_if = b.BeginIf("rf.rj", b.IsNotNullPtr(rej_out));
+                const SsaValueId prev =
+                    b.Load(rej_out, SsaType::I64(), alignof(uint64_t));
+                b.Store(rej_out, b.Add(prev, b.ConstI64(1), SsaCheckMode::kNuw),
+                        alignof(uint64_t));
+                b.EndIf(rj_if);
+                const SsaValueId res = b.EndIf(pif, std::array{bfalse})[0];
+                if (!was_ready) {
+                  rf_ready[c] = 0;
+                }
+                return res;
+              };
+              auto rf_if =
+                  b.BeginIf("es.rf", rf_keep, std::array{SsaType::Bool()});
+              const SsaValueId chain_ok = emit_rf_chain(emit_rf_chain, 0U);
+              b.BeginElse(rf_if, std::array{chain_ok});
+              rf_keep = b.EndIf(rf_if, std::array{bfalse})[0];
             }
             break;
           case OK::kErrorBarrier:
@@ -2404,7 +2520,7 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
   }
 
   FnCtx f = open_fn(string(fn_name), /*is_internal=*/false, 0U, full_order);
-  hoist_needed(f, /*all=*/simd_ok);
+  hoist_needed(f, /*all=*/simd_ok || !rf_specs.empty());
   auto sel_if = f.b.BeginIf("es.sel", f.b.IsNotNullPtr(f.sel));
   f.b.Return(
       f.b.CallInternal(sel_helper_id, std::array{f.desc}, SsaType::I64()));
