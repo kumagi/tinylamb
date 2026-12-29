@@ -33586,6 +33586,9 @@ TEST(JitTest, K19NonSoaExactF64WindowAndOowBitExact) {
         ASSERT_FALSE(irs.empty());
         EXPECT_EQ(irs.front().find("@TinylambBcExactAddBits("),
                   std::string::npos);
+        EXPECT_EQ(irs.front().find("ex.win"), std::string::npos);
+        EXPECT_NE(irs.front().find("@TinylambExactAddBits("),
+                  std::string::npos);
         EXPECT_NE(irs.front().find("ga.ul.ae"), std::string::npos);
         EXPECT_NE(irs.front().find("ga.ul.xw"), std::string::npos);
       }
@@ -33593,7 +33596,8 @@ TEST(JitTest, K19NonSoaExactF64WindowAndOowBitExact) {
   };
 
   // 1) 7x uniform lazy SUM(DOUBLE) -> `EmitRowAtomicLazySumsSsa` (`ga.ul.ae` +
-  //    rolled `ga.ul.xw` inline fixed-exponent window).
+  //    rolled `ga.ul.xw` delegating to cold `TinylambExactAddBits` above
+  //    `kMaxInlineExactWinSums`).
   const std::vector<JitGroupAggSpec> row_atomic_specs(7,
                                                       {.kind = Agg::kSumDouble,
                                                        .meta_kind_byte = 3,

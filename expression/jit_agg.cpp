@@ -1390,6 +1390,10 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
 
 // Longest lazy list whose per-row steps are emitted straight-line.
 constexpr size_t kMaxUnrolledLazySums = 8;
+// Widest lazy SUM(DOUBLE) list where `EmitInlineExactWinSsa` is inlined; wider
+// kernels keep `ga.ul.ae` / rolled `ga.ul.xw` and call `EmitColdExactAddSsa`
+// so ISel/RegAlloc compile time stays bounded.
+constexpr size_t kMaxInlineExactWinSums = 4U;
 
 SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
                                     span<const JitGroupAggSpec> specs,
@@ -1624,15 +1628,25 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
       }
       return state;
     }
-    auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, tag, b.ConstI64(0),
-                          b.ConstI64(static_cast<int64_t>(lazy.size())), state,
-                          1, 0, 0, true, /*disable_vec_unroll=*/true);
+    vector<SsaValueId> while_inits = state;
+    while_inits.push_back(b.ConstI64(0));
+    // Use `BeginWhile` instead of `BeginLoop` so LLVM does not classify the
+    // constant-trip branched loop as `kTinyConstTrip` and unroll it 4x.
+    auto lp = b.BeginWhile(tag, while_inits, /*trip_hint=*/0,
+                           /*disable_vec_unroll=*/true);
+    const SsaValueId j = lp.carried.back();
+    b.BreakIf(b.ICmp(SsaCmpPred::kUGe, j,
+                     b.ConstI64(static_cast<int64_t>(lazy.size()))),
+              lp.carried);
     if (ct_meta != UINT32_MAX) {
-      meta = b.LoadAt(b.ConstTablePtr(ct_meta, env.dom_in), lp.iv,
-                      SsaType::I64(), 8);
+      meta =
+          b.LoadAt(b.ConstTablePtr(ct_meta, env.dom_in), j, SsaType::I64(), 8);
     }
-    const auto nxt = body(lp.iv, 0U, lp.carried, true);
-    return b.EndLoop(lp, nxt);
+    auto nxt = body(j, 0U, lp.carried, true);
+    nxt.push_back(b.Add(j, b.ConstI64(1)));
+    auto res = b.EndLoop(lp, nxt);
+    res.pop_back();
+    return res;
   };
 
   // Fast path when every lazy sum in the group is already promoted to
@@ -1709,7 +1723,7 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
                   b.ICmp(SsaCmpPred::kSLt, b.Add(cnt, b.ConstI64(1)), zero));
               ok = b.And(ok, b.Not(full));
             }
-            b.BreakIf(b.Not(ok), std::array{st[0], b.ConstBool(true)});
+            b.BreakIf(b.Not(ok), std::array{st[0], b.ConstBool(true), j});
             b.BeginElse(vif, std::array{b.Or(st[0], b.Shl(b.ConstI64(1), j))});
             return {b.EndIf(vif, std::array{st[0]})[0], b.ConstBool(false)};
           });
@@ -1829,7 +1843,7 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
   }
 
   // Single rolled loop over set bits of `exact_mask` (`EmitInlineExactWinSsa`
-  // for `unrolled && counted.none`, `EmitColdExactAddSsa` otherwise).
+  // only up to `kMaxInlineExactWinSums`, `EmitColdExactAddSsa` otherwise).
   uint32_t ct_xa = UINT32_MAX;
   if (unrolled) {
     vector<uint64_t> xa_words;
@@ -1875,7 +1889,7 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
   const SsaValueId xraw =
       b.LoadAt(b.LoadAt(xa_vals, xcol, SsaType::Ptr(env.dom_in), 8), xrow,
                SsaType::I64(), 8);
-  if (unrolled && counted.none) {
+  if (unrolled && counted.none && lazy.size() <= kMaxInlineExactWinSums) {
     const SsaValueId xdst =
         b.Load(b.Gep(rec.rec, xvoff, 1), SsaType::Ptr(env.dom_exact), 8);
     EmitInlineExactWinSsa(b, env.ex, env.dom_exact, xdst, xraw);
@@ -3616,7 +3630,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         auto ex_if = b.BeginIf(
             "lazy.exact", b.And(phase1_valid[a], rec.IsExact(f, rec.Tag(f))),
             {}, SsaBranchHint::kUnlikely);
-        if (is_dense_mode) {
+        if (is_dense_mode && lazy_indices.size() <= kMaxInlineExactWinSums) {
           const SsaValueId xdst =
               b.Load(rec.At(f.value_offset), SsaType::Ptr(env.dom_exact), 8);
           EmitInlineExactWinSsa(b, env.ex, env.dom_exact, xdst, raw_of(a));
