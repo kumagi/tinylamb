@@ -2043,6 +2043,7 @@ struct SsaExprEnv {
     span<const SsaValueId> col_rows{};
     size_t lit_out_slot{SIZE_MAX};
     uint32_t frame_idx{UINT32_MAX};
+    bool pin_defer_in{false};
   };
 
   std::vector<SsaExprVal> EvaluateScalar(const EvalScalarArgs& a) {
@@ -3186,12 +3187,12 @@ struct SsaExprEnv {
           SsaValueId bitmap = in_col.bitmap;
           if (data == kInvalidSsaValue &&
               in_col.inputs_base != kInvalidSsaValue) {
-            // `defer_in_ptrs` deliberately deferred these descriptor loads out
-            // of the preheader so wide scalar loops fit in GPRs; volatile keeps
-            // LICM from hoisting them back into the preheader and spilling them
-            // to `(%rsp)` (same pattern as `SsaAggColumns::cold`). Shared
-            // narrow call slices fit in GPRs and stay non-volatile.
-            const bool pin_defer = !in_shared_slice;
+            // Only fused nullable non-deferred (key/arena) frames still opt
+            // into `pin_defer_in` to avoid LLVM hoisting 4+ data/bitmap
+            // pointers into `err.ok` and spilling `(%rsp)` past 8% (since
+            // `group_agg` forbids >1 fn/mod and `FusedGroupAggDesc` lives in
+            // `jit_internal.hpp`/`executor/`).
+            const bool pin_defer = a.pin_defer_in;
             const SsaValueId in_arr =
                 in_col.out_slot != SIZE_MAX
                     ? b.LoadAt(in_col.inputs_base,
@@ -4935,14 +4936,16 @@ LambSsaProgram BuildFusedGroupAggSsa(
           total_in_cols + total_frame_slots >= 3U))) ||
        (!grouped.star_steps.empty() && reduce_any_sum_double));
   std::vector<uint8_t> fg_defer_expr(programs.size(), 0U);
-  if (fg_defer_expr_stage) {
-    for (size_t i = 0; i < programs.size(); ++i) {
-      const bool is_key_expr = std::ranges::any_of(
-          grouped.keys, [i](const auto& kb) { return kb.expr_index == i; });
-      if (!is_key_expr && !programs[i]->NeedsArena()) fg_defer_expr[i] = 1U;
-    }
+  for (size_t i = 0; i < programs.size(); ++i) {
+    const bool is_key_expr = std::ranges::any_of(
+        grouped.keys, [i](const auto& kb) { return kb.expr_index == i; });
+    if (is_key_expr || programs[i]->NeedsArena()) continue;
+    // Deferring non-key, non-arena projections past `kHtUpsertHit` makes
+    // nullable `expr_inputs[i]` loads conditional on `fg.miss.d`, so dropping
+    // `pin_defer` volatile loads does not let LICM hoist all data/bitmap
+    // pointers into `err.ok` and spill them to `(%rsp)`.
+    if (fg_defer_expr_stage || !fg_assume_nn) fg_defer_expr[i] = 1U;
   }
-
   std::vector<StageOptResult> proj_opts;
   if (use_opt_facts) {
     if (precomputed_proj_opts.size() == programs.size()) {
@@ -4969,9 +4972,14 @@ LambSsaProgram BuildFusedGroupAggSsa(
   const uint8_t miss_a = b.AddAliasDomain("miss", /*readonly=*/false);
   const uint8_t cnt_a = b.AddAliasDomain("star_cnt", /*readonly=*/false);
 
-  // Keep deref_bytes=0: LLVM LICM hoists cold `miss`/`table`/`agg` descriptor
-  // loads into the preheader, stripping !alias.scope/!noalias and spilling
-  // %rsp past G5's 8% worst-fn limit.
+  // Keep deref_bytes=0: `FusedGroupAggDesc` mixes hot pointers with cold
+  // `miss`/`out_step_*` pointers (`jit_internal.hpp`/`executor/` ABI), and
+  // `group_agg` modules are capped at 1 fn/mod by G5. With `sizeof(FgDesc)`,
+  // LLVM 23 LICM speculatively hoists `fg_desc->miss` into `err.ok`, dropping
+  // `!alias.scope`/`!noalias` (failing
+  // `FusedGroupedAggDeferredLoadInAllMemOpsTagged`) and spilling `%rsp` past
+  // G5's 8% limit (`fused_hash_nn` 7.01%->8.98%, `fused_hash` 5.56%->10.57%,
+  // `fused_dense` 5.79%->8.47%).
   const SsaValueId fg_desc = b.AddParam({.name = "fg_desc",
                                          .type = SsaType::Ptr(in_a),
                                          .align = alignof(FgDesc),
@@ -5180,7 +5188,6 @@ LambSsaProgram BuildFusedGroupAggSsa(
 
   std::vector<StageProgram::Op> fg_ops;
   const bool has_deferred_fg_proj =
-      fg_defer_expr_stage &&
       std::ranges::any_of(fg_defer_expr, [](uint8_t v) { return v != 0U; });
   if (k_star > 0U || has_deferred_fg_proj) {
     fg_ops.reserve(k_star + stage_ir.ops.size());
@@ -5513,7 +5520,8 @@ LambSsaProgram BuildFusedGroupAggSsa(
                .opt = use_opt_facts ? &proj_opts[e] : nullptr,
                .col_rows = (k_star > 0U && e == 0U)
                                ? span<const SsaValueId>{expr_col_rows}
-                               : span<const SsaValueId>{}});
+                               : span<const SsaValueId>{},
+               .pin_defer_in = !fg_assume_nn && !is_def});
           break;
         }
         case StageProgram::OpKind::kKeyPack: {
