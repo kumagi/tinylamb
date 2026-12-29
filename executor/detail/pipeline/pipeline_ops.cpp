@@ -9408,6 +9408,88 @@ template <typename Fn>
   });
 }
 
+enum class IntBoundKind : uint8_t { kNone, kLower, kUpper };
+
+struct InclusiveIntBound {
+  IntBoundKind kind{IntBoundKind::kNone};
+  bool empty{false};
+  int64_t value{0};
+};
+
+// Converts an integer comparison bound into an inclusive bound without signed
+// or unsigned wrap-around. Sets `empty` when no value in the column domain can
+// satisfy the strict bound (e.g. `x > INT64_MAX`, `x < INT64_MIN`, `x < 0u`).
+[[nodiscard]] InclusiveIntBound ToInclusiveIntBound(BO op, int64_t rhs,
+                                                    bool is_unsigned) noexcept {
+  if (op == BO::kGreaterThanEquals) {
+    return {IntBoundKind::kLower, false, rhs};
+  }
+  if (op == BO::kLessThanEquals) {
+    return {IntBoundKind::kUpper, false, rhs};
+  }
+  if (is_unsigned) {
+    const auto u = static_cast<uint64_t>(rhs);
+    if (op == BO::kGreaterThan) {
+      if (u == std::numeric_limits<uint64_t>::max()) {
+        return {IntBoundKind::kLower, true, 0};
+      }
+      return {IntBoundKind::kLower, false, static_cast<int64_t>(u + 1U)};
+    }
+    if (op == BO::kLessThan) {
+      if (u == 0U) {
+        return {IntBoundKind::kUpper, true, 0};
+      }
+      return {IntBoundKind::kUpper, false, static_cast<int64_t>(u - 1U)};
+    }
+    return {};
+  }
+  if (op == BO::kGreaterThan) {
+    if (rhs == std::numeric_limits<int64_t>::max()) {
+      return {IntBoundKind::kLower, true, 0};
+    }
+    return {IntBoundKind::kLower, false, rhs + 1};
+  }
+  if (op == BO::kLessThan) {
+    if (rhs == std::numeric_limits<int64_t>::min()) {
+      return {IntBoundKind::kUpper, true, 0};
+    }
+    return {IntBoundKind::kUpper, false, rhs - 1};
+  }
+  return {};
+}
+
+// C3: inclusive integer BETWEEN evaluation directly over compressed PAX
+// sub-regions (`lo <= x && x <= hi`). Sub-regions carry no NULL bitmap; callers
+// apply 3VL NULL masking.
+[[nodiscard]] bool EvalPaxIntBetweenSlice(const LSTableColumnBlock& cb,
+                                          uint32_t r0, size_t take, int64_t lo,
+                                          int64_t hi, uint8_t* out_mask) {
+  if (take > kDefaultVectorSize ||
+      (cb.pax_native == nullptr && cb.pax_native_bytes.empty())) {
+    return false;
+  }
+  std::vector<uint8_t> sub_match;
+  return ForEachPaxSubRegion(cb, r0, take, [&](const PaxSubRegionSlice& sub) {
+    if (sub.scheme != PaxChunk::Scheme::kConst &&
+        sub.scheme != PaxChunk::Scheme::kRle &&
+        sub.scheme != PaxChunk::Scheme::kForBp &&
+        sub.scheme != PaxChunk::Scheme::kDict &&
+        sub.scheme != PaxChunk::Scheme::kOpDict) {
+      return false;
+    }
+    if (!EvalPaxSubRegionIntBetween(sub.data, sub.len, sub.scheme, sub.param,
+                                    sub.row_count, cb.is_unsigned, lo, hi,
+                                    &sub_match) ||
+        sub_match.size() != sub.row_count) {
+      return false;
+    }
+    const uint32_t dst_off = sub.start_row + sub.overlap_begin - r0;
+    std::memcpy(out_mask + dst_off, sub_match.data() + sub.overlap_begin,
+                sub.overlap_end - sub.overlap_begin);
+    return true;
+  });
+}
+
 // C3 (LN-15): ALP binary64 predicate pushdown with per-patch exception eval.
 [[nodiscard]] bool EvalPaxAlpDoubleSlice(const LSTableColumnBlock& cb,
                                          uint32_t r0, size_t take, BO op,
@@ -9662,10 +9744,31 @@ bool EvalLSTableBlockFilter(
       return true;
     }
     if ((cb.for_width == 0 || cb.for_bytes.empty()) &&
-        EvalPaxIntSlice(cb, r0, take, op, rhs, pax_match.data())) {
-      FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
-        return (nulls == nullptr || nulls[r] == 0U) && pax_match[r] != 0U;
-      });
+        (cb.pax_native != nullptr || !cb.pax_native_bytes.empty())) {
+      if (EvalPaxIntSlice(cb, r0, take, op, rhs, pax_match.data())) {
+        FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
+          return (nulls == nullptr || nulls[r] == 0U) && pax_match[r] != 0U;
+        });
+        cur_first = false;
+        return true;
+      }
+      if (cb.is_unsigned || take > UINT32_MAX - r0 ||
+          !HasValidLSTablePaxBlock(cb, block.row_count) ||
+          r0 + static_cast<uint32_t>(take) > block.row_count) {
+        return false;
+      }
+      std::vector<int64_t> pax_num(block.row_count);
+      const bool ok =
+          cb.pax_native != nullptr
+              ? DecodePaxNativeNumericBlock(*cb.pax_native, block.row_count,
+                                            pax_num.data())
+              : DecodePaxNativeNumericBytes(cb.pax_native_bytes,
+                                            block.row_count, pax_num.data());
+      if (!ok || !DispatchSimpleCmp<int64_t>(take, nulls != nullptr, is_null,
+                                             pax_num.data() + r0, op, rhs,
+                                             cur_first, cur_sel)) {
+        return false;
+      }
       cur_first = false;
       return true;
     }
@@ -9807,7 +9910,11 @@ bool EvalLSTableBlockFilter(
       }
       UpdateAdaptiveMaskRepr(adaptive, take, kept, ctx);
     };
+    uint64_t consumed_simple = 0;
     for (size_t ord = 0; ord < n_simple; ++ord) {
+      if (ord < 64U && (consumed_simple & (uint64_t{1} << ord)) != 0ULL) {
+        continue;
+      }
       const size_t pi = use_adaptive ? adaptive->simple[ord].idx : ord;
       const auto& p = clause.simple[pi];
       if (p.column_payload) {
@@ -9870,8 +9977,60 @@ bool EvalLSTableBlockFilter(
       }
       flush_bm();
       if (p.int_payload || p.date_string_payload) {
-        if (!apply_int_cmp(cb, nulls, p.op, p.int_constant, cur_first,
-                           cur_sel)) {
+        bool fused_between = false;
+        if (ord < 64U && cb.int_cells.empty() &&
+            (cb.for_width == 0 || cb.for_bytes.empty()) &&
+            (cb.pax_native != nullptr || !cb.pax_native_bytes.empty())) {
+          const InclusiveIntBound b1 =
+              ToInclusiveIntBound(p.op, p.int_constant, cb.is_unsigned);
+          if (b1.kind != IntBoundKind::kNone) {
+            const size_t max_ord = std::min<size_t>(n_simple, 64U);
+            for (size_t ord2 = ord + 1U; ord2 < max_ord; ++ord2) {
+              if ((consumed_simple & (uint64_t{1} << ord2)) != 0ULL) continue;
+              const size_t pi2 =
+                  use_adaptive ? adaptive->simple[ord2].idx : ord2;
+              const auto& p2 = clause.simple[pi2];
+              if (p2.column_payload || p2.column != p.column ||
+                  !(p2.int_payload || p2.date_string_payload) ||
+                  (skip_unsupported && !is_supported_simple(p2))) {
+                continue;
+              }
+              const InclusiveIntBound b2 =
+                  ToInclusiveIntBound(p2.op, p2.int_constant, cb.is_unsigned);
+              if (b2.kind == IntBoundKind::kNone || b2.kind == b1.kind) {
+                continue;
+              }
+              const bool empty_strict = b1.empty || b2.empty;
+              const int64_t lo =
+                  empty_strict
+                      ? int64_t{1}
+                      : (b1.kind == IntBoundKind::kLower ? b1.value : b2.value);
+              const int64_t hi =
+                  empty_strict
+                      ? int64_t{0}
+                      : (b1.kind == IntBoundKind::kUpper ? b1.value : b2.value);
+              if (EvalPaxIntBetweenSlice(cb, r0, take, lo, hi,
+                                         pax_match.data())) {
+                consumed_simple |= (uint64_t{1} << ord2);
+                if (empty_strict) {
+                  cur_first = false;
+                  cur_sel->clear();
+                } else {
+                  FilterIndices(take, cur_first, cur_sel,
+                                [&](size_t r) noexcept {
+                                  return (nulls == nullptr || nulls[r] == 0U) &&
+                                         pax_match[r] != 0U;
+                                });
+                  cur_first = false;
+                }
+                fused_between = true;
+              }
+              break;
+            }
+          }
+        }
+        if (!fused_between && !apply_int_cmp(cb, nulls, p.op, p.int_constant,
+                                             cur_first, cur_sel)) {
           return false;
         }
       } else if (p.double_payload) {

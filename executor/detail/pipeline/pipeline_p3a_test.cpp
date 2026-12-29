@@ -63,6 +63,7 @@
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "table/fastlanes_bitpack.hpp"
+#include "table/pax_chunk/pax_chunk_internal.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
@@ -13649,6 +13650,357 @@ TEST(PipelineP3aTest, JoinPartitionChainEmptyBuildPreservesThrowingOps) {
       }
     }
   }
+}
+
+TEST(PipelineP3aTest, PaxIntBetweenPushdownCoversAllSchemesEdgesAndFallback) {
+  using namespace pax_detail;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  using enum BinaryOperation;
+
+  auto make_pred = [](const char* col, BinaryOperation op, const Value& v) {
+    return BinaryExpressionExp(ColumnValueExp(col), op, ConstantValueExp(v));
+  };
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pax_between_unit_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginContext();
+  const Schema int_schema("t", {Column("x", ValueType::kInt64)});
+  const Schema date_schema("dt", {Column("d", ValueType::kDate)});
+  ASSIGN_OR_ASSERT_FAIL(Table, int_tbl, db->CreateTable(tx, int_schema));
+  ASSIGN_OR_ASSERT_FAIL(Table, date_tbl, db->CreateTable(tx, date_schema));
+
+  auto check_block = [&](const Table& tbl, const LSTablePageBlock& blk,
+                         const std::vector<int64_t>& vals,
+                         const std::vector<uint8_t>& nulls,
+                         const Schema& schema,
+                         const std::vector<Expression>& preds, uint32_t r0,
+                         size_t take, const char* label) {
+    auto compiled =
+        relational_detail::CompileScanFilter(preds, schema, nullptr, false);
+    ParallelTableScanSource scan(&tbl, schema);
+    scan.SetRowFilter(preds, std::move(compiled), {});
+    std::vector<uint32_t> got;
+    ASSERT_TRUE(scan.TryFilterLSTableBlockSimpleForTest(blk, r0, take, &got))
+        << label;
+
+    std::vector<uint32_t> want;
+    for (size_t r = 0; r < take; ++r) {
+      const size_t idx = r0 + r;
+      const Value cell = (!nulls.empty() && nulls[idx] != 0U)
+                             ? Value()
+                             : (schema.GetColumn(0).Type() == ValueType::kDate
+                                    ? Value::DateFromDays(vals[idx])
+                                    : Value(vals[idx]));
+      const Row row({cell});
+      bool keep = true;
+      for (const Expression& p : preds) {
+        ASSIGN_OR_ASSERT_FAIL(Value, res, p->TryEvaluate(row, schema));
+        if (res.IsNull() || !res.Truthy()) {
+          keep = false;
+          break;
+        }
+      }
+      if (keep) want.push_back(static_cast<uint32_t>(r));
+    }
+    EXPECT_EQ(got, want) << label << " r0=" << r0 << " take=" << take;
+  };
+  auto check_both_storage =
+      [&](const Table& tbl, const PaxNativeBlock& pax_blk,
+          const std::vector<int64_t>& vals, const std::vector<uint8_t>& nulls,
+          const Schema& schema, const std::vector<Expression>& preds,
+          uint32_t r0, size_t take, const char* label) {
+        auto owned = std::make_shared<PaxNativeBlock>(pax_blk);
+        LSTablePageBlock mem_blk;
+        mem_blk.row_count = pax_blk.total_rows;
+        mem_blk.columns.resize(1);
+        mem_blk.columns[0].type = schema.GetColumn(0).Type();
+        mem_blk.columns[0].has_null = !nulls.empty();
+        mem_blk.columns[0].nulls = nulls;
+        mem_blk.columns[0].pax_native = owned;
+        check_block(tbl, mem_blk, vals, nulls, schema, preds, r0, take, label);
+
+        std::vector<uint8_t> raw;
+        ASSERT_TRUE(SerializePaxNativeBlock(pax_blk, &raw)) << label;
+        LSTablePageBlock wire_blk;
+        wire_blk.row_count = pax_blk.total_rows;
+        wire_blk.columns.resize(1);
+        wire_blk.columns[0].type = schema.GetColumn(0).Type();
+        wire_blk.columns[0].has_null = !nulls.empty();
+        wire_blk.columns[0].nulls = nulls;
+        wire_blk.columns[0].pax_native_bytes = raw;
+        check_block(tbl, wire_blk, vals, nulls, schema, preds, r0, take, label);
+      };
+
+  const std::vector<std::vector<Expression>> int_cases = {
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kLessThanEquals, Value(int64_t{50}))},
+      {make_pred("x", kLessThanEquals, Value(int64_t{50})),
+       make_pred("x", kGreaterThanEquals, Value(int64_t{10}))},
+      {make_pred("x", kGreaterThan, Value(int64_t{10})),
+       make_pred("x", kLessThan, Value(int64_t{50}))},
+      {make_pred("x", kGreaterThan, Value(int64_t{10})),
+       make_pred("x", kLessThanEquals, Value(int64_t{11}))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kLessThan, Value(int64_t{11}))},
+      {make_pred("x", kGreaterThan, Value(int64_t{10})),
+       make_pred("x", kLessThan, Value(int64_t{11}))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{50})),
+       make_pred("x", kLessThanEquals, Value(int64_t{10}))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kLessThanEquals, Value(int64_t{10}))},
+      {make_pred("x", kGreaterThanEquals, Value(kMin)),
+       make_pred("x", kLessThanEquals, Value(kMax))},
+      {make_pred("x", kGreaterThan, Value(kMin)),
+       make_pred("x", kLessThan, Value(kMax))},
+      {make_pred("x", kGreaterThan, Value(kMax)),
+       make_pred("x", kLessThanEquals, Value(int64_t{10}))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kLessThan, Value(kMin))},
+      {make_pred("x", kGreaterThanEquals, Value(int64_t{10})),
+       make_pred("x", kGreaterThanEquals, Value(int64_t{20})),
+       make_pred("x", kLessThanEquals, Value(int64_t{50}))},
+  };
+
+  // Multi-sub-region block covering kConst, kRle, kForBp (non-wrapping and
+  // wrapping across INT64_MIN/INT64_MAX), kDict (<=16 and >16), and kOpDict.
+  const std::vector<int64_t> v_const(16, 10);
+  const std::vector<int64_t> v_rle = {5,  5,  5,  5,  10, 10, 10, 11,
+                                      11, 50, 50, 50, 51, 51, -3, -3};
+  const std::vector<int64_t> v_for_narrow = {5,  10, 11, 20, 25,
+                                             49, 50, 51, 80, 99};
+  const std::vector<int64_t> v_for = {kMin, kMin + 1, -100, 0,  10,       11,
+                                      25,   50,       51,   99, kMax - 1, kMax};
+  const std::vector<int64_t> v_dict16 = {10, 11, 50, -5, 10, 11, 100, 50};
+  std::vector<int64_t> v_dict24;
+  for (int64_t i = 0; i < 24; ++i) v_dict24.push_back(i * 3 - 5);
+  const std::vector<int64_t> v_opdict = {9, 10, 11, 49, 50, 51, kMin, kMax};
+
+  std::vector<int64_t> all_vals;
+  const std::vector<const std::vector<int64_t>*> segs = {
+      &v_const, &v_rle, &v_for_narrow, &v_for, &v_dict16, &v_dict24, &v_opdict};
+  for (const auto* seg : segs) {
+    all_vals.insert(all_vals.end(), seg->begin(), seg->end());
+  }
+  std::vector<uint8_t> nulls(all_vals.size(), 0U);
+  for (size_t i = 0; i < nulls.size(); i += 7) nulls[i] = 1U;
+
+  const auto e_const = EncConstI64(10);
+  const auto e_rle = EncRleI64(v_rle);
+  const auto e_for_narrow = EncForBp(v_for_narrow);
+  const auto e_for = EncForBp(v_for);
+  const auto e_dict16 = EncDictI64(v_dict16);
+  const auto e_dict24 = EncDictI64(v_dict24);
+  const auto e_opdict = EncOpDictI64(v_opdict);
+  ASSERT_EQ(e_rle.scheme, PaxChunk::Scheme::kRle);
+  ASSERT_EQ(e_for_narrow.scheme, PaxChunk::Scheme::kForBp);
+  ASSERT_EQ(e_for.scheme, PaxChunk::Scheme::kForBp);
+  ASSERT_EQ(e_dict16.scheme, PaxChunk::Scheme::kDict);
+  ASSERT_EQ(e_dict24.scheme, PaxChunk::Scheme::kDict);
+  ASSERT_EQ(e_opdict.scheme, PaxChunk::Scheme::kOpDict);
+
+  const PaxNativeBlock mixed_blk{
+      .type = ValueType::kInt64,
+      .total_rows = static_cast<uint32_t>(all_vals.size()),
+      .subs = {
+          {PaxChunk::Scheme::kConst, e_const.param,
+           static_cast<uint32_t>(v_const.size()), e_const.buf},
+          {e_rle.scheme, e_rle.param, static_cast<uint32_t>(v_rle.size()),
+           e_rle.buf},
+          {e_for_narrow.scheme, e_for_narrow.param,
+           static_cast<uint32_t>(v_for_narrow.size()), e_for_narrow.buf},
+          {e_for.scheme, e_for.param, static_cast<uint32_t>(v_for.size()),
+           e_for.buf},
+          {e_dict16.scheme, e_dict16.param,
+           static_cast<uint32_t>(v_dict16.size()), e_dict16.buf},
+          {e_dict24.scheme, e_dict24.param,
+           static_cast<uint32_t>(v_dict24.size()), e_dict24.buf},
+          {e_opdict.scheme, e_opdict.param,
+           static_cast<uint32_t>(v_opdict.size()), e_opdict.buf},
+      }};
+  for (const auto& preds : int_cases) {
+    check_both_storage(int_tbl, mixed_blk, all_vals, nulls, int_schema, preds,
+                       0, all_vals.size(), "mixed_full");
+    // Partial window straddling kConst, kRle, kForBp, kDict, and kOpDict.
+    check_both_storage(int_tbl, mixed_blk, all_vals, nulls, int_schema, preds,
+                       9, all_vals.size() - 13, "mixed_partial");
+    check_both_storage(int_tbl, mixed_blk, all_vals, {}, int_schema, preds, 9,
+                       all_vals.size() - 13, "mixed_partial_nonull");
+  }
+
+  // Fallback schemes: kPlain, kBitWeave, kDeltaFp return false from
+  // EvalPaxSubRegionIntBetween and must fall back cleanly with exact parity.
+  const std::vector<int64_t> fb_vals = {-20, 5, 10, 11, 25, 50, 51, 90};
+  std::vector<uint8_t> fb_nulls = {0, 1, 0, 0, 1, 0, 0, 0};
+  std::vector<char> plain_buf;
+  for (const int64_t v : fb_vals)
+    AppendLE64(plain_buf, static_cast<uint64_t>(v));
+  const auto e_bw = EncBitWeaveI64(fb_vals);
+  const auto e_dfp = EncDeltaFp(fb_vals);
+  for (const auto& sub : std::vector<PaxNativeSubRegion>{
+           {PaxChunk::Scheme::kPlain, 0, static_cast<uint32_t>(fb_vals.size()),
+            plain_buf},
+           {e_bw.scheme, e_bw.param, static_cast<uint32_t>(fb_vals.size()),
+            e_bw.buf},
+           {e_dfp.scheme, e_dfp.param, static_cast<uint32_t>(fb_vals.size()),
+            e_dfp.buf}}) {
+    const PaxNativeBlock fb_blk{
+        .type = ValueType::kInt64,
+        .total_rows = static_cast<uint32_t>(fb_vals.size()),
+        .subs = {sub}};
+    check_both_storage(int_tbl, fb_blk, fb_vals, fb_nulls, int_schema,
+                       int_cases[0], 0, fb_vals.size(), "fallback_scheme");
+    check_both_storage(int_tbl, fb_blk, fb_vals, fb_nulls, int_schema,
+                       int_cases[2], 2, 5, "fallback_scheme_partial");
+  }
+
+  // Truncated/invalid PAX sub-region must fail closed (return false) rather
+  // than falling through to `cb.for_base == 0`.
+  {
+    const PaxNativeBlock bad_blk{
+        .type = ValueType::kInt64,
+        .total_rows = 4,
+        .subs = {{PaxChunk::Scheme::kConst, 0, 4, {'x', 'y'}}}};
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(SerializePaxNativeBlock(bad_blk, &raw));
+    LSTablePageBlock blk;
+    blk.row_count = 4;
+    blk.columns.resize(1);
+    blk.columns[0].type = ValueType::kInt64;
+    blk.columns[0].pax_native_bytes = raw;
+    for (const size_t case_idx : {size_t{0}, size_t{10}}) {
+      auto compiled = relational_detail::CompileScanFilter(
+          int_cases[case_idx], int_schema, nullptr, false);
+      ParallelTableScanSource scan(&int_tbl, int_schema);
+      scan.SetRowFilter(int_cases[case_idx], std::move(compiled), {});
+      std::vector<uint32_t> got;
+      EXPECT_FALSE(scan.TryFilterLSTableBlockSimpleForTest(blk, 0, 4, &got))
+          << "case_idx=" << case_idx;
+    }
+  }
+
+  // DATE column with date_string_payload lower/upper bounds on kForBp.
+  const std::vector<int64_t> d_vals = {18000, 18005, 18010, 18015,
+                                       18020, 18025, 18030, 18035};
+  const std::vector<uint8_t> d_nulls = {0, 0, 1, 0, 0, 1, 0, 0};
+  const auto e_dfor = EncForBp(d_vals);
+  const PaxNativeBlock d_blk{
+      .type = ValueType::kDate,
+      .total_rows = static_cast<uint32_t>(d_vals.size()),
+      .subs = {{e_dfor.scheme, e_dfor.param,
+                static_cast<uint32_t>(d_vals.size()), e_dfor.buf}}};
+  const std::vector<Expression> date_preds = {
+      make_pred("d", kGreaterThanEquals, Value::DateFromDays(18005)),
+      make_pred("d", kLessThanEquals, Value::DateFromDays(18025))};
+  check_both_storage(date_tbl, d_blk, d_vals, d_nulls, date_schema, date_preds,
+                     0, d_vals.size(), "date_between");
+  ASSERT_SUCCESS(tx.Abort());
+}
+
+TEST(PipelineP3aTest, PaxIntBetweenSqlParityAndUnsignedNotBetween) {
+  ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", "FORBP");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pax_between_sql_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine engine(*db);
+
+  auto exec_ok = [&](TransactionContext& tc, std::string_view sql) {
+    auto r = engine.Execute(tc, sql);
+    if (!r.HasValue()) {
+      ADD_FAILURE() << sql << ": " << engine.LastError();
+      return std::vector<Row>{};
+    }
+    return r.Value().Collect();
+  };
+  auto w = db->BeginContext();
+  (void)exec_ok(w, "CREATE TABLE t (id INT64, v INT64, u UINT64)");
+
+  struct RowData {
+    int64_t id;
+    std::optional<int64_t> v;
+    std::optional<uint64_t> u;
+  };
+  std::vector<RowData> data;
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr uint64_t kUMax = std::numeric_limits<uint64_t>::max();
+  int64_t next_id = 0;
+  for (int i = 0; i < 64; ++i) {
+    const std::optional<int64_t> v =
+        (i % 9 == 0) ? std::nullopt : std::optional<int64_t>((i / 4) * 5 - 15);
+    const std::optional<uint64_t> u =
+        (i % 11 == 0) ? std::nullopt : std::optional<uint64_t>(i * 7U);
+    data.push_back({next_id++, v, u});
+  }
+  data.push_back({next_id++, kMin, uint64_t{0}});
+  data.push_back({next_id++, kMax, kUMax});
+  data.push_back({next_id++, int64_t{7}, uint64_t{10}});
+  data.push_back({next_id++, int64_t{7}, uint64_t{100}});
+  data.push_back({next_id++, std::nullopt, std::nullopt});
+
+  std::string ins = "INSERT INTO t (id, v, u) VALUES ";
+  for (size_t i = 0; i < data.size(); ++i) {
+    if (i > 0) ins += ", ";
+    ins += "(" + std::to_string(data[i].id) + ", ";
+    ins += data[i].v.has_value() ? std::to_string(*data[i].v) : "NULL";
+    ins += ", ";
+    ins += data[i].u.has_value() ? std::to_string(*data[i].u) : "NULL";
+    ins += ")";
+  }
+  (void)exec_ok(w, ins);
+  ASSERT_SUCCESS(w.PreCommit());
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  auto expect_ids = [&](const std::string& sql, auto&& keep) {
+    std::vector<int64_t> want;
+    for (const RowData& r : data) {
+      if (keep(r)) want.push_back(r.id);
+    }
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, engine.Execute(ro, sql));
+    const std::vector<Row> rows = res.Collect();
+    std::vector<int64_t> got;
+    got.reserve(rows.size());
+    for (const Row& row : rows) got.push_back(row[0].value.int_value);
+    EXPECT_EQ(got, want) << sql;
+  };
+
+  expect_ids("SELECT id FROM t WHERE v BETWEEN -10 AND 50 ORDER BY id",
+             [](const RowData& r) {
+               return r.v.has_value() && *r.v >= -10 && *r.v <= 50;
+             });
+  expect_ids("SELECT id FROM t WHERE v BETWEEN 50 AND -10 ORDER BY id",
+             [](const RowData&) { return false; });
+  expect_ids("SELECT id FROM t WHERE v BETWEEN 7 AND 7 ORDER BY id",
+             [](const RowData& r) { return r.v.has_value() && *r.v == 7; });
+  expect_ids(
+      "SELECT id FROM t WHERE v BETWEEN -9223372036854775808 AND "
+      "9223372036854775807 ORDER BY id",
+      [](const RowData& r) { return r.v.has_value(); });
+  expect_ids("SELECT id FROM t WHERE v >= -10 AND v <= 50 ORDER BY id",
+             [](const RowData& r) {
+               return r.v.has_value() && *r.v >= -10 && *r.v <= 50;
+             });
+  expect_ids("SELECT id FROM t WHERE v > -10 AND v < 50 ORDER BY id",
+             [](const RowData& r) {
+               return r.v.has_value() && *r.v > -10 && *r.v < 50;
+             });
+  expect_ids("SELECT id FROM t WHERE v NOT BETWEEN -10 AND 50 ORDER BY id",
+             [](const RowData& r) {
+               return r.v.has_value() && (*r.v < -10 || *r.v > 50);
+             });
+  expect_ids(
+      "SELECT id FROM t WHERE u BETWEEN 0 AND 18446744073709551615 ORDER BY id",
+      [](const RowData& r) { return r.u.has_value(); });
+  expect_ids("SELECT id FROM t WHERE u NOT BETWEEN 10 AND 100 ORDER BY id",
+             [](const RowData& r) {
+               return r.u.has_value() && (*r.u < 10 || *r.u > 100);
+             });
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 }  // namespace
