@@ -1415,6 +1415,8 @@ class SearchEngine {
       GroupId group, const Plan& plan, const PhysicalProperties& props,
       const std::vector<Expression>& req_ord, const std::vector<bool>& req_asc,
       uint32_t req_state);
+  bool EraseGroupBestEntries(GroupId group);
+  void PutBest(const GroupPropKey& key, MemoizedBest value);
   void InvalidateGroupCaches(GroupId group);
 
   Memo memo_;
@@ -1422,6 +1424,7 @@ class SearchEngine {
   std::unordered_map<GroupId, size_t> next_expression_;
   std::unordered_map<GroupId, std::unordered_set<GroupId>> dirty_children_;
   FlatHashMap<GroupPropKey, MemoizedBest, GroupPropKeyHash> best_;
+  FlatHashMap<GroupId, std::vector<GroupPropKey>> group_best_keys_;
   std::vector<double> group_min_lb_;
   std::vector<double> group_min_startup_lb_;
   std::vector<uint8_t> group_explored_;

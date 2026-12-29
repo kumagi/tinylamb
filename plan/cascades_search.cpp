@@ -5548,6 +5548,7 @@ void AttachPlanExplainInfo(PlanAlternative& alt, const PP& req,
 
 void SearchEngine::ResetSearchState() {
   best_.clear();
+  group_best_keys_.clear();
   group_min_lb_.clear();
   group_min_startup_lb_.clear();
   group_explored_.clear();
@@ -7199,14 +7200,28 @@ void SearchEngine::StoreGroupCardinality(GroupId group, GroupCardinality card) {
   group_card_[group] = card;
 }
 
-void SearchEngine::InvalidateGroupCaches(GroupId inv) {
-  for (auto it = best_.begin(); it != best_.end();) {
-    if (it->first.group == inv) {
-      it = best_.erase(it);
-    } else {
-      ++it;
+bool SearchEngine::EraseGroupBestEntries(GroupId group) {
+  bool cleared = false;
+  if (auto it = group_best_keys_.find(group); it != group_best_keys_.end()) {
+    for (const GroupPropKey& key : it->second) {
+      cleared = (best_.erase(key) > 0) || cleared;
     }
+    group_best_keys_.erase(it);
   }
+  return cleared;
+}
+
+void SearchEngine::PutBest(const GroupPropKey& key, MemoizedBest value) {
+  if (auto it = best_.find(key); it != best_.end()) {
+    it->second = std::move(value);
+    return;
+  }
+  best_.emplace(key, std::move(value));
+  group_best_keys_[key.group].push_back(key);
+}
+
+void SearchEngine::InvalidateGroupCaches(GroupId inv) {
+  (void)EraseGroupBestEntries(inv);
   if (inv < group_min_lb_.size()) {
     group_min_lb_[inv] = 0.0;
   }
@@ -8421,21 +8436,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                                     .group = memo_.FindGroup(g)});
   };
 
-  std::vector<uint8_t> group_has_best;
-
   auto erase_group_best = [&](GroupId gid) -> bool {
-    bool cleared = false;
-    if (gid < group_has_best.size() && group_has_best[gid] != 0) {
-      for (auto bit = best_.begin(); bit != best_.end();) {
-        if (bit->first.group == gid) {
-          bit = best_.erase(bit);
-          cleared = true;
-        } else {
-          ++bit;
-        }
-      }
-      group_has_best[gid] = 0;
-    }
+    bool cleared = EraseGroupBestEntries(gid);
     if (gid < group_min_lb_.size() && group_min_lb_[gid] > 0.0) {
       group_min_lb_[gid] = 0.0;
       cleared = true;
@@ -8495,9 +8497,6 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           (inv < group_explored_.size() && group_explored_[inv] != 0) ||
           (cinv < group_explored_.size() && group_explored_[cinv] != 0);
       InvalidateGroupCaches(inv);
-      if (inv < group_has_best.size()) {
-        group_has_best[inv] = 0;
-      }
       if (cinv != inv) {
         next_expression_.erase(inv);
         dirty_children_.erase(inv);
@@ -9801,12 +9800,9 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                 f.red_order_state != OrderDfsa::kOverflowState &&
                 f.red_order_state != f.req_order_state;
             if (!suppress_reduced_empty) {
-              best_[f.key] = MemoizedBest{
-                  .exact = true, .failed_lower_bound = 0.0, .best = f.best};
-              if (f.g >= group_has_best.size()) {
-                group_has_best.resize(static_cast<size_t>(f.g) + 1, 0);
-              }
-              group_has_best[f.g] = 1;
+              PutBest(f.key, MemoizedBest{.exact = true,
+                                          .failed_lower_bound = 0.0,
+                                          .best = f.best});
             }
             if (f.best && f.best->plan) {
               plan_breakdowns[f.best->plan.get()] = f.best->cost_breakdown;
@@ -9818,13 +9814,9 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               out.pruned_lb = f.over_ub_score;
               const PlanBase* ov_ptr = f.over_ub_best->plan.get();
               const cost_model::PlanCost ov_bd = f.over_ub_best->cost_breakdown;
-              best_[f.key] = MemoizedBest{.exact = true,
+              PutBest(f.key, MemoizedBest{.exact = true,
                                           .failed_lower_bound = 0.0,
-                                          .best = std::move(f.over_ub_best)};
-              if (f.g >= group_has_best.size()) {
-                group_has_best.resize(static_cast<size_t>(f.g) + 1, 0);
-              }
-              group_has_best[f.g] = 1;
+                                          .best = std::move(f.over_ub_best)});
               if (ov_ptr != nullptr) {
                 plan_breakdowns[ov_ptr] = ov_bd;
               }
@@ -9833,17 +9825,15 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                                     ? std::max(f.ub, f.min_pruned_lb)
                                     : f.ub;
               out.pruned_lb = lb;
-              auto [it, ins] =
-                  best_.emplace(f.key, MemoizedBest{.exact = false,
-                                                    .failed_lower_bound = lb,
-                                                    .best = std::nullopt});
-              if (f.g >= group_has_best.size()) {
-                group_has_best.resize(static_cast<size_t>(f.g) + 1, 0);
-              }
-              group_has_best[f.g] = 1;
-              if (!ins && !it->second.exact &&
-                  lb > it->second.failed_lower_bound) {
-                it->second.failed_lower_bound = lb;
+              if (auto it = best_.find(f.key); it != best_.end()) {
+                if (!it->second.exact && lb > it->second.failed_lower_bound) {
+                  it->second.failed_lower_bound = lb;
+                }
+              } else {
+                best_.emplace(f.key, MemoizedBest{.exact = false,
+                                                  .failed_lower_bound = lb,
+                                                  .best = std::nullopt});
+                group_best_keys_[f.key.group].push_back(f.key);
               }
             }
           }
