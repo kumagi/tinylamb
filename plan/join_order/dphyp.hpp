@@ -278,6 +278,11 @@ class RelDpHypSolver {
       const size_t anchor = *e.left.MinBit();
       e.left.ForEachBit([&](size_t b) { dsu.Unite(anchor, b); });
       e.right.ForEachBit([&](size_t b) { dsu.Unite(anchor, b); });
+      if (!e.residual) {
+        e.ses.ForEachBit([&](size_t b) {
+          if (b < n) dsu.Unite(anchor, b);
+        });
+      }
       for (const RelConflictRule& r : e.rules) {
         r.trigger.ForEachBit([&](size_t b) {
           if (b < n) dsu.Unite(anchor, b);
@@ -355,6 +360,9 @@ class RelDpHypSolver {
         se.kind = e.kind;
         se.selectivity = e.selectivity;
         se.equiv_class = e.equiv_class;
+        if (!e.residual) {
+          se.ses = remap_in(e.ses, true);
+        }
         se.residual = e.residual;
         se.symmetric = e.symmetric;
         se.rules.reserve(e.rules.size());

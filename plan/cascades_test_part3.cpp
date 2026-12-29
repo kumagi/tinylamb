@@ -7321,4 +7321,126 @@ TEST(CascadesTest, SymmetricThreeTableHyperedgeEnumeratesAllCutsOnce) {
   }
 }
 
+TEST(CascadesTest, DpHypDisconnectedComponentPreservesSesGuard) {
+  auto make_graph = [](plan_ir::RelBitSet ses) {
+    join_order::RelHyperGraph g;
+    g.num_relations = 4;  // relation 3 is isolated to force component copy
+    g.base_rows = {100.0, 100.0, 100.0, 10.0};
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.001,
+    });
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(1),
+        .right = plan_ir::RelBitSet::Single(2),
+        .kind = JoinKind::kInner,
+        .selectivity = 1.0,
+    });
+    join_order::RelHyperEdge guarded;
+    guarded.left = plan_ir::RelBitSet::Single(0);
+    guarded.right.Set(1);
+    guarded.right.Set(2);
+    guarded.kind = JoinKind::kInner;
+    guarded.selectivity = 0.5;
+    guarded.ses = std::move(ses);
+    guarded.residual = false;
+    g.edges.push_back(std::move(guarded));
+    return g;
+  };
+
+  // In-range `ses = {0, 1}` strictly inside TES = {0} U {1, 2}: joining {0}
+  // and {1} first unites `ses` without covering `right = {1, 2}` and must be
+  // rejected even with an isolated fourth relation.
+  {
+    plan_ir::RelBitSet ses;
+    ses.Set(0);
+    ses.Set(1);
+    const auto g = make_graph(std::move(ses));
+
+    bool saw_01_pair = false;
+    join_order::DpHypOptions opts;
+    opts.emit_pair_fn =
+        [&](const std::shared_ptr<join_order::RelDpJoinNode>& n) {
+          if (n != nullptr && n->rels.PopCount() == 2 && n->rels.Test(0) &&
+              n->rels.Test(1)) {
+            saw_01_pair = true;
+          }
+        };
+    join_order::RelDpHypSolver solver(g, std::move(opts));
+    const auto res = solver.Solve();
+
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_FALSE(saw_01_pair);
+
+    // The same guard must also hold on the disconnected fallback path.
+    join_order::DpHypOptions fb_opts;
+    fb_opts.max_pairs = 0;
+    join_order::RelDpHypSolver fb_solver(g, std::move(fb_opts));
+    const auto fb_res = fb_solver.Solve();
+
+    ASSERT_NE(fb_res.root, nullptr);
+    EXPECT_TRUE(fb_res.truncated);
+    auto has_01_subtree = [](auto& self,
+                             const join_order::RelDpJoinNode* n) -> bool {
+      if (n == nullptr) return false;
+      if (n->rels.PopCount() == 2 && n->rels.Test(0) && n->rels.Test(1)) {
+        return true;
+      }
+      return self(self, n->left.get()) || self(self, n->right.get());
+    };
+    EXPECT_FALSE(has_01_subtree(has_01_subtree, fb_res.root.get()));
+  }
+
+  // Out-of-range `ses` bit (>= num_relations) stays ignored (matching
+  // single-component PrepareFastEdges) rather than truncating to {0, 1}.
+  {
+    plan_ir::RelBitSet ses;
+    ses.Set(0);
+    ses.Set(1);
+    ses.Set(4);
+    const auto g = make_graph(std::move(ses));
+
+    bool saw_01_pair = false;
+    join_order::DpHypOptions opts;
+    opts.emit_pair_fn =
+        [&](const std::shared_ptr<join_order::RelDpJoinNode>& n) {
+          if (n != nullptr && n->rels.PopCount() == 2 && n->rels.Test(0) &&
+              n->rels.Test(1)) {
+            saw_01_pair = true;
+          }
+        };
+    join_order::RelDpHypSolver solver(g, std::move(opts));
+    const auto res = solver.Solve();
+
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_TRUE(saw_01_pair);
+  }
+
+  // Cross-component `ses` bit (relation 3) unites component 0 with 3 instead
+  // of remapping relation 3 to an unrelated local index.
+  {
+    plan_ir::RelBitSet ses;
+    ses.Set(0);
+    ses.Set(3);
+    const auto g = make_graph(std::move(ses));
+
+    bool saw_03_pair = false;
+    join_order::DpHypOptions opts;
+    opts.emit_pair_fn =
+        [&](const std::shared_ptr<join_order::RelDpJoinNode>& n) {
+          if (n != nullptr && n->rels.PopCount() == 2 && n->rels.Test(0) &&
+              n->rels.Test(3)) {
+            saw_03_pair = true;
+          }
+        };
+    join_order::RelDpHypSolver solver(g, std::move(opts));
+    const auto res = solver.Solve();
+
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_FALSE(saw_03_pair);
+  }
+}
+
 }  // namespace tinylamb::cascades
