@@ -774,12 +774,12 @@ std::optional<LambSsaProgram> BuildEncodedCodecSsaProgram(
   uint8_t dom_in = 0;
   uint8_t dom_out = 0;
   SsaValueId d = kInvalidSsaValue;
-  // Pass deref_bytes=0 so LLVM keeps `d` in one register and reloads cold
-  // descriptor fields from `d` instead of hoisting all 10 pointers to entry
-  // and spilling them to `%rsp`.
-  LambSsaBuilder b =
-      open_desc_prog(kEncRowRefSym, SsaType::Void(),
-                     /*desc_bytes=*/0, &dom_desc, &dom_in, &dom_out, &d);
+  // Caller always passes a valid stack `EncRowRefGatherDesc`; measured Tier A
+  // %rsp is slightly lower with dereferenceable(sizeof(Desc)) (10.53% vs
+  // 11.24% with deref_bytes=0; pre-existing >8% tracked for follow-up).
+  LambSsaBuilder b = open_desc_prog(kEncRowRefSym, SsaType::Void(),
+                                    /*desc_bytes=*/sizeof(Desc), &dom_desc,
+                                    &dom_in, &dom_out, &d);
   const SsaValueId active =
       b.DescLoad(d, offsetof(Desc, active_rows), SsaType::Ptr(dom_in));
   const SsaValueId ref_nulls =

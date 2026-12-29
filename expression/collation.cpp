@@ -19,6 +19,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/window_function_expression.hpp"
 #include "type/column.hpp"
@@ -198,11 +199,21 @@ BranchCollation StaticCollationImpl(  // NOLINT(misc-no-recursion)
     case TypeTag::kConstantValue: {
       const Value& value = expression->AsConstantValue().GetValue();
       if (value.IsNull()) {
-        return {.neutral = true};
+        // A parameter's placeholder NULL need not survive binding.
+        return {.neutral =
+                    dynamic_cast<const ParameterSlot*>(expression) == nullptr};
       }
       return {.collation = value.type == ValueType::kVarChar
                                ? CollationOf(value)
                                : Collation::kNone};
+    }
+    case TypeTag::kCastExp: {
+      // Every target propagates NULL. A non-NULL cast never inherits the
+      // child's tag: even VARCHAR -> VARCHAR builds new, untagged text.
+      const auto& child = expression->AsCastExpression().Child();
+      return {.neutral =
+                  child &&
+                  StaticCollationImpl(child.get(), lookup, depth + 1).neutral};
     }
     case TypeTag::kFunctionCallExp: {
       const auto& call = expression->AsFunctionCallExpression();

@@ -26,6 +26,7 @@
 #endif
 
 #include "common/platform/endian.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/string_util.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
@@ -7002,6 +7003,84 @@ bool EvalWindowFixedRowsInvertibleTierC0(
   state->sum_lo = static_cast<uint64_t>(su);
   state->sum_hi = static_cast<int64_t>(su >> 64U);
   return true;
+}
+
+size_t ScatterRowIndicesTierC0(const SwcScatterDesc& desc) noexcept {
+  if (desc.fanout_bits < SwcScatterDesc::kMinFanoutBits ||
+      desc.fanout_bits > SwcScatterDesc::kMaxFanoutBits ||
+      desc.bit_offset > 64U - desc.fanout_bits || desc.counts == nullptr ||
+      desc.cursors == nullptr || desc.swc_lines == nullptr ||
+      desc.swc_counts == nullptr) {
+    return 0;
+  }
+  const uint32_t fanout = 1U << desc.fanout_bits;
+  const uint32_t bucket_mask = fanout - 1U;
+  std::fill_n(desc.counts, fanout + 1U, uint32_t{0});
+  std::fill_n(desc.cursors, fanout, uint32_t{0});
+  std::fill_n(desc.swc_counts, fanout, uint32_t{0});
+  if (desc.count == 0U) {
+    if (desc.out_rejected != nullptr) *desc.out_rejected = 0U;
+    return 0;
+  }
+  if (desc.hashes == nullptr || desc.scattered_out == nullptr) {
+    return 0;
+  }
+
+  const bool has_bloom = desc.bloom_words != nullptr;
+  const bool has_phys = desc.phys_rows != nullptr;
+  auto bloom_ok = [&desc](uint64_t h) noexcept {
+    const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
+    return (desc.bloom_words[(h >> 32U) & desc.bloom_mask] & m) == m;
+  };
+
+  for (uint32_t i = 0; i < desc.count; ++i) {
+    const uint64_t h = desc.hashes[i];
+    if (has_bloom && !bloom_ok(h)) continue;
+    const uint32_t b =
+        static_cast<uint32_t>(h >> desc.bit_offset) & bucket_mask;
+    ++desc.counts[b + 1U];
+  }
+  uint32_t running = 0U;
+  for (uint32_t b = 0; b < fanout; ++b) {
+    desc.cursors[b] = running;
+    running += desc.counts[b + 1U];
+    desc.counts[b + 1U] = running;
+  }
+  if (desc.out_rejected != nullptr) {
+    *desc.out_rejected = desc.count - running;
+  }
+  if (running == 0U) {
+    return 0;
+  }
+
+  constexpr uint32_t kSlots = SwcScatterDesc::kLineSlots;
+  for (uint32_t i = 0; i < desc.count; ++i) {
+    const uint64_t h = desc.hashes[i];
+    if (has_bloom && !bloom_ok(h)) continue;
+    const uint32_t b =
+        static_cast<uint32_t>(h >> desc.bit_offset) & bucket_mask;
+    const uint32_t row = has_phys ? desc.phys_rows[i] : i;
+    uint32_t* line = desc.swc_lines + (static_cast<size_t>(b) * kSlots);
+    uint32_t sc = desc.swc_counts[b];
+    line[sc++] = row;
+    if (sc == kSlots) {
+      std::memcpy(desc.scattered_out + desc.cursors[b], line,
+                  kSlots * sizeof(uint32_t));
+      desc.cursors[b] += kSlots;
+      sc = 0U;
+    }
+    desc.swc_counts[b] = sc;
+  }
+  for (uint32_t b = 0; b < fanout; ++b) {
+    const uint32_t sc = desc.swc_counts[b];
+    if (sc == 0U) continue;
+    const uint32_t* line = desc.swc_lines + (static_cast<size_t>(b) * kSlots);
+    std::memcpy(desc.scattered_out + desc.cursors[b], line,
+                static_cast<size_t>(sc) * sizeof(uint32_t));
+    desc.cursors[b] += sc;
+    desc.swc_counts[b] = 0U;
+  }
+  return static_cast<size_t>(running);
 }
 
 }  // namespace tinylamb

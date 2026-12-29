@@ -8,17 +8,25 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/ce_feedback.hpp"
+#include "executor/executor_base.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/lambda_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/normalize/logical_tree.hpp"
+#include "plan/order_util.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "query/googlesql_frontend.hpp"
+#include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "type/collation.hpp"
 
@@ -6478,6 +6486,3789 @@ TEST(CascadesTest,
     EXPECT_GT(saw_ab_cb, 0U);
     EXPECT_FALSE(saw_opaque_d_in_cb);
   }
+}
+
+TEST(CascadesTest, LogicalPropertiesCteConsumerPropagationAndOrderDfsa) {
+  const Schema tsc(
+      "t",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("v", ValueType::kInt64),
+       Column("u", ValueType::kInt64, Constraint(Constraint::kUnique))});
+  const Schema csc(
+      "c1", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+             Column("b", ValueType::kInt64), Column("c", ValueType::kInt64),
+             Column("v", ValueType::kInt64), Column("u", ValueType::kInt64)});
+  const Schema c2sc(
+      "c2", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+             Column("b", ValueType::kInt64), Column("c", ValueType::kInt64),
+             Column("v", ValueType::kInt64), Column("u", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("w", ValueType::kInt64)});
+  const Schema dup_sc(
+      "dup_c",
+      {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+       Column("b", ValueType::kInt64), Column("c", ValueType::kInt64),
+       Column("v", ValueType::kInt64), Column("u", ValueType::kInt64),
+       Column("id", ValueType::kInt64), Column("w", ValueType::kInt64)});
+
+  Memo m;
+  m.SetTableSchemas({{"t", tsc},
+                     {"t$ci1", tsc},
+                     {"c1", csc},
+                     {"c2", c2sc},
+                     {"r", rsc},
+                     {"dup_c", dup_sc},
+                     {"rec_c", csc},
+                     {"unres_c", csc}});
+  (void)m.Build({"t", "t$ci1", "c1", "c2", "r", "dup_c", "rec_c", "unres_c"});
+  const plan_ir::CteId cid_shared = m.MutableCtes().Register(
+      plan_ir::CteMeta{.name = "shared_cte", .output_schema = csc});
+  const plan_ir::CteId cid_rec = m.MutableCtes().Register(plan_ir::CteMeta{
+      .name = "rec_cte", .is_recursive = true, .output_schema = csc});
+  const plan_ir::CteId cid_unres = m.MutableCtes().Register(
+      plan_ir::CteMeta{.name = "unres_cte", .output_schema = csc});
+
+  const GroupId gt = m.EnsureGroup({"t"});
+  const GroupId gt_ci = m.EnsureGroup({"t$ci1"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const Expression pred = CombineConjuncts(
+      {EqExp("t.c", Value(int64_t{7})),
+       BinaryExpressionExp(ColumnValueExp("t.a"), BinaryOperation::kEquals,
+                           ColumnValueExp("t.b"))});
+  const Expression pred_ci = CombineConjuncts(
+      {EqExp("t$ci1.c", Value(int64_t{7})),
+       BinaryExpressionExp(ColumnValueExp("t$ci1.a"), BinaryOperation::kEquals,
+                           ColumnValueExp("t$ci1.b")),
+       EqExp("t$ci1.v", Value(int64_t{99}))});
+  const GroupId gsel = m.EnsureDerivedGroup({"t"}, "cte_sel");
+  ASSERT_TRUE(m.AddExpression(
+      gsel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {gt},
+                              .predicate = pred}));
+  const GroupId gsel_ci = m.EnsureDerivedGroup({"t$ci1"}, "cte_sel_ci");
+  ASSERT_TRUE(m.AddExpression(
+      gsel_ci, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                 .children = {gt_ci},
+                                 .predicate = pred_ci}));
+
+  // Register 0-child consumer c2 BEFORE producer to verify invalidation.
+  const GroupId gc2 = m.EnsureDerivedGroup({"c2"}, "cons2");
+  ASSERT_TRUE(m.AddExpression(
+      gc2, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                             .table = "c2",
+                             .cte_id = cid_shared}));
+  EXPECT_FALSE(m.Get(gc2).logical_properties.IsUniqueOn({"c2.id"}));
+
+  const GroupId gprod = m.EnsureDerivedGroup({"t"}, "prod_shared");
+  ASSERT_TRUE(m.AddExpression(
+      gprod, LogicalExpression{.operation = LogicalOperator::kCteProducer,
+                               .children = {gsel},
+                               .cte_id = cid_shared}));
+  m.EnsureLogicalProperties(gc2);
+
+  // 1-child inlined consumer c1 (over cloned t$ci1) keeps distinct constants
+  // without leaking t$ci1.v = 99 into c2.
+  const GroupId gc1 = m.EnsureDerivedGroup({"c1"}, "cons1");
+  ASSERT_TRUE(m.AddExpression(
+      gc1, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                             .children = {gsel_ci},
+                             .table = "c1",
+                             .cte_id = cid_shared}));
+  m.EnsureLogicalProperties(gc1);
+
+  const auto& p1 = m.Get(gc1).logical_properties;
+  const auto& p2 = m.Get(gc2).logical_properties;
+  for (const auto& [lp, alias] :
+       std::array<std::pair<const LogicalProperties&, std::string>, 2>{
+           {{p1, "c1"}, {p2, "c2"}}}) {
+    EXPECT_TRUE(lp.IsUniqueOn({alias + ".id"})) << alias;
+    EXPECT_FALSE(lp.IsUniqueOn({alias + ".u"}, /*null_rejecting=*/false))
+        << alias;
+    EXPECT_TRUE(lp.IsUniqueOn({alias + ".u"}, /*null_rejecting=*/true))
+        << alias;
+    EXPECT_TRUE(lp.IsNotNull(alias + ".id")) << alias;
+    EXPECT_TRUE(lp.IsConstant(alias + ".c")) << alias;
+    EXPECT_TRUE(lp.AreEqual(alias + ".a", alias + ".b")) << alias;
+    EXPECT_TRUE(lp.Determines({alias + ".id"}, {alias + ".v"})) << alias;
+    const auto id_cid = m.ResolveColumnId(ColumnName(alias, "id"));
+    const auto v_cid = m.ResolveColumnId(ColumnName(alias, "v"));
+    const auto c_cid = m.ResolveColumnId(ColumnName(alias, "c"));
+    ASSERT_TRUE(id_cid && v_cid && c_cid);
+    EXPECT_TRUE(lp.not_null_column_ids.Test(id_cid->value)) << alias;
+    EXPECT_TRUE(lp.constant_column_ids.Test(c_cid->value)) << alias;
+    const bool has_id_v =
+        std::ranges::any_of(lp.functional_dependencies, [&](const auto& fd) {
+          return std::ranges::find(fd.determinant_ids, *id_cid) !=
+                     fd.determinant_ids.end() &&
+                 std::ranges::find(fd.dependent_ids, *v_cid) !=
+                     fd.dependent_ids.end();
+        });
+    EXPECT_TRUE(has_id_v) << alias;
+  }
+  EXPECT_TRUE(p1.IsConstant("c1.v"));
+  EXPECT_FALSE(p2.IsConstant("c2.v"));
+  EXPECT_FALSE(p1.AreEqual("c1.id", "c2.id"));
+  EXPECT_FALSE(p2.AreEqual("c1.id", "c2.id"));
+
+  // Duplicate bare column name in producer join fails closed for `id`.
+  const GroupId gj = m.EnsureDerivedGroup({"t", "r"}, "dup_j");
+  ASSERT_TRUE(m.AddExpression(
+      gj, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gt, gr},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp("t.a"), BinaryOperation::kEquals,
+                                ColumnValueExp("r.id"))}));
+  const GroupId gdup = m.EnsureDerivedGroup({"dup_c"}, "dup_cons");
+  ASSERT_TRUE(m.AddExpression(
+      gdup, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                              .children = {gj},
+                              .table = "dup_c",
+                              .output_schema = dup_sc}));
+  m.EnsureLogicalProperties(gdup);
+  const auto& pdup = m.Get(gdup).logical_properties;
+  EXPECT_FALSE(pdup.IsNotNull("dup_c.id"));
+  EXPECT_FALSE(pdup.IsUniqueOn({"dup_c.id"}));
+  EXPECT_FALSE(pdup.AreEqual("dup_c.a", "dup_c.id"));
+
+  // Recursive and unresolved CTE consumers fail closed.
+  const GroupId grec = m.EnsureDerivedGroup({"rec_c"}, "rec_cons");
+  ASSERT_TRUE(m.AddExpression(
+      grec, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                              .children = {gsel},
+                              .table = "rec_c",
+                              .cte_id = cid_rec}));
+  m.EnsureLogicalProperties(grec);
+  EXPECT_FALSE(m.Get(grec).logical_properties.IsUniqueOn({"rec_c.id"}));
+  EXPECT_FALSE(m.Get(grec).logical_properties.IsNotNull("rec_c.id"));
+  EXPECT_FALSE(m.Get(grec).logical_properties.IsConstant("rec_c.c"));
+
+  const GroupId gunres = m.EnsureDerivedGroup({"unres_c"}, "unres_cons");
+  ASSERT_TRUE(m.AddExpression(
+      gunres, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                                .table = "unres_c",
+                                .cte_id = cid_unres}));
+  m.EnsureLogicalProperties(gunres);
+  EXPECT_FALSE(m.Get(gunres).logical_properties.IsUniqueOn({"unres_c.id"}));
+
+  // OrderDfsa elides Sort over an inlined CTE consumer using remapped FD
+  // (c1.id -> c1.a, where c1.a is non-constant), even when wrapped in
+  // RelationRenamePlan(Projection(...)), while keeping Sort when shared_cte is
+  // true or when the non-constant key c1.a comes first.
+  const Plan leaf = std::make_shared<ValuesPlan>(tsc, std::vector<Row>{});
+  const Plan sorted_id = std::make_shared<SortPlan>(
+      leaf, std::vector<SortKey>{
+                SortKey{.expression = ColumnValueExp(ColumnName("t", "id")),
+                        .ascending = true,
+                        .nulls_first = true}});
+  const Plan inner_rn =
+      std::make_shared<RelationRenamePlan>(sorted_id, "t$ci1", "t");
+  const Plan inner_proj = std::make_shared<ProjectionPlan>(
+      inner_rn,
+      std::vector<NamedExpression>{
+          NamedExpression("id", ColumnValueExp(ColumnName("t$ci1", "id"))),
+          NamedExpression("a", ColumnValueExp(ColumnName("t$ci1", "a"))),
+          NamedExpression("b", ColumnValueExp(ColumnName("t$ci1", "b"))),
+          NamedExpression("c", ColumnValueExp(ColumnName("t$ci1", "c"))),
+          NamedExpression("v", ColumnValueExp(ColumnName("t$ci1", "v"))),
+          NamedExpression("u", ColumnValueExp(ColumnName("t$ci1", "u")))});
+  auto inlined_rn = std::make_shared<RelationRenamePlan>(inner_proj, "c1", "");
+  inlined_rn->SetSharedCte(false);
+  auto shared_rn = std::make_shared<RelationRenamePlan>(inner_proj, "c2", "");
+  shared_rn->SetSharedCte(true);
+
+  const ImplementationRuleSet impl = DefaultImplementationRules();
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const auto run_sort = [&](GroupId child_g, const Plan& child_plan,
+                            const std::string& alias, const std::string& col1,
+                            const std::string& col2, std::string_view tag) {
+    LogicalExpression le{
+        .operation = LogicalOperator::kSort,
+        .children = {child_g},
+        .target_list = {
+            NamedExpression(col1, ColumnValueExp(ColumnName(alias, col1))),
+            NamedExpression(col2, ColumnValueExp(ColumnName(alias, col2)))},
+        .sort_ascending = {true, true},
+        .sort_nulls_first = {true, true}};
+    const std::vector<BestPlan> ch{BestPlan{
+        .plan = child_plan, .estimated_rows = 100.0, .group = child_g}};
+    const GroupId sg = m.EnsureDerivedGroup({alias}, tag);
+    for (const auto& rule : impl.Rules()) {
+      if (rule.Name() == "sort") {
+        return rule.Apply(m, sg, le, ch, PhysicalProperties{}, rctx);
+      }
+    }
+    return std::vector<PlanAlternative>{};
+  };
+
+  OrderDfsa dfsa;
+  OrderDfsa::GroupContext gctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gc1), &inlined_rn->GetSchema(), &gctx);
+  const auto c1_id = m.ResolveColumnId(ColumnName("c1", "id"));
+  const auto c1_a = m.ResolveColumnId(ColumnName("c1", "a"));
+  ASSERT_TRUE(c1_id && c1_a);
+  EXPECT_EQ(dfsa.ReduceRequired(
+                gctx, dfsa.Intern(std::array<OrderAtom, 2>{
+                          {OrderAtom{*c1_id, true, true, Collation::kBinary},
+                           OrderAtom{*c1_a, true, true, Collation::kBinary}}})),
+            dfsa.Intern(std::array<OrderAtom, 1>{
+                {OrderAtom{*c1_id, true, true, Collation::kBinary}}}));
+
+  const auto inl_alts = run_sort(gc1, inlined_rn, "c1", "id", "a", "sort_c1_a");
+  ASSERT_EQ(inl_alts.size(), 1U);
+  EXPECT_EQ(inl_alts[0].plan.get(), inlined_rn.get());
+  EXPECT_DOUBLE_EQ(inl_alts[0].local_cost, 0.0);
+
+  const auto sh_alts = run_sort(gc2, shared_rn, "c2", "id", "a", "sort_c2_a");
+  ASSERT_FALSE(sh_alts.empty());
+  EXPECT_EQ(sh_alts[0].plan->NodeKind(), PlanKind::kSort);
+
+  // Ordering on non-key `c1.a` first is not satisfied by `c1.id` order, and
+  // mismatched target ColumnId fails closed through nested RelationRenamePlan.
+  const auto rev_alts =
+      run_sort(gc1, inlined_rn, "c1", "a", "id", "sort_c1_rev");
+  ASSERT_FALSE(rev_alts.empty());
+  EXPECT_NE(rev_alts[0].plan.get(), inlined_rn.get());
+  EXPECT_FALSE(SearchEngine::PlanPreservesColumnIdentity(
+      m, m.Get(gc1), *inlined_rn, ColumnName("c1", "id"), *c1_a));
+}
+
+TEST(CascadesTest, LogicalPropertiesAggregationColumnIdAndOrderDfsa) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
+            Column("s", ValueType::kVarChar), ci_col,
+            Column("d", ValueType::kDouble)});
+
+  Memo m;
+  m.SetTableSchemas({{"t", tsc}});
+  const GroupId gt = m.Build({"t"});
+
+  // Grouped aggregation registers non-shadowing output aliases once per Memo,
+  // splits binary vs und:ci dependents, and drops redundant `sum_x` in
+  // OrderDfsa even when `plan_sc == nullptr`.
+  const GroupId gagg = m.EnsureDerivedGroup({"t"}, "agg_k");
+  const Expression sum_x_expr = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression max_ci_expr = AggregateExpressionExp(
+      AggregationType::kMax, ColumnValueExp(ColumnName("t", "ci")));
+  ASSERT_TRUE(m.AddExpression(
+      gagg, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {gt},
+                .target_list = {
+                    NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                    NamedExpression("sum_x", sum_x_expr),
+                    NamedExpression("max_ci", max_ci_expr)},
+                .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  const size_t reg_count_after_first = m.Columns().ColumnCount();
+  const auto k_cid = m.ResolveColumnId(ColumnName("t", "k"));
+  const auto sum_cid = m.Columns().FindColumn("", "sum_x");
+  ASSERT_TRUE(k_cid && sum_cid);
+  EXPECT_FALSE(m.Columns().LookupColumn(*sum_cid)->table_occ.Valid());
+
+  // Re-deriving is idempotent and does not inflate ColumnRegistry.
+  m.Get(gagg).logical_properties_stale = true;
+  m.EnsureLogicalProperties(gagg);
+  EXPECT_EQ(m.Columns().ColumnCount(), reg_count_after_first);
+  EXPECT_EQ(m.Columns().FindColumn("", "sum_x"), sum_cid);
+
+  // Separate Memo has independent per-Memo ColumnRegistry state.
+  Memo other_memo;
+  other_memo.SetTableSchemas({{"t", tsc}});
+  (void)other_memo.Build({"t"});
+  EXPECT_FALSE(other_memo.Columns().FindColumn("", "sum_x").has_value());
+
+  OrderDfsa dfsa;
+  OrderDfsa::GroupContext gctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gagg), /*plan_sc=*/nullptr, &gctx);
+  const uint32_t s_k = dfsa.Intern(std::array<OrderAtom, 1>{
+      {OrderAtom{*k_cid, true, true, Collation::kBinary}}});
+  const uint32_t s_k_sum = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*k_cid, true, true, Collation::kBinary},
+       OrderAtom{*sum_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(gctx, s_k_sum), s_k);
+
+  // Shadowing a base column (`SUM(t.x) AS x`) must not attach `t.x` or inflate
+  // the registry with an alias for `x`.
+  const auto x_cid = m.ResolveColumnId(ColumnName("t", "x"));
+  ASSERT_TRUE(x_cid.has_value());
+  const GroupId gshadow = m.EnsureDerivedGroup({"t"}, "agg_shadow");
+  ASSERT_TRUE(m.AddExpression(
+      gshadow,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("x", sum_x_expr)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_FALSE(m.Get(gshadow).logical_properties.Determines({"t.k"}, {"x"}));
+  EXPECT_FALSE(m.Get(gshadow).logical_properties.Determines({"t.k"}, {"t.x"}));
+
+  // ImplSort elides Sort(t.k, sum_x) over StreamAggregate ordered by t.k.
+  const Plan leaf = std::make_shared<ValuesPlan>(tsc, std::vector<Row>{});
+  const Plan sorted_k = std::make_shared<SortPlan>(
+      leaf, std::vector<SortKey>{
+                SortKey{.expression = ColumnValueExp(ColumnName("t", "k")),
+                        .ascending = true,
+                        .nulls_first = true}});
+  AggregatePayload payload;
+  payload.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName("t", "k")))};
+  payload.aggregates = {NamedExpression("sum_x", sum_x_expr),
+                        NamedExpression("max_ci", max_ci_expr)};
+  const Plan stream_agg = std::make_shared<StreamAggregatePlan>(
+      sorted_k, payload, /*order_proven_by_planner=*/true);
+  const Plan hash_agg = std::make_shared<HashAggregatePlan>(leaf, payload);
+  const ImplementationRuleSet impl = DefaultImplementationRules();
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const auto apply_sort = [&](GroupId cg, const Plan& cp,
+                              std::vector<ColumnName> cols,
+                              std::string_view tag) {
+    LogicalExpression le{.operation = LogicalOperator::kSort, .children = {cg}};
+    for (const ColumnName& cn : cols) {
+      le.target_list.emplace_back(cn.name, ColumnValueExp(cn));
+      le.sort_ascending.push_back(true);
+      le.sort_nulls_first.push_back(true);
+    }
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = cp, .estimated_rows = 100.0, .group = cg}};
+    const GroupId sg = m.EnsureDerivedGroup({"t"}, tag);
+    for (const auto& rule : impl.Rules()) {
+      if (rule.Name() == "sort") {
+        return rule.Apply(m, sg, le, ch, PhysicalProperties{}, rctx);
+      }
+    }
+    return std::vector<PlanAlternative>{};
+  };
+  const auto elided_alts = apply_sort(
+      gagg, stream_agg, {ColumnName("t", "k"), ColumnName("", "sum_x")},
+      "sort_agg_elide");
+  ASSERT_EQ(elided_alts.size(), 1U);
+  EXPECT_EQ(elided_alts[0].plan.get(), stream_agg.get());
+  EXPECT_DOUBLE_EQ(elided_alts[0].local_cost, 0.0);
+
+  const auto rev_agg_alts = apply_sort(
+      gagg, stream_agg, {ColumnName("", "sum_x"), ColumnName("t", "k")},
+      "sort_agg_rev");
+  ASSERT_FALSE(rev_agg_alts.empty());
+  EXPECT_NE(rev_agg_alts[0].plan.get(), stream_agg.get());
+
+  // SearchEngine enforcer drops redundant `sum_x` when sorting HashAggregate.
+  {
+    Memo em;
+    em.SetTableSchemas({{"t", tsc}});
+    const GroupId egt = em.Build({"t"});
+    const GroupId egagg = em.EnsureDerivedGroup({"t"}, "eagg");
+    ASSERT_TRUE(em.AddExpression(
+        egagg,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {egt},
+            .target_list = {
+                NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                NamedExpression("sum_x", sum_x_expr)},
+            .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+    ImplementationRuleSet custom_impl;
+    custom_impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = leaf, .local_cost = 1.0, .estimated_rows = 100.0}};
+        },
+        LogicalOperator::kScan));
+    custom_impl.Add(ImplementationRule(
+        "agg", Pattern::Op(LogicalOperator::kAggregation, {Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = hash_agg, .local_cost = 10.0, .estimated_rows = 50.0}};
+        },
+        LogicalOperator::kAggregation));
+    const RuleSet empty_rules;
+    SearchEngine se(std::move(em), empty_rules);
+    PhysicalProperties req;
+    req.ordering = {ColumnName("t", "k"), ColumnName("", "sum_x")};
+    req.sort_ascending = {true, true};
+    req.sort_nulls_first = {true, true};
+    req.ordering_required = true;
+    const auto best = se.Optimize(egagg, req, custom_impl, rctx);
+    ASSERT_TRUE(best.has_value());
+    ASSERT_EQ(best->plan->NodeKind(), PlanKind::kSort);
+    const auto& sp = static_cast<const SortPlan&>(*best->plan);
+    EXPECT_EQ(sp.Keys().size(), 1U);
+  }
+
+  // Ungrouped scalar aggregation marks output alias constant (not NOT NULL)
+  // and elides Sort over HashAggregate.
+  const GroupId gscalar = m.EnsureDerivedGroup({"t"}, "agg_scalar");
+  ASSERT_TRUE(m.AddExpression(
+      gscalar, LogicalExpression{
+                   .operation = LogicalOperator::kAggregation,
+                   .children = {gt},
+                   .target_list = {NamedExpression("total_x", sum_x_expr)}}));
+  const auto total_cid = m.Columns().FindColumn("", "total_x");
+  ASSERT_TRUE(total_cid.has_value());
+  const auto& sp = m.Get(gscalar).logical_properties;
+  EXPECT_TRUE(sp.IsConstant("total_x"));
+  EXPECT_TRUE(sp.Determines({}, {"total_x"}));
+  EXPECT_TRUE(sp.constant_column_ids.Test(total_cid->value));
+  EXPECT_FALSE(sp.IsNotNull("total_x"));
+  AggregatePayload spayload;
+  spayload.aggregates = {NamedExpression("total_x", sum_x_expr)};
+  const Plan scalar_agg = std::make_shared<HashAggregatePlan>(leaf, spayload);
+  const auto scalar_sort_alts = apply_sort(
+      gscalar, scalar_agg, {ColumnName("", "total_x")}, "sort_scalar_elide");
+  ASSERT_EQ(scalar_sort_alts.size(), 1U);
+  EXPECT_EQ(scalar_sort_alts[0].plan.get(), scalar_agg.get());
+
+  // und:ci group key: GROUP BY folds t.ci under und:ci, so t.ci (und:ci)
+  // determines binary sum_x_ci, while min_ci_g keeps dep_collation = und:ci
+  // (binary tie-breaker on min_ci_g is retained; und:ci is dropped). Use
+  // distinct aliases per aggregation group so each remains unambiguous.
+  const GroupId gci = m.EnsureDerivedGroup({"t"}, "agg_ci");
+  ASSERT_TRUE(m.AddExpression(
+      gci, LogicalExpression{
+               .operation = LogicalOperator::kAggregation,
+               .children = {gt},
+               .target_list = {
+                   NamedExpression("ci", ColumnValueExp(ColumnName("t", "ci"))),
+                   NamedExpression("sum_x_ci", sum_x_expr),
+                   NamedExpression("min_ci_g", max_ci_expr)},
+               .grouping_sets = {ColumnValueExp(ColumnName("t", "ci"))}}));
+  const auto ci_cid = m.ResolveColumnId(ColumnName("t", "ci"));
+  const auto sum_ci_cid = m.Columns().FindColumn("", "sum_x_ci");
+  const auto min_ci_g_cid = m.Columns().FindColumn("", "min_ci_g");
+  ASSERT_TRUE(ci_cid && sum_ci_cid && min_ci_g_cid);
+  OrderDfsa::GroupContext ci_ctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gci), nullptr, &ci_ctx);
+  const uint32_t s_ci_only = dfsa.Intern(std::array<OrderAtom, 1>{
+      {OrderAtom{*ci_cid, true, true, Collation::kCaseInsensitive}}});
+  const uint32_t s_ci_sum = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*ci_cid, true, true, Collation::kCaseInsensitive},
+       OrderAtom{*sum_ci_cid, true, true, Collation::kBinary}}});
+  const uint32_t s_ci_min_bin = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*ci_cid, true, true, Collation::kCaseInsensitive},
+       OrderAtom{*min_ci_g_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(ci_ctx, s_ci_sum), s_ci_only);
+  EXPECT_EQ(dfsa.ReduceRequired(ci_ctx, s_ci_min_bin), s_ci_min_bin);
+
+  // Binary key sorted under und:ci, DOUBLE group key, UNION ALL (expanded
+  // GROUPING SETS), and mismatched grouping.
+  const GroupId gs = m.EnsureDerivedGroup({"t"}, "agg_s");
+  ASSERT_TRUE(m.AddExpression(
+      gs, LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {gt},
+              .target_list = {
+                  NamedExpression("s", ColumnValueExp(ColumnName("t", "s"))),
+                  NamedExpression("sum_x_s", sum_x_expr),
+                  NamedExpression("max_ci_s", max_ci_expr)},
+              .grouping_sets = {ColumnValueExp(ColumnName("t", "s"))}}));
+  const auto s_cid = m.ResolveColumnId(ColumnName("t", "s"));
+  const auto sum_s_cid = m.Columns().FindColumn("", "sum_x_s");
+  const auto max_ci_s_cid = m.Columns().FindColumn("", "max_ci_s");
+  ASSERT_TRUE(s_cid && sum_s_cid && max_ci_s_cid);
+  OrderDfsa::GroupContext s_ctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gs), nullptr, &s_ctx);
+  const uint32_t s_bin_s_sum = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kBinary},
+       OrderAtom{*sum_s_cid, true, true, Collation::kBinary}}});
+  const uint32_t s_bin_s = dfsa.Intern(std::array<OrderAtom, 1>{
+      {OrderAtom{*s_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_bin_s_sum), s_bin_s);
+  const uint32_t s_ci_req_sum = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kCaseInsensitive},
+       OrderAtom{*sum_s_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_ci_req_sum), s_ci_req_sum);
+  // Binary LHS -> und:ci RHS must keep det_collation = kBinary so coarse
+  // und:ci ordering on `s` never drops `max_ci_s`.
+  const uint32_t s_ci_req_max_ci = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kCaseInsensitive},
+       OrderAtom{*max_ci_s_cid, false, false, Collation::kCaseInsensitive}}});
+  const uint32_t s_bin_req_max_ci = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kBinary},
+       OrderAtom{*max_ci_s_cid, false, false, Collation::kCaseInsensitive}}});
+  const uint32_t s_bin_req_max_bin = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*s_cid, true, true, Collation::kBinary},
+       OrderAtom{*max_ci_s_cid, false, false, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_ci_req_max_ci), s_ci_req_max_ci);
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_bin_req_max_ci), s_bin_s);
+  EXPECT_EQ(dfsa.ReduceRequired(s_ctx, s_bin_req_max_bin), s_bin_req_max_bin);
+
+  const GroupId gd = m.EnsureDerivedGroup({"t"}, "agg_d");
+  ASSERT_TRUE(m.AddExpression(
+      gd, LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {gt},
+              .target_list = {
+                  NamedExpression("d", ColumnValueExp(ColumnName("t", "d"))),
+                  NamedExpression("sum_x", sum_x_expr)},
+              .grouping_sets = {ColumnValueExp(ColumnName("t", "d"))}}));
+  EXPECT_TRUE(m.Get(gd).logical_properties.functional_dependencies.empty());
+
+  const GroupId gua = m.EnsureDerivedGroup({"t"}, "agg_gsets_ua");
+  ASSERT_TRUE(m.AddExpression(
+      gua, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                             .children = {gagg, gagg}}));
+  EXPECT_TRUE(m.Get(gua).logical_properties.functional_dependencies.empty());
+
+  const GroupId gmis = m.EnsureDerivedGroup({"t"}, "agg_mismatch");
+  ASSERT_TRUE(m.AddExpression(
+      gmis, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {gt},
+                .target_list = {
+                    NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                    NamedExpression("sum_x", sum_x_expr)},
+                .partition_by = {ColumnValueExp(ColumnName("t", "x"))},
+                .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_TRUE(m.Get(gmis).logical_properties.functional_dependencies.empty());
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+  auto db = Database::Create("agg_fd_od_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  engine.SetBypassPlanCache(true);
+  engine.SetBypassTemplateCache(true);
+  auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    StatusOr<Executor> prep = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(prep.HasValue()) << sql << "\n" << engine.LastError();
+    std::vector<Row> rows;
+    if (prep.HasValue()) {
+      Row row;
+      while (prep.Value()->Next(&row, nullptr)) {
+        rows.push_back(row);
+      }
+    }
+    return rows;
+  };
+  {
+    TransactionContext ctx = db->BeginContext();
+    (void)run(ctx,
+              "CREATE TABLE ag (k INT64, x INT64, s STRING, "
+              "ci STRING COLLATE 'und:ci')");
+    (void)run(ctx,
+              "INSERT INTO ag VALUES (1, 10, 'A', 'A'), (1, 5, 'a', 'a'), "
+              "(NULL, 7, 'a', 'a'), (2, 100, 'b', 'b')");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  // Binary GROUP BY s yields ('A', 10) and ('a', 12); ORDER BY s COLLATE
+  // 'und:ci', sum_x DESC must put ('a', 12) before ('A', 10).
+  const auto r_ci_tie = run(ctx,
+                            "SELECT s, SUM(x) AS sum_x FROM ag GROUP BY s "
+                            "ORDER BY s COLLATE 'und:ci' ASC, sum_x DESC");
+  ASSERT_EQ(r_ci_tie.size(), 3U);
+  EXPECT_EQ(r_ci_tie[0][0], Value("a"));
+  EXPECT_EQ(r_ci_tie[0][1], Value(int64_t{12}));
+  EXPECT_EQ(r_ci_tie[1][0], Value("A"));
+  EXPECT_EQ(r_ci_tie[1][1], Value(int64_t{10}));
+
+  // GROUPING SETS ((k), ()) yields two NULL-key rows (7 and 122); ORDER BY k,
+  // sum_x DESC must order 122 before 7.
+  const auto r_gs =
+      run(ctx,
+          "SELECT k, SUM(x) AS sum_x FROM ag GROUP BY GROUPING SETS ((k), ()) "
+          "ORDER BY k ASC NULLS FIRST, sum_x DESC");
+  ASSERT_EQ(r_gs.size(), 4U);
+  EXPECT_TRUE(r_gs[0][0].IsNull());
+  EXPECT_EQ(r_gs[0][1], Value(int64_t{122}));
+  EXPECT_TRUE(r_gs[1][0].IsNull());
+  EXPECT_EQ(r_gs[1][1], Value(int64_t{7}));
+
+  // Standard GROUP BY k ORDER BY k, sum_x preserves exact grouped totals.
+  const auto r_k = run(
+      ctx,
+      "SELECT k, SUM(x) AS sum_x FROM ag GROUP BY k ORDER BY k ASC, sum_x ASC");
+  ASSERT_EQ(r_k.size(), 3U);
+  EXPECT_TRUE(r_k[0][0].IsNull());
+  EXPECT_EQ(r_k[0][1], Value(int64_t{7}));
+  EXPECT_EQ(r_k[1][0], Value(int64_t{1}));
+  EXPECT_EQ(r_k[1][1], Value(int64_t{15}));
+  EXPECT_EQ(r_k[2][0], Value(int64_t{2}));
+  EXPECT_EQ(r_k[2][1], Value(int64_t{100}));
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
+TEST(CascadesTest, LogicalPropertiesJoinFdAndCkPropagationAndOrderDfsa) {
+  auto eq_cols = [](std::string_view l, std::string_view r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  auto is_ndf_cols = [](std::string_view l, std::string_view r) {
+    return BinaryExpressionExp(ColumnValueExp(l),
+                               BinaryOperation::kIsNotDistinctFrom,
+                               ColumnValueExp(r));
+  };
+  Column r_ci("ci", ValueType::kVarChar);
+  r_ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema lsc(
+      "l",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("fk", ValueType::kInt64), Column("x", ValueType::kInt64),
+       Column("non_key", ValueType::kInt64)});
+  const Schema rsc(
+      "r",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("fk", ValueType::kInt64), Column("v", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("non_key", ValueType::kInt64),
+       Column("u", ValueType::kInt64, Constraint(Constraint::kUnique)), r_ci});
+
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const GroupId gr_const = m.EnsureDerivedGroup({"r"}, "r_const");
+  ASSERT_TRUE(m.AddExpression(
+      gr_const,
+      LogicalExpression{.operation = LogicalOperator::kSelection,
+                        .children = {gr},
+                        .predicate = EqExp("r.c", Value(int64_t{5}))}));
+
+  const auto has_direct_fd = [](const LogicalProperties& lp,
+                                const std::string& det,
+                                const std::string& dep) {
+    return std::ranges::any_of(lp.functional_dependencies, [&](const auto& fd) {
+      return fd.determinant == std::unordered_set<std::string>{det} &&
+             fd.dependent.contains(dep);
+    });
+  };
+
+  // 1. kCrossJoin: union of FDs, CK = ck_L U ck_R (never ck_L alone), capped.
+  const GroupId gcross = m.EnsureDerivedGroup({"l", "r"}, "cross_lr");
+  ASSERT_TRUE(m.AddExpression(
+      gcross, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                .children = {gl, gr}}));
+  const auto& pc = m.Get(gcross).logical_properties;
+  EXPECT_TRUE(pc.Determines({"l.id"}, {"l.x"}));
+  EXPECT_TRUE(pc.Determines({"r.id"}, {"r.v"}));
+  EXPECT_FALSE(pc.IsUniqueOn({"l.id"}));
+  EXPECT_FALSE(pc.IsUniqueOn({"r.id"}));
+  EXPECT_TRUE(pc.IsUniqueOn({"l.id", "r.id"}));
+  {
+    std::vector<Column> many_cols;
+    for (int i = 0; i < 6; ++i) {
+      Column col("k" + std::to_string(i), ValueType::kInt64,
+                 Constraint(Constraint::kUnique));
+      col.SetNotNull(true);
+      many_cols.push_back(std::move(col));
+    }
+    const Schema msc("m", many_cols);
+    Memo cm;
+    cm.SetTableSchemas({{"m1", msc}, {"m2", msc}});
+    (void)cm.Build({"m1", "m2"});
+    const GroupId gx = cm.EnsureDerivedGroup({"m1", "m2"}, "cross_cap");
+    ASSERT_TRUE(cm.AddExpression(
+        gx, LogicalExpression{
+                .operation = LogicalOperator::kCrossJoin,
+                .children = {cm.EnsureGroup({"m1"}), cm.EnsureGroup({"m2"})}}));
+    EXPECT_LE(cm.Get(gx).logical_properties.candidate_keys.size(), 16U);
+    EXPECT_EQ(cm.Get(gx).logical_properties.candidate_keys.size(), 16U);
+  }
+
+  // 2. LEFT OUTER on PK without residual.
+  const GroupId gloj = m.EnsureDerivedGroup({"l", "r"}, "loj_pk");
+  ASSERT_TRUE(m.AddExpression(
+      gloj, Memo::NewOuterJoin(gl, gr_const, eq_cols("l.fk", "r.id"), 0)));
+  const auto& ploj = m.Get(gloj).logical_properties;
+  EXPECT_TRUE(ploj.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(ploj.IsNotNull("l.id"));
+  EXPECT_FALSE(ploj.IsNotNull("r.id"));
+  EXPECT_FALSE(ploj.IsConstant("r.c"));
+  EXPECT_FALSE(has_direct_fd(ploj, "r.id", "r.v"));
+  EXPECT_TRUE(ploj.Determines({"l.id"}, {"l.x"}));
+  EXPECT_TRUE(ploj.Determines({"l.id"}, {"r.v"}));
+  EXPECT_TRUE(ploj.Determines({"l.fk"}, {"r.v"}));
+
+  // Verify binary r.v FD is not downgraded by sibling r.ci.
+  const auto l_fk_cid = m.ResolveColumnId(ColumnName("l", "fk"));
+  const auto r_v_cid = m.ResolveColumnId(ColumnName("r", "v"));
+  ASSERT_TRUE(l_fk_cid && r_v_cid);
+  OrderDfsa dfsa;
+  OrderDfsa::GroupContext loj_ctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gloj), nullptr, &loj_ctx);
+  const uint32_t s_lfk = dfsa.Intern(std::array<OrderAtom, 1>{
+      {OrderAtom{*l_fk_cid, true, true, Collation::kBinary}}});
+  const uint32_t s_lfk_rv = dfsa.Intern(std::array<OrderAtom, 2>{
+      {OrderAtom{*l_fk_cid, true, true, Collation::kBinary},
+       OrderAtom{*r_v_cid, true, true, Collation::kBinary}}});
+  EXPECT_EQ(dfsa.ReduceRequired(loj_ctx, s_lfk_rv), s_lfk);
+
+  // LEFT OUTER on nullable UNIQUE: `=` is null-rejecting (safe), IS NOT
+  // DISTINCT FROM is not (fails closed).
+  const GroupId gloj_u = m.EnsureDerivedGroup({"l", "r"}, "loj_u_eq");
+  ASSERT_TRUE(m.AddExpression(
+      gloj_u, Memo::NewOuterJoin(gl, gr, eq_cols("l.fk", "r.u"), 0)));
+  EXPECT_TRUE(m.Get(gloj_u).logical_properties.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(m.Get(gloj_u).logical_properties.Determines({"l.fk"}, {"r.v"}));
+
+  const GroupId gloj_u_ns = m.EnsureDerivedGroup({"l", "r"}, "loj_u_ns");
+  ASSERT_TRUE(m.AddExpression(
+      gloj_u_ns, Memo::NewOuterJoin(gl, gr, is_ndf_cols("l.fk", "r.u"), 0)));
+  EXPECT_FALSE(m.Get(gloj_u_ns).logical_properties.IsUniqueOn({"l.id"}));
+  EXPECT_FALSE(
+      m.Get(gloj_u_ns).logical_properties.Determines({"l.fk"}, {"r.v"}));
+  EXPECT_FALSE(
+      m.Get(gloj_u_ns).logical_properties.Determines({"l.id"}, {"r.v"}));
+
+  const GroupId gloj_pk_ns = m.EnsureDerivedGroup({"l", "r"}, "loj_pk_ns");
+  ASSERT_TRUE(m.AddExpression(
+      gloj_pk_ns, Memo::NewOuterJoin(gl, gr, is_ndf_cols("l.fk", "r.id"), 0)));
+  EXPECT_TRUE(m.Get(gloj_pk_ns).logical_properties.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(
+      m.Get(gloj_pk_ns).logical_properties.Determines({"l.fk"}, {"r.v"}));
+
+  // LEFT OUTER with residual: l.id -> r.v still holds, l.fk -> r.v does NOT.
+  const Expression res_pred = CombineConjuncts(
+      {eq_cols("l.fk", "r.id"),
+       BinaryExpressionExp(ColumnValueExp("l.x"), BinaryOperation::kGreaterThan,
+                           ConstantValueExp(Value(int64_t{0})))});
+  const GroupId gloj_res = m.EnsureDerivedGroup({"l", "r"}, "loj_res");
+  ASSERT_TRUE(
+      m.AddExpression(gloj_res, Memo::NewOuterJoin(gl, gr, res_pred, 0)));
+  const auto& ploj_res = m.Get(gloj_res).logical_properties;
+  EXPECT_TRUE(ploj_res.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(ploj_res.Determines({"l.id"}, {"r.v"}));
+  EXPECT_FALSE(ploj_res.Determines({"l.fk"}, {"r.v"}));
+
+  // LEFT OUTER on non-key right column: l.id -> l.x holds, no CK or r.* FD.
+  const GroupId gloj_nk = m.EnsureDerivedGroup({"l", "r"}, "loj_nk");
+  ASSERT_TRUE(m.AddExpression(
+      gloj_nk, Memo::NewOuterJoin(gl, gr, eq_cols("l.fk", "r.non_key"), 0)));
+  const auto& ploj_nk = m.Get(gloj_nk).logical_properties;
+  EXPECT_TRUE(ploj_nk.Determines({"l.id"}, {"l.x"}));
+  EXPECT_FALSE(ploj_nk.IsUniqueOn({"l.id"}));
+  EXPECT_FALSE(ploj_nk.Determines({"l.id"}, {"r.v"}));
+  EXPECT_FALSE(ploj_nk.Determines({"l.fk"}, {"r.v"}));
+
+  // RIGHT OUTER symmetric mirror (with and without residual).
+  const GroupId groj = m.EnsureDerivedGroup({"l", "r"}, "roj_pk");
+  ASSERT_TRUE(m.AddExpression(
+      groj, Memo::NewOuterJoin(gl, gr, eq_cols("r.fk", "l.id"), 1)));
+  const auto& proj = m.Get(groj).logical_properties;
+  EXPECT_TRUE(proj.IsUniqueOn({"r.id"}));
+  EXPECT_TRUE(proj.IsNotNull("r.id"));
+  EXPECT_FALSE(proj.IsNotNull("l.id"));
+  EXPECT_FALSE(has_direct_fd(proj, "l.id", "l.x"));
+  EXPECT_TRUE(proj.Determines({"r.id"}, {"r.v"}));
+  EXPECT_TRUE(proj.Determines({"r.id"}, {"l.x"}));
+  EXPECT_TRUE(proj.Determines({"r.fk"}, {"l.x"}));
+
+  const Expression r_res_pred = CombineConjuncts(
+      {eq_cols("r.fk", "l.id"),
+       BinaryExpressionExp(ColumnValueExp("r.v"), BinaryOperation::kGreaterThan,
+                           ConstantValueExp(Value(int64_t{0})))});
+  const GroupId groj_res = m.EnsureDerivedGroup({"l", "r"}, "roj_res");
+  ASSERT_TRUE(
+      m.AddExpression(groj_res, Memo::NewOuterJoin(gl, gr, r_res_pred, 1)));
+  EXPECT_TRUE(m.Get(groj_res).logical_properties.IsUniqueOn({"r.id"}));
+  EXPECT_TRUE(m.Get(groj_res).logical_properties.Determines({"r.id"}, {"l.x"}));
+  EXPECT_FALSE(
+      m.Get(groj_res).logical_properties.Determines({"r.fk"}, {"l.x"}));
+
+  // FULL OUTER: neither side's FDs, NOT NULLs, or constants propagate.
+  const GroupId gfoj = m.EnsureDerivedGroup({"l", "r"}, "foj_pk");
+  ASSERT_TRUE(m.AddExpression(
+      gfoj, Memo::NewOuterJoin(gl, gr_const, eq_cols("l.id", "r.id"), 2)));
+  const auto& pfoj = m.Get(gfoj).logical_properties;
+  EXPECT_TRUE(pfoj.functional_dependencies.empty());
+  EXPECT_FALSE(pfoj.IsNotNull("l.id"));
+  EXPECT_FALSE(pfoj.IsNotNull("r.id"));
+  EXPECT_FALSE(pfoj.IsConstant("r.c"));
+
+  // 3. kMark and kSingle (on kJoin).
+  const GroupId gmark = m.EnsureDerivedGroup({"l", "r"}, "join_mark");
+  ASSERT_TRUE(m.AddExpression(
+      gmark,
+      LogicalExpression{.operation = LogicalOperator::kJoin,
+                        .children = {gl, gr},
+                        .join_type = static_cast<uint8_t>(JoinKind::kMark)}));
+  EXPECT_TRUE(m.Get(gmark).logical_properties.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(m.Get(gmark).logical_properties.Determines({"l.id"}, {"l.x"}));
+  EXPECT_FALSE(m.Get(gmark).logical_properties.Determines({"l.id"}, {"r.v"}));
+
+  const GroupId gsingle = m.EnsureDerivedGroup({"l", "r"}, "join_single");
+  ASSERT_TRUE(m.AddExpression(
+      gsingle,
+      LogicalExpression{.operation = LogicalOperator::kJoin,
+                        .children = {gl, gr},
+                        .predicate = res_pred,
+                        .join_type = static_cast<uint8_t>(JoinKind::kSingle)}));
+  const auto& psing = m.Get(gsingle).logical_properties;
+  EXPECT_TRUE(psing.IsUniqueOn({"l.id"}));
+  EXPECT_TRUE(psing.Determines({"l.id"}, {"l.x"}));
+  EXPECT_TRUE(psing.Determines({"l.id"}, {"r.v"}));
+  EXPECT_FALSE(psing.IsNotNull("r.id"));
+
+  // 4. kApply across join kinds.
+  for (const JoinKind jk :
+       {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kNullAwareAnti,
+        JoinKind::kMark, JoinKind::kSingle, JoinKind::kInner,
+        JoinKind::kLeftOuter, JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+    const GroupId gap = m.EnsureDerivedGroup(
+        {"l", "r"}, "apply_fd_" + std::to_string(static_cast<unsigned>(jk)));
+    ASSERT_TRUE(m.AddExpression(
+        gap, LogicalExpression{.operation = LogicalOperator::kApply,
+                               .children = {gl, gr},
+                               .join_type = static_cast<uint8_t>(jk)}));
+    const auto& pa = m.Get(gap).logical_properties;
+    const bool left_preserved =
+        jk != JoinKind::kRightOuter && jk != JoinKind::kFullOuter;
+    const bool keeps_ck =
+        IsSemiOrAntiJoinKind(jk) || IsMarkOrSingleJoinKind(jk);
+    EXPECT_EQ(pa.Determines({"l.id"}, {"l.x"}), left_preserved)
+        << static_cast<unsigned>(jk);
+    EXPECT_EQ(pa.IsUniqueOn({"l.id"}), keeps_ck) << static_cast<unsigned>(jk);
+    EXPECT_EQ(pa.Determines({"l.id"}, {"r.v"}), jk == JoinKind::kSingle)
+        << static_cast<unsigned>(jk);
+  }
+
+  // 5. OrderDfsa Sort elimination over MergeJoinPlan (LEFT OUTER): elides
+  // Sort(l.fk, r.v) without residual, keeps Sort with residual.
+  const Plan l_leaf = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan r_leaf = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Plan l_sorted = std::make_shared<SortPlan>(
+      l_leaf, std::vector<SortKey>{
+                  SortKey{.expression = ColumnValueExp(ColumnName("l", "fk")),
+                          .ascending = true,
+                          .nulls_first = true}});
+  const Plan r_sorted = std::make_shared<SortPlan>(
+      r_leaf, std::vector<SortKey>{
+                  SortKey{.expression = ColumnValueExp(ColumnName("r", "id")),
+                          .ascending = true,
+                          .nulls_first = true}});
+  const Plan mj_loj = std::make_shared<MergeJoinPlan>(
+      l_sorted, std::vector<ColumnName>{ColumnName("l", "fk")}, r_sorted,
+      std::vector<ColumnName>{ColumnName("r", "id")}, JoinKind::kLeftOuter);
+  const ImplementationRuleSet impl = DefaultImplementationRules();
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const auto apply_join_sort = [&](GroupId jg, std::string_view tag) {
+    LogicalExpression le{
+        .operation = LogicalOperator::kSort,
+        .children = {jg},
+        .target_list = {
+            NamedExpression("fk", ColumnValueExp(ColumnName("l", "fk"))),
+            NamedExpression("v", ColumnValueExp(ColumnName("r", "v")))},
+        .sort_ascending = {true, true},
+        .sort_nulls_first = {true, true}};
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = mj_loj, .estimated_rows = 100.0, .group = jg}};
+    const GroupId sg = m.EnsureDerivedGroup({"l", "r"}, tag);
+    for (const auto& rule : impl.Rules()) {
+      if (rule.Name() == "sort") {
+        return rule.Apply(m, sg, le, ch, PhysicalProperties{}, rctx);
+      }
+    }
+    return std::vector<PlanAlternative>{};
+  };
+  const auto no_res_alts = apply_join_sort(gloj, "sort_loj_elide");
+  ASSERT_EQ(no_res_alts.size(), 1U);
+  EXPECT_EQ(no_res_alts[0].plan.get(), mj_loj.get());
+  EXPECT_DOUBLE_EQ(no_res_alts[0].local_cost, 0.0);
+
+  const auto with_res_alts = apply_join_sort(gloj_res, "sort_loj_keep");
+  ASSERT_FALSE(with_res_alts.empty());
+  for (const auto& alt : with_res_alts) {
+    EXPECT_NE(alt.plan.get(), mj_loj.get());
+  }
+
+  // 6. Live SQL ORDER BY tie parity.
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+  auto db = Database::Create("join_fd_od_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  engine.SetBypassPlanCache(true);
+  engine.SetBypassTemplateCache(true);
+  auto run = [&](TransactionContext& ctx, const std::string& sql) {
+    StatusOr<Executor> prep = engine.Prepare(ctx, sql);
+    EXPECT_TRUE(prep.HasValue()) << sql << "\n" << engine.LastError();
+    std::vector<Row> rows;
+    if (prep.HasValue()) {
+      Row row;
+      while (prep.Value()->Next(&row, nullptr)) {
+        rows.push_back(row);
+      }
+    }
+    return rows;
+  };
+  {
+    TransactionContext ctx = db->BeginContext();
+    (void)run(ctx, "CREATE TABLE jl (id INT64 PRIMARY KEY, fk INT64, x INT64)");
+    (void)run(ctx, "CREATE TABLE jr (id INT64 PRIMARY KEY, u INT64, v INT64)");
+    (void)run(ctx, "CREATE UNIQUE INDEX idx_jr_u ON jr (u)");
+    (void)run(ctx, "CREATE INDEX idx_jl_fk ON jl (fk)");
+    (void)run(ctx,
+              "INSERT INTO jl VALUES (1, 10, 1), (2, 10, -1), (3, NULL, 1)");
+    (void)run(ctx,
+              "INSERT INTO jr VALUES (10, 10, 50), (20, NULL, 100), "
+              "(30, NULL, 200)");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  // Residual turns row (2, 10, -1) into NULL-pad: r.v NULLS FIRST must put
+  // NULL before 50.
+  const auto r_res =
+      run(ctx,
+          "SELECT jl.id, jl.fk, jr.v FROM jl LEFT JOIN jr "
+          "ON jl.fk = jr.id AND jl.x > 0 "
+          "ORDER BY jl.fk ASC NULLS FIRST, jr.v ASC NULLS FIRST");
+  ASSERT_EQ(r_res.size(), 3U);
+  EXPECT_EQ(r_res[0][0], Value(int64_t{3}));
+  EXPECT_TRUE(r_res[0][2].IsNull());
+  EXPECT_EQ(r_res[1][0], Value(int64_t{2}));
+  EXPECT_TRUE(r_res[1][2].IsNull());
+  EXPECT_EQ(r_res[2][0], Value(int64_t{1}));
+  EXPECT_EQ(r_res[2][2], Value(int64_t{50}));
+
+  // Same query with r.v DESC NULLS LAST must flip (1, 50) before (2, NULL).
+  const auto r_res_desc =
+      run(ctx,
+          "SELECT jl.id, jl.fk, jr.v FROM jl LEFT JOIN jr "
+          "ON jl.fk = jr.id AND jl.x > 0 "
+          "ORDER BY jl.fk ASC NULLS FIRST, jr.v DESC NULLS LAST");
+  ASSERT_EQ(r_res_desc.size(), 3U);
+  EXPECT_EQ(r_res_desc[1][0], Value(int64_t{1}));
+  EXPECT_EQ(r_res_desc[1][2], Value(int64_t{50}));
+  EXPECT_EQ(r_res_desc[2][0], Value(int64_t{2}));
+  EXPECT_TRUE(r_res_desc[2][2].IsNull());
+
+  // IS NOT DISTINCT FROM on nullable UNIQUE r.u matches both NULL rows for
+  // jl.id = 3; ORDER BY jl.id, jr.v DESC must keep 200 before 100.
+  const auto r_ns = run(ctx,
+                        "SELECT jl.id, jr.v FROM jl LEFT JOIN jr "
+                        "ON jl.fk IS NOT DISTINCT FROM jr.u "
+                        "WHERE jl.id = 3 ORDER BY jl.id ASC, jr.v DESC");
+  ASSERT_EQ(r_ns.size(), 2U);
+  EXPECT_EQ(r_ns[0][1], Value(int64_t{200}));
+  EXPECT_EQ(r_ns[1][1], Value(int64_t{100}));
+
+  // FULL OUTER JOIN: unmatched jr rows NULL-pad jl.fk and jl.x; ORDER BY
+  // jl.fk NULLS FIRST, jr.v DESC preserves tie ordering among NULL jl.fk rows.
+  const auto r_foj =
+      run(ctx,
+          "SELECT jl.fk, jr.v FROM jl FULL OUTER JOIN jr ON jl.fk = jr.id "
+          "ORDER BY jl.fk ASC NULLS FIRST, jr.v DESC NULLS LAST");
+  ASSERT_EQ(r_foj.size(), 5U);
+  EXPECT_TRUE(r_foj[0][0].IsNull());
+  EXPECT_EQ(r_foj[0][1], Value(int64_t{200}));
+  EXPECT_TRUE(r_foj[1][0].IsNull());
+  EXPECT_EQ(r_foj[1][1], Value(int64_t{100}));
+  EXPECT_TRUE(r_foj[2][0].IsNull());
+  EXPECT_TRUE(r_foj[2][1].IsNull());
+  EXPECT_EQ(r_foj[3][0], Value(int64_t{10}));
+  EXPECT_EQ(r_foj[3][1], Value(int64_t{50}));
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
+TEST(CascadesTest, FdCollationDoesNotDowngradeDeterminantFromDependent) {
+  Column r_ci("ci", ValueType::kVarChar);
+  r_ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema lsc("l", {Column("s", ValueType::kVarChar,
+                                Constraint(Constraint::kPrimaryKey)),
+                         r_ci});
+  const Schema rsc("r", {Column("id", ValueType::kVarChar,
+                                Constraint(Constraint::kPrimaryKey)),
+                         r_ci, Column("v", ValueType::kInt64)});
+
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const GroupId gloj = m.EnsureDerivedGroup({"l", "r"}, "loj_s_ci");
+  ASSERT_TRUE(m.AddExpression(
+      gloj, Memo::NewOuterJoin(gl, gr,
+                               BinaryExpressionExp(ColumnValueExp("l.s"),
+                                                   BinaryOperation::kEquals,
+                                                   ColumnValueExp("r.id")),
+                               0)));
+
+  const auto l_s = m.ResolveColumnId(ColumnName("l", "s"));
+  const auto l_ci = m.ResolveColumnId(ColumnName("l", "ci"));
+  const auto r_ci_id = m.ResolveColumnId(ColumnName("r", "ci"));
+  const auto r_v = m.ResolveColumnId(ColumnName("r", "v"));
+  ASSERT_TRUE(l_s && l_ci && r_ci_id && r_v);
+
+  // Unknown-collation determinant and mixed (und:ci, binary) determinant must
+  // both fail closed to det_collation = kBinary.
+  const plan_ir::ColumnId unk_id = m.MutableColumns().RegisterSynthetic("unk");
+  m.Get(gloj).logical_properties.functional_dependencies.push_back(
+      FunctionalDependency{.determinant = {"unk"},
+                           .dependent = {"r.ci"},
+                           .determinant_ids = {unk_id},
+                           .dependent_ids = {*r_ci_id}});
+  m.Get(gloj).logical_properties.functional_dependencies.push_back(
+      FunctionalDependency{.determinant = {"l.ci", "l.s"},
+                           .dependent = {"r.v"},
+                           .determinant_ids = {*l_ci, *l_s},
+                           .dependent_ids = {*r_v}});
+
+  OrderDfsa dfsa;
+  OrderDfsa::GroupContext ctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(gloj), nullptr, &ctx);
+
+  const uint32_t ls_ci_rci_ci = dfsa.Intern(std::vector<OrderAtom>{
+      {*l_s, true, true, Collation::kCaseInsensitive},
+      {*r_ci_id, false, false, Collation::kCaseInsensitive}});
+  const uint32_t ls_bin = dfsa.Intern(
+      std::vector<OrderAtom>{{*l_s, true, true, Collation::kBinary}});
+  const uint32_t ls_bin_rci_ci = dfsa.Intern(std::vector<OrderAtom>{
+      {*l_s, true, true, Collation::kBinary},
+      {*r_ci_id, false, false, Collation::kCaseInsensitive}});
+  const uint32_t unk_ci_rci_ci = dfsa.Intern(std::vector<OrderAtom>{
+      {unk_id, true, true, Collation::kCaseInsensitive},
+      {*r_ci_id, false, false, Collation::kCaseInsensitive}});
+  const uint32_t mix_ci_rv = dfsa.Intern(
+      std::vector<OrderAtom>{{*l_ci, true, true, Collation::kCaseInsensitive},
+                             {*l_s, true, true, Collation::kCaseInsensitive},
+                             {*r_v, false, false, Collation::kBinary}});
+
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, ls_ci_rci_ci), ls_ci_rci_ci);
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, ls_bin_rci_ci), ls_bin);
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, unk_ci_rci_ci), unk_ci_rci_ci);
+  EXPECT_EQ(dfsa.ReduceRequired(ctx, mix_ci_rv), mix_ci_rv);
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+  auto db = Database::Create("fd_coll_dir_" + RandomString()).MoveValue();
+  SqlEngine engine(*db);
+  engine.SetBypassPlanCache(true);
+  engine.SetBypassTemplateCache(true);
+  auto run = [&](TransactionContext& tc, const std::string& sql) {
+    StatusOr<Executor> prep = engine.Prepare(tc, sql);
+    EXPECT_TRUE(prep.HasValue()) << sql << "\n" << engine.LastError();
+    std::vector<Row> rows;
+    if (prep.HasValue()) {
+      Row row;
+      while (prep.Value()->Next(&row, nullptr)) {
+        rows.push_back(row);
+      }
+    }
+    return rows;
+  };
+  {
+    TransactionContext tc = db->BeginContext();
+    (void)run(
+        tc, "CREATE TABLE fc (s STRING, ci STRING COLLATE 'und:ci', x INT64)");
+    (void)run(
+        tc,
+        "INSERT INTO fc VALUES ('A', 'a', 10), ('a', 'Z', 5), ('b', 'm', 1)");
+    ASSERT_SUCCESS(tc.PreCommit());
+  }
+  TransactionContext tc = db->BeginContext();
+  const auto r_min =
+      run(tc,
+          "SELECT s, MIN(ci) AS min_ci FROM fc GROUP BY s "
+          "ORDER BY s COLLATE 'und:ci' ASC, min_ci COLLATE 'und:ci' DESC");
+  ASSERT_EQ(r_min.size(), 3U);
+  EXPECT_EQ(r_min[0][0], Value("a"));
+  EXPECT_EQ(r_min[0][1], Value("Z"));
+  EXPECT_EQ(r_min[1][0], Value("A"));
+  EXPECT_EQ(r_min[1][1], Value("a"));
+
+  const auto r_ci_grp = run(tc,
+                            "SELECT ci, SUM(x) AS sum_x FROM fc GROUP BY ci "
+                            "ORDER BY ci COLLATE 'und:ci' ASC, sum_x DESC");
+  ASSERT_EQ(r_ci_grp.size(), 3U);
+  EXPECT_EQ(r_ci_grp[0][1], Value(int64_t{10}));
+  EXPECT_EQ(r_ci_grp[1][1], Value(int64_t{1}));
+  EXPECT_EQ(r_ci_grp[2][1], Value(int64_t{5}));
+  ASSERT_SUCCESS(tc.Abort());
+  db->DeleteAll();
+}
+
+TEST(CascadesTest, AggregationAliasedKeyAndCteConsumerSchemaCollision) {
+  Column only_t("only_t", ValueType::kInt64);
+  only_t.SetNotNull(true);
+  const Schema tsc(
+      "t",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
+       Column("y", ValueType::kInt64), only_t});
+  // `r.id` is nullable and carries no properties in `sp`.
+  const Schema rsc(
+      "r", {Column("id", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema c_agg_sc(
+      "c_agg", {Column("a", ValueType::kInt64), Column("k", ValueType::kInt64),
+                Column("sum_y", ValueType::kInt64)});
+  const Schema c_join_sc("c_join", {Column("id", ValueType::kInt64),
+                                    Column("only_t", ValueType::kInt64)});
+
+  Memo m;
+  m.SetTableSchemas({{"t", tsc}, {"r", rsc}});
+  (void)m.Build({"t", "r"});
+  ASSERT_TRUE(m.RegisterAuxRelation("c_agg"));
+  ASSERT_TRUE(m.RegisterAuxRelation("c_join"));
+  const GroupId gt = m.EnsureGroup({"t"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const Expression sum_x = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression sum_y = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "y")));
+
+  // (a) `t.k AS a, SUM(t.x) AS k, SUM(t.y) AS sum_y`: raw `t.k` must not leak.
+  const GroupId gagg = m.EnsureDerivedGroup({"t"}, "agg_rename_k");
+  ASSERT_TRUE(m.AddExpression(
+      gagg,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("a", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("k", sum_x), NamedExpression("sum_y", sum_y)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  const auto& ap = m.Get(gagg).logical_properties;
+  EXPECT_FALSE(ap.IsUniqueOn({"t.k"}));
+  EXPECT_TRUE(ap.IsUniqueOn({"a"}));
+  EXPECT_FALSE(ap.Determines({"t.k"}, {"sum_y"}));
+  EXPECT_TRUE(ap.Determines({"a"}, {"sum_y"}));
+
+  const GroupId gc_agg = m.EnsureDerivedGroup({"c_agg"}, "cons_agg");
+  ASSERT_TRUE(m.AddExpression(
+      gc_agg, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                                .children = {gagg},
+                                .table = "c_agg",
+                                .output_schema = c_agg_sc}));
+  const auto& cap = m.Get(gc_agg).logical_properties;
+  EXPECT_FALSE(cap.IsUniqueOn({"c_agg.k"}));
+  EXPECT_TRUE(cap.IsUniqueOn({"c_agg.a"}));
+  EXPECT_FALSE(cap.Determines({"c_agg.k"}, {"c_agg.sum_y"}));
+  EXPECT_TRUE(cap.Determines({"c_agg.a"}, {"c_agg.sum_y"}));
+
+  // Alias shadowing base column `t.x` fails closed.
+  const GroupId gshadow = m.EnsureDerivedGroup({"t"}, "agg_alias_shadow");
+  ASSERT_TRUE(m.AddExpression(
+      gshadow,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("x", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("k", sum_y)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_TRUE(m.Get(gshadow).logical_properties.candidate_keys.empty());
+  EXPECT_TRUE(
+      m.Get(gshadow).logical_properties.functional_dependencies.empty());
+
+  // Duplicate output alias (`t.k AS a, SUM(t.y) AS a`) fails closed.
+  const GroupId gdup_alias = m.EnsureDerivedGroup({"t"}, "agg_dup_alias");
+  ASSERT_TRUE(m.AddExpression(
+      gdup_alias,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("a", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("a", sum_y)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_TRUE(m.Get(gdup_alias).logical_properties.candidate_keys.empty());
+
+  // Duplicate unaliased output (`t.k AS k, SUM(t.y) AS k`) fails closed.
+  const GroupId gdup_raw = m.EnsureDerivedGroup({"t"}, "agg_dup_raw");
+  ASSERT_TRUE(m.AddExpression(
+      gdup_raw,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("k", sum_y)},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+  EXPECT_TRUE(m.Get(gdup_raw).logical_properties.candidate_keys.empty());
+
+  // (b) Multi-relation kCteConsumer checks table_schemas even when `r.id` has
+  // no properties in `sp`, while keeping unambiguous `t.only_t`.
+  const GroupId gj = m.EnsureDerivedGroup({"t", "r"}, "join_tr_bare");
+  ASSERT_TRUE(m.AddExpression(
+      gj, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gt, gr},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp("t.k"), BinaryOperation::kEquals,
+                                ColumnValueExp("r.b"))}));
+  const GroupId gc_join = m.EnsureDerivedGroup({"c_join"}, "cons_join");
+  ASSERT_TRUE(m.AddExpression(
+      gc_join, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                                 .children = {gj},
+                                 .table = "c_join",
+                                 .output_schema = c_join_sc}));
+  const auto& cjp = m.Get(gc_join).logical_properties;
+  EXPECT_FALSE(cjp.IsNotNull("c_join.id"));
+  EXPECT_FALSE(cjp.IsUniqueOn({"c_join.id"}));
+  EXPECT_TRUE(cjp.IsNotNull("c_join.only_t"));
+}
+
+TEST(CascadesTest, SyntheticAggAliasCollisionAcrossGroupsFailsClosed) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
+            Column("y", ValueType::kInt64), Column("s", ValueType::kVarChar),
+            ci_col});
+  const Expression sum_x = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "x")));
+  const Expression sum_y = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "y")));
+  const Expression min_ci = AggregateExpressionExp(
+      AggregationType::kMin, ColumnValueExp(ColumnName("t", "ci")));
+  const Expression max_s = AggregateExpressionExp(
+      AggregationType::kMax, ColumnValueExp(ColumnName("t", "s")));
+
+  // 1. Scalar agg + grouped agg sharing `__gw_agg_0`: distinct ColumnId is
+  // allocated, bare lookup becomes ambiguous, stale constant_column_ids bit is
+  // invalidated on the prior owner, and a 3rd group does not inflate the count.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId g_scalar = m.EnsureDerivedGroup({"t"}, "agg_scalar_gw");
+    ASSERT_TRUE(m.AddExpression(
+        g_scalar, LogicalExpression{
+                      .operation = LogicalOperator::kAggregation,
+                      .children = {gt},
+                      .target_list = {NamedExpression("__gw_agg_0", sum_x)}}));
+    const auto cid1 = m.Columns().FindColumn("", "__gw_agg_0");
+    ASSERT_TRUE(cid1.has_value());
+    EXPECT_TRUE(m.Get(g_scalar).logical_properties.constant_column_ids.Test(
+        cid1->value));
+    const size_t cnt_after_1 = m.Columns().ColumnCount();
+
+    const GroupId g_grp = m.EnsureDerivedGroup({"t"}, "agg_grp_gw");
+    ASSERT_TRUE(m.AddExpression(
+        g_grp,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gt},
+            .target_list = {
+                NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                NamedExpression("__gw_agg_0", sum_y)},
+            .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+    EXPECT_EQ(m.Columns().ColumnCount(), cnt_after_1 + 1);
+    EXPECT_FALSE(m.Columns().FindColumn("", "__gw_agg_0").has_value());
+    EXPECT_FALSE(
+        m.Get(g_grp).logical_properties.constant_column_ids.Test(cid1->value));
+
+    m.EnsureLogicalProperties(g_scalar);
+    EXPECT_FALSE(m.Get(g_scalar).logical_properties.constant_column_ids.Test(
+        cid1->value));
+
+    const GroupId g_third = m.EnsureDerivedGroup({"t"}, "agg_third_gw");
+    ASSERT_TRUE(m.AddExpression(
+        g_third, LogicalExpression{
+                     .operation = LogicalOperator::kAggregation,
+                     .children = {gt},
+                     .target_list = {NamedExpression("__gw_agg_0", sum_x)}}));
+    EXPECT_EQ(m.Columns().ColumnCount(), cnt_after_1 + 1);
+  }
+
+  // 2. Both derivation orders of und:ci vs binary `__gw_agg_0` fail closed.
+  for (const bool ci_first : {true, false}) {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const auto add_agg = [&](std::string_view tag, const Expression& expr) {
+      const GroupId g = m.EnsureDerivedGroup({"t"}, tag);
+      EXPECT_TRUE(m.AddExpression(
+          g, LogicalExpression{
+                 .operation = LogicalOperator::kAggregation,
+                 .children = {gt},
+                 .target_list = {
+                     NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+                     NamedExpression("__gw_agg_0", expr)},
+                 .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+      return g;
+    };
+    const GroupId g1 =
+        ci_first ? add_agg("agg_ci_gw", min_ci) : add_agg("agg_bin_gw", max_s);
+    const auto first_cid = m.Columns().FindColumn("", "__gw_agg_0");
+    ASSERT_TRUE(first_cid.has_value()) << ci_first;
+    const GroupId g2 =
+        ci_first ? add_agg("agg_bin_gw", max_s) : add_agg("agg_ci_gw", min_ci);
+    (void)g1;
+    (void)g2;
+    EXPECT_FALSE(m.Columns().FindColumn("", "__gw_agg_0").has_value())
+        << ci_first;
+  }
+
+  // 3. Pre-registered synthetic (as from SyncMemoColumnRegistry) still detects
+  // collisions across distinct kAggregation groups.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const plan_ir::ColumnId pre =
+        m.MutableColumns().RegisterSynthetic("__gw_agg_0");
+    const size_t cnt_pre = m.Columns().ColumnCount();
+    const GroupId g1 = m.EnsureDerivedGroup({"t"}, "agg_pre_1");
+    ASSERT_TRUE(m.AddExpression(
+        g1, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {gt},
+                .target_list = {NamedExpression("__gw_agg_0", sum_x)}}));
+    EXPECT_EQ(m.Columns().ColumnCount(), cnt_pre);
+    EXPECT_EQ(m.Columns().FindColumn("", "__gw_agg_0"), pre);
+
+    const GroupId g2 = m.EnsureDerivedGroup({"t"}, "agg_pre_2");
+    ASSERT_TRUE(m.AddExpression(
+        g2, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {gt},
+                .target_list = {NamedExpression("__gw_agg_0", sum_y)}}));
+    EXPECT_EQ(m.Columns().ColumnCount(), cnt_pre + 1);
+    EXPECT_FALSE(m.Columns().FindColumn("", "__gw_agg_0").has_value());
+  }
+}
+
+TEST(CascadesTest, OutputAliasCollisionAcrossOperatorsFailsClosed) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("s", ValueType::kVarChar), ci_col});
+  const auto col = [](std::string_view name) {
+    return ColumnValueExp(ColumnName("t", name));
+  };
+  const Expression sum_y =
+      AggregateExpressionExp(AggregationType::kSum, col("y"));
+  const Expression min_ci =
+      AggregateExpressionExp(AggregationType::kMin, col("ci"));
+  const auto agg = [](GroupId child, std::vector<NamedExpression> targets,
+                      std::vector<Expression> keys) {
+    return LogicalExpression{.operation = LogicalOperator::kAggregation,
+                             .children = {child},
+                             .target_list = std::move(targets),
+                             .grouping_sets = std::move(keys)};
+  };
+  const auto binds = [](const LogicalProperties& lp, plan_ir::ColumnId cid) {
+    return lp.constant_column_ids.Test(cid.value) ||
+           std::ranges::any_of(lp.functional_dependencies, [&](const auto& fd) {
+             return std::ranges::find(fd.determinant_ids, cid) !=
+                        fd.determinant_ids.end() ||
+                    std::ranges::find(fd.dependent_ids, cid) !=
+                        fd.dependent_ids.end();
+           });
+  };
+
+  // 1. `MIN(t.ci) AS a` (und:ci) vs. the binary aliased key `t.s AS a`: neither
+  // group may keep a ColumnId for `a`, in either derivation order.
+  for (const bool ci_first : {true, false}) {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const auto add_ci = [&] {
+      const GroupId g = m.EnsureDerivedGroup({"t"}, "agg_ci");
+      EXPECT_TRUE(m.AddExpression(
+          g, agg(gt,
+                 {NamedExpression("k", col("k")), NamedExpression("a", min_ci)},
+                 {col("k")})));
+      return g;
+    };
+    const auto add_key = [&] {
+      const GroupId g = m.EnsureDerivedGroup({"t"}, "agg_key");
+      EXPECT_TRUE(m.AddExpression(
+          g, agg(gt,
+                 {NamedExpression("a", col("s")), NamedExpression("sy", sum_y)},
+                 {col("s")})));
+      return g;
+    };
+    const GroupId g1 = ci_first ? add_ci() : add_key();
+    const auto cid = m.Columns().FindColumn("", "a");
+    ASSERT_TRUE(cid.has_value()) << ci_first;
+    ASSERT_TRUE(binds(m.Get(g1).logical_properties, *cid)) << ci_first;
+
+    const GroupId g2 = ci_first ? add_key() : add_ci();
+
+    EXPECT_FALSE(m.Columns().FindColumn("", "a").has_value()) << ci_first;
+    EXPECT_EQ(m.SyntheticAliasOwner("A"), kInvalidGroup) << ci_first;
+    EXPECT_FALSE(binds(m.Get(g1).logical_properties, *cid)) << ci_first;
+    EXPECT_FALSE(binds(m.Get(g2).logical_properties, *cid)) << ci_first;
+    const GroupId g_key = ci_first ? g2 : g1;
+    EXPECT_FALSE(m.Get(g_key).logical_properties.IsUniqueOn({"a"}));
+    EXPECT_FALSE(m.Get(g_key).logical_properties.Determines({"a"}, {"sy"}));
+  }
+
+  // 2. A scalar `SUM(t.y) AS a` constant never survives another group's
+  // kProjection / kWindow / aliased kAggregation key `a`. The owner and its
+  // dependents are re-derived on the spot and their caches invalidated.
+  for (const LogicalOperator op :
+       {LogicalOperator::kProjection, LogicalOperator::kWindow,
+        LogicalOperator::kAggregation}) {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId g_scalar = m.EnsureDerivedGroup({"t"}, "agg_scalar");
+    ASSERT_TRUE(
+        m.AddExpression(g_scalar, agg(gt, {NamedExpression("a", sum_y)}, {})));
+    const GroupId g_dep = m.EnsureDerivedGroup({"t"}, "limit_scalar");
+    ASSERT_TRUE(m.AddExpression(
+        g_dep, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                 .children = {g_scalar},
+                                 .limit_count = 1}));
+    const auto cid = m.Columns().FindColumn("", "a");
+    ASSERT_TRUE(cid.has_value());
+    ASSERT_TRUE(binds(m.Get(g_scalar).logical_properties, *cid));
+    ASSERT_TRUE(binds(m.Get(g_dep).logical_properties, *cid));
+    const GroupId g_other = m.EnsureDerivedGroup({"t"}, "other");
+    const uint64_t scalar_epoch = m.Get(g_scalar).merge_epoch;
+    const uint64_t dep_epoch = m.Get(g_dep).merge_epoch;
+    const size_t revision = m.Revision();
+    (void)m.DrainInvalidatedGroups();
+
+    LogicalExpression other{.operation = op,
+                            .children = {gt},
+                            .target_list = {NamedExpression("a", col("s"))}};
+    if (op == LogicalOperator::kAggregation) {
+      other.grouping_sets = {col("s")};
+    }
+    ASSERT_TRUE(m.AddExpression(g_other, std::move(other)));
+
+    EXPECT_FALSE(m.Columns().FindColumn("", "a").has_value());
+    EXPECT_FALSE(binds(m.Get(g_scalar).logical_properties, *cid));
+    EXPECT_FALSE(binds(m.Get(g_dep).logical_properties, *cid));
+    EXPECT_FALSE(binds(m.Get(g_other).logical_properties, *cid));
+    EXPECT_FALSE(m.Get(g_scalar).logical_properties_stale);
+    EXPECT_FALSE(m.Get(g_dep).logical_properties_stale);
+    EXPECT_GT(m.Get(g_scalar).merge_epoch, scalar_epoch);
+    EXPECT_GT(m.Get(g_dep).merge_epoch, dep_epoch);
+    // One bump for the added expression plus one for the invalidation.
+    EXPECT_GE(m.Revision(), revision + 2);
+    const auto invalidated = m.DrainInvalidatedGroups();
+    EXPECT_TRUE(std::ranges::find(invalidated, g_scalar) != invalidated.end());
+    EXPECT_TRUE(std::ranges::find(invalidated, g_dep) != invalidated.end());
+  }
+
+  // 3. A kProjection owner blocks a later aggregate from binding `a`.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId g_proj = m.EnsureDerivedGroup({"t"}, "proj");
+    ASSERT_TRUE(m.AddExpression(
+        g_proj,
+        LogicalExpression{.operation = LogicalOperator::kProjection,
+                          .children = {gt},
+                          .target_list = {NamedExpression("a", col("s"))}}));
+    EXPECT_EQ(m.SyntheticAliasOwner("a"), g_proj);
+    const GroupId g_scalar = m.EnsureDerivedGroup({"t"}, "agg_scalar");
+    ASSERT_TRUE(
+        m.AddExpression(g_scalar, agg(gt, {NamedExpression("a", sum_y)}, {})));
+    EXPECT_FALSE(m.Columns().FindColumn("", "a").has_value());
+    EXPECT_TRUE(m.Get(g_scalar).logical_properties.constant_column_ids.Empty());
+  }
+
+  // 4. A pass-through projection keeps the child's alias; a parent redefining
+  // it over its own descendant drops the constant from both.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId g_scalar = m.EnsureDerivedGroup({"t"}, "agg_scalar");
+    ASSERT_TRUE(
+        m.AddExpression(g_scalar, agg(gt, {NamedExpression("a", sum_y)}, {})));
+    const auto cid = m.Columns().FindColumn("", "a");
+    ASSERT_TRUE(cid.has_value());
+    const GroupId g_pass = m.EnsureDerivedGroup({"t"}, "pass");
+    ASSERT_TRUE(m.AddExpression(
+        g_pass, LogicalExpression{.operation = LogicalOperator::kProjection,
+                                  .children = {g_scalar},
+                                  .target_list = {NamedExpression(
+                                      "a", ColumnValueExp("a"))}}));
+    EXPECT_EQ(m.Columns().FindColumn("", "a"), cid);
+    EXPECT_EQ(m.SyntheticAliasOwner("a"), g_scalar);
+    EXPECT_TRUE(binds(m.Get(g_pass).logical_properties, *cid));
+
+    const GroupId g_win = m.EnsureDerivedGroup({"t"}, "win");
+    ASSERT_TRUE(m.AddExpression(
+        g_win,
+        LogicalExpression{.operation = LogicalOperator::kWindow,
+                          .children = {g_pass},
+                          .target_list = {NamedExpression("a", min_ci)}}));
+    for (const GroupId g : {g_scalar, g_pass, g_win}) {
+      EXPECT_FALSE(binds(m.Get(g).logical_properties, *cid)) << g;
+      EXPECT_FALSE(m.Get(g).logical_properties_stale) << g;
+    }
+  }
+}
+
+TEST(CascadesTest, AliasCollisionInvalidatesCachedOrderContexts) {
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const auto agg = [](GroupId child, std::vector<NamedExpression> targets,
+                      std::vector<Expression> keys) {
+    return LogicalExpression{.operation = LogicalOperator::kAggregation,
+                             .children = {child},
+                             .target_list = std::move(targets),
+                             .grouping_sets = std::move(keys)};
+  };
+  const Expression key = ColumnValueExp(ColumnName("t", "k"));
+  const Expression sum_y = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("t", "y")));
+  // STRING_AGG has no inferable logical metadata, so its collation comes from
+  // the physical schema and the context is cached per plan schema.
+  const Expression str_agg = AggregateExpressionExp(
+      AggregationType::kStringAgg, ColumnValueExp(ColumnName("t", "y")));
+  Memo m;
+  m.SetTableSchemas({{"t", tsc}});
+  const GroupId gt = m.Build({"t"});
+  const GroupId g_scalar = m.EnsureDerivedGroup({"t"}, "agg_scalar");
+  ASSERT_TRUE(
+      m.AddExpression(g_scalar, agg(gt, {NamedExpression("a", sum_y)}, {})));
+  const GroupId g_keyed = m.EnsureDerivedGroup({"t"}, "agg_keyed");
+  ASSERT_TRUE(m.AddExpression(
+      g_keyed, agg(gt,
+                   {NamedExpression("k", key), NamedExpression("s", str_agg),
+                    NamedExpression("z", sum_y)},
+                   {key})));
+  const auto cid_a = m.Columns().FindColumn("", "a");
+  ASSERT_TRUE(cid_a.has_value());
+  const GroupId g_sort = m.EnsureDerivedGroup({"t"}, "sort");
+  const GroupId g_other = m.EnsureDerivedGroup({"t"}, "other");
+
+  OrderDfsa dfsa;
+  const uint32_t a_asc = dfsa.Intern(
+      std::vector<OrderAtom>{{*cid_a, true, true, Collation::kBinary}});
+  const auto drops_a = [&] {
+    // Reads the group as is, like the const readers in the search do.
+    OrderDfsa::GroupContext ctx;
+    PopulateOrderDfsaGroupContext(m, std::as_const(m).Get(g_scalar), nullptr,
+                                  &ctx);
+    return dfsa.ReduceRequired(ctx, a_asc) != a_asc;
+  };
+  ASSERT_TRUE(drops_a());
+
+  const Schema out_sc("", {Column(ColumnName("t", "k"), ValueType::kInt64),
+                           Column(ColumnName("", "s"), ValueType::kVarChar)});
+  const Plan sorted_k = std::make_shared<BufferedSortPlan>(
+      std::make_shared<ValuesPlan>(out_sc, std::vector<Row>{}),
+      std::vector<SortKey>{SortKey{key, true, true}});
+  OrderDfsa::GroupContext base_ctx;
+  PopulateOrderDfsaGroupContext(m, m.Get(g_keyed), nullptr, &base_ctx);
+  RuleContext rctx;
+  rctx.stats_filter_cache = MakeStatsFilterCache();
+  const ScopedOrderDfsaCache scope(
+      &rctx.stats_filter_cache, &dfsa, &m, &base_ctx,
+      +[](void* p, GroupId) -> OrderDfsa::GroupContext& {
+        return *static_cast<OrderDfsa::GroupContext*>(p);
+      });
+  const auto& rules = DefaultImplementationRules().Rules();
+  const auto sort_rule = std::ranges::find_if(
+      rules, [](const ImplementationRule& r) { return r.Name() == "sort"; });
+  ASSERT_TRUE(sort_rule != rules.end());
+  const LogicalExpression sort{
+      .operation = LogicalOperator::kSort,
+      .children = {g_keyed},
+      .target_list = {NamedExpression("k", key),
+                      NamedExpression("s", ColumnValueExp("s"))},
+      .sort_ascending = {true, true}};
+  const std::vector<BestPlan> kids{
+      BestPlan{.plan = sorted_k, .estimated_rows = 10.0, .group = g_keyed}};
+  const auto apply_sort = [&] {
+    return sort_rule->Apply(m, g_sort, sort, kids, PhysicalProperties{}, rctx)
+        .size();
+  };
+  ASSERT_EQ(apply_sort(), 1U);
+  ASSERT_EQ(apply_sort(), 1U);
+  const size_t builds = scope.ContextBuildsForTest();
+  ASSERT_GE(builds, 1U);
+  ASSERT_EQ(apply_sort(), 1U);
+  ASSERT_EQ(scope.ContextBuildsForTest(), builds);
+
+  // Another group claims `a` and `z`; `s` stays unambiguous.
+  ASSERT_TRUE(m.AddExpression(
+      g_other, LogicalExpression{.operation = LogicalOperator::kProjection,
+                                 .children = {gt},
+                                 .target_list = {NamedExpression("a", key),
+                                                 NamedExpression("z", key)}}));
+
+  EXPECT_FALSE(drops_a());
+  ASSERT_EQ(apply_sort(), 1U);
+  const size_t rebuilt = scope.ContextBuildsForTest();
+  EXPECT_GT(rebuilt, builds);
+  // Nothing is left to re-derive that could silently change the properties the
+  // rebuilt context was cached for.
+  const size_t revision = m.Revision();
+  const LogicalProperties before = m.Get(g_keyed).logical_properties;
+  m.EnsureLogicalProperties(g_keyed);
+  EXPECT_TRUE(m.Get(g_keyed).logical_properties == before);
+  EXPECT_EQ(m.Revision(), revision);
+  ASSERT_EQ(apply_sort(), 1U);
+  EXPECT_EQ(scope.ContextBuildsForTest(), rebuilt);
+}
+
+TEST(CascadesTest, FdCollationResolvesAliasedSourceColumn) {
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema tsc("t", {Column("y", ValueType::kInt64),
+                         Column("s", ValueType::kVarChar), ci_col});
+  plan_ir::ColumnMeta ci_meta;
+  ci_meta.type = ValueType::kVarChar;
+  ci_meta.collation = static_cast<uint8_t>(Collation::kCaseInsensitive);
+
+  // Whether `ORDER BY a COLLATE <order_coll>, sy DESC` drops `sy` above
+  // `SELECT t.<key> AS a, SUM(t.y) AS sy ... GROUP BY t.<key>`, optionally
+  // below a renaming projection `SELECT a AS b, sy`.
+  const auto drops_sy = [&](std::string_view key, Collation order_coll,
+                            bool through_projection, bool preregister_ci) {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    if (preregister_ci) {
+      (void)m.MutableColumns().RegisterSynthetic("a", "", ci_meta);
+    }
+    if (through_projection) {
+      (void)m.MutableColumns().RegisterSynthetic("b", "", ci_meta);
+    }
+    GroupId g = m.EnsureDerivedGroup({"t"}, "agg");
+    EXPECT_TRUE(m.AddExpression(
+        g, LogicalExpression{
+               .operation = LogicalOperator::kAggregation,
+               .children = {gt},
+               .target_list = {
+                   NamedExpression("a", ColumnValueExp(ColumnName("t", key))),
+                   NamedExpression("sy",
+                                   AggregateExpressionExp(
+                                       AggregationType::kSum,
+                                       ColumnValueExp(ColumnName("t", "y"))))},
+               .grouping_sets = {ColumnValueExp(ColumnName("t", key))}}));
+    const char* det = "a";
+    if (through_projection) {
+      det = "b";
+      const GroupId gp = m.EnsureDerivedGroup({"t"}, "proj");
+      EXPECT_TRUE(m.AddExpression(
+          gp,
+          LogicalExpression{
+              .operation = LogicalOperator::kProjection,
+              .children = {g},
+              .target_list = {NamedExpression("b", ColumnValueExp("a")),
+                              NamedExpression("sy", ColumnValueExp("sy"))}}));
+      g = gp;
+    }
+    const auto det_id = m.Columns().FindColumn("", det);
+    const auto sy_id = m.Columns().FindColumn("", "sy");
+    EXPECT_TRUE(det_id && sy_id);
+    if (!det_id || !sy_id) {
+      return false;
+    }
+    if (through_projection) {
+      m.Get(g).logical_properties.functional_dependencies.push_back(
+          FunctionalDependency{.determinant = {det},
+                               .dependent = {"sy"},
+                               .determinant_ids = {*det_id},
+                               .dependent_ids = {*sy_id}});
+    }
+    OrderDfsa dfsa;
+    OrderDfsa::GroupContext ctx;
+    PopulateOrderDfsaGroupContext(m, m.Get(g), nullptr, &ctx);
+    const OrderAtom lead{*det_id, true, true, order_coll};
+    const uint32_t full = dfsa.Intern(std::vector<OrderAtom>{
+        lead, {*sy_id, false, false, Collation::kBinary}});
+    const uint32_t reduced = dfsa.Intern(std::vector<OrderAtom>{lead});
+    return dfsa.ReduceRequired(ctx, full) == reduced;
+  };
+
+  for (const bool through_projection : {false, true}) {
+    // The registry claims und:ci for the alias, but its source is binary.
+    EXPECT_FALSE(drops_sy("s", Collation::kCaseInsensitive, through_projection,
+                          /*preregister_ci=*/true));
+    EXPECT_FALSE(drops_sy("s", Collation::kCaseInsensitive, through_projection,
+                          /*preregister_ci=*/false));
+    EXPECT_TRUE(drops_sy("s", Collation::kBinary, through_projection,
+                         /*preregister_ci=*/true));
+    EXPECT_TRUE(drops_sy("ci", Collation::kCaseInsensitive, through_projection,
+                         /*preregister_ci=*/false));
+    // An unresolvable source never borrows the registry's collation.
+    EXPECT_FALSE(drops_sy("missing", Collation::kCaseInsensitive,
+                          through_projection, /*preregister_ci=*/true));
+  }
+}
+
+TEST(CascadesTest, OutputAliasCollisionOfNonTargetOperatorsFailsClosed) {
+  using LO = LogicalOperator;
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const Schema usc("u", {Column("id", ValueType::kInt64)});
+  const Schema bare_a("", {Column(ColumnName("", "a"), ValueType::kVarChar)});
+  const auto col = [](std::string_view name) {
+    return ColumnValueExp(ColumnName("t", name));
+  };
+  constexpr auto kMark = static_cast<uint8_t>(JoinKind::kMark);
+  struct Case {
+    const char* label;
+    LogicalExpression expr;  // Children are filled in from `child_count`.
+    size_t child_count;
+  };
+  std::vector<Case> cases{
+      {"unnest", {.operation = LO::kUnnest, .unnest_alias = "a"}, 1},
+      {"unnest offset",
+       {.operation = LO::kUnnest, .unnest_alias = "e", .offset_alias = "a"},
+       1},
+      {"mark join",
+       {.operation = LO::kJoin,
+        .join_type = kMark,
+        .mark_column = ColumnName("", "a")},
+       2},
+      {"mark apply",
+       {.operation = LO::kApply,
+        .join_type = kMark,
+        .mark_column = ColumnName("", "a")},
+       2},
+      {"sample weight",
+       {.operation = LO::kSample,
+        .sample_with_weight = true,
+        .sample_weight_alias = "a"},
+       1},
+      {"values", {.operation = LO::kValues, .output_schema = bare_a}, 0},
+      {"derived",
+       {.operation = LO::kDerivedPlan,
+        .derived_plan =
+            std::make_shared<ValuesPlan>(bare_a, std::vector<Row>{}),
+        .output_schema = bare_a},
+       0},
+      {"derived plan schema",
+       {.operation = LO::kDerivedPlan,
+        .derived_plan =
+            std::make_shared<ValuesPlan>(bare_a, std::vector<Row>{})},
+       0},
+      {"consumer schema",
+       {.operation = LO::kCteConsumer, .output_schema = bare_a},
+       0},
+      {"consumer metadata", {.operation = LO::kCteConsumer}, 0},
+      {"union", {.operation = LO::kUnion, .output_schema = bare_a}, 2},
+      {"union all", {.operation = LO::kUnionAll, .output_schema = bare_a}, 2},
+      {"intersect", {.operation = LO::kIntersect, .output_schema = bare_a}, 2},
+      {"intersect all",
+       {.operation = LO::kIntersectAll, .output_schema = bare_a},
+       2},
+      {"except", {.operation = LO::kExcept, .output_schema = bare_a}, 2},
+      {"except all", {.operation = LO::kExceptAll, .output_schema = bare_a}, 2},
+      {"recursive cte",
+       {.operation = LO::kRecursiveCte, .output_schema = bare_a},
+       2},
+      {"vector search",
+       {.operation = LO::kVectorSearch,
+        .table = "t",
+        .limit_count = 1,
+        .vector_search =
+            std::make_shared<VectorSearchLogicalSpec>(VectorSearchLogicalSpec{
+                .table = "t", .index_name = "i", .top_k = 1}),
+        .output_schema = bare_a},
+       0},
+      {"unnamed target",
+       {.operation = LO::kProjection,
+        .target_list = {NamedExpression("", col("s"))},
+        .output_schema = bare_a},
+       1},
+      {"unnamed window target",
+       {.operation = LO::kWindow,
+        .target_list = {NamedExpression("", col("s"))},
+        .output_schema =
+            Schema("", {Column(ColumnName("t", "k"), ValueType::kInt64),
+                        Column(ColumnName("", "a"), ValueType::kVarChar)})},
+       1},
+  };
+
+  // An unnamed aggregate named by a targets-only or a keys-then-targets schema,
+  // a renamed grouping-key slot, and an unnest whose explicit schema names a
+  // field that is neither its alias nor its offset alias.
+  const Expression sum_k =
+      AggregateExpressionExp(AggregationType::kSum, col("k"));
+  const Column key_slot(ColumnName("t", "k"), ValueType::kInt64);
+  const Column a_slot(ColumnName("", "a"), ValueType::kInt64);
+  const auto grouped = [&](std::vector<Column> slots) {
+    return LogicalExpression{.operation = LO::kAggregation,
+                             .target_list = {NamedExpression("", sum_k)},
+                             .output_schema = Schema("", std::move(slots)),
+                             .grouping_sets = {col("k")}};
+  };
+  cases.push_back({"unnamed aggregate", grouped({a_slot}), 1});
+  cases.push_back(
+      {"unnamed aggregate after keys", grouped({key_slot, a_slot}), 1});
+  cases.push_back({"renamed key slot", grouped({a_slot, key_slot}), 1});
+  cases.push_back(
+      {"unnest schema",
+       {.operation = LO::kUnnest,
+        .output_schema = Schema(
+            "", {Column(ColumnName("", "e"), ValueType::kInt64), a_slot}),
+        .unnest_alias = "e"},
+       1});
+
+  for (const Case& c : cases) {
+    for (const bool other_first : {false, true}) {
+      const std::string label =
+          std::string(c.label) + (other_first ? "/first" : "/second");
+      Memo m;
+      m.SetTableSchemas({{"t", tsc}, {"u", usc}});
+      (void)m.Build({"t", "u"});
+      const GroupId gt = m.EnsureGroup({"t"});
+      const GroupId gu = m.EnsureGroup({"u"});
+      const GroupId g_scalar = m.EnsureDerivedGroup({"t"}, "scalar");
+      const GroupId g_dep = m.EnsureDerivedGroup({"t"}, "limit");
+      const GroupId g_other = m.EnsureDerivedGroup(
+          c.child_count == 2 ? std::vector<std::string>{"t", "u"}
+                             : std::vector<std::string>{"t"},
+          "other");
+      const auto add_scalar = [&] {
+        EXPECT_TRUE(m.AddExpression(
+            g_scalar,
+            LogicalExpression{.operation = LO::kAggregation,
+                              .children = {gt},
+                              .target_list = {NamedExpression(
+                                  "a", AggregateExpressionExp(
+                                           AggregationType::kSum, col("y")))}}))
+            << label;
+        EXPECT_TRUE(
+            m.AddExpression(g_dep, LogicalExpression{.operation = LO::kLimit,
+                                                     .children = {g_scalar},
+                                                     .limit_count = 1}))
+            << label;
+      };
+      const auto add_other = [&] {
+        LogicalExpression e = c.expr;
+        if (e.operation == LO::kCteConsumer) {
+          e.cte_id = m.MutableCtes().Register(plan_ir::CteMeta{
+              .name = "cte",
+              .output_schema =
+                  e.output_schema.ColumnCount() == 0 ? bare_a : Schema{}});
+        }
+        if (c.child_count > 0) {
+          e.children.push_back(gt);
+        }
+        if (c.child_count > 1) {
+          e.children.push_back(gu);
+        }
+        EXPECT_TRUE(m.AddExpression(g_other, std::move(e))) << label;
+      };
+
+      if (other_first) {
+        const size_t columns = m.Columns().ColumnCount();
+        add_other();
+        // Claiming alone allocates no ColumnId.
+        EXPECT_EQ(m.Columns().ColumnCount(), columns) << label;
+        EXPECT_EQ(m.SyntheticAliasOwner("A"), g_other) << label;
+        add_scalar();
+        EXPECT_EQ(m.Columns().ColumnCount(), columns) << label;
+      } else {
+        add_scalar();
+        ASSERT_TRUE(m.Columns().FindColumn("", "a").has_value()) << label;
+        ASSERT_FALSE(
+            m.Get(g_dep).logical_properties.constant_column_ids.Empty())
+            << label;
+        const uint64_t scalar_epoch = m.Get(g_scalar).merge_epoch;
+        const uint64_t dep_epoch = m.Get(g_dep).merge_epoch;
+        const size_t revision = m.Revision();
+        (void)m.DrainInvalidatedGroups();
+        add_other();
+        EXPECT_GT(m.Get(g_scalar).merge_epoch, scalar_epoch) << label;
+        EXPECT_GT(m.Get(g_dep).merge_epoch, dep_epoch) << label;
+        EXPECT_GE(m.Revision(), revision + 2) << label;
+        const auto invalidated = m.DrainInvalidatedGroups();
+        for (const GroupId g : {g_scalar, g_dep}) {
+          EXPECT_TRUE(std::ranges::find(invalidated, g) != invalidated.end())
+              << label;
+        }
+      }
+
+      EXPECT_EQ(m.SyntheticAliasOwner("a"), kInvalidGroup) << label;
+      EXPECT_FALSE(m.Columns().FindColumn("", "a").has_value()) << label;
+      for (const GroupId g : {g_scalar, g_dep, g_other}) {
+        EXPECT_FALSE(m.Get(g).logical_properties_stale) << label;
+        EXPECT_TRUE(m.Get(g).logical_properties.constant_column_ids.Empty())
+            << label;
+      }
+    }
+  }
+}
+
+TEST(CascadesTest, FdCollationOfForwardedAliasNeverUsesAnotherGroupsColumn) {
+  using LO = LogicalOperator;
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("s", ValueType::kVarChar), ci_col});
+  const Schema usc("u", {Column("id", ValueType::kInt64)});
+  const Schema values_sc("", {Column(ColumnName("", "a"), ValueType::kVarChar),
+                              Column(ColumnName("", "v"), ValueType::kInt64)});
+  const auto col = [](std::string_view name) {
+    return ColumnValueExp(ColumnName("t", name));
+  };
+  const auto project = [&](std::string_view src, std::string_view alias) {
+    return LogicalExpression{.operation = LO::kProjection,
+                             .target_list = {NamedExpression(alias, col(src)),
+                                             NamedExpression("v", col("y"))}};
+  };
+  enum class Forward : uint8_t { kNamed, kUnnamed, kGroupKeyOnly };
+  // Collation of the determinant `alias` of `alias -> sy` in
+  // `SELECT alias, SUM(v) AS sy FROM (<source>) GROUP BY alias`, while an
+  // unrelated group defines `MIN(t.ci) AS a` (und:ci).
+  const auto det_collation = [&](LogicalExpression source,
+                                 const std::string& alias, Forward forward,
+                                 LO wrapper = LO::kEmpty, size_t wraps = 1,
+                                 const Schema* plan_sc = nullptr) {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}, {"u", usc}});
+    (void)m.Build({"t", "u"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const std::vector<std::string> out_rels =
+        wrapper == LO::kCrossJoin ? std::vector<std::string>{"t", "u"}
+                                  : std::vector<std::string>{"t"};
+    const GroupId g1 = m.EnsureDerivedGroup({"t"}, "min_ci");
+    EXPECT_TRUE(m.AddExpression(
+        g1, LogicalExpression{
+                .operation = LO::kAggregation,
+                .children = {gt},
+                .target_list = {NamedExpression("k", col("k")),
+                                NamedExpression("a", AggregateExpressionExp(
+                                                         AggregationType::kMin,
+                                                         col("ci")))},
+                .grouping_sets = {col("k")}}));
+    if (source.operation != LO::kValues) {
+      source.children = {gt};
+    }
+    GroupId g_src = m.EnsureDerivedGroup({"t"}, "src");
+    EXPECT_TRUE(m.AddExpression(g_src, std::move(source)));
+    for (size_t w = 0; wrapper != LO::kEmpty && w < wraps; ++w) {
+      const GroupId g_wrap =
+          m.EnsureDerivedGroup(out_rels, "wrap" + std::to_string(w));
+      LogicalExpression wrap{.operation = wrapper, .children = {g_src}};
+      if (wrapper == LO::kCrossJoin) {
+        wrap.children.push_back(m.EnsureGroup({"u"}));
+      } else if (wrapper == LO::kLimit) {
+        wrap.limit_count = 100 + w;
+      }
+      EXPECT_TRUE(m.AddExpression(g_wrap, std::move(wrap)));
+      g_src = g_wrap;
+    }
+    std::vector<NamedExpression> targets;
+    if (forward != Forward::kGroupKeyOnly) {
+      targets.emplace_back(forward == Forward::kNamed ? alias : "",
+                           ColumnValueExp(alias));
+    }
+    targets.emplace_back("sy", AggregateExpressionExp(AggregationType::kSum,
+                                                      ColumnValueExp("v")));
+    const GroupId g2 = m.EnsureDerivedGroup(out_rels, "agg");
+    EXPECT_TRUE(m.AddExpression(
+        g2, LogicalExpression{.operation = LO::kAggregation,
+                              .children = {g_src},
+                              .target_list = std::move(targets),
+                              .grouping_sets = {ColumnValueExp(alias)}}));
+    // Give the FD ColumnIds regardless of alias ambiguity: the collation must
+    // be right on its own.
+    const plan_ir::ColumnId det = m.MutableColumns().RegisterSynthetic("d0");
+    const plan_ir::ColumnId dep = m.MutableColumns().RegisterSynthetic("d1");
+    m.Get(g2).logical_properties.functional_dependencies = {
+        FunctionalDependency{.determinant = {alias},
+                             .dependent = {"sy"},
+                             .determinant_ids = {det},
+                             .dependent_ids = {dep}}};
+    OrderDfsa::GroupContext ctx;
+    PopulateOrderDfsaGroupContext(m, m.Get(g2), plan_sc, &ctx);
+    EXPECT_EQ(ctx.fds.size(), 1U);
+    return ctx.fds.empty() ? Collation::kNone : ctx.fds[0].det_collation;
+  };
+
+  for (const Forward f :
+       {Forward::kNamed, Forward::kUnnamed, Forward::kGroupKeyOnly}) {
+    const int label = static_cast<int>(f);
+    EXPECT_EQ(
+        det_collation({.operation = LO::kValues, .output_schema = values_sc},
+                      "a", f),
+        Collation::kBinary)
+        << label;
+    // An unresolvable source is unknown, never the registry's und:ci `a`.
+    EXPECT_EQ(det_collation({.operation = LO::kValues}, "a", f),
+              Collation::kBinary)
+        << label;
+    EXPECT_EQ(det_collation(project("s", "a"), "a", f), Collation::kBinary)
+        << label;
+    EXPECT_EQ(det_collation(project("ci", "a"), "a", f),
+              Collation::kCaseInsensitive)
+        << label;
+    // An alias shadowing the base column `t.ci` keeps its own binary source.
+    EXPECT_EQ(det_collation(project("s", "ci"), "ci", f), Collation::kBinary)
+        << label;
+  }
+  for (const LO wrapper : {LO::kDistinct, LO::kSample}) {
+    EXPECT_EQ(det_collation(project("s", "a"), "a", Forward::kNamed, wrapper),
+              Collation::kBinary);
+    EXPECT_EQ(det_collation(project("ci", "a"), "a", Forward::kNamed, wrapper),
+              Collation::kCaseInsensitive);
+  }
+
+  // `t.s AS ci` shadows the und:ci base column `t.ci`. A walk that cannot see
+  // the alias (too deep, or below a join) must not answer with `t.ci`.
+  for (const size_t wraps : {1U, 15U, 16U, 17U, 40U}) {
+    EXPECT_EQ(det_collation(project("s", "ci"), "ci", Forward::kNamed,
+                            LO::kLimit, wraps),
+              Collation::kBinary)
+        << wraps;
+  }
+  EXPECT_EQ(
+      det_collation(project("s", "ci"), "ci", Forward::kNamed, LO::kCrossJoin),
+      Collation::kBinary);
+
+  // The plan schema answers an otherwise unknown name only when unambiguous.
+  Column ci_a(ColumnName("", "a"), ValueType::kVarChar);
+  ci_a.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Column bin_a(ColumnName("", "a"), ValueType::kVarChar);
+  const Schema one("", {ci_a});
+  const Schema two("", {ci_a, bin_a});
+  const auto with_plan = [&](const Schema& plan_sc) {
+    return det_collation({.operation = LO::kValues}, "a", Forward::kNamed,
+                         LO::kEmpty, 1, &plan_sc);
+  };
+  EXPECT_EQ(with_plan(one), Collation::kCaseInsensitive);
+  EXPECT_EQ(with_plan(two), Collation::kBinary);
+}
+
+TEST(CascadesTest, FdCollationRequiresTheScanThatOwnsTheBaseColumn) {
+  using LO = LogicalOperator;
+  Column ci("ci", ValueType::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column unnest_col("unnest", ValueType::kVarChar);
+  unnest_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema rsc("r", {ci, Column("s", ValueType::kVarChar), unnest_col});
+  const Schema lsc("l", {Column("id", ValueType::kInt64)});
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId left = m.EnsureGroup({"l"});
+  const GroupId right = m.EnsureGroup({"r"});
+  const auto add = [&](const std::string& tag, LogicalExpression expr) {
+    const GroupId g = m.EnsureDerivedGroup({"r"}, tag);
+    EXPECT_TRUE(m.AddExpression(g, std::move(expr))) << tag;
+    return g;
+  };
+  // r.s AS ci shadows r.ci. The second output proves we actually read the
+  // child/schema rather than simply treating every non-scan as unknown.
+  const GroupId project =
+      add("project",
+          {.operation = LO::kProjection,
+           .children = {right},
+           .target_list = {NamedExpression("ci", ColumnValueExp("r.s")),
+                           NamedExpression("folded", ColumnValueExp("r.ci"))}});
+  Column folded(ColumnName("out", "folded"), ValueType::kVarChar);
+  folded.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema output(
+      "out", {Column(ColumnName("out", "ci"), ValueType::kVarChar), folded});
+  const auto shared =
+      m.MutableCtes().Register(plan_ir::CteMeta{.name = "shared"});
+  const auto typed = m.MutableCtes().Register(
+      plan_ir::CteMeta{.name = "typed", .output_schema = output});
+  add("producer",
+      {.operation = LO::kCteProducer, .children = {project}, .cte_id = shared});
+  const GroupId consumer =
+      add("consumer",
+          {.operation = LO::kCteConsumer, .table = "r", .cte_id = shared});
+  const GroupId inlined =
+      add("inlined",
+          {.operation = LO::kCteConsumer, .children = {project}, .table = "r"});
+  const GroupId unknown =
+      add("unknown",
+          {.operation = LO::kCteConsumer,
+           .children = {right},
+           .table = "x",
+           .output_schema = Schema("x", {Column("ci", ValueType::kNull),
+                                         Column("z", ValueType::kInt64)})});
+  const GroupId declared =
+      add("declared",
+          {.operation = LO::kCteConsumer, .table = "r", .cte_id = typed});
+  const GroupId derived =
+      add("derived", {.operation = LO::kDerivedPlan,
+                      .derived_plan = std::make_shared<ValuesPlan>(
+                          output, std::vector<Row>{})});
+  const GroupId values = add("values", {.operation = LO::kValues});
+  const GroupId dummy = add("dummy", {.operation = LO::kDummyScan});
+  const GroupId search =
+      add("search", {.operation = LO::kVectorSearch,
+                     .table = "r",
+                     .vector_search = std::make_shared<VectorSearchLogicalSpec>(
+                         VectorSearchLogicalSpec{
+                             .table = "r", .index_name = "idx", .top_k = 1})});
+  const GroupId empty = m.EnsureDerivedGroup({"r"}, "empty");
+  const GroupId implicit_unnest =
+      add("implicit", {.operation = LO::kUnnest, .children = {right}});
+  const GroupId unnest = add(
+      "unnest", {.operation = LO::kUnnest,
+                 .children = {right},
+                 .output_schema = Schema("u", {Column("ci", ValueType::kNull)}),
+                 .unnest_alias = "u"});
+
+  // Supply IDs independently of alias resolution, as in the forwarding test.
+  const auto det = m.MutableColumns().RegisterSynthetic("det");
+  const auto dep = m.MutableColumns().RegisterSynthetic("dep");
+  const auto check = [&](GroupId g, const std::string& name,
+                         Collation expected) {
+    Group group = m.Get(g);
+    SCOPED_TRACE(group.tag + ":" + name);
+    group.logical_properties.functional_dependencies = {
+        FunctionalDependency{.determinant = {name},
+                             .dependent = {"sy"},
+                             .determinant_ids = {det},
+                             .dependent_ids = {dep}}};
+    OrderDfsa::GroupContext ctx;
+    PopulateOrderDfsaGroupContext(m, group, nullptr, &ctx);
+
+    ASSERT_EQ(ctx.fds.size(), 1U);
+    EXPECT_EQ(ctx.fds.front().det_collation, expected);
+  };
+
+  check(right, "ci", Collation::kCaseInsensitive);
+  check(implicit_unnest, "unnest", Collation::kBinary);
+  for (const auto g : {consumer, inlined, unknown, declared, derived, values,
+                       dummy, search, empty, unnest}) {
+    check(g, "ci", Collation::kBinary);
+  }
+  for (const auto g : {inlined, declared, derived}) {
+    check(g, "folded", Collation::kCaseInsensitive);
+  }
+  for (const LO op : {LO::kSemiJoin, LO::kAntiJoin}) {
+    const GroupId join =
+        m.EnsureDerivedGroup({"l", "r"}, op == LO::kSemiJoin ? "semi" : "anti");
+    ASSERT_TRUE(
+        m.AddExpression(join, {.operation = op, .children = {left, right}}));
+    check(join, "ci", Collation::kBinary);
+  }
+}
+
+TEST(CascadesTest, AggregateOverForwardedAliasKeepsOrderTieBreaker) {
+  using LO = LogicalOperator;
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema tsc("t", {Column("k", ValueType::kInt64), ci_col});
+  const Schema values_sc("", {Column(ColumnName("", "a"), ValueType::kVarChar),
+                              Column(ColumnName("", "v"), ValueType::kInt64)});
+  // g1 = `MIN(t.ci) AS a` (und:ci), g2 = `SELECT a, SUM(v) AS sy ... GROUP BY
+  // a` over binary VALUES: `ORDER BY a COLLATE 'und:ci', sy DESC` needs `sy`.
+  for (const bool ci_first : {true, false}) {
+    Memo m;
+    m.SetTableSchemas({{"t", tsc}});
+    const GroupId gt = m.Build({"t"});
+    const auto add_ci = [&] {
+      const GroupId g = m.EnsureDerivedGroup({"t"}, "min_ci");
+      EXPECT_TRUE(m.AddExpression(
+          g, LogicalExpression{
+                 .operation = LO::kAggregation,
+                 .children = {gt},
+                 .target_list = {
+                     NamedExpression("k", ColumnValueExp("t.k")),
+                     NamedExpression(
+                         "a", AggregateExpressionExp(AggregationType::kMin,
+                                                     ColumnValueExp("t.ci")))},
+                 .grouping_sets = {ColumnValueExp("t.k")}}));
+    };
+    if (ci_first) {
+      add_ci();
+    }
+    const GroupId gv = m.EnsureDerivedGroup({"t"}, "values");
+    ASSERT_TRUE(
+        m.AddExpression(gv, LogicalExpression{.operation = LO::kValues,
+                                              .output_schema = values_sc}));
+    const GroupId g2 = m.EnsureDerivedGroup({"t"}, "agg");
+    ASSERT_TRUE(m.AddExpression(
+        g2,
+        LogicalExpression{
+            .operation = LO::kAggregation,
+            .children = {gv},
+            .target_list = {NamedExpression("a", ColumnValueExp("a")),
+                            NamedExpression("sy", AggregateExpressionExp(
+                                                      AggregationType::kSum,
+                                                      ColumnValueExp("v")))},
+            .grouping_sets = {ColumnValueExp("a")}}));
+    if (!ci_first) {
+      add_ci();
+    }
+
+    OrderDfsa::GroupContext ctx;
+    PopulateOrderDfsaGroupContext(m, m.Get(g2), nullptr, &ctx);
+
+    EXPECT_FALSE(m.Columns().FindColumn("", "a").has_value()) << ci_first;
+    for (const ColumnFunctionalDep& fd : ctx.fds) {
+      EXPECT_EQ(fd.det_collation, Collation::kBinary) << ci_first;
+    }
+  }
+}
+
+TEST(CascadesTest, CrossJoinSkipsUnqualifiedAndOverlappingCandidateKeys) {
+  const Schema lsc("l", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey))});
+  const Schema rsc("r", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey))});
+
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+
+  const GroupId gl_agg = m.EnsureDerivedGroup({"l"}, "agg_l_k");
+  ASSERT_TRUE(m.AddExpression(
+      gl_agg, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gl},
+                  .target_list = {NamedExpression(
+                      "kl", ColumnValueExp(ColumnName("l", "id")))},
+                  .grouping_sets = {ColumnValueExp(ColumnName("l", "id"))}}));
+  const GroupId gr_agg = m.EnsureDerivedGroup({"r"}, "agg_r_k");
+  ASSERT_TRUE(m.AddExpression(
+      gr_agg, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gr},
+                  .target_list = {NamedExpression(
+                      "kr", ColumnValueExp(ColumnName("r", "id")))},
+                  .grouping_sets = {ColumnValueExp(ColumnName("r", "id"))}}));
+  ASSERT_TRUE(m.Get(gl_agg).logical_properties.IsUniqueOn({"kl"}));
+  ASSERT_TRUE(m.Get(gr_agg).logical_properties.IsUniqueOn({"kr"}));
+
+  const GroupId g_both_unqual = m.EnsureDerivedGroup({"l", "r"}, "x_unqual");
+  ASSERT_TRUE(m.AddExpression(
+      g_both_unqual, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                       .children = {gl_agg, gr_agg}}));
+  EXPECT_TRUE(m.Get(g_both_unqual).logical_properties.candidate_keys.empty());
+  EXPECT_FALSE(
+      m.Get(g_both_unqual).logical_properties.IsUniqueOn({"kl", "kr"}));
+
+  const GroupId g_one_unqual = m.EnsureDerivedGroup({"l", "r"}, "x_mixed");
+  ASSERT_TRUE(m.AddExpression(
+      g_one_unqual, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                      .children = {gl, gr_agg}}));
+  EXPECT_TRUE(m.Get(g_one_unqual).logical_properties.candidate_keys.empty());
+
+  LogicalProperties left_ov;
+  left_ov.candidate_keys.push_back({"l.id"});
+  LogicalProperties right_ov;
+  right_ov.candidate_keys.push_back({"l.id"});
+  const std::vector<std::string> l_rels{"l"};
+  const std::vector<std::string> lr_rels{"l", "r"};
+  const LogicalProperties p_overlap = DeriveNodeLogicalProperties(
+      m, lr_rels, Expression{},
+      LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                        .children = {gl, gr}},
+      {LogicalChildView{.props = &left_ov, .relations = &l_rels},
+       LogicalChildView{.props = &right_ov, .relations = &l_rels}});
+  EXPECT_TRUE(p_overlap.candidate_keys.empty());
+
+  const GroupId g_ok = m.EnsureDerivedGroup({"l", "r"}, "x_ok");
+  ASSERT_TRUE(m.AddExpression(
+      g_ok, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                              .children = {gl, gr}}));
+  EXPECT_TRUE(m.Get(g_ok).logical_properties.IsUniqueOn({"l.id", "r.id"}));
+}
+
+TEST(CascadesTest, TwoChildJoinsDropUnqualifiedCandidateKeys) {
+  const Schema lsc("l", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("x", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey))});
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  // SELECT l.id AS k FROM l GROUP BY l.id  x  SELECT COUNT(*) AS k FROM r:
+  // `k` is unique on the left only.
+  LogicalProperties keyed;
+  keyed.candidate_keys = {{"k"}, {"l.id"}, {"l.x", "k"}};
+  keyed.nullable_candidate_keys = {{"n"}, {"l.x"}};
+  LogicalProperties one_row;
+  one_row.max_1_row = true;
+  const std::vector<std::string> l_rels{"l"};
+  const std::vector<std::string> r_rels{"r"};
+  const std::vector<std::string> lr_rels{"l", "r"};
+  const auto derive = [&](LogicalOperator op, JoinKind kind, bool keyed_left) {
+    const LogicalChildView keyed_view{
+        .props = &keyed, .relations = keyed_left ? &l_rels : &r_rels};
+    const LogicalChildView one_view{
+        .props = &one_row, .relations = keyed_left ? &r_rels : &l_rels};
+    return DeriveNodeLogicalProperties(
+        m, lr_rels, Expression{},
+        LogicalExpression{.operation = op,
+                          .children = {gl, gr},
+                          .join_type = static_cast<uint8_t>(kind)},
+        keyed_left ? std::vector<LogicalChildView>{keyed_view, one_view}
+                   : std::vector<LogicalChildView>{one_view, keyed_view});
+  };
+  struct Case {
+    LogicalOperator op;
+    JoinKind kind;
+    bool keyed_left;
+  };
+  const std::vector<Case> cases{
+      {LogicalOperator::kCrossJoin, JoinKind::kInner, true},
+      {LogicalOperator::kCrossJoin, JoinKind::kInner, false},
+      {LogicalOperator::kJoin, JoinKind::kInner, true},
+      {LogicalOperator::kJoin, JoinKind::kInner, false},
+      {LogicalOperator::kJoin, JoinKind::kSingle, true},
+      {LogicalOperator::kJoin, JoinKind::kMark, true},
+      {LogicalOperator::kApply, JoinKind::kSingle, true},
+      {LogicalOperator::kApply, JoinKind::kMark, true},
+  };
+
+  for (const Case& c : cases) {
+    const LogicalProperties p = derive(c.op, c.kind, c.keyed_left);
+    const std::string label = std::to_string(static_cast<int>(c.op)) + "/" +
+                              std::to_string(static_cast<int>(c.kind)) + "/" +
+                              std::to_string(c.keyed_left);
+    EXPECT_FALSE(p.IsUniqueOn({"k"})) << label;
+    EXPECT_EQ(p.candidate_keys,
+              (std::vector<std::unordered_set<std::string>>{{"l.id"}}))
+        << label;
+    EXPECT_EQ(p.nullable_candidate_keys,
+              (std::vector<std::unordered_set<std::string>>{{"l.x"}}))
+        << label;
+  }
+
+  // kOuterJoin join_type 0 / 1 = LEFT / RIGHT with the keyed side preserved.
+  for (const bool left : {true, false}) {
+    const LogicalProperties p = derive(
+        LogicalOperator::kOuterJoin, static_cast<JoinKind>(left ? 0 : 1), left);
+    EXPECT_FALSE(p.IsUniqueOn({"k"})) << left;
+    EXPECT_TRUE(p.IsUniqueOn({"l.id"})) << left;
+    EXPECT_EQ(p.candidate_keys.size(), 1U) << left;
+    EXPECT_EQ(p.nullable_candidate_keys.size(), 1U) << left;
+  }
+
+  // The reported shape through the Memo.
+  const GroupId gl_agg = m.EnsureDerivedGroup({"l"}, "agg_l_bare");
+  ASSERT_TRUE(m.AddExpression(
+      gl_agg, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gl},
+                  .target_list = {NamedExpression(
+                      "k", ColumnValueExp(ColumnName("l", "id")))},
+                  .grouping_sets = {ColumnValueExp(ColumnName("l", "id"))}}));
+  const GroupId gr_cnt = m.EnsureDerivedGroup({"r"}, "agg_r_cnt");
+  ASSERT_TRUE(m.AddExpression(
+      gr_cnt, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gr},
+                  .target_list = {NamedExpression(
+                      "k", AggregateExpressionExp(
+                               AggregationType::kCount,
+                               ColumnValueExp(ColumnName("r", "id"))))}}));
+  const GroupId gx = m.EnsureDerivedGroup({"l", "r"}, "x_max1");
+  ASSERT_TRUE(m.AddExpression(
+      gx, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                            .children = {gl_agg, gr_cnt}}));
+  EXPECT_FALSE(m.Get(gx).logical_properties.IsUniqueOn({"k"}));
+}
+
+TEST(CascadesTest, TwoChildJoinsDropUnqualifiedColumnProperties) {
+  const Schema lsc(
+      "l", {Column("id", ValueType::kInt64), Column("x", ValueType::kInt64),
+            Column("y", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64)});
+  Memo m;
+  m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+  (void)m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const plan_ir::ColumnId a_id = m.MutableColumns().RegisterSynthetic("a");
+  const auto l_id = m.ResolveColumnId(ColumnName("l", "id"));
+  const auto l_x = m.ResolveColumnId(ColumnName("l", "x"));
+  const auto l_y = m.ResolveColumnId(ColumnName("l", "y"));
+  ASSERT_TRUE(l_id && l_x && l_y);
+  // Every property once over qualified names only and once touching `a`.
+  LogicalProperties src;
+  src.not_null_columns = {"l.id", "a"};
+  src.not_null_column_ids.Set(l_id->value);
+  src.not_null_column_ids.Set(a_id.value);
+  src.constant_columns = {"l.x", "a"};
+  src.constant_value_keys = {{"l.x", "7"}, {"a", "8"}};
+  src.constant_column_ids.Set(l_x->value);
+  src.constant_column_ids.Set(a_id.value);
+  src.functional_dependencies = {
+      FunctionalDependency{.determinant = {"l.id"},
+                           .dependent = {"l.y", "a"},
+                           .determinant_ids = {*l_id},
+                           .dependent_ids = {*l_y, a_id}},
+      FunctionalDependency{.determinant = {"a"},
+                           .dependent = {"l.x"},
+                           .determinant_ids = {a_id},
+                           .dependent_ids = {*l_x}},
+      FunctionalDependency{.determinant = {"l.x"},
+                           .dependent = {"a"},
+                           .determinant_ids = {*l_x},
+                           .dependent_ids = {a_id}}};
+  src.equivalence_classes = {{"l.id", "l.y", "a"}, {"l.x", "b"}};
+  src.typed_equivalence_classes = {
+      TypedEquivalenceClass{.column_ids = {*l_id, *l_y, a_id},
+                            .columns = {"a", "l.id", "l.y"},
+                            .type = ValueType::kInt64},
+      TypedEquivalenceClass{.column_ids = {*l_x},
+                            .columns = {"b", "l.x"},
+                            .type = ValueType::kInt64}};
+  const LogicalProperties empty;
+  const std::vector<std::string> l_rels{"l"};
+  const std::vector<std::string> r_rels{"r"};
+  const std::vector<std::string> lr_rels{"l", "r"};
+  struct Case {
+    LogicalOperator op;
+    uint8_t join_type;
+    bool src_left;
+    bool keeps_ecs;
+  };
+  const auto kind = [](JoinKind k) { return static_cast<uint8_t>(k); };
+  // kOuterJoin join_type 0 / 1 = LEFT / RIGHT.
+  const std::vector<Case> cases{
+      {LogicalOperator::kCrossJoin, 0, true, false},
+      {LogicalOperator::kCrossJoin, 0, false, false},
+      {LogicalOperator::kJoin, 0, true, true},
+      {LogicalOperator::kJoin, 0, false, true},
+      {LogicalOperator::kJoin, kind(JoinKind::kSingle), true, false},
+      {LogicalOperator::kJoin, kind(JoinKind::kMark), true, false},
+      {LogicalOperator::kOuterJoin, 0, true, false},
+      {LogicalOperator::kOuterJoin, 1, false, false},
+      {LogicalOperator::kApply, kind(JoinKind::kInner), true, false},
+      {LogicalOperator::kApply, kind(JoinKind::kLeftOuter), true, false},
+      {LogicalOperator::kApply, kind(JoinKind::kMark), true, false},
+      {LogicalOperator::kApply, kind(JoinKind::kSingle), true, false},
+  };
+  const auto derive = [&](LogicalOperator op, uint8_t join_type,
+                          bool src_left) {
+    const LogicalChildView src_view{.props = &src, .relations = &l_rels};
+    const LogicalChildView other{.props = &empty, .relations = &r_rels};
+    return DeriveNodeLogicalProperties(
+        m, lr_rels, Expression{},
+        LogicalExpression{
+            .operation = op, .children = {gl, gr}, .join_type = join_type},
+        src_left ? std::vector<LogicalChildView>{src_view, other}
+                 : std::vector<LogicalChildView>{other, src_view});
+  };
+
+  for (const Case& c : cases) {
+    const LogicalProperties p = derive(c.op, c.join_type, c.src_left);
+
+    const std::string label = std::to_string(static_cast<int>(c.op)) + "/" +
+                              std::to_string(c.join_type) + "/" +
+                              std::to_string(c.src_left);
+    EXPECT_EQ(p.not_null_columns, (std::unordered_set<std::string>{"l.id"}))
+        << label;
+    EXPECT_TRUE(p.not_null_column_ids.Test(l_id->value)) << label;
+    EXPECT_FALSE(p.not_null_column_ids.Test(a_id.value)) << label;
+    EXPECT_EQ(p.constant_columns, (std::unordered_set<std::string>{"l.x"}))
+        << label;
+    EXPECT_FALSE(p.constant_value_keys.contains("a")) << label;
+    EXPECT_EQ(p.constant_value_keys.at("l.x"), "7") << label;
+    EXPECT_TRUE(p.constant_column_ids.Test(l_x->value)) << label;
+    EXPECT_FALSE(p.constant_column_ids.Test(a_id.value)) << label;
+    ASSERT_EQ(p.functional_dependencies.size(), 1U) << label;
+    const FunctionalDependency& fd = p.functional_dependencies.front();
+    EXPECT_EQ(fd.determinant, (std::unordered_set<std::string>{"l.id"}))
+        << label;
+    EXPECT_EQ(fd.dependent, (std::unordered_set<std::string>{"l.y"})) << label;
+    EXPECT_EQ(fd.determinant_ids, (std::vector<plan_ir::ColumnId>{*l_id}))
+        << label;
+    EXPECT_EQ(fd.dependent_ids, (std::vector<plan_ir::ColumnId>{*l_y}))
+        << label;
+    ASSERT_EQ(p.equivalence_classes.size(), c.keeps_ecs ? 1U : 0U) << label;
+    ASSERT_EQ(p.typed_equivalence_classes.size(), c.keeps_ecs ? 1U : 0U)
+        << label;
+    if (c.keeps_ecs) {
+      EXPECT_EQ(p.equivalence_classes.front(),
+                (std::unordered_set<std::string>{"l.id", "l.y"}))
+          << label;
+      const auto& tec = p.typed_equivalence_classes.front();
+      EXPECT_EQ(tec.columns, (std::vector<std::string>{"l.id", "l.y"}))
+          << label;
+      EXPECT_EQ(tec.column_ids, (std::vector<plan_ir::ColumnId>{*l_id, *l_y}))
+          << label;
+    }
+  }
+
+  // Semi / anti joins expose the left side only: its bare aliases stay valid
+  // and nothing of the right side is copied.
+  for (const LogicalOperator op :
+       {LogicalOperator::kSemiJoin, LogicalOperator::kAntiJoin}) {
+    const LogicalProperties left = derive(op, 0, /*src_left=*/true);
+    const LogicalProperties right = derive(op, 0, /*src_left=*/false);
+
+    EXPECT_TRUE(left.IsConstant("a"));
+    EXPECT_TRUE(left.IsNotNull("a"));
+    EXPECT_TRUE(left.AreEqual("l.id", "a"));
+    EXPECT_TRUE(right.not_null_columns.empty());
+    EXPECT_TRUE(right.not_null_column_ids.Empty());
+    EXPECT_TRUE(right.constant_columns.empty());
+    EXPECT_TRUE(right.constant_column_ids.Empty());
+    EXPECT_TRUE(right.constant_value_keys.empty());
+    EXPECT_TRUE(right.functional_dependencies.empty());
+    EXPECT_TRUE(right.equivalence_classes.empty());
+    EXPECT_TRUE(right.typed_equivalence_classes.empty());
+    EXPECT_TRUE(right.candidate_keys.empty());
+    EXPECT_TRUE(right.nullable_candidate_keys.empty());
+  }
+}
+
+TEST(CascadesTest, TwoChildJoinsNeverLinkSidesThroughSharedBareAlias) {
+  const Schema lsc("l", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("v", ValueType::kInt64)});
+  const Schema rsc("r", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("x", ValueType::kInt64)});
+  const Schema csc("c", {Column("a", ValueType::kInt64)});
+  const auto project = [](GroupId child, std::vector<NamedExpression> targets) {
+    return LogicalExpression{.operation = LogicalOperator::kProjection,
+                             .children = {child},
+                             .target_list = std::move(targets)};
+  };
+
+  // 1. {l.id, a} and {r.x, a} must not merge into l.id = r.x.
+  {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+    (void)m.Build({"l", "r"});
+    const GroupId pl = m.EnsureDerivedGroup({"l"}, "pl");
+    ASSERT_TRUE(m.AddExpression(
+        pl, project(m.EnsureGroup({"l"}),
+                    {NamedExpression("", ColumnValueExp("l.id")),
+                     NamedExpression("a", ColumnValueExp("l.id"))})));
+    const GroupId pr = m.EnsureDerivedGroup({"r"}, "pr");
+    ASSERT_TRUE(m.AddExpression(
+        pr, project(m.EnsureGroup({"r"}),
+                    {NamedExpression("", ColumnValueExp("r.x")),
+                     NamedExpression("a", ColumnValueExp("r.x"))})));
+    ASSERT_TRUE(m.Get(pl).logical_properties.AreEqual("l.id", "a"));
+    ASSERT_TRUE(m.Get(pr).logical_properties.AreEqual("r.x", "a"));
+    const GroupId gj = m.EnsureDerivedGroup({"l", "r"}, "join");
+
+    ASSERT_TRUE(m.AddExpression(
+        gj, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {pl, pr}}));
+
+    EXPECT_FALSE(m.Get(gj).logical_properties.AreEqual("l.id", "r.x"));
+    EXPECT_FALSE(m.Get(gj).logical_properties.AreEqual("l.id", "a"));
+  }
+
+  // 2. l.id -> a and a -> r.x must not chain into l.id -> r.x.
+  {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc}, {"r", rsc}});
+    (void)m.Build({"l", "r"});
+    const GroupId pl = m.EnsureDerivedGroup({"l"}, "pl");
+    ASSERT_TRUE(m.AddExpression(
+        pl, project(m.EnsureGroup({"l"}),
+                    {NamedExpression("", ColumnValueExp("l.id")),
+                     NamedExpression(
+                         "a", BinaryExpressionExp(ColumnValueExp("l.v"),
+                                                  BinaryOperation::kAdd,
+                                                  ColumnValueExp("l.id"))),
+                     NamedExpression("", ColumnValueExp("l.v"))})));
+    const GroupId pr = m.EnsureDerivedGroup({"r"}, "pr");
+    ASSERT_TRUE(m.AddExpression(
+        pr, project(m.EnsureGroup({"r"}),
+                    {NamedExpression("a", ColumnValueExp("r.id")),
+                     NamedExpression("", ColumnValueExp("r.x"))})));
+    ASSERT_TRUE(m.Get(pl).logical_properties.Determines({"l.id"}, {"a"}));
+    ASSERT_TRUE(m.Get(pr).logical_properties.Determines({"a"}, {"r.x"}));
+    const GroupId gx = m.EnsureDerivedGroup({"l", "r"}, "cross");
+
+    ASSERT_TRUE(m.AddExpression(
+        gx, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                              .children = {pl, pr}}));
+
+    EXPECT_FALSE(m.Get(gx).logical_properties.Determines({"l.id"}, {"r.x"}));
+    EXPECT_FALSE(m.Get(gx).logical_properties.Determines({"l.id"}, {"a"}));
+    EXPECT_TRUE(m.Get(gx).logical_properties.Determines({"l.id"}, {"l.v"}));
+  }
+
+  // 3. The left side's constant NOT NULL `a` must not become `c.a`, which may
+  // be the right side's nullable `r.x AS a`.
+  {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc}, {"r", rsc}, {"c", csc}});
+    (void)m.Build({"l", "r"});
+    ASSERT_TRUE(m.RegisterAuxRelation("c"));
+    const GroupId pl = m.EnsureDerivedGroup({"l"}, "pl");
+    ASSERT_TRUE(m.AddExpression(
+        pl,
+        project(m.EnsureGroup({"l"}),
+                {NamedExpression("", ColumnValueExp("l.id")),
+                 NamedExpression("b", ConstantValueExp(Value(int64_t{7})))})));
+    ASSERT_TRUE(m.Get(pl).logical_properties.IsConstant("b"));
+    // `a` shadows the consumer's own column, so inject the bare properties the
+    // same way a producer over an unrelated memo relation would carry them.
+    LogicalProperties left = m.Get(pl).logical_properties;
+    left.constant_columns.insert("a");
+    left.not_null_columns.insert("a");
+    const LogicalProperties right;
+    const std::vector<std::string> l_rels{"l"};
+    const std::vector<std::string> r_rels{"r"};
+    const std::vector<std::string> lr_rels{"l", "r"};
+    const std::vector<std::string> c_rels{"c"};
+    const LogicalProperties cross = DeriveNodeLogicalProperties(
+        m, lr_rels, Expression{},
+        LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                          .children = {pl, m.EnsureGroup({"r"})}},
+        {LogicalChildView{.props = &left, .relations = &l_rels},
+         LogicalChildView{.props = &right, .relations = &r_rels}});
+
+    const LogicalProperties p = DeriveNodeLogicalProperties(
+        m, c_rels, Expression{},
+        LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                          .children = {pl},
+                          .table = "c",
+                          .output_schema = csc},
+        {LogicalChildView{.props = &cross, .relations = &lr_rels}});
+
+    const auto c_a = m.ResolveColumnId(ColumnName("c", "a"));
+    ASSERT_TRUE(c_a.has_value());
+    EXPECT_FALSE(cross.IsConstant("b"));
+    EXPECT_FALSE(p.IsConstant("c.a"));
+    EXPECT_FALSE(p.IsNotNull("c.a"));
+    EXPECT_FALSE(p.constant_column_ids.Test(c_a->value));
+    EXPECT_FALSE(p.not_null_column_ids.Test(c_a->value));
+  }
+}
+
+TEST(CascadesTest, CteConsumerRemapFailsClosedOnUnknownSourceSchema) {
+  Column only_t("only_t", ValueType::kInt64);
+  only_t.SetNotNull(true);
+  const Schema tsc("t", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         only_t});
+  const Schema inner_sc("inner_cte", {Column("id", ValueType::kInt64)});
+  const Schema cons_sc("c", {Column("id", ValueType::kInt64),
+                             Column("only_t", ValueType::kInt64)});
+
+  // `inner_cte` (e.g. a nested CTE added through RegisterAuxRelation) may
+  // expose its own nullable, non-unique `id` / `only_t` that the producer's
+  // properties never mention.
+  for (const bool schema_known : {false, true}) {
+    Memo m;
+    if (schema_known) {
+      m.SetTableSchemas({{"t", tsc}, {"inner_cte", inner_sc}});
+    } else {
+      m.SetTableSchemas({{"t", tsc}});
+    }
+    (void)m.Build({"t"});
+    ASSERT_TRUE(m.RegisterAuxRelation("inner_cte"));
+    ASSERT_TRUE(m.RegisterAuxRelation("c"));
+    LogicalProperties src;
+    src.candidate_keys = {{"t.id"}, {"t.only_t"}};
+    src.not_null_columns = {"t.id", "t.only_t"};
+    src.constant_columns = {"t.only_t"};
+    src.max_1_row = true;
+    const std::vector<std::string> src_rels{"t", "inner_cte"};
+    const std::vector<std::string> cons_rels{"c"};
+
+    const LogicalProperties p = DeriveNodeLogicalProperties(
+        m, cons_rels, Expression{},
+        LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                          .children = {m.EnsureGroup({"t"})},
+                          .table = "c",
+                          .output_schema = cons_sc},
+        {LogicalChildView{.props = &src, .relations = &src_rels}});
+
+    EXPECT_FALSE(p.IsNotNull("c.id")) << schema_known;
+    EXPECT_EQ(p.IsNotNull("c.only_t"), schema_known);
+    EXPECT_EQ(p.IsConstant("c.only_t"), schema_known);
+    EXPECT_EQ(p.candidate_keys.size(), schema_known ? 1U : 0U);
+    EXPECT_TRUE(p.max_1_row) << schema_known;
+  }
+}
+
+TEST(CascadesTest, CteConsumerRemapRejectsEmptySchemasAndBareProducerColumns) {
+  const Schema tsc("t", {Column("id", ValueType::kInt64),
+                         Column("only_t", ValueType::kInt64)});
+  const Schema usc("u", {Column("id", ValueType::kInt64)});
+  const Schema cons_sc("c", {Column("id", ValueType::kInt64),
+                             Column("only_t", ValueType::kInt64),
+                             Column("a", ValueType::kInt64)});
+  const GroupId any_child = 0;
+  LogicalProperties src;
+  src.candidate_keys = {{"t.only_t"}, {"a"}};
+  src.nullable_candidate_keys = {{"a", "t.only_t"}};
+  src.not_null_columns = {"t.only_t", "a"};
+  src.constant_columns = {"t.only_t", "a"};
+  src.equivalence_classes = {{"t.only_t", "a"}};
+  src.functional_dependencies = {
+      FunctionalDependency{.determinant = {"a"}, .dependent = {"t.only_t"}}};
+  const std::vector<std::string> cons_rels{"c"};
+  // `with_schema`: whether the consumer declares its own output schema.
+  const auto derive = [&](std::unordered_map<std::string, Schema> schemas,
+                          const std::vector<std::string>& src_rels,
+                          bool with_schema) {
+    Memo m;
+    m.SetTableSchemas(std::move(schemas));
+    EXPECT_EQ(m.Build({"t"}), any_child);
+    EXPECT_TRUE(m.RegisterAuxRelation("u"));
+    EXPECT_TRUE(m.RegisterAuxRelation("c"));
+    LogicalExpression consumer{.operation = LogicalOperator::kCteConsumer,
+                               .children = {any_child},
+                               .table = "c"};
+    if (with_schema) {
+      consumer.output_schema = cons_sc;
+    }
+    return DeriveNodeLogicalProperties(
+        m, cons_rels, Expression{}, consumer,
+        {LogicalChildView{.props = &src, .relations = &src_rels}});
+  };
+  const auto expect_nothing = [](const LogicalProperties& p,
+                                 const char* label) {
+    EXPECT_TRUE(p.not_null_columns.empty()) << label;
+    EXPECT_TRUE(p.constant_columns.empty()) << label;
+    EXPECT_TRUE(p.candidate_keys.empty()) << label;
+    EXPECT_TRUE(p.nullable_candidate_keys.empty()) << label;
+    EXPECT_TRUE(p.equivalence_classes.empty()) << label;
+    EXPECT_TRUE(p.functional_dependencies.empty()) << label;
+  };
+
+  // An empty Schema() placeholder is as unknown as a missing entry.
+  expect_nothing(derive({{"t", tsc}, {"u", Schema()}}, {"t", "u"}, true),
+                 "multi/empty");
+  expect_nothing(derive({{"t", tsc}}, {"t", "u"}, true), "multi/missing");
+  expect_nothing(derive({{"t", Schema()}}, {"t"}, false), "single/empty");
+  expect_nothing(derive({{"u", usc}}, {"t"}, false), "single/missing");
+
+  // Several relations: `t.only_t` is unambiguous, the bare `a` is not.
+  const LogicalProperties multi =
+      derive({{"t", tsc}, {"u", usc}}, {"t", "u"}, true);
+  EXPECT_TRUE(multi.IsNotNull("c.only_t"));
+  EXPECT_TRUE(multi.IsConstant("c.only_t"));
+  EXPECT_FALSE(multi.IsNotNull("c.a"));
+  EXPECT_FALSE(multi.IsConstant("c.a"));
+  EXPECT_EQ(multi.candidate_keys,
+            (std::vector<std::unordered_set<std::string>>{{"c.only_t"}}));
+  EXPECT_TRUE(multi.nullable_candidate_keys.empty());
+  EXPECT_TRUE(multi.equivalence_classes.empty());
+  EXPECT_TRUE(multi.functional_dependencies.empty());
+
+  // A single known source keeps remapping both spellings.
+  for (const bool with_schema : {true, false}) {
+    const LogicalProperties single = derive({{"t", tsc}}, {"t"}, with_schema);
+    EXPECT_TRUE(single.IsNotNull("c.only_t")) << with_schema;
+    EXPECT_TRUE(single.IsConstant("c.a")) << with_schema;
+    EXPECT_EQ(single.candidate_keys.size(), 2U) << with_schema;
+    EXPECT_TRUE(single.AreEqual("c.only_t", "c.a")) << with_schema;
+  }
+}
+
+TEST(CascadesTest, CteConsumerRemapDistinguishesCaseVariantRelations) {
+  const Schema upper_sc("A", {Column("id", ValueType::kInt64),
+                              Column("only_upper", ValueType::kInt64)});
+  const Schema lower_sc("a", {Column("id", ValueType::kInt64)});
+  const Schema cons_sc("c", {Column("id", ValueType::kInt64),
+                             Column("only_upper", ValueType::kInt64)});
+  Memo m;
+  m.SetTableSchemas({{"A", upper_sc}, {"a", lower_sc}});
+  const GroupId child = m.Build({"A"});
+  ASSERT_TRUE(m.RegisterAuxRelation("c"));
+  LogicalProperties src;
+  src.not_null_columns = {"A.id", "A.only_upper"};
+  src.candidate_keys = {{"A.id"}};
+  const std::vector<std::string> src_rels{"A", "a"};
+  const std::vector<std::string> cons_rels{"c"};
+
+  const LogicalProperties p = DeriveNodeLogicalProperties(
+      m, cons_rels, Expression{},
+      LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                        .children = {child},
+                        .table = "c",
+                        .output_schema = cons_sc},
+      {LogicalChildView{.props = &src, .relations = &src_rels}});
+
+  EXPECT_FALSE(p.IsNotNull("c.id"));
+  EXPECT_TRUE(p.candidate_keys.empty());
+  EXPECT_TRUE(p.IsNotNull("c.only_upper"));
+}
+
+TEST(CascadesTest, OuterJoinBindsEqAndKeyToSideFdsFailClosed) {
+  Column l_b("b", ValueType::kInt64);
+  l_b.SetBool(true);
+  Column r_b("b", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+  r_b.SetBool(true);
+  const Schema lsc("l", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("x", ValueType::kInt64), l_b});
+  const Schema rsc("r", {r_b, Column("v", ValueType::kInt64)});
+  const Schema r_miss_sc("rm", {Column("v", ValueType::kInt64)});
+  const Schema dot_sc(
+      "s.l",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("d", ValueType::kDouble, Constraint(Constraint::kUnique))});
+
+  Memo m;
+  m.SetTableSchemas(
+      {{"l", lsc}, {"r", rsc}, {"rm", r_miss_sc}, {"s.l", dot_sc}});
+  m.SetTableUniqueKeys({{"rm", {{"missing"}}}});
+  (void)m.Build({"l", "r", "rm", "s.l"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const GroupId grm = m.EnsureGroup({"rm"});
+  const GroupId gdot = m.EnsureGroup({"s.l"});
+
+  // `binds_eq`: unresolved column `rm.missing` fails closed when table_schemas
+  // is populated.
+  const GroupId g_miss = m.EnsureDerivedGroup({"l", "rm"}, "loj_miss");
+  ASSERT_TRUE(m.AddExpression(
+      g_miss,
+      Memo::NewOuterJoin(gl, grm, EqExp("rm.missing", Value(int64_t{1})), 0)));
+  EXPECT_FALSE(m.Get(g_miss).logical_properties.IsUniqueOn({"l.id"}));
+
+  // `binds_eq` / `binds_ns`: INT64 vs BOOL mismatch fails closed; BOOL vs BOOL
+  // succeeds.
+  const GroupId g_bool_mm = m.EnsureDerivedGroup({"l", "r"}, "loj_bool_mm");
+  ASSERT_TRUE(m.AddExpression(
+      g_bool_mm,
+      Memo::NewOuterJoin(
+          gl, gr,
+          BinaryExpressionExp(ColumnValueExp("l.x"), BinaryOperation::kEquals,
+                              ColumnValueExp("r.b")),
+          0)));
+  EXPECT_FALSE(m.Get(g_bool_mm).logical_properties.IsUniqueOn({"l.id"}));
+
+  const GroupId g_bool_ns_mm =
+      m.EnsureDerivedGroup({"l", "r"}, "loj_bool_ns_mm");
+  ASSERT_TRUE(m.AddExpression(
+      g_bool_ns_mm, Memo::NewOuterJoin(
+                        gl, gr,
+                        BinaryExpressionExp(ColumnValueExp("l.x"),
+                                            BinaryOperation::kIsNotDistinctFrom,
+                                            ColumnValueExp("r.b")),
+                        0)));
+  EXPECT_FALSE(m.Get(g_bool_ns_mm).logical_properties.IsUniqueOn({"l.id"}));
+
+  const GroupId g_bool_lit_bad =
+      m.EnsureDerivedGroup({"l", "r"}, "loj_bool_lit_bad");
+  ASSERT_TRUE(m.AddExpression(
+      g_bool_lit_bad,
+      Memo::NewOuterJoin(gl, gr, EqExp("r.b", Value(int64_t{2})), 0)));
+  EXPECT_FALSE(m.Get(g_bool_lit_bad).logical_properties.IsUniqueOn({"l.id"}));
+
+  const GroupId g_bool_ok = m.EnsureDerivedGroup({"l", "r"}, "loj_bool_ok");
+  ASSERT_TRUE(m.AddExpression(
+      g_bool_ok,
+      Memo::NewOuterJoin(
+          gl, gr,
+          BinaryExpressionExp(ColumnValueExp("l.b"), BinaryOperation::kEquals,
+                              ColumnValueExp("r.b")),
+          0)));
+  EXPECT_TRUE(m.Get(g_bool_ok).logical_properties.IsUniqueOn({"l.id"}));
+
+  // `emit_key_to_side_fds`: unresolved aliased determinant fails closed when
+  // table_schemas is non-empty.
+  const GroupId gl_alias = m.EnsureDerivedGroup({"l"}, "agg_l_unk");
+  ASSERT_TRUE(m.AddExpression(
+      gl_alias,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gl},
+          .target_list = {
+              NamedExpression("alias_k", ColumnValueExp(ColumnName("l", "id"))),
+              NamedExpression("b", AggregateExpressionExp(
+                                       AggregationType::kMin,
+                                       ColumnValueExp(ColumnName("l", "b"))))},
+          .grouping_sets = {ColumnValueExp(ColumnName("l", "id"))}}));
+  const GroupId g_unk_det = m.EnsureDerivedGroup({"l", "r"}, "loj_unk_det");
+  ASSERT_TRUE(m.AddExpression(
+      g_unk_det,
+      Memo::NewOuterJoin(gl_alias, gr, EqExp("r.b", Value(int64_t{1})), 0)));
+  EXPECT_FALSE(
+      m.Get(g_unk_det).logical_properties.Determines({"alias_k"}, {"r.v"}));
+
+  // `emit_key_to_side_fds`: `rfind('.')` resolves dotted relation alias `s.l`
+  // so DOUBLE `s.l.d` is rejected while INT64 `s.l.id` emits `s.l.id -> r.v`.
+  Column dot_d_nn("d", ValueType::kDouble, Constraint(Constraint::kPrimaryKey));
+  const Schema dot_d_sc("s.ld", {dot_d_nn});
+  m.RegisterAuxTableSchema("s.ld", dot_d_sc);
+  const GroupId gdot_d = m.EnsureGroup({"s.ld"});
+
+  const GroupId g_dot_id = m.EnsureDerivedGroup({"s.l", "r"}, "loj_dot_id");
+  ASSERT_TRUE(m.AddExpression(
+      g_dot_id,
+      Memo::NewOuterJoin(gdot, gr, EqExp("r.b", Value(int64_t{1})), 0)));
+  EXPECT_TRUE(
+      m.Get(g_dot_id).logical_properties.Determines({"s.l.id"}, {"r.v"}));
+
+  const GroupId g_dot_d = m.EnsureDerivedGroup({"s.ld", "r"}, "loj_dot_d");
+  ASSERT_TRUE(m.AddExpression(
+      g_dot_d,
+      Memo::NewOuterJoin(gdot_d, gr, EqExp("r.b", Value(int64_t{1})), 0)));
+  EXPECT_FALSE(
+      m.Get(g_dot_d).logical_properties.Determines({"s.ld.d"}, {"r.v"}));
+}
+
+TEST(CascadesTest, ExtractProvidedOrderAtomsTruncatesRenamedAggGroupKey) {
+  const Schema tsc(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema csc(
+      "c1", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+
+  Memo m;
+  m.SetTableSchemas({{"t", tsc}, {"c1", csc}});
+  (void)m.Build({"t", "c1"});
+  const GroupId gt = m.EnsureGroup({"t"});
+  const GroupId gc = m.EnsureGroup({"c1"});
+  const auto tk = m.ResolveColumnId(ColumnName("t", "k"));
+  const auto tx = m.ResolveColumnId(ColumnName("t", "x"));
+  const auto ck = m.ResolveColumnId(ColumnName("c1", "k"));
+  const auto cx = m.ResolveColumnId(ColumnName("c1", "x"));
+  ASSERT_TRUE(tk && tx && ck && cx);
+
+  const Plan leaf = std::make_shared<ValuesPlan>(tsc, std::vector<Row>{});
+  const auto make_sorted = [&](const std::string& first,
+                               const std::string& second) {
+    return std::make_shared<SortPlan>(
+        leaf, std::vector<SortKey>{
+                  SortKey{.expression = ColumnValueExp(ColumnName("t", first)),
+                          .ascending = true,
+                          .nulls_first = true},
+                  SortKey{.expression = ColumnValueExp(ColumnName("t", second)),
+                          .ascending = true,
+                          .nulls_first = true}});
+  };
+
+  // Swapped aliases `[t.x AS k, t.k AS x]` must truncate at index 0 so
+  // RelationRenamePlan cannot invert the ordering to `[c1.x, c1.k]`.
+  AggregatePayload swapped_payload;
+  swapped_payload.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName("t", "x"))),
+      NamedExpression("x", ColumnValueExp(ColumnName("t", "k")))};
+  const Plan swapped_agg = std::make_shared<StreamAggregatePlan>(
+      make_sorted("x", "k"), swapped_payload, /*order_proven_by_planner=*/true);
+  const Plan swapped_rn =
+      std::make_shared<RelationRenamePlan>(swapped_agg, "c1", "");
+  std::vector<OrderAtom> atoms;
+  EXPECT_FALSE(ExtractProvidedOrderAtoms(m, m.Get(gt), *swapped_agg, &atoms));
+  EXPECT_TRUE(atoms.empty());
+  EXPECT_FALSE(ExtractProvidedOrderAtoms(m, m.Get(gc), *swapped_rn, &atoms));
+  EXPECT_TRUE(atoms.empty());
+
+  // Partially renamed `[t.k AS k, t.x AS y]` keeps only the unrenamed prefix.
+  AggregatePayload partial_payload;
+  partial_payload.group_keys = {
+      NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+      NamedExpression("y", ColumnValueExp(ColumnName("t", "x")))};
+  const Plan partial_agg = std::make_shared<StreamAggregatePlan>(
+      make_sorted("k", "x"), partial_payload, /*order_proven_by_planner=*/true);
+  atoms.clear();
+  ASSERT_TRUE(ExtractProvidedOrderAtoms(m, m.Get(gt), *partial_agg, &atoms));
+  ASSERT_EQ(atoms.size(), 1U);
+  EXPECT_EQ(atoms[0].column, *tk);
+
+  // Case-only identity `[t.k AS K, t.x AS X]` preserves both keys and remaps.
+  AggregatePayload id_payload;
+  id_payload.group_keys = {
+      NamedExpression("K", ColumnValueExp(ColumnName("t", "k"))),
+      NamedExpression("X", ColumnValueExp(ColumnName("t", "x")))};
+  const Plan id_agg = std::make_shared<StreamAggregatePlan>(
+      make_sorted("k", "x"), id_payload, /*order_proven_by_planner=*/true);
+  const Plan id_rn = std::make_shared<RelationRenamePlan>(id_agg, "c1", "");
+  atoms.clear();
+  ASSERT_TRUE(ExtractProvidedOrderAtoms(m, m.Get(gc), *id_rn, &atoms));
+  ASSERT_EQ(atoms.size(), 2U);
+  EXPECT_EQ(atoms[0].column, *ck);
+  EXPECT_EQ(atoms[1].column, *cx);
+}
+
+TEST(CascadesTest,
+     CeFeedbackTreeKeysCoverAggregationAndDirectionalNonInnerJoins) {
+  const feedback::RelationInstance a{
+      .alias = "a", .physical_table = "Orders", .layout_generation = 10};
+  const feedback::RelationInstance b{
+      .alias = "b", .physical_table = "LineItem", .layout_generation = 20};
+  const feedback::RelationInstance x{
+      .alias = "x", .physical_table = "Orders", .layout_generation = 10};
+  const feedback::RelationInstance y{
+      .alias = "y", .physical_table = "LineItem", .layout_generation = 20};
+
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp("a.id"), BinaryOperation::kEquals, ColumnValueExp("b.id"));
+  const Expression eq_xy = BinaryExpressionExp(
+      ColumnValueExp("x.id"), BinaryOperation::kEquals, ColumnValueExp("y.id"));
+  const Expression fa1 = EqExp("a.k", Value(int64_t{1}));
+  const Expression fa2 = EqExp("a.k", Value(int64_t{2}));
+  const Expression fb5 = EqExp("b.m", Value(int64_t{5}));
+
+  const auto spj_a = feedback::FeedbackNode::Spj({a}, {});
+  const auto spj_b = feedback::FeedbackNode::Spj({b}, {});
+  const auto spj_x = feedback::FeedbackNode::Spj({x}, {});
+  const auto spj_y = feedback::FeedbackNode::Spj({y}, {});
+
+  // GROUP BY keys: non-collision across keys, empty marker, and bare scan;
+  // order- and duplicate-insensitive; alias-independent.
+  const std::vector<feedback::RelationInstance> inst_a{a};
+  const std::vector<feedback::RelationInstance> inst_ab{a, b};
+  const std::vector<Expression> empty_conjs{};
+  const std::vector<Expression> eq_ab_conjs{eq_ab};
+  const auto bare_scan = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), inst_a, empty_conjs);
+  const auto agg_empty = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {}));
+  const auto agg_k = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.k")}));
+  const auto agg_v = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.v")}));
+  const auto agg_x_k = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_x, {ColumnValueExp("x.k")}));
+  const auto agg_kv = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          spj_a, {ColumnValueExp("a.k"), ColumnValueExp("a.v")}));
+  const auto agg_vk_dup = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          spj_a, {ColumnValueExp("a.v"), ColumnValueExp("a.k"),
+                  ColumnValueExp("a.k")}));
+  ASSERT_TRUE(bare_scan && agg_empty && agg_k && agg_v && agg_x_k && agg_kv &&
+              agg_vk_dup);
+  EXPECT_NE(*agg_empty, *bare_scan);
+  EXPECT_NE(*agg_k, *bare_scan);
+  EXPECT_NE(*agg_k, *agg_empty);
+  EXPECT_NE(*agg_k, *agg_v);
+  EXPECT_EQ(*agg_k, *agg_x_k);
+  EXPECT_EQ(*agg_kv, *agg_vk_dup);
+  EXPECT_NE(*agg_k, *agg_kv);
+
+  // Template keys generalize child filter literals, NEVER GROUP BY literals
+  // (MOD(a, 2) vs MOD(a, 100)) or COLLATE specs.
+  const Expression mod2 = FunctionCallExp(
+      "mod", {ColumnValueExp("a.k"), ConstantValueExp(Value(int64_t{2}))});
+  const Expression mod100 = FunctionCallExp(
+      "mod", {ColumnValueExp("a.k"), ConstantValueExp(Value(int64_t{100}))});
+  const auto t_agg_f1_m2 = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa1}), {mod2}));
+  const auto t_agg_f2_m2 = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa2}), {mod2}));
+  const auto t_agg_f1_m100 = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa1}), {mod100}));
+  ASSERT_TRUE(t_agg_f1_m2 && t_agg_f2_m2 && t_agg_f1_m100);
+  EXPECT_EQ(*t_agg_f1_m2, *t_agg_f2_m2);
+  EXPECT_NE(*t_agg_f1_m2, *t_agg_f1_m100);
+  EXPECT_EQ(t_agg_f1_m2->layout_generation, 0U);
+  EXPECT_FALSE(feedback::BuildTemplateFeedbackTreeKey(
+                   *feedback::FeedbackNode::Aggregation(spj_a, {mod2}))
+                   .has_value());
+
+  const Expression col_ci = FunctionCallExp(
+      "collate", {ColumnValueExp("a.s"), ConstantValueExp(Value("und:ci"))});
+  const Expression col_bin = FunctionCallExp(
+      "collate", {ColumnValueExp("a.s"), ConstantValueExp(Value("binary"))});
+  const auto t_col_ci = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa1}), {col_ci}));
+  const auto t_col_bin = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::Spj({a}, {fa1}), {col_bin}));
+  ASSERT_TRUE(t_col_ci && t_col_bin);
+  EXPECT_NE(*t_col_ci, *t_col_bin);
+
+  // Directional non-inner joins: LEFT/SEMI/ANTI/NAA are asymmetric; RIGHT
+  // normalizes to swapped LEFT; FULL is symmetric; all distinct from INNER.
+  std::vector<std::string> left_tables;
+  const auto k_inner = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kJoin), inst_ab, eq_ab_conjs);
+  const auto k_left_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_a, spj_b,
+                                          {eq_ab}),
+      &left_tables);
+  const auto k_left_xy = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_x, spj_y,
+                                          {eq_xy}));
+  const auto k_left_ba = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_b, spj_a,
+                                          {eq_ab}));
+  const auto k_right_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kRightOuter, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_full_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kFullOuter, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_full_ba = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kFullOuter, spj_b, spj_a,
+                                          {eq_ab}));
+  const auto k_semi_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kSemi, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_semi_ba = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kSemi, spj_b, spj_a,
+                                          {eq_ab}));
+  const auto k_anti_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kAnti, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_anti_ba = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kAnti, spj_b, spj_a,
+                                          {eq_ab}));
+  const auto k_naa_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kNullAwareAnti, spj_a,
+                                          spj_b, {eq_ab}));
+  ASSERT_TRUE(k_inner && k_left_ab && k_left_xy && k_left_ba && k_right_ab &&
+              k_full_ab && k_full_ba && k_semi_ab && k_semi_ba && k_anti_ab &&
+              k_anti_ba && k_naa_ab);
+  EXPECT_EQ(left_tables, (std::vector<std::string>{"lineitem", "orders"}));
+  EXPECT_EQ(*k_left_ab, *k_left_xy);
+  EXPECT_NE(*k_left_ab, *k_left_ba);
+  EXPECT_EQ(*k_right_ab, *k_left_ba);
+  EXPECT_EQ(*k_full_ab, *k_full_ba);
+  EXPECT_NE(*k_semi_ab, *k_semi_ba);
+  EXPECT_NE(*k_anti_ab, *k_anti_ba);
+  EXPECT_NE(*k_left_ab, *k_inner);
+  EXPECT_NE(*k_left_ab, *k_full_ab);
+  EXPECT_NE(*k_left_ab, *k_semi_ab);
+  EXPECT_NE(*k_left_ab, *k_anti_ab);
+  EXPECT_NE(*k_semi_ab, *k_anti_ab);
+  EXPECT_NE(*k_anti_ab, *k_naa_ab);
+
+  // Predicate placement on LEFT JOIN: WHERE a.k = 1 != ON ... AND a.k = 1.
+  const auto k_left_where_a = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(
+          JoinKind::kLeftOuter, feedback::FeedbackNode::Spj({a}, {fa1}),
+          feedback::FeedbackNode::Spj({b}, {fb5}), {eq_ab}));
+  const auto k_left_on_a = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(
+          JoinKind::kLeftOuter, spj_a, feedback::FeedbackNode::Spj({b}, {fb5}),
+          {eq_ab, fa1}));
+  ASSERT_TRUE(k_left_where_a && k_left_on_a);
+  EXPECT_NE(*k_left_where_a, *k_left_on_a);
+
+  // 3VL kNullAwareAnti preserves IS NOT NULL distinction, while non-NAA joins
+  // fold implied IS NOT NULL from strict equality.
+  const Expression a_nn =
+      UnaryExpressionExp(ColumnValueExp("a.id"), UnaryOperation::kIsNotNull);
+  const auto k_left_nn = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_a, spj_b,
+                                          {eq_ab, a_nn}));
+  const auto k_naa_nn = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kNullAwareAnti, spj_a,
+                                          spj_b, {eq_ab, a_nn}));
+  ASSERT_TRUE(k_left_nn && k_naa_nn);
+  EXPECT_EQ(*k_left_ab, *k_left_nn);
+  EXPECT_NE(*k_naa_ab, *k_naa_nn);
+}
+
+TEST(CascadesTest,
+     SearchEngineCeFeedbackLookupCoversAggAndNonInnerJoinsWithGuards) {
+  const std::string db_name = "ce_fb_ext_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  {
+    TransactionContext w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ta,
+        db->CreateTable(w, Schema("CfA", {Column("id", ValueType::kInt64),
+                                          Column("k", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tb,
+        db->CreateTable(w, Schema("CfB", {Column("id", ValueType::kInt64),
+                                          Column("m", ValueType::kInt64)})));
+    for (int i = 0; i < 40; ++i) {
+      ASSERT_SUCCESS(ta.Insert(w.txn_, Row({Value(i), Value(i % 5), Value(i)}))
+                         .GetStatus());
+    }
+    for (int i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          tb.Insert(w.txn_, Row({Value(i), Value(i % 4)})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    TransactionContext st = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "CfA"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "CfB"));
+    ASSERT_SUCCESS(st.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("CfA"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("CfB"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                        ctx.GetStats("CfA"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                        ctx.GetStats("CfB"));
+  const uint64_t ep_a = ctx.TableLayoutEpoch(*ta);
+  const uint64_t ep_b = ctx.TableLayoutEpoch(*tb);
+  const feedback::RelationInstance ia{
+      .alias = "a", .physical_table = "CfA", .layout_generation = ep_a};
+  const feedback::RelationInstance ib{
+      .alias = "b", .physical_table = "CfB", .layout_generation = ep_b};
+  const auto spj_a = feedback::FeedbackNode::Spj({ia}, {});
+  const auto spj_b = feedback::FeedbackNode::Spj({ib}, {});
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp("a.id"), BinaryOperation::kEquals, ColumnValueExp("b.id"));
+
+  RuleContext base_rc;
+  base_rc.transaction = &ctx;
+  base_rc.tables = {{"a", ta}, {"b", tb}};
+  base_rc.statistics = {{"a", sa}, {"b", sb}};
+  const RuleSet empty_rules;
+
+  // Aggregation lookup honors kNone/kFinal, rejects kPartial/kCombine,
+  // DISTINCT-only, $pre_agg_, HAVING, and sample_barrier.
+  feedback::CeFeedbackCache agg_cache;
+  const auto k_agg_k = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.k")}));
+  ASSERT_TRUE(k_agg_k.has_value());
+  agg_cache.Record(*k_agg_k, 5.0, 17.0);
+  RuleContext agg_rc = base_rc;
+  agg_rc.ce_feedback = &agg_cache;
+
+  auto run_agg = [&](std::optional<PartialAggMode> mode, std::string out_name,
+                     bool with_having, bool barrier,
+                     const std::string& gcol) -> double {
+    Memo m;
+    const GroupId ga = m.Build({"a"});
+    const GroupId g = m.EnsureDerivedGroup({"a"}, "agg");
+    m.Get(g).sample_barrier = barrier;
+    LogicalExpression le{.operation = LogicalOperator::kAggregation,
+                         .children = {ga},
+                         .grouping_sets = {ColumnValueExp(gcol)}};
+    if (mode.has_value()) {
+      auto agg_e = std::make_shared<AggregateExpression>(
+          AggregationType::kSum, ColumnValueExp("a.v"), false);
+      agg_e->SetPartialMode(*mode);
+      le.target_list = {NamedExpression(std::move(out_name), std::move(agg_e))};
+    } else {
+      le.target_list = {NamedExpression("k", ColumnValueExp(gcol))};
+    }
+    if (with_having) {
+      le.predicate = EqExp(gcol, Value(int64_t{1}));
+    }
+    (void)m.AddExpression(g, std::move(le));
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(g, PhysicalProperties{},
+                                   DefaultImplementationRules(), agg_rc);
+    EXPECT_TRUE(best.has_value());
+    return best ? best->estimated_rows : -1.0;
+  };
+  EXPECT_DOUBLE_EQ(run_agg(PartialAggMode::kNone, "sv", false, false, "a.k"),
+                   17.0);
+  EXPECT_DOUBLE_EQ(run_agg(PartialAggMode::kFinal, "sv", false, false, "a.k"),
+                   17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kPartial, "sv", false, false, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kCombine, "sv", false, false, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kNone, "$pre_agg_0", false, false, "a.k"),
+            17.0);
+  EXPECT_NE(run_agg(std::nullopt, "k", false, false, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kNone, "sv", true, false, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kNone, "sv", false, true, "a.k"), 17.0);
+  EXPECT_NE(run_agg(PartialAggMode::kNone, "sv", false, false, "a.v"), 17.0);
+
+  // Directional non-inner joins: exact hits respect side orientation and kind.
+  feedback::CeFeedbackCache jcache;
+  const auto record_join = [&](JoinKind jk, double obs) {
+    const auto k = feedback::BuildCanonicalFeedbackTreeKey(
+        *feedback::FeedbackNode::KindedJoin(jk, spj_a, spj_b, {eq_ab}));
+    ASSERT_TRUE(k.has_value());
+    jcache.Record(*k, 10.0, obs);
+  };
+  record_join(JoinKind::kLeftOuter, 111.0);
+  record_join(JoinKind::kFullOuter, 222.0);
+  record_join(JoinKind::kSemi, 13.0);
+  record_join(JoinKind::kAnti, 27.0);
+  record_join(JoinKind::kNullAwareAnti, 9.0);
+  RuleContext jrc = base_rc;
+  jrc.ce_feedback = &jcache;
+
+  auto run_join = [&](LogicalOperator op, uint8_t jt, const std::string& l,
+                      const std::string& r) -> double {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    const GroupId gl = m.FindGroup({l});
+    const GroupId gr = m.FindGroup({r});
+    const GroupId gj = m.EnsureDerivedGroup({l, r}, "kj");
+    (void)m.AddExpression(gj, LogicalExpression{.operation = op,
+                                                .children = {gl, gr},
+                                                .predicate = eq_ab,
+                                                .join_type = jt});
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(gj, PhysicalProperties{},
+                                   DefaultImplementationRules(), jrc);
+    EXPECT_TRUE(best.has_value());
+    return best ? best->estimated_rows : -1.0;
+  };
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kOuterJoin, 0, "a", "b"), 111.0);
+  EXPECT_NE(run_join(LogicalOperator::kOuterJoin, 0, "b", "a"), 111.0);
+  // RIGHT JOIN(b, a) normalizes to LEFT JOIN(a, b) and hits 111.0.
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kOuterJoin, 1, "b", "a"), 111.0);
+  // FULL JOIN is symmetric.
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kOuterJoin, 2, "a", "b"), 222.0);
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kOuterJoin, 2, "b", "a"), 222.0);
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kSemiJoin, 0, "a", "b"), 13.0);
+  EXPECT_NE(run_join(LogicalOperator::kSemiJoin, 0, "b", "a"), 13.0);
+  EXPECT_DOUBLE_EQ(run_join(LogicalOperator::kAntiJoin, 0, "a", "b"), 27.0);
+  EXPECT_DOUBLE_EQ(
+      run_join(LogicalOperator::kAntiJoin,
+               static_cast<uint8_t>(JoinKind::kNullAwareAnti), "a", "b"),
+      9.0);
+
+  // Template multiplier clamping: LEFT JOIN never drops below left rows;
+  // SEMI JOIN never exceeds left rows.
+  feedback::CeFeedbackCache tcache;
+  const Expression fa1 = EqExp("a.v", Value(int64_t{1}));
+  const Expression fa2 = EqExp("a.v", Value(int64_t{2}));
+  const auto tk_left = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(
+          JoinKind::kLeftOuter, feedback::FeedbackNode::Spj({ia}, {}),
+          feedback::FeedbackNode::Spj({ib}, {EqExp("b.m", Value(int64_t{1}))}),
+          {eq_ab}));
+  const auto tk_semi = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(
+          JoinKind::kSemi, feedback::FeedbackNode::Spj({ia}, {fa1}), spj_b,
+          {eq_ab}));
+  ASSERT_TRUE(tk_left && tk_semi);
+  for (int i = 0; i < 8; ++i) {
+    tcache.RecordTemplate(*tk_left, 1000.0, 0.0);
+    tcache.RecordTemplate(*tk_semi, 1.0, 1000.0);
+  }
+  RuleContext trc = base_rc;
+  trc.ce_feedback = &tcache;
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    const GroupId ga = m.FindGroup({"a"});
+    const GroupId gb = m.FindGroup({"b"});
+    (void)m.MergeScanFilter(gb, EqExp("b.m", Value(int64_t{2})));
+    const GroupId gj = m.EnsureDerivedGroup({"a", "b"}, "lj_clamp");
+    (void)m.AddExpression(
+        gj, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                              .children = {ga, gb},
+                              .predicate = eq_ab,
+                              .join_type = 0});
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(gj, PhysicalProperties{},
+                                   DefaultImplementationRules(), trc);
+    ASSERT_TRUE(best.has_value());
+    EXPECT_GE(best->estimated_rows, 40.0);
+  }
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    const GroupId ga = m.FindGroup({"a"});
+    (void)m.MergeScanFilter(ga, fa2);
+    const GroupId gb = m.FindGroup({"b"});
+    const GroupId gj = m.EnsureDerivedGroup({"a", "b"}, "sj_clamp");
+    (void)m.AddExpression(
+        gj, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                              .children = {ga, gb},
+                              .predicate = eq_ab});
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(gj, PhysicalProperties{},
+                                   DefaultImplementationRules(), trc);
+    ASSERT_TRUE(best.has_value());
+    EXPECT_LE(best->estimated_rows, 40.0);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(CascadesTest, CteSpoolAndJoinSideRowBytesUseMeasuredEstimatePlanRowBytes) {
+  const std::string db_name = "cte_join_rb_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  Column vc_l("payload", ValueType::kVarChar);
+  vc_l.SetMaxLength(4000);
+  const Schema l_sc("l_tbl", {Column("id", ValueType::kInt64), vc_l});
+  std::vector<Column> r_cols;
+  r_cols.emplace_back("id", ValueType::kInt64);
+  for (int i = 0; i < 19; ++i) {
+    r_cols.emplace_back("p" + std::to_string(i), ValueType::kInt64);
+  }
+  const Schema r_sc("r_tbl", std::move(r_cols));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, l_sc).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(ctx, r_sc).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, l_tbl, ctx.GetTable("l_tbl"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, r_tbl, ctx.GetTable("r_tbl"));
+
+  auto narrow_l_st = std::make_shared<TableStatistics>(l_sc);
+  narrow_l_st->Assign(
+      1000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0),
+       ColumnStats::FromRawParts(ValueType::kVarChar, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0)},
+      1, true);
+  std::vector<ColumnStats> r_cs(
+      20, ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {},
+                                    {}, {}, 0.0, 0.0, 0.0, 8.0));
+  auto wide_r_st = std::make_shared<TableStatistics>(r_sc);
+  wide_r_st->Assign(1000, std::move(r_cs), 1, true);
+
+  const RuleSet empty_rules;
+  auto probe_cte_spool = [&](const Plan& prod_plan,
+                             const RuleContext& rc) -> double {
+    Memo m;
+    const GroupId gp = m.Build({"l_tbl"});
+    const GroupId gc = m.EnsureDerivedGroup({"l_tbl"}, "cte_body");
+    (void)m.AddExpression(
+        gc, LogicalExpression{.operation = LogicalOperator::kDummyScan});
+    const GroupId ga = m.EnsureDerivedGroup({"l_tbl"}, "cte_anchor");
+    (void)m.AddExpression(
+        ga, LogicalExpression{.operation = LogicalOperator::kCteAnchor,
+                              .children = {gp, gc},
+                              .cte_id = 0});
+    double write_cost = -1.0;
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = prod_plan, .local_cost = 1.0, .estimated_rows = 1000.0}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "dummy", Pattern::Op(LogicalOperator::kDummyScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(l_sc, std::vector<Row>{}),
+              .local_cost = 1.0,
+              .estimated_rows = 1.0}};
+        },
+        LogicalOperator::kDummyScan));
+    impl.Add(ImplementationRule(
+        "anchor",
+        Pattern::Op(LogicalOperator::kCteAnchor,
+                    {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& ch, const PhysicalProperties&,
+            const RuleContext& rctx) -> std::vector<PlanAlternative> {
+          if (rctx.active_ctes != nullptr) {
+            if (const auto it = rctx.active_ctes->find(0);
+                it != rctx.active_ctes->end()) {
+              write_cost = it->second.spool_write_cost;
+            }
+          }
+          return {PlanAlternative{
+              .plan = ch[1].plan, .local_cost = 1.0, .estimated_rows = 1.0}};
+        },
+        LogicalOperator::kCteAnchor));
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(ga, PhysicalProperties{}, impl, rc);
+    EXPECT_TRUE(best.has_value());
+    return write_cost;
+  };
+
+  RuleContext unmeas_rc;
+  unmeas_rc.operator_memory_budget_bytes = 100'000;
+  unmeas_rc.cardinality_oracle =
+      [](const std::vector<std::string>&) -> std::optional<double> {
+    return 1000.0;
+  };
+  const Plan unmeas_prod =
+      std::make_shared<FullScanPlan>(*l_tbl, TableStatistics(l_sc));
+  const Plan meas_prod = std::make_shared<FullScanPlan>(*l_tbl, *narrow_l_st);
+  const double unmeas_write = probe_cte_spool(unmeas_prod, unmeas_rc);
+  const double meas_plan_write = probe_cte_spool(meas_prod, unmeas_rc);
+  RuleContext meas_rc = unmeas_rc;
+  meas_rc.tables["l_tbl"] = l_tbl;
+  meas_rc.statistics["l_tbl"] = narrow_l_st;
+  const double meas_ctx_write = probe_cte_spool(unmeas_prod, meas_rc);
+
+  EXPECT_DOUBLE_EQ(meas_plan_write, 250.0);
+  EXPECT_DOUBLE_EQ(meas_ctx_write, 250.0);
+  EXPECT_GT(unmeas_write, 1000.0);
+
+  auto probe_left_limit_hint = [&](const RuleContext& rc) -> size_t {
+    Memo m;
+    (void)m.Build({"l_tbl", "r_tbl"});
+    m.SetTableSchemas({{"l_tbl", l_sc}, {"r_tbl", r_sc}});
+    const GroupId gl = m.FindGroup({"l_tbl"});
+    const GroupId gr = m.FindGroup({"r_tbl"});
+    const GroupId gj = m.EnsureDerivedGroup({"l_tbl", "r_tbl"}, "lj_rb");
+    (void)m.AddExpression(
+        gj, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {gl, gr},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("l_tbl", "id")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("r_tbl", "id"))),
+                              .join_type = 0});
+    size_t min_left_hint = std::numeric_limits<size_t>::max();
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId g, const Memo& memo, const Bindings&,
+            const LogicalExpression&, const std::vector<BestPlan>&,
+            const PhysicalProperties& req,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (memo.Get(g).relations.size() == 1 &&
+              memo.Get(g).relations[0] == "l_tbl") {
+            min_left_hint = std::min(min_left_hint, req.limit_hint);
+          }
+          const Schema& sc = memo.Get(g).relations[0] == "l_tbl" ? l_sc : r_sc;
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 1.0,
+              .estimated_rows = 1000.0}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "join",
+        Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& ch, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = ch[0].plan, .local_cost = 1.0, .estimated_rows = 1000.0}};
+        },
+        LogicalOperator::kJoin));
+    SearchEngine eng(std::move(m), empty_rules);
+    PhysicalProperties req;
+    req.limit_hint = 10;
+    const auto best = eng.Optimize(gj, req, impl, rc);
+    EXPECT_TRUE(best.has_value());
+    return min_left_hint;
+  };
+
+  RuleContext join_rc;
+  join_rc.cardinality_oracle =
+      [](const std::vector<std::string>&) -> std::optional<double> {
+    return 1000.0;
+  };
+  EXPECT_LT(probe_left_limit_hint(join_rc), std::numeric_limits<size_t>::max());
+
+  join_rc.tables["l_tbl"] = l_tbl;
+  join_rc.statistics["l_tbl"] = narrow_l_st;
+  join_rc.tables["r_tbl"] = r_tbl;
+  join_rc.statistics["r_tbl"] = wide_r_st;
+  EXPECT_EQ(probe_left_limit_hint(join_rc), std::numeric_limits<size_t>::max());
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(CascadesTest, TemplateMultiplierClampsToLiveRows) {
+  const std::string db_name = "tmpl_live_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const Schema sc("TmplT", {Column("id", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 1; i <= 100; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 10)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "TmplT"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("TmplT"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, base_st,
+                        ctx.GetStats("TmplT"));
+  const uint64_t ep = ctx.TableLayoutEpoch(*tbl);
+  const feedback::RelationInstance inst{
+      .alias = "TmplT", .physical_table = "TmplT", .layout_generation = ep};
+  const Expression pred_train = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("TmplT", "v")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+  const Expression pred_probe = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("TmplT", "v")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{2})));
+  const std::vector<feedback::RelationInstance> insts{inst};
+  const std::vector<Expression> train_preds{pred_train};
+  const auto tk = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), insts, train_preds);
+  ASSERT_TRUE(tk.has_value());
+  feedback::CeFeedbackCache cache;
+  for (int i = 0; i < 8; ++i) {
+    cache.RecordTemplate(*tk, 1.0, 100.0);
+  }
+
+  auto run_est = [&](const std::shared_ptr<TableStatistics>& st) -> double {
+    Memo m;
+    const GroupId g = m.Build({"TmplT"});
+    (void)m.MergeScanFilter(g, pred_probe);
+    RuleContext rc;
+    rc.tables["TmplT"] = tbl;
+    rc.statistics["TmplT"] = st;
+    rc.transaction = &ctx;
+    rc.ce_feedback = &cache;
+    const RuleSet empty_rules;
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best =
+        eng.Optimize(g, PhysicalProperties{}, DefaultImplementationRules(), rc);
+    EXPECT_TRUE(best.has_value());
+    return best ? best->estimated_rows : -1.0;
+  };
+
+  auto grown_st = std::make_shared<TableStatistics>(*base_st);
+  grown_st->SetModificationCount(50);
+  grown_st->SetDeletedModificationCount(0);
+  auto shrunk_st = std::make_shared<TableStatistics>(*base_st);
+  shrunk_st->SetModificationCount(60);
+  shrunk_st->SetDeletedModificationCount(60);
+
+  const double base_est = run_est(base_st);
+  const double grown_est = run_est(grown_st);
+  const double shrunk_est = run_est(shrunk_st);
+  EXPECT_DOUBLE_EQ(base_est, 100.0);
+  EXPECT_DOUBLE_EQ(grown_est, 150.0);
+  EXPECT_DOUBLE_EQ(shrunk_est, 40.0);
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(CascadesTest, TemplateFeedbackAppliesToRawRowsWithoutCompounding) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ce_raw_" + RandomString()));
+  const Schema asc(
+      "RawA", {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+               Column("v", ValueType::kInt64)});
+  const Schema bsc("RawB", {Column("id", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(ctx, asc).HasValue());
+    ASSERT_TRUE(db->CreateTable(ctx, bsc).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("RawA"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("RawB"));
+  const auto make_stats = [](const Schema& sc, size_t rows,
+                             const std::vector<size_t>& ndvs) {
+    std::vector<ColumnStats> cols;
+    cols.reserve(ndvs.size());
+    for (const size_t ndv : ndvs) {
+      cols.push_back(ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, ndv,
+                                               {}, {}, {}, {}, 0.0));
+    }
+    auto st = std::make_shared<TableStatistics>(sc);
+    st->Assign(rows, std::move(cols), 0, true);
+    return st;
+  };
+  RuleContext plain_rc;
+  plain_rc.transaction = &ctx;
+  plain_rc.tables = {{"a", ta}, {"b", tb}};
+  plain_rc.statistics = {{"a", make_stats(asc, 100000, {100000, 100000, 100})},
+                         {"b", make_stats(bsc, 100000, {100000})}};
+  const feedback::RelationInstance ia{
+      .alias = "a",
+      .physical_table = "RawA",
+      .layout_generation = ctx.TableLayoutEpoch(*ta)};
+  const feedback::RelationInstance ib{
+      .alias = "b",
+      .physical_table = "RawB",
+      .layout_generation = ctx.TableLayoutEpoch(*tb)};
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp("a.id"), BinaryOperation::kEquals, ColumnValueExp("b.id"));
+  const auto filter = [](int64_t v) { return EqExp("a.v", Value(v)); };
+  const auto spj_a =
+      feedback::FeedbackNode::Spj({ia}, std::vector<Expression>{filter(1)});
+  const std::vector<feedback::RelationInstance> scan_insts{ia};
+  const std::vector<Expression> scan_preds{filter(1)};
+  const auto scan_key = feedback::BuildTemplateFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), scan_insts, scan_preds);
+  const auto join_key = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_a,
+                                          feedback::FeedbackNode::Spj({ib}, {}),
+                                          {eq_ab}));
+  const auto agg_key = feedback::BuildTemplateFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.k")}));
+  ASSERT_TRUE(scan_key && join_key && agg_key);
+  const RuleSet empty_rules;
+
+  enum class Shape : uint8_t { kScan, kLeftJoin, kGroupBy };
+  struct Estimate {
+    double rows{-1.0};
+    double raw{-1.0};
+  };
+  const auto estimate = [&](Shape shape, int64_t literal,
+                            const feedback::CeFeedbackCache* cache) {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    m.SetTableSchemas({{"a", asc}, {"b", bsc}});
+    const GroupId ga = m.FindGroup({"a"});
+    EXPECT_TRUE(m.MergeScanFilter(ga, filter(literal)));
+    GroupId root = ga;
+    if (shape == Shape::kLeftJoin) {
+      root = m.EnsureDerivedGroup({"a", "b"}, "lj");
+      EXPECT_TRUE(m.AddExpression(
+          root, Memo::NewOuterJoin(ga, m.FindGroup({"b"}), eq_ab, 0)));
+    } else if (shape == Shape::kGroupBy) {
+      root = m.EnsureDerivedGroup({"a"}, "agg");
+      EXPECT_TRUE(m.AddExpression(
+          root, LogicalExpression{
+                    .operation = LogicalOperator::kAggregation,
+                    .children = {ga},
+                    .target_list = {NamedExpression(
+                        "sv", AggregateExpressionExp(AggregationType::kSum,
+                                                     ColumnValueExp("a.v")))},
+                    .grouping_sets = {ColumnValueExp("a.k")}}));
+    }
+    RuleContext rc = plain_rc;
+    rc.ce_feedback = cache;
+    SearchEngine eng(std::move(m), empty_rules);
+    const auto best = eng.Optimize(root, PhysicalProperties{},
+                                   DefaultImplementationRules(), rc);
+    EXPECT_TRUE(best.has_value());
+    if (!best.has_value()) {
+      return Estimate{};
+    }
+    return Estimate{.rows = best->estimated_rows,
+                    .raw = best->plan->RawEstimatedRows().value_or(-1.0)};
+  };
+
+  struct Case {
+    Shape shape;
+    double factor;
+  };
+  for (const Case& c :
+       {Case{Shape::kLeftJoin, 4.0}, Case{Shape::kLeftJoin, 0.25},
+        Case{Shape::kGroupBy, 4.0}, Case{Shape::kGroupBy, 0.25}}) {
+    const double scan_raw = estimate(Shape::kScan, 1, nullptr).rows;
+    const double root_raw = estimate(c.shape, 1, nullptr).rows;
+    ASSERT_GT(scan_raw, 100.0);
+    ASSERT_GT(root_raw, 100.0);
+    // The filter and the operator above it are off by the same factor.
+    const double scan_actual = c.factor * scan_raw;
+    const double root_actual = c.factor * root_raw;
+    const auto& root_key = c.shape == Shape::kLeftJoin ? join_key : agg_key;
+    feedback::CeFeedbackCache cache;
+
+    // Every run binds a new literal, so only template feedback applies.
+    double prev_error = std::numeric_limits<double>::infinity();
+    for (int64_t run = 1; run <= 12; ++run) {
+      const std::string label =
+          "shape " + std::to_string(static_cast<int>(c.shape)) + " x" +
+          std::to_string(c.factor) + " run " + std::to_string(run);
+      const Estimate scan = estimate(Shape::kScan, run, &cache);
+      const Estimate root = estimate(c.shape, run, &cache);
+      EXPECT_DOUBLE_EQ(root.raw, root_raw) << label;
+      const double error = std::fabs(std::log(root_actual / root.rows));
+      EXPECT_LE(error, prev_error + 1e-9) << label;
+      prev_error = error;
+      cache.RecordTemplate(*scan_key, scan.raw, scan_actual);
+      cache.RecordTemplate(*root_key, root.raw, root_actual);
+    }
+    EXPECT_LT(prev_error, std::log(1.5));
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

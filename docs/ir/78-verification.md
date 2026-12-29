@@ -291,6 +291,28 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 - `G1+` のホット関数 `(%rsp)` 比率 `< 5%` は診断用 `Tier D`（`O0`）モジュールを `jit_stats-<pid>.json` の `tier` で分離し、`Tier D` は参考値として別掲する。
 - `movabs` は 64-bit 即値ロードとシンボル再配置（`R_X86_64_64`）を区別し、後者を `G1+` で 0 とする。
 
+### 5.2 拡張 G5 IR ゲートと `L25` 自動 AMAC 検証契約（Scale-Up Phase 0–4）
+
+[77](77-optimization-rules.md) の Scale-Up Phase 0 改訂（基準 `opt/unified-v3` `1c44a2a1b`）および [74 §6.9](74-lambir.md) に対応し、`check_jit_ir_gate.py` の診断・ゲートを拡張する。**Scale-Up Phase 0 ではレポート専用（exit code 非破壊）でベースラインを記録し、Scale-Up Phase 4 でハードエラー化する**（既存の `--gate G0..G5` 閾値は不変）。
+
+| 拡張検査項目 | 検査内容 | Scale-Up Phase 0 | Scale-Up Phase 4 |
+|---|---|---:|---:|
+| `hot_loop_load_volatile` | ホットループ内の `load volatile` 命令数（`jit_agg.cpp`/`jit_probe.cpp` の `is_volatile=true` 由来を含む） | レポートのみ | **0** |
+| `unhoisted_descriptor_loads` | ループ内に残留する未巻上げ descriptor / ランタイム構造体ロード数（`deref_bytes=0` 由来を含む） | レポートのみ | **0** |
+| `l25_auto_amac_mbuf` | `L25` 自動 AMAC / N 段 Micro-Buffer 発火有無（`jit_stats` カウンタおよび `llvm.prefetch`・リング状態機械マーカー） | レポートのみ | **代表クエリで `> 0`** |
+| `dead_pass_counters` | 追跡対象 Scale-Up 規則（`L25`, `E21`, `E22`, `K16`, `K17`, `L12`）の発火カウンタ集計 | レポートのみ（`0` を `dead_passes` 列挙） | **代表クエリで各 `> 0`（死蔵パス 0）** |
+
+#### `L25` 自動 AMAC / Micro-Buffer の 4-way パリティと異常系検証
+
+- **4-way 意味論パリティ**: `AST`（`TINYLAMB_DISABLE_STAGE_JIT=1 TINYLAMB_JIT_TIER=ast`） / `Tier C0`（LLVM-OFF ビルド含む） / `Tier D`（`L25` 無効・`O0` 診断） / `Tier A-B`（`L25` 有効）の 4 者で出力値・型・多重度・要求順序・`NULL`・最初のエラー（種別とメッセージ）の **0 差分**を要求する。
+- **必須エッジケース**:
+  1. **衝突チェーン**: `kLoopWhile` による可変長ハッシュ衝突チェーン（リング内の先頭・中間・末尾で終端長が異なる混在バッチ）。
+  2. **途中エラー（mid-ring errors）**: リングの先行スロットと後続スロットが同時または逆順に失敗したとき、行番号最小のエラーで決定的にリタイアすること（`S6`/`S8` 不変条件）。
+  3. **同一グループ RMW 衝突**: 同一 `gid` が同一リング窓に複数回投入されても、ロード段とコミット段の分離により更新ロストが起きないこと。
+  4. **空タイル / 1 行タイル**: `rows == 0`（先行エラー非発火・ドレイン 0 回）および `rows == 1`（リング深度 `R` 未満での即時ドレイン）と、`R` の端数境界（`R-1`, `R`, `R+1`, `2R+1`）。
+  5. **`ExactF64Sum` ビット完全一致**: `±0.0`・`NaN`・`±Inf`・非正規数・桁落ち相殺を含む入力で `ExactF64Sum` のビット表現が 4 者完全一致し、最適化前後 IR で **`fast`/`reassoc`/`contract`/`nsz` が 0 件**であること。
+- **検証スイート**: `differential_test`, `lamb_ssa_test`, `stage_opt_test`, `jit_test`, `sql_ooc_fuzzer` を全合格させる。
+
 ## 6. 実装と性能の合格条件
 
 ### 6.1 4 者差分パリティと縦割り E2E 完了定義（DoD）
@@ -301,7 +323,7 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
   - **既存 7**: `check_layering.py`、`check_ooc_invariants.py --strict-stale`、`check_perf_antipatterns.py --strict-stale`、`check_code_budget.py --strict-stale`、`check_docs_links.py`、`check_lean_refs.py`、`check_tlaplus.py`（allowlist 増加・上限引上げ禁止）。
   - **新設 1 — [scripts/check_wiring.py](../../scripts/check_wiring.py)**: 21 管理ヘッダ（Phase 0 の 17 ヘッダ→Phase 1 の 23 ヘッダ→Phase 3 で 0-symbol の `exact_sum.hpp`・`expression_eval.hpp` を整理し 21 ヘッダ / 1,048 シンボル→G4 1,060 シンボル→G5 1,065 シンボル→G6 1,078 シンボル）の非テスト参照を走査し、0-caller / write-only / unused-field / never-written を FAIL とする。一時 allowlist は**期限 Phase 付き（`due_phase ∈ 0..4`）・単調減少**（`--strict-stale --phase <N> --baseline <json>`、`G4` で 0 件；G1 時点 153 件・`due G1=0` → G2 時点 105 件・`due G2=0` → G3 時点 5 件・`due G3=0` → **G4–G6 時点 `0` 件［allowlist 完全空］**）。`--forbid-pipeline-datachunk`（`--phase >= 1` で自動有効）により、`executor/detail/pipeline/` 内の `DataChunk` 参照を境界 2 アダプタ以下に制限する（G1–G6 で 0 違反確認済み）。
   - **新設 2 — [scripts/check_jit_ir_gate.py](../../scripts/check_jit_ir_gate.py)**: §5.1 の Phase 別 LLVM-IR / 機械語 / `jit_stats` / `MemoryEffects::unknown` ゲートおよび 6 段 `compile_ms` 内訳（`tm` / `ir_build` / `verify` / `middle_end` / `backend` / `jitlink`）と Q13b 判定指標を出力・検査する。
-  - **新設 3 — [scripts/check_rule_reachability.py](../../scripts/check_rule_reachability.py)**: 既定 `RuleSet` の実 SQL スイート（[scripts/representative_sql_suite.sql](../../scripts/representative_sql_suite.sql)、人工 Memo 除外）を `EXPLAIN (ANALYZE, IR)`（または `EXPLAIN ANALYZE`）で実行し、Cascades CBO / Stage 1b RBO / 物理 / 式 / LambIR 127 規則の発火カウンタと `ImportHigh` の想定外 `downgrade=<op>:<reason>` を集計する。`--check-doc` で [77](77-optimization-rules.md) の `実態` 列（`実SQL発火済` / `部分` / `未接続` / `未着手`）との乖離および永久予約親 ID の誤出力を FAIL とする。`--baseline <json>` では既発火規則の `>0 → 0` 退行を検出し、既定スタックで意図的に影になる規則のみ理由・定義元・期限 Phase 付きの `EXPECTED_SHADOWED_RULES`（`fcba82a3`、現状 `cbo:join_associativity_{left,right}` のみ、`due G3`、包括免除禁止）で許容する。`--strict-stale --phase <N>` により、再発火・定義元ソースからの削除・期限切れ（`N >= due_phase`）を FAIL とする。
+  - **新設 3 — [scripts/check_rule_reachability.py](../../scripts/check_rule_reachability.py)**: 既定 `RuleSet` の実 SQL スイート（[scripts/representative_sql_suite.sql](../../scripts/representative_sql_suite.sql)、人工 Memo 除外）を `EXPLAIN (ANALYZE, IR)`（または `EXPLAIN ANALYZE`）で実行し、Cascades CBO / Stage 1b RBO / 物理 / 式 / LambIR 134 規則の発火カウンタと `ImportHigh` の想定外 `downgrade=<op>:<reason>` を集計する。`--check-doc` で [77](77-optimization-rules.md) の `実態` 列（`実SQL発火済` / `部分` / `未接続` / `未着手`）との乖離および永久予約親 ID の誤出力を FAIL とする。`--baseline <json>` では既発火規則の `>0 → 0` 退行を検出し、既定スタックで意図的に影になる規則のみ理由・定義元・期限 Phase 付きの `EXPECTED_SHADOWED_RULES`（`fcba82a3`、現状 `cbo:join_associativity_{left,right}` のみ、`due G3`、包括免除禁止）で許容する。`--strict-stale --phase <N>` により、再発火・定義元ソースからの削除・期限切れ（`N >= due_phase`）を FAIL とする。
 - **オフライン強化レーン（Q21a=A）**: 既存の [scripts/roadmap_bench.py](../../scripts/roadmap_bench.py) + [scripts/bench_gate.py](../../scripts/bench_gate.py) に加え、① [scripts/optimizer_probes.py](../../scripts/optimizer_probes.py)（49+4 プローブ、`ANALYZE` 後の別プロセス再オープン、正答・q-error・spill・`granted`・ステージ数・`EXPLAIN ANALYZE` ノード観測率）、② [scripts/ce_bench.py](../../scripts/ce_bench.py)（`4k` / `40k` / `200k` / `reopen` / `oor_append` / opt-in `block_sample` `>32,768` ページ）、③ [benchmark/tpcds_benchmark.cpp](../../benchmark/tpcds_benchmark.cpp)（`--scale 10/30`、opt-in `--numeric` `NUMERIC(18, 2)`、`--reopen`、`--audit` の `pipelines`/`stages`/`granted_bytes`/`spill_bytes`/`materialized_bytes`）、④ [benchmark/cardinality_oracle_benchmark.cpp](../../benchmark/cardinality_oracle_benchmark.cpp)（`OptimizerOptions::cardinality_oracle` による CE / 探索空間 / コストモデル 3 分解）を運用する。Phase 5 ではダイヤモンド・非巡回・巡回・スキュー・MV・`VECTOR_SEARCH` の専用合成スイートを追加する。
 - **ゲート運用と自己修復（Q2=C）**: 各 Phase 末ゲート `G0–G5` は静穏時（他ビルド・テスト 0）に `wave-f-base`・直前 Phase・`539194fc0` とペア A/B する。FAIL 時は免除せず原因を修正して再検証し（同一失敗につき最大 3 サイクル）、未解消時はエスカレーションする。
 

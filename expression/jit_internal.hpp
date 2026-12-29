@@ -578,9 +578,21 @@ void DisableFnLoopVectorization(llvm::Function& fn);
 void RecordStageOptStats(const StageOptStats& s) noexcept;
 void AccumulateStageOptStats(StageOptStats& acc,
                              const StageOptStats& s) noexcept;
+void RecordLambSsaStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    const JitLambSsaStats& s) noexcept;
+void RecordMonomorphicProbeSpecStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    uint64_t count = 1) noexcept;
+void RecordSparseTouchedSoaStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    uint64_t count = 1) noexcept;
 bool SubmitAsyncJitTask(std::function<void()> task) noexcept;
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit);
 #endif
+void RecordDoubleRangeProvenStats(JitCompileTier tier,
+                                  uint64_t count = 1) noexcept;
+void ResetPendingDoubleRangeProvenStats() noexcept;
 }  // namespace jit_detail
 
 using jit_detail::array;
@@ -982,8 +994,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   vector<LambScalar::DecimalInput> decimal_outputs;
   StageDiagFrame diag_filter;
   vector<StageDiagFrame> diag_frames;
-  // Packs secondary input pointers, offset, and flags so grouped-agg entry
-  // points take only 4 register arguments (zero stack arguments).
+  static constexpr size_t kGroupAggAmacScratchBytes = 2048U;
+  // Packs secondary input pointers, offset, flags, and caller-supplied L8a
+  // AMAC scratch so grouped-agg entry points take only 4 register arguments.
   struct GroupAggDesc {
     const int64_t* const* values{nullptr};
     const uint64_t* const* nulls{nullptr};
@@ -996,8 +1009,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     // Optional `[used, row...]` list where row-atomic kernels queue rows that
     // need scalar fallback instead of stopping at the first one.
     uint64_t* fallback{nullptr};
+    uint8_t* amac_scratch{nullptr};
   };
-  static_assert(sizeof(GroupAggDesc) == 72 &&
+  static_assert(sizeof(GroupAggDesc) == 80 &&
                 offsetof(GroupAggDesc, values) == 0 &&
                 offsetof(GroupAggDesc, nulls) == 8 &&
                 offsetof(GroupAggDesc, mapping) == 16 &&
@@ -1006,7 +1020,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                 offsetof(GroupAggDesc, flags) == 40 &&
                 offsetof(GroupAggDesc, col_scales) == 48 &&
                 offsetof(GroupAggDesc, undo_buf) == 56 &&
-                offsetof(GroupAggDesc, fallback) == 64);
+                offsetof(GroupAggDesc, fallback) == 64 &&
+                offsetof(GroupAggDesc, amac_scratch) == 72);
   static constexpr size_t kMaxFallbackRows = 64U;
   // Bounded undo log backing tile-split lazy-exact `SUM(DOUBLE)` loops:
   // `[gid, old_val, old_hdr_or_tag, old_cnt]` per committed valid row.
@@ -1054,6 +1069,18 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                 offsetof(GroupAggDenseDesc, miss_cap) == 104 &&
                 offsetof(GroupAggDenseDesc, col_scales) == 112);
   static constexpr size_t kSoaMaxGroups = 256;
+  static_assert(kSoaMaxGroups <= 256U);
+  static constexpr size_t kSoaSparseMinGroups = 16;
+  static constexpr size_t kSoaTouchedBmWords = (kSoaMaxGroups + 63U) / 64U;
+  static constexpr size_t kSoaTouchedListWordOff = kSoaTouchedBmWords;
+  static constexpr size_t kSoaTouchedMetaWords =
+      kSoaTouchedListWordOff +
+      (kSoaMaxGroups * sizeof(uint16_t) + sizeof(uint64_t) - 1U) /
+          sizeof(uint64_t);
+  static_assert(kSoaTouchedBmWords == 4U && kSoaTouchedListWordOff == 4U &&
+                kSoaTouchedMetaWords == 68U);
+  static constexpr size_t kSoaOowFlagWordOff = kSoaTouchedMetaWords;
+  static constexpr size_t kSoaMetaAllocWords = kSoaTouchedMetaWords + 1U;
   static constexpr size_t kSoaTileRows = ExactF64Sum::kWindowMaxRows;
   static constexpr size_t kSoaScratchWords = 4096;
   static_assert(kSoaTileRows == 1024);
@@ -1092,8 +1119,11 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     uint64_t dense_span{0};                    // [10] off 80
     uint64_t dense_null_gid{UINT32_MAX};       // [11] off 88
     const uint8_t* col_scales{nullptr};        // [12] off 96
+    // K16 sparse-touched metadata for `num_groups > kSoaSparseMinGroups`:
+    // `[0..4)` = 256-bit touched bitmap, `[4..68)` = up to 256 `uint16_t` gids.
+    uint64_t* touched_meta{nullptr};  // [13] off 104
   };
-  static_assert(sizeof(GroupAggSoaDesc) == 104 &&
+  static_assert(sizeof(GroupAggSoaDesc) == 112 &&
                 offsetof(GroupAggSoaDesc, values) == 0 &&
                 offsetof(GroupAggSoaDesc, nulls) == 8 &&
                 offsetof(GroupAggSoaDesc, offset) == 16 &&
@@ -1106,7 +1136,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                 offsetof(GroupAggSoaDesc, dense_base) == 72 &&
                 offsetof(GroupAggSoaDesc, dense_span) == 80 &&
                 offsetof(GroupAggSoaDesc, dense_null_gid) == 88 &&
-                offsetof(GroupAggSoaDesc, col_scales) == 96);
+                offsetof(GroupAggSoaDesc, col_scales) == 96 &&
+                offsetof(GroupAggSoaDesc, touched_meta) == 104);
   enum class GroupAggVariant : uint8_t {
     kExec = 0,         // dense unweighted high-NDV multi-group
     kWeighted = 1,     // weighted runs (tinylamb_group_agg_exec_weighted_cold)
@@ -1117,8 +1148,12 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     kSoaInl = 6,       // Low/Mid-NDV fused L1 SoA with inline TwoSum support
     kDenseSoa = 7,     // F1 SIMD DenseKey HT.upsert_hit + fused L1 SoA
     kDenseSoaInl = 8,  // F1 SIMD DenseKey HT.upsert_hit + fused L1 SoA inline
+    kSoaSparse = 9,    // K16 sparse-touched L1 SoA (17 <= G <= 256, K5b exact)
+    kSoaInlSparse = 10,       // K16 sparse-touched L1 SoA (inline TwoSum)
+    kDenseSoaSparse = 11,     // K16 sparse-touched DenseKey + L1 SoA
+    kDenseSoaInlSparse = 12,  // K16 sparse-touched DenseKey + SoA inline
   };
-  static constexpr size_t kGroupAggVariantCount = 9;
+  static constexpr size_t kGroupAggVariantCount = 13;
   using GroupAggFn = uint64_t (*)(const uint32_t*, uint64_t,
                                   const GroupAggDesc*, uint8_t*);
   using GroupAggDenseFn = uint64_t (*)(const uint32_t*, uint64_t,

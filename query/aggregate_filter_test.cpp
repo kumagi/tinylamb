@@ -26,7 +26,9 @@ namespace tinylamb {
 
 namespace {
 
-constexpr const char* kPushedMarker = "Selection: ((t.x > 0) OR (t.x > 5))";
+// Stage 1b re-simplifies the pushed disjunction ((t.x > 0) OR (t.x > 5)) via
+// expr:sarg_simplify because (t.x > 0) strictly subsumes (t.x > 5).
+constexpr const char* kPushedMarker = "Selection: (t.x > 0)";
 
 class AggregateFilterTest : public ::testing::Test {
  protected:
@@ -128,6 +130,20 @@ TEST_F(AggregateFilterTest, GlobalFilterAggregatesPushDisjunctionBelow) {
   EXPECT_TRUE(Has(plan, kPushedMarker)) << plan;
 }
 
+TEST_F(AggregateFilterTest,
+       GlobalFilterNonSubsumingDisjunctionPreservesBothArms) {
+  const std::string sql =
+      "SELECT COUNT(*) FILTER (WHERE x > 5), SUM(y) FILTER (WHERE y < 10) "
+      "FROM t";
+
+  const std::string rows = Rows(sql);
+  const std::string plan = Explain(sql);
+
+  EXPECT_EQ(rows, "1|1");
+  EXPECT_FALSE(Has(plan, "GroupedPipeline")) << plan;
+  EXPECT_TRUE(Has(plan, "Selection: ((t.x > 5) OR (t.y < 10))")) << plan;
+}
+
 TEST_F(AggregateFilterTest, ImpliedDisjunctionIsNotReinserted) {
   const std::string sql =
       "SELECT COUNT(*) FILTER (WHERE x > 0), SUM(y) FILTER (WHERE x > 0) "
@@ -159,6 +175,7 @@ TEST_F(AggregateFilterTest, GroupedFilterKeepsGroupsWithoutMatchingRows) {
 
   EXPECT_EQ(rows, "1|1|NULL;2|0|NULL;3|1|40;4|0|NULL");
   EXPECT_FALSE(Has(plan, "GroupedPipeline")) << plan;
+  EXPECT_FALSE(Has(plan, "Selection:")) << plan;
   EXPECT_FALSE(Has(plan, kPushedMarker)) << plan;
 }
 

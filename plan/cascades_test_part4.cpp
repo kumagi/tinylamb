@@ -3,6 +3,9 @@
 #include <string_view>
 
 #include "common/join_kind.hpp"
+#include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/random_string.hpp"
 #include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
@@ -12,6 +15,7 @@
 #include "executor/detail/ce_feedback.hpp"
 #include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
@@ -1772,9 +1776,12 @@ TEST(CascadesTest,
     for (const LogicalExpression& expr : memo.Get(norm.root).expressions) {
       if (expr.operation == LogicalOperator::kJoin &&
           expr.children.size() == 2) {
-        if (const Expression& lf = memo.Get(expr.children[0]).filter;
-            lf && lf->ToString().find("t1.x = t1.x") != std::string::npos) {
-          preserved = true;
+        if (const Expression& lf = memo.Get(expr.children[0]).filter; lf) {
+          const std::string ls = lf->ToString();
+          if (ls.find("t1.x = t1.x") != std::string::npos ||
+              ls.find("(IS NOT NULL t1.x)") != std::string::npos) {
+            preserved = true;
+          }
         }
       }
     }
@@ -14108,6 +14115,908 @@ TEST(CascadesTest, SpecializedDiscriminatedUnionAllCtePushesFilterBelowJoin) {
   ASSERT_EQ(throwing_rows.size(), 1U);
   EXPECT_EQ(throwing_rows[0][0], Value(int64_t{100}));
   EXPECT_EQ(throwing_rows[0][1], Value(int64_t{50}));
+}
+
+TEST(CascadesTest, UniqueSemiToInnerRejectsShadowedAndAmbiguousOutputColumns) {
+  auto eq_col = [](const char* lrel, const char* lcol, const char* rrel,
+                   const char* rcol) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(lrel, lcol)),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(rrel, rcol)));
+  };
+
+  // 1. GROUP BY t.k with `t.k AS a, SUM(t.v) AS k` (explicit output_schema):
+  //    joining on `o.x = k` or `o.x = t.k` must NOT fire (even when raw `t.k`
+  //    is present in candidate_keys), while joining on `o.x = a` (the actual
+  //    non-shadowing aliased group key) may fire.
+  for (const bool qualified : {false, true}) {
+    for (const bool wrap_sel : {false, true}) {
+      Memo m;
+      (void)m.Build({"o", "t"});
+      m.SetTableSchemas({{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+                         {"t", Schema("t", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})}});
+      const GroupId go = m.EnsureGroup({"o"});
+      const GroupId gt = m.EnsureGroup({"t"});
+      const GroupId agg = m.EnsureDerivedGroup({"t"}, "t_agg_shadow");
+      const Schema agg_sc(
+          "", {Column("a", ValueType::kInt64), Column("k", ValueType::kInt64)});
+      ASSERT_TRUE(m.AddExpression(
+          agg,
+          LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {gt},
+              .target_list = {
+                  NamedExpression("a", ColumnValueExp(ColumnName("t", "k"))),
+                  NamedExpression(
+                      "k", AggregateExpressionExp(
+                               AggregationType::kSum,
+                               ColumnValueExp(ColumnName("t", "v")), false))},
+              .output_schema = agg_sc,
+              .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+      GroupId rhs = agg;
+      if (wrap_sel) {
+        rhs = m.EnsureDerivedGroup({"t"}, "t_sel_shadow");
+        ASSERT_TRUE(m.AddExpression(
+            rhs, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {agg},
+                                   .predicate = BinaryExpressionExp(
+                                       ColumnValueExp(ColumnName("", "k")),
+                                       BinaryOperation::kGreaterThan,
+                                       ConstantValueExp(Value(int64_t{0}))),
+                                   .output_schema = agg_sc}));
+      }
+      const GroupId semi = m.EnsureDerivedGroup({"o", "t"}, "semi_shadow");
+      ASSERT_TRUE(m.AddExpression(
+          semi, LogicalExpression{
+                    .operation = LogicalOperator::kSemiJoin,
+                    .children = {go, rhs},
+                    .predicate = eq_col("o", "x", qualified ? "t" : "", "k")}));
+
+      SearchEngine search(std::move(m), RuleSet::Default());
+      search.ExploreForTest(semi);
+
+      EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"))
+          << "qualified=" << qualified << " wrap_sel=" << wrap_sel;
+    }
+  }
+  {
+    Memo m;
+    (void)m.Build({"o", "t"});
+    m.SetTableSchemas({{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+                       {"t", Schema("t", {Column("k", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId agg = m.EnsureDerivedGroup({"t"}, "t_agg_alias_ok");
+    ASSERT_TRUE(m.AddExpression(
+        agg,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gt},
+            .target_list = {
+                NamedExpression("a", ColumnValueExp(ColumnName("t", "k"))),
+                NamedExpression(
+                    "k", AggregateExpressionExp(
+                             AggregationType::kSum,
+                             ColumnValueExp(ColumnName("t", "v")), false))},
+            .output_schema = Schema("", {Column("a", ValueType::kInt64),
+                                         Column("k", ValueType::kInt64)}),
+            .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}}));
+    const GroupId semi = m.EnsureDerivedGroup({"o", "t"}, "semi_alias_ok");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {go, agg},
+                                .predicate = eq_col("o", "x", "", "a")}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+
+  // 2. Renamed column `t.k AS a, t.v AS k` (without or with output_schema)
+  //    must NOT bind `o.x = k` or `o.x = t.k` to raw `t.k` CK.
+  for (const bool with_schema : {false, true}) {
+    for (const bool qualified : {false, true}) {
+      Memo m;
+      (void)m.Build({"o", "t"});
+      m.SetTableSchemas({{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+                         {"t", Schema("t", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})}});
+      const GroupId go = m.EnsureGroup({"o"});
+      const GroupId gt = m.EnsureGroup({"t"});
+      const GroupId agg = m.EnsureDerivedGroup({"t"}, "t_agg_swap");
+      LogicalExpression agg_expr{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("a", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("k", ColumnValueExp(ColumnName("t", "v")))},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}};
+      if (with_schema) {
+        agg_expr.output_schema = Schema("", {Column("a", ValueType::kInt64),
+                                             Column("k", ValueType::kInt64)});
+      }
+      ASSERT_TRUE(m.AddExpression(agg, std::move(agg_expr)));
+      const GroupId semi = m.EnsureDerivedGroup({"o", "t"}, "semi_swap");
+      ASSERT_TRUE(m.AddExpression(
+          semi, LogicalExpression{
+                    .operation = LogicalOperator::kSemiJoin,
+                    .children = {go, agg},
+                    .predicate = eq_col("o", "x", qualified ? "t" : "", "k")}));
+
+      SearchEngine search(std::move(m), RuleSet::Default());
+      search.ExploreForTest(semi);
+
+      EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"))
+          << "with_schema=" << with_schema << " qualified=" << qualified;
+    }
+  }
+
+  // 3. Duplicate output column name `t.k AS k, SUM(t.v) AS k` (both bare and
+  //    qualified predicates) must fail closed as ambiguous.
+  for (const bool with_schema : {false, true}) {
+    for (const bool qualified : {false, true}) {
+      Memo m;
+      (void)m.Build({"o", "t"});
+      m.SetTableSchemas({{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+                         {"t", Schema("t", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})}});
+      const GroupId go = m.EnsureGroup({"o"});
+      const GroupId gt = m.EnsureGroup({"t"});
+      const GroupId agg = m.EnsureDerivedGroup({"t"}, "t_agg_dup");
+      LogicalExpression agg_expr{
+          .operation = LogicalOperator::kAggregation,
+          .children = {gt},
+          .target_list = {
+              NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression(
+                  "k", AggregateExpressionExp(
+                           AggregationType::kSum,
+                           ColumnValueExp(ColumnName("t", "v")), false))},
+          .grouping_sets = {ColumnValueExp(ColumnName("t", "k"))}};
+      if (with_schema) {
+        agg_expr.output_schema =
+            Schema("", {Column(ColumnName("t", "k"), ValueType::kInt64),
+                        Column("k", ValueType::kInt64)});
+      }
+      ASSERT_TRUE(m.AddExpression(agg, std::move(agg_expr)));
+      const GroupId semi = m.EnsureDerivedGroup({"o", "t"}, "semi_dup");
+      ASSERT_TRUE(m.AddExpression(
+          semi, LogicalExpression{
+                    .operation = LogicalOperator::kSemiJoin,
+                    .children = {go, agg},
+                    .predicate = eq_col("o", "x", qualified ? "t" : "", "k")}));
+
+      SearchEngine search(std::move(m), RuleSet::Default());
+      search.ExploreForTest(semi);
+
+      EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"))
+          << "with_schema=" << with_schema << " qualified=" << qualified;
+    }
+  }
+
+  // 4. Keyless aggregate `COUNT(*) AS k` must reject qualified `o.x = t.k`
+  //    (not an output of the aggregate) while still permitting bare `o.x = k`.
+  for (const bool qualified : {false, true}) {
+    Memo m;
+    (void)m.Build({"o", "t"});
+    m.SetTableSchemas({{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+                       {"t", Schema("t", {Column("k", ValueType::kInt64)})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId agg = m.EnsureDerivedGroup({"t"}, "t_scalar_shadow");
+    ASSERT_TRUE(m.AddExpression(
+        agg,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gt},
+            .target_list = {NamedExpression(
+                "k", AggregateExpressionExp(AggregationType::kCount,
+                                            ConstantValueExp(Value(int64_t{1})),
+                                            false))},
+            .output_schema = Schema("", {Column("k", ValueType::kInt64)})}));
+    const GroupId semi = m.EnsureDerivedGroup({"o", "t"}, "semi_scalar_k");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{
+                  .operation = LogicalOperator::kSemiJoin,
+                  .children = {go, agg},
+                  .predicate = eq_col("o", "x", qualified ? "t" : "", "k")}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+
+    EXPECT_EQ(search.AppliedRuleNames().contains("unique_semi_to_inner"),
+              !qualified)
+        << "qualified=" << qualified;
+  }
+
+  // 5. Projection renaming `t.k AS a, t.v AS k` over PK table must not bind
+  //    `o.x = k` or `o.x = t.k` even when explicit output_schema has `[a, k]`.
+  for (const bool qualified : {false, true}) {
+    Memo m;
+    (void)m.Build({"o", "t"});
+    m.SetTableSchemas(
+        {{"o", Schema("o", {Column("x", ValueType::kInt64)})},
+         {"t", Schema("t", {Column("k", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("v", ValueType::kInt64)})}});
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId proj = m.EnsureDerivedGroup({"t"}, "t_proj_shadow");
+    ASSERT_TRUE(m.AddExpression(
+        proj,
+        LogicalExpression{
+            .operation = LogicalOperator::kProjection,
+            .children = {gt},
+            .target_list = {
+                NamedExpression("a", ColumnValueExp(ColumnName("t", "k"))),
+                NamedExpression("k", ColumnValueExp(ColumnName("t", "v")))},
+            .output_schema = Schema("", {Column("a", ValueType::kInt64),
+                                         Column("k", ValueType::kInt64)})}));
+    const GroupId semi = m.EnsureDerivedGroup({"o", "t"}, "semi_proj_shadow");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{
+                  .operation = LogicalOperator::kSemiJoin,
+                  .children = {go, proj},
+                  .predicate = eq_col("o", "x", qualified ? "t" : "", "k")}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+
+    EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"))
+        << "qualified=" << qualified;
+  }
+}
+
+TEST(CascadesTest,
+     ResolveGroupSchemaRejectsBaseFallbackForSchemaChangingOperators) {
+  auto eq_lr = []() {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k")),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName("r", "k")));
+  };
+  auto make_base = [](Memo& m, GroupId& gl, GroupId& gr) {
+    (void)m.Build({"l", "r"});
+    m.SetTableSchemas(
+        {{"l", Schema("l", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})},
+         {"r", Schema("r", {Column("k", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    gl = m.EnsureGroup({"l"});
+    gr = m.EnsureGroup({"r"});
+  };
+  const auto make_op = [](Memo& m, LogicalOperator op, GroupId gl) {
+    LogicalExpression ex{.operation = op};
+    switch (op) {
+      case LogicalOperator::kProjection:
+        ex.children = {gl};
+        ex.target_list = {
+            NamedExpression("k", ColumnValueExp(ColumnName("l", "k")))};
+        break;
+      case LogicalOperator::kAggregation:
+        ex.children = {gl};
+        ex.target_list = {
+            NamedExpression("k", ColumnValueExp(ColumnName("l", "k")))};
+        ex.grouping_sets = {ColumnValueExp(ColumnName("l", "k"))};
+        break;
+      case LogicalOperator::kWindow:
+      case LogicalOperator::kUnnest:
+        ex.children = {gl};
+        break;
+      case LogicalOperator::kApply: {
+        const GroupId gdummy = m.EnsureDerivedGroup({}, "dummy");
+        (void)m.AddExpression(
+            gdummy,
+            LogicalExpression{.operation = LogicalOperator::kDummyScan});
+        ex.children = {gl, gdummy};
+        break;
+      }
+      case LogicalOperator::kCteConsumer:
+        ex.children = {gl};
+        ex.table = "l";
+        break;
+      default:
+        break;
+    }
+    return ex;
+  };
+
+  // 1. All schema-changing single-rel LHS operators without output_schema must
+  //    not fall back to table_schemas["l"] in unique_semi_to_inner (including
+  //    when wrapped in a pass-through kSelection).
+  for (const LogicalOperator op :
+       {LogicalOperator::kProjection, LogicalOperator::kAggregation,
+        LogicalOperator::kWindow, LogicalOperator::kUnnest,
+        LogicalOperator::kApply, LogicalOperator::kCteConsumer}) {
+    for (const bool wrap_sel : {false, true}) {
+      Memo m;
+      GroupId gl = kInvalidGroup;
+      GroupId gr = kInvalidGroup;
+      make_base(m, gl, gr);
+      const GroupId lhs_op = m.EnsureDerivedGroup({"l"}, "l_op");
+      ASSERT_TRUE(m.AddExpression(lhs_op, make_op(m, op, gl)));
+      GroupId lhs = lhs_op;
+      if (wrap_sel) {
+        lhs = m.EnsureDerivedGroup({"l"}, "l_sel");
+        ASSERT_TRUE(m.AddExpression(
+            lhs, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {lhs_op},
+                                   .predicate = BinaryExpressionExp(
+                                       ColumnValueExp(ColumnName("l", "k")),
+                                       BinaryOperation::kGreaterThan,
+                                       ConstantValueExp(Value(int64_t{0})))}));
+      }
+      const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, "semi_lhs_op");
+      ASSERT_TRUE(m.AddExpression(
+          semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                  .children = {lhs, gr},
+                                  .predicate = eq_lr()}));
+
+      SearchEngine search(std::move(m), RuleSet::Default());
+      search.ExploreForTest(semi);
+
+      EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"))
+          << "op=" << static_cast<int>(op) << " wrap_sel=" << wrap_sel;
+    }
+  }
+
+  // 2. Explicit output_schema on kWindow (preserving the added window column)
+  //    and pass-through kSelection(kScan) continue to fire.
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId win = m.EnsureDerivedGroup({"l"}, "l_win_typed");
+    ASSERT_TRUE(m.AddExpression(
+        win, LogicalExpression{.operation = LogicalOperator::kWindow,
+                               .children = {gl},
+                               .output_schema = Schema(
+                                   "", {Column("k", ValueType::kInt64),
+                                        Column("v", ValueType::kInt64),
+                                        Column("rn", ValueType::kInt64)})}));
+    const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, "semi_win_typed");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {win, gr},
+                                .predicate = eq_lr()}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+    const Memo& out = search.GetMemo();
+    const bool keeps_3_cols = std::ranges::any_of(
+        out.Get(semi).expressions, [](const LogicalExpression& ex) {
+          return ex.operation == LogicalOperator::kProjection &&
+                 ex.target_list.size() == 3U &&
+                 ex.output_schema.ColumnCount() == 3U;
+        });
+    EXPECT_TRUE(keeps_3_cols);
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId sel = m.EnsureDerivedGroup({"l"}, "l_sel_scan");
+    ASSERT_TRUE(m.AddExpression(
+        sel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                               .children = {gl},
+                               .predicate = BinaryExpressionExp(
+                                   ColumnValueExp(ColumnName("l", "k")),
+                                   BinaryOperation::kGreaterThan,
+                                   ConstantValueExp(Value(int64_t{0})))}));
+    const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, "semi_sel_scan");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {sel, gr},
+                                .predicate = eq_lr()}));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+
+  // 3. full_outer_join_decomposition also calls ResolveGroupSchema and must
+  //    skip a single-rel kWindow child with empty output_schema.
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId win = m.EnsureDerivedGroup({"l"}, "l_win_foj");
+    ASSERT_TRUE(m.AddExpression(
+        win, LogicalExpression{.operation = LogicalOperator::kWindow,
+                               .children = {gl}}));
+    const GroupId foj = m.EnsureDerivedGroup({"l", "r"}, "foj_win");
+    ASSERT_TRUE(m.AddExpression(
+        foj, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                               .children = {win, gr},
+                               .predicate = eq_lr(),
+                               .join_type = 2}));
+    RuleSet rules;
+    for (const auto& r : RuleSet::Default().Rules()) {
+      if (r.Name() == "full_outer_join_decomposition") {
+        rules.Add(r);
+      }
+    }
+
+    SearchEngine search(std::move(m), rules);
+    search.ExploreForTest(foj);
+
+    EXPECT_FALSE(
+        search.AppliedRuleNames().contains("full_outer_join_decomposition"));
+  }
+
+  // 4. kEmpty (0-child or wrapping schema-changing op), set ops (where later
+  //    branches can widen types), empty groups, and mismatched kScan table
+  //    names must all fail closed instead of falling back to table_schemas.
+  auto expect_semi_blocked = [&](Memo& m, GroupId lhs, GroupId gr,
+                                 const char* label) {
+    const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, label);
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {lhs, gr},
+                                .predicate = eq_lr()}));
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"))
+        << label;
+  };
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId emp0 = m.EnsureDerivedGroup({"l"}, "l_empty_0");
+    // Memo::AddExpression rejects 0-child kEmpty, and GroupHasSchemaChangingOp
+    // fails closed on both empty groups and any 0-child kEmpty.
+    EXPECT_FALSE(m.AddExpression(
+        emp0, LogicalExpression{.operation = LogicalOperator::kEmpty}));
+    expect_semi_blocked(m, emp0, gr, "semi_empty_0");
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId proj = m.EnsureDerivedGroup({"l"}, "l_emp_proj");
+    ASSERT_TRUE(
+        m.AddExpression(proj, make_op(m, LogicalOperator::kProjection, gl)));
+    const GroupId emp1 = m.EnsureDerivedGroup({"l"}, "l_empty_proj");
+    ASSERT_TRUE(m.AddExpression(
+        emp1, LogicalExpression{.operation = LogicalOperator::kEmpty,
+                                .children = {proj}}));
+    expect_semi_blocked(m, emp1, gr, "semi_empty_proj");
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId emp_scan = m.EnsureDerivedGroup({"l"}, "l_empty_scan");
+    ASSERT_TRUE(m.AddExpression(
+        emp_scan, LogicalExpression{.operation = LogicalOperator::kEmpty,
+                                    .children = {gl}}));
+    const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, "semi_empty_scan");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {emp_scan, gr},
+                                .predicate = eq_lr()}));
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId rhs_widen = m.EnsureDerivedGroup({"l"}, "l_widen");
+    ASSERT_TRUE(m.AddExpression(
+        rhs_widen,
+        LogicalExpression{.operation = LogicalOperator::kProjection,
+                          .children = {gl},
+                          .target_list = {NamedExpression(
+                              "k", ColumnValueExp(ColumnName("l", "k")))}}));
+    const GroupId u = m.EnsureDerivedGroup({"l"}, "l_union");
+    ASSERT_TRUE(m.AddExpression(
+        u, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                             .children = {gl, rhs_widen}}));
+    expect_semi_blocked(m, u, gr, "semi_union");
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId bare = m.EnsureDerivedGroup({"l"}, "l_no_exprs");
+    expect_semi_blocked(m, bare, gr, "semi_no_exprs");
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    m.SetTableSchemas(
+        {{"l", Schema("other", {Column("k", ValueType::kInt64),
+                                Column("v", ValueType::kInt64)})},
+         {"r", Schema("r", {Column("k", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId mismatch = m.EnsureDerivedGroup({"l"}, "l_scan_mismatch");
+    ASSERT_TRUE(m.AddExpression(
+        mismatch, LogicalExpression{.operation = LogicalOperator::kScan,
+                                    .table = "other"}));
+    expect_semi_blocked(m, mismatch, gr, "semi_scan_mismatch");
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    m.SetTableSchemas(
+        {{"l", Schema("L", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})},
+         {"r", Schema("r", {Column("k", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId upper_scan = m.EnsureDerivedGroup({"l"}, "l_scan_upper");
+    ASSERT_TRUE(m.AddExpression(
+        upper_scan,
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "L"}));
+    const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, "semi_scan_upper");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {upper_scan, gr},
+                                .predicate = eq_lr()}));
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId sampled_w = m.EnsureDerivedGroup({"l"}, "l_sample_weight");
+    ASSERT_TRUE(m.AddExpression(
+        sampled_w,
+        LogicalExpression{.operation = LogicalOperator::kSample,
+                          .children = {gl},
+                          .sample_size = ConstantValueExp(Value(100.0)),
+                          .sample_with_weight = true,
+                          .sample_weight_alias = "w"}));
+    expect_semi_blocked(m, sampled_w, gr, "semi_sample_with_weight");
+  }
+  {
+    Memo m;
+    GroupId gl = kInvalidGroup;
+    GroupId gr = kInvalidGroup;
+    make_base(m, gl, gr);
+    const GroupId sampled = m.EnsureDerivedGroup({"l"}, "l_sample_noweight");
+    ASSERT_TRUE(m.AddExpression(
+        sampled,
+        LogicalExpression{.operation = LogicalOperator::kSample,
+                          .children = {gl},
+                          .sample_size = ConstantValueExp(Value(100.0)),
+                          .sample_with_weight = false}));
+    const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, "semi_sample");
+    ASSERT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {sampled, gr},
+                                .predicate = eq_lr()}));
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+}
+
+TEST(CascadesTest, UniqueSemiToInnerRejectsSampleWeightShadowingUniqueKey) {
+  const auto to_inner = [](bool with_weight, const std::string& alias) {
+    Memo m;
+    (void)m.Build({"l", "r"});
+    m.SetTableSchemas(
+        {{"l", Schema("l", {Column("x", ValueType::kInt64)})},
+         {"r", Schema("r", {Column("w", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId sample = m.EnsureDerivedGroup({"r"}, "r_sample");
+    EXPECT_TRUE(m.AddExpression(
+        sample, LogicalExpression{.operation = LogicalOperator::kSample,
+                                  .children = {m.EnsureGroup({"r"})},
+                                  .sample_size = ConstantValueExp(Value(100.0)),
+                                  .sample_with_weight = with_weight,
+                                  .sample_weight_alias = alias}));
+    const GroupId semi = m.EnsureDerivedGroup({"l", "r"}, "semi_sample_key");
+    EXPECT_TRUE(m.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {m.EnsureGroup({"l"}), sample},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("l", "x")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("r", "w")))}));
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(semi);
+    return search.AppliedRuleNames().contains("unique_semi_to_inner");
+  };
+
+  EXPECT_FALSE(to_inner(true, "w"));
+  EXPECT_FALSE(to_inner(true, "W"));
+  EXPECT_FALSE(to_inner(true, ""));
+  EXPECT_TRUE(to_inner(true, "weight"));
+  EXPECT_TRUE(to_inner(false, ""));
+}
+
+TEST(CascadesTest,
+     ExtractCdcJoinBlockRejectsIneligibleAndPredicatelessNonInnerJoins) {
+  auto eq_cols = [](const char* lrel, const char* rrel) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(lrel, "k")),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(rrel, "k")));
+  };
+  auto k_schema = [](const char* name) {
+    return Schema(name, {Column("k", ValueType::kInt64)});
+  };
+
+  // 1. GenerateCdcForRoot (allow_opaque_leaves=false) fails closed on every
+  //    predicate-less non-inner join kind (both at root and nested below
+  //    inner).
+  const std::vector<std::pair<LogicalOperator, uint8_t>> non_inner_kinds = {
+      {LogicalOperator::kOuterJoin, 0},
+      {LogicalOperator::kOuterJoin, 1},
+      {LogicalOperator::kOuterJoin, 2},
+      {LogicalOperator::kSemiJoin, 0},
+      {LogicalOperator::kAntiJoin, 0},
+      {LogicalOperator::kAntiJoin, 1},
+      {LogicalOperator::kJoin, static_cast<uint8_t>(JoinKind::kMark)},
+      {LogicalOperator::kJoin, static_cast<uint8_t>(JoinKind::kSingle)},
+  };
+  for (const auto& [op, jt] : non_inner_kinds) {
+    for (const bool nested : {false, true}) {
+      Memo m;
+      (void)m.Build({"a", "b", "c"});
+      m.SetTableSchemas(
+          {{"a", k_schema("a")}, {"b", k_schema("b")}, {"c", k_schema("c")}});
+      const GroupId ga = m.EnsureGroup({"a"});
+      const GroupId gb = m.EnsureGroup({"b"});
+      const GroupId gc = m.EnsureGroup({"c"});
+      const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_nopred");
+      ASSERT_TRUE(m.AddExpression(
+          gab, LogicalExpression{
+                   .operation = op, .children = {ga, gb}, .join_type = jt}));
+      GroupId root = gab;
+      std::vector<std::string> rels = {"a", "b"};
+      if (nested) {
+        root = m.EnsureDerivedGroup({"a", "b", "c"}, "abc_top");
+        ASSERT_TRUE(
+            m.AddExpression(root, m.NewJoin(gab, gc, eq_cols("a", "c"))));
+        rels = {"a", "b", "c"};
+      }
+
+      EXPECT_FALSE(m.GenerateCdcForRoot(root, rels).has_value())
+          << "op=" << static_cast<int>(op) << " jt=" << static_cast<int>(jt)
+          << " nested=" << nested;
+    }
+  }
+
+  // 2. GenerateCdcForRoot fails closed on target_list, output_schema,
+  //    correlated_columns, and demand_guard even when a join has a predicate
+  //    (and even if an eligible sibling follows in the same group).
+  for (int mode = 0; mode < 4; ++mode) {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    m.SetTableSchemas({{"a", k_schema("a")}, {"b", k_schema("b")}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_inelig");
+    LogicalExpression inelig = m.NewJoin(ga, gb, eq_cols("a", "b"));
+    if (mode == 0) {
+      inelig.target_list = {
+          NamedExpression("k", ColumnValueExp(ColumnName("a", "k")))};
+    } else if (mode == 1) {
+      inelig.output_schema =
+          Schema("", {Column(ColumnName("a", "k"), ValueType::kInt64)});
+    } else if (mode == 2) {
+      inelig.correlated_columns = {ColumnName("outer", "x")};
+    } else {
+      inelig.demand_guard = ConstantValueExp(Value(int64_t{1}));
+    }
+    ASSERT_TRUE(m.AddExpression(gab, std::move(inelig)));
+    ASSERT_TRUE(m.AddExpression(gab, m.NewJoin(gb, ga, eq_cols("a", "b"))));
+
+    EXPECT_FALSE(m.GenerateCdcForRoot(gab, {"a", "b"}).has_value())
+        << "mode=" << mode;
+  }
+
+  // 3. Predicate-less inner / cross joins and predicated kSingle still succeed
+  //    in GenerateCdcForRoot.
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    m.SetTableSchemas({{"a", k_schema("a")}, {"b", k_schema("b")}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId g_cross = m.EnsureDerivedGroup({"a", "b"}, "ab_cross");
+    ASSERT_TRUE(m.AddExpression(
+        g_cross, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                   .children = {ga, gb}}));
+    const GroupId g_single = m.EnsureDerivedGroup({"a", "b"}, "ab_single_ok");
+    ASSERT_TRUE(m.AddExpression(
+        g_single, LogicalExpression{
+                      .operation = LogicalOperator::kJoin,
+                      .children = {ga, gb},
+                      .predicate = eq_cols("a", "b"),
+                      .join_type = static_cast<uint8_t>(JoinKind::kSingle)}));
+
+    EXPECT_TRUE(m.GenerateCdcForRoot(g_cross, {"a", "b"}).has_value());
+    EXPECT_TRUE(m.GenerateCdcForRoot(g_single, {"a", "b"}).has_value());
+  }
+
+  // 4. With allow_opaque_leaves=true, a predicate-less LEFT OUTER join stays
+  //    an opaque leaf so the enclosing 4-table block can still reorder around
+  //    it without pulling it apart.
+  {
+    Memo m;
+    (void)m.Build({"a", "b", "c", "d"});
+    m.SetTableSchemas({{"a", k_schema("a")},
+                       {"b", k_schema("b")},
+                       {"c", k_schema("c")},
+                       {"d", k_schema("d")}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gd = m.EnsureGroup({"d"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "ab_lo_nopred");
+    ASSERT_TRUE(m.AddExpression(
+        gab, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                               .children = {ga, gb},
+                               .join_type = 0}));
+    const GroupId gabc = m.EnsureDerivedGroup({"a", "b", "c"}, "abc_in");
+    ASSERT_TRUE(m.AddExpression(gabc, m.NewJoin(gab, gc, eq_cols("a", "c"))));
+    const GroupId root = m.EnsureDerivedGroup({"a", "b", "c", "d"}, "abcd_in");
+    ASSERT_TRUE(m.AddExpression(root, m.NewJoin(gabc, gd, eq_cols("c", "d"))));
+
+    SearchEngine search(std::move(m), RuleSet::Default());
+    search.ExploreForTest(root);
+    const Memo& out = search.GetMemo();
+
+    EXPECT_TRUE(out.JoinEnumerationClaimed(root));
+    bool saw_opaque_ab_with_cd = false;
+    bool saw_split_ab = false;
+    for (const LogicalExpression& e : out.Get(root).expressions) {
+      if (e.children.size() != 2) {
+        continue;
+      }
+      const auto& lr = out.Get(e.children[0]).relations;
+      const auto& rr = out.Get(e.children[1]).relations;
+      const std::vector<std::string> ab{"a", "b"};
+      const std::vector<std::string> cd{"c", "d"};
+      if ((lr == ab && rr == cd) || (lr == cd && rr == ab)) {
+        saw_opaque_ab_with_cd = true;
+      }
+      if (e.operation == LogicalOperator::kOuterJoin) {
+        saw_split_ab = true;
+      }
+    }
+    EXPECT_TRUE(saw_opaque_ab_with_cd);
+    EXPECT_FALSE(saw_split_ab);
+  }
+}
+
+TEST(CascadesTest, SolveJoinOrderAlignsFloorBudgetHybridProjAndAutoDop) {
+  struct BudgetGuard {
+    size_t prev_q{QueryMemoryBudget::Global().Limit()};
+    bool prev_spill{ProcessMemoryBudget::Global().AlwaysSpillEnabled()};
+    ~BudgetGuard() {
+      QueryMemoryBudget::Global().ResetForTest(prev_q);
+      ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill);
+    }
+  } guard;
+
+  const auto& w = cost_model::kDefaultWeights;
+  const Schema narrow("t", {Column("k", ValueType::kInt64)});
+  const Expression eq_lr = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("r", "k")));
+
+  auto solve_pair = [&](double lr, double rr, size_t mem, size_t dop,
+                        RuleContext* rc = nullptr,
+                        const Schema* lsc = nullptr) {
+    Memo m;
+    m.SetTableSchemas({{"l", lsc ? *lsc : narrow}, {"r", narrow}});
+    m.SetRelationRows({{"l", lr}, {"r", rr}});
+    EXPECT_TRUE(m.TryBuild({"l", "r"}, {{eq_lr, {"l", "r"}}}).HasValue());
+    m.SetJoinCardinalityCallback(
+        [](const join_order::JoinCardinalityInput&) { return 100.0; });
+    m.SetJoinCostBudget(mem, dop);
+    m.SetActiveRuleContext(rc);
+    const auto res = m.SolveJoinOrder({"l", "r"});
+    m.SetActiveRuleContext(nullptr);
+    EXPECT_NE(res.root, nullptr);
+    return res.root ? res.root->cost : -1.0;
+  };
+
+  // (a) side_bytes floor is 64 B (not 24 B): 1000 narrow rows = 64 KiB spills
+  // under a 48 KiB budget and stays in-memory under a 128 KiB budget.
+  const double fit_narrow = solve_pair(1000.0, 1000.0, size_t{128} << 10, 1);
+  const double spill_narrow = solve_pair(1000.0, 1000.0, size_t{48} << 10, 1);
+  EXPECT_GT(spill_narrow, fit_narrow);
+
+  // (c) Hybrid overhead adds `br * 0.05` on top of build + probe spill.
+  const double br = 1000.0;
+  const double bb = 64.0;
+  const double mem = static_cast<double>(size_t{48} << 10);
+  const double build_bytes = br * bb;
+  MemoryBudget mb;
+  mb.max_memory_bytes = mem;
+  mb.row_size_bytes = bb;
+  const double build_spill =
+      EstimateMemorySpillCost(OperatorCostKind::kSort, br, mb);
+  const double spill_frac = (build_bytes - mem) / build_bytes;
+  const double fan = std::clamp(mem / 65536.0, 2.0, 32.0);
+  const double passes = std::log(build_bytes / mem) / std::log(fan);
+  const double probe_spill =
+      br * bb * spill_frac * (1.0 + passes) * w.spill_byte_factor;
+  EXPECT_NEAR(spill_narrow - fit_narrow,
+              build_spill + probe_spill + (br * 0.05), 1e-6);
+
+  // (b) join_cost_mem_bytes_ == 0 reflects EffectiveOperatorMemoryBudgetBytes,
+  // QueryMemoryBudget::Global().Limit() / 4, and AlwaysSpillEnabled.
+  QueryMemoryBudget::Global().ResetForTest(size_t{192} << 10);  // /4 = 48 KiB
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
+  EXPECT_DOUBLE_EQ(solve_pair(1000.0, 1000.0, 0, 1), spill_narrow);
+
+  RuleContext explicit_rc;
+  explicit_rc.operator_memory_budget_bytes = size_t{128} << 10;
+  EXPECT_DOUBLE_EQ(solve_pair(1000.0, 1000.0, 0, 1, &explicit_rc), fit_narrow);
+
+  QueryMemoryBudget::Global().ResetForTest(0);
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);  // 256 KiB
+  const double fit_10k = solve_pair(10000.0, 10000.0, size_t{64} << 20, 1);
+  EXPECT_GT(solve_pair(10000.0, 10000.0, 0, 1), fit_10k);
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
+
+  // (d) scan_projections narrows leaf width instead of costing dropped columns.
+  const Schema wide_l(
+      "l",
+      {Column("k", ValueType::kInt64), Column("pad1", ValueType::kVarChar),
+       Column("pad2", ValueType::kVarChar), Column("pad3", ValueType::kVarChar),
+       Column("pad4", ValueType::kVarChar)});
+  RuleContext proj_rc;
+  proj_rc.scan_projections["l"] = {NamedExpression(ColumnName("l", "k"))};
+  const double wide_all =
+      solve_pair(1000.0, 1000.0, size_t{64} << 20, 1, nullptr, &wide_l);
+  const double wide_proj =
+      solve_pair(1000.0, 1000.0, size_t{64} << 20, 1, &proj_rc, &wide_l);
+  EXPECT_LT(wide_proj, wide_all);
+  EXPECT_DOUBLE_EQ(wide_proj, fit_narrow);
+
+  // (e) effective_dop == 0 applies EffectivePlannerDop work-size scaling
+  // (ceil(rows / 16384)) while still ignoring transient in-flight contention.
+  size_t hw_cap = 1;
+  {
+    const ScopedQueryParallelismBudget uncontended(nullptr, 1);
+    hw_cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+  }
+  const size_t cap8 = std::min(hw_cap, size_t{8});
+  std::atomic<size_t> outstanding{16};
+  const ScopedQueryParallelismBudget budget(&outstanding, 8);
+  EXPECT_DOUBLE_EQ(solve_pair(1000.0, 1000.0, size_t{64} << 20, 0),
+                   solve_pair(1000.0, 1000.0, size_t{64} << 20, 1));
+  EXPECT_DOUBLE_EQ(solve_pair(10000.0, 10000.0, size_t{64} << 20, 0),
+                   solve_pair(10000.0, 10000.0, size_t{64} << 20,
+                              std::min(cap8, size_t{2})));
+  EXPECT_DOUBLE_EQ(solve_pair(100000.0, 100000.0, size_t{64} << 20, 0),
+                   solve_pair(100000.0, 100000.0, size_t{64} << 20, cap8));
+  RuleContext opt_rc;
+  opt_rc.effective_dop = 0;
+  // Mirrors Optimizer passing ConfiguredJoinCostDop(0) while rc keeps 0.
+  EXPECT_DOUBLE_EQ(
+      solve_pair(10000.0, 10000.0, size_t{64} << 20, cap8, &opt_rc),
+      solve_pair(10000.0, 10000.0, size_t{64} << 20,
+                 std::min(cap8, size_t{2})));
 }
 
 }  // namespace tinylamb::cascades

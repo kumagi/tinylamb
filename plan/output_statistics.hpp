@@ -23,9 +23,16 @@ class Table;
 
 namespace tinylamb::plan_detail {
 
+// ANALYZE on an empty table still measures its columns, but their zero counts
+// describe no part of the population once rows have been inserted.
+[[nodiscard]] inline bool HasUsableMeasuredColumns(
+    const TableStatistics& st) noexcept {
+  return st.IsMeasured() && (st.Rows() > 0 || st.LiveRows() == 0);
+}
+
 // Canonical per-column serialized/in-memory width estimate shared by
-// EstimateSchemaRowBytes, EffectiveEstimatedRowBytes, and
-// ProductPlan::BuildLeft().
+// EstimatePlanRowBytes, EstimateSchemaRowBytes, EffectiveEstimatedRowBytes,
+// and ProductPlan::BuildLeft().
 [[nodiscard]] inline size_t EstimateColumnBytes(const Column& c) noexcept {
   if (c.IsVector()) {
     return std::max<size_t>(
@@ -54,10 +61,16 @@ namespace tinylamb::plan_detail {
 }
 
 // Canonical row-width estimate (16-byte fixed row/hash-entry header plus
-// per-column measured AvgWidthBytes when available, else EstimateColumnBytes).
-[[nodiscard]] inline size_t EstimatePlanRowBytes(
-    const Schema& schema, const TableStatistics* stats,
-    size_t floor_bytes = 64) noexcept {
+// per-column measured AvgWidthBytes when `lookup_stats(i)` returns a column
+// with a positive finite width, else EstimateColumnBytes). Sets `*any_measured`
+// (when non-null) if at least one column used a measured `AvgWidthBytes`.
+template <typename Lookup>
+[[nodiscard]] inline size_t EstimatePlanRowBytesWith(
+    const Schema& schema, Lookup&& lookup_stats, size_t floor_bytes = 64,
+    bool* any_measured = nullptr) noexcept(noexcept(lookup_stats(size_t{0}))) {
+  if (any_measured != nullptr) {
+    *any_measured = false;
+  }
   if (schema.ColumnCount() == 0) {
     return floor_bytes;
   }
@@ -65,9 +78,12 @@ namespace tinylamb::plan_detail {
   size_t total = 16;
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
     size_t w = 0;
-    if (stats != nullptr && i < stats->Columns()) {
-      const double avg_w = stats->Column(i).AvgWidthBytes();
+    if (const ColumnStats* cs = lookup_stats(i); cs != nullptr) {
+      const double avg_w = cs->AvgWidthBytes();
       if (avg_w > 0.0 && std::isfinite(avg_w)) {
+        if (any_measured != nullptr) {
+          *any_measured = true;
+        }
         if (avg_w >= 1e15) {
           return kMax;
         }
@@ -85,10 +101,64 @@ namespace tinylamb::plan_detail {
   return std::max(floor_bytes, total);
 }
 
+// Canonical row-width estimate (16-byte fixed row/hash-entry header plus
+// per-column measured AvgWidthBytes when available, else EstimateColumnBytes).
+[[nodiscard]] inline size_t EstimatePlanRowBytes(
+    const Schema& schema, const TableStatistics* stats,
+    size_t floor_bytes = 64) noexcept {
+  return EstimatePlanRowBytesWith(
+      schema,
+      [stats](size_t i) noexcept -> const ColumnStats* {
+        return (stats != nullptr && i < stats->Columns()) ? &stats->Column(i)
+                                                          : nullptr;
+      },
+      floor_bytes);
+}
+
 // Physical-footprint row-count hint for an unanalyzed (unmeasured, 0-row)
 // table, shared by ProductPlan::BuildRows, BuildFullScanAlt, and
 // EstimateLogicalLeafCardinality so unmeasured tables are not priced as empty.
 [[nodiscard]] size_t EstimateUnmeasuredTableRows(const Table& table);
+
+// Estimates rows surviving `pred` against `st.LiveRows()` without
+// double-scaling out-of-range (OOR) extrapolation terms (which
+// `EstimateSelectivity` already scales by `OorModificationCount()` relative to
+// `Rows()`).
+[[nodiscard]] inline double EstimateLiveFilteredRows(const TableStatistics& st,
+                                                     const Schema& sc,
+                                                     const Expression& pred) {
+  const size_t base = st.Rows();
+  const size_t live = st.LiveRows();
+  if (live == 0) {
+    return 0.0;
+  }
+  const double dlive = static_cast<double>(live);
+  if (!pred) {
+    return dlive;
+  }
+  const double raw_sel = st.EstimateSelectivity(sc, pred);
+  if (!(raw_sel > 0.0) || !std::isfinite(raw_sel)) {
+    return 0.0;
+  }
+  const double sel = std::min(1.0, raw_sel);
+  if (live == base || base == 0 || st.OorModificationCount() == 0) {
+    return std::clamp(dlive * sel, 0.0, dlive);
+  }
+  // Keep `ModificationCount()` unchanged while zeroing `OorModificationCount()`
+  // so exact full-sample guards in `EstimateSelectivity` stay identical.
+  TableStatistics no_oor = st;
+  no_oor.SetDeletedModificationCount(st.ModificationCount());
+  const double raw_no_oor = no_oor.EstimateSelectivity(sc, pred);
+  const double sel_no_oor = (raw_no_oor > 0.0 && std::isfinite(raw_no_oor))
+                                ? std::min(1.0, raw_no_oor)
+                                : 0.0;
+  if (sel > sel_no_oor + 1e-12) {
+    return std::clamp(
+        std::max(static_cast<double>(base) * sel, dlive * sel_no_oor), 0.0,
+        dlive);
+  }
+  return std::clamp(dlive * sel, 0.0, dlive);
+}
 // Remaps `src` functional dependencies through a projection where
 // `out_to_src[i]` is the passthrough source column index for output slot `i`,
 // or -1 when slot `i` is computed/non-passthrough. Drops any FD referencing a

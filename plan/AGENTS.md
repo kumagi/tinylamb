@@ -212,9 +212,9 @@ Wave 10, resolving V4 layering debt).
   positionally. Costed like a covering read (`kCoveringIndexCostFactor`).
   Its `EmitExecutor` takes `IndexOnlyScanPlan`'s stale-key gate around a read
   guard for EVERY participant, acquired in one index-root order.
-- Rule families: `ExpressionRuleSet::Default` (54 rules; `RewriteContext`
+- Rule families: `ExpressionRuleSet::Default` (55 rules; `RewriteContext`
   `kValue`/`kPredicate`, `predicate_only=21`, `root_only=4`, `allows_param=7`,
-  `DefaultValueContext()=33`; folds, De Morgan, comparison canonicalization,
+  `DefaultValueContext()=34`; folds, De Morgan, comparison canonicalization,
   SARGable rewrites…) → Stage 1a RBO (`plan/optimizer.cpp`, 7 `PassManager`
   passes) → Stage 1b RBO (`plan/normalize/rbo_passes.cpp`, 17 `LogicalTree`
   passes, incl. `normalize_right_outer_join`) → `cascades::RuleSet::Default`

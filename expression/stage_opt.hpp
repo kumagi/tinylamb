@@ -501,6 +501,13 @@ void PlanStageRegions(StageProgram& stage,
                       std::span<const LambScalar* const> frames = {},
                       const StagePlanOptions& options = {});
 
+// K7: maps each `stage.ops` index that hashes a key (`kHtProbe` or `kHash`)
+// to the earliest dominating op index with an identical `HashEquivKey`, or
+// `HashEquivMap::kNoHashValue` when a fresh hash must be computed.
+[[nodiscard]] std::vector<uint32_t> PlanStageHashReuse(
+    const StageProgram& stage,
+    std::span<const std::optional<HashEquivKey>> op_hash_keys);
+
 // Lightweight, layer-7 descriptor of a relational pipeline node for L1+L2
 // maximal vertical fusion planning (no upward dependency on `executor/`).
 struct FusionNodeDesc {

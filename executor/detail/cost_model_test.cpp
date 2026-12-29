@@ -79,5 +79,98 @@ TEST(CostModelTest, WeightsSpeedupAndPredicateRank) {
   EXPECT_TRUE(std::isfinite(PredicateRank(1.0, 1.0)));
 }
 
+TEST(CostModelTest, WidthScaleAndHybridHashJoinThreshold) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  EXPECT_DOUBLE_EQ(WidthScale(0.0), 1.0);
+  EXPECT_DOUBLE_EQ(WidthScale(64.0), 1.0);
+  EXPECT_DOUBLE_EQ(WidthScale(128.0), 1.0);
+  EXPECT_DOUBLE_EQ(WidthScale(512.0), 2.0);
+  EXPECT_DOUBLE_EQ(WidthScale(2048.0), 4.0);
+  EXPECT_DOUBLE_EQ(WidthScale(nan), 1.0);
+  EXPECT_DOUBLE_EQ(WidthScale(inf), 1.0);
+
+  EXPECT_FALSE(ShouldUseHybridHashJoin(0.0, 1024.0, 1024.0, true));
+  EXPECT_FALSE(ShouldUseHybridHashJoin(1000.0, 64.0, 0.0, false));
+  EXPECT_TRUE(ShouldUseHybridHashJoin(1000.0, 64.0, 0.0, true));
+  EXPECT_TRUE(ShouldUseHybridHashJoin(10.0, 64.0, 1048576.0, true));
+  // Exact 1.0x threshold (no 3/4 factor) with 64-byte row floor.
+  EXPECT_FALSE(ShouldUseHybridHashJoin(100.0, 64.0, 6400.0, false));
+  EXPECT_TRUE(ShouldUseHybridHashJoin(101.0, 64.0, 6400.0, false));
+  EXPECT_TRUE(ShouldUseHybridHashJoin(100.0, 16.0, 6000.0, false));
+  EXPECT_FALSE(ShouldUseHybridHashJoin(100.0, nan, 6400.0, false));
+  EXPECT_TRUE(ShouldUseHybridHashJoin(inf, 64.0, 6400.0, false));
+}
+
+TEST(CostModelTest, EstimateHashJoinCostMatchesCascadesAndSpillContinuity) {
+  const auto& w = kDefaultWeights;
+
+  const PlanCost in_mem =
+      EstimateHashJoinCost(200.0, 400.0, 512.0, 64.0, 1048576.0, false, 1, w);
+  const double expected_build = 200.0 * w.hash_build_row * 2.0;
+  const double expected_probe = 400.0 * w.hash_probe_row * 1.0;
+  EXPECT_DOUBLE_EQ(in_mem.spill_io, 0.0);
+  EXPECT_DOUBLE_EQ(in_mem.startup, expected_build);
+  EXPECT_DOUBLE_EQ(in_mem.total, expected_build + expected_probe);
+  EXPECT_DOUBLE_EQ(in_mem.cpu + in_mem.mem_bw, in_mem.total);
+
+  // Parallel speedup applies only once build + probe >= 1024 rows.
+  const PlanCost small_p8 =
+      EstimateHashJoinCost(200.0, 400.0, 512.0, 64.0, 1048576.0, false, 8, w);
+  EXPECT_DOUBLE_EQ(small_p8.total, in_mem.total);
+  const PlanCost big_p1 =
+      EstimateHashJoinCost(1000.0, 2000.0, 128.0, 128.0, 10485760.0, false, 1);
+  const PlanCost big_p8 =
+      EstimateHashJoinCost(1000.0, 2000.0, 128.0, 128.0, 10485760.0, false, 8);
+  EXPECT_NEAR(big_p8.total, big_p1.total / ParallelSpeedup(8, 0.88), 1e-9);
+
+  // Spill matches EstimateHashJoinSpillCost + 0.05 * build_rows overhead.
+  const double mem = 131072.0;
+  const PlanCost spilled =
+      EstimateHashJoinCost(4096.0, 1024.0, 64.0, 128.0, mem, false, 1, w);
+  const double bb = 4096.0 * 64.0;
+  const double fan = std::clamp(mem / 65536.0, 2.0, 32.0);
+  const double passes = std::log(bb / mem) / std::log(fan);
+  const double spill_bytes = bb - mem;
+  const double spill_frac = spill_bytes / bb;
+  const double expected_spill = (spill_bytes + (1024.0 * 128.0 * spill_frac)) *
+                                (1.0 + passes) * w.spill_byte_factor;
+  const double expected_cpu =
+      4096.0 * w.hash_build_row + 1024.0 * w.hash_probe_row + 4096.0 * 0.05;
+  EXPECT_NEAR(spilled.spill_io, expected_spill, 1e-9);
+  EXPECT_NEAR(spilled.total, expected_cpu + expected_spill, 1e-9);
+
+  // Always-spill is monotonic and continuous across build_bytes == mem_budget.
+  const PlanCost below =
+      EstimateHashJoinCost(2047.0, 500.0, 64.0, 64.0, mem, true, 1, w);
+  const PlanCost exact =
+      EstimateHashJoinCost(2048.0, 500.0, 64.0, 64.0, mem, true, 1, w);
+  const PlanCost above =
+      EstimateHashJoinCost(2049.0, 500.0, 64.0, 64.0, mem, true, 1, w);
+  EXPECT_GT(below.spill_io, 0.0);
+  EXPECT_LT(below.total, exact.total);
+  EXPECT_LT(exact.total, above.total);
+  EXPECT_LT(above.spill_io - exact.spill_io, 1000.0);
+
+  // Flip preference accounts for WidthScale in memory and spill under tight
+  // cap.
+  const PlanCost wide_build = EstimateHashJoinCost(200.0, 2400.0, 8192.0, 64.0,
+                                                   64.0 * 1048576.0, false);
+  const PlanCost narrow_build = EstimateHashJoinCost(
+      2400.0, 200.0, 64.0, 8192.0, 64.0 * 1048576.0, false);
+  EXPECT_LT(wide_build.total, narrow_build.total);
+  const PlanCost wide_build_tight =
+      EstimateHashJoinCost(200.0, 2400.0, 8192.0, 64.0, 512.0 * 1024.0, false);
+  const PlanCost narrow_build_tight =
+      EstimateHashJoinCost(2400.0, 200.0, 64.0, 8192.0, 512.0 * 1024.0, false);
+  EXPECT_GT(wide_build_tight.total, narrow_build_tight.total);
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  EXPECT_DOUBLE_EQ(EstimateHashJoinCost(nan, 10.0, 64.0, 64.0, mem).total, 0.0);
+  EXPECT_TRUE(EstimateHashJoinCost(inf, 10.0, 64.0, 64.0, mem).IsFinite());
+}
+
 }  // namespace
 }  // namespace tinylamb::cost_model

@@ -585,4 +585,54 @@ TEST_F(FullScanClusteredOrderTest,
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST(FullScanPlanTest, UsesLiveRowsWhilePreservingAnalyzedRows) {
+  const std::string name = "fs_live_" + RandomString();
+  const Schema sc(
+      name, {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  TransactionContext ctx = db->BeginContext();
+  ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table, ctx.GetTable(name));
+
+  auto make_stats = [&](size_t rows, uint64_t mods, uint64_t dels) {
+    TableStatistics st(sc);
+    st.Assign(
+        rows,
+        {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows, {}, {}, {},
+                                   {}, 0.0, 0.0, 1.0, 8.0, 0, true, true),
+         ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, rows, {}, {}, {},
+                                   {}, 0.0, 0.0, 1.0, 8.0, 0, true, true)},
+        table->LayoutGeneration(), /*is_measured=*/true);
+    st.SetModificationCount(mods);
+    st.SetDeletedModificationCount(dels);
+    return st;
+  };
+
+  FullScanPlan grown(*table, make_stats(1000, 500, 0));
+  FullScanPlan narrowed(grown, std::vector<slot_t>{0});
+  FullScanPlan with_pos(*table, make_stats(1000, 500, 0));
+  with_pos.SetEmitRowPositionColumns("_pid", "_slot");
+  FullScanPlan empty_grown(*table, make_stats(0, 500, 0));
+  FullScanPlan shrunk(*table, make_stats(1000, 900, 900));
+
+  EXPECT_EQ(grown.AccessRowCount(), 1500U);
+  EXPECT_EQ(grown.EmitRowCount(), 1500U);
+  EXPECT_EQ(grown.GetStats().Rows(), 1000U);
+  EXPECT_EQ(grown.GetStats().LiveRows(), 1500U);
+  EXPECT_EQ(narrowed.AccessRowCount(), 1500U);
+  EXPECT_EQ(narrowed.GetStats().Rows(), 1000U);
+  EXPECT_EQ(narrowed.GetStats().LiveRows(), 1500U);
+  EXPECT_EQ(with_pos.AccessRowCount(), 1500U);
+  EXPECT_EQ(with_pos.GetStats().Rows(), 1000U);
+  EXPECT_EQ(with_pos.GetStats().LiveRows(), 1500U);
+  EXPECT_EQ(empty_grown.AccessRowCount(), 500U);
+  EXPECT_EQ(empty_grown.GetStats().Rows(), 0U);
+  EXPECT_EQ(empty_grown.GetStats().LiveRows(), 500U);
+  EXPECT_EQ(shrunk.AccessRowCount(), 100U);
+  EXPECT_EQ(shrunk.GetStats().Rows(), 1000U);
+  EXPECT_EQ(shrunk.GetStats().LiveRows(), 100U);
+
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

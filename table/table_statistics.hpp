@@ -909,7 +909,21 @@ class TableStatistics {
   [[nodiscard]] double EstimateSelectivity(const Schema& schema,
                                            const Expression& predicate) const;
 
+  // Analyzed/baseline row count matching ColumnStats counts, TLSTMT10
+  // row_count persistence, and LpBound soundness. Does not change for pending
+  // DML; use LiveRows() for a DML-adjusted row estimate.
   [[nodiscard]] size_t Rows() const { return row_count_; }
+  // DML-adjusted live row estimate computed from Rows(), modification_count_,
+  // and deleted_modification_count_: `analyzed + added - deleted`, where
+  // `deleted = min(deleted_modification_count_, modification_count_)` and
+  // `added = modification_count_ - deleted` (matching OorModificationCount();
+  // in-place UPDATEs are conservatively included in `added` because TLSTMT10
+  // stores only total and deleted mutation counters). Returns Rows() when
+  // unmeasured or when no pending DML exists (e.g. right after ANALYZE).
+  // Saturates on overflow and clamps to >= 1 on underflow whenever
+  // `Rows() > 0 || added > 0` so unanalyzed deletes neither prove emptiness nor
+  // cause division by zero; an untouched measured-empty table stays 0.
+  [[nodiscard]] size_t LiveRows() const noexcept;
   [[nodiscard]] size_t Columns() const { return stats_->size(); }
   [[nodiscard]] bool IsMeasured() const noexcept { return is_measured_; }
   [[nodiscard]] bool IsSampled() const noexcept { return is_sampled_; }

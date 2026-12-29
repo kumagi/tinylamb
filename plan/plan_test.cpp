@@ -66,6 +66,7 @@
 #include "plan/optimizer_test.hpp"
 #include "plan/output_statistics.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
+#include "plan/vector_search_plan.hpp"
 #include "product_plan.hpp"
 #include "projection_plan.hpp"
 #include "selection_plan.hpp"
@@ -79,6 +80,7 @@
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
+#include "type/vector.hpp"
 #include "values_plan.hpp"
 
 namespace tinylamb {
@@ -2847,10 +2849,10 @@ TEST_F(PlanTest, WaveE1SearchEffectiveDopAndRowBytesAndBudgetSplit) {
     cascades::RuleContext rctx;
     rctx.tables["RowBytesTbl"] = tbl;
     rctx.statistics["RowBytesTbl"] = stats;
-    // 16 (header) + (8 + 8) (measured kInt64) + 16 (ts) + 16 (dt) + 8 (tm) +
-    // 24 (iv) == 96.
+    // 16 (header) + 8 (measured kInt64) + 16 (ts) + 16 (dt) + 8 (tm) +
+    // 24 (iv) == 88 (matches EstimatePlanRowBytes without spurious +8B/col).
     EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rctx, tbl->GetSchema(), 64),
-              96U);
+              88U);
     ASSERT_SUCCESS(ctx.Abort());
   }
 
@@ -2889,10 +2891,10 @@ TEST_F(PlanTest, EffectiveEstimatedRowBytesResolvesAliases) {
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("AliasFact"));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
                         ctx.GetStats("AliasFact"));
-  // Measured width: 16 (header) + (8 + 8) (id) + (9 + 8) (payload) == 49,
-  // raised to floor 64 — whereas unmeasured VARCHAR(2000) estimates 1024B+.
+  // Measured width: 16 (header) + 8 (id) + 9 (payload) == 33, above floor 32
+  // — whereas unmeasured VARCHAR(2000) estimates 1024B+.
   constexpr size_t kFloor = 32;
-  constexpr size_t kExpectedMeasured = 16 + (8 + 8) + (9 + 8);
+  constexpr size_t kExpectedMeasured = 16 + 8 + 9;
 
   QueryData q;
   q.aliases_["a"] = "AliasFact";
@@ -2931,7 +2933,87 @@ TEST_F(PlanTest, EffectiveEstimatedRowBytesResolvesAliases) {
   EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(alias_ctx, unqual_sc, kFloor),
             kFloor);
 
+  // With an explicit operator memory budget, unresolved columns fall back to
+  // EstimatePlanRowBytes(schema, nullptr, floor) instead of guessing stats.
+  alias_ctx.operator_memory_budget_bytes = size_t{1} << 20;
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(alias_ctx, unqual_sc, kFloor),
+            plan_detail::EstimatePlanRowBytes(unqual_sc, nullptr, kFloor));
+
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(PlanTest, EffectiveEstimatedRowBytesMatchesEstimatePlanRowBytes) {
+  std::vector<Column> ten_cols;
+  ten_cols.reserve(10);
+  std::vector<ColumnStats> ten_cs;
+  ten_cs.reserve(10);
+  for (int i = 0; i < 10; ++i) {
+    ten_cols.emplace_back("c" + std::to_string(i), ValueType::kInt64);
+    ten_cs.push_back(ColumnStats::FromRawParts(
+        ValueType::kInt64, 100, 0, 100, {}, {}, {}, {}, 0.0, 0.0, 0.0, 8.0));
+  }
+  const Schema ten_sc("TenInt", std::move(ten_cols));
+  auto ten_st = std::make_shared<TableStatistics>(ten_sc);
+  ten_st->Assign(100, std::move(ten_cs), 1, true);
+
+  Column vc("payload", ValueType::kVarChar);
+  vc.SetMaxLength(2000);
+  const Schema var_sc("VarTbl", {vc});
+  auto var_st = std::make_shared<TableStatistics>(var_sc);
+  var_st->Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 100, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 9.5)},
+      1, true);
+
+  auto huge_st = std::make_shared<TableStatistics>(var_sc);
+  huge_st->Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 100, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 1e20)},
+      1, true);
+
+  auto nan_st = std::make_shared<TableStatistics>(var_sc);
+  nan_st->Assign(100,
+                 {ColumnStats::FromRawParts(
+                     ValueType::kVarChar, 100, 0, 100, {}, {}, {}, {}, 0.0, 0.0,
+                     0.0, std::numeric_limits<double>::quiet_NaN())},
+                 1, true);
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ten_tbl, rs_->CreateTable(ctx, ten_sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, var_tbl, rs_->CreateTable(ctx, var_sc));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  TransactionContext rtx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ten_ptr,
+                        rtx.GetTable("TenInt"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, var_ptr,
+                        rtx.GetTable("VarTbl"));
+
+  cascades::RuleContext rc;
+  rc.tables["TenInt"] = ten_ptr;
+  rc.statistics["TenInt"] = ten_st;
+  rc.tables["VarTbl"] = var_ptr;
+  rc.statistics["VarTbl"] = var_st;
+
+  EXPECT_EQ(plan_detail::EstimatePlanRowBytes(ten_sc, ten_st.get(), 0), 96U);
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, ten_sc, 0), 96U);
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, ten_sc, 128), 128U);
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 0), 26U);
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 64), 64U);
+
+  rc.statistics["VarTbl"] = huge_st;
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 64),
+            std::numeric_limits<size_t>::max());
+
+  rc.statistics["VarTbl"] = nan_st;
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 64), 64U);
+  rc.operator_memory_budget_bytes = size_t{1} << 20;
+  EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rc, var_sc, 64),
+            plan_detail::EstimatePlanRowBytes(var_sc, nullptr, 64));
+
+  ASSERT_SUCCESS(rtx.Abort());
 }
 
 TEST_F(PlanTest, WaveE1SearchReviewRuleAndIndexFixes) {
@@ -3253,13 +3335,19 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
   EXPECT_GE(rare_lim[0].local_cost, rare_alts[0].startup_cost);
   EXPECT_DOUBLE_EQ(rare_lim[0].startup_cost, rare_alts[0].startup_cost);
 
-  // 1-char query yields zero bigrams -> falls back to FullScan cost.
+  // 1-char query yields zero bigrams -> falls back to FullScan (same scan I/O
+  // and startup as unfiltered baseline, plus pushed-down filter CPU).
   const Expression short_search = FunctionCallExp(
       "SEARCH_SUBSTRING", {ColumnValueExp(ColumnName("SearchCboTbl", "body")),
                            ConstantValueExp(Value("a"))});
   const auto short_alts = cost_for("SearchCboTbl", short_search);
   ASSERT_EQ(short_alts.size(), 1U);
-  EXPECT_DOUBLE_EQ(short_alts[0].local_cost, base[0].local_cost);
+  EXPECT_DOUBLE_EQ(short_alts[0].cost_breakdown.rand_io, 0.0);
+  EXPECT_DOUBLE_EQ(short_alts[0].cost_breakdown.seq_io,
+                   base[0].cost_breakdown.seq_io);
+  EXPECT_GT(short_alts[0].cost_breakdown.cpu, 0.0);
+  EXPECT_DOUBLE_EQ(short_alts[0].local_cost - short_alts[0].cost_breakdown.cpu,
+                   base[0].local_cost);
 
   // Low-selectivity LIKE on a wide column (est_sel > 0.25) falls back.
   // Use a bigram ("xx") present in every row so BigramDfStats also reports
@@ -3271,7 +3359,12 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
       BinaryOperation::kLike, ConstantValueExp(Value("%xx%")));
   const auto wide_like = cost_for("SearchWideTbl", broad_like);
   ASSERT_EQ(wide_like.size(), 1U);
-  EXPECT_DOUBLE_EQ(wide_like[0].local_cost, wide_base[0].local_cost);
+  EXPECT_DOUBLE_EQ(wide_like[0].cost_breakdown.rand_io, 0.0);
+  EXPECT_DOUBLE_EQ(wide_like[0].cost_breakdown.seq_io,
+                   wide_base[0].cost_breakdown.seq_io);
+  EXPECT_GT(wide_like[0].cost_breakdown.cpu, 0.0);
+  EXPECT_DOUBLE_EQ(wide_like[0].local_cost - wide_like[0].cost_breakdown.cpu,
+                   wide_base[0].local_cost);
 
   // Collated und:ci column skips non-exact LIKE search-index costing.
   const auto ci_base = cost_for("SearchCiTbl", Expression());
@@ -3281,7 +3374,12 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
       ConstantValueExp(Value("%rare_unique_token_xyz%")));
   const auto ci_alts = cost_for("SearchCiTbl", ci_like);
   ASSERT_EQ(ci_alts.size(), 1U);
-  EXPECT_DOUBLE_EQ(ci_alts[0].local_cost, ci_base[0].local_cost);
+  EXPECT_DOUBLE_EQ(ci_alts[0].cost_breakdown.rand_io, 0.0);
+  EXPECT_DOUBLE_EQ(ci_alts[0].cost_breakdown.seq_io,
+                   ci_base[0].cost_breakdown.seq_io);
+  EXPECT_GT(ci_alts[0].cost_breakdown.cpu, 0.0);
+  EXPECT_DOUBLE_EQ(ci_alts[0].local_cost - ci_alts[0].cost_breakdown.cpu,
+                   ci_base[0].local_cost);
 }
 
 TEST_F(PlanTest, MergeJoinPricesUnsortedSortAndWidthSymmetricallyWithHashJoin) {
@@ -3529,6 +3627,620 @@ TEST_F(PlanTest, SerialIndexJoinPreservesLeftOrderingAndCollation) {
   EXPECT_FALSE(hj->PreservesLeftOrder());
   EXPECT_FALSE(hj->IsOrderedBy({c1_expr}, {true}, {true}));
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(PlanTest, SetOperationPlanMultiColumnHllOverlapAndDifference) {
+  const auto mix = [](uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+  };
+  const auto make_hll = [&](uint64_t begin, uint64_t end) {
+    auto hll = std::make_shared<stats::HllSketch>();
+    for (uint64_t i = begin; i <= end; ++i) {
+      hll->AddHash(mix(i));
+    }
+    return hll;
+  };
+  const Schema sc(
+      "t", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  const auto make_col = [](size_t nn, size_t nulls, size_t ndv,
+                           std::shared_ptr<const stats::HllSketch> hll) {
+    return ColumnStats::FromRawParts(ValueType::kInt64, nn, nulls, ndv, {}, {},
+                                     {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false, true,
+                                     false, ndv, std::move(hll));
+  };
+  const auto make_plan = [&](size_t rows, ColumnStats c0, ColumnStats c1) {
+    TableStatistics st(sc);
+    st.Assign(rows, {std::move(c0), std::move(c1)}, 0, true);
+    return std::make_shared<FullScanPlan>(tbl, st);
+  };
+
+  // Sparse 2-column plans: 1..50, 26..75 (50% overlap), 51..100 (disjoint),
+  // 1..100 (superset), and duplicate rows with same 50 distinct keys.
+  const auto h1 = make_hll(1, 50);
+  const auto h2 = make_hll(26, 75);
+  const auto h3 = make_hll(51, 100);
+  const auto h_wide = make_hll(1, 100);
+  const Plan p1 =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(50, 0, 50, h1));
+  const Plan p2 =
+      make_plan(50, make_col(50, 0, 50, h2), make_col(50, 0, 50, h2));
+  const Plan p3 =
+      make_plan(50, make_col(50, 0, 50, h3), make_col(50, 0, 50, h3));
+  const Plan p_col1_disj =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(50, 0, 50, h3));
+  const Plan p_wide = make_plan(100, make_col(100, 0, 100, h_wide),
+                                make_col(100, 0, 100, h_wide));
+  // Attach an exact FD k1 -> k2 so BranchDistinctRows reports 50 distinct
+  // tuples (not independent 200 / 100), exercising duplicate/bag semantics.
+  const auto make_dup_plan = [&](size_t rows,
+                                 std::shared_ptr<const stats::HllSketch> hll) {
+    TableStatistics st(sc);
+    st.Assign(rows, {make_col(rows, 0, 50, hll), make_col(rows, 0, 50, hll)}, 0,
+              true);
+    st.SetFunctionalDepsForTesting({stats::FunctionalDependencyStat{
+        .determinant_cols = {0},
+        .dependent_col = 1,
+        .degree = 1.0,
+        .support_rows = static_cast<uint32_t>(rows),
+        .exact_full_scan = true,
+    }});
+    return std::make_shared<FullScanPlan>(tbl, st);
+  };
+  const Plan p1_dup4 = make_dup_plan(200, h1);
+  const Plan p2_dup2 = make_dup_plan(100, h2);
+  const Plan p1_dup2 = make_dup_plan(100, h1);
+  // Without joint correlation stats, independent NDVs (50 * 50) saturate at
+  // row count (200 / 100).
+  const Plan p1_indep_dup4 =
+      make_plan(200, make_col(200, 0, 50, h1), make_col(200, 0, 50, h1));
+  const Plan p2_indep_dup2 =
+      make_plan(100, make_col(100, 0, 50, h2), make_col(100, 0, 50, h2));
+  const Plan p_empty =
+      make_plan(0, make_col(0, 0, 0, nullptr), make_col(0, 0, 0, nullptr));
+
+  // UNION / UNION ALL / INTERSECT / EXCEPT / EXCEPT ALL on sparse 2-column.
+  // Without an exact single-column FD, multi-column UNION/EXCEPT decays from
+  // the marginal upper bound min_i(frac_i) to the independence product scaled
+  // by rhs_distinct / prod(rhs_col_ndv), avoiding false collapse on disjoint
+  // tuples sharing per-column domains (e.g. (n, n) vs (n, n%100+1)).
+  EXPECT_EQ(SetOperationPlan({p1, p2}, SetOperationKind::kUnion).EmitRowCount(),
+            100U);
+  EXPECT_EQ(SetOperationPlan({p1, p3}, SetOperationKind::kUnion).EmitRowCount(),
+            100U);
+  EXPECT_EQ(SetOperationPlan({p1, p1}, SetOperationKind::kUnion).EmitRowCount(),
+            99U);
+  EXPECT_EQ(SetOperationPlan({p1, p_col1_disj}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            100U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p_wide}, SetOperationKind::kUnion).EmitRowCount(),
+      149U);
+  EXPECT_EQ(
+      SetOperationPlan({p_wide, p1}, SetOperationKind::kUnion).EmitRowCount(),
+      149U);
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            75U);
+  EXPECT_EQ(
+      SetOperationPlan({p1_indep_dup4, p2_indep_dup2}, SetOperationKind::kUnion)
+          .EmitRowCount(),
+      298U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p2, p3}, SetOperationKind::kUnion).EmitRowCount(),
+      150U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p1, p1}, SetOperationKind::kUnion).EmitRowCount(),
+      147U);
+  EXPECT_EQ(SetOperationPlan({p_empty, p1, p2}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            100U);
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kUnionAll)
+                .EmitRowCount(),
+            300U);
+
+  // Shared marginal domains with no FD (modeling (n, n) vs (n, n%100+1)) yield
+  // ~1% joint overlap instead of collapsing EXCEPT 100 -> 0 or UNION 200 ->
+  // 100.
+  const Plan p_dom_100 = make_plan(100, make_col(100, 0, 100, h_wide),
+                                   make_col(100, 0, 100, h_wide));
+  EXPECT_EQ(SetOperationPlan({p_dom_100, p_dom_100}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            99U);
+  EXPECT_EQ(SetOperationPlan({p_dom_100, p_dom_100}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            199U);
+
+  EXPECT_EQ(
+      SetOperationPlan({p1, p2}, SetOperationKind::kIntersect).EmitRowCount(),
+      25U);
+  EXPECT_EQ(SetOperationPlan({p1, p_col1_disj}, SetOperationKind::kIntersect)
+                .EmitRowCount(),
+            0U);
+  EXPECT_EQ(
+      SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kIntersectAll)
+          .EmitRowCount(),
+      50U);
+
+  EXPECT_EQ(
+      SetOperationPlan({p1, p2}, SetOperationKind::kExcept).EmitRowCount(),
+      50U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p3}, SetOperationKind::kExcept).EmitRowCount(),
+      50U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p1}, SetOperationKind::kExcept).EmitRowCount(),
+      49U);
+  EXPECT_EQ(SetOperationPlan({p1, p_col1_disj}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            50U);
+  // Without an FD, {1..50} \ ({26..75} u {51..100}) stays near 50 and
+  // {1..50} \ ({26..75} u {1..25}) does not collapse to 0.
+  const auto h_lo = make_hll(1, 25);
+  const Plan p_lo =
+      make_plan(25, make_col(25, 0, 25, h_lo), make_col(25, 0, 25, h_lo));
+  EXPECT_EQ(
+      SetOperationPlan({p1, p2, p3}, SetOperationKind::kExcept).EmitRowCount(),
+      50U);
+  EXPECT_EQ(SetOperationPlan({p1, p2, p_lo}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            49U);
+  EXPECT_EQ(
+      SetOperationPlan({p_empty, p1}, SetOperationKind::kExcept).EmitRowCount(),
+      0U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, p_empty}, SetOperationKind::kExcept).EmitRowCount(),
+      50U);
+
+  // EXCEPT vs EXCEPT ALL bag semantics with internal duplicates.
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            25U);
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p2_dup2}, SetOperationKind::kExceptAll)
+                .EmitRowCount(),
+            150U);
+  EXPECT_EQ(SetOperationPlan({p1_dup4, p1_dup2}, SetOperationKind::kExceptAll)
+                .EmitRowCount(),
+            100U);
+  EXPECT_EQ(SetOperationPlan({p1_dup2, p1_dup4}, SetOperationKind::kExceptAll)
+                .EmitRowCount(),
+            0U);
+
+  // NULL handling: both all-NULL, one all-NULL vs non-NULL disjoint, and
+  // one all-NULL vs mixed NULL/non-NULL conservative fallback.
+  const Plan p_null_col1 =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(0, 50, 0, nullptr));
+  const Plan p_null_col1_ov =
+      make_plan(50, make_col(50, 0, 50, h2), make_col(0, 50, 0, nullptr));
+  const Plan p_mixed_col1 =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(40, 10, 40, h1));
+  EXPECT_EQ(
+      SetOperationPlan({p_null_col1, p_null_col1_ov}, SetOperationKind::kUnion)
+          .EmitRowCount(),
+      75U);
+  EXPECT_EQ(
+      SetOperationPlan({p_null_col1, p_null_col1_ov}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      25U);
+  EXPECT_EQ(SetOperationPlan({p_null_col1, p1}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            100U);
+  EXPECT_EQ(SetOperationPlan({p_null_col1, p1}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            50U);
+  EXPECT_EQ(
+      SetOperationPlan({p_null_col1, p_mixed_col1}, SetOperationKind::kUnion)
+          .EmitRowCount(),
+      100U);
+  EXPECT_EQ(
+      SetOperationPlan({p_null_col1, p_mixed_col1}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      50U);
+
+  // Missing HLL on one column stays conservative (0% overlap / 0% removal).
+  const Plan p_no_hll =
+      make_plan(50, make_col(50, 0, 50, h1), make_col(50, 0, 50, nullptr));
+  EXPECT_EQ(
+      SetOperationPlan({p1, p_no_hll}, SetOperationKind::kUnion).EmitRowCount(),
+      100U);
+  EXPECT_EQ(SetOperationPlan({p1, p_no_hll}, SetOperationKind::kExcept)
+                .EmitRowCount(),
+            50U);
+  EXPECT_EQ(SetOperationPlan({p1, p_no_hll}, SetOperationKind::kExceptAll)
+                .EmitRowCount(),
+            50U);
+
+  // Dense 2-column sketches: disjoint avoids spurious removal; without an FD,
+  // 50% marginal overlap and identical domains stay conservative; with an exact
+  // single-column FD, 50% overlap tracks ~1.5x UNION / ~0.5x EXCEPT and
+  // identical stays near 10k / non-zero.
+  const auto d1 = make_hll(100001, 110000);
+  const auto d2 = make_hll(105001, 115000);
+  const auto d3 = make_hll(200001, 210000);
+  const Plan pd1 = make_plan(10000, make_col(10000, 0, 10000, d1),
+                             make_col(10000, 0, 10000, d1));
+  const Plan pd2 = make_plan(10000, make_col(10000, 0, 10000, d2),
+                             make_col(10000, 0, 10000, d2));
+  const Plan pd3 = make_plan(10000, make_col(10000, 0, 10000, d3),
+                             make_col(10000, 0, 10000, d3));
+  const auto make_dense_fd_plan =
+      [&](std::shared_ptr<const stats::HllSketch> hll) {
+        TableStatistics st(sc);
+        st.Assign(
+            10000,
+            {make_col(10000, 0, 10000, hll), make_col(10000, 0, 10000, hll)}, 0,
+            true);
+        st.SetFunctionalDepsForTesting({stats::FunctionalDependencyStat{
+            .determinant_cols = {0},
+            .dependent_col = 1,
+            .degree = 1.0,
+            .support_rows = 10000U,
+            .exact_full_scan = true,
+        }});
+        return std::make_shared<FullScanPlan>(tbl, st);
+      };
+  const Plan pd1_fd = make_dense_fd_plan(d1);
+  const Plan pd2_fd = make_dense_fd_plan(d2);
+  EXPECT_EQ(
+      SetOperationPlan({pd1, pd3}, SetOperationKind::kUnion).EmitRowCount(),
+      20000U);
+  EXPECT_EQ(
+      SetOperationPlan({pd1, pd3}, SetOperationKind::kExcept).EmitRowCount(),
+      10000U);
+  EXPECT_GE(
+      SetOperationPlan({pd1, pd2}, SetOperationKind::kUnion).EmitRowCount(),
+      19900U);
+  EXPECT_GE(
+      SetOperationPlan({pd1, pd2}, SetOperationKind::kExcept).EmitRowCount(),
+      9900U);
+  EXPECT_GE(
+      SetOperationPlan({pd1, pd1}, SetOperationKind::kUnion).EmitRowCount(),
+      19990U);
+  EXPECT_GE(
+      SetOperationPlan({pd1, pd1}, SetOperationKind::kExcept).EmitRowCount(),
+      9990U);
+  const size_t du_ov =
+      SetOperationPlan({pd1_fd, pd2_fd}, SetOperationKind::kUnion)
+          .EmitRowCount();
+  const size_t de_ov =
+      SetOperationPlan({pd1_fd, pd2_fd}, SetOperationKind::kExcept)
+          .EmitRowCount();
+  EXPECT_GT(du_ov, 13000U);
+  EXPECT_LT(du_ov, 17000U);
+  EXPECT_GT(de_ov, 3000U);
+  EXPECT_LT(de_ov, 7000U);
+  const size_t du_same =
+      SetOperationPlan({pd1_fd, pd1_fd}, SetOperationKind::kUnion)
+          .EmitRowCount();
+  const size_t de_same =
+      SetOperationPlan({pd1_fd, pd1_fd}, SetOperationKind::kExcept)
+          .EmitRowCount();
+  EXPECT_GE(du_same, 10000U);
+  EXPECT_LT(du_same, 11000U);
+  EXPECT_GT(de_same, 0U);
+  EXPECT_LT(de_same, 1000U);
+  // Small vs huge dense sketch stays conservative (within 3*SE noise).
+  EXPECT_EQ(
+      SetOperationPlan({p1, pd1}, SetOperationKind::kUnion).EmitRowCount(),
+      10050U);
+  EXPECT_EQ(
+      SetOperationPlan({p1, pd1}, SetOperationKind::kExcept).EmitRowCount(),
+      50U);
+}
+
+TEST_F(PlanTest, LiveRowsWiringForRemainingPlansAndFilteredEstimate) {
+  Column vec_col("emb", ValueType::kBytes);
+  vec_col.SetVectorDimension(2);
+  std::string vec_payload;
+  ASSERT_SUCCESS(
+      EncodeVectorPayload(std::vector<float>{1.0F, 0.0F}, &vec_payload));
+  const Value q_vec = Value::VectorFromPayload(vec_payload);
+  const Schema sc("LiveTbl", {Column("k", ValueType::kInt64),
+                              Column("v", ValueType::kInt64), vec_col});
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(ctx, sc));
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "LiveTbl", IndexSchema("idx_k", {0}, {}, IndexMode::kUnique)));
+    for (int64_t i = 1; i <= 100; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 10), q_vec}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(ctx, "LiveTbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("LiveTbl"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, base_st,
+                        ctx.GetStats("LiveTbl"));
+  ASSERT_EQ(tbl->IndexCount(), 1U);
+  const Index& idx = tbl->GetIndex(0);
+
+  TableStatistics grown = *base_st;
+  grown.SetModificationCount(400);
+  grown.SetDeletedModificationCount(0);
+  ASSERT_EQ(grown.Rows(), 100U);
+  ASSERT_EQ(grown.LiveRows(), 500U);
+
+  TableStatistics shrunk = *base_st;
+  shrunk.SetModificationCount(80);
+  shrunk.SetDeletedModificationCount(80);
+  ASSERT_EQ(shrunk.LiveRows(), 20U);
+
+  const Schema k_sc("LiveTbl", {Column("k", ValueType::kInt64)});
+  const std::vector<NamedExpression> k_items{
+      NamedExpression("k", ColumnValueExp("k"))};
+  SkipScanDistinctPlan ss_grown(*tbl, idx, grown, true, k_items, k_sc);
+  SkipScanDistinctPlan ss_shrunk(*tbl, idx, shrunk, true, k_items, k_sc);
+  EXPECT_EQ(ss_grown.AccessRowCount(), 500U);
+  EXPECT_EQ(ss_shrunk.AccessRowCount(), 20U);
+
+  const Plan left_1000 = std::make_shared<FullScanPlan>(
+      *tbl, TableStatistics(sc).ScaleToRows(1000));
+  ProductPlan idx_join_shrunk(left_1000, {ColumnName("k")}, *tbl, idx,
+                              {ColumnName("k")}, shrunk);
+  ProductPlan idx_join_grown(left_1000, {ColumnName("k")}, *tbl, idx,
+                             {ColumnName("k")}, grown);
+  EXPECT_LT(idx_join_shrunk.EmitRowCount(), idx_join_grown.EmitRowCount());
+
+  Column rvec_col("remb", ValueType::kBytes);
+  rvec_col.SetVectorDimension(2);
+  const Schema lmj_out("lmj_out", {Column("lk", ValueType::kInt64),
+                                   Column("lv", ValueType::kInt64), vec_col,
+                                   Column("rv", ValueType::kInt64), rvec_col});
+  LateMaterializationJoinPlan lmj_grown(left_1000, {ColumnName("k")}, *tbl, idx,
+                                        {ColumnName("k")}, grown, nullptr,
+                                        lmj_out, {1, 2}, true);
+  LateMaterializationJoinPlan lmj_base(left_1000, {ColumnName("k")}, *tbl, idx,
+                                       {ColumnName("k")}, *base_st, nullptr,
+                                       lmj_out, {1, 2}, true);
+  EXPECT_GT(lmj_grown.AccessRowCount(), lmj_base.AccessRowCount());
+  EXPECT_GE(lmj_grown.EmitRowCount(), lmj_base.EmitRowCount());
+
+  const Expression oor_pred =
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{100})));
+  const Expression in_range_pred =
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{3})));
+  const double oor_sel = grown.EstimateSelectivity(sc, oor_pred);
+  ASSERT_GT(oor_sel, 0.0);
+  EXPECT_DOUBLE_EQ(plan_detail::EstimateLiveFilteredRows(grown, sc, oor_pred),
+                   static_cast<double>(grown.Rows()) * oor_sel);
+  EXPECT_DOUBLE_EQ(
+      plan_detail::EstimateLiveFilteredRows(grown, sc, in_range_pred),
+      static_cast<double>(grown.LiveRows()) *
+          grown.EstimateSelectivity(sc, in_range_pred));
+  EXPECT_DOUBLE_EQ(
+      plan_detail::EstimateLiveFilteredRows(shrunk, sc, in_range_pred),
+      static_cast<double>(shrunk.LiveRows()) *
+          shrunk.EstimateSelectivity(sc, in_range_pred));
+
+  VectorSearchPlan vs_oor(*tbl, grown, "LiveTbl", "vec_idx", "emb", 2, q_vec,
+                          /*top_k=*/1000, /*ef_search=*/1000, oor_pred);
+  EXPECT_EQ(vs_oor.EmitRowCount(),
+            static_cast<size_t>(
+                std::ceil(static_cast<double>(grown.Rows()) * oor_sel)));
+  EXPECT_EQ(vs_oor.AccessRowCount(), 500U);
+
+  TableStatistics empty_grown(sc);
+  empty_grown.Assign(
+      0,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kBytes, 0, 0, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 0.0, 0, false, true)},
+      1, true);
+  empty_grown.SetModificationCount(50);
+  VectorSearchPlan vs_empty(*tbl, empty_grown, "LiveTbl", "vec_idx", "emb", 2,
+                            q_vec, /*top_k=*/10, /*ef_search=*/16);
+  EXPECT_EQ(vs_empty.EmitRowCount(), 10U);
+  EXPECT_TRUE(vs_empty.GetStats().Column(0).Unmeasured());
+  EXPECT_TRUE(vs_empty.GetStats().Column(1).Unmeasured());
+  EXPECT_GT(vs_empty.GetStats().EstimateSelectivity(vs_empty.GetSchema(),
+                                                    in_range_pred),
+            0.0);
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(PlanTest, SetOperationPlanIgnoresEmptyMeasuredStatsForLiveTables) {
+  const auto make_hll = [](uint64_t begin, uint64_t end) {
+    auto hll = std::make_shared<stats::HllSketch>();
+    for (uint64_t i = begin; i <= end; ++i) {
+      uint64_t x = i + 0x9E3779B97F4A7C15ULL;
+      x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+      hll->AddHash(x ^ (x >> 31U));
+    }
+    return hll;
+  };
+  const Schema sc1("t1", {Column("k", ValueType::kInt64)});
+  const Schema sc2(
+      "t2", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  Table t1(sc1, 1);
+  Table t2(sc2, 2);
+
+  const auto make_empty_live_st = [](const Schema& sc, size_t live_rows) {
+    TableStatistics st(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {},
+                                               {}, {}, {}, 0.0, 0.0, 0.0, 8.0,
+                                               0, false, true));
+    }
+    st.Assign(0, std::move(cols), 1, true);
+    st.SetModificationCount(live_rows);
+    return st;
+  };
+
+  TableStatistics st1_meas(sc1);
+  st1_meas.Assign(
+      1000,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                 {}, 0.0, 0.0, 0.0, 8.0, 0, false, true, false,
+                                 1000, make_hll(1, 1000))},
+      1, true);
+  const Plan p1_live =
+      std::make_shared<FullScanPlan>(t1, make_empty_live_st(sc1, 1000));
+  const Plan p1_meas = std::make_shared<FullScanPlan>(t1, st1_meas);
+
+  const SetOperationPlan u1({p1_meas, p1_live}, SetOperationKind::kUnion);
+  const SetOperationPlan i1({p1_meas, p1_live}, SetOperationKind::kIntersect);
+  const SetOperationPlan e1({p1_live, p1_meas}, SetOperationKind::kExcept);
+
+  EXPECT_EQ(u1.EmitRowCount(), 2000U);
+  EXPECT_EQ(i1.EmitRowCount(), 1000U);
+  EXPECT_EQ(e1.EmitRowCount(), 1000U);
+  EXPECT_FALSE(u1.GetStats().IsMeasured());
+  EXPECT_TRUE(u1.GetStats().Column(0).Unmeasured());
+  EXPECT_FALSE(i1.GetStats().IsMeasured());
+  EXPECT_TRUE(i1.GetStats().Column(0).Unmeasured());
+  EXPECT_FALSE(e1.GetStats().IsMeasured());
+  EXPECT_TRUE(e1.GetStats().Column(0).Unmeasured());
+
+  TableStatistics st2_meas(sc2);
+  const auto h2 = make_hll(1, 1000);
+  st2_meas.Assign(1000,
+                  {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000,
+                                             {}, {}, {}, {}, 0.0, 0.0, 0.0, 8.0,
+                                             0, false, true, false, 1000, h2),
+                   ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000,
+                                             {}, {}, {}, {}, 0.0, 0.0, 0.0, 8.0,
+                                             0, false, true, false, 1000, h2)},
+                  1, true);
+  const Plan p2_live =
+      std::make_shared<FullScanPlan>(t2, make_empty_live_st(sc2, 1000));
+  const Plan p2_meas = std::make_shared<FullScanPlan>(t2, st2_meas);
+
+  const SetOperationPlan u2({p2_meas, p2_live}, SetOperationKind::kUnion);
+  const SetOperationPlan i2({p2_meas, p2_live}, SetOperationKind::kIntersect);
+  const SetOperationPlan e2({p2_live, p2_meas}, SetOperationKind::kExcept);
+
+  EXPECT_EQ(u2.EmitRowCount(), 2000U);
+  EXPECT_EQ(i2.EmitRowCount(), 1000U);
+  EXPECT_EQ(e2.EmitRowCount(), 1000U);
+  EXPECT_FALSE(u2.GetStats().IsMeasured());
+  EXPECT_TRUE(u2.GetStats().Column(0).Unmeasured());
+  EXPECT_TRUE(u2.GetStats().Column(1).Unmeasured());
+
+  // Truly empty measured table (live_rows == 0, stats->Rows() == 0) keeps
+  // measured empty-sketch semantics.
+  const Plan p1_empty =
+      std::make_shared<FullScanPlan>(t1, make_empty_live_st(sc1, 0));
+  const SetOperationPlan i1_empty({p1_meas, p1_empty},
+                                  SetOperationKind::kIntersect);
+  EXPECT_EQ(i1_empty.EmitRowCount(), 0U);
+  EXPECT_TRUE(i1_empty.GetStats().IsMeasured());
+}
+
+TEST_F(PlanTest, SetOperationPlanPreservesLhsNullRowsWhenRhsHasNoNulls) {
+  const auto make_hll = [](uint64_t begin, uint64_t end) {
+    auto hll = std::make_shared<stats::HllSketch>();
+    for (uint64_t i = begin; i <= end; ++i) {
+      uint64_t x = i + 0x9E3779B97F4A7C15ULL;
+      x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+      hll->AddHash(x ^ (x >> 31U));
+    }
+    return hll;
+  };
+  const Schema sc(
+      "t", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  const auto make_col = [](size_t nn, size_t nulls, size_t ndv,
+                           std::shared_ptr<const stats::HllSketch> hll) {
+    return ColumnStats::FromRawParts(ValueType::kInt64, nn, nulls, ndv, {}, {},
+                                     {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false, true,
+                                     false, ndv, std::move(hll));
+  };
+  const auto make_plan = [&](size_t rows, ColumnStats c0, ColumnStats c1,
+                             bool with_fd = false) {
+    TableStatistics st(sc);
+    st.Assign(rows, {std::move(c0), std::move(c1)}, 0, true);
+    if (with_fd) {
+      st.SetFunctionalDepsForTesting({stats::FunctionalDependencyStat{
+          .determinant_cols = {0},
+          .dependent_col = 1,
+          .degree = 1.0,
+          .support_rows = static_cast<uint32_t>(rows),
+          .exact_full_scan = true,
+      }});
+    }
+    return std::make_shared<FullScanPlan>(tbl, st);
+  };
+
+  const auto h100 = make_hll(1, 100);
+  const auto h99 = make_hll(1, 99);
+  const auto h1 = make_hll(1, 1);
+  const Plan rhs_const =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(100, 0, 1, h1));
+  const Plan rhs_diag =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(100, 0, 100, h100));
+
+  // 1 non-null (1, 1) + 99 (id, NULL) vs 100 (id, 1): at most 1 row matches.
+  const Plan lhs_99_null =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(1, 99, 1, h1));
+  const Plan lhs_99_null_fd =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(1, 99, 1, h1), true);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_99_null, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      99U);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_99_null, rhs_const}, SetOperationKind::kExceptAll)
+          .EmitRowCount(),
+      99U);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_99_null_fd, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      99U);
+
+  // 50 (id, 1) + 50 (id, NULL) vs 100 (id, 1): 50 rows remain (UNION 150).
+  const Plan lhs_50_null =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(50, 50, 1, h1));
+  EXPECT_EQ(
+      SetOperationPlan({lhs_50_null, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      50U);
+  EXPECT_EQ(SetOperationPlan({rhs_const, lhs_50_null}, SetOperationKind::kUnion)
+                .EmitRowCount(),
+            150U);
+
+  // 99 all-NULL rows in col 1 vs non-NULL RHS: 0% overlap.
+  const Plan lhs_all_null =
+      make_plan(99, make_col(99, 0, 99, h99), make_col(0, 99, 0, nullptr));
+  EXPECT_EQ(
+      SetOperationPlan({lhs_all_null, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      99U);
+
+  // 99 (id, 1) + 1 (id, NULL) with d0 == 1 must keep the LHS NULL equivalence
+  // class in the denominator rather than collapsing EXCEPT to 0.
+  const Plan lhs_1_null_const =
+      make_plan(100, make_col(100, 0, 100, h100), make_col(99, 1, 1, h1), true);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_1_null_const, rhs_const}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      50U);
+
+  // 99 distinct non-null + 1 NULL vs 100 non-null: 1 row remains.
+  const Plan lhs_1_null_diag = make_plan(100, make_col(100, 0, 100, h100),
+                                         make_col(99, 1, 99, h99), true);
+  EXPECT_EQ(
+      SetOperationPlan({lhs_1_null_diag, rhs_diag}, SetOperationKind::kExcept)
+          .EmitRowCount(),
+      1U);
 }
 
 }  // namespace tinylamb

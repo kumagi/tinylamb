@@ -18,7 +18,9 @@
 
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/check_constraint_codec.hpp"
@@ -78,6 +80,26 @@ using TT = TypeTag;
 using VT = ValueType;
 using LE = cascades::LogicalExpression;
 using Op = cascades::LogicalOperator;
+
+// Matches PlanMemorySettings::ConfiguredEffectiveDop(): resolves 0 ("auto") to
+// the configured worker cap (TINYLAMB_MAX_THREADS, CPU affinity/cgroup quota,
+// and any scoped coordinator `cpu_slots` ceiling) without dividing by transient
+// in-flight `outstanding` or `snapshot_reads` counts.
+[[nodiscard]] size_t ConfiguredJoinCostDop(size_t effective_dop) noexcept {
+  if (effective_dop > 0) {
+    return effective_dop;
+  }
+  const auto budget = query_parallelism_budget;
+  size_t cap = 1;
+  if (budget.outstanding != nullptr) {
+    const ScopedQueryParallelismBudget uncontended(nullptr, 1);
+    cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+    cap = std::min(cap, std::max<size_t>(1, budget.cpu_slots));
+  } else {
+    cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+  }
+  return std::max<size_t>(1, cap);
+}
 using GroupId = cascades::GroupId;
 using Expr = Expression;
 using Exprs = std::vector<Expr>;
@@ -669,7 +691,7 @@ bool ProvenBySnapshot(const Table& outer, int o_off, std::string_view o_phys,
                 << st.GetStatus().GetMessage();
       return kMaxProofRows + 1;
     }
-    return st.Value()->Rows();
+    return st.Value()->LiveRows();
   };
   const size_t a = rows_of(o_phys), b = rows_of(i_phys);
   if (a > kMaxProofRows || b > kMaxProofRows - a) {
@@ -3637,7 +3659,7 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     out.unique = is_single_unique(rel, tsc, *out.meta);
     if (const auto sit = rctx.statistics.find(rel);
         sit != rctx.statistics.end() && sit->second != nullptr) {
-      out.base_r = std::max(1.0, static_cast<double>(sit->second->Rows()));
+      out.base_r = std::max(1.0, static_cast<double>(sit->second->LiveRows()));
       if (static_cast<size_t>(off) < sit->second->Columns()) {
         const ColumnStats& cs = sit->second->Column(static_cast<size_t>(off));
         if (cs.IsMeasured()) {
@@ -4329,7 +4351,10 @@ bool LogicalSubtreeHasNullableSource(
   if (rd::OneOf(op, Op::kOuterJoin, Op::kApply, Op::kCteConsumer,
                 Op::kDerivedPlan, Op::kValues, Op::kUnnest,
                 Op::kRecursiveCte) ||
-      rd::IsSetOp(op)) {
+      rd::IsSetOp(op) ||
+      (op == Op::kJoin &&
+       (node->expr.join_type == static_cast<uint8_t>(JoinKind::kSingle) ||
+        node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark)))) {
     return true;
   }
   return rg::any_of(node->kids, [](const auto& k) {
@@ -4363,36 +4388,46 @@ void SimplifyLogicalTreeExpressions(
     return true;
   };
 
-  const auto rewrite_value_expr = [&](Expr& e) {
-    if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
-        rd::ContainsAggregate(e) || !all_cols_in_schema(e)) {
-      return;
-    }
-    const ScopedActiveRewriteSchema guard(&search_sc, trust_nn);
-    ExpressionRewriter val_rw(val_rules);
-    val_rw.set_schema(&search_sc, trust_nn);
-    auto rw1 = val_rw.TryRewrite(e, RewriteContext::kValue);
-    if (!rw1.HasValue() || !rw1.Value()) {
-      return;
-    }
-    Expr typed1 = RewriteTypedArithmetic(rw1.Value(), search_sc);
-    if (!typed1) {
-      return;
-    }
-    if (typed1.get() != rw1.Value().get()) {
-      auto rw2 = val_rw.TryRewrite(typed1, RewriteContext::kValue);
-      if (rw2.HasValue() && rw2.Value()) {
-        Expr typed2 = RewriteTypedArithmetic(rw2.Value(), search_sc);
-        if (typed2) {
-          typed1 = std::move(typed2);
+  const auto rewrite_value_expr =
+      [&](Expr& e, std::optional<bool> trust_override = std::nullopt) {
+        if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
+            rd::ContainsAggregate(e) || !all_cols_in_schema(e)) {
+          return;
         }
-      }
-    }
-    if (typed1.get() != e.get()) {
-      e = std::move(typed1);
-      node->is_base_group = false;
-    }
-  };
+        const bool val_trust_nn = trust_override.value_or(trust_nn);
+        const ScopedActiveRewriteSchema guard(&search_sc, val_trust_nn);
+        Opt<ExpressionRuleSet> val_no_not_cmp;
+        const ExpressionRuleSet* active_val_rules = &val_rules;
+        if (ContainsNotOfOrderedDoubleComparison(e, search_sc) &&
+            val_rules.Contains("not_comparison")) {
+          val_no_not_cmp = val_rules;
+          val_no_not_cmp->Remove("not_comparison");
+          active_val_rules = &*val_no_not_cmp;
+        }
+        ExpressionRewriter val_rw(*active_val_rules);
+        val_rw.set_schema(&search_sc, val_trust_nn);
+        auto rw1 = val_rw.TryRewrite(e, RewriteContext::kValue);
+        if (!rw1.HasValue() || !rw1.Value()) {
+          return;
+        }
+        Expr typed1 = RewriteTypedArithmetic(rw1.Value(), search_sc);
+        if (!typed1) {
+          return;
+        }
+        if (typed1.get() != rw1.Value().get()) {
+          auto rw2 = val_rw.TryRewrite(typed1, RewriteContext::kValue);
+          if (rw2.HasValue() && rw2.Value()) {
+            Expr typed2 = RewriteTypedArithmetic(rw2.Value(), search_sc);
+            if (typed2) {
+              typed1 = std::move(typed2);
+            }
+          }
+        }
+        if (typed1.get() != e.get()) {
+          e = std::move(typed1);
+          node->is_base_group = false;
+        }
+      };
 
   const auto rewrite_pred_expr = [&](Expr& e, bool pred_trust_nn) {
     if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
@@ -4426,14 +4461,29 @@ void SimplifyLogicalTreeExpressions(
     }
   };
 
-  const bool pred_trust_nn = trust_nn && op != Op::kOuterJoin;
+  const bool pred_trust_nn =
+      trust_nn && op != Op::kOuterJoin &&
+      !(op == Op::kJoin &&
+        (node->expr.join_type == static_cast<uint8_t>(JoinKind::kSingle) ||
+         node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark)));
+  const bool three_valued_join =
+      (op == Op::kAntiJoin &&
+       node->expr.join_type ==
+           static_cast<uint8_t>(JoinKind::kNullAwareAnti)) ||
+      (op == Op::kJoin &&
+       node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark) &&
+       node->expr.mark_null_aware);
   if (node->scan_filter) {
     rewrite_pred_expr(node->scan_filter, pred_trust_nn);
   }
   if (node->expr.predicate && *node->expr.predicate &&
       rd::OneOf(op, Op::kSelection, Op::kJoin, Op::kOuterJoin, Op::kSemiJoin,
                 Op::kAntiJoin)) {
-    rewrite_pred_expr(*node->expr.predicate, pred_trust_nn);
+    if (three_valued_join) {
+      rewrite_value_expr(*node->expr.predicate, pred_trust_nn);
+    } else {
+      rewrite_pred_expr(*node->expr.predicate, pred_trust_nn);
+    }
   }
   if (rd::OneOf(op, Op::kProjection, Op::kSort, Op::kTopN)) {
     for (Named& t : node->expr.target_list) {
@@ -4481,9 +4531,13 @@ void SimplifyLogicalTreeExpressions(
   for (size_t i = 0; i < node->kids.size(); ++i) {
     const bool kid_nullable =
         inside_nullable ||
-        (op == Op::kOuterJoin &&
-         ((node->expr.join_type == 0 && i == 1) ||
-          (node->expr.join_type == 1 && i == 0) || node->expr.join_type == 2));
+        (op == Op::kOuterJoin && ((node->expr.join_type == 0 && i == 1) ||
+                                  (node->expr.join_type == 1 && i == 0) ||
+                                  node->expr.join_type == 2)) ||
+        (op == Op::kJoin &&
+         (node->expr.join_type == static_cast<uint8_t>(JoinKind::kSingle) ||
+          node->expr.join_type == static_cast<uint8_t>(JoinKind::kMark)) &&
+         i == 1);
     SimplifyLogicalTreeExpressions(node->kids[i].get(), search_sc, base_rules,
                                    kid_nullable, val_rules, pred_rules,
                                    pred_no_not_cmp);
@@ -8306,9 +8360,10 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   std::unordered_map<Str, double> rel_rows;
   std::unordered_map<Str, double> unfiltered_rows;
   for (const auto& [rel, st] : rctx.statistics) {
+    const size_t live_rows = st->LiveRows();
     const double base_rows =
-        (st->IsMeasured() || st->Rows() > 0)
-            ? static_cast<double>(st->Rows())
+        (st->IsMeasured() || live_rows > 0)
+            ? static_cast<double>(live_rows)
             : static_cast<double>(plan_detail::EstimateUnmeasuredTableRows(
                   *rctx.tables.at(rel)));
     unfiltered_rows.emplace(rel, base_rows);
@@ -8323,7 +8378,8 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   memo.SetRelationRows(std::move(rel_rows));
   memo.SetUnfilteredRelationRows(std::move(unfiltered_rows));
   memo.SetColumnNdvs(std::move(col_ndvs));
-  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes, rctx.effective_dop);
+  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes,
+                         ConfiguredJoinCostDop(rctx.effective_dop));
 
   Schema search_sc;
   {
@@ -9483,16 +9539,19 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         local.push_back(env);
       }
     }
-    const double base_rows = static_cast<double>(st->Rows());
+    const double base_rows = static_cast<double>(st->LiveRows());
     unfiltered_rows.emplace(rel, base_rows);
-    rel_rows.emplace(
-        rel, base_rows * st->EstimateSelectivity(sc, CombineConjuncts(local)));
+    rel_rows.emplace(rel, local.empty()
+                              ? base_rows
+                              : plan_detail::EstimateLiveFilteredRows(
+                                    *st, sc, CombineConjuncts(local)));
   }
   std::unordered_map<Str, double> col_ndvs = CollectMeasuredColumnNdvs(rctx);
   memo.SetRelationRows(std::move(rel_rows));
   memo.SetUnfilteredRelationRows(std::move(unfiltered_rows));
   memo.SetColumnNdvs(std::move(col_ndvs));
-  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes, rctx.effective_dop);
+  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes,
+                         ConfiguredJoinCostDop(rctx.effective_dop));
   log_prof("stats+schema+rewrites (pre memo.Build)");
   GroupId root = cascades::kInvalidGroup;
   if (!is_outer) {
@@ -10243,11 +10302,16 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
             for (const Expr& ic : spec.inner_conjs) {
               rw_inner.push_back(rewrite_inner_cols(ic, inner_only_col_map));
             }
-            double est = static_cast<double>(st->Rows());
+            const size_t live_rows = st->LiveRows();
+            double est = static_cast<double>(live_rows);
             if (!rw_inner.empty()) {
               const Schema rel_sc = BuildRelSchema(tsc, sub_rel, true, nullptr);
-              est =
-                  static_cast<double>(st->Filter(rel_sc, And(rw_inner)).Rows());
+              const Expr inner_pred = And(rw_inner);
+              est = live_rows == st->Rows()
+                        ? static_cast<double>(
+                              st->Filter(rel_sc, inner_pred).Rows())
+                        : plan_detail::EstimateLiveFilteredRows(*st, rel_sc,
+                                                                inner_pred);
             }
             prepared.push_back(PreparedDecorr{
                 .spec = std::move(spec),

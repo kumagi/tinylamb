@@ -109,17 +109,21 @@ VectorSearchPlan::VectorSearchPlan(
       output_schema_(BuildOutputSchema(table.GetSchema(), relation_alias_)),
       stats_(output_schema_) {
   const Schema& base_schema = table_.GetSchema();
+  const size_t live_rows = base_stats.LiveRows();
   const size_t base_rows =
-      base_stats.IsMeasured()
-          ? base_stats.Rows()
-          : (base_stats.Rows() > 0
-                 ? base_stats.Rows()
-                 : plan_detail::EstimateUnmeasuredTableRows(table_));
+      (base_stats.IsMeasured() || live_rows > 0)
+          ? live_rows
+          : plan_detail::EstimateUnmeasuredTableRows(table_);
   double filtered_rows = static_cast<double>(base_rows);
   if (pushed_where_) {
-    const double sel = std::clamp(
-        base_stats.EstimateSelectivity(base_schema, pushed_where_), 0.0, 1.0);
-    filtered_rows = static_cast<double>(base_rows) * sel;
+    if (base_stats.IsMeasured() && live_rows != base_stats.Rows()) {
+      filtered_rows = plan_detail::EstimateLiveFilteredRows(
+          base_stats, base_schema, pushed_where_);
+    } else {
+      const double sel = std::clamp(
+          base_stats.EstimateSelectivity(base_schema, pushed_where_), 0.0, 1.0);
+      filtered_rows = static_cast<double>(base_rows) * sel;
+    }
   }
   const size_t clamped_filtered =
       filtered_rows <= 0.0 ? 0U : static_cast<size_t>(std::ceil(filtered_rows));

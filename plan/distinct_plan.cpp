@@ -29,10 +29,18 @@ size_t ClampRows(double est, size_t max_rows) {
              : (r >= static_cast<double>(max_rows) ? max_rows
                                                    : static_cast<size_t>(r));
 }
-size_t EstimateDistinctRowCount(const TableStatistics& st, size_t n) {
-  std::vector<size_t> cols(n);
-  std::iota(cols.begin(), cols.end(), size_t{0});
-  return ClampRows(st.EstimateDistinctRows(cols), st.Rows());
+size_t EstimateDistinctRowCount(const TableStatistics& st, size_t n,
+                                std::vector<size_t> keys = {}) {
+  const size_t live = st.LiveRows();
+  if (live == 0 || st.Rows() == 0) {
+    // An empty ANALYZE snapshot says nothing about the NDV of new rows.
+    return live;
+  }
+  if (keys.empty()) {
+    keys.resize(n);
+    std::iota(keys.begin(), keys.end(), size_t{0});
+  }
+  return ClampRows(st.EstimateDistinctRows(keys), live);
 }
 // Mirrors OocDistinctSink's ChildHasAnyOrder probe.
 bool ChildOrderSurvivesSpill(const Plan& child) {
@@ -81,7 +89,11 @@ TableStatistics EstimateDistinctPlanStats(const Plan& child,
   TableStatistics st = child->GetStats();
   const Schema& sc = child->GetSchema();
   const size_t ncols = sc.ColumnCount();
-  if (st.Rows() == 0 || ncols == 0) {
+  if (st.LiveRows() == 0 || st.Rows() == 0 || ncols == 0) {
+    if (st.LiveRows() != st.Rows()) {
+      st = st.ScaleCardinality(st.LiveRows(),
+                               /*is_subset=*/st.LiveRows() < st.Rows());
+    }
     st.ClearLayoutProofs();
     return st;
   }
@@ -101,9 +113,7 @@ TableStatistics EstimateDistinctPlanStats(const Plan& child,
       keys.push_back(static_cast<size_t>(off));
     }
   }
-  const size_t out_rows =
-      keys.empty() ? EstimateDistinctRowCount(st, ncols)
-                   : ClampRows(st.EstimateDistinctRows(keys), st.Rows());
+  const size_t out_rows = EstimateDistinctRowCount(st, ncols, keys);
   const TableStatistics scaled =
       st.ScaleCardinality(out_rows, /*is_subset=*/true);
   if (expr_distinct_on) {
@@ -242,7 +252,9 @@ SkipScanDistinctPlan::SkipScanDistinctPlan(
       ascending_(ascending),
       select_items_(std::move(select_items)),
       output_schema_(std::move(output_schema)) {}
-size_t SkipScanDistinctPlan::AccessRowCount() const { return stats_.Rows(); }
+size_t SkipScanDistinctPlan::AccessRowCount() const {
+  return stats_.LiveRows();
+}
 size_t SkipScanDistinctPlan::EmitRowCount() const {
   return EstimateDistinctRowCount(stats_, select_items_.size());
 }

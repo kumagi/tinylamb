@@ -1252,4 +1252,722 @@ TEST_F(AggSmallCov, PercentileDiscUsesGoogleSqlCumeDistRank) {
   EXPECT_EQ(respect_nulls_res[0][0], Value("a"));
 }
 
+TEST_F(AggSmallCov, WindowTopKPreservesErrorsAndBoundsSafeRunningCalls) {
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "CREATE TABLE wt_t (id INT64, g INT64, b INT64);")
+                     .GetStatus());
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "INSERT INTO wt_t VALUES (1, 1, 1), (2, 1, 0);")
+                     .GetStatus());
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "CREATE TABLE wt_ovf (id INT64, g INT64, v INT64);")
+                     .GetStatus());
+  ASSERT_SUCCESS(
+      TryRunSql(
+          engine_.get(), context_.get(),
+          "INSERT INTO wt_ovf VALUES (1, 1, 1), (2, 1, 9223372036854775807);")
+          .GetStatus());
+
+  auto explain_text = [&](const std::string& sql) {
+    auto res = TryRunSql(engine_.get(), context_.get(), "EXPLAIN " + sql);
+    if (!res.HasValue()) return std::string();
+    std::string out;
+    for (const Row& r : res.Value()) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  const std::string div_sql =
+      "SELECT id, rn, s FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         SUM(1 / b) OVER (PARTITION BY g ORDER BY id "
+      "                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS s "
+      "  FROM wt_t"
+      ") WHERE rn <= 1;";
+  auto div_res = TryRunSql(engine_.get(), context_.get(), div_sql);
+  EXPECT_FALSE(div_res.HasValue());
+  EXPECT_NE(div_res.GetStatus().GetMessage().find("division by zero"),
+            std::string::npos)
+      << div_res.GetStatus().GetMessage();
+  EXPECT_EQ(explain_text(div_sql).find("ranking_limit("), std::string::npos)
+      << explain_text(div_sql);
+
+  auto div_zero_k = TryRunSql(
+      engine_.get(), context_.get(),
+      "SELECT id, rn, s FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         SUM(1 / b) OVER (PARTITION BY g ORDER BY id "
+      "                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS s "
+      "  FROM wt_t"
+      ") WHERE rn <= 0;");
+  EXPECT_FALSE(div_zero_k.HasValue());
+
+  const std::string ovf_sql =
+      "SELECT id, rn, s FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         SUM(v) OVER (PARTITION BY g ORDER BY id "
+      "                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS s "
+      "  FROM wt_ovf"
+      ") WHERE rn <= 1;";
+  auto ovf_res = TryRunSql(engine_.get(), context_.get(), ovf_sql);
+  EXPECT_FALSE(ovf_res.HasValue());
+  EXPECT_EQ(explain_text(ovf_sql).find("ranking_limit("), std::string::npos)
+      << explain_text(ovf_sql);
+
+  const std::string safe_sum1 =
+      "SELECT id, rn, s FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         SUM(1) OVER (PARTITION BY g ORDER BY id "
+      "                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS s "
+      "  FROM wt_t"
+      ") WHERE rn <= 1;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, sum1_rows,
+                        TryRunSql(engine_.get(), context_.get(), safe_sum1));
+  ASSERT_EQ(sum1_rows.size(), 1U);
+  EXPECT_EQ(sum1_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(sum1_rows[0][1], Value(int64_t{1}));
+  EXPECT_EQ(sum1_rows[0][2], Value(int64_t{1}));
+  EXPECT_NE(explain_text(safe_sum1).find("ranking_limit(slot=0,limit=1)"),
+            std::string::npos)
+      << explain_text(safe_sum1);
+
+  const std::string safe_cnt =
+      "SELECT id, rn, c FROM ("
+      "  SELECT id, "
+      "         ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, "
+      "         COUNT(*) OVER (PARTITION BY g ORDER BY id "
+      "                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT "
+      "ROW) AS c "
+      "  FROM wt_t"
+      ") WHERE rn <= 1;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, cnt_rows,
+                        TryRunSql(engine_.get(), context_.get(), safe_cnt));
+  ASSERT_EQ(cnt_rows.size(), 1U);
+  EXPECT_EQ(cnt_rows[0][2], Value(int64_t{1}));
+  EXPECT_NE(explain_text(safe_cnt).find("ranking_limit(slot=0,limit=1)"),
+            std::string::npos)
+      << explain_text(safe_cnt);
+
+  const std::string safe_rn =
+      "SELECT id, rn FROM ("
+      "  SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn "
+      "  FROM wt_t"
+      ") WHERE rn <= 1;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rn_rows,
+                        TryRunSql(engine_.get(), context_.get(), safe_rn));
+  ASSERT_EQ(rn_rows.size(), 1U);
+  EXPECT_NE(explain_text(safe_rn).find("ranking_limit(slot=0,limit=1)"),
+            std::string::npos)
+      << explain_text(safe_rn);
+}
+
+// The engine's own status; TryRunSql reports every error as kRuntimeError.
+static Status DrainStatus(SqlEngine* engine, TransactionContext* context,
+                          const std::string& sql) {
+  StatusOr<Executor> prepared = engine->Prepare(*context, sql);
+  if (!prepared.HasValue()) {
+    return prepared.GetStatus();
+  }
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+    row = Row();
+  }
+  return prepared.Value()->GetStatus();
+}
+
+static std::string ExplainText(SqlEngine* engine, TransactionContext* context,
+                               const std::string& sql) {
+  auto res = TryRunSql(engine, context, "EXPLAIN " + sql);
+  EXPECT_TRUE(res.HasValue()) << res.GetStatus().GetMessage();
+  std::string out;
+  if (res.HasValue()) {
+    for (const Row& r : res.Value()) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+  }
+  return out;
+}
+
+TEST_F(AggSmallCov, WindowTopKPreservesArgumentTypeErrors) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE ta (id INT64, grp INT64, arr ARRAY<INT64>, "
+                     "s VARCHAR);")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO ta VALUES (1, 1, NULL, NULL), "
+                     "(2, 1, [10, 20], 'notint');")
+                     .GetStatus());
+  // `call` runs beside ROW_NUMBER over `from`, and only rank 1 is kept.
+  const auto top1 = [](const std::string& partition, const std::string& call,
+                       const std::string& from) {
+    const std::string over = " OVER (" + partition + "ORDER BY id";
+    return "SELECT id, rn, a FROM (SELECT id, ROW_NUMBER()" + over +
+           ") AS rn, " + call + over +
+           " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS a FROM " +
+           from + ") sub WHERE rn <= 1;";
+  };
+  const std::string by_grp = "PARTITION BY grp ";
+
+  // Row 2 raises although only row 1 survives the filter.
+  for (const std::string& sql : {
+           top1(by_grp, "MIN(arr)", "ta"),
+           top1("", "BIT_AND(s)", "ta"),
+           top1("", "MAX(arr)", "ta"),
+           // An alias or computed column must not borrow a scalar type.
+           top1(by_grp, "MIN(s)", "(SELECT id, grp, arr AS s FROM ta)"),
+           top1("", "MIN(s)", "(SELECT id, arr AS s FROM ta)"),
+           top1(by_grp, "MIN(x)",
+                "(SELECT id, grp, ARRAY_CONCAT(arr, arr) AS x FROM ta)"),
+           top1("", "MIN(x)",
+                "(SELECT id, ARRAY_CONCAT(arr, arr) AS x FROM ta)"),
+           top1(by_grp, "MIN(x)",
+                "(SELECT id, grp, IF(id = 1, 1, arr) AS x FROM ta)"),
+           top1(by_grp, "MIN(x)",
+                "(SELECT DISTINCT id, grp, ARRAY_CONCAT(arr, arr) AS x "
+                "FROM ta)"),
+       }) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+
+  // A STRUCT compares member by member, so its CAST must not pass as VARCHAR.
+  const std::string struct_sql =
+      top1(by_grp, "MIN(x)",
+           "(SELECT id, grp, CAST(STRUCT(arr AS a) AS STRUCT<a ARRAY<INT64>>) "
+           "AS x FROM ta)");
+  const std::string struct_plan =
+      ExplainText(engine_.get(), context_.get(), struct_sql);
+  EXPECT_NE(struct_plan.find("WindowExecutor"), std::string::npos)
+      << struct_plan;
+  EXPECT_EQ(struct_plan.find("ranking_limit("), std::string::npos)
+      << struct_plan;
+
+  // Aggregates that cannot raise keep the bound.
+  for (const std::string& sql : {
+           top1(by_grp, "MIN(id)", "ta"),
+           top1(by_grp, "MAX(s)", "ta"),
+           top1(by_grp, "COUNT(*)", "ta"),
+           top1(by_grp, "MIN(y)", "(SELECT id, grp, s AS y FROM ta)"),
+           top1(by_grp, "MIN(y)",
+                "(SELECT id, grp, MAX(s) AS y FROM ta GROUP BY id, grp)"),
+       }) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    ASSERT_EQ(rows.size(), 1U) << sql;
+    EXPECT_EQ(rows[0][0], Value(int64_t{1})) << sql;
+    const std::string plan = ExplainText(engine_.get(), context_.get(), sql);
+    EXPECT_NE(plan.find("ranking_limit(slot=0,limit=1)"), std::string::npos)
+        << plan;
+  }
+  const std::string bit_sql = top1("", "BIT_AND(id)", "ta");
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, bit_rows, run(bit_sql));
+  ASSERT_EQ(bit_rows.size(), 1U);
+  EXPECT_EQ(bit_rows[0][2], Value(int64_t{1}));
+  const std::string bit_plan =
+      ExplainText(engine_.get(), context_.get(), bit_sql);
+  EXPECT_NE(bit_plan.find("TopN"), std::string::npos) << bit_plan;
+}
+
+TEST_F(AggSmallCov, ColumnPruningPreservesArgumentTypeErrors) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE ta (id INT64, grp INT64, arr ARRAY<INT64>, "
+                     "d DOUBLE);")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO ta VALUES (1, 1, NULL, 1.5), "
+                     "(2, 1, [10, 20], 2.5);")
+                     .GetStatus());
+
+  for (const std::string sql : {
+           "SELECT id FROM (SELECT id, COUNT(*) AS c, MIN(arr) AS ma FROM ta "
+           "GROUP BY id) sub;",
+           "SELECT id FROM (SELECT id, BIT_OR(d) OVER () AS bo FROM ta) sub;",
+           "SELECT id FROM (SELECT id, MAX(arr) OVER () AS ma FROM ta) sub;",
+       }) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+
+  const std::string agg_sql =
+      "SELECT id FROM (SELECT id, COUNT(*) AS c, MIN(grp) AS mg, COUNT(arr) AS "
+      "ca, ANY_VALUE(arr) AS av FROM ta GROUP BY id) sub;";
+  const std::string win_sql =
+      "SELECT id FROM (SELECT id, BIT_OR(grp) OVER () AS bo FROM ta) sub;";
+  for (const std::string& sql : {agg_sql, win_sql}) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_EQ(rows.size(), 2U) << sql;
+  }
+  const std::string agg_plan =
+      ExplainText(engine_.get(), context_.get(), agg_sql);
+  EXPECT_EQ(agg_plan.find("MIN("), std::string::npos) << agg_plan;
+  EXPECT_EQ(agg_plan.find("ANY_VALUE("), std::string::npos) << agg_plan;
+  const std::string win_plan =
+      ExplainText(engine_.get(), context_.get(), win_sql);
+  EXPECT_EQ(win_plan.find("WindowExecutor"), std::string::npos) << win_plan;
+}
+
+TEST_F(AggSmallCov, ColumnPruningPreservesInvalidWindowFrames) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE ta (id INT64, grp INT64);").GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO ta VALUES (1, 1), (2, 1);").GetStatus());
+
+  for (const std::string sql : {
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING) AS fv FROM "
+           "ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED PRECEDING) AS fv FROM "
+           "ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN CURRENT ROW AND 1 PRECEDING) AS fv FROM ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN 1 FOLLOWING AND CURRENT ROW) AS fv FROM ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+           "BETWEEN 2 FOLLOWING AND 1 PRECEDING) AS fv FROM ta) sub;",
+           "SELECT id FROM (SELECT id, FIRST_VALUE() OVER (ORDER BY id) AS v "
+           "FROM ta) sub;",
+           "SELECT id FROM (SELECT id, LAST_VALUE() OVER (ORDER BY id) AS v "
+           "FROM ta) sub;",
+       }) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+
+  const std::string valid_sql =
+      "SELECT id FROM (SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS "
+      "BETWEEN 1 PRECEDING AND CURRENT ROW) AS fv FROM ta) sub ORDER BY id;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(valid_sql));
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+  const std::string valid_plan =
+      ExplainText(engine_.get(), context_.get(), valid_sql);
+  EXPECT_EQ(valid_plan.find("WindowExecutor"), std::string::npos) << valid_plan;
+}
+
+TEST_F(AggSmallCov, WindowDropPreservesMixedCollationOrderErrors) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE tw (id INT64 PRIMARY KEY, g INT64, s "
+                     "VARCHAR, sc1 VARCHAR COLLATE 'und:ci', sc2 VARCHAR "
+                     "COLLATE 'binary');")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO tw VALUES (1, 1, 'x', 'a', 'b'), "
+                     "(2, 1, 'y', 'A', 'B');")
+                     .GetStatus());
+  const std::string mixed = "IF(id = 1, sc1, sc2)";
+  const std::string literal = "IF(id = 1, sc1, 'b')";
+  // A window over `key`, computed as `s` in a derived table, that nobody reads.
+  const auto unused = [](const std::string& key, const std::string& over,
+                         const std::string& fn = "ROW_NUMBER()") {
+    return "SELECT id FROM (SELECT id, " + fn + " OVER (" + over +
+           ") AS w FROM (SELECT id, g, " + key +
+           " AS s FROM tw GROUP BY id, g, sc1, sc2, tw.s) d) sub;";
+  };
+  // Only one row passes, so a ranking bound would skip the other's key.
+  const auto top1 = [](const std::string& key) {
+    return "SELECT id, w FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY g, s) "
+           "AS w FROM (SELECT id, id AS g, " +
+           key + " AS s FROM tw) d) sub WHERE w <= 1;";
+  };
+
+  for (const std::string& sql : std::vector<std::string>{
+           unused(mixed, "ORDER BY s"),
+           unused(literal, "ORDER BY s"),
+           unused(mixed, "PARTITION BY g ORDER BY s"),
+           unused(mixed, "ORDER BY s", "COUNT(*)"),
+           unused("STRUCT(" + mixed + " AS f)", "ORDER BY s"),
+           unused("[" + mixed + "]", "ORDER BY s"),
+           unused("COLLATE([" + mixed + "], 'und:ci')", "ORDER BY s"),
+           "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY " + mixed +
+               ") AS w FROM tw) sub;",
+           "WITH c AS (SELECT id, " + mixed +
+               " AS s FROM tw) SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
+               "(ORDER BY s) AS w FROM c) sub UNION ALL SELECT id FROM c;",
+           "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY s) AS w "
+           "FROM (SELECT id, sc1 AS s FROM tw UNION ALL SELECT id, sc2 FROM "
+           "tw) d) sub;",
+           top1(mixed),
+       }) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+
+  // Unread windows whose sort keys cannot mix collations still go away.
+  // PARTITION BY only groups peers and accepts mixed collations.
+  for (const std::string& sql : {
+           unused("sc1", "ORDER BY s"),
+           unused("s", "ORDER BY s"),
+           unused("MAX(sc1)", "ORDER BY s"),
+           unused("SUM(g)", "ORDER BY s"),
+           unused("NULL", "ORDER BY s"),
+           unused("COLLATE(sc1, 'binary')", "ORDER BY s"),
+           unused(mixed, "PARTITION BY s ORDER BY id"),
+       }) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_EQ(rows.size(), 2U) << sql;
+    const std::string plan = ExplainText(engine_.get(), context_.get(), sql);
+    EXPECT_EQ(plan.find("WindowExecutor"), std::string::npos) << sql << "\n"
+                                                              << plan;
+  }
+  const std::string partitioned =
+      "SELECT id, w FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY s ORDER "
+      "BY id) AS w FROM (SELECT id, " +
+      mixed + " AS s FROM tw) d) sub;";
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, partition_rows, run(partitioned));
+  EXPECT_EQ(partition_rows.size(), 2U);
+
+  // Aggregates and arithmetic never yield collated text, so ranking filters
+  // over them still bound the window, wherever the key was computed.
+  const std::string ranked =
+      "SELECT * FROM (SELECT g, id, RANK() OVER (PARTITION BY g ORDER BY k) AS "
+      "rk FROM ";
+  const std::string agg = "SELECT g, id, SUM(COALESCE(g * 1.5, 0)) AS k FROM ";
+  for (const std::string& sql : {
+           ranked + "(" + agg + "tw GROUP BY g, id) x) y WHERE rk <= 1;",
+           ranked +
+               "(SELECT g, id, SUM(g) / COUNT(*) AS k FROM tw GROUP BY g, id "
+               "HAVING AVG(g) >= (SELECT AVG(g) FROM tw)) x) y WHERE rk <= 1;",
+           "WITH c AS (" + agg + "tw GROUP BY g, id) " + ranked +
+               "c) y WHERE rk <= 1 UNION ALL SELECT g, id, 0 FROM c;",
+       }) {
+    const std::string plan = ExplainText(engine_.get(), context_.get(), sql);
+    EXPECT_NE(plan.find("rbo:simplify_and_schedule_windows"), std::string::npos)
+        << sql << "\n"
+        << plan;
+  }
+}
+
+TEST_F(AggSmallCov, EmptyFoldPreservesErrorsBelow) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE tw (id INT64 PRIMARY KEY, a ARRAY<INT64>, "
+                     "ci VARCHAR COLLATE 'und:ci', bin VARCHAR COLLATE "
+                     "'binary');")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO tw VALUES (1, [1], 'a', 'b'), "
+                     "(2, [2], 'A', 'B');")
+                     .GetStatus());
+  // MIN raises on the ARRAY; ANY_VALUE does not.
+  const auto agg = [](const std::string& fn) {
+    return "(SELECT COUNT(*) AS c, " + fn + "(a) AS m FROM tw)";
+  };
+  const auto empty_folds = [&](const std::string& fn) {
+    const std::string q = agg(fn) + " q";
+    return std::vector<std::string>{
+        "SELECT COUNT(*) AS c, " + fn +
+            "(a) AS m FROM tw HAVING COUNT(*) = 1 AND COUNT(*) = 2;",
+        "SELECT c, m FROM " + q + " WHERE FALSE;",
+        "SELECT t.id, q.m FROM tw t JOIN " + q + " ON FALSE;",
+        "SELECT t.id, q.m FROM (SELECT id FROM tw WHERE FALSE) t JOIN " + q +
+            " ON t.id = q.c;",
+        "SELECT t.id, q.m FROM (SELECT id FROM tw WHERE FALSE) t CROSS JOIN " +
+            q + ";",
+        "SELECT c, m FROM (SELECT c, m FROM " + q +
+            " LIMIT 1) p LIMIT 1 OFFSET 1;",
+        "WITH q AS " + agg(fn) + " SELECT c, m FROM q WHERE FALSE;",
+        "WITH q AS " + agg(fn) +
+            " SELECT c, m FROM q WHERE c = 1 AND c = 2 UNION ALL SELECT c, m "
+            "FROM q WHERE FALSE;",
+        "SELECT id FROM tw WHERE FALSE EXCEPT DISTINCT SELECT c FROM " + q +
+            " WHERE m IS NOT NULL;",
+        "SELECT c FROM " + q +
+            " WHERE m IS NOT NULL INTERSECT DISTINCT SELECT id FROM tw WHERE "
+            "FALSE;",
+    };
+  };
+
+  for (const std::string& sql : empty_folds("MIN")) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+  EXPECT_EQ(DrainStatus(engine_.get(), context_.get(),
+                        "SELECT id FROM (SELECT id, IF(id = 1, ci, bin) AS s "
+                        "FROM tw ORDER BY s LIMIT 2) q WHERE FALSE;"),
+            Status::kInvalidArgument);
+  // A FALSE filter must not skip the filter that divides by zero.
+  const std::string divides = "SELECT id FROM tw WHERE 1 / (id - 1) = 2";
+  for (const std::string& sql :
+       {"SELECT * FROM (" + divides + ") q WHERE FALSE;",
+        "SELECT id FROM (" + divides + " LIMIT 5) q WHERE FALSE;",
+        "SELECT id, COUNT(*) FROM (" + divides +
+            ") q GROUP BY id HAVING FALSE;"}) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kIsInfinity)
+        << sql;
+  }
+
+  for (const std::string& sql : empty_folds("ANY_VALUE")) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_TRUE(rows.empty()) << sql;
+  }
+  // A scan cannot raise, and nothing above it runs on zero rows.
+  for (const std::string sql :
+       {"SELECT 1 / 0 FROM tw WHERE FALSE;",
+        "SELECT MIN(a) FROM tw WHERE id = 1 AND id = 2 GROUP BY id;",
+        "SELECT id FROM (SELECT id, ci FROM tw ORDER BY ci LIMIT 2) q WHERE "
+        "FALSE;"}) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_TRUE(rows.empty()) << sql;
+    const std::string plan = ExplainText(engine_.get(), context_.get(), sql);
+    EXPECT_NE(plan.find("EmptyResult"), std::string::npos) << plan;
+  }
+}
+
+TEST_F(AggSmallCov, ContradictionBesideRaisingConjunctKeepsErrorsBelow) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE tw (id INT64 PRIMARY KEY, g INT64, "
+                     "a ARRAY<INT64>, ci VARCHAR COLLATE 'und:ci', "
+                     "bin VARCHAR COLLATE 'binary');")
+                     .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO tw VALUES (1, 1, [1], 'a', 'b'), "
+                     "(2, 1, [2], 'A', 'B');")
+                     .GetStatus());
+  const auto grouped = [](const std::string& fn, const std::string& having) {
+    return "SELECT g, COUNT(*) AS c, " + fn +
+           "(a) AS m FROM tw GROUP BY g HAVING " + having + ";";
+  };
+  // Ordering by `s` raises when it mixes collations.
+  const auto derived = [](const std::string& key) {
+    return "(SELECT id, g, " + key +
+           " AS s FROM tw GROUP BY id, g, ci, bin) d ";
+  };
+  const auto windowed = [&](const std::string& key, const std::string& cond) {
+    return "SELECT id, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY s) AS rn "
+           "FROM " +
+           derived(key) + "QUALIFY " + cond + ";";
+  };
+  const auto sorted = [&](const std::string& key, const std::string& cond) {
+    return "SELECT id FROM (SELECT id, g, s FROM " + derived(key) +
+           "ORDER BY s) q WHERE " + cond + ";";
+  };
+  const std::string mixed = "IF(id = 1, ci, bin)";
+  const std::string count_div = "(1 / (COUNT(*) - 99) = 1)";
+  const std::string id_div = "(1 / (id - 99) = 1)";
+  // Each pair rejects every row on its own.
+  const std::vector<std::pair<std::string, std::string>> contradictions = {
+      {"TRUE", "FALSE"},
+      {"TRUE", "NULL"},
+      {"TRUE", "CAST(NULL AS BOOL)"},
+      {"TRUE", "1 = 2"},
+      {"g = 1", "g = 2"},
+      {"g > 5", "g < 3"},
+      {"g = 1", "g IS NULL"},
+      {"g IS NULL", "g IS NOT NULL"},
+      {"g IN (1, 2)", "g = 3"},
+      {"g = 1", "(id > 0 AND g = 2)"}};
+  std::vector<std::string> raising = {
+      "SELECT x, m FROM (SELECT g AS x, g AS y, MIN(a) AS m FROM tw GROUP BY "
+      "g) q WHERE x = 1 AND y = 2;",
+      "SELECT g, MIN(a) FROM tw WHERE g = 1 GROUP BY g HAVING g = 2;",
+      "SELECT x, MIN(a) FROM (SELECT g AS x, a FROM tw WHERE g = 1) d "
+      "GROUP BY x HAVING x = 2;",
+      "SELECT l.g, MIN(l.a) FROM tw l LEFT JOIN tw r ON l.id = r.id "
+      "WHERE l.g = 1 GROUP BY l.g HAVING l.g = 2;",
+      "SELECT l.g, MIN(r.a) FROM tw l JOIN tw r ON l.id = r.id AND l.g = 1 "
+      "GROUP BY l.g HAVING l.g = 2;"};
+  std::vector<std::string> empty;
+  for (const auto& [lhs, rhs] : contradictions) {
+    if (rhs.find("id") == std::string::npos) {
+      const std::string having = lhs + " AND " + count_div + " AND " + rhs;
+      raising.push_back(grouped("MIN", having));
+      empty.push_back(grouped("ANY_VALUE", having));
+    }
+    const std::string cond = lhs + " AND " + id_div + " AND " + rhs;
+    raising.push_back(windowed(mixed, cond));
+    raising.push_back(sorted(mixed, cond));
+    empty.push_back(windowed("bin", cond));
+    empty.push_back(sorted("bin", cond));
+  }
+
+  for (const std::string& sql : raising) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+  for (const std::string& sql : empty) {
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_TRUE(rows.empty()) << sql;
+  }
+
+  // A filter that some row may pass still reaches the scan.
+  for (const std::string having : {"g = 1", "g = 1 OR FALSE"}) {
+    const std::string sql = grouped("ANY_VALUE", having);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run(sql));
+    EXPECT_EQ(rows.size(), 1U) << sql;
+    const std::string plan =
+        ExplainText(engine_.get(), context_.get(), grouped("MIN", having));
+    const size_t agg = plan.find("Aggregate:");
+    ASSERT_NE(agg, std::string::npos) << plan;
+    EXPECT_EQ(plan.rfind("Selection:", agg), std::string::npos) << plan;
+    EXPECT_NE(plan.find("Selection: (tw.g = 1)", agg), std::string::npos)
+        << plan;
+  }
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, folded_case,
+      run("SELECT id FROM (SELECT id, ci FROM tw ORDER BY ci) q "
+          "WHERE ci = 'a' AND ci = 'A';"));
+  EXPECT_EQ(folded_case.size(), 2U);
+}
+
+TEST_F(AggSmallCov, ContradictionCleanCommittedDbAndReplay) {
+  ASSERT_SUCCESS(
+      TryRunSql(engine_.get(), context_.get(),
+                "CREATE TABLE twc (id INT64 PRIMARY KEY, g INT64, v INT64, "
+                "a ARRAY<INT64>);")
+          .GetStatus());
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "INSERT INTO twc VALUES (1, 1, 10, [1]), "
+                           "(2, 1, 20, [2]);")
+                     .GetStatus());
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const auto run_ro = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), &ro, sql);
+  };
+  const auto status_ro = [&](const std::string& sql) {
+    return DrainStatus(engine_.get(), &ro, sql);
+  };
+  const std::vector<std::string> raising = {
+      "SELECT g, COUNT(*) AS c, MIN(a) AS m FROM twc GROUP BY g "
+      "HAVING (1 / (COUNT(*) - 99) = 1) AND g = 1 AND g = 2;",
+      "SELECT g, MIN(a) FROM twc WHERE g = 1 GROUP BY g HAVING g = 2;",
+      "SELECT g, MIN(a) FROM twc GROUP BY g HAVING g = 1 AND g = 2;",
+      "SELECT g, COUNT(*) AS c, MIN(a) AS m FROM twc GROUP BY g "
+      "HAVING (1 / (COUNT(*) - 99) = 1) AND g > 5 AND g < 3;",
+      "SELECT g, MIN(a) FROM (SELECT id, g, a FROM twc WHERE g = 1) d "
+      "GROUP BY g HAVING g = 2;",
+      "SELECT l.g, MIN(r.a) FROM twc l JOIN twc r ON l.id = r.id AND l.g = 1 "
+      "GROUP BY l.g HAVING l.g = 2;",
+      "SELECT g, MIN(a) FROM twc GROUP BY g HAVING g = 1 AND g IS NULL;",
+      "SELECT g, MIN(a) FROM twc GROUP BY g HAVING g IN (1, 2) AND g = 3;"};
+  for (const std::string& sql : raising) {
+    EXPECT_EQ(status_ro(sql), Status::kInvalidArgument) << sql;
+  }
+
+  // Non-contradictory first execution must not cache a pushed $1/$2 plan that
+  // hides errors on replay with contradicting or NULL literals.
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, warm1,
+      run_ro("SELECT g, COUNT(*) AS c, MIN(a) AS m FROM twc GROUP BY g "
+             "HAVING (1 / (COUNT(*) - 99) = 1) AND g = 99 AND g = 99;"));
+  EXPECT_TRUE(warm1.empty());
+  EXPECT_EQ(
+      status_ro("SELECT g, COUNT(*) AS c, MIN(a) AS m FROM twc GROUP BY g "
+                "HAVING (1 / (COUNT(*) - 99) = 1) AND g = 1 AND g = 2;"),
+      Status::kInvalidArgument);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, warm2,
+      run_ro("SELECT g, MIN(a) FROM twc WHERE g = 99 GROUP BY g "
+             "HAVING g = 99;"));
+  EXPECT_TRUE(warm2.empty());
+  EXPECT_EQ(status_ro("SELECT g, MIN(a) FROM twc WHERE g = 1 GROUP BY g "
+                      "HAVING g = 2;"),
+            Status::kInvalidArgument);
+
+  // Concrete satisfiable HAVING g = 1 still pushes down on a clean DB.
+  for (const std::string agg : {"ANY_VALUE(a)", "SUM(v)"}) {
+    const std::string sql =
+        "SELECT g, " + agg + " FROM twc GROUP BY g HAVING g = 1;";
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, run_ro(sql));
+    EXPECT_EQ(rows.size(), 1U) << sql;
+    const std::string plan = ExplainText(engine_.get(), &ro, sql);
+    const size_t agg_pos = plan.find("Aggregate:");
+    ASSERT_NE(agg_pos, std::string::npos) << plan;
+    EXPECT_EQ(plan.rfind("Selection:", agg_pos), std::string::npos) << plan;
+    EXPECT_NE(plan.find("Selection: (twc.g = 1)", agg_pos), std::string::npos)
+        << plan;
+  }
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(AggSmallCov, DerivedTableJoinPreservedContradictionRaises) {
+  const std::vector<std::string> queries = {
+      "SELECT l.g, COUNT(*) AS c, MIN(l.a) AS m "
+      "FROM (SELECT id, g, a FROM twj WHERE g = 1) l "
+      "LEFT JOIN twj r ON l.id = r.id GROUP BY l.g HAVING l.g = 2;",
+      "SELECT x, COUNT(*) AS c, MIN(l.a) AS m "
+      "FROM (SELECT id, g AS x, a FROM twj WHERE g = 1) l "
+      "LEFT JOIN twj r ON l.id = r.id GROUP BY x HAVING x = 2;",
+      "SELECT l.g, COUNT(*) AS c, MIN(l.a) AS m "
+      "FROM (SELECT id, g, a FROM twj WHERE g = 1) l "
+      "INNER JOIN twj r ON l.id = r.id GROUP BY l.g HAVING l.g = 2;"};
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "CREATE TABLE twj (id INT64 PRIMARY KEY, g INT64, "
+                           "a ARRAY<INT64>);")
+                     .GetStatus());
+  ASSERT_SUCCESS(TryRunSql(engine_.get(), context_.get(),
+                           "INSERT INTO twj VALUES (1, 1, [1]), (2, 1, [2]);")
+                     .GetStatus());
+  for (const std::string& sql : queries) {
+    EXPECT_EQ(DrainStatus(engine_.get(), context_.get(), sql),
+              Status::kInvalidArgument)
+        << sql;
+  }
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  for (const std::string& sql : queries) {
+    EXPECT_EQ(DrainStatus(engine_.get(), &ro, sql), Status::kInvalidArgument)
+        << sql;
+  }
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(AggSmallCov, TablesampleWithWeightExistsSemiJoin) {
+  const auto run = [&](const std::string& sql) {
+    return TryRunSql(engine_.get(), context_.get(), sql);
+  };
+  ASSERT_SUCCESS(run("CREATE TABLE l(k INT64, v INT64);").GetStatus());
+  ASSERT_SUCCESS(
+      run("CREATE TABLE r(k INT64 PRIMARY KEY, tag INT64);").GetStatus());
+  ASSERT_SUCCESS(
+      run("INSERT INTO l VALUES "
+          "(1,10),(2,20),(3,30),(4,40),(5,50),(6,60),(7,70),(8,80),(9,90),"
+          "(10,100);")
+          .GetStatus());
+  ASSERT_SUCCESS(run("INSERT INTO r VALUES (1, 1);").GetStatus());
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, weighted,
+      run("SELECT l.k, w FROM l TABLESAMPLE BERNOULLI (100 PERCENT) WITH "
+          "WEIGHT AS w WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND r.tag "
+          "= 1) ORDER BY l.k;"));
+  ASSERT_EQ(weighted.size(), 1U);
+  EXPECT_EQ(weighted[0][0], Value(int64_t{1}));
+  EXPECT_EQ(weighted[0][1], Value(1.0));
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, unweighted,
+      run("SELECT l.k FROM l TABLESAMPLE BERNOULLI (100 PERCENT) WHERE EXISTS "
+          "(SELECT 1 FROM r WHERE r.k = l.k AND r.tag = 1) ORDER BY l.k;"));
+  ASSERT_EQ(unweighted.size(), 1U);
+  EXPECT_EQ(unweighted[0][0], Value(int64_t{1}));
+}
+
 }  // namespace tinylamb

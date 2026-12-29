@@ -4,10 +4,12 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "common/random_string.hpp"
@@ -22,6 +24,8 @@
 #include "index/index_schema.hpp"
 #include "plan/cascades.hpp"
 #include "plan/implementation_rules.hpp"
+#include "plan/output_statistics.hpp"
+#include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -691,6 +695,276 @@ TEST(JoinCeTest, TightenRangeConditionalLpRelaxesByUnanalyzedDelta) {
                           ConstantValueExp(Value(int64_t{5})))));
   EXPECT_TRUE(contra.exact_upper);
   EXPECT_DOUBLE_EQ(contra.l1, 0.0);
+
+  ASSERT_SUCCESS(ro.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(JoinCeTest, FilteredSampleCannotOverrideJoinWithInsertsAfterEmptyAnalyze) {
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rsc("r", {Column("k", ValueType::kInt64)});
+  const Schema tsc("t", {Column("k", ValueType::kInt64)});
+  auto lst = std::make_shared<TableStatistics>(lsc);
+  auto rst = std::make_shared<TableStatistics>(rsc);
+  auto tst = std::make_shared<TableStatistics>(tsc);
+  const auto keys = plan_detail::MakeUniformIntRangeStats(1, 32, 32, 0);
+  lst->Assign(32, {keys, plan_detail::MakeUniformIntRangeStats(0, 1, 32, 0)});
+  std::vector<Row> sample;
+  for (int64_t i = 1; i <= 32; ++i) {
+    sample.emplace_back(Row({Value(i), Value(i % 2)}));
+  }
+  lst->SetRowSampleForTesting(std::move(sample));
+  rst->Assign(0, {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {},
+                                            {}, {}, 0.0)});
+  rst->SetModificationCount(16);
+  tst->Assign(32, {keys});
+  cascades::RuleContext ctx;
+  ctx.tables = {{"l", std::make_shared<Table>(lsc, 1)},
+                {"r", std::make_shared<Table>(rsc, 2)},
+                {"t", std::make_shared<Table>(tsc, 3)}};
+  ctx.statistics = {{"l", lst}, {"r", rst}, {"t", tst}};
+  const auto lr = BinaryExpressionExp(
+      ColumnValueExp("l.k"), BinaryOperation::kEquals, ColumnValueExp("r.k"));
+  const auto lt = BinaryExpressionExp(
+      ColumnValueExp("l.k"), BinaryOperation::kEquals, ColumnValueExp("t.k"));
+  const auto filter =
+      BinaryExpressionExp(ColumnValueExp("l.v"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  const auto residual = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("l.k"), BinaryOperation::kAdd,
+                          ColumnValueExp("r.k")),
+      BinaryOperation::kGreaterThan, ColumnValueExp("t.k"));
+  const std::vector<std::string> rels{"l", "r", "t"};
+  cascades::Memo memo;
+  ASSERT_SUCCESS(memo.TryBuild(rels, {{lr, {"l", "r"}},
+                                      {lt, {"l", "t"}},
+                                      {filter, {"l"}},
+                                      {residual, rels}})
+                     .GetStatus());
+  auto cache = MakeJoinCeCache();
+  ASSERT_TRUE(
+      PrimeJoinCeCache(*cache, memo, rels, {lr, lt, residual}, ctx, false));
+
+  const auto cached = [&](const std::vector<std::string>& subset) {
+    return EvalCachedJoinCeAndLpBound(*cache, memo.RelBits(subset), true, false)
+        .ce;
+  };
+  const auto local = TryEvalCachedOrLocalJoinCeAndLpBound(
+      nullptr, memo, {"l", "r"}, {lr}, memo.RelBits({"l", "r"}), true, true,
+      false, ctx);
+  const auto clean = cached({"l", "t"});
+
+  EXPECT_EQ(local.ce.source, JoinCeSource::kNone);
+  EXPECT_EQ(cached({"l", "r"}).source, JoinCeSource::kNone);
+  EXPECT_EQ(cached(rels).source, JoinCeSource::kNone);
+  // The unaffected subset still gets its sample estimate, without the
+  // three-table residual whose r.k is unavailable.
+  EXPECT_EQ(clean.source, JoinCeSource::kFactorJoin);
+  EXPECT_NEAR(clean.rows, 16.0, 0.01);
+}
+
+TEST(JoinCeTest, BuildSnapshotDeduplicatesNonEqsAndDropsConstTrue) {
+  const std::string path = "jce_dedup_noneq_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("ra", {Column("k", ValueType::kInt64),
+                                           Column("dt", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("rb", {Column("k", ValueType::kInt64),
+                                           Column("dt", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "ra", IndexSchema("idx_ra_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "rb", IndexSchema("idx_rb_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, ra, db->GetTable(ctx, "ra"));
+    ASSIGN_OR_ASSERT_FAIL(Table, rb, db->GetTable(ctx, "rb"));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          ra.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+      ASSERT_SUCCESS(
+          rb.Insert(ctx.txn_, Row({Value(i), Value((i * 2) + 1)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ra"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "rb"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ra, ro.GetTable("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rb, ro.GetTable("rb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sra,
+                        ro.GetStats("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, srb,
+                        ro.GetStats("rb"));
+  // Strip CS2 so residual non-equi predicates go through
+  // EstimateResidualNonEqSelectivity, where duplicates would square sel.
+  TableStatistics no_cs2_a = *sra;
+  no_cs2_a.SetExtendedStats({});
+  const auto sa_ptr = std::make_shared<TableStatistics>(no_cs2_a);
+
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp("ra.k"), BinaryOperation::kEquals, ColumnValueExp("rb.k"));
+  const Expression lt =
+      BinaryExpressionExp(ColumnValueExp("ra.dt"), BinaryOperation::kLessThan,
+                          ColumnValueExp("rb.dt"));
+  const Expression lt_clone =
+      BinaryExpressionExp(ColumnValueExp("ra.dt"), BinaryOperation::kLessThan,
+                          ColumnValueExp("rb.dt"));
+  const Expression ctrue = ConstantValueExp(Value(true));
+  const Expression nested =
+      BinaryExpressionExp(BinaryExpressionExp(lt, BinaryOperation::kAnd, ctrue),
+                          BinaryOperation::kAnd, lt_clone);
+
+  cascades::Memo memo;
+  ASSERT_SUCCESS(
+      memo.TryBuild({"ra", "rb"}, {{eq, {"ra", "rb"}}, {lt, {"ra", "rb"}}})
+          .GetStatus());
+  cascades::RuleContext rctx;
+  rctx.transaction = &ro;
+  rctx.tables = {{"ra", ra}, {"rb", rb}};
+  rctx.statistics = {{"ra", sa_ptr}, {"rb", srb}};
+  const plan_ir::RelBitSet all_bits = memo.RelBits({"ra", "rb"});
+
+  auto eval_primed = [&](const std::vector<Expression>& conjs) {
+    auto cache = MakeJoinCeCache();
+    EXPECT_TRUE(
+        PrimeJoinCeCache(*cache, memo, {"ra", "rb"}, conjs, rctx, false));
+    return EvalCachedJoinCeAndLpBound(*cache, all_bits, true, false);
+  };
+
+  const JoinCeOutcome base = eval_primed({eq, lt});
+  const JoinCeOutcome duped =
+      eval_primed({eq, lt, lt_clone, ctrue, nested, ctrue});
+  const JoinCeOutcome local = TryEvalCachedOrLocalJoinCeAndLpBound(
+      nullptr, memo, {"ra", "rb"}, {eq, lt, lt_clone, ctrue, nested}, all_bits,
+      true, true, false, rctx);
+
+  EXPECT_NE(base.ce.source, JoinCeSource::kNone);
+  EXPECT_GT(base.ce.rows, 8.5);
+  EXPECT_LT(base.ce.rows, 12.5);
+  EXPECT_DOUBLE_EQ(duped.ce.rows, base.ce.rows);
+  EXPECT_DOUBLE_EQ(local.ce.rows, base.ce.rows);
+
+  ASSERT_SUCCESS(ro.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(JoinCeTest, SampledCs2LaplaceSmoothsZeroHitDirectNonEqResidual) {
+  const std::string path = "jce_cs2_laplace_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("sa", {Column("k", ValueType::kInt64),
+                                           Column("dt", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("sb", {Column("k", ValueType::kInt64),
+                                           Column("dt", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "sa", IndexSchema("idx_sa_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "sb", IndexSchema("idx_sb_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, sa, db->GetTable(ctx, "sa"));
+    ASSIGN_OR_ASSERT_FAIL(Table, sb, db->GetTable(ctx, "sb"));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          sa.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+      ASSERT_SUCCESS(
+          sb.Insert(ctx.txn_, Row({Value(i), Value((i * 2) + 1)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "sa"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "sb"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sa, ro.GetTable("sa"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sb, ro.GetTable("sb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ssa,
+                        ro.GetStats("sa"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ssb,
+                        ro.GetStats("sb"));
+  ASSERT_NE(ssa->ExtendedStats(), nullptr);
+  ASSERT_NE(ssb->ExtendedStats(), nullptr);
+
+  auto make_sampled_stats = [&](const TableStatistics& src, uint64_t thresh) {
+    TableStatistics copy = src;
+    std::vector<ExtendedStatEntry> entries = *src.ExtendedStats();
+    size_t patched = 0;
+    for (ExtendedStatEntry& e : entries) {
+      if (auto* cs2 = std::get_if<Cs2CorrelatedSample>(&e.payload)) {
+        cs2->threshold_u64 = thresh;
+        for (Cs2SampleRow& row : cs2->rows) {
+          const int64_t kv =
+              row.values.empty() ? 0 : row.values[0].value.int_value;
+          row.key_hash = (kv < 10) ? static_cast<uint64_t>(kv + 1)
+                                   : std::numeric_limits<uint64_t>::max();
+        }
+        ++patched;
+      }
+    }
+    EXPECT_GT(patched, 0U);
+    copy.SetExtendedStats(std::move(entries));
+    return std::make_shared<TableStatistics>(std::move(copy));
+  };
+
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("sa", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("sb", "k")));
+  const Expression gt = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("sa", "dt")), BinaryOperation::kGreaterThan,
+      ColumnValueExp(ColumnName("sb", "dt")));
+  const Expression lt = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("sa", "dt")), BinaryOperation::kLessThan,
+      ColumnValueExp(ColumnName("sb", "dt")));
+
+  auto run_ce = [&](const std::shared_ptr<TableStatistics>& sta,
+                    const std::shared_ptr<TableStatistics>& stb,
+                    const Expression& non_eq) {
+    cascades::Memo memo;
+    EXPECT_TRUE(memo.TryBuild({"sa", "sb"},
+                              {{eq, {"sa", "sb"}}, {non_eq, {"sa", "sb"}}})
+                    .HasValue());
+    cascades::RuleContext rctx;
+    rctx.transaction = &ro;
+    rctx.tables = {{"sa", sa}, {"sb", sb}};
+    rctx.statistics = {{"sa", sta}, {"sb", stb}};
+    return TryEvalCachedOrLocalJoinCeAndLpBound(
+        nullptr, memo, {"sa", "sb"}, {eq, non_eq}, memo.RelBits({"sa", "sb"}),
+        true, true, false, rctx);
+  };
+
+  // Unsampled CS2 (thresh == UINT64_MAX) keeps exact 0.0.
+  const JoinCeOutcome exact_zero = run_ce(ssa, ssb, gt);
+  EXPECT_EQ(exact_zero.ce.source, JoinCeSource::kCs2);
+  EXPECT_DOUBLE_EQ(exact_zero.ce.rows, 0.0);
+
+  // Sampled CS2 (p = 0.25 and p = 0.5) applies 0.5 / direct_eval_w * total_w.
+  const uint64_t t_quarter = (uint64_t{1} << 62U) - 1U;
+  const auto sa_q = make_sampled_stats(*ssa, t_quarter);
+  const auto sb_q = make_sampled_stats(*ssb, t_quarter);
+  const JoinCeOutcome sampled_q = run_ce(sa_q, sb_q, gt);
+  EXPECT_EQ(sampled_q.ce.source, JoinCeSource::kCs2);
+  EXPECT_NEAR(sampled_q.ce.rows, 0.5 / 0.25, 1e-6);
+
+  const uint64_t t_tenth = std::numeric_limits<uint64_t>::max() / 10U;
+  const auto sa_t = make_sampled_stats(*ssa, t_tenth);
+  const auto sb_t = make_sampled_stats(*ssb, t_tenth);
+  const JoinCeOutcome sampled_t = run_ce(sa_t, sb_t, gt);
+  EXPECT_EQ(sampled_t.ce.source, JoinCeSource::kCs2);
+  EXPECT_NEAR(sampled_t.ce.rows, 0.5 / 0.1, 1e-3);
+
+  // Non-zero passing pairs stay unsmoothed.
+  const JoinCeOutcome sampled_pass = run_ce(sa_q, sb_q, lt);
+  EXPECT_EQ(sampled_pass.ce.source, JoinCeSource::kCs2);
+  EXPECT_NEAR(sampled_pass.ce.rows, 10.0 / 0.25, 1e-6);
 
   ASSERT_SUCCESS(ro.PreCommit());
   db->DeleteAll();

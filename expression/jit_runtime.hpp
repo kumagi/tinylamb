@@ -552,6 +552,19 @@ struct JitCompileUs {
   uint64_t total{0};
 };
 
+// Per-kernel LambSSA optimization pass counters emitted inside `kernels[]`
+// (`"lamb_ssa":{...}`) in `jit_stats-<pid>.json`.
+struct JitLambSsaStats {
+  uint64_t amac_loops_lowered{0};
+  uint64_t micro_buffers_inserted{0};
+  uint64_t double_range_proven{0};
+  uint64_t loop_unswitch{0};
+  uint64_t dead_regions_removed{0};
+  uint64_t sparse_touched_soa{0};
+  uint64_t monomorphic_probe_spec{0};
+  uint64_t m13_licm_hoisted{0};
+};
+
 // Per-kernel telemetry entry allocated only when `TINYLAMB_JIT_DUMP_DIR` is set
 // at compile time; flushed to `<dump_dir>/jit_stats-<pid>.json`.
 struct JitKernelStatsEntry {
@@ -560,6 +573,8 @@ struct JitKernelStatsEntry {
   uint64_t seq{0};
   JitCompileTier tier{JitCompileTier::kTierB};
   JitCompileUs compile_us{};
+  bool has_lamb_ssa{false};
+  JitLambSsaStats lamb_ssa{};
   std::atomic<uint64_t> executed{0};
   std::atomic<uint64_t> rows{0};
 };
@@ -606,6 +621,10 @@ class CompiledModuleHandle {
       stats_->executed.fetch_add(1, std::memory_order_relaxed);
       stats_->rows.fetch_add(row_count, std::memory_order_relaxed);
     }
+  }
+  [[nodiscard]] const std::shared_ptr<JitKernelStatsEntry>& StatsEntry()
+      const noexcept {
+    return stats_;
   }
 
  private:

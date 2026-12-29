@@ -30,11 +30,14 @@
 #include "common/hash.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_parallelism.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/cost_model.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
@@ -4394,17 +4397,125 @@ double EstimateLeafGroupRows(const Memo& m, const Group& grp) {
   return std::max(1.0, rows);
 }
 
+// Matches PlanMemorySettings::ConfiguredEffectiveDop(): resolves 0 ("auto") to
+// the configured worker cap without dividing by transient in-flight counts.
+[[nodiscard]] size_t ConfiguredJoinCostDop(size_t effective_dop) noexcept {
+  if (effective_dop > 0) {
+    return effective_dop;
+  }
+  const auto budget = query_parallelism_budget;
+  size_t cap = 1;
+  if (budget.outstanding != nullptr) {
+    const ScopedQueryParallelismBudget uncontended(nullptr, 1);
+    cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+    cap = std::min(cap, std::max<size_t>(1, budget.cpu_slots));
+  } else {
+    cap = ParallelWorkerCount(std::numeric_limits<size_t>::max());
+  }
+  return std::max<size_t>(1, cap);
+}
+
+// Matches `EffectivePlannerDop` work-size partitioning (16384 rows per task)
+// when `effective_dop == 0` ("auto") so small joins do not assume full cap.
+[[nodiscard]] size_t JoinCostWorkTasks(double rows) noexcept {
+  if (!std::isfinite(rows) || !(rows > 0.0)) {
+    return 1;
+  }
+  if (rows >= 1e15) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return std::max<size_t>(1, static_cast<size_t>((rows + 16383.0) / 16384.0));
+}
+
+double EstimateSingleRelPayloadBytes(const Memo& m, const std::string& rel) {
+  const auto& schemas = m.GetTableSchemas();
+  const auto it = schemas.find(rel);
+  if (it == schemas.end()) {
+    return 48.0;
+  }
+  const Schema& base_sc = it->second;
+  const RuleContext* rc = m.ActiveRuleContext();
+  Schema projected_sc("", {});
+  const Schema* eff_sc = &base_sc;
+  if (rc != nullptr) {
+    if (const auto sp = rc->scan_projections.find(rel);
+        sp != rc->scan_projections.end() && !sp->second.empty()) {
+      bool scan_proj_ok = true;
+      if (const GroupId rg_id = m.FindGroup({rel});
+          rg_id != kInvalidGroup && rg_id < m.GroupCount()) {
+        const Group& rgrp = m.Get(rg_id);
+        scan_proj_ok = !rgrp.sample_barrier &&
+                       !rgrp.tag.starts_with("self_join_win_base:") &&
+                       (rgrp.expressions.empty() ||
+                        rg::any_of(rgrp.expressions, [](const LE& ex) {
+                          return ex.operation == LO::kScan;
+                        }));
+      }
+      if (scan_proj_ok) {
+        std::vector<Column> pcols;
+        pcols.reserve(sp->second.size());
+        bool all_resolved = true;
+        for (const NE& ne : sp->second) {
+          if (!ne.expression ||
+              ne.expression->Type() != TypeTag::kColumnValue) {
+            all_resolved = false;
+            break;
+          }
+          const Col& cn = ne.expression->AsColumnValue().GetColumnName();
+          int off = base_sc.Offset(cn);
+          if (off < 0) {
+            off = base_sc.Offset(Col(base_sc.Name(), cn.name));
+          }
+          if (off < 0) {
+            off = base_sc.Offset(Col(cn.name));
+          }
+          if (off < 0) {
+            all_resolved = false;
+            break;
+          }
+          pcols.push_back(base_sc.GetColumn(static_cast<size_t>(off)));
+        }
+        if (all_resolved && !pcols.empty()) {
+          projected_sc = Schema(base_sc.Name(), std::move(pcols));
+          eff_sc = &projected_sc;
+        }
+      }
+    }
+  }
+  const Schema& sc = *eff_sc;
+  size_t raw = 0;
+  if (rc != nullptr && !rc->statistics.empty() && sc.ColumnCount() > 0) {
+    const bool all_match_rel =
+        sc.Name() == rel &&
+        rg::all_of(
+            std::views::iota(size_t{0}, sc.ColumnCount()),
+            [&](size_t i) { return sc.GetColumn(i).Name().schema == rel; });
+    if (all_match_rel) {
+      raw = EffectiveEstimatedRowBytes(*rc, sc, 0);
+    } else {
+      std::vector<Column> cols;
+      cols.reserve(sc.ColumnCount());
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        Column c = sc.GetColumn(i);
+        c.Name() = Col(rel, c.Name().name);
+        cols.push_back(std::move(c));
+      }
+      raw = EffectiveEstimatedRowBytes(*rc, Schema(rel, std::move(cols)), 0);
+      if (raw == 0) {
+        raw = EffectiveEstimatedRowBytes(*rc, sc, 0);
+      }
+    }
+  }
+  if (raw == 0) {
+    raw = EstimateSchemaRowBytes(sc, 0);
+  }
+  return static_cast<double>(raw > 16 ? (raw - 16) : std::max<size_t>(8, raw));
+}
+
 double EstimateLeafPayloadBytes(const Memo& m, const StrVec& rels) {
   double bytes = 0.0;
-  const auto& schemas = m.GetTableSchemas();
   for (const std::string& r : rels) {
-    if (const auto it = schemas.find(r); it != schemas.end()) {
-      const size_t raw = EstimateSchemaRowBytes(it->second, 0);
-      bytes +=
-          static_cast<double>(raw > 16 ? (raw - 16) : std::max<size_t>(8, raw));
-    } else {
-      bytes += 48.0;
-    }
+    bytes += EstimateSingleRelPayloadBytes(m, r);
   }
   return bytes > 0.0 ? bytes : 48.0;
 }
@@ -4470,17 +4581,22 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
   std::vector<BuildFrame> stack;
   stack.push_back(BuildFrame{.gid = root, .node = blk.root});
 
+  auto is_ineligible_opaque_join = [](const LE& ex) {
+    if (!ex.target_list.empty() || ex.output_schema.ColumnCount() > 0 ||
+        !ex.correlated_columns.empty() || ex.demand_guard.has_value()) {
+      return true;
+    }
+    // CdcCutDropsEdge rejects non-inner joins without a predicate; keep them
+    // opaque when allowed (and fail closed otherwise) so they stay untouched
+    // without degrading the enclosing block.
+    return DecodeLogicalJoinKind(ex) != JoinKind::kInner && !HasPred(ex);
+  };
   auto pick_join_expr = [&](GroupId gid, const Group& grp) -> const LE* {
     if (gid == root && forced_root_expr != nullptr) {
       const LE* e = forced_root_expr;
       if (!OneOf(e->operation, LO::kJoin, LO::kOuterJoin, LO::kSemiJoin,
                  LO::kAntiJoin, LO::kCrossJoin) ||
-          e->children.size() != 2) {
-        return nullptr;
-      }
-      if (allow_opaque_leaves &&
-          (!e->target_list.empty() || e->output_schema.ColumnCount() > 0 ||
-           DecodeLogicalJoinKind(*e) == JoinKind::kSingle)) {
+          e->children.size() != 2 || is_ineligible_opaque_join(*e)) {
         return nullptr;
       }
       return e;
@@ -4491,9 +4607,10 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
           ex.children.size() != 2) {
         continue;
       }
-      if (allow_opaque_leaves &&
-          (!ex.target_list.empty() || ex.output_schema.ColumnCount() > 0 ||
-           DecodeLogicalJoinKind(ex) == JoinKind::kSingle)) {
+      if (is_ineligible_opaque_join(ex)) {
+        if (!allow_opaque_leaves) {
+          return nullptr;
+        }
         continue;
       }
       return &ex;
@@ -5640,12 +5757,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
   } else {
     rel_payload_bytes.assign(rels.size(), 48.0);
     for (size_t i = 0; i < rels.size(); ++i) {
-      if (const auto it = table_schemas_.find(rels[i]);
-          it != table_schemas_.end()) {
-        const size_t raw = EstimateSchemaRowBytes(it->second, 0);
-        rel_payload_bytes[i] = static_cast<double>(
-            raw > 16 ? (raw - 16) : std::max<size_t>(8, raw));
-      }
+      rel_payload_bytes[i] = EstimateSingleRelPayloadBytes(*this, rels[i]);
     }
   }
   // Precompute leading-index probe eligibility per local leaf so DPhyp can
@@ -5776,8 +5888,8 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
       if (!lead_keys[i].empty()) {
         any_indexed = true;
         double brows = i < hg.base_rows.size() ? hg.base_rows[i] : 1.0;
-        if (st != nullptr && st->Rows() > 0) {
-          brows = std::max(brows, static_cast<double>(st->Rows()));
+        if (st != nullptr && st->LiveRows() > 0) {
+          brows = std::max(brows, static_cast<double>(st->LiveRows()));
         }
         leaf_index_base_rows[i] = std::max(1.0, brows);
       }
@@ -5943,10 +6055,30 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
       }
     }
   }
-  const double mem_budget = static_cast<double>(
-      join_cost_mem_bytes_ > 0 ? join_cost_mem_bytes_
-                               : DefaultPlannerOperatorMemoryBudgetBytes(1));
-  const size_t dop = join_cost_dop_;
+  const RuleContext* active_rc = ActiveRuleContext();
+  size_t mem_budget_bytes = join_cost_mem_bytes_;
+  if (mem_budget_bytes == 0) {
+    const size_t ops =
+        active_rc != nullptr ? active_rc->concurrent_blocking_ops : 1;
+    const size_t def_mem = DefaultPlannerOperatorMemoryBudgetBytes(ops);
+    const size_t bb = active_rc != nullptr ? EffectiveOperatorMemoryBudgetBytes(
+                                                 *active_rc, def_mem)
+                                           : def_mem;
+    const bool has_explicit_ctx_mem =
+        active_rc != nullptr && active_rc->operator_memory_budget_bytes > 0;
+    const size_t gl =
+        has_explicit_ctx_mem ? 0 : QueryMemoryBudget::Global().Limit();
+    mem_budget_bytes = gl > 0 ? std::min(bb, gl / 4) : bb;
+  }
+  const double mem_budget = static_cast<double>(mem_budget_bytes);
+  const size_t explicit_dop =
+      join_cost_dop_ > 0
+          ? join_cost_dop_
+          : (active_rc != nullptr ? active_rc->effective_dop : size_t{0});
+  const size_t dop_cap = ConfiguredJoinCostDop(explicit_dop);
+  const bool scale_dop_by_work = (active_rc != nullptr)
+                                     ? (active_rc->effective_dop == 0)
+                                     : (join_cost_dop_ == 0);
   opts.cost_fn = [rel_payload_bytes = std::move(rel_payload_bytes),
                   inner_indexed_from = std::move(inner_indexed_from),
                   inner_probe_meta = std::move(inner_probe_meta),
@@ -5954,8 +6086,8 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
                   non_inner_probe_meta = std::move(non_inner_probe_meta),
                   edge_probes = std::move(edge_probes), use_edge_index,
                   leaf_index_base_rows = std::move(leaf_index_base_rows),
-                  mem_budget,
-                  dop](const join_order::JoinCostInput& in) -> double {
+                  mem_budget, dop_cap, scale_dop_by_work](
+                     const join_order::JoinCostInput& in) -> double {
     const double lr = std::max(0.0, in.lhs_rows);
     const double rr = std::max(0.0, in.rhs_rows);
     const double out = std::max(0.0, in.out_rows);
@@ -5975,7 +6107,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
       bs->ForEachBit([&](size_t idx) {
         bytes += idx < rel_payload_bytes.size() ? rel_payload_bytes[idx] : 48.0;
       });
-      return bytes;
+      return std::max(64.0, bytes);
     };
     const double lb = side_bytes(in.lhs_rels);
     const double rb = side_bytes(in.rhs_rels);
@@ -6001,10 +6133,18 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
         br * w.hash_build_row * std::sqrt(std::max(1.0, bb / 128.0));
     const double probe_work =
         pr * w.hash_probe_row * std::sqrt(std::max(1.0, pb / 128.0));
-    const double emit_work = out * w.seq_row_scan;
+    const double emit_excess =
+        (std::isfinite(out) && out > (lr + rr)) ? (out - (lr + rr)) : 0.0;
+    const double emit_work = emit_excess * w.seq_row_scan;
     double cpu = build_work + probe_work + emit_work;
-    if (dop > 1 && (br + pr) >= 1024.0) {
-      cpu /= cost_model::ParallelSpeedup(dop, 0.88);
+    const double work_rows = br + pr;
+    if (dop_cap > 1 && work_rows >= 1024.0) {
+      const size_t step_dop =
+          scale_dop_by_work ? std::min(dop_cap, JoinCostWorkTasks(work_rows))
+                            : dop_cap;
+      if (step_dop > 1) {
+        cpu /= cost_model::ParallelSpeedup(step_dop, 0.88);
+      }
     }
     double spill = 0.0;
     const double build_bytes = br * bb;
@@ -6028,6 +6168,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
           spill += probe_spill;
         }
       }
+      spill += br * 0.05;
     }
     double best_cost = cpu + spill;
     if (in.lhs_rels != nullptr && in.rhs_rels != nullptr) {
@@ -7710,13 +7851,70 @@ LE MakeProj(GroupId c, std::vector<NE> tl, Schema sc = {}) {
 }
 using Bld = RuleBuilder;
 
+bool GroupHasSchemaChangingOp(const Memo& m, GroupId c,
+                              std::string_view expected_rel) {
+  std::vector<GroupId> stack{m.FindGroup(c)};
+  std::unordered_set<GroupId> visited;
+  while (!stack.empty()) {
+    const GroupId gid = m.FindGroup(stack.back());
+    stack.pop_back();
+    if (gid == kInvalidGroup || gid >= m.GroupCount()) {
+      return true;
+    }
+    if (!visited.insert(gid).second) {
+      continue;
+    }
+    if (visited.size() > 64) {
+      return true;
+    }
+    const Group& g = m.Get(gid);
+    if (g.expressions.empty()) {
+      return true;
+    }
+    for (const LE& x : g.expressions) {
+      if (x.operation == LO::kScan) {
+        if (!IdentifierEquals(x.table, expected_rel)) {
+          return true;
+        }
+        continue;
+      }
+      if (OneOf(x.operation, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit,
+                LO::kDistinct, LO::kCteProducer, LO::kEmpty) &&
+          x.children.size() == 1) {
+        stack.push_back(x.children[0]);
+      } else if (x.operation == LO::kSample && !x.sample_with_weight &&
+                 x.children.size() == 1) {
+        stack.push_back(x.children[0]);
+      } else if (OneOf(x.operation, LO::kSemiJoin, LO::kAntiJoin) &&
+                 x.children.size() == 2) {
+        stack.push_back(x.children[0]);
+      } else if (x.operation == LO::kCteAnchor && x.children.size() >= 2) {
+        stack.push_back(x.children[1]);
+      } else {
+        // Schema-changing operators (kProjection, kAggregation, kWindow,
+        // kUnnest, kApply, kCteConsumer, kValues, kDummyScan, kDerivedPlan,
+        // kVectorSearch, kRecursiveCte, set ops, joins) or malformed children
+        // (including 0-child kEmpty or mismatched kScan) cannot safely fall
+        // back to `table_schemas[rels[0]]`.
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 Schema ResolveGroupSchema(const Memo& m, GroupId c) {
+  if (c == kInvalidGroup || c >= m.GroupCount()) {
+    return Schema();
+  }
+  c = m.FindGroup(c);
   const auto& ex = m.Get(c).expressions;
   const auto it = rg::find_if(
       ex, [](const LE& x) { return x.output_schema.ColumnCount() != 0; });
   Schema s = it != ex.end() ? it->output_schema : Schema();
   const StrVec& rels = m.Get(c).relations;
-  if (s.ColumnCount() == 0 && rels.size() == 1) {
+  if (s.ColumnCount() == 0 && rels.size() == 1 &&
+      !GroupHasSchemaChangingOp(m, c, rels[0])) {
     if (const auto si = m.GetTableSchemas().find(rels[0]);
         si != m.GetTableSchemas().end()) {
       s = si->second;
@@ -8345,10 +8543,355 @@ bool GroupPreservesSingleTableUniqueness(  // NOLINT(misc-no-recursion)
   return false;
 }
 
-bool HasUniqueRightKeyEquality(const Memo& memo, const Expr& pred,
+struct ResolvedOutputColumn {
+  const Column* col{nullptr};
+  bool is_computed{false};
+  bool is_renamed{false};
+  bool shadows_input_name{false};
+  std::optional<Col> source_col{};
+};
+
+ResolvedOutputColumn ResolveGroupOutputColumn(  // NOLINT(misc-no-recursion)
+    const Memo& m, GroupId g, const Col& rc, int depth = 0) {
+  if (depth > 8 || g == kInvalidGroup || g >= m.GroupCount() ||
+      rc.name.empty()) {
+    return {};
+  }
+  const GroupId canon = m.FindGroup(g);
+  const Group& grp = m.Get(canon);
+  const bool single_rel = grp.relations.size() == 1;
+  const auto schema_compatible = [](const Column& a, const Column& b) {
+    return a.Type() == b.Type() && a.IsUnsigned() == b.IsUnsigned() &&
+           a.IsBool() == b.IsBool() &&
+           a.GetDeclaredNumericKind() == b.GetDeclaredNumericKind() &&
+           a.GetCollation() == b.GetCollation();
+  };
+  const auto lookup_in_schema = [&](const Schema& sc) -> const Column* {
+    if (!rc.schema.empty()) {
+      if (!sc.Name().empty() && !IdentifierEquals(sc.Name(), rc.schema)) {
+        return nullptr;
+      }
+      const Column* exact = nullptr;
+      size_t exact_count = 0;
+      const Column* bare = nullptr;
+      size_t bare_count = 0;
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        const Column& c = sc.GetColumn(i);
+        if (!IdentifierEquals(c.Name().name, rc.name)) {
+          continue;
+        }
+        if (c.Name().schema.empty()) {
+          bare = &c;
+          ++bare_count;
+        } else if (IdentifierEquals(c.Name().schema, rc.schema)) {
+          exact = &c;
+          ++exact_count;
+        }
+      }
+      if (exact_count > 1) {
+        return nullptr;
+      }
+      if (exact_count == 1) {
+        if (bare_count > 0 && single_rel &&
+            IdentifierEquals(grp.relations[0], rc.schema)) {
+          return nullptr;
+        }
+        return exact;
+      }
+      if (single_rel && IdentifierEquals(grp.relations[0], rc.schema) &&
+          bare_count == 1) {
+        return bare;
+      }
+      return nullptr;
+    }
+    const Column* hit = nullptr;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      const Column& c = sc.GetColumn(i);
+      if (IdentifierEquals(c.Name().name, rc.name)) {
+        if (hit != nullptr) {
+          return nullptr;
+        }
+        hit = &c;
+      }
+    }
+    return hit;
+  };
+  const Schema* explicit_schema = nullptr;
+  for (const LE& ex : grp.expressions) {
+    if (ex.output_schema.ColumnCount() > 0) {
+      explicit_schema = &ex.output_schema;
+      break;
+    }
+  }
+  const Column* schema_hit =
+      explicit_schema != nullptr ? lookup_in_schema(*explicit_schema) : nullptr;
+  if (explicit_schema != nullptr && schema_hit == nullptr) {
+    // An explicit output_schema defines the group's output columns; do not
+    // fall through to a shadowed base-table column when `rc` is absent or
+    // ambiguous.
+    return {};
+  }
+  for (const LE& ex : grp.expressions) {
+    if (!OneOf(ex.operation, LO::kProjection, LO::kAggregation)) {
+      continue;
+    }
+    const Column* ex_schema_hit = schema_hit;
+    if (ex.output_schema.ColumnCount() > 0) {
+      ex_schema_hit = lookup_in_schema(ex.output_schema);
+      if (ex_schema_hit == nullptr) {
+        return {};
+      }
+    }
+    if (!ex.target_list.empty()) {
+      const NE* matched = nullptr;
+      size_t match_count = 0;
+      std::string_view matched_bare;
+      for (size_t i = 0; i < ex.target_list.size(); ++i) {
+        const NE& ne = ex.target_list[i];
+        std::string_view out_qual;
+        std::string_view out_bare;
+        if (!ne.name.empty()) {
+          const std::string_view sv(ne.name);
+          const size_t dot = sv.rfind('.');
+          if (dot != std::string_view::npos) {
+            out_qual = sv.substr(0, dot);
+            out_bare = sv.substr(dot + 1);
+          } else {
+            out_bare = sv;
+          }
+        } else if (IsCol(ne.expression)) {
+          out_qual = ColOf(ne.expression).schema;
+          out_bare = ColOf(ne.expression).name;
+        } else if (i < ex.output_schema.ColumnCount()) {
+          out_qual = ex.output_schema.GetColumn(i).Name().schema;
+          out_bare = ex.output_schema.GetColumn(i).Name().name;
+        }
+        if (out_bare == "*") {
+          return {};
+        }
+        if (!IdentifierEquals(out_bare, rc.name)) {
+          continue;
+        }
+        if (!rc.schema.empty() && !out_qual.empty() &&
+            !IdentifierEquals(out_qual, rc.schema)) {
+          continue;
+        }
+        matched = &ne;
+        matched_bare = out_bare;
+        ++match_count;
+      }
+      if (match_count != 1) {
+        return {};
+      }
+      if (!IsCol(matched->expression)) {
+        // A computed/aggregate output (e.g. SUM(x) AS k or COUNT(*) AS cnt) is
+        // never a qualified input column and must not bind to a base/group CK.
+        if (!rc.schema.empty() || ex_schema_hit == nullptr) {
+          return {};
+        }
+        return ResolvedOutputColumn{.col = ex_schema_hit, .is_computed = true};
+      }
+      if (ex.children.size() != 1) {
+        return {};
+      }
+      const Col& src = ColOf(matched->expression);
+      const bool renamed = !IdentifierEquals(src.name, matched_bare);
+      if (!rc.schema.empty()) {
+        const bool same_qual = IdentifierEquals(src.schema, rc.schema) ||
+                               (src.schema.empty() && single_rel &&
+                                IdentifierEquals(grp.relations[0], rc.schema));
+        if (renamed || !same_qual) {
+          return {};
+        }
+      }
+      const GroupId child = m.FindGroup(ex.children[0]);
+      if (child == canon) {
+        return {};
+      }
+      ResolvedOutputColumn child_res =
+          ResolveGroupOutputColumn(m, child, src, depth + 1);
+      if (child_res.col == nullptr) {
+        return {};
+      }
+      if (ex_schema_hit != nullptr &&
+          !schema_compatible(*ex_schema_hit, *child_res.col)) {
+        return {};
+      }
+      if (renamed) {
+        child_res.is_renamed = true;
+        child_res.source_col.reset();
+        const std::string out_name_str(matched_bare);
+        if (rg::any_of(grp.relations, [&](const std::string& rel) {
+              return FindCol(m, rel, out_name_str) != nullptr;
+            })) {
+          child_res.shadows_input_name = true;
+        }
+        if (ex.operation == LO::kAggregation) {
+          for (const Expr& gs : ex.grouping_sets) {
+            if (IsCol(gs) && IdentifierEquals(ColOf(gs).name, matched_bare)) {
+              child_res.shadows_input_name = true;
+              break;
+            }
+          }
+        }
+      }
+      return child_res;
+    }
+    if (ex.operation == LO::kAggregation && ex.children.size() == 1) {
+      std::optional<Col> matched_gc;
+      bool ambiguous = false;
+      for (const Expr& gs : ex.grouping_sets) {
+        if (!IsCol(gs)) {
+          continue;
+        }
+        const Col& gc = ColOf(gs);
+        if (!IdentifierEquals(gc.name, rc.name)) {
+          continue;
+        }
+        if (!rc.schema.empty()) {
+          const bool same_qual =
+              IdentifierEquals(gc.schema, rc.schema) ||
+              (gc.schema.empty() && single_rel &&
+               IdentifierEquals(grp.relations[0], rc.schema));
+          if (!same_qual) {
+            continue;
+          }
+        }
+        if (matched_gc.has_value() && *matched_gc != gc) {
+          ambiguous = true;
+          break;
+        }
+        matched_gc = gc;
+      }
+      if (ambiguous) {
+        return {};
+      }
+      if (matched_gc.has_value()) {
+        const GroupId child = m.FindGroup(ex.children[0]);
+        if (child == canon) {
+          return {};
+        }
+        ResolvedOutputColumn child_res =
+            ResolveGroupOutputColumn(m, child, *matched_gc, depth + 1);
+        if (child_res.col == nullptr) {
+          return {};
+        }
+        if (ex_schema_hit != nullptr &&
+            !schema_compatible(*ex_schema_hit, *child_res.col)) {
+          return {};
+        }
+        return child_res;
+      }
+    }
+    if (ex_schema_hit != nullptr && rc.schema.empty()) {
+      return ResolvedOutputColumn{.col = ex_schema_hit, .is_computed = true};
+    }
+    return {};
+  }
+  for (const LE& ex : grp.expressions) {
+    if (ex.operation == LO::kScan) {
+      if (rc.schema.empty() || rc.schema == ex.table) {
+        if (const Column* hit = FindCol(m, ex.table, rc.name)) {
+          if (schema_hit != nullptr && !schema_compatible(*schema_hit, *hit)) {
+            return {};
+          }
+          return ResolvedOutputColumn{
+              .col = hit, .source_col = Col(ex.table, hit->Name().name)};
+        }
+        if (schema_hit != nullptr && !m.GetTableSchemas().contains(ex.table)) {
+          return ResolvedOutputColumn{
+              .col = schema_hit,
+              .source_col = Col(ex.table, schema_hit->Name().name)};
+        }
+      }
+      continue;
+    }
+    if (OneOf(ex.operation, LO::kSelection, LO::kSort, LO::kLimit, LO::kTopN,
+              LO::kDistinct, LO::kWindow, LO::kSample) &&
+        ex.children.size() == 1) {
+      const GroupId child = m.FindGroup(ex.children[0]);
+      if (child != canon) {
+        ResolvedOutputColumn hit =
+            ResolveGroupOutputColumn(m, child, rc, depth + 1);
+        if (hit.col != nullptr) {
+          if (ex.operation == LO::kWindow &&
+              rg::any_of(ex.target_list, [&](const NE& ne) {
+                return !ne.name.empty() && IdentifierEquals(ne.name, rc.name);
+              })) {
+            return {};
+          }
+          // WITH WEIGHT appends a column that may shadow the child's.
+          if (ex.operation == LO::kSample && ex.sample_with_weight &&
+              (ex.sample_weight_alias.empty() ||
+               IdentifierEquals(ex.sample_weight_alias, rc.name))) {
+            return {};
+          }
+          if (schema_hit != nullptr &&
+              !schema_compatible(*schema_hit, *hit.col)) {
+            return {};
+          }
+          return hit;
+        }
+      }
+      if (ex.operation == LO::kWindow && schema_hit != nullptr &&
+          rc.schema.empty()) {
+        return ResolvedOutputColumn{.col = schema_hit, .is_computed = true};
+      }
+      continue;
+    }
+    if (OneOf(ex.operation, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin) &&
+        ex.children.size() == 2 && !rc.schema.empty() &&
+        Has(grp.relations, rc.schema)) {
+      const bool mark_join =
+          ex.operation == LO::kJoin &&
+          ex.join_type == static_cast<uint8_t>(JoinKind::kMark);
+      const size_t limit = mark_join ? 1U : 2U;
+      for (size_t i = 0; i < limit; ++i) {
+        const GroupId ch = m.FindGroup(ex.children[i]);
+        if (ch != canon && Has(m.Get(ch).relations, rc.schema)) {
+          ResolvedOutputColumn hit =
+              ResolveGroupOutputColumn(m, ch, rc, depth + 1);
+          if (hit.col != nullptr) {
+            if (schema_hit != nullptr &&
+                !schema_compatible(*schema_hit, *hit.col)) {
+              return {};
+            }
+            return hit;
+          }
+        }
+      }
+      continue;
+    }
+    if (OneOf(ex.operation, LO::kSemiJoin, LO::kAntiJoin) &&
+        ex.children.size() == 2) {
+      const GroupId ch = m.FindGroup(ex.children[0]);
+      if (ch != canon) {
+        ResolvedOutputColumn hit =
+            ResolveGroupOutputColumn(m, ch, rc, depth + 1);
+        if (hit.col != nullptr) {
+          if (schema_hit != nullptr &&
+              !schema_compatible(*schema_hit, *hit.col)) {
+            return {};
+          }
+          return hit;
+        }
+      }
+    }
+    if (schema_hit != nullptr &&
+        !OneOf(ex.operation, LO::kScan, LO::kSelection, LO::kSort, LO::kLimit,
+               LO::kTopN, LO::kDistinct, LO::kWindow, LO::kSample, LO::kJoin,
+               LO::kOuterJoin, LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin)) {
+      return ResolvedOutputColumn{.col = schema_hit};
+    }
+  }
+  return {};
+}
+
+bool HasUniqueRightKeyEquality(const Memo& memo, GroupId r, const Expr& pred,
                                const StrVec& lr, const Schema& ls,
-                               const std::string& rrel) {
-  if (!pred || lr.empty() || rrel.empty()) {
+                               const StrVec& rr,
+                               bool single_table_unique_preserved) {
+  if (!pred || lr.empty() || rr.empty()) {
     return false;
   }
   const auto cs = SplitConjuncts(pred);
@@ -8358,58 +8901,155 @@ bool HasUniqueRightKeyEquality(const Memo& memo, const Expr& pred,
   if (cs.size() > 1 && !SafePlannerExpression(memo, pred)) {
     return false;
   }
-  std::vector<std::string> matched_rcols;
+  const auto side_of = [&](const Col& c) -> int {
+    if (!c.schema.empty()) {
+      const bool in_l = Has(lr, c.schema);
+      const bool in_r = Has(rr, c.schema);
+      if (in_l && !in_r) {
+        return 1;
+      }
+      if (in_r && !in_l) {
+        return 2;
+      }
+      return 0;
+    }
+    // Attribute bare right-side aliases (e.g. from GROUP BY / Projection) only
+    // when they cannot collide with any left-side column name.
+    if (LookupSchemaCol(ls, c.name) != nullptr) {
+      return 0;
+    }
+    for (const std::string& lrel : lr) {
+      if (FindCol(memo, lrel, c.name) != nullptr) {
+        return 0;
+      }
+    }
+    return ResolveGroupOutputColumn(memo, r, c).col != nullptr ? 2 : 0;
+  };
+  const auto cols_compat = [](const Column& oc, const Column& uc) {
+    if (OneOf(uc.Type(), VT::kNull, VT::kArray, VT::kStruct) || uc.IsVector() ||
+        oc.IsVector()) {
+      return false;
+    }
+    if (CollationOf(uc.GetCollation()) == Collation::kCaseInsensitive ||
+        CollationOf(oc.GetCollation()) == Collation::kCaseInsensitive) {
+      return false;
+    }
+    return uc.Type() == oc.Type() && uc.IsUnsigned() == oc.IsUnsigned() &&
+           uc.IsBool() == oc.IsBool() &&
+           uc.GetDeclaredNumericKind() == oc.GetDeclaredNumericKind() &&
+           uc.GetCollation() == oc.GetCollation();
+  };
+  bool has_compat_eq = false;
+  bool any_renamed = false;
+  std::vector<std::string> matched_eq_rnames;
+  std::unordered_set<std::string> matched_eq_rcols;
+  std::unordered_set<std::string> matched_all_rcols;
   for (const Expr& c : cs) {
-    const auto eq = MatchColEq(c);
-    if (!eq) {
+    if (!c || c->Type() != TT::kBinaryExp) {
       continue;
     }
-    const auto& [c1, c2] = *eq;
+    const auto& bin = c->AsBinaryExpression();
+    if (!OneOf(bin.Op(), BO::kEquals, BO::kIsNotDistinctFrom) ||
+        !IsCol(bin.Left()) || !IsCol(bin.Right())) {
+      continue;
+    }
+    const bool null_safe = bin.Op() == BO::kIsNotDistinctFrom;
+    const Col& c1 = ColOf(bin.Left());
+    const Col& c2 = ColOf(bin.Right());
+    const int s1 = side_of(c1);
+    const int s2 = side_of(c2);
     Col lc;
     Col rc;
-    if (Has(lr, c1.schema) && c2.schema == rrel) {
+    if (s1 == 1 && s2 == 2) {
       lc = c1;
       rc = c2;
-    } else if (Has(lr, c2.schema) && c1.schema == rrel) {
+    } else if (s1 == 2 && s2 == 1) {
       lc = c2;
       rc = c1;
     } else {
       continue;
     }
-    const Column* uc = FindCol(memo, rrel, rc.name);
-    if (uc == nullptr ||
-        CollationOf(uc->GetCollation()) == Collation::kCaseInsensitive) {
+    const ResolvedOutputColumn rcol = ResolveGroupOutputColumn(memo, r, rc);
+    const Column* uc = rcol.col;
+    if (uc == nullptr) {
       continue;
     }
     const Column* oc = nullptr;
     if (const int off = ls.Offset(lc); off >= 0) {
       oc = &ls.GetColumn(static_cast<size_t>(off));
-    } else {
+    } else if (!lc.schema.empty()) {
       oc = FindCol(memo, lc.schema, lc.name);
     }
-    if (oc == nullptr || uc->Type() != oc->Type() ||
-        uc->IsUnsigned() != oc->IsUnsigned() ||
-        uc->GetCollation() != oc->GetCollation() ||
-        CollationOf(oc->GetCollation()) == Collation::kCaseInsensitive) {
+    if (oc == nullptr || !cols_compat(*oc, *uc)) {
       continue;
     }
-    if (uc->GetConstraint().IsUnique()) {
+    if (single_table_unique_preserved && !rcol.is_computed &&
+        !rcol.is_renamed && uc->GetConstraint().IsUnique() &&
+        (!null_safe || uc->GetConstraint().ctype == Constraint::kPrimaryKey ||
+         uc->IsNotNull())) {
       return true;
     }
-    matched_rcols.push_back(rc.name);
+    has_compat_eq = true;
+    if (rcol.is_computed || rcol.shadows_input_name) {
+      continue;
+    }
+    if (rcol.is_renamed) {
+      any_renamed = true;
+    }
+    const auto insert_key = [&](std::unordered_set<std::string>& dst) {
+      dst.insert(rc.ToString());
+      if (!rcol.is_renamed && !uc->Name().name.empty() &&
+          IdentifierEquals(rc.name, uc->Name().name)) {
+        dst.insert(rc.schema.empty() ? uc->Name().name
+                                     : (rc.schema + "." + uc->Name().name));
+      }
+      if (!rcol.is_renamed && rc.schema.empty() &&
+          rcol.source_col.has_value() && !rcol.source_col->schema.empty() &&
+          IdentifierEquals(rc.name, rcol.source_col->name)) {
+        dst.insert(rcol.source_col->ToString());
+      }
+    };
+    insert_key(matched_all_rcols);
+    if (!null_safe) {
+      matched_eq_rnames.push_back(rc.name);
+      insert_key(matched_eq_rcols);
+    }
   }
-  if (matched_rcols.empty()) {
+  const LogicalProperties& rlp = memo.Get(r).logical_properties;
+  if (has_compat_eq && (rlp.max_1_row || rlp.is_empty)) {
+    return true;
+  }
+  if (matched_all_rcols.empty()) {
     return false;
   }
-  const auto& uks = memo.GetTableUniqueKeys();
-  if (const auto it = uks.find(rrel); it != uks.end()) {
-    for (const std::vector<std::string>& key_cols : it->second) {
-      if (!key_cols.empty() && rg::all_of(key_cols, [&](const std::string& kc) {
-            return rg::any_of(matched_rcols, [&](const std::string& mc) {
-              return IdentifierEquals(kc, mc);
-            });
-          })) {
-        return true;
+  // When any matched column was renamed (e.g. t.k AS a), disable
+  // single_relation dot-stripping so a bare alias cannot bind to a raw
+  // qualified base/group key.
+  std::optional<LogicalProperties> strict_rlp;
+  if (any_renamed && rlp.single_relation) {
+    strict_rlp = rlp;
+    strict_rlp->single_relation = false;
+  }
+  const LogicalProperties& check_rlp = strict_rlp ? *strict_rlp : rlp;
+  if (!matched_eq_rcols.empty() &&
+      check_rlp.IsUniqueOn(matched_eq_rcols, /*null_rejecting=*/true)) {
+    return true;
+  }
+  if (check_rlp.IsUniqueOn(matched_all_rcols, /*null_rejecting=*/false)) {
+    return true;
+  }
+  if (single_table_unique_preserved && !matched_eq_rnames.empty()) {
+    const auto& uks = memo.GetTableUniqueKeys();
+    if (const auto it = uks.find(rr[0]); it != uks.end()) {
+      for (const std::vector<std::string>& key_cols : it->second) {
+        if (!key_cols.empty() &&
+            rg::all_of(key_cols, [&](const std::string& kc) {
+              return rg::any_of(matched_eq_rnames, [&](const std::string& mc) {
+                return IdentifierEquals(kc, mc);
+              });
+            })) {
+          return true;
+        }
       }
     }
   }
@@ -8461,17 +9101,32 @@ const RuleSet& RuleSet::Default() {
             {LO::kIntersect, LO::kExcept});
     add("unique_semi_to_inner", SemiJoin(Any("left"), Any("right")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
-          if (e.operation != LO::kSemiJoin || e.children.size() != 2 ||
-              !e.predicate) {
+          if (e.operation != LO::kSemiJoin || e.join_type != 0 ||
+              e.mark_null_aware || !e.correlated_columns.empty() ||
+              e.demand_guard.has_value() || e.children.size() != 2 ||
+              !e.predicate || !*e.predicate ||
+              m.Get(g).tag.starts_with("idempotent_agg_semi:")) {
             return;
           }
-          const GroupId l = b.at("left"), r = b.at("right");
+          const GroupId l = m.FindGroup(b.at("left"));
+          GroupId r = m.FindGroup(b.at("right"));
+          m.EnsureLogicalProperties(r);
+          r = m.FindGroup(r);
           const StrVec lr = m.Get(l).relations;
           const StrVec rr = m.Get(r).relations;
           const StrVec grels = m.Get(g).relations;
-          if (lr.empty() || rr.size() != 1 || !RelsDisjoint(lr, rr) ||
-              UnionRels(lr, rr) != grels ||
-              !GroupPreservesSingleTableUniqueness(m, r, rr[0])) {
+          if (lr.empty() || rr.empty() || !RelsDisjoint(lr, rr) ||
+              UnionRels(lr, rr) != grels) {
+            return;
+          }
+          const bool single_table_unique_preserved =
+              rr.size() == 1 &&
+              GroupPreservesSingleTableUniqueness(m, r, rr[0]);
+          const LogicalProperties& rlp = m.Get(r).logical_properties;
+          const bool has_lp_uniqueness = rlp.max_1_row || rlp.is_empty ||
+                                         !rlp.candidate_keys.empty() ||
+                                         !rlp.nullable_candidate_keys.empty();
+          if (!single_table_unique_preserved && !has_lp_uniqueness) {
             return;
           }
           Schema ls = ResolveGroupSchema(m, l);
@@ -8512,7 +9167,8 @@ const RuleSet& RuleSet::Default() {
             }
           }
           if (ls.ColumnCount() == 0 ||
-              !HasUniqueRightKeyEquality(m, *e.predicate, lr, ls, rr[0])) {
+              !HasUniqueRightKeyEquality(m, r, *e.predicate, lr, ls, rr,
+                                         single_table_unique_preserved)) {
             return;
           }
           std::vector<NE> proj_tl;
@@ -8524,13 +9180,39 @@ const RuleSet& RuleSet::Default() {
             }
             proj_tl.emplace_back(cn);
           }
+          const LE join_expr =
+              MakeBin(LO::kJoin, l, r, e.predicate, {}, Schema{});
+          const GroupId canon_g = m.FindGroup(g);
+          GroupId jg = kInvalidGroup;
+          if (!m.Get(canon_g).branch_local && !m.Get(canon_g).sample_barrier &&
+              rule_detail::IsBaseInnerJoinGroup(m, l) &&
+              rule_detail::IsBaseInnerJoinGroup(m, r) &&
+              rule_detail::HasCanonicalStoredJoinPred(m, l, r, join_expr)) {
+            const GroupId cand = m.EnsureGroup(grels);
+            if (cand != kInvalidGroup) {
+              const GroupId ccand = m.FindGroup(cand);
+              const Group& cg = m.Get(ccand);
+              if (ccand != canon_g && ccand != l && ccand != r &&
+                  cg.tag.empty() && !cg.branch_local && !cg.sample_barrier &&
+                  cg.filter == nullptr &&
+                  (cg.expressions.empty() ||
+                   rule_detail::IsBaseInnerJoinGroup(m, ccand))) {
+                m.AddExpression(ccand, m.NewJoin(l, r));
+                const GroupId merged = m.FindGroup(ccand);
+                if (merged != m.FindGroup(canon_g) &&
+                    merged != m.FindGroup(l) && merged != m.FindGroup(r)) {
+                  jg = merged;
+                }
+              }
+            }
+          }
           const Bld bld{m, g};
-          const GroupId jg = bld.Derive(
-              grels,
-              "unique_semi_inner:" + GroupIdsTag({l, r}) +
-                  PredicateTag(e.predicate),
-              MakeBin(LO::kJoin, l, r, e.predicate, {}, Schema{}), {l, r},
-              /*inherit=*/true);
+          if (jg == kInvalidGroup) {
+            jg = bld.Derive(grels,
+                            "unique_semi_inner:" + GroupIdsTag({l, r}) +
+                                PredicateTag(e.predicate),
+                            join_expr, {l, r}, /*inherit=*/true);
+          }
           if (jg == kInvalidGroup) {
             return;
           }

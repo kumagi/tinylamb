@@ -3084,4 +3084,417 @@ TEST_F(FullScanIteratorTest,
   ASSERT_SUCCESS(writer.Abort());
 }
 
+TEST_F(FullScanIteratorTest, RuntimeFilterSelectivityOrderAndBypass) {
+  auto make_bypassed_int_rf = []() {
+    auto rf = MakeMinMaxRf(0, 10000);
+    rf->EnableDynamicBypass(/*sample_window=*/64,
+                            /*max_useful_pass_rate=*/0.5);
+    for (int i = 0; i < 128; ++i) {
+      EXPECT_FALSE(rf->Reject(1));
+    }
+    EXPECT_TRUE(rf->IsDynamicallyBypassed());
+    return rf;
+  };
+  auto make_observed_int_rf = [](const std::vector<int64_t>& keys,
+                                 int pass_count, int reject_count) {
+    auto rf = MakeExactRf(keys);
+    rf->EnableDynamicBypass(/*sample_window=*/10000,
+                            /*max_useful_pass_rate=*/0.99);
+    const int64_t hit = keys.front();
+    const int64_t miss = 999999;
+    for (int i = 0; i < pass_count; ++i) {
+      EXPECT_FALSE(rf->Reject(hit));
+    }
+    for (int i = 0; i < reject_count; ++i) {
+      EXPECT_TRUE(rf->Reject(miss));
+    }
+    return rf;
+  };
+  auto make_non_dense_rf = [](int64_t lo, int64_t hi) {
+    return MakeMinMaxRf(lo, hi);
+  };
+  auto make_bypassed_str_rf = [](const char* key) {
+    StringRuntimeFilterBuilder b(/*case_insensitive=*/false);
+    b.Observe(key);
+    auto rf = b.Build();
+    rf->EnableDynamicBypass(/*sample_window=*/64,
+                            /*max_useful_pass_rate=*/0.5);
+    for (int i = 0; i < 128; ++i) {
+      EXPECT_FALSE(rf->Reject(0));
+    }
+    EXPECT_TRUE(rf->IsDynamicallyBypassed());
+    return rf;
+  };
+
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema(
+        "R7aScanTbl",
+        {Column("id", ValueType::kInt64), Column("c0", ValueType::kInt64),
+         Column("c1", ValueType::kInt64), Column("c2", ValueType::kInt64),
+         Column("c3", ValueType::kInt64), Column("c4", ValueType::kInt64),
+         Column("c5", ValueType::kInt64), Column("all_null", ValueType::kInt64),
+         Column("s_bin", ValueType::kVarChar)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "R7aScanTbl"));
+    for (int64_t i = 0; i < 160; ++i) {
+      const Value c0 = (i % 10 == 0) ? Value() : Value(i % 8);
+      const Value c1 = (i % 12 == 0) ? Value() : Value(i % 6);
+      const Value s =
+          (i % 7 == 0) ? Value() : Value((i % 3 == 0) ? "Alpha" : "beta");
+      ASSERT_SUCCESS(
+          table
+              .Insert(setup.txn_,
+                      Row({Value(i), c0, c1, Value(i % 4), Value(i % 5),
+                           Value(i % 3), Value(i % 2), Value(), s}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  {
+    auto ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(ro, "R7aScanTbl"));
+    auto rf_bypassed = make_bypassed_int_rf();
+    auto rf_unobs_nondense = make_non_dense_rf(0, 1000);
+    auto rf_unobs_dense_a = MakeExactRf({0, 2, 4});
+    auto rf_unobs_dense_b = MakeExactRf({0, 1, 2});
+    auto rf_obs_high = make_observed_int_rf({0, 1, 2, 3, 4}, 90, 10);
+    auto rf_obs_low = make_observed_int_rf({0, 1, 2}, 10, 90);
+    auto rf_rej_all = MakeRejectAllRf();
+    ASSERT_TRUE(rf_unobs_dense_a->has_dense_bits());
+    ASSERT_TRUE(rf_unobs_dense_b->has_dense_bits());
+    ASSERT_FALSE(rf_unobs_nondense->has_dense_bits());
+
+    // 0-RF and 1-RF fast paths leave order count at 0.
+    FullScanIterator it_0(&table, &ro.txn_, std::nullopt, nullptr, 1);
+    EXPECT_EQ(it_0.extra_rf_order_.count, 0U);
+    EXPECT_EQ(it_0.varchar_rf_order_.count, 0U);
+    EXPECT_EQ(it_0.composite_rf_order_.count, 0U);
+    it_0.AddExtraRuntimeFilter(rf_obs_high.get(), 1, ValueType::kInt64);
+    EXPECT_EQ(it_0.extra_rf_order_.count, 0U);
+    EXPECT_EQ(it_0.varchar_rf_order_.count, 0U);
+    EXPECT_EQ(it_0.composite_rf_order_.count, 0U);
+
+    // Attach ordering: RejectsAll < obs low < obs high < unobs dense (orig idx)
+    // < unobs non-dense < bypassed.
+    FullScanIterator it_ord(&table, &ro.txn_, std::nullopt, nullptr, 0);
+    it_ord.AddExtraRuntimeFilter(rf_bypassed.get(), 1, ValueType::kInt64);
+    it_ord.AddExtraRuntimeFilter(rf_unobs_nondense.get(), 2, ValueType::kInt64);
+    it_ord.AddExtraRuntimeFilter(rf_unobs_dense_a.get(), 3, ValueType::kInt64);
+    it_ord.AddExtraRuntimeFilter(rf_unobs_dense_b.get(), 4, ValueType::kInt64);
+    it_ord.AddExtraRuntimeFilter(rf_obs_high.get(), 5, ValueType::kInt64);
+    it_ord.AddExtraRuntimeFilter(rf_obs_low.get(), 6, ValueType::kInt64);
+    ASSERT_EQ(it_ord.extra_rf_order_.count, 6U);
+    EXPECT_EQ((std::vector<uint8_t>(it_ord.extra_rf_order_.order.begin(),
+                                    it_ord.extra_rf_order_.order.begin() + 6)),
+              (std::vector<uint8_t>{5, 4, 2, 3, 1, 0}));
+
+    it_ord.AddExtraRuntimeFilter(rf_rej_all.get(), 7, ValueType::kInt64);
+    ASSERT_EQ(it_ord.extra_rf_order_.count, 7U);
+    EXPECT_EQ((std::vector<uint8_t>(it_ord.extra_rf_order_.order.begin(),
+                                    it_ord.extra_rf_order_.order.begin() + 7)),
+              (std::vector<uint8_t>{6, 5, 4, 2, 3, 1, 0}));
+    EXPECT_FALSE(it_ord.IsValid());
+
+    // Equal quantized pass-rate (tier 1) breaks ties by dense bit then orig
+    // idx.
+    auto rf_q_nd = make_non_dense_rf(0, 100);
+    rf_q_nd->EnableDynamicBypass(/*sample_window=*/10000,
+                                 /*max_useful_pass_rate=*/0.99);
+    for (int i = 0; i < 64; ++i) {
+      EXPECT_FALSE(rf_q_nd->Reject(1));
+    }
+    auto rf_q_d0 = make_observed_int_rf({1}, 64, 0);
+    auto rf_q_d1 = make_observed_int_rf({1}, 64, 0);
+    FullScanIterator it_tie(&table, &ro.txn_, std::nullopt, nullptr, 0);
+    it_tie.AddExtraRuntimeFilter(rf_q_nd.get(), 1, ValueType::kInt64);
+    it_tie.AddExtraRuntimeFilter(rf_q_d0.get(), 2, ValueType::kInt64);
+    it_tie.AddExtraRuntimeFilter(rf_q_d1.get(), 3, ValueType::kInt64);
+    ASSERT_EQ(it_tie.extra_rf_order_.count, 3U);
+    EXPECT_EQ((std::vector<uint8_t>(it_tie.extra_rf_order_.order.begin(),
+                                    it_tie.extra_rf_order_.order.begin() + 3)),
+              (std::vector<uint8_t>{1, 2, 0}));
+
+    // All-NULL block skip preserves RecordSampleRejectedBatch.
+    ASSERT_NE(BuildLSTableStore(ro.txn_, table), nullptr);
+    auto rf_null_sample = make_non_dense_rf(0, 1000);
+    rf_null_sample->EnableDynamicBypass(/*sample_window=*/64,
+                                        /*max_useful_pass_rate=*/0.80);
+    EXPECT_LT(rf_null_sample->ObservedPassRate(), 0.0);
+    TableScanOptions null_opts;
+    null_opts.projection = std::vector<slot_t>{0};
+    null_opts.key_column = 7;
+    null_opts.runtime_filter = rf_null_sample.get();
+    null_opts.runtime_filter_type = ValueType::kInt64;
+    Iterator null_it = table.BeginFullScan(ro.txn_, null_opts);
+    EXPECT_TRUE(DrainIntIds(&null_it, 64).empty());
+    EXPECT_DOUBLE_EQ(rf_null_sample->ObservedPassRate(), 0.0);
+    EXPECT_FALSE(rf_null_sample->IsDynamicallyBypassed());
+
+    // Periodic refresh every 16 FilterLSTableSlice calls reorders after
+    // ObservedPassRate()/IsDynamicallyBypassed() changes.
+    auto rf_flip_a = make_non_dense_rf(0, 1000);
+    auto rf_flip_b = make_non_dense_rf(0, 1000);
+    FullScanIterator it_ref(&table, &ro.txn_, std::nullopt, nullptr, 0);
+    it_ref.AddExtraRuntimeFilter(rf_flip_a.get(), 2, ValueType::kInt64);
+    it_ref.AddExtraRuntimeFilter(rf_flip_b.get(), 3, ValueType::kInt64);
+    ASSERT_NE(it_ref.lstable_store_, nullptr);
+    ASSERT_TRUE(it_ref.ResolveLSTableFilterColumns(0));
+    ASSERT_EQ(it_ref.extra_rf_order_.count, 2U);
+    EXPECT_EQ(it_ref.extra_rf_order_.order[0], 0U);
+    EXPECT_EQ(it_ref.extra_rf_order_.order[1], 1U);
+
+    // Flip rf_flip_a to bypassed (tier 3) and rf_flip_b to observed (tier 1).
+    rf_flip_a->EnableDynamicBypass(/*sample_window=*/64,
+                                   /*max_useful_pass_rate=*/0.5);
+    for (int i = 0; i < 128; ++i) {
+      EXPECT_FALSE(rf_flip_a->Reject(1));
+    }
+    ASSERT_TRUE(rf_flip_a->IsDynamicallyBypassed());
+    rf_flip_b->EnableDynamicBypass(/*sample_window=*/10000,
+                                   /*max_useful_pass_rate=*/0.99);
+    for (int i = 0; i < 64; ++i) {
+      EXPECT_FALSE(rf_flip_b->Reject(1));
+    }
+    std::vector<uint32_t> sel;
+    it_ref.extra_rf_order_.batches = 0;
+    for (int call = 0; call < 15; ++call) {
+      it_ref.FilterLSTableSlice(0, 4, &sel);
+      EXPECT_EQ(it_ref.extra_rf_order_.order[0], 0U);
+    }
+    it_ref.FilterLSTableSlice(0, 4, &sel);
+    EXPECT_EQ(it_ref.extra_rf_order_.order[0], 1U);
+    EXPECT_EQ(it_ref.extra_rf_order_.order[1], 0U);
+
+    // All-NULL slice in FilterLSTableSlice also calls
+    // RecordSampleRejectedBatch.
+    auto rf_slice_null = make_non_dense_rf(0, 1000);
+    FullScanIterator it_sn(&table, &ro.txn_, std::nullopt, nullptr, 1, nullptr,
+                           false, true, rf_slice_null.get(), ValueType::kInt64);
+    ASSERT_NE(it_sn.lstable_store_, nullptr);
+    ASSERT_TRUE(it_sn.ResolveLSTableFilterColumns(0));
+    rf_slice_null->EnableDynamicBypass(/*sample_window=*/64,
+                                       /*max_useful_pass_rate=*/0.80);
+    LSTableColumnBlock all_null_col = *it_sn.lstable_lazy_cols_[1];
+    all_null_col.has_null = true;
+    all_null_col.nulls.assign(80, 1U);
+    all_null_col.nulls_view = all_null_col.nulls;
+    it_sn.lstable_lazy_cols_[1] = &all_null_col;
+    it_sn.FilterLSTableSlice(0, 80, &sel);
+    EXPECT_TRUE(sel.empty());
+    EXPECT_DOUBLE_EQ(rf_slice_null->ObservedPassRate(), 0.0);
+    EXPECT_FALSE(rf_slice_null->IsDynamicallyBypassed());
+
+    // Bypassed int/varchar/composite RFs keep exact NULL semantics and leave
+    // ObservedPassRate() untouched.
+    const double int_pass_before = rf_bypassed->ObservedPassRate();
+    auto vf_bypassed = make_bypassed_str_rf("nomatch");
+    const double vf_pass_before = vf_bypassed->ObservedPassRate();
+    auto cf_bypassed = make_bypassed_str_rf("nomatch");
+    const double cf_pass_before = cf_bypassed->ObservedPassRate();
+    StringRuntimeFilterBuilder vf_sel_b(/*case_insensitive=*/false);
+    vf_sel_b.Observe("Alpha");
+    auto vf_sel = vf_sel_b.Build();
+    auto rf_sel = MakeExactRf({1, 3});
+
+    TableScanOptions bp_opts;
+    bp_opts.projection = std::vector<slot_t>{0};
+    bp_opts.key_column = 1;
+    bp_opts.runtime_filter = rf_bypassed.get();
+    bp_opts.runtime_filter_type = ValueType::kInt64;
+    Iterator bp_it = table.BeginFullScan(ro.txn_, bp_opts);
+    bp_it.AddExtraRuntimeFilter(rf_sel.get(), 2, ValueType::kInt64);
+    bp_it.AddVarcharRuntimeFilter(vf_bypassed.get(), 8);
+    bp_it.AddVarcharRuntimeFilter(vf_sel.get(), 8);
+    bp_it.AddCompositeRuntimeFilter(cf_bypassed.get(), {1, 2}, {false, false});
+    const std::vector<int64_t> got_ls = DrainIntIds(&bp_it, 32);
+
+    std::vector<int64_t> want;
+    for (int64_t i = 0; i < 160; ++i) {
+      const bool c0_ok = (i % 10 != 0);
+      const bool c1_ok = (i % 12 != 0) && ((i % 6 == 1) || (i % 6 == 3));
+      const bool s_ok = (i % 7 != 0) && (i % 3 == 0);
+      if (c0_ok && c1_ok && s_ok) {
+        want.push_back(i);
+      }
+    }
+    EXPECT_EQ(got_ls, want);
+    EXPECT_DOUBLE_EQ(rf_bypassed->ObservedPassRate(), int_pass_before);
+    EXPECT_DOUBLE_EQ(vf_bypassed->ObservedPassRate(), vf_pass_before);
+    EXPECT_DOUBLE_EQ(cf_bypassed->ObservedPassRate(), cf_pass_before);
+
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // Compact to TLCS stub and verify parity + bypassed RF preservation.
+  {
+    auto comp = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(comp, "R7aScanTbl"));
+    ASSERT_SUCCESS(comp.PreCommit());
+  }
+  {
+    auto ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(ro, "R7aScanTbl"));
+    auto rf_bypassed = make_bypassed_int_rf();
+    const double int_pass_before = rf_bypassed->ObservedPassRate();
+    auto vf_bypassed = make_bypassed_str_rf("nomatch");
+    const double vf_pass_before = vf_bypassed->ObservedPassRate();
+    auto cf_bypassed = make_bypassed_str_rf("nomatch");
+    const double cf_pass_before = cf_bypassed->ObservedPassRate();
+    StringRuntimeFilterBuilder vf_sel_b(/*case_insensitive=*/false);
+    vf_sel_b.Observe("Alpha");
+    auto vf_sel = vf_sel_b.Build();
+    auto rf_sel = MakeExactRf({1, 3});
+
+    TableScanOptions bp_opts;
+    bp_opts.projection = std::vector<slot_t>{0};
+    bp_opts.key_column = 1;
+    bp_opts.runtime_filter = rf_bypassed.get();
+    bp_opts.runtime_filter_type = ValueType::kInt64;
+    Iterator bp_it = table.BeginFullScan(ro.txn_, bp_opts);
+    bp_it.AddExtraRuntimeFilter(rf_sel.get(), 2, ValueType::kInt64);
+    bp_it.AddVarcharRuntimeFilter(vf_bypassed.get(), 8);
+    bp_it.AddVarcharRuntimeFilter(vf_sel.get(), 8);
+    bp_it.AddCompositeRuntimeFilter(cf_bypassed.get(), {1, 2}, {false, false});
+    const std::vector<int64_t> got_stub = DrainIntIds(&bp_it, 32);
+
+    std::vector<int64_t> want;
+    for (int64_t i = 0; i < 160; ++i) {
+      const bool c0_ok = (i % 10 != 0);
+      const bool c1_ok = (i % 12 != 0) && ((i % 6 == 1) || (i % 6 == 3));
+      const bool s_ok = (i % 7 != 0) && (i % 3 == 0);
+      if (c0_ok && c1_ok && s_ok) {
+        want.push_back(i);
+      }
+    }
+    EXPECT_EQ(got_stub, want);
+    EXPECT_DOUBLE_EQ(rf_bypassed->ObservedPassRate(), int_pass_before);
+    EXPECT_DOUBLE_EQ(vf_bypassed->ObservedPassRate(), vf_pass_before);
+    EXPECT_DOUBLE_EQ(cf_bypassed->ObservedPassRate(), cf_pass_before);
+
+    // RejectsAll fast-exit even alongside bypassed/selective RFs.
+    auto rf_rej = MakeRejectAllRf();
+    TableScanOptions rej_opts = bp_opts;
+    rej_opts.runtime_filter = rf_rej.get();
+    Iterator rej_it = table.BeginFullScan(ro.txn_, rej_opts);
+    rej_it.AddExtraRuntimeFilter(rf_bypassed.get(), 2, ValueType::kInt64);
+    EXPECT_TRUE(DrainIntIds(&rej_it, 32).empty());
+    EXPECT_DOUBLE_EQ(rf_bypassed->ObservedPassRate(), int_pass_before);
+
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // und:ci + NULL parity with bypassed RFs on LSTable (row-page scan does not
+  // enforce varchar RFs).
+  {
+    auto setup = db_->BeginContext();
+    Column ci_col("ci", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema schema(
+        "R7aCiRowTbl",
+        {Column("id", ValueType::kInt64), Column("k0", ValueType::kInt64),
+         Column("k1", ValueType::kInt64), std::move(ci_col)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "R7aCiRowTbl"));
+    for (int64_t i = 0; i < 64; ++i) {
+      const Value sv =
+          (i % 8 == 0) ? Value() : Value((i % 2 == 0) ? "AlPhA" : "beta");
+      ASSERT_SUCCESS(table
+                         .Insert(setup.txn_, Row({Value(i), Value(i % 5),
+                                                  Value(i % 3), sv}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  {
+    auto ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(ro, "R7aCiRowTbl"));
+    auto rf_bypassed = make_bypassed_int_rf();
+    const double int_pass_before = rf_bypassed->ObservedPassRate();
+    auto rf_sel = MakeExactRf({1});
+    StringRuntimeFilterBuilder ci_b(/*case_insensitive=*/true);
+    ci_b.Observe("alpha");
+    auto vf_ci = ci_b.Build();
+    TableScanOptions opts;
+    opts.projection = std::vector<slot_t>{0};
+    opts.key_column = 1;
+    opts.runtime_filter = rf_bypassed.get();
+    opts.runtime_filter_type = ValueType::kInt64;
+    Iterator row_it = table.BeginFullScan(ro.txn_, opts);
+    row_it.AddExtraRuntimeFilter(rf_sel.get(), 2, ValueType::kInt64);
+    const std::vector<int64_t> got_row = DrainIntIds(&row_it, 16);
+    std::vector<int64_t> want_row;
+    for (int64_t i = 0; i < 64; ++i) {
+      if (i % 3 == 1) {
+        want_row.push_back(i);
+      }
+    }
+    EXPECT_EQ(got_row, want_row);
+    EXPECT_DOUBLE_EQ(rf_bypassed->ObservedPassRate(), int_pass_before);
+
+    ASSERT_NE(BuildLSTableStore(ro.txn_, table), nullptr);
+    Iterator it = table.BeginFullScan(ro.txn_, opts);
+    it.AddExtraRuntimeFilter(rf_sel.get(), 2, ValueType::kInt64);
+    it.AddVarcharRuntimeFilter(vf_ci.get(), 3);
+    const std::vector<int64_t> got = DrainIntIds(&it, 16);
+
+    std::vector<int64_t> want;
+    for (int64_t i = 0; i < 64; ++i) {
+      if ((i % 3 == 1) && (i % 8 != 0) && (i % 2 == 0)) {
+        want.push_back(i);
+      }
+    }
+    EXPECT_EQ(got, want);
+    EXPECT_DOUBLE_EQ(rf_bypassed->ObservedPassRate(), int_pass_before);
+
+    ASSERT_SUCCESS(ro.Abort());
+  }
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema("R7aFastIntTbl", {Column("id", ValueType::kInt64),
+                                          Column("k0", ValueType::kInt64),
+                                          Column("k1", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "R7aFastIntTbl"));
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(setup.txn_, Row({Value(i), Value(i % 7), Value(i % 4)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  {
+    auto ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(ro, "R7aFastIntTbl"));
+    auto rf_bypassed = make_bypassed_int_rf();
+    const double int_pass_before = rf_bypassed->ObservedPassRate();
+    auto rf_sel = MakeExactRf({2});
+    auto rf_rej = MakeRejectAllRf();
+    TableScanOptions opts;
+    opts.projection = std::vector<slot_t>{0};
+    opts.key_column = 1;
+    opts.runtime_filter = rf_bypassed.get();
+    opts.runtime_filter_type = ValueType::kInt64;
+    Iterator it = table.BeginFullScan(ro.txn_, opts);
+    it.AddExtraRuntimeFilter(rf_sel.get(), 2, ValueType::kInt64);
+    const std::vector<int64_t> got = DrainIntIds(&it, 16);
+
+    std::vector<int64_t> want;
+    for (int64_t i = 0; i < 64; ++i) {
+      if (i % 4 == 2) {
+        want.push_back(i);
+      }
+    }
+    EXPECT_EQ(got, want);
+    EXPECT_DOUBLE_EQ(rf_bypassed->ObservedPassRate(), int_pass_before);
+
+    Iterator rej_it = table.BeginFullScan(ro.txn_, opts);
+    rej_it.AddExtraRuntimeFilter(rf_rej.get(), 2, ValueType::kInt64);
+    EXPECT_TRUE(DrainIntIds(&rej_it, 16).empty());
+    EXPECT_DOUBLE_EQ(rf_bypassed->ObservedPassRate(), int_pass_before);
+    ASSERT_SUCCESS(ro.Abort());
+  }
+}
+
 }  // namespace tinylamb

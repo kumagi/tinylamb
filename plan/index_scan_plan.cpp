@@ -142,26 +142,33 @@ bool OrderMatches(const Cols& prov, bool sasc, const Exprs& exprs,
 }
 
 double PrefixFreq(const TableStatistics& st, const Index& idx, const Vals& k) {
-  if (st.Rows() == 0 || k.empty()) {
+  const size_t live_sz = st.LiveRows();
+  if (live_sz == 0 || k.empty()) {
     return 0.0;
   }
-  double rows = ToD(st.Rows());
-  for (size_t i = 0; i < std::min(k.size(), idx.sc_.key_.size()); ++i) {
+  const double live = ToD(live_sz);
+  const size_t n = std::min(k.size(), idx.sc_.key_.size());
+  if (st.Rows() == 0) {
+    return std::min(live, std::max(1.0, live * std::pow(0.1, ToD(n))));
+  }
+  double rows = live;
+  for (size_t i = 0; i < n; ++i) {
     const slot_t s = idx.sc_.key_[i];
     if (s >= st.Columns() || k[i].IsNull() ||
         st.Column(s).NonNullCount() == 0) {
       return 0.0;
     }
     const auto& c = st.Column(s);
+    // Keep `NonNullCount()` (measured against `st.Rows()`) as denominator.
     rows *= std::clamp(c.EstimateEqual(k[i]) / ToD(c.NonNullCount()), 0.0, 1.0);
   }
-  return std::min(rows, ToD(st.Rows()));
+  return std::min(rows, live);
 }
 
 size_t PointUnionRows(const TableStatistics& st, const Index& idx,
                       const std::vector<KeyRange>& rs) {
-  if (st.Rows() == 0 || rs.empty() || AllUniquePts(idx, rs)) {
-    return (st.Rows() == 0 || rs.empty()) ? 0 : rs.size();
+  if (st.LiveRows() == 0 || rs.empty() || AllUniquePts(idx, rs)) {
+    return (st.LiveRows() == 0 || rs.empty()) ? 0 : rs.size();
   }
   double rows = 0.0;
   for (const auto& r : rs) {
@@ -347,6 +354,24 @@ TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
       const size_t rows = res.Rows();
       const bool measured = res.IsMeasured();
       res.Assign(rows, std::move(cols), /*layout_generation=*/0, measured);
+    }
+  }
+  if (src.LiveRows() != src.Rows()) {
+    const size_t live = src.LiveRows();
+    if (src.Rows() > 0) {
+      // `TransformBy` uses `EstimateCount` (no OOR extrapolation), so scaling
+      // proportionally from `Rows()` to `LiveRows()` avoids double-scaling.
+      size_t target = 0;
+      if (res.Rows() > 0 && live > 0) {
+        const double scaled = ToD(res.Rows()) * (ToD(live) / ToD(src.Rows()));
+        target = (!std::isfinite(scaled) || scaled >= ToD(live))
+                     ? live
+                     : std::max<size_t>(1, ToSz(std::round(scaled)));
+      }
+      res = res.ScaleCardinality(target, /*is_subset=*/target <= res.Rows());
+    } else if (live > 0) {
+      const size_t target = std::max<size_t>(1, (live + 2) / 3);
+      res = res.ScaleCardinality(target, /*is_subset=*/false);
     }
   }
   return res;
@@ -662,25 +687,30 @@ IndexScanPlan::IndexScanPlan(const Table& table, const Index& index,
       stats_(skip_prefix_cols > 0
                  ? ts.ScaleCardinality(
                        [&]() -> size_t {
+                         const size_t live = ts.LiveRows();
                          if (skip_prefix_cols >= index.sc_.key_.size() ||
                              (begin_key.empty() && end_key.empty())) {
-                           return ts.Rows();
+                           return live;
                          }
                          const slot_t s = index.sc_.key_[skip_prefix_cols];
                          const Value lo =
                              begin_key.empty() ? Value() : begin_key.front();
                          const Value hi =
                              end_key.empty() ? Value() : end_key.front();
-                         if (ts.Rows() == 0 || ToSz(s) >= ts.Columns() ||
+                         if (live == 0 || ts.Rows() == 0 ||
+                             ToSz(s) >= ts.Columns() ||
                              ts.Column(s).Unmeasured()) {
-                           return ts.Rows();
+                           return live;
                          }
-                         const double est =
+                         double est =
                              ts.EstimateCount(static_cast<int>(s), lo, hi);
                          if (!std::isfinite(est) || est < 0.0) {
-                           return ts.Rows();
+                           return live;
                          }
-                         return std::min(ts.Rows(), ToSz(std::ceil(est)));
+                         if (live != ts.Rows()) {
+                           est *= ToD(live) / ToD(ts.Rows());
+                         }
+                         return std::min(live, ToSz(std::ceil(est)));
                        }(),
                        /*is_subset=*/true)
                  : (begin_key.empty() && end_key.empty()
@@ -718,15 +748,15 @@ size_t IndexScanPlan::EmitRowCount() const {
   if (!point_ranges_.empty()) {
     return (begin_key_.empty() && AllUniquePts(index_, point_ranges_))
                ? point_ranges_.size()
-               : stats_.Rows();
+               : stats_.LiveRows();
   }
   if (skip_prefix_cols_ > 0) {
-    return stats_.Rows();
+    return stats_.LiveRows();
   }
   return (index_.IsUnique() && begin_key_ == end_key_ &&
           begin_key_.size() == index_.sc_.key_.size())
              ? 1
-             : stats_.Rows();
+             : stats_.LiveRows();
 }
 
 bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {

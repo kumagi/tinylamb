@@ -119,24 +119,59 @@ llvm::CmpInst::Predicate ToFCmpPred(SsaCmpPred p) noexcept {
 }
 
 void AttachLoopMetadata(IrUnit& u, llvm::Instruction* latch_br,
-                        bool disable_vec_unroll, uint32_t trip_hint) {
-  if (latch_br == nullptr || (!disable_vec_unroll && trip_hint == 0U)) return;
+                        SsaLoopRole role, bool disable_vec_unroll,
+                        uint32_t trip_hint, uint64_t const_trip_count = 0U,
+                        bool l25_amac_loop = false,
+                        bool l25_mbuf_loop = false) {
+  if (latch_br == nullptr) return;
+  const bool emit_unroll_disable =
+      disable_vec_unroll &&
+      (role == SsaLoopRole::kDefault || role == SsaLoopRole::kAmacRing);
+  const bool emit_unroll_full = role == SsaLoopRole::kTinyConstTrip &&
+                                const_trip_count > 0U && const_trip_count <= 8U;
+  const bool emit_unroll_count =
+      (role == SsaLoopRole::kTinyConstTrip && !emit_unroll_full) ||
+      role == SsaLoopRole::kReduction;
+  if (!disable_vec_unroll && !emit_unroll_disable && !emit_unroll_full &&
+      !emit_unroll_count && trip_hint == 0U && !l25_amac_loop &&
+      !l25_mbuf_loop) {
+    return;
+  }
   auto& ctx = *u.ctx;
-  llvm::SmallVector<llvm::Metadata*, 5> items;
+  llvm::SmallVector<llvm::Metadata*, 8> items;
   items.push_back(nullptr);
   if (disable_vec_unroll) {
     items.push_back(llvm::MDNode::get(
         ctx,
         {llvm::MDString::get(ctx, "llvm.loop.vectorize.enable"),
          llvm::ConstantAsMetadata::get(llvm::ConstantInt::getFalse(ctx))}));
+  }
+  if (emit_unroll_disable) {
     items.push_back(llvm::MDNode::get(
         ctx, {llvm::MDString::get(ctx, "llvm.loop.unroll.disable")}));
+  } else if (emit_unroll_full) {
+    items.push_back(llvm::MDNode::get(
+        ctx, {llvm::MDString::get(ctx, "llvm.loop.unroll.full")}));
+  } else if (emit_unroll_count) {
+    const uint32_t factor = role == SsaLoopRole::kTinyConstTrip ? 4U : 2U;
+    items.push_back(llvm::MDNode::get(
+        ctx, {llvm::MDString::get(ctx, "llvm.loop.unroll.count"),
+              llvm::ConstantAsMetadata::get(
+                  llvm::ConstantInt::get(u.i32, factor))}));
   }
   if (trip_hint > 0U) {
     items.push_back(llvm::MDNode::get(
         ctx, {llvm::MDString::get(ctx, "llvm.loop.estimated_trip_count"),
               llvm::ConstantAsMetadata::get(
                   llvm::ConstantInt::get(u.i32, trip_hint))}));
+  }
+  if (l25_amac_loop) {
+    items.push_back(llvm::MDNode::get(
+        ctx, {llvm::MDString::get(ctx, "tinylamb.l25.amac")}));
+  }
+  if (l25_mbuf_loop) {
+    items.push_back(llvm::MDNode::get(
+        ctx, {llvm::MDString::get(ctx, "tinylamb.l25.mbuf")}));
   }
   auto* loop_id = llvm::MDNode::getDistinct(ctx, items);
   loop_id->replaceOperandWith(0, loop_id);
@@ -175,7 +210,23 @@ class LambSsaEmitter {
     for (const SsaConstTable& ct : prog.const_tables) {
       llvm::Constant* init = nullptr;
       uint32_t align = 4U;
-      if (!ct.bytes.empty()) {
+      if (ct.slice_target != UINT32_MAX) {
+        static_assert(sizeof(StringSlice) == 16 &&
+                      offsetof(StringSlice, length) == 0 &&
+                      offsetof(StringSlice, prefix) == 4 &&
+                      offsetof(StringSlice, tail) == 8);
+        if (ct.slice_target >= const_table_gvs.size() ||
+            ct.bytes.size() != 4U) {
+          return nullptr;
+        }
+        llvm::Constant* ptr_expr = llvm::ConstantExpr::getInBoundsGetElementPtr(
+            u.b.getInt8Ty(), const_table_gvs[ct.slice_target],
+            u.I64(ct.slice_offset));
+        llvm::Constant* pfx_c = llvm::ConstantDataArray::get(*u.ctx, ct.bytes);
+        init = llvm::ConstantStruct::getAnon(
+            *u.ctx, {u.I32(ct.slice_len), pfx_c, ptr_expr});
+        align = 8U;
+      } else if (!ct.bytes.empty()) {
         init = llvm::ConstantDataArray::get(*u.ctx, ct.bytes);
         align = 8U;
       } else if (!ct.doubles.empty()) {
@@ -231,7 +282,10 @@ class LambSsaEmitter {
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::WillReturn);
     if (prog.no_inline) fn->addFnAttr(llvm::Attribute::NoInline);
-    if (prog.cold) fn->addFnAttr(llvm::Attribute::Cold);
+    if (prog.cold) {
+      fn->addFnAttr(llvm::Attribute::Cold);
+      fn->addFnAttr(llvm::Attribute::NoInline);
+    }
 #if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
     if (prog.preserve_most && tier != JitCompileTier::kTierD) {
       fn->setCallingConv(llvm::CallingConv::PreserveMost);
@@ -385,6 +439,91 @@ class LambSsaEmitter {
     jit_detail::TagAlias(inst, it->second.scope, it->second.noalias);
   }
 
+  bool IsImmutableReadonlyLoad(SsaValueId ptr_id, uint8_t flags) const {
+    if (tier == JitCompileTier::kTierD || (flags & 1U) != 0U) return false;
+    const uint8_t alias_id = prog.insts[ptr_id].type.alias_set;
+    if (alias_id == 0U) return false;
+    const auto* dom = prog.FindAliasDomain(alias_id);
+    // Only emit `!invariant.load` when backing memory is explicitly marked
+    // lifetime-immutable; generic `dom->readonly` buffers may be re-bound or
+    // mutated between batch invocations (M3/M13). Immutable `const_tables`
+    // globals are already marked `constant` in LLVM IR.
+    return dom != nullptr && dom->readonly && dom->immutable_lifetime;
+  }
+
+  void TagInvariantLoad(llvm::LoadInst* ld, SsaValueId ptr_id,
+                        uint8_t flags) const {
+    if (IsImmutableReadonlyLoad(ptr_id, flags)) {
+      ld->setMetadata(llvm::LLVMContext::MD_invariant_load,
+                      llvm::MDNode::get(*u.ctx, {}));
+    }
+  }
+
+  SsaBranchHint EffectiveBranchHint(const SsaRegion& reg) const {
+    if (reg.branch_hint != SsaBranchHint::kNone) return reg.branch_hint;
+    if (reg.kind == SsaRegionKind::kIf &&
+        reg.else_region == kInvalidSsaRegion) {
+      for (const SsaInstId iid : reg.insts) {
+        const SsaOp op = prog.insts[iid].op;
+        if (op == SsaOp::kCallCold || op == SsaOp::kErrorBarrier) {
+          return SsaBranchHint::kUnlikely;
+        }
+      }
+    }
+    return SsaBranchHint::kNone;
+  }
+
+  std::pair<SsaLoopRole, uint64_t> ClassifyLoopRole(const SsaRegion& reg,
+                                                    uint64_t step_val) const {
+    uint64_t const_trips = 0U;
+    if (reg.loop_begin != kInvalidSsaValue &&
+        reg.loop_end != kInvalidSsaValue && step_val > 0U) {
+      const SsaInst& lb = prog.insts[reg.loop_begin];
+      const SsaInst& le = prog.insts[reg.loop_end];
+      if (lb.op == SsaOp::kConstInt && le.op == SsaOp::kConstInt) {
+        const uint64_t ubeg = static_cast<uint64_t>(lb.imm);
+        const uint64_t uend = static_cast<uint64_t>(le.imm);
+        if (uend > ubeg) {
+          const uint64_t span = uend - ubeg;
+          const_trips = ((span - 1U) / step_val) + 1U;
+        }
+      }
+    }
+    if (reg.loop_role != SsaLoopRole::kDefault) {
+      return {reg.loop_role, const_trips};
+    }
+    if (reg.kind == SsaRegionKind::kLoopStateMachine) {
+      return {SsaLoopRole::kAmacRing, const_trips};
+    }
+    if (reg.kind != SsaRegionKind::kLoopTile && const_trips >= 1U &&
+        const_trips <= 16U && reg.insts.size() <= 24U) {
+      return {SsaLoopRole::kTinyConstTrip, const_trips};
+    }
+    if (reg.kind != SsaRegionKind::kLoopTile && !reg.carried_inits.empty() &&
+        reg.insts.size() <= 24U) {
+      bool saw_reduction = false;
+      bool disqual = false;
+      for (const SsaInstId iid : reg.insts) {
+        const SsaOp op = prog.insts[iid].op;
+        if (op == SsaOp::kRegion || op == SsaOp::kCallCold ||
+            op == SsaOp::kStore || op == SsaOp::kStoreAt ||
+            op == SsaOp::kMaskedStore || op == SsaOp::kCompressStore) {
+          disqual = true;
+          break;
+        }
+        if (op == SsaOp::kAdd || op == SsaOp::kFAdd || op == SsaOp::kOr ||
+            op == SsaOp::kAnd || op == SsaOp::kXor ||
+            op == SsaOp::kExactF64WinStep) {
+          saw_reduction = true;
+        }
+      }
+      if (!disqual && saw_reduction) {
+        return {SsaLoopRole::kReduction, const_trips};
+      }
+    }
+    return {SsaLoopRole::kDefault, const_trips};
+  }
+
   llvm::MDNode* BranchWeightsFor(SsaBranchHint hint) const {
     if (tier == JitCompileTier::kTierD) return nullptr;
     if (hint == SsaBranchHint::kLikely) return u.LikelyWeights();
@@ -470,6 +609,7 @@ class LambSsaEmitter {
               llvm::Align(std::max<uint32_t>(inst.type.ElemBytes(), 1U)));
           if ((inst.flags & 1U) != 0U) ld->setVolatile(true);
           TagMemOp(ld, prog.insts[desc_id].type.alias_set);
+          TagInvariantLoad(ld, desc_id, inst.flags);
           vals[id] = ld;
           break;
         }
@@ -496,6 +636,7 @@ class LambSsaEmitter {
           auto* ld = u.b.CreateAlignedLoad(lty, V(ptr_id), llvm::Align(align));
           if ((inst.flags & 1U) != 0U) ld->setVolatile(true);
           TagMemOp(ld, prog.insts[ptr_id].type.alias_set);
+          TagInvariantLoad(ld, ptr_id, inst.flags);
           vals[id] = ld;
           break;
         }
@@ -515,6 +656,7 @@ class LambSsaEmitter {
             SetNoFpClassNanInfMetadata(ld);
           }
           TagMemOp(ld, prog.insts[base_id].type.alias_set);
+          TagInvariantLoad(ld, base_id, inst.flags);
           vals[id] = ld;
           break;
         }
@@ -1445,6 +1587,11 @@ class LambSsaEmitter {
           auto* call = u.b.CreateCall(callee, args);
           if (inst.op == SsaOp::kCallCold) {
             call->addFnAttr(llvm::Attribute::Cold);
+            call->addFnAttr(llvm::Attribute::NoInline);
+            if (!spec.is_bc && callee->isDeclaration()) {
+              callee->addFnAttr(llvm::Attribute::Cold);
+              callee->addFnAttr(llvm::Attribute::NoInline);
+            }
           }
           if (tier != JitCompileTier::kTierD) {
             if (spec.noalias_in_and_out) {
@@ -1539,7 +1686,7 @@ class LambSsaEmitter {
                      : nullptr;
         auto* merge_bb = u.BB(fn, has_else ? reg.tag + ".m" : reg.tag + ".d");
         CBr(u, cond, then_bb, else_bb ? else_bb : merge_bb,
-            BranchWeightsFor(reg.branch_hint));
+            BranchWeightsFor(EffectiveBranchHint(reg)));
 
         SetIP(u, then_bb);
         const auto then_vals = EmitRegionBody(rid, nullptr, {}, outer_break);
@@ -1647,8 +1794,10 @@ class LambSsaEmitter {
             state_phis[k]->addIncoming(next_vals[k], latch_bb);
           }
           auto* br = u.b.CreateBr(hdr_bb);
-          AttachLoopMetadata(u, br, reg.disable_vec_unroll || reg.lanes > 1U,
-                             reg.trip_hint);
+          const auto [role, const_trips] = ClassifyLoopRole(reg, step_val);
+          AttachLoopMetadata(
+              u, br, role, reg.disable_vec_unroll || reg.lanes > 1U,
+              reg.trip_hint, const_trips, reg.l25_amac_loop, reg.l25_mbuf_loop);
         }
         SetIP(u, exit_bb);
         return exit_vals;
@@ -1689,13 +1838,41 @@ class LambSsaEmitter {
             state_phis[k]->addIncoming(next_vals[k], latch_bb);
           }
           auto* br = u.b.CreateBr(hdr_bb);
-          AttachLoopMetadata(u, br, reg.disable_vec_unroll, reg.trip_hint);
+          AttachLoopMetadata(u, br, reg.loop_role, reg.disable_vec_unroll,
+                             reg.trip_hint, /*const_trip_count=*/0U,
+                             reg.l25_amac_loop, reg.l25_mbuf_loop);
         }
         SetIP(u, exit_bb);
         return exit_vals;
       }
 
       case SsaRegionKind::kLoopStateMachine: {
+        llvm::Value* begin = V(reg.loop_begin);
+        llvm::Value* end = V(reg.loop_end);
+        if (reg.pre_lowered_ring) {
+          auto* pre_bb = u.b.GetInsertBlock();
+          auto* non_empty_bb = u.BB(fn, reg.tag + ".am.go");
+          auto* exit_bb = u.BB(fn, reg.tag + ".am.x");
+          CBr(u, u.Ult(begin, end), non_empty_bb, exit_bb, u.LikelyWeights());
+          SetIP(u, non_empty_bb);
+          const auto body_outs = EmitRegionBody(rid, nullptr, inits, nullptr);
+          auto* go_end = u.b.GetInsertBlock();
+          const bool go_falls = !HasTerminator(go_end);
+          if (go_falls) Br(u, exit_bb);
+          SetIP(u, exit_bb);
+          std::vector<llvm::Value*> exit_vals;
+          exit_vals.reserve(inits.size());
+          for (size_t k = 0; k < inits.size(); ++k) {
+            if (go_falls && k < body_outs.size()) {
+              exit_vals.push_back(u.Phi2(inits[k]->getType(), body_outs[k],
+                                         go_end, inits[k], pre_bb,
+                                         reg.tag + ".am.out"));
+            } else {
+              exit_vals.push_back(inits[k]);
+            }
+          }
+          return exit_vals;
+        }
         // A5-1: 3-phase software-pipelined AMAC loop over `[begin, end)` with
         // `D = ring_size` lookahead between consecutive stages:
         //   0. Guard `begin < end` (zero work on empty ranges).
@@ -1705,8 +1882,6 @@ class LambSsaEmitter {
         //      bounds checks, fully hiding L3/DRAM prefetch latency.
         //   3. Epilogue `[end, end + L)`: guarded stages K-1..1 draining all
         //      remaining in-flight rows.
-        llvm::Value* begin = V(reg.loop_begin);
-        llvm::Value* end = V(reg.loop_end);
         const uint64_t K = reg.sub_stages.size();
         const uint64_t D = std::max<uint8_t>(reg.amac_ring_size, 4U);
         const uint64_t L = (K - 1U) * D;
@@ -1805,8 +1980,11 @@ class LambSsaEmitter {
             st_phis[k]->addIncoming(cur[k], latch);
           }
           auto* br = u.b.CreateBr(p_hdr);
-          AttachLoopMetadata(u, br, /*disable_vec_unroll=*/true,
-                             branchless_steady ? reg.trip_hint : 0U);
+          AttachLoopMetadata(u, br, SsaLoopRole::kAmacRing,
+                             /*disable_vec_unroll=*/true,
+                             branchless_steady ? reg.trip_hint : 0U,
+                             /*const_trip_count=*/0U, reg.l25_amac_loop,
+                             reg.l25_mbuf_loop);
           SetIP(u, p_done);
           return std::vector<llvm::Value*>(st_phis.begin(), st_phis.end());
         };
@@ -1894,6 +2072,16 @@ std::shared_ptr<const jit_detail::CompiledModuleHandle> CompileLambSsaProgram(
     std::string_view dump_tag, const LambSsaOptOptions& opt) {
   LambSsaProgram prog = input_prog;
   LambSsaOptOptions eff_opt = opt;
+  if (tier == jit_detail::JitCompileTier::kTierD) {
+    // Keep diagnostic Tier D free of lattice/range folding (matching jit.cpp's
+    // skip of LowerLambScalarForExec on kTierD) so it remains an unoptimized
+    // reference oracle.
+    eff_opt.enable_lattice_fold = false;
+  }
+  if (prog.fn_name.starts_with("tinylamb_scalar_stage") ||
+      dump_tag.starts_with("tinylamb_scalar_stage")) {
+    eff_opt.allow_stack_scratch = false;
+  }
   if (eff_opt.target_vec_lanes_64 <= 1U) {
     if (const auto feats = jit_detail::TryGetHostTargetFeaturesLE()) {
       eff_opt.target_vec_lanes_64 =
@@ -1912,8 +2100,21 @@ std::shared_ptr<const jit_detail::CompiledModuleHandle> CompileLambSsaProgram(
   const auto shape = prog.is_explicit_simd
                          ? jit_detail::JitPipelineShape::kExplicitVec
                          : jit_detail::JitPipelineShape::kScalar;
-  return u.Compile(dump_tag.empty() ? std::string_view(prog.fn_name) : dump_tag,
-                   tier, shape);
+  auto handle =
+      u.Compile(dump_tag.empty() ? std::string_view(prog.fn_name) : dump_tag,
+                tier, shape);
+  if (handle != nullptr) {
+    const auto& st = opt_res.Value();
+    jit_detail::JitLambSsaStats ls;
+    ls.amac_loops_lowered = st.amac_loops_lowered;
+    ls.micro_buffers_inserted = st.micro_buffers_inserted;
+    ls.double_range_proven += st.double_range_proven;
+    ls.loop_unswitch = st.loop_unswitch;
+    ls.dead_regions_removed = st.dead_regions_removed;
+    ls.m13_licm_hoisted = st.m13_licm_hoisted;
+    jit_detail::RecordLambSsaStats(handle, ls);
+  }
+  return handle;
 }
 #endif  // TINYLAMB_HAS_LLVM
 

@@ -1399,6 +1399,188 @@ void MaybeReorderAdaptiveClusters(AdaptiveClusterState::Entry* entries,
   }
 }
 
+struct RuntimeFilterOrderKey {
+  uint8_t tier{4};
+  uint32_t pass_rate_micros{0};
+  uint8_t non_dense{1};
+  uint8_t orig_idx{0};
+  bool operator<(const RuntimeFilterOrderKey& o) const noexcept {
+    if (tier != o.tier) return tier < o.tier;
+    if (pass_rate_micros != o.pass_rate_micros) {
+      return pass_rate_micros < o.pass_rate_micros;
+    }
+    if (non_dense != o.non_dense) return non_dense < o.non_dense;
+    return orig_idx < o.orig_idx;
+  }
+};
+
+// Strict weak ordering over immutable snapshot keys (safe under concurrent
+// ObservedPassRate()/IsDynamicallyBypassed() updates from scan workers).
+[[nodiscard]] RuntimeFilterOrderKey ComputeRuntimeFilterOrderKey(
+    const RuntimeFilterGroup* grp, size_t orig_idx) noexcept {
+  RuntimeFilterOrderKey key;
+  key.orig_idx = static_cast<uint8_t>(orig_idx);
+  if (grp == nullptr) {
+    key.tier = 4;
+    return key;
+  }
+  if (grp->RejectsAll()) {
+    key.tier = 0;
+    return key;
+  }
+  if (grp->IsDynamicallyBypassed()) {
+    key.tier = 3;
+    return key;
+  }
+  key.non_dense = grp->has_dense_bits() ? 0U : 1U;
+  const double rate = grp->ObservedPassRate();
+  if (rate >= 0.0) {
+    key.tier = 1;
+    const double clamped = std::clamp(rate, 0.0, 1.0);
+    key.pass_rate_micros = static_cast<uint32_t>(std::llround(clamped * 1e6));
+  } else {
+    key.tier = 2;
+  }
+  return key;
+}
+
+template <size_t MaxN, typename FilterVec>
+void ComputeRuntimeFilterOrder(const FilterVec& filters,
+                               std::array<uint8_t, MaxN>* out_order) noexcept {
+  const size_t n = std::min(filters.size(), MaxN);
+  std::array<RuntimeFilterOrderKey, MaxN> keys{};
+  for (size_t i = 0; i < n; ++i) {
+    keys[i] = ComputeRuntimeFilterOrderKey(filters[i].group.get(), i);
+    (*out_order)[i] = static_cast<uint8_t>(i);
+  }
+  for (size_t i = 1; i < n; ++i) {
+    const uint8_t cur_idx = (*out_order)[i];
+    const RuntimeFilterOrderKey cur_key = keys[cur_idx];
+    size_t j = i;
+    while (j > 0 && cur_key < keys[(*out_order)[j - 1]]) {
+      (*out_order)[j] = (*out_order)[j - 1];
+      --j;
+    }
+    (*out_order)[j] = cur_idx;
+  }
+}
+
+template <size_t MaxN, typename FilterVec>
+void SortRuntimeFiltersBySelectivity(FilterVec* filters) {
+  const size_t n = filters->size();
+  if (n < 2U || n > MaxN) {
+    return;
+  }
+  std::array<uint8_t, MaxN> order{};
+  ComputeRuntimeFilterOrder<MaxN>(*filters, &order);
+  bool identity = true;
+  for (size_t i = 0; i < n; ++i) {
+    if (order[i] != i) {
+      identity = false;
+      break;
+    }
+  }
+  if (identity) {
+    return;
+  }
+  FilterVec reordered;
+  reordered.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    reordered.push_back(std::move((*filters)[order[i]]));
+  }
+  *filters = std::move(reordered);
+}
+
+template <size_t MaxN, typename FilterVec>
+[[nodiscard]] std::span<const uint8_t> RefreshWorkerRfOrder(
+    const FilterVec& filters, std::array<uint8_t, MaxN>* order,
+    size_t* order_count, uint64_t* order_batches,
+    PipelineContext* ctx) noexcept {
+  const size_t n = filters.size();
+  if (n < 2U || n > MaxN) {
+    return {};
+  }
+  const bool init = (*order_count != n);
+  const bool reeval =
+      init ||
+      ((++(*order_batches) % AdaptiveClusterState::kReevalStride) == 0U);
+  if (reeval) {
+    std::array<uint8_t, MaxN> before{};
+    if (!init) {
+      before = *order;
+    }
+    ComputeRuntimeFilterOrder<MaxN>(filters, order);
+    *order_count = n;
+    if (init) {
+      *order_batches = 0;
+    } else if (ctx != nullptr && !std::equal(before.begin(), before.begin() + n,
+                                             order->begin())) {
+      ctx->s10_adaptive_reorders.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  return std::span<const uint8_t>(order->data(), n);
+}
+
+template <typename RuntimeFilters>
+void MaybeReorderAdaptiveRfEntries(const RuntimeFilters& runtime_filters,
+                                   AdaptiveClusterState::Entry* entries,
+                                   size_t count,
+                                   PipelineContext* ctx) noexcept {
+  if (count < 2U || count > AdaptiveClusterState::kMaxRf) {
+    return;
+  }
+  std::array<uint8_t, AdaptiveClusterState::kMaxRf> before{};
+  std::array<RuntimeFilterOrderKey, AdaptiveClusterState::kMaxRf> keys{};
+  bool decay = false;
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t idx = entries[i].idx;
+    before[i] = idx;
+    if (entries[i].seen >= AdaptiveClusterState::kDecayThreshold) {
+      decay = true;
+    }
+    const RuntimeFilterGroup* grp = idx < runtime_filters.size()
+                                        ? runtime_filters[idx].group.get()
+                                        : nullptr;
+    RuntimeFilterOrderKey key = ComputeRuntimeFilterOrderKey(grp, idx);
+    if (key.tier == 2U && entries[i].seen > 0U) {
+      key.tier = 1U;
+      const uint64_t kept = entries[i].seen > entries[i].rejected
+                                ? (entries[i].seen - entries[i].rejected)
+                                : 0U;
+      const double local_pass =
+          static_cast<double>(kept) / static_cast<double>(entries[i].seen);
+      key.pass_rate_micros =
+          static_cast<uint32_t>(std::llround(local_pass * 1e6));
+    }
+    keys[i] = key;
+  }
+  for (size_t i = 1; i < count; ++i) {
+    const AdaptiveClusterState::Entry cur_e = entries[i];
+    const RuntimeFilterOrderKey cur_k = keys[i];
+    size_t j = i;
+    while (j > 0 && cur_k < keys[j - 1]) {
+      entries[j] = entries[j - 1];
+      keys[j] = keys[j - 1];
+      --j;
+    }
+    entries[j] = cur_e;
+    keys[j] = cur_k;
+  }
+  bool changed = false;
+  for (size_t i = 0; i < count; ++i) {
+    if (entries[i].idx != before[i]) {
+      changed = true;
+    }
+    if (decay) {
+      entries[i].seen >>= 1U;
+      entries[i].rejected >>= 1U;
+    }
+  }
+  if (changed && ctx != nullptr) {
+    ctx->s10_adaptive_reorders.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
 void UpdateAdaptiveMaskRepr(AdaptiveClusterState* st, size_t batch_n,
                             size_t kept_n, PipelineContext* ctx) noexcept {
   if (st == nullptr || batch_n == 0U) return;
@@ -2757,6 +2939,9 @@ bool IsMemcomparableByteRfType(ValueType t) noexcept {
   if (v.IsNull()) {
     return true;
   }
+  if (grp.IsDynamicallyBypassed()) {
+    return false;
+  }
   if (col_type == ValueType::kVarChar || col_type == ValueType::kBytes) {
     return v.type == col_type && grp.RejectString(v.value.varchar_value);
   }
@@ -2795,6 +2980,8 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
     }
     varchar_runtime_filters_.push_back(
         {.group = group, .table_col = tcol, .output_col = read_col});
+    SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxVarcharRf>(
+        &varchar_runtime_filters_);
     NoteRuntimeFilterAttached();
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
                                 group);
@@ -2809,6 +2996,8 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
     }
     varchar_runtime_filters_.push_back(
         {.group = group, .table_col = tcol, .output_col = read_col});
+    SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxVarcharRf>(
+        &varchar_runtime_filters_);
     NoteRuntimeFilterAttached();
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
                                 group);
@@ -2828,6 +3017,8 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
                                 .table_col = tcol,
                                 .output_col = read_col,
                                 .type = ValueType::kDouble});
+    SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxRf>(
+        &runtime_filters_);
     NoteRuntimeFilterAttached();
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, false,
                                 false, group);
@@ -2843,6 +3034,8 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
                               .table_col = tcol,
                               .output_col = read_col,
                               .type = type});
+  SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxRf>(
+      &runtime_filters_);
   NoteRuntimeFilterAttached();
   RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, false, false,
                               group);
@@ -2889,6 +3082,8 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
       .types = types,
       .case_insensitive = case_insensitive,
   });
+  SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxCompositeRf>(
+      &composite_runtime_filters_);
   NoteRuntimeFilterAttached();
   RecordRuntimeFilterPushdown(std::string(schema.Name()), std::move(tcols),
                               true, true, group);
@@ -3096,11 +3291,16 @@ bool ZoneMapSatisfiesSlotBound(const ZoneMap* zm,
          zm->Maximum()->value.int_value <= sb.hi;
 }
 
+}  // namespace
+
 bool GuardsSatisfyFrameGuardSpec(
     const StageInputGuards& guards,
     const GuardedStageKernel::FrameGuardSpec& spec) {
-  if (!guards.not_null.empty() || !guards.bool_canonical.empty() ||
-      guards.zone_maps.size() != spec.bounds.size()) {
+  const size_t nslots = spec.bounds.size();
+  if (!guards.bool_canonical.empty() ||
+      (!guards.zone_maps.empty() && guards.zone_maps.size() != nslots) ||
+      (!guards.not_null.empty() && guards.not_null.size() != nslots) ||
+      (!spec.not_null.empty() && spec.not_null.size() != nslots)) {
     return false;
   }
   if (!spec.frame_literals.empty()) {
@@ -3110,9 +3310,24 @@ bool GuardsSatisfyFrameGuardSpec(
       return false;
     }
   }
-  for (size_t s = 0; s < spec.bounds.size(); ++s) {
+  for (size_t s = 0; s < nslots; ++s) {
+    const ZoneMap* zm =
+        s < guards.zone_maps.size() ? guards.zone_maps[s].value : nullptr;
+    const bool proven_nn =
+        s < guards.not_null.size() && guards.not_null[s].value;
+    if (proven_nn && zm != nullptr && zm->EnvelopeTrusted() &&
+        zm->NullCount() != 0) {
+      return false;
+    }
+    if (s < spec.not_null.size() && spec.not_null[s] != 0) {
+      const bool zm_nn =
+          zm != nullptr && zm->EnvelopeTrusted() && zm->NullCount() == 0;
+      if (!proven_nn && !zm_nn) {
+        return false;
+      }
+    }
     if (spec.bounds[s].active &&
-        !ZoneMapSatisfiesSlotBound(guards.zone_maps[s].value, spec.bounds[s])) {
+        !ZoneMapSatisfiesSlotBound(zm, spec.bounds[s])) {
       return false;
     }
   }
@@ -3121,13 +3336,31 @@ bool GuardsSatisfyFrameGuardSpec(
 
 bool BuildFrameGuardSpecFromGuards(const StageInputGuards& guards,
                                    GuardedStageKernel::FrameGuardSpec* out) {
-  if (!guards.not_null.empty() || !guards.bool_canonical.empty()) {
+  if (!out || !guards.bool_canonical.empty()) {
     return false;
   }
-  out->bounds.assign(guards.zone_maps.size(), {});
+  if (!guards.zone_maps.empty() && !guards.not_null.empty() &&
+      guards.zone_maps.size() != guards.not_null.size()) {
+    return false;
+  }
+  const size_t nslots =
+      std::max(guards.zone_maps.size(), guards.not_null.size());
+  out->bounds.assign(nslots, {});
+  out->not_null.assign(nslots, 0);
   out->frame_literals.assign(guards.frame_literals.begin(),
                              guards.frame_literals.end());
   bool any_active = false;
+  for (size_t s = 0; s < guards.not_null.size(); ++s) {
+    if (!guards.not_null[s].value) continue;
+    if (s < guards.zone_maps.size()) {
+      const ZoneMap* zm = guards.zone_maps[s].value;
+      if (zm != nullptr && zm->EnvelopeTrusted() && zm->NullCount() != 0) {
+        return false;
+      }
+    }
+    out->not_null[s] = 1;
+    any_active = true;
+  }
   for (size_t s = 0; s < guards.zone_maps.size(); ++s) {
     const ZoneMap* zm = guards.zone_maps[s].value;
     if (!zm || !zm->EnvelopeTrusted() || zm->ValueCount() == 0 ||
@@ -3161,8 +3394,11 @@ bool BuildFrameGuardSpecFromGuards(const StageInputGuards& guards,
   return any_active;
 }
 
+namespace {
+
 const ZoneMap* BuildWidenedZoneMapGuard(const ZoneMap* zm, ZoneMap* wz_out,
-                                        GuardedStageKernel::SlotBound* sb_out) {
+                                        GuardedStageKernel::SlotBound* sb_out,
+                                        bool preserve_no_null = false) {
   constexpr int64_t kSafeInt30 = int64_t{1} << 30;
   constexpr int64_t kSafeIntQuarter = std::numeric_limits<int64_t>::max() / 4;
   constexpr double kSafeDbl = 1e100;
@@ -3172,6 +3408,7 @@ const ZoneMap* BuildWidenedZoneMapGuard(const ZoneMap* zm, ZoneMap* wz_out,
     return nullptr;
   }
   const ValueType vt = zm->Minimum()->type;
+  const bool no_null = preserve_no_null && zm->NullCount() == 0;
   if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
       vt == ValueType::kTime) {
     if (zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned()) {
@@ -3198,18 +3435,21 @@ const ZoneMap* BuildWidenedZoneMapGuard(const ZoneMap* zm, ZoneMap* wz_out,
         hi = kSafeIntQuarter;
       }
     }
-    // Include a dummy null in the widened synthetic ZoneMap so stage_opt
-    // never latches `kNotNull` from tile 0 (kHot gets non-null directly
-    // from `in.nulls == nullptr`), avoiding guard misses on later tiles.
+    // Include a dummy null unless the caller requests `preserve_no_null`
+    // (when a ZoneMap already reports zero nulls and non-null actually unlocks
+    // a guarded fact), so range-only guards never spuriously miss on later
+    // nullable tiles.
     *wz_out = ZoneMap{};
-    wz_out->AddNulls(1);
+    if (!no_null) {
+      wz_out->AddNulls(1);
+    }
     if (vt == ValueType::kDate) {
       wz_out->AddDateRange(lo, hi, 1);
     } else {
       wz_out->AddIntRange(lo, hi, 1);
     }
     *sb_out = {
-        .type = vt, .lo = lo, .hi = hi, .no_null = false, .active = true};
+        .type = vt, .lo = lo, .hi = hi, .no_null = no_null, .active = true};
     return wz_out;
   }
   if (vt == ValueType::kDouble && !zm->HasNan() &&
@@ -3225,10 +3465,12 @@ const ZoneMap* BuildWidenedZoneMapGuard(const ZoneMap* zm, ZoneMap* wz_out,
       dhi = kSafeDbl;
     }
     *wz_out = ZoneMap{};
-    wz_out->AddNulls(1);
+    if (!no_null) {
+      wz_out->AddNulls(1);
+    }
     wz_out->AddDoubleRange(dlo, dhi, /*has_bounds=*/true, /*saw_nan=*/false, 1);
     *sb_out = {
-        .type = vt, .dlo = dlo, .dhi = dhi, .no_null = false, .active = true};
+        .type = vt, .dlo = dlo, .dhi = dhi, .no_null = no_null, .active = true};
     return wz_out;
   }
   return nullptr;
@@ -3334,9 +3576,12 @@ EncodedResolveResult ResolveEncodedStage(
         const StageInputGuards* active_guards =
             build_guards(&guards, &cand_spec, &active_spec);
         if (active_guards != nullptr && active_spec != nullptr &&
-            active_guards->not_null.empty() &&
             active_guards->bool_canonical.empty() &&
-            active_guards->zone_maps.size() == specs.size() &&
+            (active_guards->zone_maps.empty() ||
+             active_guards->zone_maps.size() == specs.size()) &&
+            (active_guards->not_null.empty() ||
+             active_guards->not_null.size() == specs.size()) &&
+            active_spec->bounds.size() == specs.size() &&
             GuardsSatisfyFrameGuardSpec(*active_guards, *active_spec)) {
           std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
           if (ctx != nullptr &&
@@ -3365,9 +3610,12 @@ EncodedResolveResult ResolveEncodedStage(
       const StageInputGuards* active_guards =
           build_guards(&guards, &cand_spec, &active_spec);
       if (active_guards != nullptr && active_spec != nullptr &&
-          active_guards->not_null.empty() &&
           active_guards->bool_canonical.empty() &&
-          active_guards->zone_maps.size() == specs.size() &&
+          (active_guards->zone_maps.empty() ||
+           active_guards->zone_maps.size() == specs.size()) &&
+          (active_guards->not_null.empty() ||
+           active_guards->not_null.size() == specs.size()) &&
+          active_spec->bounds.size() == specs.size() &&
           GuardsSatisfyFrameGuardSpec(*active_guards, *active_spec)) {
         if (auto cached = JitEncodedStage::Lookup(prog, bound_specs, is_filter,
                                                   active_guards);
@@ -4051,18 +4299,118 @@ void FilterLSTableSliceByUncoveredPeeks(
   }
 }
 
+bool ValidateLSTableColumnStorage(const LSTableColumnBlock& cb,
+                                  ValueType expected, uint32_t row_count,
+                                  bool strict_dict_bounds) noexcept {
+  if (cb.is_unsigned || (cb.has_null && cb.Nulls().size() < row_count)) {
+    return false;
+  }
+  if (cb.type == ValueType::kNull) {
+    return cb.has_null;
+  }
+  if (cb.type != expected) {
+    return false;
+  }
+  if (expected == ValueType::kVarChar) {
+    if (strict_dict_bounds) {
+      return HasDirectLSTableVarcharStorage(cb, row_count) ||
+             HasValidLSTablePaxBlock(cb, row_count);
+    }
+    const bool has_dict = cb.dict != nullptr &&
+                          (cb.dict->active || cb.dict->packed_code_bits != 0 ||
+                           cb.dict->wide_code_bytes != 0);
+    return has_dict || cb.VarcharEnds().size() >= row_count ||
+           HasValidLSTablePaxBlock(cb, row_count);
+  }
+  if (cb.int_cells.size() >= row_count) {
+    return true;
+  }
+  return expected == ValueType::kDouble
+             ? HasValidLSTablePaxBlock(cb, row_count)
+             : HasValidLSTableIntStorage(cb, row_count);
+}
+
+bool ValidateLSTablePeekColumnStorage(const LSTableColumnBlock& cb,
+                                      uint32_t row_count) noexcept {
+  if (cb.is_unsigned || (cb.has_null && cb.Nulls().size() < row_count)) {
+    return false;
+  }
+  if (cb.type == ValueType::kNull) {
+    return cb.has_null;
+  }
+  return (cb.type == ValueType::kInt64 || cb.type == ValueType::kDate) &&
+         HasValidLSTableIntStorage(cb, row_count);
+}
+
+void CopyLSTableColumnBlockShallow(const LSTableColumnBlock& src,
+                                   LSTableColumnBlock* dst) noexcept {
+  dst->type = src.type;
+  dst->is_unsigned = src.is_unsigned;
+  dst->decimal_kind = src.decimal_kind;
+  dst->decimal_scale = src.decimal_scale;
+  dst->has_null = src.has_null;
+  dst->has_min_max = src.has_min_max;
+  dst->has_double_min_max = src.has_double_min_max;
+  dst->has_nan = src.has_nan;
+  dst->all_single_byte_varchar = src.all_single_byte_varchar;
+  dst->for_width = src.for_width;
+  dst->for_base = src.for_base;
+  dst->min_int = src.min_int;
+  dst->max_int = src.max_int;
+  dst->min_double = src.min_double;
+  dst->max_double = src.max_double;
+  dst->dict = src.dict;
+  dst->wide_code_begin = src.wide_code_begin;
+  dst->wide_code_count = src.wide_code_count;
+  dst->dict_mask = src.dict_mask;
+  dst->dict_codes = src.dict_codes;
+  dst->int_cells = src.int_cells;
+  dst->is_const_code = src.is_const_code;
+  dst->has_code_min_max = src.has_code_min_max;
+  dst->const_code = src.const_code;
+  dst->min_code = src.min_code;
+  dst->max_code = src.max_code;
+  dst->min_nonzero_code = src.min_nonzero_code;
+  dst->for_bytes = src.for_bytes;
+  dst->nulls_view = src.Nulls();
+  dst->timestamps_view = src.Timestamps();
+  dst->decimals128_view = src.Decimals128();
+  dst->varchar_bytes_view = src.VarcharBytes();
+  dst->varchar_ends_view = src.VarcharEnds();
+  dst->pax_native = src.pax_native;
+  dst->pax_native_bytes = src.pax_native_bytes;
+  dst->pax_scheme = src.pax_scheme;
+}
+
 }  // namespace
 
 bool ParallelTableScanSource::CanUseLSTableFastPath(
     const Transaction& txn) const noexcept {
   if (table_ == nullptr || lstable_store_ == nullptr ||
-      lstable_store_->is_block_lazy || lstable_store_->blocks.empty() ||
-      lstable_store_->has_unsigned_column || !typed_decode_ok_ ||
-      lstable_store_->uncommitted_owner_txn != 0 ||
+      lstable_store_->blocks.empty() || lstable_store_->has_unsigned_column ||
+      !typed_decode_ok_ || lstable_store_->uncommitted_owner_txn != 0 ||
       !lstable_snapshot_.AllVisible(*table_, txn) ||
       SnapshotOf(*lstable_store_) != lstable_snapshot_) {
     return false;
   }
+  const size_t n_blocks = lstable_store_->blocks.size();
+  auto lazy_column_owner_ok = [&](slot_t tc) noexcept -> bool {
+    if (!lstable_store_->ColumnIsLazy(tc)) {
+      return true;
+    }
+    if (tc >= lstable_store_->column_owners.size()) {
+      return false;
+    }
+    const auto& entry = lstable_store_->column_owners[tc];
+    if (!entry || entry->is_unsigned || !entry->lazy_state ||
+        !entry->lazy_state->backing_tlcs || !entry->lazy_state->lazy_blocks ||
+        entry->blocks.size() != n_blocks) {
+      return false;
+    }
+    const TlcsFile& backing = *entry->lazy_state->backing_tlcs;
+    return backing.LayoutGeneration() == lstable_snapshot_.generation &&
+           backing.FirstPageId() == lstable_snapshot_.first_pid;
+  };
   const size_t col_count = output_schema_.ColumnCount();
   if (col_count == 0) {
     return false;
@@ -4070,15 +4418,17 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
   for (size_t oc = 0; oc < col_count; ++oc) {
     const Column& col = output_schema_.GetColumn(oc);
     const ValueType t = col.Type();
+    const slot_t tc = TableColumnSlot(oc);
     if (col.IsUnsigned() || col.IsVector() || col.GetCollation() != 0 ||
         (t != ValueType::kInt64 && t != ValueType::kDate &&
          t != ValueType::kDouble && t != ValueType::kVarChar) ||
-        !lstable_store_->HasColumn(TableColumnSlot(oc))) {
+        !lstable_store_->HasColumn(tc) || !lazy_column_owner_ok(tc)) {
       return false;
     }
   }
   for (const auto& compare : peek_compares_) {
-    if (!lstable_store_->HasColumn(compare.column)) {
+    if (!lstable_store_->HasColumn(compare.column) ||
+        !lazy_column_owner_ok(compare.column)) {
       return false;
     }
   }
@@ -4097,6 +4447,7 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
   for (const auto& rf : runtime_filters_) {
     if (rf.group == nullptr || rf.output_col >= col_count ||
         !lstable_store_->HasColumn(rf.table_col) ||
+        !lazy_column_owner_ok(rf.table_col) ||
         (rf.type != ValueType::kInt64 && rf.type != ValueType::kDate)) {
       return false;
     }
@@ -4104,6 +4455,7 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
   for (const auto& vf : varchar_runtime_filters_) {
     if (vf.group == nullptr || vf.output_col >= col_count ||
         !lstable_store_->HasColumn(vf.table_col) ||
+        !lazy_column_owner_ok(vf.table_col) ||
         output_schema_.GetColumn(vf.output_col).Type() != ValueType::kVarChar) {
       return false;
     }
@@ -4128,35 +4480,25 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
         return false;
       }
       const LSTableColumnBlock& cb = block.columns[tc];
-      if (cb.is_unsigned ||
-          (cb.has_null && cb.Nulls().size() < block.row_count)) {
-        return false;
-      }
-      if (cb.type == ValueType::kNull) {
-        if (!cb.has_null) {
+      const ValueType expected = output_schema_.GetColumn(oc).Type();
+      if (lstable_store_->ColumnIsLazy(tc)) {
+        if (cb.is_unsigned) {
+          return false;
+        }
+        if (cb.type == ValueType::kNull) {
+          if (!cb.has_null) {
+            return false;
+          }
+          continue;
+        }
+        if (cb.type != expected) {
           return false;
         }
         continue;
       }
-      const ValueType expected = output_schema_.GetColumn(oc).Type();
-      if (cb.type != expected) {
+      if (!ValidateLSTableColumnStorage(cb, expected, block.row_count,
+                                        /*strict_dict_bounds=*/false)) {
         return false;
-      }
-      if (expected == ValueType::kVarChar) {
-        const bool has_dict =
-            cb.dict != nullptr &&
-            (cb.dict->active || cb.dict->packed_code_bits != 0 ||
-             cb.dict->wide_code_bytes != 0);
-        if (!has_dict && cb.VarcharEnds().size() < block.row_count &&
-            !HasValidLSTablePaxBlock(cb, block.row_count)) {
-          return false;
-        }
-      } else if (cb.int_cells.size() < block.row_count) {
-        if (expected == ValueType::kDouble
-                ? !HasValidLSTablePaxBlock(cb, block.row_count)
-                : !HasValidLSTableIntStorage(cb, block.row_count)) {
-          return false;
-        }
       }
     }
     if (has_uncovered_peeks) {
@@ -4170,18 +4512,22 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
           return false;
         }
         const LSTableColumnBlock& cb = block.columns[compare.column];
-        if (cb.is_unsigned ||
-            (cb.has_null && cb.Nulls().size() < block.row_count)) {
-          return false;
-        }
-        if (cb.type == ValueType::kNull) {
-          if (!cb.has_null) {
+        if (lstable_store_->ColumnIsLazy(compare.column)) {
+          if (cb.is_unsigned) {
+            return false;
+          }
+          if (cb.type == ValueType::kNull) {
+            if (!cb.has_null) {
+              return false;
+            }
+            continue;
+          }
+          if (cb.type != ValueType::kInt64 && cb.type != ValueType::kDate) {
             return false;
           }
           continue;
         }
-        if ((cb.type != ValueType::kInt64 && cb.type != ValueType::kDate) ||
-            !HasValidLSTableIntStorage(cb, block.row_count)) {
+        if (!ValidateLSTablePeekColumnStorage(cb, block.row_count)) {
           return false;
         }
       }
@@ -4836,6 +5182,19 @@ void UpdateDoubleZoneMap(ZoneMap* zone, const double* values,
   if (zone == nullptr || count == 0) {
     return;
   }
+  if (nulls == nullptr) {
+    double mn = std::numeric_limits<double>::infinity();
+    double mx = -std::numeric_limits<double>::infinity();
+    uint32_t saw_nan = 0U;
+    for (size_t i = 0; i < count; ++i) {
+      const double v = values[i];
+      saw_nan |= static_cast<uint32_t>(v != v);
+      mn = (v < mn) ? v : mn;
+      mx = (v > mx) ? v : mx;
+    }
+    zone->AddDoubleRange(mn, mx, mn <= mx, saw_nan != 0U, count);
+    return;
+  }
   double mn = std::numeric_limits<double>::infinity();
   double mx = -std::numeric_limits<double>::infinity();
   bool has_bounds = false;
@@ -5012,9 +5371,71 @@ Status AttachNumericZoneMaps(TileArena& arena, TileView* tile) {
   return Status::kSuccess;
 }
 
+[[nodiscard]] bool CopyValidatedDictCodesNoNulls(const uint8_t* src,
+                                                 uint8_t* dst,
+                                                 uint32_t dict_size,
+                                                 uint8_t code_bytes,
+                                                 size_t count) noexcept {
+  if (code_bytes == 1U) {
+    if (dict_size < 256U) {
+      uint8_t max_code = 0;
+      for (size_t i = 0; i < count; ++i) {
+        max_code = std::max(max_code, src[i]);
+      }
+      if (max_code >= dict_size) {
+        return false;
+      }
+    }
+    std::memcpy(dst, src, count);
+    return true;
+  }
+  if (code_bytes == 2U) {
+    if (dict_size < 65536U) {
+      uint16_t max_code = 0;
+      for (size_t i = 0; i < count; ++i) {
+        uint16_t v = 0;
+        std::memcpy(&v, src + (i * 2), sizeof(v));
+        max_code = std::max(max_code, v);
+      }
+      if (max_code >= dict_size) {
+        return false;
+      }
+    }
+    std::memcpy(dst, src, count * 2);
+    return true;
+  }
+  uint32_t max_code = 0;
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t v = 0;
+    std::memcpy(&v, src + (i * 4), sizeof(v));
+    max_code = std::max(max_code, v);
+  }
+  if (max_code >= dict_size) {
+    return false;
+  }
+  std::memcpy(dst, src, count * 4);
+  return true;
+}
+
+struct ScanIntEnvelope {
+  bool valid{false};
+  int64_t min_v{0};
+  int64_t max_v{0};
+};
+
+struct ScanDoubleEnvelope {
+  bool valid{false};
+  bool has_bounds{false};
+  bool has_nan{false};
+  double min_v{0.0};
+  double max_v{0.0};
+};
+
 }  // namespace
 
 struct ParallelTableScanSource::ScanTileWriter {
+  using IntEnvelope = ScanIntEnvelope;
+  using DoubleEnvelope = ScanDoubleEnvelope;
   struct Col {
     ValueType type{ValueType::kNull};
     PhysType phys_type{};
@@ -5027,6 +5448,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     bool want_zone{false};
     uint32_t null_count{0};
     TileColumnWriter writer;
+    uint64_t* extra_null_bm{nullptr};
     ZoneMap* zone{nullptr};
     const LSTableColumnDictionary* dict{nullptr};
     uint8_t* dict_codes{nullptr};
@@ -5048,7 +5470,16 @@ struct ParallelTableScanSource::ScanTileWriter {
     TileForBpMeta for_bp_meta{};
     uint32_t for_bp_align{1};
     uint32_t for_bp_tail_pad{0};
+    bool has_borrowed_flat{false};
+    const void* borrowed_flat_data{nullptr};
+    uint32_t borrowed_flat_align{1};
+    uint32_t borrowed_flat_tail_pad{0};
   };
+
+  [[nodiscard]] static uint64_t* WriterNullBitmap(const Col& c) noexcept {
+    return c.writer.NullBitmap() != nullptr ? c.writer.NullBitmap()
+                                            : c.extra_null_bm;
+  }
 
   void Init(TileArena& arena, const Schema& schema, uint32_t cap,
             bool keep_positions) {
@@ -5082,18 +5513,30 @@ struct ParallelTableScanSource::ScanTileWriter {
   [[nodiscard]] bool Empty() const noexcept { return rows_ == 0; }
   [[nodiscard]] uint32_t Size() const noexcept { return rows_; }
 
-  [[nodiscard]] Status EnsureWriter(Col& c) {
+  [[nodiscard]] Status EnsureWriter(Col& c, bool need_null_bm = true) {
     if (c.writer.Active()) {
+      if (need_null_bm && WriterNullBitmap(c) == nullptr) {
+        ASSIGN_OR_RETURN(uint64_t*, bm,
+                         arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
+        c.extra_null_bm = bm;
+      }
       return Status::kSuccess;
     }
+    const bool prior_needs_null =
+        (rows_ > 0) &&
+        ((c.dict != nullptr || c.dict_slices != nullptr)
+             ? (c.dict_null_bm != nullptr)
+             : (c.rle_count > 0 ? false
+                                : (c.has_for_bp ? (c.null_count > 0)
+                                                : !c.has_borrowed_flat)));
+    const bool alloc_null = need_null_bm || prior_needs_null;
     TileColumnWriter::Options opts;
     opts.collation = c.collation;
     opts.is_bool = c.is_bool;
-    opts.zero_null_bitmap = true;
-    ASSIGN_OR_RETURN(
-        TileColumnWriter, w,
-        TileColumnWriter::BeginFlat(*arena_, c.type, c.phys_type, cap_,
-                                    /*may_have_nulls=*/true, opts));
+    opts.zero_null_bitmap = alloc_null;
+    ASSIGN_OR_RETURN(TileColumnWriter, w,
+                     TileColumnWriter::BeginFlat(*arena_, c.type, c.phys_type,
+                                                 cap_, alloc_null, opts));
     if (c.dict != nullptr || c.dict_slices != nullptr) {
       StringSlice* dst = w.DataAs<StringSlice>();
       uint64_t* dst_bm = w.NullBitmap();
@@ -5170,6 +5613,15 @@ struct ParallelTableScanSource::ScanTileWriter {
       c.for_bp_meta = {};
       c.for_bp_align = 1;
       c.for_bp_tail_pad = 0;
+    } else if (c.has_borrowed_flat) {
+      if (rows_ > 0 && c.borrowed_flat_data != nullptr) {
+        std::memcpy(w.Data(), c.borrowed_flat_data,
+                    static_cast<size_t>(rows_) * sizeof(int64_t));
+      }
+      c.has_borrowed_flat = false;
+      c.borrowed_flat_data = nullptr;
+      c.borrowed_flat_align = 1;
+      c.borrowed_flat_tail_pad = 0;
     } else if (rows_ > 0) {
       tile_detail::SetNullBitRange(w.NullBitmap(), 0, rows_);
       if (c.phys_type.kind == PhysTypeKind::kI64 ||
@@ -5195,13 +5647,19 @@ struct ParallelTableScanSource::ScanTileWriter {
     const bool has_prior =
         rows_ > 0 &&
         (c.writer.Active() || c.dict != nullptr || c.dict_slices != nullptr ||
-         c.rle_count > 0 || c.has_for_bp);
+         c.rle_count > 0 || c.has_for_bp || c.has_borrowed_flat);
     if (!has_prior) {
       c.phys_type = boxed_pt;
       return EnsureWriter(c);
     }
     RETURN_IF_FAIL(EnsureWriter(c));
-    const TileColumnView prev = c.writer.Commit(rows_, c.null_count);
+    TileColumnView prev = c.writer.Commit(
+        rows_, c.extra_null_bm == nullptr ? c.null_count : uint32_t{0});
+    if (c.extra_null_bm != nullptr && c.null_count > 0) {
+      prev.null_bm = c.extra_null_bm;
+      prev.null_count = c.null_count;
+    }
+    c.extra_null_bm = nullptr;
     TileColumnWriter::Options opts;
     opts.collation = c.collation;
     opts.is_bool = c.is_bool;
@@ -5235,6 +5693,19 @@ struct ParallelTableScanSource::ScanTileWriter {
     return Status::kSuccess;
   }
 
+  [[nodiscard]] Status AddPin(const BufferPin& pin) {
+    if (!pin) {
+      return Status::kSuccess;
+    }
+    for (const BufferPin& existing : pins_) {
+      if (existing.Identity() == pin.Identity()) {
+        return Status::kSuccess;
+      }
+    }
+    return RunAllocSafe([&]() { pins_.push_back(pin); },
+                        "scan tile pin alloc failed");
+  }
+
   [[nodiscard]] Status EnsurePositions() {
     if (positions_ != nullptr) {
       return Status::kSuccess;
@@ -5252,7 +5723,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     }
     Col& c = cols_[dc];
     const auto n = static_cast<uint32_t>(count);
-    if (c.rle_count > 0 || c.has_for_bp) {
+    if (c.rle_count > 0 || c.has_for_bp || c.has_borrowed_flat) {
       RETURN_IF_FAIL(EnsureWriter(c));
     }
     if (c.dict != nullptr || c.dict_slices != nullptr) {
@@ -5266,7 +5737,8 @@ struct ParallelTableScanSource::ScanTileWriter {
           c.dict_codes + (static_cast<size_t>(rows_) * c.dict_code_bytes), 0,
           count * c.dict_code_bytes);
     } else if (c.writer.Active()) {
-      tile_detail::SetNullBitRange(c.writer.NullBitmap(), rows_, rows_ + n);
+      RETURN_IF_FAIL(EnsureWriter(c, /*need_null_bm=*/true));
+      tile_detail::SetNullBitRange(WriterNullBitmap(c), rows_, rows_ + n);
       if (c.phys_type.kind == PhysTypeKind::kI64 ||
           c.phys_type.kind == PhysTypeKind::kF64) {
         std::memset(c.writer.DataAs<uint8_t>() +
@@ -5282,35 +5754,157 @@ struct ParallelTableScanSource::ScanTileWriter {
     return Status::kSuccess;
   }
 
+  [[nodiscard]] Status ApplyIntZone(Col& c, bool is_unsigned,
+                                    const int64_t* values, const uint8_t* nulls,
+                                    size_t count, size_t batch_nulls,
+                                    const IntEnvelope& env) {
+    if (!c.want_zone) {
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(EnsureZone(c));
+    if (env.valid && !is_unsigned && !c.is_unsigned) {
+      if (batch_nulls > 0) {
+        c.zone->AddNulls(batch_nulls);
+      }
+      const size_t non_null = count - batch_nulls;
+      if (non_null > 0) {
+        if (c.type == ValueType::kDate) {
+          c.zone->AddDateRange(env.min_v, env.max_v, non_null);
+        } else {
+          c.zone->AddIntRange(env.min_v, env.max_v, non_null);
+        }
+      }
+      return Status::kSuccess;
+    }
+    UpdateIntZoneMap(c.zone, c.type, is_unsigned || c.is_unsigned, values,
+                     nulls, count);
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status ApplyDoubleZone(Col& c, const double* values,
+                                       const uint8_t* nulls, size_t count,
+                                       size_t batch_nulls,
+                                       const DoubleEnvelope& env) {
+    if (!c.want_zone) {
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(EnsureZone(c));
+    if (env.valid) {
+      if (batch_nulls > 0) {
+        c.zone->AddNulls(batch_nulls);
+      }
+      const size_t non_null = count - batch_nulls;
+      if (non_null > 0) {
+        c.zone->AddDoubleRange(env.min_v, env.max_v, env.has_bounds,
+                               env.has_nan, non_null);
+      }
+      return Status::kSuccess;
+    }
+    UpdateDoubleZoneMap(c.zone, values, nulls, count);
+    return Status::kSuccess;
+  }
+
   [[nodiscard]] Status AppendInts(size_t dc, bool is_unsigned,
                                   const int64_t* values, const uint8_t* nulls,
-                                  size_t count) {
+                                  size_t count, const IntEnvelope& env = {}) {
     if (count == 0) {
       return Status::kSuccess;
     }
     Col& c = cols_[dc];
-    RETURN_IF_FAIL(EnsureWriter(c));
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
     int64_t* dst = c.writer.DataAs<int64_t>() + rows_;
+    size_t batch_nulls = 0;
     if (nulls == nullptr) {
       std::memcpy(dst, values, count * sizeof(int64_t));
     } else {
-      uint64_t* bm = c.writer.NullBitmap();
+      uint64_t* bm = WriterNullBitmap(c);
       for (size_t i = 0; i < count; ++i) {
         if (nulls[i] != 0U) {
           tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
           dst[i] = 0;
-          ++c.null_count;
+          ++batch_nulls;
         } else {
           dst[i] = values[i];
         }
       }
+      c.null_count += static_cast<uint32_t>(batch_nulls);
     }
-    if (c.want_zone) {
-      RETURN_IF_FAIL(EnsureZone(c));
-      UpdateIntZoneMap(c.zone, c.type, is_unsigned || c.is_unsigned, values,
-                       nulls, count);
+    return ApplyIntZone(c, is_unsigned, dst, nulls, count, batch_nulls, env);
+  }
+
+  [[nodiscard]] Status AppendIntsGather(size_t dc, bool is_unsigned,
+                                        const int64_t* raw,
+                                        const uint32_t* rel_sel,
+                                        const uint8_t* nulls, size_t count,
+                                        const IntEnvelope& env = {}) {
+    if (count == 0) {
+      return Status::kSuccess;
     }
-    return Status::kSuccess;
+    Col& c = cols_[dc];
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
+    int64_t* __restrict dst = c.writer.DataAs<int64_t>() + rows_;
+    size_t batch_nulls = 0;
+    if (nulls == nullptr) {
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = raw[rel_sel[i]];
+      }
+    } else {
+      uint64_t* bm = WriterNullBitmap(c);
+      for (size_t i = 0; i < count; ++i) {
+        if (nulls[i] != 0U) {
+          tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
+          dst[i] = 0;
+          ++batch_nulls;
+        } else {
+          dst[i] = raw[rel_sel[i]];
+        }
+      }
+      c.null_count += static_cast<uint32_t>(batch_nulls);
+    }
+    return ApplyIntZone(c, is_unsigned, dst, nulls, count, batch_nulls, env);
+  }
+
+  [[nodiscard]] bool CanAcceptBorrowedFlat(size_t dc) const noexcept {
+    return CanAcceptForBp(dc);
+  }
+
+  [[nodiscard]] Status AppendBorrowedFlatInt(
+      size_t dc, const int64_t* data, uint32_t align, const BufferPin& pin,
+      const BufferPin& extra_pin, size_t count, const IntEnvelope& env = {}) {
+    if (count == 0) {
+      return Status::kSuccess;
+    }
+    if (!CanAcceptBorrowedFlat(dc)) {
+      return Status::kInvalidArgument;
+    }
+    Col& c = cols_[dc];
+    c.has_borrowed_flat = true;
+    c.borrowed_flat_data = data;
+    c.borrowed_flat_align = align;
+    c.borrowed_flat_tail_pad = 0U;
+    RETURN_IF_FAIL(AddPin(pin));
+    RETURN_IF_FAIL(AddPin(extra_pin));
+    return ApplyIntZone(c, c.is_unsigned, data, nullptr, count, 0, env);
+  }
+
+  [[nodiscard]] Status AppendBorrowedFlatDouble(
+      size_t dc, const double* data, uint32_t align, const BufferPin& pin,
+      const BufferPin& extra_pin, size_t count,
+      const DoubleEnvelope& env = {}) {
+    if (count == 0) {
+      return Status::kSuccess;
+    }
+    if (!CanAcceptBorrowedFlat(dc)) {
+      return Status::kInvalidArgument;
+    }
+    Col& c = cols_[dc];
+    c.has_borrowed_flat = true;
+    c.borrowed_flat_data = data;
+    c.borrowed_flat_align = align;
+    c.borrowed_flat_tail_pad = 0U;
+    RETURN_IF_FAIL(AddPin(pin));
+    RETURN_IF_FAIL(AddPin(extra_pin));
+    return ApplyDoubleZone(c, data, nullptr, count, 0, env);
   }
 
   [[nodiscard]] Status AppendRleInts(size_t dc, const int64_t* run_vals,
@@ -5320,7 +5914,7 @@ struct ParallelTableScanSource::ScanTileWriter {
       return Status::kSuccess;
     }
     Col& c = cols_[dc];
-    if (!c.writer.Active() && !c.has_for_bp &&
+    if (!c.writer.Active() && !c.has_for_bp && !c.has_borrowed_flat &&
         (c.rle_count > 0 || rows_ == 0) && !c.is_unsigned && !c.is_bool &&
         static_cast<size_t>(c.rle_count) + run_count <= cap_) {
       if (c.rle_vals == nullptr) {
@@ -5384,8 +5978,9 @@ struct ParallelTableScanSource::ScanTileWriter {
 
   [[nodiscard]] bool CanAcceptForBp(size_t dc) const noexcept {
     const Col& c = cols_[dc];
-    return !c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
-           c.dict == nullptr && c.dict_slices == nullptr && rows_ == 0;
+    return !c.writer.Active() && !c.has_for_bp && !c.has_borrowed_flat &&
+           c.rle_count == 0 && c.dict == nullptr && c.dict_slices == nullptr &&
+           rows_ == 0;
   }
 
   [[nodiscard]] Status AppendForBp(size_t dc, const uint8_t* data,
@@ -5425,9 +6020,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     c.for_bp_align = align;
     c.for_bp_tail_pad = tail_pad;
     c.null_count = nc;
-    if (pin) {
-      pins_.push_back(pin);
-    }
+    RETURN_IF_FAIL(AddPin(pin));
     if (c.want_zone) {
       RETURN_IF_FAIL(EnsureZone(c));
       if (nc > 0) {
@@ -5479,35 +6072,132 @@ struct ParallelTableScanSource::ScanTileWriter {
   }
 
   [[nodiscard]] Status AppendDoubles(size_t dc, const double* values,
-                                     const uint8_t* nulls, size_t count) {
+                                     const uint8_t* nulls, size_t count,
+                                     const DoubleEnvelope& env = {}) {
     if (count == 0) {
       return Status::kSuccess;
     }
     Col& c = cols_[dc];
-    RETURN_IF_FAIL(EnsureWriter(c));
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
     double* dst = c.writer.DataAs<double>() + rows_;
+    size_t batch_nulls = 0;
     if (nulls == nullptr) {
       std::memcpy(dst, values, count * sizeof(double));
     } else {
-      uint64_t* bm = c.writer.NullBitmap();
+      uint64_t* bm = WriterNullBitmap(c);
       for (size_t i = 0; i < count; ++i) {
         if (nulls[i] != 0U) {
           tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
           dst[i] = 0.0;
-          ++c.null_count;
+          ++batch_nulls;
         } else {
           dst[i] = values[i];
         }
       }
+      c.null_count += static_cast<uint32_t>(batch_nulls);
     }
-    if (c.want_zone) {
-      RETURN_IF_FAIL(EnsureZone(c));
-      UpdateDoubleZoneMap(c.zone, dst, nulls, count);
+    return ApplyDoubleZone(c, dst, nulls, count, batch_nulls, env);
+  }
+
+  [[nodiscard]] Status AppendDoublesGather(size_t dc, const double* raw,
+                                           const uint32_t* rel_sel,
+                                           const uint8_t* nulls, size_t count,
+                                           const DoubleEnvelope& env = {}) {
+    if (count == 0) {
+      return Status::kSuccess;
     }
-    return Status::kSuccess;
+    Col& c = cols_[dc];
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
+    double* __restrict dst = c.writer.DataAs<double>() + rows_;
+    size_t batch_nulls = 0;
+    if (nulls == nullptr) {
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = raw[rel_sel[i]];
+      }
+    } else {
+      uint64_t* bm = WriterNullBitmap(c);
+      for (size_t i = 0; i < count; ++i) {
+        if (nulls[i] != 0U) {
+          tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
+          dst[i] = 0.0;
+          ++batch_nulls;
+        } else {
+          dst[i] = raw[rel_sel[i]];
+        }
+      }
+      c.null_count += static_cast<uint32_t>(batch_nulls);
+    }
+    return ApplyDoubleZone(c, dst, nulls, count, batch_nulls, env);
   }
 
   static constexpr size_t kMaxEmittedDictEntries = 65536;
+
+  [[nodiscard]] static bool CanAppendDictColumn(
+      const Col& c, const LSTableColumnDictionary* dict, size_t entry_count,
+      uint8_t code_bytes) noexcept {
+    const bool width_fits =
+        entry_count > 0 && entry_count <= kMaxEmittedDictEntries &&
+        (code_bytes == 4 || (code_bytes == 2 && entry_count <= 65536) ||
+         (code_bytes == 1 && entry_count <= 256));
+    return !c.writer.Active() && !c.has_for_bp && !c.has_borrowed_flat &&
+           c.rle_count == 0 &&
+           ((c.dict == nullptr && c.dict_slices == nullptr) ||
+            (c.dict == dict && c.dict_code_bytes == code_bytes)) &&
+           width_fits;
+  }
+
+  [[nodiscard]] Status EnsureDictColumn(Col& c,
+                                        const LSTableColumnDictionary* dict,
+                                        const BufferPin& dict_pin,
+                                        uint64_t dict_id, uint64_t dict_gen,
+                                        size_t entry_count, uint8_t code_bytes,
+                                        bool has_nulls) {
+    if (c.dict == nullptr) {
+      ASSIGN_OR_RETURN(
+          StringSlice*, dict_slices,
+          arena_->AllocTypedPadded<StringSlice>(entry_count, false));
+      for (size_t i = 0; i < entry_count; ++i) {
+        const std::string_view sv = dict->StringEntryAt(i);
+        if (sv.size() > UINT32_MAX) {
+          return Status(StatusCode::kTooBigData);
+        }
+        dict_slices[i] = sv.size() <= StringSlice::kInlineLimit
+                             ? StringSlice::MakeInline(sv)
+                             : StringSlice::MakePointer(
+                                   sv.data(), static_cast<uint32_t>(sv.size()));
+      }
+      ASSIGN_OR_RETURN(
+          uint8_t*, dst_codes,
+          arena_->AllocTypedPadded<uint8_t>(cap_ * code_bytes, false));
+      uint64_t* bm = nullptr;
+      if (rows_ > 0 || has_nulls) {
+        ASSIGN_OR_RETURN(uint64_t*, allocated_bm,
+                         arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
+        bm = allocated_bm;
+        if (rows_ > 0) {
+          tile_detail::SetNullBitRange(bm, 0, rows_);
+          std::memset(dst_codes, 0, static_cast<size_t>(rows_) * code_bytes);
+        }
+      }
+      c.dict = dict;
+      c.dict_codes = dst_codes;
+      c.dict_null_bm = bm;
+      c.dict_slices = dict_slices;
+      c.dict_size = static_cast<uint32_t>(entry_count);
+      c.dict_code_bytes = code_bytes;
+      c.dict_id = dict_id;
+      c.dict_gen = dict_gen;
+      c.dict_ordered = dict->codes_follow_string_order &&
+                       c.collation != Collation::kCaseInsensitive;
+      c.dict_ascii_only = dict->ascii_only;
+      RETURN_IF_FAIL(AddPin(dict_pin));
+    } else if (has_nulls && c.dict_null_bm == nullptr) {
+      ASSIGN_OR_RETURN(uint64_t*, bm,
+                       arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
+      c.dict_null_bm = bm;
+    }
+    return Status::kSuccess;
+  }
 
   [[nodiscard]] Status AppendDictCodes(size_t dc,
                                        const LSTableColumnDictionary* dict,
@@ -5536,65 +6226,20 @@ struct ParallelTableScanSource::ScanTileWriter {
     };
     Col& c = cols_[dc];
     const size_t entry_count = dict->StringEntryCount();
-    const bool width_fits =
-        entry_count > 0 && entry_count <= kMaxEmittedDictEntries &&
-        (code_bytes == 4 || (code_bytes == 2 && entry_count <= 65536) ||
-         (code_bytes == 1 && entry_count <= 256));
-    if (!c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
-        ((c.dict == nullptr && c.dict_slices == nullptr) ||
-         (c.dict == dict && c.dict_code_bytes == code_bytes)) &&
-        width_fits) {
-      if (c.dict == nullptr) {
-        ASSIGN_OR_RETURN(
-            StringSlice*, dict_slices,
-            arena_->AllocTypedPadded<StringSlice>(entry_count, false));
-        for (size_t i = 0; i < entry_count; ++i) {
-          const std::string_view sv = dict->StringEntryAt(i);
-          if (sv.size() > UINT32_MAX) {
-            return Status(StatusCode::kTooBigData);
-          }
-          dict_slices[i] =
-              sv.size() <= StringSlice::kInlineLimit
-                  ? StringSlice::MakeInline(sv)
-                  : StringSlice::MakePointer(sv.data(),
-                                             static_cast<uint32_t>(sv.size()));
-        }
-        ASSIGN_OR_RETURN(
-            uint8_t*, dst_codes,
-            arena_->AllocTypedPadded<uint8_t>(cap_ * code_bytes, false));
-        uint64_t* bm = nullptr;
-        if (rows_ > 0 || nulls != nullptr) {
-          ASSIGN_OR_RETURN(uint64_t*, allocated_bm,
-                           arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
-          bm = allocated_bm;
-          if (rows_ > 0) {
-            tile_detail::SetNullBitRange(bm, 0, rows_);
-            std::memset(dst_codes, 0, static_cast<size_t>(rows_) * code_bytes);
-          }
-        }
-        c.dict = dict;
-        c.dict_codes = dst_codes;
-        c.dict_null_bm = bm;
-        c.dict_slices = dict_slices;
-        c.dict_size = static_cast<uint32_t>(entry_count);
-        c.dict_code_bytes = code_bytes;
-        c.dict_id = dict_id;
-        c.dict_gen = dict_gen;
-        c.dict_ordered = dict->codes_follow_string_order &&
-                         c.collation != Collation::kCaseInsensitive;
-        c.dict_ascii_only = dict->ascii_only;
-        if (dict_pin) {
-          pins_.push_back(dict_pin);
-        }
-      } else if (nulls != nullptr && c.dict_null_bm == nullptr) {
-        ASSIGN_OR_RETURN(uint64_t*, bm,
-                         arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
-        c.dict_null_bm = bm;
-      }
+    if (CanAppendDictColumn(c, dict, entry_count, code_bytes)) {
+      RETURN_IF_FAIL(EnsureDictColumn(c, dict, dict_pin, dict_id, dict_gen,
+                                      entry_count, code_bytes,
+                                      nulls != nullptr));
       uint8_t* dst = c.dict_codes + (static_cast<size_t>(rows_) * code_bytes);
+      if (nulls == nullptr) {
+        return CopyValidatedDictCodesNoNulls(codes, dst, c.dict_size,
+                                             code_bytes, count)
+                   ? Status::kSuccess
+                   : Status::kCorrupt;
+      }
       uint64_t* bm = c.dict_null_bm;
       for (size_t i = 0; i < count; ++i) {
-        if (nulls != nullptr && nulls[i] != 0U) {
+        if (nulls[i] != 0U) {
           tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
           std::memset(dst + (i * code_bytes), 0, code_bytes);
           ++c.null_count;
@@ -5632,6 +6277,78 @@ struct ParallelTableScanSource::ScanTileWriter {
     return Status::kSuccess;
   }
 
+  [[nodiscard]] Status AppendDictCodesU8Gather(
+      size_t dc, const LSTableColumnDictionary* dict, const BufferPin& dict_pin,
+      uint64_t dict_id, uint64_t dict_gen, const uint8_t* src_codes,
+      const uint32_t* rel_sel, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+      return Status::kSuccess;
+    }
+    Col& c = cols_[dc];
+    const size_t entry_count = dict->StringEntryCount();
+    if (CanAppendDictColumn(c, dict, entry_count, /*code_bytes=*/1)) {
+      RETURN_IF_FAIL(EnsureDictColumn(c, dict, dict_pin, dict_id, dict_gen,
+                                      entry_count, /*code_bytes=*/1,
+                                      nulls != nullptr));
+      uint8_t* __restrict dst = c.dict_codes + rows_;
+      const uint32_t dsz = c.dict_size;
+      if (nulls == nullptr) {
+        if (dsz < 256U) {
+          uint8_t max_code = 0;
+          for (size_t i = 0; i < count; ++i) {
+            const uint8_t code = src_codes[rel_sel[i]];
+            dst[i] = code;
+            max_code = std::max(max_code, code);
+          }
+          if (max_code >= dsz) {
+            return Status::kCorrupt;
+          }
+        } else {
+          for (size_t i = 0; i < count; ++i) {
+            dst[i] = src_codes[rel_sel[i]];
+          }
+        }
+        return Status::kSuccess;
+      }
+      uint64_t* bm = c.dict_null_bm;
+      for (size_t i = 0; i < count; ++i) {
+        if (nulls[i] != 0U) {
+          tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
+          dst[i] = 0;
+          ++c.null_count;
+        } else {
+          const uint8_t code = src_codes[rel_sel[i]];
+          if (code >= dsz) {
+            return Status::kCorrupt;
+          }
+          dst[i] = code;
+        }
+      }
+      return Status::kSuccess;
+    }
+    std::array<std::string_view, kDefaultVectorSize> strings;
+    size_t pos = 0;
+    while (pos < count) {
+      const size_t step = std::min(strings.size(), count - pos);
+      for (size_t i = 0; i < step; ++i) {
+        if (nulls != nullptr && nulls[pos + i] != 0U) {
+          strings[i] = std::string_view{};
+        } else {
+          const uint8_t code = src_codes[rel_sel[pos + i]];
+          if (code >= entry_count) {
+            return Status::kCorrupt;
+          }
+          strings[i] = dict->StringEntryAt(code);
+        }
+      }
+      RETURN_IF_FAIL(AppendStrings(dc, strings.data(),
+                                   nulls != nullptr ? nulls + pos : nullptr,
+                                   step, pos));
+      pos += step;
+    }
+    return Status::kSuccess;
+  }
+
   [[nodiscard]] Status AppendStrings(size_t dc, const std::string_view* values,
                                      const uint8_t* nulls, size_t count,
                                      size_t row_offset = 0) {
@@ -5639,10 +6356,10 @@ struct ParallelTableScanSource::ScanTileWriter {
       return Status::kSuccess;
     }
     Col& c = cols_[dc];
-    RETURN_IF_FAIL(EnsureWriter(c));
+    RETURN_IF_FAIL(EnsureWriter(c, nulls != nullptr));
     const uint32_t base = rows_ + static_cast<uint32_t>(row_offset);
     StringSlice* dst = c.writer.DataAs<StringSlice>() + base;
-    uint64_t* bm = c.writer.NullBitmap();
+    uint64_t* bm = WriterNullBitmap(c);
     for (size_t i = 0; i < count; ++i) {
       if (nulls != nullptr && nulls[i] != 0U) {
         tile_detail::SetNullBit(bm, base + static_cast<uint32_t>(i));
@@ -5679,7 +6396,7 @@ struct ParallelTableScanSource::ScanTileWriter {
           scol.phys_type.kind == PhysTypeKind::kBoxedValue ||
           c.phys_type.kind == PhysTypeKind::kBoxedValue) {
         RETURN_IF_FAIL(EnsureBoxedWriter(c, scol));
-        uint64_t* bm = c.writer.NullBitmap();
+        uint64_t* bm = WriterNullBitmap(c);
         Value* dst = c.writer.DataAs<Value>() + rows_;
         const bool has_nulls = scol.HasNulls();
         for (uint32_t i = 0; i < n; ++i) {
@@ -5702,8 +6419,8 @@ struct ParallelTableScanSource::ScanTileWriter {
           scol.meta.dict.values != nullptr && scol.data != nullptr &&
           (scol.meta.dict.code_bytes == 1U || scol.meta.dict.code_bytes == 2U ||
            scol.meta.dict.code_bytes == 4U) &&
-          !c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
-          c.dict == nullptr &&
+          !c.writer.Active() && !c.has_for_bp && !c.has_borrowed_flat &&
+          c.rle_count == 0 && c.dict == nullptr &&
           (rows_ == 0 || (c.dict_slices != nullptr && c.dict_id != 0U &&
                           c.dict_id == scol.meta.dict.dict_id &&
                           c.dict_gen == scol.meta.dict.gen &&
@@ -5759,7 +6476,7 @@ struct ParallelTableScanSource::ScanTileWriter {
         continue;
       }
       RETURN_IF_FAIL(EnsureWriter(c));
-      uint64_t* bm = c.writer.NullBitmap();
+      uint64_t* bm = WriterNullBitmap(c);
       const bool has_nulls = scol.HasNulls();
       if (c.phys_type.kind == PhysTypeKind::kI64) {
         int64_t* dst = c.writer.DataAs<int64_t>() + rows_;
@@ -5970,6 +6687,24 @@ struct ParallelTableScanSource::ScanTileWriter {
         };
         cv.meta.for_bp = c.for_bp_meta;
         out_cols.push_back(cv);
+      } else if (c.has_borrowed_flat) {
+        TileColumnView cv;
+        cv.data = c.borrowed_flat_data;
+        cv.null_bm = nullptr;
+        cv.phys_rows = rows_;
+        cv.null_count = 0;
+        cv.logical_type = c.type;
+        cv.phys_type = c.phys_type;
+        cv.encoding = TileEncoding::kFlat;
+        cv.collation = c.collation;
+        cv.is_bool = c.is_bool;
+        cv.repr = ReprFacts{
+            .alias_set = ReprFacts::kUnknownAliasSet,
+            .alignment = c.borrowed_flat_align,
+            .tail_padding_bytes = c.borrowed_flat_tail_pad,
+            .slice_zero_padded = false,
+        };
+        out_cols.push_back(cv);
       } else if (!c.writer.Active()) {
         auto cv =
             TileColumnView::MakeConstNull(c.type, c.phys_type, rows_, *arena_);
@@ -5982,7 +6717,16 @@ struct ParallelTableScanSource::ScanTileWriter {
         view.is_bool = c.is_bool;
         out_cols.push_back(view);
       } else {
-        TileColumnView view = c.writer.Commit(rows_, c.null_count);
+        TileColumnView view = c.writer.Commit(
+            rows_, c.extra_null_bm == nullptr ? c.null_count : uint32_t{0});
+        if (c.extra_null_bm != nullptr && c.null_count > 0) {
+          const size_t words = TileNullWords(rows_);
+          if (const uint32_t rem = rows_ & 63U; rem != 0U) {
+            c.extra_null_bm[words - 1U] &= ((uint64_t{1} << rem) - 1ULL);
+          }
+          view.null_bm = c.extra_null_bm;
+          view.null_count = c.null_count;
+        }
         view.is_heterogeneous = c.is_heterogeneous;
         view.has_mixed_collation = c.has_mixed_collation;
         view.is_json = c.is_json;
@@ -6132,30 +6876,38 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
             uint8_t*, codes,
             arena.AllocTypedPadded<uint8_t>(count_u32 * code_bytes, false));
         const uint8_t* src_codes = batch->varchar_dict_codes[vslot].data();
-        for (uint32_t r = 0; r < count_u32; ++r) {
-          const bool is_null = null_ptr != nullptr && null_ptr[r] != 0U;
-          uint32_t code = 0;
-          if (code_bytes == 1) {
-            code = src_codes[r];
-          } else if (code_bytes == 2) {
-            uint16_t c16 = 0;
-            std::memcpy(&c16, src_codes + (static_cast<size_t>(r) * 2),
-                        sizeof(c16));
-            code = c16;
-          } else {
-            std::memcpy(&code, src_codes + (static_cast<size_t>(r) * 4),
-                        sizeof(code));
-          }
-          if (!is_null && code >= entries.size()) {
+        if (null_ptr == nullptr) {
+          if (!CopyValidatedDictCodesNoNulls(
+                  src_codes, codes, static_cast<uint32_t>(entries.size()),
+                  code_bytes, count_u32)) {
             return Status::kCorrupt;
           }
-          if (is_null) {
-            std::memset(codes + (static_cast<size_t>(r) * code_bytes), 0,
-                        code_bytes);
-          } else {
-            std::memcpy(codes + (static_cast<size_t>(r) * code_bytes),
-                        src_codes + (static_cast<size_t>(r) * code_bytes),
-                        code_bytes);
+        } else {
+          for (uint32_t r = 0; r < count_u32; ++r) {
+            const bool is_null = null_ptr[r] != 0U;
+            uint32_t code = 0;
+            if (code_bytes == 1) {
+              code = src_codes[r];
+            } else if (code_bytes == 2) {
+              uint16_t c16 = 0;
+              std::memcpy(&c16, src_codes + (static_cast<size_t>(r) * 2),
+                          sizeof(c16));
+              code = c16;
+            } else {
+              std::memcpy(&code, src_codes + (static_cast<size_t>(r) * 4),
+                          sizeof(code));
+            }
+            if (!is_null && code >= entries.size()) {
+              return Status::kCorrupt;
+            }
+            if (is_null) {
+              std::memset(codes + (static_cast<size_t>(r) * code_bytes), 0,
+                          code_bytes);
+            } else {
+              std::memcpy(codes + (static_cast<size_t>(r) * code_bytes),
+                          src_codes + (static_cast<size_t>(r) * code_bytes),
+                          code_bytes);
+            }
           }
         }
         pins.push_back(BufferPin::Wrap(dict_pin));
@@ -6321,10 +7073,12 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
 }
 
 bool ParallelTableScanSource::CanReadRuns() const noexcept {
-  if (!opened_ || !lstable_fast_path_ || capture_positions_ || row_filter_ ||
-      !emit_slots_.empty() || !peek_compares_.empty() ||
-      !varchar_peek_compares_.empty() || HasRuntimeFilters() || search_hint_ ||
-      !parachute_specs_.empty() || parachute_active_ || !OutputColumnCount() ||
+  if (!opened_ || !lstable_fast_path_ ||
+      (lstable_store_ != nullptr && lstable_store_->is_block_lazy) ||
+      capture_positions_ || row_filter_ || !emit_slots_.empty() ||
+      !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
+      HasRuntimeFilters() || search_hint_ || !parachute_specs_.empty() ||
+      parachute_active_ || !OutputColumnCount() ||
       output_schema_.ColumnCount() != OutputColumnCount())
     return false;
   for (size_t i = 0; i < OutputColumnCount(); ++i) {
@@ -6373,12 +7127,16 @@ namespace {
 
 void ApplyCompositeRuntimeFiltersToTile(
     const TileView& tile, std::span<const CompositeRuntimeFilterEntry> filters,
-    std::vector<uint32_t>* sel, std::string* tuple_buf) noexcept {
+    std::vector<uint32_t>* sel, std::string* tuple_buf,
+    std::span<const uint8_t> order = {}) noexcept {
   if (filters.empty() || sel->empty()) {
     return;
   }
   const bool has_sel = tile.HasSelection();
-  for (const auto& cf : filters) {
+  const size_t n_cf = filters.size();
+  const bool use_order = order.size() == n_cf;
+  for (size_t cfi = 0; cfi < n_cf; ++cfi) {
+    const auto& cf = filters[use_order ? order[cfi] : cfi];
     if (cf.group == nullptr) {
       continue;
     }
@@ -6411,6 +7169,50 @@ void ApplyCompositeRuntimeFiltersToTile(
       cf.group->RecordRejected(before);
       sel->clear();
       return;
+    }
+    if (cf.group->IsDynamicallyBypassed()) {
+      bool any_nullable = false;
+      for (size_t j = 0; j < k; ++j) {
+        if (cf.output_cols[j] < tile.ColumnCount() &&
+            tile.Col(cf.output_cols[j]).HasNulls()) {
+          any_nullable = true;
+          break;
+        }
+      }
+      if (!has_sel && !any_nullable) {
+        continue;
+      }
+      size_t out_idx = 0;
+      for (size_t i = 0; i < before; ++i) {
+        const uint32_t r = (*sel)[i];
+        const uint32_t pr = has_sel ? tile.MapRow(r) : r;
+        if (pr == kNullRowIndex) {
+          continue;
+        }
+        bool any_null = false;
+        if (any_nullable) {
+          for (size_t j = 0; j < k; ++j) {
+            if (cf.output_cols[j] < tile.ColumnCount()) {
+              const TileColumnView& col = tile.Col(cf.output_cols[j]);
+              if (col.HasNulls() && col.IsNullPhysical(pr)) {
+                any_null = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!any_null) {
+          (*sel)[out_idx++] = r;
+        }
+      }
+      if (before > out_idx) {
+        cf.group->RecordRejected(before - out_idx);
+      }
+      sel->resize(out_idx);
+      if (out_idx == 0) {
+        return;
+      }
+      continue;
     }
     bool supported = true;
     bool all_int = true;
@@ -6564,7 +7366,11 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
     if (!HasRuntimeFilters() || w->filter_sel.empty()) {
       return;
     }
-    for (const auto& rf : runtime_filters_) {
+    const auto rf_order = RefreshWorkerRfOrder<AdaptiveClusterState::kMaxRf>(
+        runtime_filters_, &w->pred_order.rf_order,
+        &w->pred_order.rf_order_count, &w->pred_order.rf_order_batches, ctx);
+    for (size_t rfi = 0; rfi < runtime_filters_.size(); ++rfi) {
+      const auto& rf = runtime_filters_[rf_order.empty() ? rfi : rf_order[rfi]];
       if (rf.group == nullptr) {
         continue;
       }
@@ -6584,6 +7390,29 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
         return;
       }
       if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef) {
+        continue;
+      }
+      if (rf.group->IsDynamicallyBypassed()) {
+        const bool has_nulls = col.HasNulls();
+        if (!has_sel && !has_nulls) {
+          continue;
+        }
+        const size_t before = w->filter_sel.size();
+        size_t out_idx = 0;
+        for (size_t i = 0; i < before; ++i) {
+          const uint32_t r = w->filter_sel[i];
+          const uint32_t pr = has_sel ? tile.MapRow(r) : r;
+          if (pr != kNullRowIndex && (!has_nulls || !col.IsNullPhysical(pr))) {
+            w->filter_sel[out_idx++] = r;
+          }
+        }
+        if (before > out_idx) {
+          rf.group->RecordRejected(before - out_idx);
+        }
+        w->filter_sel.resize(out_idx);
+        if (out_idx == 0) {
+          return;
+        }
         continue;
       }
       if (col.logical_type == ValueType::kDouble) {
@@ -6648,7 +7477,14 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
         return;
       }
     }
-    for (const auto& vf : varchar_runtime_filters_) {
+    const auto vf_order =
+        RefreshWorkerRfOrder<AdaptiveClusterState::kMaxVarcharRf>(
+            varchar_runtime_filters_, &w->pred_order.vf_order,
+            &w->pred_order.vf_order_count, &w->pred_order.vf_order_batches,
+            ctx);
+    for (size_t vfi = 0; vfi < varchar_runtime_filters_.size(); ++vfi) {
+      const auto& vf =
+          varchar_runtime_filters_[vf_order.empty() ? vfi : vf_order[vfi]];
       if (vf.group == nullptr) {
         continue;
       }
@@ -6675,6 +7511,28 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
       }
       const bool has_nulls = col.HasNulls();
       const RuntimeFilterGroup& grp = *vf.group;
+      if (grp.IsDynamicallyBypassed()) {
+        if (!has_sel && !has_nulls) {
+          continue;
+        }
+        const size_t before = w->filter_sel.size();
+        size_t out_idx = 0;
+        for (size_t i = 0; i < before; ++i) {
+          const uint32_t r = w->filter_sel[i];
+          const uint32_t pr = has_sel ? tile.MapRow(r) : r;
+          if (pr != kNullRowIndex && (!has_nulls || !col.IsNullPhysical(pr))) {
+            w->filter_sel[out_idx++] = r;
+          }
+        }
+        if (before > out_idx) {
+          grp.RecordRejected(before - out_idx);
+        }
+        w->filter_sel.resize(out_idx);
+        if (out_idx == 0) {
+          return;
+        }
+        continue;
+      }
       const size_t before = w->filter_sel.size();
       size_t out_idx = 0;
       if ((col.logical_type == ValueType::kVarChar ||
@@ -6718,8 +7576,13 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
         return;
       }
     }
+    const auto cf_order =
+        RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+            composite_runtime_filters_, &w->pred_order.cf_order,
+            &w->pred_order.cf_order_count, &w->pred_order.cf_order_batches,
+            ctx);
     ApplyCompositeRuntimeFiltersToTile(tile, composite_runtime_filters_,
-                                       &w->filter_sel, &w->tuple_buf);
+                                       &w->filter_sel, &w->tuple_buf, cf_order);
   };
   if (row_filter_ == nullptr) {
     w->filter_sel.resize(n);
@@ -6889,19 +7752,23 @@ template <bool IsGather>
 Status ParallelTableScanSource::AppendLSTableBlockRows(
     const LSTablePageBlock& block, uint32_t r0, size_t count,
     const uint32_t* rel_sel, ScanTileWriter* dst, bool emit_only,
-    std::vector<PaxPackedCacheEntry>* pax_cache) const {
+    std::vector<PaxPackedCacheEntry>* pax_cache,
+    std::span<const BufferPin> col_pins) const {
   if (count == 0) {
     return Status::kSuccess;
   }
+  auto pin_col = [&](slot_t tc) -> Status {
+    return (tc < col_pins.size() && col_pins[tc]) ? dst->AddPin(col_pins[tc])
+                                                  : Status::kSuccess;
+  };
   const RowMapping rows{r0, IsGather ? rel_sel : nullptr};
   const size_t base_pos = dst->Size();
   const bool narrow = emit_only && !emit_slots_.empty();
   const size_t col_count =
       narrow ? emit_slots_.size() : output_schema_.ColumnCount();
-  std::array<int64_t, kDefaultVectorSize> ints{};
-  std::array<double, kDefaultVectorSize> doubles{};
+  std::array<int64_t, kDefaultVectorSize> ints;
   std::array<std::string_view, kDefaultVectorSize> strings;
-  std::array<uint8_t, kDefaultVectorSize> gathered_nulls{};
+  std::array<uint8_t, kDefaultVectorSize> gathered_nulls;
   for (size_t dc = 0; dc < col_count; ++dc) {
     const size_t oc = narrow ? emit_slots_[dc] : dc;
     const slot_t tc = TableColumnSlot(oc);
@@ -6989,16 +7856,11 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
               dc, cb.dict, pin, dict_id, dict_gen, /*code_bytes=*/1,
               cb.dict_codes.data() + r0, null_ptr, count));
         } else {
-          std::array<uint8_t, kDefaultVectorSize> dict_code_buf;
-          for (size_t i = 0; i < count; ++i) {
-            dict_code_buf[i] = (null_ptr != nullptr && null_ptr[i] != 0U)
-                                   ? uint8_t{0}
-                                   : cb.dict_codes[rows[i]];
-          }
-          RETURN_IF_FAIL(dst->AppendDictCodes(
-              dc, cb.dict, pin, dict_id, dict_gen, /*code_bytes=*/1,
-              dict_code_buf.data(), null_ptr, count));
+          RETURN_IF_FAIL(dst->AppendDictCodesU8Gather(
+              dc, cb.dict, pin, dict_id, dict_gen, cb.dict_codes.data() + r0,
+              rel_sel, null_ptr, count));
         }
+        RETURN_IF_FAIL(pin_col(tc));
         continue;
       }
       if (col_type == ValueType::kVarChar && cb.dict != nullptr &&
@@ -7044,6 +7906,7 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
         RETURN_IF_FAIL(dst->AppendDictCodes(dc, cb.dict, pin, dict_id, dict_gen,
                                             code_bytes, dict_code_buf.data(),
                                             null_ptr, count));
+        RETURN_IF_FAIL(pin_col(tc));
         continue;
       }
       for (size_t i = 0; i < count; ++i) {
@@ -7072,18 +7935,34 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
       } else {
         return Status::kCorrupt;
       }
-      if constexpr (!IsGather) {
-        if (null_ptr == nullptr) {
-          RETURN_IF_FAIL(dst->AppendDoubles(dc, raw, nullptr, count));
-          continue;
+      ScanTileWriter::DoubleEnvelope dbl_env;
+      if (cb.has_double_min_max) {
+        const bool has_bounds = !std::isnan(cb.min_double) &&
+                                !std::isnan(cb.max_double) &&
+                                cb.min_double <= cb.max_double;
+        if (has_bounds || cb.has_nan) {
+          dbl_env = ScanTileWriter::DoubleEnvelope{.valid = true,
+                                                   .has_bounds = has_bounds,
+                                                   .has_nan = cb.has_nan,
+                                                   .min_v = cb.min_double,
+                                                   .max_v = cb.max_double};
         }
       }
-      for (size_t i = 0; i < count; ++i) {
-        const uint32_t idx = IsGather ? rel_sel[i] : static_cast<uint32_t>(i);
-        doubles[i] =
-            (null_ptr != nullptr && null_ptr[i] != 0U) ? 0.0 : raw[idx];
+      if constexpr (!IsGather) {
+        if (null_ptr == nullptr && pax_num.empty() &&
+            lstable_store_ != nullptr && dst->CanAcceptBorrowedFlat(dc)) {
+          const BufferPin extra_pin =
+              (tc < col_pins.size()) ? col_pins[tc] : BufferPin{};
+          RETURN_IF_FAIL(dst->AppendBorrowedFlatDouble(
+              dc, raw, PointerAlignmentUpTo64(raw),
+              BufferPin::Wrap(lstable_store_), extra_pin, count, dbl_env));
+          continue;
+        }
+        RETURN_IF_FAIL(dst->AppendDoubles(dc, raw, null_ptr, count, dbl_env));
+      } else {
+        RETURN_IF_FAIL(dst->AppendDoublesGather(dc, raw, rel_sel, null_ptr,
+                                                count, dbl_env));
       }
-      RETURN_IF_FAIL(dst->AppendDoubles(dc, doubles.data(), null_ptr, count));
     } else {
       if constexpr (!IsGather) {
         if (null_ptr == nullptr && !cb.is_unsigned &&
@@ -7192,6 +8071,7 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
                   dc, pv->deltas.data(), meta, align, tail_pad,
                   BufferPin::Wrap(lstable_store_), null_ptr, count,
                   cb.has_min_max && !cb.is_unsigned, cb.min_int, cb.max_int));
+              RETURN_IF_FAIL(pin_col(tc));
               continue;
             }
           } else if (cb.dict == nullptr && !cb.is_unsigned &&
@@ -7218,6 +8098,7 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
                 dc, ptr, meta, align, tail_pad, BufferPin::Wrap(lstable_store_),
                 null_ptr, count, cb.has_min_max && !cb.is_unsigned, cb.min_int,
                 cb.max_int));
+            RETURN_IF_FAIL(pin_col(tc));
             continue;
           }
         }
@@ -7248,26 +8129,42 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
                                        null_ptr, count));
         continue;
       }
+      const ScanTileWriter::IntEnvelope int_env =
+          (!cb.is_unsigned && cb.has_min_max && cb.min_int <= cb.max_int)
+              ? ScanTileWriter::IntEnvelope{.valid = true,
+                                            .min_v = cb.min_int,
+                                            .max_v = cb.max_int}
+              : ScanTileWriter::IntEnvelope{};
       if constexpr (!IsGather) {
         if (!cb.int_cells.empty()) {
-          RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false,
-                                         cb.int_cells.data() + r0, null_ptr,
-                                         count));
+          const int64_t* raw = cb.int_cells.data() + r0;
+          if (null_ptr == nullptr && lstable_store_ != nullptr &&
+              dst->CanAcceptBorrowedFlat(dc)) {
+            const BufferPin extra_pin =
+                (tc < col_pins.size()) ? col_pins[tc] : BufferPin{};
+            RETURN_IF_FAIL(dst->AppendBorrowedFlatInt(
+                dc, raw, PointerAlignmentUpTo64(raw),
+                BufferPin::Wrap(lstable_store_), extra_pin, count, int_env));
+            continue;
+          }
+          RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false, raw,
+                                         null_ptr, count, int_env));
           continue;
         }
         cb.MaterializeIntSlice(r0, count, ints.data());
+        RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false, ints.data(),
+                                       null_ptr, count, int_env));
       } else if (!cb.int_cells.empty()) {
-        const int64_t* raw = cb.int_cells.data() + r0;
-        for (size_t i = 0; i < count; ++i) {
-          ints[i] = raw[rel_sel[i]];
-        }
+        RETURN_IF_FAIL(dst->AppendIntsGather(dc, /*is_unsigned=*/false,
+                                             cb.int_cells.data() + r0, rel_sel,
+                                             null_ptr, count, int_env));
       } else {
         for (size_t i = 0; i < count; ++i) {
           ints[i] = cb.IntAt(rows[i]);
         }
+        RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false, ints.data(),
+                                       null_ptr, count, int_env));
       }
-      RETURN_IF_FAIL(dst->AppendInts(dc, /*is_unsigned=*/false, ints.data(),
-                                     null_ptr, count));
     }
   }
   dst->CommitRows(count);
@@ -7285,17 +8182,128 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
 Status ParallelTableScanSource::AppendLSTableBlockSlice(
     const LSTablePageBlock& block, uint32_t r0, size_t take,
     ScanTileWriter* dst, bool emit_only,
-    std::vector<PaxPackedCacheEntry>* pax_cache) const {
+    std::vector<PaxPackedCacheEntry>* pax_cache,
+    std::span<const BufferPin> col_pins) const {
   return AppendLSTableBlockRows<false>(block, r0, take, nullptr, dst, emit_only,
-                                       pax_cache);
+                                       pax_cache, col_pins);
 }
 
 Status ParallelTableScanSource::AppendLSTableBlockGather(
     const LSTablePageBlock& block, uint32_t r0,
     const std::vector<uint32_t>& rel_sel, ScanTileWriter* dst, bool emit_only,
-    std::vector<PaxPackedCacheEntry>* pax_cache) const {
+    std::vector<PaxPackedCacheEntry>* pax_cache,
+    std::span<const BufferPin> col_pins) const {
   return AppendLSTableBlockRows<true>(block, r0, rel_sel.size(), rel_sel.data(),
-                                      dst, emit_only, pax_cache);
+                                      dst, emit_only, pax_cache, col_pins);
+}
+
+Status ParallelTableScanSource::ResolveWorkerLSTableColumn(
+    PipelineContext* ctx, WorkerState* w, size_t bi, slot_t tc,
+    std::optional<ValueType> expected_type) const {
+  if (lstable_store_ == nullptr || table_ == nullptr ||
+      bi >= lstable_store_->blocks.size() || !lstable_store_->HasColumn(tc)) {
+    return Status::kCorrupt;
+  }
+  const size_t ncols = table_->GetSchema().ColumnCount();
+  if (tc >= ncols) {
+    return Status::kCorrupt;
+  }
+  const LSTablePageBlock& src_blk = lstable_store_->blocks[bi];
+  if (!src_blk.columns.Contains(tc)) {
+    return Status::kCorrupt;
+  }
+  if (w->lazy_block_idx != bi || w->lazy_store != lstable_store_.get()) {
+    w->ResetLazyBlockCache();
+    w->ResetPaxPackedCache();
+    w->lazy_block.page_id = src_blk.page_id;
+    w->lazy_block.page_lsn = src_blk.page_lsn;
+    w->lazy_block.row_count = src_blk.row_count;
+    w->lazy_block.has_any_null = src_blk.has_any_null;
+    w->lazy_block.identity_slots = src_blk.identity_slots;
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() {
+          if (capture_positions_ && !src_blk.identity_slots) {
+            w->lazy_block.slots = src_blk.slots;
+          } else {
+            w->lazy_block.slots.clear();
+          }
+          if (!lstable_store_->loaded_columns.empty()) {
+            w->lazy_block.columns.Project(lstable_store_->column_offsets,
+                                          src_blk.columns.Stored().size());
+          } else {
+            w->lazy_block.columns.resize(ncols);
+          }
+          w->lazy_col_resolved.assign(ncols, 0U);
+        },
+        "lazy columnar block scratch alloc failed"));
+    w->lazy_block_idx = bi;
+    w->lazy_store = lstable_store_.get();
+  }
+  if (w->lazy_col_resolved[tc] != 0U) {
+    return Status::kSuccess;
+  }
+  if (!lstable_store_->ColumnIsLazy(tc)) {
+    CopyLSTableColumnBlockShallow(src_blk.columns[tc],
+                                  &w->lazy_block.columns[tc]);
+    w->lazy_col_resolved[tc] = 1U;
+    return Status::kSuccess;
+  }
+  std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
+  bool mem_limited = false;
+  const LSTableColumnBlock* resolved = nullptr;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() {
+        resolved = lstable_store_->ResolveBlockColumn(
+            bi, tc, &transient, &mem_limited,
+            ctx != nullptr ? &ctx->grant : nullptr);
+      },
+      "lazy columnar block decode alloc failed"));
+  if (resolved == nullptr) {
+    return mem_limited
+               ? StatusError(StatusCode::kMemoryLimitExceeded,
+                             "columnar block decode memory budget exceeded")
+               : StatusError(StatusCode::kCorrupt,
+                             "lazy columnar block decode failed");
+  }
+  const ValueType check_type =
+      expected_type.value_or(table_->GetSchema().GetColumn(tc).Type());
+  const bool valid =
+      expected_type.has_value()
+          ? ValidateLSTableColumnStorage(*resolved, check_type,
+                                         src_blk.row_count,
+                                         /*strict_dict_bounds=*/true)
+          : (ValidateLSTableColumnStorage(*resolved, check_type,
+                                          src_blk.row_count,
+                                          /*strict_dict_bounds=*/true) ||
+             ValidateLSTablePeekColumnStorage(*resolved, src_blk.row_count));
+  if (!valid) {
+    return StatusError(StatusCode::kCorrupt,
+                       "lazy columnar block validation failed");
+  }
+  if (!transient.empty()) {
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() {
+          if (w->lazy_transient_pins.size() < ncols) {
+            w->lazy_transient_pins.resize(ncols);
+          }
+          if (transient.size() == 1U) {
+            std::shared_ptr<const LSTableLazyDecodedBlock> owner(
+                std::move(transient[0]));
+            w->lazy_transient_pins[tc] = BufferPin::Wrap(std::move(owner));
+          } else {
+            auto owner = std::make_shared<
+                std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>>(
+                std::move(transient));
+            w->lazy_transient_pins[tc] = BufferPin::Wrap(std::move(owner));
+          }
+          w->has_lazy_transient_pins = true;
+        },
+        "lazy columnar block pin alloc failed"));
+  }
+  CopyLSTableColumnBlockShallow(*resolved, &w->lazy_block.columns[tc]);
+  w->lazy_block.has_any_null = w->lazy_block.has_any_null || resolved->has_null;
+  w->lazy_col_resolved[tc] = 1U;
+  return Status::kSuccess;
 }
 
 std::span<const slot_t> ParallelTableScanSource::CompressedFilterColumns()
@@ -7766,9 +8774,14 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
           }
           for (size_t k = 0; k < prog.num_inputs; ++k) {
             const auto& sb = spec.bounds[k];
-            if (!sb.active) continue;
             const auto& cb = *columns[predicate->input_columns[k]];
-            if (cb.type != sb.type || (sb.no_null && cb.has_null)) {
+            const bool need_nn = sb.no_null || (k < spec.not_null.size() &&
+                                                spec.not_null[k] != 0);
+            if (need_nn && cb.has_null) {
+              return false;
+            }
+            if (!sb.active) continue;
+            if (cb.type != sb.type) {
               return false;
             }
             if (sb.type == ValueType::kDouble) {
@@ -7794,54 +8807,77 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
                 GuardedStageKernel::FrameGuardSpec* out_spec_buf,
                 const GuardedStageKernel::FrameGuardSpec** out_spec)
             -> const StageInputGuards* {
-          enc_zm_storage.assign(prog.num_inputs, ZoneMap{});
-          enc_g_zms.assign(prog.num_inputs, Guard<const ZoneMap*>(nullptr));
-          out_spec_buf->bounds.assign(prog.num_inputs, {});
-          out_spec_buf->frame_literals.clear();
-          bool any_enc_zm = false;
-          for (size_t k = 0; k < prog.num_inputs; ++k) {
-            const auto& cb = *columns[predicate->input_columns[k]];
-            ZoneMap raw_zm;
-            if (!cb.is_unsigned && cb.has_min_max &&
-                (cb.type == ValueType::kInt64 || cb.type == ValueType::kDate ||
-                 cb.type == ValueType::kTime) &&
-                cb.min_int <= cb.max_int) {
-              if (cb.type == ValueType::kDate) {
-                raw_zm.AddDateRange(cb.min_int, cb.max_int, 1);
+          auto populate_packed = [&](bool preserve_no_null, bool* any_no_null) {
+            enc_zm_storage.assign(prog.num_inputs, ZoneMap{});
+            enc_g_zms.assign(prog.num_inputs, Guard<const ZoneMap*>(nullptr));
+            out_spec_buf->bounds.assign(prog.num_inputs, {});
+            out_spec_buf->not_null.clear();
+            out_spec_buf->frame_literals.clear();
+            bool any_enc_zm = false;
+            *any_no_null = false;
+            for (size_t k = 0; k < prog.num_inputs; ++k) {
+              const auto& cb = *columns[predicate->input_columns[k]];
+              ZoneMap raw_zm;
+              if (!cb.is_unsigned && cb.has_min_max &&
+                  (cb.type == ValueType::kInt64 ||
+                   cb.type == ValueType::kDate ||
+                   cb.type == ValueType::kTime) &&
+                  cb.min_int <= cb.max_int) {
+                if (cb.type == ValueType::kDate) {
+                  raw_zm.AddDateRange(cb.min_int, cb.max_int, 1);
+                } else {
+                  raw_zm.AddIntRange(cb.min_int, cb.max_int, 1);
+                }
+              } else if (cb.type == ValueType::kDouble &&
+                         cb.has_double_min_max && !cb.has_nan &&
+                         std::isfinite(cb.min_double) &&
+                         std::isfinite(cb.max_double) &&
+                         cb.min_double <= cb.max_double) {
+                raw_zm.AddDoubleRange(cb.min_double, cb.max_double,
+                                      /*has_bounds=*/true, /*saw_nan=*/false,
+                                      1);
               } else {
-                raw_zm.AddIntRange(cb.min_int, cb.max_int, 1);
+                continue;
               }
-            } else if (cb.type == ValueType::kDouble && cb.has_double_min_max &&
-                       !cb.has_nan && std::isfinite(cb.min_double) &&
-                       std::isfinite(cb.max_double) &&
-                       cb.min_double <= cb.max_double) {
-              raw_zm.AddDoubleRange(cb.min_double, cb.max_double,
-                                    /*has_bounds=*/true, /*saw_nan=*/false, 1);
-            } else {
-              continue;
+              if (cb.has_null) {
+                raw_zm.AddNulls(1);
+              } else {
+                *any_no_null = true;
+              }
+              if (const ZoneMap* wz = BuildWidenedZoneMapGuard(
+                      &raw_zm, &enc_zm_storage[k], &out_spec_buf->bounds[k],
+                      preserve_no_null)) {
+                enc_g_zms[k] = Guard<const ZoneMap*>(wz);
+                any_enc_zm = true;
+              }
             }
-            if (const ZoneMap* wz = BuildWidenedZoneMapGuard(
-                    &raw_zm, &enc_zm_storage[k], &out_spec_buf->bounds[k])) {
-              enc_g_zms[k] = Guard<const ZoneMap*>(wz);
-              any_enc_zm = true;
+            if (!any_enc_zm) return false;
+            const size_t nframe = std::min<size_t>(
+                predicate->cold.literals.words.size(), prog.num_frame_slots);
+            if (nframe > 0) {
+              out_spec_buf->frame_literals.assign(
+                  predicate->cold.literals.words.begin(),
+                  predicate->cold.literals.words.begin() +
+                      static_cast<std::ptrdiff_t>(nframe));
             }
-          }
-          if (!any_enc_zm) return nullptr;
-          const size_t nframe = std::min<size_t>(
-              predicate->cold.literals.words.size(), prog.num_frame_slots);
-          if (nframe > 0) {
-            out_spec_buf->frame_literals.assign(
-                predicate->cold.literals.words.begin(),
-                predicate->cold.literals.words.begin() +
-                    static_cast<std::ptrdiff_t>(nframe));
-          }
-          *out_guards = StageInputGuards{
-              .zone_maps = std::span(enc_g_zms).first(prog.num_inputs),
-              .frame_literals = out_spec_buf->frame_literals,
+            *out_guards = StageInputGuards{
+                .zone_maps = std::span(enc_g_zms).first(prog.num_inputs),
+                .frame_literals = out_spec_buf->frame_literals,
+            };
+            return true;
           };
+          bool any_no_null = false;
+          if (!populate_packed(/*preserve_no_null=*/false, &any_no_null)) {
+            return nullptr;
+          }
           if (!StageGuardUnlocksFact(prog, /*is_selection=*/true,
                                      *out_guards)) {
-            return nullptr;
+            if (!any_no_null ||
+                !populate_packed(/*preserve_no_null=*/true, &any_no_null) ||
+                !StageGuardUnlocksFact(prog, /*is_selection=*/true,
+                                       *out_guards)) {
+              return nullptr;
+            }
           }
           *out_spec = out_spec_buf;
           return out_guards;
@@ -9097,8 +10133,14 @@ bool EvalLSTableBlockFilter(
     if (use_adaptive_rf && adaptive->rf_count != n_rf) {
       adaptive->rf_count = n_rf;
       adaptive->rf_batches = 0;
+      std::array<uint8_t, AdaptiveClusterState::kMaxRf> init_order{};
+      ComputeRuntimeFilterOrder<AdaptiveClusterState::kMaxRf>(runtime_filters,
+                                                              &init_order);
       for (size_t i = 0; i < n_rf; ++i) {
-        adaptive->rf[i] = {static_cast<uint8_t>(i), 3, 0, 0};
+        const uint8_t idx = init_order[i];
+        const bool dense = runtime_filters[idx].group != nullptr &&
+                           runtime_filters[idx].group->has_dense_bits();
+        adaptive->rf[i] = {idx, static_cast<uint8_t>(dense ? 2U : 3U), 0, 0};
       }
     }
     for (size_t rfi = 0; rfi < n_rf; ++rfi) {
@@ -9125,6 +10167,25 @@ bool EvalLSTableBlockFilter(
                                  ? (cb.Nulls().data() + r0)
                                  : nullptr;
       const RuntimeFilterGroup& grp = *rf.group;
+      if (grp.IsDynamicallyBypassed()) {
+        if (nulls != nullptr) {
+          apply_all_true(nulls, first, out_sel);
+          const size_t after = first ? take : out_sel->size();
+          if (before > after) {
+            grp.RecordRejected(before - after);
+          }
+          if (!first && out_sel->empty()) {
+            if (use_adaptive_rf &&
+                (++adaptive->rf_batches %
+                 AdaptiveClusterState::kReevalStride) == 0U) {
+              MaybeReorderAdaptiveRfEntries(runtime_filters,
+                                            adaptive->rf.data(), n_rf, ctx);
+            }
+            return true;
+          }
+        }
+        continue;
+      }
       if (cb.int_cells.empty() && cb.for_width == 0 &&
           !HasValidLSTablePaxBlock(cb, block.row_count)) {
         if (grp.Reject(cb.for_base)) {
@@ -9175,14 +10236,16 @@ bool EvalLSTableBlockFilter(
       if (!first && out_sel->empty()) {
         if (use_adaptive_rf && (++adaptive->rf_batches %
                                 AdaptiveClusterState::kReevalStride) == 0U) {
-          MaybeReorderAdaptiveClusters(adaptive->rf.data(), n_rf, ctx);
+          MaybeReorderAdaptiveRfEntries(runtime_filters, adaptive->rf.data(),
+                                        n_rf, ctx);
         }
         return true;
       }
     }
     if (use_adaptive_rf &&
         (++adaptive->rf_batches % AdaptiveClusterState::kReevalStride) == 0U) {
-      MaybeReorderAdaptiveClusters(adaptive->rf.data(), n_rf, ctx);
+      MaybeReorderAdaptiveRfEntries(runtime_filters, adaptive->rf.data(), n_rf,
+                                    ctx);
     }
   }
   if (has_column_payload && row_filter != nullptr) {
@@ -9266,9 +10329,13 @@ bool CanEvalCompositeRuntimeFiltersOnLSTableBlock(
 void ApplyCompositeRuntimeFiltersOnLSTableBlock(
     const LSTablePageBlock& block, uint32_t r0, size_t take,
     std::span<const CompositeRuntimeFilterEntry> filters, bool& first,
-    std::vector<uint32_t>* out_sel, std::string* tuple_buf) noexcept {
+    std::vector<uint32_t>* out_sel, std::string* tuple_buf,
+    std::span<const uint8_t> order = {}) noexcept {
   const size_t slice_end = static_cast<size_t>(r0) + take;
-  for (const auto& cf : filters) {
+  const size_t n_cf = filters.size();
+  const bool use_order = order.size() == n_cf;
+  for (size_t cfi = 0; cfi < n_cf; ++cfi) {
+    const auto& cf = filters[use_order ? order[cfi] : cfi];
     if (cf.group == nullptr) {
       continue;
     }
@@ -9296,6 +10363,35 @@ void ApplyCompositeRuntimeFiltersOnLSTableBlock(
     }
     const size_t k = cf.table_cols.size();
     const RuntimeFilterGroup& grp = *cf.group;
+    if (grp.IsDynamicallyBypassed()) {
+      const bool any_nullable =
+          std::ranges::any_of(cf.table_cols, [&](slot_t tc) noexcept {
+            const LSTableColumnBlock& cb = block.columns[tc];
+            return cb.has_null && cb.Nulls().size() >= slice_end;
+          });
+      if (!any_nullable) {
+        continue;
+      }
+      FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+        const size_t row_idx = static_cast<size_t>(r0) + r;
+        for (size_t j = 0; j < k; ++j) {
+          const LSTableColumnBlock& cb = block.columns[cf.table_cols[j]];
+          if (cb.has_null && cb.Nulls().size() >= slice_end &&
+              cb.Nulls()[row_idx] != 0U) {
+            return false;
+          }
+        }
+        return true;
+      });
+      first = false;
+      if (before > out_sel->size()) {
+        grp.RecordRejected(before - out_sel->size());
+      }
+      if (out_sel->empty()) {
+        return;
+      }
+      continue;
+    }
     bool all_int = true;
     for (size_t j = 0; j < k; ++j) {
       if (block.columns[cf.table_cols[j]].type == ValueType::kVarChar) {
@@ -9428,7 +10524,15 @@ bool EvalLSTableBlockSimpleWithBuf(
           adaptive)) {
     return false;
   }
-  for (const auto& vf : varchar_runtime_filters) {
+  const std::span<const uint8_t> vf_order =
+      adaptive != nullptr
+          ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxVarcharRf>(
+                varchar_runtime_filters, &adaptive->vf_order,
+                &adaptive->vf_order_count, &adaptive->vf_order_batches, ctx)
+          : std::span<const uint8_t>{};
+  for (size_t vfi = 0; vfi < varchar_runtime_filters.size(); ++vfi) {
+    const auto& vf =
+        varchar_runtime_filters[vf_order.empty() ? vfi : vf_order[vfi]];
     if (vf.group == nullptr) {
       continue;
     }
@@ -9451,6 +10555,20 @@ bool EvalLSTableBlockSimpleWithBuf(
                                ? (cb.Nulls().data() + r0)
                                : nullptr;
     const RuntimeFilterGroup& grp = *vf.group;
+    if (grp.IsDynamicallyBypassed()) {
+      if (nulls != nullptr) {
+        FilterIndices(take, first, out_sel,
+                      [&](size_t r) noexcept { return nulls[r] == 0U; });
+        first = false;
+        if (before > out_sel->size()) {
+          grp.RecordRejected(before - out_sel->size());
+        }
+        if (out_sel->empty()) {
+          return true;
+        }
+      }
+      continue;
+    }
     const bool has_narrow_dict = cb.dict != nullptr && cb.dict->active &&
                                  !cb.is_const_code &&
                                  cb.dict_codes.size() >= slice_end;
@@ -9480,8 +10598,15 @@ bool EvalLSTableBlockSimpleWithBuf(
     }
   }
   if (!composite_runtime_filters.empty()) {
-    ApplyCompositeRuntimeFiltersOnLSTableBlock(
-        block, r0, take, composite_runtime_filters, first, out_sel, tuple_buf);
+    const std::span<const uint8_t> cf_order =
+        adaptive != nullptr
+            ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+                  composite_runtime_filters, &adaptive->cf_order,
+                  &adaptive->cf_order_count, &adaptive->cf_order_batches, ctx)
+            : std::span<const uint8_t>{};
+    ApplyCompositeRuntimeFiltersOnLSTableBlock(block, r0, take,
+                                               composite_runtime_filters, first,
+                                               out_sel, tuple_buf, cf_order);
     if (!first && out_sel->empty()) {
       return true;
     }
@@ -9844,7 +10969,7 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
   // C5: derive exact integer min/max from AllVisible PAX sub-regions when
   // block-level synopses are absent (non-null only; never uses int-sum on
   // DOUBLE/ALP).
-  auto resolve_int_min_max = [&](const LSTableColumnBlock& cb,
+  auto resolve_int_min_max = [&](slot_t tc, const LSTableColumnBlock& cb,
                                  uint32_t blk_rows, bool all_visible,
                                  int64_t* min_out, int64_t* max_out) -> bool {
     if (cb.has_min_max) {
@@ -9852,7 +10977,8 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
       *max_out = cb.max_int;
       return true;
     }
-    if (!all_visible || cb.has_null || cb.is_unsigned ||
+    if (lstable_store_->ColumnIsLazy(tc) || !all_visible || cb.has_null ||
+        cb.is_unsigned ||
         (cb.type != ValueType::kInt64 && cb.type != ValueType::kDate &&
          cb.type != ValueType::kTime) ||
         (cb.pax_native == nullptr && cb.pax_native_bytes.empty())) {
@@ -9897,12 +11023,19 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
         return true;
       }
       const LSTableColumnBlock& cb = blk.columns[rf.table_col];
+      if (cb.type == ValueType::kNull) {
+        rf.group->RecordRejected(slice_rows);
+        rf.group->RecordSampleRejectedBatch(slice_rows);
+        return true;
+      }
+      if (rf.group->IsDynamicallyBypassed()) {
+        continue;
+      }
       int64_t lo = 0;
       int64_t hi = 0;
-      if (cb.type == ValueType::kNull ||
-          (resolve_int_min_max(cb, blk.row_count, block_all_visible, &lo,
-                               &hi) &&
-           rf.group->RejectRange(lo, hi))) {
+      if (resolve_int_min_max(rf.table_col, cb, blk.row_count,
+                              block_all_visible, &lo, &hi) &&
+          rf.group->RejectRange(lo, hi)) {
         rf.group->RecordRejected(slice_rows);
         rf.group->RecordSampleRejectedBatch(slice_rows);
         return true;
@@ -9959,7 +11092,8 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
     int64_t lo = 0;
     int64_t hi = 0;
     if (fv.type != top_k_fence_type_ || fv.IsUnsigned() ||
-        !resolve_int_min_max(cb, blk.row_count, block_all_visible, &lo, &hi) ||
+        !resolve_int_min_max(tcol, cb, blk.row_count, block_all_visible, &lo,
+                             &hi) ||
         (cb.has_null && top_k_fence_nulls_first_)) {
       return false;
     }
@@ -10029,6 +11163,106 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
   const size_t chunk_cap = std::min(max_rows, kDefaultVectorSize);
   const bool has_uncovered_peeks = HasUncoveredBasePeeks(
       peek_compares_, base_peek_compare_count_, row_filter_ != nullptr);
+  const bool is_lazy = lstable_store_->is_block_lazy;
+  const size_t out_col_count = output_schema_.ColumnCount();
+  auto active_blk = [&](size_t bi) -> const LSTablePageBlock& {
+    return is_lazy ? w.lazy_block : lstable_store_->blocks[bi];
+  };
+  auto active_col_pins = [&]() noexcept -> std::span<const BufferPin> {
+    return (is_lazy && w.has_lazy_transient_pins)
+               ? std::span<const BufferPin>(w.lazy_transient_pins)
+               : std::span<const BufferPin>{};
+  };
+  auto resolve_out_col = [&](size_t bi, size_t oc) -> Status {
+    if (!is_lazy || oc >= out_col_count) return Status::kSuccess;
+    return ResolveWorkerLSTableColumn(ctx, &w, bi, TableColumnSlot(oc),
+                                      output_schema_.GetColumn(oc).Type());
+  };
+  auto resolve_out_cols = [&](size_t bi, bool emit_only) -> Status {
+    if (!is_lazy) return Status::kSuccess;
+    if (emit_only && !emit_slots_.empty()) {
+      for (const size_t oc : emit_slots_) {
+        RETURN_IF_FAIL(resolve_out_col(bi, oc));
+      }
+      return Status::kSuccess;
+    }
+    for (size_t oc = 0; oc < out_col_count; ++oc) {
+      RETURN_IF_FAIL(resolve_out_col(bi, oc));
+    }
+    return Status::kSuccess;
+  };
+  auto resolve_uncovered_peeks = [&](size_t bi) -> Status {
+    if (!is_lazy || !has_uncovered_peeks) return Status::kSuccess;
+    for (const IntegerPeekCompare& peek :
+         std::span(peek_compares_).first(base_peek_compare_count_)) {
+      if (IsUncoveredBasePeek(peek_compares_, base_peek_compare_count_,
+                              row_filter_ != nullptr, peek)) {
+        RETURN_IF_FAIL(ResolveWorkerLSTableColumn(ctx, &w, bi, peek.column));
+      }
+    }
+    return Status::kSuccess;
+  };
+  auto resolve_rf_cols = [&](size_t bi) -> Status {
+    if (!is_lazy) return Status::kSuccess;
+    for (const auto& rf : runtime_filters_) {
+      if (rf.group != nullptr) {
+        RETURN_IF_FAIL(ResolveWorkerLSTableColumn(ctx, &w, bi, rf.table_col));
+      }
+    }
+    return Status::kSuccess;
+  };
+  auto resolve_vf_cols = [&](size_t bi) -> Status {
+    if (!is_lazy) return Status::kSuccess;
+    for (const auto& vf : varchar_runtime_filters_) {
+      if (vf.group != nullptr && !vf.group->RejectsAll()) {
+        RETURN_IF_FAIL(ResolveWorkerLSTableColumn(ctx, &w, bi, vf.table_col,
+                                                  ValueType::kVarChar));
+      }
+    }
+    return Status::kSuccess;
+  };
+  auto resolve_cf_cols = [&](size_t bi) -> Status {
+    if (!is_lazy) return Status::kSuccess;
+    for (const auto& cf : composite_runtime_filters_) {
+      if (cf.group != nullptr && !cf.group->RejectsAll()) {
+        for (const slot_t tc : cf.table_cols) {
+          RETURN_IF_FAIL(ResolveWorkerLSTableColumn(ctx, &w, bi, tc));
+        }
+      }
+    }
+    return Status::kSuccess;
+  };
+  auto resolve_row_filter_cols = [&](size_t bi) -> Status {
+    if (!is_lazy || row_filter_ == nullptr) return Status::kSuccess;
+    auto resolve_clause = [&](const auto& clause) -> Status {
+      for (const auto& p : clause.simple) {
+        RETURN_IF_FAIL(resolve_out_col(bi, p.column));
+        if (p.column_payload) {
+          RETURN_IF_FAIL(resolve_out_col(bi, p.right_column));
+        }
+      }
+      for (const auto& m : clause.prebuilt_membership) {
+        RETURN_IF_FAIL(resolve_out_col(bi, m.column));
+        if (m.packed_pair_col2.has_value()) {
+          RETURN_IF_FAIL(resolve_out_col(bi, *m.packed_pair_col2));
+        }
+        if (m.distinct_witness_minmax != nullptr) {
+          RETURN_IF_FAIL(resolve_out_col(bi, m.witness_column));
+        }
+      }
+      for (const slot_t nc : clause.not_null_columns) {
+        RETURN_IF_FAIL(resolve_out_col(bi, nc));
+      }
+      return Status::kSuccess;
+    };
+    RETURN_IF_FAIL(resolve_clause(*row_filter_));
+    if (HasOnlySimpleDisjunctiveBranches(*row_filter_)) {
+      for (const auto& br : row_filter_->disjunctive_branches) {
+        RETURN_IF_FAIL(resolve_clause(br));
+      }
+    }
+    return Status::kSuccess;
+  };
   std::vector<WorkerState::LSTableSlice> consumed_slices;
   consumed_slices.reserve(16);
   auto record_consumed = [&](size_t bi, uint32_t begin, uint32_t end) {
@@ -10096,13 +11330,14 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
                txn.IsManagerAttached() && txn.ID() == lease_owner_ &&
                txn.SnapshotTimestamp() == lstable_snapshot_ts_ &&
                table_lease_ && table_lease_->Valid() &&
-               !lstable_store_->is_block_lazy &&
                lstable_store_->uncommitted_owner_txn == 0 &&
                SnapshotOf(*lstable_store_) == lstable_snapshot_) {
-      // OpenParallel certified AllVisible for this immutable, eager store while
-      // txn pinned its snapshot in active_snapshots_ and held table_lease_. Any
-      // concurrent writer commits strictly after lstable_snapshot_ts_ and
-      // cannot mutate this store or become visible to txn (matching
+      // OpenParallel certified AllVisible for this committed-only immutable
+      // store (and for lazy columns, verified each column's backing_tlcs is an
+      // immutable TlcsFile pinned to lstable_snapshot_) while txn pinned its
+      // snapshot in active_snapshots_ and held table_lease_. Any concurrent
+      // writer commits strictly after lstable_snapshot_ts_ and cannot mutate
+      // this store, its backing_tlcs, or become visible to txn (matching
       // FullScanIterator::CheckLSTableResume). Keep use_parachute = false when
       // !global. Read-write transactions stay on the fallback/conflict path
       // below because TransactionWriteSet::empty() is non-atomic and own writes
@@ -10112,6 +11347,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
     if (state == BlockState::kEnd) {
       w.eof = true;
       w.ResetPaxPackedCache();
+      w.ResetLazyBlockCache();
       w.typed_tile.Reset();
       w.typed_arena.ReleaseAll();
       return finish_out();
@@ -10126,6 +11362,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         RETURN_IF_FAIL(ms);
         lstable_fast_path_ = false;
         ClearActiveParachuteState();
+        w.ResetLazyBlockCache();
         w.next_morsel = 0;
         out_writer.Abort();
         rollback_slices.Release();
@@ -10134,6 +11371,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       if (lstable_slices_.empty() &&
           (!w.has_lstable_block || w.lstable_row_cursor == 0)) {
         w.ResetPaxPackedCache();
+        w.ResetLazyBlockCache();
         w.lstable_mvcc_fallback = true;
         if (w.has_lstable_block) {
           w.has_lstable_block = false;
@@ -10159,11 +11397,11 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       return StatusError(StatusCode::kConflicts,
                          "table modified concurrently during columnar scan");
     }
-    const LSTablePageBlock& blk = lstable_store_->blocks[w.lstable_block_idx];
-    if (w.pax_packed_block_idx != w.lstable_block_idx ||
+    const size_t bi = w.lstable_block_idx;
+    if (w.pax_packed_block_idx != bi ||
         w.pax_packed_store != lstable_store_.get()) {
       w.pax_packed_cache.clear();
-      w.pax_packed_block_idx = w.lstable_block_idx;
+      w.pax_packed_block_idx = bi;
       w.pax_packed_store = lstable_store_.get();
     }
     if (w.lstable_row_cursor >= w.lstable_row_end) {
@@ -10173,6 +11411,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
 
     if (row_filter_ == nullptr && emit_slots_.empty() && !HasRuntimeFilters() &&
         !has_uncovered_peeks && !(use_parachute && parachute_has_row_codes_)) {
+      RETURN_IF_FAIL(resolve_out_cols(bi, /*emit_only=*/false));
+      const LSTablePageBlock& blk = active_blk(bi);
       if (!out_writer.Active()) {
         out_writer.Init(arena, output_schema_, static_cast<uint32_t>(chunk_cap),
                         capture_positions_);
@@ -10184,7 +11424,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       // Keep weighted and plain output in separate batches. A local page
       // check alone does not authorize a closed aggregate.
       size_t representatives = 0;
-      if (weights && global && out_writer.Empty()) {
+      if (!is_lazy && weights && global && out_writer.Empty()) {
         std::array<uint32_t, kDefaultVectorSize> starts;
         RunBoundaries runs{.length = take};
         size_t col = 0;
@@ -10200,7 +11440,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           take = runs.length;
           RETURN_IF_FAIL(AppendLSTableBlockRows<true>(
               blk, w.lstable_row_cursor, representatives, starts.data(),
-              &out_writer, /*emit_only=*/false, &w.pax_packed_cache));
+              &out_writer, /*emit_only=*/false, &w.pax_packed_cache,
+              active_col_pins()));
           weights->size = representatives;
           if (ctx != nullptr) {
             ctx->c10_run_aligned_batches.fetch_add(1,
@@ -10211,9 +11452,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         }
       }
       if (!representatives)
-        RETURN_IF_FAIL(AppendLSTableBlockSlice(blk, w.lstable_row_cursor, take,
-                                               &out_writer, /*emit_only=*/false,
-                                               &w.pax_packed_cache));
+        RETURN_IF_FAIL(AppendLSTableBlockSlice(
+            blk, w.lstable_row_cursor, take, &out_writer, /*emit_only=*/false,
+            &w.pax_packed_cache, active_col_pins()));
       const uint32_t next_cur =
           w.lstable_row_cursor + static_cast<uint32_t>(take);
       record_consumed(w.lstable_block_idx, w.lstable_row_cursor, next_cur);
@@ -10240,14 +11481,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           return rf.type == ValueType::kDouble;
         });
     const bool use_parachute_rows = use_parachute && parachute_has_row_codes_;
-    const bool can_packed_with_rf =
-        varchar_runtime_filters_.empty() && !has_double_rf &&
-        (composite_runtime_filters_.empty() ||
-         CanEvalCompositeRuntimeFiltersOnLSTableBlock(
-             blk, w.lstable_row_cursor, direct_take,
-             composite_runtime_filters_));
     if (const auto cols = CompressedFilterColumns();
-        !use_parachute_rows && !cols.empty() && can_packed_with_rf) {
+        !use_parachute_rows && !cols.empty() &&
+        varchar_runtime_filters_.empty() && !has_double_rf) {
       // Keep 1024-row FastLanes tiles aligned to first_row == 0 instead of
       // slicing mid-tile when a partial output batch would likely overflow.
       if (!out_writer.Empty() && remaining < direct_take &&
@@ -10256,7 +11492,18 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         return finish_out();
       }
       std::array<const LSTableColumnBlock*, kMaxJitCols> keys;
-      for (size_t i = 0; i < cols.size(); ++i) keys[i] = &blk.columns[cols[i]];
+      for (size_t i = 0; i < cols.size(); ++i) {
+        if (is_lazy) {
+          RETURN_IF_FAIL(ResolveWorkerLSTableColumn(ctx, &w, bi, cols[i]));
+        }
+        keys[i] = &active_blk(bi).columns[cols[i]];
+      }
+      if (w.pax_packed_block_idx != bi ||
+          w.pax_packed_store != lstable_store_.get()) {
+        w.pax_packed_cache.clear();
+        w.pax_packed_block_idx = bi;
+        w.pax_packed_store = lstable_store_.get();
+      }
       ASSIGN_OR_RETURN(
           bool, compressed,
           TryFilterPackedColumns(ctx, std::span(keys).first(cols.size()),
@@ -10266,12 +11513,22 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         w.last_packed_kept = w.filter_sel.size();
         w.last_packed_taken = direct_take;
       }
+      if (compressed && !w.filter_sel.empty() &&
+          !composite_runtime_filters_.empty()) {
+        RETURN_IF_FAIL(resolve_cf_cols(bi));
+        if (!CanEvalCompositeRuntimeFiltersOnLSTableBlock(
+                active_blk(bi), w.lstable_row_cursor, direct_take,
+                composite_runtime_filters_)) {
+          compressed = false;
+        }
+      }
       if (compressed && !runtime_filters_.empty() && !w.filter_sel.empty()) {
+        RETURN_IF_FAIL(resolve_rf_cols(bi));
         // Apply INT64/DATE/TIME runtime filters to the packed-JIT survivors
         // after row_filter_ so scan-filter error order is preserved.
         bool rf_first = false;
         direct = EvalLSTableBlockFilter(
-            blk, w.lstable_row_cursor, direct_take, output_schema_,
+            active_blk(bi), w.lstable_row_cursor, direct_take, output_schema_,
             [this](slot_t c) noexcept { return TableColumnSlot(c); },
             peek_compares_, base_peek_compare_count_, /*row_filter=*/nullptr,
             runtime_filters_, /*exact_only=*/true,
@@ -10283,15 +11540,30 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       if (direct && !composite_runtime_filters_.empty() &&
           !w.filter_sel.empty()) {
         bool cf_first = false;
+        const auto cf_order =
+            RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+                composite_runtime_filters_, &w.pred_order.cf_order,
+                &w.pred_order.cf_order_count, &w.pred_order.cf_order_batches,
+                ctx);
         ApplyCompositeRuntimeFiltersOnLSTableBlock(
-            blk, w.lstable_row_cursor, direct_take, composite_runtime_filters_,
-            cf_first, &w.filter_sel, &w.tuple_buf);
+            active_blk(bi), w.lstable_row_cursor, direct_take,
+            composite_runtime_filters_, cf_first, &w.filter_sel, &w.tuple_buf,
+            cf_order);
       }
     }
-    if (!use_parachute_rows && !direct) {
+    if (!use_parachute_rows && !direct &&
+        (row_filter_ == nullptr || HasOnlySimplePredicates(*row_filter_)) &&
+        (row_filter_ != nullptr || !runtime_filters_.empty() ||
+         !varchar_runtime_filters_.empty() ||
+         !composite_runtime_filters_.empty() || has_uncovered_peeks)) {
       direct_take = std::min(avail, chunk_cap);
+      RETURN_IF_FAIL(resolve_uncovered_peeks(bi));
+      RETURN_IF_FAIL(resolve_row_filter_cols(bi));
+      RETURN_IF_FAIL(resolve_rf_cols(bi));
+      RETURN_IF_FAIL(resolve_vf_cols(bi));
+      RETURN_IF_FAIL(resolve_cf_cols(bi));
       direct = EvalLSTableBlockSimpleWithBuf(
-          blk, w.lstable_row_cursor, direct_take, output_schema_,
+          active_blk(bi), w.lstable_row_cursor, direct_take, output_schema_,
           [this](slot_t c) noexcept { return TableColumnSlot(c); },
           peek_compares_, base_peek_compare_count_, row_filter_.get(),
           runtime_filters_, varchar_runtime_filters_,
@@ -10302,19 +11574,22 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       const size_t sel_n = w.filter_sel.size();
       if (sel_n <= chunk_cap - out_writer.Size()) {
         if (sel_n > 0) {
+          RETURN_IF_FAIL(resolve_out_cols(bi, /*emit_only=*/true));
           if (!out_writer.Active()) {
             out_writer.Init(arena, EmitSchema(),
                             static_cast<uint32_t>(chunk_cap),
                             capture_positions_);
           }
-          RETURN_IF_FAIL(
-              sel_n == direct_take
-                  ? AppendLSTableBlockSlice(
-                        blk, w.lstable_row_cursor, direct_take, &out_writer,
-                        /*emit_only=*/true, &w.pax_packed_cache)
-                  : AppendLSTableBlockGather(
-                        blk, w.lstable_row_cursor, w.filter_sel, &out_writer,
-                        /*emit_only=*/true, &w.pax_packed_cache));
+          RETURN_IF_FAIL(sel_n == direct_take
+                             ? AppendLSTableBlockSlice(
+                                   active_blk(bi), w.lstable_row_cursor,
+                                   direct_take, &out_writer, /*emit_only=*/true,
+                                   &w.pax_packed_cache, active_col_pins())
+                             : AppendLSTableBlockGather(
+                                   active_blk(bi), w.lstable_row_cursor,
+                                   w.filter_sel, &out_writer,
+                                   /*emit_only=*/true, &w.pax_packed_cache,
+                                   active_col_pins()));
         }
         const uint32_t next_cur =
             w.lstable_row_cursor + static_cast<uint32_t>(direct_take);
@@ -10377,14 +11652,13 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           break;
         }
       }
-      if (w.pax_packed_block_idx != w.lstable_block_idx ||
+      const size_t cur_bi = w.lstable_block_idx;
+      if (w.pax_packed_block_idx != cur_bi ||
           w.pax_packed_store != lstable_store_.get()) {
         w.ResetPaxPackedCache();
-        w.pax_packed_block_idx = w.lstable_block_idx;
+        w.pax_packed_block_idx = cur_bi;
         w.pax_packed_store = lstable_store_.get();
       }
-      const LSTablePageBlock& cur_blk =
-          lstable_store_->blocks[w.lstable_block_idx];
       const auto cur_avail =
           static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
       const size_t take = std::min(decode_cap - typed_writer.Size(), cur_avail);
@@ -10393,18 +11667,17 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         bool pre_first = true;
         w.filter_sel.clear();
         if (has_uncovered_peeks) {
+          RETURN_IF_FAIL(resolve_uncovered_peeks(cur_bi));
           FilterLSTableSliceByUncoveredPeeks(
-              cur_blk, w.lstable_row_cursor, take, peek_compares_,
+              active_blk(cur_bi), w.lstable_row_cursor, take, peek_compares_,
               base_peek_compare_count_, row_filter_ != nullptr, &w.filter_sel);
           pre_first = false;
         }
         if ((pre_first || !w.filter_sel.empty()) && use_parachute_rows &&
-            w.lstable_block_idx + 1 < parachute_block_row_offsets_.size()) {
+            cur_bi + 1 < parachute_block_row_offsets_.size()) {
           const uint64_t row_off =
-              parachute_block_row_offsets_[w.lstable_block_idx] +
-              w.lstable_row_cursor;
-          if (row_off + take <=
-                  parachute_block_row_offsets_[w.lstable_block_idx + 1] &&
+              parachute_block_row_offsets_[cur_bi] + w.lstable_row_cursor;
+          if (row_off + take <= parachute_block_row_offsets_[cur_bi + 1] &&
               FilterParachuteBlockRows(parachute_filter_ptrs_, row_off,
                                        static_cast<uint32_t>(take),
                                        &w.parachute_sel)) {
@@ -10426,8 +11699,12 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         }
         if ((pre_first || !w.filter_sel.empty()) &&
             (can_prefilter_rf || can_prefilter_row)) {
+          if (can_prefilter_rf) RETURN_IF_FAIL(resolve_rf_cols(cur_bi));
+          if (can_prefilter_row) {
+            RETURN_IF_FAIL(resolve_row_filter_cols(cur_bi));
+          }
           (void)EvalLSTableBlockFilter(
-              cur_blk, w.lstable_row_cursor, take, output_schema_,
+              active_blk(cur_bi), w.lstable_row_cursor, take, output_schema_,
               [this](slot_t c) noexcept { return TableColumnSlot(c); },
               peek_compares_, base_peek_compare_count_, row_filter_.get(),
               runtime_filters_, /*exact_only=*/false,
@@ -10435,27 +11712,39 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
               /*apply_uncovered_peeks=*/false, pre_first, &w.filter_sel, ctx,
               &w.pred_order);
         }
-        if ((pre_first || !w.filter_sel.empty()) && can_prefilter_cf &&
-            CanEvalCompositeRuntimeFiltersOnLSTableBlock(
-                cur_blk, w.lstable_row_cursor, take,
-                composite_runtime_filters_)) {
-          ApplyCompositeRuntimeFiltersOnLSTableBlock(
-              cur_blk, w.lstable_row_cursor, take, composite_runtime_filters_,
-              pre_first, &w.filter_sel, &w.tuple_buf);
+        if ((pre_first || !w.filter_sel.empty()) && can_prefilter_cf) {
+          RETURN_IF_FAIL(resolve_cf_cols(cur_bi));
+          if (CanEvalCompositeRuntimeFiltersOnLSTableBlock(
+                  active_blk(cur_bi), w.lstable_row_cursor, take,
+                  composite_runtime_filters_)) {
+            const auto cf_order =
+                RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+                    composite_runtime_filters_, &w.pred_order.cf_order,
+                    &w.pred_order.cf_order_count,
+                    &w.pred_order.cf_order_batches, ctx);
+            ApplyCompositeRuntimeFiltersOnLSTableBlock(
+                active_blk(cur_bi), w.lstable_row_cursor, take,
+                composite_runtime_filters_, pre_first, &w.filter_sel,
+                &w.tuple_buf, cf_order);
+          }
         }
         if (pre_first || w.filter_sel.size() == take) {
+          RETURN_IF_FAIL(resolve_out_cols(cur_bi, /*emit_only=*/false));
           RETURN_IF_FAIL(AppendLSTableBlockSlice(
-              cur_blk, w.lstable_row_cursor, take, &typed_writer,
-              /*emit_only=*/false, &w.pax_packed_cache));
+              active_blk(cur_bi), w.lstable_row_cursor, take, &typed_writer,
+              /*emit_only=*/false, &w.pax_packed_cache, active_col_pins()));
         } else if (!w.filter_sel.empty()) {
+          RETURN_IF_FAIL(resolve_out_cols(cur_bi, /*emit_only=*/false));
           RETURN_IF_FAIL(AppendLSTableBlockGather(
-              cur_blk, w.lstable_row_cursor, w.filter_sel, &typed_writer,
-              /*emit_only=*/false, &w.pax_packed_cache));
+              active_blk(cur_bi), w.lstable_row_cursor, w.filter_sel,
+              &typed_writer, /*emit_only=*/false, &w.pax_packed_cache,
+              active_col_pins()));
         }
       } else {
+        RETURN_IF_FAIL(resolve_out_cols(cur_bi, /*emit_only=*/false));
         RETURN_IF_FAIL(AppendLSTableBlockSlice(
-            cur_blk, w.lstable_row_cursor, take, &typed_writer,
-            /*emit_only=*/false, &w.pax_packed_cache));
+            active_blk(cur_bi), w.lstable_row_cursor, take, &typed_writer,
+            /*emit_only=*/false, &w.pax_packed_cache, active_col_pins()));
       }
       const uint32_t next_cur =
           w.lstable_row_cursor + static_cast<uint32_t>(take);
@@ -10472,6 +11761,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       typed_writer.Abort();
       w.eof = true;
       w.ResetPaxPackedCache();
+      w.ResetLazyBlockCache();
       w.typed_arena.ReleaseAll();
       return finish_out();
     }
@@ -10600,14 +11890,51 @@ Status ParallelTableScanSource::GatherTileThroughScanWriterForTest(
 }
 
 Status ParallelTableScanSource::FilterTileRowsForTest(
-    PipelineContext* ctx, const TileView& tile,
-    std::vector<uint32_t>* out_sel) const {
+    PipelineContext* ctx, const TileView& tile, std::vector<uint32_t>* out_sel,
+    AdaptiveClusterState* adaptive) const {
   WorkerState w;
-  RETURN_IF_FAIL(FilterTileRows(ctx, tile, &w));
+  if (adaptive != nullptr) {
+    w.pred_order = *adaptive;
+  }
+  const Status st = FilterTileRows(ctx, tile, &w);
+  if (adaptive != nullptr) {
+    *adaptive = w.pred_order;
+  }
+  RETURN_IF_FAIL(st);
   if (out_sel != nullptr) {
     *out_sel = std::move(w.filter_sel);
   }
   return Status::kSuccess;
+}
+
+std::vector<slot_t> ParallelTableScanSource::RuntimeFilterColumnsForTest()
+    const {
+  std::vector<slot_t> cols;
+  cols.reserve(runtime_filters_.size());
+  for (const auto& rf : runtime_filters_) {
+    cols.push_back(rf.table_col);
+  }
+  return cols;
+}
+
+std::vector<slot_t>
+ParallelTableScanSource::VarcharRuntimeFilterColumnsForTest() const {
+  std::vector<slot_t> cols;
+  cols.reserve(varchar_runtime_filters_.size());
+  for (const auto& vf : varchar_runtime_filters_) {
+    cols.push_back(vf.table_col);
+  }
+  return cols;
+}
+
+std::vector<std::vector<slot_t>>
+ParallelTableScanSource::CompositeRuntimeFilterColumnsForTest() const {
+  std::vector<std::vector<slot_t>> cols;
+  cols.reserve(composite_runtime_filters_.size());
+  for (const auto& cf : composite_runtime_filters_) {
+    cols.push_back(cf.table_cols);
+  }
+  return cols;
 }
 
 StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
@@ -11792,6 +13119,24 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
                           (has_non_varchar_vf || !iter_enforces_varchar);
     const bool check_cf = !composite_runtime_filters_.empty() &&
                           !w.iter->EnforcesCompositeRuntimeFilters();
+    const auto rf_order =
+        has_double_rf ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxRf>(
+                            runtime_filters_, &w.pred_order.rf_order,
+                            &w.pred_order.rf_order_count,
+                            &w.pred_order.rf_order_batches, ctx)
+                      : std::span<const uint8_t>{};
+    const auto vf_order =
+        check_vf ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxVarcharRf>(
+                       varchar_runtime_filters_, &w.pred_order.vf_order,
+                       &w.pred_order.vf_order_count,
+                       &w.pred_order.vf_order_batches, ctx)
+                 : std::span<const uint8_t>{};
+    const auto cf_order =
+        check_cf ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+                       composite_runtime_filters_, &w.pred_order.cf_order,
+                       &w.pred_order.cf_order_count,
+                       &w.pred_order.cf_order_batches, ctx)
+                 : std::span<const uint8_t>{};
     while (w.iter->IsValid() && w.pending_rows.Size() < batch_cap) {
       const RowPosition position = w.iter->Position();
       Row row = *(*w.iter);
@@ -11803,7 +13148,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
       ++(*w.iter);
       bool rejected = false;
       if (has_double_rf) {
-        for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
+        for (size_t rfi = 0; rfi < runtime_filters_.size(); ++rfi) {
+          const size_t ri = rf_order.empty() ? rfi : rf_order[rfi];
           const IntRuntimeFilterEntry& rf = runtime_filters_[ri];
           if (rf.type != ValueType::kDouble || rf.group == nullptr) {
             continue;
@@ -11818,7 +13164,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
             rejected = true;
             break;
           }
-          if (row[rf.output_col].type == ValueType::kDouble) {
+          if (!rf.group->IsDynamicallyBypassed() &&
+              row[rf.output_col].type == ValueType::kDouble) {
             const std::optional<int64_t> key =
                 CanonicalDoubleFilterKey(row[rf.output_col].value.double_value);
             if (key.has_value() && rf.group->Reject(*key)) {
@@ -11830,7 +13177,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
         }
       }
       if (!rejected && check_vf) {
-        for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+        for (size_t vfi = 0; vfi < varchar_runtime_filters_.size(); ++vfi) {
+          const size_t vi = vf_order.empty() ? vfi : vf_order[vfi];
           const VarcharRuntimeFilterEntry& vf = varchar_runtime_filters_[vi];
           const ValueType vtype =
               vf.table_col < table_schema.ColumnCount()
@@ -11849,17 +13197,27 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
         }
       }
       if (!rejected && check_cf) {
-        for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
+        for (size_t cfi = 0; cfi < composite_runtime_filters_.size(); ++cfi) {
+          const size_t ci = cf_order.empty() ? cfi : cf_order[cfi];
           const CompositeRuntimeFilterEntry& cf =
               composite_runtime_filters_[ci];
+          if (cf.group->RejectsAll()) {
+            composite_rejected.Add(ci);
+            rejected = true;
+            break;
+          }
           w.tuple_buf.clear();
           bool any_null = false;
           bool type_ok = true;
+          const bool bypassed = cf.group->IsDynamicallyBypassed();
           for (size_t i = 0; i < cf.output_cols.size(); ++i) {
             const slot_t oc = cf.output_cols[i];
             if (oc >= row.Count() || row[oc].IsNull()) {
               any_null = true;
               break;
+            }
+            if (bypassed) {
+              continue;
             }
             const Value& v = row[oc];
             if (v.type == ValueType::kInt64 || v.type == ValueType::kDate ||
@@ -11873,7 +13231,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
               break;
             }
           }
-          if (any_null || (type_ok && cf.group->RejectString(w.tuple_buf))) {
+          if (any_null ||
+              (!bypassed && type_ok && cf.group->RejectString(w.tuple_buf))) {
             composite_rejected.Add(ci);
             rejected = true;
             break;
@@ -13574,12 +14933,23 @@ bool BatchSatisfiesSlotBounds(
     const TileView& input, std::span<const size_t> slot_inputs,
     std::span<const int64_t> literals,
     std::span<const GuardedStageKernel::SlotBound> bounds,
-    std::span<const int64_t> expected_literals) {
-  if (bounds.size() != slot_inputs.size()) return false;
+    std::span<const int64_t> expected_literals,
+    std::span<const uint8_t> not_null) {
+  if (bounds.size() != slot_inputs.size() ||
+      (!not_null.empty() && not_null.size() != slot_inputs.size())) {
+    return false;
+  }
   if (!expected_literals.empty()) {
     if (literals.size() < expected_literals.size() ||
         !std::equal(expected_literals.begin(), expected_literals.end(),
                     literals.begin())) {
+      return false;
+    }
+  }
+  for (size_t s = 0; s < not_null.size(); ++s) {
+    if (not_null[s] == 0) continue;
+    const ZoneMap* zm = input.ZoneMapAt(slot_inputs[s]);
+    if (!zm || !zm->EnvelopeTrusted() || zm->NullCount() != 0) {
       return false;
     }
   }
@@ -13599,7 +14969,7 @@ bool BatchSatisfiesGuardedStage(const TileView& input,
                                 std::span<const int64_t> literals,
                                 const GuardedStageKernel& gs) {
   return BatchSatisfiesSlotBounds(input, slot_inputs, literals, gs.bounds,
-                                  gs.frame_literals);
+                                  gs.frame_literals, gs.not_null);
 }
 
 bool BatchSatisfiesFrameGuards(
@@ -13613,7 +14983,8 @@ bool BatchSatisfiesFrameGuards(
   }
   for (size_t fi = 0; fi < specs.size(); ++fi) {
     if (!BatchSatisfiesSlotBounds(input, frame_inputs[fi], frame_literals[fi],
-                                  specs[fi].bounds, specs[fi].frame_literals)) {
+                                  specs[fi].bounds, specs[fi].frame_literals,
+                                  specs[fi].not_null)) {
       return false;
     }
   }
@@ -13630,34 +15001,54 @@ bool CollectFrameInputGuards(const TileView& input,
                              bool* unlocks_fact_out) {
   *unlocks_fact_out = false;
   const size_t nslots = bound.stage.inputs.size();
-  zm_storage->clear();
-  zm_storage->resize(nslots);
-  g_zms->clear();
-  g_zms->reserve(nslots);
-  spec->bounds.assign(nslots, {});
-  spec->frame_literals.clear();
-  bool any_zm = false;
-  for (size_t s = 0; s < nslots; ++s) {
-    const ZoneMap* active_zm =
-        BuildWidenedZoneMapGuard(input.ZoneMapAt(bound.stage.inputs[s]),
-                                 &(*zm_storage)[s], &spec->bounds[s]);
-    if (active_zm != nullptr) any_zm = true;
-    g_zms->emplace_back(active_zm);
-  }
-  const size_t nframe = std::min<size_t>(bound.literals.words.size(),
-                                         bound.stage.program.num_frame_slots);
-  if (nframe > 0) {
-    spec->frame_literals.assign(
-        bound.literals.words.begin(),
-        bound.literals.words.begin() + static_cast<std::ptrdiff_t>(nframe));
-  }
-  *guard_out = StageInputGuards{
-      .zone_maps = *g_zms,
-      .frame_literals = spec->frame_literals,
+  auto populate = [&](bool preserve_no_null, bool* any_zm_out,
+                      bool* any_no_null_out) {
+    zm_storage->clear();
+    zm_storage->resize(nslots);
+    g_zms->clear();
+    g_zms->reserve(nslots);
+    spec->bounds.assign(nslots, {});
+    spec->not_null.clear();
+    spec->frame_literals.clear();
+    *any_zm_out = false;
+    *any_no_null_out = false;
+    for (size_t s = 0; s < nslots; ++s) {
+      const ZoneMap* raw_zm = input.ZoneMapAt(bound.stage.inputs[s]);
+      if (raw_zm != nullptr && raw_zm->EnvelopeTrusted() &&
+          raw_zm->NullCount() == 0) {
+        *any_no_null_out = true;
+      }
+      const ZoneMap* active_zm = BuildWidenedZoneMapGuard(
+          raw_zm, &(*zm_storage)[s], &spec->bounds[s], preserve_no_null);
+      if (active_zm != nullptr) *any_zm_out = true;
+      g_zms->emplace_back(active_zm);
+    }
+    const size_t nframe = std::min<size_t>(bound.literals.words.size(),
+                                           bound.stage.program.num_frame_slots);
+    if (nframe > 0) {
+      spec->frame_literals.assign(
+          bound.literals.words.begin(),
+          bound.literals.words.begin() + static_cast<std::ptrdiff_t>(nframe));
+    }
+    *guard_out = StageInputGuards{
+        .zone_maps = *g_zms,
+        .frame_literals = spec->frame_literals,
+    };
   };
+  bool any_zm = false;
+  bool any_no_null = false;
+  populate(/*preserve_no_null=*/false, &any_zm, &any_no_null);
   if (!any_zm) return false;
   *unlocks_fact_out =
       StageGuardUnlocksFact(bound.stage.program, is_selection, *guard_out);
+  if (!*unlocks_fact_out && any_no_null) {
+    populate(/*preserve_no_null=*/true, &any_zm, &any_no_null);
+    *unlocks_fact_out =
+        StageGuardUnlocksFact(bound.stage.program, is_selection, *guard_out);
+    if (!*unlocks_fact_out) {
+      populate(/*preserve_no_null=*/false, &any_zm, &any_no_null);
+    }
+  }
   return true;
 }
 
@@ -13693,7 +15084,7 @@ void TryBuildGuardedStage(const TileView& input,
     if (compile_on_miss) sink.RecordIfFresh(gk);
     out->emplace(GuardedStageKernel{std::move(spec.bounds),
                                     std::move(spec.frame_literals),
-                                    std::move(*gk)});
+                                    std::move(spec.not_null), std::move(*gk)});
   }
 }
 
@@ -14074,7 +15465,7 @@ bool TryBindEncodedStageInputs(
           return has_zm &&
                  BatchSatisfiesSlotBounds(input, filter.stage.inputs,
                                           filter.literals.words, spec.bounds,
-                                          spec.frame_literals);
+                                          spec.frame_literals, spec.not_null);
         },
         [&](StageInputGuards* out_guards,
             GuardedStageKernel::FrameGuardSpec* out_spec_buf,
@@ -14403,7 +15794,7 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
             return has_zm &&
                    BatchSatisfiesSlotBounds(input, filter.stage.inputs,
                                             filter.literals.words, spec.bounds,
-                                            spec.frame_literals);
+                                            spec.frame_literals, spec.not_null);
           },
           [&](StageInputGuards* out_guards,
               GuardedStageKernel::FrameGuardSpec* out_spec_buf,
@@ -15115,8 +16506,7 @@ struct TypedTileOutSpec {
                          .flags = kTileColFlagConstant};
     case ValueType::kVarChar:
     case ValueType::kBytes: {
-      const bool plain =
-          v.type == ValueType::kBytes || (!v.IsJson() && v.Collation() == 0U);
+      const bool plain = !v.IsVector() && !v.IsJson() && v.Collation() == 0U;
       const std::string_view sv(v.value.varchar_value);
       if (plain && sv.size() <= UINT32_MAX) {
         slot->slice = sv.size() <= StringSlice::kInlineLimit
@@ -15133,7 +16523,8 @@ struct TypedTileOutSpec {
     }
     case ValueType::kTimestamp:
     case ValueType::kDatetime:
-      slot->ts = v.AsTimestamp();
+      slot->ts =
+          v.type == ValueType::kDatetime ? v.AsDatetime() : v.AsTimestamp();
       return TileColView{.data = &slot->ts,
                          .null_bitmap = nullptr,
                          .type = v.type,
@@ -16004,7 +17395,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                 return has_zm &&
                        BatchSatisfiesSlotBounds(
                            input, bitem.stage.inputs, bitem.literals.words,
-                           spec.bounds, spec.frame_literals);
+                           spec.bounds, spec.frame_literals, spec.not_null);
               },
               [&](StageInputGuards* out_guards,
                   GuardedStageKernel::FrameGuardSpec* out_spec_buf,

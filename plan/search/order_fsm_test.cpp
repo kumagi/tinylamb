@@ -114,7 +114,7 @@ TEST(OrderFsmTest, CollationAwareDeterminationAndColumnIdKeying) {
 
   ColumnOrderingEquivalenceSet bin_eq;
   bin_eq.AddEquivalence(kA, kB, Collation::kNone);
-  bin_eq.AddFunctionalDep({{kA}, {kC}, Collation::kNone});
+  bin_eq.AddFunctionalDep({{kA}, {kC}, Collation::kNone, Collation::kNone});
   EXPECT_TRUE(bin_eq.Satisfies(
       {{kB, true, true, Collation::kNone}},
       {{kA, true, true, Collation::kNone},
@@ -125,7 +125,7 @@ TEST(OrderFsmTest, CollationAwareDeterminationAndColumnIdKeying) {
 
   // Binary FD does not fire when LHS is only determined under und:ci.
   ColumnOrderingEquivalenceSet fd_only;
-  fd_only.AddFunctionalDep({{kA}, {kC}, Collation::kNone});
+  fd_only.AddFunctionalDep({{kA}, {kC}, Collation::kNone, Collation::kNone});
   EXPECT_FALSE(
       fd_only.Satisfies({{kA, true, true, Collation::kCaseInsensitive}},
                         {{kA, true, true, Collation::kCaseInsensitive},
@@ -182,7 +182,8 @@ TEST(OrderFsmTest, OrderDfsaMatchesBasicOrderingEquivalenceSetRandomized) {
         fd.determinant.push_back(rand_col());
       }
       fd.dependent.push_back(rand_col());
-      fd.collation = rand_coll();
+      fd.det_collation = rand_coll();
+      fd.dep_collation = rand_coll();
       ctx.AddFunctionalDep(std::move(fd));
     }
     for (uint32_t c = 1; c <= 5; ++c) {
@@ -305,6 +306,58 @@ TEST(OrderFsmTest, ReduceRequiredCanonicalizesNotNullToDirectionDefault) {
   EXPECT_TRUE(dfsa.Satisfies(ctx, asc_nl, asc_nf));
   EXPECT_TRUE(dfsa.Satisfies(ctx, desc_nl, desc_nf));
   EXPECT_FALSE(dfsa.Satisfies(ctx, asc_nf, desc_nl));
+}
+
+TEST(OrderFsmTest, AsymmetricFdDetAndDepCollations) {
+  constexpr plan_ir::ColumnId kDet{1};
+  constexpr plan_ir::ColumnId kDep{2};
+  OrderDfsa dfsa;
+
+  // Binary LHS -> und:ci RHS: coarse und:ci LHS order must NOT fire the FD,
+  // while binary LHS determines RHS under und:ci (and not under binary).
+  OrderDfsa::GroupContext bin_to_ci;
+  bin_to_ci.AddFunctionalDep(
+      ColumnFunctionalDep{.determinant = {kDet},
+                          .dependent = {kDep},
+                          .det_collation = Collation::kBinary,
+                          .dep_collation = Collation::kCaseInsensitive});
+  const uint32_t det_ci = dfsa.Intern(
+      std::vector<OrderAtom>{{kDet, true, true, Collation::kCaseInsensitive}});
+  const uint32_t det_ci_dep_ci = dfsa.Intern(std::vector<OrderAtom>{
+      {kDet, true, true, Collation::kCaseInsensitive},
+      {kDep, false, false, Collation::kCaseInsensitive}});
+  const uint32_t det_bin = dfsa.Intern(
+      std::vector<OrderAtom>{{kDet, true, true, Collation::kBinary}});
+  const uint32_t det_bin_dep_ci = dfsa.Intern(std::vector<OrderAtom>{
+      {kDet, true, true, Collation::kBinary},
+      {kDep, false, false, Collation::kCaseInsensitive}});
+  const uint32_t det_bin_dep_bin = dfsa.Intern(
+      std::vector<OrderAtom>{{kDet, true, true, Collation::kBinary},
+                             {kDep, false, false, Collation::kBinary}});
+
+  EXPECT_FALSE(dfsa.Satisfies(bin_to_ci, det_ci, det_ci_dep_ci));
+  EXPECT_EQ(dfsa.ReduceRequired(bin_to_ci, det_ci_dep_ci), det_ci_dep_ci);
+  EXPECT_TRUE(dfsa.Satisfies(bin_to_ci, det_bin, det_bin_dep_ci));
+  EXPECT_EQ(dfsa.ReduceRequired(bin_to_ci, det_bin_dep_ci), det_bin);
+  EXPECT_FALSE(dfsa.Satisfies(bin_to_ci, det_bin, det_bin_dep_bin));
+  EXPECT_EQ(dfsa.ReduceRequired(bin_to_ci, det_bin_dep_bin), det_bin_dep_bin);
+
+  // und:ci LHS -> binary RHS: und:ci LHS fires FD and determines RHS under
+  // both binary and und:ci.
+  OrderDfsa::GroupContext ci_to_bin;
+  ci_to_bin.AddFunctionalDep(
+      ColumnFunctionalDep{.determinant = {kDet},
+                          .dependent = {kDep},
+                          .det_collation = Collation::kCaseInsensitive,
+                          .dep_collation = Collation::kBinary});
+  const uint32_t det_ci_dep_bin = dfsa.Intern(
+      std::vector<OrderAtom>{{kDet, true, true, Collation::kCaseInsensitive},
+                             {kDep, false, false, Collation::kBinary}});
+
+  EXPECT_TRUE(dfsa.Satisfies(ci_to_bin, det_ci, det_ci_dep_bin));
+  EXPECT_EQ(dfsa.ReduceRequired(ci_to_bin, det_ci_dep_bin), det_ci);
+  EXPECT_TRUE(dfsa.Satisfies(ci_to_bin, det_ci, det_ci_dep_ci));
+  EXPECT_EQ(dfsa.ReduceRequired(ci_to_bin, det_ci_dep_ci), det_ci);
 }
 
 }  // namespace

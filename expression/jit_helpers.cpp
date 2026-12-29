@@ -172,6 +172,160 @@ extern "C" TINYLAMB_JIT_HELPER_CC int32_t TinylambMemcmp(const void* lhs,
   return std::memcmp(lhs, rhs, len);
 }
 
+// Cold / Tier-D fallback wrappers matching `expression/jit_runtime_bc.cpp`
+// `TinylambBc*` helpers bit-for-bit (approved in #1264).
+extern "C" TINYLAMB_JIT_HELPER_CC uint64_t
+TinylambSliceEq(const StringSlice* lhs, const StringSlice* rhs) noexcept {
+  uint64_t l0 = 0;
+  uint64_t r0 = 0;
+  std::memcpy(&l0, lhs, sizeof(l0));
+  std::memcpy(&r0, rhs, sizeof(r0));
+  if (l0 != r0) return 0;
+  const uint32_t len = lhs->length;
+  if (len <= StringSlice::kInlineLimit) {
+    uint64_t l1 = 0;
+    uint64_t r1 = 0;
+    std::memcpy(&l1, reinterpret_cast<const char*>(lhs) + 8, sizeof(l1));
+    std::memcpy(&r1, reinterpret_cast<const char*>(rhs) + 8, sizeof(r1));
+    return l1 == r1 ? 1ULL : 0ULL;
+  }
+  if (lhs->tail.ptr == nullptr || rhs->tail.ptr == nullptr) return 0ULL;
+  return std::memcmp(lhs->tail.ptr + 4, rhs->tail.ptr + 4, len - 4U) == 0
+             ? 1ULL
+             : 0ULL;
+}
+
+extern "C" TINYLAMB_JIT_HELPER_CC int32_t
+TinylambSliceCmp(const StringSlice* lhs, const StringSlice* rhs) noexcept {
+  const uint32_t llen = lhs->length;
+  const uint32_t rlen = rhs->length;
+  uint32_t lp = 0;
+  uint32_t rp = 0;
+  std::memcpy(&lp, lhs->prefix, 4);
+  std::memcpy(&rp, rhs->prefix, 4);
+  const uint32_t lbe =
+      std::endian::native == std::endian::little ? __builtin_bswap32(lp) : lp;
+  const uint32_t rbe =
+      std::endian::native == std::endian::little ? __builtin_bswap32(rp) : rp;
+  if (lbe != rbe) return lbe < rbe ? -1 : 1;
+  const uint32_t min_len = llen < rlen ? llen : rlen;
+  if (min_len > 4U) {
+    const char* ldata =
+        llen <= StringSlice::kInlineLimit ? lhs->prefix : lhs->tail.ptr;
+    const char* rdata =
+        rlen <= StringSlice::kInlineLimit ? rhs->prefix : rhs->tail.ptr;
+    if (ldata == nullptr || rdata == nullptr) return 0;
+    const int32_t c = std::memcmp(ldata + 4, rdata + 4, min_len - 4U);
+    if (c != 0) return c < 0 ? -1 : 1;
+  }
+  return llen < rlen ? -1 : (llen > rlen ? 1 : 0);
+}
+
+extern "C" TINYLAMB_JIT_HELPER_CC uint64_t TinylambSliceAsciiEqCi(
+    const StringSlice* lhs, const StringSlice* rhs) noexcept {
+  const uint32_t len = lhs->length;
+  if (len != rhs->length) return 0;
+  if (len == 0U) return 1;
+  const char* lp =
+      len <= StringSlice::kInlineLimit ? lhs->prefix : lhs->tail.ptr;
+  const char* rp =
+      len <= StringSlice::kInlineLimit ? rhs->prefix : rhs->tail.ptr;
+  if (lp == nullptr || rp == nullptr) return 2;
+  uint32_t i = 0;
+  for (; i + 8U <= len; i += 8U) {
+    uint64_t lw = 0;
+    uint64_t rw = 0;
+    std::memcpy(&lw, lp + i, sizeof(lw));
+    std::memcpy(&rw, rp + i, sizeof(rw));
+    if (((lw | rw) & 0x8080808080808080ULL) != 0ULL) [[unlikely]] {
+      return 2;
+    }
+    if (AsciiToLowerWord(lw) != AsciiToLowerWord(rw)) return 0;
+  }
+  for (; i < len; ++i) {
+    const auto lc = static_cast<unsigned char>(lp[i]);
+    const auto rc = static_cast<unsigned char>(rp[i]);
+    if (((lc | rc) & 0x80U) != 0U) [[unlikely]] {
+      return 2;
+    }
+    if (AsciiToLower(static_cast<char>(lc)) !=
+        AsciiToLower(static_cast<char>(rc))) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+extern "C" TINYLAMB_JIT_HELPER_CC uint64_t
+TinylambProbeInInt64(const CompiledInPhysicalView* view, int64_t val) noexcept {
+  using V = CompiledInPhysicalView;
+  if (view == nullptr) return 3ULL;
+  const uint64_t miss = view->has_null != 0ULL ? 2ULL : 0ULL;
+  if (val < view->min_val || val > view->max_val) return miss;
+  const uint64_t k = view->kind;
+  if (k == V::kMask64) {
+    const uint64_t off =
+        static_cast<uint64_t>(val) - static_cast<uint64_t>(view->min_val);
+    if (off >= 64ULL) return miss;
+    return ((view->mask_or_count >> off) & 1ULL) != 0ULL ? 1ULL : miss;
+  }
+  if (k == V::kInlineInt) {
+    const uint64_t n = view->mask_or_count;
+    if (n > V::kMaxInlineKeys) return 3ULL;
+    for (uint64_t i = 0; i < n; ++i) {
+      if (view->inline_keys[i] == val) return 1ULL;
+    }
+    return miss;
+  }
+  if (k == V::kBitset) {
+    if (view->bitset == nullptr) return 3ULL;
+    const uint64_t off =
+        static_cast<uint64_t>(val) - static_cast<uint64_t>(view->min_val);
+    const uint64_t word = view->bitset[off >> 6U];
+    return ((word >> (off & 63ULL)) & 1ULL) != 0ULL ? 1ULL : miss;
+  }
+  if (k == V::kIntHash) {
+    if (view->hash_occupied == nullptr || view->hash_keys == nullptr) {
+      return 3ULL;
+    }
+    const uint64_t mask = view->mask_or_count;
+    // Matches CompiledInConstantSet::ProbeInt64 (expression/in_expression.cpp).
+    uint64_t slot = Fmix64(static_cast<uint64_t>(val)) & mask;
+    for (uint64_t probes = 0; probes <= mask; ++probes) {
+      if (view->hash_occupied[slot] == 0U) return miss;
+      if (view->hash_keys[slot] == val) return 1ULL;
+      slot = (slot + 1ULL) & mask;
+    }
+    return miss;
+  }
+  return 3ULL;
+}
+
+extern "C" TINYLAMB_JIT_HELPER_CC uint64_t TinylambDec64MulDiv(
+    int64_t a, int64_t b, int64_t scale_div, int64_t* out) noexcept {
+  if (scale_div <= 0 || out == nullptr) return 0;
+  __extension__ using I128 = __int128;
+  __extension__ using U128 = unsigned __int128;
+  const I128 prod = static_cast<I128>(a) * static_cast<I128>(b);
+  const bool neg = prod < 0;
+  const U128 mag =
+      neg ? (U128{0} - static_cast<U128>(prod)) : static_cast<U128>(prod);
+  const U128 d = static_cast<U128>(scale_div);
+  U128 q = mag / d;
+  const U128 r = mag % d;
+  if (r * 2U >= d) ++q;
+  constexpr U128 kMaxPos = static_cast<U128>(INT64_MAX);
+  constexpr U128 kMaxNeg = kMaxPos + 1U;
+  if (neg) {
+    if (q > kMaxNeg) return 0;
+    *out = q == kMaxNeg ? INT64_MIN : -static_cast<int64_t>(q);
+  } else {
+    if (q > kMaxPos) return 0;
+    *out = static_cast<int64_t>(q);
+  }
+  return 1;
+}
+
 extern "C" TINYLAMB_JIT_HELPER_CC int64_t
 TinylambProbeIn(const CompiledInConstantSet* set, int64_t bits) noexcept {
   return set->ProbeInt64(bits);
@@ -1276,6 +1430,11 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("memmove", &std::memmove);
   add("memset", &std::memset);
   add("TinylambMemcmp", &TinylambMemcmp);
+  add("TinylambSliceEq", &TinylambSliceEq);
+  add("TinylambSliceCmp", &TinylambSliceCmp);
+  add("TinylambSliceAsciiEqCi", &TinylambSliceAsciiEqCi);
+  add("TinylambProbeInInt64", &TinylambProbeInInt64);
+  add("TinylambDec64MulDiv", &TinylambDec64MulDiv);
   add("TinylambPackSliceHeader", &TinylambPackSliceHeader);
   add("TinylambCompareSliceMask", &TinylambCompareSliceMask);
   add("TinylambProbeIn", &TinylambProbeIn);

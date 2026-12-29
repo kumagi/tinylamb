@@ -1,6 +1,7 @@
 /** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_FULL_SCAN_ITERATOR_HPP
 #define TINYLAMB_FULL_SCAN_ITERATOR_HPP
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <functional>
@@ -359,6 +360,7 @@ class FullScanIterator : public IteratorBase {
       FullScanIteratorTest_EqualityComparesVarcharAndCompositeRuntimeFilters_Test;
   friend class
       FullScanIteratorTest_LSTableBatchedSliceFilterMatchesPerRowOracleAndFallback_Test;
+  friend class FullScanIteratorTest_RuntimeFilterSelectivityOrderAndBypass_Test;
   FullScanIterator(
       const Table* table, Transaction* txn,
       std::optional<std::vector<slot_t>> projection = std::nullopt,
@@ -427,8 +429,8 @@ class FullScanIterator : public IteratorBase {
                                        uint32_t row, ColResolver&& resolve_col,
                                        PosFn&& pos_fn);
   size_t FillExtraZoneMaps(
-      std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8>* out)
-      const noexcept;
+      std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8>* out,
+      bool skip_bypassed = false) const noexcept;
   [[nodiscard]] bool TryInitLSTableScan();
   [[nodiscard]] bool CheckLSTableResume();
   [[nodiscard]] const LSTablePageBlock* CurrentLSTableBlock() const noexcept;
@@ -538,6 +540,19 @@ class FullScanIterator : public IteratorBase {
     }
   };
   std::vector<CompositeRuntimeFilter> composite_runtime_filters_;
+  static constexpr size_t kMaxExtraRuntimeFilters = 7;
+  static constexpr size_t kMaxVarcharRuntimeFilters = 7;
+  static constexpr size_t kMaxCompositeRuntimeFilters = 7;
+  template <size_t MaxN>
+  struct RuntimeFilterOrderState {
+    std::array<uint8_t, MaxN> order{};
+    size_t count{0};
+    uint64_t batches{0};
+  };
+  mutable RuntimeFilterOrderState<kMaxExtraRuntimeFilters> extra_rf_order_;
+  mutable RuntimeFilterOrderState<kMaxVarcharRuntimeFilters> varchar_rf_order_;
+  mutable RuntimeFilterOrderState<kMaxCompositeRuntimeFilters>
+      composite_rf_order_;
   mutable std::string composite_tuple_scratch_;
   bool lock_rows_{false};
   bool wait_for_write_intent_{true};

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 #include "common/constants.hpp"
 #include "expression/lamb_scalar.hpp"
@@ -315,6 +316,58 @@ struct WindowRingSlot {
     size_t rel_hi, WindowRingSlot* ring, size_t ring_mask,
     WindowFixedRowsState* state, uint64_t* out_bits,
     uint8_t* out_nulls) noexcept;
+
+// L8b/L23: 1-GPR POD descriptor for 64-byte Software Write Combining (SWC)
+// two-pass radix scatter over caller-supplied staging buffers (zero JIT
+// allocas). Shared by `ScatterRowIndicesTierC0` and `JitSwcScatterStage`.
+// Bucket index is `(hashes[i] >> bit_offset) & ((1U << fanout_bits) - 1U)`
+// (`fanout_bits` in [1, 6], `bit_offset <= 64 - fanout_bits`). When
+// `bloom_words != nullptr`, applies the 64-bit word-blocked Bloom test
+// `(bloom_words[(h >> 32) & bloom_mask] & WordMask(h)) == WordMask(h)`
+// (matching `OocHashJoinContext::grace_bloom` / `BlockedBloomRuntimeFilter`),
+// skipping rejected rows and writing the rejection count to `*out_rejected`
+// when non-null.
+struct SwcScatterDesc {
+  static constexpr uint32_t kMinFanoutBits = 1U;
+  static constexpr uint32_t kMaxFanoutBits = 6U;
+  static constexpr uint32_t kMaxFanout = 1U << kMaxFanoutBits;
+  static constexpr uint32_t kLineSlots = 16U;  // 16 * sizeof(uint32_t) == 64B
+
+  const uint64_t* hashes{nullptr};
+  const uint32_t* phys_rows{nullptr};    // Nullable -> identity index `i`.
+  const uint64_t* bloom_words{nullptr};  // Nullable -> no Bloom filter.
+  uint64_t bloom_mask{0};                // Power-of-two word count minus 1.
+  uint32_t* counts{nullptr};             // Length `fanout + 1`.
+  uint32_t* cursors{nullptr};            // Length `fanout`.
+  uint32_t* scattered_out{nullptr};      // Length `count`.
+  uint32_t* swc_lines{nullptr};          // 64B-aligned, length `fanout * 16`.
+  uint32_t* swc_counts{nullptr};         // Length `fanout`.
+  uint32_t* out_rejected{nullptr};       // Nullable; receives Bloom rejections.
+  uint32_t count{0};
+  uint32_t fanout_bits{0};
+  uint32_t bit_offset{0};
+};
+static_assert(std::is_standard_layout_v<SwcScatterDesc>);
+static_assert(offsetof(SwcScatterDesc, hashes) == 0);
+static_assert(offsetof(SwcScatterDesc, phys_rows) == 8);
+static_assert(offsetof(SwcScatterDesc, bloom_words) == 16);
+static_assert(offsetof(SwcScatterDesc, bloom_mask) == 24);
+static_assert(offsetof(SwcScatterDesc, counts) == 32);
+static_assert(offsetof(SwcScatterDesc, cursors) == 40);
+static_assert(offsetof(SwcScatterDesc, scattered_out) == 48);
+static_assert(offsetof(SwcScatterDesc, swc_lines) == 56);
+static_assert(offsetof(SwcScatterDesc, swc_counts) == 64);
+static_assert(offsetof(SwcScatterDesc, out_rejected) == 72);
+static_assert(offsetof(SwcScatterDesc, count) == 80);
+static_assert(offsetof(SwcScatterDesc, fanout_bits) == 84);
+static_assert(offsetof(SwcScatterDesc, bit_offset) == 88);
+static_assert(sizeof(SwcScatterDesc) == 96);
+
+// LLVM-free Tier C0 reference for `JitSwcScatterStage::Scatter`. Returns kept
+// row count written into `desc.scattered_out`, or 0 on empty/all-rejected/
+// invalid descriptor.
+[[nodiscard]] size_t ScatterRowIndicesTierC0(
+    const SwcScatterDesc& desc) noexcept;
 
 }  // namespace tinylamb
 

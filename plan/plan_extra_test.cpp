@@ -1,10 +1,12 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -31,6 +33,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/lambda_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
@@ -38,17 +41,22 @@
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
 #include "index/index.hpp"
+#include "index/index_schema.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/apply_plan.hpp"
 #include "plan/band_join_plan.hpp"
 #include "plan/bitmap_scan_plan.hpp"
+#include "plan/cascades.hpp"
+#include "plan/derived_input_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/group_by_plan.hpp"
+#include "plan/implementation_rules.hpp"
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/join_ce.hpp"
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
@@ -311,7 +319,8 @@ TEST(SetOperationPlanExtraTest, RowCountsOrderingAndDump) {
 
   SetOperationPlan union_dedup({left, right}, SetOperationKind::kUnion);
   EXPECT_EQ(union_dedup.AccessRowCount(), 5U);
-  EXPECT_EQ(union_dedup.EmitRowCount(), 5U);  // unknown branch overlap
+  EXPECT_EQ(union_dedup.EmitRowCount(),
+            3U);  // exact multi-column HLL overlap (R2-P1-28)
 
   // ToString per operation kind.
   EXPECT_EQ(union_dedup.ToString(), "Union");
@@ -1417,6 +1426,95 @@ TEST(PlanExtraTest, DistinctPlanOnlyForwardsSpillPreservedChildOrdering) {
   EXPECT_TRUE(expr_sorted->IsOrderedBy({expr_key}, {true}));
   EXPECT_FALSE(distinct_over_expr.IsOrderedBy({expr_key}, {true}));
   EXPECT_TRUE(distinct_over_col.IsOrderedBy({col_a}, {true}));
+}
+
+TEST(PlanExtraTest, CrossStatsScaleBothInputsToLiveProduct) {
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc("r", {Column("k", ValueType::kInt64)});
+  Table lt(lsc, 1), rt(rsc, 2);
+  TableStatistics lst(lsc), rst(rsc);
+  lst.Assign(900, {plan_detail::MakeUniformIntRangeStats(1, 900, 900, 0)});
+  lst.SetModificationCount(100);
+  rst.Assign(0, {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {},
+                                           {}, {}, 0.0)});
+  rst.SetModificationCount(10);
+  const Plan l = std::make_shared<FullScanPlan>(lt, lst);
+  const Plan r = std::make_shared<FullScanPlan>(rt, rst);
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k")),
+                          BinaryOperation::kAdd,
+                          ColumnValueExp(ColumnName("r", "k"))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{10})));
+
+  const auto cross = std::make_shared<ProductPlan>(l, r);
+  const ProductPlan reversed(r, l);
+  const SelectionPlan filtered(cross, pred);
+
+  EXPECT_EQ(cross->GetStats().Rows(), 10000U);
+  EXPECT_EQ(cross->GetStats().LiveRows(), cross->EmitRowCount());
+  EXPECT_EQ(cross->GetStats().Column(0).NonNullCount(), 10000U);
+  EXPECT_FALSE(cross->GetStats().Column(1).IsMeasured());
+  EXPECT_EQ(reversed.GetStats().Rows(), 10000U);
+  EXPECT_FALSE(reversed.GetStats().Column(0).IsMeasured());
+  EXPECT_EQ(reversed.GetStats().Column(1).NonNullCount(), 10000U);
+  EXPECT_GT(filtered.EmitRowCount(), 0U);
+}
+
+TEST(PlanExtraTest, DerivedInputEmitsLiveRows) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const auto rows = [&](size_t analyzed, uint64_t mods, uint64_t deleted) {
+    TableStatistics stats(schema);
+    stats.Assign(analyzed,
+                 {ColumnStats::FromRawParts(ValueType::kInt64, analyzed, 0,
+                                            analyzed, {}, {}, {}, {}, 0.0)},
+                 0, true);
+    stats.SetModificationCount(mods);
+    stats.SetDeletedModificationCount(deleted);
+    return DerivedInputPlan(nullptr,
+                            {.schema = schema, .stats = std::move(stats)})
+        .EmitRowCount();
+  };
+
+  EXPECT_EQ(rows(0, 0, 0), 0U);
+  EXPECT_EQ(rows(0, 16, 0), 16U);
+  EXPECT_EQ(rows(400, 380, 380), 20U);
+  EXPECT_EQ(rows(20, 380, 0), 400U);
+  EXPECT_EQ(rows(20, 0, 0), 20U);
+}
+
+TEST(PlanExtraTest, JoinedStatsIgnoresEmptyAnalyzeAfterInserts) {
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  TableStatistics lst(lsc), rst(rsc);
+  lst.Assign(1000, {plan_detail::MakeUniformIntRangeStats(1, 1000, 1000, 0)});
+  const auto empty =
+      ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {}, {}, {}, 0.0,
+                                0.0, 0.0, 0.0, 0, /*norms_exact_upper=*/true);
+  rst.Assign(0, {empty, empty});
+  rst.SetModificationCount(500);
+  const std::vector<ColumnName> lk{ColumnName("l", "k")};
+  const std::vector<ColumnName> rk{ColumnName("r", "k")};
+
+  const auto joined =
+      plan_detail::JoinedStats(lst, lsc, rst, rsc, JoinKind::kInner, 500, lk,
+                               rk, {.left_unique_on_keys = true});
+  const auto reversed =
+      plan_detail::JoinedStats(rst, rsc, lst, lsc, JoinKind::kInner, 500, rk,
+                               lk, {.right_unique_on_keys = true});
+  const auto semi = plan_detail::JoinedStats(lst, lsc, rst, rsc,
+                                             JoinKind::kSemi, 500, lk, rk);
+
+  EXPECT_EQ(joined.Column(0).Distinct(), 500U);
+  EXPECT_EQ(reversed.Column(2).Distinct(), 500U);
+  EXPECT_EQ(semi.Column(0).Distinct(), 500U);
+  EXPECT_FALSE(joined.IsMeasured());
+  for (size_t i = 0; i < 2; ++i) {
+    EXPECT_FALSE(joined.Column(i + 1).IsMeasured());
+    EXPECT_FALSE(joined.Column(i + 1).NormsExactUpper());
+    EXPECT_FALSE(reversed.Column(i).IsMeasured());
+    EXPECT_FALSE(reversed.Column(i).NormsExactUpper());
+  }
 }
 
 TEST(PlanExtraTest, JoinedStatsClampsKeysIntersectsBoundsAndPadsOuterNulls) {
@@ -3709,6 +3807,831 @@ TEST(PlanExtraTest, JoinedStatsMultiOriginDistinctAndEquiKeyFdAndShrink) {
   ASSERT_NE(fi0.Column(3).OriginSample(), nullptr);
   EXPECT_EQ(fi0.Column(3).OriginSample()->effective_rows, 1U);
   EXPECT_LE(fi0.EstimateDistinctRows({3, 4}), 2.0);
+}
+
+struct StubStatsPlan final : public PlanBase {
+  Schema sc;
+  TableStatistics ts;
+  StubStatsPlan(Schema s, TableStatistics t)
+      : sc(std::move(s)), ts(std::move(t)) {}
+  [[nodiscard]] PlanKind NodeKind() const noexcept override {
+    return PlanKind::kValues;
+  }
+  [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
+  [[nodiscard]] const Schema& GetSchema() const override { return sc; }
+  [[nodiscard]] const TableStatistics& GetStats() const override { return ts; }
+  [[nodiscard]] size_t AccessRowCount() const override { return ts.Rows(); }
+  [[nodiscard]] size_t EmitRowCount() const override { return ts.Rows(); }
+  void Dump(std::ostream& o, int) const override { o << sc.Name(); }
+  [[nodiscard]] std::string ToString() const override {
+    return std::string(sc.Name());
+  }
+};
+
+TEST(PlanExtraTest, ThreeWayJoinCeChecksAllLpPredsForCoverageAndFreshness) {
+  const std::string path = "jce_3way_lp_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* tname : {"ra", "rb", "rc"}) {
+      ASSERT_SUCCESS(
+          db->CreateTable(ctx, Schema(tname, {Column("k", ValueType::kInt64),
+                                              Column("dt", ValueType::kInt64)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          db->CreateIndex(ctx, tname,
+                          IndexSchema(std::string("idx_") + tname + "_k", {0},
+                                      {}, IndexMode::kUnique)));
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, ra, db->GetTable(ctx, "ra"));
+    ASSIGN_OR_ASSERT_FAIL(Table, rb, db->GetTable(ctx, "rb"));
+    ASSIGN_OR_ASSERT_FAIL(Table, rc, db->GetTable(ctx, "rc"));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          ra.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+      ASSERT_SUCCESS(
+          rb.Insert(ctx.txn_, Row({Value(i), Value(100 + i)})).GetStatus());
+      ASSERT_SUCCESS(
+          rc.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    for (const char* tname : {"ra", "rb", "rc"}) {
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, tname));
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ra, ro.GetTable("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rb, ro.GetTable("rb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rc, ro.GetTable("rc"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sra,
+                        ro.GetStats("ra"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, srb,
+                        ro.GetStats("rb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, src,
+                        ro.GetStats("rc"));
+
+  const auto col = [](std::string_view r, std::string_view c) {
+    return ColumnValueExp(ColumnName(std::string(r), std::string(c)));
+  };
+  const auto bin = [](const Expression& l, BinaryOperation op,
+                      const Expression& r) {
+    return BinaryExpressionExp(l, op, r);
+  };
+  const Expression eq_ab =
+      bin(col("ra", "k"), BinaryOperation::kEquals, col("rb", "k"));
+  const Expression eq_bc =
+      bin(col("rb", "k"), BinaryOperation::kEquals, col("rc", "k"));
+  const Expression gt_ab =
+      bin(col("ra", "dt"), BinaryOperation::kGreaterThan, col("rb", "dt"));
+  const Expression lt_ab =
+      bin(col("ra", "dt"), BinaryOperation::kLessThan, col("rb", "dt"));
+  const Expression ns_ab = bin(
+      col("ra", "dt"), BinaryOperation::kIsNotDistinctFrom, col("rb", "dt"));
+  const Expression unpushed_a = bin(col("ra", "dt"), BinaryOperation::kLessThan,
+                                    ConstantValueExp(Value(int64_t{0})));
+  const Expression volatile_pred =
+      bin(std::make_shared<FunctionCallExpression>("RAND",
+                                                   std::vector<Expression>{}),
+          BinaryOperation::kLessThan, ConstantValueExp(Value(0.5)));
+
+  const Plan pc = std::make_shared<FullScanPlan>(*rc, *src);
+  const Schema ab_sc = ra->GetSchema() + rb->GetSchema();
+  auto make_ab_plan = [&](size_t rows) {
+    TableStatistics ts(ab_sc);
+    ts.Assign(rows,
+              {plan_detail::MakeUniformIntRangeStats(0, 19, rows, 0),
+               plan_detail::MakeUniformIntRangeStats(0, 19, rows, 0),
+               plan_detail::MakeUniformIntRangeStats(0, 19, rows, 0),
+               plan_detail::MakeUniformIntRangeStats(100, 119, rows, 0)},
+              1, true);
+    return std::make_shared<StubStatsPlan>(ab_sc, std::move(ts));
+  };
+
+  auto eval_top = [&](const Expression& extra_ab_pred, size_t child_rows,
+                      const std::shared_ptr<JoinCeCache>& cache) -> double {
+    cascades::Memo memo;
+    std::vector<cascades::ConjunctInfo> conjs{{eq_ab, {"ra", "rb"}},
+                                              {eq_bc, {"rb", "rc"}}};
+    if (extra_ab_pred) {
+      conjs.push_back({extra_ab_pred, {"ra", "rb"}});
+    }
+    const auto g_or = memo.TryBuild({"ra", "rb", "rc"}, conjs);
+    EXPECT_TRUE(g_or.HasValue());
+    if (!g_or.HasValue()) {
+      return -1.0;
+    }
+    const cascades::GroupId ga = memo.FindGroup({"ra"});
+    const cascades::GroupId gb = memo.FindGroup({"rb"});
+    const cascades::GroupId gc = memo.FindGroup({"rc"});
+    const cascades::GroupId gab = memo.EnsureJoinGroup(ga, gb);
+    EXPECT_NE(gab, cascades::kInvalidGroup);
+    // Top-level predicate is pure `eq_bc` (empty `card_res`); `extra_ab_pred`
+    // lives strictly on the child `{ra, rb}` join.
+    const cascades::LogicalExpression top{
+        .operation = cascades::LogicalOperator::kJoin,
+        .children = {gab, gc},
+        .predicate = eq_bc};
+    cascades::RuleContext rctx;
+    rctx.transaction = &ro;
+    rctx.tables = {{"ra", ra}, {"rb", rb}, {"rc", rc}};
+    rctx.statistics = {{"ra", sra}, {"rb", srb}, {"rc", src}};
+    rctx.ce_cache = cache;
+    const auto res = EstimateLogicalOperatorCardinality(
+        memo, g_or.Value(), top,
+        {cascades::BestPlan{.plan = make_ab_plan(child_rows),
+                            .estimated_rows = static_cast<double>(child_rows),
+                            .group = gab},
+         cascades::BestPlan{.plan = pc, .estimated_rows = 20.0, .group = gc}},
+        rctx);
+    EXPECT_TRUE(res.has_value());
+    return res.has_value() ? res->rows : -1.0;
+  };
+
+  // Baseline covered 3-way join uses JoinCE (returns 20 despite child_rows=5).
+  EXPECT_DOUBLE_EQ(eval_top(lt_ab, 5, nullptr), 20.0);
+
+  // Child FALSE, unpushed single-rel filter, volatile call, and IS NOT DISTINCT
+  // FROM must disable JoinCE instead of letting it override child_rows=5 to 20.
+  EXPECT_LT(eval_top(ConstantValueExp(Value(false)), 5, nullptr), 10.0);
+  EXPECT_LT(eval_top(unpushed_a, 5, nullptr), 10.0);
+  EXPECT_LT(eval_top(volatile_pred, 5, nullptr), 10.0);
+  EXPECT_LT(eval_top(ns_ab, 5, nullptr), 10.0);
+
+  // Stale cache primed without child's `ra.dt > rb.dt` must not be reused to
+  // return 20.0.
+  {
+    cascades::Memo pm;
+    ASSERT_SUCCESS(pm.TryBuild({"ra", "rb", "rc"},
+                               {{eq_ab, {"ra", "rb"}}, {eq_bc, {"rb", "rc"}}})
+                       .GetStatus());
+    cascades::RuleContext pctx;
+    pctx.transaction = &ro;
+    pctx.tables = {{"ra", ra}, {"rb", rb}, {"rc", rc}};
+    pctx.statistics = {{"ra", sra}, {"rb", srb}, {"rc", src}};
+    auto stale = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*stale, pm, {"ra", "rb", "rc"}, {eq_ab, eq_bc},
+                                 pctx, true));
+    const auto stale_val = EvalCachedJoinCeAndLpBound(
+        *stale, pm.RelBits({"ra", "rb", "rc"}), true, false);
+    ASSERT_DOUBLE_EQ(stale_val.ce.rows, 20.0);
+    EXPECT_DOUBLE_EQ(eval_top(gt_ab, 5, stale), 0.0);
+  }
+
+  // Fresh cache primed with child's `ra.dt < rb.dt` is reused.
+  {
+    cascades::Memo pm;
+    ASSERT_SUCCESS(pm.TryBuild({"ra", "rb", "rc"}, {{eq_ab, {"ra", "rb"}},
+                                                    {eq_bc, {"rb", "rc"}},
+                                                    {lt_ab, {"ra", "rb"}}})
+                       .GetStatus());
+    cascades::RuleContext pctx;
+    pctx.transaction = &ro;
+    pctx.tables = {{"ra", ra}, {"rb", rb}, {"rc", rc}};
+    pctx.statistics = {{"ra", sra}, {"rb", srb}, {"rc", src}};
+    auto fresh = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*fresh, pm, {"ra", "rb", "rc"},
+                                 {eq_ab, eq_bc, lt_ab}, pctx, true));
+    EXPECT_DOUBLE_EQ(eval_top(lt_ab, 5, fresh), 20.0);
+    EXPECT_EQ(fresh->ce_cache.size(), 1U);
+  }
+
+  ASSERT_SUCCESS(ro.PreCommit());
+  db->DeleteAll();
+}
+
+const cascades::ImplementationRule& FindImplRule(std::string_view name) {
+  for (const cascades::ImplementationRule& rule :
+       DefaultImplementationRules().Rules()) {
+    if (rule.Name() == name) {
+      return rule;
+    }
+  }
+  ADD_FAILURE() << "missing implementation rule: " << name;
+  return DefaultImplementationRules().Rules().front();
+}
+
+PlanKind UnwrapLeafScanKind(const PlanBase* p) {
+  while (p != nullptr) {
+    if (p->NodeKind() == PlanKind::kRelationRename) {
+      p = static_cast<const RelationRenamePlan*>(p)->GetSource().get();
+    } else if (p->NodeKind() == PlanKind::kProjection) {
+      p = static_cast<const ProjectionPlan*>(p)->GetSource().get();
+    } else if (p->NodeKind() == PlanKind::kSelection) {
+      p = static_cast<const SelectionPlan*>(p)->Src().get();
+    } else {
+      return p->NodeKind();
+    }
+  }
+  return PlanKind::kValues;
+}
+
+TEST(PlanExtraTest, BitmapSkipAndMultiIndexScansChargeResidualFilterCpu) {
+  const std::string path = "scan_res_cpu_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const std::string tname = "t_bm";
+  const Schema sc(
+      tname, {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+              Column("s", ValueType::kVarChar)});
+  const std::string cov_name = "t_cov";
+  const Schema cov_sc(cov_name, {Column("k0", ValueType::kInt64),
+                                 Column("k1", ValueType::kInt64),
+                                 Column("s", ValueType::kVarChar)});
+  TransactionContext tx = db->BeginContext();
+  ASSERT_SUCCESS(db->CreateTable(tx, sc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_k0", {0}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_k1", {1}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_k01", {0, 1}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_v, db->GetTable(tx, tname));
+  auto tbl = std::make_shared<Table>(std::move(tbl_v));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(20000,
+             {plan_detail::MakeUniformIntRangeStats(0, 1, 20000, 0),
+              plan_detail::MakeUniformIntRangeStats(0, 19999, 20000, 0),
+              ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000,
+                                        {}, {}, {}, {}, 0.0, 0.0, 1.0, 16.0)},
+             1, true);
+
+  ASSERT_SUCCESS(db->CreateTable(tx, cov_sc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, cov_name, IndexSchema("idx_ck0", {0}, {2}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, cov_name, IndexSchema("idx_ck1", {1}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, ctbl_v, db->GetTable(tx, cov_name));
+  auto ctbl = std::make_shared<Table>(std::move(ctbl_v));
+  auto cst = std::make_shared<TableStatistics>(cov_sc);
+  cst->Assign(20000,
+              {plan_detail::MakeUniformIntRangeStats(0, 1, 20000, 0),
+               plan_detail::MakeUniformIntRangeStats(0, 1, 20000, 0),
+               ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000,
+                                         {}, {}, {}, {}, 0.0, 0.0, 1.0, 16.0)},
+              1, true);
+
+  auto run_scan = [&](const std::string& rel, const std::shared_ptr<Table>& t,
+                      const std::shared_ptr<TableStatistics>& s,
+                      const Expression& pred) {
+    cascades::Memo memo;
+    const cascades::GroupId g = memo.Build({rel}, {{pred, {rel}}});
+    cascades::RuleContext rctx;
+    rctx.tables = {{rel, t}};
+    rctx.statistics = {{rel, s}};
+    rctx.effective_dop = 1;
+    return FindImplRule("scan").Apply(memo, g, memo.Get(g).expressions.front(),
+                                      {}, cascades::PhysicalProperties{}, rctx);
+  };
+  auto find_kind = [](const std::vector<cascades::PlanAlternative>& alts,
+                      PlanKind kind) -> std::vector<cascades::PlanAlternative> {
+    std::vector<cascades::PlanAlternative> out;
+    for (const auto& a : alts) {
+      if (UnwrapLeafScanKind(a.plan.get()) == kind) {
+        out.push_back(a);
+      }
+    }
+    return out;
+  };
+  auto mk_ge = [](const std::string& rel, const std::string& c) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(rel, c)),
+                               BinaryOperation::kGreaterThanEquals,
+                               ConstantValueExp(Value(int64_t{0})));
+  };
+  auto mk_eq0 = [](const std::string& rel, const std::string& c) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(rel, c)),
+                               BinaryOperation::kEquals,
+                               ConstantValueExp(Value(int64_t{0})));
+  };
+  auto mk_regex = [](const std::string& rel) {
+    return std::make_shared<FunctionCallExpression>(
+        "REGEXP_CONTAINS",
+        std::vector<Expression>{ColumnValueExp(ColumnName(rel, "s")),
+                                ConstantValueExp(Value("a.*b"))});
+  };
+  auto mk_and = [](const Expression& l, const Expression& r) {
+    return BinaryExpressionExp(l, BinaryOperation::kAnd, r);
+  };
+  auto mk_or = [](const Expression& l, const Expression& r) {
+    return BinaryExpressionExp(l, BinaryOperation::kOr, r);
+  };
+
+  // BitmapScan (kAnd): residual regex adds CPU & total cost.
+  const Expression bm_base = mk_and(mk_ge(tname, "k0"), mk_ge(tname, "k1"));
+  const Expression bm_regex = mk_and(bm_base, mk_regex(tname));
+  const auto bm0 =
+      find_kind(run_scan(tname, tbl, st, bm_base), PlanKind::kBitmapScan);
+  const auto bm1 =
+      find_kind(run_scan(tname, tbl, st, bm_regex), PlanKind::kBitmapScan);
+  ASSERT_EQ(bm0.size(), 1U);
+  ASSERT_EQ(bm1.size(), 1U);
+  EXPECT_NEAR(bm1[0].cost_breakdown.cpu - bm0[0].cost_breakdown.cpu,
+              20000.0 * 40.0 * 0.05, 1e-3);
+  EXPECT_GT(bm1[0].local_cost, bm0[0].local_cost + 30000.0);
+
+  // BitmapScan (kOr) with equality arms keeps `acc` identical so the CPU delta
+  // cleanly isolates the residual regex inside the first disjunct (~10001*2).
+  const Expression or_base = mk_or(mk_eq0(tname, "k0"), mk_eq0(tname, "k1"));
+  const Expression or_regex =
+      mk_or(mk_and(mk_eq0(tname, "k0"), mk_regex(tname)), mk_eq0(tname, "k1"));
+  const auto bo0 =
+      find_kind(run_scan(tname, tbl, st, or_base), PlanKind::kBitmapScan);
+  const auto bo1 =
+      find_kind(run_scan(tname, tbl, st, or_regex), PlanKind::kBitmapScan);
+  ASSERT_EQ(bo0.size(), 1U);
+  ASSERT_EQ(bo1.size(), 1U);
+  EXPECT_GT(bo1[0].cost_breakdown.cpu - bo0[0].cost_breakdown.cpu, 15000.0);
+
+  // IndexSkipScan (k1 bound, k0 low-NDV unconstrained): charges residual regex.
+  auto find_skip = [&](const std::vector<cascades::PlanAlternative>& alts)
+      -> std::vector<cascades::PlanAlternative> {
+    std::vector<cascades::PlanAlternative> out;
+    for (const auto& a : alts) {
+      const PlanBase* p = a.plan.get();
+      if (p != nullptr && p->NodeKind() == PlanKind::kIndexScan &&
+          static_cast<const IndexScanPlan*>(p)->SkipPrefixCols() > 0) {
+        out.push_back(a);
+      }
+    }
+    return out;
+  };
+  const Expression sk_base = mk_ge(tname, "k1");
+  const Expression sk_regex = mk_and(sk_base, mk_regex(tname));
+  const auto sk0 = find_skip(run_scan(tname, tbl, st, sk_base));
+  const auto sk1 = find_skip(run_scan(tname, tbl, st, sk_regex));
+  ASSERT_EQ(sk0.size(), 1U);
+  ASSERT_EQ(sk1.size(), 1U);
+  EXPECT_GT(sk1[0].cost_breakdown.cpu - sk0[0].cost_breakdown.cpu, 30000.0);
+  EXPECT_GT(sk1[0].local_cost - sk0[0].local_cost, 30000.0);
+
+  // MultiIndexCoveringScan with equality arms keeps `access` (and sort_cpu)
+  // identical while charging residual regex on the ~5000 intersected rows.
+  const Expression mc_base =
+      mk_and(mk_eq0(cov_name, "k0"), mk_eq0(cov_name, "k1"));
+  const Expression mc_regex = mk_and(mc_base, mk_regex(cov_name));
+  const auto mc0 = find_kind(run_scan(cov_name, ctbl, cst, mc_base),
+                             PlanKind::kMultiIndexCoveringScan);
+  const auto mc1 = find_kind(run_scan(cov_name, ctbl, cst, mc_regex),
+                             PlanKind::kMultiIndexCoveringScan);
+  ASSERT_EQ(mc0.size(), 1U);
+  ASSERT_EQ(mc1.size(), 1U);
+  EXPECT_GT(mc1[0].cost_breakdown.cpu - mc0[0].cost_breakdown.cpu, 8000.0);
+  EXPECT_GT(mc1[0].local_cost - mc0[0].local_cost, 8000.0);
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
+TEST(PlanExtraTest, PointAndRangeIndexScanFilterCpuExcludesOnlyLeadingKeys) {
+  const std::string path = "idx_pts_fcpu_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const std::string tname = "t_pts";
+  const Schema sc(
+      tname,
+      {Column("k0", ValueType::kVarChar), Column("k1", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  TransactionContext tx = db->BeginContext();
+  ASSERT_SUCCESS(db->CreateTable(tx, sc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_k01", {0, 1}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_v, db->GetTable(tx, tname));
+  auto tbl = std::make_shared<Table>(std::move(tbl_v));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(
+      20000,
+      {ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 2, {},
+                                 {ValueFrequency{Value("a"), 10000, false}},
+                                 {ValueFrequency{Value("b"), 10000, false}},
+                                 {ValueFrequency{Value("a"), 10000, false},
+                                  ValueFrequency{Value("b"), 10000, false}},
+                                 0.0, 0.0, 10000.0, 8.0),
+       plan_detail::MakeUniformIntRangeStats(0, 99, 20000, 0),
+       plan_detail::MakeUniformIntRangeStats(0, 99, 20000, 0),
+       ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0, 20000, {}, {},
+                                 {}, {}, 0.0, 0.0, 1.0, 16.0)},
+      1, true);
+
+  const Expression k0 = ColumnValueExp(ColumnName(tname, "k0"));
+  const Expression k1 = ColumnValueExp(ColumnName(tname, "k1"));
+  const Expression c = ColumnValueExp(ColumnName(tname, "c"));
+  const Expression s = ColumnValueExp(ColumnName(tname, "s"));
+  auto mk_and = [](const Expression& l, const Expression& r) {
+    return BinaryExpressionExp(l, BinaryOperation::kAnd, r);
+  };
+  const Expression k0_in = InExpressionExp(
+      k0, {ConstantValueExp(Value("a")), ConstantValueExp(Value("b"))});
+  const Expression k0_eq = BinaryExpressionExp(k0, BinaryOperation::kEquals,
+                                               ConstantValueExp(Value("a")));
+  const Expression k1_in =
+      InExpressionExp(k1, {ConstantValueExp(Value(int64_t{1})),
+                           ConstantValueExp(Value(int64_t{2}))});
+  const Expression k1_eq = BinaryExpressionExp(
+      k1, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression c_eq = BinaryExpressionExp(
+      c, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression regex_k0 = std::make_shared<FunctionCallExpression>(
+      "REGEXP_CONTAINS",
+      std::vector<Expression>{k0, ConstantValueExp(Value("^a$"))});
+  const Expression regex_s = std::make_shared<FunctionCallExpression>(
+      "REGEXP_CONTAINS",
+      std::vector<Expression>{s, ConstantValueExp(Value("a.*b"))});
+  const Expression zero_udf = std::make_shared<FunctionCallExpression>(
+      "CUSTOM_ZERO_ARG_UDF", std::vector<Expression>{});
+
+  auto run_idx_alts = [&](const Expression& pred) {
+    cascades::Memo memo;
+    const cascades::GroupId g = memo.Build({tname}, {{pred, {tname}}});
+    cascades::RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = 1;
+    std::vector<cascades::PlanAlternative> pts;
+    std::vector<cascades::PlanAlternative> rng;
+    for (const auto& a :
+         FindImplRule("scan").Apply(memo, g, memo.Get(g).expressions.front(),
+                                    {}, cascades::PhysicalProperties{}, rctx)) {
+      const PlanBase* p = a.plan.get();
+      if (p->NodeKind() == PlanKind::kSelection) {
+        p = static_cast<const SelectionPlan*>(p)->Src().get();
+      }
+      if (p->NodeKind() == PlanKind::kIndexScan) {
+        const auto* is = static_cast<const IndexScanPlan*>(p);
+        if (!is->PointRanges().empty()) {
+          pts.push_back(a);
+        } else if (is->SkipPrefixCols() == 0) {
+          rng.push_back(a);
+        }
+      }
+    }
+    return std::pair{pts, rng};
+  };
+
+  // Pure leading IN and eq+IN consume all conjuncts -> 0 residual CPU.
+  const auto [pts_only, rng_unused] = run_idx_alts(k0_in);
+  ASSERT_EQ(pts_only.size(), 1U);
+  EXPECT_DOUBLE_EQ(pts_only[0].cost_breakdown.cpu, 0.0);
+  const auto [pts_eq_in, rng_unused2] = run_idx_alts(mk_and(k0_eq, k1_in));
+  ASSERT_EQ(pts_eq_in.size(), 1U);
+  EXPECT_DOUBLE_EQ(pts_eq_in[0].cost_breakdown.cpu, 0.0);
+
+  // REGEXP_CONTAINS(key_col), 0-col UDF, and non-leading k1=1 are NOT skipped.
+  const auto [pts_rx, r1] = run_idx_alts(mk_and(k0_in, regex_k0));
+  ASSERT_EQ(pts_rx.size(), 1U);
+  EXPECT_GT(pts_rx[0].cost_breakdown.cpu, 1000.0);
+  const auto [pts_udf, r2] = run_idx_alts(mk_and(k0_in, zero_udf));
+  ASSERT_EQ(pts_udf.size(), 1U);
+  EXPECT_GT(pts_udf[0].cost_breakdown.cpu, 1000.0);
+  const auto [pts_k1, r3] = run_idx_alts(mk_and(k0_in, k1_eq));
+  ASSERT_EQ(pts_k1.size(), 1U);
+  EXPECT_GT(pts_k1[0].cost_breakdown.cpu, 0.0);
+
+  // Range/eq IndexScan also charges REGEXP_CONTAINS(key_col) and 0-col UDF.
+  const auto [p4, rng_rx] = run_idx_alts(mk_and(k0_eq, regex_k0));
+  ASSERT_EQ(rng_rx.size(), 1U);
+  EXPECT_GT(rng_rx[0].cost_breakdown.cpu, 1000.0);
+  const auto [p5, rng_udf] = run_idx_alts(mk_and(k0_eq, zero_udf));
+  ASSERT_EQ(rng_udf.size(), 1U);
+  EXPECT_GT(rng_udf[0].cost_breakdown.cpu, 1000.0);
+
+  // Short-circuit decay: selective `c = 1` (1%) attenuates trailing `regex_s`
+  // on both point and range IndexScan (matching FullScan).
+  const auto [pts_heavy, r6] = run_idx_alts(mk_and(k0_in, regex_s));
+  const auto [pts_decay, r7] =
+      run_idx_alts(mk_and(k0_in, mk_and(c_eq, regex_s)));
+  ASSERT_EQ(pts_heavy.size(), 1U);
+  ASSERT_EQ(pts_decay.size(), 1U);
+  EXPECT_LT(pts_decay[0].cost_breakdown.cpu,
+            pts_heavy[0].cost_breakdown.cpu * 0.25);
+
+  const auto [p8, rng_heavy] = run_idx_alts(mk_and(k0_eq, regex_s));
+  const auto [p9, rng_decay] =
+      run_idx_alts(mk_and(k0_eq, mk_and(c_eq, regex_s)));
+  ASSERT_EQ(rng_heavy.size(), 1U);
+  ASSERT_EQ(rng_decay.size(), 1U);
+  EXPECT_LT(rng_decay[0].cost_breakdown.cpu,
+            rng_heavy[0].cost_breakdown.cpu * 0.25);
+
+  (void)rng_unused;
+  (void)rng_unused2;
+  (void)r1;
+  (void)r2;
+  (void)r3;
+  (void)p4;
+  (void)p5;
+  (void)r6;
+  (void)r7;
+  (void)p8;
+  (void)p9;
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
+TEST(PlanExtraTest, ImplSelectionElidesDuplicateThroughProjectionAndScans) {
+  const std::string path = "impl_sel_dup_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const std::string tname = "t_sel";
+  const Schema sc(
+      tname, {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  TransactionContext tx = db->BeginContext();
+  ASSERT_SUCCESS(db->CreateTable(tx, sc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, tname, IndexSchema("idx_xy", {0}, {1}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl_v, db->GetTable(tx, tname));
+  auto tbl = std::make_shared<Table>(std::move(tbl_v));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(1000,
+             {plan_detail::MakeUniformIntRangeStats(0, 999, 1000, 0),
+              plan_detail::MakeUniformIntRangeStats(0, 999, 1000, 0)},
+             1, true);
+  const Index& idx = tbl->GetIndex(0);
+
+  auto gt5 = [](const ColumnName& cn) {
+    return BinaryExpressionExp(ColumnValueExp(cn),
+                               BinaryOperation::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{5})));
+  };
+  const Expression inner_pred = gt5(ColumnName(tname, "x"));
+
+  auto run_sel = [&](const Plan& child, const Expression& pred) {
+    cascades::Memo memo;
+    const cascades::GroupId g = memo.Build({tname}, {});
+    cascades::RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    const cascades::LogicalExpression le{
+        .operation = cascades::LogicalOperator::kSelection,
+        .children = {g},
+        .predicate = pred};
+    return FindImplRule("selection")
+        .Apply(memo, g, le,
+               {cascades::BestPlan{
+                   .plan = child, .estimated_rows = 500.0, .group = g}},
+               cascades::PhysicalProperties{}, rctx);
+  };
+
+  // Projection(Selection(FullScan)) with identity (preserving qualifier) and
+  // explicitly aliased pass-through columns.
+  const Plan fs = std::make_shared<FullScanPlan>(*tbl, *st);
+  const Plan sel_fs = std::make_shared<SelectionPlan>(fs, inner_pred);
+  const Plan proj_id = std::make_shared<ProjectionPlan>(
+      sel_fs,
+      std::vector<ColumnName>{ColumnName(tname, "x"), ColumnName(tname, "y")});
+  const auto r_id = run_sel(proj_id, inner_pred);
+  ASSERT_EQ(r_id.size(), 1U);
+  EXPECT_EQ(r_id[0].plan.get(), proj_id.get());
+  EXPECT_DOUBLE_EQ(r_id[0].local_cost, 0.0);
+
+  const Plan proj_alias = std::make_shared<ProjectionPlan>(
+      sel_fs,
+      std::vector<NamedExpression>{
+          NamedExpression("x", ColumnValueExp(ColumnName(tname, "x"))),
+          NamedExpression("y", ColumnValueExp(ColumnName(tname, "y")))});
+  const auto r_alias = run_sel(proj_alias, gt5(ColumnName("", "x")));
+  ASSERT_EQ(r_alias.size(), 1U);
+  EXPECT_EQ(r_alias[0].plan.get(), proj_alias.get());
+  EXPECT_DOUBLE_EQ(r_alias[0].local_cost, 0.0);
+
+  const Plan proj_swap = std::make_shared<ProjectionPlan>(
+      sel_fs,
+      std::vector<NamedExpression>{
+          NamedExpression("y", ColumnValueExp(ColumnName(tname, "x"))),
+          NamedExpression("x", ColumnValueExp(ColumnName(tname, "y")))});
+  const auto r_swap_match = run_sel(proj_swap, gt5(ColumnName("", "y")));
+  ASSERT_EQ(r_swap_match.size(), 1U);
+  EXPECT_EQ(r_swap_match[0].plan.get(), proj_swap.get());
+  const auto r_swap_miss = run_sel(proj_swap, gt5(ColumnName("", "x")));
+  ASSERT_EQ(r_swap_miss.size(), 1U);
+  EXPECT_EQ(r_swap_miss[0].plan->NodeKind(), PlanKind::kSelection);
+
+  // Non-pass-through projection expression must NOT be elided.
+  const Plan proj_expr = std::make_shared<ProjectionPlan>(
+      sel_fs,
+      std::vector<NamedExpression>{NamedExpression(
+          "a", BinaryExpressionExp(ColumnValueExp(ColumnName(tname, "x")),
+                                   BinaryOperation::kAdd,
+                                   ConstantValueExp(Value(int64_t{1}))))});
+  const auto r_expr = run_sel(proj_expr, gt5(ColumnName("", "a")));
+  ASSERT_EQ(r_expr.size(), 1U);
+  EXPECT_EQ(r_expr[0].plan->NodeKind(), PlanKind::kSelection);
+
+  // IndexScan, IndexOnlyScan, and BitmapScan (with optional Projection+Rename).
+  const Plan is = std::make_shared<IndexScanPlan>(
+      *tbl, idx, *st, std::vector<Value>{}, std::vector<Value>{}, true,
+      inner_pred, std::vector<ColumnName>{});
+  const Plan ren_is = std::make_shared<RelationRenamePlan>(is, "a", tname);
+  const auto r_is = run_sel(ren_is, gt5(ColumnName("a", "x")));
+  ASSERT_EQ(r_is.size(), 1U);
+  EXPECT_EQ(r_is[0].plan.get(), ren_is.get());
+
+  const Plan ios = std::make_shared<IndexOnlyScanPlan>(
+      *tbl, idx, *st, std::vector<Value>{}, std::vector<Value>{}, true,
+      inner_pred, std::vector<ColumnName>{});
+  const Plan proj_ios = std::make_shared<ProjectionPlan>(
+      ios, std::vector<NamedExpression>{
+               NamedExpression("id", ColumnValueExp(ColumnName(tname, "x")))});
+  const auto r_ios = run_sel(proj_ios, gt5(ColumnName("", "id")));
+  ASSERT_EQ(r_ios.size(), 1U);
+  EXPECT_EQ(r_ios[0].plan.get(), proj_ios.get());
+
+  const Plan bm = std::make_shared<BitmapScanPlan>(
+      *tbl, *st, std::vector<BitmapIndexRange>{}, BitmapCombine::kAnd,
+      inner_pred, 500, 500);
+  const Plan proj_bm = std::make_shared<ProjectionPlan>(
+      bm, std::vector<NamedExpression>{
+              NamedExpression("k", ColumnValueExp(ColumnName(tname, "x")))});
+  const Plan ren_bm = std::make_shared<RelationRenamePlan>(proj_bm, "b", "");
+  const auto r_bm = run_sel(ren_bm, gt5(ColumnName("b", "k")));
+  ASSERT_EQ(r_bm.size(), 1U);
+  EXPECT_EQ(r_bm[0].plan.get(), ren_bm.get());
+
+  // Different predicate on BitmapScan stays wrapped.
+  const auto r_bm_diff = run_sel(bm, gt5(ColumnName(tname, "y")));
+  ASSERT_EQ(r_bm_diff.size(), 1U);
+  EXPECT_EQ(r_bm_diff[0].plan->NodeKind(), PlanKind::kSelection);
+
+  // Lambda capturing a column renamed by Projection (e.g. [x, y AS x]) must
+  // NOT be elided because RewriteColumns treats kLambdaExp as opaque.
+  const Expression lam = std::make_shared<LambdaExpression>(
+      std::vector<std::string>{"e"},
+      BinaryExpressionExp(ColumnValueExp(ColumnName("", "e")),
+                          BinaryOperation::kGreaterThan,
+                          ColumnValueExp(ColumnName("", "x"))));
+  const Expression lam_pred = std::make_shared<FunctionCallExpression>(
+      "ARRAY_EXISTS",
+      std::vector<Expression>{ColumnValueExp(ColumnName("", "arr")), lam});
+  const Schema lsc(
+      tname, {Column("arr", ValueType::kArray), Column("x", ValueType::kInt64),
+              Column("y", ValueType::kInt64)});
+  TableStatistics lst(lsc);
+  lst.Assign(10,
+             {ColumnStats(ValueType::kArray),
+              plan_detail::MakeUniformIntRangeStats(0, 9, 10, 0),
+              plan_detail::MakeUniformIntRangeStats(0, 9, 10, 0)},
+             1, true);
+  const Plan lam_sel = std::make_shared<SelectionPlan>(
+      std::make_shared<StubStatsPlan>(lsc, std::move(lst)), lam_pred);
+  const Plan lam_proj = std::make_shared<ProjectionPlan>(
+      lam_sel,
+      std::vector<NamedExpression>{
+          NamedExpression("arr", ColumnValueExp(ColumnName(tname, "arr"))),
+          NamedExpression("x", ColumnValueExp(ColumnName(tname, "y")))});
+  const auto r_lam = run_sel(lam_proj, lam_pred);
+  ASSERT_EQ(r_lam.size(), 1U);
+  EXPECT_EQ(r_lam[0].plan->NodeKind(), PlanKind::kSelection);
+  const Plan lam_ren = std::make_shared<RelationRenamePlan>(lam_proj, "s", "");
+  const auto r_lam_ren = run_sel(lam_ren, lam_pred);
+  ASSERT_EQ(r_lam_ren.size(), 1U);
+  EXPECT_EQ(r_lam_ren[0].plan->NodeKind(), PlanKind::kSelection);
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
+TEST(PlanExtraTest, IndexJoinTwoColIntervalUsesBoundsAndInclusionExclusion) {
+  const std::string path = "ij_interval_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const std::string rname = "r_iv";
+  const Schema rsc(
+      rname, {Column("k", ValueType::kInt64), Column("dt", ValueType::kInt64),
+              Column("p", ValueType::kInt64)});
+  TransactionContext tx = db->BeginContext();
+  ASSERT_SUCCESS(db->CreateTable(tx, rsc).GetStatus());
+  ASSERT_SUCCESS(db->CreateIndex(
+      tx, rname, IndexSchema("idx_riv", {0, 1}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, rtbl_v, db->GetTable(tx, rname));
+  auto rtbl = std::make_shared<Table>(std::move(rtbl_v));
+  IndexStats ridx_st;
+  ridx_st.index_name = rtbl->GetIndex(0).sc_.name_;
+  ridx_st.kind = IndexStatKind::kLsm;
+  ridx_st.root_pid = static_cast<uint64_t>(rtbl->GetIndex(0).Root());
+  ridx_st.entry_count = 100000;
+  ridx_st.live_entries = 100000;
+  ridx_st.has_clustering_stats = true;
+  ridx_st.clustering_factor_val = 1.0;
+
+  auto make_rstats = [&](size_t r_nulls) {
+    auto rst = std::make_shared<TableStatistics>(rsc);
+    rst->Assign(100000,
+                {plan_detail::MakeUniformIntRangeStats(0, 9, 100000, 0),
+                 plan_detail::MakeUniformIntRangeStats(0, 364, 100000 - r_nulls,
+                                                       r_nulls),
+                 plan_detail::MakeUniformIntRangeStats(0, 999, 100000, 0)},
+                1, true);
+    rst->SetIndexStats({ridx_st});
+    return rst;
+  };
+  const auto rst_full = make_rstats(0);
+  const auto rst_half_null = make_rstats(50000);
+
+  const Schema lsc("l", {Column("k", ValueType::kInt64),
+                         Column("start_dt", ValueType::kInt64),
+                         Column("end_dt", ValueType::kInt64)});
+  auto lookup_cost = [&](const ColumnStats& cs_lo, const ColumnStats& cs_hi,
+                         bool l_measured,
+                         const std::shared_ptr<TableStatistics>& rst,
+                         bool lo_inc, bool hi_inc) -> double {
+    TableStatistics lst(lsc);
+    lst.Assign(
+        10, {plan_detail::MakeUniformIntRangeStats(0, 9, 10, 0), cs_lo, cs_hi},
+        l_measured ? 1 : 0, l_measured);
+    const Plan lplan = std::make_shared<StubStatsPlan>(lsc, std::move(lst));
+    const Plan rplan = std::make_shared<FullScanPlan>(*rtbl, *rst);
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(rname, "k")));
+    const Expression ge =
+        BinaryExpressionExp(ColumnValueExp(ColumnName(rname, "dt")),
+                            lo_inc ? BinaryOperation::kGreaterThanEquals
+                                   : BinaryOperation::kGreaterThan,
+                            ColumnValueExp(ColumnName("l", "start_dt")));
+    const Expression le = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(rname, "dt")),
+        hi_inc ? BinaryOperation::kLessThanEquals : BinaryOperation::kLessThan,
+        ColumnValueExp(ColumnName("l", "end_dt")));
+    const Expression pred =
+        BinaryExpressionExp(BinaryExpressionExp(eq, BinaryOperation::kAnd, ge),
+                            BinaryOperation::kAnd, le);
+    cascades::Memo memo;
+    const cascades::GroupId g =
+        memo.Build({"l", rname}, {{pred, {"l", rname}}});
+    const cascades::GroupId gl = memo.FindGroup({"l"});
+    const cascades::GroupId gr = memo.FindGroup({rname});
+    const cascades::LogicalExpression le_node{
+        .operation = cascades::LogicalOperator::kJoin,
+        .children = {gl, gr},
+        .predicate = pred};
+    cascades::RuleContext rctx;
+    rctx.tables = {{rname, rtbl}};
+    rctx.statistics = {{rname, rst}};
+    const auto alts =
+        FindImplRule("index_join")
+            .Apply(
+                memo, g, le_node,
+                {cascades::BestPlan{
+                     .plan = lplan, .estimated_rows = 10.0, .group = gl},
+                 cascades::BestPlan{
+                     .plan = rplan, .estimated_rows = 100000.0, .group = gr}},
+                cascades::PhysicalProperties{}, rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    return alts.empty() ? -1.0 : alts[0].local_cost;
+  };
+
+  // 7-day window over 365 days (~1.92%) beats unmeasured (1/9 = 11.1%) and
+  // broad 200-day window (not naive 0.51 * 0.51 = 26%).
+  const ColumnStats s7 = plan_detail::MakeUniformIntRangeStats(0, 358, 100, 0);
+  const ColumnStats e7 = plan_detail::MakeUniformIntRangeStats(6, 364, 100, 0);
+  const ColumnStats s200 =
+      plan_detail::MakeUniformIntRangeStats(0, 165, 100, 0);
+  const ColumnStats e200 =
+      plan_detail::MakeUniformIntRangeStats(199, 364, 100, 0);
+  const ColumnStats unmeas(ValueType::kInt64);
+
+  const double c_7 = lookup_cost(s7, e7, true, rst_full, true, true);
+  const double c_7_strict = lookup_cost(s7, e7, true, rst_full, false, false);
+  const double c_200 = lookup_cost(s200, e200, true, rst_full, true, true);
+  const double c_unmeas =
+      lookup_cost(unmeas, unmeas, false, rst_full, true, true);
+  const double c_partial_unmeas =
+      lookup_cost(s7, unmeas, true, rst_full, true, true);
+  EXPECT_LT(c_7, c_unmeas * 0.35);
+  EXPECT_LT(c_7, c_200 * 0.10);
+  EXPECT_LT(c_7_strict, c_7);
+  EXPECT_GT(c_partial_unmeas, c_7);
+
+  // Disjoint inverted interval, touching strict bound, and adjacent discrete
+  // strict-strict bound all yield 0 selectivity (minimum fetch cost).
+  const double c_disjoint =
+      lookup_cost(plan_detail::MakeUniformIntRangeStats(200, 300, 100, 0),
+                  plan_detail::MakeUniformIntRangeStats(0, 100, 100, 0), true,
+                  rst_full, true, true);
+  const double c_touch_strict =
+      lookup_cost(plan_detail::MakeUniformIntRangeStats(100, 200, 100, 0),
+                  plan_detail::MakeUniformIntRangeStats(0, 100, 100, 0), true,
+                  rst_full, false, true);
+  const double c_adj_strict =
+      lookup_cost(plan_detail::MakeUniformIntRangeStats(100, 200, 100, 0),
+                  plan_detail::MakeUniformIntRangeStats(0, 101, 100, 0), true,
+                  rst_full, false, false);
+  EXPECT_LT(c_disjoint, c_7 * 0.15);
+  EXPECT_DOUBLE_EQ(c_touch_strict, c_disjoint);
+  EXPECT_DOUBLE_EQ(c_adj_strict, c_disjoint);
+
+  // Nullable R.dt reduces selectivity cleanly; nullable L endpoints stay
+  // positive instead of falsely collapsing `p_lo + p_hi - nn_r` to 0.
+  const double c_null_r = lookup_cost(s7, e7, true, rst_half_null, true, true);
+  EXPECT_GT(c_null_r, c_disjoint);
+  EXPECT_LT(c_null_r, c_7);
+
+  const ColumnStats s7_null =
+      plan_detail::MakeUniformIntRangeStats(0, 358, 50, 50);
+  const ColumnStats e7_null =
+      plan_detail::MakeUniformIntRangeStats(6, 364, 50, 50);
+  const double c_null_l =
+      lookup_cost(s7_null, e7_null, true, rst_full, true, true);
+  EXPECT_GT(c_null_l, c_disjoint);
+  EXPECT_LT(c_null_l, c_7);
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb

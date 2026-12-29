@@ -437,6 +437,7 @@ struct CompiledPlan {
     std::vector<Expression> column_name_expressions;
     std::vector<ValueType> column_types;
     std::vector<Column> columns;
+    bool is_literal_constant{false};
     // Immutable descriptor enabling session-scoped CeFeedbackCache recording on
     // compiled-plan replay without mutating the cached LambProgram or freezing
     // a stale LayoutGeneration (docs/ir/74-lambir.md §4.12).
@@ -457,6 +458,15 @@ struct CompiledPlan {
       std::optional<double> raw_estimated_rows;
     };
     std::optional<CeFeedbackSpec> ce_feedback;
+    // Immutable intermediate Scan/InnerJoin RuntimeFacts target descriptors
+    // (no raw pointers or Plan*) so ServeFromPlanCache records intermediate
+    // observations across repeated and cross-thread shared replays.
+    struct CeFeedbackNodeSpec {
+      uint64_t resource_id{0};
+      CeFeedbackSpec spec;
+      bool exact_params_only{false};
+    };
+    std::vector<CeFeedbackNodeSpec> ce_feedback_nodes;
   };
   std::shared_ptr<const SelectShape> select_shape;
 
@@ -503,15 +513,23 @@ using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
     for (const std::string& name : s.column_names) {
       bytes += sizeof(std::string) + name.size();
     }
+    const auto estimate_fb_spec =
+        [](const CompiledPlan::SelectShape::CeFeedbackSpec& fb) {
+          size_t fb_bytes = fb.conjuncts.size() * (sizeof(Expression) + 64U);
+          for (const std::string& r : fb.aliases) {
+            fb_bytes += sizeof(std::string) + r.size();
+          }
+          for (const std::string& t : fb.phys_tables) {
+            fb_bytes += sizeof(std::string) + t.size();
+          }
+          return fb_bytes;
+        };
     if (s.ce_feedback.has_value()) {
-      const auto& fb = *s.ce_feedback;
-      for (const std::string& r : fb.aliases) {
-        bytes += sizeof(std::string) + r.size();
-      }
-      for (const std::string& t : fb.phys_tables) {
-        bytes += sizeof(std::string) + t.size();
-      }
-      bytes += fb.conjuncts.size() * (sizeof(Expression) + 64U);
+      bytes += estimate_fb_spec(*s.ce_feedback);
+    }
+    for (const auto& node : s.ce_feedback_nodes) {
+      bytes += sizeof(CompiledPlan::SelectShape::CeFeedbackNodeSpec) +
+               estimate_fb_spec(node.spec);
     }
   }
   if (plan.program) {
@@ -674,6 +692,11 @@ CloneSelectShapeForExecution(
   }
   if (cloned->ce_feedback.has_value()) {
     for (Expression& e : cloned->ce_feedback->conjuncts) {
+      e = CloneWithPreparedValues(e, values, /*bind_literal=*/true);
+    }
+  }
+  for (auto& node : cloned->ce_feedback_nodes) {
+    for (Expression& e : node.spec.conjuncts) {
       e = CloneWithPreparedValues(e, values, /*bind_literal=*/true);
     }
   }

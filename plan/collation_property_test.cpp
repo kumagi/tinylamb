@@ -21,11 +21,13 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
 #include "plan/band_join_plan.hpp"
@@ -132,6 +134,33 @@ PhysicalProperties Required(const std::string& collation) {
 }  // namespace
 
 // ------------------------------------------------- what a plan reports -------
+
+TEST(CollationPropertyTest, CastOnlyPreservesNullNeutrality) {
+  Column name("name", ValueType::kVarChar);
+  name.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema schema("", {name});
+  const auto coalesce = [&](Expression first) {
+    return CollationOfExpression(
+        FunctionCallExp("coalesce", {std::move(first), NameKey()}), schema);
+  };
+  const auto null = ConstantValueExp(Value());
+  const auto text = ConstantValueExp(Value("a"));
+
+  EXPECT_EQ(coalesce(CastExpressionExp(null, "VARCHAR")), Collation::kBinary);
+  EXPECT_EQ(
+      coalesce(CastExpressionExp(CastExpressionExp(null, "INT64"), "VARCHAR")),
+      Collation::kBinary);
+  EXPECT_EQ(coalesce(CastExpressionExp(
+                std::make_shared<ParameterSlot>(0, Value()), "VARCHAR")),
+            Collation::kNone);
+  EXPECT_EQ(coalesce(CastExpressionExp(text, "VARCHAR")), Collation::kNone);
+  EXPECT_EQ(coalesce(CastExpressionExp(NameKey(), "VARCHAR")),
+            Collation::kNone);
+  EXPECT_EQ(coalesce(CastExpressionExp(Collate(text, "binary"), "VARCHAR")),
+            Collation::kNone);
+  EXPECT_EQ(coalesce(Collate(CastExpressionExp(text, "VARCHAR"), "binary")),
+            Collation::kBinary);
+}
 
 TEST(CollationPropertyTest, StorageAndDefaultPlansReportTheEngineDefault) {
   // Every scan / index order is a byte order, so it reports kNone (the engine

@@ -2779,7 +2779,10 @@ TEST_F(OptimizerTest,
   const std::string g1_filter = out.Get(g1).filter->ToString();
   EXPECT_NE(g1_filter.find("LIKE"), std::string::npos) << g1_filter;
   EXPECT_NE(g1_filter.find("lower"), std::string::npos) << g1_filter;
-  EXPECT_NE(g1_filter.find("abs"), std::string::npos) << g1_filter;
+  EXPECT_TRUE(g1_filter.find("abs") != std::string::npos ||
+              (g1_filter.find("Sc1.c3 < -20") != std::string::npos &&
+               g1_filter.find("Sc1.c3 > 20") != std::string::npos))
+      << g1_filter;
   // DOUBLE + DOUBLE may overflow to Inf and throw, so SummarizeEffects keeps
   // may_throw=true and leaves it above the join.
   EXPECT_EQ(g1_filter.find('+'), std::string::npos) << g1_filter;

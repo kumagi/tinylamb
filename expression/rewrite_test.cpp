@@ -3397,6 +3397,91 @@ TEST(ExpressionRewriteTest, DistributeOrOverAndBudgeted) {
   EXPECT_EQ(distributed->AsBinaryExpression().Right()->Type(),
             TypeTag::kBinaryExp);
 }
+
+TEST(ExpressionRewriteTest,
+     DistributeOrOverAndRejectsOrOperandAndAstNodeBlowup) {
+  const Schema schema(
+      "t", {BooleanColumn("a"), BooleanColumn("b"), BooleanColumn("c"),
+            BooleanColumn("d"), BooleanColumn("e"), BooleanColumn("f"),
+            Column("k", ValueType::kInt64)});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  auto col = [](const char* n) { return ColumnValueExp(n); };
+  auto land = [](Expression l, Expression r) {
+    return BinaryExpressionExp(std::move(l), BinaryOperation::kAnd,
+                               std::move(r));
+  };
+  auto lor = [](Expression l, Expression r) {
+    return BinaryExpressionExp(std::move(l), BinaryOperation::kOr,
+                               std::move(r));
+  };
+  auto eq = [&](const char* n, int64_t v) {
+    return BinaryExpressionExp(col(n), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+
+  // Multi-arm OR operand must not be distributed across AND (R2-P0-1).
+  const Expression simple_or_arm =
+      lor(land(col("a"), col("b")), lor(col("c"), col("d")));
+  const Expression dnf3_left =
+      lor(lor(land(col("a"), col("b")), land(col("c"), col("d"))),
+          land(col("e"), col("f")));
+  const Expression dnf3_right =
+      lor(land(col("a"), col("b")),
+          lor(land(col("c"), col("d")), land(col("e"), col("f"))));
+
+  // Oversized single non-OR operand (IN list > operand node cap).
+  std::vector<Expression> big_in_items;
+  for (int64_t i = 0; i < 15; ++i) {
+    big_in_items.push_back(ConstantValueExp(Value(i)));
+  }
+  const Expression big_in = InExpressionExp(col("k"), std::move(big_in_items));
+  const Expression big_in_or_and = lor(land(col("a"), col("b")), big_in);
+
+  // Result AST cap: 4-conjunct AND with 8-node IN operand (32 + 3 * 9 = 59 >
+  // 48).
+  std::vector<Expression> mid_in_items;
+  for (int64_t i = 0; i < 6; ++i) {
+    mid_in_items.push_back(ConstantValueExp(Value(i)));
+  }
+  const Expression mid_in = InExpressionExp(col("k"), std::move(mid_in_items));
+  const Expression wide_and =
+      land(land(lor(col("a"), eq("k", 10)), lor(col("b"), eq("k", 20))),
+           land(lor(col("c"), eq("k", 30)), lor(col("d"), eq("k", 40))));
+  const Expression wide_or_mid = lor(wide_and, mid_in);
+
+  for (const Expression& expr :
+       {simple_or_arm, dnf3_left, dnf3_right, big_in_or_and, wide_or_mid}) {
+    const Expression out = rewriter.Rewrite(expr, RewriteContext::kValue);
+    ASSERT_EQ(out->Type(), TypeTag::kBinaryExp) << out->ToString();
+    EXPECT_EQ(out->AsBinaryExpression().Op(), BinaryOperation::kOr)
+        << out->ToString();
+  }
+
+  // Verify 3VL parity across representative rows.
+  const std::vector<Row> rows = {
+      Row({Value(), Value(int64_t{0}), Value(int64_t{0}), Value(int64_t{1}),
+           Value(int64_t{1}), Value(), Value(int64_t{5})}),
+      Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{0}),
+           Value(int64_t{0}), Value(int64_t{0}), Value(int64_t{0}),
+           Value(int64_t{100})}),
+      Row({Value(int64_t{0}), Value(int64_t{0}), Value(int64_t{0}),
+           Value(int64_t{0}), Value(int64_t{0}), Value(int64_t{0}),
+           Value(int64_t{999})}),
+  };
+  for (const Expression& expr :
+       {simple_or_arm, dnf3_left, dnf3_right, big_in_or_and, wide_or_mid}) {
+    const Expression out = rewriter.Rewrite(expr, RewriteContext::kPredicate);
+    for (const Row& row : rows) {
+      const auto expected = expr->TryEvaluate(row, schema);
+      const auto actual = out->TryEvaluate(row, schema);
+      ASSERT_TRUE(expected.HasValue());
+      ASSERT_TRUE(actual.HasValue());
+      EXPECT_EQ(!expected.Value().IsNull() && expected.Value().Truthy(),
+                !actual.Value().IsNull() && actual.Value().Truthy());
+    }
+  }
+}
 TEST(ExpressionRewriteTest, PowIdentitiesFold) {
   // pow(x, 1) -> CAST(x AS FLOAT64): value-preserving for every x including
   // NULL, and it keeps pow's declared DOUBLE result type (a bare column
@@ -6733,9 +6818,9 @@ TEST(ExpressionRewriteTest, OrVarcharInEnvelopeConvergesWithPruneIn) {
   ExpectPredParity(or_expr, out, schema, rows);
   ExpectPredParity(with_ne, with_ne_rw, schema, rows);
 
-  // Confirm Default() rule-set counts (58 total) and zero untyped Any() roots.
+  // Confirm Default() rule-set counts (59 total) and zero untyped Any() roots.
   const ExpressionRuleSet& def = ExpressionRuleSet::Default();
-  EXPECT_EQ(def.Rules().size(), 58U);
+  EXPECT_EQ(def.Rules().size(), 59U);
   EXPECT_FALSE(def.Contains("is_null_of_null_check"));
   EXPECT_FALSE(def.Contains("is_not_null_of_null_check"));
   for (const ExpressionRule& r : def.Rules()) {
@@ -7537,15 +7622,16 @@ TEST(ExpressionRewriteTest, ConsolidatedRuleNamesAndContextFlags) {
     EXPECT_NE(r.RootTypeMask(), 0U) << r.Name();
   }
 
-  EXPECT_EQ(def.Rules().size(), 58U);
+  EXPECT_EQ(def.Rules().size(), 59U);
   EXPECT_EQ(pred_only, 25U);
-  EXPECT_EQ(val.Rules().size(), 33U);
+  EXPECT_EQ(val.Rules().size(), 34U);
   EXPECT_EQ(root_only, 5U);
   EXPECT_EQ(allows_param, 7U);
   for (const char* present : {
            "fold_constant_op",
            "boolean_idempotent",
            "canonicalize_add_sub_negative_constant",
+           "simplify_if",
            "simplify_case",
            "like_literal_equality",
            "simplify_xor",
@@ -8544,6 +8630,292 @@ TEST(ExpressionRewriteTest, ResolveFnSBRecognizesSafeArithmetic) {
                                   BinaryOperation::kDivide,
                                   ConstantValueExp(Value(int64_t{0})))}),
       schema));
+}
+
+TEST(ExpressionRewriteTest,
+     SimplifyIfFoldsAndCanonicalizesPreservingSemantics) {
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  const Schema schema(
+      "t",
+      {BooleanColumn("b"), BooleanColumn("b2"), Column("i", ValueType::kInt64),
+       u_col, Column("d", ValueType::kDouble), Column("n", ValueType::kNumeric),
+       Column("s", ValueType::kVarChar), Column("dt", ValueType::kDate)});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  ExpressionRewriter untyped(ExpressionRuleSet::Default());
+  auto col = [](const char* name) { return ColumnValueExp(name); };
+  auto lit = [](const Value& v) { return ConstantValueExp(v); };
+  auto iff = [](Expression c, Expression a, Expression b) {
+    return FunctionCallExp("if", {std::move(c), std::move(a), std::move(b)});
+  };
+  const Expression div0_dbl = BinaryExpressionExp(
+      lit(Value(int64_t{1})), BinaryOperation::kDivide, lit(Value(int64_t{0})));
+  const Expression div0_int =
+      FunctionCallExp("div", {lit(Value(int64_t{1})), lit(Value(int64_t{0}))});
+  const Expression one = lit(Value(int64_t{1}));
+  const Expression two = lit(Value(int64_t{2}));
+  const Expression nan_lit =
+      lit(Value(std::numeric_limits<double>::quiet_NaN()));
+  const Row sample_row({Value(true), Value(false), Value(int64_t{7}),
+                        Value(static_cast<int64_t>(UINT64_MAX)).WithUnsigned(),
+                        Value(2.5), Value::Numeric(Numeric128::FromInt64(3, 0)),
+                        Value(std::string("hi")), Value::Date("2025-01-01")});
+  auto expect_exact_eval = [&](const Expression& orig, const Expression& out,
+                               const Row& row) {
+    const auto expected = orig->TryEvaluate(row, schema);
+    const auto actual = out->TryEvaluate(row, schema);
+    ASSERT_EQ(expected.HasValue(), actual.HasValue())
+        << orig->ToString() << " -> " << out->ToString();
+    if (!expected.HasValue()) {
+      return;
+    }
+    EXPECT_EQ(actual.Value().type, expected.Value().type)
+        << orig->ToString() << " -> " << out->ToString();
+    EXPECT_EQ(actual.Value().IsUnsigned(), expected.Value().IsUnsigned())
+        << orig->ToString() << " -> " << out->ToString();
+    EXPECT_EQ(actual.Value().IsJson(), expected.Value().IsJson())
+        << orig->ToString() << " -> " << out->ToString();
+    EXPECT_EQ(actual.Value().Collation(), expected.Value().Collation())
+        << orig->ToString() << " -> " << out->ToString();
+    if (expected.Value().type == ValueType::kDouble) {
+      if (std::isnan(expected.Value().value.double_value)) {
+        EXPECT_TRUE(std::isnan(actual.Value().value.double_value));
+      } else {
+        EXPECT_EQ(actual.Value().value.double_value,
+                  expected.Value().value.double_value);
+        EXPECT_EQ(std::signbit(actual.Value().value.double_value),
+                  std::signbit(expected.Value().value.double_value));
+      }
+    } else if (!expected.Value().IsNull()) {
+      EXPECT_EQ(actual.Value(), expected.Value())
+          << orig->ToString() << " -> " << out->ToString();
+    }
+  };
+
+  // Constant-condition folding & short-circuit error suppression.
+  std::unordered_set<std::string> fired;
+  Expression true_div0_dbl;
+  Expression false_div0_dbl;
+  Expression null_div0_dbl;
+  Expression true_div0_int;
+  Expression false_div0_int;
+  Expression null_div0_int;
+  {
+    ScopedExpressionRuleTrace trace(&fired);
+    true_div0_dbl = rw.Rewrite(iff(lit(Value(true)), one, div0_dbl));
+    false_div0_dbl = rw.Rewrite(iff(lit(Value(false)), div0_dbl, two));
+    null_div0_dbl = rw.Rewrite(iff(lit(Value()), div0_dbl, two));
+    true_div0_int = rw.Rewrite(iff(lit(Value(true)), one, div0_int));
+    false_div0_int = rw.Rewrite(iff(lit(Value(false)), div0_int, two));
+    null_div0_int = rw.Rewrite(iff(lit(Value()), div0_int, two));
+  }
+
+  EXPECT_TRUE(fired.contains("simplify_if"));
+  for (const Expression& folded :
+       {true_div0_dbl, false_div0_dbl, null_div0_dbl, true_div0_int,
+        false_div0_int, null_div0_int}) {
+    EXPECT_EQ(folded->Type(), TypeTag::kConstantValue) << folded->ToString();
+  }
+  expect_exact_eval(iff(lit(Value(true)), one, div0_dbl), true_div0_dbl,
+                    sample_row);
+  expect_exact_eval(iff(lit(Value(false)), div0_dbl, two), false_div0_dbl,
+                    sample_row);
+  expect_exact_eval(iff(lit(Value()), div0_dbl, two), null_div0_dbl,
+                    sample_row);
+  expect_exact_eval(iff(lit(Value(true)), one, div0_int), true_div0_int,
+                    sample_row);
+  expect_exact_eval(iff(lit(Value(false)), div0_int, two), false_div0_int,
+                    sample_row);
+  expect_exact_eval(iff(lit(Value()), div0_int, two), null_div0_int,
+                    sample_row);
+
+  // Taken error branch still throws; non-boolean truthiness (NaN/-0.0/0.0/"").
+  const Expression taken_err = iff(lit(Value(false)), one, div0_dbl);
+  EXPECT_FALSE(
+      rw.Rewrite(taken_err)->TryEvaluate(sample_row, schema).HasValue());
+  const Expression nan_cond = iff(nan_lit, one, div0_int);
+  const Expression neg0_cond = iff(lit(Value(-0.0)), div0_int, two);
+  const Expression empty_str_cond =
+      iff(lit(Value(std::string(""))), one, div0_int);
+  expect_exact_eval(nan_cond, rw.Rewrite(nan_cond), sample_row);
+  expect_exact_eval(neg0_cond, rw.Rewrite(neg0_cond), sample_row);
+  expect_exact_eval(empty_str_cond, rw.Rewrite(empty_str_cond), sample_row);
+
+  // Numeric coercion, unsigned preservation, typed NULL, and no-schema safety.
+  for (const Expression& expr :
+       {iff(lit(Value(true)), col("i"), col("d")),
+        iff(lit(Value(true)), col("i"), col("n")),
+        iff(lit(Value(true)), col("u"), col("d")),
+        iff(lit(Value(true)), col("u"), col("n")),
+        iff(lit(Value(true)), lit(Value()), col("i")),
+        iff(lit(Value(true)), lit(Value()), col("d")),
+        iff(lit(Value(true)), lit(Value()), lit(Value()))}) {
+    const Expression out = rw.Rewrite(expr);
+    EXPECT_NE(out->Type(), TypeTag::kFunctionCallExp) << out->ToString();
+    EXPECT_EQ(out->ResultType(schema).GetType(),
+              expr->ResultType(schema).GetType())
+        << expr->ToString() << " -> " << out->ToString();
+    expect_exact_eval(expr, out, sample_row);
+  }
+  const Expression untyped_const_mixed =
+      iff(lit(Value(true)), col("i"), col("d"));
+  const Expression untyped_out = untyped.Rewrite(untyped_const_mixed);
+  EXPECT_EQ(untyped_out->Type(), TypeTag::kFunctionCallExp);
+  expect_exact_eval(untyped_const_mixed, untyped_out, sample_row);
+
+  // Identical-branch folding: preserves NULL, NaN, -0.0, unsigned, JSON,
+  // collation, and refuses to drop throwing or volatile conditions.
+  const Expression same_null = iff(col("b"), lit(Value()), lit(Value()));
+  const Expression same_nan = iff(col("d"), nan_lit, nan_lit);
+  const Expression same_col_untyped = iff(lit(Value(true)), col("i"), col("i"));
+  const Expression same_col_cmp =
+      iff(BinaryExpressionExp(col("i"), BinaryOperation::kEquals, one),
+          col("s"), col("s"));
+  const Expression same_throw_branch = iff(col("b"), div0_int, div0_int);
+  const Expression same_volatile_branch =
+      iff(col("b"), FunctionCallExp("rand", {}), FunctionCallExp("rand", {}));
+  EXPECT_EQ(rw.Rewrite(same_null)->Type(), TypeTag::kConstantValue);
+  expect_exact_eval(same_nan, rw.Rewrite(same_nan),
+                    Row({Value(), Value(), Value(int64_t{0}), Value(int64_t{0}),
+                         Value(std::numeric_limits<double>::quiet_NaN()),
+                         Value(), Value(), Value()}));
+  EXPECT_EQ(untyped.Rewrite(same_col_untyped)->Type(), TypeTag::kColumnValue);
+  EXPECT_EQ(rw.Rewrite(same_col_cmp)->Type(), TypeTag::kColumnValue);
+  EXPECT_FALSE(rw.Rewrite(same_throw_branch)
+                   ->TryEvaluate(sample_row, schema)
+                   .HasValue());
+  EXPECT_EQ(rw.Rewrite(same_volatile_branch)->Type(),
+            TypeTag::kFunctionCallExp);
+  EXPECT_EQ(
+      rw.Rewrite(same_volatile_branch)->AsFunctionCallExpression().FuncName(),
+      "rand");
+
+  const Expression throw_cond_same =
+      iff(BinaryExpressionExp(div0_dbl, BinaryOperation::kEquals,
+                              lit(Value(int64_t{0}))),
+          one, one);
+  const Expression volatile_cond_same =
+      iff(BinaryExpressionExp(FunctionCallExp("rand", {}),
+                              BinaryOperation::kGreaterThan, lit(Value(0.5))),
+          one, one);
+  const Expression pos_neg_zero =
+      iff(col("b"), lit(Value(0.0)), lit(Value(-0.0)));
+  const Expression signed_vs_unsigned =
+      iff(col("b"), one, lit(Value(int64_t{1}).WithUnsigned()));
+  const Expression str_vs_json = iff(col("b"), lit(Value(std::string("1"))),
+                                     lit(Value(std::string("1")).WithJson()));
+  const Expression ci_vs_plain = iff(
+      col("b"),
+      lit(ApplyCollation(Value(std::string("a")), Collation::kCaseInsensitive)),
+      lit(Value(std::string("a"))));
+  const Expression rw_throw_cond = rw.Rewrite(throw_cond_same);
+  EXPECT_FALSE(rw_throw_cond->TryEvaluate(sample_row, schema).HasValue());
+  EXPECT_NE(rw.Rewrite(volatile_cond_same)->Type(), TypeTag::kConstantValue);
+  const Row false_row({Value(false), Value(true), Value(int64_t{7}),
+                       Value(static_cast<int64_t>(1)).WithUnsigned(),
+                       Value(2.5), Value::Numeric(Numeric128::FromInt64(3, 0)),
+                       Value(std::string("hi")), Value::Date("2025-01-01")});
+  for (const Expression& distinct :
+       {pos_neg_zero, signed_vs_unsigned, str_vs_json, ci_vs_plain}) {
+    const Expression out = rw.Rewrite(distinct);
+    EXPECT_EQ(out->Type(), TypeTag::kCaseExp) << out->ToString();
+    expect_exact_eval(distinct, out, sample_row);
+    expect_exact_eval(distinct, out, false_row);
+  }
+
+  // Canonicalization to CASE unlocks simplify_case and predicate_pushdown_case.
+  const Expression canon_case = iff(col("b"), one, two);
+  EXPECT_EQ(rw.Rewrite(canon_case)->Type(), TypeTag::kCaseExp);
+  const Expression pushed = BinaryExpressionExp(iff(col("b"), one, two),
+                                                BinaryOperation::kEquals, one);
+  const Expression pushed_out = rw.Rewrite(pushed);
+  EXPECT_EQ(pushed_out->Type(), TypeTag::kUnaryExp) << pushed_out->ToString();
+  EXPECT_EQ(pushed_out->AsUnaryExpression().Op(), UnaryOperation::kIsTrue);
+  const Expression bool_if = iff(col("b"), lit(Value(true)), lit(Value(false)));
+  const Expression bool_if_out = rw.Rewrite(bool_if);
+  EXPECT_EQ(bool_if_out->Type(), TypeTag::kUnaryExp) << bool_if_out->ToString();
+  EXPECT_EQ(bool_if_out->AsUnaryExpression().Op(), UnaryOperation::kIsTrue);
+  const Expression mixed_num_case = iff(col("b"), col("i"), col("d"));
+  const Expression mixed_num_out = rw.Rewrite(mixed_num_case);
+  EXPECT_EQ(mixed_num_out->Type(), TypeTag::kCaseExp);
+  expect_exact_eval(mixed_num_case, mixed_num_out, sample_row);
+  expect_exact_eval(mixed_num_case, mixed_num_out, false_row);
+
+  // Mixed non-numeric types are NOT lowered to CASE (CASE coerces VARCHAR to
+  // DATE/temporal and changes ResultType for mismatched branches).
+  const Expression date_bad_str =
+      iff(col("b"), col("dt"), lit(Value(std::string("not-a-date"))));
+  const Expression date_good_str =
+      iff(col("b"), col("dt"), lit(Value(std::string("2025-02-03"))));
+  const Expression int_and_str =
+      iff(col("b"), one, lit(Value(std::string("abc"))));
+  for (const Expression& expr : {date_bad_str, date_good_str, int_and_str}) {
+    const Expression out = rw.Rewrite(expr);
+    EXPECT_EQ(out->Type(), TypeTag::kFunctionCallExp) << out->ToString();
+    expect_exact_eval(expr, out, sample_row);
+    expect_exact_eval(expr, out, false_row);
+  }
+  const Expression true_date_str =
+      iff(lit(Value(true)), col("dt"), lit(Value(std::string("not-a-date"))));
+  expect_exact_eval(true_date_str, rw.Rewrite(true_date_str), sample_row);
+
+  // Nested IF/IFERROR/wrapper with a temporal static ResultType and a VARCHAR
+  // leaf must also stay IF (both typed and untyped), so CASE does not coerce
+  // or fail parsing the VARCHAR branch at runtime.
+  const Expression nested_if_bad_null =
+      iff(col("b"),
+          iff(col("b2"), col("dt"), lit(Value(std::string("not-a-date")))),
+          lit(Value()));
+  const Expression nested_if_good_dt =
+      iff(col("b"),
+          iff(col("b2"), col("dt"), lit(Value(std::string("2025-02-03")))),
+          col("dt"));
+  const Expression nested_if_bad_str =
+      iff(col("b"),
+          iff(col("b2"), col("dt"), lit(Value(std::string("not-a-date")))),
+          lit(Value(std::string("foo"))));
+  const Expression nested_iferror_bad_null = iff(
+      col("b"),
+      FunctionCallExp("iferror",
+                      {CastExpressionExp(lit(Value(std::string("bad"))), "DATE",
+                                         /*return_null_on_error=*/false),
+                       lit(Value(std::string("not-a-date")))}),
+      lit(Value()));
+  const Expression nested_coalesce_if_bad_null = iff(
+      col("b"),
+      FunctionCallExp("coalesce", {iff(col("b2"), col("dt"),
+                                       lit(Value(std::string("not-a-date")))),
+                                   col("dt")}),
+      lit(Value()));
+  for (const Expression& expr :
+       {nested_if_bad_null, nested_if_good_dt, nested_if_bad_str,
+        nested_iferror_bad_null, nested_coalesce_if_bad_null}) {
+    const Expression typed_out = rw.Rewrite(expr);
+    const Expression untyped_nested_out = untyped.Rewrite(expr);
+    EXPECT_EQ(typed_out->Type(), TypeTag::kFunctionCallExp)
+        << typed_out->ToString();
+    EXPECT_EQ(untyped_nested_out->Type(), TypeTag::kFunctionCallExp)
+        << untyped_nested_out->ToString();
+    expect_exact_eval(expr, typed_out, sample_row);
+    expect_exact_eval(expr, typed_out, false_row);
+    expect_exact_eval(expr, untyped_nested_out, sample_row);
+    expect_exact_eval(expr, untyped_nested_out, false_row);
+  }
+  const Expression nested_all_date =
+      iff(col("b"), iff(col("b2"), col("dt"), lit(Value::Date("2025-02-03"))),
+          lit(Value()));
+  const Expression nested_all_date_out = rw.Rewrite(nested_all_date);
+  EXPECT_EQ(nested_all_date_out->Type(), TypeTag::kCaseExp)
+      << nested_all_date_out->ToString();
+  expect_exact_eval(nested_all_date, nested_all_date_out, sample_row);
+
+  // Wrong arity and ParameterSlot stay untouched.
+  const Expression bad_arity = FunctionCallExp("if", {col("b"), one});
+  EXPECT_EQ(rw.Rewrite(bad_arity).get(), bad_arity.get());
+  const Expression with_param =
+      iff(std::make_shared<ParameterSlot>(0, Value(true)), one, two);
+  EXPECT_EQ(rw.Rewrite(with_param).get(), with_param.get());
 }
 
 }  // namespace tinylamb

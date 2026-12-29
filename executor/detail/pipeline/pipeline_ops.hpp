@@ -302,9 +302,13 @@ struct GuardedStageKernel {
   struct FrameGuardSpec {
     std::vector<SlotBound> bounds;
     std::vector<int64_t> frame_literals;
+    // Per-slot `Proven<bool>(true)` NOT NULL requirements supplied via
+    // `StageInputGuards::not_null` (1 = required non-null; 0 = unconstrained).
+    std::vector<uint8_t> not_null;
   };
   std::vector<SlotBound> bounds;
   std::vector<int64_t> frame_literals;
+  std::vector<uint8_t> not_null;
   JitInt64Kernels kernel;
 };
 
@@ -386,6 +390,13 @@ void TryBuildGuardedStage(const TileView& input,
                           const StageProgram* sp, bool is_selection,
                           bool compile_on_miss, const JitCompileSink& sink,
                           std::optional<GuardedStageKernel>* out);
+
+[[nodiscard]] bool GuardsSatisfyFrameGuardSpec(
+    const StageInputGuards& guards,
+    const GuardedStageKernel::FrameGuardSpec& spec);
+
+[[nodiscard]] bool BuildFrameGuardSpecFromGuards(
+    const StageInputGuards& guards, GuardedStageKernel::FrameGuardSpec* out);
 
 [[nodiscard]] bool CollectFrameInputGuards(
     const TileView& input, const LambProjectionStage::Bound& bound,
@@ -580,6 +591,8 @@ class ParallelTableScanSource final : public PipelineSource {
   struct AdaptiveClusterState {
     static constexpr size_t kMaxSimple = 16;
     static constexpr size_t kMaxRf = 8;
+    static constexpr size_t kMaxVarcharRf = 7;
+    static constexpr size_t kMaxCompositeRf = 7;
     static constexpr uint64_t kReevalStride = 16;
     static constexpr uint64_t kDecayThreshold = 65536;
     struct Entry {
@@ -594,6 +607,15 @@ class ParallelTableScanSource final : public PipelineSource {
     std::array<Entry, kMaxRf> rf{};
     size_t rf_count{0};
     uint64_t rf_batches{0};
+    std::array<uint8_t, kMaxRf> rf_order{};
+    size_t rf_order_count{0};
+    uint64_t rf_order_batches{0};
+    std::array<uint8_t, kMaxVarcharRf> vf_order{};
+    size_t vf_order_count{0};
+    uint64_t vf_order_batches{0};
+    std::array<uint8_t, kMaxCompositeRf> cf_order{};
+    size_t cf_order_count{0};
+    uint64_t cf_order_batches{0};
     bool prefer_bitmask{false};
     bool repr_initialized{false};
     uint64_t sel_seen{0};
@@ -610,7 +632,12 @@ class ParallelTableScanSource final : public PipelineSource {
       TileArena& arena, TileView* out);
   [[nodiscard]] Status FilterTileRowsForTest(
       PipelineContext* ctx, const TileView& tile,
-      std::vector<uint32_t>* out_sel) const;
+      std::vector<uint32_t>* out_sel,
+      AdaptiveClusterState* adaptive = nullptr) const;
+  [[nodiscard]] std::vector<slot_t> RuntimeFilterColumnsForTest() const;
+  [[nodiscard]] std::vector<slot_t> VarcharRuntimeFilterColumnsForTest() const;
+  [[nodiscard]] std::vector<std::vector<slot_t>>
+  CompositeRuntimeFilterColumnsForTest() const;
 
  private:
   struct IntRuntimeFilterEntry {
@@ -648,6 +675,27 @@ class ParallelTableScanSource final : public PipelineSource {
       pax_packed_cache.clear();
       pax_packed_block_idx = std::numeric_limits<size_t>::max();
       pax_packed_store = nullptr;
+    }
+    size_t lazy_block_idx{std::numeric_limits<size_t>::max()};
+    const LSTableStore* lazy_store{nullptr};
+    LSTablePageBlock lazy_block;
+    std::vector<uint8_t> lazy_col_resolved;
+    std::vector<BufferPin> lazy_transient_pins;
+    bool has_lazy_transient_pins{false};
+    void ResetLazyBlockCache() noexcept {
+      if (lazy_store == nullptr && !has_lazy_transient_pins &&
+          lazy_col_resolved.empty()) {
+        return;
+      }
+      for (LSTableColumnBlock& cb : lazy_block.columns.Stored()) {
+        cb = {};
+      }
+      lazy_block.slots.clear();
+      lazy_col_resolved.clear();
+      lazy_transient_pins.clear();
+      has_lazy_transient_pins = false;
+      lazy_block_idx = std::numeric_limits<size_t>::max();
+      lazy_store = nullptr;
     }
     std::optional<relational_detail::WorkerScanFilterPrograms::Cursor>
         filter_cursor;
@@ -725,17 +773,23 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] Status AppendLSTableBlockSlice(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       ScanTileWriter* dst, bool emit_only = false,
-      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr,
+      std::span<const BufferPin> col_pins = {}) const;
   [[nodiscard]] Status AppendLSTableBlockGather(
       const LSTablePageBlock& block, uint32_t r0,
       const std::vector<uint32_t>& rel_sel, ScanTileWriter* dst,
       bool emit_only = false,
-      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr,
+      std::span<const BufferPin> col_pins = {}) const;
   template <bool IsGather>
   [[nodiscard]] Status AppendLSTableBlockRows(
       const LSTablePageBlock& block, uint32_t r0, size_t count,
       const uint32_t* rel_sel, ScanTileWriter* dst, bool emit_only = false,
-      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr) const;
+      std::vector<PaxPackedCacheEntry>* pax_cache = nullptr,
+      std::span<const BufferPin> col_pins = {}) const;
+  [[nodiscard]] Status ResolveWorkerLSTableColumn(
+      PipelineContext* ctx, WorkerState* w, size_t bi, slot_t tc,
+      std::optional<ValueType> expected_type = std::nullopt) const;
   [[nodiscard]] std::span<const slot_t> CompressedFilterColumns() const;
   [[nodiscard]] StatusOr<bool> TryFilterPackedColumns(
       PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,

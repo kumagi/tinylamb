@@ -617,6 +617,10 @@ class Memo {
                                             const Group& right) const;
   void DeriveLogicalProperties(GroupId group);
   void EnsureLogicalProperties(GroupId group);
+  // Canonical group defining the bare output alias `name`, `kInvalidGroup` when
+  // distinct groups define it, or nullopt when no group does.
+  [[nodiscard]] std::optional<GroupId> SyntheticAliasOwner(
+      std::string_view name) const;
 
  private:
   struct ExprLoc {
@@ -653,6 +657,9 @@ class Memo {
 
   void RefreshLogicalProperties();
   void InvalidateLogicalPropertyDependents(GroupId group);
+  void DeriveGroupProperties(GroupId group);
+  void ClaimSyntheticAliases(GroupId group, size_t first_expr);
+  void InvalidateSyntheticAliasOwner(GroupId owner);
   GroupId FindGroupCompress(GroupId group) noexcept;
   void EnsureGroupSlot(GroupId id);
   [[nodiscard]] bool CheckMemoLimits(bool adding_group, size_t est_bytes = 0);
@@ -695,6 +702,16 @@ class Memo {
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
   plan_ir::ColumnRegistry column_registry_;
+  // Owning group per case-folded bare output alias an operator defines itself
+  // (projected / aggregated / window targets, unnest, mark, and sample-weight
+  // columns, and unqualified VALUES / derived / set-operation columns); set to
+  // `kInvalidGroup` once two distinct groups claim the same alias so its
+  // `column_registry_` lookup stays ambiguous.
+  std::unordered_map<std::string, GroupId> synthetic_alias_owner_;
+  // Groups whose properties an alias collision made stale, re-derived when the
+  // outermost DeriveLogicalProperties() finishes.
+  std::vector<GroupId> alias_rederive_queue_;
+  bool draining_alias_rederive_{false};
   FlatHashMap<std::string, plan_ir::TableOccId> table_occ_by_rel_;
   plan_ir::RelBitSet aux_relation_bits_;
   std::vector<Expression> conjuncts_;

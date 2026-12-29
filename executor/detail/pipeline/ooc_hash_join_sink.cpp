@@ -46,6 +46,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/tier_c0.hpp"
 #include "expression/unary_expression.hpp"
@@ -2406,15 +2407,16 @@ Status TryBuildTupleJoinIndex(Ctx* ctx, OocHashJoinContext& jc,
   return st;
 }
 
-bool CanProbeTupleBatch(const JoinCtx& jc,
-                        const TileView& probe_tile) noexcept {
+bool CanProbeTupleBatchWithKeys(const JoinCtx& jc, const TileView& probe_tile,
+                                std::span<const size_t> probe_keys) noexcept {
   if (!jc.tuple_index_ready || !jc.build_tuples.has_value() ||
-      jc.build_tuple_ptrs.empty()) {
+      jc.build_tuple_ptrs.empty() ||
+      probe_keys.size() != jc.tuple_build_keys.size()) {
     return false;
   }
   const auto& bl = jc.build_tuples->Layout();
-  for (size_t k = 0; k < jc.tuple_probe_keys.size(); ++k) {
-    const size_t pc = jc.tuple_probe_keys[k];
+  for (size_t k = 0; k < probe_keys.size(); ++k) {
+    const size_t pc = probe_keys[k];
     const size_t bc = jc.tuple_build_keys[k];
     if (pc >= probe_tile.ColumnCount()) {
       return false;
@@ -2436,6 +2438,11 @@ bool CanProbeTupleBatch(const JoinCtx& jc,
     }
   }
   return true;
+}
+
+bool CanProbeTupleBatch(const JoinCtx& jc,
+                        const TileView& probe_tile) noexcept {
+  return CanProbeTupleBatchWithKeys(jc, probe_tile, jc.tuple_probe_keys);
 }
 
 // Encode repeated physical rows once, preserving the exact ordered bag
@@ -5532,6 +5539,114 @@ size_t SerialWriterBuf(const OocHashJoinContext& jc, size_t budget,
       GraceSerialIoBufferBytesFor(budget, jc.serial_io_buf_bytes));
 }
 
+struct SwcJitCache {
+  std::array<std::optional<JitSwcScatterStage>,
+             JitSwcScatterStage::kKernelCount>
+      kernels{};
+  bool enabled{JitInt64Kernels::Available() &&
+               !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+               StageEvalEnabled()};
+
+  [[nodiscard]] const JitSwcScatterStage* Get(
+      JitSwcScatterStage::Kernel k) noexcept {
+    if (!enabled) return nullptr;
+    const auto idx = static_cast<size_t>(k);
+    if (!kernels[idx].has_value()) {
+      kernels[idx] = JitSwcScatterStage::Acquire(k);
+    }
+    return kernels[idx].has_value() ? &*kernels[idx] : nullptr;
+  }
+};
+
+struct GraceSwcScatterInput {
+  std::span<const uint64_t> hashes{};
+  uint64_t level_offset{0};
+  uint32_t fanout_bits{0};
+  const GraceBloom* bloom{nullptr};
+  uint64_t* out_rejected{nullptr};
+  SwcJitCache* jit_cache{nullptr};
+};
+
+// L8b/L23: Runs the LambSSA-compiled 64B SWC scatter kernel when eligible and
+// budget-approved via `SwcPolicy::TryReserve`. Falls back (returns false) for
+// `level_offset + fanout_bits > HashSpec::kRadixBits` (where
+// `RecursivePartitioner::RadixBucketAtOffset` remixes via `MixHashWithDepth`),
+// `fanout_bits` outside `[1, 6]`, tiny tiles, disabled/unavailable JIT, or
+// grant pressure.
+[[nodiscard]] bool TryScatterWithSwcJit(const TileView& tile, uint32_t begin,
+                                        uint32_t end, size_t fanout,
+                                        const GraceSwcScatterInput& swc,
+                                        QueryMemoryGrant* grant,
+                                        uint32_t* phys_rows,
+                                        uint32_t* scattered, size_t* counts,
+                                        size_t* kept_out) noexcept {
+  const uint32_t span_n = end - begin;
+  const bool has_bloom = swc.bloom != nullptr && swc.bloom->words != nullptr;
+  if (swc.jit_cache == nullptr || !swc.jit_cache->enabled ||
+      span_n < ooc::kSwcRadixMinRows || swc.hashes.size() < end ||
+      swc.fanout_bits < SwcScatterDesc::kMinFanoutBits ||
+      swc.fanout_bits > SwcScatterDesc::kMaxFanoutBits ||
+      swc.level_offset > HashSpec::kRadixBits - swc.fanout_bits ||
+      fanout != (size_t{1} << swc.fanout_bits)) {
+    return false;
+  }
+  if (has_bloom &&
+      (swc.bloom->count == 0 || !std::has_single_bit(swc.bloom->count))) {
+    return false;
+  }
+  std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
+  if (!ooc::SwcPolicy::TryReserve(1, fanout, grant, &swc_cache)) {
+    return false;
+  }
+  const bool has_sel = (tile.Selection().data() != nullptr) || (begin > 0);
+  const auto kernel = JitSwcScatterStage::SelectKernel(has_bloom, has_sel);
+  const JitSwcScatterStage* jit = swc.jit_cache->Get(kernel);
+  if (jit == nullptr) {
+    return false;
+  }
+  alignas(64) std::array<uint32_t, SwcScatterDesc::kMaxFanout *
+                                       SwcScatterDesc::kLineSlots>
+      swc_lines{};
+  if ((reinterpret_cast<uintptr_t>(swc_lines.data()) & 63U) != 0U) {
+    return false;
+  }
+  if (has_sel) {
+    for (uint32_t i = 0; i < span_n; ++i) {
+      phys_rows[i] = tile.MapRow(begin + i);
+    }
+  }
+  std::array<uint32_t, SwcScatterDesc::kMaxFanout + 1> counts32{};
+  std::array<uint32_t, SwcScatterDesc::kMaxFanout> cursors32{};
+  std::array<uint32_t, SwcScatterDesc::kMaxFanout> swc_counts{};
+  uint32_t rejected32 = 0;
+  const SwcScatterDesc desc{
+      .hashes = swc.hashes.data() + begin,
+      .phys_rows = has_sel ? phys_rows : nullptr,
+      .bloom_words = has_bloom ? swc.bloom->words.get() : nullptr,
+      .bloom_mask =
+          has_bloom ? static_cast<uint64_t>(swc.bloom->count - 1) : 0ULL,
+      .counts = counts32.data(),
+      .cursors = cursors32.data(),
+      .scattered_out = scattered,
+      .swc_lines = swc_lines.data(),
+      .swc_counts = swc_counts.data(),
+      .out_rejected = has_bloom ? &rejected32 : nullptr,
+      .count = span_n,
+      .fanout_bits = swc.fanout_bits,
+      .bit_offset =
+          static_cast<uint32_t>(64U - swc.level_offset - swc.fanout_bits),
+  };
+  const size_t kept = jit->Scatter(desc);
+  if (has_bloom && swc.out_rejected != nullptr) {
+    *swc.out_rejected += rejected32;
+  }
+  for (size_t b = 0; b <= fanout; ++b) {
+    counts[b] = counts32[b];
+  }
+  *kept_out = kept;
+  return true;
+}
+
 struct GraceBucketRef {
   GraceBucketRef(std::vector<WriterPtr>* w, std::vector<GraceRowBatch>* c,
                  std::vector<size_t>* bb, std::vector<uint64_t>* rc,
@@ -5626,17 +5741,19 @@ struct GraceBucketRef {
   }
 
   // F3 (L23 + L8b): Direct columnar TileView spill using 64-byte Software Write
-  // Combining radix scatter (`ScatterRowIndicesWithSwc`) and zero-copy
-  // selection-based `WriteTile` per bucket without Row conversion.
+  // Combining radix scatter (`JitSwcScatterStage::Scatter` with clean fallback
+  // to `ScatterRowIndicesWithSwc`) and zero-copy selection-based `WriteTile`
+  // per bucket without Row conversion.
   Status AppendTile(PipelineContext* ctx, BatchCache* cache,
-                    const TileView& tile, std::span<const uint32_t> bucket_ids,
+                    const TileView& tile, const GraceSwcScatterInput& swc,
                     size_t max_frame) const {
+    if (swc.out_rejected != nullptr) *swc.out_rejected = 0;
     const uint32_t n = tile.Size();
     if (n == 0) return Status::kSuccess;
     const size_t fanout = writers->size();
-    if (fanout == 0 || bucket_ids.size() < n) {
+    if (fanout == 0 || swc.hashes.size() < n) {
       return StatusError(Sc::kInvalidArgument,
-                         "invalid fanout or bucket_ids in Grace AppendTile");
+                         "invalid fanout or hashes in Grace AppendTile");
     }
     QueryMemoryGrant* grant = ctx != nullptr ? &ctx->grant : nullptr;
     const size_t per_row_base =
@@ -5647,18 +5764,41 @@ struct GraceBucketRef {
             static_cast<size_t>(n) * (sizeof(Row) + sizeof(RowPosition)));
     const size_t frame_cap = max_frame > 0 ? std::max<size_t>(4096, max_frame)
                                            : kGraceWriteBatchBytes;
+    const bool has_bloom = swc.bloom != nullptr && swc.bloom->words != nullptr;
+    const bool bloom_pow2 = has_bloom && swc.bloom->count > 0 &&
+                            std::has_single_bit(swc.bloom->count);
 
     auto emit_range = [&](uint32_t begin, uint32_t end, uint32_t* phys_rows,
-                          uint32_t* scattered, size_t* counts,
-                          size_t* cursor) -> Status {
-      const uint32_t span_n = end - begin;
-      for (uint32_t i = 0; i < span_n; ++i) {
-        phys_rows[i] = tile.MapRow(begin + i);
+                          uint32_t* scattered, uint32_t* bucket_ids,
+                          size_t* counts, size_t* cursor) -> Status {
+      size_t kept = 0;
+      if (!TryScatterWithSwcJit(tile, begin, end, fanout, swc, grant, phys_rows,
+                                scattered, counts, &kept)) {
+        const uint32_t span_n = end - begin;
+        uint64_t rejected = 0;
+        for (uint32_t i = 0; i < span_n; ++i) {
+          phys_rows[i] = tile.MapRow(begin + i);
+          const uint64_t h = swc.hashes[begin + i];
+          if (bloom_pow2) {
+            const uint64_t mask = BlockedBloomRuntimeFilter::WordMask(h);
+            if ((swc.bloom->words[(h >> 32U) & (swc.bloom->count - 1)] &
+                 mask) != mask) {
+              bucket_ids[i] = ooc::kSwcSkipBucket;
+              ++rejected;
+              continue;
+            }
+          }
+          bucket_ids[i] = RecursivePartitioner::RadixBucketAtOffset(
+              h, swc.level_offset, swc.fanout_bits);
+        }
+        if (bloom_pow2 && swc.out_rejected != nullptr) {
+          *swc.out_rejected += rejected;
+        }
+        kept = ooc::ScatterRowIndicesWithSwc(
+            fanout, std::span<const uint32_t>(bucket_ids, span_n),
+            std::span<const uint32_t>(phys_rows, span_n), grant, counts, cursor,
+            scattered);
       }
-      const size_t kept = ooc::ScatterRowIndicesWithSwc(
-          fanout, bucket_ids.subspan(begin, span_n),
-          std::span<const uint32_t>(phys_rows, span_n), grant, counts, cursor,
-          scattered);
       if (kept == 0) return Status::kSuccess;
       for (size_t b = 0; b < fanout; ++b) {
         const size_t b_begin = counts[b];
@@ -5686,20 +5826,24 @@ struct GraceBucketRef {
       std::array<size_t, ooc::kMaxSwcRadixFanout + 1> cursor_arr{};
       std::array<uint32_t, kDefaultVectorSize> phys_arr{};
       std::array<uint32_t, kDefaultVectorSize> scattered_arr{};
+      std::array<uint32_t, kDefaultVectorSize> bucket_arr{};
       return emit_range(0, n, phys_arr.data(), scattered_arr.data(),
-                        counts_arr.data(), cursor_arr.data());
+                        bucket_arr.data(), counts_arr.data(),
+                        cursor_arr.data());
     }
 
     std::vector<size_t> counts_vec;
     std::vector<size_t> cursor_vec;
     std::vector<uint32_t> phys_vec;
     std::vector<uint32_t> scattered_vec;
+    std::vector<uint32_t> bucket_vec;
     const Status alloc_st = RunAllocSafe(
         [&]() {
           counts_vec.resize(fanout + 1);
           cursor_vec.resize(fanout + 1);
           phys_vec.resize(n);
           scattered_vec.resize(n);
+          bucket_vec.resize(n);
         },
         "Grace AppendTile scratch alloc failed");
     if (!alloc_st.ok()) {
@@ -5709,19 +5853,20 @@ struct GraceBucketRef {
         std::array<size_t, ooc::kMaxSwcRadixFanout + 1> cursor_arr{};
         std::array<uint32_t, kStackChunk> phys_arr{};
         std::array<uint32_t, kStackChunk> scattered_arr{};
+        std::array<uint32_t, kStackChunk> bucket_arr{};
         for (uint32_t begin = 0; begin < n; begin += kStackChunk) {
           RETURN_IF_FAIL(PollCancel(ctx, begin));
           const uint32_t end = std::min<uint32_t>(n, begin + kStackChunk);
           RETURN_IF_FAIL(emit_range(begin, end, phys_arr.data(),
-                                    scattered_arr.data(), counts_arr.data(),
-                                    cursor_arr.data()));
+                                    scattered_arr.data(), bucket_arr.data(),
+                                    counts_arr.data(), cursor_arr.data()));
         }
         return Status::kSuccess;
       }
       return alloc_st;
     }
     return emit_range(0, n, phys_vec.data(), scattered_vec.data(),
-                      counts_vec.data(), cursor_vec.data());
+                      bucket_vec.data(), counts_vec.data(), cursor_vec.data());
   }
 
   Status FinishBuckets(const PipelineContext* ctx, BatchCache* cache,
@@ -11679,36 +11824,36 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
     RETURN_IF_FAIL(ctx->CheckCancelled());
     const uint32_t n = input.Size();
     std::vector<uint64_t> hashes;
-    std::vector<uint32_t> bucket_ids;
     std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
-    std::array<uint32_t, kDefaultVectorSize> stack_buckets{};
     uint64_t* hptr = stack_hashes.data();
-    uint32_t* bptr = stack_buckets.data();
     if (n > kDefaultVectorSize) {
-      RETURN_IF_FAIL(RunAllocSafe(
-          [&]() {
-            hashes.resize(n);
-            bucket_ids.resize(n);
-          },
-          "Grace worker columnar spill hash alloc failed"));
+      RETURN_IF_FAIL(
+          RunAllocSafe([&]() { hashes.resize(n); },
+                       "Grace worker columnar spill hash alloc failed"));
       hptr = hashes.data();
-      bptr = bucket_ids.data();
     }
     ComputeJoinTilePartitionHashes(
         input, bcols, NullSafePtr(jc.spec, jc.any_null_safe), jc.any_null_safe,
         &w->key_scratch, hptr, &w->build_key_ci, &w->build_has_null_key);
     auto& bloom = w->grace_bloom;
     const uint32_t fbits = jc.root_fanout_bits;
-    for (uint32_t r = 0; r < n; ++r) {
-      const uint64_t h = hptr[r];
-      if (bloom.words) {
-        bloom.words[(h >> 32U) & (bloom.count - 1)] |=
+    if (bloom.words) {
+      const size_t mask_idx = bloom.count - 1;
+      for (uint32_t r = 0; r < n; ++r) {
+        const uint64_t h = hptr[r];
+        bloom.words[(h >> 32U) & mask_idx] |=
             BlockedBloomRuntimeFilter::WordMask(h);
       }
-      bptr[r] = RecursivePartitioner::RadixBucket(h, 0, fbits);
     }
+    SwcJitCache swc_jit;
     RETURN_IF_FAIL(gb.AppendTile(
-        ctx, w->grant_cache.get(), input, std::span<const uint32_t>(bptr, n),
+        ctx, w->grant_cache.get(), input,
+        GraceSwcScatterInput{
+            .hashes = std::span<const uint64_t>(hptr, n),
+            .level_offset = 0,
+            .fanout_bits = fbits,
+            .jit_cache = &swc_jit,
+        },
         GraceWriteBatchBytesFor(w->budget_bytes, w->bucket_writers.size())));
     w->build_total_rows += n;
     const size_t per_row_base =
@@ -12317,38 +12462,37 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
     auto& jc = *join_ctx_;
     const uint32_t n = input.Size();
     std::vector<uint64_t> hashes;
-    std::vector<uint32_t> bucket_ids;
     std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
-    std::array<uint32_t, kDefaultVectorSize> stack_buckets{};
     uint64_t* hptr = stack_hashes.data();
-    uint32_t* bptr = stack_buckets.data();
     if (n > kDefaultVectorSize) {
-      RETURN_IF_FAIL(RunAllocSafe(
-          [&]() {
-            hashes.resize(n);
-            bucket_ids.resize(n);
-          },
-          "Grace serial columnar spill hash alloc failed"));
+      RETURN_IF_FAIL(
+          RunAllocSafe([&]() { hashes.resize(n); },
+                       "Grace serial columnar spill hash alloc failed"));
       hptr = hashes.data();
-      bptr = bucket_ids.data();
     }
     ComputeJoinTilePartitionHashes(input, build_cols, ns, jc.any_null_safe,
                                    &key_scratch_, hptr, &jc.build_key_ci,
                                    &jc.build_has_null_key);
     auto& bloom = jc.grace_bloom;
     const uint32_t fbits = jc.root_fanout_bits;
-    for (uint32_t r = 0; r < n; ++r) {
-      const uint64_t h = hptr[r];
-      if (bloom.words) {
-        bloom.words[(h >> 32U) & (bloom.count - 1)] |=
+    if (bloom.words) {
+      const size_t mask_idx = bloom.count - 1;
+      for (uint32_t r = 0; r < n; ++r) {
+        const uint64_t h = hptr[r];
+        bloom.words[(h >> 32U) & mask_idx] |=
             BlockedBloomRuntimeFilter::WordMask(h);
       }
-      bptr[r] = RecursivePartitioner::RadixBucket(h, 0, fbits);
     }
     const size_t budget = ActiveBudget(jc, ctx, serial_budget);
+    SwcJitCache swc_jit;
     RETURN_IF_FAIL(
         gb.AppendTile(ctx, spill_grant_cache_.get(), input,
-                      std::span<const uint32_t>(bptr, n),
+                      GraceSwcScatterInput{
+                          .hashes = std::span<const uint64_t>(hptr, n),
+                          .level_offset = 0,
+                          .fanout_bits = fbits,
+                          .jit_cache = &swc_jit,
+                      },
                       GraceWriteBatchBytesFor(budget, bucket_writers_.size())));
     jc.build_total_rows += n;
     const size_t per_row_base =
@@ -14448,6 +14592,7 @@ OocAdaptiveHashProbeSource::OocAdaptiveHashProbeSource(
 }
 
 OocAdaptiveHashProbeSource::~OocAdaptiveHashProbeSource() {
+  dhj_chain_.reset();
   probe_order_sorter_.reset();
   star_chain_.reset();
   hybrid_state_.reset();
@@ -14567,14 +14712,13 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   TileArena batch_arena = MakePipelineWireArena();
   TileView batch;
   std::vector<uint64_t> hashes;
-  std::vector<uint32_t> bucket_ids;
   std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
-  std::array<uint32_t, kDefaultVectorSize> stack_buckets{};
   const auto& pcols = ProbeCols(jc.spec);
   const auto* ns = NullSafePtr(jc.spec, jc.any_null_safe);
   const bool use_bloom = jc.finalized && jc.grace_bloom.words != nullptr;
   const uint32_t fbits = jc.root_fanout_bits;
   const bool tag_probe_order = jc.spec.preserve_probe_order;
+  SwcJitCache swc_jit;
   int64_t next_probe_ord = 0;
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
@@ -14584,40 +14728,22 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
     }
     const uint32_t n = batch.Size();
     uint64_t* hptr = stack_hashes.data();
-    uint32_t* bptr = stack_buckets.data();
     if (n > kDefaultVectorSize) {
-      RETURN_IF_FAIL(RunAllocSafe(
-          [&]() {
-            hashes.resize(n);
-            bucket_ids.resize(n);
-          },
-          "Grace probe partition hash alloc failed"));
+      RETURN_IF_FAIL(RunAllocSafe([&]() { hashes.resize(n); },
+                                  "Grace probe partition hash alloc failed"));
       hptr = hashes.data();
-      bptr = bucket_ids.data();
     }
     ComputeJoinTilePartitionHashes(batch, pcols, ns, jc.any_null_safe,
                                    &key_scratch_, hptr, nullptr, nullptr);
-    if (use_bloom) {
-      const auto& filter = jc.grace_bloom;
-      const size_t mask_idx = filter.count - 1;
-      uint64_t rejected = 0;
-      for (uint32_t r = 0; r < n; ++r) {
-        const uint64_t h = hptr[r];
-        const uint64_t mask = BlockedBloomRuntimeFilter::WordMask(h);
-        if ((filter.words[(h >> 32U) & mask_idx] & mask) != mask) {
-          bptr[r] = ooc::kSwcSkipBucket;
-          ++rejected;
-        } else {
-          bptr[r] = RecursivePartitioner::RadixBucket(h, 0, fbits);
-        }
-      }
-      jc.probe_stats.dynamic_filter_probe_rows += n;
-      jc.probe_stats.dynamic_filter_rejected += rejected;
-    } else {
-      for (uint32_t r = 0; r < n; ++r) {
-        bptr[r] = RecursivePartitioner::RadixBucket(hptr[r], 0, fbits);
-      }
-    }
+    uint64_t rejected = 0;
+    const GraceSwcScatterInput swc_input{
+        .hashes = std::span<const uint64_t>(hptr, n),
+        .level_offset = 0,
+        .fanout_bits = fbits,
+        .bloom = use_bloom ? &jc.grace_bloom : nullptr,
+        .out_rejected = use_bloom ? &rejected : nullptr,
+        .jit_cache = &swc_jit,
+    };
     if (tag_probe_order) {
       TileView base = batch;
       if (base.HasSelection()) {
@@ -14654,12 +14780,15 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
           },
           "Grace ordered probe tag alloc failed"));
       next_probe_ord += static_cast<int64_t>(n);
-      RETURN_IF_FAIL(gb.Ref().AppendTile(ctx, cache, tagged_batch,
-                                         std::span<const uint32_t>(bptr, n),
+      RETURN_IF_FAIL(gb.Ref().AppendTile(ctx, cache, tagged_batch, swc_input,
                                          gb.batch_cap));
     } else {
-      RETURN_IF_FAIL(gb.Ref().AppendTile(
-          ctx, cache, batch, std::span<const uint32_t>(bptr, n), gb.batch_cap));
+      RETURN_IF_FAIL(
+          gb.Ref().AppendTile(ctx, cache, batch, swc_input, gb.batch_cap));
+    }
+    if (use_bloom) {
+      jc.probe_stats.dynamic_filter_probe_rows += n;
+      jc.probe_stats.dynamic_filter_rejected += rejected;
     }
   }
   ResetWireTile(ctx, batch_arena, batch, /*release=*/true);
@@ -14932,6 +15061,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   size_t wbuf = 16384;
   const uint32_t fbits = RecursivePartitioner::ComputeFanoutBits(budget, &wbuf);
   const size_t fanout = size_t{1} << fbits;
+  SwcJitCache swc_jit;
   auto partition_side = [&](std::span<const SpillSegmentId> src_segs,
                             const Slots& cols, BucketVec* out) -> Status {
     return RunAllocSafeWithRollback(
@@ -14964,30 +15094,25 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
               const uint32_t n = c.Size();
               if (n == 0) continue;
               std::vector<uint64_t> hashes;
-              std::vector<uint32_t> bucket_ids;
               std::array<uint64_t, kDefaultVectorSize> stack_hashes{};
-              std::array<uint32_t, kDefaultVectorSize> stack_buckets{};
               uint64_t* hptr = stack_hashes.data();
-              uint32_t* bptr = stack_buckets.data();
               if (n > kDefaultVectorSize) {
-                RETURN_IF_FAIL(RunAllocSafe(
-                    [&]() {
-                      hashes.resize(n);
-                      bucket_ids.resize(n);
-                    },
-                    "Grace repartition hash alloc failed"));
+                RETURN_IF_FAIL(
+                    RunAllocSafe([&]() { hashes.resize(n); },
+                                 "Grace repartition hash alloc failed"));
                 hptr = hashes.data();
-                bptr = bucket_ids.data();
               }
               ComputeJoinTilePartitionHashes(c, cols, ns,
                                              join_ctx_->any_null_safe, &key,
                                              hptr, nullptr, nullptr);
-              for (uint32_t r = 0; r < n; ++r) {
-                bptr[r] = RecursivePartitioner::RadixBucketAtOffset(
-                    hptr[r], pair.bit_offset, fbits);
-              }
               RETURN_IF_FAIL(gb.Ref().AppendTile(
-                  ctx, cache, c, std::span<const uint32_t>(bptr, n),
+                  ctx, cache, c,
+                  GraceSwcScatterInput{
+                      .hashes = std::span<const uint64_t>(hptr, n),
+                      .level_offset = pair.bit_offset,
+                      .fanout_bits = fbits,
+                      .jit_cache = &swc_jit,
+                  },
                   gb.batch_cap));
             }
           }
@@ -15206,6 +15331,19 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
     for (const auto& op : star_chain_->leaf_ops) {
       RETURN_IF_FAIL(op->Open(ctx));
       op->MarkObservedStarted();
+    }
+    opened_ = true;
+    return Status::kSuccess;
+  }
+  OocAdaptiveHashProbeSource* dhj_innermost = nullptr;
+  if (!jc.spilled && TryBuildDhjChain(ctx, &dhj_innermost)) {
+    if (Status st = dhj_chain_->Open(ctx); !st.ok()) {
+      dhj_chain_.reset();
+      dhj_output_slots_.clear();
+      return st;
+    }
+    if (dhj_innermost != nullptr) {
+      dhj_innermost->probe_stream_opened_ = true;
     }
     opened_ = true;
     return Status::kSuccess;
@@ -15431,6 +15569,19 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
     opened_ = true;
     return Status::kSuccess;
   }
+  OocAdaptiveHashProbeSource* dhj_innermost = nullptr;
+  if (nworkers == 1U && TryBuildDhjChain(ctx, &dhj_innermost)) {
+    if (Status st = dhj_chain_->Open(ctx); !st.ok()) {
+      dhj_chain_.reset();
+      dhj_output_slots_.clear();
+      return st;
+    }
+    if (dhj_innermost != nullptr) {
+      dhj_innermost->probe_stream_opened_ = true;
+    }
+    opened_ = true;
+    return Status::kSuccess;
+  }
   jc.probe_opened = true;
   RETURN_IF_FAIL(probe_source_->OpenParallel(ctx, nworkers));
   probe_source_->MarkObservedStarted();
@@ -15464,7 +15615,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::FinishOutput(StatusOr<bool> result,
                                                         TileView* out) const {
   // Row-based residual evaluation and spill replay require the original
   // layout. Apply the same map once their complete batch is available.
-  if (result.HasValue() && result.Value() &&
+  if (result.HasValue() && result.Value() && dhj_chain_ == nullptr &&
       !join_ctx_->output_layout.slots.empty() &&
       out->ColumnCount() != join_ctx_->output_layout.slots.size())
     out->ProjectSlotsInPlace(join_ctx_->output_layout.slots);
@@ -15628,6 +15779,26 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
   pw.surrogate_ids.clear();
   if (star_chain_ != nullptr) {
     return PullStarProbeTile(ctx, worker_id, arena, out, max_rows);
+  }
+  if (dhj_chain_ != nullptr) {
+    if (weights != nullptr) {
+      weights->size = 0;
+      return StatusError(Sc::kInvalidArgument,
+                         "DHJ chain does not support weighted pulls");
+    }
+    if (worker_id != 0) {
+      return false;
+    }
+    ASSIGN_OR_RETURN(bool, got,
+                     dhj_chain_->NextTile(ctx, arena, out, max_rows));
+    if (!got) {
+      consumer_guard_.reset();
+      return false;
+    }
+    if (!dhj_output_slots_.empty()) {
+      out->ProjectSlotsInPlace(dhj_output_slots_);
+    }
+    return true;
   }
   if (join_ctx_->spilled) {
     if (!grace_published_.load(std::memory_order_acquire)) {
@@ -15980,6 +16151,23 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
   }
   if (star_chain_ != nullptr && weights == nullptr) {
     return PullStarProbeTile(ctx, std::nullopt, arena, out, max_rows);
+  }
+  if (dhj_chain_ != nullptr) {
+    if (weights != nullptr) {
+      weights->size = 0;
+      return StatusError(Sc::kInvalidArgument,
+                         "DHJ chain does not support weighted pulls");
+    }
+    ASSIGN_OR_RETURN(bool, got,
+                     dhj_chain_->NextTile(ctx, arena, out, max_rows));
+    if (!got) {
+      consumer_guard_.reset();
+      return false;
+    }
+    if (!dhj_output_slots_.empty()) {
+      out->ProjectSlotsInPlace(dhj_output_slots_);
+    }
+    return true;
   }
   const Spec& spec = jc.spec;
   const auto& probe_cols = ProbeCols(spec);
@@ -16473,6 +16661,14 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
 
 void OocAdaptiveHashProbeSource::RenderTree(std::ostream& out, int indent,
                                             bool is_dump) const {
+  if (dhj_chain_ != nullptr) {
+    if (is_dump) {
+      dhj_chain_->DumpExplain(out, indent);
+    } else {
+      dhj_chain_->Explain(out, indent);
+    }
+    return;
+  }
   const OocHashJoinSpec& spec = join_ctx_->spec;
   if (!join_ctx_->output_layout.slots.empty())
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
@@ -16633,7 +16829,9 @@ bool OocAdaptiveHashProbeSource::TryBuildStarProbeChain(PipelineContext* ctx,
   for (size_t start = 0; nodes.size() - start >= min_steps; ++start) {
     auto chain = std::make_unique<StarProbeChain>();
     OocAdaptiveHashProbeSource* inner = nodes[start];
-    if (inner->probe_source_ == nullptr) continue;
+    if (inner->probe_source_ == nullptr || inner->probe_stream_opened_) {
+      continue;
+    }
     if (parallel) {
       if (!inner->probe_source_->SupportsParallelPull()) continue;
       if (!std::ranges::all_of(inner->probe_ops_, [](const auto& op) {
@@ -17360,6 +17558,87 @@ bool CanProbeDhjInt64Batch(const OocHashJoinContext& jc,
           tile_detail::IsIntLikePhysKind(key_col.phys_type.kind));
 }
 
+const std::vector<slot_t>& EffectiveDhjProbeCols(
+    const OocDhjState& state) noexcept {
+  return state.probe_cols.empty() ? ProbeCols(state.join_ctx->spec)
+                                  : state.probe_cols;
+}
+
+const std::vector<size_t>& EffectiveDhjTupleProbeKeys(
+    const OocDhjState& state) noexcept {
+  return state.tuple_probe_keys.empty() ? state.join_ctx->tuple_probe_keys
+                                        : state.tuple_probe_keys;
+}
+
+const Schema& EffectiveDhjProbeSchema(const OocDhjState& state) noexcept {
+  return state.probe_schema.ColumnCount() > 0
+             ? state.probe_schema
+             : state.join_ctx->spec.left_schema;
+}
+
+[[nodiscard]] std::optional<JitEncodedCodecStage> AcquireDhjRowRefGatherCodec(
+    PipelineContext* ctx) noexcept {
+  if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
+      platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+    return std::nullopt;
+  }
+  std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+  if (ctx != nullptr &&
+      !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+    compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+  }
+  return JitEncodedCodecStage::Acquire(
+      JitEncodedCodecStage::Kernel::kRowRefGather);
+}
+
+[[nodiscard]] bool CanGatherDhjFixed8(const TileColumnView& sc,
+                                      const TileView& side) noexcept {
+  return CanGatherFlat8(sc, side) && !sc.is_heterogeneous && !sc.is_json &&
+         !sc.has_mixed_collation && !sc.is_bool &&
+         sc.collation == Collation::kNone;
+}
+
+StatusOr<TileColumnView> GatherDhjFixed8WithCodec(
+    const TileColumnView& sc, std::span<const uint32_t> build_sel,
+    TileArena& arena, const std::optional<JitEncodedCodecStage>& codec) {
+  const auto out_n = static_cast<uint32_t>(build_sel.size());
+  const bool has_nulls = sc.HasNulls();
+  const TileColumnWriter::Options wopts{
+      .collation = sc.collation,
+      .precision = sc.precision,
+      .is_bool = sc.is_bool,
+      .is_json = sc.is_json,
+      .is_heterogeneous = sc.is_heterogeneous,
+      .has_mixed_collation = sc.has_mixed_collation,
+      .zero_null_bitmap = has_nulls,
+      .alias_set = sc.repr.alias_set,
+  };
+  ASSIGN_OR_RETURN(
+      TileColumnWriter, writer,
+      TileColumnWriter::BeginFlat(arena, sc.logical_type, sc.phys_type, out_n,
+                                  /*may_have_nulls=*/has_nulls, wopts));
+  uint64_t* out_nulls = has_nulls ? writer.NullBitmap() : nullptr;
+  if (codec) {
+    codec->GatherRowRefFixed8(4, build_sel.data(), nullptr, nullptr,
+                              static_cast<const uint64_t*>(sc.data), sc.null_bm,
+                              sc.phys_rows, out_n, writer.DataAs<uint64_t>(),
+                              out_nulls);
+  } else {
+    GatherRowRefFixed8TierC0(4, build_sel.data(), nullptr, nullptr,
+                             static_cast<const uint64_t*>(sc.data), sc.null_bm,
+                             sc.phys_rows, out_n, writer.DataAs<uint64_t>(),
+                             out_nulls);
+  }
+  uint32_t null_cnt = 0;
+  if (has_nulls) {
+    const size_t words = (static_cast<size_t>(out_n) + 63U) / 64U;
+    for (size_t wi = 0; wi < words; ++wi) {
+      null_cnt += static_cast<uint32_t>(std::popcount(out_nulls[wi]));
+    }
+  }
+  return writer.Commit(out_n, null_cnt);
+}
+
 int64_t ReadDhjRef(const TileColumnView& col, uint32_t phys_row) noexcept {
   if (col.IsNullPhysical(phys_row)) return kDhjFallbackRef;
   if (col.encoding == TileEncoding::kFlat &&
@@ -17410,6 +17689,258 @@ OocDhjLookupSource::OocDhjLookupSource(
   }
 }
 
+bool OocAdaptiveHashProbeSource::TryBuildDhjChain(
+    PipelineContext* ctx, OocAdaptiveHashProbeSource** innermost_out) {
+  (void)ctx;
+  if (innermost_out != nullptr) *innermost_out = nullptr;
+  dhj_chain_.reset();
+  dhj_output_slots_.clear();
+  if (join_ctx_ == nullptr || join_ctx_->spilled || HasIdEmission() ||
+      !probe_ops_.empty()) {
+    return false;
+  }
+  auto is_dhj_step_eligible = [&](OocAdaptiveHashProbeSource* node,
+                                  bool is_root) -> bool {
+    if (node == nullptr || !node->Published() || !node->join_ctx_) return false;
+    auto& jc = *node->join_ctx_;
+    const auto& spec = jc.spec;
+    if (jc.spilled || !jc.finalized || spec.kind != JoinKind::kInner ||
+        spec.build_left || spec.preserve_probe_order || jc.any_null_safe ||
+        spec.residual_predicate || jc.tuple_residual ||
+        !spec.safe_key_guards.empty() || spec.repeat.has_value() ||
+        spec.semi_reduction || jc.semi_intake_completed ||
+        spec.surrogate_dim_spec.has_value() || !jc.match_counts.empty() ||
+        IsEmptyBuildShortCircuit(jc) || IsNullAntiEmpty(jc) ||
+        CanCheckRf(jc, ProbeCols(spec))) {
+      return false;
+    }
+    if (!is_root && (node->HasIdEmission() || node->opened_ ||
+                     node->probe_stream_opened_)) {
+      return false;
+    }
+    const auto& pcols = ProbeCols(spec);
+    const auto& bcols = BuildCols(spec);
+    if (pcols.empty() || pcols.size() != bcols.size()) return false;
+    const bool has_resident_tuple =
+        jc.tuple_index_ready && jc.build_tuples.has_value() &&
+        !jc.build_tuple_ptrs.empty() && !jc.tuple_ht_heads.empty() &&
+        !jc.tuple_build_keys.empty() &&
+        jc.tuple_build_keys.size() == jc.tuple_probe_keys.size() &&
+        jc.build_tuple_ptrs.size() == jc.tuple_ht_next.size() &&
+        jc.build_tuple_ptrs.size() == jc.tuple_ht_salt.size() &&
+        !jc.probe_may_promote_ci;
+    const bool has_resident_int64 =
+        jc.key_mode == KeyMode::kInt64 &&
+        (jc.int_key_type == ValueType::kInt64 ||
+         jc.int_key_type == ValueType::kDate ||
+         jc.int_key_type == ValueType::kTime) &&
+        jc.build_tile.has_value() && !jc.build_tile->Empty() &&
+        !jc.build_tile->HasSelection() &&
+        jc.build_tile->ColumnCount() == spec.right_schema.ColumnCount() &&
+        bcols.size() == 1 && pcols.size() == 1 &&
+        jc.hash_index.ViewDirectInt64().mode !=
+            PipelineJoinHashIndex::DirectMode::kBitset;
+    return has_resident_tuple || has_resident_int64;
+  };
+
+  if (!is_dhj_step_eligible(this, /*is_root=*/true)) return false;
+  std::vector<OocAdaptiveHashProbeSource*> rev_nodes;
+  rev_nodes.push_back(this);
+  OocAdaptiveHashProbeSource* cur = this;
+  while (cur->probe_ops_.empty() && cur->probe_source_ != nullptr) {
+    auto* next =
+        dynamic_cast<OocAdaptiveHashProbeSource*>(cur->probe_source_.get());
+    if (next == nullptr || !is_dhj_step_eligible(next, /*is_root=*/false)) {
+      break;
+    }
+    rev_nodes.push_back(next);
+    cur = next;
+  }
+  if (rev_nodes.size() < 2U) return false;
+
+  std::vector<OocAdaptiveHashProbeSource*> nodes(rev_nodes.rbegin(),
+                                                 rev_nodes.rend());
+  struct ColOrigin {
+    bool from_leaf{true};
+    size_t dim_idx{0};
+    size_t col_idx{0};
+  };
+  for (size_t start = 0; nodes.size() - start >= 2U; ++start) {
+    OocAdaptiveHashProbeSource* inner = nodes[start];
+    if (inner->probe_source_ == nullptr || inner->probe_stream_opened_) {
+      continue;
+    }
+    const size_t k_count = nodes.size() - start;
+    const Schema& leaf_schema = inner->join_ctx_->spec.left_schema;
+    const size_t leaf_width = leaf_schema.ColumnCount();
+    std::vector<ColOrigin> cur_cols(leaf_width);
+    for (size_t c = 0; c < leaf_width; ++c) {
+      cur_cols[c] = ColOrigin{.from_leaf = true, .dim_idx = 0, .col_idx = c};
+    }
+    std::vector<std::vector<slot_t>> step_probe_cols(k_count);
+    std::vector<std::vector<size_t>> step_tuple_probe_keys(k_count);
+    bool ok = true;
+    for (size_t k = 0; k < k_count; ++k) {
+      auto& njc = *nodes[start + k]->join_ctx_;
+      const auto& nspec = njc.spec;
+      const auto& pcols = ProbeCols(nspec);
+      step_probe_cols[k].reserve(pcols.size());
+      for (const slot_t pc : pcols) {
+        if (pc >= cur_cols.size() || !cur_cols[pc].from_leaf) {
+          ok = false;
+          break;
+        }
+        step_probe_cols[k].push_back(static_cast<slot_t>(cur_cols[pc].col_idx));
+      }
+      if (!ok) break;
+      if (njc.tuple_index_ready) {
+        step_tuple_probe_keys[k].reserve(njc.tuple_probe_keys.size());
+        for (const size_t tpc : njc.tuple_probe_keys) {
+          if (tpc >= cur_cols.size() || !cur_cols[tpc].from_leaf) {
+            ok = false;
+            break;
+          }
+          step_tuple_probe_keys[k].push_back(cur_cols[tpc].col_idx);
+        }
+        if (!ok) break;
+      }
+      const size_t bw = nspec.right_schema.ColumnCount();
+      std::vector<ColOrigin> next_cols;
+      next_cols.reserve(cur_cols.size() + bw);
+      next_cols.insert(next_cols.end(), cur_cols.begin(), cur_cols.end());
+      for (size_t b = 0; b < bw; ++b) {
+        next_cols.push_back(
+            ColOrigin{.from_leaf = false, .dim_idx = k, .col_idx = b});
+      }
+      if (!njc.output_layout.slots.empty()) {
+        std::vector<ColOrigin> proj;
+        proj.reserve(njc.output_layout.slots.size());
+        for (const size_t s : njc.output_layout.slots) {
+          if (s >= next_cols.size()) {
+            ok = false;
+            break;
+          }
+          proj.push_back(next_cols[s]);
+        }
+        if (!ok) break;
+        next_cols = std::move(proj);
+      }
+      cur_cols = std::move(next_cols);
+    }
+    if (!ok) continue;
+
+    std::vector<std::vector<uint8_t>> build_used(k_count);
+    for (size_t k = 0; k < k_count; ++k) {
+      build_used[k].assign(
+          nodes[start + k]->join_ctx_->spec.right_schema.ColumnCount(), 0);
+    }
+    bool any_deferred_build_col = false;
+    for (const ColOrigin& oc : cur_cols) {
+      if (!oc.from_leaf) {
+        build_used[oc.dim_idx][oc.col_idx] = 1;
+        if (oc.dim_idx + 1 < k_count) {
+          any_deferred_build_col = true;
+        }
+      }
+    }
+    if (!any_deferred_build_col) continue;
+
+    std::vector<std::vector<size_t>> needed_build(k_count);
+    std::vector<std::vector<size_t>> build_out_pos(k_count);
+    std::vector<Schema> kept_build_schemas(k_count);
+    std::vector<size_t> dim_out_base(k_count, 0);
+    size_t running_out = leaf_width;
+    for (size_t k = 0; k < k_count; ++k) {
+      dim_out_base[k] = running_out;
+      const Schema& bschema = nodes[start + k]->join_ctx_->spec.right_schema;
+      build_out_pos[k].assign(bschema.ColumnCount(), SIZE_MAX);
+      std::vector<Column> kept_cols;
+      for (size_t b = 0; b < bschema.ColumnCount(); ++b) {
+        if (build_used[k][b] == 0) continue;
+        build_out_pos[k][b] = needed_build[k].size();
+        needed_build[k].push_back(b);
+        kept_cols.push_back(bschema.GetColumn(static_cast<slot_t>(b)));
+      }
+      kept_build_schemas[k] = Schema(bschema.Name(), std::move(kept_cols));
+      running_out += needed_build[k].size();
+    }
+
+    std::vector<size_t> out_slots;
+    out_slots.reserve(cur_cols.size());
+    bool is_identity = (cur_cols.size() == running_out);
+    for (size_t i = 0; i < cur_cols.size(); ++i) {
+      const ColOrigin& oc = cur_cols[i];
+      const size_t src_slot = oc.from_leaf
+                                  ? oc.col_idx
+                                  : (dim_out_base[oc.dim_idx] +
+                                     build_out_pos[oc.dim_idx][oc.col_idx]);
+      out_slots.push_back(src_slot);
+      if (src_slot != i) is_identity = false;
+    }
+
+    std::vector<Schema> lookup_schemas(k_count);
+    for (size_t k = k_count; k-- > 0;) {
+      if (k + 1 == k_count) {
+        lookup_schemas[k] = Schema("__dhj_lk", {});
+      } else {
+        lookup_schemas[k] = kept_build_schemas[k + 1] + lookup_schemas[k + 1];
+      }
+    }
+
+    try {
+      std::vector<std::shared_ptr<OocDhjState>> states(k_count);
+      std::vector<Schema> expand_probe_schemas(k_count);
+      Schema cur_probe_schema = leaf_schema;
+      for (size_t k = 0; k < k_count; ++k) {
+        OocAdaptiveHashProbeSource* node = nodes[start + k];
+        node->join_ctx_->spec.allow_build_side_flip = false;
+        const size_t pw = leaf_width + k;
+        const size_t bw = node->join_ctx_->spec.right_schema.ColumnCount();
+        expand_probe_schemas[k] = cur_probe_schema;
+        states[k] = std::make_shared<OocDhjState>(
+            node->join_ctx_, node->required_ready_, pw, bw,
+            lookup_schemas[k].ColumnCount());
+        states[k]->probe_cols = step_probe_cols[k];
+        states[k]->tuple_probe_keys = step_tuple_probe_keys[k];
+        states[k]->probe_schema = leaf_schema;
+        cur_probe_schema =
+            cur_probe_schema +
+            Schema("__dhj", {Column(kDhjRefColName, ValueType::kInt64)});
+      }
+      std::shared_ptr<PipelineSource> stream = inner->probe_source_;
+      for (size_t k = 0; k < k_count; ++k) {
+        stream = std::make_shared<OocDhjLookupSource>(
+            states[k], std::move(stream),
+            k == 0 ? inner->probe_ops_
+                   : std::vector<std::shared_ptr<PipelineOperator>>{});
+      }
+      for (size_t k = k_count; k-- > 0;) {
+        const size_t pw = leaf_width + k;
+        std::vector<size_t> inner_out;
+        inner_out.reserve(pw + needed_build[k].size());
+        for (size_t i = 0; i < pw; ++i) inner_out.push_back(i);
+        for (const size_t b : needed_build[k]) inner_out.push_back(pw + b);
+        states[k]->inner_output_slots = inner_out;
+        stream = std::make_shared<OocDhjExpandSource>(
+            states[k], std::move(stream), expand_probe_schemas[k],
+            nodes[start + k]->join_ctx_->spec.right_schema, lookup_schemas[k],
+            "DhjExpand", std::move(inner_out));
+      }
+      dhj_chain_ = std::static_pointer_cast<OocDhjExpandSource>(stream);
+      if (!is_identity) {
+        dhj_output_slots_ = std::move(out_slots);
+      }
+      if (innermost_out != nullptr) *innermost_out = inner;
+      return true;
+    } catch (const std::bad_alloc&) {
+      dhj_chain_.reset();
+      dhj_output_slots_.clear();
+      return false;
+    }
+  }
+  return false;
+}
+
 Status OocDhjLookupSource::Open(PipelineContext* ctx) {
   RETURN_IF_FAIL(PollCancel(ctx, 0, 0));
   if (!state_ || !state_->Published()) return Status::kInvalidArgument;
@@ -17418,7 +17949,7 @@ Status OocDhjLookupSource::Open(PipelineContext* ctx) {
   const auto& spec = jc.spec;
   if (spec.kind != JoinKind::kInner || spec.build_left || jc.any_null_safe ||
       spec.residual_predicate || jc.tuple_residual ||
-      !jc.output_layout.slots.empty()) {
+      !spec.safe_key_guards.empty()) {
     return Status::kInvalidArgument;
   }
   AdoptConsumerGuard(ctx, jc.resident_guard, state_->resident_guard);
@@ -17438,7 +17969,9 @@ Status OocDhjLookupSource::Open(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   const auto& bcols = BuildCols(spec);
-  const auto& pcols = ProbeCols(spec);
+  const auto& pcols = EffectiveDhjProbeCols(*state_);
+  const auto& tpcols = EffectiveDhjTupleProbeKeys(*state_);
+  const Schema& pschema = EffectiveDhjProbeSchema(*state_);
   if (probe_source_ != nullptr && jc.probe_may_promote_ci &&
       jc.probe_source_weak.lock() == probe_source_) {
     RefreshProbeMayPromoteCollation(jc);
@@ -17447,7 +17980,7 @@ Status OocDhjLookupSource::Open(PipelineContext* ctx) {
       !jc.spilled && jc.tuple_index_ready && jc.build_tuples.has_value() &&
       !jc.build_tuple_ptrs.empty() && !jc.tuple_ht_heads.empty() &&
       !jc.tuple_build_keys.empty() &&
-      jc.tuple_build_keys.size() == jc.tuple_probe_keys.size() &&
+      jc.tuple_build_keys.size() == tpcols.size() &&
       jc.build_tuple_ptrs.size() == jc.tuple_ht_next.size() &&
       jc.build_tuple_ptrs.size() == jc.tuple_ht_salt.size() &&
       !jc.probe_may_promote_ci;
@@ -17463,15 +17996,14 @@ Status OocDhjLookupSource::Open(PipelineContext* ctx) {
       bcols.size() == 1 && pcols.size() == 1 &&
       jc.hash_index.ViewDirectInt64().mode !=
           PipelineJoinHashIndex::DirectMode::kBitset &&
-      pcols[0] < state_->probe_width &&
-      pcols[0] < spec.left_schema.ColumnCount() &&
+      pcols[0] < state_->probe_width && pcols[0] < pschema.ColumnCount() &&
       bcols[0] < jc.build_tile->ColumnCount() &&
       bcols[0] < spec.right_schema.ColumnCount() &&
-      spec.left_schema.GetColumn(pcols[0]).Type() == jc.int_key_type &&
+      pschema.GetColumn(pcols[0]).Type() == jc.int_key_type &&
       spec.right_schema.GetColumn(bcols[0]).Type() == jc.int_key_type &&
-      spec.left_schema.GetColumn(pcols[0]).IsUnsigned() ==
+      pschema.GetColumn(pcols[0]).IsUnsigned() ==
           spec.right_schema.GetColumn(bcols[0]).IsUnsigned() &&
-      spec.left_schema.GetColumn(pcols[0]).IsBool() ==
+      pschema.GetColumn(pcols[0]).IsBool() ==
           spec.right_schema.GetColumn(bcols[0]).IsBool();
   if (state_->use_resident_tuple || state_->use_resident_int64) {
     jc.probe_opened = true;
@@ -17541,10 +18073,13 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
     RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
       keep_sel_.reserve(n);
       refs_.reserve(n);
-      if (state_->use_resident_tuple && CanProbeTupleBatch(jc, probe_tile)) {
+      const auto& tpcols = EffectiveDhjTupleProbeKeys(*state_);
+      const auto& pcols = EffectiveDhjProbeCols(*state_);
+      if (state_->use_resident_tuple &&
+          CanProbeTupleBatchWithKeys(jc, probe_tile, tpcols)) {
         hashes_.resize(n);
         has_null_.resize(n);
-        ooc::HashTupleKeys(probe_tile, jc.tuple_probe_keys, hashes_.data(),
+        ooc::HashTupleKeys(probe_tile, tpcols, hashes_.data(),
                            has_null_.data());
         const auto& bl = jc.build_tuples->Layout();
         const size_t mask = jc.tuple_ht_heads.size() - 1;
@@ -17557,8 +18092,7 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
             if (jc.tuple_ht_salt[entry] == salt &&
                 ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[entry],
                                        probe_tile, static_cast<uint32_t>(r),
-                                       jc.tuple_build_keys,
-                                       jc.tuple_probe_keys)) {
+                                       jc.tuple_build_keys, tpcols)) {
               keep_sel_.push_back(static_cast<uint32_t>(r));
               refs_.push_back(static_cast<int64_t>(entry));
               break;
@@ -17568,9 +18102,9 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
         }
       } else if (state_->use_resident_int64 &&
                  CanProbeDhjInt64Batch(
-                     jc, probe_tile.Col(ProbeCols(jc.spec)[0]),
+                     jc, probe_tile.Col(pcols[0]),
                      jc.build_tile->Col(BuildCols(jc.spec)[0]))) {
-        const slot_t pcol = ProbeCols(jc.spec)[0];
+        const slot_t pcol = pcols[0];
         const TileColumnView& key_col = probe_tile.Col(pcol);
         const auto slots = jc.hash_index.ViewInt64Slots();
         const auto direct = jc.hash_index.ViewDirectInt64();
@@ -17707,13 +18241,23 @@ void OocDhjLookupSource::DumpExplain(std::ostream& out, int indent) const {
 OocDhjExpandSource::OocDhjExpandSource(std::shared_ptr<OocDhjState> state,
                                        std::shared_ptr<PipelineSource> upstream,
                                        Schema probe_schema, Schema build_schema,
-                                       Schema lookup_schema, std::string label)
+                                       Schema lookup_schema, std::string label,
+                                       std::vector<size_t> inner_output_slots)
     : state_(std::move(state)),
       upstream_(std::move(upstream)),
       probe_schema_(std::move(probe_schema)),
       build_schema_(std::move(build_schema)),
       lookup_schema_(std::move(lookup_schema)),
-      label_(std::move(label)) {
+      label_(std::move(label)),
+      inner_output_slots_(std::move(inner_output_slots)) {
+  if (inner_output_slots_.empty() && state_ != nullptr &&
+      !state_->inner_output_slots.empty()) {
+    inner_output_slots_ = state_->inner_output_slots;
+  }
+  RebuildSlotMaps();
+}
+
+void OocDhjExpandSource::RebuildSlotMaps() {
   const size_t pw = probe_schema_.ColumnCount();
   const size_t bw = build_schema_.ColumnCount();
   const size_t lw = lookup_schema_.ColumnCount();
@@ -17721,11 +18265,74 @@ OocDhjExpandSource::OocDhjExpandSource(std::shared_ptr<OocDhjState> state,
   for (size_t i = 0; i < pw; ++i) probe_slot_ids_[i] = i;
   lookup_slot_ids_.resize(lw);
   for (size_t i = 0; i < lw; ++i) lookup_slot_ids_[i] = pw + 1 + i;
-  fallback_reorder_slots_.reserve(pw + bw + lw);
-  for (size_t i = 0; i < pw; ++i) fallback_reorder_slots_.push_back(i);
-  for (size_t i = 0; i < bw; ++i)
-    fallback_reorder_slots_.push_back(pw + lw + i);
+  needed_build_cols_.clear();
+  build_col_remap_.clear();
+  fallback_reorder_slots_.clear();
+  inner_output_slots_valid_ = true;
+  if (inner_output_slots_.empty()) {
+    needed_build_cols_.resize(bw);
+    build_col_remap_.resize(bw);
+    for (size_t i = 0; i < bw; ++i) {
+      needed_build_cols_[i] = i;
+      build_col_remap_[i] = i;
+    }
+    fallback_reorder_slots_.reserve(pw + bw + lw);
+    for (size_t i = 0; i < pw; ++i) fallback_reorder_slots_.push_back(i);
+    for (size_t i = 0; i < bw; ++i)
+      fallback_reorder_slots_.push_back(pw + lw + i);
+    for (size_t i = 0; i < lw; ++i) fallback_reorder_slots_.push_back(pw + i);
+    return;
+  }
+  build_col_remap_.assign(bw, SIZE_MAX);
+  std::vector<uint8_t> used(bw, 0);
+  for (const size_t s : inner_output_slots_) {
+    if (s >= pw + bw) {
+      inner_output_slots_valid_ = false;
+      return;
+    }
+    if (s >= pw) used[s - pw] = 1;
+  }
+  for (size_t i = 0; i < bw; ++i) {
+    if (used[i] == 0) continue;
+    build_col_remap_[i] = needed_build_cols_.size();
+    needed_build_cols_.push_back(i);
+  }
+  fallback_reorder_slots_.reserve(inner_output_slots_.size() + lw);
+  for (const size_t s : inner_output_slots_) {
+    fallback_reorder_slots_.push_back(s < pw ? s : (pw + lw + (s - pw)));
+  }
   for (size_t i = 0; i < lw; ++i) fallback_reorder_slots_.push_back(pw + i);
+}
+
+size_t OocDhjExpandSource::InnerOutputWidth() const noexcept {
+  return inner_output_slots_.empty()
+             ? (probe_schema_.ColumnCount() + build_schema_.ColumnCount())
+             : inner_output_slots_.size();
+}
+
+std::optional<slot_t> OocDhjExpandSource::MapOutputSlotToUpstream(
+    size_t out_slot) const noexcept {
+  const size_t pw = probe_schema_.ColumnCount();
+  const size_t inner_w = InnerOutputWidth();
+  if (out_slot >= inner_w) {
+    const size_t lk_off = out_slot - inner_w;
+    if (lk_off >= lookup_schema_.ColumnCount()) return std::nullopt;
+    return static_cast<slot_t>(pw + 1 + lk_off);
+  }
+  const size_t raw =
+      inner_output_slots_.empty() ? out_slot : inner_output_slots_[out_slot];
+  if (raw >= pw) return std::nullopt;
+  return static_cast<slot_t>(raw);
+}
+
+void OocDhjExpandSource::ReplaceUpstream(
+    std::shared_ptr<PipelineSource> new_upstream, Schema new_lookup_schema) {
+  upstream_ = std::move(new_upstream);
+  lookup_schema_ = std::move(new_lookup_schema);
+  if (state_ != nullptr) {
+    state_->lookup_width = lookup_schema_.ColumnCount();
+  }
+  RebuildSlotMaps();
 }
 
 OocDhjExpandSource::~OocDhjExpandSource() {
@@ -17736,7 +18343,10 @@ OocDhjExpandSource::~OocDhjExpandSource() {
 Status OocDhjExpandSource::Open(PipelineContext* ctx) {
   RETURN_IF_FAIL(PollCancel(ctx, 0, 0));
   if (opened_) return Status::kSuccess;
-  if (!state_ || !upstream_) return Status::kInvalidArgument;
+  if (!state_ || !upstream_ || !inner_output_slots_valid_) {
+    return Status::kInvalidArgument;
+  }
+  row_ref_gather_codec_ = AcquireDhjRowRefGatherCodec(ctx);
   RETURN_IF_FAIL(upstream_->Open(ctx));
   upstream_->MarkObservedStarted();
   opened_ = true;
@@ -17815,6 +18425,12 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
             RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
               jc.output_layout = {};
               jc.spec.left_schema = probe_schema_ + lookup_schema_;
+              if (!state_->probe_cols.empty()) {
+                jc.spec.left_cols = state_->probe_cols;
+              }
+              if (jc.tuple_index_ready && !state_->tuple_probe_keys.empty()) {
+                jc.tuple_probe_keys = state_->tuple_probe_keys;
+              }
               auto fb_src = std::make_shared<SpillableStoreSource>(
                   std::move(fallback_store_), "DhjFallbackInput");
               fallback_probe_ = std::make_shared<OocAdaptiveHashProbeSource>(
@@ -17859,17 +18475,19 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
       }
       state_->rows_before_expand.fetch_add(up_tile_.Size(),
                                            std::memory_order_relaxed);
-      up_use_tuple_ =
-          state_->use_resident_tuple && CanProbeTupleBatch(jc, up_tile_);
+      const auto& tpcols = EffectiveDhjTupleProbeKeys(*state_);
+      const auto& pcols = EffectiveDhjProbeCols(*state_);
+      up_use_tuple_ = state_->use_resident_tuple &&
+                      CanProbeTupleBatchWithKeys(jc, up_tile_, tpcols);
       up_use_int64_ =
           !up_use_tuple_ && state_->use_resident_int64 &&
-          CanProbeDhjInt64Batch(jc, up_tile_.Col(ProbeCols(jc.spec)[0]),
+          CanProbeDhjInt64Batch(jc, up_tile_.Col(pcols[0]),
                                 jc.build_tile->Col(BuildCols(jc.spec)[0]));
       if (up_use_tuple_) {
         RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
           hashes_.resize(up_tile_.Size());
           has_null_.resize(up_tile_.Size());
-          ooc::HashTupleKeys(up_tile_, jc.tuple_probe_keys, hashes_.data(),
+          ooc::HashTupleKeys(up_tile_, tpcols, hashes_.data(),
                              has_null_.data());
           return Status::kSuccess;
         }));
@@ -17886,6 +18504,7 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
     RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
       up_sel_.reserve(cap);
       if (up_use_tuple_) {
+        const auto& tpcols = EffectiveDhjTupleProbeKeys(*state_);
         build_ptrs_.reserve(cap);
         const auto& bl = jc.build_tuples->Layout();
         while (cur_row_ < up_tile_.Size() && up_sel_.size() < cap) {
@@ -17911,8 +18530,7 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
             if (jc.tuple_ht_salt[entry] == salt &&
                 ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[entry], up_tile_,
                                        static_cast<uint32_t>(cur_row_),
-                                       jc.tuple_build_keys,
-                                       jc.tuple_probe_keys)) {
+                                       jc.tuple_build_keys, tpcols)) {
               up_sel_.push_back(static_cast<uint32_t>(cur_row_));
               build_ptrs_.push_back(jc.build_tuple_ptrs[entry]);
             }
@@ -17927,7 +18545,7 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
         }
       } else if (up_use_int64_) {
         build_sel_.reserve(cap);
-        const slot_t pcol = ProbeCols(jc.spec)[0];
+        const slot_t pcol = EffectiveDhjProbeCols(*state_)[0];
         const slot_t bcol = BuildCols(jc.spec)[0];
         const TileColumnView& pkey_col = up_tile_.Col(pcol);
         const TileColumnView& bkey_col = jc.build_tile->Col(bcol);
@@ -17988,6 +18606,7 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
     TileView p_out;
     TileView l_out;
     TileView b_out;
+    std::vector<TileColumnView> b_cols;
     if (pw > 0) {
       RETURN_IF_FAIL(TileView::GatherInto(up_tile_, up_sel_, arena, &p_out,
                                           probe_slot_ids_,
@@ -18000,21 +18619,57 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
                                           /*copy_strings=*/true,
                                           /*preserve_dict=*/true));
     }
-    if (bw > 0) {
+    if (!needed_build_cols_.empty()) {
       if (up_use_tuple_) {
+        const std::optional<std::span<const size_t>> proj =
+            inner_output_slots_.empty()
+                ? std::nullopt
+                : std::optional<std::span<const size_t>>(needed_build_cols_);
         RETURN_IF_FAIL(jc.build_tuples->GatherRowsToTile(
-            build_ptrs_, arena, &b_out, {}, /*copy_strings=*/true));
+            build_ptrs_, arena, &b_out, proj, /*copy_strings=*/true));
       } else {
-        RETURN_IF_FAIL(TileView::GatherInto(*jc.build_tile, build_sel_, arena,
-                                            &b_out, {}, /*copy_strings=*/true,
-                                            /*preserve_dict=*/true));
+        RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+          b_cols.reserve(needed_build_cols_.size());
+          for (const size_t bcol : needed_build_cols_) {
+            const TileColumnView& sc = jc.build_tile->Col(bcol);
+            if (CanGatherDhjFixed8(sc, *jc.build_tile)) {
+              ASSIGN_OR_RETURN(TileColumnView, col,
+                               GatherDhjFixed8WithCodec(sc, build_sel_, arena,
+                                                        row_ref_gather_codec_));
+              b_cols.push_back(col);
+            } else {
+              ASSIGN_OR_RETURN(
+                  TileColumnView, col,
+                  TileView::GatherColumnPreservingDict(
+                      sc, build_sel_.data(),
+                      static_cast<uint32_t>(build_sel_.size()), arena,
+                      /*copy_strings=*/true));
+              b_cols.push_back(col);
+            }
+          }
+          return Status::kSuccess;
+        }));
       }
     }
+    auto build_col_at = [&](size_t idx) -> const TileColumnView& {
+      return up_use_tuple_ ? b_out.Col(idx) : b_cols[idx];
+    };
     RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
       std::vector<TileColumnView> out_cols;
-      out_cols.reserve(pw + bw + lw);
-      for (size_t c = 0; c < pw; ++c) out_cols.push_back(p_out.Col(c));
-      for (size_t c = 0; c < bw; ++c) out_cols.push_back(b_out.Col(c));
+      if (inner_output_slots_.empty()) {
+        out_cols.reserve(pw + bw + lw);
+        for (size_t c = 0; c < pw; ++c) out_cols.push_back(p_out.Col(c));
+        for (size_t c = 0; c < bw; ++c) out_cols.push_back(build_col_at(c));
+      } else {
+        out_cols.reserve(inner_output_slots_.size() + lw);
+        for (const size_t s : inner_output_slots_) {
+          if (s < pw) {
+            out_cols.push_back(p_out.Col(s));
+          } else {
+            out_cols.push_back(build_col_at(build_col_remap_[s - pw]));
+          }
+        }
+      }
       for (size_t c = 0; c < lw; ++c) out_cols.push_back(l_out.Col(c));
       out->Reset();
       out->SetColumns(static_cast<uint32_t>(up_sel_.size()),

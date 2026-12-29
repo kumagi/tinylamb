@@ -375,6 +375,10 @@ struct SsaAliasDomain {
   std::string name;
   bool readonly{false};
   bool exact_call_group{false};
+  // True only when backing memory is immutable for the entire process/program
+  // lifetime (never re-bound or mutated between batch calls). Required for
+  // LLVM `!invariant.load` (M3/M13).
+  bool immutable_lifetime{false};
   bool operator==(const SsaAliasDomain&) const = default;
 };
 
@@ -392,6 +396,13 @@ struct SsaParam {
   bool operator==(const SsaParam&) const = default;
 };
 
+enum class SsaMemLocality : uint8_t {
+  kAuto = 0,
+  kSequential,
+  kIrregular,
+  kChained,
+};
+
 struct SsaInst {
   SsaOp op{SsaOp::kArg};
   SsaType type{SsaType::Void()};
@@ -399,6 +410,7 @@ struct SsaInst {
   SsaCmpPred cmp_pred{SsaCmpPred::kEq};
   SsaBranchHint branch_hint{SsaBranchHint::kNone};
   uint8_t flags{0};  // Op-specific flags (e.g., bit0=nuw_step, bit1=no_unroll).
+  SsaMemLocality locality{SsaMemLocality::kAuto};
   uint32_t op_begin{0};
   uint32_t op_count{0};
   uint32_t aux{0};
@@ -413,6 +425,36 @@ struct SsaInst {
   bool operator==(const SsaInst&) const = default;
 };
 
+enum class SsaLoopRole : uint8_t {
+  kDefault = 0,
+  kReduction,
+  kTinyConstTrip,
+  kAmacRing,
+};
+
+enum class SsaWorkingSetRegime : uint8_t {
+  kAuto = 0,
+  kFitsL3Serial,
+  kExceedsL3Amac,
+};
+
+inline constexpr size_t kDefaultL3PerCoreBytes = 2ULL * 1024ULL * 1024ULL;
+
+struct SsaWorkingSetDispatch {
+  size_t working_set_bytes{0};
+  size_t l3_per_core_bytes{kDefaultL3PerCoreBytes};
+  SsaWorkingSetRegime regime{SsaWorkingSetRegime::kAuto};
+};
+
+[[nodiscard]] constexpr SsaWorkingSetRegime ResolveWorkingSetRegime(
+    const SsaWorkingSetDispatch& ws) noexcept {
+  if (ws.regime != SsaWorkingSetRegime::kAuto) return ws.regime;
+  if (ws.working_set_bytes > ws.l3_per_core_bytes) {
+    return SsaWorkingSetRegime::kExceedsL3Amac;
+  }
+  return SsaWorkingSetRegime::kFitsL3Serial;
+}
+
 struct SsaRegion {
   SsaRegionKind kind{SsaRegionKind::kBlock};
   SsaRegionId parent{kInvalidSsaRegion};
@@ -421,8 +463,12 @@ struct SsaRegion {
   uint32_t tile_rows{0};
   uint32_t trip_hint{0};  // Emits `llvm.loop.estimated_trip_count` when > 0.
   uint8_t amac_ring_size{0};  // A5-1 ring depth (e.g. 8) for kLoopStateMachine.
+  SsaLoopRole loop_role{SsaLoopRole::kDefault};
   bool disable_vec_unroll{false};
   bool nuw_step{true};
+  bool pre_lowered_ring{false};  // L25 dynamic ring lowered into `insts`.
+  bool l25_amac_loop{false};     // L25 auto-AMAC loop (!"tinylamb.l25.amac").
+  bool l25_mbuf_loop{false};  // L25 micro-buffer loop (!"tinylamb.l25.mbuf").
   SsaBranchHint branch_hint{SsaBranchHint::kNone};
 
   // For `kLoop*`: `begin`, `end`, `step` (optional), and initial values of
@@ -440,6 +486,18 @@ struct SsaRegion {
   // For `kLoopStateMachine`: `sub_stages` holds S0..S_{K-1} stage regions.
   SsaRegionId else_region{kInvalidSsaRegion};
   std::vector<SsaRegionId> sub_stages;
+
+  // L26 (Stage D of L25): optional runtime working-set byte count SSA value
+  // compared against `l3_per_core_bytes` to dispatch between serial/SIMD and
+  // AMAC ring variants.
+  SsaValueId working_set_bytes_val{kInvalidSsaValue};
+  uint64_t l3_per_core_bytes{kDefaultL3PerCoreBytes};
+
+  // L8a: optional caller-supplied 64B-aligned scratch arena carved via
+  // `kGep(base, byte_off, stride=1)` instead of entry-stack `kAllocaScratch`.
+  SsaValueId amac_scratch_base{kInvalidSsaValue};
+  uint32_t amac_scratch_capacity{0U};
+  uint8_t amac_scratch_alias{0U};
 
   bool operator==(const SsaRegion&) const = default;
 };
@@ -475,6 +533,11 @@ struct SsaConstTable {
   std::vector<uint64_t> words64{};
   std::vector<uint8_t> bytes{};
   std::vector<double> doubles{};
+  // Non-sentinel => 16B constant `StringSlice` `{i32 slice_len, [4 x i8] bytes,
+  // ptr @const_tables[slice_target] + slice_offset}`.
+  uint32_t slice_target{UINT32_MAX};
+  uint32_t slice_offset{0};
+  uint32_t slice_len{0};
   uint8_t alias_set{0};
   bool is_mutable{false};
   bool operator==(const SsaConstTable&) const = default;
@@ -493,6 +556,7 @@ struct LambSsaProgram {
   bool preserve_most{false};
   bool disable_loop_vec{false};
   bool no_sync_no_free{false};
+  bool preserve_order{false};  // L25 precondition 5: preserve row output order.
   // 0 = default; 1..4 = GroupAgg modes; 5 = Ref/Ref; 6 = Ref/ModRef;
   // 7 = ModRef/Ref; 8 = ModRef/ModRef (no inaccessible).
   uint8_t fn_mem_mode{0};
@@ -537,7 +601,8 @@ class LambSsaBuilder {
   // Registers a disjoint alias domain (1-based ID; distinct IDs are
   // `!noalias`).
   uint8_t AddAliasDomain(std::string name, bool readonly = false,
-                         bool exact_call_group = false);
+                         bool exact_call_group = false,
+                         bool immutable_lifetime = false);
 
   // Appends a function parameter and returns its SSA value in `entry_region`.
   SsaValueId AddParam(SsaParam param);
@@ -554,12 +619,21 @@ class LambSsaBuilder {
                               uint8_t alias_set = 0);
   uint32_t AddConstTableF64(std::string name, std::vector<double> doubles,
                             uint8_t alias_set = 0);
+  // Registers a 16B constant `StringSlice` pointing at `target_table_idx +
+  // byte_offset` (payload length > StringSlice::kInlineLimit).
+  uint32_t AddConstSlice(std::string name, uint32_t target_table_idx,
+                         uint32_t byte_offset, uint32_t len,
+                         std::span<const uint8_t> prefix4,
+                         uint8_t alias_set = 0);
 
   // Registers an internal helper function inside this module.
   uint32_t AddHelper(LambSsaProgram helper);
 
   [[nodiscard]] SsaRegionId CurrentRegion() const noexcept { return cur_reg_; }
   void SetRegion(SsaRegionId r) noexcept { cur_reg_ = r; }
+  void SetInstLocality(SsaValueId id, SsaMemLocality loc) noexcept {
+    if (id < prog_.insts.size()) prog_.insts[id].locality = loc;
+  }
 
   SsaValueId Emit(SsaOp op, SsaType type, std::span<const SsaValueId> ops = {},
                   int64_t imm = 0, uint32_t aux = 0,
@@ -795,26 +869,37 @@ struct LambSsaOptOptions {
   bool enable_lattice_fold{true};
   bool enable_gvn_dce{true};
   bool enable_licm{true};
+  bool enable_unswitch{true};
   bool enable_micro_buffer{true};
   bool enable_amac_lower{true};
   bool enable_error_sink{true};
+  bool allow_stack_scratch{true};  // False on scalar_stage for G5 alloca=0.
+  SsaWorkingSetDispatch working_set{};
 };
 
 struct LambSsaOptStats {
   size_t constants_folded{0};
+  size_t const_cmp_folded{0};
   size_t strength_reduced{0};
   size_t ovf_checks_elided{0};
   size_t gvn_eliminated{0};
   size_t dce_eliminated{0};
   size_t hoisted_licm{0};
+  size_t m13_licm_hoisted{0};
+  size_t dead_regions_removed{0};
+  size_t loop_unswitch{0};
   size_t micro_buffers_inserted{0};
   size_t amac_loops_lowered{0};
   size_t error_barriers_sunk{0};
+  size_t regime_dispatches_inserted{0};
+  uint64_t double_range_proven = 0;
+  SsaWorkingSetRegime resolved_regime{SsaWorkingSetRegime::kFitsL3Serial};
 };
 
 // Runs the orthogonal LambSSA IR-to-IR optimization pipeline in fixed phase
-// order: LatticeFold -> GvnDce -> Licm -> MicroBuffer(A3-3) -> AmacLower(A5-1)
-// -> ErrorSink(A4-5) -> final GvnDce + Verify.
+// order: LatticeFold -> GvnDce -> Licm -> Unswitch/DeadRegion ->
+// MicroBuffer(A3-3) -> AmacLower(A5-1) -> ErrorSink(A4-5) -> final GvnDce +
+// Verify.
 [[nodiscard]] StatusOr<LambSsaOptStats> OptimizeLambSsa(
     LambSsaProgram& prog, const LambSsaOptOptions& opts = {});
 

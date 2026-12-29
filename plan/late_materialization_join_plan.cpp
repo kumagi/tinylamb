@@ -88,11 +88,11 @@ LateMaterializationJoinPlan::LateMaterializationJoinPlan(
       identity_(unique_winner ? LateMaterializationIdentity::kUniqueWinner
                               : LateMaterializationIdentity::kEquiKey),
       unique_winner_(unique_winner),
-      right_row_count_(right_statistics.Rows()),
+      right_row_count_(right_statistics.LiveRows()),
       schema_(ResolveSchema(left_, right_table, std::move(declared_output))),
       stats_(left_->GetStats().ScaleCardinality(estimated_rows.value_or(
-          EstimatedJoinRowCount(JoinKind::kInner, left_->GetStats().Rows(),
-                                right_statistics.Rows())))) {
+          EstimatedJoinRowCount(JoinKind::kInner, left_->EmitRowCount(),
+                                right_statistics.LiveRows())))) {
   const bool keys_aligned =
       left_keys_.size() == right_keys_.size() && !left_keys_.empty();
   CHECK_MSG(keys_aligned,
@@ -115,7 +115,7 @@ LateMaterializationJoinPlan::LateMaterializationJoinPlan(
       rowid_(rowid),
       schema_(ResolveSchema(left_, right_table, std::move(declared_output))),
       stats_(left_->GetStats().ScaleCardinality(
-          estimated_rows.value_or(left_->GetStats().Rows()))) {
+          estimated_rows.value_or(left_->EmitRowCount()))) {
   ValidatePayload(schema_, left_->GetSchema().ColumnCount(), right_projection_,
                   right_table.GetSchema().ColumnCount());
   InitializeProjection(schema_);

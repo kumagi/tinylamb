@@ -429,8 +429,11 @@ TEST_F(SqlEngineExtraTest, SubqueryRegionsUseOneInstructionSpace) {
 
 TEST_F(SqlEngineExtraTest, CommandInputsShareTheCommandInstructionSpace) {
   engine_->SetCapturePipelineExplain(true);
-  auto result = engine_->Prepare(
-      *context_, "INSERT INTO t (k,s,f) SELECT 4, 'c', (SELECT MAX(f) FROM t)");
+  // Wrap the scalar subquery in IFERROR so it remains an un-unnested call=%
+  // edge on op=map even though FROM-less SELECT now lowers via kDummyScan.
+  auto result = engine_->Prepare(*context_,
+                                 "INSERT INTO t (k,s,f) SELECT 4, 'c', "
+                                 "IFERROR((SELECT MAX(f) / 1.0 FROM t), 0.0)");
   ASSERT_TRUE(result.HasValue()) << engine_->LastError();
   auto exec = result.MoveValue();
 
@@ -4728,12 +4731,21 @@ TEST_F(SqlEngineExtraTest,
   RunSql(engine_.get(), &ctx_an, "ANALYZE corr_stale");
   ASSERT_EQ(ctx_an.PreCommit(), Status::kSuccess);
 
-  // Make corr_stale stats stale (10 analyzed -> 500 actual).
+  // Make corr_stale column-value stats stale (10 analyzed -> 500 actual, with
+  // all 490 new rows carrying a = 0 so a = 0 has 492 actual rows vs ~100 est).
   auto ctx_stale = database_->BeginContext();
   RunSql(engine_.get(), &ctx_stale,
-         "INSERT INTO corr_stale SELECT 10 + n, MOD(n, 5) "
+         "INSERT INTO corr_stale SELECT 10 + n, 0 "
          "FROM UNNEST(GENERATE_ARRAY(0, 489)) AS n");
   ASSERT_EQ(ctx_stale.PreCommit(), Status::kSuccess);
+  // Warm in-memory table scan state before measuring pre/post-feedback cost so
+  // the first-read drop in base scan cost does not mask the Projection
+  // increase.
+  {
+    auto ctx_warm = database_->BeginReadOnlyContext();
+    (void)RunSql(engine_.get(), &ctx_warm, "SELECT COUNT(*) FROM corr_stale");
+    ASSERT_EQ(ctx_warm.PreCommit(), Status::kSuccess);
+  }
   engine_->CeFeedback().Clear();
 
   struct ExplainMetrics {
@@ -4819,8 +4831,10 @@ TEST_F(SqlEngineExtraTest,
     return before;
   };
 
-  // 1. Unfiltered stale kScan (10 -> 500).
-  (void)check_feedback("SELECT id FROM corr_stale", 500U, true);
+  // 1. Stale kScan: unfiltered scan uses LiveRows() (exact 500), while a = 0
+  // still uses the stale pre-insert histogram until feedback corrects it.
+  EXPECT_EQ(explain_json(&ctx, "SELECT id FROM corr_stale").est_rows, 500U);
+  (void)check_feedback("SELECT id FROM corr_stale WHERE a = 0", 492U, true);
 
   // 2. Filtered kScan: correlated hit (FORMAT is outside IsSafeForSampleEval,
   // so stats-v8 cannot collapse it to exact 100 before feedback) and correlated
@@ -4887,10 +4901,15 @@ TEST_F(SqlEngineExtraTest,
 
   auto ctx_post = database_->BeginReadOnlyContext();
   const uint64_t hits_post_before = engine_->CeFeedback().HitCount();
+  const uint64_t tmpl_hits_post_before =
+      engine_->CeFeedback().TemplateHitCount();
   const ExplainMetrics scan_post = explain_json(&ctx_post, scan_hit_sql);
+  // Exact observation for corr_a is invalidated by the 1-row INSERT, while the
+  // template selectivity multiplier survives small DML below the 10% threshold.
   EXPECT_EQ(engine_->CeFeedback().HitCount(), hits_post_before);
-  EXPECT_EQ(scan_post.est_rows, scan_hit_before.est_rows);
-  (void)explain_json(&ctx_post, "SELECT id FROM corr_stale");
+  EXPECT_GT(engine_->CeFeedback().TemplateHitCount(), tmpl_hits_post_before);
+  EXPECT_GT(scan_post.est_rows, scan_hit_before.est_rows);
+  (void)explain_json(&ctx_post, "SELECT id FROM corr_stale WHERE a = 0");
   const uint64_t hits_after_stale = engine_->CeFeedback().HitCount();
   EXPECT_GT(hits_after_stale, hits_post_before);
   // Verify all three surviving corr_b build-side entries are genuine 100-row
@@ -4940,8 +4959,6 @@ TEST_F(SqlEngineExtraTest,
            "SELECT DISTINCT v FROM fbx_t",
            "SELECT DISTINCT ON (v) id, v FROM fbx_t ORDER BY v, id",
            "SELECT id FROM fbx_t TABLESAMPLE BERNOULLI (50 PERCENT)",
-           "SELECT COUNT(*) FROM fbx_t",
-           "SELECT v, COUNT(*) FROM fbx_t GROUP BY v",
            "EXPLAIN ANALYZE SELECT id FROM fbx_t WHERE v >= 20",
        }) {
     (void)RunSql(engine_.get(), &ctx1, sql);
@@ -6832,6 +6849,24 @@ TEST_F(SqlEngineExtraTest,
     RunSql(&other, &an_b, "ANALYZE cf_b");
     ASSERT_EQ(an_b.PreCommit(), Status::kSuccess);
   }
+  feedback::FeedbackKey cf_b_k1_key{};
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ro.GetTable("cf_b"));
+    const std::vector<feedback::RelationInstance> cb_inst{
+        {.alias = "cf_b",
+         .physical_table = std::string(tb->GetSchema().Name()),
+         .layout_generation = ro.TableLayoutEpoch(*tb)}};
+    const std::vector<Expression> cb_preds{
+        BinaryExpressionExp(ColumnValueExp("cf_b.k"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})))};
+    const auto k = feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(cascades::LogicalOperator::kScan), cb_inst,
+        cb_preds);
+    ASSERT_TRUE(k.has_value());
+    cf_b_k1_key = *k;
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
   {
     TransactionContext ro = database_->BeginReadOnlyContext();
     EXPECT_EQ(RunSql(engine_.get(), &ro,
@@ -6840,7 +6875,9 @@ TEST_F(SqlEngineExtraTest,
               2U);
     ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
   }
-  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+  // Stale `cf_b WHERE k = 1` entry is evicted by the synced TableStatsEpoch
+  // (while the fresh GROUP BY query records its own kAggregation observation).
+  EXPECT_FALSE(engine_->CeFeedback().Peek(cf_b_k1_key).has_value());
 }
 
 TEST_F(SqlEngineExtraTest,
@@ -11224,12 +11261,12 @@ TEST_F(SqlEngineExtraTest, NonLogicalSelectSharesAndPersistsCeFeedback) {
       RunSql(&s1, &ctx, "INSERT INTO nlc_u VALUES (1, 100), (2, 200)");
       ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 
-      // JOIN ... USING bypasses OptimizeLogical and runs ExecuteSelectImpl.
+      // SELECT AS STRUCT bypasses OptimizeLogical and runs ExecuteSelectImpl.
       auto ro = db->BeginReadOnlyContext();
       const auto r1 =
           RunSql(&s1, &ro,
-                 "SELECT nlc_t.id, k, nlc_t.v, nlc_u.w FROM nlc_t JOIN nlc_u "
-                 "USING (k) WHERE nlc_t.v >= 20");
+                 "SELECT AS STRUCT nlc_t.id, nlc_t.k, nlc_t.v, nlc_u.w FROM "
+                 "nlc_t JOIN nlc_u ON nlc_t.k = nlc_u.k WHERE nlc_t.v >= 20");
       ASSERT_EQ(r1.size(), 3U);
       EXPECT_GE(s1.CeFeedback().Size(), 1U);
       ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
@@ -12157,6 +12194,1114 @@ TEST_F(SqlEngineExtraTest,
     ASSERT_SUCCESS(ro.PreCommit());
   }
   EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_idx);
+}
+
+TEST_F(SqlEngineExtraTest,
+       PlanCacheReplayRecordsIntermediateCeFeedbackAndSharesConcurrently) {
+  const std::string path = "sql_pc_interm_cefb_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const ScopeExit cleanup_db([&] {
+    PreparedPlanCache::Instance().Clear();
+    db->DeleteAll();
+  });
+  db->SetAutoAnalyzeEnabled(false);
+
+  {
+    SqlEngine init(*db);
+    auto ctx = db->BeginContext();
+    RunSql(&init, &ctx,
+           "CREATE TABLE pcr_a (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(&init, &ctx,
+           "CREATE TABLE pcr_b (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(&init, &ctx,
+           "CREATE TABLE pcr_c (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    const std::string fill_rows =
+        "SELECT n, MOD(n, 20), MOD(n, 20) "
+        "FROM UNNEST(GENERATE_ARRAY(0, 199)) AS n";
+    RunSql(&init, &ctx, "INSERT INTO pcr_a " + fill_rows);
+    RunSql(&init, &ctx, "INSERT INTO pcr_b " + fill_rows);
+    RunSql(&init, &ctx, "INSERT INTO pcr_c " + fill_rows);
+    RunSql(&init, &ctx, "ANALYZE pcr_a");
+    RunSql(&init, &ctx, "ANALYZE pcr_b");
+    RunSql(&init, &ctx, "ANALYZE pcr_c");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  uint64_t ep_a = 1;
+  uint64_t ep_b = 1;
+  uint64_t ep_c = 1;
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ro.GetTable("pcr_a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ro.GetTable("pcr_b"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ro.GetTable("pcr_c"));
+    ep_a = ro.TableLayoutEpoch(*ta);
+    ep_b = ro.TableLayoutEpoch(*tb);
+    ep_c = ro.TableLayoutEpoch(*tc);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  const auto make_inst = [](const std::string& alias, const std::string& tbl,
+                            uint64_t ep) {
+    return feedback::RelationInstance{
+        .alias = alias, .physical_table = tbl, .layout_generation = ep};
+  };
+  const auto eq_c = [](const std::string& col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  const auto eq_cc = [](const std::string& l, const std::string& r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  const auto build_join_key = [](std::vector<feedback::RelationInstance> insts,
+                                 std::vector<Expression> preds) {
+    return feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(cascades::LogicalOperator::kJoin), insts, preds);
+  };
+  const auto make_join_key = [&](int64_t val, bool ab) {
+    if (ab) {
+      return build_join_key(
+          {make_inst("a", "pcr_a", ep_a), make_inst("b", "pcr_b", ep_b)},
+          {eq_c("a.k", val), eq_c("a.m", val), eq_c("b.k", val),
+           eq_c("b.m", val), eq_cc("a.id", "b.id")});
+    }
+    return build_join_key(
+        {make_inst("b", "pcr_b", ep_b), make_inst("c", "pcr_c", ep_c)},
+        {eq_c("b.k", val), eq_c("b.m", val), eq_c("c.k", val),
+         eq_cc("b.id", "c.id")});
+  };
+  const auto ab_key_7 = make_join_key(7, true);
+  const auto bc_key_7 = make_join_key(7, false);
+  const auto abc_key_7 = build_join_key(
+      {make_inst("a", "pcr_a", ep_a), make_inst("b", "pcr_b", ep_b),
+       make_inst("c", "pcr_c", ep_c)},
+      {eq_c("a.k", 7), eq_c("a.m", 7), eq_c("b.k", 7), eq_c("b.m", 7),
+       eq_c("c.k", 7), eq_cc("a.id", "b.id"), eq_cc("b.id", "c.id"),
+       eq_cc("a.id", "c.id")});
+  ASSERT_TRUE(ab_key_7.has_value());
+  ASSERT_TRUE(bc_key_7.has_value());
+  ASSERT_TRUE(abc_key_7.has_value());
+
+  const std::string join_sql =
+      "SELECT a.id FROM pcr_a a JOIN pcr_b b ON a.id = b.id "
+      "JOIN pcr_c c ON b.id = c.id "
+      "WHERE a.k = 7 AND a.m = 7 AND b.k = 7 AND b.m = 7 AND c.k = 7";
+  const std::string agg_join_sql =
+      "SELECT COUNT(*) FROM pcr_a a JOIN pcr_b b ON a.id = b.id "
+      "JOIN pcr_c c ON b.id = c.id "
+      "WHERE a.k = 7 AND a.m = 7 AND b.k = 7 AND b.m = 7 AND c.k = 7";
+  const std::string limit_join_sql = join_sql + " LIMIT 3";
+
+  PreparedPlanSessionCache primary_session;
+  ScopedPreparedPlanSession primary_scope(&primary_session);
+  SqlEngine s1(*db);
+
+  // Warm the 3-way join plan, then wipe feedback so only replay can populate.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, join_sql).size(), 10U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, join_sql).size(), 10U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), replays_before);
+  const auto root_obs = s1.CeFeedback().Peek(*abc_key_7);
+  ASSERT_TRUE(root_obs.has_value());
+  EXPECT_DOUBLE_EQ(root_obs->observed_rows, 10.0);
+  const auto ab_obs = s1.CeFeedback().Peek(*ab_key_7);
+  const auto bc_obs = s1.CeFeedback().Peek(*bc_key_7);
+  EXPECT_TRUE(ab_obs.has_value() || bc_obs.has_value());
+  if (ab_obs.has_value()) EXPECT_DOUBLE_EQ(ab_obs->observed_rows, 10.0);
+  if (bc_obs.has_value()) EXPECT_DOUBLE_EQ(bc_obs->observed_rows, 10.0);
+
+  // Grouped/aggregate replay without a root feedback spec still records
+  // intermediate join observations.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    const auto rows = RunSql(&s1, &ro, agg_join_sql);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{10}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+  const uint64_t agg_replays_before = PlanCacheStats().replays.load();
+  {
+    auto ro = db->BeginReadOnlyContext();
+    const auto rows = RunSql(&s1, &ro, agg_join_sql);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{10}));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), agg_replays_before);
+  EXPECT_GE(s1.CeFeedback().Size(), 1U);
+  const auto agg_ab = s1.CeFeedback().Peek(*ab_key_7);
+  const auto agg_bc = s1.CeFeedback().Peek(*bc_key_7);
+  if (agg_ab.has_value()) EXPECT_DOUBLE_EQ(agg_ab->observed_rows, 10.0);
+  if (agg_bc.has_value()) EXPECT_DOUBLE_EQ(agg_bc->observed_rows, 10.0);
+
+  // Early-stop (partial) and LIMIT replays must not record feedback.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, limit_join_sql).size(), 3U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  s1.CeFeedback().Clear();
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, limit_join_sql).size(), 3U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().Size(), 0U);
+  {
+    auto ro = db->BeginReadOnlyContext();
+    auto exec_or = s1.Prepare(ro, join_sql);
+    ASSERT_TRUE(exec_or.HasValue());
+    DataChunk chunk;
+    (void)exec_or.Value()->NextBatch(&chunk, 1);
+    exec_or.Value().reset();
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().Size(), 0U);
+
+  // Concurrent cross-thread replay of the globally shared CompiledPlan must be
+  // race-free and record accurate intermediate feedback in each session.
+  db->ClearSharedCeFeedback();
+  const uint64_t conc_replays_before = PlanCacheStats().replays.load();
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  workers.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&] {
+      PreparedPlanSessionCache session;
+      ScopedPreparedPlanSession scope(&session);
+      SqlEngine eng(*db);
+      eng.CeFeedback().Clear();
+      for (int iter = 0; iter < 6; ++iter) {
+        auto ro = db->BeginReadOnlyContext();
+        const auto rows = RunSql(&eng, &ro, join_sql);
+        if (rows.size() != 10U || ro.PreCommit() != Status::kSuccess) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+      }
+      const auto r_obs = eng.CeFeedback().Peek(*abc_key_7);
+      const auto i_ab = eng.CeFeedback().Peek(*ab_key_7);
+      const auto i_bc = eng.CeFeedback().Peek(*bc_key_7);
+      if (!r_obs.has_value() || r_obs->observed_rows != 10.0 ||
+          (!i_ab.has_value() && !i_bc.has_value()) ||
+          (i_ab.has_value() && i_ab->observed_rows != 10.0) ||
+          (i_bc.has_value() && i_bc->observed_rows != 10.0)) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (std::thread& w : workers) {
+    w.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+  EXPECT_GT(PlanCacheStats().replays.load(), conc_replays_before);
+}
+
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackTemplateSurvivesSmallDmlAndEvictsOnDriftTruncateAnalyze) {
+  // 1. Direct CeFeedbackCache drift-threshold & cleanup contract.
+  {
+    feedback::CeFeedbackCache cache(/*max_entries=*/2);
+    const std::vector<std::string> tbl_t{"t"};
+    const std::vector<std::string> tbl_u{"u"};
+    const std::vector<std::string> tbl_v{"v"};
+    const feedback::FeedbackKey exact_t{1, 10};
+    const feedback::FeedbackKey tmpl_t{2, 0};
+    const feedback::FeedbackKey tmpl_u{3, 0};
+    const feedback::FeedbackKey tmpl_v{4, 0};
+
+    cache.Record(exact_t, 5.0, 50.0, feedback::ObservationKind::kComplete,
+                 tbl_t);
+    cache.RecordTemplate(tmpl_t, 5.0, 50.0,
+                         feedback::ObservationKind::kComplete, tbl_t);
+    cache.RecordTableDml("t", 1, 1000);
+    EXPECT_EQ(cache.Size(), 0U);
+    EXPECT_EQ(cache.TemplateSize(), 1U);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 1U);
+
+    cache.RecordTableDml("t", 98, 1000);
+    EXPECT_EQ(cache.TemplateSize(), 1U);
+    cache.RecordTableDml("t", 1, 1000);
+    EXPECT_EQ(cache.TemplateSize(), 0U);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 0U);
+
+    // LRU eviction of the last template entry referencing a table prunes its
+    // tracked DML delta.
+    cache.RecordTemplate(tmpl_t, 5.0, 50.0,
+                         feedback::ObservationKind::kComplete, tbl_t);
+    cache.RecordTableDml("t", 5, 1000);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 1U);
+    cache.RecordTemplate(tmpl_u, 5.0, 50.0,
+                         feedback::ObservationKind::kComplete, tbl_u);
+    cache.RecordTemplate(tmpl_v, 5.0, 50.0,
+                         feedback::ObservationKind::kComplete, tbl_v);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 0U);
+
+    // Clear and SyncTableStatsEpoch clean up deltas.
+    cache.RecordTableDml("u", 5, 1000);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 1U);
+    (void)cache.SyncTableStatsEpoch("u", 1);
+    (void)cache.SyncTableStatsEpoch("u", 2);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 0U);
+    EXPECT_EQ(cache.TemplateSize(), 1U);
+
+    cache.RecordTableDml("v", 5, 1000);
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 1U);
+    cache.Clear();
+    EXPECT_EQ(cache.TrackedDmlDeltaCount(), 0U);
+  }
+
+  // 2. End-to-end HTAP behavior across 1-row DML, >= 10% drift, cross-session
+  //    drift sync, TRUNCATE on a small table, and ANALYZE.
+  const std::string path = "sql_cefb_htap_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const ScopeExit cleanup_db([&] {
+    PreparedPlanCache::Instance().Clear();
+    db->DeleteAll();
+  });
+  db->SetAutoAnalyzeEnabled(false);
+
+  {
+    SqlEngine init(*db);
+    auto ctx = db->BeginContext();
+    RunSql(&init, &ctx,
+           "CREATE TABLE htap_t (id INT64 NOT NULL, a INT64 NOT NULL, "
+           "b INT64 NOT NULL)");
+    RunSql(&init, &ctx,
+           "INSERT INTO htap_t SELECT n, MOD(n, 50), MOD(n, 50) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 999)) AS n");
+    RunSql(&init, &ctx,
+           "CREATE TABLE htap_small (id INT64 NOT NULL, a INT64 NOT NULL, "
+           "b INT64 NOT NULL)");
+    RunSql(&init, &ctx,
+           "INSERT INTO htap_small SELECT n, MOD(n, 5), MOD(n, 5) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 9)) AS n");
+    RunSql(&init, &ctx, "ANALYZE htap_t");
+    RunSql(&init, &ctx, "ANALYZE htap_small");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  SqlEngine s1(*db);
+  s1.CeFeedback().Clear();
+  db->ClearSharedCeFeedback();
+
+  const std::string q7 =
+      "SELECT id FROM htap_t WHERE a = 7 AND FORMAT('%d', b) = '7'";
+  const std::string q8 =
+      "SELECT id FROM htap_t WHERE a = 8 AND FORMAT('%d', b) = '8'";
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, q7).size(), 20U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().Size(), 1U);
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  ASSERT_GE(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+
+  // 1-row INSERT clears exact entry but keeps template alive (and usable after
+  // TableLayoutEpoch advances) in both s1 and newly opened s2.
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "INSERT INTO htap_t VALUES (10000, 1, 1)");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().Size(), 0U);
+  EXPECT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().exact_entries.empty());
+  EXPECT_GE(db->ExportSharedCeFeedback().template_entries.size(), 1U);
+
+  {
+    auto ro = db->BeginReadOnlyContext();
+    const uint64_t tmpl_before = s1.CeFeedback().TemplateHitCount();
+    (void)RunSql(&s1, &ro, "EXPLAIN " + q8);
+    EXPECT_GT(s1.CeFeedback().TemplateHitCount(), tmpl_before);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  SqlEngine s2(*db);
+  EXPECT_GE(s2.CeFeedback().TemplateSize(), 1U);
+
+  // >= 10% cumulative DML (99 more rows -> 100 / 1000) evicts template in s1,
+  // shared DB cache, and s2 (on next sync).
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w,
+           "INSERT INTO htap_t SELECT 20000 + n, MOD(n, 50), MOD(n, 50) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 98)) AS n");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  {
+    auto ro = db->BeginReadOnlyContext();
+    (void)RunSql(&s2, &ro, "EXPLAIN " + q8);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(s2.CeFeedback().TemplateSize(), 0U);
+
+  // TRUNCATE TABLE on a small (10-row < 64) table evicts template immediately.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    (void)RunSql(&s1, &ro,
+                 "SELECT id FROM htap_small "
+                 "WHERE a = 1 AND FORMAT('%d', b) = '1'");
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "TRUNCATE TABLE htap_small");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+
+  // ANALYZE evicts template immediately.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    (void)RunSql(&s1, &ro, q7);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "ANALYZE htap_t");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+}
+
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackTemplateReloadMergeDriftAndZeroRowTruncate) {
+  const std::string path = "sql_cefb_r2p0_" + RandomString(12);
+  const ScopeExit cleanup_cache([] { PreparedPlanCache::Instance().Clear(); });
+  const std::string q7 =
+      "SELECT id FROM htap_t WHERE a = 7 AND FORMAT('%d', b) = '7'";
+  const std::string q8 =
+      "SELECT id FROM htap_t WHERE a = 8 AND FORMAT('%d', b) = '8'";
+  auto has_table_entry = [](const Database::SharedCeFeedbackSnapshot& snap,
+                            std::string_view tbl) {
+    return std::ranges::any_of(snap.template_entries, [&](const auto& e) {
+      return std::ranges::find(e.tables, tbl) != e.tables.end();
+    });
+  };
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    db->SetAutoAnalyzeEnabled(false);
+    page_id_t empty_pid = 0;
+    {
+      SqlEngine init(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&init, &ctx,
+             "CREATE TABLE htap_t (id INT64 NOT NULL, a INT64 NOT NULL, "
+             "b INT64 NOT NULL)");
+      RunSql(&init, &ctx,
+             "INSERT INTO htap_t SELECT n, MOD(n, 50), MOD(n, 50) "
+             "FROM UNNEST(GENERATE_ARRAY(0, 999)) AS n");
+      RunSql(&init, &ctx,
+             "CREATE TABLE empty_t (id INT64 NOT NULL, a INT64 NOT NULL, "
+             "b INT64 NOT NULL)");
+      ASSIGN_OR_ASSERT_FAIL(Table, et, db->GetTable(ctx, "empty_t"));
+      empty_pid = et.FirstPageId();
+      RunSql(&init, &ctx, "ANALYZE htap_t");
+      RunSql(&init, &ctx, "ANALYZE empty_t");
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Cumulative 1-row DMLs without a shared LRU entry still evict s1 on sync.
+    {
+      SqlEngine s1(*db);
+      SqlEngine s2(*db);
+      s1.CeFeedback().Clear();
+      s2.CeFeedback().Clear();
+      db->ClearSharedCeFeedback();
+      {
+        auto ro = db->BeginReadOnlyContext();
+        ASSERT_EQ(RunSql(&s1, &ro, q7).size(), 20U);
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+      ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+      db->ClearSharedCeFeedback();
+      for (int i = 0; i < 100; ++i) {
+        auto w = db->BeginContext();
+        RunSql(&s2, &w,
+               "INSERT INTO htap_t VALUES (" + std::to_string(30000 + i) +
+                   ", 1, 1)");
+        ASSERT_SUCCESS(w.PreCommit());
+      }
+      {
+        auto ro = db->BeginReadOnlyContext();
+        (void)RunSql(&s1, &ro, "EXPLAIN " + q8);
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+      EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+    }
+
+    // 1-row DML + cross-session merge drops exact and preserves template.
+    {
+      SqlEngine init(*db);
+      auto ctx = db->BeginContext();
+      RunSql(&init, &ctx, "ANALYZE htap_t");
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_EQ(db->TableAnalyzedRows("htap_t"), 1100U);
+
+    {
+      SqlEngine sa(*db);
+      SqlEngine sb(*db);
+      sa.CeFeedback().Clear();
+      sb.CeFeedback().Clear();
+      db->ClearSharedCeFeedback();
+      {
+        auto ro = db->BeginReadOnlyContext();
+        ASSERT_EQ(RunSql(&sa, &ro, q7).size(), 20U);
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+      ASSERT_GE(sa.CeFeedback().Size(), 1U);
+      ASSERT_GE(sa.CeFeedback().TemplateSize(), 1U);
+      db->ClearSharedCeFeedback();
+
+      {
+        auto w = db->BeginContext();
+        RunSql(&sb, &w, "INSERT INTO htap_t VALUES (40000, 1, 1)");
+        ASSERT_SUCCESS(w.PreCommit());
+      }
+      sa.FlushCeFeedbackToDatabase();
+      const auto merged = db->ExportSharedCeFeedback();
+      EXPECT_TRUE(merged.exact_entries.empty());
+      EXPECT_TRUE(has_table_entry(merged, "htap_t"));
+    }
+
+    // 0-row TRUNCATE bumps drift_epoch without changing layout_epoch and blocks
+    // stale-session template resurrection.
+    {
+      SqlEngine st1(*db);
+      SqlEngine st2(*db);
+      st1.CeFeedback().Clear();
+      st2.CeFeedback().Clear();
+      {
+        auto ro = db->BeginReadOnlyContext();
+        ASSERT_TRUE(
+            RunSql(&st1, &ro,
+                   "SELECT id FROM empty_t WHERE a = 1 AND FORMAT('%d', b) = "
+                   "'1'")
+                .empty());
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+      ASSERT_GE(st1.CeFeedback().TemplateSize(), 1U);
+      const uint64_t layout_before = db->TableLayoutEpoch(empty_pid);
+      const uint64_t drift_before = db->TableCeFeedbackDriftEpoch("empty_t");
+      {
+        auto w = db->BeginContext();
+        RunSql(&st2, &w, "TRUNCATE TABLE empty_t");
+        ASSERT_SUCCESS(w.PreCommit());
+      }
+      EXPECT_EQ(db->TableLayoutEpoch(empty_pid), layout_before);
+      EXPECT_GT(db->TableCeFeedbackDriftEpoch("empty_t"), drift_before);
+      st1.FlushCeFeedbackToDatabase();
+      EXPECT_FALSE(has_table_entry(db->ExportSharedCeFeedback(), "empty_t"));
+    }
+  }
+
+  // Reopen after the single-row INSERT keeps htap_t's template and tracks the
+  // remaining 109 mutations toward threshold 110 (1100 / 10).
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2, Database::Create(path));
+  const ScopeExit cleanup_db2([&] { db2->DeleteAll(); });
+  db2->SetAutoAnalyzeEnabled(false);
+  const auto reopened_snap = db2->ExportSharedCeFeedback();
+  EXPECT_TRUE(reopened_snap.exact_entries.empty());
+  EXPECT_TRUE(has_table_entry(reopened_snap, "htap_t"));
+  EXPECT_FALSE(has_table_entry(reopened_snap, "empty_t"));
+
+  SqlEngine sr(*db2);
+  EXPECT_GE(sr.CeFeedback().TemplateSize(), 1U);
+  {
+    auto w = db2->BeginContext();
+    RunSql(&sr, &w,
+           "INSERT INTO htap_t SELECT 50000 + n, MOD(n, 50), MOD(n, 50) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 107)) AS n");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_TRUE(has_table_entry(db2->ExportSharedCeFeedback(), "htap_t"));
+  {
+    auto w = db2->BeginContext();
+    RunSql(&sr, &w, "INSERT INTO htap_t VALUES (60000, 1, 1)");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_FALSE(has_table_entry(db2->ExportSharedCeFeedback(), "htap_t"));
+}
+
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackInvalidatesOnCachedMixedCaseTruncateAndMergeDelete) {
+  const std::string path = "sql_cefb_r2p1_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const ScopeExit cleanup([&] {
+    PreparedPlanCache::Instance().Clear();
+    db->DeleteAll();
+  });
+  db->SetAutoAnalyzeEnabled(false);
+
+  SqlEngine s1(*db);
+  {
+    auto ctx = db->BeginContext();
+    RunSql(&s1, &ctx,
+           "CREATE TABLE htap_small (id INT64 NOT NULL, a INT64 NOT NULL, "
+           "b INT64 NOT NULL)");
+    RunSql(&s1, &ctx,
+           "INSERT INTO htap_small SELECT n, MOD(n, 5), MOD(n, 5) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 9)) AS n");
+    RunSql(&s1, &ctx,
+           "CREATE TABLE src_ids (id INT64 NOT NULL, a INT64 NOT NULL, "
+           "b INT64 NOT NULL)");
+    RunSql(&s1, &ctx,
+           "INSERT INTO src_ids SELECT n, MOD(n, 5), MOD(n, 5) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 9)) AS n");
+    RunSql(&s1, &ctx, "ANALYZE htap_small");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string probe =
+      "SELECT id FROM htap_small WHERE a = 1 AND FORMAT('%d', b) = '1'";
+
+  // Warm the compiled plan cache with a mixed-case TRUNCATE TABLE and a
+  // parameterized mixed-case unconditional DELETE (both wrap FullScanPlan in
+  // RelationRenamePlan). Note literal-free TRUNCATE is stored in the thread
+  // cache without immutable_exact_read, while the templatable unconditional
+  // DELETE replays directly through ServeFromPlanCache's Kind::kDelete branch.
+  const std::string uncond_del_sql =
+      "DELETE FROM HTAP_SMALL WHERE id IS NOT NULL OR id = 1";
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "TRUNCATE TABLE HTAP_SMALL");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, uncond_del_sql);
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  const auto uncond_cached =
+      FindThreadCompiledPlan(ExtractSqlTemplate(uncond_del_sql).fingerprint,
+                             db.get(), db->SchemaEpoch());
+  ASSERT_NE(uncond_cached, nullptr);
+  ASSERT_EQ(uncond_cached->kind, CompiledPlan::Kind::kDelete);
+  ASSERT_NE(uncond_cached->plan, nullptr);
+  EXPECT_EQ(uncond_cached->plan->NodeKind(), PlanKind::kRelationRename);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "INSERT INTO htap_small VALUES (0, 1, 1), (1, 1, 1)");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  // Warm conditional mixed-case DELETE as well.
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "DELETE FROM HTAP_SMALL WHERE id = 999");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, probe).size(), 2U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  ASSERT_FALSE(db->ExportSharedCeFeedback().template_entries.empty());
+
+  // Cached conditional DELETE must keep templates alive.
+  const uint64_t cond_replays_before = PlanCacheStats().replays.load();
+  const uint64_t cond_drift_before =
+      db->TableCeFeedbackDriftEpoch("htap_small");
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "DELETE FROM HTAP_SMALL WHERE id = 999");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), cond_replays_before);
+  EXPECT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  EXPECT_EQ(db->TableCeFeedbackDriftEpoch("htap_small"), cond_drift_before);
+
+  // Cached mixed-case unconditional DELETE (deleting 2 < analyzed_rows=10 < 64)
+  // must unwrap RelationRenamePlan, wipe templates, and bump drift_epoch.
+  const uint64_t uncond_replays_before = PlanCacheStats().replays.load();
+  const uint64_t uncond_drift_before =
+      db->TableCeFeedbackDriftEpoch("htap_small");
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, uncond_del_sql);
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_GT(PlanCacheStats().replays.load(), uncond_replays_before);
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  EXPECT_GT(db->TableCeFeedbackDriftEpoch("htap_small"), uncond_drift_before);
+
+  // Repeated mixed-case TRUNCATE TABLE (even on 0 rows) also wipes templates
+  // and bumps drift_epoch; verify its cached entry also wraps kRelationRename.
+  const auto trunc_cached = FindThreadCompiledPlan(
+      ExtractSqlTemplate("TRUNCATE TABLE HTAP_SMALL").fingerprint, db.get(),
+      db->SchemaEpoch());
+  ASSERT_NE(trunc_cached, nullptr);
+  ASSERT_EQ(trunc_cached->kind, CompiledPlan::Kind::kDelete);
+  ASSERT_NE(trunc_cached->plan, nullptr);
+  EXPECT_EQ(trunc_cached->plan->NodeKind(), PlanKind::kRelationRename);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "INSERT INTO htap_small VALUES (0, 1, 1)");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, probe).size(), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  const uint64_t trunc_drift_before =
+      db->TableCeFeedbackDriftEpoch("htap_small");
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w, "TRUNCATE TABLE HTAP_SMALL");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  EXPECT_GT(db->TableCeFeedbackDriftEpoch("htap_small"), trunc_drift_before);
+
+  // MERGE without DELETE does not mark deleted mutations; MERGE with DELETE
+  // passes is_delete=true so deleting all 10 analyzed rows evicts templates.
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w,
+           "INSERT INTO htap_small SELECT n, MOD(n, 5), MOD(n, 5) "
+           "FROM UNNEST(GENERATE_ARRAY(0, 9)) AS n");
+    RunSql(&s1, &w, "ANALYZE htap_small");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(RunSql(&s1, &ro, probe).size(), 2U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  ASSERT_GE(s1.CeFeedback().TemplateSize(), 1U);
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w,
+           "MERGE INTO htap_small t "
+           "USING (SELECT 0 AS id, 1 AS a, 1 AS b) s ON t.id = s.id "
+           "WHEN MATCHED THEN UPDATE SET a = s.a");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(
+      db->TablePendingMutationCounts("htap_small").committed_deleted_mutations,
+      0U);
+  EXPECT_GE(s1.CeFeedback().TemplateSize(), 1U);
+
+  const uint64_t merge_drift_before =
+      db->TableCeFeedbackDriftEpoch("htap_small");
+  {
+    auto w = db->BeginContext();
+    RunSql(&s1, &w,
+           "MERGE INTO htap_small t USING src_ids s ON t.id = s.id "
+           "WHEN MATCHED THEN DELETE");
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  EXPECT_EQ(
+      db->TablePendingMutationCounts("htap_small").committed_deleted_mutations,
+      10U);
+  EXPECT_EQ(s1.CeFeedback().TemplateSize(), 0U);
+  EXPECT_TRUE(db->ExportSharedCeFeedback().template_entries.empty());
+  EXPECT_GT(db->TableCeFeedbackDriftEpoch("htap_small"), merge_drift_before);
+}
+
+TEST_F(SqlEngineExtraTest,
+       CeFeedbackCoversGroupByOuterSemiAntiJoinsPlanCacheAndDmlDrift) {
+  const std::string path = "sql_cefb_ext_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const ScopeExit cleanup_db([&] {
+    PreparedPlanCache::Instance().Clear();
+    db->DeleteAll();
+  });
+  db->SetAutoAnalyzeEnabled(false);
+
+  {
+    SqlEngine init(*db);
+    auto ctx = db->BeginContext();
+    RunSql(&init, &ctx,
+           "CREATE TABLE ce_a (id INT64 NOT NULL, g1 INT64 NOT NULL, "
+           "g2 INT64 NOT NULL, f INT64 NOT NULL, nk INT64)");
+    RunSql(&init, &ctx,
+           "CREATE TABLE ce_b (id INT64 NOT NULL, m INT64 NOT NULL, nk INT64)");
+    RunSql(&init, &ctx, "CREATE TABLE ce_c (id INT64 NOT NULL)");
+    // ce_a: 100 rows; g1 has 5 distinct values, g2 has 25 distinct values;
+    // ids 0..99; nk = id (non-null).
+    RunSql(&init, &ctx,
+           "INSERT INTO ce_a "
+           "SELECT n, MOD(n, 5), MOD(n, 25), MOD(n, 4), n "
+           "FROM UNNEST(GENERATE_ARRAY(0, 99)) AS n");
+    // ce_b: 40 rows; ids 0..39 (with 2 rows each for 0..9, 1 for 10..29);
+    // nk is id for 0..9, NULL for 10 (to trigger kNullAwareAnti on NOT IN).
+    RunSql(
+        &init, &ctx,
+        "INSERT INTO ce_b "
+        "SELECT MOD(n, 30), MOD(n, 4), CASE WHEN n = 39 THEN NULL ELSE n END "
+        "FROM UNNEST(GENERATE_ARRAY(0, 39)) AS n");
+    RunSql(&init, &ctx, "INSERT INTO ce_c VALUES (1), (2), (3)");
+    RunSql(&init, &ctx, "ANALYZE ce_a");
+    RunSql(&init, &ctx, "ANALYZE ce_b");
+    RunSql(&init, &ctx, "ANALYZE ce_c");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto read_epochs = [&]() -> std::pair<uint64_t, uint64_t> {
+    auto ro = db->BeginReadOnlyContext();
+    auto ta = ro.GetTable("ce_a");
+    auto tb = ro.GetTable("ce_b");
+    EXPECT_TRUE(ta.HasValue() && tb.HasValue());
+    const uint64_t ea = ro.TableLayoutEpoch(*ta.Value());
+    const uint64_t eb = ro.TableLayoutEpoch(*tb.Value());
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+    return {ea, eb};
+  };
+  const auto [ep_a, ep_b] = read_epochs();
+  const feedback::RelationInstance ia{
+      .alias = "a", .physical_table = "ce_a", .layout_generation = ep_a};
+  const feedback::RelationInstance ib{
+      .alias = "b", .physical_table = "ce_b", .layout_generation = ep_b};
+  const auto spj_a = feedback::FeedbackNode::Spj({ia}, {});
+  const auto spj_b = feedback::FeedbackNode::Spj({ib}, {});
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp("a.id"), BinaryOperation::kEquals, ColumnValueExp("b.id"));
+  const Expression eq_nk = BinaryExpressionExp(
+      ColumnValueExp("a.nk"), BinaryOperation::kEquals, ColumnValueExp("b.nk"));
+  const auto eq_int = [](const std::string& col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+
+  PreparedPlanSessionCache session_cache;
+  ScopedPreparedPlanSession session_scope(&session_cache);
+  SqlEngine eng(*db);
+  eng.CeFeedback().Clear();
+
+  const auto k_agg_g1 = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.g1")}));
+  const auto k_agg_g2 = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {ColumnValueExp("a.g2")}));
+  const auto k_agg_g1_g2 = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          spj_a, {ColumnValueExp("a.g1"), ColumnValueExp("a.g2")}));
+  const auto k_agg_empty = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(spj_a, {}));
+  const auto k_left_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_left_ba = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_b, spj_a,
+                                          {eq_ab}));
+  const auto k_full_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kFullOuter, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_semi_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kSemi, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_anti_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kAnti, spj_a, spj_b,
+                                          {eq_ab}));
+  const auto k_naa_ab = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::KindedJoin(JoinKind::kNullAwareAnti, spj_a,
+                                          spj_b, {eq_nk}));
+  const auto k_agg_over_left = feedback::BuildCanonicalFeedbackTreeKey(
+      *feedback::FeedbackNode::Aggregation(
+          feedback::FeedbackNode::KindedJoin(JoinKind::kLeftOuter, spj_a, spj_b,
+                                             {eq_ab}),
+          {ColumnValueExp("a.g1")}));
+  ASSERT_TRUE(k_agg_g1 && k_agg_g2 && k_agg_g1_g2 && k_agg_empty && k_left_ab &&
+              k_left_ba && k_full_ab && k_semi_ab && k_anti_ab && k_naa_ab &&
+              k_agg_over_left);
+
+  // 1. GROUP BY g1 vs g2 non-collision, reversed key order, empty grouping,
+  //    and LIMIT truncation exclusion.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSERT_EQ(
+        RunSql(&eng, &ro, "SELECT g1, COUNT(*) FROM ce_a GROUP BY g1 LIMIT 2")
+            .size(),
+        2U);
+    EXPECT_FALSE(eng.CeFeedback().Peek(*k_agg_g1).has_value());
+
+    ASSERT_EQ(
+        RunSql(&eng, &ro, "SELECT g1, COUNT(*) FROM ce_a GROUP BY g1").size(),
+        5U);
+    const auto obs_g1 = eng.CeFeedback().Peek(*k_agg_g1);
+    ASSERT_TRUE(obs_g1.has_value());
+    EXPECT_DOUBLE_EQ(obs_g1->observed_rows, 5.0);
+    EXPECT_FALSE(eng.CeFeedback().Peek(*k_agg_g2).has_value());
+
+    ASSERT_EQ(
+        RunSql(&eng, &ro, "SELECT g2, COUNT(*) FROM ce_a GROUP BY g2").size(),
+        25U);
+    const auto obs_g2 = eng.CeFeedback().Peek(*k_agg_g2);
+    ASSERT_TRUE(obs_g2.has_value());
+    EXPECT_DOUBLE_EQ(obs_g2->observed_rows, 25.0);
+    EXPECT_DOUBLE_EQ(eng.CeFeedback().Peek(*k_agg_g1)->observed_rows, 5.0);
+
+    ASSERT_EQ(
+        RunSql(&eng, &ro, "SELECT g2, g1, COUNT(*) FROM ce_a GROUP BY g2, g1")
+            .size(),
+        25U);
+    const auto obs_g12 = eng.CeFeedback().Peek(*k_agg_g1_g2);
+    ASSERT_TRUE(obs_g12.has_value());
+    EXPECT_DOUBLE_EQ(obs_g12->observed_rows, 25.0);
+
+    ASSERT_EQ(RunSql(&eng, &ro, "SELECT COUNT(*) FROM ce_a").size(), 1U);
+    const auto obs_empty = eng.CeFeedback().Peek(*k_agg_empty);
+    ASSERT_TRUE(obs_empty.has_value());
+    EXPECT_DOUBLE_EQ(obs_empty->observed_rows, 1.0);
+
+    // Optimizer EXPLAIN hits the recorded GROUP BY feedback entry.
+    const uint64_t hits_before = eng.CeFeedback().HitCount();
+    (void)RunSql(&eng, &ro,
+                 "EXPLAIN SELECT x.g1, COUNT(*) FROM ce_a x GROUP BY x.g1");
+    EXPECT_GT(eng.CeFeedback().HitCount(), hits_before);
+
+    // DISTINCT-only (no aggregate) stays excluded.
+    eng.CeFeedback().Clear();
+    ASSERT_EQ(RunSql(&eng, &ro, "SELECT g1 FROM ce_a GROUP BY g1").size(), 5U);
+    EXPECT_EQ(eng.CeFeedback().Size(), 0U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // 2. LEFT, RIGHT, FULL, SEMI, ANTI, NULL-AWARE ANTI joins & GROUP BY over
+  //    LEFT JOIN; verify non-symmetry and PlanCache replay recording.
+  eng.CeFeedback().Clear();
+  {
+    auto ro = db->BeginReadOnlyContext();
+    // LIMIT-truncated LEFT JOIN must not record.
+    ASSERT_EQ(RunSql(&eng, &ro,
+                     "SELECT a.id FROM ce_a a LEFT JOIN ce_b b "
+                     "ON a.id = b.id LIMIT 3")
+                  .size(),
+              3U);
+    EXPECT_FALSE(eng.CeFeedback().Peek(*k_left_ab).has_value());
+
+    // ce_a LEFT JOIN ce_b: ids 0..9 match twice (20), 10..29 once (20),
+    // 30..99 unmatched (70) -> 110 rows.
+    ASSERT_EQ(RunSql(&eng, &ro,
+                     "SELECT a.id FROM ce_a a LEFT JOIN ce_b b ON a.id = b.id")
+                  .size(),
+              110U);
+    const auto obs_left = eng.CeFeedback().Peek(*k_left_ab);
+    ASSERT_TRUE(obs_left.has_value());
+    EXPECT_DOUBLE_EQ(obs_left->observed_rows, 110.0);
+    EXPECT_FALSE(eng.CeFeedback().Peek(*k_left_ba).has_value());
+
+    // RIGHT JOIN(b, a) hits the exact same canonical key as LEFT JOIN(a, b)!
+    const uint64_t rj_hits_before = eng.CeFeedback().HitCount();
+    (void)RunSql(&eng, &ro,
+                 "EXPLAIN SELECT b.id FROM ce_b b RIGHT JOIN ce_a a "
+                 "ON b.id = a.id");
+    EXPECT_GT(eng.CeFeedback().HitCount(), rj_hits_before);
+
+    // RIGHT JOIN(a, b) normalizes to LEFT JOIN(b, a) -> 40 rows (all b match).
+    ASSERT_EQ(RunSql(&eng, &ro,
+                     "SELECT b.id FROM ce_a a RIGHT JOIN ce_b b ON a.id = b.id")
+                  .size(),
+              40U);
+    const auto obs_right = eng.CeFeedback().Peek(*k_left_ba);
+    ASSERT_TRUE(obs_right.has_value());
+    EXPECT_DOUBLE_EQ(obs_right->observed_rows, 40.0);
+
+    // FULL JOIN(a, b) -> 110 rows, and EXPLAIN FULL JOIN(b, a) hits it.
+    ASSERT_EQ(RunSql(&eng, &ro,
+                     "SELECT a.id FROM ce_a a FULL JOIN ce_b b ON a.id = b.id")
+                  .size(),
+              110U);
+    const auto obs_full = eng.CeFeedback().Peek(*k_full_ab);
+    ASSERT_TRUE(obs_full.has_value());
+    EXPECT_DOUBLE_EQ(obs_full->observed_rows, 110.0);
+    const uint64_t fj_hits_before = eng.CeFeedback().HitCount();
+    (void)RunSql(&eng, &ro,
+                 "EXPLAIN SELECT b.id FROM ce_b b FULL JOIN ce_a a "
+                 "ON b.id = a.id");
+    EXPECT_GT(eng.CeFeedback().HitCount(), fj_hits_before);
+
+    // SEMI JOIN (EXISTS): 30 matching ce_a rows (0..29).
+    ASSERT_EQ(RunSql(&eng, &ro,
+                     "SELECT a.id FROM ce_a a "
+                     "WHERE EXISTS (SELECT 1 FROM ce_b b WHERE b.id = a.id)")
+                  .size(),
+              30U);
+    const auto obs_semi = eng.CeFeedback().Peek(*k_semi_ab);
+    ASSERT_TRUE(obs_semi.has_value());
+    EXPECT_DOUBLE_EQ(obs_semi->observed_rows, 30.0);
+    // IN (SELECT b.id FROM ce_b b) resolves the renamed subquery projection and
+    // hits the same canonical kSemi feedback key as EXISTS.
+    const uint64_t in_hits_before = eng.CeFeedback().HitCount();
+    (void)RunSql(&eng, &ro,
+                 "EXPLAIN SELECT a.id FROM ce_a a "
+                 "WHERE a.id IN (SELECT b.id FROM ce_b b)");
+    EXPECT_GT(eng.CeFeedback().HitCount(), in_hits_before);
+
+    // ANTI JOIN (NOT EXISTS): 70 unmatched ce_a rows (30..99).
+    ASSERT_EQ(
+        RunSql(&eng, &ro,
+               "SELECT a.id FROM ce_a a "
+               "WHERE NOT EXISTS (SELECT 1 FROM ce_b b WHERE b.id = a.id)")
+            .size(),
+        70U);
+    const auto obs_anti = eng.CeFeedback().Peek(*k_anti_ab);
+    ASSERT_TRUE(obs_anti.has_value());
+    EXPECT_DOUBLE_EQ(obs_anti->observed_rows, 70.0);
+
+    // NULL-AWARE ANTI JOIN (NOT IN with nullable ce_b.nk containing NULL): 0.
+    ASSERT_EQ(RunSql(&eng, &ro,
+                     "SELECT a.id FROM ce_a a "
+                     "WHERE a.nk NOT IN (SELECT b.nk FROM ce_b b)")
+                  .size(),
+              0U);
+    const auto obs_naa = eng.CeFeedback().Peek(*k_naa_ab);
+    ASSERT_TRUE(obs_naa.has_value());
+    EXPECT_DOUBLE_EQ(obs_naa->observed_rows, 0.0);
+    const uint64_t naa_hits_before = eng.CeFeedback().HitCount();
+    (void)RunSql(&eng, &ro,
+                 "EXPLAIN SELECT x.id FROM ce_a x "
+                 "WHERE x.nk NOT IN (SELECT y.nk FROM ce_b y)");
+    EXPECT_GT(eng.CeFeedback().HitCount(), naa_hits_before);
+
+    // GROUP BY over LEFT JOIN: 5 groups.
+    ASSERT_EQ(RunSql(&eng, &ro,
+                     "SELECT a.g1, COUNT(*) FROM ce_a a "
+                     "LEFT JOIN ce_b b ON a.id = b.id GROUP BY a.g1")
+                  .size(),
+              5U);
+    const auto obs_agg_lj = eng.CeFeedback().Peek(*k_agg_over_left);
+    ASSERT_TRUE(obs_agg_lj.has_value());
+    EXPECT_DOUBLE_EQ(obs_agg_lj->observed_rows, 5.0);
+
+    // Warm PlanCache replay for GROUP BY with WHERE predicate re-records exact
+    // observation (and template key on exact-parameter replay).
+    const std::string grp_param_sql =
+        "SELECT g2, COUNT(*) FROM ce_a WHERE f = 1 GROUP BY g2";
+    const auto k_grp_f1 = feedback::BuildCanonicalFeedbackTreeKey(
+        *feedback::FeedbackNode::Aggregation(
+            feedback::FeedbackNode::Spj({ia}, {eq_int("a.f", 1)}),
+            {ColumnValueExp("a.g2")}));
+    const auto k_grp_f2 = feedback::BuildCanonicalFeedbackTreeKey(
+        *feedback::FeedbackNode::Aggregation(
+            feedback::FeedbackNode::Spj({ia}, {eq_int("a.f", 2)}),
+            {ColumnValueExp("a.g2")}));
+    const auto tk_grp_f = feedback::BuildTemplateFeedbackTreeKey(
+        *feedback::FeedbackNode::Aggregation(
+            feedback::FeedbackNode::Spj({ia}, {eq_int("a.f", 1)}),
+            {ColumnValueExp("a.g2")}));
+    ASSERT_TRUE(k_grp_f1 && k_grp_f2 && tk_grp_f);
+    ASSERT_EQ(RunSql(&eng, &ro, grp_param_sql).size(), 25U);
+    eng.CeFeedback().Clear();
+    const uint64_t rep_before = PlanCacheStats().replays.load();
+    ASSERT_EQ(RunSql(&eng, &ro, grp_param_sql).size(), 25U);
+    EXPECT_GT(PlanCacheStats().replays.load(), rep_before);
+    ASSERT_TRUE(eng.CeFeedback().Peek(*k_grp_f1).has_value());
+    EXPECT_DOUBLE_EQ(eng.CeFeedback().Peek(*k_grp_f1)->observed_rows, 25.0);
+    const auto tmpl_f1 = eng.CeFeedback().PeekTemplateObservation(*tk_grp_f);
+    ASSERT_TRUE(tmpl_f1.has_value());
+    const uint64_t tmpl_samples_before = tmpl_f1->sample_count;
+    // Cross-parameter replay records exact count for f = 2 without polluting
+    // the template observation using f = 1's compile-time raw estimate.
+    ASSERT_EQ(RunSql(&eng, &ro,
+                     "SELECT g2, COUNT(*) FROM ce_a WHERE f = 2 GROUP BY g2")
+                  .size(),
+              25U);
+    if (const auto tmpl_after =
+            eng.CeFeedback().PeekTemplateObservation(*tk_grp_f)) {
+      EXPECT_EQ(tmpl_after->sample_count, tmpl_samples_before);
+    }
+    const auto obs_grp_f2 = eng.CeFeedback().Peek(*k_grp_f2);
+    ASSERT_TRUE(obs_grp_f2.has_value());
+    EXPECT_DOUBLE_EQ(obs_grp_f2->observed_rows, 25.0);
+
+    // Warm PlanCache replay for LEFT JOIN with WHERE predicate on RHS (ON).
+    const std::string lj_param_sql =
+        "SELECT a.id FROM ce_a a LEFT JOIN ce_b b "
+        "ON a.id = b.id WHERE a.f = 1";
+    const auto k_lj_f1 = feedback::BuildCanonicalFeedbackTreeKey(
+        *feedback::FeedbackNode::KindedJoin(
+            JoinKind::kLeftOuter,
+            feedback::FeedbackNode::Spj({ia}, {eq_int("a.f", 1)}), spj_b,
+            {eq_ab}));
+    const auto tk_lj_f = feedback::BuildTemplateFeedbackTreeKey(
+        *feedback::FeedbackNode::KindedJoin(
+            JoinKind::kLeftOuter,
+            feedback::FeedbackNode::Spj({ia}, {eq_int("a.f", 1)}), spj_b,
+            {eq_ab}));
+    ASSERT_TRUE(k_lj_f1 && tk_lj_f);
+    const size_t lj_f1_rows = RunSql(&eng, &ro, lj_param_sql).size();
+    eng.CeFeedback().Clear();
+    const uint64_t lj_rep_before = PlanCacheStats().replays.load();
+    ASSERT_EQ(RunSql(&eng, &ro, lj_param_sql).size(), lj_f1_rows);
+    EXPECT_GT(PlanCacheStats().replays.load(), lj_rep_before);
+    ASSERT_TRUE(eng.CeFeedback().Peek(*k_lj_f1).has_value());
+    EXPECT_DOUBLE_EQ(eng.CeFeedback().Peek(*k_lj_f1)->observed_rows,
+                     static_cast<double>(lj_f1_rows));
+    EXPECT_TRUE(eng.CeFeedback().PeekTemplateObservation(*tk_lj_f).has_value());
+    ASSERT_SUCCESS(ro.PreCommit());
+
+    // 3. DML drift invalidation across referenced tables (ce_b) while leaving
+    //    ce_a-only and unrelated ce_c DML behavior intact.
+    {
+      auto ro2 = db->BeginReadOnlyContext();
+      ASSERT_EQ(RunSql(&eng, &ro2, grp_param_sql).size(), 25U);
+      ASSERT_EQ(RunSql(&eng, &ro2, lj_param_sql).size(), lj_f1_rows);
+      ASSERT_SUCCESS(ro2.PreCommit());
+    }
+    {
+      auto w = db->BeginContext();
+      RunSql(&eng, &w, "INSERT INTO ce_c VALUES (99)");
+      ASSERT_SUCCESS(w.PreCommit());
+    }
+    EXPECT_TRUE(eng.CeFeedback().Peek(*k_grp_f1).has_value());
+    EXPECT_TRUE(eng.CeFeedback().Peek(*k_lj_f1).has_value());
+
+    // 1-row INSERT into ce_b drops exact LEFT JOIN (touches ce_b), keeps exact
+    // GROUP BY on ce_a, and keeps LEFT JOIN template below drift threshold.
+    {
+      auto w = db->BeginContext();
+      RunSql(&eng, &w, "INSERT INTO ce_b VALUES (50, 1, 50)");
+      ASSERT_SUCCESS(w.PreCommit());
+    }
+    EXPECT_TRUE(eng.CeFeedback().Peek(*k_grp_f1).has_value());
+    EXPECT_FALSE(eng.CeFeedback().Peek(*k_lj_f1).has_value());
+    EXPECT_TRUE(eng.CeFeedback().PeekTemplateObservation(*tk_lj_f).has_value());
+
+    // Bulk INSERT into ce_b crossing kDmlDriftMinRows (64) evicts template.
+    {
+      auto w = db->BeginContext();
+      RunSql(&eng, &w,
+             "INSERT INTO ce_b "
+             "SELECT 100 + n, MOD(n, 4), 100 + n "
+             "FROM UNNEST(GENERATE_ARRAY(0, 69)) AS n");
+      ASSERT_SUCCESS(w.PreCommit());
+    }
+    EXPECT_FALSE(
+        eng.CeFeedback().PeekTemplateObservation(*tk_lj_f).has_value());
+    EXPECT_TRUE(
+        eng.CeFeedback().PeekTemplateObservation(*tk_grp_f).has_value());
+  }
 }
 
 }  // namespace tinylamb

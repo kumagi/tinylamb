@@ -41,8 +41,9 @@ TINYLAMB_BC_COLD_CC uint64_t TinylambExactAddWindow3(tinylamb::ExactF64Sum* dst,
                                                      int32_t w0, int64_t l0,
                                                      int64_t l1, int64_t l2,
                                                      uint32_t flags) noexcept;
-TINYLAMB_BC_COLD_CC int32_t TinylambMemcmp(const void* lhs, const void* rhs,
-                                           size_t len) noexcept;
+TINYLAMB_BC_COLD_CC [[gnu::pure]] int32_t TinylambMemcmp(const void* lhs,
+                                                         const void* rhs,
+                                                         size_t len) noexcept;
 
 namespace {
 
@@ -70,6 +71,11 @@ static_assert(offsetof(ExactF64SumRaw, last) ==
               tinylamb::ExactF64Sum::Layout::last);
 static_assert(offsetof(ExactF64SumRaw, flags) ==
               tinylamb::ExactF64Sum::Layout::flags);
+static_assert(sizeof(tinylamb::StringSlice) == 16);
+static_assert(offsetof(tinylamb::StringSlice, length) == 0);
+static_assert(offsetof(tinylamb::StringSlice, prefix) == 4);
+static_assert(offsetof(tinylamb::StringSlice, tail) == 8);
+static_assert(tinylamb::StringSlice::kInlineLimit == 12);
 
 inline uint64_t LoadU64(const void* p) noexcept {
   uint64_t v = 0;
@@ -135,8 +141,8 @@ TINYLAMB_BC_HOT uint64_t TinylambBcExactAddWindow3(tinylamb::ExactF64Sum* dst,
   const int64_t last = static_cast<int64_t>(raw->last);
   // Fast path: already covered inline (or wide), zero pending carries, and
   // inline 5-limb carry stays self-contained when not wide.
-  if (raw->wide_digits == nullptr && raw->pending == 0U && base <= w0 &&
-      w0 + 1 <= last) [[likely]] {
+  if (raw->wide_digits == nullptr && raw->pending == 0U && raw->base >= 0 &&
+      base <= w0 && w0 + 1 <= last && (w0 - base) <= 2) [[likely]] {
     int64_t* d = raw->local;
     const int64_t idx = static_cast<int64_t>(w0) - base;
     d[idx] += l0;
@@ -198,12 +204,13 @@ TinylambBcSliceEq(const tinylamb::StringSlice* lhs,
   const uint64_t l0 = LoadU64(lhs);
   const uint64_t r0 = LoadU64(rhs);
   if (l0 != r0) return 0;
-  const uint32_t len = static_cast<uint32_t>(l0);
+  const uint32_t len = lhs->length;
   if (len <= tinylamb::StringSlice::kInlineLimit) {
     const uint64_t l1 = LoadU64(reinterpret_cast<const char*>(lhs) + 8);
     const uint64_t r1 = LoadU64(reinterpret_cast<const char*>(rhs) + 8);
     return l1 == r1 ? 1ULL : 0ULL;
   }
+  if (lhs->tail.ptr == nullptr || rhs->tail.ptr == nullptr) return 0ULL;
   return TinylambMemcmp(lhs->tail.ptr + 4, rhs->tail.ptr + 4, len - 4U) == 0
              ? 1ULL
              : 0ULL;
@@ -219,8 +226,10 @@ TinylambBcSliceCmp(const tinylamb::StringSlice* lhs,
   uint32_t rp = 0;
   std::memcpy(&lp, lhs->prefix, 4);
   std::memcpy(&rp, rhs->prefix, 4);
-  const uint32_t lbe = __builtin_bswap32(lp);
-  const uint32_t rbe = __builtin_bswap32(rp);
+  const uint32_t lbe =
+      std::endian::native == std::endian::little ? __builtin_bswap32(lp) : lp;
+  const uint32_t rbe =
+      std::endian::native == std::endian::little ? __builtin_bswap32(rp) : rp;
   if (lbe != rbe) {
     return lbe < rbe ? -1 : 1;
   }
@@ -232,6 +241,7 @@ TinylambBcSliceCmp(const tinylamb::StringSlice* lhs,
     const char* rdata = rlen <= tinylamb::StringSlice::kInlineLimit
                             ? rhs->prefix
                             : rhs->tail.ptr;
+    if (ldata == nullptr || rdata == nullptr) return 0;
     const int32_t c = TinylambMemcmp(ldata + 4, rdata + 4, min_len - 4U);
     if (c != 0) return c < 0 ? -1 : 1;
   }
@@ -250,6 +260,7 @@ TinylambBcSliceAsciiEqCi(const tinylamb::StringSlice* lhs,
       len <= tinylamb::StringSlice::kInlineLimit ? lhs->prefix : lhs->tail.ptr;
   const char* rp =
       len <= tinylamb::StringSlice::kInlineLimit ? rhs->prefix : rhs->tail.ptr;
+  if (lp == nullptr || rp == nullptr) return 2;
   uint32_t i = 0;
   for (; i + 8U <= len; i += 8U) {
     const uint64_t lw = LoadU64(lp + i);
@@ -282,35 +293,44 @@ TinylambBcSliceAsciiEqCi(const tinylamb::StringSlice* lhs,
 TINYLAMB_BC_HOT uint64_t TinylambBcProbeInInt64(
     const tinylamb::CompiledInPhysicalView* view, int64_t val) noexcept {
   using V = tinylamb::CompiledInPhysicalView;
+  if (view == nullptr) return 3ULL;
   const uint64_t miss = view->has_null != 0ULL ? 2ULL : 0ULL;
   if (val < view->min_val || val > view->max_val) return miss;
   const uint64_t k = view->kind;
   if (k == V::kMask64) {
     const uint64_t off =
         static_cast<uint64_t>(val) - static_cast<uint64_t>(view->min_val);
+    if (off >= 64ULL) return miss;
     return ((view->mask_or_count >> off) & 1ULL) != 0ULL ? 1ULL : miss;
   }
   if (k == V::kInlineInt) {
     const uint64_t n = view->mask_or_count;
+    if (n > V::kMaxInlineKeys) return 3ULL;
     for (uint64_t i = 0; i < n; ++i) {
       if (view->inline_keys[i] == val) return 1ULL;
     }
     return miss;
   }
   if (k == V::kBitset) {
+    if (view->bitset == nullptr) return 3ULL;
     const uint64_t off =
         static_cast<uint64_t>(val) - static_cast<uint64_t>(view->min_val);
     const uint64_t word = view->bitset[off >> 6U];
     return ((word >> (off & 63ULL)) & 1ULL) != 0ULL ? 1ULL : miss;
   }
   if (k == V::kIntHash) {
+    if (view->hash_occupied == nullptr || view->hash_keys == nullptr) {
+      return 3ULL;
+    }
     const uint64_t mask = view->mask_or_count;
-    uint64_t slot = tinylamb::HashInt64(val) & mask;
-    for (;;) {
+    // Matches CompiledInConstantSet::ProbeInt64 (expression/in_expression.cpp).
+    uint64_t slot = tinylamb::Fmix64(static_cast<uint64_t>(val)) & mask;
+    for (uint64_t probes = 0; probes <= mask; ++probes) {
       if (view->hash_occupied[slot] == 0U) return miss;
       if (view->hash_keys[slot] == val) return 1ULL;
       slot = (slot + 1ULL) & mask;
     }
+    return miss;
   }
   return 3ULL;
 }
@@ -324,6 +344,7 @@ TINYLAMB_BC_HOT uint64_t TinylambBcProbeInInt64(
 TINYLAMB_BC_HOT uint64_t TinylambBcDec64MulDiv(int64_t a, int64_t b,
                                                int64_t scale_div,
                                                int64_t* out) noexcept {
+  if (scale_div <= 0 || out == nullptr) return 0;
   __extension__ using I128 = __int128;
   __extension__ using U128 = unsigned __int128;
   const I128 prod = static_cast<I128>(a) * static_cast<I128>(b);

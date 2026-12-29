@@ -544,6 +544,9 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   magic/version/CRC/size/bounds/non-finite/trailing-byte mismatches (ADR-0011);
   `Database::Create()` treats corrupt/unreadable sidecars as non-fatal
   (unlinking the sidecar and opening with an empty advisory cache). Table
-  names are matched case-insensitively (`ReadTableCatalogEntry`); entries whose
-  `first_pid`, committed `layout_epoch`, or `analyzed_at_ms` no longer matches
-  the live catalog are dropped cleanly.
+  names are matched case-insensitively (`ReadTableCatalogEntry`); exact entries
+  require matching `first_pid`, committed `layout_epoch`, and `analyzed_at_ms`,
+  while template entries require matching `first_pid` and `analyzed_at_ms` with
+  pending committed mutations below `max(64, analyzed_rows / 10)` and not
+  all-deleted (re-seeding in-memory `shared_ce_dml_deltas_` on load). Stale
+  entries are dropped cleanly.

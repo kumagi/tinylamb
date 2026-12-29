@@ -912,5 +912,55 @@ class JitWindowStage {
   explicit JitWindowStage(Tag) noexcept {}
 };
 
+// L8b/L23: Process-cached 64-byte Software Write Combining (SWC) two-pass
+// radix scatter kernel lowered through `LambSSA` (4 lazy variants specialized
+// on `{has_bloom} x {has_phys_rows}`, zero JIT allocas, zero volatile loads,
+// zero FMF, caller-supplied 64B-aligned `swc_lines`). Shared by Grace Hash
+// Join, `RecursivePartitioner`, and `OocGroupAggSink`.
+class JitSwcScatterStage {
+ public:
+  enum class Kernel : uint8_t {
+    kIdentity = 0,       // phys_rows == nullptr, bloom_words == nullptr
+    kPhysRows = 1,       // phys_rows != nullptr, bloom_words == nullptr
+    kBloomIdentity = 2,  // phys_rows == nullptr, bloom_words != nullptr
+    kBloomPhysRows = 3,  // phys_rows != nullptr, bloom_words != nullptr
+    kCount = 4,
+  };
+  static constexpr size_t kKernelCount = static_cast<size_t>(Kernel::kCount);
+
+  [[nodiscard]] static constexpr Kernel SelectKernel(
+      bool has_bloom, bool has_phys_rows) noexcept {
+    return static_cast<Kernel>((has_bloom ? 2U : 0U) |
+                               (has_phys_rows ? 1U : 0U));
+  }
+
+  // Non-compiling cache lookup for a single kernel variant.
+  [[nodiscard]] static std::optional<JitSwcScatterStage> Lookup(
+      Kernel kernel) noexcept;
+  // Returns a pinned compiled single-function kernel for `kernel`, or nullopt
+  // when LLVM is unavailable, compilation failed, or an async M12 compile is
+  // still in flight. When `allow_async_compile` is false, compiles only in
+  // synchronous mode (otherwise returns a cache hit or nullopt).
+  [[nodiscard]] static std::optional<JitSwcScatterStage> Acquire(
+      Kernel kernel, bool allow_async_compile = true) noexcept;
+
+  // Same contract as `ScatterRowIndicesTierC0`. Executes the compiled kernel
+  // only when `kernel_` matches `SelectKernel(desc.bloom_words != nullptr,
+  // desc.phys_rows != nullptr)` and `desc.swc_lines` is 64B-aligned; otherwise
+  // serves the call through `ScatterRowIndicesTierC0`.
+  [[nodiscard]] size_t Scatter(const SwcScatterDesc& desc) const noexcept;
+
+  using DescRetFn = uint64_t (*)(const void*);
+
+ private:
+  JitSwcScatterStage(
+      std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
+      Kernel kernel, void* fn) noexcept
+      : pin_(std::move(pin)), fn_(fn), kernel_(kernel) {}
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
+  void* fn_{nullptr};
+  Kernel kernel_{Kernel::kIdentity};
+};
+
 }  // namespace tinylamb
 #endif

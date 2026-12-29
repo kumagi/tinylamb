@@ -1590,5 +1590,243 @@ TEST_F(HashSemiReductionSqlTest, L1bWaveReoptOuterJoinDynamicFilterDirection) {
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST_F(HashSemiReductionSqlTest,
+       InnerEquiJoinPropagatesDynamicFilterToBothSides) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tf,
+      database_->CreateTable(
+          setup, Schema("eq_fact", {Column("k", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, td,
+      database_->CreateTable(
+          setup, Schema("eq_dim", {Column("k", ValueType::kInt64),
+                                   Column("w", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, ts,
+      database_->CreateTable(
+          setup, Schema("eq_small", {Column("k", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, te,
+      database_->CreateTable(
+          setup, Schema("eq_empty", {Column("k", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tfs,
+      database_->CreateTable(
+          setup, Schema("eq_facts", {Column("s", ValueType::kVarChar),
+                                     Column("v", ValueType::kInt64)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tds,
+      database_->CreateTable(
+          setup, Schema("eq_dims", {Column("s", ValueType::kVarChar),
+                                    Column("w", ValueType::kInt64)})));
+  for (int64_t i = 0; i < 600; ++i) {
+    ASSERT_SUCCESS(
+        tf.Insert(setup.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+    ASSERT_SUCCESS(
+        td.Insert(setup.txn_, Row({Value(i), Value(i * 100)})).GetStatus());
+  }
+  // Duplicates and NULLs must preserve exact join multiplicity and NULL logic.
+  ASSERT_SUCCESS(
+      tf.Insert(setup.txn_, Row({Value(int64_t{7}), Value(int64_t{77})}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      tf.Insert(setup.txn_, Row({Value(), Value(int64_t{0})})).GetStatus());
+  ASSERT_SUCCESS(
+      td.Insert(setup.txn_, Row({Value(), Value(int64_t{0})})).GetStatus());
+  for (int64_t k : {3, 7, 19, 42}) {
+    ASSERT_SUCCESS(ts.Insert(setup.txn_, Row({Value(k)})).GetStatus());
+  }
+  ASSERT_SUCCESS(ts.Insert(setup.txn_, Row({Value()})).GetStatus());
+  ASSERT_SUCCESS(
+      tfs.Insert(setup.txn_, Row({Value(std::string("A")), Value(int64_t{1})}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      tds.Insert(setup.txn_, Row({Value(std::string("A")), Value(int64_t{2})}))
+          .GetStatus());
+  for (const char* name :
+       {"eq_fact", "eq_dim", "eq_small", "eq_empty", "eq_facts", "eq_dims"}) {
+    ASSERT_SUCCESS(database_->RefreshStatistics(setup, name));
+  }
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pf, ro.GetTable("eq_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pd, ro.GetTable("eq_dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ps, ro.GetTable("eq_small"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pe, ro.GetTable("eq_empty"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sf,
+                        ro.GetStats("eq_fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sd,
+                        ro.GetStats("eq_dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ss,
+                        ro.GetStats("eq_small"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, se,
+                        ro.GetStats("eq_empty"));
+  auto run_plan = [&](bool empty_small, bool null_safe_inner,
+                      JoinKind inner_kind =
+                          JoinKind::kInner) -> std::pair<Status, std::string> {
+    Plan scan_f = std::make_shared<FullScanPlan>(*pf, *sf);
+    Plan scan_d = std::make_shared<FullScanPlan>(*pd, *sd);
+    Plan scan_s = std::make_shared<FullScanPlan>(*(empty_small ? pe : ps),
+                                                 *(empty_small ? se : ss));
+    auto inner = std::make_shared<ProductPlan>(
+        scan_f, std::vector<ColumnName>{ColumnName("eq_fact", "k")}, scan_d,
+        std::vector<ColumnName>{ColumnName("eq_dim", "k")},
+        HashJoinMode::kInMemory, inner_kind);
+    if (null_safe_inner) {
+      inner->SetJoinNotes(std::vector<bool>{true}, Expression{});
+    }
+    // Intentionally do NOT call inner->PreferDynamicFilter; only the outer
+    // semi-join emits a dynamic filter keyed on eq_dim.k.
+    auto outer = std::make_shared<ProductPlan>(
+        inner, std::vector<ColumnName>{ColumnName("eq_dim", "k")}, scan_s,
+        std::vector<ColumnName>{
+            ColumnName(empty_small ? "eq_empty" : "eq_small", "k")},
+        HashJoinMode::kInMemory, JoinKind::kSemi);
+    outer->PreferDynamicFilter(/*build_left=*/false);
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    auto exec_or = PipelineLowering::LowerToExecutor(outer, ro, opts);
+    if (!exec_or.HasValue()) {
+      return {exec_or.GetStatus(), {}};
+    }
+    Executor exec = exec_or.MoveValue();
+    const std::vector<Row> rows = Drain(exec.get());
+    std::ostringstream exp;
+    exec->Explain(exp, 0);
+    return {exec->GetStatus(),
+            "rows=" + std::to_string(rows.size()) + "\n" + exp.str()};
+  };
+
+  auto has_scan_rf = [](const std::string& explain,
+                        const std::string& table) -> bool {
+    const std::string needle = "Scan: " + table + " ";
+    size_t pos = explain.find(needle);
+    while (pos != std::string::npos) {
+      const size_t eol = explain.find('\n', pos);
+      const std::string_view line(
+          explain.data() + pos,
+          (eol == std::string::npos ? explain.size() : eol) - pos);
+      if (line.find("runtime filter:") != std::string_view::npos) return true;
+      pos = explain.find(needle, pos + needle.size());
+    }
+    return false;
+  };
+
+  const auto [ok_st, ok_exp] = run_plan(false, false);
+  const auto [empty_st, empty_exp] = run_plan(true, false);
+  const auto [ns_st, ns_exp] = run_plan(false, true);
+  const auto [lo_st, lo_exp] = run_plan(false, false, JoinKind::kLeftOuter);
+
+  const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  ASSERT_SUCCESS(ok_st) << ok_exp;
+  // 4 matching keys (3, 7, 19, 42) + 1 duplicate row for k = 7 = 5 rows.
+  EXPECT_EQ(ok_exp.rfind("rows=5\n", 0), 0U) << ok_exp;
+  if (!always_spill) {
+    EXPECT_TRUE(has_scan_rf(ok_exp, "eq_dim")) << ok_exp;
+    EXPECT_TRUE(has_scan_rf(ok_exp, "eq_fact")) << ok_exp;
+  }
+
+  ASSERT_SUCCESS(empty_st) << empty_exp;
+  EXPECT_EQ(empty_exp.rfind("rows=0\n", 0), 0U) << empty_exp;
+  if (!always_spill) {
+    EXPECT_TRUE(has_scan_rf(empty_exp, "eq_dim")) << empty_exp;
+    EXPECT_TRUE(has_scan_rf(empty_exp, "eq_fact")) << empty_exp;
+  }
+
+  // Null-safe inner join key must not alias scan_origin across sides.
+  ASSERT_SUCCESS(ns_st) << ns_exp;
+  EXPECT_EQ(ns_exp.rfind("rows=5\n", 0), 0U) << ns_exp;
+  if (!always_spill) {
+    EXPECT_TRUE(has_scan_rf(ns_exp, "eq_dim")) << ns_exp;
+  }
+  EXPECT_FALSE(has_scan_rf(ns_exp, "eq_fact")) << ns_exp;
+
+  // Non-inner (LEFT OUTER) join must not alias scan_origin across sides.
+  ASSERT_SUCCESS(lo_st) << lo_exp;
+  EXPECT_EQ(lo_exp.rfind("rows=5\n", 0), 0U) << lo_exp;
+  EXPECT_FALSE(has_scan_rf(lo_exp, "eq_fact")) << lo_exp;
+
+  // When a throwing filter sits on eq_fact itself, eq_fact keeps no
+  // scan_origin so the error is preserved and no DF attaches.
+  {
+    Plan scan_f = std::make_shared<FullScanPlan>(*pf, *sf);
+    Expression bad_denom = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("eq_fact", "v")), BinaryOperation::kSubtract,
+        ConstantValueExp(Value(int64_t{1000})));
+    Expression bad_div =
+        BinaryExpressionExp(ColumnValueExp(ColumnName("eq_fact", "v")),
+                            BinaryOperation::kDivide, bad_denom);
+    Plan sel_f = std::make_shared<SelectionPlan>(
+        scan_f, BinaryExpressionExp(bad_div, BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{-1}))));
+    Plan scan_d = std::make_shared<FullScanPlan>(*pd, *sd);
+    Plan scan_s = std::make_shared<FullScanPlan>(*ps, *ss);
+    auto inner_t = std::make_shared<ProductPlan>(
+        sel_f, std::vector<ColumnName>{ColumnName("eq_fact", "k")}, scan_d,
+        std::vector<ColumnName>{ColumnName("eq_dim", "k")},
+        HashJoinMode::kInMemory, JoinKind::kInner);
+    auto outer_t = std::make_shared<ProductPlan>(
+        inner_t, std::vector<ColumnName>{ColumnName("eq_dim", "k")}, scan_s,
+        std::vector<ColumnName>{ColumnName("eq_small", "k")},
+        HashJoinMode::kInMemory, JoinKind::kSemi);
+    outer_t->PreferDynamicFilter(/*build_left=*/false);
+    PipelineLoweringOptions opts_t;
+    opts_t.capture_explain = true;
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, exec_t,
+        PipelineLowering::LowerToExecutor(outer_t, ro, opts_t));
+    (void)Drain(exec_t.get());
+    std::ostringstream exp_t;
+    exec_t->Explain(exp_t, 0);
+    EXPECT_FALSE(exec_t->GetStatus().ok()) << exp_t.str();
+    EXPECT_FALSE(has_scan_rf(exp_t.str(), "eq_fact")) << exp_t.str();
+  }
+
+  // VARCHAR equi-join must not propagate across sides (guards runtime und:ci).
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pfs, ro.GetTable("eq_facts"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, pds, ro.GetTable("eq_dims"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sfs,
+                        ro.GetStats("eq_facts"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sds,
+                        ro.GetStats("eq_dims"));
+  Plan scan_fs = std::make_shared<FullScanPlan>(*pfs, *sfs);
+  Plan scan_ds = std::make_shared<FullScanPlan>(*pds, *sds);
+  auto inner_s = std::make_shared<ProductPlan>(
+      scan_fs, std::vector<ColumnName>{ColumnName("eq_facts", "s")}, scan_ds,
+      std::vector<ColumnName>{ColumnName("eq_dims", "s")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  auto outer_s = std::make_shared<ProductPlan>(
+      inner_s, std::vector<ColumnName>{ColumnName("eq_dims", "s")},
+      std::make_shared<FullScanPlan>(*pds, *sds),
+      std::vector<ColumnName>{ColumnName("eq_dims", "s")},
+      HashJoinMode::kInMemory, JoinKind::kSemi);
+  outer_s->PreferDynamicFilter(/*build_left=*/false);
+  PipelineLoweringOptions opts_s;
+  opts_s.capture_explain = true;
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec_s,
+                        PipelineLowering::LowerToExecutor(outer_s, ro, opts_s));
+  const std::vector<Row> rows_s = Drain(exec_s.get());
+  ASSERT_SUCCESS(exec_s->GetStatus());
+  std::ostringstream exp_s;
+  exec_s->Explain(exp_s, 0);
+  EXPECT_EQ(rows_s.size(), 1U);
+  EXPECT_FALSE(has_scan_rf(exp_s.str(), "eq_facts")) << exp_s.str();
+
+  // Forced-spill parity.
+  {
+    const bool prev = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+    const auto [sp_st, sp_exp] = run_plan(false, false);
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev);
+    ASSERT_SUCCESS(sp_st) << sp_exp;
+    EXPECT_EQ(sp_exp.rfind("rows=5\n", 0), 0U) << sp_exp;
+  }
+
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb

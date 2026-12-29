@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -20,6 +21,7 @@
 #include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
@@ -4322,38 +4324,41 @@ class TileSegmentReaderSource final : public PipelineSource {
   bool eof_{false};
 };
 
-// A4 (L12): Co-partitioned HashJoin -> GroupAgg/Distinct chain source.
-// Partitions build and probe streams once via L8b 64B SWC radix scatter into
-// L23 columnar spill segments, then executes each partition p (HashBuild +
-// HashProbe + post-join ops + downstream sink) completely inside L2/LLC cache
-// and releases partition p's segments and state (R10) before opening p + 1.
+// A4 (L12): Co-partitioned HashJoin -> ... -> HashJoin ->
+// [GroupAgg/Distinct/Window] chain source (or root HashJoin -> ... -> HashJoin
+// when `sink_factory` is null). Partitions every build stream and the leaf
+// probe stream once via L8b 64B SWC radix scatter into L23 columnar spill
+// segments, then executes each partition p completely inside L2/LLC cache and
+// releases partition p's segments and state (R10) before opening p + 1.
 class JoinPartitionChainSource final : public PipelineSource {
  public:
+  struct JoinStep {
+    OocHashJoinSpec orig_spec;
+    JoinOutputLayout orig_output_layout;
+    bool orig_probe_may_promote_ci{false};
+    std::shared_ptr<PipelineSource> build_source;
+    std::vector<std::shared_ptr<PipelineOperator>> build_ops;
+    // Step 0: ops applied while partitioning the leaf probe stream.
+    // Step i > 0: ops applied between local_probe[i - 1] and local_probe[i].
+    std::vector<std::shared_ptr<PipelineOperator>> probe_ops;
+    std::vector<PartitionKeyColumn> build_key_spec;
+    size_t build_stage_id{0};
+    std::vector<SpillSegmentId> build_segs;
+    std::vector<uint64_t> build_counts;
+    std::vector<uint64_t> build_bytes;
+  };
+
   JoinPartitionChainSource(
-      OocHashJoinSpec orig_spec, JoinOutputLayout orig_output_layout,
-      bool orig_probe_may_promote_ci,
-      std::shared_ptr<PipelineSource> build_source,
-      std::vector<std::shared_ptr<PipelineOperator>> build_ops,
-      std::shared_ptr<PipelineSource> probe_source,
-      std::vector<std::shared_ptr<PipelineOperator>> probe_ops,
+      std::vector<JoinStep> steps, std::shared_ptr<PipelineSource> probe_source,
       std::vector<std::shared_ptr<PipelineOperator>> post_join_ops,
-      std::vector<PartitionKeyColumn> build_key_spec,
       std::vector<PartitionKeyColumn> probe_key_spec,
-      PipelinePartitionChain::SinkFactory sink_factory, size_t build_stage_id,
-      size_t probe_stage_id,
+      PipelinePartitionChain::SinkFactory sink_factory, size_t probe_stage_id,
       std::shared_ptr<PipelinePartitionChain::Telemetry> telemetry)
-      : orig_spec_(std::move(orig_spec)),
-        orig_output_layout_(std::move(orig_output_layout)),
-        orig_probe_may_promote_ci_(orig_probe_may_promote_ci),
-        build_source_(std::move(build_source)),
-        build_ops_(std::move(build_ops)),
+      : steps_(std::move(steps)),
         probe_source_(std::move(probe_source)),
-        probe_ops_(std::move(probe_ops)),
         post_join_ops_(std::move(post_join_ops)),
-        build_key_spec_(std::move(build_key_spec)),
         probe_key_spec_(std::move(probe_key_spec)),
         sink_factory_(std::move(sink_factory)),
-        build_stage_id_(build_stage_id),
         probe_stage_id_(probe_stage_id),
         telemetry_(std::move(telemetry)) {}
 
@@ -4398,6 +4403,43 @@ class JoinPartitionChainSource final : public PipelineSource {
         out->Reset();
         return cancel_st;
       }
+      if (!sink_factory_ && !post_join_ops_.empty()) {
+        TileView batch;
+        TileView scratch;
+        StatusOr<bool> more =
+            active_source_->NextTile(ctx, arena, &batch, max_rows);
+        if (!more.HasValue()) {
+          fatal_error_ = more.GetStatus();
+          ReleaseAll();
+          out->Reset();
+          return fatal_error_;
+        }
+        if (!more.Value()) {
+          ReleaseActivePartition();
+          continue;
+        }
+        if (batch.Empty()) continue;
+        const TileView* cur = &batch;
+        bool exhausted = false;
+        const Status op_st = ApplyChainStageOps(
+            ctx, post_join_ops_, arena, &batch, &scratch, &cur, &exhausted);
+        if (!op_st.ok()) {
+          fatal_error_ = op_st;
+          ReleaseAll();
+          out->Reset();
+          return op_st;
+        }
+        if (exhausted) {
+          ReleaseActivePartition();
+          if (cur->Empty()) continue;
+        }
+        if (!cur->Empty()) {
+          *out = *cur;
+          RecordObservedRows(out->Size());
+          return true;
+        }
+        continue;
+      }
       StatusOr<bool> more = active_source_->NextTile(ctx, arena, out, max_rows);
       if (!more.HasValue()) {
         fatal_error_ = more.GetStatus();
@@ -4418,9 +4460,12 @@ class JoinPartitionChainSource final : public PipelineSource {
 
   [[nodiscard]] std::string Describe() const override {
     std::ostringstream out;
-    out << "JoinPartitionChain(stages=[" << build_stage_id_ << ","
-        << probe_stage_id_ << "],parts=" << num_parts_
-        << ",keys=" << build_key_spec_.size();
+    out << "JoinPartitionChain(stages=[";
+    for (const auto& step : steps_) {
+      out << step.build_stage_id << ",";
+    }
+    out << probe_stage_id_ << "],parts=" << num_parts_
+        << ",keys=" << probe_key_spec_.size();
     if (telemetry_) {
       out << ",executed="
           << telemetry_->partitions_executed.load(std::memory_order_relaxed)
@@ -4574,9 +4619,16 @@ class JoinPartitionChainSource final : public PipelineSource {
   }
 
   Status OpenImpl(PipelineContext* ctx) {
-    if (!ctx || !build_source_ || !probe_source_ || !sink_factory_) {
+    if (!ctx || steps_.empty() || !probe_source_ ||
+        (!sink_factory_ && steps_.size() < 2)) {
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid JoinPartitionChainSource state");
+    }
+    for (const auto& step : steps_) {
+      if (!step.build_source) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid JoinPartitionChainSource build source");
+      }
     }
     RETURN_IF_FAIL(ctx->CheckCancelled());
     spill_store_ = &ctx->spill_store;
@@ -4597,27 +4649,49 @@ class JoinPartitionChainSource final : public PipelineSource {
       io_buf_ = size_t{2} << 10;
     }
 
-    uint64_t total_build_rows = 0;
-    RETURN_IF_FAIL(PartitionStreamToSegments(
-        ctx, build_source_, build_ops_, build_key_spec_, &build_segs_,
-        &build_counts_, &build_bytes_, &total_build_rows));
-    if (total_build_rows == 0 && (orig_spec_.kind == JoinKind::kInner ||
-                                  orig_spec_.kind == JoinKind::kSemi)) {
-      probe_ops_.clear();
-      probe_source_.reset();
-      post_join_ops_.clear();
-      probe_segs_.assign(num_parts_, kInvalidSpillSegmentId);
-      probe_counts_.assign(num_parts_, 0);
-      probe_bytes_.assign(num_parts_, 0);
-      opened_ = true;
-      return Status::kSuccess;
+    for (size_t i = 0; i < steps_.size(); ++i) {
+      JoinStep& step = steps_[i];
+      uint64_t total_build_rows = 0;
+      RETURN_IF_FAIL(PartitionStreamToSegments(
+          ctx, step.build_source, step.build_ops, step.build_key_spec,
+          &step.build_segs, &step.build_counts, &step.build_bytes,
+          &total_build_rows));
+      if (total_build_rows == 0 && (step.orig_spec.kind == JoinKind::kInner ||
+                                    step.orig_spec.kind == JoinKind::kSemi)) {
+        for (size_t j = 0; j < steps_.size(); ++j) {
+          for (size_t p = 0; p < steps_[j].build_segs.size(); ++p) {
+            SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                           steps_[j].build_segs[p]);
+            steps_[j].build_segs[p] = kInvalidSpillSegmentId;
+          }
+          steps_[j].build_counts.assign(num_parts_, 0);
+          steps_[j].build_bytes.assign(num_parts_, 0);
+          steps_[j].build_ops.clear();
+          steps_[j].build_source.reset();
+          steps_[j].probe_ops.clear();
+        }
+        probe_source_.reset();
+        post_join_ops_.clear();
+        probe_segs_.assign(num_parts_, kInvalidSpillSegmentId);
+        probe_counts_.assign(num_parts_, 0);
+        probe_bytes_.assign(num_parts_, 0);
+        next_part_ = num_parts_;
+        opened_ = true;
+        return Status::kSuccess;
+      }
     }
 
     uint64_t total_probe_rows = 0;
     RETURN_IF_FAIL(PartitionStreamToSegments(
-        ctx, probe_source_, probe_ops_, probe_key_spec_, &probe_segs_,
+        ctx, probe_source_, steps_[0].probe_ops, probe_key_spec_, &probe_segs_,
         &probe_counts_, &probe_bytes_, &total_probe_rows));
 
+    for (size_t i = 1; i < steps_.size(); ++i) {
+      for (const auto& op : steps_[i].probe_ops) {
+        RETURN_IF_FAIL(op->Open(ctx));
+        op->MarkObservedStarted();
+      }
+    }
     for (const auto& op : post_join_ops_) {
       RETURN_IF_FAIL(op->Open(ctx));
       op->MarkObservedStarted();
@@ -4627,10 +4701,13 @@ class JoinPartitionChainSource final : public PipelineSource {
   }
 
   void DropPartitionSegments(size_t p) noexcept {
-    if (p < build_segs_.size() && build_segs_[p] != kInvalidSpillSegmentId) {
-      SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
-                                     build_segs_[p]);
-      build_segs_[p] = kInvalidSpillSegmentId;
+    for (auto& step : steps_) {
+      if (p < step.build_segs.size() &&
+          step.build_segs[p] != kInvalidSpillSegmentId) {
+        SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                       step.build_segs[p]);
+        step.build_segs[p] = kInvalidSpillSegmentId;
+      }
     }
     if (p < probe_segs_.size() && probe_segs_[p] != kInvalidSpillSegmentId) {
       SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
@@ -4640,8 +4717,34 @@ class JoinPartitionChainSource final : public PipelineSource {
   }
 
   void ReleaseActivePartition() noexcept {
-    if (!active_source_) return;
+    if (!active_source_ && active_local_jcs_.empty() &&
+        !active_probe_part_.has_value()) {
+      return;
+    }
     active_source_.reset();
+    for (auto& jc : active_local_jcs_) {
+      if (jc) jc->ReleaseResidentMemory();
+    }
+    active_local_jcs_.clear();
+    if (active_probe_part_.has_value()) {
+      const size_t p = *active_probe_part_;
+      if (p < probe_segs_.size() && probe_segs_[p] != kInvalidSpillSegmentId) {
+        SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                       probe_segs_[p]);
+        probe_segs_[p] = kInvalidSpillSegmentId;
+      }
+      active_probe_part_.reset();
+    }
+    if (!sink_factory_) {
+      for (size_t i = 1; i < steps_.size(); ++i) {
+        for (auto& op : steps_[i].probe_ops) {
+          if (op) op->ReleaseScratch();
+        }
+      }
+      for (auto& op : post_join_ops_) {
+        if (op) op->ReleaseScratch();
+      }
+    }
     if (live_partitions_ > 0) --live_partitions_;
     if (telemetry_) {
       telemetry_->partitions_released.fetch_add(1, std::memory_order_relaxed);
@@ -4654,40 +4757,65 @@ class JoinPartitionChainSource final : public PipelineSource {
     for (size_t p = 0; p < num_parts_; ++p) {
       DropPartitionSegments(p);
     }
-    build_segs_.clear();
+    for (auto& step : steps_) {
+      step.build_segs.clear();
+      for (auto& op : step.build_ops) {
+        if (op) op->ReleaseScratch();
+      }
+      for (auto& op : step.probe_ops) {
+        if (op) op->ReleaseScratch();
+      }
+      step.build_ops.clear();
+      step.probe_ops.clear();
+      step.build_source.reset();
+    }
     probe_segs_.clear();
-    for (auto& op : build_ops_) {
-      if (op) op->ReleaseScratch();
-    }
-    for (auto& op : probe_ops_) {
-      if (op) op->ReleaseScratch();
-    }
     for (auto& op : post_join_ops_) {
       if (op) op->ReleaseScratch();
     }
-    build_ops_.clear();
-    probe_ops_.clear();
     post_join_ops_.clear();
-    build_source_.reset();
     probe_source_.reset();
+  }
+
+  static void ReleaseLocalJcs(
+      std::vector<std::shared_ptr<OocHashJoinContext>>& jcs) noexcept {
+    for (auto& jc : jcs) {
+      if (jc) jc->ReleaseResidentMemory();
+    }
+    jcs.clear();
   }
 
   Status OpenNextPartition(PipelineContext* ctx) {
     while (next_part_ < num_parts_) {
       RETURN_IF_FAIL(ctx->CheckCancelled());
       const size_t p = next_part_++;
-      const uint64_t b_cnt = build_counts_[p];
       const uint64_t p_cnt = probe_counts_[p];
-      const bool skip_empty_build =
-          b_cnt == 0 && (orig_spec_.kind == JoinKind::kInner ||
-                         orig_spec_.kind == JoinKind::kSemi);
-      const bool skip_empty_probe =
-          p_cnt == 0 && (orig_spec_.kind == JoinKind::kInner ||
-                         orig_spec_.kind == JoinKind::kSemi ||
-                         (!orig_spec_.build_left &&
-                          (orig_spec_.kind == JoinKind::kLeftOuter ||
-                           orig_spec_.kind == JoinKind::kAnti)));
-      if ((b_cnt == 0 && p_cnt == 0) || skip_empty_build || skip_empty_probe) {
+      bool all_empty = (p_cnt == 0);
+      bool skip_empty_build = false;
+      bool skip_empty_probe = (p_cnt == 0);
+      uint64_t total_build_bytes = 0;
+      for (const auto& step : steps_) {
+        if (p >= step.build_counts.size()) {
+          DropPartitionSegments(p);
+          return StatusError(StatusCode::kRuntimeError,
+                             "L12 join chain missing build partition counts");
+        }
+        const uint64_t b_cnt = step.build_counts[p];
+        if (b_cnt > 0) all_empty = false;
+        total_build_bytes += step.build_bytes[p];
+        if (b_cnt == 0 && (step.orig_spec.kind == JoinKind::kInner ||
+                           step.orig_spec.kind == JoinKind::kSemi)) {
+          skip_empty_build = true;
+        }
+        if (!(step.orig_spec.kind == JoinKind::kInner ||
+              step.orig_spec.kind == JoinKind::kSemi ||
+              (!step.orig_spec.build_left &&
+               (step.orig_spec.kind == JoinKind::kLeftOuter ||
+                step.orig_spec.kind == JoinKind::kAnti)))) {
+          skip_empty_probe = false;
+        }
+      }
+      if (all_empty || skip_empty_build || skip_empty_probe) {
         DropPartitionSegments(p);
         continue;
       }
@@ -4698,101 +4826,159 @@ class JoinPartitionChainSource final : public PipelineSource {
         ++live_partitions_;
         UpdateMax(telemetry_->peak_live_partitions, live_partitions_);
         UpdateMax(telemetry_->peak_partition_bytes,
-                  build_bytes_[p] + probe_bytes_[p]);
+                  total_build_bytes + probe_bytes_[p]);
       }
 
-      OocHashJoinSpec local_spec = orig_spec_;
-      local_spec.dynamic_filter = false;
-      local_spec.runtime_filter_probe_target.reset();
-      local_spec.runtime_filter_probe_col.reset();
-      local_spec.runtime_filter_bindings.clear();
-      local_spec.semi_reduction = false;
-      local_spec.semi_build_rf_target.reset();
-      local_spec.surrogate_dim_spec.reset();
-      local_spec.allow_build_side_flip = false;
-      local_spec.repeat.reset();
-      local_spec.estimated_build_bytes = static_cast<size_t>(build_bytes_[p]);
-      local_spec.estimated_probe_rows =
-          static_cast<size_t>(std::max<uint64_t>(1, p_cnt));
+      std::vector<std::shared_ptr<OocHashJoinContext>> local_jcs;
+      local_jcs.reserve(steps_.size());
+      for (size_t i = 0; i < steps_.size(); ++i) {
+        JoinStep& step = steps_[i];
+        OocHashJoinSpec local_spec = step.orig_spec;
+        local_spec.dynamic_filter = false;
+        local_spec.runtime_filter_probe_target.reset();
+        local_spec.runtime_filter_probe_col.reset();
+        local_spec.runtime_filter_bindings.clear();
+        local_spec.semi_reduction = false;
+        local_spec.semi_build_rf_target.reset();
+        local_spec.surrogate_dim_spec.reset();
+        local_spec.allow_build_side_flip = false;
+        local_spec.repeat.reset();
+        local_spec.estimated_build_bytes =
+            static_cast<size_t>(step.build_bytes[p]);
+        local_spec.estimated_probe_rows =
+            static_cast<size_t>(std::max<uint64_t>(1, p_cnt));
 
-      auto local_jc =
-          std::make_shared<OocHashJoinContext>(std::move(local_spec));
-      local_jc->output_layout = orig_output_layout_;
-      local_jc->probe_may_promote_ci = orig_probe_may_promote_ci_;
-      if (local_jc->spec.residual_predicate) {
-        (void)local_jc->TryBindTupleResidual(local_jc->spec.residual_predicate,
-                                             local_jc->spec.residual_schema);
-      }
+        auto local_jc =
+            std::make_shared<OocHashJoinContext>(std::move(local_spec));
+        local_jc->output_layout = step.orig_output_layout;
+        local_jc->probe_may_promote_ci = step.orig_probe_may_promote_ci;
+        if (local_jc->spec.residual_predicate) {
+          (void)local_jc->TryBindTupleResidual(
+              local_jc->spec.residual_predicate,
+              local_jc->spec.residual_schema);
+        }
 
-      {
-        OocHashBuildSink local_build(local_jc, "JoinChainBuild");
-        RETURN_IF_FAIL(local_build.Init(ctx, 1));
-        if (build_segs_[p] != kInvalidSpillSegmentId) {
-          auto brdr = std::make_unique<SpillSegmentReader>(
-              &ctx->spill_store, build_segs_[p], io_buf_);
-          RETURN_IF_FAIL(brdr->Open());
-          TileArena build_arena = MakePipelineWireArena();
-          TileView tile;
-          std::string rscratch;
-          Status feed_st = Status::kSuccess;
-          for (;;) {
-            feed_st = ctx->CheckCancelled();
-            if (!feed_st.ok()) break;
-            tile.Reset();
-            build_arena.Reset();
-            StatusOr<bool> ok =
-                ReadTile(brdr.get(), build_arena, &tile, &rscratch);
-            if (!ok.HasValue()) {
-              feed_st = ok.GetStatus();
-              break;
-            }
-            if (!ok.Value()) break;
-            if (tile.Empty()) continue;
-            feed_st = local_build.ConsumeTile(ctx, 0, tile);
-            if (!feed_st.ok()) break;
-            if (ctx->grant.SpillRequested()) {
+        Status build_st = Status::kSuccess;
+        {
+          OocHashBuildSink local_build(local_jc, "JoinChainBuild");
+          build_st = local_build.Init(ctx, 1);
+          if (build_st.ok() && step.build_segs[p] != kInvalidSpillSegmentId) {
+            auto brdr = std::make_unique<SpillSegmentReader>(
+                &ctx->spill_store, step.build_segs[p], io_buf_);
+            build_st = brdr->Open();
+            if (build_st.ok()) {
+              TileArena build_arena = MakePipelineWireArena();
+              TileView tile;
+              std::string rscratch;
+              for (;;) {
+                build_st = ctx->CheckCancelled();
+                if (!build_st.ok()) break;
+                tile.Reset();
+                build_arena.Reset();
+                StatusOr<bool> ok =
+                    ReadTile(brdr.get(), build_arena, &tile, &rscratch);
+                if (!ok.HasValue()) {
+                  build_st = ok.GetStatus();
+                  break;
+                }
+                if (!ok.Value()) break;
+                if (tile.Empty()) continue;
+                build_st = local_build.ConsumeTile(ctx, 0, tile);
+                if (!build_st.ok()) break;
+                if (ctx->grant.SpillRequested()) {
+                  tile.Reset();
+                  build_arena.ReleaseAll();
+                  build_st = local_build.OnSpillRequested(ctx);
+                  if (!build_st.ok()) break;
+                }
+              }
               tile.Reset();
               build_arena.ReleaseAll();
-              feed_st = local_build.OnSpillRequested(ctx);
-              if (!feed_st.ok()) break;
+            }
+            brdr.reset();
+            // R10: drop build segment p immediately after feeding local build.
+            SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                           step.build_segs[p]);
+            step.build_segs[p] = kInvalidSpillSegmentId;
+          }
+          if (build_st.ok()) {
+            build_st = local_build.Combine(ctx);
+          }
+          if (build_st.ok()) {
+            StatusOr<std::shared_ptr<PipelineSource>> build_done =
+                local_build.Finalize(ctx);
+            if (!build_done.HasValue()) {
+              build_st = build_done.GetStatus();
             }
           }
-          tile.Reset();
-          build_arena.ReleaseAll();
-          brdr.reset();
-          // R10: drop build segment p immediately after feeding local build.
-          SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
-                                         build_segs_[p]);
-          build_segs_[p] = kInvalidSpillSegmentId;
-          RETURN_IF_FAIL(feed_st);
         }
-        RETURN_IF_FAIL(local_build.Combine(ctx));
-        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, build_done,
-                         local_build.Finalize(ctx));
-        (void)build_done;
+        if (!build_st.ok()) {
+          local_jc->ReleaseResidentMemory();
+          ReleaseLocalJcs(local_jcs);
+          DropPartitionSegments(p);
+          return build_st;
+        }
+        local_jcs.push_back(std::move(local_jc));
       }
 
-      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSink>, sink,
-                       sink_factory_(ctx, p, /*skew_fallback=*/false));
+      std::shared_ptr<PipelineSource> probe_cur =
+          probe_segs_[p] != kInvalidSpillSegmentId
+              ? std::shared_ptr<PipelineSource>(
+                    std::make_shared<TileSegmentReaderSource>(
+                        &ctx->spill_store, probe_segs_[p], p_cnt,
+                        probe_bytes_[p], io_buf_))
+              : std::shared_ptr<PipelineSource>(
+                    std::make_shared<EmptyPipelineSource>());
+      for (size_t i = 0; i < steps_.size(); ++i) {
+        probe_cur = std::make_shared<OocAdaptiveHashProbeSource>(
+            local_jcs[i], std::move(probe_cur),
+            i == 0 ? std::vector<std::shared_ptr<PipelineOperator>>{}
+                   : steps_[i].probe_ops,
+            "JoinChainProbe");
+      }
+
+      if (!sink_factory_) {
+        const Status probe_st = probe_cur->Open(ctx);
+        if (!probe_st.ok()) {
+          probe_cur.reset();
+          ReleaseLocalJcs(local_jcs);
+          DropPartitionSegments(p);
+          for (size_t i = 1; i < steps_.size(); ++i) {
+            for (const auto& op : steps_[i].probe_ops) op->ReleaseScratch();
+          }
+          return probe_st;
+        }
+        active_local_jcs_ = std::move(local_jcs);
+        active_probe_part_ = p;
+        active_source_ = std::move(probe_cur);
+        return Status::kSuccess;
+      }
+
+      StatusOr<std::shared_ptr<PipelineSink>> sink_or =
+          sink_factory_(ctx, p, /*skew_fallback=*/false);
+      if (!sink_or.HasValue()) {
+        probe_cur.reset();
+        ReleaseLocalJcs(local_jcs);
+        DropPartitionSegments(p);
+        return sink_or.GetStatus();
+      }
+      std::shared_ptr<PipelineSink> sink = std::move(sink_or.Value());
       if (!sink) {
+        probe_cur.reset();
+        ReleaseLocalJcs(local_jcs);
         DropPartitionSegments(p);
         return StatusError(StatusCode::kInvalidArgument,
                            "L12 join chain sink factory returned null");
       }
-      RETURN_IF_FAIL(sink->Init(ctx, 1));
+      Status init_st = sink->Init(ctx, 1);
+      if (!init_st.ok()) {
+        probe_cur.reset();
+        ReleaseLocalJcs(local_jcs);
+        DropPartitionSegments(p);
+        return init_st;
+      }
       {
-        std::shared_ptr<PipelineSource> probe_seg_src =
-            probe_segs_[p] != kInvalidSpillSegmentId
-                ? std::shared_ptr<PipelineSource>(
-                      std::make_shared<TileSegmentReaderSource>(
-                          &ctx->spill_store, probe_segs_[p], p_cnt,
-                          probe_bytes_[p], io_buf_))
-                : std::shared_ptr<PipelineSource>(
-                      std::make_shared<EmptyPipelineSource>());
-        auto local_probe = std::make_shared<OocAdaptiveHashProbeSource>(
-            local_jc, std::move(probe_seg_src),
-            std::vector<std::shared_ptr<PipelineOperator>>{}, "JoinChainProbe");
-        Status probe_st = local_probe->Open(ctx);
+        Status probe_st = probe_cur->Open(ctx);
         if (probe_st.ok()) {
           TileArena feed_arena = MakePipelineWireArena();
           TileView batch;
@@ -4804,8 +4990,8 @@ class JoinPartitionChainSource final : public PipelineSource {
             batch.Reset();
             scratch.Reset();
             feed_arena.Reset();
-            StatusOr<bool> more = local_probe->NextTile(ctx, feed_arena, &batch,
-                                                        kDefaultVectorSize);
+            StatusOr<bool> more = probe_cur->NextTile(ctx, feed_arena, &batch,
+                                                      kDefaultVectorSize);
             if (!more.HasValue()) {
               probe_st = more.GetStatus();
               break;
@@ -4834,12 +5020,14 @@ class JoinPartitionChainSource final : public PipelineSource {
           scratch.Reset();
           feed_arena.ReleaseAll();
           for (const auto& op : post_join_ops_) op->ReleaseScratch();
+          for (size_t i = 1; i < steps_.size(); ++i) {
+            for (const auto& op : steps_[i].probe_ops) op->ReleaseScratch();
+          }
         }
-        // R10: release local probe & hash table + probe segment p before
+        // R10: release local probes, hash tables, and probe segment p before
         // finalizing the downstream sink.
-        local_probe.reset();
-        local_jc->ReleaseResidentMemory();
-        local_jc.reset();
+        probe_cur.reset();
+        ReleaseLocalJcs(local_jcs);
         if (probe_segs_[p] != kInvalidSpillSegmentId) {
           SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
                                          probe_segs_[p]);
@@ -4860,34 +5048,29 @@ class JoinPartitionChainSource final : public PipelineSource {
       active_source_ = std::move(out_src);
       return Status::kSuccess;
     }
+    for (size_t i = 1; i < steps_.size(); ++i) {
+      for (const auto& op : steps_[i].probe_ops) op->MarkObservedComplete();
+    }
     for (const auto& op : post_join_ops_) op->MarkObservedComplete();
     return Status::kSuccess;
   }
 
-  OocHashJoinSpec orig_spec_;
-  JoinOutputLayout orig_output_layout_;
-  bool orig_probe_may_promote_ci_{false};
-  std::shared_ptr<PipelineSource> build_source_;
-  std::vector<std::shared_ptr<PipelineOperator>> build_ops_;
+  std::vector<JoinStep> steps_;
   std::shared_ptr<PipelineSource> probe_source_;
-  std::vector<std::shared_ptr<PipelineOperator>> probe_ops_;
   std::vector<std::shared_ptr<PipelineOperator>> post_join_ops_;
-  std::vector<PartitionKeyColumn> build_key_spec_;
   std::vector<PartitionKeyColumn> probe_key_spec_;
   PipelinePartitionChain::SinkFactory sink_factory_;
-  size_t build_stage_id_{0};
   size_t probe_stage_id_{0};
   std::shared_ptr<PipelinePartitionChain::Telemetry> telemetry_;
   SpillStore* spill_store_{nullptr};
   SpillStore::LifetimeTokenHandle spill_store_alive_;
   size_t num_parts_{0};
   size_t io_buf_{4096};
-  std::vector<SpillSegmentId> build_segs_;
-  std::vector<uint64_t> build_counts_;
-  std::vector<uint64_t> build_bytes_;
   std::vector<SpillSegmentId> probe_segs_;
   std::vector<uint64_t> probe_counts_;
   std::vector<uint64_t> probe_bytes_;
+  std::vector<std::shared_ptr<OocHashJoinContext>> active_local_jcs_;
+  std::optional<size_t> active_probe_part_;
   size_t next_part_{0};
   uint64_t live_partitions_{0};
   bool opened_{false};
@@ -4934,11 +5117,19 @@ class JoinPartitionChainSource final : public PipelineSource {
           return false;
         }
         const Collation sc_coll = static_cast<Collation>(sc.GetCollation());
+        const Collation expr_coll = CollationOfExpression(e);
+        if ((expr_coll == Collation::kCaseInsensitive &&
+             sc_coll == Collation::kBinary) ||
+            (expr_coll == Collation::kBinary &&
+             sc_coll == Collation::kCaseInsensitive)) {
+          return false;
+        }
         const Collation ec =
-            (CollationOfExpression(e) == Collation::kCaseInsensitive ||
+            (expr_coll == Collation::kCaseInsensitive ||
              sc_coll == Collation::kCaseInsensitive)
                 ? Collation::kCaseInsensitive
-                : sc_coll;
+                : (expr_coll == Collation::kBinary ? Collation::kBinary
+                                                   : sc_coll);
         if (ec != key.collation) return false;
         key.slot = static_cast<slot_t>(off);
       }
@@ -6047,31 +6238,16 @@ Status PipelineRunner::AutoWirePartitionChains(
     const size_t op_budget = ctx_->OperatorBudgetBytes();
     return !ctx_->grant.Unlimited() && op_budget > 0 && est_ws > op_budget;
   };
-  auto count_deferred_readers =
-      [&](const DeferredPipelineSource* target) -> size_t {
+  auto count_source_uses = [&](const PipelineSource* target) -> size_t {
     if (!target) return 0;
     size_t n = 0;
     for (const auto& st : stages_) {
       if (st.completed) continue;
-      if (st.source.get() == target) ++n;
-      if (const auto* pr =
-              dynamic_cast<const OocAdaptiveHashProbeSource*>(st.source.get());
-          pr != nullptr && pr->ProbeInput() == target) {
-        ++n;
-      }
-    }
-    return n;
-  };
-  auto count_raw_source_uses = [&](const PipelineSource* target) -> size_t {
-    if (!target) return 0;
-    size_t n = 0;
-    for (const auto& st : stages_) {
-      if (st.completed) continue;
-      if (st.source.get() == target) ++n;
-      if (const auto* pr =
-              dynamic_cast<const OocAdaptiveHashProbeSource*>(st.source.get());
-          pr != nullptr && pr->ProbeInput() == target) {
-        ++n;
+      const PipelineSource* cur = st.source.get();
+      while (cur != nullptr) {
+        if (cur == target) ++n;
+        const auto* pr = dynamic_cast<const OocAdaptiveHashProbeSource*>(cur);
+        cur = pr != nullptr ? pr->ProbeInput() : nullptr;
       }
     }
     return n;
@@ -6080,155 +6256,221 @@ Status PipelineRunner::AutoWirePartitionChains(
     const auto* d = dynamic_cast<const DeferredPipelineSource*>(src);
     return d != nullptr && d->OnDemand();
   };
-
-  // Pass 1: Co-partitioned HashJoin (OocHashBuildSink +
-  // OocAdaptiveHashProbeSource) -> GroupAgg/Distinct when K_join ⊆ K_down.
-  for (size_t b = 0; b + 1 < stages_.size(); ++b) {
-    if (stages_[b].completed || stages_[b].inherited ||
-        stages_[b].output_binding != nullptr || stages_[b].source == nullptr ||
-        is_on_demand_deferred(stages_[b].source.get()) ||
-        IsInActivePartitionChain(graph_.partition_chains, chain_active, b)) {
-      continue;
-    }
-    auto* hb = dynamic_cast<OocHashBuildSink*>(stages_[b].sink.get());
-    if (hb == nullptr || hb->State() == nullptr) continue;
-    const OocHashJoinContext& jc = *hb->State();
+  auto is_safe_join_ctx = [](const OocHashJoinContext& jc,
+                             bool require_probe_side_build) noexcept -> bool {
     const OocHashJoinSpec& spec = jc.spec;
     if (jc.finalized || jc.spilled || jc.probe_opened || jc.any_null_safe ||
         spec.semi_reduction || spec.surrogate_dim_spec.has_value() ||
         spec.left_cols.empty() ||
         spec.left_cols.size() != spec.right_cols.size()) {
-      continue;
+      return false;
     }
     if (spec.kind != JoinKind::kInner && spec.kind != JoinKind::kLeftOuter &&
         spec.kind != JoinKind::kSemi && spec.kind != JoinKind::kAnti) {
-      continue;
+      return false;
     }
-
-    std::optional<size_t> probe_stage;
-    bool unique_jc_use = true;
+    if (require_probe_side_build &&
+        (spec.build_left || spec.preserve_probe_order)) {
+      return false;
+    }
+    return true;
+  };
+  auto find_unique_build_stage =
+      [&](const OocHashJoinContext& jc,
+          size_t probe_stage) -> std::optional<size_t> {
+    std::optional<size_t> build_stage;
+    size_t probe_refs = 0;
     for (size_t s = 0; s < stages_.size(); ++s) {
-      if (s == b) continue;
-      if (const auto* other_hb =
+      if (const auto* hb =
               dynamic_cast<const OocHashBuildSink*>(stages_[s].sink.get());
-          other_hb != nullptr && other_hb->State() == &jc) {
-        unique_jc_use = false;
-        break;
+          hb != nullptr && hb->State() == &jc) {
+        if (build_stage.has_value() || s >= probe_stage) return std::nullopt;
+        build_stage = s;
       }
-      if (const auto* pr = dynamic_cast<const OocAdaptiveHashProbeSource*>(
-              stages_[s].source.get());
-          pr != nullptr && pr->State() == &jc) {
-        if (probe_stage.has_value() || s <= b) {
-          unique_jc_use = false;
-          break;
+      const PipelineSource* cur = stages_[s].source.get();
+      while (cur != nullptr) {
+        const auto* pr = dynamic_cast<const OocAdaptiveHashProbeSource*>(cur);
+        if (pr == nullptr) break;
+        if (pr->State() == &jc) {
+          if (s != probe_stage || ++probe_refs > 1) return std::nullopt;
         }
-        probe_stage = s;
+        cur = pr->ProbeInput();
       }
     }
-    if (!unique_jc_use || !probe_stage.has_value()) continue;
-    const size_t p = *probe_stage;
-    if (stages_[p].completed || stages_[p].inherited ||
-        stages_[p].sink == nullptr ||
-        IsInActivePartitionChain(graph_.partition_chains, chain_active, p)) {
-      continue;
+    if (!build_stage.has_value() || probe_refs != 1) return std::nullopt;
+    const size_t b = *build_stage;
+    if (stages_[b].completed || stages_[b].inherited ||
+        stages_[b].output_binding != nullptr || stages_[b].source == nullptr ||
+        is_on_demand_deferred(stages_[b].source.get()) ||
+        IsInActivePartitionChain(graph_.partition_chains, chain_active, b)) {
+      return std::nullopt;
     }
-    // Fail closed if any stage other than p waits on b's publication.
-    bool other_waits_on_b = false;
-    for (size_t r = 0; r < stages_.size(); ++r) {
-      if (r == b || r == p || stages_[r].layout == nullptr) continue;
-      for (const auto& pub : stages_[r].layout->publications) {
-        if (pub.writer == b) {
-          other_waits_on_b = true;
-          break;
+    return build_stage;
+  };
+  auto is_ci_binary_conflict = [](Collation a, Collation b) noexcept -> bool {
+    return (a == Collation::kCaseInsensitive && b == Collation::kBinary) ||
+           (a == Collation::kBinary && b == Collation::kCaseInsensitive);
+  };
+  // Maps one key column at the output of `cand[from_join]` (or after
+  // `tail_ops` for a downstream sink) backward into a left-side key slot of
+  // `cand[0]` (allowing right-side keys only through `kInner` joins).
+  auto map_key_to_j0_left =
+      [&](std::span<OocAdaptiveHashProbeSource* const> cand, size_t from_join,
+          std::span<const std::shared_ptr<PipelineOperator>> tail_ops,
+          PartitionKeyColumn key) -> std::optional<PartitionKeyColumn> {
+    if (!tail_ops.empty()) {
+      std::vector<PartitionKeyColumn> tmp;
+      if (!MapPartitionKeysBackwardThroughOps(tail_ops, {&key, 1}, &tmp,
+                                              /*allow_filter=*/true) ||
+          tmp.size() != 1) {
+        return std::nullopt;
+      }
+      key = tmp[0];
+    }
+    for (size_t m = from_join + 1; m-- > 0;) {
+      const OocHashJoinContext& jc_m = *cand[m]->State();
+      const OocHashJoinSpec& sp_m = jc_m.spec;
+      if (!jc_m.output_layout.slots.empty()) {
+        if (key.slot >= jc_m.output_layout.slots.size()) return std::nullopt;
+        key.slot = static_cast<slot_t>(jc_m.output_layout.slots[key.slot]);
+      }
+      const size_t lw_m = sp_m.left_schema.ColumnCount();
+      if (m == 0) {
+        if (key.slot < lw_m) return key;
+        if (sp_m.kind != JoinKind::kInner) return std::nullopt;
+        for (size_t j = 0; j < sp_m.left_cols.size(); ++j) {
+          if (key.slot == lw_m + sp_m.right_cols[j]) {
+            key.slot = sp_m.left_cols[j];
+            return key;
+          }
         }
+        return std::nullopt;
       }
-      if (other_waits_on_b) break;
-    }
-    if (other_waits_on_b) continue;
-
-    if (p + 1 < stages_.size()) {
-      if (!stages_[p].output_binding || stages_[p].output_binding->OnDemand() ||
-          count_deferred_readers(stages_[p].output_binding.get()) > 1) {
-        continue;
-      }
-    } else if (*root_chain_source != nullptr) {
-      continue;
-    }
-
-    auto* probe_src =
-        dynamic_cast<OocAdaptiveHashProbeSource*>(stages_[p].source.get());
-    if (!probe_src || !probe_src->ProbeSourcePtr() ||
-        is_on_demand_deferred(probe_src->ProbeInput()) ||
-        stages_[b].source.get() == probe_src->ProbeInput() ||
-        count_raw_source_uses(stages_[b].source.get()) != 1 ||
-        count_raw_source_uses(probe_src->ProbeInput()) != 1) {
-      continue;
-    }
-
-    std::optional<PartitionChainParticipant> part =
-        stages_[p].sink->DescribePartitionChainParticipant(&jc);
-    if (!part.has_value() || part->in_keys.empty() || !part->factory) continue;
-
-    std::vector<PartitionKeyColumn> mapped_keys;
-    if (!MapPartitionKeysBackwardThroughOps(stages_[p].operators, part->in_keys,
-                                            &mapped_keys,
-                                            /*allow_filter=*/true)) {
-      continue;
-    }
-    if (!jc.output_layout.slots.empty()) {
-      bool layout_ok = true;
-      for (PartitionKeyColumn& key : mapped_keys) {
-        if (key.slot >= jc.output_layout.slots.size()) {
-          layout_ok = false;
-          break;
+      if (key.slot >= lw_m) {
+        if (sp_m.kind != JoinKind::kInner) return std::nullopt;
+        bool found = false;
+        for (size_t j = 0; j < sp_m.left_cols.size(); ++j) {
+          if (key.slot == lw_m + sp_m.right_cols[j]) {
+            key.slot = sp_m.left_cols[j];
+            found = true;
+            break;
+          }
         }
-        key.slot = static_cast<slot_t>(jc.output_layout.slots[key.slot]);
+        if (!found) return std::nullopt;
       }
-      if (!layout_ok) continue;
+      std::vector<PartitionKeyColumn> tmp;
+      if (!MapPartitionKeysBackwardThroughOps(cand[m]->ProbeOps(), {&key, 1},
+                                              &tmp, /*allow_filter=*/true) ||
+          tmp.size() != 1) {
+        return std::nullopt;
+      }
+      key = tmp[0];
     }
+    return std::nullopt;
+  };
 
-    const size_t left_cols = spec.left_schema.ColumnCount();
-    const size_t right_cols = spec.right_schema.ColumnCount();
-    std::vector<PartitionKeyColumn> build_keys;
+  struct JoinChainPlan {
+    std::vector<OocAdaptiveHashProbeSource*> probes;
+    std::vector<size_t> build_stages;
+    std::vector<std::vector<PartitionKeyColumn>> build_keys;
     std::vector<PartitionKeyColumn> probe_keys;
-    build_keys.reserve(spec.left_cols.size());
-    probe_keys.reserve(spec.left_cols.size());
-    bool keys_match = true;
-    for (size_t j = 0; j < spec.left_cols.size(); ++j) {
-      const slot_t lk = spec.left_cols[j];
-      const slot_t rk = spec.right_cols[j];
-      if (lk >= left_cols || rk >= right_cols) {
-        keys_match = false;
-        break;
+    std::optional<PartitionChainParticipant> down_part;
+    size_t est_ws{0};
+  };
+  auto try_build_join_chain_plan =
+      [&](size_t p, std::span<OocAdaptiveHashProbeSource* const> cand,
+          const std::optional<PartitionChainParticipant>& down_part)
+      -> std::optional<JoinChainPlan> {
+    const size_t len = cand.size();
+    if (len == 0 || (len == 1 && !down_part.has_value())) return std::nullopt;
+    const bool multi = len >= 2;
+
+    std::vector<size_t> build_stages;
+    build_stages.reserve(len);
+    std::unordered_set<size_t> build_set;
+    std::unordered_set<const PipelineSource*> build_src_set;
+    for (size_t i = 0; i < len; ++i) {
+      if (!cand[i] ||
+          ((multi || !down_part.has_value()) && cand[i]->HasIdEmission()) ||
+          cand[i]->State() == nullptr) {
+        return std::nullopt;
       }
-      const Column& lc = spec.left_schema.GetColumn(lk);
-      const Column& rc = spec.right_schema.GetColumn(rk);
+      const OocHashJoinContext& jc_i = *cand[i]->State();
+      if (!is_safe_join_ctx(jc_i, multi)) return std::nullopt;
+      const auto b_opt = find_unique_build_stage(jc_i, p);
+      if (!b_opt.has_value() || !build_set.insert(*b_opt).second) {
+        return std::nullopt;
+      }
+      const PipelineSource* b_src = stages_[*b_opt].source.get();
+      if (count_source_uses(b_src) != 1 ||
+          !build_src_set.insert(b_src).second) {
+        return std::nullopt;
+      }
+      build_stages.push_back(*b_opt);
+    }
+    const bool forced_spill =
+        ctx_->grant.SpillRequested() ||
+        ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    // Fail closed if any stage outside this chain waits on an absorbed build
+    // stage's publication. Intra-chain waits between absorbed OocHashBuildSinks
+    // are optional dynamic-filter dependencies disabled inside the chain; only
+    // drop them when spill is forced/requested so resident runs keep scan RF
+    // pushdown.
+    for (size_t b_i : build_stages) {
+      for (size_t r = 0; r < stages_.size(); ++r) {
+        if (r == p || stages_[r].layout == nullptr) continue;
+        if (forced_spill && build_set.contains(r)) continue;
+        for (const auto& pub : stages_[r].layout->publications) {
+          if (pub.writer == b_i) return std::nullopt;
+        }
+      }
+    }
+    const std::shared_ptr<PipelineSource> leaf_probe =
+        cand[0]->ProbeSourcePtr();
+    if (!leaf_probe || is_on_demand_deferred(leaf_probe.get()) ||
+        build_src_set.contains(leaf_probe.get()) ||
+        count_source_uses(leaf_probe.get()) != 1) {
+      return std::nullopt;
+    }
+
+    const OocHashJoinContext& jc0 = *cand[0]->State();
+    const OocHashJoinSpec& spec0 = jc0.spec;
+    const size_t left_cols0 = spec0.left_schema.ColumnCount();
+    const size_t right_cols0 = spec0.right_schema.ColumnCount();
+    const size_t num_keys = spec0.left_cols.size();
+
+    std::vector<PartitionKeyColumn> j0_raw_left_keys;
+    j0_raw_left_keys.reserve(num_keys);
+    std::vector<PartitionKeyColumn> build0_keys;
+    std::vector<PartitionKeyColumn> probe_keys;
+    build0_keys.reserve(num_keys);
+    probe_keys.reserve(num_keys);
+    bool has_varchar_key = false;
+    for (size_t q = 0; q < num_keys; ++q) {
+      const slot_t lk = spec0.left_cols[q];
+      const slot_t rk = spec0.right_cols[q];
+      if (lk >= left_cols0 || rk >= right_cols0) return std::nullopt;
+      const Column& lc = spec0.left_schema.GetColumn(lk);
+      const Column& rc = spec0.right_schema.GetColumn(rk);
       const Collation lc_coll = static_cast<Collation>(lc.GetCollation());
       const Collation rc_coll = static_cast<Collation>(rc.GetCollation());
       if (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
-          lc_coll != rc_coll) {
-        keys_match = false;
-        break;
+          lc_coll != rc_coll || is_ci_binary_conflict(lc_coll, rc_coll)) {
+        return std::nullopt;
       }
-      bool covered = false;
-      for (const PartitionKeyColumn& dk : mapped_keys) {
-        const bool slot_matches =
-            dk.slot == lk ||
-            (spec.kind == JoinKind::kInner && dk.slot == left_cols + rk);
-        if (slot_matches && dk.type == lc.Type() &&
-            dk.is_unsigned == lc.IsUnsigned() && dk.collation == lc_coll) {
-          covered = true;
-          break;
+      if (lc.Type() == ValueType::kVarChar) {
+        has_varchar_key = true;
+        if (multi && jc0.probe_may_promote_ci &&
+            lc_coll == Collation::kBinary) {
+          return std::nullopt;
         }
       }
-      if (!covered) {
-        keys_match = false;
-        break;
-      }
-      // Fold VARCHAR partition keys case-insensitively (matching
-      // ComputeJoinTilePartitionHashes; HashStringPartitionKey skips JSON) so
-      // build- or probe-side runtime `und:ci` promotion (and `und:ci` vs
-      // `binary` conflicts) always co-locate matching keys in one partition.
+      j0_raw_left_keys.push_back(PartitionKeyColumn{
+          .slot = lk,
+          .type = lc.Type(),
+          .is_unsigned = lc.IsUnsigned(),
+          .collation = lc_coll,
+      });
       const Collation hash_coll = lc.Type() == ValueType::kVarChar
                                       ? Collation::kCaseInsensitive
                                       : lc_coll;
@@ -6244,32 +6486,215 @@ Status PipelineRunner::AutoWirePartitionChains(
           .is_unsigned = rc.IsUnsigned(),
           .collation = hash_coll,
       };
-      if (spec.build_left) {
-        build_keys.push_back(left_pk);
+      if (spec0.build_left) {
+        build0_keys.push_back(left_pk);
         probe_keys.push_back(right_pk);
       } else {
-        build_keys.push_back(right_pk);
+        build0_keys.push_back(right_pk);
         probe_keys.push_back(left_pk);
       }
     }
-    if (!keys_match) continue;
 
-    const size_t b_obs = stages_[b].source->ObservedStateBytes().value_or(
-        stages_[b].source->EstimatedRowCount().value_or(0) * size_t{64});
-    const size_t b_bytes = std::max(spec.estimated_build_bytes, b_obs);
+    std::vector<std::vector<PartitionKeyColumn>> build_keys(len);
+    build_keys[0] = std::move(build0_keys);
+    for (size_t i = 1; i < len; ++i) {
+      const OocHashJoinContext& jc_i = *cand[i]->State();
+      const OocHashJoinSpec& spec_i = jc_i.spec;
+      if (has_varchar_key &&
+          jc_i.probe_may_promote_ci != jc0.probe_may_promote_ci) {
+        return std::nullopt;
+      }
+      const size_t lw_i = spec_i.left_schema.ColumnCount();
+      const size_t rw_i = spec_i.right_schema.ColumnCount();
+      std::vector<std::optional<PartitionKeyColumn>> mapped_probe_keys(
+          spec_i.left_cols.size());
+      for (size_t j = 0; j < spec_i.left_cols.size(); ++j) {
+        const slot_t lk = spec_i.left_cols[j];
+        const slot_t rk = spec_i.right_cols[j];
+        if (lk >= lw_i || rk >= rw_i) return std::nullopt;
+        const Column& lc = spec_i.left_schema.GetColumn(lk);
+        const Column& rc = spec_i.right_schema.GetColumn(rk);
+        const Collation lc_coll = static_cast<Collation>(lc.GetCollation());
+        const Collation rc_coll = static_cast<Collation>(rc.GetCollation());
+        if (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
+            lc_coll != rc_coll || is_ci_binary_conflict(lc_coll, rc_coll)) {
+          return std::nullopt;
+        }
+        if (lc.Type() == ValueType::kVarChar && jc_i.probe_may_promote_ci &&
+            lc_coll == Collation::kBinary) {
+          return std::nullopt;
+        }
+        const PartitionKeyColumn pk{
+            .slot = lk,
+            .type = lc.Type(),
+            .is_unsigned = lc.IsUnsigned(),
+            .collation = lc_coll,
+        };
+        mapped_probe_keys[j] =
+            map_key_to_j0_left(cand, i - 1, cand[i]->ProbeOps(), pk);
+      }
+      build_keys[i].reserve(num_keys);
+      for (const PartitionKeyColumn& req : j0_raw_left_keys) {
+        std::optional<slot_t> matched_rk;
+        for (size_t j = 0; j < mapped_probe_keys.size(); ++j) {
+          if (mapped_probe_keys[j].has_value() &&
+              *mapped_probe_keys[j] == req) {
+            matched_rk = spec_i.right_cols[j];
+            break;
+          }
+        }
+        if (!matched_rk.has_value()) return std::nullopt;
+        const Collation hash_coll = req.type == ValueType::kVarChar
+                                        ? Collation::kCaseInsensitive
+                                        : req.collation;
+        build_keys[i].push_back(PartitionKeyColumn{
+            .slot = *matched_rk,
+            .type = req.type,
+            .is_unsigned = req.is_unsigned,
+            .collation = hash_coll,
+        });
+      }
+    }
+
+    if (down_part.has_value()) {
+      std::vector<std::optional<PartitionKeyColumn>> mapped_down;
+      mapped_down.reserve(down_part->in_keys.size());
+      for (const PartitionKeyColumn& dk : down_part->in_keys) {
+        mapped_down.push_back(
+            map_key_to_j0_left(cand, len - 1, stages_[p].operators, dk));
+      }
+      for (const PartitionKeyColumn& req : j0_raw_left_keys) {
+        bool covered = false;
+        for (const auto& md : mapped_down) {
+          if (md.has_value() && *md == req) {
+            covered = true;
+            break;
+          }
+        }
+        if (!covered) return std::nullopt;
+      }
+    } else {
+      std::vector<PartitionKeyColumn> empty_mapped;
+      if (!MapPartitionKeysBackwardThroughOps(stages_[p].operators, {},
+                                              &empty_mapped,
+                                              /*allow_filter=*/true)) {
+        return std::nullopt;
+      }
+    }
+
+    size_t est_ws = 0;
+    for (size_t i = 0; i < len; ++i) {
+      const size_t b = build_stages[i];
+      const size_t b_obs = stages_[b].source->ObservedStateBytes().value_or(
+          stages_[b].source->EstimatedRowCount().value_or(0) * size_t{64});
+      const size_t b_bytes =
+          std::max(cand[i]->State()->spec.estimated_build_bytes, b_obs);
+      est_ws = sat_add_bytes(est_ws, b_bytes);
+    }
+    // A root join chain streams its probe input rather than buffering it; only
+    // count probe rows toward working-set pressure when a downstream blocking
+    // sink is absorbed.
+    const size_t outer_probe_est =
+        cand.back()->State()->spec.estimated_probe_rows * size_t{32};
     const size_t p_bytes =
-        std::max<size_t>(part->estimated_working_set_bytes,
-                         spec.estimated_probe_rows * size_t{32});
-    const size_t est_ws = sat_add_bytes(b_bytes, p_bytes);
-    if (!is_constrained(est_ws)) continue;
+        down_part.has_value()
+            ? std::max<size_t>(down_part->estimated_working_set_bytes,
+                               outer_probe_est)
+            : 0;
+    est_ws = sat_add_bytes(est_ws, p_bytes);
 
-    capture_absorbed_explain(b);
+    return JoinChainPlan{
+        .probes =
+            std::vector<OocAdaptiveHashProbeSource*>(cand.begin(), cand.end()),
+        .build_stages = std::move(build_stages),
+        .build_keys = std::move(build_keys),
+        .probe_keys = std::move(probe_keys),
+        .down_part = down_part,
+        .est_ws = est_ws,
+    };
+  };
+
+  // Pass 1: Co-partitioned HashJoin -> ... -> HashJoin ->
+  // [GroupAgg/Distinct/Window] (and root HashJoin -> ... -> HashJoin) when
+  // keys are compatible (K_0 ⊆ K_i and K_0 ⊆ K_down).
+  for (size_t p = 0; p < stages_.size(); ++p) {
+    if (stages_[p].completed || stages_[p].inherited ||
+        IsInActivePartitionChain(graph_.partition_chains, chain_active, p)) {
+      continue;
+    }
+    auto* outer_probe =
+        dynamic_cast<OocAdaptiveHashProbeSource*>(stages_[p].source.get());
+    if (!outer_probe) continue;
+
+    if (p + 1 < stages_.size()) {
+      if (!stages_[p].output_binding || stages_[p].output_binding->OnDemand() ||
+          count_source_uses(stages_[p].output_binding.get()) > 1) {
+        continue;
+      }
+    } else if (*root_chain_source != nullptr) {
+      continue;
+    }
+
+    std::vector<OocAdaptiveHashProbeSource*> stack;
+    for (PipelineSource* cur = outer_probe; cur != nullptr;) {
+      auto* pr = dynamic_cast<OocAdaptiveHashProbeSource*>(cur);
+      if (!pr) break;
+      stack.push_back(pr);
+      cur = pr->ProbeSourcePtr().get();
+    }
+    std::reverse(stack.begin(), stack.end());
+
+    std::optional<PartitionChainParticipant> down_part;
+    if (stages_[p].sink != nullptr) {
+      if (outer_probe->State() == nullptr) continue;
+      down_part = stages_[p].sink->DescribePartitionChainParticipant(
+          outer_probe->State());
+      if (!down_part.has_value() || down_part->in_keys.empty() ||
+          !down_part->factory) {
+        continue;
+      }
+    } else if (stack.size() < 2 || p + 1 != stages_.size()) {
+      continue;
+    }
+
+    std::optional<JoinChainPlan> best_plan;
+    const size_t min_len = down_part.has_value() ? 1 : 2;
+    for (size_t len = min_len; len <= stack.size(); ++len) {
+      const std::span<OocAdaptiveHashProbeSource* const> cand(
+          stack.data() + (stack.size() - len), len);
+      std::optional<JoinChainPlan> plan =
+          try_build_join_chain_plan(p, cand, down_part);
+      if (!plan.has_value()) continue;
+      best_plan = std::move(plan);
+    }
+    if (!best_plan.has_value() || !is_constrained(best_plan->est_ws)) continue;
+
+    std::vector<JoinPartitionChainSource::JoinStep> steps;
+    steps.reserve(best_plan->probes.size());
+    for (size_t i = 0; i < best_plan->probes.size(); ++i) {
+      const size_t b = best_plan->build_stages[i];
+      capture_absorbed_explain(b);
+      const OocHashJoinContext& jc_i = *best_plan->probes[i]->State();
+      steps.push_back(JoinPartitionChainSource::JoinStep{
+          .orig_spec = jc_i.spec,
+          .orig_output_layout = jc_i.output_layout,
+          .orig_probe_may_promote_ci = jc_i.probe_may_promote_ci,
+          .build_source = stages_[b].source,
+          .build_ops = stages_[b].operators,
+          .probe_ops = best_plan->probes[i]->ProbeOps(),
+          .build_key_spec = std::move(best_plan->build_keys[i]),
+          .build_stage_id = b,
+      });
+    }
     auto tel = std::make_shared<PipelinePartitionChain::Telemetry>();
+    PipelinePartitionChain::SinkFactory sink_factory;
+    if (best_plan->down_part.has_value()) {
+      sink_factory = std::move(best_plan->down_part->factory);
+    }
     auto chain_src = std::make_shared<JoinPartitionChainSource>(
-        spec, jc.output_layout, jc.probe_may_promote_ci, stages_[b].source,
-        stages_[b].operators, probe_src->ProbeSourcePtr(),
-        probe_src->ProbeOps(), stages_[p].operators, std::move(build_keys),
-        std::move(probe_keys), std::move(part->factory), b, p, std::move(tel));
+        std::move(steps), best_plan->probes[0]->ProbeSourcePtr(),
+        stages_[p].operators, std::move(best_plan->probe_keys),
+        std::move(sink_factory), p, std::move(tel));
     stages_[p].source = chain_src;
     if (p + 1 < stages_.size()) {
       RETURN_IF_FAIL(stages_[p].output_binding->Bind(
@@ -6282,7 +6707,9 @@ Status PipelineRunner::AutoWirePartitionChains(
       }
       *root_chain_source = std::move(chain_src);
     }
-    stages_[b].completed = true;
+    for (size_t b : best_plan->build_stages) {
+      stages_[b].completed = true;
+    }
     stages_[p].completed = true;
     ++ctx_->partition_chains_wired;
   }
@@ -6301,7 +6728,7 @@ Status PipelineRunner::AutoWirePartitionChains(
         IsInActivePartitionChain(graph_.partition_chains, chain_active, s) ||
         IsInActivePartitionChain(graph_.partition_chains, chain_active,
                                  s + 1) ||
-        count_deferred_readers(stages_[s].output_binding.get()) != 1) {
+        count_source_uses(stages_[s].output_binding.get()) != 1) {
       continue;
     }
     if (stages_[s + 1].layout != nullptr) {
@@ -6321,7 +6748,7 @@ Status PipelineRunner::AutoWirePartitionChains(
     if (s + 2 < stages_.size()) {
       if (!stages_[s + 1].output_binding ||
           stages_[s + 1].output_binding->OnDemand() ||
-          count_deferred_readers(stages_[s + 1].output_binding.get()) > 1) {
+          count_source_uses(stages_[s + 1].output_binding.get()) > 1) {
         continue;
       }
     } else if (*root_chain_source != nullptr) {
@@ -6722,16 +7149,80 @@ Status PipelineRunner::EvaluateL1aWaveBoundary(
                   b_rows >= pr && (b_rows - pr) >= 64ULL;
               if (bytes_trigger || rows_trigger) {
                 evaluated_candidate = true;
+                constexpr uint64_t kMinRowBytesU64 =
+                    static_cast<uint64_t>(cost_model::kMinHashJoinRowBytes);
                 const uint64_t br_cost =
-                    b_rows_opt.has_value() ? b_rows : bb / 32ULL;
+                    b_rows_opt.has_value()
+                        ? b_rows
+                        : (bb > 0 ? std::max<uint64_t>(1, bb / kMinRowBytesU64)
+                                  : 0ULL);
                 const uint64_t pr_cost =
-                    p_rows_opt.has_value() ? pr : pb / 32ULL;
-                const uint64_t old_ns = sat_add(
-                    sat_add(sat_mul(120ULL, br_cost), sat_mul(40ULL, pr_cost)),
-                    bb / 4ULL);
-                const uint64_t new_ns = sat_add(
-                    sat_add(sat_mul(120ULL, pr_cost), sat_mul(40ULL, br_cost)),
-                    pb / 4ULL);
+                    p_rows_opt.has_value()
+                        ? pr
+                        : (pb > 0 ? std::max<uint64_t>(1, pb / kMinRowBytesU64)
+                                  : 0ULL);
+                const double b_row_bytes =
+                    br_cost > 0 ? std::max(cost_model::kMinHashJoinRowBytes,
+                                           static_cast<double>(bb) /
+                                               static_cast<double>(br_cost))
+                                : cost_model::kMinHashJoinRowBytes;
+                const double p_row_bytes =
+                    pr_cost > 0 ? std::max(cost_model::kMinHashJoinRowBytes,
+                                           static_cast<double>(pb) /
+                                               static_cast<double>(pr_cost))
+                                : cost_model::kMinHashJoinRowBytes;
+                const auto& pb_budget = ProcessMemoryBudget::Global();
+                const bool always_spill = pb_budget.AlwaysSpillEnabled();
+                const bool has_ov_budget =
+                    cur_ov != nullptr &&
+                    cur_ov->memory_budget_bytes.has_value();
+                size_t eff_budget = has_ov_budget ? *cur_ov->memory_budget_bytes
+                                                  : ctx_->OperatorBudgetBytes();
+                if (!has_ov_budget && pb_budget.OpMemoryOverrideBytes() == 0) {
+                  if (const size_t qlim = QueryMemoryBudget::Global().Limit();
+                      qlim > 0) {
+                    const size_t q_op =
+                        std::max<size_t>(size_t{256} << 10, qlim / 4);
+                    eff_budget =
+                        eff_budget > 0 ? std::min(eff_budget, q_op) : q_op;
+                  }
+                }
+                if (always_spill) {
+                  constexpr size_t kSpillCap = size_t{256} << 10;
+                  eff_budget = eff_budget > 0 ? std::min(eff_budget, kSpillCap)
+                                              : kSpillCap;
+                }
+                const size_t hj_dop =
+                    (cur_ov != nullptr && cur_ov->dop_limit.has_value())
+                        ? std::min(ctx_->permitted_dop,
+                                   std::max<size_t>(1, *cur_ov->dop_limit))
+                        : ctx_->permitted_dop;
+                const double old_cost =
+                    cost_model::EstimateHashJoinCost(
+                        static_cast<double>(br_cost),
+                        static_cast<double>(pr_cost), b_row_bytes, p_row_bytes,
+                        static_cast<double>(eff_budget), always_spill, hj_dop)
+                        .total;
+                const double new_cost =
+                    cost_model::EstimateHashJoinCost(
+                        static_cast<double>(pr_cost),
+                        static_cast<double>(br_cost), p_row_bytes, b_row_bytes,
+                        static_cast<double>(eff_budget), always_spill, hj_dop)
+                        .total;
+                auto cost_to_ns = [](double cost) noexcept -> uint64_t {
+                  constexpr double kNsPerCostUnit = 100.0;
+                  constexpr double kTwoTo64 = 18446744073709551616.0;
+                  if (std::isnan(cost) || cost <= 0.0) {
+                    return 0ULL;
+                  }
+                  const double scaled = cost * kNsPerCostUnit;
+                  if (!std::isfinite(scaled) || scaled >= kTwoTo64) {
+                    return std::numeric_limits<uint64_t>::max();
+                  }
+                  return static_cast<uint64_t>(std::floor(scaled + 0.5));
+                };
+                const uint64_t old_ns = cost_to_ns(old_cost);
+                const uint64_t new_ns = cost_to_ns(new_cost);
                 const uint64_t sync_ns = 2000ULL;
                 const uint64_t compile_ns = 0ULL;
                 const uint64_t handover_ns = 1000ULL;

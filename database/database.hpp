@@ -232,6 +232,16 @@ class Database final : public CatalogReader {
   // Per-table statistics epoch (backed by analyze_generation; incremented on
   // commit only, never on rollback). Case-insensitive on `canonical`.
   [[nodiscard]] uint64_t TableStatsEpoch(std::string_view canonical) const;
+  // Last analyzed row count for `canonical` (0 if unanalyzed).
+  [[nodiscard]] uint64_t TableAnalyzedRows(std::string_view canonical) const;
+  // Per-table template CE feedback drift epoch (bumped when committed DML
+  // crosses the drift threshold or TRUNCATE clears the table).
+  [[nodiscard]] uint64_t TableCeFeedbackDriftEpoch(
+      std::string_view canonical) const;
+  [[nodiscard]] uint64_t CeFeedbackDriftEvents() const noexcept {
+    return ce_feedback_drift_events_.load(std::memory_order_acquire);
+  }
+  void BumpTableCeFeedbackDriftEpoch(std::string_view canonical);
   // Committed per-table layout epoch from PageManager (never bumped by
   // rolled-back DML). Defaults to 1 when no persisted metadata exists yet.
   [[nodiscard]] uint64_t TableLayoutEpoch(page_id_t first_pid) const override;
@@ -275,12 +285,17 @@ class Database final : public CatalogReader {
   // §4.12). Pure data types keep database/ free of executor/detail/ edges.
   static constexpr size_t kMaxSharedCeFeedbackEntries = 4096;
   static constexpr size_t kMaxSharedCeFeedbackTablesPerEntry = 64;
+  // Keep in sync with feedback::CeFeedbackCache::{kDmlDriftMinRows,
+  // kDmlDriftDenominator} (database/ cannot include executor/detail/).
+  static constexpr uint64_t kSharedCeDmlDriftMinRows = 64;
+  static constexpr uint64_t kSharedCeDmlDriftDenominator = 10;
   struct SharedCeFeedbackTableMeta {
     std::string table;  // lowercase canonical
     page_id_t first_pid{0};
     uint64_t layout_epoch{1};
     uint64_t stats_epoch{0};
     int64_t analyzed_at_ms{0};
+    uint64_t drift_epoch{0};
   };
   struct SharedCeFeedbackExactEntry {
     uint64_t plan_signature{0};
@@ -306,7 +321,8 @@ class Database final : public CatalogReader {
   };
   [[nodiscard]] SharedCeFeedbackSnapshot ExportSharedCeFeedback() const;
   void MergeSharedCeFeedback(const SharedCeFeedbackSnapshot& snap);
-  void InvalidateSharedCeFeedbackTable(std::string_view canonical);
+  void InvalidateSharedCeFeedbackTable(std::string_view canonical,
+                                       bool exact_only = false);
   void InvalidateSharedCeFeedbackTables(std::span<const std::string> tables);
   void ClearSharedCeFeedback();
   Status PersistSharedCeFeedback();
@@ -574,6 +590,9 @@ class Database final : public CatalogReader {
     uint64_t committed_mutations{0};
     uint64_t committed_deleted_mutations{0};
     uint64_t analyze_generation{0};
+    uint64_t ce_feedback_drift_epoch{0};
+    uint64_t ce_drift_base_mutations{0};
+    uint64_t ce_drift_base_deleted{0};
     uint64_t layout_generation{0};
     int64_t persisted_analyzed_at_ms{0};
     // Monotonic (steady_clock) timestamp in ms; may be negative after reopen
@@ -593,6 +612,17 @@ class Database final : public CatalogReader {
     bool needs_auto_analyze{false};
     bool in_flight{false};
   };
+  struct TableCeFreshnessSnapshot {
+    uint64_t analyzed_rows{0};
+    uint64_t committed_mutations{0};
+    uint64_t committed_deleted_mutations{0};
+    uint64_t stats_epoch{0};
+    uint64_t drift_epoch{0};
+    int64_t analyzed_at_ms{0};
+  };
+  [[nodiscard]] TableCeFreshnessSnapshot ReadTableCeFreshness(
+      std::string_view canonical) const;
+
   void MarkTableStatsPublished(std::string_view canonical_name,
                                page_id_t first_pid, uint64_t layout_generation,
                                uint64_t rows,
@@ -681,6 +711,7 @@ class Database final : public CatalogReader {
   std::atomic<uint64_t> pending_auto_analyze_hint_{0};
   std::atomic<uint64_t> dirty_tables_hint_{0};
   std::atomic<uint64_t> dml_mutation_epoch_{0};
+  std::atomic<uint64_t> ce_feedback_drift_events_{0};
   std::atomic<int64_t> last_idle_check_steady_ms_{0};
   std::atomic<bool> auto_analyze_running_{false};
   std::atomic<bool> auto_analyze_enabled_{true};
@@ -699,8 +730,17 @@ class Database final : public CatalogReader {
   std::unordered_map<uint64_t,
                      std::list<SharedCeFeedbackTemplateEntry>::iterator>
       shared_ce_template_index_;
+  struct SharedCeDmlDelta {
+    uint64_t total{0};
+    uint64_t deleted{0};
+  };
+  bool RecordSharedCeFeedbackDml(std::string_view canonical,
+                                 uint64_t mutated_rows, uint64_t baseline_rows,
+                                 bool is_delete,
+                                 bool force_evict_templates = false);
   std::unordered_map<std::string, SharedCeFeedbackTableMeta>
       shared_ce_table_metas_;
+  std::unordered_map<std::string, SharedCeDmlDelta> shared_ce_dml_deltas_;
 
   std::unique_ptr<PageStorage> storage_;
 

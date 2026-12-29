@@ -29,6 +29,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3b_test.hpp"
 #include "executor/detail/pipeline/pipeline_state.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/high_lowering.hpp"
@@ -8992,6 +8993,68 @@ TEST(HighProgramTest, DerivedInputRejectsMissingReductionSpec) {
   auto high = ImportHigh(derived);
 
   EXPECT_FALSE(high.GetStatus().ok());
+}
+
+TEST(HighProgramTest, DerivedInputCardinalityFollowsLiveRows) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const Table table(schema, 1);
+  const auto column = [](size_t n) {
+    return ColumnStats::FromRawParts(ValueType::kInt64, n, 0, n, {}, {}, {}, {},
+                                     0.0);
+  };
+  LambOp slice;
+  slice.op = HighOp::kSlice;
+  slice.attrs = LambSlice{10, 0};
+  slice.schema = schema;
+  LambOp top;
+  top.op = HighOp::kTopN;
+  top.attrs = LambSlice{10, 0};
+  top.schema = schema;
+  LambOp order;
+  order.op = HighOp::kOrder;
+  order.schema = schema;
+  order.attrs.emplace<LambOrdering>().keys.push_back(
+      {{}, true, false, Collation::kBinary, 0});
+  LambOp reduce;
+  reduce.op = HighOp::kReduce;
+  auto spec = std::make_shared<LambReduceSpec>();
+  spec->groups = {{"k", ColumnValueExp("t.k")}};
+  reduce.attrs = std::move(spec);
+  reduce.schema = schema;
+  LambOp widen;
+  widen.op = HighOp::kWindow;
+  widen.schema = Schema(
+      "", {Column("k", ValueType::kInt64), Column("rn", ValueType::kInt64)});
+  LambOp alias;
+  alias.op = HighOp::kAlias;
+  alias.attrs = std::make_shared<HighSource>();
+  alias.schema = schema;
+  // {analyzed rows, mutations, deletions}.
+  for (const auto& [analyzed, mods, deleted] :
+       std::vector<std::array<size_t, 3>>{
+           {0, 16, 0}, {400, 380, 380}, {20, 380, 0}, {20, 0, 0}, {0, 0, 0}}) {
+    SCOPED_TRACE(testing::Message()
+                 << "analyzed=" << analyzed << " mods=" << mods);
+    TableStatistics stats(schema);
+    stats.Assign(analyzed, {column(analyzed)}, 0, true);
+    stats.SetModificationCount(mods);
+    stats.SetDeletedModificationCount(deleted);
+    const size_t live = stats.LiveRows();
+    const Plan scan = std::make_shared<FullScanPlan>(table, stats);
+    const auto rows = [&](const LambOp& op) {
+      return BindHighInput(scan, {op})->EmitRowCount();
+    };
+
+    EXPECT_EQ(scan->EmitRowCount(), live);
+    EXPECT_EQ(rows(alias), live);
+    EXPECT_EQ(rows(order), live);
+    EXPECT_EQ(rows(widen), live);
+    EXPECT_EQ(rows(reduce), live);
+    EXPECT_EQ(rows(slice), std::min<size_t>(10, live));
+    EXPECT_EQ(rows(top), std::min<size_t>(10, live));
+    EXPECT_EQ(BindHighInput(scan, {order, slice})->EmitRowCount(),
+              std::min<size_t>(10, live));
+  }
 }
 
 TEST(HighProgramTest, DerivedInputReleasesPlanAndRebasesNestedOperands) {
@@ -21266,6 +21329,8 @@ TEST(HighProgramTest, L12PartitionChainBindsJoinToReduceAndDistinct) {
   expect_chained(left_outer_right, false);
   expect_chained(null_safe_inner, false);
 
+  // Mutating join at stage 0 to stage 1 without a chained predecessor still
+  // fails VerifyLamb (duplicate stage_index and missing chain predecessor).
   HighProgram::Tail bad(inner_left.Instructions().begin(),
                         inner_left.Instructions().end());
   for (LambOp& op : bad) {
@@ -21274,6 +21339,324 @@ TEST(HighProgramTest, L12PartitionChainBindsJoinToReduceAndDistinct) {
     }
   }
   EXPECT_FALSE(VerifyLamb(bad, inner_left.Output()).ok());
+
+  const Schema r2s("r2", {Column("r2k", ValueType::kInt64),
+                          Column("r2v", ValueType::kInt64)});
+  auto make_join_chain =
+      [&](JoinKind kind0, JoinKind kind1, const std::string& probe_tbl,
+          const std::string& probe_col, bool chain_on_build, bool build_left1,
+          bool null_safe1, bool empty_keys1) {
+        auto hj0 = std::make_shared<HighJoin>();
+        hj0->kind = kind0;
+        hj0->left_keys = {ColumnName("l", "lk")};
+        hj0->right_keys = {ColumnName("r", "rk")};
+        hj0->null_safe = {false};
+        LambOp join0;
+        join0.op = HighOp::kJoin;
+        join0.schema = hj0->OutputsLeftOnly() ? ls : (ls + rs);
+        join0.inputs = {{0, {}, {}}, {1, {}, {}}};
+        join0.attrs = std::shared_ptr<const HighJoin>(std::move(hj0));
+
+        auto hj1 = std::make_shared<HighJoin>();
+        hj1->kind = kind1;
+        hj1->build_left = build_left1;
+        if (!empty_keys1) {
+          hj1->left_keys = {ColumnName(probe_tbl, probe_col)};
+          hj1->right_keys = {chain_on_build ? ColumnName("l", "lk")
+                                            : ColumnName("r2", "r2k")};
+          hj1->null_safe = {null_safe1};
+        }
+        LambOp join1;
+        join1.op = HighOp::kJoin;
+        const Schema left1_schema = chain_on_build ? r2s : join0.schema;
+        const Schema right1_schema = chain_on_build ? join0.schema : r2s;
+        join1.schema = hj1->OutputsLeftOnly() ? left1_schema
+                                              : (left1_schema + right1_schema);
+        join1.attrs = std::shared_ptr<const HighJoin>(std::move(hj1));
+        if (chain_on_build) {
+          join1.inputs = {{2, {}, {}}, {3, {}, {}}};
+          return HighProgram({make_vals(ls), make_vals(rs), make_vals(r2s),
+                              std::move(join0), std::move(join1)});
+        }
+        join1.inputs = {{2, {}, {}}, {3, {}, {}}};
+        return HighProgram({make_vals(ls), make_vals(rs), std::move(join0),
+                            make_vals(r2s), std::move(join1)});
+      };
+
+  auto expect_join_pair = [](const HighProgram& hp, bool want) {
+    ASSERT_SUCCESS(hp.GetStatus()) << hp.Explain();
+    const auto code = hp.Instructions();
+    std::vector<size_t> joins;
+    for (size_t i = 0; i < code.size(); ++i) {
+      if (code[i].op == HighOp::kJoin) joins.push_back(i);
+    }
+    ASSERT_EQ(joins.size(), 2U);
+    EXPECT_EQ(code[joins[0]].partition_chain.has_value(), want) << hp.Explain();
+    EXPECT_EQ(code[joins[1]].partition_chain.has_value(), want) << hp.Explain();
+    if (want) {
+      EXPECT_EQ(code[joins[0]].partition_chain->stage_index, 0U);
+      EXPECT_EQ(code[joins[1]].partition_chain->stage_index, 1U);
+      EXPECT_EQ(code[joins[0]].partition_chain->chain_length, 2U);
+      EXPECT_EQ(code[joins[1]].partition_chain->chain_length, 2U);
+      EXPECT_SUCCESS(VerifyLamb(code, hp.Output()));
+    }
+  };
+
+  // Valid kJoin at stage_index == 1 on probe side (inputs[0]).
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lk", false, false, false, false),
+                   true);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kLeftOuter, "l",
+                                   "lk", false, false, false, false),
+                   true);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kSemi, "l", "lk",
+                                   false, false, false, false),
+                   true);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kAnti, "l", "lk",
+                                   false, false, false, false),
+                   true);
+  // kInner alt_out_slots lets downstream kJoin probe on r.rk.
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "r",
+                                   "rk", false, false, false, false),
+                   true);
+
+  // 3-stage chain: Reduce -> Join -> Reduce passes BindPartitionChains &
+  // Verify.
+  {
+    auto r0_spec = std::make_shared<LambReduceSpec>();
+    r0_spec->groups.emplace_back("lk", ColumnValueExp(ColumnName("l", "lk")));
+    r0_spec->outputs.emplace_back(
+        "s", AggregateExpressionExp(AggregationType::kSum,
+                                    ColumnValueExp(ColumnName("l", "lv"))));
+    LambOp r0;
+    r0.op = HighOp::kReduce;
+    r0.schema = Schema("r0", {Column("lk", ValueType::kInt64),
+                              Column("s", ValueType::kInt64)});
+    r0.inputs = {{0, {}, {}}};
+    r0.attrs = std::shared_ptr<const LambReduceSpec>(std::move(r0_spec));
+
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("lk")};
+    hj->right_keys = {ColumnName("r", "rk")};
+    hj->null_safe = {false};
+    LambOp j1;
+    j1.op = HighOp::kJoin;
+    j1.schema = r0.schema + rs;
+    j1.inputs = {{1, {}, {}}, {2, {}, {}}};
+    j1.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+
+    auto r2_spec = std::make_shared<LambReduceSpec>();
+    r2_spec->groups.emplace_back("lk", ColumnValueExp(ColumnName("lk")));
+    r2_spec->outputs.emplace_back(
+        "sv", AggregateExpressionExp(AggregationType::kSum,
+                                     ColumnValueExp(ColumnName("r", "rv"))));
+    LambOp r2;
+    r2.op = HighOp::kReduce;
+    r2.schema = Schema("r2", {Column("lk", ValueType::kInt64),
+                              Column("sv", ValueType::kInt64)});
+    r2.inputs = {{3, {}, {}}};
+    r2.attrs = std::shared_ptr<const LambReduceSpec>(std::move(r2_spec));
+
+    const HighProgram three({make_vals(ls), std::move(r0), make_vals(rs),
+                             std::move(j1), std::move(r2)});
+    ASSERT_SUCCESS(three.GetStatus()) << three.Explain();
+    const auto code = three.Instructions();
+    ASSERT_TRUE(code[1].partition_chain.has_value());
+    ASSERT_TRUE(code[3].partition_chain.has_value());
+    ASSERT_TRUE(code[4].partition_chain.has_value());
+    EXPECT_EQ(code[1].partition_chain->stage_index, 0U);
+    EXPECT_EQ(code[3].partition_chain->stage_index, 1U);
+    EXPECT_EQ(code[4].partition_chain->stage_index, 2U);
+    EXPECT_EQ(code[3].partition_chain->chain_length, 3U);
+    EXPECT_SUCCESS(VerifyLamb(code, three.Output()));
+
+    // Skipping stage_index (0 -> 2) must still fail VerifyLamb.
+    HighProgram::Tail skipped(code.begin(), code.end());
+    skipped[3].partition_chain->stage_index = 2U;
+    skipped[4].partition_chain.reset();
+    EXPECT_FALSE(VerifyLamb(skipped, three.Output()).ok());
+  }
+
+  // Negative cases: build-side chain, build_left, key mismatch, null_safe,
+  // cross, right/full/mark/null-aware-anti.
+  const HighProgram build_chained =
+      make_join_chain(JoinKind::kInner, JoinKind::kInner, "r2", "r2k", true,
+                      false, false, false);
+  expect_join_pair(build_chained, false);
+  {
+    HighProgram::Tail forced(build_chained.Instructions().begin(),
+                             build_chained.Instructions().end());
+    LambHashSpec spec;
+    spec.keys.push_back({0, ValueType::kInt64, false, Collation::kNone});
+    forced[3].partition_chain = LambPartitionChain{0U, 0U, 2U, spec};
+    forced[4].partition_chain = LambPartitionChain{0U, 1U, 2U, spec};
+    EXPECT_FALSE(VerifyLamb(forced, build_chained.Output()).ok());
+  }
+
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lk", false, true, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lv", false, false, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lk", false, false, true, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kInner, "l",
+                                   "lk", false, false, false, true),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kRightOuter, "l",
+                                   "lk", false, false, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kFullOuter, "l",
+                                   "lk", false, false, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kMark, "l", "lk",
+                                   false, false, false, false),
+                   false);
+  expect_join_pair(make_join_chain(JoinKind::kInner, JoinKind::kNullAwareAnti,
+                                   "l", "lk", false, false, false, false),
+                   false);
+
+  // Forced VerifyLamb failures for build_left, key mismatch, and full join.
+  for (const HighProgram& hp : {
+           make_join_chain(JoinKind::kInner, JoinKind::kInner, "l", "lk", false,
+                           true, false, false),
+           make_join_chain(JoinKind::kInner, JoinKind::kInner, "l", "lv", false,
+                           false, false, false),
+           make_join_chain(JoinKind::kInner, JoinKind::kFullOuter, "l", "lk",
+                           false, false, false, false),
+       }) {
+    HighProgram::Tail forced(hp.Instructions().begin(),
+                             hp.Instructions().end());
+    LambHashSpec spec;
+    spec.keys.push_back({0, ValueType::kInt64, false, Collation::kNone});
+    forced[2].partition_chain = LambPartitionChain{0U, 0U, 2U, spec};
+    forced[4].partition_chain = LambPartitionChain{0U, 1U, 2U, spec};
+    EXPECT_FALSE(VerifyLamb(forced, hp.Output()).ok());
+  }
+
+  // Build side carrying its own independent partition chain must be rejected.
+  {
+    auto b_red_spec = std::make_shared<LambReduceSpec>();
+    b_red_spec->groups.emplace_back("r2k",
+                                    ColumnValueExp(ColumnName("r2", "r2k")));
+    b_red_spec->outputs.emplace_back(
+        "s", AggregateExpressionExp(AggregationType::kSum,
+                                    ColumnValueExp(ColumnName("r2", "r2v"))));
+    LambOp b_red;
+    b_red.op = HighOp::kReduce;
+    b_red.schema = Schema("br", {Column("r2k", ValueType::kInt64),
+                                 Column("s", ValueType::kInt64)});
+    b_red.inputs = {{3, {}, {}}};
+    b_red.attrs = std::shared_ptr<const LambReduceSpec>(std::move(b_red_spec));
+
+    LambOp b_dist;
+    b_dist.op = HighOp::kDistinct;
+    b_dist.schema = b_red.schema;
+    b_dist.inputs = {{4, {}, {}}};
+    b_dist.attrs.emplace<LambDistinct>().keys = LambDistinct::Slots{0};
+
+    auto hj0 = std::make_shared<HighJoin>();
+    hj0->kind = JoinKind::kInner;
+    hj0->left_keys = {ColumnName("l", "lk")};
+    hj0->right_keys = {ColumnName("r", "rk")};
+    hj0->null_safe = {false};
+    LambOp join0;
+    join0.op = HighOp::kJoin;
+    join0.schema = ls + rs;
+    join0.inputs = {{0, {}, {}}, {1, {}, {}}};
+    join0.attrs = std::shared_ptr<const HighJoin>(std::move(hj0));
+
+    auto hj1 = std::make_shared<HighJoin>();
+    hj1->kind = JoinKind::kInner;
+    hj1->left_keys = {ColumnName("l", "lk")};
+    hj1->right_keys = {ColumnName("r2k")};
+    hj1->null_safe = {false};
+    LambOp join1;
+    join1.op = HighOp::kJoin;
+    join1.schema = join0.schema + b_dist.schema;
+    join1.inputs = {{2, {}, {}}, {5, {}, {}}};
+    join1.attrs = std::shared_ptr<const HighJoin>(std::move(hj1));
+
+    const HighProgram own_chain_build(
+        {make_vals(ls), make_vals(rs), std::move(join0), make_vals(r2s),
+         std::move(b_red), std::move(b_dist), std::move(join1)});
+    ASSERT_SUCCESS(own_chain_build.GetStatus()) << own_chain_build.Explain();
+    const auto code = own_chain_build.Instructions();
+    EXPECT_FALSE(code[2].partition_chain.has_value());
+    EXPECT_TRUE(code[4].partition_chain.has_value());
+    EXPECT_TRUE(code[5].partition_chain.has_value());
+    EXPECT_FALSE(code[6].partition_chain.has_value());
+
+    HighProgram::Tail forced(code.begin(), code.end());
+    LambHashSpec spec;
+    spec.keys.push_back({0, ValueType::kInt64, false, Collation::kNone});
+    const uint32_t new_cid = code[4].partition_chain->chain_id + 1U;
+    forced[2].partition_chain = LambPartitionChain{new_cid, 0U, 2U, spec};
+    forced[6].partition_chain = LambPartitionChain{new_cid, 1U, 2U, spec};
+    EXPECT_FALSE(VerifyLamb(forced, own_chain_build.Output()).ok());
+  }
+
+  // Incompatible collation (und:ci vs binary) on VARCHAR keys must not chain.
+  {
+    auto make_vc_col = [](const std::string& name, Collation coll) {
+      Column col(name, ValueType::kVarChar);
+      col.SetCollation(static_cast<uint8_t>(coll));
+      return col;
+    };
+    const Schema l_ci("lc", {make_vc_col("lk", Collation::kCaseInsensitive),
+                             Column("lv", ValueType::kInt64)});
+    const Schema r_ci("rc", {make_vc_col("rk", Collation::kCaseInsensitive)});
+    const Schema r2_bin("rb", {make_vc_col("r2k", Collation::kBinary)});
+    auto make_str_vals = [](const Schema& sc, std::string val) {
+      LambOp op;
+      op.op = HighOp::kValues;
+      op.schema = sc;
+      std::vector<Value> row{Value(std::move(val))};
+      if (sc.ColumnCount() == 2U) row.emplace_back(int64_t{1});
+      op.attrs = std::make_shared<const std::vector<Row>>(
+          std::vector<Row>{Row(std::move(row))});
+      return op;
+    };
+    auto hj0 = std::make_shared<HighJoin>();
+    hj0->kind = JoinKind::kInner;
+    hj0->left_keys = {ColumnName("lc", "lk")};
+    hj0->right_keys = {ColumnName("rc", "rk")};
+    hj0->null_safe = {false};
+    LambOp join0;
+    join0.op = HighOp::kJoin;
+    join0.schema = l_ci + r_ci;
+    join0.inputs = {{0, {}, {}}, {1, {}, {}}};
+    join0.attrs = std::shared_ptr<const HighJoin>(std::move(hj0));
+
+    auto hj1 = std::make_shared<HighJoin>();
+    hj1->kind = JoinKind::kInner;
+    hj1->left_keys = {ColumnName("lc", "lk")};
+    hj1->right_keys = {ColumnName("rb", "r2k")};
+    hj1->null_safe = {false};
+    LambOp join1;
+    join1.op = HighOp::kJoin;
+    join1.schema = join0.schema + r2_bin;
+    join1.inputs = {{2, {}, {}}, {3, {}, {}}};
+    join1.attrs = std::shared_ptr<const HighJoin>(std::move(hj1));
+
+    const HighProgram coll_conflict(
+        {make_str_vals(l_ci, "a"), make_str_vals(r_ci, "A"), std::move(join0),
+         make_str_vals(r2_bin, "a"), std::move(join1)});
+    ASSERT_SUCCESS(coll_conflict.GetStatus()) << coll_conflict.Explain();
+    EXPECT_FALSE(coll_conflict.Instructions()[2].partition_chain.has_value());
+    EXPECT_FALSE(coll_conflict.Instructions()[4].partition_chain.has_value());
+    HighProgram::Tail forced(coll_conflict.Instructions().begin(),
+                             coll_conflict.Instructions().end());
+    LambHashSpec spec;
+    spec.keys.push_back(
+        {0, ValueType::kVarChar, false, Collation::kCaseInsensitive});
+    forced[2].partition_chain = LambPartitionChain{0U, 0U, 2U, spec};
+    forced[4].partition_chain = LambPartitionChain{0U, 1U, 2U, spec};
+    EXPECT_FALSE(VerifyLamb(forced, coll_conflict.Output()).ok());
+  }
 }
 
 TEST(HighProgramTest, ComplexPredicateOnSmallScanSkipsWorkerFilterPushdown) {
@@ -22679,6 +23062,385 @@ TEST(HighProgramTest, JoinWorkingSetUsesLiveColumnsAndBoundedMultiplier) {
   EXPECT_EQ(prog.Instructions()[4].working_set_bytes, expected);
   // Previously 20000 * (21*48 + 96) * 16 = 353 MiB.
   EXPECT_LT(prog.Instructions()[4].working_set_bytes, size_t{16} << 20);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest, L1bWaveBoundaryUsesDefaultPlannerOperatorMemoryBudget) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("l1b_budget_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  Column pad_col("pad", ValueType::kVarChar);
+  pad_col.SetMaxLength(2000);
+  const Schema sc_a("ba", {Column("k", ValueType::kInt64), pad_col});
+  const Schema sc_b("bb", {Column("k", ValueType::kInt64), pad_col});
+  const std::string payload(1000, 'x');
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->CreateTable(w, sc_a));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(w, sc_b));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(
+          ta.Insert(w.txn_, Row({Value(i), Value(std::string(payload))}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(
+          tb.Insert(w.txn_, Row({Value(i), Value(std::string(payload))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "ba"));
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "bb"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ro, "ba"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ro, "bb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_a,
+                        ro.GetStats("ba"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_b,
+                        ro.GetStats("bb"));
+
+  auto make_plan = [&](size_t extra_blocking_ops) -> Plan {
+    Plan scan_a = std::make_shared<FullScanPlan>(ta, *st_a);
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("k", ColumnValueExp("ba.k")),
+                       NamedExpression("pad", ColumnValueExp("ba.pad"))},
+        .aggregates = {},
+        .estimated_groups = 10.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
+    Plan scan_b = std::make_shared<FullScanPlan>(tb, *st_b);
+    Plan cur = std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_b,
+        std::vector<ColumnName>{ColumnName("bb", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    for (size_t i = 0; i < extra_blocking_ops; ++i) {
+      cur = std::make_shared<DistinctPlan>(cur, std::vector<Expression>{});
+    }
+    return cur;
+  };
+
+  auto run_explain = [&](size_t extra_blocking_ops) -> std::string {
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    opts.requested_dop = 1;
+    auto exec_or = PipelineLowering::LowerToExecutor(
+        make_plan(extra_blocking_ops), ro, opts);
+    EXPECT_TRUE(exec_or.HasValue()) << exec_or.GetStatus();
+    if (!exec_or.HasValue()) {
+      return {};
+    }
+    Executor exec = exec_or.MoveValue();
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    EXPECT_NE(l1b, nullptr);
+    DataChunk ch;
+    size_t count = 0;
+    while (exec->NextBatch(&ch) > 0) {
+      count += ch.Size();
+    }
+    EXPECT_TRUE(exec->GetStatus().ok()) << exec->GetStatus();
+    EXPECT_EQ(count, 400U);
+    if (l1b != nullptr) {
+      EXPECT_EQ(l1b->LastStats().triggered, 1U);
+    }
+    std::ostringstream exp;
+    exec->Explain(exp, 0);
+    return exp.str();
+  };
+
+  auto& pb = ProcessMemoryBudget::Global();
+  auto& qm = QueryMemoryBudget::Global();
+  const size_t prev_pm = pb.Limit();
+  const size_t prev_ov = pb.OpMemoryOverrideBytes();
+  const bool prev_as = pb.AlwaysSpillEnabled();
+  const size_t prev_qm = qm.Limit();
+  const ScopeExit restore([&] {
+    pb.SetTestAlwaysSpill(prev_as);
+    pb.SetTestOpMemoryBytes(prev_ov);
+    pb.ResetForTest(prev_pm);
+    qm.ResetForTest(prev_qm);
+  });
+  pb.SetTestOpMemoryBytes(0);
+  pb.SetTestAlwaysSpill(false);
+
+  // Build side is ~409 KiB (400 rows * ~1048B). Under a 64 MiB query budget it
+  // stays in memory and attaches a dynamic filter.
+  qm.ResetForTest(size_t{64} << 20, /*isolate_from_process=*/true);
+  const std::string wide_exp = run_explain(/*extra_blocking_ops=*/0);
+
+  // Under a 256 KiB query budget (op_override unset), L1b must use
+  // DefaultPlannerOperatorMemoryBudgetBytes instead of hardcoded 64 MiB and
+  // switch to hybrid mode (suppressing the in-memory dynamic filter).
+  qm.ResetForTest(size_t{256} << 10, /*isolate_from_process=*/true);
+  const std::string tight_exp = run_explain(/*extra_blocking_ops=*/0);
+
+  // Under a 1 MiB query budget, 1 downstream blocking op gets 1 MiB (fits),
+  // while 4 downstream blocking ops split to 256 KiB (hybrid).
+  qm.ResetForTest(size_t{1} << 20, /*isolate_from_process=*/true);
+  const std::string split1_exp = run_explain(/*extra_blocking_ops=*/0);
+  const std::string split4_exp = run_explain(/*extra_blocking_ops=*/3);
+
+  // AlwaysSpillEnabled caps DefaultPlannerOperatorMemoryBudgetBytes at 256 KiB
+  // even under a 64 MiB query budget.
+  qm.ResetForTest(size_t{64} << 20, /*isolate_from_process=*/true);
+  pb.SetTestAlwaysSpill(true);
+  const std::string spill_exp = run_explain(/*extra_blocking_ops=*/0);
+
+  EXPECT_NE(wide_exp.find("DynamicFilter"), std::string::npos) << wide_exp;
+  EXPECT_EQ(tight_exp.find("DynamicFilter"), std::string::npos) << tight_exp;
+  EXPECT_NE(split1_exp.find("DynamicFilter"), std::string::npos) << split1_exp;
+  EXPECT_EQ(split4_exp.find("DynamicFilter"), std::string::npos) << split4_exp;
+  EXPECT_EQ(spill_exp.find("DynamicFilter"), std::string::npos) << spill_exp;
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(HighProgramTest, L1bHybridThresholdAndReassociationFollowCostModel) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("l1b_cost_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  Column pad_1k("pad", ValueType::kVarChar);
+  pad_1k.SetMaxLength(2000);
+  Column pad_4k("pad", ValueType::kVarChar);
+  pad_4k.SetMaxLength(8192);
+  {
+    auto w = db->BeginContext();
+    auto create_fill = [&](const std::string& name, const Schema& sc,
+                           int64_t rows, bool has_str, size_t str_len,
+                           char ch) {
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+      const std::string s(str_len, ch);
+      for (int64_t i = 0; i < rows; ++i) {
+        if (has_str) {
+          ASSERT_SUCCESS(
+              tbl.Insert(w.txn_, Row({Value(i), Value(std::string(s))}))
+                  .GetStatus());
+        } else {
+          ASSERT_SUCCESS(
+              tbl.Insert(w.txn_, Row({Value(i), Value(i * 7)})).GetStatus());
+        }
+      }
+      ASSERT_SUCCESS(db->RefreshStatistics(w, name));
+    };
+    create_fill("ha", Schema("ha", {Column("k", ValueType::kInt64), pad_1k}),
+                400, true, 1000, 'a');
+    create_fill("hb", Schema("hb", {Column("k", ValueType::kInt64), pad_1k}),
+                2000, true, 1000, 'b');
+    create_fill("ta_tiny",
+                Schema("ta_tiny", {Column("k", ValueType::kInt64),
+                                   Column("v", ValueType::kInt64)}),
+                64, false, 0, ' ');
+    create_fill("tb_tiny",
+                Schema("tb_tiny", {Column("k", ValueType::kInt64),
+                                   Column("v", ValueType::kInt64)}),
+                300, false, 0, ' ');
+    create_fill("rx",
+                Schema("rx", {Column("k", ValueType::kInt64),
+                              Column("g", ValueType::kInt64)}),
+                500, false, 0, ' ');
+    create_fill("ry_narrow",
+                Schema("ry_narrow", {Column("k", ValueType::kInt64),
+                                     Column("v", ValueType::kInt64)}),
+                1000, false, 0, ' ');
+    create_fill("rz_wide",
+                Schema("rz_wide", {Column("k", ValueType::kInt64), pad_4k}),
+                100, true, 4096, 'z');
+    create_fill("ry_wide",
+                Schema("ry_wide", {Column("k", ValueType::kInt64), pad_4k}),
+                400, true, 4096, 'y');
+    create_fill("rz_narrow",
+                Schema("rz_narrow", {Column("k", ValueType::kInt64),
+                                     Column("w", ValueType::kInt64)}),
+                150, false, 0, ' ');
+    create_fill("ry_tie",
+                Schema("ry_tie", {Column("k", ValueType::kInt64),
+                                  Column("v", ValueType::kInt64)}),
+                300, false, 0, ' ');
+    create_fill("rz_tie",
+                Schema("rz_tie", {Column("k", ValueType::kInt64),
+                                  Column("w", ValueType::kInt64)}),
+                300, false, 0, ' ');
+    create_fill("rx_sp",
+                Schema("rx_sp", {Column("k", ValueType::kInt64),
+                                 Column("g", ValueType::kInt64)}),
+                1000, false, 0, ' ');
+    create_fill("ry_sp",
+                Schema("ry_sp", {Column("k", ValueType::kInt64),
+                                 Column("v", ValueType::kInt64)}),
+                1000, false, 0, ' ');
+    create_fill("rz_sp",
+                Schema("rz_sp", {Column("k", ValueType::kInt64),
+                                 Column("w", ValueType::kInt64)}),
+                750, false, 0, ' ');
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  auto scan_of = [&](const std::string& name) -> Plan {
+    auto t = ro.GetTable(name);
+    auto s = ro.GetStats(name);
+    EXPECT_TRUE(t.HasValue()) << name;
+    EXPECT_TRUE(s.HasValue()) << name;
+    return std::make_shared<FullScanPlan>(*t.Value(), *s.Value());
+  };
+  auto drain_l1b = [&](const Plan& plan, L1bWaveReoptStats* stats_out,
+                       std::string* explain_out) -> size_t {
+    PipelineLoweringOptions opts;
+    opts.capture_explain = (explain_out != nullptr);
+    opts.requested_dop = 1;
+    auto exec_or = PipelineLowering::LowerToExecutor(plan, ro, opts);
+    EXPECT_TRUE(exec_or.HasValue()) << exec_or.GetStatus();
+    if (!exec_or.HasValue()) {
+      return 0;
+    }
+    Executor exec = exec_or.MoveValue();
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    EXPECT_NE(l1b, nullptr);
+    DataChunk ch;
+    size_t count = 0;
+    while (exec->NextBatch(&ch) > 0) {
+      count += ch.Size();
+    }
+    EXPECT_TRUE(exec->GetStatus().ok()) << exec->GetStatus();
+    if (l1b != nullptr && stats_out != nullptr) {
+      *stats_out = l1b->LastStats();
+    }
+    if (explain_out != nullptr) {
+      std::ostringstream oss;
+      exec->Explain(oss, 0);
+      *explain_out = oss.str();
+    }
+    return count;
+  };
+
+  auto& pb = ProcessMemoryBudget::Global();
+  auto& qm = QueryMemoryBudget::Global();
+  const size_t prev_ov = pb.OpMemoryOverrideBytes();
+  const bool prev_as = pb.AlwaysSpillEnabled();
+  const size_t prev_qm = qm.Limit();
+  const ScopeExit restore([&] {
+    pb.SetTestAlwaysSpill(prev_as);
+    pb.SetTestOpMemoryBytes(prev_ov);
+    qm.ResetForTest(prev_qm);
+  });
+  pb.SetTestAlwaysSpill(false);
+  qm.ResetForTest(0, /*isolate_from_process=*/true);
+
+  // 1. Exact 1.0x hybrid threshold (no ad-hoc 3/4 factor): build side is
+  // 400 * 1048B = 419,200B (~409.4 KiB), above 3/4 of 512 KiB (384 KiB) yet
+  // <= 512 KiB. It stays in memory at 512 KiB and switches to hybrid at 400
+  // KiB.
+  auto make_hyb_plan = [&](const std::string& a, const std::string& b,
+                           bool with_pad, double est) -> Plan {
+    std::vector<NamedExpression> gks{
+        NamedExpression("k", ColumnValueExp(a + ".k"))};
+    if (with_pad) {
+      gks.push_back(NamedExpression("pad", ColumnValueExp(a + ".pad")));
+    }
+    AggregatePayload p1{.group_keys = std::move(gks),
+                        .aggregates = {},
+                        .estimated_groups = est};
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_of(a), std::move(p1));
+    return std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_of(b),
+        std::vector<ColumnName>{ColumnName(b, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+  };
+  L1bWaveReoptStats st_512, st_400, st_tiny_mem, st_tiny_spill;
+  std::string exp_512, exp_400, exp_tiny_mem, exp_tiny_spill;
+  pb.SetTestOpMemoryBytes(size_t{512} << 10);
+  EXPECT_EQ(drain_l1b(make_hyb_plan("ha", "hb", true, 10.0), &st_512, &exp_512),
+            400U);
+  pb.SetTestOpMemoryBytes(size_t{400} << 10);
+  EXPECT_EQ(drain_l1b(make_hyb_plan("ha", "hb", true, 10.0), &st_400, &exp_400),
+            400U);
+  EXPECT_EQ(st_512.triggered, 1U);
+  EXPECT_EQ(st_400.triggered, 1U);
+  EXPECT_NE(exp_512.find("DynamicFilter"), std::string::npos) << exp_512;
+  EXPECT_EQ(exp_400.find("DynamicFilter"), std::string::npos) << exp_400;
+
+  // AlwaysSpillEnabled forces hybrid mode even for a 4 KiB build under 256 KiB.
+  pb.SetTestOpMemoryBytes(size_t{256} << 10);
+  EXPECT_EQ(drain_l1b(make_hyb_plan("ta_tiny", "tb_tiny", false, 2.0),
+                      &st_tiny_mem, &exp_tiny_mem),
+            64U);
+  pb.SetTestAlwaysSpill(true);
+  EXPECT_EQ(drain_l1b(make_hyb_plan("ta_tiny", "tb_tiny", false, 2.0),
+                      &st_tiny_spill, &exp_tiny_spill),
+            64U);
+  EXPECT_NE(exp_tiny_mem.find("DynamicFilter"), std::string::npos)
+      << exp_tiny_mem;
+  EXPECT_EQ(exp_tiny_spill.find("DynamicFilter"), std::string::npos)
+      << exp_tiny_spill;
+
+  // 2. TryReassociateInnerJoinChain: wide vs narrow, tie hysteresis, and spill.
+  auto make_chain = [&](const std::string& x, const std::string& y,
+                        const std::string& z) -> Plan {
+    AggregatePayload p1{
+        .group_keys = {NamedExpression("k", ColumnValueExp(x + ".k"))},
+        .aggregates = {NamedExpression(
+            "cnt", std::make_shared<AggregateExpression>(
+                       AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 5.0,
+    };
+    Plan wave1 = std::make_shared<HashAggregatePlan>(scan_of(x), std::move(p1));
+    Plan xy = std::make_shared<ProductPlan>(
+        wave1, std::vector<ColumnName>{ColumnName("", "k")}, scan_of(y),
+        std::vector<ColumnName>{ColumnName(y, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    return std::make_shared<ProductPlan>(
+        xy, std::vector<ColumnName>{ColumnName("", "k")}, scan_of(z),
+        std::vector<ColumnName>{ColumnName(z, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+  };
+
+  pb.SetTestAlwaysSpill(false);
+  pb.SetTestOpMemoryBytes(size_t{64} << 20);
+  // Z (100 wide) < Y (1000 narrow) / 4, yet wide Z makes (X ⋈ Z) ⋈ Y pricier.
+  L1bWaveReoptStats st_wide_z;
+  EXPECT_EQ(
+      drain_l1b(make_chain("rx", "ry_narrow", "rz_wide"), &st_wide_z, nullptr),
+      100U);
+  EXPECT_EQ(st_wide_z.triggered, 1U);
+  EXPECT_EQ(st_wide_z.reassociated_joins, 0U);
+
+  // Z (150 narrow) >= Y (400 wide) / 4, yet narrow Z makes (X ⋈ Z) ⋈ Y cheaper.
+  L1bWaveReoptStats st_wide_y;
+  EXPECT_EQ(
+      drain_l1b(make_chain("rx", "ry_wide", "rz_narrow"), &st_wide_y, nullptr),
+      150U);
+  EXPECT_EQ(st_wide_y.triggered, 1U);
+  EXPECT_EQ(st_wide_y.reassociated_joins, 1U);
+
+  // Equal cost (300 vs 300) does not reassociate due to hysteresis.
+  L1bWaveReoptStats st_tie;
+  EXPECT_EQ(drain_l1b(make_chain("rx", "ry_tie", "rz_tie"), &st_tie, nullptr),
+            300U);
+  EXPECT_EQ(st_tie.triggered, 1U);
+  EXPECT_EQ(st_tie.reassociated_joins, 0U);
+
+  // X=1000, Y=1000, Z=750 (all 64B floor): in memory reassoc is ~8% cheaper
+  // (below 10% hysteresis), so stays left-deep; at 50 KiB (51,200B), X and Y
+  // spill (64,000B) while Z and XZ fit (48,000B), so it reassociates.
+  L1bWaveReoptStats st_sp_mem, st_sp_tight, st_sp_always;
+  EXPECT_EQ(
+      drain_l1b(make_chain("rx_sp", "ry_sp", "rz_sp"), &st_sp_mem, nullptr),
+      750U);
+  EXPECT_EQ(st_sp_mem.reassociated_joins, 0U);
+
+  pb.SetTestOpMemoryBytes(size_t{50} << 10);
+  EXPECT_EQ(
+      drain_l1b(make_chain("rx_sp", "ry_sp", "rz_sp"), &st_sp_tight, nullptr),
+      750U);
+  EXPECT_EQ(st_sp_tight.reassociated_joins, 1U);
+
+  pb.SetTestOpMemoryBytes(size_t{64} << 20);
+  pb.SetTestAlwaysSpill(true);
+  EXPECT_EQ(drain_l1b(make_chain("rx", "ry_wide", "rz_narrow"), &st_sp_always,
+                      nullptr),
+            150U);
+  EXPECT_EQ(st_sp_always.reassociated_joins, 1U);
+
   ASSERT_SUCCESS(ro.Abort());
 }
 

@@ -19,7 +19,11 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "plan/plan.hpp"
+#include "query/googlesql_ast.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/logical_plan_builder.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"
@@ -133,6 +137,37 @@ class LogicalSubqueryEntryTest : public ::testing::Test {
       }
     }
     return out;
+  }
+
+  std::vector<std::string> ColumnNames() const {
+    return engine_->ResultColumnNames();
+  }
+
+  StatusOr<Plan> TryLowerLogical(const std::string& sql) {
+    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+    if (!parsed.ok) {
+      return StatusError(StatusCode::kInvalidArgument, parsed.error);
+    }
+    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+    if (!ast.HasValue()) {
+      return ast.GetStatus();
+    }
+    auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
+    if (!visited.HasValue()) {
+      return visited.GetStatus();
+    }
+    auto stmt = std::move(visited).MoveValue();
+    if (stmt == nullptr || stmt->Type() != StatementType::kSelect) {
+      return StatusError(StatusCode::kInvalidArgument, "not a SELECT");
+    }
+    return TryOptimizeLogicalSelect(static_cast<const SelectStatement&>(*stmt),
+                                    db_.get(), nullptr, *ctx_,
+                                    OptimizerOptions::Default());
+  }
+
+  bool LowersViaLogicalPlanBuilder(const std::string& sql) {
+    auto plan_or = TryLowerLogical(sql);
+    return plan_or.HasValue() && plan_or.Value() != nullptr;
   }
 
   // True when the plan carries no per-row QueryExpression or HighIR call
@@ -282,6 +317,29 @@ TEST_F(LogicalSubqueryEntryTest, InListElementsAfterFirstAreDemandEvaluated) {
   EXPECT_EQ(max_rows, "2;3;4");
   EXPECT_TRUE(Unnested(max_sql)) << Explain(max_sql);
   EXPECT_EQ(raising_rows, "1");
+}
+
+TEST_F(LogicalSubqueryEntryTest, ScalarAggregateEstimatesAfterEmptyAnalyze) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE t (k INT64)"), "");
+  ASSERT_EQ(ErrorOf("ANALYZE t"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO t VALUES (1), (2), (3)"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  for (const std::string agg : {"MIN(k)", "MAX(k)", "SUM(k)", "COUNT(*)"}) {
+    SCOPED_TRACE(agg);
+    const std::string sql =
+        "SELECT * FROM (SELECT " + agg + " AS n FROM t) a WHERE n > 0";
+    const auto plan = TryLowerLogical(sql);
+
+    ASSERT_TRUE(plan.HasValue());
+    ASSERT_NE(plan.Value(), nullptr);
+    // EXPLAIN rounds positive fractional estimates to the nearest integer.
+    EXPECT_GT(plan.Value()->ExplainInfo().estimated_rows.value_or(0.0), 0.0);
+    EXPECT_EQ(plan.Value()->EmitRowCount(), 1U);
+    EXPECT_NE(ExplainAnalyze(sql).find("Actual Rows: 1"), std::string::npos);
+  }
 }
 
 TEST_F(LogicalSubqueryEntryTest, HavingSubqueriesUnnestAfterAggregation) {
@@ -977,6 +1035,745 @@ TEST_F(LogicalSubqueryEntryTest, UnnamedDistinctExpressionSubqueriesUnnest) {
   }
   EXPECT_TRUE(HasNoCallRegion(const_nonempty_err, /*analyze=*/false))
       << Explain(const_nonempty_err);
+}
+
+TEST_F(LogicalSubqueryEntryTest, ShortCircuitGuardsNestedComparisonErrors) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE outer_t (x INT64)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO outer_t VALUES (0)"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE t (id INT64)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO t VALUES (1)"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE u (s VARCHAR)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO u VALUES ('not_an_int')"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  for (const std::string op : {"IN", "NOT IN", "< ALL", "= ANY"}) {
+    SCOPED_TRACE(op);
+    const std::string scalar =
+        "(SELECT COUNT(*) FROM t WHERE t.id " + op + " (SELECT u.s FROM u))";
+
+    EXPECT_EQ(Rows("SELECT CASE WHEN outer_t.x = 0 THEN 0 ELSE " + scalar +
+                   " END FROM outer_t"),
+              "0");
+    EXPECT_EQ(Rows("SELECT x FROM outer_t WHERE x = 0 OR " + scalar + " > 0"),
+              "0");
+    EXPECT_NE(ErrorOf("SELECT CASE WHEN outer_t.x = 1 THEN 0 ELSE " + scalar +
+                      " END FROM outer_t")
+                  .find("InvalidArgument"),
+              std::string::npos);
+  }
+}
+
+TEST_F(LogicalSubqueryEntryTest, ShortCircuitGuardsInferredComparisonDomains) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE outer_t (x INT64)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO outer_t VALUES (0)"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE tc1 (id INT64, s VARCHAR COLLATE 'und:ci')"),
+            "");
+  ASSERT_EQ(ErrorOf("INSERT INTO tc1 VALUES (1, 'a')"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE tc2 (id INT64, s VARCHAR COLLATE 'binary')"),
+            "");
+  ASSERT_EQ(ErrorOf("INSERT INTO tc2 VALUES (1, 'a')"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  for (const std::string comparison :
+       {"tc1 WHERE tc1.s IN (SELECT MIN(tc2.s) FROM tc2)",
+        "tc1 WHERE tc1.s NOT IN (SELECT MAX(tc2.s) FROM tc2)",
+        "tc1 WHERE tc1.s < ALL (SELECT COALESCE(CAST(NULL AS VARCHAR), tc2.s) "
+        "FROM tc2)",
+        "tc1 WHERE tc1.s = ANY (SELECT CASE WHEN id = 1 THEN s ELSE CAST(NULL "
+        "AS VARCHAR) END FROM tc2)",
+        // Mixed tags give no static collation. Neither side's schema is a
+        // proof.
+        "tc1 WHERE tc1.s IN (SELECT IF(id=1, s, 'b') FROM tc2)",
+        "tc1 WHERE tc1.s IN (WITH c AS (SELECT id, IF(id=1, s, 'b') AS v FROM "
+        "tc2) SELECT v FROM c)",
+        "(SELECT IF(id=1, s, 'b') AS v FROM tc1) d WHERE d.v IN (SELECT s FROM "
+        "tc2)"}) {
+    SCOPED_TRACE(comparison);
+    const std::string scalar = "(SELECT COUNT(*) FROM " + comparison + ")";
+
+    EXPECT_EQ(Rows("SELECT CASE WHEN outer_t.x = 0 THEN 0 ELSE " + scalar +
+                   " END FROM outer_t"),
+              "0");
+    EXPECT_EQ(Rows("SELECT x FROM outer_t WHERE x = 0 OR " + scalar + " > 0"),
+              "0");
+    EXPECT_NE(ErrorOf("SELECT CASE WHEN outer_t.x = 1 THEN 0 ELSE " + scalar +
+                      " END FROM outer_t")
+                  .find("Collation conflict"),
+              std::string::npos);
+  }
+}
+
+TEST_F(LogicalSubqueryEntryTest, StoredTextComparisonsNeedNoDemandGuard) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE t (x VARCHAR)"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE u (y VARCHAR)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO t VALUES ('a'), ('b')"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO u VALUES ('a')"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  // IFERROR only allows a non-raising scalar subquery to lower directly.
+  for (const std::string rhs : {"y", "MIN(y)", "MAX(y)"}) {
+    const std::string sql =
+        "SELECT IFERROR((SELECT COUNT(*) FROM t WHERE x IN (SELECT " + rhs +
+        " FROM u)), -1)";
+
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+    EXPECT_EQ(Rows(sql), "1");
+  }
+}
+
+TEST_F(LogicalSubqueryEntryTest, ShortCircuitInSubqueryGuardsThrowingLhs) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE sc_o (id INT64, x INT64);",
+           "INSERT INTO sc_o VALUES (1, 0), (2, 1);",
+           "CREATE TABLE sc_oz (id INT64, x INT64);",
+           "INSERT INTO sc_oz VALUES (1, 0), (2, 0);",
+           "CREATE TABLE sc_r (v INT64);",
+           "INSERT INTO sc_r VALUES (5);",
+           "CREATE TABLE sc_oc (id INT64, x INT64, k INT64);",
+           "INSERT INTO sc_oc VALUES (1, 0, 10), (2, 1, 10);",
+           "CREATE TABLE sc_rc (k INT64, v INT64);",
+           "INSERT INTO sc_rc VALUES (10, 5);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x = 0 OR "
+                 "(1 / x) IN (SELECT v FROM sc_r) ORDER BY id"),
+            "1");
+  EXPECT_EQ(Rows("SELECT id FROM sc_oz WHERE x = 0 OR "
+                 "(1 / x) IN (SELECT v FROM sc_r) ORDER BY id"),
+            "1;2");
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x = 0 OR "
+                 "(1 / x) NOT IN (SELECT v FROM sc_r) ORDER BY id"),
+            "1;2");
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x = 0 OR "
+                 "(1 / x) = ANY (SELECT v FROM sc_r) ORDER BY id"),
+            "1");
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x = 0 OR "
+                 "(1 / x) < ALL (SELECT v FROM sc_r) ORDER BY id"),
+            "1;2");
+  EXPECT_EQ(Rows("SELECT id FROM sc_o WHERE x != 0 AND "
+                 "(1 / x) IN (SELECT v FROM sc_r) ORDER BY id"),
+            "");
+  EXPECT_EQ(Rows("SELECT id FROM sc_oc WHERE x = 0 OR "
+                 "(1 / x) IN (SELECT v FROM sc_rc WHERE sc_rc.k = sc_oc.k) "
+                 "ORDER BY id"),
+            "1");
+
+  EXPECT_NE(ErrorOf("SELECT id FROM sc_o WHERE x = 1 OR "
+                    "(1 / x) IN (SELECT v FROM sc_r)")
+                .find("division by zero"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT id FROM sc_o WHERE x = 1 OR "
+                    "(1 / x) NOT IN (SELECT v FROM sc_r)")
+                .find("division by zero"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT id FROM sc_o WHERE x = 1 OR "
+                    "(1 / x) = ANY (SELECT v FROM sc_r)")
+                .find("division by zero"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT id FROM sc_o WHERE x = 1 OR "
+                    "(1 / x) < ALL (SELECT v FROM sc_r)")
+                .find("division by zero"),
+            std::string::npos);
+}
+
+TEST_F(LogicalSubqueryEntryTest, FromLessSelectLowersViaDummyScan) {
+  for (const std::string& sql : {
+           "SELECT 1",
+           "SELECT 1 + 2 AS x",
+           "SELECT 1 WHERE false",
+           "SELECT 1 WHERE true",
+           "SELECT (SELECT k FROM o WHERE id = 1)",
+           "SELECT (SELECT 1)",
+           "SELECT id, (SELECT o.k + 1) FROM o ORDER BY id",
+           "SELECT 1 UNION ALL SELECT 2",
+           "SELECT 1 AS x UNION SELECT 1 AS x",
+           "SELECT COUNT(*)",
+           "SELECT COUNT(*) WHERE false",
+           "SELECT 1 GROUP BY 1",
+           "SELECT COUNT(*) HAVING COUNT(*) = 1",
+           "SELECT COUNT(*) HAVING COUNT(*) = 0",
+           "SELECT 1 AS x ORDER BY x",
+           "SELECT 1 LIMIT 1",
+           "SELECT 1 LIMIT 0",
+           "SELECT 1 LIMIT 1 OFFSET 1",
+           "WITH c AS (SELECT 10 AS x) SELECT x + 5 FROM c",
+       }) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows("SELECT 1"), "1");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"1"}));
+  EXPECT_EQ(Rows("SELECT 2"), "2");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"2"}));
+  EXPECT_EQ(Rows("SELECT 1"), "1");
+  EXPECT_EQ(Rows("SELECT 1 + 2 AS x"), "3");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"x"}));
+  EXPECT_EQ(Rows("SELECT 10 + 20 AS x"), "30");
+  EXPECT_EQ(Rows("SELECT 1 WHERE false"), "");
+  EXPECT_EQ(Rows("SELECT 1 WHERE true"), "1");
+  EXPECT_EQ(Rows("SELECT (SELECT k FROM o WHERE id = 1)"), "10");
+  EXPECT_EQ(Rows("SELECT (SELECT 1)"), "1");
+  EXPECT_EQ(Rows("SELECT (SELECT 1 WHERE false)"), "NULL");
+  EXPECT_EQ(Rows("SELECT id, (SELECT o.k + 1) FROM o ORDER BY id"),
+            "1|11;2|21;3|31;4|NULL");
+  EXPECT_EQ(Rows("SELECT 1 UNION ALL SELECT 2"), "1;2");
+  EXPECT_EQ(Rows("SELECT 1 AS x UNION SELECT 1 AS x"), "1");
+  EXPECT_EQ(Rows("SELECT COUNT(*)"), "1");
+  EXPECT_EQ(Rows("SELECT COUNT(*) WHERE false"), "0");
+  EXPECT_EQ(Rows("SELECT 1 GROUP BY 1"), "1");
+  EXPECT_EQ(Rows("SELECT COUNT(*) HAVING COUNT(*) = 1"), "1");
+  EXPECT_EQ(Rows("SELECT COUNT(*) HAVING COUNT(*) = 0"), "");
+  EXPECT_EQ(Rows("SELECT 1 AS x ORDER BY x"), "1");
+  EXPECT_EQ(Rows("SELECT 1 LIMIT 1"), "1");
+  EXPECT_EQ(Rows("SELECT 1 LIMIT 0"), "");
+  EXPECT_EQ(Rows("SELECT 1 LIMIT 1 OFFSET 1"), "");
+  EXPECT_EQ(Rows("WITH c AS (SELECT 10 AS x) SELECT x + 5 FROM c"), "15");
+
+  const std::string plan = Explain("SELECT 1");
+  EXPECT_NE(plan.find("DummyScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("__tinylamb_dual"), std::string::npos) << plan;
+
+  EXPECT_NE(ErrorOf("SELECT *").find("FROM"), std::string::npos);
+  EXPECT_FALSE(ErrorOf("SELECT 1 WHERE no_such_col = 1").empty());
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder("SELECT *"));
+
+  // Narrow FROM-less sub-cases that fail closed to preserve unowned
+  // SqlEngine / ResolveType / collation-conflict semantics.
+  EXPECT_FALSE(
+      LowersViaLogicalPlanBuilder("SELECT AS VALUE 10 UNION ALL SELECT 20"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT 99 AS x UNION ALL SELECT STRUCT(1.5 AS d).d"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT DATE('1984-08-02') AS d UNION ALL SELECT DATE('2000-01-01')"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder("SELECT CAST(1 AS INT32) AS i"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT CAST(1 AS INT32) AS i UNION ALL SELECT 2"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT COLLATE('a', 'binary') IN (SELECT COLLATE('A', 'und:ci'))"));
+  EXPECT_EQ(Rows("SELECT 99 AS x UNION ALL SELECT STRUCT(1.5 AS d).d "
+                 "ORDER BY 1"),
+            "1.5;99");
+  EXPECT_EQ(Rows("SELECT DATE('1984-08-02') AS d UNION ALL "
+                 "SELECT DATE('2000-01-01') ORDER BY 1"),
+            "1984-08-02;2000-01-01");
+  EXPECT_NE(ErrorOf("SELECT COLLATE('a', 'binary') IN "
+                    "(SELECT COLLATE('A', 'und:ci'))")
+                .find("Collation conflict"),
+            std::string::npos);
+}
+
+TEST_F(LogicalSubqueryEntryTest, StarModifiersLowerDirectly) {
+  for (const std::string& sql : {
+           "SELECT * EXCEPT (v) FROM o ORDER BY id",
+           "SELECT * EXCEPT (V) FROM o ORDER BY id",
+           "SELECT o.* EXCEPT (v) FROM o ORDER BY id",
+           "SELECT x.* EXCEPT (v) FROM o AS x ORDER BY id",
+           "SELECT * REPLACE (k * 2 AS k) FROM o ORDER BY id",
+           "SELECT * EXCEPT (v) REPLACE (k + 1 AS k) FROM o ORDER BY id",
+           "SELECT v, * EXCEPT (v) REPLACE (k * 10 AS k) FROM o ORDER BY id",
+           "SELECT * EXCEPT (k) FROM o JOIN i ON o.k = i.k ORDER BY id, w",
+           "SELECT o.* EXCEPT (v), i.* REPLACE (w + 1 AS w) "
+           "FROM o JOIN i ON o.k = i.k ORDER BY id, i.w",
+           "SELECT * EXCEPT (v) FROM (SELECT id, k, v FROM o) AS d ORDER BY id",
+           "WITH c AS (SELECT id, k, v FROM o) "
+           "SELECT * REPLACE (COALESCE(v, -1) AS v) FROM c ORDER BY id",
+           "SELECT * EXCEPT (id, k, v), 7 AS c FROM o WHERE id = 1",
+           "SELECT * EXCEPT (k) FROM o WHERE id = 1 "
+           "UNION ALL SELECT * EXCEPT (k) FROM o WHERE id = 3",
+           "SELECT * REPLACE (k + 100 AS k) FROM o ORDER BY k DESC",
+           "SELECT * REPLACE ((SELECT MAX(w) FROM i WHERE i.k = o.k) AS v) "
+           "FROM o ORDER BY id",
+       }) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows("SELECT * EXCEPT (v) FROM o ORDER BY id"),
+            "1|10;2|20;3|30;4|NULL");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"id", "k"}));
+  EXPECT_EQ(Rows("SELECT x.* EXCEPT (V) FROM o AS x WHERE id = 1"), "1|10");
+  EXPECT_EQ(Rows("SELECT * REPLACE (k * 2 AS k) FROM o ORDER BY id"),
+            "1|20|5;2|40|NULL;3|60|7;4|NULL|1");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"id", "k", "v"}));
+  EXPECT_EQ(Rows("SELECT v, * EXCEPT (v) REPLACE (k * 10 AS k) "
+                 "FROM o WHERE id = 1"),
+            "5|1|100");
+  EXPECT_EQ(Rows("SELECT * EXCEPT (k) FROM o JOIN i ON o.k = i.k "
+                 "ORDER BY id, w"),
+            "1|5|100;1|5|101;2|NULL|200;3|7|50");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"id", "v", "w"}));
+  EXPECT_EQ(Rows("SELECT o.* EXCEPT (v), i.* REPLACE (w + 1 AS w) "
+                 "FROM o JOIN i ON o.k = i.k WHERE o.id = 2"),
+            "2|20|20|201");
+  EXPECT_EQ(Rows("SELECT * EXCEPT (id, k, v), 7 AS c FROM o WHERE id = 1"),
+            "7");
+  EXPECT_EQ(Rows("SELECT * EXCEPT (k) FROM o WHERE id = 1 "
+                 "UNION ALL SELECT * EXCEPT (k) FROM o WHERE id = 3 "
+                 "ORDER BY id"),
+            "1|5;3|7");
+  EXPECT_EQ(Rows("SELECT * REPLACE ((SELECT MAX(w) FROM i WHERE i.k = o.k) "
+                 "AS v) FROM o ORDER BY id"),
+            "1|10|101;2|20|200;3|30|50;4|NULL|NULL");
+  EXPECT_TRUE(HasNoCallRegion(
+      "SELECT * REPLACE ((SELECT MAX(w) FROM i WHERE i.k = o.k) AS v) "
+      "FROM o ORDER BY id"));
+
+  EXPECT_EQ(Rows("SELECT * EXCEPT (v) FROM o WHERE id = 1"), "1|10");
+  EXPECT_EQ(Rows("SELECT * EXCEPT (v) FROM o WHERE id = 3"), "3|30");
+  EXPECT_EQ(Rows("SELECT * REPLACE (k + 1 AS k) FROM o WHERE id = 1"),
+            "1|11|5");
+  EXPECT_EQ(Rows("SELECT * REPLACE (k + 2 AS k) FROM o WHERE id = 1"),
+            "1|12|5");
+
+  EXPECT_NE(ErrorOf("SELECT * EXCEPT (missing) FROM o").find("not present"),
+            std::string::npos);
+  EXPECT_NE(
+      ErrorOf("SELECT * REPLACE (1 AS missing) FROM o").find("not present"),
+      std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT * EXCEPT (a, a) FROM (SELECT 1 AS a, 2 AS b) t")
+                .find("duplicate"),
+            std::string::npos);
+  EXPECT_NE(
+      ErrorOf("SELECT * REPLACE (1 AS k, 2 AS k) FROM o").find("duplicate"),
+      std::string::npos);
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder("SELECT * EXCEPT (missing) FROM o"));
+  EXPECT_FALSE(
+      LowersViaLogicalPlanBuilder("SELECT * REPLACE (1 AS missing) FROM o"));
+}
+
+TEST_F(LogicalSubqueryEntryTest, ParenthesizedJoinsPreserveAssociativity) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE pj_a (k INT64, av INT64);",
+           "INSERT INTO pj_a VALUES (1, 10), (2, 20), (3, 30);",
+           "CREATE TABLE pj_b (k INT64, bv INT64);",
+           "INSERT INTO pj_b VALUES (1, 100), (2, 200), (4, 400);",
+           "CREATE TABLE pj_c (k INT64, cv INT64);",
+           "INSERT INTO pj_c VALUES (1, 1000), (4, 4000);",
+           "CREATE TABLE pj_d (k INT64, dv INT64);",
+           "INSERT INTO pj_d VALUES (1, 9);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string left_over_inner =
+      "SELECT a.k, b.bv, c.cv FROM pj_a a LEFT JOIN "
+      "(pj_b b INNER JOIN pj_c c ON b.k = c.k) ON a.k = b.k ORDER BY a.k";
+  const std::string leading_paren =
+      "SELECT a.k, b.bv, c.cv FROM (pj_a a LEFT JOIN pj_b b ON a.k = b.k) "
+      "INNER JOIN pj_c c ON b.k = c.k ORDER BY a.k";
+  const std::string right_over_left =
+      "SELECT a.av, b.k, c.cv FROM pj_a a RIGHT JOIN "
+      "(pj_b b LEFT JOIN pj_c c ON b.k = c.k) ON a.k = b.k ORDER BY b.k";
+  const std::string full_over_inner =
+      "SELECT a.k, b.k, c.cv FROM pj_a a FULL JOIN "
+      "(pj_b b INNER JOIN pj_c c ON b.k = c.k) ON a.k = b.k "
+      "ORDER BY COALESCE(a.k, b.k)";
+  const std::string nested_three =
+      "SELECT a.k, b.bv, c.cv, d.dv FROM pj_a a LEFT JOIN "
+      "(pj_b b INNER JOIN (pj_c c INNER JOIN pj_d d ON c.k = d.k) "
+      "ON b.k = c.k) ON a.k = b.k ORDER BY a.k";
+  const std::string inner_both =
+      "SELECT a.k, b.bv, c.cv, d.dv FROM (pj_a a INNER JOIN pj_b b ON a.k = "
+      "b.k) "
+      "INNER JOIN (pj_c c INNER JOIN pj_d d ON c.k = d.k) ON a.k = c.k";
+  const std::string nested_leading =
+      "SELECT a.k, b.bv, c.cv, d.dv FROM "
+      "((pj_a a INNER JOIN pj_b b ON a.k = b.k) INNER JOIN pj_c c ON b.k = "
+      "c.k) LEFT JOIN pj_d d ON c.k = d.k ORDER BY a.k";
+  const std::string single_paren =
+      "SELECT a.k, b.bv FROM (pj_a a INNER JOIN pj_b b ON a.k = b.k) "
+      "ORDER BY a.k";
+
+  for (const std::string& sql :
+       {left_over_inner, leading_paren, right_over_left, full_over_inner,
+        nested_three, inner_both, nested_leading, single_paren}) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows(left_over_inner), "1|100|1000;2|NULL|NULL;3|NULL|NULL");
+  EXPECT_EQ(Rows(leading_paren), "1|100|1000");
+  EXPECT_EQ(Rows(right_over_left), "10|1|1000;20|2|NULL;NULL|4|4000");
+  EXPECT_EQ(Rows(full_over_inner),
+            "1|1|1000;2|NULL|NULL;3|NULL|NULL;NULL|4|4000");
+  EXPECT_EQ(Rows(nested_three),
+            "1|100|1000|9;2|NULL|NULL|NULL;3|NULL|NULL|NULL");
+  EXPECT_EQ(Rows(inner_both), "1|100|1000|9");
+  EXPECT_EQ(Rows(nested_leading), "1|100|1000|9");
+  EXPECT_EQ(Rows(single_paren), "1|100;2|200");
+
+  // Duplicate alias across parentheses and out-of-scope ON references fail.
+  EXPECT_FALSE(ErrorOf("SELECT * FROM pj_a a JOIN (pj_a a JOIN pj_b b ON "
+                       "a.k = b.k) ON a.k = b.k")
+                   .empty());
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT * FROM pj_a a JOIN (pj_b b JOIN pj_c c ON a.k = c.k) "
+      "ON a.k = b.k"));
+  // NULL-supplying side of a parenthesized outer join must not trust NOT NULL.
+  EXPECT_EQ(Rows("SELECT a.k FROM pj_a a LEFT JOIN "
+                 "(pj_b b INNER JOIN pj_c c ON b.k = c.k) ON a.k = b.k "
+                 "WHERE c.k IS NULL ORDER BY a.k"),
+            "2;3");
+}
+
+TEST_F(LogicalSubqueryEntryTest, JoinUsingLowersDirectlyForAllJoinKinds) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE u_l (lv INT64, k INT64, k2 INT64);",
+           "INSERT INTO u_l VALUES (10, 1, 100), (20, 2, 200), (30, NULL, "
+           "300);",
+           "CREATE TABLE u_r (rv INT64, k INT64, k2 INT64);",
+           "INSERT INTO u_r VALUES (11, 1, 100), (22, 2, 999), (44, 4, 400), "
+           "(55, NULL, 500);",
+           "CREATE TABLE u_m (k INT64, mv INT64);",
+           "INSERT INTO u_m VALUES (1, 1000), (5, 5000);",
+           "CREATE TABLE u_plain (pid INT64);",
+           "INSERT INTO u_plain VALUES (1);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string inner_sql =
+      "SELECT * FROM u_l JOIN u_r USING (k, k2) ORDER BY k";
+  const std::string left_sql =
+      "SELECT k, u_l.k AS lk, u_r.k AS rk, lv, rv FROM u_l LEFT JOIN u_r "
+      "USING (k) ORDER BY k NULLS LAST";
+  const std::string right_sql =
+      "SELECT k, u_l.k AS lk, u_r.k AS rk, lv, rv FROM u_l RIGHT JOIN u_r "
+      "USING (k) ORDER BY k NULLS LAST";
+  const std::string full_sql =
+      "SELECT k, u_l.k AS lk, u_r.k AS rk, lv, rv FROM u_l FULL JOIN u_r "
+      "USING (k) ORDER BY k NULLS LAST, lv NULLS LAST, rv NULLS LAST";
+  const std::string full_star_sql =
+      "SELECT * FROM u_l FULL JOIN u_m USING (k) "
+      "ORDER BY k NULLS LAST, lv NULLS LAST";
+  const std::string chained_full_sql =
+      "SELECT k, lv, u_r.rv, mv FROM u_l FULL JOIN u_r USING (k) "
+      "FULL JOIN u_m USING (k) "
+      "ORDER BY k NULLS LAST, lv NULLS LAST, u_r.rv NULLS LAST";
+  const std::string qual_star_sql =
+      "SELECT u_l.*, u_m.* FROM u_l JOIN u_m USING (k) ORDER BY u_l.k";
+  const std::string except_sql =
+      "SELECT * EXCEPT (k) FROM u_l JOIN u_m USING (k) ORDER BY lv";
+  const std::string replace_sql =
+      "SELECT * REPLACE (k * 10 AS k) FROM u_l FULL JOIN u_m USING (k) "
+      "WHERE k IS NOT NULL ORDER BY k";
+  const std::string group_full_sql =
+      "SELECT k, COUNT(*) FROM u_l FULL JOIN u_m USING (k) "
+      "GROUP BY k ORDER BY k NULLS LAST";
+  const std::string on_after_using_sql =
+      "SELECT k, pid FROM u_l JOIN u_m USING (k) JOIN u_plain ON k = pid";
+  const std::string paren_using_sql =
+      "SELECT * FROM u_l LEFT JOIN (u_r JOIN u_m USING (k)) USING (k) "
+      "ORDER BY k NULLS LAST";
+  const std::string order_hidden_using =
+      "SELECT lv, mv FROM u_l FULL JOIN u_m USING (k) "
+      "WHERE k IS NOT NULL ORDER BY k";
+  const std::string corr_subq_using =
+      "SELECT k FROM u_l FULL JOIN u_m USING (k) "
+      "WHERE EXISTS (SELECT 1 FROM u_plain WHERE u_plain.pid = k)";
+
+  for (const std::string& sql :
+       {inner_sql, left_sql, right_sql, full_sql, full_star_sql,
+        chained_full_sql, qual_star_sql, except_sql, replace_sql,
+        group_full_sql, on_after_using_sql, paren_using_sql, order_hidden_using,
+        corr_subq_using}) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows(inner_sql), "1|100|10|11");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"k", "k2", "lv", "rv"}));
+  EXPECT_EQ(Rows(left_sql), "1|1|1|10|11;2|2|2|20|22;NULL|NULL|NULL|30|NULL");
+  EXPECT_EQ(Rows(right_sql),
+            "1|1|1|10|11;2|2|2|20|22;4|NULL|4|NULL|44;NULL|NULL|NULL|NULL|55");
+  EXPECT_EQ(Rows(full_sql),
+            "1|1|1|10|11;2|2|2|20|22;4|NULL|4|NULL|44;"
+            "NULL|NULL|NULL|30|NULL;NULL|NULL|NULL|NULL|55");
+  EXPECT_EQ(Rows(full_star_sql),
+            "1|10|100|1000;2|20|200|NULL;5|NULL|NULL|5000;"
+            "NULL|30|300|NULL");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"k", "lv", "k2", "mv"}));
+  EXPECT_EQ(Rows(chained_full_sql),
+            "1|10|11|1000;2|20|22|NULL;4|NULL|44|NULL;5|NULL|NULL|5000;"
+            "NULL|30|NULL|NULL;NULL|NULL|55|NULL");
+  EXPECT_EQ(Rows(qual_star_sql), "10|1|100|1|1000");
+  EXPECT_EQ(ColumnNames(),
+            (std::vector<std::string>{"lv", "k", "k2", "k", "mv"}));
+  EXPECT_EQ(Rows(except_sql), "10|100|1000");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"lv", "k2", "mv"}));
+  EXPECT_EQ(Rows(replace_sql),
+            "10|10|100|1000;20|20|200|NULL;50|NULL|NULL|5000");
+  EXPECT_EQ(Rows(group_full_sql), "1|1;2|1;5|1;NULL|1");
+  EXPECT_EQ(Rows(on_after_using_sql), "1|1");
+  EXPECT_EQ(Rows(paren_using_sql),
+            "1|10|100|11|100|1000;2|20|200|NULL|NULL|NULL;"
+            "NULL|30|300|NULL|NULL|NULL");
+  EXPECT_EQ(Rows(order_hidden_using), "10|1000;20|NULL;NULL|5000");
+  EXPECT_EQ(Rows(corr_subq_using), "1");
+  EXPECT_TRUE(HasNoCallRegion(corr_subq_using));
+  EXPECT_NE(ErrorOf("SELECT u_l.k, u_m.k FROM u_l FULL JOIN u_m USING (k) "
+                    "ORDER BY k")
+                .find("ambiguous"),
+            std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT u_l.*, u_m.* FROM u_l JOIN u_m USING (k) "
+                    "ORDER BY k")
+                .find("ambiguous"),
+            std::string::npos);
+
+  // Missing and ambiguous USING columns fail cleanly.
+  EXPECT_NE(
+      ErrorOf("SELECT * FROM u_l JOIN u_m USING (no_col)").find("not found"),
+      std::string::npos);
+  EXPECT_NE(ErrorOf("SELECT * FROM u_l JOIN u_m USING (mv)").find("left"),
+            std::string::npos);
+  EXPECT_FALSE(
+      ErrorOf("SELECT k FROM u_l JOIN u_m USING (k) CROSS JOIN u_r").empty());
+  EXPECT_FALSE(
+      LowersViaLogicalPlanBuilder("SELECT * FROM u_l JOIN u_m USING (no_col)"));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(
+      "SELECT k FROM u_l JOIN u_m USING (k) CROSS JOIN u_r"));
+}
+
+TEST_F(LogicalSubqueryEntryTest, LeftUnnestPreservesArrayAndOnEvaluation) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE t (id INT64, arr ARRAY<INT64>)"), "");
+  ASSERT_EQ(ErrorOf("INSERT INTO t VALUES (0, []), (1, [100, 200]), (2, NULL)"),
+            "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string throwing_array =
+      "SELECT t.id, x FROM t LEFT JOIN UNNEST(IF(t.id = 0, [1 / t.id], [1])) "
+      "AS x ON t.id > 0 ORDER BY t.id, x";
+  const std::string throwing_on =
+      "SELECT t.id, x FROM t LEFT JOIN UNNEST(t.arr) AS x ON 1 / t.id = 1 "
+      "WHERE t.id = 0";
+  const std::string volatile_on =
+      "SELECT t.id, x FROM t LEFT JOIN UNNEST(t.arr) AS x ON RAND() < 0.5";
+
+  EXPECT_NE(ErrorOf(throwing_array).find("division by zero"),
+            std::string::npos);
+  EXPECT_EQ(Rows(throwing_on), "0|NULL");
+  // Check routing, not the random outcome: ON must run per element.
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(volatile_on));
+  EXPECT_EQ(ErrorOf(volatile_on), "");
+}
+
+TEST_F(LogicalSubqueryEntryTest, LeftUnnestDoesNotTrustInferredDomains) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  ASSERT_EQ(ErrorOf("CREATE TABLE tc2 (id INT64, s VARCHAR COLLATE 'binary')"),
+            "");
+  ASSERT_EQ(ErrorOf("INSERT INTO tc2 VALUES (1, 'a')"), "");
+  ASSERT_EQ(ErrorOf("CREATE TABLE tu (id INT64, s VARCHAR COLLATE 'und:ci', "
+                    "arr ARRAY<INT64>)"),
+            "");
+  ASSERT_EQ(ErrorOf("INSERT INTO tu VALUES (0, 'a', [])"), "");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  for (const std::string sql :
+       {"SELECT tu.id, u FROM tu CROSS JOIN (SELECT MIN(s) AS ms FROM tc2) sub "
+        "LEFT JOIN UNNEST(tu.arr) AS u ON tu.s = sub.ms",
+        "SELECT tu.id, u FROM tu CROSS JOIN (SELECT IF(id=1, 1, 'bad') AS v "
+        "FROM tu) sub "
+        "LEFT JOIN UNNEST(tu.arr) AS u ON tu.id = sub.v",
+        "SELECT tu.id, u FROM tu CROSS JOIN (SELECT ARRAY_CONCAT(arr, arr) AS "
+        "v FROM tu) sub "
+        "LEFT JOIN UNNEST(tu.arr) AS u ON tu.s = sub.v",
+        "WITH sub AS (SELECT IF(id=1, 1, 'bad') AS v FROM tu) "
+        "SELECT tu.id, u FROM tu CROSS JOIN sub LEFT JOIN UNNEST(tu.arr) AS u "
+        "ON tu.id = sub.v",
+        "SELECT sub.id, u FROM (SELECT id, ARRAY_CONCAT(arr, arr) AS a FROM "
+        "tu) sub "
+        "LEFT JOIN UNNEST(sub.a) AS u ON sub.id > 0"}) {
+    SCOPED_TRACE(sql);
+    EXPECT_FALSE(LowersViaLogicalPlanBuilder(sql));
+    EXPECT_EQ(Rows(sql), "0|NULL");
+  }
+
+  for (const std::string stored :
+       {"SELECT t.id, u FROM tu t LEFT JOIN UNNEST(t.arr) AS u ON t.id > 0",
+        "SELECT t.id, u FROM (SELECT id, arr FROM tu WHERE id >= 0) t "
+        "LEFT JOIN UNNEST(t.arr) AS u ON t.id > 0",
+        "WITH t AS (SELECT id, arr FROM tu) SELECT t.id, u FROM t "
+        "LEFT JOIN UNNEST(t.arr) AS u ON t.id > 0",
+        "SELECT t.id, u FROM (SELECT id, arr FROM tu) t "
+        "LEFT JOIN UNNEST(t.arr) AS u ON TRUE AND 1 = 1"}) {
+    SCOPED_TRACE(stored);
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(stored));
+    EXPECT_EQ(Rows(stored), "0|NULL");
+  }
+}
+
+TEST_F(LogicalSubqueryEntryTest, UnnestLowersDirectlyViaKUnnest) {
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+  for (const char* sql : {
+           "CREATE TABLE un_t (id INT64, tags ARRAY<INT64>);",
+           "INSERT INTO un_t VALUES "
+           "(1, [10, NULL, 20]), (2, []), (3, NULL), (4, [30]);",
+           "CREATE TABLE un_s (id INT64, names ARRAY<STRING>);",
+           "INSERT INTO un_s VALUES (1, ['a', 'b']), (2, []);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string const_arr =
+      "SELECT x FROM UNNEST([1, 2, 3]) AS x ORDER BY x";
+  const std::string const_with_off =
+      "SELECT x, pos FROM UNNEST(['a', 'b', 'c']) AS x WITH OFFSET AS pos "
+      "ORDER BY pos";
+  const std::string unnamed_arr = "SELECT * FROM UNNEST([10, 20])";
+  const std::string empty_arr = "SELECT x FROM UNNEST(ARRAY<INT64>[]) AS x";
+  const std::string null_arr =
+      "SELECT x FROM UNNEST(CAST(NULL AS ARRAY<INT64>)) AS x";
+  const std::string gen_series =
+      "SELECT * FROM GENERATE_SERIES(1, 3) ORDER BY value";
+  const std::string cross_corr =
+      "SELECT t.id, x FROM un_t t CROSS JOIN UNNEST(t.tags) AS x "
+      "ORDER BY t.id, x NULLS LAST";
+  const std::string left_corr =
+      "SELECT t.id, x, pos FROM un_t t LEFT JOIN UNNEST(t.tags) AS x "
+      "WITH OFFSET AS pos ORDER BY t.id, pos NULLS LAST";
+  const std::string left_on_outer =
+      "SELECT t.id, x FROM un_t t LEFT JOIN UNNEST(t.tags) AS x ON t.id = 1 "
+      "ORDER BY t.id, x NULLS LAST";
+  const std::string left_on_true =
+      "SELECT t.id, x FROM un_t t LEFT JOIN UNNEST(t.tags) AS x ON TRUE "
+      "ORDER BY t.id, x NULLS LAST";
+  const std::string inner_on_elem =
+      "SELECT t.id, x FROM un_t t INNER JOIN UNNEST(t.tags) AS x ON x >= 20 "
+      "ORDER BY t.id, x";
+  const std::string comma_path =
+      "SELECT t.id, x FROM un_s t, t.names AS x ORDER BY t.id, x";
+  const std::string array_expr_corr =
+      "SELECT id, x FROM o CROSS JOIN UNNEST([o.k, o.v]) AS x "
+      "WHERE id = 1 ORDER BY x";
+  const std::string unnest_join_table =
+      "SELECT x, o.id FROM UNNEST([10, 20]) AS x JOIN o ON o.k = x "
+      "ORDER BY x, o.id";
+  const std::string corr_gen_series =
+      "SELECT id, g FROM o, GENERATE_SERIES(1, 2) AS g "
+      "WHERE id <= 2 ORDER BY id, g";
+  const std::string unnest_in_subq =
+      "SELECT t.id FROM un_t t WHERE EXISTS "
+      "(SELECT 1 FROM UNNEST(t.tags) AS x WHERE x = 20) ORDER BY t.id";
+  const std::string unnest_filter_subq =
+      "SELECT x FROM UNNEST([1, 2, 99]) AS x WHERE x IN (SELECT id FROM o) "
+      "ORDER BY x";
+  const std::string unnest_agg =
+      "SELECT COUNT(*), SUM(x) FROM UNNEST([10, NULL, 30]) AS x";
+
+  for (const std::string& sql :
+       {const_arr, const_with_off, unnamed_arr, empty_arr, null_arr, gen_series,
+        cross_corr, left_corr, left_on_outer, left_on_true, inner_on_elem,
+        comma_path, array_expr_corr, unnest_join_table, corr_gen_series,
+        unnest_in_subq, unnest_filter_subq, unnest_agg}) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+
+  EXPECT_EQ(Rows(const_arr), "1;2;3");
+  EXPECT_EQ(Rows("SELECT x FROM UNNEST([4, 5]) AS x ORDER BY x"), "4;5");
+  EXPECT_EQ(Rows(const_with_off), "\"a\"|0;\"b\"|1;\"c\"|2");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"x", "pos"}));
+  EXPECT_EQ(Rows(unnamed_arr), "10;20");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"unnest"}));
+  EXPECT_EQ(Rows(empty_arr), "");
+  EXPECT_EQ(Rows(null_arr), "");
+  EXPECT_EQ(Rows(gen_series), "1;2;3");
+  EXPECT_EQ(ColumnNames(), (std::vector<std::string>{"value"}));
+  EXPECT_EQ(Rows(cross_corr), "1|10;1|20;1|NULL;4|30");
+  EXPECT_EQ(Rows(left_corr),
+            "1|10|0;1|NULL|1;1|20|2;2|NULL|NULL;3|NULL|NULL;4|30|0");
+  EXPECT_EQ(Rows(left_on_outer), "1|10;1|20;1|NULL;2|NULL;3|NULL;4|NULL");
+  EXPECT_EQ(Rows(left_on_true), "1|10;1|20;1|NULL;2|NULL;3|NULL;4|30");
+  EXPECT_EQ(Rows(inner_on_elem), "1|20;4|30");
+  EXPECT_EQ(Rows(comma_path), "1|\"a\";1|\"b\"");
+  EXPECT_EQ(Rows(array_expr_corr), "1|5;1|10");
+  EXPECT_EQ(Rows(unnest_join_table), "10|1;20|2");
+  EXPECT_EQ(Rows(corr_gen_series), "1|1;1|2;2|1;2|2");
+  EXPECT_EQ(Rows(unnest_in_subq), "1");
+  EXPECT_EQ(Rows(unnest_filter_subq), "1;2");
+  EXPECT_EQ(Rows(unnest_agg), "3|40");
+
+  // Constant UNNEST folds to Values via Stage 1b; correlated stays Unnest.
+  const std::string const_plan = Explain(const_arr);
+  EXPECT_NE(const_plan.find("Values"), std::string::npos) << const_plan;
+  EXPECT_EQ(const_plan.find("Unnest"), std::string::npos) << const_plan;
+  EXPECT_NE(Explain(cross_corr).find("Unnest"), std::string::npos);
+
+  // Narrow sub-cases fail closed to ExecuteUnnestSelect and still produce
+  // exact results.
+  const std::string left_on_elem =
+      "SELECT t.id, x FROM un_t t LEFT JOIN UNNEST(t.tags) AS x ON x > 15 "
+      "ORDER BY t.id, x NULLS LAST";
+  const std::string struct_unnest =
+      "SELECT a, b FROM UNNEST([STRUCT(1 AS a, 'p' AS b), "
+      "STRUCT(2 AS a, 'q' AS b)]) ORDER BY a";
+  const std::string unnest_with_prior_subq =
+      "SELECT t.id, x FROM un_t t CROSS JOIN UNNEST(t.tags) AS x "
+      "WHERE t.id IN (SELECT id FROM o WHERE id = 1) ORDER BY x NULLS LAST";
+  const std::string default_offset =
+      "SELECT x, `offset` FROM UNNEST([5, 6]) AS x WITH OFFSET ORDER BY x";
+  const std::string chained_unnest =
+      "SELECT x, y FROM UNNEST([1, 2]) AS x, UNNEST([3, 4]) AS y "
+      "ORDER BY x, y";
+  const std::string same_alias_nested_unnest =
+      "SELECT x FROM UNNEST([1, 2]) AS x "
+      "WHERE x IN (SELECT x FROM UNNEST([2, 3]) AS x) ORDER BY x";
+  const std::string unnest_split =
+      "SELECT x FROM UNNEST(SPLIT('b,a', ',')) AS x ORDER BY x";
+  const std::string unnest_untyped_empty = "SELECT x FROM UNNEST([]) AS x";
+  const std::string unnest_untyped_null = "SELECT x FROM UNNEST(NULL) AS x";
+  for (const std::string& sql :
+       {default_offset, chained_unnest, same_alias_nested_unnest, unnest_split,
+        unnest_untyped_empty, unnest_untyped_null}) {
+    EXPECT_TRUE(LowersViaLogicalPlanBuilder(sql)) << sql;
+  }
+  EXPECT_EQ(Rows(default_offset), "5|0;6|1");
+  EXPECT_EQ(Rows(chained_unnest), "1|3;1|4;2|3;2|4");
+  EXPECT_EQ(Rows(same_alias_nested_unnest), "2");
+  EXPECT_EQ(Rows(unnest_split), "\"a\";\"b\"");
+  EXPECT_EQ(Rows(unnest_untyped_empty), "");
+  EXPECT_EQ(Rows(unnest_untyped_null), "");
+
+  const std::string struct_field_unnest =
+      "SELECT * FROM UNNEST([STRUCT(1.5 AS d).d])";
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(left_on_elem));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(struct_unnest));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(unnest_with_prior_subq));
+  EXPECT_FALSE(LowersViaLogicalPlanBuilder(struct_field_unnest));
+  EXPECT_EQ(Rows(left_on_elem), "1|20;2|NULL;3|NULL;4|30");
+  EXPECT_EQ(Rows(struct_unnest), "1|\"p\";2|\"q\"");
+  EXPECT_EQ(Rows(unnest_with_prior_subq), "1|10;1|20;1|NULL");
+  EXPECT_EQ(Rows(struct_field_unnest), "1.5");
 }
 
 }  // namespace

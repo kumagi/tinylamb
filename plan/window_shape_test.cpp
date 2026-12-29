@@ -22,21 +22,29 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "common/value_type.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/window_function_expression.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
@@ -61,6 +69,17 @@ std::shared_ptr<WindowFunctionCallExpression> RowNumber(
     WindowOrderTerm term;
     term.expression = ColumnValueExp(ColumnName("k"));
     window->order_by = {term};
+  }
+  return window;
+}
+
+// <function>(k) OVER (), or <function>() for the argument-free functions.
+std::shared_ptr<WindowFunctionCallExpression> OverAll(
+    const std::string& function) {
+  auto window = std::make_shared<WindowFunctionCallExpression>();
+  window->function = function;
+  if (function != "ROW_NUMBER" && function != "COUNT") {
+    window->args = {ColumnValueExp(ColumnName("k"))};
   }
   return window;
 }
@@ -110,6 +129,151 @@ TEST(WindowShapeTest, PolicyPicksTheShapeFromTheRowEstimate) {
   EXPECT_EQ(WindowPolicyForRows(std::numeric_limits<double>::quiet_NaN())
                 .memory_budget_bytes,
             0U);
+}
+
+TEST(WindowShapeTest, InsertsAfterEmptyAnalyzeDoNotRestoreMeasuredStats) {
+  const Schema sc = TwoColumnSchema();
+  Table table(sc, 1);
+  TableStatistics stats(sc);
+  const auto empty = ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {},
+                                               {}, {}, {}, 0.0);
+  stats.Assign(0, {empty, empty});
+  stats.SetModificationCount(20);
+
+  const WindowPlan window(std::make_shared<FullScanPlan>(table, stats),
+                          {Output("rn", RowNumber("g", true))});
+
+  EXPECT_EQ(window.GetStats().Rows(), 20U);
+  EXPECT_FALSE(window.GetStats().Column(0).IsMeasured());
+  EXPECT_FALSE(window.GetStats().IsMeasured());
+}
+
+// Statistics of an empty ANALYZE followed by `inserted` rows.
+TableStatistics EmptyAnalyzeThenInsert(const Schema& sc, uint64_t inserted) {
+  const auto empty = ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {},
+                                               {}, {}, {}, 0.0);
+  TableStatistics stats(sc);
+  stats.Assign(0, {empty, empty});
+  stats.SetModificationCount(inserted);
+  return stats;
+}
+
+TEST(WindowShapeTest, DataDependentOutputsStayUnmeasuredAfterEmptyAnalyze) {
+  const Schema sc = TwoColumnSchema();
+  Table table(sc, 1);
+  const auto scan =
+      std::make_shared<FullScanPlan>(table, EmptyAnalyzeThenInsert(sc, 20));
+  auto rank = OverAll("ROW_NUMBER");
+  rank->function = "RANK";
+  rank->order_by = RowNumber("g", true)->order_by;
+  auto count_k = OverAll("SUM");
+  count_k->function = "COUNT";
+  auto count_per_g = RowNumber("g", false);
+  count_per_g->function = "COUNT";
+  const std::vector<NamedExpression> outputs = {
+      Output("total", OverAll("SUM")),
+      Output("mean", OverAll("AVG")),
+      Output("low", OverAll("MIN")),
+      Output("rn", RowNumber("g", true)),
+      Output("rank", rank),
+      Output("count_k", count_k),
+      Output("count_per_g", count_per_g),
+  };
+
+  const auto window = std::make_shared<WindowPlan>(scan, outputs);
+
+  EXPECT_EQ(window->EmitRowCount(), 20U);
+  EXPECT_FALSE(window->GetStats().IsMeasured());
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    SCOPED_TRACE(outputs[i].name);
+    EXPECT_TRUE(window->GetStats().Column(sc.ColumnCount() + i).Unmeasured());
+    // A measured all-NULL column would prove these predicates (almost) empty.
+    const auto positive = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(outputs[i].name)),
+        BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+    EXPECT_GT(SelectionPlan(window, positive).EmitRowCount(), 1U);
+  }
+}
+
+TEST(WindowShapeTest, RowCountOutputsStayMeasuredAfterEmptyAnalyze) {
+  const Schema sc = TwoColumnSchema();
+  Table table(sc, 1);
+  const auto scan =
+      std::make_shared<FullScanPlan>(table, EmptyAnalyzeThenInsert(sc, 1000));
+  auto ordered = OverAll("ROW_NUMBER");
+  ordered->order_by = RowNumber("g", true)->order_by;
+  auto tile = OverAll("ROW_NUMBER");
+  tile->function = "NTILE";
+  tile->args = {ConstantValueExp(Value(int64_t{4}))};
+  auto rank = OverAll("ROW_NUMBER");
+  rank->function = "RANK";
+  auto star = OverAll("COUNT");
+  star->args = {ColumnValueExp(ColumnName("*"))};
+  const auto window = std::make_shared<WindowPlan>(
+      scan, std::vector<NamedExpression>{
+                Output("star", star), Output("rn", OverAll("ROW_NUMBER")),
+                Output("rn_ordered", ordered), Output("n", OverAll("COUNT")),
+                Output("tile", tile), Output("rank", rank)});
+  const auto rows = [&](const char* column, BinaryOperation op, int64_t v) {
+    return SelectionPlan(window,
+                         BinaryExpressionExp(ColumnValueExp(ColumnName(column)),
+                                             op, ConstantValueExp(Value(v))))
+        .EmitRowCount();
+  };
+
+  EXPECT_FALSE(window->GetStats().IsMeasured());
+  for (const char* rn : {"rn", "rn_ordered"}) {
+    SCOPED_TRACE(rn);
+    EXPECT_EQ(rows(rn, BinaryOperation::kGreaterThan, 999), 1U);
+    EXPECT_NEAR(
+        static_cast<double>(rows(rn, BinaryOperation::kGreaterThanEquals, 996)),
+        5.0, 1.0);
+    EXPECT_NEAR(
+        static_cast<double>(rows(rn, BinaryOperation::kLessThanEquals, 500)),
+        500.0, 5.0);
+  }
+  for (const char* count : {"n", "star"}) {
+    SCOPED_TRACE(count);
+    EXPECT_EQ(rows(count, BinaryOperation::kEquals, 1000), 1000U);
+    EXPECT_EQ(rows(count, BinaryOperation::kGreaterThan, 1000), 1U);
+  }
+  EXPECT_NEAR(static_cast<double>(rows("tile", BinaryOperation::kEquals, 2)),
+              250.0, 5.0);
+  EXPECT_EQ(rows("rank", BinaryOperation::kEquals, 1), 1000U);
+}
+
+TEST(WindowShapeTest, WindowOutputsFollowLiveRowsAfterDml) {
+  const Schema sc = TwoColumnSchema();
+  Table table(sc, 1);
+  const auto constant = [](int64_t v) {
+    const ValueFrequency all{Value(v), 100, false};
+    return ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 1, {}, {all},
+                                     {all}, {all}, 0.0, 0.0, 0.0, 8.0, 0, false,
+                                     true);
+  };
+  const std::vector<NamedExpression> outputs = {Output("total", OverAll("SUM")),
+                                                Output("n", OverAll("COUNT"))};
+  // {total mutations, deletions} -> live rows.
+  for (const auto& [mods, deleted, live] :
+       std::vector<std::tuple<uint64_t, uint64_t, int64_t>>{
+           {0, 0, 100}, {1900, 0, 2000}, {95, 95, 5}}) {
+    SCOPED_TRACE(live);
+    TableStatistics stats(sc);
+    stats.Assign(100, {constant(1), constant(3)});
+    stats.SetModificationCount(mods);
+    stats.SetDeletedModificationCount(deleted);
+
+    const WindowPlan window(std::make_shared<FullScanPlan>(table, stats),
+                            outputs);
+
+    EXPECT_EQ(window.EmitRowCount(), static_cast<size_t>(live));
+    const auto& total = window.GetStats().Column(2).MostCommonValues();
+    const auto& count = window.GetStats().Column(3).MostCommonValues();
+    ASSERT_EQ(total.size(), 1U);
+    ASSERT_EQ(count.size(), 1U);
+    EXPECT_EQ(total.front().value, Value(live * 3));
+    EXPECT_EQ(count.front().value, Value(live));
+  }
 }
 
 TEST(WindowShapeTest, FixedWindowTypesSurvivePlanning) {

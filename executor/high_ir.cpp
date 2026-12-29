@@ -12,9 +12,12 @@
 
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/high_access.hpp"
@@ -34,6 +37,7 @@
 #include "plan/apply_plan.hpp"
 #include "plan/band_join_plan.hpp"
 #include "plan/bitmap_scan_plan.hpp"
+#include "plan/cascades.hpp"
 #include "plan/derived_input_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/free_join_plan.hpp"
@@ -146,7 +150,7 @@ DerivedInputPlan::Properties InputProperties(const Plan& child,
       const auto estimated =
           groups.empty()
               ? 1
-              : (spec->group_domain ? spec->group_domain : stats.Rows());
+              : (spec->group_domain ? spec->group_domain : stats.LiveRows());
       stats = plan_detail::GroupedStats(stats, *source, groups, op.schema,
                                         estimated);
       grouped = true;
@@ -159,14 +163,14 @@ DerivedInputPlan::Properties InputProperties(const Plan& child,
     } else if (op.op == HighOp::kSlice || op.op == HighOp::kTopN ||
                op.op == HighOp::kOrder) {
       transparent = false;
-      stats = stats.ScaleCardinality(op.Bounds().Apply(stats.Rows()));
+      stats = stats.ScaleCardinality(op.Bounds().Apply(stats.LiveRows()));
     } else {
       transparent &= op.op == HighOp::kAlias || op.op == HighOp::kFilter ||
                      (op.op == HighOp::kDistinct && op.Distinct() &&
                       op.Distinct()->KeySlots().empty() &&
                       op.Distinct()->Readers().empty());
       if (op.schema.ColumnCount() != stats.Columns())
-        stats = plan_detail::MakeSchemaStats(op.schema, stats.Rows());
+        stats = plan_detail::MakeSchemaStats(op.schema, stats.LiveRows());
     }
     source = &op.schema;
   }
@@ -726,17 +730,13 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
   return best;
 }
 
-size_t EstimatePlanFootprintBytes(const Plan& side) {
+double EstimatePlanRowBytesForJoin(const Plan& side) {
   if (!side) {
-    return 0;
+    return cost_model::kMinHashJoinRowBytes;
   }
-  const size_t rows = side->EmitRowCount();
-  const size_t row_bytes = plan_detail::EstimatePlanRowBytes(
-      side->GetSchema(), &side->GetStats(), /*floor_bytes=*/1);
-  if (rows > 0 && row_bytes > std::numeric_limits<size_t>::max() / rows) {
-    return std::numeric_limits<size_t>::max();
-  }
-  return rows * row_bytes;
+  return static_cast<double>(plan_detail::EstimatePlanRowBytes(
+      side->GetSchema(), &side->GetStats(),
+      static_cast<size_t>(cost_model::kMinHashJoinRowBytes)));
 }
 
 bool AllJoinKeysNotNullSafe(const std::vector<bool>& ns) {
@@ -863,10 +863,11 @@ size_t EstimateAdaptedJoinRows(const ProductPlan& orig, size_t l_rows,
   return ScaleCountSafe(base, l_scale * r_scale, lo, hi);
 }
 
-void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
-                              const Plan& left, const Plan& right,
-                              size_t op_budget, bool diverged,
-                              L1bWaveReoptStats* stats) {
+void ConfigureAdaptedHashJoin(
+    ProductPlan* prod, const ProductPlan& orig, const Plan& left,
+    const Plan& right, size_t op_budget, size_t dop, bool always_spill,
+    bool diverged, L1bWaveReoptStats* stats,
+    std::optional<size_t> out_rows_override = std::nullopt) {
   prod->SetJoinNotes(orig.KeyNullSafe(), orig.ResidualNote());
   prod->SetAllowBuildSideFlip(orig.AllowBuildSideFlip());
   prod->SetSafeKeyGuards(orig.SafeKeyGuards());
@@ -875,8 +876,8 @@ void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
   }
   const size_t l_rows = left->EmitRowCount();
   const size_t r_rows = right->EmitRowCount();
-  const size_t est_out =
-      EstimateAdaptedJoinRows(orig, l_rows, r_rows, diverged);
+  const size_t est_out = out_rows_override.value_or(
+      EstimateAdaptedJoinRows(orig, l_rows, r_rows, diverged));
   prod->ApplyJoinCardinality(est_out, std::nullopt, std::nullopt, false, false);
 
   if (!diverged) {
@@ -901,6 +902,12 @@ void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
     return;
   }
 
+  const double lr = static_cast<double>(l_rows);
+  const double rr = static_cast<double>(r_rows);
+  const double l_rb = EstimatePlanRowBytesForJoin(left);
+  const double r_rb = EstimatePlanRowBytesForJoin(right);
+  const double budget_d = static_cast<double>(op_budget);
+
   prod->SetBuildSideRowHints(l_rows, r_rows);
   const bool can_flip =
       !orig.HasPinnedBuildSide() && !orig.PrefersBatchNestedLoop() &&
@@ -909,37 +916,53 @@ void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
        orig.Kind() == JoinKind::kFullOuter ||
        (orig.Kind() == JoinKind::kSemi && prod->CanBuildLeftForExistence()));
   if (!can_flip) {
-    prod->SetHashJoinMode(orig.GetHashJoinMode());
     if (orig.PrefersBatchNestedLoop()) {
+      prod->SetHashJoinMode(orig.GetHashJoinMode());
       prod->PreferBatchNestedLoop();
+    } else if (orig.RightTable() != nullptr) {
+      prod->SetHashJoinMode(orig.GetHashJoinMode());
+    } else {
+      if (orig.BuildLeft() && !prod->BuildLeft() &&
+          prod->CanBuildLeftForExistence()) {
+        prod->PreferBuildLeft();
+      }
+      const bool bl = prod->BuildLeft();
+      const HashJoinMode mode =
+          cost_model::ShouldUseHybridHashJoin(bl ? lr : rr, bl ? l_rb : r_rb,
+                                              budget_d, always_spill)
+              ? HashJoinMode::kHybrid
+              : HashJoinMode::kInMemory;
+      prod->SetHashJoinMode(mode);
     }
     if (orig.PrefersSemiReduction()) {
       prod->PreferSemiReduction();
     }
-    if (orig.PrefersDynamicFilter()) {
+    if (orig.PrefersDynamicFilter() &&
+        prod->GetHashJoinMode() == HashJoinMode::kInMemory) {
       prod->PreferDynamicFilter(orig.DynamicFilterBuildsLeft());
     }
     return;
   }
 
-  const size_t l_bytes = EstimatePlanFootprintBytes(left);
-  const size_t r_bytes = EstimatePlanFootprintBytes(right);
-  const bool want_build_left = (l_bytes < r_bytes);
-  if (want_build_left != orig.BuildLeft()) {
-    ++stats->flipped_joins;
+  const cost_model::PlanCost build_l_cost = cost_model::EstimateHashJoinCost(
+      lr, rr, l_rb, r_rb, budget_d, always_spill, dop);
+  const cost_model::PlanCost build_r_cost = cost_model::EstimateHashJoinCost(
+      rr, lr, r_rb, l_rb, budget_d, always_spill, dop);
+  bool want_build_left = false;
+  if (build_l_cost.total != build_r_cost.total) {
+    want_build_left = build_l_cost.total < build_r_cost.total;
+  } else {
+    want_build_left = (lr * l_rb) < (rr * r_rb);
   }
-  const size_t build_bytes = want_build_left ? l_bytes : r_bytes;
   const size_t build_rows = want_build_left ? l_rows : r_rows;
   const size_t probe_rows = want_build_left ? r_rows : l_rows;
+  const double build_rb = want_build_left ? l_rb : r_rb;
   const HashJoinMode mode =
-      (op_budget > 0 && build_bytes > (op_budget * 3U) / 4U)
+      cost_model::ShouldUseHybridHashJoin(static_cast<double>(build_rows),
+                                          build_rb, budget_d, always_spill)
           ? HashJoinMode::kHybrid
           : HashJoinMode::kInMemory;
   prod->SetHashJoinMode(mode);
-  if (want_build_left && !prod->BuildLeft() &&
-      prod->CanBuildLeftForExistence()) {
-    prod->PreferBuildLeft();
-  }
   const bool df_kind_ok =
       orig.Kind() == JoinKind::kInner ||
       (orig.Kind() == JoinKind::kSemi && !want_build_left) ||
@@ -949,30 +972,193 @@ void ConfigureAdaptedHashJoin(ProductPlan* prod, const ProductPlan& orig,
       orig.SafeKeyGuards().empty() &&
       AllJoinKeysNotNullSafe(orig.KeyNullSafe()) &&
       (orig.PrefersDynamicFilter() ||
-       (probe_rows >= 256U && build_rows * 4U <= probe_rows))) {
+       (probe_rows >= 256U && build_rows <= probe_rows / 4U))) {
     prod->PreferDynamicFilter(want_build_left);
+  } else if (want_build_left && !prod->BuildLeft()) {
+    if (prod->CanBuildLeftForExistence()) {
+      prod->PreferBuildLeft();
+    } else {
+      prod->SetBuildSideRowHints(0, 1);
+    }
+  } else if (!want_build_left && prod->BuildLeft()) {
+    prod->SetBuildSideRowHints(1, 0);
   }
+  if (prod->BuildLeft() != orig.BuildLeft()) {
+    ++stats->flipped_joins;
+  }
+}
+
+double EstimateJoinedRowBytes(const Plan& lhs, const Plan& rhs) {
+  constexpr size_t kHeader = 16;
+  constexpr size_t kFloor =
+      static_cast<size_t>(cost_model::kMinHashJoinRowBytes);
+  const size_t l_raw = lhs ? plan_detail::EstimatePlanRowBytes(
+                                 lhs->GetSchema(), &lhs->GetStats(), kHeader)
+                           : kHeader;
+  const size_t r_raw = rhs ? plan_detail::EstimatePlanRowBytes(
+                                 rhs->GetSchema(), &rhs->GetStats(), kHeader)
+                           : kHeader;
+  const size_t combined =
+      SatAddSize(l_raw, r_raw >= kHeader ? (r_raw - kHeader) : 0);
+  return static_cast<double>(std::max(kFloor, combined));
+}
+
+bool PlanKeysAreUnique(const PlanBase* plan, const Schema& schema,
+                       const std::vector<ColumnName>& keys) {
+  const PlanBase* cur = plan;
+  while (cur != nullptr && cur->NodeKind() == PK::kSelection) {
+    cur = As<SelectionPlan>(cur)->Src().get();
+  }
+  if (cur == nullptr) {
+    return false;
+  }
+  auto has_key_offset = [&](int off) -> bool {
+    if (off < 0) {
+      return false;
+    }
+    return rg::any_of(
+        keys, [&](const ColumnName& k) { return schema.Offset(k) == off; });
+  };
+  if (cur->NodeKind() == PK::kAggregation) {
+    const auto& agg = *As<AggregationPlan>(cur);
+    if (!agg.EnforcesDistinct() ||
+        rg::any_of(agg.Aggregates(), [](const NamedExpression& a) {
+          if (!a.expression ||
+              a.expression->NodeKind() != TypeTag::kAggregateExp) {
+            return true;
+          }
+          const PartialAggMode pm =
+              a.expression->AsAggregateExpression().GetPartialMode();
+          return pm == PartialAggMode::kPartial ||
+                 pm == PartialAggMode::kCombine;
+        })) {
+      return false;
+    }
+    for (size_t i = 0; i < agg.GroupKeys().size(); ++i) {
+      if (!has_key_offset(static_cast<int>(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (cur->NodeKind() == PK::kDistinct) {
+    const auto& dist = *As<DistinctPlan>(cur);
+    if (dist.DistinctOn().empty()) {
+      for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+        if (!has_key_offset(static_cast<int>(i))) {
+          return false;
+        }
+      }
+      return true;
+    }
+    for (const Expression& e : dist.DistinctOn()) {
+      if (!e || e->NodeKind() != TypeTag::kColumnValue) {
+        return false;
+      }
+      if (!has_key_offset(schema.Offset(e->AsColumnValue().GetColumnName()))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+std::optional<double> EstimateMeasuredKeyNdv(
+    const Plan& p, const std::vector<ColumnName>& keys) {
+  if (!p || keys.empty()) {
+    return std::nullopt;
+  }
+  const TableStatistics& st = p->GetStats();
+  const Schema& sc = p->GetSchema();
+  if (!st.IsMeasured() || st.Rows() == 0) {
+    return std::nullopt;
+  }
+  std::vector<Expression> exprs;
+  exprs.reserve(keys.size());
+  for (const ColumnName& k : keys) {
+    const int off = sc.Offset(k);
+    if (off < 0 || static_cast<size_t>(off) >= st.Columns() ||
+        !st.Column(static_cast<size_t>(off)).IsMeasured()) {
+      return std::nullopt;
+    }
+    exprs.push_back(ColumnValueExp(k));
+  }
+  const double ndv = plan_detail::EstimateDistinctExprs(st, sc, exprs);
+  if (!std::isfinite(ndv) || !(ndv >= 1.0)) {
+    return std::nullopt;
+  }
+  const double rows = static_cast<double>(p->EmitRowCount());
+  return rows >= 1.0 ? std::min(rows, ndv) : 1.0;
+}
+
+size_t EstimateReassocJoinRows(const Plan& lhs,
+                               const std::vector<ColumnName>& lkeys,
+                               bool lhs_unique_on_keys, const Plan& rhs,
+                               const std::vector<ColumnName>& rkeys,
+                               const ProductPlan& template_join,
+                               size_t fallback_rows) {
+  const size_t lr = lhs->EmitRowCount();
+  const size_t rr = rhs->EmitRowCount();
+  if (lr == 0 || rr == 0) {
+    return 0;
+  }
+  const size_t tl =
+      template_join.Left() ? template_join.Left()->EmitRowCount() : 0;
+  const size_t tr =
+      template_join.Right() ? template_join.Right()->EmitRowCount() : 0;
+  const bool has_template_sel =
+      tl > 0 && tr > 0 && template_join.EmitRowCount() < SatMulSize(tl, tr);
+  const std::optional<double> l_ndv =
+      lhs_unique_on_keys ? std::optional<double>(static_cast<double>(lr))
+                         : EstimateMeasuredKeyNdv(lhs, lkeys);
+  const std::optional<double> r_ndv = EstimateMeasuredKeyNdv(rhs, rkeys);
+  const size_t cart = SatMulSize(lr, rr);
+  if (l_ndv.has_value() && r_ndv.has_value()) {
+    const double denom = std::max(1.0, std::max(*l_ndv, *r_ndv));
+    const size_t cont = ScaleCountSafe(lr, static_cast<double>(rr) / denom,
+                                       /*lo=*/1, cart);
+    return has_template_sel ? std::min(fallback_rows, cont) : cont;
+  }
+  if (!has_template_sel && (l_ndv.has_value() || r_ndv.has_value())) {
+    const double eff_l = l_ndv.value_or(static_cast<double>(lr));
+    const double eff_r = r_ndv.value_or(static_cast<double>(rr));
+    const double denom = std::max(1.0, std::max(eff_l, eff_r));
+    return ScaleCountSafe(lr, static_cast<double>(rr) / denom, /*lo=*/1, cart);
+  }
+  return std::clamp<size_t>(fallback_rows, 1, cart);
 }
 
 // Attempts bounded 2-join unstarted inner re-association:
 // ((X ⋈ Y) ⋈ Z) -> Projection(orig_order)((X ⋈ Z) ⋈ Y)
 // when X is the newly published Wave-1 output, top join keys connect X and Z
-// (independent of Y), and Z is significantly smaller than Y.
-Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
-                                  const Plan& new_right,
+// (independent of Y), and the reassociated candidate beats the left-deep chain
+// under the shared `cost_model::EstimateHashJoinCost` (including row widths,
+// intermediate cardinality, and spill) by the hysteresis margin.
+Plan TryReassociateInnerJoinChain(const ProductPlan& top,
+                                  const ProductPlan& orig_inner,
+                                  const Plan& new_left, const Plan& new_right,
+                                  const PlanBase* cut_target,
                                   const Plan& published_plan, size_t op_budget,
+                                  size_t dop, bool always_spill,
                                   L1bWaveReoptStats* stats) {
   if (top.Kind() != JoinKind::kInner || top.HasPinnedBuildSide() ||
-      top.PrefersBatchNestedLoop() || top.ResidualNote() != nullptr ||
-      !top.SafeKeyGuards().empty() ||
+      top.PrefersBatchNestedLoop() || top.PrefersSemiReduction() ||
+      top.LeftKeys().empty() ||
+      top.LeftKeys().size() != top.RightKeys().size() ||
+      top.ResidualNote() != nullptr || !top.SafeKeyGuards().empty() ||
       !AllJoinKeysNotNullSafe(top.KeyNullSafe()) || new_left == nullptr ||
       new_right == nullptr || new_left->NodeKind() != PK::kProduct) {
     return nullptr;
   }
   const auto& inner = *As<ProductPlan>(new_left.get());
-  if (inner.Kind() != JoinKind::kInner || inner.Right() == nullptr ||
-      inner.LeftKeys().empty() || inner.PrefersBatchNestedLoop() ||
-      inner.ResidualNote() != nullptr || !inner.SafeKeyGuards().empty() ||
+  if (inner.Kind() != JoinKind::kInner || inner.HasPinnedBuildSide() ||
+      orig_inner.HasPinnedBuildSide() || inner.PrefersSemiReduction() ||
+      orig_inner.PrefersSemiReduction() || inner.Right() == nullptr ||
+      inner.LeftKeys().empty() ||
+      inner.LeftKeys().size() != inner.RightKeys().size() ||
+      inner.PrefersBatchNestedLoop() || inner.ResidualNote() != nullptr ||
+      !inner.SafeKeyGuards().empty() ||
       !AllJoinKeysNotNullSafe(inner.KeyNullSafe())) {
     return nullptr;
   }
@@ -984,10 +1170,6 @@ Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
   const Plan& x = published_plan;
   const Plan& y = x_is_inner_left ? inner.Right() : inner.Left();
   const Plan& z = new_right;
-  if (x->EmitRowCount() < 256U || y->EmitRowCount() < 256U ||
-      z->EmitRowCount() * 4U >= y->EmitRowCount()) {
-    return nullptr;
-  }
   const Schema& x_sc = x->GetSchema();
   const Schema& inner_sc = inner.GetSchema();
   const size_t x_begin = x_is_inner_left ? 0U : y->GetSchema().ColumnCount();
@@ -1001,19 +1183,93 @@ Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
       return nullptr;
     }
   }
-  L1bWaveReoptStats reassoc_stats;
-  auto xz = make_shared<ProductPlan>(x, top.LeftKeys(), z, top.RightKeys(),
-                                     HashJoinMode::kInMemory, JoinKind::kInner);
-  ConfigureAdaptedHashJoin(xz.get(), top, x, z, op_budget, /*diverged=*/true,
-                           &reassoc_stats);
+
   const auto& xy_x_keys =
       x_is_inner_left ? inner.LeftKeys() : inner.RightKeys();
   const auto& xy_y_keys =
       x_is_inner_left ? inner.RightKeys() : inner.LeftKeys();
+  const size_t x_rows = x->EmitRowCount();
+  const size_t y_rows = y->EmitRowCount();
+  const size_t z_rows = z->EmitRowCount();
+  const bool x_unique_xy = PlanKeysAreUnique(cut_target, x_sc, xy_x_keys);
+  const bool x_unique_xz = PlanKeysAreUnique(cut_target, x_sc, top.LeftKeys());
+  const size_t xy_rows =
+      EstimateReassocJoinRows(x, xy_x_keys, x_unique_xy, y, xy_y_keys,
+                              orig_inner, inner.EmitRowCount());
+  const size_t xz_fallback =
+      EstimateAdaptedJoinRows(top, x_rows, z_rows, /*diverged=*/true);
+  const size_t xz_rows = EstimateReassocJoinRows(
+      x, top.LeftKeys(), x_unique_xz, z, top.RightKeys(), top, xz_fallback);
+
+  const double x_rb = EstimatePlanRowBytesForJoin(x);
+  const double y_rb = EstimatePlanRowBytesForJoin(y);
+  const double z_rb = EstimatePlanRowBytesForJoin(z);
+  const double xy_rb = EstimateJoinedRowBytes(x, y);
+  const double xz_rb = EstimateJoinedRowBytes(x, z);
+  const double budget_d = static_cast<double>(op_budget);
+
+  auto best_step_cost = [&](double lr, double rr, double lrb, double rrb,
+                            double out_rows) noexcept -> double {
+    const double bl = cost_model::EstimateHashJoinCost(
+                          lr, rr, lrb, rrb, budget_d, always_spill, dop)
+                          .total;
+    const double br = cost_model::EstimateHashJoinCost(
+                          rr, lr, rrb, lrb, budget_d, always_spill, dop)
+                          .total;
+    const double base = std::min(bl, br);
+    const double emit_excess = (std::isfinite(out_rows) && out_rows > (lr + rr))
+                                   ? (out_rows - (lr + rr))
+                                   : 0.0;
+    if (!(emit_excess > 0.0)) {
+      return base;
+    }
+    const double dfac = (dop > 1 && (lr + rr) >= 1024.0)
+                            ? (1.0 / cost_model::ParallelSpeedup(dop, 0.88))
+                            : 1.0;
+    return base +
+           (emit_excess * cost_model::kDefaultWeights.seq_row_scan * dfac);
+  };
+  const double xr = static_cast<double>(x_rows);
+  const double yr = static_cast<double>(y_rows);
+  const double zr = static_cast<double>(z_rows);
+  const double xyr = static_cast<double>(xy_rows);
+  const double xzr = static_cast<double>(xz_rows);
+  // Final root-join emit excess is identical for both associative orderings;
+  // price join-1 intermediate emit excess plus both joins' build/probe/spill.
+  const double orig_cost = best_step_cost(xr, yr, x_rb, y_rb, xyr) +
+                           best_step_cost(xyr, zr, xy_rb, z_rb, 0.0);
+  const double reassoc_cost = best_step_cost(xr, zr, x_rb, z_rb, xzr) +
+                              best_step_cost(xzr, yr, xz_rb, y_rb, 0.0);
+  constexpr double kReassocHysteresis = 1.10;
+  constexpr double kMinReassocSavings = 16.0;
+  if (!std::isfinite(orig_cost) || !std::isfinite(reassoc_cost) ||
+      !(orig_cost > reassoc_cost * kReassocHysteresis) ||
+      (orig_cost - reassoc_cost) < kMinReassocSavings) {
+    return nullptr;
+  }
+
+  const size_t orig_final_est = EstimateReassocJoinRows(
+      new_left, top.LeftKeys(), /*lhs_unique_on_keys=*/false, z,
+      top.RightKeys(), top,
+      EstimateAdaptedJoinRows(top, xy_rows, z_rows, /*diverged=*/true));
+  const size_t reassoc_final_fallback = EstimateAdaptedJoinRows(
+      orig_inner, x_is_inner_left ? xz_rows : y_rows,
+      x_is_inner_left ? y_rows : xz_rows, /*diverged=*/true);
+  const size_t final_rows =
+      (xy_rows == 0 || xz_rows == 0 || y_rows == 0 || z_rows == 0)
+          ? 0
+          : std::min(orig_final_est, reassoc_final_fallback);
+
+  L1bWaveReoptStats reassoc_stats;
+  auto xz = make_shared<ProductPlan>(x, top.LeftKeys(), z, top.RightKeys(),
+                                     HashJoinMode::kInMemory, JoinKind::kInner);
+  ConfigureAdaptedHashJoin(xz.get(), top, x, z, op_budget, dop, always_spill,
+                           /*diverged=*/true, &reassoc_stats, xz_rows);
   auto xzy = make_shared<ProductPlan>(
       xz, xy_x_keys, y, xy_y_keys, HashJoinMode::kInMemory, JoinKind::kInner);
-  ConfigureAdaptedHashJoin(xzy.get(), inner, xz, y, op_budget,
-                           /*diverged=*/true, &reassoc_stats);
+  ConfigureAdaptedHashJoin(xzy.get(), inner, xz, y, op_budget, dop,
+                           always_spill, /*diverged=*/true, &reassoc_stats,
+                           final_rows);
 
   // Restore the exact original column order and qualifiers so ancestors above
   // `top` see an identical schema (empty alias preserves ColumnName::schema).
@@ -1054,6 +1310,58 @@ Plan TryReassociateInnerJoinChain(const ProductPlan& top, const Plan& new_left,
   return projected;
 }
 
+size_t CountDownstreamBlockingOps(const Plan& root,
+                                  const PlanBase* cut_target) {
+  size_t count = 0;
+  auto walk = [&](auto&& self,  // NOLINT(misc-no-recursion)
+                  const PlanBase* p) -> void {
+    if (p == nullptr || p == cut_target) {
+      return;
+    }
+    switch (p->NodeKind()) {
+      case PK::kProduct:
+        if (As<ProductPlan>(p)->RightTable() == nullptr) {
+          ++count;
+        }
+        break;
+      case PK::kAggregation:
+        if (As<AggregationPlan>(p)->Strategy() !=
+            AggregationStrategy::kStream) {
+          ++count;
+        }
+        break;
+      case PK::kSample:
+        if (As<SamplePlan>(p)->Spec().method == TableSampleMethod::kReservoir) {
+          ++count;
+        }
+        break;
+      case PK::kWindow:
+      case PK::kSort:
+      case PK::kTopN:
+      case PK::kDistinct:
+      case PK::kSortDistinct:
+      case PK::kMergeJoin:
+      case PK::kBandJoin:
+      case PK::kLateMaterializationJoin:
+      case PK::kGroupBy:
+      case PK::kSetOperation:
+      case PK::kApply:
+      case PK::kRecursiveCte:
+      case PK::kFreeJoin:
+      case PK::kVectorSearch:
+        ++count;
+        break;
+      default:
+        break;
+    }
+    for (const PlanBase* child : p->PlanChildren()) {
+      self(self, child);
+    }
+  };
+  walk(walk, root.get());
+  return std::max<size_t>(1, count);
+}
+
 struct AdaptedPlanResult {
   Plan plan;
   bool replaced{false};
@@ -1061,7 +1369,8 @@ struct AdaptedPlanResult {
 
 AdaptedPlanResult AdaptDownstreamPlanForL1b(
     const Plan& node, const PlanBase* cut_target, const Plan& published_plan,
-    size_t op_budget, bool diverged, L1bWaveReoptStats* stats,
+    size_t op_budget, size_t dop, bool always_spill, bool diverged,
+    L1bWaveReoptStats* stats,
     std::unordered_map<uint64_t, uint64_t>* rid_remap) {
   if (!node) {
     return {nullptr, false};
@@ -1077,21 +1386,25 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
       (*rid_remap)[rebuilt->ResourceId()] = node->ResourceId();
     }
   };
+  auto recurse = [&](const Plan& child) {
+    return AdaptDownstreamPlanForL1b(child, cut_target, published_plan,
+                                     op_budget, dop, always_spill, diverged,
+                                     stats, rid_remap);
+  };
   switch (node->NodeKind()) {
     case PK::kProduct: {
       const auto& prod = *As<ProductPlan>(node.get());
-      auto l =
-          AdaptDownstreamPlanForL1b(prod.Left(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
-      auto r =
-          AdaptDownstreamPlanForL1b(prod.Right(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
+      auto l = recurse(prod.Left());
+      auto r = recurse(prod.Right());
       if (!l.replaced && !r.replaced) {
         return {node, false};
       }
-      if (diverged && l.replaced && !r.replaced) {
+      if (diverged && l.replaced && !r.replaced && prod.Left() != nullptr &&
+          prod.Left()->NodeKind() == PK::kProduct) {
+        const auto& orig_inner = *As<ProductPlan>(prod.Left().get());
         if (Plan reassoc = TryReassociateInnerJoinChain(
-                prod, l.plan, r.plan, published_plan, op_budget, stats)) {
+                prod, orig_inner, l.plan, r.plan, cut_target, published_plan,
+                op_budget, dop, always_spill, stats)) {
           bind_rid(reassoc);
           return {std::move(reassoc), true};
         }
@@ -1100,15 +1413,13 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
           l.plan, prod.LeftKeys(), r.plan, prod.RightKeys(),
           prod.GetHashJoinMode(), prod.Kind());
       ConfigureAdaptedHashJoin(rebuilt.get(), prod, l.plan, r.plan, op_budget,
-                               diverged, stats);
+                               dop, always_spill, diverged, stats);
       bind_rid(rebuilt);
       return {std::move(rebuilt), true};
     }
     case PK::kAggregation: {
       const auto& agg = *As<AggregationPlan>(node.get());
-      auto ch =
-          AdaptDownstreamPlanForL1b(agg.Child(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
+      auto ch = recurse(agg.Child());
       if (!ch.replaced) {
         return {node, false};
       }
@@ -1196,9 +1507,7 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
     }
     case PK::kSelection: {
       const auto& sel = *As<SelectionPlan>(node.get());
-      auto ch =
-          AdaptDownstreamPlanForL1b(sel.Src(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
+      auto ch = recurse(sel.Src());
       if (!ch.replaced) {
         return {node, false};
       }
@@ -1209,9 +1518,7 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
     }
     case PK::kProjection: {
       const auto& proj = *As<ProjectionPlan>(node.get());
-      auto ch = AdaptDownstreamPlanForL1b(proj.GetSource(), cut_target,
-                                          published_plan, op_budget, diverged,
-                                          stats, rid_remap);
+      auto ch = recurse(proj.GetSource());
       if (!ch.replaced) {
         return {node, false};
       }
@@ -1222,9 +1529,7 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
     }
     case PK::kRelationRename: {
       const auto& ren = *As<RelationRenamePlan>(node.get());
-      auto ch =
-          AdaptDownstreamPlanForL1b(ren.GetSource(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
+      auto ch = recurse(ren.GetSource());
       if (!ch.replaced) {
         return {node, false};
       }
@@ -1235,9 +1540,7 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
     }
     case PK::kLimit: {
       const auto& lim = *As<LimitPlan>(node.get());
-      auto ch =
-          AdaptDownstreamPlanForL1b(lim.Src(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
+      auto ch = recurse(lim.Src());
       if (!ch.replaced) {
         return {node, false};
       }
@@ -1249,9 +1552,7 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
     }
     case PK::kSort: {
       const auto& srt = *As<SortPlan>(node.get());
-      auto ch =
-          AdaptDownstreamPlanForL1b(srt.Child(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
+      auto ch = recurse(srt.Child());
       if (!ch.replaced) {
         return {node, false};
       }
@@ -1263,9 +1564,7 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
     }
     case PK::kTopN: {
       const auto& topn = *As<TopNPlan>(node.get());
-      auto ch =
-          AdaptDownstreamPlanForL1b(topn.Child(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
+      auto ch = recurse(topn.Child());
       if (!ch.replaced) {
         return {node, false};
       }
@@ -1280,9 +1579,7 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
     }
     case PK::kDistinct: {
       const auto& dist = *As<DistinctPlan>(node.get());
-      auto ch =
-          AdaptDownstreamPlanForL1b(dist.Child(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
+      auto ch = recurse(dist.Child());
       if (!ch.replaced) {
         return {node, false};
       }
@@ -1293,9 +1590,7 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
     }
     case PK::kWindow: {
       const auto& win = *As<WindowPlan>(node.get());
-      auto ch =
-          AdaptDownstreamPlanForL1b(win.GetSource(), cut_target, published_plan,
-                                    op_budget, diverged, stats, rid_remap);
+      auto ch = recurse(win.GetSource());
       if (!ch.replaced) {
         return {node, false};
       }
@@ -1524,13 +1819,22 @@ Status AdaptiveWaveBoundaryExecutor::ExecuteWave1AndPrepareWave2() {
   Plan published_plan = BindHighInputWithStats(
       {}, {std::move(pub_leaf)}, HighBinder{}, std::move(pub_stats));
 
-  const size_t op_override =
-      ProcessMemoryBudget::Global().OpMemoryOverrideBytes();
-  const size_t op_budget = op_override > 0 ? op_override : (size_t{64} << 20);
+  const bool always_spill = global_budget.AlwaysSpillEnabled();
+  const size_t concurrent_blocking_ops =
+      CountDownstreamBlockingOps(full_plan_, cut_plan_.get());
+  const size_t op_budget = cascades::DefaultPlannerOperatorMemoryBudgetBytes(
+      concurrent_blocking_ops);
+  const size_t raw_dop =
+      options_.requested_dop == PipelineLoweringOptions::kAutoDop
+          ? std::max<size_t>(
+                1, ParallelWorkerCount(std::numeric_limits<size_t>::max()))
+          : std::max<size_t>(1, options_.requested_dop);
+  const size_t eff_dop = QueryMemoryGrant::ComputeEffectiveDop(
+      raw_dop, op_budget, size_t{64} << 10);
   rid_remap_.clear();
   AdaptedPlanResult adapted = AdaptDownstreamPlanForL1b(
-      full_plan_, cut_plan_.get(), published_plan, op_budget, diverged,
-      &local_stats_, &rid_remap_);
+      full_plan_, cut_plan_.get(), published_plan, op_budget, eff_dop,
+      always_spill, diverged, &local_stats_, &rid_remap_);
   if (!adapted.replaced || !adapted.plan) {
     return StatusError(StatusCode::kRuntimeError,
                        "L1b wave boundary failed to substitute cut target");
@@ -2154,6 +2458,10 @@ size_t Importer::Add(const Plan& binding) {
           ins.WindowOutputs(), ins.Memory().memory_budget_bytes,
           ins.SpillCapable());
       if (const auto cap = ins.RankingLimit(); cap.has_value()) {
+        // Only a preliminary check: PlanConsumerHints revalidates the limit
+        // against types traced through the imported producers.
+        const Schema* const input_schema =
+            ins.GetSource() ? &ins.GetSource()->GetSchema() : nullptr;
         std::optional<size_t> slot = ins.RankingLimitSlot();
         if (!slot.has_value()) {
           std::optional<size_t> unique_slot;
@@ -2167,7 +2475,8 @@ size_t Importer::Add(const Plan& binding) {
             if (fn != "ROW_NUMBER" && fn != "RANK" && fn != "DENSE_RANK") {
               continue;
             }
-            if (!HighRankingLimit::Supports(win.spec->outputs, i, *cap)) {
+            if (!HighRankingLimit::Supports(win.spec->outputs, i, *cap,
+                                            input_schema)) {
               ambiguous = true;
               break;
             }
@@ -2182,7 +2491,8 @@ size_t Importer::Add(const Plan& binding) {
           if (!ambiguous) slot = unique_slot;
         }
         if (slot.has_value() &&
-            HighRankingLimit::Supports(win.spec->outputs, *slot, *cap)) {
+            HighRankingLimit::Supports(win.spec->outputs, *slot, *cap,
+                                       input_schema)) {
           win.ranking_limit = HighRankingLimit{*slot, *cap};
         }
       }

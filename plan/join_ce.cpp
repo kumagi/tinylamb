@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <span>
 #include <string>
 #include <tuple>
@@ -38,6 +39,7 @@
 #include "plan/cascades.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/ir/column_id.hpp"
+#include "plan/output_statistics.hpp"
 #include "table/stats/lp_bound.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -70,6 +72,11 @@ bool IsMaskBitOn(std::span<const uint8_t> mask, uint64_t bit) noexcept {
   const size_t byte = static_cast<size_t>(bit >> 3U);
   return byte < mask.size() &&
          (mask[byte] & static_cast<uint8_t>(1U << (bit & 7U))) != 0;
+}
+
+bool IsConstTrue(const Expression& e) {
+  return e != nullptr && e->Type() == TypeTag::kConstantValue &&
+         !ContainsParameterSlot(e) && e->AsConstantValue().GetValue().Truthy();
 }
 
 bool IsNullOrNan(const Value& v) noexcept {
@@ -623,9 +630,12 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
             });
     const auto tit = context.tables.find(rel);
     const auto sit = context.statistics.find(rel);
+    // A filtered sample on another relation can enable FactorJoin even when
+    // this relation has no sample. Its pre-insert zero counts must not turn
+    // the whole subset into an estimated empty join.
     if (is_base_scan && tit != context.tables.end() && tit->second != nullptr &&
         sit != context.statistics.end() && sit->second != nullptr &&
-        sit->second->IsMeasured()) {
+        HasUsableMeasuredColumns(*sit->second)) {
       rs.table = tit->second.get();
       rs.stats = sit->second.get();
       rs.base_rows = static_cast<double>(rs.stats->Rows());
@@ -729,9 +739,12 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
     for (const ColumnName& cn : e->TouchedColumns()) {
       uint8_t r = 0;
       uint16_t c = 0;
-      if (resolve_col(ColumnValueExp(cn), &r, &c)) {
-        mask |= static_cast<uint16_t>(uint16_t{1} << r);
+      if (!resolve_col(ColumnValueExp(cn), &r, &c)) {
+        // Never charge a residual involving an invalid relation to a smaller
+        // subset just because its remaining columns resolved.
+        return 0;
       }
+      mask |= static_cast<uint16_t>(uint16_t{1} << r);
     }
     return mask;
   };
@@ -742,8 +755,9 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
       flat.push_back(fc);
     }
   }
+  std::set<std::pair<uint16_t, std::string>> seen_non_eqs;
   for (const Expression& c : flat) {
-    if (!c) {
+    if (!c || IsConstTrue(c)) {
       continue;
     }
     if (c->Type() == TypeTag::kBinaryExp &&
@@ -776,7 +790,8 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
       }
     }
     const uint16_t mask = expr_rel_mask(c);
-    if (std::popcount(mask) >= 2) {
+    if (std::popcount(mask) >= 2 &&
+        seen_non_eqs.emplace(mask, c->ToString()).second) {
       snap->non_eqs.push_back(JoinCeNonEq{mask, c});
     }
   }
@@ -1451,7 +1466,15 @@ std::optional<double> EstimateSubsetCs2(
     if (direct_overflow || (direct_total_w > 0.0L && direct_eval_w == 0.0L)) {
       mark_all_uncovered();
     } else if (direct_eval_w > 0.0L) {
-      eff_matched_w = direct_pass_w * (direct_total_w / direct_eval_w);
+      // Sampled CS2 (thresh < UINT64_MAX) can observe 0 passing pairs on a
+      // selective residual by chance; apply Laplace smoothing (0.5 pseudocount)
+      // instead of returning exact 0.0, while keeping exact unsampled CS2 at 0.
+      const long double pass_w =
+          (thresh < std::numeric_limits<uint64_t>::max() &&
+           direct_pass_w == 0.0L)
+              ? std::min(0.5L, direct_eval_w)
+              : direct_pass_w;
+      eff_matched_w = pass_w * (direct_total_w / direct_eval_w);
     } else {
       eff_matched_w = 0.0L;
     }
@@ -3161,8 +3184,9 @@ void TightenLpBoundSnapshotWithRangeConditionalLp(
     }
     const Table& tbl = *tit->second;
     const TableStatistics& bst = *sit->second;
-    if (!bst.IsMeasured() || bst.IsSampled() || bst.LayoutGeneration() == 0 ||
-        bst.ExtendedStats() == nullptr || bst.ExtendedStats()->empty()) {
+    if (!HasUsableMeasuredColumns(bst) || bst.IsSampled() ||
+        bst.LayoutGeneration() == 0 || bst.ExtendedStats() == nullptr ||
+        bst.ExtendedStats()->empty()) {
       continue;
     }
     const std::optional<uint64_t> delta_opt =

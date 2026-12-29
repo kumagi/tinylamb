@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,7 @@
 
 #include "common/constants.hpp"
 #include "common/hash.hpp"
+#include "common/join_kind.hpp"
 #include "common/string_util.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -69,6 +71,7 @@ struct RelationInstance {
 namespace detail {
 
 inline constexpr uint32_t kMaxExprDepth = 64;
+inline constexpr uint32_t kMaxFeedbackTreeDepth = 16;
 
 [[nodiscard]] inline uint64_t HashStr(std::string_view s) noexcept {
   return MixHash64(static_cast<uint64_t>(s.size()),
@@ -133,7 +136,8 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
     const Expression& expr,
     const std::unordered_map<std::string, std::string>& alias_map,
     std::string_view sole_canon_rel, uint32_t depth,
-    bool generalize_literals = false, bool* generalized_any = nullptr) {
+    bool generalize_literals = false, bool* generalized_any = nullptr,
+    bool require_known_alias = false) {
   if (!expr || depth > kMaxExprDepth) {
     return std::nullopt;
   }
@@ -161,20 +165,24 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
         const std::string lower_s = AsciiToLower(cn.schema);
         if (const auto it = alias_map.find(lower_s); it != alias_map.end()) {
           rel_label = it->second;
+        } else if (require_known_alias) {
+          return std::nullopt;
         } else {
           rel_label = lower_s;
         }
       } else if (!sole_canon_rel.empty()) {
         rel_label = std::string(sole_canon_rel);
+      } else if (require_known_alias) {
+        return std::nullopt;
       }
       uint64_t h = MixHash64(0x202ULL, HashStr(rel_label));
       return MixHash64(h, HashStr(AsciiToLower(cn.name)));
     }
     case TypeTag::kUnaryExp: {
       const UnaryExpression& u = expr->AsUnaryExpression();
-      auto ch =
-          HashFeedbackExpr(u.Child(), alias_map, sole_canon_rel, depth + 1,
-                           generalize_literals, generalized_any);
+      auto ch = HashFeedbackExpr(u.Child(), alias_map, sole_canon_rel,
+                                 depth + 1, generalize_literals,
+                                 generalized_any, require_known_alias);
       if (!ch.has_value()) {
         return std::nullopt;
       }
@@ -183,10 +191,11 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
     case TypeTag::kBinaryExp: {
       const BinaryExpression& b = expr->AsBinaryExpression();
       auto lh = HashFeedbackExpr(b.Left(), alias_map, sole_canon_rel, depth + 1,
-                                 generalize_literals, generalized_any);
-      auto rh =
-          HashFeedbackExpr(b.Right(), alias_map, sole_canon_rel, depth + 1,
-                           generalize_literals, generalized_any);
+                                 generalize_literals, generalized_any,
+                                 require_known_alias);
+      auto rh = HashFeedbackExpr(b.Right(), alias_map, sole_canon_rel,
+                                 depth + 1, generalize_literals,
+                                 generalized_any, require_known_alias);
       if (!lh.has_value() || !rh.has_value()) {
         return std::nullopt;
       }
@@ -232,9 +241,9 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
     }
     case TypeTag::kInExp: {
       const InExpression& in = expr->AsInExpression();
-      auto ch =
-          HashFeedbackExpr(in.child_, alias_map, sole_canon_rel, depth + 1,
-                           generalize_literals, generalized_any);
+      auto ch = HashFeedbackExpr(in.child_, alias_map, sole_canon_rel,
+                                 depth + 1, generalize_literals,
+                                 generalized_any, require_known_alias);
       if (!ch.has_value()) {
         return std::nullopt;
       }
@@ -279,7 +288,8 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
       item_hashes.reserve(in.list_.size());
       for (const Expression& item : in.list_) {
         auto ih = HashFeedbackExpr(item, alias_map, sole_canon_rel, depth + 1,
-                                   generalize_literals, generalized_any);
+                                   generalize_literals, generalized_any,
+                                   require_known_alias);
         if (!ih.has_value()) {
           return std::nullopt;
         }
@@ -301,9 +311,11 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
           MixHash64(0x606ULL, static_cast<uint64_t>(cs.when_clauses_.size()));
       for (const auto& [cond, res] : cs.when_clauses_) {
         auto ch = HashFeedbackExpr(cond, alias_map, sole_canon_rel, depth + 1,
-                                   generalize_literals, generalized_any);
+                                   generalize_literals, generalized_any,
+                                   require_known_alias);
         auto rh = HashFeedbackExpr(res, alias_map, sole_canon_rel, depth + 1,
-                                   generalize_literals, generalized_any);
+                                   generalize_literals, generalized_any,
+                                   require_known_alias);
         if (!ch.has_value() || !rh.has_value()) {
           return std::nullopt;
         }
@@ -311,9 +323,9 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
         h = MixHash64(h, *rh);
       }
       if (cs.else_clause_) {
-        auto eh =
-            HashFeedbackExpr(cs.else_clause_, alias_map, sole_canon_rel,
-                             depth + 1, generalize_literals, generalized_any);
+        auto eh = HashFeedbackExpr(cs.else_clause_, alias_map, sole_canon_rel,
+                                   depth + 1, generalize_literals,
+                                   generalized_any, require_known_alias);
         if (!eh.has_value()) {
           return std::nullopt;
         }
@@ -326,9 +338,9 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
     }
     case TypeTag::kCastExp: {
       const CastExpression& ca = expr->AsCastExpression();
-      auto ch =
-          HashFeedbackExpr(ca.Child(), alias_map, sole_canon_rel, depth + 1,
-                           generalize_literals, generalized_any);
+      auto ch = HashFeedbackExpr(ca.Child(), alias_map, sole_canon_rel,
+                                 depth + 1, generalize_literals,
+                                 generalized_any, require_known_alias);
       if (!ch.has_value()) {
         return std::nullopt;
       }
@@ -342,11 +354,18 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
       if (GetFunctionVolatility(fn.FuncName()) == Volatility::kVolatile) {
         return std::nullopt;
       }
-      uint64_t h = MixHash64(0x808ULL, HashStr(AsciiToLower(fn.FuncName())));
+      const std::string lower_fn = AsciiToLower(fn.FuncName());
+      const bool is_collate = (lower_fn == "collate");
+      uint64_t h = MixHash64(0x808ULL, HashStr(lower_fn));
       h = MixHash64(h, static_cast<uint64_t>(fn.Args().size()));
-      for (const Expression& arg : fn.Args()) {
-        auto ah = HashFeedbackExpr(arg, alias_map, sole_canon_rel, depth + 1,
-                                   generalize_literals, generalized_any);
+      for (size_t ai = 0; ai < fn.Args().size(); ++ai) {
+        // Never generalize the collation specification literal in
+        // `COLLATE(expr, 'spec')`.
+        const bool gen_arg =
+            (is_collate && ai == 1) ? false : generalize_literals;
+        auto ah = HashFeedbackExpr(fn.Args()[ai], alias_map, sole_canon_rel,
+                                   depth + 1, gen_arg, generalized_any,
+                                   require_known_alias);
         if (!ah.has_value()) {
           return std::nullopt;
         }
@@ -361,7 +380,8 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
       h = MixHash64(h, static_cast<uint64_t>(arr.Elements().size()));
       for (const Expression& elem : arr.Elements()) {
         auto eh = HashFeedbackExpr(elem, alias_map, sole_canon_rel, depth + 1,
-                                   generalize_literals, generalized_any);
+                                   generalize_literals, generalized_any,
+                                   require_known_alias);
         if (!eh.has_value()) {
           return std::nullopt;
         }
@@ -389,55 +409,21 @@ HashFeedbackExpr(  // NOLINT(misc-no-recursion)
 
 namespace detail {
 
-[[nodiscard]] inline std::optional<FeedbackKey> BuildCanonicalFeedbackKeyImpl(
-    uint8_t op_tag, std::span<const RelationInstance> instances,
-    std::span<const Expression> conjuncts, bool generalize_literals,
-    std::vector<std::string>* canon_phys_tables_out) {
-  if (instances.empty()) {
-    return std::nullopt;
-  }
-  struct Node {
-    std::string lower_alias;
-    std::string lower_phys;
-    uint64_t layout_generation{0};
-    uint64_t local_pred_fp{0};
-    uint64_t join_degree{0};
-    std::vector<uint64_t> local_hashes;
-  };
-  std::vector<Node> nodes;
-  nodes.reserve(instances.size());
-  std::unordered_map<std::string, size_t> alias_idx;
-  for (const RelationInstance& inst : instances) {
-    const std::string la = AsciiToLower(inst.alias);
-    const std::string lp = AsciiToLower(inst.physical_table);
-    if (la.empty() || lp.empty() || alias_idx.contains(la)) {
-      continue;
-    }
-    alias_idx.emplace(la, nodes.size());
-    nodes.push_back(Node{
-        .lower_alias = la,
-        .lower_phys = lp,
-        .layout_generation = inst.layout_generation,
-        .local_pred_fp = 0,
-        .join_degree = 0,
-        .local_hashes = {},
-    });
-  }
-  if (nodes.empty()) {
-    return std::nullopt;
-  }
+struct CanonicalSpjCore {
+  std::vector<std::string> canon_rels;
+  std::unordered_map<std::string, std::string> alias_to_canon;
+  std::vector<uint64_t> conj_hashes;
+  std::vector<std::pair<std::string, uint64_t>> layout_pairs;
+  bool generalized_any{false};
+};
 
-  // Track columns already implied NOT NULL by a strict null-rejecting binary
-  // comparison against another column or constant, so optimizer-injected
-  // `IS NOT NULL col` conjuncts (which may be omitted on ParameterSlot plans)
-  // do not split feedback keys for equivalent conjunctions.
-  std::unordered_set<std::string> strict_non_null_cols;
-  const std::string sole_lower_alias =
-      nodes.size() == 1 ? nodes[0].lower_alias : std::string{};
+[[nodiscard]] inline std::unordered_set<std::string> CollectStrictNonNullCols(
+    std::span<const Expression> conjuncts, std::string_view sole_lower_alias) {
+  std::unordered_set<std::string> out;
   const auto col_key = [&](const Expression& e) -> std::string {
     const ColumnName& cn = e->AsColumnValue().GetColumnName();
-    const std::string schema =
-        cn.schema.empty() ? sole_lower_alias : AsciiToLower(cn.schema);
+    const std::string schema = cn.schema.empty() ? std::string(sole_lower_alias)
+                                                 : AsciiToLower(cn.schema);
     return schema + '\x1f' + AsciiToLower(cn.name);
   };
   const auto is_simple_leaf = [](const Expression& e) noexcept {
@@ -458,10 +444,10 @@ namespace detail {
       case BinaryOperation::kGreaterThanEquals:
         if (is_simple_leaf(b.Left()) && is_simple_leaf(b.Right())) {
           if (b.Left()->NodeKind() == TypeTag::kColumnValue) {
-            strict_non_null_cols.insert(col_key(b.Left()));
+            out.insert(col_key(b.Left()));
           }
           if (b.Right()->NodeKind() == TypeTag::kColumnValue) {
-            strict_non_null_cols.insert(col_key(b.Right()));
+            out.insert(col_key(b.Right()));
           }
         }
         break;
@@ -469,20 +455,84 @@ namespace detail {
         break;
     }
   }
+  return out;
+}
+
+[[nodiscard]] inline bool IsImpliedIsNotNull(
+    const Expression& c,
+    const std::unordered_set<std::string>& strict_non_null_cols,
+    std::string_view sole_lower_alias) {
+  if (strict_non_null_cols.empty() || !c ||
+      c->NodeKind() != TypeTag::kUnaryExp) {
+    return false;
+  }
+  const UnaryExpression& u = c->AsUnaryExpression();
+  if (u.Op() != UnaryOperation::kIsNotNull || !u.Child() ||
+      u.Child()->NodeKind() != TypeTag::kColumnValue) {
+    return false;
+  }
+  const ColumnName& cn = u.Child()->AsColumnValue().GetColumnName();
+  const std::string schema = cn.schema.empty() ? std::string(sole_lower_alias)
+                                               : AsciiToLower(cn.schema);
+  return strict_non_null_cols.contains(schema + '\x1f' + AsciiToLower(cn.name));
+}
+
+[[nodiscard]] inline std::optional<CanonicalSpjCore> BuildCanonicalSpjCore(
+    std::span<const RelationInstance> instances,
+    std::span<const Expression> conjuncts, bool generalize_literals,
+    bool strict_aliases = false) {
+  if (instances.empty()) {
+    return std::nullopt;
+  }
+  struct Node {
+    std::string lower_alias;
+    std::string lower_phys;
+    uint64_t layout_generation{0};
+    uint64_t local_pred_fp{0};
+    uint64_t join_degree{0};
+    std::vector<uint64_t> local_hashes;
+  };
+  std::vector<Node> nodes;
+  nodes.reserve(instances.size());
+  std::unordered_map<std::string, size_t> alias_idx;
+  for (const RelationInstance& inst : instances) {
+    const std::string la = AsciiToLower(inst.alias);
+    const std::string lp = AsciiToLower(inst.physical_table);
+    if (la.empty() || lp.empty() || alias_idx.contains(la)) {
+      if (strict_aliases) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    alias_idx.emplace(la, nodes.size());
+    nodes.push_back(Node{
+        .lower_alias = la,
+        .lower_phys = lp,
+        .layout_generation = inst.layout_generation,
+        .local_pred_fp = 0,
+        .join_degree = 0,
+        .local_hashes = {},
+    });
+  }
+  if (nodes.empty()) {
+    return std::nullopt;
+  }
+
+  // Track columns already implied NOT NULL by a strict null-rejecting binary
+  // comparison against another column or constant, so optimizer-injected
+  // `IS NOT NULL col` conjuncts (which may be omitted on ParameterSlot plans)
+  // do not split feedback keys for equivalent conjunctions.
+  const std::string sole_lower_alias =
+      nodes.size() == 1 ? nodes[0].lower_alias : std::string{};
+  const std::unordered_set<std::string> strict_non_null_cols =
+      CollectStrictNonNullCols(conjuncts, sole_lower_alias);
 
   std::vector<Expression> active;
   active.reserve(conjuncts.size());
   for (const Expression& c : conjuncts) {
-    if (!c || detail::IsConstTrueLiteral(c)) {
+    if (!c || detail::IsConstTrueLiteral(c) ||
+        IsImpliedIsNotNull(c, strict_non_null_cols, sole_lower_alias)) {
       continue;
-    }
-    if (!strict_non_null_cols.empty() && c->NodeKind() == TypeTag::kUnaryExp) {
-      const UnaryExpression& u = c->AsUnaryExpression();
-      if (u.Op() == UnaryOperation::kIsNotNull && u.Child() &&
-          u.Child()->NodeKind() == TypeTag::kColumnValue &&
-          strict_non_null_cols.contains(col_key(u.Child()))) {
-        continue;
-      }
     }
     active.push_back(c);
     std::unordered_set<std::string> touched;
@@ -492,7 +542,8 @@ namespace detail {
       if (const auto it = alias_idx.find(only); it != alias_idx.end()) {
         std::unordered_map<std::string, std::string> self_map{{only, "$self"}};
         auto fp = detail::HashFeedbackExpr(c, self_map, "$self", 0,
-                                           generalize_literals, nullptr);
+                                           generalize_literals, nullptr,
+                                           strict_aliases);
         if (!fp.has_value()) {
           return std::nullopt;
         }
@@ -526,62 +577,49 @@ namespace detail {
     return a.lower_alias < b.lower_alias;
   });
 
+  CanonicalSpjCore out;
   std::unordered_map<std::string, size_t> phys_ordinal;
-  std::unordered_map<std::string, std::string> alias_to_canon;
-  std::vector<std::string> canon_rels;
-  canon_rels.reserve(nodes.size());
+  out.canon_rels.reserve(nodes.size());
   for (const Node& n : nodes) {
     const size_t ord = phys_ordinal[n.lower_phys]++;
     std::string label = n.lower_phys + "#" + std::to_string(ord);
-    alias_to_canon.emplace(n.lower_alias, label);
-    canon_rels.push_back(std::move(label));
+    out.alias_to_canon.emplace(n.lower_alias, label);
+    out.canon_rels.push_back(std::move(label));
   }
-  const std::string_view sole_canon = canon_rels.size() == 1
-                                          ? std::string_view(canon_rels[0])
+  const std::string_view sole_canon = out.canon_rels.size() == 1
+                                          ? std::string_view(out.canon_rels[0])
                                           : std::string_view{};
 
-  bool generalized_any = false;
-  std::vector<uint64_t> conj_hashes;
-  conj_hashes.reserve(active.size());
+  out.conj_hashes.reserve(active.size());
   for (const Expression& c : active) {
-    auto ch = detail::HashFeedbackExpr(c, alias_to_canon, sole_canon, 0,
-                                       generalize_literals, &generalized_any);
+    auto ch = detail::HashFeedbackExpr(c, out.alias_to_canon, sole_canon, 0,
+                                       generalize_literals,
+                                       &out.generalized_any, strict_aliases);
     if (!ch.has_value()) {
       return std::nullopt;
     }
-    conj_hashes.push_back(*ch);
+    out.conj_hashes.push_back(*ch);
   }
-  if (generalize_literals && !generalized_any) {
-    return std::nullopt;
-  }
-  std::ranges::sort(conj_hashes);
-  conj_hashes.erase(std::unique(conj_hashes.begin(), conj_hashes.end()),
-                    conj_hashes.end());
+  std::ranges::sort(out.conj_hashes);
+  out.conj_hashes.erase(
+      std::unique(out.conj_hashes.begin(), out.conj_hashes.end()),
+      out.conj_hashes.end());
 
-  uint64_t sig = SplitMix64(static_cast<uint64_t>(op_tag));
-  if (generalize_literals) {
-    sig = MixHash64(sig, 0x544D504C5F5631ULL);
-  }
-  sig = MixHash64(sig, static_cast<uint64_t>(canon_rels.size()));
-  for (const std::string& cr : canon_rels) {
-    sig = MixHash64(sig, detail::HashStr(cr));
-  }
-  sig = MixHash64(sig, static_cast<uint64_t>(conj_hashes.size()));
-  for (uint64_t ch : conj_hashes) {
-    sig = MixHash64(sig, ch);
-  }
-
-  std::vector<std::pair<std::string, uint64_t>> layout_pairs;
-  layout_pairs.reserve(nodes.size());
+  out.layout_pairs.reserve(nodes.size());
   for (const Node& n : nodes) {
-    layout_pairs.emplace_back(n.lower_phys, n.layout_generation);
+    out.layout_pairs.emplace_back(n.lower_phys, n.layout_generation);
   }
-  std::ranges::sort(layout_pairs);
+  std::ranges::sort(out.layout_pairs);
+  return out;
+}
+
+[[nodiscard]] inline uint64_t FinalizeLayoutPairs(
+    std::span<const std::pair<std::string, uint64_t>> layout_pairs,
+    std::vector<std::string>* canon_phys_tables_out) {
   uint64_t layout_hash = 0;
   for (const auto& [lp, gen] : layout_pairs) {
     layout_hash = MixHash64(layout_hash, MixHash64(detail::HashStr(lp), gen));
   }
-
   if (canon_phys_tables_out != nullptr) {
     canon_phys_tables_out->clear();
     canon_phys_tables_out->reserve(layout_pairs.size());
@@ -593,8 +631,40 @@ namespace detail {
       }
     }
   }
-  return FeedbackKey{.plan_signature = SplitMix64Finalizer(sig),
-                     .layout_generation = SplitMix64Finalizer(layout_hash)};
+  return SplitMix64Finalizer(layout_hash);
+}
+
+[[nodiscard]] inline std::optional<FeedbackKey> BuildCanonicalFeedbackKeyImpl(
+    uint8_t op_tag, std::span<const RelationInstance> instances,
+    std::span<const Expression> conjuncts, bool generalize_literals,
+    std::vector<std::string>* canon_phys_tables_out) {
+  auto core = BuildCanonicalSpjCore(instances, conjuncts, generalize_literals,
+                                    /*strict_aliases=*/false);
+  if (!core.has_value()) {
+    return std::nullopt;
+  }
+  if (generalize_literals && !core->generalized_any) {
+    return std::nullopt;
+  }
+
+  uint64_t sig = SplitMix64(static_cast<uint64_t>(op_tag));
+  if (generalize_literals) {
+    sig = MixHash64(sig, 0x544D504C5F5631ULL);
+  }
+  sig = MixHash64(sig, static_cast<uint64_t>(core->canon_rels.size()));
+  for (const std::string& cr : core->canon_rels) {
+    sig = MixHash64(sig, detail::HashStr(cr));
+  }
+  sig = MixHash64(sig, static_cast<uint64_t>(core->conj_hashes.size()));
+  for (uint64_t ch : core->conj_hashes) {
+    sig = MixHash64(sig, ch);
+  }
+
+  const uint64_t layout_gen =
+      FinalizeLayoutPairs(core->layout_pairs, canon_phys_tables_out);
+  return FeedbackKey{
+      .plan_signature = SplitMix64Finalizer(sig),
+      .layout_generation = generalize_literals ? uint64_t{0} : layout_gen};
 }
 
 }  // namespace detail
@@ -618,6 +688,10 @@ namespace detail {
 // Builds a LEO-style template FeedbackKey that abstracts non-null, non-boolean
 // literal values into type/domain shapes (preserving NULL, NaN, boolean,
 // collation, unsigned, JSON, vector, NUMERIC scale, and bucketed IN-list size).
+// Template keys omit per-row `layout_generation` (set to 0) because template
+// selectivity multipliers remain valid across small DML below the drift
+// threshold and are invalidated explicitly via SchemaEpoch, TableStatsEpoch,
+// drift-thresholded RecordTableDml / SyncTableDriftEpoch, or InvalidateTable.
 // Returns std::nullopt when no literal was generalized (so literal-free shapes
 // rely solely on their exact canonical key).
 [[nodiscard]] inline std::optional<FeedbackKey> BuildTemplateFeedbackKey(
@@ -627,6 +701,346 @@ namespace detail {
   return detail::BuildCanonicalFeedbackKeyImpl(op_tag, instances, conjuncts,
                                                /*generalize_literals=*/true,
                                                canon_phys_tables_out);
+}
+
+[[nodiscard]] constexpr bool IsSupportedFeedbackJoinKind(JoinKind k) noexcept {
+  return IsOuterJoinKind(k) || IsSemiOrAntiJoinKind(k);
+}
+
+// Compositional, alias-independent subplan descriptor for directional/non-inner
+// joins (LEFT/RIGHT/FULL OUTER, SEMI, ANTI, NULL-AWARE ANTI) and single-set
+// GROUP BY aggregations without HAVING. Reuses `FeedbackKey` so the `.cefb`
+// wire format (`TLCEFB01` v2) and all per-table invalidation paths remain
+// unchanged.
+struct FeedbackNode {
+  enum class Kind : uint8_t {
+    kLeafSpj = 0,
+    kKindedJoin = 1,
+    kAggregation = 2,
+  };
+
+  Kind kind{Kind::kLeafSpj};
+  // kLeafSpj: base relations and pushed/local/inner-join conjuncts.
+  std::vector<RelationInstance> instances;
+  std::vector<Expression> conjuncts;
+  // kKindedJoin: directional non-inner join. `kRightOuter` normalizes to
+  // `kLeftOuter` with swapped sides; `kFullOuter` canonicalizes symmetrically;
+  // `kLeftOuter`, `kSemi`, `kAnti`, and `kNullAwareAnti` keep side order.
+  JoinKind join_kind{JoinKind::kInner};
+  std::shared_ptr<const FeedbackNode> left;
+  std::shared_ptr<const FeedbackNode> right;
+  std::vector<Expression> on_conjuncts;
+  // kAggregation: child relation and single-set GROUP BY expressions (empty
+  // vector denotes ungrouped scalar aggregation with a distinct domain marker).
+  std::shared_ptr<const FeedbackNode> child;
+  std::vector<Expression> group_keys;
+
+  [[nodiscard]] static std::shared_ptr<FeedbackNode> Spj(
+      std::vector<RelationInstance> instances,
+      std::vector<Expression> conjuncts) {
+    auto n = std::make_shared<FeedbackNode>();
+    n->kind = Kind::kLeafSpj;
+    n->instances = std::move(instances);
+    n->conjuncts = std::move(conjuncts);
+    return n;
+  }
+
+  [[nodiscard]] static std::shared_ptr<FeedbackNode> KindedJoin(
+      JoinKind join_kind, std::shared_ptr<const FeedbackNode> left,
+      std::shared_ptr<const FeedbackNode> right,
+      std::vector<Expression> on_conjuncts) {
+    auto n = std::make_shared<FeedbackNode>();
+    n->kind = Kind::kKindedJoin;
+    n->join_kind = join_kind;
+    n->left = std::move(left);
+    n->right = std::move(right);
+    n->on_conjuncts = std::move(on_conjuncts);
+    return n;
+  }
+
+  [[nodiscard]] static std::shared_ptr<FeedbackNode> Aggregation(
+      std::shared_ptr<const FeedbackNode> child,
+      std::vector<Expression> group_keys) {
+    auto n = std::make_shared<FeedbackNode>();
+    n->kind = Kind::kAggregation;
+    n->child = std::move(child);
+    n->group_keys = std::move(group_keys);
+    return n;
+  }
+};
+
+namespace detail {
+
+struct HashedFeedbackNode {
+  uint64_t signature{0};
+  std::unordered_map<std::string, std::string> alias_to_canon;
+  std::vector<std::pair<std::string, uint64_t>> layout_pairs;
+  bool generalized_any{false};
+};
+
+[[nodiscard]] inline std::optional<std::vector<uint64_t>> HashJoinOnConjuncts(
+    std::span<const Expression> on_conjuncts, JoinKind kind,
+    const std::unordered_map<std::string, std::string>& left_map,
+    const std::unordered_map<std::string, std::string>& right_map,
+    bool generalize_literals, bool* generalized_any_out) {
+  std::unordered_map<std::string, std::string> merged;
+  merged.reserve(left_map.size() + right_map.size());
+  for (const auto& [k, v] : left_map) {
+    merged.emplace(k, "L/" + v);
+  }
+  for (const auto& [k, v] : right_map) {
+    merged.emplace(k, "R/" + v);
+  }
+  // In 3VL `kNullAwareAnti`, `a.k = b.k` differs from `a.k = b.k AND a.k IS NOT
+  // NULL` because NULL yields UNKNOWN and suppresses all matches.
+  const std::unordered_set<std::string> strict_nn =
+      kind == JoinKind::kNullAwareAnti
+          ? std::unordered_set<std::string>{}
+          : CollectStrictNonNullCols(on_conjuncts, "");
+  std::vector<uint64_t> hashes;
+  hashes.reserve(on_conjuncts.size());
+  bool gen = false;
+  for (const Expression& c : on_conjuncts) {
+    if (!c || IsConstTrueLiteral(c) || IsImpliedIsNotNull(c, strict_nn, "")) {
+      continue;
+    }
+    auto h = HashFeedbackExpr(c, merged, "", 0, generalize_literals, &gen,
+                              /*require_known_alias=*/true);
+    if (!h.has_value()) {
+      return std::nullopt;
+    }
+    hashes.push_back(*h);
+  }
+  std::ranges::sort(hashes);
+  hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
+  if (generalized_any_out != nullptr) {
+    *generalized_any_out = gen;
+  }
+  return hashes;
+}
+
+[[nodiscard]] inline std::optional<HashedFeedbackNode>
+HashFeedbackNode(  // NOLINT(misc-no-recursion)
+    const FeedbackNode& node, uint32_t depth, bool generalize_literals) {
+  if (depth > kMaxFeedbackTreeDepth) {
+    return std::nullopt;
+  }
+  constexpr uint64_t kTemplateMarker = 0x544D504C5F5631ULL;
+  switch (node.kind) {
+    case FeedbackNode::Kind::kLeafSpj: {
+      auto core =
+          BuildCanonicalSpjCore(node.instances, node.conjuncts,
+                                generalize_literals, /*strict_aliases=*/true);
+      if (!core.has_value()) {
+        return std::nullopt;
+      }
+      constexpr uint64_t kTagSpj = 0x53504A5F5631ULL;
+      uint64_t sig = SplitMix64(kTagSpj);
+      if (generalize_literals) {
+        sig = MixHash64(sig, kTemplateMarker);
+      }
+      sig = MixHash64(sig, static_cast<uint64_t>(core->canon_rels.size()));
+      for (const std::string& cr : core->canon_rels) {
+        sig = MixHash64(sig, HashStr(cr));
+      }
+      sig = MixHash64(sig, static_cast<uint64_t>(core->conj_hashes.size()));
+      for (uint64_t ch : core->conj_hashes) {
+        sig = MixHash64(sig, ch);
+      }
+      HashedFeedbackNode out;
+      out.signature = SplitMix64Finalizer(sig);
+      out.alias_to_canon.reserve(core->alias_to_canon.size());
+      for (const auto& [k, v] : core->alias_to_canon) {
+        // Prefix base-relation labels with "B:" so "B:", "L/", and "R/" remain
+        // strictly prefix-free even when table names contain slashes.
+        out.alias_to_canon.emplace(k, "B:" + v);
+      }
+      out.layout_pairs = std::move(core->layout_pairs);
+      out.generalized_any = core->generalized_any;
+      return out;
+    }
+    case FeedbackNode::Kind::kKindedJoin: {
+      if (!IsSupportedFeedbackJoinKind(node.join_kind) || !node.left ||
+          !node.right || node.left->kind == FeedbackNode::Kind::kAggregation ||
+          node.right->kind == FeedbackNode::Kind::kAggregation) {
+        return std::nullopt;
+      }
+      JoinKind kind = node.join_kind;
+      const FeedbackNode* lp = node.left.get();
+      const FeedbackNode* rp = node.right.get();
+      if (kind == JoinKind::kRightOuter) {
+        kind = JoinKind::kLeftOuter;
+        std::swap(lp, rp);
+      }
+      auto lh = HashFeedbackNode(*lp, depth + 1, generalize_literals);
+      auto rh = HashFeedbackNode(*rp, depth + 1, generalize_literals);
+      if (!lh.has_value() || !rh.has_value()) {
+        return std::nullopt;
+      }
+      for (const auto& [k, _] : lh->alias_to_canon) {
+        if (rh->alias_to_canon.contains(k)) {
+          return std::nullopt;
+        }
+      }
+      std::optional<std::vector<uint64_t>> on_hashes;
+      bool on_gen = false;
+      if (kind == JoinKind::kFullOuter) {
+        if (lh->signature > rh->signature) {
+          std::swap(lh, rh);
+        } else if (lh->signature == rh->signature) {
+          bool gen_lr = false;
+          bool gen_rl = false;
+          auto lr = HashJoinOnConjuncts(node.on_conjuncts, kind,
+                                        lh->alias_to_canon, rh->alias_to_canon,
+                                        generalize_literals, &gen_lr);
+          auto rl = HashJoinOnConjuncts(node.on_conjuncts, kind,
+                                        rh->alias_to_canon, lh->alias_to_canon,
+                                        generalize_literals, &gen_rl);
+          if (!lr.has_value() || !rl.has_value()) {
+            return std::nullopt;
+          }
+          if (*rl < *lr) {
+            std::swap(lh, rh);
+            on_hashes = std::move(rl);
+            on_gen = gen_rl;
+          } else {
+            on_hashes = std::move(lr);
+            on_gen = gen_lr;
+          }
+        }
+      }
+      if (!on_hashes.has_value()) {
+        on_hashes = HashJoinOnConjuncts(node.on_conjuncts, kind,
+                                        lh->alias_to_canon, rh->alias_to_canon,
+                                        generalize_literals, &on_gen);
+        if (!on_hashes.has_value()) {
+          return std::nullopt;
+        }
+      }
+      constexpr uint64_t kTagKindedJoin = 0x4B4A4E5F5631ULL;
+      uint64_t sig = SplitMix64(kTagKindedJoin);
+      if (generalize_literals) {
+        sig = MixHash64(sig, kTemplateMarker);
+      }
+      sig = MixHash64(sig, static_cast<uint64_t>(kind));
+      sig = MixHash64(sig, lh->signature);
+      sig = MixHash64(sig, rh->signature);
+      sig = MixHash64(sig, static_cast<uint64_t>(on_hashes->size()));
+      for (uint64_t h : *on_hashes) {
+        sig = MixHash64(sig, h);
+      }
+      HashedFeedbackNode out;
+      out.signature = SplitMix64Finalizer(sig);
+      const bool expose_right = !IsSemiOrAntiJoinKind(kind);
+      out.alias_to_canon.reserve(
+          lh->alias_to_canon.size() +
+          (expose_right ? rh->alias_to_canon.size() : 0));
+      for (const auto& [k, v] : lh->alias_to_canon) {
+        out.alias_to_canon.emplace(k, "L/" + v);
+      }
+      if (expose_right) {
+        for (const auto& [k, v] : rh->alias_to_canon) {
+          out.alias_to_canon.emplace(k, "R/" + v);
+        }
+      }
+      out.layout_pairs.reserve(lh->layout_pairs.size() +
+                               rh->layout_pairs.size());
+      out.layout_pairs.insert(out.layout_pairs.end(), lh->layout_pairs.begin(),
+                              lh->layout_pairs.end());
+      out.layout_pairs.insert(out.layout_pairs.end(), rh->layout_pairs.begin(),
+                              rh->layout_pairs.end());
+      std::ranges::sort(out.layout_pairs);
+      out.generalized_any =
+          lh->generalized_any || rh->generalized_any || on_gen;
+      return out;
+    }
+    case FeedbackNode::Kind::kAggregation: {
+      if (!node.child || node.child->kind == FeedbackNode::Kind::kAggregation) {
+        return std::nullopt;
+      }
+      auto ch = HashFeedbackNode(*node.child, depth + 1, generalize_literals);
+      if (!ch.has_value()) {
+        return std::nullopt;
+      }
+      const std::string_view sole_canon =
+          ch->alias_to_canon.size() == 1
+              ? std::string_view(ch->alias_to_canon.begin()->second)
+              : std::string_view{};
+      std::vector<uint64_t> gk_hashes;
+      gk_hashes.reserve(node.group_keys.size());
+      for (const Expression& gk : node.group_keys) {
+        if (!gk) {
+          return std::nullopt;
+        }
+        // Never generalize literals inside GROUP BY expressions (e.g.
+        // `GROUP BY MOD(a, 2)` vs `GROUP BY MOD(a, 100)` have fundamentally
+        // different group counts).
+        auto gh = HashFeedbackExpr(gk, ch->alias_to_canon, sole_canon, 0,
+                                   /*generalize_literals=*/false, nullptr,
+                                   /*require_known_alias=*/true);
+        if (!gh.has_value()) {
+          return std::nullopt;
+        }
+        gk_hashes.push_back(*gh);
+      }
+      std::ranges::sort(gk_hashes);
+      gk_hashes.erase(std::unique(gk_hashes.begin(), gk_hashes.end()),
+                      gk_hashes.end());
+      constexpr uint64_t kTagAgg = 0x414747525F5631ULL;
+      constexpr uint64_t kEmptyGroupMarker = 0x454D5054595F474BULL;
+      constexpr uint64_t kNonEmptyGroupMarker = 0x47524F55505F4B59ULL;
+      uint64_t sig = SplitMix64(kTagAgg);
+      if (generalize_literals) {
+        sig = MixHash64(sig, kTemplateMarker);
+      }
+      sig = MixHash64(sig, ch->signature);
+      sig = MixHash64(
+          sig, gk_hashes.empty() ? kEmptyGroupMarker : kNonEmptyGroupMarker);
+      sig = MixHash64(sig, static_cast<uint64_t>(gk_hashes.size()));
+      for (uint64_t gh : gk_hashes) {
+        sig = MixHash64(sig, gh);
+      }
+      HashedFeedbackNode out;
+      out.signature = SplitMix64Finalizer(sig);
+      out.layout_pairs = std::move(ch->layout_pairs);
+      out.generalized_any = ch->generalized_any;
+      return out;
+    }
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] inline std::optional<FeedbackKey> BuildFeedbackTreeKeyImpl(
+    const FeedbackNode& root, bool generalize_literals,
+    std::vector<std::string>* canon_phys_tables_out) {
+  auto hashed = HashFeedbackNode(root, 0, generalize_literals);
+  if (!hashed.has_value()) {
+    return std::nullopt;
+  }
+  if (generalize_literals && !hashed->generalized_any) {
+    return std::nullopt;
+  }
+  const uint64_t layout_gen =
+      FinalizeLayoutPairs(hashed->layout_pairs, canon_phys_tables_out);
+  return FeedbackKey{
+      .plan_signature = hashed->signature,
+      .layout_generation = generalize_literals ? uint64_t{0} : layout_gen};
+}
+
+}  // namespace detail
+
+[[nodiscard]] inline std::optional<FeedbackKey> BuildCanonicalFeedbackTreeKey(
+    const FeedbackNode& root,
+    std::vector<std::string>* canon_phys_tables_out = nullptr) {
+  return detail::BuildFeedbackTreeKeyImpl(root, /*generalize_literals=*/false,
+                                          canon_phys_tables_out);
+}
+
+[[nodiscard]] inline std::optional<FeedbackKey> BuildTemplateFeedbackTreeKey(
+    const FeedbackNode& root,
+    std::vector<std::string>* canon_phys_tables_out = nullptr) {
+  return detail::BuildFeedbackTreeKeyImpl(root, /*generalize_literals=*/true,
+                                          canon_phys_tables_out);
 }
 
 struct FeedbackKeyHash {
@@ -689,6 +1103,14 @@ class CeFeedbackCache {
   static constexpr double kTemplatePriorWeight = 1.0;
   static constexpr double kTemplateNoiseLow = 0.75;
   static constexpr double kTemplateNoiseHigh = 4.0 / 3.0;
+  static constexpr uint64_t kDmlDriftMinRows = 64;
+  static constexpr uint64_t kDmlDriftDenominator = 10;
+
+  [[nodiscard]] static constexpr uint64_t DmlDriftThreshold(
+      uint64_t baseline_rows) noexcept {
+    return std::max<uint64_t>(kDmlDriftMinRows,
+                              baseline_rows / kDmlDriftDenominator);
+  }
 
   explicit CeFeedbackCache(size_t max_entries = kDefaultCeFeedbackCapacity)
       : max_entries_(max_entries == 0 ? 1 : max_entries) {}
@@ -800,40 +1222,69 @@ class CeFeedbackCache {
     template_lru_.clear();
     template_index_.clear();
     table_stats_epochs_.clear();
+    table_drift_epochs_.clear();
+    table_dml_deltas_.clear();
     ++generation_;
     return true;
   }
 
-  // Removes only observations referencing `canonical` (already lowercase),
-  // preserving unrelated tables' cached feedback.
+  // Removes all observations (exact and template) referencing `canonical`
+  // (already lowercase), preserving unrelated tables' cached feedback.
   bool InvalidateTable(std::string_view canonical) {
     std::scoped_lock lock(mu_);
-    bool removed = false;
-    for (auto it = lru_.begin(); it != lru_.end();) {
-      const bool match = std::find(it->tables.begin(), it->tables.end(),
-                                   canonical) != it->tables.end();
-      if (match) {
-        index_.erase(it->key);
-        it = lru_.erase(it);
-        removed = true;
-      } else {
-        ++it;
-      }
-    }
-    for (auto it = template_lru_.begin(); it != template_lru_.end();) {
-      const bool match = std::find(it->tables.begin(), it->tables.end(),
-                                   canonical) != it->tables.end();
-      if (match) {
-        template_index_.erase(it->key);
-        it = template_lru_.erase(it);
-        removed = true;
-      } else {
-        ++it;
-      }
-    }
+    bool removed = EraseExactForTableLocked(canonical);
+    removed |= EraseTemplateForTableLocked(canonical);
+    table_dml_deltas_.erase(std::string(canonical));
     // Always advance generation_ (even when no stored entry matched) so
     // in-flight observations begun before this invalidation are discarded.
     ++generation_;
+    return removed;
+  }
+
+  // Removes only exact absolute-count observations referencing `canonical`
+  // (already lowercase), preserving template selectivity-ratio entries and
+  // cumulative DML drift counters until the drift threshold is reached.
+  bool InvalidateTableExact(std::string_view canonical) {
+    std::scoped_lock lock(mu_);
+    const bool removed = EraseExactForTableLocked(canonical);
+    ++generation_;
+    return removed;
+  }
+
+  // Records `mutated_rows` of DML against `canonical` (already lowercase).
+  // Exact absolute-count entries are invalidated immediately; template
+  // selectivity-ratio entries survive small DML until cumulative delta reaches
+  // `DmlDriftThreshold(baseline_rows)` or a delete wipes `>= baseline_rows`.
+  bool RecordTableDml(std::string_view canonical, uint64_t mutated_rows,
+                      uint64_t baseline_rows, bool is_delete = false) {
+    std::scoped_lock lock(mu_);
+    bool removed = EraseExactForTableLocked(canonical);
+    if (mutated_rows > 0 && !canonical.empty() &&
+        HasTemplateForTableLocked(canonical)) {
+      const std::string key(canonical);
+      if (!table_dml_deltas_.contains(key) &&
+          table_dml_deltas_.size() >= kMaxTrackedTableEpochs) {
+        removed |= !template_lru_.empty();
+        template_lru_.clear();
+        template_index_.clear();
+        table_dml_deltas_.clear();
+      } else {
+        TableDmlDelta& delta = table_dml_deltas_[key];
+        delta.total = SaturatingAdd(delta.total, mutated_rows);
+        if (is_delete) {
+          delta.deleted = SaturatingAdd(delta.deleted, mutated_rows);
+        }
+        const bool wiped_all =
+            is_delete && baseline_rows > 0 && delta.deleted >= baseline_rows;
+        if (delta.total >= DmlDriftThreshold(baseline_rows) || wiped_all) {
+          removed |= EraseTemplateForTableLocked(canonical);
+          table_dml_deltas_.erase(key);
+        }
+      }
+    }
+    if (mutated_rows > 0 || removed) {
+      ++generation_;
+    }
     return removed;
   }
 
@@ -851,6 +1302,8 @@ class CeFeedbackCache {
         template_lru_.clear();
         template_index_.clear();
         table_stats_epochs_.clear();
+        table_drift_epochs_.clear();
+        table_dml_deltas_.clear();
         ++generation_;
       }
       table_stats_epochs_.emplace(std::string(canonical), epoch);
@@ -860,29 +1313,43 @@ class CeFeedbackCache {
       return false;
     }
     it->second = epoch;
-    bool removed = false;
-    for (auto lit = lru_.begin(); lit != lru_.end();) {
-      const bool match = std::find(lit->tables.begin(), lit->tables.end(),
-                                   canonical) != lit->tables.end();
-      if (match) {
-        index_.erase(lit->key);
-        lit = lru_.erase(lit);
-        removed = true;
-      } else {
-        ++lit;
+    bool removed = EraseExactForTableLocked(canonical);
+    removed |= EraseTemplateForTableLocked(canonical);
+    table_dml_deltas_.erase(std::string(canonical));
+    ++generation_;
+    return removed;
+  }
+
+  // Tracks per-table committed template-drift epochs (bumped when another
+  // session's DML crosses the drift threshold or TRUNCATEs the table).
+  bool SyncTableDriftEpoch(std::string_view canonical, uint64_t epoch) {
+    std::scoped_lock lock(mu_);
+    const std::string key(canonical);
+    auto it = table_drift_epochs_.find(key);
+    if (it == table_drift_epochs_.end()) {
+      bool removed = false;
+      if (epoch != 0 && HasTemplateForTableLocked(canonical)) {
+        removed = EraseTemplateForTableLocked(canonical);
+        table_dml_deltas_.erase(key);
+        ++generation_;
       }
-    }
-    for (auto lit = template_lru_.begin(); lit != template_lru_.end();) {
-      const bool match = std::find(lit->tables.begin(), lit->tables.end(),
-                                   canonical) != lit->tables.end();
-      if (match) {
-        template_index_.erase(lit->key);
-        lit = template_lru_.erase(lit);
-        removed = true;
-      } else {
-        ++lit;
+      if (table_drift_epochs_.size() >= kMaxTrackedTableEpochs) {
+        removed |= !template_lru_.empty();
+        template_lru_.clear();
+        template_index_.clear();
+        table_dml_deltas_.clear();
+        table_drift_epochs_.clear();
+        ++generation_;
       }
+      table_drift_epochs_.emplace(key, epoch);
+      return removed;
     }
+    if (it->second == epoch) {
+      return false;
+    }
+    it->second = epoch;
+    const bool removed = EraseTemplateForTableLocked(canonical);
+    table_dml_deltas_.erase(key);
     ++generation_;
     return removed;
   }
@@ -894,6 +1361,8 @@ class CeFeedbackCache {
     template_lru_.clear();
     template_index_.clear();
     table_stats_epochs_.clear();
+    table_drift_epochs_.clear();
+    table_dml_deltas_.clear();
     ++generation_;
   }
 
@@ -964,8 +1433,13 @@ class CeFeedbackCache {
         continue;
       }
       if (template_lru_.size() >= max_entries_) {
+        std::vector<std::string> evicted_tables;
+        if (!table_dml_deltas_.empty()) {
+          evicted_tables = std::move(template_lru_.back().tables);
+        }
         template_index_.erase(template_lru_.back().key);
         template_lru_.pop_back();
+        PruneUnusedDmlDeltasLocked(evicted_tables);
       }
       template_lru_.push_front(
           TemplateEntry{.key = it->key, .obs = it->obs, .tables = it->tables});
@@ -989,6 +1463,11 @@ class CeFeedbackCache {
     return template_lru_.size();
   }
 
+  [[nodiscard]] size_t TrackedDmlDeltaCount() const {
+    std::scoped_lock lock(mu_);
+    return table_dml_deltas_.size();
+  }
+
   [[nodiscard]] uint64_t HitCount() const {
     std::scoped_lock lock(mu_);
     return hits_;
@@ -1010,6 +1489,60 @@ class CeFeedbackCache {
   }
 
  private:
+  [[nodiscard]] static constexpr uint64_t SaturatingAdd(uint64_t a,
+                                                        uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return a > kMax - b ? kMax : a + b;
+  }
+
+  bool EraseExactForTableLocked(std::string_view canonical) {
+    bool removed = false;
+    for (auto it = lru_.begin(); it != lru_.end();) {
+      if (std::find(it->tables.begin(), it->tables.end(), canonical) !=
+          it->tables.end()) {
+        index_.erase(it->key);
+        it = lru_.erase(it);
+        removed = true;
+      } else {
+        ++it;
+      }
+    }
+    return removed;
+  }
+
+  bool EraseTemplateForTableLocked(std::string_view canonical) {
+    bool removed = false;
+    for (auto it = template_lru_.begin(); it != template_lru_.end();) {
+      if (std::find(it->tables.begin(), it->tables.end(), canonical) !=
+          it->tables.end()) {
+        template_index_.erase(it->key);
+        it = template_lru_.erase(it);
+        removed = true;
+      } else {
+        ++it;
+      }
+    }
+    return removed;
+  }
+
+  [[nodiscard]] bool HasTemplateForTableLocked(
+      std::string_view canonical) const {
+    return std::ranges::any_of(template_lru_, [&](const auto& entry) {
+      return std::find(entry.tables.begin(), entry.tables.end(), canonical) !=
+             entry.tables.end();
+    });
+  }
+
+  void PruneUnusedDmlDeltasLocked(std::span<const std::string> tables) {
+    if (table_dml_deltas_.empty() || tables.empty()) {
+      return;
+    }
+    for (const std::string& t : tables) {
+      if (table_dml_deltas_.contains(t) && !HasTemplateForTableLocked(t)) {
+        table_dml_deltas_.erase(t);
+      }
+    }
+  }
   [[nodiscard]] static std::optional<double> ComputeShrunkMultiplier(
       const TemplateObservation& obs) noexcept {
     if (obs.sample_count == 0 || !std::isfinite(obs.log_ratio_ema)) {
@@ -1100,8 +1633,13 @@ class CeFeedbackCache {
       return;
     }
     if (template_lru_.size() >= max_entries_) {
+      std::vector<std::string> evicted_tables;
+      if (!table_dml_deltas_.empty()) {
+        evicted_tables = std::move(template_lru_.back().tables);
+      }
       template_index_.erase(template_lru_.back().key);
       template_lru_.pop_back();
+      PruneUnusedDmlDeltasLocked(evicted_tables);
     }
     template_lru_.push_front(TemplateEntry{
         .key = template_key,
@@ -1122,6 +1660,10 @@ class CeFeedbackCache {
     TemplateObservation obs{};
     std::vector<std::string> tables;
   };
+  struct TableDmlDelta {
+    uint64_t total{0};
+    uint64_t deleted{0};
+  };
   static constexpr size_t kMaxTrackedTableEpochs = 4096;
   size_t max_entries_;
   mutable std::mutex mu_;
@@ -1133,6 +1675,8 @@ class CeFeedbackCache {
                      FeedbackKeyHash>
       template_index_;
   std::unordered_map<std::string, uint64_t> table_stats_epochs_;
+  std::unordered_map<std::string, uint64_t> table_drift_epochs_;
+  std::unordered_map<std::string, TableDmlDelta> table_dml_deltas_;
   mutable uint64_t hits_{0};
   mutable uint64_t misses_{0};
   mutable uint64_t template_hits_{0};

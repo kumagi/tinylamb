@@ -12764,5 +12764,682 @@ TEST(PipelineP3aTest,
   }
 }
 
+TEST(PipelineP3aTest, ParallelLSTableScanLazyBlocksDirectTileAndMvcc) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_lazy_direct_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "lazy_t",
+      {Column("id", ValueType::kInt64), Column("dt", ValueType::kDate),
+       Column("grp", ValueType::kInt64), Column("rle_k", ValueType::kInt64),
+       Column("val", ValueType::kDouble), Column("tag", ValueType::kVarChar),
+       Column("note", ValueType::kVarChar), Column("flag", ValueType::kInt64),
+       Column("all_null_d", ValueType::kDouble)});
+  constexpr int64_t kRows = 72000;
+  constexpr std::array<const char*, 4> kTags{"alpha", "beta", "gamma", "delta"};
+  auto make_row = [&](int64_t i) {
+    Value dt = Value::DateFromDays(10000 + (i / 100));
+    Value grp = (i % 17 == 0) ? Value() : Value(i % 64);
+    Value rle_k = Value(i / 256);
+    Value val;
+    if (i % 13 == 0) {
+      val = Value();
+    } else if (i % 97 == 1) {
+      val = Value(-0.0);
+    } else if (i % 97 == 2) {
+      val = Value(0.0);
+    } else if (i % 97 == 3) {
+      val = Value(std::numeric_limits<double>::quiet_NaN());
+    } else if (i % 97 == 4) {
+      val = Value(std::numeric_limits<double>::infinity());
+    } else if (i % 97 == 5) {
+      val = Value(-std::numeric_limits<double>::infinity());
+    } else {
+      val = Value(static_cast<double>((i % 200) - 100) * 0.25);
+    }
+    Value tag = (i % 19 == 0)
+                    ? Value()
+                    : Value(kTags[static_cast<size_t>(i % kTags.size())]);
+    Value note = (i % 23 == 0)
+                     ? Value()
+                     : Value("long_out_of_line_payload_" + std::to_string(i));
+    Value flag = (i % 11 == 0) ? Value() : Value(int64_t{i & 1});
+    return Row({Value(i), std::move(dt), std::move(grp), std::move(rle_k),
+                std::move(val), std::move(tag), std::move(note),
+                std::move(flag), Value()});
+  };
+  {
+    auto seed = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(seed, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(seed.txn_, make_row(i)).GetStatus());
+    }
+    ASSERT_SUCCESS(seed.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "lazy_t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+
+  auto evict_caches = [](Table& tbl) {
+    tbl.SetLSTableStore(nullptr);
+    if (tbl.GetBackingTlcsStore() != nullptr) {
+      (void)tbl.GetBackingTlcsStore()->EvictDecodedCacheForTest(SIZE_MAX);
+    }
+    (void)tbl.EvictIdleColumnarHeadroom(SIZE_MAX);
+  };
+  auto values_bit_equal = [](const Value& a, const Value& b) {
+    if (a.IsNull() != b.IsNull() || a.type != b.type) return false;
+    if (a.IsNull()) return true;
+    if (a.type == ValueType::kDouble) {
+      const double da = a.AsDouble();
+      const double dbv = b.AsDouble();
+      if (std::isnan(da) && std::isnan(dbv)) return true;
+      return std::bit_cast<uint64_t>(da) == std::bit_cast<uint64_t>(dbv);
+    }
+    return a == b;
+  };
+  auto assert_rows_equal = [&](const Row& a, const Row& b, int64_t id) {
+    ASSERT_EQ(a.Count(), b.Count()) << "id=" << id;
+    for (size_t c = 0; c < a.Count(); ++c) {
+      EXPECT_TRUE(values_bit_equal(a[c], b[c]))
+          << "id=" << id << " col=" << c << " actual=" << a[c]
+          << " expected=" << b[c];
+    }
+  };
+
+  // 1. Selective filter with narrowed emit_slots_ (drops filter column dt)
+  // keeps blocks lazy, prunes early blocks, and matches full-scan parity
+  // including NULLs, -0.0, +0.0, NaN, +-Inf, dict/out-of-line VARCHAR, and
+  // all-NULL DOUBLE.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "lazy_t"));
+    evict_caches(tbl);
+    const auto lazy_store = GetOrBuildLSTableStore(
+        ro.txn_, tbl, /*allow_lazy_build=*/true, /*projection=*/nullptr,
+        /*allow_block_lazy=*/true);
+    ASSERT_NE(lazy_store, nullptr);
+    ASSERT_TRUE(lazy_store->is_block_lazy);
+    const uint64_t gen = tbl.LayoutGeneration();
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp("dt"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value::DateFromDays(10680)));
+    std::vector<Expression> clauses{pred};
+    auto filter = relational_detail::CompileScanFilter(
+        clauses, schema, nullptr, /*compile_residual=*/false);
+    PipelineContext ctx(&ro, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource scan(&tbl, schema);
+    scan.SetCapturePositions(false);
+    scan.SetRowFilter(std::move(clauses), std::move(filter), {});
+    ASSERT_TRUE(
+        scan.BindOutputColumns({0, 2, 3, 4, 5, 6, 7, 8}, schema.ColumnCount()));
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
+
+    const auto dt_entry = tbl.GetCachedLSTableColumn(1, gen);
+    ASSERT_NE(dt_entry, nullptr);
+    ASSERT_TRUE(dt_entry->is_block_lazy);
+
+    std::unordered_map<int64_t, Row> actual;
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    for (;;) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got,
+                            scan.NextTileParallel(&ctx, 0, arena, &tile, 1024));
+      if (!got) break;
+      ASSERT_TRUE(tile.Valid());
+      ASSERT_EQ(tile.ColumnCount(), 8U);
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        Row row = tile.RowAt(r);
+        actual.emplace(row[0].AsInt64(), std::move(row));
+      }
+    }
+    const auto val_entry = tbl.GetCachedLSTableColumn(4, gen);
+    ASSERT_NE(val_entry, nullptr);
+    EXPECT_TRUE(val_entry->is_block_lazy);
+    EXPECT_GT(val_entry->LazyDecodedBlockCount(), 0U);
+    EXPECT_LT(val_entry->LazyDecodedBlockCount(), val_entry->blocks.size());
+
+    ASSERT_EQ(actual.size(), static_cast<size_t>(kRows - 68000));
+    for (int64_t i = 68000; i < kRows; ++i) {
+      const auto it = actual.find(i);
+      ASSERT_NE(it, actual.end()) << "missing id=" << i;
+      const Row full = make_row(i);
+      Row expected({full[0], full[2], full[3], full[4], full[5], full[6],
+                    full[7], full[8]});
+      assert_rows_equal(it->second, expected, i);
+    }
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // 2. Runtime filters (primary int + extra int + varchar) + uncovered peek +
+  // capture_positions on lazy store, plus exact row-set parity.
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "lazy_t"));
+    evict_caches(tbl);
+    std::vector<IntegerPeekCompare> peeks{
+        {.column = 1,
+         .op = BinaryOperation::kGreaterThanEquals,
+         .constant = 10680}};
+    PipelineContext ctx(&ro, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource scan(&tbl, schema, std::nullopt, std::move(peeks));
+    scan.SetCapturePositions(true);
+    const auto rf_grp = RuntimeFilterBuilder::FromKeys({3, 19});
+    const auto rf_flag = RuntimeFilterBuilder::FromKeys({1});
+    StringRuntimeFilterBuilder vrf_b(/*case_insensitive=*/false);
+    vrf_b.Observe("beta");
+    vrf_b.Observe("delta");
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_grp, 2, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_flag, 7, ValueType::kInt64));
+    ASSERT_TRUE(
+        scan.AttachRuntimeFilter(vrf_b.Build(), 5, ValueType::kVarChar));
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
+
+    std::unordered_map<int64_t, Row> actual;
+    DataChunk batch;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, got,
+                            TestNextChunkParallel(scan, &ctx, 0, &batch, 512));
+      if (!got) break;
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        EXPECT_NE(batch.PositionAt(r).page_id, RowPosition{}.page_id);
+        Row row = batch.RowAt(r);
+        actual.emplace(row[0].AsInt64(), std::move(row));
+      }
+    }
+    size_t expected_cnt = 0;
+    for (int64_t i = 68000; i < kRows; ++i) {
+      if (i % 17 == 0 || i % 11 == 0 || i % 19 == 0) continue;
+      if ((i % 64 != 3 && i % 64 != 19) || (i & 1) != 1) continue;
+      const std::string_view tag = kTags[static_cast<size_t>(i % kTags.size())];
+      if (tag != "beta" && tag != "delta") continue;
+      ++expected_cnt;
+      const auto it = actual.find(i);
+      ASSERT_NE(it, actual.end()) << "missing id=" << i;
+      assert_rows_equal(it->second, make_row(i), i);
+    }
+    EXPECT_EQ(actual.size(), expected_cnt);
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // 3. Multi-worker read-only MVCC continuation across concurrent foreign
+  // INSERT/UPDATE/DELETE when lazy store is paused mid-block (and later blocks
+  // are still undecoded).
+  {
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "lazy_t"));
+    evict_caches(tbl);
+    std::vector<IntegerPeekCompare> peeks{
+        {.column = 0,
+         .op = BinaryOperation::kGreaterThanEquals,
+         .constant = 0}};
+    constexpr size_t kWorkers = 4;
+    PipelineContext rctx(&ro, QueryMemoryGrant{}, kWorkers);
+    ParallelTableScanSource scan(&tbl, schema, std::nullopt, std::move(peeks));
+    ASSERT_SUCCESS(scan.OpenParallel(&rctx, kWorkers));
+
+    std::vector<std::atomic<int>> seen(static_cast<size_t>(kRows));
+    for (auto& s : seen) s.store(0, std::memory_order_relaxed);
+    DataChunk first;
+    ASSIGN_OR_ASSERT_FAIL(bool, got_first,
+                          TestNextChunkParallel(scan, &rctx, 0, &first, 37));
+    ASSERT_TRUE(got_first);
+    RowPosition first_pos = first.PositionAt(0);
+    for (size_t r = 0; r < first.Size(); ++r) {
+      const int64_t id = first.RowAt(r)[0].AsInt64();
+      ASSERT_GE(id, 0);
+      ASSERT_LT(id, kRows);
+      seen[static_cast<size_t>(id)].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    auto writer = db->BeginContext();
+    ASSERT_SUCCESS(tbl.Insert(writer.txn_, make_row(kRows)).GetStatus());
+    ASSERT_SUCCESS(tbl.Delete(writer.txn_, first_pos));
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    std::atomic<size_t> errors{0};
+    std::atomic<size_t> bad{0};
+    ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wid) {
+      DataChunk batch;
+      for (;;) {
+        auto res = TestNextChunkParallel(scan, &rctx, wid, &batch, 1024);
+        if (!res.HasValue()) {
+          errors.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        if (!res.Value()) break;
+        for (size_t r = 0; r < batch.Size(); ++r) {
+          const int64_t id = batch.RowAt(r)[0].AsInt64();
+          if (id < 0 || id >= kRows) {
+            bad.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          seen[static_cast<size_t>(id)].fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }));
+    EXPECT_EQ(errors.load(), 0U);
+    EXPECT_EQ(bad.load(), 0U);
+    size_t exact_once = 0;
+    for (int64_t i = 0; i < kRows; ++i) {
+      if (seen[static_cast<size_t>(i)].load(std::memory_order_relaxed) == 1) {
+        ++exact_once;
+      }
+    }
+    EXPECT_EQ(exact_once, static_cast<size_t>(kRows));
+    ASSERT_SUCCESS(scan.Reset(&rctx));
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // 4. Tile lifetime after source/context/store drop under tight columnar cap
+  // forcing transient LSTableLazyDecodedBlock allocations.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, tdb,
+                          Database::Create("p3a_lazy_pin_" + RandomString()));
+    const ScopeExit tclean([&] { tdb->DeleteAll(); });
+    {
+      auto seed = tdb->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, tdb->CreateTable(seed, schema));
+      for (int64_t i = 0; i < kRows; ++i) {
+        ASSERT_SUCCESS(tbl.Insert(seed.txn_, make_row(i)).GetStatus());
+      }
+      ASSERT_SUCCESS(seed.PreCommit());
+    }
+    {
+      auto compact = tdb->BeginContext();
+      ASSERT_SUCCESS(tdb->CompactTableToTlcs(compact, "lazy_t"));
+      ASSERT_SUCCESS(compact.PreCommit());
+    }
+    TileArena held_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView held_tile;
+    {
+      auto ro = tdb->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, tdb->GetTable(ro, "lazy_t"));
+      evict_caches(tbl);
+      const auto& budget_const = ProcessMemoryBudget::Global();
+      auto& budget = ProcessMemoryBudget::Global();
+      const size_t prev_cap = budget.ColumnarPoolLimit();
+      const ScopeExit restore_cap(
+          [&] { budget.SetColumnarPoolLimitForTest(prev_cap); });
+      const std::vector<slot_t> proj{0, 1, 4, 5};
+      const auto lazy_store =
+          GetOrBuildLSTableStore(ro.txn_, tbl, /*allow_lazy_build=*/true, &proj,
+                                 /*allow_block_lazy=*/true);
+      ASSERT_NE(lazy_store, nullptr);
+      ASSERT_TRUE(lazy_store->is_block_lazy);
+      budget.SetColumnarPoolLimitForTest(budget_const.ColumnarUsed() + 64U);
+
+      std::vector<IntegerPeekCompare> peeks{
+          {.column = 0,
+           .op = BinaryOperation::kGreaterThanEquals,
+           .constant = 68000}};
+      Schema proj_schema("lazy_t", {schema.GetColumn(0), schema.GetColumn(1),
+                                    schema.GetColumn(4), schema.GetColumn(5)});
+      auto ctx = std::make_unique<PipelineContext>(&ro, QueryMemoryGrant{}, 1);
+      auto scan = std::make_unique<ParallelTableScanSource>(
+          &tbl, proj_schema, proj, std::move(peeks));
+      ASSERT_SUCCESS(scan->OpenParallel(ctx.get(), 1));
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, got,
+          scan->NextTileParallel(ctx.get(), 0, held_arena, &held_tile, 256));
+      ASSERT_TRUE(got);
+      ASSERT_GT(held_tile.Size(), 0U);
+      ASSERT_TRUE(held_tile.Valid());
+      ASSERT_SUCCESS(scan->Reset(ctx.get()));
+      scan.reset();
+      ctx.reset();
+      evict_caches(tbl);
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    EXPECT_TRUE(held_tile.Valid());
+    for (uint32_t r = 0; r < held_tile.Size(); ++r) {
+      const Row row = held_tile.RowAt(r);
+      const int64_t id = row[0].AsInt64();
+      ASSERT_GE(id, 68000);
+      ASSERT_LT(id, kRows);
+      const Row full = make_row(id);
+      assert_rows_equal(row, Row({full[0], full[1], full[4], full[5]}), id);
+    }
+  }
+
+  // 5. Read-write transaction with own write mid-block stays fail-closed on
+  // lazy store.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, rdb,
+                          Database::Create("p3a_lazy_rw_" + RandomString()));
+    const ScopeExit rclean([&] { rdb->DeleteAll(); });
+    {
+      auto seed = rdb->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, rdb->CreateTable(seed, schema));
+      for (int64_t i = 0; i < kRows; ++i) {
+        ASSERT_SUCCESS(tbl.Insert(seed.txn_, make_row(i)).GetStatus());
+      }
+      ASSERT_SUCCESS(seed.PreCommit());
+    }
+    {
+      auto compact = rdb->BeginContext();
+      ASSERT_SUCCESS(rdb->CompactTableToTlcs(compact, "lazy_t"));
+      ASSERT_SUCCESS(compact.PreCommit());
+    }
+    auto rw = rdb->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rdb->GetTable(rw, "lazy_t"));
+    evict_caches(tbl);
+    std::vector<IntegerPeekCompare> peeks{
+        {.column = 0,
+         .op = BinaryOperation::kGreaterThanEquals,
+         .constant = 0}};
+    PipelineContext ctx(&rw, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource scan(&tbl, schema, std::nullopt, std::move(peeks));
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
+    DataChunk first;
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          TestNextChunkParallel(scan, &ctx, 0, &first, 17));
+    ASSERT_TRUE(got);
+    ASSERT_SUCCESS(tbl.Insert(rw.txn_, make_row(kRows)).GetStatus());
+    EXPECT_EQ(
+        TestNextChunkParallel(scan, &ctx, 0, &first, 17).GetStatus().GetCode(),
+        StatusCode::kConflicts);
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+    ASSERT_SUCCESS(rw.Abort());
+  }
+}
+
+TEST(PipelineP3aTest,
+     ParallelLSTableScanDirectTileEncodingsZoneMapsAndLifetime) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_direct_enc_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+
+  // 1. Multi-slice null transition (borrowed flat -> owned with lazy null
+  // bitmap), DOUBLE edge cases (-0.0, +0.0, NaN, +-Inf, all-NaN, all-+Inf,
+  // all--Inf), ZoneMap envelopes, wide/narrow dict VARCHAR, and borrowed tile
+  // lifetime after source/context/store drop.
+  const Schema schema(
+      "enc_t",
+      {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+       Column("dt", ValueType::kDate), Column("d_mix", ValueType::kDouble),
+       Column("d_nan", ValueType::kDouble),
+       Column("d_pinf", ValueType::kDouble),
+       Column("d_ninf", ValueType::kDouble), Column("d_z", ValueType::kDouble),
+       Column("tag_narrow", ValueType::kVarChar),
+       Column("tag_wide", ValueType::kVarChar)});
+  constexpr int64_t kRows = 2048;
+  auto make_row = [](int64_t i) {
+    const bool late_null = (i >= 1024 && (i % 7 == 0));
+    Value k = late_null ? Value() : Value(i * 3 - 500);
+    Value dt = late_null ? Value() : Value::DateFromDays(9000 + (i % 500));
+    Value d_mix;
+    if (late_null) {
+      d_mix = Value();
+    } else if (i % 53 == 0) {
+      d_mix = Value(std::numeric_limits<double>::quiet_NaN());
+    } else if (i % 53 == 1) {
+      d_mix = Value(-0.0);
+    } else if (i % 53 == 2) {
+      d_mix = Value(0.0);
+    } else if (i % 53 == 3) {
+      d_mix = Value(std::numeric_limits<double>::infinity());
+    } else if (i % 53 == 4) {
+      d_mix = Value(-std::numeric_limits<double>::infinity());
+    } else {
+      d_mix = Value(static_cast<double>((i % 401) - 200) * 0.125);
+    }
+    Value d_nan = Value(std::numeric_limits<double>::quiet_NaN());
+    Value d_pinf = Value(std::numeric_limits<double>::infinity());
+    Value d_ninf = Value(-std::numeric_limits<double>::infinity());
+    Value d_z = Value((i & 1) == 0 ? -0.0 : 0.0);
+    Value tag_narrow =
+        late_null ? Value() : Value("n_" + std::to_string(i % 5));
+    Value tag_wide = late_null
+                         ? Value()
+                         : Value("wide_dict_entry_" + std::to_string(i % 320));
+    return Row({Value(i), std::move(k), std::move(dt), std::move(d_mix),
+                std::move(d_nan), std::move(d_pinf), std::move(d_ninf),
+                std::move(d_z), std::move(tag_narrow), std::move(tag_wide)});
+  };
+  {
+    auto seed = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(seed, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(seed.txn_, make_row(i)).GetStatus());
+    }
+    ASSERT_SUCCESS(seed.PreCommit());
+  }
+
+  auto bit_eq = [](const Value& a, const Value& b) {
+    if (a.IsNull() != b.IsNull() || a.type != b.type) return false;
+    if (a.IsNull()) return true;
+    if (a.type == ValueType::kDouble) {
+      const double da = a.AsDouble();
+      const double dbv = b.AsDouble();
+      if (std::isnan(da) && std::isnan(dbv)) return true;
+      return std::bit_cast<uint64_t>(da) == std::bit_cast<uint64_t>(dbv);
+    }
+    return a == b;
+  };
+
+  for (const bool compacted : {false, true}) {
+    if (compacted) {
+      auto c = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(c, "enc_t"));
+      ASSERT_SUCCESS(c.PreCommit());
+    }
+    // Dense unfiltered pull (exercises AppendBorrowedFlatInt/Double + kDict +
+    // lazy null bitmap + tile lifetime after source drop).
+    TileArena held_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView held_tile;
+    {
+      auto ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "enc_t"));
+      const auto store =
+          GetOrBuildLSTableStore(ro.txn_, tbl, /*allow_lazy_build=*/true,
+                                 /*projection=*/nullptr,
+                                 /*allow_block_lazy=*/false);
+      ASSERT_NE(store, nullptr);
+      auto ctx = std::make_unique<PipelineContext>(&ro, QueryMemoryGrant{}, 1);
+      auto scan = std::make_unique<ParallelTableScanSource>(&tbl, schema);
+      scan->SetCapturePositions(false);
+      ASSERT_SUCCESS(scan->OpenParallel(ctx.get(), 1));
+
+      std::unordered_map<int64_t, Row> actual;
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView tile;
+      bool saved = false;
+      for (;;) {
+        TileArena& use_arena = saved ? arena : held_arena;
+        TileView& use_tile = saved ? tile : held_tile;
+        if (saved) use_arena.Reset();
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got,
+            scan->NextTileParallel(ctx.get(), 0, use_arena, &use_tile, 256));
+        if (!got) break;
+        ASSERT_TRUE(use_tile.Valid());
+        ASSERT_NE(use_tile.ZoneMapAt(3), nullptr);
+        ASSERT_NE(use_tile.ZoneMapAt(4), nullptr);
+        EXPECT_TRUE(use_tile.ZoneMapAt(4)->HasNan());
+        ASSERT_NE(use_tile.ZoneMapAt(5), nullptr);
+        EXPECT_FALSE(use_tile.ZoneMapAt(5)->HasNan());
+        ASSERT_NE(use_tile.ZoneMapAt(6), nullptr);
+        EXPECT_FALSE(use_tile.ZoneMapAt(6)->HasNan());
+        for (uint32_t r = 0; r < use_tile.Size(); ++r) {
+          Row row = use_tile.RowAt(r);
+          actual.emplace(row[0].AsInt64(), std::move(row));
+        }
+        saved = true;
+      }
+      ASSERT_EQ(actual.size(), static_cast<size_t>(kRows));
+      for (int64_t i = 0; i < kRows; ++i) {
+        const Row exp = make_row(i);
+        const Row& got_row = actual.at(i);
+        for (size_t c = 0; c < exp.Count(); ++c) {
+          EXPECT_TRUE(bit_eq(got_row[c], exp[c]))
+              << "compacted=" << compacted << " id=" << i << " col=" << c;
+        }
+      }
+      ASSERT_SUCCESS(scan->Reset(ctx.get()));
+      scan.reset();
+      ctx.reset();
+      tbl.SetLSTableStore(nullptr);
+      if (tbl.GetBackingTlcsStore() != nullptr) {
+        (void)tbl.GetBackingTlcsStore()->EvictDecodedCacheForTest(SIZE_MAX);
+      }
+      (void)tbl.EvictIdleColumnarHeadroom(SIZE_MAX);
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    EXPECT_TRUE(held_tile.Valid());
+    for (uint32_t r = 0; r < held_tile.Size(); ++r) {
+      const Row got_row = held_tile.RowAt(r);
+      const Row exp = make_row(got_row[0].AsInt64());
+      for (size_t c = 0; c < exp.Count(); ++c) {
+        EXPECT_TRUE(bit_eq(got_row[c], exp[c])) << "held col=" << c;
+      }
+    }
+
+    // Filtered gather spanning non-null and nullable slices in a single batch
+    // (exercises AppendIntsGather, AppendDoublesGather,
+    // AppendDictCodesU8Gather, and lazy null bitmap promotion).
+    {
+      auto ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "enc_t"));
+      const Expression pred = BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("id"),
+                              BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(Value(int64_t{900}))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kLessThan,
+                              ConstantValueExp(Value(int64_t{1200}))));
+      std::vector<Expression> clauses{pred};
+      auto filter = relational_detail::CompileScanFilter(
+          clauses, schema, nullptr, /*compile_residual=*/false);
+      PipelineContext ctx(&ro, QueryMemoryGrant{}, 1);
+      ParallelTableScanSource scan(&tbl, schema);
+      scan.SetRowFilter(std::move(clauses), std::move(filter), {});
+      ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
+
+      std::unordered_map<int64_t, Row> actual;
+      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView tile;
+      for (;;) {
+        arena.Reset();
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got, scan.NextTileParallel(&ctx, 0, arena, &tile, 1024));
+        if (!got) break;
+        ASSERT_TRUE(tile.Valid());
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          Row row = tile.RowAt(r);
+          actual.emplace(row[0].AsInt64(), std::move(row));
+        }
+      }
+      ASSERT_EQ(actual.size(), 300U);
+      for (int64_t i = 900; i < 1200; ++i) {
+        const Row exp = make_row(i);
+        const Row& got_row = actual.at(i);
+        for (size_t c = 0; c < exp.Count(); ++c) {
+          EXPECT_TRUE(bit_eq(got_row[c], exp[c]))
+              << "gather compacted=" << compacted << " id=" << i
+              << " col=" << c;
+        }
+      }
+      ASSERT_SUCCESS(scan.Reset(&ctx));
+      ASSERT_SUCCESS(ro.Abort());
+    }
+  }
+
+  // 2. Fallback types (UINT64, BOOL, NUMERIC, TIME, TIMESTAMP, DATETIME, JSON,
+  // VARCHAR COLLATE 'und:ci') remain exact end-to-end via SQL.
+  {
+    SqlEngine engine(*db);
+    auto w = db->BeginContext();
+    auto exec_ok = [&](TransactionContext& tc,
+                       std::string_view sql) -> std::vector<Row> {
+      auto r = engine.Execute(tc, sql);
+      if (!r.HasValue()) {
+        ADD_FAILURE() << sql << ": " << engine.LastError();
+        return {};
+      }
+      return r.Value().Collect();
+    };
+    exec_ok(w,
+            "CREATE TABLE fb_t (id INT64, u UINT64, b BOOL, n NUMERIC(18, 2), "
+            "s_ci STRING COLLATE 'und:ci', s_bin STRING, j JSON, "
+            "tm TIME, ts TIMESTAMP, dt DATETIME)");
+    exec_ok(w,
+            "INSERT INTO fb_t VALUES "
+            "(1, 18446744073709551615, true, NUMERIC '12.34', 'AbC', 'x', "
+            "JSON '{\"a\":1}', TIME '01:02:03', "
+            "TIMESTAMP '2024-01-01 00:00:00+00', "
+            "DATETIME '2024-01-01 00:00:00'), "
+            "(2, 0, false, NUMERIC '-0.05', 'abc', 'y', JSON 'null', "
+            "TIME '23:59:59', TIMESTAMP '2024-06-01 12:30:00+00', "
+            "DATETIME '2024-06-01 12:30:00'), "
+            "(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+    ASSERT_SUCCESS(w.PreCommit());
+
+    auto ro = db->BeginReadOnlyContext();
+    const auto rows =
+        exec_ok(ro,
+                "SELECT id, u, b, n, s_ci, s_bin, tm, ts, dt FROM fb_t "
+                "WHERE s_ci = 'ABC' OR u IS NULL ORDER BY id");
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_TRUE(rows[0][1].IsUnsigned());
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+    EXPECT_EQ(rows[2][0], Value(int64_t{3}));
+    EXPECT_TRUE(rows[2][1].IsNull());
+    ASSERT_SUCCESS(ro.Abort());
+  }
+}
+
+TEST(PipelineP3aTest, TypedTileCallPreservesVectorConstantTag) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_vec_const_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine engine(*db);
+  auto exec_ok = [&](TransactionContext& tc,
+                     std::string_view sql) -> std::vector<Row> {
+    auto r = engine.Execute(tc, sql);
+    if (!r.HasValue()) {
+      ADD_FAILURE() << sql << ": " << engine.LastError();
+      return {};
+    }
+    return r.Value().Collect();
+  };
+
+  auto w = db->BeginContext();
+  exec_ok(w, "CREATE TABLE tv (id INT64, v VECTOR(2))");
+  exec_ok(w, "INSERT INTO tv VALUES (1, CAST('[1,0]' AS VECTOR(2)))");
+  ASSERT_SUCCESS(w.PreCommit());
+
+  auto ro = db->BeginReadOnlyContext();
+  const auto tbl_rows =
+      exec_ok(ro,
+              "SELECT id, JSON_ARRAY(id, CAST('[1,0]' AS VECTOR(2))), "
+              "CAST('[1,0]' AS VECTOR(2)), JSON_ARRAY(id, CAST('hi' AS BYTES)) "
+              "FROM tv");
+  const auto const_rows =
+      exec_ok(ro,
+              "SELECT JSON_ARRAY(1, CAST('[1,0]' AS VECTOR(2))), "
+              "CAST('[1,0]' AS VECTOR(2))");
+  ASSERT_SUCCESS(ro.Abort());
+
+  ASSERT_EQ(tbl_rows.size(), 1U);
+  EXPECT_EQ(tbl_rows[0][0], Value(int64_t{1}));
+  EXPECT_TRUE(tbl_rows[0][1].IsJson());
+  EXPECT_EQ(tbl_rows[0][1].AsStringView(), "[1,\"[1,0]\"]");
+  EXPECT_TRUE(tbl_rows[0][2].IsVector());
+  EXPECT_TRUE(tbl_rows[0][3].IsJson());
+  EXPECT_EQ(tbl_rows[0][3].AsStringView(), "[1,\"aGk=\"]");
+
+  ASSERT_EQ(const_rows.size(), 1U);
+  EXPECT_TRUE(const_rows[0][0].IsJson());
+  EXPECT_EQ(const_rows[0][0].AsStringView(), "[1,\"[1,0]\"]");
+  EXPECT_TRUE(const_rows[0][1].IsVector());
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -132,8 +132,9 @@ std::pair<OptSize, OptSize> DefaultUnmatchedRows(JoinKind k, size_t lr,
 }
 
 TableStatistics CrossStats(const TableStatistics& l, const TableStatistics& r) {
-  TableStatistics ans(l * r.Rows());
-  ans.Concat(r * l.Rows());
+  const size_t out_rows = SatMul(l.LiveRows(), r.LiveRows());
+  TableStatistics ans = l.ScaleCardinality(out_rows, /*is_subset=*/false);
+  ans.Concat(r.ScaleCardinality(out_rows, /*is_subset=*/false));
   ans.ClearLayoutProofs();
   return ans;
 }
@@ -358,13 +359,15 @@ TableStatistics plan_detail::JoinedStats(
   const bool right_null_padded = kind == kLeftOuter || kind == kFullOuter;
   const size_t pad_l =
       left_null_padded
-          ? std::min(out_rows, options.unmatched_right.value_or(
-                                   left.Rows() == 0 ? right.Rows() : size_t{0}))
+          ? std::min(out_rows,
+                     options.unmatched_right.value_or(
+                         left.LiveRows() == 0 ? right.LiveRows() : size_t{0}))
           : 0;
   const size_t pad_r =
       right_null_padded
-          ? std::min(out_rows, options.unmatched_left.value_or(
-                                   right.Rows() == 0 ? left.Rows() : size_t{0}))
+          ? std::min(out_rows,
+                     options.unmatched_left.value_or(
+                         right.LiveRows() == 0 ? left.LiveRows() : size_t{0}))
           : 0;
   const size_t l_present = out_rows - pad_l;
   const size_t r_present = out_rows - pad_r;
@@ -375,6 +378,11 @@ TableStatistics plan_detail::JoinedStats(
   const bool right_is_subset =
       (kind == kInner || kind == kRightOuter) && options.left_unique_on_keys;
 
+  // ScaleCardinality drops measurements when scaling an empty ANALYZE to
+  // positive rows. Don't restore the old zero norms or use those originals
+  // to cap the opposite key's NDV or its origin sample.
+  const bool left_usable = HasUsableMeasuredColumns(left);
+  const bool right_usable = HasUsableMeasuredColumns(right);
   const TableStatistics l_scaled =
       left.ScaleCardinality(l_present, left_is_subset);
   std::vector<ColumnStats> lcols;
@@ -382,8 +390,8 @@ TableStatistics plan_detail::JoinedStats(
   for (size_t i = 0; i < l_scaled.Columns(); ++i) {
     ColumnStats c = l_scaled.Column(i);
     const ColumnStats& orig = left.Column(i);
-    const bool keep_norms =
-        left_is_subset && (orig.NormsExactUpper() || orig.LinfExactUpper());
+    const bool keep_norms = left_usable && left_is_subset &&
+                            (orig.NormsExactUpper() || orig.LinfExactUpper());
     c.ClearLayoutProofs();
     if (keep_norms) {
       c.SetNormsV9(orig.DegreeL1Norm(), orig.DegreeL2Norm(),
@@ -402,8 +410,8 @@ TableStatistics plan_detail::JoinedStats(
     for (size_t i = 0; i < r_scaled.Columns(); ++i) {
       ColumnStats c = r_scaled.Column(i);
       const ColumnStats& orig = right.Column(i);
-      const bool keep_norms =
-          right_is_subset && (orig.NormsExactUpper() || orig.LinfExactUpper());
+      const bool keep_norms = right_usable && right_is_subset &&
+                              (orig.NormsExactUpper() || orig.LinfExactUpper());
       c.ClearLayoutProofs();
       if (keep_norms) {
         c.SetNormsV9(orig.DegreeL1Norm(), orig.DegreeL2Norm(),
@@ -435,7 +443,8 @@ TableStatistics plan_detail::JoinedStats(
         has_l ? &left.Column(static_cast<size_t>(loff)) : nullptr;
     const ColumnStats* orig_r =
         has_r ? &right.Column(static_cast<size_t>(roff)) : nullptr;
-    const bool both_measured = orig_l != nullptr && orig_r != nullptr &&
+    const bool both_measured = left_usable && right_usable &&
+                               orig_l != nullptr && orig_r != nullptr &&
                                orig_l->IsMeasured() && orig_r->IsMeasured();
     const bool same_domain =
         both_measured && orig_l->Type() == orig_r->Type() &&
@@ -574,7 +583,7 @@ TableStatistics plan_detail::JoinedStats(
   // When an inner/semi equi-join strictly shrinks a key's NDV, record the
   // reduced effective population on that key's origin sample so multi-column
   // NDV over the remaining attributes of that relation scales down via Yao.
-  if (refine_left || refine_right) {
+  if (left_usable && right_usable && (refine_left || refine_right)) {
     auto shrink_origin_sample = [&](std::vector<ColumnStats>* cols, uint16_t og,
                                     size_t orig_ndv, size_t cap_ndv) {
       if (og == 0 || orig_ndv == 0 || cap_ndv >= orig_ndv) {
@@ -644,12 +653,12 @@ TableStatistics plan_detail::JoinedStats(
   }
 
   const bool out_measured =
-      semi_or_anti ? left.IsMeasured()
-                   : (left.Columns() == 0
-                          ? right.IsMeasured()
-                          : (right.Columns() == 0
-                                 ? left.IsMeasured()
-                                 : (left.IsMeasured() && right.IsMeasured())));
+      semi_or_anti
+          ? left_usable
+          : (left.Columns() == 0
+                 ? right_usable
+                 : (right.Columns() == 0 ? left_usable
+                                         : (left_usable && right_usable)));
   const size_t l_count = lcols.size();
   const size_t r_count = rcols.size();
   std::vector<ColumnStats> out_cols;
@@ -1112,7 +1121,7 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, const Table& right_tbl,
           IndexKeysCovered(idx, right_tbl.GetSchema(), right_cols_)),
       output_schema_(std::move(declared_output)),
       out_rows_(EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                      right_ts_->Rows(), estimated_rows)) {
+                                      right_ts_->LiveRows(), estimated_rows)) {
   DeriveLookupSeek();
 }
 

@@ -6,9 +6,10 @@
 // (no external dsdgen dependency), loads it through Table::Insert, ANALYZEs,
 // then times the ported queries in tpcds_queries.hpp.
 //
-//   tinylamb_tpcds_benchmark <new-database-path> [--scale N] [--runs N]
+//   tinylamb_tpcds_benchmark <database-path> [--scale N] [--runs N]
 //                             [--batch-rows N] [--query qNN ...] [--numeric]
-//                             [--reopen] [--plan] [--audit] [--force]
+//                             [--reopen] [--load-only | --reopen-existing]
+//                             [--plan] [--audit] [--force]
 //
 // This harness is for engine workload measurement; it is not an official
 // TPC-DS result publication.
@@ -54,6 +55,8 @@ struct Options {
   bool audit{false};
   bool numeric{false};
   bool reopen{false};
+  bool load_only{false};
+  bool reopen_existing{false};
   std::vector<std::string> only_queries;
 };
 
@@ -109,6 +112,10 @@ bool ParseOptions(int argc, char** argv, Options* options) {
       options->numeric = true;
     } else if (argument == "--reopen") {
       options->reopen = true;
+    } else if (argument == "--load-only") {
+      options->load_only = true;
+    } else if (argument == "--reopen-existing") {
+      options->reopen_existing = true;
     } else if (argument == "--query") {
       const std::string_view name = next();
       if (name.empty()) {
@@ -133,47 +140,91 @@ bool ParseOptions(int argc, char** argv, Options* options) {
   return !options->database_path.empty();
 }
 
-bool PrepareDatabasePath(const Options& options, std::string* error) {
-  const std::filesystem::path database_path(options.database_path + ".db");
-  const std::filesystem::path log_path = options.database_path + ".log";
-  const std::filesystem::path checkpoint_path =
-      options.database_path + ".last_checkpoint";
-  const std::filesystem::path metadata_path = log_path.string() + ".meta";
+struct DatabaseFilesState {
+  std::filesystem::path database_path;
+  std::filesystem::path log_path;
+  std::filesystem::path checkpoint_path;
+  std::filesystem::path metadata_path;
+  bool database_exists{false};
+  bool log_exists{false};
+  bool checkpoint_exists{false};
+  bool metadata_exists{false};
+  bool has_segment{false};
+  uint64_t highest_segment{0};
+
+  [[nodiscard]] bool AnyExists() const noexcept {
+    return database_exists || log_exists || checkpoint_exists ||
+           metadata_exists || has_segment;
+  }
+};
+
+bool InspectDatabaseFiles(std::string_view base_path, DatabaseFilesState* state,
+                          std::string* error) {
+  const std::string base(base_path);
+  state->database_path = base + ".db";
+  state->log_path = base + ".log";
+  state->checkpoint_path = base + ".last_checkpoint";
+  state->metadata_path = state->log_path.string() + ".meta";
   std::error_code ec;
-  const bool database_exists = std::filesystem::exists(database_path, ec);
+  state->database_exists = std::filesystem::exists(state->database_path, ec);
   if (ec) {
     *error = "cannot inspect database path: " + ec.message();
     return false;
   }
-  const bool log_exists = std::filesystem::exists(log_path, ec);
+  state->log_exists = std::filesystem::exists(state->log_path, ec);
   if (ec) {
     *error = "cannot inspect WAL path: " + ec.message();
     return false;
   }
-  const bool checkpoint_exists = std::filesystem::exists(checkpoint_path, ec);
+  state->checkpoint_exists =
+      std::filesystem::exists(state->checkpoint_path, ec);
   if (ec) {
     *error = "cannot inspect checkpoint path: " + ec.message();
     return false;
   }
-  const bool metadata_exists = std::filesystem::exists(metadata_path, ec);
+  state->metadata_exists = std::filesystem::exists(state->metadata_path, ec);
   if (ec) {
     *error = "cannot inspect WAL metadata path: " + ec.message();
     return false;
   }
-  if (!options.force &&
-      (database_exists || log_exists || metadata_exists || checkpoint_exists)) {
+  const std::filesystem::path base_fs(base);
+  const std::filesystem::path dir = base_fs.has_parent_path()
+                                        ? base_fs.parent_path()
+                                        : std::filesystem::path(".");
+  const bool dir_exists = std::filesystem::exists(dir, ec);
+  if (ec) {
+    *error = "cannot inspect database directory: " + ec.message();
+    return false;
+  }
+  if (dir_exists) {
+    const tinylamb::StatusOr<uint64_t> highest =
+        tinylamb::Logger::FindHighestSegment(state->log_path,
+                                             &state->has_segment);
+    if (!highest.HasValue()) {
+      *error =
+          "cannot inspect WAL segments: " + highest.GetStatus().GetMessage();
+      return false;
+    }
+    state->highest_segment = state->has_segment ? highest.Value() : 0;
+  }
+  return true;
+}
+
+bool PrepareDatabasePath(const Options& options, std::string* error) {
+  DatabaseFilesState state;
+  if (!InspectDatabaseFiles(options.database_path, &state, error)) {
+    return false;
+  }
+  if (!options.force && state.AnyExists()) {
     *error = "database path already exists; pass --force to replace it";
     return false;
   }
-
-  bool has_segment = false;
-  const tinylamb::StatusOr<uint64_t> highest =
-      tinylamb::Logger::FindHighestSegment(log_path, &has_segment);
-  if (!highest.HasValue()) {
-    *error = "cannot inspect WAL segments: " + highest.GetStatus().GetMessage();
-    return false;
-  }
-  const uint64_t last_segment = has_segment ? highest.Value() : 0;
+  std::error_code ec;
+  const std::filesystem::path& database_path = state.database_path;
+  const std::filesystem::path& log_path = state.log_path;
+  const std::filesystem::path& checkpoint_path = state.checkpoint_path;
+  const std::filesystem::path& metadata_path = state.metadata_path;
+  const uint64_t last_segment = state.highest_segment;
   for (uint64_t index = 0; index <= last_segment; ++index) {
     const std::filesystem::path segment =
         tinylamb::Logger::SegmentPath(log_path, index);
@@ -245,9 +296,9 @@ bool PrepareDatabasePath(const Options& options, std::string* error) {
 }
 
 int Usage(std::ostream& out) {
-  out << "usage: tinylamb_tpcds_benchmark <new-database-path> [--scale N] "
+  out << "usage: tinylamb_tpcds_benchmark <database-path> [--scale N] "
          "[--runs N] [--batch-rows N] [--query qNN] [--numeric] [--reopen] "
-         "[--plan] [--audit] [--force]\n";
+         "[--load-only | --reopen-existing] [--plan] [--audit] [--force]\n";
   return 2;
 }
 
@@ -577,6 +628,14 @@ int main(int argc, char** argv) {
   if (!ParseOptions(argc, argv, &options)) {
     return Usage(std::cerr);
   }
+  if (options.load_only && options.reopen_existing) {
+    std::cerr << "--load-only and --reopen-existing are mutually exclusive\n";
+    return 2;
+  }
+  if (options.reopen_existing && options.force) {
+    std::cerr << "--reopen-existing cannot be combined with --force\n";
+    return 2;
+  }
 
   std::cout << "benchmark=tinylamb_tpcds_subset\n"
             << "scale=" << options.scale << '\n'
@@ -587,82 +646,120 @@ int main(int argc, char** argv) {
   if (options.reopen) {
     std::cout << "reopen=1\n";
   }
+  if (options.load_only) {
+    std::cout << "load_only=1\n";
+  }
+  if (options.reopen_existing) {
+    std::cout << "reopen_existing=1\n";
+  }
 
   std::string error;
-  if (!PrepareDatabasePath(options, &error)) {
+  if (options.reopen_existing) {
+    DatabaseFilesState state;
+    if (!InspectDatabaseFiles(options.database_path, &state, &error)) {
+      std::cerr << error << '\n';
+      return 1;
+    }
+    if (!state.AnyExists()) {
+      std::cerr << "database path does not exist for --reopen-existing: "
+                << options.database_path << '\n';
+      return 1;
+    }
+  } else if (!PrepareDatabasePath(options, &error)) {
     std::cerr << error << '\n';
     return 1;
   }
+  const Clock::time_point open_begin = Clock::now();
   tinylamb::StatusOr<std::unique_ptr<tinylamb::Database>> database =
       tinylamb::Database::Create(options.database_path);
   if (!database.HasValue()) {
-    std::cerr << "cannot create database: " << database.GetStatus() << '\n';
+    std::cerr << (options.reopen_existing ? "cannot reopen database: "
+                                          : "cannot create database: ")
+              << database.GetStatus() << '\n';
     return 1;
   }
   tinylamb::Database* db = database.Value().get();
 
-  const Clock::time_point load_begin = Clock::now();
-  const std::vector<std::string_view> base_ddl = tinylamb::tpcds::Ddl();
-  if (options.numeric) {
-    for (const std::string& ddl : tinylamb::tpcds::NumericDdl()) {
-      if (!RunDdl(*db, ddl, &error)) {
-        std::cerr << "DDL failed: " << error << '\n';
-        return 1;
-      }
-    }
+  if (options.reopen_existing) {
+    const double reopen_seconds =
+        std::chrono::duration<double>(Clock::now() - open_begin).count();
+    std::cout << "reopen_seconds=" << reopen_seconds << '\n';
   } else {
-    for (const std::string_view ddl : base_ddl) {
-      if (!RunDdl(*db, ddl, &error)) {
-        std::cerr << "DDL failed: " << error << '\n';
-        return 1;
+    const Clock::time_point load_begin = Clock::now();
+    const std::vector<std::string_view> base_ddl = tinylamb::tpcds::Ddl();
+    if (options.numeric) {
+      for (const std::string& ddl : tinylamb::tpcds::NumericDdl()) {
+        if (!RunDdl(*db, ddl, &error)) {
+          std::cerr << "DDL failed: " << error << '\n';
+          return 1;
+        }
+      }
+    } else {
+      for (const std::string_view ddl : base_ddl) {
+        if (!RunDdl(*db, ddl, &error)) {
+          std::cerr << "DDL failed: " << error << '\n';
+          return 1;
+        }
       }
     }
-  }
-  {
-    // Release each table's generated rows immediately after loading so
-    // high-scale runs (--scale 10/30) do not keep GiBs of fixture vectors
-    // resident during ANALYZE and query execution.
-    tinylamb::tpcds::GeneratedData data =
-        tinylamb::tpcds::Generate(options.scale);
-    for (const std::string_view ddl : base_ddl) {
-      static constexpr std::string_view kCreate = "CREATE TABLE ";
-      const size_t begin = ddl.find(kCreate) + kCreate.size();
-      const size_t end = ddl.find(' ', begin);
-      const std::string_view table = ddl.substr(begin, end - begin);
-      std::vector<tinylamb::Row>* rows =
-          tinylamb::tpcds::MutableRowsOf(data, table);
-      if (rows == nullptr) {
-        std::cerr << "load failed: unknown fixture table " << table << '\n';
-        return 1;
+    size_t total_loaded_rows = 0;
+    {
+      // Release each table's generated rows immediately after loading so
+      // high-scale runs (--scale 10/30) do not keep GiBs of fixture vectors
+      // resident during ANALYZE and query execution.
+      tinylamb::tpcds::GeneratedData data =
+          tinylamb::tpcds::Generate(options.scale);
+      for (const std::string_view ddl : base_ddl) {
+        static constexpr std::string_view kCreate = "CREATE TABLE ";
+        const size_t begin = ddl.find(kCreate) + kCreate.size();
+        const size_t end = ddl.find(' ', begin);
+        const std::string_view table = ddl.substr(begin, end - begin);
+        std::vector<tinylamb::Row>* rows =
+            tinylamb::tpcds::MutableRowsOf(data, table);
+        if (rows == nullptr) {
+          std::cerr << "load failed: unknown fixture table " << table << '\n';
+          return 1;
+        }
+        if (!LoadTable(*db, options, table, *rows, &error)) {
+          std::cerr << "load failed: " << error << '\n';
+          return 1;
+        }
+        total_loaded_rows += rows->size();
+        std::vector<tinylamb::Row>().swap(*rows);
       }
-      if (!LoadTable(*db, options, table, *rows, &error)) {
-        std::cerr << "load failed: " << error << '\n';
-        return 1;
-      }
-      std::vector<tinylamb::Row>().swap(*rows);
     }
-  }
-  if (!AnalyzeAllTables(*db, &error)) {
-    std::cerr << error << '\n';
-    return 1;
-  }
-  const double load_seconds =
-      std::chrono::duration<double>(Clock::now() - load_begin).count();
-  std::cout << "load_seconds=" << load_seconds << '\n';
-
-  if (options.reopen) {
-    const Clock::time_point reopen_begin = Clock::now();
-    db = nullptr;
-    database.Value().reset();
-    database = tinylamb::Database::Create(options.database_path);
-    if (!database.HasValue()) {
-      std::cerr << "cannot reopen database: " << database.GetStatus() << '\n';
+    if (!AnalyzeAllTables(*db, &error)) {
+      std::cerr << error << '\n';
       return 1;
     }
-    db = database.Value().get();
-    const double reopen_seconds =
-        std::chrono::duration<double>(Clock::now() - reopen_begin).count();
-    std::cout << "reopen_seconds=" << reopen_seconds << '\n';
+    const double load_seconds =
+        std::chrono::duration<double>(Clock::now() - load_begin).count();
+    std::cout << "load_seconds=" << load_seconds << '\n';
+
+    if (options.load_only) {
+      db = nullptr;
+      database.Value().reset();
+      std::cout << "TPCDS_LOAD_SUMMARY database=" << options.database_path
+                << " scale=" << options.scale << " numeric=" << options.numeric
+                << " rows=" << total_loaded_rows
+                << " load_seconds=" << load_seconds << '\n';
+      return 0;
+    }
+
+    if (options.reopen) {
+      const Clock::time_point reopen_begin = Clock::now();
+      db = nullptr;
+      database.Value().reset();
+      database = tinylamb::Database::Create(options.database_path);
+      if (!database.HasValue()) {
+        std::cerr << "cannot reopen database: " << database.GetStatus() << '\n';
+        return 1;
+      }
+      db = database.Value().get();
+      const double reopen_seconds =
+          std::chrono::duration<double>(Clock::now() - reopen_begin).count();
+      std::cout << "reopen_seconds=" << reopen_seconds << '\n';
+    }
   }
 
   double total_ms = 0;

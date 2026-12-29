@@ -89,7 +89,9 @@ TEST_F(RelationalRegressionTest, CorrelatedDisjunctKeysKeepResidualAndNulls) {
       std::vector<Row>({Row({Value(1), Value(2)}), Row({Value(2), Value(1)}),
                         Row({Value(3), Value(0)}), Row({Value(), Value(0)})}));
   const auto profile = ExplainAnalyze(*rs_, sql);
-  EXPECT_NE(profile.find("SCALAR_SUBQUERY(...)"), std::string::npos) << profile;
+  // FROM-less UNION ALL now lowers via kDummyScan so the correlated scalar
+  // subquery decorrelates cleanly into the pipeline without SCALAR_SUBQUERY.
+  EXPECT_EQ(profile.find("SCALAR_SUBQUERY(...)"), std::string::npos) << profile;
   EXPECT_NE(profile.find("Pipeline:"), std::string::npos) << profile;
   EXPECT_EQ(RelationalRun(
                 *rs_,
@@ -114,7 +116,9 @@ TEST_F(RelationalRegressionTest, CorrelatedStringDisjunctUsesIndexedAggregate) {
                 {Row({Value("A"), Value(1)}), Row({Value("a"), Value(2)}),
                  Row({Value("missing"), Value(0)}), Row({Value(), Value(0)})}));
   const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  EXPECT_NE(profile.find("SCALAR_SUBQUERY(...)"), std::string::npos) << profile;
+  // FROM-less UNION ALL now lowers via kDummyScan so the correlated scalar
+  // subquery decorrelates cleanly into the pipeline without SCALAR_SUBQUERY.
+  EXPECT_EQ(profile.find("SCALAR_SUBQUERY(...)"), std::string::npos) << profile;
   EXPECT_NE(profile.find("Pipeline:"), std::string::npos) << profile;
 }
 

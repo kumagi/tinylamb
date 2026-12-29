@@ -83,7 +83,8 @@ template <typename ColT>
 struct BasicFunctionalDep {
   std::vector<ColT> determinant;
   std::vector<ColT> dependent;
-  Collation collation{Collation::kNone};
+  Collation det_collation{Collation::kNone};
+  Collation dep_collation{Collation::kNone};
 };
 
 // Neumann-Moerkotte (2004) ordering equivalence & functional-dependency
@@ -176,13 +177,16 @@ class BasicOrderingEquivalenceSet {
         changed = false;
         for (const Dep& fd : fds_) {
           if (fd.determinant.empty()) continue;
-          const Collation fc = detail::CanonicalEqCollation(fd.collation);
+          const Collation det_c =
+              detail::CanonicalEqCollation(fd.det_collation);
+          const Collation dep_c =
+              detail::CanonicalEqCollation(fd.dep_collation);
           const bool lhs_ready = std::ranges::all_of(
               fd.determinant,
-              [&](const ColT& d) { return is_determined(d, fc); });
+              [&](const ColT& d) { return is_determined(d, det_c); });
           if (!lhs_ready) continue;
           for (const ColT& rhs : fd.dependent) {
-            if (mark_determined(rhs, fc)) {
+            if (mark_determined(rhs, dep_c)) {
               changed = true;
             }
           }
@@ -439,14 +443,17 @@ class OrderDfsa {
           if (fd.determinant.empty()) {
             continue;
           }
-          const Collation fc = detail::CanonicalEqCollation(fd.collation);
+          const Collation det_c =
+              detail::CanonicalEqCollation(fd.det_collation);
+          const Collation dep_c =
+              detail::CanonicalEqCollation(fd.dep_collation);
           if (!std::ranges::all_of(fd.determinant, [&](plan_ir::ColumnId d) {
-                return is_det(d, fc);
+                return is_det(d, det_c);
               })) {
             continue;
           }
           for (plan_ir::ColumnId dep : fd.dependent) {
-            if (mark_det(dep, fc)) {
+            if (mark_det(dep, dep_c)) {
               changed = true;
             }
           }

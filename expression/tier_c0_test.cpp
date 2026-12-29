@@ -3375,5 +3375,109 @@ TEST(TierC0Test, DI07OrderedDictRejectsNarrowIntAndRewindsArenaOnFallback) {
   }
 }
 
+TEST(TierC0Test, SwcScatterValidationEmptyBloomAndSkewParity) {
+  constexpr uint32_t kMaxFanout = SwcScatterDesc::kMaxFanout;
+  constexpr uint32_t kSlots = SwcScatterDesc::kLineSlots;
+  alignas(64) std::array<uint32_t, kMaxFanout * kSlots> swc_lines{};
+  std::array<uint32_t, kMaxFanout + 1U> counts{};
+  std::array<uint32_t, kMaxFanout> cursors{};
+  std::array<uint32_t, kMaxFanout> swc_counts{};
+
+  SwcScatterDesc bad{};
+  bad.counts = counts.data();
+  bad.cursors = cursors.data();
+  bad.swc_lines = swc_lines.data();
+  bad.swc_counts = swc_counts.data();
+  bad.fanout_bits = 0;
+  EXPECT_EQ(ScatterRowIndicesTierC0(bad), 0U);
+  bad.fanout_bits = 7;
+  EXPECT_EQ(ScatterRowIndicesTierC0(bad), 0U);
+  bad.fanout_bits = 6;
+  bad.bit_offset = 59;
+  EXPECT_EQ(ScatterRowIndicesTierC0(bad), 0U);
+  bad.bit_offset = UINT32_MAX;
+  EXPECT_EQ(ScatterRowIndicesTierC0(bad), 0U);
+
+  counts.fill(99U);
+  cursors.fill(99U);
+  swc_counts.fill(99U);
+  uint32_t rejected = 99U;
+  SwcScatterDesc empty{};
+  empty.counts = counts.data();
+  empty.cursors = cursors.data();
+  empty.swc_lines = swc_lines.data();
+  empty.swc_counts = swc_counts.data();
+  empty.out_rejected = &rejected;
+  empty.fanout_bits = 3;
+  empty.bit_offset = 61;
+
+  EXPECT_EQ(ScatterRowIndicesTierC0(empty), 0U);
+  EXPECT_EQ(rejected, 0U);
+  for (uint32_t b = 0; b <= 8U; ++b) EXPECT_EQ(counts[b], 0U);
+  for (uint32_t b = 0; b < 8U; ++b) {
+    EXPECT_EQ(cursors[b], 0U);
+    EXPECT_EQ(swc_counts[b], 0U);
+  }
+
+  constexpr uint32_t kN = 137U;
+  std::vector<uint64_t> hashes(kN);
+  std::vector<uint32_t> phys(kN);
+  std::vector<uint32_t> out(kN);
+  std::array<uint64_t, 8> bloom{};
+  for (uint32_t i = 0; i < kN; ++i) {
+    hashes[i] = HashUint64(i * 13ULL + 7ULL);
+    phys[i] = 1000U + i * 3U;
+    if (i % 3U == 0U) {
+      const uint64_t h = hashes[i];
+      bloom[(h >> 32U) & (bloom.size() - 1U)] |=
+          (uint64_t{1} << (h & 63U)) | (uint64_t{1} << ((h >> 6U) & 63U)) |
+          (uint64_t{1} << ((h >> 12U) & 63U));
+    }
+  }
+  SwcScatterDesc d{};
+  d.hashes = hashes.data();
+  d.phys_rows = phys.data();
+  d.bloom_words = bloom.data();
+  d.bloom_mask = bloom.size() - 1U;
+  d.counts = counts.data();
+  d.cursors = cursors.data();
+  d.scattered_out = out.data();
+  d.swc_lines = swc_lines.data();
+  d.swc_counts = swc_counts.data();
+  d.out_rejected = &rejected;
+  d.count = kN;
+  d.fanout_bits = 4;
+  d.bit_offset = 60;
+
+  const size_t kept = ScatterRowIndicesTierC0(d);
+
+  std::vector<std::vector<uint32_t>> expected(16);
+  uint32_t exp_rej = 0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const uint64_t h = hashes[i];
+    const uint64_t m = (uint64_t{1} << (h & 63U)) |
+                       (uint64_t{1} << ((h >> 6U) & 63U)) |
+                       (uint64_t{1} << ((h >> 12U) & 63U));
+    if ((bloom[(h >> 32U) & 7U] & m) != m) {
+      ++exp_rej;
+      continue;
+    }
+    expected[static_cast<uint32_t>(h >> 60U) & 15U].push_back(phys[i]);
+  }
+  EXPECT_EQ(kept + exp_rej, kN);
+  EXPECT_EQ(rejected, exp_rej);
+  EXPECT_EQ(counts[0], 0U);
+  for (uint32_t b = 0; b < 16U; ++b) {
+    const uint32_t lo = counts[b];
+    const uint32_t hi = counts[b + 1U];
+    EXPECT_EQ(cursors[b], hi);
+    EXPECT_EQ(swc_counts[b], 0U);
+    ASSERT_EQ(hi - lo, expected[b].size());
+    for (uint32_t j = 0; j < hi - lo; ++j) {
+      EXPECT_EQ(out[lo + j], expected[b][j]);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

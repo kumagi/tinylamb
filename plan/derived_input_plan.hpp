@@ -43,7 +43,7 @@ class DerivedInputPlan final : public PlanBase {
   const Schema& GetSchema() const override { return facts_.schema; }
   const TableStatistics& GetStats() const override { return facts_.stats; }
   size_t AccessRowCount() const override { return facts_.access_rows; }
-  size_t EmitRowCount() const override { return facts_.stats.Rows(); }
+  size_t EmitRowCount() const override { return facts_.stats.LiveRows(); }
   bool ContainsParameterSlots() const override { return facts_.parameters; }
   bool DependsOnClusteredOrder() const override {
     return DependsOnSnapshotProof() || facts_.snapshot;

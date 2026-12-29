@@ -4601,7 +4601,13 @@ ExecOr SqlEngine::ExecuteMerge(
     return kOk;
   };
 
-  int64_t modified = 0;
+  int64_t deleted_rows = 0;
+  int64_t non_delete_rows = 0;
+  const auto merge_result = [&] {
+    last_merge_deleted_rows_ = static_cast<uint64_t>(deleted_rows);
+    return TagResult(merge.DesugaredFromUpdate() ? "Update Rows" : "Merge Rows",
+                     deleted_rows + non_delete_rows);
+  };
   if (!need_pre_images) {
     DataChunk scratch;
     if (!pending_del.Empty()) {
@@ -4619,7 +4625,7 @@ ExecOr SqlEngine::ExecuteMerge(
               st != kOk) {
             return MergeOpError("MERGE DELETE", schema.Name(), st);
           }
-          ++modified;
+          ++deleted_rows;
         }
       }
       pending_del.Reset();
@@ -4646,7 +4652,7 @@ ExecOr SqlEngine::ExecuteMerge(
               !res) {
             return MergeOpError("MERGE UPDATE", schema.Name(), res.GetStatus());
           }
-          ++modified;
+          ++non_delete_rows;
         }
       }
       pending_upd.Reset();
@@ -4669,13 +4675,12 @@ ExecOr SqlEngine::ExecuteMerge(
           }
           RETURN_IF_FAIL(check_child_fks("MERGE INSERT", ins, true));
           RETURN_IF_FAIL(table->Insert(ctx.txn_, ins).GetStatus());
-          ++modified;
+          ++non_delete_rows;
         }
       }
       pending_ins.Reset();
     }
-    return TagResult(merge.DesugaredFromUpdate() ? "Update Rows" : "Merge Rows",
-                     modified);
+    return merge_result();
   }
 
   QueryMemoryGrant::LocalBatchCache fk_charge(
@@ -4899,7 +4904,7 @@ ExecOr SqlEngine::ExecuteMerge(
       if (Status st = table->Delete(ctx.txn_, pos); st != kOk) {
         return MergeOpError("MERGE DELETE", schema.Name(), st);
       }
-      ++modified;
+      ++deleted_rows;
     }
   }
   RETURN_IF_FAIL(seed_fks(false));
@@ -4929,7 +4934,7 @@ ExecOr SqlEngine::ExecuteMerge(
       if (auto res = table->Update(ctx.txn_, pos, upd); !res) {
         return MergeOpError("MERGE UPDATE", schema.Name(), res.GetStatus());
       }
-      ++modified;
+      ++non_delete_rows;
     }
     RETURN_IF_FAIL(seed_fks(true));
   }
@@ -4940,15 +4945,14 @@ ExecOr SqlEngine::ExecuteMerge(
     }
     RETURN_IF_FAIL(check_child_fks("MERGE INSERT", ins, true));
     RETURN_IF_FAIL(table->Insert(ctx.txn_, ins).GetStatus());
-    ++modified;
+    ++non_delete_rows;
     for (size_t c = 0; c < fk_checks.size(); ++c) {
       if (is_self(fk_checks[c].parent)) {
         RETURN_IF_FAIL(adjust_fk(c, ins, true));
       }
     }
   }
-  return TagResult(merge.DesugaredFromUpdate() ? "Update Rows" : "Merge Rows",
-                   modified);
+  return merge_result();
 }
 StatusOr<Expr> SqlEngine::DecorateDmlWhere(Txn& ctx, const Expr& expr) {
   if (!expr) {

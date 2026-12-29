@@ -12059,4 +12059,378 @@ TEST_F(OptimizerTest, Wave4JoinImpliedNotNullDistinctMergeAndJoinFactor) {
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST_F(OptimizerTest, OptimizeLogicalUsesValueContextForThreeValuedJoins) {
+  using LO = cascades::LogicalOperator;
+  using LE = cascades::LogicalExpression;
+  using BO = BinaryOperation;
+  using UO = UnaryOperation;
+
+  TransactionContext setup = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, left_tbl,
+      rs_->CreateTable(setup,
+                       Schema("TvlLeft", {Column("x", ValueType::kInt64)})));
+  ASSERT_SUCCESS(left_tbl.Insert(setup.txn_, Row({Value()})).GetStatus());
+  ASSERT_SUCCESS(
+      left_tbl.Insert(setup.txn_, Row({Value(int64_t{1})})).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, right_tbl,
+      rs_->CreateTable(
+          setup,
+          Schema("TvlRight", {Column("y", ValueType::kInt64),
+                              Column("nn", ValueType::kInt64,
+                                     Constraint(Constraint::kNotNull))})));
+  ASSERT_SUCCESS(
+      right_tbl.Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+          .GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  const auto make_scan = [](const std::string& alias) {
+    return normalize::MakeLogicalNode(
+        LE{.operation = LO::kScan, .table = alias}, {}, {alias});
+  };
+  const auto coalesce_eq = []() {
+    return BinaryExpressionExp(
+        FunctionCallExp("COALESCE", {ColumnValueExp(ColumnName("l", "x")),
+                                     ConstantValueExp(Value(int64_t{1}))}),
+        BO::kEquals, ConstantValueExp(Value(int64_t{2})));
+  };
+  const auto indf_eq = []() {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")),
+                               BO::kIsNotDistinctFrom,
+                               ConstantValueExp(Value(int64_t{2})));
+  };
+  const auto self_eq = []() {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")),
+                               BO::kEquals,
+                               ColumnValueExp(ColumnName("l", "x")));
+  };
+  const auto drain = [&](const Plan& plan, TransactionContext& ctx) {
+    Executor ex = plan->EmitExecutor(ctx);
+    std::vector<Row> out;
+    Row row;
+    while (ex->Next(&row, nullptr)) {
+      out.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(ex->GetStatus(), Status::kSuccess)
+        << ex->GetStatus().GetMessage();
+    return out;
+  };
+  const auto run_join = [&](LO op, JoinKind jk, bool mark_na, Expression pred,
+                            std::string* plan_text_out = nullptr) {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(make_scan("l"));
+    kids.push_back(make_scan("r"));
+    LE le{.operation = op,
+          .predicate = std::move(pred),
+          .join_type = static_cast<uint8_t>(jk),
+          .mark_null_aware = mark_na};
+    if (jk == JoinKind::kMark) {
+      le.mark_column = ColumnName("", "__mk");
+    }
+    LogicalQuery lq;
+    lq.tree.root =
+        normalize::MakeLogicalNode(std::move(le), std::move(kids), {"l", "r"});
+    lq.base_tables = {{"l", "TvlLeft"}, {"r", "TvlRight"}};
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    auto res = Optimizer::OptimizeLogical(std::move(lq), ctx);
+    EXPECT_TRUE(res.HasValue()) << res.GetStatus().GetMessage();
+    std::vector<Row> out;
+    if (res.HasValue()) {
+      if (plan_text_out != nullptr) {
+        *plan_text_out = PlanText(res.Value().plan);
+      }
+      out = drain(res.Value().plan, ctx);
+    }
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+    return out;
+  };
+
+  // For l.x = NULL, COALESCE(l.x, 1) = 2 and l.x IS NOT DISTINCT FROM 2 are
+  // FALSE (not UNKNOWN), so kNullAwareAnti keeps both rows.
+  std::string naa_coal_plan;
+  const std::vector<Row> naa_coal =
+      run_join(LO::kAntiJoin, JoinKind::kNullAwareAnti, false, coalesce_eq(),
+               &naa_coal_plan);
+  EXPECT_EQ(naa_coal.size(), 2U) << naa_coal_plan;
+
+  std::string naa_indf_plan;
+  const std::vector<Row> naa_indf =
+      run_join(LO::kAntiJoin, JoinKind::kNullAwareAnti, false, indf_eq(),
+               &naa_indf_plan);
+  EXPECT_EQ(naa_indf.size(), 2U) << naa_indf_plan;
+
+  // For l.x = NULL, l.x = l.x is UNKNOWN (not FALSE), so kNullAwareAnti MUST
+  // drop the NULL row (and also drops l.x = 1 because 1 = 1 is TRUE).
+  std::string naa_self_plan;
+  const std::vector<Row> naa_self =
+      run_join(LO::kAntiJoin, JoinKind::kNullAwareAnti, false, self_eq(),
+               &naa_self_plan);
+  EXPECT_EQ(naa_self.size(), 0U) << naa_self_plan;
+
+  // 3VL kMark keeps mark=0 (FALSE) for COALESCE(NULL, 1) = 2 and NULL for
+  // NULL = NULL.
+  const std::vector<Row> mk_coal =
+      run_join(LO::kJoin, JoinKind::kMark, true, coalesce_eq());
+  ASSERT_EQ(mk_coal.size(), 2U);
+  for (const Row& row : mk_coal) {
+    EXPECT_EQ(row[1], Value(int64_t{0}));
+  }
+
+  const std::vector<Row> mk_self =
+      run_join(LO::kJoin, JoinKind::kMark, true, self_eq());
+  ASSERT_EQ(mk_self.size(), 2U);
+  bool saw_null_mark = false;
+  bool saw_true_mark = false;
+  for (const Row& row : mk_self) {
+    if (row[0].IsNull()) {
+      saw_null_mark = row[1].IsNull();
+    } else if (row[0] == Value(int64_t{1})) {
+      saw_true_mark = row[1] == Value(int64_t{1});
+    }
+  }
+  EXPECT_TRUE(saw_null_mark);
+  EXPECT_TRUE(saw_true_mark);
+
+  // Aligning kid_nullable for kSingle / kMark suppresses NOT NULL folding on
+  // their right child inside SimplifyLogicalTreeExpressions.
+  for (const JoinKind jk : {JoinKind::kSingle, JoinKind::kMark}) {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(make_scan("l"));
+    auto rscan = make_scan("r");
+    rscan->scan_filter = UnaryExpressionExp(
+        ColumnValueExp(ColumnName("r", "nn")), UO::kIsNotNull);
+    kids.push_back(std::move(rscan));
+    LE le{.operation = LO::kJoin,
+          .predicate = BinaryExpressionExp(
+              ColumnValueExp(ColumnName("l", "x")), BO::kEquals,
+              ColumnValueExp(ColumnName("r", "y"))),
+          .join_type = static_cast<uint8_t>(jk),
+          .mark_null_aware = (jk == JoinKind::kMark)};
+    if (jk == JoinKind::kMark) {
+      le.mark_column = ColumnName("", "__mk");
+    }
+    LogicalQuery lq;
+    lq.tree.root =
+        normalize::MakeLogicalNode(std::move(le), std::move(kids), {"l", "r"});
+    lq.base_tables = {{"l", "TvlLeft"}, {"r", "TvlRight"}};
+    OptimizerOptions opts = OptimizerOptions::Default();
+    for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+      opts.disabled_rbo_passes.insert(name);
+    }
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx, opts));
+    const std::string ptxt = PlanText(res.plan);
+    EXPECT_NE(ptxt.find("IS NOT NULL"), std::string::npos) << ptxt;
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+}
+
+TEST_F(OptimizerTest, TopDownColumnPruningEndToEndSql) {
+  ExecSqlRows(
+      *rs_,
+      "CREATE TABLE cp_l (id INT64, k INT64, keep_v INT64, wide_unused INT64)");
+  ExecSqlRows(*rs_,
+              "CREATE TABLE cp_r (k INT64, r_unused INT64, r_keep INT64)");
+  ExecSqlRows(*rs_,
+              "INSERT INTO cp_l VALUES "
+              "(1, 10, 100, 999), (1, 10, 200, 888), (2, 20, 300, 777)");
+  ExecSqlRows(*rs_, "INSERT INTO cp_r VALUES (10, 555, 5), (20, 666, 6)");
+  ExecSqlRows(*rs_, "ANALYZE cp_l");
+  ExecSqlRows(*rs_, "ANALYZE cp_r");
+
+  auto exec_status = [&](const std::string& sql) {
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    SqlEngine engine(*rs_);
+    auto res = engine.Execute(ctx, sql);
+    Status st = res.GetStatus();
+    if (res.HasValue()) {
+      res.Value().ForEach([](const Row&) {});
+      st = res.Value().GetStatus();
+    }
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+    return st;
+  };
+
+  // Nested derived tables and derived table over join with ORDER BY prune
+  // unused columns all the way through the plan while returning exact rows.
+  const std::string nested_sql =
+      "SELECT id FROM ("
+      "  SELECT id, keep_v, wide_unused FROM ("
+      "    SELECT id, keep_v, wide_unused FROM cp_l ORDER BY keep_v LIMIT 10"
+      "  ) s1 ORDER BY id LIMIT 10"
+      ") s2 ORDER BY id";
+  const std::string nested_plan = ExecSqlExplain(*rs_, "EXPLAIN " + nested_sql);
+  const auto nested_rows = ExecSqlRows(*rs_, nested_sql);
+  EXPECT_EQ(nested_plan.find("wide_unused"), std::string::npos) << nested_plan;
+  ASSERT_EQ(nested_rows.size(), 3U);
+
+  const std::string join_sql =
+      "SELECT s.id FROM ("
+      "  SELECT l.id, l.wide_unused, r.r_unused, r.r_keep "
+      "  FROM cp_l l JOIN cp_r r ON l.k = r.k "
+      "  ORDER BY r.r_keep LIMIT 10"
+      ") s ORDER BY s.id";
+  const std::string join_plan = ExecSqlExplain(*rs_, "EXPLAIN " + join_sql);
+  const auto join_rows = ExecSqlRows(*rs_, join_sql);
+  EXPECT_EQ(join_plan.find("wide_unused"), std::string::npos) << join_plan;
+  EXPECT_EQ(join_plan.find("r_unused"), std::string::npos) << join_plan;
+  ASSERT_EQ(join_rows.size(), 3U);
+
+  // Unused safe window target is dropped; throwing 1/0 window is preserved.
+  const std::string win_sql =
+      "SELECT id FROM ("
+      "  SELECT id, ROW_NUMBER() OVER (ORDER BY wide_unused) AS rn FROM cp_l"
+      ") s WHERE id > 0 ORDER BY id";
+  const std::string win_plan = ExecSqlExplain(*rs_, "EXPLAIN " + win_sql);
+  const auto win_rows = ExecSqlRows(*rs_, win_sql);
+  EXPECT_EQ(win_plan.find("Window"), std::string::npos) << win_plan;
+  EXPECT_EQ(win_plan.find("wide_unused"), std::string::npos) << win_plan;
+  ASSERT_EQ(win_rows.size(), 3U);
+
+  EXPECT_NE(
+      exec_status("SELECT id FROM ("
+                  "  SELECT id, SUM(1 / 0) OVER (ORDER BY id) AS boom FROM cp_l"
+                  ") s"),
+      Status::kSuccess);
+
+  // Unused safe aggregate target MAX(wide_unused) is dropped while HAVING and
+  // throwing 1/0 projection/aggregate targets are preserved.
+  const std::string agg_sql =
+      "SELECT k, c FROM ("
+      "  SELECT k, COUNT(*) AS c, MAX(wide_unused) AS mw "
+      "  FROM cp_l GROUP BY k HAVING COUNT(*) >= 1"
+      ") s ORDER BY k";
+  const std::string agg_plan = ExecSqlExplain(*rs_, "EXPLAIN " + agg_sql);
+  const auto agg_rows = ExecSqlRows(*rs_, agg_sql);
+  EXPECT_EQ(agg_plan.find("wide_unused"), std::string::npos) << agg_plan;
+  ASSERT_EQ(agg_rows.size(), 2U);
+  EXPECT_EQ(agg_rows[0].values_[0].value.int_value, 10);
+  EXPECT_EQ(agg_rows[0].values_[1].value.int_value, 2);
+
+  // Ordered derived table bypasses AST-level normalizer flattening so Stage 1b
+  // sees the inner projection: `wide_unused` is dropped while `1 / 0` stays
+  // and raises at execution.
+  const std::string throw_proj_sql =
+      "SELECT id FROM ("
+      "  SELECT id, wide_unused, 1 / 0 AS b FROM cp_l ORDER BY id LIMIT 10"
+      ") s";
+  const std::string throw_proj_plan =
+      ExecSqlExplain(*rs_, "EXPLAIN " + throw_proj_sql);
+  EXPECT_EQ(throw_proj_plan.find("wide_unused"), std::string::npos)
+      << throw_proj_plan;
+  EXPECT_NE(exec_status(throw_proj_sql), Status::kSuccess);
+  EXPECT_NE(
+      exec_status("WITH u AS (SELECT id, wide_unused, 1 / 0 AS b FROM cp_l) "
+                  "SELECT u1.id FROM u u1 JOIN u u2 ON u1.id = u2.id"),
+      Status::kSuccess);
+  EXPECT_NE(
+      exec_status(
+          "SELECT k FROM (SELECT k, MIN(1 / 0) AS b FROM cp_l GROUP BY k) s"),
+      Status::kSuccess);
+
+  // COUNT(*) over wide derived table keeps at least 1 column and counts rows.
+  const auto cnt_rows = ExecSqlRows(
+      *rs_,
+      "SELECT COUNT(*) FROM (SELECT id, keep_v, wide_unused FROM cp_l) s");
+  ASSERT_EQ(cnt_rows.size(), 1U);
+  EXPECT_EQ(cnt_rows[0].values_[0].value.int_value, 3);
+
+  // DISTINCT preserves multiplicity of distinct (id, keep_v) pairs.
+  const auto dist_rows = ExecSqlRows(
+      *rs_, "SELECT id FROM (SELECT DISTINCT id, keep_v FROM cp_l) s");
+  EXPECT_EQ(dist_rows.size(), 3U);
+
+  // UNION ALL prunes unused column across both branches; UNION DISTINCT
+  // preserves distinctness on unused column; throwing UNION ALL still throws.
+  const std::string ua_sql =
+      "SELECT id FROM ("
+      "  SELECT id, wide_unused FROM cp_l "
+      "  UNION ALL "
+      "  SELECT k AS id, r_unused AS wide_unused FROM cp_r"
+      ") s ORDER BY id";
+  const std::string ua_plan = ExecSqlExplain(*rs_, "EXPLAIN " + ua_sql);
+  const auto ua_rows = ExecSqlRows(*rs_, ua_sql);
+  EXPECT_EQ(ua_plan.find("wide_unused"), std::string::npos) << ua_plan;
+  EXPECT_EQ(ua_plan.find("r_unused"), std::string::npos) << ua_plan;
+  EXPECT_NE(ua_plan.find("rbo:simplify_projections"), std::string::npos)
+      << ua_plan;
+  EXPECT_EQ(ua_rows.size(), 5U);
+
+  // Direct OptimizeLogical check for Projection -> Sort -> UnionAll (prunes
+  // aligned branch projections even when Sort blocks push-through-union).
+  {
+    using LE = cascades::LogicalExpression;
+    using LO = cascades::LogicalOperator;
+    auto b0 = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("id", ColumnValueExp(ColumnName("l", "id"))),
+               NamedExpression("wide_unused", ColumnValueExp(ColumnName(
+                                                  "l", "wide_unused")))}},
+        MakeScanNode("l"));
+    auto b1 = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("k", ColumnValueExp(ColumnName("r", "k"))),
+               NamedExpression("r_unused",
+                               ColumnValueExp(ColumnName("r", "r_unused")))}},
+        MakeScanNode("r"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> uk;
+    uk.push_back(std::move(b0));
+    uk.push_back(std::move(b1));
+    auto ua = normalize::MakeLogicalNode(LE{.operation = LO::kUnionAll},
+                                         std::move(uk), {"l", "r"});
+    auto srt = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kSort,
+           .target_list = {NamedExpression("", ColumnValueExp("id"))},
+           .sort_ascending = {true},
+           .sort_nulls_first = {std::nullopt}},
+        std::move(ua));
+    LogicalQuery lq;
+    lq.tree.root = normalize::MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {NamedExpression("id", ColumnValueExp("id"))}},
+        std::move(srt));
+    lq.base_tables = {{"l", "cp_l"}, {"r", "cp_r"}};
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const std::string ptxt = PlanText(res.plan);
+    EXPECT_EQ(ptxt.find("wide_unused"), std::string::npos) << ptxt;
+    EXPECT_EQ(ptxt.find("r_unused"), std::string::npos) << ptxt;
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+    EXPECT_EQ(rows.size(), 5U);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+
+  const auto ud_rows = ExecSqlRows(*rs_,
+                                   "SELECT id FROM ("
+                                   "  SELECT id, keep_v FROM cp_l "
+                                   "  UNION DISTINCT "
+                                   "  SELECT id, keep_v FROM cp_l"
+                                   ") s");
+  EXPECT_EQ(ud_rows.size(), 3U);
+
+  EXPECT_NE(exec_status("SELECT id FROM ("
+                        "  SELECT id, 1 AS x FROM cp_l "
+                        "  UNION ALL "
+                        "  SELECT k AS id, 1 / 0 AS x FROM cp_r"
+                        ") s"),
+            Status::kSuccess);
+
+  // Multi-ref CTE with ORDER BY drops unused column while returning exact rows.
+  const std::string cte_sql =
+      "WITH c AS (SELECT id, k, wide_unused FROM cp_l ORDER BY k LIMIT 10) "
+      "SELECT c1.id FROM c c1 JOIN c c2 ON c1.k = c2.k ORDER BY c1.id";
+  const std::string cte_plan = ExecSqlExplain(*rs_, "EXPLAIN " + cte_sql);
+  const auto cte_rows = ExecSqlRows(*rs_, cte_sql);
+  EXPECT_EQ(cte_plan.find("wide_unused"), std::string::npos) << cte_plan;
+  EXPECT_EQ(cte_rows.size(), 5U);
+
+  EXPECT_EQ(normalize::DefaultLogicalRboPassNames().size(), 17U);
+}
+
 }  // namespace tinylamb

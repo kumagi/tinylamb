@@ -325,10 +325,12 @@ struct GroupSizeDist {
   double var_k{0.0};
 };
 
-GroupSizeDist ComputeGroupSizeDist(size_t in_rows, size_t out_rows,
-                                   bool is_scalar,
+// `single_key_col` counts describe the `analyzed_rows` seen by ANALYZE, whereas
+// `live_rows` also reflects later DML; rescale so every size is in live rows.
+GroupSizeDist ComputeGroupSizeDist(size_t live_rows, size_t analyzed_rows,
+                                   size_t out_rows, bool is_scalar,
                                    const ColumnStats* single_key_col) {
-  const auto n = static_cast<double>(in_rows);
+  const auto n = static_cast<double>(live_rows);
   const auto g = static_cast<double>(std::max<size_t>(1, out_rows));
   if (is_scalar || out_rows <= 1) {
     return GroupSizeDist{.k_min = n, .k_avg = n, .k_max = n, .var_k = 0.0};
@@ -337,8 +339,12 @@ GroupSizeDist ComputeGroupSizeDist(size_t in_rows, size_t out_rows,
   double k_max = std::max(1.0, n - (g - 1.0));
   double var_k = k_avg * (1.0 - (1.0 / g));
   if (single_key_col != nullptr && !single_key_col->Unmeasured()) {
-    const double ds = single_key_col->DistScale();
-    if (single_key_col->NormsExactUpper() &&
+    const double scale =
+        analyzed_rows > 0 ? n / static_cast<double>(analyzed_rows) : 1.0;
+    const double ds = single_key_col->DistScale() * scale;
+    // Deletes cannot enlarge a group, so the analyzed maximum still bounds it;
+    // inserts can put any number of rows into one group.
+    if (live_rows <= analyzed_rows && single_key_col->NormsExactUpper() &&
         single_key_col->DegreeLinfNorm() > 0.0) {
       k_max = std::min(
           k_max, std::max(single_key_col->DegreeLinfNorm(),
@@ -358,7 +364,7 @@ GroupSizeDist ComputeGroupSizeDist(size_t in_rows, size_t out_rows,
       sq_sum += diff * diff;
     };
     if (single_key_col->NullCount() > 0) {
-      add_heavy(static_cast<double>(single_key_col->NullCount()));
+      add_heavy(static_cast<double>(single_key_col->NullCount()) * scale);
     }
     for (const ValueFrequency& vf : single_key_col->MostCommonValues()) {
       if (vf.count > 0 && !vf.truncated) {
@@ -576,7 +582,7 @@ std::optional<ColumnStats> TryDeriveAggregateStats(
   }
   const ValueType vt = out_col.Type();
   const AggregationType at = ae.GetType();
-  if (in_stats.Rows() == 0) {
+  if (in_stats.LiveRows() == 0) {
     if (!is_scalar || out_rows != 1) {
       return std::nullopt;
     }
@@ -590,16 +596,22 @@ std::optional<ColumnStats> TryDeriveAggregateStats(
 
   const bool is_count_star =
       at == AggregationType::kCount && !ae.Distinct() &&
-      (!ae.Child() || (ae.Child()->Type() == TypeTag::kConstantValue &&
-                       !ContainsParameterSlot(ae.Child()) &&
-                       !ae.Child()->AsConstantValue().GetValue().IsNull()));
+      (!ae.Child() ||
+       (ae.Child()->Type() == TypeTag::kColumnValue &&
+        ae.Child()->AsColumnValue().GetColumnName().name == "*") ||
+       (ae.Child()->Type() == TypeTag::kConstantValue &&
+        !ContainsParameterSlot(ae.Child()) &&
+        !ae.Child()->AsConstantValue().GetValue().IsNull()));
   if (is_count_star) {
     return plan_detail::MakeBoundedNormalStats(ValueType::kInt64, out_rows, 0,
                                                gsd.k_avg, gsd.var_k, gsd.k_min,
                                                gsd.k_max, out_rows);
   }
 
-  if (!ae.Child() || ae.Child()->Type() != TypeTag::kColumnValue) {
+  // An empty ANALYZE followed by inserts tells us group sizes but nothing
+  // about the distribution (including nullability) of any argument.
+  if (in_stats.Rows() == 0 || !ae.Child() ||
+      ae.Child()->Type() != TypeTag::kColumnValue) {
     return std::nullopt;
   }
   const int off = in_sc.Offset(ae.Child()->AsColumnValue().GetColumnName());
@@ -615,6 +627,9 @@ std::optional<ColumnStats> TryDeriveAggregateStats(
   const double arg_tot = arg_nn + static_cast<double>(arg_cs.NullCount());
   const double p_nn =
       arg_tot > 0.0 ? std::clamp(arg_nn / arg_tot, 0.0, 1.0) : 0.0;
+  // Non-null arguments in the live input, the unit `gsd` is expressed in.
+  const auto live_rows = static_cast<double>(in_stats.LiveRows());
+  const double live_arg_nn = live_rows == arg_tot ? arg_nn : live_rows * p_nn;
   const double k_nn_avg = gsd.k_avg * p_nn;
   const double var_k_nn =
       (is_scalar || out_rows <= 1)
@@ -627,16 +642,24 @@ std::optional<ColumnStats> TryDeriveAggregateStats(
                                   out_rows, 0, 8.0);
     }
     if (!ae.Distinct()) {
-      const double lo = is_scalar ? arg_nn : (p_nn >= 1.0 ? gsd.k_min : 0.0);
-      const double hi = is_scalar ? arg_nn : std::min(gsd.k_max, arg_nn);
-      const double mu = is_scalar ? arg_nn : k_nn_avg;
+      const double lo =
+          is_scalar ? live_arg_nn : (p_nn >= 1.0 ? gsd.k_min : 0.0);
+      const double hi =
+          is_scalar ? live_arg_nn : std::min(gsd.k_max, live_arg_nn);
+      const double mu = is_scalar ? live_arg_nn : k_nn_avg;
       return plan_detail::MakeBoundedNormalStats(
           ValueType::kInt64, out_rows, 0, mu, var_k_nn, lo, hi, out_rows);
     }
-    const auto d = static_cast<double>(arg_cs.Distinct());
+    auto d = static_cast<double>(arg_cs.Distinct());
     if (d <= 0.0) {
       return MakeSingleValueStats(ValueType::kInt64, Value(int64_t{0}),
                                   out_rows, 0, 8.0);
+    }
+    if (live_arg_nn < arg_nn) {
+      // Expected values that keep at least one of their arg_nn / d rows.
+      const double lost = 1.0 - (live_arg_nn / arg_nn);
+      d *= 1.0 - std::pow(lost, std::max(1.0, arg_nn / d));
+      d = std::max(1.0, std::nearbyint(std::min(d, live_arg_nn)));
     }
     if (is_scalar || out_rows == 1) {
       return MakeSingleValueStats(ValueType::kInt64, Value(ClampToInt64(d)),
@@ -646,7 +669,7 @@ std::optional<ColumnStats> TryDeriveAggregateStats(
     const double mu_d =
         d <= 1.0 ? (k_nn_avg > 0.0 ? 1.0 : 0.0)
                  : d * (-std::expm1(k_nn_avg * std::log1p(-1.0 / d)));
-    const double hi = std::min({d, gsd.k_max, arg_nn});
+    const double hi = std::min({d, gsd.k_max, live_arg_nn});
     const double lo = std::min(hi, p_nn >= 1.0 ? 1.0 : 0.0);
     const double miss = std::clamp(1.0 - (mu_d / d), 0.0, 1.0);
     const double var_d = (mu_d * miss) + (var_k_nn * miss * miss);
@@ -663,9 +686,11 @@ std::optional<ColumnStats> TryDeriveAggregateStats(
         out_rows - 1, ClampToSize(static_cast<double>(out_rows) * p_all_null));
   }
   const size_t nn_groups = out_rows - null_groups;
+  const double k_hi = std::max(1.0, std::min(gsd.k_max, live_arg_nn));
   const double k_eff =
-      nn_groups > 0 ? std::max(1.0, arg_nn / static_cast<double>(nn_groups))
-                    : 1.0;
+      nn_groups > 0
+          ? std::clamp(live_arg_nn / static_cast<double>(nn_groups), 1.0, k_hi)
+          : 1.0;
 
   if (at == AggregationType::kMin || at == AggregationType::kMax) {
     if (IsComposite(vt) || vt == ValueType::kNull || arg_cs.Type() != vt) {
@@ -732,7 +757,6 @@ std::optional<ColumnStats> TryDeriveAggregateStats(
         (is_scalar || out_rows == 1)
             ? 0.0
             : ((k_eff * mom->variance) + (var_k_nn * mom->mean * mom->mean));
-    const double k_hi = std::max(1.0, std::min(gsd.k_max, arg_nn));
     const double k_lo = (is_scalar || out_rows == 1) ? k_hi : 1.0;
     const double lo_s =
         std::min({k_lo * mom->min_value, k_hi * mom->min_value,
@@ -1095,9 +1119,11 @@ TableStatistics plan_detail::GroupedStats(
   std::vector<ColumnStats> cols;
   cols.reserve(output.ColumnCount());
   std::vector<int> out_to_src(output.ColumnCount(), -1);
+  const size_t live_rows = in_stats.LiveRows();
+  const bool empty_baseline = in_stats.Rows() == 0 && live_rows > 0;
   const bool single_key = keys.size() == 1;
   const ColumnStats* single_key_col = nullptr;
-  if (single_key && keys[0].expression &&
+  if (!empty_baseline && single_key && keys[0].expression &&
       keys[0].expression->Type() == TypeTag::kColumnValue) {
     const int off =
         in_sc.Offset(keys[0].expression->AsColumnValue().GetColumnName());
@@ -1106,11 +1132,11 @@ TableStatistics plan_detail::GroupedStats(
       single_key_col = &in_stats.Column(static_cast<size_t>(off));
     }
   }
-  const GroupSizeDist gsd = ComputeGroupSizeDist(in_stats.Rows(), out_rows,
-                                                 keys.empty(), single_key_col);
+  const GroupSizeDist gsd = ComputeGroupSizeDist(
+      live_rows, in_stats.Rows(), out_rows, keys.empty(), single_key_col);
   for (size_t i = 0; i < output.ColumnCount(); ++i) {
     const ValueType vt = output.GetColumn(i).Type();
-    if (i < keys.size() && out_rows > 0) {
+    if (i < keys.size() && out_rows > 0 && !empty_baseline) {
       const ColumnStats* child_col = nullptr;
       if (keys[i].expression &&
           keys[i].expression->Type() == TypeTag::kColumnValue) {
@@ -1212,8 +1238,12 @@ TableStatistics plan_detail::GroupedStats(
     cols.emplace_back(vt);
   }
   TableStatistics stats(output);
+  // Without a baseline, let Assign infer measurement solely from derived
+  // columns (COUNT(*) can still be estimated from the live cardinality).
   stats.Assign(out_rows, std::move(cols), /*layout_generation=*/0,
-               in_stats.IsMeasured() ? std::optional<bool>(true) : std::nullopt,
+               in_stats.IsMeasured() && !empty_baseline
+                   ? std::optional<bool>(true)
+                   : std::nullopt,
                /*row_sample=*/nullptr,
                RemapFunctionalDeps(in_stats.FunctionalDeps(), out_to_src));
   return stats;
@@ -1311,20 +1341,25 @@ Schema AggregationPlan::GenerateSchema() const {
           continue;
         }
       }
-      if (e.GetType() == AggregationType::kAnyValue && e.Child() &&
-          e.Child()->Type() == TypeTag::kColumnValue) {
-        const int src_off =
-            in.Offset(e.Child()->AsColumnValue().GetColumnName());
-        if (src_off >= 0 && std::cmp_less(src_off, in.ColumnCount())) {
-          // Preserve collation, signedness, bool, interval, and text-domain
-          // metadata (e.g. for FD-dropped GROUP BY columns wrapped in
-          // ANY_VALUE), while stripping source constraints, NOT NULL, DEFAULT,
-          // and access hints because a global ANY_VALUE over an empty input
-          // produces NULL.
-          cols.push_back(in.GetColumn(static_cast<size_t>(src_off))
-                             .Projected(ColumnName("", a.name)));
-          continue;
+      if (e.Child() && (e.GetType() == AggregationType::kAnyValue ||
+                        e.GetType() == AggregationType::kMin ||
+                        e.GetType() == AggregationType::kMax)) {
+        // These aggregates select an input value. Preserve its domain, not
+        // source constraints (an empty scalar aggregate produces NULL).
+        if (e.Child()->Type() == TypeTag::kColumnValue) {
+          const int src_off =
+              in.Offset(e.Child()->AsColumnValue().GetColumnName());
+          if (src_off >= 0 && std::cmp_less(src_off, in.ColumnCount())) {
+            cols.push_back(in.GetColumn(static_cast<size_t>(src_off))
+                               .Projected(ColumnName("", a.name)));
+            continue;
+          }
         }
+        Column col(a.name, ExprValueType(e.Child(), in, ValueType::kInt64));
+        col.SetCollation(
+            static_cast<uint8_t>(CollationOfExpression(e.Child(), in)));
+        cols.push_back(std::move(col));
+        continue;
       }
       if (e.GetType() == AggregationType::kAvg && e.Child() &&
           ExprValueType(e.Child(), in, ValueType::kNull) ==

@@ -18,10 +18,12 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "executor/detail/cost_model.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "plan/cascades.hpp"
 #include "plan/output_statistics.hpp"
 #include "plan/product_plan.hpp"
 #include "table/stats/lp_bound.hpp"
@@ -33,7 +35,12 @@
 namespace tinylamb {
 namespace {
 
-constexpr double kMinFreeJoinCostRatio = 0.90;
+// Tighten with the distinct-key trie bound whenever the bag-semantics LpBound
+// does not already beat the synthetic binary estimate comfortably, while
+// keeping the final pre-gate loose so Cascades decides the winner after
+// DF/Parachute/RPT/IndexJoin adjustments.
+constexpr double kTrieTightenCostRatio = 0.90;
+constexpr double kMaxFreeJoinSanityRatio = 2.0;
 constexpr size_t kMaxFreeJoinAtoms = stats::kMaxLpQueryRels;
 constexpr size_t kMaxFreeJoinVars = stats::kMaxLpQueryVars;
 
@@ -44,13 +51,98 @@ struct DecomposedEq {
   size_t r_col{0};
 };
 
+struct BinaryStep {
+  double inter_rows{0.0};
+  double build_rows{0.0};
+  double probe_rows{0.0};
+  double build_row_bytes{64.0};
+  double probe_row_bytes{64.0};
+  double inter_row_bytes{64.0};
+};
+
+double RowBytesOf(const Plan& plan, const cascades::RuleContext* rule_ctx,
+                  size_t floor_bytes = 64) noexcept {
+  if (!plan) {
+    return static_cast<double>(floor_bytes);
+  }
+  const Schema& sc = plan->GetSchema();
+  const TableStatistics& st = plan->GetStats();
+  if (rule_ctx != nullptr &&
+      !(st.IsMeasured() && st.Columns() >= sc.ColumnCount())) {
+    return static_cast<double>(
+        cascades::EffectiveEstimatedRowBytes(*rule_ctx, sc, floor_bytes));
+  }
+  return static_cast<double>(
+      plan_detail::EstimatePlanRowBytes(sc, &st, floor_bytes));
+}
+
+double ResolveFreeJoinMemoryBudgetBytes(
+    double operator_memory_budget_bytes,
+    const cascades::RuleContext* rule_ctx) noexcept {
+  if (operator_memory_budget_bytes > 0.0 &&
+      !std::isnan(operator_memory_budget_bytes)) {
+    return operator_memory_budget_bytes;
+  }
+  const size_t ops =
+      rule_ctx != nullptr ? rule_ctx->concurrent_blocking_ops : 1;
+  const size_t def_mem = cascades::DefaultPlannerOperatorMemoryBudgetBytes(ops);
+  const size_t bb =
+      rule_ctx != nullptr
+          ? cascades::EffectiveOperatorMemoryBudgetBytes(*rule_ctx, def_mem)
+          : def_mem;
+  const bool has_explicit_ctx_mem =
+      rule_ctx != nullptr && rule_ctx->operator_memory_budget_bytes > 0;
+  const size_t gl =
+      has_explicit_ctx_mem ? 0 : QueryMemoryBudget::Global().Limit();
+  return static_cast<double>(gl > 0 ? std::min(bb, gl / 4) : bb);
+}
+
+double WidthScale(double row_bytes) {
+  return std::sqrt(std::max(1.0, row_bytes / 128.0));
+}
+
+// Mirrors `EstimateHashJoinSpillCost` + hybrid overhead in
+// `plan/implementation_rules.cpp` (build spill via `EstimateMemorySpillCost` +
+// proportional probe spill + `build_rows * 0.05` hybrid overhead).
+double EstimateBinaryStepSpill(double build_rows, double build_row_bytes,
+                               double probe_rows, double probe_row_bytes,
+                               double mem_bytes, double spill_byte_factor) {
+  constexpr double kPen = 1e18;
+  if (!(mem_bytes > 0.0) || !std::isfinite(mem_bytes) || !(build_rows > 0.0) ||
+      !std::isfinite(build_rows)) {
+    return 0.0;
+  }
+  const double build_bytes = build_rows * build_row_bytes;
+  if (!std::isfinite(build_bytes)) {
+    return kPen;
+  }
+  if (build_bytes <= mem_bytes) {
+    return 0.0;
+  }
+  cascades::MemoryBudget mb;
+  mb.max_memory_bytes = mem_bytes;
+  mb.row_size_bytes = build_row_bytes;
+  double spill = cascades::EstimateMemorySpillCost(
+                     cascades::OperatorCostKind::kSort, build_rows, mb) +
+                 (build_rows * 0.05);
+  if (std::isfinite(probe_rows) && probe_rows > 0.0) {
+    const double fan = std::clamp(mem_bytes / 65536.0, 2.0, 32.0);
+    const double passes = std::log(build_bytes / mem_bytes) / std::log(fan);
+    const double spill_frac =
+        std::clamp((build_bytes - mem_bytes) / build_bytes, 0.0, 1.0);
+    spill += probe_rows * probe_row_bytes * spill_frac * (1.0 + passes) *
+             spill_byte_factor;
+  }
+  return std::isfinite(spill) ? spill : kPen;
+}
+
 struct DecomposedState {
   std::vector<Plan> atom_plans;
   std::vector<std::optional<size_t>> atom_groups;
   std::vector<FreeJoinOutputRef> output_map;
   std::vector<DecomposedEq> eqs;
   std::vector<Expression> residuals;
-  std::vector<std::pair<double, double>> binary_steps;  // (inter_rows, build)
+  std::vector<BinaryStep> binary_steps;
 };
 
 std::optional<size_t> LookupAtomGroup(
@@ -181,6 +273,7 @@ bool HypergraphIsConnected(const std::vector<std::vector<size_t>>& atom_vars) {
 bool TryDecomposeSubtree(
     const Plan& node,
     std::span<const std::pair<const PlanBase*, size_t>> atom_groups,
+    const cascades::RuleContext* rule_ctx,
     std::vector<FreeJoinOutputRef>* out_map, DecomposedState* st) {
   if (!node) {
     return false;
@@ -196,17 +289,33 @@ bool TryDecomposeSubtree(
     }
     double child_sum_rows = 0.0;
     double child_max_rows = 0.0;
+    double child_sum_bytes = 0.0;
+    double child_max_atom_bytes = 64.0;
     for (const FreeJoinAtom& a : fj.Atoms()) {
       st->atom_plans.push_back(a.input);
       st->atom_groups.push_back(a.source_group);
       const double ar =
           a.input ? static_cast<double>(a.input->EmitRowCount()) : 0.0;
+      const double ab = RowBytesOf(a.input, rule_ctx);
       child_sum_rows += ar;
-      child_max_rows = std::max(child_max_rows, ar);
+      child_sum_bytes += ar * ab;
+      if (ar > child_max_rows) {
+        child_max_rows = ar;
+        child_max_atom_bytes = ab;
+      }
     }
-    st->binary_steps.emplace_back(
-        static_cast<double>(fj.EmitRowCount()),
-        std::max(0.0, child_sum_rows - child_max_rows));
+    const double build_r = std::max(0.0, child_sum_rows - child_max_rows);
+    const double build_bytes = std::max(
+        0.0, child_sum_bytes - (child_max_rows * child_max_atom_bytes));
+    st->binary_steps.push_back(BinaryStep{
+        .inter_rows = static_cast<double>(fj.EmitRowCount()),
+        .build_rows = build_r,
+        .probe_rows = child_max_rows,
+        .build_row_bytes =
+            build_r > 0.0 ? std::max(64.0, build_bytes / build_r) : 64.0,
+        .probe_row_bytes = child_max_atom_bytes,
+        .inter_row_bytes = RowBytesOf(node, rule_ctx),
+    });
     // Re-emit existing variable equalities as pairwise links between atoms.
     std::vector<std::optional<std::pair<size_t, int>>> first_var(fj.NumVars());
     for (size_t ai = 0; ai < fj.Atoms().size(); ++ai) {
@@ -249,8 +358,8 @@ bool TryDecomposeSubtree(
       }
       std::vector<FreeJoinOutputRef> lmap;
       std::vector<FreeJoinOutputRef> rmap;
-      if (!TryDecomposeSubtree(p.Left(), atom_groups, &lmap, st) ||
-          !TryDecomposeSubtree(p.Right(), atom_groups, &rmap, st)) {
+      if (!TryDecomposeSubtree(p.Left(), atom_groups, rule_ctx, &lmap, st) ||
+          !TryDecomposeSubtree(p.Right(), atom_groups, rule_ctx, &rmap, st)) {
         return false;
       }
       const Schema& lschema = p.Left()->GetSchema();
@@ -269,8 +378,17 @@ bool TryDecomposeSubtree(
       AppendConjuncts(p.ResidualNote(), &st->residuals);
       const double lrows = static_cast<double>(p.Left()->EmitRowCount());
       const double rrows = static_cast<double>(p.Right()->EmitRowCount());
-      st->binary_steps.emplace_back(static_cast<double>(p.EmitRowCount()),
-                                    std::min(lrows, rrows));
+      const double lbytes = RowBytesOf(p.Left(), rule_ctx);
+      const double rbytes = RowBytesOf(p.Right(), rule_ctx);
+      const bool bl = p.BuildLeft();
+      st->binary_steps.push_back(BinaryStep{
+          .inter_rows = static_cast<double>(p.EmitRowCount()),
+          .build_rows = bl ? lrows : rrows,
+          .probe_rows = bl ? rrows : lrows,
+          .build_row_bytes = bl ? lbytes : rbytes,
+          .probe_row_bytes = bl ? rbytes : lbytes,
+          .inter_row_bytes = RowBytesOf(node, rule_ctx),
+      });
       out_map->insert(out_map->end(), lmap.begin(), lmap.end());
       out_map->insert(out_map->end(), rmap.begin(), rmap.end());
       return true;
@@ -889,15 +1007,16 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     std::optional<double> cached_distinct_trie_ub,
     std::optional<double>* computed_distinct_trie_ub,
     double operator_memory_budget_bytes,
-    std::span<const std::pair<const PlanBase*, size_t>> atom_groups) {
+    std::span<const std::pair<const PlanBase*, size_t>> atom_groups,
+    const cascades::RuleContext* rule_ctx) {
   if (!left || !right || ExprIsUnsafeForFreeJoin(root_predicate)) {
     return std::nullopt;
   }
   DecomposedState st;
   std::vector<FreeJoinOutputRef> lmap;
   std::vector<FreeJoinOutputRef> rmap;
-  if (!TryDecomposeSubtree(left, atom_groups, &lmap, &st) ||
-      !TryDecomposeSubtree(right, atom_groups, &rmap, &st)) {
+  if (!TryDecomposeSubtree(left, atom_groups, rule_ctx, &lmap, &st) ||
+      !TryDecomposeSubtree(right, atom_groups, rule_ctx, &rmap, &st)) {
     return std::nullopt;
   }
   const size_t m = st.atom_plans.size();
@@ -954,8 +1073,19 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   }
   const double lrows_root = static_cast<double>(left->EmitRowCount());
   const double rrows_root = static_cast<double>(right->EmitRowCount());
-  st.binary_steps.emplace_back(std::max(0.0, root_estimated_rows),
-                               std::min(lrows_root, rrows_root));
+  const double lbytes_root = RowBytesOf(left, rule_ctx);
+  const double rbytes_root = RowBytesOf(right, rule_ctx);
+  const double lraw_root = RowBytesOf(left, rule_ctx, 0);
+  const double rraw_root = RowBytesOf(right, rule_ctx, 0);
+  const bool root_bl = (lrows_root * lbytes_root) <= (rrows_root * rbytes_root);
+  st.binary_steps.push_back(BinaryStep{
+      .inter_rows = std::max(0.0, root_estimated_rows),
+      .build_rows = root_bl ? lrows_root : rrows_root,
+      .probe_rows = root_bl ? rrows_root : lrows_root,
+      .build_row_bytes = root_bl ? lbytes_root : rbytes_root,
+      .probe_row_bytes = root_bl ? rbytes_root : lbytes_root,
+      .inter_row_bytes = std::max(64.0, lraw_root + rraw_root - 16.0),
+  });
 
   // Build equivalence classes over `(atom_idx, col_idx)`.
   struct AtomCol {
@@ -1187,6 +1317,15 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   double fj_build_rows = 0.0;
   double fj_build_bw_extra = 0.0;
   double fj_resident_bytes = 0.0;
+  double sum_atom_bytes = 0.0;
+  double sum_atom_build_weighted = 0.0;
+  double min_raw_rb1 = std::numeric_limits<double>::infinity();
+  double min_raw_rb2 = std::numeric_limits<double>::infinity();
+  double min_atom_rows1 = std::numeric_limits<double>::infinity();
+  double min_atom_rows2 = std::numeric_limits<double>::infinity();
+  double min_atom_bytes = std::numeric_limits<double>::infinity();
+  double min_atom_bytes_rows = 0.0;
+  double min_atom_bytes_rb = 64.0;
   for (size_t a = 0; a < m; ++a) {
     FreeJoinAtom fa;
     fa.input = st.atom_plans[a];
@@ -1225,9 +1364,29 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
       }
       effective_levels += static_cast<double>(grouped_levels - 1) * sub_frac;
     }
-    const double row_bytes = static_cast<double>(
-        plan_detail::EstimatePlanRowBytes(sc, &fa.input->GetStats(), 64));
-    const double wscale = std::sqrt(std::max(1.0, row_bytes / 128.0));
+    const double row_bytes = RowBytesOf(fa.input, rule_ctx);
+    const double raw_row_bytes = RowBytesOf(fa.input, rule_ctx, 0);
+    const double wscale = WidthScale(row_bytes);
+    const double atom_bytes = atom_rows * row_bytes;
+    sum_atom_bytes += atom_bytes;
+    sum_atom_build_weighted += atom_rows * wscale;
+    if (raw_row_bytes < min_raw_rb1) {
+      min_raw_rb2 = min_raw_rb1;
+      min_raw_rb1 = raw_row_bytes;
+    } else if (raw_row_bytes < min_raw_rb2) {
+      min_raw_rb2 = raw_row_bytes;
+    }
+    if (atom_rows < min_atom_rows1) {
+      min_atom_rows2 = min_atom_rows1;
+      min_atom_rows1 = atom_rows;
+    } else if (atom_rows < min_atom_rows2) {
+      min_atom_rows2 = atom_rows;
+    }
+    if (atom_rows > 0.0 && atom_bytes < min_atom_bytes) {
+      min_atom_bytes = atom_bytes;
+      min_atom_bytes_rows = atom_rows;
+      min_atom_bytes_rb = row_bytes;
+    }
     fj_build_rows += atom_rows * effective_levels;
     fj_build_bw_extra += atom_rows * effective_levels * (wscale - 1.0);
     // Resident footprint: materialized tuple storage + row pointer index +
@@ -1239,17 +1398,72 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   }
 
   const auto& w = cost_model::kDefaultWeights;
-  double bin_cost = 0.0;
-  for (const auto& [inter_rows, build_rows] : st.binary_steps) {
-    bin_cost += inter_rows * w.hash_probe_row + build_rows * w.hash_build_row;
+  const double mem_budget =
+      ResolveFreeJoinMemoryBudgetBytes(operator_memory_budget_bytes, rule_ctx);
+  double bin_cpu_serial = 0.0;
+  double bin_spill_io = 0.0;
+  for (const BinaryStep& step : st.binary_steps) {
+    const double build_work =
+        step.build_rows * w.hash_build_row * WidthScale(step.build_row_bytes);
+    const double probe_work =
+        step.probe_rows * w.hash_probe_row * WidthScale(step.probe_row_bytes);
+    const double in_sum = step.build_rows + step.probe_rows;
+    const double emit_excess =
+        (std::isfinite(step.inter_rows) && step.inter_rows > in_sum)
+            ? (step.inter_rows - in_sum)
+            : 0.0;
+    bin_cpu_serial += build_work + probe_work + (emit_excess * w.seq_row_scan);
+    bin_spill_io += EstimateBinaryStepSpill(
+        step.build_rows, step.build_row_bytes, step.probe_rows,
+        step.probe_row_bytes, mem_budget, w.spill_byte_factor);
   }
   const double skew_pair_ub =
       EstimateSkewedBinaryUpperBound(st.atom_plans, atom_vars, atom_first_cols);
   const double eff_bin_inter =
       std::max(skew_pair_ub, external_binary_inter_ub.value_or(0.0));
   if (eff_bin_inter > 0.0) {
-    bin_cost = std::max(bin_cost, eff_bin_inter * w.hash_probe_row +
-                                      sum_atom_rows * w.hash_build_row);
+    const double min_pair_rb =
+        (std::isfinite(min_raw_rb1) && std::isfinite(min_raw_rb2))
+            ? std::max(64.0, min_raw_rb1 + min_raw_rb2 - 16.0)
+            : 64.0;
+    const double min_pair_in =
+        (std::isfinite(min_atom_rows1) && std::isfinite(min_atom_rows2))
+            ? (min_atom_rows1 + min_atom_rows2)
+            : 0.0;
+    const double emit_excess =
+        (std::isfinite(eff_bin_inter) && eff_bin_inter > min_pair_in)
+            ? (eff_bin_inter - min_pair_in)
+            : 0.0;
+    bin_cpu_serial =
+        std::max(bin_cpu_serial,
+                 (eff_bin_inter * w.hash_probe_row * WidthScale(min_pair_rb)) +
+                     (sum_atom_build_weighted * w.hash_build_row) +
+                     (emit_excess * w.seq_row_scan));
+    if (std::isfinite(min_atom_bytes) && min_atom_bytes_rows > 0.0) {
+      const auto max_eff_spill = [&](double other_r, double other_rb) {
+        if (!(other_r > 0.0) || !std::isfinite(other_r)) {
+          return;
+        }
+        const double other_bytes = other_r * other_rb;
+        const double inter_bytes = eff_bin_inter * min_pair_rb;
+        const bool build_inter =
+            std::isfinite(inter_bytes) && inter_bytes <= other_bytes;
+        const double eff_br = build_inter ? eff_bin_inter : other_r;
+        const double eff_brb = build_inter ? min_pair_rb : other_rb;
+        const double eff_pr = build_inter ? other_r : eff_bin_inter;
+        const double eff_prb = build_inter ? other_rb : min_pair_rb;
+        bin_spill_io =
+            std::max(bin_spill_io,
+                     EstimateBinaryStepSpill(eff_br, eff_brb, eff_pr, eff_prb,
+                                             mem_budget, w.spill_byte_factor));
+      };
+      max_eff_spill(min_atom_bytes_rows, min_atom_bytes_rb);
+      if (lrows_root * lbytes_root <= rrows_root * rbytes_root) {
+        max_eff_spill(lrows_root, lbytes_root);
+      } else {
+        max_eff_spill(rrows_root, rbytes_root);
+      }
+    }
   }
   // `OocFreeJoinSource::BuildResidentTries` (`ooc_free_join_sink.cpp`) builds
   // hash tries serially, whereas root-range probe pull scales in parallel by
@@ -1259,45 +1473,42 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   const double bin_dfac = std::isfinite(binary_dop_factor)
                               ? std::clamp(binary_dop_factor, 1e-6, 1.0)
                               : 1.0;
-  bin_cost *= bin_dfac;
+  const double bin_cost = (bin_cpu_serial * bin_dfac) + bin_spill_io;
 
-  const bool exceeds_grant = operator_memory_budget_bytes > 0.0 &&
-                             std::isfinite(operator_memory_budget_bytes) &&
-                             (!std::isfinite(fj_resident_bytes) ||
-                              fj_resident_bytes > operator_memory_budget_bytes);
+  const bool exceeds_grant =
+      mem_budget > 0.0 && std::isfinite(mem_budget) &&
+      (!std::isfinite(fj_resident_bytes) || fj_resident_bytes > mem_budget);
   double fj_spill_io = 0.0;
   if (exceeds_grant) {
-    if (!std::isfinite(fj_resident_bytes)) {
-      fj_spill_io = 1e18;
-    } else {
-      const double spilled_bytes =
-          std::max(0.0, fj_resident_bytes - operator_memory_budget_bytes);
-      const double fan =
-          std::clamp(operator_memory_budget_bytes / 65536.0, 2.0, 32.0);
-      const double passes =
-          std::log(fj_resident_bytes / operator_memory_budget_bytes) /
-          std::log(fan);
-      fj_spill_io = spilled_bytes * (1.0 + passes) * w.spill_byte_factor;
-      if (!std::isfinite(fj_spill_io)) {
-        fj_spill_io = 1e18;
-      }
-    }
+    cascades::MemoryBudget fj_mb;
+    fj_mb.max_memory_bytes = mem_budget;
+    fj_mb.row_size_bytes = fj_resident_bytes;
+    fj_spill_io = cascades::EstimateMemorySpillCost(
+        cascades::OperatorCostKind::kSort, 1.0, fj_mb);
   }
   const double fj_probe_dfac = exceeds_grant ? 1.0 : bin_dfac;
+  const double fj_probe_row_bytes =
+      sum_atom_rows > 0.0 ? std::max(64.0, sum_atom_bytes / sum_atom_rows)
+                          : 64.0;
+  const double fj_probe_wscale = WidthScale(fj_probe_row_bytes);
   const auto compute_fj_costs = [&](double probe_rows) {
-    const double cpu = (fj_build_rows * w.hash_build_row) +
-                       (probe_rows * w.hash_probe_row * fj_probe_dfac);
+    const double cpu =
+        (fj_build_rows * w.hash_build_row) +
+        (probe_rows * w.hash_probe_row * fj_probe_wscale * fj_probe_dfac);
     const double mem_bw = fj_build_bw_extra * w.hash_build_row;
     // Fallback chain loses WCOJ intersection and executes a serial binary
-    // hash-join chain over spilled atoms.
+    // hash-join chain over spilled atoms (paying both atom spill and the
+    // serial chain's own CPU and spill costs).
     const double fallback_cpu =
-        exceeds_grant ? std::max(cpu, bin_cost / bin_dfac) : cpu;
+        exceeds_grant ? std::max(cpu, bin_cpu_serial) : cpu;
+    const double total_spill =
+        exceeds_grant ? (fj_spill_io + bin_spill_io) : fj_spill_io;
     return std::tuple<double, double, double, double>{
-        fallback_cpu + mem_bw + fj_spill_io, fallback_cpu, mem_bw, fj_spill_io};
+        fallback_cpu + mem_bw + total_spill, fallback_cpu, mem_bw, total_spill};
   };
 
   auto [fj_cost, fj_cpu, fj_mem_bw, fj_spill] = compute_fj_costs(*full_lp_ub);
-  if (!exceeds_grant && !(fj_cost < bin_cost * kMinFreeJoinCostRatio)) {
+  if (!exceeds_grant && !(fj_cost < bin_cost * kTrieTightenCostRatio)) {
     std::optional<double> trie_ub;
     if (has_cached_distinct_trie_ub) {
       trie_ub = cached_distinct_trie_ub;
@@ -1314,7 +1525,8 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
           compute_fj_costs(std::min(*full_lp_ub, *trie_ub));
     }
   }
-  if (!(fj_cost < bin_cost * kMinFreeJoinCostRatio)) {
+  if (exceeds_grant ? !(fj_cost < bin_cost)
+                    : !(fj_cost < bin_cost * kMaxFreeJoinSanityRatio)) {
     return std::nullopt;
   }
 

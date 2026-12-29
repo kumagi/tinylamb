@@ -20,6 +20,7 @@
 #include "executor/executor_base.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "table/table_statistics.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -104,6 +105,65 @@ TEST_F(MergeTest, UpdatesMatchedAndInsertsUnmatchedSourceRows) {
   EXPECT_EQ((TargetRows()),
             (std::vector<std::string>{"1:\"new1\"", "2:\"new2\"", "3:\"old3\"",
                                       "4:\"new4\""}));
+}
+
+TEST_F(MergeTest, UnusedDeleteClauseDoesNotCollapseLiveRows) {
+  database_->SetAutoAnalyzeEnabled(false);
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE dest (id INT64)");
+  RunSql(engine_.get(), context_.get(), "ANALYZE dest");
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  auto writer = database_->BeginContext();
+  const auto affected =
+      RunSql(engine_.get(), &writer,
+             "MERGE INTO dest USING (SELECT n FROM UNNEST(GENERATE_ARRAY(1, "
+             "1000)) AS n) s "
+             "ON dest.id = s.n WHEN MATCHED THEN DELETE "
+             "WHEN NOT MATCHED THEN INSERT (id) VALUES (s.n)");
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  ASSERT_EQ(affected.size(), 1U);
+  EXPECT_EQ(CellText(affected[0], 1), "1000");
+  auto reader = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        reader.GetStats("dest"));
+  EXPECT_EQ(stats->LiveRows(), 1000U);
+  EXPECT_EQ(stats->DeletedModificationCount(), 0U);
+  EXPECT_EQ(stats->OorModificationCount(), 1000U);
+}
+
+TEST_F(MergeTest, MixedActionsWithForeignKeyCountOnlyActualDeletes) {
+  database_->SetAutoAnalyzeEnabled(false);
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dest (id INT64 PRIMARY KEY)");
+  // Exercise the path that retains pre-images for reverse FK checks.
+  RunSql(
+      engine_.get(), context_.get(),
+      "CREATE TABLE child (fk INT64, FOREIGN KEY (fk) REFERENCES dest (id))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO dest SELECT n FROM UNNEST(GENERATE_ARRAY(1, 10)) AS n");
+  RunSql(engine_.get(), context_.get(), "ANALYZE dest");
+  ASSERT_SUCCESS(context_->PreCommit());
+  const auto drift = database_->TableCeFeedbackDriftEpoch("dest");
+
+  auto writer = database_->BeginContext();
+  const auto affected =
+      RunSql(engine_.get(), &writer,
+             "MERGE INTO dest USING (SELECT n FROM UNNEST(GENERATE_ARRAY(6, "
+             "20)) AS n) s "
+             "ON dest.id = s.n WHEN MATCHED THEN DELETE "
+             "WHEN NOT MATCHED THEN INSERT (id) VALUES (s.n)");
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  ASSERT_EQ(affected.size(), 1U);
+  EXPECT_EQ(CellText(affected[0], 1), "15");
+  EXPECT_EQ(database_->TableCeFeedbackDriftEpoch("dest"), drift);
+  auto reader = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        reader.GetStats("dest"));
+  EXPECT_EQ(stats->LiveRows(), 15U);
+  EXPECT_EQ(stats->DeletedModificationCount(), 5U);
+  EXPECT_EQ(stats->OorModificationCount(), 10U);
 }
 
 TEST_F(MergeTest, MatchedClausesEvaluateInDeclarationOrder) {

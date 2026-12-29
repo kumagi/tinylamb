@@ -635,17 +635,19 @@ CachedEnvByte g_prefer_vector_width_env{"TINYLAMB_JIT_PREFER_VECTOR_WIDTH",
 #ifdef TINYLAMB_HAS_LLVM
 // Lean middle-end pipelines for Tier A (M5/M11/A7-1):
 //  - `kTierAVecPipeline` (explicit-SIMD & grouped-agg kernels): links/inlines
-//    any `.bc` helpers, runs reassociate + unswitch + LICM + loop-deletion +
-//    sccp + correlated-propagation + constraint-elimination + dse + bdce +
-//    adce without LoopVectorize, SLPVectorize, or GVN LoadPRE (which hoists
-//    intentionally deferred cold-branch loads into preheaders and causes GPR
-//    spills).
+//    any `.bc` helpers, runs reassociate + unswitch + LICM + indvars +
+//    loop-deletion + sccp + correlated-propagation + constraint-elimination +
+//    metadata-guided loop-unroll (no peeling/runtime/partial heuristics) + dse
+//    + bdce + adce without LoopVectorize, SLPVectorize, or GVN LoadPRE (which
+//    hoists intentionally deferred cold-branch loads into preheaders and causes
+//    GPR spills).
 inline constexpr llvm::StringLiteral kTierAVecPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
     "loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm),"
-    "simplifycfg,loop(loop-deletion),"
+    "loop(indvars),simplifycfg,loop(loop-deletion),"
     "sccp,correlated-propagation,constraint-elimination,"
+    "loop-unroll<no-peeling;no-runtime;no-partial;no-upperbound;O0>,"
     "dse,bdce,adce,instcombine<no-verify-fixpoint>,simplifycfg)";
 inline constexpr llvm::StringLiteral kTierAScalarPipeline =
     "always-inline,function(sroa,early-cse<memssa>,"
@@ -961,6 +963,10 @@ char TierChar(JitCompileTier tier) noexcept {
   return 'B';
 }
 
+namespace {
+thread_local uint64_t g_pending_double_range_proven = 0;
+}  // namespace
+
 class JitStatsRegistry {
  public:
   static JitStatsRegistry& Global() {
@@ -1003,20 +1009,70 @@ class JitStatsRegistry {
     }
   }
 
+  void RecordLambSsa(const std::shared_ptr<const CompiledModuleHandle>& handle,
+                     const JitLambSsaStats& s) noexcept {
+    const uint64_t pending = std::exchange(g_pending_double_range_proven, 0);
+    if (!handle || !handle->StatsEntry()) return;
+    std::scoped_lock lk(mu_);
+    const auto& entry = handle->StatsEntry();
+    entry->has_lamb_ssa = true;
+    entry->lamb_ssa = s;
+    const bool is_scalar_builder =
+        entry->tag.starts_with("tinylamb_scalar_stage") ||
+        entry->tag.starts_with("tinylamb_reduce_stage") ||
+        entry->tag.starts_with("tinylamb_group_agg_fused");
+    if (entry->tier != JitCompileTier::kTierD && is_scalar_builder) {
+      entry->lamb_ssa.double_range_proven += pending;
+    }
+  }
+
+  void RecordMonomorphicProbeSpec(
+      const std::shared_ptr<const CompiledModuleHandle>& handle,
+      uint64_t count) noexcept {
+    if (!handle || !handle->StatsEntry() || count == 0) return;
+    std::scoped_lock lk(mu_);
+    const auto& entry = handle->StatsEntry();
+    if (entry->tier == JitCompileTier::kTierD) return;
+    entry->has_lamb_ssa = true;
+    entry->lamb_ssa.monomorphic_probe_spec += count;
+  }
+
+  void RecordSparseTouchedSoa(
+      const std::shared_ptr<const CompiledModuleHandle>& handle,
+      uint64_t count) noexcept {
+    if (!handle || !handle->StatsEntry() || count == 0) return;
+    std::scoped_lock lk(mu_);
+    const auto& entry = handle->StatsEntry();
+    if (entry->tier == JitCompileTier::kTierD) return;
+    entry->has_lamb_ssa = true;
+    entry->lamb_ssa.sparse_touched_soa += count;
+  }
+
   void Flush() noexcept {
     try {
-      vector<shared_ptr<JitKernelStatsEntry>> snapshot;
+      struct EntrySnapshot {
+        shared_ptr<JitKernelStatsEntry> entry;
+        bool has_lamb_ssa{false};
+        JitLambSsaStats lamb_ssa{};
+      };
+      vector<EntrySnapshot> snapshot;
       std::unordered_map<string, StageOptStats> opt_snapshot;
       {
         std::scoped_lock lk(mu_);
         if (entries_.empty()) return;
-        snapshot = entries_;
+        snapshot.reserve(entries_.size());
+        for (auto& e : entries_) {
+          snapshot.push_back(EntrySnapshot{
+              .entry = e,
+              .has_lamb_ssa = e->has_lamb_ssa,
+              .lamb_ssa = e->lamb_ssa,
+          });
+        }
         opt_snapshot = stage_opt_by_dir_;
       }
-      std::unordered_map<string, vector<shared_ptr<JitKernelStatsEntry>>>
-          by_dir;
-      for (auto& e : snapshot) {
-        by_dir[e->dump_dir].push_back(e);
+      std::unordered_map<string, vector<EntrySnapshot>> by_dir;
+      for (auto& s : snapshot) {
+        by_dir[s.entry->dump_dir].push_back(std::move(s));
       }
       const string fname =
           "jit_stats-" + std::to_string(platform::GetPid()) + ".json";
@@ -1027,7 +1083,8 @@ class JitStatsRegistry {
         json.reserve(64 + list.size() * 200);
         json.append("{\"schema\":1,\"kernels\":[");
         for (size_t i = 0; i < list.size(); ++i) {
-          const auto& e = *list[i];
+          const auto& snap = list[i];
+          const auto& e = *snap.entry;
           if (i > 0) json.push_back(',');
           const string seq_s = std::to_string(e.seq);
           const auto& cu = e.compile_us;
@@ -1059,7 +1116,28 @@ class JitStatsRegistry {
           json.append(std::to_string(cu.jitlink));
           json.append(",\"total\":");
           json.append(std::to_string(cu.total));
-          json.append("}}");
+          json.push_back('}');
+          if (snap.has_lamb_ssa) {
+            const auto& ls = snap.lamb_ssa;
+            json.append(",\"lamb_ssa\":{\"amac_loops_lowered\":");
+            json.append(std::to_string(ls.amac_loops_lowered));
+            json.append(",\"micro_buffers_inserted\":");
+            json.append(std::to_string(ls.micro_buffers_inserted));
+            json.append(",\"double_range_proven\":");
+            json.append(std::to_string(ls.double_range_proven));
+            json.append(",\"loop_unswitch\":");
+            json.append(std::to_string(ls.loop_unswitch));
+            json.append(",\"dead_regions_removed\":");
+            json.append(std::to_string(ls.dead_regions_removed));
+            json.append(",\"sparse_touched_soa\":");
+            json.append(std::to_string(ls.sparse_touched_soa));
+            json.append(",\"monomorphic_probe_spec\":");
+            json.append(std::to_string(ls.monomorphic_probe_spec));
+            json.append(",\"m13_licm_hoisted\":");
+            json.append(std::to_string(ls.m13_licm_hoisted));
+            json.push_back('}');
+          }
+          json.push_back('}');
         }
         const auto opt_it = opt_snapshot.find(dir);
         const StageOptStats so =
@@ -2412,7 +2490,37 @@ void AccumulateStageOptStats(StageOptStats& acc,
                              const StageOptStats& s) noexcept {
   JitStatsRegistry::AccumulateStageOpt(acc, s);
 }
+void RecordLambSsaStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    const JitLambSsaStats& s) noexcept {
+  JitStatsRegistry::Global().RecordLambSsa(handle, s);
+}
+void RecordMonomorphicProbeSpecStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    uint64_t count) noexcept {
+  JitStatsRegistry::Global().RecordMonomorphicProbeSpec(handle, count);
+}
+void RecordSparseTouchedSoaStats(
+    const std::shared_ptr<const CompiledModuleHandle>& handle,
+    uint64_t count) noexcept {
+  JitStatsRegistry::Global().RecordSparseTouchedSoa(handle, count);
+}
 #endif
+void RecordDoubleRangeProvenStats(JitCompileTier tier,
+                                  uint64_t count) noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  if (tier == JitCompileTier::kTierD || count == 0) return;
+  g_pending_double_range_proven += count;
+#else
+  (void)tier;
+  (void)count;
+#endif
+}
+void ResetPendingDoubleRangeProvenStats() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  g_pending_double_range_proven = 0;
+#endif
+}
 void FlushJitStatsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
   JitStatsRegistry::Global().Flush();
