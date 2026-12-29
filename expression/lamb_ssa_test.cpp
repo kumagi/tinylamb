@@ -4630,5 +4630,151 @@ TEST(LambSsaTest, FactTableValueFactAlwaysNullFolds) {
   EXPECT_EQ(ir.find("is_null"), std::string::npos) << ir;
 }
 
+TEST(LambSsaTest, SpecBitsEliminatesDeadBranchesAndEnforcesVariantCap) {
+  constexpr uint64_t kBit0 = uint64_t{1} << 0;
+  constexpr uint64_t kBit2 = uint64_t{1} << 2;
+  constexpr uint64_t kBit5 = uint64_t{1} << 5;
+  constexpr uint64_t kBit7 = uint64_t{1} << 7;
+  constexpr uint64_t kSpecMask = kBit0 | kBit2 | kBit5;
+
+  EXPECT_EQ(kMaxSpecVariants, 8U);
+  EXPECT_TRUE(
+      (SsaSpecBits{.mask = kSpecMask, .values = kBit2}).WithinVariantCap());
+  EXPECT_EQ((SsaSpecBits{.mask = kSpecMask}).VariantCount(), 8U);
+  EXPECT_FALSE((SsaSpecBits{.mask = 0x0FULL}).WithinVariantCap());
+  EXPECT_EQ((SsaSpecBits{.mask = 0x0FULL}).VariantCount(), 16U);
+
+  auto make_flag_prog = [](std::string name) {
+    LambSsaBuilder b(std::move(name), SsaType::I64(), "tl_spec");
+    const SsaValueId p_flags =
+        b.AddParam(SsaParam{.name = "flags", .type = SsaType::U64()});
+    const SsaValueId p_x =
+        b.AddParam(SsaParam{.name = "x", .type = SsaType::I64()});
+    const SsaValueId zero = b.ConstI(SsaType::U64(), 0);
+
+    const SsaValueId b0 = b.ICmp(
+        SsaCmpPred::kNe, b.And(p_flags, b.ConstI(SsaType::U64(), kBit0)), zero);
+    auto if0 = b.BeginIf("flag0", b0, std::array{SsaType::I64()});
+    const SsaValueId v0_t = b.Add(p_x, b.ConstI64(10));
+    b.BeginElse(if0, std::array{v0_t});
+    const SsaValueId v0_f = b.Add(p_x, b.ConstI64(1));
+    const auto r0 = b.EndIf(if0, std::array{v0_f});
+
+    const SsaValueId b2 = b.ICmp(
+        SsaCmpPred::kNe, b.And(p_flags, b.ConstI(SsaType::U64(), kBit2)), zero);
+    auto if2 = b.BeginIf("flag2", b2, std::array{SsaType::I64()});
+    const SsaValueId v2_t = b.Mul(r0[0], b.ConstI64(3));
+    b.BeginElse(if2, std::array{v2_t});
+    const auto r2 = b.EndIf(if2, std::array{r0[0]});
+
+    const SsaValueId b5 =
+        b.Trunc(b.LShr(p_flags, b.ConstI(SsaType::U64(), 5)), SsaType::Bool(1));
+    auto if5 = b.BeginIf("flag5", b5, std::array{SsaType::I64()});
+    const SsaValueId v5_t = b.Sub(r2[0], b.ConstI64(7));
+    b.BeginElse(if5, std::array{v5_t});
+    const auto r5 = b.EndIf(if5, std::array{r2[0]});
+
+    // Unspecialized bit 7 must stay dynamic.
+    const SsaValueId b7 = b.ICmp(
+        SsaCmpPred::kNe, b.And(p_flags, b.ConstI(SsaType::U64(), kBit7)), zero);
+    auto if7 = b.BeginIf("flag7", b7, std::array{SsaType::I64()});
+    const SsaValueId v7_t = b.Add(r5[0], b.ConstI64(100));
+    b.BeginElse(if7, std::array{v7_t});
+    const auto r7 = b.EndIf(if7, std::array{r5[0]});
+    b.Return(r7[0]);
+    return std::move(b).Finish();
+  };
+
+  // Cap enforcement: 4 bits (> kMaxSpecVariants=8) leaves program unchanged.
+  LambSsaProgram over_cap = make_flag_prog("spec_over_cap");
+  const size_t over_rewrites =
+      ApplySpecBits(over_cap, SsaSpecBits{.flags_param = 0,
+                                          .mask = kSpecMask | kBit7,
+                                          .values = kBit0});
+  EXPECT_EQ(over_rewrites, 0U);
+  EXPECT_TRUE(VerifyLambSsa(over_cap).ok());
+
+  // 3 bits (8 variants): eliminates all 3 specialized branches while keeping
+  // unspecialized bit 7.
+  LambSsaProgram spec_prog = make_flag_prog("spec_folded");
+  LambSsaOptOptions spec_opts;
+  spec_opts.spec_bits =
+      SsaSpecBits{.flags_param = 0, .mask = kSpecMask, .values = kBit0 | kBit5};
+  const auto st = OptimizeLambSsa(spec_prog, spec_opts);
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().spec_bits_folded, 3U);
+  EXPECT_GE(st.Value().dead_regions_removed, 3U);
+  const std::string spec_ir = ExplainLambSsa(spec_prog);
+  EXPECT_EQ(spec_ir.find("[flag0"), std::string::npos) << spec_ir;
+  EXPECT_EQ(spec_ir.find("[flag2"), std::string::npos) << spec_ir;
+  EXPECT_EQ(spec_ir.find("[flag5"), std::string::npos) << spec_ir;
+  EXPECT_NE(spec_ir.find("[flag7"), std::string::npos) << spec_ir;
+
+  // Also test partial-bit known-nonzero `(flags & (kBit0 | kBit7)) != 0`.
+  {
+    LambSsaBuilder pb("spec_partial", SsaType::Bool(1));
+    const SsaValueId pf =
+        pb.AddParam(SsaParam{.name = "flags", .type = SsaType::U64()});
+    const SsaValueId m = pb.And(pf, pb.ConstI(SsaType::U64(), kBit0 | kBit7));
+    const SsaValueId nz =
+        pb.ICmp(SsaCmpPred::kNe, m, pb.ConstI(SsaType::U64(), 0));
+    pb.Return(nz);
+    LambSsaProgram pp = std::move(pb).Finish();
+    EXPECT_EQ(
+        ApplySpecBits(
+            pp, SsaSpecBits{.flags_param = 0, .mask = kBit0, .values = kBit0}),
+        1U);
+    EXPECT_TRUE(VerifyLambSsa(pp).ok());
+    const std::string pir = ExplainLambSsa(pp);
+    EXPECT_EQ(pir.find("icmp"), std::string::npos) << pir;
+  }
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  using Fn = int64_t (*)(uint64_t, int64_t);
+  auto gen_mod =
+      CompileLambSsaModule(make_flag_prog("spec_gen"),
+                           jit_detail::JitCompileTier::kTierA, "spec_gen");
+  auto tier_d_mod = CompileLambSsaModule(make_flag_prog("spec_d"),
+                                         jit_detail::JitCompileTier::kTierD,
+                                         "spec_d", spec_opts);
+  ASSERT_TRUE(gen_mod.Valid() && tier_d_mod.Valid());
+  auto f_gen = reinterpret_cast<Fn>(gen_mod.Address("spec_gen"));
+  auto f_d = reinterpret_cast<Fn>(tier_d_mod.Address("spec_d"));
+  ASSERT_NE(f_gen, nullptr);
+  ASSERT_NE(f_d, nullptr);
+
+  // Verify parity across all 8 combinations of (kBit0, kBit2, kBit5) and both
+  // values of dynamic bit kBit7.
+  const std::array<uint64_t, 3> spec_bits{kBit0, kBit2, kBit5};
+  for (uint64_t combo = 0; combo < kMaxSpecVariants; ++combo) {
+    uint64_t vals = 0;
+    for (size_t i = 0; i < spec_bits.size(); ++i) {
+      if ((combo & (uint64_t{1} << i)) != 0U) vals |= spec_bits[i];
+    }
+    LambSsaOptOptions vopts;
+    vopts.spec_bits =
+        SsaSpecBits{.flags_param = 0, .mask = kSpecMask, .values = vals};
+    const std::string fn_name = "spec_v" + std::to_string(combo);
+    auto vmod = CompileLambSsaModule(make_flag_prog(fn_name),
+                                     jit_detail::JitCompileTier::kTierA,
+                                     fn_name, vopts);
+    ASSERT_TRUE(vmod.Valid());
+    auto f_v = reinterpret_cast<Fn>(vmod.Address(fn_name));
+    ASSERT_NE(f_v, nullptr);
+    for (const uint64_t extra : {uint64_t{0}, kBit7}) {
+      const uint64_t flags = vals | extra;
+      for (const int64_t x : {-5LL, 0LL, 17LL}) {
+        const int64_t want = f_gen(flags, x);
+        EXPECT_EQ(f_v(flags, x), want) << "combo=" << combo << " x=" << x;
+        EXPECT_EQ(f_d(flags, x), want) << "tierD combo=" << combo << " x=" << x;
+      }
+    }
+  }
+  // Tier D must ignore spec_bits and still return the true result for a
+  // different flag combination.
+  EXPECT_EQ(f_d(kBit2, 10), f_gen(kBit2, 10));
+}
+
 }  // namespace
 }  // namespace tinylamb

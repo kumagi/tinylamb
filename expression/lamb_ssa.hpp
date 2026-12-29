@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXPRESSION_LAMB_SSA_HPP
 #define TINYLAMB_EXPRESSION_LAMB_SSA_HPP
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -933,6 +934,45 @@ class LambSsaBuilder {
 // Structural, dominance, type, lane-width, and alias-domain verifier.
 [[nodiscard]] Status VerifyLambSsa(const LambSsaProgram& prog);
 
+// L28: declarative control-flag specialization bitmask. Maps a bounded subset
+// of bits (`mask`) of a designated scalar integer flags parameter/value to
+// constant values (`values`). Any `(flags & c)` / `(flags & c) != 0` / bit
+// shift-trunc whose outcome is determined by `mask` is replaced with
+// `kConstInt` before LatticeFold and Unswitch/DeadRegion (E22).
+inline constexpr size_t kMaxSpecBitCount = 3;
+inline constexpr size_t kMaxSpecVariants = size_t{1} << kMaxSpecBitCount;
+
+struct SsaSpecBits {
+  // Targets `flags_value` when != `kInvalidSsaValue`, otherwise targets any
+  // `kArg` instruction with `aux == flags_param`.
+  uint32_t flags_param{0};
+  SsaValueId flags_value{kInvalidSsaValue};
+  uint64_t mask{0};
+  uint64_t values{0};
+
+  [[nodiscard]] constexpr bool Active() const noexcept { return mask != 0; }
+  [[nodiscard]] constexpr uint64_t MaskedValues() const noexcept {
+    return values & mask;
+  }
+  [[nodiscard]] constexpr bool Matches(uint64_t flags) const noexcept {
+    return (flags & mask) == (values & mask);
+  }
+  [[nodiscard]] constexpr bool WithinVariantCap() const noexcept {
+    return static_cast<size_t>(std::popcount(mask)) <= kMaxSpecBitCount;
+  }
+  [[nodiscard]] constexpr size_t VariantCount() const noexcept {
+    const int bits = std::popcount(mask);
+    return bits >= 63 ? std::numeric_limits<size_t>::max()
+                      : (size_t{1} << bits);
+  }
+  bool operator==(const SsaSpecBits&) const noexcept = default;
+};
+
+// Substitutes control-flag tests determined by `spec` with `kConstInt` and
+// returns the number of instructions rewritten. Returns 0 when `!spec.Active()`
+// or `!spec.WithinVariantCap()` (M8 cap: fall back to the general kernel).
+size_t ApplySpecBits(LambSsaProgram& prog, const SsaSpecBits& spec);
+
 // Optimization options and telemetry for `OptimizeLambSsa`.
 struct LambSsaOptOptions {
   uint8_t target_vec_lanes_64{1};  // Host <W x i64> SIMD width (1/2/4/8).
@@ -945,11 +985,13 @@ struct LambSsaOptOptions {
   bool enable_error_sink{true};
   bool allow_stack_scratch{true};  // False on scalar_stage for G5 alloca=0.
   SsaWorkingSetDispatch working_set{};
+  SsaSpecBits spec_bits{};
 };
 
 struct LambSsaOptStats {
   size_t constants_folded{0};
   size_t const_cmp_folded{0};
+  size_t spec_bits_folded{0};
   size_t strength_reduced{0};
   size_t ovf_checks_elided{0};
   size_t gvn_eliminated{0};

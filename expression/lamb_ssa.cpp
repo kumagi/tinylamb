@@ -8693,11 +8693,165 @@ const char* OpName(SsaOp op) noexcept {
 
 }  // namespace
 
+size_t ApplySpecBits(LambSsaProgram& prog, const SsaSpecBits& spec) {
+  if (!spec.Active() || !spec.WithinVariantCap()) {
+    return 0;
+  }
+  if (spec.flags_value != kInvalidSsaValue &&
+      spec.flags_value >= prog.insts.size()) {
+    return 0;
+  }
+  const uint64_t masked_vals = spec.MaskedValues();
+
+  auto width_mask = [](SsaType ty) noexcept -> uint64_t {
+    const uint32_t bits = ty.ScalarBits();
+    return bits >= 64U ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1ULL);
+  };
+  auto is_scalar_flag_int = [](SsaType ty) noexcept -> bool {
+    return ty.lanes == 1U && ty.IsInt() && ty.ScalarBits() > 0U &&
+           ty.ScalarBits() <= 64U;
+  };
+  auto resolve_flags =
+      [&](auto&& self, SsaValueId v,
+          int depth) -> std::optional<std::pair<uint64_t, uint64_t>> {
+    if (depth > 4 || v >= prog.insts.size()) return std::nullopt;
+    const SsaInst& in = prog.insts[v];
+    if (!is_scalar_flag_int(in.type)) return std::nullopt;
+    const uint64_t wmask = width_mask(in.type);
+    const bool direct_match =
+        spec.flags_value != kInvalidSsaValue
+            ? (v == spec.flags_value)
+            : (in.op == SsaOp::kArg && in.aux == spec.flags_param);
+    if (direct_match) {
+      return std::pair<uint64_t, uint64_t>{spec.mask & wmask,
+                                           masked_vals & wmask};
+    }
+    if ((in.op == SsaOp::kZExt || in.op == SsaOp::kTrunc) &&
+        in.op_count == 1U) {
+      if (const auto src = self(self, prog.Operand(v, 0), depth + 1)) {
+        return std::pair<uint64_t, uint64_t>{src->first & wmask,
+                                             src->second & wmask};
+      }
+    }
+    return std::nullopt;
+  };
+  auto match_masked_flags = [&](SsaValueId v)
+      -> std::optional<std::tuple<uint64_t, uint64_t, uint64_t>> {
+    if (v >= prog.insts.size()) return std::nullopt;
+    const SsaInst& in = prog.insts[v];
+    if (in.op != SsaOp::kAnd || in.op_count != 2U ||
+        !is_scalar_flag_int(in.type)) {
+      return std::nullopt;
+    }
+    const SsaValueId a = prog.Operand(v, 0);
+    const SsaValueId b = prog.Operand(v, 1);
+    const uint64_t wmask = width_mask(in.type);
+    if (const auto fa = resolve_flags(resolve_flags, a, 0);
+        fa && prog.insts[b].op == SsaOp::kConstInt) {
+      return std::tuple<uint64_t, uint64_t, uint64_t>{
+          static_cast<uint64_t>(prog.insts[b].imm) & wmask, fa->first,
+          fa->second};
+    }
+    if (const auto fb = resolve_flags(resolve_flags, b, 0);
+        fb && prog.insts[a].op == SsaOp::kConstInt) {
+      return std::tuple<uint64_t, uint64_t, uint64_t>{
+          static_cast<uint64_t>(prog.insts[a].imm) & wmask, fb->first,
+          fb->second};
+    }
+    return std::nullopt;
+  };
+
+  size_t folded = 0;
+  for (SsaInstId id = 0; id < prog.insts.size(); ++id) {
+    SsaInst& inst = prog.insts[id];
+    if (inst.op == SsaOp::kAnd && inst.op_count == 2U &&
+        is_scalar_flag_int(inst.type)) {
+      if (const auto mf = match_masked_flags(id)) {
+        const auto [c, emask, evals] = *mf;
+        if ((c & ~emask) == 0ULL) {
+          inst.op = SsaOp::kConstInt;
+          inst.op_count = 0;
+          inst.imm = static_cast<int64_t>(c & evals);
+          ++folded;
+        }
+      }
+      continue;
+    }
+    if (inst.op == SsaOp::kTrunc && inst.op_count == 1U &&
+        inst.type == SsaType::Bool(1)) {
+      const SsaValueId src_id = prog.Operand(id, 0);
+      const SsaInst& src = prog.insts[src_id];
+      if (src.op == SsaOp::kLShr && src.op_count == 2U &&
+          is_scalar_flag_int(src.type)) {
+        const SsaValueId sh_id = prog.Operand(src_id, 1);
+        if (prog.insts[sh_id].op == SsaOp::kConstInt) {
+          const uint64_t sh = static_cast<uint64_t>(prog.insts[sh_id].imm);
+          if (sh < src.type.ScalarBits()) {
+            if (const auto rf =
+                    resolve_flags(resolve_flags, prog.Operand(src_id, 0), 0)) {
+              if (((rf->first >> sh) & 1ULL) != 0ULL) {
+                inst.op = SsaOp::kConstInt;
+                inst.op_count = 0;
+                inst.imm = static_cast<int64_t>((rf->second >> sh) & 1ULL);
+                ++folded;
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (inst.op == SsaOp::kICmp && inst.op_count == 2U &&
+        inst.type == SsaType::Bool(1) &&
+        (inst.cmp_pred == SsaCmpPred::kEq ||
+         inst.cmp_pred == SsaCmpPred::kNe)) {
+      const SsaValueId a = prog.Operand(id, 0);
+      const SsaValueId b = prog.Operand(id, 1);
+      auto try_fold_cmp = [&](SsaValueId lhs, SsaValueId rhs) -> bool {
+        if (prog.insts[rhs].op != SsaOp::kConstInt) return false;
+        const auto mf = match_masked_flags(lhs);
+        if (!mf) return false;
+        const auto [c, emask, evals] = *mf;
+        const uint64_t wmask = width_mask(prog.insts[lhs].type);
+        const uint64_t k = static_cast<uint64_t>(prog.insts[rhs].imm) & wmask;
+        bool known_eq = false;
+        bool known_val = false;
+        if ((c & ~emask) == 0ULL) {
+          known_eq = true;
+          known_val = ((c & evals) == k);
+        } else if (k == 0ULL && (c & emask & evals) != 0ULL) {
+          known_eq = true;
+          known_val = false;
+        } else if (k == c && (c & emask & ~evals) != 0ULL) {
+          known_eq = true;
+          known_val = false;
+        }
+        if (!known_eq) return false;
+        const bool out =
+            inst.cmp_pred == SsaCmpPred::kEq ? known_val : !known_val;
+        inst.op = SsaOp::kConstInt;
+        inst.op_count = 0;
+        inst.imm = out ? 1 : 0;
+        ++folded;
+        return true;
+      };
+      if (!try_fold_cmp(a, b)) {
+        (void)try_fold_cmp(b, a);
+      }
+    }
+  }
+  return folded;
+}
+
 StatusOr<LambSsaOptStats> OptimizeLambSsa(LambSsaProgram& prog,
                                           const LambSsaOptOptions& opts) {
   if (auto st = VerifyLambSsa(prog); !st.ok()) return st;
   LambSsaOptStats stats;
-  auto opt_one = [&](LambSsaProgram& p) {
+  auto opt_one = [&](LambSsaProgram& p, bool apply_spec) {
+    if (apply_spec && opts.enable_lattice_fold && opts.spec_bits.Active() &&
+        opts.spec_bits.WithinVariantCap()) {
+      stats.spec_bits_folded += ApplySpecBits(p, opts.spec_bits);
+    }
     if (opts.enable_lattice_fold) RunLatticeFoldPass(p, stats);
     if (opts.enable_gvn_dce) RunGvnDcePass(p, stats);
     if (opts.enable_licm) RunLicmPass(p, stats);
@@ -8710,8 +8864,8 @@ StatusOr<LambSsaOptStats> OptimizeLambSsa(LambSsaProgram& prog,
     if (opts.enable_error_sink) RunErrorSinkPass(p, stats);
     if (opts.enable_gvn_dce) RunGvnDcePass(p, stats);
   };
-  for (auto& helper : prog.helpers) opt_one(helper);
-  opt_one(prog);
+  for (auto& helper : prog.helpers) opt_one(helper, /*apply_spec=*/false);
+  opt_one(prog, /*apply_spec=*/true);
   if (auto st = VerifyLambSsa(prog); !st.ok()) return st;
   return stats;
 }

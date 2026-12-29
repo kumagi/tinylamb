@@ -2073,10 +2073,11 @@ std::shared_ptr<const jit_detail::CompiledModuleHandle> CompileLambSsaProgram(
   LambSsaProgram prog = input_prog;
   LambSsaOptOptions eff_opt = opt;
   if (tier == jit_detail::JitCompileTier::kTierD) {
-    // Keep diagnostic Tier D free of lattice/range folding (matching jit.cpp's
-    // skip of LowerLambScalarForExec on kTierD) so it remains an unoptimized
-    // reference oracle.
+    // Keep diagnostic Tier D free of lattice/range folding and control-flag
+    // specialization (matching jit.cpp's skip of LowerLambScalarForExec on
+    // kTierD) so it remains an unoptimized reference oracle.
     eff_opt.enable_lattice_fold = false;
+    eff_opt.spec_bits = {};
   }
   if (prog.fn_name.starts_with("tinylamb_scalar_stage") ||
       dump_tag.starts_with("tinylamb_scalar_stage")) {
