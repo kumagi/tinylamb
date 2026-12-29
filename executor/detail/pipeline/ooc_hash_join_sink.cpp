@@ -5967,16 +5967,19 @@ GraceBloom BeginGraceBloom(PipelineContext* ctx, const JoinCtx& jc,
   if (!spec.dynamic_filter || jc.any_null_safe ||
       !(spec.kind == JoinKind::kInner ||
         (spec.kind == JoinKind::kSemi && !spec.build_left)) ||
-      spec.left_cols.size() != 1 || spec.right_cols.size() != 1)
+      spec.left_cols.empty() || spec.left_cols.size() != spec.right_cols.size())
     return {};
-  const auto supported = [](const Schema& schema, size_t slot) {
-    return slot < schema.ColumnCount() &&
-           schema.GetColumn(slot).Type() == Vt::kInt64 &&
-           !schema.GetColumn(slot).IsUnsigned();
+  const auto cols_in_bounds = [](const Schema& schema, const Slots& cols) {
+    return std::ranges::all_of(
+        cols, [&](slot_t slot) { return slot < schema.ColumnCount(); });
   };
-  if (!supported(spec.left_schema, spec.left_cols[0]) ||
-      !supported(spec.right_schema, spec.right_cols[0]))
+  if (!cols_in_bounds(spec.left_schema, spec.left_cols) ||
+      !cols_in_bounds(spec.right_schema, spec.right_cols))
     return {};
+  // R19-1: Uses the canonical K14 partition hash shared by build and probe
+  // (`PartitionHashForRow` / `ComputeJoinTilePartitionHashes`), so all
+  // non-null-safe equi-joins where unmatched probe rows are dropped are sound
+  // (including composite, DATE, DOUBLE, unsigned INT64, and CI VARCHAR keys).
   // Bound every local copy by its worker share, including during merge.
   const size_t bytes = std::bit_floor(std::min<size_t>(budget / 64, 1U << 20));
   GraceBloom filter;

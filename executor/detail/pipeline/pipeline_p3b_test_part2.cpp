@@ -31632,5 +31632,343 @@ TEST(PipelineP3bTest, UngroupedRleDoubleBulkAggExactAndFallback) {
   }
 }
 
+TEST(PipelineP3bTest, UniversalK14GraceBloomPrunesAndPreservesSemantics) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] {
+    mb.SetTestAlwaysSpill(false);
+    mb.ResetForTest(0);
+  });
+  mb.ResetForTest(/*limit_bytes=*/size_t{128} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  mb.SetTestAlwaysSpill(true);
+
+  struct JoinRunResult {
+    std::vector<Row> rows;
+    std::string df_desc;
+    size_t df_probe_rows{0};
+    size_t df_rejected{0};
+  };
+
+  auto run_case = [&](OocHashJoinSpec spec, std::vector<TileView> build_tiles,
+                      std::vector<TileView> probe_tiles,
+                      size_t workers) -> JoinRunResult {
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_CRASH(QueryMemoryGrant, grant,
+                    coord.AcquireGrant(size_t{16} << 20, size_t{16} << 20, 50));
+    grant.EnableAutoGrow(false);
+    PipelineContext ctx(nullptr, std::move(grant), workers);
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    jc->planned_budget_bytes = size_t{4} << 20;
+    OocHashBuildSink build_sink(jc, "GraceBloomBuild");
+    EXPECT_EQ(build_sink.Init(&ctx, workers), Status::kSuccess);
+    for (size_t i = 0; i < build_tiles.size(); ++i) {
+      EXPECT_EQ(build_sink.ConsumeTile(&ctx, i % workers, build_tiles[i]),
+                Status::kSuccess);
+    }
+    EXPECT_EQ(build_sink.Combine(&ctx), Status::kSuccess);
+    ASSIGN_OR_CRASH(std::shared_ptr<PipelineSource>, build_done,
+                    build_sink.Finalize(&ctx));
+    (void)build_done;
+
+    auto probe_src = std::make_shared<TileVectorSource>(std::move(probe_tiles),
+                                                        "GraceBloomProbe");
+    OocAdaptiveHashProbeSource join_src(jc, probe_src, {}, "GraceBloomJoin");
+    EXPECT_EQ(join_src.Open(&ctx), Status::kSuccess);
+
+    JoinRunResult res;
+    res.df_desc = jc->dynamic_filter_description;
+    TileArena out_arena = MakePipelineWireArena();
+    while (true) {
+      TileView out;
+      ASSIGN_OR_CRASH(
+          bool, has,
+          join_src.NextTile(&ctx, out_arena, &out, kDefaultVectorSize));
+      if (!has) break;
+      for (uint32_t r = 0; r < out.Size(); ++r) {
+        res.rows.push_back(out.RowAt(r));
+      }
+      out_arena.Reset();
+    }
+    res.df_probe_rows = jc->probe_stats.dynamic_filter_probe_rows;
+    res.df_rejected = jc->probe_stats.dynamic_filter_rejected;
+    return res;
+  };
+
+  auto make_tile = [](TileArena& arena, const Schema& schema,
+                      const std::vector<Row>& rows) {
+    DataChunk chunk(schema, rows.size());
+    for (const Row& r : rows) chunk.Append(r);
+    TileView tv;
+    EXPECT_EQ(TileViewFromDataChunk(chunk, arena, &tv), Status::kSuccess);
+    return tv;
+  };
+
+  TileArena input_arena = MakePipelineWireArena();
+
+  // 1. Composite (INT64, VARCHAR) kInner (serial and 2-worker parallel).
+  {
+    const Schema b_schema("bc", {Column("k1", ValueType::kInt64),
+                                 Column("k2", ValueType::kVarChar),
+                                 Column("bv", ValueType::kInt64)});
+    const Schema p_schema("pc", {Column("k1", ValueType::kInt64),
+                                 Column("k2", ValueType::kVarChar),
+                                 Column("pv", ValueType::kInt64)});
+    std::vector<Row> b1;
+    std::vector<Row> b2;
+    for (int64_t i = 0; i < 64; ++i) {
+      auto& dst = (i % 2 == 0) ? b1 : b2;
+      dst.emplace_back(std::vector<Value>{
+          Value(i), Value("key_" + std::to_string(i)), Value(i * 10)});
+    }
+    b1.emplace_back(std::vector<Value>{Value(), Value("key_null"), Value(-1)});
+
+    std::vector<Row> p_rows;
+    for (int64_t i = 0; i < 16; ++i) {
+      p_rows.emplace_back(std::vector<Value>{
+          Value(i), Value("key_" + std::to_string(i)), Value(i)});
+    }
+    // Same k1, mismatched k2 (tests composite order/combination).
+    p_rows.emplace_back(
+        std::vector<Value>{Value(int64_t{1}), Value("wrong"), Value(999)});
+    p_rows.emplace_back(
+        std::vector<Value>{Value(), Value("key_null"), Value(998)});
+    for (int64_t i = 1000; i < 2000; ++i) {
+      p_rows.emplace_back(std::vector<Value>{
+          Value(i), Value("miss_" + std::to_string(i)), Value(i)});
+    }
+
+    for (const size_t workers : {size_t{1}, size_t{2}}) {
+      OocHashJoinSpec spec;
+      spec.kind = JoinKind::kInner;
+      spec.build_left = false;
+      spec.left_schema = p_schema;
+      spec.right_schema = b_schema;
+      spec.left_cols = {0, 1};
+      spec.right_cols = {0, 1};
+      spec.dynamic_filter = true;
+
+      const JoinRunResult res =
+          run_case(std::move(spec),
+                   {make_tile(input_arena, b_schema, b1),
+                    make_tile(input_arena, b_schema, b2)},
+                   {make_tile(input_arena, p_schema, p_rows)}, workers);
+
+      EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes="))
+          << "workers=" << workers << " desc=" << res.df_desc;
+      EXPECT_GT(res.df_probe_rows, 0U);
+      EXPECT_GT(res.df_rejected, 900U) << "workers=" << workers;
+      EXPECT_EQ(res.rows.size(), 16U) << "workers=" << workers;
+      std::set<int64_t> matched;
+      for (const Row& r : res.rows) {
+        matched.insert(r[0].AsInt64());
+        EXPECT_EQ(r[5].AsInt64(), r[0].AsInt64() * 10);
+      }
+      EXPECT_EQ(matched.size(), 16U);
+    }
+  }
+
+  // 2. Single DATE kInner.
+  {
+    const Schema d_schema(
+        "d", {Column("dk", ValueType::kDate), Column("v", ValueType::kInt64)});
+    std::vector<Row> b_rows;
+    for (int32_t d = 19000; d < 19032; ++d) {
+      b_rows.emplace_back(std::vector<Value>{Value::DateFromDays(d), Value(d)});
+    }
+    std::vector<Row> p_rows;
+    for (int32_t d = 19000; d < 19010; ++d) {
+      p_rows.emplace_back(std::vector<Value>{Value::DateFromDays(d), Value(d)});
+    }
+    for (int32_t d = 25000; d < 26000; ++d) {
+      p_rows.emplace_back(std::vector<Value>{Value::DateFromDays(d), Value(d)});
+    }
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = d_schema;
+    spec.right_schema = d_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.dynamic_filter = true;
+
+    const JoinRunResult res =
+        run_case(std::move(spec), {make_tile(input_arena, d_schema, b_rows)},
+                 {make_tile(input_arena, d_schema, p_rows)}, 1);
+
+    EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes=")) << res.df_desc;
+    EXPECT_GT(res.df_rejected, 900U);
+    EXPECT_EQ(res.rows.size(), 10U);
+  }
+
+  // 3. und:ci VARCHAR kInner (build 'ABC', probe 'abc' und:ci + misses).
+  {
+    const Schema s_schema("s", {Column("sk", ValueType::kVarChar),
+                                Column("v", ValueType::kInt64)});
+    Value b_ci("ABC");
+    b_ci.SetCollation(2);
+    Value p_ci("abc");
+    p_ci.SetCollation(2);
+    std::vector<Row> b_rows;
+    b_rows.emplace_back(std::vector<Value>{b_ci, Value(int64_t{42})});
+    b_rows.emplace_back(
+        std::vector<Value>{Value("MATCH_BIN"), Value(int64_t{7})});
+
+    std::vector<Row> p_rows;
+    p_rows.emplace_back(std::vector<Value>{p_ci, Value(int64_t{1})});
+    Value p_bin_ci("match_bin");
+    p_bin_ci.SetCollation(2);
+    p_rows.emplace_back(std::vector<Value>{p_bin_ci, Value(int64_t{2})});
+    for (int64_t i = 0; i < 1000; ++i) {
+      Value miss("nomatch_" + std::to_string(i));
+      miss.SetCollation(2);
+      p_rows.emplace_back(std::vector<Value>{miss, Value(i)});
+    }
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = s_schema;
+    spec.right_schema = s_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.dynamic_filter = true;
+
+    const JoinRunResult res =
+        run_case(std::move(spec), {make_tile(input_arena, s_schema, b_rows)},
+                 {make_tile(input_arena, s_schema, p_rows)}, 1);
+
+    EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes=")) << res.df_desc;
+    EXPECT_GT(res.df_rejected, 900U);
+    EXPECT_EQ(res.rows.size(), 2U);
+  }
+
+  // 4. DOUBLE -0.0 == +0.0 and NaN != NaN under kInner.
+  {
+    const Schema f_schema("f", {Column("fk", ValueType::kDouble),
+                                Column("v", ValueType::kInt64)});
+    std::vector<Row> b_rows;
+    b_rows.emplace_back(std::vector<Value>{Value(0.0), Value(int64_t{1})});
+    b_rows.emplace_back(std::vector<Value>{
+        Value(std::numeric_limits<double>::quiet_NaN()), Value(int64_t{2})});
+    std::vector<Row> p_rows;
+    p_rows.emplace_back(std::vector<Value>{Value(-0.0), Value(int64_t{10})});
+    p_rows.emplace_back(std::vector<Value>{
+        Value(std::numeric_limits<double>::quiet_NaN()), Value(int64_t{20})});
+    for (int i = 1; i <= 1000; ++i) {
+      p_rows.emplace_back(
+          std::vector<Value>{Value(static_cast<double>(i)), Value(i)});
+    }
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = f_schema;
+    spec.right_schema = f_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.dynamic_filter = true;
+
+    const JoinRunResult res =
+        run_case(std::move(spec), {make_tile(input_arena, f_schema, b_rows)},
+                 {make_tile(input_arena, f_schema, p_rows)}, 1);
+
+    EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes=")) << res.df_desc;
+    EXPECT_GT(res.df_rejected, 900U);
+    ASSERT_EQ(res.rows.size(), 1U);
+    EXPECT_EQ(res.rows[0][1].AsInt64(), 10);
+    EXPECT_EQ(res.rows[0][3].AsInt64(), 1);
+  }
+
+  // 5. Composite kSemi (build_left=false) enables Grace Bloom.
+  {
+    const Schema sc("sc", {Column("k1", ValueType::kInt64),
+                           Column("k2", ValueType::kVarChar)});
+    std::vector<Row> b_rows;
+    for (int64_t i = 0; i < 16; ++i) {
+      b_rows.emplace_back(
+          std::vector<Value>{Value(i), Value("s_" + std::to_string(i))});
+    }
+    std::vector<Row> p_rows;
+    for (int64_t i = 0; i < 8; ++i) {
+      p_rows.emplace_back(
+          std::vector<Value>{Value(i), Value("s_" + std::to_string(i))});
+    }
+    for (int64_t i = 500; i < 1500; ++i) {
+      p_rows.emplace_back(
+          std::vector<Value>{Value(i), Value("m_" + std::to_string(i))});
+    }
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kSemi;
+    spec.build_left = false;
+    spec.left_schema = sc;
+    spec.right_schema = sc;
+    spec.left_cols = {0, 1};
+    spec.right_cols = {0, 1};
+    spec.dynamic_filter = true;
+
+    const JoinRunResult res =
+        run_case(std::move(spec), {make_tile(input_arena, sc, b_rows)},
+                 {make_tile(input_arena, sc, p_rows)}, 1);
+
+    EXPECT_TRUE(res.df_desc.starts_with("grace_bloom bytes=")) << res.df_desc;
+    EXPECT_GT(res.df_rejected, 900U);
+    EXPECT_EQ(res.rows.size(), 8U);
+  }
+
+  // 6. kNullSafe, kLeftOuter, kAnti, kFullOuter MUST disable Grace Bloom.
+  {
+    const Schema sc("sg", {Column("k1", ValueType::kInt64),
+                           Column("k2", ValueType::kVarChar)});
+    std::vector<Row> b_rows = {
+        Row({Value(int64_t{1}), Value("a")}),
+        Row({Value(), Value("n")}),
+    };
+    std::vector<Row> p_rows = {
+        Row({Value(int64_t{1}), Value("a")}),
+        Row({Value(int64_t{2}), Value("b")}),
+        Row({Value(), Value("n")}),
+    };
+
+    const std::array<std::pair<JoinKind, bool>, 4> cases = {{
+        {JoinKind::kInner, true},
+        {JoinKind::kLeftOuter, false},
+        {JoinKind::kAnti, false},
+        {JoinKind::kFullOuter, false},
+    }};
+    for (const auto& [kind, null_safe] : cases) {
+      OocHashJoinSpec spec;
+      spec.kind = kind;
+      spec.build_left = false;
+      spec.left_schema = sc;
+      spec.right_schema = sc;
+      spec.left_cols = {0, 1};
+      spec.right_cols = {0, 1};
+      spec.key_null_safe = {null_safe, false};
+      spec.dynamic_filter = true;
+
+      const JoinRunResult res =
+          run_case(std::move(spec), {make_tile(input_arena, sc, b_rows)},
+                   {make_tile(input_arena, sc, p_rows)}, 1);
+
+      EXPECT_EQ(res.df_desc, "skipped=build_spilled")
+          << "kind=" << static_cast<int>(kind) << " null_safe=" << null_safe;
+      EXPECT_EQ(res.df_rejected, 0U);
+      if (kind == JoinKind::kInner && null_safe) {
+        EXPECT_EQ(res.rows.size(), 2U);
+      } else if (kind == JoinKind::kLeftOuter) {
+        EXPECT_EQ(res.rows.size(), 3U);
+      } else if (kind == JoinKind::kAnti) {
+        EXPECT_EQ(res.rows.size(), 2U);
+      } else if (kind == JoinKind::kFullOuter) {
+        EXPECT_EQ(res.rows.size(), 4U);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
