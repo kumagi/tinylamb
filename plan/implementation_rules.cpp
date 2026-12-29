@@ -14063,10 +14063,17 @@ Alts ImplWindow(const RuleArgs& a) {
     }
     unique_specs.push_back(std::move(spec));
   }
+  const Plan& child_plan = a.ch[0].plan;
   double spill = pol.memory_budget_bytes > 0 ? SpillStreamCost(rows, pol) : 0.0;
   double cmp_cost = 0.0;
   double mem_bw = 0.0;
+  bool partition_stream_mode = false;
   if (a.le.ranking_limit.has_value()) {
+    // OocWindowSink::Init disables `partition_stream_mode_` when
+    // `ranking_limit_` is set (`ooc_window_sink.cpp:8669`), so keep
+    // `partition_stream_mode` false here. L12 co-partitioning
+    // (`OocWindowSink::DescribePartitionChainParticipant`) still supports
+    // `ranking_limit_` and is applied below for positive limits.
     if (*a.le.ranking_limit == 0) {
       cmp_cost = 0.0;
       mem_bw = 0.0;
@@ -14102,7 +14109,6 @@ Alts ImplWindow(const RuleArgs& a) {
     cmp_cost = rows * 0.5 * wscale;
     mem_bw = rows * 0.5 * wscale;
   } else {
-    const Plan& child_plan = a.ch[0].plan;
     // Match `HighProgram::AnalyzeOrder` / `CoversPartition` and `ImportOrder`
     // plus `OocWindowSink::Init`: `partition_stream_mode_` requires a single
     // non-empty shared PARTITION BY covered as a leading permutation of the
@@ -14194,9 +14200,8 @@ Alts ImplWindow(const RuleArgs& a) {
       }
       return true;
     };
-    const bool partition_stream_mode = all_share_partition &&
-                                       !unique_specs.empty() &&
-                                       raw_covers_partition(unique_specs[0]);
+    partition_stream_mode = all_share_partition && !unique_specs.empty() &&
+                            raw_covers_partition(unique_specs[0]);
     const double shared_parts =
         partition_stream_mode
             ? std::max(1.0,
@@ -14227,16 +14232,16 @@ Alts ImplWindow(const RuleArgs& a) {
       // contiguous partition at a time instead of buffering all rows at once.
       spill = std::min(spill, shared_parts * SpillStreamCost(per_part, pol));
     }
-    if (all_share_partition && !partition_stream_mode &&
-        !unique_specs.empty()) {
-      if (const L12Upstream l12_up = FindL12CoPartitionedUpstream(
-              child_plan, unique_specs[0].part_exprs, csc,
-              /*allow_join=*/false, /*allow_agg=*/true,
-              /*require_exact_agg_keys=*/true);
-          l12_up.Valid()) {
-        ApplyL12CoPartitionDiscount(l12_up, a.ctx, rows, budget_bytes,
-                                    row_bytes, &cmp_cost, &spill);
-      }
+  }
+  if (all_share_partition && !partition_stream_mode && !unique_specs.empty() &&
+      (!a.le.ranking_limit.has_value() || *a.le.ranking_limit > 0)) {
+    if (const L12Upstream l12_up = FindL12CoPartitionedUpstream(
+            child_plan, unique_specs[0].part_exprs, csc,
+            /*allow_join=*/false, /*allow_agg=*/true,
+            /*require_exact_agg_keys=*/true);
+        l12_up.Valid()) {
+      ApplyL12CoPartitionDiscount(l12_up, a.ctx, rows, budget_bytes, row_bytes,
+                                  &cmp_cost, &spill);
     }
   }
   const double total = cmp_cost + mem_bw + spill;

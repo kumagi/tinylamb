@@ -1187,6 +1187,78 @@ TEST_F(ImplementationRulesTest, WindowRankingLimitLowersWithBoundedCost) {
 }
 
 TEST_F(ImplementationRulesTest,
+       WindowRankingLimitAppliesL12WithoutPartitionStreamMode) {
+  Memo memo;
+  const GroupId leaf = memo.Build({"t"});
+  const GroupId win_g = memo.EnsureDerivedGroup({"t"}, "win_rn_l12");
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Plan lp = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+
+  auto mk_agg = [&](std::vector<NamedExpression> gkeys, bool extra_agg) {
+    AggregatePayload pl;
+    pl.group_keys = std::move(gkeys);
+    pl.aggregates = {NamedExpression(
+        "s", AggregateExpressionExp(AggregationType::kSum,
+                                    ColumnValueExp(ColumnName("t", "v"))))};
+    if (extra_agg) {
+      pl.aggregates.push_back(NamedExpression(
+          "c", AggregateExpressionExp(AggregationType::kCount,
+                                      ColumnValueExp(ColumnName("t", "v")))));
+    }
+    return std::make_shared<HashAggregatePlan>(lp, std::move(pl));
+  };
+  // Keep both upstream schemas at 3 INT64 columns so row width and memory
+  // policy match identically; only exact_agg satisfies L12 exact-key matching.
+  const Plan exact_agg = mk_agg(
+      {NamedExpression("k", ColumnValueExp(ColumnName("t", "k")))}, true);
+  const Plan wider_agg =
+      mk_agg({NamedExpression("k", ColumnValueExp(ColumnName("t", "k"))),
+              NamedExpression("v", ColumnValueExp(ColumnName("t", "v")))},
+             false);
+  const Plan sorted_agg = std::make_shared<SortPlan>(
+      wider_agg, std::vector<SortKey>{
+                     SortKey{.expression = ColumnValueExp(ColumnName("t", "k")),
+                             .ascending = true,
+                             .nulls_first = true}});
+
+  auto win_fn = std::make_shared<WindowFunctionCallExpression>();
+  win_fn->function = "ROW_NUMBER";
+  win_fn->partition_by = {ColumnValueExp(ColumnName("t", "k"))};
+  win_fn->order_by = {WindowOrderTerm{
+      .expression = ColumnValueExp(ColumnName("t", "s")), .ascending = true}};
+  LogicalExpression le{.operation = LogicalOperator::kWindow,
+                       .children = {leaf},
+                       .target_list = {NamedExpression("rn", win_fn)},
+                       .ranking_limit = size_t{3}};
+
+  RuleContext ctx;
+  ctx.operator_memory_budget_bytes = size_t{256} << 10;
+  const ImplementationRule& rule = FindRule("window");
+  const auto run = [&](const Plan& child) {
+    return rule.Apply(memo, win_g, le,
+                      {BestPlan{.plan = child, .estimated_rows = 100'000.0}},
+                      PhysicalProperties{}, ctx);
+  };
+
+  const auto l12_alts = run(exact_agg);
+  const auto plain_alts = run(wider_agg);
+  const auto sorted_alts = run(sorted_agg);
+
+  ASSERT_EQ(l12_alts.size(), 1U);
+  ASSERT_EQ(plain_alts.size(), 1U);
+  ASSERT_EQ(sorted_alts.size(), 1U);
+  EXPECT_GT(plain_alts[0].cost_breakdown.spill_io, 0.0);
+  EXPECT_LT(l12_alts[0].cost_breakdown.spill_io,
+            plain_alts[0].cost_breakdown.spill_io);
+  EXPECT_LT(l12_alts[0].cost_breakdown.cpu, plain_alts[0].cost_breakdown.cpu);
+  EXPECT_LT(l12_alts[0].local_cost, plain_alts[0].local_cost);
+  // OocWindowSink::Init disables partition_stream_mode_ when ranking_limit_ is
+  // set, so a pre-ordered non-L12 input receives no stream discount.
+  EXPECT_DOUBLE_EQ(sorted_alts[0].local_cost, plain_alts[0].local_cost);
+}
+
+TEST_F(ImplementationRulesTest,
        MarkSingleJoinPrefersHashWithEquiKeysAndCrossOtherwise) {
   const ImplementationRule& rule = FindRule("hash_join");
   const Plan lp = MakeValuesLeaf("l");
