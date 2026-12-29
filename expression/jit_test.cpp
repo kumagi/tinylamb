@@ -33249,4 +33249,141 @@ TEST(JitTest, K19NonSoaExactF64WindowAndOowBitExact) {
   run_shape("narrow_1sum", narrow_specs, n_cols, /*check_ir_labels=*/false);
 }
 
+TEST(JitTest, K19WideDenseLogicalCompactTileSingleCall) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+
+  const std::vector<JitGroupAggSpec> specs{
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = false,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = false,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .logical = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kCountStar, .needs_count = true},
+  };
+  const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(kern);
+  const AggStateLayout& layout = kern->AggLayout();
+
+  constexpr size_t kGroups = 4U;
+  constexpr size_t kOffset = 7U;
+  constexpr size_t kRows = 512U;
+  constexpr size_t kPhys = kOffset + kRows * 2U;
+  std::vector<int64_t> dense_keys(kPhys, 999);
+  std::vector<uint32_t> mapping(kOffset + kRows, 0);
+  std::vector<int64_t> log_col(kOffset + kRows, 0);
+  std::vector<int64_t> phys_col(kPhys, 0);
+  std::vector<uint64_t> null_bm((kPhys + 63U) / 64U, 0);
+  const std::array<uint32_t, kGroups> dense_gids{0, 1, 2, 3};
+  std::array<ExactF64Sum, kGroups> want_log, want_phys;
+  std::array<int64_t, kGroups> want_cnt{};
+  size_t want_misses = 0;
+
+  for (size_t i = 0; i < kRows; ++i) {
+    const size_t lrow = kOffset + i;
+    const size_t prow = kPhys - 1U - i * 2U;
+    mapping[lrow] = static_cast<uint32_t>(prow);
+    const bool is_miss = (i % 3U == 1U);
+    dense_keys[prow] = is_miss ? 99 : static_cast<int64_t>(i % kGroups);
+    const double lv =
+        (i % 17U == 0U) ? 1e200 : ((i % 17U == 1U) ? -1e200 : 0.1);
+    const double pv = static_cast<double>(i + 1U) * 0.2;
+    log_col[lrow] = bits(lv);
+    phys_col[prow] = bits(pv);
+    if (!is_miss) {
+      const size_t g = i % kGroups;
+      want_log[g].Add(lv);
+      want_phys[g].Add(pv);
+      ++want_cnt[g];
+    } else {
+      ++want_misses;
+    }
+  }
+
+  for (const bool use_mapping : {false, true}) {
+    SCOPED_TRACE(use_mapping ? "mapped" : "direct");
+    // When `use_mapping == false`, keys sit at `lrow` so both `logical` and
+    // physical specs read `lrow` while misses scatter every 3rd row.
+    std::vector<int64_t> keys_direct(kOffset + kRows, 999);
+    std::vector<int64_t> phys_direct(kOffset + kRows, 0);
+    if (!use_mapping) {
+      for (size_t i = 0; i < kRows; ++i) {
+        const size_t lrow = kOffset + i;
+        keys_direct[lrow] =
+            (i % 3U == 1U) ? 99 : static_cast<int64_t>(i % kGroups);
+        phys_direct[lrow] = bits(static_cast<double>(i + 1U) * 0.2);
+      }
+    }
+    const int64_t* vp[] = {
+        log_col.data(), use_mapping ? phys_col.data() : phys_direct.data(),
+        log_col.data(), use_mapping ? phys_col.data() : phys_direct.data(),
+        log_col.data(), nullptr};
+    const uint64_t* np[] = {null_bm.data(), null_bm.data(), null_bm.data(),
+                            null_bm.data(), null_bm.data(), nullptr};
+    AggStateBuf st(layout, kGroups);
+    std::array<ExactF64Sum, kGroups * 5U> accs;
+    for (size_t g = 0; g < kGroups; ++g) {
+      for (size_t a = 0; a < 5U; ++a) {
+        st.SetExact(g, a, &accs[g * 5U + a]);
+        st.SetNonEmpty(g, a);
+      }
+    }
+    std::vector<uint16_t> miss(kRows, 0);
+    uint32_t miss_cnt = 0;
+    JitInt64Kernels::GroupedAggStageArgs args{};
+    args.dense_keys = use_mapping ? dense_keys.data() : keys_direct.data();
+    args.dense_gids = dense_gids.data();
+    args.dense_base = 0;
+    args.dense_span = kGroups;
+    args.miss_rows = miss.data();
+    args.miss_cap = static_cast<uint32_t>(miss.size());
+    args.miss_count = &miss_cnt;
+    args.col_vals = vp;
+    args.col_nulls = np;
+    args.mapping = use_mapping ? mapping.data() : nullptr;
+    args.offset = kOffset;
+    args.state_buf = st.data();
+    args.state_bytes = 0;  // Force wide dense-key tile path.
+    args.count = kRows;
+
+    const size_t done = kern->RunGroupedAggStage(args);
+
+    ASSERT_EQ(done, kRows);
+    EXPECT_EQ(miss_cnt, want_misses);
+    for (size_t g = 0; g < kGroups; ++g) {
+      EXPECT_EQ(st.Count(g, 5), want_cnt[g]);
+      for (const size_t a : {size_t{0}, size_t{2}, size_t{4}}) {
+        EXPECT_EQ(std::bit_cast<uint64_t>(accs[g * 5U + a].Round()),
+                  std::bit_cast<uint64_t>(want_log[g].Round()));
+      }
+      for (const size_t a : {size_t{1}, size_t{3}}) {
+        EXPECT_EQ(std::bit_cast<uint64_t>(accs[g * 5U + a].Round()),
+                  std::bit_cast<uint64_t>(want_phys[g].Round()));
+      }
+    }
+  }
+}
+
 }  // namespace tinylamb
