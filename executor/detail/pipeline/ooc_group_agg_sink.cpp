@@ -32,6 +32,8 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -42,6 +44,7 @@
 #include "expression/scalar_utils.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/tier_c0.hpp"
+#include "expression/unary_expression.hpp"
 #include "table/fastlanes_bitpack.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
@@ -4666,6 +4669,76 @@ void SumFlatSignedI64(const int64_t* vals, const uint64_t* nulls,
   *count_out = cnt;
 }
 
+void InferDiscriminantMetaFromExpr(const Expression& expr, const Schema& schema,
+                                   Collation* coll_out, bool* unsigned_out,
+                                   bool* ok_out) {
+  *coll_out = Collation::kNone;
+  *unsigned_out = false;
+  *ok_out = false;
+  if (expr == nullptr || ContainsParameterSlot(expr)) return;
+  Expression pred = expr;
+  if (pred->NodeKind() == TypeTag::kCaseExp) {
+    const auto& ce = pred->AsCaseExpression();
+    if (ce.when_clauses_.size() != 1 || ce.when_clauses_[0].first == nullptr) {
+      return;
+    }
+    pred = ce.when_clauses_[0].first;
+  }
+  while (pred != nullptr && pred->NodeKind() == TypeTag::kUnaryExp &&
+         pred->AsUnaryExpression().Op() == UnaryOperation::kIsTrue) {
+    pred = pred->AsUnaryExpression().Child();
+  }
+  if (pred == nullptr) return;
+  std::vector<Expression> stack;
+  stack.push_back(pred);
+  Collation coll = Collation::kNone;
+  bool seen_any = false;
+  bool is_unsigned = false;
+  while (!stack.empty()) {
+    Expression cur = std::move(stack.back());
+    stack.pop_back();
+    if (cur == nullptr || cur->NodeKind() != TypeTag::kBinaryExp) return;
+    const auto& be = cur->AsBinaryExpression();
+    if (be.Op() == BinaryOperation::kOr) {
+      stack.push_back(be.Right());
+      stack.push_back(be.Left());
+      continue;
+    }
+    if (be.Op() != BinaryOperation::kEquals) return;
+    const auto& lhs = be.Left();
+    const auto& rhs = be.Right();
+    if (lhs == nullptr || rhs == nullptr) return;
+    const Collation lc = CollationOfExpression(lhs, schema);
+    const Collation rc = CollationOfExpression(rhs, schema);
+    if ((lc == Collation::kCaseInsensitive && rc == Collation::kBinary) ||
+        (lc == Collation::kBinary && rc == Collation::kCaseInsensitive)) {
+      return;
+    }
+    const Collation eq_coll = ResolveCollation(lc, rc);
+    if (seen_any && coll != eq_coll) {
+      return;
+    }
+    coll = eq_coll;
+    auto check_col = [&](const Expression& side) -> bool {
+      if (side->NodeKind() != TypeTag::kColumnValue) return true;
+      const auto slot = ResolveColumnSlot(side, schema);
+      if (!slot.has_value() || *slot >= schema.ColumnCount()) return false;
+      const Column& cm = schema.GetColumn(*slot);
+      if (cm.IsBool()) return false;
+      const bool u = cm.Type() == VT::kInt64 && cm.IsUnsigned();
+      if (seen_any && is_unsigned != u) return false;
+      is_unsigned = u;
+      return true;
+    };
+    if (!check_col(lhs) || !check_col(rhs)) return;
+    seen_any = true;
+  }
+  if (!seen_any) return;
+  *coll_out = coll;
+  *unsigned_out = is_unsigned;
+  *ok_out = true;
+}
+
 }  // namespace
 
 struct OocGroupAggSink::AffineGuardCache {
@@ -4694,11 +4767,51 @@ struct OocGroupAggSink::ChildStages {
     int64_t value_imm{0};
     size_t value_col{0};
   };
+  struct DispatchArmPlan {
+    size_t agg_index{0};
+    ConditionalAggKind agg_kind{ConditionalAggKind::kSum};
+    bool has_value_expr{false};
+    bool is_count_one{false};
+    bool zero_on_false{false};
+    bool empty_is_zero{false};
+    bool value_is_imm{false};
+    int64_t value_imm_bits{0};
+    size_t value_col{0};
+    ValueType value_type{VT::kNull};
+  };
+  struct DispatchGroupPlan {
+    struct CiSvHash {
+      using is_transparent = void;
+      bool ci{false};
+      [[nodiscard]] size_t operator()(std::string_view s) const noexcept {
+        return ci ? HashFoldedForCollation(s)
+                  : std::hash<std::string_view>{}(s);
+      }
+    };
+    struct CiSvEq {
+      using is_transparent = void;
+      bool ci{false};
+      [[nodiscard]] bool operator()(std::string_view a,
+                                    std::string_view b) const noexcept {
+        return CompareFoldedVarChar(a, ci, b, ci) == 0;
+      }
+    };
+    DiscriminantDispatchGroup group;
+    std::vector<DispatchArmPlan> arms;
+    std::unordered_map<int64_t, int16_t> int_key_to_arm;
+    std::unordered_map<std::string, int16_t, CiSvHash, CiSvEq> str_key_to_arm;
+    std::vector<size_t> unique_value_cols;
+    std::vector<size_t> arm_value_slot;
+    bool any_zero_on_false_sum{false};
+    explicit DispatchGroupPlan(bool ci)
+        : str_key_to_arm(0, CiSvHash{ci}, CiSvEq{ci}) {}
+  };
   bool fused{};
   bool has_numeric{};
   bool want_jit{};
   bool has_affine{};
   bool has_cond{};
+  bool has_dispatch{};
   std::vector<Child> unique;
   std::optional<Child> dag;
   StageProgram stage_program;
@@ -4706,6 +4819,7 @@ struct OocGroupAggSink::ChildStages {
   std::vector<size_t> outputs;
   std::vector<std::optional<AffineAggPlan>> affine_plans;
   std::vector<std::unique_ptr<CondAggPlan>> cond_plans;
+  std::vector<DispatchGroupPlan> dispatch_groups;
   std::vector<LambScalar::DecimalInput> declared_decimals;
   std::vector<std::pair<size_t, size_t>> declared_decimal_ranges;
   struct GuardedGroupKeyEntry {
@@ -5306,6 +5420,161 @@ void OocGroupAggSink::BindReduction(
             stages->has_cond = true;
           }
         }
+        // E23 + K20: detect groups of k >= 2 mutually exclusive conditional
+        // aggregate arms sharing one pure discrete discriminant column (ng >=
+        // 0) so K20 evaluates the discriminant once (via Dict LUT when encoded)
+        // without materializing k sparse columns.
+        {
+          std::vector<DiscriminantArmCandidate> disc_cands;
+          std::vector<size_t> cand_child_idx;
+          for (size_t i = 0; i < aggregates_.size(); ++i) {
+            if (stages->outputs[i] == SIZE_MAX || aggregates_[i] == nullptr) {
+              continue;
+            }
+            const AggregateExpression& agg = *aggregates_[i];
+            const AT at = agg.GetType();
+            const bool is_sum_avg = (at == AT::kSum || at == AT::kAvg);
+            if ((!is_sum_avg && at != AT::kCount && at != AT::kCountIf) ||
+                !LambAggregateTraits::SimpleRawInput(agg) ||
+                agg.Child() == nullptr || ContainsVolatileCall(agg.Child())) {
+              continue;
+            }
+            const PartialAggMode pmode = agg.GetPartialMode();
+            if (pmode != PartialAggMode::kNone &&
+                pmode != PartialAggMode::kPartial) {
+              continue;
+            }
+            const Child& child = stages->unique[stages->outputs[i]];
+            Collation coll = Collation::kNone;
+            bool disc_unsigned = false;
+            bool meta_ok = false;
+            InferDiscriminantMetaFromExpr(agg.Child(), input_schema_, &coll,
+                                          &disc_unsigned, &meta_ok);
+            if (!meta_ok) continue;
+            const ConditionalAggKind ckind =
+                is_sum_avg ? ConditionalAggKind::kSum
+                           : (at == AT::kCount ? ConditionalAggKind::kCount
+                                               : ConditionalAggKind::kCountIf);
+            disc_cands.push_back(DiscriminantArmCandidate{
+                .program = &child.stage.program,
+                .agg_index = i,
+                .agg_kind = ckind,
+                .input_columns = child.stage.inputs,
+                .collation = coll,
+                .disc_is_unsigned = disc_unsigned,
+                .has_opaque_or_param = false,
+                .frame_literals = child.literals.words,
+            });
+            cand_child_idx.push_back(stages->outputs[i]);
+          }
+          if (disc_cands.size() >= 2) {
+            std::unordered_map<size_t, size_t> agg_to_child;
+            for (size_t ci = 0; ci < disc_cands.size(); ++ci) {
+              agg_to_child[disc_cands[ci].agg_index] = cand_child_idx[ci];
+            }
+            auto groups = TryExtractDiscriminantDispatchGroups(disc_cands);
+            for (auto& g : groups) {
+              if (g.disc_column >= input_schema_.ColumnCount()) continue;
+              const Column& disc_meta = input_schema_.GetColumn(g.disc_column);
+              if (disc_meta.Type() != g.disc_type ||
+                  (disc_meta.Type() == VT::kInt64 &&
+                   disc_meta.IsUnsigned() != g.disc_is_unsigned) ||
+                  disc_meta.IsBool()) {
+                continue;
+              }
+              const bool ci = (g.collation == Collation::kCaseInsensitive);
+              ChildStages::DispatchGroupPlan plan(ci);
+              plan.arms.reserve(g.arms.size());
+              plan.arm_value_slot.assign(g.arms.size(), SIZE_MAX);
+              bool ok = true;
+              for (size_t ai = 0; ai < g.arms.size(); ++ai) {
+                const auto& arm = g.arms[ai];
+                const Child& child =
+                    stages->unique[agg_to_child[arm.agg_index]];
+                ChildStages::DispatchArmPlan ap;
+                ap.agg_index = arm.agg_index;
+                ap.agg_kind = arm.agg_kind;
+                ap.has_value_expr = arm.has_value_expr;
+                ap.is_count_one = arm.is_count_one;
+                ap.zero_on_false = arm.zero_on_false;
+                ap.empty_is_zero = arm.empty_is_zero;
+                if (arm.has_value_expr) {
+                  if (arm.value_id >= child.stage.program.code.size()) {
+                    ok = false;
+                    break;
+                  }
+                  const auto& vi = child.stage.program.code[arm.value_id];
+                  if ((vi.type != VT::kInt64 && vi.type != VT::kDouble) ||
+                      LambScalar::Predicate(vi)) {
+                    ok = false;
+                    break;
+                  }
+                  if (vi.kind == LambScalar::Kind::kInput) {
+                    if (vi.lhs >= child.stage.inputs.size()) {
+                      ok = false;
+                      break;
+                    }
+                    const size_t vc = child.stage.inputs[vi.lhs];
+                    if (vc >= input_schema_.ColumnCount()) {
+                      ok = false;
+                      break;
+                    }
+                    const Column& vm = input_schema_.GetColumn(vc);
+                    if (vm.Type() != vi.type ||
+                        (vi.type == VT::kInt64 &&
+                         (vm.IsUnsigned() || vm.IsBool()))) {
+                      ok = false;
+                      break;
+                    }
+                    ap.value_col = vc;
+                    ap.value_type = vi.type;
+                    size_t vs = 0;
+                    for (; vs < plan.unique_value_cols.size(); ++vs) {
+                      if (plan.unique_value_cols[vs] == vc) break;
+                    }
+                    if (vs == plan.unique_value_cols.size()) {
+                      plan.unique_value_cols.push_back(vc);
+                    }
+                    plan.arm_value_slot[ai] = vs;
+                  } else if (vi.kind == LambScalar::Kind::kImm &&
+                             vi.lhs < child.stage.program.imm_words.size()) {
+                    ap.value_is_imm = true;
+                    ap.value_imm_bits = child.stage.program.imm_words[vi.lhs];
+                    ap.value_type = vi.type;
+                  } else if (vi.kind == LambScalar::Kind::kFrameSlot &&
+                             vi.lhs < child.literals.words.size()) {
+                    ap.value_is_imm = true;
+                    ap.value_imm_bits = child.literals.words[vi.lhs];
+                    ap.value_type = vi.type;
+                  } else {
+                    ok = false;
+                    break;
+                  }
+                } else if (!arm.is_count_one) {
+                  ok = false;
+                  break;
+                }
+                if (ap.zero_on_false && !ap.empty_is_zero) {
+                  plan.any_zero_on_false_sum = true;
+                }
+                for (const auto& k : arm.keys) {
+                  if (g.disc_type == VT::kVarChar) {
+                    plan.str_key_to_arm.emplace(k.str_val,
+                                                static_cast<int16_t>(ai));
+                  } else {
+                    plan.int_key_to_arm.emplace(k.int_val,
+                                                static_cast<int16_t>(ai));
+                  }
+                }
+                plan.arms.push_back(ap);
+              }
+              if (!ok) continue;
+              plan.group = std::move(g);
+              stages->dispatch_groups.push_back(std::move(plan));
+              stages->has_dispatch = true;
+            }
+          }
+        }
       }
       child_stages_ = std::move(stages);
     }
@@ -5347,6 +5616,15 @@ struct OocGroupAggSink::ChildBatch {
   std::unique_ptr<FusedTileLine[]> fused_tile_buf;
   size_t fused_tile_lines{0};
   size_t fused_tile_charged_bytes{0};
+  struct DictLutCacheEntry {
+    uint64_t dict_id{0};
+    uint64_t dict_gen{0};
+    uint32_t dict_size{0};
+    size_t lut_cap{0};
+    size_t charged_bytes{0};
+    std::unique_ptr<int16_t[]> lut;
+  };
+  std::vector<DictLutCacheEntry> dispatch_dict_luts;
   size_t charged_bytes{0};
   bool prepared{}, attempted{}, ready{}, in_use{};
 
@@ -5364,6 +5642,7 @@ struct OocGroupAggSink::ChildBatch {
     fused_tile_buf.reset();
     fused_tile_lines = 0;
     fused_tile_charged_bytes = 0;
+    std::vector<DictLutCacheEntry>().swap(dispatch_dict_luts);
     std::vector<LambScalar::Input>().swap(views);
     std::vector<LambScalar::Output>().swap(outputs);
     std::vector<LambScalar::DecimalInput>().swap(out_decimals);
@@ -5427,6 +5706,115 @@ struct OocGroupAggSink::ChildBatch {
     }
     *out_ptr = fused_tile_buf.get()->w;
     *out_words = fused_tile_lines * 16U;
+    *out_ready = true;
+    return Status::kSuccess;
+  }
+
+  // Ensures a per-worker, grant-accounted E23 dictionary LUT for `group_idx`
+  // (`FreqScope=Dict`). Reuses the cached LUT when grant matches and
+  // `(dict_id, dict_gen, dict_size)` matches; otherwise rebuilds via
+  // `BuildDiscriminantDictLut` in bounded stack chunks.
+  Status EnsureDispatchDictLut(PipelineContext* ctx, size_t group_idx,
+                               const DiscriminantDispatchGroup& group,
+                               const TileColumnView& disc_col,
+                               std::array<int16_t, 256>* stack_lut,
+                               std::span<const int16_t>* out_lut,
+                               bool* out_ready) {
+    *out_lut = {};
+    *out_ready = false;
+    const uint32_t dsz = disc_col.meta.dict.dict_size;
+    const uint64_t did = disc_col.meta.dict.dict_id;
+    const uint64_t dgen = disc_col.meta.dict.gen;
+    const auto* dvals =
+        static_cast<const StringSlice*>(disc_col.meta.dict.values);
+    if (dsz == 0 || dvals == nullptr) return Status::kSuccess;
+    const bool cacheable = (did != 0 && dgen != 0);
+    const bool can_bill =
+        ctx != nullptr && !ctx->grant.SpillRequested() && cacheable;
+    auto build_into = [&](std::span<int16_t> dst) -> Status {
+      return RunAllocSafe([&]() -> Status {
+        constexpr size_t kChunk = 256;
+        std::array<Value, kChunk> chunk;
+        for (uint32_t off = 0; off < dsz;
+             off += static_cast<uint32_t>(kChunk)) {
+          const size_t len = std::min<size_t>(kChunk, dsz - off);
+          for (size_t i = 0; i < len; ++i) {
+            chunk[i].SetString(std::string(dvals[off + i].View()));
+          }
+          BuildDiscriminantDictLut(group,
+                                   std::span<const Value>(chunk.data(), len),
+                                   dst.subspan(off, len));
+        }
+        return Status::kSuccess;
+      });
+    };
+    if (!can_bill) {
+      if (dsz > stack_lut->size()) return Status::kSuccess;
+      const std::span<int16_t> dst(stack_lut->data(), dsz);
+      RETURN_IF_FAIL(build_into(dst));
+      *out_lut = dst;
+      *out_ready = true;
+      return Status::kSuccess;
+    }
+    if (!SameGrant(ctx->grant)) {
+      if (in_use && !grant_token.expired()) {
+        if (dsz > stack_lut->size()) return Status::kSuccess;
+        const std::span<int16_t> dst(stack_lut->data(), dsz);
+        RETURN_IF_FAIL(build_into(dst));
+        *out_lut = dst;
+        *out_ready = true;
+        return Status::kSuccess;
+      }
+      ReleaseStorage();
+      charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+      grant_token = ctx->grant.LifetimeToken();
+    }
+    if (group_idx < dispatch_dict_luts.size()) {
+      const DictLutCacheEntry& e = dispatch_dict_luts[group_idx];
+      if (e.dict_id == did && e.dict_gen == dgen && e.dict_size == dsz &&
+          e.lut != nullptr && e.lut_cap >= dsz) {
+        *out_lut = std::span<const int16_t>(e.lut.get(), dsz);
+        *out_ready = true;
+        return Status::kSuccess;
+      }
+    } else {
+      RETURN_IF_FAIL(
+          RunAllocSafe([&] { dispatch_dict_luts.resize(group_idx + 1); }));
+    }
+    DictLutCacheEntry& e = dispatch_dict_luts[group_idx];
+    if (e.lut_cap < dsz) {
+      const size_t need_bytes = static_cast<size_t>(dsz) * sizeof(int16_t);
+      const size_t delta = need_bytes - e.charged_bytes;
+      if (delta > 0U && !charge.Reserve(delta)) {
+        if (dsz > stack_lut->size()) return Status::kSuccess;
+        const std::span<int16_t> dst(stack_lut->data(), dsz);
+        RETURN_IF_FAIL(build_into(dst));
+        *out_lut = dst;
+        *out_ready = true;
+        return Status::kSuccess;
+      }
+      std::unique_ptr<int16_t[]> next;
+      const Status alloc_st = RunAllocSafeWithRollback(
+          [&]() -> Status {
+            next = std::make_unique_for_overwrite<int16_t[]>(dsz);
+            return Status::kSuccess;
+          },
+          [&]() noexcept {
+            if (delta > 0U) charge.Release(delta);
+          });
+      if (!alloc_st.ok()) return alloc_st;
+      e.lut = std::move(next);
+      e.lut_cap = dsz;
+      e.charged_bytes = need_bytes;
+    }
+    e.dict_id = 0;
+    e.dict_gen = 0;
+    e.dict_size = 0;
+    RETURN_IF_FAIL(build_into(std::span<int16_t>(e.lut.get(), dsz)));
+    e.dict_id = did;
+    e.dict_gen = dgen;
+    e.dict_size = dsz;
+    *out_lut = std::span<const int16_t>(e.lut.get(), dsz);
     *out_ready = true;
     return Status::kSuccess;
   }
@@ -17578,7 +17966,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   // shared child DAG/exprs -> 1..kMaxReduceStageAggs mixed SIMD aggregates with
   // adaptive 2/3-limb K5b + OOW miss_buf. Falls through on bailout/error so
   // compact/scalar replay preserves exact SQL error order and status.
-  if (ng == 0 && multiplicities.empty() && n > 0) {
+  const bool has_dispatch_plan = child_stages_ && child_stages_->has_dispatch;
+  if (ng == 0 && multiplicities.empty() && n > 0 && !has_dispatch_plan) {
     RETURN_IF_FAIL(TryRunUngroupedFactoredAggs(ctx, input, handled));
     if (*handled || !compact_active_ || compact_ == nullptr) {
       return Status::kSuccess;
@@ -17590,7 +17979,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
   }
   if (ng >= 1 && ng <= JitInt64Kernels::kMaxFusedGroupKeys &&
-      multiplicities.empty() && n > 0 && !in_fused_map_drain_) {
+      multiplicities.empty() && n > 0 && !in_fused_map_drain_ &&
+      !has_dispatch_plan) {
     RETURN_IF_FAIL(TryRunFusedMapGroupAgg(ctx, input, always_spill, handled));
     if (*handled || !compact_active_ || compact_ == nullptr) {
       return Status::kSuccess;
@@ -17889,6 +18279,351 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   std::vector<CompactState::PartialBlobKind> partial_blob_kinds(
       na, CompactState::PartialBlobKind::kNone);
   bool any_partial_bytes_col = false;
+  // E23 + K20: evaluate multi-way discriminant dispatch groups ONCE per tile
+  // (using a cached `FreqScope=Dict` LUT when dictionary-encoded) so dispatched
+  // arms skip `EvaluateChild` and never materialize k sparse columns.
+  struct ActiveDispatchGroup {
+    const ChildStages::DispatchGroupPlan* plan{nullptr};
+    std::vector<int16_t> branch_ids;
+    std::vector<AggregateInputView> value_views;
+    std::vector<bool> value_all_null;
+    std::vector<size_t> arm_slots;
+    std::vector<uint8_t> arm_zero_idx;  // 0xFF if not zero_on_false sum.
+    size_t zero_arm_count{0};
+  };
+  std::vector<ActiveDispatchGroup> active_dispatches;
+  std::vector<uint8_t> dispatch_handled_agg;
+  if (has_dispatch_plan && multiplicities.empty() && n > 0) {
+    const uint32_t* in_sel_ptr =
+        input_has_sel ? input.Selection().data() : nullptr;
+    const auto& updates_ref = compact_->layout.updates;
+    const AggStateLayout& sl_ref = compact_->state_layout;
+    for (size_t gi = 0; gi < child_stages_->dispatch_groups.size(); ++gi) {
+      const auto& plan = child_stages_->dispatch_groups[gi];
+      const auto& g = plan.group;
+      if (g.disc_column >= input.ColumnCount()) continue;
+      const TileColumnView& dcol = input.Col(g.disc_column);
+      if (dcol.is_heterogeneous || dcol.is_json || dcol.phys_rows != phys_n ||
+          dcol.encoding == TileEncoding::kRowRef) {
+        continue;
+      }
+      const bool disc_all_null =
+          dcol.IsAllNull() || dcol.logical_type == VT::kNull;
+      if (!disc_all_null) {
+        if (dcol.logical_type != g.disc_type ||
+            (g.disc_type == VT::kInt64 &&
+             dcol.IsUnsigned() != g.disc_is_unsigned) ||
+            dcol.has_mixed_collation) {
+          continue;
+        }
+        if (g.disc_type == VT::kVarChar) {
+          if (dcol.collation != Collation::kNone &&
+              g.collation != Collation::kNone &&
+              dcol.collation != g.collation) {
+            continue;
+          }
+          if (dcol.collation == Collation::kCaseInsensitive &&
+              g.collation != Collation::kCaseInsensitive) {
+            continue;
+          }
+        }
+      }
+      bool arms_ok = true;
+      std::vector<size_t> arm_slots(plan.arms.size(), SIZE_MAX);
+      std::vector<uint8_t> arm_zero_idx(plan.arms.size(), 0xFFU);
+      size_t zero_arm_count = 0;
+      for (size_t ai = 0; ai < plan.arms.size(); ++ai) {
+        const auto& ap = plan.arms[ai];
+        if (ap.agg_index >= na || aggregates_[ap.agg_index] == nullptr) {
+          arms_ok = false;
+          break;
+        }
+        if (!dispatch_handled_agg.empty() &&
+            dispatch_handled_agg[ap.agg_index] != 0) {
+          arms_ok = false;
+          break;
+        }
+        const size_t s = compact_->SlotIndex(ap.agg_index);
+        if (s >= updates_ref.size() || updates_ref[s] != ap.agg_index ||
+            s >= sl_ref.fields.size()) {
+          arms_ok = false;
+          break;
+        }
+        const AggFieldLayout& f = sl_ref.fields[s];
+        if (f.static_kind == CompactState::kKindUInt64 || f.has_scale) {
+          arms_ok = false;
+          break;
+        }
+        if (ap.is_count_one && ap.empty_is_zero) {
+          if (f.kind != JitStageAggKind::kCountExpr || !f.has_count) {
+            arms_ok = false;
+            break;
+          }
+        } else {
+          const VT exp_vt = ap.is_count_one ? VT::kInt64 : ap.value_type;
+          if (compact_->agg_expected_types[ap.agg_index] != VT::kNull &&
+              compact_->agg_expected_types[ap.agg_index] != exp_vt) {
+            arms_ok = false;
+            break;
+          }
+          if (exp_vt == VT::kInt64) {
+            if (f.kind != JitStageAggKind::kSumInt64 ||
+                f.static_kind != CompactState::kKindInt64) {
+              arms_ok = false;
+              break;
+            }
+          } else if (exp_vt == VT::kDouble) {
+            if (f.kind != JitStageAggKind::kSumDouble ||
+                f.static_kind != CompactState::kKindDouble) {
+              arms_ok = false;
+              break;
+            }
+          } else {
+            arms_ok = false;
+            break;
+          }
+          if (ap.zero_on_false && !ap.empty_is_zero) {
+            arm_zero_idx[ai] = static_cast<uint8_t>(zero_arm_count++);
+          }
+        }
+        arm_slots[ai] = s;
+      }
+      if (!arms_ok) continue;
+      ActiveDispatchGroup ag;
+      ag.plan = &plan;
+      ag.arm_slots = std::move(arm_slots);
+      ag.arm_zero_idx = std::move(arm_zero_idx);
+      ag.zero_arm_count = zero_arm_count;
+      RETURN_IF_FAIL(RunAllocSafe([&] {
+        ag.value_views.resize(plan.unique_value_cols.size());
+        ag.value_all_null.assign(plan.unique_value_cols.size(), false);
+      }));
+      bool vals_ok = true;
+      for (size_t vs = 0; vs < plan.unique_value_cols.size(); ++vs) {
+        const size_t vc = plan.unique_value_cols[vs];
+        if (vc >= input.ColumnCount()) {
+          vals_ok = false;
+          break;
+        }
+        const TileColumnView& vcol = input.Col(vc);
+        if (vcol.is_heterogeneous || vcol.IsUnsigned()) {
+          vals_ok = false;
+          break;
+        }
+        bool all_null = false;
+        ASSIGN_OR_RETURN(AggregateInputView, bv,
+                         BorrowOrFlattenTileColumn(vcol, /*need_vals=*/true,
+                                                   flatten_arena, &all_null));
+        if (!all_null && bv.col_type != VT::kNull &&
+            bv.col_type != VT::kInt64 && bv.col_type != VT::kDouble) {
+          vals_ok = false;
+          break;
+        }
+        if (!all_null && bv.size != phys_n) {
+          vals_ok = false;
+          break;
+        }
+        ag.value_views[vs] = bv;
+        ag.value_all_null[vs] = all_null || bv.col_type == VT::kNull;
+      }
+      if (!vals_ok) continue;
+      for (size_t ai = 0; ai < plan.arms.size(); ++ai) {
+        const auto& ap = plan.arms[ai];
+        if (ap.has_value_expr && !ap.value_is_imm) {
+          const size_t vs = plan.arm_value_slot[ai];
+          if (!ag.value_all_null[vs] &&
+              ag.value_views[vs].col_type != ap.value_type) {
+            vals_ok = false;
+            break;
+          }
+        }
+      }
+      if (!vals_ok) continue;
+
+      RETURN_IF_FAIL(
+          RunAllocSafe([&] { ag.branch_ids.assign(n, int16_t{-1}); }));
+      if (!disc_all_null) {
+        if (g.disc_type == VT::kVarChar &&
+            dcol.encoding == TileEncoding::kDict &&
+            dcol.phys_type.kind == PhysTypeKind::kSlice16 &&
+            dcol.meta.dict.values != nullptr && dcol.meta.dict.dict_size > 0) {
+          std::array<int16_t, 256> stack_lut{};
+          std::span<const int16_t> lut;
+          bool lut_ready = false;
+          RETURN_IF_FAIL(children.EnsureDispatchDictLut(
+              ctx, gi, g, dcol, &stack_lut, &lut, &lut_ready));
+          if (!lut_ready) continue;
+          const uint32_t dsz = dcol.meta.dict.dict_size;
+          const bool d_has_nulls = dcol.HasNulls();
+          if (dcol.meta.dict.code_bytes == 1) {
+            const uint8_t* codes = dcol.As<uint8_t>();
+            for (size_t idx = 0; idx < n; ++idx) {
+              if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+              const uint32_t pr = in_sel_ptr != nullptr
+                                      ? in_sel_ptr[idx]
+                                      : static_cast<uint32_t>(idx);
+              if (d_has_nulls && dcol.IsNullPhysical(pr)) continue;
+              const uint32_t c = codes[pr];
+              if (c >= dsz) return Status::kCorrupt;
+              ag.branch_ids[idx] = lut[c];
+            }
+          } else if (dcol.meta.dict.code_bytes == 2) {
+            const uint16_t* codes = dcol.As<uint16_t>();
+            for (size_t idx = 0; idx < n; ++idx) {
+              if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+              const uint32_t pr = in_sel_ptr != nullptr
+                                      ? in_sel_ptr[idx]
+                                      : static_cast<uint32_t>(idx);
+              if (d_has_nulls && dcol.IsNullPhysical(pr)) continue;
+              const uint32_t c = codes[pr];
+              if (c >= dsz) return Status::kCorrupt;
+              ag.branch_ids[idx] = lut[c];
+            }
+          } else {
+            for (size_t idx = 0; idx < n; ++idx) {
+              if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+              const uint32_t pr = in_sel_ptr != nullptr
+                                      ? in_sel_ptr[idx]
+                                      : static_cast<uint32_t>(idx);
+              if (d_has_nulls && dcol.IsNullPhysical(pr)) continue;
+              const uint32_t c = dcol.DictCodeAt(pr);
+              if (c >= dsz) return Status::kCorrupt;
+              ag.branch_ids[idx] = lut[c];
+            }
+          }
+        } else if (g.disc_type == VT::kVarChar) {
+          TileColumnView flat_d = dcol;
+          if (dcol.encoding != TileEncoding::kFlat &&
+              dcol.encoding != TileEncoding::kConst &&
+              dcol.encoding != TileEncoding::kRle) {
+            ASSIGN_OR_RETURN(
+                TileColumnView, flattened_d,
+                TileView::FlattenColumn(dcol, nullptr, phys_n, flatten_arena,
+                                        /*copy_strings=*/false));
+            flat_d = flattened_d;
+          }
+          if (flat_d.phys_type.kind != PhysTypeKind::kSlice16) {
+            continue;
+          }
+          if (flat_d.encoding == TileEncoding::kConst) {
+            if (!flat_d.const_is_null && flat_d.data != nullptr) {
+              const auto sv = flat_d.As<StringSlice>()[0].View();
+              const auto it = plan.str_key_to_arm.find(sv);
+              if (it != plan.str_key_to_arm.end()) {
+                std::ranges::fill(ag.branch_ids, it->second);
+              }
+            }
+          } else if (flat_d.encoding == TileEncoding::kRle) {
+            const auto* rvals = flat_d.As<StringSlice>();
+            const bool rhn = flat_d.HasNulls();
+            for (size_t idx = 0; idx < n; ++idx) {
+              if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+              const uint32_t pr = in_sel_ptr != nullptr
+                                      ? in_sel_ptr[idx]
+                                      : static_cast<uint32_t>(idx);
+              if (rhn && flat_d.IsNullPhysical(pr)) continue;
+              const uint32_t ri = flat_d.RleRunIndex(pr);
+              const auto it = plan.str_key_to_arm.find(rvals[ri].View());
+              if (it != plan.str_key_to_arm.end()) {
+                ag.branch_ids[idx] = it->second;
+              }
+            }
+          } else {
+            const auto* svals = flat_d.As<StringSlice>();
+            const bool hn = flat_d.HasNulls();
+            for (size_t idx = 0; idx < n; ++idx) {
+              if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+              const uint32_t pr = in_sel_ptr != nullptr
+                                      ? in_sel_ptr[idx]
+                                      : static_cast<uint32_t>(idx);
+              if (hn && flat_d.IsNullPhysical(pr)) continue;
+              const auto it = plan.str_key_to_arm.find(svals[pr].View());
+              if (it != plan.str_key_to_arm.end()) {
+                ag.branch_ids[idx] = it->second;
+              }
+            }
+          }
+        } else {
+          TileColumnView flat_d = dcol;
+          if (dcol.encoding != TileEncoding::kFlat &&
+              dcol.encoding != TileEncoding::kConst &&
+              dcol.encoding != TileEncoding::kForBp) {
+            ASSIGN_OR_RETURN(
+                TileColumnView, flattened_d,
+                TileView::FlattenColumn(dcol, nullptr, phys_n, flatten_arena,
+                                        /*copy_strings=*/false));
+            flat_d = flattened_d;
+          }
+          if (flat_d.encoding == TileEncoding::kConst) {
+            if (!flat_d.const_is_null && flat_d.data != nullptr) {
+              if (!tile_detail::IsIntLikePhysKind(flat_d.phys_type.kind)) {
+                continue;
+              }
+              const int64_t v = tile_detail::ReadIntPhysical(flat_d, 0);
+              const auto it = plan.int_key_to_arm.find(v);
+              if (it != plan.int_key_to_arm.end()) {
+                std::ranges::fill(ag.branch_ids, it->second);
+              }
+            }
+          } else if (flat_d.encoding == TileEncoding::kForBp) {
+            const bool hn = flat_d.HasNulls();
+            for (size_t idx = 0; idx < n; ++idx) {
+              if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+              const uint32_t pr = in_sel_ptr != nullptr
+                                      ? in_sel_ptr[idx]
+                                      : static_cast<uint32_t>(idx);
+              if (hn && flat_d.IsNullPhysical(pr)) continue;
+              const int64_t v = flat_d.ForBpValueAt(pr);
+              const auto it = plan.int_key_to_arm.find(v);
+              if (it != plan.int_key_to_arm.end()) {
+                ag.branch_ids[idx] = it->second;
+              }
+            }
+          } else if (flat_d.phys_type.kind == PhysTypeKind::kI64) {
+            const auto* ivals = flat_d.As<int64_t>();
+            const bool hn = flat_d.HasNulls();
+            for (size_t idx = 0; idx < n; ++idx) {
+              if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+              const uint32_t pr = in_sel_ptr != nullptr
+                                      ? in_sel_ptr[idx]
+                                      : static_cast<uint32_t>(idx);
+              if (hn && flat_d.IsNullPhysical(pr)) continue;
+              const auto it = plan.int_key_to_arm.find(ivals[pr]);
+              if (it != plan.int_key_to_arm.end()) {
+                ag.branch_ids[idx] = it->second;
+              }
+            }
+          } else {
+            continue;
+          }
+        }
+      }
+      RETURN_IF_FAIL(RunAllocSafe([&] {
+        if (dispatch_handled_agg.empty()) {
+          dispatch_handled_agg.assign(na, 0);
+        }
+        for (const auto& ap : plan.arms) {
+          dispatch_handled_agg[ap.agg_index] = 1;
+        }
+        active_dispatches.push_back(std::move(ag));
+      }));
+    }
+  }
+  const bool any_active_dispatch = !active_dispatches.empty();
+  std::vector<uint8_t> dispatch_skip_slots;
+  if (any_active_dispatch) {
+    RETURN_IF_FAIL(RunAllocSafe([&] {
+      dispatch_skip_slots.assign(compact_->layout.updates.size(), 0);
+    }));
+    for (size_t s = 0; s < compact_->layout.updates.size(); ++s) {
+      dispatch_skip_slots[s] =
+          dispatch_handled_agg[compact_->layout.updates[s]];
+    }
+    ++cond_agg_batches_;
+  }
+  const std::span<const uint8_t> dispatch_skip_span =
+      any_active_dispatch ? std::span<const uint8_t>(dispatch_skip_slots)
+                          : std::span<const uint8_t>{};
   for (size_t a = 0; a < na; ++a) {
     const AggregateExpression* agg = aggregates_[a];
     if (agg == nullptr) {
@@ -17896,6 +18631,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     CompactAggInputView& v = compact_agg_views_[a];
     v.agg_type = agg->GetType();
+    if (any_active_dispatch && dispatch_handled_agg[a] != 0) {
+      continue;
+    }
     v.is_partial_bytes = LambAggregateTraits::IsPartialSumAvgInput(*agg);
     if (agg_direct_slots_[a].is_count_star) {
       v.is_count_star = true;
@@ -18110,6 +18848,17 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         compact_->agg_expected_types[a] = compact_agg_views_[a].col_type;
       }
     }
+    if (any_active_dispatch) {
+      for (const auto& ag : active_dispatches) {
+        for (const auto& ap : ag.plan->arms) {
+          if (ap.is_count_one && ap.empty_is_zero) continue;
+          const VT exp_vt = ap.is_count_one ? VT::kInt64 : ap.value_type;
+          if (compact_->agg_expected_types[ap.agg_index] == VT::kNull) {
+            compact_->agg_expected_types[ap.agg_index] = exp_vt;
+          }
+        }
+      }
+    }
   };
   restore_latched_types();
 
@@ -18229,8 +18978,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const bool can_bypass_preagg = partition_.Partitioned() &&
                                  partitioner_ != nullptr && ng > 0 &&
                                  multiplicities.empty();
-  const bool bypass_preagg_now =
-      can_bypass_preagg && compact_->preagg_bypass_tiles_left > 0;
+  const bool bypass_preagg_now = can_bypass_preagg && !any_active_dispatch &&
+                                 compact_->preagg_bypass_tiles_left > 0;
 
   // R7d (GroupByLimitStop): for single-worker, non-partitioned GROUP BY ...
   // LIMIT K without ORDER BY or HAVING, stop admitting new keys once K groups
@@ -19253,6 +20002,374 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     return Status::kSuccess;
   };
+  auto apply_dispatch_groups = [&](size_t range_begin,
+                                   size_t range_end) -> Status {
+    if (!any_active_dispatch || range_begin >= range_end) {
+      return Status::kSuccess;
+    }
+    const uint32_t* gids = compact_gids_.data();
+    const AggStateLayout& sl = compact_sl;
+    const size_t range_rows = range_end - range_begin;
+    for (const auto& ag : active_dispatches) {
+      const auto& plan = *ag.plan;
+      const size_t k = plan.arms.size();
+      const int16_t* bids = ag.branch_ids.data();
+      if (ng == 0) {
+        uint8_t* rec0 = compact_->GroupPtr(0);
+        // Batch matched DOUBLE bits per arm through AccumulateDoubleTileK5b
+        // (ExactF64Sum::TryAddWindow3) and handle zero_on_false in O(k).
+        std::vector<std::vector<uint64_t>> dbl_bits;
+        bool has_dbl_arm = false;
+        for (size_t ai = 0; ai < k; ++ai) {
+          if (!plan.arms[ai].is_count_one &&
+              plan.arms[ai].value_type == VT::kDouble) {
+            has_dbl_arm = true;
+            break;
+          }
+        }
+        if (has_dbl_arm) {
+          RETURN_IF_FAIL(RunAllocSafe([&] { dbl_bits.resize(k); }));
+        }
+        for (size_t idx = range_begin; idx < range_end; ++idx) {
+          if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+          const int16_t b = bids[idx];
+          if (b < 0) continue;
+          const auto ai = static_cast<size_t>(b);
+          const auto& ap = plan.arms[ai];
+          const AggFieldLayout& f = sl.fields[ag.arm_slots[ai]];
+          if (ap.is_count_one && ap.empty_is_zero) {
+            RETURN_IF_FAIL(CheckAggregateCount(
+                AggStateLayout::LoadI64(rec0, f.count_offset), 1));
+            AggStateLayout::StoreI64(
+                rec0, f.count_offset,
+                AggStateLayout::LoadI64(rec0, f.count_offset) + 1);
+            continue;
+          }
+          if (ap.is_count_one) {
+            if (f.has_count) {
+              RETURN_IF_FAIL(CheckAggregateCount(
+                  AggStateLayout::LoadI64(rec0, f.count_offset), 1));
+              AggStateLayout::StoreI64(
+                  rec0, f.count_offset,
+                  AggStateLayout::LoadI64(rec0, f.count_offset) + 1);
+            }
+            const uint8_t cur_k = compact_->GetKind(rec0, f);
+            const platform::Int128 prior =
+                cur_k == CompactState::kKindEmpty
+                    ? platform::Int128{0}
+                    : AggStateLayout::LoadInt128(rec0, f);
+            AggStateLayout::StoreInt128(rec0, f, prior + 1);
+            compact_->SetKind(rec0, f, CompactState::kKindInt64);
+            continue;
+          }
+          const size_t vs = plan.arm_value_slot[ai];
+          if (!ap.value_is_imm) {
+            if (ag.value_all_null[vs]) continue;
+            const auto& vv = ag.value_views[vs];
+            const size_t pr = rows[idx];
+            if (!vv.nulls.empty() && vv.IsNull(pr)) continue;
+            if (ap.value_type == VT::kDouble) {
+              const uint64_t bval = std::bit_cast<uint64_t>(vv.DoubleAt(pr));
+              RETURN_IF_FAIL(
+                  RunAllocSafe([&] { dbl_bits[ai].push_back(bval); }));
+            } else {
+              if (f.has_count) {
+                RETURN_IF_FAIL(CheckAggregateCount(
+                    AggStateLayout::LoadI64(rec0, f.count_offset), 1));
+                AggStateLayout::StoreI64(
+                    rec0, f.count_offset,
+                    AggStateLayout::LoadI64(rec0, f.count_offset) + 1);
+              }
+              const uint8_t cur_k = compact_->GetKind(rec0, f);
+              const platform::Int128 prior =
+                  cur_k == CompactState::kKindEmpty
+                      ? platform::Int128{0}
+                      : AggStateLayout::LoadInt128(rec0, f);
+              AggStateLayout::StoreInt128(
+                  rec0, f, prior + static_cast<platform::Int128>(vv.i64[pr]));
+              compact_->SetKind(rec0, f, CompactState::kKindInt64);
+            }
+          } else if (ap.value_type == VT::kDouble) {
+            const auto bval = static_cast<uint64_t>(ap.value_imm_bits);
+            RETURN_IF_FAIL(RunAllocSafe([&] { dbl_bits[ai].push_back(bval); }));
+          } else {
+            if (f.has_count) {
+              RETURN_IF_FAIL(CheckAggregateCount(
+                  AggStateLayout::LoadI64(rec0, f.count_offset), 1));
+              AggStateLayout::StoreI64(
+                  rec0, f.count_offset,
+                  AggStateLayout::LoadI64(rec0, f.count_offset) + 1);
+            }
+            const uint8_t cur_k = compact_->GetKind(rec0, f);
+            const platform::Int128 prior =
+                cur_k == CompactState::kKindEmpty
+                    ? platform::Int128{0}
+                    : AggStateLayout::LoadInt128(rec0, f);
+            AggStateLayout::StoreInt128(
+                rec0, f,
+                prior + static_cast<platform::Int128>(ap.value_imm_bits));
+            compact_->SetKind(rec0, f, CompactState::kKindInt64);
+          }
+        }
+        // Track row-level unmatched counts for zero_on_false arms.
+        std::vector<uint64_t> row_matched_cnt;
+        if (plan.any_zero_on_false_sum) {
+          RETURN_IF_FAIL(RunAllocSafe([&] { row_matched_cnt.assign(k, 0); }));
+          for (size_t idx = range_begin; idx < range_end; ++idx) {
+            const int16_t b = bids[idx];
+            if (b >= 0) ++row_matched_cnt[static_cast<size_t>(b)];
+          }
+        }
+        for (size_t ai = 0; ai < k; ++ai) {
+          const auto& ap = plan.arms[ai];
+          const AggFieldLayout& f = sl.fields[ag.arm_slots[ai]];
+          const uint64_t unmatched = (ap.zero_on_false && !ap.empty_is_zero)
+                                         ? (range_rows - row_matched_cnt[ai])
+                                         : 0ULL;
+          if (!ap.is_count_one && ap.value_type == VT::kDouble) {
+            const auto& bits = dbl_bits[ai];
+            const size_t total_dbl = bits.size() + (unmatched > 0 ? 1U : 0U);
+            if (total_dbl == 0) continue;
+            if (f.has_count) {
+              const int64_t prev_c =
+                  AggStateLayout::LoadI64(rec0, f.count_offset);
+              const uint64_t add_c =
+                  static_cast<uint64_t>(bits.size()) + unmatched;
+              if (add_c > static_cast<uint64_t>(INT64_MAX) ||
+                  prev_c > INT64_MAX - static_cast<int64_t>(add_c)) {
+                return StatusError(SC::kIsInfinity, "aggregate count overflow");
+              }
+            }
+            ExactF64Sum staged;
+            int wbase = kDefaultK5bWindowBase;
+            uint8_t oow_streak = 0;
+            bool win_init = false;
+            size_t off = 0;
+            while (off < bits.size()) {
+              const size_t len =
+                  std::min(bits.size() - off,
+                           static_cast<size_t>(ExactF64Sum::kWindowMaxRows));
+              auto get_bits = [&](size_t j) noexcept -> uint64_t {
+                return bits[off + j];
+              };
+              if (!win_init) {
+                wbase = InitialK5bWindowBase(staged, len, get_bits);
+                win_init = true;
+              }
+              RETURN_IF_FAIL(AccumulateDoubleTileK5b(&staged, len, get_bits,
+                                                     &wbase, &oow_streak));
+              off += len;
+            }
+            if (unmatched > 0) {
+              auto get_zero = [](size_t) noexcept -> uint64_t { return 0ULL; };
+              if (!win_init) {
+                wbase = InitialK5bWindowBase(staged, 1, get_zero);
+              }
+              RETURN_IF_FAIL(AccumulateDoubleTileK5b(&staged, 1, get_zero,
+                                                     &wbase, &oow_streak));
+            }
+            if (staged.Seen()) {
+              const uint8_t cur_k = compact_->GetKind(rec0, f);
+              ExactF64Sum* dst = nullptr;
+              if (cur_k != CompactState::kKindExact) {
+                if (cur_k == CompactState::kKindDouble &&
+                    ExactF64Sum::TryAddBits(
+                        &staged,
+                        static_cast<uint64_t>(
+                            AggStateLayout::LoadI64(rec0, f.value_offset)),
+                        1) == 0) {
+                  return Status::kMemoryLimitExceeded;
+                }
+                RETURN_IF_FAIL(RunAllocSafe(
+                    [&] { dst = &compact_->sums.emplace_back(); }));
+                *dst = std::move(staged);
+              } else {
+                dst = CompactState::LoadExact(rec0, f);
+                RETURN_IF_FAIL(RunAllocSafe([&] { dst->Merge(staged); }));
+              }
+              CompactState::StoreExact(rec0, f, dst);
+              compact_->SetKind(rec0, f, CompactState::kKindExact);
+            }
+            if (f.has_count) {
+              AggStateLayout::StoreI64(
+                  rec0, f.count_offset,
+                  AggStateLayout::LoadI64(rec0, f.count_offset) +
+                      static_cast<int64_t>(bits.size() + unmatched));
+            }
+          } else if (unmatched > 0) {
+            if (f.has_count) {
+              const int64_t prev_c =
+                  AggStateLayout::LoadI64(rec0, f.count_offset);
+              if (unmatched > static_cast<uint64_t>(INT64_MAX) ||
+                  prev_c > INT64_MAX - static_cast<int64_t>(unmatched)) {
+                return StatusError(SC::kIsInfinity, "aggregate count overflow");
+              }
+              AggStateLayout::StoreI64(
+                  rec0, f.count_offset,
+                  prev_c + static_cast<int64_t>(unmatched));
+            }
+            if (compact_->GetKind(rec0, f) == CompactState::kKindEmpty) {
+              AggStateLayout::StoreInt128(rec0, f, platform::Int128{0});
+              compact_->SetKind(rec0, f, CompactState::kKindInt64);
+            }
+          }
+        }
+        continue;
+      }
+
+      // ng > 0: single pass updating ONLY rec[arms[branch_id]] per row.
+      std::unordered_map<uint32_t, uint64_t> gid_rows;
+      std::unordered_map<uint64_t, uint64_t> gid_arm_matched;
+      for (size_t idx = range_begin; idx < range_end; ++idx) {
+        if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+        const uint32_t gid = gids[idx];
+        const int16_t b = bids[idx];
+        if (plan.any_zero_on_false_sum) {
+          RETURN_IF_FAIL(RunAllocSafe([&] {
+            ++gid_rows[gid];
+            if (b >= 0) {
+              const uint8_t z = ag.arm_zero_idx[static_cast<size_t>(b)];
+              if (z != 0xFFU) {
+                ++gid_arm_matched[(static_cast<uint64_t>(gid) << 8U) | z];
+              }
+            }
+          }));
+        }
+        if (b < 0) continue;
+        const auto ai = static_cast<size_t>(b);
+        const auto& ap = plan.arms[ai];
+        uint8_t* rec = compact_->GroupPtr(gid);
+        const AggFieldLayout& f = sl.fields[ag.arm_slots[ai]];
+        if (ap.is_count_one && ap.empty_is_zero) {
+          RETURN_IF_FAIL(CheckAggregateCount(
+              AggStateLayout::LoadI64(rec, f.count_offset), 1));
+          AggStateLayout::StoreI64(
+              rec, f.count_offset,
+              AggStateLayout::LoadI64(rec, f.count_offset) + 1);
+          continue;
+        }
+        if (ap.is_count_one) {
+          if (f.has_count) {
+            RETURN_IF_FAIL(CheckAggregateCount(
+                AggStateLayout::LoadI64(rec, f.count_offset), 1));
+            AggStateLayout::StoreI64(
+                rec, f.count_offset,
+                AggStateLayout::LoadI64(rec, f.count_offset) + 1);
+          }
+          const uint8_t cur_k = compact_->GetKind(rec, f);
+          const platform::Int128 prior =
+              cur_k == CompactState::kKindEmpty
+                  ? platform::Int128{0}
+                  : AggStateLayout::LoadInt128(rec, f);
+          AggStateLayout::StoreInt128(rec, f, prior + 1);
+          compact_->SetKind(rec, f, CompactState::kKindInt64);
+          continue;
+        }
+        if (!ap.value_is_imm) {
+          const size_t vs = plan.arm_value_slot[ai];
+          if (ag.value_all_null[vs]) continue;
+          const auto& vv = ag.value_views[vs];
+          const size_t pr = rows[idx];
+          if (!vv.nulls.empty() && vv.IsNull(pr)) continue;
+          if (ap.value_type == VT::kDouble) {
+            if (f.has_count) {
+              RETURN_IF_FAIL(CheckAggregateCount(
+                  AggStateLayout::LoadI64(rec, f.count_offset), 1));
+            }
+            RETURN_IF_FAIL(RunAllocSafe([&] {
+              compact_->AddDoubleExactLazy(rec, f, vv.DoubleAt(pr));
+            }));
+          } else {
+            if (f.has_count) {
+              RETURN_IF_FAIL(CheckAggregateCount(
+                  AggStateLayout::LoadI64(rec, f.count_offset), 1));
+              AggStateLayout::StoreI64(
+                  rec, f.count_offset,
+                  AggStateLayout::LoadI64(rec, f.count_offset) + 1);
+            }
+            const uint8_t cur_k = compact_->GetKind(rec, f);
+            const platform::Int128 prior =
+                cur_k == CompactState::kKindEmpty
+                    ? platform::Int128{0}
+                    : AggStateLayout::LoadInt128(rec, f);
+            AggStateLayout::StoreInt128(
+                rec, f, prior + static_cast<platform::Int128>(vv.i64[pr]));
+            compact_->SetKind(rec, f, CompactState::kKindInt64);
+          }
+        } else if (ap.value_type == VT::kDouble) {
+          if (f.has_count) {
+            RETURN_IF_FAIL(CheckAggregateCount(
+                AggStateLayout::LoadI64(rec, f.count_offset), 1));
+          }
+          const double dv = std::bit_cast<double>(ap.value_imm_bits);
+          RETURN_IF_FAIL(
+              RunAllocSafe([&] { compact_->AddDoubleExactLazy(rec, f, dv); }));
+        } else {
+          if (f.has_count) {
+            RETURN_IF_FAIL(CheckAggregateCount(
+                AggStateLayout::LoadI64(rec, f.count_offset), 1));
+            AggStateLayout::StoreI64(
+                rec, f.count_offset,
+                AggStateLayout::LoadI64(rec, f.count_offset) + 1);
+          }
+          const uint8_t cur_k = compact_->GetKind(rec, f);
+          const platform::Int128 prior =
+              cur_k == CompactState::kKindEmpty
+                  ? platform::Int128{0}
+                  : AggStateLayout::LoadInt128(rec, f);
+          AggStateLayout::StoreInt128(
+              rec, f, prior + static_cast<platform::Int128>(ap.value_imm_bits));
+          compact_->SetKind(rec, f, CompactState::kKindInt64);
+        }
+      }
+      if (plan.any_zero_on_false_sum) {
+        for (const auto& [gid, total] : gid_rows) {
+          uint8_t* rec = compact_->GroupPtr(gid);
+          for (size_t ai = 0; ai < k; ++ai) {
+            const uint8_t z = ag.arm_zero_idx[ai];
+            if (z == 0xFFU) continue;
+            const auto it =
+                gid_arm_matched.find((static_cast<uint64_t>(gid) << 8U) | z);
+            const uint64_t m = it != gid_arm_matched.end() ? it->second : 0ULL;
+            if (total <= m) continue;
+            const uint64_t unmatched = total - m;
+            const auto& ap = plan.arms[ai];
+            const AggFieldLayout& f = sl.fields[ag.arm_slots[ai]];
+            if (f.has_count) {
+              const int64_t prev_c =
+                  AggStateLayout::LoadI64(rec, f.count_offset);
+              if (unmatched > static_cast<uint64_t>(INT64_MAX) ||
+                  prev_c > INT64_MAX - static_cast<int64_t>(unmatched)) {
+                return StatusError(SC::kIsInfinity, "aggregate count overflow");
+              }
+            }
+            if (!ap.is_count_one && ap.value_type == VT::kDouble) {
+              RETURN_IF_FAIL(RunAllocSafe(
+                  [&] { compact_->AddDoubleExactLazy(rec, f, 0.0); }));
+              if (f.has_count && unmatched > 1) {
+                AggStateLayout::StoreI64(
+                    rec, f.count_offset,
+                    AggStateLayout::LoadI64(rec, f.count_offset) +
+                        static_cast<int64_t>(unmatched - 1));
+              }
+            } else {
+              if (f.has_count) {
+                AggStateLayout::StoreI64(
+                    rec, f.count_offset,
+                    AggStateLayout::LoadI64(rec, f.count_offset) +
+                        static_cast<int64_t>(unmatched));
+              }
+              if (compact_->GetKind(rec, f) == CompactState::kKindEmpty) {
+                AggStateLayout::StoreInt128(rec, f, platform::Int128{0});
+                compact_->SetKind(rec, f, CompactState::kKindInt64);
+              }
+            }
+          }
+        }
+      }
+    }
+    return Status::kSuccess;
+  };
   if (ng == 0) {
     // The empty key has one state tuple and no hash table. The group ID
     // vector is value-initialized and never receives nonzero IDs.
@@ -19424,6 +20541,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         size_t skipped_count = 0;
         for (size_t a = 0; a < width; ++a) {
           if (aggregates_[updates[a]] == nullptr) continue;
+          if (any_active_dispatch && dispatch_skip_slots[a] != 0) {
+            skip[a] = 1;
+            continue;
+          }
           const CompactAggInputView& av = compact_agg_views_[updates[a]];
           if (av.is_count_star || av.all_null || av.f64 == nullptr ||
               (av.agg_type != AT::kSum && av.agg_type != AT::kAvg)) {
@@ -19510,12 +20631,18 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                   AggStateLayout::LoadI64(rec0, f.count_offset) + s_added[a]);
             }
           }
+          // Run dispatch groups only after K5b slots are committed so
+          // rollback_sums() can never pop across dispatch-appended ExactF64Sum
+          // entries.
+          RETURN_IF_FAIL(apply_dispatch_groups(0, active_rows));
+          (void)SyncCompactSumStorage();
           *handled = true;
           return Status::kSuccess;
         }
       }
     }
-    RETURN_IF_FAIL(apply_aggregates(0, active_rows));
+    RETURN_IF_FAIL(apply_aggregates(0, active_rows, dispatch_skip_span));
+    RETURN_IF_FAIL(apply_dispatch_groups(0, active_rows));
     (void)SyncCompactSumStorage();
     *handled = true;
     return Status::kSuccess;
@@ -19525,7 +20652,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   bool has_last_i64_key = false;
   bool has_last_pair_key = false;
   auto spill_prefix = [&](size_t end) -> Status {
-    RETURN_IF_FAIL(apply_aggregates(agg_batch_start, end));
+    RETURN_IF_FAIL(apply_aggregates(agg_batch_start, end, dispatch_skip_span));
+    RETURN_IF_FAIL(apply_dispatch_groups(agg_batch_start, end));
     agg_batch_start = end;
     RETURN_IF_FAIL(EnsurePartitioner(ctx));
     RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
@@ -20556,7 +21684,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
         return Status::kSuccess;
       };
-      const PreparedGroupedJit prep = prepare_grouped_jit(active_rows, {}, 0);
+      const PreparedGroupedJit prep =
+          prepare_grouped_jit(active_rows, dispatch_skip_span, 0);
       if (prep.kernel != nullptr) {
         size_t pos = tile_start;
         if (compact_->num_groups == 0) {
@@ -20939,7 +22068,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           }
           if (gid == CompactState::kEmptyBucket) {
             if (agg_batch_start < idx) {
-              RETURN_IF_FAIL(apply_aggregates(agg_batch_start, idx));
+              RETURN_IF_FAIL(
+                  apply_aggregates(agg_batch_start, idx, dispatch_skip_span));
+              RETURN_IF_FAIL(apply_dispatch_groups(agg_batch_start, idx));
             }
             agg_batch_start = idx + 1;
             continue;
@@ -20966,7 +22097,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           ++tile_misses;
         }
         if (large_any_str_tile) {
-          RETURN_IF_FAIL(apply_aggregates(agg_batch_start, idx + 1));
+          RETURN_IF_FAIL(
+              apply_aggregates(agg_batch_start, idx + 1, dispatch_skip_span));
+          RETURN_IF_FAIL(apply_dispatch_groups(agg_batch_start, idx + 1));
           agg_batch_start = idx + 1;
           if (!SyncCompactSumStorage() || exceeds_after_grow(0)) {
             RETURN_IF_FAIL(spill_prefix(idx + 1));
@@ -20977,7 +22110,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
   }
   if (agg_batch_start < active_rows) {
-    RETURN_IF_FAIL(apply_aggregates(agg_batch_start, active_rows));
+    RETURN_IF_FAIL(
+        apply_aggregates(agg_batch_start, active_rows, dispatch_skip_span));
+    RETURN_IF_FAIL(apply_dispatch_groups(agg_batch_start, active_rows));
   }
   {
     const size_t before_mem = mem_bytes_;
@@ -21159,7 +22294,8 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   ChildBatch local_children;
   ChildBatch* active_children = &local_children;
   if (all_combinable_ && child_stages_ &&
-      (child_stages_->want_jit || child_stages_->dag)) {
+      (child_stages_->want_jit || child_stages_->dag ||
+       child_stages_->has_dispatch)) {
     if (!child_batch_) {
       RETURN_IF_FAIL(RunAllocSafe([&] {
         child_batch_ = std::make_unique<ChildBatch>();

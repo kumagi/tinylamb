@@ -14021,5 +14021,236 @@ TEST(PipelineP3aTest, PaxIntBetweenSqlParityAndUnsignedNotBetween) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3aTest, E23K20GroupedConditionalAggDispatchParity) {
+  const std::string db_name = "e23_k20_dispatch_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine engine(*db);
+
+  auto exec_rows = [&](TransactionContext& tc,
+                       const std::string& sql) -> std::vector<Row> {
+    auto r = engine.Execute(tc, sql);
+    if (!r.HasValue()) {
+      ADD_FAILURE() << sql << ": " << engine.LastError();
+      return {};
+    }
+    return r.Value().Collect();
+  };
+
+  auto w = db->BeginContext();
+  (void)exec_rows(w,
+                  "CREATE TABLE sales ("
+                  "g INT64, d_day STRING, d_ci STRING COLLATE 'und:ci', "
+                  "d_int INT64, d_date DATE, p_i64 INT64, p_f64 DOUBLE)");
+  // Cover: all 7 days (Q59), NULL discriminant, NULL value, unmatched day,
+  // matched-only-NULL vs matched-NULL+unmatched, -0.0, +0.0, NaN, cancellation,
+  // und:ci mixed case, and duplicate rows across TLCS dictionary encoding.
+  std::string ins =
+      "INSERT INTO sales VALUES "
+      "(1, 'Sunday', 'sunday', 1, DATE '2024-01-01', 10, 1.5), "
+      "(1, 'Monday', 'MONDAY', 2, DATE '2024-01-02', 20, 2.5), "
+      "(1, 'Tuesday', 'tUeSdAy', 1, DATE '2024-01-01', NULL, NULL), "
+      "(1, 'Wednesday', 'Wednesday', 3, DATE '2024-01-03', 40, 1e16), "
+      "(1, 'Wednesday', 'wednesday', 3, DATE '2024-01-03', 5, 1.0), "
+      "(1, 'Wednesday', 'WEDNESDAY', 3, DATE '2024-01-03', -5, -1e16), "
+      "(1, 'Thursday', 'thursday', 2, DATE '2024-01-02', 50, -0.0), "
+      "(1, 'Friday', 'friday', 2, DATE '2024-01-02', 60, 0.0), "
+      "(1, 'Saturday', 'saturday', 1, DATE '2024-01-01', 70, 7.0), "
+      "(1, NULL, NULL, NULL, NULL, 999, 999.0), "
+      "(1, 'Other', 'other', 99, DATE '2024-01-09', 888, 888.0), "
+      "(2, 'Monday', 'monday', 2, DATE '2024-01-02', NULL, NULL), "
+      "(3, 'Other', 'other', 99, DATE '2024-01-09', 1, 1.0), "
+      "(4, 'Thursday', 'thursday', 2, DATE '2024-01-02', 3, -0.0), "
+      "(4, 'Friday', 'friday', 2, DATE '2024-01-02', 4, 0.0)";
+  for (int rep = 0; rep < 3; ++rep) {
+    ins += ", (5, 'Monday', 'MONDAY', 1, DATE '2024-01-01', 10, 0.25)";
+    ins += ", (5, 'Tuesday', 'tuesday', 2, DATE '2024-01-02', 20, 0.5)";
+  }
+  ins +=
+      ", (6, 'Monday', 'monday', 1, DATE '2024-01-01', 1, "
+      "IEEE_DIVIDE(0.0, 0.0))";
+  ins +=
+      ", (7, 'Monday', 'monday', 1, DATE '2024-01-01', 1, "
+      "IEEE_DIVIDE(1.0, 0.0))";
+  ins +=
+      ", (7, 'Tuesday', 'tuesday', 2, DATE '2024-01-02', 1, "
+      "IEEE_DIVIDE(-1.0, 0.0))";
+  (void)exec_rows(w, ins);
+  ASSERT_SUCCESS(w.PreCommit());
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "sales"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  auto explain_text = [&](const std::string& sql) -> std::string {
+    const auto rows = exec_rows(ro, "EXPLAIN ANALYZE " + sql);
+    std::string out;
+    for (const Row& r : rows) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        out += r[0].AsString();
+        out += '\n';
+      }
+    }
+    return out;
+  };
+  // 1. Grouped 7-day Q59 shape (ELSE NULL).
+  const std::string q59_sql =
+      "SELECT g, "
+      "SUM(CASE WHEN d_day = 'Sunday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Monday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Tuesday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Wednesday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Thursday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Friday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Saturday' THEN p_f64 END) "
+      "FROM sales GROUP BY g ORDER BY g";
+  const auto q59 = exec_rows(ro, q59_sql);
+  EXPECT_NE(explain_text(q59_sql).find("cond_agg_batches="), std::string::npos);
+  ASSERT_EQ(q59.size(), 7U);
+  EXPECT_EQ(q59[0][0].AsInt64(), 1);
+  EXPECT_DOUBLE_EQ(q59[0][1].AsDouble(), 1.5);
+  EXPECT_DOUBLE_EQ(q59[0][2].AsDouble(), 2.5);
+  EXPECT_TRUE(q59[0][3].IsNull());
+  EXPECT_DOUBLE_EQ(q59[0][4].AsDouble(), 1.0);  // exact cancellation
+  EXPECT_DOUBLE_EQ(q59[0][5].AsDouble(), 0.0);
+  EXPECT_TRUE(std::signbit(q59[0][5].AsDouble()));  // -0.0 preserved
+  EXPECT_DOUBLE_EQ(q59[0][6].AsDouble(), 0.0);
+  EXPECT_FALSE(std::signbit(q59[0][6].AsDouble()));  // +0.0 preserved
+  EXPECT_DOUBLE_EQ(q59[0][7].AsDouble(), 7.0);
+  EXPECT_EQ(q59[1][0].AsInt64(), 2);
+  EXPECT_TRUE(q59[1][2].IsNull());  // matched NULL only -> NULL
+  EXPECT_EQ(q59[2][0].AsInt64(), 3);
+  EXPECT_TRUE(q59[2][2].IsNull());  // unmatched only with ELSE NULL -> NULL
+  EXPECT_EQ(q59[4][0].AsInt64(), 5);
+  EXPECT_DOUBLE_EQ(q59[4][2].AsDouble(), 0.75);
+  EXPECT_DOUBLE_EQ(q59[4][3].AsDouble(), 1.5);
+  EXPECT_EQ(q59[5][0].AsInt64(), 6);
+  EXPECT_TRUE(std::isnan(q59[5][2].AsDouble()));
+  EXPECT_EQ(q59[6][0].AsInt64(), 7);
+  EXPECT_TRUE(std::isinf(q59[6][2].AsDouble()));
+  EXPECT_GT(q59[6][2].AsDouble(), 0.0);
+  EXPECT_TRUE(std::isinf(q59[6][3].AsDouble()));
+  EXPECT_LT(q59[6][3].AsDouble(), 0.0);
+
+  // 2. ELSE 0 / ELSE 0.0 vs ELSE NULL (incl. AVG and matched-NULL cases).
+  const auto else_rows =
+      exec_rows(ro,
+                "SELECT g, "
+                "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END), "
+                "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 END), "
+                "AVG(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END), "
+                "SUM(CASE WHEN d_day = 'Thursday' THEN p_f64 ELSE 0.0 END), "
+                "SUM(CASE WHEN d_day = 'Tuesday' THEN p_i64 ELSE 0 END) "
+                "FROM sales WHERE g IN (1, 2, 3, 4) GROUP BY g ORDER BY g");
+  ASSERT_EQ(else_rows.size(), 4U);
+  // g=1: Monday=20 (11 rows total -> avg = 20/11); Tuesday matched NULL + 10
+  // unmatched -> 0; Thursday matched -0.0 + 10 unmatched (+0.0) -> +0.0.
+  EXPECT_EQ(else_rows[0][1].AsInt64(), 20);
+  EXPECT_EQ(else_rows[0][2].AsInt64(), 20);
+  EXPECT_NEAR(else_rows[0][3].AsDouble(), 20.0 / 11.0, 1e-12);
+  EXPECT_DOUBLE_EQ(else_rows[0][4].AsDouble(), 0.0);
+  EXPECT_FALSE(std::signbit(else_rows[0][4].AsDouble()));
+  EXPECT_EQ(else_rows[0][5].AsInt64(), 0);
+  // g=2: single row (Monday, NULL) -> ELSE 0 is never taken -> NULL!
+  EXPECT_TRUE(else_rows[1][1].IsNull());
+  EXPECT_TRUE(else_rows[1][2].IsNull());
+  // g=3: single row (Other, 1) -> unmatched -> ELSE 0 yields 0; ELSE NULL ->
+  // NULL.
+  EXPECT_EQ(else_rows[2][1].AsInt64(), 0);
+  EXPECT_TRUE(else_rows[2][2].IsNull());
+  EXPECT_DOUBLE_EQ(else_rows[2][3].AsDouble(), 0.0);
+
+  // 3. Ungrouped (ng == 0) incl. exact cancellation, plain K5b SUM(DOUBLE)
+  // alongside dispatch group, and empty input.
+  const std::string ungrouped_sql =
+      "SELECT "
+      "SUM(p_f64), "
+      "SUM(CASE WHEN d_day = 'Wednesday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Thursday' THEN p_f64 END), "
+      "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END), "
+      "COUNT(CASE WHEN d_day = 'Friday' THEN 1 END) "
+      "FROM sales WHERE g IN (1, 2, 3, 4, 5)";
+  const auto ungrouped = exec_rows(ro, ungrouped_sql);
+  EXPECT_NE(explain_text(ungrouped_sql).find("cond_agg_batches="),
+            std::string::npos);
+  ASSERT_EQ(ungrouped.size(), 1U);
+  EXPECT_DOUBLE_EQ(ungrouped[0][0].AsDouble(), 1902.25);
+  EXPECT_DOUBLE_EQ(ungrouped[0][1].AsDouble(), 1.0);
+  EXPECT_DOUBLE_EQ(ungrouped[0][2].AsDouble(), 0.0);
+  EXPECT_TRUE(std::signbit(ungrouped[0][2].AsDouble()));
+  EXPECT_EQ(ungrouped[0][3].AsInt64(), 50);
+  EXPECT_EQ(ungrouped[0][4].AsInt64(), 2);
+
+  const auto empty =
+      exec_rows(ro,
+                "SELECT "
+                "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END), "
+                "SUM(CASE WHEN d_day = 'Tuesday' THEN p_f64 END), "
+                "COUNT(CASE WHEN d_day = 'Monday' THEN 1 END) "
+                "FROM sales WHERE g = 9999");
+  ASSERT_EQ(empty.size(), 1U);
+  EXPECT_TRUE(empty[0][0].IsNull());
+  EXPECT_TRUE(empty[0][1].IsNull());
+  EXPECT_EQ(empty[0][2].AsInt64(), 0);
+
+  // 4. und:ci collation end-to-end parity. (LambProjectionStage::Match
+  // currently rejects und:ci, so this exercises the canonical fallback path;
+  // E23 und:ci rejection & BuildDiscriminantDictLut folding are covered in
+  // StageOptTest.E23DiscriminantDispatchOverlapCollationAndDictLut.)
+  const auto ci_rows =
+      exec_rows(ro,
+                "SELECT g, "
+                "SUM(CASE WHEN d_ci = 'Monday' THEN p_i64 END), "
+                "SUM(CASE WHEN d_ci = 'TUESDAY' THEN p_i64 END), "
+                "COUNT(CASE WHEN d_ci = 'wednesday' THEN 1 END) "
+                "FROM sales WHERE g IN (1, 5) GROUP BY g ORDER BY g");
+  ASSERT_EQ(ci_rows.size(), 2U);
+  EXPECT_EQ(ci_rows[0][1].AsInt64(), 20);
+  EXPECT_TRUE(ci_rows[0][2].IsNull());
+  EXPECT_EQ(ci_rows[0][3].AsInt64(), 3);
+  EXPECT_EQ(ci_rows[1][1].AsInt64(), 30);
+  EXPECT_EQ(ci_rows[1][2].AsInt64(), 60);
+  EXPECT_EQ(ci_rows[1][3].AsInt64(), 0);
+
+  // 5. Overlapping constants across 2 separate aggregates (must reject E23
+  // dispatch and still return exact doubled sum).
+  const std::string overlap_sql =
+      "SELECT g, "
+      "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 END), "
+      "SUM(CASE WHEN d_day = 'Monday' THEN p_i64 ELSE 0 END) "
+      "FROM sales WHERE g IN (1, 5) GROUP BY g ORDER BY g";
+  const auto overlap_rows = exec_rows(ro, overlap_sql);
+  EXPECT_EQ(explain_text(overlap_sql).find("cond_agg_batches="),
+            std::string::npos);
+  ASSERT_EQ(overlap_rows.size(), 2U);
+  EXPECT_EQ(overlap_rows[0][1].AsInt64(), 20);
+  EXPECT_EQ(overlap_rows[0][2].AsInt64(), 20);
+  EXPECT_EQ(overlap_rows[1][1].AsInt64(), 30);
+  EXPECT_EQ(overlap_rows[1][2].AsInt64(), 30);
+
+  // 6. INT64 and DATE discriminants.
+  const auto id_rows =
+      exec_rows(ro,
+                "SELECT g, "
+                "SUM(CASE WHEN d_int = 1 THEN p_i64 END), "
+                "SUM(CASE WHEN d_int = 2 THEN p_i64 END), "
+                "SUM(CASE WHEN d_date = DATE '2024-01-01' THEN p_i64 END), "
+                "SUM(CASE WHEN d_date = DATE '2024-01-02' THEN p_i64 END) "
+                "FROM sales WHERE g IN (1, 5) GROUP BY g ORDER BY g");
+  ASSERT_EQ(id_rows.size(), 2U);
+  EXPECT_EQ(id_rows[0][1].AsInt64(), 80);
+  EXPECT_EQ(id_rows[0][2].AsInt64(), 130);
+  EXPECT_EQ(id_rows[0][3].AsInt64(), 80);
+  EXPECT_EQ(id_rows[0][4].AsInt64(), 130);
+  EXPECT_EQ(id_rows[1][1].AsInt64(), 30);
+  EXPECT_EQ(id_rows[1][2].AsInt64(), 60);
+  EXPECT_EQ(id_rows[1][3].AsInt64(), 30);
+  EXPECT_EQ(id_rows[1][4].AsInt64(), 60);
+
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

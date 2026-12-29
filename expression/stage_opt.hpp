@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -414,6 +415,75 @@ struct StageWpGuard {
 [[nodiscard]] std::optional<int64_t> CombineConditionalAggResult(
     const ConditionalAggMask& mask, uint64_t group_rows, uint64_t matched_rows,
     std::optional<int64_t> agg_val) noexcept;
+
+// E23: maximum mutually exclusive arms in one multi-way discriminant dispatch
+// group so `int16_t` dictionary LUT entries remain in `[-1, 254]`.
+inline constexpr size_t kMaxDiscriminantArms = 255;
+
+// E23: single discrete constant matched by an arm (exact types only:
+// INT64/UINT64, DATE, TIME, VARCHAR; DOUBLE is intentionally excluded).
+struct DiscriminantDispatchKey {
+  ValueType type{ValueType::kNull};
+  bool is_unsigned{false};
+  int64_t int_val{0};
+  std::string str_val{};
+  bool operator==(const DiscriminantDispatchKey&) const = default;
+};
+
+// E23: one mutually exclusive conditional aggregate arm belonging to a
+// `DiscriminantDispatchGroup`.
+struct DiscriminantDispatchArm {
+  size_t agg_index{0};
+  ConditionalAggKind agg_kind{ConditionalAggKind::kSum};
+  std::vector<DiscriminantDispatchKey> keys;
+  uint32_t value_id{0};
+  bool has_value_expr{false};
+  bool is_count_one{false};
+  bool zero_on_false{false};
+  bool empty_is_zero{false};
+  bool operator==(const DiscriminantDispatchArm&) const = default;
+};
+
+// E23: k >= 2 mutually exclusive conditional aggregate arms sharing one pure
+// discrete discriminant column under a single `Collation` and signedness.
+struct DiscriminantDispatchGroup {
+  size_t disc_column{0};
+  ValueType disc_type{ValueType::kNull};
+  bool disc_is_unsigned{false};
+  Collation collation{Collation::kNone};
+  std::vector<DiscriminantDispatchArm> arms;
+  bool operator==(const DiscriminantDispatchGroup&) const = default;
+};
+
+// E23: candidate aggregate child program supplied to
+// `TryExtractDiscriminantDispatchGroups`.
+struct DiscriminantArmCandidate {
+  const LambScalar* program{nullptr};
+  size_t agg_index{0};
+  ConditionalAggKind agg_kind{ConditionalAggKind::kSum};
+  std::span<const size_t> input_columns{};
+  Collation collation{Collation::kNone};
+  bool disc_is_unsigned{false};
+  bool has_opaque_or_param{false};
+  std::span<const int64_t> frame_literals{};
+};
+
+// E23: detects groups of k >= 2 mutually exclusive `CASE WHEN d = c_i THEN v_i
+// [ELSE 0/NULL] END`, `d = c1 OR d = c2`, `COUNT(CASE WHEN ... THEN 1 END)`, or
+// `COUNTIF(...)` arms sharing one pure discrete discriminant column. Fails
+// closed on duplicate/colliding constants (under exact `Collation`, incl.
+// `und:ci`), `d = NULL`, mixed types/signedness/collations, volatile/throwing
+// discriminants, `kDerivedFrame`, or `> kMaxDiscriminantArms` arms.
+[[nodiscard]] std::vector<DiscriminantDispatchGroup>
+TryExtractDiscriminantDispatchGroups(
+    std::span<const DiscriminantArmCandidate> candidates);
+
+// E23 (FreqScope=Dict): fills `out_lut[i]` with the unique arm index in
+// `[0, group.arms.size())` matching `dict_values[i]` under `group.collation`,
+// or `-1` for NULL, type/signedness/collation mismatch, or non-matching values.
+void BuildDiscriminantDictLut(const DiscriminantDispatchGroup& group,
+                              std::span<const Value> dict_values,
+                              std::span<int16_t> out_lut) noexcept;
 
 // L5a cache-aware tile-sizing parameters. Returns a 64-row multiple in
 // [64, 4096], clamped to <= 1024 (`kDefaultVectorSize` and

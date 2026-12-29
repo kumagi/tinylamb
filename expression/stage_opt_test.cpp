@@ -5271,5 +5271,548 @@ TEST(StageOptTest, EncodedStageConstNullDoubleAndDateNullRowsRemainSound) {
   EXPECT_EQ(static_cast<int64_t>(out[3]), kDateMaxDays);
 }
 
+namespace {
+
+std::vector<int64_t> PackStrWords(std::string_view sv) {
+  const size_t wc = (sv.size() + 7U) / 8U;
+  std::vector<int64_t> words(wc, 0);
+  if (!sv.empty()) {
+    std::memcpy(words.data(), sv.data(), sv.size());
+  }
+  return words;
+}
+
+LambScalar MakeStrCaseArm(std::string_view day, ValueType val_type,
+                          std::optional<int64_t> else_i64,
+                          bool else_double_zero = false,
+                          bool else_neg_zero = false) {
+  const auto words = PackStrWords(day);
+  const auto len = static_cast<uint32_t>(day.size());
+  std::vector<Inst> ops = {
+      {Kind::kInput, 0, 0, {}, VT::kVarChar},  // 0: d_day_name
+      {Kind::kInput, 1, 0, {}, val_type},      // 1: price
+      {Kind::kImm, 0, len, {}, VT::kVarChar},  // 2: '<day>'
+  };
+  uint32_t else_id = 3;
+  std::vector<int64_t> imms = words;
+  if (else_i64.has_value()) {
+    ops.push_back(
+        {Kind::kImm, static_cast<uint32_t>(imms.size()), 0, {}, VT::kInt64});
+    imms.push_back(*else_i64);
+  } else if (else_double_zero || else_neg_zero) {
+    ops.push_back(
+        {Kind::kImm, static_cast<uint32_t>(imms.size()), 0, {}, VT::kDouble});
+    imms.push_back(std::bit_cast<int64_t>(else_neg_zero ? -0.0 : 0.0));
+  } else {
+    ops.push_back({Kind::kNull, 0, 0, {}, val_type});
+  }
+  ops.push_back({Kind::kBinary, 0, 2, Op::kEquals});   // 4
+  ops.push_back({Kind::kSelect, 4, 0, {}, val_type});  // 5
+  LambScalar prog{std::move(ops), {}, {}, {1, else_id}, std::move(imms)};
+  return prog;
+}
+
+}  // namespace
+
+TEST(StageOptTest, E23DiscriminantDispatchSevenDayQ59AndElseModes) {
+  const std::array<std::string_view, 7> kDays = {
+      "Sunday",   "Monday", "Tuesday",  "Wednesday",
+      "Thursday", "Friday", "Saturday",
+  };
+  std::vector<LambScalar> progs;
+  progs.reserve(kDays.size());
+  for (const auto d : kDays) {
+    progs.push_back(MakeStrCaseArm(d, VT::kDouble, std::nullopt));
+    ASSERT_TRUE(progs.back().Valid());
+  }
+  std::vector<DiscriminantArmCandidate> cands;
+  for (size_t i = 0; i < kDays.size(); ++i) {
+    cands.push_back(DiscriminantArmCandidate{
+        .program = &progs[i],
+        .agg_index = i,
+        .agg_kind = ConditionalAggKind::kSum,
+    });
+  }
+
+  const auto groups = TryExtractDiscriminantDispatchGroups(cands);
+
+  ASSERT_EQ(groups.size(), 1U);
+  EXPECT_EQ(groups[0].disc_column, 0U);
+  EXPECT_EQ(groups[0].disc_type, VT::kVarChar);
+  EXPECT_FALSE(groups[0].disc_is_unsigned);
+  EXPECT_EQ(groups[0].collation, Collation::kNone);
+  ASSERT_EQ(groups[0].arms.size(), 7U);
+  for (size_t i = 0; i < 7; ++i) {
+    EXPECT_EQ(groups[0].arms[i].agg_index, i);
+    EXPECT_TRUE(groups[0].arms[i].has_value_expr);
+    EXPECT_FALSE(groups[0].arms[i].is_count_one);
+    EXPECT_FALSE(groups[0].arms[i].zero_on_false);
+    EXPECT_FALSE(groups[0].arms[i].empty_is_zero);
+    ASSERT_EQ(groups[0].arms[i].keys.size(), 1U);
+    EXPECT_EQ(groups[0].arms[i].keys[0].str_val, kDays[i]);
+  }
+
+  // ELSE 0 / ELSE +0.0 vs ELSE NULL; -0.0 rejected.
+  const LambScalar arm_zero_i = MakeStrCaseArm("Mon", VT::kInt64, 0);
+  const LambScalar arm_zero_d =
+      MakeStrCaseArm("Tue", VT::kDouble, std::nullopt, true, false);
+  const LambScalar arm_null = MakeStrCaseArm("Wed", VT::kInt64, std::nullopt);
+  const LambScalar arm_neg_zero =
+      MakeStrCaseArm("Thu", VT::kDouble, std::nullopt, false, true);
+  ASSERT_TRUE(arm_zero_i.Valid());
+  ASSERT_TRUE(arm_zero_d.Valid());
+  ASSERT_TRUE(arm_null.Valid());
+  ASSERT_TRUE(arm_neg_zero.Valid());
+  const std::array<DiscriminantArmCandidate, 3> else_cands{{
+      {.program = &arm_zero_i,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_zero_d,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_null,
+       .agg_index = 2,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  const auto else_groups = TryExtractDiscriminantDispatchGroups(else_cands);
+  ASSERT_EQ(else_groups.size(), 1U);
+  ASSERT_EQ(else_groups[0].arms.size(), 3U);
+  EXPECT_TRUE(else_groups[0].arms[0].zero_on_false);
+  EXPECT_TRUE(else_groups[0].arms[1].zero_on_false);
+  EXPECT_FALSE(else_groups[0].arms[2].zero_on_false);
+
+  const std::array<DiscriminantArmCandidate, 2> neg_zero_cands{{
+      {.program = &arm_zero_d,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_neg_zero,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(neg_zero_cands).empty());
+}
+
+TEST(StageOptTest, E23DiscriminantDispatchOverlapCollationAndDictLut) {
+  const LambScalar arm_a1 = MakeStrCaseArm("a", VT::kInt64, std::nullopt);
+  const LambScalar arm_a2 = MakeStrCaseArm("a", VT::kInt64, std::nullopt);
+  const std::array<DiscriminantArmCandidate, 2> overlap{{
+      {.program = &arm_a1,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_a2,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(overlap).empty());
+
+  // und:ci rejects 'Monday' vs 'MONDAY'.
+  const LambScalar mon1 = MakeStrCaseArm("Monday", VT::kInt64, std::nullopt);
+  const LambScalar mon2 = MakeStrCaseArm("MONDAY", VT::kInt64, std::nullopt);
+  const std::array<DiscriminantArmCandidate, 2> ci_collide{{
+      {.program = &mon1,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+      {.program = &mon2,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(ci_collide).empty());
+
+  // und:ci accepts 'Monday' and 'Tuesday', and Dict LUT folds case.
+  const LambScalar tue = MakeStrCaseArm("Tuesday", VT::kInt64, std::nullopt);
+  const std::array<DiscriminantArmCandidate, 2> ci_ok{{
+      {.program = &mon1,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+      {.program = &tue,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+  }};
+  const auto ci_groups = TryExtractDiscriminantDispatchGroups(ci_ok);
+  ASSERT_EQ(ci_groups.size(), 1U);
+  EXPECT_EQ(ci_groups[0].collation, Collation::kCaseInsensitive);
+
+  const Value v_mon(std::string("monday"));
+  const Value v_tue(std::string("TUESDAY"));
+  const Value v_null;
+  const Value v_other(std::string("other"));
+  const Value v_bin =
+      Value(std::string("monday"))
+          .WithCollation(static_cast<uint8_t>(Collation::kBinary));
+  const std::array<Value, 5> dict_vals = {v_mon, v_tue, v_null, v_other, v_bin};
+  std::array<int16_t, 5> lut{};
+  BuildDiscriminantDictLut(ci_groups[0], dict_vals, lut);
+  EXPECT_EQ(lut[0], 0);
+  EXPECT_EQ(lut[1], 1);
+  EXPECT_EQ(lut[2], -1);
+  EXPECT_EQ(lut[3], -1);
+  EXPECT_EQ(lut[4], -1);
+
+  // Mixed collation across arms targeting the same column is rejected.
+  const std::array<DiscriminantArmCandidate, 2> mixed_coll{{
+      {.program = &mon1,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kCaseInsensitive},
+      {.program = &tue,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .collation = Collation::kNone},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(mixed_coll).empty());
+}
+
+TEST(StageOptTest,
+     E23DiscriminantDispatchRejectsInvalidShapesAndAcceptsIntDate) {
+  // k == 1 -> rejected.
+  const LambScalar one_arm = MakeStrCaseArm("Mon", VT::kInt64, std::nullopt);
+  const std::array<DiscriminantArmCandidate, 1> single{{
+      {.program = &one_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(single).empty());
+
+  // Mixed discriminant columns (d1 vs d2) -> rejected.
+  const LambScalar arm_b = MakeStrCaseArm("Tue", VT::kInt64, std::nullopt);
+  const std::array<size_t, 2> cols_a = {0, 2};
+  const std::array<size_t, 2> cols_b = {1, 2};
+  const std::array<DiscriminantArmCandidate, 2> diff_cols{{
+      {.program = &one_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .input_columns = cols_a},
+      {.program = &arm_b,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .input_columns = cols_b},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(diff_cols).empty());
+
+  // d = NULL -> rejected.
+  const LambScalar eq_null{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 3, 0}},
+      {},
+      {},
+      {1, 2},
+      {},
+  };
+  ASSERT_TRUE(eq_null.Valid());
+  const std::array<DiscriminantArmCandidate, 2> with_null{{
+      {.program = &eq_null,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &arm_b, .agg_index = 1, .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(with_null).empty());
+
+  // Volatile/opaque/parameter flag -> rejected.
+  const std::array<DiscriminantArmCandidate, 2> opaque_cands{{
+      {.program = &one_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .has_opaque_or_param = true},
+      {.program = &arm_b, .agg_index = 1, .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(opaque_cands).empty());
+
+  // Throwing discriminant expression (d % 2 = 0) -> rejected.
+  const LambScalar throwing_disc{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kModulo},
+       {Kind::kBinary, 5, 3, Op::kEquals},
+       {Kind::kSelect, 6, 0}},
+      {},
+      {},
+      {1, 4},
+      {2, 0},
+  };
+  ASSERT_TRUE(throwing_disc.Valid());
+  const LambScalar int_arm0{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {1, 3},
+      {10},
+  };
+  ASSERT_TRUE(int_arm0.Valid());
+  const std::array<DiscriminantArmCandidate, 2> throw_cands{{
+      {.program = &throwing_disc,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &int_arm0,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(throw_cands).empty());
+
+  // Unbound ParameterSlot / kFrameSlot without frame_literals -> rejected.
+  const LambScalar frame_arm{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kFrameSlot, 0, 0},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {1, 3},
+      {},
+  };
+  ASSERT_TRUE(frame_arm.Valid());
+  const std::array<DiscriminantArmCandidate, 2> no_lits{{
+      {.program = &frame_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &int_arm0,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  EXPECT_TRUE(TryExtractDiscriminantDispatchGroups(no_lits).empty());
+
+  // INT64 discriminant succeeds (incl. frame_literals and OR arm).
+  const LambScalar int_arm1{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kBinary, 0, 3, Op::kEquals},
+       {Kind::kBinary, 5, 6, Op::kOr},
+       {Kind::kSelect, 7, 0}},
+      {},
+      {},
+      {1, 4},
+      {20, 30},
+  };
+  ASSERT_TRUE(int_arm1.Valid());
+  const std::array<DiscriminantArmCandidate, 2> int_cands{{
+      {.program = &int_arm0,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &int_arm1,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  const auto int_groups = TryExtractDiscriminantDispatchGroups(int_cands);
+  ASSERT_EQ(int_groups.size(), 1U);
+  EXPECT_EQ(int_groups[0].disc_type, VT::kInt64);
+  const std::array<Value, 5> int_dict = {Value(int64_t{10}), Value(int64_t{20}),
+                                         Value(int64_t{30}), Value(int64_t{99}),
+                                         Value()};
+  std::array<int16_t, 5> int_lut{};
+  BuildDiscriminantDictLut(int_groups[0], int_dict, int_lut);
+  EXPECT_EQ(int_lut[0], 0);
+  EXPECT_EQ(int_lut[1], 1);
+  EXPECT_EQ(int_lut[2], 1);
+  EXPECT_EQ(int_lut[3], -1);
+  EXPECT_EQ(int_lut[4], -1);
+
+  // DATE discriminant succeeds.
+  const LambScalar date_arm0{
+      {{Kind::kInput, 0, 0, {}, VT::kDate},
+       {Kind::kInput, 1, 0, {}, VT::kInt64},
+       {Kind::kImm, 0, 0, {}, VT::kDate},
+       {Kind::kNull, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {1, 3},
+      {20000},
+  };
+  const LambScalar date_arm1{
+      {{Kind::kInput, 0, 0, {}, VT::kDate},
+       {Kind::kInput, 1, 0, {}, VT::kInt64},
+       {Kind::kImm, 0, 0, {}, VT::kDate},
+       {Kind::kNull, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {1, 3},
+      {20001},
+  };
+  ASSERT_TRUE(date_arm0.Valid());
+  ASSERT_TRUE(date_arm1.Valid());
+  const std::array<DiscriminantArmCandidate, 2> date_cands{{
+      {.program = &date_arm0,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum},
+      {.program = &date_arm1,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum},
+  }};
+  const auto date_groups = TryExtractDiscriminantDispatchGroups(date_cands);
+  ASSERT_EQ(date_groups.size(), 1U);
+  EXPECT_EQ(date_groups[0].disc_type, VT::kDate);
+  const std::array<Value, 3> date_dict = {Value::DateFromDays(20000),
+                                          Value::DateFromDays(20001),
+                                          Value::DateFromDays(20002)};
+  std::array<int16_t, 3> date_lut{};
+  BuildDiscriminantDictLut(date_groups[0], date_dict, date_lut);
+  EXPECT_EQ(date_lut[0], 0);
+  EXPECT_EQ(date_lut[1], 1);
+  EXPECT_EQ(date_lut[2], -1);
+
+  // Hash path (total_keys > 32) for INT64 and VARCHAR, plus kFrameSlot
+  // literals.
+  std::vector<LambScalar> many_int_progs;
+  std::vector<DiscriminantArmCandidate> many_int_cands;
+  many_int_progs.reserve(40);
+  for (int64_t k = 0; k < 40; ++k) {
+    many_int_progs.push_back(LambScalar{
+        {{Kind::kInput, 0},
+         {Kind::kInput, 1},
+         {Kind::kImm, 0},
+         {Kind::kNull, 0},
+         {Kind::kBinary, 0, 2, Op::kEquals},
+         {Kind::kSelect, 4, 0}},
+        {},
+        {},
+        {1, 3},
+        {k * 3},
+    });
+    ASSERT_TRUE(many_int_progs.back().Valid());
+    many_int_cands.push_back(DiscriminantArmCandidate{
+        .program = &many_int_progs.back(),
+        .agg_index = static_cast<size_t>(k),
+        .agg_kind = ConditionalAggKind::kSum,
+    });
+  }
+  const auto many_int_groups =
+      TryExtractDiscriminantDispatchGroups(many_int_cands);
+  ASSERT_EQ(many_int_groups.size(), 1U);
+  ASSERT_EQ(many_int_groups[0].arms.size(), 40U);
+  std::vector<Value> many_int_dict = {Value(int64_t{0}), Value(int64_t{21}),
+                                      Value(int64_t{117}), Value(int64_t{2}),
+                                      Value()};
+  std::array<int16_t, 5> many_int_lut{};
+  BuildDiscriminantDictLut(many_int_groups[0], many_int_dict, many_int_lut);
+  EXPECT_EQ(many_int_lut[0], 0);
+  EXPECT_EQ(many_int_lut[1], 7);
+  EXPECT_EQ(many_int_lut[2], 39);
+  EXPECT_EQ(many_int_lut[3], -1);
+  EXPECT_EQ(many_int_lut[4], -1);
+
+  std::vector<LambScalar> many_str_progs;
+  std::vector<std::vector<int64_t>> str_frames;
+  std::vector<DiscriminantArmCandidate> many_str_cands;
+  many_str_progs.reserve(36);
+  str_frames.reserve(36);
+  for (int i = 0; i < 36; ++i) {
+    const std::string label = "Day_" + std::to_string(i);
+    std::vector<int64_t> frame = {1, static_cast<int64_t>(label.size())};
+    const auto packed = PackStrWords(label);
+    frame.insert(frame.end(), packed.begin(), packed.end());
+    str_frames.push_back(std::move(frame));
+    many_str_progs.push_back(LambScalar{
+        {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+         {Kind::kInput, 1, 0, {}, VT::kInt64},
+         {Kind::kFrameSlot, 0, 0, {}, VT::kVarChar},
+         {Kind::kNull, 0, 0, {}, VT::kInt64},
+         {Kind::kBinary, 0, 2, Op::kEquals},
+         {Kind::kSelect, 4, 0}},
+        {},
+        {},
+        {1, 3},
+        {},
+    });
+    ASSERT_TRUE(many_str_progs.back().Valid());
+    many_str_cands.push_back(DiscriminantArmCandidate{
+        .program = &many_str_progs.back(),
+        .agg_index = static_cast<size_t>(i),
+        .agg_kind = ConditionalAggKind::kSum,
+        .collation = Collation::kCaseInsensitive,
+        .frame_literals = str_frames.back(),
+    });
+  }
+  const auto many_str_groups =
+      TryExtractDiscriminantDispatchGroups(many_str_cands);
+  ASSERT_EQ(many_str_groups.size(), 1U);
+  ASSERT_EQ(many_str_groups[0].arms.size(), 36U);
+  const std::array<Value, 4> many_str_dict = {
+      Value(std::string("day_0")), Value(std::string("DAY_35")),
+      Value(std::string("day_99")), Value()};
+  std::array<int16_t, 4> many_str_lut{};
+  BuildDiscriminantDictLut(many_str_groups[0], many_str_dict, many_str_lut);
+  EXPECT_EQ(many_str_lut[0], 0);
+  EXPECT_EQ(many_str_lut[1], 35);
+  EXPECT_EQ(many_str_lut[2], -1);
+  EXPECT_EQ(many_str_lut[3], -1);
+
+  // kFrameSlot INT64 literal resolves cleanly when frame_literals is supplied.
+  const std::array<int64_t, 1> lit_a = {42};
+  const std::array<int64_t, 1> lit_b = {43};
+  const std::array<DiscriminantArmCandidate, 2> frame_ok{{
+      {.program = &frame_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .frame_literals = lit_a},
+      {.program = &frame_arm,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .frame_literals = lit_b},
+  }};
+  const auto frame_groups = TryExtractDiscriminantDispatchGroups(frame_ok);
+  ASSERT_EQ(frame_groups.size(), 1U);
+  EXPECT_EQ(frame_groups[0].arms[0].keys[0].int_val, 42);
+  EXPECT_EQ(frame_groups[0].arms[1].keys[0].int_val, 43);
+
+  // kSliceHeader8 derived descriptor (emitted for real SQL VARCHAR equality)
+  // is accepted; other derived kinds remain rejected.
+  LambScalar slice_hdr_arm{
+      {Inst::MakeDerived(LambScalar::DerivedKind::kSliceHeader8, 0, 0,
+                         VT::kVarChar),
+       {Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kInput, 1, 0, {}, VT::kInt64},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kVarChar},
+       {Kind::kNull, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 1, 3, Op::kEquals},
+       {Kind::kSelect, 5, 0}},
+      {},
+      {},
+      {2, 4},
+      {},
+  };
+  ASSERT_TRUE(slice_hdr_arm.Valid());
+  const std::array<int64_t, 2> sh_lit0 = {1, 0};
+  const std::vector<int64_t> sh_lit1 = [] {
+    std::vector<int64_t> f = {1, 3};
+    const auto w = PackStrWords("Mon");
+    f.insert(f.end(), w.begin(), w.end());
+    return f;
+  }();
+  const std::array<DiscriminantArmCandidate, 2> sh_cands{{
+      {.program = &slice_hdr_arm,
+       .agg_index = 0,
+       .agg_kind = ConditionalAggKind::kSum,
+       .frame_literals = sh_lit0},
+      {.program = &slice_hdr_arm,
+       .agg_index = 1,
+       .agg_kind = ConditionalAggKind::kSum,
+       .frame_literals = sh_lit1},
+  }};
+  ASSERT_EQ(TryExtractDiscriminantDispatchGroups(sh_cands).size(), 1U);
+}
+
 }  // namespace
 }  // namespace tinylamb

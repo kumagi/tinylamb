@@ -20,12 +20,14 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/value_type.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/function_registry.hpp"
 #include "expression/ir_editor.hpp"
 #include "expression/op_traits.hpp"
+#include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/value.hpp"
 
@@ -4406,6 +4408,599 @@ std::optional<int64_t> CombineConditionalAggResult(
     return std::optional<int64_t>{0};
   }
   return std::nullopt;
+}
+
+namespace {
+
+constexpr size_t kMaxTotalDiscriminantKeys = 1024;
+
+[[nodiscard]] bool IsSupportedDiscriminantType(ValueType type) noexcept {
+  return type == ValueType::kInt64 || type == ValueType::kDate ||
+         type == ValueType::kTime || type == ValueType::kVarChar;
+}
+
+[[nodiscard]] bool DiscriminantKeysEqual(const DiscriminantDispatchKey& a,
+                                         const DiscriminantDispatchKey& b,
+                                         Collation collation) noexcept {
+  if (a.type != b.type || a.is_unsigned != b.is_unsigned) return false;
+  if (a.type == ValueType::kVarChar) {
+    const bool ci = collation == Collation::kCaseInsensitive;
+    return CompareFoldedVarChar(a.str_val, ci, b.str_val, ci) == 0;
+  }
+  return a.int_val == b.int_val;
+}
+
+[[nodiscard]] size_t HashDiscriminantKey(const DiscriminantDispatchKey& k,
+                                         Collation collation) noexcept {
+  uint64_t h =
+      (static_cast<uint64_t>(k.type) << 1U) | (k.is_unsigned ? 1U : 0U);
+  uint64_t payload = 0;
+  if (k.type == ValueType::kVarChar) {
+    payload =
+        collation == Collation::kCaseInsensitive
+            ? static_cast<uint64_t>(HashFoldedForCollation(k.str_val))
+            : static_cast<uint64_t>(std::hash<std::string_view>{}(k.str_val));
+  } else {
+    payload = static_cast<uint64_t>(k.int_val);
+  }
+  return static_cast<size_t>(HashCombine64(SplitMix64Finalizer(h), payload));
+}
+
+struct DiscriminantKeyHash {
+  Collation collation{Collation::kNone};
+  [[nodiscard]] size_t operator()(
+      const DiscriminantDispatchKey& k) const noexcept {
+    return HashDiscriminantKey(k, collation);
+  }
+};
+
+struct DiscriminantKeyEqual {
+  Collation collation{Collation::kNone};
+  [[nodiscard]] bool operator()(
+      const DiscriminantDispatchKey& a,
+      const DiscriminantDispatchKey& b) const noexcept {
+    return DiscriminantKeysEqual(a, b, collation);
+  }
+};
+
+[[nodiscard]] bool ReadInt64LiteralLeaf(const LambScalar& program, uint32_t id,
+                                        std::span<const int64_t> frame_literals,
+                                        int64_t* out) noexcept {
+  const Inst& inst = program.code[id];
+  if (inst.type != ValueType::kInt64 || LambScalar::Predicate(inst)) {
+    return false;
+  }
+  if (inst.kind == Kind::kImm) {
+    if (inst.lhs >= program.imm_words.size()) return false;
+    *out = program.imm_words[inst.lhs];
+    return true;
+  }
+  if (inst.kind == Kind::kFrameSlot) {
+    if (inst.lhs >= frame_literals.size()) return false;
+    *out = frame_literals[inst.lhs];
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool ReadZeroOrNullElse(const LambScalar& program, uint32_t id,
+                                      std::span<const int64_t> frame_literals,
+                                      bool* zero_on_false_out) noexcept {
+  const Inst& inst = program.code[id];
+  if (inst.kind == Kind::kNull) {
+    *zero_on_false_out = false;
+    return true;
+  }
+  if (LambScalar::Predicate(inst)) return false;
+  if (inst.type == ValueType::kInt64) {
+    int64_t v = 0;
+    if (ReadInt64LiteralLeaf(program, id, frame_literals, &v) && v == 0) {
+      *zero_on_false_out = true;
+      return true;
+    }
+    return false;
+  }
+  if (inst.type == ValueType::kDouble) {
+    uint64_t bits = 0;
+    if (inst.kind == Kind::kImm && inst.lhs < program.imm_words.size()) {
+      bits = std::bit_cast<uint64_t>(program.imm_words[inst.lhs]);
+    } else if (inst.kind == Kind::kFrameSlot &&
+               inst.lhs < frame_literals.size()) {
+      bits = std::bit_cast<uint64_t>(frame_literals[inst.lhs]);
+    } else {
+      return false;
+    }
+    // Require exact +0.0 (reject -0.0 and all non-zero constants).
+    if (bits == 0ULL) {
+      *zero_on_false_out = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool ExtractDiscriminantKeyLiteral(
+    const LambScalar& program, uint32_t id,
+    std::span<const int64_t> frame_literals, bool is_unsigned,
+    DiscriminantDispatchKey* out) {
+  const Inst& inst = program.code[id];
+  if (!IsSupportedDiscriminantType(inst.type) || LambScalar::Predicate(inst)) {
+    return false;
+  }
+  if (inst.type == ValueType::kVarChar) {
+    std::string_view sv;
+    if (inst.kind == Kind::kImm) {
+      if (inst.rhs > 0) {
+        const size_t need_words = LambScalar::ImmWordCount(inst.type, inst.rhs);
+        if (inst.lhs > program.imm_words.size() ||
+            program.imm_words.size() - inst.lhs < need_words) {
+          return false;
+        }
+      }
+      sv = program.ImmText(inst);
+    } else if (inst.kind == Kind::kFrameSlot) {
+      if (inst.lhs >= frame_literals.size()) return false;
+      const int64_t off_raw = frame_literals[inst.lhs];
+      if (off_raw < 0) return false;
+      const auto off = static_cast<size_t>(off_raw);
+      if (off >= frame_literals.size()) return false;
+      const int64_t len_raw = frame_literals[off];
+      if (len_raw < 0) return false;
+      const auto len = static_cast<size_t>(len_raw);
+      const size_t avail_words = frame_literals.size() - off - 1U;
+      if (len > avail_words * sizeof(int64_t)) return false;
+      sv = LambScalar::LiteralText(frame_literals.data() + off);
+    } else {
+      return false;
+    }
+    *out = DiscriminantDispatchKey{
+        .type = ValueType::kVarChar,
+        .is_unsigned = false,
+        .int_val = 0,
+        .str_val = std::string(sv),
+    };
+    return true;
+  }
+  int64_t v = 0;
+  if (inst.kind == Kind::kImm) {
+    if (inst.lhs >= program.imm_words.size()) return false;
+    v = program.imm_words[inst.lhs];
+  } else if (inst.kind == Kind::kFrameSlot) {
+    if (inst.lhs >= frame_literals.size()) return false;
+    v = frame_literals[inst.lhs];
+  } else {
+    return false;
+  }
+  *out = DiscriminantDispatchKey{
+      .type = inst.type,
+      .is_unsigned = is_unsigned && inst.type == ValueType::kInt64,
+      .int_val = v,
+      .str_val = {},
+  };
+  return true;
+}
+
+[[nodiscard]] bool ExtractDiscriminantPredicate(
+    const LambScalar& program, std::span<const InstMeta> meta, uint32_t pred_id,
+    const DiscriminantArmCandidate& cand, size_t* disc_col_out,
+    ValueType* disc_type_out, std::vector<DiscriminantDispatchKey>* keys_out) {
+  if (program.MaskOf(pred_id) != LambScalar::kRootMask) return false;
+  bool has_disc = false;
+  size_t disc_col = 0;
+  ValueType disc_type = ValueType::kNull;
+  std::vector<uint32_t> stack;
+  stack.push_back(pred_id);
+  keys_out->clear();
+  while (!stack.empty()) {
+    const uint32_t cur = stack.back();
+    stack.pop_back();
+    if (cur >= program.code.size() || meta[cur].MayError() ||
+        meta[cur].HasFatal()) {
+      return false;
+    }
+    const Inst& inst = program.code[cur];
+    if (inst.kind == Kind::kBinary && inst.op == BinaryOperation::kOr) {
+      stack.push_back(inst.rhs);
+      stack.push_back(inst.lhs);
+      continue;
+    }
+    if (inst.kind != Kind::kBinary || inst.op != BinaryOperation::kEquals) {
+      return false;
+    }
+    const Inst& li = program.code[inst.lhs];
+    const Inst& ri = program.code[inst.rhs];
+    if (li.type != ri.type || !IsSupportedDiscriminantType(li.type) ||
+        LambScalar::Predicate(li) || LambScalar::Predicate(ri)) {
+      return false;
+    }
+    uint32_t disc_id = 0;
+    uint32_t lit_id = 0;
+    if (li.kind == Kind::kInput && LambScalar::IsLiteralLeaf(ri.kind)) {
+      disc_id = inst.lhs;
+      lit_id = inst.rhs;
+    } else if (ri.kind == Kind::kInput && LambScalar::IsLiteralLeaf(li.kind)) {
+      disc_id = inst.rhs;
+      lit_id = inst.lhs;
+    } else {
+      return false;
+    }
+    const Inst& di = program.code[disc_id];
+    size_t col = di.lhs;
+    if (!cand.input_columns.empty()) {
+      if (di.lhs >= cand.input_columns.size()) return false;
+      col = cand.input_columns[di.lhs];
+    }
+    if (!has_disc) {
+      has_disc = true;
+      disc_col = col;
+      disc_type = di.type;
+    } else if (col != disc_col || di.type != disc_type) {
+      return false;
+    }
+    DiscriminantDispatchKey key;
+    if (!ExtractDiscriminantKeyLiteral(program, lit_id, cand.frame_literals,
+                                       cand.disc_is_unsigned, &key)) {
+      return false;
+    }
+    bool dup_in_arm = false;
+    for (const auto& existing : *keys_out) {
+      if (DiscriminantKeysEqual(existing, key, cand.collation)) {
+        dup_in_arm = true;
+        break;
+      }
+    }
+    if (!dup_in_arm) {
+      if (keys_out->size() >= kMaxTotalDiscriminantKeys) return false;
+      keys_out->push_back(std::move(key));
+    }
+  }
+  if (!has_disc || keys_out->empty()) return false;
+  *disc_col_out = disc_col;
+  *disc_type_out = disc_type;
+  return true;
+}
+
+[[nodiscard]] bool MatchDiscriminantValueFromDict(
+    const DiscriminantDispatchGroup& group, const Value& v,
+    DiscriminantDispatchKey* key_out) noexcept {
+  if (v.IsNull() || v.type != group.disc_type) return false;
+  if (group.disc_type == ValueType::kVarChar) {
+    const Collation vc = CollationOf(v);
+    if (vc != Collation::kNone && group.collation != Collation::kNone &&
+        vc != group.collation) {
+      return false;
+    }
+    if (vc == Collation::kCaseInsensitive &&
+        group.collation == Collation::kNone) {
+      return false;
+    }
+    return true;
+  }
+  if (group.disc_type == ValueType::kInt64) {
+    if (v.IsUnsigned() != group.disc_is_unsigned) return false;
+    key_out->type = ValueType::kInt64;
+    key_out->is_unsigned = group.disc_is_unsigned;
+    key_out->int_val = v.AsInt64();
+    return true;
+  }
+  if (group.disc_type == ValueType::kDate) {
+    key_out->type = ValueType::kDate;
+    key_out->is_unsigned = false;
+    key_out->int_val = v.AsDateDays();
+    return true;
+  }
+  if (group.disc_type == ValueType::kTime) {
+    key_out->type = ValueType::kTime;
+    key_out->is_unsigned = false;
+    key_out->int_val = v.AsTimeNanos();
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+std::vector<DiscriminantDispatchGroup> TryExtractDiscriminantDispatchGroups(
+    std::span<const DiscriminantArmCandidate> candidates) {
+  struct ExtractedArm {
+    size_t disc_col{0};
+    ValueType disc_type{ValueType::kNull};
+    bool disc_is_unsigned{false};
+    Collation collation{Collation::kNone};
+    DiscriminantDispatchArm arm;
+  };
+  std::vector<size_t> group_order;
+  std::unordered_map<size_t, std::vector<ExtractedArm>> by_col;
+  for (const DiscriminantArmCandidate& cand : candidates) {
+    if (cand.has_opaque_or_param || cand.program == nullptr) continue;
+    const LambScalar& prog = *cand.program;
+    if (!prog.Valid() || !prog.outputs.empty()) {
+      continue;
+    }
+    bool bad_derived = false;
+    for (const Inst& inst : prog.code) {
+      if (inst.kind == Kind::kDerivedFrame &&
+          inst.GetDerivedKind() != LambScalar::DerivedKind::kSliceHeader8) {
+        bad_derived = true;
+        break;
+      }
+    }
+    if (bad_derived) continue;
+    const auto meta = prog.Analyze();
+    bool has_fatal = false;
+    for (size_t i = 0; i < prog.code.size(); ++i) {
+      if (meta[i].IsLive() && meta[i].HasFatal()) {
+        has_fatal = true;
+        break;
+      }
+    }
+    if (has_fatal) continue;
+    const uint32_t root_id = static_cast<uint32_t>(prog.code.size() - 1U);
+    const Inst& root = prog.code[root_id];
+
+    uint32_t pred_id = 0;
+    DiscriminantDispatchArm arm;
+    arm.agg_index = cand.agg_index;
+    arm.agg_kind = cand.agg_kind;
+    if (cand.agg_kind == ConditionalAggKind::kCountIf) {
+      if (root.kind == Kind::kUnary && root.unary == UnaryOperation::kIsTrue &&
+          LambScalar::Predicate(prog.code[root.lhs])) {
+        pred_id = root.lhs;
+      } else if (LambScalar::Predicate(root)) {
+        pred_id = root_id;
+      } else {
+        continue;
+      }
+      arm.is_count_one = true;
+      arm.zero_on_false = true;
+      arm.empty_is_zero = true;
+    } else if (cand.agg_kind == ConditionalAggKind::kSum &&
+               root.kind == Kind::kUnary &&
+               root.unary == UnaryOperation::kIsTrue &&
+               root.type == ValueType::kInt64 &&
+               LambScalar::Predicate(prog.code[root.lhs])) {
+      // Matches `rewrite.cpp` fold of `CASE WHEN p THEN 1 ELSE 0 END`.
+      pred_id = root.lhs;
+      arm.is_count_one = true;
+      arm.zero_on_false = true;
+      arm.empty_is_zero = false;
+    } else {
+      if (LambScalar::Predicate(root) || root.kind != Kind::kSelect) continue;
+      pred_id = root.lhs;
+      if (!LambScalar::Predicate(prog.code[pred_id])) continue;
+      const uint32_t then_id = prog.SelectThen(root_id);
+      const uint32_t else_id = prog.SelectElse(root_id);
+      bool else_is_zero = false;
+      if (!ReadZeroOrNullElse(prog, else_id, cand.frame_literals,
+                              &else_is_zero)) {
+        continue;
+      }
+      int64_t then_imm = 0;
+      const bool then_is_one =
+          ReadInt64LiteralLeaf(prog, then_id, cand.frame_literals, &then_imm) &&
+          then_imm == 1;
+      if (then_is_one) {
+        if (cand.agg_kind == ConditionalAggKind::kCount) {
+          // COUNT(CASE WHEN p THEN 1 ELSE 0 END) counts 0s too.
+          if (else_is_zero) continue;
+          arm.is_count_one = true;
+          arm.zero_on_false = true;
+          arm.empty_is_zero = true;
+        } else {
+          arm.is_count_one = true;
+          arm.zero_on_false = else_is_zero;
+          arm.empty_is_zero = false;
+        }
+      } else {
+        if (cand.agg_kind == ConditionalAggKind::kCount) continue;
+        const Inst& then_inst = prog.code[then_id];
+        if ((then_inst.type != ValueType::kInt64 &&
+             then_inst.type != ValueType::kDouble) ||
+            LambScalar::Predicate(then_inst)) {
+          continue;
+        }
+        const StageOptResult analysis = AnalyzeLambScalar(prog);
+        if (then_id >= analysis.facts.size() ||
+            analysis.facts[then_id].error_state != ErrorState::kNever) {
+          continue;
+        }
+        arm.value_id = then_id;
+        arm.has_value_expr = true;
+        arm.is_count_one = false;
+        arm.zero_on_false = else_is_zero;
+        arm.empty_is_zero = false;
+      }
+    }
+
+    size_t disc_col = 0;
+    ValueType disc_type = ValueType::kNull;
+    if (!ExtractDiscriminantPredicate(prog, meta, pred_id, cand, &disc_col,
+                                      &disc_type, &arm.keys)) {
+      continue;
+    }
+    auto [it, inserted] = by_col.try_emplace(disc_col);
+    if (inserted) group_order.push_back(disc_col);
+    it->second.push_back(ExtractedArm{
+        .disc_col = disc_col,
+        .disc_type = disc_type,
+        .disc_is_unsigned =
+            cand.disc_is_unsigned && disc_type == ValueType::kInt64,
+        .collation = disc_type == ValueType::kVarChar ? cand.collation
+                                                      : Collation::kNone,
+        .arm = std::move(arm),
+    });
+  }
+
+  std::vector<DiscriminantDispatchGroup> groups;
+  for (const size_t col : group_order) {
+    auto& bucket = by_col[col];
+    if (bucket.size() < 2 || bucket.size() > kMaxDiscriminantArms) continue;
+    const ValueType disc_type = bucket[0].disc_type;
+    const bool disc_unsigned = bucket[0].disc_is_unsigned;
+    const Collation coll = bucket[0].collation;
+    bool valid = true;
+    size_t total_keys = 0;
+    std::unordered_set<size_t> seen_aggs;
+    seen_aggs.reserve(bucket.size());
+    for (const auto& entry : bucket) {
+      if (entry.disc_type != disc_type ||
+          entry.disc_is_unsigned != disc_unsigned || entry.collation != coll ||
+          !seen_aggs.insert(entry.arm.agg_index).second) {
+        valid = false;
+        break;
+      }
+      total_keys += entry.arm.keys.size();
+      if (total_keys > kMaxTotalDiscriminantKeys) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+
+    // Verify mutual exclusivity across all arms under exact `coll`.
+    std::unordered_set<DiscriminantDispatchKey, DiscriminantKeyHash,
+                       DiscriminantKeyEqual>
+        seen_keys(total_keys, DiscriminantKeyHash{coll},
+                  DiscriminantKeyEqual{coll});
+    for (const auto& entry : bucket) {
+      for (const auto& k : entry.arm.keys) {
+        if (!seen_keys.insert(k).second) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) break;
+    }
+    if (!valid) continue;
+
+    DiscriminantDispatchGroup g;
+    g.disc_column = col;
+    g.disc_type = disc_type;
+    g.disc_is_unsigned = disc_unsigned;
+    g.collation = coll;
+    g.arms.reserve(bucket.size());
+    for (auto& entry : bucket) {
+      g.arms.push_back(std::move(entry.arm));
+    }
+    groups.push_back(std::move(g));
+  }
+  return groups;
+}
+
+void BuildDiscriminantDictLut(const DiscriminantDispatchGroup& group,
+                              std::span<const Value> dict_values,
+                              std::span<int16_t> out_lut) noexcept {
+  std::ranges::fill(out_lut, int16_t{-1});
+  const size_t n_out = std::min(dict_values.size(), out_lut.size());
+  if (n_out == 0 || group.arms.empty() ||
+      group.arms.size() > kMaxDiscriminantArms ||
+      !IsSupportedDiscriminantType(group.disc_type)) {
+    return;
+  }
+  size_t total_keys = 0;
+  for (const auto& arm : group.arms) {
+    total_keys += arm.keys.size();
+  }
+  if (total_keys == 0) return;
+
+  const bool ci = group.collation == Collation::kCaseInsensitive;
+  auto lookup_linear = [&](const Value& v) noexcept -> int16_t {
+    if (group.disc_type == ValueType::kVarChar) {
+      DiscriminantDispatchKey dummy;
+      if (!MatchDiscriminantValueFromDict(group, v, &dummy)) return -1;
+      const std::string_view sv = v.AsStringView();
+      for (size_t ai = 0; ai < group.arms.size(); ++ai) {
+        for (const auto& k : group.arms[ai].keys) {
+          if (k.type == ValueType::kVarChar &&
+              CompareFoldedVarChar(sv, ci, k.str_val, ci) == 0) {
+            return static_cast<int16_t>(ai);
+          }
+        }
+      }
+      return -1;
+    }
+    DiscriminantDispatchKey q;
+    if (!MatchDiscriminantValueFromDict(group, v, &q)) return -1;
+    for (size_t ai = 0; ai < group.arms.size(); ++ai) {
+      for (const auto& k : group.arms[ai].keys) {
+        if (DiscriminantKeysEqual(q, k, group.collation)) {
+          return static_cast<int16_t>(ai);
+        }
+      }
+    }
+    return -1;
+  };
+
+  if (total_keys <= 32) {
+    for (size_t i = 0; i < n_out; ++i) {
+      out_lut[i] = lookup_linear(dict_values[i]);
+    }
+    return;
+  }
+
+  try {
+    if (group.disc_type == ValueType::kVarChar) {
+      struct SvHash {
+        bool ci{false};
+        [[nodiscard]] size_t operator()(std::string_view s) const noexcept {
+          return ci ? HashFoldedForCollation(s)
+                    : std::hash<std::string_view>{}(s);
+        }
+      };
+      struct SvEq {
+        bool ci{false};
+        [[nodiscard]] bool operator()(std::string_view a,
+                                      std::string_view b) const noexcept {
+          return CompareFoldedVarChar(a, ci, b, ci) == 0;
+        }
+      };
+      std::unordered_map<std::string_view, int16_t, SvHash, SvEq> map(
+          total_keys, SvHash{ci}, SvEq{ci});
+      for (size_t ai = 0; ai < group.arms.size(); ++ai) {
+        for (const auto& k : group.arms[ai].keys) {
+          if (k.type != ValueType::kVarChar) continue;
+          if (!map.emplace(k.str_val, static_cast<int16_t>(ai)).second) {
+            std::ranges::fill(out_lut, int16_t{-1});
+            return;
+          }
+        }
+      }
+      DiscriminantDispatchKey dummy;
+      for (size_t i = 0; i < n_out; ++i) {
+        if (!MatchDiscriminantValueFromDict(group, dict_values[i], &dummy)) {
+          continue;
+        }
+        const auto it = map.find(dict_values[i].AsStringView());
+        if (it != map.end()) out_lut[i] = it->second;
+      }
+      return;
+    }
+    std::unordered_map<int64_t, int16_t> map;
+    map.reserve(total_keys);
+    for (size_t ai = 0; ai < group.arms.size(); ++ai) {
+      for (const auto& k : group.arms[ai].keys) {
+        if (k.type != group.disc_type ||
+            k.is_unsigned != group.disc_is_unsigned) {
+          continue;
+        }
+        if (!map.emplace(k.int_val, static_cast<int16_t>(ai)).second) {
+          std::ranges::fill(out_lut, int16_t{-1});
+          return;
+        }
+      }
+    }
+    DiscriminantDispatchKey q;
+    for (size_t i = 0; i < n_out; ++i) {
+      if (!MatchDiscriminantValueFromDict(group, dict_values[i], &q)) continue;
+      const auto it = map.find(q.int_val);
+      if (it != map.end()) out_lut[i] = it->second;
+    }
+  } catch (...) {
+    // Zero-allocation fallback so OOM never caches an all-`-1` LUT.
+    for (size_t i = 0; i < n_out; ++i) {
+      out_lut[i] = lookup_linear(dict_values[i]);
+    }
+  }
 }
 
 uint32_t ComputeCacheAwareTileRows(const TileSizingOptions& options) noexcept {
