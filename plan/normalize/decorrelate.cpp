@@ -2856,11 +2856,15 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   for (const WindowOrderTerm& wt : order_terms) {
     order_exprs.push_back(wt.expression);
   }
+  if (!AllSafeForPushdown(ctx_memo, order_exprs) ||
+      !SubtreeCannotThrow(*(*below)->kids[0], ctx_memo) ||
+      SubtreeHasVolatileOrSample(*inner) || SubtreeHasQueryOrParam(*inner)) {
+    return false;
+  }
   if ((kind == JoinKind::kSemi || kind == JoinKind::kAnti) &&
-      limit_offset == 0 &&
+      !rd::HasPred(node->expr) && limit_offset == 0 &&
       (lop == LO::kLimit ? (!limit_count.has_value() || *limit_count >= 1)
-                         : (limit_count.has_value() && *limit_count >= 1)) &&
-      AllSafeForPushdown(ctx_memo, order_exprs)) {
+                         : (limit_count.has_value() && *limit_count >= 1))) {
     NodePtr base = std::move((*below)->kids[0]);
     if (!local_conjs.empty()) {
       base =
@@ -2868,8 +2872,7 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
                                   .predicate = CombineConjuncts(local_conjs)},
                                std::move(base), "decorr_local");
     }
-    const Expr jpred = CombinePreds(CombineConjuncts(corr_conjs),
-                                    node->expr.predicate.value_or(nullptr));
+    const Expr jpred = CombineConjuncts(corr_conjs);
     auto [op, jt] = EncodeJoinOp(kind, jpred != nullptr);
     node->expr.operation = op;
     node->expr.join_type = jt;
@@ -2886,10 +2889,7 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   // WITH TIES + OFFSET > 0 cannot be expressed with RANK() alone (e.g.
   // [1,1,2] LIMIT 1 OFFSET 1 WITH TIES has RANK [1,1,3]).
   if (!CanRewriteLimitViaRankingWindow(limit_count, limit_offset, with_ties,
-                                       !order_terms.empty()) ||
-      !AllSafeForPushdown(ctx_memo, order_exprs) ||
-      !SubtreeCannotThrow(*(*below)->kids[0], ctx_memo) ||
-      SubtreeHasVolatileOrSample(*inner) || SubtreeHasQueryOrParam(*inner)) {
+                                       !order_terms.empty())) {
     return false;
   }
   const bool exposes_rhs = kind == JoinKind::kInner ||

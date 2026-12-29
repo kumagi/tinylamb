@@ -4049,5 +4049,276 @@ TEST(DecorrelateTest, LimitOrTopNRankingWindowGuardsUnsafeSubtrees) {
   }
 }
 
+TEST(DecorrelateTest, SemiAntiLimitOrTopNPreservesPredicateAndGuardsUnsafe) {
+  cascades::Memo memo = MakeMultiTableMemo();
+
+  auto find_tag = [](auto& self, const LogicalNode& n,
+                     const char* tag) -> const LogicalNode* {
+    if (n.tag_hint == tag) {
+      return &n;
+    }
+    for (const auto& k : n.kids) {
+      if (k != nullptr) {
+        if (const LogicalNode* hit = self(self, *k, tag)) {
+          return hit;
+        }
+      }
+    }
+    return nullptr;
+  };
+  auto mk_limit_tree = [&](std::unique_ptr<LogicalNode> base,
+                           std::optional<size_t> count, Expression order_expr,
+                           JoinKind kind, Expression apply_pred = nullptr,
+                           bool use_topn = false) {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("b", "k", "a", "k")},
+        std::move(base));
+    std::unique_ptr<LogicalNode> inner;
+    if (use_topn) {
+      inner = MakeUnaryLogicalNode(
+          LE{.operation = LO::kTopN,
+             .target_list = {NamedExpression("ord", std::move(order_expr))},
+             .sort_ascending = {true},
+             .limit_count = count,
+             .limit_offset = 0},
+          std::move(sel));
+    } else {
+      if (order_expr != nullptr) {
+        sel = MakeUnaryLogicalNode(
+            LE{.operation = LO::kSort,
+               .target_list = {NamedExpression("ord", std::move(order_expr))},
+               .sort_ascending = {true}},
+            std::move(sel));
+      }
+      inner = MakeUnaryLogicalNode(
+          LE{.operation = LO::kLimit, .limit_count = count, .limit_offset = 0},
+          std::move(sel));
+    }
+    return LogicalTree{.root = MakeApply(MakeScan("a"), std::move(inner),
+                                         static_cast<uint8_t>(kind),
+                                         std::move(apply_pred))};
+  };
+
+  for (const JoinKind kind : {JoinKind::kSemi, JoinKind::kAnti}) {
+    for (const bool use_topn : {false, true}) {
+      // Predicated kSemi/kAnti with LIMIT 1 / TopN(1) must fall through to
+      // the ranking-window branch rather than dropping LIMIT.
+      {
+        LogicalTree tree = mk_limit_tree(
+            MakeScan("b"), size_t{1}, ColumnValueExp(ColumnName("b", "v")),
+            kind, EqCol("a", "v", "b", "v"), use_topn);
+
+        ASSERT_EQ(DecorrelateTree(tree.root, &memo), 1U);
+
+        EXPECT_SUCCESS(VerifyLogicalTree(tree));
+        EXPECT_FALSE(ContainsOp(*tree.root, LO::kApply));
+        EXPECT_NE(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kWindow));
+        ASSERT_TRUE(tree.root->expr.predicate.has_value());
+      }
+
+      // Unpredicated kSemi/kAnti must reject throwing expressions beneath
+      // kSelection, volatile RAND(), kSample, kQueryExp, and ParameterSlot.
+      {
+        const Expression div_expr = BinaryExpressionExp(
+            ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+            ColumnValueExp(ColumnName("b", "v")));
+        std::unique_ptr<LogicalNode> throwing_proj = MakeUnaryLogicalNode(
+            LE{.operation = LO::kProjection,
+               .target_list = {
+                   NamedExpression("k", ColumnValueExp(ColumnName("b", "k"))),
+                   NamedExpression("v", ColumnValueExp(ColumnName("b", "v"))),
+                   NamedExpression("inv", div_expr)}},
+            MakeScan("b"));
+        LogicalTree tree = mk_limit_tree(std::move(throwing_proj), size_t{1},
+                                         ColumnValueExp(ColumnName("b", "v")),
+                                         kind, nullptr, use_topn);
+
+        const size_t rewrites = DecorrelateTree(tree.root, &memo);
+
+        EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+        EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_local"), nullptr);
+        if (rewrites > 0) {
+          ASSERT_NE(find_tag(find_tag, *tree.root, "djoin_limit_win"), nullptr);
+          ASSERT_NE(find_tag(find_tag, *tree.root, "djoin_sel_join"), nullptr);
+          EXPECT_TRUE(ContainsOp(*tree.root, LO::kCrossJoin) ||
+                      ContainsOp(*tree.root, LO::kJoin));
+        } else {
+          EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+        }
+      }
+      {
+        LogicalTree tree =
+            mk_limit_tree(MakeScan("b"), size_t{1}, FunctionCallExp("RAND", {}),
+                          kind, nullptr, use_topn);
+
+        EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      }
+      {
+        std::unique_ptr<LogicalNode> sampled = MakeUnaryLogicalNode(
+            LE{.operation = LO::kSample,
+               .sample_size = ConstantValueExp(Value(int64_t{1}))},
+            MakeScan("b"));
+        LogicalTree tree = mk_limit_tree(std::move(sampled), size_t{1},
+                                         ColumnValueExp(ColumnName("b", "v")),
+                                         kind, nullptr, use_topn);
+
+        EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      }
+      {
+        const Expression qexp =
+            QueryExpressionExp(std::make_shared<SelectStatement>(),
+                               ColumnValueExp(ColumnName("b", "v")),
+                               /*exists=*/true, /*negated=*/false);
+        LogicalTree tree = mk_limit_tree(MakeScan("b"), size_t{1}, qexp, kind,
+                                         nullptr, use_topn);
+
+        EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      }
+      {
+        LogicalTree tree = mk_limit_tree(
+            MakeScan("b"), size_t{1},
+            BinaryExpressionExp(
+                ColumnValueExp(ColumnName("b", "v")), BO::kAdd,
+                std::make_shared<ParameterSlot>(0, Value(int64_t{1}))),
+            kind, nullptr, use_topn);
+
+        EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      }
+    }
+
+    // Predicated kSemi/kAnti with LIMIT ALL OFFSET 0 must not take the
+    // kSemi/kAnti drop-LIMIT fast path or lose its predicate.
+    {
+      LogicalTree tree = mk_limit_tree(
+          MakeScan("b"), std::nullopt, ColumnValueExp(ColumnName("b", "v")),
+          kind, EqCol("a", "v", "b", "v"), /*use_topn=*/false);
+
+      const size_t rewrites = DecorrelateTree(tree.root, &memo);
+
+      EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+      EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_local"), nullptr);
+      if (rewrites > 0) {
+        ASSERT_TRUE(tree.root->expr.predicate.has_value());
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kSort));
+      } else {
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      }
+    }
+
+    // Unpredicated kSemi/kAnti with LIMIT ALL OFFSET 0 must also guard unsafe
+    // inner subtrees in TryDecorrelateLimitOrTopN.
+    {
+      const Expression div_expr =
+          BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                              ColumnValueExp(ColumnName("b", "v")));
+      std::unique_ptr<LogicalNode> throwing_proj = MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection,
+             .target_list = {
+                 NamedExpression("k", ColumnValueExp(ColumnName("b", "k"))),
+                 NamedExpression("inv", div_expr)}},
+          MakeScan("b"));
+      LogicalTree tree = mk_limit_tree(std::move(throwing_proj), std::nullopt,
+                                       ColumnValueExp(ColumnName("b", "k")),
+                                       kind, nullptr, /*use_topn=*/false);
+
+      const size_t rewrites = DecorrelateTree(tree.root, &memo);
+
+      EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+      EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_local"), nullptr);
+      if (rewrites > 0) {
+        ASSERT_NE(find_tag(find_tag, *tree.root, "djoin_sel_join"), nullptr);
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kCrossJoin) ||
+                    ContainsOp(*tree.root, LO::kJoin));
+      } else {
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      }
+    }
+  }
+}
+
+TEST(DecorrelateTest, SemiAntiLimitSqlPreservesLimitAndAvoidsSpuriousThrow) {
+  const std::string db_name = "decorr_semi_anti_r2_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine engine(*db);
+
+  auto exec = [&](const std::string& sql) {
+    TransactionContext ctx = db->BeginContext();
+    auto r = engine.Execute(ctx, sql);
+    ASSERT_TRUE(r.HasValue()) << sql << " -> " << engine.LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess) << sql;
+  };
+  auto query_rows = [&](const std::string& sql) -> std::string {
+    TransactionContext ctx = db->BeginContext();
+    auto r = engine.Execute(ctx, sql);
+    EXPECT_TRUE(r.HasValue()) << sql << " -> " << engine.LastError();
+    if (!r.HasValue()) {
+      (void)ctx.txn_.Abort();
+      return "<ERR>";
+    }
+    std::string out;
+    bool first = true;
+    r.Value().ForEach([&](const Row& row) {
+      if (!first) {
+        out += ";";
+      }
+      first = false;
+      for (size_t i = 0; i < row.Count(); ++i) {
+        if (i > 0) {
+          out += "|";
+        }
+        if (row[i].IsNull()) {
+          out += "NULL";
+        } else {
+          std::ostringstream os;
+          os << row[i];
+          out += os.str();
+        }
+      }
+    });
+    const Status st = r.Value().GetStatus();
+    EXPECT_EQ(st, Status::kSuccess) << sql << " -> " << st.GetMessage();
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return out;
+  };
+
+  for (const char* ddl : {
+           "CREATE TABLE a (k INT64, x INT64);",
+           "CREATE TABLE a_empty (k INT64, x INT64);",
+           "CREATE TABLE b (k INT64, y INT64, v INT64);",
+           "INSERT INTO a VALUES (1, 20), (2, 10), (3, 99), (NULL, 10);",
+           "INSERT INTO b VALUES (1, 10, 1), (1, 20, 2), (2, 10, 1), "
+           "(9, 0, 0);",
+       }) {
+    exec(ddl);
+  }
+
+  EXPECT_EQ(query_rows("SELECT a.k FROM a "
+                       "WHERE a.x IN (SELECT b.y FROM b WHERE b.k = a.k "
+                       "ORDER BY b.v LIMIT 1) "
+                       "ORDER BY a.k"),
+            "2");
+  EXPECT_EQ(query_rows("SELECT a_empty.k FROM a_empty "
+                       "WHERE EXISTS (SELECT * FROM "
+                       "(SELECT b.k, 1 / b.v AS inv FROM b) s "
+                       "WHERE s.k = a_empty.k ORDER BY s.k LIMIT 1)"),
+            "");
+  EXPECT_EQ(query_rows("SELECT a.k FROM a WHERE a.k = 3 "
+                       "AND EXISTS (SELECT 1 / b.v FROM b "
+                       "WHERE b.k = a.k ORDER BY b.k LIMIT 1)"),
+            "");
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize
