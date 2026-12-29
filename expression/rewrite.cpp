@@ -2519,6 +2519,22 @@ E R_FoldFn(const E& e) {
   });
   return ok ? R_FoldClosed(e) : E{};
 }
+size_t CountAstNodesCapped(const E& expr,  // NOLINT(misc-no-recursion)
+                           size_t cap) {
+  if (!expr || cap == 0) {
+    return 0;
+  }
+  size_t count = 1;
+  (void)EachKid(expr, [&](const E& ch) {
+    if (count >= cap) {
+      return false;
+    }
+    count += CountAstNodesCapped(ch, cap - count);
+    return count < cap;
+  });
+  return count;
+}
+
 E R_ExpandBetween(const E& e) {
   const auto& fn = AsFn(e);
   if (fn.FuncId() != ScalarFunctionId::kInternalBetween ||
@@ -2529,6 +2545,12 @@ E R_ExpandBetween(const E& e) {
   const E& lo = fn.Args()[1];
   const E& hi = fn.Args()[2];
   if (!x || !lo || !hi || !SafeDup(x) || HasParam(x)) {
+    return {};
+  }
+  // Bound probe duplication so nested BETWEEN cannot blow up AST size as 2^N.
+  constexpr size_t kMaxExpandBetweenProbeNodes = 12;
+  if (CountAstNodesCapped(x, kMaxExpandBetweenProbeNodes + 1) >
+      kMaxExpandBetweenProbeNodes) {
     return {};
   }
   const Schema* s = ActS();
@@ -4435,21 +4457,6 @@ E R_CanonBool(const E& expr) {
     }
   }
   return Un(s, UO::kNot);
-}
-size_t CountAstNodesCapped(const E& expr,  // NOLINT(misc-no-recursion)
-                           size_t cap) {
-  if (!expr || cap == 0) {
-    return 0;
-  }
-  size_t count = 1;
-  (void)EachKid(expr, [&](const E& ch) {
-    if (count >= cap) {
-      return false;
-    }
-    count += CountAstNodesCapped(ch, cap - count);
-    return count < cap;
-  });
-  return count;
 }
 
 E R_DistOrAnd(const E& expr) {

@@ -9232,6 +9232,20 @@ TEST(ExpressionRewriteTest, ExpandBetweenPureProbeMatchesAstSemantics) {
   ASSERT_EQ(untyped_conflict_rw->Type(), TypeTag::kFunctionCallExp);
   EXPECT_EQ(untyped_conflict_rw->AsFunctionCallExpression().FuncName(),
             "__between");
+
+  // Nested BETWEEN stops expanding once the probe exceeds the node cap so AST
+  // size grows linearly instead of 2^N (R1-P1-9).
+  Expression nested = col("i");
+  for (int depth = 0; depth < 30; ++depth) {
+    nested = between(nested, lit(Value(int64_t{0})), lit(Value(int64_t{1})));
+  }
+  const Expression nested_rw = rw.Rewrite(nested, RewriteContext::kValue);
+  ASSERT_EQ(nested_rw->Type(), TypeTag::kFunctionCallExp);
+  EXPECT_EQ(nested_rw->AsFunctionCallExpression().FuncName(), "__between");
+  expect_same_eval(nested, nested_rw,
+                   Row({Value(int64_t{1}), Value(0.0), Value("a")}));
+  expect_same_eval(nested, nested_rw,
+                   Row({Value(int64_t{5}), Value(0.0), Value("a")}));
 }
 
 TEST(ExpressionRewriteTest, CoalesceStaticTypeParityAndErrorPreservation) {
