@@ -2726,13 +2726,16 @@ bool JitEncodedStage::Run(span<const EncodedColRuntime> cols,
         return false;
       }
     } else if (rf_kinds_[i] == RK::kBloomWord) {
-      if (rf.words == nullptr ||
+      if (rf.words == nullptr || rf.word_mask > UINT32_MAX ||
           ((rf.word_mask + 1ULL) & rf.word_mask) != 0ULL) {
         return false;
       }
     }
   }
-  if (!is_filter_ && out_nulls != nullptr) {
+  if (!is_filter_ && (out_vals == nullptr || out_nulls == nullptr)) {
+    return false;
+  }
+  if (!is_filter_) {
     std::fill_n(out_nulls, (count + 63U) / 64U, uint64_t{0});
   }
 #ifdef TINYLAMB_HAS_LLVM

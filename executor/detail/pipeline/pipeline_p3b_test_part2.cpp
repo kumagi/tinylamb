@@ -33358,6 +33358,9 @@ TEST(PipelineP3bTest, C15bEncodedRfFusionAndActiveMaskParity) {
       want_ids.push_back(i);
     }
     EXPECT_EQ(got_ids, want_ids);
+    ASSERT_EQ(scan.Reset(&pctx), Status::kSuccess);
+    EXPECT_EQ(scan.EncodedRfFusedBatchesForTest(), 0U);
+    EXPECT_EQ(scan.EncodedActiveMaskBatchesForTest(), 0U);
     EXPECT_EQ(ro.Abort(), Status::kSuccess);
 
     // Non-trivial active_mask directly through TryFilterPackedColumnsForTest
@@ -33434,6 +33437,49 @@ TEST(PipelineP3bTest, C15bEncodedRfFusionAndActiveMaskParity) {
         want_sel.push_back(i);
       }
       EXPECT_EQ(sel_out, want_sel);
+      ASSERT_EQ(mscan.Reset(&mctx), Status::kSuccess);
+      EXPECT_EQ(mscan.EncodedActiveMaskBatchesForTest(), 0U);
+      EXPECT_EQ(mscan.EncodedRfFusedBatchesForTest(), 0U);
+
+      LSTableColumnDictionary dict;
+      dict.active = true;
+      dict.int_entries = {0, 400, 800};
+      std::vector<uint8_t> bad_dict_codes(kN, 0);
+      for (uint32_t i = 0; i < kN; ++i) {
+        bad_dict_codes[i] = static_cast<uint8_t>(i % dict.int_entries.size());
+      }
+      LSTablePageBlock dblk = blk;
+      dblk.columns[2].int_cells = {};
+      dblk.columns[2].has_null = false;
+      dblk.columns[2].nulls.clear();
+      dblk.columns[2].dict = &dict;
+      dblk.columns[2].dict_codes = bad_dict_codes;
+      bool dict_fired = false;
+      for (int iter = 0; iter < 16 && !dict_fired; ++iter) {
+        take = kN;
+        sel_out.clear();
+        fused_mask = 0;
+        ASSIGN_OR_ASSERT_FAIL(bool, ok,
+                              mscan.TryFilterPackedColumnsForTest(
+                                  &mctx, key_cols, 0, take, &sel_out, &dblk,
+                                  active_mask.data(), &fused_mask));
+        dict_fired = ok;
+      }
+      ASSERT_TRUE(dict_fired);
+
+      bad_dict_codes[16] = static_cast<uint8_t>(dict.int_entries.size() + 2);
+      const std::vector<uint32_t> sentinel_sel{16, 17, 19, 20};
+      sel_out = sentinel_sel;
+      take = kN;
+      fused_mask = 0;
+      ASSIGN_OR_ASSERT_FAIL(bool, bail_ok,
+                            mscan.TryFilterPackedColumnsForTest(
+                                &mctx, key_cols, 0, take, &sel_out, &dblk,
+                                active_mask.data(), &fused_mask));
+
+      EXPECT_FALSE(bail_ok);
+      EXPECT_EQ(take, kN);
+      EXPECT_EQ(sel_out, sentinel_sel);
     }
   }
 

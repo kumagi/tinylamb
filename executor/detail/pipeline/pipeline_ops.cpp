@@ -5024,6 +5024,8 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   std::vector<RowPosition>().swap(search_positions_);
   search_positions_charge_.reset();
   next_lstable_block_.store(0, std::memory_order_relaxed);
+  encoded_rf_fused_batches_.store(0, std::memory_order_relaxed);
+  encoded_active_mask_batches_.store(0, std::memory_order_relaxed);
   lstable_snapshot_ = {};
   ClearActiveParachuteState();
   if (ctx != nullptr && ctx->txn != nullptr && !search_hint_.has_value()) {
@@ -5161,6 +5163,8 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   std::vector<RowPosition>().swap(search_positions_);
   search_positions_charge_.reset();
   next_lstable_block_.store(0, std::memory_order_relaxed);
+  encoded_rf_fused_batches_.store(0, std::memory_order_relaxed);
+  encoded_active_mask_batches_.store(0, std::memory_order_relaxed);
   lstable_snapshot_ = {};
   ClearActiveParachuteState();
   morsel_status_ = Status::kSuccess;
@@ -8684,6 +8688,47 @@ struct RunBoundaries {
   }
   return run;
 }
+
+struct EncodedRfCandidate {
+  StageProgram::EncodedRfKind kind{StageProgram::EncodedRfKind::kNone};
+  bool has_bounds{false};
+  const uint64_t* words{nullptr};
+  uint64_t word_mask{0ULL};
+};
+
+EncodedRfCandidate ClassifyEncodedRf(const RuntimeFilterGroup* group,
+                                     ValueType type) noexcept {
+  using RK = StageProgram::EncodedRfKind;
+  if (group == nullptr ||
+      (type != ValueType::kInt64 && type != ValueType::kDate &&
+       type != ValueType::kTime)) {
+    return {};
+  }
+  const RuntimeFilterGroup& grp = *group;
+  if (grp.RejectsAll() || grp.IsDynamicallyBypassed()) return {};
+  if (grp.has_dense_bits() && grp.has_bounds() && grp.Lo() <= grp.Hi() &&
+      ((static_cast<uint64_t>(grp.Hi()) - static_cast<uint64_t>(grp.Lo())) >>
+       6U) < grp.dense_bits_word_count()) {
+    return {.kind = RK::kDenseBits,
+            .has_bounds = true,
+            .words = grp.dense_bits_data(),
+            .word_mask = grp.dense_bits_word_count()};
+  }
+  if (grp.IsInlineBlockedBloom() && grp.BlockedBloomWords() != nullptr &&
+      grp.BlockedBloomMask() <= UINT32_MAX &&
+      ((grp.BlockedBloomMask() + 1ULL) & grp.BlockedBloomMask()) == 0ULL) {
+    return {.kind = RK::kBloomWord,
+            .has_bounds = grp.has_bounds(),
+            .words = grp.BlockedBloomWords(),
+            .word_mask = grp.BlockedBloomMask()};
+  }
+  if (!grp.IsInlineBlockedBloom() && !grp.has_dense_bits() &&
+      grp.PartCount() == 1U && grp.Has(RuntimeFilterKind::kMinMax) &&
+      grp.has_bounds()) {
+    return {.kind = RK::kMinMax, .has_bounds = true};
+  }
+  return {};
+}
 }  // namespace
 
 StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
@@ -9175,45 +9220,14 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
                rfi < max_rfs && rf_count < EncodedStageCache::kMaxEncodedRfs;
                ++rfi) {
             const auto& rf = runtime_filters_[rfi];
-            if (rf.group == nullptr || rf.type == ValueType::kDouble ||
-                (rf.type != ValueType::kInt64 && rf.type != ValueType::kDate &&
-                 rf.type != ValueType::kTime)) {
-              continue;
-            }
+            const EncodedRfCandidate cand =
+                ClassifyEncodedRf(rf.group.get(), rf.type);
+            if (cand.kind == RK::kNone) continue;
             const RuntimeFilterGroup& grp = *rf.group;
-            if (grp.RejectsAll() || grp.IsDynamicallyBypassed()) {
-              continue;
-            }
-            RK rk = RK::kNone;
-            bool has_bounds = false;
-            const uint64_t* words = nullptr;
-            uint64_t word_mask = 0ULL;
-            if (grp.has_dense_bits() && grp.has_bounds() &&
-                grp.Lo() <= grp.Hi() &&
-                ((static_cast<uint64_t>(grp.Hi()) -
-                  static_cast<uint64_t>(grp.Lo())) >>
-                 6U) < grp.dense_bits_word_count()) {
-              rk = RK::kDenseBits;
-              has_bounds = true;
-              words = grp.dense_bits_data();
-              word_mask = grp.dense_bits_word_count();
-            } else if (grp.IsInlineBlockedBloom() &&
-                       grp.BlockedBloomWords() != nullptr &&
-                       ((grp.BlockedBloomMask() + 1ULL) &
-                        grp.BlockedBloomMask()) == 0ULL) {
-              rk = RK::kBloomWord;
-              has_bounds = grp.has_bounds();
-              words = grp.BlockedBloomWords();
-              word_mask = grp.BlockedBloomMask();
-            } else if (!grp.IsInlineBlockedBloom() && !grp.has_dense_bits() &&
-                       grp.PartCount() == 1U &&
-                       grp.Has(RuntimeFilterKind::kMinMax) &&
-                       grp.has_bounds()) {
-              rk = RK::kMinMax;
-              has_bounds = true;
-            } else {
-              continue;
-            }
+            const RK rk = cand.kind;
+            const bool has_bounds = cand.has_bounds;
+            const uint64_t* const words = cand.words;
+            const uint64_t word_mask = cand.word_mask;
             if (!rf_block->columns.Contains(rf.table_col)) continue;
             const LSTableColumnBlock& rcb = rf_block->columns[rf.table_col];
             if (rcb.is_unsigned || rcb.type != rf.type) continue;
@@ -9402,17 +9416,34 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
                       std::span(rf_specs).first(rf_count),
                       active_mask != nullptr);
         if (enc_jit != nullptr) {
+          if (active_mask != nullptr && n > kDefaultVectorSize) {
+            return false;
+          }
           RETURN_IF_FAIL(ctx->CheckCancelled());
-          out_sel->resize(n);
+          // Stage active_mask output so a bailout never clobbers a caller's
+          // live pre-filter selection vector.
+          alignas(64) std::array<uint32_t, kDefaultVectorSize> staged_sel;
+          const bool use_staged = active_mask != nullptr;
+          uint32_t* jit_out = nullptr;
+          if (use_staged) {
+            jit_out = staged_sel.data();
+          } else {
+            out_sel->resize(n);
+            jit_out = out_sel->data();
+          }
           size_t out_n = 0;
           if (enc_jit->Run(std::span(enc_cols).first(enc_col_count),
-                           predicate->cold.literals.data(), nullptr, n,
-                           out_sel->data(), nullptr, nullptr, &out_n,
-                           active_mask, std::span(rf_rts).first(rf_count)) &&
+                           predicate->cold.literals.data(), nullptr, n, jit_out,
+                           nullptr, nullptr, &out_n, active_mask,
+                           std::span(rf_rts).first(rf_count)) &&
               out_n <= n) {
             RETURN_IF_FAIL(ctx->CheckCancelled());
             take = n;
-            out_sel->resize(out_n);
+            if (use_staged) {
+              out_sel->assign(staged_sel.data(), staged_sel.data() + out_n);
+            } else {
+              out_sel->resize(out_n);
+            }
             for (size_t r = 0; r < rf_count; ++r) {
               if (rf_rejected[r] > 0ULL) {
                 runtime_filters_[rf_orig_idx[r]].group->RecordRejected(
@@ -9440,7 +9471,9 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
               ctx->lamb_for_jit_batches.fetch_add(1, std::memory_order_relaxed);
             return true;
           }
-          out_sel->clear();
+          if (!use_staged) {
+            out_sel->clear();
+          }
         } else if (below_threshold && !has_ext) {
           return false;
         }
@@ -12122,13 +12155,12 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         w.pax_packed_block_idx = bi;
         w.pax_packed_store = lstable_store_.get();
       }
-      const bool has_usable_int_rf = std::ranges::any_of(
+      const bool has_fusible_int_rf = std::ranges::any_of(
           runtime_filters_, [](const IntRuntimeFilterEntry& rf) noexcept {
-            return rf.group != nullptr && rf.type != ValueType::kDouble &&
-                   !rf.group->RejectsAll() &&
-                   !rf.group->IsDynamicallyBypassed();
+            return ClassifyEncodedRf(rf.group.get(), rf.type).kind !=
+                   StageProgram::EncodedRfKind::kNone;
           });
-      if (has_usable_int_rf) {
+      if (has_fusible_int_rf) {
         RETURN_IF_FAIL(resolve_rf_cols(bi));
       }
       uint64_t fused_rf_mask = 0ULL;
@@ -12137,7 +12169,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           TryFilterPackedColumns(ctx, std::span(keys).first(cols.size()),
                                  w.lstable_row_cursor, direct_take,
                                  &w.filter_sel, &w.pax_packed_cache,
-                                 has_usable_int_rf ? &active_blk(bi) : nullptr,
+                                 has_fusible_int_rf ? &active_blk(bi) : nullptr,
                                  /*active_mask=*/nullptr, &fused_rf_mask));
       if (compressed) {
         w.last_packed_kept = w.filter_sel.size();

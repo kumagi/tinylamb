@@ -34126,6 +34126,12 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
               << "row=" << i;
         }
       }
+      EXPECT_FALSE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+                            kRows, nullptr, vals.data(), nullptr, &out_n,
+                            partial_mask.data()));
+      EXPECT_FALSE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+                            kRows, nullptr, nullptr, nulls.data(), &out_n,
+                            partial_mask.data()));
     }
 
     // 3. RF only (reusing col 0 + RF-only Dict/ForBp/Rle) and both together,
@@ -34215,6 +34221,112 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
                                 std::span(&nrt, 1)));
       EXPECT_EQ(ncnt, 0U);
       EXPECT_GT(nrej, 0U);
+
+      const auto rf_stg = JitEncodedStage::Compile(
+          flt, specs, /*is_filter=*/true, nullptr, rf_specs, false);
+      ASSERT_TRUE(rf_stg.has_value());
+      std::vector<uint8_t> bad_dict_codes = dict_codes;
+      size_t bad_row = kRows;
+      for (size_t i = 0; i < kRows; ++i) {
+        if (!bit_set(flat_nulls.data(), i) && !bit_set(dict_nulls.data(), i) &&
+            flat_v[i] % safe_div[i] >= -5 && flat_v[i] >= 0 &&
+            flat_v[i] <= 35) {
+          bad_row = i;
+          break;
+        }
+      }
+      ASSERT_LT(bad_row, kRows);
+      bad_dict_codes[bad_row] = static_cast<uint8_t>(dict_vals.size());
+      auto bad_cols = make_cols(safe_div);
+      bad_cols[3].data = bad_dict_codes.data();
+      std::array<EncodedRfRuntime, 4> bad_rts{{
+          {.lo = 0, .hi = 35},
+          {.words = bloom_words.data(),
+           .word_mask = bloom_mask,
+           .lo = bloom_lo,
+           .hi = bloom_hi},
+          {.words = dense_words.data(),
+           .word_mask = dense_words.size(),
+           .lo = kDenseLo,
+           .hi = kDenseHi},
+          {.words = bloom_words.data(), .word_mask = bloom_mask},
+      }};
+      size_t bad_out = 99;
+      EXPECT_FALSE(rf_stg->Run(bad_cols, nullptr, nullptr, kRows, nout.data(),
+                               nullptr, nullptr, &bad_out, nullptr, bad_rts));
+
+      for (const uint64_t bad_mask :
+           {uint64_t{UINT64_MAX}, (uint64_t{1} << 33U) - uint64_t{1}}) {
+        auto mask_rts = bad_rts;
+        mask_rts[3].word_mask = bad_mask;
+        EXPECT_FALSE(rf_stg->Run(cols_safe, nullptr, nullptr, kRows,
+                                 nout.data(), nullptr, nullptr, &bad_out,
+                                 nullptr, mask_rts));
+      }
+
+      const std::vector<StageProgram::EncodedReadSpec> bnd_specs(
+          specs.begin(), specs.begin() + 3);
+      const std::array<int64_t, 5> bnd_vals{
+          std::numeric_limits<int64_t>::min(),
+          std::numeric_limits<int64_t>::min() + 63,
+          std::numeric_limits<int64_t>::min() + 64,
+          std::numeric_limits<int64_t>::min() + 100,
+          std::numeric_limits<int64_t>::max(),
+      };
+      const std::array<int64_t, 5> bnd_divs{1, 1, 1, 1, 1};
+      const uint64_t bnd_nulls = 0ULL;
+      const std::array<EncodedColRuntime, 3> bnd_cols{{
+          {.data = bnd_vals.data(), .null_bm = &bnd_nulls, .phys_rows = 5},
+          {.data = bnd_divs.data(), .phys_rows = 5},
+          {.param0 = 7, .phys_rows = 5},
+      }};
+      const std::array<uint64_t, 2> bnd_dense_words{uint64_t{1}, uint64_t{1}};
+      const std::vector<StageProgram::EncodedRfSpec> bnd_dense_rf{
+          {.col_idx = 0, .kind = RK::kDenseBits, .has_bounds = true}};
+      const auto bnd_dense_stg = JitEncodedStage::Compile(
+          flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_dense_rf, false);
+      ASSERT_TRUE(bnd_dense_stg.has_value());
+      const EncodedRfRuntime bnd_dense_rt{
+          .words = bnd_dense_words.data(),
+          .word_mask = bnd_dense_words.size(),
+          .lo = std::numeric_limits<int64_t>::min(),
+          .hi = std::numeric_limits<int64_t>::min() + 100,
+      };
+      std::vector<uint32_t> bnd_out(5);
+      size_t bnd_n = 0;
+
+      ASSERT_TRUE(bnd_dense_stg->Run(bnd_cols, nullptr, nullptr, 5,
+                                     bnd_out.data(), nullptr, nullptr, &bnd_n,
+                                     nullptr, std::span(&bnd_dense_rt, 1)));
+      bnd_out.resize(bnd_n);
+      EXPECT_EQ(bnd_out, (std::vector<uint32_t>{0, 2}));
+
+      const std::vector<StageProgram::EncodedRfSpec> bnd_mm_rf{
+          {.col_idx = 0, .kind = RK::kMinMax, .has_bounds = true}};
+      const auto bnd_mm_stg = JitEncodedStage::Compile(
+          flt, bnd_specs, /*is_filter=*/true, nullptr, bnd_mm_rf, false);
+      ASSERT_TRUE(bnd_mm_stg.has_value());
+      const EncodedRfRuntime bnd_mm_min{
+          .lo = std::numeric_limits<int64_t>::min(),
+          .hi = std::numeric_limits<int64_t>::min()};
+      bnd_out.resize(5);
+      bnd_n = 0;
+      ASSERT_TRUE(bnd_mm_stg->Run(bnd_cols, nullptr, nullptr, 5, bnd_out.data(),
+                                  nullptr, nullptr, &bnd_n, nullptr,
+                                  std::span(&bnd_mm_min, 1)));
+      bnd_out.resize(bnd_n);
+      EXPECT_EQ(bnd_out, (std::vector<uint32_t>{0}));
+
+      const EncodedRfRuntime bnd_mm_all{
+          .lo = std::numeric_limits<int64_t>::min(),
+          .hi = std::numeric_limits<int64_t>::max()};
+      bnd_out.resize(5);
+      bnd_n = 0;
+      ASSERT_TRUE(bnd_mm_stg->Run(bnd_cols, nullptr, nullptr, 5, bnd_out.data(),
+                                  nullptr, nullptr, &bnd_n, nullptr,
+                                  std::span(&bnd_mm_all, 1)));
+      bnd_out.resize(bnd_n);
+      EXPECT_EQ(bnd_out, (std::vector<uint32_t>{0, 1, 2, 3, 4}));
     }
   }
 }
