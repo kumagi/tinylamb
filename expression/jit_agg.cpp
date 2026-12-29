@@ -2433,7 +2433,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
           ? b.DescLoad(desc, 5U * 8U, SsaType::I64())
           : kInvalidSsaValue;
   const SsaValueId ws_bytes =
-      (tile_split && is_entry && flags != kInvalidSsaValue)
+      (has_l26_ws && flags != kInvalidSsaValue)
           ? EmitGroupAggWorkingSetBytesSsa(
                 b, flags, static_cast<uint64_t>(layout.record_bytes))
           : kInvalidSsaValue;
@@ -2562,8 +2562,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
 
       SsaValueId rows = count;
       if (any_fp_extreme) {
-        for (size_t a = 0; a < specs.size(); ++a) {
-          if (!AggStateLayout::IsDoubleExtreme(specs[a].kind)) continue;
+        auto emit_fp_check_one = [&](size_t a) {
           const array<size_t, 1> one{a};
           cols.HoistSubset(one);
           const auto& spec = specs[a];
@@ -2590,6 +2589,111 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                              b.ICmp(SsaCmpPred::kULt, flp.iv, flp.carried[0])),
                        flp.iv, flp.carried[0]);
           rows = b.EndLoop(flp, std::array{nxt})[0];
+        };
+        // Group >=3 homogeneous FP-extreme checks into one outer loop over a
+        // constant table (mirroring `emit_homog_k5b_loop`) to curb IR bloat,
+        // compile latency, and `rows` register spills on wide MIN/MAX(DOUBLE).
+        array<vector<size_t>, 12> fp_buckets;
+        for (size_t a = 0; a < specs.size(); ++a) {
+          if (!AggStateLayout::IsDoubleExtreme(specs[a].kind)) continue;
+          const auto& f = layout.fields[a];
+          const size_t nan_mode = f.has_nan_bit ? 1U : (f.has_tag ? 2U : 0U);
+          const size_t bidx =
+              (size_t{cols.HasNulls(a)} * 2U + size_t{specs[a].logical}) * 3U +
+              nan_mode;
+          fp_buckets[bidx].push_back(a);
+        }
+        for (size_t bidx = 0; bidx < fp_buckets.size(); ++bidx) {
+          const auto& bucket = fp_buckets[bidx];
+          if (bucket.empty()) continue;
+          if (bucket.size() < 3U) {
+            for (const size_t a : bucket) emit_fp_check_one(a);
+            continue;
+          }
+          const size_t nan_mode = bidx % 3U;
+          const bool is_logical = ((bidx / 3U) & 1U) != 0U;
+          const bool has_nulls = ((bidx / 6U) & 1U) != 0U;
+          vector<uint64_t> tbl;
+          tbl.reserve(bucket.size() * 2U);
+          for (const size_t a : bucket) {
+            const auto& f = layout.fields[a];
+            const uint32_t meta_off =
+                nan_mode == 1U
+                    ? layout.nan_offset + uint32_t{f.nan_bit} / 64U * 8U
+                    : (nan_mode == 2U ? f.tag_offset : 0U);
+            const uint64_t nan_mask =
+                nan_mode == 1U ? (uint64_t{1} << (f.nan_bit & 63U)) : 0ULL;
+            tbl.push_back(uint64_t{a} | (uint64_t{meta_off} << 32U));
+            tbl.push_back(nan_mask);
+          }
+          const uint32_t tid =
+              b.AddConstTable64("ga.fp.tbl", std::move(tbl), env.dom_in);
+          const SsaValueId tbl_ptr = b.ConstTablePtr(tid, env.dom_in);
+          const SsaValueId vals_arr =
+              b.DescLoad(desc, 0U, SsaType::Ptr(env.dom_in));
+          const SsaValueId nulls_arr =
+              has_nulls ? b.DescLoad(desc, 8U, SsaType::Ptr(env.dom_in))
+                        : kInvalidSsaValue;
+          auto klp =
+              b.BeginWhile("ga.chk.fpk", std::array{b.ConstI64(0), rows});
+          const SsaValueId ki = klp.carried[0];
+          const SsaValueId cur_rows = klp.carried[1];
+          b.BreakIf(b.ICmp(SsaCmpPred::kUGe, ki,
+                           b.ConstI64(static_cast<int64_t>(bucket.size()))),
+                    std::array{ki, cur_rows});
+          const SsaValueId eoff = b.Shl(ki, b.ConstI64(1));
+          const SsaValueId w0 = b.LoadAt(tbl_ptr, eoff, SsaType::I64(), 8);
+          const SsaValueId nan_mask =
+              nan_mode == 1U ? b.LoadAt(tbl_ptr, b.Or(eoff, b.ConstI64(1)),
+                                        SsaType::I64(), 8)
+                             : kInvalidSsaValue;
+          const SsaValueId a_idx = b.And(w0, b.ConstI64(0xFFFFFFFFLL));
+          const SsaValueId meta_off = b.LShr(w0, b.ConstI64(32));
+          const SsaValueId col_val =
+              b.LoadAt(vals_arr, a_idx, SsaType::Ptr(env.dom_in), 8);
+          const SsaValueId col_null =
+              has_nulls
+                  ? b.LoadAt(nulls_arr, a_idx, SsaType::Ptr(env.dom_in), 8)
+                  : kInvalidSsaValue;
+          auto flp = b.BeginLoop(SsaRegionKind::kLoopVec, "ga.chk.fp",
+                                 b.ConstI64(0), cur_rows, std::array{cur_rows},
+                                 1, 0, 0, /*nuw_step=*/true,
+                                 /*disable_vec_unroll=*/true);
+          const SsaValueId logical = (is_logical || !id_false)
+                                         ? b.Add(flp.iv, offset)
+                                         : kInvalidSsaValue;
+          const SsaValueId r =
+              is_logical ? logical
+                         : load_phys(flp.iv, logical, mapping, id_flag);
+          const SsaValueId valid =
+              has_nulls ? b.Not(b.LoadBit(col_null, r, 1, false, false))
+                        : b.ConstBool(true);
+          const SsaAggRecord rec = record_of(load_row_gid(flp.iv));
+          SsaValueId saw_nan = b.ConstBool(false);
+          if (nan_mode == 1U) {
+            saw_nan = b.ICmp(
+                SsaCmpPred::kNe,
+                b.And(b.Load(b.Gep(rec.rec, meta_off, 1), SsaType::I64(), 8),
+                      nan_mask),
+                b.ConstI64(0));
+          } else if (nan_mode == 2U) {
+            saw_nan = b.ICmp(
+                SsaCmpPred::kEq,
+                b.And(b.Load(b.Gep(rec.rec, meta_off, 1), SsaType::U8(), 1),
+                      b.ConstU8(kAggKindMask)),
+                b.ConstU8(4));
+          }
+          const SsaValueId v = b.BitCast(
+              b.LoadAt(col_val, r, SsaType::I64(), 8), SsaType::F64());
+          const SsaValueId fresh_nan =
+              SsaLAnd(b, valid, b.And(b.IsNaN(v), b.Not(saw_nan)));
+          const SsaValueId nxt =
+              b.Select(b.And(fresh_nan,
+                             b.ICmp(SsaCmpPred::kULt, flp.iv, flp.carried[0])),
+                       flp.iv, flp.carried[0]);
+          const SsaValueId next_rows = b.EndLoop(flp, std::array{nxt})[0];
+          rows = b.EndLoop(klp,
+                           std::array{b.Add(ki, b.ConstI64(1)), next_rows})[1];
         }
         EmitBailRetSsa(b, b.ICmp(SsaCmpPred::kEq, rows, b.ConstI64(0)), 0,
                        "ga.tile.fp.rej");
