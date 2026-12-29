@@ -2164,7 +2164,18 @@ TEST(SpillableStoreTest, SpillChunkIoFailureAbortsLatchesAndReleasesGrant) {
   ASSERT_TRUE(sstore.Spilled());
 
   DataChunk second;
-  second.Append(Row({Value(std::string(8192, 'b'))}), RowPosition());
+  // Deterministic incompressible payload so Zstd outer framing keeps the
+  // serialized chunk above io_buffer_bytes (4096) and trips
+  // SetTestSpillIoFailCountdown(1).
+  std::string payload(8192, '\0');
+  uint64_t rng = 0x9E3779B97F4A7C15ULL;
+  for (size_t off = 0; off < payload.size(); off += sizeof(uint64_t)) {
+    rng ^= rng << 13U;
+    rng ^= rng >> 7U;
+    rng ^= rng << 17U;
+    std::memcpy(payload.data() + off, &rng, sizeof(uint64_t));
+  }
+  second.Append(Row({Value(std::move(payload))}), RowPosition());
   budget.SetTestSpillIoFailCountdown(1);
   const Status failed = sstore.AppendChunk(std::move(second));
   budget.SetTestSpillIoFailCountdown(0);

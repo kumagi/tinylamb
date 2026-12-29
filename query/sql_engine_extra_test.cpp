@@ -515,9 +515,12 @@ TEST_F(SqlEngineExtraTest, InsertSelectSpillFailureAndAbandonReleaseStorage) {
   budget.SetTestAlwaysSpill(true);
   budget.SetTestTempLimitBytes(1);
 
+  // Use high-entropy hex digests so Zstd outer framing cannot shrink the staged
+  // payload below SpillStore's 64 KiB block-rounded temp limit (CeilBlocks(1)).
   auto full = engine_->Prepare(
       *context_,
-      "INSERT INTO t(k) SELECT n FROM UNNEST(GENERATE_ARRAY(1, 16384)) AS n");
+      "INSERT INTO t(k, s) SELECT n, TO_HEX(SHA256(CAST(n AS STRING))) "
+      "FROM UNNEST(GENERATE_ARRAY(1, 4096)) AS n");
 
   ASSERT_FALSE(full.HasValue());
   EXPECT_EQ(full.GetStatus().GetCode(), StatusCode::kNoSpace);
@@ -3158,10 +3161,15 @@ TEST_F(SqlEngineExtraTest, FailedCtasStageKeepsReplacementTarget) {
   budget.SetTestAlwaysSpill(true);
   budget.SetTestTempLimitBytes(1);
 
-  auto full = engine_->Prepare(
-      *context_,
-      "CREATE OR REPLACE TABLE t AS SELECT n, n AS b, n AS c, n AS d "
-      "FROM UNNEST(GENERATE_ARRAY(1, 16384)) AS n");
+  // Use high-entropy hex digests so Zstd outer framing cannot shrink the staged
+  // payload below SpillStore's 64 KiB block-rounded temp limit (CeilBlocks(1)),
+  // keeping the failure in Stage() before OR REPLACE drops t (and staying at
+  // 4096 rows so TransactionWriteSet cannot spill during InsertInto).
+  auto full =
+      engine_->Prepare(*context_,
+                       "CREATE OR REPLACE TABLE t AS "
+                       "SELECT n, TO_HEX(SHA256(CAST(n AS STRING))) AS s "
+                       "FROM UNNEST(GENERATE_ARRAY(1, 4096)) AS n");
 
   ASSERT_FALSE(full.HasValue());
   EXPECT_EQ(full.GetStatus().GetCode(), StatusCode::kNoSpace);
