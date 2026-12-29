@@ -994,8 +994,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   vector<LambScalar::DecimalInput> decimal_outputs;
   StageDiagFrame diag_filter;
   vector<StageDiagFrame> diag_frames;
-  // Packs secondary input pointers, offset, and flags so grouped-agg entry
-  // points take only 4 register arguments (zero stack arguments).
+  static constexpr size_t kGroupAggAmacScratchBytes = 2048U;
+  // Packs secondary input pointers, offset, flags, and caller-supplied L8a
+  // AMAC scratch so grouped-agg entry points take only 4 register arguments.
   struct GroupAggDesc {
     const int64_t* const* values{nullptr};
     const uint64_t* const* nulls{nullptr};
@@ -1008,8 +1009,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     // Optional `[used, row...]` list where row-atomic kernels queue rows that
     // need scalar fallback instead of stopping at the first one.
     uint64_t* fallback{nullptr};
+    uint8_t* amac_scratch{nullptr};
   };
-  static_assert(sizeof(GroupAggDesc) == 72 &&
+  static_assert(sizeof(GroupAggDesc) == 80 &&
                 offsetof(GroupAggDesc, values) == 0 &&
                 offsetof(GroupAggDesc, nulls) == 8 &&
                 offsetof(GroupAggDesc, mapping) == 16 &&
@@ -1018,7 +1020,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                 offsetof(GroupAggDesc, flags) == 40 &&
                 offsetof(GroupAggDesc, col_scales) == 48 &&
                 offsetof(GroupAggDesc, undo_buf) == 56 &&
-                offsetof(GroupAggDesc, fallback) == 64);
+                offsetof(GroupAggDesc, fallback) == 64 &&
+                offsetof(GroupAggDesc, amac_scratch) == 72);
   static constexpr size_t kMaxFallbackRows = 64U;
   // Bounded undo log backing tile-split lazy-exact `SUM(DOUBLE)` loops:
   // `[gid, old_val, old_hdr_or_tag, old_cnt]` per committed valid row.

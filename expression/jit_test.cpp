@@ -29688,6 +29688,12 @@ TEST(JitTest, GroupAggRuntimeL26WorkingSetSmallLargeAndOverflow) {
            ir.find("icmp ugt") != std::string::npos;
   });
   EXPECT_TRUE(saw_l26_and_sat);
+  const auto opt_lls = dump.ReadMatching("tinylamb_group_agg", ".ll");
+  ASSERT_FALSE(opt_lls.empty());
+  for (const auto& ir : opt_lls) {
+    EXPECT_EQ(ir.find("%l1.scr"), std::string::npos);
+    EXPECT_EQ(ir.find(" = alloca "), std::string::npos);
+  }
 }
 
 TEST(JitTest, FusedGroupedAggHoistedHReuseMatchesAndRejectsDifferentPtr) {

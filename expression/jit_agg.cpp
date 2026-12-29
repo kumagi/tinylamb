@@ -2377,12 +2377,13 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
                           (!is_entry || !any_fp_extreme || specs.size() > 4U) &&
                           (!any_lazy_sum || tile_split_lazy || row_atomic_lazy);
 
+  const bool has_l26_ws = tile_split && is_entry;
   GroupAggFnEnv env = OpenGroupAggSsa(
       fn_name, (is_dense_mode || weighted) ? 0U : sizeof(Impl::GroupAggDesc),
       layout, has_sum_double,
-      /*other_writes=*/is_dense_mode || defer_exact,
+      /*other_writes=*/is_dense_mode || defer_exact || has_l26_ws,
       /*prefetches=*/is_entry, prefer_w, "tinylamb.group_agg",
-      /*is_explicit_simd=*/true, /*need_scr=*/false,
+      /*is_explicit_simd=*/true, /*need_scr=*/has_l26_ws,
       /*need_undo=*/tile_split_lazy,
       /*need_miss=*/is_dense_mode || has_fallback);
   LambSsaBuilder& b = env.b;
@@ -2435,6 +2436,10 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
       (tile_split && is_entry && flags != kInvalidSsaValue)
           ? EmitGroupAggWorkingSetBytesSsa(
                 b, flags, static_cast<uint64_t>(layout.record_bytes))
+          : kInvalidSsaValue;
+  const SsaValueId amac_scratch =
+      ws_bytes != kInvalidSsaValue
+          ? b.DescLoad(desc, 9U * 8U, SsaType::Ptr(env.dom_scr))
           : kInvalidSsaValue;
   const SsaValueId packed_runs =
       weighted
@@ -2536,9 +2541,13 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         auto clp = b.BeginLoop(SsaRegionKind::kLoopVec, "ga.chk", b.ConstI64(0),
                                count, std::array{b.ConstBool(false)}, 1);
         if (ws_bytes != kInvalidSsaValue) {
-          b.Program().regions[clp.region].working_set_bytes_val = ws_bytes;
-          b.Program().regions[clp.region].l3_per_core_bytes =
-              kDefaultL3PerCoreBytes;
+          auto& reg = b.Program().regions[clp.region];
+          reg.working_set_bytes_val = ws_bytes;
+          reg.l3_per_core_bytes = kDefaultL3PerCoreBytes;
+          reg.amac_scratch_base = amac_scratch;
+          reg.amac_scratch_capacity =
+              static_cast<uint32_t>(Impl::kGroupAggAmacScratchBytes);
+          reg.amac_scratch_alias = env.dom_scr;
         }
         const SsaAggRecord rec = record_of(load_row_gid(clp.iv));
         SsaValueId bad = clp.carried[0];
@@ -2825,9 +2834,13 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         auto clp =
             b.BeginLoop(SsaRegionKind::kLoopVec, "ga.ck", begin, end, {}, 1);
         if (ws_bytes != kInvalidSsaValue) {
-          b.Program().regions[clp.region].working_set_bytes_val = ws_bytes;
-          b.Program().regions[clp.region].l3_per_core_bytes =
-              kDefaultL3PerCoreBytes;
+          auto& reg = b.Program().regions[clp.region];
+          reg.working_set_bytes_val = ws_bytes;
+          reg.l3_per_core_bytes = kDefaultL3PerCoreBytes;
+          reg.amac_scratch_base = amac_scratch;
+          reg.amac_scratch_capacity =
+              static_cast<uint32_t>(Impl::kGroupAggAmacScratchBytes);
+          reg.amac_scratch_alias = env.dom_scr;
         }
         const SsaValueId logical =
             row_atomic_lazy
@@ -3425,7 +3438,10 @@ void* JitInt64Kernels::Impl::EnsureGroupAggVariant(
           auto prog =
               BuildGroupedAggStageSsa(specs, info.sym, simd_w, info.mode,
                                       soa_inline_mask, group_agg_prefer_w);
-          return prog ? CompileLambSsaProgram(*prog, tier, "tinylamb_group_agg")
+          LambSsaOptOptions opt;
+          opt.allow_stack_scratch = false;
+          return prog ? CompileLambSsaProgram(*prog, tier, "tinylamb_group_agg",
+                                              opt)
                       : nullptr;
         };
         bool exec_hit = false;
@@ -4264,6 +4280,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
       array<size_t, kTile> tile_orig{};
       array<size_t, kTile> tile_miss{};
       alignas(64) array<uint64_t, Impl::kLazyUndoBufWords> undo_buf;
+      alignas(64) array<uint8_t, Impl::kGroupAggAmacScratchBytes> amac_scratch;
       const uint64_t pf_flag =
           args.state_bytes > TileSizingOptions::kDefaultL2PerCoreBytes ? 2ULL
                                                                        : 0ULL;
@@ -4339,6 +4356,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
               .col_scales = args.col_scales,
               .undo_buf = need_undo ? undo_buf.data() : nullptr,
               .fallback = fallback.data(),
+              .amac_scratch = amac_scratch.data(),
           };
           const size_t run_begin = done_hits;
           const size_t queued = fallback[0];
@@ -4501,6 +4519,7 @@ size_t JitInt64Kernels::RunGroupedAggStage(
   };
   auto run_non_dense = [&](Impl::GroupAggFn f, Impl::GroupAggVariant var,
                            size_t start, size_t total) -> uint64_t {
+    alignas(64) array<uint8_t, Impl::kGroupAggAmacScratchBytes> amac_scratch;
     if (undo_ptr == nullptr || (var != Impl::GroupAggVariant::kExec &&
                                 var != Impl::GroupAggVariant::kGen)) {
       record_exec(var, total);
@@ -4521,7 +4540,8 @@ size_t JitInt64Kernels::RunGroupedAggStage(
                                    flags,
                                    args.col_scales,
                                    nullptr,
-                                   nullptr};
+                                   nullptr,
+                                   amac_scratch.data()};
         const uint32_t* g = zero_gids              ? kZeroGids.data()
                             : args.gids != nullptr ? (args.gids + start + pos)
                                                    : nullptr;
@@ -4548,7 +4568,8 @@ size_t JitInt64Kernels::RunGroupedAggStage(
                                  flags,
                                  args.col_scales,
                                  undo_ptr,
-                                 nullptr};
+                                 nullptr,
+                                 amac_scratch.data()};
       const uint32_t* g =
           args.gids != nullptr ? (args.gids + start + pos) : nullptr;
       const uint64_t cd = call_undo_tile(f, var, g, chunk, d);
