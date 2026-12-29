@@ -39,6 +39,7 @@
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/swc_buffer.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
@@ -31968,6 +31969,493 @@ TEST(PipelineP3bTest, UniversalK14GraceBloomPrunesAndPreservesSemantics) {
       }
     }
   }
+}
+
+TEST(PipelineP3bTest, GraceTileStagingCoalescesFramesAndPreservesAllJoinKinds) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] {
+    mb.SetTestAlwaysSpill(false);
+    mb.ResetForTest(0);
+  });
+  mb.ResetForTest(/*limit_bytes=*/size_t{256} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  mb.SetTestAlwaysSpill(true);
+
+  auto make_tile = [](TileArena& arena, const Schema& schema,
+                      const std::vector<Row>& rows) {
+    DataChunk chunk(schema, rows.size());
+    for (const Row& r : rows) chunk.Append(r);
+    TileView tv;
+    EXPECT_EQ(TileViewFromDataChunk(chunk, arena, &tv), Status::kSuccess);
+    return tv;
+  };
+
+  // 1. Coalescing check for fanout=16 and fanout=64 under ALWAYS_SPILL=1.
+  const Schema stage_schema(
+      "gs", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar),
+             Column("v", ValueType::kInt64)});
+  TileArena in_arena = MakePipelineWireArena();
+  constexpr size_t kNumTiles = 64;
+  constexpr size_t kRowsPerTile = 1024;
+  std::vector<TileView> tiles;
+  tiles.reserve(kNumTiles);
+  for (size_t t = 0; t < kNumTiles; ++t) {
+    std::vector<Row> rows;
+    rows.reserve(kRowsPerTile);
+    for (size_t i = 0; i < kRowsPerTile; ++i) {
+      const int64_t id = static_cast<int64_t>(t * kRowsPerTile + i);
+      if (id % 17 == 0) {
+        rows.emplace_back(std::vector<Value>{Value(), Value(), Value(id)});
+      } else {
+        rows.emplace_back(std::vector<Value>{
+            Value(id), Value("val_" + std::to_string(id % 97)), Value(id * 3)});
+      }
+    }
+    tiles.push_back(make_tile(in_arena, stage_schema, rows));
+  }
+
+  for (const size_t fanout : {size_t{16}, size_t{64}}) {
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_CRASH(QueryMemoryGrant, grant,
+                    coord.AcquireGrant(size_t{64} << 20, size_t{64} << 20, 50));
+    grant.EnableAutoGrow(false);
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = stage_schema;
+    spec.right_schema = stage_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.estimated_build_bytes = size_t{64} << 20;
+    spec.partition_count_hint = fanout;
+    spec.dynamic_filter = true;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    jc->planned_budget_bytes = size_t{64} << 20;
+    OocHashBuildSink sink(jc, "GraceStageBuild");
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    for (const TileView& tv : tiles) {
+      ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tv));
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                          sink.Finalize(&ctx));
+    (void)done;
+
+    EXPECT_EQ(size_t{1} << jc->root_fanout_bits, fanout);
+    size_t total_frames = 0;
+    size_t total_rows = 0;
+    TileArena read_arena = MakePipelineWireArena();
+    std::string scratch;
+    for (const auto& bucket : jc->build_buckets) {
+      for (const SpillSegmentId seg : bucket.segment_ids) {
+        if (seg == kInvalidSpillSegmentId) continue;
+        SpillSegmentReader reader(&ctx.spill_store, seg, 16384);
+        while (true) {
+          TileView tv;
+          ASSIGN_OR_ASSERT_FAIL(bool, has,
+                                ReadTile(&reader, read_arena, &tv, &scratch));
+          if (!has) break;
+          ++total_frames;
+          total_rows += tv.Size();
+          read_arena.Reset();
+        }
+      }
+    }
+    EXPECT_EQ(total_rows, kNumTiles * kRowsPerTile) << "fanout=" << fanout;
+    // Without staging, 64 tiles x fanout produces ~64 * fanout frames.
+    // Staging coalesces small slices into dense tiles (>= 10x fewer frames).
+    EXPECT_LE(total_frames, fanout * 6U)
+        << "fanout=" << fanout << " frames=" << total_frames
+        << " write_ops=" << ctx.spill_store.PhysicalWriteOps();
+  }
+
+  // 2. Exact row parity across all 6 join kinds (serial and 4-worker build),
+  //    including NULLs, VARCHAR, duplicate keys, and empty buckets.
+  {
+    const Schema sc("jk", {Column("k", ValueType::kInt64),
+                           Column("s", ValueType::kVarChar)});
+    std::vector<TileView> left_tiles;
+    std::vector<TileView> right_tiles;
+    std::vector<Row> all_left;
+    std::vector<Row> all_right;
+    for (int t = 0; t < 8; ++t) {
+      std::vector<Row> lrows;
+      std::vector<Row> rrows;
+      for (int i = 0; i < 64; ++i) {
+        const int64_t id = t * 64 + i;
+        if (id % 13 == 0) {
+          lrows.emplace_back(std::vector<Value>{Value(), Value("ln")});
+        } else {
+          lrows.emplace_back(std::vector<Value>{
+              Value(id % 80), Value("s" + std::to_string(id % 80))});
+        }
+        if (id % 11 == 0) {
+          rrows.emplace_back(std::vector<Value>{Value(), Value("rn")});
+        } else {
+          const int64_t rk = (id % 80) + 20;
+          rrows.emplace_back(
+              std::vector<Value>{Value(rk), Value("s" + std::to_string(rk))});
+        }
+      }
+      all_left.insert(all_left.end(), lrows.begin(), lrows.end());
+      all_right.insert(all_right.end(), rrows.begin(), rrows.end());
+      left_tiles.push_back(make_tile(in_arena, sc, lrows));
+      right_tiles.push_back(make_tile(in_arena, sc, rrows));
+    }
+
+    auto count_expected = [&](JoinKind kind) -> size_t {
+      std::unordered_map<int64_t, size_t> rcounts;
+      for (const Row& r : all_right) {
+        if (!r[0].IsNull()) ++rcounts[r[0].AsInt64()];
+      }
+      size_t total = 0;
+      std::unordered_map<int64_t, size_t> lcounts;
+      for (const Row& l : all_left) {
+        const bool lnull = l[0].IsNull();
+        const size_t rc = lnull ? 0U : rcounts[l[0].AsInt64()];
+        if (!lnull) ++lcounts[l[0].AsInt64()];
+        switch (kind) {
+          case JoinKind::kInner:
+            total += rc;
+            break;
+          case JoinKind::kLeftOuter:
+          case JoinKind::kFullOuter:
+            total += std::max<size_t>(1, rc);
+            break;
+          case JoinKind::kRightOuter:
+            total += rc;
+            break;
+          case JoinKind::kSemi:
+            if (rc > 0) ++total;
+            break;
+          case JoinKind::kAnti:
+            if (rc == 0) ++total;
+            break;
+          default:
+            break;
+        }
+      }
+      if (kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter) {
+        for (const Row& r : all_right) {
+          if (r[0].IsNull() || lcounts[r[0].AsInt64()] == 0) ++total;
+        }
+      }
+      return total;
+    };
+
+    const std::array<JoinKind, 6> kinds = {
+        JoinKind::kInner,     JoinKind::kLeftOuter, JoinKind::kRightOuter,
+        JoinKind::kFullOuter, JoinKind::kSemi,      JoinKind::kAnti,
+    };
+    for (const JoinKind kind : kinds) {
+      for (const size_t workers : {size_t{1}, size_t{4}}) {
+        QueryMemoryCoordinator coord(&mb);
+        ASSIGN_OR_CRASH(
+            QueryMemoryGrant, grant,
+            coord.AcquireGrant(size_t{16} << 20, size_t{16} << 20, 50));
+        grant.EnableAutoGrow(false);
+        PipelineContext ctx(nullptr, std::move(grant), workers);
+        OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+        OocHashJoinSpec spec;
+        spec.kind = kind;
+        spec.build_left = false;
+        spec.left_schema = sc;
+        spec.right_schema = sc;
+        spec.left_cols = {0, 1};
+        spec.right_cols = {0, 1};
+        spec.partition_count_hint = 16;
+        spec.dynamic_filter = true;
+        auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+        jc->planned_budget_bytes = size_t{4} << 20;
+        OocHashBuildSink build_sink(jc, "GraceParityBuild");
+        ASSERT_SUCCESS(build_sink.Init(&ctx, workers));
+        for (size_t i = 0; i < right_tiles.size(); ++i) {
+          ASSERT_SUCCESS(
+              build_sink.ConsumeTile(&ctx, i % workers, right_tiles[i]));
+        }
+        ASSERT_SUCCESS(build_sink.Combine(&ctx));
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                              build_sink.Finalize(&ctx));
+        (void)done;
+
+        auto probe_src =
+            std::make_shared<TileVectorSource>(left_tiles, "GraceParityProbe");
+        OocAdaptiveHashProbeSource join_src(jc, probe_src, {},
+                                            "GraceParityJoin");
+        ASSERT_SUCCESS(join_src.Open(&ctx));
+        TileArena out_arena = MakePipelineWireArena();
+        size_t got = 0;
+        while (true) {
+          TileView out;
+          ASSIGN_OR_ASSERT_FAIL(
+              bool, has,
+              join_src.NextTile(&ctx, out_arena, &out, kDefaultVectorSize));
+          if (!has) break;
+          got += out.Size();
+          out_arena.Reset();
+        }
+        EXPECT_EQ(got, count_expected(kind))
+            << "kind=" << static_cast<int>(kind) << " workers=" << workers;
+      }
+    }
+  }
+
+  // 3. OnSpillRequested and tight-grant fallback preserve every row with zero
+  //    leaked grant bytes.
+  {
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_CRASH(QueryMemoryGrant, grant,
+                    coord.AcquireGrant(size_t{4} << 20, size_t{4} << 20, 50));
+    grant.EnableAutoGrow(false);
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.left_schema = stage_schema;
+    spec.right_schema = stage_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.partition_count_hint = 16;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    jc->planned_budget_bytes = size_t{4} << 20;
+    OocHashBuildSink sink(jc, "GracePressureBuild");
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tiles[0]));
+    const size_t used_before_flush = ctx.grant.UsedBytes();
+    ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+    EXPECT_LE(ctx.grant.UsedBytes(), used_before_flush);
+
+    // Pin almost all remaining grant bytes so staging falls back directly to
+    // WriteTile without dropping or duplicating rows.
+    const size_t avail = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    const size_t pin = avail > 512 ? (avail - 512) : 0;
+    ASSERT_TRUE(pin == 0 || ctx.grant.TryConsume(pin));
+    const Status st = sink.ConsumeTile(&ctx, 0, tiles[1]);
+    if (pin > 0) ctx.grant.ReleaseConsumed(pin);
+    ASSERT_SUCCESS(st);
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tiles[2]));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                          sink.Finalize(&ctx));
+    (void)done;
+
+    size_t total_rows = 0;
+    TileArena read_arena = MakePipelineWireArena();
+    std::string scratch;
+    for (const auto& bucket : jc->build_buckets) {
+      for (const SpillSegmentId seg : bucket.segment_ids) {
+        if (seg == kInvalidSpillSegmentId) continue;
+        SpillSegmentReader reader(&ctx.spill_store, seg, 16384);
+        while (true) {
+          TileView tv;
+          ASSIGN_OR_ASSERT_FAIL(bool, has,
+                                ReadTile(&reader, read_arena, &tv, &scratch));
+          if (!has) break;
+          total_rows += tv.Size();
+          read_arena.Reset();
+        }
+      }
+    }
+    EXPECT_EQ(total_rows, 3U * kRowsPerTile);
+  }
+}
+
+TEST(PipelineP3bTest, GraceTileStagingSelectedTileIndicesAndPositions) {
+  auto& mb = ProcessMemoryBudget::Global();
+  const ScopeExit reset_mb([&] {
+    mb.SetTestAlwaysSpill(false);
+    mb.ResetForTest(0);
+  });
+  mb.ResetForTest(/*limit_bytes=*/size_t{128} << 20, 0, 0,
+                  /*check_rss_pressure=*/false);
+  mb.SetTestAlwaysSpill(true);
+
+  const Schema schema("sel_gs", {Column("k", ValueType::kInt64),
+                                 Column("s", ValueType::kVarChar)});
+  TileArena in_arena = MakePipelineWireArena();
+
+  auto make_selected_tile = [&](const std::vector<Row>& phys_rows,
+                                const std::vector<RowPosition>& phys_pos,
+                                const std::vector<uint32_t>& sel_vec) {
+    DataChunk chunk(schema, phys_rows.size());
+    for (size_t i = 0; i < phys_rows.size(); ++i) {
+      chunk.Append(phys_rows[i], phys_pos[i]);
+    }
+    TileView tv;
+    EXPECT_EQ(TileViewFromDataChunk(chunk, in_arena, &tv), Status::kSuccess);
+    ASSIGN_OR_CRASH(uint32_t*, sel_buf,
+                    in_arena.AllocTypedPadded<uint32_t>(sel_vec.size()));
+    std::copy(sel_vec.begin(), sel_vec.end(), sel_buf);
+    tv.SetSelection(sel_buf, static_cast<uint32_t>(sel_vec.size()));
+    return tv;
+  };
+
+  std::vector<
+      std::tuple<std::optional<int64_t>, std::optional<std::string>, uint64_t>>
+      expected;
+  auto record_expected = [&](const std::vector<Row>& phys_rows,
+                             const std::vector<RowPosition>& phys_pos,
+                             const std::vector<uint32_t>& sel_vec) {
+    for (const uint32_t pr : sel_vec) {
+      if (pr == kNullRowIndex) {
+        expected.emplace_back(std::nullopt, std::nullopt,
+                              RowPosition{}.page_id);
+      } else {
+        const Row& r = phys_rows[pr];
+        expected.emplace_back(
+            r[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(r[0].AsInt64()),
+            r[1].IsNull() ? std::nullopt
+                          : std::optional<std::string>(r[1].AsString()),
+            phys_pos[pr].page_id);
+      }
+    }
+  };
+
+  QueryMemoryCoordinator coord(&mb);
+  ASSIGN_OR_CRASH(QueryMemoryGrant, grant,
+                  coord.AcquireGrant(size_t{32} << 20, size_t{32} << 20, 50));
+  grant.EnableAutoGrow(false);
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+  OocHashJoinSpec spec;
+  spec.kind = JoinKind::kInner;
+  spec.build_left = false;
+  spec.left_schema = schema;
+  spec.right_schema = schema;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.estimated_build_bytes = size_t{64} << 20;
+  spec.partition_count_hint = 8;
+  auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+  jc->planned_budget_bytes = size_t{32} << 20;
+  OocHashBuildSink sink(jc, "GraceSelStageBuild");
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+  // Permuted selection [2, 0, 1] where phys < sel_count would silently corrupt
+  // if AppendGather double-indirects through `tile.SelectionData()`.
+  {
+    const std::vector<Row> rows = {
+        Row({Value(int64_t{100}), Value("p0")}),
+        Row({Value(int64_t{200}), Value("p1")}),
+        Row({Value(int64_t{300}), Value("p2")}),
+    };
+    const std::vector<RowPosition> pos = {
+        RowPosition{10, 0},
+        RowPosition{20, 1},
+        RowPosition{30, 2},
+    };
+    const std::vector<uint32_t> sel = {2, 0, 1};
+    record_expected(rows, pos, sel);
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 0, make_selected_tile(rows, pos, sel)));
+  }
+
+  // Sparse selection where phys >= sel_count would fail ValidateGatherSource
+  // and trigger spurious FlushAll/fallback storms.
+  {
+    std::vector<Row> rows;
+    std::vector<RowPosition> pos;
+    rows.reserve(16);
+    pos.reserve(16);
+    for (int64_t i = 0; i < 16; ++i) {
+      rows.emplace_back(std::vector<Value>{Value(1000 + i),
+                                           Value("sp_" + std::to_string(i))});
+      pos.push_back(
+          RowPosition{static_cast<uint64_t>(100 + i), static_cast<slot_t>(i)});
+    }
+    const std::vector<uint32_t> sel = {5, 7, 9};
+    record_expected(rows, pos, sel);
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 0, make_selected_tile(rows, pos, sel)));
+  }
+
+  // Selection containing kNullRowIndex alongside valid physical indices.
+  {
+    const std::vector<Row> rows = {
+        Row({Value(int64_t{500}), Value("n0")}),
+        Row({Value(int64_t{501}), Value("n1")}),
+        Row({Value(int64_t{502}), Value("n2")}),
+        Row({Value(int64_t{503}), Value("n3")}),
+    };
+    const std::vector<RowPosition> pos = {
+        RowPosition{50, 0},
+        RowPosition{51, 1},
+        RowPosition{52, 2},
+        RowPosition{53, 3},
+    };
+    const std::vector<uint32_t> sel = {3, kNullRowIndex, 1};
+    record_expected(rows, pos, sel);
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 0, make_selected_tile(rows, pos, sel)));
+  }
+
+  // Repeated sparse selected tiles with identical keys to confirm coalescing
+  // into <= 1 frame per bucket instead of one frame per input tile.
+  for (int t = 0; t < 16; ++t) {
+    std::vector<Row> rows;
+    std::vector<RowPosition> pos;
+    rows.reserve(12);
+    pos.reserve(12);
+    for (int64_t i = 0; i < 12; ++i) {
+      rows.emplace_back(std::vector<Value>{
+          Value(int64_t{42}), Value("rep_" + std::to_string(t * 12 + i))});
+      pos.push_back(RowPosition{static_cast<uint64_t>(200 + t * 12 + i),
+                                static_cast<slot_t>(i)});
+    }
+    const std::vector<uint32_t> sel = {10, 4, 8};
+    record_expected(rows, pos, sel);
+    ASSERT_SUCCESS(
+        sink.ConsumeTile(&ctx, 0, make_selected_tile(rows, pos, sel)));
+  }
+
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, done,
+                        sink.Finalize(&ctx));
+  (void)done;
+
+  std::vector<
+      std::tuple<std::optional<int64_t>, std::optional<std::string>, uint64_t>>
+      actual;
+  size_t total_frames = 0;
+  TileArena read_arena = MakePipelineWireArena();
+  std::string scratch;
+  for (const auto& bucket : jc->build_buckets) {
+    for (const SpillSegmentId seg : bucket.segment_ids) {
+      if (seg == kInvalidSpillSegmentId) continue;
+      SpillSegmentReader reader(&ctx.spill_store, seg, 16384);
+      while (true) {
+        TileView tv;
+        ASSIGN_OR_ASSERT_FAIL(bool, has,
+                              ReadTile(&reader, read_arena, &tv, &scratch));
+        if (!has) break;
+        ++total_frames;
+        for (uint32_t r = 0; r < tv.Size(); ++r) {
+          const Row row = tv.RowAt(r);
+          const RowPosition rp = tv.PositionAt(r);
+          actual.emplace_back(
+              row[0].IsNull() ? std::nullopt
+                              : std::optional<int64_t>(row[0].AsInt64()),
+              row[1].IsNull() ? std::nullopt
+                              : std::optional<std::string>(row[1].AsString()),
+              rp.page_id);
+        }
+        read_arena.Reset();
+      }
+    }
+  }
+
+  std::sort(expected.begin(), expected.end());
+  std::sort(actual.begin(), actual.end());
+  EXPECT_EQ(actual, expected);
+  EXPECT_LE(total_frames, size_t{8});
 }
 
 }  // namespace

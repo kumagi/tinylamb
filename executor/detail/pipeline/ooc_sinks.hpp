@@ -1323,6 +1323,34 @@ struct GraceBloom {
   size_t count{};
 };
 
+struct GraceStagedTileChunk {
+  TileView tile;
+  size_t est_bytes{0};
+};
+
+// R19-2: Per-bucket grant-billed columnar staging buffer used by
+// `GraceBucketRef::AppendTile` to coalesce small scattered slices into dense
+// tiles before calling `WriteTile`.
+struct GraceTileStage {
+  std::optional<TileArena> arena;
+  std::vector<GraceStagedTileChunk> chunks;
+  uint32_t rows{0};
+  size_t est_bytes{0};
+  size_t charged_bytes{0};
+  size_t col_count{0};
+  size_t last_frame_cap{0};
+  [[nodiscard]] bool Empty() const noexcept { return rows == 0; }
+  void Clear() noexcept {
+    chunks.clear();
+    if (arena) arena->ReleaseAll();
+    rows = 0;
+    est_bytes = 0;
+    charged_bytes = 0;
+    col_count = 0;
+    last_frame_cap = 0;
+  }
+};
+
 struct OocHashProbeStats {
   size_t jit_probe_batches{0};
   // Probe keys answered by the compiled `JitHtProbeStage` (F1/L7).
@@ -1665,6 +1693,7 @@ class OocHashBuildSink final : public PipelineSink {
     std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers;
     std::vector<BucketBatch> bucket_batches;
     std::vector<size_t> bucket_batch_bytes;
+    std::vector<GraceTileStage> bucket_tile_stages;
     std::vector<uint64_t> bucket_row_counts;
     std::vector<uint64_t> bucket_est_bytes;
     size_t bucket_total_batch_bytes{0};
@@ -1708,6 +1737,7 @@ class OocHashBuildSink final : public PipelineSink {
   std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers_;
   std::vector<BucketBatch> bucket_batches_;
   std::vector<size_t> bucket_batch_bytes_;
+  std::vector<GraceTileStage> bucket_tile_stages_;
   std::vector<uint64_t> bucket_row_counts_;
   std::vector<uint64_t> bucket_est_bytes_;
   size_t bucket_total_batch_bytes_{0};

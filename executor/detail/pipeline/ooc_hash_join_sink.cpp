@@ -150,7 +150,9 @@ using GraceRowBatch = std::vector<std::pair<Row, RowPosition>>;
 constexpr size_t kNil = PipelineJoinHashIndex::kNil;
 constexpr SpillSegmentId kInvalidSeg = kInvalidSpillSegmentId;
 constexpr size_t kGraceWriteBatchRows = 256;
-constexpr size_t kGraceWriteBatchBytes = 16ULL << 10;
+constexpr size_t kGraceWriteBatchBytes = 128ULL << 10;
+constexpr uint32_t kGraceTileStageMaxRows = 4096;
+constexpr size_t kGraceTileStageMaxChunks = 128;
 constexpr uint32_t kMaxGraceDepth = 8;
 constexpr char kJoinNegativeIntTag = '\x7f';
 constexpr size_t kSmallBuildThreshold = 64;
@@ -791,7 +793,8 @@ void EmitExplainNode(const Node& node, std::ostream& out, int indent,
   }
 }
 void AbortWriters(std::vector<WriterPtr>& writers,
-                  std::vector<GraceRowBatch>& batches) noexcept {
+                  std::vector<GraceRowBatch>& batches,
+                  std::vector<GraceTileStage>* tile_stages = nullptr) noexcept {
   for (WriterPtr& w : writers) {
     if (w != nullptr) {
       w->Abort();
@@ -799,6 +802,12 @@ void AbortWriters(std::vector<WriterPtr>& writers,
   }
   writers.clear();
   batches.clear();
+  if (tile_stages != nullptr) {
+    for (GraceTileStage& stage : *tile_stages) {
+      stage.Clear();
+    }
+    tile_stages->clear();
+  }
 }
 void ClearSemiDomain(JoinCtx& jc) noexcept {
   jc.semi_probe_domain.reset();
@@ -5651,11 +5660,13 @@ struct GraceSwcScatterInput {
 
 struct GraceBucketRef {
   GraceBucketRef(std::vector<WriterPtr>* w, std::vector<GraceRowBatch>* c,
-                 std::vector<size_t>* bb, std::vector<uint64_t>* rc,
-                 std::vector<uint64_t>* eb, size_t* tb, std::string* s) noexcept
+                 std::vector<size_t>* bb, std::vector<GraceTileStage>* ts,
+                 std::vector<uint64_t>* rc, std::vector<uint64_t>* eb,
+                 size_t* tb, std::string* s) noexcept
       : writers(w),
         batches(c),
         batch_bytes(bb),
+        tile_stages(ts),
         row_counts(rc),
         est_bytes(eb),
         total_bytes(tb),
@@ -5663,12 +5674,17 @@ struct GraceBucketRef {
   std::vector<WriterPtr>* writers;
   std::vector<GraceRowBatch>* batches;
   std::vector<size_t>* batch_bytes;
+  std::vector<GraceTileStage>* tile_stages;
   std::vector<uint64_t>* row_counts;
   std::vector<uint64_t>* est_bytes;
   size_t* total_bytes;
   std::string* scratch;
 
-  Status Flush(size_t b, BatchCache* cache) const {
+  void SubtractTotalBytes(size_t bytes) const noexcept {
+    *total_bytes = *total_bytes > bytes ? (*total_bytes - bytes) : 0;
+  }
+
+  Status FlushRowBatch(size_t b, BatchCache* cache) const {
     GraceRowBatch& batch = (*batches)[b];
     if (batch.empty()) {
       return Status::kSuccess;
@@ -5683,29 +5699,155 @@ struct GraceBucketRef {
         WriteTile((*writers)[b].get(), tile, scratch, kGraceWriteBatchBytes));
     batch.clear();
     (*batch_bytes)[b] = 0;
-    *total_bytes = *total_bytes > flushed ? (*total_bytes - flushed) : 0;
+    SubtractTotalBytes(flushed);
     if (cache != nullptr && flushed > 0) {
       cache->Release(flushed);
     }
     return Status::kSuccess;
   }
 
-  Status FlushAll(BatchCache* cache, size_t start = 0) const {
+  Status FlushTileStage(size_t b, BatchCache* cache,
+                        QueryMemoryGrant* grant) const {
+    if (tile_stages == nullptr || b >= tile_stages->size()) {
+      return Status::kSuccess;
+    }
+    GraceTileStage& stage = (*tile_stages)[b];
+    if (stage.Empty()) {
+      return Status::kSuccess;
+    }
+    SpillSegmentWriter* writer = (*writers)[b].get();
+    if (writer == nullptr) {
+      SubtractTotalBytes(stage.charged_bytes);
+      stage.Clear();
+      return Status::kSuccess;
+    }
+    const size_t frame_cap = stage.last_frame_cap > 0
+                                 ? std::max<size_t>(4096, stage.last_frame_cap)
+                                 : kGraceWriteBatchBytes;
+    const size_t num_chunks = stage.chunks.size();
+    size_t written_prefix = 0;
+    ScopeExit trim_partial([&]() noexcept {
+      if (written_prefix == 0) {
+        return;
+      }
+      if (written_prefix >= stage.chunks.size()) {
+        SubtractTotalBytes(stage.charged_bytes);
+        stage.Clear();
+        return;
+      }
+      uint32_t drop_rows = 0;
+      size_t drop_bytes = 0;
+      for (size_t i = 0; i < written_prefix; ++i) {
+        drop_rows += stage.chunks[i].tile.Size();
+        drop_bytes += stage.chunks[i].est_bytes;
+      }
+      stage.chunks.erase(
+          stage.chunks.begin(),
+          stage.chunks.begin() + static_cast<std::ptrdiff_t>(written_prefix));
+      stage.rows = stage.rows > drop_rows ? (stage.rows - drop_rows) : 0;
+      stage.est_bytes =
+          stage.est_bytes > drop_bytes ? (stage.est_bytes - drop_bytes) : 0;
+    });
+    std::array<uint32_t, kDefaultVectorSize> identity{};
+    bool identity_ready = false;
+    auto write_chunks_direct = [&](size_t begin, size_t end) -> Status {
+      for (size_t k = begin; k < end; ++k) {
+        RETURN_IF_FAIL(
+            WriteTile(writer, stage.chunks[k].tile, scratch, frame_cap));
+        written_prefix = k + 1;
+      }
+      return Status::kSuccess;
+    };
+    for (size_t g_begin = 0; g_begin < num_chunks;) {
+      size_t g_end = g_begin + 1;
+      uint32_t group_rows = stage.chunks[g_begin].tile.Size();
+      size_t group_bytes = stage.chunks[g_begin].est_bytes;
+      bool keep_pos = stage.chunks[g_begin].tile.Positions() != nullptr;
+      while (g_end < num_chunks &&
+             group_rows + stage.chunks[g_end].tile.Size() <=
+                 static_cast<uint32_t>(kDefaultVectorSize)) {
+        group_rows += stage.chunks[g_end].tile.Size();
+        group_bytes += stage.chunks[g_end].est_bytes;
+        keep_pos =
+            keep_pos || (stage.chunks[g_end].tile.Positions() != nullptr);
+        ++g_end;
+      }
+      if (g_end - g_begin == 1) {
+        RETURN_IF_FAIL(write_chunks_direct(g_begin, g_end));
+        g_begin = g_end;
+        continue;
+      }
+      if (!identity_ready) {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(kDefaultVectorSize);
+             ++i) {
+          identity[i] = i;
+        }
+        identity_ready = true;
+      }
+      const size_t init_slab = std::clamp<size_t>(
+          std::max<size_t>(group_bytes, kTileAlignBytes), kTileAlignBytes,
+          std::min<size_t>(frame_cap, TileArena::kMaxGrowthSlabBytes));
+      TileArena flush_arena(grant, TileArenaBilling::kGrantOrGlobal, init_slab);
+      TileBuilder tb;
+      TileView dense;
+      Status coalesce_st = RunAllocSafe(
+          [&]() -> Status {
+            tb.ResetUntyped(flush_arena, stage.col_count, group_rows, keep_pos,
+                            /*exact_capacity=*/true);
+            for (size_t k = g_begin; k < g_end; ++k) {
+              const TileView& chunk = stage.chunks[k].tile;
+              // Stage arena outlives `WriteTile`, so skip copying strings.
+              RETURN_IF_FAIL(tb.AppendGather(
+                  chunk,
+                  std::span<const uint32_t>(identity.data(), chunk.Size()),
+                  std::nullopt, /*copy_strings=*/false));
+            }
+            return tb.Finish(&dense);
+          },
+          "Grace tile stage coalesce alloc failed");
+      if (!coalesce_st.ok()) {
+        tb.Abort();
+        flush_arena.ReleaseAll();
+        FlushUnusedCache(cache);
+        RETURN_IF_FAIL(write_chunks_direct(g_begin, g_end));
+        g_begin = g_end;
+        continue;
+      }
+      RETURN_IF_FAIL(WriteTile(writer, dense, scratch, frame_cap));
+      written_prefix = g_end;
+      g_begin = g_end;
+    }
+    return Status::kSuccess;
+  }
+
+  Status Flush(size_t b, BatchCache* cache,
+               QueryMemoryGrant* grant = nullptr) const {
+    RETURN_IF_FAIL(FlushTileStage(b, cache, grant));
+    return FlushRowBatch(b, cache);
+  }
+
+  Status FlushAll(BatchCache* cache, size_t start = 0,
+                  QueryMemoryGrant* grant = nullptr) const {
     for (size_t b = start; b < writers->size(); ++b) {
       if ((*writers)[b] != nullptr) {
-        RETURN_IF_FAIL(Flush(b, cache));
+        RETURN_IF_FAIL(Flush(b, cache, grant));
       }
     }
     return Status::kSuccess;
   }
 
   Status Append(BatchCache* cache, size_t b, Row&& row, RowPosition pos,
-                size_t rb, size_t batch_cap, size_t total_cap) const {
+                size_t rb, size_t batch_cap, size_t total_cap,
+                QueryMemoryGrant* grant = nullptr) const {
+    if (tile_stages != nullptr && b < tile_stages->size() &&
+        !(*tile_stages)[b].Empty()) {
+      RETURN_IF_FAIL(FlushTileStage(b, cache, grant));
+    }
     if (total_cap > 0 && *total_bytes + rb > total_cap) {
-      RETURN_IF_FAIL(FlushAll(cache));
+      RETURN_IF_FAIL(FlushAll(cache, 0, grant));
     }
     if (cache != nullptr && !cache->Reserve(rb)) {
-      RETURN_IF_FAIL(FlushAll(cache));
+      RETURN_IF_FAIL(FlushAll(cache, 0, grant));
       cache->ReleaseAll();
       if (!cache->Reserve(rb)) {
         // Direct write without staging when row exceeds remaining grant.
@@ -5737,18 +5879,18 @@ struct GraceBucketRef {
     (*est_bytes)[b] += rb;
     if ((*batches)[b].size() >= kGraceWriteBatchRows ||
         (*batch_bytes)[b] >= batch_cap) {
-      RETURN_IF_FAIL(Flush(b, cache));
+      RETURN_IF_FAIL(FlushRowBatch(b, cache));
     }
     return Status::kSuccess;
   }
 
-  // F3 (L23 + L8b): Direct columnar TileView spill using 64-byte Software Write
-  // Combining radix scatter (`JitSwcScatterStage::Scatter` with clean fallback
-  // to `ScatterRowIndicesWithSwc`) and zero-copy selection-based `WriteTile`
-  // per bucket without Row conversion.
+  // F3 (L23 + L8b) + R19-2: Direct columnar TileView spill using 64-byte
+  // Software Write Combining radix scatter (`JitSwcScatterStage::Scatter` with
+  // clean fallback to `ScatterRowIndicesWithSwc`) and grant-tracked per-bucket
+  // columnar staging up to `frame_cap` (128 KiB target) / `4096` rows.
   Status AppendTile(PipelineContext* ctx, BatchCache* cache,
                     const TileView& tile, const GraceSwcScatterInput& swc,
-                    size_t max_frame) const {
+                    size_t max_frame, size_t total_cap = 0) const {
     if (swc.out_rejected != nullptr) *swc.out_rejected = 0;
     const uint32_t n = tile.Size();
     if (n == 0) return Status::kSuccess;
@@ -5766,6 +5908,9 @@ struct GraceBucketRef {
             static_cast<size_t>(n) * (sizeof(Row) + sizeof(RowPosition)));
     const size_t frame_cap = max_frame > 0 ? std::max<size_t>(4096, max_frame)
                                            : kGraceWriteBatchBytes;
+    const size_t effective_total_cap =
+        total_cap > 0 ? total_cap : GraceTotalStagingCapFor(0);
+    const bool pressure = grant != nullptr && grant->SpillRequested();
     const bool has_bloom = swc.bloom != nullptr && swc.bloom->words != nullptr;
     const bool bloom_pow2 = has_bloom && swc.bloom->count > 0 &&
                             std::has_single_bit(swc.bloom->count);
@@ -5802,23 +5947,116 @@ struct GraceBucketRef {
             scattered);
       }
       if (kept == 0) return Status::kSuccess;
+      // `scattered` holds physical row indices (via `tile.MapRow`), so strip
+      // any selection before passing to `TileBuilder::AppendGather`.
+      TileView raw_tile = tile;
+      raw_tile.ClearSelection();
+      if (pressure) {
+        RETURN_IF_FAIL(FlushAll(cache, 0, grant));
+      }
       for (size_t b = 0; b < fanout; ++b) {
         const size_t b_begin = counts[b];
         const size_t b_end = counts[b + 1];
         if (b_begin == b_end) continue;
         if ((*writers)[b] == nullptr) continue;
         if (!(*batches)[b].empty()) {
-          RETURN_IF_FAIL(Flush(b, cache));
+          RETURN_IF_FAIL(FlushRowBatch(b, cache));
         }
         const size_t cnt = b_end - b_begin;
+        const uint64_t est = std::max<uint64_t>(
+            1, (tile_bytes / n) * cnt + ((tile_bytes % n) * cnt) / n);
         TileView sel_view = tile;
         sel_view.SetSelection(scattered + b_begin, static_cast<uint32_t>(cnt));
-        RETURN_IF_FAIL(
-            WriteTile((*writers)[b].get(), sel_view, scratch, frame_cap));
+        auto write_direct = [&]() -> Status {
+          if (tile_stages != nullptr && b < tile_stages->size() &&
+              !(*tile_stages)[b].Empty()) {
+            RETURN_IF_FAIL(FlushTileStage(b, cache, grant));
+          }
+          RETURN_IF_FAIL(
+              WriteTile((*writers)[b].get(), sel_view, scratch, frame_cap));
+          (*row_counts)[b] += cnt;
+          (*est_bytes)[b] += est;
+          return Status::kSuccess;
+        };
+        if (pressure || tile_stages == nullptr ||
+            cnt >= kGraceTileStageMaxRows || est >= frame_cap) {
+          RETURN_IF_FAIL(write_direct());
+          continue;
+        }
+        if (tile_stages->size() < fanout) {
+          const Status resize_st =
+              RunAllocSafe([&]() { tile_stages->resize(fanout); },
+                           "Grace tile stage resize failed");
+          if (!resize_st.ok()) {
+            RETURN_IF_FAIL(FlushAll(cache, 0, grant));
+            RETURN_IF_FAIL(write_direct());
+            continue;
+          }
+        }
+        GraceTileStage& stage = (*tile_stages)[b];
+        if (!stage.Empty() && stage.col_count != tile.ColumnCount()) {
+          RETURN_IF_FAIL(FlushTileStage(b, cache, grant));
+        }
+        if (effective_total_cap > 0 &&
+            *total_bytes + static_cast<size_t>(est) > effective_total_cap) {
+          RETURN_IF_FAIL(FlushAll(cache, 0, grant));
+        }
+        if (!stage.arena) {
+          const size_t init_slab = std::clamp<size_t>(
+              std::max<size_t>(static_cast<size_t>(est),
+                               std::min<size_t>(4096, frame_cap)),
+              kTileAlignBytes,
+              std::min<size_t>(frame_cap, TileArena::kMaxGrowthSlabBytes));
+          stage.arena.emplace(grant, TileArenaBilling::kGrantOrGlobal,
+                              init_slab);
+        }
+        const TileArena::Watermark mark = stage.arena->Mark();
+        TileBuilder tb;
+        TileView chunk;
+        const Status stage_st = RunAllocSafe(
+            [&]() -> Status {
+              tb.ResetFromColumns(
+                  *stage.arena, raw_tile.Columns(), static_cast<uint32_t>(cnt),
+                  /*keep_positions=*/raw_tile.Positions() != nullptr,
+                  /*exact_capacity=*/true);
+              RETURN_IF_FAIL(tb.AppendGather(
+                  raw_tile, std::span<const uint32_t>(scattered + b_begin, cnt),
+                  std::nullopt, /*copy_strings=*/true));
+              RETURN_IF_FAIL(tb.Finish(&chunk));
+              stage.chunks.push_back(GraceStagedTileChunk{
+                  .tile = std::move(chunk),
+                  .est_bytes = static_cast<size_t>(est),
+              });
+              return Status::kSuccess;
+            },
+            "Grace tile stage append failed");
+        if (!stage_st.ok()) {
+          tb.Abort();
+          stage.arena->Rewind(mark);
+          if (stage.Empty()) {
+            stage.Clear();
+          }
+          RETURN_IF_FAIL(FlushAll(cache, 0, grant));
+          FlushUnusedCache(cache);
+          RETURN_IF_FAIL(write_direct());
+          continue;
+        }
+        stage.col_count = tile.ColumnCount();
+        stage.rows += static_cast<uint32_t>(cnt);
+        stage.est_bytes += static_cast<size_t>(est);
+        stage.last_frame_cap = frame_cap;
+        const size_t prev_charged = stage.charged_bytes;
+        const size_t next_charged = stage.arena->CapacityBytes();
+        SubtractTotalBytes(prev_charged);
+        *total_bytes += next_charged;
+        stage.charged_bytes = next_charged;
         (*row_counts)[b] += cnt;
-        const uint64_t est =
-            (tile_bytes / n) * cnt + ((tile_bytes % n) * cnt) / n;
-        (*est_bytes)[b] += std::max<uint64_t>(1, est);
+        (*est_bytes)[b] += est;
+        if (stage.rows >= kGraceTileStageMaxRows ||
+            stage.chunks.size() >= kGraceTileStageMaxChunks ||
+            stage.arena->UsedBytes() >= frame_cap) {
+          RETURN_IF_FAIL(FlushTileStage(b, cache, grant));
+        }
       }
       return Status::kSuccess;
     };
@@ -5876,12 +6114,14 @@ struct GraceBucketRef {
                        bool check_cancel = false,
                        bool repartition = false) const {
     const size_t fanout = writers->size();
+    QueryMemoryGrant* grant =
+        ctx != nullptr ? const_cast<QueryMemoryGrant*>(&ctx->grant) : nullptr;
     out->resize(fanout);
     for (size_t b = 0; b < fanout; ++b) {
       if (check_cancel) {
         RETURN_IF_FAIL(PollCancel(ctx, b));
       }
-      RETURN_IF_FAIL(Flush(b, cache));
+      RETURN_IF_FAIL(Flush(b, cache, grant));
       if ((*row_counts)[b] > 0) {
         const auto written = (*writers)[b]->BytesWritten();
         ASSIGN_OR_RETURN(SpillSegmentId, seg, (*writers)[b]->Finish(false));
@@ -5898,6 +6138,9 @@ struct GraceBucketRef {
     }
     writers->clear();
     batches->clear();
+    if (tile_stages != nullptr) {
+      tile_stages->clear();
+    }
     return Status::kSuccess;
   }
 };
@@ -5908,11 +6151,12 @@ struct GraceBucketSet {
   GraceBucketSet& operator=(const GraceBucketSet&) = delete;
   GraceBucketSet(GraceBucketSet&&) = delete;
   GraceBucketSet& operator=(GraceBucketSet&&) = delete;
-  ~GraceBucketSet() { AbortWriters(writers, batches); }
+  ~GraceBucketSet() { AbortWriters(writers, batches, &tile_stages); }
 
   std::vector<WriterPtr> writers;
   std::vector<GraceRowBatch> batches;
   std::vector<size_t> batch_bytes;
+  std::vector<GraceTileStage> tile_stages;
   std::vector<uint64_t> row_counts;
   std::vector<uint64_t> est_bytes;
   size_t total_bytes{0};
@@ -5927,6 +6171,7 @@ struct GraceBucketSet {
     writers.resize(fanout);
     batches.resize(fanout);
     batch_bytes.assign(fanout, 0);
+    tile_stages.clear();
     row_counts.assign(fanout, 0);
     est_bytes.assign(fanout, 0);
     total_bytes = 0;
@@ -5936,8 +6181,8 @@ struct GraceBucketSet {
   }
 
   GraceBucketRef Ref() noexcept {
-    return {&writers,   &batches,     &batch_bytes, &row_counts,
-            &est_bytes, &total_bytes, &scratch};
+    return {&writers,    &batches,   &batch_bytes, &tile_stages,
+            &row_counts, &est_bytes, &total_bytes, &scratch};
   }
 
   Status Append(BatchCache* cache, size_t b, Row&& row, RowPosition pos,
@@ -5950,12 +6195,14 @@ struct GraceBucketSet {
 void MoveBucketSetTo(GraceBucketSet& src, std::vector<WriterPtr>& writers,
                      std::vector<GraceRowBatch>& batches,
                      std::vector<size_t>& batch_bytes,
+                     std::vector<GraceTileStage>& tile_stages,
                      std::vector<uint64_t>& row_counts,
                      std::vector<uint64_t>& est_bytes,
                      size_t& total_bytes) noexcept {
   writers = std::move(src.writers);
   batches = std::move(src.batches);
   batch_bytes = std::move(src.batch_bytes);
+  tile_stages = std::move(src.tile_stages);
   row_counts = std::move(src.row_counts);
   est_bytes = std::move(src.est_bytes);
   total_bytes = src.total_bytes;
@@ -6022,10 +6269,10 @@ std::optional<uint32_t> ProbeBucket(JoinCtx& jc, const Row& row,
 
 template <typename W>
 GraceBucketRef WorkerBucketRef(W& w) noexcept {
-  return {&w.bucket_writers,     &w.bucket_batches,
-          &w.bucket_batch_bytes, &w.bucket_row_counts,
-          &w.bucket_est_bytes,   &w.bucket_total_batch_bytes,
-          &w.codec_scratch};
+  return {&w.bucket_writers,           &w.bucket_batches,
+          &w.bucket_batch_bytes,       &w.bucket_tile_stages,
+          &w.bucket_row_counts,        &w.bucket_est_bytes,
+          &w.bucket_total_batch_bytes, &w.codec_scratch};
 }
 
 template <typename W>
@@ -6073,7 +6320,7 @@ Status FinishProbeBuckets(Ctx* ctx, JoinCtx& jc, const GraceBucketRef& gb,
     if ((*gb.writers)[b] == nullptr) {
       continue;
     }
-    RETURN_IF_FAIL(gb.Flush(b, cache));
+    RETURN_IF_FAIL(gb.Flush(b, cache, ctx != nullptr ? &ctx->grant : nullptr));
     if ((*gb.row_counts)[b] == 0 ||
         (jc.build_buckets[b].row_count == 0 && !KeepProbeUnmatched(spec))) {
       (*gb.writers)[b]->Abort();
@@ -11029,11 +11276,11 @@ OocHashBuildSink::OocHashBuildSink(std::shared_ptr<OocHashJoinContext> join_ctx,
 
 OocHashBuildSink::~OocHashBuildSink() {
   for (WorkerState& ws : workers_) {
-    AbortWriters(ws.bucket_writers, ws.bucket_batches);
+    AbortWriters(ws.bucket_writers, ws.bucket_batches, &ws.bucket_tile_stages);
     ReleaseCache(ws.grant_cache.get());
   }
   workers_.clear();
-  AbortWriters(bucket_writers_, bucket_batches_);
+  AbortWriters(bucket_writers_, bucket_batches_, &bucket_tile_stages_);
   ResetCache(spill_grant_cache_);
   if (join_ctx_ != nullptr && !join_ctx_->finalized) {
     join_ctx_->ReleaseResidentMemory();
@@ -11430,7 +11677,7 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
                            jc.resident_grant_cache.get());
   build_dict_.state = BuildDictSnapshot::State::kMixed;
   MoveBucketSetTo(gb, bucket_writers_, bucket_batches_, bucket_batch_bytes_,
-                  bucket_row_counts_, bucket_est_bytes_,
+                  bucket_tile_stages_, bucket_row_counts_, bucket_est_bytes_,
                   bucket_total_batch_bytes_);
   codec_scratch_ = std::move(gb.scratch);
   spill_grant_cache_ = std::move(staging);
@@ -11486,8 +11733,9 @@ Status OocHashBuildSink::TransitionWorkerToSpill(PipelineContext* ctx,
       ctx, w->build_tiles, w->build_tuples ? &*w->build_tuples : nullptr, wbuf,
       emit));
   MoveBucketSetTo(gb, w->bucket_writers, w->bucket_batches,
-                  w->bucket_batch_bytes, w->bucket_row_counts,
-                  w->bucket_est_bytes, w->bucket_total_batch_bytes);
+                  w->bucket_batch_bytes, w->bucket_tile_stages,
+                  w->bucket_row_counts, w->bucket_est_bytes,
+                  w->bucket_total_batch_bytes);
   w->codec_scratch = std::move(gb.scratch);
   FreeContainer(w->build_tiles);
   w->build_tile_rows = 0;
@@ -11862,7 +12110,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
             .fanout_bits = fbits,
             .jit_cache = w->swc_jit.get(),
         },
-        GraceWriteBatchBytesFor(w->budget_bytes, w->bucket_writers.size())));
+        GraceWriteBatchBytesFor(w->budget_bytes, w->bucket_writers.size()),
+        GraceTotalStagingCapFor(w->budget_bytes)));
     w->build_total_rows += n;
     const size_t per_row_base =
         sizeof(Row) + sizeof(RowPosition) + input.ColumnCount() * sizeof(Value);
@@ -11929,7 +12178,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
           return gb.Append(w->grant_cache.get(), b, std::move(srow), pos, rb,
                            GraceWriteBatchBytesFor(w->budget_bytes,
                                                    w->bucket_writers.size()),
-                           GraceTotalStagingCapFor(w->budget_bytes));
+                           GraceTotalStagingCapFor(w->budget_bytes),
+                           ctx != nullptr ? &ctx->grant : nullptr);
         }));
   }
   w->partition.Publish(w->mem_bytes);
@@ -11954,11 +12204,12 @@ Status OocHashBuildSink::OnSpillRequested(PipelineContext* ctx) {
     RETURN_IF_FAIL(SpillHybridPartitionZero(ctx));
   }
   if (partition_.Partitioned() && !bucket_writers_.empty()) {
-    const GraceBucketRef gb{&bucket_writers_,     &bucket_batches_,
-                            &bucket_batch_bytes_, &bucket_row_counts_,
-                            &bucket_est_bytes_,   &bucket_total_batch_bytes_,
-                            &codec_scratch_};
-    RETURN_IF_FAIL(gb.FlushAll(spill_grant_cache_.get()));
+    const GraceBucketRef gb{&bucket_writers_,           &bucket_batches_,
+                            &bucket_batch_bytes_,       &bucket_tile_stages_,
+                            &bucket_row_counts_,        &bucket_est_bytes_,
+                            &bucket_total_batch_bytes_, &codec_scratch_};
+    RETURN_IF_FAIL(gb.FlushAll(spill_grant_cache_.get(), 0,
+                               ctx != nullptr ? &ctx->grant : nullptr));
     FlushUnusedCache(spill_grant_cache_.get());
   }
   FlushUnusedCache(join_ctx_->resident_grant_cache.get());
@@ -11983,7 +12234,8 @@ Status OocHashBuildSink::OnSpillRequested(PipelineContext* ctx,
     RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
   }
   if (w.partition.Partitioned() && !w.bucket_writers.empty()) {
-    RETURN_IF_FAIL(WorkerBucketRef(w).FlushAll(w.grant_cache.get()));
+    RETURN_IF_FAIL(WorkerBucketRef(w).FlushAll(
+        w.grant_cache.get(), 0, ctx != nullptr ? &ctx->grant : nullptr));
   }
   FlushUnusedCache(w.grant_cache.get());
   return Status::kSuccess;
@@ -12368,7 +12620,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
     if (st.ok() && w.partition.Partitioned()) {
       st = WorkerBucketRef(w).FinishBuckets(ctx, w.grant_cache.get(),
                                             &worker_buckets[wi], true);
-      AbortWriters(w.bucket_writers, w.bucket_batches);
+      AbortWriters(w.bucket_writers, w.bucket_batches, &w.bucket_tile_stages);
     }
     ResetCache(w.grant_cache);
     flush_statuses[ai] = st;
@@ -12458,10 +12710,10 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
     ObserveBuildDictTile(*join_ctx_, input, &build_dict_, &mem_bytes_,
                          serial_budget, join_ctx_->resident_grant_cache.get());
   }
-  const GraceBucketRef gb{&bucket_writers_,     &bucket_batches_,
-                          &bucket_batch_bytes_, &bucket_row_counts_,
-                          &bucket_est_bytes_,   &bucket_total_batch_bytes_,
-                          &codec_scratch_};
+  const GraceBucketRef gb{&bucket_writers_,           &bucket_batches_,
+                          &bucket_batch_bytes_,       &bucket_tile_stages_,
+                          &bucket_row_counts_,        &bucket_est_bytes_,
+                          &bucket_total_batch_bytes_, &codec_scratch_};
   // F3 (L23 + L8b): Direct columnar spill with 64B SWC radix scatter when
   // already in pure Grace spill mode (non-hybrid-p0, non-semi-intake).
   if (partition_.Partitioned() && !hybrid_p0_active_ &&
@@ -12503,7 +12755,8 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
                           .fanout_bits = fbits,
                           .jit_cache = swc_jit_.get(),
                       },
-                      GraceWriteBatchBytesFor(budget, bucket_writers_.size())));
+                      GraceWriteBatchBytesFor(budget, bucket_writers_.size()),
+                      GraceTotalStagingCapFor(budget)));
     jc.build_total_rows += n;
     const size_t per_row_base =
         sizeof(Row) + sizeof(RowPosition) + input.ColumnCount() * sizeof(Value);
@@ -12617,7 +12870,8 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
             return gb.Append(
                 spill_grant_cache_.get(), bucket, std::move(br), pos, rb,
                 GraceWriteBatchBytesFor(budget, bucket_writers_.size()),
-                GraceTotalStagingCapFor(budget));
+                GraceTotalStagingCapFor(budget),
+                ctx != nullptr ? &ctx->grant : nullptr);
           };
           if (bucket == 0 && hybrid_p0_active_) {
             return IngestBuildRow(
@@ -12678,10 +12932,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       }
     }
     if (!bucket_writers_.empty()) {
-      const GraceBucketRef gb{&bucket_writers_,     &bucket_batches_,
-                              &bucket_batch_bytes_, &bucket_row_counts_,
-                              &bucket_est_bytes_,   &bucket_total_batch_bytes_,
-                              &codec_scratch_};
+      const GraceBucketRef gb{&bucket_writers_,           &bucket_batches_,
+                              &bucket_batch_bytes_,       &bucket_tile_stages_,
+                              &bucket_row_counts_,        &bucket_est_bytes_,
+                              &bucket_total_batch_bytes_, &codec_scratch_};
       RETURN_IF_FAIL(
           gb.FinishBuckets(ctx, spill_grant_cache_.get(), &jc.build_buckets));
     }
@@ -14791,10 +15045,10 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
           "Grace ordered probe tag alloc failed"));
       next_probe_ord += static_cast<int64_t>(n);
       RETURN_IF_FAIL(gb.Ref().AppendTile(ctx, cache, tagged_batch, swc_input,
-                                         gb.batch_cap));
+                                         gb.batch_cap, gb.total_cap));
     } else {
-      RETURN_IF_FAIL(
-          gb.Ref().AppendTile(ctx, cache, batch, swc_input, gb.batch_cap));
+      RETURN_IF_FAIL(gb.Ref().AppendTile(ctx, cache, batch, swc_input,
+                                         gb.batch_cap, gb.total_cap));
     }
     if (use_bloom) {
       jc.probe_stats.dynamic_filter_probe_rows += n;
@@ -15123,7 +15377,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
                       .fanout_bits = fbits,
                       .jit_cache = &swc_jit,
                   },
-                  gb.batch_cap));
+                  gb.batch_cap, gb.total_cap));
             }
           }
           ResetWireTile(ctx, read_arena, c, /*release=*/true);
