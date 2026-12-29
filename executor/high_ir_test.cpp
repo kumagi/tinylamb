@@ -23444,5 +23444,118 @@ TEST(HighProgramTest, L1bHybridThresholdAndReassociationFollowCostModel) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(HighProgramTest, L1bCutsDynamicFilterGroupedVsGroupedEquiInnerJoin) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("l1b_df_gvg_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc_a(
+      "ga", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema sc_b(
+      "gb", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->CreateTable(w, sc_a));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(w, sc_b));
+    for (int64_t i = 0; i < 500; ++i) {
+      ASSERT_SUCCESS(ta.Insert(w.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    for (int64_t i = 0; i < 120; ++i) {
+      ASSERT_SUCCESS(
+          tb.Insert(w.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "ga"));
+    ASSERT_SUCCESS(db->RefreshStatistics(w, "gb"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ro, "ga"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ro, "gb"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_a,
+                        ro.GetStats("ga"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_b,
+                        ro.GetStats("gb"));
+
+  auto make_join = [&](HashJoinMode mode, bool with_df) {
+    Plan scan_a = std::make_shared<FullScanPlan>(ta, *st_a);
+    Plan scan_b = std::make_shared<FullScanPlan>(tb, *st_b);
+    AggregatePayload pl_l{
+        .group_keys = {NamedExpression("k", ColumnValueExp("ga.k"))},
+        .aggregates = {NamedExpression(
+            "c1", std::make_shared<AggregateExpression>(
+                      AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 5.0,
+    };
+    AggregatePayload pl_r{
+        .group_keys = {NamedExpression("k", ColumnValueExp("gb.k"))},
+        .aggregates = {NamedExpression(
+            "c2", std::make_shared<AggregateExpression>(
+                      AggregationType::kCount, ConstantValueExp(Value(1))))},
+        .estimated_groups = 120.0,
+    };
+    Plan wave_l = std::make_shared<HashAggregatePlan>(scan_a, std::move(pl_l));
+    Plan wave_r = std::make_shared<HashAggregatePlan>(scan_b, std::move(pl_r));
+    auto join = std::make_shared<ProductPlan>(
+        wave_l, std::vector<ColumnName>{ColumnName("", "k")}, wave_r,
+        std::vector<ColumnName>{ColumnName("", "k")}, mode, JoinKind::kInner);
+    if (with_df) {
+      join->PreferDynamicFilter(/*build_left=*/true);
+    }
+    join->SetAllowBuildSideFlip(true);
+    return join;
+  };
+
+  auto drain_rows = [](Executor& exec) {
+    std::vector<Row> rows;
+    DataChunk ch;
+    while (exec->NextBatch(&ch) > 0) {
+      for (size_t i = 0; i < ch.Size(); ++i) {
+        rows.push_back(ch.RowAt(i));
+      }
+    }
+    EXPECT_TRUE(exec->GetStatus().ok()) << exec->GetStatus();
+    return rows;
+  };
+
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+  opts.requested_dop = 2;
+
+  {
+    auto join = make_join(HashJoinMode::kInMemory, /*with_df=*/true);
+    ASSERT_TRUE(join->BuildLeft());
+    ASSERT_TRUE(join->AllowBuildSideFlip());
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(join, ro, opts));
+    auto* l1b = dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get());
+    ASSERT_NE(l1b, nullptr);
+    const auto rows = drain_rows(exec);
+    EXPECT_EQ(rows.size(), 120U);
+    EXPECT_EQ(l1b->LastStats().triggered, 1U);
+    EXPECT_EQ(l1b->LastStats().flipped_joins, 1U);
+    EXPECT_EQ(l1b->ActualWaveRows(), 500U);
+  }
+
+  {
+    auto join = make_join(HashJoinMode::kInMemory, /*with_df=*/false);
+    ASSERT_TRUE(join->AllowBuildSideFlip());
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(join, ro, opts));
+    EXPECT_EQ(dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get()), nullptr);
+    EXPECT_EQ(drain_rows(exec).size(), 120U);
+  }
+
+  {
+    auto join = make_join(HashJoinMode::kHybrid, /*with_df=*/true);
+    ASSERT_TRUE(join->AllowBuildSideFlip());
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(join, ro, opts));
+    EXPECT_EQ(dynamic_cast<AdaptiveWaveBoundaryExecutor*>(exec.get()), nullptr);
+    EXPECT_EQ(drain_rows(exec).size(), 120U);
+  }
+
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
