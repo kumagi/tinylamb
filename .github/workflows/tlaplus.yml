@@ -20,21 +20,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: static TLA+ spec & config integrity lint
         run: |
           python3 scripts/check_tlaplus.py
           python3 -m unittest -q scripts.check_tlaplus_test
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: cache tla2tools.jar
         id: tla-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: tlaplus/tools/tla2tools.jar
           key: tla2tools-v1.8.0
@@ -59,7 +59,7 @@ jobs:
 
       - name: upload TLC verification records
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tlaplus-tlc-logs
           path: tlaplus/out/*.log
