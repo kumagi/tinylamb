@@ -2980,9 +2980,9 @@ TEST(ExpressionRewriteTest, ArrayFlattenOptimization) {
   ASSERT_EQ(rewritten_arrays->Type(), TypeTag::kArrayExp);
   EXPECT_EQ(rewritten_arrays->AsArrayExpression().Elements().size(), 4);
 
-  // array_concat(a, []) -> a when `a` is schema-proven ARRAY and the empty
-  // literal is untyped (or matches the remaining element type). Unknown-element
-  // columns with typed empty literals and non-array operands keep the call.
+  // array_concat(a, []) and array_concat([], a) keep the call for unknown-
+  // element ARRAY columns because bare [] evaluates to Value::Array({},
+  // "INT64") in TryBuildArray (R2-P0-3).
   Expression untyped_empty_arr = ArrayExpressionExp({}, "");
   Expression empty_arr = ArrayExpressionExp({}, "INT64");
   Expression empty_str_arr = ArrayExpressionExp({}, "STRING");
@@ -2997,7 +2997,7 @@ TEST(ExpressionRewriteTest, ArrayFlattenOptimization) {
   ExpressionRewriter typed_rewriter(ExpressionRuleSet::Default());
   typed_rewriter.set_schema(&arr_schema);
   EXPECT_EQ(typed_rewriter.Rewrite(concat_untyped_empty)->Type(),
-            TypeTag::kColumnValue);
+            TypeTag::kFunctionCallExp);
   EXPECT_EQ(typed_rewriter.Rewrite(concat_empty)->Type(),
             TypeTag::kFunctionCallExp);
   Expression concat_non_array =
@@ -3009,6 +3009,7 @@ TEST(ExpressionRewriteTest, ArrayFlattenOptimization) {
   // ARRAY_CONCAT(ARRAY<STRING>[], CAST(a AS ARRAY<INT64>)) = ARRAY<STRING>[]
   // evaluates to TRUE when `a` is empty and must NOT drop ARRAY<STRING>[].
   const Expression cast_i64_arr = CastExpressionExp(a, "ARRAY<INT64>");
+  const Expression cast_str_arr = CastExpressionExp(a, "ARRAY<STRING>");
   const Expression mismatch_concat_eq = BinaryExpressionExp(
       FunctionCallExp("array_concat", {empty_str_arr, cast_i64_arr}),
       BinaryOperation::kEquals, empty_str_arr);
@@ -3026,10 +3027,177 @@ TEST(ExpressionRewriteTest, ArrayFlattenOptimization) {
   const Expression match_concat =
       FunctionCallExp("array_concat", {empty_arr, cast_i64_arr});
   EXPECT_EQ(typed_rewriter.Rewrite(match_concat)->Type(), TypeTag::kCastExp);
+  const Expression bare_match_concat =
+      FunctionCallExp("array_concat", {untyped_empty_arr, cast_i64_arr});
+  EXPECT_EQ(typed_rewriter.Rewrite(bare_match_concat)->Type(),
+            TypeTag::kCastExp);
   const Expression trailing_diff_concat =
       FunctionCallExp("array_concat", {cast_i64_arr, empty_str_arr});
   EXPECT_EQ(typed_rewriter.Rewrite(trailing_diff_concat)->Type(),
             TypeTag::kCastExp);
+  const Expression trailing_bare_concat =
+      FunctionCallExp("array_concat", {cast_str_arr, untyped_empty_arr});
+  EXPECT_EQ(typed_rewriter.Rewrite(trailing_bare_concat)->Type(),
+            TypeTag::kCastExp);
+
+  // R2-P0-3: bare [] defaults to INT64 at runtime, so ARRAY_CONCAT([], a) and
+  // ARRAY_CONCAT([], CAST(a AS ARRAY<STRING>)) must keep [] when a is empty
+  // ARRAY<STRING>[].
+  auto expect_eval_parity = [&](const Expression& expr, const Row& row,
+                                const Schema& schema) {
+    const Expression rw = typed_rewriter.Rewrite(expr);
+    const StatusOr<Value> before = expr->TryEvaluate(row, schema);
+    const StatusOr<Value> after = rw->TryEvaluate(row, schema);
+    EXPECT_EQ(after.HasValue(), before.HasValue()) << expr->ToString();
+    if (before.HasValue() && after.HasValue()) {
+      EXPECT_EQ(after.Value(), before.Value()) << expr->ToString();
+      if (before.Value().IsArray() && after.Value().IsArray()) {
+        EXPECT_EQ(after.Value().ArrayElementSqlType(),
+                  before.Value().ArrayElementSqlType())
+            << expr->ToString();
+      }
+    }
+    return rw;
+  };
+  const Row empty_str_row({Value::Array({}, "STRING"), Value(int64_t{0})});
+  const Row empty_untyped_row({Value::Array({}, ""), Value(int64_t{0})});
+  const Row nonempty_str_row(
+      {Value::Array({Value(std::string("x"))}, "STRING"), Value(int64_t{0})});
+  const Row nonempty_i64_row(
+      {Value::Array({Value(int64_t{7})}, "INT64"), Value(int64_t{0})});
+  const Row null_arr_row({Value(), Value(int64_t{0})});
+
+  const Expression bare_concat_col_eq = BinaryExpressionExp(
+      FunctionCallExp("array_concat", {untyped_empty_arr, a}),
+      BinaryOperation::kEquals, empty_arr);
+  const Expression bare_concat_cast_str_eq = BinaryExpressionExp(
+      FunctionCallExp("array_concat", {untyped_empty_arr, cast_str_arr}),
+      BinaryOperation::kEquals, empty_str_arr);
+  const Expression bare_concat_cast_str_i64_eq = BinaryExpressionExp(
+      FunctionCallExp("array_concat", {untyped_empty_arr, cast_str_arr}),
+      BinaryOperation::kEquals, empty_arr);
+  ASSERT_EQ(bare_concat_col_eq->TryEvaluate(empty_str_row, arr_schema).Value(),
+            Value(true));
+  ASSERT_EQ(bare_concat_cast_str_i64_eq->TryEvaluate(empty_str_row, arr_schema)
+                .Value(),
+            Value(true));
+  expect_eval_parity(bare_concat_col_eq, empty_str_row, arr_schema);
+  expect_eval_parity(bare_concat_cast_str_eq, empty_str_row, arr_schema);
+  expect_eval_parity(bare_concat_cast_str_i64_eq, empty_str_row, arr_schema);
+  expect_eval_parity(concat_untyped_empty, empty_untyped_row, arr_schema);
+  expect_eval_parity(concat_untyped_empty, empty_str_row, arr_schema);
+
+  // R2-P0-3 / R2-P1-1: MergeArrays and bare [] vs typed empty arrays, NULL,
+  // [1, 2], non-empty typed arrays, and nested ARRAY_CONCAT.
+  const Expression str_empty_then_bare =
+      FunctionCallExp("array_concat", {empty_str_arr, untyped_empty_arr});
+  EXPECT_EQ(expect_eval_parity(str_empty_then_bare, empty_str_row, arr_schema)
+                ->Type(),
+            TypeTag::kFunctionCallExp);
+  const Expression bare_then_str_empty =
+      FunctionCallExp("array_concat", {untyped_empty_arr, empty_str_arr});
+  EXPECT_EQ(expect_eval_parity(bare_then_str_empty, empty_str_row, arr_schema)
+                ->Type(),
+            TypeTag::kFunctionCallExp);
+  expect_eval_parity(
+      BinaryExpressionExp(str_empty_then_bare, BinaryOperation::kEquals,
+                          empty_str_arr),
+      empty_str_row, arr_schema);
+  expect_eval_parity(BinaryExpressionExp(bare_then_str_empty,
+                                         BinaryOperation::kEquals, empty_arr),
+                     empty_str_row, arr_schema);
+  const Expression bare_then_i64_empty =
+      FunctionCallExp("array_concat", {untyped_empty_arr, empty_arr});
+  const Expression bare_then_i64_rw =
+      expect_eval_parity(bare_then_i64_empty, empty_str_row, arr_schema);
+  ASSERT_EQ(bare_then_i64_rw->Type(), TypeTag::kArrayExp);
+  EXPECT_EQ(bare_then_i64_rw->AsArrayExpression().ElementSqlType(), "INT64");
+  const Expression i64_then_bare_rw = expect_eval_parity(
+      FunctionCallExp("array_concat", {arr1, untyped_empty_arr}), empty_str_row,
+      arr_schema);
+  ASSERT_EQ(i64_then_bare_rw->Type(), TypeTag::kArrayExp);
+  EXPECT_EQ(i64_then_bare_rw->AsArrayExpression().Elements().size(), 2);
+  EXPECT_EQ(i64_then_bare_rw->AsArrayExpression().ElementSqlType(), "INT64");
+  expect_eval_parity(FunctionCallExp("array_concat", {arr1, empty_str_arr}),
+                     empty_str_row, arr_schema);
+  expect_eval_parity(FunctionCallExp("array_concat", {ConstantValueExp(Value()),
+                                                      untyped_empty_arr}),
+                     empty_str_row, arr_schema);
+  expect_eval_parity(
+      FunctionCallExp("array_concat",
+                      {untyped_empty_arr, ConstantValueExp(Value())}),
+      empty_str_row, arr_schema);
+
+  // R2-P1-1: non-empty ArrayExpression with empty ElementSqlType().
+  const Schema mixed_schema(
+      "m", {Column("i", ValueType::kInt64), Column("j", ValueType::kDouble),
+            Column("s", ValueType::kVarChar)});
+  const ExpressionRewriter mixed_rewriter(ExpressionRuleSet::Default());
+  const Row mixed_row(
+      {Value(int64_t{42}), Value(1.5), Value(std::string("hi"))});
+  const Expression untyped_col_i =
+      ArrayExpressionExp({ColumnValueExp("i")}, "");
+  const Expression untyped_col_j =
+      ArrayExpressionExp({ColumnValueExp("j")}, "");
+  const Expression untyped_col_s =
+      ArrayExpressionExp({ColumnValueExp("s")}, "");
+  const Expression empty_f64_arr = ArrayExpressionExp({}, "FLOAT64");
+  for (const Expression& expr : {
+           FunctionCallExp("array_concat", {untyped_col_i, empty_str_arr}),
+           FunctionCallExp("array_concat", {untyped_col_i, empty_f64_arr}),
+           FunctionCallExp("array_concat", {empty_str_arr, untyped_col_i}),
+           FunctionCallExp("array_concat", {untyped_col_s, untyped_empty_arr}),
+           FunctionCallExp("array_concat", {untyped_empty_arr, untyped_col_s}),
+           FunctionCallExp("array_concat", {untyped_col_i, untyped_col_j}),
+           FunctionCallExp("array_concat", {untyped_col_i, untyped_col_i}),
+       }) {
+    const Expression rw = mixed_rewriter.Rewrite(expr);
+    const StatusOr<Value> before = expr->TryEvaluate(mixed_row, mixed_schema);
+    const StatusOr<Value> after = rw->TryEvaluate(mixed_row, mixed_schema);
+    ASSERT_EQ(after.HasValue(), before.HasValue()) << expr->ToString();
+    if (before.HasValue()) {
+      EXPECT_EQ(after.Value(), before.Value()) << expr->ToString();
+      EXPECT_EQ(after.Value().ArrayElementSqlType(),
+                before.Value().ArrayElementSqlType())
+          << expr->ToString();
+    }
+  }
+
+  // Nested ARRAY_CONCAT with bare [] and typed empty arrays.
+  for (const Expression& expr : {
+           FunctionCallExp(
+               "array_concat",
+               {FunctionCallExp("array_concat", {untyped_empty_arr, a}),
+                empty_str_arr}),
+           FunctionCallExp("array_concat",
+                           {FunctionCallExp("array_concat",
+                                            {empty_str_arr, untyped_empty_arr}),
+                            a}),
+           FunctionCallExp(
+               "array_concat",
+               {untyped_empty_arr,
+                FunctionCallExp("array_concat", {empty_str_arr, a})}),
+       }) {
+    for (const Row& row : {empty_str_row, empty_i64_row, nonempty_str_row,
+                           nonempty_i64_row, null_arr_row}) {
+      expect_eval_parity(expr, row, arr_schema);
+    }
+  }
+
+  // R2-P2-13: leading/trailing whitespace in CastExpression::TargetTypeName()
+  // does not match CastExpression::ParseType / TryCastValueCore.
+  const Expression ws_leading_cast = CastExpressionExp(a, " ARRAY<STRING>");
+  const Expression ws_trailing_cast = CastExpressionExp(a, "ARRAY<STRING> ");
+  EXPECT_EQ(typed_rewriter
+                .Rewrite(FunctionCallExp("array_concat",
+                                         {empty_str_arr, ws_leading_cast}))
+                ->Type(),
+            TypeTag::kFunctionCallExp);
+  EXPECT_EQ(typed_rewriter
+                .Rewrite(FunctionCallExp("array_concat",
+                                         {empty_str_arr, ws_trailing_cast}))
+                ->Type(),
+            TypeTag::kFunctionCallExp);
 
   // array_flatten([[1, 2], [3, 4]]) -> [1, 2, 3, 4]
   Expression nested_array = ArrayExpressionExp({arr1, arr2}, "ARRAY<INT64>");
@@ -8179,6 +8347,27 @@ TEST(ExpressionRewriteTest, SargIntervalOverSqlEngine) {
   const std::string plan =
       sql.Explain("iv > INTERVAL 1 MONTH AND iv < INTERVAL 30 DAY AND id > 0");
   EXPECT_EQ(plan.find("INTERVAL"), std::string::npos) << plan;
+}
+
+TEST(ExpressionRewriteTest, ArrayConcatEmptyTypeParityOverSqlEngine) {
+  RewriteSql sql;
+  sql.Exec("CREATE TABLE t (a ARRAY<STRING>, i INT64);");
+  sql.Exec("INSERT INTO t VALUES (ARRAY<STRING>[], 1);");
+
+  const std::vector<Row> rows = sql.Query(
+      "SELECT "
+      "ARRAY_CONCAT([], a) = ARRAY<INT64>[], "
+      "ARRAY_CONCAT([], CAST(a AS ARRAY<STRING>)) = ARRAY<INT64>[], "
+      "ARRAY_CONCAT([], ARRAY<STRING>[]) = ARRAY<INT64>[], "
+      "ARRAY_CONCAT(ARRAY<STRING>[], []) = ARRAY<STRING>[], "
+      "ARRAY_CONCAT([i], ARRAY<STRING>[]) = ARRAY<INT64>[1], "
+      "ARRAY_CONCAT([i], ARRAY<FLOAT64>[]) = ARRAY<INT64>[1] "
+      "FROM t;");
+
+  ASSERT_EQ(rows.size(), 1U);
+  for (size_t col = 0; col < 6U; ++col) {
+    EXPECT_EQ(rows[0][col], Value(true)) << "col " << col;
+  }
 }
 
 TEST(ExpressionRewriteTest, DivSargableTruncatesTowardZeroAndKeepsErrors) {

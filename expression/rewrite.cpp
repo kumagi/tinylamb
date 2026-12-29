@@ -3225,17 +3225,30 @@ E R_FactorAnd(const E& expr) {
 }
 E MergeArrays(const VE& arrays) {
   std::string et;
+  bool has_nonempty_untyped = false;
   VE merged;
   for (const E& el : arrays) {
     if (!HasType(el, TT::kArrayExp)) {
       return {};
     }
     const auto& arr = AsArr(el);
-    if (!arr.ElementSqlType().empty()) {
-      if (!et.empty() && et != arr.ElementSqlType()) {
+    std::string elem_type = arr.ElementSqlType();
+    if (elem_type.empty()) {
+      if (arr.Elements().empty()) {
+        // Bare [] evaluates to Value::Array({}, "INT64") in TryBuildArray.
+        elem_type = "INT64";
+      } else {
+        has_nonempty_untyped = true;
+      }
+    }
+    if (has_nonempty_untyped && arrays.size() > 1) {
+      return {};
+    }
+    if (!elem_type.empty()) {
+      if (!et.empty() && et != elem_type) {
         return {};
       }
-      et = arr.ElementSqlType();
+      et = std::move(elem_type);
     }
     merged.insert(merged.end(), arr.Elements().begin(), arr.Elements().end());
   }
@@ -3246,12 +3259,16 @@ std::string StaticArrayElementSqlType(const E& e) {
     return {};
   }
   if (HasType(e, TT::kArrayExp)) {
-    return std::string(TrimAsciiWhitespace(AsArr(e).ElementSqlType()));
+    const auto& arr = AsArr(e);
+    if (arr.ElementSqlType().empty()) {
+      return arr.Elements().empty() ? "INT64" : std::string{};
+    }
+    return std::string(TrimAsciiWhitespace(arr.ElementSqlType()));
   }
   if (HasType(e, TT::kCastExp)) {
-    const std::string_view trimmed =
-        TrimAsciiWhitespace(AsCast(e).TargetTypeName());
-    const std::string u = AsciiToUpper(trimmed);
+    // Match CastExpression::ParseType / TryCastValueCore, which do not trim
+    // outer whitespace on TargetTypeName().
+    const std::string u = AsciiToUpper(AsCast(e).TargetTypeName());
     if (u.starts_with("ARRAY<") && u.ends_with(">")) {
       return std::string(
           TrimAsciiWhitespace(std::string_view(u).substr(6, u.size() - 7)));
@@ -3297,7 +3314,7 @@ E R_ArrFlat(const E& expr) {
         const bool next_matches =
             !empty_elem.empty() && i + 1 < flat.size() &&
             AsciiToUpper(StaticArrayElementSqlType(flat[i + 1])) == empty_elem;
-        if (empty_elem.empty() || has_prior_typed_arr || next_matches) {
+        if (has_prior_typed_arr || next_matches) {
           continue;
         }
       }
