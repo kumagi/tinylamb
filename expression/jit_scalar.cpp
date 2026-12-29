@@ -5428,6 +5428,13 @@ LambSsaProgram BuildFusedGroupAggSsa(
 
   auto emit_fg_loop = [&](std::optional<bool> fixed_has_sel, std::string tag) {
     const SsaValueId tile_gids = tile_buf;
+    // Semi/anti star steps never write `tile_src_ptrs[s + 1]`; skip reading or
+    // propagating those slots so uninitialized `tile_buf` planes are never
+    // read.
+    auto is_live_src = [&](size_t s) noexcept {
+      return s == 0U || (!grouped.star_steps[s - 1U].is_semi &&
+                         !grouped.star_steps[s - 1U].is_anti);
+    };
     std::vector<SsaValueId> tile_src_ptrs(k_star + 1U, kInvalidSsaValue);
     for (size_t s = 0; s < need_src.size(); ++s) {
       if (need_src[s] != 0U || split_star_p0) {
@@ -5615,6 +5622,7 @@ LambSsaProgram BuildFusedGroupAggSsa(
         std::vector<SsaValueId> row_for_src(k_star + 1U, z64);
         if (from_p0) {
           for (size_t s = 0; s < tile_src_ptrs.size(); ++s) {
+            if (!is_live_src(s)) continue;
             row_for_src[s] = b.ZExt(b.LoadAt(tile_src_ptrs[s], p1k.iv,
                                              SsaType::U32(), sizeof(uint32_t)),
                                     SsaType::I64());
@@ -5823,6 +5831,7 @@ LambSsaProgram BuildFusedGroupAggSsa(
               b.LoadAt(tile_lanes, p1.iv, SsaType::U32(), sizeof(uint32_t)),
               SsaType::I64());
           for (size_t s = 0; s < tile_src_ptrs.size(); ++s) {
+            if (!is_live_src(s)) continue;
             row_for_src[s] = b.ZExt(b.LoadAt(tile_src_ptrs[s], p1.iv,
                                              SsaType::U32(), sizeof(uint32_t)),
                                     SsaType::I64());
@@ -6427,6 +6436,7 @@ LambSsaProgram BuildFusedGroupAggSsa(
                     sizeof(uint32_t));
         } else {
           for (size_t prev = 0; prev <= s; ++prev) {
+            if (!is_live_src(prev)) continue;
             const SsaValueId pv = b.LoadAt(tile_src_ptrs[prev], lp.iv,
                                            SsaType::U32(), sizeof(uint32_t));
             b.StoreAt(tile_src_ptrs[prev], cur_out, pv, sizeof(uint32_t));

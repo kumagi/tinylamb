@@ -4718,6 +4718,43 @@ const AggStateLayout& JitInt64Kernels::AggLayout() const noexcept {
   return impl_ ? impl_->group_agg_layout : kEmpty;
 }
 
+#ifdef TINYLAMB_HAS_LLVM
+namespace {
+
+size_t FusedTileWordsFor(size_t num_keys, size_t num_star_steps,
+                         bool is_hash_var, bool any_sum_double) noexcept {
+  const bool split_star_p0 =
+      num_star_steps >= 2U || (num_star_steps == 1U && is_hash_var &&
+                               (num_keys != 1U || any_sum_double));
+  const bool split_hash_p1 =
+      is_hash_var && (num_star_steps == 0U || split_star_p0);
+  const size_t tile_planes = (split_star_p0 ? 3U : 2U) + num_star_steps +
+                             (split_hash_p1 ? (4U + 2U * num_keys) : 0U);
+  return JitInt64Kernels::Impl::kFusedTileRows * tile_planes;
+}
+
+}  // namespace
+#endif
+
+size_t JitInt64Kernels::FusedGroupedAggTileWords(bool is_dense) const noexcept {
+#ifndef TINYLAMB_HAS_LLVM
+  (void)is_dense;
+  return 0;
+#else
+  if (!impl_ || !impl_->is_fused_grouped ||
+      impl_->tier == JitCompileTier::kTierD) {
+    return 0;
+  }
+  const bool any_sum_double =
+      std::ranges::any_of(impl_->reduce_aggs, [](const StageAggBinding& ab) {
+        return ab.spec.kind == JitStageAggKind::kSumDouble;
+      });
+  return FusedTileWordsFor(impl_->fused_group_keys.size(),
+                           impl_->fused_star_steps.size(), !is_dense,
+                           any_sum_double);
+#endif
+}
+
 size_t JitInt64Kernels::RunFusedGroupedAggStage(
     const FusedGroupedAggArgs& args) const noexcept {
   auto reset_miss = [&]() noexcept {
@@ -4977,26 +5014,29 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
       std::ranges::any_of(aggs, [](const StageAggBinding& ab) {
         return ab.spec.kind == JitStageAggKind::kSumDouble;
       });
-  const bool split_star_p0 =
-      star_specs.size() >= 2U || (star_specs.size() == 1U && is_hash_var &&
-                                  (keys.size() != 1U || any_sum_double));
-  const size_t tile_planes = (split_star_p0 ? 3U : 2U) + star_specs.size() +
-                             (is_hash_var ? (4U + 2U * keys.size()) : 0U);
-  const size_t tile_words = Impl::kFusedTileRows * tile_planes;
+  const size_t tile_words = FusedTileWordsFor(keys.size(), star_specs.size(),
+                                              is_hash_var, any_sum_double);
   struct alignas(64) TileLine {
-    uint32_t w[16]{};
+    uint32_t w[16];
   };
-  alignas(64) array<uint32_t, Impl::kFusedTileRows * 2U> inline_tile_buf{};
-  vector<TileLine> heap_tile_buf;
-  uint32_t* tile_buf = inline_tile_buf.data();
-  if (tile_words > inline_tile_buf.size()) {
+  static_assert(sizeof(TileLine) == 64 && alignof(TileLine) == 64);
+  alignas(64) array<uint32_t, Impl::kFusedTileRows * 2U> inline_tile_buf;
+  std::unique_ptr<TileLine[]> heap_tile_buf;
+  uint32_t* tile_buf = nullptr;
+  if (args.tile_scratch != nullptr && args.tile_scratch_words >= tile_words &&
+      (reinterpret_cast<uintptr_t>(args.tile_scratch) % 64U) == 0U) {
+    tile_buf = args.tile_scratch;
+  } else if (tile_words <= inline_tile_buf.size()) {
+    tile_buf = inline_tile_buf.data();
+  } else {
     try {
-      heap_tile_buf.resize((tile_words + 15U) / 16U);
+      heap_tile_buf =
+          std::make_unique_for_overwrite<TileLine[]>((tile_words + 15U) / 16U);
     } catch (const std::bad_alloc&) {
       reset_miss();
       return SIZE_MAX;
     }
-    tile_buf = heap_tile_buf.data()->w;
+    tile_buf = heap_tile_buf.get()->w;
   }
   const uint64_t done = CallJit(fn, &hot_desc, &cold_ctx, soa_buf.data(),
                                 tile_buf, U64(args.count));

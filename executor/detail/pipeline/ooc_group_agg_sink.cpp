@@ -5340,6 +5340,13 @@ struct OocGroupAggSink::ChildBatch {
   std::vector<LambScalar::Input> views;
   std::vector<LambScalar::Output> outputs;
   std::vector<LambScalar::DecimalInput> out_decimals;
+  struct alignas(64) FusedTileLine {
+    uint32_t w[16];
+  };
+  static_assert(sizeof(FusedTileLine) == 64 && alignof(FusedTileLine) == 64);
+  std::unique_ptr<FusedTileLine[]> fused_tile_buf;
+  size_t fused_tile_lines{0};
+  size_t fused_tile_charged_bytes{0};
   size_t charged_bytes{0};
   bool prepared{}, attempted{}, ready{}, in_use{};
 
@@ -5354,6 +5361,9 @@ struct OocGroupAggSink::ChildBatch {
     nulls_buf.reset();
     values_cap = 0;
     nulls_cap = 0;
+    fused_tile_buf.reset();
+    fused_tile_lines = 0;
+    fused_tile_charged_bytes = 0;
     std::vector<LambScalar::Input>().swap(views);
     std::vector<LambScalar::Output>().swap(outputs);
     std::vector<LambScalar::DecimalInput>().swap(out_decimals);
@@ -5361,6 +5371,64 @@ struct OocGroupAggSink::ChildBatch {
     charge.ReleaseAll();
     grant_token.reset();
     ready = false;
+  }
+
+  // Ensures a per-worker 64B-aligned uninitialized tile scratch buffer billed
+  // to `ctx->grant`. Sets `*out_ready = false` (fail-closed) when `ctx` is
+  // unavailable, spilling, or the grant denies the reservation.
+  Status EnsureFusedTileScratch(PipelineContext* ctx, size_t min_words,
+                                uint32_t** out_ptr, size_t* out_words,
+                                bool* out_ready) noexcept {
+    *out_ptr = nullptr;
+    *out_words = 0;
+    *out_ready = false;
+    if (min_words == 0U) {
+      *out_ready = true;
+      return Status::kSuccess;
+    }
+    if (ctx == nullptr || ctx->grant.SpillRequested()) {
+      return Status::kSuccess;
+    }
+    if (min_words > std::numeric_limits<size_t>::max() - 15U) {
+      return Status::kMemoryLimitExceeded;
+    }
+    const size_t need_lines = (min_words + 15U) / 16U;
+    if (need_lines >
+        std::numeric_limits<size_t>::max() / sizeof(FusedTileLine)) {
+      return Status::kMemoryLimitExceeded;
+    }
+    const size_t need_bytes = need_lines * sizeof(FusedTileLine);
+    if (!SameGrant(ctx->grant)) {
+      if (in_use && !grant_token.expired()) return Status::kSuccess;
+      ReleaseStorage();
+      charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+      grant_token = ctx->grant.LifetimeToken();
+    }
+    if (need_lines > fused_tile_lines) {
+      const size_t delta = need_bytes > fused_tile_charged_bytes
+                               ? (need_bytes - fused_tile_charged_bytes)
+                               : 0U;
+      if (delta > 0U && !charge.Reserve(delta)) {
+        return Status::kSuccess;
+      }
+      fused_tile_buf.reset();
+      fused_tile_lines = 0;
+      try {
+        fused_tile_buf =
+            std::make_unique_for_overwrite<FusedTileLine[]>(need_lines);
+      } catch (const std::bad_alloc&) {
+        const size_t rollback = fused_tile_charged_bytes + delta;
+        fused_tile_charged_bytes = 0;
+        if (rollback > 0U) charge.Release(rollback);
+        return Status::kMemoryLimitExceeded;
+      }
+      fused_tile_lines = need_lines;
+      fused_tile_charged_bytes += delta;
+    }
+    *out_ptr = fused_tile_buf.get()->w;
+    *out_words = fused_tile_lines * 16U;
+    *out_ready = true;
+    return Status::kSuccess;
   }
 
   void Release() noexcept {
@@ -16694,6 +16762,24 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
   };
   args.alloc_exact_sums = alloc_exact;
   args.alloc_exact_sums_ctx = this;
+  const size_t tile_words =
+      active_kernel->FusedGroupedAggTileWords(args.is_dense);
+  if (tile_words == 0U) return bail_or_drain();
+  if (!child_batch_) {
+    try {
+      child_batch_ = std::make_unique<ChildBatch>();
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
+    }
+  }
+  uint32_t* tile_scratch = nullptr;
+  size_t tile_scratch_words = 0;
+  bool scratch_ready = false;
+  RETURN_IF_FAIL(child_batch_->EnsureFusedTileScratch(
+      ctx, tile_words, &tile_scratch, &tile_scratch_words, &scratch_ready));
+  if (!scratch_ready) return bail_or_drain();
+  args.tile_scratch = tile_scratch;
+  args.tile_scratch_words = tile_scratch_words;
   const size_t done = active_kernel->RunFusedGroupedAggStage(args);
   if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
   if (done == 0) {
@@ -17397,6 +17483,23 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
   };
   args.alloc_exact_sums = alloc_exact;
   args.alloc_exact_sums_ctx = this;
+  const size_t tile_words = run_kernel->FusedGroupedAggTileWords(args.is_dense);
+  if (tile_words == 0U) return bail_or_drain();
+  if (!child_batch_) {
+    try {
+      child_batch_ = std::make_unique<ChildBatch>();
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
+    }
+  }
+  uint32_t* tile_scratch = nullptr;
+  size_t tile_scratch_words = 0;
+  bool scratch_ready = false;
+  RETURN_IF_FAIL(child_batch_->EnsureFusedTileScratch(
+      ctx, tile_words, &tile_scratch, &tile_scratch_words, &scratch_ready));
+  if (!scratch_ready) return bail_or_drain();
+  args.tile_scratch = tile_scratch;
+  args.tile_scratch_words = tile_scratch_words;
   const size_t done = run_kernel->RunFusedGroupedAggStage(args);
   if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
   if (done == 0) {

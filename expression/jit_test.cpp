@@ -32732,4 +32732,337 @@ TEST(JitTest, M14TierAVecPostLicmEarlyCseCollapsesDuplicateGeps) {
   EXPECT_TRUE(saw_k5b_preheader);
 }
 
+TEST(JitTest, S1R2FusedGroupedAggTileScratchPoisonAndFallback) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  constexpr uint32_t kPoison = 0xDEADBEEFU;
+  constexpr size_t kTileRows = 1024U;
+  struct alignas(64) Line {
+    uint32_t w[16];
+  };
+  auto run_with_scratch = [&](const JitInt64Kernels& kern,
+                              JitInt64Kernels::FusedGroupedAggArgs args,
+                              const AggStateLayout& sl,
+                              std::vector<uint8_t>* expected_state,
+                              std::array<uint64_t, 3>* expected_hits,
+                              std::array<uint64_t, 3>* expected_nrej,
+                              uint32_t* expected_miss,
+                              std::array<uint16_t, 8>* expected_miss_rows) {
+    const size_t need = kern.FusedGroupedAggTileWords(args.is_dense);
+    ASSERT_GT(need, 0U);
+    ASSERT_EQ(need % kTileRows, 0U);
+    const size_t lines = (need + 15U) / 16U + 1U;
+    auto buf = std::make_unique_for_overwrite<Line[]>(lines);
+    auto fill_poison = [&] { std::fill_n(buf[0].w, lines * 16U, kPoison); };
+    auto check_result = [&](const std::string& label) {
+      std::vector<uint8_t> st(args.num_groups * sl.record_bytes, 0);
+      std::array<uint64_t, 3> hits{};
+      std::array<uint64_t, 3> nrej{};
+      std::array<uint16_t, 8> miss_rows{};
+      uint32_t miss_n = 0;
+      args.state_buf = st.data();
+      args.out_step_hits = args.num_star_steps > 0 ? hits.data() : nullptr;
+      args.out_step_null_rej = args.num_star_steps > 0 ? nrej.data() : nullptr;
+      args.miss_rows = miss_rows.data();
+      args.miss_cap = static_cast<uint32_t>(miss_rows.size());
+      args.miss_count = &miss_n;
+      ASSERT_EQ(kern.RunFusedGroupedAggStage(args), args.count) << label;
+      EXPECT_EQ(st, *expected_state) << label;
+      EXPECT_EQ(hits, *expected_hits) << label;
+      EXPECT_EQ(nrej, *expected_nrej) << label;
+      EXPECT_EQ(miss_n, *expected_miss) << label;
+      EXPECT_EQ(miss_rows, *expected_miss_rows) << label;
+    };
+
+    // Baseline (null scratch).
+    args.tile_scratch = nullptr;
+    args.tile_scratch_words = 0;
+    expected_state->assign(args.num_groups * sl.record_bytes, 0);
+    expected_hits->fill(0);
+    expected_nrej->fill(0);
+    expected_miss_rows->fill(0);
+    *expected_miss = 0;
+    args.state_buf = expected_state->data();
+    args.out_step_hits =
+        args.num_star_steps > 0 ? expected_hits->data() : nullptr;
+    args.out_step_null_rej =
+        args.num_star_steps > 0 ? expected_nrej->data() : nullptr;
+    args.miss_rows = expected_miss_rows->data();
+    args.miss_cap = static_cast<uint32_t>(expected_miss_rows->size());
+    args.miss_count = expected_miss;
+    ASSERT_EQ(kern.RunFusedGroupedAggStage(args), args.count);
+
+    // Valid 64B-aligned poisoned scratch must be used and yield exact results.
+    fill_poison();
+    args.tile_scratch = buf[0].w;
+    args.tile_scratch_words = need;
+    check_result("aligned_poison");
+    if (args.count > *expected_miss) {
+      EXPECT_NE(buf[0].w[0], kPoison);
+    }
+
+    // Undersized poisoned scratch must fall back cleanly without touching buf.
+    fill_poison();
+    args.tile_scratch = buf[0].w;
+    args.tile_scratch_words = need - 1U;
+    check_result("undersized_fallback");
+    EXPECT_TRUE(std::all_of(buf[0].w, buf[0].w + lines * 16U,
+                            [](uint32_t w) { return w == kPoison; }));
+
+    // Misaligned poisoned scratch must fall back cleanly without touching buf.
+    fill_poison();
+    args.tile_scratch = buf[0].w + 1U;
+    args.tile_scratch_words = need;
+    check_result("misaligned_fallback");
+    EXPECT_TRUE(std::all_of(buf[0].w, buf[0].w + lines * 16U,
+                            [](uint32_t w) { return w == kPoison; }));
+  };
+
+  struct HashBucket {
+    uint32_t gid{UINT32_MAX};
+    uint16_t salt{0};
+    uint16_t pad{0};
+  };
+  auto build_hash_table = [&](const std::vector<int64_t>& stored_keys,
+                              const std::vector<uint16_t>& stored_nulls,
+                              size_t ng, std::vector<HashBucket>* buckets) {
+    buckets->assign(16, HashBucket{});
+    const size_t num_groups = stored_nulls.size();
+    for (size_t g = 0; g < num_groups; ++g) {
+      uint64_t h = 0x9E3779B97F4A7C15ULL ^ uint64_t { stored_nulls[g] };
+      for (size_t k = 0; k < ng; ++k) {
+        const uint64_t kh = HashInt64(stored_keys[g * ng + k]);
+        h ^= kh + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+      }
+      h = HashInt64(static_cast<int64_t>(h));
+      size_t idx = static_cast<size_t>(h) & 15U;
+      while ((*buckets)[idx].gid != UINT32_MAX) idx = (idx + 1U) & 15U;
+      (*buckets)[idx] = {static_cast<uint32_t>(g),
+                         static_cast<uint16_t>((h >> 32) & 0xFFFFU), 0};
+    }
+  };
+  const std::array<StageAggBinding, 2> aggs{{
+      {.spec = {.kind = JitStageAggKind::kSumInt64,
+                .meta_kind_byte = 1,
+                .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+      {.spec = {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+  }};
+  const std::array<int64_t, 5> k0{1, 2, 1, 9, 2};
+  const std::array<int64_t, 5> k1{10, 20, 10, 90, 20};
+  const std::array<int64_t, 5> vals{11, 22, 33, 44, 55};
+  const std::array<const int64_t*, 2> da_vals{vals.data(), nullptr};
+  std::vector<uint8_t> exp_state;
+  std::array<uint64_t, 3> exp_hits{};
+  std::array<uint64_t, 3> exp_nrej{};
+  std::array<uint16_t, 8> exp_miss_rows{};
+  uint32_t exp_miss = 0;
+
+  // 1) Hash (k_star == 0, ng == 1) and 2) Dense (k_star == 0, ng == 1).
+  {
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(keys, aggs);
+    ASSERT_TRUE(kern);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/false),
+              8U * kTileRows);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/true),
+              2U * kTileRows);
+    const std::vector<int64_t> sk{1, 2};
+    const std::vector<uint16_t> sn{0, 0};
+    std::vector<HashBucket> buckets;
+    build_hash_table(sk, sn, 1, &buckets);
+    const std::array<const int64_t*, 1> dk{k0.data()};
+    JitInt64Kernels::FusedGroupedAggArgs hash_args{};
+    hash_args.direct_key_vals = dk.data();
+    hash_args.direct_agg_vals = da_vals.data();
+    hash_args.buckets = buckets.data();
+    hash_args.bucket_mask = 15U;
+    hash_args.stored_keys = sk.data();
+    hash_args.stored_key_nulls = sn.data();
+    hash_args.num_groups = 2;
+    hash_args.count = k0.size();
+    run_with_scratch(*kern, hash_args, kern->AggLayout(), &exp_state, &exp_hits,
+                     &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_miss, 1U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              44);
+
+    const std::array<uint32_t, 3> dgids{UINT32_MAX, 0, 1};
+    JitInt64Kernels::FusedGroupedAggArgs dense_args{};
+    dense_args.direct_key_vals = dk.data();
+    dense_args.direct_agg_vals = da_vals.data();
+    dense_args.is_dense = true;
+    dense_args.dense_gids = dgids.data();
+    dense_args.dense_base = 0;
+    dense_args.dense_span = dgids.size();
+    dense_args.num_groups = 2;
+    dense_args.count = k0.size();
+    run_with_scratch(*kern, dense_args, kern->AggLayout(), &exp_state,
+                     &exp_hits, &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_miss, 1U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              44);
+  }
+
+  // 3) k_star == 1, hash, ng == 1, !any_sum_double -> exact 3 planes (3072).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 1> steps{{
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_anti = true},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{0, 0};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, steps, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/false),
+              3U * kTileRows);
+    const uint64_t bs_word = 1ULL << 2;  // reject key 2
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 1> rt{{
+        {&bs_word, 0, 63, nullptr, k0.data(), nullptr},
+    }};
+    const std::vector<int64_t> sk{1, 2};
+    const std::vector<uint16_t> sn{0, 0};
+    std::vector<HashBucket> buckets;
+    build_hash_table(sk, sn, 1, &buckets);
+    const std::array<const int64_t*, 1> dk{k0.data()};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da_vals.data();
+    args.buckets = buckets.data();
+    args.bucket_mask = 15U;
+    args.stored_keys = sk.data();
+    args.stored_key_nulls = sn.data();
+    args.num_groups = 2;
+    args.count = k0.size();
+    args.star_steps = rt.data();
+    args.num_star_steps = 1;
+    run_with_scratch(*kern, args, kern->AggLayout(), &exp_state, &exp_hits,
+                     &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_hits[0], 3U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              44);
+  }
+
+  // 4) k_star == 1, hash, ng == 2 (split_star_p0 && split_hash_p1).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 1> steps{{
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_semi = true},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 2> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{0, 0};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, steps, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/false),
+              12U * kTileRows);
+    const uint64_t bs_word = (1ULL << 1) | (1ULL << 2);
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 1> rt{{
+        {&bs_word, 0, 63, nullptr, k0.data(), nullptr},
+    }};
+    const std::vector<int64_t> sk{1, 10, 2, 20};
+    const std::vector<uint16_t> sn{0, 0};
+    std::vector<HashBucket> buckets;
+    build_hash_table(sk, sn, 2, &buckets);
+    const std::array<const int64_t*, 2> dk{k0.data(), k1.data()};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da_vals.data();
+    args.buckets = buckets.data();
+    args.bucket_mask = 15U;
+    args.stored_keys = sk.data();
+    args.stored_key_nulls = sn.data();
+    args.num_groups = 2;
+    args.count = k0.size();
+    args.star_steps = rt.data();
+    args.num_star_steps = 1;
+    run_with_scratch(*kern, args, kern->AggLayout(), &exp_state, &exp_hits,
+                     &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_hits[0], 4U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              44);
+    EXPECT_EQ(AggStateLayout::LoadInt128(
+                  exp_state.data() + kern->AggLayout().record_bytes,
+                  kern->AggLayout().fields[0]),
+              77);
+  }
+
+  // 5) k_star == 3 with is_anti, is_semi, and a live DirectArray step
+  // (exercises skipped semi/anti planes across P0/P1a/P1b/P2).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 3> steps{{
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_anti = true},
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_semi = true},
+        {.layout = StageProgram::HtLayout::kDirectArray, .key_source = 0},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{3, 0};
+    const std::array<int64_t, 3> dim_vals{100, 200, 300};
+    const std::array<const int64_t*, 2> star_da_vals{dim_vals.data(), nullptr};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, steps, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    EXPECT_EQ(kern->FusedGroupedAggTileWords(/*is_dense=*/false),
+              12U * kTileRows);
+    const uint64_t anti_bs = 1ULL << 9;  // reject key 9
+    const uint64_t semi_bs = 1ULL << 1;  // accept key 1 only
+    const std::array<uint32_t, 3> da_heads{UINT32_MAX, 2, 0};
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 3> rt{{
+        {&anti_bs, 0, 63, nullptr, k0.data(), nullptr},
+        {&semi_bs, 0, 63, nullptr, k0.data(), nullptr},
+        {da_heads.data(), 0, 2, nullptr, k0.data(), nullptr},
+    }};
+    const std::vector<int64_t> sk{1};
+    const std::vector<uint16_t> sn{0};
+    std::vector<HashBucket> buckets;
+    build_hash_table(sk, sn, 1, &buckets);
+    const std::array<const int64_t*, 1> dk{k0.data()};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = star_da_vals.data();
+    args.buckets = buckets.data();
+    args.bucket_mask = 15U;
+    args.stored_keys = sk.data();
+    args.stored_key_nulls = sn.data();
+    args.num_groups = 1;
+    args.count = k0.size();
+    args.star_steps = rt.data();
+    args.num_star_steps = 3;
+    run_with_scratch(*kern, args, kern->AggLayout(), &exp_state, &exp_hits,
+                     &exp_nrej, &exp_miss, &exp_miss_rows);
+    EXPECT_EQ(exp_hits, (std::array<uint64_t, 3>{4, 2, 2}));
+    EXPECT_EQ(AggStateLayout::LoadInt128(exp_state.data(),
+                                         kern->AggLayout().fields[0]),
+              600);
+    EXPECT_EQ(AggStateLayout::LoadI64(exp_state.data(),
+                                      kern->AggLayout().fields[1].count_offset),
+              2);
+  }
+}
+
 }  // namespace tinylamb

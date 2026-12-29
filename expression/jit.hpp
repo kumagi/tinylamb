@@ -403,6 +403,12 @@ class JitInt64Kernels {
     bool (*alloc_exact_sums)(void* ctx, size_t count,
                              ExactF64Sum** out) noexcept {nullptr};
     void* alloc_exact_sums_ctx{nullptr};
+    // Optional caller-owned 64B-aligned reusable scratch buffer of at least
+    // `FusedGroupedAggTileWords(is_dense)` `uint32_t` words (avoids per-tile
+    // heap allocation). Falls back to uninitialized stack/heap scratch when
+    // null, undersized, or misaligned.
+    uint32_t* tile_scratch{nullptr};
+    size_t tile_scratch_words{0};
   };
 
   // P1-2(b)/(c): compiles / looks up a vertically fused grouped aggregation
@@ -433,6 +439,7 @@ class JitInt64Kernels {
       std::span<const StarProbeStepSpec> star_steps = {},
       std::span<const uint8_t> expr_col_sources = {},
       std::span<const uint8_t> direct_agg_sources = {});
+  [[nodiscard]] size_t FusedGroupedAggTileWords(bool is_dense) const noexcept;
   [[nodiscard]] size_t RunFusedGroupedAggStage(
       const FusedGroupedAggArgs& args) const noexcept;
 
