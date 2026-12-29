@@ -3754,11 +3754,7 @@ void BuildScalarPredicatePlan(const OocCrossJoinContext& ctx,
     }
     Expression folded = *sub;
     const bool three_valued = ctx.ThreeValued();
-    const bool avoid_not_cmp =
-        ContainsNotOfOrderedDoubleComparison(*sub, out->other_schema);
-    const ExpressionRuleSet& rules =
-        avoid_not_cmp ? NotComparisonFreeRules() : ExpressionRuleSet::Default();
-    ExpressionRewriter rewriter(rules);
+    ExpressionRewriter rewriter(ExpressionRuleSet::Default());
     rewriter.set_schema(&out->other_schema, /*trust_not_null=*/false);
     // Never surface a rewrite-time error as a query failure; fall back to
     // evaluating the unrewritten AST (and original EvalJoinPair on error).

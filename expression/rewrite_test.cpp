@@ -708,15 +708,54 @@ TEST(ExpressionRewriteTest,
 TEST(ExpressionRewriteTest, NotPushdownRefusesTypedDoubleComparison) {
   const Schema schema(
       "t", {Column("x", ValueType::kDouble), Column("y", ValueType::kInt64)});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
   Expression expression = UnaryExpressionExp(
       BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kLessThan,
                           ColumnValueExp("y")),
       UnaryOperation::kNot);
-  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
-  rewriter.set_schema(&schema);
   Expression rewritten = rewriter.Rewrite(expression);
   ASSERT_EQ(rewritten->Type(), TypeTag::kUnaryExp);
   EXPECT_EQ(rewritten->AsUnaryExpression().Op(), UnaryOperation::kNot);
+
+  Expression mixed = BinaryExpressionExp(
+      UnaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("y"), BinaryOperation::kLessThan,
+                              ConstantValueExp(Value(int64_t{5}))),
+          UnaryOperation::kNot),
+      BinaryOperation::kAnd,
+      UnaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kLessThan,
+                              ConstantValueExp(Value(int64_t{5}))),
+          UnaryOperation::kNot));
+  Expression mixed_rw = rewriter.Rewrite(mixed, RewriteContext::kPredicate);
+  ASSERT_EQ(mixed_rw->Type(), TypeTag::kBinaryExp);
+  ASSERT_EQ(mixed_rw->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+  const Expression& lhs = mixed_rw->AsBinaryExpression().Left();
+  const Expression& rhs = mixed_rw->AsBinaryExpression().Right();
+  ASSERT_EQ(lhs->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(lhs->AsBinaryExpression().Op(),
+            BinaryOperation::kGreaterThanEquals);
+  ASSERT_EQ(rhs->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(rhs->AsUnaryExpression().Op(), UnaryOperation::kNot);
+
+  Row nan_row(
+      {Value(std::numeric_limits<double>::quiet_NaN()), Value(int64_t{10})});
+  EXPECT_EQ(mixed_rw->TryEvaluate(nan_row, schema).Value(),
+            mixed->TryEvaluate(nan_row, schema).Value());
+
+  Expression not_dbl_eq = UnaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(5.0))),
+      UnaryOperation::kNot);
+  Expression not_dbl_eq_rw =
+      rewriter.Rewrite(not_dbl_eq, RewriteContext::kPredicate);
+  ASSERT_EQ(not_dbl_eq_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(not_dbl_eq_rw->AsBinaryExpression().Op(),
+            BinaryOperation::kNotEquals);
+  EXPECT_EQ(not_dbl_eq_rw->TryEvaluate(nan_row, schema).Value(),
+            not_dbl_eq->TryEvaluate(nan_row, schema).Value());
 }
 
 TEST(ExpressionRewriteTest, NotPushdownRewritesLikeAndNullChecks) {
@@ -5338,11 +5377,15 @@ TEST(ExpressionRewriteTest,
                           ConstantValueExp(Value(int64_t{1}))),
       UnaryOperation::kNot);
 
-  EXPECT_EQ(rw.Rewrite(not_subq_lt)->Type(), TypeTag::kUnaryExp);
-  EXPECT_EQ(rw.Rewrite(not_unknown_lt)->Type(), TypeTag::kUnaryExp);
-  EXPECT_EQ(rw.Rewrite(not_arr_off_lt)->Type(), TypeTag::kUnaryExp);
-  EXPECT_TRUE(ContainsNotOfOrderedDoubleComparison(not_subq_lt, schema));
-  EXPECT_TRUE(ContainsNotOfOrderedDoubleComparison(not_arr_off_lt, schema));
+  ASSERT_EQ(rw.Rewrite(not_subq_lt)->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(rw.Rewrite(not_subq_lt)->AsUnaryExpression().Op(),
+            UnaryOperation::kNot);
+  ASSERT_EQ(rw.Rewrite(not_unknown_lt)->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(rw.Rewrite(not_unknown_lt)->AsUnaryExpression().Op(),
+            UnaryOperation::kNot);
+  ASSERT_EQ(rw.Rewrite(not_arr_off_lt)->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(rw.Rewrite(not_arr_off_lt)->AsUnaryExpression().Op(),
+            UnaryOperation::kNot);
   const Expression not_int_rw = rw.Rewrite(not_int_lt);
   ASSERT_EQ(not_int_rw->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(not_int_rw->AsBinaryExpression().Op(),

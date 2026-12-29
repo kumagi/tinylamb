@@ -8597,39 +8597,6 @@ bool ReferencesOnly(const E& expression,
            return !col.schema.empty() && relation_names.contains(col.schema);
          });
 }
-bool ContainsNotOfOrderedDoubleComparison(const E& expr,  // NOLINT
-                                          const Schema& schema) {
-  if (!expr) {
-    return false;
-  }
-  const auto ord_dbl = [&](const E& e) {
-    if (!HasType(e, TT::kBinaryExp)) {
-      return false;
-    }
-    const auto& b = AsBin(e);
-    return (b.Op() == BO::kLessThan || b.Op() == BO::kLessThanEquals ||
-            b.Op() == BO::kGreaterThan || b.Op() == BO::kGreaterThanEquals) &&
-           (SideCanBeDouble(b.Left(), schema) ||
-            SideCanBeDouble(b.Right(), schema));
-  };
-  const auto rec = [&](const E& x) {
-    return ContainsNotOfOrderedDoubleComparison(x, schema);
-  };
-  return (HasType(expr, TT::kUnaryExp) && AsUn(expr).Op() == UO::kNot &&
-          ord_dbl(AsUn(expr).Child())) ||
-         (IsBinOp(expr, BO::kXor) &&
-          (ord_dbl(AsBin(expr).Left()) || ord_dbl(AsBin(expr).Right()))) ||
-         (HasType(expr, TT::kLambdaExp) ? rec(expr->AsLambdaExpression().Body())
-                                        : AnyKid(expr, rec));
-}
-const ExpressionRuleSet& NotComparisonFreeRules() {
-  static const ExpressionRuleSet rules = [] {
-    ExpressionRuleSet copy = ExpressionRuleSet::Default();
-    copy.Remove("not_comparison");
-    return copy;
-  }();
-  return rules;
-}
 
 namespace {
 std::optional<E> ExtractWindowCallsIn(  // NOLINT(misc-no-recursion)

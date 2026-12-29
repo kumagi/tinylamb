@@ -227,11 +227,6 @@ class ExpressionRuleSet {
   std::vector<size_t> all_indices_;
 };
 
-// True when tree contains NOT(ordered-cmp) over columns that may be IEEE NaN.
-bool ContainsNotOfOrderedDoubleComparison(const Expression& expression,
-                                          const Schema& schema);
-const ExpressionRuleSet& NotComparisonFreeRules();
-
 // Controls whether predicate-only (TRUE-vs-{FALSE,NULL}) rules may fire.
 enum class RewriteContext : uint8_t {
   kValue,      // SELECT / ORDER BY / GROUP BY / args: exact type & 3VL.

@@ -107,27 +107,9 @@ const ExpressionRuleSet& Stage1bPredRules() {
   return kRules;
 }
 
-const ExpressionRuleSet& Stage1bPredNoNotCmpRules() {
-  static const ExpressionRuleSet kRules = [] {
-    ExpressionRuleSet rs = Stage1bPredRules();
-    rs.Remove("not_comparison");
-    return rs;
-  }();
-  return kRules;
-}
-
 const ExpressionRuleSet& Stage1bValueRules() {
   static const ExpressionRuleSet kRules =
       Stage1bPredRules().FilterValueContext();
-  return kRules;
-}
-
-const ExpressionRuleSet& Stage1bValueNoNotCmpRules() {
-  static const ExpressionRuleSet kRules = [] {
-    ExpressionRuleSet rs = Stage1bValueRules();
-    rs.Remove("not_comparison");
-    return rs;
-  }();
   return kRules;
 }
 
@@ -385,13 +367,8 @@ size_t SimplifyDirtyTreeExpressionsRec(
       return false;
     }
     const ScopedActiveRewriteSchema guard(&search_sc, pred_trust_nn);
-    const bool avoid_not_cmp =
-        ContainsNotOfOrderedDoubleComparison(e, search_sc);
     const ExpressionRuleSet& rules =
-        value_ctx
-            ? (avoid_not_cmp ? Stage1bValueNoNotCmpRules()
-                             : Stage1bValueRules())
-            : (avoid_not_cmp ? Stage1bPredNoNotCmpRules() : Stage1bPredRules());
+        value_ctx ? Stage1bValueRules() : Stage1bPredRules();
     ExpressionRewriter pred_rw(rules);
     pred_rw.set_schema(&search_sc, pred_trust_nn);
     auto rw_or = pred_rw.TryRewrite(

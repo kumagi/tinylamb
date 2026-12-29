@@ -28,16 +28,12 @@
 
 SELECT 句と ORDER BY キーには、`inner_join_not_null_inference` を除外した
 `value_context_rules` を適用します（第 1 章 1-5 節（1））。WHERE 述語、
-ON 条件、スキャン事前フィルタでは、`ContainsNotOfOrderedDoubleComparison` が
-真となる木に限り、`not_comparison` を除外した `NotComparisonFreeRules()` を
-適用します（70-3（b）節）。バイトコード生成（`BytecodeCompiler::Compile`）では、
-述語文脈（`Context::kFilter`）において同様に `Default()` または
-`NotComparisonFreeRules()` を用いる一方、値文脈（`Context::kValue`）では
-`MakeValueRules` によって `inner_join_not_null_inference`（1 本）および
-`boolean_identity` / `de_morgan` / `xor_to_or_and_not` / `absorption_*` /
-`identity_add_zero` など 17 本（計 18 本）を
-さらに除外した `DefaultValueRules()` / `NotComparisonValueRules()` へ差し替えて
-書き換えます。
+ON 条件、スキャン事前フィルタでは、`ExpressionRuleSet::Default()`（または
+呼び出し側の `opts.expression_rules`）をそのまま渡し、`not_comparison` 自身の
+ノード単位ガード（70-3（b）節）に `DOUBLE` / `ARRAY` / スキーマ未指定の
+順序比較の保護を委ねます。値文脈（`RewriteContext::kValue`）では
+`ExpressionRuleSet::DefaultValueContext()` / `FilterValueContext()` を用いて
+`predicate_only` な規則を除外します。
 
 この最下層での正規化は、上位の論理最適化を補助します。例えば、
 `canonicalize_comparison` は定数を右辺に集め、`or_of_ranges_to_in` は等値 OR を
@@ -182,32 +178,15 @@ tinylamb では、この問題を 2 通りの方法で扱います。
 `x` が NaN のとき、`NOT(NaN < y)` は TRUE ですが、変形後の
 `NaN >= y` は FALSE です。
 
-tinylamb は、この境界を明示的な判定関数と代替 RuleSet で処理します
-（`expression/rewrite.hpp`）。
-
-```cpp
-// True when the tree contains NOT(ordered-comparison) whose schema-typed
-// operands can be IEEE NaN.  NOT(x < y) only equals x >= y when NaN cannot
-// occur: the AST reference evaluates every ordered NaN comparison to FALSE,
-// so NOT(NaN < x) is TRUE while the negated form is FALSE.  The rewrite
-// rules are type-blind, so callers (BytecodeCompiler, scan pre-filtering)
-// use this check to swap in NotComparisonFreeRules().
-bool ContainsNotOfOrderedDoubleComparison(const Expression& expression,
-                                          const Schema& schema);
-// Default() minus the NaN-unsound not_comparison rule.
-const ExpressionRuleSet& NotComparisonFreeRules();
-```
-
-呼び出し側（バイトコードコンパイラやスキャン事前フィルタ）はスキーマ情報を
-持つため、対象の式木に「DOUBLE 型となり得るオペランドを含む順序比較の NOT」が
-あるかを判定できます。該当する構造があれば、スキャン事前フィルタおよび
-バイトコードコンパイラの述語文脈（`Context::kFilter`）では `Default()` から
-`not_comparison` を除外した `NotComparisonFreeRules()` で書き換えます。
-一方、バイトコードコンパイラの値文脈（`Context::kValue`）では、真偽値への正規化
-や暗黙の型昇格を失う書き換えを避けるため、`MakeValueRules` で
-`inner_join_not_null_inference`（1 本）と `boolean_identity`・`de_morgan`・
-`xor_to_or_and_not`・`absorption_*`・`identity_add_zero` 等の 17 本（計 18 本）をさらに除外した `DefaultValueRules()`（または
-NaN 該当時は `NotComparisonValueRules()`）を使用します。
+現在の実装では、`ExpressionRewriter::TryRewrite` が常に
+`ScopedActiveRewriteSchema` を設定するため、`not_comparison`（`R_NotCmp`）自身が
+ノード単位で安全性を判定します（`expression/rewrite.cpp`）。順序比較では
+`s == nullptr`、`SideCanBeDouble(bin.Left/Right(), *s)`、または
+`ResType(bin.Left/Right(), *s) == TT::kArray` のいずれかに該当するときに
+変換を見送ります。これにより、`NOT (int_col < 5) AND NOT (dbl_col < 5)` のような
+混在式でも、整数側の `NOT (int_col < 5)` だけが `int_col >= 5` へ書き換えられ、
+`DOUBLE` 側の `NOT (dbl_col < 5)` はそのまま保持されます（旧
+`ContainsNotOfOrderedDoubleComparison` と `NotComparisonFreeRules()` は撤去済み）。
 
 ## 70-4. 自明な Rule 34 本の一括解説
 

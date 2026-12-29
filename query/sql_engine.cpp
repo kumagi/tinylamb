@@ -2511,9 +2511,7 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
     }
     const ScopedActiveRewriteSchema schema_guard(&in_sc);
     const auto rewrite_once = [&](const Expr& e) -> StatusOr<Expr> {
-      ExpressionRewriter rw(ContainsNotOfOrderedDoubleComparison(e, in_sc)
-                                ? NotComparisonFreeRules()
-                                : opt_options.expression_rules);
+      ExpressionRewriter rw(opt_options.expression_rules);
       rw.set_schema(&in_sc);
       return rw.TryRewrite(e, RewriteContext::kPredicate);
     };
@@ -3278,9 +3276,7 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
     if (has_disallowed_expr(raw)) return nullopt;
     const ScopedActiveRewriteSchema schema_guard(&sc);
     const auto rewrite_once = [&](const Expr& e) -> StatusOr<Expr> {
-      ExpressionRewriter rw(ContainsNotOfOrderedDoubleComparison(e, sc)
-                                ? NotComparisonFreeRules()
-                                : opt_options.expression_rules);
+      ExpressionRewriter rw(opt_options.expression_rules);
       rw.set_schema(&sc);
       return rw.TryRewrite(e, RewriteContext::kPredicate);
     };
