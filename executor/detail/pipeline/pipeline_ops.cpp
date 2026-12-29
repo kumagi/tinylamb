@@ -5026,6 +5026,9 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   next_lstable_block_.store(0, std::memory_order_relaxed);
   encoded_rf_fused_batches_.store(0, std::memory_order_relaxed);
   encoded_active_mask_batches_.store(0, std::memory_order_relaxed);
+  stage_jit_enabled_ = row_filter_batch_
+                           ? row_filter_batch_->stage_jit_enabled
+                           : !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
   lstable_snapshot_ = {};
   ClearActiveParachuteState();
   if (ctx != nullptr && ctx->txn != nullptr && !search_hint_.has_value()) {
@@ -5165,6 +5168,9 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   next_lstable_block_.store(0, std::memory_order_relaxed);
   encoded_rf_fused_batches_.store(0, std::memory_order_relaxed);
   encoded_active_mask_batches_.store(0, std::memory_order_relaxed);
+  stage_jit_enabled_ = row_filter_batch_
+                           ? row_filter_batch_->stage_jit_enabled
+                           : !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
   lstable_snapshot_ = {};
   ClearActiveParachuteState();
   morsel_status_ = Status::kSuccess;
@@ -7793,11 +7799,18 @@ std::optional<PaxPackedView> LookupPaxPackedView(
   }
   size_t cursor = 0;
   const auto view = index.Find(row, &cursor);
+  const bool all_for_bp =
+      !index.views.empty() &&
+      std::ranges::all_of(index.views, [](const PaxPackedView& v) noexcept {
+        return v.runs.empty() && v.dictionary.empty() && v.bits != 0U &&
+               !(v.bits == 64U && !v.fastlanes && v.base == 0 && !v.msb_first);
+      });
   try {
     cache->push_back(ParallelTableScanSource::PaxPackedCacheEntry{
         .data = raw.data(),
         .size = raw.size(),
         .cursor = cursor,
+        .all_for_bp = all_for_bp,
         .index = std::move(index),
     });
   } catch (const std::bad_alloc&) {
@@ -7805,6 +7818,27 @@ std::optional<PaxPackedView> LookupPaxPackedView(
   return view;
 }
 }  // namespace
+
+const int64_t* ParallelTableScanSource::PaxNumericScratch::FindCached(
+    const LSTablePageBlock& block, slot_t col_slot,
+    const LSTableColumnBlock& cb) const noexcept {
+  if (block.row_count == 0) {
+    return nullptr;
+  }
+  const uint8_t* bdata = cb.pax_native_bytes.data();
+  const size_t bsize = cb.pax_native_bytes.size();
+  for (size_t i = 0; i < kMaxCachedCols; ++i) {
+    const Entry& e = entries[i];
+    if (e.valid && e.block_ptr == &block && e.col_slot == col_slot &&
+        e.row_count == block.row_count && e.type == cb.type &&
+        e.is_unsigned == cb.is_unsigned &&
+        e.pax_native == cb.pax_native.get() && e.bytes_data == bdata &&
+        e.bytes_size == bsize && e.data.size() >= block.row_count) {
+      return e.data.data();
+    }
+  }
+  return nullptr;
+}
 
 StatusOr<const int64_t*>
 ParallelTableScanSource::PaxNumericScratch::GetOrDecode(
@@ -8729,7 +8763,430 @@ EncodedRfCandidate ClassifyEncodedRf(const RuntimeFilterGroup* group,
   }
   return {};
 }
+
+constexpr size_t kInlineEncNullWords = (kDefaultVectorSize + 63U) / 64U;
+
+struct EncodedColBuffers {
+  std::vector<int64_t> rle_vals;
+  std::vector<uint32_t> rle_ends;
+  std::vector<uint64_t> rle_nulls;
+  bool rle_has_null{false};
+};
+
+StatusOr<bool> PackEncodedColNulls(const LSTableColumnBlock& cb, uint32_t r0,
+                                   size_t n, uint64_t* inline_buf,
+                                   std::vector<uint64_t>* overflow_buf,
+                                   const uint64_t** out_bm) {
+  *out_bm = nullptr;
+  if (!cb.has_null) return true;
+  const size_t null_words = (n + 63U) / 64U;
+  const std::span<const uint8_t> src = cb.Nulls();
+  if (src.size() < r0 + n) return false;
+  uint64_t* dst = nullptr;
+  if (null_words <= kInlineEncNullWords) {
+    dst = inline_buf;
+  } else {
+    RETURN_IF_FAIL(RunAllocSafe([&] { overflow_buf->resize(null_words); },
+                                "packed filter null bitmap alloc failed"));
+    dst = overflow_buf->data();
+  }
+  uint64_t any_null = 0ULL;
+  for (size_t w = 0; w < null_words; ++w) {
+    const size_t base = w * 64U;
+    const size_t len = std::min<size_t>(64U, n - base);
+    uint64_t word = 0ULL;
+    for (size_t b = 0; b < len; ++b) {
+      word |= static_cast<uint64_t>(src[r0 + base + b] != 0U) << b;
+    }
+    dst[w] = word;
+    any_null |= word;
+  }
+  if (any_null != 0ULL) *out_bm = dst;
+  return true;
+}
+
+StatusOr<bool> EncodePackedRleView(const PaxPackedView& view, uint32_t off,
+                                   size_t n, const uint64_t* null_bm,
+                                   EncodedColBuffers* rle_buf,
+                                   StageProgram::EncodedReadSpec* out_spec,
+                                   EncodedColRuntime* out_rt) {
+  PaxPackedView cursor = view;
+  const uint32_t end_off = off + static_cast<uint32_t>(n);
+  uint32_t pos = 0;
+  bool rok = true;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&] {
+        rle_buf->rle_vals.clear();
+        rle_buf->rle_ends.clear();
+        rle_buf->rle_vals.reserve(std::min<size_t>(n, 64U));
+        rle_buf->rle_ends.reserve(std::min<size_t>(n, 64U));
+        if (null_bm != nullptr) {
+          rle_buf->rle_nulls.assign((n + 63U) / 64U, 0ULL);
+        }
+      },
+      "packed rle filter alloc failed"));
+  rle_buf->rle_has_null = false;
+  bool prev_null = false;
+  while (pos < end_off) {
+    int64_t rv = 0;
+    uint32_t rlen = 0;
+    if (!cursor.NextRun(&rv, &rlen) || rlen == 0U ||
+        rlen > cursor.row_count - pos) {
+      rok = false;
+      break;
+    }
+    const uint32_t r_end = pos + rlen;
+    if (r_end > off) {
+      const uint32_t rel_b = std::max(pos, off) - off;
+      const uint32_t rel_e = std::min(r_end, end_off) - off;
+      uint32_t sub_p = rel_b;
+      while (sub_p < rel_e) {
+        uint32_t step = rel_e - sub_p;
+        bool is_null = false;
+        if (null_bm != nullptr) {
+          is_null = ((null_bm[sub_p >> 6U] >> (sub_p & 63U)) & 1ULL) != 0ULL;
+          step = static_cast<uint32_t>(CountSameNullBits(null_bm, sub_p, step));
+        }
+        const uint32_t sub_e = sub_p + step;
+        if (!rle_buf->rle_vals.empty() && prev_null == is_null &&
+            (is_null || rle_buf->rle_vals.back() == rv)) {
+          rle_buf->rle_ends.back() = sub_e;
+        } else {
+          const size_t ri = rle_buf->rle_vals.size();
+          rle_buf->rle_vals.push_back(is_null ? 0 : rv);
+          rle_buf->rle_ends.push_back(sub_e);
+          if (is_null) {
+            rle_buf->rle_nulls[ri >> 6U] |= uint64_t{1} << (ri & 63U);
+            rle_buf->rle_has_null = true;
+          }
+          prev_null = is_null;
+        }
+        sub_p = sub_e;
+      }
+    }
+    pos = r_end;
+  }
+  if (!rok || rle_buf->rle_vals.empty()) return false;
+  out_spec->kind = StageProgram::EncodedReadKind::kRle;
+  out_spec->has_nulls = rle_buf->rle_has_null;
+  out_rt->data = rle_buf->rle_vals.data();
+  out_rt->aux_ptr = rle_buf->rle_ends.data();
+  out_rt->null_bm = rle_buf->rle_has_null ? rle_buf->rle_nulls.data() : nullptr;
+  out_rt->param1 = rle_buf->rle_vals.size();
+  return true;
+}
+
+[[nodiscard]] bool EncodePackedNonRleView(
+    const PaxPackedView& view, ValueType col_type, uint32_t off, size_t n,
+    const uint64_t* null_bm, StageProgram::EncodedReadSpec* out_spec,
+    EncodedColRuntime* out_rt) noexcept {
+  using EK = StageProgram::EncodedReadKind;
+  const bool floating = col_type == ValueType::kDouble;
+  StageProgram::EncodedReadSpec rs;
+  rs.is_f64 = floating;
+  rs.has_nulls = null_bm != nullptr;
+  EncodedColRuntime rt;
+  rt.phys_rows = static_cast<uint32_t>(n);
+  if (!view.dictionary.empty()) {
+    if ((std::endian::native != std::endian::little) || view.msb_first ||
+        (view.bits != 8U && view.bits != 16U && view.bits != 32U) ||
+        (view.dictionary.size() % sizeof(int64_t)) != 0U ||
+        view.dictionary.empty()) {
+      return false;
+    }
+    const uint8_t cb_bytes = view.bits / 8U;
+    const size_t byte_off = static_cast<size_t>(off) * cb_bytes;
+    const size_t need = static_cast<size_t>(n) * cb_bytes;
+    if (view.deltas.size() < byte_off + need) return false;
+    const uint8_t* cptr = view.deltas.data() + byte_off;
+    if ((reinterpret_cast<uintptr_t>(cptr) % cb_bytes) != 0U ||
+        (reinterpret_cast<uintptr_t>(view.dictionary.data()) %
+         alignof(uint64_t)) != 0U) {
+      return false;
+    }
+    rs.kind = EK::kDict;
+    rs.width_spec = cb_bytes;
+    rt.data = cptr;
+    rt.null_bm = null_bm;
+    rt.aux_ptr = view.dictionary.data();
+    rt.param1 = view.dictionary.size() / sizeof(int64_t);
+  } else if (view.bits == 0U) {
+    if (!rs.has_nulls) {
+      rs.kind = EK::kConst;
+      rs.const_is_null = false;
+      rt.param0 = view.base;
+    } else if (!floating) {
+      rs.kind = EK::kForBp;
+      rs.width_spec = 0U;
+      rs.unit_stride = true;
+      rs.zero_first_row = true;
+      rt.null_bm = null_bm;
+      rt.param0 = view.base;
+      rt.param1 = 1ULL;
+    } else {
+      return false;
+    }
+  } else if (floating) {
+    if (view.bits != 64U || view.msb_first ||
+        (std::endian::native != std::endian::little) ||
+        view.deltas.size() < (static_cast<size_t>(off) + n) * 8U) {
+      return false;
+    }
+    const uint8_t* fptr = view.deltas.data() + (static_cast<size_t>(off) * 8U);
+    if ((reinterpret_cast<uintptr_t>(fptr) % alignof(uint64_t)) != 0U) {
+      return false;
+    }
+    rs.kind = EK::kFlat;
+    rt.data = fptr;
+    rt.null_bm = null_bm;
+  } else if (view.bits == 64U && !view.fastlanes && view.base == 0 &&
+             !view.msb_first && (std::endian::native == std::endian::little) &&
+             view.deltas.size() >= (static_cast<size_t>(off) + n) * 8U &&
+             (reinterpret_cast<uintptr_t>(view.deltas.data() +
+                                          (static_cast<size_t>(off) * 8U)) %
+              alignof(uint64_t)) == 0U) {
+    rs.kind = EK::kFlat;
+    rt.data = view.deltas.data() + (static_cast<size_t>(off) * 8U);
+    rt.null_bm = null_bm;
+  } else {
+    if (view.fastlanes && off + n > fastlanes::kTileSize) return false;
+    rs.kind = EK::kForBp;
+    rs.width_spec = view.bits;
+    rs.fastlanes = view.fastlanes;
+    rs.msb_first = view.msb_first;
+    rs.unit_stride = true;
+    rs.zero_first_row = (off == 0U);
+    rt.data = view.deltas.data();
+    rt.null_bm = null_bm;
+    rt.param0 = view.base;
+    rt.param1 = 1ULL;
+    rt.first_row = off;
+  }
+  *out_spec = rs;
+  *out_rt = rt;
+  return true;
+}
+
+const LambScalar& AlwaysTrueRfProgram() {
+  static const LambScalar kProg = [] {
+    LambScalar p;
+    p.imm_words.push_back(1);
+    p.code.push_back({LambScalar::Kind::kImm, 0, 0, BinaryOperation::kAdd,
+                      ValueType::kInt64});
+    p.SyncSlotCounts();
+    return p;
+  }();
+  return kProg;
+}
 }  // namespace
+
+StatusOr<bool> ParallelTableScanSource::TryApplyEncodedRuntimeFilters(
+    PipelineContext* ctx, const LSTablePageBlock& rf_block, uint32_t r0,
+    size_t take, std::span<uint32_t> in_sel, uint32_t* out_sel_buf,
+    size_t* out_sel_n, std::vector<PaxPackedCacheEntry>* pax_cache,
+    const PaxNumericScratch* pax_num_scratch, uint64_t* fused_rf_mask_out,
+    uint64_t* skip_block_mask_io) const {
+  if (fused_rf_mask_out != nullptr) *fused_rf_mask_out = 0ULL;
+  if (out_sel_buf == nullptr || out_sel_n == nullptr) return false;
+  if (in_sel.empty()) {
+    *out_sel_n = 0;
+    return true;
+  }
+  const size_t sel_n = in_sel.size();
+  const size_t threshold = row_filter_batch_ ? row_filter_batch_->threshold
+                                             : JitDefaultThresholdRows();
+  if (sel_n > kDefaultVectorSize || take == 0U || take > UINT32_MAX - r0 ||
+      threshold == SIZE_MAX || !stage_jit_enabled_ || !StageEvalEnabled() ||
+      !JitInt64Kernels::Available() || runtime_filters_.empty()) {
+    return false;
+  }
+  using EK = StageProgram::EncodedReadKind;
+  using RK = StageProgram::EncodedRfKind;
+  constexpr size_t kMaxRfs = EncodedStageCache::kMaxEncodedRfs;
+  std::array<StageProgram::EncodedReadSpec, kMaxRfs> col_specs{};
+  std::array<EncodedColRuntime, kMaxRfs> col_rts{};
+  std::array<slot_t, kMaxRfs> col_table_slots{};
+  std::array<std::array<uint64_t, kInlineEncNullWords>, kMaxRfs>
+      inline_null_words;
+  std::optional<std::array<std::vector<uint64_t>, kMaxRfs>> overflow_null_words;
+  std::optional<std::array<EncodedColBuffers, kMaxRfs>> rle_bufs;
+  std::array<StageProgram::EncodedRfSpec, kMaxRfs> rf_specs{};
+  std::array<EncodedRfRuntime, kMaxRfs> rf_rts{};
+  std::array<uint64_t, kMaxRfs> rf_rejected{};
+  std::array<size_t, kMaxRfs> rf_orig_idx{};
+  size_t col_count = 0;
+  size_t rf_count = 0;
+  uint64_t fused_rf_mask = 0ULL;
+  const size_t max_rfs = std::min<size_t>(runtime_filters_.size(), 64U);
+  for (size_t rfi = 0; rfi < max_rfs && rf_count < kMaxRfs; ++rfi) {
+    if (skip_block_mask_io != nullptr &&
+        ((*skip_block_mask_io >> rfi) & 1ULL) != 0ULL) {
+      continue;
+    }
+    const auto& rf = runtime_filters_[rfi];
+    const EncodedRfCandidate cand = ClassifyEncodedRf(rf.group.get(), rf.type);
+    if (cand.kind == RK::kNone) continue;
+    if (!rf_block.columns.Contains(rf.table_col)) continue;
+    const LSTableColumnBlock& rcb = rf_block.columns[rf.table_col];
+    if (rcb.is_unsigned || rcb.type != rf.type) continue;
+    size_t col_idx = col_count;
+    for (size_t k = 0; k < col_count; ++k) {
+      if (col_table_slots[k] == rf.table_col) {
+        col_idx = k;
+        break;
+      }
+    }
+    if (col_idx == col_count) {
+      if (col_count >= kMaxRfs) continue;
+      const int64_t* cached_flat =
+          pax_num_scratch != nullptr
+              ? pax_num_scratch->FindCached(rf_block, rf.table_col, rcb)
+              : nullptr;
+      if (cached_flat != nullptr) {
+        const uint64_t* rnull_bm = nullptr;
+        if (rcb.has_null) {
+          if (((take + 63U) / 64U) > kInlineEncNullWords &&
+              !overflow_null_words.has_value()) {
+            overflow_null_words.emplace();
+          }
+          std::vector<uint64_t>* ovf = overflow_null_words.has_value()
+                                           ? &(*overflow_null_words)[col_idx]
+                                           : nullptr;
+          ASSIGN_OR_RETURN(bool, rnok,
+                           PackEncodedColNulls(
+                               rcb, r0, take, inline_null_words[col_idx].data(),
+                               ovf, &rnull_bm));
+          if (!rnok) continue;
+        }
+        col_specs[col_idx] = StageProgram::EncodedReadSpec{
+            .kind = EK::kFlat,
+            .is_f64 = false,
+            .has_nulls = (rnull_bm != nullptr),
+        };
+        col_rts[col_idx] = EncodedColRuntime{
+            .data = cached_flat + r0,
+            .null_bm = rnull_bm,
+            .phys_rows = static_cast<uint32_t>(take),
+        };
+      } else {
+        auto sub = ScanPackedView(rcb, r0, take, pax_cache);
+        if (!sub) continue;
+        const uint32_t roff = r0 - sub->start_row;
+        if (roff >= sub->row_count || sub->row_count - roff < take) continue;
+        // Skip scalar random-access kForBp (especially FastLanes) unpacking
+        // on PAX blocks before packing nulls or RLE buffers; C15a's one-time
+        // SIMD block decode into `pax_num_scratch` + branchless `FilterBatch`
+        // is faster.
+        const bool is_for_bp = sub->runs.empty() && sub->dictionary.empty() &&
+                               sub->bits != 0U &&
+                               !(sub->bits == 64U && !sub->fastlanes &&
+                                 sub->base == 0 && !sub->msb_first);
+        if (is_for_bp && HasValidLSTablePaxBlock(rcb, rf_block.row_count)) {
+          if (skip_block_mask_io != nullptr && pax_cache != nullptr &&
+              !rcb.pax_native_bytes.empty()) {
+            for (const auto& entry : *pax_cache) {
+              if (entry.data == rcb.pax_native_bytes.data() &&
+                  entry.size == rcb.pax_native_bytes.size() &&
+                  entry.all_for_bp) {
+                *skip_block_mask_io |= (uint64_t{1} << rfi);
+                break;
+              }
+            }
+          }
+          continue;
+        }
+        const uint64_t* rnull_bm = nullptr;
+        if (rcb.has_null) {
+          if (((take + 63U) / 64U) > kInlineEncNullWords &&
+              !overflow_null_words.has_value()) {
+            overflow_null_words.emplace();
+          }
+          std::vector<uint64_t>* ovf = overflow_null_words.has_value()
+                                           ? &(*overflow_null_words)[col_idx]
+                                           : nullptr;
+          ASSIGN_OR_RETURN(bool, rnok,
+                           PackEncodedColNulls(
+                               rcb, r0, take, inline_null_words[col_idx].data(),
+                               ovf, &rnull_bm));
+          if (!rnok) continue;
+        }
+        bool reok = false;
+        if (!sub->runs.empty()) {
+          if (!rle_bufs.has_value()) rle_bufs.emplace();
+          col_specs[col_idx] = {};
+          col_specs[col_idx].is_f64 = (rcb.type == ValueType::kDouble);
+          col_specs[col_idx].has_nulls = (rnull_bm != nullptr);
+          col_rts[col_idx] = {};
+          col_rts[col_idx].phys_rows = static_cast<uint32_t>(take);
+          ASSIGN_OR_RETURN(
+              bool, rle_ok,
+              EncodePackedRleView(*sub, roff, take, rnull_bm,
+                                  &(*rle_bufs)[col_idx], &col_specs[col_idx],
+                                  &col_rts[col_idx]));
+          reok = rle_ok;
+        } else {
+          reok = EncodePackedNonRleView(*sub, rcb.type, roff, take, rnull_bm,
+                                        &col_specs[col_idx], &col_rts[col_idx]);
+        }
+        if (!reok) continue;
+      }
+      col_table_slots[col_idx] = rf.table_col;
+      ++col_count;
+    }
+    const RuntimeFilterGroup& grp = *rf.group;
+    rf_specs[rf_count] = StageProgram::EncodedRfSpec{
+        .col_idx = static_cast<uint8_t>(col_idx),
+        .kind = cand.kind,
+        .has_bounds = cand.has_bounds,
+    };
+    rf_rts[rf_count] = EncodedRfRuntime{
+        .words = cand.words,
+        .word_mask = cand.word_mask,
+        .lo = grp.Lo(),
+        .hi = grp.Hi(),
+        .rejected_out = &rf_rejected[rf_count],
+    };
+    rf_orig_idx[rf_count] = rfi;
+    fused_rf_mask |= (uint64_t{1} << rfi);
+    ++rf_count;
+  }
+  if (rf_count == 0U) return false;
+  auto no_check = [](const GuardedStageKernel::FrameGuardSpec&) noexcept {
+    return false;
+  };
+  auto no_build = [](StageInputGuards*, GuardedStageKernel::FrameGuardSpec*,
+                     const GuardedStageKernel::FrameGuardSpec**) noexcept
+      -> const StageInputGuards* { return nullptr; };
+  const auto [rf_jit, rf_below] = ResolveEncodedStage(
+      encoded_rf_cache_, AlwaysTrueRfProgram(),
+      std::span(col_specs).first(col_count), /*is_filter=*/true,
+      /*allow_compile=*/false, /*observe_rows=*/true, /*row_counter=*/nullptr,
+      sel_n, threshold, ctx, /*has_guard_source=*/false, no_check, no_build,
+      std::span(rf_specs).first(rf_count), /*has_active_mask=*/false);
+  (void)rf_below;
+  if (rf_jit == nullptr) return false;
+  RETURN_IF_FAIL(ctx->CheckCancelled());
+  size_t out_n = 0;
+  if (!rf_jit->Run(std::span(col_rts).first(col_count), nullptr, in_sel.data(),
+                   sel_n, out_sel_buf, nullptr, nullptr, &out_n, nullptr,
+                   std::span(rf_rts).first(rf_count)) ||
+      out_n > sel_n) {
+    return false;
+  }
+  RETURN_IF_FAIL(ctx->CheckCancelled());
+  for (size_t j = 0; j < out_n; ++j) {
+    out_sel_buf[j] = in_sel[out_sel_buf[j]];
+  }
+  for (size_t r = 0; r < rf_count; ++r) {
+    if (rf_rejected[r] > 0ULL) {
+      runtime_filters_[rf_orig_idx[r]].group->RecordRejected(rf_rejected[r]);
+    }
+  }
+  if (fused_rf_mask_out != nullptr) *fused_rf_mask_out = fused_rf_mask;
+  encoded_rf_fused_batches_.fetch_add(1, std::memory_order_relaxed);
+  *out_sel_n = out_n;
+  return true;
+}
 
 StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
@@ -8805,47 +9262,20 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     }
     run_level[i] = pred_plan.run_level;
   }
-  constexpr size_t kInlineNullWords = (kDefaultVectorSize + 63U) / 64U;
-  std::array<std::array<uint64_t, kInlineNullWords>, kMaxJitCols>
+  std::array<std::array<uint64_t, kInlineEncNullWords>, kMaxJitCols>
       inline_null_words;
   std::array<std::vector<uint64_t>, kMaxJitCols> overflow_null_words;
-  auto pack_col_nulls = [&](size_t slot, const LSTableColumnBlock& cb,
-                            const uint64_t** out_bm) -> StatusOr<bool> {
-    *out_bm = nullptr;
-    if (!cb.has_null) return true;
-    const size_t null_words = (n + 63U) / 64U;
-    const std::span<const uint8_t> src = cb.Nulls();
-    if (src.size() < r0 + n) return false;
-    uint64_t* dst = nullptr;
-    if (null_words <= kInlineNullWords) {
-      dst = inline_null_words[slot].data();
-    } else {
-      RETURN_IF_FAIL(
-          RunAllocSafe([&] { overflow_null_words[slot].resize(null_words); },
-                       "packed filter null bitmap alloc failed"));
-      dst = overflow_null_words[slot].data();
-    }
-    uint64_t any_null = 0ULL;
-    for (size_t w = 0; w < null_words; ++w) {
-      const size_t base = w * 64U;
-      const size_t len = std::min<size_t>(64U, n - base);
-      uint64_t word = 0ULL;
-      for (size_t b = 0; b < len; ++b) {
-        word |= static_cast<uint64_t>(src[r0 + base + b] != 0U) << b;
-      }
-      dst[w] = word;
-      any_null |= word;
-    }
-    if (any_null != 0ULL) *out_bm = dst;
-    return true;
-  };
   bool nulls_packed = false;
   auto pack_nulls = [&]() -> StatusOr<bool> {
     if (nulls_packed) return true;
     nulls_packed = true;
     for (size_t i = 0; i < columns.size(); ++i) {
+      if (!columns[i]->has_null) continue;
       const uint64_t* bm = nullptr;
-      ASSIGN_OR_RETURN(bool, ok, pack_col_nulls(i, *columns[i], &bm));
+      ASSIGN_OR_RETURN(
+          bool, ok,
+          PackEncodedColNulls(*columns[i], r0, n, inline_null_words[i].data(),
+                              &overflow_null_words[i], &bm));
       if (!ok) return false;
       if (bm != nullptr) {
         inputs[i].nulls = bm;
@@ -8866,176 +9296,28 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
   if (can_try_enc) {
     ASSIGN_OR_RETURN(bool, pok, pack_nulls());
     if (!pok) return false;
-    std::array<std::vector<int64_t>, kMaxJitCols> rle_vals;
-    std::array<std::vector<uint32_t>, kMaxJitCols> rle_ends;
-    std::array<std::vector<uint64_t>, kMaxJitCols> rle_nulls;
-    std::array<bool, kMaxJitCols> rle_has_null{};
+    std::array<EncodedColBuffers, kMaxJitCols> rle_bufs;
     std::array<StageProgram::EncodedReadSpec, kMaxJitCols> col_specs{};
     std::array<EncodedColRuntime, kMaxJitCols> col_rt{};
     using EK = StageProgram::EncodedReadKind;
-    auto encode_col_view = [&](size_t slot, const PaxPackedView& view,
-                               ValueType col_type, uint32_t off,
-                               const uint64_t* null_bm,
-                               StageProgram::EncodedReadSpec* out_spec,
-                               EncodedColRuntime* out_rt) -> StatusOr<bool> {
-      const bool floating = col_type == ValueType::kDouble;
-      StageProgram::EncodedReadSpec rs;
-      rs.is_f64 = floating;
-      rs.has_nulls = null_bm != nullptr;
-      EncodedColRuntime rt;
-      rt.phys_rows = static_cast<uint32_t>(n);
-      if (!view.runs.empty()) {
-        PaxPackedView cursor = view;
-        const uint32_t end_off = off + static_cast<uint32_t>(n);
-        uint32_t pos = 0;
-        bool rok = true;
-        RETURN_IF_FAIL(RunAllocSafe(
-            [&] {
-              rle_vals[slot].clear();
-              rle_ends[slot].clear();
-              rle_vals[slot].reserve(std::min<size_t>(n, 64U));
-              rle_ends[slot].reserve(std::min<size_t>(n, 64U));
-              if (null_bm != nullptr) {
-                rle_nulls[slot].assign((n + 63U) / 64U, 0ULL);
-              }
-            },
-            "packed rle filter alloc failed"));
-        rle_has_null[slot] = false;
-        bool prev_null = false;
-        while (pos < end_off) {
-          int64_t rv = 0;
-          uint32_t rlen = 0;
-          if (!cursor.NextRun(&rv, &rlen) || rlen == 0U ||
-              rlen > cursor.row_count - pos) {
-            rok = false;
-            break;
-          }
-          const uint32_t r_end = pos + rlen;
-          if (r_end > off) {
-            const uint32_t rel_b = std::max(pos, off) - off;
-            const uint32_t rel_e = std::min(r_end, end_off) - off;
-            uint32_t sub_p = rel_b;
-            while (sub_p < rel_e) {
-              uint32_t step = rel_e - sub_p;
-              bool is_null = false;
-              if (null_bm != nullptr) {
-                is_null =
-                    ((null_bm[sub_p >> 6U] >> (sub_p & 63U)) & 1ULL) != 0ULL;
-                step = static_cast<uint32_t>(
-                    CountSameNullBits(null_bm, sub_p, step));
-              }
-              const uint32_t sub_e = sub_p + step;
-              if (!rle_vals[slot].empty() && prev_null == is_null &&
-                  (is_null || rle_vals[slot].back() == rv)) {
-                rle_ends[slot].back() = sub_e;
-              } else {
-                const size_t ri = rle_vals[slot].size();
-                rle_vals[slot].push_back(is_null ? 0 : rv);
-                rle_ends[slot].push_back(sub_e);
-                if (is_null) {
-                  rle_nulls[slot][ri >> 6U] |= uint64_t{1} << (ri & 63U);
-                  rle_has_null[slot] = true;
-                }
-                prev_null = is_null;
-              }
-              sub_p = sub_e;
-            }
-          }
-          pos = r_end;
-        }
-        if (!rok || rle_vals[slot].empty()) return false;
-        rs.kind = EK::kRle;
-        rs.has_nulls = rle_has_null[slot];
-        rt.data = rle_vals[slot].data();
-        rt.aux_ptr = rle_ends[slot].data();
-        rt.null_bm = rle_has_null[slot] ? rle_nulls[slot].data() : nullptr;
-        rt.param1 = rle_vals[slot].size();
-      } else if (!view.dictionary.empty()) {
-        if ((std::endian::native != std::endian::little) || view.msb_first ||
-            (view.bits != 8U && view.bits != 16U && view.bits != 32U) ||
-            (view.dictionary.size() % sizeof(int64_t)) != 0U ||
-            view.dictionary.empty()) {
-          return false;
-        }
-        const uint8_t cb_bytes = view.bits / 8U;
-        const size_t byte_off = static_cast<size_t>(off) * cb_bytes;
-        const size_t need = static_cast<size_t>(n) * cb_bytes;
-        if (view.deltas.size() < byte_off + need) return false;
-        const uint8_t* cptr = view.deltas.data() + byte_off;
-        if ((reinterpret_cast<uintptr_t>(cptr) % cb_bytes) != 0U ||
-            (reinterpret_cast<uintptr_t>(view.dictionary.data()) %
-             alignof(uint64_t)) != 0U) {
-          return false;
-        }
-        rs.kind = EK::kDict;
-        rs.width_spec = cb_bytes;
-        rt.data = cptr;
-        rt.null_bm = null_bm;
-        rt.aux_ptr = view.dictionary.data();
-        rt.param1 = view.dictionary.size() / sizeof(int64_t);
-      } else if (view.bits == 0U) {
-        if (!rs.has_nulls) {
-          rs.kind = EK::kConst;
-          rs.const_is_null = false;
-          rt.param0 = view.base;
-        } else if (!floating) {
-          rs.kind = EK::kForBp;
-          rs.width_spec = 0U;
-          rs.unit_stride = true;
-          rs.zero_first_row = true;
-          rt.null_bm = null_bm;
-          rt.param0 = view.base;
-          rt.param1 = 1ULL;
-        } else {
-          return false;
-        }
-      } else if (floating) {
-        if (view.bits != 64U || view.msb_first ||
-            (std::endian::native != std::endian::little) ||
-            view.deltas.size() < (static_cast<size_t>(off) + n) * 8U) {
-          return false;
-        }
-        const uint8_t* fptr =
-            view.deltas.data() + (static_cast<size_t>(off) * 8U);
-        if ((reinterpret_cast<uintptr_t>(fptr) % alignof(uint64_t)) != 0U) {
-          return false;
-        }
-        rs.kind = EK::kFlat;
-        rt.data = fptr;
-        rt.null_bm = null_bm;
-      } else if (view.bits == 64U && !view.fastlanes && view.base == 0 &&
-                 !view.msb_first &&
-                 (std::endian::native == std::endian::little) &&
-                 view.deltas.size() >= (static_cast<size_t>(off) + n) * 8U &&
-                 (reinterpret_cast<uintptr_t>(view.deltas.data() +
-                                              (static_cast<size_t>(off) * 8U)) %
-                  alignof(uint64_t)) == 0U) {
-        rs.kind = EK::kFlat;
-        rt.data = view.deltas.data() + (static_cast<size_t>(off) * 8U);
-        rt.null_bm = null_bm;
-      } else {
-        if (view.fastlanes && off + n > fastlanes::kTileSize) return false;
-        rs.kind = EK::kForBp;
-        rs.width_spec = view.bits;
-        rs.fastlanes = view.fastlanes;
-        rs.msb_first = view.msb_first;
-        rs.unit_stride = true;
-        rs.zero_first_row = (off == 0U);
-        rt.data = view.deltas.data();
-        rt.null_bm = null_bm;
-        rt.param0 = view.base;
-        rt.param1 = 1ULL;
-        rt.first_row = off;
-      }
-      *out_spec = rs;
-      *out_rt = rt;
-      return true;
-    };
     for (size_t i = 0; i < columns.size() && can_try_enc; ++i) {
-      ASSIGN_OR_RETURN(
-          bool, eok,
-          encode_col_view(i, views[i], columns[i]->type, inputs[i].first_row,
-                          inputs[i].nulls, &col_specs[i], &col_rt[i]));
+      bool eok = false;
+      if (!views[i].runs.empty()) {
+        col_specs[i] = {};
+        col_specs[i].is_f64 = (columns[i]->type == ValueType::kDouble);
+        col_specs[i].has_nulls = (inputs[i].nulls != nullptr);
+        col_rt[i] = {};
+        col_rt[i].phys_rows = static_cast<uint32_t>(n);
+        ASSIGN_OR_RETURN(bool, rle_ok,
+                         EncodePackedRleView(views[i], inputs[i].first_row, n,
+                                             inputs[i].nulls, &rle_bufs[i],
+                                             &col_specs[i], &col_rt[i]));
+        eok = rle_ok;
+      } else {
+        eok = EncodePackedNonRleView(views[i], columns[i]->type,
+                                     inputs[i].first_row, n, inputs[i].nulls,
+                                     &col_specs[i], &col_rt[i]);
+      }
       if (!eok) {
         if (!views[i].runs.empty()) return false;
         can_try_enc = false;
@@ -9193,96 +9475,19 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
           *out_spec = out_spec_buf;
           return out_guards;
         };
-        // C15b: Fuse qualifying single-column INT64/DATE/TIME runtime filters
-        // into the same JitEncodedStage pass (reusing already-encoded predicate
-        // columns without decoding a second time). Un-fused RFs remain cleared
-        // in `fused_rf_mask` so the caller evaluates them unchanged.
-        using RK = StageProgram::EncodedRfKind;
-        size_t enc_col_count = prog.num_inputs;
-        std::array<slot_t, kMaxEnc> enc_table_cols{};
-        for (size_t k = 0; k < prog.num_inputs; ++k) {
-          enc_table_cols[k] = predicate->slots[predicate->input_columns[k]];
-        }
-        size_t next_rf_slot = columns.size();
-        std::array<StageProgram::EncodedRfSpec,
-                   EncodedStageCache::kMaxEncodedRfs>
-            rf_specs{};
-        std::array<EncodedRfRuntime, EncodedStageCache::kMaxEncodedRfs>
-            rf_rts{};
-        std::array<uint64_t, EncodedStageCache::kMaxEncodedRfs> rf_rejected{};
-        std::array<size_t, EncodedStageCache::kMaxEncodedRfs> rf_orig_idx{};
-        size_t rf_count = 0;
-        uint64_t fused_rf_mask = 0ULL;
-        if (rf_block != nullptr && fused_rf_mask_out != nullptr &&
-            !runtime_filters_.empty()) {
-          const size_t max_rfs = std::min<size_t>(runtime_filters_.size(), 64U);
-          for (size_t rfi = 0;
-               rfi < max_rfs && rf_count < EncodedStageCache::kMaxEncodedRfs;
-               ++rfi) {
-            const auto& rf = runtime_filters_[rfi];
-            const EncodedRfCandidate cand =
-                ClassifyEncodedRf(rf.group.get(), rf.type);
-            if (cand.kind == RK::kNone) continue;
-            const RuntimeFilterGroup& grp = *rf.group;
-            const RK rk = cand.kind;
-            const bool has_bounds = cand.has_bounds;
-            const uint64_t* const words = cand.words;
-            const uint64_t word_mask = cand.word_mask;
-            if (!rf_block->columns.Contains(rf.table_col)) continue;
-            const LSTableColumnBlock& rcb = rf_block->columns[rf.table_col];
-            if (rcb.is_unsigned || rcb.type != rf.type) continue;
-            size_t col_idx = enc_col_count;
-            for (size_t k = 0; k < enc_col_count; ++k) {
-              if (enc_table_cols[k] == rf.table_col && !enc_specs[k].is_f64 &&
-                  !enc_specs[k].is_slice && !enc_specs[k].is_unsigned) {
-                col_idx = k;
-                break;
-              }
-            }
-            if (col_idx == enc_col_count) {
-              if (enc_col_count >= kMaxEnc || next_rf_slot >= kMaxJitCols) {
-                continue;
-              }
-              auto sub = ScanPackedView(rcb, r0, n, pax_cache);
-              if (!sub) continue;
-              const uint32_t roff = r0 - sub->start_row;
-              if (roff >= sub->row_count || sub->row_count - roff < n) {
-                continue;
-              }
-              const uint64_t* rnull_bm = nullptr;
-              ASSIGN_OR_RETURN(bool, rnok,
-                               pack_col_nulls(next_rf_slot, rcb, &rnull_bm));
-              if (!rnok) continue;
-              StageProgram::EncodedReadSpec rspec;
-              EncodedColRuntime rrt;
-              ASSIGN_OR_RETURN(bool, reok,
-                               encode_col_view(next_rf_slot, *sub, rcb.type,
-                                               roff, rnull_bm, &rspec, &rrt));
-              if (!reok) continue;
-              enc_specs[col_idx] = rspec;
-              enc_cols[col_idx] = rrt;
-              enc_table_cols[col_idx] = rf.table_col;
-              ++enc_col_count;
-              ++next_rf_slot;
-            }
-            rf_specs[rf_count] = StageProgram::EncodedRfSpec{
-                .col_idx = static_cast<uint8_t>(col_idx),
-                .kind = rk,
-                .has_bounds = has_bounds,
-            };
-            rf_rts[rf_count] = EncodedRfRuntime{
-                .words = words,
-                .word_mask = word_mask,
-                .lo = grp.Lo(),
-                .hi = grp.Hi(),
-                .rejected_out = &rf_rejected[rf_count],
-            };
-            rf_orig_idx[rf_count] = rfi;
-            fused_rf_mask |= (uint64_t{1} << rfi);
-            ++rf_count;
-          }
-        }
-        const bool has_ext = (active_mask != nullptr) || (rf_count > 0U);
+        // C15b: Keep the encoded predicate filter strictly decoupled from
+        // runtime filters so SIMD, guards, C10 RLE refinement, and conjunct
+        // splitting always run unmodified; apply fusible encoded RFs afterward
+        // in a separate inlined pass over the surviving selection vector.
+        const bool has_ext = active_mask != nullptr;
+        const bool has_fusible_rf =
+            rf_block != nullptr && fused_rf_mask_out != nullptr &&
+            !runtime_filters_.empty() &&
+            std::ranges::any_of(
+                runtime_filters_, [](const IntRuntimeFilterEntry& rf) noexcept {
+                  return ClassifyEncodedRf(rf.group.get(), rf.type).kind !=
+                         StageProgram::EncodedRfKind::kNone;
+                });
         // C10: when every predicate column is RLE or non-null const and the
         // common-refinement has < n / 4 intervals, evaluate the encoded JIT
         // stage over one representative row per interval and expand matches.
@@ -9312,15 +9517,15 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
             uint32_t next_pos = static_cast<uint32_t>(n);
             for (size_t i = 0; i < columns.size(); ++i) {
               if (col_specs[i].kind != EK::kRle) continue;
-              while (cur_ri[i] < rle_ends[i].size() &&
-                     rle_ends[i][cur_ri[i]] <= pos) {
+              while (cur_ri[i] < rle_bufs[i].rle_ends.size() &&
+                     rle_bufs[i].rle_ends[cur_ri[i]] <= pos) {
                 ++cur_ri[i];
               }
-              if (cur_ri[i] >= rle_ends[i].size()) {
+              if (cur_ri[i] >= rle_bufs[i].rle_ends.size()) {
                 refine_ok = false;
                 break;
               }
-              next_pos = std::min(next_pos, rle_ends[i][cur_ri[i]]);
+              next_pos = std::min(next_pos, rle_bufs[i].rle_ends[cur_ri[i]]);
             }
             if (!refine_ok) break;
             seg_starts[common_runs] = pos;
@@ -9328,9 +9533,10 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
             for (size_t i = 0; i < columns.size(); ++i) {
               if (col_specs[i].kind != EK::kRle) continue;
               const size_t ri = cur_ri[i];
-              rep_vals[i][common_runs] = rle_vals[i][ri];
-              if (rle_has_null[i] &&
-                  ((rle_nulls[i][ri >> 6U] >> (ri & 63U)) & 1ULL) != 0ULL) {
+              rep_vals[i][common_runs] = rle_bufs[i].rle_vals[ri];
+              if (rle_bufs[i].rle_has_null &&
+                  ((rle_bufs[i].rle_nulls[ri >> 6U] >> (ri & 63U)) & 1ULL) !=
+                      0ULL) {
                 rep_nulls[i][common_runs >> 6U] |= uint64_t{1}
                                                    << (common_runs & 63U);
               }
@@ -9347,10 +9553,10 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
               if (col_specs[ci].kind == EK::kRle) {
                 rep_specs[k].kind = EK::kFlat;
                 rep_specs[k].is_f64 = col_specs[ci].is_f64;
-                rep_specs[k].has_nulls = rle_has_null[ci];
+                rep_specs[k].has_nulls = rle_bufs[ci].rle_has_null;
                 rep_cols[k].data = rep_vals[ci].data();
                 rep_cols[k].null_bm =
-                    rle_has_null[ci] ? rep_nulls[ci].data() : nullptr;
+                    rle_bufs[ci].rle_has_null ? rep_nulls[ci].data() : nullptr;
                 rep_cols[k].phys_rows = static_cast<uint32_t>(common_runs);
               } else {
                 rep_specs[k] = col_specs[ci];
@@ -9408,12 +9614,11 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
                 ? EncodedResolveResult{}
                 : ResolveEncodedStage(
                       predicate->encoded, prog,
-                      std::span(enc_specs).first(enc_col_count),
+                      std::span(enc_specs).first(prog.num_inputs),
                       /*is_filter=*/true, /*allow_compile=*/false,
                       /*observe_rows=*/true, /*row_counter=*/nullptr, n,
                       predicate->threshold, ctx, /*has_guard_source=*/!has_ext,
-                      check_packed_spec, build_packed_guards,
-                      std::span(rf_specs).first(rf_count),
+                      check_packed_spec, build_packed_guards, {},
                       active_mask != nullptr);
         if (enc_jit != nullptr) {
           if (active_mask != nullptr && n > kDefaultVectorSize) {
@@ -9432,30 +9637,62 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
             jit_out = out_sel->data();
           }
           size_t out_n = 0;
-          if (enc_jit->Run(std::span(enc_cols).first(enc_col_count),
+          if (enc_jit->Run(std::span(enc_cols).first(prog.num_inputs),
                            predicate->cold.literals.data(), nullptr, n, jit_out,
-                           nullptr, nullptr, &out_n, active_mask,
-                           std::span(rf_rts).first(rf_count)) &&
+                           nullptr, nullptr, &out_n, active_mask) &&
               out_n <= n) {
             RETURN_IF_FAIL(ctx->CheckCancelled());
-            take = n;
             if (use_staged) {
-              out_sel->assign(staged_sel.data(), staged_sel.data() + out_n);
+              if (has_fusible_rf && out_n > 0U) {
+                alignas(64) std::array<uint32_t, kDefaultVectorSize>
+                    rf_staged_sel;
+                size_t rf_out_n = 0;
+                uint64_t fused_rf_mask = 0ULL;
+                ASSIGN_OR_RETURN(
+                    bool, rf_ok,
+                    TryApplyEncodedRuntimeFilters(
+                        ctx, *rf_block, r0, n,
+                        std::span(staged_sel).first(out_n),
+                        rf_staged_sel.data(), &rf_out_n, pax_cache,
+                        /*pax_num_scratch=*/nullptr, &fused_rf_mask));
+                if (!rf_ok) {
+                  return false;
+                }
+                if (fused_rf_mask_out != nullptr) {
+                  *fused_rf_mask_out = fused_rf_mask;
+                }
+                out_sel->assign(rf_staged_sel.data(),
+                                rf_staged_sel.data() + rf_out_n);
+              } else {
+                out_sel->assign(staged_sel.data(), staged_sel.data() + out_n);
+              }
             } else {
               out_sel->resize(out_n);
-            }
-            for (size_t r = 0; r < rf_count; ++r) {
-              if (rf_rejected[r] > 0ULL) {
-                runtime_filters_[rf_orig_idx[r]].group->RecordRejected(
-                    rf_rejected[r]);
+              if (has_fusible_rf && out_n > 0U) {
+                alignas(64) std::array<uint32_t, kDefaultVectorSize>
+                    rf_staged_sel;
+                size_t rf_out_n = 0;
+                uint64_t fused_rf_mask = 0ULL;
+                ASSIGN_OR_RETURN(
+                    bool, rf_ok,
+                    TryApplyEncodedRuntimeFilters(
+                        ctx, *rf_block, r0, n, *out_sel, rf_staged_sel.data(),
+                        &rf_out_n, pax_cache, /*pax_num_scratch=*/nullptr,
+                        &fused_rf_mask));
+                if (rf_ok) {
+                  if (rf_out_n == 0U) {
+                    out_sel->clear();
+                  } else if (rf_out_n < out_n) {
+                    out_sel->assign(rf_staged_sel.data(),
+                                    rf_staged_sel.data() + rf_out_n);
+                  }
+                  if (fused_rf_mask_out != nullptr) {
+                    *fused_rf_mask_out = fused_rf_mask;
+                  }
+                }
               }
             }
-            if (fused_rf_mask_out != nullptr) {
-              *fused_rf_mask_out = fused_rf_mask;
-            }
-            if (rf_count > 0U) {
-              encoded_rf_fused_batches_.fetch_add(1, std::memory_order_relaxed);
-            }
+            take = n;
             if (active_mask != nullptr) {
               encoded_active_mask_batches_.fetch_add(1,
                                                      std::memory_order_relaxed);
@@ -12051,7 +12288,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
     const size_t bi = w.lstable_block_idx;
     if (w.pax_packed_block_idx != bi ||
         w.pax_packed_store != lstable_store_.get()) {
-      w.pax_packed_cache.clear();
+      w.ResetPaxPackedCache();
       w.pax_packed_block_idx = bi;
       w.pax_packed_store = lstable_store_.get();
     }
@@ -12151,17 +12388,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       }
       if (w.pax_packed_block_idx != bi ||
           w.pax_packed_store != lstable_store_.get()) {
-        w.pax_packed_cache.clear();
+        w.ResetPaxPackedCache();
         w.pax_packed_block_idx = bi;
         w.pax_packed_store = lstable_store_.get();
-      }
-      const bool has_fusible_int_rf = std::ranges::any_of(
-          runtime_filters_, [](const IntRuntimeFilterEntry& rf) noexcept {
-            return ClassifyEncodedRf(rf.group.get(), rf.type).kind !=
-                   StageProgram::EncodedRfKind::kNone;
-          });
-      if (has_fusible_int_rf) {
-        RETURN_IF_FAIL(resolve_rf_cols(bi));
       }
       uint64_t fused_rf_mask = 0ULL;
       ASSIGN_OR_RETURN(
@@ -12169,11 +12398,44 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           TryFilterPackedColumns(ctx, std::span(keys).first(cols.size()),
                                  w.lstable_row_cursor, direct_take,
                                  &w.filter_sel, &w.pax_packed_cache,
-                                 has_fusible_int_rf ? &active_blk(bi) : nullptr,
-                                 /*active_mask=*/nullptr, &fused_rf_mask));
+                                 /*rf_block=*/nullptr, /*active_mask=*/nullptr,
+                                 /*fused_rf_mask_out=*/nullptr));
       if (compressed) {
         w.last_packed_kept = w.filter_sel.size();
         w.last_packed_taken = direct_take;
+      }
+      if (compressed && !w.filter_sel.empty() && !runtime_filters_.empty()) {
+        bool has_fusible_int_rf = false;
+        const size_t max_rfs = std::min<size_t>(runtime_filters_.size(), 64U);
+        for (size_t rfi = 0; rfi < max_rfs; ++rfi) {
+          if (((w.pax_rf_skip_mask >> rfi) & 1ULL) != 0ULL) continue;
+          const auto& rf = runtime_filters_[rfi];
+          if (ClassifyEncodedRf(rf.group.get(), rf.type).kind !=
+              StageProgram::EncodedRfKind::kNone) {
+            has_fusible_int_rf = true;
+            break;
+          }
+        }
+        if (has_fusible_int_rf) {
+          RETURN_IF_FAIL(resolve_rf_cols(bi));
+          alignas(64) std::array<uint32_t, kDefaultVectorSize> rf_staged_sel;
+          size_t rf_out_n = 0;
+          ASSIGN_OR_RETURN(
+              bool, rf_ok,
+              TryApplyEncodedRuntimeFilters(
+                  ctx, active_blk(bi), w.lstable_row_cursor, direct_take,
+                  w.filter_sel, rf_staged_sel.data(), &rf_out_n,
+                  &w.pax_packed_cache, &w.pax_num_scratch, &fused_rf_mask,
+                  &w.pax_rf_skip_mask));
+          if (rf_ok) {
+            if (rf_out_n == 0U) {
+              w.filter_sel.clear();
+            } else if (rf_out_n < w.filter_sel.size()) {
+              w.filter_sel.assign(rf_staged_sel.data(),
+                                  rf_staged_sel.data() + rf_out_n);
+            }
+          }
+        }
       }
       if (compressed && !w.filter_sel.empty() &&
           !composite_runtime_filters_.empty()) {
@@ -12409,10 +12671,30 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
                   TryFilterPackedColumns(
                       ctx, std::span(pre_keys).first(pre_cols.size()),
                       w.lstable_row_cursor, pre_take, &w.filter_sel,
-                      &w.pax_packed_cache,
-                      can_prefilter_rf ? &active_blk(cur_bi) : nullptr,
-                      active_mask.data(), &fused_pre_rf_mask));
+                      &w.pax_packed_cache, /*rf_block=*/nullptr,
+                      active_mask.data(), /*fused_rf_mask_out=*/nullptr));
               used_encoded_mask = ok_mask && pre_take == take;
+              if (used_encoded_mask && can_prefilter_rf &&
+                  !w.filter_sel.empty()) {
+                alignas(64) std::array<uint32_t, kDefaultVectorSize>
+                    rf_staged_sel;
+                size_t rf_out_n = 0;
+                ASSIGN_OR_RETURN(
+                    bool, rf_ok,
+                    TryApplyEncodedRuntimeFilters(
+                        ctx, active_blk(cur_bi), w.lstable_row_cursor, take,
+                        w.filter_sel, rf_staged_sel.data(), &rf_out_n,
+                        &w.pax_packed_cache, &w.pax_num_scratch,
+                        &fused_pre_rf_mask, &w.pax_rf_skip_mask));
+                if (rf_ok) {
+                  if (rf_out_n == 0U) {
+                    w.filter_sel.clear();
+                  } else if (rf_out_n < w.filter_sel.size()) {
+                    w.filter_sel.assign(rf_staged_sel.data(),
+                                        rf_staged_sel.data() + rf_out_n);
+                  }
+                }
+              }
             }
           }
           bool has_rem_pre_rf = false;
