@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -9823,6 +9825,685 @@ TEST(PipelineP3bTest, L27CompositeTupleJoinWindowBoundariesAndMarkMatched) {
                                    {0, 1, 2}, false, probe3, build3, 1024);
   ASSERT_TRUE(got3.tuple_ready);
   EXPECT_EQ(got3.rows, want3);
+}
+
+// R19-3 Grace payload separation helpers: the probe side is keyed on `lk`,
+// the build side on `rk`; the reference is an independent nested loop.
+std::string GraceCanonValue(const Value& v) {
+  if (v.IsNull()) return "N";
+  switch (v.type) {
+    case ValueType::kInt64:
+      return "i" + std::to_string(v.AsInt64());
+    case ValueType::kDouble:
+      return "d" + std::to_string(std::bit_cast<uint64_t>(v.AsDouble()));
+    case ValueType::kVarChar:
+      return "s" + v.AsString();
+    default: {
+      std::ostringstream o;
+      o << "t" << static_cast<int>(v.type) << ":" << v;
+      return o.str();
+    }
+  }
+}
+
+std::string GraceCanonRow(const Row& r) {
+  std::string s;
+  for (size_t i = 0; i < r.Count(); ++i) {
+    s += GraceCanonValue(r[i]);
+    s += '|';
+  }
+  return s;
+}
+
+struct GracePayloadRun {
+  Status status{Status::kSuccess};
+  std::vector<std::string> rows;
+  uint64_t spill_bytes{0};
+  uint64_t side_segments{0};
+  uint64_t side_rows{0};
+  uint64_t side_chunks{0};
+  uint64_t gathered_rows{0};
+  uint64_t chunk_reads{0};
+  uint32_t max_depth{0};
+  size_t grant_used_after{0};
+  uint64_t live_segments_after{0};
+};
+
+struct GracePayloadJoinArgs {
+  const Schema* left_schema{nullptr};
+  const Schema* right_schema{nullptr};
+  const std::vector<Row>* left_rows{nullptr};
+  const std::vector<Row>* right_rows{nullptr};
+  JoinKind kind{JoinKind::kInner};
+  bool build_left{false};
+  bool null_safe{false};
+  size_t grant_bytes{size_t{4} << 20};
+  size_t op_budget{size_t{64} << 10};
+  Expression residual{};
+  uint64_t io_fail_countdown{0};
+  size_t stop_after_tiles{std::numeric_limits<size_t>::max()};
+  std::vector<size_t> output_slots{};
+  size_t parallel_workers{1};
+};
+
+GracePayloadRun RunGracePayloadJoin(const GracePayloadJoinArgs& a) {
+  GracePayloadRun run;
+  const TestKnobsGuard knobs(a.op_budget);
+  OocHashJoinSpec spec;
+  spec.left_schema = *a.left_schema;
+  spec.right_schema = *a.right_schema;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.kind = a.kind;
+  spec.key_null_safe = {a.null_safe};
+  spec.build_left = a.build_left;
+  if (a.residual) {
+    spec.residual_predicate = a.residual;
+    spec.residual_schema = *a.left_schema + *a.right_schema;
+  }
+  auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+  QueryMemoryCoordinator coord;
+  auto grant = coord.AcquireGrant(a.grant_bytes);
+  if (!grant.HasValue()) {
+    run.status = grant.GetStatus();
+    return run;
+  }
+  PipelineContext ctx(nullptr, grant.MoveValue(),
+                      std::max<size_t>(1, a.parallel_workers));
+  auto chunks_of = [](const Schema& sc, const std::vector<Row>& rows) {
+    std::vector<DataChunk> out;
+    for (size_t i = 0; i < rows.size(); i += 512) {
+      DataChunk chunk(sc, 512);
+      for (size_t j = i; j < std::min(rows.size(), i + 512); ++j) {
+        chunk.Append(rows[j]);
+      }
+      out.push_back(std::move(chunk));
+    }
+    return out;
+  };
+  const Schema& bsc = a.build_left ? *a.left_schema : *a.right_schema;
+  const Schema& psc = a.build_left ? *a.right_schema : *a.left_schema;
+  const auto& brows = a.build_left ? *a.left_rows : *a.right_rows;
+  const auto& prows = a.build_left ? *a.right_rows : *a.left_rows;
+  {
+    OocHashBuildSink build(jc, "GraceSideBuild");
+    run.status = build.Init(&ctx, 1);
+    for (const DataChunk& c : chunks_of(bsc, brows)) {
+      if (!run.status.ok()) break;
+      run.status = TestConsumeChunk(build, &ctx, 0, c);
+    }
+    if (run.status.ok()) run.status = build.OnSpillRequested(&ctx);
+    if (run.status.ok()) run.status = build.Finalize(&ctx).GetStatus();
+    if (run.status.ok() && !jc->spilled) run.status = Status::kNotExists;
+    if (run.status.ok()) {
+      auto& budget = ProcessMemoryBudget::Global();
+      budget.SetTestSpillIoFailCountdown(a.io_fail_countdown);
+      const ScopeExit reset_io(
+          [&]() noexcept { budget.SetTestSpillIoFailCountdown(0); });
+      auto probe_src = MakeTestTileSource(chunks_of(psc, prows), "GraceProbe");
+      OocAdaptiveHashProbeSource probe(jc, probe_src, {}, "GraceSideJoin");
+      if (!a.output_slots.empty() &&
+          !probe.BindOutputColumns(
+              a.output_slots,
+              a.left_schema->ColumnCount() + a.right_schema->ColumnCount())) {
+        run.status = Status::kInvalidArgument;
+      }
+      if (run.status.ok() && a.parallel_workers > 1) {
+        run.status = probe.OpenParallel(&ctx, a.parallel_workers);
+        if (run.status.ok() && !probe.HasParallelWorkers()) {
+          run.status = Status::kNotExists;
+        }
+        std::vector<std::vector<std::string>> per(a.parallel_workers);
+        std::vector<Status> worker_status(a.parallel_workers, Status::kSuccess);
+        if (run.status.ok()) {
+          run.status = RunParallelTasks(a.parallel_workers, [&](size_t w) {
+            DataChunk wout;
+            for (;;) {
+              auto more = TestNextChunkParallel(probe, &ctx, w, &wout, 256);
+              if (!more.HasValue()) {
+                worker_status[w] = more.GetStatus();
+                break;
+              }
+              if (!more.Value()) break;
+              for (size_t r = 0; r < wout.Size(); ++r) {
+                per[w].push_back(GraceCanonRow(wout.RowAt(r)));
+              }
+            }
+          });
+        }
+        for (size_t w = 0; w < a.parallel_workers; ++w) {
+          if (run.status.ok() && !worker_status[w].ok()) {
+            run.status = worker_status[w];
+          }
+          run.rows.insert(run.rows.end(), per[w].begin(), per[w].end());
+        }
+      } else if (run.status.ok()) {
+        run.status = probe.Open(&ctx);
+      }
+      DataChunk out;
+      for (size_t tiles = 0; run.status.ok() && a.parallel_workers <= 1 &&
+                             tiles < a.stop_after_tiles;
+           ++tiles) {
+        auto more = TestNextChunk(probe, &ctx, &out, 256);
+        if (!more.HasValue()) {
+          run.status = more.GetStatus();
+          break;
+        }
+        if (!more.Value()) break;
+        for (size_t r = 0; r < out.Size(); ++r) {
+          run.rows.push_back(GraceCanonRow(out.RowAt(r)));
+        }
+      }
+    }
+  }
+  std::ranges::sort(run.rows);
+  const auto& gp = jc->grace_payload;
+  run.spill_bytes = ctx.spill_store.Stats().bytes_written;
+  run.side_segments = gp.side_segments.load();
+  run.side_rows = gp.side_rows.load();
+  run.side_chunks = gp.side_chunks.load();
+  run.gathered_rows = gp.gathered_rows.load();
+  run.chunk_reads = gp.chunk_reads.load();
+  run.max_depth = gp.max_depth.load();
+  jc.reset();
+  run.grant_used_after = ctx.grant.UsedBytes();
+  run.live_segments_after = ctx.spill_store.Stats().live_segments;
+  return run;
+}
+
+// Independent nested-loop reference over (left ++ right) output rows.
+std::vector<std::string> GraceReferenceJoin(
+    JoinKind kind, const std::vector<Row>& left, const std::vector<Row>& right,
+    const std::function<bool(const Row&, const Row&)>& residual,
+    size_t left_width, size_t right_width, bool null_safe = false,
+    const std::vector<size_t>* slots = nullptr) {
+  std::vector<std::string> out;
+  auto canon = [&](const Row& joined) {
+    if (slots == nullptr) return GraceCanonRow(joined);
+    std::vector<Value> vals;
+    for (const size_t c : *slots) vals.push_back(joined[c]);
+    return GraceCanonRow(Row(std::move(vals)));
+  };
+  std::vector<uint8_t> right_hit(right.size(), 0);
+  const Row null_left = Row(std::vector<Value>(left_width));
+  const Row null_right = Row(std::vector<Value>(right_width));
+  std::unordered_map<int64_t, std::vector<size_t>> by_key;
+  std::vector<size_t> null_keys;
+  for (size_t j = 0; j < right.size(); ++j) {
+    if (!right[j][0].IsNull()) {
+      by_key[right[j][0].AsInt64()].push_back(j);
+    } else if (null_safe) {
+      null_keys.push_back(j);
+    }
+  }
+  const std::vector<size_t> none;
+  for (const Row& l : left) {
+    bool hit = false;
+    const auto it = l[0].IsNull() ? by_key.end() : by_key.find(l[0].AsInt64());
+    const std::vector<size_t>& cands =
+        l[0].IsNull() ? null_keys : (it == by_key.end() ? none : it->second);
+    for (const size_t j : cands) {
+      const Row& r = right[j];
+      if (residual && !residual(l, r)) {
+        continue;
+      }
+      hit = true;
+      right_hit[j] = 1;
+      out.push_back(canon(l + r));
+    }
+    if (!hit &&
+        (kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter)) {
+      out.push_back(canon(l + null_right));
+    }
+  }
+  if (kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter) {
+    for (size_t j = 0; j < right.size(); ++j) {
+      if (right_hit[j] == 0) out.push_back(canon(null_left + right[j]));
+    }
+  }
+  std::ranges::sort(out);
+  return out;
+}
+
+struct GracePayloadData {
+  Schema left_schema{
+      "l",
+      {Column("lk", ValueType::kInt64), Column("l_id", ValueType::kInt64),
+       Column("l_txt", ValueType::kVarChar)}};
+  Schema right_schema{
+      "r",
+      {Column("rk", ValueType::kInt64), Column("p_wide", ValueType::kVarChar),
+       Column("p_int", ValueType::kInt64), Column("p_dbl", ValueType::kDouble),
+       Column("p_res", ValueType::kInt64)}};
+  std::vector<Row> left;
+  std::vector<Row> right;
+};
+
+// Build keys 0..keys-1 with 1:N duplicates (every 7th key x3), NULL keys,
+// NULL payloads and unmatched rows on both sides.
+GracePayloadData MakeGracePayloadData(int64_t keys, bool null_wide) {
+  GracePayloadData d;
+  for (int64_t k = 0; k < keys; ++k) {
+    const int64_t copies = (k % 7 == 0) ? 3 : 1;
+    for (int64_t c = 0; c < copies; ++c) {
+      const int64_t id = (k * 4) + c;
+      const bool nul = null_wide && id % 11 == 0;
+      d.right.push_back(
+          Row({Value(k),
+               nul ? Value()
+                   : Value(std::string(96 + static_cast<size_t>(id % 64),
+                                       static_cast<char>('a' + (id % 26))) +
+                           std::to_string(id)),
+               id % 13 == 0 ? Value() : Value(id * 3),
+               id % 17 == 0 ? Value() : Value(static_cast<double>(id) / 8.0),
+               Value(id % 40)}));
+    }
+  }
+  for (int64_t i = 0; i < 64; ++i) {
+    d.right.push_back(
+        Row({i % 2 == 0 ? Value() : Value(keys + 1000 + i),
+             Value(std::string(120, 'u')), Value(i), Value(0.5), Value(i)}));
+  }
+  const int64_t probe_rows = keys + (keys / 2);
+  for (int64_t i = 0; i < probe_rows; ++i) {
+    const int64_t k = (i * 7919) % (keys + (keys / 3));
+    d.left.push_back(Row({i % 29 == 0 ? Value() : Value(k), Value(i),
+                          Value("p" + std::to_string(i))}));
+  }
+  return d;
+}
+
+TEST(PipelineP3bTest, GracePayloadSeparationOuterJoinsParityAndSpillReduction) {
+  const GracePayloadData d = MakeGracePayloadData(6000, /*null_wide=*/true);
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                              JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+    for (const bool build_left : {false, true}) {
+      SCOPED_TRACE(std::string("kind=") +
+                   std::to_string(static_cast<int>(kind)) +
+                   (build_left ? " build_left" : " build_right"));
+      // Wide payload on the build side: swap roles when building left so the
+      // separated side always carries the VARCHAR/INT64/DOUBLE payload.
+      const bool swap = build_left;
+      const Schema& ls = swap ? d.right_schema : d.left_schema;
+      const Schema& rs = swap ? d.left_schema : d.right_schema;
+      const auto& lr = swap ? d.right : d.left;
+      const auto& rr = swap ? d.left : d.right;
+      const JoinKind run_kind = kind;
+
+      const GracePayloadRun got =
+          RunGracePayloadJoin({.left_schema = &ls,
+                               .right_schema = &rs,
+                               .left_rows = &lr,
+                               .right_rows = &rr,
+                               .kind = run_kind,
+                               .build_left = build_left});
+      const auto want = GraceReferenceJoin(run_kind, lr, rr, {},
+                                           ls.ColumnCount(), rs.ColumnCount());
+
+      ASSERT_EQ(got.status, Status::kSuccess);
+      EXPECT_EQ(got.rows, want);
+      EXPECT_GT(got.side_segments, 0U);
+      EXPECT_GT(got.side_rows, 0U);
+      EXPECT_GT(got.gathered_rows, 0U);
+      // Every side chunk is read once: the root payload fits the cache.
+      EXPECT_GT(got.chunk_reads, 0U);
+      EXPECT_LE(got.chunk_reads, got.side_chunks);
+      // Depth-1 narrow partitions still exceed the 64 KiB budget and are
+      // re-partitioned again without re-spilling the payload.
+      EXPECT_GE(got.max_depth, 2U);
+      EXPECT_EQ(got.grant_used_after, 0U);
+      EXPECT_EQ(got.live_segments_after, 0U);
+    }
+  }
+
+  // Same rows, but a residual that is TRUE for every key match touches every
+  // build column, so nothing is deferred and depth >= 1 partitions re-spill
+  // the full payload.
+  const GracePayloadData nn = MakeGracePayloadData(6000, /*null_wide=*/false);
+  using enum BinaryOperation;
+  auto self_eq = [](const char* c) {
+    return BinaryExpressionExp(ColumnValueExp(c), kEquals, ColumnValueExp(c));
+  };
+  Expression all_cols = self_eq("rk");
+  for (const char* c : {"p_wide", "p_int", "p_dbl", "p_res"}) {
+    all_cols = BinaryExpressionExp(all_cols, kOr, self_eq(c));
+  }
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kFullOuter}) {
+    SCOPED_TRACE(std::to_string(static_cast<int>(kind)));
+    const GracePayloadRun separated =
+        RunGracePayloadJoin({.left_schema = &nn.left_schema,
+                             .right_schema = &nn.right_schema,
+                             .left_rows = &nn.left,
+                             .right_rows = &nn.right,
+                             .kind = kind});
+    const GracePayloadRun full_width =
+        RunGracePayloadJoin({.left_schema = &nn.left_schema,
+                             .right_schema = &nn.right_schema,
+                             .left_rows = &nn.left,
+                             .right_rows = &nn.right,
+                             .kind = kind,
+                             .residual = all_cols});
+
+    ASSERT_EQ(separated.status, Status::kSuccess);
+    ASSERT_EQ(full_width.status, Status::kSuccess);
+    EXPECT_EQ(separated.rows, full_width.rows);
+    EXPECT_EQ(separated.rows,
+              GraceReferenceJoin(kind, nn.left, nn.right, {},
+                                 nn.left_schema.ColumnCount(),
+                                 nn.right_schema.ColumnCount()));
+    EXPECT_GT(separated.side_segments, 0U);
+    EXPECT_EQ(full_width.side_segments, 0U);
+    EXPECT_LT(separated.spill_bytes, full_width.spill_bytes);
+  }
+}
+
+TEST(PipelineP3bTest, GracePayloadSeparationGatesOffWhenSideExceedsCache) {
+  // Root buckets far larger than half the grant would make the row-id gather
+  // thrash the side chunk cache, so those keep the full-width recursion.
+  const GracePayloadData d = MakeGracePayloadData(24000, /*null_wide=*/true);
+  const GracePayloadRun got =
+      RunGracePayloadJoin({.left_schema = &d.left_schema,
+                           .right_schema = &d.right_schema,
+                           .left_rows = &d.left,
+                           .right_rows = &d.right,
+                           .kind = JoinKind::kFullOuter,
+                           .grant_bytes = size_t{1} << 20});
+
+  ASSERT_EQ(got.status, Status::kSuccess);
+  EXPECT_EQ(got.rows, GraceReferenceJoin(JoinKind::kFullOuter, d.left, d.right,
+                                         {}, d.left_schema.ColumnCount(),
+                                         d.right_schema.ColumnCount()));
+  EXPECT_EQ(got.side_segments, 0U);
+  EXPECT_EQ(got.chunk_reads, 0U);
+  EXPECT_EQ(got.grant_used_after, 0U);
+  EXPECT_EQ(got.live_segments_after, 0U);
+
+  // When the join output never reads a deferred column (it projects `l_id`,
+  // `l_txt`, `rk`), nothing is gathered and the cache bound does not apply.
+  const std::vector<size_t> slots = {1, 2, 3};
+  const GracePayloadRun dropped =
+      RunGracePayloadJoin({.left_schema = &d.left_schema,
+                           .right_schema = &d.right_schema,
+                           .left_rows = &d.left,
+                           .right_rows = &d.right,
+                           .kind = JoinKind::kFullOuter,
+                           .grant_bytes = size_t{1} << 20,
+                           .output_slots = slots});
+
+  ASSERT_EQ(dropped.status, Status::kSuccess);
+  EXPECT_EQ(dropped.rows,
+            GraceReferenceJoin(JoinKind::kFullOuter, d.left, d.right, {},
+                               d.left_schema.ColumnCount(),
+                               d.right_schema.ColumnCount(),
+                               /*null_safe=*/false, &slots));
+  EXPECT_GT(dropped.side_segments, 0U);
+  EXPECT_EQ(dropped.gathered_rows, 0U);
+  EXPECT_EQ(dropped.chunk_reads, 0U);
+  EXPECT_LT(dropped.spill_bytes, got.spill_bytes);
+  EXPECT_EQ(dropped.grant_used_after, 0U);
+  EXPECT_EQ(dropped.live_segments_after, 0U);
+}
+
+TEST(PipelineP3bTest, GracePayloadResidualColumnStaysInNarrowPartition) {
+  const GracePayloadData d = MakeGracePayloadData(6000, /*null_wide=*/true);
+  using enum BinaryOperation;
+  // `p_res` is evaluated before the payload exists; `p_wide` stays deferred
+  // and is gathered only for rows that pass the residual.
+  const Expression residual = BinaryExpressionExp(
+      ColumnValueExp("p_res"), kGreaterThan, ConstantValueExp(Value(25)));
+  auto ref_residual = [](const Row& l, const Row& r) {
+    (void)l;
+    return !r[4].IsNull() && r[4].AsInt64() > 25;
+  };
+  for (const JoinKind kind :
+       {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kFullOuter}) {
+    SCOPED_TRACE(std::to_string(static_cast<int>(kind)));
+    const GracePayloadRun got =
+        RunGracePayloadJoin({.left_schema = &d.left_schema,
+                             .right_schema = &d.right_schema,
+                             .left_rows = &d.left,
+                             .right_rows = &d.right,
+                             .kind = kind,
+                             .residual = residual});
+    const auto want = GraceReferenceJoin(kind, d.left, d.right, ref_residual,
+                                         d.left_schema.ColumnCount(),
+                                         d.right_schema.ColumnCount());
+    const auto inner = GraceReferenceJoin(
+        JoinKind::kInner, d.left, d.right, ref_residual,
+        d.left_schema.ColumnCount(), d.right_schema.ColumnCount());
+    const auto left_outer = GraceReferenceJoin(
+        JoinKind::kLeftOuter, d.left, d.right, ref_residual,
+        d.left_schema.ColumnCount(), d.right_schema.ColumnCount());
+    // Gathered rows = matched pairs + (FULL only) unmatched build rows.
+    const size_t unmatched_build =
+        kind == JoinKind::kFullOuter ? want.size() - left_outer.size() : 0U;
+
+    ASSERT_EQ(got.status, Status::kSuccess);
+    EXPECT_EQ(got.rows, want);
+    EXPECT_GT(got.side_segments, 0U);
+    EXPECT_GT(unmatched_build + inner.size(), 0U);
+    EXPECT_EQ(got.gathered_rows, inner.size() + unmatched_build);
+    EXPECT_EQ(got.grant_used_after, 0U);
+    EXPECT_EQ(got.live_segments_after, 0U);
+  }
+  // `IS NOT DISTINCT FROM`: NULL build keys match NULL probe keys and still
+  // gather their deferred payload.
+  for (const bool build_left : {false, true}) {
+    SCOPED_TRACE(build_left ? "null_safe build_left" : "null_safe");
+    const GracePayloadRun got =
+        RunGracePayloadJoin({.left_schema = &d.left_schema,
+                             .right_schema = &d.right_schema,
+                             .left_rows = &d.left,
+                             .right_rows = &d.right,
+                             .kind = JoinKind::kFullOuter,
+                             .build_left = build_left,
+                             .null_safe = true,
+                             .residual = residual});
+
+    ASSERT_EQ(got.status, Status::kSuccess);
+    EXPECT_EQ(got.rows,
+              GraceReferenceJoin(JoinKind::kFullOuter, d.left, d.right,
+                                 ref_residual, d.left_schema.ColumnCount(),
+                                 d.right_schema.ColumnCount(),
+                                 /*null_safe=*/true));
+    if (!build_left) EXPECT_GT(got.side_segments, 0U);
+    EXPECT_EQ(got.grant_used_after, 0U);
+    EXPECT_EQ(got.live_segments_after, 0U);
+  }
+}
+
+TEST(PipelineP3bTest, GracePayloadSeparationSkipsKeyOnlyAndExistenceJoins) {
+  const GracePayloadData d = MakeGracePayloadData(6000, /*null_wide=*/true);
+  for (const JoinKind kind : {JoinKind::kSemi, JoinKind::kAnti}) {
+    SCOPED_TRACE(std::to_string(static_cast<int>(kind)));
+    const GracePayloadRun got =
+        RunGracePayloadJoin({.left_schema = &d.left_schema,
+                             .right_schema = &d.right_schema,
+                             .left_rows = &d.left,
+                             .right_rows = &d.right,
+                             .kind = kind});
+    std::vector<std::string> want;
+    for (const Row& l : d.left) {
+      const bool hit =
+          !l[0].IsNull() && std::ranges::any_of(d.right, [&](const Row& r) {
+            return !r[0].IsNull() && r[0].AsInt64() == l[0].AsInt64();
+          });
+      if (hit == (kind == JoinKind::kSemi)) want.push_back(GraceCanonRow(l));
+    }
+    std::ranges::sort(want);
+
+    ASSERT_EQ(got.status, Status::kSuccess);
+    EXPECT_EQ(got.rows, want);
+    EXPECT_EQ(got.side_segments, 0U);
+    EXPECT_EQ(got.gathered_rows, 0U);
+    EXPECT_EQ(got.live_segments_after, 0U);
+  }
+  // Key plus one narrow column: nothing worth separating.
+  const Schema narrow_sc("r", {Column("rk", ValueType::kInt64),
+                               Column("p_int", ValueType::kInt64)});
+  std::vector<Row> narrow;
+  for (const Row& r : d.right) narrow.push_back(Row({r[0], r[2]}));
+  const GracePayloadRun key_only =
+      RunGracePayloadJoin({.left_schema = &d.left_schema,
+                           .right_schema = &narrow_sc,
+                           .left_rows = &d.left,
+                           .right_rows = &narrow,
+                           .kind = JoinKind::kInner,
+                           .grant_bytes = size_t{128} << 10});
+
+  ASSERT_EQ(key_only.status, Status::kSuccess);
+  EXPECT_EQ(key_only.rows,
+            GraceReferenceJoin(JoinKind::kInner, d.left, narrow, {},
+                               d.left_schema.ColumnCount(), 2));
+  EXPECT_EQ(key_only.side_segments, 0U);
+}
+
+TEST(PipelineP3bTest, GracePayloadSingleProjectionAndParallelWorkers) {
+  const GracePayloadData d = MakeGracePayloadData(6000, /*null_wide=*/true);
+  const size_t lw = d.left_schema.ColumnCount();
+  const size_t rw = d.right_schema.ColumnCount();
+  // SINGLE (right-built): unique build keys gather like LEFT; a duplicate
+  // build key still raises the single-row error and cleans up.
+  std::vector<Row> unique_right;
+  std::unordered_set<int64_t> seen;
+  for (const Row& r : d.right) {
+    if (r[0].IsNull() || seen.insert(r[0].AsInt64()).second) {
+      unique_right.push_back(r);
+    }
+  }
+  const GracePayloadRun single =
+      RunGracePayloadJoin({.left_schema = &d.left_schema,
+                           .right_schema = &d.right_schema,
+                           .left_rows = &d.left,
+                           .right_rows = &unique_right,
+                           .kind = JoinKind::kSingle});
+  const GracePayloadRun single_dup =
+      RunGracePayloadJoin({.left_schema = &d.left_schema,
+                           .right_schema = &d.right_schema,
+                           .left_rows = &d.left,
+                           .right_rows = &d.right,
+                           .kind = JoinKind::kSingle});
+
+  ASSERT_EQ(single.status, Status::kSuccess);
+  EXPECT_EQ(single.rows, GraceReferenceJoin(JoinKind::kLeftOuter, d.left,
+                                            unique_right, {}, lw, rw));
+  EXPECT_GT(single.side_segments, 0U);
+  EXPECT_GT(single.gathered_rows, 0U);
+  EXPECT_EQ(single_dup.status, Status::kInvalidArgument);
+  for (const GracePayloadRun* r : {&single, &single_dup}) {
+    EXPECT_EQ(r->grant_used_after, 0U);
+    EXPECT_EQ(r->live_segments_after, 0U);
+  }
+
+  // Reordered and duplicated output slots over both sides.
+  const std::vector<size_t> slots = {4, 0, 4, 6, 1, 3};
+  for (const bool build_left : {false, true}) {
+    SCOPED_TRACE(build_left ? "slots build_left" : "slots");
+    const GracePayloadRun got =
+        RunGracePayloadJoin({.left_schema = &d.left_schema,
+                             .right_schema = &d.right_schema,
+                             .left_rows = &d.left,
+                             .right_rows = &d.right,
+                             .kind = JoinKind::kFullOuter,
+                             .build_left = build_left,
+                             .output_slots = slots});
+
+    ASSERT_EQ(got.status, Status::kSuccess);
+    EXPECT_EQ(got.rows,
+              GraceReferenceJoin(JoinKind::kFullOuter, d.left, d.right, {}, lw,
+                                 rw, /*null_safe=*/false, &slots));
+    if (!build_left) EXPECT_GT(got.gathered_rows, 0U);
+    EXPECT_EQ(got.grant_used_after, 0U);
+    EXPECT_EQ(got.live_segments_after, 0U);
+  }
+
+  // Parallel Grace: each worker owns its root pairs and their side segments.
+  for (const JoinKind kind : {JoinKind::kInner, JoinKind::kRightOuter}) {
+    for (const size_t workers : {size_t{2}, size_t{4}}) {
+      SCOPED_TRACE(std::to_string(static_cast<int>(kind)) +
+                   " workers=" + std::to_string(workers));
+      const GracePayloadRun got =
+          RunGracePayloadJoin({.left_schema = &d.left_schema,
+                               .right_schema = &d.right_schema,
+                               .left_rows = &d.left,
+                               .right_rows = &d.right,
+                               .kind = kind,
+                               .grant_bytes = size_t{8} << 20,
+                               .parallel_workers = workers});
+
+      ASSERT_EQ(got.status, Status::kSuccess);
+      EXPECT_EQ(got.rows,
+                GraceReferenceJoin(kind, d.left, d.right, {}, lw, rw));
+      EXPECT_GT(got.side_segments, 0U);
+      EXPECT_EQ(got.grant_used_after, 0U);
+      EXPECT_EQ(got.live_segments_after, 0U);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, GracePayloadSeparationFaultsAndEarlyStopCleanUp) {
+  const GracePayloadData d = MakeGracePayloadData(6000, /*null_wide=*/true);
+  const auto want = GraceReferenceJoin(JoinKind::kFullOuter, d.left, d.right,
+                                       {}, d.left_schema.ColumnCount(),
+                                       d.right_schema.ColumnCount());
+  size_t failures = 0;
+  size_t successes = 0;
+  for (uint64_t countdown = 1; countdown <= 400; countdown += 3) {
+    SCOPED_TRACE(countdown);
+    const GracePayloadRun got =
+        RunGracePayloadJoin({.left_schema = &d.left_schema,
+                             .right_schema = &d.right_schema,
+                             .left_rows = &d.left,
+                             .right_rows = &d.right,
+                             .kind = JoinKind::kFullOuter,
+                             .io_fail_countdown = countdown});
+
+    if (got.status.ok()) {
+      ++successes;
+      EXPECT_EQ(got.rows, want);
+    } else {
+      ++failures;
+      EXPECT_EQ(got.status, Status::kIOError);
+    }
+    EXPECT_EQ(got.grant_used_after, 0U);
+    EXPECT_EQ(got.live_segments_after, 0U);
+  }
+  EXPECT_GT(failures, 0U);
+
+  const GracePayloadRun stopped =
+      RunGracePayloadJoin({.left_schema = &d.left_schema,
+                           .right_schema = &d.right_schema,
+                           .left_rows = &d.left,
+                           .right_rows = &d.right,
+                           .kind = JoinKind::kInner,
+                           .stop_after_tiles = 3});
+  ASSERT_EQ(stopped.status, Status::kSuccess);
+  EXPECT_GT(stopped.rows.size(), 0U);
+  EXPECT_LT(stopped.rows.size(), want.size());
+  EXPECT_GT(stopped.side_segments, 0U);
+  EXPECT_EQ(stopped.grant_used_after, 0U);
+  EXPECT_EQ(stopped.live_segments_after, 0U);
+
+  const GracePayloadRun starved =
+      RunGracePayloadJoin({.left_schema = &d.left_schema,
+                           .right_schema = &d.right_schema,
+                           .left_rows = &d.left,
+                           .right_rows = &d.right,
+                           .kind = JoinKind::kRightOuter,
+                           .grant_bytes = size_t{48} << 10});
+  if (starved.status.ok()) {
+    EXPECT_EQ(starved.rows,
+              GraceReferenceJoin(JoinKind::kRightOuter, d.left, d.right, {},
+                                 d.left_schema.ColumnCount(),
+                                 d.right_schema.ColumnCount()));
+  } else {
+    EXPECT_TRUE(starved.status == Status::kMemoryLimitExceeded ||
+                starved.status == Status::kTooBigData ||
+                starved.status == Status::kNotExists)
+        << starved.status;
+  }
+  EXPECT_EQ(starved.grant_used_after, 0U);
+  EXPECT_EQ(starved.live_segments_after, 0U);
 }
 
 }  // namespace

@@ -30,6 +30,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
+#include "common/string_util.hpp"
 #include "executor/detail/batch_expression.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
@@ -154,6 +155,8 @@ constexpr size_t kGraceWriteBatchBytes = 128ULL << 10;
 constexpr uint32_t kGraceTileStageMaxRows = 4096;
 constexpr size_t kGraceTileStageMaxChunks = 128;
 constexpr uint32_t kMaxGraceDepth = 8;
+// R19-3: root row ids must never alias the `kNullRowIndex` pad sentinel.
+constexpr uint64_t kMaxGraceSideRows = uint64_t{kNullRowIndex} - 1U;
 constexpr char kJoinNegativeIntTag = '\x7f';
 constexpr size_t kSmallBuildThreshold = 64;
 constexpr const char* kErrNoCtx =
@@ -9164,6 +9167,17 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
           << "\n";
     }
   }
+  if (const auto& gp = jc.grace_payload;
+      full_details && gp.side_segments.load(std::memory_order_relaxed) > 0) {
+    out << cpad << "GracePayloadSide root_buckets="
+        << gp.side_segments.load(std::memory_order_relaxed)
+        << " rows=" << gp.side_rows.load(std::memory_order_relaxed)
+        << " chunks=" << gp.side_chunks.load(std::memory_order_relaxed)
+        << " chunk_reads=" << gp.chunk_reads.load(std::memory_order_relaxed)
+        << " gathered_rows=" << gp.gathered_rows.load(std::memory_order_relaxed)
+        << " max_depth=" << gp.max_depth.load(std::memory_order_relaxed)
+        << "\n";
+  }
 }
 
 }  // namespace
@@ -14246,6 +14260,413 @@ void OocTransferFilterBuildSink::DumpExplain(std::ostream& out,
   out << "\n";
 }
 
+struct OocAdaptiveHashProbeSource::GraceSidePayload {
+  struct Chunk {
+    uint64_t offset{0};
+    uint64_t first_row{0};
+    uint32_t seg{0};
+    uint32_t rows{0};
+    uint32_t frames{0};
+    size_t est_bytes{0};
+  };
+  // Consecutive spill frames are grouped into one cached chunk.
+  static constexpr uint32_t kChunkMaxRows = kDefaultVectorSize;
+  static constexpr size_t kChunkMaxBytes = size_t{64} << 10;
+  GraceSidePayload() = default;
+  GraceSidePayload(const GraceSidePayload&) = delete;
+  GraceSidePayload& operator=(const GraceSidePayload&) = delete;
+  GraceSidePayload(GraceSidePayload&&) = delete;
+  GraceSidePayload& operator=(GraceSidePayload&&) = delete;
+  ~GraceSidePayload() {
+    DropCache();
+    DropSegmentsIfAlive(store, alive, segs);
+    FreeContainer(chunks);
+    FreeContainer(cache_slot);
+    FreeContainer(cache);
+    ResetCache(charge);
+  }
+  SpillStore* store{nullptr};
+  SpillStore::LifetimeTokenHandle alive;
+  // Root bucket segments (full build width), adopted once the depth-1
+  // re-partition succeeded; they are the payload side segment.
+  std::vector<SpillSegmentId> segs;
+  std::vector<Chunk> chunks;
+  // Per build column: 1 = deferred payload (NULL in narrow partitions).
+  std::vector<uint8_t> is_payload;
+  // Deferred payload columns the join output actually reads.
+  std::vector<size_t> gather_cols;
+  uint64_t rows{0};
+  size_t charged_bytes{0};
+  // Bills the chunk index and the decoded-chunk cache below.
+  std::optional<BatchCache> charge;
+
+  // Decoded side chunks shared by every descendant leaf of this root bucket
+  // (LRU, bounded by `cache_cap` and the grant). A sealed pair and all of
+  // its descendants have one logical owner (`GraceWork`), so only one cursor
+  // touches the cache at a time.
+  struct CachedChunk {
+    explicit CachedChunk(size_t slab)
+        : arena(nullptr, TileArenaBilling::kExternallyAccounted, slab) {}
+    TileArena arena;
+    TileView tile;
+    size_t chunk_idx{0};
+    size_t bytes{0};
+    uint64_t tick{0};
+  };
+  std::vector<std::unique_ptr<CachedChunk>> cache;
+  std::vector<uint32_t> cache_slot;  // chunk index -> cache position + 1
+  std::unique_ptr<SpillSegmentReader> reader;
+  std::string codec_scratch;
+  size_t reader_seg{std::numeric_limits<size_t>::max()}, reader_bytes{0},
+      io_buf_bytes{16384}, cached_bytes{0}, cache_cap{0};
+  uint64_t tick{0};
+
+  void Evict(size_t i) noexcept {
+    CachedChunk& e = *cache[i];
+    cache_slot[e.chunk_idx] = 0;
+    e.tile.Reset();
+    e.arena.ReleaseAll();
+    cached_bytes -= std::min(cached_bytes, e.bytes);
+    if (charge) charge->Release(e.bytes);
+    if (i + 1 != cache.size()) {
+      cache[i] = std::move(cache.back());
+      cache_slot[cache[i]->chunk_idx] = static_cast<uint32_t>(i + 1);
+    }
+    cache.pop_back();
+  }
+
+  bool EvictLru() noexcept {
+    if (cache.empty()) return false;
+    size_t lru = 0;
+    for (size_t i = 1; i < cache.size(); ++i) {
+      if (cache[i]->tick < cache[lru]->tick) lru = i;
+    }
+    Evict(lru);
+    return true;
+  }
+
+  // Cache contents are re-readable: drop them under grant pressure.
+  void DropCache() noexcept {
+    while (!cache.empty()) Evict(cache.size() - 1);
+    reader.reset();
+    reader_seg = std::numeric_limits<size_t>::max();
+    if (charge && reader_bytes > 0) charge->Release(reader_bytes);
+    reader_bytes = 0;
+    FreeContainer(codec_scratch);
+    FlushUnusedCache(CachePtr(charge));
+  }
+
+  [[nodiscard]] bool ReserveCache(size_t bytes) noexcept {
+    while (charge && !charge->Reserve(bytes)) {
+      if (!EvictLru()) return false;
+    }
+    return true;
+  }
+
+  // Returns decoded chunk `ci`, reading it from `SpillStore` on a miss.
+  StatusOr<const TileView*> ChunkTile(size_t ci,
+                                      JoinCtx::GracePayloadStats* stats) {
+    if (ci >= chunks.size() || chunks[ci].seg >= segs.size()) {
+      return StatusError(Sc::kCorrupt, "Grace payload chunk out of range");
+    }
+    if (cache_slot.size() != chunks.size()) {
+      const size_t bytes = chunks.size() * sizeof(uint32_t);
+      if (!ReserveCache(bytes)) {
+        return StatusError(Sc::kMemoryLimitExceeded,
+                           "Grace payload cache index grant exhausted");
+      }
+      charged_bytes += bytes;
+      RETURN_IF_FAIL(
+          RunAllocSafe([&]() { cache_slot.assign(chunks.size(), 0); },
+                       "Grace payload cache index alloc failed"));
+    }
+    if (cache_slot[ci] != 0) {
+      CachedChunk& hit = *cache[cache_slot[ci] - 1];
+      hit.tick = ++tick;
+      return &hit.tile;
+    }
+    const Chunk& ch = chunks[ci];
+    while (!cache.empty() && cached_bytes + ch.est_bytes > cache_cap) {
+      EvictLru();
+    }
+    if (!reader || reader_seg != ch.seg) {
+      reader.reset();
+      reader_seg = std::numeric_limits<size_t>::max();
+      if (reader_bytes == 0) {
+        if (!ReserveCache(io_buf_bytes)) {
+          return StatusError(Sc::kMemoryLimitExceeded,
+                             "Grace payload reader grant exhausted");
+        }
+        reader_bytes = io_buf_bytes;
+      }
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            reader = std::make_unique<SpillSegmentReader>(store, segs[ch.seg],
+                                                          io_buf_bytes);
+          },
+          "Grace payload reader alloc failed"));
+      reader_seg = ch.seg;
+    }
+    if (!ReserveCache(ch.est_bytes)) {
+      return StatusError(Sc::kMemoryLimitExceeded,
+                         "Grace payload chunk grant exhausted");
+    }
+    size_t held = ch.est_bytes;
+    ScopeExit release_held([&]() noexcept {
+      if (charge) charge->Release(held);
+    });
+    std::unique_ptr<CachedChunk> e;
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() {
+          ReserveGeometric(cache, 1);
+          // One slab sized to the decoded frames avoids growth slack.
+          e = std::make_unique<CachedChunk>(std::clamp<size_t>(
+              ch.est_bytes, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes));
+        },
+        "Grace payload chunk cache alloc failed"));
+    RETURN_IF_FAIL(reader->Seek(ch.offset));
+    {
+      // Decode frame by frame through a transient wire arena and keep only
+      // the gathered payload columns in one dense tile owned by the entry.
+      TileArena frame_arena = MakePipelineWireArena();
+      TileView frame;
+      TileBuilder tb;
+      ScopeExit abort_tb([&]() noexcept { tb.Abort(); });
+      std::array<uint32_t, kDefaultVectorSize> identity{};
+      std::iota(identity.begin(), identity.end(), uint32_t{0});
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            tb.ResetUntyped(e->arena, gather_cols.size(), ch.rows,
+                            /*keep_positions=*/false, /*exact_capacity=*/true);
+          },
+          "Grace payload chunk builder init failed"));
+      // Empty frames are never indexed (see `partition_side`): skip them.
+      for (uint32_t f = 0; f < ch.frames;) {
+        ResetWireTile(nullptr, frame_arena, frame);
+        ASSIGN_OR_RETURN(
+            bool, has,
+            ReadTile(reader.get(), frame_arena, &frame, &codec_scratch));
+        if (has && frame.Size() == 0) {
+          continue;
+        }
+        if (!has || frame.Size() > kDefaultVectorSize ||
+            tb.Size() + frame.Size() > ch.rows) {
+          return StatusError(Sc::kCorrupt, "Grace payload chunk mismatch");
+        }
+        ++f;
+        RETURN_IF_FAIL(tb.AppendGather(
+            frame, std::span<const uint32_t>(identity.data(), frame.Size()),
+            std::span<const size_t>(gather_cols), /*copy_strings=*/true));
+      }
+      ResetWireTile(nullptr, frame_arena, frame, /*release=*/true);
+      if (tb.Size() != ch.rows) {
+        return StatusError(Sc::kCorrupt, "Grace payload chunk mismatch");
+      }
+      RETURN_IF_FAIL(tb.Finish(&e->tile));
+      abort_tb.Release();
+    }
+    const size_t actual = e->arena.CapacityBytes();
+    if (actual > held) {
+      if (!ReserveCache(actual - held)) {
+        return StatusError(Sc::kMemoryLimitExceeded,
+                           "Grace payload chunk grant exhausted");
+      }
+      held = actual;
+    } else if (actual < held && charge) {
+      charge->Release(held - actual);
+      held = actual;
+    }
+    e->chunk_idx = ci;
+    e->bytes = held;
+    e->tick = ++tick;
+    cached_bytes += held;
+    release_held.Release();
+    cache.push_back(std::move(e));
+    cache_slot[ci] = static_cast<uint32_t>(cache.size());
+    if (stats != nullptr) {
+      stats->chunk_reads.fetch_add(1, std::memory_order_relaxed);
+    }
+    return &cache.back()->tile;
+  }
+
+  Status AddChunk(uint64_t offset, uint32_t seg, uint32_t n, size_t est) {
+    if (rows + n > kMaxGraceSideRows) {
+      return StatusError(Sc::kTooBigData, "Grace payload bucket too large");
+    }
+    if (!chunks.empty()) {
+      Chunk& last = chunks.back();
+      if (last.seg == seg && last.rows <= kChunkMaxRows &&
+          n <= kChunkMaxRows - last.rows && last.est_bytes <= kChunkMaxBytes &&
+          est <= kChunkMaxBytes - last.est_bytes) {
+        last.rows += n;
+        ++last.frames;
+        last.est_bytes += est;
+        rows += n;
+        return Status::kSuccess;
+      }
+    }
+    if (chunks.size() == chunks.capacity()) {
+      const size_t cap = std::max<size_t>(16, chunks.capacity() * 2);
+      const size_t add = (cap - chunks.capacity()) * sizeof(Chunk);
+      if (charge && !charge->Reserve(add)) {
+        return StatusError(Sc::kMemoryLimitExceeded,
+                           "Grace payload chunk index grant exhausted");
+      }
+      charged_bytes += add;
+      RETURN_IF_FAIL(RunAllocSafe([&]() { chunks.reserve(cap); },
+                                  "Grace payload chunk index alloc failed"));
+    }
+    chunks.push_back(Chunk{.offset = offset,
+                           .first_row = rows,
+                           .seg = seg,
+                           .rows = n,
+                           .frames = 1,
+                           .est_bytes = est});
+    rows += n;
+    return Status::kSuccess;
+  }
+};
+
+namespace {
+
+// Lambda bodies do not report the columns they capture.
+bool HasOpaqueLambda(const Expression& e) {  // NOLINT(misc-no-recursion)
+  return e && (e->Type() == TypeTag::kLambdaExp ||
+               std::ranges::any_of(ExpressionChildren(e), [](const auto& kid) {
+                 return HasOpaqueLambda(kid);
+               }));
+}
+
+// R19-3 gate: separates `emit_set \ (keys u residual build cols)` only for
+// pair-emitting kinds when the deferred columns are wide (any variable-width
+// column or >= 2 columns); key-only / SEMI / ANTI / MARK joins never pay.
+bool PlanGraceSidePayload(const JoinCtx& jc, std::vector<uint8_t>* is_payload,
+                          std::vector<size_t>* gather) {
+  const Spec& s = jc.spec;
+  const bool pair_kind =
+      s.kind == JoinKind::kInner || s.kind == JoinKind::kLeftOuter ||
+      s.kind == JoinKind::kRightOuter || s.kind == JoinKind::kFullOuter ||
+      (s.kind == JoinKind::kSingle && !s.build_left);
+  if (!pair_kind || !s.safe_key_guards.empty() || s.repeat.has_value()) {
+    return false;
+  }
+  const Schema& bs = BuildSchema(s);
+  const size_t w = bs.ColumnCount();
+  if (w == 0) {
+    return false;
+  }
+  std::vector<uint8_t> mask(w, 1);
+  for (const slot_t c : BuildCols(s)) {
+    if (c < w) mask[c] = 0;
+  }
+  if (s.residual_predicate) {
+    const size_t lw = s.left_schema.ColumnCount();
+    const size_t tw = lw + s.right_schema.ColumnCount();
+    if (s.residual_schema.ColumnCount() != tw ||
+        relational_detail::ContainsQuery(s.residual_predicate) ||
+        HasOpaqueLambda(s.residual_predicate)) {
+      return false;
+    }
+    const size_t off = s.build_left ? 0 : lw;
+    for (const ColumnName& name : s.residual_predicate->TouchedColumns()) {
+      bool resolved = false;
+      for (size_t i = 0; i < tw; ++i) {
+        if (!IdentifierEquals(s.residual_schema.GetColumn(i).Name().name,
+                              name.name)) {
+          continue;
+        }
+        resolved = true;
+        if (i >= off && i < off + w) mask[i - off] = 0;
+      }
+      if (!resolved) {
+        return false;
+      }
+    }
+  }
+  size_t payload = 0;
+  bool wide = false;
+  for (size_t c = 0; c < w; ++c) {
+    if (mask[c] == 0) continue;
+    ++payload;
+    const Column& col = bs.GetColumn(c);
+    const Vt t = col.Type();
+    wide = wide || col.IsVector() || t == Vt::kVarChar || t == Vt::kBytes ||
+           t == Vt::kArray || t == Vt::kStruct;
+  }
+  if (payload == 0 || (!wide && payload < 2)) {
+    return false;
+  }
+  gather->clear();
+  if (jc.output_layout.slots.empty()) {
+    for (size_t c = 0; c < w; ++c) {
+      if (mask[c] != 0) gather->push_back(c);
+    }
+  } else {
+    for (const size_t c : jc.output_layout.build) {
+      if (c < w && mask[c] != 0 &&
+          std::ranges::find(*gather, c) == gather->end()) {
+        gather->push_back(c);
+      }
+    }
+    std::ranges::sort(*gather);
+  }
+  *is_payload = std::move(mask);
+  return true;
+}
+
+// Narrow depth-1 build tile: payload columns become constant NULLs and the
+// root row id (`first_row + r`) is appended as a trailing INT64 column.
+Status BuildGraceNarrowTile(const TileView& src, const Schema& bschema,
+                            const std::vector<uint8_t>& is_payload,
+                            uint64_t first_row, TileArena& arena,
+                            TileView* out) {
+  TileView base = src;
+  if (base.HasSelection()) {
+    TileView compacted;
+    RETURN_IF_FAIL(base.CompactInto(arena, &compacted, /*copy_strings=*/true,
+                                    /*preserve_dict=*/true));
+    base = std::move(compacted);
+  }
+  const uint32_t n = base.Size();
+  const size_t w = bschema.ColumnCount();
+  if (base.ColumnCount() != w || is_payload.size() != w) {
+    return StatusError(Sc::kCorrupt, "Grace payload build tile width");
+  }
+  ASSIGN_OR_RETURN(TileColumnWriter, rid_w,
+                   TileColumnWriter::BeginFlat(
+                       arena, Vt::kInt64, PhysType{.kind = PhysTypeKind::kI64},
+                       n, /*may_have_nulls=*/false));
+  auto* rid = static_cast<int64_t*>(rid_w.Data());
+  for (uint32_t r = 0; r < n; ++r) {
+    rid[r] = static_cast<int64_t>(first_row + r);
+  }
+  ASSIGN_OR_RETURN(TileColumnView, rid_col, rid_w.Commit(n));
+  return RunAllocSafe(
+      [&]() -> Status {
+        std::vector<TileColumnView> cols;
+        cols.reserve(w + 1);
+        for (size_t c = 0; c < w; ++c) {
+          if (is_payload[c] == 0) {
+            cols.push_back(base.Col(c));
+            continue;
+          }
+          ASSIGN_OR_RETURN(TileColumnView, nv,
+                           MakeSchemaConstNull(bschema.GetColumn(c), n, arena));
+          cols.push_back(nv);
+        }
+        cols.push_back(rid_col);
+        TileView narrow;
+        narrow.SetColumns(n, std::move(cols));
+        narrow.SetPositions(base.Positions());
+        for (const BufferPin& pin : base.Pins()) narrow.AddPin(pin);
+        *out = std::move(narrow);
+        return Status::kSuccess;
+      },
+      "Grace payload narrow tile alloc failed");
+}
+
+}  // namespace
+
 struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   enum class ProbeRead : uint8_t { kReady, kYield, kEof };
 
@@ -14287,6 +14708,16 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       emitting_unmatched_probe_pass{false}, finished{false};
 
   ooc::PartitionState slice;
+
+  // R19-3 payload side segment state (all null/empty for full-width pairs).
+  std::shared_ptr<GraceSidePayload> side;
+  JoinCtx::GracePayloadStats* side_stats{nullptr};
+  const QueryMemoryGrant* query_grant{nullptr};
+  std::optional<BatchCache> side_grant;
+  std::vector<uint32_t> slice_row_ids, emit_ids, side_local, side_perm;
+  std::vector<uint64_t> side_order;
+  size_t side_scratch_bytes{0};
+
   [[nodiscard]] MarkBuildFacts Facts() const noexcept {
     return {.build_total_rows = build_total_rows,
             .build_has_null_key = build_has_null_key,
@@ -14305,6 +14736,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   void ClearSlice() noexcept {
     ReleaseRows(slice_build_rows, slice_build_positions);
     FreeContainer(slice_build_matched);
+    FreeContainer(slice_row_ids);
     slice_index = PipelineJoinHashIndex();
     ReleaseCache(grant_cache);
     if (slice_active) {
@@ -14316,12 +14748,186 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
   }
 
   ~GracePartitionCursor() {
+    ReleaseSide();
     probe_reader.reset();
     build_slice_reader.reset();
     ClearSlice();
     DropSegmentsIfAlive(spill_store, spill_store_alive, build_segs);
     build_segs.clear();
     SpillStore::DropSegmentIfAlive(spill_store, spill_store_alive, probe_seg);
+  }
+
+  // R19-3: depth >= 1 partitions of a separated root bucket carry the root
+  // row id as one trailing INT64 column after the build schema.
+  Status StripGraceRowId(Row* row, uint32_t* rid) const {
+    const size_t width = BuildSchema(*spec).ColumnCount();
+    if (row->Count() != width + 1 || row->values_.back().IsNull() ||
+        row->values_.back().type != ValueType::kInt64) {
+      return StatusError(Sc::kCorrupt, "Grace payload row id missing");
+    }
+    const int64_t v = row->values_.back().value.int_value;
+    if (v < 0 || static_cast<uint64_t>(v) >= side->rows) {
+      return StatusError(Sc::kCorrupt, "Grace payload row id out of range");
+    }
+    *rid = static_cast<uint32_t>(v);
+    row->values_.pop_back();
+    return Status::kSuccess;
+  }
+
+  // Pre-sizes (and bills) the per-output-tile id/gather scratch so the
+  // emitters below never reallocate mid-tile.
+  Status EnsureSideScratch(size_t rows) {
+    if (emit_ids.capacity() >= rows && side_local.capacity() >= rows &&
+        side_perm.capacity() >= rows && side_order.capacity() >= rows) {
+      return Status::kSuccess;
+    }
+    const size_t need = rows * (3 * sizeof(uint32_t) + sizeof(uint64_t));
+    if (need > side_scratch_bytes) {
+      if (side_grant && !side_grant->Reserve(need - side_scratch_bytes)) {
+        return StatusError(Sc::kMemoryLimitExceeded,
+                           "Grace payload gather scratch grant exhausted");
+      }
+      side_scratch_bytes = need;
+    }
+    return RunAllocSafe(
+        [&]() {
+          emit_ids.reserve(rows);
+          side_local.reserve(rows);
+          side_perm.reserve(rows);
+          side_order.reserve(rows);
+        },
+        "Grace payload gather scratch alloc failed", Sc::kMemoryLimitExceeded,
+        "Grace payload gather scratch too large");
+  }
+
+  // Maps slice indices pushed by the emitters to root bucket row ids.
+  Status TranslateSideIds(size_t from) {
+    if (side == nullptr) {
+      return Status::kSuccess;
+    }
+    for (size_t i = from; i < emit_ids.size(); ++i) {
+      uint32_t& id = emit_ids[i];
+      if (id == kNullRowIndex) {
+        continue;
+      }
+      if (id >= slice_row_ids.size()) {
+        return StatusError(Sc::kCorrupt, "Grace payload slice id mismatch");
+      }
+      id = slice_row_ids[id];
+    }
+    return Status::kSuccess;
+  }
+
+  void ReleaseSide() noexcept {
+    FreeContainer(emit_ids);
+    FreeContainer(side_local);
+    FreeContainer(side_perm);
+    FreeContainer(side_order);
+    side_scratch_bytes = 0;
+    side_grant.reset();
+  }
+
+  // Fills the deferred build payload columns of a finished output tile from
+  // the root side segment: ids are sorted so each needed chunk is visited
+  // once per tile, pads (`kNullRowIndex`) stay NULL.
+  Status RehydrateSidePayload(TileArena& arena, TileView* tile) {
+    const uint32_t n = tile->Size();
+    if (emit_ids.size() != n) {
+      return StatusError(Sc::kCorrupt, "Grace payload id count mismatch");
+    }
+    const std::vector<size_t>& gather = side->gather_cols;
+    if (gather.empty() || n == 0) {
+      return Status::kSuccess;
+    }
+    const size_t lw = spec->left_schema.ColumnCount();
+    const size_t base = spec->build_left ? 0 : lw;
+    if (tile->ColumnCount() != lw + spec->right_schema.ColumnCount() ||
+        tile->HasSelection()) {
+      return StatusError(Sc::kCorrupt, "Grace payload output shape");
+    }
+    if (query_grant != nullptr && query_grant->SpillRequested()) {
+      side->DropCache();
+    }
+    RETURN_IF_FAIL(EnsureSideScratch(n));
+    side_order.clear();
+    side_perm.assign(n, kNullRowIndex);
+    for (uint32_t i = 0; i < n; ++i) {
+      if (emit_ids[i] != kNullRowIndex) {
+        side_order.push_back((uint64_t{emit_ids[i]} << 32U) | i);
+      }
+    }
+    if (side_order.empty()) {
+      return Status::kSuccess;
+    }
+    std::ranges::sort(side_order);
+    const auto& chunks = side->chunks;
+    const auto m = static_cast<uint32_t>(side_order.size());
+    TileBuilder tb;
+    ScopeExit abort_tb([&]() noexcept { tb.Abort(); });
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() {
+          tb.ResetUntyped(arena, gather.size(), m, /*keep_positions=*/false,
+                          /*exact_capacity=*/true);
+        },
+        "Grace payload gather init failed"));
+    uint32_t gi = 0;
+    size_t ci = 0;
+    for (uint32_t i = 0; i < m;) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      const uint64_t rid = side_order[i] >> 32U;
+      ci = static_cast<size_t>(
+          std::upper_bound(chunks.begin() + static_cast<std::ptrdiff_t>(ci),
+                           chunks.end(), rid,
+                           [](uint64_t r, const GraceSidePayload::Chunk& c) {
+                             return r < c.first_row;
+                           }) -
+          chunks.begin());
+      if (ci == 0 || rid >= chunks[ci - 1].first_row + chunks[ci - 1].rows) {
+        return StatusError(Sc::kCorrupt, "Grace payload row id unindexed");
+      }
+      --ci;
+      const uint64_t first = chunks[ci].first_row;
+      const uint64_t end = first + chunks[ci].rows;
+      side_local.clear();
+      for (; i < m && (side_order[i] >> 32U) < end; ++i) {
+        side_local.push_back(
+            static_cast<uint32_t>((side_order[i] >> 32U) - first));
+        side_perm[static_cast<uint32_t>(side_order[i])] = gi++;
+      }
+      ASSIGN_OR_RETURN(const TileView*, ct, side->ChunkTile(ci, side_stats));
+      RETURN_IF_FAIL(tb.AppendGather(*ct, side_local, std::nullopt,
+                                     /*copy_strings=*/true));
+    }
+    TileView g;
+    RETURN_IF_FAIL(tb.Finish(&g));
+    abort_tb.Release();
+    TileView res;
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          std::vector<TileColumnView> cols(tile->Columns().begin(),
+                                           tile->Columns().end());
+          for (size_t j = 0; j < gather.size(); ++j) {
+            // An all-NULL gather keeps the typed constant NULL column.
+            if (g.Col(j).phys_type.kind == PhysTypeKind::kNull) continue;
+            ASSIGN_OR_RETURN(
+                TileColumnView, col,
+                TileView::FlattenColumn(g.Col(j), side_perm.data(), n, arena,
+                                        /*copy_strings=*/false));
+            cols[base + gather[j]] = col;
+          }
+          res.SetColumns(n, std::move(cols));
+          res.SetPositions(tile->Positions());
+          for (const BufferPin& pin : tile->Pins()) res.AddPin(pin);
+          for (const BufferPin& pin : g.Pins()) res.AddPin(pin);
+          return Status::kSuccess;
+        },
+        "Grace payload gather alloc failed", Sc::kMemoryLimitExceeded,
+        "Grace payload gather too large"));
+    *tile = std::move(res);
+    if (side_stats != nullptr) {
+      side_stats->gathered_rows.fetch_add(m, std::memory_order_relaxed);
+    }
+    return Status::kSuccess;
   }
 
   Status RewindProbeReader() {
@@ -14430,10 +15036,17 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       bool full = false;
       while (wrow < wtile.Size()) {
         Row row = wtile.RowAt(static_cast<uint32_t>(wrow));
-        const size_t rb = RowMemBytes(row);
+        uint32_t side_rid = 0;
+        if (side != nullptr) {
+          RETURN_IF_FAIL(StripGraceRowId(&row, &side_rid));
+        }
+        const size_t rb =
+            RowMemBytes(row) + (side != nullptr ? sizeof(uint32_t) : 0U);
         const size_t ni = BuildIndexBytes(*spec, slice_build_rows.size() + 1);
-        const size_t vd = VecGrowthBytes(slice_build_rows) +
-                          VecGrowthBytes(slice_build_positions);
+        const size_t vd =
+            VecGrowthBytes(slice_build_rows) +
+            VecGrowthBytes(slice_build_positions) +
+            (side != nullptr ? VecGrowthBytes(slice_row_ids) : 0U);
         const size_t need = slice_b + rb + ni + vd;
         if (chunked_skew_mode && !slice_build_rows.empty() &&
             (WillAdd2Exceed(slice_b, rb, ni, cap) || need > cap)) {
@@ -14481,6 +15094,11 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
           } else {
             reserved = grant_cache->Reserve(d);
           }
+          if (!reserved && side != nullptr && side->cached_bytes > 0) {
+            // The payload chunk cache is re-readable; the slice is not.
+            side->DropCache();
+            reserved = grant_cache->Reserve(d);
+          }
           if (!reserved) {
             if (!slice_build_rows.empty()) {
               if (chunked_skew_mode) {
@@ -14507,6 +15125,10 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
             [&]() {
               ReserveGeometric(slice_build_rows, 1);
               ReserveGeometric(slice_build_positions, 1);
+              if (side != nullptr) {
+                ReserveGeometric(slice_row_ids, 1);
+                slice_row_ids.push_back(side_rid);
+              }
               slice_build_rows.push_back(std::move(row));
               slice_build_positions.push_back(
                   wtile.PositionAt(static_cast<uint32_t>(wrow)));
@@ -14753,6 +15375,17 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       return Status::kSuccess;
     }
     capture();
+    BuildIdEmitter side_ids{};
+    if (side != nullptr) {
+      if (out->Empty()) {
+        emit_ids.clear();
+      }
+      RETURN_IF_FAIL(EnsureSideScratch(std::max(max_rows, out->Cap())));
+      side_ids = BuildIdEmitter{.out = &emit_ids,
+                                .null_pad_id = kNullRowIndex,
+                                .has_null_pad = true,
+                                .raw_ids = true};
+    }
     const auto& probe_cols = ProbeCols(*spec);
     const auto* ns = NullSafePtr(*spec, any_null_safe);
     size_t step_iter = 0;
@@ -14797,6 +15430,9 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
                 *spec, prow, ppos, out,
                 MarkIsUnknown(*spec, Facts(), non_safe_null,
                               TestBit(&probe_unknown_bits, gidx))));
+            if (side != nullptr) {
+              emit_ids.push_back(kNullRowIndex);
+            }
             if (out_ordinals != nullptr) {
               RETURN_IF_FAIL(
                   RunAllocSafe([&]() { out_ordinals->push_back(probe_ord); }));
@@ -14807,9 +15443,12 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
       }
       if (draining_unmatched_build) {
         capture();
+        const size_t ids_before = emit_ids.size();
         RETURN_IF_FAIL(DrainUnmatchedBuildRows(
             nullptr, *spec, slice_build_rows, slice_build_positions,
-            slice_build_matched, &unmatched_build_cursor, out, max_rows));
+            slice_build_matched, &unmatched_build_cursor, out, max_rows,
+            side_ids));
+        RETURN_IF_FAIL(TranslateSideIds(ids_before));
         if (unmatched_build_cursor < slice_build_rows.size()) {
           return Status::kSuccess;
         }
@@ -14860,12 +15499,14 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
         }
         const int64_t cur_ord = probe_state.probe_ordinal;
         const size_t before_out = out->Size();
+        const size_t ids_before = emit_ids.size();
         RETURN_IF_FAIL(StepActiveProbeRow(
             *spec, slice_index, slice_build_rows, slice_build_positions,
             &slice_build_matched, chunked_skew_mode, Facts(),
             &probe_matched_bits, &probe_unknown_bits, &probe_state, out,
-            max_rows, nullptr, {},
+            max_rows, nullptr, side_ids,
             snap != nullptr ? &snap->bit_undo : nullptr));
+        RETURN_IF_FAIL(TranslateSideIds(ids_before));
         if (out_ordinals != nullptr && out->Size() > before_out) {
           const size_t added = out->Size() - before_out;
           RETURN_IF_FAIL(RunAllocSafe([&]() {
@@ -15370,7 +16011,13 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PullGrace(
     RETURN_IF_FAIL(
         work.cursor->NextTile(&out_b, out_b.Cap(), &snap, out_ordinals));
     if (!out_b.Empty()) {
-      ASSIGN_OR_RETURN(bool, got, out_b.Finish(out));
+      TileView done;
+      ASSIGN_OR_RETURN(bool, got, out_b.Finish(&done));
+      if (work.cursor->side != nullptr) {
+        // On failure the snapshot restore rewinds the cursor to this tile.
+        RETURN_IF_FAIL(work.cursor->RehydrateSidePayload(arena, &done));
+      }
+      *out = std::move(done);
       restore_cursor.Release();
       if (work.cursor->finished) work.cursor.reset();
       return got;
@@ -15429,6 +16076,13 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
         ((work.shares > 1 || spec.preserve_probe_order) && budget > 0);
     cur->grant_cache = cache;
     cur->reload_gate = work.shares > 1 ? &grace_reload_gate_ : nullptr;
+    if (pair.side != nullptr) {
+      cur->side = pair.side;
+      cur->side_stats = &join_ctx_->grace_payload;
+      cur->query_grant = &ctx->grant;
+      cur->side_grant.emplace(&ctx->grant,
+                              ComputeOocGrantRefillBytes(budget, 4096));
+    }
     return cur;
   };
   auto detach = [](GracePartitionCursor& cur) {
@@ -15539,8 +16193,52 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   const uint32_t fbits = RecursivePartitioner::ComputeFanoutBits(budget, &wbuf);
   const size_t fanout = size_t{1} << fbits;
   SwcJitCache swc_jit;
+  // R19-3: the first re-partition of a root bucket keeps its segments as the
+  // payload side segment and writes only key/residual columns + row id below.
+  std::shared_ptr<GraceSidePayload> new_side;
+  // Payload chunks are re-read by row id from a grant-billed cache that
+  // stays within half of the remaining grant; separate only when the decoded
+  // root bucket (an upper bound of its cached payload) fits that cache, so
+  // the side segment is read about once instead of thrashing per tile.
+  size_t side_cap = std::max<size_t>(
+      size_t{512} << 10, budget > SIZE_MAX / 2 ? SIZE_MAX : budget * 2);
+  if (grant_limited) {
+    const size_t avail = grant - std::min(grant, ctx->grant.UsedBytes());
+    side_cap = std::min(side_cap, avail / 2);
+  }
+  const uint64_t row_overhead =
+      pair.build_rows * (sizeof(Row) + sizeof(RowPosition));
+  const uint64_t side_est =
+      pair.build_bytes > row_overhead ? pair.build_bytes - row_overhead : 0;
+  if (pair.side == nullptr && pair.depth == 0 &&
+      pair.build_rows <= kMaxGraceSideRows && !emit_build_row_ids_ &&
+      !emit_surrogate_ids_) {
+    std::vector<uint8_t> is_payload;
+    std::vector<size_t> gather;
+    Status plan_st = RunAllocSafe(
+        [&]() {
+          // Deferred columns nobody reads are simply dropped: no gather, so
+          // no cache fit is required.
+          if (PlanGraceSidePayload(*join_ctx_, &is_payload, &gather) &&
+              (gather.empty() || side_est <= side_cap)) {
+            new_side = std::make_shared<GraceSidePayload>();
+            new_side->store = &ctx->spill_store;
+            new_side->alive = ctx->spill_store.LifetimeToken();
+            new_side->is_payload = std::move(is_payload);
+            new_side->gather_cols = std::move(gather);
+            new_side->charge.emplace(&ctx->grant, size_t{4096});
+            new_side->io_buf_bytes = reader_io;
+            new_side->cache_cap = side_cap;
+          }
+        },
+        "Grace payload plan alloc failed");
+    if (!plan_st.ok()) {
+      new_side.reset();
+    }
+  }
   auto partition_side = [&](std::span<const SpillSegmentId> src_segs,
-                            const Slots& cols, BucketVec* out) -> Status {
+                            const Slots& cols, BucketVec* out,
+                            GraceSidePayload* mk) -> Status {
     return RunAllocSafeWithRollback(
         [&]() -> Status {
           out->assign(fanout, OocBuildSpillBucket{});
@@ -15555,7 +16253,9 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
           std::string key;
           TileArena read_arena = MakePipelineWireArena();
           TileView c;
-          for (const SpillSegmentId src_seg : src_segs) {
+          const Schema& bschema = BuildSchema(spec);
+          for (size_t si = 0; si < src_segs.size(); ++si) {
+            const SpillSegmentId src_seg = src_segs[si];
             if (src_seg == kInvalidSeg) {
               continue;
             }
@@ -15563,6 +16263,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
             while (true) {
               RETURN_IF_FAIL(ctx->CheckCancelled());
               ResetWireTile(ctx, read_arena, c);
+              const uint64_t chunk_off = reader.Offset();
               ASSIGN_OR_RETURN(bool, has,
                                ReadTile(&reader, read_arena, &c, &gb.scratch));
               if (!has) {
@@ -15582,8 +16283,17 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
               ComputeJoinTilePartitionHashes(c, cols, ns,
                                              join_ctx_->any_null_safe, &key,
                                              hptr, nullptr, nullptr);
+              TileView narrow;
+              if (mk != nullptr) {
+                const uint64_t first = mk->rows;
+                RETURN_IF_FAIL(mk->AddChunk(chunk_off,
+                                            static_cast<uint32_t>(si), n,
+                                            EstimateTileMemoryBytes(c)));
+                RETURN_IF_FAIL(BuildGraceNarrowTile(
+                    c, bschema, mk->is_payload, first, read_arena, &narrow));
+              }
               RETURN_IF_FAIL(gb.Ref().AppendTile(
-                  ctx, cache, c,
+                  ctx, cache, mk != nullptr ? narrow : c,
                   GraceSwcScatterInput{
                       .hashes = std::span<const uint64_t>(hptr, n),
                       .level_offset = pair.bit_offset,
@@ -15606,10 +16316,11 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
 
   BucketVec b_out, p_out;
   RETURN_IF_FAIL(ReservePairs(work.pending, fanout));
-  Status st = partition_side(pair.build_segs, BuildCols(spec), &b_out);
+  Status st =
+      partition_side(pair.build_segs, BuildCols(spec), &b_out, new_side.get());
   if (st.ok()) {
     const std::array<SpillSegmentId, 1> probe_span{pair.probe_seg};
-    st = partition_side(probe_span, ProbeCols(spec), &p_out);
+    st = partition_side(probe_span, ProbeCols(spec), &p_out, nullptr);
   }
   if (!st.ok()) {
     DropBuckets(&ctx->spill_store, b_out);
@@ -15618,6 +16329,27 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     return st;
   }
   work.pending.pop_back();
+  std::shared_ptr<GraceSidePayload> child_side = pair.side;
+  if (new_side != nullptr) {
+    // The root segments now back the side segment (dropped with its last
+    // descendant pair / cursor) instead of being dropped here.
+    new_side->segs = std::move(pair.build_segs);
+    pair.build_segs.clear();
+    auto& gp = join_ctx_->grace_payload;
+    gp.side_segments.fetch_add(1, std::memory_order_relaxed);
+    gp.side_rows.fetch_add(new_side->rows, std::memory_order_relaxed);
+    gp.side_chunks.fetch_add(new_side->chunks.size(),
+                             std::memory_order_relaxed);
+    child_side = std::move(new_side);
+  }
+  if (child_side != nullptr) {
+    auto& max_depth = join_ctx_->grace_payload.max_depth;
+    uint32_t seen = max_depth.load(std::memory_order_relaxed);
+    while (seen < next_depth &&
+           !max_depth.compare_exchange_weak(seen, next_depth,
+                                            std::memory_order_relaxed)) {
+    }
+  }
   DropSpillSegments(&ctx->spill_store, &pair.build_segs);
   ctx->spill_store.DropSegment(pair.probe_seg);
 
@@ -15645,6 +16377,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
         .probe_bytes = pb.estimated_bytes,
         .depth = next_depth,
         .bit_offset = pair.bit_offset + fbits,
+        .side = child_side,
     });
   }
   return Status::kSuccess;
