@@ -110,6 +110,25 @@ struct OocHashJoinContext::CompositeDictIndex {
   std::vector<Col> cols;
 };
 
+struct OocHashBuildSink::SwcJitCache {
+  std::array<std::optional<JitSwcScatterStage>,
+             JitSwcScatterStage::kKernelCount>
+      kernels{};
+  bool enabled{JitInt64Kernels::Available() &&
+               !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+               StageEvalEnabled()};
+
+  [[nodiscard]] const JitSwcScatterStage* Get(
+      JitSwcScatterStage::Kernel k) noexcept {
+    if (!enabled) return nullptr;
+    const auto idx = static_cast<size_t>(k);
+    if (!kernels[idx].has_value()) {
+      kernels[idx] = JitSwcScatterStage::Acquire(k);
+    }
+    return kernels[idx].has_value() ? &*kernels[idx] : nullptr;
+  }
+};
+
 namespace {
 
 using BatchCache = QueryMemoryGrant::LocalBatchCache;
@@ -5539,24 +5558,7 @@ size_t SerialWriterBuf(const OocHashJoinContext& jc, size_t budget,
       GraceSerialIoBufferBytesFor(budget, jc.serial_io_buf_bytes));
 }
 
-struct SwcJitCache {
-  std::array<std::optional<JitSwcScatterStage>,
-             JitSwcScatterStage::kKernelCount>
-      kernels{};
-  bool enabled{JitInt64Kernels::Available() &&
-               !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
-               StageEvalEnabled()};
-
-  [[nodiscard]] const JitSwcScatterStage* Get(
-      JitSwcScatterStage::Kernel k) noexcept {
-    if (!enabled) return nullptr;
-    const auto idx = static_cast<size_t>(k);
-    if (!kernels[idx].has_value()) {
-      kernels[idx] = JitSwcScatterStage::Acquire(k);
-    }
-    return kernels[idx].has_value() ? &*kernels[idx] : nullptr;
-  }
-};
+using SwcJitCache = OocHashBuildSink::SwcJitCache;
 
 struct GraceSwcScatterInput {
   std::span<const uint64_t> hashes{};
@@ -11105,6 +11107,7 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   build_dict_ = BuildDictSnapshot{};
   partition_budget_.SetLimit(init_budget);
   spill_grant_cache_.reset();
+  swc_jit_.reset();
   // With one worker the resident batch and its grant move to the
   // probe without a merge copy. A capped domain still needs serial dedup.
   const bool batch_build =
@@ -11845,14 +11848,16 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
             BlockedBloomRuntimeFilter::WordMask(h);
       }
     }
-    SwcJitCache swc_jit;
+    if (!w->swc_jit) {
+      w->swc_jit.reset(new (std::nothrow) SwcJitCache());
+    }
     RETURN_IF_FAIL(gb.AppendTile(
         ctx, w->grant_cache.get(), input,
         GraceSwcScatterInput{
             .hashes = std::span<const uint64_t>(hptr, n),
             .level_offset = 0,
             .fanout_bits = fbits,
-            .jit_cache = &swc_jit,
+            .jit_cache = w->swc_jit.get(),
         },
         GraceWriteBatchBytesFor(w->budget_bytes, w->bucket_writers.size())));
     w->build_total_rows += n;
@@ -12484,14 +12489,16 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
       }
     }
     const size_t budget = ActiveBudget(jc, ctx, serial_budget);
-    SwcJitCache swc_jit;
+    if (!swc_jit_) {
+      swc_jit_.reset(new (std::nothrow) SwcJitCache());
+    }
     RETURN_IF_FAIL(
         gb.AppendTile(ctx, spill_grant_cache_.get(), input,
                       GraceSwcScatterInput{
                           .hashes = std::span<const uint64_t>(hptr, n),
                           .level_offset = 0,
                           .fanout_bits = fbits,
-                          .jit_cache = &swc_jit,
+                          .jit_cache = swc_jit_.get(),
                       },
                       GraceWriteBatchBytesFor(budget, bucket_writers_.size())));
     jc.build_total_rows += n;

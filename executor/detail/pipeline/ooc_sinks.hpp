@@ -1619,6 +1619,7 @@ class OocHashBuildSink final : public PipelineSink {
   }
 
  public:
+  struct SwcJitCache;
   // Tracks whether all non-empty build tiles came from one single kDict
   // dictionary (enabling C7 kDirectCodeCompare on self/CTE joins).
   struct BuildDictSnapshot {
@@ -1669,6 +1670,7 @@ class OocHashBuildSink final : public PipelineSink {
     size_t bucket_total_batch_bytes{0};
     std::string key_scratch;
     std::string codec_scratch;
+    std::unique_ptr<SwcJitCache> swc_jit;
   };
   void EnsureWorkerInitialized(PipelineContext* ctx, WorkerState* w);
   [[nodiscard]] bool CanGrowBudget(const PipelineContext* ctx,
@@ -1712,6 +1714,7 @@ class OocHashBuildSink final : public PipelineSink {
   std::unique_ptr<QueryMemoryGrant::LocalBatchCache> spill_grant_cache_;
   std::string key_scratch_;
   std::string codec_scratch_;
+  std::unique_ptr<SwcJitCache> swc_jit_;
   std::unique_ptr<PipelineJoinHashIndex> semi_seen_keys_;
   size_t semi_seen_bytes_{0};
   bool semi_seen_capped_{false};
