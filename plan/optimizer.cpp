@@ -32,6 +32,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/op_traits.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
@@ -4602,15 +4603,30 @@ bool IsSimpleConstCmpOnCol(const Expr& e, const Col& col,
   if (!dom) {
     return false;
   }
+  const auto extract_lit = [](const Expr& rhs) -> std::optional<Value> {
+    if (!rhs) {
+      return std::nullopt;
+    }
+    if (rhs->Type() == TT::kConstantValue) {
+      return ValOf(rhs);
+    }
+    if (rhs->Type() == TT::kIntervalExp && rhs->TouchedColumns().empty()) {
+      return Value::Interval(rhs->AsIntervalExpression().GetIntervalValue());
+    }
+    return std::nullopt;
+  };
   const auto matches = [&](const Expr& lhs, const Expr& rhs) {
-    if (!IsCol(lhs) || !rhs || rhs->Type() != TT::kConstantValue) {
+    if (!IsCol(lhs)) {
+      return false;
+    }
+    const std::optional<Value> v = extract_lit(rhs);
+    if (!v) {
       return false;
     }
     const Col& cn = ColOf(lhs);
-    const Value& v = ValOf(rhs);
     return IdentifierEquals(cn.name, col.name) &&
            (cn.schema.empty() || IdentifierEquals(cn.schema, col.schema)) &&
-           SargLiteralInDomain(v, *dom);
+           SargLiteralInDomain(*v, *dom);
   };
   return matches(b.Left(), b.Right()) || matches(b.Right(), b.Left());
 }

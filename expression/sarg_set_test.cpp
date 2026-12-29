@@ -7,7 +7,12 @@
 #include <string>
 #include <vector>
 
+#include "common/random_string.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "expression/interval_expression.hpp"
 #include "gtest/gtest.h"
+#include "query/sql_engine.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
@@ -477,6 +482,89 @@ TEST(SargSetTest, IntervalAndCaseInsensitiveColumnDomainsAndPredicates) {
                                        BO::kEquals, lit(a_ci)),
                    meta_of)
                    .has_value());
+}
+
+TEST(SargSetTest, IntervalExpLiteralsParseAndMatchSqlEvaluation) {
+  const Column iv("iv", VT::kInterval);
+  const Column x("x", VT::kInt64);
+  const auto meta_of = [&](const ColumnName& c) -> const Column* {
+    return c.name == "iv" ? &iv : (c.name == "x" ? &x : nullptr);
+  };
+  const auto ivl = [](int64_t months, int64_t days, int64_t nanos) {
+    return Value::Interval(
+        IntervalValue{.months = months, .days = days, .nanos = nanos});
+  };
+  const Expression c_iv = ColumnValueExp(ColumnName("t", "iv"));
+  const Expression iv_1d = IntervalExpressionExp(1, "DAY");
+  const Expression iv_1m = IntervalExpressionExp(1, "MONTH");
+
+  const auto ge_1d = ParseColumnSargAtom(
+      BinaryExpressionExp(c_iv, BO::kGreaterThanEquals, iv_1d), meta_of);
+  const auto flipped_le = ParseColumnSargAtom(
+      BinaryExpressionExp(iv_1d, BO::kLessThanEquals, c_iv), meta_of);
+  const auto range = ParseColumnSargPredicate(
+      BinaryExpressionExp(
+          BinaryExpressionExp(c_iv, BO::kGreaterThanEquals, iv_1d), BO::kAnd,
+          BinaryExpressionExp(c_iv, BO::kLessThan, iv_1m)),
+      meta_of);
+  const auto in_list =
+      ParseColumnSargAtom(InExpressionExp(c_iv, {iv_1d, iv_1m}), meta_of);
+  const auto wrong_col = ParseColumnSargAtom(
+      BinaryExpressionExp(ColumnValueExp("x"), BO::kEquals, iv_1d), meta_of);
+
+  ASSERT_TRUE(ge_1d.has_value());
+  EXPECT_TRUE(ge_1d->set.Contains(ivl(0, 1, 0)));
+  EXPECT_FALSE(ge_1d->set.Contains(ivl(0, 0, 0)));
+  ASSERT_TRUE(flipped_le.has_value());
+  EXPECT_TRUE(flipped_le->set.Contains(ivl(0, 1, 0)));
+  EXPECT_FALSE(flipped_le->set.Contains(ivl(0, 0, 0)));
+  ASSERT_TRUE(range.has_value());
+  EXPECT_TRUE(range->set.Contains(ivl(0, 30, 0)));
+  EXPECT_FALSE(range->set.Contains(ivl(1, 0, 0)));
+  ASSERT_TRUE(in_list.has_value());
+  EXPECT_TRUE(in_list->set.Contains(ivl(0, 1, 0)));
+  EXPECT_TRUE(in_list->set.Contains(ivl(1, 0, 0)));
+  EXPECT_FALSE(in_list->set.Contains(ivl(0, 30, 0)));
+  EXPECT_FALSE(wrong_col.has_value());
+
+  auto db_res = Database::Create("sarg_set_iv_sql-" + RandomString());
+  ASSERT_TRUE(db_res.HasValue()) << db_res.GetStatus().GetMessage();
+  auto db = db_res.MoveValue();
+  const auto exec = [&](const std::string& sql) {
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine engine(*db);
+    auto r = engine.Execute(ctx, sql);
+    ASSERT_TRUE(r.HasValue()) << sql << " -> " << r.GetStatus().GetMessage();
+    r.Value().ForEach([](const Row&) {});
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess) << sql;
+  };
+  const auto query_count = [&](const std::string& where) -> int64_t {
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine engine(*db);
+    int64_t count = -1;
+    auto r = engine.Execute(ctx, "SELECT COUNT(*) FROM t WHERE " + where);
+    EXPECT_TRUE(r.HasValue()) << where << " -> " << r.GetStatus().GetMessage();
+    if (r.HasValue()) {
+      r.Value().ForEach([&](const Row& row) {
+        if (!row.values_.empty() && row.values_[0].type == VT::kInt64) {
+          count = row.values_[0].value.int_value;
+        }
+      });
+      EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << where;
+    }
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return count;
+  };
+
+  exec("CREATE TABLE t (id INT64, iv INTERVAL)");
+  exec(
+      "INSERT INTO t VALUES (1, INTERVAL 0 DAY), (2, INTERVAL 1 DAY), "
+      "(3, INTERVAL 30 DAY), (4, INTERVAL 1 MONTH)");
+
+  EXPECT_EQ(query_count("iv >= INTERVAL 1 DAY"), 3);
+  EXPECT_EQ(query_count("INTERVAL 1 DAY <= iv AND iv < INTERVAL 1 MONTH"), 2);
+  EXPECT_EQ(query_count("iv IN (INTERVAL 1 DAY, INTERVAL 1 MONTH)"), 2);
 }
 
 }  // namespace

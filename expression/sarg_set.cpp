@@ -13,6 +13,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/op_traits.hpp"
 #include "expression/parameter_slot.hpp"
 #include "type/date.hpp"
@@ -623,6 +624,19 @@ bool SargLiteralInDomain(const Value& v, const SargDomain& dom) {
   return v.Collation() == uint8_t{0};
 }
 
+std::optional<Value> ExtractSargLiteralValue(const ExpressionBase* expr) {
+  if (expr == nullptr) {
+    return std::nullopt;
+  }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    return expr->AsConstantValue().GetValue();
+  }
+  if (expr->Type() == TypeTag::kIntervalExp && expr->TouchedColumns().empty()) {
+    return Value::Interval(expr->AsIntervalExpression().GetIntervalValue());
+  }
+  return std::nullopt;
+}
+
 std::optional<ColumnSargAtom> ParseColumnSargAtom(
     const Expression& expr, const SargColumnMetaFn& meta_of) {
   if (!expr || ContainsParameterSlot(expr)) {
@@ -632,7 +646,9 @@ std::optional<ColumnSargAtom> ParseColumnSargAtom(
     return e && e->Type() == TypeTag::kColumnValue;
   };
   const auto is_lit = [](const Expression& e) {
-    return e && e->Type() == TypeTag::kConstantValue;
+    return e && (e->Type() == TypeTag::kConstantValue ||
+                 (e->Type() == TypeTag::kIntervalExp &&
+                  e->TouchedColumns().empty()));
   };
   const ExpressionBase* col_e = nullptr;
   std::vector<const ExpressionBase*> literals;
@@ -678,11 +694,11 @@ std::optional<ColumnSargAtom> ParseColumnSargAtom(
   std::vector<Value> points;
   points.reserve(literals.size());
   for (const ExpressionBase* lit : literals) {
-    const Value& v = lit->AsConstantValue().GetValue();
-    if (!SargLiteralInDomain(v, *dom)) {
+    const std::optional<Value> v = ExtractSargLiteralValue(lit);
+    if (!v || !SargLiteralInDomain(*v, *dom)) {
       return std::nullopt;
     }
-    points.push_back(v);
+    points.push_back(*v);
   }
   std::optional<SargSet> set =
       expr->Type() == TypeTag::kInExp
