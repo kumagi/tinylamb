@@ -9233,6 +9233,34 @@ TEST(ExpressionRewriteTest, ExpandBetweenPureProbeMatchesAstSemantics) {
   EXPECT_EQ(untyped_conflict_rw->AsFunctionCallExpression().FuncName(),
             "__between");
 
+  // Empty or partial schemas missing referenced columns fail closed to the
+  // HasExplicitCollation guard (R1-P1-10).
+  const Schema empty_schema;
+  ExpressionRewriter empty_rw(ExpressionRuleSet::Default());
+  empty_rw.set_schema(&empty_schema);
+  const Expression empty_conflict_rw =
+      empty_rw.Rewrite(ci_conflict, RewriteContext::kValue);
+  ASSERT_EQ(empty_conflict_rw->Type(), TypeTag::kFunctionCallExp);
+  EXPECT_EQ(empty_conflict_rw->AsFunctionCallExpression().FuncName(),
+            "__between");
+
+  const Schema partial_schema("t", {Column("i", ValueType::kInt64)});
+  ExpressionRewriter partial_rw(ExpressionRuleSet::Default());
+  partial_rw.set_schema(&partial_schema);
+  const Expression partial_conflict_rw =
+      partial_rw.Rewrite(ci_conflict, RewriteContext::kValue);
+  ASSERT_EQ(partial_conflict_rw->Type(), TypeTag::kFunctionCallExp);
+  EXPECT_EQ(partial_conflict_rw->AsFunctionCallExpression().FuncName(),
+            "__between");
+  const Expression partial_lo_conflict =
+      between(explicit_bin, col("s_ci"), lit(Value("z")));
+  const Expression partial_lo_rw =
+      partial_rw.Rewrite(partial_lo_conflict, RewriteContext::kValue);
+  ASSERT_EQ(partial_lo_rw->Type(), TypeTag::kFunctionCallExp);
+  EXPECT_EQ(partial_lo_rw->AsFunctionCallExpression().FuncName(), "__between");
+  EXPECT_EQ(partial_rw.Rewrite(normal, RewriteContext::kValue)->Type(),
+            TypeTag::kBinaryExp);
+
   // Nested BETWEEN stops expanding once the probe exceeds the node cap so AST
   // size grows linearly instead of 2^N (R1-P1-9).
   Expression nested = col("i");

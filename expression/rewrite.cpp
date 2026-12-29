@@ -2553,11 +2553,18 @@ E R_ExpandBetween(const E& e) {
       kMaxExpandBetweenProbeNodes) {
     return {};
   }
-  const Schema* s = ActS();
+  const auto all_cols_in_schema = [](const E& expr, const Schema& schema) {
+    return AllOf(expr->TouchedColumns(), [&](const ColumnName& col) {
+      return FindUniqueCol(schema, col) != nullptr;
+    });
+  };
+  const Schema* s = NEmpS();
   // BinaryExpression resolves implicit-vs-explicit collation conflicts via
   // ResolveComparisonOperandCollations, whereas __between does not; fail
-  // closed when expansion could change collation-override behavior.
-  if (s != nullptr) {
+  // closed when expansion could change collation-override behavior, including
+  // on empty or partial schemas missing referenced columns.
+  if (s != nullptr && all_cols_in_schema(x, *s) && all_cols_in_schema(lo, *s) &&
+      all_cols_in_schema(hi, *s)) {
     if (EncodeBinaryCollationOverride(x.get(), lo.get(), *s) != 0 ||
         EncodeBinaryCollationOverride(x.get(), hi.get(), *s) != 0) {
       return {};
