@@ -1344,8 +1344,23 @@ TryResolveSetOpChildCols(  // NOLINT(misc-no-recursion)
       }
     }
     if (ce.operation == LO::kScan && !ce.table.empty()) {
+      const std::string& out_rel =
+          (g.relations.size() == 1 && !g.relations[0].empty() &&
+           !ctx.tables.contains(g.relations[0]))
+              ? g.relations[0]
+              : ce.table;
+      const Schema* base = nullptr;
+      if (const auto tit = ctx.tables.find(ce.table);
+          tit != ctx.tables.end() && tit->second != nullptr) {
+        base = &tit->second->GetSchema();
+      } else if (const auto sit = m.GetTableSchemas().find(ce.table);
+                 sit != m.GetTableSchemas().end()) {
+        base = &sit->second;
+      }
       if (const auto pit = ctx.scan_projections.find(ce.table);
-          pit != ctx.scan_projections.end() && !pit->second.empty()) {
+          out_rel == ce.table && pit != ctx.scan_projections.end() &&
+          !pit->second.empty() && !g.tag.starts_with("self_join_win_base:")) {
+        std::optional<Schema> qualified_owned;
         std::vector<SetOpChildCol> cols;
         cols.reserve(pit->second.size());
         bool ok = true;
@@ -1355,9 +1370,28 @@ TryResolveSetOpChildCols(  // NOLINT(misc-no-recursion)
             break;
           }
           const Col& cn = ColOf(ne.expression);
-          Col out_col = cn.schema.empty() ? Col(ce.table, cn.name) : cn;
-          cols.push_back(
-              {std::move(out_col), CollationOfExpression(ne.expression)});
+          // Match BuildFullScanAlt + RenameToRelation: scan_projections stores
+          // physical-table-qualified names evaluated against `*base` before
+          // renaming outputs to `ce.table`.
+          Col out_col =
+              (!ne.name.empty() || cn.schema.empty() ||
+               (base != nullptr && IdentifierEquals(cn.schema, base->Name())))
+                  ? Col(ce.table, !ne.name.empty() ? ne.name : cn.name)
+                  : cn;
+          Collation coll = Collation::kNone;
+          if (base != nullptr) {
+            if (base->Name() != ce.table && base->Offset(cn) < 0) {
+              if (!qualified_owned.has_value()) {
+                qualified_owned.emplace(base->WithName(ce.table));
+              }
+              coll = CollationOfExpression(ne.expression, *qualified_owned);
+            } else {
+              coll = CollationOfExpression(ne.expression, *base);
+            }
+          } else {
+            coll = CollationOfExpression(ne.expression);
+          }
+          cols.push_back({std::move(out_col), coll});
         }
         if (ok) {
           for (size_t i = 0; i < cols.size() && ok; ++i) {
@@ -1373,14 +1407,6 @@ TryResolveSetOpChildCols(  // NOLINT(misc-no-recursion)
           }
         }
         continue;
-      }
-      const Schema* base = nullptr;
-      if (const auto tit = ctx.tables.find(ce.table);
-          tit != ctx.tables.end() && tit->second != nullptr) {
-        base = &tit->second->GetSchema();
-      } else if (const auto sit = m.GetTableSchemas().find(ce.table);
-                 sit != m.GetTableSchemas().end()) {
-        base = &sit->second;
       }
       if (base != nullptr && base->ColumnCount() > 0) {
         if (auto cols = from_schema(

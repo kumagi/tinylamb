@@ -15340,6 +15340,253 @@ TEST(CascadesTest, SetOpCandidateChildPropsRequestsOrderedChildren) {
   }
 }
 
+TEST(CascadesTest, SetOpCandidateChildPropsScanProjectionsCollationAndAliases) {
+  auto db = Database::Create("setop_sp_coll_" + RandomString()).MoveValue();
+  Column s_ci("s", ValueType::kVarChar);
+  s_ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema s1("t1", {s_ci, Column("k", ValueType::kInt64)});
+  const Schema s2("t2", {s_ci, Column("k", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, t1, db->CreateTable(tx, s1));
+    ASSIGN_OR_ASSERT_FAIL(Table, t2, db->CreateTable(tx, s2));
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "t1", IndexSchema("idx_t1_sk", {0, 1}, {})));
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "t2", IndexSchema("idx_t2_sk", {0, 1}, {})));
+    ASSERT_SUCCESS(
+        t1.Insert(tx.txn_, Row({Value("a"), Value(int64_t{1})})).GetStatus());
+    ASSERT_SUCCESS(
+        t2.Insert(tx.txn_, Row({Value("b"), Value(int64_t{2})})).GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t1, tx.GetTable("t1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t2, tx.GetTable("t2"));
+  const RuleSet empty_rules;
+
+  auto run_case = [&](std::unordered_map<std::string,
+                                         std::vector<NamedExpression>>
+                          scan_proj,
+                      const std::vector<std::string>& t1_rels,
+                      const std::string& t1_tag,
+                      const PhysicalProperties& req) {
+    Memo memo;
+    std::vector<std::string> root_rels = t1_rels;
+    root_rels.push_back("t2");
+    memo.SetTableSchemas({{"t1", s1}, {"t1_alias", s1}, {"t2", s2}});
+    (void)memo.Build(root_rels);
+    const GroupId g1 = t1_tag.empty()
+                           ? memo.EnsureGroup(t1_rels)
+                           : memo.EnsureDerivedGroup(t1_rels, t1_tag);
+    if (!t1_tag.empty()) {
+      EXPECT_TRUE(memo.AddExpression(
+          g1, LogicalExpression{.operation = LogicalOperator::kScan,
+                                .table = "t1"}));
+      if (t1_tag == "alias_scan") {
+        const std::vector<SortKey> keys{
+            SortKey{ColumnValueExp(ColumnName("t1", "s")), true, true,
+                    Collation::kCaseInsensitive},
+            SortKey{ColumnValueExp(ColumnName("t1", "k")), true, true,
+                    Collation::kNone}};
+        EXPECT_TRUE(memo.AddExpression(
+            g1, LogicalExpression{
+                    .operation = LogicalOperator::kDerivedPlan,
+                    .derived_plan = std::make_shared<BufferedSortPlan>(
+                        std::make_shared<ValuesPlan>(s1, std::vector<Row>{}),
+                        keys)}));
+      }
+    }
+    const GroupId g2 = memo.EnsureGroup({"t2"});
+    const GroupId root = memo.EnsureDerivedGroup(root_rels, "setop_sp");
+    const Schema out_sc =
+        t1_tag.empty() && t1_rels == std::vector<std::string>{"t1"}
+            ? Schema("t1", {s_ci})
+            : s1;
+    EXPECT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kUnion,
+                                .children = {g1, g2},
+                                .output_schema = out_sc}));
+
+    std::vector<std::pair<std::string, std::string>> t1_seen_orders;
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "rec_scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression& le,
+            const std::vector<BestPlan>&, const PhysicalProperties& r,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (le.table == "t1" && !r.ordering.empty()) {
+            const std::string c =
+                r.sort_collations.empty() ? r.collation : r.sort_collations[0];
+            t1_seen_orders.emplace_back(r.ordering[0].name, c);
+          }
+          const Schema& sc = le.table == "t1" ? s1 : s2;
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 1.0,
+              .estimated_rows = 1.0,
+              .cost_breakdown = {.cpu = 1.0}}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "rec_union",
+        Pattern::Op(LogicalOperator::kUnion, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& ch, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = ch[0].plan,
+                                  .local_cost = 1.0,
+                                  .estimated_rows = 1.0,
+                                  .cost_breakdown = {.cpu = 1.0}}};
+        },
+        LogicalOperator::kUnion));
+
+    RuleContext ctx;
+    ctx.tables = {{"t1", t1}, {"t2", t2}};
+    ctx.scan_projections = std::move(scan_proj);
+    ctx.implementation_rules = &impl;
+    SearchEngine eng(std::move(memo), empty_rules);
+    EXPECT_TRUE(eng.Optimize(root, req, impl, ctx).has_value());
+    return t1_seen_orders;
+  };
+
+  PhysicalProperties req_s_ci;
+  req_s_ci.ordering = {ColumnName("t1", "s")};
+  req_s_ci.sort_ascending = {true};
+  req_s_ci.sort_nulls_first = {true};
+  req_s_ci.sort_collations = {"und:ci"};
+  req_s_ci.collation = "und:ci";
+  req_s_ci.ordering_required = true;
+
+  PhysicalProperties req_sk_ci;
+  req_sk_ci.ordering = {ColumnName("t1", "s"), ColumnName("t1", "k")};
+  req_sk_ci.sort_ascending = {true, true};
+  req_sk_ci.sort_nulls_first = {true, true};
+  req_sk_ci.sort_collations = {"und:ci", ""};
+  req_sk_ci.ordering_required = false;
+
+  // 1. Bare column in scan_projections preserves schema und:ci collation.
+  {
+    const auto seen = run_case(
+        {{"t1", {NamedExpression("", ColumnValueExp(ColumnName("t1", "s")))}},
+         {"t2", {NamedExpression("", ColumnValueExp(ColumnName("t2", "s")))}}},
+        {"t1"}, "", req_s_ci);
+    EXPECT_TRUE(std::ranges::any_of(seen, [](const auto& p) {
+      return p.first == "s" && p.second == "und:ci";
+    }));
+  }
+
+  // 2. Non-empty ne.name alias is respected: requesting "s" must not match an
+  //    output aliased as "s_out".
+  {
+    const auto seen = run_case(
+        {{"t1",
+          {NamedExpression("s_out", ColumnValueExp(ColumnName("t1", "s")))}},
+         {"t2",
+          {NamedExpression("s_out", ColumnValueExp(ColumnName("t2", "s")))}}},
+        {"t1"}, "", req_s_ci);
+    EXPECT_FALSE(std::ranges::any_of(
+        seen, [](const auto& p) { return p.first == "s"; }));
+  }
+
+  // 3. self_join_win_base: bypasses scan_projections and resolves base schema.
+  {
+    const auto seen = run_case(
+        {{"t1",
+          {NamedExpression("k_only", ColumnValueExp(ColumnName("t1", "k")))}},
+         {"t2",
+          {NamedExpression("s", ColumnValueExp(ColumnName("t2", "s"))),
+           NamedExpression("k", ColumnValueExp(ColumnName("t2", "k")))}}},
+        {"t1"}, "self_join_win_base:1:t1", req_sk_ci);
+    EXPECT_TRUE(std::ranges::any_of(seen, [](const auto& p) {
+      return p.first == "s" && p.second == "und:ci";
+    }));
+  }
+
+  // 4. out_rel != ce.table (aliased scan group) bypasses scan_projections.
+  {
+    const auto seen = run_case(
+        {{"t1",
+          {NamedExpression("k_only", ColumnValueExp(ColumnName("t1", "k")))}},
+         {"t2",
+          {NamedExpression("s", ColumnValueExp(ColumnName("t2", "s"))),
+           NamedExpression("k", ColumnValueExp(ColumnName("t2", "k")))}}},
+        {"t1_alias"}, "alias_scan", req_sk_ci);
+    EXPECT_TRUE(std::ranges::any_of(seen, [](const auto& p) {
+      return p.first == "s" && p.second == "und:ci";
+    }));
+  }
+
+  // 5. Aliased scan where ctx.tables["u"] = t1 (base->Name() == "t1") and
+  //    scan_projections["u"] stores physical-table-qualified t1.s (ne.name ==
+  //    ""): resolves und:ci against *base and rewrites output qualifier to "u".
+  {
+    Memo memo;
+    memo.SetTableSchemas({{"u", s1}, {"t2", s2}});
+    (void)memo.Build({"u", "t2"});
+    const GroupId g1 = memo.EnsureGroup({"u"});
+    const GroupId g2 = memo.EnsureGroup({"t2"});
+    const GroupId root = memo.EnsureDerivedGroup({"u", "t2"}, "setop_alias");
+    EXPECT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kUnion,
+                                .children = {g1, g2},
+                                .output_schema = Schema("u", {s_ci})}));
+
+    std::vector<std::tuple<std::string, std::string, std::string>> u_orders;
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "rec_scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression& le,
+            const std::vector<BestPlan>&, const PhysicalProperties& r,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (le.table == "u" && !r.ordering.empty()) {
+            const std::string c =
+                r.sort_collations.empty() ? r.collation : r.sort_collations[0];
+            u_orders.emplace_back(r.ordering[0].schema, r.ordering[0].name, c);
+          }
+          const Schema sc = le.table == "u" ? s1.WithName("u") : s2;
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 1.0,
+              .estimated_rows = 1.0,
+              .cost_breakdown = {.cpu = 1.0}}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "rec_union",
+        Pattern::Op(LogicalOperator::kUnion, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>& ch, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = ch[0].plan,
+                                  .local_cost = 1.0,
+                                  .estimated_rows = 1.0,
+                                  .cost_breakdown = {.cpu = 1.0}}};
+        },
+        LogicalOperator::kUnion));
+
+    RuleContext ctx;
+    ctx.tables = {{"u", t1}, {"t2", t2}};
+    ctx.scan_projections = {{"u", {NamedExpression(ColumnName("t1", "s"))}},
+                            {"t2", {NamedExpression(ColumnName("t2", "s"))}}};
+    ctx.implementation_rules = &impl;
+    PhysicalProperties req_u_ci;
+    req_u_ci.ordering = {ColumnName("u", "s")};
+    req_u_ci.sort_ascending = {true};
+    req_u_ci.sort_nulls_first = {true};
+    req_u_ci.sort_collations = {"und:ci"};
+    req_u_ci.collation = "und:ci";
+    req_u_ci.ordering_required = true;
+    SearchEngine eng(std::move(memo), empty_rules);
+    EXPECT_TRUE(eng.Optimize(root, req_u_ci, impl, ctx).has_value());
+    EXPECT_TRUE(std::ranges::any_of(u_orders, [](const auto& t) {
+      return t == std::make_tuple(std::string("u"), std::string("s"),
+                                  std::string("und:ci"));
+    }));
+  }
+}
+
 TEST(CascadesTest, WindowCandidateChildPropsInspectsAllTargetsAndCaps) {
   auto db = Database::Create("win_multi_cands_" + RandomString()).MoveValue();
   std::vector<Column> cols;
