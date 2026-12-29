@@ -2857,6 +2857,49 @@ TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapIndexStats) {
   EXPECT_EQ(p_ab_comp->key_cols, (std::vector<uint16_t>{0U, 1U}));
   EXPECT_EQ(p_ab_comp->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
   EXPECT_EQ(proj_filtered.GetStats().Indexes(), nullptr);
+
+  // Un-narrowed limited / peeked / search-indexed scans must drop IndexStats
+  // directly and must not leak them through ProjectionPlan.
+  EXPECT_EQ(full_with_peek->GetStats().Indexes(), nullptr);
+  EXPECT_EQ(full_limited->GetStats().Indexes(), nullptr);
+  EXPECT_EQ(full_with_search->GetStats().Indexes(), nullptr);
+  const ProjectionPlan proj_peek(
+      full_with_peek,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+  const ProjectionPlan proj_limited(
+      full_limited,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+  const ProjectionPlan proj_search(
+      full_with_search,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+  EXPECT_EQ(proj_peek.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(proj_limited.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(proj_search.GetStats().Indexes(), nullptr);
+
+  // Narrowing before SetSearchIndexChoice (matching BuildFullScanAlt) and
+  // SetEmitRowPositionColumns before SetSearchIndexChoice must both clear
+  // IndexStats on stats_, projected_stats_, and pos_stats_.
+  auto narrowed_then_search =
+      std::make_shared<FullScanPlan>(*full, std::vector<slot_t>{1, 2});
+  ASSERT_NE(find_idx(narrowed_then_search->GetStats(), "idx_ab"), nullptr);
+  narrowed_then_search->SetSearchIndexChoice(FullScanPlan::SearchIndexChoice{
+      .index_pos = 0, .index_name = "idx_search", .query = "abc"});
+  EXPECT_EQ(narrowed_then_search->GetStats().Indexes(), nullptr);
+  const ProjectionPlan proj_narrowed_then_search(
+      narrowed_then_search,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+  EXPECT_EQ(proj_narrowed_then_search.GetStats().Indexes(), nullptr);
+  narrowed_then_search->SetSearchIndexChoice(std::nullopt);
+  EXPECT_EQ(narrowed_then_search->GetStats().Indexes(), nullptr);
+  narrowed_then_search->SetEmitRowPositionColumns("_pid", "_slot");
+  EXPECT_EQ(narrowed_then_search->GetStats().Indexes(), nullptr);
+
+  FullScanPlan pos_then_search(tbl, st);
+  pos_then_search.SetEmitRowPositionColumns("_pid", "_slot");
+  ASSERT_NE(find_idx(pos_then_search.GetStats(), "idx_ab"), nullptr);
+  pos_then_search.SetSearchIndexChoice(FullScanPlan::SearchIndexChoice{
+      .index_pos = 0, .index_name = "idx_search", .query = "abc"});
+  EXPECT_EQ(pos_then_search.GetStats().Indexes(), nullptr);
 }
 
 TEST(PlanExtraTest, MarkSingleSchemaStatsAndCardinalityCap) {

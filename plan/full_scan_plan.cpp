@@ -135,7 +135,12 @@ FullScanPlan::FullScanPlan(const Table& table, TableStatistics stats,
       table_(table),
       stats_(std::move(stats)),
       max_rows_(max_rows),
-      peek_compares_(std::move(peek_compares)) {}
+      peek_compares_(std::move(peek_compares)) {
+  if (max_rows_ != std::numeric_limits<size_t>::max() ||
+      !peek_compares_.empty()) {
+    stats_.SetIndexStats({});
+  }
+}
 
 FullScanPlan::FullScanPlan(const FullScanPlan& base,
                            std::vector<slot_t> projection)
