@@ -24,10 +24,13 @@ constexpr size_t kFlatPairsAmacScratchBytes = 2048U;
 static_assert(kFlatPairsAmacScratchBytes % 64U == 0U);
 constexpr size_t kFlatPairsMbufWords =
     kProbeMicroBufRows + (kFlatPairsAmacScratchBytes / sizeof(uint64_t));
-// Empirical Xeon sweep on FlatAoS16 linear probing (16B slots, 4/cacheline):
-// LowerWhileChainToAmacRing only breaks even with lookahead prefetch around
-// 512 MiB (lf=0.45, full 256-row tile: 52.8 vs 51.8 ns/row) and loses
-// 1.35x-4.75x on smaller tables, higher load factors, or short tiles.
+// Empirical sweep on FlatAoS16 linear probing (16B slots, 4/cacheline):
+// both the legacy AMAC ring and L29 2-stage AoS Group-Prefetch lose to
+// `l26_serial` 16-row lookahead at every table size (GP 1.1x-1.9x slower:
+// 2 MiB 28.5 vs 16.7, 16 MiB 35.0 vs 18.3, 64 MiB 37.7 vs 23.7, 512 MiB 39.4
+// vs 28.0 ns/row at lf=0.45; 64 MiB 84.9 vs 59.5, 512 MiB 96.1 vs 84.6 at
+// lf=0.85). Keep the 512 MiB gate; GP wins 1.5x-1.6x on pointer-chasing chains
+// above ~48-64 MiB, which waits on Wave S2 K18 colocated chain tables.
 constexpr uint64_t kFlatPairsAmacMinBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr size_t kTupleU128MbufHOff = 0U;
 constexpr size_t kTupleU128MbufPrOff =
@@ -2689,9 +2692,11 @@ CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel, JitCompileTier tier) {
   }
   if (!prog) return nullptr;
   // Micro-buffers are explicitly constructed over caller-provided L1 stack
-  // arrays (zero JIT allocas); keeping L25 off here avoids double-wrapping
-  // `star_step_direct`'s hand-built mbuf/prefetch loops (26 allocas, 14.1%
-  // rsp).
+  // arrays (zero JIT allocas); only `kFlatPairs` currently allocates the
+  // 2 KiB `amac_scratch_base` arena (pointer-chasing `u128`/`composite`/
+  // `multi_i64` wait on Wave S2 K18). Keeping L25 off elsewhere avoids
+  // double-wrapping `star_step_direct`'s hand-built mbuf/prefetch loops
+  // (26 allocas, 14.1% rsp) and `u128`'s explicit 3-phase L1 micro-buffer.
   LambSsaOptOptions opt;
   opt.target_vec_lanes_64 = simd_w;
   opt.enable_micro_buffer = (k == JitHtProbeStage::Kernel::kFlatPairs);
