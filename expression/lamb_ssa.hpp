@@ -479,7 +479,7 @@ struct SsaRegion {
   SsaLoopRole loop_role{SsaLoopRole::kDefault};
   bool disable_vec_unroll{false};
   bool nuw_step{true};
-  bool pre_lowered_ring{false};  // L25 dynamic ring lowered into `insts`.
+  bool pre_lowered_ring{false};  // L29 group pipeline lowered into `insts`.
   bool l25_amac_loop{false};     // L25 auto-AMAC loop (!"tinylamb.l25.amac").
   bool l25_mbuf_loop{false};  // L25 micro-buffer loop (!"tinylamb.l25.mbuf").
   SsaBranchHint branch_hint{SsaBranchHint::kNone};

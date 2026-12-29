@@ -68,6 +68,28 @@ struct SsaIrDumpCapture {
   }
 };
 
+// L29 group-prefetch lowering runs only on caller-supplied L8a scratch: adds a
+// trailing scratch pointer param (before the loop is built) and attaches it.
+struct GpScratch {
+  SsaValueId ptr{kInvalidSsaValue};
+  uint8_t alias{0U};
+};
+
+GpScratch AddGpScratchParam(LambSsaBuilder& b) {
+  const uint8_t a = b.AddAliasDomain("gp_scr", /*readonly=*/false);
+  return {b.AddParam(SsaParam{
+              .name = "gp_scr", .type = SsaType::Ptr(a), .noalias = true}),
+          a};
+}
+
+void AttachGpScratch(LambSsaBuilder& b, SsaRegionId loop_r, GpScratch scr,
+                     uint32_t cap = 2048U) {
+  auto& reg = b.Program().regions[loop_r];
+  reg.amac_scratch_base = scr.ptr;
+  reg.amac_scratch_capacity = cap;
+  reg.amac_scratch_alias = scr.alias;
+}
+
 TEST(LambSsaTest, VerifierRejectsMalformedPrograms) {
   LambSsaProgram empty;
   EXPECT_FALSE(VerifyLambSsa(empty).ok());
@@ -1564,6 +1586,7 @@ TEST(LambSsaTest, L25CollisionChainWhileMidRingErrorsAndPreserveOrder) {
   const SsaValueId p_n =
       b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
 
+  const GpScratch gp_scr = AddGpScratchParam(b);
   const SsaValueId z = b.ConstI64(0);
   const SsaValueId m1 = b.ConstI64(-1);
   auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "probe_ch", z, p_n,
@@ -1592,6 +1615,7 @@ TEST(LambSsaTest, L25CollisionChainWhileMidRingErrorsAndPreserveOrder) {
   b.StoreAt(p_out, lp.iv, rval);
   const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], rval)});
   b.Return(out[0]);
+  AttachGpScratch(b, lp.region, gp_scr);
 
   LambSsaProgram prog = std::move(b).Finish();
   LambSsaOptOptions opts;
@@ -1610,9 +1634,9 @@ TEST(LambSsaTest, L25CollisionChainWhileMidRingErrorsAndPreserveOrder) {
   auto mod = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
                                   "l25_chain_mod", opts);
   ASSERT_TRUE(mod.Valid());
-  using Fn =
-      int64_t (*)(const int64_t*, const int64_t*, const int64_t*,
-                  const int64_t*, const int64_t*, int64_t*, int64_t, int64_t);
+  using Fn = int64_t (*)(const int64_t*, const int64_t*, const int64_t*,
+                         const int64_t*, const int64_t*, int64_t*, int64_t,
+                         int64_t, uint8_t*);
   auto fn = reinterpret_cast<Fn>(mod.Address("l25_chain"));
   ASSERT_NE(fn, nullptr);
 
@@ -1631,6 +1655,7 @@ TEST(LambSsaTest, L25CollisionChainWhileMidRingErrorsAndPreserveOrder) {
   // Force collisions so chains contain 0, 1, 2, 3, and 4+ hops.
   for (int64_t k = 1; k <= 60; ++k) insert_node(k, k * 11 + 5);
 
+  alignas(64) std::array<uint8_t, 2048> scratch{};
   for (const int64_t n : {0LL, 1LL, 7LL, 8LL, 9LL, 15LL, 16LL, 17LL, 33LL}) {
     std::vector<int64_t> probe(static_cast<size_t>(n));
     std::vector<int64_t> out_vals(static_cast<size_t>(n), -999);
@@ -1651,7 +1676,7 @@ TEST(LambSsaTest, L25CollisionChainWhileMidRingErrorsAndPreserveOrder) {
     }
     const int64_t got =
         fn(probe.data(), head_tbl.data(), nkey.data(), nval.data(),
-           nnext.data(), out_vals.data(), kMask, n);
+           nnext.data(), out_vals.data(), kMask, n, scratch.data());
     EXPECT_EQ(got, exp_sum) << "n=" << n;
     EXPECT_EQ(out_vals, exp_vals) << "n=" << n;
   }
@@ -2154,6 +2179,7 @@ TEST(LambSsaTest, L25VerifierRegressionCases) {
                                                 .readonly = true});
     const SsaValueId p_n =
         b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const GpScratch gp_scr = AddGpScratchParam(b);
     const SsaValueId z = b.ConstI64(0);
     auto lp =
         b.BeginLoop(SsaRegionKind::kLoopVec, "wiv", z, p_n, std::array{z}, 1);
@@ -2164,6 +2190,7 @@ TEST(LambSsaTest, L25VerifierRegressionCases) {
     const auto wo = b.EndLoop(wh, std::array{nx});
     const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], wo[0])});
     b.Return(out[0]);
+    AttachGpScratch(b, lp.region, gp_scr);
     LambSsaProgram prog = std::move(b).Finish();
     LambSsaOptOptions amac_opts;
     amac_opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
@@ -2175,12 +2202,14 @@ TEST(LambSsaTest, L25VerifierRegressionCases) {
       auto mod = CompileLambSsaModule(prog, jit_detail::JitCompileTier::kTierA,
                                       "l25_wiv_mod", amac_opts);
       ASSERT_TRUE(mod.Valid());
-      using Fn = int64_t (*)(const int64_t*, const int64_t*, int64_t);
+      using Fn = int64_t (*)(const int64_t*, const int64_t*, int64_t, uint8_t*);
       auto fn = reinterpret_cast<Fn>(mod.Address("l25_wh_iv"));
       ASSERT_NE(fn, nullptr);
       const std::vector<int64_t> starts = {1, 2, 0, 1};
       const std::vector<int64_t> nexts = {0, 2, 0};
-      EXPECT_EQ(fn(starts.data(), nexts.data(), 4), 0 + 1 + 2 + 3);
+      alignas(64) std::array<uint8_t, 2048> scratch{};
+      EXPECT_EQ(fn(starts.data(), nexts.data(), 4, scratch.data()),
+                0 + 1 + 2 + 3);
     }
   }
 
@@ -2956,6 +2985,7 @@ TEST(LambSsaTest, L25ChainU32PrefetchZeroPrefetchAndNoDeadL26Wrapper) {
     const SsaValueId z = b.ConstI64(0);
     const SsaValueId z32 = b.ConstI(SsaType::U32(), 0);
     const SsaValueId end32 = b.ConstI(SsaType::U32(), UINT32_MAX);
+    const GpScratch gp_scr = AddGpScratchParam(b);
     auto lp =
         b.BeginLoop(SsaRegionKind::kLoopVec, "u32c", z, p_n, std::array{z}, 1);
     const SsaValueId head32 = b.LoadAt(p_head, lp.iv, SsaType::U32());
@@ -2973,6 +3003,7 @@ TEST(LambSsaTest, L25ChainU32PrefetchZeroPrefetchAndNoDeadL26Wrapper) {
     const SsaValueId found64 = b.ZExt(wo[0], SsaType::I64());
     const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], found64)});
     b.Return(out[0]);
+    AttachGpScratch(b, lp.region, gp_scr);
 
     LambSsaProgram prog = std::move(b).Finish();
     LambSsaOptOptions opts;
@@ -2989,14 +3020,15 @@ TEST(LambSsaTest, L25ChainU32PrefetchZeroPrefetchAndNoDeadL26Wrapper) {
                                       "l25_u32c_mod", opts);
       ASSERT_TRUE(mod.Valid());
       using Fn = int64_t (*)(const uint32_t*, const int64_t*, const uint32_t*,
-                             int64_t);
+                             int64_t, uint8_t*);
       auto fn = reinterpret_cast<Fn>(mod.Address("l25_u32_chain"));
       ASSERT_NE(fn, nullptr);
       const std::vector<uint32_t> heads = {1, 2, UINT32_MAX};
       const std::vector<int64_t> nkey = {0, 99, 1, 77};
       const std::vector<uint32_t> nnext = {UINT32_MAX, 3, UINT32_MAX,
                                            UINT32_MAX};
-      EXPECT_EQ(fn(heads.data(), nkey.data(), nnext.data(), 3),
+      alignas(64) std::array<uint8_t, 2048> scratch{};
+      EXPECT_EQ(fn(heads.data(), nkey.data(), nnext.data(), 3, scratch.data()),
                 static_cast<int64_t>(UINT32_MAX) + 2 +
                     static_cast<int64_t>(UINT32_MAX));
       const std::string ll = dump.ReadSingleLl("l25_u32c_mod");
@@ -3131,6 +3163,7 @@ TEST(LambSsaTest, L25ChainU32PrefetchZeroPrefetchAndNoDeadL26Wrapper) {
     const SsaValueId z = b.ConstI64(0);
     const SsaValueId m3 = b.ConstI(SsaType::U32(), 3);
     const SsaValueId end32 = b.ConstI(SsaType::U32(), UINT32_MAX);
+    const GpScratch gp_scr = AddGpScratchParam(b);
     auto lp =
         b.BeginLoop(SsaRegionKind::kLoopVec, "rnpf", z, p_n, std::array{z}, 1);
     const SsaValueId head32 = b.LoadAt(p_head, lp.iv, SsaType::U32());
@@ -3150,6 +3183,7 @@ TEST(LambSsaTest, L25ChainU32PrefetchZeroPrefetchAndNoDeadL26Wrapper) {
     const auto out = b.EndLoop(
         lp, std::array{b.Add(lp.carried[0], b.ZExt(wo[0], SsaType::I64()))});
     b.Return(out[0]);
+    AttachGpScratch(b, lp.region, gp_scr);
 
     LambSsaProgram prog = std::move(b).Finish();
     LambSsaOptOptions opts;
@@ -3160,11 +3194,11 @@ TEST(LambSsaTest, L25ChainU32PrefetchZeroPrefetchAndNoDeadL26Wrapper) {
     EXPECT_EQ(st.Value().amac_loops_lowered, 1U);
     EXPECT_TRUE(VerifyLambSsa(prog).ok());
 
-    // Confirm `.am.reinj` emits a `kPrefetch` whose index is computed from
-    // `nxt32` (a `kLoadAt` emitted inside `.am.reinj`), not the old `slot64`.
+    // Confirm the `.gp.hop` re-queue prefetch index is recomputed in `.gp.hop`
+    // from the hop result (`nxt32`), not the old hop's `slot64`.
     bool checked_reinj_pf = false;
     for (const auto& reg : prog.regions) {
-      if (reg.tag != "rnpf.am.reinj") continue;
+      if (reg.tag != "rnpf.gp.hop") continue;
       std::unordered_set<SsaValueId> reinj_defs(reg.insts.begin(),
                                                 reg.insts.end());
       for (const SsaInstId iid : reg.insts) {
@@ -3807,6 +3841,7 @@ TEST(LambSsaTest, P15EmitsDurableL25AmacAndMbufLoopMetadata) {
 
   auto make_chain = []() {
     LambSsaBuilder b("p15_chain", SsaType::I64(), "p15_chain");
+    const GpScratch gp_scr = AddGpScratchParam(b);
     const uint8_t a_head = b.AddAliasDomain("head", /*readonly=*/true);
     const uint8_t a_nkey = b.AddAliasDomain("nkey", /*readonly=*/true);
     const uint8_t a_nnext = b.AddAliasDomain("nnext", /*readonly=*/true);
@@ -3845,6 +3880,7 @@ TEST(LambSsaTest, P15EmitsDurableL25AmacAndMbufLoopMetadata) {
     const auto out = b.EndLoop(
         lp, std::array{b.Add(lp.carried[0], b.ZExt(wo[0], SsaType::I64()))});
     b.Return(out[0]);
+    AttachGpScratch(b, lp.region, gp_scr);
     return std::move(b).Finish();
   };
 
@@ -4389,6 +4425,645 @@ TEST(LambSsaTest, L25WhileChainWithPureIfGuardAndL8aScratch) {
   EXPECT_EQ(
       fa(heads.data(), salt.data(), next.data(), 64, 1024, scratch.data()),
       want);
+}
+
+// L29 parity fixture: `for row { key = keys[row]; head = heads[row];
+// [S0 error if key < 0]; while (cur) {...}; [S2 error if row >= out_cap];
+// out[row] = res; cnt += res != miss }`. `count_all` walks the whole chain and
+// counts duplicate (1:N) matches; otherwise the chain stops at the first hit.
+struct GpChainSpec {
+  bool count_all{false};
+  bool with_err{false};
+};
+
+LambSsaProgram MakeGpChainProgram(const std::string& name, GpChainSpec spec,
+                                  uint32_t scratch_cap) {
+  LambSsaBuilder b(name, SsaType::I64(), "l29_gp");
+  const uint8_t a_keys = b.AddAliasDomain("keys", /*readonly=*/true);
+  const uint8_t a_heads = b.AddAliasDomain("heads", /*readonly=*/true);
+  const uint8_t a_nkey = b.AddAliasDomain("nkey", /*readonly=*/true);
+  const uint8_t a_nnext = b.AddAliasDomain("nnext", /*readonly=*/true);
+  const uint8_t a_out = b.AddAliasDomain("out", /*readonly=*/false);
+  const SsaValueId p_keys = b.AddParam(SsaParam{.name = "keys",
+                                                .type = SsaType::Ptr(a_keys),
+                                                .noalias = true,
+                                                .readonly = true});
+  const SsaValueId p_heads = b.AddParam(SsaParam{.name = "heads",
+                                                 .type = SsaType::Ptr(a_heads),
+                                                 .noalias = true,
+                                                 .readonly = true});
+  const SsaValueId p_nkey = b.AddParam(SsaParam{.name = "nkey",
+                                                .type = SsaType::Ptr(a_nkey),
+                                                .noalias = true,
+                                                .readonly = true});
+  const SsaValueId p_nnext = b.AddParam(SsaParam{.name = "nnext",
+                                                 .type = SsaType::Ptr(a_nnext),
+                                                 .noalias = true,
+                                                 .readonly = true});
+  const SsaValueId p_out = b.AddParam(
+      SsaParam{.name = "out", .type = SsaType::Ptr(a_out), .noalias = true});
+  const SsaValueId p_n =
+      b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+  const SsaValueId p_cap =
+      b.AddParam(SsaParam{.name = "out_cap", .type = SsaType::I64()});
+  const GpScratch gp_scr = AddGpScratchParam(b);
+
+  const SsaValueId z = b.ConstI64(0);
+  const SsaValueId z32 = b.ConstI(SsaType::U32(), 0);
+  const SsaValueId one32 = b.ConstI(SsaType::U32(), 1);
+  const SsaValueId end32 = b.ConstI(SsaType::U32(), UINT32_MAX);
+  auto lp =
+      b.BeginLoop(SsaRegionKind::kLoopVec, "gpc", z, p_n, std::array{z}, 1);
+  const SsaValueId key = b.LoadAt(p_keys, lp.iv, SsaType::I64());
+  const SsaValueId head = b.LoadAt(p_heads, lp.iv, SsaType::U32());
+  if (spec.with_err) {
+    (void)b.Emit(SsaOp::kErrorBarrier, SsaType::Void(),
+                 std::array{b.ICmp(SsaCmpPred::kSLt, key, z),
+                            b.Sub(b.ConstI64(-1000), lp.iv)},
+                 0, static_cast<uint32_t>(StageProgram::BarrierMode::kPerLane));
+  }
+  SsaValueId res = kInvalidSsaValue;
+  SsaValueId keep = kInvalidSsaValue;
+  if (spec.count_all) {
+    auto wh = b.BeginWhile("gpc.w", std::array{head, z32});
+    const SsaValueId cur = wh.carried[0];
+    const SsaValueId is_end = b.ICmp(SsaCmpPred::kEq, cur, end32);
+    const SsaValueId safe = b.ZExt(b.Select(is_end, z32, cur), SsaType::I64());
+    const SsaValueId ck = b.LoadAt(p_nkey, safe, SsaType::I64());
+    b.SetInstLocality(ck, SsaMemLocality::kChained);
+    b.BreakIf(is_end, std::array{cur, wh.carried[1]});
+    const SsaValueId hit = b.ICmp(SsaCmpPred::kEq, ck, key);
+    const SsaValueId m2 =
+        b.Add(wh.carried[1], b.Select(hit, one32, z32), SsaCheckMode::kWrap);
+    const SsaValueId nxt = b.LoadAt(p_nnext, safe, SsaType::U32());
+    const auto wo = b.EndLoop(wh, std::array{nxt, m2});
+    res = wo[1];
+    keep = b.ICmp(SsaCmpPred::kNe, res, z32);
+  } else {
+    auto wh = b.BeginWhile("gpc.w", std::array{head});
+    const SsaValueId cur = wh.carried[0];
+    const SsaValueId is_end = b.ICmp(SsaCmpPred::kEq, cur, end32);
+    const SsaValueId safe = b.ZExt(b.Select(is_end, z32, cur), SsaType::I64());
+    const SsaValueId ck = b.LoadAt(p_nkey, safe, SsaType::I64());
+    b.SetInstLocality(ck, SsaMemLocality::kChained);
+    b.BreakIf(b.Or(is_end, b.ICmp(SsaCmpPred::kEq, ck, key)), std::array{cur});
+    const SsaValueId nxt = b.LoadAt(p_nnext, safe, SsaType::U32());
+    res = b.EndLoop(wh, std::array{nxt})[0];
+    keep = b.ICmp(SsaCmpPred::kNe, res, end32);
+  }
+  if (spec.with_err) {
+    (void)b.Emit(SsaOp::kErrorBarrier, SsaType::Void(),
+                 std::array{b.ICmp(SsaCmpPred::kSGe, lp.iv, p_cap),
+                            b.Sub(b.ConstI64(-5000), lp.iv)},
+                 0, static_cast<uint32_t>(StageProgram::BarrierMode::kPerLane));
+  }
+  b.StoreAt(p_out, lp.iv, res);
+  const SsaValueId inc = b.Select(keep, b.ConstI64(1), z);
+  const auto out = b.EndLoop(lp, std::array{b.Add(lp.carried[0], inc)});
+  b.Return(out[0]);
+  if (scratch_cap > 0U) AttachGpScratch(b, lp.region, gp_scr, scratch_cap);
+  return std::move(b).Finish();
+}
+
+// Per-row private chains with lengths cycling through {0, 1, 2, 17, 100}.
+// Rows with `i % 4 == 0` miss; others match at hop 2 (and every third hop
+// after it, giving 1:N duplicates) or at the last hop of short chains.
+struct GpChainData {
+  std::vector<int64_t> keys;
+  std::vector<uint32_t> heads;
+  std::vector<int64_t> nkey{0};
+  std::vector<uint32_t> nnext{UINT32_MAX};
+};
+
+GpChainData MakeGpChainData(size_t n, bool all_empty) {
+  static constexpr std::array<size_t, 5> kLens{0, 1, 2, 17, 100};
+  GpChainData d;
+  d.keys.resize(n);
+  d.heads.assign(n, UINT32_MAX);
+  for (size_t i = 0; i < n; ++i) {
+    const auto key = static_cast<int64_t>(10 * i + 1);
+    d.keys[i] = key;
+    if (all_empty) continue;
+    const size_t len = kLens[(i * 7 + 3) % kLens.size()];
+    uint32_t next = UINT32_MAX;
+    for (size_t s = len; s-- > 0;) {
+      const bool match = i % 4 != 0 && (s % 3 == 2 || s + 1 == len);
+      d.nkey.push_back(match ? key : key + 5);
+      d.nnext.push_back(next);
+      next = static_cast<uint32_t>(d.nkey.size() - 1U);
+    }
+    d.heads[i] = next;
+  }
+  return d;
+}
+
+// Serial reference of `MakeGpChainProgram` (stops at the first raised error,
+// leaving later `out[]` slots untouched).
+int64_t RunGpChainReference(const GpChainData& d, GpChainSpec spec,
+                            int64_t out_cap, std::vector<uint32_t>* out) {
+  int64_t cnt = 0;
+  for (size_t i = 0; i < d.keys.size(); ++i) {
+    const int64_t key = d.keys[i];
+    if (spec.with_err && key < 0) return -1000 - static_cast<int64_t>(i);
+    uint32_t res = 0;
+    uint32_t cur = d.heads[i];
+    if (spec.count_all) {
+      for (; cur != UINT32_MAX; cur = d.nnext[cur]) {
+        res += d.nkey[cur] == key ? 1U : 0U;
+      }
+    } else {
+      while (cur != UINT32_MAX && d.nkey[cur] != key) cur = d.nnext[cur];
+      res = cur;
+    }
+    if (spec.with_err && static_cast<int64_t>(i) >= out_cap) {
+      return -5000 - static_cast<int64_t>(i);
+    }
+    (*out)[i] = res;
+    cnt += (spec.count_all ? res != 0U : res != UINT32_MAX) ? 1 : 0;
+  }
+  return cnt;
+}
+
+struct GpLoweredShape {
+  uint32_t group{0};
+  bool has_all_stages{false};
+  bool has_old_ring{false};
+  bool has_alloca{false};
+  size_t s1_prefetches{0};   // First-hop prefetches per Stage 1 row.
+  size_t hop_prefetches{0};  // Next-hop prefetches per Stage 2 re-queue.
+};
+
+GpLoweredShape InspectGpLowering(const LambSsaProgram& prog) {
+  GpLoweredShape s;
+  size_t stages = 0;
+  for (const auto& reg : prog.regions) {
+    if (reg.kind == SsaRegionKind::kLoopStateMachine && reg.pre_lowered_ring) {
+      s.group = reg.amac_ring_size;
+    }
+    for (const char* t :
+         {".gp.grp", ".gp.s1", ".gp.walk", ".gp.hop", ".gp.done", ".gp.ret"}) {
+      if (reg.tag.ends_with(t)) ++stages;
+    }
+    if (reg.tag.ends_with(".am.ring") || reg.tag.ends_with(".am.fill")) {
+      s.has_old_ring = true;
+    }
+    const bool is_s1 = reg.tag.ends_with(".gp.s1");
+    const bool is_hop = reg.tag.ends_with(".gp.hop");
+    for (const SsaInstId id : reg.insts) {
+      if (prog.insts[id].op != SsaOp::kPrefetch) continue;
+      if (is_s1) ++s.s1_prefetches;
+      if (is_hop) ++s.hop_prefetches;
+    }
+  }
+  s.has_all_stages = stages >= 6U;
+  for (const auto& in : prog.insts) {
+    if (in.op == SsaOp::kAllocaScratch) s.has_alloca = true;
+  }
+  return s;
+}
+
+TEST(LambSsaTest, L29GroupPrefetchSlotLayoutAndScratchBoundary) {
+  LambSsaOptOptions opts;
+  opts.allow_stack_scratch = true;
+  opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+  struct Case {
+    GpChainSpec spec;
+    uint32_t cap;
+    uint32_t want_group;  // 0 = fails closed (no lowering).
+  };
+  // First-hit slot = {key i64, head u32, cur u32} = 16 B: `G = 64` needs
+  // 64 * 16 + 64 (64B-aligned `act[64]`) = 1088 B and `G = 8` needs
+  // 8 * 16 + 8 = 136 B. Count-all adds `m u32` (24 B); errors add
+  // `{err u8, bail i64}` (32 B).
+  const std::array<Case, 9> cases{{
+      {{}, 2048U, 64U},
+      {{}, 1088U, 64U},
+      {{}, 1087U, 32U},
+      {{}, 136U, 8U},
+      {{}, 135U, 0U},
+      {{}, 0U, 0U},  // No caller arena: never falls back to stack allocas.
+      {{.count_all = true}, 2048U, 64U},
+      {{.with_err = true}, 2048U, 32U},
+      {{.count_all = true, .with_err = true}, 2048U, 32U},
+  }};
+  for (const Case& c : cases) {
+    LambSsaProgram prog = MakeGpChainProgram("l29_layout", c.spec, c.cap);
+    LambSsaProgram serial = prog;
+    LambSsaOptOptions serial_opts = opts;
+    serial_opts.enable_micro_buffer = false;
+    ASSERT_TRUE(OptimizeLambSsa(serial, serial_opts).HasValue());
+
+    const auto st = OptimizeLambSsa(prog, opts);
+
+    ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+    EXPECT_TRUE(VerifyLambSsa(prog).ok());
+    const GpLoweredShape shape = InspectGpLowering(prog);
+    EXPECT_FALSE(shape.has_alloca) << "cap=" << c.cap;
+    EXPECT_FALSE(shape.has_old_ring) << "cap=" << c.cap;
+    if (c.want_group == 0U) {
+      EXPECT_EQ(st.Value().amac_loops_lowered, 0U) << "cap=" << c.cap;
+      EXPECT_EQ(shape.group, 0U) << "cap=" << c.cap;
+      EXPECT_EQ(prog.insts.size(), serial.insts.size()) << "cap=" << c.cap;
+      EXPECT_EQ(prog.regions.size(), serial.regions.size()) << "cap=" << c.cap;
+    } else {
+      EXPECT_EQ(st.Value().amac_loops_lowered, 1U) << "cap=" << c.cap;
+      EXPECT_EQ(shape.group, c.want_group) << "cap=" << c.cap;
+      EXPECT_TRUE(shape.has_all_stages) << ExplainLambSsa(prog);
+      // SoA `nkey[]` + `nnext[]`: one prefetch per array for every hop.
+      EXPECT_EQ(shape.s1_prefetches, 2U) << "cap=" << c.cap;
+      EXPECT_EQ(shape.hop_prefetches, 2U) << "cap=" << c.cap;
+    }
+  }
+}
+
+TEST(LambSsaTest, L29GroupPrefetchParityAcrossGroupBoundariesAndChains) {
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+  using Fn =
+      int64_t (*)(const int64_t*, const uint32_t*, const int64_t*,
+                  const uint32_t*, uint32_t*, int64_t, int64_t, uint8_t*);
+  LambSsaOptOptions gp_opts;
+  gp_opts.allow_stack_scratch = false;
+  gp_opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+  LambSsaOptOptions ref_opts;
+  ref_opts.enable_micro_buffer = false;  // Un-lowered serial reference.
+  ref_opts.allow_stack_scratch = false;
+
+  SsaIrDumpCapture cap;
+  alignas(64) std::array<uint8_t, 2048> scratch{};
+  for (const GpChainSpec spec : {GpChainSpec{}, GpChainSpec{.count_all = true},
+                                 GpChainSpec{.with_err = true}}) {
+    // Minimal arena for `G = 8`: 8 slots of {16, 24, 32} B + `act[8]`.
+    const uint32_t stride = spec.with_err ? 32U : (spec.count_all ? 24U : 16U);
+    for (const uint32_t scratch_cap : {2048U, 8U * stride + 8U}) {
+      const std::string tag =
+          std::string("l29_par_") + (spec.count_all ? "cnt" : "hit") +
+          (spec.with_err ? "_err" : "") + "_" + std::to_string(scratch_cap);
+      LambSsaProgram gp_prog = MakeGpChainProgram(tag, spec, scratch_cap);
+      LambSsaProgram probe = gp_prog;
+      const auto st = OptimizeLambSsa(probe, gp_opts);
+      ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+      ASSERT_EQ(st.Value().amac_loops_lowered, 1U) << tag;
+      const uint32_t G = InspectGpLowering(probe).group;
+      EXPECT_EQ(G, scratch_cap == 2048U ? (spec.with_err ? 32U : 64U) : 8U)
+          << tag;
+
+      auto gp_mod = CompileLambSsaModule(
+          gp_prog, jit_detail::JitCompileTier::kTierA, tag, gp_opts);
+      const std::string ref_tag = "l29_ref" + tag.substr(7);
+      auto ref_mod = CompileLambSsaModule(MakeGpChainProgram(ref_tag, spec, 0U),
+                                          jit_detail::JitCompileTier::kTierA,
+                                          ref_tag, ref_opts);
+      ASSERT_TRUE(gp_mod.Valid() && ref_mod.Valid()) << tag;
+      const std::string ll = cap.ReadSingleLl(tag);
+      EXPECT_EQ(ll.find(" alloca "), std::string::npos) << tag;
+      EXPECT_NE(ll.find("!\"tinylamb.l25.amac\""), std::string::npos) << tag;
+      EXPECT_NE(ll.find("llvm.prefetch"), std::string::npos) << tag;
+      auto gp_fn = reinterpret_cast<Fn>(gp_mod.Address(tag));
+      auto ref_fn = reinterpret_cast<Fn>(ref_mod.Address(ref_tag));
+      ASSERT_NE(gp_fn, nullptr);
+      ASSERT_NE(ref_fn, nullptr);
+
+      auto check = [&](const GpChainData& d, int64_t out_cap,
+                       const std::string& what) {
+        const auto n = static_cast<int64_t>(d.keys.size());
+        std::vector<uint32_t> want(d.keys.size(), 0xDEADBEEFU);
+        std::vector<uint32_t> got_gp = want;
+        std::vector<uint32_t> got_ref = want;
+        const int64_t want_ret = RunGpChainReference(d, spec, out_cap, &want);
+        scratch.fill(0xA5);
+
+        const int64_t gp_ret =
+            gp_fn(d.keys.data(), d.heads.data(), d.nkey.data(), d.nnext.data(),
+                  got_gp.data(), n, out_cap, scratch.data());
+        const int64_t ref_ret =
+            ref_fn(d.keys.data(), d.heads.data(), d.nkey.data(), d.nnext.data(),
+                   got_ref.data(), n, out_cap, nullptr);
+
+        EXPECT_EQ(gp_ret, want_ret) << tag << " " << what;
+        EXPECT_EQ(ref_ret, want_ret) << tag << " " << what;
+        EXPECT_EQ(got_gp, want) << tag << " " << what;
+        EXPECT_EQ(got_ref, want) << tag << " " << what;
+      };
+      const std::array<size_t, 7> sizes{0U,     1U,          G - 1U, G,
+                                        G + 1U, 2U * G + 7U, 1024U};
+      for (const size_t n : sizes) {
+        const auto ni = static_cast<int64_t>(n);
+        check(MakeGpChainData(n, /*all_empty=*/false), ni + 1,
+              "n=" + std::to_string(n));
+        check(MakeGpChainData(n, /*all_empty=*/true), ni + 1,
+              "empty n=" + std::to_string(n));
+      }
+      if (!spec.with_err) continue;
+      const size_t n = 2U * G + 7U;
+      const auto ni = static_cast<int64_t>(n);
+      // S0 errors (deferred) and S2 errors (in place) must surface in row
+      // order, including across group boundaries and in the tail group.
+      for (const size_t e : {size_t{0}, size_t{G - 1U}, size_t{G}, n - 1U}) {
+        GpChainData d = MakeGpChainData(n, false);
+        d.keys[e] = -1;
+        check(d, ni + 1, "s0_err=" + std::to_string(e));
+        check(d, static_cast<int64_t>(e) + 1,
+              "s0_err+cap=" + std::to_string(e));
+        if (e > 0U) {
+          check(d, static_cast<int64_t>(e) - 1,
+                "cap_before_s0_err=" + std::to_string(e));
+        }
+      }
+      for (const int64_t out_cap : {int64_t{0}, int64_t{G}, ni - 1}) {
+        check(MakeGpChainData(n, false), out_cap,
+              "s2_cap=" + std::to_string(out_cap));
+      }
+      GpChainData two = MakeGpChainData(n, false);
+      two.keys[G + 3U] = -1;
+      two.keys[G + 9U] = -1;
+      check(two, ni + 1, "two_s0_errs");
+    }
+  }
+}
+
+// L29 on the exact `kFlatPairs` probe-loop shape (`jit_probe.cpp`): S0 loads
+// the precomputed bucket from the hash micro-buffer (whose tail is the L8a
+// arena), the chain is a single-break FlatAoS16 linear probe with wrap
+// detection, and S2 compacts `(probe_row, head)` pairs through a `kIf` store.
+LambSsaProgram MakeGpFlatPairsProgram(const std::string& name) {
+  LambSsaBuilder b(name, SsaType::I64(), "l29_fp");
+  const uint8_t a_keys = b.AddAliasDomain("keys", /*readonly=*/true);
+  const uint8_t a_tbl = b.AddAliasDomain("tbl", /*readonly=*/true);
+  const uint8_t a_mbuf = b.AddAliasDomain("mbuf", /*readonly=*/false);
+  const uint8_t a_op = b.AddAliasDomain("op", /*readonly=*/false);
+  const uint8_t a_ob = b.AddAliasDomain("ob", /*readonly=*/false);
+  const SsaValueId p_keys = b.AddParam(SsaParam{.name = "keys",
+                                                .type = SsaType::Ptr(a_keys),
+                                                .noalias = true,
+                                                .readonly = true});
+  const SsaValueId p_tbl = b.AddParam(SsaParam{.name = "tbl",
+                                               .type = SsaType::Ptr(a_tbl),
+                                               .noalias = true,
+                                               .readonly = true});
+  const SsaValueId p_mbuf = b.AddParam(
+      SsaParam{.name = "mbuf", .type = SsaType::Ptr(a_mbuf), .noalias = true});
+  const SsaValueId p_op = b.AddParam(
+      SsaParam{.name = "op", .type = SsaType::Ptr(a_op), .noalias = true});
+  const SsaValueId p_ob = b.AddParam(
+      SsaParam{.name = "ob", .type = SsaType::Ptr(a_ob), .noalias = true});
+  const SsaValueId p_mask =
+      b.AddParam(SsaParam{.name = "mask", .type = SsaType::I64()});
+  const SsaValueId p_begin =
+      b.AddParam(SsaParam{.name = "begin", .type = SsaType::I64()});
+  const SsaValueId p_end =
+      b.AddParam(SsaParam{.name = "end", .type = SsaType::I64()});
+  const SsaValueId p_ws =
+      b.AddParam(SsaParam{.name = "ws", .type = SsaType::I64()});
+
+  const SsaValueId z = b.ConstI64(0);
+  const SsaValueId one = b.ConstI64(1);
+  const SsaValueId empty = b.ConstI64(-1);
+  const SsaValueId amac_scr = b.Gep(p_mbuf, b.ConstI64(1024), 8);
+  auto lp = b.BeginLoop(SsaRegionKind::kLoopVec, "fp", p_begin, p_end,
+                        std::array{z}, 1);
+  const SsaValueId ahead = b.Add(lp.iv, b.ConstI64(16));
+  const SsaValueId pf_r =
+      b.Select(b.ICmp(SsaCmpPred::kULt, ahead, p_end), ahead, lp.iv);
+  const SsaValueId pf_h =
+      b.LoadAt(p_mbuf, b.Sub(pf_r, p_begin), SsaType::I64(), 8);
+  b.Prefetch(b.Gep(p_tbl, pf_h, 16), /*for_write=*/false, /*locality=*/1);
+  const SsaValueId h =
+      b.LoadAt(p_mbuf, b.Sub(lp.iv, p_begin), SsaType::I64(), 8);
+  const SsaValueId k = b.LoadAt(p_keys, lp.iv, SsaType::I64(), 8);
+  auto wl = b.BeginWhile("fp.w", std::array{h, empty});
+  const SsaValueId pos = wl.carried[0];
+  const SsaValueId key_idx = b.Shl(pos, one);
+  const SsaValueId head =
+      b.LoadAt(p_tbl, b.Or(key_idx, one), SsaType::I64(), 8);
+  const SsaValueId skey = b.LoadAt(p_tbl, key_idx, SsaType::I64(), 8);
+  const SsaValueId is_empty = b.ICmp(SsaCmpPred::kEq, head, empty);
+  const SsaValueId is_hit =
+      b.And(b.Not(is_empty), b.ICmp(SsaCmpPred::kEq, skey, k));
+  const SsaValueId next_pos =
+      b.And(b.Add(pos, one, SsaCheckMode::kNuw), p_mask);
+  const SsaValueId wrapped = b.ICmp(SsaCmpPred::kEq, next_pos, h);
+  b.BreakIf(b.Or(b.Or(is_empty, is_hit), wrapped),
+            std::array{pos, b.Select(is_hit, head, empty)});
+  const SsaValueId found = b.EndLoop(wl, std::array{next_pos, empty})[1];
+  auto ih = b.BeginIf("fp.ap", b.ICmp(SsaCmpPred::kNe, found, empty),
+                      std::array{SsaType::I64()});
+  b.StoreAt(p_op, lp.carried[0], b.Trunc(lp.iv, SsaType::U32()), 4);
+  b.StoreAt(p_ob, lp.carried[0], b.Trunc(found, SsaType::U32()), 4);
+  const SsaValueId next_n = b.Add(lp.carried[0], one, SsaCheckMode::kNuw);
+  b.BeginElse(ih, std::array{next_n});
+  const SsaValueId n_out = b.EndIf(ih, std::array{lp.carried[0]})[0];
+  const auto out = b.EndLoop(lp, std::array{n_out});
+  b.Return(out[0]);
+  auto& reg = b.Program().regions[lp.region];
+  reg.working_set_bytes_val = p_ws;
+  reg.l3_per_core_bytes = 1ULL << 20U;
+  reg.amac_scratch_base = amac_scr;
+  reg.amac_scratch_capacity = 2048U;
+  reg.amac_scratch_alias = a_mbuf;
+  return std::move(b).Finish();
+}
+
+TEST(LambSsaTest, L29GroupPrefetchFlatPairsProbeShapeParity) {
+  LambSsaOptOptions opts;
+  opts.allow_stack_scratch = false;
+  LambSsaProgram lowered = MakeGpFlatPairsProgram("l29_fp_opt");
+  const auto st = OptimizeLambSsa(lowered, opts);
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_EQ(st.Value().amac_loops_lowered, 1U);
+  EXPECT_EQ(st.Value().regime_dispatches_inserted, 1U);
+  const GpLoweredShape shape = InspectGpLowering(lowered);
+  EXPECT_EQ(shape.group, 32U);  // {h, k, pos, out} = 32 B slots.
+  EXPECT_TRUE(shape.has_all_stages);
+  // Key and head share the slot's cache line: a single prefetch per hop.
+  EXPECT_EQ(shape.s1_prefetches, 1U);
+  EXPECT_EQ(shape.hop_prefetches, 1U);
+  EXPECT_FALSE(shape.has_alloca);
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+  using Fn = int64_t (*)(const int64_t*, const int64_t*, int64_t*, uint32_t*,
+                         uint32_t*, int64_t, int64_t, int64_t, int64_t);
+  SsaIrDumpCapture cap;
+  auto mod =
+      CompileLambSsaModule(MakeGpFlatPairsProgram("l29_fp"),
+                           jit_detail::JitCompileTier::kTierA, "l29_fp", opts);
+  ASSERT_TRUE(mod.Valid());
+  const std::string ll = cap.ReadSingleLl("l29_fp");
+  EXPECT_EQ(ll.find(" alloca "), std::string::npos);
+  EXPECT_NE(ll.find(".gp.walk"), std::string::npos);
+  EXPECT_NE(ll.find("llvm.prefetch"), std::string::npos);
+  auto fn = reinterpret_cast<Fn>(mod.Address("l29_fp"));
+  ASSERT_NE(fn, nullptr);
+
+  constexpr int64_t kGpWs = int64_t{1} << 30;
+  constexpr int64_t kSerialWs = 1024;
+  auto run_case = [&](size_t mask, size_t fill, size_t n, int64_t begin,
+                      const std::string& what) {
+    // Clustered buckets (`key % 37`) at high load build long probe runs.
+    std::vector<int64_t> tbl(2U * (mask + 1U), -1);
+    auto bucket_of = [&](int64_t key) {
+      return static_cast<int64_t>(static_cast<uint64_t>(key % 37) & mask);
+    };
+    for (size_t i = 0; i < fill; ++i) {
+      const auto key = static_cast<int64_t>(3 * i + 1);
+      auto p = static_cast<size_t>(bucket_of(key));
+      while (tbl[2U * p + 1U] != -1) p = (p + 1U) & mask;
+      tbl[2U * p] = key;
+      tbl[2U * p + 1U] = static_cast<int64_t>(i);
+    }
+    std::vector<int64_t> keys(n);
+    alignas(64) std::array<int64_t, 1024 + 256> mbuf{};
+    for (size_t r = 0; r < n; ++r) {
+      keys[r] = r % 3 == 0 ? static_cast<int64_t>(3 * (r % (fill + 5)) + 1)
+                           : static_cast<int64_t>(3 * r + 2);
+    }
+    for (size_t r = static_cast<size_t>(begin); r < n; ++r) {
+      mbuf[r - static_cast<size_t>(begin)] = bucket_of(keys[r]);
+    }
+    std::vector<uint32_t> want_op, want_ob;
+    for (size_t r = static_cast<size_t>(begin); r < n; ++r) {
+      const auto h = static_cast<size_t>(bucket_of(keys[r]));
+      size_t p = h;
+      int64_t found = -1;
+      while (true) {
+        const int64_t hd = tbl[2U * p + 1U];
+        if (hd == -1) break;
+        if (tbl[2U * p] == keys[r]) {
+          found = hd;
+          break;
+        }
+        p = (p + 1U) & mask;
+        if (p == h) break;
+      }
+      if (found != -1) {
+        want_op.push_back(static_cast<uint32_t>(r));
+        want_ob.push_back(static_cast<uint32_t>(found));
+      }
+    }
+    for (const int64_t ws : {kGpWs, kSerialWs}) {
+      std::vector<uint32_t> op(n + 1U, 0xDEADBEEFU), ob(n + 1U, 0xDEADBEEFU);
+      const int64_t got =
+          fn(keys.data(), tbl.data(), mbuf.data(), op.data(), ob.data(),
+             static_cast<int64_t>(mask), begin, static_cast<int64_t>(n), ws);
+      ASSERT_EQ(got, static_cast<int64_t>(want_op.size()))
+          << what << " ws=" << ws;
+      op.resize(want_op.size());
+      ob.resize(want_ob.size());
+      EXPECT_EQ(op, want_op) << what << " ws=" << ws;
+      EXPECT_EQ(ob, want_ob) << what << " ws=" << ws;
+    }
+  };
+  for (const size_t n : {size_t{0}, size_t{1}, size_t{31}, size_t{32},
+                         size_t{33}, size_t{71}, size_t{1024}}) {
+    run_case(1023U, 900U, n, 0, "dense n=" + std::to_string(n));
+  }
+  run_case(1023U, 900U, 1024U, 5, "begin=5");
+  run_case(1023U, 0U, 256U, 0, "empty table");
+  run_case(63U, 64U, 200U, 0, "full table wrap");
+}
+
+TEST(LambSsaTest, L29GroupPrefetchRemapsS0DefinedSecondaryBase) {
+  // The secondary chained load `next[cur]` reads through a per-row base
+  // pointer loaded in S0, so its prefetch must use the spilled row value.
+  auto make = [](const std::string& name, uint32_t cap) {
+    LambSsaBuilder b(name, SsaType::I64(), "l29_s0b");
+    const uint8_t a_keys = b.AddAliasDomain("keys", /*readonly=*/true);
+    const uint8_t a_heads = b.AddAliasDomain("heads", /*readonly=*/true);
+    const uint8_t a_nkey = b.AddAliasDomain("nkey", /*readonly=*/true);
+    const uint8_t a_bases = b.AddAliasDomain("bases", /*readonly=*/true);
+    const uint8_t a_nnext = b.AddAliasDomain("nnext", /*readonly=*/true);
+    const SsaValueId p_keys = b.AddParam(SsaParam{.name = "keys",
+                                                  .type = SsaType::Ptr(a_keys),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_heads =
+        b.AddParam(SsaParam{.name = "heads",
+                            .type = SsaType::Ptr(a_heads),
+                            .noalias = true,
+                            .readonly = true});
+    const SsaValueId p_nkey = b.AddParam(SsaParam{.name = "nkey",
+                                                  .type = SsaType::Ptr(a_nkey),
+                                                  .noalias = true,
+                                                  .readonly = true});
+    const SsaValueId p_bases =
+        b.AddParam(SsaParam{.name = "bases",
+                            .type = SsaType::Ptr(a_bases),
+                            .noalias = true,
+                            .readonly = true});
+    const SsaValueId p_n =
+        b.AddParam(SsaParam{.name = "n", .type = SsaType::I64()});
+    const GpScratch gp_scr = AddGpScratchParam(b);
+    const SsaValueId z = b.ConstI64(0);
+    const SsaValueId z32 = b.ConstI(SsaType::U32(), 0);
+    const SsaValueId end32 = b.ConstI(SsaType::U32(), UINT32_MAX);
+    auto lp =
+        b.BeginLoop(SsaRegionKind::kLoopVec, "s0b", z, p_n, std::array{z}, 1);
+    const SsaValueId key = b.LoadAt(p_keys, lp.iv, SsaType::I64());
+    const SsaValueId head = b.LoadAt(p_heads, lp.iv, SsaType::U32());
+    const SsaValueId next_base =
+        b.LoadAt(p_bases, lp.iv, SsaType::Ptr(a_nnext), 8);
+    auto wh = b.BeginWhile("s0b.w", std::array{head});
+    const SsaValueId cur = wh.carried[0];
+    const SsaValueId is_end = b.ICmp(SsaCmpPred::kEq, cur, end32);
+    const SsaValueId safe = b.ZExt(b.Select(is_end, z32, cur), SsaType::I64());
+    const SsaValueId ck = b.LoadAt(p_nkey, safe, SsaType::I64());
+    b.SetInstLocality(ck, SsaMemLocality::kChained);
+    b.BreakIf(b.Or(is_end, b.ICmp(SsaCmpPred::kEq, ck, key)), std::array{cur});
+    const SsaValueId nxt = b.LoadAt(next_base, safe, SsaType::U32());
+    const SsaValueId res = b.EndLoop(wh, std::array{nxt})[0];
+    const SsaValueId hit = b.ICmp(SsaCmpPred::kNe, res, end32);
+    const auto out = b.EndLoop(
+        lp, std::array{b.Add(lp.carried[0], b.Select(hit, b.ConstI64(1), z))});
+    b.Return(out[0]);
+    if (cap > 0U) AttachGpScratch(b, lp.region, gp_scr, cap);
+    return std::move(b).Finish();
+  };
+  LambSsaOptOptions opts;
+  opts.allow_stack_scratch = false;
+  opts.working_set.regime = SsaWorkingSetRegime::kExceedsL3Amac;
+  LambSsaProgram lowered = make("l29_s0b_opt", 2048U);
+  const auto st = OptimizeLambSsa(lowered, opts);
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_EQ(st.Value().amac_loops_lowered, 1U);
+  EXPECT_TRUE(VerifyLambSsa(lowered).ok());
+  const GpLoweredShape shape = InspectGpLowering(lowered);
+  EXPECT_EQ(shape.s1_prefetches, 2U);
+  EXPECT_EQ(shape.hop_prefetches, 2U);
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+  using Fn = int64_t (*)(const int64_t*, const uint32_t*, const int64_t*,
+                         const uint32_t* const*, int64_t, uint8_t*);
+  LambSsaOptOptions ref_opts = opts;
+  ref_opts.enable_micro_buffer = false;
+  auto gp_mod =
+      CompileLambSsaModule(make("l29_s0b", 2048U),
+                           jit_detail::JitCompileTier::kTierA, "l29_s0b", opts);
+  auto ref_mod = CompileLambSsaModule(make("l29_s0b_ref", 0U),
+                                      jit_detail::JitCompileTier::kTierA,
+                                      "l29_s0b_ref", ref_opts);
+  ASSERT_TRUE(gp_mod.Valid() && ref_mod.Valid());
+  auto gp_fn = reinterpret_cast<Fn>(gp_mod.Address("l29_s0b"));
+  auto ref_fn = reinterpret_cast<Fn>(ref_mod.Address("l29_s0b_ref"));
+  ASSERT_NE(gp_fn, nullptr);
+  ASSERT_NE(ref_fn, nullptr);
+
+  const GpChainData d = MakeGpChainData(200U, /*all_empty=*/false);
+  // Two copies of `next[]` so rows really use different base pointers.
+  const std::vector<uint32_t> next_a = d.nnext;
+  const std::vector<uint32_t> next_b = d.nnext;
+  std::vector<const uint32_t*> bases(d.keys.size());
+  for (size_t i = 0; i < bases.size(); ++i) {
+    bases[i] = i % 2 == 0 ? next_a.data() : next_b.data();
+  }
+  alignas(64) std::array<uint8_t, 2048> scratch{};
+  const auto n = static_cast<int64_t>(d.keys.size());
+
+  const int64_t want = ref_fn(d.keys.data(), d.heads.data(), d.nkey.data(),
+                              bases.data(), n, nullptr);
+  const int64_t got = gp_fn(d.keys.data(), d.heads.data(), d.nkey.data(),
+                            bases.data(), n, scratch.data());
+
+  EXPECT_EQ(got, want);
+  EXPECT_GT(want, 0);
 }
 
 TEST(LambSsaTest, SsaFactTableMeetLatticeLaws) {
