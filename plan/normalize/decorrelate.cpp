@@ -2886,7 +2886,10 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   // WITH TIES + OFFSET > 0 cannot be expressed with RANK() alone (e.g.
   // [1,1,2] LIMIT 1 OFFSET 1 WITH TIES has RANK [1,1,3]).
   if (!CanRewriteLimitViaRankingWindow(limit_count, limit_offset, with_ties,
-                                       !order_terms.empty())) {
+                                       !order_terms.empty()) ||
+      !AllSafeForPushdown(ctx_memo, order_exprs) ||
+      !SubtreeCannotThrow(*(*below)->kids[0], ctx_memo) ||
+      SubtreeHasVolatileOrSample(*inner) || SubtreeHasQueryOrParam(*inner)) {
     return false;
   }
   const bool exposes_rhs = kind == JoinKind::kInner ||

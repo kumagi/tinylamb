@@ -31,6 +31,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/lambda_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades.hpp"
@@ -3925,6 +3926,127 @@ TEST(DecorrelateTest, CorrelatedUnboundedOffsetExecutesEndToEnd) {
   EXPECT_NE(err_ne.find("more than one row"), std::string::npos) << err_ne;
   EXPECT_NE(err_guard.find("more than one row"), std::string::npos)
       << err_guard;
+}
+
+TEST(DecorrelateTest, LimitOrTopNRankingWindowGuardsUnsafeSubtrees) {
+  cascades::Memo memo = MakeMultiTableMemo();
+
+  auto mk_limit_tree = [&](std::unique_ptr<LogicalNode> base,
+                           std::optional<size_t> count, size_t offset,
+                           Expression order_expr,
+                           JoinKind kind = JoinKind::kSingle) {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("b", "k", "a", "k")},
+        std::move(base));
+    std::unique_ptr<LogicalNode> inner;
+    if (order_expr != nullptr) {
+      LE sort_le{.operation = LO::kSort,
+                 .target_list = {NamedExpression("ord", std::move(order_expr))},
+                 .sort_ascending = {true}};
+      sel = MakeUnaryLogicalNode(std::move(sort_le), std::move(sel));
+    }
+    inner = MakeUnaryLogicalNode(LE{.operation = LO::kLimit,
+                                    .limit_count = count,
+                                    .limit_offset = offset},
+                                 std::move(sel));
+    return LogicalTree{.root = MakeApply(MakeScan("a"), std::move(inner),
+                                         static_cast<uint8_t>(kind))};
+  };
+
+  auto has_ranking_window = [](const LogicalNode& root) {
+    return ContainsOp(root, LO::kWindow) && !ContainsOp(root, LO::kApply);
+  };
+  auto find_tag = [](auto& self, const LogicalNode& n,
+                     const char* tag) -> const LogicalNode* {
+    if (n.tag_hint == tag) {
+      return &n;
+    }
+    for (const auto& k : n.kids) {
+      if (k != nullptr) {
+        if (const LogicalNode* hit = self(self, *k, tag)) {
+          return hit;
+        }
+      }
+    }
+    return nullptr;
+  };
+
+  for (const std::optional<size_t> count :
+       {std::optional<size_t>{1}, std::optional<size_t>{std::nullopt}}) {
+    // 1. Throwing ORDER BY expression (1 / b.v) must bypass
+    //    TryDecorrelateLimitOrTopN (never emitting decorr_limit_win above raw
+    //    scan b); if TryPushDependentJoin handles it, it must wrap the D-join
+    //    (djoin_limit_win) over a domain-filtered join.
+    {
+      const Expression div_expr =
+          BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                              ColumnValueExp(ColumnName("b", "v")));
+      LogicalTree tree = mk_limit_tree(MakeScan("b"), count, 2, div_expr);
+      const size_t rewrites = DecorrelateTree(tree.root, &memo);
+      EXPECT_EQ(find_tag(find_tag, *tree.root, "decorr_limit_win"), nullptr);
+      if (rewrites > 0) {
+        const LogicalNode* djoin_win =
+            find_tag(find_tag, *tree.root, "djoin_limit_win");
+        ASSERT_NE(djoin_win, nullptr);
+        EXPECT_TRUE(ContainsOp(*djoin_win, LO::kJoin));
+      } else {
+        EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      }
+    }
+
+    // 2. Throwing expression beneath kSelection.
+    {
+      const Expression div_expr =
+          BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), BO::kDivide,
+                              ColumnValueExp(ColumnName("b", "v")));
+      std::unique_ptr<LogicalNode> throwing_proj = MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection,
+             .target_list = {
+                 NamedExpression("k", ColumnValueExp(ColumnName("b", "k"))),
+                 NamedExpression("v", ColumnValueExp(ColumnName("b", "v"))),
+                 NamedExpression("inv", div_expr)}},
+          MakeScan("b"));
+      LogicalTree tree = mk_limit_tree(std::move(throwing_proj), count, 2,
+                                       ColumnValueExp(ColumnName("b", "v")));
+      EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+      EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      EXPECT_FALSE(has_ranking_window(*tree.root));
+    }
+
+    // 3a. Volatile ORDER BY expression (RAND()).
+    {
+      LogicalTree tree =
+          mk_limit_tree(MakeScan("b"), count, 2, FunctionCallExp("RAND", {}));
+      EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+      EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      EXPECT_FALSE(has_ranking_window(*tree.root));
+    }
+
+    // 3b. Inner kSample beneath kSelection.
+    {
+      std::unique_ptr<LogicalNode> sampled = MakeUnaryLogicalNode(
+          LE{.operation = LO::kSample,
+             .sample_size = ConstantValueExp(Value(int64_t{1}))},
+          MakeScan("b"));
+      LogicalTree tree = mk_limit_tree(std::move(sampled), count, 2,
+                                       ColumnValueExp(ColumnName("b", "v")));
+      EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+      EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      EXPECT_FALSE(has_ranking_window(*tree.root));
+    }
+
+    // 4. Parameter slot inside ORDER BY expression.
+    {
+      LogicalTree tree = mk_limit_tree(
+          MakeScan("b"), count, 2,
+          BinaryExpressionExp(
+              ColumnValueExp(ColumnName("b", "v")), BO::kAdd,
+              std::make_shared<ParameterSlot>(0, Value(int64_t{1}))));
+      EXPECT_EQ(DecorrelateTree(tree.root, &memo), 0U);
+      EXPECT_TRUE(ContainsOp(*tree.root, LO::kApply));
+      EXPECT_FALSE(has_ranking_window(*tree.root));
+    }
+  }
 }
 
 }  // namespace
