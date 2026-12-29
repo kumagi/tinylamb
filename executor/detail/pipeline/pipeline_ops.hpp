@@ -591,6 +591,8 @@ class ParallelTableScanSource final : public PipelineSource {
   struct AdaptiveClusterState {
     static constexpr size_t kMaxSimple = 16;
     static constexpr size_t kMaxRf = 8;
+    static constexpr size_t kMaxVarcharRf = 7;
+    static constexpr size_t kMaxCompositeRf = 7;
     static constexpr uint64_t kReevalStride = 16;
     static constexpr uint64_t kDecayThreshold = 65536;
     struct Entry {
@@ -605,6 +607,15 @@ class ParallelTableScanSource final : public PipelineSource {
     std::array<Entry, kMaxRf> rf{};
     size_t rf_count{0};
     uint64_t rf_batches{0};
+    std::array<uint8_t, kMaxRf> rf_order{};
+    size_t rf_order_count{0};
+    uint64_t rf_order_batches{0};
+    std::array<uint8_t, kMaxVarcharRf> vf_order{};
+    size_t vf_order_count{0};
+    uint64_t vf_order_batches{0};
+    std::array<uint8_t, kMaxCompositeRf> cf_order{};
+    size_t cf_order_count{0};
+    uint64_t cf_order_batches{0};
     bool prefer_bitmask{false};
     bool repr_initialized{false};
     uint64_t sel_seen{0};
@@ -621,7 +632,12 @@ class ParallelTableScanSource final : public PipelineSource {
       TileArena& arena, TileView* out);
   [[nodiscard]] Status FilterTileRowsForTest(
       PipelineContext* ctx, const TileView& tile,
-      std::vector<uint32_t>* out_sel) const;
+      std::vector<uint32_t>* out_sel,
+      AdaptiveClusterState* adaptive = nullptr) const;
+  [[nodiscard]] std::vector<slot_t> RuntimeFilterColumnsForTest() const;
+  [[nodiscard]] std::vector<slot_t> VarcharRuntimeFilterColumnsForTest() const;
+  [[nodiscard]] std::vector<std::vector<slot_t>>
+  CompositeRuntimeFilterColumnsForTest() const;
 
  private:
   struct IntRuntimeFilterEntry {

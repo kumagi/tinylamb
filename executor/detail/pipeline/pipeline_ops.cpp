@@ -1399,6 +1399,188 @@ void MaybeReorderAdaptiveClusters(AdaptiveClusterState::Entry* entries,
   }
 }
 
+struct RuntimeFilterOrderKey {
+  uint8_t tier{4};
+  uint32_t pass_rate_micros{0};
+  uint8_t non_dense{1};
+  uint8_t orig_idx{0};
+  bool operator<(const RuntimeFilterOrderKey& o) const noexcept {
+    if (tier != o.tier) return tier < o.tier;
+    if (pass_rate_micros != o.pass_rate_micros) {
+      return pass_rate_micros < o.pass_rate_micros;
+    }
+    if (non_dense != o.non_dense) return non_dense < o.non_dense;
+    return orig_idx < o.orig_idx;
+  }
+};
+
+// Strict weak ordering over immutable snapshot keys (safe under concurrent
+// ObservedPassRate()/IsDynamicallyBypassed() updates from scan workers).
+[[nodiscard]] RuntimeFilterOrderKey ComputeRuntimeFilterOrderKey(
+    const RuntimeFilterGroup* grp, size_t orig_idx) noexcept {
+  RuntimeFilterOrderKey key;
+  key.orig_idx = static_cast<uint8_t>(orig_idx);
+  if (grp == nullptr) {
+    key.tier = 4;
+    return key;
+  }
+  if (grp->RejectsAll()) {
+    key.tier = 0;
+    return key;
+  }
+  if (grp->IsDynamicallyBypassed()) {
+    key.tier = 3;
+    return key;
+  }
+  key.non_dense = grp->has_dense_bits() ? 0U : 1U;
+  const double rate = grp->ObservedPassRate();
+  if (rate >= 0.0) {
+    key.tier = 1;
+    const double clamped = std::clamp(rate, 0.0, 1.0);
+    key.pass_rate_micros = static_cast<uint32_t>(std::llround(clamped * 1e6));
+  } else {
+    key.tier = 2;
+  }
+  return key;
+}
+
+template <size_t MaxN, typename FilterVec>
+void ComputeRuntimeFilterOrder(const FilterVec& filters,
+                               std::array<uint8_t, MaxN>* out_order) noexcept {
+  const size_t n = std::min(filters.size(), MaxN);
+  std::array<RuntimeFilterOrderKey, MaxN> keys{};
+  for (size_t i = 0; i < n; ++i) {
+    keys[i] = ComputeRuntimeFilterOrderKey(filters[i].group.get(), i);
+    (*out_order)[i] = static_cast<uint8_t>(i);
+  }
+  for (size_t i = 1; i < n; ++i) {
+    const uint8_t cur_idx = (*out_order)[i];
+    const RuntimeFilterOrderKey cur_key = keys[cur_idx];
+    size_t j = i;
+    while (j > 0 && cur_key < keys[(*out_order)[j - 1]]) {
+      (*out_order)[j] = (*out_order)[j - 1];
+      --j;
+    }
+    (*out_order)[j] = cur_idx;
+  }
+}
+
+template <size_t MaxN, typename FilterVec>
+void SortRuntimeFiltersBySelectivity(FilterVec* filters) {
+  const size_t n = filters->size();
+  if (n < 2U || n > MaxN) {
+    return;
+  }
+  std::array<uint8_t, MaxN> order{};
+  ComputeRuntimeFilterOrder<MaxN>(*filters, &order);
+  bool identity = true;
+  for (size_t i = 0; i < n; ++i) {
+    if (order[i] != i) {
+      identity = false;
+      break;
+    }
+  }
+  if (identity) {
+    return;
+  }
+  FilterVec reordered;
+  reordered.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    reordered.push_back(std::move((*filters)[order[i]]));
+  }
+  *filters = std::move(reordered);
+}
+
+template <size_t MaxN, typename FilterVec>
+[[nodiscard]] std::span<const uint8_t> RefreshWorkerRfOrder(
+    const FilterVec& filters, std::array<uint8_t, MaxN>* order,
+    size_t* order_count, uint64_t* order_batches,
+    PipelineContext* ctx) noexcept {
+  const size_t n = filters.size();
+  if (n < 2U || n > MaxN) {
+    return {};
+  }
+  const bool init = (*order_count != n);
+  const bool reeval =
+      init ||
+      ((++(*order_batches) % AdaptiveClusterState::kReevalStride) == 0U);
+  if (reeval) {
+    std::array<uint8_t, MaxN> before{};
+    if (!init) {
+      before = *order;
+    }
+    ComputeRuntimeFilterOrder<MaxN>(filters, order);
+    *order_count = n;
+    if (init) {
+      *order_batches = 0;
+    } else if (ctx != nullptr && !std::equal(before.begin(), before.begin() + n,
+                                             order->begin())) {
+      ctx->s10_adaptive_reorders.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  return std::span<const uint8_t>(order->data(), n);
+}
+
+template <typename RuntimeFilters>
+void MaybeReorderAdaptiveRfEntries(const RuntimeFilters& runtime_filters,
+                                   AdaptiveClusterState::Entry* entries,
+                                   size_t count,
+                                   PipelineContext* ctx) noexcept {
+  if (count < 2U || count > AdaptiveClusterState::kMaxRf) {
+    return;
+  }
+  std::array<uint8_t, AdaptiveClusterState::kMaxRf> before{};
+  std::array<RuntimeFilterOrderKey, AdaptiveClusterState::kMaxRf> keys{};
+  bool decay = false;
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t idx = entries[i].idx;
+    before[i] = idx;
+    if (entries[i].seen >= AdaptiveClusterState::kDecayThreshold) {
+      decay = true;
+    }
+    const RuntimeFilterGroup* grp = idx < runtime_filters.size()
+                                        ? runtime_filters[idx].group.get()
+                                        : nullptr;
+    RuntimeFilterOrderKey key = ComputeRuntimeFilterOrderKey(grp, idx);
+    if (key.tier == 2U && entries[i].seen > 0U) {
+      key.tier = 1U;
+      const uint64_t kept = entries[i].seen > entries[i].rejected
+                                ? (entries[i].seen - entries[i].rejected)
+                                : 0U;
+      const double local_pass =
+          static_cast<double>(kept) / static_cast<double>(entries[i].seen);
+      key.pass_rate_micros =
+          static_cast<uint32_t>(std::llround(local_pass * 1e6));
+    }
+    keys[i] = key;
+  }
+  for (size_t i = 1; i < count; ++i) {
+    const AdaptiveClusterState::Entry cur_e = entries[i];
+    const RuntimeFilterOrderKey cur_k = keys[i];
+    size_t j = i;
+    while (j > 0 && cur_k < keys[j - 1]) {
+      entries[j] = entries[j - 1];
+      keys[j] = keys[j - 1];
+      --j;
+    }
+    entries[j] = cur_e;
+    keys[j] = cur_k;
+  }
+  bool changed = false;
+  for (size_t i = 0; i < count; ++i) {
+    if (entries[i].idx != before[i]) {
+      changed = true;
+    }
+    if (decay) {
+      entries[i].seen >>= 1U;
+      entries[i].rejected >>= 1U;
+    }
+  }
+  if (changed && ctx != nullptr) {
+    ctx->s10_adaptive_reorders.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
 void UpdateAdaptiveMaskRepr(AdaptiveClusterState* st, size_t batch_n,
                             size_t kept_n, PipelineContext* ctx) noexcept {
   if (st == nullptr || batch_n == 0U) return;
@@ -2757,6 +2939,9 @@ bool IsMemcomparableByteRfType(ValueType t) noexcept {
   if (v.IsNull()) {
     return true;
   }
+  if (grp.IsDynamicallyBypassed()) {
+    return false;
+  }
   if (col_type == ValueType::kVarChar || col_type == ValueType::kBytes) {
     return v.type == col_type && grp.RejectString(v.value.varchar_value);
   }
@@ -2795,6 +2980,8 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
     }
     varchar_runtime_filters_.push_back(
         {.group = group, .table_col = tcol, .output_col = read_col});
+    SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxVarcharRf>(
+        &varchar_runtime_filters_);
     NoteRuntimeFilterAttached();
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
                                 group);
@@ -2809,6 +2996,8 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
     }
     varchar_runtime_filters_.push_back(
         {.group = group, .table_col = tcol, .output_col = read_col});
+    SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxVarcharRf>(
+        &varchar_runtime_filters_);
     NoteRuntimeFilterAttached();
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, true, false,
                                 group);
@@ -2828,6 +3017,8 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
                                 .table_col = tcol,
                                 .output_col = read_col,
                                 .type = ValueType::kDouble});
+    SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxRf>(
+        &runtime_filters_);
     NoteRuntimeFilterAttached();
     RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, false,
                                 false, group);
@@ -2843,6 +3034,8 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
                               .table_col = tcol,
                               .output_col = read_col,
                               .type = type});
+  SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxRf>(
+      &runtime_filters_);
   NoteRuntimeFilterAttached();
   RecordRuntimeFilterPushdown(std::string(schema.Name()), {tcol}, false, false,
                               group);
@@ -2889,6 +3082,8 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
       .types = types,
       .case_insensitive = case_insensitive,
   });
+  SortRuntimeFiltersBySelectivity<AdaptiveClusterState::kMaxCompositeRf>(
+      &composite_runtime_filters_);
   NoteRuntimeFilterAttached();
   RecordRuntimeFilterPushdown(std::string(schema.Name()), std::move(tcols),
                               true, true, group);
@@ -6932,12 +7127,16 @@ namespace {
 
 void ApplyCompositeRuntimeFiltersToTile(
     const TileView& tile, std::span<const CompositeRuntimeFilterEntry> filters,
-    std::vector<uint32_t>* sel, std::string* tuple_buf) noexcept {
+    std::vector<uint32_t>* sel, std::string* tuple_buf,
+    std::span<const uint8_t> order = {}) noexcept {
   if (filters.empty() || sel->empty()) {
     return;
   }
   const bool has_sel = tile.HasSelection();
-  for (const auto& cf : filters) {
+  const size_t n_cf = filters.size();
+  const bool use_order = order.size() == n_cf;
+  for (size_t cfi = 0; cfi < n_cf; ++cfi) {
+    const auto& cf = filters[use_order ? order[cfi] : cfi];
     if (cf.group == nullptr) {
       continue;
     }
@@ -6970,6 +7169,50 @@ void ApplyCompositeRuntimeFiltersToTile(
       cf.group->RecordRejected(before);
       sel->clear();
       return;
+    }
+    if (cf.group->IsDynamicallyBypassed()) {
+      bool any_nullable = false;
+      for (size_t j = 0; j < k; ++j) {
+        if (cf.output_cols[j] < tile.ColumnCount() &&
+            tile.Col(cf.output_cols[j]).HasNulls()) {
+          any_nullable = true;
+          break;
+        }
+      }
+      if (!has_sel && !any_nullable) {
+        continue;
+      }
+      size_t out_idx = 0;
+      for (size_t i = 0; i < before; ++i) {
+        const uint32_t r = (*sel)[i];
+        const uint32_t pr = has_sel ? tile.MapRow(r) : r;
+        if (pr == kNullRowIndex) {
+          continue;
+        }
+        bool any_null = false;
+        if (any_nullable) {
+          for (size_t j = 0; j < k; ++j) {
+            if (cf.output_cols[j] < tile.ColumnCount()) {
+              const TileColumnView& col = tile.Col(cf.output_cols[j]);
+              if (col.HasNulls() && col.IsNullPhysical(pr)) {
+                any_null = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!any_null) {
+          (*sel)[out_idx++] = r;
+        }
+      }
+      if (before > out_idx) {
+        cf.group->RecordRejected(before - out_idx);
+      }
+      sel->resize(out_idx);
+      if (out_idx == 0) {
+        return;
+      }
+      continue;
     }
     bool supported = true;
     bool all_int = true;
@@ -7123,7 +7366,11 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
     if (!HasRuntimeFilters() || w->filter_sel.empty()) {
       return;
     }
-    for (const auto& rf : runtime_filters_) {
+    const auto rf_order = RefreshWorkerRfOrder<AdaptiveClusterState::kMaxRf>(
+        runtime_filters_, &w->pred_order.rf_order,
+        &w->pred_order.rf_order_count, &w->pred_order.rf_order_batches, ctx);
+    for (size_t rfi = 0; rfi < runtime_filters_.size(); ++rfi) {
+      const auto& rf = runtime_filters_[rf_order.empty() ? rfi : rf_order[rfi]];
       if (rf.group == nullptr) {
         continue;
       }
@@ -7143,6 +7390,29 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
         return;
       }
       if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef) {
+        continue;
+      }
+      if (rf.group->IsDynamicallyBypassed()) {
+        const bool has_nulls = col.HasNulls();
+        if (!has_sel && !has_nulls) {
+          continue;
+        }
+        const size_t before = w->filter_sel.size();
+        size_t out_idx = 0;
+        for (size_t i = 0; i < before; ++i) {
+          const uint32_t r = w->filter_sel[i];
+          const uint32_t pr = has_sel ? tile.MapRow(r) : r;
+          if (pr != kNullRowIndex && (!has_nulls || !col.IsNullPhysical(pr))) {
+            w->filter_sel[out_idx++] = r;
+          }
+        }
+        if (before > out_idx) {
+          rf.group->RecordRejected(before - out_idx);
+        }
+        w->filter_sel.resize(out_idx);
+        if (out_idx == 0) {
+          return;
+        }
         continue;
       }
       if (col.logical_type == ValueType::kDouble) {
@@ -7207,7 +7477,14 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
         return;
       }
     }
-    for (const auto& vf : varchar_runtime_filters_) {
+    const auto vf_order =
+        RefreshWorkerRfOrder<AdaptiveClusterState::kMaxVarcharRf>(
+            varchar_runtime_filters_, &w->pred_order.vf_order,
+            &w->pred_order.vf_order_count, &w->pred_order.vf_order_batches,
+            ctx);
+    for (size_t vfi = 0; vfi < varchar_runtime_filters_.size(); ++vfi) {
+      const auto& vf =
+          varchar_runtime_filters_[vf_order.empty() ? vfi : vf_order[vfi]];
       if (vf.group == nullptr) {
         continue;
       }
@@ -7234,6 +7511,28 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
       }
       const bool has_nulls = col.HasNulls();
       const RuntimeFilterGroup& grp = *vf.group;
+      if (grp.IsDynamicallyBypassed()) {
+        if (!has_sel && !has_nulls) {
+          continue;
+        }
+        const size_t before = w->filter_sel.size();
+        size_t out_idx = 0;
+        for (size_t i = 0; i < before; ++i) {
+          const uint32_t r = w->filter_sel[i];
+          const uint32_t pr = has_sel ? tile.MapRow(r) : r;
+          if (pr != kNullRowIndex && (!has_nulls || !col.IsNullPhysical(pr))) {
+            w->filter_sel[out_idx++] = r;
+          }
+        }
+        if (before > out_idx) {
+          grp.RecordRejected(before - out_idx);
+        }
+        w->filter_sel.resize(out_idx);
+        if (out_idx == 0) {
+          return;
+        }
+        continue;
+      }
       const size_t before = w->filter_sel.size();
       size_t out_idx = 0;
       if ((col.logical_type == ValueType::kVarChar ||
@@ -7277,8 +7576,13 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
         return;
       }
     }
+    const auto cf_order =
+        RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+            composite_runtime_filters_, &w->pred_order.cf_order,
+            &w->pred_order.cf_order_count, &w->pred_order.cf_order_batches,
+            ctx);
     ApplyCompositeRuntimeFiltersToTile(tile, composite_runtime_filters_,
-                                       &w->filter_sel, &w->tuple_buf);
+                                       &w->filter_sel, &w->tuple_buf, cf_order);
   };
   if (row_filter_ == nullptr) {
     w->filter_sel.resize(n);
@@ -9829,8 +10133,14 @@ bool EvalLSTableBlockFilter(
     if (use_adaptive_rf && adaptive->rf_count != n_rf) {
       adaptive->rf_count = n_rf;
       adaptive->rf_batches = 0;
+      std::array<uint8_t, AdaptiveClusterState::kMaxRf> init_order{};
+      ComputeRuntimeFilterOrder<AdaptiveClusterState::kMaxRf>(runtime_filters,
+                                                              &init_order);
       for (size_t i = 0; i < n_rf; ++i) {
-        adaptive->rf[i] = {static_cast<uint8_t>(i), 3, 0, 0};
+        const uint8_t idx = init_order[i];
+        const bool dense = runtime_filters[idx].group != nullptr &&
+                           runtime_filters[idx].group->has_dense_bits();
+        adaptive->rf[i] = {idx, static_cast<uint8_t>(dense ? 2U : 3U), 0, 0};
       }
     }
     for (size_t rfi = 0; rfi < n_rf; ++rfi) {
@@ -9857,6 +10167,25 @@ bool EvalLSTableBlockFilter(
                                  ? (cb.Nulls().data() + r0)
                                  : nullptr;
       const RuntimeFilterGroup& grp = *rf.group;
+      if (grp.IsDynamicallyBypassed()) {
+        if (nulls != nullptr) {
+          apply_all_true(nulls, first, out_sel);
+          const size_t after = first ? take : out_sel->size();
+          if (before > after) {
+            grp.RecordRejected(before - after);
+          }
+          if (!first && out_sel->empty()) {
+            if (use_adaptive_rf &&
+                (++adaptive->rf_batches %
+                 AdaptiveClusterState::kReevalStride) == 0U) {
+              MaybeReorderAdaptiveRfEntries(runtime_filters,
+                                            adaptive->rf.data(), n_rf, ctx);
+            }
+            return true;
+          }
+        }
+        continue;
+      }
       if (cb.int_cells.empty() && cb.for_width == 0 &&
           !HasValidLSTablePaxBlock(cb, block.row_count)) {
         if (grp.Reject(cb.for_base)) {
@@ -9907,14 +10236,16 @@ bool EvalLSTableBlockFilter(
       if (!first && out_sel->empty()) {
         if (use_adaptive_rf && (++adaptive->rf_batches %
                                 AdaptiveClusterState::kReevalStride) == 0U) {
-          MaybeReorderAdaptiveClusters(adaptive->rf.data(), n_rf, ctx);
+          MaybeReorderAdaptiveRfEntries(runtime_filters, adaptive->rf.data(),
+                                        n_rf, ctx);
         }
         return true;
       }
     }
     if (use_adaptive_rf &&
         (++adaptive->rf_batches % AdaptiveClusterState::kReevalStride) == 0U) {
-      MaybeReorderAdaptiveClusters(adaptive->rf.data(), n_rf, ctx);
+      MaybeReorderAdaptiveRfEntries(runtime_filters, adaptive->rf.data(), n_rf,
+                                    ctx);
     }
   }
   if (has_column_payload && row_filter != nullptr) {
@@ -9998,9 +10329,13 @@ bool CanEvalCompositeRuntimeFiltersOnLSTableBlock(
 void ApplyCompositeRuntimeFiltersOnLSTableBlock(
     const LSTablePageBlock& block, uint32_t r0, size_t take,
     std::span<const CompositeRuntimeFilterEntry> filters, bool& first,
-    std::vector<uint32_t>* out_sel, std::string* tuple_buf) noexcept {
+    std::vector<uint32_t>* out_sel, std::string* tuple_buf,
+    std::span<const uint8_t> order = {}) noexcept {
   const size_t slice_end = static_cast<size_t>(r0) + take;
-  for (const auto& cf : filters) {
+  const size_t n_cf = filters.size();
+  const bool use_order = order.size() == n_cf;
+  for (size_t cfi = 0; cfi < n_cf; ++cfi) {
+    const auto& cf = filters[use_order ? order[cfi] : cfi];
     if (cf.group == nullptr) {
       continue;
     }
@@ -10028,6 +10363,35 @@ void ApplyCompositeRuntimeFiltersOnLSTableBlock(
     }
     const size_t k = cf.table_cols.size();
     const RuntimeFilterGroup& grp = *cf.group;
+    if (grp.IsDynamicallyBypassed()) {
+      const bool any_nullable =
+          std::ranges::any_of(cf.table_cols, [&](slot_t tc) noexcept {
+            const LSTableColumnBlock& cb = block.columns[tc];
+            return cb.has_null && cb.Nulls().size() >= slice_end;
+          });
+      if (!any_nullable) {
+        continue;
+      }
+      FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+        const size_t row_idx = static_cast<size_t>(r0) + r;
+        for (size_t j = 0; j < k; ++j) {
+          const LSTableColumnBlock& cb = block.columns[cf.table_cols[j]];
+          if (cb.has_null && cb.Nulls().size() >= slice_end &&
+              cb.Nulls()[row_idx] != 0U) {
+            return false;
+          }
+        }
+        return true;
+      });
+      first = false;
+      if (before > out_sel->size()) {
+        grp.RecordRejected(before - out_sel->size());
+      }
+      if (out_sel->empty()) {
+        return;
+      }
+      continue;
+    }
     bool all_int = true;
     for (size_t j = 0; j < k; ++j) {
       if (block.columns[cf.table_cols[j]].type == ValueType::kVarChar) {
@@ -10160,7 +10524,15 @@ bool EvalLSTableBlockSimpleWithBuf(
           adaptive)) {
     return false;
   }
-  for (const auto& vf : varchar_runtime_filters) {
+  const std::span<const uint8_t> vf_order =
+      adaptive != nullptr
+          ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxVarcharRf>(
+                varchar_runtime_filters, &adaptive->vf_order,
+                &adaptive->vf_order_count, &adaptive->vf_order_batches, ctx)
+          : std::span<const uint8_t>{};
+  for (size_t vfi = 0; vfi < varchar_runtime_filters.size(); ++vfi) {
+    const auto& vf =
+        varchar_runtime_filters[vf_order.empty() ? vfi : vf_order[vfi]];
     if (vf.group == nullptr) {
       continue;
     }
@@ -10183,6 +10555,20 @@ bool EvalLSTableBlockSimpleWithBuf(
                                ? (cb.Nulls().data() + r0)
                                : nullptr;
     const RuntimeFilterGroup& grp = *vf.group;
+    if (grp.IsDynamicallyBypassed()) {
+      if (nulls != nullptr) {
+        FilterIndices(take, first, out_sel,
+                      [&](size_t r) noexcept { return nulls[r] == 0U; });
+        first = false;
+        if (before > out_sel->size()) {
+          grp.RecordRejected(before - out_sel->size());
+        }
+        if (out_sel->empty()) {
+          return true;
+        }
+      }
+      continue;
+    }
     const bool has_narrow_dict = cb.dict != nullptr && cb.dict->active &&
                                  !cb.is_const_code &&
                                  cb.dict_codes.size() >= slice_end;
@@ -10212,8 +10598,15 @@ bool EvalLSTableBlockSimpleWithBuf(
     }
   }
   if (!composite_runtime_filters.empty()) {
-    ApplyCompositeRuntimeFiltersOnLSTableBlock(
-        block, r0, take, composite_runtime_filters, first, out_sel, tuple_buf);
+    const std::span<const uint8_t> cf_order =
+        adaptive != nullptr
+            ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+                  composite_runtime_filters, &adaptive->cf_order,
+                  &adaptive->cf_order_count, &adaptive->cf_order_batches, ctx)
+            : std::span<const uint8_t>{};
+    ApplyCompositeRuntimeFiltersOnLSTableBlock(block, r0, take,
+                                               composite_runtime_filters, first,
+                                               out_sel, tuple_buf, cf_order);
     if (!first && out_sel->empty()) {
       return true;
     }
@@ -10630,12 +11023,19 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
         return true;
       }
       const LSTableColumnBlock& cb = blk.columns[rf.table_col];
+      if (cb.type == ValueType::kNull) {
+        rf.group->RecordRejected(slice_rows);
+        rf.group->RecordSampleRejectedBatch(slice_rows);
+        return true;
+      }
+      if (rf.group->IsDynamicallyBypassed()) {
+        continue;
+      }
       int64_t lo = 0;
       int64_t hi = 0;
-      if (cb.type == ValueType::kNull ||
-          (resolve_int_min_max(rf.table_col, cb, blk.row_count,
-                               block_all_visible, &lo, &hi) &&
-           rf.group->RejectRange(lo, hi))) {
+      if (resolve_int_min_max(rf.table_col, cb, blk.row_count,
+                              block_all_visible, &lo, &hi) &&
+          rf.group->RejectRange(lo, hi)) {
         rf.group->RecordRejected(slice_rows);
         rf.group->RecordSampleRejectedBatch(slice_rows);
         return true;
@@ -11140,9 +11540,15 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       if (direct && !composite_runtime_filters_.empty() &&
           !w.filter_sel.empty()) {
         bool cf_first = false;
+        const auto cf_order =
+            RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+                composite_runtime_filters_, &w.pred_order.cf_order,
+                &w.pred_order.cf_order_count, &w.pred_order.cf_order_batches,
+                ctx);
         ApplyCompositeRuntimeFiltersOnLSTableBlock(
             active_blk(bi), w.lstable_row_cursor, direct_take,
-            composite_runtime_filters_, cf_first, &w.filter_sel, &w.tuple_buf);
+            composite_runtime_filters_, cf_first, &w.filter_sel, &w.tuple_buf,
+            cf_order);
       }
     }
     if (!use_parachute_rows && !direct &&
@@ -11311,10 +11717,15 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           if (CanEvalCompositeRuntimeFiltersOnLSTableBlock(
                   active_blk(cur_bi), w.lstable_row_cursor, take,
                   composite_runtime_filters_)) {
+            const auto cf_order =
+                RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+                    composite_runtime_filters_, &w.pred_order.cf_order,
+                    &w.pred_order.cf_order_count,
+                    &w.pred_order.cf_order_batches, ctx);
             ApplyCompositeRuntimeFiltersOnLSTableBlock(
                 active_blk(cur_bi), w.lstable_row_cursor, take,
                 composite_runtime_filters_, pre_first, &w.filter_sel,
-                &w.tuple_buf);
+                &w.tuple_buf, cf_order);
           }
         }
         if (pre_first || w.filter_sel.size() == take) {
@@ -11479,14 +11890,51 @@ Status ParallelTableScanSource::GatherTileThroughScanWriterForTest(
 }
 
 Status ParallelTableScanSource::FilterTileRowsForTest(
-    PipelineContext* ctx, const TileView& tile,
-    std::vector<uint32_t>* out_sel) const {
+    PipelineContext* ctx, const TileView& tile, std::vector<uint32_t>* out_sel,
+    AdaptiveClusterState* adaptive) const {
   WorkerState w;
-  RETURN_IF_FAIL(FilterTileRows(ctx, tile, &w));
+  if (adaptive != nullptr) {
+    w.pred_order = *adaptive;
+  }
+  const Status st = FilterTileRows(ctx, tile, &w);
+  if (adaptive != nullptr) {
+    *adaptive = w.pred_order;
+  }
+  RETURN_IF_FAIL(st);
   if (out_sel != nullptr) {
     *out_sel = std::move(w.filter_sel);
   }
   return Status::kSuccess;
+}
+
+std::vector<slot_t> ParallelTableScanSource::RuntimeFilterColumnsForTest()
+    const {
+  std::vector<slot_t> cols;
+  cols.reserve(runtime_filters_.size());
+  for (const auto& rf : runtime_filters_) {
+    cols.push_back(rf.table_col);
+  }
+  return cols;
+}
+
+std::vector<slot_t>
+ParallelTableScanSource::VarcharRuntimeFilterColumnsForTest() const {
+  std::vector<slot_t> cols;
+  cols.reserve(varchar_runtime_filters_.size());
+  for (const auto& vf : varchar_runtime_filters_) {
+    cols.push_back(vf.table_col);
+  }
+  return cols;
+}
+
+std::vector<std::vector<slot_t>>
+ParallelTableScanSource::CompositeRuntimeFilterColumnsForTest() const {
+  std::vector<std::vector<slot_t>> cols;
+  cols.reserve(composite_runtime_filters_.size());
+  for (const auto& cf : composite_runtime_filters_) {
+    cols.push_back(cf.table_cols);
+  }
+  return cols;
 }
 
 StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
@@ -12671,6 +13119,24 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
                           (has_non_varchar_vf || !iter_enforces_varchar);
     const bool check_cf = !composite_runtime_filters_.empty() &&
                           !w.iter->EnforcesCompositeRuntimeFilters();
+    const auto rf_order =
+        has_double_rf ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxRf>(
+                            runtime_filters_, &w.pred_order.rf_order,
+                            &w.pred_order.rf_order_count,
+                            &w.pred_order.rf_order_batches, ctx)
+                      : std::span<const uint8_t>{};
+    const auto vf_order =
+        check_vf ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxVarcharRf>(
+                       varchar_runtime_filters_, &w.pred_order.vf_order,
+                       &w.pred_order.vf_order_count,
+                       &w.pred_order.vf_order_batches, ctx)
+                 : std::span<const uint8_t>{};
+    const auto cf_order =
+        check_cf ? RefreshWorkerRfOrder<AdaptiveClusterState::kMaxCompositeRf>(
+                       composite_runtime_filters_, &w.pred_order.cf_order,
+                       &w.pred_order.cf_order_count,
+                       &w.pred_order.cf_order_batches, ctx)
+                 : std::span<const uint8_t>{};
     while (w.iter->IsValid() && w.pending_rows.Size() < batch_cap) {
       const RowPosition position = w.iter->Position();
       Row row = *(*w.iter);
@@ -12682,7 +13148,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
       ++(*w.iter);
       bool rejected = false;
       if (has_double_rf) {
-        for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
+        for (size_t rfi = 0; rfi < runtime_filters_.size(); ++rfi) {
+          const size_t ri = rf_order.empty() ? rfi : rf_order[rfi];
           const IntRuntimeFilterEntry& rf = runtime_filters_[ri];
           if (rf.type != ValueType::kDouble || rf.group == nullptr) {
             continue;
@@ -12697,7 +13164,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
             rejected = true;
             break;
           }
-          if (row[rf.output_col].type == ValueType::kDouble) {
+          if (!rf.group->IsDynamicallyBypassed() &&
+              row[rf.output_col].type == ValueType::kDouble) {
             const std::optional<int64_t> key =
                 CanonicalDoubleFilterKey(row[rf.output_col].value.double_value);
             if (key.has_value() && rf.group->Reject(*key)) {
@@ -12709,7 +13177,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
         }
       }
       if (!rejected && check_vf) {
-        for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+        for (size_t vfi = 0; vfi < varchar_runtime_filters_.size(); ++vfi) {
+          const size_t vi = vf_order.empty() ? vfi : vf_order[vfi];
           const VarcharRuntimeFilterEntry& vf = varchar_runtime_filters_[vi];
           const ValueType vtype =
               vf.table_col < table_schema.ColumnCount()
@@ -12728,17 +13197,27 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
         }
       }
       if (!rejected && check_cf) {
-        for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
+        for (size_t cfi = 0; cfi < composite_runtime_filters_.size(); ++cfi) {
+          const size_t ci = cf_order.empty() ? cfi : cf_order[cfi];
           const CompositeRuntimeFilterEntry& cf =
               composite_runtime_filters_[ci];
+          if (cf.group->RejectsAll()) {
+            composite_rejected.Add(ci);
+            rejected = true;
+            break;
+          }
           w.tuple_buf.clear();
           bool any_null = false;
           bool type_ok = true;
+          const bool bypassed = cf.group->IsDynamicallyBypassed();
           for (size_t i = 0; i < cf.output_cols.size(); ++i) {
             const slot_t oc = cf.output_cols[i];
             if (oc >= row.Count() || row[oc].IsNull()) {
               any_null = true;
               break;
+            }
+            if (bypassed) {
+              continue;
             }
             const Value& v = row[oc];
             if (v.type == ValueType::kInt64 || v.type == ValueType::kDate ||
@@ -12752,7 +13231,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
               break;
             }
           }
-          if (any_null || (type_ok && cf.group->RejectString(w.tuple_buf))) {
+          if (any_null ||
+              (!bypassed && type_ok && cf.group->RejectString(w.tuple_buf))) {
             composite_rejected.Add(ci);
             rejected = true;
             break;

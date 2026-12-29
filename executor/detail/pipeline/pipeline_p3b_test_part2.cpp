@@ -29517,5 +29517,411 @@ TEST(PipelineP3bTest, P12aFilteredReduceAffineConditionalAndTrapSafety) {
   EXPECT_EQ(g_jit, g_spill);
 }
 
+TEST(PipelineP3bTest, R7aSelectivityOrderedRuntimeFiltersAndTieBreaks) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("r7a_order_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc("r7a_t", {
+                               Column("a", ValueType::kInt64),
+                               Column("b", ValueType::kInt64),
+                               Column("c", ValueType::kInt64),
+                               Column("s1", ValueType::kVarChar),
+                               Column("s2", ValueType::kVarChar),
+                           });
+  {
+    TransactionContext w = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(w, sc).GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto make_dense_rf = [](std::initializer_list<int64_t> keys) {
+    return RuntimeFilterBuilder::FromKeys(std::vector<int64_t>(keys));
+  };
+  auto make_sparse_rf = [](int64_t k0, int64_t k1) {
+    return RuntimeFilterBuilder::FromKeys({k0, k1});
+  };
+  auto sample_pass_rate =
+      [](const std::shared_ptr<const RuntimeFilterGroup>& rf,
+         int64_t matching_key, int64_t miss_key, uint32_t hits,
+         uint32_t misses) {
+        const uint32_t total = hits + misses;
+        rf->EnableDynamicBypass(/*sample_window=*/total + 1000,
+                                /*max_useful_pass_rate=*/1.0);
+        for (uint32_t i = 0; i < hits; ++i) {
+          EXPECT_FALSE(rf->Reject(matching_key));
+        }
+        for (uint32_t i = 0; i < misses; ++i) {
+          EXPECT_TRUE(rf->Reject(miss_key));
+        }
+      };
+
+  auto rf_high_pass = make_dense_rf({1, 2});
+  auto rf_low_pass = make_sparse_rf(1, 2'000'000);
+  ASSERT_TRUE(rf_high_pass->has_dense_bits());
+  ASSERT_FALSE(rf_low_pass->has_dense_bits());
+  sample_pass_rate(rf_high_pass, 1, 999, 90, 10);
+  sample_pass_rate(rf_low_pass, 1, 999, 5, 95);
+
+  auto rf_tie_sparse = make_sparse_rf(1, 2'000'000);
+  auto rf_tie_dense = make_dense_rf({1, 2, 3});
+  ASSERT_FALSE(rf_tie_sparse->has_dense_bits());
+  ASSERT_TRUE(rf_tie_dense->has_dense_bits());
+  sample_pass_rate(rf_tie_sparse, 1, 999, 25, 75);
+  sample_pass_rate(rf_tie_dense, 1, 999, 25, 75);
+
+  auto rf_bypassed = make_dense_rf({1, 2});
+  rf_bypassed->EnableDynamicBypass(/*sample_window=*/64,
+                                   /*max_useful_pass_rate=*/0.5);
+  for (int i = 0; i < 128; ++i) {
+    EXPECT_FALSE(rf_bypassed->Reject(1));
+  }
+  ASSERT_TRUE(rf_bypassed->IsDynamicallyBypassed());
+
+  RuntimeFilterBuilder empty_b;
+  auto rf_reject_all = empty_b.Build(/*allow_reject_all=*/true);
+  ASSERT_TRUE(rf_reject_all && rf_reject_all->RejectsAll());
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "r7a_t"));
+
+  {
+    ParallelTableScanSource scan(&tbl, sc);
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_bypassed, 0, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_high_pass, 1, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_low_pass, 2, ValueType::kInt64));
+
+    EXPECT_EQ(scan.RuntimeFilterColumnsForTest(),
+              (std::vector<slot_t>{2, 1, 0}));
+
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_reject_all, 1, ValueType::kInt64));
+    EXPECT_EQ(scan.RuntimeFilterColumnsForTest(),
+              (std::vector<slot_t>{1, 2, 1, 0}));
+  }
+
+  {
+    ParallelTableScanSource scan(&tbl, sc);
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_tie_sparse, 0, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_tie_dense, 1, ValueType::kInt64));
+    auto rf_tie_dense_2 = make_dense_rf({1, 2, 4});
+    sample_pass_rate(rf_tie_dense_2, 1, 999, 25, 75);
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_tie_dense_2, 2, ValueType::kInt64));
+
+    EXPECT_EQ(scan.RuntimeFilterColumnsForTest(),
+              (std::vector<slot_t>{1, 2, 0}));
+  }
+
+  {
+    auto rf_u_sparse = make_sparse_rf(1, 2'000'000);
+    auto rf_u_dense = make_dense_rf({1, 2, 3});
+    ParallelTableScanSource scan(&tbl, sc);
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_u_sparse, 0, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_u_dense, 1, ValueType::kInt64));
+
+    EXPECT_EQ(scan.RuntimeFilterColumnsForTest(), (std::vector<slot_t>{1, 0}));
+  }
+
+  {
+    StringRuntimeFilterBuilder sb(false);
+    sb.Observe("x");
+    auto vf_normal = sb.Build();
+    ParallelTableScanSource scan(&tbl, sc);
+    ASSERT_TRUE(scan.AttachRuntimeFilter(vf_normal, 3, ValueType::kVarChar));
+    ASSERT_TRUE(
+        scan.AttachRuntimeFilter(rf_reject_all, 4, ValueType::kVarChar));
+
+    EXPECT_EQ(scan.VarcharRuntimeFilterColumnsForTest(),
+              (std::vector<slot_t>{4, 3}));
+  }
+
+  {
+    StringRuntimeFilterBuilder sb(false);
+    sb.Observe("k");
+    auto cf_normal = sb.Build();
+    ParallelTableScanSource scan(&tbl, sc);
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        cf_normal, {0, 1}, {ValueType::kInt64, ValueType::kInt64},
+        {false, false}));
+    ASSERT_TRUE(scan.AttachCompositeRuntimeFilter(
+        rf_reject_all, {1, 2}, {ValueType::kInt64, ValueType::kInt64},
+        {false, false}));
+
+    EXPECT_EQ(scan.CompositeRuntimeFilterColumnsForTest(),
+              (std::vector<std::vector<slot_t>>{{1, 2}, {0, 1}}));
+  }
+
+  {
+    auto rf_a = make_dense_rf({1, 2});
+    auto rf_b = make_dense_rf({1, 2});
+    ParallelTableScanSource scan(&tbl, sc);
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_a, 0, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf_b, 1, ValueType::kInt64));
+    ASSERT_EQ(scan.RuntimeFilterColumnsForTest(), (std::vector<slot_t>{0, 1}));
+
+    DataChunk chunk(sc, 4);
+    chunk.Append(Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{0}),
+                      Value("a"), Value("b")}));
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(chunk, arena, &tile));
+
+    PipelineContext ctx(&ro, QueryMemoryGrant{}, 1);
+    ParallelTableScanSource::AdaptiveClusterState adaptive;
+    std::vector<uint32_t> sel;
+    ASSERT_SUCCESS(scan.FilterTileRowsForTest(&ctx, tile, &sel, &adaptive));
+    EXPECT_EQ(sel, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(adaptive.rf_order_count, 2U);
+    EXPECT_EQ(adaptive.rf_order[0], 0U);
+    EXPECT_EQ(adaptive.rf_order[1], 1U);
+
+    sample_pass_rate(rf_a, 1, 999, 95, 5);
+    sample_pass_rate(rf_b, 1, 999, 5, 95);
+    for (size_t i = 0;
+         i < ParallelTableScanSource::AdaptiveClusterState::kReevalStride;
+         ++i) {
+      ASSERT_SUCCESS(scan.FilterTileRowsForTest(&ctx, tile, &sel, &adaptive));
+    }
+
+    EXPECT_EQ(adaptive.rf_order[0], 1U);
+    EXPECT_EQ(adaptive.rf_order[1], 0U);
+    EXPECT_GE(ctx.s10_adaptive_reorders.load(), 1U);
+  }
+
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3bTest, R7aRejectAllBypassNullsParallelAndSmallRfCounts) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("r7a_sem_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc("r7a_s", {
+                               Column("a", ValueType::kInt64),
+                               Column("b", ValueType::kInt64),
+                               Column("s", ValueType::kVarChar),
+                           });
+  constexpr int64_t kRows = 2048;
+  {
+    TransactionContext w = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(w, sc).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(w, "r7a_s"));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const Value va = (i % 7 == 0) ? Value() : Value(i % 10);
+      const Value vb = (i % 11 == 0) ? Value() : Value(i % 4);
+      const Value vs =
+          (i % 13 == 0) ? Value() : Value(i % 2 == 0 ? "Alpha" : "beta");
+      ASSERT_SUCCESS(tbl.Insert(w.txn_, Row({va, vb, vs})).GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto drain_parallel = [&](ParallelTableScanSource& scan, PipelineContext& ctx,
+                            size_t workers) {
+    EXPECT_SUCCESS(scan.OpenParallel(&ctx, workers));
+    std::vector<std::vector<int64_t>> per_worker(workers);
+    RunParallelTasks(workers, [&](size_t wid) {
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      while (true) {
+        arena.Reset();
+        auto more = scan.NextTileParallel(&ctx, wid, arena, &tile, 256);
+        EXPECT_TRUE(more.HasValue()) << more.GetStatus();
+        if (!more.HasValue() || !more.Value()) {
+          break;
+        }
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          const Row row = tile.RowAt(r);
+          int64_t code =
+              (row[0].IsNull() ? -1 : row[0].AsInt64()) * 100 +
+              (row[1].IsNull() ? -1 : row[1].AsInt64()) * 10 +
+              (row[2].IsNull() ? 9
+                               : (row[2].AsStringView() == "Alpha" ? 1 : 2));
+          per_worker[wid].push_back(code);
+        }
+      }
+    });
+    std::vector<int64_t> out;
+    for (auto& v : per_worker) {
+      out.insert(out.end(), v.begin(), v.end());
+    }
+    std::ranges::sort(out);
+    return out;
+  };
+
+  auto expected_codes = [&](auto&& keep) {
+    std::vector<int64_t> out;
+    for (int64_t i = 0; i < kRows; ++i) {
+      const bool a_null = (i % 7 == 0);
+      const bool b_null = (i % 11 == 0);
+      const bool s_null = (i % 13 == 0);
+      const int64_t a = i % 10;
+      const int64_t b = i % 4;
+      const bool is_alpha = (i % 2 == 0);
+      if (!keep(a_null, a, b_null, b, s_null, is_alpha)) {
+        continue;
+      }
+      out.push_back((a_null ? -1 : a) * 100 + (b_null ? -1 : b) * 10 +
+                    (s_null ? 9 : (is_alpha ? 1 : 2)));
+    }
+    std::ranges::sort(out);
+    return out;
+  };
+
+  auto make_bypassed_rf = []() {
+    auto rf = RuntimeFilterBuilder::FromKeys({0, 1});
+    rf->EnableDynamicBypass(/*sample_window=*/64,
+                            /*max_useful_pass_rate=*/0.5);
+    for (int i = 0; i < 128; ++i) {
+      EXPECT_FALSE(rf->Reject(0));
+    }
+    EXPECT_TRUE(rf->IsDynamicallyBypassed());
+    return rf;
+  };
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "r7a_s"));
+
+  {
+    ParallelTableScanSource scan0(&tbl, sc);
+    PipelineContext ctx0(&ro, QueryMemoryGrant{}, 1);
+    const auto all_rows = drain_parallel(scan0, ctx0, 1);
+    EXPECT_EQ(all_rows, expected_codes([](bool, int64_t, bool, int64_t, bool,
+                                          bool) { return true; }));
+    EXPECT_EQ(ctx0.s10_adaptive_reorders.load(), 0U);
+  }
+
+  {
+    auto rf1 = RuntimeFilterBuilder::FromKeys({2, 4, 6});
+    ParallelTableScanSource scan1(&tbl, sc);
+    ASSERT_TRUE(scan1.AttachRuntimeFilter(rf1, 0, ValueType::kInt64));
+    PipelineContext ctx1(&ro, QueryMemoryGrant{}, 1);
+    const auto rows1 = drain_parallel(scan1, ctx1, 1);
+    EXPECT_EQ(rows1,
+              expected_codes([](bool an, int64_t a, bool, int64_t, bool, bool) {
+                return !an && (a == 2 || a == 4 || a == 6);
+              }));
+    EXPECT_EQ(ctx1.s10_adaptive_reorders.load(), 0U);
+
+    DataChunk chunk(sc, 4);
+    chunk.Append(Row({Value(int64_t{2}), Value(int64_t{1}), Value("a")}));
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(chunk, arena, &tile));
+    ParallelTableScanSource::AdaptiveClusterState adaptive;
+    std::vector<uint32_t> sel;
+    ASSERT_SUCCESS(scan1.FilterTileRowsForTest(&ctx1, tile, &sel, &adaptive));
+    EXPECT_EQ(adaptive.rf_order_count, 0U);
+    EXPECT_EQ(adaptive.rf_order_batches, 0U);
+  }
+
+  {
+    RuntimeFilterBuilder empty_b;
+    auto reject_all = empty_b.Build(/*allow_reject_all=*/true);
+    auto rf_bypassed = make_bypassed_rf();
+    ParallelTableScanSource scan_rej(&tbl, sc);
+    ASSERT_TRUE(
+        scan_rej.AttachRuntimeFilter(rf_bypassed, 0, ValueType::kInt64));
+    ASSERT_TRUE(scan_rej.AttachRuntimeFilter(reject_all, 1, ValueType::kInt64));
+    PipelineContext ctx_rej(&ro, QueryMemoryGrant{}, 4);
+    EXPECT_TRUE(drain_parallel(scan_rej, ctx_rej, 4).empty());
+  }
+
+  {
+    auto rf_bypassed = make_bypassed_rf();
+    auto rf_sel = RuntimeFilterBuilder::FromKeys({1, 3});
+    StringRuntimeFilterBuilder ci_b(/*case_insensitive=*/true);
+    ci_b.Observe("alpha");
+    auto vf_ci = ci_b.Build();
+    ASSERT_NE(vf_ci, nullptr);
+    StringRuntimeFilterBuilder cf_b(/*case_insensitive=*/false);
+    cf_b.Observe("nomatch");
+    auto cf_bypassed = cf_b.Build();
+    ASSERT_NE(cf_bypassed, nullptr);
+    cf_bypassed->EnableDynamicBypass(/*sample_window=*/64,
+                                     /*max_useful_pass_rate=*/0.5);
+    for (int i = 0; i < 128; ++i) {
+      EXPECT_FALSE(cf_bypassed->Reject(0));
+    }
+    ASSERT_TRUE(cf_bypassed->IsDynamicallyBypassed());
+    const double cf_pass_before = cf_bypassed->ObservedPassRate();
+    const double rf_pass_before = rf_bypassed->ObservedPassRate();
+    ParallelTableScanSource scan_p(&tbl, sc);
+    ASSERT_TRUE(scan_p.AttachRuntimeFilter(rf_bypassed, 0, ValueType::kInt64));
+    ASSERT_TRUE(scan_p.AttachRuntimeFilter(rf_sel, 1, ValueType::kInt64));
+    ASSERT_TRUE(scan_p.AttachRuntimeFilter(vf_ci, 2, ValueType::kVarChar));
+    ASSERT_TRUE(scan_p.AttachCompositeRuntimeFilter(
+        cf_bypassed, {0, 1}, {ValueType::kInt64, ValueType::kInt64},
+        {false, false}));
+
+    PipelineContext ctx_p(&ro, QueryMemoryGrant{}, 4);
+    const auto got = drain_parallel(scan_p, ctx_p, 4);
+    const auto want = expected_codes(
+        [](bool an, int64_t, bool bn, int64_t b, bool sn, bool is_alpha) {
+          return !an && !bn && !sn && (b == 1 || b == 3) && is_alpha;
+        });
+
+    EXPECT_EQ(got, want);
+    EXPECT_TRUE(rf_bypassed->IsDynamicallyBypassed());
+    EXPECT_TRUE(cf_bypassed->IsDynamicallyBypassed());
+    EXPECT_DOUBLE_EQ(rf_bypassed->ObservedPassRate(), rf_pass_before);
+    EXPECT_DOUBLE_EQ(cf_bypassed->ObservedPassRate(), cf_pass_before);
+
+    DataChunk mix(sc, 4);
+    mix.Append(Row({Value(int64_t{99}), Value(int64_t{1}), Value("Alpha")}));
+    mix.Append(Row({Value(), Value(int64_t{1}), Value("Alpha")}));
+    mix.Append(Row({Value(int64_t{99}), Value(int64_t{1}), Value("beta")}));
+    mix.Append(Row({Value(int64_t{99}), Value(), Value("Alpha")}));
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(mix, arena, &tile));
+    std::vector<uint32_t> sel;
+    ASSERT_SUCCESS(scan_p.FilterTileRowsForTest(&ctx_p, tile, &sel));
+    EXPECT_EQ(sel, (std::vector<uint32_t>{0}));
+    EXPECT_DOUBLE_EQ(rf_bypassed->ObservedPassRate(), rf_pass_before);
+    EXPECT_DOUBLE_EQ(cf_bypassed->ObservedPassRate(), cf_pass_before);
+  }
+
+  ASSERT_SUCCESS(ro.Abort());
+
+  {
+    TransactionContext cctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(cctx, "r7a_s"));
+    ASSERT_SUCCESS(cctx.PreCommit());
+  }
+  {
+    TransactionContext ro2 = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ctbl, db->GetTable(ro2, "r7a_s"));
+    auto rf_bypassed = make_bypassed_rf();
+    auto rf_sel = RuntimeFilterBuilder::FromKeys({1, 3});
+    StringRuntimeFilterBuilder ci_b(/*case_insensitive=*/true);
+    ci_b.Observe("alpha");
+    auto vf_ci = ci_b.Build();
+    StringRuntimeFilterBuilder cf_b(/*case_insensitive=*/false);
+    cf_b.Observe("nomatch");
+    auto cf_bypassed = cf_b.Build();
+    cf_bypassed->EnableDynamicBypass(/*sample_window=*/64,
+                                     /*max_useful_pass_rate=*/0.5);
+    for (int i = 0; i < 128; ++i) {
+      EXPECT_FALSE(cf_bypassed->Reject(0));
+    }
+    ASSERT_TRUE(cf_bypassed->IsDynamicallyBypassed());
+    ParallelTableScanSource scan_c(&ctbl, sc);
+    ASSERT_TRUE(scan_c.AttachRuntimeFilter(rf_bypassed, 0, ValueType::kInt64));
+    ASSERT_TRUE(scan_c.AttachRuntimeFilter(rf_sel, 1, ValueType::kInt64));
+    ASSERT_TRUE(scan_c.AttachRuntimeFilter(vf_ci, 2, ValueType::kVarChar));
+    ASSERT_TRUE(scan_c.AttachCompositeRuntimeFilter(
+        cf_bypassed, {0, 1}, {ValueType::kInt64, ValueType::kInt64},
+        {false, false}));
+
+    PipelineContext ctx_c(&ro2, QueryMemoryGrant{}, 4);
+    const auto got = drain_parallel(scan_c, ctx_c, 4);
+    const auto want = expected_codes(
+        [](bool an, int64_t, bool bn, int64_t b, bool sn, bool is_alpha) {
+          return !an && !bn && !sn && (b == 1 || b == 3) && is_alpha;
+        });
+
+    EXPECT_EQ(got, want);
+    ASSERT_SUCCESS(ro2.Abort());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
