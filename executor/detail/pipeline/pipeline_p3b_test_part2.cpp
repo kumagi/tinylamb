@@ -30884,5 +30884,267 @@ TEST(PipelineP3bTest, L8bGroupAggPartitionOwnedSwcJitParityAndFallbacks) {
   }
 }
 
+TEST(PipelineP3bTest, DhjLookupCachesFlatHeadsAndTracksPartialOpen) {
+  class MultiTileInt64Source final : public PipelineSource {
+   public:
+    explicit MultiTileInt64Source(std::vector<DataChunk> chunks,
+                                  bool can_reset = false)
+        : chunks_(std::move(chunks)), can_reset_(can_reset) {}
+
+    Status Open(PipelineContext* ctx) override {
+      if (ctx != nullptr) RETURN_IF_FAIL(ctx->CheckCancelled());
+      ++open_count;
+      return Status::kSuccess;
+    }
+
+    bool CanReset() const noexcept override { return can_reset_; }
+
+    Status Reset(PipelineContext*) override {
+      if (!can_reset_) return Status::kRuntimeError;
+      ++reset_count;
+      idx_ = 0;
+      return Status::kSuccess;
+    }
+
+    StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                            size_t) override {
+      if (idx_ >= chunks_.size()) return false;
+      RETURN_IF_FAIL(TileViewFromDataChunk(chunks_[idx_++], arena, out));
+      return true;
+    }
+
+    std::string Describe() const override { return "MultiTileInt64Source"; }
+
+    size_t open_count{0};
+    size_t reset_count{0};
+
+   private:
+    std::vector<DataChunk> chunks_;
+    bool can_reset_{false};
+    size_t idx_{0};
+  };
+
+  class FailOpenOp final : public PipelineOperator {
+   public:
+    Status Open(PipelineContext*) override {
+      return StatusError(StatusCode::kRuntimeError, "forced op open failure");
+    }
+    Status ProcessTile(PipelineContext*, const TileView&, TileArena&, TileView*,
+                       bool*) override {
+      return Status::kSuccess;
+    }
+    std::string Describe() const override { return "FailOpenOp"; }
+  };
+
+  auto make_int_chunk = [](const Schema& schema,
+                           const std::vector<int64_t>& keys, int64_t val_base) {
+    DataChunk chunk(schema);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      chunk.Append(
+          Row({Value(keys[i]), Value(val_base + static_cast<int64_t>(i))}));
+    }
+    return chunk;
+  };
+
+  // Part A: resident int64 FlatAoS16 lookup caches kFlatHeads once in Open
+  // and honors TINYLAMB_DISABLE_STAGE_JIT.
+  const Schema probe_schema(
+      "p", {Column("k", ValueType::kInt64), Column("pv", ValueType::kInt64)});
+  const Schema build_schema(
+      "b", {Column("k", ValueType::kInt64), Column("bv", ValueType::kInt64)});
+  const std::vector<int64_t> build_keys = {0, 1'000'000'000, -1'000'000'000, 42,
+                                           777'777};
+  std::vector<DataChunk> build_chunks;
+  build_chunks.push_back(make_int_chunk(build_schema, build_keys, 100));
+
+  auto run_flat_heads = [&](bool disable_jit, uint64_t* out_llvm_rows,
+                            std::vector<int64_t>* out_vals) {
+    std::optional<ScopedEnvVar> no_stage;
+    std::optional<ScopedEnvVar> sync;
+    if (disable_jit) {
+      no_stage.emplace("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    } else {
+      sync.emplace("TINYLAMB_JIT_SYNC", "1");
+    }
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocHashJoinSpec spec;
+    spec.left_schema = probe_schema;
+    spec.right_schema = build_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build(jc, "Build");
+    ASSERT_TRUE(build.Init(&ctx, 1).ok());
+    TileArena arena = MakePipelineWireArena();
+    TileView btile;
+    ASSERT_TRUE(TileViewFromDataChunk(build_chunks[0], arena, &btile).ok());
+    ASSERT_TRUE(build.ConsumeTile(&ctx, 0, btile).ok());
+    ASSERT_TRUE(build.Combine(&ctx).ok());
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+    const auto direct = jc->hash_index.ViewDirectInt64();
+    const auto singleton = jc->hash_index.ViewSingletonInt64();
+    const auto slots = jc->hash_index.ViewInt64Slots();
+    ASSERT_EQ(direct.mode, PipelineJoinHashIndex::DirectMode::kNone);
+    ASSERT_FALSE(singleton.has_value());
+    ASSERT_NE(slots.slots, nullptr);
+    ASSERT_EQ(slots.ctrl, nullptr);
+
+    std::vector<DataChunk> probe_chunks;
+    probe_chunks.push_back(
+        make_int_chunk(probe_schema, {0, 42, 999, 777'777}, 1));
+    probe_chunks.push_back(make_int_chunk(
+        probe_schema, {1'000'000'000, -1, -1'000'000'000, 42}, 10));
+    probe_chunks.push_back(make_int_chunk(probe_schema, {42, 0, 123, 456}, 20));
+    auto state = std::make_shared<OocDhjState>(jc, std::nullopt,
+                                               probe_schema.ColumnCount(),
+                                               build_schema.ColumnCount(), 0);
+    OocDhjLookupSource lookup(
+        state, std::make_shared<MultiTileInt64Source>(std::move(probe_chunks)),
+        {});
+    ASSERT_TRUE(lookup.Open(&ctx).ok());
+    ASSERT_TRUE(state->use_resident_int64);
+    EXPECT_TRUE(lookup.ProbeSourceOpenAttempted());
+
+    out_vals->clear();
+    TileView out_tile;
+    while (true) {
+      arena.Reset();
+      auto more = lookup.NextTile(&ctx, arena, &out_tile, kDefaultVectorSize);
+      ASSERT_TRUE(more.HasValue()) << more.GetStatus();
+      if (!more.Value()) break;
+      for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+        out_vals->push_back(
+            out_tile.Col(0).ValueAtPhysical(out_tile.MapRow(r)).AsInt64());
+      }
+    }
+    *out_llvm_rows = jc->probe_stats.ht_probe_llvm_rows;
+  };
+
+  uint64_t llvm_rows_disabled = 0;
+  uint64_t llvm_rows_enabled = 0;
+  std::vector<int64_t> vals_disabled;
+  std::vector<int64_t> vals_enabled;
+  run_flat_heads(/*disable_jit=*/true, &llvm_rows_disabled, &vals_disabled);
+  run_flat_heads(/*disable_jit=*/false, &llvm_rows_enabled, &vals_enabled);
+
+  EXPECT_EQ(llvm_rows_disabled, 0U);
+  EXPECT_EQ(vals_enabled, vals_disabled);
+  EXPECT_EQ(vals_disabled, (std::vector<int64_t>{0, 42, 777'777, 1'000'000'000,
+                                                 -1'000'000'000, 42, 42, 0}));
+  if (JitInt64Kernels::Available() && StageEvalEnabled()) {
+    EXPECT_EQ(llvm_rows_enabled, 12U);
+  }
+
+  // Part B: partial open failure in dhj_chain_->Open marks
+  // dhj_innermost->probe_stream_opened_ iff probe_source_->Open was attempted.
+  // Use composite 2-column keys so TryBuildStarProbeChain is bypassed and
+  // TryBuildDhjChain always owns the 2-step chain.
+  auto make_pair_chunk = [](const Schema& schema,
+                            const std::vector<int64_t>& keys,
+                            int64_t val_base) {
+    DataChunk chunk(schema);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      chunk.Append(Row({Value(keys[i]), Value(keys[i] * 10),
+                        Value(val_base + static_cast<int64_t>(i))}));
+    }
+    return chunk;
+  };
+  auto build_resident_pair = [&](PipelineContext* ctx, const Schema& left_sc,
+                                 const Schema& right_sc,
+                                 const std::vector<int64_t>& keys) {
+    OocHashJoinSpec spec;
+    spec.left_schema = left_sc;
+    spec.right_schema = right_sc;
+    spec.left_cols = {0, 1};
+    spec.right_cols = {0, 1};
+    spec.kind = JoinKind::kInner;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build(jc, "Build");
+    EXPECT_TRUE(build.Init(ctx, 1).ok());
+    TileArena arena = MakePipelineWireArena();
+    TileView btile;
+    EXPECT_TRUE(TileViewFromDataChunk(make_pair_chunk(right_sc, keys, 50),
+                                      arena, &btile)
+                    .ok());
+    EXPECT_TRUE(build.ConsumeTile(ctx, 0, btile).ok());
+    EXPECT_TRUE(build.Combine(ctx).ok());
+    EXPECT_TRUE(build.Finalize(ctx).HasValue());
+    return jc;
+  };
+
+  auto run_partial_open = [&](bool can_reset, bool fail_before_probe_open) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    const Schema pair_probe_schema(
+        "p", {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+              Column("pv", ValueType::kInt64)});
+    const Schema d1_schema("d1", {Column("d1_k0", ValueType::kInt64),
+                                  Column("d1_k1", ValueType::kInt64),
+                                  Column("v1", ValueType::kInt64)});
+    const Schema d2_schema("d2", {Column("d2_k0", ValueType::kInt64),
+                                  Column("d2_k1", ValueType::kInt64),
+                                  Column("v2", ValueType::kInt64)});
+    const Schema mid_schema = pair_probe_schema + d1_schema;
+    auto jc1 = build_resident_pair(&ctx, pair_probe_schema, d1_schema, {1, 2});
+    auto jc2 = build_resident_pair(&ctx, mid_schema, d2_schema, {1, 2});
+    std::vector<DataChunk> probe_chunks;
+    probe_chunks.push_back(make_pair_chunk(pair_probe_schema, {1, 2}, 1));
+    auto probe_src = std::make_shared<MultiTileInt64Source>(
+        std::move(probe_chunks), can_reset);
+    std::vector<std::shared_ptr<PipelineOperator>> inner_ops;
+    if (!fail_before_probe_open) {
+      inner_ops.push_back(std::make_shared<FailOpenOp>());
+    }
+    auto inner = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, probe_src, std::move(inner_ops), "InnerProbe");
+    OocAdaptiveHashProbeSource outer(jc2, inner, {}, "OuterProbe");
+
+    if (fail_before_probe_open) {
+      Status first;
+      {
+        Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+        first = outer.Open(&ctx);
+      }
+      EXPECT_EQ(first.GetCode(), StatusCode::kQueryCanceled);
+      EXPECT_EQ(jc1->probe_stats.star_chain_fused_steps, 0U);
+      EXPECT_EQ(jc2->probe_stats.star_chain_fused_steps, 0U);
+      EXPECT_FALSE(jc1->probe_opened);
+      EXPECT_FALSE(jc2->probe_opened);
+      EXPECT_EQ(probe_src->open_count, 0U);
+      EXPECT_EQ(probe_src->reset_count, 0U);
+      const Status retry = inner->Open(&ctx);
+      EXPECT_TRUE(retry.ok()) << retry;
+      EXPECT_EQ(probe_src->open_count, 1U);
+      EXPECT_EQ(probe_src->reset_count, 0U);
+      return;
+    }
+
+    const Status first = outer.Open(&ctx);
+    EXPECT_EQ(first.GetCode(), StatusCode::kRuntimeError);
+    EXPECT_EQ(jc1->probe_stats.star_chain_fused_steps, 0U);
+    EXPECT_EQ(jc2->probe_stats.star_chain_fused_steps, 0U);
+    EXPECT_TRUE(jc1->probe_opened);
+    EXPECT_TRUE(jc2->probe_opened);
+    EXPECT_EQ(probe_src->open_count, 1U);
+    EXPECT_EQ(probe_src->reset_count, 0U);
+    const Status retry = inner->Open(&ctx);
+    if (!can_reset) {
+      EXPECT_EQ(retry.GetCode(), StatusCode::kRuntimeError);
+      EXPECT_NE(retry.GetMessage().find("not resettable"), std::string::npos);
+      EXPECT_EQ(probe_src->open_count, 1U);
+      EXPECT_EQ(probe_src->reset_count, 0U);
+    } else {
+      EXPECT_EQ(retry.GetCode(), StatusCode::kRuntimeError);
+      EXPECT_EQ(probe_src->reset_count, 1U);
+      EXPECT_EQ(probe_src->open_count, 2U);
+    }
+  };
+
+  run_partial_open(/*can_reset=*/false, /*fail_before_probe_open=*/false);
+  run_partial_open(/*can_reset=*/true, /*fail_before_probe_open=*/false);
+  run_partial_open(/*can_reset=*/false, /*fail_before_probe_open=*/true);
+}
+
 }  // namespace
 }  // namespace tinylamb

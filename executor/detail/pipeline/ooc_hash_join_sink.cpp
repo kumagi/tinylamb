@@ -15345,11 +15345,15 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   OocAdaptiveHashProbeSource* dhj_innermost = nullptr;
   if (!jc.spilled && TryBuildDhjChain(ctx, &dhj_innermost)) {
     if (Status st = dhj_chain_->Open(ctx); !st.ok()) {
+      if (dhj_innermost != nullptr &&
+          dhj_chain_->InnermostProbeOpenAttempted()) {
+        dhj_innermost->probe_stream_opened_ = true;
+      }
       dhj_chain_.reset();
       dhj_output_slots_.clear();
       return st;
     }
-    if (dhj_innermost != nullptr) {
+    if (dhj_innermost != nullptr && dhj_chain_->InnermostProbeOpenAttempted()) {
       dhj_innermost->probe_stream_opened_ = true;
     }
     opened_ = true;
@@ -15579,11 +15583,15 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
   OocAdaptiveHashProbeSource* dhj_innermost = nullptr;
   if (nworkers == 1U && TryBuildDhjChain(ctx, &dhj_innermost)) {
     if (Status st = dhj_chain_->Open(ctx); !st.ok()) {
+      if (dhj_innermost != nullptr &&
+          dhj_chain_->InnermostProbeOpenAttempted()) {
+        dhj_innermost->probe_stream_opened_ = true;
+      }
       dhj_chain_.reset();
       dhj_output_slots_.clear();
       return st;
     }
-    if (dhj_innermost != nullptr) {
+    if (dhj_innermost != nullptr && dhj_chain_->InnermostProbeOpenAttempted()) {
       dhj_innermost->probe_stream_opened_ = true;
     }
     opened_ = true;
@@ -18015,7 +18023,22 @@ Status OocDhjLookupSource::Open(PipelineContext* ctx) {
   if (state_->use_resident_tuple || state_->use_resident_int64) {
     jc.probe_opened = true;
   }
+  flat_heads_jit_.reset();
+  if (state_->use_resident_int64 && JitInt64Kernels::Available() &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+      StageEvalEnabled()) {
+    const auto direct = jc.hash_index.ViewDirectInt64();
+    const auto singleton = jc.hash_index.ViewSingletonInt64();
+    const auto slots = jc.hash_index.ViewInt64Slots();
+    if (direct.mode == PipelineJoinHashIndex::DirectMode::kNone &&
+        !singleton.has_value() && slots.slots != nullptr &&
+        slots.ctrl == nullptr) {
+      flat_heads_jit_ =
+          JitHtProbeStage::Acquire(JitHtProbeStage::Kernel::kFlatHeads);
+    }
+  }
   if (probe_source_ != nullptr) {
+    probe_source_open_attempted_ = true;
     RETURN_IF_FAIL(probe_source_->Open(ctx));
     probe_source_->MarkObservedStarted();
     if (jc.probe_may_promote_ci &&
@@ -18121,17 +18144,13 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
             key_col.phys_type.kind == PhysTypeKind::kI64 &&
             key_col.data != nullptr && !key_col.HasNulls() &&
             n <= kDefaultVectorSize;
-        const auto ht_jit =
-            (flat_non_null &&
-             direct.mode == PipelineJoinHashIndex::DirectMode::kNone &&
-             !singleton.has_value() && slots.slots != nullptr &&
-             slots.ctrl == nullptr)
-                ? JitHtProbeStage::Acquire(JitHtProbeStage::Kernel::kFlatHeads)
-                : std::nullopt;
-        if (ht_jit) {
+        if (flat_non_null && flat_heads_jit_ &&
+            direct.mode == PipelineJoinHashIndex::DirectMode::kNone &&
+            !singleton.has_value() && slots.slots != nullptr &&
+            slots.ctrl == nullptr) {
           std::array<size_t, kDefaultVectorSize> heads;
-          ht_jit->ProbeHeads(slots.slots, slots.mask, key_col.As<int64_t>(), n,
-                             heads.data());
+          flat_heads_jit_->ProbeHeads(slots.slots, slots.mask,
+                                      key_col.As<int64_t>(), n, heads.data());
           jc.probe_stats.ht_probe_llvm_rows += n;
           for (size_t r = 0; r < n; ++r) {
             const size_t entry = heads[r];
@@ -18340,6 +18359,25 @@ void OocDhjExpandSource::ReplaceUpstream(
     state_->lookup_width = lookup_schema_.ColumnCount();
   }
   RebuildSlotMaps();
+}
+
+bool OocDhjExpandSource::InnermostProbeOpenAttempted() const noexcept {
+  const PipelineSource* cur = upstream_.get();
+  while (cur != nullptr) {
+    if (const auto* exp = dynamic_cast<const OocDhjExpandSource*>(cur)) {
+      cur = exp->upstream_.get();
+    } else if (const auto* lk = dynamic_cast<const OocDhjLookupSource*>(cur)) {
+      if (const auto* inner_lk = dynamic_cast<const OocDhjLookupSource*>(
+              lk->ProbeSource().get())) {
+        cur = inner_lk;
+      } else {
+        return lk->ProbeSourceOpenAttempted();
+      }
+    } else {
+      return false;
+    }
+  }
+  return false;
 }
 
 OocDhjExpandSource::~OocDhjExpandSource() {

@@ -2231,6 +2231,13 @@ class OocDhjLookupSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return label_; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
+  [[nodiscard]] bool ProbeSourceOpenAttempted() const noexcept {
+    return probe_source_open_attempted_;
+  }
+  [[nodiscard]] const std::shared_ptr<PipelineSource>& ProbeSource()
+      const noexcept {
+    return probe_source_;
+  }
 
  private:
   void RenderTree(std::ostream& out, int indent, bool is_dump) const;
@@ -2239,8 +2246,10 @@ class OocDhjLookupSource final : public PipelineSource {
   std::shared_ptr<PipelineSource> probe_source_;
   std::vector<std::shared_ptr<PipelineOperator>> probe_ops_;
   std::optional<JitBatchKernel> probe_ops_kernel_;
+  std::optional<JitHtProbeStage> flat_heads_jit_;
   std::string label_;
   bool opened_{false};
+  bool probe_source_open_attempted_{false};
   bool probe_eof_{false};
   TileArena probe_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
   TileView op_scratch_;
@@ -2281,6 +2290,7 @@ class OocDhjExpandSource final : public PipelineSource {
   }
   void ReplaceUpstream(std::shared_ptr<PipelineSource> new_upstream,
                        Schema new_lookup_schema);
+  [[nodiscard]] bool InnermostProbeOpenAttempted() const noexcept;
 
  private:
   void RebuildSlotMaps();
