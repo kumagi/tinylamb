@@ -25854,15 +25854,15 @@ TEST(PipelineP3bTest, FusedMapGroupAggBailoutBreakerAndTextCallExclusion) {
   }
 
   auto run_batches = [&](const std::vector<std::vector<Row>>& batches,
-                         uint64_t* fused_out) -> std::map<int64_t, int64_t> {
-    Schema in("in",
-              {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+                         uint64_t* fused_out) -> std::map<int64_t, uint64_t> {
+    Schema in("in", {Column("k", ValueType::kInt64),
+                     Column("v", ValueType::kDouble)});
     Schema out("out", {Column("k", ValueType::kInt64),
-                       Column("s", ValueType::kInt64)});
+                       Column("s", ValueType::kDouble)});
     auto agg = std::make_shared<AggregateExpression>(
         AggregationType::kSum,
         BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kAdd,
-                            ConstantValueExp(Value(int64_t{1}))),
+                            ConstantValueExp(Value(double{1.0}))),
         false);
     OocGroupAggSink sink(in, {ColumnValueExp("k")}, {agg.get()}, out, "fm");
     PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
@@ -25882,7 +25882,7 @@ TEST(PipelineP3bTest, FusedMapGroupAggBailoutBreakerAndTextCallExclusion) {
     EXPECT_TRUE(sink.Combine(&ctx).ok());
     auto src = sink.Finalize(&ctx);
     EXPECT_TRUE(src.HasValue());
-    std::map<int64_t, int64_t> res;
+    std::map<int64_t, uint64_t> res;
     if (src.HasValue()) {
       EXPECT_TRUE(src.Value()->Open(&ctx).ok());
       TileView t;
@@ -25892,19 +25892,28 @@ TEST(PipelineP3bTest, FusedMapGroupAggBailoutBreakerAndTextCallExclusion) {
         if (!has.HasValue() || !has.Value()) break;
         for (size_t r = 0; r < t.Size(); ++r) {
           Row row = t.RowAt(r);
-          res[row[0].value.int_value] = row[1].value.int_value;
+          res[row[0].value.int_value] =
+              std::bit_cast<uint64_t>(row[1].value.double_value);
         }
       }
     }
     *fused_out = ctx.fused_map_group_agg_batches.load();
     return res;
   };
-  auto make_miss_batch = [](int64_t base_k, bool seed_zero) {
+  // Trigger a genuine RunFusedGroupedAggStage bailout via +Inf on an existing
+  // hit key (key 0, seeded in the first 32 rows of the initial batch), while
+  // keeping fallback ExactF64Sum execution Status::kSuccess and bit-exact.
+  auto make_bailout_batch = [](int64_t base_k, bool seed_zero) {
     std::vector<Row> rows;
     rows.reserve(512);
+    const size_t bail_row = seed_zero ? 32U : 0U;
     for (int64_t i = 0; i < 512; ++i) {
-      const int64_t k = (seed_zero && i < 32) ? 0 : (base_k + (i % 100));
-      rows.push_back(Row({Value(k), Value(int64_t{2})}));
+      const bool is_bail = static_cast<size_t>(i) == bail_row;
+      const int64_t k =
+          ((seed_zero && i < 32) || is_bail) ? 0 : (base_k + (i % 100));
+      const double v =
+          is_bail ? std::numeric_limits<double>::infinity() : double{2.0};
+      rows.push_back(Row({Value(k), Value(v)}));
     }
     return rows;
   };
@@ -25913,20 +25922,20 @@ TEST(PipelineP3bTest, FusedMapGroupAggBailoutBreakerAndTextCallExclusion) {
     rows.reserve(512);
     for (int64_t i = 0; i < 512; ++i) {
       rows.push_back(
-          Row({Value(int64_t{100000} + (i % 10)), Value(int64_t{2})}));
+          Row({Value(int64_t{100000} + (i % 10)), Value(double{2.0})}));
     }
     return rows;
   };
 
   uint64_t fused_tripped = 0;
   const auto got_tripped = run_batches(
-      {make_miss_batch(100000, true), make_miss_batch(200000, false),
+      {make_bailout_batch(100000, true), make_bailout_batch(200000, false),
        make_hit_batch(), make_hit_batch()},
       &fused_tripped);
   uint64_t fused_reset = 0;
   const auto got_reset =
-      run_batches({make_miss_batch(100000, true), make_hit_batch(),
-                   make_miss_batch(200000, false), make_hit_batch()},
+      run_batches({make_bailout_batch(100000, true), make_hit_batch(),
+                   make_bailout_batch(200000, false), make_hit_batch()},
                   &fused_reset);
   EXPECT_EQ(got_tripped, got_reset);
   EXPECT_EQ(fused_tripped, 0U);
