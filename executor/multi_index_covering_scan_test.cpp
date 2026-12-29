@@ -74,22 +74,29 @@ constexpr int64_t kPartHi = 320;
 constexpr int64_t kQtyLo = 30;
 constexpr int64_t kQtyHi = 270;
 
-// The filter the multi-index cases share: a range on `part` (served by
-// IdxPart) AND a range on `qty` (served by IdxQty).  Neither index covers the
-// projected `region` on its own, so the pair has to.  The `region` conjuncts
-// are deliberately NOT the leading key of any index: the participants' ranges
-// admit rows they exclude, so the recheck on the covered columns is what
-// decides the answer (a predicate that is exactly the conjunction of the two
-// ranges would make the recheck a no-op and prove nothing).
+// The filter the multi-index cases share: a selective range on `part` (served
+// by IdxPart) AND a selective range on `qty` (served by IdxQty).  Neither index
+// covers the projected `region` on its own, so the pair has to.  The `region`
+// conjuncts are deliberately NOT the leading key of any index: the
+// participants' ranges admit 2 rows while `region` keeps 1 (part=50,
+// qty=250, region=250), so the recheck on the covered columns is what decides
+// the answer.
 constexpr const char* kRangePredicate =
-    "part >= 40 AND part < 320 AND qty >= 30 AND qty < 270 AND region >= 200 "
+    "part >= 40 AND part < 64 AND qty >= 238 AND qty < 262 AND region >= 200 "
     "AND region < 260";
 
 // Just the two leading-key ranges -- i.e. what the participants' index ranges
 // encode on their own.  It is a strict superset of kRangePredicate, which is
 // exactly why the recheck is load-bearing.
 constexpr const char* kWideRanges =
-    "part >= 40 AND part < 320 AND qty >= 30 AND qty < 270";
+    "part >= 40 AND part < 64 AND qty >= 238 AND qty < 262";
+
+// Unselective 70%/60% legs kept to assert FullScan wins once per-leg
+// EstimateBitmapRangeRows pricing (B7) applies, and for the direct-executor
+// ground-truth comparison matching kPartLo..kPartHi / kQtyLo..kQtyHi.
+constexpr const char* kUnselectiveRangePredicate =
+    "part >= 40 AND part < 320 AND qty >= 30 AND qty < 270 AND region >= 200 "
+    "AND region < 260";
 
 std::vector<Row> Drain(ExecutorBase* executor) {
   std::vector<Row> rows;
@@ -252,7 +259,8 @@ TEST_F(MultiIndexCoveringScanTest, PlanChoosesTheMultiIndexCoveringScan) {
   EXPECT_NE(plan.find("IdxQty"), std::string::npos) << plan;
 
   const std::string wide_plan =
-      Explain("SELECT region FROM parts WHERE " + std::string(kRangePredicate));
+      Explain("SELECT region FROM parts WHERE " +
+              std::string(kUnselectiveRangePredicate));
   EXPECT_NE(wide_plan.find("FullScan"), std::string::npos) << wide_plan;
 }
 
@@ -260,10 +268,13 @@ TEST_F(MultiIndexCoveringScanTest, PlanChoosesTheMultiIndexCoveringScan) {
 // index-free twin table, answered by a plain full scan, must match row for
 // row.
 TEST_F(MultiIndexCoveringScanTest, ResultMatchesTheFullScanOfTheSameRows) {
+  const std::string sql = "SELECT part, qty, region FROM parts WHERE " +
+                          std::string(kRangePredicate);
+  const std::string plan = Explain(sql);
+  EXPECT_NE(plan.find("MultiIndexCoveringScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("FullScan"), std::string::npos) << plan;
   std::vector<Row> indexed;
-  ASSERT_SUCCESS(Run("SELECT part, qty, region FROM parts WHERE " +
-                         std::string(kRangePredicate),
-                     &indexed));
+  ASSERT_SUCCESS(Run(sql, &indexed));
   const std::vector<Row> scanned = Twin("part, qty, region", kRangePredicate);
   EXPECT_FALSE(indexed.empty());
   EXPECT_EQ(SortedText(indexed), SortedText(scanned));
@@ -274,26 +285,45 @@ TEST_F(MultiIndexCoveringScanTest, ResultMatchesTheFullScanOfTheSameRows) {
 // empty result is the easy direction to get wrong in the covering path.
 TEST_F(MultiIndexCoveringScanTest, RecheckRejectsRowsTheRangesAdmit) {
   std::vector<Row> rows;
-  // Every case below keeps both leading-key ranges WIDE (so both participants
-  // admit rows) and narrows only the residual conjuncts.
+  // Every case below keeps both leading-key ranges broad enough to admit rows
+  // (while still selective enough to choose MultiIndexCoveringScan) and
+  // narrows only the residual conjuncts.
   const char* const kWide = kWideRanges;
-  // The ranges admit rows; the residual rejects every one of them.
-  ASSERT_SUCCESS(Run(std::string("SELECT region FROM parts WHERE ") + kWide +
-                         " AND region > 1000",
-                     &rows));
+  // The ranges admit 2 rows ((50, 250, 250) and (61, 257, 33)); an in-domain
+  // residual rejects both inside MultiIndexCoveringScan's recheck (whereas
+  // out-of-domain bounds like >1000 / <0 are proven 0-row by stats and let
+  // FullScan early-skip at lower cost).
+  const std::string in_domain_empty =
+      std::string("SELECT region FROM parts WHERE ") + kWide +
+      " AND region >= 100 AND region < 200";
+  const std::string empty_plan = Explain(in_domain_empty);
+  EXPECT_NE(empty_plan.find("MultiIndexCoveringScan"), std::string::npos)
+      << empty_plan;
+  EXPECT_EQ(empty_plan.find("FullScan"), std::string::npos) << empty_plan;
+  ASSERT_SUCCESS(Run(in_domain_empty, &rows));
+  EXPECT_TRUE(rows.empty());
+  const std::string impossible_hi =
+      std::string("SELECT region FROM parts WHERE ") + kWide +
+      " AND region > 1000";
+  ASSERT_SUCCESS(Run(impossible_hi, &rows));
   EXPECT_TRUE(rows.empty());
   // One conjunct wider than any row's region: same shape, opposite direction
   // on the residual.
-  ASSERT_SUCCESS(Run(std::string("SELECT region FROM parts WHERE ") + kWide +
-                         " AND region >= -1 AND region < 0",
-                     &rows));
+  const std::string impossible_lo =
+      std::string("SELECT region FROM parts WHERE ") + kWide +
+      " AND region >= -1 AND region < 0";
+  ASSERT_SUCCESS(Run(impossible_lo, &rows));
   EXPECT_TRUE(rows.empty());
   // Dropping the residual conjuncts makes the same plan return rows: the
   // emptiness above came from the recheck, not from a lost participant.  The
   // projection is the full triple so both sides render column for column.
-  ASSERT_SUCCESS(
-      Run(std::string("SELECT part, qty, region FROM parts WHERE ") + kWide,
-          &rows));
+  const std::string wide_sql =
+      std::string("SELECT part, qty, region FROM parts WHERE ") + kWide;
+  const std::string wide_plan = Explain(wide_sql);
+  EXPECT_NE(wide_plan.find("MultiIndexCoveringScan"), std::string::npos)
+      << wide_plan;
+  EXPECT_EQ(wide_plan.find("FullScan"), std::string::npos) << wide_plan;
+  ASSERT_SUCCESS(Run(wide_sql, &rows));
   EXPECT_FALSE(rows.empty());
   EXPECT_EQ(SortedText(rows), SortedText(Twin("part, qty, region", kWide)));
 }
@@ -306,19 +336,22 @@ TEST_F(MultiIndexCoveringScanTest, NullKeysAreAbsentFromTheResult) {
     TransactionContext setup = database_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, parts, database_->GetTable(setup, "parts"));
     ASSERT_SUCCESS(parts
-                       .Insert(setup.txn_, Row({Value(int64_t{100}), Value(),
-                                                Value(int64_t{9})}))
+                       .Insert(setup.txn_, Row({Value(int64_t{55}), Value(),
+                                                Value(int64_t{250})}))
                        .GetStatus());
     ASSERT_SUCCESS(parts
-                       .Insert(setup.txn_, Row({Value(), Value(int64_t{100}),
-                                                Value(int64_t{9})}))
+                       .Insert(setup.txn_, Row({Value(), Value(int64_t{250}),
+                                                Value(int64_t{250})}))
                        .GetStatus());
     ASSERT_SUCCESS(setup.txn_.PreCommit());
   }
+  const std::string sql = "SELECT part, qty, region FROM parts WHERE " +
+                          std::string(kRangePredicate);
+  const std::string plan = Explain(sql);
+  EXPECT_NE(plan.find("MultiIndexCoveringScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("FullScan"), std::string::npos) << plan;
   std::vector<Row> indexed;
-  ASSERT_SUCCESS(Run("SELECT part, qty, region FROM parts WHERE " +
-                         std::string(kRangePredicate),
-                     &indexed));
+  ASSERT_SUCCESS(Run(sql, &indexed));
   // The twin has no NULLs at all, so the two new rows must be absent from the
   // covered answer -- proving the ranges and the recheck both reject them.
   EXPECT_EQ(SortedText(indexed),
@@ -326,7 +359,7 @@ TEST_F(MultiIndexCoveringScanTest, NullKeysAreAbsentFromTheResult) {
   // ...and the NULL rows really are on the table.
   std::vector<Row> nulls;
   ASSERT_SUCCESS(
-      Run("SELECT part FROM parts WHERE part IS NULL AND qty = 100", &nulls));
+      Run("SELECT part FROM parts WHERE part IS NULL AND qty = 250", &nulls));
   ASSERT_EQ(nulls.size(), 1U);
   EXPECT_TRUE(nulls[0][0].IsNull());
 }
@@ -369,10 +402,14 @@ TEST_F(MultiIndexCoveringScanTest, RetainingIndexIsNotAParticipant) {
   // across delete, so they are not the committed image the covering read
   // serves.  The two non-retained indexes must answer without it.
   constexpr const char* kThreeWayPredicate =
-      "part >= 40 AND part < 320 AND qty >= 30 AND qty < 270 AND region >= 40 "
-      "AND region < 320";
+      "part >= 40 AND part < 64 AND qty >= 238 AND qty < 262 AND region >= 238 "
+      "AND region < 262";
   const std::string plan = Explain("SELECT region FROM parts WHERE " +
                                    std::string(kThreeWayPredicate));
+  EXPECT_NE(plan.find("MultiIndexCoveringScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("FullScan"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("IdxPart"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("IdxQty"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("IdxRegion"), std::string::npos) << plan;
   std::vector<Row> indexed;
   ASSERT_SUCCESS(Run("SELECT part, qty, region FROM parts WHERE " +
@@ -390,10 +427,13 @@ TEST_F(MultiIndexCoveringScanTest, RetainingIndexIsNotAParticipant) {
 TEST_F(MultiIndexCoveringScanTest, UpdatedRowsAreReadAtTheirNewImage) {
   // part=50 initially has qty=(50*37)%400=250 and region=(50*53)%400=250, so
   // it satisfies every conjunct of kRangePredicate before the UPDATE.
+  const std::string sql = "SELECT part, qty, region FROM parts WHERE " +
+                          std::string(kRangePredicate);
+  const std::string plan = Explain(sql);
+  EXPECT_NE(plan.find("MultiIndexCoveringScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("FullScan"), std::string::npos) << plan;
   std::vector<Row> before;
-  ASSERT_SUCCESS(Run("SELECT part, qty, region FROM parts WHERE " +
-                         std::string(kRangePredicate),
-                     &before));
+  ASSERT_SUCCESS(Run(sql, &before));
   bool found_before = false;
   for (const Row& row : before) {
     if (row[0].value.int_value == 50) {
@@ -407,9 +447,7 @@ TEST_F(MultiIndexCoveringScanTest, UpdatedRowsAreReadAtTheirNewImage) {
   std::vector<Row> affected;
   ASSERT_SUCCESS(Run("UPDATE parts SET qty = 7 WHERE part = 50", &affected));
   std::vector<Row> indexed;
-  ASSERT_SUCCESS(Run("SELECT part, qty, region FROM parts WHERE " +
-                         std::string(kRangePredicate),
-                     &indexed));
+  ASSERT_SUCCESS(Run(sql, &indexed));
   ASSERT_SUCCESS(
       Run("UPDATE parts_plain SET qty = 7 WHERE part = 50", &affected));
   EXPECT_EQ(SortedText(indexed),
@@ -430,15 +468,27 @@ TEST_F(MultiIndexCoveringScanTest, UpdatedRowsAreReadAtTheirNewImage) {
 // covering read: the surviving positions are rechecked against the heap's
 // visibility.
 TEST_F(MultiIndexCoveringScanTest, DeletedRowsDisappear) {
+  // part=100 has qty=(100*37)%400=100 and region=(100*53)%400=100.
+  constexpr const char* kDeletePredicate =
+      "part >= 88 AND part < 112 AND qty >= 88 AND qty < 112 AND region >= 88 "
+      "AND region < 112";
+  const std::string sql = "SELECT part, qty, region FROM parts WHERE " +
+                          std::string(kDeletePredicate);
+  const std::string plan = Explain(sql);
+  EXPECT_NE(plan.find("MultiIndexCoveringScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("FullScan"), std::string::npos) << plan;
+  std::vector<Row> before;
+  ASSERT_SUCCESS(Run(sql, &before));
+  ASSERT_TRUE(std::ranges::any_of(
+      before, [](const Row& row) { return row[0].value.int_value == 100; }));
+
   std::vector<Row> affected;
   ASSERT_SUCCESS(Run("DELETE FROM parts WHERE part = 100", &affected));
   ASSERT_SUCCESS(Run("DELETE FROM parts_plain WHERE part = 100", &affected));
   std::vector<Row> indexed;
-  ASSERT_SUCCESS(Run("SELECT part, qty, region FROM parts WHERE " +
-                         std::string(kRangePredicate),
-                     &indexed));
+  ASSERT_SUCCESS(Run(sql, &indexed));
   EXPECT_EQ(SortedText(indexed),
-            SortedText(Twin("part, qty, region", kRangePredicate)));
+            SortedText(Twin("part, qty, region", kDeletePredicate)));
   for (const Row& row : indexed) {
     EXPECT_NE(row[0].value.int_value, 100);
   }
@@ -503,7 +553,7 @@ TEST_F(MultiIndexCoveringScanTest, DirectExecutorMatchesTheFullScan) {
   const std::vector<Row> rows = Drain(executor.get());
   ASSERT_SUCCESS(context.PreCommit());
   EXPECT_EQ(SortedText(rows),
-            SortedText(Twin("part, qty, region", kRangePredicate)));
+            SortedText(Twin("part, qty, region", kUnselectiveRangePredicate)));
   EXPECT_FALSE(rows.empty());
   // Strictly fewer rows than either seek alone would admit, or the
   // intersection never happened.
