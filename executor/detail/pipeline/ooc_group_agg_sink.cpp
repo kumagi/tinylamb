@@ -1963,14 +1963,19 @@ struct RleRunLenCache {
                                       words * sizeof(uint64_t)));
 }
 
-StatusOr<bool> TryBulkAccumulateUngroupedRleInt(const AggregateExpression* agg,
-                                                AggAcc* state,
-                                                const TileColumnView& col,
-                                                RleRunLenCache* rle_cache) {
+StatusOr<bool> TryBulkAccumulateUngroupedRle(const AggregateExpression* agg,
+                                             AggAcc* state,
+                                             const TileColumnView& col,
+                                             RleRunLenCache* rle_cache) {
   if (col.encoding != TileEncoding::kRle || col.meta.rle.run_count == 0 ||
-      col.meta.rle.run_ends == nullptr ||
-      col.phys_type.kind != PhysTypeKind::kI64 ||
-      !IsIntLikeType(col.logical_type) || col.IsUnsigned()) {
+      col.meta.rle.run_ends == nullptr) {
+    return false;
+  }
+  const bool is_int = col.phys_type.kind == PhysTypeKind::kI64 &&
+                      IsIntLikeType(col.logical_type) && !col.IsUnsigned();
+  const bool is_double = col.phys_type.kind == PhysTypeKind::kF64 &&
+                         col.logical_type == VT::kDouble;
+  if (!is_int && !is_double) {
     return false;
   }
   const AT agg_type = agg->GetType();
@@ -1982,9 +1987,10 @@ StatusOr<bool> TryBulkAccumulateUngroupedRleInt(const AggregateExpression* agg,
     return false;
   }
   if ((agg_type == AT::kSum || agg_type == AT::kAvg) &&
-      (col.logical_type != VT::kInt64 || state->sum_is_uint64 ||
-       (agg_type == AT::kSum && state->total_is_double) ||
-       state->total_is_numeric)) {
+      ((is_int && (col.logical_type != VT::kInt64 || state->sum_is_uint64 ||
+                   (agg_type == AT::kSum && state->total_is_double) ||
+                   state->total_is_numeric)) ||
+       (is_double && (state->sum_is_uint64 || state->total_is_numeric)))) {
     return false;
   }
   const uint32_t rcnt = col.meta.rle.run_count;
@@ -2047,11 +2053,95 @@ StatusOr<bool> TryBulkAccumulateUngroupedRleInt(const AggregateExpression* agg,
       rle_cache->non_null_rows = non_null_rows;
     }
   }
+  if (non_null_rows == 0) {
+    return true;
+  }
+  if (non_null_rows > static_cast<uint64_t>(INT64_MAX - state->count)) {
+    return StatusError(StatusCode::kIsInfinity, "aggregate count overflow");
+  }
   if (agg_type == AT::kCount) {
     state->count += static_cast<int64_t>(non_null_rows);
     return true;
   }
-  if (non_null_rows == 0) {
+  if (is_double) {
+    const auto* val_bytes = static_cast<const std::byte*>(col.data);
+    auto load_bits = [val_bytes](uint32_t i) noexcept -> uint64_t {
+      uint64_t bits = 0;
+      std::memcpy(&bits, val_bytes + static_cast<size_t>(i) * sizeof(uint64_t),
+                  sizeof(bits));
+      return bits;
+    };
+    if (agg_type == AT::kSum || agg_type == AT::kAvg) {
+      const bool need_pos_zero = !state->total_is_double &&
+                                 !state->total_is_numeric && state->count > 0 &&
+                                 state->int_total == 0;
+      auto add_runs = [&](ExactF64Sum* dst) noexcept -> bool {
+        if (need_pos_zero && ExactF64Sum::TryAddBits(dst, 0ULL, 1) == 0) {
+          return false;
+        }
+        for (uint32_t i = 0; i < rcnt; ++i) {
+          const uint32_t len = (*lens)[i];
+          if (len == 0) continue;
+          ExactF64Sum run_val;
+          if (ExactF64Sum::TryAddBits(&run_val, load_bits(i), 1) == 0 ||
+              !dst->TryAddScaled(run_val, len)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (state->total != nullptr && state->total->IsWide()) {
+        // Wide destinations never allocate in TryAddBits/TryAddScaled.
+        if (!add_runs(state->total.get())) {
+          return false;
+        }
+      } else {
+        ExactF64Sum batch_sum;
+        if (!add_runs(&batch_sum)) {
+          return false;
+        }
+        if (!state->total) {
+          try {
+            state->total = std::make_unique<ExactF64Sum>(std::move(batch_sum));
+          } catch (const std::bad_alloc&) {
+            return false;
+          }
+        } else {
+          if (!batch_sum.TryAddScaled(*state->total, 1)) {
+            return false;
+          }
+          *state->total = std::move(batch_sum);
+        }
+      }
+      state->count += static_cast<int64_t>(non_null_rows);
+      state->total_is_double = true;
+      if (agg_type == AT::kSum) {
+        state->sum_saw_infinite_input_ = state->total->InfiniteInput();
+      }
+      return true;
+    }
+    const bool is_min = (agg_type == AT::kMin);
+    bool have = false;
+    bool any_nan = false;
+    double best = 0.0;
+    for (uint32_t i = 0; i < rcnt; ++i) {
+      if ((*lens)[i] == 0) continue;
+      const double v = std::bit_cast<double>(load_bits(i));
+      if (std::isnan(v)) {
+        any_nan = true;
+        break;
+      }
+      if (!have || (is_min ? (v < best) : (v > best))) {
+        best = v;
+        have = true;
+      }
+    }
+    if (!have && !any_nan) {
+      return true;
+    }
+    RETURN_IF_FAIL(state->Add(
+        Value(any_nan ? std::numeric_limits<double>::quiet_NaN() : best)));
+    state->count += static_cast<int64_t>(non_null_rows - 1);
     return true;
   }
   const auto* vals = col.As<int64_t>();
@@ -2090,6 +2180,7 @@ StatusOr<bool> TryBulkAccumulateUngroupedRleInt(const AggregateExpression* agg,
           : (col.logical_type == VT::kTime ? Value::TimeFromNanos(best)
                                            : Value(best));
   RETURN_IF_FAIL(state->Add(std::move(out_val)));
+  state->count += static_cast<int64_t>(non_null_rows - 1);
   return true;
 }
 
@@ -2140,9 +2231,8 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
   }
   if (selected.empty() && !agg->Distinct() &&
       col.encoding == TileEncoding::kRle) {
-    ASSIGN_OR_RETURN(
-        bool, rle_done,
-        TryBulkAccumulateUngroupedRleInt(agg, state, col, rle_cache));
+    ASSIGN_OR_RETURN(bool, rle_done,
+                     TryBulkAccumulateUngroupedRle(agg, state, col, rle_cache));
     if (rle_done) {
       return true;
     }

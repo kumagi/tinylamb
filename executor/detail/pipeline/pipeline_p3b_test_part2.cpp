@@ -31146,5 +31146,491 @@ TEST(PipelineP3bTest, DhjLookupCachesFlatHeadsAndTracksPartialOpen) {
   run_partial_open(/*can_reset=*/false, /*fail_before_probe_open=*/true);
 }
 
+TEST(PipelineP3bTest, UngroupedRleDoubleBulkAggExactAndFallback) {
+  struct RleDoubleRun {
+    double value;
+    uint32_t len;
+    bool is_null{false};
+  };
+
+  auto make_rle_tile = [](TileArena& arena,
+                          const std::vector<RleDoubleRun>& runs,
+                          uint64_t run_id) -> TileView {
+    const uint32_t rcnt = static_cast<uint32_t>(runs.size());
+    uint32_t total_rows = 0;
+    uint32_t null_rows = 0;
+    for (const auto& r : runs) {
+      total_rows += r.len;
+      if (r.is_null) null_rows += r.len;
+    }
+    EXPECT_GT(rcnt, 0U);
+    EXPECT_GT(total_rows, 0U);
+    auto* vals = arena.AllocTypedPadded<double>(rcnt, false).Value();
+    auto* ends = arena.AllocTypedPadded<uint32_t>(rcnt, false).Value();
+    uint64_t* run_null_bm = nullptr;
+    uint64_t* row_null_bm = nullptr;
+    if (null_rows > 0) {
+      run_null_bm =
+          arena.AllocTypedPadded<uint64_t>(TileNullWords(rcnt), true).Value();
+      row_null_bm =
+          arena.AllocTypedPadded<uint64_t>(TileNullWords(total_rows), true)
+              .Value();
+    }
+    uint32_t prev = 0;
+    for (uint32_t i = 0; i < rcnt; ++i) {
+      std::memcpy(vals + i, &runs[i].value, sizeof(double));
+      prev += runs[i].len;
+      ends[i] = prev;
+      if (runs[i].is_null) {
+        run_null_bm[i >> 6U] |= (uint64_t{1} << (i & 63U));
+        for (uint32_t row = prev - runs[i].len; row < prev; ++row) {
+          row_null_bm[row >> 6U] |= (uint64_t{1} << (row & 63U));
+        }
+      }
+    }
+    TileColumnView col;
+    col.data = vals;
+    col.null_bm = row_null_bm;
+    col.phys_rows = total_rows;
+    col.null_count = null_rows;
+    col.logical_type = ValueType::kDouble;
+    col.phys_type = PhysType::FromLogical(ValueType::kDouble);
+    col.encoding = TileEncoding::kRle;
+    col.repr = {.alignment = kTileAlignBytes,
+                .tail_padding_bytes = kTileTailPadBytes};
+    col.meta.rle = {.run_ends = ends,
+                    .run_null_bm = run_null_bm,
+                    .run_count = rcnt,
+                    .run_id = run_id};
+    TileView tile;
+    tile.SetColumns(total_rows, {col});
+    EXPECT_TRUE(tile.Valid());
+    return tile;
+  };
+
+  auto assert_value_bit_exact = [](const Value& actual, const Value& expected,
+                                   const char* label) {
+    ASSERT_EQ(actual.IsNull(), expected.IsNull()) << label;
+    if (expected.IsNull()) return;
+    ASSERT_EQ(actual.type, expected.type) << label;
+    if (expected.type == ValueType::kDouble) {
+      const double a = actual.AsDouble();
+      const double e = expected.AsDouble();
+      if (std::isnan(e)) {
+        EXPECT_TRUE(std::isnan(a)) << label;
+      } else {
+        EXPECT_EQ(std::bit_cast<uint64_t>(a), std::bit_cast<uint64_t>(e))
+            << label << " actual=" << a << " expected=" << e;
+      }
+    } else if (expected.type == ValueType::kInt64) {
+      EXPECT_EQ(actual.AsInt64(), expected.AsInt64()) << label;
+    } else {
+      EXPECT_EQ(actual, expected) << label;
+    }
+  };
+
+  const Schema in_schema("t", {Column("x", ValueType::kDouble)});
+  // Include COUNT(DISTINCT x) so compact_capable_ is false and OocGroupAggSink
+  // routes all ungrouped combinable aggregates through
+  // TryBulkAccumulateUngroupedColumn -> TryBulkAccumulateUngroupedRle.
+  const std::vector<Expression> agg_exprs = {
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x"),
+                             /*distinct=*/true),
+  };
+  const Schema out_schema(
+      "o",
+      {Column("cstar", ValueType::kInt64), Column("cx", ValueType::kInt64),
+       Column("sx", ValueType::kDouble), Column("ax", ValueType::kDouble),
+       Column("mnx", ValueType::kDouble), Column("mxx", ValueType::kDouble),
+       Column("cdx", ValueType::kInt64)});
+
+  auto verify_batches =
+      [&](const char* name,
+          const std::vector<std::vector<RleDoubleRun>>& batches,
+          bool expect_sum_overflow = false) -> std::vector<Value> {
+    SCOPED_TRACE(name);
+    std::vector<relational_detail::AggregateAccumulator> ref;
+    ref.reserve(agg_exprs.size());
+    for (const auto& e : agg_exprs) {
+      ref.emplace_back(&e->AsAggregateExpression(), &in_schema);
+    }
+    for (const auto& runs : batches) {
+      for (const auto& r : runs) {
+        const Value v = r.is_null ? Value() : Value(r.value);
+        for (uint32_t j = 0; j < r.len; ++j) {
+          EXPECT_TRUE(ref[0].Add(Value(int64_t{1})).ok());
+          for (size_t a = 1; a < ref.size(); ++a) {
+            EXPECT_TRUE(ref[a].Add(v).ok());
+          }
+        }
+      }
+    }
+    std::vector<Value> expected(agg_exprs.size());
+    Status ref_sum_st = Status::kSuccess;
+    for (size_t a = 0; a < ref.size(); ++a) {
+      auto fin = ref[a].TryFinish();
+      if (a == 2 && expect_sum_overflow) {
+        EXPECT_EQ(fin.GetStatus().GetCode(), StatusCode::kIsInfinity);
+        ref_sum_st = fin.GetStatus();
+      } else {
+        EXPECT_TRUE(fin.HasValue()) << fin.GetStatus();
+        if (fin.HasValue()) expected[a] = fin.MoveValue();
+      }
+    }
+
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+    OocGroupAggSink sink(in_schema, {}, agg_exprs, out_schema);
+    EXPECT_TRUE(sink.Init(&ctx, 1).ok());
+    TileArena arena = MakePipelineWireArena();
+    uint64_t rid = 1;
+    for (const auto& runs : batches) {
+      TileView tile = make_rle_tile(arena, runs, rid++);
+      EXPECT_TRUE(sink.ConsumeTile(&ctx, 0, tile).ok());
+    }
+    EXPECT_TRUE(sink.Combine(&ctx).ok());
+    auto src_or = sink.Finalize(&ctx);
+    if (expect_sum_overflow) {
+      EXPECT_EQ(src_or.GetStatus().GetCode(), StatusCode::kIsInfinity);
+      EXPECT_EQ(src_or.GetStatus().GetCode(), ref_sum_st.GetCode());
+      return {};
+    }
+    EXPECT_TRUE(src_or.HasValue()) << src_or.GetStatus();
+    if (!src_or.HasValue()) return {};
+    auto src = src_or.MoveValue();
+    EXPECT_TRUE(src->Open(&ctx).ok());
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out_tile;
+    auto has_or = src->NextTile(&ctx, out_arena, &out_tile, 8);
+    EXPECT_TRUE(has_or.HasValue() && has_or.Value());
+    EXPECT_EQ(out_tile.Size(), 1U);
+    const Row row = out_tile.RowAt(0);
+    const char* labels[] = {"COUNT(*)", "COUNT(x)", "SUM(x)",         "AVG(x)",
+                            "MIN(x)",   "MAX(x)",   "COUNT(DISTINCT)"};
+    std::vector<Value> actual;
+    actual.reserve(agg_exprs.size());
+    for (size_t a = 0; a < agg_exprs.size(); ++a) {
+      assert_value_bit_exact(row[a], expected[a], labels[a]);
+      actual.push_back(row[a]);
+    }
+    return actual;
+  };
+
+  constexpr double kPosInf = std::numeric_limits<double>::infinity();
+  constexpr double kNegInf = -std::numeric_limits<double>::infinity();
+  constexpr double kQNaN = std::numeric_limits<double>::quiet_NaN();
+  const double kSNaN = std::bit_cast<double>(uint64_t{0x7ff0000000000001ULL});
+  constexpr double kDenorm = std::numeric_limits<double>::denorm_min();
+
+  const auto normal = verify_batches(
+      "normal_multi_run",
+      {{{1.5, 10}, {2.25, 7}, {-3.75, 4}, {10.0, 1}, {0.5, 12}}});
+  ASSERT_EQ(normal.size(), 7U);
+  EXPECT_EQ(normal[0].AsInt64(), 34);
+  EXPECT_EQ(normal[1].AsInt64(), 34);
+  EXPECT_EQ(normal[6].AsInt64(), 5);
+
+  const auto null_poison = verify_batches(
+      "null_runs_with_poison_payloads",
+      {{{kQNaN, 5, true}, {2.5, 4}, {kPosInf, 3, true}, {-1.0, 2}}});
+  ASSERT_EQ(null_poison.size(), 7U);
+  EXPECT_EQ(null_poison[0].AsInt64(), 14);
+  EXPECT_EQ(null_poison[1].AsInt64(), 6);
+  EXPECT_DOUBLE_EQ(null_poison[2].AsDouble(), 8.0);
+  EXPECT_EQ(null_poison[6].AsInt64(), 2);
+
+  const auto all_null =
+      verify_batches("all_null_runs", {{{kSNaN, 4, true}, {1e308, 6, true}}});
+  ASSERT_EQ(all_null.size(), 7U);
+  EXPECT_EQ(all_null[0].AsInt64(), 10);
+  EXPECT_EQ(all_null[1].AsInt64(), 0);
+  EXPECT_TRUE(all_null[2].IsNull());
+  EXPECT_TRUE(all_null[3].IsNull());
+  EXPECT_TRUE(all_null[4].IsNull());
+  EXPECT_TRUE(all_null[5].IsNull());
+  EXPECT_EQ(all_null[6].AsInt64(), 0);
+
+  const auto all_neg_zero = verify_batches(
+      "all_neg_zero", {{{-0.0, 5}, {kQNaN, 2, true}, {-0.0, 3}}});
+  ASSERT_EQ(all_neg_zero.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(all_neg_zero[2].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+  EXPECT_EQ(std::bit_cast<uint64_t>(all_neg_zero[3].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+  EXPECT_EQ(std::bit_cast<uint64_t>(all_neg_zero[4].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+  EXPECT_EQ(std::bit_cast<uint64_t>(all_neg_zero[5].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+
+  const auto neg_then_pos_zero =
+      verify_batches("neg_zero_then_pos_zero", {{{-0.0, 3}, {+0.0, 4}}});
+  ASSERT_EQ(neg_then_pos_zero.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(neg_then_pos_zero[2].AsDouble()), 0ULL);
+  EXPECT_EQ(std::bit_cast<uint64_t>(neg_then_pos_zero[3].AsDouble()), 0ULL);
+  EXPECT_EQ(std::bit_cast<uint64_t>(neg_then_pos_zero[4].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+  EXPECT_EQ(std::bit_cast<uint64_t>(neg_then_pos_zero[5].AsDouble()),
+            uint64_t{0x8000000000000000ULL});
+
+  const auto pos_then_neg_zero =
+      verify_batches("pos_zero_then_neg_zero", {{{+0.0, 3}, {-0.0, 4}}});
+  ASSERT_EQ(pos_then_neg_zero.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(pos_then_neg_zero[2].AsDouble()), 0ULL);
+  EXPECT_EQ(std::bit_cast<uint64_t>(pos_then_neg_zero[4].AsDouble()), 0ULL);
+  EXPECT_EQ(std::bit_cast<uint64_t>(pos_then_neg_zero[5].AsDouble()), 0ULL);
+
+  verify_batches("qnan_run", {{{1.0, 3}, {kQNaN, 2}, {5.0, 4}}});
+  verify_batches("snan_run", {{{1.0, 3}, {kSNaN, 1}, {5.0, 4}}});
+  verify_batches("pos_inf_run", {{{1.0, 2}, {kPosInf, 3}}});
+  verify_batches("neg_inf_run", {{{1.0, 2}, {kNegInf, 3}}});
+  verify_batches("pos_and_neg_inf", {{{kPosInf, 2}, {kNegInf, 2}}});
+
+  const auto subnormal = verify_batches("subnormal", {{{kDenorm, 1000}}});
+  ASSERT_EQ(subnormal.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(subnormal[2].AsDouble()), uint64_t{1000});
+
+  verify_batches("finite_overflow_1e308", {{{1e308, 10}}},
+                 /*expect_sum_overflow=*/true);
+
+  const auto cancel_1e308 =
+      verify_batches("wide_cancel_1e308", {{{1e308, 10}}, {{-1e308, 10}}});
+  ASSERT_EQ(cancel_1e308.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(cancel_1e308[2].AsDouble()), 0ULL);
+
+  const auto cancel_1e16 = verify_batches(
+      "catastrophic_cancel_1e16", {{{1e16, 1}, {1.0, 1000}, {-1e16, 1}}});
+  ASSERT_EQ(cancel_1e16.size(), 7U);
+  EXPECT_DOUBLE_EQ(cancel_1e16[2].AsDouble(), 1000.0);
+
+  const auto one_third =
+      verify_batches("one_third_times_3_exact", {{{1.0 / 3.0, 3}}});
+  ASSERT_EQ(one_third.size(), 7U);
+  EXPECT_EQ(std::bit_cast<uint64_t>(one_third[2].AsDouble()),
+            std::bit_cast<uint64_t>(1.0));
+
+  verify_batches("point_one_1001", {{{0.1, 1001}}});
+  verify_batches("cancel_with_point_one_1001",
+                 {{{1e16, 1}, {0.1, 1001}, {-1e16, 1}}});
+
+  // Batch 0 is INT64 0 (count=1, int_total=0, total_is_double=false) followed
+  // by kRle DOUBLE -0.0: IEEE-754 0 + (-0.0) must produce +0.0.
+  {
+    const std::vector<Expression> sum_aggs = {
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x")),
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x"),
+                               /*distinct=*/true),
+    };
+    const Schema sum_out("so", {Column("s", ValueType::kDouble),
+                                Column("cd", ValueType::kInt64)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+    OocGroupAggSink sink(in_schema, {}, sum_aggs, sum_out);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    TileView int_tile;
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnView, int_col,
+        TileColumnView::MakeConstValue(Value(int64_t{0}), 1, arena));
+    int_tile.SetColumns(1, {int_col});
+    TileView neg_zero_tile = make_rle_tile(arena, {{-0.0, 4}}, 99);
+
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, int_tile));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, neg_zero_tile));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out_tile;
+    ASSERT_SUCCESS_AND_EQ(src->NextTile(&ctx, out_arena, &out_tile, 4), true);
+
+    EXPECT_EQ(std::bit_cast<uint64_t>(out_tile.RowAt(0)[0].AsDouble()), 0ULL);
+  }
+
+  // Non-strict run_ends (zero-length run) must fail closed with kCorrupt.
+  {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+    OocGroupAggSink sink(in_schema, {}, agg_exprs, out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    ASSIGN_OR_ASSERT_FAIL(double*, vals,
+                          arena.AllocTypedPadded<double>(2, false));
+    ASSIGN_OR_ASSERT_FAIL(uint32_t*, ends,
+                          arena.AllocTypedPadded<uint32_t>(2, false));
+    vals[0] = 1.0;
+    vals[1] = 2.0;
+    ends[0] = 0;
+    ends[1] = 4;
+    TileColumnView bad_col;
+    bad_col.data = vals;
+    bad_col.phys_rows = 4;
+    bad_col.logical_type = ValueType::kDouble;
+    bad_col.phys_type = PhysType::FromLogical(ValueType::kDouble);
+    bad_col.encoding = TileEncoding::kRle;
+    bad_col.repr = {.alignment = kTileAlignBytes,
+                    .tail_padding_bytes = kTileTailPadBytes};
+    bad_col.meta.rle = {.run_ends = ends, .run_count = 2, .run_id = 123};
+    TileView bad_tile;
+    bad_tile.SetColumns(4, {bad_col});
+
+    const Status st = sink.ConsumeTile(&ctx, 0, bad_tile);
+
+    EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt);
+  }
+
+  // PartialAggMode kPartial -> kCombine -> kFinal roundtrip on kRle doubles.
+  {
+    auto make_partial = [](AggregationType at, const char* col,
+                           PartialAggMode mode) {
+      auto e = std::make_shared<AggregateExpression>(at, ColumnValueExp(col),
+                                                     /*distinct=*/false);
+      e->SetPartialMode(mode);
+      return Expression(std::move(e));
+    };
+    const std::vector<RleDoubleRun> p_runs = {
+        {1e16, 1}, {1.0, 500}, {-1e16, 1}, {kQNaN, 2, true}};
+    const Schema p_out(
+        "po", {Column("sd", ValueType::kBytes), Column("ad", ValueType::kBytes),
+               Column("cd", ValueType::kInt64)});
+    const Schema c_out("co", {Column("sd", ValueType::kBytes),
+                              Column("ad", ValueType::kBytes)});
+    const Schema f_out("fo", {Column("sd", ValueType::kDouble),
+                              Column("ad", ValueType::kDouble)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+    OocGroupAggSink p_sink(
+        in_schema, {},
+        {make_partial(AggregationType::kSum, "x", PartialAggMode::kPartial),
+         make_partial(AggregationType::kAvg, "x", PartialAggMode::kPartial),
+         AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x"),
+                                /*distinct=*/true)},
+        p_out);
+    ASSERT_SUCCESS(p_sink.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    TileView p_tile = make_rle_tile(arena, p_runs, 55);
+    ASSERT_SUCCESS(p_sink.ConsumeTile(&ctx, 0, p_tile));
+    ASSERT_SUCCESS(p_sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, p_src,
+                          p_sink.Finalize(&ctx));
+    ASSERT_SUCCESS(p_src->Open(&ctx));
+    TileArena p_arena = MakePipelineWireArena();
+    TileView p_res;
+    ASSERT_SUCCESS_AND_EQ(p_src->NextTile(&ctx, p_arena, &p_res, 4), true);
+
+    const Row p_row = p_res.RowAt(0);
+    DataChunk c_in(c_out, 2);
+    c_in.Append(Row({p_row[0], p_row[1]}));
+    c_in.Append(Row({p_row[0], p_row[1]}));
+    OocGroupAggSink f_sink(
+        c_out, {},
+        {make_partial(AggregationType::kSum, "sd", PartialAggMode::kFinal),
+         make_partial(AggregationType::kAvg, "ad", PartialAggMode::kFinal)},
+        f_out);
+    ASSERT_SUCCESS(f_sink.Init(&ctx, 1));
+    ASSERT_SUCCESS(TestConsumeChunk(f_sink, &ctx, 0, c_in));
+    ASSERT_SUCCESS(f_sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, f_src,
+                          f_sink.Finalize(&ctx));
+    ASSERT_SUCCESS(f_src->Open(&ctx));
+    TileArena f_arena = MakePipelineWireArena();
+    TileView f_res;
+    ASSERT_SUCCESS_AND_EQ(f_src->NextTile(&ctx, f_arena, &f_res, 4), true);
+
+    EXPECT_DOUBLE_EQ(f_res.RowAt(0)[0].AsDouble(), 1000.0);
+    EXPECT_DOUBLE_EQ(f_res.RowAt(0)[1].AsDouble(), 1000.0 / 1004.0);
+  }
+
+  // TryAddScaled Wide-alloc failure fallback: inline same-window tile falls
+  // back without double-counting, and multi-exponent tile fails cleanly
+  // leaving zero partial state mutation across runs.
+  {
+    const size_t wide_bytes = ExactF64Sum::WideBufferBytes();
+    ASSERT_GT(wide_bytes, 16U);
+    auto& mb = ProcessMemoryBudget::Global();
+    const ScopeExit reset_mb([&] { mb.ResetForTest(0); });
+    mb.ResetForTest(/*limit_bytes=*/size_t{64} << 20, 0, 0,
+                    /*check_rss_pressure=*/false);
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{4} << 20, size_t{4} << 20, 50));
+    grant.EnableAutoGrow(false);
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope ooc_scope(&ctx.ooc_metrics, &ctx.grant);
+
+    OocGroupAggSink sink_inline(in_schema, {}, agg_exprs, out_schema);
+    ASSERT_SUCCESS(sink_inline.Init(&ctx, 1));
+    TileArena arena = MakePipelineWireArena();
+    TileView same_win = make_rle_tile(arena, {{1.5, 8}, {2.5, 8}}, 71);
+    const size_t avail1 = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    ASSERT_GT(avail1, wide_bytes);
+    const size_t pin1 = avail1 - (wide_bytes - 1);
+    ASSERT_TRUE(ctx.grant.TryConsume(pin1));
+    const Status st_inline = sink_inline.ConsumeTile(&ctx, 0, same_win);
+    ctx.grant.ReleaseConsumed(pin1);
+    ASSERT_SUCCESS(st_inline);
+    ASSERT_SUCCESS(sink_inline.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src_inline,
+                          sink_inline.Finalize(&ctx));
+    ASSERT_SUCCESS(src_inline->Open(&ctx));
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out_inline;
+    ASSERT_SUCCESS_AND_EQ(src_inline->NextTile(&ctx, out_arena, &out_inline, 4),
+                          true);
+    const Row r_in = out_inline.RowAt(0);
+    EXPECT_EQ(r_in[0].AsInt64(), 16);
+    EXPECT_EQ(r_in[1].AsInt64(), 16);
+    EXPECT_DOUBLE_EQ(r_in[2].AsDouble(), 32.0);
+    EXPECT_DOUBLE_EQ(r_in[3].AsDouble(), 2.0);
+    EXPECT_DOUBLE_EQ(r_in[4].AsDouble(), 1.5);
+    EXPECT_DOUBLE_EQ(r_in[5].AsDouble(), 2.5);
+    EXPECT_EQ(r_in[6].AsInt64(), 2);
+
+    const std::vector<Expression> sum_only_aggs = {
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x")),
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x"),
+                               /*distinct=*/true),
+    };
+    const Schema sum_only_out("soo", {Column("s", ValueType::kDouble),
+                                      Column("c", ValueType::kInt64)});
+    OocGroupAggSink sink_wide(in_schema, {}, sum_only_aggs, sum_only_out);
+    ASSERT_SUCCESS(sink_wide.Init(&ctx, 1));
+    TileView wide_tile =
+        make_rle_tile(arena, {{1.0, 1}, {1e-300, 8}, {1e300, 8}}, 72);
+    const size_t avail2 = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    const size_t pin2 = avail2 - (wide_bytes - 1);
+    ASSERT_TRUE(ctx.grant.TryConsume(pin2));
+    const Status st_oom = sink_wide.ConsumeTile(&ctx, 0, wide_tile);
+    ctx.grant.ReleaseConsumed(pin2);
+    EXPECT_EQ(st_oom.GetCode(), StatusCode::kMemoryLimitExceeded);
+
+    // Retry the same tile with memory available: must match single-pass exact
+    // sum with zero partial mutation from the failed attempt.
+    ASSERT_SUCCESS(sink_wide.ConsumeTile(&ctx, 0, wide_tile));
+    ASSERT_SUCCESS(sink_wide.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src_wide,
+                          sink_wide.Finalize(&ctx));
+    ASSERT_SUCCESS(src_wide->Open(&ctx));
+    out_arena.Reset();
+    TileView out_wide;
+    ASSERT_SUCCESS_AND_EQ(src_wide->NextTile(&ctx, out_arena, &out_wide, 4),
+                          true);
+    ExactF64Sum expected_wide;
+    expected_wide.Add(1.0);
+    for (int i = 0; i < 8; ++i) expected_wide.Add(1e-300);
+    for (int i = 0; i < 8; ++i) expected_wide.Add(1e300);
+    EXPECT_EQ(std::bit_cast<uint64_t>(out_wide.RowAt(0)[0].AsDouble()),
+              std::bit_cast<uint64_t>(expected_wide.Round()));
+    EXPECT_EQ(out_wide.RowAt(0)[1].AsInt64(), 3);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
