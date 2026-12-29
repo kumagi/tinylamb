@@ -577,8 +577,14 @@ std::optional<std::vector<Value>> SargSet::TryExtractExcludedPoints(
 }
 
 std::optional<SargDomain> SargDomainOfColumn(const Column* meta) {
-  if (meta == nullptr || meta->IsBool() || meta->IsVector() ||
-      meta->GetCollation() != static_cast<uint8_t>(Collation::kNone)) {
+  if (meta == nullptr || meta->IsBool() || meta->IsVector()) {
+    return std::nullopt;
+  }
+  const uint8_t raw_coll = meta->GetCollation();
+  const bool is_ci_varchar =
+      meta->Type() == VT::kVarChar &&
+      raw_coll == static_cast<uint8_t>(Collation::kCaseInsensitive);
+  if (raw_coll != static_cast<uint8_t>(Collation::kNone) && !is_ci_varchar) {
     return std::nullopt;
   }
   switch (meta->Type()) {
@@ -588,6 +594,7 @@ std::optional<SargDomain> SargDomainOfColumn(const Column* meta) {
     case VT::kTimestamp:
     case VT::kDatetime:
     case VT::kNumeric:
+    case VT::kInterval:
     case VT::kBytes:
     case VT::kVarChar:
       break;
@@ -596,14 +603,24 @@ std::optional<SargDomain> SargDomainOfColumn(const Column* meta) {
   }
   const SargDomain dom{.type = meta->Type(),
                        .is_unsigned = meta->IsUnsigned(),
-                       .collation = Collation::kNone};
+                       .collation = is_ci_varchar ? Collation::kCaseInsensitive
+                                                  : Collation::kNone};
   return dom.IsSupported() ? std::optional<SargDomain>(dom) : std::nullopt;
 }
 
 bool SargLiteralInDomain(const Value& v, const SargDomain& dom) {
-  const uint8_t want_tag = dom.is_unsigned ? uint8_t{3} : uint8_t{0};
-  return !v.IsNull() && v.type == dom.type && v.Collation() == want_tag &&
-         dom.IsValidValue(v);
+  if (v.IsNull() || v.type != dom.type || !dom.IsValidValue(v)) {
+    return false;
+  }
+  if (dom.is_unsigned) {
+    return v.Collation() == uint8_t{3};
+  }
+  if (dom.type == VT::kVarChar &&
+      dom.collation == Collation::kCaseInsensitive) {
+    return v.Collation() == static_cast<uint8_t>(Collation::kNone) ||
+           v.Collation() == static_cast<uint8_t>(Collation::kCaseInsensitive);
+  }
+  return v.Collation() == uint8_t{0};
 }
 
 std::optional<ColumnSargAtom> ParseColumnSargAtom(
