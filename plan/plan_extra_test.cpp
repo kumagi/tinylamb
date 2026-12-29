@@ -2681,6 +2681,184 @@ TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapFunctionalDeps) {
   EXPECT_TRUE((*joined.FunctionalDeps())[1].exact_full_scan);
 }
 
+TEST(PlanExtraTest, ProjectionAndNarrowedScanRemapIndexStats) {
+  const Schema sc(
+      "t", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+            Column("b", ValueType::kInt64), Column("c", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  TableStatistics st(sc);
+  st.Assign(4000,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 4000, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 10, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 50, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 200, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0)},
+            0, true);
+  IndexStats idx_ab;
+  idx_ab.index_name = "idx_ab";
+  idx_ab.kind = IndexStatKind::kLsm;
+  idx_ab.is_unique = false;
+  idx_ab.root_pid = 10;
+  idx_ab.prefix_ndv = {10, 60};
+  idx_ab.key_cols = {1, 2};
+  IndexStats idx_abc_u;
+  idx_abc_u.index_name = "idx_abc_u";
+  idx_abc_u.kind = IndexStatKind::kLsm;
+  idx_abc_u.is_unique = true;
+  idx_abc_u.root_pid = 11;
+  idx_abc_u.prefix_ndv = {10, 60, 4000};
+  idx_abc_u.key_cols = {1, 2, 3};
+  IndexStats idx_search;
+  idx_search.index_name = "idx_search";
+  idx_search.kind = IndexStatKind::kBigramSearch;
+  idx_search.root_pid = 12;
+  idx_search.prefix_ndv = {10, 60};
+  idx_search.key_cols = {1, 2};
+  st.SetIndexStats({idx_ab, idx_abc_u, idx_search});
+  auto find_idx = [](const TableStatistics& ts,
+                     std::string_view name) -> const IndexStats* {
+    if (ts.Indexes() == nullptr) {
+      return nullptr;
+    }
+    for (const IndexStats& is : *ts.Indexes()) {
+      if (is.index_name == name) {
+        return &is;
+      }
+    }
+    return nullptr;
+  };
+  const auto full = std::make_shared<FullScanPlan>(tbl, st);
+  const auto full_with_peek = std::make_shared<FullScanPlan>(
+      tbl, st,
+      std::vector<IntegerPeekCompare>{
+          IntegerPeekCompare{1, BinaryOperation::kEquals, 3}});
+  const auto full_limited = std::make_shared<FullScanPlan>(tbl, st, 100);
+  const auto full_with_search = std::make_shared<FullScanPlan>(tbl, st);
+  full_with_search->SetSearchIndexChoice(FullScanPlan::SearchIndexChoice{
+      .index_pos = 0, .index_name = "idx_search", .query = "abc"});
+
+  const FullScanPlan narrowed_ab(*full, std::vector<slot_t>{1, 2});
+  const FullScanPlan narrowed_ac(*full, std::vector<slot_t>{1, 3});
+  const FullScanPlan narrowed_bc(*full, std::vector<slot_t>{2, 3});
+  const FullScanPlan narrowed_single(*full, std::vector<slot_t>{1});
+  const FullScanPlan narrowed_peek(*full_with_peek, std::vector<slot_t>{1, 2});
+  const FullScanPlan narrowed_limited(*full_limited, std::vector<slot_t>{1, 2});
+  const FullScanPlan narrowed_search(*full_with_search,
+                                     std::vector<slot_t>{1, 2});
+  FullScanPlan pos_unfiltered(tbl, st);
+  pos_unfiltered.SetEmitRowPositionColumns("_pid", "_slot");
+  FullScanPlan pos_peek(tbl, st,
+                        std::vector<IntegerPeekCompare>{IntegerPeekCompare{
+                            1, BinaryOperation::kEquals, 3}});
+  pos_peek.SetEmitRowPositionColumns("_pid", "_slot");
+  const ProjectionPlan proj_ba(
+      full,
+      std::vector<ColumnName>{ColumnName("t", "b"), ColumnName("t", "a")});
+  const ProjectionPlan proj_abc(
+      full, std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b"),
+                                    ColumnName("t", "c")});
+  const ProjectionPlan proj_dup(
+      full, std::vector<NamedExpression>{
+                NamedExpression("a1", ColumnValueExp(ColumnName("t", "a"))),
+                NamedExpression("a2", ColumnValueExp(ColumnName("t", "a"))),
+                NamedExpression("b", ColumnValueExp(ColumnName("t", "b")))});
+  const ProjectionPlan proj_dup_only(
+      full, std::vector<NamedExpression>{
+                NamedExpression("a1", ColumnValueExp(ColumnName("t", "a"))),
+                NamedExpression("a2", ColumnValueExp(ColumnName("t", "a")))});
+  const ProjectionPlan proj_comp_first(
+      full,
+      std::vector<NamedExpression>{
+          NamedExpression("a_plus", BinaryExpressionExp(
+                                        ColumnValueExp(ColumnName("t", "a")),
+                                        BinaryOperation::kAdd,
+                                        ConstantValueExp(Value(int64_t{1})))),
+          NamedExpression("b", ColumnValueExp(ColumnName("t", "b")))});
+  const ProjectionPlan proj_comp_second(
+      full,
+      std::vector<NamedExpression>{
+          NamedExpression("a", ColumnValueExp(ColumnName("t", "a"))),
+          NamedExpression("b_plus", BinaryExpressionExp(
+                                        ColumnValueExp(ColumnName("t", "b")),
+                                        BinaryOperation::kAdd,
+                                        ConstantValueExp(Value(int64_t{1}))))});
+  const ProjectionPlan proj_ab_and_comp(
+      full,
+      std::vector<NamedExpression>{
+          NamedExpression("a", ColumnValueExp(ColumnName("t", "a"))),
+          NamedExpression("b", ColumnValueExp(ColumnName("t", "b"))),
+          NamedExpression("a_plus", BinaryExpressionExp(
+                                        ColumnValueExp(ColumnName("t", "a")),
+                                        BinaryOperation::kAdd,
+                                        ConstantValueExp(Value(int64_t{1}))))});
+  const auto filtered = std::make_shared<SelectionPlan>(
+      full, BinaryExpressionExp(ColumnValueExp(ColumnName("t", "a")),
+                                BinaryOperation::kEquals,
+                                ConstantValueExp(Value(int64_t{1}))));
+  const ProjectionPlan proj_filtered(
+      filtered,
+      std::vector<ColumnName>{ColumnName("t", "a"), ColumnName("t", "b")});
+
+  const IndexStats* n_ab = find_idx(narrowed_ab.GetStats(), "idx_ab");
+  ASSERT_NE(n_ab, nullptr);
+  EXPECT_EQ(n_ab->key_cols, (std::vector<uint16_t>{0U, 1U}));
+  EXPECT_EQ(n_ab->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_FALSE(n_ab->is_unique);
+  const IndexStats* n_abc = find_idx(narrowed_ab.GetStats(), "idx_abc_u");
+  ASSERT_NE(n_abc, nullptr);
+  EXPECT_EQ(n_abc->key_cols, (std::vector<uint16_t>{0U, 1U}));
+  EXPECT_EQ(n_abc->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_FALSE(n_abc->is_unique);
+  EXPECT_EQ(find_idx(narrowed_ab.GetStats(), "idx_search"), nullptr);
+  EXPECT_DOUBLE_EQ(narrowed_ab.GetStats().EstimateDistinctRows({0, 1}), 60.0);
+  EXPECT_DOUBLE_EQ(narrowed_ab.GetStats().EstimateDistinctRows({1, 0}), 60.0);
+
+  EXPECT_EQ(narrowed_ac.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_bc.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_single.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_peek.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_limited.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(narrowed_search.GetStats().Indexes(), nullptr);
+  EXPECT_NE(find_idx(pos_unfiltered.GetStats(), "idx_ab"), nullptr);
+  EXPECT_DOUBLE_EQ(pos_unfiltered.GetStats().EstimateDistinctRows({1, 2}),
+                   60.0);
+  EXPECT_EQ(pos_peek.GetStats().Indexes(), nullptr);
+
+  const IndexStats* p_ba = find_idx(proj_ba.GetStats(), "idx_ab");
+  ASSERT_NE(p_ba, nullptr);
+  EXPECT_EQ(p_ba->key_cols, (std::vector<uint16_t>{1U, 0U}));
+  EXPECT_EQ(p_ba->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_DOUBLE_EQ(proj_ba.GetStats().EstimateDistinctRows({0, 1}), 60.0);
+  EXPECT_DOUBLE_EQ(proj_ba.GetStats().EstimateDistinctRows({1, 0}), 60.0);
+  const IndexStats* p_ba_u = find_idx(proj_ba.GetStats(), "idx_abc_u");
+  ASSERT_NE(p_ba_u, nullptr);
+  EXPECT_FALSE(p_ba_u->is_unique);
+
+  const IndexStats* p_abc_u = find_idx(proj_abc.GetStats(), "idx_abc_u");
+  ASSERT_NE(p_abc_u, nullptr);
+  EXPECT_EQ(p_abc_u->key_cols, (std::vector<uint16_t>{0U, 1U, 2U}));
+  EXPECT_EQ(p_abc_u->prefix_ndv, (std::vector<uint64_t>{10U, 60U, 4000U}));
+  EXPECT_TRUE(p_abc_u->is_unique);
+
+  const IndexStats* p_dup = find_idx(proj_dup.GetStats(), "idx_ab");
+  ASSERT_NE(p_dup, nullptr);
+  EXPECT_EQ(p_dup->key_cols, (std::vector<uint16_t>{0U, 2U}));
+  EXPECT_EQ(p_dup->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_DOUBLE_EQ(proj_dup.GetStats().EstimateDistinctRows({0, 2}), 60.0);
+
+  EXPECT_EQ(proj_dup_only.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(proj_comp_first.GetStats().Indexes(), nullptr);
+  EXPECT_EQ(proj_comp_second.GetStats().Indexes(), nullptr);
+  const IndexStats* p_ab_comp = find_idx(proj_ab_and_comp.GetStats(), "idx_ab");
+  ASSERT_NE(p_ab_comp, nullptr);
+  EXPECT_EQ(p_ab_comp->key_cols, (std::vector<uint16_t>{0U, 1U}));
+  EXPECT_EQ(p_ab_comp->prefix_ndv, (std::vector<uint64_t>{10U, 60U}));
+  EXPECT_EQ(proj_filtered.GetStats().Indexes(), nullptr);
+}
+
 TEST(PlanExtraTest, MarkSingleSchemaStatsAndCardinalityCap) {
   const Schema lsc(
       "l", {Column("lk", ValueType::kInt64, Constraint(Constraint::kNotNull)),

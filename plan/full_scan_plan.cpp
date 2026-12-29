@@ -3,9 +3,13 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <ostream>
+#include <span>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "common/constants.hpp"
@@ -51,6 +55,56 @@ Collation ColumnOrderCollation(const Column& col) {
   return CollationOf(col.GetCollation()) == Collation::kCaseInsensitive
              ? Collation::kCaseInsensitive
              : Collation::kNone;
+}
+
+std::vector<IndexStats> RemapIndexStats(const std::vector<IndexStats>* src,
+                                        std::span<const int> out_to_src) {
+  if (src == nullptr || src->empty() || out_to_src.size() < 2) {
+    return {};
+  }
+  std::unordered_map<size_t, size_t> src_to_out;
+  src_to_out.reserve(out_to_src.size());
+  for (size_t i = 0; i < out_to_src.size(); ++i) {
+    if (out_to_src[i] >= 0) {
+      src_to_out.try_emplace(static_cast<size_t>(out_to_src[i]), i);
+    }
+  }
+  if (src_to_out.size() < 2) {
+    return {};
+  }
+  std::vector<IndexStats> out;
+  out.reserve(src->size());
+  for (const IndexStats& idx : *src) {
+    if (idx.kind != IndexStatKind::kLsm) {
+      continue;
+    }
+    const size_t max_p = std::min(idx.prefix_ndv.size(), idx.key_cols.size());
+    if (max_p < 2) {
+      continue;
+    }
+    std::vector<uint16_t> mapped_keys;
+    mapped_keys.reserve(max_p);
+    for (size_t k = 0; k < max_p; ++k) {
+      const auto it = src_to_out.find(static_cast<size_t>(idx.key_cols[k]));
+      if (it == src_to_out.end() ||
+          it->second > std::numeric_limits<uint16_t>::max()) {
+        break;
+      }
+      mapped_keys.push_back(static_cast<uint16_t>(it->second));
+    }
+    if (mapped_keys.size() < 2) {
+      continue;
+    }
+    IndexStats mapped = idx;
+    const bool full_key_preserved =
+        mapped_keys.size() == idx.prefix_ndv.size() &&
+        mapped_keys.size() == idx.key_cols.size();
+    mapped.is_unique = idx.is_unique && full_key_preserved;
+    mapped.key_cols = std::move(mapped_keys);
+    mapped.prefix_ndv.resize(mapped.key_cols.size());
+    out.push_back(std::move(mapped));
+  }
+  return out;
 }
 
 }  // namespace
@@ -118,6 +172,14 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
                               base.stats_.RowSampleDataPtr().get(), out_to_src),
                           plan_detail::RemapFunctionalDeps(
                               base.stats_.FunctionalDeps(), out_to_src));
+  if (max_rows_ == std::numeric_limits<size_t>::max() &&
+      peek_compares_.empty() && !search_index_choice_.has_value()) {
+    if (std::vector<IndexStats> mapped_indexes =
+            RemapIndexStats(base.stats_.Indexes(), out_to_src);
+        !mapped_indexes.empty()) {
+      projected_stats_.SetIndexStats(std::move(mapped_indexes));
+    }
+  }
   projected_stats_.SetModificationCount(base.stats_.ModificationCount());
   projected_stats_.SetDeletedModificationCount(
       base.stats_.DeletedModificationCount());
@@ -151,6 +213,11 @@ void FullScanPlan::SetEmitRowPositionColumns(std::string page_id_col,
                     base_stats.LayoutGeneration(), base_stats.IsMeasured(),
                     base_stats.RowSampleDataPtr(),
                     base_stats.FunctionalDepsPtr());
+  if (max_rows_ == std::numeric_limits<size_t>::max() &&
+      peek_compares_.empty() && !search_index_choice_.has_value() &&
+      base_stats.Indexes() != nullptr) {
+    pos_stats_.SetIndexStats(*base_stats.Indexes());
+  }
   pos_stats_.SetModificationCount(base_stats.ModificationCount());
   pos_stats_.SetDeletedModificationCount(base_stats.DeletedModificationCount());
   pos_stats_.SetUnanalyzedDeltaUpper(base_stats.UnanalyzedDeltaUpper());
