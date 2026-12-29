@@ -3568,5 +3568,364 @@ TEST(DecorrelateTest, ThrowingDemandGuardBlocksDuplicationAndSentinelDomain) {
   }
 }
 
+TEST(DecorrelateTest, UnboundedOffsetDecorrelatesAndPreservesSemantics) {
+  cascades::Memo memo = MakeMultiTableMemo();
+  constexpr size_t kMaxInt64 =
+      static_cast<size_t>(std::numeric_limits<int64_t>::max());
+  const Expression non_equi = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("b", "k")), BO::kGreaterThan,
+      ColumnValueExp(ColumnName("a", "k")));
+
+  auto mk_unbounded_offset =
+      [&](Expression pred, size_t offset, JoinKind kind, bool with_sort,
+          bool asc = true, std::optional<bool> nulls_first = std::nullopt,
+          bool with_ties = false, size_t prior_offset = 0) {
+        std::unique_ptr<LogicalNode> base = MakeUnaryLogicalNode(
+            LE{.operation = LO::kSelection, .predicate = std::move(pred)},
+            MakeScan("b"));
+        if (with_sort) {
+          LE sort_le{.operation = LO::kSort,
+                     .target_list = {NamedExpression(
+                         "v", ColumnValueExp(ColumnName("b", "v")))},
+                     .sort_ascending = {asc}};
+          if (nulls_first.has_value()) {
+            sort_le.sort_nulls_first = {nulls_first};
+          }
+          base = MakeUnaryLogicalNode(std::move(sort_le), std::move(base));
+        }
+        auto lim = MakeUnaryLogicalNode(LE{.operation = LO::kLimit,
+                                           .limit_count = std::nullopt,
+                                           .limit_offset = offset,
+                                           .prior_limit_offset = prior_offset,
+                                           .with_ties = with_ties},
+                                        std::move(base));
+        return LogicalTree{.root = MakeApply(MakeScan("a"), std::move(lim),
+                                             static_cast<uint8_t>(kind))};
+      };
+
+  for (const JoinKind kind :
+       {JoinKind::kSingle, JoinKind::kLeftOuter, JoinKind::kInner,
+        JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark}) {
+    LogicalTree equi =
+        mk_unbounded_offset(EqCol("b", "k", "a", "k"), 2, kind, true,
+                            /*asc=*/false, /*nulls_first=*/false);
+
+    ASSERT_EQ(DecorrelateTree(equi.root, &memo), 1U);
+
+    EXPECT_SUCCESS(VerifyLogicalTree(equi));
+    EXPECT_FALSE(ContainsOp(*equi.root, LO::kApply));
+    ASSERT_EQ(equi.root->kids[1]->expr.operation, LO::kSelection);
+    ASSERT_EQ(equi.root->kids[1]->kids[0]->expr.operation, LO::kWindow);
+    const LE& win_le = equi.root->kids[1]->kids[0]->expr;
+    EXPECT_FALSE(win_le.ranking_limit.has_value());
+    EXPECT_FALSE(win_le.ranking_limit_slot.has_value());
+    ASSERT_EQ(win_le.target_list.size(), 1U);
+    const auto& win_fn =
+        win_le.target_list[0].expression->AsWindowFunctionCallExpression();
+    EXPECT_EQ(win_fn.function, "ROW_NUMBER");
+    ASSERT_EQ(win_fn.order_by.size(), 1U);
+    EXPECT_FALSE(win_fn.order_by[0].ascending);
+    EXPECT_EQ(win_fn.order_by[0].nulls_first, std::optional<bool>{false});
+    ASSERT_TRUE(equi.root->kids[1]->expr.predicate.has_value());
+    const std::string pred_str =
+        (*equi.root->kids[1]->expr.predicate)->ToString();
+    EXPECT_NE(pred_str.find("> 2"), std::string::npos);
+    EXPECT_EQ(pred_str.find("<="), std::string::npos);
+    if (kind == JoinKind::kSingle) {
+      EXPECT_EQ(equi.root->expr.operation, LO::kJoin);
+      EXPECT_EQ(equi.root->expr.join_type,
+                static_cast<uint8_t>(JoinKind::kSingle));
+    }
+  }
+
+  {
+    LogicalTree no_order =
+        mk_unbounded_offset(EqCol("b", "k", "a", "k"), 2, JoinKind::kSingle,
+                            /*with_sort=*/false);
+
+    ASSERT_EQ(DecorrelateTree(no_order.root, &memo), 1U);
+
+    EXPECT_SUCCESS(VerifyLogicalTree(no_order));
+    ASSERT_EQ(no_order.root->kids[1]->kids[0]->expr.operation, LO::kWindow);
+    const auto& win_fn = no_order.root->kids[1]
+                             ->kids[0]
+                             ->expr.target_list[0]
+                             .expression->AsWindowFunctionCallExpression();
+    EXPECT_EQ(win_fn.function, "ROW_NUMBER");
+    EXPECT_TRUE(win_fn.order_by.empty());
+    EXPECT_FALSE(
+        no_order.root->kids[1]->kids[0]->expr.ranking_limit.has_value());
+  }
+
+  {
+    LogicalTree ne_single =
+        mk_unbounded_offset(non_equi, 2, JoinKind::kSingle, /*with_sort=*/true,
+                            /*asc=*/false, /*nulls_first=*/true);
+
+    ASSERT_EQ(DecorrelateTree(ne_single.root, &memo), 1U);
+
+    EXPECT_SUCCESS(VerifyLogicalTree(ne_single));
+    EXPECT_FALSE(ContainsOp(*ne_single.root, LO::kApply));
+    ASSERT_EQ(ne_single.root->expr.operation, LO::kProjection);
+    ASSERT_EQ(ne_single.root->kids[0]->expr.operation, LO::kJoin);
+    EXPECT_EQ(ne_single.root->kids[0]->expr.join_type,
+              static_cast<uint8_t>(JoinKind::kSingle));
+    const LogicalNode* sel = ne_single.root->kids[0]->kids[1].get();
+    ASSERT_EQ(sel->expr.operation, LO::kSelection);
+    ASSERT_EQ(sel->kids[0]->expr.operation, LO::kWindow);
+    const LE& win_le = sel->kids[0]->expr;
+    EXPECT_FALSE(win_le.ranking_limit.has_value());
+    EXPECT_FALSE(win_le.ranking_limit_slot.has_value());
+    const auto& win_fn =
+        win_le.target_list[0].expression->AsWindowFunctionCallExpression();
+    EXPECT_EQ(win_fn.function, "ROW_NUMBER");
+    ASSERT_EQ(win_fn.order_by.size(), 1U);
+    EXPECT_FALSE(win_fn.order_by[0].ascending);
+    EXPECT_EQ(win_fn.order_by[0].nulls_first, std::optional<bool>{true});
+    const std::string pred_str = (*sel->expr.predicate)->ToString();
+    EXPECT_NE(pred_str.find("> 2"), std::string::npos);
+    EXPECT_EQ(pred_str.find("<="), std::string::npos);
+  }
+
+  {
+    LogicalTree off0_ne =
+        mk_unbounded_offset(non_equi, 0, JoinKind::kSingle, /*with_sort=*/true);
+    LogicalTree off0_semi = mk_unbounded_offset(
+        EqCol("b", "k", "a", "k"), 0, JoinKind::kSemi, /*with_sort=*/true);
+
+    ASSERT_EQ(DecorrelateTree(off0_ne.root, &memo), 1U);
+    ASSERT_EQ(DecorrelateTree(off0_semi.root, &memo), 1U);
+
+    EXPECT_SUCCESS(VerifyLogicalTree(off0_ne));
+    EXPECT_FALSE(ContainsOp(*off0_ne.root, LO::kApply));
+    EXPECT_FALSE(ContainsOp(*off0_ne.root, LO::kWindow));
+    EXPECT_TRUE(ContainsOp(*off0_ne.root, LO::kSort));
+    EXPECT_SUCCESS(VerifyLogicalTree(off0_semi));
+    EXPECT_EQ(off0_semi.root->expr.operation, LO::kSemiJoin);
+    EXPECT_FALSE(ContainsOp(*off0_semi.root, LO::kLimit));
+  }
+
+  {
+    LogicalTree max_ok =
+        mk_unbounded_offset(EqCol("b", "k", "a", "k"), kMaxInt64,
+                            JoinKind::kSingle, /*with_sort=*/true);
+    LogicalTree max_ok_ne =
+        mk_unbounded_offset(non_equi, kMaxInt64, JoinKind::kSingle, true);
+
+    ASSERT_EQ(DecorrelateTree(max_ok.root, &memo), 1U);
+    ASSERT_EQ(DecorrelateTree(max_ok_ne.root, &memo), 1U);
+
+    EXPECT_SUCCESS(VerifyLogicalTree(max_ok));
+    EXPECT_SUCCESS(VerifyLogicalTree(max_ok_ne));
+  }
+
+  {
+    LogicalTree overflow_eq =
+        mk_unbounded_offset(EqCol("b", "k", "a", "k"), kMaxInt64 + 1,
+                            JoinKind::kSingle, /*with_sort=*/true);
+    LogicalTree overflow_ne =
+        mk_unbounded_offset(non_equi, kMaxInt64 + 1, JoinKind::kSingle, true);
+    LogicalTree ties_eq =
+        mk_unbounded_offset(EqCol("b", "k", "a", "k"), 2, JoinKind::kSingle,
+                            /*with_sort=*/true, true, std::nullopt, true);
+    LogicalTree ties_ne = mk_unbounded_offset(non_equi, 2, JoinKind::kSingle,
+                                              true, true, std::nullopt, true);
+    LogicalTree prior_eq =
+        mk_unbounded_offset(EqCol("b", "k", "a", "k"), 2, JoinKind::kSingle,
+                            true, true, std::nullopt, false, 1);
+    LogicalTree prior_ne = mk_unbounded_offset(
+        non_equi, 2, JoinKind::kSingle, true, true, std::nullopt, false, 1);
+    LogicalTree mark_na =
+        mk_unbounded_offset(EqCol("b", "k", "a", "k"), 2, JoinKind::kMark,
+                            /*with_sort=*/true);
+    auto topn_unbounded_zero = MakeApply(
+        MakeScan("a"),
+        MakeUnaryLogicalNode(
+            LE{.operation = LO::kTopN,
+               .target_list = {
+                   NamedExpression("v", ColumnValueExp(ColumnName("b", "v")))},
+               .limit_count = std::nullopt,
+               .limit_offset = 0},
+            MakeUnaryLogicalNode(
+                LE{.operation = LO::kSelection, .predicate = non_equi},
+                MakeScan("b"))),
+        static_cast<uint8_t>(JoinKind::kSingle));
+
+    EXPECT_EQ(DecorrelateTree(overflow_eq.root, &memo), 0U);
+    EXPECT_EQ(DecorrelateTree(overflow_ne.root, &memo), 0U);
+    EXPECT_EQ(DecorrelateTree(ties_eq.root, &memo), 0U);
+    EXPECT_EQ(DecorrelateTree(ties_ne.root, &memo), 0U);
+    EXPECT_EQ(DecorrelateTree(prior_eq.root, &memo), 0U);
+    EXPECT_EQ(DecorrelateTree(prior_ne.root, &memo), 0U);
+    EXPECT_EQ(DecorrelateTree(topn_unbounded_zero, &memo), 0U);
+
+    // mark_null_aware kMark bypasses TryDecorrelateLimitOrTopN and lowers
+    // soundly via PushDependentJoin while keeping mark_null_aware intact.
+    ASSERT_EQ(DecorrelateTree(mark_na.root, &memo,
+                              DecorrelateOptions{.mark_null_aware = true}),
+              1U);
+    EXPECT_SUCCESS(VerifyLogicalTree(mark_na));
+    EXPECT_EQ(mark_na.root->expr.operation, LO::kJoin);
+    EXPECT_EQ(mark_na.root->expr.join_type,
+              static_cast<uint8_t>(JoinKind::kMark));
+    EXPECT_TRUE(mark_na.root->expr.mark_null_aware);
+    ASSERT_EQ(mark_na.root->kids[1]->expr.operation, LO::kSelection);
+    ASSERT_EQ(mark_na.root->kids[1]->kids[0]->expr.operation, LO::kWindow);
+    EXPECT_FALSE(
+        mark_na.root->kids[1]->kids[0]->expr.ranking_limit.has_value());
+  }
+}
+
+TEST(DecorrelateTest, CorrelatedUnboundedOffsetExecutesEndToEnd) {
+  const std::string db_name = "decorr_unbounded_off_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine engine(*db);
+  auto exec = [&](const std::string& sql) {
+    TransactionContext ctx = db->BeginContext();
+    auto r = engine.Execute(ctx, sql);
+    ASSERT_TRUE(r.HasValue()) << sql << " -> " << engine.LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess) << sql;
+  };
+  auto query_rows = [&](const std::string& sql) -> std::string {
+    TransactionContext ctx = db->BeginContext();
+    auto r = engine.Execute(ctx, sql);
+    EXPECT_TRUE(r.HasValue()) << sql << " -> " << engine.LastError();
+    if (!r.HasValue()) {
+      (void)ctx.txn_.Abort();
+      return "ERR:" + engine.LastError();
+    }
+    std::string out;
+    bool first = true;
+    r.Value().ForEach([&](const Row& row) {
+      if (!first) {
+        out += ";";
+      }
+      first = false;
+      for (size_t i = 0; i < row.Count(); ++i) {
+        if (i > 0) {
+          out += "|";
+        }
+        if (row[i].IsNull()) {
+          out += "NULL";
+        } else {
+          std::ostringstream os;
+          os << row[i];
+          out += os.str();
+        }
+      }
+    });
+    const Status st = r.Value().GetStatus();
+    EXPECT_EQ(st, Status::kSuccess) << sql << " -> " << st.GetMessage();
+    EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+    return out;
+  };
+  auto query_error = [&](const std::string& sql) -> std::string {
+    TransactionContext ctx = db->BeginContext();
+    auto r = engine.Execute(ctx, sql);
+    if (!r.HasValue()) {
+      (void)ctx.txn_.Abort();
+      return engine.LastError().empty()
+                 ? std::string(r.GetStatus().GetMessage())
+                 : engine.LastError();
+    }
+    r.Value().Drain();
+    const Status st = r.Value().GetStatus();
+    (void)ctx.txn_.Abort();
+    return st == Status::kSuccess ? std::string{}
+                                  : std::string(st.GetMessage());
+  };
+
+  for (const char* ddl : {
+           "CREATE TABLE o (id INT64, k INT64, flag BOOL);",
+           "INSERT INTO o VALUES (1, 0, FALSE), (2, 1, FALSE), (3, 2, FALSE), "
+           "(4, 3, TRUE), (5, 3, FALSE), (6, NULL, TRUE);",
+           "CREATE TABLE o_four (id INT64, k INT64, flag BOOL);",
+           "INSERT INTO o_four VALUES (1, 4, FALSE), (2, 4, TRUE);",
+           "CREATE TABLE r (k INT64, v INT64);",
+           "INSERT INTO r VALUES (1, 10), (2, 20), (2, 21), "
+           "(3, NULL), (3, 30), (3, 31), "
+           "(4, 40), (4, 41), (4, 42), (4, 43);",
+       }) {
+    exec(ddl);
+  }
+
+  EXPECT_EQ(query_rows("SELECT o.id, "
+                       "(SELECT r.v FROM r WHERE r.k = o.k "
+                       "ORDER BY r.v NULLS FIRST LIMIT ALL OFFSET 2) "
+                       "FROM o ORDER BY o.id"),
+            "1|NULL;2|NULL;3|NULL;4|31;5|31;6|NULL");
+  EXPECT_EQ(query_rows("SELECT o.id, "
+                       "(SELECT r.v FROM r WHERE r.k = o.k "
+                       "ORDER BY r.v DESC NULLS FIRST LIMIT ALL OFFSET 2) "
+                       "FROM o ORDER BY o.id"),
+            "1|NULL;2|NULL;3|NULL;4|30;5|30;6|NULL");
+  EXPECT_EQ(query_rows("SELECT o.id, "
+                       "(SELECT r.v FROM r WHERE r.k = o.k "
+                       "ORDER BY r.v DESC NULLS LAST LIMIT ALL OFFSET 2) "
+                       "FROM o ORDER BY o.id"),
+            "1|NULL;2|NULL;3|NULL;4|NULL;5|NULL;6|NULL");
+  EXPECT_EQ(query_rows("SELECT o.id, EXISTS("
+                       "SELECT 1 FROM r WHERE r.k = o.k "
+                       "ORDER BY r.v NULLS FIRST LIMIT ALL OFFSET 2) "
+                       "FROM o ORDER BY o.id"),
+            "1|0;2|0;3|0;4|1;5|1;6|0");
+  EXPECT_EQ(query_rows("SELECT o.id, r2.v FROM o JOIN LATERAL ("
+                       "SELECT r.v FROM r WHERE r.k = o.k "
+                       "ORDER BY r.v DESC NULLS LAST LIMIT ALL OFFSET 1) r2 "
+                       "ON TRUE ORDER BY o.id, r2.v NULLS FIRST"),
+            "3|20;4|NULL;4|30;5|NULL;5|30");
+  EXPECT_EQ(query_rows("SELECT o.id, "
+                       "(SELECT r.v FROM r WHERE r.k = o.k "
+                       "ORDER BY r.v NULLS FIRST LIMIT ALL OFFSET 3) "
+                       "FROM o ORDER BY o.id"),
+            "1|NULL;2|NULL;3|NULL;4|NULL;5|NULL;6|NULL");
+  EXPECT_EQ(query_rows("SELECT o.id, "
+                       "(SELECT r.v FROM r WHERE r.k = o.k LIMIT ALL OFFSET 2) "
+                       "FROM o WHERE o.id IN (1, 2, 3, 6) ORDER BY o.id"),
+            "1|NULL;2|NULL;3|NULL;6|NULL");
+  EXPECT_EQ(query_rows("SELECT o.id, "
+                       "CASE WHEN o.flag THEN "
+                       "(SELECT r.v FROM r WHERE r.k = o.k "
+                       "ORDER BY r.v LIMIT ALL OFFSET 2) END "
+                       "FROM o_four o WHERE o.id = 1 ORDER BY o.id"),
+            "1|NULL");
+  EXPECT_EQ(query_rows("SELECT o.id, r2.v FROM o_four o JOIN LATERAL ("
+                       "SELECT r.v FROM r WHERE r.k <= o.k "
+                       "ORDER BY r.k DESC, r.v DESC NULLS LAST "
+                       "LIMIT ALL OFFSET 8) r2 "
+                       "ON TRUE WHERE o.id = 1 ORDER BY o.id, r2.v"),
+            "1|10;1|20");
+  EXPECT_EQ(query_rows("SELECT o.id, r2.v FROM o JOIN LATERAL ("
+                       "SELECT r.v FROM r WHERE r.k = o.k "
+                       "ORDER BY r.v NULLS FIRST LIMIT ALL OFFSET 0) r2 "
+                       "ON TRUE WHERE o.id = 3 ORDER BY r2.v"),
+            "3|20;3|21");
+
+  const std::string err_equi = query_error(
+      "SELECT o.id, "
+      "(SELECT r.v FROM r WHERE r.k = o.k "
+      "ORDER BY r.v LIMIT ALL OFFSET 2) "
+      "FROM o_four o WHERE o.id = 2");
+  const std::string err_ne = query_error(
+      "SELECT o.id, "
+      "(SELECT r.v FROM r WHERE r.k <= o.k "
+      "ORDER BY r.v LIMIT ALL OFFSET 2) "
+      "FROM o_four o WHERE o.id = 2");
+  const std::string err_guard = query_error(
+      "SELECT o.id, "
+      "CASE WHEN o.flag THEN "
+      "(SELECT r.v FROM r WHERE r.k = o.k "
+      "ORDER BY r.v LIMIT ALL OFFSET 2) END "
+      "FROM o_four o ORDER BY o.id");
+
+  EXPECT_NE(err_equi.find("more than one row"), std::string::npos) << err_equi;
+  EXPECT_NE(err_ne.find("more than one row"), std::string::npos) << err_ne;
+  EXPECT_NE(err_guard.find("more than one row"), std::string::npos)
+      << err_guard;
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize
