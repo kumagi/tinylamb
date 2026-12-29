@@ -590,6 +590,9 @@ void RecordSparseTouchedSoaStats(
 bool SubmitAsyncJitTask(std::function<void()> task) noexcept;
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit);
 #endif
+void RecordDoubleRangeProvenStats(JitCompileTier tier,
+                                  uint64_t count = 1) noexcept;
+void ResetPendingDoubleRangeProvenStats() noexcept;
 }  // namespace jit_detail
 
 using jit_detail::array;

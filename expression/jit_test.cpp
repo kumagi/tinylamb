@@ -58,7 +58,9 @@
 #include "expression/function_registry.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/jit_batch.hpp"
+#include "expression/jit_internal.hpp"
 #include "expression/jit_runtime.hpp"
+#include "expression/lamb_ssa_codegen.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/stage_program.hpp"
@@ -30703,6 +30705,100 @@ TEST(JitTest, E21ScalarDoubleBinaryElidesProvenFiniteOperandCheck) {
   uint64_t ovf_nf = 0;
   EXPECT_EQ(k_b->RunStage(ins, nullptr, ovf_sel.data(), 1, &ovf_out, &ovf_nf),
             UINT64_MAX);
+
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  std::ifstream stats_in(stats_path);
+  ASSERT_TRUE(stats_in.is_open()) << stats_path;
+  const std::string stats_json((std::istreambuf_iterator<char>(stats_in)),
+                               std::istreambuf_iterator<char>());
+  auto expect_stage_stat = [&](std::string_view tag_kv,
+                               std::string_view tier_kv,
+                               std::string_view expected_kv) {
+    bool found = false;
+    size_t pos = 0;
+    while ((pos = stats_json.find(tag_kv, pos)) != std::string::npos) {
+      size_t obj_end = stats_json.find("},{\"name\":", pos);
+      if (obj_end == std::string::npos) {
+        obj_end = stats_json.find("}],", pos);
+      }
+      ASSERT_NE(obj_end, std::string::npos) << stats_json;
+      const std::string_view rec(stats_json.data() + pos, obj_end - pos + 1U);
+      pos = obj_end + 1U;
+      if (rec.find(tier_kv) == std::string_view::npos) continue;
+      EXPECT_NE(rec.find(expected_kv), std::string_view::npos) << rec;
+      found = true;
+      break;
+    }
+    EXPECT_TRUE(found) << tag_kv << " " << tier_kv << "\n" << stats_json;
+  };
+  expect_stage_stat("\"tag\":\"tinylamb_scalar_stage_gen\"", "\"tier\":\"B\"",
+                    "\"double_range_proven\":2");
+  expect_stage_stat("\"tag\":\"tinylamb_scalar_stage\"", "\"tier\":\"D\"",
+                    "\"double_range_proven\":0");
+
+  // Pending TLS count must never leak into an unrelated module (e.g.
+  // `tinylamb_group_agg`) or survive a non-dumping / Tier D compile.
+  jit_detail::RecordDoubleRangeProvenStats(Tier::kTierB, 7U);
+  const JitGroupAggSpec ga_specs[] = {
+      {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+  };
+  auto ga_k = JitInt64Kernels::CompileGroupedAggStage(ga_specs);
+  ASSERT_TRUE(ga_k);
+  ASSERT_TRUE(WarmGroupAgg(ga_k));
+  jit_detail::FlushJitStatsForTest();
+  std::ifstream stats_in2(stats_path);
+  ASSERT_TRUE(stats_in2.is_open()) << stats_path;
+  const std::string stats_json2((std::istreambuf_iterator<char>(stats_in2)),
+                                std::istreambuf_iterator<char>());
+  const size_t ga_pos = stats_json2.find("\"tag\":\"tinylamb_group_agg\"");
+  ASSERT_NE(ga_pos, std::string::npos) << stats_json2;
+  size_t ga_end = stats_json2.find("},{\"name\":", ga_pos);
+  if (ga_end == std::string::npos) ga_end = stats_json2.find("}],", ga_pos);
+  ASSERT_NE(ga_end, std::string::npos) << stats_json2;
+  EXPECT_NE(std::string_view(stats_json2.data() + ga_pos, ga_end - ga_pos + 1U)
+                .find("\"double_range_proven\":0"),
+            std::string_view::npos)
+      << stats_json2;
+
+  // Non-dumping compile must also drain TLS pending state (test directly via
+  // `CompileLambSsaModule` so `BuildScalarStageSsaImpl`'s entry reset cannot
+  // mask an un-drained TLS count).
+  {
+    const ScopedEnvVar no_dump("TINYLAMB_JIT_DUMP_DIR", "");
+    const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    auto k_nd =
+        JitInt64Kernels::CompileStage(expr, nullptr, {}, nullptr, &guard);
+    ASSERT_TRUE(k_nd);
+    ASSERT_TRUE(WarmStage(k_nd, /*variant=*/2));
+  }
+  IrDumpCapture dump2;
+  LambSsaBuilder drain_b("tinylamb_scalar_stage_drain_check", SsaType::I64(),
+                         "tinylamb.stage");
+  drain_b.Return(drain_b.ConstI64(0));
+  const LambSsaProgram drain_prog = std::move(drain_b).Finish();
+  auto drain_mod = CompileLambSsaModule(drain_prog, Tier::kTierB,
+                                        "tinylamb_scalar_stage_drain_check");
+  ASSERT_TRUE(drain_mod);
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path2 =
+      dump2.dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  std::ifstream stats_in3(stats_path2);
+  ASSERT_TRUE(stats_in3.is_open()) << stats_path2;
+  const std::string stats_json3((std::istreambuf_iterator<char>(stats_in3)),
+                                std::istreambuf_iterator<char>());
+  const size_t pl_pos =
+      stats_json3.find("\"tag\":\"tinylamb_scalar_stage_drain_check\"");
+  ASSERT_NE(pl_pos, std::string::npos) << stats_json3;
+  size_t pl_end = stats_json3.find("},{\"name\":", pl_pos);
+  if (pl_end == std::string::npos) pl_end = stats_json3.find("}],", pl_pos);
+  ASSERT_NE(pl_end, std::string::npos) << stats_json3;
+  EXPECT_NE(std::string_view(stats_json3.data() + pl_pos, pl_end - pl_pos + 1U)
+                .find("\"double_range_proven\":0"),
+            std::string_view::npos)
+      << stats_json3;
 }
 
 TEST(JitTest, K5bReduceStageMultiChainIlpExactF64Parity) {

@@ -3869,7 +3869,7 @@ enum class RowApplyResult : uint8_t { kApplied, kBail, kOom };
 
 // Flushes out-of-window / subnormal / NaN / +/-Inf K5b lanes for a tile whose
 // in-window lanes, counts, and non-K5b aggregates were already committed by
-// `BuildGroupedAggSoaSsa` (return sentinel `chunk + 1`).
+// `BuildGroupedAggSoaSsa` (`touched_meta[kSoaOowFlagWordOff]`).
 [[nodiscard]] bool FlushSoaOowLanes(
     const AggStateLayout& layout, span<const JitGroupAggSpec> specs,
     const JitInt64Kernels::GroupedAggStageArgs& args, size_t pos, size_t chunk,

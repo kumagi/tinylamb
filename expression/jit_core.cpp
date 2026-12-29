@@ -963,6 +963,10 @@ char TierChar(JitCompileTier tier) noexcept {
   return 'B';
 }
 
+namespace {
+thread_local uint64_t g_pending_double_range_proven = 0;
+}  // namespace
+
 class JitStatsRegistry {
  public:
   static JitStatsRegistry& Global() {
@@ -1007,11 +1011,19 @@ class JitStatsRegistry {
 
   void RecordLambSsa(const std::shared_ptr<const CompiledModuleHandle>& handle,
                      const JitLambSsaStats& s) noexcept {
+    const uint64_t pending = std::exchange(g_pending_double_range_proven, 0);
     if (!handle || !handle->StatsEntry()) return;
     std::scoped_lock lk(mu_);
     const auto& entry = handle->StatsEntry();
     entry->has_lamb_ssa = true;
     entry->lamb_ssa = s;
+    const bool is_scalar_builder =
+        entry->tag.starts_with("tinylamb_scalar_stage") ||
+        entry->tag.starts_with("tinylamb_reduce_stage") ||
+        entry->tag.starts_with("tinylamb_group_agg_fused");
+    if (entry->tier != JitCompileTier::kTierD && is_scalar_builder) {
+      entry->lamb_ssa.double_range_proven += pending;
+    }
   }
 
   void RecordMonomorphicProbeSpec(
@@ -2494,6 +2506,21 @@ void RecordSparseTouchedSoaStats(
   JitStatsRegistry::Global().RecordSparseTouchedSoa(handle, count);
 }
 #endif
+void RecordDoubleRangeProvenStats(JitCompileTier tier,
+                                  uint64_t count) noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  if (tier == JitCompileTier::kTierD || count == 0) return;
+  g_pending_double_range_proven += count;
+#else
+  (void)tier;
+  (void)count;
+#endif
+}
+void ResetPendingDoubleRangeProvenStats() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  g_pending_double_range_proven = 0;
+#endif
+}
 void FlushJitStatsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
   JitStatsRegistry::Global().Flush();

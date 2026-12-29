@@ -4568,21 +4568,38 @@ struct SsaExprEnv {
             }
           }
           if (!handled_arith) {
-            auto is_known_fin = [&](size_t cid) noexcept {
-              const VT t = program.code[cid].type;
-              if (t == VT::kInt64 || t == VT::kDate || t == VT::kTime) {
-                return true;
-              }
+            auto is_trivial_fin_type = [](VT t) noexcept {
+              return t == VT::kInt64 || t == VT::kDate || t == VT::kTime;
+            };
+            auto is_double_range_fin = [&](size_t cid) noexcept {
+              if (is_trivial_fin_type(program.code[cid].type)) return false;
               if (a.opt == nullptr || cid >= a.opt->facts.size()) return false;
               const auto& cf = a.opt->facts[cid];
               return cf.range_strength != FS::kNone &&
                      cf.double_range.IsFiniteNoNan();
             };
+            const bool l_dr = is_double_range_fin(inst.lhs);
+            const bool r_dr = is_double_range_fin(inst.rhs);
+            const bool l_fin =
+                is_trivial_fin_type(program.code[inst.lhs].type) || l_dr;
+            const bool r_fin =
+                is_trivial_fin_type(program.code[inst.rhs].type) || r_dr;
             const bool dbl_unchk =
                 floating && sf != nullptr && sf->unchecked != FS::kNone;
+            const bool checks_fin =
+                floating && !LambScalar::IsDistinct(inst.op) &&
+                !IsComparison(inst.op) &&
+                !(dbl_unchk && inst.op != BO::kDivide) &&
+                (inst.op == BO::kAdd || inst.op == BO::kSubtract ||
+                 inst.op == BO::kMultiply || inst.op == BO::kDivide);
+            if (checks_fin && use_opt_facts) {
+              const auto tier = ResolveJitCompileTier(JitCompileTier::kTierB);
+              RecordDoubleRangeProvenStats(
+                  tier,
+                  static_cast<uint64_t>(l_dr) + static_cast<uint64_t>(r_dr));
+            }
             value = floating ? EmitBinaryDouble(inst.op, lhs, rhs, dbl_unchk,
-                                                &failed, is_known_fin(inst.lhs),
-                                                is_known_fin(inst.rhs))
+                                                &failed, l_fin, r_fin)
                              : EmitBinaryInt(inst.op, lhs, rhs, {}, &failed);
           }
           if (inst.type == VT::kDate && !date_in_range) {
@@ -4841,6 +4858,7 @@ LambSsaProgram BuildFusedGroupAggSsa(
     span<const StageOptResult> precomputed_proj_opts,
     span<const StageAggBinding> reduce_aggs,
     const StageGroupedConfig& grouped) {
+  ResetPendingDoubleRangeProvenStats();
   using FgDesc = JitInt64Kernels::Impl::FusedGroupAggDesc;
   using FgMiss = JitInt64Kernels::Impl::FusedMissDesc;
   using FgTab = JitInt64Kernels::Impl::FusedTableDesc;
@@ -6770,12 +6788,18 @@ struct SsaVecExprEnv {
       return f != nullptr && f->error_state == ErrorState::kNever &&
              f->error_strength != FS::kNone;
     };
-    const auto is_known_fin = [&](size_t id) noexcept {
-      const VT t = program.code[id].type;
-      if (t == VT::kInt64 || t == VT::kDate || t == VT::kTime) return true;
+    const auto is_trivial_fin_type = [](VT t) noexcept {
+      return t == VT::kInt64 || t == VT::kDate || t == VT::kTime;
+    };
+    const auto is_double_range_fin = [&](size_t id) noexcept {
+      if (is_trivial_fin_type(program.code[id].type)) return false;
       const ScalarInstFacts* f = fact_at(id);
       return f != nullptr && f->double_range.IsFiniteNoNan() &&
              f->range_strength != FS::kNone;
+    };
+    const auto is_known_fin = [&](size_t id) noexcept {
+      return is_trivial_fin_type(program.code[id].type) ||
+             is_double_range_fin(id);
     };
     const auto is_narrow_i32 = [&](size_t id) noexcept {
       const ScalarInstFacts* f = fact_at(id);
@@ -7057,7 +7081,8 @@ struct SsaVecExprEnv {
         [&](BO op, const SsaVecLane& l, const SsaVecLane& r, SsaValueId en,
             SsaValueId nn, SsaValueId* e_out, bool skip_check = false,
             bool defer_check = false, bool has_deferred_child = false,
-            bool l_known_fin = false, bool r_known_fin = false) -> SsaVecLane {
+            bool l_known_fin = false, bool r_known_fin = false,
+            bool l_dr_fin = false, bool r_dr_fin = false) -> SsaVecLane {
       const SsaValueId lf = ToVf64(l);
       const SsaValueId rf = ToVf64(r);
       SsaValueId d = kInvalidSsaValue;
@@ -7079,6 +7104,12 @@ struct SsaVecExprEnv {
       } else if (has_deferred_child && op != BO::kDivide) {
         *e_out = senv.Band(nn, senv.Bnot(IsFinF(d)));
       } else {
+        if (senv.use_opt_facts && (l_dr_fin || r_dr_fin)) {
+          const auto tier = ResolveJitCompileTier(JitCompileTier::kTierA);
+          RecordDoubleRangeProvenStats(tier,
+                                       static_cast<uint64_t>(l_dr_fin) +
+                                           static_cast<uint64_t>(r_dr_fin));
+        }
         const SsaValueId lf_ok = l_known_fin ? v_true : IsFinF(lf);
         const SsaValueId rf_ok = r_known_fin ? v_true : IsFinF(rf);
         const SsaValueId ovf = senv.Band(senv.Band(lf_ok, rf_ok), IsInfF(d));
@@ -7660,6 +7691,10 @@ struct SsaVecExprEnv {
           } else if ((inst.builtin == SF::kIsInf ||
                       inst.builtin == SF::kIsNan) &&
                      is_known_fin(inst.lhs)) {
+            if (senv.use_opt_facts && is_double_range_fin(inst.lhs)) {
+              RecordDoubleRangeProvenStats(
+                  ResolveJitCompileTier(JitCompileTier::kTierA), 1U);
+            }
             value = {v_zero, arg0.value.is_null, false};
           } else if (inst.builtin == SF::kGreatest ||
                      inst.builtin == SF::kLeast) {
@@ -8070,10 +8105,16 @@ struct SsaVecExprEnv {
               const bool has_def_child = can_defer_fp_ovf[inst.lhs] != 0 ||
                                          can_defer_fp_ovf[inst.rhs] != 0;
               const bool skip_chk = sf != nullptr && sf->unchecked != FS::kNone;
-              value = emit_checked_fp_bin(inst.op, l, r, en, nn, &e, skip_chk,
-                                          can_defer_fp_ovf[id] != 0,
-                                          has_def_child, is_known_fin(inst.lhs),
-                                          is_known_fin(inst.rhs));
+              const bool l_dr = is_double_range_fin(inst.lhs);
+              const bool r_dr = is_double_range_fin(inst.rhs);
+              const bool l_fin =
+                  is_trivial_fin_type(program.code[inst.lhs].type) || l_dr;
+              const bool r_fin =
+                  is_trivial_fin_type(program.code[inst.rhs].type) || r_dr;
+              value =
+                  emit_checked_fp_bin(inst.op, l, r, en, nn, &e, skip_chk,
+                                      can_defer_fp_ovf[id] != 0, has_def_child,
+                                      l_fin, r_fin, l_dr, r_dr);
             }
           } else if (const auto pred = ToSsaCmpPred(inst.op)) {
             const auto narrow_bits_of = [&](size_t cid) noexcept -> uint8_t {
@@ -8262,6 +8303,7 @@ LambSsaProgram BuildReduceStageSsa(
     const StageOptResult* precomputed_filter_opt,
     span<const StageOptResult> precomputed_proj_opts,
     span<const StageAggBinding> reduce_aggs, const StageReduceConfig& cfg) {
+  ResetPendingDoubleRangeProvenStats();
   using RV = JitInt64Kernels::Impl::ReduceVariant;
   using ReduceDesc = JitInt64Kernels::Impl::ReduceExecDesc;
   using ReduceK5bOut = JitInt64Kernels::Impl::ReduceK5bOut;
@@ -10348,6 +10390,7 @@ LambSsaProgram BuildPackedSelectionSsa(
     span<const uint8_t> input_columns, const StageProgram& stage_ir,
     unsigned simd_width, bool use_opt_facts, const StageInputGuards* guards,
     LambScalar::Columns frame_columns, bool wp_all_unchecked) {
+  ResetPendingDoubleRangeProvenStats();
   return BuildPackedSelectionSsaImpl(filter, layouts, input_columns, stage_ir,
                                      simd_width, use_opt_facts, guards,
                                      frame_columns, wp_all_unchecked,
@@ -10516,6 +10559,7 @@ LambSsaProgram BuildScalarStageSsaImpl(
   const bool is_single_warm = variant == ScalarStageVariant::kSingleWarm;
   const bool is_single_gen = variant == ScalarStageVariant::kSingleGen;
   const bool is_escape_region = variant == ScalarStageVariant::kEscapeRegion;
+  if (!is_escape_region) ResetPendingDoubleRangeProvenStats();
   const size_t filter_offset = filter ? 1U : 0U;
   const size_t output_count = StageOutputCount(programs);
   const StageRegionExecPlan region_plan =
