@@ -816,48 +816,89 @@ class JitEncodedCodecStage {
   Kernel kernel_{Kernel::kDictFilterU8};
 };
 
-// C1-C12 / S1-S5: Per-expression compiled encoded-domain `LambLoop` stage
-// specialized over all 6 canonical `EncodedReadKind`s (`Flat`, `Const`,
-// `Dict`, `Rle`, `ForBp` incl. FastLanes 1024-value SIMD unpack, `RowRef`).
-// Drives codegen from `PlanCodecStage`, `PlanConjunctOrder`,
-// `PlanPredicateClusters`, `ChooseMaskRepr`, `ChooseBranchStrategy`,
-// `ChooseLoadStrategy`, and `ComputeCacheAwareTileRows`.
+// C15b: Runtime descriptor for one encoded-domain single-column runtime
+// filter (`StageProgram::EncodedRfSpec`). Bounds `[lo, hi]` apply when
+// `spec.has_bounds` is true; `kBloomWord` probes the canonical 64-bit
+// word-blocked Bloom filter (`HashInt64` + `BloomWordMask`); `kDenseBits`
+// probes `(key - lo)` in the LSB-first dense bitmap. `NULL` keys are always
+// rejected. `rejected_out` (optional) receives the count of otherwise-active,
+// filter-surviving lanes rejected by this filter.
+struct EncodedRfRuntime {
+  const uint64_t* words{nullptr};  // Bloom blocks or dense bitmap words
+  uint64_t word_mask{0};           // Bloom block mask or dense word count
+  int64_t lo{0};
+  int64_t hi{0};
+  uint64_t* rejected_out{nullptr};
+};
+
+// C1-C12 / C15b / S1-S5: Per-expression compiled encoded-domain `LambLoop`
+// stage specialized over all 6 canonical `EncodedReadKind`s (`Flat`, `Const`,
+// `Dict`, `Rle`, `ForBp` incl. FastLanes 1024-value SIMD unpack, `RowRef`),
+// optional single-column runtime filters (`EncodedRfSpec`), and an optional
+// LSB-first physical-row `active_mask` (bit 1 = active/visible; indexed by
+// `sel ? sel[i] : i`). Drives codegen from `PlanCodecStage`,
+// `PlanConjunctOrder`, `PlanPredicateClusters`, `ChooseMaskRepr`,
+// `ChooseBranchStrategy`, `ChooseLoadStrategy`, and
+// `ComputeCacheAwareTileRows`.
 class JitEncodedStage {
  public:
   [[nodiscard]] static std::optional<JitEncodedStage> Lookup(
       const LambScalar& program,
       std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
-      const StageInputGuards* guards = nullptr) noexcept;
+      const StageInputGuards* guards = nullptr,
+      std::span<const StageProgram::EncodedRfSpec> rf_specs = {},
+      bool has_active_mask = false) noexcept;
 
   [[nodiscard]] static std::optional<JitEncodedStage> Compile(
       const LambScalar& program,
       std::span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
-      const StageInputGuards* guards = nullptr) noexcept;
+      const StageInputGuards* guards = nullptr,
+      std::span<const StageProgram::EncodedRfSpec> rf_specs = {},
+      bool has_active_mask = false) noexcept;
 
   // Evaluates the compiled encoded stage. Returns `true` on success (storing
   // emitted row count into `*out_count`), or `false` on SQL error/corrupt input
-  // so caller replays via Tier C0 / AST for exact diagnostics.
-  [[nodiscard]] bool Run(std::span<const EncodedColRuntime> cols,
-                         const int64_t* literals, const uint32_t* sel,
-                         size_t count, uint32_t* out_rows, uint64_t* out_vals,
-                         uint64_t* out_nulls, size_t* out_count) const noexcept;
+  // so caller replays via Tier C0 / AST for exact diagnostics. When compiled
+  // with `has_active_mask = true`, `active_mask` must be non-null (bit 1 =
+  // active/visible, LSB-first, indexed by `sel ? sel[i] : i`); inactive rows
+  // are neither decoded nor evaluated (in projection mode they emit `0`/NULL).
+  [[nodiscard]] bool Run(
+      std::span<const EncodedColRuntime> cols, const int64_t* literals,
+      const uint32_t* sel, size_t count, uint32_t* out_rows, uint64_t* out_vals,
+      uint64_t* out_nulls, size_t* out_count,
+      const uint64_t* active_mask = nullptr,
+      std::span<const EncodedRfRuntime> rfs = {}) const noexcept;
 
   using DescRetFn = uint64_t (*)(const void*);
 
  private:
   JitEncodedStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
                   DescRetFn fn, size_t num_cols, size_t num_literals,
-                  bool is_filter) noexcept
+                  bool is_filter,
+                  std::span<const StageProgram::EncodedRfSpec> rf_specs,
+                  bool has_active_mask) noexcept
       : pin_(std::move(pin)),
         fn_(fn),
         num_cols_(num_cols),
         num_literals_(num_literals),
-        is_filter_(is_filter) {}
+        rf_count_(static_cast<uint8_t>(rf_specs.size())),
+        is_filter_(is_filter),
+        has_active_mask_(has_active_mask) {
+    for (size_t i = 0; i < rf_specs.size() && i < rf_kinds_.size(); ++i) {
+      rf_kinds_[i] = rf_specs[i].kind;
+      rf_has_bounds_[i] = rf_specs[i].has_bounds ? 1U : 0U;
+    }
+  }
   std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
   DescRetFn fn_{nullptr};
   size_t num_cols_{0};
   size_t num_literals_{0};
+  std::array<StageProgram::EncodedRfKind, StageProgram::kMaxEncodedRfs>
+      rf_kinds_{};
+  std::array<uint8_t, StageProgram::kMaxEncodedRfs> rf_has_bounds_{};
+  uint8_t rf_count_{0};
   bool is_filter_{false};
+  bool has_active_mask_{false};
 };
 
 // F5/K6: Process-cached compiled window kernels lowered through

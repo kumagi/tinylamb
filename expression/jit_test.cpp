@@ -33842,4 +33842,381 @@ TEST(JitTest, K19WideDenseLogicalCompactTileSingleCall) {
   }
 }
 
+TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using EK = StageProgram::EncodedReadKind;
+  using RK = StageProgram::EncodedRfKind;
+
+  constexpr size_t kRows = 259;  // Non-multiple of 64 to cover word boundaries.
+  constexpr size_t kWords = (kRows + 63U) / 64U;
+
+  std::vector<int64_t> flat_v(kRows);
+  std::vector<int64_t> flat_div(kRows);
+  std::vector<uint64_t> flat_nulls(kWords, 0);
+  std::vector<uint64_t> fl_deltas(1024, 0);
+  std::vector<uint64_t> for_nulls(kWords, 0);
+  std::vector<uint8_t> dict_codes(kRows);
+  std::vector<uint64_t> dict_nulls(kWords, 0);
+  std::vector<int64_t> dict_vals(64);
+  for (size_t i = 0; i < dict_vals.size(); ++i) {
+    dict_vals[i] = static_cast<int64_t>(i * 7 + 3);
+  }
+  std::vector<int64_t> rle_vals{10, 20, 30, 40, 50};
+  std::vector<uint32_t> rle_ends{50, 110, 160, 220, 259};
+  const uint64_t rle_null_bm = uint64_t{1} << 2U;  // run 2 (rows 110..159) NULL
+
+  for (size_t i = 0; i < kRows; ++i) {
+    flat_v[i] = static_cast<int64_t>(i % 50) - 10;
+    flat_div[i] = static_cast<int64_t>((i % 9) + 1);
+    if (i % 13 == 0) {
+      flat_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+    }
+    fl_deltas[i] = i % 31;
+    if (i % 17 == 0) {
+      for_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+    }
+    dict_codes[i] = static_cast<uint8_t>(i % dict_vals.size());
+    if (i % 11 == 0) {
+      dict_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+    }
+  }
+  std::vector<uint8_t> fl_packed(fastlanes::TileByteSize(5));
+  fastlanes::PackTile1024U64(fl_deltas.data(), 5, fl_packed.data());
+
+  // Make inactive rows trigger div-by-zero if evaluated without active_mask.
+  std::vector<uint64_t> partial_mask(kWords, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    if (i == 0 || i == 63 || i == 64 || i == 127 || i == 128 || i == 258 ||
+        (i % 3 != 0 && i % 5 != 0)) {
+      partial_mask[i >> 6U] |= uint64_t{1} << (i & 63U);
+    } else {
+      flat_div[i] = 0;
+    }
+  }
+  const std::vector<uint64_t> empty_mask(kWords, 0);
+  std::vector<uint64_t> full_mask(kWords, ~uint64_t{0});
+  std::vector<int64_t> safe_div(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    safe_div[i] = static_cast<int64_t>((i % 9) + 1);
+  }
+  std::vector<uint32_t> sel;
+  for (size_t i = 0; i < kRows; i += 2) sel.push_back(static_cast<uint32_t>(i));
+  sel.push_back(63);
+  sel.push_back(64);
+  sel.push_back(127);
+  sel.push_back(128);
+  sel.push_back(kNullRowIndex);
+
+  auto bit_set = [](const uint64_t* bm, size_t idx) {
+    return bm != nullptr && ((bm[idx >> 6U] >> (idx & 63U)) & 1ULL) != 0ULL;
+  };
+  auto decode_rle = [&](size_t pr, int64_t* out) {
+    for (size_t r = 0; r < rle_ends.size(); ++r) {
+      if (pr < rle_ends[r]) {
+        if (bit_set(&rle_null_bm, r)) return false;
+        *out = rle_vals[r];
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Build canonical BlockedBloom (non-split-block 64-bit word), DenseBits, and
+  // MinMax filters (including an all-miss bloom and a false-positive test key).
+  std::vector<uint64_t> bloom_words(16, 0);
+  const uint64_t bloom_mask = bloom_words.size() - 1;
+  int64_t bloom_lo = std::numeric_limits<int64_t>::max();
+  int64_t bloom_hi = std::numeric_limits<int64_t>::min();
+  for (int64_t k : {int64_t{10}, int64_t{31}, int64_t{59}, int64_t{101},
+                    int64_t{136}, int64_t{213}, int64_t{304}}) {
+    const uint64_t z = BlockedBloomRuntimeFilter::MixKey(k);
+    bloom_words[(z >> 32U) & bloom_mask] |=
+        BlockedBloomRuntimeFilter::WordMask(z);
+    bloom_lo = std::min(bloom_lo, k);
+    bloom_hi = std::max(bloom_hi, k);
+  }
+  const std::vector<uint64_t> empty_bloom(16, 0);
+  // Set all bits in bloom to verify false-positive-safe pass-through.
+  const std::vector<uint64_t> all_ones_bloom(16, ~uint64_t{0});
+
+  constexpr int64_t kDenseLo = 100;
+  constexpr int64_t kDenseHi = 300;
+  std::vector<uint64_t> dense_words(((kDenseHi - kDenseLo) >> 6U) + 1U, 0);
+  for (int64_t k = kDenseLo; k <= kDenseHi; k += 20) {
+    const uint64_t off = static_cast<uint64_t>(k - kDenseLo);
+    dense_words[off >> 6U] |= uint64_t{1} << (off & 63U);
+  }
+
+  // Filter: (c0 / c1 >= -5) AND (c2 = 7)
+  LambScalar flt;
+  auto push = [&](LambScalar::Inst ins) {
+    const auto id = static_cast<uint32_t>(flt.code.size());
+    flt.code.push_back(ins);
+    return id;
+  };
+  const uint32_t i_c0 = push({K::kInput, 0, 0, BO::kAdd, ValueType::kInt64});
+  const uint32_t i_c1 = push({K::kInput, 1, 0, BO::kAdd, ValueType::kInt64});
+  const uint32_t i_c2 = push({K::kInput, 2, 0, BO::kAdd, ValueType::kInt64});
+  auto imm = [&](int64_t v) {
+    const auto w = static_cast<uint32_t>(flt.imm_words.size());
+    flt.imm_words.push_back(v);
+    return push({K::kImm, w, 0, BO::kAdd, ValueType::kInt64});
+  };
+  const uint32_t q0 =
+      push({K::kBinary, i_c0, i_c1, BO::kModulo, ValueType::kInt64});
+  const uint32_t p0 = push(
+      {K::kBinary, q0, imm(-5), BO::kGreaterThanEquals, ValueType::kInt64});
+  const uint32_t p1 =
+      push({K::kBinary, i_c2, imm(7), BO::kEquals, ValueType::kInt64});
+  (void)push({K::kBinary, p0, p1, BO::kAnd, ValueType::kInt64});
+  flt.SyncSlotCounts();
+
+  // Columns: 0=Flat(nullable), 1=Flat(divisor), 2=Const(7),
+  //          3=Dict(u8,nullable,RF-only), 4=ForBp(FL,nullable,RF-only),
+  //          5=Rle(nullable,RF-only), 6=Const(NULL,RF-only)
+  const std::vector<StageProgram::EncodedReadSpec> specs{
+      {.kind = EK::kFlat, .width_spec = 8, .has_nulls = true},
+      {.kind = EK::kFlat, .width_spec = 8},
+      {.kind = EK::kConst, .width_spec = 8},
+      {.kind = EK::kDict, .width_spec = 1, .has_nulls = true},
+      {.kind = EK::kForBp,
+       .width_spec = 5,
+       .fastlanes = true,
+       .has_nulls = true},
+      {.kind = EK::kRle, .width_spec = 8, .has_nulls = true},
+      {.kind = EK::kConst, .width_spec = 8, .const_is_null = true},
+  };
+  auto make_cols = [&](const std::vector<int64_t>& divs) {
+    return std::vector<EncodedColRuntime>{
+        {.data = flat_v.data(),
+         .null_bm = flat_nulls.data(),
+         .phys_rows = kRows},
+        {.data = divs.data(), .phys_rows = kRows},
+        {.param0 = 7, .phys_rows = kRows},
+        {.data = dict_codes.data(),
+         .null_bm = dict_nulls.data(),
+         .aux_ptr = dict_vals.data(),
+         .param1 = dict_vals.size(),
+         .phys_rows = kRows},
+        {.data = fl_packed.data(),
+         .null_bm = for_nulls.data(),
+         .param0 = 100,
+         .param1 = 10,
+         .first_row = 0,
+         .phys_rows = kRows},
+        {.data = rle_vals.data(),
+         .null_bm = &rle_null_bm,
+         .aux_ptr = rle_ends.data(),
+         .param1 = rle_vals.size(),
+         .phys_rows = kRows},
+        {.phys_rows = kRows},
+    };
+  };
+
+  auto ref_eval_rf = [&](const StageProgram::EncodedRfSpec& rs,
+                         const EncodedRfRuntime& rt, size_t pr) -> bool {
+    int64_t v = 0;
+    if (rs.col_idx == 0) {
+      if (bit_set(flat_nulls.data(), pr)) return false;
+      v = flat_v[pr];
+    } else if (rs.col_idx == 2) {
+      v = 7;
+    } else if (rs.col_idx == 3) {
+      if (bit_set(dict_nulls.data(), pr)) return false;
+      v = dict_vals[dict_codes[pr]];
+    } else if (rs.col_idx == 4) {
+      if (bit_set(for_nulls.data(), pr)) return false;
+      v = static_cast<int64_t>(100 + fl_deltas[pr] * 10);
+    } else if (rs.col_idx == 5) {
+      if (!decode_rle(pr, &v)) return false;
+    } else {
+      return false;  // kConst NULL
+    }
+    if (rs.has_bounds && (v < rt.lo || v > rt.hi)) return false;
+    if (rs.kind == RK::kMinMax) return true;
+    if (rs.kind == RK::kDenseBits) {
+      const uint64_t off = static_cast<uint64_t>(v - rt.lo);
+      return ((rt.words[off >> 6U] >> (off & 63U)) & 1ULL) != 0ULL;
+    }
+    const uint64_t z = BlockedBloomRuntimeFilter::MixKey(v);
+    const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
+    return (rt.words[(z >> 32U) & rt.word_mask] & m) == m;
+  };
+
+  for (const char* tier_str : {"B", "D"}) {
+    SCOPED_TRACE(tier_str);
+    const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier_str);
+
+    // 1. active_mask only (partial/empty/full, dense + sel). Inactive rows hold
+    //    divisor 0, proving they are never evaluated.
+    {
+      const std::vector<StageProgram::EncodedReadSpec> m_specs(
+          specs.begin(), specs.begin() + 3);
+      const auto stg =
+          JitEncodedStage::Compile(flt, m_specs, /*is_filter=*/true, nullptr,
+                                   {}, /*has_active_mask=*/true);
+      ASSERT_TRUE(stg.has_value());
+      const auto cols_div0 = make_cols(flat_div);
+      const auto cols_safe = make_cols(safe_div);
+      const std::span<const EncodedColRuntime> m_div0(cols_div0.data(), 3);
+      const std::span<const EncodedColRuntime> m_safe(cols_safe.data(), 3);
+      for (const auto& [name, bm, use_safe, use_sel] :
+           std::vector<std::tuple<const char*, const uint64_t*, bool, bool>>{
+               {"partial", partial_mask.data(), false, false},
+               {"partial_sel", partial_mask.data(), false, true},
+               {"empty", empty_mask.data(), false, false},
+               {"full", full_mask.data(), true, false}}) {
+        SCOPED_TRACE(name);
+        const size_t cnt = use_sel ? sel.size() : kRows;
+        const uint32_t* sp = use_sel ? sel.data() : nullptr;
+        std::vector<uint32_t> got(cnt), want;
+        size_t out_n = 0;
+        ASSERT_TRUE(stg->Run(use_safe ? m_safe : m_div0, nullptr, sp, cnt,
+                             got.data(), nullptr, nullptr, &out_n, bm));
+        got.resize(out_n);
+        for (size_t i = 0; i < cnt; ++i) {
+          const uint32_t pr = use_sel ? sp[i] : static_cast<uint32_t>(i);
+          if (pr == kNullRowIndex || !bit_set(bm, pr)) continue;
+          if (bit_set(flat_nulls.data(), pr)) continue;
+          const int64_t d = use_safe ? safe_div[pr] : flat_div[pr];
+          ASSERT_NE(d, 0);
+          if (flat_v[pr] % d >= -5) want.push_back(static_cast<uint32_t>(i));
+        }
+        EXPECT_EQ(got, want);
+        if (std::string_view(name) == "empty") EXPECT_TRUE(got.empty());
+        if (std::string_view(name) == "partial") EXPECT_FALSE(got.empty());
+      }
+      // Null active_mask rejected cleanly when compiled with has_active_mask.
+      size_t out_n = 99;
+      std::vector<uint32_t> tmp(kRows);
+      EXPECT_FALSE(stg->Run(m_safe, nullptr, nullptr, kRows, tmp.data(),
+                            nullptr, nullptr, &out_n, nullptr));
+    }
+
+    // 2. active_mask in projection mode (inactive rows emit 0/NULL, no div0).
+    {
+      LambScalar proj({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+                       {K::kInput, 1, 0, BO::kAdd, ValueType::kInt64},
+                       {K::kBinary, 0, 1, BO::kModulo, ValueType::kInt64}});
+      const std::vector<StageProgram::EncodedReadSpec> p_specs(
+          specs.begin(), specs.begin() + 2);
+      const auto stg = JitEncodedStage::Compile(
+          proj, p_specs, /*is_filter=*/false, nullptr, {},
+          /*has_active_mask=*/true);
+      ASSERT_TRUE(stg.has_value());
+      const auto cols_div0 = make_cols(flat_div);
+      std::vector<uint64_t> vals(kRows, 123), nulls(kWords, 0);
+      size_t out_n = 0;
+      ASSERT_TRUE(stg->Run(std::span(cols_div0.data(), 2), nullptr, nullptr,
+                           kRows, nullptr, vals.data(), nulls.data(), &out_n,
+                           partial_mask.data()));
+      ASSERT_EQ(out_n, kRows);
+      for (size_t i = 0; i < kRows; ++i) {
+        const bool is_null = bit_set(nulls.data(), i);
+        if (!bit_set(partial_mask.data(), i) || bit_set(flat_nulls.data(), i)) {
+          EXPECT_TRUE(is_null) << "row=" << i;
+          EXPECT_EQ(vals[i], 0ULL) << "row=" << i;
+        } else {
+          EXPECT_FALSE(is_null) << "row=" << i;
+          EXPECT_EQ(static_cast<int64_t>(vals[i]), flat_v[i] % flat_div[i])
+              << "row=" << i;
+        }
+      }
+    }
+
+    // 3. RF only (reusing col 0 + RF-only Dict/ForBp/Rle) and both together,
+    //    plus all-miss bloom and false-positive-safe bloom.
+    {
+      const std::vector<StageProgram::EncodedRfSpec> rf_specs{
+          {.col_idx = 0, .kind = RK::kMinMax, .has_bounds = true},
+          {.col_idx = 3, .kind = RK::kBloomWord, .has_bounds = true},
+          {.col_idx = 4, .kind = RK::kDenseBits, .has_bounds = true},
+          {.col_idx = 5, .kind = RK::kBloomWord, .has_bounds = false},
+      };
+      const auto cols_div0 = make_cols(flat_div);
+      const auto cols_safe = make_cols(safe_div);
+      for (const bool with_mask : {false, true}) {
+        const auto stg = JitEncodedStage::Compile(
+            flt, specs, /*is_filter=*/true, nullptr, rf_specs, with_mask);
+        ASSERT_TRUE(stg.has_value());
+        for (const int mode : {0, 1, 2}) {  // normal, all-miss, all-ones FP
+          const auto& bvec = mode == 0
+                                 ? bloom_words
+                                 : (mode == 1 ? empty_bloom : all_ones_bloom);
+          for (const bool use_sel : {false, true}) {
+            const size_t cnt = use_sel ? sel.size() : kRows;
+            const uint32_t* sp = use_sel ? sel.data() : nullptr;
+            std::array<uint64_t, 4> got_rej{};
+            std::array<uint64_t, 4> want_rej{};
+            std::array<EncodedRfRuntime, 4> rts{{
+                {.lo = 0, .hi = 35, .rejected_out = &got_rej[0]},
+                {.words = bvec.data(),
+                 .word_mask = bloom_mask,
+                 .lo = bloom_lo,
+                 .hi = bloom_hi,
+                 .rejected_out = &got_rej[1]},
+                {.words = dense_words.data(),
+                 .word_mask = dense_words.size(),
+                 .lo = kDenseLo,
+                 .hi = kDenseHi,
+                 .rejected_out = &got_rej[2]},
+                {.words = bvec.data(),
+                 .word_mask = bloom_mask,
+                 .rejected_out = &got_rej[3]},
+            }};
+            std::vector<uint32_t> got(cnt), want;
+            size_t out_n = 0;
+            const uint64_t* am = with_mask ? partial_mask.data() : nullptr;
+            ASSERT_TRUE(stg->Run(with_mask ? cols_div0 : cols_safe, nullptr, sp,
+                                 cnt, got.data(), nullptr, nullptr, &out_n, am,
+                                 rts));
+            got.resize(out_n);
+            for (size_t i = 0; i < cnt; ++i) {
+              const uint32_t pr = use_sel ? sp[i] : static_cast<uint32_t>(i);
+              if (pr == kNullRowIndex) continue;
+              if (with_mask && !bit_set(am, pr)) continue;
+              if (bit_set(flat_nulls.data(), pr)) continue;
+              const int64_t d = with_mask ? flat_div[pr] : safe_div[pr];
+              if (flat_v[pr] % d < -5) continue;
+              bool pass = true;
+              for (size_t r = 0; r < rf_specs.size() && pass; ++r) {
+                if (!ref_eval_rf(rf_specs[r], rts[r], pr)) {
+                  ++want_rej[r];
+                  pass = false;
+                }
+              }
+              if (pass) want.push_back(static_cast<uint32_t>(i));
+            }
+            EXPECT_EQ(got, want) << "mask=" << with_mask << " mode=" << mode
+                                 << " sel=" << use_sel;
+            EXPECT_EQ(got_rej, want_rej)
+                << "mask=" << with_mask << " mode=" << mode
+                << " sel=" << use_sel;
+            if (mode == 1) EXPECT_TRUE(got.empty());
+          }
+        }
+      }
+      // Const NULL RF column always rejects every row.
+      const std::vector<StageProgram::EncodedRfSpec> null_rf{
+          {.col_idx = 6, .kind = RK::kMinMax, .has_bounds = true}};
+      const auto null_stg = JitEncodedStage::Compile(
+          flt, specs, /*is_filter=*/true, nullptr, null_rf, false);
+      ASSERT_TRUE(null_stg.has_value());
+      uint64_t nrej = 0;
+      const EncodedRfRuntime nrt{.lo = -100, .hi = 100, .rejected_out = &nrej};
+      std::vector<uint32_t> nout(kRows);
+      size_t ncnt = 99;
+      ASSERT_TRUE(null_stg->Run(cols_safe, nullptr, nullptr, kRows, nout.data(),
+                                nullptr, nullptr, &ncnt, nullptr,
+                                std::span(&nrt, 1)));
+      EXPECT_EQ(ncnt, 0U);
+      EXPECT_GT(nrej, 0U);
+    }
+  }
+}
+
 }  // namespace tinylamb

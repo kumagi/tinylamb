@@ -283,7 +283,8 @@ StageProgram StageProgram::BuildHtInsertBuild(HtLayout layout) {
 
 StageProgram StageProgram::BuildEncoded(
     const LambScalar* filter, std::span<const LambScalar* const> projections,
-    std::span<const EncodedReadSpec> read_specs, ErrorRegime regime) {
+    std::span<const EncodedReadSpec> read_specs, ErrorRegime regime,
+    std::span<const EncodedRfSpec> rf_specs, bool has_active_mask) {
   StageProgram stage;
   stage.domains.push_back(Domain{0, DomainKind::kBase, LambScalar::kRootMask});
   stage.input_cols.reserve(read_specs.size());
@@ -323,6 +324,14 @@ StageProgram StageProgram::BuildEncoded(
   }
   uint32_t cur_dom = 0;
   uint32_t frame_idx = 0;
+  if (has_active_mask) {
+    stage.ops.push_back(Op{.kind = OpKind::kMaskOp,
+                           .regime = regime,
+                           .domain_in = cur_dom,
+                           .domain_out = cur_dom,
+                           .scalar_id = 0,
+                           .aux = static_cast<uint32_t>(MaskSubOp::kAnd)});
+  }
   if (filter != nullptr) {
     const uint32_t next_dom = static_cast<uint32_t>(stage.domains.size());
     stage.domains.push_back(
@@ -337,6 +346,14 @@ StageProgram StageProgram::BuildEncoded(
                            .scalar_id = frame_idx++,
                            .aux = root_id});
     cur_dom = next_dom;
+    for (size_t i = 0; i < rf_specs.size(); ++i) {
+      stage.ops.push_back(Op{.kind = OpKind::kRfApply,
+                             .regime = regime,
+                             .domain_in = cur_dom,
+                             .domain_out = cur_dom,
+                             .scalar_id = rf_specs[i].col_idx,
+                             .aux = static_cast<uint32_t>(i)});
+    }
     stage.ops.push_back(Op{.kind = OpKind::kCompact,
                            .regime = regime,
                            .domain_in = cur_dom,

@@ -75,6 +75,12 @@ struct EncStageRunDesc {
   uint64_t* out_nulls;
 };
 
+struct EncStageRunExtDesc {
+  EncStageRunDesc base;
+  const uint64_t* active_mask;
+  const EncodedRfRuntime* rfs;
+};
+
 constexpr const char* kEncDictU8Sym = "tinylamb_enc_dict_filter_u8";
 constexpr const char* kEncDictU16U32Sym = "tinylamb_enc_dict_filter_u16_u32";
 constexpr const char* kEncDictProbeSym = "tinylamb_enc_dict_probe";
@@ -85,7 +91,9 @@ constexpr const char* kEncStageSym = "tinylamb_encoded_stage";
 struct EncStageCacheKey {
   LambScalar program;
   vector<StageProgram::EncodedReadSpec> specs;
+  vector<StageProgram::EncodedRfSpec> rf_specs;
   bool is_filter{false};
+  bool has_active_mask{false};
   uint8_t tier_opt{0};
   bool wp_all_unchecked{false};
   string guard_bits;
@@ -190,6 +198,15 @@ struct EncStageCacheKeyHash {
           (U64(s.unit_stride) << 23U) | (U64(s.zero_first_row) << 24U);
       h = SplitMix64Finalizer(h ^ (pack + 0x9e3779b97f4a7c15ULL));
     }
+    if (!k.rf_specs.empty() || k.has_active_mask) {
+      h = SplitMix64Finalizer(h ^ (k.has_active_mask ? 0x517cc1b727220a95ULL
+                                                     : 0x2545f4914f6cdd1dULL));
+      for (const auto& rf : k.rf_specs) {
+        const uint64_t rpack = U64(rf.col_idx) | (U64(rf.kind) << 8U) |
+                               (U64(rf.has_bounds) << 16U);
+        h = SplitMix64Finalizer(h ^ (rpack + 0x94d049bb133111ebULL));
+      }
+    }
     return static_cast<size_t>(h);
   }
 };
@@ -203,15 +220,39 @@ EncStageCache& EncodedStageJitCache() {
 }
 
 bool ValidateEncodedProgram(
-    const LambScalar& prog,
-    span<const StageProgram::EncodedReadSpec> specs) noexcept {
-  if (!prog.Valid() || !prog.outputs.empty() ||
-      specs.size() != prog.num_inputs || prog.code.size() > 128U ||
-      prog.num_inputs > 32U || prog.num_frame_slots > 64U) {
+    const LambScalar& prog, span<const StageProgram::EncodedReadSpec> specs,
+    bool is_filter = false,
+    span<const StageProgram::EncodedRfSpec> rf_specs = {}) noexcept {
+  if (!prog.Valid() || !prog.outputs.empty() || prog.code.size() > 128U ||
+      prog.num_inputs > 32U || specs.size() > 32U ||
+      prog.num_frame_slots > 64U) {
     return false;
+  }
+  if (rf_specs.empty()) {
+    if (specs.size() != prog.num_inputs) return false;
+  } else {
+    if (!is_filter || rf_specs.size() > StageProgram::kMaxEncodedRfs ||
+        specs.size() < prog.num_inputs) {
+      return false;
+    }
   }
   for (const auto& s : specs) {
     if (s.is_slice || s.is_unsigned) return false;
+  }
+  for (const auto& rf : rf_specs) {
+    using RK = StageProgram::EncodedRfKind;
+    if (rf.col_idx >= specs.size() || specs[rf.col_idx].is_f64 ||
+        specs[rf.col_idx].is_slice || specs[rf.col_idx].is_unsigned) {
+      return false;
+    }
+    if (rf.kind != RK::kMinMax && rf.kind != RK::kBloomWord &&
+        rf.kind != RK::kDenseBits) {
+      return false;
+    }
+    if ((rf.kind == RK::kMinMax || rf.kind == RK::kDenseBits) &&
+        !rf.has_bounds) {
+      return false;
+    }
   }
   for (size_t i = 0; i < prog.code.size(); ++i) {
     const auto& inst = prog.code[i];
@@ -235,6 +276,11 @@ bool ValidateEncodedProgram(
         break;
       case K::kInput:
         if (inst.lhs >= specs.size()) return false;
+        if (inst.type == VT::kDouble) {
+          for (const auto& rf : rf_specs) {
+            if (rf.col_idx == inst.lhs) return false;
+          }
+        }
         break;
       case K::kInRange:
         if (inst.rhs + 1U >= prog.extra_operands.size()) return false;
@@ -865,19 +911,26 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
     const LambScalar& program,
     span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
     string_view fn_name, JitCompileTier tier, const StageInputGuards* guards,
-    bool wp_all_unchecked) {
+    bool wp_all_unchecked,
+    span<const StageProgram::EncodedRfSpec> rf_specs = {},
+    bool has_active_mask = false) {
   if constexpr (std::endian::native != std::endian::little) {
     return std::nullopt;
   }
-  if (!ValidateEncodedProgram(program, read_specs)) return std::nullopt;
+  if (!ValidateEncodedProgram(program, read_specs, is_filter, rf_specs)) {
+    return std::nullopt;
+  }
   using EK = StageProgram::EncodedReadKind;
+  using RK = StageProgram::EncodedRfKind;
+  const bool has_ext = has_active_mask || !rf_specs.empty();
 
   // The canonical StageProgram of this stage, planned into L5a-sized regions.
   const array<const LambScalar*, 1> frames{&program};
   const span<const LambScalar* const> frame_span(frames);
   StageProgram sp = StageProgram::BuildEncoded(
       is_filter ? &program : nullptr,
-      is_filter ? span<const LambScalar* const>{} : frame_span, read_specs);
+      is_filter ? span<const LambScalar* const>{} : frame_span, read_specs,
+      ErrorRegime::kStrict, rf_specs, has_active_mask);
   if (!sp.Valid()) return std::nullopt;
   PlanStageRegions(sp, frame_span);
   uint32_t tile_rows = TileSizingOptions::kMaxNarrowTileRows;
@@ -895,7 +948,7 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
   }
   const CodecStagePlan codec_plan =
       PlanCodecStage(program, codecs, /*sink_spills=*/false);
-  const bool use_guards = tier != JitCompileTier::kTierD;
+  const bool use_guards = tier != JitCompileTier::kTierD && !has_ext;
   const StageOptOptions enc_opt_opts{.root_true_only = is_filter};
   StageOptResult opt = (use_guards && guards != nullptr)
                            ? AnalyzeLambScalar(program, enc_opt_opts, *guards)
@@ -943,14 +996,14 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
   }
 
   const bool all_const =
-      !read_specs.empty() &&
+      !has_ext && !read_specs.empty() &&
       std::ranges::all_of(read_specs,
                           [](const auto& s) { return s.kind == EK::kConst; }) &&
       !codec_plan.hoist.scopes.empty() &&
       codec_plan.hoist.scopes.back().fiber.kind == IndexFiberKind::kUniform &&
       !codec_plan.hoist.scopes.back().IsRowVarying();
   const bool single_rle =
-      read_specs.size() == 1U && read_specs[0].kind == EK::kRle;
+      !has_ext && read_specs.size() == 1U && read_specs[0].kind == EK::kRle;
 
   auto mask_to_order = [](span<const uint8_t> seen) {
     vector<uint32_t> order;
@@ -1032,7 +1085,7 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
     return program.code[id].kind == LK::kBinary &&
            program.code[id].op == BO::kAnd;
   };
-  if (is_filter && is_and(root_id)) {
+  if (!has_ext && is_filter && is_and(root_id)) {
     conjuncts = PlanConjunctOrder(program, root_id);
     if (conjuncts.size() < 2U) {
       conjuncts.clear();
@@ -1099,12 +1152,14 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
     SsaValueId rows{kInvalidSsaValue};
     SsaValueId vals{kInvalidSsaValue};
     SsaValueId nulls{kInvalidSsaValue};
+    SsaValueId active_mask{kInvalidSsaValue};
     vector<Column> col;
     vector<SsaValueId> lit;
     vector<uint8_t> needed;
     vector<uint32_t> order;
     vector<size_t> rle;
     bool is_dec_helper{false};
+    bool is_rf_helper{false};
 
     FnCtx(std::string name, SsaType ret_ty, std::string alias_dom)
         : b(std::move(name), ret_ty, std::move(alias_dom)) {}
@@ -1128,6 +1183,8 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
     auto ifh = f.b.BeginIf("es.err", any, {}, SsaBranchHint::kUnlikely);
     if (f.is_dec_helper) {
       f.b.Return2(f.b.ConstI64(0), f.b.ConstI64(2));
+    } else if (f.is_rf_helper) {
+      f.b.Return(f.b.ConstI64(2));
     } else {
       f.b.Return(f.b.ConstI64(static_cast<int64_t>(UINT64_MAX)));
     }
@@ -1192,7 +1249,8 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
         .name = "desc",
         .type = SsaType::Ptr(f.dom_in),
         .align = alignof(void*),
-        .deref_bytes = static_cast<uint32_t>(sizeof(EncStageRunDesc)),
+        .deref_bytes = static_cast<uint32_t>(
+            has_ext ? sizeof(EncStageRunExtDesc) : sizeof(EncStageRunDesc)),
         .nonnull = true,
         .readonly = true,
         .nocapture = true,
@@ -1219,6 +1277,11 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
                           SsaType::Ptr(f.dom_out));
     f.nulls = f.b.DescLoad(f.desc, offsetof(EncStageRunDesc, out_nulls),
                            SsaType::Ptr(f.dom_out));
+    if (has_active_mask) {
+      f.active_mask =
+          f.b.DescLoad(f.desc, offsetof(EncStageRunExtDesc, active_mask),
+                       SsaType::Ptr(f.dom_in));
+    }
     f.order = std::move(order);
     f.col.resize(read_specs.size());
     f.needed.assign(read_specs.size(), 0);
@@ -1380,6 +1443,122 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
     pending_helpers.push_back(std::move(f.b).Finish());
     return id;
   };
+
+  // Outlined internal runtime-filter chain keeps RF pointers, column pointers,
+  // and per-RF rejection counters out of the hot scan loop (zero GPR spill).
+  uint32_t rf_helper_id = UINT32_MAX;
+  auto make_rf_helper = [&]() -> uint32_t {
+    FnCtx f("tinylamb_enc_rf_check", SsaType::I64(), "tinylamb.encoded");
+    f.is_rf_helper = true;
+    f.b.Program().is_internal = true;
+    f.b.Program().no_inline = true;
+    f.b.Program().preserve_most = true;
+    f.dom_in = f.b.AddAliasDomain("in", /*readonly=*/true);
+    f.dom_out = f.b.AddAliasDomain("out", /*readonly=*/false);
+    const SsaValueId desc = f.b.AddParam(SsaParam{
+        .name = "desc",
+        .type = SsaType::Ptr(f.dom_in),
+        .align = alignof(void*),
+        .deref_bytes = static_cast<uint32_t>(sizeof(EncStageRunExtDesc)),
+        .nonnull = true,
+        .readonly = true,
+        .nocapture = true,
+    });
+    f.b.Program().facts.SetSlotFact(
+        0, SsaFact{.null_state = NullState::kNotNull,
+                   .null_strength = FactStrength::kProven});
+    const SsaValueId key =
+        f.b.AddParam(SsaParam{.name = "key", .type = SsaType::I64()});
+    const SsaValueId cols_ptr = f.b.DescLoad(
+        desc, offsetof(EncStageRunDesc, cols), SsaType::Ptr(f.dom_in));
+    const SsaValueId rfs_ptr = f.b.DescLoad(
+        desc, offsetof(EncStageRunExtDesc, rfs), SsaType::Ptr(f.dom_in));
+    vector<SsaLaneVal> cached(read_specs.size());
+    vector<uint8_t> decoded(read_specs.size(), 0);
+    LambSsaBuilder& b = f.b;
+    const SsaValueId bfalse = b.ConstI(SsaType::Bool(), 0);
+    const SsaValueId btrue = b.ConstI(SsaType::Bool(), 1);
+    for (size_t r = 0; r < rf_specs.size(); ++r) {
+      const auto& rs = rf_specs[r];
+      const size_t c = rs.col_idx;
+      if (!decoded[c]) {
+        cached[c] = read_scalar(f, hoist_col(f, cols_ptr, c), c, key,
+                                /*nullable_row=*/true, kInvalidSsaValue);
+        decoded[c] = 1;
+      }
+      const SsaLaneVal& x = cached[c];
+      const SsaValueId rp = b.Gep(
+          rfs_ptr,
+          b.ConstI64(static_cast<int64_t>(r * sizeof(EncodedRfRuntime))), 1);
+      auto check_val = [&]() -> SsaValueId {
+        const SsaValueId bits = x.bits;
+        auto check_kind = [&]() -> SsaValueId {
+          if (rs.kind == RK::kMinMax) return btrue;
+          const SsaValueId words = b.DescLoad(
+              rp, offsetof(EncodedRfRuntime, words), SsaType::Ptr(f.dom_in));
+          const SsaValueId word_mask = b.DescLoad(
+              rp, offsetof(EncodedRfRuntime, word_mask), SsaType::I64());
+          if (rs.kind == RK::kDenseBits) {
+            const SsaValueId lo =
+                b.DescLoad(rp, offsetof(EncodedRfRuntime, lo), SsaType::I64());
+            const SsaValueId off = b.Sub(bits, lo);
+            const SsaValueId widx = b.LShr(off, b.ConstI64(6));
+            const SsaValueId word =
+                b.LoadAt(words, widx, SsaType::I64(), alignof(uint64_t));
+            const SsaValueId bit =
+                b.And(b.LShr(word, b.And(off, b.ConstI64(63))), b.ConstI64(1));
+            return b.ICmp(SsaCmpPred::kNe, bit, b.ConstI64(0));
+          }
+          const SsaValueId z = b.HashInt64(bits);
+          const SsaValueId widx = b.And(b.LShr(z, b.ConstI64(32)), word_mask);
+          const SsaValueId word =
+              b.LoadAt(words, widx, SsaType::I64(), alignof(uint64_t));
+          const SsaValueId bm = b.BloomWordMask(z);
+          return b.ICmp(SsaCmpPred::kEq, b.And(word, bm), bm);
+        };
+        if (!rs.has_bounds) return check_kind();
+        const SsaValueId lo =
+            b.DescLoad(rp, offsetof(EncodedRfRuntime, lo), SsaType::I64());
+        const SsaValueId hi =
+            b.DescLoad(rp, offsetof(EncodedRfRuntime, hi), SsaType::I64());
+        const SsaValueId in_bounds = b.And(b.ICmp(SsaCmpPred::kSGe, bits, lo),
+                                           b.ICmp(SsaCmpPred::kSLe, bits, hi));
+        if (rs.kind == RK::kMinMax) return in_bounds;
+        auto bif = b.BeginIf("rf.bd", in_bounds, std::array{SsaType::Bool()});
+        const SsaValueId kpass = check_kind();
+        b.BeginElse(bif, std::array{kpass});
+        return b.EndIf(bif, std::array{bfalse})[0];
+      };
+      SsaValueId pass = kInvalidSsaValue;
+      if (is_const_false(b, x.is_null)) {
+        pass = check_val();
+      } else {
+        auto nif = b.BeginIf("rf.n", x.is_null, std::array{SsaType::Bool()});
+        b.BeginElse(nif, std::array{bfalse});
+        const SsaValueId ok = check_val();
+        pass = b.EndIf(nif, std::array{ok})[0];
+      }
+      auto rej_if = b.BeginIf("rf.rej", b.Not(pass));
+      const SsaValueId rej_out =
+          b.DescLoad(rp, offsetof(EncodedRfRuntime, rejected_out),
+                     SsaType::Ptr(f.dom_out));
+      auto rj_if = b.BeginIf("rf.rj", b.IsNotNullPtr(rej_out));
+      const SsaValueId prev =
+          b.Load(rej_out, SsaType::I64(), alignof(uint64_t));
+      b.Store(rej_out, b.Add(prev, b.ConstI64(1), SsaCheckMode::kNuw),
+              alignof(uint64_t));
+      b.EndIf(rj_if);
+      b.Return(b.ConstI64(0));
+      b.EndIf(rej_if);
+    }
+    b.Return(b.ConstI64(1));
+    const auto id = static_cast<uint32_t>(pending_helpers.size());
+    pending_helpers.push_back(std::move(f.b).Finish());
+    return id;
+  };
+  if (!rf_specs.empty()) {
+    rf_helper_id = make_rf_helper();
+  }
 
   auto hoist_needed = [&](FnCtx& f, bool all) {
     for (size_t c = 0; c < read_specs.size(); ++c) {
@@ -1546,6 +1725,20 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
       }
     }
 
+    auto flush_proj_null = [&](SsaValueId cur_word, SsaValueId row,
+                               SsaValueId is_null_bit) -> SsaValueId {
+      const SsaValueId bits = w > 1U ? b.BitMask(is_null_bit, SsaType::I64())
+                                     : b.ZExt(is_null_bit, SsaType::I64());
+      const SsaValueId off = b.And(row, b.ConstI64(63));
+      const SsaValueId word = b.Or(cur_word, b.Shl(bits, off));
+      const SsaValueId is_flush =
+          b.ICmp(SsaCmpPred::kEq, off, b.ConstI64(64U - w));
+      auto fl_if = b.BeginIf("es.nfl", is_flush);
+      b.StoreAt(f.nulls, b.LShr(row, b.ConstI64(6)), word, 8);
+      b.EndIf(fl_if);
+      return b.Select(is_flush, b.ConstI64(0), word);
+    };
+
     auto loop = b.BeginLoop(SsaRegionKind::kLoopVec, tag, begin, end, inits,
                             /*lanes=*/w);
     vector<SsaValueId> st = loop.carried;
@@ -1558,75 +1751,127 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
             ? b.ZExt(b.LoadAt(f.sel, row, SsaType::U32(), 4), SsaType::I64())
             : row;
 
-    Group g;
-    g.in.assign(read_specs.size(), {});
-    for (const StageProgram::Op& op : sp.ops) {
-      using OK = StageProgram::OpKind;
-      switch (op.kind) {
-        case OK::kScanCol:
-        case OK::kConst:
-        case OK::kDecode:
-        case OK::kGather: {
-          const size_t c = op.scalar_id;
-          if (op.kind == OK::kScanCol && read_specs[c].kind != EK::kFlat) break;
-          SsaValueId run = kInvalidSsaValue;
-          if (carry_rle && f.needed[c] && read_specs[c].kind == EK::kRle) {
-            const size_t k =
-                1U + static_cast<size_t>(std::ranges::find(f.rle, c) -
-                                         f.rle.begin());
-            run = st[k] = rle_advance(b, f.col[c], st[k], key);
-          }
-          g.in[c] = read_col(f, sh, c, key, with_sel, run);
-          lift_double_input(f, c, sh, &g.in[c]);
-          break;
-        }
-        case OK::kFilter:
-        case OK::kProject:
-          g.err = EmitLambScalarToSsa(b, program, opt, f.order, sh, g.in, f.lit,
-                                      &g.val);
-          seed_stage_facts(f, g.val);
-          break;
-        case OK::kErrorBarrier:
-          emit_bail(f, g.err);
-          break;
-        case OK::kOutStore: {
-          const SsaLaneVal& x = g.val[root];
-          if (is_filter) {
-            SsaValueId keep = passes(b, x);
-            for (const uint32_t er : extra_roots) {
-              keep = b.And(keep, passes(b, g.val[er]));
+    auto emit_body = [&]() {
+      Group g;
+      g.in.assign(read_specs.size(), {});
+      SsaValueId rf_keep = kInvalidSsaValue;
+      for (const StageProgram::Op& op : sp.ops) {
+        using OK = StageProgram::OpKind;
+        switch (op.kind) {
+          case OK::kScanCol:
+          case OK::kConst:
+          case OK::kDecode:
+          case OK::kGather: {
+            const size_t c = op.scalar_id;
+            if (!f.needed[c]) break;
+            if (op.kind == OK::kScanCol && read_specs[c].kind != EK::kFlat)
+              break;
+            SsaValueId run = kInvalidSsaValue;
+            if (carry_rle && f.needed[c] && read_specs[c].kind == EK::kRle) {
+              const size_t k =
+                  1U + static_cast<size_t>(std::ranges::find(f.rle, c) -
+                                           f.rle.begin());
+              run = st[k] = rle_advance(b, f.col[c], st[k], key);
             }
-            st[0] =
-                EmitAppendRowsSsa(b, keep, row, f.rows, st[0], w, has_avx512f);
+            g.in[c] = read_col(f, sh, c, key, with_sel, run);
+            lift_double_input(f, c, sh, &g.in[c]);
             break;
           }
-          const SsaValueId raw = lane_bits(b, x.bits);
-          const SsaType rty = b.Program().insts[raw].type;
-          SsaValueId v = is_const_false(b, x.is_null)
-                             ? raw
-                             : b.Select(x.is_null, b.ConstI(rty, 0), raw);
-          if (w > 1U && sh.elem != SsaScalarKind::kI64) {
-            v = sh.IsUnsigned() ? b.ZExt(v, SsaType::I64(w))
-                                : b.SExt(v, SsaType::I64(w));
+          case OK::kFilter:
+          case OK::kProject:
+            g.err = EmitLambScalarToSsa(b, program, opt, f.order, sh, g.in,
+                                        f.lit, &g.val);
+            seed_stage_facts(f, g.val);
+            if (rf_helper_id != UINT32_MAX) {
+              emit_bail(f, g.err);
+              g.err = kInvalidSsaValue;
+              rf_keep = passes(b, g.val[root]);
+              for (const uint32_t er : extra_roots) {
+                rf_keep = b.And(rf_keep, passes(b, g.val[er]));
+              }
+            }
+            break;
+          case OK::kRfApply:
+            if (op.aux == 0U && rf_helper_id != UINT32_MAX) {
+              auto rf_if =
+                  b.BeginIf("es.rf", rf_keep, std::array{SsaType::Bool()});
+              const SsaValueId rc = b.CallInternal(
+                  rf_helper_id, std::array{f.desc, key}, SsaType::I64());
+              emit_bail(f, b.ICmp(SsaCmpPred::kEq, rc, b.ConstI64(2)));
+              b.BeginElse(rf_if, std::array{b.ICmp(SsaCmpPred::kNe, rc,
+                                                   b.ConstI64(0))});
+              rf_keep =
+                  b.EndIf(rf_if, std::array{b.ConstI(SsaType::Bool(), 0)})[0];
+            }
+            break;
+          case OK::kErrorBarrier:
+            emit_bail(f, g.err);
+            break;
+          case OK::kOutStore: {
+            if (is_filter) {
+              SsaValueId keep = rf_keep;
+              if (keep == kInvalidSsaValue) {
+                keep = passes(b, g.val[root]);
+                for (const uint32_t er : extra_roots) {
+                  keep = b.And(keep, passes(b, g.val[er]));
+                }
+              }
+              st[0] = EmitAppendRowsSsa(b, keep, row, f.rows, st[0], w,
+                                        has_avx512f);
+              break;
+            }
+            const SsaLaneVal& x = g.val[root];
+            const SsaValueId raw = lane_bits(b, x.bits);
+            const SsaType rty = b.Program().insts[raw].type;
+            SsaValueId v = is_const_false(b, x.is_null)
+                               ? raw
+                               : b.Select(x.is_null, b.ConstI(rty, 0), raw);
+            if (w > 1U && sh.elem != SsaScalarKind::kI64) {
+              v = sh.IsUnsigned() ? b.ZExt(v, SsaType::I64(w))
+                                  : b.SExt(v, SsaType::I64(w));
+            }
+            b.StoreAt(f.vals, row, v, alignof(uint64_t));
+            if (is_const_false(b, x.is_null) && !has_active_mask) break;
+            st[0] = flush_proj_null(st[0], row, x.is_null);
+            break;
           }
-          b.StoreAt(f.vals, row, v, alignof(uint64_t));
-          if (is_const_false(b, x.is_null)) break;
-          const SsaValueId bits = w > 1U ? b.BitMask(x.is_null, SsaType::I64())
-                                         : b.ZExt(x.is_null, SsaType::I64());
-          const SsaValueId off = b.And(row, b.ConstI64(63));
-          const SsaValueId word = b.Or(st[0], b.Shl(bits, off));
-          const SsaValueId is_flush =
-              b.ICmp(SsaCmpPred::kEq, off, b.ConstI64(64U - w));
-          auto fl_if = b.BeginIf("es.nfl", is_flush);
-          b.StoreAt(f.nulls, b.LShr(row, b.ConstI64(6)), word, 8);
-          b.EndIf(fl_if);
-          st[0] = b.Select(is_flush, b.ConstI64(0), word);
-          break;
+          default:
+            break;
         }
-        default:
-          break;
       }
+    };
+
+    if (has_active_mask) {
+      const SsaValueId bfalse = b.ConstI(SsaType::Bool(), 0);
+      SsaValueId is_active = kInvalidSsaValue;
+      if (with_sel) {
+        const SsaValueId valid_row =
+            b.ICmp(SsaCmpPred::kNe, key,
+                   b.ConstI64(static_cast<int64_t>(uint64_t{kNullRowIndex})));
+        auto vrif = b.BeginIf("es.av", valid_row, std::array{SsaType::Bool()});
+        const SsaValueId abit =
+            b.LoadBit(f.active_mask, key, 1, /*maybe_absent=*/false);
+        b.BeginElse(vrif, std::array{abit});
+        is_active = b.EndIf(vrif, std::array{bfalse})[0];
+      } else {
+        is_active = b.LoadBit(f.active_mask, key, 1, /*maybe_absent=*/false);
+      }
+      const vector<SsaType> st_tys(st.size(), SsaType::I64());
+      auto act_if = b.BeginIf("es.act", is_active, st_tys);
+      emit_body();
+      const vector<SsaValueId> act_yield = st;
+      b.BeginElse(act_if, act_yield);
+      vector<SsaValueId> inact_yield = loop.carried;
+      if (!is_filter) {
+        b.StoreAt(f.vals, row, b.ConstI64(0), alignof(uint64_t));
+        inact_yield[0] =
+            flush_proj_null(loop.carried[0], row, b.ConstI(SsaType::Bool(), 1));
+      }
+      st = b.EndIf(act_if, inact_yield);
+    } else {
+      emit_body();
     }
+
     const auto res = b.EndLoop(loop, st);
     return is_filter ? pair{res[0], null_word} : pair{cursor, res[0]};
   };
@@ -1697,7 +1942,7 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
   std::iota(full_order.begin(), full_order.end(), uint32_t{0});
 
   auto is_order_simd_ok = [&](span<const uint32_t> order) -> bool {
-    if (single_rle || w64 < 2U) return false;
+    if (single_rle || has_ext || w64 < 2U) return false;
     for (const uint32_t id : order) {
       const auto& ins = program.code[id];
       if (ins.type == VT::kDouble) return false;
@@ -2121,7 +2366,7 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
   }
 
   // Heavy codecs decode in noinline PreserveMost helpers when >= 2 heavy cols.
-  if (!single_rle) {
+  if (!single_rle && !has_ext) {
     size_t heavy = 0;
     for (size_t c = 0; c < read_specs.size(); ++c) heavy += is_heavy(c);
     for (size_t c = 0; c < read_specs.size() && heavy >= 2U; ++c) {
@@ -2235,24 +2480,32 @@ LazyKernelFamily& EncodedCodecKernels() {
 optional<pair<CompiledModPtr, DescRetFn>> LookupOrCompileEncodedStage(
     const LambScalar& program,
     span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
-    const StageInputGuards* guards, bool compile_on_miss) noexcept {
+    const StageInputGuards* guards,
+    span<const StageProgram::EncodedRfSpec> rf_specs, bool has_active_mask,
+    bool compile_on_miss) noexcept {
   if (!JitInt64Kernels::Available() || IsJitProcessExiting() ||
-      !ValidateEncodedProgram(program, read_specs)) {
+      !ValidateEncodedProgram(program, read_specs, is_filter, rf_specs)) {
     return std::nullopt;
   }
   try {
     const auto tier = ResolveJitCompileTier(JitCompileTier::kTierA);
+    const bool has_ext = has_active_mask || !rf_specs.empty();
     string guard_bits;
     bool wp_all_unchecked = false;
-    BuildEncodedGuardKey(program, is_filter, tier, guards, &guard_bits,
-                         &wp_all_unchecked);
+    if (!has_ext) {
+      BuildEncodedGuardKey(program, is_filter, tier, guards, &guard_bits,
+                           &wp_all_unchecked);
+    }
     const StageInputGuards* eff_guards =
-        (!guard_bits.empty() || wp_all_unchecked) ? guards : nullptr;
+        (!has_ext && (!guard_bits.empty() || wp_all_unchecked)) ? guards
+                                                                : nullptr;
     EncStageCacheKey key{
         program,
         vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
                                               read_specs.end()),
+        vector<StageProgram::EncodedRfSpec>(rf_specs.begin(), rf_specs.end()),
         is_filter,
+        has_active_mask,
         static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
                              (IsJitOptDisabled() ? 1U : 0U)),
         wp_all_unchecked,
@@ -2266,7 +2519,7 @@ optional<pair<CompiledModPtr, DescRetFn>> LookupOrCompileEncodedStage(
             InitializeLlvm();
             auto prog = BuildEncodedStageSsaProgram(
                 program, read_specs, is_filter, kEncStageSym, tier, eff_guards,
-                wp_all_unchecked);
+                wp_all_unchecked, rf_specs, has_active_mask);
             return prog ? CompileLambSsaProgram(*prog, tier,
                                                 "tinylamb_encoded_stage")
                         : nullptr;
@@ -2297,23 +2550,31 @@ optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(
 optional<JitEncodedStage> JitEncodedStage::Lookup(
     const LambScalar& program,
     span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
-    const StageInputGuards* guards) noexcept {
+    const StageInputGuards* guards,
+    span<const StageProgram::EncodedRfSpec> rf_specs,
+    bool has_active_mask) noexcept {
   auto res = LookupOrCompileEncodedStage(program, read_specs, is_filter, guards,
+                                         rf_specs, has_active_mask,
                                          /*compile_on_miss=*/false);
   if (!res) return std::nullopt;
   return JitEncodedStage(std::move(res->first), res->second, read_specs.size(),
-                         program.num_frame_slots, is_filter);
+                         program.num_frame_slots, is_filter, rf_specs,
+                         has_active_mask);
 }
 
 optional<JitEncodedStage> JitEncodedStage::Compile(
     const LambScalar& program,
     span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
-    const StageInputGuards* guards) noexcept {
+    const StageInputGuards* guards,
+    span<const StageProgram::EncodedRfSpec> rf_specs,
+    bool has_active_mask) noexcept {
   auto res = LookupOrCompileEncodedStage(program, read_specs, is_filter, guards,
+                                         rf_specs, has_active_mask,
                                          /*compile_on_miss=*/true);
   if (!res) return std::nullopt;
   return JitEncodedStage(std::move(res->first), res->second, read_specs.size(),
-                         program.num_frame_slots, is_filter);
+                         program.num_frame_slots, is_filter, rf_specs,
+                         has_active_mask);
 }
 
 #else
@@ -2322,12 +2583,14 @@ optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire(Kernel) noexcept {
 }
 optional<JitEncodedStage> JitEncodedStage::Lookup(
     const LambScalar&, span<const StageProgram::EncodedReadSpec>, bool,
-    const StageInputGuards*) noexcept {
+    const StageInputGuards*, span<const StageProgram::EncodedRfSpec>,
+    bool) noexcept {
   return std::nullopt;
 }
 optional<JitEncodedStage> JitEncodedStage::Compile(
     const LambScalar&, span<const StageProgram::EncodedReadSpec>, bool,
-    const StageInputGuards*) noexcept {
+    const StageInputGuards*, span<const StageProgram::EncodedRfSpec>,
+    bool) noexcept {
   return std::nullopt;
 }
 
@@ -2438,12 +2701,36 @@ void JitEncodedCodecStage::GatherRowRefFixed8(
 bool JitEncodedStage::Run(span<const EncodedColRuntime> cols,
                           const int64_t* literals, const uint32_t* sel,
                           size_t count, uint32_t* out_rows, uint64_t* out_vals,
-                          uint64_t* out_nulls,
-                          size_t* out_count) const noexcept {
-  if (out_count == nullptr || cols.size() != num_cols_) return false;
+                          uint64_t* out_nulls, size_t* out_count,
+                          const uint64_t* active_mask,
+                          span<const EncodedRfRuntime> rfs) const noexcept {
+  if (out_count == nullptr || cols.size() != num_cols_ ||
+      rfs.size() != rf_count_) {
+    return false;
+  }
+  for (const EncodedRfRuntime& rf : rfs) {
+    if (rf.rejected_out != nullptr) *rf.rejected_out = 0;
+  }
   if (count == 0) {
     *out_count = 0;
     return true;
+  }
+  if (has_active_mask_ && active_mask == nullptr) return false;
+  for (size_t i = 0; i < rfs.size(); ++i) {
+    using RK = StageProgram::EncodedRfKind;
+    const EncodedRfRuntime& rf = rfs[i];
+    if (rf_kinds_[i] == RK::kDenseBits) {
+      if (!rf_has_bounds_[i] || rf.words == nullptr || rf.lo > rf.hi ||
+          ((static_cast<uint64_t>(rf.hi) - static_cast<uint64_t>(rf.lo)) >>
+           6U) >= rf.word_mask) {
+        return false;
+      }
+    } else if (rf_kinds_[i] == RK::kBloomWord) {
+      if (rf.words == nullptr ||
+          ((rf.word_mask + 1ULL) & rf.word_mask) != 0ULL) {
+        return false;
+      }
+    }
   }
   if (!is_filter_ && out_nulls != nullptr) {
     std::fill_n(out_nulls, (count + 63U) / 64U, uint64_t{0});
@@ -2454,7 +2741,13 @@ bool JitEncodedStage::Run(span<const EncodedColRuntime> cols,
     pin_->RecordExecution(count);
     const EncStageRunDesc desc{cols.data(), literals, sel,      U64(count),
                                out_rows,    out_vals, out_nulls};
-    const uint64_t rc = CallJit(fn_, &desc);
+    uint64_t rc = UINT64_MAX;
+    if (has_active_mask_ || rf_count_ > 0U) {
+      const EncStageRunExtDesc ext_desc{desc, active_mask, rfs.data()};
+      rc = CallJit(fn_, &ext_desc);
+    } else {
+      rc = CallJit(fn_, &desc);
+    }
     if (rc == UINT64_MAX) return false;
     *out_count = static_cast<size_t>(rc);
     return true;
@@ -2464,6 +2757,7 @@ bool JitEncodedStage::Run(span<const EncodedColRuntime> cols,
   (void)sel;
   (void)out_rows;
   (void)out_vals;
+  (void)active_mask;
   return false;
 }
 
