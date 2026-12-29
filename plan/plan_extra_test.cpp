@@ -1662,7 +1662,7 @@ TEST(PlanExtraTest, DistinctPlanDoesNotYaoShrinkKeyNdv) {
   EXPECT_EQ(d1.GetStats().Column(0).NullCount(), 1U);
   EXPECT_EQ(d1.GetStats().Column(0).NonNullCount(), 100U);
   EXPECT_EQ(d1.GetStats().Column(0).Distinct(), 100U);
-  EXPECT_TRUE(d1.GetStats().Column(0).NormsExactUpper());
+  EXPECT_FALSE(d1.GetStats().Column(0).NormsExactUpper());
   EXPECT_FALSE(d1.GetStats().Column(0).IsNonDecreasing());
   EXPECT_DOUBLE_EQ(d1.GetStats().Column(0).DegreeLinfNorm(), 1.0);
   EXPECT_DOUBLE_EQ(d1.GetStats().Column(0).DegreeL2Norm(), 10.0);
@@ -1676,7 +1676,7 @@ TEST(PlanExtraTest, DistinctPlanDoesNotYaoShrinkKeyNdv) {
   EXPECT_EQ(d2.GetStats().Column(1).Distinct(),
             std::min<size_t>(50U, d2.GetStats().Rows()));
   EXPECT_EQ(d_on.GetStats().Column(0).Distinct(), 50U);
-  EXPECT_TRUE(d_on.GetStats().Column(0).NormsExactUpper());
+  EXPECT_FALSE(d_on.GetStats().Column(0).NormsExactUpper());
   EXPECT_LT(d_on.GetStats().Column(1).Distinct(), 50U);
   EXPECT_EQ(d_null.GetStats().Column(0).NonNullCount(), 0U);
   EXPECT_EQ(d_null.GetStats().Column(0).Distinct(), 0U);

@@ -159,6 +159,8 @@ TableStatistics EstimateDistinctPlanStats(const Plan& child,
       const size_t nn = out_rows > null_cnt ? out_rows - null_cnt : 0;
       const double linf = nn > 0 ? 1.0 : 0.0;
       const double l2 = std::sqrt(static_cast<double>(nn));
+      // nn is an estimated distinct count, so sqrt(nn) is an estimated L2
+      // norm, not a proven exact upper bound (matches GroupedStats).
       ColumnStats c = ColumnStats::FromRawParts(
           orig.Type(), nn, null_cnt, nn, {},
           UnitCounts(orig.LowestValues(), nn),
@@ -167,7 +169,7 @@ TableStatistics EstimateDistinctPlanStats(const Plan& child,
           UnitCounts(orig.MostCommonValues(), nn, orig.DistScale(),
                      /*filter_scaled=*/true),
           0.0, l2, linf, orig.AvgWidthBytes(), orig.CollationId(),
-          /*norms_exact_upper=*/true, /*is_measured=*/true,
+          /*norms_exact_upper=*/false, /*is_measured=*/true,
           /*is_non_decreasing=*/false, orig.BaseDomainNdv(), orig.HllPtr(),
           orig.HasTruncatedValues());
       if (orig.VectorStats().has_value()) {
