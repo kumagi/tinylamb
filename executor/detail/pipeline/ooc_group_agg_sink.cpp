@@ -19152,6 +19152,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     CompactAggInputView& v = compact_agg_views_[a];
     v.agg_type = agg->GetType();
     if (any_active_dispatch && dispatch_handled_agg[a] != 0) {
+      v.all_null = true;
       continue;
     }
     v.is_partial_bytes = LambAggregateTraits::IsPartialSumAvgInput(*agg);
@@ -22090,8 +22091,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const bool can_dense_one_pass =
         agg_batch_start == tile_start && (ng == 1 || ng == 2) &&
         compact_->dense_active && !use_varchar_keys && !group_limit_stop &&
-        multiplicities.empty() && width > 0 && !key_all_null[0] &&
-        key_ptrs[0] != nullptr && key_dbl_ptrs[0] == nullptr &&
+        multiplicities.empty() && width > 0 && !any_active_dispatch &&
+        !key_all_null[0] && key_ptrs[0] != nullptr &&
+        key_dbl_ptrs[0] == nullptr &&
         (!key_has_nulls[0] || key_null_bms[0].size() >= (phys_n + 63) / 64) &&
         (ng == 1 || (phys_n <= kDefaultVectorSize && !key_all_null[1] &&
                      key_ptrs[1] != nullptr && key_dbl_ptrs[1] == nullptr &&
@@ -22211,7 +22213,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           }
         }
         compact_gids_[idx] = gid;
-        RETURN_IF_FAIL(apply_scalar_one_row(idx, 1));
+        RETURN_IF_FAIL(apply_scalar_one_row(idx, 1, dispatch_skip_span));
         const size_t before_mem = mem_bytes_;
         const size_t before_sum_slots = charged_sum_slots_;
         const bool sum_synced = SyncCompactSumStorage();

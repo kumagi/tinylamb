@@ -14583,5 +14583,176 @@ TEST(PipelineP3aTest, S11TryFactorAffineSumGuardedNonNullParity) {
   EXPECT_EQ(got, ref);
 }
 
+TEST(PipelineP3aTest, S2P01DenseOnePassWithDispatchParity) {
+  const std::string db_name = "s2_p01_dense_dispatch_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  SqlEngine engine(*db);
+
+  auto exec_rows = [&](TransactionContext& tc,
+                       const std::string& sql) -> std::vector<Row> {
+    auto r = engine.Execute(tc, sql);
+    if (!r.HasValue()) {
+      ADD_FAILURE() << sql << ": " << engine.LastError();
+      return {};
+    }
+    return r.Value().Collect();
+  };
+
+  constexpr int kRows = 4608;
+  {
+    auto w = db->BeginContext();
+    (void)exec_rows(w,
+                    "CREATE TABLE s2p01 ("
+                    "g INT64, g2 INT64, d_day STRING, total INT64)");
+    constexpr std::array<const char*, 5> kDays = {"'Mon'", "'Tue'", "'Wed'",
+                                                  "'Thu'", "'Other'"};
+    for (int base = 0; base < kRows; base += 256) {
+      std::string sql = "INSERT INTO s2p01 VALUES ";
+      for (int i = 0; i < 256; ++i) {
+        if (i > 0) sql += ", ";
+        const int r = base + i;
+        const int g = (r < 2048) ? (r % 8) : (r % 16);
+        const int g2 = r % 3;
+        const char* day = (r % 131 == 0) ? "NULL" : kDays[r % 5];
+        const std::string total =
+            (r % 97 == 0) ? "NULL" : std::to_string(r % 100 + 1);
+        sql += "(" + std::to_string(g) + ", " + std::to_string(g2) + ", " +
+               day + ", " + total + ")";
+      }
+      (void)exec_rows(w, sql);
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "s2p01"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+
+  struct Acc {
+    int64_t cnt{0};
+    int64_t sum_total{0};
+    bool has_total{false};
+    int64_t sum_mon{0};
+    bool has_mon{false};
+    int64_t sum_tue{0};
+    bool has_tue{false};
+    int64_t cnt_wed{0};
+    int64_t cnt_thu{0};
+  };
+  std::map<std::pair<int64_t, int64_t>, Acc> exp1;
+  std::map<std::pair<int64_t, int64_t>, Acc> exp2;
+  for (int r = 0; r < kRows; ++r) {
+    const int64_t g = (r < 2048) ? (r % 8) : (r % 16);
+    const int64_t g2 = r % 3;
+    const int day = (r % 131 == 0) ? -1 : (r % 5);
+    const bool total_null = (r % 97 == 0);
+    const int64_t total = total_null ? 0 : (r % 100 + 1);
+    for (auto* a : {&exp1[{g, 0}], &exp2[{g, g2}]}) {
+      ++a->cnt;
+      if (!total_null) {
+        a->sum_total += total;
+        a->has_total = true;
+      }
+      if (day == 0) {
+        if (!total_null) {
+          a->sum_mon += total;
+          a->has_mon = true;
+        }
+      } else {
+        a->sum_mon += 0;
+        a->has_mon = true;
+      }
+      if (day == 1) {
+        if (!total_null) {
+          a->sum_tue += total;
+          a->has_tue = true;
+        }
+      } else {
+        a->sum_tue += 0;
+        a->has_tue = true;
+      }
+      if (day == 2) ++a->cnt_wed;
+      if (day == 3) ++a->cnt_thu;
+    }
+  }
+
+  auto check_query = [&](const std::string& sql, size_t ng,
+                         const std::map<std::pair<int64_t, int64_t>, Acc>& exp,
+                         const char* tag) {
+    std::vector<Row> jit_rows;
+    std::string explain;
+    {
+      const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+      auto ro = db->BeginReadOnlyContext();
+      jit_rows = exec_rows(ro, sql);
+      const auto ex = exec_rows(ro, "EXPLAIN ANALYZE " + sql);
+      for (const Row& r : ex) {
+        if (r.Count() > 0 && !r[0].IsNull()) {
+          explain += r[0].AsString();
+          explain += '\n';
+        }
+      }
+      ASSERT_SUCCESS(ro.Abort());
+    }
+    std::vector<Row> ast_rows;
+    {
+      const ScopedEnvVar ast("TINYLAMB_JIT_TIER", "ast");
+      auto ro = db->BeginReadOnlyContext();
+      ast_rows = exec_rows(ro, sql);
+      ASSERT_SUCCESS(ro.Abort());
+    }
+
+    EXPECT_NE(explain.find("cond_agg_batches="), std::string::npos)
+        << tag << ": " << explain;
+    ASSERT_EQ(jit_rows.size(), exp.size()) << tag;
+    ASSERT_EQ(ast_rows.size(), exp.size()) << tag;
+    int64_t total_cnt = 0;
+    size_t idx = 0;
+    for (const auto& [k, a] : exp) {
+      const Row& jr = jit_rows[idx];
+      const Row& ar = ast_rows[idx];
+      ++idx;
+      EXPECT_EQ(jr[0].AsInt64(), k.first) << tag;
+      if (ng == 2) EXPECT_EQ(jr[1].AsInt64(), k.second) << tag;
+      const size_t base = ng;
+      EXPECT_EQ(jr[base + 0].AsInt64(), a.cnt) << tag;
+      EXPECT_EQ(jr[base + 1].IsNull(), !a.has_total) << tag;
+      if (a.has_total) EXPECT_EQ(jr[base + 1].AsInt64(), a.sum_total) << tag;
+      EXPECT_EQ(jr[base + 2].IsNull(), !a.has_mon) << tag;
+      if (a.has_mon) EXPECT_EQ(jr[base + 2].AsInt64(), a.sum_mon) << tag;
+      EXPECT_EQ(jr[base + 3].IsNull(), !a.has_tue) << tag;
+      if (a.has_tue) EXPECT_EQ(jr[base + 3].AsInt64(), a.sum_tue) << tag;
+      EXPECT_EQ(jr[base + 4].AsInt64(), a.cnt_wed) << tag;
+      EXPECT_EQ(jr[base + 5].AsInt64(), a.cnt_thu) << tag;
+      ASSERT_EQ(jr.Count(), ar.Count()) << tag;
+      for (size_t c = 0; c < jr.Count(); ++c) {
+        EXPECT_EQ(jr[c], ar[c]) << tag << " col=" << c;
+      }
+      total_cnt += jr[base + 0].AsInt64();
+    }
+    EXPECT_EQ(total_cnt, kRows) << tag;
+  };
+
+  check_query(
+      "SELECT g, COUNT(*), SUM(total), "
+      "SUM(CASE WHEN d_day = 'Mon' THEN total ELSE 0 END), "
+      "SUM(CASE WHEN d_day = 'Tue' THEN total ELSE 0 END), "
+      "COUNT(CASE WHEN d_day = 'Wed' THEN 1 END), "
+      "COUNT(CASE WHEN d_day = 'Thu' THEN 1 END) "
+      "FROM s2p01 GROUP BY g ORDER BY g",
+      1, exp1, "ng=1");
+  check_query(
+      "SELECT g, g2, COUNT(*), SUM(total), "
+      "SUM(CASE WHEN d_day = 'Mon' THEN total ELSE 0 END), "
+      "SUM(CASE WHEN d_day = 'Tue' THEN total ELSE 0 END), "
+      "COUNT(CASE WHEN d_day = 'Wed' THEN 1 END), "
+      "COUNT(CASE WHEN d_day = 'Thu' THEN 1 END) "
+      "FROM s2p01 GROUP BY g, g2 ORDER BY g, g2",
+      2, exp2, "ng=2");
+}
+
 }  // namespace
 }  // namespace tinylamb
