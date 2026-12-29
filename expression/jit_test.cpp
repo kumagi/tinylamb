@@ -25319,7 +25319,7 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   }
 }
 
-TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
+TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using K = JitHtProbeStage::Kernel;
   using M = JitHtProbeStage::CompositeMode;
@@ -25336,14 +25336,23 @@ TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
     const auto pre_irs =
         dump.ReadMatching("tinylamb_ht_probe_u128-", ".pre.ll");
     ASSERT_FALSE(pre_irs.empty());
-    EXPECT_NE(pre_irs.back().find("l26_amac"), std::string::npos);
-    EXPECT_NE(pre_irs.back().find("l26_serial"), std::string::npos);
+    EXPECT_EQ(pre_irs.back().find("l26_amac"), std::string::npos);
 
     const auto irs = dump.ReadMatching("tinylamb_ht_probe_u128-", ".ll");
     ASSERT_FALSE(irs.empty());
     const std::string& ir = irs.back();
-    EXPECT_NE(ir.find("!\"tinylamb.l25.amac\""), std::string::npos);
-    EXPECT_NE(ir.find("@llvm.prefetch"), std::string::npos);
+    EXPECT_EQ(ir.find("!\"tinylamb.l25.amac\""), std::string::npos);
+    EXPECT_NE(ir.find("u128.h"), std::string::npos);
+    EXPECT_NE(ir.find("u128.hd"), std::string::npos);
+    EXPECT_NE(ir.find("u128.r"), std::string::npos);
+    size_t pf_calls = 0;
+    size_t pos = 0;
+    while ((pos = ir.find("call void @llvm.prefetch", pos)) !=
+           std::string::npos) {
+      ++pf_calls;
+      pos += 24;
+    }
+    EXPECT_GE(pf_calls, 3U);  // heads + salt + build_ptrs prefetches.
     EXPECT_NE(ir.find("!alias.scope"), std::string::npos);
     EXPECT_NE(ir.find("!noalias"), std::string::npos);
     EXPECT_EQ(ir.find(" = alloca "), std::string::npos);
@@ -25399,45 +25408,53 @@ TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
         for (const M mode : {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti,
                              M::kProbeOuter}) {
           const bool pair = mode == M::kInner || mode == M::kProbeOuter;
-          std::vector<uint32_t> jp(count), jb(count), jcp(count), jcn(count),
-              rp(count), rb(count), rcp(count), rcn(count);
-          size_t jcc = 0, rcc = 0;
-          const size_t jn = ku.ProbeTupleU128(
-              mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
-              null0.data(), pk1.data(), null1.data(),
-              use_sel ? sel.data() : nullptr, 0, count, jp.data(),
-              pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
-              pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
-          const size_t rn = ref.ProbeTupleU128(
-              mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
-              null0.data(), pk1.data(), null1.data(),
-              use_sel ? sel.data() : nullptr, 0, count, rp.data(),
-              pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
-              pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
-          ASSERT_EQ(jn, rn)
-              << tier << " " << label << " count=" << count
-              << " sel=" << use_sel << " mode=" << static_cast<int>(mode);
-          EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
-                    std::vector(rp.begin(), rp.begin() + rn))
-              << tier << " " << label;
-          if (pair) {
-            EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
-                      std::vector(rb.begin(), rb.begin() + rn))
+          const auto cont_opts = pair ? std::initializer_list<bool>{true, false}
+                                      : std::initializer_list<bool>{false};
+          for (const bool with_cont : cont_opts) {
+            std::vector<uint32_t> jp(count), jb(count), jcp(count), jcn(count),
+                rp(count), rb(count), rcp(count), rcn(count);
+            size_t jcc = 0, rcc = 0;
+            const size_t jn = ku.ProbeTupleU128(
+                mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
+                null0.data(), pk1.data(), null1.data(),
+                use_sel ? sel.data() : nullptr, 0, count, jp.data(),
+                pair ? jb.data() : nullptr, with_cont ? jcp.data() : nullptr,
+                with_cont ? jcn.data() : nullptr, with_cont ? &jcc : nullptr);
+            const size_t rn = ref.ProbeTupleU128(
+                mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
+                null0.data(), pk1.data(), null1.data(),
+                use_sel ? sel.data() : nullptr, 0, count, rp.data(),
+                pair ? rb.data() : nullptr, with_cont ? rcp.data() : nullptr,
+                with_cont ? rcn.data() : nullptr, with_cont ? &rcc : nullptr);
+            ASSERT_EQ(jn, rn)
+                << tier << " " << label << " count=" << count
+                << " sel=" << use_sel << " mode=" << static_cast<int>(mode)
+                << " cont=" << with_cont;
+            EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
+                      std::vector(rp.begin(), rp.begin() + rn))
                 << tier << " " << label;
-            ASSERT_EQ(jcc, rcc) << tier << " " << label;
-            EXPECT_EQ(std::vector(jcp.begin(), jcp.begin() + jcc),
-                      std::vector(rcp.begin(), rcp.begin() + rcc))
-                << tier << " " << label;
-            EXPECT_EQ(std::vector(jcn.begin(), jcn.begin() + jcc),
-                      std::vector(rcn.begin(), rcn.begin() + rcc))
-                << tier << " " << label;
+            if (pair) {
+              EXPECT_EQ(std::vector(jb.begin(), jb.begin() + jn),
+                        std::vector(rb.begin(), rb.begin() + rn))
+                  << tier << " " << label;
+              if (with_cont) {
+                ASSERT_EQ(jcc, rcc) << tier << " " << label;
+                EXPECT_EQ(std::vector(jcp.begin(), jcp.begin() + jcc),
+                          std::vector(rcp.begin(), rcp.begin() + rcc))
+                    << tier << " " << label;
+                EXPECT_EQ(std::vector(jcn.begin(), jcn.begin() + jcc),
+                          std::vector(rcn.begin(), rcn.begin() + rcc))
+                    << tier << " " << label;
+              }
+            }
           }
         }
       }
     }
   };
 
-  constexpr size_t kLargeMask = 262143;  // 262144 * 16 = 4 MiB > L3 (AMAC).
+  constexpr size_t kLargeMask =
+      262143;  // 262144 buckets (>= kPrefetchMinMask).
   std::vector<uint32_t> heads(kLargeMask + 1, kNil);
 
   for (const char* tier : {"A", "B", "D"}) {
@@ -25448,13 +25465,13 @@ TEST(JitTest, TupleU128L25L26L8aAmacSerialCollisionsAndParity) {
     ASSERT_TRUE(ku && ref) << tier;
 
     // Empty HT with null entry pointers (must never dereference or prefetch
-    // salt/bptrs on either l26_serial or l26_amac paths).
+    // salt/bptrs on either small or large masks).
     std::fill(heads.begin(), heads.begin() + 64, kNil);
     run_and_check(tier, *ku, *ref, heads.data(), nullptr, nullptr, nullptr, 63,
-                  "empty_serial", {0, 1, 15, 64, 513});
+                  "empty_small", {0, 1, 15, 64, 513});
     std::fill(heads.begin(), heads.begin() + kLargeMask + 1, kNil);
     run_and_check(tier, *ku, *ref, heads.data(), nullptr, nullptr, nullptr,
-                  kLargeMask, "empty_amac", {0, 1, 15, 64, 513});
+                  kLargeMask, "empty_large", {0, 1, 15, 64, 513});
 
     for (const size_t mask :
          {size_t{63}, size_t{4095}, size_t{131071}, kLargeMask}) {

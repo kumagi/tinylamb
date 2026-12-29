@@ -24,8 +24,16 @@ constexpr size_t kFlatPairsAmacScratchBytes = 2048U;
 static_assert(kFlatPairsAmacScratchBytes % 64U == 0U);
 constexpr size_t kFlatPairsMbufWords =
     kProbeMicroBufRows + (kFlatPairsAmacScratchBytes / sizeof(uint64_t));
-constexpr size_t kTupleU128AmacScratchBytes = 2048U;
-static_assert(kTupleU128AmacScratchBytes % 64U == 0U);
+constexpr size_t kTupleU128MbufHOff = 0U;
+constexpr size_t kTupleU128MbufPrOff =
+    kTupleU128MbufHOff + kProbeMicroBufRows * sizeof(uint64_t);
+constexpr size_t kTupleU128MbufH32Off =
+    kTupleU128MbufPrOff + kProbeMicroBufRows * sizeof(uint32_t);
+constexpr size_t kTupleU128TotalScratchBytes =
+    kTupleU128MbufH32Off + kProbeMicroBufRows * sizeof(uint32_t);
+static_assert(kTupleU128TotalScratchBytes % 64U == 0U);
+constexpr size_t kTupleU128TotalScratchWords =
+    kTupleU128TotalScratchBytes / sizeof(uint64_t);
 constexpr size_t kStarDirectStateBytes = kProbeMicroBufRows;
 constexpr size_t kStarDirectMbufWords =
     kProbeMicroBufRows + (kStarDirectStateBytes / sizeof(uint64_t));
@@ -1153,7 +1161,8 @@ std::optional<LambSsaProgram> BuildHtInsertBuildSsa(const StageProgram& stage,
 
 // Builds salted open-chaining composite probe kernels (`kTupleU128`,
 // `kTupleMultiInt64`, `kTupleComposite`) via `LambSsaProgram`:
-//   - A5-1 2-stage AMAC prefetch on `kTupleU128` (`mask >= kPrefetchMinMask`)
+//   - 3-phase L1 micro-buffer MLP prefetch (`heads`, `salt`, `build_ptrs`) on
+//     `kTupleU128` (`mask >= kPrefetchMinMask`, zero allocas)
 //   - A5-2 compile-time unrolled 2-key / 3-key register paths on
 //   `kTupleMultiInt64`
 //   - Automatic `!alias.scope` / `!noalias` on every load and store.
@@ -1238,46 +1247,6 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
   };
 
   // Mode-aware emit shared across all 3 composite probe kernels.
-  auto emit_mode_out_cc =
-      [&](SsaValueId r, SsaValueId match32, SsaValueId is_null,
-          SsaValueId out_n,
-          SsaValueId cc_in) -> std::pair<SsaValueId, SsaValueId> {
-    const SsaValueId found = b.ICmp(SsaCmpPred::kNe, match32, c_nil32);
-    const SsaValueId mode_v = ld_u64(offsetof(CDesc, mode));
-    const SsaValueId mask_bits = b.Select(
-        found, b.ConstI64(0b10011LL),
-        b.Select(is_null, b.ConstI64(0b10100LL), b.ConstI64(0b11100LL)));
-    const SsaValueId keep = b.Trunc(
-        b.LShr(mask_bits, b.And(mode_v, b.ConstI64(7))), SsaType::Bool());
-    auto ih_w =
-        b.BeginIf("htc.ew", keep, std::array{SsaType::I64(), SsaType::I64()});
-    const SsaValueId r32 = b.Trunc(r, SsaType::U32());
-    b.StoreAt(ld_ptr(offsetof(CDesc, out_probe), a_op), out_n, r32, 4);
-    const SsaValueId is_pair = emit_mode_bit(mode_v, 0b10001LL);
-    auto ih_b = b.BeginIf("htc.eb", is_pair, std::array{SsaType::I64()});
-    b.StoreAt(ld_ptr(offsetof(CDesc, out_build), a_ob), out_n, match32, 4);
-    auto ih_c = b.BeginIf("htc.ec", found, std::array{SsaType::I64()});
-    const SsaValueId ocp = ld_ptr(offsetof(CDesc, out_cont_probe), a_ocp);
-    const SsaValueId cnext =
-        b.LoadAt(ld_ptr(offsetof(CDesc, next), a_next),
-                 b.ZExt(match32, SsaType::I64()), SsaType::U32(), 4);
-    auto ih_cw = b.BeginIf(
-        "htc.ecw",
-        b.And(b.IsNotNullPtr(ocp), b.ICmp(SsaCmpPred::kNe, cnext, c_nil32)),
-        std::array{SsaType::I64()}, SsaBranchHint::kUnlikely);
-    b.StoreAt(ocp, cc_in, r32, 4);
-    b.StoreAt(ld_ptr(offsetof(CDesc, out_cont_next), a_ocn), cc_in, cnext, 4);
-    b.BeginElse(ih_cw, std::array{b.Add(cc_in, c_one, SsaCheckMode::kNuw)});
-    const SsaValueId cc_cw = b.EndIf(ih_cw, std::array{cc_in})[0];
-    b.BeginElse(ih_c, std::array{cc_cw});
-    const SsaValueId cc_c = b.EndIf(ih_c, std::array{cc_in})[0];
-    b.BeginElse(ih_b, std::array{cc_c});
-    const SsaValueId cc_b = b.EndIf(ih_b, std::array{cc_in})[0];
-    const SsaValueId next_n = b.Add(out_n, c_one, SsaCheckMode::kNuw);
-    b.BeginElse(ih_w, std::array{next_n, cc_b});
-    const auto out = b.EndIf(ih_w, std::array{out_n, cc_in});
-    return {out[0], out[1]};
-  };
   auto emit_mode_out = [&](SsaValueId r, SsaValueId match32, SsaValueId is_null,
                            SsaValueId out_n) -> SsaValueId {
     const SsaValueId found = b.ICmp(SsaCmpPred::kNe, match32, c_nil32);
@@ -1295,19 +1264,19 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
     b.StoreAt(ld_ptr(offsetof(CDesc, out_build), a_ob), out_n, match32, 4);
     auto ih_c = b.BeginIf("htc.ec", found);
     const SsaValueId ocp = ld_ptr(offsetof(CDesc, out_cont_probe), a_ocp);
+    auto ih_ocp = b.BeginIf("htc.eco", b.IsNotNullPtr(ocp));
     const SsaValueId cnext =
         b.LoadAt(ld_ptr(offsetof(CDesc, next), a_next),
                  b.ZExt(match32, SsaType::I64()), SsaType::U32(), 4);
-    auto ih_cw = b.BeginIf(
-        "htc.ecw",
-        b.And(b.IsNotNullPtr(ocp), b.ICmp(SsaCmpPred::kNe, cnext, c_nil32)), {},
-        SsaBranchHint::kUnlikely);
+    auto ih_cw = b.BeginIf("htc.ecw", b.ICmp(SsaCmpPred::kNe, cnext, c_nil32),
+                           {}, SsaBranchHint::kUnlikely);
     const SsaValueId occ = ld_ptr(offsetof(CDesc, out_cont_count), a_occ);
     const SsaValueId cc = b.Load(occ, SsaType::I64(), 8);
     b.Store(occ, b.Add(cc, c_one, SsaCheckMode::kNuw), 8);
     b.StoreAt(ocp, cc, r32, 4);
     b.StoreAt(ld_ptr(offsetof(CDesc, out_cont_next), a_ocn), cc, cnext, 4);
     b.EndIf(ih_cw);
+    b.EndIf(ih_ocp);
     b.EndIf(ih_c);
     b.EndIf(ih_b);
     const SsaValueId next_n = b.Add(out_n, c_one, SsaCheckMode::kNuw);
@@ -1316,67 +1285,110 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
   };
 
   if (is_u128) {
-    // Declarative L25/L26 `kLoopWhile` AMAC probe with caller-supplied L8a
-    // scratch (`deref_bytes = 0` kept to prevent LICM hoisting from stripping
-    // alias metadata and spilling %rsp). `out_cont_count` is carried in a
-    // register across the loop so `a_occ` stays out of the loop body.
-    const SsaValueId ht_bytes =
-        b.Shl(b.Add(ld_u64(offsetof(CDesc, mask)), c_one), b.ConstI64(4));
-    const SsaValueId amac_scr =
+    // Three-phase L1 micro-buffer probe (A3-3 / L7 MLP pipelining) with
+    // caller-supplied 4 KiB L1 scratch (zero allocas, zero ring overhead):
+    //   - Pass A (`u128.h`): map sel, check nulls, hash (k0, k1) into L1
+    //     `mbuf_h`/`mbuf_pr`, and prefetch `heads[bucket]` when `mask >=
+    //     kPrefetchMinMask`.
+    //   - Pass B (`u128.hd`): load `heads[bucket]` into `mbuf_h32` and
+    //     prefetch `salt[h32]` + `build_ptrs[h32]` for non-empty buckets.
+    //   - Pass C (`u128.r`): walk salted chains (loading keys from L1 on salt
+    //     match and `next[cur]` only on miss / `ocp != nullptr`) and emit.
+    const SsaValueId scr =
         ld_ptr(offsetof(HtTupleU128Desc, amac_scratch), a_scr);
-    const SsaValueId occ0 = ld_ptr(offsetof(CDesc, out_cont_count), a_occ);
-    auto ih_cc0 =
-        b.BeginIf("htc.cc0", b.IsNotNullPtr(occ0), std::array{SsaType::I64()});
-    b.BeginElse(ih_cc0, std::array{b.Load(occ0, SsaType::I64(), 8)});
-    const SsaValueId cc_init = b.EndIf(ih_cc0, std::array{c_zero})[0];
+    const SsaValueId mbuf_h = b.Gep(scr, b.ConstI64(kTupleU128MbufHOff), 1);
+    const SsaValueId mbuf_pr = b.Gep(scr, b.ConstI64(kTupleU128MbufPrOff), 1);
+    const SsaValueId mbuf_h32 = b.Gep(scr, b.ConstI64(kTupleU128MbufH32Off), 1);
+    const SsaValueId tile_len = b.Sub(end, begin);
+    const SsaValueId do_pf =
+        b.ICmp(SsaCmpPred::kUGe, ld_u64(offsetof(CDesc, mask)),
+               b.ConstI64(JitHtProbeStage::kPrefetchMinMask));
 
-    auto rl = b.BeginLoop(SsaRegionKind::kLoopVec, "u128.r", begin, end,
-                          std::array{c_zero, cc_init}, 1, 0, 0, true, true);
-    const SsaValueId r = rl.iv;
-    const auto [pr, is_nr] = map_row(r);
-    auto ih_n0 = b.BeginIf("htc.n0", is_nr, std::array{SsaType::Bool()});
-    b.BeginElse(ih_n0, std::array{b.ConstBool(true)});
-    const auto n0 = b.EndIf(
-        ih_n0,
-        std::array{b.LoadBit(ld_ptr(offsetof(HtTupleU128Desc, null0), a_in), pr,
-                             1, true)});
-    auto ih_n1 = b.BeginIf("htc.n1", n0[0], std::array{SsaType::Bool()});
-    b.BeginElse(ih_n1, std::array{b.ConstBool(true)});
-    const auto is_null = b.EndIf(
-        ih_n1,
-        std::array{b.LoadBit(ld_ptr(offsetof(HtTupleU128Desc, null1), a_in), pr,
-                             1, true)});
+    // Pass A: map + null check + hash + `heads` prefetch into L1 micro-buffer.
+    auto hl = b.BeginLoop(SsaRegionKind::kLoopVec, "u128.h", c_zero, tile_len,
+                          {}, 1, 0, 0, true, true);
+    const SsaValueId hidx = hl.iv;
+    const SsaValueId hr = b.Add(ld_u64(offsetof(CDesc, begin)), hidx);
+    const auto [hpr, his_nr] = map_row(hr);
+    auto ih_hn0 = b.BeginIf("u128.n0", his_nr, std::array{SsaType::Bool()});
+    b.BeginElse(ih_hn0, std::array{b.ConstBool(true)});
+    const auto hn0 = b.EndIf(
+        ih_hn0,
+        std::array{b.LoadBit(ld_ptr(offsetof(HtTupleU128Desc, null0), a_in),
+                             hpr, 1, true)});
+    auto ih_hn1 = b.BeginIf("u128.n1", hn0[0], std::array{SsaType::Bool()});
+    b.BeginElse(ih_hn1, std::array{b.ConstBool(true)});
+    const auto his_null = b.EndIf(
+        ih_hn1,
+        std::array{b.LoadBit(ld_ptr(offsetof(HtTupleU128Desc, null1), a_in),
+                             hpr, 1, true)});
+    auto ih_hh = b.BeginIf("u128.hh", his_null[0],
+                           std::array{SsaType::U32(), SsaType::I64()},
+                           SsaBranchHint::kUnlikely);
+    b.BeginElse(ih_hh, std::array{c_nil32, c_zero});
+    const SsaValueId hk0 = b.LoadAt(
+        ld_ptr(offsetof(HtTupleU128Desc, col0), a_in), hpr, SsaType::I64(), 8);
+    const SsaValueId hk1 = b.LoadAt(
+        ld_ptr(offsetof(HtTupleU128Desc, col1), a_in), hpr, SsaType::I64(), 8);
+    const SsaValueId hh = b.HashCombine64(b.HashInt64(hk0), b.HashInt64(hk1));
+    auto ih_hpf = b.BeginIf("u128.hpf", do_pf);
+    const SsaValueId hbucket = b.And(hh, ld_u64(offsetof(CDesc, mask)));
+    b.Prefetch(b.Gep(ld_ptr(offsetof(CDesc, heads), a_heads), hbucket, 4),
+               false, 1);
+    b.EndIf(ih_hpf);
+    const auto hres =
+        b.EndIf(ih_hh, std::array{b.Trunc(hpr, SsaType::U32()), hh});
+    b.StoreAt(mbuf_pr, hidx, hres[0], 4);
+    b.StoreAt(mbuf_h, hidx, hres[1], 8);
+    (void)b.EndLoop(hl, {});
 
-    auto ih_hdr = b.BeginIf("u128.hdr", is_null[0],
-                            std::array{SsaType::U32(), SsaType::I64(),
-                                       SsaType::I64(), SsaType::U16()},
-                            SsaBranchHint::kUnlikely);
-    b.BeginElse(ih_hdr, std::array{c_nil32, c_zero, c_zero,
-                                   b.ConstI(SsaType::U16(), 0)});
-    const SsaValueId k0_v = b.LoadAt(
-        ld_ptr(offsetof(HtTupleU128Desc, col0), a_in), pr, SsaType::I64(), 8);
-    const SsaValueId k1_v = b.LoadAt(
-        ld_ptr(offsetof(HtTupleU128Desc, col1), a_in), pr, SsaType::I64(), 8);
-    const SsaValueId h_val =
-        b.HashCombine64(b.HashInt64(k0_v), b.HashInt64(k1_v));
-    const SsaValueId bucket = b.And(h_val, ld_u64(offsetof(CDesc, mask)));
+    // Pass B: resolve `heads[bucket]` and prefetch `salt[h32]` + `bptrs[h32]`.
+    auto dl = b.BeginLoop(SsaRegionKind::kLoopVec, "u128.hd", c_zero, tile_len,
+                          {}, 1, 0, 0, true, true);
+    const SsaValueId didx = dl.iv;
+    const SsaValueId dpr32 = b.LoadAt(mbuf_pr, didx, SsaType::U32(), 4);
+    auto ih_hd =
+        b.BeginIf("u128.hdg", b.ICmp(SsaCmpPred::kEq, dpr32, c_nil32),
+                  std::array{SsaType::U32()}, SsaBranchHint::kUnlikely);
+    b.BeginElse(ih_hd, std::array{c_nil32});
+    const SsaValueId dh = b.LoadAt(mbuf_h, didx, SsaType::I64(), 8);
+    const SsaValueId dbucket = b.And(dh, ld_u64(offsetof(CDesc, mask)));
+    const SsaValueId dh32 = b.LoadAt(ld_ptr(offsetof(CDesc, heads), a_heads),
+                                     dbucket, SsaType::U32(), 4);
+    auto ih_epf = b.BeginIf(
+        "u128.epf", b.And(do_pf, b.ICmp(SsaCmpPred::kNe, dh32, c_nil32)));
+    const SsaValueId dh64 = b.ZExt(dh32, SsaType::I64());
+    b.Prefetch(b.Gep(ld_ptr(offsetof(CDesc, salt), a_salt), dh64, 2), false, 1);
+    b.Prefetch(b.Gep(ld_ptr(offsetof(CDesc, build_ptrs), a_bptrs), dh64,
+                     sizeof(void*)),
+               false, 1);
+    b.EndIf(ih_epf);
+    const auto dres = b.EndIf(ih_hd, std::array{dh32});
+    b.StoreAt(mbuf_h32, didx, dres[0], 4);
+    (void)b.EndLoop(dl, {});
+
+    // Pass C: walk salted chains and emit (zero hash regs live).
+    auto rl = b.BeginLoop(SsaRegionKind::kLoopVec, "u128.r", c_zero, tile_len,
+                          std::array{c_zero}, 1, 0, 0, true, true);
+    const SsaValueId idx = rl.iv;
+    const SsaValueId pr32 = b.LoadAt(mbuf_pr, idx, SsaType::U32(), 4);
+    const SsaValueId h32 = b.LoadAt(mbuf_h32, idx, SsaType::U32(), 4);
+    const SsaValueId is_null = b.ICmp(SsaCmpPred::kEq, pr32, c_nil32);
+    auto ih_pr = b.BeginIf("u128.pr", b.ICmp(SsaCmpPred::kEq, h32, c_nil32),
+                           std::array{SsaType::U32()});
+    b.BeginElse(ih_pr, std::array{c_nil32});
+    const SsaValueId h_val = b.LoadAt(mbuf_h, idx, SsaType::I64(), 8);
     const SsaValueId ws_v = b.Trunc(
         b.LShr(h_val, b.ConstI64(HashSpec::kSaltShift)), SsaType::U16());
-    const SsaValueId h32 = b.LoadAt(ld_ptr(offsetof(CDesc, heads), a_heads),
-                                    bucket, SsaType::U32(), 4);
-    const auto hdr = b.EndIf(ih_hdr, std::array{h32, k0_v, k1_v, ws_v});
-    const SsaValueId salt_ptr = ld_ptr(offsetof(CDesc, salt), a_salt);
-
-    auto wl = b.BeginWhile("htc.ch", std::array{hdr[0]});
+    const SsaValueId pr = b.ZExt(pr32, SsaType::I64());
+    auto wl = b.BeginWhile("htc.ch", std::array{h32, c_nil32});
     const SsaValueId cur32 = wl.carried[0];
-    const SsaValueId is_nil = b.ICmp(SsaCmpPred::kEq, cur32, c_nil32);
-    auto ih_nn = b.BeginIf("htc.nn", is_nil,
-                           std::array{SsaType::Bool(), SsaType::U32()});
-    b.BeginElse(ih_nn, std::array{b.ConstBool(true), c_nil32});
+    b.BreakIf(b.ICmp(SsaCmpPred::kEq, cur32, c_nil32),
+              std::array{cur32, c_nil32});
     const SsaValueId cur64 = b.ZExt(cur32, SsaType::I64());
-    const SsaValueId esalt = b.LoadAt(salt_ptr, cur64, SsaType::U16(), 2);
-    auto ih_eq = b.BeginIf("htc.eq", b.ICmp(SsaCmpPred::kEq, esalt, hdr[3]),
-                           std::array{SsaType::Bool()});
+    const SsaValueId esalt = b.LoadAt(ld_ptr(offsetof(CDesc, salt), a_salt),
+                                      cur64, SsaType::U16(), 2);
+    auto ih_eq = b.BeginIf("htc.eq", b.ICmp(SsaCmpPred::kEq, esalt, ws_v));
     const SsaValueId bptr =
         b.LoadAt(ld_ptr(offsetof(CDesc, build_ptrs), a_bptrs), cur64,
                  SsaType::Ptr(a_tuple), 8);
@@ -1384,31 +1396,24 @@ std::optional<LambSsaProgram> BuildHtProbeCompositeSsa(
         load_unaligned_u64(bptr, ld_u64(offsetof(HtTupleU128Desc, off0)));
     const SsaValueId b1 =
         load_unaligned_u64(bptr, ld_u64(offsetof(HtTupleU128Desc, off1)));
-    const SsaValueId eq = b.ICmp(
-        SsaCmpPred::kEq, b.Or(b.Xor(hdr[1], b0), b.Xor(hdr[2], b1)), c_zero);
-    b.BeginElse(ih_eq, std::array{eq});
-    const auto hit = b.EndIf(ih_eq, std::array{b.ConstBool(false)});
+    const SsaValueId k0_v = b.LoadAt(
+        ld_ptr(offsetof(HtTupleU128Desc, col0), a_in), pr, SsaType::I64(), 8);
+    const SsaValueId k1_v = b.LoadAt(
+        ld_ptr(offsetof(HtTupleU128Desc, col1), a_in), pr, SsaType::I64(), 8);
+    const SsaValueId eq =
+        b.ICmp(SsaCmpPred::kEq, b.Or(b.Xor(k0_v, b0), b.Xor(k1_v, b1)), c_zero);
+    b.BreakIf(eq, std::array{cur32, cur32});
+    b.EndIf(ih_eq);
+    // Load `next[cur]` only on miss, never on empty buckets or matches.
     const SsaValueId nxt32 = b.LoadAt(ld_ptr(offsetof(CDesc, next), a_next),
                                       cur64, SsaType::U32(), 4);
-    const auto step = b.EndIf(ih_nn, std::array{hit[0], nxt32});
-    b.BreakIf(step[0], std::array{cur32});
-    const auto chain_m = b.EndLoop(wl, std::array{step[1]});
+    const auto chain_m = b.EndLoop(wl, std::array{nxt32, c_nil32});
+    const auto match32 = b.EndIf(ih_pr, std::array{chain_m[1]});
 
-    const auto [nn, ncc] = emit_mode_out_cc(r, chain_m[0], is_null[0],
-                                            rl.carried[0], rl.carried[1]);
-    const auto r_out = b.EndLoop(rl, std::array{nn, ncc});
-    auto& rl_reg = b.Program().regions[rl.region];
-    rl_reg.working_set_bytes_val = ht_bytes;
-    rl_reg.l3_per_core_bytes = kDefaultL3PerCoreBytes;
-    rl_reg.amac_scratch_base = amac_scr;
-    rl_reg.amac_scratch_capacity =
-        static_cast<uint32_t>(kTupleU128AmacScratchBytes);
-    rl_reg.amac_scratch_alias = a_scr;
-
-    const SsaValueId occ1 = ld_ptr(offsetof(CDesc, out_cont_count), a_occ);
-    auto ih_cc1 = b.BeginIf("htc.cc1", b.IsNotNullPtr(occ1));
-    b.Store(occ1, r_out[1], 8);
-    b.EndIf(ih_cc1);
+    const SsaValueId nn =
+        emit_mode_out(b.Add(ld_u64(offsetof(CDesc, begin)), idx), match32[0],
+                      is_null, rl.carried[0]);
+    const auto r_out = b.EndLoop(rl, std::array{nn});
     b.Return(r_out[0]);
     return std::move(b).Finish();
   }
@@ -2334,8 +2339,7 @@ CompiledModPtr EmitHtProbeKernelModule(uint8_t kernel, JitCompileTier tier) {
   // rsp).
   LambSsaOptOptions opt;
   opt.target_vec_lanes_64 = simd_w;
-  opt.enable_micro_buffer = (k == JitHtProbeStage::Kernel::kFlatPairs ||
-                             k == JitHtProbeStage::Kernel::kTupleU128);
+  opt.enable_micro_buffer = (k == JitHtProbeStage::Kernel::kFlatPairs);
   opt.allow_stack_scratch = false;
   return CompileLambSsaProgram(*prog, tier, spec.sym, opt);
 }
@@ -3038,13 +3042,25 @@ size_t JitHtProbeStage::ProbeTupleU128(
       mode, heads, next, salt, build_ptrs, mask, sel, begin, count, out_probe,
       out_build, out_cont_probe, out_cont_next, &ccnt);
 #ifdef TINYLAMB_HAS_LLVM
-  size_t n = 0;
-  alignas(64) array<uint8_t, kTupleU128AmacScratchBytes> amac_scratch;
-  if (TryRunProbeDesc(fn_, kernel_ == Kernel::kTupleU128, pin_, count,
-                      HtTupleU128Desc{c, off0, off1, col0, null0, col1, null1,
-                                      amac_scratch.data()},
-                      &n, &ccnt, out_cont_count)) {
-    return n;
+  if (fn_ != nullptr && kernel_ == Kernel::kTupleU128) {
+    pin_->RecordExecution(count);
+    alignas(64) array<uint64_t, kTupleU128TotalScratchWords> scratch;
+    auto* f = reinterpret_cast<DescRetFn>(fn_);
+    size_t total_n = 0;
+    for (size_t off = 0; off < count; off += kProbeMicroBufRows) {
+      const size_t chunk = std::min(kProbeMicroBufRows, count - off);
+      HtTupleCommonDesc tile_c = c;
+      tile_c.begin = begin + off;
+      tile_c.end = begin + off + chunk;
+      if (tile_c.out_probe != nullptr) tile_c.out_probe += total_n;
+      if (tile_c.out_build != nullptr) tile_c.out_build += total_n;
+      const HtTupleU128Desc desc{
+          tile_c, off0, off1,  col0,
+          null0,  col1, null1, reinterpret_cast<uint8_t*>(scratch.data())};
+      total_n += static_cast<size_t>(CallJit(f, &desc));
+    }
+    SetOpt(out_cont_count, static_cast<size_t>(ccnt));
+    return total_n;
   }
 #endif
   uint64_t k0 = 0, k1 = 0;
