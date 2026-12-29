@@ -8494,4 +8494,74 @@ TEST_F(DatabaseExtraTest, CompositeIndexPrefixNdvHydratedOnReload) {
   EXPECT_TRUE(idx_mm->key_cols.empty());
 }
 
+TEST_F(DatabaseExtraTest, CompositeIndexLeadingAllNullHydratedOnReload) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "stats_pfx_null_lead_" + RandomString();
+  const Schema sc(
+      "t_null_lead",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  auto find_idx = [](const TableStatistics& st,
+                     std::string_view name) -> const IndexStats* {
+    if (st.Indexes() == nullptr) {
+      return nullptr;
+    }
+    for (const IndexStats& is : *st.Indexes()) {
+      if (is.index_name == name) {
+        return &is;
+      }
+    }
+    return nullptr;
+  };
+  std::vector<uint64_t> before_prefix_ndv;
+  double before_ndv = 0.0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    db->SetAutoAnalyzeEnabled(false);
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "t_null_lead",
+        IndexSchema("idx_ab", {1, 2}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "t_null_lead"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(), Value(i % 37)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "t_null_lead"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ctx, "t_null_lead"));
+    const IndexStats* idx_ab = find_idx(st, "idx_ab");
+    ASSERT_NE(idx_ab, nullptr);
+    ASSERT_EQ(idx_ab->prefix_ndv.size(), 2U);
+    EXPECT_EQ(idx_ab->prefix_ndv[0], 0U);
+    EXPECT_GT(idx_ab->prefix_ndv[1], 0U);
+    EXPECT_EQ(idx_ab->key_cols, (std::vector<uint16_t>{1U, 2U}));
+    before_prefix_ndv = idx_ab->prefix_ndv;
+    before_ndv = st.EstimateDistinctRows({1, 2});
+    EXPECT_DOUBLE_EQ(before_ndv, static_cast<double>(before_prefix_ndv[1]));
+    ASSERT_SUCCESS(ctx.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  const UnwindGuard cleanup([&] { reopened->DeleteAll(); });
+  reopened->SetAutoAnalyzeEnabled(false);
+  TransactionContext ro = reopened->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, reloaded,
+                        reopened->GetStatistics(ro, "t_null_lead"));
+  ASSERT_SUCCESS(ro.PreCommit());
+
+  const IndexStats* idx_ab = find_idx(reloaded, "idx_ab");
+  ASSERT_NE(idx_ab, nullptr);
+  EXPECT_EQ(idx_ab->key_cols, (std::vector<uint16_t>{1U, 2U}));
+  EXPECT_EQ(idx_ab->prefix_ndv, before_prefix_ndv);
+  EXPECT_DOUBLE_EQ(reloaded.EstimateDistinctRows({1, 2}), before_ndv);
+  EXPECT_DOUBLE_EQ(reloaded.EstimateDistinctRows({2, 1}), before_ndv);
+}
+
 }  // namespace tinylamb

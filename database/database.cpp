@@ -4182,7 +4182,9 @@ void HydrateIndexStatsKeyCols(const Table& tbl, uint64_t row_count,
           is.prefix_ndv[k] == row_count;
       const bool has_measured_joint =
           (k == 0) || !hll_budget_exceeded || full_unique_non_null;
-      if (!has_measured_joint || is.prefix_ndv[k] == 0) {
+      const bool invalid_zero_ndv =
+          is.prefix_ndv[k] == 0 && (k > 0 || cs.NullCount() == 0);
+      if (!has_measured_joint || invalid_zero_ndv) {
         break;
       }
       is.key_cols.push_back(kc);
