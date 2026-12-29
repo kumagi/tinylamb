@@ -375,6 +375,41 @@ struct MultiFrameGuardedKernel {
   return false;
 }
 
+[[nodiscard]] inline bool TileSelectionHasNullRowIndex(
+    const TileView& input) noexcept {
+  if (!input.HasSelection()) return false;
+  const uint32_t* sel = input.SelectionData();
+  const uint32_t n = input.Size();
+  for (uint32_t i = 0; i < n; ++i) {
+    if (sel[i] == kNullRowIndex) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool TileColumnIsGuaranteedNonNull(
+    const TileView& input, size_t col_slot, bool sel_has_null_row) noexcept {
+  if (sel_has_null_row || input.PhysicalSize() == 0 ||
+      col_slot >= input.ColumnCount()) {
+    return false;
+  }
+  const TileColumnView& col = input.Col(col_slot);
+  if (col.phys_rows != input.PhysicalSize() ||
+      col.logical_type == ValueType::kNull ||
+      col.encoding == TileEncoding::kRowRef ||
+      (col.encoding == TileEncoding::kConst &&
+       (col.const_is_null || col.data == nullptr))) {
+    return false;
+  }
+  if (col.null_count != 0 || col.null_bm != nullptr) {
+    return false;
+  }
+  if (col.encoding == TileEncoding::kRle &&
+      col.meta.rle.run_null_bm != nullptr) {
+    return false;
+  }
+  return true;
+}
+
 [[nodiscard]] bool BatchSatisfiesGuardedStage(
     const TileView& input, std::span<const size_t> slot_inputs,
     std::span<const int64_t> literals, const GuardedStageKernel& gs);

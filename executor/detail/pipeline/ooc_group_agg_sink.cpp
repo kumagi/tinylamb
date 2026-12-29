@@ -4497,41 +4497,6 @@ AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
 
 namespace {
 
-[[nodiscard]] bool TileSelectionHasNullRowIndex(
-    const TileView& input) noexcept {
-  if (!input.HasSelection()) return false;
-  const uint32_t* sel = input.SelectionData();
-  const uint32_t n = input.Size();
-  for (uint32_t i = 0; i < n; ++i) {
-    if (sel[i] == kNullRowIndex) return true;
-  }
-  return false;
-}
-
-[[nodiscard]] bool TileColumnIsGuaranteedNonNull(
-    const TileView& input, size_t col_slot, bool sel_has_null_row) noexcept {
-  if (sel_has_null_row || input.PhysicalSize() == 0 ||
-      col_slot >= input.ColumnCount()) {
-    return false;
-  }
-  const TileColumnView& col = input.Col(col_slot);
-  if (col.phys_rows != input.PhysicalSize() ||
-      col.logical_type == ValueType::kNull ||
-      col.encoding == TileEncoding::kRowRef ||
-      (col.encoding == TileEncoding::kConst &&
-       (col.const_is_null || col.data == nullptr))) {
-    return false;
-  }
-  if (col.null_count != 0 || col.null_bm != nullptr) {
-    return false;
-  }
-  if (col.encoding == TileEncoding::kRle &&
-      col.meta.rle.run_null_bm != nullptr) {
-    return false;
-  }
-  return true;
-}
-
 // LambProjectionStage::Match emits SQL literals as kFrameSlot; materialize
 // signed non-predicate INT64 frame slots into kImm so stage_opt pattern
 // matchers (E7b/K9) can inspect bound constants without altering the shared
