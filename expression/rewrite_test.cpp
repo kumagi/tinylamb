@@ -8592,8 +8592,9 @@ TEST(ExpressionRewriteTest, InequalityClosureDerivesBoundsEqualitiesFalse) {
     ExpectPredParity(e, once, schema, rows);
     EXPECT_EQ(pred(once)->ToString(), once->ToString()) << e->ToString();
   }
-  // Value context, DOUBLE (NaN), case-insensitive collation, mixed
-  // signedness, and a possibly-throwing conjunct are left alone.
+  // Value context, DOUBLE (NaN), case-insensitive collation, and mixed
+  // signedness are left alone; a possibly-throwing sibling still allows
+  // appending the derived non-throwing bound after all original conjuncts.
   const Expression dbl =
       all({cmp(ColumnValueExp("d"), BO::kLessThan, ColumnValueExp("e")),
            cmp(ColumnValueExp("e"), BO::kLessThanEquals,
@@ -8606,12 +8607,16 @@ TEST(ExpressionRewriteTest, InequalityClosureDerivesBoundsEqualitiesFalse) {
       all({cmp(x, BO::kLessThan, ColumnValueExp("u")),
            cmp(ColumnValueExp("u"), BO::kLessThanEquals,
                ConstantValueExp(Value(int64_t{10}).WithUnsigned()))});
+  for (const Expression& e : {dbl, ci, mixed}) {
+    EXPECT_EQ(pred(e)->ToString(), e->ToString());
+  }
   const Expression throwing =
       all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, i64(10)),
            cmp(FunctionCallExp("div", {i64(1), z}), BO::kEquals, i64(1))});
-  for (const Expression& e : {dbl, ci, mixed, throwing}) {
-    EXPECT_EQ(pred(e)->ToString(), e->ToString());
-  }
+  const Expression throwing_rw = pred(throwing);
+  EXPECT_TRUE(has(throwing_rw, cmp(x, BO::kLessThan, i64(10))))
+      << throwing_rw->ToString();
+  EXPECT_EQ(pred(throwing_rw)->ToString(), throwing_rw->ToString());
   EXPECT_EQ(rw.Rewrite(chain, RewriteContext::kValue)->ToString(),
             chain->ToString());
   // Plain VARCHAR chains are byte-ordered and do derive.
@@ -8851,6 +8856,151 @@ TEST(ExpressionRewriteTest, WeakCycleEqualityOverSqlEngine) {
   EXPECT_NE(plan.find("t.x = t.y"), std::string::npos) << plan;
   EXPECT_NE(plan.find("t.x = t.z"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("<="), std::string::npos) << plan;
+}
+
+TEST(ExpressionRewriteTest,
+     InequalityClosureWithUnsafeSiblingsPreservesSemantics) {
+  using BO = BinaryOperation;
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("z", ValueType::kInt64), Column("w", ValueType::kInt64),
+            Column("s", ValueType::kVarChar),
+            Column("pat", ValueType::kVarChar), ci_col});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const Expression x = ColumnValueExp("x");
+  const Expression y = ColumnValueExp("y");
+  const Expression z = ColumnValueExp("z");
+  const Expression w = ColumnValueExp("w");
+  const auto i64 = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto cmp = [](const Expression& l, BO op, const Expression& r) {
+    return BinaryExpressionExp(l, op, r);
+  };
+  const auto all = [](std::vector<Expression> parts) {
+    Expression acc = parts.front();
+    for (size_t i = 1; i < parts.size(); ++i) {
+      acc = BinaryExpressionExp(acc, BO::kAnd, parts[i]);
+    }
+    return acc;
+  };
+  const auto pred = [&](const Expression& e) {
+    return rw.Rewrite(e, RewriteContext::kPredicate);
+  };
+  const auto derived = cmp(x, BO::kLessThan, i64(10));
+  const auto has_derived = [&](const Expression& e) {
+    return e->ToString().find(derived->ToString()) != std::string::npos;
+  };
+  const auto last_conj_is = [](const Expression& e, const Expression& want) {
+    const std::vector<Expression> parts = SplitConjuncts(e);
+    return !parts.empty() && parts.back()->ToString() == want->ToString();
+  };
+
+  // Non-throwing derived bound is appended after unsafe siblings: throwing
+  // division (both trailing and in the middle), dynamic/CI LIKE, non-total OR,
+  // volatile RAND(), and ParameterSlot.
+  const Expression div_tail =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, i64(10)),
+           cmp(FunctionCallExp("div", {i64(1), z}), BO::kEquals, i64(1))});
+  const Expression div_mid =
+      all({cmp(x, BO::kLessThan, y),
+           cmp(FunctionCallExp("div", {i64(1), z}), BO::kEquals, i64(1)),
+           cmp(y, BO::kLessThanEquals, i64(10))});
+  const Expression dyn_like =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, i64(10)),
+           cmp(ColumnValueExp("s"), BO::kLike, ColumnValueExp("pat"))});
+  const Expression ci_like =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, i64(10)),
+           cmp(ColumnValueExp("ci"), BO::kLike,
+               ConstantValueExp(Value(std::string("%foo%"))))});
+  const Expression unsafe_or =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, i64(10)),
+           BinaryExpressionExp(cmp(BinaryExpressionExp(z, BO::kAdd, w),
+                                   BO::kGreaterThan, i64(0)),
+                               BO::kOr, cmp(w, BO::kEquals, i64(1)))});
+  const Expression volatile_rand =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, i64(10)),
+           cmp(FunctionCallExp("rand", {}), BO::kGreaterThan,
+               ConstantValueExp(Value(0.5)))});
+  const Expression with_param =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThanEquals, i64(10)),
+           cmp(z, BO::kEquals,
+               std::make_shared<ParameterSlot>(0, Value(int64_t{1})))});
+  for (const Expression& e :
+       {div_tail, div_mid, dyn_like, ci_like, unsafe_or, volatile_rand}) {
+    const Expression got = pred(e);
+    EXPECT_TRUE(has_derived(got)) << e->ToString() << " -> " << got->ToString();
+    EXPECT_TRUE(last_conj_is(got, derived))
+        << e->ToString() << " -> " << got->ToString();
+    EXPECT_EQ(pred(got)->ToString(), got->ToString()) << e->ToString();
+    EXPECT_EQ(rw.Rewrite(e, RewriteContext::kValue)->ToString(), e->ToString())
+        << e->ToString();
+  }
+  // sarg_simplify has allows_param=false, so ParameterSlot stays untouched.
+  EXPECT_EQ(pred(with_param)->ToString(), with_param->ToString());
+
+  // Exact 3VL and error parity (including z = 0 div-by-zero) for throwing
+  // siblings in both trailing and middle positions.
+  std::vector<Row> rows;
+  for (const Value& xv : {Value(), Value(int64_t{5}), Value(int64_t{12})}) {
+    for (const Value& yv : {Value(), Value(int64_t{9}), Value(int64_t{15})}) {
+      for (const Value& zv : {Value(), Value(int64_t{0}), Value(int64_t{1})}) {
+        rows.push_back(
+            Row({xv, yv, zv, Value(int64_t{0}), Value(), Value(), Value()}));
+      }
+    }
+  }
+  for (const Expression& e : {div_tail, div_mid}) {
+    const Expression got = pred(e);
+    ExpectPredParity(e, got, schema, rows);
+    for (const Row& row : rows) {
+      const auto orig = e->TryEvaluate(row, schema);
+      const auto rew = got->TryEvaluate(row, schema);
+      EXPECT_EQ(orig.HasValue(), rew.HasValue()) << e->ToString();
+    }
+  }
+
+  // Destructive actions (FALSE folding on strict cycles or emptied bounds, and
+  // weak-cycle replacement) remain blocked when any sibling is unsafe.
+  const Expression strict_cycle_throw =
+      all({cmp(x, BO::kLessThan, y), cmp(y, BO::kLessThan, x),
+           cmp(FunctionCallExp("div", {i64(1), z}), BO::kEquals, i64(1))});
+  const Expression empty_bound_throw =
+      all({cmp(x, BO::kLessThan, y), cmp(x, BO::kGreaterThanEquals, i64(10)),
+           cmp(y, BO::kLessThanEquals, i64(5)),
+           cmp(FunctionCallExp("div", {i64(1), z}), BO::kEquals, i64(1))});
+  const Expression weak_cycle_param =
+      all({cmp(x, BO::kLessThanEquals, y), cmp(y, BO::kLessThanEquals, z),
+           cmp(z, BO::kLessThanEquals, x),
+           cmp(w, BO::kEquals,
+               std::make_shared<ParameterSlot>(0, Value(int64_t{1})))});
+  const Expression weak_cycle_rand =
+      all({cmp(x, BO::kLessThanEquals, y), cmp(y, BO::kLessThanEquals, z),
+           cmp(z, BO::kLessThanEquals, x),
+           cmp(FunctionCallExp("rand", {}), BO::kGreaterThan,
+               ConstantValueExp(Value(0.5)))});
+  for (const Expression& e : {strict_cycle_throw, empty_bound_throw,
+                              weak_cycle_param, weak_cycle_rand}) {
+    EXPECT_EQ(pred(e)->ToString(), e->ToString());
+  }
+
+  // End-to-end SQL check: derived bound appears while z = 0 still raises when
+  // safe conjuncts pass; contradictory cycle does not fold away DIV(1, z).
+  RewriteSql sql;
+  sql.Exec(
+      "CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, x INT64, y INT64, "
+      "z INT64);");
+  sql.Exec("INSERT INTO t VALUES (1, 1, 5, 1), (2, 12, 15, 0);");
+  const std::string plan = sql.Explain("x < y AND y <= 10 AND DIV(1, z) = 1");
+  EXPECT_NE(plan.find("x < 10"), std::string::npos) << plan;
+  EXPECT_EQ(sql.Count("x < y AND y <= 10 AND DIV(1, z) = 1"), 1);
+  const std::string cycle_plan =
+      sql.Explain("x < y AND DIV(1, z) = 1 AND y < x");
+  EXPECT_NE(cycle_plan.find("div"), std::string::npos) << cycle_plan;
+  sql.Exec("INSERT INTO t VALUES (3, 1, 5, 0);");
+  EXPECT_FALSE(sql.Succeeds(
+      "SELECT COUNT(*) FROM t WHERE x < y AND y <= 10 AND DIV(1, z) = 1"));
 }
 
 TEST(ExpressionRewriteTest, ResolveFnSBRecognizesSafeArithmetic) {

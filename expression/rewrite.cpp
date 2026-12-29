@@ -6837,26 +6837,28 @@ std::optional<SargSet> TryParseSingleTargetSarg(const E& expr, const E& target,
 }
 
 // Order closure over column-vs-column comparisons in a predicate-context
-// conjunction whose conjuncts are all non-throwing. Within one exact
-// SargDomain (same type and signedness, no implicit coercion; VARCHAR only
-// without a case-insensitive collation; DOUBLE is not a SargDomain), `x < y`,
-// `x <= y` and `x = y` are edges of a strict / non-strict order (`!=` is not).
-// The transitive closure (a) folds the conjunction to FALSE on a strict cycle
-// or when a derived constant bound empties a column's SargSet, (b) replaces
-// every weak cycle (a strongly connected component of the <=/= graph with at
-// least one non-`=` edge, e.g. `a <= b AND b <= c AND c <= a`) by the
-// spanning equality chain `a = b AND a = c`, and (c) appends constant
-// bounds implied through the chain (`x < y AND y <= 10` -> `x < 10`) only when
-// they strictly shrink the column's existing SargSet, so a second pass is a
-// no-op and growth is bounded by 2 * kMaxOrderTerms^2 conjuncts per pass. Every
-// derived conjunct is TRUE whenever all original conjuncts are TRUE (a TRUE
-// comparison has non-NULL operands), so only TRUE vs {FALSE, NULL} is
-// preserved.
+// conjunction. Within one exact SargDomain (same type and signedness, no
+// implicit coercion; VARCHAR only without a case-insensitive collation; DOUBLE
+// is not a SargDomain), `x < y`, `x <= y` and `x = y` are edges of a strict /
+// non-strict order (`!=` is not). Only safe conjuncts contribute edges and
+// bounds. When `allow_destructive` is true (every conjunct in `conjs` is
+// non-throwing, pure, and boolean), the closure also (a) folds the conjunction
+// to FALSE on a strict cycle or when a derived constant bound empties a
+// column's SargSet, and (b) replaces every weak cycle (a strongly connected
+// component of the <=/= graph with at least one non-`=` edge, e.g.
+// `a <= b AND b <= c AND c <= a`) by the spanning equality chain
+// `a = b AND a = c`. Regardless of `allow_destructive`, (c) appends constant
+// bounds implied through the chain (`x < y AND y <= 10` -> `x < 10`) after all
+// original conjuncts only when they strictly shrink the column's existing
+// SargSet (and do not contradict it when `!allow_destructive`), preserving
+// left-to-right short-circuit order, volatility, and errors while bounding
+// growth by 2 * kMaxOrderTerms^2 conjuncts per pass.
 constexpr size_t kMaxOrderTerms = 16;
 constexpr size_t kMaxOrderEdges = 64;
 
 E SargInequalityClosure(const VE& conjs,
                         const std::vector<std::optional<SargAtom>>& atoms,
+                        const std::vector<bool>& safe, bool allow_destructive,
                         const Schema& schema) {
   struct Term {
     E expr;
@@ -6885,7 +6887,7 @@ E SargInequalityClosure(const VE& conjs,
     return terms.size() - 1;
   };
   for (size_t i = 0; i < conjs.size() && edges.size() < kMaxOrderEdges; ++i) {
-    if (atoms[i] || !HasType(conjs[i], TT::kBinaryExp)) {
+    if (!safe[i] || atoms[i] || !HasType(conjs[i], TT::kBinaryExp)) {
       continue;
     }
     const auto& bin = AsBin(conjs[i]);
@@ -6940,7 +6942,7 @@ E SargInequalityClosure(const VE& conjs,
   }
   for (size_t i = 0; i < n; ++i) {
     if (rel[(i * n) + i] == 2) {
-      return Lit(Value(false));
+      return allow_destructive ? Lit(Value(false)) : E{};
     }
   }
   std::vector<std::optional<SargSet>> sets(n);
@@ -6961,7 +6963,7 @@ E SargInequalityClosure(const VE& conjs,
   std::vector<Hull> hull(n);
   for (size_t t = 0; t < n; ++t) {
     if (sets[t] && sets[t]->IsEmpty()) {
-      return Lit(Value(false));
+      return allow_destructive ? Lit(Value(false)) : E{};
     }
     if (sets[t]) {
       hull[t] = {sets[t]->Intervals().front().lo,
@@ -6978,53 +6980,57 @@ E SargInequalityClosure(const VE& conjs,
   // equal. A component carrying at least one non-`=` edge has every conjunct
   // inside it replaced by the spanning chain `rep = t_k`; members are ordered
   // by first appearance as an edge endpoint, so a second pass (only `=` edges
-  // remain) is a no-op.
-  std::vector<size_t> order;
-  std::vector<bool> seen(n, false);
-  for (const Edge& e : edges) {
-    for (const size_t t : {e.from, e.to}) {
-      if (!seen[t]) {
-        seen[t] = true;
-        order.push_back(t);
-      }
-    }
-  }
-  std::vector<bool> assigned(n, false);
-  for (size_t oi = 0; oi < order.size(); ++oi) {
-    const size_t t = order[oi];
-    if (assigned[t]) {
-      continue;
-    }
-    std::vector<size_t> members = {t};
-    std::vector<bool> in_comp(n, false);
-    in_comp[t] = true;
-    for (size_t oj = oi + 1; oj < order.size(); ++oj) {
-      const size_t u = order[oj];
-      if (rel[(t * n) + u] != 0 && rel[(u * n) + t] != 0) {
-        members.push_back(u);
-        in_comp[u] = true;
-      }
-    }
-    for (const size_t mbr : members) {
-      assigned[mbr] = true;
-    }
-    if (members.size() < 2 || !AnyOf(edges, [&](const Edge& e) {
-          return !e.eq && in_comp[e.from] && in_comp[e.to];
-        })) {
-      continue;
-    }
-    size_t anchor = conjs.size();
+  // remain) is a no-op. Restricted to `allow_destructive` because replacing
+  // `a <= b AND b <= c AND c <= a` can turn NULL into FALSE and short-circuit
+  // a later unsafe conjunct.
+  if (allow_destructive) {
+    std::vector<size_t> order;
+    std::vector<bool> seen(n, false);
     for (const Edge& e : edges) {
-      if (in_comp[e.from] && in_comp[e.to]) {
-        dropped[e.conj] = true;
-        anchor = std::min(anchor, e.conj);
+      for (const size_t t : {e.from, e.to}) {
+        if (!seen[t]) {
+          seen[t] = true;
+          order.push_back(t);
+        }
       }
     }
-    for (size_t k = 1; k < members.size(); ++k) {
-      inject[anchor].push_back(Bin(terms[members.front()].expr, BO::kEquals,
-                                   terms[members[k]].expr));
+    std::vector<bool> assigned(n, false);
+    for (size_t oi = 0; oi < order.size(); ++oi) {
+      const size_t t = order[oi];
+      if (assigned[t]) {
+        continue;
+      }
+      std::vector<size_t> members = {t};
+      std::vector<bool> in_comp(n, false);
+      in_comp[t] = true;
+      for (size_t oj = oi + 1; oj < order.size(); ++oj) {
+        const size_t u = order[oj];
+        if (rel[(t * n) + u] != 0 && rel[(u * n) + t] != 0) {
+          members.push_back(u);
+          in_comp[u] = true;
+        }
+      }
+      for (const size_t mbr : members) {
+        assigned[mbr] = true;
+      }
+      if (members.size() < 2 || !AnyOf(edges, [&](const Edge& e) {
+            return !e.eq && in_comp[e.from] && in_comp[e.to];
+          })) {
+        continue;
+      }
+      size_t anchor = conjs.size();
+      for (const Edge& e : edges) {
+        if (in_comp[e.from] && in_comp[e.to]) {
+          dropped[e.conj] = true;
+          anchor = std::min(anchor, e.conj);
+        }
+      }
+      for (size_t k = 1; k < members.size(); ++k) {
+        inject[anchor].push_back(Bin(terms[members.front()].expr, BO::kEquals,
+                                     terms[members[k]].expr));
+      }
+      changed = true;
     }
-    changed = true;
   }
   // Appends `t op v` when it strictly shrinks t's SargSet; false if emptied.
   const auto tighten = [&](size_t t, BO op, const Value& v) {
@@ -7054,14 +7060,14 @@ E SargInequalityClosure(const VE& conjs,
                          (r == 2 || !lo->inclusive) ? BO::kGreaterThan
                                                     : BO::kGreaterThanEquals,
                          lo->value)) {
-        return Lit(Value(false));
+        return allow_destructive ? Lit(Value(false)) : E{};
       }
       if (const auto& hi = hull[j].hi;
           hi && !tighten(i,
                          (r == 2 || !hi->inclusive) ? BO::kLessThan
                                                     : BO::kLessThanEquals,
                          hi->value)) {
-        return Lit(Value(false));
+        return allow_destructive ? Lit(Value(false)) : E{};
       }
     }
   }
@@ -7262,8 +7268,7 @@ E R_SargSimplify(const E& expr) {
       }
     }
     if (!changed) {
-      return all_conjs_safe ? SargInequalityClosure(conjs, atoms, *schema)
-                            : E{};
+      return SargInequalityClosure(conjs, atoms, safe, all_conjs_safe, *schema);
     }
     VE out;
     out.reserve(conjs.size());
