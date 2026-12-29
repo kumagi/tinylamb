@@ -8036,3 +8036,42 @@ cmake --build build -j8 --target tinylamb_tpch_benchmark
     - `w3 -> w4` `sql_micro`: 1T geomean **`0.93x`** (`6/6` wins, `join_star_4way` `360.5 -> 262.4 ms`, **`0.73x`**), 8T geomean **`0.95x`** (`join_star_4way` `338.5 -> 244.0 ms`, **`0.72x`**); vs `w2` `1.00x` (1T) / `1.01x` (8T).
     - `w3 -> w4` `ooc_sql`: `1G` geomean **`0.87x`** (`3/3` wins, `join_star_4way` `332.8 -> 236.8 ms`, **`0.71x`**), `512M` geomean **`0.88x`** (`join_star_4way` `338.4 -> 235.9 ms`, **`0.70x`**; `g6 -> w4` `512M` geomean **`0.77x`**).
   - `ooc_spill` (500k rows, 8T, `32M`/`64M`): `32M` `g6`/`w1` `0/5` -> `w4` **`5/5` OK** (`804.1 ms` geomean = **`0.88x`** vs `w2` `909.9 ms` [`5/5` wins, `spill_hash_join_large` `0.73x`], **`0.91x`** vs `w3` `880.5 ms`, Peak RSS `295.2 MiB` = `0.99x` vs `w2`); `64M` **`5/5` OK** (`236.4 ms` geomean = **`0.98x`** vs `g6`, `0.99x` vs `w2`, Peak RSS `288.9 MiB` = **`0.95x`** vs `w2`).
+
+---
+
+## Lamb-IR Scale-Up Phase 0–4 Verification (2026-12-29, `opt/unified-v3`, `1c44a2a1b` -> `07317c5d1`)
+
+- **Scope (`1c44a2a1b` -> `07317c5d1`, `merges=0`, offline A/B vs L0 `1c44a2a1b` — no external DuckDB run, no SF=100 spot check run; artifact `l4_final_ab.json`, `1,023,196` B, SHA-12 `fb776d73f22a`):**
+  - Phase 0 (`b3323ae68`, 4 commits, `P0:0 P1:0`), Phase 1 (`9db873cbf`, 25 commits, `P0:0 P1:0`), Phase 2 (`63fdc2dd8`, 13 commits, `P0:0 P1:0`), Phase 3 (`9c3702ed3`, 25 commits, `P0:0 P1:0`), Phase 4 code (`07317c5d1`, 8 code commits: `7c2c33f7a`, `72d4c1818`, `284b0e8b2`, `43c24edc9`, `8714a3410`, `bc8bea2ba`, `7ec8790d3`, `07317c5d1`; pending `0f7508bd` R1 review).
+  - Phase 4 highlights: `single_rle` `"es.rle"` emits `SsaRegionKind::kLoopRun` (`7c2c33f7a`), `TryBulkAccumulateUngroupedRle` adds `kDouble` via `ExactF64Sum::TryAddScaled` (`72d4c1818`), `EvalPaxSubRegionIntBetween` wired into `EvalLSTableBlockFilter` with `apply_int_cmp` `cb.is_unsigned` fallback fix and dead `consumed_simple` removal (`284b0e8b2`, `bc8bea2ba`), hardened cross-corpus `--aggregate-scale-up --strict-scale-up` G5 gate (`43c24edc9`), `kFlatPairs` gated to `tile_len >= 256` and `kFlatPairsAmacMinBytes = 512 MiB` with `l26_serial` lookahead prefetch retained (`8714a3410`), and `>= 3` homogeneous `tile_split ga.chk.fp` NaN-check loops rolled into `BeginWhile` (`07317c5d1`).
+- **Verification (at `07317c5d1`, prior to docs sync):**
+  - Full `ctest --test-dir build --output-on-failure -LE scale -j24`: **`9,027/9,028` passed** (`0` failed, `1` skipped `SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`, `480.16s`).
+  - `8/8` repo lints OK (`layering 13/13`, `ooc_invariants 9/5`, `perf_antipatterns 20/11`, `code_budget 17/17`, `docs_links 322/0`, `tlaplus 17/98`, `lean_refs 59/0`, `wiring --phase 5 0/21/1223 G5`); `scripts/*_test.py` `224/224` OK (`33.104s`); LLVM-OFF `-fsyntax-only` `6/6` OK; `clang-format --dry-run --Werror` (`12` files) OK.
+  - Rule reachability (`scripts/check_rule_reachability.py --check-doc`): `78/78`, `errors=0`, `downgrades=0`, `134` rules (`fired=9, partial=125, mismatches=0`).
+  - 4-way parity: **`25/25` PASS** (incl. 4 new P4 cases + `p3_r9_dhj dop1==dop4`).
+  - CE: `4k 42/42 (1.000x, 0 diffs)`, `oor_append 7/7 (1.000x, 0 diffs)`.
+  - CostBench: `8t_rw8` pooled `3.898->3.972ms` (warm `3.662->3.814ms`, `0` `40001`), `8t_rw8_ext_reads` pooled `3.834->3.945ms` (warm `3.371->3.819ms`, `0` `40001`).
+  - G5 `--aggregate-scale-up --strict-scale-up` (`aggregate_strict_fu`: `sql` + `e21_fub` + `c10_rle` + `swc_clean`, `L12` from `sql_g5`'s `l4_l12_explain.log`): **`6/6` tracked rules live** (`L25=3, E21=6, E22=13, K16=2, K17=2, L12=1`), `dead_passes=[]`, `unavailable_rules=[]`, `ir_l25_marker_modules=2` (`pairs-1`, `pairs-3`), aggregate `clobbered=47[call=39,store=44]`, `rc=1` solely from the 2 pre-existing `sql_g5` barriers (`hot_loop_load_volatile=2` in `fused_hash_nn`, `unhoisted_descriptor_loads=120 [dom_latch=3, cond=117, cold_bb=3, clobbered=35(call=27,store=32)]`).
+  - `groupagg_g5` (`JitTest.*GroupAgg*`, pre-existing P2-1): `mods=53 obj=53 alloca=0 vol=0 fmf=0 dead_loops=0`, `rsp=6.60%`, worst `tinylamb_group_agg_exec$tl33=13.16%`, `compile_max=41.19ms` (was `49.23ms`), **`dom_latch=0`** (was `8`), `cond=30`, `cold=0`, `clob=276[call=276,store=1]`, `L25=29 (ir_markers=10)`, `E22=200`.
+- **Quiet Serial A/B vs `1c44a2a1b` (`0` row diffs everywhere; fixed `Pipeline:`+`OOC:` `spill_bytes=` double-counting on both base and cand):**
+  - **R0**:
+    - `tpch_sf1_1t`: `22/22`, `1842.30->1854.33ms` (`1.0065x`, gm `1.0092`, med `1.0051`).
+    - `tpch_sf1_8t`: `22/22`, `428.12->436.12ms` (`1.0187x`, gm `0.9907`, med `0.9973`; `Q09 0.760x`, `Q21 1.195x`; **`Q01` ABBA `35.41->30.09ms = 0.8496x`**, `b=30.00/40.83`, `c=30.05/30.13`, `spill=0` — earlier `1.399x` was a noisy base trial).
+    - `bigbench_sf1_1t`: `5/5`, `61.95->61.93ms` (`0.9997x`, gm `0.9990`; `B1 1.005x`, `B3 0.965x`, `B5 1.015x`).
+    - `stats_ceb_sf1_1t`: `5/5`, `46.89->52.71ms` (`1.1240x`, gm `1.1037`, med `0.9941`; ABBA sum `47.10->49.72ms = 1.0556x`: `C1 1.0438x`, `C2 1.1179x [+0.60ms]`, `C3 1.0106x`, `C4 1.0637x`, `C5 1.0215x`).
+  - **R1 (24 GiB, 32T, 0B spill)**:
+    - `tpch_sf10_24g_32t`: `22/22`, `8211.61->8463.42ms` (`1.0307x`, gm `0.9899`, med `1.0099`; `Q01 1.021x`, `Q03 0.962x`, `Q06 0.989x`, `Q09 0.974x`, `Q10 0.987x`, `Q13 0.903x`, `Q18 0.988x`, `Q21 1.059x`).
+    - `bigbench_sf10_32t`: `5/5`, `155.17->153.16ms` (`0.9870x`, gm `1.0378`; `B1 1.008x`, `B3 0.969x`, `B5 0.951x`).
+    - `bigbench_sf30_32t`: `5/5`, `534.98->535.78ms` (`1.0015x`, gm `0.9625`; `B1 1.005x`, `B3 0.992x`, `B5 1.003x`).
+    - `stats_ceb_sf10_32t`: `5/5`, `234.53->253.46ms` (`1.0807x`, gm `1.0045`, med `0.9805`; `C2 0.913x`, `C3 0.981x`).
+    - `tpcds_sf30_32t`: `94/94`, `0` err, `1424.48->1456.82ms` (`1.0227x`, gm `1.0300`, med `1.0161`, `42/94` wins).
+  - **O1 (32T)**:
+    - `tpch_sf10_2g_32t`: `22/22`, `85039.72->89054.54ms` (`1.0472x`, gm `1.0427`, med `1.0245`, spill `7427352839->7514700311B`; `Q03 6243.62->6326.28ms 1.013x [926.4MB==]`, `Q09 10177.90->11765.80ms 1.156x [1.84GB==]`, `Q18 18975.30->21506.40ms 1.133x [903.8->995.0MB]`, `Q21 31243.30->31264.80ms 1.001x [1.04GB==]`).
+    - `bigbench_sf30_1g_32t`: `5/5`, `5322.19->5451.90ms` (`1.0244x`, gm `1.0300`, spill `109.6->113.4MB`; `B1 1.005x`, `B3 0.982x`, `B5 1.145x`).
+    - `stats_ceb_sf30_1g_32t`: `5/5`, `3790.84->3916.36ms` (`1.0331x`, gm `1.1189`, med `1.0909`, spill `62.1->67.1MB`; `C2 1.091x`, `C3 1.184x`).
+    - `tpcds_sf10_2g_32t`: `94/94`, `0` err, `794.68->793.87ms` (`0.9990x`, gm `1.0017`, med `1.0028`, `44/94` wins, spill `0->0B`).
+  - **O1 Targeted ABBA vs `1c44a2a1b` (32T, 2 GiB)**:
+    - **`Q03`**: `6275.23->6248.18ms` (**`0.9957x`**, `b=6285.94/6264.52`, `c=6232.89/6263.48`, `spills=[926368805]`) — Phase 2 regression eliminated.
+    - **`Q09`**: `10429.15->10433.15ms` (**`1.0004x`**, `b=10330.50/10527.80`, `c=10287.60/10578.70`, `spill_b=[1836684902, 1836645789]`, `spill_c=[1836599490, 1836718415]`) — earlier `1.156x` was noise.
+    - **`Q18`**: `19156.05->20257.60ms` (`1.0575x`, `b=18949.40/19362.70`, `c=19328.80/21186.40`, `spill_b=[906710089, 917878113]`, `spill_c=[905772245, 982347084]`) — non-deterministic 32T spill-volume variance (`c1=19328.80ms / 905.8MB` matches base; `c2=21186.40ms / 982.3MB` spilled `+77MB` more, accounting for `+1.86s`; `l3r2` was `0.990x / 903.7MB`).
+  - **O2 (`tpcds_sf30_4g_32t`)**: load `37.80s / 5074640 KB / 639815643 B`; reopen 4 GiB/32T **`94/94 OK, 0 err, exec_sum=1449.67ms, spill=0B, peak_rss=2,349,552 KB (2.35 GB), wall=22.51s, 0 row diffs vs R1 base & cand`**.
