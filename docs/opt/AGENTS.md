@@ -78,7 +78,7 @@ tinylamb の最適化は 3 層の独立した Rule セットで構成される
 
 | 層 | 定義場所 | 本数 | 役割 |
 |---|---|---|---|
-| 式書き換え `ExpressionRuleSet` | `expression/rewrite.cpp` の `ExpressionRuleSet::Default()` | 55 | 定数畳み込み・比較の正規化・ブール恒等式・SARGable 変換などスカラー式の正規化（`predicate_only` 21、`root_only` 4、`allows_param` 7、値文脈 34） |
+| 式書き換え `ExpressionRuleSet` | `expression/rewrite.cpp` の `ExpressionRuleSet::Default()` | 56 | 定数畳み込み・比較の正規化・ブール恒等式・SARGable 変換などスカラー式の正規化（`predicate_only` 21、`root_only` 4、`allows_param` 7、値文脈 35） |
 | 論理同値 `cascades::RuleSet` | `plan/cascades.cpp` の `RuleSet::Default()` | 19 CBO | Memo へ同値な論理式を追加(探索; うち 2 本は Wave D 単一 Memo / UNION+AGG 待ち。Stage 1a RBO 7 パス・Stage 1b `LogicalTree` RBO 17 パスは `plan/optimizer.cpp` / `plan/normalize/rbo_passes.cpp`) |
 | 物理 `cascades::ImplementationRuleSet` | `plan/implementation_rules.cpp` の `DefaultImplementationRules()` | 25 | 論理式を物理プランへ実装(コスト評価の対象) |
 
@@ -245,7 +245,7 @@ docs/opt/
 
 `dummy_scan`, `values`, `derived_plan`, `unnest`, `apply`, `recursive_cte`, `cte`, `scan`, `selection`, `sample`, `projection`, `aggregation`, `sort`, `window`, `topn`, `empty`, `distinct`, `set_operation`, `limit`, `hash_join`, `merge_join`, `band_join`, `index_join`, `late_materialization_join`, `nested_loop_join`
 
-### 式書き換え Rule(55 本)(決定: 2026-09-13 — 1 本も飛ばさない; 2026-12-23 `3-C.7` で 66 → 54 統合、2026-12-28 `6a0c54a26` で `simplify_if` 追加により 55 本)
+### 式書き換え Rule(56 本)(決定: 2026-09-13 — 1 本も飛ばさない; 2026-12-23 `3-C.7` で 66 → 54 統合、2026-12-28 `6a0c54a26` で `simplify_if` 追加により 55 本、2026-12-29 `c7f9bd6b4` で `expand_between` 追加により 56 本)
 
 `expression/rewrite.cpp` の `ExpressionRuleSet::Default()` は全 Rule を解説
 する。定数畳み込み(`x + 0`、`x * 1` など)のように自明度の高いものは

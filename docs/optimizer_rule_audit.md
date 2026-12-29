@@ -24,6 +24,9 @@
 2026-12-28 更新（`6a0c54a26`）:
 - 式書き換え（`ExpressionRuleSet::Default()`）に `simplify_if` を追加し **54 → 55 本**へ更新（`predicate_only=21`、`root_only=4`、`allows_param=7`、`DefaultValueContext()=34`）。
 
+2026-12-29 更新（`c7f9bd6b4`）:
+- 式書き換え（`ExpressionRuleSet::Default()`）に `expand_between` を追加し **55 → 56 本**へ更新（`predicate_only=21`、`root_only=4`、`allows_param=7`、`DefaultValueContext()=35`）。
+
 ## 判定と修正
 
 | 撤去した登録 | 理由と残す経路 |
@@ -320,60 +323,61 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 24. `late_materialization_join`
 25. `nested_loop_join` *(旧 `nested_loop_join` / `outer_nested_loop` / `semi_nested_loop` / `anti_nested_loop` / `cross_join`)*
 
-### 式書き換え（`ExpressionRuleSet::Default()`、55 本）
+### 式書き換え（`ExpressionRuleSet::Default()`、56 本）
 
 1. `fold_constant_op`
 2. `fold_in`
 3. `fold_function`
-4. `simplify_in_list`
-5. `canonicalize_comparison` (`allows_param`)
-6. `boolean_identity` (`predicate_only`, `allows_param`)
-7. `double_negation` (`predicate_only`, `allows_param`)
-8. `de_morgan` (`predicate_only`, `allows_param`)
-9. `simplify_if`
-10. `simplify_case`
-11. `not_comparison` (`allows_param`)
-12. `not_predicate_fold` (`allows_param`)
-13. `simplify_xor` (`predicate_only`)
-14. `boolean_idempotent` (`predicate_only`, `allows_param`)
-15. `boolean_absorption` (`predicate_only`)
-16. `numeric_identity`
-17. `canonicalize_add_sub_negative_constant`
-18. `multiply_by_negative_one`
-19. `combine_repeated_addend`
-20. `double_unary_involution`
-21. `reassociate_add_sub_constants`
-22. `like_literal_equality`
-23. `null_check_simplify`
-24. `factor_or_common_and` (`predicate_only`)
-25. `coalesce_and_nullif_simplification`
-26. `contradiction_from_null_eq`
-27. `flatten_associative_call`
-28. `sarg_simplify` (`predicate_only`) *(同一 `SargDomain` の列間 `<`/`<=`/`=` 推移閉包: 定数境界導出・弱サイクル (`<=`/`=` グラフの非 `=` 辺を含む SCC、例 `a <= b AND b <= c AND c <= a`) → 全域等号鎖 `a = b AND a = c`・矛盾 → FALSE)*
-29. `not_in_null_semantics`
-30. `array_flatten_optimization`
-31. `simplify_cast`
-32. `or_equalities_to_in`
-33. `prune_in_with_compare`
-34. `interval_normalize`
-35. `predicate_pushdown_case`
-36. `inner_join_not_null_inference` (`root_only`, `predicate_only`)
-37. `like_match_all_to_is_not_null` (`predicate_only`)
-38. `is_distinct_from_simplify`
-39. `is_not_distinct_from_to_eq` (`predicate_only`)
-40. `prefix_predicate_to_like`
-41. `temporal_sargable`
-42. `arith_inverse_sargable` (`predicate_only`) *(`DIV(x, c) <op> k` のゼロ方向切り捨て逆写像を含む)*
-43. `arith_overflow_envelope` (`root_only`, `predicate_only`)
-44. `math_inverse_sargable` (`predicate_only`)
-45. `cast_inverse_sargable` (`predicate_only`)
-46. `date_arith_and_extract_sargable` (`predicate_only`)
-47. `string_case_and_prefix_simplify` (`predicate_only`)
-48. `coalesce_sargable` (`predicate_only`)
-49. `comparison_self_simplify` (`predicate_only`)
-50. `like_and_regex_prefix_envelope` (`root_only`, `predicate_only`)
-51. `abs_of_abs`
-52. `canonicalize_boolean`
-53. `distribute_or_over_and_budgeted`
-54. `or_scalar_in_envelope` (`root_only`, `predicate_only`)
-55. `pow_identities`
+4. `expand_between`
+5. `simplify_in_list`
+6. `canonicalize_comparison` (`allows_param`)
+7. `boolean_identity` (`predicate_only`, `allows_param`)
+8. `double_negation` (`predicate_only`, `allows_param`)
+9. `de_morgan` (`predicate_only`, `allows_param`)
+10. `simplify_if`
+11. `simplify_case`
+12. `not_comparison` (`allows_param`)
+13. `not_predicate_fold` (`allows_param`)
+14. `simplify_xor` (`predicate_only`)
+15. `boolean_idempotent` (`predicate_only`, `allows_param`)
+16. `boolean_absorption` (`predicate_only`)
+17. `numeric_identity`
+18. `canonicalize_add_sub_negative_constant`
+19. `multiply_by_negative_one`
+20. `combine_repeated_addend`
+21. `double_unary_involution`
+22. `reassociate_add_sub_constants`
+23. `like_literal_equality`
+24. `null_check_simplify`
+25. `factor_or_common_and` (`predicate_only`)
+26. `coalesce_and_nullif_simplification`
+27. `contradiction_from_null_eq`
+28. `flatten_associative_call`
+29. `sarg_simplify` (`predicate_only`) *(同一 `SargDomain` の列間 `<`/`<=`/`=` 推移閉包: 定数境界導出・弱サイクル (`<=`/`=` グラフの非 `=` 辺を含む SCC、例 `a <= b AND b <= c AND c <= a`) → 全域等号鎖 `a = b AND a = c`・矛盾 → FALSE)*
+30. `not_in_null_semantics`
+31. `array_flatten_optimization`
+32. `simplify_cast`
+33. `or_equalities_to_in`
+34. `prune_in_with_compare`
+35. `interval_normalize`
+36. `predicate_pushdown_case`
+37. `inner_join_not_null_inference` (`root_only`, `predicate_only`)
+38. `like_match_all_to_is_not_null` (`predicate_only`)
+39. `is_distinct_from_simplify`
+40. `is_not_distinct_from_to_eq` (`predicate_only`)
+41. `prefix_predicate_to_like`
+42. `temporal_sargable`
+43. `arith_inverse_sargable` (`predicate_only`) *(`DIV(x, c) <op> k` のゼロ方向切り捨て逆写像を含む)*
+44. `arith_overflow_envelope` (`root_only`, `predicate_only`)
+45. `math_inverse_sargable` (`predicate_only`)
+46. `cast_inverse_sargable` (`predicate_only`)
+47. `date_arith_and_extract_sargable` (`predicate_only`)
+48. `string_case_and_prefix_simplify` (`predicate_only`)
+49. `coalesce_sargable` (`predicate_only`)
+50. `comparison_self_simplify` (`predicate_only`)
+51. `like_and_regex_prefix_envelope` (`root_only`, `predicate_only`)
+52. `abs_of_abs`
+53. `canonicalize_boolean`
+54. `distribute_or_over_and_budgeted`
+55. `or_scalar_in_envelope` (`root_only`, `predicate_only`)
+56. `pow_identities`
