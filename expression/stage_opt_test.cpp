@@ -4921,6 +4921,194 @@ TEST(StageOptTest, EncodedStageBridgesDoubleRangeFactAndPreservesEdges) {
   EXPECT_FALSE(run_add(*tier_d_stg, {1e308}, {1e308}, 0, 0, &out, &out_nulls));
 }
 
+TEST(StageOptTest, EncodedStagePreservesDerivedDoubleFactsAndEdges) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT disabled";
+  namespace fs = std::filesystem;
+  const fs::path dump_dir =
+      fs::temp_directory_path() / ("s1p11-enc-drv-" + RandomString());
+  ASSERT_TRUE(fs::create_directory(dump_dir));
+  const ScopeExit cleanup([&] {
+    std::error_code ignored;
+    fs::remove_all(dump_dir, ignored);
+  });
+  const ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR",
+                              dump_dir.string().c_str());
+  const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", "a");
+
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  const std::array<StageProgram::EncodedReadSpec, 2> specs2{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .width_spec = 8,
+          .is_f64 = true,
+          .has_nulls = true},
+  };
+  const std::array<StageProgram::EncodedReadSpec, 3> specs3{
+      specs2[0], specs2[1], specs2[0]};
+
+  // 1. `a / b` with finite ZoneMaps `a in [0, 10], b in [1, 10]`:
+  // `seed_stage_facts` attaches a finite DoubleRange to `kFDiv`, which must
+  // survive `RunLatticeFoldPass` so `IsInf(a / b)` folds away.
+  const LambScalar div_prog({{Kind::kInput, 0, 0, {}, VT::kDouble},
+                             {Kind::kInput, 1, 0, {}, VT::kDouble},
+                             {Kind::kBinary, 0, 1, Op::kDivide, VT::kDouble}});
+  // 2. `(a + b) IS DISTINCT FROM c` with finite ZoneMaps `a, b in [0, 10]`:
+  // `seed_stage_facts` attaches a finite DoubleRange to `kFAdd`, which must
+  // survive `RunLatticeFoldPass` so `IsNaN(a + b)` folds away.
+  const LambScalar add_dist_prog(
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kInput, 1, 0, {}, VT::kDouble},
+       {Kind::kInput, 2, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kAdd, VT::kDouble},
+       {Kind::kBinary, 3, 2, Op::kIsDistinctFrom, VT::kInt64}});
+
+  ZoneMap zm_a;
+  zm_a.AddDouble(0.0);
+  zm_a.AddDouble(10.0);
+  ZoneMap zm_b_pos;
+  zm_b_pos.AddDouble(1.0);
+  zm_b_pos.AddDouble(10.0);
+  ZoneMap zm_b_zero;
+  zm_b_zero.AddDouble(0.0);
+  zm_b_zero.AddDouble(10.0);
+  ZoneMap zm_nan;
+  zm_nan.AddDouble(0.0);
+  zm_nan.AddDouble(kNan);
+  ZoneMap zm_inf;
+  zm_inf.AddDouble(0.0);
+  zm_inf.AddDouble(kInf);
+
+  const std::array<Guard<const ZoneMap*>, 2> zms_div_fin{
+      Guard<const ZoneMap*>{&zm_a}, Guard<const ZoneMap*>{&zm_b_pos}};
+  const std::array<Guard<const ZoneMap*>, 3> zms_add_fin{
+      Guard<const ZoneMap*>{&zm_a}, Guard<const ZoneMap*>{&zm_b_zero},
+      Guard<const ZoneMap*>{nullptr}};
+  const StageInputGuards g_div_fin{.zone_maps = zms_div_fin};
+  const StageInputGuards g_add_fin{.zone_maps = zms_add_fin};
+
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const auto div_stg =
+      JitEncodedStage::Compile(div_prog, specs2, false, &g_div_fin);
+  const auto add_stg =
+      JitEncodedStage::Compile(add_dist_prog, specs3, false, &g_add_fin);
+  ASSERT_TRUE(div_stg.has_value());
+  ASSERT_TRUE(add_stg.has_value());
+
+  auto run_div = [](const JitEncodedStage& stg, const std::vector<double>& a,
+                    const std::vector<double>& b, uint64_t null_a,
+                    uint64_t null_b, std::vector<double>* out,
+                    uint64_t* out_nulls) {
+    out->assign(a.size(), 0.0);
+    *out_nulls = 0;
+    const std::array<EncodedColRuntime, 2> cols{
+        EncodedColRuntime{.data = a.data(),
+                          .null_bm = &null_a,
+                          .phys_rows = static_cast<uint32_t>(a.size())},
+        EncodedColRuntime{.data = b.data(),
+                          .null_bm = &null_b,
+                          .phys_rows = static_cast<uint32_t>(b.size())},
+    };
+    size_t out_n = 0;
+    const bool ok =
+        stg.Run(cols, nullptr, nullptr, a.size(), nullptr,
+                reinterpret_cast<uint64_t*>(out->data()), out_nulls, &out_n);
+    if (ok) EXPECT_EQ(out_n, a.size());
+    return ok;
+  };
+  auto run_add_dist =
+      [](const JitEncodedStage& stg, const std::vector<double>& a,
+         const std::vector<double>& b, const std::vector<double>& c,
+         std::vector<uint64_t>* out, uint64_t* out_nulls) {
+        out->assign(a.size(), 0);
+        *out_nulls = 0;
+        const uint64_t zero_bm = 0;
+        const std::array<EncodedColRuntime, 3> cols{
+            EncodedColRuntime{.data = a.data(),
+                              .null_bm = &zero_bm,
+                              .phys_rows = static_cast<uint32_t>(a.size())},
+            EncodedColRuntime{.data = b.data(),
+                              .null_bm = &zero_bm,
+                              .phys_rows = static_cast<uint32_t>(b.size())},
+            EncodedColRuntime{.data = c.data(),
+                              .null_bm = &zero_bm,
+                              .phys_rows = static_cast<uint32_t>(c.size())},
+        };
+        size_t out_n = 0;
+        const bool ok = stg.Run(cols, nullptr, nullptr, a.size(), nullptr,
+                                out->data(), out_nulls, &out_n);
+        if (ok) EXPECT_EQ(out_n, a.size());
+        return ok;
+      };
+
+  std::vector<double> div_out;
+  std::vector<uint64_t> dist_out;
+  uint64_t out_nulls = 0;
+  ASSERT_TRUE(run_div(*div_stg, {6.0, 0.0, 5.0}, {2.0, 4.0, 2.0}, 0, 1ULL << 2,
+                      &div_out, &out_nulls));
+  EXPECT_EQ(div_out[0], 3.0);
+  EXPECT_EQ(div_out[1], 0.0);
+  EXPECT_TRUE((out_nulls & (1ULL << 2)) != 0);
+  ASSERT_TRUE(run_add_dist(*add_stg, {1.0, 2.0, 0.0}, {2.0, 3.0, 0.0},
+                           {3.0, 6.0, -0.0}, &dist_out, &out_nulls));
+  EXPECT_EQ(dist_out[0], 0ULL);
+  EXPECT_EQ(dist_out[1], 1ULL);
+  EXPECT_EQ(dist_out[2], 0ULL);
+
+  // Guarded finite compiles must record proven double-range folds.
+  jit_detail::FlushJitStatsForTest();
+  const auto stats_path =
+      dump_dir / ("jit_stats-" + std::to_string(platform::GetPid()) + ".json");
+  ASSERT_TRUE(fs::exists(stats_path));
+  std::ifstream ifs(stats_path);
+  const std::string stats_json((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+  const std::string key = "\"double_range_proven\":";
+  const size_t pos = stats_json.find(key);
+  ASSERT_NE(pos, std::string::npos) << stats_json;
+  const uint64_t proven =
+      std::strtoull(stats_json.c_str() + pos + key.size(), nullptr, 10);
+  // Both `a / b` (`IsFinite(a)`, `IsFinite(b)`, `IsInf(a/b)`) and
+  // `(a + b) IS DISTINCT FROM c` (`IsNaN(a+b)`) fold.
+  EXPECT_GE(proven, 4U) << stats_json;
+
+  // Inf / NaN ZoneMaps stay un-folded and preserve exact IEEE-754 semantics.
+  const std::array<Guard<const ZoneMap*>, 2> zms_div_inf{
+      Guard<const ZoneMap*>{&zm_inf}, Guard<const ZoneMap*>{&zm_b_pos}};
+  const std::array<Guard<const ZoneMap*>, 2> zms_div_nan{
+      Guard<const ZoneMap*>{&zm_nan}, Guard<const ZoneMap*>{&zm_b_pos}};
+  const std::array<Guard<const ZoneMap*>, 3> zms_add_nan{
+      Guard<const ZoneMap*>{&zm_nan}, Guard<const ZoneMap*>{&zm_b_zero},
+      Guard<const ZoneMap*>{nullptr}};
+  const StageInputGuards g_div_inf{.zone_maps = zms_div_inf};
+  const StageInputGuards g_div_nan{.zone_maps = zms_div_nan};
+  const StageInputGuards g_add_nan{.zone_maps = zms_add_nan};
+  const auto div_inf =
+      JitEncodedStage::Compile(div_prog, specs2, false, &g_div_inf);
+  const auto div_nan =
+      JitEncodedStage::Compile(div_prog, specs2, false, &g_div_nan);
+  const auto add_nan =
+      JitEncodedStage::Compile(add_dist_prog, specs3, false, &g_add_nan);
+  ASSERT_TRUE(div_inf.has_value() && div_nan.has_value() &&
+              add_nan.has_value());
+  ASSERT_TRUE(
+      run_div(*div_inf, {kInf, 1.0}, {2.0, 2.0}, 0, 0, &div_out, &out_nulls));
+  EXPECT_TRUE(std::isinf(div_out[0]) && div_out[0] > 0);
+  EXPECT_EQ(div_out[1], 0.5);
+  EXPECT_FALSE(run_div(*div_inf, {1e308}, {0.5}, 0, 0, &div_out, &out_nulls));
+  ASSERT_TRUE(run_div(*div_nan, {kNan}, {2.0}, 0, 0, &div_out, &out_nulls));
+  EXPECT_TRUE(std::isnan(div_out[0]));
+  ASSERT_TRUE(run_add_dist(*add_nan, {kNan, kNan}, {1.0, 1.0}, {kNan, 1.0},
+                           &dist_out, &out_nulls));
+  EXPECT_EQ(dist_out[0], 0ULL);
+  EXPECT_EQ(dist_out[1], 1ULL);
+}
+
 TEST(StageOptTest, EncodedStageWidenedIntRangeCacheKeysAndTierDParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT disabled";
   const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", "a");

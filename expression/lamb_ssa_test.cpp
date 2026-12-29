@@ -5306,6 +5306,113 @@ TEST(LambSsaTest, FactTableValueFactAlwaysNullFolds) {
   EXPECT_EQ(ir.find("is_null"), std::string::npos) << ir;
 }
 
+TEST(LambSsaTest, FactTableSurvivesDerivedOpTransferFunctions) {
+  auto make_derived_prog = [](std::string name, bool with_facts,
+                              bool use_fdiv_sel) {
+    LambSsaBuilder b(std::move(name), SsaType::I64(), "tl_derived_facts");
+    const SsaValueId p_cond =
+        b.AddParam(SsaParam{.name = "cond", .type = SsaType::Bool(1)});
+    const SsaValueId p_a =
+        b.AddParam(SsaParam{.name = "a", .type = SsaType::F64()});
+    const SsaValueId p_b =
+        b.AddParam(SsaParam{.name = "b", .type = SsaType::F64()});
+    const SsaValueId p_i =
+        b.AddParam(SsaParam{.name = "i", .type = SsaType::I64()});
+    const SsaValueId p_j =
+        b.AddParam(SsaParam{.name = "j", .type = SsaType::I64()});
+
+    const SsaValueId fadd = b.FAdd(p_a, p_b);
+    const SsaValueId fdiv = b.FDiv(p_a, p_b);
+    const SsaValueId fsel = b.Select(p_cond, fadd, fdiv);
+    const SsaValueId target = use_fdiv_sel ? fsel : fadd;
+
+    // Derived integer ops whose inputs have wide-but-overflow-free ranges so
+    // transfer functions overwrite `ranges[id]`/`known_bits[id]` unless seeded
+    // value facts are re-applied.
+    const SsaValueId iadd = b.Add(p_i, p_j, SsaCheckMode::kNsw);
+    const SsaValueId isel = b.Select(p_cond, iadd, p_j);
+    const SsaValueId ovf_add =
+        b.Add(iadd, b.ConstI64(INT64_MAX - 60), SsaCheckMode::kCheckedOvf);
+    const SsaValueId ovf_sel =
+        b.Add(isel, b.ConstI64(INT64_MAX - 60), SsaCheckMode::kCheckedOvf);
+    const SsaValueId fin_fadd = b.IsFinite(b.BitCast(fadd, SsaType::I64()));
+    const SsaValueId nan_fdiv = b.IsNaN(fdiv);
+    const SsaValueId fin_target = b.IsFinite(b.BitCast(target, SsaType::I64()));
+    const SsaValueId keep = b.And(fin_fadd, b.And(b.Not(nan_fdiv), fin_target));
+    const SsaValueId sum = b.Add(ovf_add, ovf_sel, SsaCheckMode::kWrap);
+    b.Return(b.Select(keep, sum, b.ConstI64(-1)));
+
+    LambSsaProgram prog = std::move(b).Finish();
+    if (with_facts) {
+      // Wide finite inputs: `FAdd`/`FDiv` transfers produce `Full()` / `Inf`,
+      // so folding depends on the seeded value facts surviving transfer.
+      const SsaFact wide_f{.double_range = DoubleRange::Finite(-1e308, 1e308),
+                           .double_range_strength = FactStrength::kGuarded};
+      prog.facts.SetSlotFact(1, wide_f);
+      prog.facts.SetSlotFact(2, wide_f);
+      const SsaFact tight_f{.double_range = DoubleRange::Finite(-10.0, 10.0),
+                            .double_range_strength = FactStrength::kGuarded};
+      prog.facts.SetValueFact(fadd, tight_f);
+      prog.facts.SetValueFact(fdiv, tight_f);
+      prog.facts.SetValueFact(fsel, tight_f);
+
+      // `i, j in [0, 1000]` makes `iadd` overflow-free with computed range
+      // `[0, 2000]`, which cannot prove `ovf_add`/`ovf_sel` safe without the
+      // tighter seeded `[0, 50]` value facts on `iadd` and `isel`.
+      const SsaFact wide_i{.int_range = IntRange::Bounded(0, 1000),
+                           .int_range_strength = FactStrength::kProven};
+      prog.facts.SetSlotFact(3, wide_i);
+      prog.facts.SetSlotFact(4, wide_i);
+      const SsaFact tight_i{.int_range = IntRange::Bounded(0, 50),
+                            .int_range_strength = FactStrength::kGuarded};
+      prog.facts.SetValueFact(iadd, tight_i);
+      prog.facts.SetValueFact(isel, tight_i);
+    }
+    return prog;
+  };
+
+  LambSsaProgram folded = make_derived_prog("derived_facts_on", true, true);
+  ASSERT_TRUE(VerifyLambSsa(folded).ok());
+  const auto st = OptimizeLambSsa(folded);
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_EQ(st.Value().double_range_proven, 3U);
+  EXPECT_EQ(st.Value().ovf_checks_elided, 2U);
+  EXPECT_GE(st.Value().const_cmp_folded, 3U);
+  EXPECT_TRUE(VerifyLambSsa(folded).ok());
+  const std::string folded_ir = ExplainLambSsa(folded);
+  EXPECT_EQ(folded_ir.find("is_finite"), std::string::npos) << folded_ir;
+  EXPECT_EQ(folded_ir.find("is_nan"), std::string::npos) << folded_ir;
+
+  // Negative case: without seeded derived facts, none of these fold.
+  LambSsaProgram no_facts = make_derived_prog("derived_facts_off", false, true);
+  const auto nst = OptimizeLambSsa(no_facts);
+  ASSERT_TRUE(nst.HasValue()) << nst.GetStatus().GetMessage();
+  EXPECT_EQ(nst.Value().double_range_proven, 0U);
+  EXPECT_EQ(nst.Value().ovf_checks_elided, 0U);
+  const std::string no_facts_ir = ExplainLambSsa(no_facts);
+  EXPECT_NE(no_facts_ir.find("is_finite"), std::string::npos) << no_facts_ir;
+  EXPECT_NE(no_facts_ir.find("is_nan"), std::string::npos) << no_facts_ir;
+
+  // Tier D (`enable_lattice_fold = false`) leaves all checks untouched.
+  LambSsaProgram tier_d = make_derived_prog("derived_facts_tier_d", true, true);
+  LambSsaOptOptions d_opts;
+  d_opts.enable_lattice_fold = false;
+  const auto dst = OptimizeLambSsa(tier_d, d_opts);
+  ASSERT_TRUE(dst.HasValue()) << dst.GetStatus().GetMessage();
+  EXPECT_EQ(dst.Value().double_range_proven, 0U);
+  EXPECT_EQ(dst.Value().ovf_checks_elided, 0U);
+  const std::string tier_d_ir = ExplainLambSsa(tier_d);
+  EXPECT_NE(tier_d_ir.find("is_finite"), std::string::npos) << tier_d_ir;
+  EXPECT_NE(tier_d_ir.find("is_nan"), std::string::npos) << tier_d_ir;
+
+  // Verify `fadd` seeded fact alone (without `fsel` fact) still folds cleanly.
+  LambSsaProgram fadd_only =
+      make_derived_prog("derived_facts_fadd", true, false);
+  const auto fst = OptimizeLambSsa(fadd_only);
+  ASSERT_TRUE(fst.HasValue()) << fst.GetStatus().GetMessage();
+  EXPECT_EQ(fst.Value().double_range_proven, 3U);
+}
+
 TEST(LambSsaTest, SpecBitsEliminatesDeadBranchesAndEnforcesVariantCap) {
   constexpr uint64_t kBit0 = uint64_t{1} << 0;
   constexpr uint64_t kBit2 = uint64_t{1} << 2;

@@ -2901,6 +2901,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
           default:
             break;
         }
+        seed_facts_for_inst(id, inst);
         continue;
       }
 
@@ -2918,6 +2919,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
             continue;
           }
           set_kb_safe(id, KnownBits::Not(masked_kb(a)));
+          seed_facts_for_inst(id, inst);
         } else if (inst.op_count == 2U &&
                    (inst.op == SsaOp::kAnd || inst.op == SsaOp::kOr ||
                     inst.op == SsaOp::kXor)) {
@@ -2992,6 +2994,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
           } else if (inst.op == SsaOp::kXor) {
             set_kb_safe(id, KnownBits::Xor(masked_kb(a), masked_kb(b)));
           }
+          seed_facts_for_inst(id, inst);
           if (try_fold_from_kb()) continue;
         }
       }
@@ -3022,6 +3025,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
             }
             ranges[id] = zr;
           }
+          seed_facts_for_inst(id, inst);
           refine_int_from_kb(id, inst_ty);
           if (try_fold_from_kb()) continue;
         }
@@ -3128,6 +3132,8 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
             refine_int_from_kb(id, inst_ty);
           }
         }
+        seed_facts_for_inst(id, inst);
+        refine_int_from_kb(id, inst_ty);
 
         // Constant folding for scalar & uniform-splat integer ops.
         if (ca && cb && inst.check_mode != SsaCheckMode::kCheckedOvf) {
@@ -3267,6 +3273,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         } else if (is_int_up_to_64(inst_ty)) {
           ranges[id] = IntRange::Union(ranges[t], ranges[f]);
           set_kb_safe(id, KnownBits::Union(masked_kb(t), masked_kb(f)));
+          seed_facts_for_inst(id, inst);
           refine_int_from_kb(id, inst_ty);
           (void)try_fold_from_kb();
         }
