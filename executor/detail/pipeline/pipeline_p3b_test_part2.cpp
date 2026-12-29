@@ -24378,6 +24378,590 @@ TEST(PipelineP3bTest, A4L12JoinPartitionChainAndConsecutiveBlockingChainE2E) {
   EXPECT_TRUE(gj_agg->DescribePartitionChainParticipant(jc.get()).has_value());
 }
 
+TEST(PipelineP3bTest, A4L12HashJoinChainAutoWireGuardsAndParity) {
+  const std::string db_name = "p5_a4_l12_hj_chain_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&db] { db->DeleteAll(); });
+  auto sorted_rows = [](std::vector<Row> rows) {
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      return a.ToString() < b.ToString();
+    });
+    return rows;
+  };
+  auto make_rows = [](int count, int mod, int64_t val_base, bool include_nulls,
+                      bool dup_keys) {
+    std::vector<Row> rows;
+    rows.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      Value k = (include_nulls && i % 19 == 0)
+                    ? Value()
+                    : Value(static_cast<int64_t>(dup_keys ? (i % mod) : i));
+      rows.emplace_back(
+          std::vector<Value>{k, Value(static_cast<int64_t>(i % 7)),
+                             Value(val_base + static_cast<int64_t>(i % 13))});
+    }
+    return rows;
+  };
+  auto make_str_rows = [](int count, bool mixed_case) {
+    std::vector<Row> rows;
+    rows.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      if (i % 17 == 0) {
+        rows.emplace_back(std::vector<Value>{Value(), Value(int64_t{i})});
+      } else {
+        std::string s = "k" + std::to_string(i % 25);
+        if (mixed_case && i % 2 == 1) s[0] = 'K';
+        rows.emplace_back(
+            std::vector<Value>{Value(std::move(s)), Value(int64_t{i})});
+      }
+    }
+    return rows;
+  };
+
+  const Schema a_s(
+      "a", {Column("k", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("va", ValueType::kInt64)});
+  const Schema b_s(
+      "b", {Column("k", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("vb", ValueType::kInt64)});
+  const Schema c_s(
+      "c", {Column("k", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("vc", ValueType::kInt64)});
+  const Schema ab_s = a_s + b_s;
+  const Schema abc_s = ab_s + c_s;
+  const Schema agg_out_s(
+      "ao", {Column("k", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  const Schema win_out_s =
+      abc_s + Schema("wo", {Column("rn", ValueType::kInt64)});
+
+  const auto rows_a = make_rows(240, 29, 10, /*include_nulls=*/true, true);
+  const auto rows_b = make_rows(180, 23, 20, /*include_nulls=*/true, true);
+  const auto rows_c = make_rows(160, 19, 30, /*include_nulls=*/true, true);
+  const std::vector<Row> rows_empty;
+
+  struct ChainCfg {
+    std::string label;
+    JoinKind k0{JoinKind::kInner};
+    JoinKind k1{JoinKind::kInner};
+    std::vector<slot_t> l0{0}, r0{0}, l1{0}, r1{0};
+    std::vector<bool> ns0{}, ns1{};
+    bool build_left0{false}, build_left1{false};
+    bool preserve_order0{false}, preserve_order1{false};
+    bool empty_b{false}, empty_c{false}, empty_a{false};
+    bool share_b_probe_src{false};
+    bool with_agg{false};
+    bool with_window{false};
+    bool with_distinct{false};
+    bool with_post_filter{false};
+    bool with_mid_filter{false};
+    bool with_alt_out0{false};
+    bool expect_chain_2{false};  // stages=[0,1,2]
+    bool expect_any_chain{false};
+    size_t dop{1};
+  };
+
+  auto run_cfg = [&](const ChainCfg& cfg, bool constrained,
+                     std::string* explain_out, size_t* query_used_after) {
+    const auto& ra = cfg.empty_a ? rows_empty : rows_a;
+    const auto& rb = cfg.empty_b ? rows_empty : rows_b;
+    const auto& rc = cfg.empty_c ? rows_empty : rows_c;
+    const bool j0_left_only =
+        cfg.k0 == JoinKind::kSemi || cfg.k0 == JoinKind::kAnti ||
+        cfg.k0 == JoinKind::kMark || cfg.k0 == JoinKind::kNullAwareAnti;
+    const bool j1_left_only =
+        cfg.k1 == JoinKind::kSemi || cfg.k1 == JoinKind::kAnti ||
+        cfg.k1 == JoinKind::kMark || cfg.k1 == JoinKind::kNullAwareAnti;
+    Schema s0_out = j0_left_only ? a_s : ab_s;
+    if (cfg.k0 == JoinKind::kMark) {
+      s0_out = a_s + Schema("m0", {Column("mark0", ValueType::kInt64)});
+    }
+    Schema s1_out = j1_left_only ? s0_out : (s0_out + c_s);
+    if (cfg.k1 == JoinKind::kMark) {
+      s1_out = s0_out + Schema("m1", {Column("mark1", ValueType::kInt64)});
+    }
+    OocHashJoinSpec sp0;
+    sp0.left_cols = cfg.l0;
+    sp0.right_cols = cfg.r0;
+    sp0.left_schema = a_s;
+    sp0.right_schema = b_s;
+    sp0.kind = cfg.k0;
+    sp0.key_null_safe = cfg.ns0;
+    sp0.build_left = cfg.build_left0;
+    sp0.preserve_probe_order = cfg.preserve_order0;
+    sp0.estimated_build_bytes = 128U << 10;
+    sp0.estimated_probe_rows = 240U;
+
+    OocHashJoinSpec sp1;
+    sp1.left_cols = cfg.l1;
+    sp1.right_cols = cfg.r1;
+    sp1.left_schema = s0_out;
+    sp1.right_schema = c_s;
+    sp1.kind = cfg.k1;
+    sp1.key_null_safe = cfg.ns1;
+    sp1.build_left = cfg.build_left1;
+    sp1.preserve_probe_order = cfg.preserve_order1;
+    sp1.estimated_build_bytes = 128U << 10;
+    sp1.estimated_probe_rows = 240U;
+
+    auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+    auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+    if (cfg.with_alt_out0 && !j0_left_only) {
+      // Permute s0_out as [b.k, b.k2, b.vb, a.k, a.k2, a.va] (3..5, 0..2).
+      jc0->output_layout.slots = {3, 4, 5, 0, 1, 2};
+    }
+
+    auto src_a = std::make_shared<RowVectorSource>(ra);
+    auto src_b =
+        cfg.share_b_probe_src ? src_a : std::make_shared<RowVectorSource>(rb);
+    auto src_c = std::make_shared<RowVectorSource>(rc);
+    std::vector<std::shared_ptr<PipelineOperator>> mid_ops;
+    if (cfg.with_mid_filter) {
+      mid_ops.push_back(std::make_shared<FilterOp>(
+          BinaryExpressionExp(ColumnValueExp("va"),
+                              BinaryOperation::kGreaterThanEquals,
+                              ConstantValueExp(Value(int64_t{10}))),
+          s0_out));
+    }
+    auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc0, src_a, std::vector<std::shared_ptr<PipelineOperator>>{}, "J0");
+    auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, p0, std::move(mid_ops), "J1");
+
+    PipelineGraph g;
+    g.requested_dop = cfg.dop;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "B0",
+        .source = src_b,
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "B1",
+        .source = src_c,
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+    });
+    std::vector<std::shared_ptr<PipelineOperator>> post_ops;
+    if (cfg.with_post_filter) {
+      post_ops.push_back(std::make_shared<FilterOp>(
+          BinaryExpressionExp(ColumnValueExp("va"),
+                              BinaryOperation::kGreaterThan,
+                              ConstantValueExp(Value(int64_t{11}))),
+          s1_out));
+    }
+    std::shared_ptr<PipelineSink> sink;
+    if (cfg.with_agg) {
+      sink = std::make_shared<OocGroupAggSink>(
+          s1_out, std::vector<Expression>{ColumnValueExp("k")},
+          std::vector<Expression>{
+              AggregateExpressionExp(AggregationType::kCount, nullptr)},
+          agg_out_s, "GroupAgg");
+      g.output_schema = agg_out_s;
+    } else if (cfg.with_distinct) {
+      sink = std::make_shared<OocDistinctSink>(s1_out, std::vector<slot_t>{0},
+                                               "Distinct");
+      g.output_schema = s1_out;
+    } else if (cfg.with_window) {
+      auto win_call = std::make_shared<WindowFunctionCallExpression>();
+      win_call->function = "SUM";
+      win_call->args = {ColumnValueExp("va")};
+      win_call->partition_by = {ColumnValueExp("k")};
+      std::vector<NamedExpression> wouts;
+      wouts.emplace_back("s_va", Expression(std::move(win_call)));
+      Schema wo = s1_out + Schema("wo", {Column("s_va", ValueType::kInt64)});
+      sink = std::make_shared<OocWindowSink>(s1_out, wo, wouts, false, true);
+      g.output_schema = wo;
+    } else {
+      g.output_schema = s1_out;
+    }
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "P",
+        .source = p1,
+        .operators = std::move(post_ops),
+        .sink = std::move(sink),
+    });
+
+    auto ro = db->BeginReadOnlyContext();
+    std::optional<TestKnobsGuard> guard;
+    if (constrained) {
+      guard.emplace(size_t{64} << 10, /*always_spill=*/true);
+    }
+    std::vector<Row> out;
+    std::string exp;
+    {
+      PipelineExecutor exec(&ro, std::move(g));
+      out = DrainExecutor(&exec);
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess) << cfg.label;
+      exp = exec.ExplainPipeline();
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess) << cfg.label;
+    if (explain_out != nullptr) *explain_out = std::move(exp);
+    if (query_used_after != nullptr) {
+      *query_used_after = ProcessMemoryBudget::Global().QueryUsed();
+    }
+    return sorted_rows(std::move(out));
+  };
+
+  const size_t base_query_used = ProcessMemoryBudget::Global().QueryUsed();
+  const std::vector<ChainCfg> cfgs = {
+      {.label = "inner_inner_root_dop1",
+       .expect_chain_2 = true,
+       .expect_any_chain = true,
+       .dop = 1},
+      {.label = "inner_inner_root_dop2",
+       .expect_chain_2 = true,
+       .expect_any_chain = true,
+       .dop = 2},
+      {.label = "inner_inner_root_dop4",
+       .expect_chain_2 = true,
+       .expect_any_chain = true,
+       .dop = 4},
+      {.label = "inner_inner_post_filter",
+       .with_post_filter = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "inner_inner_mid_filter",
+       .with_mid_filter = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "inner_inner_agg",
+       .with_agg = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "inner_inner_distinct",
+       .with_distinct = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "inner_inner_window",
+       .with_window = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "left_left_agg",
+       .k0 = JoinKind::kLeftOuter,
+       .k1 = JoinKind::kLeftOuter,
+       .with_agg = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "semi_anti_root",
+       .k0 = JoinKind::kSemi,
+       .k1 = JoinKind::kAnti,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "inner_on_j0_right_key_alt_layout",
+       .l1 = {0},  // slot 0 after permutation [3,4,5,0,1,2] is b.k
+       .with_agg = true,
+       .with_alt_out0 = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "left_outer_j1_on_j0_right_key_rejects_j0",
+       .k0 = JoinKind::kLeftOuter,
+       .l1 = {3},  // b.k after LEFT OUTER JOIN
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "reversed_composite_keys",
+       .l0 = {0, 1},
+       .r0 = {0, 1},
+       .l1 = {1, 0},
+       .r1 = {1, 0},
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "superset_k0_subset_k1",
+       .l0 = {0},
+       .r0 = {0},
+       .l1 = {0, 1},
+       .r1 = {0, 1},
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "key_mismatch_rejected",
+       .l0 = {0},
+       .r0 = {0},
+       .l1 = {1},
+       .r1 = {1},
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "build_left_rejected",
+       .build_left1 = true,
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "preserve_probe_order_rejected",
+       .preserve_order0 = true,
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "null_safe_rejected",
+       .ns0 = {true},
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "right_outer_rejected",
+       .k1 = JoinKind::kRightOuter,
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "full_outer_rejected",
+       .k0 = JoinKind::kFullOuter,
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "mark_rejected",
+       .k0 = JoinKind::kMark,
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "null_aware_anti_rejected",
+       .k1 = JoinKind::kNullAwareAnti,
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "shared_build_probe_src_rejected",
+       .share_b_probe_src = true,
+       .expect_chain_2 = false,
+       .expect_any_chain = false},
+      {.label = "empty_build0_inner",
+       .empty_b = true,
+       .with_agg = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "empty_build1_semi",
+       .k0 = JoinKind::kLeftOuter,
+       .k1 = JoinKind::kSemi,
+       .empty_c = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "empty_build1_left_outer",
+       .k0 = JoinKind::kInner,
+       .k1 = JoinKind::kLeftOuter,
+       .empty_c = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+      {.label = "empty_probe_left_outer",
+       .k0 = JoinKind::kLeftOuter,
+       .k1 = JoinKind::kAnti,
+       .empty_a = true,
+       .expect_chain_2 = true,
+       .expect_any_chain = true},
+  };
+
+  for (const ChainCfg& cfg : cfgs) {
+    const auto mem_rows = run_cfg(cfg, /*constrained=*/false, nullptr, nullptr);
+    std::string explain_text;
+    size_t used_after = 0;
+    const auto chain_rows =
+        run_cfg(cfg, /*constrained=*/true, &explain_text, &used_after);
+    EXPECT_EQ(chain_rows, mem_rows) << cfg.label;
+    EXPECT_EQ(used_after, base_query_used) << cfg.label;
+    if (cfg.expect_chain_2) {
+      EXPECT_NE(explain_text.find("JoinPartitionChain(stages=[0,1,2]"),
+                std::string::npos)
+          << cfg.label << "\n"
+          << explain_text;
+      EXPECT_NE(explain_text.find("partition_chains=1/"), std::string::npos)
+          << cfg.label << "\n"
+          << explain_text;
+    } else if (!cfg.expect_any_chain) {
+      EXPECT_EQ(explain_text.find("JoinPartitionChain("), std::string::npos)
+          << cfg.label << "\n"
+          << explain_text;
+    }
+  }
+
+  // Collation and probe_may_promote_ci safety checks on VARCHAR keys.
+  auto run_str_chain = [&](Collation c0, Collation c1, bool promote0,
+                           bool promote1, bool mixed_case,
+                           std::string* explain_out) {
+    Column ak("k", ValueType::kVarChar);
+    ak.SetCollation(static_cast<uint8_t>(c0));
+    Column bk("k", ValueType::kVarChar);
+    bk.SetCollation(static_cast<uint8_t>(c0));
+    Column ck("k", ValueType::kVarChar);
+    ck.SetCollation(static_cast<uint8_t>(c1));
+    Schema sa("sa", {ak, Column("va", ValueType::kInt64)});
+    Schema sb("sb", {bk, Column("vb", ValueType::kInt64)});
+    Schema sc("sc", {ck, Column("vc", ValueType::kInt64)});
+    OocHashJoinSpec sp0;
+    sp0.left_cols = {0};
+    sp0.right_cols = {0};
+    sp0.left_schema = sa;
+    sp0.right_schema = sb;
+    sp0.kind = JoinKind::kInner;
+    sp0.estimated_build_bytes = 128U << 10;
+    sp0.estimated_probe_rows = 120U;
+    OocHashJoinSpec sp1;
+    sp1.left_cols = {0};
+    sp1.right_cols = {0};
+    sp1.left_schema = sa + sb;
+    sp1.right_schema = sc;
+    sp1.kind = JoinKind::kInner;
+    sp1.estimated_build_bytes = 128U << 10;
+    sp1.estimated_probe_rows = 120U;
+
+    auto jc0 = std::make_shared<OocHashJoinContext>(sp0);
+    auto jc1 = std::make_shared<OocHashJoinContext>(sp1);
+    auto ra = make_str_rows(120, mixed_case);
+    auto rb = make_str_rows(90, false);
+    auto rc = make_str_rows(80, mixed_case);
+
+    PipelineGraph g;
+    g.output_schema = sa + sb + sc;
+    g.requested_dop = 1;
+    auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc0, std::make_shared<RowVectorSource>(ra),
+        std::vector<std::shared_ptr<PipelineOperator>>{}, "J0");
+    auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, p0, std::vector<std::shared_ptr<PipelineOperator>>{}, "J1");
+    jc0->probe_may_promote_ci = promote0;
+    jc1->probe_may_promote_ci = promote1;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "B0",
+        .source = std::make_shared<RowVectorSource>(rb),
+        .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "B1",
+        .source = std::make_shared<RowVectorSource>(rc),
+        .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+    });
+    g.stages.push_back(PipelineStage{.id = 2, .name = "P", .source = p1});
+    auto ro = db->BeginReadOnlyContext();
+    TestKnobsGuard guard(size_t{64} << 10, /*always_spill=*/true);
+    PipelineExecutor exec(&ro, std::move(g));
+    auto out = DrainExecutor(&exec);
+    const Status st = exec.GetStatus();
+    if (explain_out != nullptr) *explain_out = exec.ExplainPipeline();
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return std::pair{st, sorted_rows(std::move(out))};
+  };
+
+  {
+    std::string exp_mismatch_coll;
+    auto [st, rows] =
+        run_str_chain(Collation::kCaseInsensitive, Collation::kBinary, false,
+                      false, true, &exp_mismatch_coll);
+    (void)rows;
+    (void)st;
+    EXPECT_EQ(exp_mismatch_coll.find("JoinPartitionChain("), std::string::npos)
+        << exp_mismatch_coll;
+  }
+  {
+    std::string exp_mismatch_promote;
+    auto [st, rows] = run_str_chain(Collation::kNone, Collation::kNone, true,
+                                    false, false, &exp_mismatch_promote);
+    EXPECT_EQ(st, Status::kSuccess);
+    EXPECT_EQ(exp_mismatch_promote.find("JoinPartitionChain("),
+              std::string::npos)
+        << exp_mismatch_promote;
+  }
+  {
+    std::string exp_bin_promote;
+    auto [st, rows] = run_str_chain(Collation::kBinary, Collation::kBinary,
+                                    true, true, false, &exp_bin_promote);
+    EXPECT_EQ(st, Status::kSuccess);
+    EXPECT_EQ(exp_bin_promote.find("JoinPartitionChain("), std::string::npos)
+        << exp_bin_promote;
+  }
+  {
+    std::string exp_same_ci;
+    auto [st, rows] =
+        run_str_chain(Collation::kCaseInsensitive, Collation::kCaseInsensitive,
+                      false, false, true, &exp_same_ci);
+    EXPECT_EQ(st, Status::kSuccess);
+    EXPECT_FALSE(rows.empty());
+    EXPECT_NE(exp_same_ci.find("JoinPartitionChain(stages=[0,1,2]"),
+              std::string::npos)
+        << exp_same_ci;
+  }
+
+  // SQL E2E 3-table chain (A ⋈ B) ⋈ C and (A ⋈ B) ⋈ C -> GroupAgg/Window.
+  SqlEngine eng(*db);
+  auto exec_dml = [&](const std::string& sql) {
+    TransactionContext tx = db->BeginContext();
+    auto ex_or = eng.Prepare(tx, sql);
+    ASSERT_TRUE(ex_or.HasValue()) << sql << ": " << eng.LastError();
+    (void)DrainExecutor(ex_or.Value().get());
+    ASSERT_EQ(ex_or.Value()->GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess) << sql;
+  };
+  exec_dml("CREATE TABLE hc_a (id INT64 PRIMARY KEY, k INT64, va INT64)");
+  exec_dml("CREATE TABLE hc_b (id INT64 PRIMARY KEY, k INT64, vb INT64)");
+  exec_dml("CREATE TABLE hc_c (id INT64 PRIMARY KEY, k INT64, vc INT64)");
+  for (int base = 0; base < 300; base += 150) {
+    std::ostringstream ia, ib, ic;
+    ia << "INSERT INTO hc_a VALUES ";
+    ib << "INSERT INTO hc_b VALUES ";
+    ic << "INSERT INTO hc_c VALUES ";
+    for (int i = base; i < base + 150; ++i) {
+      if (i > base) {
+        ia << ",";
+        ib << ",";
+        ic << ",";
+      }
+      if (i % 29 == 0) {
+        ia << "(" << i << ",NULL," << i << ")";
+        ib << "(" << i << ",NULL," << i << ")";
+        ic << "(" << i << ",NULL," << i << ")";
+      } else {
+        ia << "(" << i << "," << (i % 23) << "," << (i % 11) << ")";
+        ib << "(" << i << "," << (i % 17) << "," << (i % 7) << ")";
+        ic << "(" << i << "," << (i % 19) << "," << (i % 5) << ")";
+      }
+    }
+    exec_dml(ia.str());
+    exec_dml(ib.str());
+    exec_dml(ic.str());
+  }
+  exec_dml("ANALYZE TABLE hc_a");
+  exec_dml("ANALYZE TABLE hc_b");
+  exec_dml("ANALYZE TABLE hc_c");
+  const std::vector<std::string> sqls = {
+      "SELECT a.k, b.vb, c.vc FROM hc_a a JOIN hc_b b ON a.k = b.k "
+      "JOIN hc_c c ON a.k = c.k",
+      "SELECT a.k, COUNT(*), SUM(a.va + b.vb + c.vc) FROM hc_a a "
+      "JOIN hc_b b ON a.k = b.k JOIN hc_c c ON a.k = c.k "
+      "GROUP BY a.k ORDER BY a.k",
+      "SELECT a.k, SUM(a.va) OVER (PARTITION BY a.k) FROM hc_a a "
+      "JOIN hc_b b ON a.k = b.k ORDER BY a.k",
+  };
+  for (const std::string& sql : sqls) {
+    auto run_sql = [&](bool constrained, std::string* exp_out) {
+      auto ro = db->BeginReadOnlyContext();
+      std::optional<TestKnobsGuard> guard;
+      if (constrained) guard.emplace(size_t{96} << 10, /*always_spill=*/true);
+      auto qor = eng.Prepare(ro, sql);
+      EXPECT_TRUE(qor.HasValue()) << sql << ": " << eng.LastError();
+      std::vector<Row> out;
+      if (qor.HasValue()) {
+        out = DrainExecutor(qor.Value().get());
+        EXPECT_EQ(qor.Value()->GetStatus(), Status::kSuccess) << sql;
+      }
+      EXPECT_EQ(ro.Abort(), Status::kSuccess) << sql;
+      if (exp_out != nullptr) {
+        auto eo = db->BeginReadOnlyContext();
+        auto eor = eng.Prepare(eo, "EXPLAIN ANALYZE " + sql);
+        if (eor.HasValue()) {
+          std::ostringstream oss;
+          for (const Row& r : DrainExecutor(eor.Value().get())) {
+            oss << r.ToString() << "\n";
+          }
+          *exp_out = oss.str();
+        }
+        EXPECT_EQ(eo.Abort(), Status::kSuccess) << sql;
+      }
+      return sorted_rows(std::move(out));
+    };
+    const auto mem = run_sql(false, nullptr);
+    std::string exp;
+    const auto chained = run_sql(true, &exp);
+    EXPECT_EQ(chained, mem) << sql;
+    if (exp.find("Yannakakis+ FullReducer") == std::string::npos) {
+      EXPECT_NE(exp.find("JoinPartitionChain("), std::string::npos)
+          << sql << "\n"
+          << exp;
+    }
+    EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), base_query_used)
+        << sql;
+  }
+}
+
 TEST(PipelineP3bTest, P03LikeFusedStageRunsNativeAndReportsCompileMs) {
   if (!JitInt64Kernels::Available() || !StageEvalEnabled()) GTEST_SKIP();
   const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
