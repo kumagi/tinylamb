@@ -113,8 +113,8 @@ _L25_AMAC_LABEL_RE = re.compile(
     re.M,
 )
 _L29_GP_SUFFIX = (
-    r"\.gp\.(?:init|fill|hash|pf|s1|s2|active|probe|step|compact|drain|done)"
-    rf"(?:\.\d+|\d+)?(?:\.[hbxtemd])?(?:\.\d+|\d+)?{_LLVM_CFG_SUFFIX}"
+    r"\.gp\.(?:init|fill|hash|pf|s1|s2|grp|walk|hop|ret|active|probe|step|"
+    rf"compact|drain|done)(?:\.\d+|\d+)?(?:\.[hbxtemd])?(?:\.\d+|\d+)?{_LLVM_CFG_SUFFIX}"
 )
 _L29_GP_LABEL_RE = re.compile(
     rf"^(?:[A-Za-z0-9_.$-]*{_L29_GP_SUFFIX}:)"
@@ -180,24 +180,25 @@ _CALL_OR_INVOKE_RE = re.compile(r"\b(?:call|invoke)\b")
 # entry points and the subset requiring L7 software prefetch (`@llvm.prefetch`).
 _HT_PROBE_FN_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|bitset|singleton|"
-    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|u128|"
-    r"multi_i64|composite(?:_s[0-9a-f]+)?)|tinylamb_ht_build_flat16|"
-    r"tinylamb_enc_dict_probe)$"
+    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|"
+    r"u128(?:_s[0-9a-f]+)?|multi_i64|composite(?:_s[0-9a-f]+)?)|"
+    r"tinylamb_ht_build_flat16|tinylamb_enc_dict_probe)$"
 )
 _HT_PROBE_STAGE_FN_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|bitset|singleton|"
-    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|u128|"
-    r"multi_i64|composite(?:_s[0-9a-f]+)?)|tinylamb_ht_build_flat16)$"
+    r"swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|singleton))?|"
+    r"u128(?:_s[0-9a-f]+)?|multi_i64|composite(?:_s[0-9a-f]+)?)|"
+    r"tinylamb_ht_build_flat16)$"
 )
 _HT_PROBE_KERNEL_TAG_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:stage|heads|pairs|first_hit|direct|bitset|"
     r"singleton|swiss16|star_step(?:_(?:direct(?:_s[0-9a-f]+)?|bitset|"
-    r"singleton))?|u128|multi_i64|composite(?:_s[0-9a-f]+)?)|"
+    r"singleton))?|u128(?:_s[0-9a-f]+)?|multi_i64|composite(?:_s[0-9a-f]+)?)|"
     r"tinylamb_ht_build_flat16)$"
 )
 _HT_PROBE_PREFETCH_REQ_RE = re.compile(
     r"^(?:tinylamb_ht_probe_(?:heads|pairs|first_hit|direct|swiss16|"
-    r"star_step(?:_direct(?:_s[0-9a-f]+)?)?|u128|multi_i64|"
+    r"star_step(?:_direct(?:_s[0-9a-f]+)?)?|u128(?:_s[4-7])?|multi_i64|"
     r"composite(?:_s[0-9a-f]+)?)|tinylamb_ht_build_flat16)$"
 )
 _PREFETCH_CALL_RE = re.compile(r"\bcall\s+void\s+@llvm\.prefetch")
@@ -482,6 +483,18 @@ DEFAULT_MAX_FNS_BY_KIND: dict[str, int] = {
     "window": 2,
     "sort": 3,
 }
+# Per-kind cap on outlined `internal preserve_mostcc` `cold` `noinline` slow-path
+# helpers excluded from `max_fns_per_module_by_kind` (M14 Hot/Cold ABI split).
+# Keep `group_agg` at 1 so extra or hot helpers still fail `DEFAULT_MAX_FNS_BY_KIND`.
+MAX_COLD_PRESERVE_MOST_HELPERS_BY_KIND: dict[str, int] = {
+    "group_agg": 1,
+    "ht_probe": 1,
+}
+_NON_INTRINSIC_CALLEE_RE = re.compile(
+    r'\b(?:call|invoke)\b([^@\n]*)@(?:"([^"]+)"|([A-Za-z0-9_.$]+))'
+)
+_COLD_ATTR_RE = re.compile(r"\bcold\b")
+_NOINLINE_ATTR_RE = re.compile(r"\bnoinline\b")
 # Calibrated Wave 5 per-kind G5 compile-latency ceilings (ms) for non-Tier-D
 # modules (all strictly below Wave 4 regressions on split kinds: reduce 63.7->
 # 21.3ms, window 45.4->22.0ms, group_agg 56.4->33.5ms, ht_probe 18.0->16.5ms).
@@ -1394,6 +1407,14 @@ def parse_ir_module(
   window_stage_fns = 0
   sort_stage_fns = 0
   defined_fns = 0
+  cold_preserve_most_helpers = 0
+  attr_groups = _parse_attr_group_bodies(post_ir)
+  parsed_fns = list(_iter_ir_functions_with_header(post_ir))
+  cold_preserve_most_fn_names = {
+      fn_name
+      for fn_name, hdr, _body in parsed_fns
+      if _is_cold_preserve_most_helper(hdr, attr_groups)
+  }
   dead_empty_loops = 0
   dead_empty_loop_fns: list[str] = []
   non_align_ptrtoint = 0
@@ -1403,8 +1424,10 @@ def parse_ir_module(
   )
   bc_calls_post = 0
   bc_unlined_fns: list[str] = []
-  for fn_name, _hdr, body in _iter_ir_functions_with_header(post_ir):
+  for fn_name, _hdr, body in parsed_fns:
     defined_fns += 1
+    if fn_name in cold_preserve_most_fn_names:
+      cold_preserve_most_helpers += 1
     # `_warm` / `_gen` kernels loop over rows too, so no suffix is exempt.
     hot_loop_volatile_loads += _count_hot_loop_volatile_loads(body)
     stack_scratch += _count_stack_scratch(body)
@@ -1428,7 +1451,9 @@ def parse_ir_module(
       if _HT_PROBE_PREFETCH_REQ_RE.match(base_name):
         ht_probe_prefetch_req_fns += 1
         ht_probe_prefetch_fns += int(bool(_PREFETCH_CALL_RE.search(body)))
-      ht_probe_helper_calls += len(_NON_INTRINSIC_CALL_RE.findall(body))
+      ht_probe_helper_calls += _count_disallowed_ht_probe_calls(
+          body, cold_preserve_most_fn_names
+      )
     if _ENCODED_READ_FN_RE.match(base_name):
       encoded_read_fns += 1
     if _WINDOW_STAGE_FN_RE.match(base_name):
@@ -1598,6 +1623,7 @@ def parse_ir_module(
       "narrow_lane_vecs": narrow_lane_vecs,
       "module_kind": module_kind,
       "defined_fns": defined_fns,
+      "cold_preserve_most_helpers": cold_preserve_most_helpers,
       "dead_empty_loops": dead_empty_loops,
       "dead_empty_loop_fns": dead_empty_loop_fns,
       "has_alias_scope": has_alias_scope,
@@ -2279,8 +2305,12 @@ def analyze_dump_dir(
           "reduce_sel_scalar_fallback"
       ]
       kind = ir_m["module_kind"]
+      cold_cap = MAX_COLD_PRESERVE_MOST_HELPERS_BY_KIND.get(kind, 0)
+      counted_fns = int(ir_m["defined_fns"]) - min(
+          int(ir_m["cold_preserve_most_helpers"]), cold_cap
+      )
       max_fns_per_module_by_kind[kind] = max(
-          max_fns_per_module_by_kind.get(kind, 0), int(ir_m["defined_fns"])
+          max_fns_per_module_by_kind.get(kind, 0), counted_fns
       )
       dl_cnt = int(ir_m["dead_empty_loops"])
       totals["dead_empty_loops"] += dl_cnt
@@ -3580,6 +3610,81 @@ def _extract_call_fn_attrs(suffix: str) -> str:
   cleaned = _strip_operand_bundles_and_quotes(suffix)
   cut_m = _CALL_SUFFIX_CUT_RE.search(cleaned)
   return cleaned[: cut_m.start()] if cut_m else cleaned
+
+
+def _parse_attr_group_bodies(ir: str) -> dict[str, str]:
+  """Parse comment- and quote-stripped `attributes #N = { ... }` bodies."""
+  groups: dict[str, str] = {}
+  for raw in ir.splitlines():
+    code = raw.split(";", 1)[0].strip()
+    am = _ATTR_GROUP_DEF_RE.match(code)
+    if am:
+      groups[am.group(1)] = _QUOTED_STR_RE.sub(" ", am.group(2))
+  return groups
+
+
+def _is_cold_preserve_most_helper(
+    hdr: str, attr_groups: dict[str, str]
+) -> bool:
+  """Return True iff `hdr` defines an `internal preserve_mostcc` cold noinline fn."""
+  code_hdr = _QUOTED_STR_RE.sub(" ", hdr.split(";", 1)[0])
+  at_idx = code_hdr.find("@")
+  if at_idx < 0:
+    return False
+  sig_prefix = code_hdr[:at_idx]
+  if not (
+      re.search(r"\binternal\b", sig_prefix)
+      and re.search(r"\bpreserve_mostcc\b", sig_prefix)
+  ):
+    return False
+  open_idx = code_hdr.find("(", at_idx)
+  if open_idx < 0:
+    return False
+  close_idx = _find_matching_paren(code_hdr, open_idx)
+  if close_idx < 0:
+    return False
+  tail = code_hdr[close_idx + 1:]
+  combined = tail + " " + " ".join(
+      attr_groups.get(g, "") for g in _ATTR_GROUP_REF_RE.findall(tail)
+  )
+  return bool(
+      _COLD_ATTR_RE.search(combined) and _NOINLINE_ATTR_RE.search(combined)
+  )
+
+
+def _count_disallowed_ht_probe_calls(
+    body: str, cold_preserve_most_fn_names: set[str]
+) -> int:
+  """Count non-intrinsic calls in an `ht_probe` fn excluding verified cold helpers.
+
+  A call is exempted only if:
+    - its callee is a defined (not merely declared) function in the same module
+      already verified by `_is_cold_preserve_most_helper` (`internal` +
+      `preserve_mostcc` + `cold` + `noinline`),
+    - the call site uses `preserve_mostcc` (catching calling-convention
+      mismatches), and
+    - the callee token is immediately followed by `(`.
+  All external, warm, non-`preserve_mostcc`, or malformed calls are counted.
+  """
+  count = 0
+  for raw in body.splitlines():
+    code = raw.split(";", 1)[0]
+    for m in _NON_INTRINSIC_CALL_RE.finditer(code):
+      cm = _NON_INTRINSIC_CALLEE_RE.match(code, m.start())
+      if not cm:
+        count += 1
+        continue
+      call_prefix = cm.group(1)
+      callee = cm.group(2) or cm.group(3)
+      after = code[cm.end():].lstrip()
+      if (
+          callee in cold_preserve_most_fn_names
+          and after.startswith("(")
+          and re.search(r"\bpreserve_mostcc\b", call_prefix)
+      ):
+        continue
+      count += 1
+  return count
 
 
 def _parse_module_fn_attrs(post_ir: str) -> tuple[set[str], set[str]]:

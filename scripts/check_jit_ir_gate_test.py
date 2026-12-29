@@ -5108,6 +5108,250 @@ define i64 @tinylamb_ht_probe_composite_sZZ(ptr readonly %0) {
       with self.assertRaises(ValueError):
         jg._load_scale_up_report_file(bad_path)
 
+  def test_group_agg_allows_single_cold_preserve_most_helper_only(self) -> None:
+    def _write_and_eval(ir_text: str, stem: str = "tinylamb_group_agg-0"):
+      with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / f"{stem}.ll").write_text(ir_text, encoding="utf-8")
+        c = jg.analyze_dump_dir("sql", d, objdump_bin=None)
+        fails, _ = jg.evaluate_gate(
+            "G5",
+            {"sql": c},
+            {"total": 0, "unjustified": 0},
+            allow_missing_stats=True,
+        )
+        return c, fails
+
+    # 1. Valid: 1 main kernel + 1 `internal preserve_mostcc` cold noinline helper via `#N`.
+    ok_ir = (
+        "define i64 @tinylamb_group_agg(ptr %d) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define internal preserve_mostcc i1 @fg.miss.slow(ptr %d) #3 {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+        "attributes #3 = { cold noinline nounwind }\n"
+    )
+    c_ok, f_ok = _write_and_eval(ok_ir)
+    self.assertEqual(c_ok["max_fns_per_module_by_kind"]["group_agg"], 1)
+    self.assertFalse(any("group_agg max_fns/mod" in e for e in f_ok))
+
+    # 2. Rejected: 2nd cold preserve_mostcc helper (3 total fns -> counted=2 > 1).
+    two_helpers_ir = ok_ir + (
+        "define internal preserve_mostcc i1 @fg.oow.slow(ptr %d) cold noinline {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+    )
+    c_two, f_two = _write_and_eval(two_helpers_ir)
+    self.assertEqual(c_two["max_fns_per_module_by_kind"]["group_agg"], 2)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_two))
+
+    # 3. Rejected: missing `noinline`, non-`internal`, or quoted attr spoof.
+    no_noinline_ir = ok_ir.replace("cold noinline nounwind", "cold nounwind")
+    _, f_nni = _write_and_eval(no_noinline_ir)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_nni))
+
+    quoted_spoof_ir = ok_ir.replace(
+        "cold noinline nounwind", '"target-features"="cold noinline"'
+    )
+    _, f_qs = _write_and_eval(quoted_spoof_ir)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_qs))
+
+    exported_ir = ok_ir.replace("define internal preserve_mostcc", "define preserve_mostcc")
+    _, f_exp = _write_and_eval(exported_ir)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_exp))
+
+    # 4. Unlisted kind (`reduce`) still fails closed.
+    red_ir = ok_ir.replace("@tinylamb_group_agg", "@tinylamb_reduce_stage")
+    _, f_red = _write_and_eval(red_ir, stem="tinylamb_reduce_stage-0")
+    self.assertTrue(any("reduce max_fns/mod=2 > 1" in e for e in f_red))
+
+    # 5. Param/fn name containing `preserve_mostcc` must not spoof prefix check.
+    name_spoof_ir = (
+        "define i64 @tinylamb_group_agg(ptr %d) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define internal i1 @preserve_mostcc(ptr %preserve_mostcc) cold noinline {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+    )
+    _, f_ns = _write_and_eval(name_spoof_ir)
+    self.assertTrue(any("group_agg max_fns/mod=2 > 1" in e for e in f_ns))
+
+  def test_ht_probe_allows_single_cold_preserve_most_helper_and_call(self) -> None:
+    def _eval(ir_text: str, stem: str = "tinylamb_ht_probe_u128-0"):
+      with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / f"{stem}.ll").write_text(ir_text, encoding="utf-8")
+        c = jg.analyze_dump_dir("sql", d, objdump_bin=None)
+        fails, _ = jg.evaluate_gate(
+            "G5",
+            {"sql": c},
+            {"total": 0, "unjustified": 0},
+            allow_missing_stats=True,
+        )
+        return c, fails
+
+    ok_ir = (
+        "define i64 @tinylamb_ht_probe_u128(ptr %d) {\n"
+        "entry:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1) #1\n"
+        "  %r = call preserve_mostcc i1 @htc.cont_slow(ptr %d) #3\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define internal preserve_mostcc i1 @htc.cont_slow(ptr %d) #3 {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+        "attributes #1 = { nocallback nofree nosync nounwind willreturn }\n"
+        "attributes #3 = { cold noinline nounwind }\n"
+    )
+    c_ok, f_ok = _eval(ok_ir)
+    self.assertEqual(c_ok["max_fns_per_module_by_kind"]["ht_probe"], 1)
+    self.assertEqual(c_ok["totals"]["ht_probe_helper_calls"], 0)
+    self.assertFalse(any("ht_probe max_fns/mod" in e for e in f_ok))
+    self.assertFalse(any("ht_probe helper calls" in e for e in f_ok))
+
+    # `ht_build_flat16` classifies under `ht_probe` and shares the same rule.
+    build_ir = ok_ir.replace("@tinylamb_ht_probe_u128", "@tinylamb_ht_build_flat16")
+    c_b, f_b = _eval(build_ir, stem="tinylamb_ht_build_flat16-0")
+    self.assertEqual(c_b["max_fns_per_module_by_kind"]["ht_probe"], 1)
+    self.assertEqual(c_b["totals"]["ht_probe_helper_calls"], 0)
+    self.assertFalse(any("ht_probe helper calls" in e for e in f_b))
+
+    # Call-site missing `preserve_mostcc` fails closed.
+    cc_mismatch = ok_ir.replace(
+        "call preserve_mostcc i1 @htc.cont_slow", "call i1 @htc.cont_slow"
+    )
+    c_cc, f_cc = _eval(cc_mismatch)
+    self.assertEqual(c_cc["totals"]["ht_probe_helper_calls"], 1)
+    self.assertTrue(any("ht_probe helper calls=1" in e for e in f_cc))
+
+    # Warm helper (missing `cold noinline`) fails both max_fns and helper calls.
+    warm_ir = ok_ir.replace("cold noinline nounwind", "nounwind")
+    c_w, f_w = _eval(warm_ir)
+    self.assertEqual(c_w["max_fns_per_module_by_kind"]["ht_probe"], 2)
+    self.assertEqual(c_w["totals"]["ht_probe_helper_calls"], 1)
+    self.assertTrue(any("ht_probe max_fns/mod=2 > 1" in e for e in f_w))
+    self.assertTrue(any("ht_probe helper calls=1" in e for e in f_w))
+
+    # External declaration (even with preserve_mostcc + cold + noinline) fails closed.
+    ext_ir = (
+        "define i64 @tinylamb_ht_probe_u128(ptr %d) {\n"
+        "entry:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1)\n"
+        "  %r = call preserve_mostcc i1 @ext.slow(ptr %d) #3\n"
+        "  ret i64 0\n"
+        "}\n"
+        "declare preserve_mostcc i1 @ext.slow(ptr %d) #3\n"
+        "attributes #3 = { cold noinline nounwind }\n"
+    )
+    c_ext, f_ext = _eval(ext_ir)
+    self.assertEqual(c_ext["totals"]["ht_probe_helper_calls"], 1)
+    self.assertTrue(any("ht_probe helper calls=1" in e for e in f_ext))
+
+    # 2nd cold helper fails `ht_probe max_fns/mod=2 > 1`.
+    two_ir = ok_ir + (
+        "define internal preserve_mostcc i1 @htc.ovf_slow(ptr %d) cold noinline {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+    )
+    c_two, f_two = _eval(two_ir)
+    self.assertEqual(c_two["max_fns_per_module_by_kind"]["ht_probe"], 2)
+    self.assertTrue(any("ht_probe max_fns/mod=2 > 1" in e for e in f_two))
+
+    # Spoof: external symbol in tail call + `preserve_mostcc` name.
+    spoof_ir = (
+        "define i64 @tinylamb_ht_probe_u128(ptr %d) {\n"
+        "entry:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1)\n"
+        "  %r = call preserve_mostcc i1 @htc.cont_slow(ptr %d)\n"
+        "  ret i64 0\n"
+        "}\n"
+        "define internal i1 @htc.cont_slow(ptr %preserve_mostcc) cold noinline {\n"
+        "entry:\n"
+        "  ret i1 false\n"
+        "}\n"
+    )
+    c_sp, f_sp = _eval(spoof_ir)
+    self.assertEqual(c_sp["totals"]["ht_probe_helper_calls"], 1)
+    self.assertTrue(any("ht_probe helper calls=1" in e for e in f_sp))
+
+  def test_ht_probe_u128_specialized_variants_and_l29_gp_labels(self) -> None:
+    u128_spec_ir = (
+        "define i64 @tinylamb_ht_probe_u128_s4(ptr %d) {\n"
+        "entry:\n"
+        "  br label %p.gp.grp\n"
+        "p.gp.grp:\n"
+        "  br label %p.gp.walk\n"
+        "p.gp.walk:\n"
+        "  call void @llvm.prefetch.p0(ptr %d, i32 0, i32 1, i32 1) #1\n"
+        "  br label %p.gp.hop\n"
+        "p.gp.hop:\n"
+        "  br label %p.gp.ret\n"
+        "p.gp.ret:\n"
+        "  ret i64 0\n"
+        "}\n"
+        "attributes #1 = { nocallback nofree nosync nounwind willreturn }\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_ht_probe_u128_s4-0.ll").write_text(
+          u128_spec_ir, encoding="utf-8"
+      )
+      (d / "tinylamb_ht_probe_u128_s0-1.ll").write_text(
+          "define i64 @tinylamb_ht_probe_u128_s0(ptr %d) {\n"
+          "entry:\n"
+          "  ret i64 0\n"
+          "}\n",
+          encoding="utf-8",
+      )
+      (d / "jit_stats-0.json").write_text(
+          json.dumps({
+              "kernels": [
+                  {
+                      "name": "tinylamb_ht_probe_u128_s4-0",
+                      "tag": "tinylamb_ht_probe_u128_s4",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 4,
+                      "rows": 2048,
+                      "compile_us": {"total": 12500.0},
+                  },
+                  {
+                      "name": "tinylamb_ht_probe_u128_s0-1",
+                      "tag": "tinylamb_ht_probe_u128_s0",
+                      "tier": "A",
+                      "compiled": 1,
+                      "executed": 2,
+                      "rows": 512,
+                      "compile_us": {"total": 9500.0},
+                  },
+              ]
+          }),
+          encoding="utf-8",
+      )
+      c = jg.analyze_dump_dir("sql", d, objdump_bin=None)
+      self.assertEqual(c["totals"]["ht_probe_fns"], 2)
+      self.assertEqual(c["totals"]["ht_probe_prefetch_req_fns"], 1)
+      self.assertEqual(c["totals"]["ht_probe_prefetch_fns"], 1)
+      self.assertEqual(c["jit_stats"]["ht_probe_compile_ms"]["count"], 2)
+      su, _ = jg.build_scale_up_report(
+          {"sql": c},
+          stats_paths_by_label={"sql": []},
+          log_paths_by_label={"sql": []},
+      )
+      gp = su["corpora"]["sql"]["gp_active_modules"]
+      self.assertEqual(gp["active_ht_count"], 1)
+      self.assertEqual(gp["ht_kernel_count"], 2)
+      self.assertEqual(gp["pct_of_ht_kernels"], 50.0)
+
 
 if __name__ == "__main__":
   unittest.main()
