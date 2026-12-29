@@ -4618,6 +4618,27 @@ class JoinPartitionChainSource final : public PipelineSource {
     return st;
   }
 
+  static bool HasPotentiallyThrowingOp(
+      const std::vector<std::shared_ptr<PipelineOperator>>& ops) noexcept {
+    for (const auto& op : ops) {
+      if (op == nullptr) continue;
+      if (const auto* f = dynamic_cast<const FilterOp*>(op.get())) {
+        if (f->Predicate() && !SafeToReduceEvaluationCountWithSchema(
+                                  f->Predicate(), f->InputSchema())) {
+          return true;
+        }
+      } else if (const auto* p = dynamic_cast<const ProjectOp*>(op.get())) {
+        for (const auto& ne : p->Expressions()) {
+          if (ne.expression && !SafeToReduceEvaluationCountWithSchema(
+                                   ne.expression, p->InputSchema())) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   Status OpenImpl(PipelineContext* ctx) {
     if (!ctx || steps_.empty() || !probe_source_ ||
         (!sink_factory_ && steps_.size() < 2)) {
@@ -4658,26 +4679,35 @@ class JoinPartitionChainSource final : public PipelineSource {
           &total_build_rows));
       if (total_build_rows == 0 && (step.orig_spec.kind == JoinKind::kInner ||
                                     step.orig_spec.kind == JoinKind::kSemi)) {
-        for (size_t j = 0; j < steps_.size(); ++j) {
-          for (size_t p = 0; p < steps_[j].build_segs.size(); ++p) {
-            SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
-                                           steps_[j].build_segs[p]);
-            steps_[j].build_segs[p] = kInvalidSpillSegmentId;
-          }
-          steps_[j].build_counts.assign(num_parts_, 0);
-          steps_[j].build_bytes.assign(num_parts_, 0);
-          steps_[j].build_ops.clear();
-          steps_[j].build_source.reset();
-          steps_[j].probe_ops.clear();
+        bool has_throwing_op = HasPotentiallyThrowingOp(steps_[0].probe_ops);
+        for (size_t j = i + 1; !has_throwing_op && j < steps_.size(); ++j) {
+          has_throwing_op = HasPotentiallyThrowingOp(steps_[j].build_ops);
         }
-        probe_source_.reset();
-        post_join_ops_.clear();
-        probe_segs_.assign(num_parts_, kInvalidSpillSegmentId);
-        probe_counts_.assign(num_parts_, 0);
-        probe_bytes_.assign(num_parts_, 0);
-        next_part_ = num_parts_;
-        opened_ = true;
-        return Status::kSuccess;
+        for (size_t j = 1; !has_throwing_op && j <= i; ++j) {
+          has_throwing_op = HasPotentiallyThrowingOp(steps_[j].probe_ops);
+        }
+        if (!has_throwing_op) {
+          for (size_t j = 0; j < steps_.size(); ++j) {
+            for (size_t p = 0; p < steps_[j].build_segs.size(); ++p) {
+              SpillStore::DropSegmentIfAlive(spill_store_, spill_store_alive_,
+                                             steps_[j].build_segs[p]);
+              steps_[j].build_segs[p] = kInvalidSpillSegmentId;
+            }
+            steps_[j].build_counts.assign(num_parts_, 0);
+            steps_[j].build_bytes.assign(num_parts_, 0);
+            steps_[j].build_ops.clear();
+            steps_[j].build_source.reset();
+            steps_[j].probe_ops.clear();
+          }
+          probe_source_.reset();
+          post_join_ops_.clear();
+          probe_segs_.assign(num_parts_, kInvalidSpillSegmentId);
+          probe_counts_.assign(num_parts_, 0);
+          probe_bytes_.assign(num_parts_, 0);
+          next_part_ = num_parts_;
+          opened_ = true;
+          return Status::kSuccess;
+        }
       }
     }
 
@@ -4791,10 +4821,12 @@ class JoinPartitionChainSource final : public PipelineSource {
       const size_t p = next_part_++;
       const uint64_t p_cnt = probe_counts_[p];
       bool all_empty = (p_cnt == 0);
-      bool skip_empty_build = false;
+      bool empty_inner_semi_seen = false;
+      bool has_throwing_step_probe = false;
       bool skip_empty_probe = (p_cnt == 0);
       uint64_t total_build_bytes = 0;
-      for (const auto& step : steps_) {
+      for (size_t i = 0; i < steps_.size(); ++i) {
+        const auto& step = steps_[i];
         if (p >= step.build_counts.size()) {
           DropPartitionSegments(p);
           return StatusError(StatusCode::kRuntimeError,
@@ -4805,7 +4837,15 @@ class JoinPartitionChainSource final : public PipelineSource {
         total_build_bytes += step.build_bytes[p];
         if (b_cnt == 0 && (step.orig_spec.kind == JoinKind::kInner ||
                            step.orig_spec.kind == JoinKind::kSemi)) {
-          skip_empty_build = true;
+          if (!empty_inner_semi_seen) {
+            empty_inner_semi_seen = true;
+            for (size_t j = 1; j <= i; ++j) {
+              if (HasPotentiallyThrowingOp(steps_[j].probe_ops)) {
+                has_throwing_step_probe = true;
+                break;
+              }
+            }
+          }
         }
         if (!(step.orig_spec.kind == JoinKind::kInner ||
               step.orig_spec.kind == JoinKind::kSemi ||
@@ -4815,6 +4855,8 @@ class JoinPartitionChainSource final : public PipelineSource {
           skip_empty_probe = false;
         }
       }
+      const bool skip_empty_build =
+          empty_inner_semi_seen && !has_throwing_step_probe;
       if (all_empty || skip_empty_build || skip_empty_probe) {
         DropPartitionSegments(p);
         continue;

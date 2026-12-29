@@ -13441,5 +13441,215 @@ TEST(PipelineP3aTest, TypedTileCallPreservesVectorConstantTag) {
   EXPECT_TRUE(const_rows[0][1].IsVector());
 }
 
+TEST(PipelineP3aTest, JoinPartitionChainEmptyBuildPreservesThrowingOps) {
+  struct TrackingSource final : PipelineSource {
+    std::vector<Row> rows;
+    size_t idx{0};
+    bool opened{false};
+    explicit TrackingSource(std::vector<Row> r) : rows(std::move(r)) {}
+    Status Open(PipelineContext*) override {
+      opened = true;
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                            size_t max_rows) override {
+      if (idx >= rows.size()) {
+        out->Reset();
+        return false;
+      }
+      DataChunk chunk;
+      const size_t take = std::min(max_rows, rows.size() - idx);
+      for (size_t i = 0; i < take; ++i) chunk.Append(rows[idx++]);
+      RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, out));
+      return true;
+    }
+    std::string Describe() const override { return "TrackingSource"; }
+  };
+
+  const Schema a_schema(
+      "a", {Column("k", ValueType::kInt64), Column("va", ValueType::kInt64)});
+  const Schema b_schema(
+      "b", {Column("kb", ValueType::kInt64), Column("vb", ValueType::kInt64)});
+  const Schema c_schema(
+      "c", {Column("kc", ValueType::kInt64), Column("vc", ValueType::kInt64)});
+  const Schema s0_out = a_schema + b_schema;
+  const Schema s1_out = s0_out + c_schema;
+  const Schema agg_out("agg", {Column("k", ValueType::kInt64),
+                               Column("cnt", ValueType::kInt64)});
+
+  auto make_div_zero_filter = [](const Schema& schema, const std::string& col) {
+    const Expression div_zero =
+        BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kDivide,
+                            ConstantValueExp(Value(int64_t{0})));
+    const Expression pred =
+        BinaryExpressionExp(div_zero, BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    return std::make_shared<FilterOp>(pred, schema);
+  };
+  auto make_safe_filter = [](const Schema& schema, const std::string& col) {
+    const Expression pred =
+        BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0})));
+    return std::make_shared<FilterOp>(pred, schema);
+  };
+
+  const bool prev_always_spill =
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  const ScopeExit restore_spill([prev_always_spill] {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_always_spill);
+  });
+
+  // 1. len == 1: empty inner build with throwing vs safe probe_ops.
+  for (const bool throwing : {false, true}) {
+    auto probe_src = std::make_shared<TrackingSource>(
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})});
+    auto build_src = std::make_shared<TrackingSource>(std::vector<Row>{});
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kInner;
+    spec.left_schema = a_schema;
+    spec.right_schema = b_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    std::vector<std::shared_ptr<PipelineOperator>> probe_ops{
+        throwing ? make_div_zero_filter(a_schema, "k")
+                 : make_safe_filter(a_schema, "k")};
+    auto probe = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc, probe_src, std::move(probe_ops), "J0");
+    auto agg_sink = std::make_shared<OocGroupAggSink>(
+        s0_out, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kCount, nullptr)},
+        agg_out, "GroupAgg");
+
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = agg_out;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "B0",
+        .source = build_src,
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(jc, "B0"),
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "P",
+        .source = probe,
+        .operators = {},
+        .sink = std::move(agg_sink),
+    });
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> rows = DrainExecutor(&exec);
+    const std::string exp = exec.ExplainPipeline();
+    EXPECT_NE(exp.find("partition_chains=1/"), std::string::npos) << exp;
+    EXPECT_TRUE(rows.empty());
+    if (throwing) {
+      EXPECT_FALSE(exec.GetStatus().ok()) << "len=1 throwing probe_ops";
+    } else {
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+      EXPECT_NE(exp.find("partition_chains=1/0"), std::string::npos) << exp;
+      EXPECT_FALSE(probe_src->opened);
+    }
+  }
+
+  // 2. len == 2: empty inner build with throwing build_ops[1], throwing
+  // probe_ops[1], or safe ops across all steps.
+  enum class Case2 { kSafeShortCircuit, kThrowingBuild1, kThrowingProbe1 };
+  for (const Case2 tc : {Case2::kSafeShortCircuit, Case2::kThrowingBuild1,
+                         Case2::kThrowingProbe1}) {
+    auto probe_src = std::make_shared<TrackingSource>(
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})});
+    auto b0_rows =
+        tc == Case2::kThrowingProbe1
+            ? std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{20})})}
+            : std::vector<Row>{};
+    auto b1_rows =
+        tc == Case2::kThrowingBuild1
+            ? std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{30})})}
+            : std::vector<Row>{};
+    auto build0_src = std::make_shared<TrackingSource>(std::move(b0_rows));
+    auto build1_src = std::make_shared<TrackingSource>(std::move(b1_rows));
+
+    OocHashJoinSpec spec0;
+    spec0.kind = JoinKind::kInner;
+    spec0.left_schema = a_schema;
+    spec0.right_schema = b_schema;
+    spec0.left_cols = {0};
+    spec0.right_cols = {0};
+    auto jc0 = std::make_shared<OocHashJoinContext>(std::move(spec0));
+
+    OocHashJoinSpec spec1;
+    spec1.kind = JoinKind::kInner;
+    spec1.left_schema = s0_out;
+    spec1.right_schema = c_schema;
+    spec1.left_cols = {0};
+    spec1.right_cols = {0};
+    auto jc1 = std::make_shared<OocHashJoinContext>(std::move(spec1));
+
+    std::vector<std::shared_ptr<PipelineOperator>> build1_ops;
+    if (tc == Case2::kThrowingBuild1) {
+      build1_ops.push_back(make_div_zero_filter(c_schema, "kc"));
+    } else {
+      build1_ops.push_back(make_safe_filter(c_schema, "kc"));
+    }
+    std::vector<std::shared_ptr<PipelineOperator>> probe1_ops;
+    if (tc == Case2::kThrowingProbe1) {
+      probe1_ops.push_back(make_div_zero_filter(s0_out, "k"));
+    } else {
+      probe1_ops.push_back(make_safe_filter(s0_out, "k"));
+    }
+
+    auto p0 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc0, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{}, "J0");
+    auto p1 = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc1, p0, std::move(probe1_ops), "J1");
+
+    PipelineGraph g;
+    g.capture_explain = true;
+    g.output_schema = s1_out;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "B0",
+        .source = build0_src,
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(jc0, "B0"),
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "B1",
+        .source = build1_src,
+        .operators = std::move(build1_ops),
+        .sink = std::make_shared<OocHashBuildSink>(jc1, "B1"),
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "P",
+        .source = p1,
+        .operators = {},
+    });
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> rows = DrainExecutor(&exec);
+    const std::string exp = exec.ExplainPipeline();
+    EXPECT_NE(exp.find("partition_chains=1/"), std::string::npos) << exp;
+    EXPECT_TRUE(rows.empty());
+    if (tc == Case2::kSafeShortCircuit) {
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+      EXPECT_NE(exp.find("partition_chains=1/0"), std::string::npos) << exp;
+      EXPECT_FALSE(build1_src->opened);
+      EXPECT_FALSE(probe_src->opened);
+    } else {
+      EXPECT_FALSE(exec.GetStatus().ok()) << "tc=" << static_cast<int>(tc);
+      if (tc == Case2::kThrowingProbe1) {
+        EXPECT_NE(exp.find("partition_chains=1/1"), std::string::npos) << exp;
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
