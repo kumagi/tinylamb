@@ -5618,6 +5618,7 @@ join_order::RelHyperGraph Memo::BuildRelHyperGraph(
     he.left = std::move(left);
     he.right = std::move(right);
     he.kind = JoinKind::kInner;
+    he.symmetric = loc.PopCount() >= 3;
     he.selectivity =
         EstimateEdgeSelectivity(*this, conjuncts_[i], lrows, rrows);
     size_t ec_node = std::numeric_limits<size_t>::max();

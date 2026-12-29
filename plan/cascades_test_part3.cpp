@@ -7088,4 +7088,186 @@ TEST(CascadesTest, UniqueSemiToInnerRespectsCandidateKeysAndGuards) {
   }
 }
 
+TEST(CascadesTest, SymmetricThreeTableHyperedgeEnumeratesAllCutsOnce) {
+  const auto col = [](const char* rel, const char* name) {
+    return ColumnValueExp(ColumnName(rel, name));
+  };
+  const auto eq_cols = [&](const char* r1, const char* c1, const char* r2,
+                           const char* c2) {
+    return BinaryExpressionExp(col(r1, c1), BinaryOperation::kEquals,
+                               col(r2, c2));
+  };
+  const Expression three_rel_pred = BinaryExpressionExp(
+      BinaryExpressionExp(col("a", "v"), BinaryOperation::kAdd, col("b", "v")),
+      BinaryOperation::kEquals, col("c", "v"));
+
+  // Each single binary edge enables exactly one split of {a, b, c}; with a
+  // symmetric hyperedge, every one of {0}|{1,2}, {1}|{0,2}, {2}|{0,1} connects
+  // and applies the 3-table predicate selectivity exactly once.
+  const struct SplitCase {
+    const char* name;
+    const char* r1;
+    const char* r2;
+    uint64_t expected_singleton_mask;
+  } cases[] = {
+      {"b_c_edge_enables_a_vs_bc", "b", "c", uint64_t{1} << 0},
+      {"a_c_edge_enables_b_vs_ac", "a", "c", uint64_t{1} << 1},
+      {"a_b_edge_enables_c_vs_ab", "a", "b", uint64_t{1} << 2},
+  };
+  for (const SplitCase& sc : cases) {
+    SCOPED_TRACE(sc.name);
+    Memo m;
+    m.SetTableSchemas({
+        {"a", Schema("a", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+        {"b", Schema("b", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+        {"c", Schema("c", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+    });
+    m.SetRelationRows({{"a", 100.0}, {"b", 100.0}, {"c", 100.0}});
+    ASSERT_TRUE(m.TryBuild({"a", "b", "c"},
+                           {{eq_cols(sc.r1, "k", sc.r2, "k"), {sc.r1, sc.r2}},
+                            {three_rel_pred, {"a", "b", "c"}}})
+                    .HasValue());
+
+    const auto hg = m.BuildRelHyperGraph({"a", "b", "c"});
+    ASSERT_EQ(hg.edges.size(), 2U);
+    EXPECT_FALSE(hg.edges[0].symmetric);
+    EXPECT_TRUE(hg.edges[1].symmetric);
+
+    size_t root_hyper_matches = 0;
+    double root_sel = -1.0;
+    join_order::DpHypOptions opts;
+    opts.cardinality_fn = [&](const join_order::JoinCardinalityInput& in) {
+      const uint64_t lm = join_order::detail::RelBitSetToMask64(in.lhs_rels);
+      const uint64_t rm = join_order::detail::RelBitSetToMask64(in.rhs_rels);
+      const size_t hyper_hits = static_cast<size_t>(
+          std::count(in.edge_indices.begin(), in.edge_indices.end(), 1U));
+      if ((lm | rm) == 0b111U) {
+        EXPECT_EQ(hyper_hits, 1U);
+        root_hyper_matches += hyper_hits;
+        root_sel = in.combined_selectivity;
+      } else {
+        EXPECT_EQ(hyper_hits, 0U);
+      }
+      return std::max(1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+    };
+    join_order::RelDpHypSolver solver(hg, std::move(opts));
+    const auto res = solver.Solve();
+    ASSERT_NE(res.root, nullptr);
+    ASSERT_NE(res.root->left, nullptr);
+    ASSERT_NE(res.root->right, nullptr);
+    const uint64_t lm =
+        join_order::detail::RelBitSetToMask64(res.root->left->rels);
+    const uint64_t rm =
+        join_order::detail::RelBitSetToMask64(res.root->right->rels);
+    EXPECT_TRUE(lm == sc.expected_singleton_mask ||
+                rm == sc.expected_singleton_mask);
+    EXPECT_EQ(root_hyper_matches, 2U);  // both orientations of the root cut
+    EXPECT_NEAR(root_sel, hg.edges[1].selectivity, 1e-12);
+  }
+
+  // Triangle graph + 3-table predicate: all 3 root cuts ({0}|{1,2}, {1}|{0,2},
+  // {2}|{0,1}) are enumerated and each matches the hyperedge exactly once.
+  {
+    Memo m;
+    m.SetTableSchemas({
+        {"a", Schema("a", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+        {"b", Schema("b", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+        {"c", Schema("c", {Column("k", ValueType::kInt64),
+                           Column("v", ValueType::kInt64)})},
+    });
+    m.SetRelationRows({{"a", 100.0}, {"b", 100.0}, {"c", 100.0}});
+    ASSERT_TRUE(
+        m.TryBuild({"a", "b", "c"}, {{eq_cols("a", "k", "b", "k"), {"a", "b"}},
+                                     {eq_cols("b", "k", "c", "k"), {"b", "c"}},
+                                     {eq_cols("a", "k", "c", "k"), {"a", "c"}},
+                                     {three_rel_pred, {"a", "b", "c"}}})
+            .HasValue());
+
+    const auto hg = m.BuildRelHyperGraph({"a", "b", "c"});
+    ASSERT_EQ(hg.edges.size(), 4U);
+    EXPECT_TRUE(hg.edges[3].symmetric);
+
+    std::set<uint64_t> seen_singletons;
+    join_order::DpHypOptions opts;
+    opts.cardinality_fn = [&](const join_order::JoinCardinalityInput& in) {
+      const uint64_t lm = join_order::detail::RelBitSetToMask64(in.lhs_rels);
+      const uint64_t rm = join_order::detail::RelBitSetToMask64(in.rhs_rels);
+      const size_t hyper_hits = static_cast<size_t>(
+          std::count(in.edge_indices.begin(), in.edge_indices.end(), 3U));
+      if ((lm | rm) == 0b111U) {
+        EXPECT_EQ(hyper_hits, 1U);
+        if (std::popcount(lm) == 1) {
+          seen_singletons.insert(lm);
+        } else if (std::popcount(rm) == 1) {
+          seen_singletons.insert(rm);
+        }
+      } else {
+        EXPECT_EQ(hyper_hits, 0U);
+      }
+      return std::max(1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+    };
+    join_order::RelDpHypSolver solver(hg, std::move(opts));
+    const auto res = solver.Solve();
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_EQ(seen_singletons, (std::set<uint64_t>{1U, 2U, 4U}));
+  }
+
+  // 10-table inner predicate stays a single symmetric hyperedge (no 2^(k-1)
+  // edge explosion).
+  {
+    std::vector<std::string> rels;
+    std::unordered_map<std::string, Schema> schemas;
+    std::unordered_map<std::string, double> rows;
+    Expression sum;
+    for (int i = 0; i < 10; ++i) {
+      const std::string r = "t" + std::to_string(i);
+      rels.push_back(r);
+      schemas.emplace(r, Schema(r, {Column("v", ValueType::kInt64)}));
+      rows.emplace(r, 10.0);
+      const Expression c = ColumnValueExp(ColumnName(r, "v"));
+      sum = sum ? BinaryExpressionExp(sum, BinaryOperation::kAdd, c) : c;
+    }
+    const Expression pred = BinaryExpressionExp(sum, BinaryOperation::kEquals,
+                                                ConstantValueExp(Value(0)));
+    Memo m;
+    m.SetTableSchemas(std::move(schemas));
+    m.SetRelationRows(std::move(rows));
+    ASSERT_TRUE(m.TryBuild(rels, {{pred, rels}}).HasValue());
+
+    const auto hg = m.BuildRelHyperGraph(rels);
+    ASSERT_EQ(hg.edges.size(), 1U);
+    EXPECT_TRUE(hg.edges[0].symmetric);
+  }
+
+  // Fail closed when symmetric is set on a non-inner edge: fixed left/right
+  // endpoints must still be honored.
+  {
+    join_order::RelHyperGraph g;
+    g.num_relations = 3;
+    g.base_rows = {10.0, 10.0, 10.0};
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.5,
+    });
+    join_order::RelHyperEdge non_inner;
+    non_inner.left = plan_ir::RelBitSet::Single(0);
+    non_inner.right.Set(1);
+    non_inner.right.Set(2);
+    non_inner.kind = JoinKind::kLeftOuter;
+    non_inner.symmetric = true;
+    non_inner.selectivity = 0.2;
+    g.edges.push_back(std::move(non_inner));
+
+    join_order::RelDpHypSolver solver(g);
+    EXPECT_EQ(solver.Solve().root, nullptr);
+  }
+}
+
 }  // namespace tinylamb::cascades

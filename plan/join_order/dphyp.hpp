@@ -63,6 +63,12 @@ struct RelHyperEdge {
   // CD-C residual edge: applied at the first cut covering its TES, so it is
   // exempt from the `ses` applicability check above.
   bool residual{false};
+  // True for symmetric inner-join hyperedges with no conflict rules and
+  // `residual == false` (covering `left U right`). Any cut `(s1, s2)` that
+  // unites `left U right` with both sides intersecting it evaluates this edge
+  // once, avoiding exponential edge duplication and selectivity
+  // double-counting.
+  bool symmetric{false};
 };
 
 struct RelHyperGraph {
@@ -349,6 +355,7 @@ class RelDpHypSolver {
         se.kind = e.kind;
         se.selectivity = e.selectivity;
         se.equiv_class = e.equiv_class;
+        se.symmetric = e.symmetric;
         se.rules.reserve(e.rules.size());
         for (const RelConflictRule& r : e.rules) {
           se.rules.push_back(RelConflictRule{
@@ -569,13 +576,29 @@ class RelDpHypSolver {
   struct FastEdge {
     uint64_t left{0};
     uint64_t right{0};
+    uint64_t span{0};
     uint64_t ses{0};
     JoinKind kind{JoinKind::kInner};
     double log_sel{0.0};
     int32_t equiv_class{-1};
     size_t orig_idx{0};
+    bool symmetric{false};
     std::vector<FastRule> rules;
   };
+
+  [[nodiscard]] static bool MatchEdgeCut(const FastEdge& e, uint64_t s1,
+                                         uint64_t s2, bool* fwd,
+                                         bool* bwd) noexcept {
+    if (e.symmetric) {
+      *fwd = (e.span & s1) != 0 && (e.span & s2) != 0 &&
+             (e.span & ~(s1 | s2)) == 0;
+      *bwd = false;
+      return *fwd;
+    }
+    *fwd = (e.left & s1) == e.left && (e.right & s2) == e.right;
+    *bwd = (e.left & s2) == e.left && (e.right & s1) == e.right;
+    return *fwd || *bwd;
+  }
 
   [[nodiscard]] static bool IsCheaper(const RelDpJoinNode& a,
                                       const RelDpJoinNode& b) noexcept {
@@ -658,6 +681,9 @@ class RelDpHypSolver {
       FastEdge fe;
       fe.left = detail::RelBitSetToMask64(e.left);
       fe.right = detail::RelBitSetToMask64(e.right);
+      fe.span = fe.left | fe.right;
+      fe.symmetric = e.symmetric && e.kind == JoinKind::kInner &&
+                     e.rules.empty() && !e.residual;
       if (!e.residual && !e.ses.Empty() && *e.ses.MaxBit() < n) {
         fe.ses = detail::RelBitSetToMask64(e.ses);
       }
@@ -791,9 +817,9 @@ class RelDpHypSolver {
       seen_ecs_.clear();
       double log_sel = 0.0;
       for (const FastEdge& e : fast_edges_) {
-        const bool fwd = (e.left & s1) == e.left && (e.right & s2) == e.right;
-        const bool bwd = (e.left & s2) == e.left && (e.right & s1) == e.right;
-        if (!fwd && !bwd) {
+        bool fwd = false;
+        bool bwd = false;
+        if (!MatchEdgeCut(e, s1, s2, &fwd, &bwd)) {
           continue;
         }
         if (bwd && !detail::IsCommutativeJoin(e.kind)) {
@@ -997,8 +1023,9 @@ class RelDpHypSolver {
 
   [[nodiscard]] bool Connected64(uint64_t s1, uint64_t s2) const noexcept {
     for (const FastEdge& e : fast_edges_) {
-      if (((e.left & s1) == e.left && (e.right & s2) == e.right) ||
-          ((e.left & s2) == e.left && (e.right & s1) == e.right)) {
+      bool fwd = false;
+      bool bwd = false;
+      if (MatchEdgeCut(e, s1, s2, &fwd, &bwd)) {
         return true;
       }
     }
@@ -1009,6 +1036,13 @@ class RelDpHypSolver {
     uint64_t n = 0;
     const uint64_t forbid = s | x;
     for (const FastEdge& e : fast_edges_) {
+      if (e.symmetric) {
+        const uint64_t rem = e.span & ~s;
+        if ((e.span & s) != 0 && rem != 0 && (rem & forbid) == 0) {
+          n |= (rem & (uint64_t{0} - rem));
+        }
+        continue;
+      }
       if ((e.left & s) == e.left && (e.right & forbid) == 0) {
         n |= (e.right & (uint64_t{0} - e.right));
       }
@@ -1049,9 +1083,9 @@ class RelDpHypSolver {
     double log_sel = 0.0;
 
     for (const FastEdge& e : fast_edges_) {
-      const bool fwd = (e.left & s1) == e.left && (e.right & s2) == e.right;
-      const bool bwd = (e.left & s2) == e.left && (e.right & s1) == e.right;
-      if (!fwd && !bwd) {
+      bool fwd = false;
+      bool bwd = false;
+      if (!MatchEdgeCut(e, s1, s2, &fwd, &bwd)) {
         // This pair first unites every relation the predicate references, so
         // it is the only join that can still evaluate it; an unsatisfied TES
         // endpoint here would silently drop the predicate from the plan.
