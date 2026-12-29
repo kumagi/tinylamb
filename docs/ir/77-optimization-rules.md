@@ -1,10 +1,10 @@
 # 77. LambIR 最適化規則と LLVM 生成契約
 
-[73 の実行契約](73-execution-contract.md)と [74 の設計](74-lambir.md)に対する実装規範。上流の `U1–U3`・基盤契約 `U4a–U4d` と LambIR の **134 原子規則**（2026-12-28 Scale-Up Phase 0 改訂: 2026-12-22 改訂の 127 規則［既存 86 規則（2026-12-21 改訂の維持 38・分割 24・新規 24）＋末尾番号での新規追加 41］＋末尾番号での新規追加 7［`E21, E22, K16, K17, L25, L26, M13`］）を 7 つの直交軸・6 フェーズ・**16 本の合成可能パス**で定義する。番号はテスト、証明、最適化ログで共有し、廃止・分割しても**再利用しない**（分割元の 10 親 ID は §4.0 で永久予約する）。各行の `実態` 列は [scripts/check_rule_reachability.py](../../scripts/check_rule_reachability.py)（`--check-doc`）と機械照合し、各行の変換・前提は採用に必要な条件を示す（`実SQL発火済` 以外は全条件の達成を宣言しない）。検証方法は [78](78-verification.md)、着手順と達成状況は [79](79-lambir-roadmap.md) に従う。
+[73 の実行契約](73-execution-contract.md)と [74 の設計](74-lambir.md)に対する実装規範。上流の `U1–U3`・基盤契約 `U4a–U4d` と LambIR の **146 原子規則**（2026-12-29 Scale-Up v2 改訂: 2026-12-28 Scale-Up Phase 0 改訂の 134 規則［2026-12-22 改訂の 127 規則［既存 86 規則（2026-12-21 改訂の維持 38・分割 24・新規 24）＋末尾番号での新規追加 41］＋末尾番号での新規追加 7［`E21, E22, K16, K17, L25, L26, M13`］］＋末尾番号での新規追加 12［`R19, C15, E23, K18, K19, K20, S11, L27, L28, L29, L30, M14`］）を 7 つの直交軸・6 フェーズ・**16 本の合成可能パス**で定義する。番号はテスト、証明、最適化ログで共有し、廃止・分割しても**再利用しない**（分割元の 10 親 ID は §4.0 で永久予約する）。各行の `実態` 列は [scripts/check_rule_reachability.py](../../scripts/check_rule_reachability.py)（`--check-doc`）と機械照合し、各行の変換・前提は採用に必要な条件を示す（`実SQL発火済` 以外は全条件の達成を宣言しない）。検証方法は [78](78-verification.md)、着手順と達成状況は [79](79-lambir-roadmap.md) に従う。
 
 > **記号の区別**:
-> - `Tier R / S / E / L` は同一 LambIR を操作する 4 つの観点（IR ビュー）であり、`M5` のコンパイル構成 `Tier A / B / C0 / D` とは別概念である。特に `Tier C0`（同一 `StageProgram` を `TileView` 上で実行するベクトル化 C++ 実行器）は `C` 群の規則 ID ではない（`C` 群は `C1–C14`）。
-> - 実行時再計画レベル `L0 / L1a / L1b / L2`（[74 §4.12](74-lambir.md)）はループ規則 `L1–L26` ではない。
+> - `Tier R / S / E / L` は同一 LambIR を操作する 4 つの観点（IR ビュー）であり、`M5` のコンパイル構成 `Tier A / B / C0 / D` とは別概念である。特に `Tier C0`（同一 `StageProgram` を `TileView` 上で実行するベクトル化 C++ 実行器）は `C` 群の規則 ID ではない（`C` 群は `C1–C15`）。
+> - 実行時再計画レベル `L0 / L1a / L1b / L2`（[74 §4.12](74-lambir.md)）はループ規則 `L1–L30` ではない。
 
 ## 1. 一つの LambIR を四つの観点から操作する
 
@@ -78,7 +78,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 
 ## 3. 上流の前提と基盤契約（`U1–U3`, `U4a–U4d`）
 
-上流の `U1–U3` と基盤契約 `U4a–U4d` は LambIR の 134 原子規則とは別枠で管理する。
+上流の `U1–U3` と基盤契約 `U4a–U4d` は LambIR の 146 原子規則とは別枠で管理する。
 
 | ID | 責務 | 採用条件 |
 |---|---|---|
@@ -98,9 +98,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | ② `ShapeClass`（`C13`） | `DivClass`（`Zero/±1/Pow2±/U32Magic/S64Magic`）、`LikeShape`（`Exact/Prefix/Suffix/Contains/Affix/General/Invalid`）、`InTier`（`Empty/Inline1..4/Mask64/Bitset/SmallStr/Hash/General × has_null`）、`SliceLenClass`（`0/1..4/5..12/>12`）、`DecScale`（`layout, scale`） | 有限タグのみ含む | ループ内 `switch` と不要ヘルパ呼出を消去 |
 | ③ 閾値・数値域（`C8`+`C14`） | 比較閾値、除算逆数、`CASE` LUT 値、`LIKE`/`IN` 記述子、値域/有限性/指数窓/`ascii_only` | **正確な `[min,max]` は含めない**（`unchecked` ビット列のみ） | 入口 `O(1)` WP ガードで充足版 1＋一般版 1。`M8` で **最大 8 版/ステージ**（超過時は一般版） |
 
-## 4. 規則一覧（7 直交軸・134 原子規則）
+## 4. 規則一覧（7 直交軸・146 原子規則）
 
-各行は 1 つの単一責務の原子規則を表す（134 本の独立パスを意味せず、§5 の 6 フェーズ・**16 本の合成可能パス**として実装する）。全行に G4 の効果判定と §5 の失効処理を適用する。証明できない候補は採用しない。ガードは破壊的更新の前に評価し、再試行する範囲と未公開状態を明確にする。
+各行は 1 つの単一責務の原子規則を表す（146 本の独立パスを意味せず、§5 の 6 フェーズ・**16 本の合成可能パス**として実装する）。全行に G4 の効果判定と §5 の失効処理を適用する。証明できない候補は採用しない。ガードは破壊的更新の前に評価し、再試行する範囲と未公開状態を明確にする。
 
 **`実態` 列の定義**（[scripts/check_rule_reachability.py](../../scripts/check_rule_reachability.py) `--check-doc` と照合）:
 - `実SQL発火済`: [scripts/representative_sql_suite.sql](../../scripts/representative_sql_suite.sql) の実 SQL 実行で `Rules fired: lamb:<ID>=N`（`N > 0`）が確認済み（0 件なら `--check-doc` が FAIL）。
@@ -116,21 +116,24 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | 新規（12-21） | 24 | 2026-12-21 改訂で各接頭辞の末尾番号から追加（ここまで既存 86 規則） |
 | 新規（12-22） | 41 | 2026-12-22 統合改訂で各接頭辞の末尾番号から追加（既存 ID の再利用 0、計 127 規則） |
 | 新規（12-28） | 7 | 2026-12-28 Scale-Up Phase 0 改訂で末尾番号から追加（`E21, E22, K16, K17, L25, L26, M13`；既存 ID の再利用 0） |
-| **合計** | **134** | 軸 1: 21 / 軸 2: 13 / 軸 3: 42 / 軸 4: 11 / 軸 5: 22 / 軸 6: 11 / 軸 7: 14 |
+| 新規（12-29） | 12 | 2026-12-29 Scale-Up v2 改訂で末尾番号から追加（`R19, C15, E23, K18, K19, K20, S11, L27, L28, L29, L30, M14`；既存 ID の再利用 0） |
+| **合計** | **146** | 軸 1: 22 / 軸 2: 14 / 軸 3: 46 / 軸 4: 12 / 軸 5: 25 / 軸 6: 12 / 軸 7: 15 |
 
-**実態集計（2026-12-29 `opt/unified-v3` Scale-Up Phase 4 コード完了［`07317c5d1`、`0f7508bd` R1 レビュー待ち］時点、134 原子規則）**: `実SQL発火済`: **9**（`C12, R1, R2, R3, R4a, R5, R7a, R7b, R11`；別途 `legacy_markers` は `check_rule_reachability.py --report-only` 計測値: `L12_explain=4`, `R1_identity_map=2`, `R3=2`, `R4a_empty_fold=1`, `R7b=3`, `jit_group_agg=356`, `lamb_agg_fused=141`, `lamb_dict_jit=530`, `lamb_for_jit=730`, `stage_opt_fused=58`, `stage_opt_in_range=1`, `stage_opt_unchecked=3`） / `部分`: **125** / `未接続`: **0** / `未着手`: **0**。`check_rule_reachability.py --check-doc`: `78/78`, `errors=0`, `downgrades=0`, `mismatches=0`。`check_wiring.py --strict-stale --phase 5`: **0 allowlisted**（21 headers / 1,223 symbols、0 findings）。Scale-Up Phase 4（`9c3702ed3..07317c5d1`、8 コードコミット）で (1) `C10`/`A2-4`: `BuildEncodedStageSsaProgram` の `single_rle` ループ `"es.rle"` で `SsaRegionKind::kLoopRun` を本番生成（`7c2c33f7a`）、`TryBulkAccumulateUngroupedRle` で非グループ化 RLE `kDouble` `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` を `ExactF64Sum::TryAddScaled` 対応へ拡張（`72d4c1818`）、(2) `C3`/`C4`（および `C5`/`C7`/`C11` 既存配線確認）: `table/pax_chunk/` に `EvalPaxSubRegionIntBetween` を追加（`284b0e8b2`）し、`EvalLSTableBlockFilter` への配線・`apply_int_cmp` の PAX 復号フォールバック `cb.is_unsigned` ガード修正・死変数 `consumed_simple` 削除を実施（`bc8bea2ba`）。`C5`/`C7`/`C11` は既に本番配線済みを確認（Phase 4 監査）、(3) `L2`: `PipelineRunner::WireMultiConsumerFanout`（`pipeline_ir.cpp`）が唯一の正規実行器として既に配線済みであり、`PlanMultiConsumerFanout`（`stage_opt.cpp`）は `HighProgram::Explain` 診断専用（アドバイザリ side-table 経由の接続は行わない）、(4) `L25`/`L26`: `kFlatPairs` の AMAC 適用を `tile_len >= 256` かつ `kFlatPairsAmacMinBytes = 512 MiB` にゲートして `l26_serial` 先読みを維持し（`8714a3410`、Phase 2 `Q03` O1 退行 `1.067x -> 0.9957x` 解消；`kTupleU128` は `50b658d86` の 3 相 256 行 L1 マイクロバッファ継続）、(5) `K5b`/GroupAgg: 3 件以上の同種 `tile_split ga.chk.fp` NaN 検査ループを `BeginWhile` 外側ループへ畳み込み（`07317c5d1`；`dom_latch=0`・`alloca=0` を維持したまま `compile_max=41.19ms`［旧 `49.23ms`、`-20/-21` スピル `-36`］；`dom_latch=0` 自体は `43c24edc9` 強化後の `8714a3410` で既に成立）、(6) 拡張 G5 ゲート（`43c24edc9`）: `P2-3`/`P2-4` クロスコーパス `--aggregate-scale-up --strict-scale-up` を強化し、`aggregate_strict_fu` で追跡 **6/6** 規則が稼働（`L25=3, E21=6, E22=13, K16=2, K17=2, L12=1`、`dead_passes=[]`、`unavailable_rules=[]`、`ir_l25_marker_modules=2`、`rc=1` は既存 `sql_g5` 2 障壁のみ；詳細は [78 §5.2](78-verification.md)）。残課題は `jit_probe` 未移行 6 カーネル（`kTupleMultiInt64`/`kTupleComposite`/`kStarStepDirect`/`kFlatHeads`/`kFlatFirstHit`/`kSwiss16`）・`OpKind::kRfApply` の `expression/` 降格・`CompileFusedGroupedAggStage` の `ng > 0` インラインフィルタ・退避安全 Grace 広幅ペイロード側セグメント分割（`R9`）・厳密 JIT ベースの取り込み時 2 相 Radix 局所集約（`R12`/`L24`）・`GroupAgg` 構造的 `%rsp < 5%`・`jit_scalar.cpp:pin_defer` 広ループ分割・未接続 `TinylambBc*` 分（`TinylambBcExactAddWindow3`/`TinylambBcHash*`/`TinylambBcSliceAsciiEqCi`/`TinylambBcDec64MulDiv`）である。
+**実態集計（2026-12-29 `opt/unified-v3` Scale-Up v2 Wave S1a 登録時点、146 原子規則）**: `実SQL発火済`: **9**（`C12, R1, R2, R3, R4a, R5, R7a, R7b, R11`） / `部分`: **126**（既存 125 ＋ `M14`［`M14-core`: `kTierAVecPipeline` LICM 後 `early-cse<memssa>` 追加］） / `未接続`: **0** / `未着手`: **11**（`R19, C15, E23, K18, K19, K20, S11, L27, L28, L29, L30`）。
+
+**前回集計（2026-12-29 `opt/unified-v3` Scale-Up Phase 4 コード完了［`07317c5d1`、`0f7508bd` R1 レビュー待ち］時点、134 原子規則）**: `実SQL発火済`: **9**（`C12, R1, R2, R3, R4a, R5, R7a, R7b, R11`；別途 `legacy_markers` は `check_rule_reachability.py --report-only` 計測値: `L12_explain=4`, `R1_identity_map=2`, `R3=2`, `R4a_empty_fold=1`, `R7b=3`, `jit_group_agg=356`, `lamb_agg_fused=141`, `lamb_dict_jit=530`, `lamb_for_jit=730`, `stage_opt_fused=58`, `stage_opt_in_range=1`, `stage_opt_unchecked=3`） / `部分`: **125** / `未接続`: **0** / `未着手`: **0**。`check_rule_reachability.py --check-doc`: `78/78`, `errors=0`, `downgrades=0`, `mismatches=0`。`check_wiring.py --strict-stale --phase 5`: **0 allowlisted**（21 headers / 1,223 symbols、0 findings）。Scale-Up Phase 4（`9c3702ed3..07317c5d1`、8 コードコミット）で (1) `C10`/`A2-4`: `BuildEncodedStageSsaProgram` の `single_rle` ループ `"es.rle"` で `SsaRegionKind::kLoopRun` を本番生成（`7c2c33f7a`）、`TryBulkAccumulateUngroupedRle` で非グループ化 RLE `kDouble` `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` を `ExactF64Sum::TryAddScaled` 対応へ拡張（`72d4c1818`）、(2) `C3`/`C4`（および `C5`/`C7`/`C11` 既存配線確認）: `table/pax_chunk/` に `EvalPaxSubRegionIntBetween` を追加（`284b0e8b2`）し、`EvalLSTableBlockFilter` への配線・`apply_int_cmp` の PAX 復号フォールバック `cb.is_unsigned` ガード修正・死変数 `consumed_simple` 削除を実施（`bc8bea2ba`）。`C5`/`C7`/`C11` は既に本番配線済みを確認（Phase 4 監査）、(3) `L2`: `PipelineRunner::WireMultiConsumerFanout`（`pipeline_ir.cpp`）が唯一の正規実行器として既に配線済みであり、`PlanMultiConsumerFanout`（`stage_opt.cpp`）は `HighProgram::Explain` 診断専用（アドバイザリ side-table 経由の接続は行わない）、(4) `L25`/`L26`: `kFlatPairs` の AMAC 適用を `tile_len >= 256` かつ `kFlatPairsAmacMinBytes = 512 MiB` にゲートして `l26_serial` 先読みを維持し（`8714a3410`、Phase 2 `Q03` O1 退行 `1.067x -> 0.9957x` 解消；`kTupleU128` は `50b658d86` の 3 相 256 行 L1 マイクロバッファ継続）、(5) `K5b`/GroupAgg: 3 件以上の同種 `tile_split ga.chk.fp` NaN 検査ループを `BeginWhile` 外側ループへ畳み込み（`07317c5d1`；`dom_latch=0`・`alloca=0` を維持したまま `compile_max=41.19ms`［旧 `49.23ms`、`-20/-21` スピル `-36`］；`dom_latch=0` 自体は `43c24edc9` 強化後の `8714a3410` で既に成立）、(6) 拡張 G5 ゲート（`43c24edc9`）: `P2-3`/`P2-4` クロスコーパス `--aggregate-scale-up --strict-scale-up` を強化し、`aggregate_strict_fu` で追跡 **6/6** 規則が稼働（`L25=3, E21=6, E22=13, K16=2, K17=2, L12=1`、`dead_passes=[]`、`unavailable_rules=[]`、`ir_l25_marker_modules=2`、`rc=1` は既存 `sql_g5` 2 障壁のみ；詳細は [78 §5.2](78-verification.md)）。残課題は `jit_probe` 未移行 6 カーネル（`kTupleMultiInt64`/`kTupleComposite`/`kStarStepDirect`/`kFlatHeads`/`kFlatFirstHit`/`kSwiss16`）・`OpKind::kRfApply` の `expression/` 降格・`CompileFusedGroupedAggStage` の `ng > 0` インラインフィルタ・退避安全 Grace 広幅ペイロード側セグメント分割（`R9`）・厳密 JIT ベースの取り込み時 2 相 Radix 局所集約（`R12`/`L24`）・`GroupAgg` 構造的 `%rsp < 5%`・`jit_scalar.cpp:pin_defer` 広ループ分割・未接続 `TinylambBc*` 分（`TinylambBcExactAddWindow3`/`TinylambBcHash*`/`TinylambBcSliceAsciiEqCi`/`TinylambBcDec64MulDiv`）である。
 
 ### 4.0 接頭辞別 ID 索引と分割済み親 ID（永久予約）
 
-| 接頭辞 | 件数（維持 / 分割 / 12-21新規 / 12-22新規 / 12-28新規） | 原子規則 ID |
+| 接頭辞 | 件数（維持 / 分割 / 12-21新規 / 12-22新規 / 12-28新規 / 12-29新規） | 原子規則 ID |
 |:---:|---:|---|
-| `R` | 26（7 / 11 / 2 / 6 / 0） | `R1, R2, R3, R4a, R4b, R5, R6a, R6b, R7a, R7b, R7c, R7d, R8a, R8b, R8c, R8d, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18` |
-| `C` | 14（6 / 0 / 2 / 6 / 0） | `C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14` |
-| `E` | 24（5 / 4 / 6 / 7 / 2） | `E1, E2a, E2b, E3, E4, E5, E6, E7a, E7b, E8, E9, E10, E11, E12, E13, E14, E15, E16, E17, E18, E19, E20, E21, E22` |
-| `S` | 10（5 / 0 / 1 / 4 / 0） | `S1, S2, S3, S4, S5, S6, S7, S8, S9, S10` |
-| `K` | 19（5 / 4 / 4 / 4 / 2） | `K1a, K1b, K2, K3, K4, K5a, K5b, K6, K7, K8, K9, K10, K11, K12, K13, K14, K15, K16, K17` |
-| `L` | 28（6 / 4 / 6 / 10 / 2） | `L1, L2, L3, L4, L5a, L5b, L6, L7, L8a, L8b, L9, L10, L11, L12, L13, L14, L15, L16, L17, L18, L19, L20, L21, L22, L23, L24, L25, L26` |
-| `M` | 13（5 / 0 / 3 / 4 / 1） | `M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13` |
+| `R` | 27（7 / 11 / 2 / 6 / 0 / 1） | `R1, R2, R3, R4a, R4b, R5, R6a, R6b, R7a, R7b, R7c, R7d, R8a, R8b, R8c, R8d, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19` |
+| `C` | 15（6 / 0 / 2 / 6 / 0 / 1） | `C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15` |
+| `E` | 25（5 / 4 / 6 / 7 / 2 / 1） | `E1, E2a, E2b, E3, E4, E5, E6, E7a, E7b, E8, E9, E10, E11, E12, E13, E14, E15, E16, E17, E18, E19, E20, E21, E22, E23` |
+| `S` | 11（5 / 0 / 1 / 4 / 0 / 1） | `S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11` |
+| `K` | 22（5 / 4 / 4 / 4 / 2 / 3） | `K1a, K1b, K2, K3, K4, K5a, K5b, K6, K7, K8, K9, K10, K11, K12, K13, K14, K15, K16, K17, K18, K19, K20` |
+| `L` | 32（6 / 4 / 6 / 10 / 2 / 4） | `L1, L2, L3, L4, L5a, L5b, L6, L7, L8a, L8b, L9, L10, L11, L12, L13, L14, L15, L16, L17, L18, L19, L20, L21, L22, L23, L24, L25, L26, L27, L28, L29, L30` |
+| `M` | 14（5 / 0 / 3 / 4 / 1 / 1） | `M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13, M14` |
 
 以下の 10 親 ID は単独の原子規則としては退役し、子規則群を指す履歴上の総称（umbrella ID）として**永久予約**する。新しい別規則に割り当ててはならない。
 
@@ -162,7 +165,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | 型保持・`i1` 維持 | `U4b`（`PhysType`）+ `M3` | 狭幅 SIMD 幅選択・アンパックのみ `L21` へ統合 |
 | SWC / NT-store 部分 | `L8b` | 列指向 `AddTile` 退避のみ `L23` として新設 |
 
-### 4.1 軸 1 — Work Elimination（何を計算しないか・21 規則）
+### 4.1 軸 1 — Work Elimination（何を計算しないか・22 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
@@ -187,8 +190,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `R16` | 新規 | `AggFinalizeBoundPrune` | P1 | 部分（W7実装済・`r16_pruned_groups`） | `HAVING` / `TopN` フェンスを `GroupAgg::Finalize` および区画マージへ押し込み、厳密上界で不要群を事前フィルタする（Wave 7 `ooc_group_agg_sink.cpp`: `CompactState::{SharedLeadFence,ExtractHavingBounds}`＋枝刈り前 `CheckAllGroupSumOverflows`、`pipeline_lowering.cpp` の安全スカラー `HAVING` 押込み、`EXPLAIN` に `[r16_pruned_groups=N]` 出力）。 | 省略される群の最終化・後続式が無例外であることを G2/G4 で証明する（`SUM` 溢れ等を隠さない）。 |
 | `R17` | 新規 | `DistinctSetOpPhysicalCanon` | P1 | 部分（W7実装済・`r17_group_agg`） | `OocDistinct`/`OocSetOp` の `RowAt` 経路を廃止し、`GroupAgg(keys, {})`・`Semi`/`Anti`・`(cnt_L, cnt_R) + expand` へ物理正規化する（論理変換は Cascades 所有；Wave 7 `ooc_sort_distinct_sink.cpp`: 非整列全列非照合スカラー `DISTINCT` 1..16 列をゼロ集約 `OocGroupAggSink` へ委譲、`EXPLAIN` に `[r17_group_agg=true]` 出力。`SetOp` 統一は残課題）。 | `K1b` の NULL/`±0.0`/`NaN`/照合同値性と `ALL` の多重度（`min`/`max(0, L-R)`）を保存する。 |
 | `R18` | 新規 | `SkewHotKeySplit` | P1/L0 | 部分（`ooc_group_agg_sink.cpp` で実装済・カウンタ配線済 `r18_hot_rows`） | `R12` の双対。MCV または実行時検出したホットキーを局所小キャッシュ / ブロードキャスト表へ分離し、単一区画の偏りを解消する。 | 外部結合・`Semi`/`Anti` の未一致フラグと重複度を保存し、ホット側と通常側で二重出力・欠落を起こさない。 |
+| `R19` | 新規（12-29） | `UniversalGraceBloomAndCoalescedSpill` | P1 | 未着手 | 全型対応の `K14` パーティションハッシュ Grace Bloom、バケット別 `>= 128 KiB` 列指向合流ステージング＋軽量ブロック圧縮スピル、および Grace 退避時の広幅ペイロード分離（`R9` の OOC 拡張）を提供する。 | `NullSafe`・外部結合保存側を正確に除外し、`K1b` 同値性（`±0.0`/`NaN`/照合正規化）を保存する。ステージング確保は全量 `QueryMemoryGrant` に課金し、`SpillStore` / `kNoSpace` 契約を維持する。 |
 
-### 4.2 軸 2 — Frequency, Fiber & Codec（どの頻度・符号化空間で計算するか・13 規則）
+### 4.2 軸 2 — Frequency, Fiber & Codec（どの頻度・符号化空間で計算するか・14 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
@@ -205,8 +209,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `C12` | 新規 | `EncodingPreservingTransfer` | P2 | 実SQL発火済（W7カウンタ配線・`c12_encoded_transfer_cols`） | `Const`/`Dict`/`Rle` を `TileView` 演算子間で `Flat` 化せず保持して受け渡す（Wave 7 `pipeline_ir.cpp`/`pipeline_ops.cpp`: `c12_encoded_transfer_cols` 及び `Rules fired: lamb:C12` 配線済、代表スイートで 102 回発火確認）。 | 借用寿命を `BufferPin` で管理し、退避前に所有化する。`dict_size > rows` 等で不利な場合は `Flat` へ解除する。 |
 | `C13` | 新規 | `FrameSlotShapeClassify` | P2 | 部分（P1で全8 `DivClass` タグ特化済・カウンタ未配線） | `kFrameSlot` の有限 `ShapeClass` タグ（`DivClass`/`LikeShape`/`InTier`/`SliceLenClass`/`DecScale`、§3）を IR・G2・JIT キャッシュキーへ昇格し、ループ内 `switch` と不要ヘルパ呼出を消去する（Phase 1 で `expression/jit_scalar.cpp` のスカラー/ベクトル `kDivMagicI64` が `DivClass` 全 8 タグ `kZero`/`kReplay`/`kPosOne`/`kNegOne`/`kPow2Pos`/`kPow2Neg`/`kI32Magic`/`kI64Magic` を特化済；他タグ・`lamb:C13` カウンタは後続課題）。 | 正確な値・閾値・`[min, max]` はキーに混ぜない。P2 最先頭で確定し、版数上限を `M8`（最大 8 版/ステージ）で管理する。 |
 | `C14` | 新規 | `WeakestPrecondGuardInject` | P3 | 部分（W1実装済・カウンタ未配線） | 検査除去・高速経路の後方最弱事前条件（WP）を導出し、ブロック/タイル入口の `O(1)` ビットマスク検査へ集約する（充足版 1＋一般版 1）。 | 厳密要約（`Proven`/`Guard`、ZoneMap 等）のみ使用し、`Estimate` は厳禁。`[min, max]` は JIT キーに含めず `unchecked` ビット列のみ含める。 |
+| `C15` | 新規（12-29） | `DirectCodecBlockLowering` | P2 | 未着手 | `LSTable`/`Tlcs` 圧縮ブロック（`Flat`/`FoR`/`FastLanes BitPack`/`Dict`/`RLE`/`ALP`）＋ Runtime Filter 評価を C++ `EvalLSTableBlockFilter` 往復なしで単一 `LambSSA` ブロックステージへ直結し、生存マスクのみ `Schedule-Late` 復号する。 | `pax_num` 等の無制限ヒープ確保を廃止し `L8a` 固定スクラッチへ統一する。非 `AllVisible` ブロックの MVCC 可視性ビットマスクを親 `active_mask` へ AND 合成する。 |
 
-### 4.3 軸 3 — Algebraic, Type & Representation Lowering（どの代数形・物理幅・構造で表すか・42 規則）
+### 4.3 軸 3 — Algebraic, Type & Representation Lowering（どの代数形・物理幅・構造で表すか・46 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
@@ -252,8 +257,12 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `E22` | 新規（12-28） | `StructuredLoopUnswitchAndDeadRegion` | P3 | 部分（Scale-Up P1実装済・`jit_stats` 出力済） | `LambSSA` 上で定数比較畳み込み、デッド `kIf` 平坦化、空 `kLoop` 除去、ループ不変条件の `kLoop` 外側への構造化アンスイッチ、`C13` 定数除数特化（`MOD` 等）、および `ReplaceAllUses` の `O(1)` use-list RAUW 化を実施する（`expression/lamb_ssa.cpp` の `RunUnswitchAndDeadRegionPass`/`SsaSubstTable` として実装済、`jit_stats` の `lamb_ssa.{loop_unswitch,dead_regions_removed}` に出力）。 | ガード外出しで空入力時の先行エラーや副作用を発火させない（`S8`/`G4` 遵守）。不変条件の展開は予算付き 1-shot とし縮小反復に混ぜない。 |
 | `K16` | 新規（12-28） | `SparseTouchedSoaCommit` | P3 | 部分（Scale-Up P2実装済・`G > 16` SoA で `sparse_touched_soa` 実発火確認済） | Mid-NDV Dense SoA タイル集約（`num_groups > 16`）で毎タイル全 `num_groups` ゼロ初期化・全コミットを廃止し、`touched_meta` の `touched_bm[]`/`touched_list[]` による `O(min(N_tile, G))` の疎初期化・疎コミット（`SparseTouchedSoaCommit`）と `jit_stats` の `sparse_touched_soa` 集計を `expression/jit_agg.cpp`/`jit_core.cpp` に実装済（`kTierD` では無効）。 | `touched` 記録の重複・漏れを排除し、未公開タイルのエラー・中断ロールバック時に全変更済みスロットのみを破棄・再初期化する。 |
 | `K17` | 新規（12-28） | `MonomorphicProbeKernelSpecialize` | P3 | 部分（Scale-Up P1実装済・`jit_stats` 出力済） | `JitHtProbeStage`（`kTupleComposite`/`kStarStepDirect` 等）の動的 `num_keys` ループと不変フラグ（`code_bytes`, `has_remap`, `active_in`, `row_map`, `key_nulls`, `invert_anti`, `out_build`）をスキーマ/nullability から特殊化コンパイルし、ループ内分岐とキー二重計算を除去する（`expression/jit_probe.cpp` の `StarStepDirectSpecCache`/`BuildHtProbeStarStepDirectSpecSsa` および `CompositeSpecCache`/`BuildHtProbeCompositeSpecSsa` として実装済；`RecordMonomorphicProbeSpecStats` が Tier D を除き `jit_stats` の `lamb_ssa.monomorphic_probe_spec` に記録し、`check_jit_ir_gate.py` が `_s[0-9a-f]+` を照合）。 | 版数上限を `M8` で管理し、特殊化条件に当てはまらない入力には一般版/`Tier C0` を保持する。`K1b` の同値性と 3VL を保存する。 |
+| `E23` | 新規（12-29） | `MultiWayDiscriminantDispatch` | P2 | 未着手 | 同一判別列への `k >= 2` 個の排他比較・範囲・`IN` 腕を単一の `branch_id` 生成へ因数分解する。辞書列は `Dict` スコープの `slot_lut[dict_size]`、平面列は小完全ハッシュ・SIMD 8 B 接頭辞・二分木の単一パスを用いる。 | 排他性・未選択腕の無例外・NULL・照合（`und:ci`）を検証し、`E23` 単体で疎列マテリアル化を行わない。 |
+| `K18` | 新規（12-29） | `ColocatedSaltedBlockTable` | P3 | 未着手 | 複合/文字列 HashJoin と高 NDV GroupAgg（`G > 256`）の 5 段ポインタ追跡を、64-bit タグ付ディレクトリ `(salt16 << 48) | record_offset`＋64 B 整列同居レコードスラブ（最大 1–2 cache line）へ統一する（`K12` 完遂）。低 NDV（`G <= 256`）は SoA を維持する。 | 全スラブ確保を `QueryMemoryGrant` に課金し、超過時は未処理分を失わず OOC 区画へ退避する。`K1b` の `±0.0`/`NaN`/照合同値性と 12 B 超文字列外部参照を保存する。 |
+| `K19` | 新規（12-29） | `BlockWindowSimdExactF64` | P3 | 未着手 | ビット厳密 `ExactF64Sum` を維持しつつ行毎 TwoSum 分岐嵐を廃止し、インライン 3-limb 固定小数点窓（`K5b` モデル、`count == 1024` まで無溢れ）＋`S11`/`E21` 有限ガード＋非離脱 `cold preserve_most` ヘルパ／OOW キューへ置換する。 | `kSeen`/`kNonNegativeZero` を分離保持し、`-0.0`/`NaN`/`±Inf`/非正規数/桁落ち相殺で AST とビット単位一致する。`fast`/`reassoc`/`contract` 禁止。 |
+| `K20` | 新規（12-29） | `GroupedConditionalAggDispatch` | P2 | 未着手 | `K9` を任意の `ng >= 0`（グループ化集約）へ一般化し、`E23` の `branch_id` または条件述語マスクで `group_state[gid].agg[branch_id]` を疎列マテリアル化なしに直接更新する。 | `ELSE 0` と `FILTER (WHERE p)` の空群差異を `zero_on_false` フラグで厳密区別し、NULL・`ELSE` 側エラー・`Strict` エラー順を保存する。 |
 
-### 4.4 軸 4 — Control, Mask & Speculation（順序・分岐/マスク・エラー確定・11 規則）
+### 4.4 軸 4 — Control, Mask & Speculation（順序・分岐/マスク・エラー確定・12 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
@@ -268,8 +277,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `S8` | 新規 | `PrologueErrorAndGuardHoist` | P3 | 部分（実装済・カウンタ未配線） | `Query` スコープの `err_tag` と `Tile` ガードをループ入口（プロローグ）へ外出しする（`S6` より前に実行）。 | 空入力・全行短絡・未選択腕での先行エラー発火を禁止し、実際に要求する有効行が 1 行以上ある場合のみ観測する。 |
 | `S9` | 新規 | `TwoLevelShortCircuit` | P3 | 部分（W7実装済・`s9_short_circuit`） | 重い RHS に対し、外側 `Word64` 粗粒度スキップ（`rhs_mask_word != 0`）＋内側 `Vec<W>` マスク評価（極疎時は `cttz`）の 2 段短絡を行う（Wave 7 `pipeline_ops.cpp`: `FilterOp` の `s9_lhs_stage` 2 段短絡＋`ProjectOp::ProcessTile` の `HasCallGuard`、`Pipeline:` に `s9_short_circuit` 出力）。 | 無効レーンでの罠・例外・外部呼出を禁止し、3VL（`AND` は `TRUE/NULL`、`OR` は `FALSE/NULL`）の要求マスクを保存する。 |
 | `S10` | 新規 | `AdaptivePredClusterOrder` | P3/L0 | 部分（W7実装済・`s10_adaptive`） | 定期的な `popcnt` 観測により、述語/RF クラスタ順と `Bitmask ↔ RowList` を再コンパイルなしで切り替える（L0 適応；Wave 7 `pipeline_ops.cpp`: ワーカー局所 `AdaptiveClusterState`、`MaybeReorderAdaptiveClusters`/`UpdateAdaptiveMaskRepr`/`TryApplyFlatInt64Bitmask` 実装済、`Pipeline:` に `s10_adaptive` 出力）。 | G4 で相互交換可能・無例外（`Total`）と証明されたクラスタ間のみ対象とする。共有カタログやキャッシュ済み IR へ書き戻さない。 |
+| `S11` | 新規（12-29） | `LambSsaSemanticFactBridge` | P3 | 未着手 | `G1–G5`（`NullState`/`IntRange`/`DoubleRange`/`SliceLenClass`/`UniqueFlag`/`FactStrength`）を保持する第一級 `SsaFactTable` を `LambSsaProgram` に導入し、`PipelineLowering` → `StageOpt` → 全 `LambSSA` ビルダーへ橋渡しする。 | `kGuarded` 事実は入口 `O(1)` ガード成功枝のみで使用し、`kGuarded -> kProven` 昇格と `Estimate` 使用を禁止する。合流点の `FactStrength` は `Meet`。 |
 
-### 4.5 軸 5 — Loop Structure & Schedule（融合・分割・反復階層・MLP・22 規則）
+### 4.5 軸 5 — Loop Structure & Schedule（融合・分割・反復階層・MLP・25 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
@@ -295,6 +305,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `L21` | 新規 | `WidthMatchedSimdAndBitUnpack` | P4 | 部分（P3 FastLanes v5実装済・カウンタ未配線） | `W = VecBits / elem_bits` の狭幅 SIMD、`Const`/`Rle` サブラン即脱出、FastLanes 1024 値 LE SIMD `ForBp` 展開、`2^b` 番兵パディング辞書 LUT を使う。 | 範囲外辞書コードは `kCorrupt` で fail-closed とする。AVX2/NEON 対称性と LN-17 の読取長境界を維持する。 |
 | `L25` | 新規（12-28） | `AutoAmacAndMicroBuffer` | P4 | 部分（Scale-Up P1実装・P2/P4で `kFlatPairs` 512 MiB/256 行ゲート・P3で `jit_agg` `alloca=0` 済・P3 R2で `kTupleU128` は 3 相 L1 マイクロバッファへ切替済；他 6 `jit_probe` カーネルは未移行） | 任意の自然ループ（`kLoopTile`/`kLoopVec`/`kLoopWhile`）に対するエミッタ非依存の汎用自動ループ変換パスとして、`L3`（N 段 L1 Micro-Buffer 分割）と `L7`（K 段 AMAC リング状態機械合成・段境界 `kPrefetch`・衝突チェーン再投入）を統合駆動する（[74 §6.9](74-lambir.md)；`expression/lamb_ssa.cpp` の `RunAutoAmacAndMicroBufferPass` が `RunMicroBufferPass`/`LowerCountedLoopToAmacRing`/`LowerWhileChainToAmacRing` を駆動し、`P1-5` の `AttachLoopMetadata` が手動 `BeginAmac` ではなく L25 降格ループのみへ永続メタデータ `!"tinylamb.l25.amac"` / `!"tinylamb.l25.mbuf"` を発行、`jit_stats` の `lamb_ssa.{amac_loops_lowered,micro_buffers_inserted}` に出力。`kFlatPairs`［Phase 2、`aggregate_strict_fu` で `L25=3`・`ir_l25_marker_modules=2`（`pairs-1`, `pairs-3`）］は Scale-Up Phase 4 `8714a3410` で `tile_len >= 256` かつ `kFlatPairsAmacMinBytes = 512 MiB` にゲートし（Phase 2 `Q03` O1 退行 `1.067x -> 0.9957x` 解消）、`GroupAggDesc::amac_scratch` で `JitTest.*GroupAgg*` も `alloca 140 -> 0` を達成済。`kTupleU128` は Phase 3 R2 `50b658d86` で `L25` AMAC リングから `HtTupleU128Desc::amac_scratch` 再利用の 3 相 256 行 L1 マイクロバッファへ切替済［`LowerWhileChainToAmacRing` が 1 段支配鎖で約 22 ns/行のリング負担と 8.55% `%rsp` を生み 384 MiB 純 DRAM までの全 6 スケールで `1.28–1.76x` 劣化したため；`u128-2=2.37%`、`Q09` `u128-5=1.69%`、`0 alloca`］；`kTupleMultiInt64`/`kTupleComposite`/`kStarStepDirect`/`kFlatHeads`/`kFlatFirstHit`/`kSwiss16` は `enable_micro_buffer=false` のまま未移行）。 | 5 つの安全性前提（メモリ依存鎖・副作用境界・同一グループ RMW 衝突分離・`S6`/`S8` 行順エラー決定性・`preserve_order`）をすべて静的に証明できた場合のみ変換（未証明時は元ループ保持）。`L8a` スクラッチ／`G5` 契約と整合させ、4-way パリティ（[78 §5.2](78-verification.md)）を通す。 |
 | `L26` | 新規（12-28） | `AdaptiveWorkingSetRegimeDispatch` | P4 | 部分（Scale-Up P1 R2で `group_agg`・P2/P4で `kFlatPairs` 512 MiB ゲート＆`l26_serial` 先読み維持済；`kTupleU128` は P3 R2で解除、他 6 `jit_probe` カーネルは未移行） | バッチ/シンク入口で `ht_bytes` 対 `L3_per_core` および `num_groups` 対 L1/L2 閾値により密直列版（L3 収容）と `L25` AMAC/Radix 版（L3 超過）を動的切替する（`expression/lamb_ssa.{hpp,cpp}` の `ResolveWorkingSetRegime`/`WrapLoopWithRuntimeRegimeDispatch` として実装済、`kAuto` かつ `working_set_bytes == 0` は `kFitsL3Serial` へ fail-closed；`group_agg` および `kFlatPairs` に配線済。Scale-Up Phase 4 `8714a3410` で `kFlatPairs` の実測クロスオーバー閾値を `kFlatPairsAmacMinBytes = 512 MiB`・`tile_len >= 256` とし、`l26_serial` 側の先読みを維持［`l26_amac` クローンからは `L25` が自動除去］、`Q03` O1 退行を解消済。`kTupleU128` は Phase 3 R2 `50b658d86` で 3 相 256 行 L1 マイクロバッファへ切替えたため `L26` 配線解除、`kTupleMultiInt64`/`kTupleComposite`/`kStarStepDirect`/`kFlatHeads`/`kFlatFirstHit`/`kSwiss16` は未移行）。 | Lane R0（SF=1 常駐）の無劣化を構造保証する。閾値は実行時実サイズ・`Estimate` に留め、意味論・結果の差異を許さない。 |
+| `L27` | 新規（12-29） | `WholePipelineStageFusion` | P4 | 未着手 | `Subset`/`Weighted` 全段（`Source -> Filter -> Map -> Probe* -> HashUpsert/AggUpdate`）を単一 `LambSSA` ループへ融合し、`G > 256`・`VARCHAR`・`Partitioned` 融合崖と `kCompWin = 128` 往復を撤廃、1024 件非離脱 miss/expand キューでタイル末尾まで完走する（`L1` 完遂）。 | `Strict` エラー順はタイル末 `ErrorBarrier`＋リプレイで保存し、`1:N` 展開・外部結合未一致行・`PollCancel` をタイル境界で厳密保証する。 |
+| `L28` | 新規（12-29） | `MonomorphicControlSpecAndSimdHash` | P4 | 未着手 | `LambSSA` 汎用 `SsaSpecBits` 制御フラグ単相化（`K17` 汎用化、`M8` 上限 8 版）および `<W x i64>` SIMD ハッシュ・12 B ゼロ埋め `StringSlice` 16 B 比較・Bloom マスク計算（`SsaOp::kSliceEq16`/`kBloomWordMask` 等）を全 Probe/Build/Agg へ適用する。 | AVX2/AVX-512/NEON/スカラーで `K14` ビット完全一致を保ち、16 B 比較は `slice_zero_padded` 検証済のみ許可する（`len > 12` は完全比較を残す）。 |
+| `L29` | 新規（12-29） | `DecoupledGroupPrefetchPipeline` | P4 | 未着手 | 7 配列 SoA AMAC FSM（`L25` `LowerWhileChainToAmacRing`）を、caller 提供 `L8a` スクラッチ（`alloca = 0`）上の 16 B AoS アクティブ集合（`G = 32..64`）2 段 Group-Prefetch へ置換し、`L26` 発動閾値を `2–4 MiB`（L2/L3 境界）へ引き下げる。 | 出力順・厳密エラー順を `slot.row` またはタイル末確定で保存し、NULL・`StringSlice`・複合キー・`GroupAgg` upsert でも安全に適用する。 |
 
 **`L3` の 6 定量カット条件**:
 
@@ -307,7 +320,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | 5 | レジスタ圧・I-cache 超過 | 同時生存 `GPR > 12`（x86-64）/ `24`（AArch64）、`VEC > 12`（AVX2）/ `24`（AVX-512・NEON）、または推定命令数 `> I_budget` | 最小カット（`L14` で安価な式は再計算） |
 | 6 | Hit/Miss 分離（`L11`） | `agg.upsert` の新規キー・リサイズ・`ExactF64Sum` 昇格 | `miss_buf`（`u16[]`、満杯・タイル末で C++ Proxy） |
 
-### 4.6 軸 6 — Memory, Lifetime & Placement（配置・遅延・再利用・書込・11 規則）
+### 4.6 軸 6 — Memory, Lifetime & Placement（配置・遅延・再利用・書込・12 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
@@ -322,8 +335,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `L22` | 新規 | `AlignedPaddedUninitDps` | P4 | 部分（`TileArena` として `expression/tile_view.hpp` に実装済・カウンタ未配線） | `TileView` バッファを 64 B 整列＋64 B 初期化済み末尾パディング＋非ゼロクリア DPS とし、タイル内動的確保・巨大 `memset` を廃止して `StringArena` へ直書きする。 | 有効レーンを全上書きし、ストアは常にマスクする。MSan ビルド時は初期化を維持し、失敗時は論理長・アリーナ水位のみ巻き戻す。全領域を `QueryMemoryGrant` へ課金する。 |
 | `L23` | 新規 | `ColumnarOocSpill` | P4 | 部分（W4 実装・Scale-Up P3で `JitSwcScatterStage` を 3 経路へ配線済・カウンタ未配線） | `RecursivePartitioner`/`ExternalSorter` の `AddTile` で `TileView`/`TupleData` を `L8b` `swc.scatter` 経由で列指向直退避し、`RowAt`・1 B NULL を廃止する。Scale-Up Phase 3（`b7a781eb4`, `47e7ea8c7`, `1c624b5c7`, `9e911f112`, `ff8e46e73`）で正規 `JitSwcScatterStage`（`LazyKernelFamily`、4 変種 `{has_bloom} x {has_phys_rows}`、`SwcScatterDesc`、`ScatterRowIndicesTierC0` フォールバック、強制退避 `%rsp 0.00%`・`alloca=0`、`level_offset + fanout_bits <= 16` ガード）を `RecursivePartitioner`・Grace Hash Join（`GraceBucketRef::AppendTile` 全 4 呼出元）・`OocGroupAggSink`（`kPartitionOwned` マージ散乱）へ配線済（`OpKind::kSwcScatter` は `IsLoopFusable == false` 専用維持）。 | `SpillStore` 経由・`QueryMemoryGrant` 課金・`kNoSpace`（`53100`）/`kMemoryLimitExceeded`（`53200`）契約と、借用スライスの退避前所有化を厳守する。 |
 | `L24` | 新規 | `PartitionOwnedParallelBuild` | P1/P4 | 部分（`ooc_group_agg_sink.cpp` で区画並列構築実装・マージ時 `JitSwcScatterStage` 配線済；取り込み時 2 相 Radix 局所集約は延期） | `WritePlan {ThreadLocal, PartitionOwned(P), ReservedRange}`（`P ≥ 4 × DOP`）により、無ロックで区画並列構築し単一バリアで公開する。Scale-Up Phase 3（`ff8e46e73`）でマージ時 `kPartitionOwned` 散乱を `JitSwcScatterStage` へ切替済。厳密 JIT ベースの取り込み時 2 相 Radix 局所集約は引き続き延期（`R12` 参照、`expression/` のシャード別 JIT ハッシュ upsert とシャード別 `Combine`/`Finalize` が必要）。 | 全ワーカー・再分割タスク完了前に公開しない（TL-00/TL-01）。失敗・取消時も全予約を回収する。 |
+| `L30` | 新規（12-29） | `JitAdaptiveRadixPartitionedAgg` | P4 | 未着手 | Phase 1a の L2 小事前集約（`<= 256 KiB`、`K18` HT、`L27` JIT）から高 NDV 検知＋`TryGrowOperatorBudget` 確定時に Phase 1b の JIT `SwcScatter`（`P = 64/128`）へ適応切替し、Phase 2 で区画独立並列 JIT 集約を行う（`R12`/`L24` の JIT-Native 完遂）。 | 2× RAM 膨張を避けて満杯区画のみ排出・再利用し、予算逼迫時は区画単位で `SpillStore` へ OOC 退避する。 |
 
-### 4.7 軸 7 — LLVM-IR Lowering Contract & Compile Policy（生成保証・コンパイル制御・14 規則）
+### 4.7 軸 7 — LLVM-IR Lowering Contract & Compile Policy（生成保証・コンパイル制御・15 規則）
 
 | ID | 区分 | 規則名 | 主 Phase | 実態 | 変換 | 前提・採用条件・反例 |
 |---|:---:|---|:---:|---|---|---|
@@ -341,6 +355,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `M11` | 新規 | `PreciseEffectsAndInlineSafeMeta` | P5 | 部分（P0一部・P1完遂） | `HelperMemoryEffects` を `none()` 起点化し、`nosync`/`nofree`/`noundef`/`cold`/`nofpclass`、`!alias.scope`/`!noalias`（64 引数上限撤廃）、`llvm.assume` bundle、preheader 局所記述子ロード、`freeze` を付与する。 | インライン後も `dereferenceable` 等の根拠を失わない。`Tier D` の除去表と必ず同期し、過小なメモリ効果申告を禁じる。 |
 | `M12` | 新規 | `PooledCompilerAndAsyncTierUp` | P5 | 部分（カウンタ未配線・P0プール/P4 `RunStage`・`RunReduceStage` 非同期Tier-up実装済） | `TargetMachine`/`LLVMContext`/`PassManager` を有界プール化し、`RunStage` と `RunReduceStage` の非同期 Tier-up（`TrySubmitBackgroundTask` 有界プール上で単一フライト生成、完了まで `Tier C0` または `kReducePending` で即実行しモーセル境界で `atomic` 差替）、`PlanCache` 内の不変 `HighQuery` 経由の `StageProgram` 保持、`TINYLAMB_JIT_DISABLE_OPT` のキー組込みを行う（Q13a=A）。 | 0/1 行 eager コンパイルを禁止し、`rows_seen` をワーカー間で共有する。旧コードは最終実行者の離脱後に解放する（IR ゲート・決定性試験用に `TINYLAMB_JIT_SYNC=1` および単一スレッド時自動同期を提供；`tlaplus/JitAsyncTierUp.tla` で契約をモデル化）。 |
 | `M13` | 新規（12-28） | `ContractLicmAndBcFullWiring` | P5 | 部分（Scale-Up P1実装・P4 で G5 ゲート強化済；一部 `deref_bytes=0`/`pin_defer`/`.bc` ヘルパは実測残置） | (1) `expression/jit_agg.cpp`/`jit_probe.cpp` の `is_volatile` は **0** へ撤廃済。一方、`expression/jit_scalar.cpp` の `pin_defer`（`hot_loop_load_volatile=2`）および特定 `deref_bytes=0` 箇所（`tinylamb_ht_build_flat16` 等）は `%rsp <= 8%` と `!alias.scope`/`!noalias` 維持のため実測残置し（allowlist 隠蔽なし、詳細は [78 §5.2](78-verification.md)）、`RunLicmPass`・`!invariant.load`・コールド経路属性を実装済。(2) `expression/jit_runtime_bc.cpp` の `TinylambBcExactAddBits`（`jit_agg.cpp`）および `TinylambBcSliceEq`/`TinylambBcSliceCmp`/`TinylambBcProbeInInt64`（`jit_scalar.cpp`、`Fmix64` 修正込）を接続済；`TinylambBcExactAddWindow3`/`TinylambBcHash*`/`TinylambBcSliceAsciiEqCi`/`TinylambBcDec64MulDiv` は未接続。(3) `SsaLoopRole`（`kReduction`/`kTinyConstTrip`/`kAmacRing`）・`AttachLoopMetadata`（`P1-5` で L25 降格ループのみへ `!"tinylamb.l25.{amac,mbuf}"` を発行）および `kTierAVecPipeline`（`loop(indvars)`・メタデータ限定 `loop-unroll`）を実装済。(4) Scale-Up Phase 4 `43c24edc9` で G5 `--aggregate-scale-up --strict-scale-up`（`P2-3`/`P2-4`）を強化し、`aggregate_strict_fu` で 6/6 追跡規則稼働（`L25=3, E21=6, E22=13, K16=2, K17=2, L12=1`、`dead_passes=[]`、`unavailable_rules=[]`、`ir_l25_marker_modules=2`）を確認済。 | 再束縛・更新され得る領域へ `!invariant.load` を付けない。拡張 `G5` ゲート（[78 §5.2](78-verification.md)）でホットループ内 `load volatile == 0` および未巻上げ descriptor load `== 0` を検査する。 |
+| `M14` | 新規（12-29） | `HotColdAbiSplitAndPostLicmCse` | P5 | 部分（Scale-Up v2 Wave S1a で `M14-core` 実装済: `kTierAVecPipeline` LICM 後 `early-cse<memssa>` 追加） | ホット不変記述子 `HotDesc*`（`readonly noalias dereferenceable` + `!invariant.load`）とコールド遅経路 `ColdCtx*`（`internal fastcc cold noinline preserve_most`）の ABI 分離で `.deref_bytes = 0`・`pin_defer` volatile を全廃し、`kTierAVecPipeline` の `loop-mssa(loop-rotate,simple-loop-unswitch<nontrivial>,licm)` 直後に `early-cse<memssa>` を追加して重複 GEP/ロードを除去する。 | `ColdCtx*` 経由の外部書込みを `noalias` に含めない。LLVM-OFF `Tier C0` は同一 C++ 構造体をそのまま受ける。 |
 
 **`M5` のコンパイル Tier 構成**:
 
@@ -357,37 +372,37 @@ LLVM が後から推論した属性と発行者の主張を区別する。検証
 
 ## 5. 適用順、16 直交パス、失効、停止性
 
-[79](79-lambir-roadmap.md) の `Phase 0–5` および後継 `Scale-Up Phase 0–4`（旧 `W0–W5` / `Wave A–F`）は開発順である。実行時は次の 6 フェーズ・**16 本の合成可能パス**の順に処理する（主所属の合計 = **134**；`L24`・`R15` は主所属 `P1` として計上、`E6` は #9 と #11 の 2 回実行のため `P3` で 1 回計上、`K16` は主所属 `P3` #8 で #14 でも連携、`L25` は #13/#14 にまたがり主所属 `P4` として計上）。
+[79](79-lambir-roadmap.md) の `Phase 0–5` および後継 `Scale-Up Phase 0–4`（旧 `W0–W5` / `Wave A–F`）は開発順である。実行時は次の 6 フェーズ・**16 本の合成可能パス**の順に処理する（主所属の合計 = **146**；`L24`・`R15` は主所属 `P1`、`K20` は主所属 `P2`［#8 でも連携］、`L28` は主所属 `P4`［#9 でも連携］、`L30` は主所属 `P4`［#3 でも連携］、`E6` は #9 と #11 の 2 回実行のため `P3` で 1 回計上、`K16` は主所属 `P3` #8 で #14 でも連携、`L25` は #13/#14 にまたがり主所属 `P4` として計上）。
 
 | Phase | 名称 | 主所属数 | パス番号 |
 |:---:|---|---:|---|
 | **P0** | Import & Verify | 1 | #1 |
-| **P1** | Tier R（関係 DAG） | 29 | #2–#4 |
-| **P2** | Stage Formation & Canonicalize | 22 | #5–#7 |
-| **P3** | Key/State, GVN & Control | 43 | #8–#11 |
-| **P4** | Tier L（Schedule & Memory） | 26 | #12–#15 |
-| **P5** | Tier M（Codegen） | 13 | #16 |
+| **P1** | Tier R（関係 DAG） | 30 | #2–#4 |
+| **P2** | Stage Formation & Canonicalize | 25 | #5–#7 |
+| **P3** | Key/State, GVN & Control | 46 | #8–#11 |
+| **P4** | Tier L（Schedule & Memory） | 30 | #12–#15 |
+| **P5** | Tier M（Codegen） | 14 | #16 |
 
-### 5.1 16 本の合成可能パス（全 134 原子規則を網羅）
+### 5.1 16 本の合成可能パス（全 146 原子規則を網羅）
 
 | # | Phase | パス名 | 収容する規則 | 反復 |
 |:-:|:---:|---|---|---|
 | 1 | P0 | `ImportVerifyAndOltpGate` | `U1–U4`, `R4b` | 1-shot |
 | 2 | P1 | `RelShrinkFixpoint` | `R1, R2, R3, R4a, R5, R6a, R6b, R15, R17` | 縮小不動点 `≤ 8` |
-| 3 | P1 | `RelBoundShareAndRf` | `R7a–d, R8a–d, R9, R11, R12, R13, R14, R16, R18, K8, K11, L12, L24` | 1-shot（変更時 #2 を 1 回再実行） |
+| 3 | P1 | `RelBoundShareAndRf` | `R7a–d, R8a–d, R9, R11, R12, R13, R14, R16, R18, R19, K8, K11, L12, L24`（`L30` 連携） | 1-shot（変更時 #2 を 1 回再実行） |
 | 4 | P1 | `StateLifetimePlace` | `R10` | 1-shot（P1 末尾固定） |
 | 5 | P2 | `StageFormAndShapeBind` | `C1, C8, C13, E8` | 1-shot（`ShapeClass` 最先頭） |
-| 6 | P2 | `DomainAndTypeLower` | `E1, E7a–b, E9–E13, E17, E18, K9` | 1-shot |
-| 7 | P2 | `CodecAndFiberLift` | `C3–C5, C7, C10–C12` | 1-shot |
-| 8 | P3 | `KeyStateAndKernelSelect` | `K1a–b, K2, K4, K5a–b, K6, K7, K10, K12–K17` | 1-shot |
-| 9 | P3 | `FactWpAndSccpGvnFixpoint` | `C14`（1-shot）, `E5`（1-shot）, `E16`（1-shot）, `E22`（不変条件外出しは 1-shot）, 縮小反復: `E2a–b, E3, E4, E6, E14, E15, E21, K3, C9` | 縮小不動点 `≤ 8` |
+| 6 | P2 | `DomainAndTypeLower` | `E1, E7a–b, E9–E13, E17, E18, E23, K9, K20` | 1-shot |
+| 7 | P2 | `CodecAndFiberLift` | `C3–C5, C7, C10–C12, C15` | 1-shot |
+| 8 | P3 | `KeyStateAndKernelSelect` | `K1a–b, K2, K4, K5a–b, K6, K7, K10, K12–K19`（`K20` 連携） | 1-shot |
+| 9 | P3 | `FactWpAndSccpGvnFixpoint` | `C14`（1-shot）, `E5`（1-shot）, `E16`（1-shot）, `E22`（不変条件外出しは 1-shot）, `S11`, 縮小反復: `E2a–b, E3, E4, E6, E14, E15, E21, K3, C9`（`L28` 単相化連携） | 縮小不動点 `≤ 8` |
 | 10 | P3 | `ControlMaskAndBarrier` | `S8` → `S1–S6, S7, S9, S10, E19, E20` | 1-shot |
 | 11 | P3 | `GcmScheduleAndCleanup` | `E6` → `C2`（Early）→ `C6`（Late） | 1-shot（冪等） |
-| 12 | P4 | `MaximalFusion` | `L1, L2, L15, L16` | 1-shot |
+| 12 | P4 | `MaximalFusion` | `L1, L2, L15, L16, L27` | 1-shot |
 | 13 | P4 | `RegSchedRofSplitAndRemat` | `L19` → `L3`/`L25` Stage B（N 段 L1 Micro-Buffer, 1-shot）→ `L14` | 1-shot |
-| 14 | P4 | `LoopShapeAndVersion` | `L4, L5a–b, L6, L7`/`L25` Stage C（K 段 AMAC リング）, `L9–L11, L17, L18, L20, L21, L26`（＋`K16` 疎コミット） | 1-shot |
-| 15 | P4 | `MemoryPlanAndAliasVerify` | `L8a–b, L13, L22, L23` → `G5` 再検証 | 1-shot |
-| 16 | P5 | `EmitRegionAndTierCompile` | `U4d, M1–M13`（`verifyModule`, ORC/JITLink, 非同期 Tier-up） | 1-shot / 非同期 |
+| 14 | P4 | `LoopShapeAndVersion` | `L4, L5a–b, L6, L7`/`L25` Stage C（K 段 AMAC リング）, `L9–L11, L17, L18, L20, L21, L26, L28, L29`（＋`K16` 疎コミット） | 1-shot |
+| 15 | P4 | `MemoryPlanAndAliasVerify` | `L8a–b, L13, L22, L23, L30` → `G5` 再検証 | 1-shot |
+| 16 | P5 | `EmitRegionAndTierCompile` | `U4d, M1–M14`（`verifyModule`, ORC/JITLink, 非同期 Tier-up） | 1-shot / 非同期 |
 
 フェーズ順の **13 個の不変条件**（既存 1–4 ＋ 2026-12-22 追加 5–10 ＋ 2026-12-28 追加 11–13）:
 1. **`C3`/`E11` を `S1` の前に固定**: 圧縮述語化・パターン分解後の実コスト（未復号列の追加復号費込み）で述語順を決める。
