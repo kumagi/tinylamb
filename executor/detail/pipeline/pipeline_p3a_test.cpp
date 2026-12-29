@@ -533,6 +533,24 @@ TEST(PipelineP3aTest, FusedSumLowersAndKeepsNullAndErrorSemantics) {
       << explain.str();
   EXPECT_EQ(explain.str().find("interpreted_stages=0 "), std::string::npos)
       << explain.str();
+  EXPECT_NE(explain.str().find("jit_kernel_stages="), std::string::npos)
+      << explain.str();
+  if (auto* pipe = dynamic_cast<PipelineExecutor*>(fused.get())) {
+    const PipelineExecutionMetrics m = pipe->Metrics();
+    const uint64_t jit_batches =
+        m.lamb_select_jit_batches + m.lamb_for_jit_batches +
+        m.lamb_dict_jit_batches + m.lamb_rle_jit_batches +
+        m.lamb_encoded_jit_batches + m.lamb_project_jit_batches +
+        m.lamb_fused_jit_batches + m.lamb_agg_fused_batches +
+        m.lamb_group_jit_batches + m.fused_filter_reduce_batches +
+        m.fused_map_group_agg_batches + m.fused_star_group_agg_batches;
+    EXPECT_LE(m.jit_kernel_stages, m.interpreted_stages);
+    if (jit_batches > 0) {
+      EXPECT_GE(m.jit_kernel_stages, 1U);
+    } else {
+      EXPECT_EQ(m.jit_kernel_stages, 0U);
+    }
+  }
 
   ASSIGN_OR_ASSERT_FAIL(Executor, empty,
                         PipelineLowering::LowerToExecutor(

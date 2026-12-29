@@ -361,6 +361,7 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.operator_budget_bytes = OperatorBudgetBytes();
   m.native_stages = native_stages;
   m.interpreted_stages = interpreted_stages;
+  m.jit_kernel_stages = jit_kernel_stages.load(std::memory_order_relaxed);
   m.fused_reduce_stages = fused_reduce_stages;
   m.multi_consumer_fanout_groups = multi_consumer_fanout_groups;
   m.multi_consumer_fanout_branches = multi_consumer_fanout_branches;
@@ -2047,6 +2048,9 @@ void PipelineRunner::ReleaseExecutionState(bool release_grant,
   root_eval_ctx_.reset();
   root_code_ = nullptr;
   local_root_code_.reset();
+  root_jit_batches_before_ = 0;
+  root_nested_jit_batches_ = 0;
+  root_jit_stage_counted_ = false;
   root_source_.reset();
   root_ops_.clear();
   fused_root_filter_.reset();
@@ -2660,6 +2664,8 @@ struct StageFrame {
   uint32_t refill_threshold{TileRefillBuffer::kDefaultRefillThreshold};
   bool refill_enabled{false};
   bool parallel_pull{}, weighted{}, drained{};
+  bool track_jit_batches{false};
+  uint64_t jit_batches_before{0};
   // The queue mutex protects pending, remaining and all work links.
   StageWork open;
   size_t pending{}, remaining{};
@@ -3334,6 +3340,10 @@ Status PipelineRunner::ExecuteBlockingStages(
   using Clock = std::chrono::steady_clock;
   auto open = [&](StageFrame& frame) {
     if (stage_metrics_) frame.started = Clock::now();
+    if (single) {
+      frame.track_jit_batches = true;
+      frame.jit_batches_before = ctx_->TotalLambJitBatches();
+    }
     PipelineEvaluationContext eval(ctx_.get());
     ScopedThreadEvaluationContext guard(ctx_->subquery_executor ? &eval
                                                                 : nullptr);
@@ -3373,7 +3383,20 @@ Status PipelineRunner::ExecuteBlockingStages(
     {
       std::scoped_lock lock(stage_meta_mu_);
       ctx_->effective_dop = std::max(ctx_->effective_dop, frame.dop);
-      ++(frame.code->Native() ? ctx_->native_stages : ctx_->interpreted_stages);
+      const bool is_native = frame.code->Native();
+      ++(is_native ? ctx_->native_stages : ctx_->interpreted_stages);
+      if (frame.track_jit_batches) {
+        const uint64_t after = ctx_->TotalLambJitBatches();
+        const uint64_t delta = after >= frame.jit_batches_before
+                                   ? after - frame.jit_batches_before
+                                   : 0;
+        if (root_code_ != nullptr && delta > 0) {
+          root_nested_jit_batches_ += delta;
+        }
+        if (!is_native && delta > 0) {
+          ctx_->jit_kernel_stages.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
     }
     if (frame.drained) {
       if (stage->source) stage->source->MarkObservedComplete();
@@ -5817,6 +5840,9 @@ Status PipelineRunner::Initialize() {
                    ? &graph_.batches.back()
                    : &local_root_code_.emplace(
                          LowerBatch(root_ops_, true, root_dop == 1));
+  root_jit_batches_before_ = ctx_->TotalLambJitBatches();
+  root_nested_jit_batches_ = 0;
+  root_jit_stage_counted_ = false;
   ++(root_code_->Native() ? ctx_->native_stages : ctx_->interpreted_stages);
   completed_metrics_ = SnapshotMetrics();
   initialized_ = true;
@@ -7820,6 +7846,13 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
             root_eval_ctx_.reset();
           }
         }
+        if (ctx_ && root_code_ && !root_code_->Native() &&
+            !root_jit_stage_counted_ &&
+            ctx_->TotalLambJitBatches() >
+                root_jit_batches_before_ + root_nested_jit_batches_) {
+          root_jit_stage_counted_ = true;
+          ctx_->jit_kernel_stages.fetch_add(1, std::memory_order_relaxed);
+        }
         completed_metrics_ = SnapshotMetrics();
         if (root_exhausted_ && root_prefetch_idx_ >= root_outputs_.size() &&
             !grant_released_) {
@@ -7847,7 +7880,15 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
   if (!batch_st.ok()) {
     destination->Reset();
     root_exhausted_ = true;
-    if (ctx_) completed_metrics_ = SnapshotMetrics();
+    if (ctx_) {
+      if (root_code_ && !root_code_->Native() && !root_jit_stage_counted_ &&
+          ctx_->TotalLambJitBatches() >
+              root_jit_batches_before_ + root_nested_jit_batches_) {
+        root_jit_stage_counted_ = true;
+        ctx_->jit_kernel_stages.fetch_add(1, std::memory_order_relaxed);
+      }
+      completed_metrics_ = SnapshotMetrics();
+    }
     ReleaseExecutionState(release_grant);
     FailWith(batch_st);
     return 0;
@@ -8070,7 +8111,8 @@ std::string PipelineRunner::ExplainPipeline() const {
       << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
       << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
       << " fused_reduce_stages=" << m.fused_reduce_stages
-      << " interpreted_stages=" << m.interpreted_stages;
+      << " interpreted_stages=" << m.interpreted_stages
+      << " jit_kernel_stages=" << m.jit_kernel_stages;
   if (m.fused_filter_reduce_batches > 0) {
     oss << " fused_filter_reduce_batches=" << m.fused_filter_reduce_batches;
   }
@@ -8237,7 +8279,8 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
          << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
          << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
          << " fused_reduce_stages=" << m.fused_reduce_stages
-         << " interpreted_stages=" << m.interpreted_stages;
+         << " interpreted_stages=" << m.interpreted_stages
+         << " jit_kernel_stages=" << m.jit_kernel_stages;
   if (m.fused_filter_reduce_batches > 0) {
     output << " fused_filter_reduce_batches=" << m.fused_filter_reduce_batches;
   }
