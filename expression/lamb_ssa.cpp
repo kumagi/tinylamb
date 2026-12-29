@@ -43,6 +43,210 @@ bool SsaInst::HasSideEffect() const noexcept {
 bool SsaInst::IsPure() const noexcept { return !HasSideEffect(); }
 
 // ---------------------------------------------------------------------------
+// SsaFact / SsaFactTable (S11)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool IsValidFactStrength(FactStrength s) noexcept {
+  return static_cast<uint8_t>(s) <= static_cast<uint8_t>(FactStrength::kProven);
+}
+
+bool IsValidNullState(NullState s) noexcept {
+  return static_cast<uint8_t>(s) <=
+         static_cast<uint8_t>(NullState::kAlwaysNull);
+}
+
+bool IsValidSliceLenClass(SsaSliceLenClass c) noexcept {
+  return static_cast<uint8_t>(c) <=
+         static_cast<uint8_t>(SsaSliceLenClass::kGeneral);
+}
+
+DoubleRange IntersectDoubleRange(DoubleRange a, DoubleRange b) noexcept {
+  if (a.is_empty || b.is_empty) return DoubleRange::Empty();
+  const double lo = DoubleRange::MaxBound(a.lo, b.lo);
+  const double hi = DoubleRange::MinBound(a.hi, b.hi);
+  if (std::isnan(lo) || std::isnan(hi)) {
+    return a.may_be_nan && b.may_be_nan ? DoubleRange::Full()
+                                        : DoubleRange::Empty();
+  }
+  if (lo > hi) {
+    return DoubleRange::Empty();
+  }
+  return {lo, hi, a.may_be_nan && b.may_be_nan, false};
+}
+
+}  // namespace
+
+bool SsaFact::HasAny() const noexcept {
+  return null_strength != FactStrength::kNone ||
+         int_range_strength != FactStrength::kNone ||
+         double_range_strength != FactStrength::kNone ||
+         slice_strength != FactStrength::kNone ||
+         unique_strength != FactStrength::kNone;
+}
+
+SsaFact SsaFact::Meet(const SsaFact& a, const SsaFact& b) noexcept {
+  SsaFact out;
+  if (a.null_strength != FactStrength::kNone &&
+      b.null_strength != FactStrength::kNone) {
+    const NullState ns = JoinNullState(a.null_state, b.null_state);
+    if (ns != NullState::kMayNull) {
+      out.null_state = ns;
+      out.null_strength = MeetFactStrength(a.null_strength, b.null_strength);
+    }
+  }
+  if (a.int_range_strength != FactStrength::kNone &&
+      b.int_range_strength != FactStrength::kNone) {
+    const IntRange ir = IntRange::Union(a.int_range, b.int_range);
+    if (!ir.IsFull()) {
+      out.int_range = ir;
+      out.int_range_strength =
+          MeetFactStrength(a.int_range_strength, b.int_range_strength);
+    }
+  }
+  if (a.double_range_strength != FactStrength::kNone &&
+      b.double_range_strength != FactStrength::kNone) {
+    const DoubleRange dr = DoubleRange::Union(a.double_range, b.double_range);
+    if (dr != DoubleRange::Full()) {
+      out.double_range = dr;
+      out.double_range_strength =
+          MeetFactStrength(a.double_range_strength, b.double_range_strength);
+    }
+  }
+  if (a.slice_strength != FactStrength::kNone &&
+      b.slice_strength != FactStrength::kNone &&
+      a.slice_len_class != SsaSliceLenClass::kUnknown &&
+      b.slice_len_class != SsaSliceLenClass::kUnknown) {
+    const FactStrength ss =
+        MeetFactStrength(a.slice_strength, b.slice_strength);
+    if (a.slice_len_class == b.slice_len_class &&
+        (a.slice_len_class != SsaSliceLenClass::kFixedLen ||
+         a.fixed_slice_len == b.fixed_slice_len)) {
+      out.slice_len_class = a.slice_len_class;
+      out.fixed_slice_len = a.slice_len_class == SsaSliceLenClass::kFixedLen
+                                ? a.fixed_slice_len
+                                : 0U;
+    } else {
+      out.slice_len_class = SsaSliceLenClass::kGeneral;
+      out.fixed_slice_len = 0U;
+    }
+    out.slice_strength = ss;
+  }
+  if (a.unique_strength != FactStrength::kNone &&
+      b.unique_strength != FactStrength::kNone && a.unique_keys &&
+      b.unique_keys) {
+    out.unique_keys = true;
+    out.unique_strength =
+        MeetFactStrength(a.unique_strength, b.unique_strength);
+  }
+  return out;
+}
+
+void SsaFactTable::SetValueFact(SsaValueId id, const SsaFact& fact) {
+  for (auto it = value_facts.begin(); it != value_facts.end(); ++it) {
+    if (it->value_id == id) {
+      if (!fact.HasAny()) {
+        value_facts.erase(it);
+      } else {
+        it->fact = fact;
+      }
+      return;
+    }
+  }
+  if (fact.HasAny()) {
+    value_facts.push_back(SsaValueFact{.value_id = id, .fact = fact});
+  }
+}
+
+void SsaFactTable::MeetValueFact(SsaValueId id, const SsaFact& fact) {
+  for (auto it = value_facts.begin(); it != value_facts.end(); ++it) {
+    if (it->value_id == id) {
+      const SsaFact merged = SsaFact::Meet(it->fact, fact);
+      if (!merged.HasAny()) {
+        value_facts.erase(it);
+      } else {
+        it->fact = merged;
+      }
+      return;
+    }
+  }
+  if (fact.HasAny()) {
+    value_facts.push_back(SsaValueFact{.value_id = id, .fact = fact});
+  }
+}
+
+const SsaFact* SsaFactTable::FindValueFact(SsaValueId id) const noexcept {
+  for (const auto& vf : value_facts) {
+    if (vf.value_id == id) return &vf.fact;
+  }
+  return nullptr;
+}
+
+void SsaFactTable::SetSlotFact(uint32_t param_idx, const SsaFact& fact) {
+  for (auto it = slot_facts.begin(); it != slot_facts.end(); ++it) {
+    if (it->param_idx == param_idx) {
+      if (!fact.HasAny()) {
+        slot_facts.erase(it);
+      } else {
+        it->fact = fact;
+      }
+      return;
+    }
+  }
+  if (fact.HasAny()) {
+    slot_facts.push_back(SsaSlotFact{.param_idx = param_idx, .fact = fact});
+  }
+}
+
+void SsaFactTable::MeetSlotFact(uint32_t param_idx, const SsaFact& fact) {
+  for (auto it = slot_facts.begin(); it != slot_facts.end(); ++it) {
+    if (it->param_idx == param_idx) {
+      const SsaFact merged = SsaFact::Meet(it->fact, fact);
+      if (!merged.HasAny()) {
+        slot_facts.erase(it);
+      } else {
+        it->fact = merged;
+      }
+      return;
+    }
+  }
+  if (fact.HasAny()) {
+    slot_facts.push_back(SsaSlotFact{.param_idx = param_idx, .fact = fact});
+  }
+}
+
+const SsaFact* SsaFactTable::FindSlotFact(uint32_t param_idx) const noexcept {
+  for (const auto& sf : slot_facts) {
+    if (sf.param_idx == param_idx) return &sf.fact;
+  }
+  return nullptr;
+}
+
+SsaFactTable SsaFactTable::Meet(const SsaFactTable& a, const SsaFactTable& b) {
+  SsaFactTable out;
+  for (const auto& av : a.value_facts) {
+    if (const SsaFact* bf = b.FindValueFact(av.value_id); bf != nullptr) {
+      const SsaFact merged = SsaFact::Meet(av.fact, *bf);
+      if (merged.HasAny()) {
+        out.value_facts.push_back(
+            SsaValueFact{.value_id = av.value_id, .fact = merged});
+      }
+    }
+  }
+  for (const auto& as : a.slot_facts) {
+    if (const SsaFact* bf = b.FindSlotFact(as.param_idx); bf != nullptr) {
+      const SsaFact merged = SsaFact::Meet(as.fact, *bf);
+      if (merged.HasAny()) {
+        out.slot_facts.push_back(
+            SsaSlotFact{.param_idx = as.param_idx, .fact = merged});
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // LambSsaBuilder
 // ---------------------------------------------------------------------------
 
@@ -1108,6 +1312,85 @@ Status VerifyLambSsaImpl(const LambSsaProgram& prog, size_t shared_const_tables,
     }
   }
 
+  auto verify_fact = [](const SsaFact& f) -> Status {
+    if (!IsValidFactStrength(f.null_strength) ||
+        !IsValidFactStrength(f.int_range_strength) ||
+        !IsValidFactStrength(f.double_range_strength) ||
+        !IsValidFactStrength(f.slice_strength) ||
+        !IsValidFactStrength(f.unique_strength)) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: invalid FactStrength in SsaFactTable");
+    }
+    if (!IsValidNullState(f.null_state)) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: invalid NullState in SsaFactTable");
+    }
+    if (!IsValidSliceLenClass(f.slice_len_class)) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: invalid SsaSliceLenClass in SsaFactTable");
+    }
+    if ((f.null_strength == FactStrength::kNone) !=
+        (f.null_state == NullState::kMayNull)) {
+      return StatusError(
+          Status::kInvalidArgument,
+          "LambSSA: null_strength must be kNone iff NullState is kMayNull");
+    }
+    if ((f.int_range_strength == FactStrength::kNone) != f.int_range.IsFull()) {
+      return StatusError(
+          Status::kInvalidArgument,
+          "LambSSA: int_range_strength must be kNone iff IntRange is full");
+    }
+    if ((f.double_range_strength == FactStrength::kNone) !=
+        (f.double_range == DoubleRange::Full())) {
+      return StatusError(
+          Status::kInvalidArgument,
+          "LambSSA: double_range_strength must be kNone iff DoubleRange is "
+          "full");
+    }
+    if ((f.slice_strength == FactStrength::kNone) !=
+        (f.slice_len_class == SsaSliceLenClass::kUnknown)) {
+      return StatusError(
+          Status::kInvalidArgument,
+          "LambSSA: slice_strength must be kNone iff SsaSliceLenClass is "
+          "kUnknown");
+    }
+    if (f.slice_len_class != SsaSliceLenClass::kFixedLen &&
+        f.fixed_slice_len != 0U) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: fixed_slice_len must be 0 unless kFixedLen");
+    }
+    if ((f.unique_strength == FactStrength::kNone) != !f.unique_keys) {
+      return StatusError(
+          Status::kInvalidArgument,
+          "LambSSA: unique_strength must be kNone iff unique_keys is false");
+    }
+    return Status::kSuccess;
+  };
+  std::unordered_set<SsaValueId> seen_fact_vals;
+  for (const auto& vf : prog.facts.value_facts) {
+    if (vf.value_id >= prog.insts.size()) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: out-of-range value_id in SsaFactTable");
+    }
+    if (!seen_fact_vals.insert(vf.value_id).second) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: duplicate value_id in SsaFactTable");
+    }
+    if (auto st = verify_fact(vf.fact); !st.ok()) return st;
+  }
+  std::unordered_set<uint32_t> seen_fact_slots;
+  for (const auto& sf : prog.facts.slot_facts) {
+    if (sf.param_idx >= prog.params.size()) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: out-of-range param_idx in SsaFactTable");
+    }
+    if (!seen_fact_slots.insert(sf.param_idx).second) {
+      return StatusError(Status::kInvalidArgument,
+                         "LambSSA: duplicate param_idx in SsaFactTable");
+    }
+    if (auto st = verify_fact(sf.fact); !st.ok()) return st;
+  }
+
   std::vector<uint8_t> reg_visited(prog.regions.size(), 0);
   std::vector<uint8_t> val_defined(prog.insts.size(), 0);
   std::vector<SsaRegionId> active_stack;
@@ -1530,6 +1813,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
   std::vector<IntRange> ranges(init_n, IntRange::Full());
   std::vector<KnownBits> known_bits(init_n, KnownBits::Unknown());
   std::vector<DoubleRange> d_ranges(init_n, DoubleRange::Full());
+  std::vector<NullState> null_states(init_n, NullState::kMayNull);
   SsaSubstTable subst(init_n);
 
   auto is_int_up_to_64 = [](SsaType ty) noexcept -> bool {
@@ -2187,6 +2471,49 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
     }
   }
 
+  auto apply_seeded_fact = [&](SsaValueId id, SsaType ty,
+                               const SsaFact& f) noexcept {
+    if (f.null_strength != FactStrength::kNone &&
+        f.null_state != NullState::kMayNull) {
+      if (null_states[id] == NullState::kMayNull) {
+        null_states[id] = f.null_state;
+      } else if (null_states[id] != f.null_state) {
+        null_states[id] = NullState::kMayNull;
+      }
+    }
+    if (f.int_range_strength != FactStrength::kNone && is_int_up_to_64(ty) &&
+        !f.int_range.is_empty) {
+      const IntRange inter = IntRange::Intersect(ranges[id], f.int_range);
+      if (!inter.is_empty) {
+        ranges[id] = inter;
+        if (is_narrow_unsigned_or_64(ty) && ty.kind != SsaScalarKind::kU64) {
+          set_kb_safe(id, KnownBits::Intersect(masked_kb(id),
+                                               KnownBits::FromIntRange(inter)));
+        }
+      }
+    }
+    if (f.double_range_strength != FactStrength::kNone &&
+        ty.kind == SsaScalarKind::kF64 && !f.double_range.is_empty) {
+      const DoubleRange inter =
+          IntersectDoubleRange(d_ranges[id], f.double_range);
+      if (!inter.is_empty) {
+        d_ranges[id] = inter;
+      }
+    }
+  };
+  auto seed_facts_for_inst = [&](SsaValueId id, const SsaInst& inst) noexcept {
+    if (prog.facts.Empty()) return;
+    if (inst.op == SsaOp::kArg) {
+      if (const SsaFact* sf = prog.facts.FindSlotFact(inst.aux);
+          sf != nullptr) {
+        apply_seeded_fact(id, inst.type, *sf);
+      }
+    }
+    if (const SsaFact* vf = prog.facts.FindValueFact(id); vf != nullptr) {
+      apply_seeded_fact(id, inst.type, *vf);
+    }
+  };
+
   auto walk = [&](auto&& self, SsaRegionId rid) -> void {
     const IntRange counted_iv_range = compute_counted_iv_range(rid);
     for (size_t idx = 0; idx < prog.regions[rid].insts.size(); ++idx) {
@@ -2195,6 +2522,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
       const SsaType inst_ty = inst.type;
 
       init_type_facts(id, inst_ty);
+      seed_facts_for_inst(id, inst);
 
       if (inst.op == SsaOp::kRegionArg) {
         // Induction variable (aux==0) gets proven counted bounds; loop-carried
@@ -2206,6 +2534,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
               inst_ty.kind != SsaScalarKind::kU64) {
             set_kb_safe(id, KnownBits::FromIntRange(counted_iv_range));
           }
+          seed_facts_for_inst(id, inst);
         }
         continue;
       }
@@ -2242,6 +2571,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
           (inst.flags & 2U) != 0U) {
         constexpr double kMaxF64 = std::numeric_limits<double>::max();
         d_ranges[id] = DoubleRange::Finite(-kMaxF64, kMaxF64);
+        seed_facts_for_inst(id, inst);
         continue;
       }
       if (inst.op == SsaOp::kRegion) {
@@ -2325,12 +2655,23 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
         return true;
       };
 
-      // Constant-fold null-ptr checks against kConstNullPtr (scalar only).
+      // Constant-fold null-ptr checks against kConstNullPtr or seeded S11
+      // NullState facts (scalar only).
       if ((inst.op == SsaOp::kIsNullPtr || inst.op == SsaOp::kIsNotNullPtr) &&
           inst.op_count == 1U && inst_ty.kind == SsaScalarKind::kBool &&
           inst_ty.lanes == 1U) {
         const SsaValueId p = subst.Resolve(prog.Operand(id, 0));
         if (prog.insts[p].op == SsaOp::kConstNullPtr) {
+          fold_to_bool(inst.op == SsaOp::kIsNullPtr,
+                       /*via_double_range=*/false);
+          continue;
+        }
+        if (null_states[p] == NullState::kNotNull) {
+          fold_to_bool(inst.op == SsaOp::kIsNotNullPtr,
+                       /*via_double_range=*/false);
+          continue;
+        }
+        if (null_states[p] == NullState::kAlwaysNull) {
           fold_to_bool(inst.op == SsaOp::kIsNullPtr,
                        /*via_double_range=*/false);
           continue;
@@ -2836,6 +3177,7 @@ void RunLatticeFoldPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
               known_bits.push_back(
                   make_int_kb(inst_ty, static_cast<int64_t>(sh)));
               d_ranges.push_back(DoubleRange::Full());
+              null_states.push_back(NullState::kMayNull);
               SsaRegion& reg = prog.regions[rid];
               reg.insts.insert(reg.insts.begin() + static_cast<ptrdiff_t>(idx),
                                sh_id);
@@ -3309,8 +3651,8 @@ void RunLicmPass(LambSsaProgram& prog, LambSsaOptStats& stats) {
 // flattening, proven-0-trip / dead effect-free loop removal) and bounded
 // structured loop unswitching for provably loop-invariant pure boolean
 // conditions in `kLoopTile`/`kLoopVec`/`kLoopWhile`.
-void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
-                                  LambSsaOptStats& stats) {
+void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog, LambSsaOptStats& stats,
+                                  bool use_facts = false) {
   constexpr size_t kMaxUnswitchBodyInsts = 48U;
   constexpr uint32_t kMaxUnswitchPerLoop = 1U;
   constexpr uint32_t kMaxUnswitchPerFunction = 2U;
@@ -4096,6 +4438,82 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
     return true;
   };
 
+  auto find_merged_fact = [&](SsaValueId v) -> std::optional<SsaFact> {
+    if (!use_facts || prog.facts.Empty() || v >= prog.insts.size()) {
+      return std::nullopt;
+    }
+    const SsaFact* vf = prog.facts.FindValueFact(v);
+    const SsaFact* sf = prog.insts[v].op == SsaOp::kArg
+                            ? prog.facts.FindSlotFact(prog.insts[v].aux)
+                            : nullptr;
+    if (vf == nullptr && sf == nullptr) return std::nullopt;
+    if (vf != nullptr && sf == nullptr) return *vf;
+    if (sf != nullptr && vf == nullptr) return *sf;
+    SsaFact merged;
+    if (sf->null_strength != FactStrength::kNone &&
+        vf->null_strength != FactStrength::kNone) {
+      if (sf->null_state == vf->null_state) {
+        merged.null_state = sf->null_state;
+        merged.null_strength =
+            MeetFactStrength(sf->null_strength, vf->null_strength);
+      }
+    } else if (sf->null_strength != FactStrength::kNone) {
+      merged.null_state = sf->null_state;
+      merged.null_strength = sf->null_strength;
+    } else if (vf->null_strength != FactStrength::kNone) {
+      merged.null_state = vf->null_state;
+      merged.null_strength = vf->null_strength;
+    }
+    if (sf->int_range_strength != FactStrength::kNone &&
+        vf->int_range_strength != FactStrength::kNone) {
+      const IntRange inter = IntRange::Intersect(sf->int_range, vf->int_range);
+      if (!inter.is_empty && !inter.IsFull()) {
+        merged.int_range = inter;
+        merged.int_range_strength =
+            MeetFactStrength(sf->int_range_strength, vf->int_range_strength);
+      }
+    } else if (sf->int_range_strength != FactStrength::kNone) {
+      merged.int_range = sf->int_range;
+      merged.int_range_strength = sf->int_range_strength;
+    } else if (vf->int_range_strength != FactStrength::kNone) {
+      merged.int_range = vf->int_range;
+      merged.int_range_strength = vf->int_range_strength;
+    }
+    return merged;
+  };
+  auto resolve_const_bool = [&](SsaValueId cond) -> std::optional<bool> {
+    if (cond == kInvalidSsaValue || cond >= prog.insts.size()) {
+      return std::nullopt;
+    }
+    const SsaInst& ci = prog.insts[cond];
+    if (ci.type != SsaType::Bool(1)) return std::nullopt;
+    if (ci.op == SsaOp::kConstInt) {
+      return (static_cast<uint64_t>(ci.imm) & 1ULL) != 0ULL;
+    }
+    if (!use_facts || prog.facts.Empty()) return std::nullopt;
+    if (const auto f = find_merged_fact(cond)) {
+      if (f->int_range_strength != FactStrength::kNone &&
+          !f->int_range.is_empty && f->int_range.lo == f->int_range.hi) {
+        return (static_cast<uint64_t>(f->int_range.lo) & 1ULL) != 0ULL;
+      }
+    }
+    if ((ci.op == SsaOp::kIsNullPtr || ci.op == SsaOp::kIsNotNullPtr) &&
+        ci.op_count == 1U) {
+      const SsaValueId p = subst.Resolve(prog.Operand(cond, 0));
+      if (const auto pf = find_merged_fact(p)) {
+        if (pf->null_strength != FactStrength::kNone) {
+          if (pf->null_state == NullState::kNotNull) {
+            return ci.op == SsaOp::kIsNotNullPtr;
+          }
+          if (pf->null_state == NullState::kAlwaysNull) {
+            return ci.op == SsaOp::kIsNullPtr;
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
   rebuild_uses();
   std::unordered_map<SsaRegionId, uint32_t> loop_budget;
 
@@ -4117,14 +4535,12 @@ void RunUnswitchAndDeadRegionPass(LambSsaProgram& prog,
       const std::vector<SsaRegionId> stages = prog.regions[sub_id].sub_stages;
       for (const SsaRegionId ss : stages) self(self, ss);
 
-      // Dead `kIf` flattening for proven-constant scalar boolean condition.
+      // Dead `kIf` flattening for proven-constant or fact-seeded scalar
+      // boolean condition.
       if (sub_kind == SsaRegionKind::kIf) {
         const SsaValueId cond = subst.Resolve(prog.regions[sub_id].loop_begin);
-        if (cond != kInvalidSsaValue &&
-            prog.insts[cond].op == SsaOp::kConstInt &&
-            prog.insts[cond].type == SsaType::Bool(1)) {
-          const bool taken =
-              (static_cast<uint64_t>(prog.insts[cond].imm) & 1ULL) != 0ULL;
+        if (const auto taken_opt = resolve_const_bool(cond)) {
+          const bool taken = *taken_opt;
           const SsaRegionId chosen =
               taken ? sub_id : prog.regions[sub_id].else_region;
           std::vector<SsaInstId> spliced;
@@ -8285,7 +8701,9 @@ StatusOr<LambSsaOptStats> OptimizeLambSsa(LambSsaProgram& prog,
     if (opts.enable_lattice_fold) RunLatticeFoldPass(p, stats);
     if (opts.enable_gvn_dce) RunGvnDcePass(p, stats);
     if (opts.enable_licm) RunLicmPass(p, stats);
-    if (opts.enable_unswitch) RunUnswitchAndDeadRegionPass(p, stats);
+    if (opts.enable_unswitch) {
+      RunUnswitchAndDeadRegionPass(p, stats, opts.enable_lattice_fold);
+    }
     if (opts.enable_micro_buffer || opts.enable_amac_lower) {
       RunAutoAmacAndMicroBufferPass(p, opts, stats);
     }

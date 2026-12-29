@@ -4390,5 +4390,245 @@ TEST(LambSsaTest, L25WhileChainWithPureIfGuardAndL8aScratch) {
       want);
 }
 
+TEST(LambSsaTest, SsaFactTableMeetLatticeLaws) {
+  const SsaFact empty{};
+  EXPECT_FALSE(empty.HasAny());
+
+  SsaFact a;
+  a.null_state = NullState::kNotNull;
+  a.null_strength = FactStrength::kProven;
+  a.int_range = IntRange::Bounded(0, 10);
+  a.int_range_strength = FactStrength::kGuarded;
+  a.double_range = DoubleRange::Finite(-1.0, 5.0);
+  a.double_range_strength = FactStrength::kProven;
+  a.slice_len_class = SsaSliceLenClass::kFixedLen;
+  a.fixed_slice_len = 8;
+  a.slice_strength = FactStrength::kGuarded;
+  a.unique_keys = true;
+  a.unique_strength = FactStrength::kProven;
+
+  SsaFact b;
+  b.null_state = NullState::kNotNull;
+  b.null_strength = FactStrength::kGuarded;
+  b.int_range = IntRange::Bounded(5, 20);
+  b.int_range_strength = FactStrength::kProven;
+  b.double_range = DoubleRange::Finite(2.0, 10.0);
+  b.double_range_strength = FactStrength::kGuarded;
+  b.slice_len_class = SsaSliceLenClass::kFixedLen;
+  b.fixed_slice_len = 8;
+  b.slice_strength = FactStrength::kProven;
+  b.unique_keys = true;
+  b.unique_strength = FactStrength::kGuarded;
+
+  SsaFact c;
+  c.null_state = NullState::kAlwaysNull;
+  c.null_strength = FactStrength::kProven;
+  c.int_range = IntRange::Bounded(-5, 7);
+  c.int_range_strength = FactStrength::kProven;
+  c.double_range = DoubleRange::Finite(0.0, 1.0);
+  c.double_range_strength = FactStrength::kProven;
+  c.slice_len_class = SsaSliceLenClass::kInline12ZeroPadded;
+  c.slice_strength = FactStrength::kProven;
+  c.unique_keys = true;
+  c.unique_strength = FactStrength::kProven;
+
+  EXPECT_EQ(SsaFact::Meet(a, a), a);
+  EXPECT_FALSE(SsaFact::Meet(a, empty).HasAny());
+  EXPECT_FALSE(SsaFact::Meet(empty, a).HasAny());
+  EXPECT_EQ(SsaFact::Meet(a, b), SsaFact::Meet(b, a));
+  EXPECT_EQ(SsaFact::Meet(SsaFact::Meet(a, b), c),
+            SsaFact::Meet(a, SsaFact::Meet(b, c)));
+
+  const SsaFact ab = SsaFact::Meet(a, b);
+  EXPECT_EQ(ab.null_state, NullState::kNotNull);
+  EXPECT_EQ(ab.null_strength, FactStrength::kGuarded);
+  EXPECT_EQ(ab.int_range, IntRange::Bounded(0, 20));
+  EXPECT_EQ(ab.int_range_strength, FactStrength::kGuarded);
+  EXPECT_EQ(ab.double_range, DoubleRange::Finite(-1.0, 10.0));
+  EXPECT_EQ(ab.double_range_strength, FactStrength::kGuarded);
+  EXPECT_EQ(ab.slice_len_class, SsaSliceLenClass::kFixedLen);
+  EXPECT_EQ(ab.fixed_slice_len, 8U);
+  EXPECT_EQ(ab.slice_strength, FactStrength::kGuarded);
+  EXPECT_TRUE(ab.unique_keys);
+  EXPECT_EQ(ab.unique_strength, FactStrength::kGuarded);
+
+  const SsaFact abc = SsaFact::Meet(ab, c);
+  EXPECT_EQ(abc.null_state, NullState::kMayNull);
+  EXPECT_EQ(abc.null_strength, FactStrength::kNone);
+  EXPECT_EQ(abc.slice_len_class, SsaSliceLenClass::kGeneral);
+  EXPECT_EQ(abc.fixed_slice_len, 0U);
+  EXPECT_EQ(abc.slice_strength, FactStrength::kGuarded);
+
+  SsaFactTable ta;
+  SsaFactTable tb;
+  ta.SetValueFact(0, a);
+  ta.SetValueFact(1, c);
+  ta.SetSlotFact(0, a);
+  tb.SetValueFact(0, b);
+  tb.SetSlotFact(0, b);
+  const SsaFactTable tm = SsaFactTable::Meet(ta, tb);
+  ASSERT_NE(tm.FindValueFact(0), nullptr);
+  EXPECT_EQ(*tm.FindValueFact(0), ab);
+  EXPECT_EQ(tm.FindValueFact(1), nullptr);
+  ASSERT_NE(tm.FindSlotFact(0), nullptr);
+  EXPECT_EQ(*tm.FindSlotFact(0), ab);
+}
+
+TEST(LambSsaTest, VerifierRejectsInvalidSsaFactTable) {
+  auto make_prog = []() {
+    LambSsaBuilder b("fact_verify", SsaType::I64());
+    const SsaValueId p =
+        b.AddParam(SsaParam{.name = "x", .type = SsaType::I64()});
+    b.Return(p);
+    return std::move(b).Finish();
+  };
+
+  LambSsaProgram bad_val = make_prog();
+  bad_val.facts.value_facts.push_back(SsaValueFact{
+      .value_id = 999,
+      .fact = SsaFact{.int_range = IntRange::Bounded(0, 10),
+                      .int_range_strength = FactStrength::kProven}});
+  EXPECT_FALSE(VerifyLambSsa(bad_val).ok());
+
+  LambSsaProgram bad_slot = make_prog();
+  bad_slot.facts.slot_facts.push_back(
+      SsaSlotFact{.param_idx = 5,
+                  .fact = SsaFact{.null_state = NullState::kNotNull,
+                                  .null_strength = FactStrength::kGuarded}});
+  EXPECT_FALSE(VerifyLambSsa(bad_slot).ok());
+
+  LambSsaProgram bad_empty = make_prog();
+  bad_empty.facts.slot_facts.push_back(
+      SsaSlotFact{.param_idx = 0,
+                  .fact = SsaFact{.null_state = NullState::kMayNull,
+                                  .null_strength = FactStrength::kProven}});
+  EXPECT_FALSE(VerifyLambSsa(bad_empty).ok());
+
+  LambSsaProgram bad_dup = make_prog();
+  const SsaFact f{.int_range = IntRange::Bounded(1, 5),
+                  .int_range_strength = FactStrength::kGuarded};
+  bad_dup.facts.slot_facts.push_back(SsaSlotFact{.param_idx = 0, .fact = f});
+  bad_dup.facts.slot_facts.push_back(SsaSlotFact{.param_idx = 0, .fact = f});
+  EXPECT_FALSE(VerifyLambSsa(bad_dup).ok());
+
+  LambSsaProgram bad_fixed = make_prog();
+  bad_fixed.facts.slot_facts.push_back(
+      SsaSlotFact{.param_idx = 0,
+                  .fact = SsaFact{.slice_len_class = SsaSliceLenClass::kGeneral,
+                                  .fixed_slice_len = 8,
+                                  .slice_strength = FactStrength::kProven}});
+  EXPECT_FALSE(VerifyLambSsa(bad_fixed).ok());
+
+  LambSsaProgram bad_unique = make_prog();
+  bad_unique.facts.slot_facts.push_back(
+      SsaSlotFact{.param_idx = 0,
+                  .fact = SsaFact{.unique_keys = false,
+                                  .unique_strength = FactStrength::kGuarded}});
+  EXPECT_FALSE(VerifyLambSsa(bad_unique).ok());
+}
+
+TEST(LambSsaTest, FactTableSeedsLatticeFoldAndUnswitchAndHonorsTierD) {
+  auto make_fact_prog = [](std::string name) {
+    LambSsaBuilder b(std::move(name), SsaType::I64(), "tl_facts");
+    const uint8_t a_ptr = b.AddAliasDomain("p", /*readonly=*/true);
+    const SsaValueId p_ptr = b.AddParam(
+        SsaParam{.name = "p", .type = SsaType::Ptr(a_ptr), .readonly = true});
+    const SsaValueId p_i =
+        b.AddParam(SsaParam{.name = "i", .type = SsaType::I64()});
+    const SsaValueId p_d =
+        b.AddParam(SsaParam{.name = "d", .type = SsaType::F64()});
+
+    const SsaValueId not_null = b.IsNotNullPtr(p_ptr);
+    const SsaValueId d_bits = b.BitCast(p_d, SsaType::I64());
+    const SsaValueId is_fin = b.IsFinite(d_bits);
+    const SsaValueId in_bounds = b.ICmp(SsaCmpPred::kSLt, p_i, b.ConstI64(100));
+    const SsaValueId cond = b.LAnd(b.LAnd(not_null, is_fin), in_bounds);
+    auto ih = b.BeginIf("seeded", cond, std::array{SsaType::I64()});
+    const SsaValueId sum = b.Add(p_i, b.ConstI64(7), SsaCheckMode::kCheckedOvf);
+    b.BeginElse(ih, std::array{sum});
+    const auto out = b.EndIf(ih, std::array{b.ConstI64(-1)});
+    b.Return(out[0]);
+
+    LambSsaProgram prog = std::move(b).Finish();
+    prog.facts.SetSlotFact(0, SsaFact{.null_state = NullState::kNotNull,
+                                      .null_strength = FactStrength::kGuarded});
+    prog.facts.SetSlotFact(
+        1, SsaFact{.int_range = IntRange::Bounded(0, 50),
+                   .int_range_strength = FactStrength::kProven});
+    prog.facts.SetSlotFact(
+        2, SsaFact{.double_range = DoubleRange::Finite(-10.0, 10.0),
+                   .double_range_strength = FactStrength::kGuarded});
+    return prog;
+  };
+
+  LambSsaProgram prog = make_fact_prog("fact_fold");
+  ASSERT_TRUE(VerifyLambSsa(prog).ok());
+  const auto st = OptimizeLambSsa(prog);
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().const_cmp_folded, 3U);
+  EXPECT_GE(st.Value().double_range_proven, 1U);
+  EXPECT_GE(st.Value().dead_regions_removed, 1U);
+  EXPECT_GE(st.Value().ovf_checks_elided, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+
+  // Unswitch also flattens dead `kIf` from seeded null fact when
+  // `enable_lattice_fold` is true, and leaves it untouched when false (Tier D).
+  LambSsaProgram tier_d_prog = make_fact_prog("fact_tier_d");
+  LambSsaOptOptions d_opts;
+  d_opts.enable_lattice_fold = false;
+  const auto dst = OptimizeLambSsa(tier_d_prog, d_opts);
+  ASSERT_TRUE(dst.HasValue()) << dst.GetStatus().GetMessage();
+  EXPECT_EQ(dst.Value().const_cmp_folded, 0U);
+  EXPECT_EQ(dst.Value().double_range_proven, 0U);
+  EXPECT_EQ(dst.Value().dead_regions_removed, 0U);
+  EXPECT_EQ(dst.Value().ovf_checks_elided, 0U);
+
+  if (!LambSsaJitEnabled()) GTEST_SKIP() << "LLVM JIT disabled";
+
+  SsaIrDumpCapture dump;
+  auto b_mod = CompileLambSsaModule(
+      make_fact_prog("fact_b"), jit_detail::JitCompileTier::kTierB, "fact_b");
+  auto d_mod = CompileLambSsaModule(
+      make_fact_prog("fact_d"), jit_detail::JitCompileTier::kTierD, "fact_d");
+  ASSERT_TRUE(b_mod.Valid() && d_mod.Valid());
+
+  using Fn = int64_t (*)(const uint8_t*, int64_t, double);
+  auto fb = reinterpret_cast<Fn>(b_mod.Address("fact_b"));
+  auto fd = reinterpret_cast<Fn>(d_mod.Address("fact_d"));
+  ASSERT_NE(fb, nullptr);
+  ASSERT_NE(fd, nullptr);
+  uint8_t dummy = 0;
+  EXPECT_EQ(fb(&dummy, 12, 3.5), 19);
+  EXPECT_EQ(fd(&dummy, 12, 3.5), 19);
+  // Tier D does not fold seeded facts, so an out-of-fact input still takes the
+  // else branch on Tier D.
+  EXPECT_EQ(fd(nullptr, 12, 3.5), -1);
+
+  const std::string b_ll = dump.ReadSingleLl("fact_b");
+  EXPECT_EQ(b_ll.find("icmp"), std::string::npos) << b_ll;
+  const std::string d_ll = dump.ReadSingleLl("fact_d");
+  EXPECT_NE(d_ll.find("icmp"), std::string::npos) << d_ll;
+}
+
+TEST(LambSsaTest, FactTableValueFactAlwaysNullFolds) {
+  LambSsaBuilder b("fact_always_null", SsaType::I64());
+  const SsaValueId p_ptr =
+      b.AddParam(SsaParam{.name = "p", .type = SsaType::Ptr()});
+  const SsaValueId is_null = b.IsNullPtr(p_ptr);
+  const SsaValueId res = b.Select(is_null, b.ConstI64(42), b.ConstI64(99));
+  b.Return(res);
+
+  LambSsaProgram prog = std::move(b).Finish();
+  prog.facts.SetValueFact(p_ptr,
+                          SsaFact{.null_state = NullState::kAlwaysNull,
+                                  .null_strength = FactStrength::kProven});
+  const auto st = OptimizeLambSsa(prog);
+  ASSERT_TRUE(st.HasValue()) << st.GetStatus().GetMessage();
+  EXPECT_GE(st.Value().const_cmp_folded, 1U);
+  EXPECT_TRUE(VerifyLambSsa(prog).ok());
+  const std::string ir = ExplainLambSsa(prog);
+  EXPECT_EQ(ir.find("is_null"), std::string::npos) << ir;
+}
+
 }  // namespace
 }  // namespace tinylamb

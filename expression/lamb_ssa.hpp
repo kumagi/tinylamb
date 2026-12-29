@@ -543,6 +543,75 @@ struct SsaConstTable {
   bool operator==(const SsaConstTable&) const = default;
 };
 
+// S11: StringSlice length/representation classification for sound fast paths
+// (e.g. L28 `kSliceEq16` requires `kInline12ZeroPadded` or `kFixedLen <= 12`
+// with zero-padded tail).
+enum class SsaSliceLenClass : uint8_t {
+  kUnknown = 0,
+  kInline12ZeroPadded = 1,
+  kFixedLen = 2,
+  kGeneral = 3,
+};
+
+// S11: per-value or per-input-slot semantic fact summary carried on
+// `LambSsaProgram::facts`. Reuses `NullState` (`kNotNull`, `kMayNull`,
+// `kAlwaysNull`), `IntRange`, `DoubleRange`, and `FactStrength` from
+// `lamb_facts.hpp`. Each field tracks its own `FactStrength` so `kGuarded`
+// facts can never be silently laundered into `kProven`.
+struct SsaFact {
+  NullState null_state{NullState::kMayNull};
+  FactStrength null_strength{FactStrength::kNone};
+  IntRange int_range{IntRange::Full()};
+  FactStrength int_range_strength{FactStrength::kNone};
+  DoubleRange double_range{DoubleRange::Full()};
+  FactStrength double_range_strength{FactStrength::kNone};
+  SsaSliceLenClass slice_len_class{SsaSliceLenClass::kUnknown};
+  uint32_t fixed_slice_len{0};
+  FactStrength slice_strength{FactStrength::kNone};
+  bool unique_keys{false};
+  FactStrength unique_strength{FactStrength::kNone};
+
+  [[nodiscard]] bool HasAny() const noexcept;
+  [[nodiscard]] static SsaFact Meet(const SsaFact& a,
+                                    const SsaFact& b) noexcept;
+  bool operator==(const SsaFact&) const noexcept = default;
+};
+
+struct SsaValueFact {
+  SsaValueId value_id{kInvalidSsaValue};
+  SsaFact fact{};
+  bool operator==(const SsaValueFact&) const noexcept = default;
+};
+
+struct SsaSlotFact {
+  uint32_t param_idx{0};
+  SsaFact fact{};
+  bool operator==(const SsaSlotFact&) const noexcept = default;
+};
+
+// S11: declarative semantic fact table attached to `LambSsaProgram`.
+struct SsaFactTable {
+  std::vector<SsaValueFact> value_facts;
+  std::vector<SsaSlotFact> slot_facts;
+
+  [[nodiscard]] bool Empty() const noexcept {
+    return value_facts.empty() && slot_facts.empty();
+  }
+  void Clear() noexcept {
+    value_facts.clear();
+    slot_facts.clear();
+  }
+  void SetValueFact(SsaValueId id, const SsaFact& fact);
+  void MeetValueFact(SsaValueId id, const SsaFact& fact);
+  [[nodiscard]] const SsaFact* FindValueFact(SsaValueId id) const noexcept;
+  void SetSlotFact(uint32_t param_idx, const SsaFact& fact);
+  void MeetSlotFact(uint32_t param_idx, const SsaFact& fact);
+  [[nodiscard]] const SsaFact* FindSlotFact(uint32_t param_idx) const noexcept;
+  [[nodiscard]] static SsaFactTable Meet(const SsaFactTable& a,
+                                         const SsaFactTable& b);
+  bool operator==(const SsaFactTable&) const noexcept = default;
+};
+
 struct LambSsaProgram {
   std::string fn_name;
   std::string alias_domain_name;
@@ -572,6 +641,7 @@ struct LambSsaProgram {
   std::vector<SsaValueId> operand_pool;
   std::vector<SsaRegion> regions;
   SsaRegionId entry_region{0};
+  SsaFactTable facts{};
 
   [[nodiscard]] std::span<const SsaValueId> Operands(
       SsaInstId id) const noexcept {
