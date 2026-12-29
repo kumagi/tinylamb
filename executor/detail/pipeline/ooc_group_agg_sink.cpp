@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -6949,8 +6950,133 @@ struct OocGroupAggSink::CompactState {
     }
   }
 
+  static constexpr size_t kColocatedMinGroups = 256U;
+  static constexpr uint64_t kEmptyColocatedEntry = UINT64_MAX;
+  static constexpr uint64_t kColocatedOffMask = (uint64_t{1} << 48) - 1ULL;
+  struct ColocatedHeader {
+    uint32_t gid;
+    uint16_t null_mask;
+    uint16_t pad;
+  };
+  static_assert(sizeof(ColocatedHeader) == sizeof(uint64_t));
+  static constexpr size_t kColocatedHeaderBytes = sizeof(ColocatedHeader);
+
+  [[nodiscard]] static constexpr size_t ColocatedKeyStride(
+      size_t keys) noexcept {
+    return kColocatedHeaderBytes + keys * sizeof(int64_t);
+  }
+  [[nodiscard]] static constexpr uint64_t MakeColocatedEntry(
+      uint16_t salt, size_t rec_off) noexcept {
+    return (static_cast<uint64_t>(salt) << 48) |
+           (static_cast<uint64_t>(rec_off) & kColocatedOffMask);
+  }
+  [[nodiscard]] static size_t NextColocatedSlabCap(size_t needed) noexcept {
+    size_t cap = 512;
+    while (cap < needed) {
+      const size_t grow = std::max<size_t>(64, cap / 4);
+      if (cap > SIZE_MAX - grow - 63U) return needed;
+      cap = (cap + grow + 63U) & ~size_t{63U};
+    }
+    return cap;
+  }
+
+  struct AlignedSlab {
+    uint8_t* data{nullptr};
+    size_t cap_groups{0};
+    size_t bytes{0};
+
+    AlignedSlab() = default;
+    ~AlignedSlab() { Reset(); }
+    AlignedSlab(const AlignedSlab&) = delete;
+    AlignedSlab& operator=(const AlignedSlab&) = delete;
+    AlignedSlab(AlignedSlab&& o) noexcept
+        : data(std::exchange(o.data, nullptr)),
+          cap_groups(std::exchange(o.cap_groups, 0)),
+          bytes(std::exchange(o.bytes, 0)) {}
+    AlignedSlab& operator=(AlignedSlab&& o) noexcept {
+      if (this != &o) {
+        Reset();
+        data = std::exchange(o.data, nullptr);
+        cap_groups = std::exchange(o.cap_groups, 0);
+        bytes = std::exchange(o.bytes, 0);
+      }
+      return *this;
+    }
+    void Reset() noexcept {
+      if (data != nullptr) {
+        ::operator delete(data, std::align_val_t{64});
+        data = nullptr;
+      }
+      cap_groups = 0;
+      bytes = 0;
+    }
+    void Allocate(size_t groups, size_t stride) {
+      if (groups == 0 || stride == 0) {
+        Reset();
+        return;
+      }
+      if (groups > SIZE_MAX / stride) throw std::bad_alloc();
+      const size_t total = groups * stride;
+      if (total > kColocatedOffMask) throw std::bad_alloc();
+      auto* mem =
+          static_cast<uint8_t*>(::operator new(total, std::align_val_t{64}));
+      Reset();
+      data = mem;
+      cap_groups = groups;
+      bytes = total;
+    }
+  };
+
   size_t SlotIndex(size_t output) const noexcept {
     return layout.states[output];
+  }
+  [[nodiscard]] bool CanUseColocated() const noexcept {
+    return ng > 0 && !dense_active && aos_stride > 0 &&
+           aos_stride <= kColocatedOffMask;
+  }
+  [[nodiscard]] bool WillUpgradeToColocated(
+      size_t target_groups) const noexcept {
+    return !colocated_active && CanUseColocated() &&
+           target_groups > kColocatedMinGroups;
+  }
+  [[nodiscard]] bool HashEmpty() const noexcept {
+    return colocated_active ? colocated_dir.empty() : buckets.empty();
+  }
+  [[nodiscard]] size_t HashCapacity() const noexcept {
+    return colocated_active ? colocated_dir.size() : buckets.size();
+  }
+  [[nodiscard]] size_t ReleaseHashIndex() noexcept {
+    const size_t freed = buckets.size() * kBucketEntryBytes +
+                         colocated_dir.size() * sizeof(uint64_t) +
+                         dense_gids.size() * kDenseSlotBytes;
+    ResetDense();
+    std::vector<BucketEntry>().swap(buckets);
+    std::vector<uint64_t>().swap(colocated_dir);
+    return freed;
+  }
+  [[nodiscard]] uint8_t* ColocatedRecord(size_t group) noexcept {
+    return colocated_slab.data + group * aos_stride;
+  }
+  [[nodiscard]] const uint8_t* ColocatedRecord(size_t group) const noexcept {
+    return colocated_slab.data + group * aos_stride;
+  }
+  [[nodiscard]] int64_t* MutableKeyPtr(size_t group) noexcept {
+    return colocated_active
+               ? reinterpret_cast<int64_t*>(ColocatedRecord(group) +
+                                            kColocatedHeaderBytes)
+               : &keys[group * ng];
+  }
+  [[nodiscard]] const int64_t* KeyPtr(size_t group) const noexcept {
+    return colocated_active
+               ? reinterpret_cast<const int64_t*>(ColocatedRecord(group) +
+                                                  kColocatedHeaderBytes)
+               : &keys[group * ng];
+  }
+  [[nodiscard]] uint16_t KeyNullsAt(size_t group) const noexcept {
+    return colocated_active ? reinterpret_cast<const ColocatedHeader*>(
+                                  ColocatedRecord(group))
+                                  ->null_mask
+                            : key_nulls[group];
   }
   uint8_t* GroupPtr(size_t group) noexcept {
     return reinterpret_cast<uint8_t*>(state_words.data()) +
@@ -7064,15 +7190,19 @@ struct OocGroupAggSink::CompactState {
         na(bindings.states.size()),
         layout(bindings),
         state_layout(std::move(layout_in)),
+        aos_stride(ColocatedKeyStride(ng_in)),
         key_types(ng_in, VT::kNull),
         agg_expected_types(na, VT::kNull),
-        initialized_sums(layout.updates.size()) {}
+        initialized_sums(layout.updates.size()) {
+    assert((state_layout.record_bytes % sizeof(uint64_t)) == 0);
+  }
 
   [[nodiscard]] bool Empty() const noexcept { return num_groups == 0; }
   [[nodiscard]] size_t Size() const noexcept { return num_groups; }
   static size_t GroupBytes(size_t keys, size_t record_bytes) noexcept {
-    return keys * sizeof(int64_t) + sizeof(uint16_t) + sizeof(uint64_t) +
-           record_bytes + sizeof(uint32_t);
+    const size_t key_bytes =
+        keys > 0 ? ColocatedKeyStride(keys) : sizeof(uint16_t);
+    return key_bytes + record_bytes + sizeof(uint64_t) + sizeof(uint32_t);
   }
   [[nodiscard]] size_t GroupCostBytes() const noexcept {
     return GroupBytes(ng, state_layout.record_bytes);
@@ -7216,6 +7346,10 @@ struct OocGroupAggSink::CompactState {
   void Reset() noexcept {
     num_groups = 0;
     ResetDense();
+    colocated_active = false;
+    colocated_slab_prepaid_bytes = 0;
+    colocated_slab.Reset();
+    std::vector<uint64_t>().swap(colocated_dir);
     has_varchar_key = false;
     has_varchar_agg = false;
     agg_str_arena_bytes = 0;
@@ -7265,8 +7399,8 @@ struct OocGroupAggSink::CompactState {
   }
 
   bool TryActivateDense(int64_t first_valid_key, size_t span = kMaxDenseSpan) {
-    if (ng != 1 || num_groups != 0 || dense_active || !buckets.empty() ||
-        span < kMinDenseSpan || span > kMaxDenseSpan) {
+    if (ng != 1 || num_groups != 0 || dense_active || colocated_active ||
+        !HashEmpty() || span < kMinDenseSpan || span > kMaxDenseSpan) {
       return false;
     }
     if (first_valid_key >= 0 && std::cmp_less(first_valid_key, span)) {
@@ -7352,8 +7486,8 @@ struct OocGroupAggSink::CompactState {
 
   bool TryActivateDense2(int64_t base0, size_t span0, int64_t base1,
                          size_t span1) {
-    if (ng != 2 || num_groups != 0 || dense_active || !buckets.empty() ||
-        span0 == 0 || span1 == 0 || span0 >= kMaxDenseSpan2 ||
+    if (ng != 2 || num_groups != 0 || dense_active || colocated_active ||
+        !HashEmpty() || span0 == 0 || span1 == 0 || span0 >= kMaxDenseSpan2 ||
         span1 >= kMaxDenseSpan2 || (span0 + 1) > kMaxDenseSpan2 / (span1 + 1)) {
       return false;
     }
@@ -7508,8 +7642,8 @@ struct OocGroupAggSink::CompactState {
   }
 
   [[nodiscard]] uint64_t MixStoredKey(size_t gid) const noexcept {
-    const int64_t* kv = &keys[gid * ng];
-    const uint16_t nm = key_nulls[gid];
+    const int64_t* kv = KeyPtr(gid);
+    const uint16_t nm = KeyNullsAt(gid);
     if (!has_varchar_key) {
       return MixKey(kv, nm, ng);
     }
@@ -7531,16 +7665,119 @@ struct OocGroupAggSink::CompactState {
     return HashUint64(MixStoredKey(g));
   }
 
+  // Upgrades keys/key_nulls/buckets to the 64B-aligned colocated key slab
+  // and tagged directory while keeping `state_words` contiguous so
+  // `JitInt64Kernels::RunGroupedAggStage` continues running at full speed.
+  void UpgradeToColocated(size_t slab_cap, size_t dir_cap) {
+    assert(!colocated_active && ng > 0);
+    assert(slab_cap >= num_groups);
+    assert(dir_cap >= HashCapacityForGroups(num_groups));
+    assert((dir_cap & (dir_cap - 1)) == 0);
+    AlignedSlab next_slab;
+    next_slab.Allocate(slab_cap, aos_stride);
+    std::vector<uint64_t> next_dir(dir_cap, kEmptyColocatedEntry);
+    const size_t mask = dir_cap - 1;
+    const bool do_prefetch = dir_cap >= 16384;
+    for (uint32_t gid = 0; gid < static_cast<uint32_t>(num_groups); ++gid) {
+      const size_t rec_off = static_cast<size_t>(gid) * aos_stride;
+      uint8_t* rec = next_slab.data + rec_off;
+      auto* hdr = reinterpret_cast<ColocatedHeader*>(rec);
+      hdr->gid = gid;
+      hdr->null_mask = key_nulls[gid];
+      hdr->pad = 0;
+      std::memcpy(rec + kColocatedHeaderBytes, &keys[gid * ng],
+                  ng * sizeof(int64_t));
+      if (do_prefetch && gid + 16 < num_groups) {
+        __builtin_prefetch(
+            &next_dir[HashSpec::Bucket(key_hashes[gid + 16], mask)], 1, 1);
+      }
+      const uint64_t h = key_hashes[gid];
+      size_t idx = HashSpec::Bucket(h, mask);
+      while (next_dir[idx] != kEmptyColocatedEntry) {
+        idx = (idx + 1) & mask;
+      }
+      next_dir[idx] = MakeColocatedEntry(HashSalt(h), rec_off);
+    }
+    colocated_slab = std::move(next_slab);
+    colocated_dir.swap(next_dir);
+    colocated_active = true;
+    std::vector<int64_t>().swap(keys);
+    std::vector<uint16_t>().swap(key_nulls);
+    std::vector<BucketEntry>().swap(buckets);
+  }
+
+  void GrowColocatedSlab(size_t new_cap) {
+    if (new_cap <= colocated_slab.cap_groups) return;
+    AlignedSlab next;
+    next.Allocate(new_cap, aos_stride);
+    if (num_groups > 0) {
+      std::memcpy(next.data, colocated_slab.data, num_groups * aos_stride);
+    }
+    colocated_slab = std::move(next);
+  }
+
+  [[nodiscard]] size_t NextColocatedCreditBytes(
+      size_t count = 1) const noexcept {
+    if (!colocated_active || colocated_slab_prepaid_bytes == 0 || count == 0 ||
+        num_groups >= colocated_slab.cap_groups) {
+      return 0;
+    }
+    const size_t avail_slots = colocated_slab.cap_groups - num_groups;
+    const size_t take_slots = std::min(count, avail_slots);
+    const size_t max_bytes = aos_stride <= SIZE_MAX / take_slots
+                                 ? take_slots * aos_stride
+                                 : SIZE_MAX;
+    return std::min(colocated_slab_prepaid_bytes, max_bytes);
+  }
+
+  [[nodiscard]] size_t DemoteHashDeltaBytes(
+      size_t extra_reserve = 1) const noexcept {
+    const size_t expected = num_groups + extra_reserve;
+    const size_t cap = HashCapacityForGroups(expected);
+    if (ng > 0 && expected > kColocatedMinGroups && aos_stride > 0 &&
+        aos_stride <= kColocatedOffMask) {
+      return cap * sizeof(uint64_t);
+    }
+    return cap * kBucketEntryBytes;
+  }
+
   void ReserveGroups(size_t expected) {
+    if (dense_active) {
+      if (expected > num_groups) {
+        keys.reserve(expected * ng);
+        key_nulls.reserve(expected);
+        key_hashes.reserve(expected);
+        state_words.reserve(expected *
+                            (state_layout.record_bytes / sizeof(uint64_t)));
+      }
+      return;
+    }
+    if (colocated_active || WillUpgradeToColocated(expected)) {
+      if (expected > num_groups) {
+        key_hashes.reserve(expected);
+        state_words.reserve(expected *
+                            (state_layout.record_bytes / sizeof(uint64_t)));
+      }
+      const size_t cap = HashCapacityForGroups(expected);
+      if (!colocated_active) {
+        UpgradeToColocated(std::max(expected, num_groups),
+                           std::max(cap, buckets.size()));
+      } else {
+        if (expected > colocated_slab.cap_groups) {
+          GrowColocatedSlab(expected);
+        }
+        if (cap > colocated_dir.size()) {
+          Rehash(cap);
+        }
+      }
+      return;
+    }
     if (expected > num_groups) {
       keys.reserve(expected * ng);
       key_nulls.reserve(expected);
       key_hashes.reserve(expected);
       state_words.reserve(expected *
                           (state_layout.record_bytes / sizeof(uint64_t)));
-    }
-    if (dense_active) {
-      return;
     }
     const size_t cap = HashCapacityForGroups(expected);
     if (cap > buckets.size()) {
@@ -7553,10 +7790,27 @@ struct OocGroupAggSink::CompactState {
   }
 
   void Rehash(size_t new_cap) {
-    std::vector<BucketEntry> next(new_cap);
     const size_t mask = new_cap - 1;
     const uint32_t n = static_cast<uint32_t>(num_groups);
     const bool do_prefetch = new_cap >= 16384;
+    if (colocated_active) {
+      std::vector<uint64_t> next(new_cap, kEmptyColocatedEntry);
+      for (uint32_t gid = 0; gid < n; ++gid) {
+        if (do_prefetch && gid + 16 < n) {
+          __builtin_prefetch(
+              &next[HashSpec::Bucket(key_hashes[gid + 16], mask)], 1, 1);
+        }
+        const uint64_t h = key_hashes[gid];
+        size_t idx = HashSpec::Bucket(h, mask);
+        while (next[idx] != kEmptyColocatedEntry) {
+          idx = (idx + 1) & mask;
+        }
+        next[idx] = MakeColocatedEntry(HashSalt(h), gid * aos_stride);
+      }
+      colocated_dir.swap(next);
+      return;
+    }
+    std::vector<BucketEntry> next(new_cap);
     for (uint32_t gid = 0; gid < n; ++gid) {
       if (do_prefetch && gid + 16 < n) {
         __builtin_prefetch(&next[HashSpec::Bucket(key_hashes[gid + 16], mask)],
@@ -7643,6 +7897,72 @@ struct OocGroupAggSink::CompactState {
     for (size_t r = 0; r < num_runs; ++r) {
       hashes[r] = MixSingleKey(run_keys[r], run_nulls[r]);
     }
+    if (colocated_active) {
+      uint64_t* const ddata = colocated_dir.data();
+      const size_t dmask = colocated_dir.size() - 1;
+      const bool do_prefetch = colocated_dir.size() >= 16384;
+      uint8_t* const slab = colocated_slab.data;
+      size_t inserted = 0;
+      size_t cur = start_idx;
+      for (size_t r = 0; r < num_runs; ++r) {
+        if (do_prefetch && r + 16 < num_runs) {
+          __builtin_prefetch(&ddata[HashSpec::Bucket(hashes[r + 16], dmask)], 0,
+                             1);
+        }
+        const int64_t kv = run_keys[r];
+        const uint16_t nm = run_nulls[r];
+        const uint64_t h = hashes[r];
+        const uint16_t salt = HashSalt(h);
+        const uint64_t salt_bits = static_cast<uint64_t>(salt) << 48;
+        size_t idx = HashSpec::Bucket(h, dmask);
+        uint32_t gid = kEmptyBucket;
+        for (;;) {
+          const uint64_t entry = ddata[idx];
+          if (entry == kEmptyColocatedEntry) break;
+          if ((entry & ~kColocatedOffMask) == salt_bits) {
+            const uint8_t* rec = slab + (entry & kColocatedOffMask);
+            const auto* hdr = reinterpret_cast<const ColocatedHeader*>(rec);
+            const auto* stored =
+                reinterpret_cast<const int64_t*>(rec + kColocatedHeaderBytes);
+            if (hdr->null_mask == nm && stored[0] == kv) {
+              gid = hdr->gid;
+              break;
+            }
+          }
+          idx = (idx + 1) & dmask;
+        }
+        if (gid == kEmptyBucket) {
+          gid = static_cast<uint32_t>(num_groups++);
+          const size_t rec_off = static_cast<size_t>(gid) * aos_stride;
+          uint8_t* rec = slab + rec_off;
+          auto* hdr = reinterpret_cast<ColocatedHeader*>(rec);
+          hdr->gid = gid;
+          hdr->null_mask = nm;
+          hdr->pad = 0;
+          *reinterpret_cast<int64_t*>(rec + kColocatedHeaderBytes) = kv;
+          key_hashes.push_back(h);
+          ddata[idx] = MakeColocatedEntry(salt, rec_off);
+          ++inserted;
+        }
+        const size_t end = run_ends[r];
+        for (size_t i = cur; i < end; ++i) {
+          out_gids[i] = gid;
+        }
+        cur = end;
+      }
+      const size_t rec_words = state_layout.record_bytes / sizeof(uint64_t);
+      if (inserted > 0 && rec_words > 0) {
+        state_words.resize(num_groups * rec_words, 0);
+      }
+      if (inserted > 0 && colocated_slab_prepaid_bytes > 0) {
+        const size_t credit =
+            aos_stride <= SIZE_MAX / inserted
+                ? std::min(colocated_slab_prepaid_bytes, inserted * aos_stride)
+                : colocated_slab_prepaid_bytes;
+        colocated_slab_prepaid_bytes -= credit;
+      }
+      return inserted;
+    }
     BucketEntry* const bdata = buckets.data();
     const size_t bmask = buckets.size() - 1;
     const bool do_prefetch = buckets.size() >= 16384;
@@ -7694,6 +8014,22 @@ struct OocGroupAggSink::CompactState {
   [[nodiscard]] size_t ProbeBucketIndex(
       const int64_t* kvals, uint16_t null_mask, uint64_t hash,
       const std::string_view* strs = nullptr) const noexcept {
+    if (colocated_active) {
+      const size_t mask = colocated_dir.size() - 1;
+      const uint16_t salt = HashSalt(hash);
+      const uint64_t salt_bits = static_cast<uint64_t>(salt) << 48;
+      size_t idx = HashSpec::Bucket(hash, mask);
+      for (;;) {
+        const uint64_t entry = colocated_dir[idx];
+        if (entry == kEmptyColocatedEntry) return idx;
+        if ((entry & ~kColocatedOffMask) == salt_bits) {
+          const uint8_t* rec =
+              colocated_slab.data + (entry & kColocatedOffMask);
+          if (KeysMatchColocated(rec, kvals, null_mask, strs)) return idx;
+        }
+        idx = (idx + 1) & mask;
+      }
+    }
     const size_t mask = buckets.size() - 1;
     const uint16_t salt = HashSalt(hash);
     size_t idx = HashSpec::Bucket(hash, mask);
@@ -7713,6 +8049,15 @@ struct OocGroupAggSink::CompactState {
   [[nodiscard]] Lookup Locate(const int64_t* kvals, uint16_t null_mask,
                               uint64_t hash,
                               const std::string_view* strs) const noexcept {
+    if (colocated_active) {
+      if (colocated_dir.empty()) return {0, kEmptyBucket};
+      const size_t idx = ProbeBucketIndex(kvals, null_mask, hash, strs);
+      const uint64_t entry = colocated_dir[idx];
+      if (entry == kEmptyColocatedEntry) return {idx, kEmptyBucket};
+      const auto* hdr = reinterpret_cast<const ColocatedHeader*>(
+          colocated_slab.data + (entry & kColocatedOffMask));
+      return {idx, hdr->gid};
+    }
     if (buckets.empty()) return {0, kEmptyBucket};
     const size_t idx = ProbeBucketIndex(kvals, null_mask, hash, strs);
     return {idx, buckets[idx].gid};
@@ -7722,20 +8067,61 @@ struct OocGroupAggSink::CompactState {
     if (dense_active) {
       return 0;
     }
-    if ((num_groups + 1) * 10 < buckets.size() * 7) {
+    if (colocated_active) {
+      size_t delta = 0;
+      if ((num_groups + 1) * 10 >= colocated_dir.size() * 7) {
+        const size_t next_cap = colocated_dir.empty()
+                                    ? HashCapacityForGroups(num_groups + 1)
+                                    : colocated_dir.size() * 2;
+        if (next_cap > colocated_dir.size()) {
+          delta = SaturatingAddBytes(
+              delta, (next_cap - colocated_dir.size()) * sizeof(uint64_t));
+        }
+      }
+      if (num_groups >= colocated_slab.cap_groups) {
+        const size_t next_slab_cap = NextColocatedSlabCap(num_groups + 1);
+        if (next_slab_cap > num_groups + 1) {
+          const size_t extra_slots = next_slab_cap - (num_groups + 1);
+          delta = SaturatingAddBytes(delta, aos_stride <= SIZE_MAX / extra_slots
+                                                ? extra_slots * aos_stride
+                                                : SIZE_MAX);
+        }
+      }
+      return delta;
+    }
+    const bool need_rehash = (num_groups + 1) * 10 >= buckets.size() * 7;
+    const bool will_upgrade = WillUpgradeToColocated(num_groups + 1);
+    if (!need_rehash && !will_upgrade) {
       return 0;
     }
-    const size_t next_cap = buckets.empty() ? 16 : buckets.size() * 2;
+    const size_t next_cap = need_rehash
+                                ? (buckets.empty() ? 16 : buckets.size() * 2)
+                                : buckets.size();
+    if (will_upgrade) {
+      const size_t dir_cap =
+          std::max(next_cap, HashCapacityForGroups(num_groups + 1));
+      const size_t old_dir_bytes = buckets.size() * kBucketEntryBytes;
+      const size_t next_dir_bytes = dir_cap * sizeof(uint64_t);
+      size_t delta =
+          next_dir_bytes > old_dir_bytes ? next_dir_bytes - old_dir_bytes : 0;
+      const size_t next_slab_cap = NextColocatedSlabCap(num_groups + 1);
+      if (next_slab_cap > num_groups + 1) {
+        const size_t extra_slots = next_slab_cap - (num_groups + 1);
+        delta = SaturatingAddBytes(delta, aos_stride <= SIZE_MAX / extra_slots
+                                              ? extra_slots * aos_stride
+                                              : SIZE_MAX);
+      }
+      return delta;
+    }
     return (next_cap - buckets.size()) * kBucketEntryBytes;
   }
 
-  [[nodiscard]] bool KeysMatch(
-      uint32_t gid, const int64_t* kvals, uint16_t null_mask,
-      const std::string_view* strs = nullptr) const noexcept {
-    if (key_nulls[gid] != null_mask) {
+  [[nodiscard]] bool KeysMatchStored(
+      uint16_t stored_null_mask, const int64_t* stored, const int64_t* kvals,
+      uint16_t null_mask, const std::string_view* strs) const noexcept {
+    if (stored_null_mask != null_mask) {
       return false;
     }
-    const int64_t* stored = &keys[gid * ng];
     if (!has_varchar_key) {
       if (ng == 1) {
         return stored[0] == kvals[0];
@@ -7771,6 +8157,22 @@ struct OocGroupAggSink::CompactState {
     return true;
   }
 
+  [[nodiscard]] bool KeysMatchColocated(
+      const uint8_t* rec, const int64_t* kvals, uint16_t null_mask,
+      const std::string_view* strs = nullptr) const noexcept {
+    const auto* hdr = reinterpret_cast<const ColocatedHeader*>(rec);
+    const auto* stored =
+        reinterpret_cast<const int64_t*>(rec + kColocatedHeaderBytes);
+    return KeysMatchStored(hdr->null_mask, stored, kvals, null_mask, strs);
+  }
+
+  [[nodiscard]] bool KeysMatch(
+      uint32_t gid, const int64_t* kvals, uint16_t null_mask,
+      const std::string_view* strs = nullptr) const noexcept {
+    return KeysMatchStored(key_nulls[gid], &keys[gid * ng], kvals, null_mask,
+                           strs);
+  }
+
   uint32_t FindOrInsertWithHash(const int64_t* kvals, uint16_t null_mask,
                                 uint64_t hash, bool* inserted,
                                 const std::string_view* strs = nullptr) {
@@ -7787,6 +8189,73 @@ struct OocGroupAggSink::CompactState {
                          uint64_t hash, const std::string_view* strs) {
     // Consume drains a full prefix and Finalize bounds all worker inputs.
     assert(PipelineGroupTable::FitsGroupIds(num_groups, 1));
+    if (colocated_active || WillUpgradeToColocated(num_groups + 1)) {
+      const size_t rec_words = state_layout.record_bytes / sizeof(uint64_t);
+      ReserveGeometric(key_hashes, 1);
+      if (rec_words > 0) {
+        ReserveGeometric(state_words, rec_words);
+      }
+      size_t next_prepaid = colocated_slab_prepaid_bytes;
+      if (!colocated_active) {
+        const size_t next_slab_cap = NextColocatedSlabCap(num_groups + 1);
+        const size_t dir_cap =
+            std::max((num_groups + 1) * 10 >= buckets.size() * 7
+                         ? (buckets.empty() ? 16 : buckets.size() * 2)
+                         : buckets.size(),
+                     HashCapacityForGroups(num_groups + 1));
+        UpgradeToColocated(next_slab_cap, dir_cap);
+        idx = ProbeBucketIndex(kvals, null_mask, hash, strs);
+        next_prepaid = (next_slab_cap > num_groups + 1)
+                           ? (next_slab_cap - (num_groups + 1)) * aos_stride
+                           : 0;
+      } else {
+        bool grew = false;
+        if (num_groups >= colocated_slab.cap_groups) {
+          const size_t next_slab_cap = NextColocatedSlabCap(num_groups + 1);
+          GrowColocatedSlab(next_slab_cap);
+          next_prepaid = (next_slab_cap > num_groups + 1)
+                             ? (next_slab_cap - (num_groups + 1)) * aos_stride
+                             : 0;
+          grew = true;
+        }
+        if ((num_groups + 1) * 10 >= colocated_dir.size() * 7) {
+          Rehash(colocated_dir.empty() ? HashCapacityForGroups(num_groups + 1)
+                                       : colocated_dir.size() * 2);
+          idx = ProbeBucketIndex(kvals, null_mask, hash, strs);
+        }
+        if (!grew && next_prepaid > 0) {
+          next_prepaid -= std::min(next_prepaid, aos_stride);
+        }
+      }
+      const auto gid = static_cast<uint32_t>(num_groups);
+      const size_t rec_off = static_cast<size_t>(gid) * aos_stride;
+      uint8_t* rec = colocated_slab.data + rec_off;
+      auto* hdr = reinterpret_cast<ColocatedHeader*>(rec);
+      auto* dst_keys = reinterpret_cast<int64_t*>(rec + kColocatedHeaderBytes);
+      const size_t arena_before = str_arena.size();
+      try {
+        for (size_t i = 0; i < ng; ++i) {
+          if (has_varchar_key && (null_mask & (1U << i)) == 0U &&
+              key_types[i] == VT::kVarChar && !IsInlineString(kvals[i])) {
+            dst_keys[i] = InternString(strs[i]);
+          } else {
+            dst_keys[i] = kvals[i];
+          }
+        }
+      } catch (...) {
+        str_arena.resize(arena_before);
+        throw;
+      }
+      hdr->gid = gid;
+      hdr->null_mask = null_mask;
+      hdr->pad = 0;
+      key_hashes.push_back(hash);
+      ++num_groups;
+      ResizeGroups(num_groups);
+      colocated_slab_prepaid_bytes = next_prepaid;
+      colocated_dir[idx] = MakeColocatedEntry(HashSalt(hash), rec_off);
+      return gid;
+    }
     if ((num_groups + 1) * 10 >= buckets.size() * 7) {
       Rehash(buckets.empty() ? 16 : buckets.size() * 2);
       idx = ProbeBucketIndex(kvals, null_mask, hash, strs);
@@ -7841,10 +8310,10 @@ struct OocGroupAggSink::CompactState {
   }
 
   [[nodiscard]] Value KeyValueAt(size_t g, size_t k) const {
-    if ((key_nulls[g] & (1U << k)) != 0U) {
+    if ((KeyNullsAt(g) & (1U << k)) != 0U) {
       return {};
     }
-    const int64_t raw = keys[(g * ng) + k];
+    const int64_t raw = KeyPtr(g)[k];
     if (key_types[k] == VT::kVarChar) {
       std::array<char, 8> buf{};
       return Value(std::string(StoredStringView(raw, &buf)));
@@ -8444,8 +8913,8 @@ struct OocGroupAggSink::CompactState {
     if (!other.has_varchar_key) {
       return;
     }
-    const int64_t* kv = &other.keys[src_gid * ng];
-    const uint16_t nm = other.key_nulls[src_gid];
+    const int64_t* kv = other.KeyPtr(src_gid);
+    const uint16_t nm = other.KeyNullsAt(src_gid);
     for (size_t k = 0; k < ng; ++k) {
       if ((nm & (1U << k)) == 0U && other.key_types[k] == VT::kVarChar &&
           !IsInlineString(kv[k])) {
@@ -8464,8 +8933,8 @@ struct OocGroupAggSink::CompactState {
     std::array<std::string_view, kMaxCompactKeys> src_strs{};
     ExtractOtherStrings(other, src_gid, &src_strs);
     const auto* strings = has_varchar_key ? src_strs.data() : nullptr;
-    const auto* key = &other.keys[src_gid * ng];
-    const auto mask = other.key_nulls[src_gid];
+    const auto* key = other.KeyPtr(src_gid);
+    const auto mask = other.KeyNullsAt(src_gid);
     const auto hash = other.key_hashes[src_gid];
     bool in_domain = false;
     const auto hit = dense_active ? Lookup{0, DenseFind(key, mask, &in_domain)}
@@ -8473,13 +8942,13 @@ struct OocGroupAggSink::CompactState {
     uint32_t dst = hit.gid;
     if (dst == kEmptyBucket) {
       const bool demote = dense_active && !in_domain;
-      size_t growth =
-          demote ? HashCapacityForGroups(num_groups + 1) * kBucketEntryBytes
-                 : NextRehashDeltaBytes();
+      size_t growth = demote ? DemoteHashDeltaBytes(1) : NextRehashDeltaBytes();
       if (strings)
         for (size_t c = 0; c < ng; ++c) growth += strings[c].size();
-      const size_t released = dense_gids.size() * kDenseSlotBytes;
-      if (!reserve(growth, demote ? released : 0)) return false;
+      const size_t released =
+          demote ? (dense_gids.size() * kDenseSlotBytes)
+                 : (!in_domain ? NextColocatedCreditBytes(1) : size_t{0});
+      if (!reserve(growth, released)) return false;
       if (in_domain) {
         dst = DenseInsertInDomain(key, mask);
       } else {
@@ -8837,10 +9306,9 @@ struct OocGroupAggSink::CompactState {
 
     Status AppendGroupPartial(size_t g) {
       std::array<std::string_view, kMaxCompactKeys> kstrs{};
-      const int64_t* kvals = state.ng > 0 ? &state.keys[g * state.ng] : nullptr;
-      const uint16_t null_mask = (state.ng > 0 && g < state.key_nulls.size())
-                                     ? state.key_nulls[g]
-                                     : 0U;
+      const int64_t* kvals = state.ng > 0 ? state.KeyPtr(g) : nullptr;
+      const uint16_t null_mask =
+          (state.ng > 0 && g < state.num_groups) ? state.KeyNullsAt(g) : 0U;
       for (size_t k = 0; k < state.ng; ++k) {
         if ((null_mask & (1U << k)) == 0U &&
             state.key_types[k] == VT::kVarChar &&
@@ -9421,10 +9889,9 @@ struct OocGroupAggSink::CompactState {
           const auto mask = static_cast<uint16_t>(1U << k);
           for (uint32_t i = 0; i < count; ++i) {
             const size_t g = gids[base + i];
-            if ((key_nulls[g] & mask) != 0U) continue;
+            if ((KeyNullsAt(g) & mask) != 0U) continue;
             std::array<char, 8> sbuf{};
-            const size_t len =
-                StoredStringView(keys[(g * ng) + k], &sbuf).size();
+            const size_t len = StoredStringView(KeyPtr(g)[k], &sbuf).size();
             if (len > StringSlice::kInlineLimit) {
               est_bytes = SaturatingAddBytes(est_bytes, len);
             }
@@ -9481,13 +9948,13 @@ struct OocGroupAggSink::CompactState {
               uint32_t null_count = 0;
               for (uint32_t i = 0; i < count; ++i) {
                 const size_t g = gids[base + i];
-                if ((key_nulls[g] & mask) != 0U) {
+                if ((KeyNullsAt(g) & mask) != 0U) {
                   tile_detail::SetNullBit(bm, i);
                   ++null_count;
                 } else {
                   std::array<char, 8> sbuf{};
                   const std::string_view sv =
-                      StoredStringView(keys[(g * ng) + k], &sbuf);
+                      StoredStringView(KeyPtr(g)[k], &sbuf);
                   if (sv.size() <= StringSlice::kInlineLimit) {
                     slices[i] = StringSlice::MakeInline(sv);
                   } else {
@@ -9520,10 +9987,9 @@ struct OocGroupAggSink::CompactState {
             const auto mask = static_cast<uint16_t>(1U << k);
             for (uint32_t i = 0; i < count; ++i) {
               const size_t g = gids[base + i];
-              const bool is_null = (key_nulls[g] & mask) != 0U;
+              const bool is_null = (KeyNullsAt(g) & mask) != 0U;
               null_buf[i] = is_null ? 1U : 0U;
-              dbl_buf[i] =
-                  is_null ? 0.0 : std::bit_cast<double>(keys[(g * ng) + k]);
+              dbl_buf[i] = is_null ? 0.0 : std::bit_cast<double>(KeyPtr(g)[k]);
               any_valid |= !is_null;
             }
             if (!any_valid) {
@@ -9550,9 +10016,9 @@ struct OocGroupAggSink::CompactState {
           const auto mask = static_cast<uint16_t>(1U << k);
           for (uint32_t i = 0; i < count; ++i) {
             const size_t g = gids[base + i];
-            const bool is_null = (key_nulls[g] & mask) != 0U;
+            const bool is_null = (KeyNullsAt(g) & mask) != 0U;
             null_buf[i] = is_null ? 1U : 0U;
-            int_buf[i] = is_null ? 0 : keys[(g * ng) + k];
+            int_buf[i] = is_null ? 0 : KeyPtr(g)[k];
             any_valid |= !is_null;
           }
           if (!any_valid) {
@@ -10176,8 +10642,8 @@ struct OocGroupAggSink::CompactState {
       const size_t s = tk.agg_output_slot;
       if (s < ng) {
         const auto mask = static_cast<uint16_t>(1U << s);
-        const bool a_null = (key_nulls[ga] & mask) != 0U;
-        const bool b_null = (key_nulls[gb] & mask) != 0U;
+        const bool a_null = (KeyNullsAt(ga) & mask) != 0U;
+        const bool b_null = (KeyNullsAt(gb) & mask) != 0U;
         if (a_null || b_null) {
           if (const int nc = cmp_null(a_null, b_null, tk.nulls_first);
               nc != 0) {
@@ -10188,10 +10654,8 @@ struct OocGroupAggSink::CompactState {
         if (key_types[s] == VT::kVarChar) {
           std::array<char, 8> ba{};
           std::array<char, 8> bb{};
-          const std::string_view sa =
-              StoredStringView(keys[(static_cast<size_t>(ga) * ng) + s], &ba);
-          const std::string_view sb =
-              StoredStringView(keys[(static_cast<size_t>(gb) * ng) + s], &bb);
+          const std::string_view sa = StoredStringView(KeyPtr(ga)[s], &ba);
+          const std::string_view sb = StoredStringView(KeyPtr(gb)[s], &bb);
           if (const int raw_c = sa.compare(sb); raw_c != 0) {
             const int c = raw_c < 0 ? -1 : 1;
             return tk.ascending ? c : -c;
@@ -10199,18 +10663,14 @@ struct OocGroupAggSink::CompactState {
           continue;
         }
         if (key_types[s] == VT::kDouble) {
-          const double da =
-              std::bit_cast<double>(keys[(static_cast<size_t>(ga) * ng) + s]);
-          const double db =
-              std::bit_cast<double>(keys[(static_cast<size_t>(gb) * ng) + s]);
+          const double da = std::bit_cast<double>(KeyPtr(ga)[s]);
+          const double db = std::bit_cast<double>(KeyPtr(gb)[s]);
           if (const int c = cmp_f64(da, db, tk.ascending); c != 0) {
             return c;
           }
           continue;
         }
-        if (const int c =
-                cmp_i64(keys[(static_cast<size_t>(ga) * ng) + s],
-                        keys[(static_cast<size_t>(gb) * ng) + s], tk.ascending);
+        if (const int c = cmp_i64(KeyPtr(ga)[s], KeyPtr(gb)[s], tk.ascending);
             c != 0) {
           return c;
         }
@@ -10474,7 +10934,7 @@ struct OocGroupAggSink::CompactState {
     out->is_double = expect_dbl;
     if (s < ng) {
       const auto mask = static_cast<uint16_t>(1U << s);
-      if ((key_nulls[g] & mask) != 0U) {
+      if ((KeyNullsAt(g) & mask) != 0U) {
         out->is_null = true;
         out->valid = true;
         return true;
@@ -10482,14 +10942,13 @@ struct OocGroupAggSink::CompactState {
       if (expect_dbl) {
         if (key_types[s] != VT::kDouble) return false;
         out->is_null = false;
-        out->f64 =
-            std::bit_cast<double>(keys[(static_cast<size_t>(g) * ng) + s]);
+        out->f64 = std::bit_cast<double>(KeyPtr(g)[s]);
         out->valid = true;
         return true;
       }
       if (key_types[s] != sc.Type()) return false;
       out->is_null = false;
-      out->i64 = keys[(static_cast<size_t>(g) * ng) + s];
+      out->i64 = KeyPtr(g)[s];
       out->valid = true;
       return true;
     }
@@ -10574,23 +11033,20 @@ struct OocGroupAggSink::CompactState {
       const size_t s = b.slot;
       if (s < ng) {
         const auto mask = static_cast<uint16_t>(1U << s);
-        if ((key_nulls[g] & mask) != 0U) return false;
+        if ((KeyNullsAt(g) & mask) != 0U) return false;
         if (b.is_double) {
           if (key_types[s] != VT::kDouble) {
             *saw_unexpected = true;
             continue;
           }
-          const double v =
-              std::bit_cast<double>(keys[(static_cast<size_t>(g) * ng) + s]);
+          const double v = std::bit_cast<double>(KeyPtr(g)[s]);
           if (!eval_dbl(v, b.f64, b.op)) return false;
         } else {
           if (key_types[s] != b.slot_type) {
             *saw_unexpected = true;
             continue;
           }
-          if (!eval_i128(
-                  platform::Int128{keys[(static_cast<size_t>(g) * ng) + s]},
-                  b.i64, b.op)) {
+          if (!eval_i128(platform::Int128{KeyPtr(g)[s]}, b.i64, b.op)) {
             return false;
           }
         }
@@ -10968,8 +11424,10 @@ struct OocGroupAggSink::CompactState {
   size_t na{0};
   const CompactLayout& layout;
   AggStateLayout state_layout;
+  size_t aos_stride{0};
   size_t num_groups{0};
   bool dense_active{false};
+  bool colocated_active{false};
   bool has_varchar_key{false};
   bool has_varchar_agg{false};
   size_t agg_str_arena_bytes{0};
@@ -10987,6 +11445,9 @@ struct OocGroupAggSink::CompactState {
   std::vector<uint64_t> key_hashes;
   std::vector<uint64_t> state_words;
   std::vector<BucketEntry> buckets;
+  AlignedSlab colocated_slab;
+  size_t colocated_slab_prepaid_bytes{0};
+  std::vector<uint64_t> colocated_dir;
   uint32_t miss_split_skip_tiles{0};
   uint32_t preagg_bypass_tiles_left{0};
   std::string str_arena;
@@ -11652,9 +12113,12 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
       const auto loc = state_.Locate(kvals.data(), null_mask, hash, strs_ptr);
       uint32_t gid = loc.gid;
       if (gid == CS::kEmptyBucket) {
-        const size_t delta =
+        const size_t gross_delta =
             SaturatingAddBytes(SaturatingAddBytes(group_cost, extra_str_bytes),
                                state_.NextRehashDeltaBytes());
+        const size_t slab_credit = state_.NextColocatedCreditBytes(1);
+        const size_t delta =
+            gross_delta > slab_credit ? (gross_delta - slab_credit) : 0;
         if (!PipelineGroupTable::FitsGroupIds(state_.Size(), 1)) {
           *fallback = true;
           return Status::kSuccess;
@@ -14891,10 +15355,10 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
     }
     ASSIGN_OR_RETURN(size_t, gid, agg_table_->FindOrCreate(key_vals));
     if (restore_int64_index) {
-      if ((compact_->key_nulls[g] & 1U) != 0U) {
+      if ((compact_->KeyNullsAt(g) & 1U) != 0U) {
         int64_null_group_id_ = gid;
       } else {
-        int64_group_index_.Insert(compact_->keys[g],
+        int64_group_index_.Insert(compact_->KeyPtr(g)[0],
                                   static_cast<uint32_t>(gid));
       }
     }
@@ -17097,7 +17561,7 @@ StatusOr<std::optional<size_t>> OocGroupAggSink::TryConsumeStarProbeLeaf(
   }
   if (!compact_active_ || compact_ == nullptr || compact_->Empty() ||
       compact_->num_groups > 256U || compact_->has_varchar_key ||
-      partition_.Partitioned() ||
+      compact_->colocated_active || partition_.Partitioned() ||
       (!compact_->dense_active && compact_->buckets.empty()) ||
       (compact_->dense_active && (ng != 1U || key_bindings[0].is_double))) {
     return bail_or_drain();
@@ -17824,7 +18288,7 @@ Status OocGroupAggSink::TryRunFusedMapGroupAgg(PipelineContext* ctx,
   }
   if (!compact_active_ || compact_ == nullptr || compact_->Empty() ||
       compact_->num_groups > 256U || compact_->has_varchar_key ||
-      partition_.Partitioned() ||
+      compact_->colocated_active || partition_.Partitioned() ||
       (!compact_->dense_active && compact_->buckets.empty()) ||
       (compact_->dense_active && (ng != 1U || key_bindings[0].is_double))) {
     return bail_or_drain();
@@ -19073,7 +19537,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   if (ng == 1 && !compact_->dense_active && !compact_->has_varchar_key &&
       !bypass_preagg_now && chunk_key_types[0] != VT::kVarChar &&
       chunk_key_types[0] != VT::kDouble && compact_->Empty() &&
-      compact_->buckets.empty() && !partition_.Partitioned() && !always_spill &&
+      compact_->HashEmpty() && !partition_.Partitioned() && !always_spill &&
       !key_all_null[0] && active_rows > 0) {
     std::optional<int64_t> first_valid_key;
     for (size_t idx = 0; idx < active_rows; ++idx) {
@@ -19111,7 +19575,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
              chunk_key_types[1] != VT::kNull && key_ptrs[0] != nullptr &&
              key_ptrs[1] != nullptr && key_dbl_ptrs[0] == nullptr &&
              key_dbl_ptrs[1] == nullptr && compact_->Empty() &&
-             compact_->buckets.empty() && !partition_.Partitioned() &&
+             compact_->HashEmpty() && !partition_.Partitioned() &&
              !always_spill && !key_all_null[0] && !key_all_null[1] &&
              active_rows > 0) {
     bool found0 = false;
@@ -20883,10 +21347,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           const size_t slot = khash & (kSketchSize - 1);
           if (sketch_hash[slot] == khash &&
               sketch_cnt[slot] >= CompactState::kSkewHotKeyMinCount) {
-            const size_t delta = SaturatingAddBytes(
+            const size_t gross_delta = SaturatingAddBytes(
                 SaturatingAddBytes(group_cost,
                                    compact_->NextRehashDeltaBytes()),
                 extra_str_bytes);
+            const size_t slab_credit = compact_->NextColocatedCreditBytes(1);
+            const size_t delta =
+                gross_delta > slab_credit ? (gross_delta - slab_credit) : 0;
             const bool grant_ok =
                 !grant_cache_.has_value() || grant_cache_->Reserve(delta);
             if (grant_ok && !would_exceed_with_delta(delta) &&
@@ -20968,7 +21435,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   uint8_t last_pair_null = 0;
   uint32_t last_pair_gid = CompactState::kEmptyBucket;
   const bool use_prefetch = !surrogate_active_ && !compact_->dense_active &&
-                            compact_->buckets.size() >= 16384 && ng > 0;
+                            compact_->HashCapacity() >= 16384 && ng > 0;
   const bool defer_single_int_prefetch =
       use_prefetch && !use_varchar_keys && ng == 1 && !key_all_null[0] &&
       key_ptrs[0] != nullptr && key_dbl_ptrs[0] == nullptr &&
@@ -21010,7 +21477,25 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   }
   auto prefetch_ahead = [&](size_t cur_i, size_t limit_i,
                             auto&& index_at) noexcept {
-    if (!use_prefetch || compact_->buckets.empty()) return;
+    if (!use_prefetch || compact_->HashEmpty()) return;
+    if (compact_->colocated_active) {
+      const size_t dmask = compact_->colocated_dir.size() - 1;
+      if (cur_i + 8 < limit_i) {
+        __builtin_prefetch(&compact_->colocated_dir[HashSpec::Bucket(
+                               compact_hashes_[index_at(cur_i + 8)], dmask)],
+                           0, 1);
+      }
+      if (cur_i + 4 < limit_i) {
+        const uint64_t entry = compact_->colocated_dir[HashSpec::Bucket(
+            compact_hashes_[index_at(cur_i + 4)], dmask)];
+        if (entry != CompactState::kEmptyColocatedEntry) {
+          __builtin_prefetch(compact_->colocated_slab.data +
+                                 (entry & CompactState::kColocatedOffMask),
+                             0, 1);
+        }
+      }
+      return;
+    }
     const size_t bmask = compact_->buckets.size() - 1;
     if (cur_i + 8 < limit_i) {
       __builtin_prefetch(&compact_->buckets[HashSpec::Bucket(
@@ -21056,9 +21541,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               },
               insert_fresh));
         } else {
-          const size_t hash_bytes =
-              CompactState::HashCapacityForGroups(compact_->num_groups + 1) *
-              CompactState::kBucketEntryBytes;
+          const size_t hash_bytes = compact_->DemoteHashDeltaBytes(1);
           const size_t dense_bytes =
               compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
           const size_t gross_add = SaturatingAddBytes(group_cost, hash_bytes);
@@ -21092,9 +21575,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       gid = hit.gid;
       if (gid == CompactState::kEmptyBucket) {
         inserted_new_group = true;
-        const size_t insert_delta =
+        const size_t gross_delta =
             SaturatingAddBytes(SaturatingAddBytes(group_cost, extra_str_bytes),
                                compact_->NextRehashDeltaBytes());
+        const size_t slab_credit = compact_->NextColocatedCreditBytes(1);
+        const size_t insert_delta =
+            gross_delta > slab_credit ? (gross_delta - slab_credit) : 0;
         auto insert_hashed = [&]() {
           gid = compact_->InsertMissing(hit.bucket, kvals.data(), null_mask,
                                         khash, strings);
@@ -21646,9 +22132,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             if (in_domain) {
               initial_delta = group_cost;
             } else {
-              const size_t hash_bytes = CompactState::HashCapacityForGroups(
-                                            compact_->num_groups + 1) *
-                                        CompactState::kBucketEntryBytes;
+              const size_t hash_bytes = compact_->DemoteHashDeltaBytes(1);
               const size_t dense_bytes =
                   compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
               const size_t gross_add =
@@ -21659,8 +22143,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                   dense_bytes > gross_add ? (dense_bytes - gross_add) : 0;
             }
           } else {
-            initial_delta = SaturatingAddBytes(
+            const size_t gross_delta = SaturatingAddBytes(
                 group_cost, compact_->NextRehashDeltaBytes());
+            const size_t slab_credit = compact_->NextColocatedCreditBytes(1);
+            initial_delta =
+                gross_delta > slab_credit ? (gross_delta - slab_credit) : 0;
           }
           auto release_if = [&](bool reserved, size_t bytes) {
             if (reserved && bytes > 0 && grant_cache_.has_value()) {
@@ -21902,7 +22389,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
       }
     }
-    if (ng == 1 && !compact_->dense_active && !compact_->buckets.empty() &&
+    if (ng == 1 && !compact_->dense_active && !compact_->HashEmpty() &&
         !use_varchar_keys && !surrogate_active_ && !key_all_null[0] &&
         key_ptrs[0] != nullptr && key_dbl_ptrs[0] == nullptr &&
         !group_limit_stop && !large_any_str_tile && !always_spill &&
@@ -21917,11 +22404,15 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           tile_start, active_rows, run_keys.data(), run_nulls.data(),
           run_ends.data());
       const size_t cur_ng = compact_->num_groups;
-      const size_t bcap = compact_->buckets.size();
+      const size_t bcap = compact_->HashCapacity();
       const size_t rec_words =
           compact_->state_layout.record_bytes / sizeof(uint64_t);
+      const bool slab_fits =
+          !compact_->colocated_active ||
+          (cur_ng <= compact_->colocated_slab.cap_groups &&
+           num_runs <= compact_->colocated_slab.cap_groups - cur_ng);
       const bool fits_table =
-          PipelineGroupTable::FitsGroupIds(cur_ng, num_runs) &&
+          slab_fits && PipelineGroupTable::FitsGroupIds(cur_ng, num_runs) &&
           bcap <= SIZE_MAX / 7 && cur_ng <= SIZE_MAX / 10 &&
           num_runs <= (SIZE_MAX / 10) - cur_ng &&
           (cur_ng + num_runs) * 10 < bcap * 7 &&
@@ -21937,11 +22428,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                               grant_cache_->Reserve(max_bytes))) {
           RETURN_IF_FAIL(RunAllocSafeWithRollback(
               [&]() -> Status {
-                ReserveGeometric(compact_->keys, num_runs);
-                ReserveGeometric(compact_->key_nulls, num_runs);
                 ReserveGeometric(compact_->key_hashes, num_runs);
                 if (rec_words > 0) {
                   ReserveGeometric(compact_->state_words, num_runs * rec_words);
+                }
+                if (!compact_->colocated_active) {
+                  ReserveGeometric(compact_->keys, num_runs);
+                  ReserveGeometric(compact_->key_nulls, num_runs);
                 }
                 return Status::kSuccess;
               },
@@ -21950,10 +22443,20 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                   grant_cache_->Release(max_bytes);
                 }
               }));
+          const size_t slab_credit_before =
+              compact_->colocated_slab_prepaid_bytes;
           const size_t inserted = compact_->ResolveSingleIntRunsNoRehash(
               run_keys.data(), run_nulls.data(), run_ends.data(), num_runs,
               tile_start, compact_gids_.data());
-          const size_t used_bytes = inserted * group_cost;
+          const size_t slab_credit_used =
+              compact_->colocated_slab_prepaid_bytes < slab_credit_before
+                  ? (slab_credit_before -
+                     compact_->colocated_slab_prepaid_bytes)
+                  : 0;
+          const size_t gross_used = inserted * group_cost;
+          const size_t used_bytes = gross_used > slab_credit_used
+                                        ? (gross_used - slab_credit_used)
+                                        : 0;
           if (grant_cache_.has_value() && max_bytes > used_bytes) {
             grant_cache_->Release(max_bytes - used_bytes);
           }
@@ -23457,11 +23960,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         // charges any subsequent promotions on the adopted destination table.
         auto release_worker_hash_index = [](OocGroupAggSink& w) noexcept {
           if (!w.compact_) return size_t{0};
-          const size_t idx_bytes =
-              w.compact_->buckets.size() * CompactState::kBucketEntryBytes +
-              w.compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
-          w.compact_->ResetDense();
-          std::vector<CompactState::BucketEntry>().swap(w.compact_->buckets);
+          const size_t idx_bytes = w.compact_->ReleaseHashIndex();
           if (idx_bytes == 0) return size_t{0};
           size_t rel = std::min(w.mem_bytes_, idx_bytes);
           if (w.grant_cache_.has_value()) {
@@ -23824,16 +24323,29 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   int64_t hi = std::numeric_limits<int64_t>::min();
                   bool has_nn = false;
                   bool has_null = false;
-                  const int64_t* kptr = wc.keys.data();
-                  const uint16_t* nptr = wc.key_nulls.data();
-                  for (size_t g = 0; g < ng; ++g) {
-                    if ((nptr[g] & 1U) != 0U) {
-                      has_null = true;
-                    } else {
-                      const int64_t v = kptr[g];
-                      if (v < lo) lo = v;
-                      if (v > hi) hi = v;
-                      has_nn = true;
+                  if (wc.colocated_active) {
+                    for (size_t g = 0; g < ng; ++g) {
+                      if ((wc.KeyNullsAt(g) & 1U) != 0U) {
+                        has_null = true;
+                      } else {
+                        const int64_t v = wc.KeyPtr(g)[0];
+                        if (v < lo) lo = v;
+                        if (v > hi) hi = v;
+                        has_nn = true;
+                      }
+                    }
+                  } else {
+                    const int64_t* kptr = wc.keys.data();
+                    const uint16_t* nptr = wc.key_nulls.data();
+                    for (size_t g = 0; g < ng; ++g) {
+                      if ((nptr[g] & 1U) != 0U) {
+                        has_null = true;
+                      } else {
+                        const int64_t v = kptr[g];
+                        if (v < lo) lo = v;
+                        if (v > hi) hi = v;
+                        has_nn = true;
+                      }
                     }
                   }
                   w_min[ai] = lo;
@@ -23873,15 +24385,27 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                     const CompactState& wc =
                         *workers_[active_indices[ai]]->compact_;
                     const size_t ng = wc.Size();
-                    const int64_t* kptr = wc.keys.data();
-                    const uint16_t* nptr = wc.key_nulls.data();
                     auto& mask = w_masks[ai];
-                    for (size_t g = 0; g < ng; ++g) {
-                      if ((nptr[g] & 1U) == 0U) {
-                        const size_t b = static_cast<size_t>(
-                            (static_cast<uint64_t>(kptr[g]) - global_min_u) >>
-                            bucket_shift);
-                        mask[b >> 6] |= (uint64_t{1} << (b & 63U));
+                    if (wc.colocated_active) {
+                      for (size_t g = 0; g < ng; ++g) {
+                        if ((wc.KeyNullsAt(g) & 1U) == 0U) {
+                          const size_t b = static_cast<size_t>(
+                              (static_cast<uint64_t>(wc.KeyPtr(g)[0]) -
+                               global_min_u) >>
+                              bucket_shift);
+                          mask[b >> 6] |= (uint64_t{1} << (b & 63U));
+                        }
+                      }
+                    } else {
+                      const int64_t* kptr = wc.keys.data();
+                      const uint16_t* nptr = wc.key_nulls.data();
+                      for (size_t g = 0; g < ng; ++g) {
+                        if ((nptr[g] & 1U) == 0U) {
+                          const size_t b = static_cast<size_t>(
+                              (static_cast<uint64_t>(kptr[g]) - global_min_u) >>
+                              bucket_shift);
+                          mask[b >> 6] |= (uint64_t{1} << (b & 63U));
+                        }
                       }
                     }
                     return Status::kSuccess;
@@ -23927,9 +24451,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                       }
                       if (!any_ov) return Status::kSuccess;
                       RETURN_IF_FAIL(scatter(ai, wc, [&](size_t g) {
-                        if (wc.key_nulls[g] & 1U) return !nulls_overlap;
+                        if (wc.KeyNullsAt(g) & 1U) return !nulls_overlap;
                         const auto b = static_cast<size_t>(
-                            (static_cast<uint64_t>(wc.keys[g]) -
+                            (static_cast<uint64_t>(wc.KeyPtr(g)[0]) -
                              global_min_u) >>
                             bucket_shift);
                         return ((omask[b >> 6] >> (b & 63U)) & 1ULL) == 0;
@@ -24241,9 +24765,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                         RETURN_IF_FAIL(merge_slice(ai));
                       }
                     }
-                    local->ResetDense();
-                    std::vector<CompactState::BucketEntry>().swap(
-                        local->buckets);
+                    (void)local->ReleaseHashIndex();
                     RETURN_IF_FAIL(
                         local->CheckAllGroupSumOverflows(ctx, aggregates_));
                     part_states[p] = std::move(local);
@@ -25562,11 +26084,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       // now-dead probe hash/dense index before admitting or streaming output.
       (void)TrimUnusedSumStorage();
       {
-        const size_t idx_bytes =
-            compact_->buckets.size() * CompactState::kBucketEntryBytes +
-            compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
-        compact_->ResetDense();
-        std::vector<CompactState::BucketEntry>().swap(compact_->buckets);
+        const size_t idx_bytes = compact_->ReleaseHashIndex();
         if (idx_bytes > 0) {
           size_t rel = std::min(mem_bytes_, idx_bytes);
           if (grant_cache_.has_value()) {
