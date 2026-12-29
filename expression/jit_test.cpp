@@ -33216,7 +33216,7 @@ TEST(JitTest, K19NonSoaExactF64WindowAndOowBitExact) {
   run_shape("row_atomic_7sum", row_atomic_specs, ra_cols,
             /*check_ir_labels=*/true);
 
-  // 2) 6-spec `tile_split_lazy` -> rolled `ga.lx.k` / `ga.lx`.
+  // 2) 6-spec `tile_split_lazy` -> `ga.lx`.
   const std::array<JitGroupAggSpec, 6> tile_split_specs{{
       {.kind = Agg::kCountStar, .needs_count = true},
       {.kind = Agg::kSumDouble,
@@ -33247,6 +33247,17 @@ TEST(JitTest, K19NonSoaExactF64WindowAndOowBitExact) {
   }};
   const std::array<size_t, 1> n_cols{1};
   run_shape("narrow_1sum", narrow_specs, n_cols, /*check_ir_labels=*/false);
+
+  // 4) 9-sum uniform affine lazy SUM(DOUBLE) -> `!unrolled && !use_meta`
+  //    (verifies `ga.ul.xw` emits `@ga.lz` and compiles cleanly).
+  const std::vector<JitGroupAggSpec> rolled_affine_specs(
+      9, {.kind = Agg::kSumDouble,
+          .meta_kind_byte = 3,
+          .nullable = true,
+          .lazy_exact_f64 = true});
+  const std::array<size_t, 9> ra9_cols{0, 1, 2, 3, 4, 5, 6, 7, 8};
+  run_shape("row_atomic_9sum_affine", rolled_affine_specs, ra9_cols,
+            /*check_ir_labels=*/false);
 }
 
 TEST(JitTest, K19WideDenseLogicalCompactTileSingleCall) {
@@ -33382,6 +33393,60 @@ TEST(JitTest, K19WideDenseLogicalCompactTileSingleCall) {
         EXPECT_EQ(std::bit_cast<uint64_t>(accs[g * 5U + a].Round()),
                   std::bit_cast<uint64_t>(want_phys[g].Round()));
       }
+    }
+  }
+
+  // All-`logical` shape with `mapping != nullptr` and scattered misses
+  // directly exercises `logical_in.all && has_compact_log` in
+  // `EmitRowAtomicLazySumsSsa`.
+  const std::vector<JitGroupAggSpec> all_log_specs(7, {.kind = Agg::kSumDouble,
+                                                       .meta_kind_byte = 3,
+                                                       .nullable = true,
+                                                       .logical = true,
+                                                       .lazy_exact_f64 = true});
+  const auto al_kern = JitInt64Kernels::CompileGroupedAggStage(all_log_specs);
+  ASSERT_TRUE(al_kern);
+  const AggStateLayout& al_layout = al_kern->AggLayout();
+  const std::array<const int64_t*, 7> al_vp{
+      log_col.data(), log_col.data(), log_col.data(), log_col.data(),
+      log_col.data(), log_col.data(), log_col.data()};
+  const std::array<const uint64_t*, 7> al_np{
+      null_bm.data(), null_bm.data(), null_bm.data(), null_bm.data(),
+      null_bm.data(), null_bm.data(), null_bm.data()};
+  AggStateBuf al_st(al_layout, kGroups);
+  std::array<ExactF64Sum, kGroups * 7U> al_accs;
+  for (size_t g = 0; g < kGroups; ++g) {
+    for (size_t a = 0; a < 7U; ++a) {
+      al_st.SetExact(g, a, &al_accs[g * 7U + a]);
+      al_st.SetNonEmpty(g, a);
+    }
+  }
+  std::vector<uint16_t> al_miss(kRows, 0);
+  uint32_t al_miss_cnt = 0;
+  JitInt64Kernels::GroupedAggStageArgs al_args{};
+  al_args.dense_keys = dense_keys.data();
+  al_args.dense_gids = dense_gids.data();
+  al_args.dense_base = 0;
+  al_args.dense_span = kGroups;
+  al_args.miss_rows = al_miss.data();
+  al_args.miss_cap = static_cast<uint32_t>(al_miss.size());
+  al_args.miss_count = &al_miss_cnt;
+  al_args.col_vals = al_vp.data();
+  al_args.col_nulls = al_np.data();
+  al_args.mapping = mapping.data();
+  al_args.offset = kOffset;
+  al_args.state_buf = al_st.data();
+  al_args.state_bytes = 0;
+  al_args.count = kRows;
+
+  const size_t al_done = al_kern->RunGroupedAggStage(al_args);
+
+  ASSERT_EQ(al_done, kRows);
+  EXPECT_EQ(al_miss_cnt, want_misses);
+  for (size_t g = 0; g < kGroups; ++g) {
+    for (size_t a = 0; a < 7U; ++a) {
+      EXPECT_EQ(std::bit_cast<uint64_t>(al_accs[g * 7U + a].Round()),
+                std::bit_cast<uint64_t>(want_log[g].Round()));
     }
   }
 }

@@ -1448,10 +1448,13 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
   const bool dense_bits = counted.none && non_empty_bit.affine &&
                           non_empty_bit.v[1] - non_empty_bit.v[0] == 1U;
   const bool carry_hdr = !dense_bits && !counted.all;
+  // Emit `ct_meta` whenever `!unrolled` so `ga.ul.xw` can always look up
+  // `(value_off, col, logical)` even when every `per_sum` array is affine.
   const uint32_t ct_meta =
-      use_meta ? b.AddConstTable64("ga.lz", meta_words, env.dom_in,
-                                   /*is_mutable=*/true)
-               : UINT32_MAX;
+      (use_meta || !unrolled)
+          ? b.AddConstTable64("ga.lz", meta_words, env.dom_in,
+                              /*is_mutable=*/true)
+          : UINT32_MAX;
 
   const SsaValueId zero = b.ConstI64(0);
   const SsaValueId vals_arr =
@@ -1791,9 +1794,8 @@ SsaValueId EmitRowAtomicLazySumsSsa(GroupAggFnEnv& env,
     exact_mask = emit_p1_p2();
   }
 
-  // Single rolled loop over set bits of `exact_mask` using the inline
-  // fixed-exponent window (`TinylambBcExactAddBits`, with cold `preserve_most`
-  // `TinylambExactAddBits` on OOW / NaN / ±Inf / subnormal / carry flush).
+  // Single rolled loop over set bits of `exact_mask` (`EmitInlineExactWinSsa`
+  // for `unrolled && counted.none`, `EmitColdExactAddSsa` otherwise).
   uint32_t ct_xa = UINT32_MAX;
   if (unrolled) {
     vector<uint64_t> xa_words;
