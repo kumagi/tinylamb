@@ -6596,19 +6596,34 @@ struct SargAtom {
       : target(std::move(t)), domain(d), set(std::move(s)) {}
 };
 
+std::optional<Value> ExtractSargLiteral(const E& expr) {
+  if (!expr || HasParam(expr)) {
+    return std::nullopt;
+  }
+  if (IsConst(expr)) {
+    return CVal(expr);
+  }
+  if (HasType(expr, TT::kIntervalExp) && expr->TouchedColumns().empty()) {
+    const SOV v = Eval0(expr);
+    if (v.HasValue() && v.Value().type == VT::kInterval) {
+      return v.Value();
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<SargAtom> ParseSargInList(const InExpression& in, bool negated,
                                         const Schema& schema,
                                         bool allow_ci = true) {
   if (in.list_.empty() || in.list_.size() > kMaxSargAtomPoints) {
     return std::nullopt;
   }
-  const E& first = in.list_.front();
-  if (!IsConst(first) || HasParam(first) || CVal(first).IsNull()) {
+  const std::optional<Value> first_v = ExtractSargLiteral(in.list_.front());
+  if (!first_v || first_v->IsNull()) {
     return std::nullopt;
   }
-  const Collation first_lc = CVal(first).type == VT::kVarChar
-                                 ? CollationOf(CVal(first))
-                                 : Collation::kNone;
+  const Collation first_lc =
+      first_v->type == VT::kVarChar ? CollationOf(*first_v) : Collation::kNone;
   const auto dom = ResolveSargDomain(in.child_, schema, first_lc, allow_ci);
   if (!dom) {
     return std::nullopt;
@@ -6618,20 +6633,19 @@ std::optional<SargAtom> ParseSargInList(const InExpression& in, bool negated,
   VE deduped;
   deduped.reserve(in.list_.size());
   for (const E& item : in.list_) {
-    if (!IsConst(item) || HasParam(item) || CVal(item).IsNull()) {
+    const std::optional<Value> v = ExtractSargLiteral(item);
+    if (!v || v->IsNull() || !dom->IsValidValue(*v)) {
       return std::nullopt;
     }
-    const Value& v = CVal(item);
-    if (!dom->IsValidValue(v)) {
+    if (dom->type == VT::kVarChar && CollationOf(*v) != first_lc) {
       return std::nullopt;
     }
-    if (dom->type == VT::kVarChar && CollationOf(v) != first_lc) {
-      return std::nullopt;
-    }
-    if (!AnyOf(deduped,
-               [&](const E& k) { return dom->Compare(CVal(k), v) == 0; })) {
+    if (!AnyOf(deduped, [&](const E& k) {
+          const std::optional<Value> kv = ExtractSargLiteral(k);
+          return kv && dom->Compare(*kv, *v) == 0;
+        })) {
       deduped.push_back(item);
-      vals.push_back(v);
+      vals.push_back(*v);
     }
   }
   auto ss = SargSet::FromPoints(*dom, vals);
@@ -6684,12 +6698,11 @@ std::optional<SargAtom> ParseSargAtom(const E& expr, const Schema& schema) {
     const bool lit_right = HasType(bin.Right(), TT::kIntervalExp);
     const E& tgt = lit_right ? bin.Left() : bin.Right();
     const E& ivx = lit_right ? bin.Right() : bin.Left();
-    if (!HasType(ivx, TT::kIntervalExp) || HasType(tgt, TT::kIntervalExp) ||
-        HasParam(ivx) || !ivx->TouchedColumns().empty()) {
+    if (!HasType(ivx, TT::kIntervalExp) || HasType(tgt, TT::kIntervalExp)) {
       return std::nullopt;
     }
-    const SOV v = Eval0(ivx);
-    if (!v.HasValue() || v.Value().type != VT::kInterval) {
+    const std::optional<Value> v = ExtractSargLiteral(ivx);
+    if (!v || v->type != VT::kInterval) {
       return std::nullopt;
     }
     const BO op = lit_right ? bin.Op() : FlipComparison(bin.Op());
@@ -6697,7 +6710,7 @@ std::optional<SargAtom> ParseSargAtom(const E& expr, const Schema& schema) {
     if (!dom || dom->type != VT::kInterval) {
       return std::nullopt;
     }
-    auto ss = SargSet::FromComparison(*dom, op, v.Value());
+    auto ss = SargSet::FromComparison(*dom, op, *v);
     if (!ss) {
       return std::nullopt;
     }
@@ -7195,7 +7208,8 @@ E R_SargSimplify(const E& expr) {
         const VE& src = atoms[first_in_idx]->in_items;
         kept.reserve(src.size());
         for (const E& item : src) {
-          if (merged.Contains(CVal(item))) {
+          const std::optional<Value> v = ExtractSargLiteral(item);
+          if (v && merged.Contains(*v)) {
             kept.push_back(item);
           }
         }

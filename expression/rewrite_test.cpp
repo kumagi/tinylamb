@@ -8303,6 +8303,26 @@ TEST(ExpressionRewriteTest, SargSimplifyMergesIntervalBoundsFieldWise) {
   const Expression lit_empty = both(
       BinaryExpressionExp(IntervalExpressionExp(1, "month"), BO::kLessThan, iv),
       BinaryExpressionExp(iv, BO::kLessThan, IntervalExpressionExp(30, "day")));
+  const Expression lit_in_prune =
+      both(InExpressionExp(iv, {IntervalExpressionExp(1, "day"),
+                                IntervalExpressionExp(45, "day"),
+                                IntervalExpressionExp(2, "month")}),
+           BinaryExpressionExp(iv, BO::kLessThan,
+                               IntervalExpressionExp(1, "month")));
+  const Expression lit_in_single = both(
+      InExpressionExp(iv, {IntervalExpressionExp(1, "day"),
+                           IntervalExpressionExp(30, "day"),
+                           IntervalExpressionExp(1, "month")}),
+      BinaryExpressionExp(iv, BO::kLessThan, IntervalExpressionExp(30, "day")));
+  const Expression lit_in_empty = both(
+      InExpressionExp(iv, {IntervalExpressionExp(1, "month"),
+                           IntervalExpressionExp(2, "month")}),
+      BinaryExpressionExp(iv, BO::kLessThan, IntervalExpressionExp(30, "day")));
+  const Expression lit_in_dedup =
+      both(InExpressionExp(iv, {IntervalExpressionExp(1, "day"),
+                                IntervalExpressionExp(1, "day")}),
+           BinaryExpressionExp(iv, BO::kGreaterThanEquals,
+                               IntervalExpressionExp(1, "day")));
   std::vector<Row> rows = {Row({Value()})};
   for (const Value& v :
        {ivv(0, 0, 0), ivv(0, 1, 0), ivv(0, 2, 0), ivv(0, 30, 0), ivv(0, 45, 0),
@@ -8316,6 +8336,14 @@ TEST(ExpressionRewriteTest, SargSimplifyMergesIntervalBoundsFieldWise) {
       rw.Rewrite(pruned_in, RewriteContext::kPredicate);
   const Expression lit_empty_rw =
       rw.Rewrite(lit_empty, RewriteContext::kPredicate);
+  const Expression lit_in_prune_rw =
+      rw.Rewrite(lit_in_prune, RewriteContext::kPredicate);
+  const Expression lit_in_single_rw =
+      rw.Rewrite(lit_in_single, RewriteContext::kPredicate);
+  const Expression lit_in_empty_rw =
+      rw.Rewrite(lit_in_empty, RewriteContext::kPredicate);
+  const Expression lit_in_dedup_rw =
+      rw.Rewrite(lit_in_dedup, RewriteContext::kPredicate);
 
   EXPECT_EQ(two_lo_rw->ToString(),
             BinaryExpressionExp(iv, BO::kGreaterThanEquals, ivl(0, 2, 0))
@@ -8329,8 +8357,34 @@ TEST(ExpressionRewriteTest, SargSimplifyMergesIntervalBoundsFieldWise) {
   ExpectPredParity(pruned_in, pruned_rw, schema, rows);
   ASSERT_EQ(lit_empty_rw->Type(), TypeTag::kConstantValue);
   ExpectPredParity(lit_empty, lit_empty_rw, schema, rows);
+  ASSERT_EQ(lit_in_prune_rw->Type(), TypeTag::kInExp);
+  EXPECT_EQ(lit_in_prune_rw->AsInExpression().list_.size(), 2U);
+  ASSERT_EQ(lit_in_single_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(lit_in_single_rw->AsBinaryExpression().Op(), BO::kEquals);
+  ASSERT_EQ(lit_in_empty_rw->Type(), TypeTag::kConstantValue);
+  EXPECT_FALSE(lit_in_empty_rw->AsConstantValue().GetValue().Truthy());
+  ASSERT_EQ(lit_in_dedup_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(lit_in_dedup_rw->AsBinaryExpression().Op(), BO::kEquals);
+  ExpectPredParity(lit_in_prune, lit_in_prune_rw, schema, rows);
+  ExpectPredParity(lit_in_single, lit_in_single_rw, schema, rows);
+  ExpectPredParity(lit_in_empty, lit_in_empty_rw, schema, rows);
+  ExpectPredParity(lit_in_dedup, lit_in_dedup_rw, schema, rows);
   EXPECT_EQ(rw.Rewrite(two_lo, RewriteContext::kValue)->ToString(),
             two_lo->ToString());
+  EXPECT_EQ(rw.Rewrite(lit_in_prune, RewriteContext::kValue)->ToString(),
+            lit_in_prune->ToString());
+  const Expression lit_in_null = both(
+      InExpressionExp(
+          iv, {IntervalExpressionExp(1, "day"), ConstantValueExp(Value())}),
+      BinaryExpressionExp(iv, BO::kLessThan, IntervalExpressionExp(2, "day")));
+  EXPECT_EQ(rw.Rewrite(lit_in_null, RewriteContext::kPredicate)->ToString(),
+            lit_in_null->ToString());
+  const Expression lit_in_mixed = both(
+      InExpressionExp(
+          iv, {IntervalExpressionExp(1, "day"), ConstantValueExp(Value(1))}),
+      BinaryExpressionExp(iv, BO::kLessThan, IntervalExpressionExp(2, "day")));
+  EXPECT_EQ(rw.Rewrite(lit_in_mixed, RewriteContext::kPredicate)->ToString(),
+            lit_in_mixed->ToString());
 }
 
 TEST(ExpressionRewriteTest, SargIntervalOverSqlEngine) {
@@ -8344,9 +8398,19 @@ TEST(ExpressionRewriteTest, SargIntervalOverSqlEngine) {
   EXPECT_EQ(sql.Count("iv >= INTERVAL 1 DAY AND iv >= INTERVAL 2 DAY"), 4);
   EXPECT_EQ(sql.Count("iv > INTERVAL 1 MONTH AND iv < INTERVAL 30 DAY"), 0);
   EXPECT_EQ(sql.Count("iv > INTERVAL 1 DAY AND iv <= INTERVAL 40 DAY"), 3);
+  EXPECT_EQ(sql.Count("iv IN (INTERVAL 1 DAY, INTERVAL 30 DAY, INTERVAL 1 "
+                      "MONTH) AND iv < INTERVAL 1 MONTH"),
+            2);
+  EXPECT_EQ(sql.Count("iv IN (INTERVAL 1 MONTH, INTERVAL 40 DAY) AND iv < "
+                      "INTERVAL 30 DAY"),
+            0);
   const std::string plan =
       sql.Explain("iv > INTERVAL 1 MONTH AND iv < INTERVAL 30 DAY AND id > 0");
   EXPECT_EQ(plan.find("INTERVAL"), std::string::npos) << plan;
+  const std::string in_plan = sql.Explain(
+      "iv IN (INTERVAL 1 MONTH, INTERVAL 40 DAY) AND iv < INTERVAL 30 DAY AND "
+      "id > 0");
+  EXPECT_EQ(in_plan.find("INTERVAL"), std::string::npos) << in_plan;
 }
 
 TEST(ExpressionRewriteTest, ArrayConcatEmptyTypeParityOverSqlEngine) {
