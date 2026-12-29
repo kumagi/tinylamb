@@ -7268,6 +7268,57 @@ TEST(CascadesTest, SymmetricThreeTableHyperedgeEnumeratesAllCutsOnce) {
     join_order::RelDpHypSolver solver(g);
     EXPECT_EQ(solver.Solve().root, nullptr);
   }
+
+  // Disconnected component copy must preserve `residual` so a manual
+  // {symmetric=true, residual=true} edge stays non-symmetric.
+  {
+    join_order::RelHyperGraph g;
+    g.num_relations = 4;  // relation 3 is isolated to trigger component copy
+    g.base_rows = {10.0, 10.0, 10.0, 10.0};
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(0),
+        .right = plan_ir::RelBitSet::Single(1),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.5,
+    });
+    g.edges.push_back(join_order::RelHyperEdge{
+        .left = plan_ir::RelBitSet::Single(1),
+        .right = plan_ir::RelBitSet::Single(2),
+        .kind = JoinKind::kInner,
+        .selectivity = 0.5,
+    });
+    join_order::RelHyperEdge manual;
+    manual.left = plan_ir::RelBitSet::Single(0);
+    manual.right.Set(1);
+    manual.right.Set(2);
+    manual.kind = JoinKind::kInner;
+    manual.residual = true;
+    manual.symmetric = true;
+    manual.selectivity = 0.2;
+    g.edges.push_back(std::move(manual));
+
+    size_t root_hits = 0;
+    join_order::DpHypOptions opts;
+    opts.cardinality_fn = [&](const join_order::JoinCardinalityInput& in) {
+      const uint64_t lm = join_order::detail::RelBitSetToMask64(in.lhs_rels);
+      const uint64_t rm = join_order::detail::RelBitSetToMask64(in.rhs_rels);
+      const size_t hits = static_cast<size_t>(
+          std::count(in.edge_indices.begin(), in.edge_indices.end(), 2U));
+      if ((lm | rm) == 0b111U) {
+        if (lm == 0b001U || rm == 0b001U) {
+          EXPECT_EQ(hits, 1U);
+          root_hits += hits;
+        } else {
+          EXPECT_EQ(hits, 0U);
+        }
+      }
+      return std::max(1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+    };
+    join_order::RelDpHypSolver solver(g, std::move(opts));
+    const auto res = solver.Solve();
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_EQ(root_hits, 2U);
+  }
 }
 
 }  // namespace tinylamb::cascades

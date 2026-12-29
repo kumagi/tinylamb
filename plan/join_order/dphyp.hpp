@@ -355,6 +355,7 @@ class RelDpHypSolver {
         se.kind = e.kind;
         se.selectivity = e.selectivity;
         se.equiv_class = e.equiv_class;
+        se.residual = e.residual;
         se.symmetric = e.symmetric;
         se.rules.reserve(e.rules.size());
         for (const RelConflictRule& r : e.rules) {
