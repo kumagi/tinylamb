@@ -33065,4 +33065,188 @@ TEST(JitTest, S1R2FusedGroupedAggTileScratchPoisonAndFallback) {
   }
 }
 
+TEST(JitTest, K19NonSoaExactF64WindowAndOowBitExact) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+  auto check_bits = [](double got, double want) {
+    if (std::isnan(want)) {
+      EXPECT_TRUE(std::isnan(got));
+      return;
+    }
+    EXPECT_EQ(std::bit_cast<uint64_t>(got), std::bit_cast<uint64_t>(want));
+  };
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double snan = std::numeric_limits<double>::signaling_NaN();
+  const double pinf = std::numeric_limits<double>::infinity();
+  const double ninf = -pinf;
+  const double dmin = std::numeric_limits<double>::denorm_min();
+
+  const std::vector<std::vector<double>> edge_seqs{
+      {-0.0},
+      {-0.0, -0.0},
+      {-0.0, +0.0},
+      {+0.0},
+      {qnan},
+      {snan},
+      {1.0, qnan, -1.0},
+      {pinf},
+      {ninf},
+      {pinf, ninf},
+      {dmin, -dmin, dmin},
+      {dmin, dmin, dmin, 1e200, -1e200},
+      {1e200, 1.0, -1e200},
+      {1e300, 1e-300, -1e300},
+      {-0.0, 0.1, 0.2, -0.3},
+  };
+  constexpr size_t kEdgeGroups = 15U;
+  ASSERT_EQ(edge_seqs.size(), kEdgeGroups);
+
+  auto run_shape = [&](const char* label,
+                       std::span<const JitGroupAggSpec> specs,
+                       std::span<const size_t> sum_cols, bool check_ir_labels) {
+    SCOPED_TRACE(label);
+    const auto kern = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& layout = kern->AggLayout();
+
+    std::vector<uint32_t> gids;
+    std::vector<double> vals;
+    std::vector<ExactF64Sum> refs(kEdgeGroups);
+    for (size_t g = 0; g < kEdgeGroups; ++g) {
+      for (const double v : edge_seqs[g]) {
+        gids.push_back(static_cast<uint32_t>(g));
+        vals.push_back(v);
+        refs[g].Add(v);
+      }
+    }
+
+    // Window flush boundaries (1023, 1024, 1025, 2048) + >64 OOW rows (200
+    // and 1500) in a single call on promoted ExactF64Sum* slots.
+    const std::array<size_t, 4> boundary_lens{1023U, 1024U, 1025U, 2048U};
+    const size_t oow_200_gid = kEdgeGroups + boundary_lens.size();
+    const size_t oow_1500_gid = oow_200_gid + 1U;
+    const size_t num_groups = oow_1500_gid + 1U;
+    refs.resize(num_groups);
+    for (size_t b = 0; b < boundary_lens.size(); ++b) {
+      const auto gid = static_cast<uint32_t>(kEdgeGroups + b);
+      for (size_t i = 0; i < boundary_lens[b]; ++i) {
+        const double v = (i == 500U) ? 1e200 : ((i == 501U) ? -1e200 : 0.25);
+        gids.push_back(gid);
+        vals.push_back(v);
+        refs[gid].Add(v);
+      }
+    }
+    for (size_t i = 0; i < 200U; ++i) {
+      const double v = (i % 2U == 0U) ? 1e200 : dmin;
+      gids.push_back(static_cast<uint32_t>(oow_200_gid));
+      vals.push_back(v);
+      refs[oow_200_gid].Add(v);
+    }
+    for (size_t i = 0; i < 1500U; ++i) {
+      const double v =
+          (i % 3U == 0U) ? 1e200 : ((i % 3U == 1U) ? -1e200 : (1.0 + i * 1e-9));
+      gids.push_back(static_cast<uint32_t>(oow_1500_gid));
+      vals.push_back(v);
+      refs[oow_1500_gid].Add(v);
+    }
+
+    std::vector<int64_t> col_i64(vals.size());
+    std::vector<int64_t> int_col(vals.size(), 1);
+    std::vector<uint64_t> null_bm((vals.size() + 63U) / 64U, 0);
+    for (size_t i = 0; i < vals.size(); ++i) col_i64[i] = bits(vals[i]);
+    std::vector<const int64_t*> vp(specs.size(), int_col.data());
+    std::vector<const uint64_t*> np(specs.size(), null_bm.data());
+    for (const size_t a : sum_cols) vp[a] = col_i64.data();
+
+    for (const bool use_tier_d : {false, true}) {
+      SCOPED_TRACE(use_tier_d ? "tier_d" : "tier_a");
+      const jit_detail::ScopedJitCompileTierForTest scoped_tier(
+          use_tier_d ? jit_detail::JitCompileTier::kTierD
+                     : jit_detail::JitCompileTier::kTierA);
+      IrDumpCapture dump;
+      const auto k = JitInt64Kernels::CompileGroupedAggStage(specs);
+      ASSERT_TRUE(k);
+      AggStateBuf st(layout, num_groups);
+      std::vector<ExactF64Sum> accs(num_groups * sum_cols.size());
+      for (size_t g = 0; g < num_groups; ++g) {
+        for (size_t si = 0; si < sum_cols.size(); ++si) {
+          st.SetExact(g, sum_cols[si], &accs[g * sum_cols.size() + si]);
+          st.SetNonEmpty(g, sum_cols[si]);
+        }
+      }
+      JitInt64Kernels::GroupedAggStageArgs args{};
+      args.gids = gids.data();
+      args.col_vals = vp.data();
+      args.col_nulls = np.data();
+      args.state_buf = st.data();
+      args.state_bytes = 0;  // Force non-SoA `kExec` path.
+      args.count = gids.size();
+
+      const size_t done = k->RunGroupedAggStage(args);
+
+      ASSERT_EQ(done, gids.size());
+      for (size_t g = 0; g < num_groups; ++g) {
+        for (size_t si = 0; si < sum_cols.size(); ++si) {
+          const double got = accs[g * sum_cols.size() + si].Round();
+          const double want = refs[g].Round();
+          check_bits(got, want);
+        }
+      }
+      if (!use_tier_d && check_ir_labels) {
+        const auto irs = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+        ASSERT_FALSE(irs.empty());
+        EXPECT_EQ(irs.front().find("@TinylambBcExactAddBits("),
+                  std::string::npos);
+        EXPECT_NE(irs.front().find("ga.ul.ae"), std::string::npos);
+        EXPECT_NE(irs.front().find("ga.ul.xw"), std::string::npos);
+      }
+    }
+  };
+
+  // 1) 7x uniform lazy SUM(DOUBLE) -> `EmitRowAtomicLazySumsSsa` (`ga.ul.ae` +
+  //    rolled `ga.ul.xw` inline fixed-exponent window).
+  const std::vector<JitGroupAggSpec> row_atomic_specs(7,
+                                                      {.kind = Agg::kSumDouble,
+                                                       .meta_kind_byte = 3,
+                                                       .nullable = true,
+                                                       .lazy_exact_f64 = true});
+  const std::array<size_t, 7> ra_cols{0, 1, 2, 3, 4, 5, 6};
+  run_shape("row_atomic_7sum", row_atomic_specs, ra_cols,
+            /*check_ir_labels=*/true);
+
+  // 2) 6-spec `tile_split_lazy` -> rolled `ga.lx.k` / `ga.lx`.
+  const std::array<JitGroupAggSpec, 6> tile_split_specs{{
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1},
+      {.kind = Agg::kMinInt64, .meta_kind_byte = 1},
+      {.kind = Agg::kMaxInt64, .meta_kind_byte = 1},
+  }};
+  const std::array<size_t, 2> ts_cols{1, 2};
+  run_shape("tile_split_2sum", tile_split_specs, ts_cols,
+            /*check_ir_labels=*/false);
+
+  // 3) 3-spec non-tile-split `kExec` (uses `EmitColdExactAddSsa`).
+  const std::array<JitGroupAggSpec, 3> narrow_specs{{
+      {.kind = Agg::kCountStar, .needs_count = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1},
+  }};
+  const std::array<size_t, 1> n_cols{1};
+  run_shape("narrow_1sum", narrow_specs, n_cols, /*check_ir_labels=*/false);
+}
+
 }  // namespace tinylamb
