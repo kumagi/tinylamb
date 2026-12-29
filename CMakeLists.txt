@@ -818,6 +818,11 @@ tinylamb_add_layer(tinylamb_executor
         plan/query_data.cpp
         DEPENDS tinylamb::expression)
 
+if(TINYLAMB_ZSTD_LIBRARY AND TINYLAMB_ZSTD_INCLUDE_DIR)
+  target_compile_definitions(tinylamb_executor PRIVATE TINYLAMB_HAS_ZSTD=1)
+  target_include_directories(tinylamb_executor PRIVATE "${TINYLAMB_ZSTD_INCLUDE_DIR}")
+endif()
+
 # Aggregate target preserving tinylamb::core backward compatibility.
 add_library(tinylamb_core INTERFACE)
 add_library(tinylamb::core ALIAS tinylamb_core)

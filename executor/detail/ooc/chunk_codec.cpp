@@ -8,11 +8,13 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
 #include "common/hash.hpp"
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/tile_builder.hpp"
@@ -22,6 +24,10 @@
 #include "type/numeric.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
+
+#ifdef TINYLAMB_HAS_ZSTD
+#include <zstd.h>
+#endif
 
 namespace tinylamb {
 namespace {
@@ -142,6 +148,200 @@ constexpr unsigned kCollationShift = 5;
 constexpr uint8_t kCollationMask = 0x03U;
 constexpr uint8_t kFlagEncodingBit1 = 1U << 7;
 constexpr uint32_t kMaxFrameRows = 1U << 16;
+// Leading u32 of an uncompressed frame is row_count <= kMaxFrameRows.
+// kZstdFrameMagic is strictly larger, keeping uncompressed frames byte-for-byte
+// identical while Zstd-wrapped frames remain unambiguous and fail closed on
+// unknown versions/flags.
+constexpr uint32_t kZstdFrameMagic = 0x5A434C54U;  // "TLCZ" (little-endian)
+constexpr uint8_t kZstdFrameVersion = 1U;
+constexpr uint8_t kZstdFrameFlagsNone = 0U;
+constexpr size_t kZstdFrameHeaderBytes = sizeof(uint32_t) + sizeof(uint8_t) +
+                                         sizeof(uint8_t) + sizeof(uint16_t) +
+                                         sizeof(uint64_t) + sizeof(uint32_t);
+constexpr size_t kZstdMinRawBytes = 4096U;
+constexpr uint64_t kZstdMaxRawBytes = uint64_t{256} << 20U;
+constexpr int kZstdCompressLevel = 1;
+static_assert(kZstdFrameMagic > kMaxFrameRows,
+              "Zstd frame magic must not collide with valid row_count values");
+
+#ifdef TINYLAMB_HAS_ZSTD
+template <typename Ctx, size_t (*Free)(Ctx*)>
+struct ZstdCtxDeleter {
+  void operator()(Ctx* p) const noexcept { Free(p); }
+};
+
+template <typename Ctx, Ctx* (*Create)(), size_t (*Free)(Ctx*)>
+Ctx* GetThreadLocalZstdCtx() noexcept {
+  static thread_local std::unique_ptr<Ctx, ZstdCtxDeleter<Ctx, Free>> ctx(
+      Create());
+  return ctx.get();
+}
+#endif
+
+// Optionally wraps dst[original_size..] in a Zstd level-1 frame when the raw
+// payload is >= 4 KiB and the complete wrapped frame is strictly smaller than
+// 87.5% of raw_size. Leaves dst untouched when bypassed or if Zstd declines.
+void MaybeCompressTailWithZstd(std::string* dst, size_t original_size) {
+#ifdef TINYLAMB_HAS_ZSTD
+  if (dst->size() <= original_size) {
+    return;
+  }
+  const size_t raw_size = dst->size() - original_size;
+  if (raw_size < kZstdMinRawBytes || raw_size > kZstdMaxRawBytes ||
+      raw_size > ZSTD_MAX_INPUT_SIZE) {
+    return;
+  }
+  const size_t target_limit = raw_size - (raw_size >> 3U);
+  if (target_limit <= kZstdFrameHeaderBytes + 1U) {
+    return;
+  }
+  const size_t dst_cap = target_limit - kZstdFrameHeaderBytes - 1U;
+  std::string comp_buf;
+  try {
+    comp_buf.resize(target_limit - 1U);
+  } catch (const std::bad_alloc&) {
+    return;
+  }
+  ZSTD_CCtx* cctx =
+      GetThreadLocalZstdCtx<ZSTD_CCtx, ZSTD_createCCtx, ZSTD_freeCCtx>();
+  const char* src_ptr = dst->data() + original_size;
+  char* out_ptr = comp_buf.data() + kZstdFrameHeaderBytes;
+  const size_t cs = cctx != nullptr
+                        ? ZSTD_compressCCtx(cctx, out_ptr, dst_cap, src_ptr,
+                                            raw_size, kZstdCompressLevel)
+                        : ZSTD_compress(out_ptr, dst_cap, src_ptr, raw_size,
+                                        kZstdCompressLevel);
+  if (ZSTD_isError(cs) != 0 || cs == 0 || cs > dst_cap ||
+      cs > std::numeric_limits<uint32_t>::max()) {
+    return;
+  }
+  char* hdr = comp_buf.data();
+  const uint32_t magic = kZstdFrameMagic;
+  const uint8_t version = kZstdFrameVersion;
+  const uint8_t flags = kZstdFrameFlagsNone;
+  const uint16_t reserved = 0;
+  const auto raw_u64 = static_cast<uint64_t>(raw_size);
+  const auto comp_u32 = static_cast<uint32_t>(cs);
+  std::memcpy(hdr, &magic, sizeof(magic));
+  hdr += sizeof(magic);
+  std::memcpy(hdr, &version, sizeof(version));
+  hdr += sizeof(version);
+  std::memcpy(hdr, &flags, sizeof(flags));
+  hdr += sizeof(flags);
+  std::memcpy(hdr, &reserved, sizeof(reserved));
+  hdr += sizeof(reserved);
+  std::memcpy(hdr, &raw_u64, sizeof(raw_u64));
+  hdr += sizeof(raw_u64);
+  std::memcpy(hdr, &comp_u32, sizeof(comp_u32));
+  dst->replace(original_size, raw_size, comp_buf.data(),
+               kZstdFrameHeaderBytes + cs);
+#else
+  (void)dst;
+  (void)original_size;
+#endif
+}
+
+Status MaybeDecompressZstdFrame(std::string_view* src,
+                                std::string* decompressed_out,
+                                std::string_view* inner_out,
+                                const ChunkDecodeOptions& options,
+                                bool* was_zstd, size_t* temp_charged_out) {
+  *was_zstd = false;
+  *temp_charged_out = 0;
+  if (src->size() < sizeof(uint32_t)) {
+    *inner_out = *src;
+    return Status::kSuccess;
+  }
+  uint32_t lead = 0;
+  std::memcpy(&lead, src->data(), sizeof(lead));
+  if (lead != kZstdFrameMagic) {
+    *inner_out = *src;
+    return Status::kSuccess;
+  }
+  *was_zstd = true;
+  std::string_view cursor = *src;
+  uint32_t magic = 0;
+  uint8_t version = 0;
+  uint8_t flags = 0;
+  uint16_t reserved = 0;
+  uint64_t raw_size = 0;
+  uint32_t comp_size = 0;
+  RETURN_IF_FAIL(ReadPod(&cursor, &magic));
+  RETURN_IF_FAIL(ReadPod(&cursor, &version));
+  RETURN_IF_FAIL(ReadPod(&cursor, &flags));
+  RETURN_IF_FAIL(ReadPod(&cursor, &reserved));
+  RETURN_IF_FAIL(ReadPod(&cursor, &raw_size));
+  RETURN_IF_FAIL(ReadPod(&cursor, &comp_size));
+  if (version != kZstdFrameVersion) {
+    return Corrupt("unsupported Zstd DataChunk frame version");
+  }
+  if (flags != kZstdFrameFlagsNone || reserved != 0) {
+    return Corrupt("unknown Zstd DataChunk frame flags");
+  }
+  if (comp_size == 0) {
+    return Corrupt("empty Zstd DataChunk frame payload");
+  }
+  if (cursor.size() < comp_size) {
+    return Corrupt("truncated Zstd DataChunk frame payload");
+  }
+  if (raw_size < kZstdMinRawBytes) {
+    return Corrupt("invalid Zstd DataChunk frame raw size");
+  }
+  if (options.max_decoded_bytes != 0 && raw_size > options.max_decoded_bytes) {
+    return Status::kMemoryLimitExceeded;
+  }
+  if (raw_size > kZstdMaxRawBytes ||
+      raw_size > std::numeric_limits<size_t>::max()) {
+    return Corrupt("Zstd DataChunk frame exceeds maximum raw size");
+  }
+#ifdef TINYLAMB_HAS_ZSTD
+  const std::string_view zpayload = cursor.substr(0, comp_size);
+  cursor.remove_prefix(comp_size);
+  const unsigned long long fcs =
+      ZSTD_getFrameContentSize(zpayload.data(), zpayload.size());
+  if (fcs == ZSTD_CONTENTSIZE_UNKNOWN || fcs == ZSTD_CONTENTSIZE_ERROR) {
+    return Corrupt("invalid Zstd DataChunk frame content size");
+  }
+  if (options.max_decoded_bytes != 0 && fcs > options.max_decoded_bytes) {
+    return Status::kMemoryLimitExceeded;
+  }
+  if (fcs != raw_size) {
+    return Corrupt("Zstd DataChunk frame content size mismatch");
+  }
+  const size_t frame_comp_size =
+      ZSTD_findFrameCompressedSize(zpayload.data(), zpayload.size());
+  if (ZSTD_isError(frame_comp_size) != 0 ||
+      frame_comp_size != zpayload.size()) {
+    return Corrupt("Zstd DataChunk frame compressed size mismatch");
+  }
+  const auto raw_bytes = static_cast<size_t>(raw_size);
+  if (options.charge != nullptr) {
+    if (!options.charge->TryAdd(raw_bytes)) {
+      return Status::kMemoryLimitExceeded;
+    }
+    *temp_charged_out = raw_bytes;
+  }
+  decompressed_out->resize(raw_bytes);
+  ZSTD_DCtx* dctx =
+      GetThreadLocalZstdCtx<ZSTD_DCtx, ZSTD_createDCtx, ZSTD_freeDCtx>();
+  const size_t rc =
+      dctx != nullptr
+          ? ZSTD_decompressDCtx(dctx, decompressed_out->data(), raw_bytes,
+                                zpayload.data(), zpayload.size())
+          : ZSTD_decompress(decompressed_out->data(), raw_bytes,
+                            zpayload.data(), zpayload.size());
+  if (ZSTD_isError(rc) != 0 || rc != raw_bytes) {
+    return Corrupt("corrupt Zstd DataChunk frame");
+  }
+  *src = cursor;
+  *inner_out = *decompressed_out;
+  return Status::kSuccess;
+#else
+  (void)decompressed_out;
+  (void)inner_out;
+  return Corrupt("Zstd DataChunk frame requires Zstd support");
+#endif
+}
 constexpr uint32_t kMinCompactRows = 4;
 constexpr uint32_t kForBitPackSentinel = 0xFFFFFFFEU;
 constexpr size_t kMaxDictEntries = 256;
@@ -1528,9 +1728,13 @@ Status EncodeDataChunk(const DataChunk& chunk, std::string* dst) {
   }
   RETURN_IF_FAIL(ValidateChunkColumns(chunk));
   const size_t original_size = dst->size();
-  const Status encoded =
-      RunAllocSafe([&]() { return EncodeDataChunkPayloadImpl(chunk, dst); },
-                   "EncodeDataChunk out of memory", StatusCode::kTooBigData);
+  const Status encoded = RunAllocSafe(
+      [&]() -> Status {
+        RETURN_IF_FAIL(EncodeDataChunkPayloadImpl(chunk, dst));
+        MaybeCompressTailWithZstd(dst, original_size);
+        return Status::kSuccess;
+      },
+      "EncodeDataChunk out of memory", StatusCode::kTooBigData);
   if (!encoded.ok()) {
     dst->resize(original_size);
   }
@@ -1542,17 +1746,40 @@ Status DecodeDataChunk(std::string_view* src, DataChunk* chunk_out,
   if (src == nullptr || chunk_out == nullptr) {
     return InvalidArg("null argument in DecodeDataChunk");
   }
-  const auto initial = options.charge ? options.charge->Bytes() : 0;
+  QueryMemoryCharge* const charge = options.charge;
+  const auto initial = charge != nullptr ? charge->Bytes() : 0;
   std::string_view remaining = *src;
   Status decoded = RunAllocSafe(
-      [&]() {
-        return DecodeDataChunkPayloadImpl(&remaining, chunk_out, options);
+      [&]() -> Status {
+        size_t temp_charged = 0;
+        ScopeExit release_temp([&]() {
+          if (charge != nullptr && temp_charged > 0) {
+            charge->Release(temp_charged);
+            temp_charged = 0;
+          }
+        });
+        std::string decompressed;
+        std::string_view inner;
+        bool was_zstd = false;
+        RETURN_IF_FAIL(MaybeDecompressZstdFrame(&remaining, &decompressed,
+                                                &inner, options, &was_zstd,
+                                                &temp_charged));
+        RETURN_IF_FAIL(DecodeDataChunkPayloadImpl(&inner, chunk_out, options));
+        if (was_zstd) {
+          if (!inner.empty()) {
+            return Corrupt("trailing unconsumed bytes in Zstd DataChunk frame");
+          }
+        } else {
+          remaining = inner;
+        }
+        return Status::kSuccess;
       },
       "DecodeDataChunk out of memory", StatusCode::kTooBigData);
   if (!decoded.ok()) {
     *chunk_out = DataChunk{};
-    if (options.charge)
-      options.charge->Release(options.charge->Bytes() - initial);
+    if (charge != nullptr && charge->Bytes() > initial) {
+      charge->Release(charge->Bytes() - initial);
+    }
     return decoded;
   }
   *src = remaining;
@@ -3237,9 +3464,13 @@ Status EncodeTile(const TileView& tile, std::string* dst) {
     }
   }
   const size_t original_size = dst->size();
-  const Status encoded =
-      RunAllocSafe([&]() { return EncodeTilePayloadImpl(tile, dst); },
-                   "EncodeTile out of memory", StatusCode::kTooBigData);
+  const Status encoded = RunAllocSafe(
+      [&]() -> Status {
+        RETURN_IF_FAIL(EncodeTilePayloadImpl(tile, dst));
+        MaybeCompressTailWithZstd(dst, original_size);
+        return Status::kSuccess;
+      },
+      "EncodeTile out of memory", StatusCode::kTooBigData);
   if (!encoded.ok()) {
     dst->resize(original_size);
   }
@@ -3256,8 +3487,29 @@ Status DecodeTile(std::string_view* src, TileArena& arena, TileView* tile_out,
   const size_t initial_charge = charge != nullptr ? charge->Bytes() : 0;
   std::string_view remaining = *src;
   const Status st = RunAllocSafe(
-      [&]() {
-        return DecodeTilePayloadImpl(&remaining, arena, tile_out, options);
+      [&]() -> Status {
+        size_t temp_charged = 0;
+        ScopeExit release_temp([&]() {
+          if (charge != nullptr && temp_charged > 0) {
+            charge->Release(temp_charged);
+            temp_charged = 0;
+          }
+        });
+        std::string decompressed;
+        std::string_view inner;
+        bool was_zstd = false;
+        RETURN_IF_FAIL(MaybeDecompressZstdFrame(&remaining, &decompressed,
+                                                &inner, options, &was_zstd,
+                                                &temp_charged));
+        RETURN_IF_FAIL(DecodeTilePayloadImpl(&inner, arena, tile_out, options));
+        if (was_zstd) {
+          if (!inner.empty()) {
+            return Corrupt("trailing unconsumed bytes in Zstd DataChunk frame");
+          }
+        } else {
+          remaining = inner;
+        }
+        return Status::kSuccess;
       },
       "DecodeTile out of memory", StatusCode::kTooBigData);
   if (!st.ok()) {

@@ -142,10 +142,12 @@ void FuzzRuntimeFilter(FuzzedDataProvider& fdp) {
 }
 
 void FuzzChunkCodecCorrupt(const uint8_t* data, size_t size) {
+  constexpr size_t kMaxFuzzDecodedBytes = 4U * 1024U * 1024U;
   std::string_view sv(reinterpret_cast<const char*>(data), size);
   const std::string_view orig = sv;
   DataChunk out;
-  Status st = DecodeDataChunk(&sv, &out);
+  Status st =
+      DecodeDataChunk(&sv, &out, {.max_decoded_bytes = kMaxFuzzDecodedBytes});
   if (st != Status::kSuccess) {
     assert(sv.data() == orig.data() && sv.size() == orig.size());
     assert(out.Size() == 0);
@@ -160,7 +162,8 @@ void FuzzChunkCodecCorrupt(const uint8_t* data, size_t size) {
   std::string_view tsv = orig;
   TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
   TileView tout;
-  const Status tst = DecodeTile(&tsv, arena, &tout);
+  const Status tst = DecodeTile(&tsv, arena, &tout,
+                                {.max_decoded_bytes = kMaxFuzzDecodedBytes});
   if (tst != Status::kSuccess) {
     assert(tsv.data() == orig.data() && tsv.size() == orig.size());
     assert(tout.Empty());

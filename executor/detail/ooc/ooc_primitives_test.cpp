@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -18,6 +20,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
@@ -40,6 +43,7 @@
 #include "expression/scalar_utils.hpp"
 #include "expression/tier_c0.hpp"
 #include "expression/tile_view.hpp"
+#include "table/tlcs_compression.hpp"
 #include "transaction/transaction.hpp"
 #include "type/interval.hpp"
 
@@ -2380,12 +2384,15 @@ TEST(ChunkCodecTest, ForBitPackSpillCompressionAndRoundTrip) {
             << (static_cast<double>(base_buf.size()) /
                 static_cast<double>(opt_buf.size()))
             << "x base_ms=" << base_ms << " opt_ms=" << opt_ms << "\n";
-  EXPECT_LT(opt_buf.size() * 2, base_buf.size());
+  EXPECT_LT(opt_buf.size() * 2,
+            size_t{9} + (4U * 2U) + (kRows / 8U) + (kRows * 4U * 8U));
+  EXPECT_NE(opt_buf, base_buf);
 }
 
 TEST(ChunkCodecTest, DisableForBpParsesZeroAndFalseAsEnabled) {
+  constexpr int64_t kRows = 4096;
   DataChunk chunk;
-  for (int64_t i = 0; i < 4096; ++i) {
+  for (int64_t i = 0; i < kRows; ++i) {
     chunk.Append(Row({Value(100000 + ((i * 7919) % 50000))}));
   }
 
@@ -2405,8 +2412,13 @@ TEST(ChunkCodecTest, DisableForBpParsesZeroAndFalseAsEnabled) {
     ASSERT_EQ(EncodeDataChunk(chunk, &false_buf), Status::kSuccess);
   }
 
-  EXPECT_LT(zero_buf.size() * 2, disabled_buf.size());
+  // Compare against raw flat size (9-byte header + 2-byte col desc + 8B/row),
+  // since Zstd outer framing also compresses the FoR+BP-disabled baseline.
+  constexpr size_t kRawFlatBytes =
+      9U + 2U + (static_cast<size_t>(kRows) * sizeof(int64_t));
+  EXPECT_LT(zero_buf.size() * 2, kRawFlatBytes);
   EXPECT_EQ(zero_buf.size(), false_buf.size());
+  EXPECT_NE(zero_buf, disabled_buf);
 }
 
 TEST(ChunkCodecTest, DecodeBytesPopulatesZoneMap) {
@@ -2459,7 +2471,10 @@ TEST(ChunkCodecTest, UnsignedForBitPackHandlesSignBitBoundary) {
   ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
 
   EXPECT_TRUE(sv.empty());
-  EXPECT_LT(encoded.size() * 2, baseline.size());
+  // Compare against raw flat size (9-byte header + 2-byte col desc + 8B/row),
+  // since Zstd outer framing also compresses the FoR+BP-disabled baseline.
+  EXPECT_LT(encoded.size() * 2, 9U + 2U + (kRows * sizeof(int64_t)));
+  EXPECT_NE(encoded, baseline);
   ASSERT_EQ(decoded.Size(), kRows);
   EXPECT_TRUE(decoded.ColumnAt(0).IsUnsigned());
   for (size_t i = 0; i < kRows; ++i) {
@@ -2475,6 +2490,444 @@ TEST(ChunkCodecTest, UnsignedForBitPackHandlesSignBitBoundary) {
   EXPECT_EQ(zm.Maximum(), max_v);
   EXPECT_TRUE(zm.MayMatch(BinaryOperation::kEquals, mid_v));
   EXPECT_FALSE(zm.MayMatch(BinaryOperation::kLessThan, min_v));
+}
+
+namespace {
+
+constexpr uint32_t kTestZstdFrameMagic = 0x5A434C54U;
+
+uint32_t ReadLeU32(std::string_view s, size_t off) {
+  uint32_t v = 0;
+  std::memcpy(&v, s.data() + off, sizeof(v));
+  return v;
+}
+
+uint64_t Xorshift64Next(uint64_t* state) {
+  uint64_t x = *state;
+  x ^= x << 13U;
+  x ^= x >> 7U;
+  x ^= x << 17U;
+  *state = x;
+  return x;
+}
+
+DataChunk MakeCompressibleMixedChunk(size_t rows) {
+  DataChunk chunk;
+  for (size_t i = 0; i < rows; ++i) {
+    // >256 distinct structured strings bypass kDictionary/kRle so Zstd sees a
+    // large, highly compressible flat payload alongside ints, doubles, and
+    // NULLs (including -0.0 and NaN).
+    std::string s =
+        "tenant_id=acme-corp,region=us-east-1,service=checkout-api,"
+        "environment=prod,status=ok,payload=repeated-template-bytes,req_id=" +
+        std::to_string(i);
+    const bool is_null = (i % 19U == 0U);
+    const double d =
+        (i % 29U == 0U) ? std::numeric_limits<double>::quiet_NaN()
+                        : ((i % 17U == 0U) ? -0.0 : static_cast<double>(i % 7));
+    chunk.Append(
+        Row({is_null ? Value() : Value(static_cast<int64_t>(i * 97U)),
+             is_null ? Value() : Value(d),
+             is_null ? Value() : Value(std::move(s)),
+             Value::DateFromDays(19500 + static_cast<int64_t>(i % 365))}),
+        RowPosition(12, static_cast<slot_t>(i & 0xFFFFU)));
+  }
+  return chunk;
+}
+
+bool RowsBitEqual(const Row& actual, const Row& expected) {
+  if (actual.values_.size() != expected.values_.size()) return false;
+  for (size_t c = 0; c < expected.values_.size(); ++c) {
+    const Value& a = actual[c];
+    const Value& e = expected[c];
+    if (a.IsNull() != e.IsNull()) return false;
+    if (e.IsNull()) continue;
+    if (a.type != e.type) return false;
+    if (e.type == ValueType::kDouble) {
+      if (std::isnan(e.AsDouble())) {
+        if (!std::isnan(a.AsDouble())) return false;
+      } else if (a.AsDouble() != e.AsDouble() ||
+                 std::signbit(a.AsDouble()) != std::signbit(e.AsDouble())) {
+        return false;
+      }
+    } else if (a != e) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void ExpectRowValuesBitEqual(const Row& actual, const Row& expected,
+                             size_t row_idx) {
+  EXPECT_TRUE(RowsBitEqual(actual, expected)) << "row=" << row_idx;
+}
+
+}  // namespace
+
+TEST(ChunkCodecTest, ZstdRoundTripAndCompressionRatio) {
+  if (!tlcs_compression::HasZstdSupport()) {
+    GTEST_SKIP() << "Zstd support is not compiled in";
+  }
+  constexpr size_t kRows = 1024;
+  const DataChunk chunk = MakeCompressibleMixedChunk(kRows);
+  const Schema schema(
+      "z",
+      {Column("id", ValueType::kInt64), Column("val", ValueType::kDouble),
+       Column("msg", ValueType::kVarChar), Column("dt", ValueType::kDate)});
+  std::vector<Row> rows;
+  std::vector<RowPosition> positions;
+  rows.reserve(kRows);
+  positions.reserve(kRows);
+  for (size_t r = 0; r < kRows; ++r) {
+    rows.push_back(chunk.RowAt(r));
+    positions.push_back(chunk.PositionAt(r));
+  }
+
+  std::string enc_chunk;
+  ASSERT_SUCCESS(EncodeDataChunk(chunk, &enc_chunk));
+  ASSERT_GE(enc_chunk.size(), 20U);
+  EXPECT_EQ(ReadLeU32(enc_chunk, 0), kTestZstdFrameMagic);
+  uint64_t raw_size = 0;
+  std::memcpy(&raw_size, enc_chunk.data() + 8, sizeof(raw_size));
+  ASSERT_GT(raw_size, 64U * 1024U);
+  EXPECT_LT(enc_chunk.size() * 2U, raw_size);
+  std::cout << "OOC_ZSTD_BENCH raw_bytes=" << raw_size
+            << " comp_bytes=" << enc_chunk.size() << " ratio="
+            << (static_cast<double>(enc_chunk.size()) /
+                static_cast<double>(raw_size))
+            << "\n";
+
+  // Concatenated Zstd + uncompressed frames must decode cleanly in sequence.
+  DataChunk tiny;
+  tiny.Append(Row({Value(int64_t{42}), Value(1.5), Value("small"),
+                   Value::DateFromDays(19501)}));
+  std::string stream = enc_chunk;
+  ASSERT_SUCCESS(EncodeDataChunk(tiny, &stream));
+  ASSERT_SUCCESS(EncodeDataChunk(chunk, &stream));
+
+  std::string_view sv(stream);
+  DataChunk dec1;
+  DataChunk dec2;
+  DataChunk dec3;
+  ASSERT_SUCCESS(DecodeDataChunk(&sv, &dec1));
+  ASSERT_SUCCESS(DecodeDataChunk(&sv, &dec2));
+  ASSERT_SUCCESS(DecodeDataChunk(&sv, &dec3));
+  EXPECT_TRUE(sv.empty());
+  ASSERT_EQ(dec1.Size(), kRows);
+  ASSERT_EQ(dec2.Size(), 1U);
+  ASSERT_EQ(dec3.Size(), kRows);
+  for (size_t r = 0; r < kRows; ++r) {
+    ExpectRowValuesBitEqual(dec1.RowAt(r), chunk.RowAt(r), r);
+    ExpectRowValuesBitEqual(dec3.RowAt(r), chunk.RowAt(r), r);
+    EXPECT_EQ(dec1.PositionAt(r), chunk.PositionAt(r)) << "row=" << r;
+  }
+  EXPECT_EQ(dec2.RowAt(0), tiny.RowAt(0));
+  EXPECT_TRUE(dec1.ZoneMapAt(0).Initialized());
+  EXPECT_GT(dec1.ZoneMapAt(0).NullCount(), 0U);
+
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSERT_SUCCESS(PackRowSpanToTile(schema, rows, arena, &tile, positions));
+  std::string enc_tile;
+  ASSERT_SUCCESS(EncodeTile(tile, &enc_tile));
+  EXPECT_EQ(ReadLeU32(enc_tile, 0), kTestZstdFrameMagic);
+  EXPECT_LT(enc_tile.size() * 2U, raw_size);
+
+  std::string_view tsv(enc_tile);
+  TileView dec_tile;
+  ASSERT_SUCCESS(DecodeTile(&tsv, arena, &dec_tile));
+  EXPECT_TRUE(tsv.empty());
+  ASSERT_EQ(dec_tile.Size(), kRows);
+  for (size_t r = 0; r < kRows; ++r) {
+    ExpectRowValuesBitEqual(dec_tile.RowAt(r), rows[r], r);
+    EXPECT_EQ(dec_tile.PositionAt(r), positions[r]) << "row=" << r;
+  }
+
+  SpillStore store;
+  SpillSegmentWriter writer(&store, 16384);
+  ASSERT_SUCCESS(WriteDataChunk(&writer, chunk));
+  ASSERT_SUCCESS(WriteTile(&writer, tile));
+  ASSIGN_OR_ASSERT_FAIL(SpillSegmentId, seg_id, writer.Finish());
+  SpillSegmentReader reader(&store, seg_id, 16384);
+  DataChunk spilled_chunk;
+  ASSIGN_OR_ASSERT_FAIL(bool, got_chunk,
+                        ReadDataChunk(&reader, &spilled_chunk));
+  ASSERT_TRUE(got_chunk);
+  ASSERT_EQ(spilled_chunk.Size(), kRows);
+  TileView spilled_tile;
+  ASSIGN_OR_ASSERT_FAIL(bool, got_tile,
+                        ReadTile(&reader, arena, &spilled_tile));
+  ASSERT_TRUE(got_tile);
+  ASSERT_EQ(spilled_tile.Size(), kRows);
+  ExpectRowValuesBitEqual(spilled_chunk.RowAt(kRows - 1),
+                          chunk.RowAt(kRows - 1), kRows - 1);
+  ExpectRowValuesBitEqual(spilled_tile.RowAt(kRows - 1), rows[kRows - 1],
+                          kRows - 1);
+}
+
+TEST(ChunkCodecTest, ZstdBypassesTinyAndIncompressibleChunks) {
+  DataChunk tiny;
+  for (int i = 0; i < 16; ++i) {
+    tiny.Append(Row({Value(std::string(40, 'a') + std::to_string(i))}));
+  }
+  std::string enc_tiny;
+  ASSERT_SUCCESS(EncodeDataChunk(tiny, &enc_tiny));
+  ASSERT_LT(enc_tiny.size(), 4096U);
+  EXPECT_EQ(ReadLeU32(enc_tiny, 0), 16U);
+
+  uint64_t rng = 0xD1B54A32D192ED03ULL;
+  DataChunk random_chunk;
+  constexpr size_t kRows = 2048;
+  for (size_t i = 0; i < kRows; ++i) {
+    const uint64_t a = Xorshift64Next(&rng);
+    const uint64_t b = Xorshift64Next(&rng);
+    std::string blob(16, '\0');
+    std::memcpy(blob.data(), &a, 8);
+    std::memcpy(blob.data() + 8, &b, 8);
+    random_chunk.Append(
+        Row({Value(static_cast<int64_t>(a)), Value(static_cast<int64_t>(b)),
+             Value::Bytes(blob)}));
+  }
+  std::string enc_rand;
+  ASSERT_SUCCESS(EncodeDataChunk(random_chunk, &enc_rand));
+  ASSERT_GT(enc_rand.size(), 32U * 1024U);
+  EXPECT_EQ(ReadLeU32(enc_rand, 0), static_cast<uint32_t>(kRows));
+}
+
+TEST(ChunkCodecTest, ZstdRejectsCorruptFramesAndUnknownFlags) {
+  if (!tlcs_compression::HasZstdSupport()) {
+    GTEST_SKIP() << "Zstd support is not compiled in";
+  }
+  const DataChunk chunk = MakeCompressibleMixedChunk(1024);
+  std::string encoded;
+  ASSERT_SUCCESS(EncodeDataChunk(chunk, &encoded));
+  ASSERT_EQ(ReadLeU32(encoded, 0), kTestZstdFrameMagic);
+  ASSERT_GT(encoded.size(), 32U);
+
+  auto expect_rejected = [](const std::string& bad,
+                            StatusCode expected = StatusCode::kCorrupt) {
+    std::string_view sv(bad);
+    DataChunk out_chunk;
+    EXPECT_EQ(DecodeDataChunk(&sv, &out_chunk).GetCode(), expected);
+    EXPECT_EQ(sv, std::string_view(bad));
+    EXPECT_EQ(out_chunk.Size(), 0U);
+
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView out_tile;
+    std::string_view tsv(bad);
+    EXPECT_EQ(DecodeTile(&tsv, arena, &out_tile).GetCode(), expected);
+    EXPECT_EQ(tsv, std::string_view(bad));
+    EXPECT_TRUE(out_tile.Empty());
+    EXPECT_EQ(arena.UsedBytes(), 0U);
+  };
+
+  for (size_t cut : {size_t{4}, size_t{8}, size_t{12}, size_t{19},
+                     encoded.size() - 10, encoded.size() - 1}) {
+    expect_rejected(encoded.substr(0, cut));
+  }
+
+  for (size_t pos : {size_t{20}, encoded.size() / 2, encoded.size() - 1}) {
+    std::string bad = encoded;
+    bad[pos] = static_cast<char>(bad[pos] ^ 0x55);
+    expect_rejected(bad);
+  }
+
+  // Unsupported version, unknown flags, and non-zero reserved bits.
+  {
+    std::string bad = encoded;
+    bad[4] = 2;
+    expect_rejected(bad);
+  }
+  {
+    std::string bad = encoded;
+    bad[5] = 1;
+    expect_rejected(bad);
+  }
+  {
+    std::string bad = encoded;
+    bad[6] = 1;
+    expect_rejected(bad);
+  }
+
+  // Corrupt raw_size (mismatch, too small, and exceeding hard safety cap).
+  for (uint64_t bad_raw : {uint64_t{0}, uint64_t{100}, uint64_t{1} << 30U,
+                           uint64_t{0xFFFFFFFFFFFFFFFFULL}}) {
+    std::string bad = encoded;
+    std::memcpy(bad.data() + 8, &bad_raw, sizeof(bad_raw));
+    expect_rejected(bad);
+  }
+  {
+    std::string bad = encoded;
+    uint64_t raw_size = 0;
+    std::memcpy(&raw_size, bad.data() + 8, sizeof(raw_size));
+    raw_size += 1;
+    std::memcpy(bad.data() + 8, &raw_size, sizeof(raw_size));
+    expect_rejected(bad);
+  }
+
+  // Corrupt comp_size (zero, truncated, and shortened frame).
+  for (uint32_t bad_comp :
+       {uint32_t{0}, static_cast<uint32_t>(encoded.size() - 20 + 1),
+        static_cast<uint32_t>(encoded.size() - 21)}) {
+    std::string bad = encoded;
+    std::memcpy(bad.data() + 16, &bad_comp, sizeof(bad_comp));
+    expect_rejected(bad);
+  }
+
+  // Nested "TLCZ" frame inside a valid outer Zstd frame must fail closed
+  // without recursive decompression.
+  {
+    std::string inner = encoded;
+    inner.resize(std::max<size_t>(inner.size(), 4096U), '\0');
+    std::vector<uint8_t> zframe;
+    ASSERT_TRUE(tlcs_compression::TryCompressZstdFrame(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(inner.data()),
+                                 inner.size()),
+        0, 0, 1, &zframe));
+    ASSERT_GT(zframe.size(), 10U);
+    const size_t zbytes = zframe.size() - 10U;
+    std::string nested;
+    nested.resize(20U + zbytes);
+    const uint32_t magic = kTestZstdFrameMagic;
+    const uint8_t version = 1U;
+    const uint8_t flags = 0U;
+    const uint16_t reserved = 0U;
+    const auto raw_u64 = static_cast<uint64_t>(inner.size());
+    const auto comp_u32 = static_cast<uint32_t>(zbytes);
+    size_t off = 0;
+    std::memcpy(nested.data() + off, &magic, sizeof(magic));
+    off += sizeof(magic);
+    std::memcpy(nested.data() + off, &version, sizeof(version));
+    off += sizeof(version);
+    std::memcpy(nested.data() + off, &flags, sizeof(flags));
+    off += sizeof(flags);
+    std::memcpy(nested.data() + off, &reserved, sizeof(reserved));
+    off += sizeof(reserved);
+    std::memcpy(nested.data() + off, &raw_u64, sizeof(raw_u64));
+    off += sizeof(raw_u64);
+    std::memcpy(nested.data() + off, &comp_u32, sizeof(comp_u32));
+    off += sizeof(comp_u32);
+    std::memcpy(nested.data() + off, zframe.data() + 10U, zbytes);
+    expect_rejected(nested);
+  }
+}
+
+TEST(ChunkCodecTest, ZstdRejectsDecompressionBombWithoutAllocating) {
+  if (!tlcs_compression::HasZstdSupport()) {
+    GTEST_SKIP() << "Zstd support is not compiled in";
+  }
+  // DOUBLE has no constant/RLE/dict encoding in chunk_codec, so 65536 rows of
+  // 3 zero doubles produce a 1.5 MiB inner frame that Zstd compresses to a few
+  // hundred bytes.
+  constexpr size_t kRows = 1U << 16;
+  DataChunk chunk;
+  chunk.Initialize({ValueType::kDouble, ValueType::kDouble, ValueType::kDouble},
+                   0);
+  const std::vector<double> zeros(kRows, 0.0);
+  for (size_t c = 0; c < 3; ++c) {
+    chunk.ColumnAt(c).AppendDoubleBatch(zeros.data(), nullptr, kRows);
+  }
+  chunk.CommitBatchAppend(kRows);
+
+  std::string encoded;
+  ASSERT_SUCCESS(EncodeDataChunk(chunk, &encoded));
+  ASSERT_EQ(ReadLeU32(encoded, 0), kTestZstdFrameMagic);
+  ASSERT_LT(encoded.size(), 4096U);
+
+  QueryMemoryBudget::Global().ResetForTest(size_t{8} << 20, true);
+  struct QmbReset {
+    ~QmbReset() { QueryMemoryBudget::Global().ResetForTest(0, false); }
+  } qmb_reset;
+
+  QueryMemoryCharge charge;
+  ASSERT_TRUE(charge.TryAdd(64));
+  std::string_view sv(encoded);
+  DataChunk out_chunk;
+  EXPECT_EQ(DecodeDataChunk(&sv, &out_chunk,
+                            {.max_decoded_bytes = 4096, .charge = &charge})
+                .GetCode(),
+            StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(sv, std::string_view(encoded));
+  EXPECT_EQ(out_chunk.Size(), 0U);
+  EXPECT_EQ(charge.Bytes(), 64U);
+
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView out_tile;
+  std::string_view tsv(encoded);
+  EXPECT_EQ(DecodeTile(&tsv, arena, &out_tile,
+                       {.max_decoded_bytes = 4096, .charge = &charge})
+                .GetCode(),
+            StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(tsv, std::string_view(encoded));
+  EXPECT_TRUE(out_tile.Empty());
+  EXPECT_EQ(arena.UsedBytes(), 0U);
+  EXPECT_EQ(charge.Bytes(), 64U);
+
+  // With max_decoded_bytes = 0 and a tight QueryMemoryBudget (64 KiB < 1.5 MiB
+  // raw_size), options.charge->TryAdd(raw_bytes) must reject before allocating.
+  QueryMemoryBudget::Global().ResetForTest(size_t{64} << 10, true);
+  QueryMemoryCharge tight_charge;
+  ASSERT_TRUE(tight_charge.TryAdd(64));
+  sv = encoded;
+  EXPECT_EQ(
+      DecodeDataChunk(&sv, &out_chunk, {.charge = &tight_charge}).GetCode(),
+      StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(sv, std::string_view(encoded));
+  EXPECT_EQ(out_chunk.Size(), 0U);
+  EXPECT_EQ(tight_charge.Bytes(), 64U);
+
+  tsv = encoded;
+  EXPECT_EQ(
+      DecodeTile(&tsv, arena, &out_tile, {.charge = &tight_charge}).GetCode(),
+      StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(tsv, std::string_view(encoded));
+  EXPECT_TRUE(out_tile.Empty());
+  EXPECT_EQ(arena.UsedBytes(), 0U);
+  EXPECT_EQ(tight_charge.Bytes(), 64U);
+}
+
+TEST(ChunkCodecTest, ZstdConcurrentEncodeDecode) {
+  if (!tlcs_compression::HasZstdSupport()) {
+    GTEST_SKIP() << "Zstd support is not compiled in";
+  }
+  constexpr size_t kWorkers = 8;
+  constexpr size_t kIters = 16;
+  std::vector<Status> statuses(kWorkers, Status::kSuccess);
+
+  RunParallelTasks(kWorkers, [&](size_t w) {
+    // Each worker builds its own DataChunk because ColumnVector::StringData()
+    // lazily materializes internal string storage on const access.
+    const DataChunk chunk = MakeCompressibleMixedChunk(512);
+    for (size_t i = 0; i < kIters; ++i) {
+      std::string encoded;
+      Status st = EncodeDataChunk(chunk, &encoded);
+      if (!st.ok()) {
+        statuses[w] = st;
+        return;
+      }
+      if (ReadLeU32(encoded, 0) != kTestZstdFrameMagic) {
+        statuses[w] = StatusError(StatusCode::kCorrupt, "missing Zstd magic");
+        return;
+      }
+      std::string_view sv(encoded);
+      DataChunk decoded;
+      st = DecodeDataChunk(&sv, &decoded);
+      if (!st.ok() || !sv.empty() || decoded.Size() != chunk.Size()) {
+        statuses[w] =
+            st.ok() ? StatusError(StatusCode::kCorrupt, "round-trip mismatch")
+                    : st;
+        return;
+      }
+      if (!RowsBitEqual(decoded.RowAt(i), chunk.RowAt(i))) {
+        statuses[w] = StatusError(StatusCode::kCorrupt, "row mismatch");
+        return;
+      }
+    }
+  });
+
+  for (size_t w = 0; w < kWorkers; ++w) {
+    ASSERT_SUCCESS(statuses[w]) << "worker=" << w;
+  }
 }
 
 TEST(ExternalSorterTest, MultiPassMergePreservesMultiKeyOrderAndHonorsTimeout) {

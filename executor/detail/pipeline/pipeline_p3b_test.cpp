@@ -819,7 +819,18 @@ TEST(PipelineP3bTest, SpillTransitionRetryKeepsResidentRows) {
     ASSERT_EQ(sink->Init(&ctx, 1), Status::kSuccess);
     DataChunk resident, incoming;
     for (int k = 0; k < 4; ++k) {
-      resident.Append(Row({Value(k), Value(std::string(65536, 'x'))}));
+      // Deterministic incompressible payload so Zstd outer framing still emits
+      // multiple SpillStore writes and trips SetTestSpillIoFailCountdown(2).
+      std::string payload(65536, '\0');
+      uint64_t rng =
+          0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(k) * 1315423911ULL;
+      for (size_t off = 0; off < payload.size(); off += sizeof(uint64_t)) {
+        rng ^= rng << 13U;
+        rng ^= rng >> 7U;
+        rng ^= rng << 17U;
+        std::memcpy(payload.data() + off, &rng, sizeof(uint64_t));
+      }
+      resident.Append(Row({Value(k), Value(std::move(payload))}));
     }
     incoming.Append(Row({Value(4), Value("y")}));
     ASSERT_EQ(TestConsumeChunk(*sink, &ctx, 0, resident), Status::kSuccess);
