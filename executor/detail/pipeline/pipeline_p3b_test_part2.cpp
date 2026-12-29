@@ -85,6 +85,7 @@
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "query/sql_engine.hpp"
+#include "table/pax_chunk/pax_chunk.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
 #include "type/interval.hpp"
@@ -32824,6 +32825,393 @@ TEST(PipelineP3bTest,
         EXPECT_EQ(m2_again[i], x_vals[i] * 2);
       }
     }
+  }
+}
+
+TEST(PipelineP3bTest, C15aPaxNumericMultiBlockEncodingsAndFilterParity) {
+  constexpr int64_t kRows = 6144;
+  constexpr std::array<int64_t, 17> kDictVals = {
+      -900000000001LL, -500000000007LL, -123456789011LL, -42000000019LL,
+      -700000003LL,    100000007LL,     999999937LL,     4000000007LL,
+      123456789013LL,  250000000009LL,  500000000021LL,  750000000033LL,
+      900000000049LL,  1200000000071LL, 3141592653589LL, 6283185307179LL,
+      9876543210123LL};
+
+  auto splitmix = [](uint64_t x) noexcept -> int64_t {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+    return static_cast<int64_t>(x ^ (x >> 31U));
+  };
+
+  for (const bool paged_mode : {false, true}) {
+    SCOPED_TRACE(paged_mode ? "paged_tlcs" : "mmap_tlcs");
+    const ScopedEnvVar mmap_lim("TINYLAMB_TLCS_MMAP_LIMIT_BYTES",
+                                paged_mode ? "1" : nullptr);
+    const std::string prefix = "p3b_c15a_pax_" + RandomString();
+
+    {
+      std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+      {
+        TransactionContext ctx = db->BeginContext();
+        SqlEngine eng(*db);
+        ASSERT_TRUE(eng.Execute(ctx,
+                                "CREATE TABLE pax_fact ("
+                                "id INT64, const_c INT64, rle_c INT64, "
+                                "dict_c INT64, for_c INT64, flat_c INT64, "
+                                "dbl_c DOUBLE, dt_c DATE, tm_c TIME, "
+                                "tag VARCHAR)")
+                        .HasValue());
+        ASSERT_TRUE(eng.Execute(ctx,
+                                "CREATE TABLE pax_fact_ref ("
+                                "id INT64, const_c INT64, rle_c INT64, "
+                                "dict_c INT64, for_c INT64, flat_c INT64, "
+                                "dbl_c DOUBLE, dt_c DATE, tm_c TIME, "
+                                "tag VARCHAR)")
+                        .HasValue());
+        ASSERT_TRUE(
+            eng.Execute(ctx, "CREATE TABLE pax_dim (k INT64)").HasValue());
+        ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+      }
+
+      {
+        TransactionContext ctx = db->BeginContext();
+        ASSIGN_OR_ASSERT_FAIL(Table, fact, db->GetTable(ctx, "pax_fact"));
+        ASSIGN_OR_ASSERT_FAIL(Table, fact_ref,
+                              db->GetTable(ctx, "pax_fact_ref"));
+        for (int64_t i = 0; i < kRows; ++i) {
+          const Value dict_v =
+              (i % 19 == 0)
+                  ? Value()
+                  : Value(kDictVals[static_cast<size_t>(i) % kDictVals.size()]);
+          const Value flat_v =
+              (i % 13 == 0) ? Value()
+                            : Value(splitmix(static_cast<uint64_t>(i + 1)));
+          const Value dbl_v =
+              (i % 17 == 0)
+                  ? Value()
+                  : Value(i % 29 == 0
+                              ? -0.0
+                              : (static_cast<double>((i % 211) - 105) * 0.25 +
+                                 static_cast<double>(i) * 1e-3));
+          const Value dt_v = (i % 23 == 0)
+                                 ? Value()
+                                 : Value::DateFromDays(
+                                       static_cast<int64_t>(18000 + (i % 730)));
+          const Value tm_v = (i % 31 == 0)
+                                 ? Value()
+                                 : Value::TimeFromNanos(static_cast<int64_t>(
+                                       (i * 1234567890LL) % 86400000000000LL));
+          std::string tag = "t" + std::to_string(i % 8);
+          Row row({Value(i), Value(int64_t{42}), Value((i / 256) % 7), dict_v,
+                   Value(1000000LL + (i % 120)), flat_v, dbl_v, dt_v, tm_v,
+                   Value(std::move(tag))});
+          ASSERT_EQ(fact.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+          ASSERT_EQ(fact_ref.Insert(ctx.txn_, row).GetStatus(),
+                    Status::kSuccess);
+        }
+        ASSIGN_OR_ASSERT_FAIL(Table, dim, db->GetTable(ctx, "pax_dim"));
+        for (size_t k = 0; k < kDictVals.size(); k += 3) {
+          ASSERT_EQ(
+              dim.Insert(ctx.txn_, Row({Value(kDictVals[k])})).GetStatus(),
+              Status::kSuccess);
+        }
+        ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+      }
+
+      {
+        TransactionContext actx = db->BeginContext();
+        for (const char* tname : {"pax_fact", "pax_dim"}) {
+          ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(actx, tname));
+          TableStatistics ts(tbl.GetSchema());
+          ASSERT_EQ(ts.Update(actx.txn_, tbl), Status::kSuccess);
+          ASSERT_EQ(db->UpdateStatistics(actx, tname, ts), Status::kSuccess);
+        }
+        ASSERT_EQ(actx.PreCommit(), Status::kSuccess);
+      }
+
+      {
+        TransactionContext cctx = db->BeginContext();
+        ASSERT_EQ(db->CompactTableToTlcs(cctx, "pax_fact"), Status::kSuccess);
+        ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+      }
+      ASSERT_EQ(db->WriteCheckpoint().GetStatus(), Status::kSuccess);
+    }
+
+    std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+    SqlEngine eng(*reopened);
+    auto run_sql = [&](const char* sql,
+                       const char* jit_tier) -> std::vector<Row> {
+      const ScopedEnvVar tier("TINYLAMB_JIT_TIER", jit_tier);
+      TransactionContext rctx = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, eng.Execute(rctx, sql));
+      std::vector<Row> out = qr.Collect();
+      EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+      EXPECT_EQ(rctx.Abort(), Status::kSuccess);
+      return out;
+    };
+
+    const std::array<const char*, 5> kQueries = {
+        "SELECT id, const_c, rle_c, dict_c, for_c, flat_c, dbl_c, dt_c, tm_c, "
+        "tag FROM pax_fact ORDER BY id",
+        "SELECT id, const_c, rle_c, dict_c, for_c, flat_c, dbl_c "
+        "FROM pax_fact "
+        "WHERE const_c = 42 AND rle_c IN (1, 3, 5) AND for_c >= 1000020 "
+        "  AND dict_c IS NOT NULL AND flat_c > 0 AND dbl_c > -20.0 "
+        "ORDER BY id",
+        "SELECT id, dict_c, flat_c, dbl_c, dt_c, tm_c "
+        "FROM pax_fact "
+        "WHERE (for_c BETWEEN 1000010 AND 1000080) "
+        "  AND dict_c > 0 AND flat_c IS NOT NULL "
+        "ORDER BY id",
+        "SELECT f.id, f.dict_c, f.flat_c, f.for_c, f.dbl_c, f.dt_c, f.tm_c "
+        "FROM pax_fact f "
+        "INNER JOIN pax_dim d ON f.dict_c = d.k "
+        "WHERE f.flat_c > -1000000000000000000 AND f.for_c < 1000100 "
+        "ORDER BY f.id",
+        "SELECT rle_c, COUNT(*), SUM(for_c), MIN(flat_c), MAX(dbl_c) "
+        "FROM pax_fact "
+        "WHERE flat_c IS NOT NULL AND dict_c <> 100000007 "
+        "GROUP BY rle_c ORDER BY rle_c",
+    };
+
+    for (const char* sql : kQueries) {
+      SCOPED_TRACE(sql);
+      std::string ref_sql(sql);
+      const size_t pos = ref_sql.find("pax_fact");
+      ASSERT_NE(pos, std::string::npos);
+      ref_sql.replace(pos, std::strlen("pax_fact"), "pax_fact_ref");
+      const std::vector<Row> jit_rows = run_sql(sql, nullptr);
+      const std::vector<Row> ast_rows = run_sql(sql, "ast");
+      const std::vector<Row> ref_rows = run_sql(ref_sql.c_str(), "ast");
+      EXPECT_FALSE(jit_rows.empty());
+      EXPECT_EQ(jit_rows, ast_rows);
+      EXPECT_EQ(jit_rows, ref_rows);
+    }
+  }
+}
+
+TEST(PipelineP3bTest, C15aPaxNumericBoundaryValuesAndRepeatedSlicesParity) {
+  constexpr int64_t kRows = 5120;
+  const std::string prefix = "p3b_c15a_edge_" + RandomString();
+
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    {
+      TransactionContext ctx = db->BeginContext();
+      SqlEngine eng(*db);
+      ASSERT_TRUE(
+          eng.Execute(ctx,
+                      "CREATE TABLE pax_edge ("
+                      "id INT64, x INT64, y INT64, d DOUBLE, tag VARCHAR)")
+              .HasValue());
+      ASSERT_TRUE(
+          eng.Execute(ctx,
+                      "CREATE TABLE pax_edge_ref ("
+                      "id INT64, x INT64, y INT64, d DOUBLE, tag VARCHAR)")
+              .HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "pax_edge"));
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl_ref, db->GetTable(ctx, "pax_edge_ref"));
+      for (int64_t i = 0; i < kRows; ++i) {
+        Value xv;
+        if (i % 11 == 0) {
+          xv = Value();
+        } else if (i % 97 == 0) {
+          xv = Value(std::numeric_limits<int64_t>::min());
+        } else if (i % 89 == 0) {
+          xv = Value(std::numeric_limits<int64_t>::max());
+        } else {
+          xv = Value(((i * 2654435761LL) ^ (i << 17U)) - (1LL << 40U));
+        }
+        const Value yv =
+            (i % 7 == 0) ? Value() : Value((i % 2 == 0 ? 1LL : -1LL) * (i * 3));
+        const Value dv =
+            (i % 5 == 0)
+                ? Value()
+                : Value(i % 15 == 0 ? -0.0
+                                    : (static_cast<double>(i - 2560) * 0.125));
+        Row row({Value(i), xv, yv, dv, Value(i % 3 == 0 ? "a" : "b")});
+        ASSERT_EQ(tbl.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+        ASSERT_EQ(tbl_ref.Insert(ctx.txn_, row).GetStatus(), Status::kSuccess);
+      }
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+
+    {
+      TransactionContext cctx = db->BeginContext();
+      ASSERT_EQ(db->CompactTableToTlcs(cctx, "pax_edge"), Status::kSuccess);
+      ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+    }
+    ASSERT_EQ(db->WriteCheckpoint().GetStatus(), Status::kSuccess);
+  }
+
+  std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+  SqlEngine eng(*reopened);
+  auto run_sql = [&](const char* sql,
+                     const char* jit_tier) -> std::vector<Row> {
+    const ScopedEnvVar tier("TINYLAMB_JIT_TIER", jit_tier);
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, eng.Execute(rctx, sql));
+    std::vector<Row> out = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    EXPECT_EQ(rctx.Abort(), Status::kSuccess);
+    return out;
+  };
+
+  for (const char* sql :
+       {"SELECT id, x, y, d FROM pax_edge WHERE x IS NOT NULL AND y > -5000 "
+        "AND d <= 100.0 ORDER BY id",
+        "SELECT id, x, d FROM pax_edge WHERE x < 0 OR x = 9223372036854775807 "
+        "ORDER BY id",
+        "SELECT COUNT(*), COUNT(x), COUNT(d), SUM(d) FROM pax_edge "
+        "WHERE y BETWEEN -10000 AND 10000"}) {
+    SCOPED_TRACE(sql);
+    std::string ref_sql(sql);
+    const size_t pos = ref_sql.find("pax_edge");
+    ASSERT_NE(pos, std::string::npos);
+    ref_sql.replace(pos, std::strlen("pax_edge"), "pax_edge_ref");
+    const std::vector<Row> jit_rows = run_sql(sql, nullptr);
+    const std::vector<Row> ast_rows = run_sql(sql, "ast");
+    const std::vector<Row> ref_rows = run_sql(ref_sql.c_str(), "ast");
+    EXPECT_FALSE(jit_rows.empty());
+    EXPECT_EQ(jit_rows, ast_rows);
+    EXPECT_EQ(jit_rows, ref_rows);
+  }
+}
+
+TEST(PipelineP3bTest, C15aPaxNumericTightGrantAccountingAndSpillRelease) {
+  constexpr uint32_t kRows = 5120;
+  constexpr size_t kColBytes = static_cast<size_t>(kRows) * sizeof(int64_t);
+  auto splitmix = [](uint64_t x) noexcept -> int64_t {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+    return static_cast<int64_t>(x ^ (x >> 31U));
+  };
+
+  std::array<std::vector<int64_t>, 3> col_vals;
+  LSTablePageBlock block;
+  block.row_count = kRows;
+  block.columns.resize(3);
+  for (size_t c = 0; c < 3; ++c) {
+    col_vals[c].resize(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      col_vals[c][i] = splitmix(static_cast<uint64_t>((c + 1) * 100000U + i));
+    }
+    PaxNativeBlock encoded = EncodePaxNativeNumericBlock(
+        ValueType::kInt64, /*is_unsigned=*/false, col_vals[c], {});
+    LSTableColumnBlock& cb = block.columns[c];
+    cb.type = ValueType::kInt64;
+    cb.is_unsigned = false;
+    cb.has_null = false;
+    cb.pax_native = std::make_shared<PaxNativeBlock>(std::move(encoded));
+  }
+
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct BudgetResetGuard {
+    explicit BudgetResetGuard(ProcessMemoryBudget* b) : budget(b) {}
+    BudgetResetGuard(const BudgetResetGuard&) = delete;
+    BudgetResetGuard& operator=(const BudgetResetGuard&) = delete;
+    ~BudgetResetGuard() {
+      budget->ResetTestKnobs();
+      budget->ResetForTest(0);
+    }
+    ProcessMemoryBudget* budget;
+  } mb_guard(&mb);
+  mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
+  QueryMemoryCoordinator qmc(&mb);
+
+  const size_t sub_col_budget = kColBytes / 2;
+  mb.SetTestOpMemoryBytes(sub_col_budget);
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(sub_col_budget, sub_col_budget));
+    ParallelTableScanSource::PaxNumericScratch scratch;
+    scratch.BindGrant(&grant);
+    scratch.ResetForBlock(nullptr, 0);
+
+    const StatusOr<const int64_t*> res =
+        scratch.GetOrDecode(block, 0, block.columns[0]);
+
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_EQ(res.GetStatus(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(scratch.TotalCapBytes(), 0U);
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  }
+
+  const size_t evict_budget = kColBytes + (kColBytes / 2);
+  ASSERT_LT(evict_budget,
+            ParallelTableScanSource::PaxNumericScratch::kMaxTotalCachedBytes);
+  mb.SetTestOpMemoryBytes(evict_budget);
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(evict_budget, evict_budget));
+    ParallelTableScanSource::PaxNumericScratch scratch;
+    scratch.BindGrant(&grant);
+    scratch.ResetForBlock(nullptr, 0);
+
+    for (size_t c = 0; c < 3; ++c) {
+      ASSIGN_OR_ASSERT_FAIL(
+          const int64_t*, ptr,
+          scratch.GetOrDecode(block, static_cast<slot_t>(c), block.columns[c]));
+      ASSERT_NE(ptr, nullptr);
+      EXPECT_EQ(std::memcmp(ptr, col_vals[c].data(), kColBytes), 0);
+      EXPECT_LE(grant.UsedBytes(), evict_budget);
+      EXPECT_EQ(grant.UsedBytes(), scratch.TotalCapBytes());
+    }
+
+    scratch.ReleaseAll();
+    EXPECT_EQ(scratch.TotalCapBytes(), 0U);
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  }
+
+  mb.SetTestOpMemoryBytes(4ULL << 20);
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          qmc.AcquireGrant(4ULL << 20, 4ULL << 20));
+    ParallelTableScanSource::PaxNumericScratch scratch;
+    scratch.BindGrant(&grant);
+    scratch.ResetForBlock(nullptr, 0);
+
+    ASSIGN_OR_ASSERT_FAIL(const int64_t*, p0,
+                          scratch.GetOrDecode(block, 0, block.columns[0]));
+    ASSIGN_OR_ASSERT_FAIL(const int64_t*, p0_again,
+                          scratch.GetOrDecode(block, 0, block.columns[0]));
+    EXPECT_EQ(p0, p0_again);
+    EXPECT_EQ(grant.UsedBytes(), scratch.TotalCapBytes());
+    EXPECT_GT(grant.UsedBytes(), 0U);
+
+    ParallelTableScanSource::PaxNumericScratch moved(std::move(scratch));
+    EXPECT_EQ(scratch.bound_grant, nullptr);
+    EXPECT_FALSE(scratch.grant_cache.has_value());
+    EXPECT_EQ(scratch.TotalCapBytes(), 0U);
+    for (const auto& entry : scratch.entries) {
+      EXPECT_EQ(entry.charged_bytes, 0U);
+      EXPECT_FALSE(entry.valid);
+    }
+
+    scratch.BindGrant(&grant);
+    EXPECT_EQ(scratch.bound_grant, &grant);
+    EXPECT_TRUE(scratch.grant_cache.has_value());
+    scratch = std::move(moved);
+    EXPECT_EQ(moved.bound_grant, nullptr);
+    EXPECT_FALSE(moved.grant_cache.has_value());
+    EXPECT_EQ(moved.TotalCapBytes(), 0U);
+    EXPECT_EQ(grant.UsedBytes(), scratch.TotalCapBytes());
+
+    Status oom = Status::kSuccess;
+    (void)mb.TryReserveWithReclaim(
+        MemoryPoolKind::kQuery,
+        mb.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), &oom);
+    ASSERT_TRUE(grant.SpillRequested());
+
+    scratch.ReleaseAll();
+    EXPECT_EQ(grant.UsedBytes(), 0U);
   }
 }
 
