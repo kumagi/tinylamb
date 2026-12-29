@@ -7041,9 +7041,9 @@ TEST(ExpressionRewriteTest, OrVarcharInEnvelopeConvergesWithPruneIn) {
   ExpectPredParity(or_expr, out, schema, rows);
   ExpectPredParity(with_ne, with_ne_rw, schema, rows);
 
-  // Confirm Default() rule-set counts (55 total) and zero untyped Any() roots.
+  // Confirm Default() rule-set counts (56 total) and zero untyped Any() roots.
   const ExpressionRuleSet& def = ExpressionRuleSet::Default();
-  EXPECT_EQ(def.Rules().size(), 55U);
+  EXPECT_EQ(def.Rules().size(), 56U);
   EXPECT_FALSE(def.Contains("is_null_of_null_check"));
   EXPECT_FALSE(def.Contains("is_not_null_of_null_check"));
   for (const ExpressionRule& r : def.Rules()) {
@@ -7845,13 +7845,14 @@ TEST(ExpressionRewriteTest, ConsolidatedRuleNamesAndContextFlags) {
     EXPECT_NE(r.RootTypeMask(), 0U) << r.Name();
   }
 
-  EXPECT_EQ(def.Rules().size(), 55U);
+  EXPECT_EQ(def.Rules().size(), 56U);
   EXPECT_EQ(pred_only, 21U);
-  EXPECT_EQ(val.Rules().size(), 34U);
+  EXPECT_EQ(val.Rules().size(), 35U);
   EXPECT_EQ(root_only, 4U);
   EXPECT_EQ(allows_param, 7U);
   for (const char* present : {
            "fold_constant_op",
+           "expand_between",
            "boolean_idempotent",
            "canonicalize_add_sub_negative_constant",
            "simplify_if",
@@ -8998,6 +8999,204 @@ TEST(ExpressionRewriteTest,
   const Expression with_param =
       iff(std::make_shared<ParameterSlot>(0, Value(true)), one, two);
   EXPECT_EQ(rw.Rewrite(with_param).get(), with_param.get());
+}
+
+TEST(ExpressionRewriteTest, ExpandBetweenPureProbeMatchesAstSemantics) {
+  Column ci_col("s_ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("t", {Column("i", ValueType::kInt64),
+                            Column("d", ValueType::kDouble), ci_col});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  ExpressionRewriter untyped(ExpressionRuleSet::Default());
+
+  const auto between = [](Expression x, Expression lo, Expression hi) {
+    return FunctionCallExp("__between",
+                           {std::move(x), std::move(lo), std::move(hi)});
+  };
+  const auto lit = [](Value v) { return ConstantValueExp(std::move(v)); };
+  const auto col = [](const char* name) { return ColumnValueExp(name); };
+  const auto expect_same_eval = [&](const Expression& before,
+                                    const Expression& after, const Row& row) {
+    const StatusOr<Value> lhs = before->TryEvaluate(row, schema);
+    const StatusOr<Value> rhs = after->TryEvaluate(row, schema);
+    ASSERT_EQ(lhs.HasValue(), rhs.HasValue())
+        << before->ToString() << " vs " << after->ToString();
+    if (lhs.HasValue()) {
+      EXPECT_EQ(lhs.Value(), rhs.Value())
+          << before->ToString() << " vs " << after->ToString();
+    }
+  };
+
+  // Normal kColumnValue expansion in both kValue and kPredicate contexts.
+  const Expression normal =
+      between(col("i"), lit(Value(int64_t{1})), lit(Value(int64_t{10})));
+  const Expression normal_val = rw.Rewrite(normal, RewriteContext::kValue);
+  ASSERT_EQ(normal_val->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(normal_val->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+  ASSERT_EQ(normal_val->AsBinaryExpression().Left()->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(normal_val->AsBinaryExpression().Left()->AsBinaryExpression().Op(),
+            BinaryOperation::kGreaterThanEquals);
+  ASSERT_EQ(normal_val->AsBinaryExpression().Right()->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(normal_val->AsBinaryExpression().Right()->AsBinaryExpression().Op(),
+            BinaryOperation::kLessThanEquals);
+  for (const Value& v :
+       {Value(int64_t{0}), Value(int64_t{1}), Value(int64_t{5}),
+        Value(int64_t{10}), Value(int64_t{11}), Value()}) {
+    Row row({v, Value(0.0), Value("a")});
+    expect_same_eval(normal, normal_val, row);
+    expect_same_eval(normal, rw.Rewrite(normal, RewriteContext::kPredicate),
+                     row);
+  }
+
+  // Three-valued NULL parity: NULL probe, NULL upper bound, NULL lower bound.
+  const Expression null_hi =
+      between(col("i"), lit(Value(int64_t{1})), lit(Value()));
+  const Expression null_hi_rw = rw.Rewrite(null_hi, RewriteContext::kValue);
+  ASSERT_EQ(null_hi_rw->Type(), TypeTag::kBinaryExp);
+  expect_same_eval(null_hi, null_hi_rw,
+                   Row({Value(int64_t{5}), Value(0.0), Value("a")}));
+  expect_same_eval(null_hi, null_hi_rw,
+                   Row({Value(int64_t{0}), Value(0.0), Value("a")}));
+  expect_same_eval(null_hi, null_hi_rw, Row({Value(), Value(0.0), Value("a")}));
+
+  const Expression null_lo =
+      between(col("i"), lit(Value()), lit(Value(int64_t{3})));
+  const Expression null_lo_rw = rw.Rewrite(null_lo, RewriteContext::kValue);
+  ASSERT_EQ(null_lo_rw->Type(), TypeTag::kBinaryExp);
+  expect_same_eval(null_lo, null_lo_rw,
+                   Row({Value(int64_t{5}), Value(0.0), Value("a")}));
+  expect_same_eval(null_lo, null_lo_rw,
+                   Row({Value(int64_t{1}), Value(0.0), Value("a")}));
+
+  // DOUBLE / NaN parity, including NOT(__between(...)).
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Row nan_row({Value(int64_t{5}), Value(nan), Value("a")});
+  const Expression dbl_between =
+      between(col("d"), lit(Value(1.0)), lit(Value(3.0)));
+  const Expression dbl_rw = rw.Rewrite(dbl_between, RewriteContext::kValue);
+  ASSERT_EQ(dbl_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(dbl_rw->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+  expect_same_eval(dbl_between, dbl_rw, nan_row);
+  EXPECT_EQ(dbl_rw->TryEvaluate(nan_row, schema).Value(), Value(false));
+
+  const Expression not_dbl_between =
+      UnaryExpressionExp(dbl_between, UnaryOperation::kNot);
+  const Expression not_dbl_rw =
+      rw.Rewrite(not_dbl_between, RewriteContext::kPredicate);
+  ASSERT_EQ(not_dbl_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(not_dbl_rw->AsBinaryExpression().Op(), BinaryOperation::kOr);
+  EXPECT_EQ(not_dbl_rw->AsBinaryExpression().Left()->Type(),
+            TypeTag::kUnaryExp);
+  EXPECT_EQ(not_dbl_rw->AsBinaryExpression().Right()->Type(),
+            TypeTag::kUnaryExp);
+  expect_same_eval(not_dbl_between, not_dbl_rw, nan_row);
+  EXPECT_EQ(not_dbl_rw->TryEvaluate(nan_row, schema).Value(), Value(true));
+
+  // lo > hi stays false.
+  const Expression reversed =
+      between(col("i"), lit(Value(int64_t{10})), lit(Value(int64_t{1})));
+  const Expression reversed_rw = rw.Rewrite(reversed, RewriteContext::kValue);
+  ASSERT_EQ(reversed_rw->Type(), TypeTag::kBinaryExp);
+  expect_same_eval(reversed, reversed_rw,
+                   Row({Value(int64_t{5}), Value(0.0), Value("a")}));
+  EXPECT_EQ(reversed_rw
+                ->TryEvaluate(Row({Value(int64_t{5}), Value(0.0), Value("a")}),
+                              schema)
+                .Value(),
+            Value(false));
+
+  // Short-circuit parity when upper bound can throw (1 / 0).
+  const Expression div_zero = BinaryExpressionExp(
+      lit(Value(int64_t{1})), BinaryOperation::kDivide, lit(Value(int64_t{0})));
+  const Expression throwing_hi =
+      between(col("i"), lit(Value(int64_t{1})), div_zero);
+  const Expression throwing_hi_rw =
+      rw.Rewrite(throwing_hi, RewriteContext::kValue);
+  ASSERT_EQ(throwing_hi_rw->Type(), TypeTag::kBinaryExp);
+  expect_same_eval(throwing_hi, throwing_hi_rw,
+                   Row({Value(int64_t{0}), Value(0.0), Value("a")}));
+  EXPECT_EQ(throwing_hi_rw
+                ->TryEvaluate(Row({Value(int64_t{0}), Value(0.0), Value("a")}),
+                              schema)
+                .Value(),
+            Value(false));
+  expect_same_eval(throwing_hi, throwing_hi_rw,
+                   Row({Value(int64_t{5}), Value(0.0), Value("a")}));
+  EXPECT_FALSE(throwing_hi_rw
+                   ->TryEvaluate(
+                       Row({Value(int64_t{5}), Value(0.0), Value("a")}), schema)
+                   .HasValue());
+
+  // NOT(__between(int_col, 1, 10)) simplifies through De Morgan + R_NotCmp.
+  const Expression not_int_between =
+      UnaryExpressionExp(normal, UnaryOperation::kNot);
+  const Expression not_int_rw =
+      rw.Rewrite(not_int_between, RewriteContext::kPredicate);
+  ASSERT_EQ(not_int_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(not_int_rw->AsBinaryExpression().Op(), BinaryOperation::kOr);
+  ASSERT_EQ(not_int_rw->AsBinaryExpression().Left()->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(not_int_rw->AsBinaryExpression().Left()->AsBinaryExpression().Op(),
+            BinaryOperation::kLessThan);
+  ASSERT_EQ(not_int_rw->AsBinaryExpression().Right()->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(not_int_rw->AsBinaryExpression().Right()->AsBinaryExpression().Op(),
+            BinaryOperation::kGreaterThan);
+  for (const Value& v :
+       {Value(int64_t{0}), Value(int64_t{1}), Value(int64_t{5}),
+        Value(int64_t{10}), Value(int64_t{11}), Value()}) {
+    expect_same_eval(not_int_between, not_int_rw,
+                     Row({v, Value(0.0), Value("a")}));
+  }
+
+  // Volatile, throwing, subquery, and ParameterSlot probes are NOT duplicated.
+  const Expression volatile_probe =
+      between(FunctionCallExp("rand", {}), lit(Value(0.0)), lit(Value(1.0)));
+  const Expression error_probe =
+      between(FunctionCallExp("error", {lit(Value("boom"))}),
+              lit(Value(int64_t{1})), lit(Value(int64_t{2})));
+  const Expression throwing_probe =
+      between(div_zero, lit(Value(int64_t{1})), lit(Value(int64_t{2})));
+  const Expression subq_probe =
+      between(QueryExpressionExp(std::shared_ptr<SelectStatement>(), nullptr,
+                                 false, false),
+              lit(Value(int64_t{1})), lit(Value(int64_t{2})));
+  const Expression param_probe =
+      between(std::make_shared<ParameterSlot>(0, Value(int64_t{5})),
+              lit(Value(int64_t{1})), lit(Value(int64_t{10})));
+  for (const Expression& e :
+       {volatile_probe, error_probe, throwing_probe, subq_probe, param_probe}) {
+    const Expression out = rw.Rewrite(e, RewriteContext::kPredicate);
+    ASSERT_EQ(out->Type(), TypeTag::kFunctionCallExp) << out->ToString();
+    EXPECT_EQ(out->AsFunctionCallExpression().FuncName(), "__between");
+  }
+
+  // Collation safety: implicit und:ci vs untagged literal expands; implicit
+  // und:ci vs explicit COLLATE('binary') fails closed to match __between.
+  const Expression ci_untagged =
+      between(col("s_ci"), lit(Value("a")), lit(Value("z")));
+  const Expression ci_untagged_rw =
+      rw.Rewrite(ci_untagged, RewriteContext::kValue);
+  ASSERT_EQ(ci_untagged_rw->Type(), TypeTag::kBinaryExp);
+  expect_same_eval(ci_untagged, ci_untagged_rw,
+                   Row({Value(int64_t{1}), Value(0.0), Value("M")}));
+
+  const Expression explicit_bin =
+      FunctionCallExp("collate", {lit(Value("a")), lit(Value("binary"))});
+  const Expression ci_conflict =
+      between(col("s_ci"), explicit_bin, lit(Value("z")));
+  const Expression ci_conflict_rw =
+      rw.Rewrite(ci_conflict, RewriteContext::kValue);
+  ASSERT_EQ(ci_conflict_rw->Type(), TypeTag::kFunctionCallExp);
+  EXPECT_EQ(ci_conflict_rw->AsFunctionCallExpression().FuncName(), "__between");
+  const Expression untyped_conflict_rw =
+      untyped.Rewrite(ci_conflict, RewriteContext::kValue);
+  ASSERT_EQ(untyped_conflict_rw->Type(), TypeTag::kFunctionCallExp);
+  EXPECT_EQ(untyped_conflict_rw->AsFunctionCallExpression().FuncName(),
+            "__between");
 }
 
 }  // namespace tinylamb

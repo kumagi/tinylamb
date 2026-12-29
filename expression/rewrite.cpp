@@ -2529,6 +2529,34 @@ E R_FoldFn(const E& e) {
   });
   return ok ? R_FoldClosed(e) : E{};
 }
+E R_ExpandBetween(const E& e) {
+  const auto& fn = AsFn(e);
+  if (fn.FuncId() != ScalarFunctionId::kInternalBetween ||
+      fn.Args().size() != 3) {
+    return {};
+  }
+  const E& x = fn.Args()[0];
+  const E& lo = fn.Args()[1];
+  const E& hi = fn.Args()[2];
+  if (!x || !lo || !hi || !SafeDup(x) || HasParam(x)) {
+    return {};
+  }
+  const Schema* s = ActS();
+  // BinaryExpression resolves implicit-vs-explicit collation conflicts via
+  // ResolveComparisonOperandCollations, whereas __between does not; fail
+  // closed when expansion could change collation-override behavior.
+  if (s != nullptr) {
+    if (EncodeBinaryCollationOverride(x.get(), lo.get(), *s) != 0 ||
+        EncodeBinaryCollationOverride(x.get(), hi.get(), *s) != 0) {
+      return {};
+    }
+  } else if (HasExplicitCollation(x.get()) || HasExplicitCollation(lo.get()) ||
+             HasExplicitCollation(hi.get())) {
+    return {};
+  }
+  return Bin(Bin(x, BO::kGreaterThanEquals, lo), BO::kAnd,
+             Bin(x, BO::kLessThanEquals, hi));
+}
 E R_SimpIn(const E& e) {
   const auto& in = AsIn(e);
   VE items;
@@ -7966,6 +7994,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
        [](const E& e) { return AllKids(e, IsConst) ? R_FoldClosed(e) : E{}; });
     a1("fold_in", in0(), R_FoldIn);
     a1("fold_function", fn(), R_FoldFn);
+    a1("expand_between", fn(), R_ExpandBetween);
     a1("simplify_in_list", in0(), R_SimpIn);
     add("canonicalize_comparison",
         bops_lr({BO::kEquals, BO::kNotEquals, BO::kLessThan,
