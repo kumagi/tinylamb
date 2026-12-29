@@ -1426,9 +1426,53 @@ struct OocHashJoinContext {
   std::optional<TileView> build_tile;
   std::optional<ooc::TupleDataCollection> build_tuples;
   std::vector<const uint8_t*> build_tuple_ptrs;
-  std::vector<uint32_t> tuple_ht_heads;
-  std::vector<uint32_t> tuple_ht_next;
-  std::vector<uint16_t> tuple_ht_salt;
+  // K18a `ColocatedSaltedBlockTable` over `build_tuples`: tagged directory
+  // plus a 64 B-aligned inline-key record slab indexed by build row (layout
+  // in `JitHtProbeStage::TupleTable`). Both buffers are charged to
+  // `resident_grant_cache` (`charged_bytes`); a denied reservation keeps the
+  // tuple index unbuilt so the build falls back to the row/Grace paths.
+  struct TupleHashTable {
+    struct alignas(64) Line {
+      unsigned char bytes[64];
+    };
+    using Jit = JitHtProbeStage;
+    std::unique_ptr<uint64_t[]> dir;
+    std::unique_ptr<Line[]> slab;
+    size_t buckets{0};
+    size_t rows{0};
+    uint32_t stride{0};
+    uint32_t key_words{0};
+    size_t charged_bytes{0};
+    [[nodiscard]] static size_t Bytes(size_t buckets, size_t rows,
+                                      uint32_t stride) noexcept {
+      return buckets * sizeof(uint64_t) +
+             ((rows * stride + sizeof(Line) - 1) / sizeof(Line)) * sizeof(Line);
+    }
+    [[nodiscard]] bool Empty() const noexcept { return dir == nullptr; }
+    [[nodiscard]] size_t Mask() const noexcept { return buckets - 1; }
+    [[nodiscard]] uint8_t* Rec(uint32_t rid) const noexcept {
+      return reinterpret_cast<uint8_t*>(slab.get()) +
+             static_cast<size_t>(rid) * stride;
+    }
+    // Salt-filtered chain head for hash `h` (`kTupleNil` on a tag miss).
+    [[nodiscard]] uint32_t Head(uint64_t h) const noexcept {
+      return Jit::TupleDirHead(dir[HashSpec::Bucket(h, Mask())],
+                               HashSpec::Salt16(h));
+    }
+    [[nodiscard]] uint32_t RawHead(size_t bucket) const noexcept {
+      return static_cast<uint32_t>(dir[bucket]);
+    }
+    [[nodiscard]] uint32_t Next(uint32_t rid) const noexcept {
+      return Jit::TupleRecNext(Rec(rid));
+    }
+    [[nodiscard]] uint16_t Salt(uint32_t rid) const noexcept {
+      return Jit::TupleRecSalt(Rec(rid));
+    }
+    [[nodiscard]] Jit::TupleTable View() const noexcept {
+      return {dir.get(), Rec(0), Mask(), stride, key_words};
+    }
+  };
+  TupleHashTable tuple_table;
   std::vector<size_t> tuple_build_keys;
   std::vector<size_t> tuple_probe_keys;
   bool tuple_index_ready{false};

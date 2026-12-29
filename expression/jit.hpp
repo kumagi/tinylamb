@@ -2,8 +2,10 @@
 #ifndef TINYLAMB_EXPRESSION_JIT_HPP
 #define TINYLAMB_EXPRESSION_JIT_HPP
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
@@ -532,16 +534,81 @@ class JitHtProbeStage {
     kNullAwareAnti = 3,
     kProbeOuter = 4,
   };
+  // `code_bytes == 8` keys compare against inline record key `k` (the key's
+  // ordinal); dictionary keys compare remapped codes with `build_codes[rid]`.
   struct CompositeKeyCol {
     uint8_t code_bytes{8};
     const void* data{nullptr};
     const uint64_t* null_bm{nullptr};
     const uint32_t* remap{nullptr};
     uint32_t dict_size{0};
-    uint32_t build_offset{0};
     const uint64_t* dict_hashes{nullptr};
     const uint32_t* build_codes{nullptr};
   };
+
+  // K18a `ColocatedSaltedBlockTable` for composite-key tuple joins: a tagged
+  // 64-bit directory plus one 64 B-aligned record slab indexed by build row.
+  //  - `dir[bucket]` = `(salt16 << 48) | (mixed << 32) | head_rid`, where
+  //    `head_rid == kTupleNil` marks an empty bucket (`kTupleDirEmpty`). When
+  //    `mixed == 0`, every record on the chain carries `salt16`, so a salt
+  //    mismatch is a miss without touching the slab.
+  //  - record `rid` at `slab + rid * stride`: `[u32 next | u16 salt | u16 0 |
+  //    u64 key[0 .. key_words)]`. Raw 8 B INT64/DATE/TIME keys are inline, so
+  //    the compiled probes compare keys without dereferencing the build tuple;
+  //    other key types store 0 and compare through the tuple row.
+  // A probe over `num_keys` keys requires `key_words == num_keys` and
+  // `stride == TupleRecordStride(num_keys)`.
+  struct TupleTable {
+    const uint64_t* dir{nullptr};
+    const uint8_t* slab{nullptr};
+    uint64_t mask{0};
+    uint64_t stride{0};
+    uint64_t key_words{0};
+  };
+  static constexpr uint32_t kTupleNil = UINT32_MAX;
+  static constexpr uint64_t kTupleDirEmpty = kTupleNil;
+  static constexpr uint64_t kTupleDirMixed = uint64_t{1} << 32;
+  static constexpr unsigned kTupleDirTagShift = 48;
+  static constexpr uint32_t kTupleRecNextOff = 0;
+  static constexpr uint32_t kTupleRecSaltOff = 4;
+  static constexpr uint32_t kTupleRecKeyOff = 8;
+  // Power-of-two records up to one cache line, then whole cache lines.
+  [[nodiscard]] static constexpr uint32_t TupleRecordStride(
+      uint32_t key_words) noexcept {
+    const uint32_t raw = kTupleRecKeyOff + 8U * key_words;
+    return raw <= 64U ? std::bit_ceil(raw) : (raw + 63U) & ~63U;
+  }
+  // Chain head of `entry` for a probe with `salt`, or `kTupleNil`.
+  [[nodiscard]] static constexpr uint32_t TupleDirHead(uint64_t entry,
+                                                       uint16_t salt) noexcept {
+    const bool pass = (entry & kTupleDirMixed) != 0 ||
+                      static_cast<uint16_t>(entry >> kTupleDirTagShift) == salt;
+    return pass ? static_cast<uint32_t>(entry) : kTupleNil;
+  }
+  // Pushes record `rid` (already stamped with `salt`) onto `*slot`.
+  static void TupleDirLink(uint64_t* slot, uint8_t* rec, uint16_t salt,
+                           uint32_t rid) noexcept {
+    const uint64_t entry = *slot;
+    const auto head = static_cast<uint32_t>(entry);
+    std::memcpy(rec + kTupleRecNextOff, &head, sizeof(head));
+    uint64_t tag = salt;
+    uint64_t mixed = 0;
+    if (head != kTupleNil) {
+      tag = entry >> kTupleDirTagShift;
+      mixed = (entry & kTupleDirMixed) | (tag != salt ? kTupleDirMixed : 0U);
+    }
+    *slot = (tag << kTupleDirTagShift) | mixed | rid;
+  }
+  [[nodiscard]] static uint32_t TupleRecNext(const uint8_t* rec) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, rec + kTupleRecNextOff, sizeof(v));
+    return v;
+  }
+  [[nodiscard]] static uint16_t TupleRecSalt(const uint8_t* rec) noexcept {
+    uint16_t v = 0;
+    std::memcpy(&v, rec + kTupleRecSaltOff, sizeof(v));
+    return v;
+  }
   static constexpr size_t kPrefetchMinMask = 4095;  // 64 KiB of slots
   static constexpr size_t kPrefetchRows = 16;
 
@@ -632,31 +699,28 @@ class JitHtProbeStage {
       const uint64_t* key_nulls, const uint32_t* key_row_map,
       const uint16_t* active_in, size_t count, bool invert_anti,
       uint16_t* out_surv_pos, uint32_t* out_build_row) const noexcept;
-  // P2-1 composite-key probes over salted open-chaining tuple tables
-  // (`tuple_ht_heads`/`next`/`salt`/`build_tuple_ptrs`):
+  // P2-1/K18a composite-key probes over a `TupleTable`. Each emits the first
+  // match per probe row and records 1:N continuations as
+  // `(out_cont_probe, out_cont_next)` (next record of the matched chain):
   //  - `ProbeTupleU128`: 2-column 64-bit integer/date/time (`u128` packed)
   //  - `ProbeTupleMultiInt64`: 1..kMaxCompositeKeys integer/date/time columns
   //  - `ProbeTupleComposite`: mixed 8B integer + 1/2/4B dict-code columns
-  //    (returns `SIZE_MAX` on an out-of-range dict code).
+  // All return `SIZE_MAX` on a malformed table (`stride` mismatch) or an
+  // out-of-range dict code.
   [[nodiscard]] size_t ProbeTupleU128(
-      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
-      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
-      uint32_t off0, uint32_t off1, const int64_t* col0, const uint64_t* null0,
-      const int64_t* col1, const uint64_t* null1, const uint32_t* sel,
-      size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
-      uint32_t* out_cont_probe, uint32_t* out_cont_next,
+      CompositeMode mode, const TupleTable& table, const int64_t* col0,
+      const uint64_t* null0, const int64_t* col1, const uint64_t* null1,
+      const uint32_t* sel, size_t begin, size_t count, uint32_t* out_probe,
+      uint32_t* out_build, uint32_t* out_cont_probe, uint32_t* out_cont_next,
       size_t* out_cont_count) const noexcept;
   [[nodiscard]] size_t ProbeTupleMultiInt64(
-      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
-      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
-      uint32_t num_keys, const uint32_t* build_offsets,
+      CompositeMode mode, const TupleTable& table, uint32_t num_keys,
       const int64_t* const* cols, const uint64_t* const* nulls,
       const uint32_t* sel, size_t begin, size_t count, uint32_t* out_probe,
       uint32_t* out_build, uint32_t* out_cont_probe, uint32_t* out_cont_next,
       size_t* out_cont_count) const noexcept;
   [[nodiscard]] size_t ProbeTupleComposite(
-      CompositeMode mode, const uint32_t* heads, const uint32_t* next,
-      const uint16_t* salt, const uint8_t* const* build_ptrs, size_t mask,
+      CompositeMode mode, const TupleTable& table,
       const CompositeKeyCol* key_cols, uint32_t num_keys, const uint32_t* sel,
       size_t begin, size_t count, uint32_t* out_probe, uint32_t* out_build,
       uint32_t* out_cont_probe, uint32_t* out_cont_next,

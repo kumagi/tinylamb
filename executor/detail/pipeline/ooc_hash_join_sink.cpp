@@ -2020,11 +2020,19 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
   return Status::kSuccess;
 }
 
-constexpr uint32_t kTupleNil = std::numeric_limits<uint32_t>::max();
+constexpr uint32_t kTupleNil = JitHtProbeStage::kTupleNil;
+using TupleHashTable = OocHashJoinContext::TupleHashTable;
 
+// K18a: builds the colocated salted block table (`jc.tuple_table`) over the
+// tuple collection. `prepaid_index_bytes` is the index reservation the caller
+// already holds for this build (Finalize's `BuildIndexBytes` when the table
+// replaces the row index); only the excess is reserved here. A denied
+// reservation or a failed table allocation keeps the collection without an
+// index so the caller takes the row path.
 Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
                                          ooc::TupleDataCollection collection,
-                                         size_t parallel_dop = 1) {
+                                         size_t parallel_dop = 1,
+                                         size_t prepaid_index_bytes = 0) {
   const Spec& spec = jc.spec;
   const auto& bcols = BuildCols(spec);
   const auto& pcols = ProbeCols(spec);
@@ -2039,19 +2047,80 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
     std::vector<const uint8_t*> ptrs;
     collection.BuildRowIndex(&ptrs);
 
-    // Build 16-bit salted open-chaining hash table over TupleDataCollection.
+    // Tagged directory over bit_ceil(2 * rows) buckets plus one inline-key
+    // record per build row (raw 8 B INT64/DATE/TIME keys; others stay 0).
     size_t nbuckets = 16;
     while (nbuckets < bn * 2) {
       nbuckets <<= 1;
     }
     const size_t mask = nbuckets - 1;
-    std::vector<uint32_t> heads(nbuckets, kTupleNil);
-    std::vector<uint32_t> next(bn, kTupleNil);
-    std::vector<uint16_t> salt(bn, 0);
     std::vector<size_t> bkey_cols(bcols.begin(), bcols.end());
     std::vector<size_t> pkey_cols(pcols.begin(), pcols.end());
     std::vector<size_t> key_ordinals(bkey_cols.size());
     std::iota(key_ordinals.begin(), key_ordinals.end(), size_t{0});
+    const auto& tlayout = collection.Layout();
+    const uint32_t key_words =
+        bkey_cols.size() <= JitHtProbeStage::kMaxCompositeKeys
+            ? static_cast<uint32_t>(bkey_cols.size())
+            : 0U;
+    std::array<size_t, JitHtProbeStage::kMaxCompositeKeys> inline_off{};
+    std::array<bool, JitHtProbeStage::kMaxCompositeKeys> inline_key{};
+    for (uint32_t k = 0; k < key_words; ++k) {
+      const ValueType t = tlayout.TypeAt(bkey_cols[k]);
+      inline_key[k] = t == ValueType::kInt64 || t == ValueType::kDate ||
+                      t == ValueType::kTime;
+      inline_off[k] = tlayout.OffsetAt(bkey_cols[k]);
+    }
+    const uint32_t stride = JitHtProbeStage::TupleRecordStride(key_words);
+    const size_t table_bytes = TupleHashTable::Bytes(nbuckets, bn, stride);
+    const size_t charge = table_bytes > prepaid_index_bytes
+                              ? table_bytes - prepaid_index_bytes
+                              : 0U;
+    BatchCache* const grant = jc.resident_grant_cache.get();
+    if (grant != nullptr && charge > 0U && !grant->Reserve(charge)) {
+      jc.build_tuples.emplace(std::move(collection));
+      return Status::kSuccess;
+    }
+    ScopeExit unreserve([&]() {
+      if (grant != nullptr && charge > 0U) grant->Release(charge);
+    });
+    TupleHashTable table;
+    const size_t lines = (bn * stride + sizeof(TupleHashTable::Line) - 1) /
+                         sizeof(TupleHashTable::Line);
+    const Status alloc_st = RunAllocSafe([&]() {
+      table.dir = std::make_unique_for_overwrite<uint64_t[]>(nbuckets);
+      table.slab =
+          std::make_unique_for_overwrite<TupleHashTable::Line[]>(lines);
+    });
+    if (!alloc_st.ok()) {
+      jc.build_tuples.emplace(std::move(collection));
+      return Status::kSuccess;
+    }
+    table.buckets = nbuckets;
+    table.rows = bn;
+    table.stride = stride;
+    table.key_words = key_words;
+    std::fill_n(table.dir.get(), nbuckets, JitHtProbeStage::kTupleDirEmpty);
+    // Writes every field of record `rid` (padding included); NULL-key rows
+    // are never linked and keep zero keys.
+    auto stamp = [&](uint32_t rid, uint16_t salt, bool null_key) noexcept {
+      uint8_t* rec = table.Rec(rid);
+      std::memset(rec, 0, stride);
+      std::memcpy(rec + JitHtProbeStage::kTupleRecNextOff, &kTupleNil,
+                  sizeof(kTupleNil));
+      std::memcpy(rec + JitHtProbeStage::kTupleRecSaltOff, &salt, sizeof(salt));
+      if (null_key) return;
+      for (uint32_t k = 0; k < key_words; ++k) {
+        if (inline_key[k]) {
+          std::memcpy(rec + JitHtProbeStage::kTupleRecKeyOff + 8U * k,
+                      ptrs[rid] + inline_off[k], sizeof(uint64_t));
+        }
+      }
+    };
+    auto link = [&](size_t bucket, uint32_t rid) noexcept {
+      JitHtProbeStage::TupleDirLink(&table.dir[bucket], table.Rec(rid),
+                                    table.Salt(rid), rid);
+    };
 
     const auto& bschema =
         spec.build_left ? spec.left_schema : spec.right_schema;
@@ -2079,15 +2148,26 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
     enum class ChainDup : uint8_t { kNone, kExact, kTooDeep };
     auto bucket_chain_dup = [&](uint32_t rid, uint32_t head) -> ChainDup {
       size_t depth = 0;
-      const uint16_t rsalt = salt[rid];
-      for (uint32_t cur = head; cur != kTupleNil; cur = next[cur]) {
+      const uint16_t rsalt = table.Salt(rid);
+      for (uint32_t cur = head; cur != kTupleNil; cur = table.Next(cur)) {
         if (++depth > 16) return ChainDup::kTooDeep;
-        if (salt[cur] == rsalt && collection.Layout().IdenticalKeys(
-                                      ptrs[rid], ptrs[cur], bkey_cols)) {
+        if (table.Salt(cur) == rsalt && collection.Layout().IdenticalKeys(
+                                            ptrs[rid], ptrs[cur], bkey_cols)) {
           return ChainDup::kExact;
         }
       }
       return ChainDup::kNone;
+    };
+    auto publish = [&](bool unique) {
+      jc.build_tuples.emplace(std::move(collection));
+      jc.build_tuple_ptrs = std::move(ptrs);
+      table.charged_bytes = grant != nullptr ? charge : 0U;
+      jc.tuple_table = std::move(table);
+      unreserve.Release();
+      jc.tuple_build_keys = std::move(bkey_cols);
+      jc.tuple_probe_keys = std::move(pkey_cols);
+      jc.tuple_keys_unique = unique;
+      jc.tuple_index_ready = true;
     };
     const size_t nblocks = collection.BlockCount();
     const size_t workers = (bn >= 8192 && parallel_dop > 1 && nblocks > 1)
@@ -2099,7 +2179,7 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
         block_bases[b] = block_bases[b - 1] + collection.RowsInBlock(b - 1);
       }
       // Partition buckets into `nparts` disjoint power-of-two ranges so each
-      // partition's open-chaining heads[] are written without locks.
+      // partition's directory slots are written without locks.
       size_t nparts = 1;
       while (nparts * 2 <= workers * 2 && nparts * 2 <= nbuckets) {
         nparts <<= 1;
@@ -2159,13 +2239,14 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
             ooc::HashTupleKeys(blk, key_ordinals, hashes.data(),
                                has_null.data());
             for (size_t i = 0; i < cnt; ++i) {
+              const uint32_t rid = static_cast<uint32_t>(row_base + i);
               if (has_null[i] != 0) {
+                stamp(rid, 0, /*null_key=*/true);
                 local_null = true;
                 continue;
               }
-              const uint32_t rid = static_cast<uint32_t>(row_base + i);
               const uint64_t h = hashes[i];
-              salt[rid] = HashSpec::Salt16(h);
+              stamp(rid, HashSpec::Salt16(h), /*null_key=*/false);
               const uint32_t bucket =
                   static_cast<uint32_t>(HashSpec::Bucket(h, mask));
               local_parts[bucket >> part_shift].push_back({bucket, rid});
@@ -2200,10 +2281,11 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
                 record_err(cst);
                 return;
               }
+              const uint32_t head = table.RawHead(e.bucket);
               if ((dedup_existence ||
                    unique_flag.load(std::memory_order_relaxed)) &&
-                  heads[e.bucket] != kTupleNil) {
-                const ChainDup dup = bucket_chain_dup(e.rid, heads[e.bucket]);
+                  head != kTupleNil) {
+                const ChainDup dup = bucket_chain_dup(e.rid, head);
                 if (dup == ChainDup::kExact && dedup_existence) {
                   ++local_dropped;
                   continue;
@@ -2212,8 +2294,7 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
                   unique_flag.store(false, std::memory_order_relaxed);
                 }
               }
-              next[e.rid] = heads[e.bucket];
-              heads[e.bucket] = e.rid;
+              link(e.bucket, e.rid);
             }
           }
           if (local_dropped > 0U) {
@@ -2233,20 +2314,11 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
                                                     std::memory_order_relaxed);
             }
           }
-          jc.build_tuples.emplace(std::move(collection));
-          jc.build_tuple_ptrs = std::move(ptrs);
-          jc.tuple_ht_heads = std::move(heads);
-          jc.tuple_ht_next = std::move(next);
-          jc.tuple_ht_salt = std::move(salt);
-          jc.tuple_build_keys = std::move(bkey_cols);
-          jc.tuple_probe_keys = std::move(pkey_cols);
-          jc.tuple_keys_unique = unique_flag.load(std::memory_order_relaxed);
-          jc.tuple_index_ready = true;
+          publish(unique_flag.load(std::memory_order_relaxed));
           return Status::kSuccess;
         }
       }
-      heads.assign(nbuckets, kTupleNil);
-      next.assign(bn, kTupleNil);
+      std::fill_n(table.dir.get(), nbuckets, JitHtProbeStage::kTupleDirEmpty);
     }
 
     std::vector<uint64_t> hashes;
@@ -2273,16 +2345,18 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
       ooc::HashTupleKeys(blk, key_ordinals, hashes.data(), has_null.data());
       uint64_t local_dropped = 0;
       for (size_t i = 0; i < cnt; ++i) {
+        const uint32_t rid = static_cast<uint32_t>(row_base + i);
         if (has_null[i] != 0) {
+          stamp(rid, 0, /*null_key=*/true);
           jc.build_has_null_key = true;
           continue;
         }
-        const uint32_t rid = static_cast<uint32_t>(row_base + i);
         const uint64_t h = hashes[i];
-        salt[rid] = HashSpec::Salt16(h);
+        stamp(rid, HashSpec::Salt16(h), /*null_key=*/false);
         const size_t bucket = HashSpec::Bucket(h, mask);
-        if ((dedup_existence || check_unique) && heads[bucket] != kTupleNil) {
-          const ChainDup dup = bucket_chain_dup(rid, heads[bucket]);
+        const uint32_t head = table.RawHead(bucket);
+        if ((dedup_existence || check_unique) && head != kTupleNil) {
+          const ChainDup dup = bucket_chain_dup(rid, head);
           if (dup == ChainDup::kExact && dedup_existence) {
             ++local_dropped;
             continue;
@@ -2291,8 +2365,7 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
             check_unique = false;
           }
         }
-        next[rid] = heads[bucket];
-        heads[bucket] = rid;
+        link(bucket, rid);
       }
       if (ctx != nullptr && local_dropped > 0U) {
         ctx->r14_dedup_dropped_rows.fetch_add(local_dropped,
@@ -2306,15 +2379,7 @@ Status BuildTupleJoinIndexFromCollection(Ctx* ctx, OocHashJoinContext& jc,
             .count());
     OocQueryScope::RecordSerialWorkNs(elapsed_ns);
 
-    jc.build_tuples.emplace(std::move(collection));
-    jc.build_tuple_ptrs = std::move(ptrs);
-    jc.tuple_ht_heads = std::move(heads);
-    jc.tuple_ht_next = std::move(next);
-    jc.tuple_ht_salt = std::move(salt);
-    jc.tuple_build_keys = std::move(bkey_cols);
-    jc.tuple_probe_keys = std::move(pkey_cols);
-    jc.tuple_keys_unique = check_unique;
-    jc.tuple_index_ready = true;
+    publish(check_unique);
     return Status::kSuccess;
   });
 }
@@ -2609,7 +2674,7 @@ Status ProbeTupleBatch(
   const bool encode = weights && layout && jc.key_mode != KeyMode::kInt64 &&
                       !jc.match_counts.empty() && cap <= weights->values.size();
   const auto& bl = jc.build_tuples->Layout();
-  const size_t mask = jc.tuple_ht_heads.size() - 1;
+  const auto& tt = jc.tuple_table;
   const JoinKind kind = jc.spec.kind;
   const bool is_semi = (kind == JoinKind::kSemi && !jc.spec.build_left);
   const bool is_anti =
@@ -2651,7 +2716,8 @@ Status ProbeTupleBatch(
       kind != JoinKind::kMark &&
       !(kind == JoinKind::kNullAwareAnti && jc.build_has_null_key) &&
       num_keys >= 1 && num_keys <= JitHtProbeStage::kMaxCompositeKeys &&
-      num_keys == jc.tuple_build_keys.size() && !jc.tuple_ht_heads.empty();
+      num_keys == jc.tuple_build_keys.size() && !tt.Empty() &&
+      tt.key_words == num_keys;
   auto is_tuple_int64 = [](ValueType vt) noexcept {
     return vt == ValueType::kInt64 || vt == ValueType::kDate ||
            vt == ValueType::kTime;
@@ -2748,9 +2814,7 @@ Status ProbeTupleBatch(
       }
       if (remap_ok) {
         bool zero_copy = true;
-        std::array<uint32_t, JitHtProbeStage::kMaxCompositeKeys> boffs{};
         for (size_t k = 0; k < num_keys; ++k) {
-          boffs[k] = static_cast<uint32_t>(bl.OffsetAt(jc.tuple_build_keys[k]));
           const TileColumnView& pc = probe_chunk.Col(jc.tuple_probe_keys[k]);
           if (use_comp_dict && jc.composite_dict_index->cols[k].is_dict) {
             continue;
@@ -2782,9 +2846,7 @@ Status ProbeTupleBatch(
         std::array<uint32_t, kCompWin> cp;
         std::array<uint32_t, kCompWin> cn;
         const uint32_t* probe_sel = probe_chunk.SelectionData();
-        const uint32_t* heads_p = jc.tuple_ht_heads.data();
-        const uint32_t* next_p = jc.tuple_ht_next.data();
-        const uint16_t* salt_p = jc.tuple_ht_salt.data();
+        const JitHtProbeStage::TupleTable tview = tt.View();
         const uint8_t* const* bptrs_p = jc.build_tuple_ptrs.data();
         const bool is_pair = !is_semi && !is_anti;
         if (zero_copy) {
@@ -2797,14 +2859,13 @@ Status ProbeTupleBatch(
                               pc.HasNulls() ? pc.null_bm : nullptr,
                               remaps[k].data(),
                               pc.meta.dict.dict_size,
-                              0,
                               dc.entry_hashes.data(),
                               dc.build_codes.data()};
             } else {
               int_ptrs[k] = pc.As<int64_t>();
               null_ptrs[k] = pc.HasNulls() ? pc.null_bm : nullptr;
               comp_cols[k] = {8, int_ptrs[k], null_ptrs[k], nullptr,
-                              0, boffs[k],    nullptr,      nullptr};
+                              0, nullptr,     nullptr};
             }
           }
         }
@@ -2887,14 +2948,13 @@ Status ProbeTupleBatch(
                                 nbm,
                                 remaps[k].data(),
                                 pc.meta.dict.dict_size,
-                                0,
                                 dc.entry_hashes.data(),
                                 dc.build_codes.data()};
               } else {
                 int_ptrs[k] = dec_vals[k].data();
                 null_ptrs[k] = nbm;
-                comp_cols[k] = {8, int_ptrs[k], nbm,     nullptr,
-                                0, boffs[k],    nullptr, nullptr};
+                comp_cols[k] = {8, int_ptrs[k], nbm,    nullptr,
+                                0, nullptr,     nullptr};
               }
             }
           }
@@ -2909,21 +2969,19 @@ Status ProbeTupleBatch(
           size_t fh_n = 0;
           if (kernel == JitHtProbeStage::Kernel::kTupleU128) {
             fh_n = ht_jit->ProbeTupleU128(
-                cmode, heads_p, next_p, salt_p, bptrs_p, mask, boffs[0],
-                boffs[1], int_ptrs[0], null_ptrs[0], int_ptrs[1], null_ptrs[1],
-                call_sel, call_begin, win, fh_p.data(), out_b, out_cp, out_cn,
-                out_cc);
+                cmode, tview, int_ptrs[0], null_ptrs[0], int_ptrs[1],
+                null_ptrs[1], call_sel, call_begin, win, fh_p.data(), out_b,
+                out_cp, out_cn, out_cc);
           } else if (kernel == JitHtProbeStage::Kernel::kTupleMultiInt64) {
             fh_n = ht_jit->ProbeTupleMultiInt64(
-                cmode, heads_p, next_p, salt_p, bptrs_p, mask,
-                static_cast<uint32_t>(num_keys), boffs.data(), int_ptrs.data(),
+                cmode, tview, static_cast<uint32_t>(num_keys), int_ptrs.data(),
                 null_ptrs.data(), call_sel, call_begin, win, fh_p.data(), out_b,
                 out_cp, out_cn, out_cc);
           } else {
             fh_n = ht_jit->ProbeTupleComposite(
-                cmode, heads_p, next_p, salt_p, bptrs_p, mask, comp_cols.data(),
-                static_cast<uint32_t>(num_keys), call_sel, call_begin, win,
-                fh_p.data(), out_b, out_cp, out_cn, out_cc);
+                cmode, tview, comp_cols.data(), static_cast<uint32_t>(num_keys),
+                call_sel, call_begin, win, fh_p.data(), out_b, out_cp, out_cn,
+                out_cc);
           }
           if (fh_n == SIZE_MAX) return Status::kCorrupt;
           ++stats.jit_probe_batches;
@@ -2960,7 +3018,7 @@ Status ProbeTupleBatch(
               uint32_t ce = cn[ci++];
               const uint16_t ws = HashSpec::Salt16(hash_row(pr));
               while (ce != kTupleNil && psel->size() < cap) {
-                if (salt_p[ce] == ws &&
+                if (tt.Salt(ce) == ws &&
                     ooc::TupleRowKeysEqual(bl, bptrs_p[ce], probe_chunk, pr,
                                            jc.tuple_build_keys,
                                            jc.tuple_probe_keys)) {
@@ -2970,7 +3028,7 @@ Status ProbeTupleBatch(
                   mark_matched(ce);
                   ++matched_count;
                 }
-                ce = next_p[ce];
+                ce = tt.Next(ce);
               }
               if (ce != kTupleNil) {
                 consumed = static_cast<size_t>(pr) - r;
@@ -3025,19 +3083,19 @@ Status ProbeTupleBatch(
     const uint16_t salt = HashSpec::Salt16(h);
     const bool resumed = (cur_entry != kTupleNil);
     if (!resumed) {
-      cur_entry = jc.tuple_ht_heads[HashSpec::Bucket(h, mask)];
+      cur_entry = tt.Head(h);
     }
     if (is_semi || is_anti) {
       bool found = false;
       while (cur_entry != kTupleNil) {
-        if (jc.tuple_ht_salt[cur_entry] == salt &&
+        if (tt.Salt(cur_entry) == salt &&
             ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
                                    probe_chunk, static_cast<uint32_t>(r),
                                    jc.tuple_build_keys, jc.tuple_probe_keys)) {
           found = true;
           break;
         }
-        cur_entry = jc.tuple_ht_next[cur_entry];
+        cur_entry = tt.Next(cur_entry);
       }
       if ((is_semi && found) || (is_anti && !found)) {
         psel->push_back(static_cast<uint32_t>(r));
@@ -3050,7 +3108,7 @@ Status ProbeTupleBatch(
     // A hash bucket can contain unrelated keys, even with the same salt.
     // Only a proven identical bucket permits skipping its links.
     if (encode && cur_entry != kTupleNil && jc.match_counts[cur_entry]) {
-      if (jc.tuple_ht_salt[cur_entry] == salt &&
+      if (tt.Salt(cur_entry) == salt &&
           ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
                                  probe_chunk, static_cast<uint32_t>(r),
                                  jc.tuple_build_keys, jc.tuple_probe_keys)) {
@@ -3066,7 +3124,7 @@ Status ProbeTupleBatch(
     // Inner / probe-outer join: emit all matching build tuples up to `cap`.
     bool matched = resumed;
     while (cur_entry != kTupleNil && psel->size() < cap) {
-      if (jc.tuple_ht_salt[cur_entry] == salt &&
+      if (tt.Salt(cur_entry) == salt &&
           ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
                                  probe_chunk, static_cast<uint32_t>(r),
                                  jc.tuple_build_keys, jc.tuple_probe_keys)) {
@@ -3088,7 +3146,7 @@ Status ProbeTupleBatch(
         ++matched_count;
         matched = true;
       }
-      cur_entry = jc.tuple_ht_next[cur_entry];
+      cur_entry = tt.Next(cur_entry);
     }
     if (cur_entry == kTupleNil) {
       if (is_probe_outer && !matched) {
@@ -10342,9 +10400,8 @@ void OocHashJoinContext::ReleaseResidentMemory() noexcept {
   build_tile.reset();
   tuple_index_ready = false;
   FreeContainer(build_tuple_ptrs);
-  FreeContainer(tuple_ht_heads);
-  FreeContainer(tuple_ht_next);
-  FreeContainer(tuple_ht_salt);
+  // `resident_grant_cache.reset()` below returns `tuple_table.charged_bytes`.
+  tuple_table = {};
   FreeContainer(tuple_build_keys);
   FreeContainer(tuple_probe_keys);
   build_tuples.reset();
@@ -12990,8 +13047,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     const size_t tuple_dop = (ctx != nullptr && ctx->permitted_dop > 1)
                                  ? ParallelWorkerCount(ctx->permitted_dop)
                                  : 1;
+    // Finalize already holds `BuildIndexBytes` for the index this table
+    // replaces (the reservation above succeeded or the build spilled).
+    const size_t prepaid = jc.resident_grant_cache != nullptr
+                               ? PipelineJoinHashIndex::EstimateFixedBytes(
+                                     merged.RowCount(), KeyMode::kBytes)
+                               : 0U;
     RETURN_IF_FAIL(BuildTupleJoinIndexFromCollection(ctx, jc, std::move(merged),
-                                                     tuple_dop));
+                                                     tuple_dop, prepaid));
     if (jc.tuple_index_ready) {
       jc.finalized = true;
       RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
@@ -15964,8 +16027,10 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PrepareMultiplicity(
     }
   } else {
     RETURN_IF_FAIL(seal(
-        std::span(jc.tuple_ht_heads), kTupleNil,
-        [&](uint32_t i) { return jc.tuple_ht_next[i]; },
+        std::span(jc.tuple_table.dir.get(), jc.tuple_table.buckets) |
+            std::views::transform(
+                [](uint64_t e) { return static_cast<uint32_t>(e); }),
+        kTupleNil, [&](uint32_t i) { return jc.tuple_table.Next(i); },
         [&](uint32_t a, uint32_t b) {
           return jc.build_tuples->Layout().IdenticalKeys(jc.build_tuple_ptrs[a],
                                                          jc.build_tuple_ptrs[b],
@@ -17995,11 +18060,10 @@ bool OocAdaptiveHashProbeSource::TryBuildDhjChain(
     if (pcols.empty() || pcols.size() != bcols.size()) return false;
     const bool has_resident_tuple =
         jc.tuple_index_ready && jc.build_tuples.has_value() &&
-        !jc.build_tuple_ptrs.empty() && !jc.tuple_ht_heads.empty() &&
+        !jc.build_tuple_ptrs.empty() && !jc.tuple_table.Empty() &&
         !jc.tuple_build_keys.empty() &&
         jc.tuple_build_keys.size() == jc.tuple_probe_keys.size() &&
-        jc.build_tuple_ptrs.size() == jc.tuple_ht_next.size() &&
-        jc.build_tuple_ptrs.size() == jc.tuple_ht_salt.size() &&
+        jc.build_tuple_ptrs.size() == jc.tuple_table.rows &&
         !jc.probe_may_promote_ci;
     const bool has_resident_int64 =
         jc.key_mode == KeyMode::kInt64 &&
@@ -18250,11 +18314,10 @@ Status OocDhjLookupSource::Open(PipelineContext* ctx) {
   }
   state_->use_resident_tuple =
       !jc.spilled && jc.tuple_index_ready && jc.build_tuples.has_value() &&
-      !jc.build_tuple_ptrs.empty() && !jc.tuple_ht_heads.empty() &&
+      !jc.build_tuple_ptrs.empty() && !jc.tuple_table.Empty() &&
       !jc.tuple_build_keys.empty() &&
       jc.tuple_build_keys.size() == tpcols.size() &&
-      jc.build_tuple_ptrs.size() == jc.tuple_ht_next.size() &&
-      jc.build_tuple_ptrs.size() == jc.tuple_ht_salt.size() &&
+      jc.build_tuple_ptrs.size() == jc.tuple_table.rows &&
       !jc.probe_may_promote_ci;
   state_->use_resident_int64 =
       !state_->use_resident_tuple && !jc.spilled &&
@@ -18369,14 +18432,14 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
         ooc::HashTupleKeys(probe_tile, tpcols, hashes_.data(),
                            has_null_.data());
         const auto& bl = jc.build_tuples->Layout();
-        const size_t mask = jc.tuple_ht_heads.size() - 1;
+        const auto& tt = jc.tuple_table;
         for (size_t r = 0; r < n; ++r) {
           if (has_null_[r] != 0) continue;
           const uint64_t h = hashes_[r];
           const uint16_t salt = HashSpec::Salt16(h);
-          uint32_t entry = jc.tuple_ht_heads[HashSpec::Bucket(h, mask)];
+          uint32_t entry = tt.Head(h);
           while (entry != kTupleNil) {
-            if (jc.tuple_ht_salt[entry] == salt &&
+            if (tt.Salt(entry) == salt &&
                 ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[entry],
                                        probe_tile, static_cast<uint32_t>(r),
                                        jc.tuple_build_keys, tpcols)) {
@@ -18384,7 +18447,7 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
               refs_.push_back(static_cast<int64_t>(entry));
               break;
             }
-            entry = jc.tuple_ht_next[entry];
+            entry = tt.Next(entry);
           }
         }
       } else if (state_->use_resident_int64 &&
@@ -18819,8 +18882,7 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
             cur_entry_ = kNil;
             continue;
           }
-          if (ref < 0 ||
-              static_cast<uint64_t>(ref) >= jc.tuple_ht_salt.size() ||
+          if (ref < 0 || static_cast<uint64_t>(ref) >= jc.tuple_table.rows ||
               has_null_[cur_row_] != 0) {
             return StatusError(Sc::kCorrupt, "DHJExpand invalid tuple ref");
           }
@@ -18829,14 +18891,14 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
                                : static_cast<uint32_t>(cur_entry_);
           const uint16_t salt = HashSpec::Salt16(hashes_[cur_row_]);
           while (entry != kTupleNil && up_sel_.size() < cap) {
-            if (jc.tuple_ht_salt[entry] == salt &&
+            if (jc.tuple_table.Salt(entry) == salt &&
                 ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[entry], up_tile_,
                                        static_cast<uint32_t>(cur_row_),
                                        jc.tuple_build_keys, tpcols)) {
               up_sel_.push_back(static_cast<uint32_t>(cur_row_));
               build_ptrs_.push_back(jc.build_tuple_ptrs[entry]);
             }
-            entry = jc.tuple_ht_next[entry];
+            entry = jc.tuple_table.Next(entry);
           }
           if (entry == kTupleNil) {
             ++cur_row_;

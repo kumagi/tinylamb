@@ -8767,5 +8767,565 @@ TEST(PipelineP3bTest, OocSortSinkParallelEncodeAndTiebreakParity) {
   EXPECT_NE(ci_mem, bin_mem);
 }
 
+constexpr uint64_t K18aU64(int64_t v) noexcept {
+  return static_cast<uint64_t>(v);
+}
+constexpr bool K18aBit(const uint64_t* bm, size_t i) noexcept {
+  return ((bm[i / 64] >> (i % 64)) & 1U) != 0;
+}
+
+// K18a: a colocated tuple table built with the production link helper over
+// caller-chosen compare words (raw INT64 keys or remapped dict codes).
+struct K18aTable {
+  using Jit = JitHtProbeStage;
+  K18aTable(size_t buckets, uint32_t kw, size_t rows)
+      : mask(buckets - 1),
+        key_words(kw),
+        stride(Jit::TupleRecordStride(kw)),
+        dir(buckets, Jit::kTupleDirEmpty),
+        slab((rows * stride + 63) / 64 + 1),
+        words(rows),
+        linked(rows, false) {}
+  [[nodiscard]] uint8_t* Rec(uint32_t rid) const {
+    return const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(slab.data())) +
+           size_t{rid} * stride;
+  }
+  // `inline_words` are stored in the record; `cmp` are the words the probe
+  // compares (they differ only for dictionary keys).
+  void Insert(uint32_t rid, uint64_t h, std::vector<uint64_t> inline_words,
+              std::vector<uint64_t> cmp) {
+    uint8_t* rec = Rec(rid);
+    std::memset(rec, 0, stride);
+    const uint16_t salt = HashSpec::Salt16(h);
+    std::memcpy(rec + Jit::kTupleRecSaltOff, &salt, sizeof(salt));
+    for (uint32_t k = 0; k < key_words; ++k) {
+      std::memcpy(rec + Jit::kTupleRecKeyOff + 8U * k, &inline_words[k], 8);
+    }
+    Jit::TupleDirLink(&dir[HashSpec::Bucket(h, mask)], rec, salt, rid);
+    words[rid] = std::move(cmp);
+    linked[rid] = true;
+  }
+  [[nodiscard]] Jit::TupleTable View() const {
+    return {dir.data(), reinterpret_cast<const uint8_t*>(slab.data()), mask,
+            stride, key_words};
+  }
+  uint64_t mask;
+  uint32_t key_words;
+  uint32_t stride;
+  std::vector<uint64_t> dir;
+  std::vector<OocHashJoinContext::TupleHashTable::Line> slab;
+  std::vector<std::vector<uint64_t>> words;
+  std::vector<bool> linked;
+};
+
+struct K18aProbeOut {
+  size_t n{0};
+  std::vector<uint32_t> probe, build, cont_probe, cont_next;
+  size_t cont_n{0};
+  bool operator==(const K18aProbeOut&) const = default;
+};
+
+// Expands first hits + continuations into the full (probe, build) match set
+// and checks it against a brute-force scan; checks unmatched rows per mode.
+void ExpectK18aSemantics(
+    const K18aTable& t, JitHtProbeStage::CompositeMode m,
+    const K18aProbeOut& out, size_t begin, size_t count,
+    const std::vector<std::optional<std::vector<uint64_t>>>& probe_words,
+    const std::vector<uint64_t>& probe_hash, const uint32_t* sel) {
+  using M = JitHtProbeStage::CompositeMode;
+  using Jit = JitHtProbeStage;
+  const bool is_pair = m == M::kInner || m == M::kProbeOuter;
+  std::set<std::pair<uint32_t, uint32_t>> got;
+  std::set<uint32_t> kept;
+  for (size_t i = 0; i < out.n; ++i) {
+    kept.insert(out.probe[i]);
+    if (is_pair && out.build[i] != Jit::kTupleNil) {
+      got.emplace(out.probe[i], out.build[i]);
+    }
+  }
+  for (size_t i = 0; i < out.cont_n; ++i) {
+    const uint32_t r = out.cont_probe[i];
+    const uint32_t pr = sel != nullptr ? sel[r] : r;
+    for (uint32_t e = out.cont_next[i]; e != Jit::kTupleNil;
+         e = Jit::TupleRecNext(t.Rec(e))) {
+      if (Jit::TupleRecSalt(t.Rec(e)) == HashSpec::Salt16(probe_hash[pr]) &&
+          t.words[e] == *probe_words[pr]) {
+        got.emplace(r, e);
+      }
+    }
+  }
+  std::set<std::pair<uint32_t, uint32_t>> want;
+  std::set<uint32_t> want_kept;
+  for (size_t r = begin; r < begin + count; ++r) {
+    const uint32_t pr = sel != nullptr ? sel[r] : static_cast<uint32_t>(r);
+    const bool is_null = pr == kNullRowIndex || !probe_words[pr].has_value();
+    bool found = false;
+    if (!is_null) {
+      for (uint32_t e = 0; e < t.words.size(); ++e) {
+        if (t.linked[e] && t.words[e] == *probe_words[pr]) {
+          found = true;
+          if (is_pair) want.emplace(static_cast<uint32_t>(r), e);
+        }
+      }
+    }
+    const bool keep = is_null
+                          ? (m == M::kProbeOuter || m == M::kAnti)
+                          : (found ? (is_pair || m == M::kSemi)
+                                   : (m == M::kProbeOuter || m == M::kAnti ||
+                                      m == M::kNullAwareAnti));
+    if (keep) want_kept.insert(static_cast<uint32_t>(r));
+  }
+  EXPECT_EQ(got, want);
+  EXPECT_EQ(kept, want_kept);
+  EXPECT_EQ(kept.size(), out.n);
+}
+
+TEST(PipelineP3bTest, K18aColocatedTupleTableKernelsMatchTierC0AndBruteForce) {
+  using Jit = JitHtProbeStage;
+  using K = Jit::Kernel;
+  using M = Jit::CompositeMode;
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM unavailable";
+  for (const K k : {K::kTupleU128, K::kTupleMultiInt64, K::kTupleComposite}) {
+    (void)Jit::Acquire(k);
+  }
+  DrainBackgroundTasksForTest();
+  const auto ku = Jit::Lookup(K::kTupleU128);
+  const auto km = Jit::Lookup(K::kTupleMultiInt64);
+  const auto kc = Jit::Lookup(K::kTupleComposite);
+  ASSERT_TRUE(ku && km && kc);
+  constexpr size_t kBuild = 300;
+  constexpr size_t kProbe = 600;
+  const std::array<M, 5> modes{M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti,
+                               M::kProbeOuter};
+  auto h2 = [](int64_t a, int64_t b) {
+    return HashCombine64(HashInt64(a), HashInt64(b));
+  };
+  // Two distinct u128 keys with an identical salt and bucket (mask 3): the
+  // salt matches but the inline key compare must reject.
+  std::pair<int64_t, int64_t> salt_twin{-1, -1};
+  {
+    std::unordered_map<uint32_t, int64_t> seen;
+    for (int64_t k = 1000; salt_twin.first < 0; ++k) {
+      const uint64_t h = h2(k, 5);
+      const uint32_t key =
+          (uint32_t{HashSpec::Salt16(h)} << 2) | static_cast<uint32_t>(h & 3U);
+      if (auto [it, ok] = seen.emplace(key, k); !ok) {
+        salt_twin = {it->second, k};
+      }
+    }
+  }
+  std::vector<int64_t> b0(kBuild), b1(kBuild), b2(kBuild);
+  std::vector<bool> b_null(kBuild, false);
+  for (size_t i = 0; i < kBuild; ++i) {
+    b0[i] = static_cast<int64_t>(i % 37) - 18;
+    b1[i] = static_cast<int64_t>((i * 7) % 11);
+    b2[i] = static_cast<int64_t>(i % 3);
+    b_null[i] = i % 41 == 40;
+  }
+  b0[0] = salt_twin.first;
+  b1[0] = 5;
+  std::vector<int64_t> p0(kProbe), p1(kProbe), p2(kProbe);
+  std::vector<uint64_t> p_null(kProbe / 64 + 1, 0);
+  for (size_t i = 0; i < kProbe; ++i) {
+    p0[i] = static_cast<int64_t>(i % 53) - 25;
+    p1[i] = static_cast<int64_t>((i * 3) % 13);
+    p2[i] = static_cast<int64_t>(i % 4);
+    if (i % 29 == 7) p_null[i / 64] |= uint64_t{1} << (i % 64);
+  }
+  p0[1] = salt_twin.second;
+  p1[1] = 5;
+  p0[2] = salt_twin.first;
+  p1[2] = 5;
+  std::vector<uint32_t> sel(kProbe);
+  for (size_t i = 0; i < kProbe; ++i) {
+    sel[i] =
+        i % 31 == 3 ? kNullRowIndex : static_cast<uint32_t>((i * 7) % kProbe);
+  }
+  auto run = [&](const auto& fn, size_t count) {
+    K18aProbeOut o;
+    o.probe.assign(count, 0);
+    o.build.assign(count, 0);
+    o.cont_probe.assign(count, 0);
+    o.cont_next.assign(count, 0);
+    o.n = fn(o.probe.data(), o.build.data(), o.cont_probe.data(),
+             o.cont_next.data(), &o.cont_n);
+    return o;
+  };
+
+  // 1. kTupleU128 (`s0..s7`: has_sel x has_nulls x do_pf).
+  for (const size_t buckets : {size_t{4}, size_t{8192}}) {
+    K18aTable t(buckets, 2, kBuild);
+    for (uint32_t i = 0; i < kBuild; ++i) {
+      if (b_null[i]) continue;
+      t.Insert(i, h2(b0[i], b1[i]), {K18aU64(b0[i]), K18aU64(b1[i])},
+               {K18aU64(b0[i]), K18aU64(b1[i])});
+    }
+    std::vector<std::optional<std::vector<uint64_t>>> pw(kProbe);
+    std::vector<uint64_t> ph(kProbe);
+    for (size_t i = 0; i < kProbe; ++i) {
+      ph[i] = h2(p0[i], p1[i]);
+      pw[i] = std::vector<uint64_t>{K18aU64(p0[i]), K18aU64(p1[i])};
+    }
+    for (const bool use_sel : {false, true}) {
+      for (const bool use_nulls : {false, true}) {
+        auto pw_n = pw;
+        if (use_nulls) {
+          for (size_t i = 0; i < kProbe; ++i) {
+            if (K18aBit(p_null.data(), i)) pw_n[i].reset();
+          }
+        }
+        const uint32_t* s = use_sel ? sel.data() : nullptr;
+        const uint64_t* n0 = use_nulls ? p_null.data() : nullptr;
+        for (const M m : modes) {
+          for (int rep = 0; rep < 3; ++rep) {
+            auto call = [&](const Jit& h) {
+              return [&](uint32_t* op, uint32_t* ob, uint32_t* cp, uint32_t* cn,
+                         size_t* cc) {
+                return h.ProbeTupleU128(m, t.View(), p0.data(), n0, p1.data(),
+                                        nullptr, s, 0, kProbe, op, ob, cp, cn,
+                                        cc);
+              };
+            };
+            // Rep 0 warms the `u128_s*` variant; later reps run it.
+            const K18aProbeOut jit = run(call(*ku), kProbe);
+            DrainBackgroundTasksForTest();
+            const K18aProbeOut ref = run(call(*km), kProbe);
+            ASSERT_NE(jit.n, SIZE_MAX);
+            EXPECT_EQ(jit, ref) << "buckets=" << buckets << " sel=" << use_sel
+                                << " nulls=" << use_nulls;
+            ExpectK18aSemantics(t, m, ref, 0, kProbe, pw_n, ph, s);
+          }
+        }
+      }
+    }
+    // A table whose records do not carry exactly 2 key words is rejected,
+    // even when the stride coincides (`TupleRecordStride(3) == 32`).
+    Jit::TupleTable bad = t.View();
+    bad.key_words = 3;
+    std::vector<uint32_t> o(4);
+    size_t cc = 7;
+    EXPECT_EQ(ku->ProbeTupleU128(M::kInner, bad, p0.data(), nullptr, p1.data(),
+                                 nullptr, nullptr, 0, 4, o.data(), o.data(),
+                                 o.data(), o.data(), &cc),
+              SIZE_MAX);
+    EXPECT_EQ(cc, 0U);
+  }
+
+  // 2. kTupleMultiInt64 (3 keys).
+  {
+    K18aTable t(64, 3, kBuild);
+    auto h3 = [](int64_t a, int64_t b, int64_t c) {
+      return HashCombine64(HashCombine64(HashInt64(a), HashInt64(b)),
+                           HashInt64(c));
+    };
+    for (uint32_t i = 0; i < kBuild; ++i) {
+      if (b_null[i]) continue;
+      const std::vector<uint64_t> w{K18aU64(b0[i]), K18aU64(b1[i]),
+                                    K18aU64(b2[i])};
+      t.Insert(i, h3(b0[i], b1[i], b2[i]), w, w);
+    }
+    std::vector<std::optional<std::vector<uint64_t>>> pw(kProbe);
+    std::vector<uint64_t> ph(kProbe);
+    for (size_t i = 0; i < kProbe; ++i) {
+      ph[i] = h3(p0[i], p1[i], p2[i]);
+      if (!K18aBit(p_null.data(), i)) {
+        pw[i] = std::vector<uint64_t>{K18aU64(p0[i]), K18aU64(p1[i]),
+                                      K18aU64(p2[i])};
+      }
+    }
+    const std::array<const int64_t*, 3> cols{p0.data(), p1.data(), p2.data()};
+    const std::array<const uint64_t*, 3> nulls{nullptr, p_null.data(), nullptr};
+    for (const M m : modes) {
+      auto call = [&](const Jit& h) {
+        return [&](uint32_t* op, uint32_t* ob, uint32_t* cp, uint32_t* cn,
+                   size_t* cc) {
+          return h.ProbeTupleMultiInt64(m, t.View(), 3, cols.data(),
+                                        nulls.data(), sel.data(), 0, kProbe, op,
+                                        ob, cp, cn, cc);
+        };
+      };
+      const K18aProbeOut jit = run(call(*km), kProbe);
+      const K18aProbeOut ref = run(call(*ku), kProbe);
+      EXPECT_EQ(jit, ref);
+      ExpectK18aSemantics(t, m, ref, 0, kProbe, pw, ph, sel.data());
+    }
+  }
+
+  // 3. kTupleComposite (u32 dict code + INT64; generic + `composite_s*`).
+  {
+    constexpr uint32_t kDict = 9;
+    std::vector<uint64_t> dict_hashes(kDict);
+    for (uint32_t c = 0; c < kDict; ++c) {
+      dict_hashes[c] = HashInt64(static_cast<int64_t>(c) * 977 + 13);
+    }
+    // Probe raw codes 0..11 remap to build codes; 10/11 are dict misses.
+    std::vector<uint32_t> remap(12);
+    for (uint32_t c = 0; c < 12; ++c) {
+      remap[c] = c < 10 ? (c * 4) % kDict : Jit::kTupleNil;
+    }
+    std::vector<uint32_t> build_codes(kBuild);
+    K18aTable t(16, 2, kBuild);
+    for (uint32_t i = 0; i < kBuild; ++i) {
+      build_codes[i] = i % kDict;
+      if (b_null[i]) continue;
+      const uint64_t h =
+          HashCombine64(dict_hashes[build_codes[i]], HashInt64(b1[i]));
+      // Dictionary keys keep a zero inline word; the probe compares codes.
+      t.Insert(i, h, {0, K18aU64(b1[i])}, {build_codes[i], K18aU64(b1[i])});
+    }
+    std::vector<uint32_t> pcodes(kProbe);
+    std::vector<std::optional<std::vector<uint64_t>>> pw(kProbe);
+    std::vector<uint64_t> ph(kProbe);
+    for (size_t i = 0; i < kProbe; ++i) {
+      pcodes[i] = static_cast<uint32_t>(i % 12);
+      const uint32_t bc = remap[pcodes[i]];
+      if (K18aBit(p_null.data(), i)) continue;
+      if (bc == Jit::kTupleNil) {
+        pw[i] = std::vector<uint64_t>{UINT64_MAX, UINT64_MAX};  // never equal
+        continue;
+      }
+      ph[i] = HashCombine64(dict_hashes[bc], HashInt64(p1[i]));
+      pw[i] = std::vector<uint64_t>{bc, K18aU64(p1[i])};
+    }
+    const std::array<Jit::CompositeKeyCol, 2> kcols{{
+        {4, pcodes.data(), nullptr, remap.data(), 12, dict_hashes.data(),
+         build_codes.data()},
+        {8, p1.data(), p_null.data(), nullptr, 0, nullptr, nullptr},
+    }};
+    for (const M m : modes) {
+      for (int rep = 0; rep < 3; ++rep) {
+        auto call = [&](const Jit& h) {
+          return [&](uint32_t* op, uint32_t* ob, uint32_t* cp, uint32_t* cn,
+                     size_t* cc) {
+            return h.ProbeTupleComposite(m, t.View(), kcols.data(), 2, nullptr,
+                                         0, kProbe, op, ob, cp, cn, cc);
+          };
+        };
+        const K18aProbeOut jit = run(call(*kc), kProbe);
+        DrainBackgroundTasksForTest();
+        const K18aProbeOut ref = run(call(*ku), kProbe);
+        EXPECT_EQ(jit, ref);
+        ExpectK18aSemantics(t, m, ref, 0, kProbe, pw, ph, nullptr);
+      }
+    }
+    // An out-of-range dict code is reported as corrupt on both tiers.
+    std::vector<uint32_t> bad_codes{0, 12};
+    auto bad_cols = kcols;
+    bad_cols[0].data = bad_codes.data();
+    std::vector<uint32_t> o(2);
+    size_t cc = 0;
+    EXPECT_EQ(kc->ProbeTupleComposite(M::kInner, t.View(), bad_cols.data(), 2,
+                                      nullptr, 0, 2, o.data(), o.data(),
+                                      o.data(), o.data(), &cc),
+              SIZE_MAX);
+    EXPECT_EQ(ku->ProbeTupleComposite(M::kInner, t.View(), bad_cols.data(), 2,
+                                      nullptr, 0, 2, o.data(), o.data(),
+                                      o.data(), o.data(), &cc),
+              SIZE_MAX);
+  }
+}
+
+struct K18aJoinRun {
+  std::multiset<std::pair<int64_t, int64_t>> rows;
+  bool tuple_ready{false};
+  bool spilled{false};
+  size_t charged{0};
+  uint32_t stride{0};
+  size_t jit_batches{0};
+};
+
+// Runs `probe (left) <kind> build (right)` over `nk` leading key columns
+// (payload in the last column). `free_bytes` leaves only that much grant
+// headroom for Finalize, forcing reservation denials.
+K18aJoinRun RunK18aTupleJoin(JoinKind kind, const Schema& sc, size_t nk,
+                             const std::vector<Row>& build,
+                             const std::vector<Row>& probe,
+                             std::optional<size_t> free_bytes) {
+  K18aJoinRun res;
+  constexpr size_t kGrantBytes = 256ULL << 20;
+  QueryMemoryCoordinator coord(nullptr);
+  auto grant = coord.AcquireGrant(kGrantBytes);
+  EXPECT_TRUE(grant.HasValue());
+  if (!grant.HasValue()) return res;
+  PipelineContext ctx(nullptr, std::move(grant.Value()), 1);
+  OocHashJoinSpec spec;
+  spec.kind = kind;
+  spec.left_schema = spec.right_schema = sc;
+  for (size_t k = 0; k < nk; ++k) {
+    spec.left_cols.push_back(k);
+    spec.right_cols.push_back(k);
+  }
+  auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+  OocHashBuildSink sink(jc, "K18aBuild");
+  EXPECT_SUCCESS(sink.Init(&ctx, 1));
+  for (size_t base = 0; base < build.size(); base += kDefaultVectorSize) {
+    DataChunk ch(sc, kDefaultVectorSize);
+    for (size_t i = base; i < std::min(build.size(), base + kDefaultVectorSize);
+         ++i) {
+      ch.Append(build[i]);
+    }
+    EXPECT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, ch));
+  }
+  EXPECT_SUCCESS(sink.Combine(&ctx));
+  size_t held = 0;
+  if (free_bytes.has_value()) {
+    const size_t used = ctx.grant.UsedBytes();
+    held =
+        kGrantBytes - used > *free_bytes ? kGrantBytes - used - *free_bytes : 0;
+    EXPECT_TRUE(ctx.grant.TryConsume(held));
+  }
+  const auto fin = sink.Finalize(&ctx);
+  EXPECT_SUCCESS(fin.GetStatus());
+  ctx.grant.ReleaseConsumed(held);
+  res.tuple_ready = jc->tuple_index_ready;
+  res.spilled = jc->spilled;
+  res.charged = jc->tuple_table.charged_bytes;
+  res.stride = jc->tuple_table.stride;
+  std::vector<DataChunk> chunks;
+  for (size_t base = 0; base < probe.size(); base += 333) {
+    DataChunk ch(sc, 333);
+    for (size_t i = base; i < std::min(probe.size(), base + 333); ++i) {
+      ch.Append(probe[i]);
+    }
+    chunks.push_back(std::move(ch));
+  }
+  OocAdaptiveHashProbeSource src(jc, MakeTestTileSource(std::move(chunks), "P"),
+                                 {}, "K18aProbe");
+  EXPECT_SUCCESS(src.Open(&ctx));
+  DataChunk out;
+  for (;;) {
+    auto more = TestNextChunk(src, &ctx, &out, 16);
+    EXPECT_TRUE(more.HasValue());
+    if (!more.HasValue() || !more.Value()) break;
+    for (size_t i = 0; i < out.Size(); ++i) {
+      const Row r = out.RowAt(i);
+      const Value& pv = r[nk];
+      const bool pair = r.Count() > nk + 1;
+      const int64_t bv = !pair ? -2
+                         : r[r.Count() - 1].IsNull()
+                             ? -1
+                             : r[r.Count() - 1].AsInt64();
+      res.rows.emplace(pv.AsInt64(), bv);
+    }
+  }
+  res.jit_batches = jc->probe_stats.jit_probe_batches;
+  return res;
+}
+
+TEST(PipelineP3bTest, K18aColocatedTupleJoinOneToManyNullsDoublesAndGrant) {
+  // Key domains overlap partially and repeat heavily (1:N chains longer than
+  // the 16-row output batches, so continuations resume across calls).
+  auto key_value = [](ValueType t, int64_t v) -> Value {
+    if (t != ValueType::kDouble) return Value(v);
+    switch (v % 4) {
+      case 0:
+        return Value(0.0);
+      case 1:
+        return Value(-0.0);
+      case 2:
+        return Value(std::numeric_limits<double>::quiet_NaN());
+      default:
+        return Value(static_cast<double>(v) + 0.5);
+    }
+  };
+  // SQL `=`: `-0.0` equals `+0.0`, `NaN` equals nothing, NULL never matches.
+  auto key_eq = [](const Value& a, const Value& b) {
+    if (a.IsNull() || b.IsNull()) return false;
+    if (a.type == ValueType::kDouble) {
+      return a.value.double_value == b.value.double_value;
+    }
+    return a.AsInt64() == b.AsInt64();
+  };
+  struct Shape {
+    std::vector<ValueType> keys;
+  };
+  const std::vector<Shape> shapes{
+      {{ValueType::kInt64, ValueType::kInt64}},                     // u128
+      {{ValueType::kInt64, ValueType::kInt64, ValueType::kInt64}},  // multi
+      {{ValueType::kDouble, ValueType::kInt64}},       // tuple-row compare
+      {std::vector<ValueType>(9, ValueType::kInt64)},  // wide records
+  };
+  for (const Shape& shape : shapes) {
+    const size_t nk = shape.keys.size();
+    std::vector<Column> cols;
+    for (size_t k = 0; k < nk; ++k) {
+      cols.emplace_back("k" + std::to_string(k), shape.keys[k]);
+    }
+    cols.emplace_back("v", ValueType::kInt64);
+    const Schema sc("t", cols);
+    std::vector<Row> build, probe;
+    for (int64_t i = 0; i < 2500; ++i) {
+      std::vector<Value> vals;
+      for (size_t k = 0; k < nk; ++k) {
+        const int64_t d = k == 0 ? i % 40 : (k == 1 ? (i / 3) % 6 : i % 2);
+        vals.push_back(k == 1 && i % 53 == 0 ? Value()
+                                             : key_value(shape.keys[k], d));
+      }
+      vals.emplace_back(i);
+      build.emplace_back(vals);
+    }
+    for (int64_t j = 0; j < 1500; ++j) {
+      std::vector<Value> vals;
+      for (size_t k = 0; k < nk; ++k) {
+        const int64_t d = k == 0 ? j % 45 : (k == 1 ? (j / 2) % 7 : j % 3);
+        vals.push_back(k == 0 && j % 37 == 0 ? Value()
+                                             : key_value(shape.keys[k], d));
+      }
+      vals.emplace_back(10000 + j);
+      probe.emplace_back(vals);
+    }
+    std::vector<std::vector<int64_t>> matches(probe.size());
+    for (size_t pi = 0; pi < probe.size(); ++pi) {
+      for (const Row& b : build) {
+        bool eq = true;
+        for (size_t k = 0; k < nk && eq; ++k) eq = key_eq(probe[pi][k], b[k]);
+        if (eq) matches[pi].push_back(b[nk].AsInt64());
+      }
+    }
+    for (const JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                                JoinKind::kSemi, JoinKind::kAnti}) {
+      std::multiset<std::pair<int64_t, int64_t>> want;
+      for (size_t pi = 0; pi < probe.size(); ++pi) {
+        const Row& p = probe[pi];
+        const bool found = !matches[pi].empty();
+        if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter) {
+          for (const int64_t bv : matches[pi]) {
+            want.emplace(p[nk].AsInt64(), bv);
+          }
+        }
+        if (kind == JoinKind::kLeftOuter && !found) {
+          want.emplace(p[nk].AsInt64(), -1);
+        }
+        if ((kind == JoinKind::kSemi && found) ||
+            (kind == JoinKind::kAnti && !found)) {
+          want.emplace(p[nk].AsInt64(), -2);
+        }
+      }
+      SCOPED_TRACE("nk=" + std::to_string(nk) +
+                   " kind=" + std::to_string(static_cast<int>(kind)));
+      const K18aJoinRun full =
+          RunK18aTupleJoin(kind, sc, nk, build, probe, std::nullopt);
+      EXPECT_TRUE(full.tuple_ready);
+      EXPECT_FALSE(full.spilled);
+      EXPECT_EQ(full.stride,
+                JitHtProbeStage::TupleRecordStride(static_cast<uint32_t>(nk)));
+      EXPECT_EQ(full.rows, want);
+      if (nk != 9) continue;
+      // 9 inline key words (128 B records) outgrow the prepaid row-index
+      // estimate, so the excess is charged; leaving too little headroom
+      // denies it and the build falls back to the row index or Grace.
+      EXPECT_GT(full.charged, 0U);
+      bool saw_fallback = false;
+      for (const size_t free_kib : {0, 64, 256, 512, 768, 1024, 4096}) {
+        const K18aJoinRun r = RunK18aTupleJoin(kind, sc, nk, build, probe,
+                                               size_t{free_kib} << 10);
+        EXPECT_EQ(r.rows, want) << "free_kib=" << free_kib;
+        saw_fallback = saw_fallback || (!r.tuple_ready && !r.spilled);
+      }
+      EXPECT_TRUE(saw_fallback);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

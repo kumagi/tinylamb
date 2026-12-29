@@ -25051,6 +25051,63 @@ TEST(JitTest, HtProbeDirectFusedRingAndStarStepDirectPrefetchAndAliasScope) {
   }
 }
 
+// K18a colocated tuple table (`JitHtProbeStage::TupleTable`) for the tuple
+// probe tests: rows are linked in order through `TupleDirLink` (head
+// insertion, so chains keep the former `heads`/`next` order). `salt_fn(i, h)`
+// may override a record salt to build salt-collision decoys.
+struct TupleTableForTest {
+  std::vector<uint64_t> dir;
+  std::vector<uint64_t> slab;
+  uint64_t mask{0};
+  uint32_t key_words{0};
+  [[nodiscard]] uint8_t* Rec(uint32_t rid) {
+    return reinterpret_cast<uint8_t*>(slab.data()) +
+           size_t{rid} * JitHtProbeStage::TupleRecordStride(key_words);
+  }
+  void Link(uint32_t rid, uint64_t bucket, uint16_t salt,
+            std::span<const uint64_t> words) {
+    using J = JitHtProbeStage;
+    uint8_t* rec = Rec(rid);
+    std::memcpy(rec + J::kTupleRecSaltOff, &salt, sizeof(salt));
+    for (uint32_t k = 0; k < key_words; ++k) {
+      std::memcpy(rec + J::kTupleRecKeyOff + 8U * k, &words[k], 8);
+    }
+    J::TupleDirLink(&dir[bucket & mask], rec, salt, rid);
+  }
+  [[nodiscard]] JitHtProbeStage::TupleTable View() const {
+    return {
+        dir.data(),
+        slab.empty() ? nullptr : reinterpret_cast<const uint8_t*>(slab.data()),
+        mask, JitHtProbeStage::TupleRecordStride(key_words), key_words};
+  }
+};
+
+TupleTableForTest EmptyTupleTableForTest(size_t mask, uint32_t key_words,
+                                         size_t rows) {
+  TupleTableForTest t;
+  t.mask = mask;
+  t.key_words = key_words;
+  t.dir.assign(mask + 1, JitHtProbeStage::kTupleDirEmpty);
+  t.slab.assign(rows * JitHtProbeStage::TupleRecordStride(key_words) / 8, 0);
+  return t;
+}
+
+// `word_fn(i, k)` is the inline compare word of key `k` (raw INT64 keys;
+// dictionary keys store 0 and compare `build_codes`).
+template <typename HashFn, typename WordFn>
+TupleTableForTest MakeTupleTableForTest(size_t mask, uint32_t key_words,
+                                        size_t rows, HashFn&& hash_fn,
+                                        WordFn&& word_fn) {
+  TupleTableForTest t = EmptyTupleTableForTest(mask, key_words, rows);
+  std::vector<uint64_t> words(key_words);
+  for (uint32_t i = 0; i < rows; ++i) {
+    for (uint32_t k = 0; k < key_words; ++k) words[k] = word_fn(i, k);
+    const uint64_t h = hash_fn(i);
+    t.Link(i, h, HashSpec::Salt16(h), words);
+  }
+  return t;
+}
+
 TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using K = JitHtProbeStage::Kernel;
@@ -25076,29 +25133,16 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
       {1, 20, 100, 1}, {4, 40, 400, 0}, {-5, 0, 9, 2},
   };
   const size_t bn = brows.size();
-  std::vector<uint8_t> rbuf(bn * 24 + 8, 0);
-  std::vector<const uint8_t*> bptrs(bn);
   std::vector<uint32_t> bcodes(bn);
-  for (size_t i = 0; i < bn; ++i) {
-    // Shift by 1 byte to exercise unaligned tuple loads.
-    uint8_t* p = rbuf.data() + i * 24 + 1;
-    bptrs[i] = p;
-    std::memcpy(p + 0, &brows[i].k0, 8);
-    std::memcpy(p + 8, &brows[i].k1, 8);
-    std::memcpy(p + 16, &brows[i].k2, 8);
-    bcodes[i] = brows[i].d;
-  }
-  auto build_ht = [&](size_t mask, auto hash_fn) {
-    std::vector<uint32_t> heads(mask + 1, kNil), next(bn, kNil);
-    std::vector<uint16_t> salt(bn, 0);
-    for (uint32_t i = 0; i < bn; ++i) {
-      const uint64_t h = hash_fn(i);
-      salt[i] = HashSpec::Salt16(h);
-      const size_t b = h & mask;
-      next[i] = heads[b];
-      heads[b] = i;
-    }
-    return std::tuple{heads, next, salt};
+  for (size_t i = 0; i < bn; ++i) bcodes[i] = brows[i].d;
+  // Inline key words: `key_of(i, c)` is build column `c` (k0, k1, k2).
+  auto key_of = [&](uint32_t i, uint32_t c) {
+    const int64_t v =
+        c == 0 ? brows[i].k0 : (c == 1 ? brows[i].k1 : brows[i].k2);
+    return static_cast<uint64_t>(v);
+  };
+  auto build_ht = [&](size_t mask, uint32_t kw, auto hash_fn, auto word_fn) {
+    return MakeTupleTableForTest(mask, kw, bn, hash_fn, word_fn);
   };
 
   constexpr size_t kP = 12;
@@ -25132,8 +25176,11 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
       const std::string& ir = irs.back();
       EXPECT_NE(ir.find("!alias.scope"), std::string::npos) << pfx;
       EXPECT_NE(ir.find("@llvm.prefetch"), std::string::npos) << pfx;
+      // K18a: `multi_i64`'s pass-A row loop is small enough for LLVM to
+      // unswitch on `sel != null`, so its sel load leaves `htc.sel.t` (the
+      // per-line tag check above still covers it).
       const bool check_sel_bb =
-          std::string_view(pfx) != "tinylamb_ht_probe_u128-";
+          std::string_view(pfx) == "tinylamb_ht_probe_composite-";
       bool in_fn = false;
       bool in_sel_t = false;
       bool saw_sel_load = false;
@@ -25174,20 +25221,21 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
       }
     }
     // Out-of-range dict code returns SIZE_MAX.
-    auto [ch, cn, cs] = build_ht(15, [&](uint32_t i) {
-      return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k0));
-    });
+    const auto ct = build_ht(
+        15, 2,
+        [&](uint32_t i) {
+          return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k0));
+        },
+        [&](uint32_t i, uint32_t k) { return k == 1 ? key_of(i, 0) : 0U; });
     const uint8_t bad_code = 4;
     const CCol cols[2]{
-        {1, &bad_code, nullptr, remap.data(), 4, 0, dhash.data(),
-         bcodes.data()},
-        {8, pk0.data(), nullptr, nullptr, 0, 0, nullptr, nullptr},
+        {1, &bad_code, nullptr, remap.data(), 4, dhash.data(), bcodes.data()},
+        {8, pk0.data(), nullptr, nullptr, 0, nullptr, nullptr},
     };
     uint32_t op = 0, ob = 0;
     size_t cc = 0;
-    EXPECT_EQ(kc->ProbeTupleComposite(
-                  M::kInner, ch.data(), cn.data(), cs.data(), bptrs.data(), 15,
-                  cols, 2, nullptr, 0, 1, &op, &ob, nullptr, nullptr, &cc),
+    EXPECT_EQ(kc->ProbeTupleComposite(M::kInner, ct.View(), cols, 2, nullptr, 0,
+                                      1, &op, &ob, nullptr, nullptr, &cc),
               SIZE_MAX);
   }
 
@@ -25200,9 +25248,13 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
 
     // 1. kTupleU128 (both small mask=3 with collisions and large mask=4095).
     for (const size_t mask : {size_t{3}, size_t{4095}}) {
-      auto [h, nx, s] = build_ht(mask, [&](uint32_t i) {
-        return HashCombine64(HashInt64(brows[i].k0), HashInt64(brows[i].k1));
-      });
+      const auto t = build_ht(
+          mask, 2,
+          [&](uint32_t i) {
+            return HashCombine64(HashInt64(brows[i].k0),
+                                 HashInt64(brows[i].k1));
+          },
+          key_of);
       for (const M mode :
            {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
         const bool pair = mode == M::kInner || mode == M::kProbeOuter;
@@ -25210,15 +25262,15 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
             rcn{};
         size_t jcc = 0, rcc = 0;
         const size_t jn = ku->ProbeTupleU128(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, 0, 8,
-            pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0, sel.size(),
-            jp.data(), pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
-            pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
+            mode, t.View(), pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0,
+            sel.size(), jp.data(), pair ? jb.data() : nullptr,
+            pair ? jcp.data() : nullptr, pair ? jcn.data() : nullptr,
+            pair ? &jcc : nullptr);
         const size_t rn = km->ProbeTupleU128(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, 0, 8,
-            pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0, sel.size(),
-            rp.data(), pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
-            pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
+            mode, t.View(), pk0.data(), &n0, pk1.data(), &n1, sel.data(), 0,
+            sel.size(), rp.data(), pair ? rb.data() : nullptr,
+            pair ? rcp.data() : nullptr, pair ? rcn.data() : nullptr,
+            pair ? &rcc : nullptr);
         ASSERT_EQ(jn, rn) << tier << " mask=" << mask;
         EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
                   std::vector(rp.begin(), rp.begin() + rn));
@@ -25236,12 +25288,14 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
 
     // 2. kTupleMultiInt64 (3 keys).
     {
-      auto [h, nx, s] = build_ht(3, [&](uint32_t i) {
-        return HashCombine64(
-            HashCombine64(HashInt64(brows[i].k0), HashInt64(brows[i].k1)),
-            HashInt64(brows[i].k2));
-      });
-      const std::array<uint32_t, 3> offs{0, 8, 16};
+      const auto t = build_ht(
+          3, 3,
+          [&](uint32_t i) {
+            return HashCombine64(
+                HashCombine64(HashInt64(brows[i].k0), HashInt64(brows[i].k1)),
+                HashInt64(brows[i].k2));
+          },
+          key_of);
       const std::array<const int64_t*, 3> cols{pk0.data(), pk1.data(),
                                                pk2.data()};
       const std::array<const uint64_t*, 3> nms{&n0, &n1, nullptr};
@@ -25252,14 +25306,12 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
             rcn{};
         size_t jcc = 0, rcc = 0;
         const size_t jn = km->ProbeTupleMultiInt64(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), 3, 3,
-            offs.data(), cols.data(), nms.data(), nullptr, 0, kP, jp.data(),
-            pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
+            mode, t.View(), 3, cols.data(), nms.data(), nullptr, 0, kP,
+            jp.data(), pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
             pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
         const size_t rn = ku->ProbeTupleMultiInt64(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), 3, 3,
-            offs.data(), cols.data(), nms.data(), nullptr, 0, kP, rp.data(),
-            pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
+            mode, t.View(), 3, cols.data(), nms.data(), nullptr, 0, kP,
+            rp.data(), pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
             pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
         ASSERT_EQ(jn, rn) << tier;
         EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
@@ -25275,13 +25327,16 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
     // 3. kTupleComposite (dict-code + int64, incl. ('missing', NULL) for
     //    kNullAwareAnti at row 10!).
     {
-      auto [h, nx, s] = build_ht(7, [&](uint32_t i) {
-        return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k1));
-      });
+      const auto t = build_ht(
+          7, 2,
+          [&](uint32_t i) {
+            return HashCombine64(dhash[brows[i].d], HashInt64(brows[i].k1));
+          },
+          [&](uint32_t i, uint32_t k) { return k == 1 ? key_of(i, 1) : 0U; });
       const CCol cols[2]{
-          {1, pd8.data(), nullptr, remap.data(), 4, 0, dhash.data(),
+          {1, pd8.data(), nullptr, remap.data(), 4, dhash.data(),
            bcodes.data()},
-          {8, pk1.data(), &n1, nullptr, 0, 8, nullptr, nullptr},
+          {8, pk1.data(), &n1, nullptr, 0, nullptr, nullptr},
       };
       for (const M mode :
            {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
@@ -25290,15 +25345,13 @@ TEST(JitTest, HtProbeCompositeU128MultiInt64AndDictCodeParity) {
             rcn{};
         size_t jcc = 0, rcc = 0;
         const size_t jn = kc->ProbeTupleComposite(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), 7, cols, 2,
-            nullptr, 0, kP, jp.data(), pair ? jb.data() : nullptr,
-            pair ? jcp.data() : nullptr, pair ? jcn.data() : nullptr,
-            pair ? &jcc : nullptr);
+            mode, t.View(), cols, 2, nullptr, 0, kP, jp.data(),
+            pair ? jb.data() : nullptr, pair ? jcp.data() : nullptr,
+            pair ? jcn.data() : nullptr, pair ? &jcc : nullptr);
         const size_t rn = ku->ProbeTupleComposite(
-            mode, h.data(), nx.data(), s.data(), bptrs.data(), 7, cols, 2,
-            nullptr, 0, kP, rp.data(), pair ? rb.data() : nullptr,
-            pair ? rcp.data() : nullptr, pair ? rcn.data() : nullptr,
-            pair ? &rcc : nullptr);
+            mode, t.View(), cols, 2, nullptr, 0, kP, rp.data(),
+            pair ? rb.data() : nullptr, pair ? rcp.data() : nullptr,
+            pair ? rcn.data() : nullptr, pair ? &rcc : nullptr);
         ASSERT_EQ(jn, rn) << tier << " mode=" << static_cast<int>(mode);
         EXPECT_EQ(std::vector(jp.begin(), jp.begin() + jn),
                   std::vector(rp.begin(), rp.begin() + rn));
@@ -25323,7 +25376,6 @@ TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using K = JitHtProbeStage::Kernel;
   using M = JitHtProbeStage::CompositeMode;
-  constexpr uint32_t kNil = UINT32_MAX;
   const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
 
   {
@@ -25352,7 +25404,7 @@ TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
       ++pf_calls;
       pos += 24;
     }
-    EXPECT_GE(pf_calls, 3U);  // heads + salt + build_ptrs prefetches.
+    EXPECT_GE(pf_calls, 3U);  // dir lookahead + head + next record.
     EXPECT_NE(ir.find("!alias.scope"), std::string::npos);
     EXPECT_NE(ir.find("!noalias"), std::string::npos);
     EXPECT_EQ(ir.find(" = alloca "), std::string::npos);
@@ -25398,9 +25450,8 @@ TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
   }
 
   auto run_and_check = [&](const char* tier, const JitHtProbeStage& ku,
-                           const JitHtProbeStage& ref, const uint32_t* heads,
-                           const uint32_t* next, const uint16_t* salt,
-                           const uint8_t* const* bptrs, size_t mask,
+                           const JitHtProbeStage& ref,
+                           const JitHtProbeStage::TupleTable& table,
                            const std::string& label,
                            std::initializer_list<size_t> counts) {
     for (const size_t count : counts) {
@@ -25415,14 +25466,12 @@ TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
                 rp(count), rb(count), rcp(count), rcn(count);
             size_t jcc = 0, rcc = 0;
             const size_t jn = ku.ProbeTupleU128(
-                mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
-                null0.data(), pk1.data(), null1.data(),
+                mode, table, pk0.data(), null0.data(), pk1.data(), null1.data(),
                 use_sel ? sel.data() : nullptr, 0, count, jp.data(),
                 pair ? jb.data() : nullptr, with_cont ? jcp.data() : nullptr,
                 with_cont ? jcn.data() : nullptr, with_cont ? &jcc : nullptr);
             const size_t rn = ref.ProbeTupleU128(
-                mode, heads, next, salt, bptrs, mask, 0, 8, pk0.data(),
-                null0.data(), pk1.data(), null1.data(),
+                mode, table, pk0.data(), null0.data(), pk1.data(), null1.data(),
                 use_sel ? sel.data() : nullptr, 0, count, rp.data(),
                 pair ? rb.data() : nullptr, with_cont ? rcp.data() : nullptr,
                 with_cont ? rcn.data() : nullptr, with_cont ? &rcc : nullptr);
@@ -25455,7 +25504,6 @@ TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
 
   constexpr size_t kLargeMask =
       262143;  // 262144 buckets (>= kPrefetchMinMask).
-  std::vector<uint32_t> heads(kLargeMask + 1, kNil);
 
   for (const char* tier : {"A", "B", "D"}) {
     const ScopedEnvVar te("TINYLAMB_JIT_TIER", tier);
@@ -25464,62 +25512,49 @@ TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
     const auto ref = JitHtProbeStage::Acquire(K::kTupleMultiInt64);
     ASSERT_TRUE(ku && ref) << tier;
 
-    // Empty HT with null entry pointers (must never dereference or prefetch
-    // salt/bptrs on either small or large masks).
-    std::fill(heads.begin(), heads.begin() + 64, kNil);
-    run_and_check(tier, *ku, *ref, heads.data(), nullptr, nullptr, nullptr, 63,
+    // Empty HT with a null record slab (must never dereference or prefetch
+    // records on either small or large masks).
+    run_and_check(tier, *ku, *ref, EmptyTupleTableForTest(63, 2, 0).View(),
                   "empty_small", {0, 1, 15, 64, 513});
-    std::fill(heads.begin(), heads.begin() + kLargeMask + 1, kNil);
-    run_and_check(tier, *ku, *ref, heads.data(), nullptr, nullptr, nullptr,
-                  kLargeMask, "empty_large", {0, 1, 15, 64, 513});
+    run_and_check(tier, *ku, *ref,
+                  EmptyTupleTableForTest(kLargeMask, 2, 0).View(),
+                  "empty_large", {0, 1, 15, 64, 513});
 
     for (const size_t mask :
          {size_t{63}, size_t{4095}, size_t{131071}, kLargeMask}) {
-      std::fill(heads.begin(), heads.begin() + mask + 1, kNil);
       for (const size_t chain_len :
            {size_t{1}, size_t{2}, size_t{8}, size_t{64}}) {
         // Reserve room for chain_len + duplicate match + half-collision + extra
         // rows.
         const size_t bn = chain_len + 4;
-        std::vector<uint8_t> rbuf(bn * 16 + 8, 0);
-        std::vector<const uint8_t*> bptrs(bn);
-        std::vector<uint32_t> next(bn, kNil);
-        std::vector<uint16_t> salt(bn, 0);
-        auto put_row = [&](size_t idx, int64_t k0, int64_t k1) {
-          uint8_t* p = rbuf.data() + idx * 16 + 1;  // Unaligned tuple pointer.
-          bptrs[idx] = p;
-          std::memcpy(p, &k0, 8);
-          std::memcpy(p + 8, &k1, 8);
+        TupleTableForTest t = EmptyTupleTableForTest(mask, 2, bn);
+        auto put_row = [&](size_t idx, int64_t k0, int64_t k1, uint64_t bucket,
+                           uint16_t salt) {
+          const std::array<uint64_t, 2> words{static_cast<uint64_t>(k0),
+                                              static_cast<uint64_t>(k1)};
+          t.Link(static_cast<uint32_t>(idx), bucket, salt, words);
         };
 
         const uint64_t h_target = HashCombine64(HashInt64(100), HashInt64(200));
         const size_t b_target = h_target & mask;
         const uint16_t ws_target = HashSpec::Salt16(h_target);
 
-        uint32_t prev = kNil;
         // Tail entry is the matching (100, 200) row.
-        put_row(0, 100, 200);
-        salt[0] = ws_target;
-        next[0] = prev;
-        prev = 0;
+        put_row(0, 100, 200, b_target, ws_target);
 
         for (size_t i = 1; i < chain_len; ++i) {
           // Alternate matching-salt half-collisions and mismatching-salt
           // decoys to exercise both salt filtering and full 128-bit compare.
           if ((i % 3) == 0) {
-            put_row(i, 100, 200);  // Duplicate key for continuation lists.
-            salt[i] = ws_target;
+            // Duplicate key for continuation lists.
+            put_row(i, 100, 200, b_target, ws_target);
           } else if ((i % 2) == 0) {
-            put_row(i, 100, 201);
-            salt[i] = ws_target;
+            put_row(i, 100, 201, b_target, ws_target);
           } else {
-            put_row(i, 101, 200);
-            salt[i] = static_cast<uint16_t>(ws_target ^ 1U);
+            put_row(i, 101, 200, b_target,
+                    static_cast<uint16_t>(ws_target ^ 1U));
           }
-          next[i] = prev;
-          prev = static_cast<uint32_t>(i);
         }
-        heads[b_target] = prev;
 
         // Also insert an independent match for (300, 400) and (-7, 99999).
         size_t extra_id = chain_len;
@@ -25527,12 +25562,8 @@ TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
                                        {-7, 99999},
                                        {100, 201},
                                        {101, 200}}) {
-          put_row(extra_id, ek0, ek1);
           const uint64_t eh = HashCombine64(HashInt64(ek0), HashInt64(ek1));
-          const size_t eb = eh & mask;
-          salt[extra_id] = HashSpec::Salt16(eh);
-          next[extra_id] = heads[eb];
-          heads[eb] = static_cast<uint32_t>(extra_id);
+          put_row(extra_id, ek0, ek1, eh & mask, HashSpec::Salt16(eh));
           ++extra_id;
         }
 
@@ -25542,18 +25573,7 @@ TEST(JitTest, TupleU128ThreePhasePrefetchCollisionsAndParity) {
             (chain_len == 64 && mask == kLargeMask)
                 ? std::initializer_list<size_t>{0, 1, 15, 64, 513}
                 : std::initializer_list<size_t>{15, 513};
-        run_and_check(tier, *ku, *ref, heads.data(), next.data(), salt.data(),
-                      bptrs.data(), mask, label, counts);
-
-        // Clear modified buckets before the next chain length.
-        heads[b_target] = kNil;
-        for (const auto& [ek0, ek1] : {std::pair<int64_t, int64_t>{300, 400},
-                                       {-7, 99999},
-                                       {100, 201},
-                                       {101, 200}}) {
-          const uint64_t eh = HashCombine64(HashInt64(ek0), HashInt64(ek1));
-          heads[eh & mask] = kNil;
-        }
+        run_and_check(tier, *ku, *ref, t.View(), label, counts);
       }
     }
   }
@@ -25725,20 +25745,15 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   constexpr size_t kP = 18;
   const std::array<uint64_t, 4> dhash{HashBytes64("a"), HashBytes64("b"),
                                       HashBytes64("c"), HashBytes64("d")};
-  std::vector<uint8_t> rbuf(kB * kMaxK * 8 + 8, 0);
-  std::vector<const uint8_t*> bptrs(kB);
   std::array<std::vector<uint32_t>, kMaxK> bcodes;
   std::array<std::array<int64_t, kMaxK>, kB> bints{};
   for (size_t k = 0; k < kMaxK; ++k) bcodes[k].resize(kB);
   for (size_t i = 0; i < kB; ++i) {
-    uint8_t* p = rbuf.data() + i * kMaxK * 8 + 1;
-    bptrs[i] = p;
     for (size_t k = 0; k < kMaxK; ++k) {
       // Rows 0 and 1 duplicate to exercise 1:N continuation chains.
       const size_t src = (i == 1) ? 0 : i;
       bints[i][k] = static_cast<int64_t>((src * 3 + k) % 4);
       bcodes[k][i] = static_cast<uint32_t>((src + k) % 3);
-      std::memcpy(p + k * 8, &bints[i][k], 8);
     }
   }
 
@@ -25766,40 +25781,40 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   }
 
   auto build_ht = [&](size_t mask, const CCol* cols, uint32_t nk) {
-    std::vector<uint32_t> heads(mask + 1, kNil), next(kB, kNil);
-    std::vector<uint16_t> salt(kB, 0);
-    for (uint32_t i = 0; i < kB; ++i) {
-      uint64_t h = 0;
-      for (uint32_t k = 0; k < nk; ++k) {
-        const uint64_t hk = cols[k].code_bytes == 8 ? HashInt64(bints[i][k])
-                                                    : dhash[bcodes[k][i]];
-        h = (k == 0) ? hk : HashCombine64(h, hk);
-      }
-      salt[i] = HashSpec::Salt16(h);
-      const size_t b = h & mask;
-      next[i] = heads[b];
-      heads[b] = i;
-    }
-    return std::tuple{heads, next, salt};
+    return MakeTupleTableForTest(
+        mask, nk, kB,
+        [&](uint32_t i) {
+          uint64_t h = 0;
+          for (uint32_t k = 0; k < nk; ++k) {
+            const uint64_t hk = cols[k].code_bytes == 8 ? HashInt64(bints[i][k])
+                                                        : dhash[bcodes[k][i]];
+            h = (k == 0) ? hk : HashCombine64(h, hk);
+          }
+          return h;
+        },
+        [&](uint32_t i, uint32_t k) {
+          return cols[k].code_bytes == 8 ? static_cast<uint64_t>(bints[i][k])
+                                         : uint64_t{0};
+        });
   };
 
   auto check_case = [&](const char* label, M mode, const CCol* cols,
                         uint32_t nk, size_t mask, const uint32_t* use_sel,
                         bool with_cont, size_t cnt) {
-    auto [h, nx, s] = build_ht(mask, cols, nk);
+    const auto t = build_ht(mask, cols, nk);
     const bool pair = mode == M::kInner || mode == M::kProbeOuter;
     for (int pass = 0; pass < 2; ++pass) {
       std::array<uint32_t, kP> jp{}, jb{}, jcp{}, jcn{}, rp{}, rb{}, rcp{},
           rcn{};
       size_t jcc = 0, rcc = 0;
       const size_t jn = kc->ProbeTupleComposite(
-          mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, cols, nk,
-          use_sel, 0, cnt, jp.data(), pair ? jb.data() : nullptr,
+          mode, t.View(), cols, nk, use_sel, 0, cnt, jp.data(),
+          pair ? jb.data() : nullptr,
           (pair && with_cont) ? jcp.data() : nullptr,
           (pair && with_cont) ? jcn.data() : nullptr, pair ? &jcc : nullptr);
       const size_t rn = ref->ProbeTupleComposite(
-          mode, h.data(), nx.data(), s.data(), bptrs.data(), mask, cols, nk,
-          use_sel, 0, cnt, rp.data(), pair ? rb.data() : nullptr,
+          mode, t.View(), cols, nk, use_sel, 0, cnt, rp.data(),
+          pair ? rb.data() : nullptr,
           (pair && with_cont) ? rcp.data() : nullptr,
           (pair && with_cont) ? rcn.data() : nullptr, pair ? &rcc : nullptr);
       ASSERT_EQ(jn, rn) << label << " pass=" << pass;
@@ -25826,7 +25841,7 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   // 1-key dict (1B, no remap), 2-key mixed, 3-key mixed (IR target), 8-key
   // specialized boundary, and 9-key generic fallback across all 5 join modes.
   {
-    const CCol c1[1]{{1, pd1[0].data(), nullptr, nullptr, 4, 0, dhash.data(),
+    const CCol c1[1]{{1, pd1[0].data(), nullptr, nullptr, 4, dhash.data(),
                       bcodes[0].data()}};
     check_case("1k_dict1_empty", M::kInner, c1, 1, 1, nullptr, true, 0);
     check_case("1k_dict1_one", M::kInner, c1, 1, 1, nullptr, true, 1);
@@ -25834,9 +25849,9 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   }
   {
     const CCol c2[2]{
-        {2, pd2[0].data(), &pnulls[0], remap.data(), 4, 0, dhash.data(),
+        {2, pd2[0].data(), &pnulls[0], remap.data(), 4, dhash.data(),
          bcodes[0].data()},
-        {8, pints[1].data(), &pnulls[1], nullptr, 0, 8, nullptr, nullptr},
+        {8, pints[1].data(), &pnulls[1], nullptr, 0, nullptr, nullptr},
     };
     for (const M mode :
          {M::kInner, M::kSemi, M::kAnti, M::kNullAwareAnti, M::kProbeOuter}) {
@@ -25846,11 +25861,10 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   }
   {
     const CCol c3[3]{
-        {1, pd1[0].data(), nullptr, remap.data(), 4, 0, dhash.data(),
+        {1, pd1[0].data(), nullptr, remap.data(), 4, dhash.data(),
          bcodes[0].data()},
-        {2, pd2[1].data(), nullptr, nullptr, 4, 0, dhash.data(),
-         bcodes[1].data()},
-        {8, pints[2].data(), nullptr, nullptr, 0, 16, nullptr, nullptr},
+        {2, pd2[1].data(), nullptr, nullptr, 4, dhash.data(), bcodes[1].data()},
+        {8, pints[2].data(), nullptr, nullptr, 0, nullptr, nullptr},
     };
     check_case("3k_mixed_ir", M::kInner, c3, 3, 1, nullptr, true, kP);
   }
@@ -25866,7 +25880,6 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
                  (k == 0) ? &pnulls[k] : nullptr,
                  (k % 4 == 0) ? remap.data() : nullptr,
                  4,
-                 0,
                  dhash.data(),
                  bcodes[k].data()};
       } else {
@@ -25875,7 +25888,6 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
                  (k == 1) ? &pnulls[k] : nullptr,
                  nullptr,
                  0,
-                 k * 8U,
                  nullptr,
                  nullptr};
       }
@@ -25888,11 +25900,11 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   {
     std::array<CCol, 9> c9{};
     for (uint32_t k = 0; k < 9; ++k) {
-      c9[k] = (k % 3 == 0)
-                  ? CCol{4, pd4[k].data(), &pnulls[k],      remap.data(), 4,
-                         0, dhash.data(),  bcodes[k].data()}
-                  : CCol{8, pints[k].data(), nullptr, nullptr,
-                         0, k * 8U,          nullptr, nullptr};
+      c9[k] =
+          (k % 3 == 0)
+              ? CCol{4, pd4[k].data(), &pnulls[k],      remap.data(),
+                     4, dhash.data(),  bcodes[k].data()}
+              : CCol{8, pints[k].data(), nullptr, nullptr, 0, nullptr, nullptr};
     }
     check_case("9k_fallback_inner", M::kInner, c9.data(), 9, 1, nullptr, true,
                kP);
@@ -25906,17 +25918,16 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
     const uint8_t miss_code = 1;  // remap[1] == kNil
     const uint8_t bad_code = 4;   // >= dict_size (4)
     const CCol cbad[2]{
-        {1, &miss_code, nullptr, remap.data(), 4, 0, dhash.data(),
+        {1, &miss_code, nullptr, remap.data(), 4, dhash.data(),
          bcodes[0].data()},
-        {1, &bad_code, nullptr, nullptr, 4, 0, dhash.data(), bcodes[1].data()},
+        {1, &bad_code, nullptr, nullptr, 4, dhash.data(), bcodes[1].data()},
     };
-    auto [h, nx, s] = build_ht(1, cbad, 2);
+    const auto t = build_ht(1, cbad, 2);
     for (int pass = 0; pass < 2; ++pass) {
       uint32_t op = 0, ob = 0;
       size_t cc = 0;
-      EXPECT_EQ(kc->ProbeTupleComposite(
-                    M::kInner, h.data(), nx.data(), s.data(), bptrs.data(), 1,
-                    cbad, 2, nullptr, 0, 1, &op, &ob, nullptr, nullptr, &cc),
+      EXPECT_EQ(kc->ProbeTupleComposite(M::kInner, t.View(), cbad, 2, nullptr,
+                                        0, 1, &op, &ob, nullptr, nullptr, &cc),
                 SIZE_MAX);
     }
   }
@@ -25945,24 +25956,23 @@ TEST(JitTest, K17TupleCompositeSpecParityFallbackAndCacheKeyIsolation) {
   // Cache-key isolation across flipped remap, null_bm, sel, code_bytes, mode,
   // and out_cont_probe.
   const CCol iso_no_remap[2]{
-      {1, pd1[0].data(), nullptr, nullptr, 4, 0, dhash.data(),
-       bcodes[0].data()},
-      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+      {1, pd1[0].data(), nullptr, nullptr, 4, dhash.data(), bcodes[0].data()},
+      {8, pints[1].data(), nullptr, nullptr, 0, nullptr, nullptr},
   };
   const CCol iso_with_remap[2]{
-      {1, pd1[0].data(), nullptr, remap.data(), 4, 0, dhash.data(),
+      {1, pd1[0].data(), nullptr, remap.data(), 4, dhash.data(),
        bcodes[0].data()},
-      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+      {8, pints[1].data(), nullptr, nullptr, 0, nullptr, nullptr},
   };
   const CCol iso_with_null[2]{
-      {1, pd1[0].data(), &pnulls[0], remap.data(), 4, 0, dhash.data(),
+      {1, pd1[0].data(), &pnulls[0], remap.data(), 4, dhash.data(),
        bcodes[0].data()},
-      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+      {8, pints[1].data(), nullptr, nullptr, 0, nullptr, nullptr},
   };
   const CCol iso_u16[2]{
-      {2, pd2[0].data(), nullptr, remap.data(), 4, 0, dhash.data(),
+      {2, pd2[0].data(), nullptr, remap.data(), 4, dhash.data(),
        bcodes[0].data()},
-      {8, pints[1].data(), nullptr, nullptr, 0, 8, nullptr, nullptr},
+      {8, pints[1].data(), nullptr, nullptr, 0, nullptr, nullptr},
   };
   check_case("iso_no_remap", M::kInner, iso_no_remap, 2, 1, nullptr, true, kP);
   check_case("iso_with_remap", M::kInner, iso_with_remap, 2, 1, nullptr, true,
@@ -29781,16 +29791,14 @@ TEST(JitTest, Phase1W3BNoVolatileLoadsAndK17StatsEmitted) {
   }
 
   const std::array<uint64_t, 2> dhash{HashBytes64("x"), HashBytes64("y")};
-  std::vector<uint8_t> bbuf(16, 0);
   const int64_t bk0 = 5;
-  std::memcpy(bbuf.data(), &bk0, sizeof(bk0));
-  const std::array<const uint8_t*, 1> bptrs{bbuf.data()};
   const std::array<uint32_t, 1> bcodes{0};
-  std::vector<uint32_t> cheads(16, UINT32_MAX);
   const uint64_t ch = HashCombine64(HashInt64(bk0), dhash[0]);
-  cheads[ch & 15U] = 0;
-  const std::array<uint32_t, 1> cnext{UINT32_MAX};
-  const std::array<uint16_t, 1> csalt{HashSpec::Salt16(ch)};
+  const auto ctable = MakeTupleTableForTest(
+      15, 2, 1, [&](uint32_t) { return ch; },
+      [&](uint32_t, uint32_t k) {
+        return k == 0 ? static_cast<uint64_t>(bk0) : uint64_t{0};
+      });
   const std::array<int64_t, 4> pk0{5, 6, 5, 5};
   const std::array<uint8_t, 4> pk1{0, 0, 1, 0};
   const std::array<CCol, 2> cols{{
@@ -29799,7 +29807,6 @@ TEST(JitTest, Phase1W3BNoVolatileLoadsAndK17StatsEmitted) {
        .null_bm = nullptr,
        .remap = nullptr,
        .dict_size = 0,
-       .build_offset = 0,
        .dict_hashes = nullptr,
        .build_codes = nullptr},
       {.code_bytes = 1,
@@ -29807,17 +29814,15 @@ TEST(JitTest, Phase1W3BNoVolatileLoadsAndK17StatsEmitted) {
        .null_bm = nullptr,
        .remap = nullptr,
        .dict_size = 2,
-       .build_offset = 0,
        .dict_hashes = dhash.data(),
        .build_codes = bcodes.data()},
   }};
   for (int pass = 0; pass < 2; ++pass) {
     std::array<uint32_t, 4> op{}, ob{};
     size_t cc = 0;
-    ASSERT_EQ(comp->ProbeTupleComposite(
-                  M::kInner, cheads.data(), cnext.data(), csalt.data(),
-                  bptrs.data(), 15, cols.data(), 2, nullptr, 0, 4, op.data(),
-                  ob.data(), nullptr, nullptr, &cc),
+    ASSERT_EQ(comp->ProbeTupleComposite(M::kInner, ctable.View(), cols.data(),
+                                        2, nullptr, 0, 4, op.data(), ob.data(),
+                                        nullptr, nullptr, &cc),
               2U);
   }
 
@@ -29960,22 +29965,17 @@ TEST(JitTest, Phase1W3BGuardedNullInputsAndTierParityWithMicroBuffer) {
   std::vector<int64_t> oob_keys(kRows, 5);
   std::vector<uint32_t> heads(20000, UINT32_MAX);
   heads[5] = 99U;
-  std::vector<uint8_t> bbuf(8, 0);
   const int64_t bk0 = 5;
-  std::memcpy(bbuf.data(), &bk0, sizeof(bk0));
-  const std::array<const uint8_t*, 1> bptrs{bbuf.data()};
-  std::vector<uint32_t> cheads(16, UINT32_MAX);
   const uint64_t ch = HashInt64(bk0);
-  cheads[ch & 15U] = 0;
-  const std::array<uint32_t, 1> cnext{UINT32_MAX};
-  const std::array<uint16_t, 1> csalt{HashSpec::Salt16(ch)};
+  const auto ctable = MakeTupleTableForTest(
+      15, 1, 1, [&](uint32_t) { return ch; },
+      [&](uint32_t, uint32_t) { return static_cast<uint64_t>(bk0); });
   const std::array<CCol, 1> ccols{{
       {.code_bytes = 8,
        .data = oob_keys.data(),
        .null_bm = nullptr,
        .remap = nullptr,
        .dict_size = 0,
-       .build_offset = 0,
        .dict_hashes = nullptr,
        .build_codes = nullptr},
   }};
@@ -30026,13 +30026,11 @@ TEST(JitTest, Phase1W3BGuardedNullInputsAndTierParityWithMicroBuffer) {
 
       std::vector<uint32_t> jcp(kRows), rcp(kRows);
       const size_t jcn = comp->ProbeTupleComposite(
-          M::kSemi, cheads.data(), cnext.data(), csalt.data(), bptrs.data(), 15,
-          ccols.data(), 1, nullptr, 0, kRows, jcp.data(), nullptr, nullptr,
-          nullptr, nullptr);
+          M::kSemi, ctable.View(), ccols.data(), 1, nullptr, 0, kRows,
+          jcp.data(), nullptr, nullptr, nullptr, nullptr);
       const size_t rcn = ref->ProbeTupleComposite(
-          M::kSemi, cheads.data(), cnext.data(), csalt.data(), bptrs.data(), 15,
-          ccols.data(), 1, nullptr, 0, kRows, rcp.data(), nullptr, nullptr,
-          nullptr, nullptr);
+          M::kSemi, ctable.View(), ccols.data(), 1, nullptr, 0, kRows,
+          rcp.data(), nullptr, nullptr, nullptr, nullptr);
       ASSERT_EQ(jcn, rcn) << tier;
       jcp.resize(jcn);
       rcp.resize(rcn);

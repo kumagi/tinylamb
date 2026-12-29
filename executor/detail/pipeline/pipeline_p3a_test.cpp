@@ -1376,9 +1376,11 @@ TEST(PipelineP3aTest, ReleaseResidentMemoryDropsTupleIndexWithGrant) {
   OocHashJoinContext join(OocHashJoinSpec{});
   join.build_tuples.emplace();
   join.build_tuple_ptrs.push_back(nullptr);
-  join.tuple_ht_heads.push_back(0);
-  join.tuple_ht_next.push_back(UINT32_MAX);
-  join.tuple_ht_salt.push_back(0);
+  join.tuple_table.dir = std::make_unique<uint64_t[]>(16);
+  join.tuple_table.slab =
+      std::make_unique<OocHashJoinContext::TupleHashTable::Line[]>(1);
+  join.tuple_table.buckets = 16;
+  join.tuple_table.rows = 1;
   join.tuple_index_ready = true;
 
   join.ReleaseResidentMemory();
@@ -1386,9 +1388,9 @@ TEST(PipelineP3aTest, ReleaseResidentMemoryDropsTupleIndexWithGrant) {
   EXPECT_FALSE(join.tuple_index_ready);
   EXPECT_FALSE(join.build_tuples);
   EXPECT_EQ(join.build_tuple_ptrs.capacity(), 0U);
-  EXPECT_EQ(join.tuple_ht_heads.capacity(), 0U);
-  EXPECT_EQ(join.tuple_ht_next.capacity(), 0U);
-  EXPECT_EQ(join.tuple_ht_salt.capacity(), 0U);
+  EXPECT_TRUE(join.tuple_table.Empty());
+  EXPECT_EQ(join.tuple_table.slab, nullptr);
+  EXPECT_EQ(join.tuple_table.rows, 0U);
 }
 
 TEST(PipelineP3aTest, ParallelIndexOwnsDisjointRangesWithinGrant) {
