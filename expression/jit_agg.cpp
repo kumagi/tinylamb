@@ -1137,6 +1137,16 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
   const SsaValueId col_scales_ptr =
       sl.any_dec64 ? b.DescLoad(env.desc, 12U * 8U, SsaType::Ptr(env.dom_in))
                    : kInvalidSsaValue;
+  vector<SsaValueId> hoisted_col_scales(specs.size(), kInvalidSsaValue);
+  if (col_scales_ptr != kInvalidSsaValue) {
+    for (size_t a = 0; a < specs.size(); ++a) {
+      if (IsDec64SumSpec(specs[a])) {
+        hoisted_col_scales[a] =
+            b.LoadAt(col_scales_ptr, b.ConstI64(static_cast<int64_t>(a)),
+                     SsaType::U8(), 1);
+      }
+    }
+  }
   const SsaValueId w0_per_agg =
       sl.num_k5b > 0U ? b.DescLoad(env.desc, 5U * 8U, SsaType::Ptr(env.dom_in))
                       : kInvalidSsaValue;
@@ -1255,11 +1265,9 @@ std::optional<LambSsaProgram> BuildGroupedAggSoaSsa(
         const SsaValueId payload =
             is_sum ? sum128_red
                    : (ext_red != kInvalidSsaValue ? ext_red : word(0));
-        const SsaValueId in_sc =
-            (is_sum && IsDec64SumSpec(specs[a]))
-                ? b.LoadAt(col_scales_ptr, b.ConstI64(static_cast<int64_t>(a)),
-                           SsaType::U8(), 1)
-                : kInvalidSsaValue;
+        const SsaValueId in_sc = (is_sum && IsDec64SumSpec(specs[a]))
+                                     ? hoisted_col_scales[a]
+                                     : kInvalidSsaValue;
         rec.StoreSumOrExtreme(f, specs[a], payload, kInvalidSsaValue, tag,
                               first, in_sc, /*is_delta128=*/is_sum);
       }
@@ -2379,8 +2387,8 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
 
   const bool has_l26_ws = tile_split && is_entry;
   GroupAggFnEnv env = OpenGroupAggSsa(
-      fn_name, (is_dense_mode || weighted) ? 0U : sizeof(Impl::GroupAggDesc),
-      layout, has_sum_double,
+      fn_name, is_dense_mode ? 0U : sizeof(Impl::GroupAggDesc), layout,
+      has_sum_double,
       /*other_writes=*/is_dense_mode || defer_exact || has_l26_ws,
       /*prefetches=*/is_entry, prefer_w, "tinylamb.group_agg",
       /*is_explicit_simd=*/true, /*need_scr=*/has_l26_ws,
@@ -2911,12 +2919,13 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
         return b.DescLoad(desc, 4U * 8U, SsaType::I64());
       };
       SsaValueId queued_before = kInvalidSsaValue;
+      SsaValueId fallback_list = kInvalidSsaValue;
       if (row_atomic_lazy) {
         if (has_fallback) {
-          const SsaValueId list =
-              b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
-          const SsaValueId used_ptr = b.Select(
-              b.IsNullPtr(list), b.ConstTablePtr(ct_fb0, env.dom_miss), list);
+          fallback_list = b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
+          const SsaValueId used_ptr =
+              b.Select(b.IsNullPtr(fallback_list),
+                       b.ConstTablePtr(ct_fb0, env.dom_miss), fallback_list);
           queued_before = b.Load(used_ptr, SsaType::I64(), 8);
         }
         rows = EmitRowAtomicLazySumsSsa(env, specs, layout, lazy_indices, rows,
@@ -3009,8 +3018,7 @@ std::optional<LambSsaProgram> BuildGroupedAggStageSsa(
               b.BeginWhile("ga.run", std::array{tile_offset(), queued_before});
           const SsaValueId rbegin = rwh.carried[0];
           const SsaValueId rk = rwh.carried[1];
-          const SsaValueId list =
-              b.DescLoad(desc, 8U * 8U, SsaType::Ptr(env.dom_miss));
+          const SsaValueId list = fallback_list;
           auto qif = b.BeginIf("ga.run.q", b.IsNullPtr(list),
                                std::array{SsaType::Bool()});
           b.BeginElse(qif, std::array{b.ConstBool(false)});
