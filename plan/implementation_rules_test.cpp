@@ -7063,6 +7063,25 @@ TEST_F(ImplementationRulesTest,
     EXPECT_GT(cov_sp->cost_breakdown.spill_io, 0.0);
     EXPECT_GT(cov_sp->local_cost, cov->local_cost);
 
+    // Wide range leg paired with a selective equality leg must be costed by
+    // EstimateBitmapRangeRows(b < 35) (~3500 rows), not whole-filter live*fsel
+    // (~35 rows).
+    const Expression eq_and_wide_range = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("cal_bm", "a")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("cal_bm", "b")),
+                            BinaryOperation::kLessThan,
+                            ConstantValueExp(Value(int64_t{35}))));
+    const auto cov_range_alts =
+        run_scan(eq_and_wide_range, cover_ab, base_st, size_t{64} << 20);
+    const auto* cov_range =
+        find_kind(cov_range_alts, PlanKind::kMultiIndexCoveringScan);
+    ASSERT_NE(cov_range, nullptr);
+    EXPECT_GT(cov_range->plan->AccessRowCount(), 1000U);
+    EXPECT_GT(cov_range->local_cost, cov->local_cost);
+
     ASSERT_SUCCESS(rtx.Abort());
   }
 

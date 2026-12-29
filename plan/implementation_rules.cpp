@@ -2155,9 +2155,7 @@ std::optional<Alt> BuildMultiIndexCovering(
   const size_t live_sz = st.LiveRows();
   const double live = ToD(live_sz);
   const auto rrows = [&](const BitmapIndexRange& r) {
-    return (!r.begin_key.empty() && r.begin_key == r.end_key)
-               ? EqualityPrefixRows(st, *r.index, r.begin_key)
-               : live * fsel;
+    return EstimateBitmapRangeRows(st, r);
   };
   rg::stable_sort(chosen, {}, rrows);
   const double crows = std::max(1.0, live * fsel);
