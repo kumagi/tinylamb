@@ -32167,4 +32167,245 @@ TEST(JitTest, SwcScatterParityAcrossTiersAndIrGates) {
   }
 }
 
+TEST(JitTest, SingleRleEncodedStageLoopRunParityAndIrGate) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+
+  using K = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using EK = StageProgram::EncodedReadKind;
+
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  const char* ext_dump = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR");
+  const bool has_ext_dump = ext_dump != nullptr && ext_dump[0] != '\0';
+
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const int64_t lit_thresh = 10;
+  const int64_t lit_factor = 3;
+  const auto ast_filter =
+      BinaryExpressionExp(ColumnValueExp("x"), BO::kGreaterThanEquals,
+                          ConstantValueExp(Value(lit_thresh)));
+  const auto ast_proj = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("x"), BO::kMultiply,
+                          ConstantValueExp(Value(lit_factor))),
+      BO::kAdd, ConstantValueExp(Value(int64_t{5})));
+
+  // Single predicate stays on Path B (`single_rle`, SsaRegionKind::kLoopRun)
+  // rather than the multi-conjunct Path S1/S2 (`es.tile`).
+  LambScalar filter_prog(
+      {{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+       {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
+       {K::kBinary, 0, 1, BO::kGreaterThanEquals, ValueType::kInt64}});
+  filter_prog.SyncSlotCounts();
+
+  LambScalar proj_prog({{K::kInput, 0, 0, BO::kAdd, ValueType::kInt64},
+                        {K::kFrameSlot, 0, 0, BO::kAdd, ValueType::kInt64},
+                        {K::kBinary, 0, 1, BO::kMultiply, ValueType::kInt64},
+                        {K::kImm, 0, 0, BO::kAdd, ValueType::kInt64},
+                        {K::kBinary, 2, 3, BO::kAdd, ValueType::kInt64}},
+                       {}, {}, {}, {5});
+  proj_prog.SyncSlotCounts();
+
+  struct RleCase {
+    const char* name;
+    size_t count;
+    bool has_nulls;
+    std::vector<int64_t> vals;
+    std::vector<uint32_t> ends;
+    std::vector<uint64_t> null_bm;
+  };
+
+  std::vector<int64_t> many_vals(66, 0);
+  std::vector<uint32_t> many_ends(66, 0);
+  std::vector<uint64_t> many_nulls(2, 0);
+  for (size_t r = 0; r < 66U; ++r) {
+    many_vals[r] = static_cast<int64_t>((r % 5U) * 4U);
+    many_ends[r] = static_cast<uint32_t>((r + 1U) * 2U);
+    if (r == 0U || r == 31U || r == 64U) {
+      many_nulls[r >> 6U] |= uint64_t{1} << (r & 63U);
+    }
+  }
+  many_ends.back() = 140U;
+
+  const std::vector<RleCase> cases{
+      {"empty_zero_runs", 0, false, {}, {}, {}},
+      {"empty_nonzero_runs", 0, true, {10, 20}, {5, 10}, {0}},
+      {"single_run_pass", 1, false, {12}, {1}, {}},
+      {"single_run_fail", 7, false, {9}, {7}, {}},
+      {"single_run_null", 65, true, {42}, {65}, {1}},
+      {"single_run_tail_63", 63, true, {10}, {100}, {0}},
+      {"multi_run_mixed_64_boundary",
+       64,
+       true,
+       {10, 5, 99, 15, 0},
+       {3, 3, 61, 63, 64},
+       {uint64_t{1} << 2U}},
+      {"multi_run_unaligned_131",
+       131,
+       true,
+       {10, 25, 99, 5, 40, -7, 100},
+       {1, 64, 66, 66, 127, 130, 150},
+       {(uint64_t{1} << 2U) | (uint64_t{1} << 5U)}},
+      {"multi_run_word1_nulls_135", 135, true, std::move(many_vals),
+       std::move(many_ends), std::move(many_nulls)},
+  };
+
+  auto decode_row = [](const RleCase& tc, uint32_t row_idx,
+                       bool* is_null) -> int64_t {
+    uint32_t prev = 0;
+    for (size_t r = 0; r < tc.ends.size(); ++r) {
+      if (row_idx >= prev && row_idx < tc.ends[r]) {
+        const bool nul = tc.has_nulls && r < tc.null_bm.size() * 64U &&
+                         ((tc.null_bm[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+        *is_null = nul;
+        return nul ? 0 : tc.vals[r];
+      }
+      prev = tc.ends[r];
+    }
+    *is_null = true;
+    return 0;
+  };
+
+  const std::vector<uint32_t> sel_131{0, 2, 63, 64, 65, 66, 126, 127, 130};
+  const std::array<const char*, 3> tiers{"A", "b", "D"};
+
+  for (const char* tier : tiers) {
+    for (const bool has_nulls : {false, true}) {
+      for (const bool is_filter : {true, false}) {
+        const StageProgram::EncodedReadSpec spec{
+            .kind = EK::kRle, .width_spec = 8, .has_nulls = has_nulls};
+        const LambScalar& prog = is_filter ? filter_prog : proj_prog;
+        const int64_t lit = is_filter ? lit_thresh : lit_factor;
+
+        std::optional<IrDumpCapture> dump;
+        if (!has_ext_dump) {
+          dump.emplace();
+        } else {
+          (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+        }
+        const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+        const auto stage =
+            JitEncodedStage::Compile(prog, std::span(&spec, 1), is_filter);
+        ASSERT_TRUE(stage.has_value())
+            << "tier=" << tier << " nulls=" << has_nulls
+            << " filter=" << is_filter;
+
+        if (dump.has_value()) {
+          const auto pre_irs =
+              dump->ReadMatching("tinylamb_encoded_stage-", ".pre.ll");
+          const auto opt_irs =
+              dump->ReadMatching("tinylamb_encoded_stage-", ".ll");
+          ASSERT_FALSE(pre_irs.empty()) << tier;
+          ASSERT_FALSE(opt_irs.empty()) << tier;
+          const std::string& pre = pre_irs.back();
+          EXPECT_NE(pre.find("es.rle.h:"), std::string::npos) << tier;
+          EXPECT_NE(pre.find("es.rle.b:"), std::string::npos) << tier;
+          EXPECT_NE(pre.find("es.rle.iv"), std::string::npos) << tier;
+          EXPECT_NE(pre.find("es.rrun"), std::string::npos) << tier;
+          EXPECT_EQ(pre.find("es.tile.b:"), std::string::npos) << tier;
+          EXPECT_EQ(pre.find("es.sc.h:"), std::string::npos) << tier;
+
+          const std::string& opt = opt_irs.back();
+          EXPECT_EQ(opt.find("alloca "), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("load volatile"), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("store volatile"), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("inttoptr"), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("fast "), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("reassoc "), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("contract "), std::string::npos) << tier;
+          EXPECT_EQ(opt.find("nsz "), std::string::npos) << tier;
+        }
+
+        for (const RleCase& tc : cases) {
+          if (tc.has_nulls != has_nulls) continue;
+          const EncodedColRuntime col{
+              .data = tc.vals.empty() ? nullptr : tc.vals.data(),
+              .null_bm = (has_nulls && !tc.null_bm.empty()) ? tc.null_bm.data()
+                                                            : nullptr,
+              .aux_ptr = tc.ends.empty() ? nullptr : tc.ends.data(),
+              .param1 = tc.vals.size(),
+              .phys_rows = static_cast<uint32_t>(tc.count)};
+
+          const std::vector<const std::vector<uint32_t>*> sel_modes =
+              std::string_view(tc.name) == "multi_run_unaligned_131"
+                  ? std::vector<const std::vector<uint32_t>*>{nullptr, &sel_131}
+                  : std::vector<const std::vector<uint32_t>*>{nullptr};
+
+          for (const auto* sel_ptr : sel_modes) {
+            const uint32_t* sel_raw = sel_ptr ? sel_ptr->data() : nullptr;
+            const size_t cnt = sel_ptr ? sel_ptr->size() : tc.count;
+            const size_t nw = (cnt + 63U) / 64U;
+
+            if (is_filter) {
+              std::vector<uint32_t> jr(cnt), cr(cnt), ast_rows;
+              size_t jn = 0, cn = 0;
+              ASSERT_TRUE(stage->Run(std::span(&col, 1), &lit, sel_raw, cnt,
+                                     jr.data(), nullptr, nullptr, &jn))
+                  << tc.name << " tier=" << tier;
+              ASSERT_TRUE(ExecuteEncodedStageTierC0(
+                  prog, std::span(&spec, 1), std::span(&col, 1), &lit, sel_raw,
+                  cnt, true, cr.data(), nullptr, nullptr, &cn))
+                  << tc.name << " tier=" << tier;
+              for (size_t i = 0; i < cnt; ++i) {
+                const uint32_t row_idx =
+                    sel_raw ? sel_raw[i] : static_cast<uint32_t>(i);
+                bool nul = false;
+                const int64_t val = decode_row(tc, row_idx, &nul);
+                const Row row({nul ? Value() : Value(val)});
+                const auto ev = ast_filter->TryEvaluate(row, schema);
+                ASSERT_TRUE(ev.HasValue()) << tc.name;
+                if (!ev.Value().IsNull() && ev.Value().AsInt64() != 0) {
+                  ast_rows.push_back(static_cast<uint32_t>(i));
+                }
+              }
+              jr.resize(jn);
+              cr.resize(cn);
+              EXPECT_EQ(jr, ast_rows) << tc.name << " tier=" << tier
+                                      << " sel=" << (sel_raw != nullptr);
+              EXPECT_EQ(cr, ast_rows) << tc.name << " tier=" << tier
+                                      << " sel=" << (sel_raw != nullptr);
+            } else {
+              std::vector<uint64_t> jv(cnt), jn_bm(nw, ~uint64_t{0});
+              std::vector<uint64_t> cv(cnt), cn_bm(nw, ~uint64_t{0});
+              size_t jn = 0, cn = 0;
+              ASSERT_TRUE(stage->Run(std::span(&col, 1), &lit, sel_raw, cnt,
+                                     nullptr, jv.data(), jn_bm.data(), &jn))
+                  << tc.name << " tier=" << tier;
+              ASSERT_TRUE(ExecuteEncodedStageTierC0(
+                  prog, std::span(&spec, 1), std::span(&col, 1), &lit, sel_raw,
+                  cnt, false, nullptr, cv.data(), cn_bm.data(), &cn))
+                  << tc.name << " tier=" << tier;
+              ASSERT_EQ(jn, cnt) << tc.name << " tier=" << tier;
+              ASSERT_EQ(cn, cnt) << tc.name << " tier=" << tier;
+              EXPECT_EQ(jn_bm, cn_bm) << tc.name << " tier=" << tier;
+              for (size_t i = 0; i < cnt; ++i) {
+                const uint32_t row_idx =
+                    sel_raw ? sel_raw[i] : static_cast<uint32_t>(i);
+                bool nul = false;
+                const int64_t val = decode_row(tc, row_idx, &nul);
+                const Row row({nul ? Value() : Value(val)});
+                const auto ev = ast_proj->TryEvaluate(row, schema);
+                ASSERT_TRUE(ev.HasValue()) << tc.name;
+                const bool j_null =
+                    ((jn_bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+                const bool c_null =
+                    ((cn_bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+                EXPECT_EQ(j_null, ev.Value().IsNull())
+                    << tc.name << " tier=" << tier << " i=" << i;
+                EXPECT_EQ(c_null, ev.Value().IsNull())
+                    << tc.name << " tier=" << tier << " i=" << i;
+                if (!ev.Value().IsNull()) {
+                  EXPECT_EQ(static_cast<int64_t>(jv[i]), ev.Value().AsInt64())
+                      << tc.name << " tier=" << tier << " i=" << i;
+                  EXPECT_EQ(static_cast<int64_t>(cv[i]), ev.Value().AsInt64())
+                      << tc.name << " tier=" << tier << " i=" << i;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace tinylamb

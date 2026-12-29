@@ -2037,7 +2037,7 @@ std::optional<LambSsaProgram> BuildEncodedStageSsaProgram(
   // Path B: single RLE column evaluated once per run (FreqScope::kRun).
   if (single_rle) {
     const std::array<SsaValueId, 2> rle_inits{f.b.ConstI64(0), f.b.ConstI64(0)};
-    auto lp = f.b.BeginLoop(SsaRegionKind::kLoopVec, "es.rle", f.b.ConstI64(0),
+    auto lp = f.b.BeginLoop(SsaRegionKind::kLoopRun, "es.rle", f.b.ConstI64(0),
                             f.col[0].param1, rle_inits, /*lanes=*/1);
     const SsaValueId begin = lp.carried[0];
     const SsaValueId raw_end = f.b.ZExt(
