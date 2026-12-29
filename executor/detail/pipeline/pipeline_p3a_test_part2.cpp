@@ -954,7 +954,18 @@ TEST(PipelineP3aTest, FailedHashBuildTransitionRetainsRowsAndByteCount) {
   DataChunk resident, incoming;
   size_t expected_bytes = 0;
   for (int i = 0; i < 5; ++i) {
-    Row row({Value(i), Value(std::string(180000, 'x'))});
+    // Deterministic incompressible payload so Zstd outer framing still emits
+    // multiple SpillStore writes and trips SetTestSpillIoFailCountdown(2).
+    std::string payload(180000, '\0');
+    uint64_t rng =
+        0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(i) * 1315423911ULL;
+    for (size_t off = 0; off < payload.size(); off += sizeof(uint64_t)) {
+      rng ^= rng << 13U;
+      rng ^= rng >> 7U;
+      rng ^= rng << 17U;
+      std::memcpy(payload.data() + off, &rng, sizeof(uint64_t));
+    }
+    Row row({Value(i), Value(std::move(payload))});
     expected_bytes += EstimateRowMemoryBytes(row) + sizeof(RowPosition);
     (i < 4 ? resident : incoming).Append(row);
   }

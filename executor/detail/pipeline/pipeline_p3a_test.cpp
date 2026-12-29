@@ -11878,17 +11878,20 @@ TEST(PipelineP3aTest, ConsumeTryGrowAvoidsFalseSpillAndRespectsGuards) {
     const uint64_t spill_after_combine = ctx.spill_store.Stats().bytes_written;
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
                           sink.Finalize(&ctx));
+    const uint64_t spill_after_finalize = ctx.spill_store.Stats().bytes_written;
 
     if (mode == Mode::kGrowOk1T || mode == Mode::kGrowOk4T) {
       EXPECT_GT(ctx.grant.GrantedBytes(), before_grant);
       EXPECT_EQ(spill_after_combine, 0U);
-      EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+      EXPECT_EQ(spill_after_finalize, 0U);
     } else if (mode == Mode::kGrowDeniedCap || mode == Mode::kNoAutoGrow ||
                mode == Mode::kOpOverride) {
       EXPECT_EQ(ctx.grant.GrantedBytes(), before_grant);
       EXPECT_GT(spill_after_combine, 0U);
     } else {
-      EXPECT_GT(spill_after_combine, 0U);
+      // Single-worker Combine() returns without finalizing the partitioner;
+      // with Zstd outer framing these 8192 rows stay buffered until Finalize().
+      EXPECT_GT(spill_after_finalize, 0U);
     }
 
     ASSERT_SUCCESS(src->Open(&ctx));
