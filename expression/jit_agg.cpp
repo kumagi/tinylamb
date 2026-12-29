@@ -4945,7 +4945,7 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
       .stored_keys = args.stored_keys,
       .stored_key_nulls = args.stored_key_nulls,
   };
-  const Impl::FusedGroupAggDesc desc{
+  const Impl::FusedGroupAggHotDesc hot_desc{
       .expr_inputs = args.expr_inputs,
       .expr_literals = args.expr_literals,
       .direct_key_vals = args.direct_key_vals,
@@ -4955,14 +4955,43 @@ size_t JitInt64Kernels::RunFusedGroupedAggStage(
       .agg_col_scales = args.agg_col_scales,
       .selection = args.selection,
       .table = &table_desc,
-      .miss = eff_miss_cap > 0 ? &miss_desc : nullptr,
       .w0_per_agg = w0_arr.data(),
       .star_steps = star_specs.empty() ? nullptr : args.star_steps,
+  };
+  const Impl::FusedGroupAggColdCtx cold_ctx{
+      .miss = eff_miss_cap > 0 ? &miss_desc : nullptr,
       .out_step_hits = star_specs.empty() ? nullptr : args.out_step_hits,
       .out_step_null_rej =
           star_specs.empty() ? nullptr : args.out_step_null_rej,
   };
-  const uint64_t done = CallJit(fn, &desc, soa_buf.data(), U64(args.count));
+  const bool is_hash_var = (vidx & 2U) == 0U;
+  const bool any_sum_double =
+      std::ranges::any_of(aggs, [](const StageAggBinding& ab) {
+        return ab.spec.kind == JitStageAggKind::kSumDouble;
+      });
+  const bool split_star_p0 =
+      star_specs.size() >= 2U || (star_specs.size() == 1U && is_hash_var &&
+                                  (keys.size() != 1U || any_sum_double));
+  const size_t tile_planes = (split_star_p0 ? 3U : 2U) + star_specs.size() +
+                             (is_hash_var ? (4U + 2U * keys.size()) : 0U);
+  const size_t tile_words = Impl::kFusedTileRows * tile_planes;
+  struct alignas(64) TileLine {
+    uint32_t w[16]{};
+  };
+  alignas(64) array<uint32_t, Impl::kFusedTileRows * 2U> inline_tile_buf{};
+  vector<TileLine> heap_tile_buf;
+  uint32_t* tile_buf = inline_tile_buf.data();
+  if (tile_words > inline_tile_buf.size()) {
+    try {
+      heap_tile_buf.resize((tile_words + 15U) / 16U);
+    } catch (const std::bad_alloc&) {
+      reset_miss();
+      return SIZE_MAX;
+    }
+    tile_buf = heap_tile_buf.data()->w;
+  }
+  const uint64_t done = CallJit(fn, &hot_desc, &cold_ctx, soa_buf.data(),
+                                tile_buf, U64(args.count));
   if (done != U64(args.count)) {
     reset_miss();
     return 0;

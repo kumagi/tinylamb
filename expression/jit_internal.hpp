@@ -810,7 +810,7 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     const int64_t* stored_keys{nullptr};
     const uint16_t* stored_key_nulls{nullptr};
   };
-  struct FusedGroupAggDesc {
+  struct FusedGroupAggHotDesc {
     const LambScalar::Input* const* expr_inputs{nullptr};  // [0]
     const int64_t* const* expr_literals{nullptr};          // [1]
     const int64_t* const* direct_key_vals{nullptr};        // [2]
@@ -820,16 +820,24 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     const uint8_t* agg_col_scales{nullptr};                // [6]
     const uint32_t* selection{nullptr};                    // [7]
     const FusedTableDesc* table{nullptr};                  // [8]
-    const FusedMissDesc* miss{nullptr};                    // [9]
-    const uint64_t* w0_per_agg{nullptr};                   // [10]
-    const StarProbeStepRuntime* star_steps{nullptr};       // [11]
-    uint64_t* out_step_hits{nullptr};                      // [12]
-    uint64_t* out_step_null_rej{nullptr};                  // [13]
+    const uint64_t* w0_per_agg{nullptr};                   // [9]
+    const StarProbeStepRuntime* star_steps{nullptr};       // [10]
   };
-  static_assert(sizeof(FusedGroupAggDesc) == 14 * sizeof(uint64_t));
+  struct FusedGroupAggColdCtx {
+    const FusedMissDesc* miss{nullptr};    // [0]
+    uint64_t* out_step_hits{nullptr};      // [1]
+    uint64_t* out_step_null_rej{nullptr};  // [2]
+  };
+  static constexpr size_t kFusedTileRows = 1024U;
+  static_assert(sizeof(FusedGroupAggHotDesc) == 11 * sizeof(uint64_t));
+  static_assert(sizeof(FusedGroupAggColdCtx) == 3 * sizeof(uint64_t));
   static_assert(sizeof(StarProbeStepRuntime) == 6 * sizeof(uint64_t));
-  using FusedGroupAggFn = uint64_t (*)(const FusedGroupAggDesc*, uint64_t*,
-                                       uint64_t);
+  // `tile_buf` holds `kFusedTileRows` gids followed by source-row planes (plus
+  // hash/null-mask/key-ptr planes for split hash lookup) of `kFusedTileRows`
+  // `uint32_t`s each.
+  using FusedGroupAggFn = uint64_t (*)(const FusedGroupAggHotDesc*,
+                                       const FusedGroupAggColdCtx*, uint64_t*,
+                                       uint32_t*, uint64_t);
   enum class FusedGroupAggVariant : uint8_t {
     kHashSoa = 0,
     kHashSoaInl = 1,
@@ -1084,6 +1092,7 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   static constexpr size_t kSoaTileRows = ExactF64Sum::kWindowMaxRows;
   static constexpr size_t kSoaScratchWords = 4096;
   static_assert(kSoaTileRows == 1024);
+  static_assert(kFusedTileRows == kSoaTileRows);
   [[nodiscard]] static constexpr size_t SoaWordsForAgg(
       JitStageAggKind kind) noexcept {
     switch (kind) {

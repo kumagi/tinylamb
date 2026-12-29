@@ -26696,6 +26696,260 @@ TEST(JitTest, P12cFusedStarGroupedAggLayoutsNullsAndBail) {
   ASSERT_TRUE(k1);
 }
 
+TEST(JitTest, FusedStarHashMultiKeySumDoubleAndAntiNullSel) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+
+  // 1a. k_star == 1, hash (non-dense), ng == 2 (covers split_hash_p1 guard).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 1> s1{{
+        {.layout = StageProgram::HtLayout::kDirectArray, .key_source = 0},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 2> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 1},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{1, 0};
+    const std::array<StageAggBinding, 2> aggs{{
+        {.spec = {.kind = JitStageAggKind::kSumInt64,
+                  .meta_kind_byte = 1,
+                  .needs_count = true},
+         .expr_index = StageAggBinding::kDirectInput},
+        {.spec = {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+         .expr_index = StageAggBinding::kDirectInput},
+    }};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, s1, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& sl = kern->AggLayout();
+
+    // dim0: fk 10 -> row 0 (k1=100, w=5), fk 11 -> row 1 (k1=200, w=9), fk 12
+    // -> miss.
+    const std::array<uint32_t, 3> da_heads{0, 1, UINT32_MAX};
+    const std::array<int64_t, 2> d0_k1{100, 200};
+    const std::array<int64_t, 2> d0_w{5, 9};
+    const std::array<int64_t, 4> fk{10, 12, 11, 10};
+    const std::array<int64_t, 4> g_k0{1, 1, 2, 3};  // (3,100) misses HT
+    // Insert groups (1,100)->0, (2,200)->1 into an 8-slot open-address table.
+    struct Bucket {
+      uint32_t gid{UINT32_MAX};
+      uint16_t salt{0};
+      uint16_t pad{0};
+    };
+    std::array<Bucket, 8> htab{};
+    const std::array<int64_t, 4> stored_keys{1, 100, 2, 200};
+    const std::array<uint16_t, 2> stored_nulls{0, 0};
+    auto put = [&](int64_t a, int64_t b, uint32_t gid) {
+      uint64_t h = 0x9E3779B97F4A7C15ULL;
+      h = HashCombine64(h, HashInt64(a));
+      h = HashCombine64(h, HashInt64(b));
+      h = HashUint64(h);
+      size_t idx = h & 7U;
+      while (htab[idx].gid != UINT32_MAX) idx = (idx + 1U) & 7U;
+      htab[idx] = {gid, static_cast<uint16_t>((h >> 32) & 0xFFFFU), 0};
+    };
+    put(1, 100, 0);
+    put(2, 200, 1);
+
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 1> rt{{
+        {da_heads.data(), 10, 2, nullptr, fk.data(), nullptr},
+    }};
+    const std::array<const int64_t*, 2> dk{g_k0.data(), d0_k1.data()};
+    const std::array<const int64_t*, 2> da{d0_w.data(), nullptr};
+    std::vector<uint8_t> state(2 * sl.record_bytes, 0);
+    std::array<uint16_t, 8> miss{};
+    uint32_t miss_n = 0;
+    std::array<uint64_t, 1> hits{};
+    std::array<uint64_t, 1> nrej{};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da.data();
+    args.buckets = reinterpret_cast<const uint64_t*>(htab.data());
+    args.bucket_mask = 7;
+    args.stored_keys = stored_keys.data();
+    args.stored_key_nulls = stored_nulls.data();
+    args.miss_rows = miss.data();
+    args.miss_cap = 8;
+    args.miss_count = &miss_n;
+    args.state_buf = state.data();
+    args.num_groups = 2;
+    args.count = 4;
+    args.star_steps = rt.data();
+    args.num_star_steps = 1;
+    args.out_step_hits = hits.data();
+    args.out_step_null_rej = nrej.data();
+
+    EXPECT_EQ(kern->RunFusedGroupedAggStage(args), 4U);
+
+    EXPECT_EQ(hits[0], 3U);
+    EXPECT_EQ(nrej[0], 0U);
+    ASSERT_EQ(miss_n, 1U);
+    EXPECT_EQ(miss[0], 3U);
+    EXPECT_EQ(AggStateLayout::LoadInt128(state.data(), sl.fields[0]), 5);
+    EXPECT_EQ(AggStateLayout::LoadI64(state.data(), sl.fields[1].count_offset),
+              1);
+    const uint8_t* r1 = state.data() + sl.record_bytes;
+    EXPECT_EQ(AggStateLayout::LoadInt128(r1, sl.fields[0]), 9);
+    EXPECT_EQ(AggStateLayout::LoadI64(r1, sl.fields[1].count_offset), 1);
+  }
+
+  // 1b. k_star == 1, hash (non-dense), ng == 1, SUM(DOUBLE).
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 1> s1{{
+        {.layout = StageProgram::HtLayout::kDirectArray, .key_source = 0},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 1> agg_srcs{1};
+    const std::array<StageAggBinding, 1> aggs{{
+        {.spec = {.kind = JitStageAggKind::kSumDouble,
+                  .meta_kind_byte = 2,
+                  .needs_count = true,
+                  .lazy_exact_f64 = true},
+         .expr_index = StageAggBinding::kDirectInput},
+    }};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, s1, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& sl = kern->AggLayout();
+
+    const std::array<uint32_t, 3> da_heads{0, 1, UINT32_MAX};
+    const std::array<int64_t, 2> d0_w{std::bit_cast<int64_t>(1.5),
+                                      std::bit_cast<int64_t>(2.25)};
+    const std::array<int64_t, 3> fk{10, 12, 11};
+    const std::array<int64_t, 3> g_k0{7, 7, 7};
+    struct Bucket {
+      uint32_t gid{UINT32_MAX};
+      uint16_t salt{0};
+      uint16_t pad{0};
+    };
+    std::array<Bucket, 8> htab{};
+    const uint64_t h =
+        HashUint64(HashCombine64(0x9E3779B97F4A7C15ULL, HashInt64(7)));
+    htab[h & 7U] = {0, static_cast<uint16_t>((h >> 32) & 0xFFFFU), 0};
+    const std::array<int64_t, 1> stored_keys{7};
+    const std::array<uint16_t, 1> stored_nulls{0};
+
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 1> rt{{
+        {da_heads.data(), 10, 2, nullptr, fk.data(), nullptr},
+    }};
+    const std::array<const int64_t*, 1> dk{g_k0.data()};
+    const std::array<const int64_t*, 1> da{d0_w.data()};
+    std::vector<uint8_t> state(sl.record_bytes, 0);
+    std::array<uint16_t, 4> miss{};
+    uint32_t miss_n = 0;
+    std::array<uint64_t, 1> hits{};
+    std::array<uint64_t, 1> nrej{};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da.data();
+    args.buckets = reinterpret_cast<const uint64_t*>(htab.data());
+    args.bucket_mask = 7;
+    args.stored_keys = stored_keys.data();
+    args.stored_key_nulls = stored_nulls.data();
+    args.miss_rows = miss.data();
+    args.miss_cap = 4;
+    args.miss_count = &miss_n;
+    args.state_buf = state.data();
+    args.num_groups = 1;
+    args.count = 3;
+    args.star_steps = rt.data();
+    args.num_star_steps = 1;
+    args.out_step_hits = hits.data();
+    args.out_step_null_rej = nrej.data();
+
+    EXPECT_EQ(kern->RunFusedGroupedAggStage(args), 3U);
+
+    EXPECT_EQ(hits[0], 2U);
+    EXPECT_EQ(nrej[0], 0U);
+    EXPECT_EQ(miss_n, 0U);
+    EXPECT_EQ(AggStateLayout::LoadI64(state.data(), sl.fields[0].count_offset),
+              2);
+    EXPECT_EQ(std::bit_cast<double>(AggStateLayout::LoadI64(
+                  state.data(), sl.fields[0].value_offset)),
+              3.75);
+  }
+
+  // 2. k_star == 2, step[0].is_anti with selection[i] == kNullRowIndex and
+  // step[1].key_source == 0 must reject safely without OOB read/SIGSEGV.
+  {
+    const std::array<JitInt64Kernels::StarProbeStepSpec, 2> steps{{
+        {.layout = StageProgram::HtLayout::kBitset,
+         .key_source = 0,
+         .is_anti = true},
+        {.layout = StageProgram::HtLayout::kDirectArray,
+         .key_source = 0,
+         .key_nullable = true},
+    }};
+    const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> keys{{
+        {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput,
+         .row_source = 0},
+    }};
+    const std::array<uint8_t, 2> agg_srcs{0, 0};
+    const std::array<StageAggBinding, 2> aggs{{
+        {.spec = {.kind = JitStageAggKind::kSumInt64,
+                  .meta_kind_byte = 1,
+                  .needs_count = true},
+         .expr_index = StageAggBinding::kDirectInput},
+        {.spec = {.kind = JitStageAggKind::kCountStar, .needs_count = true},
+         .expr_index = StageAggBinding::kDirectInput},
+    }};
+    auto kern = JitInt64Kernels::CompileFusedGroupedAggStage(
+        keys, aggs, {}, {}, {}, steps, {}, agg_srcs);
+    ASSERT_TRUE(kern);
+    const AggStateLayout& sl = kern->AggLayout();
+
+    const uint64_t bs_word = 1ULL << 2;  // base=10 -> key 12 present (dropped)
+    const std::array<uint32_t, 3> da_heads{0, 1, UINT32_MAX};  // base=20
+    const std::array<int64_t, 3> k0{11, 12, 13};
+    const std::array<int64_t, 3> k1{20, 21, 22};
+    const std::array<int64_t, 3> vals{100, 200, 300};
+    const std::array<int64_t, 3> g_keys{0, 0, 0};
+    const std::array<uint32_t, 4> sel{0, kNullRowIndex, 1, 2};
+    const std::array<uint32_t, 1> dgids{0};
+    const uint64_t zero_nulls = 0;
+    const std::array<JitInt64Kernels::StarProbeStepRuntime, 2> rt{{
+        {&bs_word, 10, 63, nullptr, k0.data(), nullptr},
+        {da_heads.data(), 20, 2, nullptr, k1.data(), &zero_nulls},
+    }};
+    const std::array<const int64_t*, 1> dk{g_keys.data()};
+    const std::array<const int64_t*, 2> da{vals.data(), nullptr};
+    std::vector<uint8_t> state(sl.record_bytes, 0);
+    std::array<uint64_t, 2> hits{};
+    std::array<uint64_t, 2> nrej{};
+    JitInt64Kernels::FusedGroupedAggArgs args{};
+    args.direct_key_vals = dk.data();
+    args.direct_agg_vals = da.data();
+    args.selection = sel.data();
+    args.is_dense = true;
+    args.dense_gids = dgids.data();
+    args.dense_base = 0;
+    args.dense_span = 1;
+    args.state_buf = state.data();
+    args.num_groups = 1;
+    args.count = sel.size();
+    args.star_steps = rt.data();
+    args.num_star_steps = 2;
+    args.out_step_hits = hits.data();
+    args.out_step_null_rej = nrej.data();
+
+    EXPECT_EQ(kern->RunFusedGroupedAggStage(args), sel.size());
+
+    // sel[0]=0 passes anti & hits da -> counted; sel[1]=kNullRowIndex passes
+    // anti (null_rej[0]=1) and is null-rejected in step[1] (null_rej[1]=1);
+    // sel[2]=1 dropped by anti; sel[3]=2 passes anti and misses da.
+    EXPECT_EQ(hits, (std::array<uint64_t, 2>{3, 1}));
+    EXPECT_EQ(nrej, (std::array<uint64_t, 2>{1, 1}));
+    EXPECT_EQ(AggStateLayout::LoadInt128(state.data(), sl.fields[0]), 100);
+    EXPECT_EQ(AggStateLayout::LoadI64(state.data(), sl.fields[1].count_offset),
+              1);
+  }
+}
+
 TEST(JitTest, SingleGroupAggSimdMinMaxDoubleZeroSignAndNan) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
@@ -27398,6 +27652,11 @@ TEST(JitTest, FusedGroupedAggDeferredLoadInAllMemOpsTagged) {
   ASSERT_FALSE(irs.empty());
   for (const std::string& ir : irs) {
     ASSERT_NE(ir.find("!alias.scope"), std::string::npos);
+    EXPECT_EQ(ir.find("load volatile"), std::string::npos);
+    EXPECT_NE(ir.find("define internal preserve_mostcc i1 @fg.miss.slow("),
+              std::string::npos);
+    EXPECT_NE(ir.find("dereferenceable(88)"), std::string::npos);
+    EXPECT_NE(ir.find("dereferenceable(24)"), std::string::npos);
     bool in_fn = false;
     std::istringstream iss(ir);
     std::string line;
@@ -29562,9 +29821,7 @@ TEST(JitTest, Phase1W3BNoVolatileLoadsAndK17StatsEmitted) {
               2U);
   }
 
-  // Direct-input dense BuildFusedGroupAggSsa must also emit zero load volatile.
-  // (Deferred expression-input hash fused agg retains jit_scalar.cpp:3190
-  // pin_defer until LICM preserves register pressure on wide scalar loops.)
+  // BuildFusedGroupAggSsa must emit zero load volatile across Hot/Cold ABI.
   const std::array<JitInt64Kernels::StageGroupKeyBinding, 1> gkeys{{
       {.expr_index = JitInt64Kernels::StageGroupKeyBinding::kDirectInput},
   }};
