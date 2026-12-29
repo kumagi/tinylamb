@@ -2874,6 +2874,9 @@ bool JitEncodedStage::Run(span<const EncodedColRuntime> cols,
   if (!is_filter_ && (out_vals == nullptr || out_nulls == nullptr)) {
     return false;
   }
+  if (is_filter_ && count > 0 && out_rows == nullptr) {
+    return false;
+  }
   if (!is_filter_) {
     std::fill_n(out_nulls, (count + 63U) / 64U, uint64_t{0});
   }

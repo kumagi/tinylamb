@@ -34367,6 +34367,9 @@ TEST(JitTest, C15bEncodedStageActiveMaskAndRuntimeFiltersParity) {
                                   std::span(&bnd_mm_all, 1)));
       bnd_out.resize(bnd_n);
       EXPECT_EQ(bnd_out, (std::vector<uint32_t>{0, 1, 2, 3, 4}));
+      EXPECT_FALSE(bnd_mm_stg->Run(bnd_cols, nullptr, nullptr, 5, nullptr,
+                                   nullptr, nullptr, &bnd_n, nullptr,
+                                   std::span(&bnd_mm_all, 1)));
     }
   }
 }
